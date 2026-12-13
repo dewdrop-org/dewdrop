@@ -121,6 +121,8 @@ slow_tail dd_view_probe
 .p2align 4
 fast_entry ds_compiler_reset_words
     slot .Lslow_ds_compiler_reset_words
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_ds_compiler_reset_words
     cmp (%r10), %esi
     ja .Lslow_ds_compiler_reset_words
     mov %esi, (%r10)
@@ -131,6 +133,8 @@ slow_tail ds_compiler_reset_words
 .p2align 4
 fast_entry ds_compiler_unalias
     slot .Lslow_ds_compiler_unalias
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_ds_compiler_unalias
     mov (%r10), %ecx
     mov 16(%r10), %r8
     mov %esi, %eax
@@ -180,6 +184,8 @@ slow_tail ds_compiler_unalias
 .p2align 4
 fast_entry ds_compiler_clean_tape
     slot .Lslow_ds_compiler_clean_tape
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_ds_compiler_clean_tape
     mov (%r10), %ecx              /* end (words) */
     cmp $7, %ecx
     jb .Lslow_ds_compiler_clean_tape
@@ -1093,6 +1099,10 @@ fast_entry ds_compiler_load_tape
     jne .Lslow_ds_compiler_load_tape
     cmp %r8, %r9
     je .Lslow_ds_compiler_load_tape
+    testl $0x20000000, 4(%r8)
+    jnz .Lslow_ds_compiler_load_tape
+    testl $0x20000000, 4(%r9)
+    jnz .Lslow_ds_compiler_load_tape
     /* Header bounds check */
     mov (%r8), %eax
     mov %esi, %esi
@@ -2303,6 +2313,10 @@ fast_entry ds_compiler_save_tape
     jne .Lslow_ds_compiler_save_tape
     cmp %r8, %r9
     je .Lslow_ds_compiler_save_tape
+    testl $0x20000000, 4(%r8)
+    jnz .Lslow_ds_compiler_save_tape
+    testl $0x20000000, 4(%r9)
+    jnz .Lslow_ds_compiler_save_tape
     /* Validate count */
     test %ecx, %ecx
     jz .Lslow_ds_compiler_save_tape

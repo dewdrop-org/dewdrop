@@ -199,6 +199,7 @@ def desktop_symbols(output, host):
 
 def compiler_hot_paths(args, target, tasks):
     return (args.compiler_host
+            and getattr(args, "max_scratch_slots", 256) == 256
             and (target == "x86_64" or (target == "riscv64" and not tasks))
             and not getattr(args, "native_debug_inspect", False))
 

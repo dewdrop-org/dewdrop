@@ -159,7 +159,9 @@ fn native_epilogue(code: Words, tape: Words, values: U64, fixups: Words, flags: 
 
 fn scalar_move_home(tape: Words, input: U32) -> U32 {
     let value = unalias(tape, input);
-    if tape[value] == 0 { return U32_MAX; }
+    if tape[value] == 0 || (tape[value] == OP_CALL && tape[value + 5] >= U32_SIGN_BIT && !vector_type(tape[value + 6])) {
+        return U32_MAX;
+    }
     if tape[value] == 1 && !vector_type(tape[value + 6]) { tape[value + 1] } else { tape[value + 5] }
 }
 
@@ -779,6 +781,123 @@ fn native_call_node(code: Words, tape: Words, row: U32, fixups: Words, module: W
     }
     var input = tape[row + 2];
     let first = input;
+    var cx_handled = 0u32;
+    if explicit_call && !rv {
+        // Resolve register-homed XMM/YMM (x86) and NEON vector (AArch64) call argument moves
+        // in parallel before non-reg arg loads so moving arg k into xmm[k]/v[k] cannot clobber
+        // a later argument j > k that still lives in xmm[k]/v[k].
+        let is_x86 = !arm_target(code);
+        let cx_src: Array<U32> = [];
+        let cx_dst: Array<U32> = [];
+        let cx_kind: Array<U32> = []; // 0 = scalar float, 1 = vector
+        let cx_done: Array<U32> = [];
+        var scan = input;
+        var scan_f = 0u32;
+        while scan != 0 && scan_f < 8 {
+            let sval = unalias(tape, tape[scan + 1]);
+            let sty = tape[sval + 6];
+            if vector_type(sty) {
+                let vh = tape[sval + 5];
+                if vh >= HOME_XMM_TAG {
+                    cx_src.push(vh & 31);
+                    cx_dst.push(scan_f);
+                    cx_kind.push(1u32);
+                    cx_done.push(0u32);
+                    cx_handled = cx_handled | (1u32 << scan_f);
+                }
+                scan_f = scan_f + 1;
+            } else if float_type(sty) {
+                if is_x86 {
+                    let sop = tape[sval];
+                    var sreg = 32u32;
+                    if sop == OP_CONST {
+                        if tape[sval + 5] >= HOME_XMM_TAG { sreg = tape[sval + 5] & 15; }
+                    } else if sop == OP_CALL {
+                        if tape[sval + 5] == 0 && x86_float_in_xmm0(tape, sval) { sreg = 0u32; }
+                    } else {
+                        let sh = if sop == OP_PARAM && tape[sval + 5] < HOME_XMM_TAG { tape[sval + 1] } else { tape[sval + 5] };
+                        if sh >= HOME_XMM_TAG { sreg = sh & 15; }
+                        else if sop != OP_PARAM && sh == 0 && x86_float_in_xmm0(tape, sval) { sreg = 0u32; }
+                    }
+                    if sreg < 32 {
+                        cx_src.push(sreg);
+                        cx_dst.push(scan_f);
+                        cx_kind.push(0u32);
+                        cx_done.push(0u32);
+                        cx_handled = cx_handled | (1u32 << scan_f);
+                    }
+                }
+                scan_f = scan_f + 1;
+            }
+            scan = tape[scan + 2];
+        }
+        let ccnt = cx_src.length;
+        if ccnt != 0 {
+            var ci = 0u32;
+            while ci < ccnt {
+                if cx_src[ci] == cx_dst[ci] { cx_done[ci] = 1; }
+                ci = ci + 1;
+            }
+            var cremain = true;
+            while cremain {
+                cremain = false;
+                var cprog = false;
+                var cfirst = ccnt;
+                ci = 0;
+                while ci < ccnt {
+                    if cx_done[ci] == 0 {
+                        cremain = true;
+                        if cfirst == ccnt { cfirst = ci; }
+                        let cdst = cx_dst[ci];
+                        var cblk = false;
+                        var cj = 0u32;
+                        while cj < ccnt {
+                            if cj != ci && cx_done[cj] == 0 && cx_src[cj] == cdst {
+                                cblk = true; break;
+                            }
+                            cj = cj + 1;
+                        }
+                        if !cblk {
+                            if cx_kind[ci] != 0 {
+                                let _ = native_vector_move(code, cdst, cx_src[ci]);
+                            } else {
+                                let _ = x86_fp_reg_copy(code, cdst, cx_src[ci]);
+                            }
+                            cx_done[ci] = 1;
+                            cprog = true;
+                        }
+                    }
+                    ci = ci + 1;
+                }
+                if cremain && !cprog && cfirst < ccnt {
+                    var busy = if is_x86 { 0u32 } else { 0xff00u32 };
+                    ci = 0;
+                    while ci < ccnt {
+                        if cx_done[ci] == 0 {
+                            busy = busy | (1u32 << cx_src[ci]) | (1u32 << cx_dst[ci]);
+                        } else {
+                            busy = busy | (1u32 << cx_dst[ci]);
+                        }
+                        ci = ci + 1;
+                    }
+                    var tmp_r = 0u32;
+                    let max_r = if is_x86 { 16u32 } else { 32u32 };
+                    while tmp_r < max_r && (busy & (1u32 << tmp_r)) != 0 { tmp_r = tmp_r + 1; }
+                    let old_s = cx_src[cfirst];
+                    if cx_kind[cfirst] != 0 {
+                        let _ = native_vector_move(code, tmp_r, old_s);
+                    } else {
+                        let _ = x86_fp_reg_copy(code, tmp_r, old_s);
+                    }
+                    ci = 0;
+                    while ci < ccnt {
+                        if cx_done[ci] == 0 && cx_src[ci] == old_s { cx_src[ci] = tmp_r; }
+                        ci = ci + 1;
+                    }
+                }
+            }
+        }
+    }
     var index = 0u32;
     var floats = 0u32;
     var vecs = 0u32;
@@ -792,13 +911,17 @@ fn native_call_node(code: Words, tape: Words, row: U32, fixups: Words, module: W
                     vecs = vecs + 1;
                 }
             } else if floats < 8 {
-                native_vector_read_rip(code, fixups, tape, value, floats);
+                if (cx_handled & (1u32 << floats)) == 0 {
+                    native_vector_read_rip(code, fixups, tape, value, floats);
+                }
                 floats = floats + 1;
             }
         } else if explicit_call && float_type(ty) {
             if floats < 8 {
                 if !arm_target(code) && !rv {
-                    x86_fp_read(code, tape, value, floats);
+                    if (cx_handled & (1u32 << floats)) == 0 {
+                        x86_fp_read(code, tape, value, floats);
+                    }
                 } else if rv {
                     let empty_rc: Array<U32> = [];
                     rv_fp_read(code, tape, value, native_fp_reg(code, floats), &empty_rc);

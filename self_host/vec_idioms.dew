@@ -103,6 +103,38 @@ fn vi_try_strided_u8_store(
     true
 }
 
+// Classify what a DP-row-step branch target block executes:
+// 1 = OR store, 2 = DIAG store, 3 = ZERO store, 4 = nested OP_BRANCH, 0 = other/invalid.
+fn vi_dp_block_kind(tape: Words, blk: U32, lb: U32, or_store: U32, diag_store: U32, zero_store: U32) -> U32 {
+    var cur = blk;
+    var hops = 0u32;
+    while hops < 3u32 && cur >= TAPE_FIRST_ROW && cur < lb && tape[cur] == OP_BLOCK {
+        var r = cur + TAPE_STRIDE;
+        var followed = false;
+        while r < lb {
+            if r == or_store { return 1u32; }
+            if r == diag_store { return 2u32; }
+            if r == zero_store { return 3u32; }
+            let op = tape[r];
+            if op == OP_BRANCH { return 4u32; }
+            if op == OP_EDGE {
+                let next = tape[r + 2];
+                if next > cur && next < lb && tape[next] == OP_BLOCK {
+                    cur = next;
+                    hops = hops + 1u32;
+                    followed = true;
+                    break;
+                }
+                return 0u32;
+            }
+            if op == OP_BLOCK { return 0u32; }
+            r = r + TAPE_STRIDE;
+        }
+        if !followed { return 0u32; }
+    }
+    0u32
+}
+
 // Recognize wildcard/glob DP row step (shared by x86-64 and AArch64):
 //   `while j <= m { c = pat[j - 1]; if c == STAR { dst[j] = src[j] | dst[j - 1] }
 //                   else if c == WILD || c == sc { dst[j] = src[j - 1] } else { dst[j] = 0 }; j += 1; }`
@@ -211,21 +243,25 @@ fn vi_try_dp_row_step(
     if pat_load == 0u32 || src_jm1_load == 0u32 || dst_jm1_load == 0u32 { return false; }
 
     // Validate exact three stored values: `src[j] | dst[j-1]`, `src[j-1]`, and `0`.
-    var has_or_store = false;
-    var has_diag_store = false;
-    var has_zero_store = false;
+    var or_store = 0u32;
+    var diag_store = 0u32;
+    var zero_store = 0u32;
     var si = 0u32;
     while si < stores.length {
+        let srow = stores[si];
         let sval = stores[si + 1];
         if sval == src_jm1_load {
-            has_diag_store = true;
+            if diag_store != 0u32 { return false; }
+            diag_store = srow;
         } else if tape[sval] == OP_CONST && constant_bits_at(tape, sval) == 0u64 {
-            has_zero_store = true;
+            if zero_store != 0u32 { return false; }
+            zero_store = srow;
         } else if tape[sval] == OP_I32_OR {
             let ol = unalias(tape, tape[sval + 1]);
             let orr = unalias(tape, tape[sval + 2]);
             if (ol == src_j_load && orr == dst_jm1_load) || (ol == dst_jm1_load && orr == src_j_load) {
-                has_or_store = true;
+                if or_store != 0u32 { return false; }
+                or_store = srow;
             } else {
                 return false;
             }
@@ -234,13 +270,19 @@ fn vi_try_dp_row_step(
         }
         si = si + 2u32;
     }
-    if !has_or_store || !has_diag_store || !has_zero_store { return false; }
+    if or_store == 0u32 || diag_store == 0u32 || zero_store == 0u32 { return false; }
 
     // Validate every branch compares `pat[j-1]` against a loop-invariant wildcard/char value,
-    // and record those invariants in `ctx.invs` (STAR, WILD, sc) for backend emission.
+    // verify exact branch polarity and arm-to-store mapping (`STAR` -> OR, `WILD`/`sc` -> DIAG,
+    // final miss -> ZERO), and record invariants in canonical [STAR, WILD/sc...] order.
+    var star_inv = 0u32;
+    var diag_inv0 = 0u32;
+    var diag_inv1 = 0u32;
+    var saw_zero_miss = false;
     var bi = 0u32;
     while bi < branches.length {
-        let cmp = unalias(tape, tape[branches[bi] + 1]);
+        let br = branches[bi];
+        let cmp = unalias(tape, tape[br + 1]);
         let cop = tape[cmp];
         if cop != OP_I32_EQ && cop != OP_I32_NE { return false; }
         let cl = unalias(tape, tape[cmp + 1]);
@@ -249,9 +291,31 @@ fn vi_try_dp_row_step(
         if cl == pat_load && vp_is_inv(tape, cr, hdr, ctx.inv_phis) { inv_r = cr; }
         else if cr == pat_load && vp_is_inv(tape, cl, hdr, ctx.inv_phis) { inv_r = cl; }
         else { return false; }
-        if vp_find_or_add_inv(tape, ctx.invs, inv_r, 2u32, false) == U32_MAX { return false; }
+        let match_blk = if cop == OP_I32_EQ { tape[br + 2] } else { tape[br + 6] };
+        let miss_blk = if cop == OP_I32_EQ { tape[br + 6] } else { tape[br + 2] };
+        let match_kind = vi_dp_block_kind(tape, match_blk, lb, or_store, diag_store, zero_store);
+        let miss_kind = vi_dp_block_kind(tape, miss_blk, lb, or_store, diag_store, zero_store);
+        if match_kind == 1u32 {
+            if diag_inv0 != 0u32 || (star_inv != 0u32 && star_inv != inv_r) { return false; }
+            star_inv = inv_r;
+        } else if match_kind == 2u32 {
+            if diag_inv0 == 0u32 || diag_inv0 == inv_r { diag_inv0 = inv_r; }
+            else if diag_inv1 == 0u32 || diag_inv1 == inv_r { diag_inv1 = inv_r; }
+            else { return false; }
+        } else {
+            return false;
+        }
+        if miss_kind == 3u32 {
+            saw_zero_miss = true;
+        } else if miss_kind != 4u32 {
+            return false;
+        }
         bi = bi + 1u32;
     }
+    if star_inv == 0u32 || diag_inv0 == 0u32 || !saw_zero_miss { return false; }
+    if vp_find_or_add_inv(tape, ctx.invs, star_inv, 2u32, false) == U32_MAX { return false; }
+    if vp_find_or_add_inv(tape, ctx.invs, diag_inv0, 2u32, false) == U32_MAX { return false; }
+    if diag_inv1 != 0u32 && vp_find_or_add_inv(tape, ctx.invs, diag_inv1, 2u32, false) == U32_MAX { return false; }
     if ctx.invs.length < 4u32 || ctx.invs.length > 6u32 { return false; }
 
     let lanes = target_profile_lanes(prof, 2u32);
