@@ -243,20 +243,7 @@ self-host:
             {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/stage1" --dew-compiler "$stages/seed$suffix"
             mapfile -t link_srcs < <(grep -v '^[[:space:]]*#' tooling/cli/sources_link.txt | grep -v '^[[:space:]]*$')
             "$stages/stage1" -Dtarget=x86_64 -Dos=linux "${link_srcs[@]}" > "$stages/dewlink.o"
-            seed_linker="${DEW_SEED_LINKER:-}"
-            if [[ -z "$seed_linker" ]]; then
-                for cand in build/dewlink build/seed/dewlink "$(command -v dewlink 2>/dev/null || true)" "$HOME/.dewdrop/dewlink"; do
-                    if [[ -n "$cand" && -x "$cand" ]]; then
-                        seed_linker="$cand"
-                        break
-                    fi
-                done
-            fi
-            if [[ -z "$seed_linker" ]]; then
-                sh scripts/install.sh --dir "$PWD/build/seed" --no-modify-path
-                seed_linker="$PWD/build/seed/dewlink"
-            fi
-            DEW_ROOT="$PWD" "$seed_linker" "$stages/dewlink.o" -o "$stages/dewlink" --target x86_64 --os linux --compiler "$stages/stage1" --strip
+            {{ quote(PYTHON) }} scripts/native_link.py --bootstrap-linux x86_64 "$stages/dewlink.o" "$stages/dewlink" --compiler "$stages/stage1"
             mapfile -t sh_sources < <(sed 's|^|self_host/|' self_host/sources.txt)
             "$stages/stage1" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage2.o"
             DEW_ROOT="$PWD" "$stages/dewlink" --compiler-host --target x86_64 --os linux --compiler "$stages/stage1" "$stages/stage2.o" -o "$stages/stage2"
@@ -309,25 +296,13 @@ _build-cli-tool name manifest bootstrap_link="false":
         if [[ "$outdated" == false ]]; then exit 0; fi
     fi
     tmp_obj=$(mktemp "build/.{{ name }}.XXXXXX.o")
-    trap 'rm -f -- "$tmp_obj" "$output.tmp"' EXIT
+    trap 'rm -f -- "$tmp_obj" "$output.tmp" "$output.boot"' EXIT
     {{ quote(SELF_HOST_EXE) }} -Dtarget={{ quote(SELF_HOST_ARCH) }} -Dos=linux "${srcs[@]}" > "$tmp_obj"
     if [[ -x build/dewlink ]]; then
         build/dewlink "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
     elif [[ {{ quote(bootstrap_link) }} == true ]]; then
-        seed_linker="${DEW_SEED_LINKER:-}"
-        if [[ -z "$seed_linker" ]]; then
-            for cand in build/seed/dewlink "$(command -v dewlink 2>/dev/null || true)" "$HOME/.dewdrop/dewlink"; do
-                if [[ -n "$cand" && -x "$cand" ]]; then
-                    seed_linker="$cand"
-                    break
-                fi
-            done
-        fi
-        if [[ -z "$seed_linker" ]]; then
-            sh scripts/install.sh --dir "$PWD/build/seed" --no-modify-path
-            seed_linker="$PWD/build/seed/dewlink"
-        fi
-        DEW_ROOT="$PWD" "$seed_linker" "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
+        {{ quote(PYTHON) }} scripts/native_link.py --bootstrap-linux {{ quote(SELF_HOST_ARCH) }} "$tmp_obj" "$output.boot" --compiler {{ quote(SELF_HOST_EXE) }}
+        DEW_ROOT="$PWD" "$output.boot" "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
     else
         echo "missing build/dewlink" >&2
         exit 1

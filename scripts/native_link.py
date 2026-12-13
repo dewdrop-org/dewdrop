@@ -1,5 +1,6 @@
 """Build and audit a freestanding Linux Dew runtime, ELF inspection, and dewlink helpers."""
 
+import argparse
 import os
 from pathlib import Path
 import platform as host_platform
@@ -9,6 +10,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+from types import SimpleNamespace
 
 from checked_runtime import COMPILER_HOT_PATHS, ROOT, compile_checked, native_storage
 from debug_runtime_layout import MUTATION_ENTRIES, assembly_constants, write_mutation_wrappers
@@ -282,3 +284,56 @@ def check_freestanding(elf_headers, symbols):
     ]
     if undefined:
         raise AssertionError(f"Native fixture has unresolved symbols: {undefined}")
+
+
+def bootstrap_link_linux(arch, obj, output, compiler, *, compiler_host=False, clang="clang", lld="lld"):
+    """Minimal Linux static ELF bootstrap link used only before `build/dewlink` exists."""
+    output = Path(output).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    compiler_path = Path(compiler).resolve()
+    args = SimpleNamespace(
+        compiler=compiler_path,
+        runtime_dew=compiler_path,
+        compiler_host=compiler_host,
+        debugger_host=False,
+        clang=os.environ.get("CLANG") or clang,
+        lld=os.environ.get("LLD") or lld,
+        runtime_target=None,
+        vectors_enabled="true",
+        native_debug_info="none",
+        native_debug_inspect=False,
+        native_debug_optimized=False,
+        bench_stats=False,
+        debug_prefix_map=(),
+    )
+    machine = FORMATS[f"linux-{arch}"][0]
+    undef = undefined_symbols(object_sections(Path(obj).read_bytes(), machine))
+    tasks = "dd_task_spawn" in undef or "dd_task_join" in undef
+    with tempfile.TemporaryDirectory(prefix="dew-boot-link-") as work_str:
+        work = Path(work_str)
+        rt_objs = linux_objects(args, work, arch, tasks=tasks)
+        wraps = []
+        if compiler_hot_paths(args, arch, tasks):
+            wraps = [f"--wrap={name}" for name in COMPILER_HOT_PATHS]
+        lld_bin = args.lld
+        flavor = () if Path(lld_bin).name.startswith("ld.lld") else ("-flavor", "gnu")
+        pending = work / output.name
+        subprocess.run(
+            (lld_bin, *flavor, "-static", "-z", "noexecstack", "--build-id=none",
+             *wraps, *(str(p) for p in rt_objs), str(Path(obj).resolve()), "-o", str(pending)),
+            cwd=ROOT,
+            check=True,
+        )
+        shutil.copy2(pending, output)
+        output.chmod(0o755)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Bootstrap Linux link helper before build/dewlink exists.")
+    parser.add_argument("--bootstrap-linux", required=True, help="Linux arch (x86_64, aarch64, riscv64)")
+    parser.add_argument("object", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--compiler", type=Path, required=True)
+    parser.add_argument("--compiler-host", action="store_true")
+    cli = parser.parse_args()
+    bootstrap_link_linux(cli.bootstrap_linux, cli.object, cli.output, cli.compiler, compiler_host=cli.compiler_host)
