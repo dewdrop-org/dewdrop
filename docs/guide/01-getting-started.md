@@ -78,12 +78,12 @@ The self-hosted compiler writes its compiled object (`.o`) or WebAssembly module
 
 ```sh
 ./dew hello.dew > build/hello.o
-python3 scripts/link_native.py linux-x86_64 build/hello.o build/hello
+build/dewlink build/hello.o -o build/hello --os linux --target x86_64
 ./build/hello
 echo $?   # prints 42
 ```
 
-Notice what `link_native.py` produced on Linux: a **static, libc-free executable** backed by Dew's own checked runtime (which is itself compiled from freestanding Dew).
+Notice what `dewlink` produced on Linux: a **static, libc-free executable** backed by Dew's own checked runtime (which is itself compiled from freestanding Dew).
 
 For other native hosts, replace `linux-x86_64` with `linux-aarch64`, `linux-riscv64`, `macos-aarch64`, `macos-x86_64`, or `windows-x86_64`, and pass `-Dtarget=aarch64` or `-Dtarget=riscv64` if cross-compiling from x86-64. Native macOS and Windows builds have full stdlib runtime parity for console I/O, files/FS, clocks, args/env, processes, and IPv4/IPv6 TCP/UDP networking (with `ws2_32.dll` linked on demand on Windows).
 

@@ -114,15 +114,8 @@ def build_dew_runner(compiler, directory, name, sources):
     exe = directory / name
     data = run(str(compiler), "-Dtarget=x86_64", "-Dos=linux", *sources)
     obj.write_bytes(data)
-    run(
-        sys.executable,
-        str(ROOT / "scripts" / "link_native.py"),
-        "linux-x86_64",
-        str(obj),
-        str(exe),
-        "--runtime-dew",
-        str(compiler),
-    )
+    from native_link import dewlink_command
+    run(*dewlink_command("linux-x86_64", obj, exe, "--compiler", compiler))
     return exe
 
 

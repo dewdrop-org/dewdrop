@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 
-from link_native import ROOT
+from native_link import ROOT, dewlink_command
 
 
 FIXTURE = ROOT / "fixtures" / "debug" / "p0"
@@ -260,8 +260,8 @@ def main():
     program = output / "scalar"
     run(args.compiler.resolve(), "-Dtarget=x86_64", "-Dos=linux", FIXTURE / "scalar.dew", app)
     run(args.clang, "-c", FIXTURE / "scalar-dwarf.S", "-o", metadata)
-    run(sys.executable, ROOT / "scripts" / "link_native.py", "linux-x86_64", app, program,
-        "--runtime-bootstrap", args.compiler.resolve(), "--link-object", metadata)
+    run(*dewlink_command("linux-x86_64", app, program,
+        "--compiler", args.compiler.resolve(), "--link-object", metadata))
     run(args.dwarfdump, "--verify", program)
     cli_check(args.lldb, program)
     dap_check(args.adapter, program)

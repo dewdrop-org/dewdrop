@@ -11,9 +11,8 @@ import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-from link_native import object_sections, translated_assembly, undefined_symbols
 from link_wasm import check_command, exports, imports, replace_exports, sections
-from native_link import check_freestanding
+from native_link import check_freestanding, object_sections, translated_assembly, undefined_symbols
 from self_host_matrix import native_host_arch
 
 ROOT = Path(__file__).resolve().parents[1]

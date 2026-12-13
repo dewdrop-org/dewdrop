@@ -301,9 +301,9 @@ def _check_locality_end_to_end(work: Path) -> None:
         with app_o.open("wb") as fp:
             subprocess.run([str(COMPILER), f"-Dtarget={arch}", "-Dos=linux", str(app_src)], stdout=fp, check=True)
         exe = loc_dir / f"exe_{arch}"
+        from native_link import dewlink_command
         subprocess.run(
-            [sys.executable, str(ROOT / "scripts" / "link_native.py"), f"linux-{arch}", str(app_o), str(exe),
-             "--lockfile", str(lock), "--runtime-dew", str(COMPILER)],
+            dewlink_command(f"linux-{arch}", app_o, exe, "--lockfile", lock, "--compiler", COMPILER),
             cwd=ROOT,
             check=True,
         )
@@ -326,8 +326,8 @@ def _check_locality_end_to_end(work: Path) -> None:
                        stdout=fp, check=True)
     dbg_exe = loc_dir / "exe_dbg"
     subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "link_native.py"), "linux-x86_64", str(dbg_o), str(dbg_exe),
-         "--lockfile", str(loc_dir / "dew_x86_64.lock"), "--runtime-dew", str(COMPILER)],
+        dewlink_command("linux-x86_64", dbg_o, dbg_exe,
+                        "--lockfile", loc_dir / "dew_x86_64.lock", "--compiler", COMPILER),
         cwd=ROOT,
         check=True,
     )

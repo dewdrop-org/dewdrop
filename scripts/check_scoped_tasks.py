@@ -10,8 +10,7 @@ import sys
 import tempfile
 
 from checked_runtime import add_runtime_selection
-from link_checked_desktop import add_desktop_options, link_macos_objects, macos_sdk
-from native_link import C_FLAGS
+from native_link import C_FLAGS, add_desktop_options, dewlink_command, link_macos_objects, macos_sdk
 from self_host_matrix import native_host_arch, native_host_os
 
 
@@ -106,9 +105,9 @@ def add_task_link_options(parser):
 
 def native_link(args, obj, executable, *extra, target="linux-x86_64"):
     sdk = ("--macos-sdk", args.macos_sdk.resolve()) if args.macos_sdk and target.startswith("macos-") else ()
-    run((sys.executable, "scripts/link_native.py", target, obj, executable,
-         "--clang", args.clang, "--lld", args.lld, "--llvm-dlltool", args.llvm_dlltool,
-         *sdk, *task_runtime_options(args), *extra))
+    run(dewlink_command(target, obj, executable,
+                        "--clang", args.clang, "--lld", args.lld, "--llvm-dlltool", args.llvm_dlltool,
+                        *sdk, *task_runtime_options(args), *extra))
 
 
 def check_wasi(args, directory, sources):

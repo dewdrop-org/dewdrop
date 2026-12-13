@@ -15,7 +15,6 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPILER = ROOT / "build" / "dewdrop-dew"
-LINK_NATIVE = ROOT / "scripts" / "link_native.py"
 
 # Load C libm for IEEE-754 double reference values.
 _libm = ctypes.CDLL("libm.so.6")
@@ -295,8 +294,8 @@ def main() -> int:
         if r.returncode != 0:
             sys.stderr.write(r.stderr.decode())
             return 1
-        subprocess.run([sys.executable, str(LINK_NATIVE), "linux-x86_64", str(obj), str(exe),
-                        "--runtime-dew", str(COMPILER)], cwd=ROOT, check=True)
+        from native_link import dewlink_command
+        subprocess.run(dewlink_command("linux-x86_64", obj, exe, "--compiler", COMPILER), cwd=ROOT, check=True)
         out = subprocess.check_output([str(exe)], cwd=ROOT, text=True).splitlines()
 
     cursor = 0

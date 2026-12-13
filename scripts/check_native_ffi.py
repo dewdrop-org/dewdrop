@@ -81,7 +81,9 @@ def check_c_ffi(args, work, platform, arch):
     c_dir = work / "c-ffi"
     c_dir.mkdir()
     dew_cli = (sys.executable, str(ROOT / "dew"))
-    link_native = (sys.executable, str(ROOT / "scripts/link_native.py"), platform)
+    from native_link import dewlink_command
+    def link_native(obj, out, *extra, **kwargs):
+        return run(*dewlink_command(platform, obj, out, *extra), **kwargs)
 
     # 1. Freestanding C library + re-entry into exported Dew function (zero-libc static ELF)
     free_c = c_dir / "free_c.c"
@@ -237,8 +239,8 @@ pub fn main() -> U32 { legacy_only(41) }
     legacy_o = c_dir / "legacy_so.o"
     with legacy_o.open("wb") as out:
         run(args.compiler, f"-Dtarget={arch}", legacy_dew, stdout=out)
-    legacy_res = run(*link_native, legacy_o, c_dir / "legacy_out", "--runtime-dew", args.compiler,
-                     "--link-provider", "cshared", so_path, status=1, capture_output=True)
+    legacy_res = link_native(legacy_o, c_dir / "legacy_out", "--compiler", args.compiler,
+                             "--link-provider", "cshared", so_path, status=1, capture_output=True)
     assert b"does not define required symbols: legacy_only" in legacy_res.stderr, legacy_res.stderr
 
     # 5. Locked package with dew.json "native": { "libc": true, "libs": ["m"] } (zero extra CLI flags!)
@@ -292,18 +294,18 @@ pub fn main() -> U32 { missing_sym() }
     bad_o = c_dir / "bad.o"
     with bad_o.open("wb") as out:
         run(args.compiler, f"-Dtarget={arch}", bad_dew, stdout=out)
-    missing = run(*link_native, bad_o, c_dir / "bad_out", "--runtime-dew", args.compiler,
-                  "--link-provider", "cfree", free_a, status=1, capture_output=True)
+    missing = link_native(bad_o, c_dir / "bad_out", "--compiler", args.compiler,
+                          "--link-provider", "cfree", free_a, status=1, capture_output=True)
     assert b"does not define required symbols: does_not_exist" in missing.stderr, missing.stderr
 
-    dup = run(*link_native, bad_o, c_dir / "bad_out", "--runtime-dew", args.compiler,
-              "--link-provider", "cfree", free_a, "--link-provider", "cfree", libc_a,
-              status=1, capture_output=True)
+    dup = link_native(bad_o, c_dir / "bad_out", "--compiler", args.compiler,
+                      "--link-provider", "cfree", free_a, "--link-provider", "cfree", libc_a,
+                      status=1, capture_output=True)
     assert b"duplicate --link-provider for namespace 'cfree'" in dup.stderr, dup.stderr
 
-    overlap = run(*link_native, bad_o, c_dir / "bad_out", "--runtime-dew", args.compiler,
-                  "--link-provider", "cfree", free_a, "--allow-extern", "cfree",
-                  status=1, capture_output=True)
+    overlap = link_native(bad_o, c_dir / "bad_out", "--compiler", args.compiler,
+                          "--link-provider", "cfree", free_a, "--allow-extern", "cfree",
+                          status=1, capture_output=True)
     assert b"both --link-provider and --allow-extern" in overlap.stderr, overlap.stderr
 
     print("C native FFI passed (freestanding + callbacks, mutual archives, libc/libm, stripped .so, dew.lock native metadata, dew test, diagnostics)")

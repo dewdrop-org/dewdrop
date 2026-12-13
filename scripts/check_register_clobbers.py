@@ -111,8 +111,8 @@ def build_fault_compiler(compiler, platform, sources, work):
     with obj.open("wb") as output:
         subprocess.run((compiler, f"-Dtarget={arch}", f"-Dos={os}", *inputs),
                        cwd=ROOT, stdout=output, check=True)
-    subprocess.run((sys.executable, ROOT / "scripts" / "link_native.py", platform, obj,
-                    binary, "--compiler-host", "--runtime-dew", compiler), cwd=ROOT, check=True)
+    from native_link import dewlink_command
+    subprocess.run(dewlink_command(platform, obj, binary, "--compiler-host", "--compiler", compiler), cwd=ROOT, check=True)
     return binary
 
 

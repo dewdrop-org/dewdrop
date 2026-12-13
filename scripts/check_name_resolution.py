@@ -456,10 +456,8 @@ def compilation_command(compiler, arch, sources):
 
 
 def link(platform, artifact, destination, runtime_compiler, *, compiler_host=False):
-    command = [
-        sys.executable, ROOT / "scripts" / "link_native.py", platform, artifact, destination,
-        "--runtime-dew", runtime_compiler,
-    ]
+    from native_link import dewlink_command
+    command = dewlink_command(platform, artifact, destination, "--compiler", runtime_compiler)
     if compiler_host:
         command.append("--compiler-host")
     run(command)

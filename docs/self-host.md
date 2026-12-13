@@ -15,7 +15,7 @@ just self-host
 printf 'pub fn main()->U32 { 42 }\n' > build/example.dew
 build/dewdrop-dew -Dtarget=wasm32-unknown < build/example.dew > build/example.wasm
 build/dewdrop-dew < build/example.dew > build/example.o
-python3 scripts/link_native.py linux-x86_64 build/example.o build/example
+build/dewlink build/example.o -o build/example --os linux --target x86_64
 just check-self-host-native
 just check-self-host-native-rebuild
 just release-linux

@@ -130,7 +130,12 @@ test "inactive" { missing_function() }
         packaged.extractall(release)
     binary = release / "dewdrop"
     binary.chmod(0o755)
+    linker = release / "dewlink"
+    assert linker.is_file(), f"packaged release is missing {linker}"
+    linker.chmod(0o755)
     env = tool_environment()
+    env.pop("DEWLINK", None)
+    env["HOME"] = str(work / "home")
     env["XDG_CACHE_HOME"] = str(work / "cache")
     result = subprocess.run((binary, "test"), cwd=project, env=env, capture_output=True)
     assert (result.returncode, result.stdout.splitlines(), result.stderr) == (

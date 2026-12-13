@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from build_fmt import build_fmt
+from native_link import dewlink_command
 from self_host_matrix import native_host_arch
 
 LINUX_TOOLS = (
@@ -84,11 +85,7 @@ def build_linux_tools(
                 raise RuntimeError(f"compiling {name} for {platform} failed ({proc.returncode})")
             dest = out_dir / name
             subprocess.run(
-                [
-                    sys.executable, str(ROOT / "scripts" / "link_native.py"),
-                    platform, str(obj), str(dest),
-                    "--runtime-dew", str(compiler),
-                ],
+                dewlink_command(platform, obj, dest, "--compiler", compiler),
                 cwd=ROOT,
                 check=True,
             )
@@ -135,12 +132,8 @@ def build_linux_tools(
                 raise RuntimeError(f"compiling dewpkg for {platform} failed ({proc.returncode})")
             pkg_out = out_dir / "dewpkg"
             subprocess.run(
-                [
-                    sys.executable, str(ROOT / "scripts" / "link_native.py"),
-                    platform, str(pkg_obj), str(pkg_out),
-                    "--host-tls", "--allow-extern", "libc",
-                    "--runtime-dew", str(compiler),
-                ],
+                dewlink_command(platform, pkg_obj, pkg_out,
+                                "--host-tls", "--allow-extern", "libc", "--compiler", compiler),
                 cwd=ROOT,
                 check=True,
             )

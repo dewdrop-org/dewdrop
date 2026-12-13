@@ -1,11 +1,13 @@
 """Build the Dew-written compiler for a native host."""
 
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
+from native_link import bootstrap_link_linux, dewlink_command
 from self_host_matrix import HOST_PLATFORMS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,8 +44,20 @@ def build(compiler, platform, output, self_hosted=True, *, tools=(), opt="releas
         link_tools = list(tools)
         for mapping in debug_prefix_map:
             link_tools.extend(("--debug-prefix-map", mapping))
-        subprocess.run((sys.executable, ROOT / "scripts" / "link_native.py", platform, obj,
-                        output, "--compiler-host", "--runtime-dew", compiler, *link_tools), cwd=ROOT, check=True)
+        local_dewlink = ROOT / "build" / ("dewlink.exe" if os.name == "nt" else "dewlink")
+        if (
+            os_name == "linux"
+            and not link_tools
+            and debug_info == "none"
+            and debug_runtime == "off"
+            and not os.environ.get("DEWLINK")
+            and not (local_dewlink.is_file() and os.access(local_dewlink, os.X_OK))
+        ):
+            bootstrap_link_linux(arch, obj, output, compiler, compiler_host=True)
+        else:
+            subprocess.run(dewlink_command(platform, obj, output,
+                                           "--compiler-host", "--compiler", compiler, *link_tools),
+                           cwd=ROOT, env={**os.environ, "DEW_ROOT": str(ROOT)}, check=True)
 
 
 def main():

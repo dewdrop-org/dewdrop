@@ -12,14 +12,12 @@ import sys
 import tempfile
 
 from checked_runtime import add_runtime_selection
-from link_checked_desktop import (
+from native_link import (
     add_desktop_options,
-    desktop_objects,
-    link_checked_desktop,
+    dewlink_command,
     link_macos_objects,
     macos_sdk,
 )
-from link_native import translated_assembly, verify_providers
 from self_host_matrix import native_host_arch, native_host_os
 
 
@@ -93,16 +91,27 @@ def archive(args, directory, platform):
         with obj.open("wb") as stream:
             subprocess.run((args.compiler, f"-Dtarget={arch}", f"-Dos={host}", *source_paths),
                            cwd=ROOT, stdout=stream, check=True, timeout=90)
-        args.fixture_host = False
-        args.output = output
+        extra = [
+            "--compiler", args.runtime_dew or args.compiler,
+            "--clang", args.clang,
+            "--lld", args.lld,
+            "--llvm-dlltool", args.llvm_dlltool,
+            f"-Dvectors_enabled={args.vectors_enabled}",
+        ]
+        if args.macos_sdk is not None and host == "macos":
+            extra.extend(("--macos-sdk", args.macos_sdk))
         if needs_sdk:
-            objects = desktop_objects(args, output.parent, arch, obj, translated_assembly)
+            bundle = output.parent / "objs"
+            run(*dewlink_command(platform, obj, bundle, "--emit-macos-objects", *extra))
+            objects = sorted(bundle.glob("*.obj"))
             for item in objects:
-                headers, _ = run(args.readobj, "--file-header", item)
+                dest = output.parent / item.name
+                item.replace(dest)
+                headers, _ = run(args.readobj, "--file-header", dest)
                 assert b"Mach-O" in headers, headers
+            bundle.rmdir()
         else:
-            link_checked_desktop(args, output.parent, arch, obj, {}, (),
-                                 translate=translated_assembly, verify_providers=verify_providers)
+            run(*dewlink_command(platform, obj, output, *extra))
     if needs_sdk:
         print(f"{platform}: compiled and translated to Mach-O, SDK link unavailable")
 

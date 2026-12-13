@@ -969,9 +969,9 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
     sigkill_o = work / "audit29_sigkill.o"
     sigkill_bin = work / "audit29-sigkill"
     compile_dew(ROOT / "build/dewdrop-dew", "x86_64", ["-Dos=linux", "--opt=debug", "--debug-info=full"], [str(sigkill_src)], sigkill_o)
+    from native_link import dewlink_command
     subprocess.run(
-        (sys.executable, str(ROOT / "scripts/link_native.py"),
-         "linux-x86_64", "--debugger-host", str(sigkill_o), str(sigkill_bin)),
+        dewlink_command("linux-x86_64", sigkill_o, sigkill_bin, "--debugger-host"),
         cwd=ROOT, check=True, timeout=60,
     )
     for step_cmd, bp_line in (("next", 8), ("stepIn", 8), ("stepOut", 7)):
@@ -1652,11 +1652,12 @@ def main():
     with tempfile.TemporaryDirectory(prefix="dewbug-check-") as directory:
         work = Path(directory)
 
+        from native_link import check_freestanding, dewlink_command
         # 1. Native Linux x86-64 test binary (static zero-libc ELF)
         test_o = work / "dewbug-test.o"
         test_bin = work / "dewbug-test"
         compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=test"], test_sources, test_o)
-        subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64", str(test_o), str(test_bin)),
+        subprocess.run(dewlink_command("linux-x86_64", test_o, test_bin, "--compiler", args.compiler),
                        cwd=ROOT, check=True, timeout=60)
         res = subprocess.run([str(test_bin)], capture_output=True, timeout=30)
         if res.returncode != 42:
@@ -1667,7 +1668,7 @@ def main():
         cli_o = work / "dewbug-cli.o"
         cli_bin = work / "dewbug-cli"
         compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=cli"], sources, cli_o)
-        subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64", str(cli_o), str(cli_bin)),
+        subprocess.run(dewlink_command("linux-x86_64", cli_o, cli_bin, "--compiler", args.compiler),
                        cwd=ROOT, check=True, timeout=60)
         res = subprocess.run([str(cli_bin)], capture_output=True, timeout=30)
         if res.returncode != 0:
@@ -1680,11 +1681,9 @@ def main():
         arm64_live_o = work / "dewbug-live-arm64.o"
         arm64_live_bin = work / "dewbug-live-arm64"
         compile_dew(args.compiler, "aarch64", ["-Dos=linux", "-Dmode=live_debug", "-Ddebugger_host=true"], sources, arm64_live_o)
-        subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-aarch64",
-                        "--debugger-host", "--runtime-dew", str(args.compiler),
-                        str(arm64_live_o), str(arm64_live_bin)),
+        subprocess.run(dewlink_command("linux-aarch64", arm64_live_o, arm64_live_bin,
+                                       "--debugger-host", "--compiler", args.compiler),
                        cwd=ROOT, check=True, timeout=60)
-        from native_link import check_freestanding
         readelf = shutil.which("llvm-readelf") or shutil.which("readelf")
         if readelf:
             check_freestanding(
@@ -1781,7 +1780,7 @@ def main():
             insp_o = work / "dewbug-inspect.o"
             insp_bin = work / "dewbug-inspect"
             compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=inspect_elf"], sources, insp_o)
-            subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64", str(insp_o), str(insp_bin)),
+            subprocess.run(dewlink_command("linux-x86_64", insp_o, insp_bin, "--compiler", args.compiler),
                            cwd=ROOT, check=True, timeout=60)
             res = subprocess.run([str(insp_bin)], cwd=ROOT, capture_output=True, timeout=30)
             if res.returncode != 42:
@@ -1794,11 +1793,9 @@ def main():
             live_o = work / "dewbug-live.o"
             live_bin = work / "dewbug-live"
             compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=live_debug", "-Ddebugger_host=true"], sources, live_o)
-            subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64",
-                            "--debugger-host", "--runtime-dew", str(args.compiler),
-                            str(live_o), str(live_bin)),
+            subprocess.run(dewlink_command("linux-x86_64", live_o, live_bin,
+                                           "--debugger-host", "--compiler", args.compiler),
                            cwd=ROOT, check=True, timeout=60)
-            from native_link import check_freestanding
             readelf = shutil.which("llvm-readelf") or shutil.which("readelf")
             if readelf:
                 hdrs = subprocess.check_output((readelf, "-l", "-d", str(live_bin)))
@@ -1815,9 +1812,8 @@ def main():
             dap_o = work / "dewbug-dap.o"
             dap_bin = work / "dewbug-dap"
             compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=dap", "-Ddebugger_host=true"], sources, dap_o)
-            subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64",
-                            "--debugger-host", "--runtime-dew", str(args.compiler),
-                            str(dap_o), str(dap_bin)),
+            subprocess.run(dewlink_command("linux-x86_64", dap_o, dap_bin,
+                                           "--debugger-host", "--compiler", args.compiler),
                            cwd=ROOT, check=True, timeout=60)
             if readelf:
                 check_freestanding(
@@ -1833,9 +1829,8 @@ def main():
             arm64_dap_o = work / "dewbug-dap-arm64.o"
             arm64_dap_bin = work / "dewbug-dap-arm64"
             compile_dew(args.compiler, "aarch64", ["-Dos=linux", "-Dmode=dap", "-Ddebugger_host=true"], sources, arm64_dap_o)
-            subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-aarch64",
-                            "--debugger-host", "--runtime-dew", str(args.compiler),
-                            str(arm64_dap_o), str(arm64_dap_bin)),
+            subprocess.run(dewlink_command("linux-aarch64", arm64_dap_o, arm64_dap_bin,
+                                           "--debugger-host", "--compiler", args.compiler),
                            cwd=ROOT, check=True, timeout=60)
             if readelf:
                 check_freestanding(
@@ -1978,7 +1973,7 @@ def main():
         # optimized variables via S_CONSTANT / S_DEFRANGE_REGISTER / IsOptimizedOut (never bogus [frame+bias]).
         from codeview import CodeView, S_CONSTANT, S_DEFRANGE_REGISTER, S_DEFRANGE_REGISTER_REL, cv_numeric
         from dwarf_elf import Binding, DebugRecords, Function, Scope, Source, object_debug_model
-        from link_native import assembly_bytes, object_sections, translated_assembly
+        from native_link import assembly_bytes, object_sections, translated_assembly
         assert cv_numeric(42, 7, 4) == b"\x2a\x00"
         assert cv_numeric(-5, 5, 4) == b"\x00\x80\xfb"
         assert cv_numeric(0x10000, 7, 4) == b"\x04\x80\x00\x00\x01\x00"
@@ -2033,18 +2028,17 @@ def main():
                 assert "S_DEFRANGE_REGISTER_REL" not in dump, dump
         print("  [ok] Windows CodeView optimized constant/register location checks passed (x86_64 + aarch64)")
 
-        # Wave 3D regression checks (#57, #67; Bug #61 verified exclusively via dewbug self_test + dewbug.wasm above)
-        from types import SimpleNamespace
-        from link_native import resolve_named_providers
+        # Wave 3D regression checks (#57 via dewlink, #61 via dewbug, #67)
         import bench_dew
 
-        # Bug #57: non-ds_* extern "rt" under SimpleNamespace without compiler_host must not AttributeError
-        try:
-            resolve_named_providers({".dew.extern": (0, b"rt\x00custom_rt_sym\x00")},
-                                    SimpleNamespace(lockfile=None, platform="linux-x86_64"))
-            raise AssertionError("expected ValueError for unresolved rt symbol")
-        except ValueError as err:
-            assert "unresolved native extern namespace" in str(err)
+        # Bug #57: non-ds_* extern "rt" without --compiler-host must fail cleanly as unresolved extern
+        rt_src = work / "custom_rt.dew"
+        rt_src.write_text('extern "rt" { fn custom_rt_sym() -> U32 = "custom_rt_sym" }\npub fn main() -> U32 { custom_rt_sym() }\n', encoding="utf-8")
+        rt_obj = work / "custom_rt.o"
+        compile_dew(args.compiler, "x86_64", ["-Dos=linux"], [str(rt_src)], rt_obj)
+        rt_res = subprocess.run(dewlink_command("linux-x86_64", rt_obj, work / "custom_rt", "--compiler", str(Path(args.compiler).resolve())),
+                                cwd=work, capture_output=True, text=True, timeout=30)
+        assert rt_res.returncode != 0 and "unresolved native extern namespace" in rt_res.stderr, (rt_res.returncode, rt_res.stderr)
 
         # Bug #67: bench_dew.run_with_rusage fallback must not deadlock on large stderr output
         import os as _os

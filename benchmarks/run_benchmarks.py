@@ -60,7 +60,6 @@ ZIG = _find_tool("ZIG", "zig")
 GOOSE = _find_tool("GOOSE", "goose")
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 DEWLINK = ROOT / "build" / "dewlink"
-LINK_NATIVE = ROOT / "scripts" / "link_native.py"
 ALL_LANGS = ["c", "rust", "zig", "goose", "dew"]
 
 BASE_DEW_STDLIB = [
@@ -323,33 +322,20 @@ def build_dew(suite_id: str, extra_stdlib: list[str], target: str = "x86_64") ->
     rc, _, err, ms_compile = run_cmd(cmd_compile, stdout_path=obj)
     if rc != 0:
         raise RuntimeError(f"Dew compile failed for {suite_id} ({target}):\n{err}")
-    if DEWLINK.is_file() and os.access(DEWLINK, os.X_OK) and target != "riscv64":
-        cmd_link = [
-            str(DEWLINK),
-            str(obj),
-            "-o",
-            str(out),
-            "--target",
-            target,
-            "--os",
-            "linux",
-            "--compiler",
-            str(DEW_COMPILER),
-        ]
-    else:
-        cmd_link = [
-            sys.executable,
-            str(LINK_NATIVE),
-            "--runtime-dew",
-            str(DEW_COMPILER),
-        ]
-        if target == "riscv64":
-            cmd_link.extend(["-Dvectors_enabled", "false"])
-        cmd_link.extend([
-            f"linux-{target}",
-            str(obj),
-            str(out),
-        ])
+    cmd_link = [
+        str(DEWLINK),
+        str(obj),
+        "-o",
+        str(out),
+        "--target",
+        target,
+        "--os",
+        "linux",
+        "--compiler",
+        str(DEW_COMPILER),
+    ]
+    if target == "riscv64":
+        cmd_link.append("-Dvectors_enabled=false")
     rc, _, err, ms_link = run_cmd(cmd_link)
     if rc != 0:
         raise RuntimeError(f"Dew link failed for {suite_id} ({target}):\n{err}")

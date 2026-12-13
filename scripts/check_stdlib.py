@@ -58,8 +58,8 @@ def main():
     native_executable = output / "stdlib"
     wasm = output / "stdlib.wasm"
     compile_dew(compiler, "x86_64", sources, native_object)
-    run((sys.executable, "scripts/link_native.py", "linux-x86_64", native_object,
-         native_executable, "--runtime-dew", compiler))
+    from native_link import dewlink_command
+    run(dewlink_command("linux-x86_64", native_object, native_executable, "--compiler", compiler))
     compile_dew(compiler, "wasm32-unknown", sources, wasm)
     run((args.wasm_validate, wasm))
     run((native_executable,), expected=42, quiet=True)

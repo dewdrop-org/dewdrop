@@ -142,7 +142,7 @@ Select output targets with `-Dtarget=TARGET` and override the OS seen by `#featu
 
 The compiler always emits an unlinked object (`.o`) or core module (`.wasm`). Dewdrop's self-hosted `dewlink` (`dew link` / `dew build`, plus the reference linkers in `scripts/`) automatically compiles, caches, and links only the required checked runtime groups on demand, applying executable dead-function elimination (DCE) to keep binaries compact:
 
-### Native linking (`dew build` and `scripts/link_native.py`)
+### Native linking (`dew build` and `dewlink`)
 
 ```sh
 # Single-command native build (defaults to the host architecture; static zero-libc on Linux)
@@ -150,17 +150,17 @@ The compiler always emits an unlinked object (`.o`) or core module (`.wasm`). De
 
 # Or compile and link in two explicit steps
 ./dew -Dtarget=x86_64 app.dew > build/app.o
-python3 scripts/link_native.py linux-x86_64 build/app.o build/app --runtime-dew build/dewdrop-dew
+build/dewlink build/app.o -o build/app --os linux --target x86_64 --compiler build/dewdrop-dew
 
 # Cross-link for macOS ARM64 (with an SDK) or Windows x86-64
 ./dew -Dtarget=aarch64 -Dos=macos app.dew > build/app-arm.o
-python3 scripts/link_native.py macos-aarch64 build/app-arm.o build/app-mac --macos-sdk /path/to/MacOSX.sdk
+build/dewlink build/app-arm.o -o build/app-mac --os macos --target aarch64 --macos-sdk /path/to/MacOSX.sdk
 
 ./dew -Dtarget=x86_64 -Dos=windows app.dew > build/app-win.o
-python3 scripts/link_native.py windows-x86_64 build/app-win.o build/app.exe
+build/dewlink build/app-win.o -o build/app.exe --os windows --target x86_64
 ```
 
-Useful native linking flags (accepted by `link_native.py`, `dew build`, and `dew test` on native targets):
+Useful native linking flags (accepted by `dewlink`, `dew build`, and `dew test` on native targets):
 - `--link-provider NAMESPACE FILE` — bind an `extern "NAMESPACE"` block directly to a local `.o`, `.a`, or shared library (`.so`/`.dylib`) without creating a `dew.lock` entry (verifies symbol ownership via `llvm-nm`).
 - `--allow-extern NAMESPACE` — allow symbols in an `extern "NAMESPACE"` block to resolve from system or `-l` libraries.
 - `--link-object path/to/extra.o` — link extra C/Zig/Rust/assembly objects or `.a` archives for unnamespaced (`dh_*`) or transitive foreign symbols.
@@ -169,8 +169,8 @@ Useful native linking flags (accepted by `link_native.py`, `dew build`, and `dew
 - `--link-arg ARG` — pass an extra raw flag to the native linker (e.g., `--link-arg=-Wl,--gc-sections` or `--link-arg=-Wl,-rpath,$ORIGIN`).
 - `--lockfile path/to/dew.lock` — supply an explicit package lockfile.
 - `--host-tls` — explicitly link the Linux host OpenSSL provider (auto-enabled when `ds_tls_*` symbols are referenced).
-- `--runtime-dew build/dewdrop-dew` *(for `link_native.py`)* — specify the self-hosted compiler binary used to compile runtime objects.
-- `--compiler-host` / `--debugger-host` *(for `link_native.py`)* — link the compiler-driver I/O layer or `dewbug` OS debugger host adapter.
+- `--compiler build/dewdrop-dew` (or `--runtime-dew`) *(for `dewlink`)* — specify the self-hosted compiler binary used to compile runtime objects.
+- `--compiler-host` / `--debugger-host` *(for `dewlink`)* — link the compiler-driver I/O layer or `dewbug` OS debugger host adapter.
 
 ### WebAssembly linking (`scripts/link_wasm.py`)
 
@@ -314,7 +314,7 @@ Run `just check-native-ffi` to execute the repository's end-to-end C, Zig, and R
 
 ## 6. Linking External Packages with `dew.lock`
 
-Both `link_native.py` and `link_wasm.py` automatically discover the nearest `dew.lock` (v1 JSON) walking up from the working directory (stopping at `dew.json`), or accept `--lockfile PATH`.
+Both `dewlink` and `link_wasm.py` automatically discover the nearest `dew.lock` (v1 JSON) walking up from the working directory (stopping at `dew.json`), or accept `--lockfile PATH`.
 
 When your code writes:
 

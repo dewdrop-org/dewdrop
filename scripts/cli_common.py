@@ -12,6 +12,24 @@ from stdlib_resolve import resolve_stdlib_sources
 
 DEW_VERSION = "dewdrop 0.2.0 (self-hosted)"
 
+
+class OutputAliasesInput(ValueError):
+    pass
+
+
+def protect_output(output, inputs):
+    output = Path(output).resolve()
+    for path in inputs:
+        if path is None:
+            continue
+        candidate = Path(path).resolve()
+        try:
+            same = output.samefile(candidate)
+        except FileNotFoundError:
+            same = output == candidate
+        if same:
+            raise OutputAliasesInput(f"output path aliases input {candidate}")
+
 TARGET_ALIASES = {
     "wasm-js": "wasm32-js",
     "wasm-js-fp16": "wasm32-js-fp16",

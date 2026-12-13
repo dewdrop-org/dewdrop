@@ -5,7 +5,7 @@ from uuid import UUID
 
 from codeview import COLUMN_MAGIC, COLUMN_SECTION
 from dwarf_elf import SOURCE_MAGIC
-from link_native import object_sections
+from native_link import object_sections
 
 
 ELF_MACHINES = {62, 183, 243}

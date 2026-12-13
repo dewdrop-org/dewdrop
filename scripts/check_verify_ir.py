@@ -986,15 +986,8 @@ def check_synthetic_unit_tests(compiler: Path, work: Path):
             f"{res.stderr.decode('utf-8', 'replace')}"
         )
     obj.write_bytes(res.stdout)
-    link_res = run_cmd([
-        sys.executable,
-        str(ROOT / "scripts/link_native.py"),
-        plat,
-        str(obj),
-        str(exe),
-        "--runtime-dew",
-        str(compiler),
-    ])
+    from native_link import dewlink_command
+    link_res = run_cmd(dewlink_command(plat, obj, exe, "--compiler", compiler))
     if link_res.returncode != 0:
         raise AssertionError(
             f"synthetic verify_ir harness failed to link (rc={link_res.returncode}):\n"
@@ -1032,16 +1025,8 @@ def check_e2e_pr95_fault_injection(compiler: Path, work: Path):
         raise AssertionError(f"failed to compile faulty compiler: {comp.stderr.decode('utf-8', 'replace')}")
     faulty_obj.write_bytes(comp.stdout)
 
-    link = run_cmd([
-        sys.executable,
-        str(ROOT / "scripts/link_native.py"),
-        plat,
-        str(faulty_obj),
-        str(faulty_bin),
-        "--compiler-host",
-        "--runtime-dew",
-        str(compiler),
-    ])
+    from native_link import dewlink_command
+    link = run_cmd(dewlink_command(plat, faulty_obj, faulty_bin, "--compiler-host", "--compiler", compiler))
     if link.returncode != 0:
         raise AssertionError(f"failed to link faulty compiler: {link.stderr.decode('utf-8', 'replace')}")
 

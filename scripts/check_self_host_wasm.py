@@ -20,7 +20,7 @@ from build_self_host import combined_source, source_files
 from check_self_host_native import (
     CASES, NATIVE_TARGETS, PACKAGE_CASE, REBUILD_CASES, REJECTED, ROOT, SELF_SOURCE, check_source_files, fixture_profile,
 )
-from link_native import object_sections
+from native_link import object_sections
 from package_source_fixture import prepare_package
 from self_host_matrix import native_host_arch, native_host_os
 

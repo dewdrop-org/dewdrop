@@ -9,7 +9,7 @@ import struct
 import subprocess
 import tempfile
 
-from link_native import translated_assembly
+from native_link import translated_assembly
 
 
 ROOT = Path(__file__).resolve().parents[1]

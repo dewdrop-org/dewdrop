@@ -32,8 +32,8 @@ def link(compiler: Path, linker: Path | None, target: str, obj: Path, executable
          compiler_host: bool = False) -> None:
     flags = ["--compiler-host"] if compiler_host else []
     if linker is None:
-        run([sys.executable, ROOT / "scripts/link_native.py", f"linux-{target}", obj, executable,
-             "--runtime-dew", compiler, *flags])
+        from native_link import dewlink_command
+        run(dewlink_command(f"linux-{target}", obj, executable, "--compiler", compiler, *flags))
     else:
         run([linker, "--target", target, "--os", "linux", "--compiler", compiler, obj, "-o", executable, *flags])
 

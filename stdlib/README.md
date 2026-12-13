@@ -404,7 +404,7 @@ for full collection unit/stress coverage (`dew` auto-resolves the collection mod
   `tls_close`, structured [`https_send`](../docs/guide/05-stdlib-handbook.md#host-tls-13--streaming-https-stdlibtlsdew)
   / `https_send_follow` capturing response headers + body with `https_header_get`,
   and `https_request`).
-  On Linux, `scripts/link_native.py` automatically links the host OpenSSL provider
+  On Linux, `dewlink` automatically links the host OpenSSL provider
   only when `ds_tls_*` symbols are referenced; non-TLS binaries remain 100% static
   and zero-libc.
 

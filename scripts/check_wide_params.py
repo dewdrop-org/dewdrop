@@ -10,12 +10,11 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
-from native_link import C_FLAGS, LINK_FLAGS, linux_objects
+from native_link import C_FLAGS, LINK_FLAGS, dewlink_command, linux_objects
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPILER = ROOT / "build" / "dewdrop-dew"
 DEW_CLI = ROOT / "dew"
-LINK_NATIVE = ROOT / "scripts" / "link_native.py"
 
 
 def check_x86_bool_abi(work: Path):
@@ -73,13 +72,13 @@ def build_and_run_native(work: Path, name: str, source: str, arch: str = "x86_64
 
     platform = f"linux-{arch}"
     link = subprocess.run(
-        [sys.executable, str(LINK_NATIVE), platform, str(obj), str(exe), "--runtime-dew", str(COMPILER)],
+        dewlink_command(platform, obj, exe, "--compiler", COMPILER),
         cwd=ROOT,
         capture_output=True,
         text=True,
     )
     if link.returncode != 0:
-        raise AssertionError(f"link_native failed for {name} ({arch}):\n{link.stdout}\n{link.stderr}")
+        raise AssertionError(f"dewlink failed for {name} ({arch}):\n{link.stdout}\n{link.stderr}")
 
     if arch == "x86_64":
         run = subprocess.run([str(exe)], capture_output=True)
