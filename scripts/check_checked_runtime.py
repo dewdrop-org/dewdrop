@@ -20,9 +20,10 @@ from self_host_matrix import native_host_arch
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "fixtures"
 LINUX_PROBES = ("self-host-native.dew", "growable-arrays.dew")
-BYTE_PROBES = ("checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew", "checked/general_arrays_and_structs.dew", "checked/ref_hoist_soundness.dew")
+BYTE_PROBES = ("checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew", "checked/general_arrays_and_structs.dew", "checked/ref_hoist_soundness.dew", "checked/copy_elision.dew")
 GENERAL_ARRAYS_PROBE = "checked/general_arrays_and_structs.dew"
 REF_HOIST_PROBE = "checked/ref_hoist_soundness.dew"
+COPY_ELISION_PROBE = "checked/copy_elision.dew"
 REFERENCE_PROBE = "checked/reference-lifetime.dew"
 DIV_ZERO_TRAP = b"trap: division by zero\n"
 SIGNED_OVERFLOW_TRAP = b"trap: signed division overflow\n"
@@ -113,6 +114,90 @@ def verify_ref_hoist_and_cold_traps(args, target, obj, subdir):
         assert rel_txt.read_bytes() == dbg_txt.read_bytes(), f"{target}: OP_DEBUG drift: --opt=release --debug-info=full .text differs from --opt=release"
 
 
+def verify_copy_elision(args, target, obj, subdir):
+    elided_fns = (
+        "elide_last_use_u32",
+        "elide_last_use_u8",
+        "elide_param_forward",
+        "elide_recursive_param",
+        "elide_mutually_exclusive_branches",
+        "elide_loop_local_alloc",
+        "elide_dead_borrow_before_move",
+        "elide_callee_returns_param",
+        "elide_struct_field_init",
+        "elide_from_callee_return",
+        "elide_refresh_late_caller",
+    )
+    kept_fns = (
+        "keep_non_last_use",
+        "keep_same_call_alias",
+        "keep_loop_carried_use",
+        "keep_nested_loop_outer_use",
+        "keep_live_array_borrow",
+        "keep_same_call_borrow_alias",
+        "keep_live_elem_ref",
+        "keep_escaped_borrow_return",
+        "keep_borrow_in_struct",
+        "keep_struct_field_load",
+        "keep_branch_phi_alias",
+        "keep_refresh_late_caller",
+    )
+
+    ir = execute(args.dew, f"-Dtarget={target}", "--dump-ir", FIXTURES / COPY_ELISION_PROBE, capture=True).decode("utf-8", errors="replace")
+
+    def ir_section(name):
+        marker = f"func {name}:"
+        start = ir.find(marker)
+        assert start != -1, f"{target}: missing IR section {name}"
+        nxt = ir.find("\nfunc ", start + len(marker))
+        return ir[start:] if nxt == -1 else ir[start:nxt]
+
+    for fn in elided_fns:
+        sec = ir_section(fn)
+        assert "object.copy" not in sec, f"{target}/{fn}: expected 0 object.copy in IR:\n{sec}"
+    for fn in kept_fns:
+        sec = ir_section(fn)
+        assert "object.copy" in sec, f"{target}/{fn}: expected preserved object.copy in IR:\n{sec}"
+
+    objdump = shutil.which("llvm-objdump")
+    if objdump:
+        dis = execute(objdump, "-dr", obj, capture=True).decode("utf-8", errors="replace")
+
+        def dis_fn(sym):
+            marker = f"<{sym}>:"
+            start = dis.find(marker)
+            assert start != -1, f"{target}: missing symbol {sym}"
+            lines = []
+            for line in dis[start:].splitlines()[1:]:
+                if not line.strip():
+                    break
+                lines.append(line)
+            return "\n".join(lines)
+
+        for fn in elided_fns:
+            body = dis_fn(f"dw_{fn}")
+            assert "dd_copy" not in body, f"{target}/dw_{fn}: unexpected dd_copy in disassembly:\n{body}"
+        for fn in kept_fns:
+            body = dis_fn(f"dw_{fn}")
+            assert "dd_copy" in body, f"{target}/dw_{fn}: expected dd_copy in disassembly:\n{body}"
+
+    objcopy = shutil.which("llvm-objcopy") or (shutil.which("objcopy") if target == "x86_64" else None)
+    if objcopy:
+        rel_o = subdir / "copy_elision_rel.o"
+        dbg_o = subdir / "copy_elision_dbg.o"
+        with rel_o.open("wb") as stream:
+            subprocess.run((args.dew, f"-Dtarget={target}", "--opt=release", "--verify-after-each-pass", FIXTURES / COPY_ELISION_PROBE),
+                           check=True, cwd=ROOT, stdout=stream, timeout=120)
+        with dbg_o.open("wb") as stream:
+            subprocess.run((args.dew, f"-Dtarget={target}", "--opt=release", "--debug-info=full", "--verify-after-each-pass", FIXTURES / COPY_ELISION_PROBE),
+                           check=True, cwd=ROOT, stdout=stream, timeout=120)
+        rel_txt = subdir / "copy_elision_rel.text"
+        dbg_txt = subdir / "copy_elision_dbg.text"
+        execute(objcopy, "-O", "binary", "-j", ".text", rel_o, rel_txt)
+        execute(objcopy, "-O", "binary", "-j", ".text", dbg_o, dbg_txt)
+        assert rel_txt.read_bytes() == dbg_txt.read_bytes(), f"{target}: OP_DEBUG drift on copy_elision.dew"
+
+
 def check_native_target(args, work, runtime, target):
     emulator = ()
     if target != native_host_arch():
@@ -128,6 +213,8 @@ def check_native_target(args, work, runtime, target):
         compile_application(args, fixture, target, obj)
         if fixture == REF_HOIST_PROBE:
             verify_ref_hoist_and_cold_traps(args, target, obj, subdir)
+        if fixture == COPY_ELISION_PROBE:
+            verify_copy_elision(args, target, obj, subdir)
         is_native_probe = fixture == "self-host-native.dew"
         variants = ((), ("-Dvectors_enabled=false",)) if name == "utf8" else ((),)
         for number, variant in enumerate(variants):
@@ -147,7 +234,7 @@ def check_native_target(args, work, runtime, target):
             if target == "riscv64" and not variant:
                 launcher += ("-cpu", "rv64,v=true,vlen=128,vext_spec=v1.0")
             command = (*launcher, executable)
-            verify_process(command, 0 if is_native_probe or fixture in (REFERENCE_PROBE, GENERAL_ARRAYS_PROBE, REF_HOIST_PROBE) else 42, b"")
+            verify_process(command, 0 if is_native_probe or fixture in (REFERENCE_PROBE, GENERAL_ARRAYS_PROBE, REF_HOIST_PROBE, COPY_ELISION_PROBE) else 42, b"")
             if is_native_probe:
                 verify_process((*command, "trap"), 70, stderr=DIV_ZERO_TRAP)
                 verify_process((*command, "callback-trap"), 70, stderr=SIGNED_OVERFLOW_TRAP)
@@ -157,6 +244,9 @@ def check_native_target(args, work, runtime, target):
             if fixture == GENERAL_ARRAYS_PROBE:
                 for mode in ("trap", "callback-trap"):
                     verify_process((*command, mode), 70, stderr=OOB_TRAP)
+            if fixture == COPY_ELISION_PROBE:
+                verify_process((*command, "trap"), 70, stderr=EXPIRED)
+                verify_process((*command, "callback-trap"), 70, stderr=OOB_TRAP)
             if fixture == REF_HOIST_PROBE:
                 for mode in ("trap", "callback-trap"):
                     verify_process((*command, mode), 70, stderr=EXPIRED)
@@ -217,9 +307,21 @@ def check_wasm(args, work, runtime):
         assert run(module, 2) == (70, b"", TRAP_DIV)
     assert run_wasi(engine, build("self-host-native.dew"), work) == (0, b"", b"")
     for fixture in ("growable-arrays.dew", *BYTE_PROBES):
-        mod = build(fixture, "--fixture-host") if fixture in (GENERAL_ARRAYS_PROBE, REF_HOIST_PROBE) else build(fixture)
-        expected_status = 0 if fixture in (GENERAL_ARRAYS_PROBE, REF_HOIST_PROBE) else 42
+        mod = build(fixture, "--fixture-host") if fixture in (GENERAL_ARRAYS_PROBE, REF_HOIST_PROBE, COPY_ELISION_PROBE) else build(fixture)
+        expected_status = 0 if fixture in (GENERAL_ARRAYS_PROBE, REF_HOIST_PROBE, COPY_ELISION_PROBE) else 42
         assert run_wasi(engine, mod, work) == (expected_status, b"", b"")
+        if fixture == COPY_ELISION_PROBE:
+            wasm_ir = execute(args.dew, "-Dtarget=wasm32-wasi", "--dump-ir", FIXTURES / COPY_ELISION_PROBE, capture=True).decode("utf-8", errors="replace")
+            for fn in ("elide_last_use_u32", "elide_last_use_u8", "elide_param_forward", "elide_recursive_param",
+                       "elide_mutually_exclusive_branches", "elide_loop_local_alloc", "elide_dead_borrow_before_move",
+                       "elide_callee_returns_param", "elide_struct_field_init", "elide_from_callee_return"):
+                start = wasm_ir.find(f"func {fn}:")
+                assert start != -1, f"wasm32/{fn}: missing in IR"
+                nxt = wasm_ir.find("\nfunc ", start + 1)
+                sec = wasm_ir[start:] if nxt == -1 else wasm_ir[start:nxt]
+                assert "object.copy" not in sec, f"wasm32/{fn}: expected 0 object.copy:\n{sec}"
+            assert run_wasi(engine, mod, work, 1) == (70, b"", EXPIRED)
+            assert run_wasi(engine, mod, work, 2) == (70, b"", OOB_TRAP)
         if fixture == GENERAL_ARRAYS_PROBE:
             assert run_wasi(engine, mod, work, 1) == (70, b"", OOB_TRAP)
             assert run_wasi(engine, mod, work, 2) == (70, b"", OOB_TRAP)

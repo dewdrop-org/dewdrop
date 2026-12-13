@@ -1,0 +1,684 @@
+// Target-agnostic last-use OP_OBJECT_COPY elision and empty call-bracket
+// OP_SCRATCH_MARK/OP_SCRATCH_RESTORE cleanup on normalized, OP_DEBUG-free SSA tapes.
+//
+// Soundness invariants:
+// 1. Only elides `c = OP_OBJECT_COPY(src)` when `src` has uniquely-owned scratch-slot
+//    provenance (SVC_ARRAY_NEW, SVC_ARRAY_NEW_U8, non-arena OP_OBJECT_ALLOC,
+//    owned-array OP_OBJECT_COPY, or non-sret OP_PARAM of owned array / tuple / plain struct).
+//    Never elides OP_OBJECT_LOAD, SVC_VIEW_OPEN, arena objects, slices, or phis.
+// 2. Every use of `src` in the function must be a non-aliasing direct operation, an
+//    aggregate-return sret destination, a MOD_EFFECT_RO_AGG call arg, an OP_OBJECT_COPY,
+//    or a tracked borrow (SVC_ARRAY_BORROW / SVC_ARRAY_REF). Any other use taints `src`.
+// 3. Every tracked borrow `b` of `src` must never escape (only direct view/ref runtime
+//    receivers or non-escaping scalar-return/scalar-element calls) AND must be dead at `c`
+//    according to exact backward CFG liveness.
+// 4. `src` itself must be dead strictly after `c` according to exact backward CFG liveness
+//    (automatically forbidding same-call aliasing `foo(a, a)`, later uses, and loop-carried
+//    re-execution across backedges, while allowing loop-local allocations and mutually
+//    exclusive branch last-uses).
+// 5. Because `slot(src) < slot(copy)` strictly under LIFO scratch allocation, transferring
+//    `src` never causes use-after-reclaim and strictly reduces peak scratch slot pressure.
+// 6. Runs on the normalized, OP_DEBUG-free tape so `--opt=release` and
+//    `--opt=release --debug-info=full` make byte-identical decisions; any rewrites are
+//    compacted via `normalize_tape_with_debug` to keep `dbg` anchors/values exact.
+
+const CE_FLAG_CHANGED: U32 = 1
+const CE_FLAG_HAS_COPY: U32 = 2
+const CE_FLAG_HAS_RESTORE: U32 = 4
+
+fn ce_valid_row(addr: U32, end: U32) -> Bool {
+    addr >= TAPE_FIRST_ROW && addr < end && row_index(addr) * TAPE_STRIDE == addr
+}
+
+fn ce_is_pure_scalar_ty(module: Words, ty: U32) -> Bool {
+    let eff = repr_type(module, ty);
+    !is_aggregate_repr(module, eff) && !array_reference(eff)
+}
+
+fn ce_param_cannot_store_ref(module: Words, pty: U32) -> Bool {
+    let eff = repr_type(module, pty);
+    if !is_aggregate_repr(module, eff) && !array_reference(eff) { return true; }
+    if owned_array(eff) || array_view(eff) {
+        return ce_is_pure_scalar_ty(module, array_element_in(module, eff));
+    }
+    if element_reference(eff) {
+        return eff >= TY_REF_BASE && ce_is_pure_scalar_ty(module, eff - TY_REF_BASE);
+    }
+    false
+}
+
+fn ce_call_cannot_escape_borrow(module: Words, callee: U32) -> Bool {
+    let kind = module[callee + MOD_FN_KIND];
+    if kind == MOD_KIND_EXTERN && !trusted_stdlib_extern(module, callee) { return false; }
+    if !ce_is_pure_scalar_ty(module, module[callee + MOD_FN_RETURN_TYPE]) { return false; }
+    let arity = module[callee + MOD_FN_ARITY];
+    var ord = 0u32;
+    while ord < arity {
+        if !ce_param_cannot_store_ref(module, parameter_type(module, callee, ord)) {
+            return false;
+        }
+        ord = ord + 1;
+    }
+    true
+}
+
+fn ce_is_owned_producer(tape: Words, module: Words, src: U32) -> Bool {
+    let end = tape.length;
+    if !ce_valid_row(src, end) { return false; }
+    if src == tape[4] { return false; }
+    let sop = tape[src];
+    let sty = tape[src + 6];
+    let eff = repr_type(module, sty);
+    if sop == OP_RUNTIME_CALL {
+        let svc = tape[src + 1] & RUNTIME_SVC_MASK;
+        return svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8;
+    }
+    if sop == OP_OBJECT_ALLOC {
+        return (tape[src + 1] & 512u32) == 0u32 && !shape_has_owned_array_ty(module, eff);
+    }
+    if sop == OP_OBJECT_COPY {
+        return owned_array(eff);
+    }
+    if sop == OP_PARAM {
+        if owned_array(eff) { return true; }
+        if eff >= TY_TUPLE_BASE && eff < TY_NOMINAL_BASE { return true; }
+        if eff >= TY_NOMINAL_BASE && eff < TY_FIXED_BYTES_BASE {
+            let shape = eff - TY_NOMINAL_BASE;
+            return module[shape + MOD_FN_KIND] == MOD_KIND_STRUCT && !shape_has_owned_array_ty(module, eff);
+        }
+        return false;
+    }
+    false
+}
+
+fn ce_src_allowed_rt_svc(svc: U32) -> Bool {
+    svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 ||
+        svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_GET64 ||
+        svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+        svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+        svc == SVC_ARRAY_GET_WORDS || svc == SVC_ARRAY_SET_WORDS ||
+        svc == SVC_ARRAY_PUSH_WORDS
+}
+
+fn ce_borrow_allowed_rt_svc(svc: U32) -> Bool {
+    svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64 ||
+        svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64 ||
+        svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 ||
+        svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64 ||
+        svc == SVC_REF_GET32 || svc == SVC_REF_GET64 ||
+        svc == SVC_REF_SET32 || svc == SVC_REF_SET64
+}
+
+fn ce_push_use(heads: Words, pool: Words, item_id: U32, blk_cidx: U64) -> Unit {
+    let idx = pool.length;
+    pool.push(u32_low(blk_cidx));
+    pool.push(u32_high(blk_cidx));
+    pool.push(heads[item_id]);
+    heads[item_id] = idx + 1;
+}
+
+// Compute exact CFG live-out flags for a single-definition SSA value defined in
+// `eff_def_blk` (U32_MAX for OP_PARAM so even a block-0 backedge stays conservative)
+// with uses stored in `heads[item_id]` / `pool`. Writes stamp `live_stamp` into
+// `live_out[b]` for every block `b` where the value is live-out.
+fn ce_mark_live_out(
+    ctx: Words,
+    heads: Words,
+    pool: Words,
+    item_def: U64,
+    stamps: U64,
+    scratch: Words
+) -> Unit {
+    // scratch layout: [0..n_blks) = live_in stamps, [n_blks..2*n_blks) = live_out stamps,
+    // [2*n_blks..3*n_blks) = worklist queue.
+    let item_id = u32_low(item_def);
+    let eff_def_blk = u32_high(item_def);
+    let def_cidx = u32_low(stamps);
+    let stamp = u32_high(stamps);
+    let n_blks = ctx[SL_CTX_N_BLKS];
+    let phead_off = ctx[SL_CTX_PRED_HEAD_OFF];
+    let pblk_off = ctx[SL_CTX_PRED_BLK_OFF];
+    let pnext_off = ctx[SL_CTX_PRED_NEXT_OFF];
+    let lo_off = n_blks;
+    let wl_off = n_blks << 1;
+
+    var wl_len = 0u32;
+    var cur = heads[item_id];
+    while cur != 0 {
+        let pi = cur - 1;
+        let ub = pool[pi];
+        var need = ub != eff_def_blk;
+        if !need {
+            need = pool[pi + 1] < def_cidx;
+        }
+        if need && scratch[ub] != stamp {
+            scratch[ub] = stamp;
+            scratch[wl_off + wl_len] = ub;
+            wl_len = wl_len + 1;
+        }
+        cur = pool[pi + 2];
+    }
+
+    var wi = 0u32;
+    while wi < wl_len {
+        let cb = scratch[wl_off + wi];
+        wi = wi + 1;
+        var pe = ctx[phead_off + cb];
+        while pe != 0 {
+            let pb = ctx[pblk_off + pe - 1];
+            scratch[lo_off + pb] = stamp;
+            if pb != eff_def_blk && scratch[pb] != stamp {
+                scratch[pb] = stamp;
+                scratch[wl_off + wl_len] = pb;
+                wl_len = wl_len + 1;
+            }
+            pe = ctx[pnext_off + pe - 1];
+        }
+    }
+}
+
+fn ce_is_live_after(
+    heads: Words,
+    pool: Words,
+    scratch: Words,
+    item_stamp: U64,
+    query: U64,
+    nblks_inc: U64
+) -> Bool {
+    let item_id = u32_low(item_stamp);
+    let stamp = u32_high(item_stamp);
+    let q_blk = u32_low(query);
+    let q_cidx = u32_high(query);
+    let n_blks = u32_low(nblks_inc);
+    let inclusive = u32_high(nblks_inc) != 0u32;
+    if scratch[n_blks + q_blk] == stamp { return true; }
+    var cur = heads[item_id];
+    while cur != 0 {
+        let pi = cur - 1;
+        let ub = pool[pi];
+        if ub == q_blk {
+            let uc = pool[pi + 1];
+            if if inclusive { uc >= q_cidx } else { uc > q_cidx } { return true; }
+        }
+        cur = pool[pi + 2];
+    }
+    false
+}
+
+fn ce_cleanup_empty_call_marks(tape: Words, module: Words, ctx: Words) -> U32 {
+    let end = tape.length;
+    let n_rows = row_index(end);
+    let rblk_off = ctx[SL_CTX_ROW_BLK_OFF];
+
+    let mark_uses_buf: Array<U32> = [];
+    let mark_uses = &mark_uses_buf;
+    append_zero_words(mark_uses, n_rows);
+
+    var r = TAPE_FIRST_ROW;
+    while r < end {
+        if tape[r] == OP_SCRATCH_RESTORE {
+            let m = tape[r + 1];
+            if ce_valid_row(m, end) && tape[m] == OP_SCRATCH_MARK {
+                let mi = row_index(m);
+                mark_uses[mi] = mark_uses[mi] + 1;
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    var removed = 0u32;
+    r = TAPE_FIRST_ROW;
+    while r < end {
+        if tape[r] == OP_SCRATCH_RESTORE {
+            let m = tape[r + 1];
+            if ce_valid_row(m, end) && m < r && tape[m] == OP_SCRATCH_MARK &&
+                mark_uses[row_index(m)] == 1u32 &&
+                ctx[rblk_off + row_index(m)] == ctx[rblk_off + row_index(r)] {
+                var ok = true;
+                var saw_elided_copy = false;
+                var scan = m + TAPE_STRIDE;
+                while scan < r {
+                    let sop = tape[scan];
+                    if sop == OP_ALIAS {
+                        saw_elided_copy = true;
+                    } else if sop == OP_ARG_LINK || sop == OP_TOMBSTONE || sop == OP_REBRAND || sop == OP_PLANNER_BARRIER {
+                        // Safe inert/metadata row between mark and restore.
+                    } else if sop == OP_CALL {
+                        let callee = tape[scan + 1];
+                        if module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                    scan = scan + TAPE_STRIDE;
+                }
+                if ok && saw_elided_copy {
+                    var k = 0u32;
+                    while k < TAPE_STRIDE {
+                        tape[m + k] = 0u32;
+                        tape[r + k] = 0u32;
+                        k = k + 1;
+                    }
+                    tape[m] = OP_TOMBSTONE;
+                    tape[r] = OP_TOMBSTONE;
+                    removed = removed + 1;
+                }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    removed
+}
+
+fn ce_scan_remaining_flags(tape: Words) -> U32 {
+    let end = tape.length;
+    var has_copy = false;
+    var has_restore = false;
+    var batch = TAPE_FIRST_ROW;
+    let query_mask = MASK_OP_OBJECT_COPY | MASK_OP_SCRATCH_RESTORE;
+    while batch < end && (!has_copy || !has_restore) {
+        var m = tape_row_mask(tape, batch, query_mask, 0u64, U32_MAX);
+        var r = batch;
+        while m != 0u32 {
+            if (m & 1u32) != 0u32 {
+                let op = tape[r];
+                if op == OP_OBJECT_COPY { has_copy = true; }
+                else if op == OP_SCRATCH_RESTORE { has_restore = true; }
+            }
+            m = m >> 1u32;
+            r = r + TAPE_STRIDE;
+        }
+        batch = batch + ROW_MASK_BATCH_WORDS;
+    }
+    (if has_copy { CE_FLAG_HAS_COPY } else { 0u32 }) | (if has_restore { CE_FLAG_HAS_RESTORE } else { 0u32 })
+}
+
+// Returns u32_pair(new_result_node, flags) where flags combines CE_FLAG_*.
+fn elide_last_use_copies(tape: Words, module: Words, result_in: U32, dbg: Words) -> U64 {
+    let end = tape.length;
+    if end <= TAPE_FIRST_ROW || freestanding_module(module) {
+        return u32_pair(result_in, 0u32);
+    }
+
+    // Fast-skip functions with zero OP_OBJECT_COPY rows (zero allocations).
+    var has_any_copy = false;
+    var fbatch = TAPE_FIRST_ROW;
+    while fbatch < end {
+        if tape_row_mask(tape, fbatch, MASK_OP_OBJECT_COPY, 0u64, U32_MAX) != 0u32 {
+            has_any_copy = true;
+            break;
+        }
+        fbatch = fbatch + ROW_MASK_BATCH_WORDS;
+    }
+    if !has_any_copy { return u32_pair(result_in, 0u32); }
+
+    let n_rows = row_index(end);
+    let copy_rows_buf: Array<U32> = [];
+    let src_rows_buf: Array<U32> = [];
+    let src_map_buf: Array<U32> = [];
+    let copy_rows = &copy_rows_buf;
+    let src_rows = &src_rows_buf;
+    let src_map = &src_map_buf;
+    append_zero_words(src_map, n_rows);
+
+    var r = TAPE_FIRST_ROW;
+    while r < end {
+        if tape[r] == OP_OBJECT_COPY {
+            let src = tape[r + 1];
+            if ce_is_owned_producer(tape, module, src) && tape[r + 6] == tape[src + 6] {
+                copy_rows.push(r);
+                let sri = row_index(src);
+                if src_map[sri] == 0u32 {
+                    src_rows.push(src);
+                    src_map[sri] = src_rows.length;
+                }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if copy_rows.length == 0u32 { return u32_pair(result_in, 0u32); }
+
+    let n_srcs = src_rows.length;
+    let src_bad_buf: Array<U32> = [];
+    let src_use_heads_buf: Array<U32> = [];
+    let use_pool_buf: Array<U32> = [];
+    let borrow_rows_buf: Array<U32> = [];
+    let borrow_src_buf: Array<U32> = [];
+    let borrow_map_buf: Array<U32> = [];
+    let src_bad = &src_bad_buf;
+    let src_use_heads = &src_use_heads_buf;
+    let use_pool = &use_pool_buf;
+    let borrow_rows = &borrow_rows_buf;
+    let borrow_src = &borrow_src_buf;
+    let borrow_map = &borrow_map_buf;
+    append_zero_words(src_bad, n_srcs);
+    append_zero_words(src_use_heads, n_srcs);
+    append_zero_words(borrow_map, n_rows);
+
+    // Build target-agnostic CFG & compact indices once.
+    let ctx_buf: Array<U32> = [];
+    let ctx = &ctx_buf;
+    sl_build_cfg(tape, result_in, ctx);
+    let cidx_off = ctx[SL_CTX_ROW_CIDX_OFF];
+    let rblk_off = ctx[SL_CTX_ROW_BLK_OFF];
+    let n_blks = ctx[SL_CTX_N_BLKS];
+    let n_cidx = ctx[SL_CTX_N_CIDX];
+
+    // Record fallthrough result_in use if it references a candidate src.
+    if ce_valid_row(result_in, end) {
+        let rs_id1 = src_map[row_index(result_in)];
+        if rs_id1 != 0u32 {
+            ce_push_use(src_use_heads, use_pool, rs_id1 - 1, u32_pair(n_blks - 1, n_cidx + 1));
+        }
+    }
+
+    // Pass 1: Collect and classify every use of every candidate src.
+    r = TAPE_FIRST_ROW;
+    var ri = 1u32;
+    while r < end {
+        let op = tape[r];
+        let rb = ctx[rblk_off + ri];
+        let rc = ctx[cidx_off + ri];
+        let pos = u32_pair(rb, rc);
+        if op == OP_CALL {
+            let callee = tape[r + 1];
+            let callee_arity = module[callee + MOD_FN_ARITY];
+            let callee_ro = (module[callee + MOD_FN_EFFECTS] & MOD_EFFECT_RO_AGG) != 0u32;
+            let callee_agg_ret = module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN &&
+                is_aggregate_repr(module, module[callee + MOD_FN_RETURN_TYPE]);
+            var arg = tape[r + 2];
+            var ord = 0u32;
+            while arg != 0u32 {
+                let av = tape[arg + 1];
+                if ce_valid_row(av, end) {
+                    let sid1 = src_map[row_index(av)];
+                    if sid1 != 0u32 {
+                        let sid = sid1 - 1;
+                        ce_push_use(src_use_heads, use_pool, sid, pos);
+                        let is_sret_dst = callee_agg_ret && ord == callee_arity;
+                        let is_ro_arg = callee_ro && ord < callee_arity;
+                        if !is_sret_dst && !is_ro_arg {
+                            src_bad[sid] = 1u32;
+                        }
+                    }
+                }
+                arg = tape[arg + 2];
+                ord = ord + 1;
+            }
+            if tape[r + 5] >= U32_SIGN_BIT && (tape[r + 6] < TY_VEC_FIRST || tape[r + 6] > TY_VEC_LAST) {
+                let dv = tape[r + 5] & U32_LOW31_MASK;
+                if ce_valid_row(dv, end) {
+                    let sid1 = src_map[row_index(dv)];
+                    if sid1 != 0u32 {
+                        src_bad[sid1 - 1] = 1u32;
+                    }
+                }
+            }
+        } else if op == OP_RUNTIME_CALL {
+            let svc = tape[r + 1] & RUNTIME_SVC_MASK;
+            let is_direct_ok = ce_src_allowed_rt_svc(svc);
+            let is_borrow = svc == SVC_ARRAY_BORROW || svc == SVC_ARRAY_REF;
+            var arg = tape[r + 2];
+            var ord = 0u32;
+            while arg != 0u32 {
+                let av = tape[arg + 1];
+                if ce_valid_row(av, end) {
+                    let sid1 = src_map[row_index(av)];
+                    if sid1 != 0u32 {
+                        let sid = sid1 - 1;
+                        ce_push_use(src_use_heads, use_pool, sid, pos);
+                        if ord == 0u32 && is_direct_ok {
+                            // Direct non-aliasing array runtime op on receiver.
+                        } else if ord == 0u32 && is_borrow {
+                            if borrow_map[ri] == 0u32 {
+                                borrow_rows.push(r);
+                                borrow_src.push(sid);
+                                borrow_map[ri] = borrow_rows.length;
+                            }
+                        } else {
+                            src_bad[sid] = 1u32;
+                        }
+                    }
+                }
+                arg = tape[arg + 2];
+                ord = ord + 1;
+            }
+        } else if packed_mem_op(op) || native_effect_op(op) {
+            var arg = tape[r + 2];
+            while arg != 0u32 {
+                let av = tape[arg + 1];
+                if ce_valid_row(av, end) {
+                    let sid1 = src_map[row_index(av)];
+                    if sid1 != 0u32 { src_bad[sid1 - 1] = 1u32; }
+                }
+                arg = tape[arg + 2];
+            }
+        } else if op != OP_ARG_LINK && op != OP_BLOCK && op != OP_PHI &&
+            op != OP_CONST && op != OP_PARAM && op != OP_TOMBSTONE && op != OP_MATCH_ENTRY {
+            let vmask = norm_value_mask(tape, r, op);
+            var field = 1u32;
+            while (vmask >> field) != 0u32 {
+                if (vmask & (1u32 << field)) != 0u32 {
+                    let uv = tape[r + field];
+                    if ce_valid_row(uv, end) {
+                        let sid1 = src_map[row_index(uv)];
+                        if sid1 != 0u32 {
+                            let sid = sid1 - 1;
+                            ce_push_use(src_use_heads, use_pool, sid, pos);
+                            var ok_use = false;
+                            if op == OP_OBJECT_COPY && field == 1u32 {
+                                ok_use = true;
+                            } else if op == OP_OBJECT_LOAD && field == 1u32 {
+                                ok_use = ce_is_pure_scalar_ty(module, tape[r + 6]);
+                            } else if op == OP_OBJECT_STORE && field == 1u32 && tape[r + 2] != uv {
+                                ok_use = true;
+                            } else if op == OP_OBJECT_REPLACE {
+                                ok_use = true;
+                            } else if op == OP_OBJECT_REGION {
+                                ok_use = !shape_has_owned_array_ty(module, tape[uv + 6]);
+                            }
+                            if !ok_use { src_bad[sid] = 1u32; }
+                        }
+                    }
+                }
+                field = field + 1;
+            }
+        }
+        r = r + TAPE_STRIDE;
+        ri = ri + 1;
+    }
+
+    // Pass 2: If any candidate src had tracked borrows, validate all uses of those borrows.
+    let n_borrows = borrow_rows.length;
+    let borrow_use_heads_buf: Array<U32> = [];
+    let borrow_use_heads = &borrow_use_heads_buf;
+    if n_borrows != 0u32 {
+        append_zero_words(borrow_use_heads, n_borrows);
+        if ce_valid_row(result_in, end) {
+            let b_id1 = borrow_map[row_index(result_in)];
+            if b_id1 != 0u32 {
+                src_bad[borrow_src[b_id1 - 1]] = 1u32;
+            }
+        }
+        r = TAPE_FIRST_ROW;
+        ri = 1u32;
+        while r < end {
+            let op = tape[r];
+            let rb = ctx[rblk_off + ri];
+            let rc = ctx[cidx_off + ri];
+            let pos = u32_pair(rb, rc);
+            if op == OP_CALL {
+                let callee = tape[r + 1];
+                let call_ok = ce_call_cannot_escape_borrow(module, callee);
+                var arg = tape[r + 2];
+                while arg != 0u32 {
+                    let av = tape[arg + 1];
+                    if ce_valid_row(av, end) {
+                        let bid1 = borrow_map[row_index(av)];
+                        if bid1 != 0u32 {
+                            let bid = bid1 - 1;
+                            ce_push_use(borrow_use_heads, use_pool, bid, pos);
+                            if !call_ok { src_bad[borrow_src[bid]] = 1u32; }
+                        }
+                    }
+                    arg = tape[arg + 2];
+                }
+                if tape[r + 5] >= U32_SIGN_BIT && (tape[r + 6] < TY_VEC_FIRST || tape[r + 6] > TY_VEC_LAST) {
+                    let dv = tape[r + 5] & U32_LOW31_MASK;
+                    if ce_valid_row(dv, end) {
+                        let bid1 = borrow_map[row_index(dv)];
+                        if bid1 != 0u32 { src_bad[borrow_src[bid1 - 1]] = 1u32; }
+                    }
+                }
+            } else if op == OP_RUNTIME_CALL {
+                let svc = tape[r + 1] & RUNTIME_SVC_MASK;
+                let rt_ok = ce_borrow_allowed_rt_svc(svc);
+                var arg = tape[r + 2];
+                var ord = 0u32;
+                while arg != 0u32 {
+                    let av = tape[arg + 1];
+                    if ce_valid_row(av, end) {
+                        let bid1 = borrow_map[row_index(av)];
+                        if bid1 != 0u32 {
+                            let bid = bid1 - 1;
+                            ce_push_use(borrow_use_heads, use_pool, bid, pos);
+                            if !(ord == 0u32 && rt_ok) { src_bad[borrow_src[bid]] = 1u32; }
+                        }
+                    }
+                    arg = tape[arg + 2];
+                    ord = ord + 1;
+                }
+            } else if packed_mem_op(op) || native_effect_op(op) {
+                var arg = tape[r + 2];
+                while arg != 0u32 {
+                    let av = tape[arg + 1];
+                    if ce_valid_row(av, end) {
+                        let bid1 = borrow_map[row_index(av)];
+                        if bid1 != 0u32 { src_bad[borrow_src[bid1 - 1]] = 1u32; }
+                    }
+                    arg = tape[arg + 2];
+                }
+            } else if op != OP_ARG_LINK && op != OP_BLOCK && op != OP_PHI &&
+                op != OP_CONST && op != OP_PARAM && op != OP_TOMBSTONE && op != OP_MATCH_ENTRY {
+                let vmask = norm_value_mask(tape, r, op);
+                var field = 1u32;
+                while (vmask >> field) != 0u32 {
+                    if (vmask & (1u32 << field)) != 0u32 {
+                        let uv = tape[r + field];
+                        if ce_valid_row(uv, end) {
+                            let bid1 = borrow_map[row_index(uv)];
+                            if bid1 != 0u32 {
+                                src_bad[borrow_src[bid1 - 1]] = 1u32;
+                            }
+                        }
+                    }
+                    field = field + 1;
+                }
+            }
+            r = r + TAPE_STRIDE;
+            ri = ri + 1;
+        }
+    }
+
+    // Group copies by src and borrows by src for O(1) per-src evaluation.
+    let copy_elide_buf: Array<U32> = [];
+    let copy_elide = &copy_elide_buf;
+    append_zero_words(copy_elide, copy_rows.length);
+
+    let liveness_scratch_buf: Array<U32> = [];
+    let liveness_scratch = &liveness_scratch_buf;
+    append_zero_words(liveness_scratch, n_blks * 3);
+    var stamp = 0u32;
+
+    // Pass 3: For each non-tainted src, compute exact CFG live-out for src and each of
+    // its borrows, and decide every candidate copy of src simultaneously on the original CFG.
+    var sid = 0u32;
+    while sid < n_srcs {
+        if src_bad[sid] == 0u32 {
+            let srow = src_rows[sid];
+            let sri = row_index(srow);
+            let eff_def_blk = if tape[srow] == OP_PARAM { U32_MAX } else { ctx[rblk_off + sri] };
+            let def_cidx = ctx[cidx_off + sri];
+            stamp = stamp + 1;
+            ce_mark_live_out(ctx, src_use_heads, use_pool, u32_pair(sid, eff_def_blk), u32_pair(def_cidx, stamp), liveness_scratch);
+
+            // First filter candidate copies of `srow` by src liveness.
+            var any_surviving = false;
+            var ci = 0u32;
+            while ci < copy_rows.length {
+                let crow = copy_rows[ci];
+                if tape[crow + 1] == srow {
+                    let cri = row_index(crow);
+                    let q_blk = ctx[rblk_off + cri];
+                    let q_cidx = ctx[cidx_off + cri];
+                    if !ce_is_live_after(src_use_heads, use_pool, liveness_scratch, u32_pair(sid, stamp), u32_pair(q_blk, q_cidx), u32_pair(n_blks, 0u32)) {
+                        copy_elide[ci] = 1u32;
+                        any_surviving = true;
+                    }
+                }
+                ci = ci + 1;
+            }
+
+            // Now reject any surviving copy where ANY borrow of `srow` is still live at `crow`.
+            if any_surviving && n_borrows != 0u32 {
+                var bid = 0u32;
+                while bid < n_borrows {
+                    if borrow_src[bid] == sid {
+                        let brow = borrow_rows[bid];
+                        let bri = row_index(brow);
+                        let b_def_blk = ctx[rblk_off + bri];
+                        let b_def_cidx = ctx[cidx_off + bri];
+                        stamp = stamp + 1;
+                        ce_mark_live_out(ctx, borrow_use_heads, use_pool, u32_pair(bid, b_def_blk), u32_pair(b_def_cidx, stamp), liveness_scratch);
+                        ci = 0u32;
+                        while ci < copy_rows.length {
+                            if copy_elide[ci] != 0u32 && tape[copy_rows[ci] + 1] == srow {
+                                let cri = row_index(copy_rows[ci]);
+                                let q_blk = ctx[rblk_off + cri];
+                                let q_cidx = ctx[cidx_off + cri];
+                                if ce_is_live_after(borrow_use_heads, use_pool, liveness_scratch, u32_pair(bid, stamp), u32_pair(q_blk, q_cidx), u32_pair(n_blks, 1u32)) {
+                                    copy_elide[ci] = 0u32;
+                                }
+                            }
+                            ci = ci + 1;
+                        }
+                    }
+                    bid = bid + 1;
+                }
+            }
+        }
+        sid = sid + 1;
+    }
+
+    // Pass 4: Rewrite elided OP_OBJECT_COPY rows to OP_ALIAS(src).
+    var elided_count = 0u32;
+    var ci = 0u32;
+    while ci < copy_rows.length {
+        if copy_elide[ci] != 0u32 {
+            let crow = copy_rows[ci];
+            let srow = tape[crow + 1];
+            tape[crow] = OP_ALIAS;
+            tape[crow + 1] = srow;
+            tape[crow + 2] = 0u32;
+            tape[crow + 3] = 0u32;
+            tape[crow + 4] = 0u32;
+            tape[crow + 5] = 0u32;
+            elided_count = elided_count + 1;
+        }
+        ci = ci + 1;
+    }
+
+    if elided_count == 0u32 { return u32_pair(result_in, 0u32); }
+
+    // Pass 5: Tombstone call-argument OP_SCRATCH_MARK/OP_SCRATCH_RESTORE brackets that now
+    // contain zero allocations.
+    let _ = ce_cleanup_empty_call_marks(tape, module, ctx);
+
+    // Pass 6: Compact aliases and tombstones in one linear pass, updating `dbg` side-table.
+    let new_result = normalize_tape_with_debug(tape, result_in, dbg);
+    let rem_flags = ce_scan_remaining_flags(tape);
+    u32_pair(new_result, CE_FLAG_CHANGED | rem_flags)
+}
