@@ -1,0 +1,326 @@
+freestanding;
+
+// Canonical RV64 S-mode bare-metal "Hello Kernel" fixture for OpenSBI + Sv39.
+//
+// Compile & link with:
+//   build/dewdrop-dew -Dtarget=riscv64 -Dos=none -Dprofile=kernel -Dper_hart=tp \
+//       fixtures/kernel/rv64_sbi_hello.dew runtime/foundation/per_hart_scratch.dew \
+//       > build/rv64_sbi_hello.o
+//   clang --target=riscv64-linux-gnu -march=rv64imafd_zicsr_zifencei -mabi=lp64d \
+//       -c boot/rv64_sbi_entry.S -o build/rv64_sbi_entry.o
+//   build/dewlink build/rv64_sbi_entry.o build/rv64_sbi_hello.o \
+//       -o build/rv64_sbi_hello.elf --target riscv64 --os none --text-base 0x80200000
+//   llvm-objcopy -O binary build/rv64_sbi_hello.elf build/rv64_sbi_hello.bin
+
+extern "dew.platform" {
+    fn sbi_ecall(arg0: U64, arg1: U64, arg2: U64, fid: U64, eid: U64) -> I64 = "sbi_ecall";
+}
+
+// OpenSBI Extension / Function IDs
+const SBI_EID_LEGACY_PUTCHAR: U64 = 0x01u64
+const SBI_EID_LEGACY_SHUTDOWN: U64 = 0x08u64
+const SBI_EID_DBCN: U64 = 0x4442434Eu64
+const SBI_FID_DBCN_WRITE_BYTE: U64 = 2u64
+const SBI_EID_SRST: U64 = 0x53525354u64
+const SBI_FID_SRST_RESET: U64 = 0u64
+const SBI_SRST_TYPE_SHUTDOWN: U64 = 0u64
+const SBI_SRST_REASON_NONE: U64 = 0u64
+const SBI_SRST_REASON_FAILURE: U64 = 1u64
+
+// RISC-V S-mode CSR addresses
+const CSR_SSTATUS: U32 = 0x100u32
+const CSR_STVEC: U32 = 0x105u32
+const CSR_SATP: U32 = 0x180u32
+
+// Sv39 SATP and Level-2 1 GiB gigapage PTE constants
+const SV39_MODE: U64 = 8u64
+const SV39_PTE_RW_AD: U64 = 0xC7u64   // V | R | W | A | D
+const SV39_PTE_RWX_AD: U64 = 0xCFu64  // V | R | W | X | A | D
+const SV39_GIGAPAGE_MASK: U64 = 0x00FF_FFFF_C000_0000u64
+const SV39_PPN_MASK: U64 = 0x0000_0FFF_FFFF_FFFFu64
+
+// RISC-V S-mode exception cause for `ebreak`
+const SCAUSE_BREAKPOINT: U64 = 3u64
+
+#section(".rodata.boot")
+pub static RV64_KERNEL_MAGIC: U32 = 0x4445574Bu32
+
+// 4 KiB-aligned Sv39 root page table (512 x 8-byte entries, zeroed by _start).
+#align(4096)
+#section(".bss.page_tables")
+pub static mut SV39_ROOT_PT: [U64; 512] = zeroed
+
+// 64-byte-aligned compact (4 KiB, 36-slot) per-hart and ISR scratch contexts.
+#align(64)
+static mut HART0_SCRATCH_CTX: [U8; 4096] = zeroed
+
+#align(64)
+static mut ISR_SCRATCH_CTX: [U8; 4096] = zeroed
+
+static mut SBI_USE_LEGACY_PUTC: U32 = zeroed
+static mut TRAP_COUNT: U64 = zeroed
+static mut TRAP_LAST_CAUSE: U64 = zeroed
+static mut TRAP_ISR_BALANCED: U64 = zeroed
+
+fn sbi_putc(ch: U64) -> Unit {
+    let byte = ch & 0xFFu64;
+    if unsafe { raw_read::<U32>(addr_of(SBI_USE_LEGACY_PUTC)) } == 0u32 {
+        let err = sbi_ecall(byte, 0u64, 0u64, SBI_FID_DBCN_WRITE_BYTE, SBI_EID_DBCN);
+        if err == 0i64 { return; }
+        unsafe { raw_write::<U32>(addr_of_mut(SBI_USE_LEGACY_PUTC), 1u32); }
+    }
+    let _ = sbi_ecall(byte, 0u64, 0u64, 0u64, SBI_EID_LEGACY_PUTCHAR);
+}
+
+fn sbi_put4(a: U32, b: U32, c: U32, d: U32) -> Unit {
+    if a == 0u32 { return; }
+    sbi_putc(u64_from_u32(a));
+    if b == 0u32 { return; }
+    sbi_putc(u64_from_u32(b));
+    if c == 0u32 { return; }
+    sbi_putc(u64_from_u32(c));
+    if d == 0u32 { return; }
+    sbi_putc(u64_from_u32(d));
+}
+
+fn sbi_put_hex(val: U64) -> Unit {
+    sbi_put4('0', 'x', 0u32, 0u32);
+    var shift = 60u64;
+    var i = 0u32;
+    while i < 16u32 {
+        let nib = (val >> shift) & 0xFu64;
+        let ch = if nib < 10u64 { 48u64 + nib } else { 87u64 + nib };
+        sbi_putc(ch);
+        shift = shift - 4u64;
+        i = i + 1u32;
+    }
+}
+
+fn sbi_put_dec(val: U64) -> Unit {
+    if val == 0u64 {
+        sbi_putc(48u64);
+        return;
+    }
+    var buf: [U8; 20] = zeroed;
+    let base = addr_of_mut(buf);
+    var n = val;
+    var count = 0u32;
+    while n > 0u64 {
+        let q = n / 10u64;
+        let rem = n - q * 10u64;
+        unsafe { raw_write::<U8>(base + usize_from_u32(count), u8_from_u32_trunc(48u32 + u32_from_u64_trunc(rem))); }
+        count = count + 1u32;
+        n = q;
+    }
+    while count > 0u32 {
+        count = count - 1u32;
+        let ch = unsafe { raw_read::<U8>(base + usize_from_u32(count)) };
+        sbi_putc(u64_from_u8(ch));
+    }
+}
+
+fn sbi_shutdown(reason: U64) -> Unit {
+    let _ = sbi_ecall(SBI_SRST_TYPE_SHUTDOWN, reason, 0u64, SBI_FID_SRST_RESET, SBI_EID_SRST);
+    let _ = sbi_ecall(0u64, 0u64, 0u64, 0u64, SBI_EID_LEGACY_SHUTDOWN);
+    while true {
+        unsafe { wfi(); }
+    }
+}
+
+export fn k_print_banner() -> Unit {
+    // "Hello from Dewdrop RV64 S-mode kernel\n"
+    sbi_put4('H', 'e', 'l', 'l');
+    sbi_put4('o', ' ', 'f', 'r');
+    sbi_put4('o', 'm', ' ', 'D');
+    sbi_put4('e', 'w', 'd', 'r');
+    sbi_put4('o', 'p', ' ', 'R');
+    sbi_put4('V', '6', '4', ' ');
+    sbi_put4('S', '-', 'm', 'o');
+    sbi_put4('d', 'e', ' ', 'k');
+    sbi_put4('e', 'r', 'n', 'e');
+    sbi_put4('l', '\n', 0u32, 0u32);
+}
+
+// Compute a Level-2 (1 GiB gigapage) Sv39 leaf PTE for `phys_base`.
+// Bits [27:10] (PPN[1..0]) are guaranteed zero by masking to 1 GiB alignment.
+export fn k_sv39_gigapage_pte(phys_base: U64, flags: U64) -> U64 {
+    let aligned = phys_base & SV39_GIGAPAGE_MASK;
+    ((aligned >> 12u64) << 10u64) | flags
+}
+
+// Compute the `satp` CSR word for Sv39 (MODE=8, ASID=0, PPN=root_pt_phys>>12).
+export fn k_sv39_satp_value(root_pt_phys: U64) -> U64 {
+    (SV39_MODE << 60u64) | ((root_pt_phys >> 12u64) & SV39_PPN_MASK)
+}
+
+// Initialize and exercise the per-hart scratch context bound via `-Dper_hart=tp`.
+export fn k_verify_per_hart(hartid: U64) -> Bool {
+    let hart_ctx = u64_from_usize(addr_of_mut(HART0_SCRATCH_CTX));
+    let isr_ctx = u64_from_usize(addr_of_mut(ISR_SCRATCH_CTX));
+    if !ddf_hart_context_init(hart_ctx, 4096u64, hartid) { return false; }
+    if !ddf_hart_context_init(isr_ctx, 4096u64, hartid | 0x100u64) { return false; }
+
+    let _ = ddf_hart_context_bind(hart_ctx);
+    if ddf_hart_context_current() != hart_ctx { return false; }
+    if ddf_hart_id() != hartid { return false; }
+    if ddf_hart_slot_limit() != 36u32 { return false; }
+    if !ddf_hart_check_balanced() { return false; }
+
+    let mark = ddf_hart_mark();
+    let s0 = ddf_hart_scratch_alloc();
+    let b0 = ddf_hart_scratch_alloc_bytes();
+    let _ = ddf_hart_scratch_push32(s0, 0xDEADBEEFu32);
+    let _ = ddf_hart_scratch_push8(b0, 0x42u32);
+    if ddf_hart_scratch_get32(s0, 0u32) != 0xDEADBEEFu32 { return false; }
+    if ddf_hart_scratch_get8(b0, 0u32) != 0x42u32 { return false; }
+
+    if ddf_hart_recur_enter() != 1u32 { return false; }
+    if ddf_hart_recur_leave() != 0u32 { return false; }
+    let _ = ddf_hart_restore(mark);
+    ddf_hart_check_balanced()
+}
+
+// Override boot/rv64_sbi_entry.S weak `k_trap_handler`.
+// Handles synthetic `ebreak` (scause=3) using a dedicated ISR scratch context
+// and advances `sepc` by 4 bytes; shuts down cleanly on any unexpected trap.
+export fn k_trap_handler(scause: U64, sepc: U64, stval: U64) -> U64 {
+    unsafe { raw_write::<U64>(addr_of_mut(TRAP_LAST_CAUSE), scause); }
+    if scause == SCAUSE_BREAKPOINT {
+        let isr_ctx = u64_from_usize(addr_of_mut(ISR_SCRATCH_CTX));
+        let prev = ddf_hart_context_bind(isr_ctx);
+        let mark = ddf_hart_mark();
+        let slot = ddf_hart_scratch_alloc();
+        let _ = ddf_hart_scratch_push32(slot, 0xCAFE0001u32);
+        let ok = ddf_hart_scratch_get32(slot, 0u32) == 0xCAFE0001u32;
+        let _ = ddf_hart_restore(mark);
+        if ok && ddf_hart_check_balanced() {
+            unsafe { raw_write::<U64>(addr_of_mut(TRAP_ISR_BALANCED), 1u64); }
+        }
+        let _ = ddf_hart_context_bind(prev);
+        unsafe {
+            let prev_cnt = raw_read::<U64>(addr_of(TRAP_COUNT));
+            raw_write::<U64>(addr_of_mut(TRAP_COUNT), prev_cnt + 1u64);
+        }
+        return sepc + 4u64;
+    }
+
+    sbi_put4('t', 'r', 'a', 'p');
+    sbi_put4('_', 'e', 'r', 'r');
+    sbi_put4(' ', 'c', '=', 0u32);
+    sbi_put_hex(scause);
+    sbi_put4(' ', 'p', 'c', '=');
+    sbi_put_hex(sepc);
+    sbi_put4(' ', 'v', '=', 0u32);
+    sbi_put_hex(stval);
+    sbi_putc(10u64);
+    sbi_shutdown(SBI_SRST_REASON_FAILURE);
+    sepc
+}
+
+export fn kmain(hartid: U64, dtb_addr: U64) -> Unit {
+    k_print_banner();
+
+    sbi_put4('h', 'a', 'r', 't');
+    sbi_put4('=', 0u32, 0u32, 0u32);
+    sbi_put_hex(hartid);
+    sbi_put4(' ', 'd', 't', 'b');
+    sbi_put4('=', 0u32, 0u32, 0u32);
+    sbi_put_hex(dtb_addr);
+    sbi_putc(10u64);
+
+    // 1. Bind & verify per-hart scratch context (`-Dper_hart=tp`).
+    if !k_verify_per_hart(hartid) {
+        sbi_put4('h', 'a', 'r', 't');
+        sbi_put4('_', 'e', 'r', 'r');
+        sbi_putc(10u64);
+        sbi_shutdown(SBI_SRST_REASON_FAILURE);
+    }
+    sbi_put4('p', 'e', 'r', '_');
+    sbi_put4('h', 'a', 'r', 't');
+    sbi_put4('=', 'o', 'k', ' ');
+    sbi_put4('t', 'p', '=', 0u32);
+    sbi_put_hex(ddf_hart_context_current());
+    sbi_put4(' ', 's', 'l', 'o');
+    sbi_put4('t', 's', '=', 0u32);
+    sbi_put_dec(u64_from_u32(ddf_hart_slot_limit()));
+    sbi_putc(10u64);
+
+    // 2. Read S-mode CSRs before enabling Sv39.
+    let sstatus_val = unsafe { csrrs(CSR_SSTATUS, 0u64) };
+    let stvec_val = unsafe { csrrs(CSR_STVEC, 0u64) };
+    let satp_before = unsafe { csrrs(CSR_SATP, 0u64) };
+    sbi_put4('c', 's', 'r', ' ');
+    sbi_put4('s', 's', 't', '=');
+    sbi_put_hex(sstatus_val);
+    sbi_put4(' ', 's', 't', 'v');
+    sbi_put4('=', 0u32, 0u32, 0u32);
+    sbi_put_hex(stvec_val);
+    sbi_put4(' ', 's', 'a', 't');
+    sbi_put4('p', '0', '=', 0u32);
+    sbi_put_hex(satp_before);
+    sbi_putc(10u64);
+
+    // 3. Build Sv39 identity-mapped 1 GiB gigapages and activate satp (MODE=8).
+    let pt_phys = u64_from_usize(addr_of_mut(SV39_ROOT_PT));
+    if (pt_phys & 4095u64) != 0u64 {
+        sbi_put4('p', 't', '_', 'a');
+        sbi_put4('l', 'i', 'g', 'n');
+        sbi_putc(10u64);
+        sbi_shutdown(SBI_SRST_REASON_FAILURE);
+    }
+    let mmio_pte = k_sv39_gigapage_pte(0u64, SV39_PTE_RW_AD);
+    let kern_vpn2 = (pt_phys >> 30u64) & 0x1FFu64;
+    let kern_pte = k_sv39_gigapage_pte(pt_phys, SV39_PTE_RWX_AD);
+    unsafe {
+        raw_write::<U64>(usize_from_u64_trunc(pt_phys), mmio_pte);
+        raw_write::<U64>(usize_from_u64_trunc(pt_phys + kern_vpn2 * 8u64), kern_pte);
+        memory_fence(4u32);
+        sfence_vma(0usize, 0usize);
+    }
+    let target_satp = k_sv39_satp_value(pt_phys);
+    unsafe {
+        let _ = csrrw(CSR_SATP, target_satp);
+        sfence_vma(0usize, 0usize);
+        fence_i();
+    }
+    let satp_after = unsafe { csrrs(CSR_SATP, 0u64) };
+    let active_mode = satp_after >> 60u64;
+    let active_ppn = satp_after & SV39_PPN_MASK;
+    if active_mode != SV39_MODE || active_ppn != ((pt_phys >> 12u64) & SV39_PPN_MASK) {
+        sbi_put4('s', 'v', '3', '9');
+        sbi_put4('_', 'e', 'r', 'r');
+        sbi_putc(10u64);
+        sbi_shutdown(SBI_SRST_REASON_FAILURE);
+    }
+    sbi_put4('s', 'v', '3', '9');
+    sbi_put4('=', 'o', 'k', ' ');
+    sbi_put4('s', 'a', 't', 'p');
+    sbi_put4('=', 0u32, 0u32, 0u32);
+    sbi_put_hex(satp_after);
+    sbi_put4(' ', 'p', 't', 'e');
+    sbi_put4('=', 0u32, 0u32, 0u32);
+    sbi_put_hex(kern_pte);
+    sbi_putc(10u64);
+
+    // 4. Exercise stvec trap-entry shim under live Sv39 via controlled `ebreak`.
+    unsafe { ebreak(); }
+    let traps = unsafe { raw_read::<U64>(addr_of(TRAP_COUNT)) };
+    let cause = unsafe { raw_read::<U64>(addr_of(TRAP_LAST_CAUSE)) };
+    let isr_ok = unsafe { raw_read::<U64>(addr_of(TRAP_ISR_BALANCED)) };
+    if traps != 1u64 || cause != SCAUSE_BREAKPOINT || isr_ok != 1u64 || !ddf_hart_check_balanced() {
+        sbi_put4('t', 'r', 'a', 'p');
+        sbi_put4('_', 'b', 'a', 'd');
+        sbi_putc(10u64);
+        sbi_shutdown(SBI_SRST_REASON_FAILURE);
+    }
+    sbi_put4('t', 'r', 'a', 'p');
+    sbi_put4('=', 'o', 'k', ' ');
+    sbi_put4('c', 'n', 't', '=');
+    sbi_put_dec(traps);
+    sbi_putc(10u64);
+
+    // 5. Clean shutdown via SBI SRST (QEMU exits cleanly with status 0).
+    sbi_put4('s', 'r', 's', 't');
+    sbi_put4('=', 'o', 'k', '\n');
+    sbi_shutdown(SBI_SRST_REASON_NONE);
+}

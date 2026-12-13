@@ -5,6 +5,7 @@ import argparse
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1111,6 +1112,257 @@ dd_os_exit:
     print(f"PASS: per-hart freestanding scratch context (RV64 tp/sscratch, x86-64 gs/fs, AArch64 tpidr_el0/1, hook; {len(trap_cases)} trap probes; live isolation: {', '.join(executed_modes)} + checked runtime %gs:0)")
 
 
+def check_rv64_opensbi_hello_kernel(compiler, td):
+    boot_s = ROOT / "boot/rv64_sbi_entry.S"
+    hello_dew = ROOT / "fixtures/kernel/rv64_sbi_hello.dew"
+    per_hart_mod = ROOT / "runtime/foundation/per_hart_scratch.dew"
+    dewlink = ROOT / "build/dewlink"
+    clang = shutil.which("clang")
+    objcopy = shutil.which("llvm-objcopy")
+    assert boot_s.is_file(), f"missing {boot_s}"
+    assert hello_dew.is_file(), f"missing {hello_dew}"
+    assert dewlink.is_file(), f"missing {dewlink} (run `just dewlink`)"
+    assert clang, "clang is required to assemble boot/rv64_sbi_entry.S"
+    assert objcopy, "llvm-objcopy is required to emit flat TFTP .bin"
+
+    # 1. Compile freestanding RV64 S-mode kernel + per-hart scratch context (-Dper_hart=tp).
+    kobj = td / "rv64_sbi_hello.o"
+    r_cc = run([
+        str(compiler), "-Dtarget=riscv64", "-Dos=none", "-Dprofile=kernel",
+        "-Dper_hart=tp", str(hello_dew), str(per_hart_mod),
+    ], capture_output=True)
+    assert r_cc.returncode == 0, f"rv64_sbi_hello compile failed:\n{r_cc.stderr.decode()}"
+    kobj.write_bytes(r_cc.stdout)
+
+    # 2. Assemble canonical RV64 OpenSBI boot + trap-entry shim.
+    bobj = td / "rv64_sbi_entry.o"
+    r_as = run([
+        clang, "--target=riscv64-linux-gnu", "-march=rv64imafd_zicsr_zifencei",
+        "-mabi=lp64d", "-c", str(boot_s), "-o", str(bobj),
+    ], capture_output=True, text=True)
+    assert r_as.returncode == 0, f"boot/rv64_sbi_entry.S assemble failed:\n{r_as.stderr}"
+
+    # 3. Link bare-metal ELF64 at OpenSBI payload address 0x80200000 with dewlink
+    #    (test both object orders to prove .text.boot is strictly first at 0x80200000).
+    kelf = td / "rv64_sbi_hello.elf"
+    kelf_rev = td / "rv64_sbi_hello_rev.elf"
+    for objs, out_elf in (([bobj, kobj], kelf), ([kobj, bobj], kelf_rev)):
+        r_ld = run([
+            str(dewlink), *[str(o) for o in objs], "-o", str(out_elf),
+            "--target", "riscv64", "--os", "none", "--text-base", "0x80200000",
+        ], capture_output=True, text=True)
+        assert r_ld.returncode == 0, f"dewlink bare-metal RV64 failed:\n{r_ld.stderr}"
+
+    # 4. Audit ELF64 header, 4 KiB PT_LOAD segments, symbols, and disassembly.
+    for elf_path in (kelf, kelf_rev):
+        raw = elf_path.read_bytes()
+        assert raw[:4] == b"\x7fELF" and raw[4] == 2 and raw[5] == 1, "not ELF64-LE"
+        e_type, e_machine = struct.unpack_from("<HH", raw, 16)
+        e_entry, e_phoff = struct.unpack_from("<QQ", raw, 24)
+        e_phentsize, e_phnum = struct.unpack_from("<HH", raw, 54)
+        assert e_type == 2, f"expected ET_EXEC (2), got {e_type}"
+        assert e_machine == 243, f"expected EM_RISCV (243), got {e_machine}"
+        assert e_entry == 0x80200000, f"expected e_entry == 0x80200000, got 0x{e_entry:x}"
+        load_segs = []
+        for i in range(e_phnum):
+            p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = struct.unpack_from(
+                "<IIQQQQQQ", raw, e_phoff + i * e_phentsize
+            )
+            if p_type == 1:  # PT_LOAD
+                assert p_align == 0x1000, f"PT_LOAD {i} align 0x{p_align:x} != 4 KiB"
+                load_segs.append((p_flags, p_offset, p_vaddr, p_filesz, p_memsz))
+        assert len(load_segs) >= 2, f"expected >=2 PT_LOAD segments, got {len(load_segs)}"
+        rx_flags, rx_off, rx_vaddr, rx_filesz, _ = load_segs[0]
+        assert rx_vaddr == 0x80200000 and rx_flags == 5, (
+            f"first PT_LOAD must be RX at 0x80200000, got vaddr=0x{rx_vaddr:x} flags={rx_flags}"
+        )
+        assert rx_filesz >= 16
+
+    def read_syms(elf_path):
+        r_sym = run(["readelf", "-Ws", str(elf_path)], capture_output=True, text=True)
+        assert r_sym.returncode == 0, f"readelf -Ws failed on {elf_path}:\n{r_sym.stderr}"
+        assert "dd_" not in r_sym.stdout, f"unexpected dd_* symbol in RV64 OpenSBI kernel:\n{r_sym.stdout}"
+        s_map = {}
+        s_bind = {}
+        for line in r_sym.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 8 and parts[0].endswith(":") and parts[0][:-1].isdigit():
+                val = int(parts[1], 16)
+                bind, ndx, name = parts[4], parts[6], parts[7]
+                assert not (bind == "GLOBAL" and ndx == "UND"), f"unexpected UND symbol: {line}"
+                s_map[name] = val
+                s_bind[name] = bind
+        return s_map, s_bind
+
+    sym_map, sym_bind = read_syms(kelf)
+    sym_map_rev, sym_bind_rev = read_syms(kelf_rev)
+    for sm, sb, label in ((sym_map, sym_bind, "boot-first"), (sym_map_rev, sym_bind_rev, "kernel-first")):
+        assert sm.get("_start") == 0x80200000, f"{label}: _start != 0x80200000: {sm.get('_start')}"
+        assert sb.get("k_trap_handler") == "GLOBAL", (
+            f"{label}: strong Dew k_trap_handler did not override weak default (bind={sb.get('k_trap_handler')})"
+        )
+    assert sym_map.get("_rv64_trap_entry", 1) % 4 == 0, "stvec trap vector must be 4-byte aligned"
+    assert sym_map.get("SV39_ROOT_PT", 1) % 4096 == 0, "SV39_ROOT_PT must be 4 KiB aligned"
+    assert sym_map.get("__bss_start", 1) % 8 == 0 and sym_map.get("__bss_end", 1) % 8 == 0
+    assert sym_map.get("__bss_end", 0) > sym_map.get("__bss_start", 0)
+    assert sym_map["__bss_start"] <= sym_map["SV39_ROOT_PT"] < sym_map["__bss_end"], (
+        "SV39_ROOT_PT must lie within zeroed [__bss_start, __bss_end)"
+    )
+    assert sym_map.get("__stack_top", 1) % 16 == 0 and sym_map["__stack_top"] > sym_map["__bss_end"]
+    assert sym_map.get("kmain", 0) > 0x80200000
+
+    r_dis = run([
+        "llvm-objdump", "-d", "--mattr=+a,+m,+zba,+zbb,+zicsr,+zifencei", str(kelf),
+    ], capture_output=True, text=True)
+    assert r_dis.returncode == 0, f"llvm-objdump failed:\n{r_dis.stderr}"
+    dis = r_dis.stdout
+    assert "<unknown>" not in dis, "RV64 OpenSBI kernel disassembly contained <unknown>"
+    for fp_tok in ("\tfld\t", "\tfsd\t", "\tfadd.", "\tvset"):
+        assert fp_tok not in dis, f"unexpected FP/SIMD `{fp_tok.strip()}` in RV64 OpenSBI kernel"
+    for ins in (
+        "csrci\tsstatus, 0x2", "csrw\tsie, zero", "csrw\tstvec, t0",
+        "csrr\ta0, sstatus", "csrr\ta0, satp", "csrw\tsatp, a0",
+        "sfence.vma", "fence.i", "sret", "ecall", "ebreak", "wfi",
+        "mv\ta0, tp", "mv\ttp, a0",
+    ):
+        assert ins in dis, f"missing expected RV64 S-mode instruction `{ins}` in kernel ELF"
+
+    # 5. Emit flat TFTP-bootable .bin and verify first word matches _start at 0x80200000
+    #    and .rodata.boot RV64_KERNEL_MAGIC sits at its exact linked LMA offset.
+    kbin = td / "rv64_sbi_hello.bin"
+    r_oc = run([objcopy, "-O", "binary", str(kelf), str(kbin)], capture_output=True, text=True)
+    assert r_oc.returncode == 0, f"llvm-objcopy -O binary failed:\n{r_oc.stderr}"
+    bin_bytes = kbin.read_bytes()
+    elf_bytes = kelf.read_bytes()
+    first_word = struct.unpack_from("<I", bin_bytes, 0)[0]
+    assert first_word == 0x10017073, f"flat .bin first word 0x{first_word:08x} != 0x10017073 (csrci sstatus, 2)"
+    assert bin_bytes[:64] == elf_bytes[0x1000:0x1040], "flat .bin prefix mismatch with ELF .text.boot at 0x80200000"
+    magic_off = sym_map["RV64_KERNEL_MAGIC"] - 0x80200000
+    magic_word = struct.unpack_from("<I", bin_bytes, magic_off)[0]
+    assert magic_word == 0x4445574B, f"flat .bin RV64_KERNEL_MAGIC at +0x{magic_off:x} = 0x{magic_word:08x} != 0x4445574B"
+
+    notes = ["ELF64+flat .bin verified"]
+
+    # 6. Execute non-privileged kernel helpers (banner, DBCN->legacy fallback, per-hart tp,
+    #    Sv39 PTE/SATP computation, and k_trap_handler ISR context switch) under qemu-riscv64-static.
+    qemu_user = shutil.which("qemu-riscv64-static") or shutil.which("qemu-riscv64")
+    if qemu_user:
+        lld_cmd = _lld_gnu_cmd()
+        harness_s = td / "rv64_hello_user_harness.S"
+        harness_s.write_text(r'''
+.option norelax
+.text
+.globl _start, sbi_ecall
+_start:
+    mv      tp, zero
+    call    k_print_banner
+
+    li      a0, 7
+    call    k_verify_per_hart
+    beqz    a0, .Lfail
+
+    /* Verify Sv39 1 GiB gigapage PTEs: MMIO (0xC7) and kernel RAM at 0x80204000 (0x200000CF). */
+    li      a0, 0
+    li      a1, 0xC7
+    call    k_sv39_gigapage_pte
+    li      t0, 0xC7
+    bne     a0, t0, .Lfail
+
+    li      a0, 0x80204000
+    li      a1, 0xCF
+    call    k_sv39_gigapage_pte
+    li      t0, 0x200000CF
+    bne     a0, t0, .Lfail
+
+    /* Verify satp value: MODE=8 (bits 63:60) | PPN=(0x80204000 >> 12). */
+    li      a0, 0x80204000
+    call    k_sv39_satp_value
+    li      t0, 8
+    slli    t0, t0, 60
+    li      t1, 0x80204
+    or      t0, t0, t1
+    bne     a0, t0, .Lfail
+
+    /* Verify Dew k_trap_handler handles scause=3 (ebreak), switches ISR context, and returns sepc+4. */
+    li      a0, 3
+    li      a1, 0x80201000
+    li      a2, 0
+    call    k_trap_handler
+    li      t0, 0x80201004
+    bne     a0, t0, .Lfail
+
+    li      a0, 0
+    li      a7, 94
+    ecall
+.Lfail:
+    li      a0, 1
+    li      a7, 94
+    ecall
+
+/* Mock sbi_ecall(arg0, arg1, arg2, fid, eid): reject DBCN with -2 on first call to exercise
+ * legacy putchar fallback, and write legacy EID=1 bytes to Linux stdout (fd=1). */
+sbi_ecall:
+    li      t0, 1
+    beq     a4, t0, .Lwrite_byte
+    li      a0, -2
+    ret
+.Lwrite_byte:
+    addi    sp, sp, -16
+    sb      a0, 0(sp)
+    li      a0, 1
+    mv      a1, sp
+    li      a2, 1
+    li      a7, 64
+    ecall
+    addi    sp, sp, 16
+    li      a0, 0
+    ret
+''')
+        harness_o = td / "rv64_hello_user_harness.o"
+        r_ha = run([
+            clang, "--target=riscv64-linux-gnu", "-march=rv64imafd_zicsr_zifencei",
+            "-mabi=lp64d", "-c", str(harness_s), "-o", str(harness_o),
+        ], capture_output=True, text=True)
+        assert r_ha.returncode == 0, f"user harness asm failed:\n{r_ha.stderr}"
+        harness_exe = td / "rv64_hello_user_harness"
+        r_hld = run([*lld_cmd, "-static", "-o", str(harness_exe), str(harness_o), str(kobj)],
+                    capture_output=True, text=True)
+        assert r_hld.returncode == 0, f"user harness link failed:\n{r_hld.stderr}"
+        r_hq = run([qemu_user, str(harness_exe)], capture_output=True, text=True, timeout=20)
+        assert r_hq.returncode == 0, f"RV64 kernel helper probe failed (rc={r_hq.returncode}): {r_hq.stderr}"
+        assert r_hq.stdout == "Hello from Dewdrop RV64 S-mode kernel\n", (
+            f"unexpected banner stdout: {r_hq.stdout!r}"
+        )
+        notes.append("qemu-riscv64 helpers+banner+Sv39+ISR verified")
+
+    # 7. If qemu-system-riscv64 is installed, boot the full kernel live under OpenSBI + Sv39.
+    qemu_sys = shutil.which("qemu-system-riscv64")
+    if qemu_sys:
+        r_sys = run([
+            qemu_sys, "-machine", "virt", "-nographic", "-bios", "default",
+            "-kernel", str(kelf),
+        ], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        assert r_sys.returncode == 0, (
+            f"qemu-system-riscv64 exited {r_sys.returncode}\nstdout:\n{r_sys.stdout}\nstderr:\n{r_sys.stderr}"
+        )
+        for token in (
+            "Hello from Dewdrop RV64 S-mode kernel",
+            "per_hart=ok",
+            "sv39=ok",
+            "pte=0x00000000200000cf",
+            "trap=ok cnt=1",
+            "srst=ok",
+        ):
+            assert token in r_sys.stdout, (
+                f"missing `{token}` in QEMU OpenSBI serial output:\n{r_sys.stdout}"
+            )
+        notes.append("qemu-system-riscv64 OpenSBI+Sv39+SRST live boot verified")
+    else:
+        notes.append("qemu-system-riscv64 not installed (live OpenSBI boot skipped)")
+
+    print(f"PASS: RV64 OpenSBI/Sv39 Hello Kernel at 0x80200000 ({'; '.join(notes)})")
+
+
 def check_unsafe_fn_pointer(dew, compiler, td):
     source = td / "unsafe_fn_pointer.dew"
     source.write_text(r'''
@@ -1206,6 +1458,7 @@ def main():
         check_bare_metal_kernel(dew, compiler, td_path)
         check_rv64_bare_metal_kernel(dew, compiler, td_path)
         check_per_hart_freestanding_scratch(compiler, td_path)
+        check_rv64_opensbi_hello_kernel(compiler, td_path)
         check_unsafe_fn_pointer(dew, compiler, td_path)
         check_negatives(compiler, td_path)
     print("ALL NATIVE MEMORY & KERNEL FOUNDATION CHECKS PASSED!")

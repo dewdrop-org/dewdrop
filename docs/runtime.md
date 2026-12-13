@@ -138,6 +138,14 @@ When `-Dper_hart=<mode>` is omitted, all default Linux, macOS, Windows, and Wasm
 - `runtime/checked/linux.dew` disables the single-owner global slab cache (`use_owner_scratch() == false`, `checked_finish_scratch` no-op) so concurrent harts never race on `dd_checked_state + LINUX_CONTEXT_BYTES`.
 - **Host ownership contract:** Opt-in `-Dper_hart=<mode>` in `runtime/checked/` is intended for custom multi-hart hosts that own `_start` and bind 64-byte-aligned 369,152-byte zeroed contexts via `dd_per_hart_bind` (not standard Linux `entries.S`/`dd_main` binaries where `%fs:0`/`tp`/`tpidr_el0` holds the Linux TLS TCB). Do not combine `-Dper_hart=<mode>` with single-hart `-Dbench_stats=true`, and pass one of the exact mode strings above (`tp`, `sscratch`, `gs`, `fs`, `tpidr_el0`, `tpidr_el1`, `hook`).
 
+### RV64 OpenSBI Boot Shim & Sv39 "Hello Kernel" Reference
+
+For end-to-end bare-metal RV64 S-mode kernels combining `-Dos=none -Dprofile=kernel`, `-Dper_hart=tp`, S-mode CSR/Sv39 intrinsics, and `dewlink --os none --text-base 0x80200000`:
+
+- **Boot & trap-entry shim:** [`boot/rv64_sbi_entry.S`](../boot/rv64_sbi_entry.S) places `_start` in `.text.boot` (strictly `0x80200000`), preserves OpenSBI `a0`/`a1`, zeroes `[__bss_start, __bss_end)`, aligns `sp` to 16 bytes from `__stack_top`, installs a 4-byte-aligned direct-mode `stvec` trap vector (`_rv64_trap_entry`) saving all 16 caller-saved GPRs + `sstatus` before calling `k_trap_handler(scause, sepc, stval) -> U64` and returning via `sret`, and exposes `sbi_ecall(arg0, arg1, arg2, fid, eid) -> I64`.
+- **Sv39/OpenSBI reference fixture:** [`fixtures/kernel/rv64_sbi_hello.dew`](../fixtures/kernel/rv64_sbi_hello.dew) boots under OpenSBI, prints its banner via DBCN (`EID=0x4442434E`) with legacy console fallback (`EID=0x01`), initializes and binds compact per-hart + ISR scratch contexts via `runtime/foundation/per_hart_scratch.dew`, activates Sv39 (`satp` `MODE=8`) with 1 GiB identity-mapped gigapages (`V|R|W|X|A|D`), self-tests `stvec` via `ebreak`, and shuts down cleanly via SBI SRST (`EID=0x53525354`, `FID=0`).
+- **Build, QEMU `virt`, and StarFive VisionFive 2 U-Boot TFTP instructions:** See [`boot/README.md`](../boot/README.md). Verified automatically by `just check-native-memory`.
+
 ---
 
 ## Runtime Platform Contract
