@@ -1,0 +1,1795 @@
+// ============================================================================
+// Thin RV64 RVV 1.0 VLA Vector Loop Emitter (`VEC_PLAN` Consumer)
+//
+// Consumes validated mid-end `VEC_PLAN_*` plans from `self_host/20_midend/vec_loop_plan.dew`
+// and emits VLEN-agnostic RVV 1.0 instructions (`vsetvli` / `vle*` / `vse*` /
+// `vfmacc` / `vfredosum` / `vred*` / `vwredsumu` / `vcpop.m` / `vfirst.m` /
+// `vluxei*`). Strictly gated on `-Drvv=true` and `!no_simd_mode` so non-RVV
+// RV64GC hardware (StarFive JH7110 / VisionFive 2) emits ZERO vector code.
+//
+// Register discipline:
+//   - GP scratch only: t0(5), t1(6), t2(7), a0(10), a1(11), a2(12), t3(28), t4(29).
+//     (t4 is never held live across `rv_slot_raw` / home loads with home >= 256.)
+//   - FP scratch only: fa0(10), fa1(11).
+//   - RVV regs only: v0 (mask), v1..v16 (plan vregs 0..15), v17..v20 (accs 0..3),
+//     v21..v23 (temp scratch). Never touches v24..v31 or any live GP/FP homes.
+//   - Zero cross-backend symbol references; zero raw numeric tape comparisons.
+// ============================================================================
+
+const RV_VE_ACTION_STRIDE: U32 = 3
+const RV_VE_V_TMP0: U32 = 21
+const RV_VE_V_TMP1: U32 = 22
+const RV_VE_V_TMP2: U32 = 23
+
+struct RvVecCtx {
+    code: Words;
+    tape: Words;
+    vplans: Words;
+    probes: Words;
+    actions: Words;
+    s_pis: Words;
+    exits: Words;
+    gather_exits: Words;
+    state: Words; // [0]=plan_off, [1]=use_sp, [2]=sp_bytes, [3]=gather_len_sp, [4]=ind_sp, [5]=cur_vtype, [6]=mask_vregs, [7]=hoisted_fp_vr, [8]=hoisted_cmp_vr
+}
+
+// ============================================================================
+// Low-Level RV64 Home / Scalar & RVV 1.0 Instruction Encoders
+// ============================================================================
+
+fn rv_ve_load_home(code: Words, home: U32, dst: U32, wide: Bool) -> Unit {
+    let r = rv_home_reg(code, home);
+    if r < 32u32 {
+        if r != dst { rv_i(code, 0, r, 0, dst, 19); } // mv dst, r
+        if !wide { rv_emit_zext_w(code, dst, dst); }
+    } else {
+        rv_slot(code, dst, home, true, wide);
+        if !wide { rv_emit_zext_w(code, dst, dst); }
+    }
+}
+
+fn rv_ve_store_home(code: Words, src: U32, home: U32, wide: Bool) -> Unit {
+    let r = rv_home_reg(code, home);
+    if r < 32u32 {
+        if r != src { rv_i(code, 0, src, 0, r, 19); }
+        if !wide { rv_i(code, 0, r, 0, r, 27); } // sext.w canonical 32-bit home
+    } else {
+        rv_slot(code, src, home, false, wide);
+    }
+}
+
+fn rv_ve_read_gp(code: Words, tape: Words, node_in: U32, dst: U32, wide: Bool) -> Unit {
+    let v = unalias(tape, node_in);
+    let op = tape[v];
+    if op == OP_CONST {
+        rv_immediate(code, dst, constant_bits_at(tape, v), wide);
+        if !wide { rv_emit_zext_w(code, dst, dst); }
+        return;
+    }
+    let home = if op == OP_PARAM { tape[v + 1] } else { tape[v + 5] };
+    if op == OP_CALL && home >= U32_SIGN_BIT {
+        rv_immediate(code, dst, constant_bits_at(tape, home & U32_LOW31_MASK), wide);
+        if !wide { rv_emit_zext_w(code, dst, dst); }
+        return;
+    }
+    rv_ve_load_home(code, home, dst, wide);
+}
+
+fn rv_ve_read_fp(code: Words, tape: Words, node_in: U32, fp_dst: U32, wide: Bool) -> Unit {
+    let v = unalias(tape, node_in);
+    let op = tape[v];
+    if op == OP_CONST {
+        let bits = constant_bits_at(tape, v);
+        if bits == 0u64 {
+            rv_fp_move(code, fp_dst, 0, true, wide);
+        } else {
+            rv_immediate(code, 5, bits, wide);
+            rv_fp_move(code, fp_dst, 5, true, wide);
+        }
+        return;
+    }
+    let home = if op == OP_PARAM { tape[v + 1] } else { tape[v + 5] };
+    if op == OP_CALL && home >= U32_SIGN_BIT {
+        let bits = constant_bits_at(tape, home & U32_LOW31_MASK);
+        if bits == 0u64 {
+            rv_fp_move(code, fp_dst, 0, true, wide);
+        } else {
+            rv_immediate(code, 5, bits, wide);
+            rv_fp_move(code, fp_dst, 5, true, wide);
+        }
+        return;
+    }
+    if home >= U32_SIGN_BIT {
+        let fr = rv_fp_home_reg(home & 31u32);
+        if fr != fp_dst { rv_fp_reg_copy(code, fp_dst, fr, wide); }
+    } else {
+        let gr = rv_home_reg(code, home);
+        if gr < 32u32 { rv_fp_move(code, fp_dst, gr, true, wide); }
+        else { rv_fp_slot(code, fp_dst, home, true, wide); }
+    }
+}
+
+fn rv_ve_store_fp_home(code: Words, fp_src: U32, home: U32, wide: Bool) -> Unit {
+    if home >= U32_SIGN_BIT {
+        let fr = rv_fp_home_reg(home & 31u32);
+        if fr != fp_src { rv_fp_reg_copy(code, fr, fp_src, wide); }
+    } else {
+        let gr = rv_home_reg(code, home);
+        if gr < 32u32 { rv_fp_move(code, fp_src, gr, false, wide); }
+        else { rv_fp_slot(code, fp_src, home, false, wide); }
+    }
+}
+
+fn rv_ve_lmul_for(nscale: U32, max_scale: U32) -> U32 {
+    if nscale >= max_scale { return 0u32; } // m1
+    let diff = max_scale - nscale;
+    if diff == 1u32 { 7u32 }      // mf2
+    else if diff == 2u32 { 6u32 } // mf4
+    else { 5u32 }                 // mf8
+}
+
+fn rv_ve_vtype_bits(sew: U32, lmul: U32, tu: Bool) -> U32 {
+    (if tu { 128u32 } else { 192u32 }) | ((sew & 7u32) << 3) | (lmul & 7u32)
+}
+
+// Emit `vsetvli rd, rs1, vtypei`. Never emits illegal `vsetvli zero, zero, ...`.
+fn rv_ve_vsetvli(code: Words, rd: U32, rs1: U32, vtypei: U32) -> U32 {
+    let eff_rd = if rd == 0u32 && rs1 == 0u32 { 5u32 } else { rd };
+    rv_word(code, ((vtypei & 2047u32) << 20) | (rs1 << 15) | (7u32 << 12) | (eff_rd << 7) | 87u32)
+}
+
+fn rv_ve_set_vtype_vl(ctx: RvVecCtx, sew: U32, lmul: U32, tu: Bool) -> Unit {
+    let vt = rv_ve_vtype_bits(sew, lmul, tu);
+    if ctx.state[5] != vt {
+        rv_ve_vsetvli(ctx.code, 0u32, 5u32, vt); // vsetvli zero, t0, ... (keeps vl == t0!)
+        ctx.state[5] = vt;
+    }
+}
+
+fn rv_ve_opv(code: Words, f6_vm: U32, vs2: U32, vs1: U32, f3: U32, vd: U32) -> U32 {
+    rv_word(code, (f6_vm << 25) | ((vs2 & 31u32) << 20) | ((vs1 & 31u32) << 15) |
+        ((f3 & 7u32) << 12) | ((vd & 31u32) << 7) | 87u32)
+}
+
+fn rv_ve_vle(code: Words, scale: U32, vd: U32, base_r: U32) -> U32 {
+    let width = if scale == 0u32 { 0u32 } else if scale == 1u32 { 5u32 } else if scale == 2u32 { 6u32 } else { 7u32 };
+    rv_word(code, 33554432u32 | (base_r << 15) | (width << 12) | (vd << 7) | 7u32)
+}
+
+fn rv_ve_vse(code: Words, scale: U32, vs3: U32, base_r: U32) -> U32 {
+    let width = if scale == 0u32 { 0u32 } else if scale == 1u32 { 5u32 } else if scale == 2u32 { 6u32 } else { 7u32 };
+    rv_word(code, 33554432u32 | (base_r << 15) | (width << 12) | (vs3 << 7) | 39u32)
+}
+
+fn rv_ve_vluxei(code: Words, idx_scale: U32, vd: U32, base_r: U32, idx_v: U32) -> U32 {
+    // mop=01 (unordered indexed), vm=1 -> bits[27:25]=3
+    let width = if idx_scale == 2u32 { 6u32 } else { 7u32 };
+    rv_word(code, (3u32 << 25) | (idx_v << 20) | (base_r << 15) | (width << 12) | (vd << 7) | 7u32)
+}
+
+fn rv_ve_ptr_bump(code: Words, ptr_r: U32, vl_r: U32, scale: U32) -> U32 {
+    if scale == 0u32 {
+        rv_r(code, 0, vl_r, ptr_r, 0, (ptr_r << 7) | 51u32)
+    } else {
+        rv_emit_shadd(code, ptr_r, vl_r, ptr_r, scale, if ptr_r == 6u32 { 7u32 } else { 6u32 })
+    }
+}
+
+fn rv_ve_branch_back_nz(code: Words, reg: U32, loop_pc: U32) -> Unit {
+    let delta = loop_pc - code[0];
+    if delta == 0u32 || delta >= 4294963200u32 {
+        rv_branch_cond_regs(code, 133, reg, 0, delta, false);
+    } else {
+        rv_branch_cond_regs(code, 132, reg, 0, 8, false);
+        let jpos = rv_word(code, 111u32);
+        rv_patch_jump(code, jpos, loop_pc);
+    }
+}
+
+fn rv_ve_patch_list(code: Words, jumps: Words, target_pc: U32) -> Unit {
+    var i = 0u32;
+    while i < jumps.length {
+        rv_patch_jump(code, jumps[i], target_pc);
+        i = i + 1;
+    }
+}
+
+fn rv_ve_add_signed_imm(code: Words, dst: U32, src: U32, biased_disp: U32) -> Unit {
+    if biased_disp == VPLAN_DISP_BIAS {
+        if dst != src { rv_i(code, 0, src, 0, dst, 19); }
+        return;
+    }
+    if biased_disp > VPLAN_DISP_BIAS {
+        let d = biased_disp - VPLAN_DISP_BIAS;
+        if d <= 2047u32 {
+            rv_i(code, d, src, 0, dst, 19);
+        } else {
+            rv_immediate(code, 29, u32_pair(d, 0u32), true);
+            rv_r(code, 0, 29, src, 0, (dst << 7) | 51u32);
+        }
+    } else {
+        let d = VPLAN_DISP_BIAS - biased_disp;
+        if d <= 2048u32 {
+            rv_i(code, 0u32 - d, src, 0, dst, 19);
+        } else {
+            rv_immediate(code, 29, 0u64 - u32_pair(d, 0u32), true);
+            rv_r(code, 0, 29, src, 0, (dst << 7) | 51u32);
+        }
+    }
+}
+
+// ============================================================================
+// Probe Lookup & Pre-Emission Legality Check (Zero Dead Bytes on Bailout)
+// ============================================================================
+
+fn rv_ve_find_probe(actions: Words, probes: Words, call_row: U32, hdr: U32, scale: U32) -> U32 {
+    let exp_ro = if scale == 3u32 { PROBE_RO_U64 } else { PROBE_RO_U32 };
+    var ai = 0u32;
+    while ai < actions.length {
+        if actions[ai] == call_row {
+            let pi = actions[ai + 1];
+            let k = actions[ai + 2] & (U32_LOW31_MASK ^ U32_BIT29);
+            if probes[pi] < hdr &&
+                (probes[pi + 2] & (PROBE_RO_MASK | PROBE_BYTE_LEN_BIT)) == exp_ro &&
+                probes[pi + 3] < HOME_XMM_TAG && probes[pi + 4] < HOME_XMM_TAG &&
+                (k <= ACTION_KIND_ELIDED || k == 4u32) {
+                return pi;
+            }
+            return U32_MAX;
+        }
+        ai = ai + RV_VE_ACTION_STRIDE;
+    }
+    U32_MAX
+}
+
+fn rv_ve_plan_supported(
+    tape: Words,
+    vplans: Words,
+    plan_off: U32,
+    probes: Words,
+    actions: Words,
+    s_pis: Words
+) -> Bool {
+    let family = vplans[plan_off + VPLAN_F_FAMILY];
+    if family != VPK_MAP_DAG && family != VPK_REDUCE_DAG && family != VPK_PRED_REDUCE &&
+        family != VPK_PRED_MAP && family != VPK_SKIP_SCAN && family != VPK_OUTER_GEMM {
+        return false;
+    }
+    let hdr = vplans[plan_off + VPLAN_F_HDR];
+    let step = vplans[plan_off + VPLAN_F_STEP];
+    let vreg_cnt = vplans[plan_off + VPLAN_F_VREG_CNT];
+    let s_cnt = vplans[plan_off + VPLAN_F_STREAM_CNT];
+    let ind_cnt = vplans[plan_off + VPLAN_F_IND_CNT];
+    let acc_cnt = vplans[plan_off + VPLAN_F_ACC_CNT];
+    let n_cnt = vplans[plan_off + VPLAN_F_NODE_CNT];
+    if step != 1u32 || vreg_cnt > 16u32 || s_cnt == 0u32 || s_cnt > VPLAN_MAX_STREAMS ||
+        ind_cnt == 0u32 || ind_cnt > VPLAN_MAX_INDS || acc_cnt > VPLAN_MAX_ACCS || n_cnt == 0u32 {
+        return false;
+    }
+    if family == VPK_PRED_REDUCE && (s_cnt != 1u32 || ind_cnt != 1u32 || acc_cnt != 1u32) {
+        return false;
+    }
+    let idx_phi = vplans[plan_off + VPLAN_F_IDX_PHI];
+    let idx_home = tape[idx_phi + 5];
+    if idx_home == 0u32 || idx_home >= HOME_XMM_TAG { return false; }
+
+    let s_off = vplans[plan_off + VPLAN_F_STREAMS_OFF];
+    var si = 0u32;
+    while si < s_cnt {
+        let so = s_off + si * VPLAN_STREAM_STRIDE;
+        let sc = vplans[so + 4];
+        if sc == 1u32 { return false; }
+        let pi = rv_ve_find_probe(actions, probes, vplans[so + 6], hdr, sc);
+        if pi == U32_MAX { return false; }
+        s_pis.push(pi);
+        si = si + 1;
+    }
+
+    if family != VPK_OUTER_GEMM {
+        let ind_off = vplans[plan_off + VPLAN_F_INDS_OFF];
+        var ii = 1u32;
+        while ii < ind_cnt {
+            let sh = tape[vplans[ind_off + ii * VPLAN_IND_STRIDE] + 5];
+            if sh == 0u32 || sh >= HOME_XMM_TAG { return false; }
+            ii = ii + 1;
+        }
+    }
+
+    let acc_off = vplans[plan_off + VPLAN_F_ACCS_OFF];
+    var ai = 0u32;
+    while ai < acc_cnt {
+        let ao = acc_off + ai * VPLAN_ACC_STRIDE;
+        let rk = vplans[ao + 2];
+        let rflags = vplans[ao + 3];
+        let ascale = vplans[ao + 4];
+        let is_fp = vplans[ao + 5] != 0u32;
+        if family != VPK_OUTER_GEMM {
+            let ah = tape[vplans[ao] + 5];
+            if ah == 0u32 || (!is_fp && ah >= HOME_XMM_TAG) { return false; }
+        }
+        if family == VPK_REDUCE_DAG && ascale != 2u32 && ascale != 3u32 { return false; }
+        if is_fp {
+            let fp_ord_ok = (rk == VEC_RED_ADD || rk == VEC_RED_DOT) && (rflags & VEC_RED_FLAG_ORDERED) != 0u32;
+            if !fp_ord_ok { return false; }
+        } else {
+            let int_ok = rk >= VEC_RED_ADD && rk <= VEC_RED_MAX_U;
+            if !int_ok && !(family == VPK_PRED_REDUCE && rk == VEC_RED_COUNT) { return false; }
+        }
+        ai = ai + 1;
+    }
+
+    let n_off = vplans[plan_off + VPLAN_F_NODES_OFF];
+    let vscales: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+                               0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    var seen_store = false;
+    var seen_reduce = false;
+    var ni = 0u32;
+    while ni < n_cnt {
+        let no = n_off + ni * VPLAN_NODE_STRIDE;
+        let k = vplans[no];
+        let dst = vplans[no + 1];
+        let a1 = vplans[no + 2];
+        let a2 = vplans[no + 3];
+        if k == VEC_PLAN_LOAD {
+            vscales[dst] = (a1 >> 8) & 3u32;
+        } else if k == VEC_PLAN_STORE {
+            seen_store = true;
+            if vscales[dst] != ((a1 >> 8) & 3u32) { return false; }
+        } else if k == VEC_PLAN_GATHER {
+            let gsc = (a1 >> 8) & 3u32;
+            let iv = a2 & 255u32;
+            if seen_store || seen_reduce || gsc < 2u32 || vscales[iv] != 2u32 || dst == iv { return false; }
+            vscales[dst] = gsc;
+        } else if k == VEC_PLAN_SPLAT || k == VEC_PLAN_IOTA {
+            vscales[dst] = (a1 >> 16) & 3u32;
+        } else if k == VEC_PLAN_BIN {
+            let bop = a1 & 65535u32;
+            if bop == OP_VEC_ANDNOT { return false; }
+            let nsc = (a1 >> 16) & 3u32;
+            let lv = a2 & 255u32;
+            let rv = (a2 >> 8) & 255u32;
+            if vscales[lv] != 4u32 || vscales[rv] != 4u32 {
+                if vscales[lv] != nsc || vscales[rv] != nsc { return false; }
+                vscales[dst] = nsc;
+            } else {
+                vscales[dst] = 4u32; // mask
+            }
+        } else if k == VEC_PLAN_UNARY {
+            let nsc = (a1 >> 16) & 3u32;
+            if vscales[a2 & 255u32] != nsc { return false; }
+            vscales[dst] = nsc;
+        } else if k == VEC_PLAN_FMA {
+            let fsc = (a1 >> 8) & 3u32;
+            if vscales[a2 & 255u32] != fsc || vscales[(a2 >> 8) & 255u32] != fsc ||
+                vscales[(a2 >> 16) & 255u32] != fsc { return false; }
+            vscales[dst] = fsc;
+        } else if k == VEC_PLAN_SHIFT {
+            let ssc = (a1 >> 12) & 3u32;
+            if vscales[a1 & 255u32] != ssc { return false; }
+            vscales[dst] = ssc;
+        } else if k == VEC_PLAN_CMP {
+            let csc = (a1 >> 8) & 3u32;
+            if vscales[a2 & 255u32] != csc || vscales[(a2 >> 8) & 255u32] != csc { return false; }
+            vscales[dst] = 4u32; // mask
+        } else if k == VEC_PLAN_BLEND {
+            let bsc = (a1 >> 16) & 3u32;
+            if vscales[a1 & 255u32] != 4u32 || vscales[a2 & 255u32] != bsc ||
+                vscales[(a2 >> 8) & 255u32] != bsc { return false; }
+            vscales[dst] = bsc;
+        } else if k == VEC_PLAN_CAST {
+            let src = a2 & 255u32;
+            let ssc = vscales[src];
+            if a1 == VEC_CAST_ZEXT_U8_U32 {
+                if ssc != 0u32 || dst == src { return false; }
+                vscales[dst] = 2u32;
+            } else if a1 == VEC_CAST_U32_TO_F64 || a1 == VEC_CAST_I32_TO_F64 || a1 == VEC_CAST_F32_TO_F64 ||
+                a1 == VEC_CAST_ZEXT_U32_U64 || a1 == VEC_CAST_SEXT_I32_I64 {
+                if ssc != 2u32 || dst == src { return false; }
+                vscales[dst] = 3u32;
+            } else if a1 == VEC_CAST_F64_TO_F32 || a1 == VEC_CAST_TRUNC_64_32 {
+                if ssc != 3u32 || dst == src { return false; }
+                vscales[dst] = 2u32;
+            } else if a1 == VEC_CAST_BITCAST {
+                if ssc >= 4u32 { return false; }
+                vscales[dst] = ssc;
+            } else {
+                return false;
+            }
+        } else if k == VEC_PLAN_REDUCE {
+            seen_reduce = true;
+            let asc = (a1 >> 16) & 3u32;
+            if vscales[a2 & 255u32] != asc { return false; }
+            if (a1 & 255u32) == VEC_RED_DOT && vscales[(a2 >> 8) & 255u32] != asc { return false; }
+        } else if k == VEC_PLAN_PRED_COUNT {
+            seen_reduce = true;
+            if vscales[a2 & 255u32] != 4u32 { return false; }
+        } else {
+            return false;
+        }
+        ni = ni + 1;
+    }
+    true
+}
+
+// ============================================================================
+// Stream Pointer & Stack Frame Helpers
+// ============================================================================
+
+fn rv_ve_stream_reg(sid: U32, use_sp: Bool) -> U32 {
+    if use_sp { return 32u32; }
+    if sid == 0u32 { 11u32 } else if sid == 1u32 { 12u32 } else { 29u32 }
+}
+
+fn rv_ve_load_sptr(code: Words, sid: U32, use_sp: Bool, fallback: U32) -> U32 {
+    let r = rv_ve_stream_reg(sid, use_sp);
+    if r < 32u32 { return r; }
+    rv_i(code, sid << 3, 2, 3, fallback, 3);
+    fallback
+}
+
+fn rv_ve_store_sptr(code: Words, sid: U32, use_sp: Bool, src: U32) -> Unit {
+    let r = rv_ve_stream_reg(sid, use_sp);
+    if r < 32u32 {
+        if r != src { rv_i(code, 0, src, 0, r, 19); }
+    } else {
+        rv_s(code, sid << 3, src, 2, 3);
+    }
+}
+
+// ============================================================================
+// Preheader Guards: Entry, Splats, Acc Init, Streams, Alias Non-Overlap
+// ============================================================================
+
+// Outputs: t2(7) = idx_init (zext u64), t3(28) = idx_end (excl u64), a0(10) = rem (u64).
+fn rv_ve_emit_entry(ctx: RvVecCtx, min_rem: U32) -> Unit {
+    let code = ctx.code;
+    let tape = ctx.tape;
+    let vplans = ctx.vplans;
+    let poff = ctx.state[0];
+    let pflags = vplans[poff + VPLAN_F_FLAGS];
+    let signed_cmp = (pflags & VPLAN_FLAG_SIGNED_CMP) != 0u32;
+    let inclusive_le = (pflags & VPLAN_FLAG_INCLUSIVE_LE) != 0u32;
+    let idx_home = tape[vplans[poff + VPLAN_F_IDX_PHI] + 5];
+    let lim_row = vplans[poff + VPLAN_F_LIM_ROW];
+
+    rv_ve_load_home(code, idx_home, 7, false);       // t2 = idx_init (zext u64)
+    rv_ve_read_gp(code, tape, lim_row, 28, false);   // t3 = lim (zext u64)
+    if signed_cmp {
+        rv_i(code, 0, 7, 0, 5, 27);                  // sext.w t0, t2
+        rv_branch_cond_regs(code, 140, 5, 0, 8, true);
+        ctx.exits.push(rv_word(code, 111u32));
+        rv_i(code, 0, 28, 0, 6, 27);                 // sext.w t1, t3
+        rv_branch_cond_regs(code, 140, 6, 0, 8, true);
+        ctx.exits.push(rv_word(code, 111u32));
+    }
+    if inclusive_le {
+        let max_lim = if signed_cmp { 2147483647u64 } else { 4294967295u64 };
+        rv_immediate(code, 5, max_lim, true);
+        rv_branch_cond_regs(code, 130, 28, 5, 8, false); // bltu t3, max_lim, +8
+        ctx.exits.push(rv_word(code, 111u32));
+        rv_i(code, 1, 28, 0, 28, 19);                // addi t3, t3, 1
+    }
+    rv_branch_cond_regs(code, 130, 7, 28, 8, false); // bltu t2, t3, +8
+    ctx.exits.push(rv_word(code, 111u32));
+    rv_r(code, 32, 7, 28, 0, (10u32 << 7) | 51u32);  // sub a0, t3, t2
+    rv_i(code, min_rem, 0, 0, 5, 19);                // li t0, min_rem
+    rv_branch_cond_regs(code, 131, 10, 5, 8, false); // bgeu a0, t0, +8
+    ctx.exits.push(rv_word(code, 111u32));
+}
+
+// Detect single-use FP splat eligible for `.vf` FMA (e.g. `vfmacc.vf` / `vfnmsac.vf`)
+// and single-use GP splat eligible for `.vx` CMP in `VPK_PRED_REDUCE` (`vmsne.vx` / `vmseq.vx`).
+fn rv_ve_analyze_hoisted_scalars(ctx: RvVecCtx) -> Unit {
+    let vplans = ctx.vplans;
+    let poff = ctx.state[0];
+    let family = vplans[poff + VPLAN_F_FAMILY];
+    let n_cnt = vplans[poff + VPLAN_F_NODE_CNT];
+    let n_off = vplans[poff + VPLAN_F_NODES_OFF];
+    let s_cnt = vplans[poff + VPLAN_F_STREAM_CNT];
+
+    var fp_cand = U32_MAX;
+    var fp_cand_count = 0u32;
+    var cmp_cand = U32_MAX;
+    var cmp_cand_count = 0u32;
+
+    var ni = 0u32;
+    while ni < n_cnt {
+        let no = n_off + ni * VPLAN_NODE_STRIDE;
+        let k = vplans[no];
+        if k == VEC_PLAN_FMA {
+            let a2 = vplans[no + 3];
+            let xv = (a2 >> 8) & 255u32;
+            let yv = (a2 >> 16) & 255u32;
+            var j = 0u32;
+            while j < ni {
+                let jo = n_off + j * VPLAN_NODE_STRIDE;
+                if vplans[jo] == VEC_PLAN_SPLAT && ((vplans[jo + 2] >> 20) & 1u32) != 0u32 {
+                    let sv = vplans[jo + 1];
+                    if sv == xv || sv == yv {
+                        if fp_cand == U32_MAX || fp_cand == sv { fp_cand = sv; fp_cand_count = fp_cand_count + 1; }
+                        else { fp_cand_count = 99u32; }
+                    }
+                }
+                j = j + 1;
+            }
+        } else if k == VEC_PLAN_CMP && family == VPK_PRED_REDUCE && s_cnt == 1u32 && ctx.state[1] == 0u32 {
+            let a1 = vplans[no + 2];
+            let is_fp = ((a1 >> 12) & 1u32) != 0u32;
+            let rv = (vplans[no + 3] >> 8) & 255u32;
+            if !is_fp {
+                var j = 0u32;
+                while j < ni {
+                    let jo = n_off + j * VPLAN_NODE_STRIDE;
+                    if vplans[jo] == VEC_PLAN_SPLAT && vplans[jo + 1] == rv && ((vplans[jo + 2] >> 20) & 1u32) == 0u32 {
+                        cmp_cand = rv;
+                        cmp_cand_count = cmp_cand_count + 1;
+                    }
+                    j = j + 1;
+                }
+            }
+        }
+        ni = ni + 1;
+    }
+
+    if fp_cand != U32_MAX && fp_cand_count <= 4u32 {
+        ctx.state[7] = fp_cand;
+    }
+    if cmp_cand != U32_MAX && cmp_cand_count == 1u32 {
+        ctx.state[8] = cmp_cand;
+    }
+}
+
+// Hoist all `VEC_PLAN_SPLAT` nodes into v1..v16 (at full VLMAX) before stream setup.
+// Preserves t2(7), t3(28), a0(10).
+fn rv_ve_emit_splats(ctx: RvVecCtx) -> Unit {
+    let code = ctx.code;
+    let tape = ctx.tape;
+    let vplans = ctx.vplans;
+    let poff = ctx.state[0];
+    let max_scale = vplans[poff + VPLAN_F_SCALE];
+    let n_cnt = vplans[poff + VPLAN_F_NODE_CNT];
+    let n_off = vplans[poff + VPLAN_F_NODES_OFF];
+    let inv_off = vplans[poff + VPLAN_F_INVS_OFF];
+    let h_fp = ctx.state[7];
+    let h_cmp = ctx.state[8];
+
+    var ni = 0u32;
+    while ni < n_cnt {
+        let no = n_off + ni * VPLAN_NODE_STRIDE;
+        if vplans[no] == VEC_PLAN_SPLAT {
+            let vr = vplans[no + 1];
+            let a1 = vplans[no + 2];
+            let inv_idx = a1 & 65535u32;
+            let nscale = (a1 >> 16) & 3u32;
+            let is_fp = ((a1 >> 20) & 1u32) != 0u32;
+            let inv_row = vplans[inv_off + inv_idx * VPLAN_INV_STRIDE];
+            let vd = vr + 1u32;
+            if vr != h_cmp {
+                let vt = rv_ve_vtype_bits(nscale, rv_ve_lmul_for(nscale, max_scale), false);
+                rv_ve_vsetvli(code, 5, 0, vt); // vl = VLMAX
+                if is_fp {
+                    let fp_reg = if vr == h_fp { 10u32 } else { 11u32 };
+                    rv_ve_read_fp(code, tape, inv_row, fp_reg, nscale == 3u32);
+                    rv_ve_opv(code, (23u32 << 1) | 1u32, 0, fp_reg, 5, vd); // vfmv.v.f vd, fa0/fa1
+                } else {
+                    rv_ve_read_gp(code, tape, inv_row, 6, nscale == 3u32);
+                    rv_ve_opv(code, (23u32 << 1) | 1u32, 0, 6, 4, vd); // vmv.v.x vd, t1
+                }
+            }
+        }
+        ni = ni + 1;
+    }
+}
+
+// Initialize reduction accumulators in v17..v20 before stream setup (uses fa1 so fa0 stays intact).
+// Preserves t2(7), t3(28), a0(10), fa0(10).
+fn rv_ve_emit_acc_init(ctx: RvVecCtx) -> Unit {
+    let code = ctx.code;
+    let tape = ctx.tape;
+    let vplans = ctx.vplans;
+    let poff = ctx.state[0];
+    let acc_cnt = vplans[poff + VPLAN_F_ACC_CNT];
+    let acc_off = vplans[poff + VPLAN_F_ACCS_OFF];
+    let max_scale = vplans[poff + VPLAN_F_SCALE];
+
+    var ai = 0u32;
+    while ai < acc_cnt {
+        let ao = acc_off + ai * VPLAN_ACC_STRIDE;
+        let aphi = vplans[ao];
+        let rk = vplans[ao + 2];
+        let rflags = vplans[ao + 3];
+        let ascale = vplans[ao + 4];
+        let is_fp = vplans[ao + 5] != 0u32;
+        let vacc = 17u32 + ai;
+        let lmul = rv_ve_lmul_for(ascale, max_scale);
+
+        if is_fp && (rk == VEC_RED_ADD || rk == VEC_RED_DOT) && (rflags & VEC_RED_FLAG_ORDERED) != 0u32 {
+            rv_ve_read_fp(code, tape, aphi, 11, ascale == 3u32); // fa1 = acc_init
+            rv_ve_vsetvli(code, 5, 0, rv_ve_vtype_bits(ascale, lmul, false));
+            rv_ve_opv(code, (16u32 << 1) | 1u32, 0, 11, 5, vacc); // vfmv.s.f vacc, fa1
+        } else if is_fp && (rk == VEC_RED_FMIN || rk == VEC_RED_FMAX) {
+            // Bail to scalar if initial accumulator is NaN so NaN propagation matches `x < NaN => false`.
+            rv_ve_read_fp(code, tape, aphi, 11, ascale == 3u32);
+            rv_float_compare_regs(code, 0, ascale == 3u32, 5, 11u32 | (11u32 << 8)); // feq t0, fa1, fa1
+            rv_branch_cond_regs(code, 133, 5, 0, 8, false); // bnez t0, +8
+            ctx.exits.push(rv_word(code, 111u32));
+            rv_ve_vsetvli(code, 5, 0, rv_ve_vtype_bits(ascale, lmul, true));
+            rv_ve_opv(code, (23u32 << 1) | 1u32, 0, 11, 5, vacc); // vfmv.v.f vacc, fa1
+        } else if !is_fp && rk != VEC_RED_COUNT {
+            rv_ve_vsetvli(code, 5, 0, rv_ve_vtype_bits(ascale, lmul, true));
+            if rk == VEC_RED_ADD || rk == VEC_RED_XOR || rk == VEC_RED_OR || rk == VEC_RED_MAX_U {
+                rv_ve_opv(code, (23u32 << 1) | 1u32, 0, 0, 3, vacc); // vmv.v.i vacc, 0
+            } else if rk == VEC_RED_AND || rk == VEC_RED_MIN_U {
+                rv_ve_opv(code, (23u32 << 1) | 1u32, 0, 31, 3, vacc); // vmv.v.i vacc, -1
+            } else if rk == VEC_RED_MIN_S {
+                let vmax = if ascale == 3u32 { 9223372036854775807u64 } else { 2147483647u64 };
+                rv_immediate(code, 6, vmax, ascale == 3u32);
+                rv_ve_opv(code, (23u32 << 1) | 1u32, 0, 6, 4, vacc); // vmv.v.x vacc, t1
+            } else if rk == VEC_RED_MAX_S {
+                let vmin = if ascale == 3u32 { 9223372036854775808u64 } else { 2147483648u64 };
+                rv_immediate(code, 6, vmin, ascale == 3u32);
+                rv_ve_opv(code, (23u32 << 1) | 1u32, 0, 6, 4, vacc);
+            }
+        }
+        ai = ai + 1;
+    }
+}
+
+// Bounds-check and initialize all streams.
+// Preserves a0 (rem), t2 (idx_init), t3 (idx_end), fa0, v1..v20.
+fn rv_ve_emit_streams_setup(ctx: RvVecCtx) -> Unit {
+    let code = ctx.code;
+    let tape = ctx.tape;
+    let vplans = ctx.vplans;
+    let probes = ctx.probes;
+    let poff = ctx.state[0];
+    let use_sp = ctx.state[1] != 0u32;
+    let gather_len_sp = ctx.state[3];
+    let s_cnt = vplans[poff + VPLAN_F_STREAM_CNT];
+    let s_off = vplans[poff + VPLAN_F_STREAMS_OFF];
+
+    var si = 0u32;
+    while si < s_cnt {
+        let so = s_off + si * VPLAN_STREAM_STRIDE;
+        let base_row = vplans[so + 1];
+        let dmin = vplans[so + 2];
+        let dmax = vplans[so + 3];
+        let sc = vplans[so + 4];
+        let sf = vplans[so + 5];
+        let pi = ctx.s_pis[si];
+        let slot_home = probes[pi + 3];
+        let aux_home = probes[pi + 4];
+
+        if (sf & VSTREAM_FLAG_GATHER) != 0u32 {
+            rv_ve_load_home(code, aux_home, 5, false); // t0 = len
+            if sc == 2u32 {
+                rv_immediate(code, 6, 1073741823u64, true); // 0x3FFF_FFFF so idx*4 never wraps U32
+                rv_branch_cond_regs(code, 131, 6, 5, 8, false);
+                ctx.exits.push(rv_word(code, 111u32));
+            }
+            rv_s(code, gather_len_sp + (si << 3), 5, 2, 3);
+            rv_ve_load_home(code, slot_home, 5, true);
+            rv_ve_store_sptr(code, si, use_sp, 5);
+        } else {
+            if base_row != 0u32 {
+                rv_ve_read_gp(code, tape, base_row, 5, false);
+                rv_r(code, 0, 28, 5, 0, (6u32 << 7) | 51u32); // t1 = base + idx_end
+                rv_r(code, 0, 7, 5, 0, (5u32 << 7) | 51u32);  // t0 = base + idx_init
+            } else {
+                rv_i(code, 0, 7, 0, 5, 19);
+                rv_i(code, 0, 28, 0, 6, 19);
+            }
+            rv_ve_add_signed_imm(code, 5, 5, dmin);
+            rv_ve_add_signed_imm(code, 6, 6, dmax);
+            if dmin < VPLAN_DISP_BIAS {
+                rv_branch_cond_regs(code, 140, 5, 0, 8, true); // bge t0, zero, +8
+                ctx.exits.push(rv_word(code, 111u32));
+            }
+            if dmax < VPLAN_DISP_BIAS {
+                rv_branch_cond_regs(code, 140, 6, 0, 8, true); // bge t1, zero, +8
+                ctx.exits.push(rv_word(code, 111u32));
+            }
+            let dst_r = if use_sp { 11u32 } else { rv_ve_stream_reg(si, false) };
+            rv_ve_load_home(code, aux_home, dst_r, false);
+            rv_branch_cond_regs(code, 131, dst_r, 6, 8, false); // bgeu len, end_idx, +8
+            ctx.exits.push(rv_word(code, 111u32));
+            rv_ve_load_home(code, slot_home, dst_r, true);
+            rv_ve_ptr_bump(code, dst_r, 5, sc);
+            if use_sp { rv_ve_store_sptr(code, si, true, dst_r); }
+        }
+        si = si + 1;
+    }
+}
+
+// VLEN-agnostic exact byte-range non-overlap guard for every non-disjoint (write, other) pair:
+//   (W_end <= R_start) || (R_end <= W_start), else bail to scalar!
+// Preserves a0(10), t2(7), t3(28), fa0(10), all stream ptrs; clobbers t0(5), t1(6) (+ a1/a2 if use_sp).
+fn rv_ve_emit_alias_checks(ctx: RvVecCtx) -> Unit {
+    let code = ctx.code;
+    let vplans = ctx.vplans;
+    let poff = ctx.state[0];
+    if (vplans[poff + VPLAN_F_FLAGS] & VPLAN_FLAG_NEEDS_ALIAS_CHECK) == 0u32 { return; }
+    let use_sp = ctx.state[1] != 0u32;
+    let gather_len_sp = ctx.state[3];
+    let s_cnt = vplans[poff + VPLAN_F_STREAM_CNT];
+    let s_off = vplans[poff + VPLAN_F_STREAMS_OFF];
+
+    var wi = 0u32;
+    while wi < s_cnt {
+        let wo = s_off + wi * VPLAN_STREAM_STRIDE;
+        let wf = vplans[wo + 5];
+        if (wf & VSTREAM_FLAG_WRITE) != 0u32 && (wf & VSTREAM_FLAG_PROVEN_DISJOINT) == 0u32 {
+            let wsc = vplans[wo + 4];
+            var oi = 0u32;
+            while oi < s_cnt {
+                if oi != wi {
+                    let oo = s_off + oi * VPLAN_STREAM_STRIDE;
+                    let of = vplans[oo + 5];
+                    if (of & VSTREAM_FLAG_PROVEN_DISJOINT) == 0u32 {
+                        let osc = vplans[oo + 4];
+                        let wr = rv_ve_load_sptr(code, wi, use_sp, 11);
+                        let rr = rv_ve_load_sptr(code, oi, use_sp, 12);
+                        // t0 = W_end = wr + (a0 << wsc)
+                        rv_emit_shadd(code, 5, 10, wr, wsc, 6);
+                        // t1 = R_end
+                        if (of & VSTREAM_FLAG_GATHER) != 0u32 {
+                            rv_i(code, gather_len_sp + (oi << 3), 2, 3, 6, 3); // ld t1, len(sp)
+                            rv_emit_shadd(code, 6, 6, rr, osc, 6);
+                        } else {
+                            let span = vplans[oo + 3] - vplans[oo + 2];
+                            if span == 0u32 {
+                                rv_emit_shadd(code, 6, 10, rr, osc, 6);
+                            } else if span <= 2047u32 {
+                                rv_i(code, span, 10, 0, 6, 19);
+                                rv_emit_shadd(code, 6, 6, rr, osc, 6);
+                            } else {
+                                rv_immediate(code, 6, u32_pair(span, 0u32), true);
+                                rv_r(code, 0, 10, 6, 0, (6u32 << 7) | 51u32);
+                                rv_emit_shadd(code, 6, 6, rr, osc, 6);
+                            }
+                        }
+                        // Non-overlap iff (R_start >= W_end) || (W_start >= R_end)
+                        rv_branch_cond_regs(code, 131, rr, 5, 12, false); // bgeu rr, t0, +12 (.ok)
+                        rv_branch_cond_regs(code, 131, wr, 6, 8, false);  // bgeu wr, t1, +8  (.ok)
+                        ctx.exits.push(rv_word(code, 111u32));            // j .bail
+                    }
+                }
+                oi = oi + 1;
+            }
+        }
+        wi = wi + 1;
+    }
+}
+
+// ============================================================================
+// Generic `VEC_PLAN_*` DAG Node Lowering to RVV 1.0
+// ============================================================================
+
+fn rv_ve_emit_bin_node(ctx: RvVecCtx, vd: U32, a1: U32, a2: U32) -> Unit {
+    let code = ctx.code;
+    let bop = a1 & 65535u32;
+    let nscale = (a1 >> 16) & 3u32;
+    let is_fp = ((a1 >> 20) & 1u32) != 0u32;
+    let lv = a2 & 255u32;
+    let rv = (a2 >> 8) & 255u32;
+    let vl = lv + 1u32;
+    let vr = rv + 1u32;
+    let mask_bits = ctx.state[6];
+
+    // Mask-register logical operations (e.g. combining VPK_SKIP_SCAN predicates).
+    if ((mask_bits >> lv) & 1u32) != 0u32 && ((mask_bits >> rv) & 1u32) != 0u32 {
+        let mf6 = if bop == OP_VEC_AND { 25u32 } else if bop == OP_VEC_OR { 26u32 } else { 27u32 };
+        rv_ve_opv(code, (mf6 << 1) | 1u32, vl, vr, 2, vd); // vmand/vmor/vmxor.mm
+        ctx.state[6] = mask_bits | (1u32 << (vd - 1u32));
+        return;
+    }
+
+    let max_scale = ctx.vplans[ctx.state[0] + VPLAN_F_SCALE];
+    rv_ve_set_vtype_vl(ctx, nscale, rv_ve_lmul_for(nscale, max_scale), false);
+    if is_fp {
+        let f6 = if bop == OP_VEC_ADD { 0u32 }
+            else if bop == OP_VEC_SUB { 2u32 }
+            else if bop == OP_VEC_MUL { 36u32 }
+            else if bop == OP_VEC_DIV { 32u32 }
+            else if bop == OP_VEC_SMIN { 4u32 }
+            else { 6u32 }; // OP_VEC_SMAX
+        rv_ve_opv(code, (f6 << 1) | 1u32, vl, vr, 1, vd);
+    } else if bop == OP_VEC_MUL {
+        rv_ve_opv(code, (37u32 << 1) | 1u32, vl, vr, 2, vd); // vmul.vv (OPMVV)
+    } else {
+        let f6 = if bop == OP_VEC_ADD { 0u32 }
+            else if bop == OP_VEC_SUB { 2u32 }
+            else if bop == OP_VEC_AND { 9u32 }
+            else if bop == OP_VEC_OR { 10u32 }
+            else if bop == OP_VEC_XOR { 11u32 }
+            else if bop == OP_VEC_SMIN { 5u32 }
+            else if bop == OP_VEC_SMAX { 7u32 }
+            else if bop == OP_VEC_UMIN { 4u32 }
+            else { 6u32 }; // OP_VEC_UMAX
+        rv_ve_opv(code, (f6 << 1) | 1u32, vl, vr, 0, vd);
+    }
+}
+
+fn rv_ve_emit_cmp_node(ctx: RvVecCtx, vd: U32, a1: U32, a2: U32) -> Unit {
+    let code = ctx.code;
+    let pred = a1 & 255u32;
+    let nscale = (a1 >> 8) & 3u32;
+    let is_fp = ((a1 >> 12) & 1u32) != 0u32;
+    let lv = a2 & 255u32;
+    let rv = (a2 >> 8) & 255u32;
+    let vl = lv + 1u32;
+    let vr = rv + 1u32;
+    let max_scale = ctx.vplans[ctx.state[0] + VPLAN_F_SCALE];
+    rv_ve_set_vtype_vl(ctx, nscale, rv_ve_lmul_for(nscale, max_scale), false);
+
+    // Fast scalar `.vx` compare for hoisted `VPK_PRED_REDUCE` target in t4(29).
+    if !is_fp && rv == ctx.state[8] {
+        if pred == VEC_CMP_EQ { rv_ve_opv(code, (24u32 << 1) | 1u32, vl, 29, 4, vd); }       // vmseq.vx
+        else if pred == VEC_CMP_NE { rv_ve_opv(code, (25u32 << 1) | 1u32, vl, 29, 4, vd); }  // vmsne.vx
+        else if pred == VEC_CMP_LT_U { rv_ve_opv(code, (26u32 << 1) | 1u32, vl, 29, 4, vd); } // vmsltu.vx
+        else if pred == VEC_CMP_LT_S { rv_ve_opv(code, (27u32 << 1) | 1u32, vl, 29, 4, vd); } // vmslt.vx
+        else if pred == VEC_CMP_LE_U { rv_ve_opv(code, (28u32 << 1) | 1u32, vl, 29, 4, vd); } // vmsleu.vx
+        else if pred == VEC_CMP_LE_S { rv_ve_opv(code, (29u32 << 1) | 1u32, vl, 29, 4, vd); } // vmsle.vx
+        else if pred == VEC_CMP_GT_U { rv_ve_opv(code, (30u32 << 1) | 1u32, vl, 29, 4, vd); } // vmsgtu.vx
+        else if pred == VEC_CMP_GT_S { rv_ve_opv(code, (31u32 << 1) | 1u32, vl, 29, 4, vd); } // vmsgt.vx
+        else if pred == VEC_CMP_GE_U {
+            rv_ve_opv(code, (26u32 << 1) | 1u32, vl, 29, 4, vd);
+            rv_ve_opv(code, (29u32 << 1) | 1u32, vd, vd, 2, vd); // vmnot.m
+        } else {
+            rv_ve_opv(code, (27u32 << 1) | 1u32, vl, 29, 4, vd);
+            rv_ve_opv(code, (29u32 << 1) | 1u32, vd, vd, 2, vd); // vmnot.m
+        }
+        ctx.state[6] = ctx.state[6] | (1u32 << (vd - 1u32));
+        return;
+    }
+
+    if is_fp {
+        if pred == VEC_CMP_EQ { rv_ve_opv(code, (24u32 << 1) | 1u32, vl, vr, 1, vd); }       // vmfeq.vv
+        else if pred == VEC_CMP_NE { rv_ve_opv(code, (28u32 << 1) | 1u32, vl, vr, 1, vd); }  // vmfne.vv
+        else if pred == VEC_CMP_LT_S { rv_ve_opv(code, (27u32 << 1) | 1u32, vl, vr, 1, vd); } // vmflt.vv
+        else if pred == VEC_CMP_LE_S { rv_ve_opv(code, (25u32 << 1) | 1u32, vl, vr, 1, vd); } // vmfle.vv
+        else if pred == VEC_CMP_GT_S { rv_ve_opv(code, (27u32 << 1) | 1u32, vr, vl, 1, vd); } // vmflt.vv swapped
+        else { rv_ve_opv(code, (25u32 << 1) | 1u32, vr, vl, 1, vd); }                         // vmfle.vv swapped
+    } else {
+        if pred == VEC_CMP_EQ { rv_ve_opv(code, (24u32 << 1) | 1u32, vl, vr, 0, vd); }
+        else if pred == VEC_CMP_NE { rv_ve_opv(code, (25u32 << 1) | 1u32, vl, vr, 0, vd); }
+        else if pred == VEC_CMP_LT_U { rv_ve_opv(code, (26u32 << 1) | 1u32, vl, vr, 0, vd); }
+        else if pred == VEC_CMP_LT_S { rv_ve_opv(code, (27u32 << 1) | 1u32, vl, vr, 0, vd); }
+        else if pred == VEC_CMP_LE_U { rv_ve_opv(code, (28u32 << 1) | 1u32, vl, vr, 0, vd); }
+        else if pred == VEC_CMP_LE_S { rv_ve_opv(code, (29u32 << 1) | 1u32, vl, vr, 0, vd); }
+        else if pred == VEC_CMP_GT_U { rv_ve_opv(code, (26u32 << 1) | 1u32, vr, vl, 0, vd); }
+        else if pred == VEC_CMP_GT_S { rv_ve_opv(code, (27u32 << 1) | 1u32, vr, vl, 0, vd); }
+        else if pred == VEC_CMP_GE_U { rv_ve_opv(code, (28u32 << 1) | 1u32, vr, vl, 0, vd); }
+        else { rv_ve_opv(code, (29u32 << 1) | 1u32, vr, vl, 0, vd); }
+    }
+    ctx.state[6] = ctx.state[6] | (1u32 << (vd - 1u32));
+}
+
+fn rv_ve_emit_shift_node(ctx: RvVecCtx, vd: U32, a1: U32, a2: U32) -> Unit {
+    let code = ctx.code;
+    let vs = (a1 & 255u32) + 1u32;
+    let skind = (a1 >> 8) & 15u32;
+    let sscale = (a1 >> 12) & 3u32;
+    let is_imm = ((a1 >> 16) & 1u32) != 0u32;
+    let max_scale = ctx.vplans[ctx.state[0] + VPLAN_F_SCALE];
+    rv_ve_set_vtype_vl(ctx, sscale, rv_ve_lmul_for(sscale, max_scale), false);
+
+    if skind == VEC_SHIFT_ROTL && is_imm {
+        let bits = 8u32 << sscale;
+        let sh = a2 & (bits - 1u32);
+        if sh == 0u32 {
+            rv_ve_opv(code, (23u32 << 1) | 1u32, 0, vs, 0, vd); // vmv.v.v
+            return;
+        }
+        let rsh = bits - sh;
+        if sh < 32u32 { rv_ve_opv(code, (37u32 << 1) | 1u32, vs, sh, 3, RV_VE_V_TMP0); }
+        else { rv_i(code, sh, 0, 0, 6, 19); rv_ve_opv(code, (37u32 << 1) | 1u32, vs, 6, 4, RV_VE_V_TMP0); }
+        if rsh < 32u32 { rv_ve_opv(code, (40u32 << 1) | 1u32, vs, rsh, 3, RV_VE_V_TMP1); }
+        else { rv_i(code, rsh, 0, 0, 6, 19); rv_ve_opv(code, (40u32 << 1) | 1u32, vs, 6, 4, RV_VE_V_TMP1); }
+        rv_ve_opv(code, (10u32 << 1) | 1u32, RV_VE_V_TMP0, RV_VE_V_TMP1, 0, vd); // vor.vv
+        return;
+    }
+    let f6 = if skind == VEC_SHIFT_SHL { 37u32 } else if skind == VEC_SHIFT_SHR_U { 40u32 } else { 41u32 };
+    if is_imm {
+        if a2 < 32u32 {
+            rv_ve_opv(code, (f6 << 1) | 1u32, vs, a2, 3, vd); // vsll/vsrl/vsra.vi
+        } else {
+            rv_i(code, a2, 0, 0, 6, 19);
+            rv_ve_opv(code, (f6 << 1) | 1u32, vs, 6, 4, vd); // vsll/vsrl/vsra.vx
+        }
+    } else {
+        rv_ve_opv(code, (f6 << 1) | 1u32, vs, (a2 & 255u32) + 1u32, 0, vd);
+    }
+}
+
+fn rv_ve_emit_cast_node(ctx: RvVecCtx, vd: U32, ck: U32, a2: U32) -> Unit {
+    let code = ctx.code;
+    let vs = (a2 & 255u32) + 1u32;
+    let max_scale = ctx.vplans[ctx.state[0] + VPLAN_F_SCALE];
+    if ck == VEC_CAST_U32_TO_F64 || ck == VEC_CAST_I32_TO_F64 || ck == VEC_CAST_F32_TO_F64 {
+        rv_ve_set_vtype_vl(ctx, 2u32, rv_ve_lmul_for(2u32, max_scale), false);
+        let vs1 = if ck == VEC_CAST_U32_TO_F64 { 10u32 } else if ck == VEC_CAST_I32_TO_F64 { 11u32 } else { 12u32 };
+        rv_ve_opv(code, (18u32 << 1) | 1u32, vs, vs1, 1, vd); // vfwcvt.f.{xu,x,f}.v
+    } else if ck == VEC_CAST_F64_TO_F32 {
+        rv_ve_set_vtype_vl(ctx, 2u32, rv_ve_lmul_for(2u32, max_scale), false);
+        rv_ve_opv(code, (18u32 << 1) | 1u32, vs, 20u32, 1, vd); // vfncvt.f.f.w
+    } else if ck == VEC_CAST_ZEXT_U8_U32 {
+        rv_ve_set_vtype_vl(ctx, 2u32, rv_ve_lmul_for(2u32, max_scale), false);
+        rv_ve_opv(code, (18u32 << 1) | 1u32, vs, 4u32, 2, vd); // vzext.vf4
+    } else if ck == VEC_CAST_ZEXT_U32_U64 || ck == VEC_CAST_SEXT_I32_I64 {
+        rv_ve_set_vtype_vl(ctx, 3u32, rv_ve_lmul_for(3u32, max_scale), false);
+        rv_ve_opv(code, (18u32 << 1) | 1u32, vs, if ck == VEC_CAST_ZEXT_U32_U64 { 6u32 } else { 7u32 }, 2, vd);
+    } else if ck == VEC_CAST_TRUNC_64_32 {
+        rv_ve_set_vtype_vl(ctx, 2u32, rv_ve_lmul_for(2u32, max_scale), false);
+        rv_ve_opv(code, (44u32 << 1) | 1u32, vs, 0u32, 3, vd); // vnsrl.wi vd, vs, 0
+    } else {
+        rv_ve_set_vtype_vl(ctx, max_scale, 0u32, false);
+        rv_ve_opv(code, (23u32 << 1) | 1u32, 0, vs, 0, vd); // vmv.v.v
+    }
+}
+
+fn rv_ve_emit_node(ctx: RvVecCtx, no: U32) -> Unit {
+    let code = ctx.code;
+    let vplans = ctx.vplans;
+    let poff = ctx.state[0];
+    let use_sp = ctx.state[1] != 0u32;
+    let max_scale = vplans[poff + VPLAN_F_SCALE];
+    let s_off = vplans[poff + VPLAN_F_STREAMS_OFF];
+
+    let k = vplans[no];
+    let dst = vplans[no + 1];
+    let a1 = vplans[no + 2];
+    let a2 = vplans[no + 3];
+
+    if k == VEC_PLAN_SPLAT { return; } // Already hoisted in preheader!
+
+    if k == VEC_PLAN_LOAD || k == VEC_PLAN_STORE {
+        let sid = a1 & 255u32;
+        let sc = (a1 >> 8) & 3u32;
+        let so = s_off + sid * VPLAN_STREAM_STRIDE;
+        let rel = a2 - vplans[so + 2]; // >= 0
+        let pr0 = rv_ve_load_sptr(code, sid, use_sp, 6);
+        var addr_r = pr0;
+        if rel != 0u32 {
+            let boff = rel << sc;
+            if boff <= 2047u32 {
+                rv_i(code, boff, pr0, 0, 6, 19);
+            } else {
+                rv_immediate(code, 7, u32_pair(boff, 0u32), true);
+                rv_r(code, 0, 7, pr0, 0, (6u32 << 7) | 51u32);
+            }
+            addr_r = 6u32;
+        }
+        if k == VEC_PLAN_LOAD { rv_ve_vle(code, sc, dst + 1u32, addr_r); }
+        else { rv_ve_vse(code, sc, dst + 1u32, addr_r); }
+        return;
+    }
+
+    if k == VEC_PLAN_GATHER {
+        let sid = a1 & 255u32;
+        let sc = (a1 >> 8) & 3u32;
+        let v_idx = (a2 & 255u32) + 1u32;
+        let vd = dst + 1u32;
+        // Per-iteration vector bounds check: all lanes of v_idx <_u stream.len!
+        rv_ve_set_vtype_vl(ctx, 2u32, rv_ve_lmul_for(2u32, max_scale), false);
+        rv_i(code, ctx.state[3] + (sid << 3), 2, 3, 6, 3); // ld t1, gather_len(sp)
+        rv_ve_opv(code, (26u32 << 1) | 1u32, v_idx, 6, 4, 0); // vmsltu.vx v0, v_idx, t1
+        rv_ve_opv(code, (29u32 << 1) | 1u32, 0, 0, 2, 0);     // vmnot.m v0, v0 (OOB lanes)
+        rv_ve_opv(code, (16u32 << 1) | 1u32, 0, 17, 2, 6);    // vfirst.m t1, v0
+        rv_branch_cond_regs(code, 140, 6, 0, 8, false);       // blt t1, zero, +8 (all in-bounds)
+        ctx.gather_exits.push(rv_word(code, 111u32));         // j .gather_bail
+        let base_r = rv_ve_load_sptr(code, sid, use_sp, 6);
+        if sc == 3u32 {
+            rv_ve_set_vtype_vl(ctx, 3u32, rv_ve_lmul_for(3u32, max_scale), false);
+            rv_ve_opv(code, (18u32 << 1) | 1u32, v_idx, 6, 2, RV_VE_V_TMP0); // vzext.vf2
+            rv_ve_opv(code, (37u32 << 1) | 1u32, RV_VE_V_TMP0, 3, 3, RV_VE_V_TMP0); // vsll.vi 3
+            rv_ve_vluxei(code, 3u32, vd, base_r, RV_VE_V_TMP0);
+        } else {
+            rv_ve_opv(code, (37u32 << 1) | 1u32, v_idx, 2, 3, RV_VE_V_TMP0); // vsll.vi 2
+            rv_ve_vluxei(code, 2u32, vd, base_r, RV_VE_V_TMP0);
+        }
+        return;
+    }
+
+    if k == VEC_PLAN_BIN { rv_ve_emit_bin_node(ctx, dst + 1u32, a1, a2); return; }
+    if k == VEC_PLAN_CMP { rv_ve_emit_cmp_node(ctx, dst + 1u32, a1, a2); return; }
+    if k == VEC_PLAN_SHIFT { rv_ve_emit_shift_node(ctx, dst + 1u32, a1, a2); return; }
+    if k == VEC_PLAN_CAST { rv_ve_emit_cast_node(ctx, dst + 1u32, a1, a2); return; }
+
+    if k == VEC_PLAN_UNARY {
+        let uk = a1 & 65535u32;
+        let nscale = (a1 >> 16) & 3u32;
+        let is_fp = ((a1 >> 20) & 1u32) != 0u32;
+        let vs = (a2 & 255u32) + 1u32;
+        let vd = dst + 1u32;
+        rv_ve_set_vtype_vl(ctx, nscale, rv_ve_lmul_for(nscale, max_scale), false);
+        if is_fp {
+            if uk == VEC_UNARY_ABS { rv_ve_opv(code, (10u32 << 1) | 1u32, vs, vs, 1, vd); }       // vfabs.v
+            else if uk == VEC_UNARY_NEG { rv_ve_opv(code, (9u32 << 1) | 1u32, vs, vs, 1, vd); }   // vfneg.v
+            else { rv_ve_opv(code, (19u32 << 1) | 1u32, vs, 0, 1, vd); }                           // vfsqrt.v
+        } else if uk == VEC_UNARY_NEG {
+            rv_ve_opv(code, (3u32 << 1) | 1u32, vs, 0, 3, vd); // vrsub.vi vd, vs, 0
+        } else {
+            rv_ve_opv(code, (11u32 << 1) | 1u32, vs, 31, 3, vd); // vxor.vi vd, vs, -1
+        }
+        return;
+    }
+
+    if k == VEC_PLAN_FMA {
+        let fkind = a1 & 255u32;
+        let fscale = (a1 >> 8) & 3u32;
+        let av = (a2 & 255u32) + 1u32;
+        let xv_id = (a2 >> 8) & 255u32;
+        let yv_id = (a2 >> 16) & 255u32;
+        let vd = dst + 1u32;
+        rv_ve_set_vtype_vl(ctx, fscale, rv_ve_lmul_for(fscale, max_scale), false);
+        rv_ve_opv(code, (23u32 << 1) | 1u32, 0, av, 0, vd); // vmv.v.v vd, av
+        let f6 = if fkind == VEC_FMA_ADD { 44u32 } else if fkind == VEC_FMA_FNMADD { 47u32 } else { 46u32 };
+        let h_fp = ctx.state[7];
+        if xv_id == h_fp {
+            rv_ve_opv(code, (f6 << 1) | 1u32, yv_id + 1u32, 10, 5, vd); // vf{macc,nmsac,msac}.vf vd, fa0, vy
+        } else if yv_id == h_fp {
+            rv_ve_opv(code, (f6 << 1) | 1u32, xv_id + 1u32, 10, 5, vd);
+        } else {
+            rv_ve_opv(code, (f6 << 1) | 1u32, yv_id + 1u32, xv_id + 1u32, 1, vd); // .vv
+        }
+        return;
+    }
+
+    if k == VEC_PLAN_BLEND {
+        let vm_src = (a1 & 255u32) + 1u32;
+        let nscale = (a1 >> 16) & 3u32;
+        let vf = (a2 & 255u32) + 1u32;
+        let vt = ((a2 >> 8) & 255u32) + 1u32;
+        let vd = dst + 1u32;
+        rv_ve_set_vtype_vl(ctx, nscale, rv_ve_lmul_for(nscale, max_scale), false);
+        rv_ve_opv(code, (25u32 << 1) | 1u32, vm_src, vm_src, 2, 0); // vmand.mm v0, vm_src, vm_src
+        rv_ve_opv(code, (23u32 << 1) | 0u32, vf, vt, 0, vd);        // vmerge.vvm vd, vf, vt, v0
+        return;
+    }
+
+    if k == VEC_PLAN_IOTA {
+        let ind_idx = a1 & 65535u32;
+        let iscale = (a1 >> 16) & 3u32;
+        let step = a2;
+        let vd = dst + 1u32;
+        rv_ve_set_vtype_vl(ctx, iscale, rv_ve_lmul_for(iscale, max_scale), false);
+        rv_ve_opv(code, (20u32 << 1) | 1u32, 0, 17, 2, vd); // vid.v vd
+        if step != 1u32 {
+            rv_immediate(code, 6, u32_pair(step, 0u32), iscale == 3u32);
+            rv_ve_opv(code, (37u32 << 1) | 1u32, vd, 6, 6, vd); // vmul.vx vd, vd, t1
+        }
+        if ind_idx == 0u32 {
+            rv_r(code, 32, 10, 28, 0, (6u32 << 7) | 51u32); // sub t1, t3 (idx_end), a0 (rem)
+        } else {
+            rv_i(code, ctx.state[4] + ((ind_idx - 1u32) << 3), 2, 3, 6, 3);
+        }
+        rv_ve_opv(code, (0u32 << 1) | 1u32, vd, 6, 4, vd); // vadd.vx vd, vd, t1
+        return;
+    }
+
+    if k == VEC_PLAN_PRED_COUNT {
+        let v_mask = (a2 & 255u32) + 1u32;
+        let acc_off = vplans[poff + VPLAN_F_ACCS_OFF];
+        let ascale = vplans[acc_off + dst * VPLAN_ACC_STRIDE + 4];
+        rv_ve_opv(code, (16u32 << 1) | 1u32, v_mask, 16, 2, 6); // vcpop.m t1, v_mask
+        let add_op = if ascale == 3u32 { 51u32 } else { 59u32 }; // add / addw
+        if !use_sp && vplans[poff + VPLAN_F_STREAM_CNT] == 1u32 {
+            rv_r(code, 0, 6, 12, 0, (12u32 << 7) | add_op); // add/addw a2, a2, t1
+        } else {
+            let slot_off = ctx.state[4] + ((vplans[poff + VPLAN_F_IND_CNT] - 1u32) << 3); // pred count slot on sp
+            rv_i(code, slot_off, 2, 3, 7, 3);
+            rv_r(code, 0, 6, 7, 0, (7u32 << 7) | add_op);
+            rv_s(code, slot_off, 7, 2, 3);
+        }
+        return;
+    }
+
+    if k == VEC_PLAN_REDUCE {
+        let rk = a1 & 255u32;
+        let rflags = (a1 >> 8) & 255u32;
+        let ascale = (a1 >> 16) & 3u32;
+        let is_fp = ((a1 >> 20) & 1u32) != 0u32;
+        let vacc = 17u32 + dst;
+        let v_val = (a2 & 255u32) + 1u32;
+        let lmul = rv_ve_lmul_for(ascale, max_scale);
+
+        if is_fp && (rk == VEC_RED_ADD || rk == VEC_RED_DOT) && (rflags & VEC_RED_FLAG_ORDERED) != 0u32 {
+            rv_ve_set_vtype_vl(ctx, ascale, lmul, false);
+            var src_v = v_val;
+            if rk == VEC_RED_DOT {
+                let v_y = ((a2 >> 8) & 255u32) + 1u32;
+                rv_ve_opv(code, (36u32 << 1) | 1u32, v_val, v_y, 1, RV_VE_V_TMP0); // vfmul.vv
+                src_v = RV_VE_V_TMP0;
+            }
+            rv_ve_opv(code, (3u32 << 1) | 1u32, src_v, vacc, 1, vacc); // vfredosum.vs vacc, src_v, vacc
+        } else if is_fp && (rk == VEC_RED_FMIN || rk == VEC_RED_FMAX) {
+            // RVV 1.0 vfmin/vfmax follow IEEE 754-2008 minNum/maxNum (NaN-preserving; -0.0 < +0.0).
+            rv_ve_set_vtype_vl(ctx, ascale, lmul, true); // tail-undisturbed!
+            let f6 = if rk == VEC_RED_FMIN { 4u32 } else { 6u32 };
+            rv_ve_opv(code, (f6 << 1) | 1u32, vacc, v_val, 1, vacc); // vfmin/vfmax.vv
+        } else if !is_fp {
+            rv_ve_set_vtype_vl(ctx, ascale, lmul, true); // tail-undisturbed!
+            let f6 = if rk == VEC_RED_ADD { 0u32 }
+                else if rk == VEC_RED_XOR { 11u32 }
+                else if rk == VEC_RED_AND { 9u32 }
+                else if rk == VEC_RED_OR { 10u32 }
+                else if rk == VEC_RED_MIN_S { 5u32 }
+                else if rk == VEC_RED_MIN_U { 4u32 }
+                else if rk == VEC_RED_MAX_S { 7u32 }
+                else { 6u32 }; // VEC_RED_MAX_U
+            rv_ve_opv(code, (f6 << 1) | 1u32, vacc, v_val, 0, vacc);
+        }
+    }
+}
+
+// ============================================================================
+// Epilogue Commit: Horizontal Reduction Fold + Induction Writebacks
+// ============================================================================
+
+fn rv_ve_emit_acc_epilogue(ctx: RvVecCtx) -> Unit {
+    let code = ctx.code;
+    let tape = ctx.tape;
+    let vplans = ctx.vplans;
+    let poff = ctx.state[0];
+    let acc_cnt = vplans[poff + VPLAN_F_ACC_CNT];
+    let acc_off = vplans[poff + VPLAN_F_ACCS_OFF];
+    let max_scale = vplans[poff + VPLAN_F_SCALE];
+    let use_sp = ctx.state[1] != 0u32;
+
+    var ai = 0u32;
+    while ai < acc_cnt {
+        let ao = acc_off + ai * VPLAN_ACC_STRIDE;
+        let aphi = vplans[ao];
+        let acc_home = tape[aphi + 5];
+        let rk = vplans[ao + 2];
+        let rflags = vplans[ao + 3];
+        let ascale = vplans[ao + 4];
+        let is_fp = vplans[ao + 5] != 0u32;
+        let wide_a = ascale == 3u32;
+        let vacc = 17u32 + ai;
+        let lmul = rv_ve_lmul_for(ascale, max_scale);
+
+        if rk == VEC_RED_COUNT {
+            if !use_sp && vplans[poff + VPLAN_F_STREAM_CNT] == 1u32 {
+                rv_ve_store_home(code, 12, acc_home, wide_a);
+            } else {
+                rv_i(code, ctx.state[4] + ((vplans[poff + VPLAN_F_IND_CNT] - 1u32) << 3), 2, 3, 6, 3);
+                rv_ve_store_home(code, 6, acc_home, wide_a);
+            }
+        } else if is_fp && (rk == VEC_RED_ADD || rk == VEC_RED_DOT) && (rflags & VEC_RED_FLAG_ORDERED) != 0u32 {
+            rv_ve_vsetvli(code, 5, 0, rv_ve_vtype_bits(ascale, lmul, false));
+            rv_ve_opv(code, (16u32 << 1) | 1u32, vacc, 0, 1, 10); // vfmv.f.s fa0, vacc
+            rv_ve_store_fp_home(code, 10, acc_home, wide_a);
+        } else if is_fp && (rk == VEC_RED_FMIN || rk == VEC_RED_FMAX) {
+            rv_ve_vsetvli(code, 5, 0, rv_ve_vtype_bits(ascale, lmul, false));
+            rv_ve_read_fp(code, tape, aphi, 10, wide_a);
+            rv_ve_opv(code, (16u32 << 1) | 1u32, 0, 10, 5, RV_VE_V_TMP0); // vfmv.s.f v_tmp0, fa0
+            let rf6 = if rk == VEC_RED_FMIN { 5u32 } else { 7u32 };
+            rv_ve_opv(code, (rf6 << 1) | 1u32, vacc, RV_VE_V_TMP0, 1, RV_VE_V_TMP0); // vfredmin/max.vs
+            rv_ve_opv(code, (16u32 << 1) | 1u32, RV_VE_V_TMP0, 0, 1, 10); // vfmv.f.s fa0, v_tmp0
+            rv_ve_store_fp_home(code, 10, acc_home, wide_a);
+        } else {
+            rv_ve_vsetvli(code, 5, 0, rv_ve_vtype_bits(ascale, lmul, false));
+            rv_ve_load_home(code, acc_home, 6, wide_a);
+            rv_ve_opv(code, (16u32 << 1) | 1u32, 0, 6, 6, RV_VE_V_TMP0); // vmv.s.x v_tmp0, t1
+            let rf6 = if rk == VEC_RED_ADD { 0u32 }
+                else if rk == VEC_RED_AND { 1u32 }
+                else if rk == VEC_RED_OR { 2u32 }
+                else if rk == VEC_RED_XOR { 3u32 }
+                else if rk == VEC_RED_MIN_U { 4u32 }
+                else if rk == VEC_RED_MIN_S { 5u32 }
+                else if rk == VEC_RED_MAX_U { 6u32 }
+                else { 7u32 }; // VEC_RED_MAX_S
+            rv_ve_opv(code, (rf6 << 1) | 1u32, vacc, RV_VE_V_TMP0, 2, RV_VE_V_TMP0); // vred*.vs
+            rv_ve_opv(code, (16u32 << 1) | 1u32, RV_VE_V_TMP0, 0, 2, 6); // vmv.x.s t1, v_tmp0
+            rv_ve_store_home(code, 6, acc_home, wide_a);
+        }
+        ai = ai + 1;
+    }
+}
+
+fn rv_ve_emit_sec_ind_epilogue(ctx: RvVecCtx) -> Unit {
+    let code = ctx.code;
+    let tape = ctx.tape;
+    let vplans = ctx.vplans;
+    let poff = ctx.state[0];
+    let ind_cnt = vplans[poff + VPLAN_F_IND_CNT];
+    let ind_off = vplans[poff + VPLAN_F_INDS_OFF];
+    var ii = 1u32;
+    while ii < ind_cnt {
+        let sh = tape[vplans[ind_off + ii * VPLAN_IND_STRIDE] + 5];
+        rv_i(code, ctx.state[4] + ((ii - 1u32) << 3), 2, 3, 6, 3);
+        rv_ve_store_home(code, 6, sh, false);
+        ii = ii + 1;
+    }
+}
+
+// ============================================================================
+// Fast Path 1: Widening U8 -> U32 Byte Sum (`vwredsumu.vs` at e8, 4x throughput)
+// ============================================================================
+
+fn rv_ve_try_emit_u8_sum(ctx: RvVecCtx) -> Bool {
+    let vplans = ctx.vplans;
+    let poff = ctx.state[0];
+    if vplans[poff + VPLAN_F_FAMILY] != VPK_REDUCE_DAG ||
+        vplans[poff + VPLAN_F_STREAM_CNT] != 1u32 ||
+        vplans[poff + VPLAN_F_ACC_CNT] != 1u32 ||
+        vplans[poff + VPLAN_F_IND_CNT] != 1u32 ||
+        vplans[poff + VPLAN_F_NODE_CNT] != 3u32 {
+        return false;
+    }
+    let s_off = vplans[poff + VPLAN_F_STREAMS_OFF];
+    if vplans[s_off + 4] != 0u32 || (vplans[s_off + 5] & VSTREAM_FLAG_GATHER) != 0u32 ||
+        vplans[s_off + 2] != vplans[s_off + 3] { return false; }
+    let a_off = vplans[poff + VPLAN_F_ACCS_OFF];
+    if vplans[a_off + 2] != VEC_RED_ADD || vplans[a_off + 4] != 2u32 || vplans[a_off + 5] != 0u32 { return false; }
+    let n_off = vplans[poff + VPLAN_F_NODES_OFF];
+    if vplans[n_off] != VEC_PLAN_LOAD ||
+        vplans[n_off + VPLAN_NODE_STRIDE] != VEC_PLAN_CAST ||
+        vplans[n_off + VPLAN_NODE_STRIDE + 2] != VEC_CAST_ZEXT_U8_U32 ||
+        (vplans[n_off + VPLAN_NODE_STRIDE + 3] & 255u32) != vplans[n_off + 1] ||
+        vplans[n_off + 2u32 * VPLAN_NODE_STRIDE] != VEC_PLAN_REDUCE ||
+        (vplans[n_off + 2u32 * VPLAN_NODE_STRIDE + 3] & 255u32) != vplans[n_off + VPLAN_NODE_STRIDE + 1] {
+        return false;
+    }
+
+    let code = ctx.code;
+    let tape = ctx.tape;
+    let idx_home = tape[vplans[poff + VPLAN_F_IDX_PHI] + 5];
+    let acc_home = tape[vplans[a_off] + 5];
+
+    rv_ve_emit_entry(ctx, 4u32);
+    rv_ve_emit_streams_setup(ctx); // a1(11) = src_ptr
+    rv_ve_load_home(code, acc_home, 12, false); // a2 = acc
+    rv_ve_vsetvli(code, 7, 0, rv_ve_vtype_bits(1u32, 0u32, false)); // e16, m1, ta, ma
+    rv_ve_opv(code, (16u32 << 1) | 1u32, 0, 0, 6, 2);               // vmv.s.x v2, x0
+    let loop_pc = code[0];
+    // Cap AVL to 256 so 16-bit vwredsumu.vs never overflows even on VLEN >= 4096.
+    rv_i(code, 256, 0, 0, 6, 19);                                   // li t1, 256
+    rv_branch_cond_regs(code, 131, 10, 6, 8, false);                // bgeu a0, t1, +8
+    rv_i(code, 0, 10, 0, 6, 19);                                    // mv t1, a0
+    rv_ve_vsetvli(code, 5, 6, rv_ve_vtype_bits(0u32, 0u32, false)); // vsetvli t0, t1, e8, m1, ta, ma
+    rv_ve_vle(code, 0u32, 1, 11);                                   // vle8.v v1, (a1)
+    rv_ve_opv(code, (48u32 << 1) | 1u32, 1, 2, 0, 2);               // vwredsumu.vs v2, v1, v2
+    rv_ve_vsetvli(code, 7, 0, rv_ve_vtype_bits(1u32, 0u32, false)); // e16, m1 (preserves t0!)
+    rv_ve_opv(code, (16u32 << 1) | 1u32, 2, 0, 2, 7);               // vmv.x.s t2, v2
+    rv_ve_opv(code, (16u32 << 1) | 1u32, 0, 0, 6, 2);               // vmv.s.x v2, x0
+    rv_i(code, 48, 7, 1, 7, 19);                                    // slli t2, t2, 48
+    rv_i(code, 48, 7, 5, 7, 19);                                    // srli t2, t2, 48
+    rv_r(code, 0, 7, 12, 0, (12u32 << 7) | 59u32);                  // addw a2, a2, t2
+    rv_r(code, 32, 5, 10, 0, (10u32 << 7) | 51u32);                 // sub a0, a0, t0
+    rv_r(code, 0, 5, 11, 0, (11u32 << 7) | 51u32);                  // add a1, a1, t0
+    rv_ve_branch_back_nz(code, 10, loop_pc);
+    rv_ve_store_home(code, 12, acc_home, false);
+    rv_ve_store_home(code, 28, idx_home, false);
+    rv_ve_patch_list(code, ctx.exits, code[0]);
+    true
+}
+
+// ============================================================================
+// Generic Loop Emitter (`VPK_MAP_DAG`, `VPK_REDUCE_DAG`, `VPK_PRED_REDUCE`,
+//                       `VPK_PRED_MAP`, `VPK_SKIP_SCAN`)
+// ============================================================================
+
+fn rv_ve_emit_generic_loop(ctx: RvVecCtx) -> U32 {
+    let code = ctx.code;
+    let tape = ctx.tape;
+    let vplans = ctx.vplans;
+    let poff = ctx.state[0];
+    let family = vplans[poff + VPLAN_F_FAMILY];
+    let max_scale = vplans[poff + VPLAN_F_SCALE];
+    let s_cnt = vplans[poff + VPLAN_F_STREAM_CNT];
+    let ind_cnt = vplans[poff + VPLAN_F_IND_CNT];
+    let n_cnt = vplans[poff + VPLAN_F_NODE_CNT];
+    let s_off = vplans[poff + VPLAN_F_STREAMS_OFF];
+    let n_off = vplans[poff + VPLAN_F_NODES_OFF];
+    let idx_home = tape[vplans[poff + VPLAN_F_IDX_PHI] + 5];
+
+    if rv_ve_try_emit_u8_sum(ctx) { return 1u32; }
+
+    var has_gather = false;
+    var si = 0u32;
+    while si < s_cnt {
+        if (vplans[s_off + si * VPLAN_STREAM_STRIDE + 5] & VSTREAM_FLAG_GATHER) != 0u32 { has_gather = true; }
+        si = si + 1;
+    }
+
+    let use_sp = s_cnt > 3u32 || has_gather || ind_cnt > 1u32 || (family == VPK_PRED_REDUCE && s_cnt > 1u32);
+    let gather_len_sp = s_cnt << 3;
+    let ind_sp = if has_gather { s_cnt << 4 } else { s_cnt << 3 };
+    let extra_words = (if ind_cnt > 1u32 { ind_cnt - 1u32 } else { 0u32 }) +
+        (if family == VPK_PRED_REDUCE && use_sp { 1u32 } else { 0u32 });
+    let sp_bytes = if use_sp { ((ind_sp + (extra_words << 3) + 15u32) & 4294967280u32) } else { 0u32 };
+    ctx.state[1] = if use_sp { 1u32 } else { 0u32 };
+    ctx.state[2] = sp_bytes;
+    ctx.state[3] = gather_len_sp;
+    ctx.state[4] = ind_sp;
+
+    rv_ve_analyze_hoisted_scalars(ctx);
+
+    let is_reentrant = family == VPK_SKIP_SCAN;
+    if is_reentrant {
+        tape[vplans[poff + VPLAN_F_HDR] + 1] = code[0]; // backedge re-enters skipper!
+    }
+
+    let min_rem = if max_scale == 0u32 { 4u32 } else { 2u32 };
+    rv_ve_emit_entry(ctx, min_rem);
+    let entry_exit_cnt = ctx.exits.length;
+
+    if use_sp { rv_i(code, 0u32 - sp_bytes, 2, 0, 2, 19); } // addi sp, sp, -sp_bytes
+
+    // Load secondary inductions into stack slots before stream setup.
+    if ind_cnt > 1u32 {
+        let ind_off = vplans[poff + VPLAN_F_INDS_OFF];
+        var ii = 1u32;
+        while ii < ind_cnt {
+            let sh = tape[vplans[ind_off + ii * VPLAN_IND_STRIDE] + 5];
+            rv_ve_load_home(code, sh, 6, false);
+            rv_s(code, ind_sp + ((ii - 1u32) << 3), 6, 2, 3);
+            ii = ii + 1;
+        }
+    }
+
+    rv_ve_emit_splats(ctx);
+    if family == VPK_REDUCE_DAG { rv_ve_emit_acc_init(ctx); }
+    rv_ve_emit_streams_setup(ctx);
+    rv_ve_emit_alias_checks(ctx);
+
+    // Load VPK_PRED_REDUCE running count and optional hoisted `.vx` compare invariant into t4(29).
+    if family == VPK_PRED_REDUCE {
+        let a_off = vplans[poff + VPLAN_F_ACCS_OFF];
+        let acc_home = tape[vplans[a_off] + 5];
+        let wide_a = vplans[a_off + 4] == 3u32;
+        if !use_sp && s_cnt == 1u32 {
+            rv_ve_load_home(code, acc_home, 12, wide_a); // a2 = acc
+        } else {
+            rv_ve_load_home(code, acc_home, 6, wide_a);
+            rv_s(code, ind_sp + ((ind_cnt - 1u32) << 3), 6, 2, 3);
+        }
+        if ctx.state[8] != U32_MAX {
+            // Find the hoisted SPLAT invariant and load it into t4(29).
+            let inv_off = vplans[poff + VPLAN_F_INVS_OFF];
+            var ni = 0u32;
+            while ni < n_cnt {
+                let no = n_off + ni * VPLAN_NODE_STRIDE;
+                if vplans[no] == VEC_PLAN_SPLAT && vplans[no + 1] == ctx.state[8] {
+                    let iidx = vplans[no + 2] & 65535u32;
+                    let isc = (vplans[no + 2] >> 16) & 3u32;
+                    rv_ve_read_gp(code, tape, vplans[inv_off + iidx * VPLAN_INV_STRIDE], 29, isc == 3u32);
+                    break;
+                }
+                ni = ni + 1;
+            }
+        }
+    }
+
+    // --- Vector Main Loop ---
+    let init_tu = family == VPK_REDUCE_DAG && (vplans[poff + VPLAN_F_FLAGS] & VPLAN_FLAG_IS_FP) == 0u32;
+    let init_vt = rv_ve_vtype_bits(max_scale, 0u32, init_tu);
+    let loop_pc = code[0];
+    rv_ve_vsetvli(code, 5, 10, init_vt); // vsetvli t0, a0, e{max_scale}, m1, {tu/ta}, ma
+    ctx.state[5] = init_vt;
+    ctx.state[6] = 0u32;
+
+    var ni = 0u32;
+    while ni < n_cnt {
+        rv_ve_emit_node(ctx, n_off + ni * VPLAN_NODE_STRIDE);
+        ni = ni + 1;
+    }
+
+    var hit_jump = 0u32;
+    if is_reentrant {
+        // Final node's dst_vreg is the combined hit mask.
+        let last_v = vplans[n_off + (n_cnt - 1u32) * VPLAN_NODE_STRIDE + 1] + 1u32;
+        rv_ve_opv(code, (16u32 << 1) | 1u32, last_v, 17, 2, 6); // vfirst.m t1, last_v
+        rv_branch_cond_regs(code, 140, 6, 0, 8, false);         // blt t1, zero, +8 (no hit!)
+        hit_jump = rv_word(code, 111u32);                       // j .found_hit
+    }
+
+    // Advance remaining trip count, stream pointers, and secondary inductions by vl (t0).
+    rv_r(code, 32, 5, 10, 0, (10u32 << 7) | 51u32); // sub a0, a0, t0
+    si = 0u32;
+    while si < s_cnt {
+        let so = s_off + si * VPLAN_STREAM_STRIDE;
+        if (vplans[so + 5] & VSTREAM_FLAG_GATHER) == 0u32 {
+            let sc = vplans[so + 4];
+            let pr = rv_ve_load_sptr(code, si, use_sp, 6);
+            rv_ve_ptr_bump(code, pr, 5, sc);
+            if use_sp { rv_ve_store_sptr(code, si, true, pr); }
+        }
+        si = si + 1;
+    }
+    if ind_cnt > 1u32 {
+        let ind_off = vplans[poff + VPLAN_F_INDS_OFF];
+        var ii = 1u32;
+        while ii < ind_cnt {
+            let st = vplans[ind_off + ii * VPLAN_IND_STRIDE + 2];
+            rv_i(code, ind_sp + ((ii - 1u32) << 3), 2, 3, 6, 3);
+            if st == 1u32 {
+                rv_r(code, 0, 5, 6, 0, (6u32 << 7) | 51u32);
+            } else {
+                rv_immediate(code, 7, u32_pair(st, 0u32), true);
+                rv_r(code, 1, 7, 5, 0, (7u32 << 7) | 51u32); // mul t2, t0, step
+                rv_r(code, 0, 7, 6, 0, (6u32 << 7) | 51u32);
+            }
+            rv_s(code, ind_sp + ((ii - 1u32) << 3), 6, 2, 3);
+            ii = ii + 1;
+        }
+    }
+    rv_ve_branch_back_nz(code, 10, loop_pc);
+
+    // --- Normal Epilogue ---
+    if family == VPK_REDUCE_DAG || family == VPK_PRED_REDUCE { rv_ve_emit_acc_epilogue(ctx); }
+    if ind_cnt > 1u32 { rv_ve_emit_sec_ind_epilogue(ctx); }
+    if use_sp { rv_i(code, sp_bytes, 2, 0, 2, 19); } // restore sp before jumping to done
+    rv_ve_store_home(code, 28, idx_home, false);     // idx = idx_end
+    let end_jumps: Array<U32> = [];
+    if is_reentrant || ctx.gather_exits.length != 0u32 || (use_sp && ctx.exits.length > entry_exit_cnt) {
+        end_jumps.push(rv_word(code, 111u32)); // j .done
+    }
+
+    // --- Hit Exit for VPK_SKIP_SCAN ---
+    if is_reentrant {
+        rv_patch_jump(code, hit_jump, code[0]);
+        rv_r(code, 32, 10, 28, 0, (7u32 << 7) | 51u32); // t2 = idx_end - a0
+        rv_r(code, 0, 6, 7, 0, (7u32 << 7) | 51u32);    // t2 = idx_cur + first_hit
+        if use_sp { rv_i(code, sp_bytes, 2, 0, 2, 19); }
+        rv_ve_store_home(code, 7, idx_home, false);
+        if ctx.gather_exits.length != 0u32 || (use_sp && ctx.exits.length > entry_exit_cnt) {
+            end_jumps.push(rv_word(code, 111u32));
+        }
+    }
+
+    // --- Gather Mid-Loop OOB Bailout (commits prior chunks + partial idx, falls through to scalar trap) ---
+    if ctx.gather_exits.length != 0u32 {
+        rv_ve_patch_list(code, ctx.gather_exits, code[0]);
+        if family == VPK_REDUCE_DAG || family == VPK_PRED_REDUCE { rv_ve_emit_acc_epilogue(ctx); }
+        if ind_cnt > 1u32 { rv_ve_emit_sec_ind_epilogue(ctx); }
+        rv_r(code, 32, 10, 28, 0, (7u32 << 7) | 51u32); // t2 = idx_end - rem
+        if use_sp { rv_i(code, sp_bytes, 2, 0, 2, 19); }
+        rv_ve_store_home(code, 7, idx_home, false);
+        if use_sp && ctx.exits.length > entry_exit_cnt {
+            end_jumps.push(rv_word(code, 111u32));
+        }
+    }
+
+    // --- Preheader Bailout (post-sp adjustment) ---
+    if use_sp && ctx.exits.length > entry_exit_cnt {
+        let bail_sp_pc = code[0];
+        var bi = entry_exit_cnt;
+        while bi < ctx.exits.length {
+            rv_patch_jump(code, ctx.exits[bi], bail_sp_pc);
+            bi = bi + 1;
+        }
+        rv_i(code, sp_bytes, 2, 0, 2, 19); // addi sp, sp, +sp_bytes
+    }
+
+    let done_pc = code[0];
+    var ei = 0u32;
+    let patch_end = if use_sp { entry_exit_cnt } else { ctx.exits.length };
+    while ei < patch_end {
+        rv_patch_jump(code, ctx.exits[ei], done_pc);
+        ei = ei + 1;
+    }
+    rv_ve_patch_list(code, &end_jumps, done_pc);
+    if is_reentrant { 2u32 } else { 1u32 }
+}
+
+// ============================================================================
+// Outer-Loop F64 GEMM Emitter (`VPK_OUTER_GEMM`)
+// ============================================================================
+
+fn rv_ve_emit_outer_gemm(ctx: RvVecCtx) -> U32 {
+    let code = ctx.code;
+    let tape = ctx.tape;
+    let vplans = ctx.vplans;
+    let probes = ctx.probes;
+    let poff = ctx.state[0];
+
+    if vplans[poff + VPLAN_F_STREAM_CNT] != 3u32 || vplans[poff + VPLAN_F_INV_CNT] < 4u32 ||
+        vplans[poff + VPLAN_F_IND_CNT] < 2u32 || vplans[poff + VPLAN_F_ACC_CNT] != 1u32 {
+        return 0u32;
+    }
+
+    let s_off = vplans[poff + VPLAN_F_STREAMS_OFF];
+    let inv_off = vplans[poff + VPLAN_F_INVS_OFF];
+    let ind_off = vplans[poff + VPLAN_F_INDS_OFF];
+    let acc_off = vplans[poff + VPLAN_F_ACCS_OFF];
+
+    let sum_init = vplans[inv_off];
+    let k_lim = vplans[inv_off + VPLAN_INV_STRIDE];
+    let k_init = vplans[inv_off + 2u32 * VPLAN_INV_STRIDE];
+    let b_row_k = vplans[inv_off + 3u32 * VPLAN_INV_STRIDE];
+    let k_phi = vplans[ind_off + VPLAN_IND_STRIDE];
+    let inner_hdr = tape[k_phi + 2];
+    let inner_lb = tape[inner_hdr + 2];
+
+    // Inspect inner header branch condition (`<` vs `<=`, signed vs unsigned).
+    var ibr = inner_hdr + TAPE_STRIDE;
+    while ibr < inner_lb && tape[ibr] != OP_BRANCH { ibr = ibr + TAPE_STRIDE; }
+    if ibr >= inner_lb { return 0u32; }
+    let icop = tape[unalias(tape, tape[ibr + 1])];
+    if icop != OP_I32_LT_U && icop != OP_I32_LT_S && icop != OP_I32_LE_U && icop != OP_I32_LE_S { return 0u32; }
+    let k_signed = icop == OP_I32_LT_S || icop == OP_I32_LE_S;
+    let k_le = icop == OP_I32_LE_U || icop == OP_I32_LE_S;
+
+    // Decode B row-stride mode (0=shl const, 1=mul inv, 2=post-IVSR phi).
+    var b_mode = 0u32;
+    var b_stride_const = 0u32;
+    var b_stride_row = 0u32;
+    var b_rk_init = 0u32;
+    let bro = tape[b_row_k];
+    if bro == OP_I32_SHL {
+        let sh = u32_low(constant_bits_at(tape, unalias(tape, tape[b_row_k + 2])));
+        b_mode = 0u32;
+        b_stride_const = 1u32 << sh;
+    } else if bro == OP_I32_MUL {
+        let ml = unalias(tape, tape[b_row_k + 1]);
+        let mr = unalias(tape, tape[b_row_k + 2]);
+        b_mode = 1u32;
+        b_stride_row = if ml == k_phi { mr } else { ml };
+    } else if bro == OP_PHI && tape[b_row_k + 2] != 0u32 && vplans[poff + VPLAN_F_IND_CNT] >= 3u32 {
+        b_mode = 2u32;
+        b_stride_const = vplans[ind_off + 2u32 * VPLAN_IND_STRIDE + 2];
+        b_rk_init = vp_find_preheader_init(tape, inner_hdr, b_row_k);
+        if b_rk_init == 0u32 { return 0u32; }
+    } else {
+        return 0u32;
+    }
+
+    let j_home = tape[vplans[poff + VPLAN_F_IDX_PHI] + 5];
+    let use_fma = tape[vplans[acc_off + 1]] == OP_F64_FMADD;
+
+    // Entry guard for outer j: t2=j_init, t3=j_end, a0=rem_j >= 2
+    rv_ve_emit_entry(ctx, 2u32);
+    let entry_exits = ctx.exits.length;
+
+    // Stack frame (80 bytes, 16-byte aligned):
+    //   0: c_ptr, 8: a_start, 16: b_col_ptr, 24: k_trips, 32: b_stride_bytes,
+    //   40: j_end, 48: rem_j, 56: j_init, 64: b_end_ptr (for alias check)
+    rv_i(code, 0u32 - 80u32, 2, 0, 2, 19);
+    rv_s(code, 40, 28, 2, 3); // j_end
+    rv_s(code, 48, 10, 2, 3); // rem_j
+    rv_s(code, 56, 7, 2, 3);  // j_init
+
+    // Inner k bounds: t0=k_init, t1=k_end, t2=k_trips >= 1
+    rv_ve_read_gp(code, tape, k_init, 5, false);
+    rv_ve_read_gp(code, tape, k_lim, 6, false);
+    if k_signed {
+        rv_i(code, 0, 5, 0, 7, 27);
+        rv_branch_cond_regs(code, 140, 7, 0, 8, true);
+        ctx.exits.push(rv_word(code, 111u32));
+        rv_i(code, 0, 6, 0, 7, 27);
+        rv_branch_cond_regs(code, 140, 7, 0, 8, true);
+        ctx.exits.push(rv_word(code, 111u32));
+    }
+    if k_le {
+        let kmax = if k_signed { 2147483647u64 } else { 4294967295u64 };
+        rv_immediate(code, 7, kmax, true);
+        rv_branch_cond_regs(code, 130, 6, 7, 8, false);
+        ctx.exits.push(rv_word(code, 111u32));
+        rv_i(code, 1, 6, 0, 6, 19);
+    }
+    rv_branch_cond_regs(code, 130, 5, 6, 8, false); // bltu k_init, k_end, +8
+    ctx.exits.push(rv_word(code, 111u32));
+    rv_r(code, 32, 5, 6, 0, (7u32 << 7) | 51u32);   // t2 = k_trips = k_end - k_init
+    rv_s(code, 24, 7, 2, 3);
+
+    // Stream 1 (A): check [a_base + k_init + a_disp .. a_base + k_end + a_disp) <= A.len
+    let sa = s_off + VPLAN_STREAM_STRIDE;
+    let a_base = vplans[sa + 1];
+    let a_disp = vplans[sa + 2];
+    if a_base != 0u32 {
+        rv_ve_read_gp(code, tape, a_base, 11, false);
+        rv_r(code, 0, 11, 5, 0, (5u32 << 7) | 51u32);
+        rv_r(code, 0, 11, 6, 0, (6u32 << 7) | 51u32);
+    }
+    rv_ve_add_signed_imm(code, 5, 5, a_disp);
+    rv_ve_add_signed_imm(code, 6, 6, a_disp);
+    if a_disp < VPLAN_DISP_BIAS {
+        rv_branch_cond_regs(code, 140, 5, 0, 8, true);
+        ctx.exits.push(rv_word(code, 111u32));
+    }
+    let pi_a = ctx.s_pis[1];
+    rv_ve_load_home(code, probes[pi_a + 4], 11, false);
+    rv_branch_cond_regs(code, 131, 11, 6, 8, false);
+    ctx.exits.push(rv_word(code, 111u32));
+    rv_ve_load_home(code, probes[pi_a + 3], 11, true);
+    rv_emit_shadd(code, 11, 5, 11, 3, 7);
+    rv_s(code, 8, 11, 2, 3); // a_start
+
+    // Stream 0 (C): check [c_base + j_init + c_disp .. c_base + j_end + c_disp) <= C.len
+    let sc = s_off;
+    let c_base = vplans[sc + 1];
+    let c_disp = vplans[sc + 2];
+    rv_i(code, 56, 2, 3, 5, 3); // t0 = j_init
+    rv_i(code, 40, 2, 3, 6, 3); // t1 = j_end
+    if c_base != 0u32 {
+        rv_ve_read_gp(code, tape, c_base, 11, false);
+        rv_r(code, 0, 11, 5, 0, (5u32 << 7) | 51u32);
+        rv_r(code, 0, 11, 6, 0, (6u32 << 7) | 51u32);
+    }
+    rv_ve_add_signed_imm(code, 5, 5, c_disp);
+    rv_ve_add_signed_imm(code, 6, 6, c_disp);
+    if c_disp < VPLAN_DISP_BIAS {
+        rv_branch_cond_regs(code, 140, 5, 0, 8, true);
+        ctx.exits.push(rv_word(code, 111u32));
+    }
+    let pi_c = ctx.s_pis[0];
+    rv_ve_load_home(code, probes[pi_c + 4], 11, false);
+    rv_branch_cond_regs(code, 131, 11, 6, 8, false);
+    ctx.exits.push(rv_word(code, 111u32));
+    rv_ve_load_home(code, probes[pi_c + 3], 11, true);
+    rv_emit_shadd(code, 11, 5, 11, 3, 7);
+    rv_s(code, 0, 11, 2, 3); // c_ptr
+
+    // Stream 2 (B): compute b_stride (a2), b_row_init (t0), b_max_excl (t1) <= B.len
+    let sb = s_off + 2u32 * VPLAN_STREAM_STRIDE;
+    let b_disp = vplans[sb + 2];
+    if b_mode == 0u32 || b_mode == 2u32 {
+        rv_immediate(code, 12, u32_pair(b_stride_const, 0u32), true); // a2 = b_stride
+    } else {
+        rv_ve_read_gp(code, tape, b_stride_row, 12, false);
+    }
+    rv_i(code, 3, 12, 1, 5, 19); // slli t0, a2, 3 (b_stride_bytes)
+    rv_s(code, 32, 5, 2, 3);
+    if b_mode == 2u32 {
+        rv_ve_read_gp(code, tape, b_rk_init, 5, false); // t0 = b_row_init
+    } else {
+        rv_ve_read_gp(code, tape, k_init, 5, false);
+        rv_r(code, 1, 12, 5, 0, (5u32 << 7) | 51u32);   // t0 = k_init * b_stride
+    }
+    rv_i(code, 24, 2, 3, 6, 3);                         // t1 = k_trips
+    rv_i(code, 4095, 6, 0, 6, 19);                      // t1 = k_trips - 1
+    rv_r(code, 1, 12, 6, 0, (6u32 << 7) | 51u32);       // t1 = (k_trips - 1) * b_stride
+    rv_r(code, 0, 5, 6, 0, (6u32 << 7) | 51u32);        // t1 = b_row_last
+    rv_i(code, 56, 2, 3, 7, 3);                         // t2 = j_init
+    rv_r(code, 0, 7, 5, 0, (5u32 << 7) | 51u32);        // t0 = b_row_init + j_init
+    rv_i(code, 40, 2, 3, 7, 3);                         // t2 = j_end
+    rv_r(code, 0, 7, 6, 0, (6u32 << 7) | 51u32);        // t1 = b_row_last + j_end
+    rv_ve_add_signed_imm(code, 5, 5, b_disp);
+    rv_ve_add_signed_imm(code, 6, 6, b_disp);
+    if b_disp < VPLAN_DISP_BIAS {
+        rv_branch_cond_regs(code, 140, 5, 0, 8, true);
+        ctx.exits.push(rv_word(code, 111u32));
+    }
+    let pi_b = ctx.s_pis[2];
+    rv_ve_load_home(code, probes[pi_b + 4], 11, false);
+    rv_branch_cond_regs(code, 131, 11, 6, 8, false);
+    ctx.exits.push(rv_word(code, 111u32));
+    rv_ve_load_home(code, probes[pi_b + 3], 11, true);
+    rv_emit_shadd(code, 7, 6, 11, 3, 7);                        // t2 = b_end_ptr
+    rv_s(code, 64, 7, 2, 3);
+    rv_emit_shadd(code, 11, 5, 11, 3, 7);                       // a1 = b_col_ptr
+    rv_s(code, 16, 11, 2, 3);
+
+    // Runtime alias check between C and A, C and B when required.
+    if (vplans[poff + VPLAN_F_FLAGS] & VPLAN_FLAG_NEEDS_ALIAS_CHECK) != 0u32 {
+        rv_i(code, 0, 2, 3, 11, 3);  // a1 = c_start
+        rv_i(code, 48, 2, 3, 5, 3);  // t0 = rem_j
+        rv_emit_shadd(code, 5, 5, 11, 3, 7); // t0 = c_end
+        // vs A:
+        rv_i(code, 8, 2, 3, 12, 3);  // a2 = a_start
+        rv_i(code, 24, 2, 3, 6, 3);  // t1 = k_trips
+        rv_emit_shadd(code, 6, 6, 12, 3, 7); // t1 = a_end
+        rv_branch_cond_regs(code, 131, 12, 5, 12, false);
+        rv_branch_cond_regs(code, 131, 11, 6, 8, false);
+        ctx.exits.push(rv_word(code, 111u32));
+        // vs B:
+        rv_i(code, 16, 2, 3, 12, 3); // a2 = b_start
+        rv_i(code, 64, 2, 3, 6, 3);  // t1 = b_end
+        rv_branch_cond_regs(code, 131, 12, 5, 12, false);
+        rv_branch_cond_regs(code, 131, 11, 6, 8, false);
+        ctx.exits.push(rv_word(code, 111u32));
+    }
+
+    // Splat sum_init into v3 once at VLMAX.
+    rv_ve_vsetvli(code, 5, 0, rv_ve_vtype_bits(3u32, 0u32, false));
+    rv_ve_read_fp(code, tape, sum_init, 10, true);
+    rv_ve_opv(code, (23u32 << 1) | 1u32, 0, 10, 5, 3); // vfmv.v.f v3, fa0
+
+    // --- Outer j loop (VLA) ---
+    let j_loop_pc = code[0];
+    rv_i(code, 48, 2, 3, 10, 3);                                    // ld a0, rem_j(sp)
+    rv_ve_vsetvli(code, 5, 10, rv_ve_vtype_bits(3u32, 0u32, false)); // vsetvli t0, a0, e64, m1, ta, ma
+    rv_ve_opv(code, (23u32 << 1) | 1u32, 0, 3, 0, 1);               // vmv.v.v v1, v3 (acc = sum_init)
+    rv_i(code, 8, 2, 3, 11, 3);                                     // ld a1, a_start(sp)
+    rv_i(code, 16, 2, 3, 12, 3);                                    // ld a2, b_col_ptr(sp)
+    rv_i(code, 24, 2, 3, 6, 3);                                     // ld t1, k_trips(sp)
+    rv_i(code, 32, 2, 3, 7, 3);                                     // ld t2, b_stride_bytes(sp)
+
+    // --- Inner k loop (7 instructions, zero stack traffic) ---
+    let k_loop_pc = code[0];
+    rv_i(code, 0, 11, 3, 10, 7);                                    // fld fa0, 0(a1)
+    rv_ve_vle(code, 3u32, 2, 12);                                   // vle64.v v2, (a2)
+    if use_fma {
+        rv_ve_opv(code, (44u32 << 1) | 1u32, 2, 10, 5, 1);          // vfmacc.vf v1, fa0, v2
+    } else {
+        rv_ve_opv(code, (36u32 << 1) | 1u32, 2, 10, 5, 2);          // vfmul.vf v2, v2, fa0
+        rv_ve_opv(code, (0u32 << 1) | 1u32, 1, 2, 1, 1);            // vfadd.vv v1, v1, v2
+    }
+    rv_i(code, 8, 11, 0, 11, 19);                                   // addi a1, a1, 8
+    rv_r(code, 0, 7, 12, 0, (12u32 << 7) | 51u32);                  // add a2, a2, t2
+    rv_i(code, 4095, 6, 0, 6, 19);                                  // addi t1, t1, -1
+    rv_ve_branch_back_nz(code, 6, k_loop_pc);
+
+    // Store C[j..j+vl] and advance outer pointers.
+    rv_i(code, 0, 2, 3, 29, 3);                                     // ld t4, c_ptr(sp)
+    rv_ve_vse(code, 3u32, 1, 29);                                   // vse64.v v1, (t4)
+    rv_emit_shadd(code, 29, 5, 29, 3, 7);
+    rv_s(code, 0, 29, 2, 3);
+    rv_i(code, 16, 2, 3, 12, 3);
+    rv_emit_shadd(code, 12, 5, 12, 3, 7);
+    rv_s(code, 16, 12, 2, 3);
+    rv_r(code, 32, 5, 10, 0, (10u32 << 7) | 51u32);                 // sub a0, a0, t0
+    rv_s(code, 48, 10, 2, 3);
+    rv_ve_branch_back_nz(code, 10, j_loop_pc);
+
+    // Epilogue: restore sp, commit j = j_end, jump to done.
+    rv_i(code, 40, 2, 3, 28, 3);                                    // ld t3, j_end(sp)
+    rv_i(code, 80, 2, 0, 2, 19);                                    // addi sp, sp, +80
+    rv_ve_store_home(code, 28, j_home, false);
+    let end_j = rv_word(code, 111u32);
+
+    // Bailout path (post-sp): restore sp and fall through to scalar outer loop.
+    let bail_sp_pc = code[0];
+    var bi = entry_exits;
+    while bi < ctx.exits.length {
+        rv_patch_jump(code, ctx.exits[bi], bail_sp_pc);
+        bi = bi + 1;
+    }
+    rv_i(code, 80, 2, 0, 2, 19);
+
+    let done_pc = code[0];
+    var ei = 0u32;
+    while ei < entry_exits {
+        rv_patch_jump(code, ctx.exits[ei], done_pc);
+        ei = ei + 1;
+    }
+    rv_patch_jump(code, end_j, done_pc);
+    1u32
+}
+
+// ============================================================================
+// Top-Level Entry Point Called from `self_host/30_backends/native_tape.dew`
+// Returns: 0 = not emitted, 1 = pre-loop fast path, 2 = reentrant dispatch.
+// ============================================================================
+
+fn rv_emit_vec_plan_at(
+    code: Words,
+    tape: Words,
+    hdr: U32,
+    vplans: Words,
+    probes: Words,
+    actions: Words
+) -> U32 {
+    if vplans.length == 0u32 || probes.length == 0u32 || actions.length == 0u32 { return 0u32; }
+    let plan_off = vec_plan_find(vplans, hdr);
+    if plan_off == 0u32 { return 0u32; }
+
+    let s_pis: Array<U32> = [];
+    if !rv_ve_plan_supported(tape, vplans, plan_off, probes, actions, &s_pis) {
+        return 0u32;
+    }
+
+    let exits: Array<U32> = [];
+    let gather_exits: Array<U32> = [];
+    let state: Array<U32> = [plan_off, 0u32, 0u32, 0u32, 0u32, U32_MAX, 0u32, U32_MAX, U32_MAX];
+    let ctx = RvVecCtx::{
+        code: code;
+        tape: tape;
+        vplans: vplans;
+        probes: probes;
+        actions: actions;
+        s_pis: &s_pis;
+        exits: &exits;
+        gather_exits: &gather_exits;
+        state: &state;
+    };
+
+    if vplans[plan_off + VPLAN_F_FAMILY] == VPK_OUTER_GEMM {
+        return rv_ve_emit_outer_gemm(ctx);
+    }
+    rv_ve_emit_generic_loop(ctx)
+}

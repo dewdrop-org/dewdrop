@@ -1,7 +1,7 @@
 import Dewdrop.LexerLayout
 
 /-!
-Byte coordinates in `self_host/lexer.dew`. The source passed to
+Byte coordinates in `self_host/10_frontend/lexer.dew`. The source passed to
 `token_location` is the whole joined package, beginning at zero.
 The diagnostic and debugger paths instead locate a file and compute
 file-relative columns with additional UTF-8 behavior.

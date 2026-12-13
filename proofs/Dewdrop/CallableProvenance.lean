@@ -3,8 +3,8 @@ import Std
 /-!
 # Native callable-value provenance
 
-A model of selected seven-word tape rows from `self_host/native_ptr.dew`,
-`self_host/records.dew`, and `self_host/control.dew`. The checker tracks the
+A model of selected seven-word tape rows from `self_host/10_frontend/native_ptr.dew`,
+`self_host/10_frontend/records.dew`, and `self_host/10_frontend/control.dew`. The checker tracks the
 original declaration row of an address, including the checked entry of a
 guarded function. It uses a conservative open result for parameters, foreign
 returns, memory loads and unmodeled operations. It does not establish a

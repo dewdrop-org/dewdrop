@@ -1,6 +1,6 @@
 import Std
 
-/-! Nested local-binding cache growth in `self_host/scalar_tape.dew`.
+/-! Nested local-binding cache growth in `self_host/10_frontend/scalar_tape.dew`.
 The two callers in `module.dew` and `guards.dew` save the descriptor and
 restore it together on return. This model covers the per-bucket undo list,
 the separate head/generation/hash arrays, and the active named prefix of the

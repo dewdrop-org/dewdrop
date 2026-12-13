@@ -131,7 +131,7 @@ end Dewdrop.GraphWitness
 
 def check(work, compiler, arch, clang):
     module = work / "module.dew"
-    original = (ROOT / "self_host" / module.name).read_text()
+    original = (ROOT / "self_host" / "40_driver" / module.name).read_text()
     instrumented = "    graph_probe(module);\n" + VALIDATE + "\n    graph_probe_word(recursion_error);"
     module.write_text(replace_once(original, VALIDATE, instrumented) + TRACE)
     traced = build_word_trace_compiler(work, compiler, arch, clang, module, "dh_graph_probe_word")

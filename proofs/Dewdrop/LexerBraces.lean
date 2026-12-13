@@ -2,7 +2,7 @@ import Dewdrop.LexerLayout
 import Dewdrop.LexerQuotes
 
 /-!
-Brace matching in `self_host/lexer.dew`. The fast driver search is
+Brace matching in `self_host/10_frontend/lexer.dew`. The fast driver search is
 compared with a byte-by-byte projection of visible braces. An opaque
 literal or comment advances the cursor past its span in both models.
 -/

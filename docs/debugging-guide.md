@@ -206,7 +206,7 @@ build/dew self-host linux-x86_64 build/debug/dewdrop-dew \
   --compiler build/dewdrop-dew --opt debug --debug-info full --debug-runtime inspect
 ```
 
-Set breakpoints directly in `self_host/module.dew` (or any other `self_host/` file) and inspect compiler state with `dewbug`.
+Set breakpoints directly in `self_host/40_driver/module.dew` (or any other `self_host/` file) and inspect compiler state with `dewbug`.
 
 ---
 

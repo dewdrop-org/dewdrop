@@ -79,7 +79,7 @@ class Equation:
 
 def build_traced_compiler(work, compiler, arch, clang):
     records = work / "return_facts.dew"
-    original = (ROOT / "self_host" / records.name).read_text(encoding="utf-8")
+    original = (ROOT / "self_host" / "20_midend" / records.name).read_text(encoding="utf-8")
     start = START.replace("\n\n", "\n    return_probe(module, first, 0);\n\n")
     seeded = "    return_probe(module, first, 1);\n    return_probe_queue(&queue);\n" + DEQUEUE
     finish = FINISH.replace("    0\n}", "    return_probe(module, first, 2);\n    0\n}")

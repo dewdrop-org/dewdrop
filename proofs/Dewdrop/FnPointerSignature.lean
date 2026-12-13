@@ -2,7 +2,7 @@ import Dewdrop.CallSignature
 import Dewdrop.GenericTypes
 
 /-!
-The function pointer signature path in `self_host/native_ptr.dew`.
+The function pointer signature path in `self_host/10_frontend/native_ptr.dew`.
 Module info words 57–59 locate the active index, live count, and capacity.
 Each live cell points at the signature prefix `[arity, result, flags] ++ parameters`.
 Interning searches the live index from ordinal zero, comparing all these

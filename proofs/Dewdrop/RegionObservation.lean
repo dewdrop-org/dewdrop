@@ -3,7 +3,7 @@ import Dewdrop.RecordOverwrite
 import Dewdrop.RecordStorage
 
 /-! The observed interval of a scratch-to-scratch region copy in
-`self_host/records.dew:observed_region_extent`. Offsets are in U32 words;
+`self_host/10_frontend/records.dew:observed_region_extent`. Offsets are in U32 words;
 `copyPrefix` models the corresponding snapshot of the bytes. The tape pass
 only narrows private initialized objects. Its lowering obligations include
 complete operand masks, non-aliasing of distinct scratch owners, and

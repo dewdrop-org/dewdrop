@@ -2,7 +2,7 @@ import Dewdrop.LexerComplete
 import Dewdrop.LexerFast
 
 /-!
-The compiler-host `scan_range` call in `self_host/lexer.dew`. The enabled
+The compiler-host `scan_range` call in `self_host/10_frontend/lexer.dew`. The enabled
 Linux wrappers supply the fast token or a sentinel. The fallback handles
 comments, quotes, directives, and tokens crossing a source window. The
 sentinel is interpreted on the hook result alone. An EOF span is returned

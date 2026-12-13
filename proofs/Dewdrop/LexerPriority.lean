@@ -3,7 +3,7 @@ import Dewdrop.LexerComplete
 /-!
 # Source order of the lexeme scanner
 
-The direct definition follows the guard order in `self_host/lexer.dew` after
+The direct definition follows the guard order in `self_host/10_frontend/lexer.dew` after
 layout is skipped. The composed lexer dispatches through an ordinary scanner
 first and uses its fallback for literals and directives. The two orders
 produce the same exclusive end for every byte head and ordered source range.

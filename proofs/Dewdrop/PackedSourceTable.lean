@@ -3,7 +3,7 @@ import Dewdrop.PackedSourceName
 /-!
 # Declaration offsets and immutable packed names
 
-The ordinary-symbol path of index_symbols in self_host/module.dew walks
+The ordinary-symbol path of index_symbols in self_host/40_driver/module.dew walks
 23-word declaration rows starting at word 2. The declaration ordinal
 selects one U32 offset word after the two hash words per table bucket.
 For a nonempty spelling of at most 64 bytes, it writes the current module

@@ -1,7 +1,7 @@
 import Dewdrop.NativeDirectCall
 import Dewdrop.CallSignature
 
-/-! The checked RV64 indirect-call window in self_host/native_ptr.dew:
+/-! The checked RV64 indirect-call window in self_host/10_frontend/native_ptr.dew:
 integer arguments are moved to ABI registers, the pointer goes to t0, and
 JALR writes RA. The source signature is a property of the pointer's
 binding, not a dynamic check by JALR. This RV64 profile uses IALIGN=32.

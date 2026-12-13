@@ -1,0 +1,923 @@
+// Automated self_host/ numbered-layer directionality and cross-backend
+// isolation checker (`dewtest check-layers` / `dewtest layers`).
+//
+// Enforces three static invariants over `self_host/sources.txt`:
+//   1. Every entry lives under `00_schema/`, `10_frontend/`, `20_midend/`,
+//      `30_backends/`, or `40_driver/` in monotonic layer order (`00 <= .. <= 40`).
+//   2. Directionality: no file in layer N references symbols defined in layer > N
+//      (ignoring line comments, nested block comments, and string/char literals).
+//   3. Cross-backend isolation: within `30_backends/`, no backend family
+//      (`x86`, `aarch64`, `rv64`, `wasm`) references symbols owned by another
+//      backend family.
+
+const CL_KIND_FN: U32 = 1
+const CL_KIND_OTHER: U32 = 2
+
+const CL_FAM_SHARED: U32 = 0
+const CL_FAM_X86: U32 = 1
+const CL_FAM_AARCH64: U32 = 2
+const CL_FAM_RV64: U32 = 3
+const CL_FAM_WASM: U32 = 4
+
+const CL_LAYER_INVALID: U32 = 999
+
+fn cl_is_ident_start(b: U8) -> Bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+fn cl_is_ident_cont(b: U8) -> Bool {
+    cl_is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+fn cl_layer_of(rel: Ref<Array<U8>>) -> U32 {
+    if args_buf_starts_with(rel, "00_schema/") { return 0u32; }
+    if args_buf_starts_with(rel, "10_frontend/") { return 10u32; }
+    if args_buf_starts_with(rel, "20_midend/") { return 20u32; }
+    if args_buf_starts_with(rel, "30_backends/") { return 30u32; }
+    if args_buf_starts_with(rel, "40_driver/") { return 40u32; }
+    CL_LAYER_INVALID
+}
+
+fn cl_layer_name(layer: U32) -> String {
+    if layer == 0u32 { return "00_schema"; }
+    if layer == 10u32 { return "10_frontend"; }
+    if layer == 20u32 { return "20_midend"; }
+    if layer == 30u32 { return "30_backends"; }
+    if layer == 40u32 { return "40_driver"; }
+    "unknown"
+}
+
+fn cl_backend_family_of(rel: Ref<Array<U8>>) -> U32 {
+    if !args_buf_starts_with(rel, "30_backends/") { return CL_FAM_SHARED; }
+    let base: Array<U8> = [];
+    let _ = path_basename(rel, &base);
+    if args_buf_starts_with(&base, "x86") || args_buf_starts_with(&base, "native_x86") {
+        return CL_FAM_X86;
+    }
+    if args_buf_starts_with(&base, "aarch64") || args_buf_starts_with(&base, "a64") ||
+        args_buf_starts_with(&base, "arm_") || args_buf_starts_with(&base, "native_aarch64") ||
+        args_buf_starts_with(&base, "native_arm") {
+        return CL_FAM_AARCH64;
+    }
+    if args_buf_starts_with(&base, "riscv64") || args_buf_starts_with(&base, "riscv_") ||
+        args_buf_starts_with(&base, "rv64") || args_buf_starts_with(&base, "rv_") ||
+        args_buf_starts_with(&base, "native_rv") {
+        return CL_FAM_RV64;
+    }
+    if args_buf_starts_with(&base, "wasm_") || args_buf_starts_with(&base, "scalar_wasm") ||
+        args_buf_starts_with(&base, "js_abi") {
+        return CL_FAM_WASM;
+    }
+    CL_FAM_SHARED
+}
+
+fn cl_family_name(fam: U32) -> String {
+    if fam == CL_FAM_X86 { return "x86"; }
+    if fam == CL_FAM_AARCH64 { return "aarch64"; }
+    if fam == CL_FAM_RV64 { return "rv64"; }
+    if fam == CL_FAM_WASM { return "wasm"; }
+    "shared"
+}
+
+fn cl_rel_has_parent_ref(rel: Ref<Array<U8>>) -> Bool {
+    var i = 0u32;
+    while i + 1u32 < rel.length {
+        if rel[i] == 46u8 && rel[i + 1u32] == 46u8 {
+            let left_ok = i == 0u32 || rel[i - 1u32] == 47u8 || rel[i - 1u32] == 92u8;
+            let right_ok = i + 2u32 >= rel.length || rel[i + 2u32] == 47u8 || rel[i + 2u32] == 92u8;
+            if left_ok && right_ok { return true; }
+        }
+        i = i + 1u32;
+    }
+    false
+}
+
+// Replace // comments, nested /* */ comments, and string/char literal bodies
+// with spaces while preserving byte length and every '\n' for exact line numbers.
+fn cl_strip_source(raw: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Unit {
+    cli_buf_clear(out);
+    let n = raw.length;
+    var i = 0u32;
+    while i < n {
+        let c = raw[i];
+        let nxt = if i + 1u32 < n { raw[i + 1u32] } else { 0u8 };
+        if c == 47u8 && nxt == 47u8 {
+            out.push(32u8);
+            out.push(32u8);
+            i = i + 2u32;
+            while i < n && raw[i] != 10u8 {
+                out.push(32u8);
+                i = i + 1u32;
+            }
+        } else if c == 47u8 && nxt == 42u8 {
+            out.push(32u8);
+            out.push(32u8);
+            i = i + 2u32;
+            var depth = 1u32;
+            while i < n && depth > 0u32 {
+                let b0 = raw[i];
+                let b1 = if i + 1u32 < n { raw[i + 1u32] } else { 0u8 };
+                if b0 == 47u8 && b1 == 42u8 {
+                    out.push(32u8);
+                    out.push(32u8);
+                    depth = depth + 1u32;
+                    i = i + 2u32;
+                } else if b0 == 42u8 && b1 == 47u8 {
+                    out.push(32u8);
+                    out.push(32u8);
+                    depth = depth - 1u32;
+                    i = i + 2u32;
+                } else {
+                    out.push(if b0 == 10u8 { 10u8 } else { 32u8 });
+                    i = i + 1u32;
+                }
+            }
+        } else if c == 34u8 || ((c == 98u8 || c == 119u8) && nxt == 34u8 && (i == 0u32 || !cl_is_ident_cont(raw[i - 1u32]))) {
+            if c == 98u8 || c == 119u8 {
+                out.push(32u8);
+                out.push(32u8);
+                i = i + 2u32;
+            } else {
+                out.push(32u8);
+                i = i + 1u32;
+            }
+            while i < n {
+                let s = raw[i];
+                if s == 92u8 && i + 1u32 < n {
+                    out.push(32u8);
+                    out.push(if raw[i + 1u32] == 10u8 { 10u8 } else { 32u8 });
+                    i = i + 2u32;
+                } else if s == 34u8 {
+                    out.push(32u8);
+                    i = i + 1u32;
+                    break;
+                } else {
+                    out.push(if s == 10u8 { 10u8 } else { 32u8 });
+                    i = i + 1u32;
+                }
+            }
+        } else if c == 39u8 {
+            out.push(32u8);
+            i = i + 1u32;
+            while i < n {
+                let s = raw[i];
+                if s == 92u8 && i + 1u32 < n {
+                    out.push(32u8);
+                    out.push(if raw[i + 1u32] == 10u8 { 10u8 } else { 32u8 });
+                    i = i + 2u32;
+                } else if s == 39u8 {
+                    out.push(32u8);
+                    i = i + 1u32;
+                    break;
+                } else {
+                    out.push(if s == 10u8 { 10u8 } else { 32u8 });
+                    i = i + 1u32;
+                }
+            }
+        } else {
+            out.push(c);
+            i = i + 1u32;
+        }
+    }
+}
+
+fn cl_slice_eq_str(buf: Ref<Array<U8>>, start: U32, end: U32, s: String) -> Bool {
+    let sb: Array<U8> = [];
+    let _ = bytes_append_string(&sb, s);
+    if end - start != sb.length { return false; }
+    var i = 0u32;
+    while i < sb.length {
+        if buf[start + i] != sb[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn cl_slice_eq_pool(buf: Ref<Array<U8>>, start: U32, end: U32, pool: Ref<Array<U8>>, off: U32, len: U32) -> Bool {
+    if end - start != len { return false; }
+    var i = 0u32;
+    while i < len {
+        if buf[start + i] != pool[off + i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn cl_hash_slice(buf: Ref<Array<U8>>, start: U32, end: U32) -> U32 {
+    var h = 2166136261u32;
+    var i = start;
+    while i < end {
+        h = (h ^ u32_from_u8(buf[i])) * 16777619u32;
+        i = i + 1u32;
+    }
+    h
+}
+
+// Symbol table arrays:
+//   sym_pool: packed UTF-8 names
+//   sym_meta: 4 words per symbol: [name_off, name_len, owner_file_idx, kind]
+//   sym_ht:   open-addressing table storing (sym_idx + 1), 0 = empty
+fn cl_ht_init(ht: Ref<Array<U32>>, cap: U32) -> Unit {
+    var i = 0u32;
+    let existing = ht.length;
+    while i < existing && i < cap {
+        ht[i] = 0u32;
+        i = i + 1u32;
+    }
+    while i < cap {
+        ht.push(0u32);
+        i = i + 1u32;
+    }
+}
+
+fn cl_ht_grow(pool: Ref<Array<U8>>, meta: Ref<Array<U32>>, ht: Ref<Array<U32>>) -> Unit {
+    let new_cap = if ht.length < 1024u32 { 16384u32 } else { ht.length << 1u32 };
+    let mask = new_cap - 1u32;
+    cl_ht_init(ht, new_cap);
+    let count = meta.length >> 2u32;
+    var si = 0u32;
+    while si < count {
+        let off = meta[si << 2u32];
+        let len = meta[(si << 2u32) + 1u32];
+        var slot = cl_hash_slice(pool, off, off + len) & mask;
+        while ht[slot] != 0u32 {
+            slot = (slot + 1u32) & mask;
+        }
+        ht[slot] = si + 1u32;
+        si = si + 1u32;
+    }
+}
+
+fn cl_sym_lookup(
+    buf: Ref<Array<U8>>,
+    start: U32,
+    end: U32,
+    pool: Ref<Array<U8>>,
+    meta: Ref<Array<U32>>,
+    ht: Ref<Array<U32>>
+) -> U32 {
+    if ht.length == 0u32 { return 0u32; }
+    let mask = ht.length - 1u32;
+    var slot = cl_hash_slice(buf, start, end) & mask;
+    while true {
+        let entry = ht[slot];
+        if entry == 0u32 { return 0u32; }
+        let si = entry - 1u32;
+        let off = meta[si << 2u32];
+        let len = meta[(si << 2u32) + 1u32];
+        if cl_slice_eq_pool(buf, start, end, pool, off, len) {
+            return entry;
+        }
+        slot = (slot + 1u32) & mask;
+    }
+    0u32
+}
+
+fn cl_sym_insert(
+    buf: Ref<Array<U8>>,
+    span: U64,
+    owner_kind: U64,
+    pool: Ref<Array<U8>>,
+    meta: Ref<Array<U32>>,
+    ht: Ref<Array<U32>>
+) -> Unit {
+    let start = u32_low(span);
+    let end = u32_high(span);
+    let owner = u32_low(owner_kind);
+    let kind = u32_high(owner_kind);
+    let count = meta.length >> 2u32;
+    if ht.length == 0u32 || (count + 1u32) * 2u32 >= ht.length {
+        cl_ht_grow(pool, meta, ht);
+    }
+    let existing = cl_sym_lookup(buf, start, end, pool, meta, ht);
+    if existing != 0u32 {
+        return;
+    }
+    let off = pool.length;
+    let len = end - start;
+    let _ = cli_buf_append_slice(pool, buf, start, end);
+    meta.push(off);
+    meta.push(len);
+    meta.push(owner);
+    meta.push(kind);
+    let si = count;
+    let mask = ht.length - 1u32;
+    var slot = cl_hash_slice(buf, start, end) & mask;
+    while ht[slot] != 0u32 {
+        slot = (slot + 1u32) & mask;
+    }
+    ht[slot] = si + 1u32;
+}
+
+fn cl_skip_ws_line(buf: Ref<Array<U8>>, pos: U32) -> U32 {
+    var i = pos;
+    while i < buf.length && (buf[i] == 32u8 || buf[i] == 9u8 || buf[i] == 13u8) {
+        i = i + 1u32;
+    }
+    i
+}
+
+fn cl_skip_ws_any(buf: Ref<Array<U8>>, pos: U32) -> U32 {
+    var i = pos;
+    while i < buf.length && (buf[i] == 32u8 || buf[i] == 9u8 || buf[i] == 13u8 || buf[i] == 10u8) {
+        i = i + 1u32;
+    }
+    i
+}
+
+// Pass 1: Index top-level (and `extern { ... }` block) fn/struct/enum/const/type definitions.
+fn cl_index_file_defs(
+    clean: Ref<Array<U8>>,
+    file_idx: U32,
+    pool: Ref<Array<U8>>,
+    meta: Ref<Array<U32>>,
+    ht: Ref<Array<U32>>
+) -> Unit {
+    let n = clean.length;
+    var i = 0u32;
+    var depth = 0u32;
+    var pending_extern = false;
+    var in_extern = false;
+    var seen_local = false;
+
+    while i < n {
+        let c = clean[i];
+        if c == 123u8 { // '{'
+            if depth == 0u32 && pending_extern {
+                in_extern = true;
+                pending_extern = false;
+            }
+            depth = depth + 1u32;
+            seen_local = false;
+            i = i + 1u32;
+        } else if c == 125u8 { // '}'
+            if depth > 0u32 {
+                depth = depth - 1u32;
+                if depth == 0u32 {
+                    in_extern = false;
+                }
+            }
+            pending_extern = false;
+            seen_local = false;
+            i = i + 1u32;
+        } else if c == 59u8 { // ';'
+            if depth == 0u32 {
+                pending_extern = false;
+                seen_local = false;
+            }
+            i = i + 1u32;
+        } else if cl_is_ident_start(c) {
+            let start = i;
+            i = i + 1u32;
+            while i < n && cl_is_ident_cont(clean[i]) { i = i + 1u32; }
+            let end = i;
+            let at_decl_scope = depth == 0u32 || (depth == 1u32 && in_extern);
+            if !at_decl_scope { continue; }
+
+            if cl_slice_eq_str(clean, start, end, "local") {
+                seen_local = true;
+                continue;
+            }
+            if cl_slice_eq_str(clean, start, end, "pub") || cl_slice_eq_str(clean, start, end, "recursive") {
+                continue;
+            }
+            if cl_slice_eq_str(clean, start, end, "extern") {
+                let after = cl_skip_ws_any(clean, end);
+                if after < n && clean[after] == 123u8 {
+                    pending_extern = true;
+                }
+                continue;
+            }
+            var kind = 0u32;
+            if cl_slice_eq_str(clean, start, end, "fn") {
+                kind = CL_KIND_FN;
+            } else if depth == 0u32 && (
+                cl_slice_eq_str(clean, start, end, "struct") ||
+                cl_slice_eq_str(clean, start, end, "enum") ||
+                cl_slice_eq_str(clean, start, end, "const") ||
+                cl_slice_eq_str(clean, start, end, "type")
+            ) {
+                kind = CL_KIND_OTHER;
+            }
+            if kind != 0u32 {
+                let ns = cl_skip_ws_any(clean, end);
+                if ns < n && cl_is_ident_start(clean[ns]) {
+                    var ne = ns + 1u32;
+                    while ne < n && cl_is_ident_cont(clean[ne]) { ne = ne + 1u32; }
+                    // Skip type-namespaced method `fn Type::name` so we don't claim `Type`.
+                    let after_name = cl_skip_ws_line(clean, ne);
+                    let is_ns_method = kind == CL_KIND_FN && after_name + 1u32 < n &&
+                        clean[after_name] == 58u8 && clean[after_name + 1u32] == 58u8;
+                    if !is_ns_method && !seen_local {
+                        cl_sym_insert(clean, u32_pair(ns, ne), u32_pair(file_idx, kind), pool, meta, ht);
+                    }
+                    i = ne;
+                }
+                seen_local = false;
+                pending_extern = false;
+            }
+        } else {
+            i = i + 1u32;
+        }
+    }
+}
+
+fn cl_report_violation(
+    rel_packed: Ref<Array<U8>>,
+    caller_idx: U32,
+    owner_idx: U32,
+    lineno: U32,
+    sym_name: Ref<Array<U8>>,
+    is_cross_backend: Bool
+) -> Unit {
+    let caller_rel: Array<U8> = [];
+    let owner_rel: Array<U8> = [];
+    let _ = cli_pack_get(rel_packed, caller_idx, &caller_rel);
+    let _ = cli_pack_get(rel_packed, owner_idx, &owner_rel);
+
+    let msg: Array<U8> = [];
+    bytes_append_string(&msg, "  ");
+    let _ = cli_buf_append(&msg, &caller_rel);
+    bytes_append_string(&msg, ":");
+    let _ = append_u32_decimal(&msg, lineno);
+    if is_cross_backend {
+        bytes_append_string(&msg, ": cross-backend violation: ");
+        bytes_append_string(&msg, cl_family_name(cl_backend_family_of(&caller_rel)));
+        bytes_append_string(&msg, " references `");
+        let _ = cli_buf_append(&msg, sym_name);
+        bytes_append_string(&msg, "` owned by ");
+        bytes_append_string(&msg, cl_family_name(cl_backend_family_of(&owner_rel)));
+        bytes_append_string(&msg, " (");
+        let _ = cli_buf_append(&msg, &owner_rel);
+        bytes_append_string(&msg, ")\n");
+    } else {
+        bytes_append_string(&msg, ": layer violation: ");
+        bytes_append_string(&msg, cl_layer_name(cl_layer_of(&caller_rel)));
+        bytes_append_string(&msg, " references `");
+        let _ = cli_buf_append(&msg, sym_name);
+        bytes_append_string(&msg, "` defined in ");
+        bytes_append_string(&msg, cl_layer_name(cl_layer_of(&owner_rel)));
+        bytes_append_string(&msg, " (");
+        let _ = cli_buf_append(&msg, &owner_rel);
+        bytes_append_string(&msg, ")\n");
+    }
+    cli_write_stderr(&msg);
+}
+
+// Pass 2: Scan all identifier references in `clean` and verify layer directionality
+// and cross-backend family isolation.
+fn cl_check_file_refs(
+    clean: Ref<Array<U8>>,
+    caller_idx: U32,
+    ctx_arrays: Ref<Array<U32>>,
+    rel_packed: Ref<Array<U8>>,
+    pool: Ref<Array<U8>>,
+    meta: Ref<Array<U32>>
+) -> U32 {
+    // ctx_arrays packs: [file_count, quiet_flag, layers[0..N], fams[0..N], ht[0..cap]]
+    let file_count = ctx_arrays[0u32];
+    let quiet = ctx_arrays[1u32] != 0u32;
+    let caller_layer = ctx_arrays[2u32 + caller_idx];
+    let caller_fam = ctx_arrays[2u32 + file_count + caller_idx];
+    let ht_base = 2u32 + file_count * 2u32;
+    let ht_cap = ctx_arrays.length - ht_base;
+    let ht_mask = ht_cap - 1u32;
+
+    let n = clean.length;
+    var i = 0u32;
+    var lineno = 1u32;
+    var errors = 0u32;
+    var prev_was_fn = false;
+    let sym_tmp: Array<U8> = [];
+
+    while i < n {
+        let c = clean[i];
+        if c == 10u8 {
+            lineno = lineno + 1u32;
+            prev_was_fn = false;
+            i = i + 1u32;
+        } else if cl_is_ident_start(c) {
+            let start = i;
+            i = i + 1u32;
+            while i < n && cl_is_ident_cont(clean[i]) { i = i + 1u32; }
+            let end = i;
+
+            let is_fn_kw = cl_slice_eq_str(clean, start, end, "fn");
+            let preceded_by_dot = start > 0u32 && clean[start - 1u32] == 46u8;
+            if !preceded_by_dot && !prev_was_fn && !is_fn_kw {
+                // Inline hash lookup against ctx_arrays[ht_base..]
+                var slot = cl_hash_slice(clean, start, end) & ht_mask;
+                var found = 0u32;
+                while true {
+                    let entry = ctx_arrays[ht_base + slot];
+                    if entry == 0u32 { break; }
+                    let si = entry - 1u32;
+                    let off = meta[si << 2u32];
+                    let len = meta[(si << 2u32) + 1u32];
+                    if cl_slice_eq_pool(clean, start, end, pool, off, len) {
+                        found = entry;
+                        break;
+                    }
+                    slot = (slot + 1u32) & ht_mask;
+                }
+                if found != 0u32 {
+                    let si = found - 1u32;
+                    let owner = meta[(si << 2u32) + 2u32];
+                    let kind = meta[(si << 2u32) + 3u32];
+                    if owner != caller_idx {
+                        let owner_layer = ctx_arrays[2u32 + owner];
+                        let owner_fam = ctx_arrays[2u32 + file_count + owner];
+                        let bad_layer = caller_layer < owner_layer;
+                        let bad_cross = caller_fam != CL_FAM_SHARED && owner_fam != CL_FAM_SHARED && caller_fam != owner_fam;
+                        if bad_layer || bad_cross {
+                            let j = cl_skip_ws_line(clean, end);
+                            let next_ch = if j < n { clean[j] } else { 0u8 };
+                            let next2_ch = if j + 1u32 < n { clean[j + 1u32] } else { 0u8 };
+                            var real_ref = false;
+                            if kind == CL_KIND_FN {
+                                real_ref = next_ch == 40u8 || next_ch == 60u8; // '(' or '<'
+                            } else {
+                                // Skip field-init `name: value` while keeping `Type::variant`.
+                                real_ref = !(next_ch == 58u8 && next2_ch != 58u8);
+                            }
+                            if real_ref {
+                                if !quiet {
+                                    cli_buf_clear(&sym_tmp);
+                                    let _ = cli_buf_append_slice(&sym_tmp, clean, start, end);
+                                }
+                                if bad_layer {
+                                    if !quiet {
+                                        cl_report_violation(rel_packed, caller_idx, owner, lineno, &sym_tmp, false);
+                                    }
+                                    errors = errors + 1u32;
+                                }
+                                if bad_cross {
+                                    if !quiet {
+                                        cl_report_violation(rel_packed, caller_idx, owner, lineno, &sym_tmp, true);
+                                    }
+                                    errors = errors + 1u32;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            prev_was_fn = is_fn_kw;
+        } else {
+            if c != 32u8 && c != 9u8 && c != 13u8 {
+                prev_was_fn = false;
+            }
+            i = i + 1u32;
+        }
+    }
+    errors
+}
+
+fn cl_read_manifest(manifest_path: Ref<Array<U8>>, rel_packed: Ref<Array<U8>>) -> Bool {
+    let data: Array<U8> = [];
+    if !cli_read_file_all(manifest_path, &data) { return false; }
+    let entry: Array<U8> = [];
+    var pos = 0u32;
+    while pos < data.length {
+        let pair = file_line(&data, pos);
+        if pair == 18446744073709551615u64 { break; }
+        let line_end = u32_low(pair);
+        let next_pos = u32_high(pair);
+        var s = pos;
+        while s < line_end && (data[s] == 32u8 || data[s] == 9u8 || data[s] == 13u8) { s = s + 1u32; }
+        var e = line_end;
+        while e > s && (data[e - 1u32] == 32u8 || data[e - 1u32] == 9u8 || data[e - 1u32] == 13u8) { e = e - 1u32; }
+        if e > s && data[s] != 35u8 { // '#'
+            cli_buf_clear(&entry);
+            let _ = cli_buf_append_slice(&entry, &data, s, e);
+            let _ = cli_pack_push_bytes(rel_packed, &entry);
+        }
+        if next_pos <= pos { break; }
+        pos = next_pos;
+    }
+    cli_pack_count(rel_packed) > 0u32
+}
+
+// Run the full layer-dependency & cross-backend check on `manifest_path`.
+// Returns 0 on pass, 1 on any violation or manifest error.
+fn cl_verify_manifest(manifest_path: Ref<Array<U8>>, quiet: Bool) -> I32 {
+    let rel_packed: Array<U8> = [];
+    if !cl_read_manifest(manifest_path, &rel_packed) {
+        if !quiet {
+            ca_err_detail("check-layers", "failed to read manifest: ", manifest_path);
+        }
+        return 1;
+    }
+
+    let base_dir: Array<U8> = [];
+    let _ = path_dirname(manifest_path, &base_dir);
+    let file_count = cli_pack_count(&rel_packed);
+    let layers: Array<U32> = [];
+    let fams: Array<U32> = [];
+    var errors = 0u32;
+    var prev_layer = 0u32;
+    let rel: Array<U8> = [];
+    let full: Array<U8> = [];
+    let raw: Array<U8> = [];
+    let clean: Array<U8> = [];
+
+    // 1. Validate directory layer names, monotonic ordering, and existence.
+    var i = 0u32;
+    while i < file_count {
+        cli_buf_clear(&rel);
+        let _ = cli_pack_get(&rel_packed, i, &rel);
+        let layer = cl_layer_of(&rel);
+        if layer == CL_LAYER_INVALID || cl_rel_has_parent_ref(&rel) {
+            if !quiet {
+                let msg: Array<U8> = [];
+                bytes_append_string(&msg, "  invalid layer path in sources.txt: ");
+                let _ = cli_buf_append(&msg, &rel);
+                bytes_append_string(&msg, " (must be under 00_schema/, 10_frontend/, 20_midend/, 30_backends/, or 40_driver/)\n");
+                cli_write_stderr(&msg);
+            }
+            errors = errors + 1u32;
+        } else if i > 0u32 && layer < prev_layer {
+            if !quiet {
+                let msg: Array<U8> = [];
+                bytes_append_string(&msg, "  non-monotonic layer order in sources.txt: ");
+                let _ = cli_buf_append(&msg, &rel);
+                bytes_append_string(&msg, " appears after layer ");
+                bytes_append_string(&msg, cl_layer_name(prev_layer));
+                bytes_append_string(&msg, "\n");
+                cli_write_stderr(&msg);
+            }
+            errors = errors + 1u32;
+        }
+        if layer != CL_LAYER_INVALID { prev_layer = layer; }
+        layers.push(layer);
+        fams.push(cl_backend_family_of(&rel));
+        i = i + 1u32;
+    }
+    if errors > 0u32 {
+        if !quiet { cli_write_stderr_str("check-layers FAILED (manifest structure)\n"); }
+        return 1;
+    }
+
+    // 2. Pass 1: Read all files, strip comments/strings, index top-level definitions.
+    // Store all stripped sources concatenated in `stripped_all` with per-file spans `spans`.
+    let stripped_all: Array<U8> = [];
+    let spans: Array<U32> = [];
+    let pool: Array<U8> = [];
+    let meta: Array<U32> = [];
+    let ht: Array<U32> = [];
+    cl_ht_init(&ht, 16384u32);
+
+    i = 0u32;
+    while i < file_count {
+        cli_buf_clear(&rel);
+        cli_buf_clear(&full);
+        cli_buf_clear(&raw);
+        let _ = cli_pack_get(&rel_packed, i, &rel);
+        let _ = path_join(&base_dir, &rel, &full);
+        if !cli_read_file_all(&full, &raw) {
+            if !quiet { ca_err_detail("check-layers", "failed to read source file: ", &full); }
+            return 1;
+        }
+        cl_strip_source(&raw, &clean);
+        cl_index_file_defs(&clean, i, &pool, &meta, &ht);
+        spans.push(stripped_all.length);
+        let _ = cli_buf_append(&stripped_all, &clean);
+        spans.push(stripped_all.length);
+        i = i + 1u32;
+    }
+
+    // Pack file_count, quiet flag, layers, fams, and ht into ctx_arrays so cl_check_file_refs stays <= 6 params.
+    let ctx_arrays: Array<U32> = [];
+    ctx_arrays.push(file_count);
+    ctx_arrays.push(if quiet { 1u32 } else { 0u32 });
+    i = 0u32;
+    while i < file_count { ctx_arrays.push(layers[i]); i = i + 1u32; }
+    i = 0u32;
+    while i < file_count { ctx_arrays.push(fams[i]); i = i + 1u32; }
+    i = 0u32;
+    while i < ht.length { ctx_arrays.push(ht[i]); i = i + 1u32; }
+
+    // 3. Pass 2: Check every file's identifier references.
+    i = 0u32;
+    while i < file_count {
+        cli_buf_clear(&clean);
+        let s0 = spans[i << 1u32];
+        let s1 = spans[(i << 1u32) + 1u32];
+        let _ = cli_buf_append_slice(&clean, &stripped_all, s0, s1);
+        let file_errs = cl_check_file_refs(&clean, i, &ctx_arrays, &rel_packed, &pool, &meta);
+        errors = errors + file_errs;
+        i = i + 1u32;
+    }
+
+    if errors > 0u32 {
+        if !quiet {
+            let msg: Array<U8> = [];
+            bytes_append_string(&msg, "check-layers FAILED: ");
+            let _ = append_u32_decimal(&msg, errors);
+            bytes_append_string(&msg, " violation(s)\n");
+            cli_write_stderr(&msg);
+        }
+        return 1;
+    }
+
+    if !quiet {
+        let msg: Array<U8> = [];
+        bytes_append_string(&msg, "check-layers ok: ");
+        let _ = append_u32_decimal(&msg, file_count);
+        bytes_append_string(&msg, " files, ");
+        let _ = append_u32_decimal(&msg, meta.length >> 2u32);
+        bytes_append_string(&msg, " symbols verified across 5 layers (0 violations)\n");
+        cli_write_stdout(&msg);
+    }
+    0
+}
+
+fn cl_write_fixture(base: Ref<Array<U8>>, rel: String, content: String) -> Bool {
+    let full: Array<U8> = [];
+    let dir: Array<U8> = [];
+    let _ = path_join_str(base, rel, &full);
+    let _ = path_dirname(&full, &dir);
+    if !process_mkdir_p(&dir) { return false; }
+    let data: Array<U8> = [];
+    let _ = bytes_append_string(&data, content);
+    cli_write_file_all(&full, &data)
+}
+
+fn cl_run_self_tests() -> I32 {
+    let work: Array<U8> = [];
+    if !cli_make_temp_dir("dew-check-layers-", &work) {
+        ca_err("check-layers", "failed to create temp dir for self-tests");
+        return 1;
+    }
+
+    // Case 1: Valid 5-layer tree with comments, nested /* */ comments, and strings mentioning higher layers.
+    let c1: Array<U8> = [];
+    let _ = path_join_str(&work, "case1_ok", &c1);
+    let ok1 = cl_write_fixture(&c1, "sources.txt",
+        "00_schema/a.dew\n10_frontend/b.dew\n20_midend/c.dew\n30_backends/x86_d.dew\n30_backends/rv64_e.dew\n40_driver/f.dew\n") &&
+        cl_write_fixture(&c1, "00_schema/a.dew",
+            "const BASE_VAL: U32 = 1\n// mid_fn() x86_fn() rv_fn()\n/* outer /* inner mid_fn() */ x86_fn() */\nfn base_fn() -> U32 { let s = \"\\\"mid_fn()\\\"\"; BASE_VAL }\n") &&
+        cl_write_fixture(&c1, "10_frontend/b.dew", "fn front_fn() -> U32 { base_fn() }\n") &&
+        cl_write_fixture(&c1, "20_midend/c.dew", "fn mid_fn() -> U32 { front_fn() + base_fn() }\n") &&
+        cl_write_fixture(&c1, "30_backends/x86_d.dew", "fn x86_fn() -> U32 { mid_fn() }\n") &&
+        cl_write_fixture(&c1, "30_backends/rv64_e.dew", "fn rv_fn() -> U32 { mid_fn() }\n") &&
+        cl_write_fixture(&c1, "40_driver/f.dew", "pub fn main() -> U32 { x86_fn() + rv_fn() }\n");
+    let m1: Array<U8> = [];
+    let _ = path_join_str(&c1, "sources.txt", &m1);
+    if !ok1 || cl_verify_manifest(&m1, true) != 0 {
+        cli_write_stderr_str("check-layers self-test FAILED: valid 5-layer fixture should pass\n");
+        cli_remove_tree(&work);
+        return 1;
+    }
+
+    // Case 2: Negative test — 10_frontend calling 20_midend must fail.
+    let c2: Array<U8> = [];
+    let _ = path_join_str(&work, "case2_front_to_mid", &c2);
+    let ok2 = cl_write_fixture(&c2, "sources.txt", "10_frontend/a.dew\n20_midend/b.dew\n") &&
+        cl_write_fixture(&c2, "10_frontend/a.dew", "fn front_bad() -> U32 { mid_target() }\n") &&
+        cl_write_fixture(&c2, "20_midend/b.dew", "fn mid_target() -> U32 { 7u32 }\n");
+    let m2: Array<U8> = [];
+    let _ = path_join_str(&c2, "sources.txt", &m2);
+    if !ok2 || cl_verify_manifest(&m2, true) == 0 {
+        cli_write_stderr_str("check-layers self-test FAILED: 10_frontend -> 20_midend call was not rejected\n");
+        cli_remove_tree(&work);
+        return 1;
+    }
+
+    // Case 3: Negative test — 20_midend calling 30_backends must fail.
+    let c3: Array<U8> = [];
+    let _ = path_join_str(&work, "case3_mid_to_back", &c3);
+    let ok3 = cl_write_fixture(&c3, "sources.txt", "20_midend/a.dew\n30_backends/x86_b.dew\n") &&
+        cl_write_fixture(&c3, "20_midend/a.dew", "fn mid_bad() -> U32 { x86_target() }\n") &&
+        cl_write_fixture(&c3, "30_backends/x86_b.dew", "fn x86_target() -> U32 { 9u32 }\n");
+    let m3: Array<U8> = [];
+    let _ = path_join_str(&c3, "sources.txt", &m3);
+    if !ok3 || cl_verify_manifest(&m3, true) == 0 {
+        cli_write_stderr_str("check-layers self-test FAILED: 20_midend -> 30_backends call was not rejected\n");
+        cli_remove_tree(&work);
+        return 1;
+    }
+
+    // Case 4: Negative test — cross-backend x86 -> rv64 call must fail.
+    let c4: Array<U8> = [];
+    let _ = path_join_str(&work, "case4_cross_x86_rv64", &c4);
+    let ok4 = cl_write_fixture(&c4, "sources.txt", "30_backends/x86_a.dew\n30_backends/rv64_b.dew\n") &&
+        cl_write_fixture(&c4, "30_backends/x86_a.dew", "fn x86_bad() -> U32 { rv64_secret() }\n") &&
+        cl_write_fixture(&c4, "30_backends/rv64_b.dew", "fn rv64_secret() -> U32 { 11u32 }\n");
+    let m4: Array<U8> = [];
+    let _ = path_join_str(&c4, "sources.txt", &m4);
+    if !ok4 || cl_verify_manifest(&m4, true) == 0 {
+        cli_write_stderr_str("check-layers self-test FAILED: cross-backend x86 -> rv64 call was not rejected\n");
+        cli_remove_tree(&work);
+        return 1;
+    }
+
+    // Case 5: Negative test — cross-backend aarch64 -> wasm call must fail.
+    let c5: Array<U8> = [];
+    let _ = path_join_str(&work, "case5_cross_arm_wasm", &c5);
+    let ok5 = cl_write_fixture(&c5, "sources.txt", "30_backends/aarch64_a.dew\n30_backends/wasm_b.dew\n") &&
+        cl_write_fixture(&c5, "30_backends/aarch64_a.dew", "fn arm_bad() -> U32 { wasm_secret() }\n") &&
+        cl_write_fixture(&c5, "30_backends/wasm_b.dew", "fn wasm_secret() -> U32 { 13u32 }\n");
+    let m5: Array<U8> = [];
+    let _ = path_join_str(&c5, "sources.txt", &m5);
+    if !ok5 || cl_verify_manifest(&m5, true) == 0 {
+        cli_write_stderr_str("check-layers self-test FAILED: cross-backend aarch64 -> wasm call was not rejected\n");
+        cli_remove_tree(&work);
+        return 1;
+    }
+
+    // Case 6: Negative test — non-monotonic sources.txt order & invalid layer prefix must fail.
+    let c6: Array<U8> = [];
+    let _ = path_join_str(&work, "case6_bad_order", &c6);
+    let ok6 = cl_write_fixture(&c6, "sources.txt", "20_midend/a.dew\n10_frontend/b.dew\n") &&
+        cl_write_fixture(&c6, "20_midend/a.dew", "fn a() -> U32 { 1u32 }\n") &&
+        cl_write_fixture(&c6, "10_frontend/b.dew", "fn b() -> U32 { 2u32 }\n");
+    let m6: Array<U8> = [];
+    let _ = path_join_str(&c6, "sources.txt", &m6);
+    if !ok6 || cl_verify_manifest(&m6, true) == 0 {
+        cli_write_stderr_str("check-layers self-test FAILED: non-monotonic sources.txt was not rejected\n");
+        cli_remove_tree(&work);
+        return 1;
+    }
+
+    let c7: Array<U8> = [];
+    let _ = path_join_str(&work, "case7_bad_prefix", &c7);
+    let ok7 = cl_write_fixture(&c7, "sources.txt", "99_invalid/a.dew\n") &&
+        cl_write_fixture(&c7, "99_invalid/a.dew", "fn a() -> U32 { 1u32 }\n");
+    let m7: Array<U8> = [];
+    let _ = path_join_str(&c7, "sources.txt", &m7);
+    if !ok7 || cl_verify_manifest(&m7, true) == 0 {
+        cli_write_stderr_str("check-layers self-test FAILED: invalid layer directory was not rejected\n");
+        cli_remove_tree(&work);
+        return 1;
+    }
+
+    // Case 8: Negative test — upward reference to const / extern block fn from lower layer must fail.
+    let c8: Array<U8> = [];
+    let _ = path_join_str(&work, "case8_const_extern", &c8);
+    let ok8 = cl_write_fixture(&c8, "sources.txt", "00_schema/a.dew\n10_frontend/b.dew\n") &&
+        cl_write_fixture(&c8, "00_schema/a.dew", "fn schema_bad() -> U32 { FRONT_CONST + front_ext() }\n") &&
+        cl_write_fixture(&c8, "10_frontend/b.dew", "const FRONT_CONST: U32 = 5\nextern \"rt\" {\n    fn front_ext() -> U32 = \"sym\";\n}\n");
+    let m8: Array<U8> = [];
+    let _ = path_join_str(&c8, "sources.txt", &m8);
+    if !ok8 || cl_verify_manifest(&m8, true) == 0 {
+        cli_write_stderr_str("check-layers self-test FAILED: 00_schema -> 10_frontend const/extern ref was not rejected\n");
+        cli_remove_tree(&work);
+        return 1;
+    }
+
+    cli_remove_tree(&work);
+    cli_write_stdout_str("check-layers self-tests passed: 8/8 positive and negative cases verified\n");
+    0
+}
+
+pub fn cmd_check_layers(root: Ref<Array<U8>>, start_idx: U32) -> I32 {
+    let argc = args_count();
+    let manifest: Array<U8> = [];
+    let custom_root: Array<U8> = [];
+    var run_self_tests = false;
+    var i = start_idx;
+    let arg: Array<U8> = [];
+    while i < argc {
+        cli_buf_clear(&arg);
+        let _ = args_get(i, &arg);
+        if ca_is_help_flag(&arg) {
+            cli_write_stdout_str("usage: dewtest check-layers [--root <dir>] [--manifest <path>] [--self-test]\n");
+            return 0;
+        }
+        if args_buf_eq_str(&arg, "--self-test") {
+            run_self_tests = true;
+            i = i + 1u32;
+        } else if args_buf_eq_str(&arg, "--manifest") {
+            if i + 1u32 >= argc {
+                ca_err("check-layers", "--manifest requires a path");
+                return 2;
+            }
+            cli_buf_clear(&manifest);
+            let _ = args_get(i + 1u32, &manifest);
+            i = i + 2u32;
+        } else if args_buf_eq_str(&arg, "--root") {
+            if i + 1u32 >= argc {
+                ca_err("check-layers", "--root requires a directory");
+                return 2;
+            }
+            cli_buf_clear(&custom_root);
+            let _ = args_get(i + 1u32, &custom_root);
+            i = i + 2u32;
+        } else {
+            ca_err_detail("check-layers", "unexpected argument: ", &arg);
+            return 2;
+        }
+    }
+
+    if run_self_tests {
+        let trc = cl_run_self_tests();
+        if trc != 0 { return trc; }
+    }
+
+    if manifest.length == 0u32 {
+        let base_root = if custom_root.length > 0u32 { &custom_root } else { root };
+        let _ = path_join_str(base_root, "self_host/sources.txt", &manifest);
+    }
+    cl_verify_manifest(&manifest, false)
+}

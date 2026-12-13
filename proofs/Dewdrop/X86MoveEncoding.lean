@@ -1,8 +1,8 @@
 import Dewdrop.X86HomeCache
 
 /-!
-Register-to-register `MOV` emission in `self_host/x86.dew:x86_move` and its
-use by `self_host/native_tape.dew:x86_rc_load_slot`. The packed word models
+Register-to-register `MOV` emission in `self_host/30_backends/x86.dew:x86_move` and its
+use by `self_host/30_backends/native_tape.dew:x86_rc_load_slot`. The packed word models
 the arguments to `code_bytes`, and `littleEndian` gives the low bytes that
 `ds_compiler_append_code` appends to a valid code stream. The model observes
 the appended bytes and register/carry effects.

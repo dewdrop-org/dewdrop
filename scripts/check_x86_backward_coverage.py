@@ -2,7 +2,7 @@
 """Regression check for 100% x86-64 backward codegen coverage (PR-24b).
 
 Verifies:
-1. `self_host/x86_legacy_fwd.dew` is deleted and unreferenced in `self_host/sources.txt`.
+1. `x86_legacy_fwd.dew` is deleted and unreferenced in `self_host/sources.txt`.
 2. Every x86-64 compilation mode routes 100% of functions through `x86_emit_backward_function`
    (`encode_native.bw_phase1_forward`, `bw_phase2_backward`, `bw_phase3_finalize` all match
    the function count, with ZERO `encode_native.rv_arm_emit` fallback) across:
@@ -202,8 +202,8 @@ def main() -> int:
     if not compiler.exists():
         raise SystemExit(f"Compiler not found: {compiler}")
 
-    if (ROOT / "self_host" / "x86_legacy_fwd.dew").exists():
-        raise AssertionError("self_host/x86_legacy_fwd.dew must remain deleted")
+    if (ROOT / "self_host" / "x86_legacy_fwd.dew").exists() or (ROOT / "self_host" / "30_backends" / "x86_legacy_fwd.dew").exists():
+        raise AssertionError("x86_legacy_fwd.dew must remain deleted")
     sources_txt = (ROOT / "self_host" / "sources.txt").read_text(encoding="utf-8")
     if "x86_legacy_fwd.dew" in sources_txt:
         raise AssertionError("self_host/sources.txt must not reference x86_legacy_fwd.dew")

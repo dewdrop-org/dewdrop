@@ -1,7 +1,7 @@
 import Dewdrop.Lexer
 
 /-!
-The portable `quote_end` and `char_end` loops in `self_host/lexer.dew`.
+The portable `quote_end` and `char_end` loops in `self_host/10_frontend/lexer.dew`.
 The caller has consumed the opening delimiter. The paired result is the
 byte offset after a closing delimiter, or the stopping boundary on error,
 and a bit saying whether a delimiter closed the token.

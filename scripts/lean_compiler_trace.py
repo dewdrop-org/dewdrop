@@ -33,7 +33,9 @@ def build_word_trace_compiler(work, compiler, arch, clang, replacement, symbol):
         cwd=ROOT, check=True, timeout=120,
     )
 
-    sources = [replacement if path.name == replacement.name else path for path in source_files(executable=True)]
+    repl_list = replacement if isinstance(replacement, (list, tuple)) else [replacement]
+    repl_map = {p.name: p for p in repl_list}
+    sources = [repl_map.get(path.name, path) for path in source_files(executable=True)]
     artifact = work / "traced-compiler.o"
     with artifact.open("wb") as output:
         subprocess.run(

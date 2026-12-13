@@ -1,7 +1,7 @@
 import Dewdrop.TapeCompaction
 
 /-!
-Entry and exit of `compact_cached_tape` in `self_host/module.dew`.
+Entry and exit of `compact_cached_tape` in `self_host/40_driver/module.dew`.
 The separate header and body rows represent a whole seven-word-aligned
 tape. The preflight reads consecutive zero tombstones before the pin pass.
 The compaction plan itself groups only unpinned tombstones.

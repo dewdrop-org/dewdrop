@@ -1,7 +1,7 @@
 import Std
 
 /-! Native allocation rules shared by the weighted GP and YMM passes in
-`self_host/native_tape.dew` and `native_simd.dew`, the unplaced scalar-home scan
+`self_host/30_backends/native_tape.dew` and `native_simd.dew`, the unplaced scalar-home scan
 in `native_tape.dew`, and two scratch allocators in `native_vec_loops.dew`.
 Packed links, weights, and row intervals enter as decoded lists and endpoints.
 The proofs assume the input intervals cover actual live uses and the supplied

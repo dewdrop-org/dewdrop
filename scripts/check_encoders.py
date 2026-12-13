@@ -33,9 +33,9 @@ RV64_PRIV_RUNNER_SOURCES = (
     "stdlib/process.dew",
     "stdlib/platform.dew",
     "tooling/cli/cli_util.dew",
-    "self_host/ir_opcodes.dew",
-    "self_host/native_bytes.dew",
-    "self_host/riscv64.dew",
+    "self_host/00_schema/ir_opcodes.dew",
+    "self_host/00_schema/native_bytes.dew",
+    "self_host/30_backends/riscv64.dew",
     "scripts/dew/check_rv64_priv_encoder.dew",
 )
 
@@ -128,9 +128,9 @@ RUNNER_SOURCES = (
     "stdlib/platform.dew",
     "stdlib/compress.dew",
     "tooling/cli/cli_util.dew",
-    "self_host/ir_opcodes.dew",
-    "self_host/native_bytes.dew",
-    "self_host/x86.dew",
+    "self_host/00_schema/ir_opcodes.dew",
+    "self_host/00_schema/native_bytes.dew",
+    "self_host/30_backends/x86.dew",
     "scripts/dew/check_x86_encoder.dew",
 )
 
@@ -214,7 +214,7 @@ def verify_rv64_priv_matrix(args, directory):
                 ins = asm_lines[idx] if idx < len(asm_lines) else f"#{idx}"
                 raise AssertionError(
                     f"RV64 privileged matrix mismatch at #{idx + 1} (`{ins}`): "
-                    f"self_host/riscv64.dew={g.hex().upper()} vs llvm-mc={e.hex().upper()}"
+                    f"self_host/30_backends/riscv64.dew={g.hex().upper()} vs llvm-mc={e.hex().upper()}"
                 )
         raise AssertionError(
             f"RV64 privileged matrix byte length mismatch: {len(got)} vs {len(expected)}"
@@ -302,7 +302,7 @@ def verify_rv64_bitmanip_matrix(args, directory):
                 ins = asm_lines[idx] if idx < len(asm_lines) else f"#{idx}"
                 raise AssertionError(
                     f"RV64 Zba/Zbb matrix mismatch at #{idx + 1} (`{ins}`): "
-                    f"self_host/riscv64.dew={g.hex().upper()} vs llvm-mc={e.hex().upper()}"
+                    f"self_host/30_backends/riscv64.dew={g.hex().upper()} vs llvm-mc={e.hex().upper()}"
                 )
         raise AssertionError(
             f"RV64 Zba/Zbb matrix byte length mismatch: {len(got)} vs {len(expected)}"
@@ -375,7 +375,7 @@ def verify_matrix(args, directory):
         length = int(length_str)
         if length <= 0:
             raise AssertionError(
-                f"matrix instruction #{index} (`{asm_line}`) emitted {length} bytes in self_host/x86.dew"
+                f"matrix instruction #{index} (`{asm_line}`) emitted {length} bytes in self_host/30_backends/x86.dew"
             )
         entries.append((length, asm_line))
         total_len += length
@@ -395,11 +395,11 @@ def verify_matrix(args, directory):
                 single_exp = compile_assembly(args, directory, "single", single_s)
                 raise AssertionError(
                     f"matrix instruction #{index} mismatch (`{asm_line}`): "
-                    f"self_host/x86.dew={got_slice.hex().upper()} vs llvm-mc={single_exp.hex().upper()}"
+                    f"self_host/30_backends/x86.dew={got_slice.hex().upper()} vs llvm-mc={single_exp.hex().upper()}"
                 )
             offset += length
         raise AssertionError(
-            f"matrix length mismatch: self_host/x86.dew={len(got)} bytes vs llvm-mc={len(expected)} bytes"
+            f"matrix length mismatch: self_host/30_backends/x86.dew={len(got)} bytes vs llvm-mc={len(expected)} bytes"
         )
     return len(entries), len(got)
 
@@ -467,7 +467,7 @@ def main():
         report.append(
             f"x86-64 LLVM MC matrix: {matrix_count} byte-identical instructions ({matrix_bytes} bytes) "
             f"+ {alu_count} r,rm ALU instructions verified via llvm-mc disassembly "
-            f"({matrix_count + alu_count} total from self_host/x86.dew)"
+            f"({matrix_count + alu_count} total from self_host/30_backends/x86.dew)"
         )
 
         ka_out = run(str(runner), "--known-answers", str(TABLES / "x86-known-answers.csv.gz")).decode().strip()
@@ -483,7 +483,7 @@ def main():
         rv_matrix_count, rv_matrix_bytes = verify_rv64_priv_matrix(args, directory)
         report.append(
             f"RV64 privileged LLVM MC matrix: {rv_matrix_count} byte-identical instructions "
-            f"({rv_matrix_bytes} bytes, all 12 encoders in self_host/riscv64.dew)"
+            f"({rv_matrix_bytes} bytes, all 12 encoders in self_host/30_backends/riscv64.dew)"
         )
         report.extend(verify_rv64_priv_corpus(rv_runner, directory))
 
@@ -497,7 +497,7 @@ def main():
         rv_bm_matrix_count, rv_bm_matrix_bytes = verify_rv64_bitmanip_matrix(args, directory)
         report.append(
             f"RV64 Zba/Zbb LLVM MC matrix: {rv_bm_matrix_count} byte-identical instructions "
-            f"({rv_bm_matrix_bytes} bytes, all 33 Zba/Zbb forms in self_host/riscv64.dew)"
+            f"({rv_bm_matrix_bytes} bytes, all 33 Zba/Zbb forms in self_host/30_backends/riscv64.dew)"
         )
         report.extend(verify_rv64_bitmanip_corpus(rv_bm_runner, directory))
 

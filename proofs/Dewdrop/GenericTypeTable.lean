@@ -1,7 +1,7 @@
 import Dewdrop.GenericTypes
 
 /-!
-`grow_type_instances` in `self_host/generic_types.dew` appends a fresh
+`grow_type_instances` in `self_host/10_frontend/generic_types.dew` appends a fresh
 zero-filled table, visits the old slots in increasing order, and reinserts
 each row from its cached hash by taking the first empty slot. The old
 table, template rows, and argument storage keep their offsets. Publishing

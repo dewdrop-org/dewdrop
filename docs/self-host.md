@@ -1,8 +1,9 @@
 # Dew self-hosted compiler
 
-The implementation under `self_host/` (70 files listed in `self_host/sources.txt`)
-compiles Dew to WebAssembly (`wasm32-wasi`, `wasm32-unknown`, `wasm32-js`) and
-to relocatable x86-64, AArch64, and RV64 ELF64 objects. The former Goose Stage-0
+The implementation under `self_host/` (81 files across 5 numbered layers listed
+in `self_host/sources.txt`) compiles Dew to WebAssembly (`wasm32-wasi`,
+`wasm32-unknown`, `wasm32-js`) and to relocatable x86-64, AArch64, and RV64
+ELF64 objects. The former Goose Stage-0
 bootstrap was retired after `v0.1.0` (preserved at tag `bootstrap-goose-final`).
 Today `just self-host` builds `build/dewdrop-dew` directly from a seed Dewdrop
 binary (`DEW_SEED_COMPILER`, an existing local/installed `dewdrop`, or the latest
@@ -82,13 +83,58 @@ The [retained-tape scaling benchmark](retained-tape-scaling.md) generates up to
 16,384 input-dependent public routines and records raw wall-time and peak-RSS
 samples for both Wasm and x86-64 emission.
 
+## Target tiers
+
+Dewdrop organizes compiler, runtime, and verification targets into two explicit
+tiers:
+
+| Tier | Scope | Required gates |
+| --- | --- | --- |
+| **Tier 1 (PR-blocking)** | Primary development host (`linux-x86_64`) and `wasm32` (`wasm32-wasi`, `wasm32-unknown`, `wasm32-js`) | 3-stage fixed-point rebuild (`cmp stage2 stage3` via `just self-host` and `just check-self-host-native-rebuild`), SSA IR verifier (`--verify-ir` / `--verify-after-each-pass` via `just check-verify-ir`), register-clobber verification (`-Dclobber=true` via `just check-clobber`), `--opt=release --debug-info=full` `.text` byte-identity, numbered-layer directionality (`just check-layers`), cross-backend isolation (`just check-backend-isolation`), IR schema integrity (`just check-ir-schema`), checked runtime (`just check-checked-runtime`), and Lean 4 formal proofs (`just check-proofs`). |
+| **Tier 2 (Nightly & release-blocking)** | Windows (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), Linux `aarch64`, and RISC-V 64 (`rv64gc` + Zba/Zbb default, optional `-Drvv=true` VLEN-agnostic RVV 1.0, and S-mode/OpenSBI bare-metal kernels via `-Dos=none -Dprofile=kernel -Dper_hart=tp`) | Full cross-target QEMU and host execution suites (`just check-cross`, `just check-desktop`), full encoder and proof matrices (`just check-encoders`, `just check-proof-kernel`), extended 4-target differential fuzzing (`dewfuzz` / `dewtapefuzz`), and full benchmark / compile-time / peak-RSS budget tracking (`just check-compile-budget`, `just check-bench`). |
+
+Every PR must keep Tier 1 green before merge. Tier 2 runs on nightly schedules
+and blocks every tagged release.
+
+## Numbered `self_host/` layers and `dewtest check-layers`
+
+All files in `self_host/sources.txt` are partitioned into five explicit
+numbered layers ordered monotonically from `00` to `40`:
+
+| Layer | Directory | Role |
+| --- | --- | --- |
+| `00` | `self_host/00_schema/` | Canonical IR opcodes, type IDs, module/tape/fixup/guard constants (`ir_opcodes.dew`), host ABI `extern` hooks (`host_abi.dew`), low-level table/buffer/runtime descriptors (`module_table.dew`, `native_bytes.dew`, `tape_core.dew`, `wasm_runtime.dew`), parallel debug side-table (`debug_tape.dew`), normalizer (`tape_normalize.dew`), and SSA IR verifier (`verify_ir.dew`). |
+| `10` | `self_host/10_frontend/` | Lexer, parser, feature guards, diagnostics, type syntax, generics, records/tuples/enums/arrays, patterns, `guard` lowering, loop rewrites, direct-to-SSA tape construction, last-use copy elision, direct tape loader, and declaration/body evaluation. |
+| `20` | `self_host/20_midend/` | Shared post-frontend SSA Tape IR analysis and optimization passes (`ssa_analysis.dew`, `return_facts.dew`, `seg_liveness.dew`, `tape_index.dew`, `native_ssa_opt.dew`, `recur_opt.dew`, `vec_loop_plan.dew`, `vec_idioms.dew`, `ir_dump.dew`). |
+| `30` | `self_host/30_backends/` | Shared native lowering/debug/ELF writers (`native_machine.dew`, `native_simd.dew`, `native_clobber.dew`, `native_map.dew`, `native_raw.dew`, `native_ptr_emit.dew`, `byte_reduction.dew`, `plan_scalar.dew`, `native_tape.dew`, `native_debug.dew`, `native_debug_types.dew`, `elf.dew`) and strictly isolated target families: `x86` (`x86*.dew`), `aarch64` (`aarch64*.dew`, `native_aarch64.dew`), `rv64` (`riscv64.dew`, `rv64*.dew`, `native_rv64.dew`), and `wasm` (`scalar_wasm.dew`, `wasm_*.dew`, `js_abi.dew`). |
+| `40` | `self_host/40_driver/` | Top-level compilation pipeline orchestration (`module.dew`) and executable entry point (`main.dew`). |
+
+The self-hosted verifier `build/dewtest check-layers` (alias `layers`, invoked
+via `just check-layers` and `just pre-pr`) reads `self_host/sources.txt` and
+statically enforces three invariants:
+
+1. **Monotonic numbered layout:** every manifest entry resides in `00_schema/`,
+   `10_frontend/`, `20_midend/`, `30_backends/`, or `40_driver/` in
+   non-decreasing layer order.
+2. **Strict downward directionality (`layer(caller) >= layer(callee)`):** no
+   file in layer `N` calls or references symbols defined in layer `> N`
+   (comments, nested block comments, and string/char literals are stripped).
+3. **Cross-backend isolation:** within `30_backends/`, no target family
+   (`x86`, `aarch64`, `rv64`, `wasm`) references symbols owned by another
+   target family.
+
+Pass `--self-test` (`just check-layers` does this automatically) to also run
+positive and negative temp-directory fixture tests verifying that upward-layer
+calls, cross-backend calls, non-monotonic manifests, and invalid prefixes are
+rejected with a non-zero exit code.
+
 ## Shared mid-end, 4-phase backward emitters, and IR verification
 
 Target-independent SSA optimizations live in the shared Tape IR mid-end
-(`self_host/native_ssa_opt.dew`), post-frontend normalizer
-(`self_host/tape_normalize.dew`), recursive optimizer (`self_host/recur_opt.dew`),
-last-use copy elider (`self_host/copy_elision.dew`), and scalar planner
-(`plan_scalar_with_debug` in `self_host/scalar_tape.dew`), gated by a single
+(`self_host/20_midend/native_ssa_opt.dew`), post-frontend normalizer
+(`self_host/00_schema/tape_normalize.dew`), recursive optimizer (`self_host/20_midend/recur_opt.dew`),
+last-use copy elider (`self_host/10_frontend/copy_elision.dew`), and scalar planner
+(`plan_scalar_with_debug` in `self_host/30_backends/plan_scalar.dew`), gated by a single
 packed `TargetProfile` (`TPROF_*` capability/profitability flags and vector
 width). Shared passes — including dominating load/length CSE and store-to-load
 forwarding (`native_cse_dominating_loads`), nested/outer-loop LICM and affine
@@ -97,42 +143,42 @@ IVSR (`native_loop_licm_ivsr`), pure diamond if-conversion
 (`native_elim_dead_simd_lanes`), integer reinterpret aliasing
 (`native_alias_int_reinterprets`), local CSE, range-proven mask elision,
 interprocedural return-fact ranges & array min-length propagation
-(`self_host/return_facts.dew`), tail-call optimization / shrink-wrapping /
-1-level self-inlining (`self_host/recur_opt.dew`), and CFG liveness-based
-`OP_OBJECT_COPY` elision (`self_host/copy_elision.dew`) — run across x86-64,
+(`self_host/20_midend/return_facts.dew`), tail-call optimization / shrink-wrapping /
+1-level self-inlining (`self_host/20_midend/recur_opt.dew`), and CFG liveness-based
+`OP_OBJECT_COPY` elision (`self_host/10_frontend/copy_elision.dew`) — run across x86-64,
 AArch64, RV64, and Wasm32 wherever `TargetProfile` enables them.
 
-- **Unified 4-ISA `VEC_PLAN` auto-vectorization:** `self_host/vec_loop_plan.dew`
-  and `self_host/vec_idioms.dew` produce validated target-neutral `VEC_PLAN`
+- **Unified 4-ISA `VEC_PLAN` auto-vectorization:** `self_host/20_midend/vec_loop_plan.dew`
+  and `self_host/20_midend/vec_idioms.dew` produce validated target-neutral `VEC_PLAN`
   tables (see [`docs/internals/vec-plan-ir.md`](internals/vec-plan-ir.md))
   consumed by thin, strictly backend-isolated emitters for all four ISAs:
-  `self_host/x86_vec_emit.dew` (AVX2/FMA + SSE2), `self_host/aarch64_vec_emit.dew`
-  (128-bit NEON), `self_host/rv64_vec_emit.dew` (VLEN-agnostic RVV 1.0 under
-  `-Drvv=true`), and `self_host/wasm_vec_emit.dew` (128-bit Wasm `v128` SIMD).
+  `self_host/30_backends/x86_vec_emit.dew` (AVX2/FMA + SSE2), `self_host/30_backends/aarch64_vec_emit.dew`
+  (128-bit NEON), `self_host/30_backends/rv64_vec_emit.dew` (VLEN-agnostic RVV 1.0 under
+  `-Drvv=true`), and `self_host/30_backends/wasm_vec_emit.dew` (128-bit Wasm `v128` SIMD).
 - **4-phase backward native emitters across all 3 native ISAs:** All legacy
   forward native emitters have been deleted. Code generation for x86-64
-  (`self_host/x86_backward.dew` at 100% coverage, supported by `x86_abi.dew`
-  and `x86_peepholes.dew`), AArch64 (`self_host/aarch64_backward.dew`), and
-  RV64 (`self_host/rv64_backward.dew` with Belady's MIN and 1-step forwarding)
+  (`self_host/30_backends/x86_backward.dew` at 100% coverage, supported by `x86_abi.dew`
+  and `x86_peepholes.dew`), AArch64 (`self_host/30_backends/aarch64_backward.dew`), and
+  RV64 (`self_host/30_backends/rv64_backward.dew` with Belady's MIN and 1-step forwarding)
   uses the 4-phase backward architecture with loop-depth (`10^depth`) spill
-  weighting in `self_host/seg_liveness.dew`.
+  weighting in `self_host/20_midend/seg_liveness.dew`.
 - **Opt-in SSA IR verifier & differential fuzzing:** Pass `--verify-ir` or
-  `--verify-after-each-pass` to run `self_host/verify_ir.dew` across pipeline
+  `--verify-after-each-pass` to run `self_host/00_schema/verify_ir.dew` across pipeline
   and pass boundaries (checking dominance, SSA types, normalized-stage
   invariants, zero surviving `OP_DEBUG` rows post-normalization, liveness, and
   homing). Run `just check-fuzz` (`build/dewfuzz`) and `just check-tape-fuzz`
-  (`build/dewtapefuzz` targeting `--tape-ir` via `self_host/tape_loader.dew`)
+  (`build/dewtapefuzz` targeting `--tape-ir` via `self_host/10_frontend/tape_loader.dew`)
   for deterministic 4-target differential fuzzing across x86-64, AArch64, RV64,
   and `wasm32-wasi`.
 
 **Backend discipline:** New optimizations belong in the shared Tape IR
-(`self_host/native_ssa_opt.dew`) gated by `TargetProfile` (`TPROF_*`) first;
+(`self_host/20_midend/native_ssa_opt.dew`) gated by `TargetProfile` (`TPROF_*`) first;
 add ISA-specific lowering in a target emitter only when a measured benchmark
 demonstrates a clear need. Cross-backend boundaries are enforced by
 `just check-backend-isolation` and IR schema constants by `just check-ir-schema`.
 Any mid-end pass that inserts, deletes, or reorders tape rows must update the
 parallel debug side-table (`dbg` via `debug_side_remap` in
-`self_host/debug_tape.dew`) so `--opt=release --debug-info=full` keeps
+`self_host/00_schema/debug_tape.dew`) so `--opt=release --debug-info=full` keeps
 byte-identical `.text` to `--opt=release` on every native target.
 
 ## Native register diagnostics
@@ -142,7 +188,7 @@ native code and send diagnostics to stderr. Successful compilations emit the
 same object bytes with either option enabled.
 
 - `-Dclobber=true` checks native register assignments (`x86_64`, `aarch64`, and
-  `riscv64`, implemented in `self_host/native_clobber.dew`) for overlapping live
+  `riscv64`, implemented in `self_host/30_backends/native_clobber.dew`) for overlapping live
   values in general-purpose and vector/FP registers and for values left in
   caller-saved registers across calls. A violation names the register and
   gives the function location. The compiler exits with status `1` before
@@ -233,7 +279,8 @@ build/dewdrop-dew -Dtarget=wasm32-unknown main.dew math.dew > project.wasm
 Use [`extern`](dew-syntax.md#2-module-grammar-and-declarations) for calls to an installed
 package or a host binding. The compiler reserves the `import` keyword.
 
-The Dew compiler's ordered 70-file manifest lives in `self_host/sources.txt`.
+The Dew compiler's ordered 81-file manifest lives in `self_host/sources.txt`,
+partitioned across `00_schema/`..`40_driver/` and enforced by `just check-layers`.
 `just self-host` and `just check-self-host-native-rebuild` compile those files
 directly and compare consecutive native and Wasm stages byte for byte.
 

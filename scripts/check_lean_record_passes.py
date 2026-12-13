@@ -67,7 +67,7 @@ class RegionSnapshot:
 
 def build_instrumented(work, compiler, arch, clang):
     records = work / "records.dew"
-    original = (ROOT / "self_host" / records.name).read_text(encoding="utf-8")
+    original = (ROOT / "self_host" / "10_frontend" / records.name).read_text(encoding="utf-8")
     if original.count(PASS_CALL) != 1 or original.count(EXTENT_CALL) != 1:
         raise ValueError("expected a single production call site for each record pass")
     invocation = (

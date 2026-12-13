@@ -1,7 +1,7 @@
 import Std
 
 /-! A64 register effects for the move-wide and scalar ADD/SUB immediate
-instructions emitted by `self_host/aarch64.dew`. The field layouts and
+instructions emitted by `self_host/30_backends/aarch64.dew`. The field layouts and
 zero-extension rules are from the Arm Architecture Reference Manual. -/
 namespace Dewdrop.AArch64
 

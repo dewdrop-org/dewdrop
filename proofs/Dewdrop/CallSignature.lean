@@ -1,7 +1,7 @@
 import Dewdrop.NumericLiteral
 
 /-!
-The ordinary direct scalar call in `self_host/scalar_wasm.dew` (`invocation`)
+The ordinary direct scalar call in `self_host/30_backends/scalar_wasm.dew` (`invocation`)
 checks the resolved declaration's arity and each expression node's source
 type before handing the links to `lower_call`. The node's type is word 6 of
 its tape row. Source signatures and result types come from `module.dew`.

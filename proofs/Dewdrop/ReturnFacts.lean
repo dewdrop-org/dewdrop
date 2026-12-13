@@ -1,7 +1,7 @@
 import Std
 
 /-! Constant-return propagation over direct-call dependencies in
-`self_host/return_facts.dew`. Facts describe successful returns. The model
+`self_host/20_midend/return_facts.dew`. Facts describe successful returns. The model
 uses the exit and call-dependency equations produced by collection.
 The emitting pass still executes calls whose successful results it replaces. -/
 namespace Dewdrop.ReturnFacts

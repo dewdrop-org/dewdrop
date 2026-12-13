@@ -8,13 +8,13 @@ Exercises:
 2. CLI option checks (duplicate `--verify-ir` / `--verify-after-each-pass` rejection, combined
    flags, and `--dump-ir` compatibility).
 3. Direct synthetic SSA tape unit tests invoking `verify_ssa_tape` / `verify_ssa_tape_staged`
-   from `self_host/verify_ir.dew` across every verified invariant (codes 1..24, including
+   from `self_host/00_schema/verify_ir.dew` across every verified invariant (codes 1..24, including
    tombstoned OP_CONST, OOB/unaligned operands, cyclic/dangling aliases, use-before-def,
    dominance, dead producers, invalid branch/edge/phi/select/edge-move/arg-link/match-table/
    OP_DEBUG rows, block backedge metadata, row & edge-move types, post-liveness use-count/
    last-use exactness, post-homing HOME_* tags, and binary SIMD min/max opcodes 595..598).
 4. End-to-end compiler fault injection reverting the `op != OP_CONST` guard in
-   `self_host/control.dew:prune_control` to prove `--verify-ir` catches it at `finish` and
+   `self_host/10_frontend/control.dew:prune_control` to prove `--verify-ir` catches it at `finish` and
    `--verify-after-each-pass` pinpoints it immediately at `simplify-control`.
 5. Loud capacity-overflow diagnostics and dynamic growth checks (struct fields, enum variants,
    enum payload fields, generic routine specializations, generic type parameters, and
@@ -1244,9 +1244,9 @@ def check_synthetic_unit_tests(compiler: Path, work: Path):
         str(compiler),
         f"-Dtarget={arch}",
         f"-Dos={os_name}",
-        str(SELF_HOST_DIR / "ir_opcodes.dew"),
-        str(SELF_HOST_DIR / "tape_normalize.dew"),
-        str(SELF_HOST_DIR / "verify_ir.dew"),
+        str(SELF_HOST_DIR / "00_schema" / "ir_opcodes.dew"),
+        str(SELF_HOST_DIR / "00_schema" / "tape_normalize.dew"),
+        str(SELF_HOST_DIR / "00_schema" / "verify_ir.dew"),
         str(harness_src),
     ])
     if res.returncode != 0:
@@ -1273,7 +1273,7 @@ def check_synthetic_unit_tests(compiler: Path, work: Path):
 
 def check_e2e_pr95_fault_injection(compiler: Path, work: Path):
     """Revert the `op != OP_CONST` fix in a temp copy of control.dew and verify --verify-ir catches it."""
-    orig_control = (SELF_HOST_DIR / "control.dew").read_text(encoding="utf-8")
+    orig_control = (SELF_HOST_DIR / "10_frontend" / "control.dew").read_text(encoding="utf-8")
     needle = "else if op != OP_EDGE_MOVE && op != OP_UNREACHABLE && op != OP_CONST {"
     replacement = "else if op != OP_EDGE_MOVE && op != OP_UNREACHABLE {"
     if orig_control.count(needle) != 1:

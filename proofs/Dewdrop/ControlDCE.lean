@@ -2,9 +2,9 @@ import Dewdrop.ControlTyping
 
 /-!
 Dead scalar definitions on the visible control tape. Dewdrop roots liveness
-at observable control and effects in `self_host/scalar_tape.dew`'s
+at observable control and effects in `self_host/10_frontend/scalar_tape.dew`'s
 `prune_dead_values`. Its dump performs a further root walk in
-`self_host/ir_dump.dew`, keeping guards and printing parameter rows.
+`self_host/20_midend/ir_dump.dew`, keeping guards and printing parameter rows.
 
 This pass checks a supplied set of demanded register IDs. Every operand of
 every retained instruction, edge, branch, or return must be demanded. It

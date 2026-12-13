@@ -192,7 +192,7 @@ function scopesAtOffset(lineResult, offset) {
   return [];
 }
 
-// Reference lexer faithfully mirroring self_host/lexer.dew + runtime/driver/scanner.dew
+// Reference lexer faithfully mirroring self_host/10_frontend/lexer.dew + runtime/driver/scanner.dew
 function isDigit(ch) { return ch >= 48 && ch <= 57; }
 function isLetter(ch) {
   const lower = ch | 32;
@@ -776,10 +776,10 @@ async function runTests() {
       .split('\n')
       .filter(Boolean)
     : [
-      'self_host/lexer.dew',
-      'self_host/features.dew',
-      'self_host/simd.dew',
-      'self_host/module.dew',
+      'self_host/10_frontend/lexer.dew',
+      'self_host/10_frontend/features.dew',
+      'self_host/10_frontend/simd.dew',
+      'self_host/40_driver/module.dew',
       'fixtures/reference.dew',
       'fixtures/scoped-tasks.dew',
       'fixtures/simd-lanes.dew',

@@ -160,9 +160,9 @@ def load_self_host_files() -> list[pathlib.Path]:
     return files
 
 
-def check_native_rc_clear_no_raw_indices(stripped_ssa_opt: str) -> list[str]:
+def check_native_rc_clear_no_raw_indices(rel: str, stripped_src: str) -> list[str]:
     errors: list[str] = []
-    lines = stripped_ssa_opt.splitlines()
+    lines = stripped_src.splitlines()
     found_fn = False
     in_fn = False
     seen_open_brace = False
@@ -179,14 +179,14 @@ def check_native_rc_clear_no_raw_indices(stripped_ssa_opt: str) -> list[str]:
             seen_open_brace = True
         if seen_open_brace and re.search(r"\brc\s*\[", line):
             errors.append(
-                f"self_host/native_ssa_opt.dew:{lineno}: native_rc_clear must delegate to target-owned helpers, not index rc[...]"
+                f"{rel}:{lineno}: native_rc_clear must delegate to target-owned helpers, not index rc[...]"
             )
         depth += line.count("{") - line.count("}")
         if seen_open_brace and depth <= 0:
             in_fn = False
     if not found_fn:
         errors.append(
-            "self_host/native_ssa_opt.dew: expected fn native_rc_clear definition was not found"
+            f"{rel}: expected fn native_rc_clear definition was not found"
         )
     return errors
 
@@ -196,8 +196,8 @@ def main() -> int:
     backend_files_checked = 0
     visited_allowlist_keys: set[tuple[str, str]] = set()
 
-    if (SELF_HOST / "x86_legacy_fwd.dew").exists():
-        errors.append("self_host/x86_legacy_fwd.dew must remain deleted (100% x86-64 backward coverage)")
+    if (SELF_HOST / "x86_legacy_fwd.dew").exists() or (SELF_HOST / "30_backends" / "x86_legacy_fwd.dew").exists():
+        errors.append("x86_legacy_fwd.dew must remain deleted (100% x86-64 backward coverage)")
 
     for path in load_self_host_files():
         rel = path.relative_to(ROOT).as_posix()
@@ -218,7 +218,10 @@ def main() -> int:
                     errors.append(
                         f"{rel}:{lineno}: native_ssa_opt.dew must not reference backend RC constant {m.group(0)}"
                     )
-            errors.extend(check_native_rc_clear_no_raw_indices(stripped))
+            continue
+
+        if path.name == "native_machine.dew":
+            errors.extend(check_native_rc_clear_no_raw_indices(rel, stripped))
             continue
 
         if path.name in ("vec_loop_plan.dew", "vec_idioms.dew"):

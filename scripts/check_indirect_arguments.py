@@ -41,14 +41,14 @@ def link(compiler: Path, linker: Path | None, target: str, obj: Path, executable
 def force_snapshot_compiler(compiler: Path, linker: Path | None, host: str, temporary: Path) -> Path:
     if platform.system() != "Linux" or host not in TARGETS:
         raise RuntimeError("building the forced-snapshot compiler requires a supported Linux host")
-    emitter = SELF_HOST / "native_ptr.dew"
+    emitter = SELF_HOST / "30_backends" / "native_ptr_emit.dew"
     source = emitter.read_bytes()
     marker = b"var snapshot = false;"
     if source.count(marker) != 1:
         raise RuntimeError("could not uniquely locate the indirect snapshot selection")
     forced_source = temporary / emitter.name
     forced_source.write_bytes(source.replace(marker, b"var snapshot = true;"))
-    sources = [forced_source if name == emitter.name else SELF_HOST / name
+    sources = [forced_source if Path(name).name == emitter.name else SELF_HOST / name
                for line in (SELF_HOST / "sources.txt").read_text().splitlines()
                if (name := line.strip()) and not name.startswith("#")]
     obj = temporary / "force-snapshot.o"

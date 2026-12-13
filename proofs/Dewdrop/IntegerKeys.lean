@@ -2,7 +2,7 @@ import Dewdrop.Narrowing
 
 namespace Dewdrop
 
-/-- Integer representations accepted by `integer_type` in `self_host/scalar_types.dew`.
+/-- Integer representations accepted by `integer_type` in `self_host/10_frontend/scalar_types.dew`.
     `USize` and `ISize` select the 32- or 64-bit representation for their target. -/
 inductive IntegerType where
   | u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64

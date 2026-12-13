@@ -125,25 +125,29 @@ class SaveLoad:
 
 
 def build_traced(work, compiler, arch, clang):
-    module = work / "module.dew"
-    source = (ROOT / "self_host" / module.name).read_text(encoding="utf-8")
+    table = work / "module_table.dew"
+    table_src = (ROOT / "self_host" / "00_schema" / table.name).read_text(encoding="utf-8")
     for original, replacement in (
         ("fn save_body_words(cache: Words, tape: Words, result: U32, count: U32) -> U32 = \"ds_compiler_save_tape\";",
          "fn tape_probe_save(cache: Words, tape: Words, result: U32, count: U32) -> U32 = \"ds_compiler_save_tape\";"),
         ("fn load_body_extent(cache: Words, start: U32, tape: Words) -> U64 = \"ds_compiler_load_tape\";",
          "fn tape_probe_load(cache: Words, start: U32, tape: Words) -> U64 = \"ds_compiler_load_tape\";"),
     ):
-        if source.count(original) != 1:
+        if table_src.count(original) != 1:
             raise ValueError("expected exactly one production tape-cache binding")
-        source = source.replace(original, replacement)
+        table_src = table_src.replace(original, replacement)
+    table.write_text(table_src + TRACE, encoding="utf-8")
+
+    module = work / "module_eval.dew"
+    source = (ROOT / "self_host" / "10_frontend" / module.name).read_text(encoding="utf-8")
     published = "        module[row + 11] = save_final_body(module, tape, result_node);"
     if source.count(published) != 2:
         raise ValueError("expected both final-tape publication sites")
     source = source.replace(published, published + f"\n        tape_probe_word({PUBLISH}u32);"
                             "\n        tape_probe_word(row);\n        tape_probe_word(module[row + 11]);")
     source = compaction.instrument_source(source, word_writer="tape_probe_word")
-    module.write_text(source + TRACE, encoding="utf-8")
-    return build_word_trace_compiler(work, compiler, arch, clang, module, "dh_tape_probe_word")
+    module.write_text(source, encoding="utf-8")
+    return build_word_trace_compiler(work, compiler, arch, clang, [table, module], "dh_tape_probe_word")
 
 
 def trace_entries(raw):

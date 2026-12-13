@@ -48,8 +48,11 @@ def native_host_os():
 
 
 def source_files(executable=False):
-    for name in SOURCES.read_text(encoding="utf-8").splitlines():
-        path = SOURCES.with_name(name)
+    for raw in SOURCES.read_text(encoding="utf-8").splitlines():
+        name = raw.strip()
+        if not name or name.startswith("#"):
+            continue
+        path = SOURCES.parent / name
         if executable or path.name != "main.dew":
             yield path
 

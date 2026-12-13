@@ -1,0 +1,601 @@
+fn plan_demand_debug_at(tape: Words, dbg: Words, rec_base: U32, rev_in: U32, at: U32, block: U64) -> U32 {
+    var rev = rev_in;
+    while rev > rec_base && dbg[rev - DBG_REC_STRIDE] >= at {
+        rev = rev - DBG_REC_STRIDE;
+        let kind = dbg[rev + 1];
+        if kind >= 3 && kind <= 6 {
+            let dv = dbg[rev + 5];
+            if dv >= TAPE_FIRST_ROW && dv < tape.length {
+                let value = unalias(tape, dv);
+                if tape[value] != OP_TOMBSTONE { demand(tape, value, at, block); }
+            }
+        }
+    }
+    rev
+}
+
+struct PlanBufs {
+    locals: Words;
+    imms: Words;
+    dbg: Words;
+    prof: TargetProfile;
+}
+
+fn plan_scalar_with_debug(tape: Words, result_arity: U64, frame_target: U64, bufs: PlanBufs, module: Words) -> U32 {
+    let locals = bufs.locals;
+    let imms = bufs.imms;
+    let dbg = bufs.dbg;
+    let prof = bufs.prof;
+    let target_in = u32_low(frame_target);
+    let frame = u32_high(frame_target) != 0;
+    let warn_spills = (target_in & PLAN_TARGET_WARN_SPILLS_BIT) != 0;
+    let warn_fn_row = target_in >> 8;
+    let target = target_in & 127u32;
+    let tp = time_passes_detail(module);
+    if tp { let _ = compiler_phase(PHASE_SUB_BEGIN | PHASE_SUB_PLAN_SCALAR); }
+    var result_node = u32_low(result_arity);
+    let arity = u32_high(result_arity);
+    let wasm = (target & 3) == 0;
+    let preserved = debug_tape_preserved(tape);
+    let x86_pat = (target & TARGET_ARCH_MASK) == TARGET_ARCH_X86_64 && !preserved;
+    let arm_pat = (target & TARGET_ARCH_MASK) == TARGET_ARCH_AARCH64 && !preserved;
+    let rv_base = (target & TARGET_ARCH_MASK) == TARGET_ARCH_RISCV64 && !preserved;
+    let rv_pat = rv_base && (module[module_info(module) + MOD_INFO_NATIVE_DIAG] & NATIVE_CHECK_NO_ZBB) == 0;
+    let x86_raw = x86_pat && freestanding_module(module);
+    let arm_raw = arm_pat && freestanding_module(module);
+    let rv_raw = rv_base && freestanding_module(module);
+    let stackify = wasm && !debug_tape_enabled(tape);
+    let forward_native = !wasm && !preserved;
+    let fast_x86 = (target & PLAN_TARGET_FAST_X86_BIT) != 0;
+    let schedule = x86_schedule_enabled(tape, target, module);
+    let each_pass = verify_each_pass_enabled(module) && warn_fn_row != 0;
+    if (x86_pat || arm_pat || rv_base) && !fast_x86 {
+        if tp { let _ = compiler_phase(PHASE_SUB_BEGIN | PHASE_SUB_SROA); }
+        if x86_sroa_local_structs(tape, result_node) {
+            canonicalize_nodes(tape, module, target);
+            result_node = unalias(tape, result_node);
+        }
+        if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_SROA); }
+        if each_pass && !verify_ir_pass(tape, module, warn_fn_row, result_node, VERIFY_PASS_SROA) {
+            if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_PLAN_SCALAR); }
+            return 0;
+        }
+        if tp { let _ = compiler_phase(PHASE_SUB_BEGIN | PHASE_SUB_DEAD_STRUCT_STORES); }
+        x86_elim_dead_struct_stores(tape, result_node);
+        if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_DEAD_STRUCT_STORES); }
+        if each_pass && !verify_ir_pass(tape, module, warn_fn_row, result_node, VERIFY_PASS_ELIM_STORES) {
+            if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_PLAN_SCALAR); }
+            return 0;
+        }
+        if tp { let _ = compiler_phase(PHASE_SUB_BEGIN | PHASE_SUB_THREAD_PHI); }
+        x86_thread_passthrough_phi_blocks(tape, result_node);
+        if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_THREAD_PHI); }
+        if each_pass && !verify_ir_pass(tape, module, warn_fn_row, result_node, VERIFY_PASS_THREAD_PHI) {
+            if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_PLAN_SCALAR); }
+            return 0;
+        }
+    }
+    if !preserved && target_profile_has_cse_loads(prof) {
+        if tp { let _ = compiler_phase(PHASE_SUB_BEGIN | PHASE_SUB_CSE_LOADS); }
+        if native_cse_dominating_loads(tape, module, result_node, prof) {
+            canonicalize_nodes(tape, module, target);
+            result_node = unalias(tape, result_node);
+        }
+        if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_CSE_LOADS); }
+        if each_pass && !verify_ir_pass(tape, module, warn_fn_row, result_node, VERIFY_PASS_CSE_LOADS) {
+            if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_PLAN_SCALAR); }
+            return 0;
+        }
+    }
+    if schedule {
+        if tp { let _ = compiler_phase(PHASE_SUB_BEGIN | PHASE_SUB_SCHED_BLOCKS); }
+        x86_schedule_blocks(tape, result_node, dbg);
+        if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_SCHED_BLOCKS); }
+        if each_pass && !verify_ir_pass(tape, module, warn_fn_row, result_node, VERIFY_PASS_SCHED_BLOCKS) {
+            if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_PLAN_SCALAR); }
+            return 0;
+        }
+    }
+    if verify_ir_enabled(module) && warn_fn_row != 0 &&
+        !verify_ir_pass(tape, module, warn_fn_row, result_node, VERIFY_PASS_PLAN) {
+        if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_PLAN_SCALAR); }
+        return 0;
+    }
+    if tp { let _ = compiler_phase(PHASE_SUB_BEGIN | PHASE_SUB_DEMAND_LIVENESS); }
+    let end = tape.length;
+    if (tape[6] & (TAPE_FLAG_BYTE_REDUCE | TAPE_FLAG_VECTOR)) != 0 {
+        var irow = TAPE_FIRST_ROW;
+        while irow < end {
+            if op_has_c_imm(tape[irow]) {
+                imms.push(irow);
+                imms.push(tape[irow + 3]);
+                tape[irow + 3] = 0;
+            }
+            irow = irow + TAPE_STRIDE;
+        }
+    }
+    let control = (tape[6] & 1) != 0;
+    // The reverse walk visits each block once. A definition may be forward
+    // (a phi or a rematerialized constant), so test both interval bounds.
+    var block = u32_pair(0, U32_MAX);
+    if control { block = u32_pair(tape[3], U32_MAX); }
+    if (tape[6] & TAPE_FLAG_IN_LOOP) != 0 {
+        var phi = TAPE_FIRST_ROW;
+        while phi < end {
+            if tape[phi] == OP_PHI && tape[phi + 2] != 0 && tape[tape[phi + 2] + 2] != 0 {
+                // Backedges are visited before the header in the reverse walk.
+                tape[phi + 3] = 1;
+            }
+            phi = phi + TAPE_STRIDE;
+        }
+    }
+    if result_node != 0 { demand(tape, result_node, end, block); }
+    var dbg_rev = if preserved && dbg.length >= DBG_HDR_WORDS { dbg.length } else { 0u32 };
+    let dbg_rec_base = if dbg_rev != 0 { dbg_records_start(dbg) } else { 0u32 };
+    if dbg_rev > dbg_rec_base {
+        dbg_rev = plan_demand_debug_at(tape, dbg, dbg_rec_base, dbg_rev, end, block);
+    }
+    var has_float = false;
+    var has_alloca = false;
+    var row = end;
+    while row != 0 {
+        row = row - 7;
+        let op = tape[row];
+        if op < TAPE_OP_SCALAR_LIMIT {
+            let bit = 1u64 << u32_pair(op, 0);
+            if (PLAN_REV_INERT_LOW_MASK & bit) != 0 {
+                if dbg_rev > dbg_rec_base { dbg_rev = plan_demand_debug_at(tape, dbg, dbg_rec_base, dbg_rev, row, block); }
+                continue;
+            }
+            if op == OP_BLOCK {
+                if row != 0 && row == u32_low(block) { block = u32_pair(tape[row + 3], row); }
+                if dbg_rev > dbg_rec_base { dbg_rev = plan_demand_debug_at(tape, dbg, dbg_rec_base, dbg_rev, row, block); }
+                continue;
+            }
+            if (PLAN_REV_VAL_ONLY_LOW_MASK & bit) != 0 {
+                if !has_float && float_type(tape[row + 6]) { has_float = true; }
+                if dbg_rev > dbg_rec_base { dbg_rev = plan_demand_debug_at(tape, dbg, dbg_rec_base, dbg_rev, row, block); }
+                continue;
+            }
+        }
+        if op == OP_STACK_ALLOCA { has_alloca = true; }
+        else if !has_float && (op == OP_F32_REINTERPRET || op == OP_F64_REINTERPRET || float_type(tape[row + 6])) { has_float = true; }
+        if (op >= 65 && op < OP_PACKED_MEM_FIRST) || op == OP_VEC_SHUFFLE {
+            if tape[row + 3] == 0 && !(native_fp_effect_maybe(op) && native_fp_effect(tape, row, op, target)) {
+                if dbg_rev > dbg_rec_base { dbg_rev = plan_demand_debug_at(tape, dbg, dbg_rec_base, dbg_rev, row, block); }
+                continue;
+            }
+            var pat_src = 0u32;
+            if (x86_pat || arm_pat || rv_pat) && (op == OP_I32_OR || op == OP_I32_XOR || op == OP_I32_SHR_U || op == OP_I64_OR || op == OP_I64_XOR || op == OP_I64_SHR_U) {
+                if op == OP_I32_OR || op == OP_I32_XOR || op == OP_I64_OR || op == OP_I64_XOR {
+                    let rot = x86_rotate_info(tape, row);
+                    if rot != 0 { pat_src = u32_low(rot); }
+                    else if op == OP_I32_OR { pat_src = x86_bswap32_info(tape, row); }
+                } else if op == OP_I32_SHR_U {
+                    if rv_pat {
+                        pat_src = rv_ctz32_info(tape, row);
+                        if pat_src == 0 { pat_src = rv_clz32_info(tape, row); }
+                        if pat_src == 0 { pat_src = rv_popcnt32_info(tape, row); }
+                    }
+                } else {
+                    pat_src = x86_ctz64_info(tape, row);
+                    if pat_src == 0 && rv_pat { pat_src = rv_clz64_info(tape, row); }
+                    if pat_src == 0 && ((target & 35) == 33 || arm_pat || rv_pat) { pat_src = x86_popcnt64_info(tape, row); }
+                    if pat_src == 0 { pat_src = x86_swar_lane_info(tape, row); }
+                }
+            } else if (x86_pat || arm_pat || rv_base) && op == OP_F64_SUB {
+                pat_src = x86_u32_to_f64_info(tape, row);
+            }
+            if pat_src != 0 {
+                demand(tape, pat_src, row, block);
+            } else {
+                let vrot = if rv_pat && (op == OP_I32_OR || op == OP_I64_OR) { rv_var_rotate_info(tape, row) } else { 0u64 };
+                if vrot != 0u64 {
+                    demand(tape, u32_low(vrot), row, block);
+                    demand(tape, u32_high(vrot) & U32_LOW31_MASK, row, block);
+                } else {
+                    let bn = if rv_pat || arm_pat { rv_bitnot_info(tape, row) } else { 0u64 };
+                    if bn != 0u64 {
+                        demand(tape, u32_low(bn), row, block);
+                        demand(tape, u32_high(bn), row, block);
+                    } else {
+                        demand(tape, tape[row + 1], row, block);
+                        if binary_instruction(op) { demand(tape, tape[row + 2], row, block); }
+                    }
+                }
+            }
+            if dbg_rev > dbg_rec_base { dbg_rev = plan_demand_debug_at(tape, dbg, dbg_rec_base, dbg_rev, row, block); }
+            continue;
+        }
+        if op == OP_CALL || op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_op(op) ||
+            (op == OP_VEC_SELECT && tape[row + 3] != 0) {
+            var folded_raw = false;
+            if op == OP_CALL && (x86_raw || arm_raw || rv_raw) {
+                let raw = x86_raw_mem_op(tape, row, module);
+                if raw != 0 {
+                    let disp = x86_raw_disp_info(tape, row, module);
+                    if disp != 0 {
+                        demand(tape, u32_low(disp), row, block);
+                        if raw == RAW_STORE8 || raw == RAW_STORE32 || raw == RAW_STORE64 { demand(tape, tape[tape[tape[row + 2] + 2] + 1], row, block); }
+                        folded_raw = true;
+                    } else if x86_raw || arm_raw {
+                        let idxp = x86_raw_idx_parts(tape, row, module);
+                        if idxp != 0 {
+                            demand(tape, u32_low(idxp), row, block);
+                            demand(tape, u32_high(idxp), row, block);
+                            if raw == RAW_STORE8 || raw == RAW_STORE32 || raw == RAW_STORE64 { demand(tape, tape[tape[tape[row + 2] + 2] + 1], row, block); }
+                            folded_raw = true;
+                        }
+                    }
+                }
+            }
+            if !folded_raw {
+                var item = tape[row + 2];
+                while item != 0 {
+                    demand(tape, tape[item + 1], row, block);
+                    item = tape[item + 2];
+                }
+            }
+        } else if op == OP_SELECT {
+            if tape[tape[row + 3] + 3] != 0 {
+                demand(tape, tape[row + 1], row, block);
+                demand(tape, tape[row + 2], row, block);
+                demand(tape, tape[row + 6], row, block);
+            }
+        } else if op == OP_EDGE {
+            var move = tape[row + 3];
+            while move != 0 {
+                if live_move(tape, move) { demand(tape, tape[move + 1], row, block); }
+                move = tape[move + 2];
+            }
+        } else if (op < TAPE_OP_SCALAR_LIMIT && active_memory_op(tape, row, op)) || op == OP_BRANCH || op == OP_RETURN || op == OP_BLACK_BOX ||
+            (op != 15 && op != 29 && pure_instruction(op) && tape[row + 3] != 0) {
+            let bs64 = if rv_pat && op == OP_U32_PAIR { rv_bswap64_pair_info(tape, row) } else { 0u32 };
+            if bs64 != 0 {
+                demand(tape, bs64, row, block);
+            } else {
+                demand(tape, tape[row + 1], row, block);
+                if binary_instruction(op) { demand(tape, tape[row + 2], row, block); }
+            }
+        }
+        if row != 0 && row == u32_low(block) {
+            block = u32_pair(tape[row + 3], row);
+        }
+        if dbg_rev > dbg_rec_base { dbg_rev = plan_demand_debug_at(tape, dbg, dbg_rec_base, dbg_rev, row, block); }
+    }
+    if has_float { tape[6] = tape[6] | TAPE_HAS_FLOAT_BIT; }
+    if has_alloca { tape[6] = tape[6] | TAPE_HAS_ALLOCA_BIT; }
+
+    if schedule {
+        x86_schedule_late(tape);
+    }
+    if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_DEMAND_LIVENESS); }
+    let free_next: Array<U32> = [0, 0, 0]; // F32, F64, and V128 free-list heads
+    let next = &free_next;
+    if wasm && locals.length != 0 { free_next.push(0); }
+    var available = 0u64;
+    let mark_at = tape[5];
+    var mark_home = 0u32;
+    if control {
+        if tp { let _ = compiler_phase(PHASE_SUB_BEGIN | PHASE_SUB_FIXED_HOMES); }
+        if !wasm && !debug_tape_preserved(tape) && !fast_x86 {
+            let sl_warns: Array<U32> = [target, if warn_spills { 1u32 } else { 0u32 }];
+            sl_assign_fixed_homes(tape, module, result_arity, locals, next, &sl_warns);
+            if warn_spills { sl_emit_hot_warnings(module, warn_fn_row, target, &sl_warns); }
+        } else {
+            let loop_buf: Array<U32> = [];
+            let loops = &loop_buf;
+            if !wasm && (tape[6] & TAPE_HAS_LOOP_BIT) != 0 {
+                // Prioritize innermost loop-header phis so inner loop variables land in registers.
+                row = 0;
+                while row < end {
+                    if tape[row] == OP_BLOCK && tape[row + 2] != 0 {
+                        loops.push(row);
+                        loops.push(tape[row + 2]);
+                    }
+                    row = row + 7;
+                }
+                let lphi_buf: Array<U32> = [];
+                let lphis = &lphi_buf;
+                var max_depth = 0u32;
+                row = 0;
+                while row < end {
+                    if tape[row] == OP_PHI && tape[row + 3] != 0 && tape[row + 2] != 0 && tape[tape[row + 2] + 2] != 0 {
+                        let d = loop_phi_depth(loops, tape[row + 2]);
+                        if d > max_depth { max_depth = d; }
+                        lphis.push(row);
+                        lphis.push(d);
+                    }
+                    row = row + 7;
+                }
+                var level = max_depth;
+                while level != 0 {
+                    var li = 0u32;
+                    while li < lphis.length {
+                        if lphis[li + 1] == level {
+                            let prow = lphis[li];
+                            if tape[prow + 5] == 0 {
+                                tape[prow + 5] = arity + locals.length;
+                                locals.push(wasm_width(tape[prow + 6])); free_next.push(0);
+                            }
+                        }
+                        li = li + 2;
+                    }
+                    level = level - 1;
+                }
+            }
+            row = 0;
+            while true {
+                if wasm && frame && row == mark_at {
+                    mark_home = arity + locals.length;
+                    locals.push(127); free_next.push(0);
+                }
+                if row == end { break; }
+                let op = tape[row];
+                if op < TAPE_OP_SCALAR_LIMIT && ((PLAN_FIXED_KEEP_LOW_MASK >> u32_pair(op, 0)) & 1) == 0 {
+                    row = row + 7;
+                    continue;
+                }
+                let fixed_home = if op == OP_PHI {
+                    tape[row + 3] != 0 && (wasm || tape[row + 5] == 0)
+                } else {
+                    (tape[row + 3] & U32_SIGN_BIT) != 0 &&
+                        !(op == OP_CALL && tape[row + 5] >= U32_SIGN_BIT) &&
+                        (op >= 65 || op != OP_REBRAND)
+                };
+                if fixed_home {
+                    // Home zero denotes a stack value. Reserve it only when a
+                    // zero-arity body actually needs to store an SSA value.
+                    if wasm && arity == 0 && locals.length == 0 {
+                        locals.push(127); free_next.push(0);
+                    }
+                    tape[row + 5] = arity + locals.length;
+                    locals.push(wasm_width(tape[row + 6])); free_next.push(0);
+                }
+                row = row + 7;
+            }
+        }
+        if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_FIXED_HOMES); }
+    }
+    if tp { let _ = compiler_phase(PHASE_SUB_BEGIN | PHASE_SUB_FORWARD_ASSIGN); }
+    var pending = end;
+    var pending_until = end;
+    row = 0;
+    while true {
+        if wasm && frame && !control && row == mark_at {
+            mark_home = arity + locals.length;
+            locals.push(127); free_next.push(0);
+        }
+        if row == end { break; }
+        let op = tape[row];
+        if op < TAPE_OP_SCALAR_LIMIT && ((PLAN_FWD_INERT_LOW_MASK >> u32_pair(op, 0)) & 1) != 0 {
+            row = row + 7;
+            continue;
+        }
+        let used = tape[row + 3];
+        if op == OP_SELECT {
+            if tape[used + 3] != 0 {
+                let left = tape[row + 1];
+                let right = tape[row + 2];
+                let test = tape[row + 6];
+                available = release_local(tape, left, row, next, available, arity);
+                if right != left { available = release_local(tape, right, row, next, available, arity); }
+                if test != left && test != right { available = release_local(tape, test, row, next, available, arity); }
+            }
+        } else if op == OP_EDGE {
+            var move = used;
+            while move != 0 {
+                if live_move(tape, move) {
+                    available = release_local(tape, tape[move + 1], row, next, available, arity);
+                }
+                move = tape[move + 2];
+            }
+        } else if (op >= 65 && op < OP_PACKED_MEM_FIRST) || op == OP_VEC_SHUFFLE {
+            if used == 0 && !(native_fp_effect_maybe(op) && native_fp_effect(tape, row, op, target)) {
+                row = row + 7;
+                continue;
+            }
+            if pending != end && pending_until == row { pending = end; }
+            var pat_src = 0u32;
+            if (x86_pat || arm_pat || rv_pat) && (op == OP_I32_OR || op == OP_I32_XOR || op == OP_I32_SHR_U || op == OP_I64_OR || op == OP_I64_XOR || op == OP_I64_SHR_U) {
+                if op == OP_I32_OR || op == OP_I32_XOR || op == OP_I64_OR || op == OP_I64_XOR {
+                    let rot = x86_rotate_info(tape, row);
+                    if rot != 0 { pat_src = u32_low(rot); }
+                    else if op == OP_I32_OR { pat_src = x86_bswap32_info(tape, row); }
+                } else if op == OP_I32_SHR_U {
+                    if rv_pat {
+                        pat_src = rv_ctz32_info(tape, row);
+                        if pat_src == 0 { pat_src = rv_clz32_info(tape, row); }
+                        if pat_src == 0 { pat_src = rv_popcnt32_info(tape, row); }
+                    }
+                } else {
+                    pat_src = x86_ctz64_info(tape, row);
+                    if pat_src == 0 && rv_pat { pat_src = rv_clz64_info(tape, row); }
+                    if pat_src == 0 && ((target & 35) == 33 || arm_pat || rv_pat) { pat_src = x86_popcnt64_info(tape, row); }
+                    if pat_src == 0 { pat_src = x86_swar_lane_info(tape, row); }
+                }
+            } else if (x86_pat || arm_pat || rv_base) && op == OP_F64_SUB {
+                pat_src = x86_u32_to_f64_info(tape, row);
+            }
+            if pat_src != 0 {
+                available = release_local(tape, pat_src, row, next, available, arity);
+            } else {
+                let vrot = if rv_pat && (op == OP_I32_OR || op == OP_I64_OR) { rv_var_rotate_info(tape, row) } else { 0u64 };
+                if vrot != 0u64 {
+                    let vr_src = u32_low(vrot);
+                    let vr_sh = u32_high(vrot) & U32_LOW31_MASK;
+                    available = release_local(tape, vr_src, row, next, available, arity);
+                    if vr_sh != vr_src { available = release_local(tape, vr_sh, row, next, available, arity); }
+                } else {
+                    let bn = if rv_pat || arm_pat { rv_bitnot_info(tape, row) } else { 0u64 };
+                    if bn != 0u64 {
+                        let b_keep = u32_low(bn);
+                        let b_inv = u32_high(bn);
+                        available = release_local(tape, b_keep, row, next, available, arity);
+                        if b_inv != b_keep { available = release_local(tape, b_inv, row, next, available, arity); }
+                    } else {
+                        let left = tape[row + 1];
+                        let right = tape[row + 2];
+                        available = release_local(tape, left, row, next, available, arity);
+                        if binary_instruction(op) && right != left { available = release_local(tape, right, row, next, available, arity); }
+                    }
+                }
+            }
+            if used != 0 {
+                let consumer = tape[row + 4];
+                let fused_br = !wasm && ((op >= 70 && op <= 90 && op != 80 && fused_branch_compare(tape, row)) ||
+                    (op >= OP_F32_EQ && op <= OP_F64_GE && fused_float_branch(tape, row, target)));
+                if forward_native && used == 1 && !fused_br && native_forward_producer(tape, row, op, module) &&
+                    native_forward_consumer(tape, u32_pair(consumer, row), u32_pair(end, mark_at), target, module) {
+                    tape[row + 5] = 0;
+                    row = row + 7;
+                    continue;
+                }
+                let stack_right = stackify && pending != end && (tape[pending + 3] & U32_BIT30) == 0 &&
+                    used == 1 && consumer < end && consumer == pending_until && stackable_integer_binary(tape, row) &&
+                    stackable_integer_binary(tape, consumer) && tape[consumer + 2] == row &&
+                    direct_stack_gap(tape, pending, row) && direct_stack_gap(tape, row, consumer);
+                if stackify && pending == end && used == 1 &&
+                    (consumer == end || first_operand(tape, consumer) == row) {
+                    pending = row;
+                    pending_until = consumer;
+                    if stackable_integer_binary(tape, row) { stackify_nested_right(tape, row, consumer); }
+                } else if !stack_right && (used & 2952790016u32) == 0 && !fused_br {
+                    if stackify && pending == end && used > 1 && stackable_integer_binary(tape, row) {
+                        let next_use = immediate_tee_consumer(tape, row, consumer);
+                        if next_use != 0 {
+                            tape[row + 3] = used | U32_BIT30;
+                            pending = row;
+                            pending_until = next_use;
+                        }
+                    }
+                    let ty = tape[row + 6];
+                    let home = free_head(available, ty, next);
+                    let shared = if !wasm && used == 1 { incoming_phi_home(tape, row, consumer, end) } else { 0u32 };
+                    if shared != 0 {
+                        tape[row + 5] = shared;
+                        tape[row + 3] = used | U32_BIT29;
+                    } else if home == 0 {
+                        if wasm && arity == 0 && locals.length == 0 {
+                            locals.push(127); free_next.push(0);
+                        }
+                        tape[row + 5] = arity + locals.length;
+                        locals.push(wasm_width(ty));
+                        free_next.push(0);
+                    } else {
+                        available = set_free_head(available, ty, free_next[home - arity + 3], next);
+                        tape[row + 5] = home;
+                    }
+                }
+            }
+        } else if op == OP_CALL || op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_op(op) || op == 8 || op == 18 || op == OP_BRANCH || op == OP_RETURN || op == OP_BLACK_BOX ||
+            (op < TAPE_OP_SCALAR_LIMIT && active_memory_op(tape, row, op)) ||
+            (pure_instruction(op) && used != 0) {
+            if pending != end && pending_until == row { pending = end; }
+            if op == OP_CALL || op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_op(op) || op == OP_VEC_SELECT {
+                var folded_raw = false;
+                if op == OP_CALL && (x86_raw || arm_raw || rv_raw) {
+                    let raw = x86_raw_mem_op(tape, row, module);
+                    if raw != 0 {
+                        let disp = x86_raw_disp_info(tape, row, module);
+                        if disp != 0 {
+                            available = release_local(tape, u32_low(disp), row, next, available, arity);
+                            if raw == RAW_STORE8 || raw == RAW_STORE32 || raw == RAW_STORE64 {
+                                let varg = tape[tape[tape[row + 2] + 2] + 1];
+                                if varg != u32_low(disp) { available = release_local(tape, varg, row, next, available, arity); }
+                            }
+                            folded_raw = true;
+                        } else if x86_raw || arm_raw {
+                            let idxp = x86_raw_idx_parts(tape, row, module);
+                            if idxp != 0 {
+                                let rb = u32_low(idxp);
+                                let ri = u32_high(idxp);
+                                available = release_local(tape, rb, row, next, available, arity);
+                                if ri != rb { available = release_local(tape, ri, row, next, available, arity); }
+                                if raw == RAW_STORE8 || raw == RAW_STORE32 || raw == RAW_STORE64 {
+                                    let varg = tape[tape[tape[row + 2] + 2] + 1];
+                                    if varg != rb && varg != ri { available = release_local(tape, varg, row, next, available, arity); }
+                                }
+                                folded_raw = true;
+                            }
+                        }
+                    }
+                }
+                if !folded_raw { available = free_arguments(tape, row, next, available, arity); }
+            } else if op != 8 && op != 15 && op != 18 && op != 29 {
+                let bs64 = if rv_pat && op == OP_U32_PAIR { rv_bswap64_pair_info(tape, row) } else { 0u32 };
+                if bs64 != 0 {
+                    available = release_local(tape, bs64, row, next, available, arity);
+                } else {
+                    let left = tape[row + 1];
+                    let right = tape[row + 2];
+                    if !wasm && op == OP_BRANCH && fused_branch_compare(tape, left) {
+                        let fl = tape[left + 1];
+                        let fr = tape[left + 2];
+                        available = release_local(tape, fl, row, next, available, arity);
+                        if fr != fl { available = release_local(tape, fr, row, next, available, arity); }
+                    } else {
+                        available = release_local(tape, left, row, next, available, arity);
+                        if binary_instruction(op) && right != left { available = release_local(tape, right, row, next, available, arity); }
+                    }
+                }
+            }
+            if used != 0 {
+                let consumer = tape[row + 4];
+                if forward_native && used == 1 && native_forward_producer(tape, row, op, module) &&
+                    native_forward_consumer(tape, u32_pair(consumer, row), u32_pair(end, mark_at), target, module) {
+                    tape[row + 5] = 0;
+                    row = row + 7;
+                    continue;
+                }
+                if stackify && pure_instruction(op) && op != 31 && op != 34 && pending == end && used == 1 &&
+                    (consumer == end || first_operand(tape, consumer) == row) {
+                    pending = row;
+                    pending_until = consumer;
+                } else if (used & PLAN_HOME_RESERVED_MASK) == 0 && !(op == OP_CALL && tape[row + 5] >= U32_SIGN_BIT) {
+                    let ty = tape[row + 6];
+                    let home = free_head(available, ty, next);
+                    let shared = if !wasm && used == 1 { incoming_phi_home(tape, row, consumer, end) } else { 0u32 };
+                    if shared != 0 {
+                        tape[row + 5] = shared;
+                        tape[row + 3] = used | U32_BIT29;
+                    } else if home == 0 {
+                        if wasm && arity == 0 && locals.length == 0 {
+                            locals.push(127); free_next.push(0);
+                        }
+                        tape[row + 5] = arity + locals.length;
+                        locals.push(wasm_width(ty));
+                        free_next.push(0);
+                    } else {
+                        available = set_free_head(available, ty, free_next[home - arity + 3], next);
+                        tape[row + 5] = home;
+                    }
+                }
+            }
+        }
+        row = row + 7;
+    }
+    if !wasm && frame {
+        mark_home = arity + locals.length;
+        locals.push(127); free_next.push(0);
+    }
+    if verify_ir_enabled(module) && warn_fn_row != 0 &&
+        !verify_ir_pass(tape, module, warn_fn_row, result_node, VERIFY_PASS_POST_LIVENESS) {
+        if tp {
+            let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_FORWARD_ASSIGN);
+            let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_PLAN_SCALAR);
+        }
+        return 0;
+    }
+    if tp {
+        let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_FORWARD_ASSIGN);
+        let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_PLAN_SCALAR);
+    }
+    mark_home
+}
+
+fn plan_scalar(tape: Words, result_arity: U64, frame_target: U64, locals: Words, imms: Words, module: Words) -> U32 {
+    let empty_dbg: Array<U32> = [];
+    plan_scalar_with_debug(tape, result_arity, frame_target, PlanBufs::{ locals: locals; imms: imms; dbg: &empty_dbg; prof: 0u64; }, module)
+}
+

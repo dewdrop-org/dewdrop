@@ -2,7 +2,7 @@ import Dewdrop.Lexer
 
 /-!
 The byte-level layout fallback in `runtime/driver/scanner.dew` and the
-block comment scan in `self_host/lexer.dew`. Positions are relative to one
+block comment scan in `self_host/10_frontend/lexer.dew`. Positions are relative to one
 coherent source. Source-window refills and the assembly entry wrappers are
 separate from these loops.
 -/

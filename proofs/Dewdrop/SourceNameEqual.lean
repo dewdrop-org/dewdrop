@@ -5,7 +5,7 @@ import Dewdrop.SourceNameHash
 
 This follows driver_equal in runtime/driver/features.dew,
 source_spans_equal and dh_source_name_equal in runtime/driver/scanner.dew,
-and same_name in self_host/module.dew. Both operands are readable immutable
+and same_name in self_host/40_driver/module.dew. Both operands are readable immutable
 source spans. Their source offsets and buffer addresses come from the
 SourceWindow contracts. In particular, choosing the right span preserves
 the left buffer, even when the right selection refills another buffer.

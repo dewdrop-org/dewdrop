@@ -71,9 +71,9 @@ flowchart LR
 ### Four key engineering ideas
 
 1. **Zero-allocation lexing over sliding source windows:**
-   The driver (`runtime/driver/scanner.dew`) stitches all input files into one virtual 32-bit offset space separated by virtual `\n` bytes and caches just **two source windows** (32 KiB for the first file or files > 64 KiB; 4 KiB for smaller files). Tokens in `self_host/lexer.dew` are packed `(start, end)` `U64` byte-offset pairs—lexing allocates nothing.
+   The driver (`runtime/driver/scanner.dew`) stitches all input files into one virtual 32-bit offset space separated by virtual `\n` bytes and caches just **two source windows** (32 KiB for the first file or files > 64 KiB; 4 KiB for smaller files). Tokens in `self_host/10_frontend/lexer.dew` are packed `(start, end)` `U64` byte-offset pairs—lexing allocates nothing.
 2. **Direct-to-SSA 7-word tape:**
-   Parsing emits SSA instructions directly into a flat 7-word-per-row working tape (`self_host/scalar_tape.dew`). There is never a tree of heap-allocated AST nodes.
+   Parsing emits SSA instructions directly into a flat 7-word-per-row working tape (`self_host/10_frontend/scalar_tape.dew`). There is never a tree of heap-allocated AST nodes.
 3. **Compressed retained tapes (`ds_compiler_save_tape` / `ds_compiler_load_tape`):**
    After analyzing each function (and specializing generics on demand), the compiler packs its 7-word rows using a 2-bit-per-field width tag (dropping zero fields and parser-only metadata) into a compact byte buffer. Once reachability and interprocedural return/argument facts (`return_facts.dew`) converge, each reachable function is decoded on the fly into the target backend—and the native backend even **reuses the packed tape memory** for emitted machine code (`reuse_native_span` in `elf.dew`)!
 4. **Linear scaling & tiny footprint:**

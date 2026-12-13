@@ -1,6 +1,6 @@
 import Dewdrop.TapeSpecial
 
-/-! Relocation by `compact_cached_tape` in `self_host/module.dew`. A
+/-! Relocation by `compact_cached_tape` in `self_host/40_driver/module.dew`. A
 certificate partitions the original body into individual rows and long
 runs of unreferenced, zero-payload tombstones. Word zero of the tape is
 the start of its separate seven-word header. -/

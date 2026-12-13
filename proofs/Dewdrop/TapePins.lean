@@ -1,7 +1,7 @@
 import Dewdrop.TapeCompaction
 
 /-!
-The pin pass of `compact_cached_tape` in `self_host/module.dew`. Its array
+The pin pass of `compact_cached_tape` in `self_host/40_driver/module.dew`. Its array
 has a zeroed header slot and one zeroed slot for each initialized body row.
 An eligible address sets its existing slot to one. The pass does not
 mutate the source rows. Relocation overwrites the position array later.

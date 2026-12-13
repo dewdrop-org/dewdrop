@@ -3,7 +3,7 @@ import Dewdrop.IntegerKeys
 namespace Dewdrop
 
 /-- The constant-divisor test for unsigned division and remainder strength reduction
-    in `lower_operation` in `self_host/scalar_tape.dew`. -/
+    in `lower_operation` in `self_host/10_frontend/scalar_tape.dew`. -/
 def unsignedPowerDivisor (divisor : UInt64) : Prop :=
   1 < divisor ∧ divisor &&& (divisor - 1) = 0
 

@@ -78,8 +78,8 @@ def instrument_source(source, word_writer=None):
 
 
 def instrument(directory, compiler, arch, clang):
-    path = directory / "module.dew"
-    source = (ROOT / "self_host" / path.name).read_text()
+    path = directory / "module_eval.dew"
+    source = (ROOT / "self_host" / "10_frontend" / path.name).read_text()
     path.write_text(instrument_source(source))
     return build_word_trace_compiler(directory, compiler, arch, clang, path, SYMBOL)
 
