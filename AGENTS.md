@@ -60,7 +60,7 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 | `stdlib/` | 58 standard library `.dew` modules (`stdlib/README.md` and `docs/guide/05-stdlib-handbook.md`), with type-namespaced methods across 39 modules. |
 | `tooling/` | Self-hosted Dew developer tooling: `dew`, `dewlink`, `dewtest`, `dewbench`, `dewfmt`, `dewbug`, the Linux package installer `dewpkg` (`tooling/dewpkg/`, host OpenSSL), and the Wasm-backed language service core (`tooling/analysis/`). |
 | `dewbug/` | 100% self-hosted Dew-native debugger (DWARF/PDB/Mach-O/PE decoders, `in_tape_reter`, stdio DAP server, OS hosts). |
-| `debugger/` | Frozen Python DAP debugger reference oracle (LLDB/Wasmtime). |
+| `debugger/` | **Deprecated & frozen** legacy Python DAP debugger (LLDB/Wasmtime), kept solely as a differential reference oracle until cutover completes ([cutover checklist](docs/dewbug.md#8-legacy-python-debugger-cutover-checklist)). Do not add new features. |
 | `editors/vscode/` | VS Code extension (TextMate grammar, snippets, Wasm-backed LSP server, formatting, `dewbug`/LLDB debugging). |
 | `scripts/` | Build, link (`link_native.py`, `link_wasm.py`, `link_wasm_js.py`), install (`install.sh`, `install.ps1`), Python env wrapper (`dew-python`), and verification scripts. |
 | `fixtures/` | Language, stdlib, runtime, encoder, debug, tooling, and regression test fixtures. |
@@ -83,6 +83,7 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 
 ### Debugging, Profiling & Timeouts
 - **Dogfood `dewbug`:** Use Dewdrop's self-hosted debugger (`just dewbug`, `./build/dewbug`) for debugging Dew programs rather than reaching for `gdb` or `lldb`.
+- **`debugger/` is frozen & deprecated:** Do not add features or new dependencies to the legacy Python debugger under `debugger/`. All new debugger work targets `dewbug/`; follow the verified gap audit and deprecation path in [`docs/dewbug.md`](docs/dewbug.md#8-legacy-python-debugger-cutover-checklist).
 - **Always bound debugger/emulator commands with `timeout`:** Wrap `dewbug`, `gdb`, QEMU, and interactive probes with a hard timeout (e.g., `timeout 30s ...`) so a hung target or loop can never stall a session.
 - **Use `--time-passes` for compiler latency:** Run `build/dewdrop-dew --time-passes ...` to profile compiler phases without `perf` or ad-hoc `gdb` loops.
 
