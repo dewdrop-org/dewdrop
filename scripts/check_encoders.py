@@ -54,6 +54,46 @@ RV64_PRIV_FORM_KINDS = {
     "rv_i:ebreak": 11,
 }
 
+RV64_BITMANIP_RUNNER_SOURCES = (
+    *RV64_PRIV_RUNNER_SOURCES[:-1],
+    "scripts/dew/check_rv64_bitmanip_encoder.dew",
+)
+
+RV64_BITMANIP_FORM_KINDS = {
+    "rv_zba:sh1add": 0,
+    "rv_zba:sh2add": 1,
+    "rv_zba:sh3add": 2,
+    "rv64_zba:add.uw": 3,
+    "rv64_zba:sh1add.uw": 4,
+    "rv64_zba:sh2add.uw": 5,
+    "rv64_zba:sh3add.uw": 6,
+    "rv64_zba:slli.uw": 7,
+    "rv_zbb:andn": 9,
+    "rv_zbb:orn": 10,
+    "rv_zbb:xnor": 11,
+    "rv_zbb:clz": 12,
+    "rv64_zbb:clzw": 13,
+    "rv_zbb:ctz": 14,
+    "rv64_zbb:ctzw": 15,
+    "rv_zbb:cpop": 16,
+    "rv64_zbb:cpopw": 17,
+    "rv_zbb:min": 18,
+    "rv_zbb:minu": 19,
+    "rv_zbb:max": 20,
+    "rv_zbb:maxu": 21,
+    "rv_zbb:sext.b": 22,
+    "rv_zbb:sext.h": 23,
+    "rv64_zbb:zext.h": 24,
+    "rv_zbb:rol": 25,
+    "rv64_zbb:rolw": 26,
+    "rv_zbb:ror": 27,
+    "rv64_zbb:rorw": 28,
+    "rv64_zbb:rori": 29,
+    "rv64_zbb:roriw": 30,
+    "rv64_zbb:rev8": 31,
+    "rv_zbb:orc.b": 32,
+}
+
 
 @dataclass(frozen=True)
 class DecField:
@@ -234,6 +274,86 @@ def verify_rv64_priv_corpus(runner, directory):
     return [summary, *out.splitlines()]
 
 
+def verify_rv64_bitmanip_matrix(args, directory):
+    got = (directory / "rv64_bitmanip_matrix.bin").read_bytes()
+    obj = directory / "rv64-bitmanip-matrix.o"
+    expected_bin = directory / "rv64-bitmanip-matrix-llvm.bin"
+    run(
+        args.llvm_mc,
+        "-triple=riscv64",
+        "-mattr=+zba,+zbb",
+        "-filetype=obj",
+        str(directory / "rv64_bitmanip_matrix.s"),
+        "-o",
+        str(obj),
+    )
+    run(args.llvm_objcopy, "--only-section=.text", "-O", "binary", str(obj), str(expected_bin))
+    expected = expected_bin.read_bytes()
+    if got != expected:
+        n = min(len(got), len(expected)) // 4
+        asm_lines = [
+            line for line in (directory / "rv64_bitmanip_matrix.s").read_text().splitlines()
+            if line.strip() and not line.strip().startswith(".")
+        ]
+        for idx in range(n):
+            g = got[idx * 4 : idx * 4 + 4]
+            e = expected[idx * 4 : idx * 4 + 4]
+            if g != e:
+                ins = asm_lines[idx] if idx < len(asm_lines) else f"#{idx}"
+                raise AssertionError(
+                    f"RV64 Zba/Zbb matrix mismatch at #{idx + 1} (`{ins}`): "
+                    f"self_host/riscv64.dew={g.hex().upper()} vs llvm-mc={e.hex().upper()}"
+                )
+        raise AssertionError(
+            f"RV64 Zba/Zbb matrix byte length mismatch: {len(got)} vs {len(expected)}"
+        )
+    return len(got) // 4, len(got)
+
+
+def verify_rv64_bitmanip_corpus(runner, directory):
+    all_forms = load_dec_forms(TABLES / "riscv.dec")
+    bm_forms = [form for form in all_forms if form.name in RV64_BITMANIP_FORM_KINDS]
+    found_names = {form.name for form in bm_forms}
+    missing = sorted(set(RV64_BITMANIP_FORM_KINDS) - found_names)
+    if missing:
+        raise AssertionError(f"encoders/tables/riscv.dec missing RV64 Zba/Zbb forms: {missing}")
+
+    corpus = native_corpus.load_corpus(TABLES / "native-llvm-known-answers.json.gz")
+    bm_mnemonics = {form.name.split(":", 1)[-1].split("#", 1)[0] for form in bm_forms}
+    filtered = {
+        "arm_mnemonics": corpus.get("arm_mnemonics", {}),
+        "vectors": {
+            "riscv": [v for v in corpus["vectors"]["riscv"] if v[0] in bm_mnemonics]
+        },
+    }
+    cases_path = directory / "rv64_bitmanip_corpus_cases.tsv"
+
+    def encode_case(index, case_args, expected):
+        form = bm_forms[index]
+        kind = RV64_BITMANIP_FORM_KINDS[form.name]
+        by_name = {field.name: value for field, value in zip(form.fields, case_args)}
+        a0 = by_name["rd"]
+        a1 = by_name["rs1"]
+        a2 = by_name.get("rs2", by_name.get("shamtd", by_name.get("shamtw", 0)))
+        word = int.from_bytes(expected, "little")
+        return f"{kind}\t{a0}\t{a1}\t{a2}\t{word}\n"
+
+    with cases_path.open("w", encoding="utf-8") as stream:
+        summary, identified, matched = native_corpus.match_known_answers(
+            "riscv",
+            filtered,
+            bm_forms,
+            stream,
+            encode_case,
+            found_names,
+            directory,
+        )
+    if identified != len(RV64_BITMANIP_FORM_KINDS) or matched == 0:
+        raise AssertionError(f"unexpected RV64 Zba/Zbb corpus coverage: {summary}")
+    out = run(str(runner), "--verify-cases", str(cases_path)).decode().strip()
+    return [summary, *out.splitlines()]
+
+
 def compile_assembly(args, directory, name, assembly):
     obj = directory / (name + ".o")
     binary = directory / (name + ".bin")
@@ -366,6 +486,20 @@ def main():
             f"({rv_matrix_bytes} bytes, all 12 encoders in self_host/riscv64.dew)"
         )
         report.extend(verify_rv64_priv_corpus(rv_runner, directory))
+
+        rv_bm_runner = build_dew_runner(
+            args.compiler, directory, "check_rv64_bitmanip_encoder", RV64_BITMANIP_RUNNER_SOURCES
+        )
+        rv_bm_unit_out = run(str(rv_bm_runner), "--unit").decode().strip()
+        report.extend(rv_bm_unit_out.splitlines())
+
+        run(str(rv_bm_runner), "--emit-matrix", str(directory))
+        rv_bm_matrix_count, rv_bm_matrix_bytes = verify_rv64_bitmanip_matrix(args, directory)
+        report.append(
+            f"RV64 Zba/Zbb LLVM MC matrix: {rv_bm_matrix_count} byte-identical instructions "
+            f"({rv_bm_matrix_bytes} bytes, all 33 Zba/Zbb forms in self_host/riscv64.dew)"
+        )
+        report.extend(verify_rv64_bitmanip_corpus(rv_bm_runner, directory))
 
     elapsed = time.monotonic() - t0
     version_lines = [line.strip() for line in run(args.llvm_mc, "--version").decode().splitlines() if line.strip()]
