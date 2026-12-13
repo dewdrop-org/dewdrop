@@ -68,8 +68,8 @@ The entire standard library follows a consistent, zero-surprise style:
 2. **Atomic rollback on error:** Fallible appending functions (`base64_decode`, `hex_decode`, `read_file`, `builder_finish`, `json_parse`, `json_print`, `url_parse`, `http_request`, `time_iso_utc`) leave your output array **completely intact** when they fail.
 3. **Mutating helpers return the new length:** Functions like `array_extend`, `bytes_append_string`, `append_u32_decimal`, `sort_u32`, `deque_push_back`, and `heap_push` return the resulting `U32` length.
 4. **Fallback-based containers:** `hash`, `deque`, and `heap` lookups/pops take a caller-chosen `fallback: U64` so they stay lightweight and non-allocating; use `*_contains` or `*_len` when you need to distinguish an empty/missing entry from a stored fallback value.
-5. **Type-namespaced methods (48 modules) & transparent aliases vs. thin newtypes:**
-   - **Nominal `struct`, `pub opaque`, and thin single-value newtype `enum` types** (such as `Duration`, `Instant`, `OpenFlags`, `ProcFlags`, `ByteSpan`, `Crc32`, `Fnv1a64`, `Adler32`, `Dir`, `File`, `TcpStream`, `TcpListener`, `UdpSocket`, `TlsStream`, `Uuid`, `SemVer`, `DateTimeUtc`, `SlotKey`, `MiniBloom`, `Ordering`, `IpAddr`, `SocketAddr`, `PhysAddr`, `Ptr<t>`, `Atomic*`, `SpinLock`, `Option<t>`, `Result<t, e>`) support both qualified `Type::method(...)` calls and `value.method(...)` dot-call syntax with automatic `T` ↔ `Ref<T>` value/ref aliasing (thin newtypes compile with zero runtime overhead).
+5. **Type-namespaced methods (49 of 50 auto-resolved modules) & transparent aliases vs. thin newtypes:**
+   - **Nominal `struct`, `pub opaque`, and thin single-value newtype `enum` types** (such as `Duration`, `Instant`, `OpenFlags`, `ProcFlags`, `ByteSpan`, `Crc32`, `Fnv1a64`, `Adler32`, `BinBuf`, `BinReader`, `PathBuf`, `LineScanner`, `CsvReader`, `CsvWriter`, `Utf8Iter`, `HeaderIter`, `ParsedUrl`, `Command`, `JsonError`, `JsonDoc`, `JsonVal`, `Dir`, `File`, `TcpStream`, `TcpListener`, `UdpSocket`, `TlsStream`, `Uuid`, `SemVer`, `DateTimeUtc`, `SlotKey`, `MiniBloom`, `Ordering`, `IpAddr`, `SocketAddr`, `PhysAddr`, `Ptr<t>`, `Atomic*`, `SpinLock`, `Option<t>`, `Result<t, e>`) support both qualified `Type::method(...)` calls and `value.method(...)` dot-call syntax with automatic `T` ↔ `Ref<T>` value/ref aliasing (thin newtypes over `&Array<T>` or scalars compile with zero runtime overhead and zero `OP_OBJECT_COPY`).
    - **Intentionally transparent `type` aliases** — integer lane aliases (`Swar32 = U32`, `Swar64 = U64`) and flat backing-array handles (`HashMap = Array<U64>`, `Flags = Array<U8>`, `Deque = Array<U64>`, `BitSet = Array<U64>`, `Reader = Array<U64>`, `Writer = Array<U64>`, `JsonState = Array<U64>`, `Sha256State = Array<U64>`, `SplitMix64 = Array<U64>`, `YamlDoc = Array<U32>`, `TomlDoc = Array<U32>`, etc., plus their `Ref<Array<...>>` view aliases) — erase to their underlying type so existing callers keep direct operator and checked-array compatibility. Call their namespaced functions with explicit qualification (`Flags::new(...)`, `Flags::parse(&cli)`, `HashMap::put(&m, k, v)`, `YamlDoc::parse(&src, &doc)`, `Swar64::has_zero_u8(w)`), because dot-call syntax dispatches on the erased underlying type (`Array` or `U64`). In your own code, define a thin single-value newtype enum (`enum MyHandle { MyHandle(U64) }`) whenever you want nominal dot-method dispatch with zero runtime cost.
    - **Built-in/prelude namespaces** (`Array::`, `String::`, `U8::`, `U32::`, `I32::`, `U64::`, `I64::`, `F32::`, `F64::`, `Option::`, `Result::`): `dew` auto-resolves on qualified `Type::method` calls and stdlib-declared types; bare dot-calls on built-ins (`xs.reverse()`, `s.starts_with(...)`, `x.sqrt()`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
 
@@ -191,7 +191,7 @@ test "building validated UTF-8 text" {
 
 ### `stdlib/binbuf.dew` *(requires `bytes.dew`)*
 
-Portable typed binary buffer builder and reader backed by `Array<U8>` (`pub enum Endian { Little; Big }`):
+Portable typed binary buffer builder and reader backed by `Array<U8>` (`pub enum Endian { Little; Big }`), plus zero-overhead thin newtypes **`BinBuf`** (`BinBuf::new(&raw)` with dot-call `.write_u8`/`.write_u16_{le,be}`/`.write_u32_{le,be}`/`.write_u64_{le,be}`/`.write_f32_le`/`.write_f64_le`/`.write_uleb64`/`.write_sleb64`/`.write_bytes`/`.write_str`/`.patch_u32_le`/`.align`/`.len`/`.is_empty`/`.clear`/`.as_bytes`) and **`BinReader`** (`BinReader::new(&st, len)` with `.pos`/`.remaining`/`.is_eof`/`.skip`/`.peek_u8`/`.read_*`/`.read_uleb64`/`.read_sleb64`/`.read_bytes`/`.match_magic`):
 
 - **Construction & layout:** `binbuf_new`, `binbuf_with_cap`, `binbuf_len`, `binbuf_reserve`, `binbuf_clear`, `binbuf_truncate`, `binbuf_write_zeros`, `binbuf_write_fill`, `binbuf_align`.
 - **Typed writes & LEB128:** `binbuf_write_{u8,i8,bool}`, endian-specific `binbuf_write_{u16,i16,u32,i32,f32,u64,i64,f64,usize,isize}_{le,be}` (and `Endian`-parameterized overloads), `binbuf_write_{uleb32,uleb64,sleb64}`, fixed byte arrays (`binbuf_write_fixed16/32/64`), and bulk typed arrays (`binbuf_write_*_array_{le,be}`).
@@ -199,7 +199,7 @@ Portable typed binary buffer builder and reader backed by `Array<U8>` (`pub enum
 
 ### `stdlib/utf8.dew` & `stdlib/strlist.dew`
 
-- **`stdlib/utf8.dew`** *(standalone)*: SWAR/SIMD-accelerated UTF-8 validation (`ds_utf8_valid`, `utf8_is_valid`), `Utf8Decode`, `utf8_decode_next`, `utf8_encode_char`, `utf8_char_count`, `utf8_is_char_boundary`, `utf8_to_utf16le`, and `utf16le_to_utf8` (matching Dew's `w"..."` literals).
+- **`stdlib/utf8.dew`** *(standalone)*: SWAR/SIMD-accelerated UTF-8 validation (`ds_utf8_valid`, `utf8_is_valid`), zero-copy `Utf8Iter` cursor (`Utf8Iter::new(&st, len)`, `.next(&buf) -> Option<Utf8Decode>`, `.pos()`), `Utf8::*` static namespace, `Utf8Decode`, `utf8_decode_next`, `utf8_encode_char`, `utf8_char_count`, `utf8_is_char_boundary`, `utf8_to_utf16le`, and `utf16le_to_utf8` (matching Dew's `w"..."` literals).
 - **`stdlib/strlist.dew`** *(requires `bytes.dew`)*: Single-slot NUL-separated `StringList` (`strlist_new`, `strlist_clear`, `strlist_push_str`, `strlist_push_bytes`, `strlist_push_slice`, `strlist_count`, `strlist_get`, `strlist_contains`, `strlist_contains_str`, `strlist_sort`).
 
 ---
@@ -285,12 +285,13 @@ All extended collections occupy a **single** checked `Array<U64>` (or `Array<I64
 - **Text/ID Formats (`glob.dew`, `semver.dew`, `csv.dew`, `uuid.dew` — all standalone):**
   - `glob.dew`: iterative O(P×T) path-aware (`*`, `**`, `?`, `[a-z]`, `[!a-z]`, `\`) and raw wildcard matching (`glob_match*`, `glob_match_raw*`).
   - `semver.dew`: SemVer 2.0.0 parsing, precedence comparison, formatting, and range matching (`SemVer::parse*`, `SemVer::compare*`, `SemVer::matches_req*`, and `^`, `~`, `=`, `>`, `>=`, `<`, `<=`, `*`, `,`, `||`).
-  - `csv.dew`: RFC 4180 zero-DOM tape row parser, field unescaper, and auto-quoting writer (`csv_parse_row`, `csv_decode_field`, `csv_write_field`, `csv_write_field_str`).
+  - `csv.dew`: RFC 4180 zero-DOM tape row parser, field unescaper, and auto-quoting writer (`csv_parse_row`, `csv_decode_field`, `csv_write_field`, `csv_write_field_str`), plus zero-copy `CsvReader` cursor (`CsvReader::default(&st)`/`new(&st, delim)`, `.next_row(&src, &fields) -> Option<U32>`, `.decode_field(&src, &fields, col, &out)`, `.has_error()`) and `CsvWriter` builder (`CsvWriter::default(&out, &st)`/`new`, `.field(s)`, `.field_bytes(&b)`, `.end_row()`).
   - `uuid.dew`: RFC 9562 16-byte `Uuid` parser, formatter, and v4/v7 constructors (`Uuid::parse*`, `Uuid::format*`, `Uuid::v4_from_bytes`, `Uuid::v7_from_parts`).
 
 ### URL Parser, Percent-Encoding & Queries (`stdlib/url.dew`, requires `bytes.dew`)
 
-- `url_parse`, `url_parse_bytes` (with named `URL_*` offset constants and `URL_ABSENT`), `url_encode`, `url_encode_str`, `url_decode`, `url_decode_slice`, `url_query_get`, and `url_query_append`.
+- **`ParsedUrl` & `Url::*`:** `ParsedUrl::parse(raw)` / `ParsedUrl::parse_bytes(&raw) -> Option<ParsedUrl>` wraps parsed `ByteSpan` offsets with `.scheme(&raw, &out)`, `.host(&raw, &out)`, `.port() -> Option<U32>`, `.path(&raw, &out)`, `.query(&raw, &out)`, `.fragment(&raw, &out)`, `.query_get(&raw, key, &out)`, `.has_query()`, and `.has_fragment()`, alongside `Url::encode`/`decode`/`query_get`/`query_append`.
+- Classic free functions: `url_parse`, `url_parse_bytes` (with named `URL_*` offset constants and `URL_ABSENT`), `url_encode`, `url_encode_str`, `url_decode`, `url_decode_slice`, `url_query_get`, and `url_query_append`.
 
 Parses absolute ASCII URLs with an authority (including bracketed IPv6 hosts and optional ports) and appends **13 `U32` words** to `output`:
 
@@ -310,14 +311,15 @@ Instead of building a heap-allocated DOM, `json.dew` parses UTF-8 JSON into a fl
 
 | Function | Signature | Return value |
 | --- | --- | --- |
-| `json_parse` | `(input: Ref<Array<U8>>, tokens: Ref<Array<U32>>) -> U32` | `0` = OK; `offset + 1` = syntax error; `4294967295u32` = input exceeds temp buffer limit |
+| `json_parse` / `json_parse_checked` | `(&src, &tokens) -> U32 \| Result<U32, JsonError>` | `json_parse` returns `0` = OK, `offset + 1` = syntax error, `U32::MAX` = overflow; `json_parse_checked` & `JsonDoc::parse` return structured `JsonError { code; offset }` |
+| `JsonDoc` / `JsonVal` | `doc.root().get("k") -> Option<JsonVal>` | Zero-copy handle navigation over `(src, tokens)` with `.get`/`.get_bytes`/`.len`/`.at`/`.as_bool`/`.as_u64`/`.as_i64`/`.as_f64`/`.decode_string`/`.is_*` |
 | `json_print` / `json_pretty` | `(input: Ref<Array<U8>>, output: Ref<Array<U8>>[, indent: U32]) -> U32` | Validates & appends compact or pretty-printed JSON; same return codes |
 | `json_string_value` / `json_decode_string` | `(...) -> Bool` | Unescapes a string token range (or token index) into UTF-8 bytes |
 | `json_quote` | `(input: Ref<Array<U8>>, output: Ref<Array<U8>>) -> Bool` | Appends a quoted JSON string literal from UTF-8 bytes |
 | `json_token_count` / `kind` / `start` / `end` / `json_skip` | `(tokens: Ref<Array<U32>>, idx: U32) -> U32` | Tape metadata access and subtree skipping (`JSON_NOT_FOUND` on bounds miss) |
 | `json_object_get[_bytes][_pos]` / `json_array_len` / `json_array_get[_pos]` | `(...) -> Option<U32> \| U32` | Direct object key lookup and array element indexing on the token tape |
 | `json_token_is_null` / `as_bool` / `as_u64` / `as_i64` / `as_f64` | `(...) -> Bool \| Option<T>` | Typed scalar extraction from token indices |
-| `json_writer_new`, `json_write_*` | `(st: Ref<Array<U64>>, out: Ref<Array<U8>>, ...)` | Zero-DOM streaming JSON writer (automatic comma/colon state up to 64 nesting levels) |
+| `json_writer_new`, `json_write_*` | `(st: Ref<Array<U64>>, out: Ref<Array<U8>>, ...)` | Zero-DOM streaming JSON writer (`JsonState::*`), including shortest round-trip `json_write_f64` / `json_write_f64_field` (emitting `null` for `NaN`/`±Inf`) |
 
 Named token `kind` constants: `JSON_OBJ_BEGIN` (`1`), `JSON_OBJ_END` (`2`), `JSON_ARR_BEGIN` (`3`), `JSON_ARR_END` (`4`), `JSON_STRING` (`5`, range includes quotes), `JSON_NUMBER` (`6`), `JSON_TRUE` (`7`), `JSON_FALSE` (`8`), `JSON_NULL` (`9`), and `JSON_NOT_FOUND` (`4294967295u32`).
 
@@ -358,9 +360,10 @@ Both modules parse UTF-8 source buffers (`src: Ref<Array<U8>>`) into a compact f
 
 Works on native Linux, macOS, and Windows paths, as well as paths relative to WASI Preview 1's first preopened directory (`--dir=.`):
 
-- `read_file(path: String, output: Ref<Array<U8>>, limit: U32) -> Bool` — appends up to `limit` bytes; returns `false` (rolling back `output`) on error or if file exceeds `limit`.
-- `write_file(path: String, input: Ref<Array<U8>>) -> Bool` — creates or truncates and writes the entire array.
-- `file_line(input: Ref<Array<U8>>, first: U32) -> U64` — scans the next line starting at `first`, handling both LF and CRLF. Returns `18446744073709551615u64` (`U64::MAX`) at EOF; otherwise `u32_low(res)` is the exclusive line end (excluding `\r\n`/`\n`) and `u32_high(res)` is the next cursor.
+- `read_file(path: String, output: Ref<Array<U8>>, limit: U32) -> Bool` (and `Files::read`/`read_path`) — appends up to `limit` bytes; returns `false` (rolling back `output`) on error or if file exceeds `limit`.
+- `write_file(path: String, input: Ref<Array<U8>>) -> Bool` (and `Files::write`/`write_path`) — creates or truncates and writes the entire array.
+- `LineScanner` (`LineScanner::new(&st, len)`, `.next(&content) -> Option<ByteSpan>`, `.pos()`, `.is_eof()`) — zero-copy LF/CRLF line cursor returning `ByteSpan` slices without sentinel bit unpacking.
+- `file_line(input: Ref<Array<U8>>, first: U32) -> U64` (and `Files::line`) — classic packed-word scanner returning `18446744073709551615u64` (`U64::MAX`) at EOF.
 
 ```dew
 // Iterate every line in a byte buffer without copying lines
@@ -420,7 +423,7 @@ pub fn http_request(
 ) -> U32
 ```
 
-Returns the final HTTP status code (or `0` on transport/URL/framing/size failure, leaving `headers` and `output` untouched). Handles `Content-Length`, chunked transfer encoding, close-delimited bodies, and bodyless `HEAD`/`204`/`304` responses. Also provides `http_request_bytes`, `http_request_follow` (redirect following), `http_header_get`/`http_header_iter`, `http_parse_request_head`/`http_parse_response_head`, `http_write_response_head`, `http_status_reason`, `http_chunked_encode`/`decode`, and `http_resolve_location`.
+Returns the final HTTP status code (or `0` on transport/URL/framing/size failure, leaving `headers` and `output` untouched). Handles `Content-Length`, chunked transfer encoding, close-delimited bodies, and bodyless `HEAD`/`204`/`304` responses. Also provides the `Http::*` static namespace, zero-copy `HeaderIter` cursor (`HeaderIter::new(&st)`, `.next(&hdrs, &name, &val) -> Bool`), `http_request_bytes`, `http_request_follow` (redirect following), `http_header_get`/`http_header_iter`, `http_parse_request_head`/`http_parse_response_head`, `http_write_response_head`, `http_status_reason`, `http_chunked_encode`/`decode`, and `http_resolve_location`.
 
 **Linking for WASI 0.2 sockets:**
 
@@ -454,8 +457,8 @@ Concrete Zig-style buffered `Reader` and `Writer` backed by a single packed `Arr
 - **Declarative flag parser (`stdlib/flags.dew`, requires `bytes.dew`, `args.dew`):** Single-slot `Flags` (`type Flags = Array<U8>`) parser with O(1) scratch-slot parsing across arbitrary argument counts. Register options with `Flags::new(program, desc)`, `Flags::bool_flag`, `Flags::str_flag`, `Flags::u32_flag`, `Flags::i64_flag`, and `Flags::alias` (or free functions `flags_new`, `flag_bool`, `flag_str`, `flag_u32`, `flag_i64`, `flag_alias`); parse via `Flags::parse` / `parse_range` / `parse_packed`; inspect via `Flags::has`, `count`, `get`, `get_at`, `get_u32`, `get_i64`, `pos_count`, `pos_get`, `error`, and `format_usage`. Supports short flags (`-h`, `-vh`, `-o val`, `-o=val`, `-oval`), long flags (`--flag`, `--opt val`, `--opt=val`), `--` end-of-options, and `-` as a positional argument. Dogfooded by `dewdis` (`tooling/dis/main.dew`).
 - **Platform introspection (`stdlib/platform.dew`, standalone):** Compile-time target/OS queries via `Platform::*` or free functions: `platform_arch`, `platform_os`, `platform_is_linux`, `platform_is_macos`, `platform_is_windows`, `platform_is_wasi`, `platform_is_unix`, `platform_is_wasm`, `platform_path_sep`, `platform_path_list_sep`, `platform_exe_suffix`, and `platform_line_ending`.
 - **Environment, executable path & working directory (`stdlib/env.dew`, requires `bytes.dew`):** `Env::get`/`has`/`cwd`/`exe`/`home_dir`/`temp_dir` and free functions `env_get(name, &out)`, `env_get_bytes(&name, &out)`, `env_has(name)`, `env_cwd(&out)`, `env_exe(&out)` (current executable path on Linux/macOS/Windows; returns `false` on WASI), `env_home_dir(&out)`, and `env_temp_dir(&out)`.
-- **Portable path helpers (`stdlib/path.dew`, standalone):** Pure byte-level helpers working on native (POSIX `/` on Unix/Wasm; `\` + drive-prefix aware on Windows): `path_is_abs`, `path_is_relative`, `path_join`, `path_join_str`, `path_dirname`, `path_basename`, `path_extension`, `path_stem`, `path_normalize`, `path_has_suffix`, and `path_with_suffix`.
-- **Child processes & PATH lookup (`stdlib/process.dew`, requires `bytes.dew`, `types.dew`, `io.dew`, `env.dew`, `path.dew`, `fs.dew`):** Native process spawning, capture, and execution (`ProcessResult` with `.is_ok()` / `.exit_or(fallback)`, composable `ProcFlags` thin newtype, `process_pid`, `process_exit`, `process_chmod`, `process_is_executable`, `process_same_file`, `argv_push_str`, `argv_push_bytes`, `process_find_in_path`, `process_find_str_in_path`, `process_exec`, `process_run`, `process_run_io`, `process_run_flags`, `process_run_to_file`, `process_capture`, `process_mkdir_p`).
+- **Portable path helpers (`stdlib/path.dew`, standalone):** Pure byte-level helpers working on native (POSIX `/` on Unix/Wasm; `\` + drive-prefix aware on Windows): zero-copy `PathBuf` builder (`PathBuf::new`/`from_str`/`from_bytes`, `.push`/`.push_bytes`/`.normalize`/`.with_extension`/`.basename`/`.dirname`/`.extension`/`.stem`/`.is_abs`/`.len`/`.as_bytes`), `Path::*` static wrappers, and `path_is_abs`, `path_is_relative`, `path_join`, `path_join_str`, `path_dirname`, `path_basename`, `path_extension`, `path_stem`, `path_normalize`, `path_has_suffix`, and `path_with_suffix`.
+- **Child processes & PATH lookup (`stdlib/process.dew`, requires `bytes.dew`, `types.dew`, `io.dew`, `env.dew`, `path.dew`, `fs.dew`):** Native process spawning, capture, and execution via the zero-copy `Command` builder (`Command::new(&argv, &cwd, prog).arg(...).cwd(...).flags(...).quiet().run()`, plus `.capture(&stdout, &stderr)` which captures stdout/stderr via pipes while `.flags`/`.quiet` apply to `.run()`), `ProcessResult` with `.is_ok()` / `.exit_or(fallback)`, composable `ProcFlags` thin newtype, and `process_pid`, `process_exit`, `process_chmod`, `process_is_executable`, `process_same_file`, `argv_push_str`, `argv_push_bytes`, `process_find_in_path`, `process_find_str_in_path`, `process_exec`, `process_run`, `process_run_io`, `process_run_flags`, `process_run_to_file`, `process_capture`, `process_mkdir_p`.
 
 ### Capability-Oriented Synchronous Filesystem (`stdlib/fs.dew`)
 
