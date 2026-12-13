@@ -758,10 +758,343 @@ check-tape-fuzz *args: dewtapefuzz
 tape-fuzz-smoke *args: dewtapefuzz
     {{ quote(PYTHON) }} scripts/tape_fuzz_diff.py --compiler {{ quote(SELF_HOST_EXE) }} --generator build/dewtapefuzz --default-seeds 50 {{ args }}
 
+# Compile all positive fixtures/proofs/*.dew with --verify-ir -Dclobber=true across all native ISAs
+# and wasm32-unknown, plus run fast indirect-recursion and guard-purity proof checks.
+check-proofs-fast: dewlink
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ quote(PYTHON) }} scripts/check_indirect_recursion.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_guard_purity.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} - {{ quote(SELF_HOST_EXE) }} <<'PY'
+    import glob, subprocess, sys
+    compiler = sys.argv[1]
+    negative_cycle = {
+        "fixtures/proofs/indirect-guarded-cycle.dew",
+        "fixtures/proofs/indirect-known-cycle.dew",
+        "fixtures/proofs/indirect-late-cycle.dew",
+        "fixtures/proofs/indirect-merged-cycle.dew",
+    }
+    checked = 0
+    wasm_ok = 0
+    for src in sorted(glob.glob("fixtures/proofs/*.dew")):
+        if src in negative_cycle:
+            continue
+        for target in ("x86_64", "aarch64", "riscv64"):
+            flags = [f"-Dtarget={target}", "-Dos=linux", "--verify-ir", "-Dclobber=true"]
+            res = subprocess.run([compiler, *flags, src], capture_output=True)
+            if res.returncode != 0:
+                raise SystemExit(
+                    f"proof fixture {src} failed under {' '.join(flags)} (rc={res.returncode}):\n"
+                    + res.stderr.decode("utf-8", "replace")
+                )
+        wres = subprocess.run([compiler, "-Dtarget=wasm32-unknown", "--verify-ir", src], capture_output=True)
+        if wres.returncode == 0:
+            wasm_ok += 1
+        elif b"function pointer operations require a native target" not in wres.stderr:
+            raise SystemExit(
+                f"proof fixture {src} failed unexpectedly under wasm32-unknown (rc={wres.returncode}):\n"
+                + wres.stderr.decode("utf-8", "replace")
+            )
+        checked += 1
+    print(f"check-proofs-fast: {checked} positive proof fixtures verified (x86_64/aarch64/riscv64 + {wasm_ok} wasm32-unknown)")
+    PY
+
+# Tier 0 — Fast PR Gate (< 60s): compile budget, SSA verifier, debug-info .text byte-identity,
+# clobber, numbered layers, IR schema, x86 backward coverage, fast self-host parity, checked runtime,
+# and proof fixtures.
+check-tier0: self-host dewlink dew dewtest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    t_start=$(date +%s)
+    # 1. Run compile-budget isolated first (dd_copy == 0, w=0 == default parity, RSS & latency)
+    #    so concurrent CPU load never perturbs latency measurements.
+    {{ quote(just_executable()) }} check-compile-budget
+    # 2. Run --verify-ir in parallel with the remaining fast Tier 0 invariant checks.
+    tmp_logs=$(mktemp -d build/.tier0.XXXXXX)
+    trap 'rm -rf -- "$tmp_logs"' EXIT
+    (
+        {{ quote(just_executable()) }} check-verify-ir
+    ) >"$tmp_logs/verify-ir.log" 2>&1 &
+    pid_verify=$!
+    (
+        set -euo pipefail
+        {{ quote(just_executable()) }} check-self-host-native
+        {{ quote(just_executable()) }} check-layers
+        {{ quote(just_executable()) }} check-backend-isolation
+        {{ quote(just_executable()) }} check-ir-schema
+        {{ quote(just_executable()) }} check-x86-backward-coverage
+        {{ quote(just_executable()) }} check-clobber
+        {{ quote(just_executable()) }} check-checked-runtime
+        {{ quote(just_executable()) }} check-proofs-fast
+    ) >"$tmp_logs/fast.log" 2>&1 &
+    pid_fast=$!
+    rc_fast=0
+    wait "$pid_fast" || rc_fast=$?
+    cat "$tmp_logs/fast.log"
+    rc_verify=0
+    wait "$pid_verify" || rc_verify=$?
+    cat "$tmp_logs/verify-ir.log"
+    if [[ "$rc_fast" -ne 0 || "$rc_verify" -ne 0 ]]; then
+        echo "check-tier0 FAILED (fast=$rc_fast, verify-ir=$rc_verify)" >&2
+        exit 1
+    fi
+    t_end=$(date +%s)
+    printf 'check-tier0 PASSED in %ds\n' "$((t_end - t_start))"
+
+# CI helper: install Ubuntu runner dependencies and verify/extract cached tool archives.
+# Profiles: build | core | release-core | full | foundation
+ci-setup-ubuntu profile="core":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    profile={{ quote(profile) }}
+    runner_temp="${RUNNER_TEMP:-$PWD/build}"
+    downloads="$runner_temp/ci-downloads"
+    if [[ "$profile" == foundation ]]; then
+        downloads="$runner_temp/foundation-downloads"
+    fi
+    mkdir -p "$downloads"
+
+    # Remove flaky Microsoft apt source on GitHub Ubuntu runners (prevents 403 Forbidden).
+    sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+    sudo apt-get update
+    case "$profile" in
+        build)
+            python -m pip install -r requirements-check.txt
+            sudo apt-get install -y clang lld llvm strace libssl-dev time
+            ;;
+        core|release-core)
+            python -m pip install -r requirements-check.txt
+            sudo apt-get install -y clang lld llvm libssl-dev time
+            ;;
+        full)
+            python -m pip install -r requirements-check.txt
+            sudo apt-get install -y clang lld llvm libssl-dev time
+            ;;
+        foundation)
+            sudo apt-get install -y clang lld llvm wabt python3-venv
+            python3 -m venv "$runner_temp/foundation-env"
+            "$runner_temp/foundation-env/bin/python" -m pip install -r requirements-check.txt
+            ;;
+        *)
+            echo "ci-setup-ubuntu: unknown profile '$profile'" >&2
+            exit 2
+            ;;
+    esac
+
+    # Pinned Binaryen 134.a (all profiles)
+    archive=binaryen-version_134.a-x86_64-linux.tar.gz
+    if [[ ! -f "$downloads/$archive" ]]; then
+        curl --fail --location --retry 3 --output "$downloads/$archive" \
+            "https://github.com/WebAssembly/binaryen/releases/download/version_134.a/$archive"
+    fi
+    printf '%s  %s\n' '1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd' "$downloads/$archive" | sha256sum --check
+    tar -xf "$downloads/$archive" -C "$runner_temp"
+    if [[ -n "${GITHUB_PATH:-}" ]]; then
+        echo "$runner_temp/binaryen-version_134.a/bin" >> "$GITHUB_PATH"
+    fi
+
+    # Pinned QEMU 10.2.1 + WASI adapter v51.0.1 (full and foundation profiles)
+    if [[ "$profile" == full || "$profile" == foundation ]]; then
+        qemu_package=qemu-user_10.2.1+ds-1ubuntu3_amd64.deb
+        if [[ ! -f "$downloads/$qemu_package" ]]; then
+            curl --fail --location --retry 3 --output "$downloads/$qemu_package" \
+                "https://archive.ubuntu.com/ubuntu/pool/universe/q/qemu/$qemu_package"
+        fi
+        printf '%s  %s\n' 'e6bdaac070232a44b8657cad84ac0853d84b7167b55af82370af040291f55bd8' "$downloads/$qemu_package" | sha256sum --check
+        dpkg-deb --extract "$downloads/$qemu_package" "$runner_temp/qemu-user"
+        if [[ -n "${GITHUB_PATH:-}" ]]; then
+            echo "$runner_temp/qemu-user/usr/bin" >> "$GITHUB_PATH"
+        fi
+        wasi_adapter="$downloads/wasi-adapter.wasm"
+        if [[ "$profile" == foundation ]]; then
+            wasi_adapter="$downloads/wasi-adapter-v51.0.1.wasm"
+        fi
+        if [[ ! -f "$wasi_adapter" ]]; then
+            curl --fail --location --retry 3 --output "$wasi_adapter" \
+                "https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.1/wasi_snapshot_preview1.command.wasm"
+        fi
+        printf '%s  %s\n' '44be20650d407ff6c42c07b14bb20d0c25e97208a44badd0e00a7e87ff6575f5' "$wasi_adapter" | sha256sum --check
+        cp "$wasi_adapter" "$runner_temp/wasi-adapter.wasm"
+        if [[ -n "${GITHUB_ENV:-}" ]]; then
+            echo "DEW_WASI_SOCKETS_ADAPTER=$runner_temp/wasi-adapter.wasm" >> "$GITHUB_ENV"
+        fi
+    fi
+
+    if [[ "$profile" == release-core ]]; then
+        mkdir -p "$runner_temp/tm-deps"
+        npm --prefix "$runner_temp/tm-deps" install --no-save --no-audit --no-fund vscode-textmate vscode-oniguruma
+        if [[ -n "${GITHUB_ENV:-}" ]]; then
+            echo "NODE_PATH=$runner_temp/tm-deps/node_modules" >> "$GITHUB_ENV"
+        fi
+    fi
+
+    # Restore executable bits and current timestamps on downloaded self-host binaries.
+    for bin in build/dewdrop-dew build/dewlink build/dew build/dewtest build/dewfuzz build/dewtapefuzz; do
+        if [[ -f "$bin" ]]; then
+            chmod +x "$bin"
+            touch "$bin"
+        fi
+    done
+
+# CI helper: bootstrap fixed-point self-hosted compiler from latest seed without Zig/Goose.
+ci-bootstrap-self-host:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v zig >/dev/null 2>&1; then echo "zig must not be installed" >&2; exit 1; fi
+    if command -v goose >/dev/null 2>&1; then echo "goose must not be installed" >&2; exit 1; fi
+    test ! -e build/dewdrop-dew && test ! -e build/cache
+    test -z "$(git ls-files '*.zig' ':!benchmarks/zig/**')"
+    sh scripts/install.sh --dir "$PWD/build/seed" --no-modify-path
+    exec_log="${RUNNER_TEMP:-$PWD/build}/dew-exec.log"
+    strace -f -e trace=execve -o "$exec_log" env DEW_SEED_COMPILER="$PWD/build/seed/dewdrop" {{ quote(just_executable()) }} self-host
+    if grep -E 'execve\("[^"]*/zig(\.exe)?"' "$exec_log"; then exit 1; fi
+    if git grep -n -E 'zi[g] (build-obj|build-exe|cc|ar)|--zi[g]|zi[g]@' -- scripts runtime justfile .mise.toml .github; then exit 1; fi
+    {{ quote(just_executable()) }} dewlink
+    {{ quote(just_executable()) }} dew
+    {{ quote(just_executable()) }} dewtest
+
+# CI helper: verify stripped release + self-rebuild parity and stage multi-platform artifacts.
+# Modes: pr | release
+ci-stage-artifacts mode="pr":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mode={{ quote(mode) }}
+    {{ quote(just_executable()) }} release-linux
+    {{ quote(just_executable()) }} check-self-host-native-rebuild
+    mkdir -p artifacts/linux-x86_64 artifacts/wasi artifacts/formatter
+    cp build/dewdrop-dew-stripped artifacts/linux-x86_64/dewdrop-stripped
+    cp -R build/self-rebuild/fixtures artifacts/fixtures
+    cp build/self-rebuild/dewdrop.wasi.wasm artifacts/wasi/dewdrop.wasi.wasm
+    {{ quote(PYTHON) }} scripts/check_driver_failures.py --native build/dewdrop-dew --wasi artifacts/wasi/dewdrop.wasi.wasm
+    if [[ "$mode" == pr ]]; then
+        {{ quote(PYTHON) }} scripts/build_language_service.py -o artifacts/formatter/dew-language.mjs --no-validate
+        {{ quote(PYTHON) }} scripts/package_release.py build/dewdrop-dew-stripped artifacts/packages/dewdrop-linux-x86_64-stripped.zip
+        {{ quote(PYTHON) }} scripts/package_release.py artifacts/wasi/dewdrop.wasi.wasm artifacts/packages/dewdrop-wasi.zip --wasi
+        build/dew stage-artifacts \
+            --compiler build/dewdrop-dew \
+            --fixtures artifacts/fixtures \
+            --artifacts artifacts
+        cp LICENSE artifacts/LICENSE
+    elif [[ "$mode" == release ]]; then
+        {{ quote(PYTHON) }} scripts/build_language_service.py -o artifacts/formatter/dew-language.mjs
+        build/dew stage-artifacts \
+            --compiler build/dewdrop-dew \
+            --fixtures artifacts/fixtures \
+            --artifacts artifacts
+        {{ quote(PYTHON) }} scripts/build_dewbug.py --platform macos-aarch64 --emit-macos-objects --compiler build/dewdrop-dew --output artifacts/macos-aarch64/dewbug.objects
+        {{ quote(PYTHON) }} scripts/build_dewbug.py --platform macos-x86_64 --emit-macos-objects --compiler build/dewdrop-dew --output artifacts/macos-x86_64/dewbug.objects
+        {{ quote(PYTHON) }} scripts/build_dewbug.py --platform windows-x86_64 --compiler build/dewdrop-dew --output artifacts/windows-x86_64/dewbug.exe
+    else
+        echo "ci-stage-artifacts: unknown mode '$mode'" >&2
+        exit 2
+    fi
+
+# CI Tier 1: Core compiler, CLI, and test checks (paired with check-tier0 in PR CI).
+ci-core:
+    {{ quote(just_executable()) }} check
+    {{ quote(PYTHON) }} scripts/check_dew_tests.py
+    {{ quote(just_executable()) }} check-cli
+    {{ quote(just_executable()) }} check-npm-cli
+    {{ quote(just_executable()) }} check-vsix
+
+# CI Release Gate 1: Core, CLI, dewpkg, language service, npm CLI, and VSIX checks.
+ci-release-core:
+    {{ quote(just_executable()) }} check
+    {{ quote(PYTHON) }} scripts/check_dew_tests.py
+    {{ quote(just_executable()) }} check-cli
+    {{ quote(just_executable()) }} check-dewpkg
+    {{ quote(just_executable()) }} check-language-service
+    {{ quote(just_executable()) }} check-npm-cli
+    {{ quote(just_executable()) }} check-vsix
+
+# CI Tier 1: Stdlib, runtime, tasks, and I/O checks.
+ci-stdlib-runtime:
+    {{ quote(just_executable()) }} check-stdlib-modules --check-wasi-compiler
+    {{ quote(just_executable()) }} check-scoped-tasks
+    {{ quote(just_executable()) }} check-checked-runtime --require-emulators
+    {{ quote(PYTHON) }} scripts/check_wasi_socket_abi.py --dew {{ quote(SELF_HOST_EXE) }}
+    {{ quote(just_executable()) }} check-io-net-tls-wasi2
+
+# CI Release Gate 1: Stdlib, checked runtime, foundation, tasks, and I/O checks.
+ci-release-stdlib-runtime:
+    {{ quote(just_executable()) }} check-stdlib-modules --check-wasi-compiler
+    {{ quote(just_executable()) }} check-scoped-tasks
+    {{ quote(just_executable()) }} check-checked-runtime --require-emulators
+    {{ quote(PYTHON) }} scripts/check_foundation.py --dew-compiler {{ quote(SELF_HOST_EXE) }} --require-emulators \
+        --output build/foundation-ci --wasmtime "$(mise which wasmtime)" \
+        --wasm-tools "$(mise which wasm-tools)" \
+        --wasi-adapter "${DEW_WASI_SOCKETS_ADAPTER:-${RUNNER_TEMP:-build}/wasi-adapter.wasm}" \
+        --wasm-merge "$(command -v wasm-merge)"
+    {{ quote(PYTHON) }} scripts/check_wasi_socket_abi.py --dew {{ quote(SELF_HOST_EXE) }}
+    {{ quote(just_executable()) }} check-io-net-tls-wasi2
+
+# CI Tier 1 / Release Gate 1: Encoders, cross-target, Wasm, desktop, FFI, and dewbug checks.
+ci-targets-tooling mode="pr":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ quote(just_executable()) }} check-encoders
+    {{ quote(just_executable()) }} check-cross
+    {{ quote(just_executable()) }} check-wasm-runtime
+    if [[ {{ quote(mode) }} == release ]]; then
+        {{ quote(just_executable()) }} check-wasm-js
+    fi
+    {{ quote(just_executable()) }} check-desktop
+    {{ quote(just_executable()) }} check-foreign-imports
+    {{ quote(just_executable()) }} check-native-ffi
+    {{ quote(PYTHON) }} scripts/check_dewbug.py --compiler {{ quote(SELF_HOST_EXE) }} --wasmtime "$(mise which wasmtime)"
+    {{ quote(just_executable()) }} dewbug
+
+# CI Nightly / Release: Full 4-ISA QEMU/Wasmtime verification matrix.
+ci-nightly-matrix:
+    {{ quote(just_executable()) }} check-tier0
+    {{ quote(just_executable()) }} check-encoders
+    {{ quote(just_executable()) }} check-cross
+    {{ quote(just_executable()) }} check-vec-loop-plan
+    {{ quote(just_executable()) }} check-scalar-bitmanip-wide-ops
+    {{ quote(just_executable()) }} check-recursive-opts
+    {{ quote(just_executable()) }} check-spills
+    {{ quote(just_executable()) }} check-native-memory
+    {{ quote(just_executable()) }} check-wasm-runtime
+    {{ quote(just_executable()) }} check-wasm-js
+    {{ quote(just_executable()) }} check-checked-runtime --require-emulators
+
+# CI Nightly / Release: Lean 4 formal proofs and compiler witness replay.
+# Note: check-call-compiler includes scripts/check_lean_return_facts.py.
+ci-nightly-proofs:
+    {{ quote(just_executable()) }} check-proofs
+    {{ quote(just_executable()) }} check-record-compiler
+    {{ quote(just_executable()) }} check-call-compiler
+    {{ quote(just_executable()) }} check-lexer-compiler
+    {{ quote(just_executable()) }} check-tape-compiler
+    {{ quote(just_executable()) }} check-proof-artifacts
+
+# CI Nightly / Release: Extended 4-target differential fuzz smoke (dewfuzz + dewtapefuzz).
+ci-nightly-fuzz minutes="10": dewfuzz dewtapefuzz
+    #!/usr/bin/env bash
+    set -euo pipefail
+    total={{ quote(minutes) }}
+    if [[ ! "$total" =~ ^[0-9]+$ || "$total" -lt 1 ]]; then
+        echo "ci-nightly-fuzz: minutes must be a positive integer, got '$total'" >&2
+        exit 2
+    fi
+    half=$(( (total + 1) / 2 ))
+    {{ quote(just_executable()) }} check-fuzz --minutes "$half" --jobs 4 --require-all-targets
+    {{ quote(just_executable()) }} check-tape-fuzz --minutes "$half" --jobs 4 --require-all-targets
+
+# CI Nightly / Release: Full benchmark suite + compile-time & peak RSS regression tracking.
+ci-nightly-benchmarks: self-host dewlink dewtest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build
+    {{ quote(just_executable()) }} check-compile-budget --samples 5 | tee build/nightly-compile-budget.txt
+    {{ quote(just_executable()) }} check-self-host-native
+    {{ quote(PYTHON) }} benchmarks/run_benchmarks.py --lang dew --lang c --target x86_64
+
 # Run the CI-critical local pre-PR verification gates in one command.
 # Note: invoke variadic `*args` recipes (check, check-foundation, check-checked-runtime,
 # check-stdlib-modules, check-native-ffi, check-ir-dump) in separate `just` calls.
 pre-pr: self-host check-stdlib-manifest check-layers check-backend-isolation check-ir-schema
+    {{ quote(just_executable()) }} check-compile-budget
     {{ quote(just_executable()) }} check
     {{ quote(just_executable()) }} check-diagnostics
     {{ quote(just_executable()) }} check-verify-ir
