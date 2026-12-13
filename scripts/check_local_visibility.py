@@ -7,8 +7,9 @@ import argparse
 import pathlib
 import shutil
 import subprocess
-import sys
 import tempfile
+
+from native_link import dewlink_command
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -47,7 +48,7 @@ def build_and_run_native(compiler: pathlib.Path, tmp: pathlib.Path, name: str, f
     cmd_args = ["-Dtarget=x86_64", "-Dos=linux", *(extra_args or []), *(str(f) for f in files)]
     proc = compile_files(compiler, cmd_args, expect_ok=True)
     obj.write_bytes(proc.stdout)
-    run([sys.executable, str(ROOT / "scripts" / "link_native.py"), "--runtime-dew", str(compiler), "linux-x86_64", str(obj), str(exe)])
+    run(dewlink_command("linux-x86_64", obj, exe, "--compiler", compiler))
     res = run([str(exe)], check=False)
     return res.returncode
 
