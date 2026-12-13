@@ -1,0 +1,199 @@
+// Regression fixture for x86-64 rematerialization (PR-20):
+// 1. Constant SIMD vectors (`OP_VEC_SPLAT`) and `vpshufb` rotate masks under full YMM pressure:
+//    masks and constant splats load/fold directly via `[rip+...]` with zero stack-slot spills.
+// 2. Scalar constants, `lea` addresses (`base + disp`, `base - disp`, `base + idx*scale`,
+//    `idx * 5`, `idx << 3`), and live-EFLAGS preservation (`mov r32, 0` vs `xor` across `select`)
+//    under high GP pressure and across Dew calls (`bw_emit_simple_call`).
+// 3. Frame-base `OP_STACK_ALLOCA` addresses (`zeroed` & `uninit` fixed arrays) rematerialized
+//    via `lea reg, [rbp - off]` across Dew calls with zero pointer spill stores.
+
+extern fn ext_buf_step(ptr: USize, idx: U64, val: U64, is_write: U32) -> U64;
+
+// Non-inlined Dew helper (contains a loop) so callers go through `bw_emit_simple_call`.
+export fn dew_mix64(a: U64, b: U64, c: U64, d: U64) -> U64 {
+    var x = (a * 0x9E3779B97F4A7C15u64) ^ (b + 0xBF58476D1CE4E5B9u64);
+    var y = (c * 0x94D049BB133111EBu64) + (d ^ 0xD6E8FEB86659FD93u64);
+    var k = 0u32;
+    while k < 2u32 {
+        x = x ^ (x >> 30u64);
+        y = y ^ (y >> 27u64);
+        k = k + 1u32;
+    }
+    x + y
+}
+
+export fn dew_mix32(a: U32, b: U32) -> U32 {
+    var r = ((a * 2654435761u32) ^ (b * 2246822519u32)) + (a >> 3u32);
+    var k = 0u32;
+    while k < 2u32 {
+        r = r ^ (r >> 13u32);
+        k = k + 1u32;
+    }
+    r
+}
+
+// Dew wrapper around `ext_buf_step` so callers invoke it via `bw_emit_simple_call`.
+export fn dew_buf_step(ptr: USize, idx: U64, val: U64, is_write: U32) -> U64 {
+    ext_buf_step(ptr, idx, val, is_write)
+}
+
+// 1. 16 live U32x8 state vectors + constant splats + rotl 8/16 (`vpshufb`) inside a hot loop.
+export fn remat_simd_pressure(rounds: U32, seed: U32) -> U32 {
+    let k0: U32x8 = simd_splat(0x61707865u32);
+    let k1: U32x8 = simd_splat(0x3320646eu32);
+    let k2: U32x8 = simd_splat(0x79622d32u32);
+    let k3: U32x8 = simd_splat(0x6b206574u32);
+    let s: U32x8 = simd_splat(seed);
+    var v0 = simd_add(k0, s);
+    var v1 = simd_xor(k1, s);
+    var v2 = simd_add(k2, s);
+    var v3 = simd_xor(k3, s);
+    var v4 = simd_add(v0, k1);
+    var v5 = simd_xor(v1, k2);
+    var v6 = simd_add(v2, k3);
+    var v7 = simd_xor(v3, k0);
+    var v8 = simd_add(v4, k2);
+    var v9 = simd_xor(v5, k3);
+    var v10 = simd_add(v6, k0);
+    var v11 = simd_xor(v7, k1);
+    var v12 = simd_add(v8, k3);
+    var v13 = simd_xor(v9, k0);
+    var v14 = simd_add(v10, k1);
+    var v15 = simd_xor(v11, k2);
+    var r = 0u32;
+    while r < rounds {
+        v0 = simd_add(simd_add(v0, v4), k0);
+        v12 = simd_rotl(simd_xor(v12, v0), 16);
+        v8 = simd_add(v8, v12);
+        v4 = simd_rotl(simd_xor(v4, v8), 8);
+
+        v1 = simd_add(simd_add(v1, v5), k1);
+        v13 = simd_rotl(simd_xor(v13, v1), 16);
+        v9 = simd_add(v9, v13);
+        v5 = simd_rotl(simd_xor(v5, v9), 8);
+
+        v2 = simd_add(simd_add(v2, v6), k2);
+        v14 = simd_rotl(simd_xor(v14, v2), 16);
+        v10 = simd_add(v10, v14);
+        v6 = simd_rotl(simd_xor(v6, v10), 8);
+
+        v3 = simd_add(simd_add(v3, v7), k3);
+        v15 = simd_rotl(simd_xor(v15, v3), 16);
+        v11 = simd_add(v11, v15);
+        v7 = simd_rotl(simd_xor(v7, v11), 8);
+
+        r = r + 1u32;
+    }
+    let acc = simd_xor(
+        simd_xor(simd_add(simd_xor(v0, v1), simd_xor(v2, v3)), simd_xor(simd_add(v4, v5), simd_add(v6, v7))),
+        simd_xor(simd_add(simd_xor(v8, v9), simd_xor(v10, v11)), simd_xor(simd_add(v12, v13), simd_add(v14, v15)))
+    );
+    simd_extract(acc, 0) ^ simd_extract(acc, 3) ^ simd_extract(acc, 7)
+}
+
+// 2. Scalar constants, simple `lea` addresses (`base +/- disp`, `base + idx*scale`, `idx*{5,8}`),
+//    live-EFLAGS preservation across `select` (zero constant + lea), and 32-bit zero-extension
+//    under heavy GP register pressure across Dew calls.
+export fn remat_scalar_lea_and_flags(base: U64, idx: U64, n: U32, flag_in: U32) -> U64 {
+    // Rematerializable values derived from permanent callee-saved params `base` and `idx`:
+    let p_plus = base + 40u64;
+    let p_minus = base - 24u64;
+    let p_sib = base + (idx << 2u64);
+    let s_mul5 = base * 5u64;
+    let s_shl3 = base << 3u64;
+    let u32_addr = flag_in + 17u32;
+    let zext_u32 = u32_pair(u32_addr, 0u32);
+    let zero_c = u32_pair(0u32, 0u32);
+    let big_c = u32_pair(0x89ABCDEFu32, 0x01234567u32);
+
+    var a0 = dew_mix64(base, idx, p_plus, p_minus) ^ dew_mix64(p_sib, s_mul5, s_shl3, zext_u32);
+    var a1 = dew_mix64(a0, base, idx, big_c);
+    var i = 0u32;
+    while i < n {
+        let m = dew_mix32(i, flag_in);
+        // Live EFLAGS test: compare `m` and immediately select between rematerialized `zero_c`
+        // / `p_plus` / `p_minus` / `s_mul5` / `s_shl3` so remat MUST NOT clobber EFLAGS with `xor`!
+        let cmp1 = (m & 1u32) == 0u32;
+        let pick1 = if cmp1 { zero_c } else { p_plus };
+        let cmp2 = m < 1000u32;
+        let pick2 = if cmp2 { p_minus } else { p_sib };
+        let cmp3 = (i & 1u32) != 0u32;
+        let pick3 = if cmp3 { s_mul5 } else { s_shl3 };
+        let t = dew_mix64(p_plus, p_minus, s_mul5, s_shl3);
+        a0 = a0 + pick1 + (base ^ u32_pair(i, 0u32)) + (idx ^ u32_pair(m, 0u32)) + t;
+        a1 = a1 ^ (pick2 + big_c + (base + u32_pair(m, 0u32))) ^ (pick3 + zext_u32 + (idx + u32_pair(i, 0u32)));
+        i = i + 1u32;
+    }
+    a0 ^ a1 ^ base ^ idx ^ p_plus ^ p_minus ^ p_sib ^ s_mul5 ^ s_shl3 ^ zext_u32 ^ big_c
+}
+
+// 3. Frame-base `OP_STACK_ALLOCA` addresses (`zeroed` and `uninit` fixed arrays) used under
+//    high GP register pressure (6 live loop-carried accumulators filling all callee-saved regs):
+//    pointer addresses get stack homes and rematerialize via `lea reg, [rbp - off]` with zero
+//    pointer spill stores!
+export fn remat_frame_alloca(a: U64, b: U64, c: U64, d: U64) -> U64 {
+    var zbuf: [U64; 4] = zeroed;
+    var ubuf: [U64; 4] = uninit;
+    let _w0 = dew_buf_step(addr_of(ubuf), 0u64, a, 1u32);
+    let _w1 = dew_buf_step(addr_of(ubuf), 1u64, b, 1u32);
+    let _w2 = dew_buf_step(addr_of(ubuf), 2u64, c, 1u32);
+    let _w3 = dew_buf_step(addr_of(ubuf), 3u64, d, 1u32);
+    var s0 = a;
+    var s1 = b;
+    var s2 = c;
+    var s3 = d;
+    var s4 = a ^ b;
+    var i = 0u32;
+    while i < 4u32 {
+        let idx = u32_pair(i, 0u32);
+        let zv = dew_buf_step(addr_of(zbuf), idx, 0u64, 0u32);
+        let uv = dew_buf_step(addr_of(ubuf), idx, 0u64, 0u32);
+        let nv = dew_mix64(s0 + uv, s1 ^ zv, s2 + s3, s4);
+        let _zw = dew_buf_step(addr_of(zbuf), idx, nv, 1u32);
+        s0 = s0 + nv;
+        s1 = s1 ^ s0;
+        s2 = s2 + s1;
+        s3 = s3 ^ s2;
+        s4 = s4 + s3;
+        i = i + 1u32;
+    }
+    let f0 = dew_buf_step(addr_of(zbuf), 0u64, 0u64, 0u32) + dew_buf_step(addr_of(ubuf), 0u64, 0u64, 0u32);
+    let f1 = dew_buf_step(addr_of(zbuf), 1u64, 0u64, 0u32) + dew_buf_step(addr_of(ubuf), 1u64, 0u64, 0u32);
+    let f2 = dew_buf_step(addr_of(zbuf), 2u64, 0u64, 0u32) + dew_buf_step(addr_of(ubuf), 2u64, 0u64, 0u32);
+    let f3 = dew_buf_step(addr_of(zbuf), 3u64, 0u64, 0u32) + dew_buf_step(addr_of(ubuf), 3u64, 0u64, 0u32);
+    s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ f0 ^ f1 ^ f2 ^ f3
+}
+
+// 4. Coexisting 256-bit SIMD constant pool (vpshufb rotate masks + U64x4 constant splats)
+//    and 64-bit scalar constant pool (both matching a 256-bit splat entry and unshared 64-bit
+//    RIP-relative immediates like FNV-1a prime/offset and 0x7fffffffffffffff).
+export fn remat_const_pool_mixed(x: U64, seed: U32) -> U64 {
+    let fnv_prime = 0x00000100000001B3u64;
+    let fnv_off = 0xCBF29CE484222325u64;
+    let max_i64 = 0x7FFFFFFFFFFFFFFFu64;
+    let mix_k = 0x517CC1B727220A95u64;
+
+    // 256-bit splat matching `fnv_prime` (tests 8-byte scalar pool reuse) + 256-bit rotate masks.
+    let vp: U64x4 = simd_splat(0x00000100000001B3u64);
+    let vx: U64x4 = simd_splat(x);
+    let vsum = simd_add(vp, vx);
+    let vr0: U32x8 = simd_splat(seed);
+    let vr1 = simd_rotl(vr0, 8);
+    let vr2 = simd_rotl(vr1, 16);
+    let vlow = u32_pair(simd_extract(vr2, 0), simd_extract(vr2, 5));
+
+    var h = (x ^ fnv_off) * fnv_prime;
+    if x <= max_i64 {
+        h = (h ^ simd_extract(vsum, 2)) * mix_k;
+    } else {
+        h = (h ^ simd_extract(vsum, 1)) * fnv_prime;
+    }
+    var i = 0u32;
+    while i < 4u32 {
+        h = (h ^ (vlow + u32_pair(i, 0u32))) * fnv_prime;
+        h = h ^ (h >> 33u64);
+        h = h * mix_k;
+        i = i + 1u32;
+    }
+    h
+}
