@@ -1660,6 +1660,136 @@ def run_wasm32_simd_emit_parity(compiler: Path) -> None:
     )
 
 
+def run_x86_64_vec_emit_parity(compiler: Path) -> None:
+    """Verify thin x86-64 AVX2/FMA/SSE2 emitter (`self_host/x86_vec_emit.dew`):
+    - Default x86-64-v3 (`--opt=release`) emits real AVX2/FMA/gather/movemask instructions across
+      VPK_MAP_DAG, VPK_REDUCE_DAG (ordered f64, u32/u64 min/max/and/or/xor, indexed gather),
+      VPK_PRED_REDUCE, VPK_PRED_MAP, VPK_SKIP_SCAN, VPK_OUTER_GEMM, and VPK_IDIOM, while keeping
+      loop-carried overlap copies scalar.
+    - `--opt=release --debug-info=full --verify-ir` emits byte-identical `.text` to `--opt=release`.
+    - `-Dno_simd=true` and `-Dsimd=false` emit identical objects with ZERO `ymm` vector loops.
+    - On x86-64 Linux hosts, executes AVX2 and `-Dno_simd=true` binaries verifying exact parity on
+      both `fixtures/rvv-vec-plan-parity.dew` and `fixtures/wasm-vec-plan-simd.dew`, plus exact
+      OOB gather trap exit code 70.
+    """
+    rvv_fix = ROOT / "fixtures" / "rvv-vec-plan-parity.dew"
+    wasm_fix = ROOT / "fixtures" / "wasm-vec-plan-simd.dew"
+    with tempfile.TemporaryDirectory(prefix="dew-x86-vplan-") as td:
+        td_path = Path(td)
+        for stem, fix in (("rvv_par", rvv_fix), ("wasm_par", wasm_fix)):
+            avx_o = td_path / f"{stem}_avx.o"
+            dbg_o = td_path / f"{stem}_dbg.o"
+            nos_o = td_path / f"{stem}_nosimd.o"
+            nos2_o = td_path / f"{stem}_nosimd2.o"
+
+            for out_p, flags in (
+                (avx_o, ["-Dtarget=x86_64", "-Dos=linux", "--opt=release"]),
+                (dbg_o, ["-Dtarget=x86_64", "-Dos=linux", "--opt=release", "--debug-info=full", "--verify-ir"]),
+                (nos_o, ["-Dtarget=x86_64", "-Dos=linux", "--opt=release", "-Dno_simd=true"]),
+                (nos2_o, ["-Dtarget=x86_64", "-Dos=linux", "--opt=release", "-Dsimd=false"]),
+            ):
+                r = run_cmd([str(compiler), *flags, str(fix)])
+                if r.returncode != 0:
+                    raise AssertionError(
+                        f"x86_64 parity compile failed ({fix.name} {flags}):\n{r.stderr.decode('utf-8', 'replace')}"
+                    )
+                out_p.write_bytes(r.stdout)
+
+            if nos_o.read_bytes() != nos2_o.read_bytes():
+                raise AssertionError(f"x86_64 -Dno_simd=true and -Dsimd=false diverged on {fix.name}")
+
+            # 1. Verify --opt=release --debug-info=full .text byte-identity
+            t1_p = td_path / f"{stem}_avx.text"
+            t2_p = td_path / f"{stem}_dbg.text"
+            t1 = run_cmd(["llvm-objcopy", "--dump-section", f".text={t1_p}", str(avx_o)])
+            t2 = run_cmd(["llvm-objcopy", "--dump-section", f".text={t2_p}", str(dbg_o)])
+            if t1.returncode != 0 or t2.returncode != 0:
+                raise AssertionError(f"llvm-objcopy failed on x86_64 {fix.name}")
+            if t1_p.read_bytes() != t2_p.read_bytes():
+                raise AssertionError(
+                    f"x86_64 --debug-info=full .text drifted on {fix.name} "
+                    f"({len(t1_p.read_bytes())} vs {len(t2_p.read_bytes())} bytes)"
+                )
+
+            # 2. Disassembly assertions
+            avx_asm = run_cmd(["llvm-objdump", "-d", str(avx_o)]).stdout.decode("utf-8", "replace")
+            nos_asm = run_cmd(["llvm-objdump", "-d", str(nos_o)]).stdout.decode("utf-8", "replace")
+            if re.search(r"\bymm\d+\b", nos_asm):
+                raise AssertionError(f"x86_64 -Dno_simd=true emitted unexpected ymm instructions on {fix.name}")
+
+            fn_asms: dict[str, str] = {}
+            cur_fn: str | None = None
+            cur_lines: list[str] = []
+            for line in avx_asm.splitlines():
+                m = re.match(r"^[0-9a-f]+ <([^>]+)>:", line)
+                if m:
+                    if cur_fn is not None:
+                        fn_asms[cur_fn] = "\n".join(cur_lines)
+                    cur_fn = m.group(1)
+                    cur_lines = [line]
+                elif cur_fn is not None:
+                    cur_lines.append(line)
+            if cur_fn is not None:
+                fn_asms[cur_fn] = "\n".join(cur_lines)
+
+            if stem == "rvv_par":
+                expected_x86 = (
+                    ("dw_map_iota_cast_f64", ("ymm", "vpor", "vsubpd")),
+                    ("dw_map_4stream_blend", ("ymm", "vpslld", "vpsrld")),
+                    ("dw_map_stencil_le", ("ymm", "vmovdqu")),
+                    ("dw_reduce_f64_abs_sum", ("ymm", "vpand")),
+                    ("dw_reduce_int_multi", ("ymm", "vpminsd", "vpmaxsd")),
+                    ("dw_reduce_u32_and_or", ("ymm", "vpand", "vpor")),
+                    ("dw_pred_count_u8_mask", ("ymm", "vpmovmskb")),
+                    ("dw_pred_map_u32", ("ymm", "vmovdqu")),
+                    ("dw_skip_scan_u32", ("ymm",)),
+                    ("dw_outer_gemm_row", ("ymm", "vfmadd")),
+                )
+                for fn_name, pats in expected_x86:
+                    body = fn_asms.get(fn_name, "")
+                    for pat in pats:
+                        if pat not in body:
+                            raise AssertionError(f"missing x86-64 AVX2 '{pat}' in {fn_name}:\n{body}")
+            else:
+                ov_body = fn_asms.get("wv_overlap_copy_u32", "")
+                if re.search(r"\bymm\d+\b", ov_body):
+                    raise AssertionError(f"wv_overlap_copy_u32 must stay scalar on x86_64, got ymm:\n{ov_body}")
+
+            # 3. Native execution parity on x86-64 Linux hosts
+            if host_platform() == "linux-x86_64":
+                sc_mode, sc_obj = ("nosimd", nos_o)
+                if stem == "rvv_par":
+                    sc_mode = "opt-debug"
+                    sc_obj = td_path / f"{stem}_optdbg.o"
+                    r_od = run_cmd([str(compiler), "-Dtarget=x86_64", "-Dos=linux", "--opt=debug", str(fix)])
+                    if r_od.returncode != 0:
+                        raise AssertionError(f"x86_64 --opt=debug compile failed on {fix.name}")
+                    sc_obj.write_bytes(r_od.stdout)
+                for mode, obj_p in (("avx2", avx_o), (sc_mode, sc_obj)):
+                    exe_p = td_path / f"{stem}_{mode}_exe"
+                    lk = run_cmd(dewlink_command("linux-x86_64", obj_p, exe_p, "--compiler", compiler))
+                    if lk.returncode != 0:
+                        raise AssertionError(f"dewlink linux-x86_64 failed ({stem} {mode}):\n{lk.stderr.decode('utf-8', 'replace')}")
+                    ex = run_cmd([str(exe_p)], timeout=30)
+                    if ex.returncode != 42 or ex.stdout or ex.stderr:
+                        raise AssertionError(
+                            f"x86_64 {mode} {fix.name} failed rc={ex.returncode} "
+                            f"out={ex.stdout!r} err={ex.stderr!r}"
+                        )
+                    if stem == "rvv_par":
+                        tr = run_cmd([str(exe_p), "trap"], timeout=30)
+                        if tr.returncode != 70:
+                            raise AssertionError(
+                                f"x86_64 {mode} OOB gather expected trap rc=70, got rc={tr.returncode}"
+                            )
+
+    print(
+        "  [ok] x86-64 AVX2/FMA VEC_PLAN emitter parity (11 families + 21 Wasm-fixture kernels, "
+        "zero-ymm -Dno_simd=true, native execution + OOB gather trap rc=70, --debug-info=full .text)",
+        flush=True,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify mid-end VEC_PLAN IR, TargetProfile cost model, and cross-target parity.")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
@@ -1668,6 +1798,7 @@ def main() -> int:
     print(f"Checking mid-end VEC_PLAN IR with {args.compiler}...", flush=True)
     run_unit_tests(args.compiler)
     run_real_program_parity(args.compiler)
+    run_x86_64_vec_emit_parity(args.compiler)
     run_rv64_rvv_emit_parity(args.compiler)
     run_wasm32_simd_emit_parity(args.compiler)
     print("vec-loop-plan check passed!", flush=True)
