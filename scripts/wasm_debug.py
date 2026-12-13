@@ -422,7 +422,7 @@ def instrument(module, routines, decoded, prefix):
             end = body.start + routine.rows[row_index + 1].pc if row_index + 1 < len(routine.rows) else body.end
             for instruction in range(bisect_left(instructions, point), bisect_left(instructions, end)):
                 operation = " ".join(decoded[instructions[instruction]].split()[:2])
-                if operation in trap_calls and instructions[instruction + 1] < body.end:
+                if operation in trap_calls and instruction + 1 < len(instructions) and instructions[instruction + 1] < body.end:
                     # Keep the values live at the call site of the checked
                     # failure, including when the following code is unreachable.
                     edits.setdefault(instructions[instruction + 1], bytearray()).extend(writes)
@@ -736,8 +736,9 @@ def dwarf_sections(sources, routines):
 
 
 class DebugLink:
-    def __init__(self, module, module_path, objdump):
+    def __init__(self, module, module_path, objdump, *, require_fault=True, required=True):
         self.objdump = objdump
+        self.require_fault = require_fault
         self.memories = {}
         self.sources = []
         self.units = []
@@ -746,8 +747,8 @@ class DebugLink:
         self.sites = 0
         exposed = module_exports(module)
         self.roots = root_exports((name, kind, index) for name, (kind, index) in exposed.items())
-        self.entry = "run" if "run" in exposed else "main"
-        self.instrumented = self.add_sources(module, module_path, "app", required=True)
+        self.entry = "run" if "run" in exposed else ("main" if "main" in exposed else None)
+        self.instrumented = self.add_sources(module, module_path, "app", required=required)
 
     def add_sources(self, module, module_path, namespace, *, required=False):
         model = source_model(module)
@@ -819,7 +820,9 @@ class DebugLink:
                 raise ValueError("linked Wasm command lost a unique Dew memory identity")
             memories[index] = identity
         data = replace_exports(data, lambda name, _: None if name.startswith(LINK_EXPORT_PREFIX) else name)
-        entry = next((routine.rows[0] for routine, _ in units[0] if routine.name == self.entry and routine.rows), None)
+        entry = None
+        if self.entry is not None and units:
+            entry = next((routine.rows[0] for routine, _ in units[0] if routine.name == self.entry and routine.rows), None)
         model = {"version": 1, "image": image_fingerprint(data), "memories": memories,
                  "entry": [self.sources[entry.file].path, entry.line] if entry else None, "tasks": self.tasks,
                  "roots": self.roots}
@@ -827,6 +830,10 @@ class DebugLink:
         if self.types:
             result += custom_section(TYPE_SECTION, bytes(self.types))
         image_model(result)
-        fault = fault_routine(final_path.read_bytes(), exposed, boundaries, len(self.sources), memories.index(list(FAULT_MEMORY)))
-        sources = (*self.sources, Source(FAULT_SOURCE))
-        return result + dwarf_sections(sources, (*routines, fault))
+        sources = tuple(self.sources)
+        all_routines = routines
+        if self.require_fault or (list(FAULT_MEMORY) in memories and FAULT_EXPORT in exposed):
+            fault = fault_routine(final_path.read_bytes(), exposed, boundaries, len(self.sources), memories.index(list(FAULT_MEMORY)))
+            sources = (*sources, Source(FAULT_SOURCE))
+            all_routines = (*all_routines, fault)
+        return result + dwarf_sections(sources, all_routines)

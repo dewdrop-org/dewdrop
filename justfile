@@ -362,7 +362,7 @@ check-cli: tools check-stdlib-manifest
     build/dewtest fixtures/checked/stdlib_proc_test.dew stdlib/types.dew stdlib/bytes.dew stdlib/io.dew stdlib/fs.dew stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew
     build/dewtest tooling/cli/tests_bench.dew tooling/cli/bench_stats.dew @scripts/dew/std_deps.rsp
     build/dewtest tooling/cli/tests_package.dew tooling/cli/source_args.dew tooling/cli/package_link.dew tooling/cli/tune_align.dew @scripts/dew/std_deps.rsp stdlib/json.dew
-    build/dewtest tooling/cli/tests_elf_wasm.dew tooling/common/byte_pack.dew tooling/cli/elf_wasm.dew tooling/cli/checked_runtime.dew tooling/cli/link_wasm.dew tooling/cli/link_wasm_js.dew @scripts/dew/std_deps.rsp stdlib/json.dew
+    build/dewtest tooling/cli/tests_elf_wasm.dew tooling/common/byte_pack.dew tooling/cli/elf_wasm.dew tooling/cli/checked_runtime.dew tooling/cli/wasm_debug.dew tooling/cli/link_wasm.dew tooling/cli/link_wasm_js.dew @scripts/dew/std_deps.rsp stdlib/json.dew
     build/dewtest tooling/cli/tests_elf_linker.dew tooling/common/byte_pack.dew tooling/cli/dwarf_crypto.dew tooling/cli/elf_wasm.dew tooling/cli/elf_linker.dew stdlib/binbuf.dew @scripts/dew/std_deps.rsp
     build/dewtest tooling/cli/tests_dwarf_elf.dew tooling/common/byte_pack.dew tooling/cli/dwarf_crypto.dew tooling/cli/dwarf_elf.dew tooling/cli/dwarf_obj.dew tooling/cli/elf_wasm.dew tooling/cli/elf_linker.dew stdlib/binbuf.dew @scripts/dew/std_deps.rsp
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_cli_consistency.dew

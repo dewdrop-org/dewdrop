@@ -520,12 +520,23 @@ def link(args):
     wasi_command = args.compiler_host or args.wasi_sockets_adapter or wasi2
     facet_imports = "facet" in namespaces and "wasi_snapshot_preview1" not in namespaces
     binding = "facet" if args.facet or (facet_imports and not wasi_command) else "wasi"
+    def has_debug_sources(mod_bytes):
+        for kind, payload in sections(mod_bytes):
+            if kind == 0:
+                name, _ = read_name(payload, 0)
+                if name == "dew.debug.sources":
+                    return True
+        return False
+
     debug = None
-    if args.debug_dwarf:
-        if binding != "wasi" or args.wasi_sockets_adapter or wasi2 or args.compiler_host:
+    auto_debug = (not args.debug_dwarf and not args.wasi_sockets_adapter and not wasi2 and not args.compiler_host and
+                  (has_debug_sources(app) or any(has_debug_sources(mod.read_bytes()) for mod in providers.values())))
+    if args.debug_dwarf or auto_debug:
+        if args.debug_dwarf and (binding != "wasi" or args.wasi_sockets_adapter or wasi2 or args.compiler_host):
             raise ValueError("Wasm debugging requires a core WASI application command")
         from wasm_debug import DebugLink, FAULT_EXPORT, LINK_EXPORT_PREFIX
-        debug = DebugLink(app, args.module, args.wasm_objdump)
+        debug = DebugLink(app, args.module, args.wasm_objdump,
+                          require_fault=binding == "wasi", required=args.debug_dwarf)
     with tempfile.TemporaryDirectory(prefix="dewdrop-wasm-") as temporary:
         work = Path(temporary)
         runtime = compile_checked(args, work, "wasm32-wasi", "wasm", wasi=binding == "wasi",

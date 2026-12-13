@@ -414,10 +414,11 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
         js.append(f"import * as {var} from {json.dumps(spec)};")
     js.append("")
     js.append("export class DewTrapError extends Error {")
-    js.append("  constructor(message, status = 70) {")
+    js.append("  constructor(message, status = 70, reason = undefined) {")
     js.append("    super(message);")
     js.append('    this.name = "DewTrapError";')
     js.append("    this.status = status;")
+    js.append("    this.reason = reason;")
     js.append("  }")
     js.append("}")
     js.append("")
@@ -779,9 +780,14 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
     js.append("        trapBuffer += __utf8Dec.decode(new Uint8Array(rt.memory.buffer, base >>> 0, count >>> 0));")
     js.append("      },")
     js.append("      trap_exit(status) {")
+    js.append("        let reason = undefined;")
+    js.append("        if (rt && rt.memory && rt.memory.buffer.byteLength >= 288) {")
+    js.append("          const dv = new DataView(rt.memory.buffer);")
+    js.append("          if (dv.getUint32(256, true) === 0x54574544) reason = dv.getUint32(260, true);")
+    js.append("        }")
     js.append("        const message = trapBuffer.trim() || 'trap: Dew runtime failure';")
     js.append("        trapBuffer = '';")
-    js.append("        throw new DewTrapError(message, status >>> 0);")
+    js.append("        throw new DewTrapError(message, status >>> 0, reason);")
     js.append("      },")
     js.append("    },")
 
@@ -885,7 +891,8 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
     dts.append("")
     dts.append("export class DewTrapError extends Error {")
     dts.append("  readonly status: number;")
-    dts.append("  constructor(message: string, status?: number);")
+    dts.append("  readonly reason: number | undefined;")
+    dts.append("  constructor(message: string, status?: number, reason?: number);")
     dts.append("}")
     dts.append("")
     dts.append("export type WasmSource = BufferSource | WebAssembly.Module | Response | URL | string;")
@@ -1021,30 +1028,65 @@ def link_js(args):
         else:
             esm_map[entry] = entry
 
+    def has_debug_sources(mod_bytes):
+        for kind, payload in sections(mod_bytes):
+            if kind == 0:
+                name, _ = read_name(payload, 0)
+                if name == "dew.debug.sources":
+                    return True
+        return False
+
+    want_debug = getattr(args, "debug_dwarf", False) or has_debug_sources(app) or any(
+        has_debug_sources(mod.read_bytes()) for mod in providers.values()
+    )
+    debug = None
+    link_prefix = None
+    if want_debug:
+        from wasm_debug import DebugLink, LINK_EXPORT_PREFIX
+        link_prefix = LINK_EXPORT_PREFIX
+        debug = DebugLink(
+            app, args.module, getattr(args, "wasm_objdump", "wasm-objdump"),
+            require_fault=False, required=getattr(args, "debug_dwarf", False),
+        )
+
     with tempfile.TemporaryDirectory(prefix="dewdrop-wasm-js-") as temporary:
         work = Path(temporary)
         runtime = compile_checked(args, work, "wasm32-unknown", "wasm", wasi=False, js_host=True)
         raw_runtime = work / "rt.wasm"
-        raw_runtime.write_bytes(replace_exports(runtime.read_bytes(), js_runtime_names))
+        rt_bytes = replace_exports(runtime.read_bytes(), js_runtime_names)
+        raw_runtime.write_bytes(debug.track_memories(rt_bytes, "rt") if debug else rt_bytes)
 
         storage_wat = wasm_storage(work, compiler_host=False, js_host=True)
         storage_wasm = work / "checked_host.wasm"
         subprocess.run((args.wat2wasm, storage_wat, "-o", storage_wasm), check=True)
+        if debug:
+            storage_wasm.write_bytes(debug.track_memories(storage_wasm.read_bytes(), "checked.host"))
 
         bridge_wat = work / "js_bridge.wat"
         bridge_wat.write_text(build_bridge_wat(used_helpers), encoding="ascii")
         bridge_wasm = work / "js_bridge.wasm"
         subprocess.run((args.wat2wasm, bridge_wat, "-o", bridge_wasm), check=True)
+        if debug:
+            bridge_wasm.write_bytes(debug.track_memories(bridge_wasm.read_bytes(), "js_bridge"))
+
+        app_module = args.module
+        if debug:
+            app_module = work / "debug-app.wasm"
+            app_module.write_bytes(debug.instrumented)
 
         # Put app first so user export names never collide with rt internal names!
         command = [
             args.wasm_merge,
-            args.module, "app",
+            app_module, "app",
             raw_runtime, "rt",
             bridge_wasm, "js_bridge",
             storage_wasm, "checked.host",
         ]
         for namespace, module in providers.items():
+            if debug:
+                provider = work / f"debug-provider-{len(command)}.wasm"
+                provider.write_bytes(debug.add_sources(module.read_bytes(), module, namespace))
+                module = provider
             command.extend((module, namespace))
         combined = work / "combined.wasm"
         subprocess.run((*command, *FEATURES, "--rename-export-conflicts", "-o", combined), check=True)
@@ -1054,13 +1096,15 @@ def link_js(args):
             selected.add("$bytes")
 
         def keep_export(name, _kind):
-            return name if name in selected else None
+            if name in selected or (debug and name.startswith(link_prefix)):
+                return name
+            return None
 
         combined.write_bytes(replace_exports(combined.read_bytes(), keep_export))
         final = work / "linked.wasm"
         subprocess.run((args.wasm_opt, *FEATURES, "--remove-unused-module-elements",
                         combined, "-o", final), check=True)
-        linked_bytes = final.read_bytes()
+        linked_bytes = debug.finalize(final) if debug else final.read_bytes()
 
         # Verify no unresolved internal linker or merged provider imports remain
         internal = {"rt", "app", "os", "command", "checked.host", "driver.io", "stdlib.io", "socket_abi", "js_bridge"}
@@ -1120,6 +1164,8 @@ def main(argv=None):
     parser.add_argument("--wat2wasm", default="wat2wasm")
     parser.add_argument("--wasm-merge", default="wasm-merge")
     parser.add_argument("--wasm-opt", default="wasm-opt")
+    parser.add_argument("--wasm-objdump", default="wasm-objdump")
+    parser.add_argument("--debug-dwarf", action="store_true", help="rebuild source DWARF for the linked wasm32-js module")
     args = parser.parse_args(argv)
     args.compiler_host = False
     link_js(args)

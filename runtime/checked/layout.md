@@ -48,3 +48,19 @@ use the linked root dispatch.
 `messages.txt` is indexed by the diagnostic numbers in checked Dew.
 Each fixed-width diagnostic record contains the prefixed, newline-terminated
 message followed by zero padding.
+
+On Wasm32 targets (`wasm32-wasi`, `wasm32-unknown`, `wasm32-js`), `checked_trap`
+writes a 32-byte little-endian failure record at fixed offset `256` in runtime
+memory 0 *before* invoking `debug_checked_fault`, writing stderr, calling
+`proc_exit`/`trap_exit`, or executing `unreachable`:
+
+| Memory 0 offset | Contents |
+| --- | --- |
+| 256 | U32 magic `0x54574544` (`"DEWT"` LE; `0` before any checked trap) |
+| 260 | U32 latest checked-failure reason code (index into `messages.txt`) |
+| 264 | U32 trap exit status (`70`) |
+| 268 | U32 diagnostic message byte address in memory 0 |
+| 272 | U32 diagnostic message byte length |
+| 276 | U32 owner checked-context base address (`load32_at(40)`) |
+| 280 | U32 checked-trap entry count |
+| 284 | U32 first (root-cause) checked-failure reason code |

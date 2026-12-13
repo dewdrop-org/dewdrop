@@ -17,6 +17,9 @@ from wasm_host import Host
 
 TRAP_ASSERT = b"trap: assertion failed\n"
 TRAP_DIV = b"trap: division by zero\n"
+TRAP_REASON_ASSERT = 38
+TRAP_REASON_DIV = 34
+TRAP_FAULT_MAGIC = 0x54574544
 WASM_COMMAND_PROBE = """\
 export fn run(mode: U32) -> U32 {
     if mode == 1u32 { assert(false); }
@@ -33,7 +36,28 @@ class FacetExit(Exception):
         self.status = status
 
 
-def run_facet(engine, module, mode=0):
+def read_fault_record(store, exports):
+    memory = exports["memory"]
+    raw = bytes(memory.read(store, 256, 288))
+    fields = tuple(int.from_bytes(raw[i:i + 4], "little") for i in range(0, 32, 4))
+    magic, reason, status, msg_addr, msg_len, context_addr, trap_count, first_reason = fields
+    msg = b""
+    if magic == TRAP_FAULT_MAGIC and msg_len and msg_addr + msg_len <= memory.data_len(store):
+        msg = bytes(memory.read(store, msg_addr, msg_addr + msg_len))
+    return {
+        "magic": magic,
+        "reason": reason,
+        "status": status,
+        "msg_addr": msg_addr,
+        "msg_len": msg_len,
+        "context_addr": context_addr,
+        "trap_count": trap_count,
+        "first_reason": first_reason,
+        "msg": msg,
+    }
+
+
+def run_facet(engine, module, mode=0, *, return_fault=False):
     store = wasmtime.Store(engine)
     linker = wasmtime.Linker(engine)
     streams = {12: bytearray(), 34: bytearray()}
@@ -68,10 +92,12 @@ def run_facet(engine, module, mode=0):
     assert isinstance(result, int)
     if streams[12] or streams[34]:
         assert calls > 1
+    if return_fault:
+        return result, bytes(streams[12]), bytes(streams[34]), read_fault_record(store, exports)
     return result, bytes(streams[12]), bytes(streams[34])
 
 
-def run_wasi(engine, module, directory, mode=0):
+def run_wasi(engine, module, directory, mode=0, *, return_fault=False):
     store = wasmtime.Store(engine)
     stdout, stderr = directory / "stdout", directory / "stderr"
     wasi = wasmtime.WasiConfig()
@@ -85,6 +111,8 @@ def run_wasi(engine, module, directory, mode=0):
         result = exports["$call"](store, mode) if mode else exports["_start"](store)
     except wasmtime.ExitTrap as exit_call:
         result = exit_call.code
+    if return_fault:
+        return result, stdout.read_bytes(), stderr.read_bytes(), read_fault_record(store, exports)
     return result, stdout.read_bytes(), stderr.read_bytes()
 
 
@@ -116,11 +144,23 @@ def check(args, directory):
     probe_source.write_text(WASM_COMMAND_PROBE, encoding="utf-8")
     wasi = build(probe_source, "command-probe", fixture_host=True)
     facet = build(probe_source, "command-probe", facet=True, fixture_host=True)
-    for run, module in ((lambda mod, mode: run_wasi(engine, mod, directory, mode), wasi),
-                        (lambda mod, mode: run_facet(engine, mod, mode), facet)):
-        assert run(module, 0) == (0, b"", b"")
-        assert run(module, 1) == (70, b"", TRAP_ASSERT)
-        assert run(module, 2) == (70, b"", TRAP_DIV)
+    for run, module in ((lambda mod, mode: run_wasi(engine, mod, directory, mode, return_fault=True), wasi),
+                        (lambda mod, mode: run_facet(engine, mod, mode, return_fault=True), facet)):
+        rc0, out0, err0, fault0 = run(module, 0)
+        assert (rc0, out0, err0) == (0, b"", b"")
+        assert fault0["magic"] == 0 and fault0["trap_count"] == 0
+
+        rc1, out1, err1, fault1 = run(module, 1)
+        assert (rc1, out1, err1) == (70, b"", TRAP_ASSERT)
+        assert (fault1["magic"] == TRAP_FAULT_MAGIC and fault1["reason"] == TRAP_REASON_ASSERT and
+                fault1["first_reason"] == TRAP_REASON_ASSERT and fault1["status"] == 70 and
+                fault1["trap_count"] == 1 and fault1["context_addr"] != 0 and fault1["msg"] == TRAP_ASSERT), fault1
+
+        rc2, out2, err2, fault2 = run(module, 2)
+        assert (rc2, out2, err2) == (70, b"", TRAP_DIV)
+        assert (fault2["magic"] == TRAP_FAULT_MAGIC and fault2["reason"] == TRAP_REASON_DIV and
+                fault2["first_reason"] == TRAP_REASON_DIV and fault2["status"] == 70 and
+                fault2["trap_count"] == 1 and fault2["context_addr"] != 0 and fault2["msg"] == TRAP_DIV), fault2
     assert run_wasi(engine, build(ROOT / "fixtures" / "self-host-native.dew", "self-host-native"), directory) == (0, b"", b"")
     for fixture in ("simd-loops.dew", "growable-arrays.dew", "checked/utf8.dew"):
         module = build(ROOT / "fixtures" / fixture, Path(fixture).stem)
