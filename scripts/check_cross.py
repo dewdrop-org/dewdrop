@@ -739,6 +739,68 @@ def check_aarch64_backward_emitter(args, work, shared, qemu):
                 if b"ADD_ABS_LO12" in ln and b"\tadd\t" not in prev and b"\tldr" not in prev and b"\tstr" not in prev:
                     raise AssertionError(f"aarch64-{os_name} mismatched LO12 reloc: {prev!r} || {ln!r}")
 
+    # 6. >4 GiB String pointer width preservation (macOS/Windows >4 GiB .rodata) +
+    #    arm_fused_u32_low in FUSED_ALU + (a >> k) & 1 == 0 (ubfx/tbz conflict) regression.
+    hi_src = work / "aarch64-bw-hiaddr-fusion.dew"
+    hi_src.write_text(
+        "fn str_sum(s: String, salt: U32) -> U32 {\n"
+        "    if s == null { return 0u32; }\n"
+        "    var acc = salt;\n"
+        "    var i = 0u32;\n"
+        "    while i < s.len {\n"
+        "        acc = acc + u32_from_u8(s[i]);\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "fn choose_str(flag: Bool) -> String {\n"
+        '    let a = "alpha-hi-str";\n'
+        '    let b = "beta-hi-str!";\n'
+        "    if flag { a } else { b }\n"
+        "}\n"
+        "fn spill_strings(n: U32) -> U32 {\n"
+        '    let s0 = "one-111"; let s1 = "two-222"; let s2 = "thr-333"; let s3 = "fou-444";\n'
+        '    let s4 = "fiv-555"; let s5 = "six-666"; let s6 = "sev-777"; let s7 = "eig-888";\n'
+        '    let s8 = "nin-999"; let s9 = "ten-000"; let s10 = "elv-aaa"; let s11 = "twv-bbb";\n'
+        "    var cur = choose_str(n > 0u32);\n"
+        "    let c0 = black_box(str_sum(s0, n));\n"
+        "    let c1 = black_box(str_sum(s1, c0));\n"
+        "    let c2 = black_box(str_sum(s2, c1));\n"
+        "    let c3 = black_box(str_sum(s3, c2));\n"
+        "    let c4 = black_box(str_sum(s4, c3));\n"
+        "    let c5 = black_box(str_sum(s5, c4));\n"
+        "    let c6 = black_box(str_sum(s6, c5));\n"
+        "    let c7 = black_box(str_sum(s7, c6));\n"
+        "    let c8 = black_box(str_sum(s8, c7));\n"
+        "    let c9 = black_box(str_sum(s9, c8));\n"
+        "    let c10 = black_box(str_sum(s10, c9));\n"
+        "    let c11 = black_box(str_sum(s11, c10));\n"
+        '    if c11 == 0u32 { cur = "fallback"; }\n'
+        "    str_sum(cur, c11)\n"
+        "}\n"
+        "fn test_fused_u32_low_and_tbz(x: U64, base: U32, flags: U32) -> U32 {\n"
+        "    let packed = base | (u32_low(x) << 6u32);\n"
+        "    let bit16 = if ((flags >> 16u32) & 1u32) == 0u32 { 10u32 } else { 20u32 };\n"
+        "    packed + bit16\n"
+        "}\n"
+        "pub fn main() -> U32 {\n"
+        "    let h = spill_strings(1u32);\n"
+        "    let f0 = test_fused_u32_low_and_tbz(0x1234567800000005u64, 3u32, 0x00000000u32);\n"
+        "    let f1 = test_fused_u32_low_and_tbz(0xdeadbeef00000007u64, 1u32, 0x00010000u32);\n"
+        "    // f0 = (3 | (5 << 6)) + 10 = 323 + 10 = 333\n"
+        "    // f1 = (1 | (7 << 6)) + 20 = 449 + 20 = 469\n"
+        "    if h > 1000u32 && f0 == 333u32 && f1 == 469u32 { 42u32 } else { 1u32 }\n"
+        "}\n"
+    )
+    hi_obj = work / "aarch64-bw-hiaddr-fusion.o"
+    hi_exe = work / "aarch64-bw-hiaddr-fusion"
+    compile_dew(args.compiler, "aarch64", hi_src, hi_obj, ("--opt=release",))
+    run(args.lld, "-flavor", "gnu", "-static", "--build-id=none", "--image-base=0x140000000",
+        *shared, hi_obj, "-o", hi_exe)
+    hi_out, hi_err = run(qemu, hi_exe, status=42)
+    if hi_out or hi_err:
+        raise AssertionError(f"aarch64 hiaddr-fusion produced {hi_out!r} {hi_err!r}")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
