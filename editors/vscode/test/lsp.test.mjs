@@ -134,26 +134,63 @@ async function testDirectWasmModule() {
   const onePos = dew.offset_to_position(crlf, 0, crlfBytes.length, oneByte);
   assert.deepEqual({ line: onePos.line, col: onePos.col }, { line: 1, col: 4 });
 
-  // 2. Soak test: 250 repeated queries in a single Wasm instance with zero memory growth
+  // 2. Wasm-served metadata & formatting exports
+  const semTypes = (dew.metadata_semantic_token_types() || '').split('\n');
+  const semMods = (dew.metadata_semantic_token_modifiers() || '').split('\n');
+  assert.equal(semTypes.length, 15);
+  assert.equal(semMods.length, 4);
+  const diag9 = dew.metadata_diagnostic(9);
+  assert.equal(diag9.found, true);
+  assert.equal(diag9.code, 'E009');
+  assert.ok(diag9.message.includes(';'));
+  const comp40 = dew.metadata_builtin_completion(40);
+  assert.equal(comp40.found, true);
+  assert.equal(comp40.label, 'assert');
+  assert.ok(comp40.doc.includes('70'));
+  assert.ok(dew.metadata_builtin_signature('atomic_cas').includes('atomic_cas'));
+  assert.ok(dew.metadata_builtin_doc('#feature').includes('#feature'));
+  assert.equal(dew.metadata_stdlib_builtin_ns(5), 'U32');
+  const hoverMd = Buffer.from(dew.format_hover_markdown(11, 'assert', '', '')).toString('utf8');
+  assert.ok(hoverMd.includes('fn assert(cond: Bool) -> Unit') && hoverMd.includes('70'));
+  assert.equal(Buffer.from(dew.metadata_unquote_string('"a\\nb\\x41"')).toString('utf8'), 'a\nbA');
+  const sigSpans = dew.metadata_signature_param_spans('fn f(a: Array<U32>, b: (I32, I32)) -> Unit');
+  assert.equal(sigSpans.length, 4);
+  const fnPtrSig = 'fn apply(f: fn(U32) -> U32, g: Result<fn(U32) -> U32, I32>) -> U32';
+  const fnPtrSpans = dew.metadata_signature_param_spans(fnPtrSig);
+  assert.equal(fnPtrSpans.length, 4, `Expected 2 params for fn-pointer signature, got spans ${JSON.stringify(fnPtrSpans)}`);
+  const staleE005 = dew.query_code_action_range('import foo', 1, 'E005', 5, 0, 5, 6);
+  assert.equal(staleE005.found, false, 'Stale E005 past EOF must not emit an inverted range');
+  const featTestSrc = '#feature(os == "linux")\ntest "linux_only" { assert(true); }\n';
+  const featTestLenses = dew.query_code_lenses(featTestSrc, [0], [Buffer.byteLength(featTestSrc, 'utf8')], 0);
+  assert.equal(featTestLenses.length, 8);
+  assert.equal(featTestLenses[0], 6);
+  assert.equal(featTestLenses[7], 0, '#feature-gated test must not be misclassified as bench');
+
+  // 3. Soak test: 250 repeated queries in a single Wasm instance with zero memory growth
   const sample = 'struct Pt {\n    x: I32\n    y: I32\n}\nfn sum(p: Pt) -> I32 { p.x + p.y }\n';
   const sampleLen = Buffer.byteLength(sample, 'utf8');
   // Warm up once
   dew.analyze_diagnostics(sample, [0], [sampleLen]);
+  dew.format_hover_markdown(11, 'assert', '', '');
   const baselineBytes = dew.memory.buffer.byteLength;
   for (let i = 0; i < 250; i += 1) {
     const d = dew.analyze_diagnostics(sample, [0], [sampleLen]);
     assert.equal(d.length, 0);
     const h = dew.query_hover(sample, [0], [sampleLen], { file_idx: 0, line: 4, col: 25 });
     assert.equal(h.found, true);
+    const md = dew.format_hover_markdown(h.kind, 'x', 'x: I32', '// field doc');
+    assert.ok(md.length > 0);
     const c = dew.query_completions(sample, [0], [sampleLen], { file_idx: 0, line: 4, col: 25 });
     assert.ok(c.length >= 12);
+    const dm = dew.metadata_diagnostic(9);
+    assert.equal(dm.code, 'E009');
   }
   assert.equal(
     dew.memory.buffer.byteLength,
     baselineBytes,
     `Wasm linear memory grew during 250 repeated queries (${baselineBytes} -> ${dew.memory.buffer.byteLength})`,
   );
-  console.log('  direct wasm-js module + Unicode + 250-cycle zero-leak soak passed');
+  console.log('  direct wasm-js module + Unicode + Wasm metadata + 250-cycle zero-leak soak passed');
 }
 
 async function testLspStdioServer() {
@@ -1522,9 +1559,9 @@ async function testTypeNamespacedFunctionsLsp() {
     const arrNsLabels = new Set(compArrNs.map((c) => c.label));
     assert.ok(arrNsLabels.has('add'), `Expected Array::add in completion, got ${[...arrNsLabels]}`);
 
-    // Verify canonical Wasm stdlib scanner matches JS fallback on type-namespaced & spawn forms
+    // Verify canonical Wasm stdlib scanner on type-namespaced & spawn forms
     const { loadDewEngine } = await import('../server/lsp.mjs');
-    const { scanDewSourceWasm, scanDewSourceJs } = await import('../server/stdlib-resolve.mjs');
+    const { scanDewSource, scanDewSourceWasm } = await import('../server/stdlib-resolve.mjs');
     const engine = await loadDewEngine(MODULE_PATH);
     const probeSrc = [
       'extern "C" fn f64::sqrt(x: F64) -> F64;',
@@ -1538,10 +1575,10 @@ async function testTypeNamespacedFunctionsLsp() {
       '}',
     ].join('\n');
     const wScan = scanDewSourceWasm(probeSrc, engine);
-    const jScan = scanDewSourceJs(probeSrc);
-    assert.deepEqual([...wScan.decls].sort(), [...jScan.decls].sort(), 'Wasm vs JS stdlib scan decls mismatch');
-    assert.deepEqual([...wScan.refs].sort(), [...jScan.refs].sort(), 'Wasm vs JS stdlib scan refs mismatch');
-    assert.equal(wScan.isFreestanding, jScan.isFreestanding);
+    const dScan = scanDewSource(probeSrc, engine);
+    assert.deepEqual([...wScan.decls].sort(), [...dScan.decls].sort());
+    assert.deepEqual([...wScan.refs].sort(), [...dScan.refs].sort());
+    assert.equal(wScan.isFreestanding, dScan.isFreestanding);
     assert.ok(wScan.decls.has('F64::sqrt'), 'extern fn f64::sqrt must canonicalize to F64::sqrt');
     assert.ok(wScan.decls.has('write'), 'static mut write must record write in decls');
     assert.ok(wScan.refs.has('U32::popcount'), 'spawn u32::popcount must emit U32::popcount');

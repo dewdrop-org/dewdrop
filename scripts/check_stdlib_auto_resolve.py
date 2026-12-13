@@ -578,25 +578,12 @@ def check_rules_sync() -> None:
         "scripts/stdlib_resolve.py EMBEDDED_RESOLVER_RULES drifted from tooling/common/stdlib_resolver_rules.json"
     )
     assert py_sr.load_resolver_rules() == canonical
-
-    node = shutil.which("node")
-    assert node is not None, "node is required for cross-resolver JS/Wasm parity checks"
-    js_probe = (
-        f"import {{ EMBEDDED_RESOLVER_RULES }} from {json.dumps((ROOT / 'editors' / 'vscode' / 'server' / 'stdlib-resolve.mjs').as_uri())};\n"
-        "process.stdout.write(JSON.stringify(EMBEDDED_RESOLVER_RULES));\n"
-    )
-    res = run([node, "--input-type=module", "-e", js_probe], cwd=ROOT, env=os.environ.copy())
-    assert_ok(res, "load JS EMBEDDED_RESOLVER_RULES")
-    js_embedded = json.loads(res.stdout)
-    assert js_embedded == canonical, (
-        "editors/vscode/server/stdlib-resolve.mjs EMBEDDED_RESOLVER_RULES drifted from tooling/common/stdlib_resolver_rules.json"
-    )
-    print("  [ok] canonical rules JSON == Python mirror == JS mirror")
+    print("  [ok] canonical rules JSON == Python mirror (JS LSP uses Wasm scanner directly)")
 
 
 def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> None:
-    """Run identical test cases across Native Dew CLI, Python, Wasm-LSP, and JS fallback resolvers."""
-    print("Checking cross-resolver parity (Dew CLI == Python == Wasm LSP == JS fallback)...")
+    """Run identical test cases across Native Dew CLI, Python, and Wasm-LSP resolvers."""
+    print("Checking cross-resolver parity (Dew CLI == Python == Wasm LSP)...")
     node = shutil.which("node")
     assert node is not None, "node is required for cross-resolver parity checks"
     std_dir = (ROOT / "stdlib").resolve()
@@ -939,44 +926,37 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
                 "workspaceDir": str(cdir),
             })
 
-        # 3 & 4. VS Code JS resolver (both Wasm-backed and standalone JS fallback) in one fast Node run
-        js_driver = (
-            f"import path from 'node:path';\n"
-            f"import {{ resolveStdlibFiles, scanDewSourceWasm, scanDewSourceJs }} from {json.dumps((ROOT / 'editors' / 'vscode' / 'server' / 'stdlib-resolve.mjs').as_uri())};\n"
-            f"const stdDir = {json.dumps(str(std_dir))};\n"
-            f"const specs = {json.dumps(js_specs)};\n"
-            f"let engine = null;\n"
-            f"if ({json.dumps(has_wasm)}) {{\n"
-            f"  const mod = await import({json.dumps(wasm_mod.as_uri())});\n"
-            f"  engine = await mod.instantiate();\n"
-            f"}}\n"
-            f"const out = {{ hasWasm: Boolean(engine), js: {{}}, wasm: {{}} }};\n"
-            f"for (const s of specs) {{\n"
-            f"  const jsPaths = resolveStdlibFiles(s.files, {{ targetFsPath: s.targetFsPath, workspaceDir: s.workspaceDir, autoStdlib: s.autoStdlib, engine: null, stdlibDir: stdDir }});\n"
-            f"  out.js[s.label] = jsPaths.map((p) => path.basename(p, '.dew'));\n"
-            f"  if (engine) {{\n"
-            f"    const wasmPaths = resolveStdlibFiles(s.files, {{ targetFsPath: s.targetFsPath, workspaceDir: s.workspaceDir, autoStdlib: s.autoStdlib, engine, stdlibDir: stdDir }});\n"
-            f"    out.wasm[s.label] = wasmPaths.map((p) => path.basename(p, '.dew'));\n"
-            f"  }}\n"
-            f"}}\n"
-            f"process.stdout.write(JSON.stringify(out));\n"
-        )
-        r_js = run([node, "--input-type=module", "-e", js_driver], cwd=ROOT, env=base_env)
-        assert_ok(r_js, "JS/Wasm cross-resolver parity driver")
-        js_out = json.loads(r_js.stdout)
+        # 3. VS Code Wasm-backed LSP resolver in one fast Node run (when dew-language.mjs is built)
+        wasm_results: dict[str, list[str]] = {}
+        if has_wasm:
+            js_driver = (
+                f"import path from 'node:path';\n"
+                f"import {{ resolveStdlibFiles }} from {json.dumps((ROOT / 'editors' / 'vscode' / 'server' / 'stdlib-resolve.mjs').as_uri())};\n"
+                f"const stdDir = {json.dumps(str(std_dir))};\n"
+                f"const specs = {json.dumps(js_specs)};\n"
+                f"const mod = await import({json.dumps(wasm_mod.as_uri())});\n"
+                f"const engine = await mod.instantiate();\n"
+                f"const out = {{}};\n"
+                f"for (const s of specs) {{\n"
+                f"  const wasmPaths = resolveStdlibFiles(s.files, {{ targetFsPath: s.targetFsPath, workspaceDir: s.workspaceDir, autoStdlib: s.autoStdlib, engine, stdlibDir: stdDir }});\n"
+                f"  out[s.label] = wasmPaths.map((p) => path.basename(p, '.dew'));\n"
+                f"}}\n"
+                f"process.stdout.write(JSON.stringify(out));\n"
+            )
+            r_js = run([node, "--input-type=module", "-e", js_driver], cwd=ROOT, env=base_env)
+            assert_ok(r_js, "Wasm LSP cross-resolver parity driver")
+            wasm_results = json.loads(r_js.stdout)
 
         for label, _, expected, _ in cases:
             got_dew = dew_results[label]
             got_py = py_results[label]
-            got_js = js_out["js"][label]
             assert got_dew == got_py, f"[{label}] Dew CLI != Python: dew={got_dew} py={got_py}"
-            assert got_dew == got_js, f"[{label}] Dew CLI != JS fallback: dew={got_dew} js={got_js}"
-            if js_out["hasWasm"]:
-                got_wasm = js_out["wasm"][label]
+            if has_wasm:
+                got_wasm = wasm_results[label]
                 assert got_dew == got_wasm, f"[{label}] Dew CLI != Wasm LSP: dew={got_dew} wasm={got_wasm}"
             assert got_dew == expected, f"[{label}] resolved modules mismatch: got {got_dew}, expected {expected}"
 
-    mode_desc = "4/4 resolvers (Dew CLI, Python, Wasm LSP, JS fallback)" if has_wasm else "3/3 resolvers (Dew CLI, Python, JS fallback; build language-service for Wasm)"
+    mode_desc = "3/3 resolvers (Dew CLI, Python, Wasm LSP)" if has_wasm else "2/2 resolvers (Dew CLI, Python; build language-service for Wasm)"
     print(f"  [ok] cross-resolver parity passed ({len(cases)} cases across {mode_desc})")
 
 

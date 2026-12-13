@@ -3,7 +3,10 @@
  * for `dew-language.mjs` / `dew-language.wasm`.
  */
 
-import { applyFormatPlan as applyFormatPlanResult } from '../../../../editors/vscode/server/dew-metadata.mjs';
+import {
+  applyFormatPlan as applyFormatPlanResult,
+  type DewMetadataEngine,
+} from '../../../../editors/vscode/server/dew-metadata.mjs';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8');
@@ -36,7 +39,7 @@ export interface CompileResult {
   elapsedMs: number;
 }
 
-export interface DewLanguageEngine {
+export interface DewLanguageEngine extends DewMetadataEngine {
   readonly memory: WebAssembly.Memory;
   format_plan(source: string | null, indent_width: number): number[];
   analyze_diagnostics(source: string | null, file_starts: readonly number[], file_ends: readonly number[]): number[];
