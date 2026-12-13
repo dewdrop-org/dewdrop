@@ -162,7 +162,8 @@ def check(args, directory):
                 fault2["first_reason"] == TRAP_REASON_DIV and fault2["status"] == 70 and
                 fault2["trap_count"] == 1 and fault2["context_addr"] != 0 and fault2["msg"] == TRAP_DIV), fault2
     assert run_wasi(engine, build(ROOT / "fixtures" / "self-host-native.dew", "self-host-native"), directory) == (0, b"", b"")
-    for fixture in ("simd-loops.dew", "growable-arrays.dew", "checked/utf8.dew"):
+    for fixture in ("simd-loops.dew", "growable-arrays.dew", "shared-mid-end-opts.dew",
+                    "shared-mid-end-simd.dew", "checked/utf8.dew"):
         module = build(ROOT / "fixtures" / fixture, Path(fixture).stem)
         assert run_wasi(engine, module, directory) == (42, b"", b"")
 

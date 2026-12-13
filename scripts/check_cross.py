@@ -19,6 +19,7 @@ RVV_CPU = "rv64,v=true,vext_spec=v1.0,elen=64"
 RVV_FIXTURES = frozenset({
     "simd-lanes.dew", "simd-loops.dew",
     "simd-fp16.dew", "rvv-variant-pressure.dew",
+    "shared-mid-end-simd.dew",
     "checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew",
 })
 FIXTURES = (
@@ -27,6 +28,7 @@ FIXTURES = (
     "simd-fp16.dew", "growable-arrays.dew",
     "rvv-variant-pressure.dew", "loop-carried-branches.dew",
     "auto-vec-loops.dew",
+    "shared-mid-end-opts.dew", "shared-mid-end-simd.dew",
     "checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew",
 )
 
@@ -140,6 +142,23 @@ def check_target(args, work, target, qemu):
             gt_out, gt_err = run(qemu, gt_exe, status=70)
             if gt_out or b"assertion failed" not in gt_err:
                 raise AssertionError(f"aarch64 auto-vec-guard-trap.dew expected assertion trap, got {gt_out!r} {gt_err!r}")
+        if fixture in ("shared-mid-end-opts.dew", "shared-mid-end-simd.dew"):
+            # Verify --opt=release --debug-info=full emits byte-identical .text to --opt=release.
+            dbg_obj = work / f"{target}-{tag}-dbgfull.o"
+            compile_dew(args.compiler, profile, ROOT / "fixtures" / fixture, dbg_obj,
+                        ("--opt=release", "--debug-info=full"))
+            rel_text, _ = run(args.readelf, "-x", ".text", obj)
+            dbg_text, _ = run(args.readelf, "-x", ".text", dbg_obj)
+            if rel_text != dbg_text:
+                raise AssertionError(f"{target} {fixture}: --debug-info=full changed .text bytes")
+        if fixture == "shared-mid-end-opts.dew" and arm:
+            for sym in ("ifconv_single_phi", "ifconv_two_phi_swap"):
+                fn_asm = body(args, obj, sym, extra_objdump)
+                if b"csel" not in fn_asm:
+                    raise AssertionError(f"missing AArch64 csel in {fixture} {sym}:\n{fn_asm.decode()}")
+            fp_asm = body(args, obj, "ifconv_fp_empty_arm", extra_objdump)
+            if b"fcsel" not in fp_asm:
+                raise AssertionError(f"missing AArch64 fcsel in {fixture} ifconv_fp_empty_arm:\n{fp_asm.decode()}")
         if not arm and fixture in ("simd-lanes.dew", "simd-loops.dew", "simd-fp16.dew", "rvv-variant-pressure.dew"):
             assembly, _ = run(args.objdump, "-d", *extra_objdump, obj)
             if re.search(rb"\bv(?:2[4-9]|3[01])\b", assembly):

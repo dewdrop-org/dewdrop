@@ -79,6 +79,28 @@ The [retained-tape scaling benchmark](retained-tape-scaling.md) generates up to
 16,384 input-dependent public routines and records raw wall-time and peak-RSS
 samples for both Wasm and x86-64 emission.
 
+## Shared mid-end and backend discipline
+
+Target-independent SSA optimizations live in the shared Tape IR mid-end
+(`self_host/native_ssa_opt.dew`) and scalar planner (`plan_scalar_with_debug`
+in `self_host/scalar_tape.dew`), gated by a single packed `TargetProfile`
+(`TPROF_*` capability/profitability flags and vector width). Shared passes —
+including dominating load/length CSE and store-to-load forwarding
+(`native_cse_dominating_loads`), nested/outer-loop LICM and affine IVSR
+(`native_loop_licm_ivsr`), pure diamond if-conversion (`native_ifconv_diamonds`),
+demanded SIMD lane elimination (`native_elim_dead_simd_lanes`), integer
+reinterpret aliasing (`native_alias_int_reinterprets`), local CSE, and
+range-proven mask elision — run across x86-64, AArch64, RV64, and Wasm32
+wherever `TargetProfile` enables them.
+
+**Backend discipline:** New optimizations belong in the shared Tape IR
+(`self_host/native_ssa_opt.dew`) gated by `TargetProfile` (`TPROF_*`) first;
+add ISA-specific lowering in a target emitter only when a measured benchmark
+demonstrates a clear need. Any mid-end pass that inserts, deletes, or reorders
+tape rows must update the parallel debug side-table (`dbg` via
+`debug_side_remap`) so `--opt=release --debug-info=full` keeps byte-identical
+`.text` to `--opt=release` on every native target.
+
 ## Native register diagnostics
 
 Both options are off by default. They run while the self-hosted compiler emits
