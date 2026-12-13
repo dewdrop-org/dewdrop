@@ -1,0 +1,2717 @@
+// Pure-Dew Wasm DWARF reconstruction across module merge, import resolution,
+// index renumbering, and `wasm-opt --remove-unused-module-elements`.
+//
+// Parses compiler `dew.debug.sources` (v1..v4), instruments statement/value/task
+// markers before `wasm-merge`, tracks all merged memories, recovers exact final
+// Code-section-relative instruction offsets after `wasm-opt`, strips temporary
+// `$dew.debug.*` exports, and appends `dew.debug.image`, `dew.debug.types`,
+// `.debug_abbrev`, `.debug_info`, `.debug_line`, and `.debug_loc`.
+
+pub const WDBG_FAULT_EXPORT: String = "$dew.debug.checked-fault"
+const WDBG_PREFIX: String = "$dew.debug."
+const WDBG_FAULT_ROUTINE: String = "dd_debug_checked_fault"
+const WDBG_FAULT_SOURCE: String = "<dew-runtime>/checked-failure"
+const WDBG_TASK_SOURCE: String = "<dew-runtime>/serial-tasks"
+const WDBG_MAX_SOURCE_BYTES: U32 = 16777216u32
+
+// Flat table bundle passed by value (all fields are Ref<Array<...>>).
+pub struct WdbgState {
+    hdr: Ref<Array<U32>>      // [active, require_fault, unit_count, next_site, entry_off, entry_len]
+    pool: Ref<Array<U8>>      // raw byte pool for strings (referenced by off, len)
+    sources: Ref<Array<U32>>  // stride 4: [path_off, path_len, fp_lo, fp_hi]
+    mems: Ref<Array<U32>>     // stride 6: [alias_off, alias_len, ns_off, ns_len, name_off, name_len]
+    roots: Ref<Array<U32>>    // stride 2: [name_off, name_len]
+    units: Ref<Array<U32>>    // stride 12: [marker_g, g_i32, g_i64, g_f32, g_f64, g_v128, task_mem, has_tasks, rt_start, rt_cnt, ns_off, ns_len]
+    routines: Ref<Array<U32>> // stride 14: [unit_id, orig_idx, final_idx, body_start, body_end, name_off, name_len, file_idx, line, bind_start, bind_cnt, row_start, row_cnt, flags]
+    bindings: Ref<Array<U32>> // stride 12: [name_off, name_len, type_off, type_len, local_idx, wtype, width, enc, file_idx, line, is_param, layout]
+    rows: Ref<Array<U32>>     // stride 10: [routine_idx, pc, file_idx, line, col, act_start, act_cnt, task_home, seen, reserved]
+    act: Ref<Array<U32>>      // active binding relative indices
+    tasks: Ref<Array<U32>>    // stride 12: [num, phase, site, file_idx, line, col, callee_off, callee_len, entry_file, entry_line, has_home, home_unit]
+    types_out: Ref<Array<U8>> // concatenated DEWTYP01 blobs
+}
+
+// ============================================================================
+// Low-level LEB128 / byte / pool / JSON helpers
+// ============================================================================
+
+fn wdbg_push_sleb32(out: Ref<Array<U8>>, val: I32) -> Unit {
+    var v = val;
+    var more = true;
+    while more {
+        let byte_v = reinterpret::<U32>(v) & 127u32;
+        v = v >> 7;
+        if (v == 0 && (byte_v & 64u32) == 0u32) || (v == -1 && (byte_v & 64u32) != 0u32) {
+            out.push(u8_from_u32_trunc(byte_v));
+            more = false;
+        } else {
+            out.push(u8_from_u32_trunc(byte_v | 128u32));
+        }
+    }
+}
+
+fn wdbg_push_u16_le(out: Ref<Array<U8>>, v: U32) -> Unit {
+    out.push(u8_from_u32_trunc(v & 255u32));
+    out.push(u8_from_u32_trunc((v >> 8u32) & 255u32));
+}
+
+fn wdbg_patch_u32_le(out: Ref<Array<U8>>, off: U32, v: U32) -> Unit {
+    out[off] = u8_from_u32_trunc(v & 255u32);
+    out[off + 1u32] = u8_from_u32_trunc((v >> 8u32) & 255u32);
+    out[off + 2u32] = u8_from_u32_trunc((v >> 16u32) & 255u32);
+    out[off + 3u32] = u8_from_u32_trunc((v >> 24u32) & 255u32);
+}
+
+fn wdbg_read_sleb32(data: Ref<Array<U8>>, pos: U32, end: U32, out_next: Ref<Array<U32>>) -> U32 {
+    var p = pos;
+    var result = 0u32;
+    var shift = 0u32;
+    var count = 0u32;
+    while count < 5u32 {
+        if p >= end {
+            out_next[0u32] = 4294967295u32;
+            return 0u32;
+        }
+        let b = u32_from_u8(data[p]);
+        p = p + 1u32;
+        result = result | ((b & 127u32) << shift);
+        shift = shift + 7u32;
+        if b < 128u32 {
+            if shift < 32u32 && (b & 64u32) != 0u32 {
+                result = result | (4294967295u32 << shift);
+            }
+            out_next[0u32] = p;
+            return result;
+        }
+        count = count + 1u32;
+    }
+    out_next[0u32] = 4294967295u32;
+    0u32
+}
+
+fn wdbg_skip_sleb64(data: Ref<Array<U8>>, pos: U32, end: U32) -> U32 {
+    var p = pos;
+    var count = 0u32;
+    while count < 10u32 {
+        if p >= end { return 4294967295u32; }
+        let b = u32_from_u8(data[p]);
+        p = p + 1u32;
+        if b < 128u32 { return p; }
+        count = count + 1u32;
+    }
+    4294967295u32
+}
+
+fn wdbg_pool_add_slice(pool: Ref<Array<U8>>, src: Ref<Array<U8>>, start: U32, end: U32) -> U32 {
+    let off = pool.length;
+    let _ = cli_buf_append_slice(pool, src, start, end);
+    off
+}
+
+fn wdbg_pool_add_str(pool: Ref<Array<U8>>, s: String) -> U32 {
+    let off = pool.length;
+    let _ = bytes_append_string(pool, s);
+    off
+}
+
+fn wdbg_slice_eq_slice(a: Ref<Array<U8>>, as0: U32, alen: U32, b: Ref<Array<U8>>, bs0: U32, blen: U32) -> Bool {
+    if alen != blen { return false; }
+    var i = 0u32;
+    while i < alen {
+        if a[as0 + i] != b[bs0 + i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn wdbg_slice_has_nul(data: Ref<Array<U8>>, start: U32, end: U32) -> Bool {
+    var i = start;
+    while i < end {
+        if data[i] == 0u8 { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+fn wdbg_append_json_str(out: Ref<Array<U8>>, src: Ref<Array<U8>>, start: U32, len: U32) -> Unit {
+    out.push(u8_from_u32_trunc('"'));
+    var i = 0u32;
+    while i < len {
+        let b = src[start + i];
+        let v = u32_from_u8(b);
+        if v == 34u32 {
+            let _ = bytes_append_string(out, "\\\"");
+        } else if v == 92u32 {
+            let _ = bytes_append_string(out, "\\\\");
+        } else if v == 10u32 {
+            let _ = bytes_append_string(out, "\\n");
+        } else if v == 13u32 {
+            let _ = bytes_append_string(out, "\\r");
+        } else if v == 9u32 {
+            let _ = bytes_append_string(out, "\\t");
+        } else if v < 32u32 {
+            let _ = bytes_append_string(out, "\\u00");
+            let hex = "0123456789abcdef";
+            out.push(hex[(v >> 4u32) & 15u32]);
+            out.push(hex[v & 15u32]);
+        } else {
+            out.push(b);
+        }
+        i = i + 1u32;
+    }
+    out.push(u8_from_u32_trunc('"'));
+}
+
+fn wdbg_append_section(out: Ref<Array<U8>>, sec_id: U8, payload: Ref<Array<U8>>) -> Unit {
+    out.push(sec_id);
+    bp_push_uleb32(out, payload.length);
+    let _ = cli_buf_append(out, payload);
+}
+
+fn wdbg_append_custom_section(out: Ref<Array<U8>>, name: String, payload: Ref<Array<U8>>) -> Unit {
+    let sec: Array<U8> = [];
+    bp_push_uleb32(&sec, name.len);
+    let _ = bytes_append_string(&sec, name);
+    let _ = cli_buf_append(&sec, payload);
+    wdbg_append_section(out, 0u8, &sec);
+}
+
+fn wdbg_push_export_entry(out: Ref<Array<U8>>, name: Ref<Array<U8>>, kind: U8, idx: U32) -> Unit {
+    bp_push_uleb32(out, name.length);
+    let _ = cli_buf_append(out, name);
+    out.push(kind);
+    bp_push_uleb32(out, idx);
+}
+
+fn wdbg_valtype_slot(wtype: U32) -> U32 {
+    if wtype == 127u32 { 0u32 }      // i32 (0x7f)
+    else if wtype == 126u32 { 1u32 } // i64 (0x7e)
+    else if wtype == 125u32 { 2u32 } // f32 (0x7d)
+    else if wtype == 124u32 { 3u32 } // f64 (0x7c)
+    else if wtype == 123u32 { 4u32 } // v128 (0x7b)
+    else { 4294967295u32 }
+}
+
+fn wdbg_slot_valtype(slot: U32) -> U32 {
+    if slot == 0u32 { 127u32 }
+    else if slot == 1u32 { 126u32 }
+    else if slot == 2u32 { 125u32 }
+    else if slot == 3u32 { 124u32 }
+    else { 123u32 }
+}
+
+fn wdbg_push_value_global_def(out: Ref<Array<U8>>, wtype: U32) -> Unit {
+    out.push(u8_from_u32_trunc(wtype));
+    out.push(1u8); // mutable
+    if wtype == 127u32 {
+        out.push(65u8); out.push(0u8); // i32.const 0
+    } else if wtype == 126u32 {
+        out.push(66u8); out.push(0u8); // i64.const 0
+    } else if wtype == 125u32 {
+        out.push(67u8); // f32.const 0
+        out.push(0u8); out.push(0u8); out.push(0u8); out.push(0u8);
+    } else if wtype == 124u32 {
+        out.push(68u8); // f64.const 0
+        var z = 0u32;
+        while z < 8u32 { out.push(0u8); z = z + 1u32; }
+    } else {
+        out.push(253u8); out.push(12u8); // v128.const 0
+        var z = 0u32;
+        while z < 16u32 { out.push(0u8); z = z + 1u32; }
+    }
+    out.push(11u8); // end
+}
+
+pub fn wdbg_has_debug_sources(wasm: Ref<Array<U8>>) -> Bool {
+    let dummy: Array<U8> = [];
+    ew_wasm_find_custom(wasm, "dew.debug.sources", &dummy)
+}
+
+// ============================================================================
+// Wasm Code section body parser & instruction boundary decoder
+// ============================================================================
+
+// Parse Code section (id=10). Writes [code_payload_start, code_payload_end] to out_span,
+// and per-body Code-payload-relative [body_start, body_first, body_end] (stride 3) to out_bodies.
+pub fn wdbg_parse_code_bodies(
+    wasm: Ref<Array<U8>>,
+    out_span: Ref<Array<U32>>,
+    out_bodies: Ref<Array<U32>>
+) -> Bool {
+    if !ew_wasm_check_header(wasm) { return false; }
+    let next: Array<U32> = [0u32];
+    var pos = 8u32;
+    while pos < wasm.length {
+        let sec_id = wasm[pos];
+        let sec_size = bp_read_uleb32(wasm, pos + 1u32, &next);
+        let sec_start = next[0u32];
+        if sec_start > wasm.length || wasm.length - sec_start < sec_size { return false; }
+        let sec_end = sec_start + sec_size;
+        if sec_id == 10u8 {
+            out_span[0u32] = sec_start;
+            out_span[1u32] = sec_end;
+            let count = bp_read_uleb32(wasm, sec_start, &next);
+            var p = next[0u32];
+            if p > sec_end || count > sec_end - p { return false; }
+            var i = 0u32;
+            while i < count {
+                let bsize = bp_read_uleb32(wasm, p, &next);
+                let bstart = next[0u32];
+                if bsize == 0u32 || bstart > sec_end || sec_end - bstart < bsize { return false; }
+                let bend = bstart + bsize;
+                if wasm[bend - 1u32] != 11u8 { return false; }
+                let groups = bp_read_uleb32(wasm, bstart, &next);
+                var first = next[0u32];
+                if first >= bend || groups > bend - first { return false; }
+                var g = 0u32;
+                while g < groups {
+                    let _ = bp_read_uleb32(wasm, first, &next);
+                    first = next[0u32];
+                    if first >= bend { return false; }
+                    first = ew_wasm_skip_valtype(wasm, first, bend);
+                    if first >= bend { return false; }
+                    g = g + 1u32;
+                }
+                out_bodies.push(bstart - sec_start);
+                out_bodies.push(first - sec_start);
+                out_bodies.push(bend - sec_start);
+                p = bend;
+                i = i + 1u32;
+            }
+            return p == sec_end;
+        }
+        pos = sec_end;
+    }
+    false
+}
+
+fn wdbg_skip_memarg(wasm: Ref<Array<U8>>, pos: U32, end: U32, out_info: Ref<Array<U32>>) -> U32 {
+    let next: Array<U32> = [0u32];
+    let align = bp_read_uleb32(wasm, pos, &next);
+    var p = next[0u32];
+    if p > end { return 4294967295u32; }
+    var memidx = 0u32;
+    if (align & 64u32) != 0u32 {
+        memidx = bp_read_uleb32(wasm, p, &next);
+        p = next[0u32];
+        if p > end { return 4294967295u32; }
+    }
+    let off = bp_read_uleb32(wasm, p, &next);
+    p = next[0u32];
+    if p > end { return 4294967295u32; }
+    out_info[1u32] = align & 63u32;
+    out_info[2u32] = memidx;
+    out_info[3u32] = off;
+    p
+}
+
+// Decode one Wasm instruction at wasm[pos..end).
+// Writes [opcode, imm0, imm1, imm2] to out_info and returns next pos (or 0xFFFF_FFFF on error).
+pub fn wdbg_walk_insn(wasm: Ref<Array<U8>>, pos: U32, end: U32, out_info: Ref<Array<U32>>) -> U32 {
+    if pos >= end { return 4294967295u32; }
+    let op = u32_from_u8(wasm[pos]);
+    out_info[0u32] = op;
+    out_info[1u32] = 0u32;
+    out_info[2u32] = 0u32;
+    out_info[3u32] = 0u32;
+    var p = pos + 1u32;
+    let next: Array<U32> = [0u32];
+
+    // Control & nop/unreachable/return/drop/select
+    if op == 0u32 || op == 1u32 || op == 5u32 || op == 11u32 || op == 15u32 || op == 26u32 || op == 27u32 || op == 209u32 {
+        return p;
+    }
+    // block / loop / if: blocktype (0x40, valtype, or s33)
+    if op == 2u32 || op == 3u32 || op == 4u32 {
+        if p >= end { return 4294967295u32; }
+        let b = u32_from_u8(wasm[p]);
+        if b == 64u32 || (b >= 111u32 && b <= 127u32) {
+            return p + 1u32;
+        }
+        if b == 99u32 || b == 100u32 {
+            let vp = ew_wasm_skip_valtype(wasm, p, end);
+            return if vp > end { 4294967295u32 } else { vp };
+        }
+        let sp = wdbg_skip_sleb64(wasm, p, end);
+        return if sp > end { 4294967295u32 } else { sp };
+    }
+    // br, br_if, call, local.*, global.*, table.get/set, ref.func
+    if op == 12u32 || op == 13u32 || op == 16u32 || (op >= 32u32 && op <= 38u32) || op == 210u32 {
+        let v = bp_read_uleb32(wasm, p, &next);
+        p = next[0u32];
+        if p > end { return 4294967295u32; }
+        out_info[1u32] = v;
+        return p;
+    }
+    // br_table
+    if op == 14u32 {
+        let cnt = bp_read_uleb32(wasm, p, &next);
+        p = next[0u32];
+        if p > end || cnt > end - p { return 4294967295u32; }
+        var k = 0u32;
+        while k <= cnt {
+            let _ = bp_read_uleb32(wasm, p, &next);
+            p = next[0u32];
+            if p > end { return 4294967295u32; }
+            k = k + 1u32;
+        }
+        return p;
+    }
+    // call_indirect: typeidx, tableidx
+    if op == 17u32 {
+        let t = bp_read_uleb32(wasm, p, &next);
+        p = next[0u32];
+        if p > end { return 4294967295u32; }
+        let tbl = bp_read_uleb32(wasm, p, &next);
+        p = next[0u32];
+        if p > end { return 4294967295u32; }
+        out_info[1u32] = t;
+        out_info[2u32] = tbl;
+        return p;
+    }
+    // typed select (0x1c)
+    if op == 28u32 {
+        let cnt = bp_read_uleb32(wasm, p, &next);
+        p = next[0u32];
+        if p > end || cnt > end - p { return 4294967295u32; }
+        var k = 0u32;
+        while k < cnt {
+            p = ew_wasm_skip_valtype(wasm, p, end);
+            if p > end { return 4294967295u32; }
+            k = k + 1u32;
+        }
+        return p;
+    }
+    // Memory loads/stores (0x28..0x3e)
+    if op >= 40u32 && op <= 62u32 {
+        return wdbg_skip_memarg(wasm, p, end, out_info);
+    }
+    // memory.size (0x3f), memory.grow (0x40)
+    if op == 63u32 || op == 64u32 {
+        let m = bp_read_uleb32(wasm, p, &next);
+        p = next[0u32];
+        if p > end { return 4294967295u32; }
+        out_info[1u32] = m;
+        return p;
+    }
+    // i32.const (0x41)
+    if op == 65u32 {
+        let v = wdbg_read_sleb32(wasm, p, end, &next);
+        p = next[0u32];
+        if p > end { return 4294967295u32; }
+        out_info[1u32] = v;
+        return p;
+    }
+    // i64.const (0x42)
+    if op == 66u32 {
+        let sp = wdbg_skip_sleb64(wasm, p, end);
+        return if sp > end { 4294967295u32 } else { sp };
+    }
+    // f32.const (0x43)
+    if op == 67u32 {
+        return if end - p < 4u32 { 4294967295u32 } else { p + 4u32 };
+    }
+    // f64.const (0x44)
+    if op == 68u32 {
+        return if end - p < 8u32 { 4294967295u32 } else { p + 8u32 };
+    }
+    // Numeric & sign-extension ops (0x45..0xc4)
+    if op >= 69u32 && op <= 196u32 {
+        return p;
+    }
+    // ref.null (0xd0)
+    if op == 208u32 {
+        let vp = ew_wasm_skip_valtype(wasm, p, end);
+        return if vp > end { 4294967295u32 } else { vp };
+    }
+    // 0xfc prefix (trunc_sat, bulk memory, table ops)
+    if op == 252u32 {
+        let sub = bp_read_uleb32(wasm, p, &next);
+        p = next[0u32];
+        if p > end { return 4294967295u32; }
+        out_info[1u32] = sub;
+        if sub <= 7u32 { return p; }
+        if sub == 8u32 || sub == 10u32 || sub == 12u32 || sub == 14u32 {
+            let _ = bp_read_uleb32(wasm, p, &next);
+            p = next[0u32];
+            if p > end { return 4294967295u32; }
+            let _ = bp_read_uleb32(wasm, p, &next);
+            p = next[0u32];
+            return if p > end { 4294967295u32 } else { p };
+        }
+        if sub == 9u32 || sub == 11u32 || sub == 13u32 || (sub >= 15u32 && sub <= 17u32) {
+            let _ = bp_read_uleb32(wasm, p, &next);
+            p = next[0u32];
+            return if p > end { 4294967295u32 } else { p };
+        }
+        return 4294967295u32;
+    }
+    // 0xfd prefix (SIMD v128)
+    if op == 253u32 {
+        let sub = bp_read_uleb32(wasm, p, &next);
+        p = next[0u32];
+        if p > end { return 4294967295u32; }
+        out_info[1u32] = sub;
+        if sub <= 11u32 || sub == 92u32 || sub == 93u32 {
+            return wdbg_skip_memarg(wasm, p, end, out_info);
+        }
+        if sub == 12u32 || sub == 13u32 {
+            return if end - p < 16u32 { 4294967295u32 } else { p + 16u32 };
+        }
+        if sub >= 21u32 && sub <= 34u32 {
+            return if p >= end { 4294967295u32 } else { p + 1u32 };
+        }
+        if sub >= 84u32 && sub <= 91u32 {
+            p = wdbg_skip_memarg(wasm, p, end, out_info);
+            if p >= end { return 4294967295u32; }
+            return p + 1u32;
+        }
+        return p;
+    }
+    4294967295u32
+}
+
+// ============================================================================
+// Wasm section inspection helpers
+// ============================================================================
+
+fn wdbg_count_defined_in_sec(wasm: Ref<Array<U8>>, want_sec: U8) -> U32 {
+    if !ew_wasm_check_header(wasm) { return 0u32; }
+    let next: Array<U32> = [0u32];
+    var pos = 8u32;
+    while pos < wasm.length {
+        let sec_id = wasm[pos];
+        let sec_size = bp_read_uleb32(wasm, pos + 1u32, &next);
+        let sec_start = next[0u32];
+        if sec_start > wasm.length || wasm.length - sec_start < sec_size { return 0u32; }
+        let sec_end = sec_start + sec_size;
+        if sec_id == want_sec {
+            let cnt = bp_read_uleb32(wasm, sec_start, &next);
+            if next[0u32] <= sec_end { return cnt; }
+            return 0u32;
+        }
+        pos = sec_end;
+    }
+    0u32
+}
+
+fn wdbg_count_imports(wasm: Ref<Array<U8>>, want_kind: U32) -> U32 {
+    let imods: Array<U8> = [];
+    let inames: Array<U8> = [];
+    let ikinds: Array<U32> = [];
+    if !ew_wasm_all_imports(wasm, &imods, &inames, &ikinds) { return 0u32; }
+    var cnt = 0u32;
+    var i = 0u32;
+    while i < ikinds.length {
+        if ikinds[i] == want_kind { cnt = cnt + 1u32; }
+        i = i + 1u32;
+    }
+    cnt
+}
+
+fn wdbg_find_numeric_trap_funcs(wasm: Ref<Array<U8>>, out_indices: Ref<Array<U32>>) -> Unit {
+    let imods: Array<U8> = [];
+    let inames: Array<U8> = [];
+    let ikinds: Array<U32> = [];
+    if !ew_wasm_all_imports(wasm, &imods, &inames, &ikinds) { return; }
+    var fn_idx = 0u32;
+    var i = 0u32;
+    let mbuf: Array<U8> = [];
+    let nbuf: Array<U8> = [];
+    while i < ikinds.length {
+        if ikinds[i] == 0u32 {
+            cli_buf_clear(&mbuf);
+            cli_buf_clear(&nbuf);
+            let _ = cli_pack_get(&imods, i, &mbuf);
+            let _ = cli_pack_get(&inames, i, &nbuf);
+            if args_buf_eq_str(&mbuf, "rt") && args_buf_eq_str(&nbuf, "numeric_trap") {
+                out_indices.push(fn_idx);
+            }
+            fn_idx = fn_idx + 1u32;
+        }
+        i = i + 1u32;
+    }
+}
+
+fn wdbg_has_reserved_export(wasm: Ref<Array<U8>>) -> Bool {
+    let enames: Array<U8> = [];
+    let ekinds: Array<U32> = [];
+    let eindices: Array<U32> = [];
+    if !ew_wasm_all_exports(wasm, &enames, &ekinds, &eindices) { return true; }
+    let ebuf: Array<U8> = [];
+    var i = 0u32;
+    while i < ekinds.length {
+        cli_buf_clear(&ebuf);
+        let _ = cli_pack_get(&enames, i, &ebuf);
+        if args_buf_starts_with(&ebuf, WDBG_PREFIX) { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+fn wdbg_append_vec_payload(orig: Ref<Array<U8>>, start: U32, end: U32, add_cnt: U32, add_bytes: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Bool {
+    let next: Array<U32> = [0u32];
+    let existing = bp_read_uleb32(orig, start, &next);
+    let body_start = next[0u32];
+    if body_start > end { return false; }
+    bp_push_uleb32(out, existing + add_cnt);
+    let _ = cli_buf_append_slice(out, orig, body_start, end);
+    let _ = cli_buf_append(out, add_bytes);
+    true
+}
+
+// ============================================================================
+// Memory tracking across merged modules
+// ============================================================================
+
+pub fn wdbg_track_memories(
+    st: WdbgState,
+    wasm: Ref<Array<U8>>,
+    namespace: Ref<Array<U8>>,
+    allow_reserved: Bool,
+    out_wasm: Ref<Array<U8>>
+) -> Bool {
+    if !ew_wasm_check_header(wasm) { return false; }
+    if !allow_reserved && wdbg_has_reserved_export(wasm) { return false; }
+    let count = wdbg_count_defined_in_sec(wasm, 5u8);
+    if count == 0u32 {
+        let _ = cli_buf_append(out_wasm, wasm);
+        return true;
+    }
+
+    let imported = wdbg_count_imports(wasm, 2u32);
+    let enames: Array<U8> = [];
+    let ekinds: Array<U32> = [];
+    let eindices: Array<U32> = [];
+    if !ew_wasm_all_exports(wasm, &enames, &ekinds, &eindices) { return false; }
+
+    let entries: Array<U8> = [];
+    let alias_buf: Array<U8> = [];
+    let best_name: Array<U8> = [];
+    let cand_name: Array<U8> = [];
+    var idx = imported;
+    while idx < imported + count {
+        cli_buf_clear(&best_name);
+        var j = 0u32;
+        while j < ekinds.length {
+            if ekinds[j] == 2u32 && eindices[j] == idx {
+                cli_buf_clear(&cand_name);
+                let _ = cli_pack_get(&enames, j, &cand_name);
+                if best_name.length == 0u32 || cli_buf_lt(&cand_name, &best_name) {
+                    cli_buf_clear(&best_name);
+                    let _ = cli_buf_append(&best_name, &cand_name);
+                }
+            }
+            j = j + 1u32;
+        }
+        if best_name.length == 0u32 {
+            let _ = bytes_append_string(&best_name, "memory[");
+            let _ = append_u32_decimal(&best_name, idx);
+            best_name.push(u8_from_u32_trunc(']'));
+        }
+        let mem_ord = st.mems.length / 6u32;
+        cli_buf_clear(&alias_buf);
+        let _ = bytes_append_string(&alias_buf, WDBG_PREFIX);
+        let _ = bytes_append_string(&alias_buf, "memory.");
+        let _ = append_u32_decimal(&alias_buf, mem_ord);
+
+        let aoff = wdbg_pool_add_slice(st.pool, &alias_buf, 0u32, alias_buf.length);
+        let noff = wdbg_pool_add_slice(st.pool, namespace, 0u32, namespace.length);
+        let moff = wdbg_pool_add_slice(st.pool, &best_name, 0u32, best_name.length);
+        st.mems.push(aoff);
+        st.mems.push(alias_buf.length);
+        st.mems.push(noff);
+        st.mems.push(namespace.length);
+        st.mems.push(moff);
+        st.mems.push(best_name.length);
+
+        wdbg_push_export_entry(&entries, &alias_buf, 2u8, idx);
+        idx = idx + 1u32;
+    }
+
+    // Rewrite module inserting/appending export entries.
+    let _ = cli_buf_append_slice(out_wasm, wasm, 0u32, 8u32);
+    let next: Array<U32> = [0u32];
+    var pos = 8u32;
+    var written = false;
+    while pos < wasm.length {
+        let sec_id = wasm[pos];
+        let sec_size = bp_read_uleb32(wasm, pos + 1u32, &next);
+        let sec_start = next[0u32];
+        if sec_start > wasm.length || wasm.length - sec_start < sec_size { return false; }
+        let sec_end = sec_start + sec_size;
+        if !written && sec_id >= 7u8 && sec_id <= 12u8 {
+            let payload: Array<U8> = [];
+            if sec_id == 7u8 {
+                if !wdbg_append_vec_payload(wasm, sec_start, sec_end, count, &entries, &payload) { return false; }
+                wdbg_append_section(out_wasm, 7u8, &payload);
+                written = true;
+                pos = sec_end;
+                continue;
+            } else {
+                bp_push_uleb32(&payload, count);
+                let _ = cli_buf_append(&payload, &entries);
+                wdbg_append_section(out_wasm, 7u8, &payload);
+                written = true;
+            }
+        }
+        let _ = cli_buf_append_slice(out_wasm, wasm, pos, sec_end);
+        pos = sec_end;
+    }
+    if !written {
+        let payload: Array<U8> = [];
+        bp_push_uleb32(&payload, count);
+        let _ = cli_buf_append(&payload, &entries);
+        wdbg_append_section(out_wasm, 7u8, &payload);
+    }
+    true
+}
+
+fn cli_buf_lt(a: Ref<Array<U8>>, b: Ref<Array<U8>>) -> Bool {
+    let lim = if a.length < b.length { a.length } else { b.length };
+    var i = 0u32;
+    while i < lim {
+        if a[i] != b[i] { return a[i] < b[i]; }
+        i = i + 1u32;
+    }
+    a.length < b.length
+}
+
+// ============================================================================
+// Initialize WasmDebug context from app module exports (entry & roots)
+// ============================================================================
+
+pub fn wdbg_init(st: WdbgState, app: Ref<Array<U8>>, require_fault: Bool) -> Bool {
+    st.hdr.push(1u32);
+    st.hdr.push(if require_fault { 1u32 } else { 0u32 });
+    st.hdr.push(0u32); // unit_count
+    st.hdr.push(0u32); // next_site
+    st.hdr.push(0u32); // entry_off
+    st.hdr.push(0u32); // entry_len
+
+    let enames: Array<U8> = [];
+    let ekinds: Array<U32> = [];
+    let eindices: Array<U32> = [];
+    if !ew_wasm_all_exports(app, &enames, &ekinds, &eindices) { return false; }
+
+    var has_run = false;
+    var has_main = false;
+    let ebuf: Array<U8> = [];
+    // Collect root memory exports sorted by memory index
+    let root_idxs: Array<U32> = [];
+    let root_offs: Array<U32> = [];
+    let root_lens: Array<U32> = [];
+    var i = 0u32;
+    while i < ekinds.length {
+        cli_buf_clear(&ebuf);
+        let _ = cli_pack_get(&enames, i, &ebuf);
+        if ekinds[i] == 0u32 {
+            if args_buf_eq_str(&ebuf, "run") { has_run = true; }
+            if args_buf_eq_str(&ebuf, "main") { has_main = true; }
+        } else if ekinds[i] == 2u32 && ebuf.length > 0u32 && ebuf[0u32] != u8_from_u32_trunc('$') {
+            let off = wdbg_pool_add_slice(st.pool, &ebuf, 0u32, ebuf.length);
+            root_idxs.push(eindices[i]);
+            root_offs.push(off);
+            root_lens.push(ebuf.length);
+        }
+        i = i + 1u32;
+    }
+    // Insertion sort roots by memory index
+    var a = 1u32;
+    while a < root_idxs.length {
+        let ki = root_idxs[a];
+        let ko = root_offs[a];
+        let kl = root_lens[a];
+        var b = a;
+        while b > 0u32 && root_idxs[b - 1u32] > ki {
+            root_idxs[b] = root_idxs[b - 1u32];
+            root_offs[b] = root_offs[b - 1u32];
+            root_lens[b] = root_lens[b - 1u32];
+            b = b - 1u32;
+        }
+        root_idxs[b] = ki;
+        root_offs[b] = ko;
+        root_lens[b] = kl;
+        a = a + 1u32;
+    }
+    var r = 0u32;
+    while r < root_offs.length {
+        st.roots.push(root_offs[r]);
+        st.roots.push(root_lens[r]);
+        r = r + 1u32;
+    }
+    if has_run {
+        st.hdr[4u32] = wdbg_pool_add_str(st.pool, "run");
+        st.hdr[5u32] = 3u32;
+    } else if has_main {
+        st.hdr[4u32] = wdbg_pool_add_str(st.pool, "main");
+        st.hdr[5u32] = 4u32;
+    }
+    true
+}
+
+// ============================================================================
+// Parse layout records (record == 8) & encode DEWTYP01 JSON
+// ============================================================================
+
+struct WdbgLayoutAcc {
+    json_out: Ref<Array<U8>>
+    entry_meta: Ref<Array<U32>> // stride 3: [key, off_in_json, len_in_json]
+    nested_keys: Ref<Array<U32>>
+}
+
+fn wdbg_layout_has_key(meta: Ref<Array<U32>>, key: U32) -> Bool {
+    var i = 0u32;
+    while i < meta.length {
+        if meta[i] == key { return true; }
+        i = i + 3u32;
+    }
+    false
+}
+
+fn wdbg_parse_layout_record(
+    model: Ref<Array<U8>>,
+    pos: U32,
+    acc: WdbgLayoutAcc
+) -> U32 {
+    if model.length - pos < 16u32 { return 4294967295u32; }
+    let key = bp_read_u32_le(model, pos);
+    let kind = bp_read_u32_le(model, pos + 4u32);
+    let size = bp_read_u32_le(model, pos + 8u32);
+    let nlen = bp_read_u32_le(model, pos + 12u32);
+    var p = pos + 16u32;
+    if nlen > 65536u32 || model.length - p < nlen + 4u32 { return 4294967295u32; }
+    let name_s = p;
+    p = p + nlen;
+    let count = bp_read_u32_le(model, p);
+    p = p + 4u32;
+    if key == 0u32 || kind < 1u32 || kind > 8u32 || size > 2097152u32 || count > 256u32 {
+        return 4294967295u32;
+    }
+    var has_detail = false;
+    var detail = 0u32;
+    if kind == 7u32 || kind == 8u32 {
+        if model.length - p < 4u32 { return 4294967295u32; }
+        detail = bp_read_u32_le(model, p);
+        p = p + 4u32;
+        has_detail = true;
+    }
+    let entry: Array<U8> = [];
+    let _ = bytes_append_string(&entry, "{\"name\":");
+    wdbg_append_json_str(&entry, model, name_s, nlen);
+    let _ = bytes_append_string(&entry, ",\"kind\":");
+    let _ = append_u32_decimal(&entry, kind);
+    let _ = bytes_append_string(&entry, ",\"size\":");
+    let _ = append_u32_decimal(&entry, size);
+    let _ = bytes_append_string(&entry, ",\"forms\":[");
+
+    var fi = 0u32;
+    while fi < count {
+        if model.length - p < 4u32 { return 4294967295u32; }
+        let flen = bp_read_u32_le(model, p);
+        p = p + 4u32;
+        if flen > 65536u32 || model.length - p < flen + 4u32 { return 4294967295u32; }
+        let form_s = p;
+        p = p + flen;
+        let fields = bp_read_u32_le(model, p);
+        p = p + 4u32;
+        if fields > 256u32 { return 4294967295u32; }
+        if fi > 0u32 { entry.push(u8_from_u32_trunc(',')); }
+        let _ = bytes_append_string(&entry, "{\"name\":");
+        wdbg_append_json_str(&entry, model, form_s, flen);
+        let _ = bytes_append_string(&entry, ",\"fields\":[");
+        var mi = 0u32;
+        while mi < fields {
+            if model.length - p < 4u32 { return 4294967295u32; }
+            let mlen = bp_read_u32_le(model, p);
+            p = p + 4u32;
+            if mlen > 65536u32 || model.length - p < mlen + 20u32 { return 4294967295u32; }
+            let mn_s = p;
+            p = p + mlen;
+            let f_off = bp_read_u32_le(model, p);
+            let f_enc = bp_read_u32_le(model, p + 4u32);
+            let f_wid = bp_read_u32_le(model, p + 8u32);
+            let f_nes = bp_read_u32_le(model, p + 12u32);
+            let f_flg = bp_read_u32_le(model, p + 16u32);
+            p = p + 20u32;
+            if f_flg > 1u32 { return 4294967295u32; }
+            if f_nes != 0u32 { acc.nested_keys.push(f_nes); }
+            if mi > 0u32 { entry.push(u8_from_u32_trunc(',')); }
+            let _ = bytes_append_string(&entry, "{\"name\":");
+            if mlen > 0u32 {
+                wdbg_append_json_str(&entry, model, mn_s, mlen);
+            } else {
+                entry.push(u8_from_u32_trunc('"'));
+                let _ = append_u32_decimal(&entry, mi);
+                entry.push(u8_from_u32_trunc('"'));
+            }
+            let _ = bytes_append_string(&entry, ",\"offset\":");
+            let _ = append_u32_decimal(&entry, f_off);
+            let _ = bytes_append_string(&entry, ",\"encoding\":");
+            let _ = append_u32_decimal(&entry, f_enc);
+            let _ = bytes_append_string(&entry, ",\"size\":");
+            let _ = append_u32_decimal(&entry, f_wid);
+            let _ = bytes_append_string(&entry, ",\"type\":");
+            let _ = append_u32_decimal(&entry, f_nes);
+            let _ = bytes_append_string(&entry, ",\"indirect\":");
+            let _ = bytes_append_string(&entry, if f_flg != 0u32 { "true}" } else { "false}" });
+            mi = mi + 1u32;
+        }
+        let _ = bytes_append_string(&entry, "]}");
+        fi = fi + 1u32;
+    }
+    entry.push(u8_from_u32_trunc(']'));
+    if has_detail {
+        let _ = bytes_append_string(&entry, ",\"selector\":");
+        let _ = append_u32_decimal(&entry, detail);
+    }
+    entry.push(u8_from_u32_trunc('}'));
+
+    // Deduplicate by key and reject conflicting definitions.
+    var ki = 0u32;
+    while ki < acc.entry_meta.length {
+        if acc.entry_meta[ki] == key {
+            let prev_off = acc.entry_meta[ki + 1u32];
+            let prev_len = acc.entry_meta[ki + 2u32];
+            if !wdbg_slice_eq_slice(acc.json_out, prev_off, prev_len, &entry, 0u32, entry.length) {
+                return 4294967295u32;
+            }
+            return p;
+        }
+        ki = ki + 3u32;
+    }
+    if acc.entry_meta.length / 3u32 >= 4096u32 { return 4294967295u32; }
+    if acc.entry_meta.length > 0u32 { acc.json_out.push(u8_from_u32_trunc(',')); }
+    acc.json_out.push(u8_from_u32_trunc('"'));
+    let _ = append_u32_decimal(acc.json_out, key);
+    let _ = bytes_append_string(acc.json_out, "\":");
+    let val_off = acc.json_out.length;
+    let _ = cli_buf_append(acc.json_out, &entry);
+    acc.entry_meta.push(key);
+    acc.entry_meta.push(val_off);
+    acc.entry_meta.push(entry.length);
+    p
+}
+
+// ============================================================================
+// Parse `dew.debug.sources` and instrument one module before `wasm-merge`
+// ============================================================================
+
+fn wdbg_find_unique_sources(wasm: Ref<Array<U8>>, out_model: Ref<Array<U8>>) -> I32 {
+    // Returns: 0 = not found, 1 = found uniquely, -1 = corrupt/duplicate
+    if !ew_wasm_check_header(wasm) { return -1; }
+    let next: Array<U32> = [0u32];
+    var pos = 8u32;
+    var found = false;
+    while pos < wasm.length {
+        let sec_id = wasm[pos];
+        let sec_size = bp_read_uleb32(wasm, pos + 1u32, &next);
+        let sec_start = next[0u32];
+        if sec_start > wasm.length || wasm.length - sec_start < sec_size { return -1; }
+        let sec_end = sec_start + sec_size;
+        if sec_id == 0u8 {
+            let nlen = bp_read_uleb32(wasm, sec_start, &next);
+            let ns = next[0u32];
+            if ns > sec_end || sec_end - ns < nlen { return -1; }
+            let ne = ns + nlen;
+            if ew_slice_eq_str(wasm, ns, ne, "dew.debug.sources") {
+                if found { return -1; }
+                let _ = cli_buf_append_slice(out_model, wasm, ne, sec_end);
+                found = true;
+            }
+        }
+        pos = sec_end;
+    }
+    if found { 1 } else { 0 }
+}
+
+fn wdbg_is_valid_width(w: U32) -> Bool {
+    w == 1u32 || w == 2u32 || w == 4u32 || w == 8u32 || w == 16u32
+}
+
+pub fn wdbg_add_sources(
+    st: WdbgState,
+    wasm: Ref<Array<U8>>,
+    namespace: Ref<Array<U8>>,
+    required: Bool,
+    out_wasm: Ref<Array<U8>>
+) -> Bool {
+    let model: Array<U8> = [];
+    let found = wdbg_find_unique_sources(wasm, &model);
+    if found < 0 { return false; }
+    if found == 0 {
+        if required { return false; }
+        return wdbg_track_memories(st, wasm, namespace, false, out_wasm);
+    }
+    if model.length > WDBG_MAX_SOURCE_BYTES { return false; }
+
+    let next: Array<U32> = [0u32];
+    let ver = bp_read_uleb32(&model, 0u32, &next);
+    var at = next[0u32];
+    if at > model.length || ver < 1u32 || ver > 4u32 { return false; }
+    let full = ver == 2u32 || ver == 4u32;
+
+    // Layout namespace = first 16 hex chars of SHA-256(model)
+    let model_hex: Array<U8> = [];
+    let _ = sha256_hex(&model, &model_hex);
+    if model_hex.length < 16u32 { return false; }
+
+    // 1. Sources
+    let src_cnt = bp_read_uleb32(&model, at, &next);
+    at = next[0u32];
+    if at > model.length || src_cnt > model.length - at { return false; }
+    let src_base = st.sources.length / 4u32;
+    var si = 0u32;
+    while si < src_cnt {
+        let plen = bp_read_uleb32(&model, at, &next);
+        let ps = next[0u32];
+        if ps > model.length || plen == 0u32 || model.length - ps < plen { return false; }
+        let pe = ps + plen;
+        if wdbg_slice_has_nul(&model, ps, pe) || model.length - pe < 8u32 { return false; }
+        let fp_lo = bp_read_u32_le(&model, pe);
+        let fp_hi = bp_read_u32_le(&model, pe + 4u32);
+        let poff = wdbg_pool_add_slice(st.pool, &model, ps, pe);
+        st.sources.push(poff);
+        st.sources.push(plen);
+        st.sources.push(fp_lo);
+        st.sources.push(fp_hi);
+        at = pe + 8u32;
+        si = si + 1u32;
+    }
+
+    // 2. Routines
+    let rt_cnt = bp_read_uleb32(&model, at, &next);
+    at = next[0u32];
+    if at > model.length || rt_cnt > model.length - at { return false; }
+
+    if st.hdr.length < 6u32 { return false; }
+    let unit_id = st.hdr[2u32];
+    st.hdr[2u32] = unit_id + 1u32;
+    let rt_base_idx = st.routines.length / 14u32;
+
+    let layouts_json: Array<U8> = [];
+    let layout_meta: Array<U32> = [];
+    let nested_keys: Array<U32> = [];
+    let layout_acc = WdbgLayoutAcc::{
+        json_out: &layouts_json
+        entry_meta: &layout_meta
+        nested_keys: &nested_keys
+    };
+    let bind_base_unit = st.bindings.length / 12u32;
+    // Pending task events for this unit: stride 8 [rt_idx, pc, phase, site, file, line, col, callee_off, callee_len, home] -> stride 10
+    let unit_tasks: Array<U32> = [];
+    var has_prev_idx = false;
+    var prev_idx = 0u32;
+    var unit_val_mask = 0u32;
+    let handle_buf: Array<U8> = [];
+
+    var ri = 0u32;
+    while ri < rt_cnt {
+        let fn_idx = bp_read_uleb32(&model, at, &next);
+        at = next[0u32];
+        if at > model.length { return false; }
+        let nlen = bp_read_uleb32(&model, at, &next);
+        let ns = next[0u32];
+        if ns > model.length || nlen == 0u32 || model.length - ns < nlen { return false; }
+        let ne = ns + nlen;
+        if wdbg_slice_has_nul(&model, ns, ne) { return false; }
+        at = ne;
+        let rfile = bp_read_uleb32(&model, at, &next);
+        at = next[0u32];
+        if at > model.length { return false; }
+        let rline = bp_read_uleb32(&model, at, &next);
+        at = next[0u32];
+        if at > model.length { return false; }
+        if (has_prev_idx && fn_idx <= prev_idx) || rfile >= src_cnt || rline == 0u32 { return false; }
+        has_prev_idx = true;
+        prev_idx = fn_idx;
+
+        let rt_idx = st.routines.length / 14u32;
+        let bind_start = st.bindings.length / 12u32;
+        var bind_cnt = 0u32;
+        if full {
+            bind_cnt = bp_read_uleb32(&model, at, &next);
+            at = next[0u32];
+            if at > model.length || bind_cnt > model.length - at { return false; }
+            var bi = 0u32;
+            while bi < bind_cnt {
+                let bn_len = bp_read_uleb32(&model, at, &next);
+                let bn_s = next[0u32];
+                if bn_s > model.length || bn_len == 0u32 || model.length - bn_s < bn_len { return false; }
+                let bn_e = bn_s + bn_len;
+                if wdbg_slice_has_nul(&model, bn_s, bn_e) { return false; }
+                at = bn_e;
+
+                let tn_len = bp_read_uleb32(&model, at, &next);
+                let tn_s = next[0u32];
+                if tn_s > model.length || tn_len == 0u32 || model.length - tn_s < tn_len { return false; }
+                let tn_e = tn_s + tn_len;
+                if wdbg_slice_has_nul(&model, tn_s, tn_e) { return false; }
+                at = tn_e;
+
+                let local_i = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+                let wtype = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+                let width = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+                let enc = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+                let bfile = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+                let bline = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+                let param = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+                var layout = 0u32;
+                if ver >= 3u32 {
+                    layout = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+                }
+                let slot = wdbg_valtype_slot(wtype);
+                if slot == 4294967295u32 || !wdbg_is_valid_width(width) || enc > 256u32 ||
+                    ((layout != 0u32) != (enc == 256u32)) || bfile >= src_cnt || bline == 0u32 || param > 1u32 {
+                    return false;
+                }
+                unit_val_mask = unit_val_mask | (1u32 << slot);
+                let bnoff = wdbg_pool_add_slice(st.pool, &model, bn_s, bn_e);
+                var tnoff = 0u32;
+                var tnlen_final = 0u32;
+                if layout != 0u32 {
+                    cli_buf_clear(&handle_buf);
+                    let _ = bytes_append_string(&handle_buf, "DewHandle_");
+                    let _ = cli_buf_append_slice(&handle_buf, &model_hex, 0u32, 16u32);
+                    handle_buf.push(u8_from_u32_trunc('_'));
+                    let _ = append_u32_decimal(&handle_buf, layout);
+                    tnoff = wdbg_pool_add_slice(st.pool, &handle_buf, 0u32, handle_buf.length);
+                    tnlen_final = handle_buf.length;
+                } else {
+                    tnoff = wdbg_pool_add_slice(st.pool, &model, tn_s, tn_e);
+                    tnlen_final = tn_len;
+                }
+                st.bindings.push(bnoff);
+                st.bindings.push(bn_len);
+                st.bindings.push(tnoff);
+                st.bindings.push(tnlen_final);
+                st.bindings.push(local_i);
+                st.bindings.push(wtype);
+                st.bindings.push(width);
+                st.bindings.push(enc);
+                st.bindings.push(src_base + bfile);
+                st.bindings.push(bline);
+                st.bindings.push(param);
+                st.bindings.push(layout);
+                bi = bi + 1u32;
+            }
+        }
+
+        // Rows
+        let row_cnt = bp_read_uleb32(&model, at, &next);
+        at = next[0u32];
+        if at > model.length || row_cnt > model.length - at { return false; }
+        let row_start = st.rows.length / 10u32;
+        var prev_pc = 0u32;
+        var rwi = 0u32;
+        while rwi < row_cnt {
+            let rpc = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+            let rw_file = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+            let rw_line = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+            let rw_col = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+            if rw_file >= src_cnt || rw_line == 0u32 || rw_col == 0u32 || (rwi > 0u32 && rpc < prev_pc) {
+                return false;
+            }
+            prev_pc = rpc;
+            let act_start = st.act.length;
+            var act_cnt = 0u32;
+            if full {
+                act_cnt = bp_read_uleb32(&model, at, &next);
+                at = next[0u32];
+                if at > model.length || act_cnt > bind_cnt || act_cnt > model.length - at { return false; }
+                var prev_b = 0u32;
+                var ai = 0u32;
+                while ai < act_cnt {
+                    let b = bp_read_uleb32(&model, at, &next);
+                    at = next[0u32];
+                    if at > model.length || b >= bind_cnt || (ai > 0u32 && b <= prev_b) { return false; }
+                    prev_b = b;
+                    st.act.push(b);
+                    ai = ai + 1u32;
+                }
+            }
+            st.rows.push(rt_idx);
+            st.rows.push(rpc);
+            st.rows.push(src_base + rw_file);
+            st.rows.push(rw_line);
+            st.rows.push(rw_col);
+            st.rows.push(act_start);
+            st.rows.push(act_cnt);
+            st.rows.push(0u32); // task_home
+            st.rows.push(0u32); // seen
+            st.rows.push(0u32);
+            rwi = rwi + 1u32;
+        }
+
+        // Serial tasks & layouts (ver >= 3)
+        if ver >= 3u32 {
+            let tk_cnt = bp_read_uleb32(&model, at, &next);
+            at = next[0u32];
+            if at > model.length || tk_cnt > model.length - at { return false; }
+            var prev_tk_pc = 0u32;
+            var ti = 0u32;
+            while ti < tk_cnt {
+                let tpc = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+                let phase = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+                let site = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+                let tfile = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+                let tline = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+                let tcol = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+                let clen = bp_read_uleb32(&model, at, &next);
+                let cs = next[0u32];
+                if cs > model.length || model.length - cs < clen { return false; }
+                at = cs + clen;
+                let home = bp_read_uleb32(&model, at, &next); at = next[0u32]; if at > model.length { return false; }
+                if phase < 1u32 || phase > 3u32 || site == 0u32 || tfile >= src_cnt || tline == 0u32 || tcol == 0u32 ||
+                    ((clen != 0u32) != (phase == 1u32)) || (ti > 0u32 && tpc < prev_tk_pc) || (phase == 3u32 && home != 0u32) {
+                    return false;
+                }
+                prev_tk_pc = tpc;
+                let coff = if clen > 0u32 { wdbg_pool_add_slice(st.pool, &model, cs, cs + clen) } else { 0u32 };
+                unit_tasks.push(rt_idx);
+                unit_tasks.push(tpc);
+                unit_tasks.push(phase);
+                unit_tasks.push(site);
+                unit_tasks.push(src_base + tfile);
+                unit_tasks.push(tline);
+                unit_tasks.push(tcol);
+                unit_tasks.push(coff);
+                unit_tasks.push(clen);
+                unit_tasks.push(home);
+                ti = ti + 1u32;
+            }
+            // Trailing layout records (8) terminated by 0
+            while at < model.length && model[at] == 8u8 {
+                at = wdbg_parse_layout_record(&model, at + 1u32, layout_acc);
+                if at > model.length { return false; }
+            }
+            if at >= model.length || model[at] != 0u8 { return false; }
+            at = at + 1u32;
+        }
+
+        let rnoff = wdbg_pool_add_slice(st.pool, &model, ns, ne);
+        st.routines.push(unit_id);
+        st.routines.push(fn_idx);
+        st.routines.push(4294967295u32); // final_idx
+        st.routines.push(0u32); // body_start
+        st.routines.push(0u32); // body_end
+        st.routines.push(rnoff);
+        st.routines.push(nlen);
+        st.routines.push(src_base + rfile);
+        st.routines.push(rline);
+        st.routines.push(bind_start);
+        st.routines.push(bind_cnt);
+        st.routines.push(row_start);
+        st.routines.push(row_cnt);
+        st.routines.push(0u32);
+        ri = ri + 1u32;
+    }
+    if at != model.length { return false; }
+
+    // Validate all binding layout keys and nested layout references exist, then emit DEWTYP01 blob.
+    var bk = bind_base_unit;
+    let bind_end_unit = st.bindings.length / 12u32;
+    while bk < bind_end_unit {
+        let lay_key = st.bindings[bk * 12u32 + 11u32];
+        if lay_key != 0u32 && !wdbg_layout_has_key(&layout_meta, lay_key) { return false; }
+        bk = bk + 1u32;
+    }
+    var nk = 0u32;
+    while nk < nested_keys.length {
+        if !wdbg_layout_has_key(&layout_meta, nested_keys[nk]) { return false; }
+        nk = nk + 1u32;
+    }
+    if layout_meta.length > 0u32 {
+        let typ_payload: Array<U8> = [];
+        let _ = bytes_append_string(&typ_payload, "{\"namespace\":\"");
+        let _ = cli_buf_append_slice(&typ_payload, &model_hex, 0u32, 16u32);
+        let _ = bytes_append_string(&typ_payload, "\",\"types\":{");
+        let _ = cli_buf_append(&typ_payload, &layouts_json);
+        let _ = bytes_append_string(&typ_payload, "}}");
+        if typ_payload.length > WDBG_MAX_SOURCE_BYTES { return false; }
+        let _ = bytes_append_string(st.types_out, "DEWTYP01");
+        bp_push_u32_le(st.types_out, typ_payload.length);
+        let _ = cli_buf_append(st.types_out, &typ_payload);
+    }
+
+    // Handle serial task rows if any exist in this unit
+    var has_task_mem = false;
+    if unit_tasks.length > 0u32 {
+        let task_src_idx = st.sources.length / 4u32;
+        let tsoff = wdbg_pool_add_str(st.pool, WDBG_TASK_SOURCE);
+        st.sources.push(tsoff);
+        st.sources.push(WDBG_TASK_SOURCE.len);
+        st.sources.push(0u32);
+        st.sources.push(0u32);
+
+        let syn_start = st.rows.length / 10u32;
+        // Assign sites and append task events & synthetic rows
+        let site_rt: Array<U32> = [];
+        let site_orig: Array<U32> = [];
+        let site_id: Array<U32> = [];
+        var ut = 0u32;
+        while ut < unit_tasks.length {
+            let tk_rt = unit_tasks[ut];
+            let tk_pc = unit_tasks[ut + 1u32];
+            let tk_phase = unit_tasks[ut + 2u32];
+            let tk_site_orig = unit_tasks[ut + 3u32];
+            let tk_file = unit_tasks[ut + 4u32];
+            let tk_line = unit_tasks[ut + 5u32];
+            let tk_col = unit_tasks[ut + 6u32];
+            let tk_coff = unit_tasks[ut + 7u32];
+            let tk_clen = unit_tasks[ut + 8u32];
+            let tk_home = unit_tasks[ut + 9u32];
+            if tk_home != 0u32 { has_task_mem = true; }
+
+            var assigned_site = 0u32;
+            var sk = 0u32;
+            while sk < site_rt.length {
+                if site_rt[sk] == tk_rt && site_orig[sk] == tk_site_orig {
+                    assigned_site = site_id[sk];
+                    break;
+                }
+                sk = sk + 1u32;
+            }
+            if assigned_site == 0u32 {
+                st.hdr[3u32] = st.hdr[3u32] + 1u32;
+                assigned_site = st.hdr[3u32];
+                site_rt.push(tk_rt);
+                site_orig.push(tk_site_orig);
+                site_id.push(assigned_site);
+            }
+            let ev_num = (st.tasks.length / 12u32) + 1u32;
+            // Look up callee first row in this unit
+            var entry_f = 4294967295u32;
+            var entry_l = 0u32;
+            if tk_clen > 0u32 {
+                var cr = rt_base_idx;
+                while cr < rt_base_idx + rt_cnt {
+                    let cb = cr * 14u32;
+                    if wdbg_slice_eq_slice(st.pool, st.routines[cb + 5u32], st.routines[cb + 6u32], st.pool, tk_coff, tk_clen) &&
+                        st.routines[cb + 12u32] > 0u32 {
+                        let first_row = st.routines[cb + 11u32] * 10u32;
+                        entry_f = st.rows[first_row + 2u32];
+                        entry_l = st.rows[first_row + 3u32];
+                        break;
+                    }
+                    cr = cr + 1u32;
+                }
+            }
+            st.tasks.push(ev_num);
+            st.tasks.push(tk_phase);
+            st.tasks.push(assigned_site);
+            st.tasks.push(tk_file);
+            st.tasks.push(tk_line);
+            st.tasks.push(tk_col);
+            st.tasks.push(tk_coff);
+            st.tasks.push(tk_clen);
+            st.tasks.push(entry_f);
+            st.tasks.push(entry_l);
+            st.tasks.push(if tk_home != 0u32 { 1u32 } else { 0u32 });
+            st.tasks.push(unit_id);
+
+            // Append synthetic task row at the end of st.rows; we merge per-routine below when patching!
+            st.rows.push(tk_rt);
+            st.rows.push(tk_pc);
+            st.rows.push(task_src_idx);
+            st.rows.push(ev_num);
+            st.rows.push(1u32);
+            st.rows.push(0u32); // act_start (inherited from preceding statement row)
+            st.rows.push(0u32); // act_cnt
+            st.rows.push(tk_home);
+            st.rows.push(0u32);
+            st.rows.push(if tk_phase == 2u32 { 1u32 } else { 3u32 }); // sort order: 1=before stmt(2), 3=after stmt(2)
+            ut = ut + 10u32;
+        }
+        // Re-pack rows per routine in sorted (pc, order) order and inherit active bindings.
+        let new_rows: Array<U32> = [];
+        var rj = rt_base_idx;
+        while rj < rt_base_idx + rt_cnt {
+            let rb = rj * 14u32;
+            let orig_s = st.routines[rb + 11u32];
+            let orig_c = st.routines[rb + 12u32];
+            // Gather indices of all rows belonging to rj (original + synthetic)
+            let r_list: Array<U32> = [];
+            let r_ord: Array<U32> = [];
+            var k = orig_s;
+            while k < orig_s + orig_c {
+                r_list.push(k);
+                r_ord.push(2u32);
+                k = k + 1u32;
+            }
+            let total_rows = st.rows.length / 10u32;
+            var syn = syn_start;
+            while syn < total_rows {
+                if st.rows[syn * 10u32] == rj {
+                    r_list.push(syn);
+                    r_ord.push(st.rows[syn * 10u32 + 9u32]);
+                }
+                syn = syn + 1u32;
+            }
+            // Insertion sort r_list by (pc, order)
+            var a = 1u32;
+            while a < r_list.length {
+                let ki = r_list[a];
+                let ko = r_ord[a];
+                let kpc = st.rows[ki * 10u32 + 1u32];
+                var b = a;
+                while b > 0u32 {
+                    let pi = r_list[b - 1u32];
+                    let ppc = st.rows[pi * 10u32 + 1u32];
+                    let po = r_ord[b - 1u32];
+                    if ppc > kpc || (ppc == kpc && po > ko) {
+                        r_list[b] = pi;
+                        r_ord[b] = po;
+                        b = b - 1u32;
+                    } else {
+                        break;
+                    }
+                }
+                r_list[b] = ki;
+                r_ord[b] = ko;
+                a = a + 1u32;
+            }
+            st.routines[rb + 11u32] = (st.rows.length / 10u32) + (new_rows.length / 10u32);
+            st.routines[rb + 12u32] = r_list.length;
+            var cur_as = 0u32;
+            var cur_ac = 0u32;
+            var m = 0u32;
+            while m < r_list.length {
+                let src_r = r_list[m] * 10u32;
+                let ord = r_ord[m];
+                if ord == 2u32 {
+                    cur_as = st.rows[src_r + 5u32];
+                    cur_ac = st.rows[src_r + 6u32];
+                }
+                new_rows.push(st.rows[src_r]);
+                new_rows.push(st.rows[src_r + 1u32]);
+                new_rows.push(st.rows[src_r + 2u32]);
+                new_rows.push(st.rows[src_r + 3u32]);
+                new_rows.push(st.rows[src_r + 4u32]);
+                new_rows.push(cur_as);
+                new_rows.push(cur_ac);
+                new_rows.push(st.rows[src_r + 7u32]);
+                new_rows.push(0u32);
+                new_rows.push(0u32);
+                m = m + 1u32;
+            }
+            rj = rj + 1u32;
+        }
+        // Append merged rows to st.rows (old rows remain unused, marker numbers use final row index + 1)
+        var nr = 0u32;
+        while nr < new_rows.length {
+            st.rows.push(new_rows[nr]);
+            nr = nr + 1u32;
+        }
+    }
+
+    // 3. Instrument module code section, globals, optional task-state memory, and exports
+    let code_span: Array<U32> = [0u32, 0u32];
+    let bodies: Array<U32> = [];
+    if !wdbg_parse_code_bodies(wasm, &code_span, &bodies) { return false; }
+    let code_start = code_span[0u32];
+    let body_cnt = bodies.length / 3u32;
+    let imp_funcs = wdbg_count_imports(wasm, 0u32);
+    let trap_funcs: Array<U32> = [];
+    wdbg_find_numeric_trap_funcs(wasm, &trap_funcs);
+
+    let marker_g = wdbg_count_imports(wasm, 3u32) + wdbg_count_defined_in_sec(wasm, 6u8);
+    let val_g: Array<U32> = [4294967295u32, 4294967295u32, 4294967295u32, 4294967295u32, 4294967295u32];
+    var added_globals = 1u32;
+    let globals_add: Array<U8> = [];
+    // Mutable i32 marker global
+    wdbg_push_value_global_def(&globals_add, 127u32);
+    var sl = 0u32;
+    while sl < 5u32 {
+        if (unit_val_mask & (1u32 << sl)) != 0u32 {
+            val_g[sl] = marker_g + added_globals;
+            wdbg_push_value_global_def(&globals_add, wdbg_slot_valtype(sl));
+            added_globals = added_globals + 1u32;
+        }
+        sl = sl + 1u32;
+    }
+
+    let task_mem = wdbg_count_imports(wasm, 2u32) + wdbg_count_defined_in_sec(wasm, 5u8);
+    let unit_prefix: Array<U8> = [];
+    let _ = bytes_append_string(&unit_prefix, WDBG_PREFIX);
+    let _ = bytes_append_string(&unit_prefix, "unit.");
+    let _ = append_u32_decimal(&unit_prefix, unit_id);
+    unit_prefix.push(u8_from_u32_trunc('.'));
+
+    let aliases: Array<U8> = [];
+    var alias_cnt = 0u32;
+    let aname: Array<U8> = [];
+    let _ = cli_buf_append(&aname, &unit_prefix);
+    let _ = bytes_append_string(&aname, "statement");
+    wdbg_push_export_entry(&aliases, &aname, 3u8, marker_g);
+    alias_cnt = alias_cnt + 1u32;
+    if has_task_mem {
+        cli_buf_clear(&aname);
+        let _ = cli_buf_append(&aname, &unit_prefix);
+        let _ = bytes_append_string(&aname, "task-state");
+        wdbg_push_export_entry(&aliases, &aname, 2u8, task_mem);
+        alias_cnt = alias_cnt + 1u32;
+    }
+    sl = 0u32;
+    while sl < 5u32 {
+        if val_g[sl] != 4294967295u32 {
+            cli_buf_clear(&aname);
+            let _ = cli_buf_append(&aname, &unit_prefix);
+            let _ = bytes_append_string(&aname, "value.");
+            let _ = append_u32_decimal(&aname, wdbg_slot_valtype(sl));
+            wdbg_push_export_entry(&aliases, &aname, 3u8, val_g[sl]);
+            alias_cnt = alias_cnt + 1u32;
+        }
+        sl = sl + 1u32;
+    }
+
+    // Store unit metadata
+    let ns_off = wdbg_pool_add_slice(st.pool, namespace, 0u32, namespace.length);
+    st.units.push(marker_g);
+    st.units.push(val_g[0u32]);
+    st.units.push(val_g[1u32]);
+    st.units.push(val_g[2u32]);
+    st.units.push(val_g[3u32]);
+    st.units.push(val_g[4u32]);
+    st.units.push(if has_task_mem { task_mem } else { 4294967295u32 });
+    st.units.push(if has_task_mem { 1u32 } else { 0u32 });
+    st.units.push(rt_base_idx);
+    st.units.push(rt_cnt);
+    st.units.push(ns_off);
+    st.units.push(namespace.length);
+
+    // Map local body index -> rewritten body bytes in flat pool
+    let body_rewritten_off: Array<U32> = [];
+    let body_rewritten_len: Array<U32> = [];
+    var bi0 = 0u32;
+    while bi0 < body_cnt {
+        body_rewritten_off.push(4294967295u32);
+        body_rewritten_len.push(0u32);
+        bi0 = bi0 + 1u32;
+    }
+    let body_pool: Array<U8> = [];
+    let insn_info: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+
+    var r_cur = rt_base_idx;
+    while r_cur < rt_base_idx + rt_cnt {
+        let rb = r_cur * 14u32;
+        let orig_fn = st.routines[rb + 1u32];
+        if orig_fn < imp_funcs || orig_fn - imp_funcs >= body_cnt { return false; }
+        let local_b = orig_fn - imp_funcs;
+        let b_start = bodies[local_b * 3u32];
+        let b_first = bodies[local_b * 3u32 + 1u32];
+        let b_end = bodies[local_b * 3u32 + 2u32];
+
+        // Walk all instruction boundaries in this body (code-payload-relative)
+        let insn_offs: Array<U32> = [];
+        let insn_is_trap: Array<U32> = [];
+        var ip = code_start + b_first;
+        let iend = code_start + b_end;
+        while ip < iend {
+            let rel_off = ip - code_start;
+            let nxt = wdbg_walk_insn(wasm, ip, iend, &insn_info);
+            if nxt == 4294967295u32 || nxt > iend { return false; }
+            var is_tr = 0u32;
+            if insn_info[0u32] == 16u32 { // call
+                var tf = 0u32;
+                while tf < trap_funcs.length {
+                    if trap_funcs[tf] == insn_info[1u32] { is_tr = 1u32; break; }
+                    tf = tf + 1u32;
+                }
+            }
+            insn_offs.push(rel_off);
+            insn_is_trap.push(is_tr);
+            ip = nxt;
+        }
+
+        // Collect patches (point -> bytes) for rows of this routine
+        let r_start = st.routines[rb + 11u32];
+        let r_cnt = st.routines[rb + 12u32];
+        let b_base = st.routines[rb + 9u32];
+        let patch_pts: Array<U32> = [];
+        let patch_off: Array<U32> = [];
+        let patch_len: Array<U32> = [];
+        let patch_bytes: Array<U8> = [];
+        let tmp_patch: Array<U8> = [];
+        let tmp_writes: Array<U8> = [];
+
+        var rwi = 0u32;
+        while rwi < r_cnt {
+            let row_idx = r_start + rwi;
+            let row_off = row_idx * 10u32;
+            let rel_pc = st.rows[row_off + 1u32];
+            if rel_pc >= b_end - b_start { return false; }
+            let point = b_start + rel_pc;
+            if point < b_first || point >= b_end { return false; }
+            // Verify point is a valid instruction boundary
+            var found_idx = 4294967295u32;
+            var ii = 0u32;
+            while ii < insn_offs.length {
+                if insn_offs[ii] == point { found_idx = ii; break; }
+                ii = ii + 1u32;
+            }
+            if found_idx == 4294967295u32 { return false; }
+
+            let marker_num = row_idx + 1u32;
+            cli_buf_clear(&tmp_patch);
+            let thome = st.rows[row_off + 7u32];
+            if thome != 0u32 {
+                // i32.const 0; local.get (thome - 1); i32.store align=2|0x40 mem=task_mem offset=0
+                tmp_patch.push(65u8); tmp_patch.push(0u8);
+                tmp_patch.push(32u8); bp_push_uleb32(&tmp_patch, thome - 1u32);
+                tmp_patch.push(54u8); tmp_patch.push(66u8); bp_push_uleb32(&tmp_patch, task_mem); tmp_patch.push(0u8);
+            }
+            // i32.const marker_num; global.set marker_g
+            tmp_patch.push(65u8);
+            wdbg_push_sleb32(&tmp_patch, reinterpret::<I32>(marker_num));
+            tmp_patch.push(36u8);
+            bp_push_uleb32(&tmp_patch, marker_g);
+
+            cli_buf_clear(&tmp_writes);
+            let as0 = st.rows[row_off + 5u32];
+            let ac = st.rows[row_off + 6u32];
+            var ai = 0u32;
+            while ai < ac {
+                let rel_b = st.act[as0 + ai];
+                let boff = (b_base + rel_b) * 12u32;
+                let bloc = st.bindings[boff + 4u32];
+                let bwt = st.bindings[boff + 5u32];
+                let vg = val_g[wdbg_valtype_slot(bwt)];
+                tmp_writes.push(32u8); bp_push_uleb32(&tmp_writes, bloc);
+                tmp_writes.push(36u8); bp_push_uleb32(&tmp_writes, vg);
+                ai = ai + 1u32;
+            }
+            let _ = cli_buf_append(&tmp_patch, &tmp_writes);
+
+            let p_o = patch_bytes.length;
+            let _ = cli_buf_append(&patch_bytes, &tmp_patch);
+            patch_pts.push(point);
+            patch_off.push(p_o);
+            patch_len.push(tmp_patch.length);
+
+            if tmp_writes.length > 0u32 {
+                var end_pt = b_end;
+                if rwi + 1u32 < r_cnt {
+                    let next_rel = st.rows[(row_idx + 1u32) * 10u32 + 1u32];
+                    if next_rel >= b_end - b_start { return false; }
+                    end_pt = b_start + next_rel;
+                }
+                var k = found_idx;
+                while k < insn_offs.length && insn_offs[k] < end_pt {
+                    if insn_is_trap[k] != 0u32 && k + 1u32 < insn_offs.length && insn_offs[k + 1u32] < b_end {
+                        let tp_o = patch_bytes.length;
+                        let _ = cli_buf_append(&patch_bytes, &tmp_writes);
+                        patch_pts.push(insn_offs[k + 1u32]);
+                        patch_off.push(tp_o);
+                        patch_len.push(tmp_writes.length);
+                    }
+                    k = k + 1u32;
+                }
+            }
+            rwi = rwi + 1u32;
+        }
+
+        // Stable insertion sort patches by point
+        var pa = 1u32;
+        while pa < patch_pts.length {
+            let kpt = patch_pts[pa];
+            let koff = patch_off[pa];
+            let klen = patch_len[pa];
+            var pb = pa;
+            while pb > 0u32 && patch_pts[pb - 1u32] > kpt {
+                patch_pts[pb] = patch_pts[pb - 1u32];
+                patch_off[pb] = patch_off[pb - 1u32];
+                patch_len[pb] = patch_len[pb - 1u32];
+                pb = pb - 1u32;
+            }
+            patch_pts[pb] = kpt;
+            patch_off[pb] = koff;
+            patch_len[pb] = klen;
+            pa = pa + 1u32;
+        }
+
+        // Reconstruct body
+        let new_off = body_pool.length;
+        var cursor = b_start;
+        var pi = 0u32;
+        while pi < patch_pts.length {
+            let pt = patch_pts[pi];
+            if pt > cursor {
+                let _ = cli_buf_append_slice(&body_pool, wasm, code_start + cursor, code_start + pt);
+                cursor = pt;
+            }
+            let _ = cli_buf_append_slice(&body_pool, &patch_bytes, patch_off[pi], patch_off[pi] + patch_len[pi]);
+            pi = pi + 1u32;
+        }
+        let _ = cli_buf_append_slice(&body_pool, wasm, code_start + cursor, code_start + b_end);
+        body_rewritten_off[local_b] = new_off;
+        body_rewritten_len[local_b] = body_pool.length - new_off;
+
+        cli_buf_clear(&aname);
+        let _ = cli_buf_append(&aname, &unit_prefix);
+        let _ = append_u32_decimal(&aname, orig_fn);
+        wdbg_push_export_entry(&aliases, &aname, 0u8, orig_fn);
+        alias_cnt = alias_cnt + 1u32;
+
+        r_cur = r_cur + 1u32;
+    }
+
+    // 4. Rebuild instrumented Wasm binary (stripping unlinked `dew.debug.sources`)
+    let inst_wasm: Array<U8> = [];
+    let _ = cli_buf_append_slice(&inst_wasm, wasm, 0u32, 8u32);
+    var pos = 8u32;
+    var mem_added = !has_task_mem;
+    var glob_added = false;
+    var exp_added = false;
+    while pos < wasm.length {
+        let sec_id = wasm[pos];
+        let sec_size = bp_read_uleb32(wasm, pos + 1u32, &next);
+        let sec_start = next[0u32];
+        if sec_start > wasm.length || wasm.length - sec_start < sec_size { return false; }
+        let sec_end = sec_start + sec_size;
+
+        if !mem_added && sec_id >= 5u8 && sec_id <= 12u8 {
+            let mem_entry: Array<U8> = [1u8, 1u8, 1u8]; // 1 page min, 1 page max
+            let mp: Array<U8> = [];
+            if sec_id == 5u8 {
+                if !wdbg_append_vec_payload(wasm, sec_start, sec_end, 1u32, &mem_entry, &mp) { return false; }
+                wdbg_append_section(&inst_wasm, 5u8, &mp);
+                mem_added = true;
+                pos = sec_end;
+                continue;
+            } else {
+                mp.push(1u8);
+                let _ = cli_buf_append(&mp, &mem_entry);
+                wdbg_append_section(&inst_wasm, 5u8, &mp);
+                mem_added = true;
+            }
+        }
+        if !glob_added && sec_id >= 6u8 && sec_id <= 12u8 {
+            let gp: Array<U8> = [];
+            if sec_id == 6u8 {
+                if !wdbg_append_vec_payload(wasm, sec_start, sec_end, added_globals, &globals_add, &gp) { return false; }
+                wdbg_append_section(&inst_wasm, 6u8, &gp);
+                glob_added = true;
+                pos = sec_end;
+                continue;
+            } else {
+                bp_push_uleb32(&gp, added_globals);
+                let _ = cli_buf_append(&gp, &globals_add);
+                wdbg_append_section(&inst_wasm, 6u8, &gp);
+                glob_added = true;
+            }
+        }
+        if !exp_added && sec_id >= 7u8 && sec_id <= 12u8 {
+            if sec_id == 7u8 {
+                if wdbg_has_reserved_export(wasm) { return false; }
+                let ep: Array<U8> = [];
+                if !wdbg_append_vec_payload(wasm, sec_start, sec_end, alias_cnt, &aliases, &ep) { return false; }
+                wdbg_append_section(&inst_wasm, 7u8, &ep);
+                exp_added = true;
+                pos = sec_end;
+                continue;
+            } else {
+                let ep: Array<U8> = [];
+                bp_push_uleb32(&ep, alias_cnt);
+                let _ = cli_buf_append(&ep, &aliases);
+                wdbg_append_section(&inst_wasm, 7u8, &ep);
+                exp_added = true;
+            }
+        }
+        if sec_id == 10u8 {
+            let cp: Array<U8> = [];
+            bp_push_uleb32(&cp, body_cnt);
+            var bi = 0u32;
+            while bi < body_cnt {
+                if body_rewritten_off[bi] != 4294967295u32 {
+                    let ro = body_rewritten_off[bi];
+                    let rl = body_rewritten_len[bi];
+                    bp_push_uleb32(&cp, rl);
+                    let _ = cli_buf_append_slice(&cp, &body_pool, ro, ro + rl);
+                } else {
+                    let bs = bodies[bi * 3u32];
+                    let be = bodies[bi * 3u32 + 2u32];
+                    bp_push_uleb32(&cp, be - bs);
+                    let _ = cli_buf_append_slice(&cp, wasm, code_start + bs, code_start + be);
+                }
+                bi = bi + 1u32;
+            }
+            wdbg_append_section(&inst_wasm, 10u8, &cp);
+            pos = sec_end;
+            continue;
+        }
+        if sec_id == 0u8 {
+            let nlen = bp_read_uleb32(wasm, sec_start, &next);
+            let ns = next[0u32];
+            if ns <= sec_end && sec_end - ns >= nlen && ew_slice_eq_str(wasm, ns, ns + nlen, "dew.debug.sources") {
+                pos = sec_end;
+                continue;
+            }
+        }
+        let _ = cli_buf_append_slice(&inst_wasm, wasm, pos, sec_end);
+        pos = sec_end;
+    }
+    if !mem_added {
+        let mp: Array<U8> = [1u8, 1u8, 1u8, 1u8];
+        wdbg_append_section(&inst_wasm, 5u8, &mp);
+    }
+    if !glob_added {
+        let gp: Array<U8> = [];
+        bp_push_uleb32(&gp, added_globals);
+        let _ = cli_buf_append(&gp, &globals_add);
+        wdbg_append_section(&inst_wasm, 6u8, &gp);
+    }
+    if !exp_added {
+        let ep: Array<U8> = [];
+        bp_push_uleb32(&ep, alias_cnt);
+        let _ = cli_buf_append(&ep, &aliases);
+        wdbg_append_section(&inst_wasm, 7u8, &ep);
+    }
+    wdbg_track_memories(st, &inst_wasm, namespace, true, out_wasm)
+}
+
+// ============================================================================
+// Post-`wasm-opt` finalization: recover final Code-section-relative PCs & emit DWARF 4
+// ============================================================================
+
+fn wdbg_find_export_idx(
+    enames: Ref<Array<U8>>,
+    ekinds: Ref<Array<U32>>,
+    eindices: Ref<Array<U32>>,
+    want_name: Ref<Array<U8>>,
+    want_kind: U32
+) -> U32 {
+    let ebuf: Array<U8> = [];
+    var i = 0u32;
+    while i < ekinds.length {
+        if ekinds[i] == want_kind {
+            cli_buf_clear(&ebuf);
+            let _ = cli_pack_get(enames, i, &ebuf);
+            if cli_buf_eq(&ebuf, want_name) { return eindices[i]; }
+        }
+        i = i + 1u32;
+    }
+    4294967295u32
+}
+
+fn wdbg_strip_debug_exports(wasm: Ref<Array<U8>>, out_wasm: Ref<Array<U8>>) -> Bool {
+    if !ew_wasm_check_header(wasm) { return false; }
+    let _ = cli_buf_append_slice(out_wasm, wasm, 0u32, 8u32);
+    let next: Array<U32> = [0u32];
+    var pos = 8u32;
+    let nbuf: Array<U8> = [];
+    while pos < wasm.length {
+        let sec_id = wasm[pos];
+        let sec_size = bp_read_uleb32(wasm, pos + 1u32, &next);
+        let sec_start = next[0u32];
+        if sec_start > wasm.length || wasm.length - sec_start < sec_size { return false; }
+        let sec_end = sec_start + sec_size;
+        if sec_id == 7u8 {
+            let count = bp_read_uleb32(wasm, sec_start, &next);
+            var p = next[0u32];
+            if p > sec_end { return false; }
+            let items: Array<U8> = [];
+            var kept = 0u32;
+            var i = 0u32;
+            while i < count {
+                let nlen = bp_read_uleb32(wasm, p, &next);
+                let ns = next[0u32];
+                if ns > sec_end || sec_end - ns < nlen { return false; }
+                let ne = ns + nlen;
+                if ne >= sec_end { return false; }
+                let kind = wasm[ne];
+                let idx = bp_read_uleb32(wasm, ne + 1u32, &next);
+                p = next[0u32];
+                if p > sec_end { return false; }
+                cli_buf_clear(&nbuf);
+                let _ = cli_buf_append_slice(&nbuf, wasm, ns, ne);
+                if !args_buf_starts_with(&nbuf, WDBG_PREFIX) {
+                    wdbg_push_export_entry(&items, &nbuf, kind, idx);
+                    kept = kept + 1u32;
+                }
+                i = i + 1u32;
+            }
+            if p != sec_end { return false; }
+            let ep: Array<U8> = [];
+            bp_push_uleb32(&ep, kept);
+            let _ = cli_buf_append(&ep, &items);
+            wdbg_append_section(out_wasm, 7u8, &ep);
+        } else {
+            let _ = cli_buf_append_slice(out_wasm, wasm, pos, sec_end);
+        }
+        pos = sec_end;
+    }
+    true
+}
+
+fn wdbg_image_fingerprint(wasm: Ref<Array<U8>>, out_hex: Ref<Array<U8>>) -> Bool {
+    if !ew_wasm_check_header(wasm) { return false; }
+    let st = sha256_init();
+    sha256_update_slice(&st, wasm, 0u32, 8u32);
+    let next: Array<U32> = [0u32];
+    var pos = 8u32;
+    while pos < wasm.length {
+        let sec_id = wasm[pos];
+        let sec_size = bp_read_uleb32(wasm, pos + 1u32, &next);
+        let sec_start = next[0u32];
+        if sec_start > wasm.length || wasm.length - sec_start < sec_size { return false; }
+        let sec_end = sec_start + sec_size;
+        if sec_id != 0u8 {
+            sha256_update_slice(&st, wasm, pos, sec_end);
+        }
+        pos = sec_end;
+    }
+    let _ = sha256_final_hex(&st, out_hex);
+    true
+}
+
+fn wdbg_emit_dwarf_sections(st: WdbgState, final_order: Ref<Array<U32>>, out_wasm: Ref<Array<U8>>) -> Unit {
+    // DWARF 4 abbreviations matching scripts/wasm_debug.py
+    let abbrev: Array<U8> = [
+        1u8, 17u8, 1u8,
+        37u8, 8u8, 3u8, 8u8, 16u8, 23u8, 17u8, 1u8, 18u8, 6u8, 0u8, 0u8,
+        2u8, 46u8, 1u8,
+        3u8, 8u8, 58u8, 15u8, 59u8, 15u8, 17u8, 1u8, 18u8, 6u8, 0u8, 0u8,
+        3u8, 36u8, 0u8,
+        3u8, 8u8, 62u8, 11u8, 11u8, 11u8, 0u8, 0u8,
+        4u8, 5u8, 0u8,
+        3u8, 8u8, 58u8, 15u8, 59u8, 15u8, 73u8, 19u8, 2u8, 23u8, 0u8, 0u8,
+        5u8, 52u8, 0u8,
+        3u8, 8u8, 58u8, 15u8, 59u8, 15u8, 73u8, 19u8, 2u8, 23u8, 0u8, 0u8,
+        6u8, 46u8, 0u8,
+        3u8, 8u8, 58u8, 15u8, 59u8, 15u8, 17u8, 1u8, 18u8, 6u8, 0u8, 0u8,
+        7u8, 22u8, 0u8,
+        3u8, 8u8, 73u8, 19u8, 0u8, 0u8,
+        0u8,
+    ];
+    let info: Array<U8> = [];
+    let line: Array<U8> = [];
+    let locs: Array<U8> = [];
+
+    var oi = 0u32;
+    while oi < final_order.length {
+        let r_idx = final_order[oi];
+        let rb = r_idx * 14u32;
+        let b_start = st.routines[rb + 3u32];
+        let b_end = st.routines[rb + 4u32];
+        let r_noff = st.routines[rb + 5u32];
+        let r_nlen = st.routines[rb + 6u32];
+        let r_file = st.routines[rb + 7u32];
+        let r_line = st.routines[rb + 8u32];
+        let b_base = st.routines[rb + 9u32];
+        let b_cnt = st.routines[rb + 10u32];
+        let row_base = st.routines[rb + 11u32];
+        let row_cnt = st.routines[rb + 12u32];
+
+        // Deduplicated file list for this CU
+        let cu_files: Array<U32> = [r_file];
+        var ri = 0u32;
+        while ri < row_cnt {
+            let rf = st.rows[(row_base + ri) * 10u32 + 2u32];
+            var has = false;
+            var fi = 0u32;
+            while fi < cu_files.length {
+                if cu_files[fi] == rf { has = true; break; }
+                fi = fi + 1u32;
+            }
+            if !has { cu_files.push(rf); }
+            ri = ri + 1u32;
+        }
+        var bi = 0u32;
+        while bi < b_cnt {
+            let bf = st.bindings[(b_base + bi) * 12u32 + 8u32];
+            var has = false;
+            var fi = 0u32;
+            while fi < cu_files.length {
+                if cu_files[fi] == bf { has = true; break; }
+                fi = fi + 1u32;
+            }
+            if !has { cu_files.push(bf); }
+            bi = bi + 1u32;
+        }
+
+        // 1. .debug_info CU
+        let unit_start = info.length;
+        bp_push_u32_le(&info, 0u32);
+        wdbg_push_u16_le(&info, 4u32); // DWARF 4
+        bp_push_u32_le(&info, 0u32);   // abbrev offset
+        info.push(4u8);                // Wasm32 addr size
+        info.push(1u8);                // abbrev 1: DW_TAG_compile_unit
+        let _ = bytes_append_string(&info, "Dewdrop");
+        info.push(0u8);
+        let rf_off = st.sources[r_file * 4u32];
+        let rf_len = st.sources[r_file * 4u32 + 1u32];
+        let _ = cli_buf_append_slice(&info, st.pool, rf_off, rf_off + rf_len);
+        info.push(0u8);
+        bp_push_u32_le(&info, line.length);
+        bp_push_u32_le(&info, b_start);
+        bp_push_u32_le(&info, b_end - b_start);
+
+        // Emit deduplicated types for bindings
+        // type_keys: stride 5 [tn_off, tn_len, enc, width, die_rel]
+        let type_keys: Array<U32> = [];
+        let bind_type_die: Array<U32> = [];
+        bi = 0u32;
+        while bi < b_cnt {
+            let bo = (b_base + bi) * 12u32;
+            let tnoff = st.bindings[bo + 2u32];
+            let tnlen = st.bindings[bo + 3u32];
+            let wid = st.bindings[bo + 6u32];
+            let enc = st.bindings[bo + 7u32];
+            let lay = st.bindings[bo + 11u32];
+            var found_die = 0u32;
+            var tk = 0u32;
+            while tk < type_keys.length {
+                if type_keys[tk + 2u32] == enc && type_keys[tk + 3u32] == wid &&
+                    wdbg_slice_eq_slice(st.pool, type_keys[tk], type_keys[tk + 1u32], st.pool, tnoff, tnlen) {
+                    found_die = type_keys[tk + 4u32];
+                    break;
+                }
+                tk = tk + 5u32;
+            }
+            if found_die == 0u32 {
+                if lay != 0u32 {
+                    let pname = if wid == 4u32 { "U32" } else { "U64" };
+                    let pnoff = wdbg_pool_add_str(st.pool, pname);
+                    var prim_die = 0u32;
+                    tk = 0u32;
+                    while tk < type_keys.length {
+                        if type_keys[tk + 2u32] == 7u32 && type_keys[tk + 3u32] == wid &&
+                            wdbg_slice_eq_slice(st.pool, type_keys[tk], type_keys[tk + 1u32], st.pool, pnoff, 3u32) {
+                            prim_die = type_keys[tk + 4u32];
+                            break;
+                        }
+                        tk = tk + 5u32;
+                    }
+                    if prim_die == 0u32 {
+                        prim_die = info.length - unit_start;
+                        info.push(3u8);
+                        let _ = bytes_append_string(&info, pname);
+                        info.push(0u8);
+                        info.push(7u8);
+                        info.push(u8_from_u32_trunc(wid));
+                        type_keys.push(pnoff);
+                        type_keys.push(3u32);
+                        type_keys.push(7u32);
+                        type_keys.push(wid);
+                        type_keys.push(prim_die);
+                    }
+                    found_die = info.length - unit_start;
+                    info.push(7u8); // typedef
+                    let _ = cli_buf_append_slice(&info, st.pool, tnoff, tnoff + tnlen);
+                    info.push(0u8);
+                    bp_push_u32_le(&info, prim_die);
+                } else {
+                    found_die = info.length - unit_start;
+                    info.push(3u8); // base_type
+                    let _ = cli_buf_append_slice(&info, st.pool, tnoff, tnoff + tnlen);
+                    info.push(0u8);
+                    info.push(u8_from_u32_trunc(enc));
+                    info.push(u8_from_u32_trunc(wid));
+                }
+                type_keys.push(tnoff);
+                type_keys.push(tnlen);
+                type_keys.push(enc);
+                type_keys.push(wid);
+                type_keys.push(found_die);
+            }
+            bind_type_die.push(found_die);
+            bi = bi + 1u32;
+        }
+
+        // Subprogram DIE
+        info.push(if b_cnt > 0u32 { 2u8 } else { 6u8 });
+        let _ = cli_buf_append_slice(&info, st.pool, r_noff, r_noff + r_nlen);
+        info.push(0u8);
+        bp_push_uleb32(&info, 1u32);
+        bp_push_uleb32(&info, r_line);
+        bp_push_u32_le(&info, b_start);
+        bp_push_u32_le(&info, b_end - b_start);
+
+        if b_cnt > 0u32 {
+            bi = 0u32;
+            while bi < b_cnt {
+                let bo = (b_base + bi) * 12u32;
+                let bnoff = st.bindings[bo];
+                let bnlen = st.bindings[bo + 1u32];
+                let bloc = st.bindings[bo + 4u32];
+                let bfile = st.bindings[bo + 8u32];
+                let bline = st.bindings[bo + 9u32];
+                let bpar = st.bindings[bo + 10u32];
+                var df = 1u32;
+                var fi = 0u32;
+                while fi < cu_files.length {
+                    if cu_files[fi] == bfile { df = fi + 1u32; break; }
+                    fi = fi + 1u32;
+                }
+                let loc_off = locs.length;
+                let expr: Array<U8> = [237u8, 0u8]; // DW_OP_WASM_location, local
+                bp_push_uleb32(&expr, bloc);
+                expr.push(159u8); // DW_OP_stack_value
+                ri = 0u32;
+                while ri < row_cnt {
+                    let r_o = (row_base + ri) * 10u32;
+                    let r_pc = st.rows[r_o + 1u32];
+                    let r_end = if ri + 1u32 < row_cnt { st.rows[(row_base + ri + 1u32) * 10u32 + 1u32] } else { b_end };
+                    if r_end > r_pc {
+                        let as0 = st.rows[r_o + 5u32];
+                        let ac = st.rows[r_o + 6u32];
+                        var active_here = false;
+                        var ai = 0u32;
+                        while ai < ac {
+                            if st.act[as0 + ai] == bi { active_here = true; break; }
+                            ai = ai + 1u32;
+                        }
+                        if active_here {
+                            bp_push_u32_le(&locs, r_pc - b_start);
+                            bp_push_u32_le(&locs, r_end - b_start);
+                            wdbg_push_u16_le(&locs, expr.length);
+                            let _ = cli_buf_append(&locs, &expr);
+                        }
+                    }
+                    ri = ri + 1u32;
+                }
+                bp_push_u32_le(&locs, 0u32);
+                bp_push_u32_le(&locs, 0u32);
+
+                info.push(if bpar != 0u32 { 4u8 } else { 5u8 });
+                let _ = cli_buf_append_slice(&info, st.pool, bnoff, bnoff + bnlen);
+                info.push(0u8);
+                bp_push_uleb32(&info, df);
+                bp_push_uleb32(&info, bline);
+                bp_push_u32_le(&info, bind_type_die[bi]);
+                bp_push_u32_le(&info, loc_off);
+                bi = bi + 1u32;
+            }
+            info.push(0u8); // end subprogram children
+        }
+        info.push(0u8); // end CU children
+        wdbg_patch_u32_le(&info, unit_start, info.length - unit_start - 4u32);
+
+        // 2. .debug_line unit (DWARF 4)
+        let tbl_start = line.length;
+        bp_push_u32_le(&line, 0u32);
+        wdbg_push_u16_le(&line, 4u32);
+        let prol_off = line.length;
+        bp_push_u32_le(&line, 0u32);
+        let lhdr: Array<U8> = [1u8, 1u8, 1u8, 251u8, 14u8, 13u8, 0u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8, 0u8];
+        let _ = cli_buf_append(&line, &lhdr);
+        var fi = 0u32;
+        while fi < cu_files.length {
+            let f_id = cu_files[fi];
+            let fo = st.sources[f_id * 4u32];
+            let fl = st.sources[f_id * 4u32 + 1u32];
+            let _ = cli_buf_append_slice(&line, st.pool, fo, fo + fl);
+            line.push(0u8);
+            line.push(0u8); line.push(0u8); line.push(0u8);
+            fi = fi + 1u32;
+        }
+        line.push(0u8); // file table terminator
+        wdbg_patch_u32_le(&line, prol_off, line.length - prol_off - 4u32);
+
+        // DW_LNE_set_address (body.start)
+        line.push(0u8); line.push(5u8); line.push(2u8);
+        bp_push_u32_le(&line, b_start);
+
+        var prev_pc = b_start;
+        var prev_file = r_file;
+        var prev_line = 1u32;
+        var prev_col = 0u32;
+        var prev_stmt = true;
+
+        // Declaration row (at body.start, statement=false)
+        if r_line != prev_line {
+            line.push(3u8);
+            wdbg_push_sleb32(&line, reinterpret::<I32>(r_line) - reinterpret::<I32>(prev_line));
+        }
+        line.push(6u8); // negate_stmt -> false
+        line.push(1u8); // DW_LNS_copy
+        prev_line = r_line;
+        prev_stmt = false;
+
+        ri = 0u32;
+        while ri < row_cnt {
+            let r_o = (row_base + ri) * 10u32;
+            let rpc = st.rows[r_o + 1u32];
+            let rf = st.rows[r_o + 2u32];
+            let rl = st.rows[r_o + 3u32];
+            let rc = st.rows[r_o + 4u32];
+            if rpc != prev_pc {
+                line.push(2u8);
+                bp_push_uleb32(&line, rpc - prev_pc);
+            }
+            if rl != prev_line {
+                line.push(3u8);
+                wdbg_push_sleb32(&line, reinterpret::<I32>(rl) - reinterpret::<I32>(prev_line));
+            }
+            if rf != prev_file {
+                var df = 1u32;
+                var k = 0u32;
+                while k < cu_files.length {
+                    if cu_files[k] == rf { df = k + 1u32; break; }
+                    k = k + 1u32;
+                }
+                line.push(4u8);
+                bp_push_uleb32(&line, df);
+            }
+            if rc != prev_col {
+                line.push(5u8);
+                bp_push_uleb32(&line, rc);
+            }
+            if !prev_stmt {
+                line.push(6u8);  // negate_stmt -> true
+                line.push(10u8); // DW_LNS_set_prologue_end
+            }
+            line.push(1u8); // DW_LNS_copy
+            prev_pc = rpc;
+            prev_file = rf;
+            prev_line = rl;
+            prev_col = rc;
+            prev_stmt = true;
+            ri = ri + 1u32;
+        }
+        line.push(2u8);
+        bp_push_uleb32(&line, b_end - prev_pc);
+        line.push(0u8); line.push(1u8); line.push(1u8); // DW_LNE_end_sequence
+        wdbg_patch_u32_le(&line, tbl_start, line.length - tbl_start - 4u32);
+
+        oi = oi + 1u32;
+    }
+
+    wdbg_append_custom_section(out_wasm, ".debug_abbrev", &abbrev);
+    wdbg_append_custom_section(out_wasm, ".debug_info", &info);
+    wdbg_append_custom_section(out_wasm, ".debug_line", &line);
+    if locs.length > 0u32 {
+        wdbg_append_custom_section(out_wasm, ".debug_loc", &locs);
+    }
+}
+
+fn wdbg_check_memory_types(wasm: Ref<Array<U8>>) -> Bool {
+    if !ew_wasm_check_header(wasm) { return false; }
+    let next: Array<U32> = [0u32];
+    var pos = 8u32;
+    while pos < wasm.length {
+        let sec_id = wasm[pos];
+        let sec_size = bp_read_uleb32(wasm, pos + 1u32, &next);
+        let sec_start = next[0u32];
+        if sec_start > wasm.length || wasm.length - sec_start < sec_size { return false; }
+        let sec_end = sec_start + sec_size;
+        if sec_id == 5u8 {
+            let cnt = bp_read_uleb32(wasm, sec_start, &next);
+            var p = next[0u32];
+            if p > sec_end { return false; }
+            var i = 0u32;
+            while i < cnt {
+                let flags = bp_read_uleb32(wasm, p, &next);
+                if next[0u32] > sec_end || (flags != 0u32 && flags != 1u32) { return false; }
+                p = ew_wasm_skip_limits(wasm, p, sec_end);
+                if p > sec_end { return false; }
+                i = i + 1u32;
+            }
+            if p != sec_end { return false; }
+        }
+        pos = sec_end;
+    }
+    true
+}
+
+fn wdbg_sort_routine_rows(rows: Ref<Array<U32>>, row_start: U32, row_cnt: U32) -> Unit {
+    var a = 1u32;
+    while a < row_cnt {
+        let cur = (row_start + a) * 10u32;
+        let k0 = rows[cur];
+        let k1 = rows[cur + 1u32];
+        let k2 = rows[cur + 2u32];
+        let k3 = rows[cur + 3u32];
+        let k4 = rows[cur + 4u32];
+        let k5 = rows[cur + 5u32];
+        let k6 = rows[cur + 6u32];
+        let k7 = rows[cur + 7u32];
+        let k8 = rows[cur + 8u32];
+        let k9 = rows[cur + 9u32];
+        var b = a;
+        while b > 0u32 && rows[(row_start + b - 1u32) * 10u32 + 1u32] > k1 {
+            let dst = (row_start + b) * 10u32;
+            let src = (row_start + b - 1u32) * 10u32;
+            var w = 0u32;
+            while w < 10u32 {
+                rows[dst + w] = rows[src + w];
+                w = w + 1u32;
+            }
+            b = b - 1u32;
+        }
+        let put = (row_start + b) * 10u32;
+        rows[put] = k0;
+        rows[put + 1u32] = k1;
+        rows[put + 2u32] = k2;
+        rows[put + 3u32] = k3;
+        rows[put + 4u32] = k4;
+        rows[put + 5u32] = k5;
+        rows[put + 6u32] = k6;
+        rows[put + 7u32] = k7;
+        rows[put + 8u32] = k8;
+        rows[put + 9u32] = k9;
+        a = a + 1u32;
+    }
+}
+
+pub fn wdbg_finalize(st: WdbgState, linked_wasm: Ref<Array<U8>>, out_wasm: Ref<Array<U8>>) -> Bool {
+    let code_span: Array<U32> = [0u32, 0u32];
+    let bodies: Array<U32> = [];
+    if !wdbg_parse_code_bodies(linked_wasm, &code_span, &bodies) { return false; }
+    let code_start = code_span[0u32];
+    let body_cnt = bodies.length / 3u32;
+    let imp_funcs = wdbg_count_imports(linked_wasm, 0u32);
+    if wdbg_count_imports(linked_wasm, 2u32) != 0u32 { return false; }
+    if !wdbg_check_memory_types(linked_wasm) { return false; }
+    let total_globals = wdbg_count_imports(linked_wasm, 3u32) + wdbg_count_defined_in_sec(linked_wasm, 6u8);
+    let def_mems = wdbg_count_defined_in_sec(linked_wasm, 5u8);
+
+    let enames: Array<U8> = [];
+    let ekinds: Array<U32> = [];
+    let eindices: Array<U32> = [];
+    if !ew_wasm_all_exports(linked_wasm, &enames, &ekinds, &eindices) { return false; }
+
+    // 1. Resolve tracked memories and verify uniqueness + root membership
+    if def_mems == 0u32 || def_mems > 1024u32 { return false; }
+    let mem_slot: Array<U32> = [];
+    var mi = 0u32;
+    while mi < def_mems {
+        mem_slot.push(4294967295u32);
+        mi = mi + 1u32;
+    }
+    let abuf: Array<U8> = [];
+    let mem_cnt = st.mems.length / 6u32;
+    mi = 0u32;
+    while mi < mem_cnt {
+        let mo = mi * 6u32;
+        cli_buf_clear(&abuf);
+        let _ = cli_buf_append_slice(&abuf, st.pool, st.mems[mo], st.mems[mo] + st.mems[mo + 1u32]);
+        let idx = wdbg_find_export_idx(&enames, &ekinds, &eindices, &abuf, 2u32);
+        if idx >= def_mems || mem_slot[idx] != 4294967295u32 { return false; }
+        mem_slot[idx] = mi;
+        mi = mi + 1u32;
+    }
+    mi = 0u32;
+    while mi < def_mems {
+        if mem_slot[mi] == 4294967295u32 { return false; }
+        let mo_a = mem_slot[mi] * 6u32;
+        var mj = mi + 1u32;
+        while mj < def_mems {
+            let mo_b = mem_slot[mj] * 6u32;
+            if wdbg_slice_eq_slice(st.pool, st.mems[mo_a + 2u32], st.mems[mo_a + 3u32], st.pool, st.mems[mo_b + 2u32], st.mems[mo_b + 3u32]) &&
+                wdbg_slice_eq_slice(st.pool, st.mems[mo_a + 4u32], st.mems[mo_a + 5u32], st.pool, st.mems[mo_b + 4u32], st.mems[mo_b + 5u32]) {
+                return false;
+            }
+            mj = mj + 1u32;
+        }
+        mi = mi + 1u32;
+    }
+    var rchk = 0u32;
+    while rchk < st.roots.length {
+        var found_root = false;
+        mi = 0u32;
+        while mi < def_mems {
+            let mo = mem_slot[mi] * 6u32;
+            if ew_slice_eq_str(st.pool, st.mems[mo + 2u32], st.mems[mo + 2u32] + st.mems[mo + 3u32], "app") &&
+                wdbg_slice_eq_slice(st.pool, st.mems[mo + 4u32], st.mems[mo + 5u32], st.pool, st.roots[rchk], st.roots[rchk + 1u32]) {
+                found_root = true;
+                break;
+            }
+            mi = mi + 1u32;
+        }
+        if !found_root { return false; }
+        rchk = rchk + 2u32;
+    }
+
+    // 2. Resolve each unit's final globals, task memory, routine bodies, and marker PCs
+    let final_order: Array<U32> = [];
+    let u_cnt = st.hdr[2u32];
+    let u_prefix: Array<U8> = [];
+    let qname: Array<U8> = [];
+    let insn_info: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+
+    var ui = 0u32;
+    while ui < u_cnt {
+        let uo = ui * 12u32;
+        cli_buf_clear(&u_prefix);
+        let _ = bytes_append_string(&u_prefix, WDBG_PREFIX);
+        let _ = bytes_append_string(&u_prefix, "unit.");
+        let _ = append_u32_decimal(&u_prefix, ui);
+        u_prefix.push(u8_from_u32_trunc('.'));
+
+        cli_buf_clear(&qname);
+        let _ = cli_buf_append(&qname, &u_prefix);
+        let _ = bytes_append_string(&qname, "statement");
+        let f_marker = wdbg_find_export_idx(&enames, &ekinds, &eindices, &qname, 3u32);
+        if f_marker >= total_globals { return false; }
+        st.units[uo] = f_marker;
+
+        var sl = 0u32;
+        while sl < 5u32 {
+            if st.units[uo + 1u32 + sl] != 4294967295u32 {
+                cli_buf_clear(&qname);
+                let _ = cli_buf_append(&qname, &u_prefix);
+                let _ = bytes_append_string(&qname, "value.");
+                let _ = append_u32_decimal(&qname, wdbg_slot_valtype(sl));
+                let fg = wdbg_find_export_idx(&enames, &ekinds, &eindices, &qname, 3u32);
+                if fg >= total_globals || fg == f_marker { return false; }
+                st.units[uo + 1u32 + sl] = fg;
+            }
+            sl = sl + 1u32;
+        }
+        var f_task_mem = 4294967295u32;
+        if st.units[uo + 7u32] != 0u32 {
+            cli_buf_clear(&qname);
+            let _ = cli_buf_append(&qname, &u_prefix);
+            let _ = bytes_append_string(&qname, "task-state");
+            f_task_mem = wdbg_find_export_idx(&enames, &ekinds, &eindices, &qname, 2u32);
+            if f_task_mem >= def_mems { return false; }
+            st.units[uo + 6u32] = f_task_mem;
+        }
+
+        // Map body local index -> global routine index for this unit
+        let body_to_rt: Array<U32> = [];
+        var b0 = 0u32;
+        while b0 < body_cnt {
+            body_to_rt.push(4294967295u32);
+            b0 = b0 + 1u32;
+        }
+        let rt_s = st.units[uo + 8u32];
+        let rt_c = st.units[uo + 9u32];
+        var r_i = rt_s;
+        while r_i < rt_s + rt_c {
+            let rb = r_i * 14u32;
+            cli_buf_clear(&qname);
+            let _ = cli_buf_append(&qname, &u_prefix);
+            let _ = append_u32_decimal(&qname, st.routines[rb + 1u32]);
+            let f_idx = wdbg_find_export_idx(&enames, &ekinds, &eindices, &qname, 0u32);
+            if f_idx == 4294967295u32 || f_idx < imp_funcs || f_idx - imp_funcs >= body_cnt { return false; }
+            let loc_b = f_idx - imp_funcs;
+            if body_to_rt[loc_b] != 4294967295u32 { return false; }
+            body_to_rt[loc_b] = r_i;
+            st.routines[rb + 2u32] = f_idx;
+            st.routines[rb + 3u32] = bodies[loc_b * 3u32];
+            st.routines[rb + 4u32] = bodies[loc_b * 3u32 + 2u32];
+            r_i = r_i + 1u32;
+        }
+
+        // Scan each body belonging to this unit in Code section order
+        var lb = 0u32;
+        while lb < body_cnt {
+            let r_idx = body_to_rt[lb];
+            if r_idx != 4294967295u32 {
+                let rb = r_idx * 14u32;
+                let b_first = bodies[lb * 3u32 + 1u32];
+                let b_end = bodies[lb * 3u32 + 2u32];
+                let b_base = st.routines[rb + 9u32];
+                let b_cnt = st.routines[rb + 10u32];
+                let seen_loc: Array<U32> = [];
+                var bl = 0u32;
+                while bl < b_cnt {
+                    seen_loc.push(4294967295u32);
+                    bl = bl + 1u32;
+                }
+
+                // Ring of last 4 decoded instructions: [op, imm0, imm1, imm2]
+                let hist: Array<U32> = [];
+                var ip = code_start + b_first;
+                let iend = code_start + b_end;
+                while ip < iend {
+                    let at_rel = ip - code_start;
+                    let nxt = wdbg_walk_insn(linked_wasm, ip, iend, &insn_info);
+                    if nxt == 4294967295u32 || nxt > iend { return false; }
+                    if insn_info[0u32] == 36u32 && insn_info[1u32] == f_marker {
+                        // Previous instruction must be i32.const <marker_num>
+                        let hlen = hist.length;
+                        if hlen < 4u32 || hist[hlen - 4u32] != 65u32 { return false; }
+                        let num = hist[hlen - 3u32];
+                        if num == 0u32 || num > st.rows.length / 10u32 { return false; }
+                        let row_idx = num - 1u32;
+                        let ro = row_idx * 10u32;
+                        if st.rows[ro] != r_idx || st.rows[ro + 8u32] != 0u32 { return false; }
+                        st.rows[ro + 8u32] = 1u32;
+                        st.rows[ro + 1u32] = at_rel; // FINAL Code-section-relative PC!
+
+                        // Verify task-home store if expected
+                        if st.rows[ro + 7u32] != 0u32 {
+                            if f_task_mem == 4294967295u32 || hlen < 16u32 { return false; }
+                            let p0 = hlen - 16u32;
+                            if hist[p0] != 65u32 || hist[p0 + 1u32] != 0u32 ||
+                                hist[p0 + 4u32] != 32u32 ||
+                                hist[p0 + 8u32] != 54u32 || hist[p0 + 9u32] != 2u32 ||
+                                hist[p0 + 10u32] != f_task_mem || hist[p0 + 11u32] != 0u32 {
+                                return false;
+                            }
+                        }
+
+                        // Consume active binding local.get + global.set pairs immediately following
+                        let as0 = st.rows[ro + 5u32];
+                        let ac = st.rows[ro + 6u32];
+                        ip = nxt;
+                        var ai = 0u32;
+                        while ai < ac {
+                            let rel_b = st.act[as0 + ai];
+                            let bo = (b_base + rel_b) * 12u32;
+                            let bwt = st.bindings[bo + 5u32];
+                            let want_vg = st.units[uo + 1u32 + wdbg_valtype_slot(bwt)];
+                            let n1 = wdbg_walk_insn(linked_wasm, ip, iend, &insn_info);
+                            if n1 == 4294967295u32 || n1 > iend || insn_info[0u32] != 32u32 { return false; }
+                            let fin_loc = insn_info[1u32];
+                            if seen_loc[rel_b] == 4294967295u32 {
+                                seen_loc[rel_b] = fin_loc;
+                                st.bindings[bo + 4u32] = fin_loc;
+                            } else if seen_loc[rel_b] != fin_loc {
+                                return false;
+                            }
+                            let n2 = wdbg_walk_insn(linked_wasm, n1, iend, &insn_info);
+                            if n2 == 4294967295u32 || n2 > iend || insn_info[0u32] != 36u32 || insn_info[1u32] != want_vg {
+                                return false;
+                            }
+                            ip = n2;
+                            ai = ai + 1u32;
+                        }
+                        hist.push(36u32); hist.push(f_marker); hist.push(0u32); hist.push(0u32);
+                        continue;
+                    }
+                    hist.push(insn_info[0u32]);
+                    hist.push(insn_info[1u32]);
+                    hist.push(insn_info[2u32]);
+                    hist.push(insn_info[3u32]);
+                    ip = nxt;
+                }
+                final_order.push(r_idx);
+            }
+            lb = lb + 1u32;
+        }
+
+        // Verify every row of every routine in this unit was seen, then sort into ascending final PC order
+        r_i = rt_s;
+        while r_i < rt_s + rt_c {
+            let rb = r_i * 14u32;
+            let rs = st.routines[rb + 11u32];
+            let rc = st.routines[rb + 12u32];
+            let rb_start = st.routines[rb + 3u32];
+            let rb_end = st.routines[rb + 4u32];
+            var k = 0u32;
+            while k < rc {
+                let r_off = (rs + k) * 10u32;
+                let r_pc = st.rows[r_off + 1u32];
+                if st.rows[r_off + 8u32] == 0u32 || r_pc < rb_start || r_pc >= rb_end { return false; }
+                k = k + 1u32;
+            }
+            wdbg_sort_routine_rows(st.rows, rs, rc);
+            r_i = r_i + 1u32;
+        }
+        ui = ui + 1u32;
+    }
+
+    // 3. Optional checked-failure hook routine (dd_debug_checked_fault)
+    cli_buf_clear(&qname);
+    let _ = bytes_append_string(&qname, WDBG_FAULT_EXPORT);
+    let fault_fn = wdbg_find_export_idx(&enames, &ekinds, &eindices, &qname, 0u32);
+    var fault_mem = 4294967295u32;
+    mi = 0u32;
+    while mi < def_mems {
+        let mo = mem_slot[mi] * 6u32;
+        if ew_slice_eq_str(st.pool, st.mems[mo + 2u32], st.mems[mo + 2u32] + st.mems[mo + 3u32], "checked.host") &&
+            ew_slice_eq_str(st.pool, st.mems[mo + 4u32], st.mems[mo + 4u32] + st.mems[mo + 5u32], "debug-state") {
+            fault_mem = mi;
+            break;
+        }
+        mi = mi + 1u32;
+    }
+    if st.hdr[1u32] != 0u32 || (fault_fn != 4294967295u32 && fault_mem != 4294967295u32) {
+        if fault_fn == 4294967295u32 || fault_fn < imp_funcs || fault_fn - imp_funcs >= body_cnt || fault_mem == 4294967295u32 {
+            return false;
+        }
+        let lb = fault_fn - imp_funcs;
+        let b_start = bodies[lb * 3u32];
+        let b_first = bodies[lb * 3u32 + 1u32];
+        let b_end = bodies[lb * 3u32 + 2u32];
+        var ip = code_start + b_first;
+        let iend = code_start + b_end;
+        let ops: Array<U32> = [];
+        let im0: Array<U32> = [];
+        let im1: Array<U32> = [];
+        let im2: Array<U32> = [];
+        let pcs: Array<U32> = [];
+        while ip < iend {
+            pcs.push(ip - code_start);
+            let nxt = wdbg_walk_insn(linked_wasm, ip, iend, &insn_info);
+            if nxt == 4294967295u32 || nxt > iend { return false; }
+            ops.push(insn_info[0u32]);
+            im0.push(insn_info[1u32]);
+            im1.push(insn_info[2u32]);
+            im2.push(insn_info[3u32]);
+            ip = nxt;
+        }
+        if ops.length != 6u32 || ops[0u32] != 65u32 || im0[0u32] != 0u32 ||
+            ops[1u32] != 32u32 || im0[1u32] != 0u32 ||
+            ops[2u32] != 54u32 || im0[2u32] != 2u32 || im1[2u32] != fault_mem || im2[2u32] != 0u32 ||
+            ops[3u32] != 65u32 || im0[3u32] != 1u32 ||
+            ops[4u32] != 36u32 || ops[5u32] != 11u32 {
+            return false;
+        }
+        let fsrc_idx = st.sources.length / 4u32;
+        let fsoff = wdbg_pool_add_str(st.pool, WDBG_FAULT_SOURCE);
+        st.sources.push(fsoff);
+        st.sources.push(WDBG_FAULT_SOURCE.len);
+        st.sources.push(0u32);
+        st.sources.push(0u32);
+
+        let f_ridx = st.routines.length / 14u32;
+        let f_row = st.rows.length / 10u32;
+        st.rows.push(f_ridx);
+        st.rows.push(pcs[4u32]);
+        st.rows.push(fsrc_idx);
+        st.rows.push(1u32);
+        st.rows.push(1u32);
+        st.rows.push(0u32);
+        st.rows.push(0u32);
+        st.rows.push(0u32);
+        st.rows.push(1u32);
+        st.rows.push(0u32);
+
+        let fnoff = wdbg_pool_add_str(st.pool, WDBG_FAULT_ROUTINE);
+        st.routines.push(4294967295u32);
+        st.routines.push(fault_fn);
+        st.routines.push(fault_fn);
+        st.routines.push(b_start);
+        st.routines.push(b_end);
+        st.routines.push(fnoff);
+        st.routines.push(WDBG_FAULT_ROUTINE.len);
+        st.routines.push(fsrc_idx);
+        st.routines.push(1u32);
+        st.routines.push(0u32);
+        st.routines.push(0u32);
+        st.routines.push(f_row);
+        st.routines.push(1u32);
+        st.routines.push(0u32);
+        final_order.push(f_ridx);
+    }
+
+    // 4. Strip `$dew.debug.*` exports (Code section bytes stay identical!)
+    if !wdbg_strip_debug_exports(linked_wasm, out_wasm) { return false; }
+
+    // 5. Build `dew.debug.image` JSON with SHA-256 fingerprint of non-custom sections
+    let fp_hex: Array<U8> = [];
+    if !wdbg_image_fingerprint(out_wasm, &fp_hex) { return false; }
+
+    let img_json: Array<U8> = [];
+    let _ = bytes_append_string(&img_json, "{\"version\":1,\"image\":\"");
+    let _ = cli_buf_append(&img_json, &fp_hex);
+    let _ = bytes_append_string(&img_json, "\",\"memories\":[");
+    mi = 0u32;
+    while mi < def_mems {
+        if mi > 0u32 { img_json.push(u8_from_u32_trunc(',')); }
+        let mo = mem_slot[mi] * 6u32;
+        img_json.push(u8_from_u32_trunc('['));
+        wdbg_append_json_str(&img_json, st.pool, st.mems[mo + 2u32], st.mems[mo + 3u32]);
+        img_json.push(u8_from_u32_trunc(','));
+        wdbg_append_json_str(&img_json, st.pool, st.mems[mo + 4u32], st.mems[mo + 5u32]);
+        img_json.push(u8_from_u32_trunc(']'));
+        mi = mi + 1u32;
+    }
+    let _ = bytes_append_string(&img_json, "],\"entry\":");
+    var has_entry_row = false;
+    var entry_file = 0u32;
+    var entry_line = 0u32;
+    if st.hdr[5u32] > 0u32 && u_cnt > 0u32 &&
+        ew_slice_eq_str(st.pool, st.units[10u32], st.units[10u32] + st.units[11u32], "app") {
+        let u0_s = st.units[8u32];
+        let u0_c = st.units[9u32];
+        var ri = u0_s;
+        while ri < u0_s + u0_c {
+            let rb = ri * 14u32;
+            if st.routines[rb + 12u32] > 0u32 &&
+                wdbg_slice_eq_slice(st.pool, st.routines[rb + 5u32], st.routines[rb + 6u32], st.pool, st.hdr[4u32], st.hdr[5u32]) {
+                let r0 = st.routines[rb + 11u32] * 10u32;
+                entry_file = st.rows[r0 + 2u32];
+                entry_line = st.rows[r0 + 3u32];
+                has_entry_row = true;
+                break;
+            }
+            ri = ri + 1u32;
+        }
+    }
+    if has_entry_row {
+        img_json.push(u8_from_u32_trunc('['));
+        wdbg_append_json_str(&img_json, st.pool, st.sources[entry_file * 4u32], st.sources[entry_file * 4u32 + 1u32]);
+        img_json.push(u8_from_u32_trunc(','));
+        let _ = append_u32_decimal(&img_json, entry_line);
+        img_json.push(u8_from_u32_trunc(']'));
+    } else {
+        let _ = bytes_append_string(&img_json, "null");
+    }
+    let _ = bytes_append_string(&img_json, ",\"tasks\":[");
+    var ti = 0u32;
+    while ti < st.tasks.length {
+        if ti > 0u32 { img_json.push(u8_from_u32_trunc(',')); }
+        let t_num = st.tasks[ti];
+        let t_ph = st.tasks[ti + 1u32];
+        let t_site = st.tasks[ti + 2u32];
+        let t_file = st.tasks[ti + 3u32];
+        let t_line = st.tasks[ti + 4u32];
+        let t_col = st.tasks[ti + 5u32];
+        let t_coff = st.tasks[ti + 6u32];
+        let t_clen = st.tasks[ti + 7u32];
+        let t_ef = st.tasks[ti + 8u32];
+        let t_el = st.tasks[ti + 9u32];
+        let t_hh = st.tasks[ti + 10u32];
+        let t_hu = st.tasks[ti + 11u32];
+        img_json.push(u8_from_u32_trunc('['));
+        let _ = append_u32_decimal(&img_json, t_num); img_json.push(u8_from_u32_trunc(','));
+        let _ = append_u32_decimal(&img_json, t_ph); img_json.push(u8_from_u32_trunc(','));
+        let _ = append_u32_decimal(&img_json, t_site); img_json.push(u8_from_u32_trunc(','));
+        wdbg_append_json_str(&img_json, st.pool, st.sources[t_file * 4u32], st.sources[t_file * 4u32 + 1u32]);
+        img_json.push(u8_from_u32_trunc(','));
+        let _ = append_u32_decimal(&img_json, t_line); img_json.push(u8_from_u32_trunc(','));
+        let _ = append_u32_decimal(&img_json, t_col); img_json.push(u8_from_u32_trunc(','));
+        wdbg_append_json_str(&img_json, st.pool, t_coff, t_clen);
+        img_json.push(u8_from_u32_trunc(','));
+        if t_ef != 4294967295u32 {
+            img_json.push(u8_from_u32_trunc('['));
+            wdbg_append_json_str(&img_json, st.pool, st.sources[t_ef * 4u32], st.sources[t_ef * 4u32 + 1u32]);
+            img_json.push(u8_from_u32_trunc(','));
+            let _ = append_u32_decimal(&img_json, t_el);
+            img_json.push(u8_from_u32_trunc(']'));
+        } else {
+            let _ = bytes_append_string(&img_json, "null");
+        }
+        img_json.push(u8_from_u32_trunc(','));
+        if t_hh != 0u32 {
+            let uo = t_hu * 12u32;
+            let tmem_name: Array<U8> = [];
+            let _ = bytes_append_string(&tmem_name, WDBG_PREFIX);
+            let _ = bytes_append_string(&tmem_name, "unit.");
+            let _ = append_u32_decimal(&tmem_name, t_hu);
+            let _ = bytes_append_string(&tmem_name, ".task-state");
+            img_json.push(u8_from_u32_trunc('['));
+            wdbg_append_json_str(&img_json, st.pool, st.units[uo + 10u32], st.units[uo + 11u32]);
+            img_json.push(u8_from_u32_trunc(','));
+            wdbg_append_json_str(&img_json, &tmem_name, 0u32, tmem_name.length);
+            img_json.push(u8_from_u32_trunc(']'));
+        } else {
+            let _ = bytes_append_string(&img_json, "null");
+        }
+        img_json.push(u8_from_u32_trunc(']'));
+        ti = ti + 12u32;
+    }
+    let _ = bytes_append_string(&img_json, "],\"roots\":[");
+    var rti = 0u32;
+    while rti < st.roots.length {
+        if rti > 0u32 { img_json.push(u8_from_u32_trunc(',')); }
+        wdbg_append_json_str(&img_json, st.pool, st.roots[rti], st.roots[rti + 1u32]);
+        rti = rti + 2u32;
+    }
+    let _ = bytes_append_string(&img_json, "]}");
+
+    wdbg_append_custom_section(out_wasm, "dew.debug.image", &img_json);
+    if st.types_out.length > 0u32 {
+        wdbg_append_custom_section(out_wasm, "dew.debug.types", st.types_out);
+    }
+
+    // 6. Append DWARF 4 custom sections (.debug_abbrev, .debug_info, .debug_line, .debug_loc)
+    wdbg_emit_dwarf_sections(st, &final_order, out_wasm);
+    true
+}

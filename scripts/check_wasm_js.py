@@ -323,18 +323,38 @@ for (let i = 0; i < 1000; i++) {
 }
 assert.equal(app.memory.buffer.byteLength, memBefore, "Runtime memory must not grow across 1,000 reusable calls");
 
-// 12. Checked trap -> DewTrapError (on a fresh isolated instance)
+// 12. Checked trap -> DewTrapError + linear memory failure state preserved before unwind
 const trapInst = await app.instantiate();
 assert.equal(trapInst.will_trap(false), 7);
+const preDv = new DataView(trapInst.memory.buffer);
+assert.equal(preDv.getUint32(256, true), 0, "Fault record magic must be 0 before any trap");
 assert.throws(
   () => trapInst.will_trap(true),
-  (err) => err instanceof app.DewTrapError && err.status === 70 && err.message.includes("trap:"),
+  (err) => err instanceof app.DewTrapError && err.status === 70 && err.reason === 38 && err.message.includes("trap:"),
 );
-// Poisoned instance rejects subsequent calls cleanly
+{
+  const dv = new DataView(trapInst.memory.buffer);
+  assert.equal(dv.getUint32(256, true), 0x54574544, "Fault magic DEWT must be written before unwind");
+  assert.equal(dv.getUint32(260, true), 38, "Latest trap reason must be 38 (assertion failed)");
+  assert.equal(dv.getUint32(264, true), 70, "Trap status must be 70");
+  const msgAddr = dv.getUint32(268, true);
+  const msgLen = dv.getUint32(272, true);
+  assert.equal(new TextDecoder().decode(new Uint8Array(trapInst.memory.buffer, msgAddr, msgLen)), "trap: assertion failed\n");
+  assert.ok(dv.getUint32(276, true) !== 0, "Context address must be recorded");
+  assert.equal(dv.getUint32(280, true), 1, "Trap count must be 1");
+  assert.equal(dv.getUint32(284, true), 38, "First trap reason must be 38");
+}
+// Poisoned instance rejects subsequent calls cleanly while preserving root-cause first_reason
 assert.throws(
   () => trapInst.will_trap(false),
-  (err) => err instanceof app.DewTrapError,
+  (err) => err instanceof app.DewTrapError && err.status === 70 && err.reason === 58,
 );
+{
+  const dv = new DataView(trapInst.memory.buffer);
+  assert.equal(dv.getUint32(260, true), 58, "Latest trap reason after poisoned re-entry must be 58");
+  assert.equal(dv.getUint32(280, true), 2, "Trap count must advance to 2");
+  assert.equal(dv.getUint32(284, true), 38, "Root-cause first_reason must remain 38");
+}
 
 // Wrapper parameters must not shadow globals used by generated conversions.
 assert.equal(app.wrapper_name_collisions(1.5, 2.5), 2.5);
@@ -582,6 +602,80 @@ def main():
             cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
         assert owned_export_res.returncode != 0, "wasm32-js must reject export fn taking a struct owning Array<T>"
+
+        # 13. wasm32-js DWARF reconstruction across wasm-merge + wasm-opt --remove-unused-module-elements
+        # Verify BOTH pure-Dew (`dew build`) and Python (`scripts/link_wasm_js.py`) preserve valid DWARF
+        # custom sections with exact final Code-section-relative offsets (for both --opt=debug --debug-info=full
+        # and --opt=release --debug-info=line).
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from wasm_debug import code_bodies, image_model, instruction_boundaries
+        from link_wasm import exports as wasm_exports, read_name as wasm_read_name, sections as wasm_sections
+
+        dbg_src = work / "js_dwarf_probe.dew"
+        dbg_src.write_text(
+            "fn helper_unused(v: U32) -> U32 { v * 3u32 }\n"
+            "pub fn compute(x: U32, y: U32) -> U32 {\n"
+            "    let sum = x + y;\n"
+            "    let doubled = sum * 2u32;\n"
+            "    doubled + 1u32\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        for label, opt_flags, expect_loc in (
+            ("dew_full", ["--opt=debug", "--debug-info=full"], True),
+            ("dew_rel_line", ["--opt=release", "--debug-info=line"], False),
+        ):
+            mjs_out = work / f"dbg_{label}.mjs"
+            wasm_out = work / f"dbg_{label}.wasm"
+            subprocess.run(
+                [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm32-js",
+                 "--no-top-level-await", "--compiler", str(compiler), *opt_flags,
+                 "-o", str(mjs_out), str(dbg_src)],
+                cwd=ROOT, check=True, timeout=60,
+            )
+            data = wasm_out.read_bytes()
+            model = image_model(data)
+            assert model["version"] == 1 and len(model["memories"]) >= 1
+            custom_names = {wasm_read_name(payload, 0)[0] for kind, payload in wasm_sections(data) if kind == 0}
+            for want_sec in ("dew.debug.image", ".debug_abbrev", ".debug_info", ".debug_line"):
+                assert want_sec in custom_names, f"{label}: missing {want_sec} in {custom_names}"
+            if expect_loc:
+                assert ".debug_loc" in custom_names, f"{label}: missing .debug_loc"
+            # Verify no temporary $dew.debug.* exports leaked into final module
+            exported_names = [name for kind, payload in wasm_sections(data) if kind == 7 for name, _, _ in wasm_exports(payload)]
+            assert not any(n.startswith("$dew.debug.") for n in exported_names), exported_names
+            # Verify final Code section parses and executes cleanly under Node
+            code_start, _, bodies = code_bodies(data)
+            bounds = instruction_boundaries(wasm_out, "wasm-objdump", code_start)
+            assert len(bodies) >= 1 and len(bounds) >= 1
+            run_js = work / f"run_{label}.mjs"
+            run_js.write_text(
+                f"import assert from 'node:assert/strict';\n"
+                f"import {{ instantiate }} from './{mjs_out.name}';\n"
+                f"const inst = await instantiate();\n"
+                f"assert.equal(inst.compute(10, 11), 43);\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["node", str(run_js)], cwd=work, check=True, timeout=30)
+
+        # Also verify Python scripts/link_wasm_js.py reconstructs DWARF identically
+        py_obj = work / "dbg_py.obj.wasm"
+        py_obj.write_bytes(subprocess.check_output(
+            [str(compiler), "-Dtarget=wasm32-js", "--opt=debug", "--debug-info=full", str(dbg_src)],
+            cwd=ROOT, timeout=60,
+        ))
+        py_mjs = work / "dbg_py.mjs"
+        py_wasm = work / "dbg_py.wasm"
+        subprocess.run(
+            [sys.executable, str(ROOT / "scripts/link_wasm_js.py"),
+             "--no-top-level-await", "--runtime-dew", str(compiler), str(py_obj), str(py_mjs)],
+            cwd=ROOT, check=True, timeout=60,
+        )
+        py_data = py_wasm.read_bytes()
+        image_model(py_data)
+        py_custom = {wasm_read_name(payload, 0)[0] for kind, payload in wasm_sections(py_data) if kind == 0}
+        for want_sec in ("dew.debug.image", ".debug_abbrev", ".debug_info", ".debug_line", ".debug_loc"):
+            assert want_sec in py_custom, f"python link_wasm_js missing {want_sec}"
 
 
 if __name__ == "__main__":

@@ -266,6 +266,7 @@ fn lw_filter_export_section(
     sec_start: U32,
     sec_end: U32,
     keep_packed: Ref<Array<U8>>,
+    keep_debug_prefix: Bool,
     out_wasm: Ref<Array<U8>>
 ) -> Bool {
     let next: Array<U32> = [0u32];
@@ -285,7 +286,8 @@ fn lw_filter_export_section(
         let idx = bp_read_uleb32(data, ne + 1u32, &next);
         p = next[0u32];
         if p > sec_end { return false; }
-        if lw_packed_contains_slice(keep_packed, data, ns, ne) {
+        let is_dbg = keep_debug_prefix && ew_slice_starts_with(data, ns, ne, "$dew.debug.");
+        if is_dbg || lw_packed_contains_slice(keep_packed, data, ns, ne) {
             bp_push_uleb32(&items, nlen);
             let _ = cli_buf_append_slice(&items, data, ns, ne);
             items.push(kind);
@@ -304,7 +306,12 @@ fn lw_filter_export_section(
     true
 }
 
-pub fn lw_filter_exports(in_wasm: Ref<Array<U8>>, keep_packed: Ref<Array<U8>>, out_wasm: Ref<Array<U8>>) -> Bool {
+pub fn lw_filter_exports_ex(
+    in_wasm: Ref<Array<U8>>,
+    keep_packed: Ref<Array<U8>>,
+    keep_debug_prefix: Bool,
+    out_wasm: Ref<Array<U8>>
+) -> Bool {
     if !ew_wasm_check_header(in_wasm) { return false; }
     lw_push_wasm_header(out_wasm);
     let next: Array<U32> = [0u32];
@@ -316,7 +323,7 @@ pub fn lw_filter_exports(in_wasm: Ref<Array<U8>>, keep_packed: Ref<Array<U8>>, o
         if sec_start > in_wasm.length || in_wasm.length - sec_start < sec_size { return false; }
         let sec_end = sec_start + sec_size;
         if sec_id == 7u8 {
-            if !lw_filter_export_section(in_wasm, sec_start, sec_end, keep_packed, out_wasm) { return false; }
+            if !lw_filter_export_section(in_wasm, sec_start, sec_end, keep_packed, keep_debug_prefix, out_wasm) { return false; }
         } else {
             out_wasm.push(sec_id);
             bp_push_uleb32(out_wasm, sec_size);
@@ -325,6 +332,10 @@ pub fn lw_filter_exports(in_wasm: Ref<Array<U8>>, keep_packed: Ref<Array<U8>>, o
         pos = sec_end;
     }
     true
+}
+
+pub fn lw_filter_exports(in_wasm: Ref<Array<U8>>, keep_packed: Ref<Array<U8>>, out_wasm: Ref<Array<U8>>) -> Bool {
+    lw_filter_exports_ex(in_wasm, keep_packed, false, out_wasm)
 }
 
 // ============================================================================
@@ -382,6 +393,9 @@ fn lw_collect_runtime_files(root: Ref<Array<U8>>, mode_flags: U32, files_packed:
     }
     if is_compiler {
         crt_append_driver_sources(root, "runtime/driver/wasm.dew", files_packed);
+    }
+    if (mode_flags & 16u32) != 0u32 {
+        crt_append_runtime_file(root, "runtime/checked/debug_wasm.dew", files_packed);
     }
 }
 
@@ -455,6 +469,9 @@ pub fn lw_compile_checked_runtime(
     let _ = bytes_append_string(&tgt_opt, target);
     let _ = argv_push_bytes(&argv, &tgt_opt);
     let _ = argv_push_str(&argv, "-Dvectors_enabled=true");
+    if (mode_flags & 16u32) != 0u32 {
+        let _ = argv_push_str(&argv, "-Ddebug_inspection=true");
+    }
     var j = 0u32;
     while j < count {
         cli_buf_clear(&fpath);
@@ -495,11 +512,12 @@ fn lw_append_data_segment(wat: Ref<Array<U8>>, offset: U32, data: Ref<Array<U8>>
     let _ = bytes_append_string(wat, ")\n");
 }
 
-pub fn lw_write_wasm_storage(
+pub fn lw_write_wasm_storage_ex(
     root: Ref<Array<U8>>,
     out_wat_path: Ref<Array<U8>>,
     compiler_host: Bool,
-    js_host: Bool
+    js_host: Bool,
+    debug_fault: Bool
 ) -> Bool {
     let wat: Array<U8> = [];
     let _ = bytes_append_string(&wat, "(module\n");
@@ -530,8 +548,22 @@ pub fn lw_write_wasm_storage(
         }
         lw_append_data_segment(&wat, CRT_WASM_COMPILER_OFFSET, &records);
     }
+    if debug_fault {
+        let _ = bytes_append_string(&wat, "  (memory $debug_state (export \"debug-state\") 1 1)\n");
+        let _ = bytes_append_string(&wat, "  (global $fault_marker (mut i32) (i32.const 0))\n");
+        let _ = bytes_append_string(&wat, "  (func $debug_checked_fault (export \"debug_checked_fault\") (export \"$dew.debug.checked-fault\") (param i32) i32.const 0 local.get 0 i32.store $debug_state i32.const 1 global.set $fault_marker)\n");
+    }
     let _ = bytes_append_string(&wat, ")\n");
     cli_write_file_all(out_wat_path, &wat)
+}
+
+pub fn lw_write_wasm_storage(
+    root: Ref<Array<U8>>,
+    out_wat_path: Ref<Array<U8>>,
+    compiler_host: Bool,
+    js_host: Bool
+) -> Bool {
+    lw_write_wasm_storage_ex(root, out_wat_path, compiler_host, js_host, false)
 }
 
 // ============================================================================
@@ -1588,82 +1620,106 @@ fn lw_check_command(data: Ref<Array<U8>>, prov_ns: Ref<Array<U8>>, wasi2: Bool) 
 // Assemble & merge helper for cli_link_wasm_cmd
 // ============================================================================
 
-fn lw_add_wat_module(
+struct LwLinkEnv {
+    root: Ref<Array<U8>>
+    work: Ref<Array<U8>>
+    dbg: WdbgState
+    mode_flags: U32
+}
+
+fn lw_add_wat_module_dbg(
+    env: LwLinkEnv,
     wat_path: Ref<Array<U8>>,
-    work: Ref<Array<U8>>,
     label: String,
-    merge_argv: Ref<Array<U8>>,
-    cwd: Ref<Array<U8>>
+    merge_argv: Ref<Array<U8>>
 ) -> Bool {
+    let dbg_on = (env.mode_flags & 16u32) != 0u32;
     let bin_path: Array<U8> = [];
-    let _ = cli_buf_append(&bin_path, work);
+    let _ = cli_buf_append(&bin_path, env.work);
     bin_path.push(u8_from_u32_trunc('/'));
     let _ = bytes_append_string(&bin_path, label);
     let _ = bytes_append_string(&bin_path, ".wasm");
-    if !lw_wat2wasm(wat_path, &bin_path, cwd) { return false; }
+    if !lw_wat2wasm(wat_path, &bin_path, env.root) { return false; }
+    if dbg_on {
+        let raw: Array<U8> = [];
+        let tracked: Array<U8> = [];
+        let ns_buf: Array<U8> = [];
+        let _ = bytes_append_string(&ns_buf, label);
+        let allow_res = args_buf_eq_str(&ns_buf, "checked.host");
+        if !cli_read_file_all(&bin_path, &raw) ||
+            !wdbg_track_memories(env.dbg, &raw, &ns_buf, allow_res, &tracked) ||
+            !cli_write_file_all(&bin_path, &tracked) {
+            return false;
+        }
+    }
     let _ = argv_push_bytes(merge_argv, &bin_path);
     let _ = argv_push_str(merge_argv, label);
     true
 }
 
-fn lw_add_rel_wat(
-    root: Ref<Array<U8>>,
+fn lw_add_rel_wat_dbg(
+    env: LwLinkEnv,
     rel_wat: String,
-    work: Ref<Array<U8>>,
     label: String,
     merge_argv: Ref<Array<U8>>
 ) -> Bool {
     let src: Array<U8> = [];
-    let _ = path_join_str(root, rel_wat, &src);
-    lw_add_wat_module(&src, work, label, merge_argv, root)
+    let _ = path_join_str(env.root, rel_wat, &src);
+    lw_add_wat_module_dbg(env, &src, label, merge_argv)
 }
 
-fn lw_prepare_rt_and_host(
-    root: Ref<Array<U8>>,
+fn lw_prepare_rt_and_host_dbg(
+    env: LwLinkEnv,
     compiler: Ref<Array<U8>>,
     app: Ref<Array<U8>>,
-    work: Ref<Array<U8>>,
-    opts_packed: Ref<Array<U8>>,
-    mode_flags: U32
+    opts_packed: Ref<Array<U8>>
 ) -> Bool {
-    let compiler_host = (mode_flags & 4u32) != 0u32;
+    let compiler_host = (env.mode_flags & 4u32) != 0u32;
+    let dbg_on = (env.mode_flags & 16u32) != 0u32;
     let rt_cached: Array<U8> = [];
-    if !lw_compile_checked_runtime(root, compiler, mode_flags, &rt_cached) { return false; }
+    if !lw_compile_checked_runtime(env.root, compiler, env.mode_flags, &rt_cached) { return false; }
     let rt_raw: Array<U8> = [];
     let rt_rewritten: Array<U8> = [];
     let rt_path: Array<U8> = [];
-    let _ = path_join_str(work, "rt.wasm", &rt_path);
+    let _ = path_join_str(env.work, "rt.wasm", &rt_path);
     if !cli_read_file_all(&rt_cached, &rt_raw) { return false; }
     if !lw_rewrite_runtime_exports(&rt_raw, false, &rt_rewritten) { return false; }
-    if !cli_write_file_all(&rt_path, &rt_rewritten) { return false; }
+    if dbg_on {
+        let rt_tracked: Array<U8> = [];
+        let rt_ns: Array<U8> = [];
+        let _ = bytes_append_string(&rt_ns, "rt");
+        if !wdbg_track_memories(env.dbg, &rt_rewritten, &rt_ns, false, &rt_tracked) { return false; }
+        if !cli_write_file_all(&rt_path, &rt_tracked) { return false; }
+    } else {
+        if !cli_write_file_all(&rt_path, &rt_rewritten) { return false; }
+    }
 
     let host_wat: Array<U8> = [];
-    let _ = path_join_str(work, "host.wat", &host_wat);
+    let _ = path_join_str(env.work, "host.wat", &host_wat);
     if !lw_write_host_wat(app, &host_wat, opts_packed, compiler_host) { return false; }
 
     let storage_wat: Array<U8> = [];
-    let _ = path_join_str(work, "checked-host.wat", &storage_wat);
-    lw_write_wasm_storage(root, &storage_wat, compiler_host, false)
+    let _ = path_join_str(env.work, "checked-host.wat", &storage_wat);
+    lw_write_wasm_storage_ex(env.root, &storage_wat, compiler_host, false, dbg_on)
 }
 
-fn lw_merge_and_optimize(
-    root: Ref<Array<U8>>,
+fn lw_merge_and_optimize_dbg(
+    env: LwLinkEnv,
     raw_wasm: Ref<Array<U8>>,
-    work: Ref<Array<U8>>,
     prov_ns: Ref<Array<U8>>,
-    prov_paths: Ref<Array<U8>>,
-    mode_flags: U32
+    prov_paths: Ref<Array<U8>>
 ) -> Bool {
-    let is_wasi = (mode_flags & 1u32) != 0u32;
-    let wasi2 = (mode_flags & 2u32) != 0u32;
-    let compiler_host = (mode_flags & 4u32) != 0u32;
+    let is_wasi = (env.mode_flags & 1u32) != 0u32;
+    let wasi2 = (env.mode_flags & 2u32) != 0u32;
+    let compiler_host = (env.mode_flags & 4u32) != 0u32;
+    let dbg_on = (env.mode_flags & 16u32) != 0u32;
 
     let rt_path: Array<U8> = [];
-    let _ = path_join_str(work, "rt.wasm", &rt_path);
+    let _ = path_join_str(env.work, "rt.wasm", &rt_path);
     let host_wat: Array<U8> = [];
-    let _ = path_join_str(work, "host.wat", &host_wat);
+    let _ = path_join_str(env.work, "host.wat", &host_wat);
     let storage_wat: Array<U8> = [];
-    let _ = path_join_str(work, "checked-host.wat", &storage_wat);
+    let _ = path_join_str(env.work, "checked-host.wat", &storage_wat);
 
     let merge_argv: Array<U8> = [];
     let _ = argv_push_str(&merge_argv, "wasm-merge");
@@ -1672,21 +1728,21 @@ fn lw_merge_and_optimize(
     let _ = argv_push_bytes(&merge_argv, raw_wasm);
     let _ = argv_push_str(&merge_argv, "app");
 
-    if !lw_add_wat_module(&host_wat, work, "host", &merge_argv, root) { return false; }
+    if !lw_add_wat_module_dbg(env, &host_wat, "host", &merge_argv) { return false; }
     if wasi2 {
-        if !lw_add_rel_wat(root, "runtime/wasm/wasi2_os.wat", work, "os", &merge_argv) { return false; }
-        if !lw_add_wat_module(&storage_wat, work, "checked.host", &merge_argv, root) { return false; }
+        if !lw_add_rel_wat_dbg(env, "runtime/wasm/wasi2_os.wat", "os", &merge_argv) { return false; }
+        if !lw_add_wat_module_dbg(env, &storage_wat, "checked.host", &merge_argv) { return false; }
     } else {
         let os_wat = if is_wasi { "runtime/wasm/wasi.wat" } else { "runtime/wasm/facet.wat" };
-        if !lw_add_rel_wat(root, os_wat, work, "os", &merge_argv) { return false; }
-        if !lw_add_rel_wat(root, "runtime/wasm/command.wat", work, "command", &merge_argv) { return false; }
-        if !lw_add_wat_module(&storage_wat, work, "checked.host", &merge_argv, root) { return false; }
-        if !lw_add_rel_wat(root, "runtime/foundation/socket_abi.wat", work, "socket_abi", &merge_argv) { return false; }
+        if !lw_add_rel_wat_dbg(env, os_wat, "os", &merge_argv) { return false; }
+        if !lw_add_rel_wat_dbg(env, "runtime/wasm/command.wat", "command", &merge_argv) { return false; }
+        if !lw_add_wat_module_dbg(env, &storage_wat, "checked.host", &merge_argv) { return false; }
+        if !lw_add_rel_wat_dbg(env, "runtime/foundation/socket_abi.wat", "socket_abi", &merge_argv) { return false; }
         if is_wasi {
-            if !lw_add_rel_wat(root, "runtime/checked/stdlib_io_wasi.wat", work, "stdlib.io", &merge_argv) { return false; }
+            if !lw_add_rel_wat_dbg(env, "runtime/checked/stdlib_io_wasi.wat", "stdlib.io", &merge_argv) { return false; }
         }
         if compiler_host {
-            if !lw_add_rel_wat(root, "runtime/foundation/wasi_input.wat", work, "driver.io", &merge_argv) { return false; }
+            if !lw_add_rel_wat_dbg(env, "runtime/foundation/wasi_input.wat", "driver.io", &merge_argv) { return false; }
         }
     }
 
@@ -1699,18 +1755,35 @@ fn lw_merge_and_optimize(
         cli_buf_clear(&pp);
         let _ = cli_pack_get(prov_ns, pi, &pns);
         let _ = cli_pack_get(prov_paths, pi, &pp);
-        let _ = argv_push_bytes(&merge_argv, &pp);
-        let _ = argv_push_bytes(&merge_argv, &pns);
+        if dbg_on {
+            let p_raw: Array<U8> = [];
+            let p_inst: Array<U8> = [];
+            let p_out: Array<U8> = [];
+            let _ = cli_buf_append(&p_out, env.work);
+            let _ = bytes_append_string(&p_out, "/debug-provider-");
+            let _ = append_u32_decimal(&p_out, pi);
+            let _ = bytes_append_string(&p_out, ".wasm");
+            if !cli_read_file_all(&pp, &p_raw) ||
+                !wdbg_add_sources(env.dbg, &p_raw, &pns, false, &p_inst) ||
+                !cli_write_file_all(&p_out, &p_inst) {
+                return false;
+            }
+            let _ = argv_push_bytes(&merge_argv, &p_out);
+            let _ = argv_push_bytes(&merge_argv, &pns);
+        } else {
+            let _ = argv_push_bytes(&merge_argv, &pp);
+            let _ = argv_push_bytes(&merge_argv, &pns);
+        }
         pi = pi + 1u32;
     }
 
     let combined: Array<U8> = [];
-    let _ = path_join_str(work, "combined.wasm", &combined);
+    let _ = path_join_str(env.work, "combined.wasm", &combined);
     lw_push_features(&merge_argv);
     let _ = argv_push_str(&merge_argv, "--rename-export-conflicts");
     let _ = argv_push_str(&merge_argv, "-o");
     let _ = argv_push_bytes(&merge_argv, &combined);
-    if !lw_run_tool("wasm-merge", &merge_argv, root) { return false; }
+    if !lw_run_tool("wasm-merge", &merge_argv, env.root) { return false; }
 
     let comb_raw: Array<U8> = [];
     let comb_filt: Array<U8> = [];
@@ -1723,11 +1796,11 @@ fn lw_merge_and_optimize(
         let _ = cli_pack_push_str(&keep, "_start");
     }
     if !cli_read_file_all(&combined, &comb_raw) { return false; }
-    if !lw_filter_exports(&comb_raw, &keep, &comb_filt) { return false; }
+    if !lw_filter_exports_ex(&comb_raw, &keep, dbg_on, &comb_filt) { return false; }
     if !cli_write_file_all(&combined, &comb_filt) { return false; }
 
     let final_path: Array<U8> = [];
-    let _ = path_join_str(work, "linked.wasm", &final_path);
+    let _ = path_join_str(env.work, "linked.wasm", &final_path);
     let opt_argv: Array<U8> = [];
     let _ = argv_push_str(&opt_argv, "wasm-opt");
     lw_push_features(&opt_argv);
@@ -1735,28 +1808,37 @@ fn lw_merge_and_optimize(
     let _ = argv_push_bytes(&opt_argv, &combined);
     let _ = argv_push_str(&opt_argv, "-o");
     let _ = argv_push_bytes(&opt_argv, &final_path);
-    lw_run_tool("wasm-opt", &opt_argv, root)
+    lw_run_tool("wasm-opt", &opt_argv, env.root)
 }
 
-fn lw_finalize_output(
-    root: Ref<Array<U8>>,
-    work: Ref<Array<U8>>,
+fn lw_finalize_output_dbg(
+    env: LwLinkEnv,
     out_wasm: Ref<Array<U8>>,
-    prov_ns: Ref<Array<U8>>,
-    wasi2: Bool
+    prov_ns: Ref<Array<U8>>
 ) -> Bool {
+    let wasi2 = (env.mode_flags & 2u32) != 0u32;
+    let dbg_on = (env.mode_flags & 16u32) != 0u32;
     let final_path: Array<U8> = [];
-    let _ = path_join_str(work, "linked.wasm", &final_path);
+    let _ = path_join_str(env.work, "linked.wasm", &final_path);
+    let raw_final: Array<U8> = [];
+    if !cli_read_file_all(&final_path, &raw_final) { return false; }
     let final_bytes: Array<U8> = [];
-    if !cli_read_file_all(&final_path, &final_bytes) { return false; }
+    if dbg_on {
+        if !wdbg_finalize(env.dbg, &raw_final, &final_bytes) {
+            cli_write_stderr_str("dew link-wasm: failed to reconstruct Wasm DWARF debug sections\n");
+            return false;
+        }
+    } else {
+        let _ = cli_buf_append(&final_bytes, &raw_final);
+    }
     if !lw_check_command(&final_bytes, prov_ns, wasi2) { return false; }
     if !wasi2 {
         return cli_write_file_all(out_wasm, &final_bytes);
     }
     let embedded: Array<U8> = [];
-    let _ = path_join_str(work, "embedded.wasm", &embedded);
+    let _ = path_join_str(env.work, "embedded.wasm", &embedded);
     let wit_dir: Array<U8> = [];
-    let _ = path_join_str(root, "runtime/wasm/wasi2-wit", &wit_dir);
+    let _ = path_join_str(env.root, "runtime/wasm/wasi2-wit", &wit_dir);
     let emb_argv: Array<U8> = [];
     let _ = argv_push_str(&emb_argv, "wasm-tools");
     let _ = argv_push_str(&emb_argv, "component");
@@ -1765,7 +1847,7 @@ fn lw_finalize_output(
     let _ = argv_push_bytes(&emb_argv, &final_path);
     let _ = argv_push_str(&emb_argv, "-o");
     let _ = argv_push_bytes(&emb_argv, &embedded);
-    if !lw_run_tool("wasm-tools", &emb_argv, root) { return false; }
+    if !lw_run_tool("wasm-tools", &emb_argv, env.root) { return false; }
 
     let out_dir: Array<U8> = [];
     let _ = path_dirname(out_wasm, &out_dir);
@@ -1779,7 +1861,23 @@ fn lw_finalize_output(
     let _ = argv_push_bytes(&new_argv, &embedded);
     let _ = argv_push_str(&new_argv, "-o");
     let _ = argv_push_bytes(&new_argv, out_wasm);
-    lw_run_tool("wasm-tools", &new_argv, root)
+    lw_run_tool("wasm-tools", &new_argv, env.root)
+}
+
+fn lw_providers_have_debug(prov_paths: Ref<Array<U8>>) -> Bool {
+    let cnt = cli_pack_count(prov_paths);
+    let pp: Array<U8> = [];
+    let raw: Array<U8> = [];
+    var i = 0u32;
+    while i < cnt {
+        cli_buf_clear(&pp);
+        cli_buf_clear(&raw);
+        if cli_pack_get(prov_paths, i, &pp) && cli_read_file_all(&pp, &raw) && wdbg_has_debug_sources(&raw) {
+            return true;
+        }
+        i = i + 1u32;
+    }
+    false
 }
 
 fn lw_link_in_work(
@@ -1849,14 +1947,74 @@ fn lw_link_in_work(
         return 1;
     }
 
+    let explicit_debug = (flags & 8u32) != 0u32;
+    if explicit_debug && (is_facet || wasi2 || compiler_host) {
+        cli_write_stderr_str("dew link-wasm: Wasm debugging requires a core WASI application command\n");
+        cli_remove_tree(&work);
+        return 1;
+    }
+    let dbg_on = !wasi2 && !compiler_host && (explicit_debug || wdbg_has_debug_sources(&app) || lw_providers_have_debug(&prov_paths));
+
     let mode_flags = (if !is_facet { 1u32 } else { 0u32 }) |
     (if wasi2 { 2u32 } else { 0u32 }) |
-    (if compiler_host { 4u32 } else { 0u32 });
+    (if compiler_host { 4u32 } else { 0u32 }) |
+    (if dbg_on { 16u32 } else { 0u32 });
 
+    let dbg_hdr: Array<U32> = [];
+    let dbg_pool: Array<U8> = [];
+    let dbg_sources: Array<U32> = [];
+    let dbg_mems: Array<U32> = [];
+    let dbg_roots: Array<U32> = [];
+    let dbg_units: Array<U32> = [];
+    let dbg_routines: Array<U32> = [];
+    let dbg_bindings: Array<U32> = [];
+    let dbg_rows: Array<U32> = [];
+    let dbg_act: Array<U32> = [];
+    let dbg_tasks: Array<U32> = [];
+    let dbg_types: Array<U8> = [];
+    let dbg = WdbgState::{
+        hdr: &dbg_hdr
+        pool: &dbg_pool
+        sources: &dbg_sources
+        mems: &dbg_mems
+        roots: &dbg_roots
+        units: &dbg_units
+        routines: &dbg_routines
+        bindings: &dbg_bindings
+        rows: &dbg_rows
+        act: &dbg_act
+        tasks: &dbg_tasks
+        types_out: &dbg_types
+    };
+
+    let app_path_use: Array<U8> = [];
+    var prep_ok = true;
+    if dbg_on {
+        let app_ns: Array<U8> = [];
+        let _ = bytes_append_string(&app_ns, "app");
+        let app_inst: Array<U8> = [];
+        let _ = path_join_str(&work, "debug-app.wasm", &app_path_use);
+        if !wdbg_init(dbg, &app, !is_facet) ||
+            !wdbg_add_sources(dbg, &app, &app_ns, explicit_debug, &app_inst) ||
+            !cli_write_file_all(&app_path_use, &app_inst) {
+            cli_write_stderr_str("dew link-wasm: malformed Wasm debug source metadata\n");
+            prep_ok = false;
+        }
+    } else {
+        let _ = cli_buf_append(&app_path_use, raw_wasm);
+    }
+
+    let env = LwLinkEnv::{
+        root: root
+        work: &work
+        dbg: dbg
+        mode_flags: mode_flags
+    };
     var rc = 1;
-    if lw_prepare_rt_and_host(root, compiler, &app, &work, opts_packed, mode_flags) &&
-    lw_merge_and_optimize(root, raw_wasm, &work, &prov_ns, &prov_paths, mode_flags) &&
-    lw_finalize_output(root, &work, out_wasm, &prov_ns, wasi2)
+    if prep_ok &&
+    lw_prepare_rt_and_host_dbg(env, compiler, &app, opts_packed) &&
+    lw_merge_and_optimize_dbg(env, &app_path_use, &prov_ns, &prov_paths) &&
+    lw_finalize_output_dbg(env, out_wasm, &prov_ns)
     {
         rc = 0;
     }

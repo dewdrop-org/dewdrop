@@ -1373,13 +1373,22 @@ def run_wasm_fixture_checks(compiler: Path, wasmtime: str, work: Path):
     wasm_dir = ROOT / "fixtures/debug/wasm"
     fixtures_manifest = []
 
-    def build_wasm_fixture(name: str, sources: list[Path], expected_src: Path, expected_exit: int | None, extra_link: list[str] | None = None):
+    def build_wasm_fixture(name: str, sources: list[Path], expected_src: Path, expected_exit: int | None,
+                           extra_link: list[str] | None = None, compile_flags: list[str] | None = None,
+                           use_dewlink: bool = False):
         obj = work / f"wasm_{name}.obj.wasm"
         out = work / f"wasm_{name}.wasm"
-        compile_dew(compiler, "wasm32-wasi", ["--opt=debug", "--debug-info=full"], sources, obj)
-        cmd = [sys.executable, str(ROOT / "scripts/link_wasm.py"), str(obj), str(out), "--debug-dwarf"]
-        if extra_link:
-            cmd.extend(extra_link)
+        cflags = compile_flags if compile_flags is not None else ["--opt=debug", "--debug-info=full"]
+        compile_dew(compiler, "wasm32-wasi", cflags, sources, obj)
+        if use_dewlink:
+            dewlink = ROOT / "build/dewlink"
+            cmd = [str(dewlink), "--target", "wasm32-wasi", "--compiler", str(compiler), str(obj), "-o", str(out)]
+            if extra_link:
+                cmd.extend(extra_link)
+        else:
+            cmd = [sys.executable, str(ROOT / "scripts/link_wasm.py"), str(obj), str(out), "--debug-dwarf"]
+            if extra_link:
+                cmd.extend(extra_link)
         subprocess.run(cmd, cwd=ROOT, check=True, timeout=60)
         if expected_exit is not None:
             res = subprocess.run((wasmtime, "run", "-W", "multi-memory=y", str(out)), capture_output=True, timeout=30)
@@ -1387,23 +1396,39 @@ def run_wasm_fixture_checks(compiler: Path, wasmtime: str, work: Path):
                 assert res.returncode != 0, f"Wasm trap fixture {name} unexpectedly exited 0"
             else:
                 assert res.returncode == expected_exit, f"Wasm fixture {name} exited {res.returncode} (expected {expected_exit}): {res.stderr!r}"
+        from wasm_debug import code_bodies, image_model, image_types, instruction_boundaries
+        linked_bytes = out.read_bytes()
+        image_model(linked_bytes)
+        image_types(linked_bytes)
+        code_start, _, bodies = code_bodies(linked_bytes)
+        insn_offs = sorted(instruction_boundaries(out, shutil.which("wasm-objdump") or "wasm-objdump", code_start).keys())
         fixtures_manifest.append({
             "name": name,
             "obj": str(obj),
             "wasm": str(out),
             "source": str(expected_src),
             "sourceName": expected_src.name,
+            "bodyRanges": [[b.start, b.end] for b in bodies],
+            "insnOffsets": insn_offs,
         })
 
     build_wasm_fixture("scalar", [ROOT / "fixtures/debug/p0/scalar.dew"], ROOT / "fixtures/debug/p0/scalar.dew", 22)
+    build_wasm_fixture("scalar_release_line", [ROOT / "fixtures/debug/p0/scalar.dew"], ROOT / "fixtures/debug/p0/scalar.dew", 22,
+                       compile_flags=["--opt=release", "--debug-info=line"])
     build_wasm_fixture("failure", [ROOT / "fixtures/debug/native/failure.dew"], ROOT / "fixtures/debug/native/failure.dew", 70)
     build_wasm_fixture("tasks", [ROOT / "fixtures/debug/native/tasks.dew"], ROOT / "fixtures/debug/native/tasks.dew", 42)
+    if (ROOT / "build/dewlink").is_file():
+        build_wasm_fixture("tasks_dewlink", [ROOT / "fixtures/debug/native/tasks.dew"], ROOT / "fixtures/debug/native/tasks.dew", 42,
+                           use_dewlink=True)
 
-    # Cross-module linked provider (linked.dew + provider.dew)
+    # Cross-module linked provider (linked.dew + provider.dew) via BOTH scripts/link_wasm.py and pure-Dew build/dewlink
     prov_obj = work / "wasm_provider.obj.wasm"
     compile_dew(compiler, "wasm32-wasi", ["--opt=debug", "--debug-info=full"], [wasm_dir / "provider.dew"], prov_obj)
     build_wasm_fixture("linked", [wasm_dir / "linked.dew"], wasm_dir / "linked.dew", 42,
                        extra_link=["--link-module", "probe", str(prov_obj)])
+    if (ROOT / "build/dewlink").is_file():
+        build_wasm_fixture("linked_dewlink", [wasm_dir / "linked.dew"], wasm_dir / "linked.dew", 42,
+                           extra_link=["--link-module", "probe", str(prov_obj)], use_dewlink=True)
 
     # Independent Wasm memories (memory.dew + grow.wat + read.wat) & Wasm trap (trap.dew + read.wat)
     wat2wasm = shutil.which("wat2wasm")
@@ -1482,8 +1507,8 @@ def run_wasm_fixture_checks(compiler: Path, wasmtime: str, work: Path):
         "    assert.ok(img.memories.some((m) => m[0] === 'first' && m[1] === 'data'), `memory: missing first.data`);\n"
         "    assert.ok(img.memories.some((m) => m[0] === 'second' && m[1] === 'data'), `memory: missing second.data`);\n"
         "  }\n"
-        "  if (f.name === 'tasks') {\n"
-        "    assert.ok(Array.isArray(img.tasks) && img.tasks.length >= 1, `tasks: missing Wasm serial task metadata`);\n"
+        "  if (f.name === 'tasks' || f.name === 'tasks_dewlink') {\n"
+        "    assert.ok(Array.isArray(img.tasks) && img.tasks.length >= 1, `${f.name}: missing Wasm serial task metadata`);\n"
         "  }\n"
         "  for (const secName of ['.debug_line', '.debug_info', '.debug_abbrev']) {\n"
         "    const sec = api.dewbug_wasm_custom_section(wasm, secName);\n"
@@ -1501,9 +1526,89 @@ def run_wasm_fixture_checks(compiler: Path, wasmtime: str, work: Path):
         "    files.push(dec.decode(wasm.slice(decoded[3 + i * 2], decoded[4 + i * 2])));\n"
         "  }\n"
         "  assert.ok(files.some((p) => p.endsWith(f.sourceName)), `${f.name}: ${f.sourceName} missing from .debug_line files ${files}`);\n"
-        "  if (f.name === 'linked') {\n"
-        "    assert.ok(files.some((p) => p.endsWith('provider.dew')), `linked: provider.dew missing from .debug_line files ${files}`);\n"
+        "  if (f.name === 'linked' || f.name === 'linked_dewlink') {\n"
+        "    assert.ok(files.some((p) => p.endsWith('provider.dew')), `${f.name}: provider.dew missing from .debug_line files ${files}`);\n"
         "  }\n"
+        "  // 2b. Verify exact final Code-section-relative offsets in .debug_line and DWARF 4 .debug_info via dewbug\n"
+        "  const insnSet = new Set(f.insnOffsets);\n"
+        "  const bodySet = new Set(f.bodyRanges.map(([s, e]) => `${s}:${e}`));\n"
+        "  const rowBase = 3 + fileCount * 2;\n"
+        "  let stmtCount = 0;\n"
+        "  let resolvedMain = false;\n"
+        "  let resolvedTriple = false;\n"
+        "  for (let r = 0; r < rowCount; r++) {\n"
+        "    const off = rowBase + r * 8;\n"
+        "    const pcLo = decoded[off];\n"
+        "    const pcHi = decoded[off + 1];\n"
+        "    const flags = decoded[off + 5];\n"
+        "    assert.equal(pcHi, 0, `${f.name}: unexpected >32-bit Wasm PC`);\n"
+        "    if ((flags & 1) !== 0) {\n"
+        "      assert.ok(insnSet.has(pcLo), `${f.name}: .debug_line stmt PC 0x${pcLo.toString(16)} is not a final Code-section instruction boundary`);\n"
+        "      stmtCount++;\n"
+        "      if (f.name === 'linked' || f.name === 'linked_dewlink') {\n"
+        "        const loc = api.dewbug_wasm_pc_to_loc(wasm, pcLo);\n"
+        "        assert.equal(loc[0], 1, `${f.name}: dewbug_wasm_pc_to_loc missed stmt PC 0x${pcLo.toString(16)}`);\n"
+        "        const fnName = dec.decode(wasm.slice(loc[5], loc[6]));\n"
+        "        const fPath = dec.decode(wasm.slice(loc[1], loc[2]));\n"
+        "        if (fnName === 'main' && fPath.endsWith('linked.dew')) resolvedMain = true;\n"
+        "        if (fnName === 'triple' && fPath.endsWith('provider.dew')) resolvedTriple = true;\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "  assert.ok(stmtCount >= 1, `${f.name}: expected at least 1 statement row`);\n"
+        "  if (f.name === 'linked' || f.name === 'linked_dewlink') {\n"
+        "    assert.ok(resolvedMain && resolvedTriple, `${f.name}: failed to resolve linked main/triple via dewbug_wasm_pc_to_loc`);\n"
+        "  }\n"
+        "  const infoRes = api.dewbug_wasm_decode_info(wasm);\n"
+        "  assert.equal(infoRes[0], 0, `${f.name}: DWARF 4 .debug_info decode failed (err=${infoRes[0]})`);\n"
+        "  const fnCount = infoRes[1];\n"
+        "  assert.ok(fnCount >= 1, `${f.name}: no subprograms decoded from Wasm .debug_info`);\n"
+        "  for (let i = 0; i < fnCount; i++) {\n"
+        "    const fb = 3 + i * 12;\n"
+        "    const lo = infoRes[fb + 4];\n"
+        "    const hi = infoRes[fb + 6];\n"
+        "    assert.ok(bodySet.has(`${lo}:${hi}`), `${f.name}: subprogram [${lo}, ${hi}) does not match any final Wasm Code body`);\n"
+        "  }\n"
+        "}\n"
+        "// 2c. Corrupt / truncated Wasm DWARF custom section handling (must fail cleanly without trapping)\n"
+        "{\n"
+        "  const mkCustom = (name, payload) => {\n"
+        "    const nb = new TextEncoder().encode(name);\n"
+        "    const bodyLen = 1 + nb.length + payload.length;\n"
+        "    return new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 0, bodyLen, nb.length, ...nb, ...payload]);\n"
+        "  };\n"
+        "  // Bad magic / bad version / truncated section size / truncated name\n"
+        "  assert.equal(api.dewbug_wasm_custom_section(new Uint8Array([0, 97, 115]), '.debug_line')[0], 0);\n"
+        "  assert.equal(api.dewbug_wasm_custom_section(new Uint8Array([0, 97, 115, 109, 2, 0, 0, 0]), '.debug_line')[0], 0);\n"
+        "  assert.equal(api.dewbug_wasm_custom_section(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 0, 50, 3, 97, 98]), '.debug_line')[0], 0);\n"
+        "  assert.equal(api.dewbug_wasm_custom_section(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 0, 2, 10, 97]), '.debug_line')[0], 0);\n"
+        "  // Corrupt/truncated .debug_line payloads (truncated unit, version 0, version 99)\n"
+        "  for (const badLine of [\n"
+        "    new Uint8Array([1, 0, 0]),\n"
+        "    new Uint8Array([8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),\n"
+        "    new Uint8Array([8, 0, 0, 0, 99, 0, 0, 0, 0, 0, 0, 0]),\n"
+        "  ]) {\n"
+        "    const badWasm = mkCustom('.debug_line', badLine);\n"
+        "    const sec = api.dewbug_wasm_custom_section(badWasm, '.debug_line');\n"
+        "    assert.equal(sec[0], 1);\n"
+        "    assert.notEqual(api.dewbug_dwarf_decode_lines_slice(badWasm, sec[1], sec[2] - sec[1])[0], 0);\n"
+        "    assert.equal(api.dewbug_wasm_pc_to_loc(badWasm, 10)[0], 0);\n"
+        "  }\n"
+        "  // Corrupt/truncated .debug_info (bad version 99, out-of-range abbrev offset)\n"
+        "  const badInfo = new Uint8Array([\n"
+        "    0, 97, 115, 109, 1, 0, 0, 0,\n"
+        "    0, 1 + 13 + 1, 13, ...new TextEncoder().encode('.debug_abbrev'), 0,\n"
+        "    0, 1 + 11 + 12, 11, ...new TextEncoder().encode('.debug_info'),\n"
+        "    8, 0, 0, 0, 99, 0, 0, 0, 0, 0, 4, 0,\n"
+        "  ]);\n"
+        "  assert.notEqual(api.dewbug_wasm_decode_info(badInfo)[0], 0);\n"
+        "  const badAbbrevOff = new Uint8Array([\n"
+        "    0, 97, 115, 109, 1, 0, 0, 0,\n"
+        "    0, 1 + 13 + 1, 13, ...new TextEncoder().encode('.debug_abbrev'), 0,\n"
+        "    0, 1 + 11 + 12, 11, ...new TextEncoder().encode('.debug_info'),\n"
+        "    8, 0, 0, 0, 4, 0, 99, 0, 0, 0, 4, 0,\n"
+        "  ]);\n"
+        "  assert.notEqual(api.dewbug_wasm_decode_info(badAbbrevOff)[0], 0);\n"
         "}\n"
         "// 3. Bug #61 & float evaluation exclusively via dewbug.wasm in_tape_reter\n"
         "const emptyU8 = new Uint8Array(0);\n"
