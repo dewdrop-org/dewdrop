@@ -19,14 +19,7 @@ __wrap_\name:
 .macro context slow
     mov %fs:8, %r10
     test %r10, %r10
-    jnz .Lctx_ok_\@
-    lea dd_checked_state(%rip), %r10
-    mov %fs:0, %rax
-    test %rax, %rax
-    je \slow
-    cmp %rax, 48(%r10)
-    jne \slow
-.Lctx_ok_\@:
+    jz \slow
 .endm
 
 /* r10 receives a live whole-array slot, after validating its generation. */
