@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from build_self_host import source_files
+from self_host_matrix import source_files
 from native_link import FORMATS, dewlink_command
 
 

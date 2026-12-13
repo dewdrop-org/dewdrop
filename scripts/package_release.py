@@ -21,7 +21,7 @@ DEBUG_TOOL_PATHS = (
     "fixtures/checked/task-records.dew", "runtime", "scripts", "docs/debugging-guide.md", "docs/debugging-architecture.md",
 )
 CLI_MODULES = (
-    "bench_dew", "build_self_host", "checked_runtime", "cli_common", "codeview", "debug_runtime_layout", "dew_debug_types",
+    "bench_dew", "checked_runtime", "cli_common", "codeview", "debug_runtime_layout", "dew_debug_types",
     "dwarf_elf", "dwarf_macho", "link_wasm", "link_wasm_js",
     "native_link", "package_link", "self_host_matrix", "stdlib_resolve", "test_dew", "wasm_debug", "windows_unwind",
 )

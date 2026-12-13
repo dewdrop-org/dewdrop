@@ -10,8 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from build_self_host import source_files
-from self_host_matrix import SELF_HOST_NATIVE_TARGETS, native_host_arch, native_host_os
+from self_host_matrix import SELF_HOST_NATIVE_TARGETS, native_host_arch, native_host_os, source_files
 
 
 ROOT = Path(__file__).resolve().parents[1]

@@ -7,9 +7,8 @@ from pathlib import Path
 import re
 import tempfile
 
-from build_self_host import source_files
 from check_name_resolution import ROOT, compilation_command, link, replace_once, run
-from self_host_matrix import SELF_HOST_NATIVE_TARGETS, native_host_arch, native_host_os
+from self_host_matrix import SELF_HOST_NATIVE_TARGETS, native_host_arch, native_host_os, source_files
 
 
 FIXTURE = ROOT / "fixtures" / "proofs" / "fnptr-signature.dew"

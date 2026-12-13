@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 
-from build_self_host import source_files
+from self_host_matrix import source_files
 
 
 ROOT = Path(__file__).resolve().parents[1]
