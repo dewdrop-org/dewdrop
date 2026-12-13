@@ -142,7 +142,33 @@ def check_debug_text_identity(compiler: Path, td: Path):
         assert r2.returncode == 0, (target, r2.stderr.decode())
         t1, t2 = elf_text_bytes(o_rel), elf_text_bytes(o_dbg)
         assert t1 == t2, f".text mismatch on {target}: {len(t1)} vs {len(t2)} bytes"
-    print("PASS: --opt=release vs --opt=release --debug-info=full .text byte-identical (x86_64, aarch64, riscv64)")
+        # Verify linked DWARF CFI / .debug_frame FDE for shrink-wrapped `fib` records
+        # non-zero prologue CFA advance past the shrink-wrap fast path on all 3 native targets.
+        exe_dbg = td / f"rec_{target}_dbg_exe"
+        rl = run([
+            str(dew_bin()), "build", "--compiler", str(compiler),
+            "--target", target, "--opt=release", "--debug-info=full",
+            "-o", str(exe_dbg), str(FIXTURE),
+        ])
+        assert rl.returncode == 0, (target, rl.stderr.decode())
+        info = run(["readelf", "--debug-dump=info", str(exe_dbg)])
+        assert info.returncode == 0, (target, info.stderr.decode())
+        info_txt = info.stdout.decode("utf-8", errors="replace")
+        import re
+        m = re.search(r"DW_AT_name\s*:.*?\bfib\b.*?DW_AT_low_pc\s*:\s*0x([0-9a-f]+)", info_txt, re.S)
+        assert m is not None, f"missing DWARF DIE for fib on {target}"
+        fib_addr = int(m.group(1), 16)
+        rf = run(["readelf", "--debug-dump=frames", str(exe_dbg)])
+        assert rf.returncode == 0, (target, rf.stderr.decode())
+        frames_txt = rf.stdout.decode("utf-8", errors="replace")
+        fde_key = f"pc={fib_addr:016x}.."
+        fde_pos = frames_txt.find(fde_key)
+        assert fde_pos != -1, f"missing FDE for shrink-wrapped fib ({fde_key}) on {target}"
+        fde_slice = frames_txt[fde_pos:fde_pos + 450]
+        assert "DW_CFA_advance_loc" in fde_slice and "DW_CFA_def_cfa" in fde_slice and "DW_CFA_offset" in fde_slice, (
+            f"incomplete shrink-wrap CFI for fib on {target}:\n{fde_slice}"
+        )
+    print("PASS: --opt=release vs --opt=release --debug-info=full .text byte-identical + DWARF CFI verified (x86_64, aarch64, riscv64)")
 
 
 def make_depth_probe_source(kind: str, depth: int) -> str:
