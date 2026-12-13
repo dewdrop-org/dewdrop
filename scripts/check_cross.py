@@ -30,6 +30,9 @@ FIXTURES = (
     "checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew",
 )
 
+RV64_ZBA_RE = re.compile(rb"\b(sh[123]add(\.uw)?|add\.uw|slli\.uw|zext\.w)\b")
+RV64_ZBB_RE = re.compile(rb"\b(andn|orn|xnor|clzw?|ctzw?|cpopw?|rev8|minu?|maxu?|roriw?|rorw?|rolw?|sext\.[bh]|zext\.h|orc\.b)\b")
+
 
 def run(*args, status=0):
     result = subprocess.run(args, cwd=ROOT, capture_output=True, timeout=120)
@@ -47,17 +50,21 @@ def compile_dew(compiler, profile, source, output, extra_flags=()):
 
 
 def body(args, obj, function, extra_objdump=()):
-    name = f"dw_{function}"
+    candidates = (f"dw_{function}", function)
     symbols, _ = run(args.readelf, "-Ws", obj)
+    name = None
     for line in symbols.splitlines():
         fields = line.split()
-        if len(fields) >= 8 and fields[3] == b"FUNC" and fields[-1] == name.encode():
-            start = int(fields[1], 16)
-            size = int(fields[2])
-            if size:
-                break
-    else:
-        raise AssertionError(f"{obj}: missing function extent for {name}")
+        if len(fields) >= 8 and fields[3] == b"FUNC":
+            sym = fields[-1].decode()
+            if sym in candidates:
+                start = int(fields[1], 16)
+                size = int(fields[2])
+                if size:
+                    name = sym
+                    break
+    if name is None:
+        raise AssertionError(f"{obj}: missing function extent for {candidates[0]}")
     # Older LLVM decodes trailing constant data even with --disassemble-symbols.
     out, _ = run(args.objdump, "-d", *extra_objdump, f"--disassemble-symbols={name}",
                  f"--stop-address={start + size:#x}", obj)
@@ -77,7 +84,7 @@ def check_target(args, work, target, qemu):
     relocation = b"R_AARCH64_CALL26" if arm else b"R_RISCV_CALL_PLT"
     shared = linux_objects(args, work, target)
 
-    extra_objdump = () if arm else ("--mattr=+v,+zvfh,+zba,+zbb",)
+    extra_objdump = () if arm else ("--mattr=+m,+a,+f,+d,+v,+zvfh,+zba,+zbb",)
     for fixture in FIXTURES:
         tag = fixture.replace("/", "-")
         obj = work / f"{target}-{tag}.o"
@@ -202,6 +209,128 @@ def check_target(args, work, target, qemu):
                 gt_out, gt_err = run(qemu, "-cpu", f"{RVV_CPU},vlen={vlen}", gt_exe, status=70)
                 if gt_out or b"assertion failed" not in gt_err:
                     raise AssertionError(f"rv64 -Drvv=true VLEN={vlen} auto-vec-guard-trap.dew expected assertion trap, got {gt_out!r} {gt_err!r}")
+    if not arm:
+        bm_fixture = ROOT / "fixtures/rv64-zba-zbb.dew"
+        bm_obj = work / "riscv64-rv64-zba-zbb.o"
+        bm_dbg_obj = work / "riscv64-rv64-zba-zbb-dbg.o"
+        bm_exe = work / "riscv64-rv64-zba-zbb"
+        compile_dew(args.compiler, target, bm_fixture, bm_obj)
+        compile_dew(args.compiler, target, bm_fixture, bm_dbg_obj, ("--opt=release", "--debug-info=full"))
+        for sym, pat in (
+            ("zba_sh1add", b"sh1add"),
+            ("zba_sh2add", b"sh2add"),
+            ("zba_sh3add", b"sh3add"),
+            ("zba_add_uw", b"add.uw"),
+            ("zba_sh1add_uw", b"sh1add.uw"),
+            ("zba_sh2add_uw", b"sh2add.uw"),
+            ("zba_sh3add_uw", b"sh3add.uw"),
+            ("zba_slli_uw", b"slli.uw"),
+            ("zbb_andn64", b"andn"),
+            ("zbb_orn64", b"orn"),
+            ("zbb_xnor64", b"xnor"),
+            ("zbb_rori64", b"rori\t"),
+            ("zbb_roriw32", b"roriw\t"),
+            ("zbb_rol64", b"rol\t"),
+            ("zbb_ror64", b"ror\t"),
+            ("zbb_rol32", b"rolw\t"),
+            ("zbb_ror32", b"rorw\t"),
+            ("zbb_rol64_u32shift", b"rol\t"),
+            ("zbb_cpop32", b"cpopw\t"),
+            ("zbb_cpop64", b"cpop\t"),
+            ("zbb_ctz32", b"ctzw\t"),
+            ("zbb_ctz64", b"ctz\t"),
+            ("zbb_clz32", b"clzw\t"),
+            ("zbb_clz64", b"clz\t"),
+            ("zbb_bswap32", b"rev8\t"),
+            ("zbb_bswap64", b"rev8\t"),
+            ("zbb_min_s64", b"min\t"),
+            ("zbb_max_s64", b"max\t"),
+            ("zbb_min_u64", b"minu\t"),
+            ("zbb_max_u64", b"maxu\t"),
+            ("zbb_sext_b", b"sext.b\t"),
+            ("zbb_sext_h", b"sext.h\t"),
+            ("zbb_zext_h_cast", b"zext.h\t"),
+            ("zbb_zext_h_mask32", b"zext.h\t"),
+            ("zbb_zext_h_mask64", b"zext.h\t"),
+        ):
+            fn_asm = body(args, bm_obj, sym, extra_objdump)
+            if pat not in fn_asm:
+                raise AssertionError(f"missing RV64 Zba/Zbb {pat.decode()} in {sym}:\n{fn_asm.decode()}")
+        rel_bin = work / "riscv64-bm-rel.bin"
+        dbg_bin = work / "riscv64-bm-dbg.bin"
+        run(args.objcopy, "--only-section=.text", "-O", "binary", bm_obj, rel_bin)
+        run(args.objcopy, "--only-section=.text", "-O", "binary", bm_dbg_obj, dbg_bin)
+        if rel_bin.read_bytes() != dbg_bin.read_bytes():
+            raise AssertionError("RV64 Zba/Zbb .text mismatch under --opt=release --debug-info=full")
+        link_program(args, work, target, shared, bm_obj, bm_exe)
+        bm_out, bm_err = run(qemu, "-cpu", "rv64,v=false", bm_exe, status=42)
+        if bm_out or bm_err:
+            raise AssertionError(f"rv64 rv64-zba-zbb.dew produced {bm_out!r} {bm_err!r}")
+        # Pure RV64GC (-Dzba=false -Dzbb=false): zero Zba/Zbb insns, debug-info .text identity, and runtime parity
+        gc_obj = work / "riscv64-rv64gc-zba-zbb.o"
+        gc_dbg_obj = work / "riscv64-rv64gc-zba-zbb-dbg.o"
+        gc_exe = work / "riscv64-rv64gc-zba-zbb"
+        compile_dew(args.compiler, target, bm_fixture, gc_obj, ("-Dzba=false", "-Dzbb=false"))
+        compile_dew(args.compiler, target, bm_fixture, gc_dbg_obj, ("-Dzba=false", "-Dzbb=false", "--opt=release", "--debug-info=full"))
+        gc_asm, _ = run(args.objdump, "-d", *extra_objdump, gc_obj)
+        if RV64_ZBA_RE.search(gc_asm) or RV64_ZBB_RE.search(gc_asm):
+            raise AssertionError("pure RV64GC (-Dzba=false -Dzbb=false) leaked Zba/Zbb instructions")
+        gc_rel_bin = work / "riscv64-gc-rel.bin"
+        gc_dbg_bin = work / "riscv64-gc-dbg.bin"
+        run(args.objcopy, "--only-section=.text", "-O", "binary", gc_obj, gc_rel_bin)
+        run(args.objcopy, "--only-section=.text", "-O", "binary", gc_dbg_obj, gc_dbg_bin)
+        if gc_rel_bin.read_bytes() != gc_dbg_bin.read_bytes():
+            raise AssertionError("pure RV64GC .text mismatch under --opt=release --debug-info=full")
+        link_program(args, work, target, shared, gc_obj, gc_exe)
+        gc_out, gc_err = run(qemu, "-cpu", "rv64,v=false", gc_exe, status=42)
+        if gc_out or gc_err:
+            raise AssertionError(f"pure RV64GC rv64-zba-zbb.dew produced {gc_out!r} {gc_err!r}")
+        # Independent -Dzba=false and -Dzbb=false toggles
+        nozba_obj = work / "riscv64-nozba-zba-zbb.o"
+        nozba_exe = work / "riscv64-nozba-zba-zbb"
+        compile_dew(args.compiler, target, bm_fixture, nozba_obj, ("-Dzba=false",))
+        nozba_asm, _ = run(args.objdump, "-d", *extra_objdump, nozba_obj)
+        if RV64_ZBA_RE.search(nozba_asm):
+            raise AssertionError("RV64 -Dzba=false leaked Zba instructions")
+        link_program(args, work, target, shared, nozba_obj, nozba_exe)
+        run(qemu, "-cpu", "rv64,v=false", nozba_exe, status=42)
+        nozbb_obj = work / "riscv64-nozbb-zba-zbb.o"
+        nozbb_exe = work / "riscv64-nozbb-zba-zbb"
+        compile_dew(args.compiler, target, bm_fixture, nozbb_obj, ("-Dzbb=false",))
+        nozbb_asm, _ = run(args.objdump, "-d", *extra_objdump, nozbb_obj)
+        if RV64_ZBB_RE.search(nozbb_asm):
+            raise AssertionError("RV64 -Dzbb=false leaked Zbb instructions")
+        link_program(args, work, target, shared, nozbb_obj, nozbb_exe)
+        run(qemu, "-cpu", "rv64,v=false", nozbb_exe, status=42)
+        # Verify -Dzbb=false does not corrupt RV64 SIMD functions (no x86_v3 bit-31 collision)
+        simd_nozbb_obj = work / "riscv64-nozbb-simd-lanes.o"
+        simd_nozbb_exe = work / "riscv64-nozbb-simd-lanes"
+        compile_dew(args.compiler, target, ROOT / "fixtures/simd-lanes.dew", simd_nozbb_obj, ("-Dzbb=false",))
+        simd_nozbb_asm, _ = run(args.objdump, "-d", *extra_objdump, simd_nozbb_obj)
+        if b"<unknown>" in simd_nozbb_asm or RV64_ZBB_RE.search(simd_nozbb_asm):
+            raise AssertionError("RV64 -Dzbb=false corrupted or leaked Zbb in simd-lanes.dew")
+        link_program(args, work, target, shared, simd_nozbb_obj, simd_nozbb_exe)
+        run(qemu, "-cpu", f"{RVV_CPU},vlen=128", simd_nozbb_exe, status=42)
+        # Verify -Dzba=false preserves RVV byte reductions in simd-loops.dew (no RV_FLAG_NO_SIMD collision)
+        sl_nozba_obj = work / "riscv64-nozba-simd-loops.o"
+        sl_nozba_exe = work / "riscv64-nozba-simd-loops"
+        compile_dew(args.compiler, target, ROOT / "fixtures/simd-loops.dew", sl_nozba_obj, ("-Dzba=false",))
+        sl_nozba_asm, _ = run(args.objdump, "-d", *extra_objdump, sl_nozba_obj)
+        if RV64_ZBA_RE.search(sl_nozba_asm):
+            raise AssertionError("RV64 -Dzba=false leaked Zba in simd-loops.dew")
+        if b"vwredsumu.vs" not in body(args, sl_nozba_obj, "sum_bytes", extra_objdump):
+            raise AssertionError("RV64 -Dzba=false accidentally disabled RVV byte reduction in simd-loops.dew")
+        link_program(args, work, target, shared, sl_nozba_obj, sl_nozba_exe)
+        run(qemu, "-cpu", f"{RVV_CPU},vlen=128", sl_nozba_exe, status=42)
+        # Verify -Drvv=true -Dzba=false emits zero Zba instructions in auto-vec-loops.dew
+        rvv_nozba_obj = work / "riscv64-rvv-nozba-auto-vec.o"
+        rvv_nozba_exe = work / "riscv64-rvv-nozba-auto-vec"
+        compile_dew(args.compiler, target, ROOT / "fixtures/auto-vec-loops.dew", rvv_nozba_obj, ("-Drvv=true", "-Dzba=false"))
+        rvv_nozba_asm, _ = run(args.objdump, "-d", *extra_objdump, rvv_nozba_obj)
+        if RV64_ZBA_RE.search(rvv_nozba_asm):
+            raise AssertionError("RV64 -Drvv=true -Dzba=false leaked Zba in auto-vec-loops.dew")
+        link_program(args, work, target, shared, rvv_nozba_obj, rvv_nozba_exe)
+        run(qemu, "-cpu", f"{RVV_CPU},vlen=128", rvv_nozba_exe, status=42)
     print(f"{target}: {len(FIXTURES)} fixtures passed")
 
 
@@ -212,6 +341,7 @@ def main():
     parser.add_argument("--clang", default=os.environ.get("CLANG", "clang"))
     parser.add_argument("--lld", default=os.environ.get("LLD", "lld"))
     parser.add_argument("--objdump", default="llvm-objdump")
+    parser.add_argument("--objcopy", default="llvm-objcopy")
     parser.add_argument("--readelf", default="readelf")
     parser.add_argument("--qemu-x86-64", default=shutil.which("qemu-x86_64") or
                         shutil.which("qemu-x86_64-static") or "qemu-x86_64-static")

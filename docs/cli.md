@@ -69,7 +69,7 @@ arguments (`--` ends option parsing).
 | `--target <T>` | `x86_64`, `aarch64`, `riscv64`, `wasm32-wasi`, `wasm32-wasip2`, `wasm32-unknown`, `wasm32-js` (plus `-fp16` suffixes). Aliases: `wasm-js` → `wasm32-js`, `wasm-wasi` → `wasm32-wasi`, `wasi2` / `wasm-wasip2` → `wasm32-wasip2`. | `build`, `run`, `compile`, `check`, `test`, `bench`, `dump`, `link` |
 | `--os <OS>` | `linux`, `macos`, `windows`, `wasi`, `facet`, `js`, `none`, `unknown`. | `build`, `run`, `compile`, `check`, `test`, `bench`, `dump`, `link` |
 | `--runner <R>` | `native`, `wasmtime`, `slipstream`. | `run`, `test`, `bench` |
-| `-D NAME=VALUE` / `-DNAME=VALUE` | Define a compile-time `#feature` flag. `-Dtarget=...`, `-Dos=...`, and `-Druntime=...` remain accepted as backwards-compatible aliases for `--target`, `--os`, and `--runner`. Pass `-Drvv=true` on `riscv64` to enable VLEN-agnostic RVV 1.0 auto-vectorization (default `riscv64` emits scalar RV64GC with zero RVV instructions). | All compiler subcommands + `dewdrop-dew` |
+| `-D NAME=VALUE` / `-DNAME=VALUE` | Define a compile-time `#feature` flag. `-Dtarget=...`, `-Dos=...`, and `-Druntime=...` remain accepted as backwards-compatible aliases for `--target`, `--os`, and `--runner`. On `riscv64`, Zba + Zbb bitmanip extensions are enabled by default (StarFive JH7110 / RVA22); pass `-Dzba=false` and/or `-Dzbb=false` to target pure RV64GC without Zba/Zbb instructions, or pass `-Drvv=true` to enable VLEN-agnostic RVV 1.0 auto-vectorization (default `riscv64` emits zero RVV instructions). | All compiler subcommands + `dewdrop-dew` |
 
 ### 3.2 Output
 
