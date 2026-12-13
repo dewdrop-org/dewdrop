@@ -520,18 +520,9 @@ def main() -> int:
             return 1
         test_obj.write_bytes(test_res.stdout)
 
+        from native_link import dewlink_command
         subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "scripts" / "link_native.py"),
-                "--runtime-dew",
-                str(compiler),
-                "--link-object",
-                str(probe_obj),
-                "linux-x86_64",
-                str(test_obj),
-                str(exe),
-            ],
+            dewlink_command("linux-x86_64", test_obj, exe, "--compiler", compiler, "--link-object", probe_obj),
             check=True,
         )
 

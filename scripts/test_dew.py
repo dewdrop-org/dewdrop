@@ -24,7 +24,7 @@ from cli_common import (
     parse_module_specs,
     resolve_stdlib_sources,
 )
-from link_native import FORMATS, global_functions, object_sections
+from native_link import FORMATS, dewlink_command, global_functions, object_sections
 from link_wasm import exports, sections
 from package_link import compiler_source_args
 from self_host_matrix import native_host_arch, native_host_os
@@ -124,9 +124,8 @@ def run_tests(args):
                     print(description)
             return 0
 
-        linker = [sys.executable]
         if platform is None:
-            linker.append(ROOT / "scripts" / "link_wasm.py")
+            linker = [sys.executable, ROOT / "scripts" / "link_wasm.py"]
             if wasi2:
                 linker.append("--wasi2")
             executable = work / "test.wasm"
@@ -137,16 +136,14 @@ def run_tests(args):
                            "-S", "inherit-network=y", "-S", "allow-ip-name-lookup=y", executable)
             else:
                 command = ("wasmtime", "run", "-W", "multi-memory=y", "--dir=.", executable)
-        else:
-            linker.extend((ROOT / "scripts" / "link_native.py", platform))
-            executable = work / ("test.exe" if platform.startswith("windows-") else "test")
-            command = (executable,)
-        linker.extend((artifact, executable, "--runtime-dew", compiler))
-        if platform is None:
+            linker.extend((artifact, executable, "--runtime-dew", compiler))
             if getattr(args, "lockfile", None):
                 linker.extend(("--lockfile", str(args.lockfile.resolve())))
         else:
-            linker.extend(native_link_cli_args(args, resolve_paths=True))
+            executable = work / ("test.exe" if platform.startswith("windows-") else "test")
+            command = (executable,)
+            linker = dewlink_command(platform, artifact, executable, "--runtime-dew", compiler,
+                                     *native_link_cli_args(args, resolve_paths=True), root=ROOT)
 
         failed = 0
         json_results = []

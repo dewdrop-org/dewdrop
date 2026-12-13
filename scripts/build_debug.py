@@ -14,8 +14,9 @@ from uuid import UUID
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 from debug_runtime_layout import MAGIC as RUNTIME_DEBUG_MAGIC
-from link_checked_desktop import desktop_symbols
-from link_native import FORMATS, ROOT, named_providers, object_sections, protect_output
+from cli_common import protect_output
+from native_link import FORMATS, ROOT, desktop_symbols, dewlink_command, object_sections
+from package_link import package_artifact, package_lock
 from native_image import debug_image
 
 
@@ -164,8 +165,16 @@ def build(args):
         parts = object_sections(artifact.read_bytes(), machine)
         if ".dew.debug" not in parts:
             raise ValueError("compiler emitted an object without a native debug model")
-        providers = named_providers(parts, SimpleNamespace(lockfile=lockfile, platform=args.platform, compiler_host=False))
-        protect_output(output, providers)
+        if ".dew.extern" in parts:
+            fields = parts[".dew.extern"][1].decode().split("\0")
+            namespaces = {
+                ns for ns, sym in zip(fields[0:-1:2], fields[1:-1:2])
+                if not (ns == "rt" and sym.startswith("ds_"))
+            }
+            if namespaces:
+                packages = package_lock(lockfile)
+                providers = [package_artifact(packages, ns, args.platform) for ns in namespaces if ns in packages]
+                protect_output(output, providers)
         payload = work / output.name if args.directory else work
         if args.directory:
             payload.mkdir()
@@ -173,7 +182,7 @@ def build(args):
         if host == "windows" and not name.lower().endswith(".exe"):
             name += ".exe"
         program = payload / name
-        command = [sys.executable, ROOT / "scripts" / "link_native.py", args.platform, artifact, program, "--runtime-dew", compiler]
+        command = dewlink_command(args.platform, artifact, program, "--compiler", compiler)
         for item in extras:
             command.extend(("--link-object", item))
         if lockfile:

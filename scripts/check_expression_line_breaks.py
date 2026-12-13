@@ -209,8 +209,8 @@ def compile_and_run(compiler, source, work, arch):
     name = f"{source.stem}-{compiler.name}"
     artifact, executable = work / f"{name}.o", work / name
     compiler.compile(source, artifact, arch)
-    linked = invoke((sys.executable, ROOT / "scripts/link_native.py", f"linux-{arch}",
-                     artifact, executable, "--runtime-dew", compiler.path), timeout=60)
+    from native_link import dewlink_command
+    linked = invoke(dewlink_command(f"linux-{arch}", artifact, executable, "--compiler", compiler.path), timeout=60)
     if linked.returncode != 0:
         raise AssertionError(f"{name}: native link failed: {linked.stderr!r}")
     run = invoke((executable,), timeout=8)

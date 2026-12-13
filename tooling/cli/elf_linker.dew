@@ -668,6 +668,8 @@ pub fn el_inspect_object_streaming(obj_path: Ref<Array<U8>>, machine_and_flags: 
             return 16u32;
         }
         let nsyms = sym_sz / 24u32;
+        var saw_spawn = false;
+        var saw_join = false;
         var si = 1u32;
         while si < nsyms {
             let so = si * 24u32;
@@ -675,16 +677,28 @@ pub fn el_inspect_object_streaming(obj_path: Ref<Array<U8>>, machine_and_flags: 
             if st_shndx == 0u32 {
                 let st_name = binbuf_read_u32_le(&symtab, so);
                 let slen = el_cstr_len(&strtab, st_name);
-                if el_slice_eq_str(&strtab, st_name, slen, "dd_task_spawn") ||
-                    el_slice_eq_str(&strtab, st_name, slen, "dd_task_join") {
-                    out = out | 1u32;
+                if el_slice_eq_str(&strtab, st_name, slen, "dd_task_spawn") {
+                    saw_spawn = true;
+                }
+                if el_slice_eq_str(&strtab, st_name, slen, "dd_task_join") {
+                    saw_join = true;
                 }
                 if el_slice_starts_with(&strtab, st_name, slen, "ds_tls_") {
                     out = out | 2u32;
                 }
+                if el_slice_starts_with(&strtab, st_name, slen, "ds_tcp_") ||
+                    el_slice_starts_with(&strtab, st_name, slen, "ds_net_") ||
+                    el_slice_starts_with(&strtab, st_name, slen, "ds_http_") {
+                    out = out | 256u32;
+                }
                 out = out | el_classify_ds_symbol(&strtab, st_name, slen);
             }
             si = si + 1u32;
+        }
+        if saw_spawn && saw_join {
+            out = out | 1u32;
+        } else if saw_spawn || saw_join {
+            out = out | 128u32;
         }
     }
 
@@ -761,6 +775,121 @@ pub fn el_read_section_streaming(
     }
     let _ = rt_fs_close(fd);
     false
+}
+
+// Streams defined global STT_FUNC symbols in .text / .text.locality.* from an ELF64 .o into NUL-separated `out_packed`.
+pub fn el_read_global_text_funcs_streaming(
+    obj_path: Ref<Array<U8>>,
+    machine: U32,
+    out_packed: Ref<Array<U8>>
+) -> Bool {
+    let fd_res = el_open_read(obj_path);
+    if fd_res < 0i64 { return false; }
+    let fd = u32_low(reinterpret::<U64>(fd_res));
+
+    let hdr: Array<U8> = [];
+    if !el_pread_exact(fd, 0u64, 64u32, &hdr) ||
+        hdr[0u32] != 127u8 || hdr[1u32] != 69u8 || hdr[2u32] != 76u8 || hdr[3u32] != 70u8 ||
+        hdr[4u32] != 2u8 || hdr[5u32] != 1u8 ||
+        u32_from_u16(binbuf_read_u16_le(&hdr, 16u32)) != 1u32 ||
+        u32_from_u16(binbuf_read_u16_le(&hdr, 18u32)) != machine {
+        let _ = rt_fs_close(fd);
+        return false;
+    }
+
+    let shoff = binbuf_read_u64_le(&hdr, 40u32);
+    let shentsize = u32_from_u16(binbuf_read_u16_le(&hdr, 58u32));
+    let shnum = u32_from_u16(binbuf_read_u16_le(&hdr, 60u32));
+    let shstrndx = u32_from_u16(binbuf_read_u16_le(&hdr, 62u32));
+    if shentsize < 64u32 || shnum == 0u32 || shstrndx >= shnum {
+        let _ = rt_fs_close(fd);
+        return false;
+    }
+    let sh_bytes: Array<U8> = [];
+    if !el_pread_exact(fd, shoff, shnum * shentsize, &sh_bytes) {
+        let _ = rt_fs_close(fd);
+        return false;
+    }
+    let shstr_e = shstrndx * shentsize;
+    let shstr_off = binbuf_read_u64_le(&sh_bytes, shstr_e + 24u32);
+    let shstr_sz64 = binbuf_read_u64_le(&sh_bytes, shstr_e + 32u32);
+    if !el_u64_fits_cap(shstr_sz64, EL_MAX_BUF_BYTES) {
+        let _ = rt_fs_close(fd);
+        return false;
+    }
+    let shstr: Array<U8> = [];
+    if !el_pread_exact(fd, shstr_off, u32_low(shstr_sz64), &shstr) {
+        let _ = rt_fs_close(fd);
+        return false;
+    }
+
+    let is_code_sec: Array<U8> = [];
+    var sym_off = 0u64;
+    var sym_sz = 0u32;
+    var sym_link = 0u32;
+    var i = 0u32;
+    while i < shnum {
+        let e = i * shentsize;
+        let name_off = binbuf_read_u32_le(&sh_bytes, e);
+        let sh_type = binbuf_read_u32_le(&sh_bytes, e + 4u32);
+        let nlen = el_cstr_len(&shstr, name_off);
+        if el_slice_eq_str(&shstr, name_off, nlen, ".text") ||
+            el_slice_starts_with(&shstr, name_off, nlen, ".text.locality.") {
+            is_code_sec.push(1u8);
+        } else {
+            is_code_sec.push(0u8);
+        }
+        if sh_type == 2u32 {
+            sym_off = binbuf_read_u64_le(&sh_bytes, e + 24u32);
+            let sym_sz64 = binbuf_read_u64_le(&sh_bytes, e + 32u32);
+            if !el_u64_fits_cap(sym_sz64, EL_MAX_BUF_BYTES) {
+                let _ = rt_fs_close(fd);
+                return false;
+            }
+            sym_sz = u32_low(sym_sz64);
+            sym_link = binbuf_read_u32_le(&sh_bytes, e + 40u32);
+        }
+        i = i + 1u32;
+    }
+    if sym_sz < 24u32 || sym_link >= shnum {
+        let _ = rt_fs_close(fd);
+        return true;
+    }
+    let str_e = sym_link * shentsize;
+    let str_off = binbuf_read_u64_le(&sh_bytes, str_e + 24u32);
+    let str_sz64 = binbuf_read_u64_le(&sh_bytes, str_e + 32u32);
+    if !el_u64_fits_cap(str_sz64, EL_MAX_BUF_BYTES) {
+        let _ = rt_fs_close(fd);
+        return false;
+    }
+    let symtab: Array<U8> = [];
+    let strtab: Array<U8> = [];
+    if !el_pread_exact(fd, sym_off, sym_sz, &symtab) ||
+        !el_pread_exact(fd, str_off, u32_low(str_sz64), &strtab) {
+        let _ = rt_fs_close(fd);
+        return false;
+    }
+    let _ = rt_fs_close(fd);
+
+    let nsyms = sym_sz / 24u32;
+    let name_buf: Array<U8> = [];
+    var si = 1u32;
+    while si < nsyms {
+        let off = si * 24u32;
+        let st_info = symtab[off + 4u32];
+        let st_shndx = u32_from_u16(binbuf_read_u16_le(&symtab, off + 6u32));
+        if st_info == 18u8 && st_shndx < is_code_sec.length && is_code_sec[st_shndx] != 0u8 {
+            let st_name = binbuf_read_u32_le(&symtab, off);
+            let slen = el_cstr_len(&strtab, st_name);
+            if slen > 0u32 {
+                cli_buf_clear(&name_buf);
+                let _ = cli_buf_append_slice(&name_buf, &strtab, st_name, st_name + slen);
+                cli_pack_push_bytes(out_packed, &name_buf);
+            }
+        }
+        si = si + 1u32;
+    }
+    true
 }
 
 // Streams defined global/weak symbol names from an ELF64 .o into NUL-separated `out_packed`.

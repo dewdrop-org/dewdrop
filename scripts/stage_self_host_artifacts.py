@@ -9,6 +9,7 @@ import sys
 
 from check_desktop_runtime import STDLIB_SMOKE_NAME, STDLIB_SMOKE_SOURCES
 from check_self_host_native import PACKAGE_CASE, fixture_profile, package_sources
+from native_link import dewlink_command
 from self_host_matrix import EXECUTION_PROBES, HOST_PLATFORMS, SELF_HOST_NATIVE_TARGETS, native_host_os
 
 
@@ -35,11 +36,8 @@ def stage_platform(compiler, platform, probe_dir, fixtures_dir, artifacts_dir):
         probe_obj = probe_dir / f"probe.{platform}.o"
         with (ROOT / "fixtures" / "self-host-native.dew").open("rb") as source_file, probe_obj.open("wb") as stream:
             run((compiler, f"-Dtarget={arch}", f"-Dos={os_name}"), stdin=source_file, stdout=stream)
-    run((
-        sys.executable, ROOT / "scripts" / "link_native.py",
-        platform, probe_obj, platform_dir / f"probe{suffix}",
-        *link_options,
-    ))
+    run(dewlink_command(platform, probe_obj, platform_dir / f"probe{suffix}",
+                        "--compiler", compiler, *link_options))
     for name in EXECUTION_PROBES:
         obj = fixtures_dir / f"{name}.{arch}.o"
         if os_name != native_host_os():
@@ -51,29 +49,26 @@ def stage_platform(compiler, platform, probe_dir, fixtures_dir, artifacts_dir):
             else:
                 with (fixtures_dir / f"{name}.dew").open("rb") as source_file, obj.open("wb") as stream:
                     run((compiler, fixture_profile(name, arch), f"-Dos={os_name}"), stdin=source_file, stdout=stream)
-        run((
-            sys.executable, ROOT / "scripts" / "link_native.py",
-            platform, obj, platform_dir / f"{name}{suffix}",
-            *link_options,
-        ))
+        run(dewlink_command(platform, obj, platform_dir / f"{name}{suffix}",
+                            "--compiler", compiler, *link_options))
     smoke_obj = probe_dir / f"{STDLIB_SMOKE_NAME}.{platform}.o"
     with smoke_obj.open("wb") as stream:
         run((compiler, f"-Dtarget={arch}", f"-Dos={os_name}", *(ROOT / s for s in STDLIB_SMOKE_SOURCES)), stdout=stream)
-    run((
-        sys.executable, ROOT / "scripts" / "link_native.py",
-        platform, smoke_obj, platform_dir / f"{STDLIB_SMOKE_NAME}{suffix}",
-        *link_options,
-    ))
+    run(dewlink_command(platform, smoke_obj, platform_dir / f"{STDLIB_SMOKE_NAME}{suffix}",
+                        "--compiler", compiler, *link_options))
     if os_name in ("macos", "windows"):
-        dis_sources = [ROOT / line.strip() for line in (ROOT / "tooling/dis/sources.txt").read_text(encoding="utf-8").splitlines() if line.strip()]
+        dis_sources = [ROOT / line.strip() for line in (ROOT / "tooling/dis/sources.txt").read_text(encoding="utf-8").splitlines() if line.strip() and not line.strip().startswith("#")]
         dis_obj = probe_dir / f"dewdis.{platform}.o"
         with dis_obj.open("wb") as stream:
             run((compiler, f"-Dtarget={arch}", f"-Dos={os_name}", *dis_sources), stdout=stream)
-        run((
-            sys.executable, ROOT / "scripts" / "link_native.py",
-            platform, dis_obj, platform_dir / f"dewdis{suffix}",
-            *link_options,
-        ))
+        run(dewlink_command(platform, dis_obj, platform_dir / f"dewdis{suffix}",
+                            "--compiler", compiler, *link_options))
+    link_sources = [ROOT / line.strip() for line in (ROOT / "tooling/cli/sources_link.txt").read_text(encoding="utf-8").splitlines() if line.strip() and not line.strip().startswith("#")]
+    link_obj = probe_dir / f"dewlink.{platform}.o"
+    with link_obj.open("wb") as stream:
+        run((compiler, f"-Dtarget={arch}", f"-Dos={os_name}", *link_sources), stdout=stream)
+    run(dewlink_command(platform, link_obj, platform_dir / f"dewlink{suffix}",
+                        "--compiler", compiler, *link_options))
 
 
 def main():

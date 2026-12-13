@@ -77,8 +77,9 @@ def check_native_target(args, work, runtime, target):
             if fixture == REFERENCE_PROBE:
                 (host,) = assemble_linux(args.clang, target, subdir, (FIXTURES / "checked/reference-lifetime.c",))
                 options += ("--link-object", host)
-            execute(sys.executable, ROOT / "scripts/link_native.py", f"linux-{target}", obj,
-                    executable, "--clang", args.clang, "--lld", args.lld, *runtime, *options, *variant)
+            from native_link import dewlink_command
+            execute(*dewlink_command(f"linux-{target}", obj, executable,
+                                     "--clang", args.clang, "--lld", args.lld, *runtime, *options, *variant))
             check_freestanding(execute(args.readelf, "-lWd", executable, capture=True),
                                execute(args.readelf, "-Ws", executable, capture=True))
             if emulator is None:

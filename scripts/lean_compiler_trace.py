@@ -5,7 +5,7 @@ import subprocess
 import sys
 
 from build_self_host import source_files
-from link_native import FORMATS
+from native_link import FORMATS, dewlink_command
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,8 +42,8 @@ def build_word_trace_compiler(work, compiler, arch, clang, replacement, symbol):
         )
     executable = work / "traced-compiler"
     subprocess.run(
-        [sys.executable, ROOT / "scripts" / "link_native.py", platform, artifact, executable,
-         "--compiler-host", "--runtime-dew", compiler, "--link-object", helper_object, "--clang", clang],
+        dewlink_command(platform, artifact, executable,
+                        "--compiler-host", "--compiler", compiler, "--link-object", helper_object, "--clang", clang),
         cwd=ROOT, check=True, timeout=120,
     )
     return executable

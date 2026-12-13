@@ -228,17 +228,17 @@ References: [Wasm multi-memory encoding](https://webassembly.github.io/multi-mem
 mise install
 just self-host
 build/dewdrop-dew -Dtarget=x86_64 fixtures/scalars.dew > build/scalars.o
-python3 scripts/link_native.py linux-x86_64 build/scalars.o build/scalars
+build/dewlink build/scalars.o -o build/scalars --os linux --target x86_64
 build/dewdrop-dew -Dtarget=wasm32-wasi fixtures/scalars.dew > build/scalars.wasm
 python3 scripts/link_wasm.py build/scalars.wasm build/scalars-wasi.wasm
 wasmtime build/scalars-wasi.wasm
 ```
 
-- **Native targets (`scripts/link_native.py`):** Supports `linux-x86_64`, `linux-aarch64`, `linux-riscv64`, `macos-x86_64`, `macos-aarch64`, `windows-x86_64`, and `windows-aarch64`.
+- **Native targets (`dewlink`):** Supports `linux-x86_64`, `linux-aarch64`, `linux-riscv64`, `macos-x86_64`, `macos-aarch64`, `windows-x86_64`, and `windows-aarch64`.
   - *Linux static & host TLS:* Executables link statically with zero libc and no dynamic interpreter unless `stdlib/tls.dew` (`ds_tls_*`) is referenced or `--host-tls` is passed, which links the host OpenSSL provider automatically.
   - *RISC-V RV64:* Default builds target scalar **RV64GC** with zero RVV 1.0 instructions so scalar hardware (e.g., StarFive VisionFive 2) executes cleanly; pass `-Drvv=true` for VLEN-agnostic RVV 1.0 auto-vectorization of counted scalar loops.
   - *Desktop stdlib parity & on-demand Winsock2:* Native macOS and Windows checked runtimes provide full stdlib parity for console streams, files/FS (`stdlib/files.dew`, `stdlib/fs.dew`), clocks (`stdlib/time.dew`), CLI args/env/cwd (`stdlib/args.dew`, `stdlib/env.dew`), child processes (`stdlib/process.dew`), and IPv4/IPv6 TCP/UDP/DNS networking (`stdlib/net.dew`, `stdlib/sockets.dew`, `stdlib/http.dew`). On Windows, `ws2_32.dll` (`runtime/checked/net_windows.dew`, `windows_net_abi.S`) is linked **on demand** only when `ds_tcp_*`, `ds_net_*`, or `ds_http_*` symbols are referenced, keeping non-network binaries strictly `kernel32.dll`-only. Host TLS (`stdlib/tls.dew`) is Linux-only; macOS and Windows link `tls_unsupported.dew` (`tls_supported() == false`).
-  - *Desktop release archives:* macOS and Windows release archives ship native `dewdrop`, `dewbug`, and `dewdis` binaries alongside the portable Python `dew` CLI wrapper and Wasm formatter/LSP bundle (native `dew`/`dewlink`/`dewtest`/`dewbench`/`dewfmt` and `dewpkg` currently ship on Linux).
+  - *Desktop release archives:* macOS and Windows release archives ship native `dewdrop`, `dewlink`, `dewbug`, and `dewdis` binaries alongside the portable Python `dew` CLI wrapper and Wasm formatter/LSP bundle (native `dew`/`dewtest`/`dewbench`/`dewfmt` and `dewpkg` currently ship on Linux).
 - **WebAssembly targets (`scripts/link_wasm.py`, `scripts/link_wasm_js.py`):**
   - `link_wasm.py` composes application and runtime via WABT and Binaryen: defaults to WASI Preview 1, auto-selects Facet 0.1 for Facet-only imports (`--facet` explicit), or emits a pure adapter-free WASI 0.2 command component with `--wasi2`.
   - `dew build -Dtarget=wasm-js` (`scripts/link_wasm_js.py`) emits JavaScript/TypeScript ESM bundles (`.wasm` + `.mjs` + `.d.ts`).

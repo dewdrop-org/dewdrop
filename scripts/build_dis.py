@@ -64,7 +64,9 @@ def build_native(output: Path, compiler: Path, target: str, force: bool = False)
         raise SystemExit(f"Missing {compiler}; run `just self-host` first.")
     manifest = ROOT / "tooling" / "dis" / "sources.txt"
     sources = read_manifest(manifest)
-    inputs = [compiler, manifest, *sources, Path(__file__).resolve(), ROOT / "scripts" / "link_native.py"]
+    from native_link import dewlink_command, find_dewlink
+    dewlink = find_dewlink()
+    inputs = [compiler, manifest, *sources, Path(__file__).resolve(), dewlink]
     if not force and _is_fresh([output], inputs, extra_dirs=(ROOT / "runtime",)):
         return
     os_name, arch = target.split("-", 1) if "-" in target else ("linux", target)
@@ -86,15 +88,7 @@ def build_native(output: Path, compiler: Path, target: str, force: bool = False)
 
         tmp_bin = work / ("dewdis.exe" if os_name == "windows" else "dewdis")
         link = subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "scripts" / "link_native.py"),
-                target,
-                str(obj),
-                str(tmp_bin),
-                "--runtime-dew",
-                str(compiler),
-            ],
+            dewlink_command(f"{os_name}-{arch}", obj, tmp_bin, "--compiler", compiler),
             cwd=ROOT,
             capture_output=True,
             text=True,

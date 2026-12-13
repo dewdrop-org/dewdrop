@@ -1,0 +1,2331 @@
+// Pure-Dew desktop ELF64-to-Mach-O/COFF translator, desktop checked runtime
+// compiler/cache, and macOS/Windows linker (replaces link_checked_desktop.py
+// and desktop paths of link_native.py).
+
+// ============================================================================
+// Section 1: ELF64 -> Mach-O / COFF assembly translator
+// ============================================================================
+
+fn ld_quote_asm_sym(name: Ref<Array<U8>>, off: U32, len: U32, is_macos: Bool, out: Ref<Array<U8>>) -> Bool {
+    // Reject control chars (< 32 or == 127)
+    var i = 0u32;
+    while i < len {
+        let c = name[off + i];
+        if c < 32u8 || c == 127u8 { return false; }
+        i = i + 1u32;
+    }
+    let full: Array<U8> = [];
+    if is_macos { let _ = binbuf_write_u8(&full, u8_from_u32_trunc('_')); }
+    let _ = binbuf_write_slice(&full, name, off, len);
+    if full.length == 0u32 { return false; }
+
+    var plain = true;
+    let c0 = full[0u32];
+    let ok0 = (c0 >= u8_from_u32_trunc('A') && c0 <= u8_from_u32_trunc('Z')) ||
+              (c0 >= u8_from_u32_trunc('a') && c0 <= u8_from_u32_trunc('z')) ||
+              c0 == u8_from_u32_trunc('_');
+    if !ok0 { plain = false; }
+    i = 1u32;
+    while plain && i < full.length {
+        let c = full[i];
+        let ok = (c >= u8_from_u32_trunc('A') && c <= u8_from_u32_trunc('Z')) ||
+                 (c >= u8_from_u32_trunc('a') && c <= u8_from_u32_trunc('z')) ||
+                 (c >= u8_from_u32_trunc('0') && c <= u8_from_u32_trunc('9')) ||
+                 c == u8_from_u32_trunc('_');
+        if !ok { plain = false; }
+        i = i + 1u32;
+    }
+    if plain {
+        let _ = binbuf_write_bytes(out, &full);
+        return true;
+    }
+    let _ = binbuf_write_u8(out, u8_from_u32_trunc('"'));
+    i = 0u32;
+    while i < full.length {
+        let c = full[i];
+        if c == u8_from_u32_trunc('\\') || c == u8_from_u32_trunc('"') {
+            let _ = binbuf_write_u8(out, u8_from_u32_trunc('\\'));
+        }
+        let _ = binbuf_write_u8(out, c);
+        i = i + 1u32;
+    }
+    let _ = binbuf_write_u8(out, u8_from_u32_trunc('"'));
+    true
+}
+
+fn ld_x64_reg_by_idx(idx: U32) -> String {
+    if idx == 0u32 { return "%rax"; }
+    if idx == 1u32 { return "%rcx"; }
+    if idx == 2u32 { return "%rdx"; }
+    if idx == 3u32 { return "%rbx"; }
+    if idx == 4u32 { return "%rsp"; }
+    if idx == 5u32 { return "%rbp"; }
+    if idx == 6u32 { return "%rsi"; }
+    if idx == 7u32 { return "%rdi"; }
+    if idx == 8u32 { return "%r8"; }
+    if idx == 9u32 { return "%r9"; }
+    if idx == 10u32 { return "%r10"; }
+    if idx == 11u32 { return "%r11"; }
+    if idx == 12u32 { return "%r12"; }
+    if idx == 13u32 { return "%r13"; }
+    if idx == 14u32 { return "%r14"; }
+    "%r15"
+}
+
+fn ld_cstr_len(buf: Ref<Array<U8>>, off: U32) -> U32 {
+    var p = off;
+    while p < buf.length && buf[p] != 0u8 { p = p + 1u32; }
+    p - off
+}
+
+fn ld_slice_eq_str(buf: Ref<Array<U8>>, off: U32, len: U32, s: String) -> Bool {
+    if len != s.len || off + len > buf.length { return false; }
+    var i = 0u32;
+    while i < len {
+        if buf[off + i] != s[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn ld_slice_starts_with(buf: Ref<Array<U8>>, off: U32, len: U32, s: String) -> Bool {
+    if len < s.len || off + len > buf.length { return false; }
+    var i = 0u32;
+    while i < s.len {
+        if buf[off + i] != s[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn ld_buf_cmp_slices(buf: Ref<Array<U8>>, a_off: U32, a_len: U32, b_off: U32, b_len: U32) -> I32 {
+    let lim = if a_len < b_len { a_len } else { b_len };
+    var i = 0u32;
+    while i < lim {
+        let ca = buf[a_off + i];
+        let cb = buf[b_off + i];
+        if ca < cb { return -1; }
+        if ca > cb { return 1; }
+        i = i + 1u32;
+    }
+    if a_len < b_len { return -1; }
+    if a_len > b_len { return 1; }
+    0
+}
+
+fn ld_append_sym_plus_i64(out: Ref<Array<U8>>, sym: Ref<Array<U8>>, delta: I64) -> Unit {
+    let _ = binbuf_write_bytes(out, sym);
+    if delta > 0i64 {
+        let _ = binbuf_write_u8(out, u8_from_u32_trunc('+'));
+        let _ = append_i64_decimal(out, delta);
+    } else if delta < 0i64 {
+        let _ = append_i64_decimal(out, delta);
+    }
+}
+
+fn ld_emit_one_code_section(
+    sec_cfg: Ref<Array<U32>>, // [machine, is_macos(0/1), is_main_text(0/1), sec_off, sec_len, rela_off, rela_len, sec_name_off, sec_name_len]
+    elf: Ref<Array<U8>>,
+    shstr: Ref<Array<U8>>,
+    symtab: Ref<Array<U8>>,
+    strtab: Ref<Array<U8>>,
+    def_meta: Ref<Array<U32>>, // stride 2 per sym_idx: [off, len] in def_pool (len==0 => undefined/external)
+    def_pool: Ref<Array<U8>>,
+    lbl_pcs: Ref<Array<U32>>,
+    lbl_meta: Ref<Array<U32>>, // stride 2: [off, len] in lbl_pool
+    lbl_pool: Ref<Array<U8>>,
+    dir_pcs: Ref<Array<U32>>,
+    dir_meta: Ref<Array<U32>>,
+    dir_pool: Ref<Array<U8>>,
+    pt_pcs: Ref<Array<U32>>,
+    out_asm: Ref<Array<U8>>
+) -> Bool {
+    let machine = sec_cfg[0u32];
+    let is_macos = sec_cfg[1u32] != 0u32;
+    let is_main = sec_cfg[2u32] != 0u32;
+    let sec_off = sec_cfg[3u32];
+    let sec_len = sec_cfg[4u32];
+    let rela_off = sec_cfg[5u32];
+    let rela_len = sec_cfg[6u32];
+    let nm_off = sec_cfg[7u32];
+    let nm_len = sec_cfg[8u32];
+
+    // Parse relocations into patches: stride 4 [point, width, inst_off, inst_len]
+    let patches: Array<U32> = [];
+    let patch_pool: Array<U8> = [];
+    let sym_name: Array<U8> = [];
+    let inst_buf: Array<U8> = [];
+    let expr_buf: Array<U8> = [];
+
+    let nrel = rela_len / 24u32;
+    var ri = 0u32;
+    while ri < nrel {
+        let ro = rela_off + ri * 24u32;
+        let r_offset64 = binbuf_read_u64_le(elf, ro);
+        let r_info = binbuf_read_u64_le(elf, ro + 8u32);
+        let r_addend = reinterpret::<I64>(binbuf_read_u64_le(elf, ro + 16u32));
+        if u32_high(r_offset64) != 0u32 { return false; }
+        let offset = u32_low(r_offset64);
+        let sym_idx = u32_high(r_info);
+        let kind = u32_low(r_info);
+
+        binbuf_clear(&sym_name);
+        if sym_idx * 2u32 + 1u32 < def_meta.length && def_meta[sym_idx * 2u32 + 1u32] > 0u32 {
+            let _ = binbuf_write_slice(&sym_name, def_pool, def_meta[sym_idx * 2u32], def_meta[sym_idx * 2u32 + 1u32]);
+        } else {
+            if sym_idx * 24u32 + 24u32 > symtab.length { return false; }
+            let st_name = binbuf_read_u32_le(symtab, sym_idx * 24u32);
+            let slen = ld_cstr_len(strtab, st_name);
+            if !ld_quote_asm_sym(strtab, st_name, slen, is_macos, &sym_name) { return false; }
+        }
+
+        binbuf_clear(&inst_buf);
+        var p_point = offset;
+        var p_width = 0u32;
+        if machine == 62u32 {
+            if kind == 4u32 && r_addend == -4i64 && offset >= 1u32 && offset + 4u32 <= sec_len &&
+                elf[sec_off + offset - 1u32] == 232u8 &&
+                elf[sec_off + offset] == 0u8 && elf[sec_off + offset + 1u32] == 0u8 &&
+                elf[sec_off + offset + 2u32] == 0u8 && elf[sec_off + offset + 3u32] == 0u8 {
+                let _ = binbuf_write_str(&inst_buf, "callq ");
+                let _ = binbuf_write_bytes(&inst_buf, &sym_name);
+                p_point = offset - 1u32;
+                p_width = 5u32;
+            } else if kind == 2u32 && offset >= 3u32 && offset + 4u32 <= sec_len &&
+                (elf[sec_off + offset - 3u32] == 72u8 || elf[sec_off + offset - 3u32] == 76u8) &&
+                elf[sec_off + offset - 2u32] == 141u8 &&
+                (elf[sec_off + offset - 1u32] & 199u8) == 5u8 &&
+                elf[sec_off + offset] == 0u8 && elf[sec_off + offset + 1u32] == 0u8 &&
+                elf[sec_off + offset + 2u32] == 0u8 && elf[sec_off + offset + 3u32] == 0u8 {
+                let b0 = u32_from_u8(elf[sec_off + offset - 3u32]);
+                let b2 = u32_from_u8(elf[sec_off + offset - 1u32]);
+                let reg_idx = ((b0 & 4u32) << 1u32) | ((b2 >> 3u32) & 7u32);
+                binbuf_clear(&expr_buf);
+                ld_append_sym_plus_i64(&expr_buf, &sym_name, r_addend + 4i64);
+                let _ = binbuf_write_str(&inst_buf, "leaq ");
+                let _ = binbuf_write_bytes(&inst_buf, &expr_buf);
+                let _ = binbuf_write_str(&inst_buf, "(%rip), ");
+                let _ = binbuf_write_str(&inst_buf, ld_x64_reg_by_idx(reg_idx));
+                p_point = offset - 3u32;
+                p_width = 7u32;
+            } else {
+                return false;
+            }
+        } else if machine == 183u32 {
+            if offset + 4u32 > sec_len { return false; }
+            let i0 = elf[sec_off + offset];
+            let i1 = elf[sec_off + offset + 1u32];
+            let i2 = elf[sec_off + offset + 2u32];
+            let i3 = elf[sec_off + offset + 3u32];
+            binbuf_clear(&expr_buf);
+            ld_append_sym_plus_i64(&expr_buf, &sym_name, r_addend);
+            if r_addend == 0i64 && kind == 283u32 && i0 == 0u8 && i1 == 0u8 && i2 == 0u8 && i3 == 148u8 {
+                let _ = binbuf_write_str(&inst_buf, "bl ");
+                let _ = binbuf_write_bytes(&inst_buf, &sym_name);
+                p_point = offset;
+                p_width = 4u32;
+            } else if kind == 275u32 && (i0 == 0u8 || i0 == 1u8) && i1 == 0u8 && i2 == 0u8 && i3 == 144u8 {
+                let _ = binbuf_write_str(&inst_buf, if i0 == 0u8 { "adrp x0, " } else { "adrp x1, " });
+                let _ = binbuf_write_bytes(&inst_buf, &expr_buf);
+                if is_macos { let _ = binbuf_write_str(&inst_buf, "@PAGE"); }
+                p_point = offset;
+                p_width = 4u32;
+            } else if kind == 277u32 && (i0 == 0u8 || i0 == 33u8) && i1 == 0u8 && i2 == 0u8 && i3 == 145u8 {
+                let _ = binbuf_write_str(&inst_buf, if i0 == 0u8 { "add x0, x0, " } else { "add x1, x1, " });
+                if is_macos {
+                    let _ = binbuf_write_bytes(&inst_buf, &expr_buf);
+                    let _ = binbuf_write_str(&inst_buf, "@PAGEOFF");
+                } else {
+                    let _ = binbuf_write_str(&inst_buf, ":lo12:");
+                    let _ = binbuf_write_bytes(&inst_buf, &expr_buf);
+                }
+                p_point = offset;
+                p_width = 4u32;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        let poff = patch_pool.length;
+        let _ = binbuf_write_bytes(&patch_pool, &inst_buf);
+        patches.push(p_point);
+        patches.push(p_width);
+        patches.push(poff);
+        patches.push(inst_buf.length);
+        ri = ri + 1u32;
+    }
+
+    // Collect all unique sorted points from labels, patches, directives, and pt_pcs
+    let pts: Array<U32> = [];
+    var k = 0u32;
+    while k < lbl_pcs.length { pts.push(lbl_pcs[k]); k = k + 1u32; }
+    k = 0u32;
+    while k < patches.length { pts.push(patches[k]); k = k + 4u32; }
+    if is_main {
+        k = 0u32;
+        while k < dir_pcs.length { pts.push(dir_pcs[k]); k = k + 1u32; }
+        k = 0u32;
+        while k < pt_pcs.length { pts.push(pt_pcs[k]); k = k + 1u32; }
+    }
+    // Sort pts (shell sort for O(n log n) performance on large compiler objects)
+    let npts = pts.length;
+    var gap = npts / 2u32;
+    while gap > 0u32 {
+        var gi = gap;
+        while gi < npts {
+            let v = pts[gi];
+            var gj = gi;
+            while gj >= gap && pts[gj - gap] > v {
+                pts[gj] = pts[gj - gap];
+                gj = gj - gap;
+            }
+            pts[gj] = v;
+            gi = gi + 1u32;
+        }
+        gap = gap / 2u32;
+    }
+
+    // Sort patches by point for O(1) cursor advance
+    let npat = patches.length / 4u32;
+    gap = npat / 2u32;
+    while gap > 0u32 {
+        var gi = gap;
+        while gi < npat {
+            let p0 = patches[gi * 4u32];
+            let p1 = patches[gi * 4u32 + 1u32];
+            let p2 = patches[gi * 4u32 + 2u32];
+            let p3 = patches[gi * 4u32 + 3u32];
+            var gj = gi;
+            while gj >= gap && patches[(gj - gap) * 4u32] > p0 {
+                patches[gj * 4u32] = patches[(gj - gap) * 4u32];
+                patches[gj * 4u32 + 1u32] = patches[(gj - gap) * 4u32 + 1u32];
+                patches[gj * 4u32 + 2u32] = patches[(gj - gap) * 4u32 + 2u32];
+                patches[gj * 4u32 + 3u32] = patches[(gj - gap) * 4u32 + 3u32];
+                gj = gj - gap;
+            }
+            patches[gj * 4u32] = p0;
+            patches[gj * 4u32 + 1u32] = p1;
+            patches[gj * 4u32 + 2u32] = p2;
+            patches[gj * 4u32 + 3u32] = p3;
+            gi = gi + 1u32;
+        }
+        gap = gap / 2u32;
+    }
+
+    // Build sorted index arrays for labels, directives, and pt_pcs for linear-time sweep!
+    let nl = lbl_pcs.length;
+    let lbl_ord: Array<U32> = [];
+    k = 0u32;
+    while k < nl { lbl_ord.push(k); k = k + 1u32; }
+    // Insertion/stable merge sort by (lbl_pcs[idx], idx) -> shell sort with tie-break on idx preserves original order!
+    gap = nl / 2u32;
+    while gap > 0u32 {
+        var gi = gap;
+        while gi < nl {
+            let idx = lbl_ord[gi];
+            let pv = lbl_pcs[idx];
+            var gj = gi;
+            while gj >= gap {
+                let prev = lbl_ord[gj - gap];
+                let pp = lbl_pcs[prev];
+                if pp < pv || (pp == pv && prev < idx) { break; }
+                lbl_ord[gj] = prev;
+                gj = gj - gap;
+            }
+            lbl_ord[gj] = idx;
+            gi = gi + 1u32;
+        }
+        gap = gap / 2u32;
+    }
+
+    let nd = if is_main { dir_pcs.length } else { 0u32 };
+    let dir_ord: Array<U32> = [];
+    k = 0u32;
+    while k < nd { dir_ord.push(k); k = k + 1u32; }
+    gap = nd / 2u32;
+    while gap > 0u32 {
+        var gi = gap;
+        while gi < nd {
+            let idx = dir_ord[gi];
+            let pv = dir_pcs[idx];
+            var gj = gi;
+            while gj >= gap {
+                let prev = dir_ord[gj - gap];
+                let pp = dir_pcs[prev];
+                if pp < pv || (pp == pv && prev < idx) { break; }
+                dir_ord[gj] = prev;
+                gj = gj - gap;
+            }
+            dir_ord[gj] = idx;
+            gi = gi + 1u32;
+        }
+        gap = gap / 2u32;
+    }
+
+    let nwin = if is_main { pt_pcs.length } else { 0u32 };
+    let win_pts: Array<U32> = [];
+    k = 0u32;
+    while k < nwin { win_pts.push(pt_pcs[k]); k = k + 1u32; }
+    gap = nwin / 2u32;
+    while gap > 0u32 {
+        var gi = gap;
+        while gi < nwin {
+            let v = win_pts[gi];
+            var gj = gi;
+            while gj >= gap && win_pts[gj - gap] > v {
+                win_pts[gj] = win_pts[gj - gap];
+                gj = gj - gap;
+            }
+            win_pts[gj] = v;
+            gi = gi + 1u32;
+        }
+        gap = gap / 2u32;
+    }
+
+    // Emit section header
+    if is_main || is_macos {
+        let _ = binbuf_write_str(out_asm, ".text\n");
+    } else {
+        // Windows locality section: .section .text$locality.<group>,"xr"
+        let _ = binbuf_write_str(out_asm, ".section .text$locality.");
+        let _ = binbuf_write_slice(out_asm, shstr, nm_off + 15u32, nm_len - 15u32);
+        let _ = binbuf_write_str(out_asm, ",\"xr\"\n");
+    }
+    let _ = binbuf_write_str(out_asm, ".p2align 4\n");
+
+    var pos = 0u32;
+    var li = 0u32;
+    var di = 0u32;
+    var wi = 0u32;
+    var pi = 0u32;
+    var prev_pt = 4294967295u32;
+    k = 0u32;
+    while k < npts {
+        let point = pts[k];
+        k = k + 1u32;
+        if point == prev_pt { continue; }
+        prev_pt = point;
+        if point < pos || point > sec_len { return false; }
+
+        ldd_emit_bytes_asm(out_asm, elf, sec_off + pos, sec_off + point);
+
+        // Emit leading .cfi_endproc or .seh_endproc BEFORE labels at `point`
+        if di < nd && dir_pcs[dir_ord[di]] == point {
+            let first_d = dir_ord[di];
+            let doff = dir_meta[first_d * 2u32];
+            let dlen = dir_meta[first_d * 2u32 + 1u32];
+            if ld_slice_eq_str(dir_pool, doff, dlen, ".cfi_endproc") ||
+                ld_slice_eq_str(dir_pool, doff, dlen, ".seh_endproc") {
+                let _ = binbuf_write_slice(out_asm, dir_pool, doff, dlen);
+                let _ = binbuf_write_u8(out_asm, u8_from_u32_trunc('\n'));
+                di = di + 1u32;
+            }
+        }
+
+        // Emit section labels at `point`
+        while li < nl && lbl_pcs[lbl_ord[li]] == point {
+            let lidx = lbl_ord[li];
+            let _ = binbuf_write_slice(out_asm, lbl_pool, lbl_meta[lidx * 2u32], lbl_meta[lidx * 2u32 + 1u32]);
+            let _ = binbuf_write_u8(out_asm, u8_from_u32_trunc('\n'));
+            li = li + 1u32;
+        }
+        // Emit Windows .Ldew_pc_<point>: labels at `point`
+        while wi < nwin && win_pts[wi] == point {
+            let _ = binbuf_write_str(out_asm, ".Ldew_pc_");
+            let _ = append_u32_decimal(out_asm, point);
+            let _ = binbuf_write_str(out_asm, ":\n");
+            wi = wi + 1u32;
+        }
+
+        // Emit remaining directives at `point`
+        while di < nd && dir_pcs[dir_ord[di]] == point {
+            let didx = dir_ord[di];
+            let _ = binbuf_write_slice(out_asm, dir_pool, dir_meta[didx * 2u32], dir_meta[didx * 2u32 + 1u32]);
+            let _ = binbuf_write_u8(out_asm, u8_from_u32_trunc('\n'));
+            di = di + 1u32;
+        }
+
+        // Emit relocation patch at `point` if present
+        if pi < npat && patches[pi * 4u32] == point {
+            let pw = patches[pi * 4u32 + 1u32];
+            let po = patches[pi * 4u32 + 2u32];
+            let pl = patches[pi * 4u32 + 3u32];
+            let _ = binbuf_write_slice(out_asm, &patch_pool, po, pl);
+            let _ = binbuf_write_u8(out_asm, u8_from_u32_trunc('\n'));
+            pos = point + pw;
+            pi = pi + 1u32;
+            // Skip duplicate patch entries if any (should not happen)
+            if pi < npat && patches[pi * 4u32] == point { return false; }
+        } else {
+            pos = point;
+        }
+    }
+    ldd_emit_bytes_asm(out_asm, elf, sec_off + pos, sec_off + sec_len);
+    true
+}
+
+fn ld_emit_entry_slot(
+    out_asm: Ref<Array<U8>>,
+    is_macos: Bool,
+    slot: String,
+    entry: Ref<Array<U8>>,
+    globals_packed: Ref<Array<U8>>
+) -> Bool {
+    let pfx = if is_macos { "_" } else { "" };
+    let _ = binbuf_write_str(out_asm, ".globl ");
+    let _ = binbuf_write_str(out_asm, pfx);
+    let _ = binbuf_write_str(out_asm, slot);
+    let _ = binbuf_write_u8(out_asm, u8_from_u32_trunc('\n'));
+    let _ = binbuf_write_str(out_asm, pfx);
+    let _ = binbuf_write_str(out_asm, slot);
+    let _ = binbuf_write_str(out_asm, ": .quad ");
+    if entry.length > 0u32 && pkg_pack_index_of(globals_packed, entry) >= 0 {
+        if !ld_quote_asm_sym(entry, 0u32, entry.length, is_macos, out_asm) { return false; }
+    } else {
+        let _ = binbuf_write_u8(out_asm, u8_from_u32_trunc('0'));
+    }
+    let _ = binbuf_write_u8(out_asm, u8_from_u32_trunc('\n'));
+    true
+}
+
+// Translates a Dew ELF64 relocatable object in memory into Mach-O or COFF `.S` assembly.
+// `opts_bits`: bit 0 = fixture_host, bit 1 = compiler_host, bit 2 = runtime_unit.
+pub fn ld_translate_elf_to_asm(
+    elf: Ref<Array<U8>>,
+    machine: U32,
+    is_macos: Bool,
+    opts_bits: U32,
+    test_entry: Ref<Array<U8>>,
+    out_asm: Ref<Array<U8>>
+) -> Bool {
+    let fixture = (opts_bits & 1u32) != 0u32;
+    let compiler_host = (opts_bits & 2u32) != 0u32;
+    let runtime_unit = (opts_bits & 4u32) != 0u32;
+
+    if elf.length < 64u32 || elf[0u32] != 127u8 || elf[1u32] != 69u8 || elf[2u32] != 76u8 || elf[3u32] != 70u8 ||
+        elf[4u32] != 2u8 || elf[5u32] != 1u8 || elf[6u32] != 1u8 {
+        return false;
+    }
+    let e_type = u32_from_u16(binbuf_read_u16_le(elf, 16u32));
+    let e_mach = u32_from_u16(binbuf_read_u16_le(elf, 18u32));
+    let e_shoff64 = binbuf_read_u64_le(elf, 40u32);
+    let e_shent = u32_from_u16(binbuf_read_u16_le(elf, 58u32));
+    let e_shnum = u32_from_u16(binbuf_read_u16_le(elf, 60u32));
+    let e_shstr = u32_from_u16(binbuf_read_u16_le(elf, 62u32));
+    if e_type != 1u32 || e_mach != machine || e_shent != 64u32 || e_shnum == 0u32 || e_shstr >= e_shnum || u32_high(e_shoff64) != 0u32 {
+        return false;
+    }
+    let shoff = u32_low(e_shoff64);
+    if shoff > elf.length || e_shnum * 64u32 > elf.length - shoff { return false; }
+
+    let ss_off64 = binbuf_read_u64_le(elf, shoff + e_shstr * 64u32 + 24u32);
+    let ss_sz64 = binbuf_read_u64_le(elf, shoff + e_shstr * 64u32 + 32u32);
+    if u32_high(ss_off64) != 0u32 || u32_high(ss_sz64) != 0u32 { return false; }
+    let ss_off = u32_low(ss_off64);
+    let ss_sz = u32_low(ss_sz64);
+    if ss_off > elf.length || ss_sz > elf.length - ss_off { return false; }
+    let shstr: Array<U8> = [];
+    let _ = binbuf_write_slice(&shstr, elf, ss_off, ss_sz);
+
+    // Discover .text, .text.locality.*, .symtab, .strtab, .dew.debug
+    var text_idx = 4294967295u32;
+    var sym_idx = 4294967295u32;
+    var str_idx = 4294967295u32;
+    var dbg_idx = 4294967295u32;
+    let loc_secs: Array<U32> = [];
+    var si = 0u32;
+    while si < e_shnum {
+        let e = shoff + si * 64u32;
+        let nm = binbuf_read_u32_le(elf, e);
+        let nl = ld_cstr_len(&shstr, nm);
+        if ld_slice_eq_str(&shstr, nm, nl, ".text") { text_idx = si; }
+        else if ld_slice_starts_with(&shstr, nm, nl, ".text.locality.") { loc_secs.push(si); }
+        else if ld_slice_eq_str(&shstr, nm, nl, ".symtab") { sym_idx = si; }
+        else if ld_slice_eq_str(&shstr, nm, nl, ".strtab") { str_idx = si; }
+        else if ld_slice_eq_str(&shstr, nm, nl, ".dew.debug") { dbg_idx = si; }
+        si = si + 1u32;
+    }
+    if text_idx == 4294967295u32 || sym_idx == 4294967295u32 || str_idx == 4294967295u32 { return false; }
+
+    // Sort locality sections alphabetically by name
+    var li = 1u32;
+    while li < loc_secs.length {
+        let cur_s = loc_secs[li];
+        let cnm = binbuf_read_u32_le(elf, shoff + cur_s * 64u32);
+        let clen = ld_cstr_len(&shstr, cnm);
+        var lj = li;
+        while lj > 0u32 {
+            let ps = loc_secs[lj - 1u32];
+            let pnm = binbuf_read_u32_le(elf, shoff + ps * 64u32);
+            let plen = ld_cstr_len(&shstr, pnm);
+            if ld_buf_cmp_slices(&shstr, pnm, plen, cnm, clen) <= 0 { break; }
+            loc_secs[lj] = ps;
+            lj = lj - 1u32;
+        }
+        loc_secs[lj] = cur_s;
+        li = li + 1u32;
+    }
+
+    // Build ordered code_secs = [text_idx, ...loc_secs] and map shndx -> slot (0..ncode-1)
+    let code_secs: Array<U32> = [text_idx];
+    li = 0u32;
+    while li < loc_secs.length { code_secs.push(loc_secs[li]); li = li + 1u32; }
+    let ncode = code_secs.length;
+
+    let sym_off64 = binbuf_read_u64_le(elf, shoff + sym_idx * 64u32 + 24u32);
+    let sym_sz64 = binbuf_read_u64_le(elf, shoff + sym_idx * 64u32 + 32u32);
+    let str_off64 = binbuf_read_u64_le(elf, shoff + str_idx * 64u32 + 24u32);
+    let str_sz64 = binbuf_read_u64_le(elf, shoff + str_idx * 64u32 + 32u32);
+    if u32_high(sym_off64) != 0u32 || u32_high(sym_sz64) != 0u32 || u32_high(str_off64) != 0u32 || u32_high(str_sz64) != 0u32 {
+        return false;
+    }
+    let sym_off = u32_low(sym_off64);
+    let sym_sz = u32_low(sym_sz64);
+    let str_off = u32_low(str_off64);
+    let str_sz = u32_low(str_sz64);
+    if sym_off > elf.length || sym_sz > elf.length - sym_off || str_off > elf.length || str_sz > elf.length - str_off {
+        return false;
+    }
+    let symtab: Array<U8> = [];
+    let _ = binbuf_write_slice(&symtab, elf, sym_off, sym_sz);
+    let strtab: Array<U8> = [];
+    let _ = binbuf_write_slice(&strtab, elf, str_off, str_sz);
+
+    // Check debug flags
+    let dbg_data: Array<U8> = [];
+    var static_debug = false;
+    if dbg_idx != 4294967295u32 {
+        let doff64 = binbuf_read_u64_le(elf, shoff + dbg_idx * 64u32 + 24u32);
+        let dsz64 = binbuf_read_u64_le(elf, shoff + dbg_idx * 64u32 + 32u32);
+        if u32_high(doff64) != 0u32 || u32_high(dsz64) != 0u32 { return false; }
+        let doff = u32_low(doff64);
+        let dsz = u32_low(dsz64);
+        if doff > elf.length || dsz > elf.length - doff { return false; }
+        let _ = binbuf_write_slice(&dbg_data, elf, doff, dsz);
+        let dflags = de_native_debug_flags(&dbg_data);
+        if dflags < 0 { return false; }
+        if (reinterpret::<U32>(dflags) & 3u32) != 0u32 { static_debug = true; }
+    }
+    let macho_debug = is_macos && static_debug;
+    let windows_debug = !is_macos && static_debug;
+
+    // Walk symtab: populate def_meta/def_pool, globals_packed, per-section labels, linkage names, fn_lbls
+    let nsym = sym_sz / 24u32;
+    let def_meta: Array<U32> = [];
+    var z = 0u32;
+    while z < nsym * 2u32 { def_meta.push(0u32); z = z + 1u32; }
+    let def_pool: Array<U8> = [];
+    let globals_packed: Array<U8> = [];
+
+    // Flat label list tagged with code_slot:
+    // lbl_slot[i], lbl_pcs[i], lbl_meta[i*2..i*2+1] in lbl_pool
+    let lbl_slot: Array<U32> = [];
+    let lbl_pcs: Array<U32> = [];
+    let lbl_meta: Array<U32> = [];
+    let lbl_pool: Array<U8> = [];
+
+    // Section-0 STT_SECTION labels to prepend at offset 0 of each code section
+    let sec_lbl_off: Array<U32> = [];
+    let sec_lbl_len: Array<U32> = [];
+    z = 0u32;
+    while z < ncode { sec_lbl_off.push(0u32); sec_lbl_len.push(0u32); z = z + 1u32; }
+
+    // For debug: linkage names (in .text) and function_labels (for Mach-O)
+    let link_pool: Array<U8> = [];
+    let link_u32: Array<U32> = [];
+    let fn_lbl_pcs: Array<U32> = [];
+    let fn_lbl_meta: Array<U32> = [];
+    let fn_lbl_pool: Array<U8> = [];
+
+    let tmp_lbl: Array<U8> = [];
+    let tmp_line: Array<U8> = [];
+    var symi = 0u32;
+    while symi < nsym {
+        let so = symi * 24u32;
+        let st_name = binbuf_read_u32_le(&symtab, so);
+        let st_info = u32_from_u8(symtab[so + 4u32]);
+        let st_shndx = u32_from_u16(binbuf_read_u16_le(&symtab, so + 6u32));
+        let st_val64 = binbuf_read_u64_le(&symtab, so + 8u32);
+        let sym_type = st_info & 15u32;
+        let sym_bind = st_info >> 4u32;
+
+        // Check if st_shndx is one of code_secs
+        var cslot = 4294967295u32;
+        var ci = 0u32;
+        while ci < ncode {
+            if code_secs[ci] == st_shndx { cslot = ci; break; }
+            ci = ci + 1u32;
+        }
+        if cslot != 4294967295u32 && u32_high(st_val64) == 0u32 {
+            let val = u32_low(st_val64);
+            if sym_type == 3u32 {
+                // STT_SECTION
+                binbuf_clear(&tmp_lbl);
+                let _ = binbuf_write_str(&tmp_lbl, ".Ldew_sec_");
+                let _ = append_u32_decimal(&tmp_lbl, st_shndx);
+                let doff = def_pool.length;
+                let _ = binbuf_write_bytes(&def_pool, &tmp_lbl);
+                def_meta[symi * 2u32] = doff;
+                def_meta[symi * 2u32 + 1u32] = tmp_lbl.length;
+                sec_lbl_off[cslot] = doff;
+                sec_lbl_len[cslot] = tmp_lbl.length;
+            } else if sym_type == 2u32 {
+                // STT_FUNC
+                let slen = ld_cstr_len(&strtab, st_name);
+                if cslot == 0u32 && slen > 0u32 {
+                    let lp_off = link_pool.length;
+                    let _ = binbuf_write_slice(&link_pool, &strtab, st_name, slen);
+                    link_u32.push(val);
+                    link_u32.push(lp_off);
+                    link_u32.push(slen);
+                }
+                binbuf_clear(&tmp_lbl);
+                if sym_bind == 1u32 {
+                    if !ld_quote_asm_sym(&strtab, st_name, slen, is_macos, &tmp_lbl) { return false; }
+                    // Push unprefixed name to globals_packed
+                    binbuf_clear(&tmp_line);
+                    let _ = binbuf_write_slice(&tmp_line, &strtab, st_name, slen);
+                    cli_pack_push_bytes(&globals_packed, &tmp_line);
+
+                    // Emit .globl <label>
+                    binbuf_clear(&tmp_line);
+                    let _ = binbuf_write_str(&tmp_line, ".globl ");
+                    let _ = binbuf_write_bytes(&tmp_line, &tmp_lbl);
+                    let lo1 = lbl_pool.length;
+                    let _ = binbuf_write_bytes(&lbl_pool, &tmp_line);
+                    lbl_slot.push(cslot); lbl_pcs.push(val); lbl_meta.push(lo1); lbl_meta.push(tmp_line.length);
+                } else {
+                    let _ = binbuf_write_str(&tmp_lbl, if macho_debug { "dew_debug_local_" } else { ".Ldew_" });
+                    let _ = append_u32_decimal(&tmp_lbl, symi);
+                }
+                let doff = def_pool.length;
+                let _ = binbuf_write_bytes(&def_pool, &tmp_lbl);
+                def_meta[symi * 2u32] = doff;
+                def_meta[symi * 2u32 + 1u32] = tmp_lbl.length;
+
+                binbuf_clear(&tmp_line);
+                let _ = binbuf_write_bytes(&tmp_line, &tmp_lbl);
+                let _ = binbuf_write_u8(&tmp_line, u8_from_u32_trunc(':'));
+                let lo2 = lbl_pool.length;
+                let _ = binbuf_write_bytes(&lbl_pool, &tmp_line);
+                lbl_slot.push(cslot); lbl_pcs.push(val); lbl_meta.push(lo2); lbl_meta.push(tmp_line.length);
+
+                if macho_debug && cslot == 0u32 {
+                    let flo = fn_lbl_pool.length;
+                    let _ = binbuf_write_bytes(&fn_lbl_pool, &tmp_lbl);
+                    // Replace existing entry at `val` if duplicate, else push
+                    var replaced = false;
+                    var fi = 0u32;
+                    while fi < fn_lbl_pcs.length {
+                        if fn_lbl_pcs[fi] == val {
+                            fn_lbl_meta[fi * 2u32] = flo;
+                            fn_lbl_meta[fi * 2u32 + 1u32] = tmp_lbl.length;
+                            replaced = true;
+                            break;
+                        }
+                        fi = fi + 1u32;
+                    }
+                    if !replaced {
+                        fn_lbl_pcs.push(val);
+                        fn_lbl_meta.push(flo);
+                        fn_lbl_meta.push(tmp_lbl.length);
+                    }
+                }
+            }
+        }
+        symi = symi + 1u32;
+    }
+
+    // Sort fn_lbl_pcs ascending for Mach-O binary search
+    if macho_debug && fn_lbl_pcs.length > 1u32 {
+        var fi = 1u32;
+        while fi < fn_lbl_pcs.length {
+            let fp = fn_lbl_pcs[fi];
+            let fo = fn_lbl_meta[fi * 2u32];
+            let fl = fn_lbl_meta[fi * 2u32 + 1u32];
+            var fj = fi;
+            while fj > 0u32 && fn_lbl_pcs[fj - 1u32] > fp {
+                fn_lbl_pcs[fj] = fn_lbl_pcs[fj - 1u32];
+                fn_lbl_meta[fj * 2u32] = fn_lbl_meta[(fj - 1u32) * 2u32];
+                fn_lbl_meta[fj * 2u32 + 1u32] = fn_lbl_meta[(fj - 1u32) * 2u32 + 1u32];
+                fj = fj - 1u32;
+            }
+            fn_lbl_pcs[fj] = fp;
+            fn_lbl_meta[fj * 2u32] = fo;
+            fn_lbl_meta[fj * 2u32 + 1u32] = fl;
+            fi = fi + 1u32;
+        }
+    }
+
+    // Build debug sections & unwind directives
+    let dir_pcs: Array<U32> = [];
+    let dir_meta: Array<U32> = [];
+    let dir_pool: Array<U8> = [];
+    let pt_pcs: Array<U32> = [];
+    let dbg_sec_asm: Array<U8> = [];
+    if macho_debug {
+        if !ldd_emit_macho_debug(
+            &dbg_data, machine, &link_pool, &link_u32,
+            &fn_lbl_pcs, &fn_lbl_meta, &fn_lbl_pool,
+            &dir_pcs, &dir_meta, &dir_pool, &dbg_sec_asm
+        ) {
+            return false;
+        }
+    } else if windows_debug {
+        let toff64 = binbuf_read_u64_le(elf, shoff + text_idx * 64u32 + 24u32);
+        let tsz64 = binbuf_read_u64_le(elf, shoff + text_idx * 64u32 + 32u32);
+        if u32_high(toff64) != 0u32 || u32_high(tsz64) != 0u32 { return false; }
+        let toff = u32_low(toff64);
+        let tsz = u32_low(tsz64);
+        if toff > elf.length || tsz > elf.length - toff { return false; }
+        let text_bytes: Array<U8> = [];
+        let _ = binbuf_write_slice(&text_bytes, elf, toff, tsz);
+        if !ldd_emit_windows_debug(
+            &dbg_data, &text_bytes, machine, &link_pool, &link_u32, &globals_packed,
+            &pt_pcs, &dir_pcs, &dir_meta, &dir_pool, &dbg_sec_asm
+        ) {
+            return false;
+        }
+    }
+
+    // Emit each code section in order
+    let rela_name: Array<U8> = [];
+    var ci = 0u32;
+    while ci < ncode {
+        let sec_lbl_pcs: Array<U32> = [];
+        let sec_lbl_meta: Array<U32> = [];
+        let sec_lbl_pool: Array<U8> = [];
+        let shndx = code_secs[ci];
+        let e = shoff + shndx * 64u32;
+        let nm_off = binbuf_read_u32_le(elf, e);
+        let nm_len = ld_cstr_len(&shstr, nm_off);
+        let soff64 = binbuf_read_u64_le(elf, e + 24u32);
+        let ssz64 = binbuf_read_u64_le(elf, e + 32u32);
+        if u32_high(soff64) != 0u32 || u32_high(ssz64) != 0u32 { return false; }
+        let soff = u32_low(soff64);
+        let ssz = u32_low(ssz64);
+        if soff > elf.length || ssz > elf.length - soff { return false; }
+
+        // Find matching .rela<sec_name>
+        binbuf_clear(&rela_name);
+        let _ = binbuf_write_str(&rela_name, ".rela");
+        let _ = binbuf_write_slice(&rela_name, &shstr, nm_off, nm_len);
+        var roff = 0u32;
+        var rsz = 0u32;
+        var rsi = 0u32;
+        while rsi < e_shnum {
+            let re = shoff + rsi * 64u32;
+            let rnm = binbuf_read_u32_le(elf, re);
+            let rnl = ld_cstr_len(&shstr, rnm);
+            if rnl == rela_name.length && ld_buf_cmp_slices(&shstr, rnm, rnl, 0u32, 0u32) != -999 {
+                var eq = true;
+                var rk = 0u32;
+                while rk < rnl {
+                    if shstr[rnm + rk] != rela_name[rk] { eq = false; break; }
+                    rk = rk + 1u32;
+                }
+                if eq {
+                    let ro64 = binbuf_read_u64_le(elf, re + 24u32);
+                    let rs64 = binbuf_read_u64_le(elf, re + 32u32);
+                    if u32_high(ro64) != 0u32 || u32_high(rs64) != 0u32 { return false; }
+                    roff = u32_low(ro64);
+                    rsz = u32_low(rs64);
+                    if roff > elf.length || rsz > elf.length - roff { return false; }
+                    break;
+                }
+            }
+            rsi = rsi + 1u32;
+        }
+
+        // Gather labels belonging to code section `ci` (section label at 0 first!)
+        if sec_lbl_len[ci] > 0u32 {
+            let lo = sec_lbl_pool.length;
+            let _ = binbuf_write_slice(&sec_lbl_pool, &def_pool, sec_lbl_off[ci], sec_lbl_len[ci]);
+            let _ = binbuf_write_u8(&sec_lbl_pool, u8_from_u32_trunc(':'));
+            sec_lbl_pcs.push(0u32);
+            sec_lbl_meta.push(lo);
+            sec_lbl_meta.push(sec_lbl_len[ci] + 1u32);
+        }
+        var lk = 0u32;
+        while lk < lbl_slot.length {
+            if lbl_slot[lk] == ci {
+                let lo = sec_lbl_pool.length;
+                let ll = lbl_meta[lk * 2u32 + 1u32];
+                let _ = binbuf_write_slice(&sec_lbl_pool, &lbl_pool, lbl_meta[lk * 2u32], ll);
+                sec_lbl_pcs.push(lbl_pcs[lk]);
+                sec_lbl_meta.push(lo);
+                sec_lbl_meta.push(ll);
+            }
+            lk = lk + 1u32;
+        }
+
+        let scfg: Array<U32> = [
+            machine, if is_macos { 1u32 } else { 0u32 }, if ci == 0u32 { 1u32 } else { 0u32 },
+            soff, ssz, roff, rsz, nm_off, nm_len
+        ];
+        if !ld_emit_one_code_section(
+            &scfg, elf, &shstr, &symtab, &strtab, &def_meta, &def_pool,
+            &sec_lbl_pcs, &sec_lbl_meta, &sec_lbl_pool,
+            &dir_pcs, &dir_meta, &dir_pool, &pt_pcs, out_asm
+        ) {
+            return false;
+        }
+        ci = ci + 1u32;
+    }
+
+    // Append debug sections
+    if dbg_sec_asm.length > 0u32 {
+        let _ = binbuf_write_bytes(out_asm, &dbg_sec_asm);
+    }
+    if runtime_unit { return true; }
+
+    // Emit entry table
+    let _ = binbuf_write_str(out_asm, if is_macos { ".section __DATA_CONST,__const\n.p2align 3\n" } else { ".section .rdata,\"dr\"\n.p2align 3\n" });
+    let e_run: Array<U8> = [];
+    let _ = binbuf_write_str(&e_run, "dw_run");
+    let e_main: Array<U8> = [];
+    if test_entry.length > 0u32 { let _ = binbuf_write_bytes(&e_main, test_entry); }
+    else { let _ = binbuf_write_str(&e_main, "dw_main"); }
+    let e_evt: Array<U8> = [];
+    let _ = binbuf_write_str(&e_evt, "dw_on_event");
+    let e_brg: Array<U8> = [];
+    let _ = binbuf_write_str(&e_brg, "dw_bridge_entry");
+    let e_bef: Array<U8> = [];
+    let _ = binbuf_write_str(&e_bef, "dh_before_run");
+
+    if !ld_emit_entry_slot(out_asm, is_macos, "dd_run_entry", &e_run, &globals_packed) { return false; }
+    if !ld_emit_entry_slot(out_asm, is_macos, "dd_main_entry", &e_main, &globals_packed) { return false; }
+    if !ld_emit_entry_slot(out_asm, is_macos, "dd_event_entry", &e_evt, &globals_packed) { return false; }
+    if !ld_emit_entry_slot(out_asm, is_macos, "dd_bridge_entry", &e_brg, &globals_packed) { return false; }
+    if !ld_emit_entry_slot(out_asm, is_macos, "dd_before_run", &e_bef, &globals_packed) { return false; }
+
+    let pfx = if is_macos { "_" } else { "" };
+    let _ = binbuf_write_str(out_asm, ".globl ");
+    let _ = binbuf_write_str(out_asm, pfx);
+    let _ = binbuf_write_str(out_asm, "dd_compiler_options\n");
+    let _ = binbuf_write_str(out_asm, pfx);
+    let _ = binbuf_write_str(out_asm, "dd_compiler_options: .quad ");
+    if compiler_host {
+        let _ = binbuf_write_str(out_asm, pfx);
+        let _ = binbuf_write_str(out_asm, "dh_options\n");
+    } else {
+        let _ = binbuf_write_str(out_asm, "0\n");
+    }
+
+    if test_entry.length == 0u32 && pkg_pack_index_of(&globals_packed, &e_run) < 0 && pkg_pack_index_of(&globals_packed, &e_main) < 0 {
+        cli_write_stderr_str("dew link: the object must export run(u32) or main()\n");
+        return false;
+    }
+    if fixture && pkg_pack_index_of(&globals_packed, &e_evt) < 0 {
+        cli_write_stderr_str("dew link: the callback fixture must export on_event\n");
+        return false;
+    }
+    true
+}
+
+// Standalone CLI mode: `dewlink --translate-asm <obj> -o <out.S> --os <macos|windows> --target <x86_64|aarch64> ...`
+pub fn ld_translate_asm_cmd(
+    platform: Ref<Array<U8>>,
+    obj_path: Ref<Array<U8>>,
+    out_path: Ref<Array<U8>>,
+    packed_opts: Ref<Array<U8>>,
+    flags: U32
+) -> I32 {
+    let is_macos = args_buf_starts_with(platform, "macos-");
+    let is_win = args_buf_starts_with(platform, "windows-");
+    if !is_macos && !is_win {
+        cli_write_stderr_str("dewlink --translate-asm requires --os macos or --os windows\n");
+        return 2;
+    }
+    let arch: Array<U8> = [];
+    let prefix_len = if is_macos { 6u32 } else { 8u32 };
+    let _ = cli_buf_append_slice(&arch, platform, prefix_len, platform.length);
+    let machine = cli_arch_machine(&arch);
+    if machine != 62u32 && machine != 183u32 {
+        cli_write_stderr_str("dewlink --translate-asm supports x86_64 and aarch64\n");
+        return 2;
+    }
+    let elf: Array<U8> = [];
+    if !cli_read_file_all(obj_path, &elf) {
+        cli_write_stderr_str("dewlink --translate-asm: could not read input object\n");
+        return 1;
+    }
+    var opts_bits = 0u32;
+    if (flags & 64u32) != 0u32 { opts_bits = opts_bits | 1u32; }  // fixture_host
+    if (flags & 4u32) != 0u32 { opts_bits = opts_bits | 2u32; }   // compiler_host
+    if (flags & 256u32) != 0u32 { opts_bits = opts_bits | 4u32; } // runtime_unit
+    let test_entry: Array<U8> = [];
+    let _ = ln_get_first_tagged(packed_opts, u8_from_u32_trunc('T'), &test_entry);
+
+    let asm_out: Array<U8> = [];
+    if !ld_translate_elf_to_asm(&elf, machine, is_macos, opts_bits, &test_entry, &asm_out) {
+        cli_write_stderr_str("dewlink --translate-asm: ELF translation failed\n");
+        return 1;
+    }
+    if !cli_write_file_all(out_path, &asm_out) {
+        cli_write_stderr_str("dewlink --translate-asm: could not write output assembly\n");
+        return 1;
+    }
+    0
+}
+
+// ============================================================================
+// Section 2: Desktop checked runtime compilation, caching, and storage
+// ============================================================================
+
+fn ld_collect_desktop_runtime_sources(
+    root: Ref<Array<U8>>,
+    cache: Ref<Array<U8>>,
+    is_macos: Bool,
+    prep_bits: U32,
+    windows_net: Bool,
+    out_packed: Ref<Array<U8>>
+) -> Bool {
+    let flags = prep_bits & 255u32;
+    let tasks = (prep_bits & 256u32) != 0u32;
+    let inspect = (prep_bits & 4096u32) != 0u32;
+    let compiler_host = (flags & 4u32) != 0u32;
+    let debugger_host = (flags & 8u32) != 0u32;
+    let compiler_only = compiler_host && !debugger_host;
+
+    crt_append_runtime_file(root, "runtime/foundation/unit.dew", out_packed);
+    crt_append_runtime_file(root, "runtime/foundation/native_memory.dew", out_packed);
+    crt_append_compiler_core(root, out_packed);
+    if !compiler_only {
+        crt_append_shared_modules(root, out_packed);
+    }
+    crt_append_runtime_file(root, "runtime/checked/native.dew", out_packed);
+    if is_macos {
+        crt_append_runtime_file(root, "runtime/checked/macos.dew", out_packed);
+        crt_append_runtime_file(root, "runtime/foundation/macos_platform.dew", out_packed);
+        crt_append_runtime_file(root, "runtime/checked/desktop_memory.dew", out_packed);
+    } else {
+        crt_append_runtime_file(root, "runtime/checked/windows.dew", out_packed);
+        crt_append_runtime_file(root, "runtime/foundation/windows_platform.dew", out_packed);
+        crt_append_runtime_file(root, "runtime/checked/desktop_memory.dew", out_packed);
+        crt_append_runtime_file(root, "runtime/foundation/windows_arguments.dew", out_packed);
+    }
+    if !compiler_only {
+        if is_macos {
+            crt_append_runtime_file(root, "runtime/checked/stdlib_io_macos.dew", out_packed);
+            crt_append_runtime_file(root, "runtime/checked/files.dew", out_packed);
+            crt_append_runtime_file(root, "runtime/checked/net_macos.dew", out_packed);
+            crt_append_runtime_file(root, "runtime/checked/tls_unsupported.dew", out_packed);
+            crt_append_runtime_file(root, "runtime/checked/stdlib_proc_macos.dew", out_packed);
+        } else {
+            crt_append_runtime_file(root, "runtime/checked/stdlib_io_windows.dew", out_packed);
+            crt_append_runtime_file(root, "runtime/checked/files.dew", out_packed);
+            crt_append_runtime_file(root, if windows_net { "runtime/checked/net_windows.dew" } else { "runtime/checked/net_unsupported.dew" }, out_packed);
+            crt_append_runtime_file(root, "runtime/checked/tls_unsupported.dew", out_packed);
+            crt_append_runtime_file(root, "runtime/checked/stdlib_proc_windows.dew", out_packed);
+        }
+    }
+    if compiler_host {
+        crt_append_driver_sources(root, if is_macos { "runtime/driver/macos.dew" } else { "runtime/driver/windows.dew" }, out_packed);
+        if is_macos {
+            crt_append_runtime_file(root, "runtime/driver/test_command.dew", out_packed);
+        }
+    }
+    if debugger_host {
+        crt_append_runtime_file(root, if is_macos { "dewbug/native/macos_mach_host.dew" } else { "dewbug/native/windows_debug_host.dew" }, out_packed);
+    }
+    if tasks {
+        crt_append_runtime_file(root, "runtime/checked/tasks.dew", out_packed);
+        crt_append_runtime_file(root, if is_macos { "runtime/checked/tasks_macos.dew" } else { "runtime/checked/tasks_windows.dew" }, out_packed);
+    }
+    if inspect {
+        crt_append_runtime_file(root, "runtime/checked/debug_inspect.dew", out_packed);
+        if tasks {
+            crt_append_runtime_file(root, "runtime/checked/debug_tasks.dew", out_packed);
+            crt_append_runtime_file(root, "runtime/checked/tasks_inspect.dew", out_packed);
+            let lay_path: Array<U8> = [];
+            if !do_write_debug_layout_dew(cache, &lay_path) { return false; }
+            cli_pack_push_bytes(out_packed, &lay_path);
+        }
+    }
+    true
+}
+
+fn ld_compile_checked_desktop(
+    root: Ref<Array<U8>>,
+    compiler: Ref<Array<U8>>,
+    arch: Ref<Array<U8>>,
+    packed_opts: Ref<Array<U8>>,
+    prep_bits: U32,
+    desktop_bits: U32, // bit 0 = is_macos, bit 1 = windows_net
+    out_obj: Ref<Array<U8>>
+) -> Bool {
+    let is_macos = (desktop_bits & 1u32) != 0u32;
+    let windows_net = (desktop_bits & 2u32) != 0u32;
+    let cache: Array<U8> = [];
+    if !crt_cache_dir(root, "dew-runtime-native", &cache) { return false; }
+
+    let files: Array<U8> = [];
+    if !ld_collect_desktop_runtime_sources(root, &cache, is_macos, prep_bits, windows_net, &files) { return false; }
+
+    let flags = prep_bits & 255u32;
+    let tasks = (prep_bits & 256u32) != 0u32;
+    let has_debug = (prep_bits & 2048u32) != 0u32;
+    let inspect = (prep_bits & 4096u32) != 0u32;
+    let dbg_opt = (prep_bits & 8192u32) != 0u32;
+    let bench_stats = (flags & 32u32) != 0u32;
+    let vectors_off = (flags & 128u32) != 0u32;
+
+    let rt_target: Array<U8> = [];
+    if !ln_get_first_tagged(packed_opts, u8_from_u32_trunc('Y'), &rt_target) {
+        let _ = cli_buf_append(&rt_target, arch);
+    }
+    let prefix_maps: Array<U8> = [];
+    if has_debug {
+        ln_collect_tagged(packed_opts, u8_from_u32_trunc('D'), &prefix_maps);
+    }
+
+    var h = crt_hash_compiler_identity(CRT_FNV1A_OFFSET, compiler);
+    h = cli_fnv1a64_str(h, if is_macos { "macos" } else { "windows" });
+    h = cli_fnv1a64_step(h, &rt_target);
+    h = (h ^ u32_pair(flags, prep_bits ^ (desktop_bits << 28u32))) * CRT_FNV1A_PRIME;
+    if has_debug && prefix_maps.length > 0u32 {
+        h = cli_fnv1a64_step(h, &prefix_maps);
+    }
+    let nf = cli_pack_count(&files);
+    let fpath: Array<U8> = [];
+    var i = 0u32;
+    while i < nf {
+        cli_buf_clear(&fpath);
+        if cli_pack_get(&files, i, &fpath) { h = crt_hash_file(h, &fpath, true); }
+        i = i + 1u32;
+    }
+
+    let name: Array<U8> = [];
+    bytes_append_string(&name, if is_macos { "rt-macos-" } else { "rt-windows-" });
+    cli_buf_append(&name, arch);
+    name.push(u8_from_u32_trunc('-'));
+    cli_append_hex64(&name, h);
+    bytes_append_string(&name, ".o");
+    path_join(&cache, &name, out_obj);
+
+    if cli_file_exists(out_obj) && cli_file_size(out_obj) >= 64u64 { return true; }
+
+    let tmp: Array<U8> = [];
+    cli_buf_append(&tmp, out_obj);
+    bytes_append_string(&tmp, ".tmp.");
+    let _ = append_u32_decimal(&tmp, process_pid());
+
+    let argv: Array<U8> = [];
+    argv_push_bytes(&argv, compiler);
+    let tf: Array<U8> = [];
+    bytes_append_string(&tf, "-Dtarget=");
+    cli_buf_append(&tf, &rt_target);
+    argv_push_bytes(&argv, &tf);
+    argv_push_str(&argv, if vectors_off { "-Dvectors_enabled=false" } else { "-Dvectors_enabled=true" });
+    argv_push_str(&argv, if is_macos { "-Dos=macos" } else { "-Dos=windows" });
+    if bench_stats { argv_push_str(&argv, "-Dbench_stats=true"); }
+    if tasks { argv_push_str(&argv, "-Dtasks_enabled=true"); }
+    if inspect { argv_push_str(&argv, "-Ddebug_inspection=true"); }
+    if has_debug {
+        argv_push_str(&argv, if dbg_opt { "--opt=release" } else { "--opt=debug" });
+        argv_push_str(&argv, "--debug-info=line");
+        argv_push_str(&argv, "--debug-runtime=off");
+        let np = cli_pack_count(&prefix_maps);
+        var pi = 0u32;
+        while pi < np {
+            cli_buf_clear(&fpath);
+            if cli_pack_get(&prefix_maps, pi, &fpath) {
+                cli_buf_clear(&tf);
+                bytes_append_string(&tf, "--debug-prefix-map=");
+                cli_buf_append(&tf, &fpath);
+                argv_push_bytes(&argv, &tf);
+            }
+            pi = pi + 1u32;
+        }
+        if inspect && tasks {
+            cli_buf_clear(&tf);
+            bytes_append_string(&tf, "--debug-prefix-map=");
+            cli_buf_append(&tf, &cache);
+            bytes_append_string(&tf, "=<dew-generated>");
+            argv_push_bytes(&argv, &tf);
+        }
+    }
+    i = 0u32;
+    while i < nf {
+        cli_buf_clear(&fpath);
+        if cli_pack_get(&files, i, &fpath) { argv_push_bytes(&argv, &fpath); }
+        i = i + 1u32;
+    }
+
+    let res = process_run_to_file(compiler, &argv, root, &tmp);
+    if res.spawn_err != 0 || res.exit_code != 0 {
+        let _ = cli_unlink_file(&tmp);
+        return false;
+    }
+    if !cli_rename_path(&tmp, out_obj) {
+        let _ = cli_unlink_file(&tmp);
+        return false;
+    }
+    true
+}
+
+fn ld_emit_prefixed_zero(out: Ref<Array<U8>>, is_macos: Bool, sym: String, nbytes: U32) -> Unit {
+    let pfx = if is_macos { "_" } else { "" };
+    bytes_append_string(out, ".balign 64\n.globl ");
+    bytes_append_string(out, pfx);
+    bytes_append_string(out, sym);
+    out.push(u8_from_u32_trunc('\n'));
+    bytes_append_string(out, pfx);
+    bytes_append_string(out, sym);
+    bytes_append_string(out, ":\n.zero ");
+    let _ = append_u32_decimal(out, nbytes);
+    out.push(u8_from_u32_trunc('\n'));
+}
+
+fn ld_emit_prefixed_bytes(out: Ref<Array<U8>>, is_macos: Bool, sym: String, data: Ref<Array<U8>>) -> Unit {
+    let pfx = if is_macos { "_" } else { "" };
+    bytes_append_string(out, ".globl ");
+    bytes_append_string(out, pfx);
+    bytes_append_string(out, sym);
+    out.push(u8_from_u32_trunc('\n'));
+    bytes_append_string(out, pfx);
+    bytes_append_string(out, sym);
+    bytes_append_string(out, ":\n");
+    ldd_emit_bytes_asm(out, data, 0u32, data.length);
+}
+
+fn ld_write_desktop_storage_asm(
+    root: Ref<Array<U8>>,
+    is_macos: Bool,
+    prep_bits: U32,
+    out_asm: Ref<Array<U8>>
+) -> Bool {
+    let flags = prep_bits & 255u32;
+    let tasks = (prep_bits & 256u32) != 0u32;
+    let inspect = (prep_bits & 4096u32) != 0u32;
+    let compiler_host = (flags & 4u32) != 0u32;
+    let debugger_host = (flags & 8u32) != 0u32;
+    let compiler_only = compiler_host && !debugger_host;
+
+    let s: Array<U8> = [];
+    bytes_append_string(&s, ".bss\n");
+    ld_emit_prefixed_zero(&s, is_macos, "dd_checked_state", CRT_CHECKED_STATE_BYTES + CRT_SCRATCH_SPARES_DESKTOP);
+    ld_emit_prefixed_zero(&s, is_macos, "dd_checked_stats_buffer", CRT_STATS_BUFFER_BYTES);
+    ld_emit_prefixed_zero(&s, is_macos, "dd_proc_args", CRT_PROC_ARGS_BYTES);
+    if !compiler_only {
+        ld_emit_prefixed_zero(&s, is_macos, "dd_fs_table", CRT_FS_TABLE_BYTES);
+        ld_emit_prefixed_zero(&s, is_macos, "dd_tls_table", CRT_TLS_TABLE_BYTES);
+        ld_emit_prefixed_zero(&s, is_macos, "dd_net_table", CRT_NET_TABLE_BYTES);
+        if !is_macos {
+            ld_emit_prefixed_zero(&s, is_macos, "dd_win_fs_handles", CRT_WIN_FS_HANDLES_BYTES);
+        }
+    }
+    if compiler_host {
+        ld_emit_prefixed_zero(&s, is_macos, "dh_options", CRT_OPTIONS_BYTES);
+    }
+    if tasks {
+        ld_emit_prefixed_zero(&s, is_macos, "dd_task_state", CRT_TASK_STATE_BYTES);
+    }
+    if inspect {
+        do_append_desktop_inspect_state(&s, is_macos);
+    }
+    bytes_append_string(&s, if is_macos { ".section __TEXT,__const\n.balign 8\n" } else { ".section .rdata,\"dr\"\n.balign 8\n" });
+
+    let diag: Array<U8> = [];
+    if !crt_build_diagnostic_records(root, &diag) { return false; }
+    ld_emit_prefixed_bytes(&s, is_macos, "dd_checked_messages", &diag);
+
+    let cmd_data: Array<U8> = [];
+    crt_build_command_data(&cmd_data);
+    ld_emit_prefixed_bytes(&s, is_macos, "dd_checked_command_data", &cmd_data);
+
+    if inspect {
+        do_append_desktop_inspect_descriptor(&s, tasks, is_macos);
+    }
+    if compiler_host {
+        let crec: Array<U8> = [];
+        if !crt_build_compiler_records(root, &crec) { return false; }
+        ld_emit_prefixed_bytes(&s, is_macos, "dh_text", &crec);
+        if is_macos {
+            let launcher_path: Array<U8> = [];
+            path_join_str(root, "scripts/compiler_test_command.py", &launcher_path);
+            let ldata: Array<U8> = [];
+            if cli_read_file_all(&launcher_path, &ldata) {
+                ldata.push(0u8);
+                ld_emit_prefixed_bytes(&s, is_macos, "dh_test_launcher", &ldata);
+            }
+        }
+    }
+    cli_write_file_all(out_asm, &s)
+}
+
+fn ld_push_desktop_defines(prep_bits: U32, work: Ref<Array<U8>>, argv: Ref<Array<U8>>) -> Unit {
+    let flags = prep_bits & 255u32;
+    let tasks = (prep_bits & 256u32) != 0u32;
+    let has_debug = (prep_bits & 2048u32) != 0u32;
+    let inspect = (prep_bits & 4096u32) != 0u32;
+    let compiler_host = (flags & 4u32) != 0u32;
+    argv_push_str(argv, "-DDEW_CHECKED_RUNTIME");
+    if has_debug { argv_push_str(argv, "-DDEW_DEBUG_UNWIND"); }
+    if compiler_host { argv_push_str(argv, "-DDEW_COMPILER_HOST"); }
+    if tasks { argv_push_str(argv, "-DDEW_TASKS"); }
+    if inspect {
+        do_push_inspect_asm_flags(work, argv);
+    }
+}
+
+fn ld_desktop_runtime_obj(
+    root: Ref<Array<U8>>,
+    clang: Ref<Array<U8>>,
+    arch: Ref<Array<U8>>,
+    work: Ref<Array<U8>>,
+    rt_elf_path: Ref<Array<U8>>,
+    is_macos: Bool,
+    prep_bits: U32,
+    out_obj: Ref<Array<U8>>
+) -> Bool {
+    let inspect = (prep_bits & 4096u32) != 0u32;
+    let machine = cli_arch_machine(arch);
+    let triple: Array<U8> = [];
+    cli_buf_append(&triple, arch);
+    bytes_append_string(&triple, if is_macos { "-apple-macos12" } else { "-windows-gnu" });
+
+    let cache_dir: Array<U8> = [];
+    path_dirname(rt_elf_path, &cache_dir);
+    let rt_base: Array<U8> = [];
+    path_basename(rt_elf_path, &rt_base);
+
+    var h = crt_hash_compiler_identity(CRT_FNV1A_OFFSET, clang);
+    h = cli_fnv1a64_step(h, &rt_base);
+    h = cli_fnv1a64_step(h, &triple);
+    h = (h ^ u32_pair(prep_bits & 65535u32, if is_macos { 11u32 } else { 22u32 })) * CRT_FNV1A_PRIME;
+
+    let cname: Array<U8> = [];
+    bytes_append_string(&cname, if is_macos { "desktop-rt-macos-" } else { "desktop-rt-windows-" });
+    cli_buf_append(&cname, arch);
+    cname.push(u8_from_u32_trunc('-'));
+    cli_append_hex64(&cname, h);
+    bytes_append_string(&cname, ".obj");
+    let cached: Array<U8> = [];
+    path_join(&cache_dir, &cname, &cached);
+
+    if !cli_file_exists(&cached) || cli_file_size(&cached) < 64u64 {
+        let elf_data: Array<U8> = [];
+        if !cli_read_file_all(rt_elf_path, &elf_data) { return false; }
+        if inspect {
+            if !do_wrap_desktop_runtime_elf(&elf_data) { return false; }
+        }
+        let rt_asm: Array<U8> = [];
+        let empty: Array<U8> = [];
+        if !ld_translate_elf_to_asm(&elf_data, machine, is_macos, 4u32, &empty, &rt_asm) {
+            return false;
+        }
+        let rt_s: Array<U8> = [];
+        path_join_str(work, "runtime.S", &rt_s);
+        if !cli_write_file_all(&rt_s, &rt_asm) { return false; }
+
+        let tmp: Array<U8> = [];
+        cli_buf_append(&tmp, &cached);
+        bytes_append_string(&tmp, ".tmp.");
+        let _ = append_u32_decimal(&tmp, process_pid());
+
+        let argv: Array<U8> = [];
+        argv_push_bytes(&argv, clang);
+        let tf: Array<U8> = [];
+        bytes_append_string(&tf, "--target=");
+        cli_buf_append(&tf, &triple);
+        argv_push_bytes(&argv, &tf);
+        ld_push_desktop_defines(prep_bits, work, &argv);
+        argv_push_str(&argv, "-c");
+        argv_push_bytes(&argv, &rt_s);
+        argv_push_str(&argv, "-o");
+        argv_push_bytes(&argv, &tmp);
+
+        let res = process_run(clang, &argv, root);
+        if res.spawn_err != 0 || res.exit_code != 0 {
+            let _ = cli_unlink_file(&tmp);
+            return false;
+        }
+        if !cli_rename_path(&tmp, &cached) {
+            let _ = cli_unlink_file(&tmp);
+            return false;
+        }
+    }
+
+    path_join_str(work, "runtime.obj", out_obj);
+    let data: Array<U8> = [];
+    if !cli_read_file_all(&cached, &data) { return false; }
+    cli_write_file_all(out_obj, &data)
+}
+
+fn ld_extra_input_needs_win_net(path: Ref<Array<U8>>, nm_override: Ref<Array<U8>>, machine: U32) -> Bool {
+    let info = el_inspect_object_streaming(path, machine);
+    if (info & 16u32) == 0u32 {
+        return (info & 256u32) != 0u32;
+    }
+    let nm: Array<U8> = [];
+    if !cli_find_opt_or_tool(nm_override, "NM", "llvm-nm", "nm", &nm) { return false; }
+    let argv: Array<U8> = [];
+    argv_push_bytes(&argv, &nm);
+    argv_push_str(&argv, "--undefined-only");
+    argv_push_str(&argv, "--just-symbol-name");
+    argv_push_bytes(&argv, path);
+    let cwd: Array<U8> = [];
+    bytes_append_string(&cwd, ".");
+    let out: Array<U8> = [];
+    let err: Array<U8> = [];
+    let res = process_capture(&nm, &argv, &cwd, &out, &err);
+    if res.spawn_err != 0 || res.exit_code != 0 { return false; }
+
+    let sym: Array<U8> = [];
+    var pos = 0u32;
+    while pos < out.length {
+        let pair = file_line(&out, pos);
+        if pair == 18446744073709551615u64 { break; }
+        let lend = u32_low(pair);
+        let next = u32_high(pair);
+        var s = pos;
+        while s < lend && (out[s] == u8_from_u32_trunc(' ') || out[s] == u8_from_u32_trunc('\t')) { s = s + 1u32; }
+        var e = lend;
+        while e > s && (out[e - 1u32] == u8_from_u32_trunc(' ') || out[e - 1u32] == u8_from_u32_trunc('\r') || out[e - 1u32] == u8_from_u32_trunc('\t')) { e = e - 1u32; }
+        if e > s {
+            cli_buf_clear(&sym);
+            let _ = cli_buf_append_slice(&sym, &out, s, e);
+            var start_off = 0u32;
+            if args_buf_starts_with(&sym, "__imp_") { start_off = 6u32; }
+            else if sym[0u32] == u8_from_u32_trunc('_') { start_off = 1u32; }
+            let rem = sym.length - start_off;
+            if ld_slice_starts_with(&sym, start_off, rem, "ds_tcp_") ||
+                ld_slice_starts_with(&sym, start_off, rem, "ds_net_") ||
+                ld_slice_starts_with(&sym, start_off, rem, "ds_http_") {
+                return true;
+            }
+        }
+        if next <= pos { break; }
+        pos = next;
+    }
+    false
+}
+
+fn ld_build_desktop_objects(
+    ctx: Ref<Array<U8>>, // root\0compiler\0arch\0work\0clang\0obj_path\0
+    packed_opts: Ref<Array<U8>>,
+    prep_bits: U32,
+    desktop_bits: U32, // bit 0 = is_macos, bit 1 = windows_net
+    out_objs: Ref<Array<U8>>
+) -> Bool {
+    let root: Array<U8> = [];
+    let compiler: Array<U8> = [];
+    let arch: Array<U8> = [];
+    let work: Array<U8> = [];
+    let clang: Array<U8> = [];
+    let obj_path: Array<U8> = [];
+    let _ = cli_pack_get(ctx, 0u32, &root);
+    let _ = cli_pack_get(ctx, 1u32, &compiler);
+    let _ = cli_pack_get(ctx, 2u32, &arch);
+    let _ = cli_pack_get(ctx, 3u32, &work);
+    let _ = cli_pack_get(ctx, 4u32, &clang);
+    let _ = cli_pack_get(ctx, 5u32, &obj_path);
+
+    let is_macos = (desktop_bits & 1u32) != 0u32;
+    let use_win_net = (desktop_bits & 2u32) != 0u32;
+    let flags = prep_bits & 255u32;
+    let tasks = (prep_bits & 256u32) != 0u32;
+    let inspect = (prep_bits & 4096u32) != 0u32;
+    let compiler_host = (flags & 4u32) != 0u32;
+    let debugger_host = (flags & 8u32) != 0u32;
+    let fixture_host = (flags & 64u32) != 0u32;
+    let compiler_only = compiler_host && !debugger_host;
+    let machine = cli_arch_machine(&arch);
+
+    let rt_elf: Array<U8> = [];
+    if !ld_compile_checked_desktop(&root, &compiler, &arch, packed_opts, prep_bits, desktop_bits, &rt_elf) {
+        cli_write_stderr_str("dew link: failed to compile desktop checked runtime\n");
+        return false;
+    }
+
+    if inspect {
+        if !do_write_desktop_mutation_wrappers(&work, is_macos) {
+            cli_write_stderr_str("dew link: failed to write desktop mutation wrappers\n");
+            return false;
+        }
+    }
+
+    // Translate application ELF -> program.S
+    let app_elf: Array<U8> = [];
+    if !cli_read_file_all(&obj_path, &app_elf) { return false; }
+    let test_entry: Array<U8> = [];
+    let _ = ln_get_first_tagged(packed_opts, u8_from_u32_trunc('T'), &test_entry);
+    var tr_opts = 0u32;
+    if fixture_host { tr_opts = tr_opts | 1u32; }
+    if compiler_host { tr_opts = tr_opts | 2u32; }
+    let prog_asm: Array<U8> = [];
+    if !ld_translate_elf_to_asm(&app_elf, machine, is_macos, tr_opts, &test_entry, &prog_asm) {
+        cli_write_stderr_str("dew link: failed to translate ELF object for desktop\n");
+        return false;
+    }
+    let prog_s: Array<U8> = [];
+    path_join_str(&work, "program.S", &prog_s);
+    if !cli_write_file_all(&prog_s, &prog_asm) { return false; }
+
+    let stor_s: Array<U8> = [];
+    path_join_str(&work, "checked-storage.S", &stor_s);
+    if !ld_write_desktop_storage_asm(&root, is_macos, prep_bits, &stor_s) {
+        cli_write_stderr_str("dew link: failed to generate desktop checked storage\n");
+        return false;
+    }
+
+    let rt_obj: Array<U8> = [];
+    if !ld_desktop_runtime_obj(&root, &clang, &arch, &work, &rt_elf, is_macos, prep_bits, &rt_obj) {
+        cli_write_stderr_str("dew link: failed to assemble desktop checked runtime\n");
+        return false;
+    }
+
+    // Build source list: program.S, storage, desktop_entry.S, bridge.S, platform stubs...
+    let sources: Array<U8> = [];
+    cli_pack_push_bytes(&sources, &prog_s);
+    cli_pack_push_bytes(&sources, &stor_s);
+    crt_append_runtime_file(&root, "runtime/checked/desktop_entry.S", &sources);
+    crt_append_runtime_file(&root, "runtime/bridge.S", &sources);
+    if is_macos {
+        if !compiler_only {
+            crt_append_runtime_file(&root, "runtime/checked/macos_abi.S", &sources);
+        }
+    } else {
+        crt_append_runtime_file(&root, "runtime/foundation/windows_abi.S", &sources);
+        if use_win_net {
+            crt_append_runtime_file(&root, "runtime/checked/windows_net_abi.S", &sources);
+        }
+        if debugger_host {
+            crt_append_runtime_file(&root, "dewbug/native/windows_debug_abi.S", &sources);
+        }
+    }
+    if tasks {
+        crt_append_runtime_file(&root, "runtime/checked/desktop_tasks.S", &sources);
+        crt_append_runtime_file(&root, "runtime/checked/task_options.S", &sources);
+    }
+    if fixture_host {
+        crt_append_runtime_file(&root, "scripts/native_callback_host.c", &sources);
+    }
+    if inspect {
+        crt_append_runtime_file(&root, "runtime/checked/desktop_debug.S", &sources);
+    }
+
+    let triple: Array<U8> = [];
+    bytes_append_string(&triple, "--target=");
+    cli_buf_append(&triple, &arch);
+    bytes_append_string(&triple, if is_macos { "-apple-macos12" } else { "-windows-gnu" });
+
+    let nsrc = cli_pack_count(&sources);
+    let src_p: Array<U8> = [];
+    let base: Array<U8> = [];
+    let stem: Array<U8> = [];
+    let obj_p: Array<U8> = [];
+    let argv: Array<U8> = [];
+    var si = 0u32;
+    while si < nsrc {
+        cli_buf_clear(&src_p);
+        if cli_pack_get(&sources, si, &src_p) {
+            cli_buf_clear(&base);
+            path_basename(&src_p, &base);
+            cli_buf_clear(&stem);
+            var dot = base.length;
+            var bi = base.length;
+            while bi > 0u32 {
+                bi = bi - 1u32;
+                if base[bi] == u8_from_u32_trunc('.') { dot = bi; break; }
+            }
+            let _ = cli_buf_append_slice(&stem, &base, 0u32, dot);
+            bytes_append_string(&stem, ".obj");
+            cli_buf_clear(&obj_p);
+            path_join(&work, &stem, &obj_p);
+
+            cli_buf_clear(&argv);
+            argv_push_bytes(&argv, &clang);
+            argv_push_bytes(&argv, &triple);
+            ld_push_desktop_defines(prep_bits, &work, &argv);
+            if path_has_suffix(&src_p, ".c") {
+                argv_push_str(&argv, "-std=c11");
+                argv_push_str(&argv, "-O2");
+                argv_push_str(&argv, "-Wall");
+                argv_push_str(&argv, "-Wextra");
+                argv_push_str(&argv, "-Werror");
+                argv_push_str(&argv, "-ffreestanding");
+                argv_push_str(&argv, "-fno-stack-protector");
+            }
+            argv_push_str(&argv, "-c");
+            argv_push_bytes(&argv, &src_p);
+            argv_push_str(&argv, "-o");
+            argv_push_bytes(&argv, &obj_p);
+            let res = process_run(&clang, &argv, &root);
+            if res.spawn_err != 0 || res.exit_code != 0 {
+                cli_write_stderr_str("dew link: failed to assemble desktop object\n");
+                return false;
+            }
+            cli_pack_push_bytes(out_objs, &obj_p);
+            if si == 0u32 {
+                cli_pack_push_bytes(out_objs, &rt_obj);
+            }
+        }
+        si = si + 1u32;
+    }
+    true
+}
+
+// ============================================================================
+// Section 3: Desktop linking (macOS Mach-O / --emit-macos-objects & Windows PE)
+// ============================================================================
+
+fn ld_publish_atomic(src: Ref<Array<U8>>, dst: Ref<Array<U8>>) -> Bool {
+    let dir: Array<U8> = [];
+    path_dirname(dst, &dir);
+    if !args_buf_eq_str(&dir, ".") { let _ = process_mkdir_p(&dir); }
+    let data: Array<U8> = [];
+    if !cli_read_file_all(src, &data) { return false; }
+    let pending: Array<U8> = [];
+    cli_buf_append(&pending, dst);
+    bytes_append_string(&pending, ".tmp.");
+    let _ = append_u32_decimal(&pending, process_pid());
+    if !cli_write_file_all(&pending, &data) {
+        let _ = cli_unlink_file(&pending);
+        return false;
+    }
+    if !platform_is_windows() {
+        let _ = process_chmod(&pending, 493u32); // 0755
+    }
+    if !cli_rename_path(&pending, dst) {
+        let _ = cli_unlink_file(&pending);
+        return false;
+    }
+    true
+}
+
+fn ld_copy_dir_recursive(src_dir: Ref<Array<U8>>, dst_dir: Ref<Array<U8>>) -> Bool {
+    if !process_mkdir_p(dst_dir) { return false; }
+    let dirs_s: Array<U8> = [];
+    let dirs_d: Array<U8> = [];
+    cli_pack_push_bytes(&dirs_s, src_dir);
+    cli_pack_push_bytes(&dirs_d, dst_dir);
+    let cur_s: Array<U8> = [];
+    let cur_d: Array<U8> = [];
+    let name: Array<U8> = [];
+    let child_s: Array<U8> = [];
+    let child_d: Array<U8> = [];
+    let blob: Array<U8> = [];
+    var idx = 0u32;
+    while idx < cli_pack_count(&dirs_s) {
+        cli_buf_clear(&cur_s);
+        cli_buf_clear(&cur_d);
+        let _ = cli_pack_get(&dirs_s, idx, &cur_s);
+        let _ = cli_pack_get(&dirs_d, idx, &cur_d);
+        let dh = rt_fs_readdir_open(0u32, &cur_s);
+        if dh <= 0i64 { return false; }
+        let handle = cli_u32_from_i64_nonneg(dh);
+        let entries: Array<U8> = [];
+        let kinds: Array<U32> = [];
+        while true {
+            cli_buf_clear(&name);
+            let r = rt_fs_readdir_next(handle, &name);
+            if r <= 0i64 { break; }
+            if !args_buf_eq_str(&name, ".") && !args_buf_eq_str(&name, "..") {
+                cli_pack_push_bytes(&entries, &name);
+                kinds.push(cli_u32_from_i64_nonneg(r >> 32i64));
+            }
+        }
+        let _ = rt_fs_close(handle);
+        var ei = 0u32;
+        while ei < kinds.length {
+            cli_buf_clear(&name);
+            let _ = cli_pack_get(&entries, ei, &name);
+            cli_buf_clear(&child_s);
+            cli_buf_clear(&child_d);
+            path_join(&cur_s, &name, &child_s);
+            path_join(&cur_d, &name, &child_d);
+            if kinds[ei] == 2u32 {
+                if !process_mkdir_p(&child_d) { return false; }
+                cli_pack_push_bytes(&dirs_s, &child_s);
+                cli_pack_push_bytes(&dirs_d, &child_d);
+            } else {
+                cli_buf_clear(&blob);
+                if !cli_read_file_all(&child_s, &blob) || !cli_write_file_all(&child_d, &blob) {
+                    return false;
+                }
+            }
+            ei = ei + 1u32;
+        }
+        idx = idx + 1u32;
+    }
+    true
+}
+
+fn ld_resolve_macos_sdk(packed_opts: Ref<Array<U8>>, root: Ref<Array<U8>>, out_sdk: Ref<Array<U8>>) -> Bool {
+    if ln_get_first_tagged(packed_opts, u8_from_u32_trunc('M'), out_sdk) && out_sdk.length > 0u32 {
+        return cli_is_dir(out_sdk);
+    }
+    if !args_buf_eq_str_val(platform_os(), "macos") {
+        cli_write_stderr_str("dew link: macOS linking requires --macos-sdk outside a native Darwin host\n");
+        return false;
+    }
+    let xcrun: Array<U8> = [];
+    if !process_find_str_in_path("xcrun", &xcrun) { return false; }
+    let argv: Array<U8> = [];
+    argv_push_bytes(&argv, &xcrun);
+    argv_push_str(&argv, "--sdk");
+    argv_push_str(&argv, "macosx");
+    argv_push_str(&argv, "--show-sdk-path");
+    let out: Array<U8> = [];
+    let err: Array<U8> = [];
+    let res = process_capture(&xcrun, &argv, root, &out, &err);
+    if res.spawn_err != 0 || res.exit_code != 0 { return false; }
+    var end = out.length;
+    while end > 0u32 && (out[end - 1u32] == u8_from_u32_trunc('\n') || out[end - 1u32] == u8_from_u32_trunc('\r')) {
+        end = end - 1u32;
+    }
+    let _ = cli_buf_append_slice(out_sdk, &out, 0u32, end);
+    out_sdk.length > 0u32
+}
+
+fn args_buf_eq_str_val(a: String, b: String) -> Bool {
+    if a.len != b.len { return false; }
+    var i = 0u32;
+    while i < a.len {
+        if a[i] != b[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn ld_macos_locality_order(obj_path: Ref<Array<U8>>, machine: U32, work: Ref<Array<U8>>, out_order: Ref<Array<U8>>) -> Bool {
+    let elf: Array<U8> = [];
+    if !cli_read_file_all(obj_path, &elf) || elf.length < 64u32 { return false; }
+    let shoff_64 = binbuf_read_u64_le(&elf, 40u32);
+    if u32_high(shoff_64) != 0u32 { return false; }
+    let shoff = u32_low(shoff_64);
+    let shnum = u32_from_u16(binbuf_read_u16_le(&elf, 60u32));
+    let shstr_i = u32_from_u16(binbuf_read_u16_le(&elf, 62u32));
+    if shnum == 0u32 || shstr_i >= shnum || shoff > elf.length || shnum > (elf.length - shoff) / 64u32 { return false; }
+    let ss_off_64 = binbuf_read_u64_le(&elf, shoff + shstr_i * 64u32 + 24u32);
+    let ss_sz_64 = binbuf_read_u64_le(&elf, shoff + shstr_i * 64u32 + 32u32);
+    if u32_high(ss_off_64) != 0u32 || u32_high(ss_sz_64) != 0u32 { return false; }
+    let ss_off = u32_low(ss_off_64);
+    let ss_sz = u32_low(ss_sz_64);
+    if ss_off > elf.length || ss_sz > elf.length - ss_off { return false; }
+    let shstr: Array<U8> = [];
+    let _ = binbuf_write_slice(&shstr, &elf, ss_off, ss_sz);
+
+    let loc_idxs: Array<U32> = [];
+    var sym_i = 4294967295u32;
+    var str_i = 4294967295u32;
+    var i = 0u32;
+    while i < shnum {
+        let nm = binbuf_read_u32_le(&elf, shoff + i * 64u32);
+        let nl = ld_cstr_len(&shstr, nm);
+        if ld_slice_starts_with(&shstr, nm, nl, ".text.locality.") { loc_idxs.push(i); }
+        else if ld_slice_eq_str(&shstr, nm, nl, ".symtab") { sym_i = i; }
+        else if ld_slice_eq_str(&shstr, nm, nl, ".strtab") { str_i = i; }
+        i = i + 1u32;
+    }
+    if loc_idxs.length == 0u32 || sym_i == 4294967295u32 || str_i == 4294967295u32 { return false; }
+
+    // Sort loc_idxs by section name
+    var k = 1u32;
+    while k < loc_idxs.length {
+        let cur = loc_idxs[k];
+        let cnm = binbuf_read_u32_le(&elf, shoff + cur * 64u32);
+        let cl = ld_cstr_len(&shstr, cnm);
+        var j = k;
+        while j > 0u32 {
+            let pv = loc_idxs[j - 1u32];
+            let pnm = binbuf_read_u32_le(&elf, shoff + pv * 64u32);
+            let pl = ld_cstr_len(&shstr, pnm);
+            if ld_buf_cmp_slices(&shstr, pnm, pl, cnm, cl) <= 0 { break; }
+            loc_idxs[j] = pv;
+            j = j - 1u32;
+        }
+        loc_idxs[j] = cur;
+        k = k + 1u32;
+    }
+
+    let sym_off_64 = binbuf_read_u64_le(&elf, shoff + sym_i * 64u32 + 24u32);
+    let sym_sz_64 = binbuf_read_u64_le(&elf, shoff + sym_i * 64u32 + 32u32);
+    let str_off_64 = binbuf_read_u64_le(&elf, shoff + str_i * 64u32 + 24u32);
+    let str_sz_64 = binbuf_read_u64_le(&elf, shoff + str_i * 64u32 + 32u32);
+    if u32_high(sym_off_64) != 0u32 || u32_high(sym_sz_64) != 0u32 || u32_high(str_off_64) != 0u32 || u32_high(str_sz_64) != 0u32 { return false; }
+    let sym_off = u32_low(sym_off_64);
+    let sym_sz = u32_low(sym_sz_64);
+    let str_off = u32_low(str_off_64);
+    let str_sz = u32_low(str_sz_64);
+    if sym_off > elf.length || sym_sz > elf.length - sym_off || str_off > elf.length || str_sz > elf.length - str_off { return false; }
+
+    let order: Array<U8> = [];
+    let nsym = sym_sz / 24u32;
+    var li = 0u32;
+    while li < loc_idxs.length {
+        let sec = loc_idxs[li];
+        var si = 1u32;
+        while si < nsym {
+            let so = sym_off + si * 24u32;
+            let st_info = u32_from_u8(elf[so + 4u32]);
+            let st_shndx = u32_from_u16(binbuf_read_u16_le(&elf, so + 6u32));
+            if st_shndx == sec && st_info == 18u32 {
+                let st_name = binbuf_read_u32_le(&elf, so);
+                let sl = ld_cstr_len(&elf, str_off + st_name);
+                if sl > 0u32 && str_off + st_name + sl <= elf.length {
+                    let _ = binbuf_write_u8(&order, u8_from_u32_trunc('_'));
+                    let _ = binbuf_write_slice(&order, &elf, str_off + st_name, sl);
+                    let _ = binbuf_write_u8(&order, u8_from_u32_trunc('\n'));
+                }
+            }
+            si = si + 1u32;
+        }
+        li = li + 1u32;
+    }
+    if order.length == 0u32 { return false; }
+    path_join_str(work, "locality.order", out_order);
+    cli_write_file_all(out_order, &order)
+}
+
+pub fn ld_desktop_symbols_path(out_path: Ref<Array<U8>>, is_macos: Bool, out_sym: Ref<Array<U8>>) -> Unit {
+    cli_buf_clear(out_sym);
+    if is_macos {
+        let _ = cli_buf_append(out_sym, out_path);
+        bytes_append_string(out_sym, ".dSYM");
+        return;
+    }
+    var dot = out_path.length;
+    var i = out_path.length;
+    while i > 0u32 {
+        i = i - 1u32;
+        let c = out_path[i];
+        if c == u8_from_u32_trunc('/') || c == u8_from_u32_trunc('\\') { break; }
+        if c == u8_from_u32_trunc('.') { dot = i; break; }
+    }
+    let _ = cli_buf_append_slice(out_sym, out_path, 0u32, dot);
+    bytes_append_string(out_sym, ".pdb");
+}
+
+pub fn ld_link_desktop(
+    root: Ref<Array<U8>>,
+    compiler: Ref<Array<U8>>,
+    meta_packed: Ref<Array<U8>>,
+    packed_opts: Ref<Array<U8>>,
+    flags: U32
+) -> I32 {
+    let platform: Array<U8> = [];
+    let obj_path: Array<U8> = [];
+    let out_path: Array<U8> = [];
+    let _ = cli_pack_get(meta_packed, 0u32, &platform);
+    let _ = cli_pack_get(meta_packed, 1u32, &obj_path);
+    let _ = cli_pack_get(meta_packed, 2u32, &out_path);
+
+    // Protect aliased inputs BEFORE any early return so caller cannot unlink an aliased input on error.
+    if !ln_protect_output(&out_path, &obj_path, compiler, packed_opts, false) {
+        return 3;
+    }
+
+    let is_macos = args_buf_starts_with(&platform, "macos-");
+    let is_win = args_buf_starts_with(&platform, "windows-");
+    if !is_macos && !is_win {
+        cli_write_stderr_str("dew link: unsupported desktop platform\n");
+        return 2;
+    }
+    let arch: Array<U8> = [];
+    let _ = cli_buf_append_slice(&arch, &platform, if is_macos { 6u32 } else { 8u32 }, platform.length);
+    let machine = cli_arch_machine(&arch);
+    if machine != 62u32 && machine != 183u32 {
+        cli_write_stderr_str("dew link: unsupported desktop architecture\n");
+        return 2;
+    }
+
+    let compiler_host = (flags & 4u32) != 0u32;
+    let debugger_host = (flags & 8u32) != 0u32;
+    let emit_macos_objs = (flags & 16u32) != 0u32;
+
+    if compiler_host && is_win && machine == 183u32 {
+        cli_write_stderr_str("dew link: the compiler driver does not support this platform\n");
+        return 1;
+    }
+
+    // Validate test/bench entry rules
+    let tmp_opt: Array<U8> = [];
+    if ln_get_first_tagged(packed_opts, u8_from_u32_trunc('B'), &tmp_opt) {
+        cli_write_stderr_str("dew link: native --bench-entry currently requires a Linux target\n");
+        return 1;
+    }
+    let inspect_flags = machine | (if compiler_host { 65536u32 } else { 0u32 });
+    let info = el_inspect_object_streaming(&obj_path, inspect_flags);
+    if (info & 16u32) != 0u32 {
+        cli_write_stderr_str("dew link: could not read compiled object\n");
+        return 1;
+    }
+    if (info & 128u32) != 0u32 {
+        cli_write_stderr_str("dew link: native object must use task spawn and join together\n");
+        return 1;
+    }
+    if !ln_validate_entry_opts(&obj_path, machine, packed_opts, false) {
+        return 1;
+    }
+
+    // Resolve foreign externs (with macOS _ prefix!)
+    let eff_opts: Array<U8> = [];
+    let _ = cli_buf_append(&eff_opts, packed_opts);
+    let ext_flags = inspect_flags | (if is_macos { 131072u32 } else { 0u32 });
+    let ext_rc = ln_resolve_foreign_externs(&obj_path, &platform, packed_opts, ext_flags, &eff_opts);
+    if ext_rc < 0 { return 1; }
+    if is_win && ((flags & 1u32) != 0u32 || ext_rc == 1) {
+        cli_write_stderr_str("dew link: --libc is not supported on Windows /nodefaultlib builds; link CRT libraries explicitly with --link-lib or --link-object\n");
+        return 1;
+    }
+
+    let foreign_objs: Array<U8> = [];
+    ln_collect_tagged(&eff_opts, u8_from_u32_trunc('O'), &foreign_objs);
+    if emit_macos_objs && (!is_macos || cli_pack_count(&foreign_objs) > 0u32) {
+        cli_write_stderr_str("dew link: macOS object bundles require a macOS input without separate foreign objects\n");
+        return 1;
+    }
+
+    // Check output aliasing (including desktop symbols .dSYM / .pdb when debug info is present!)
+    let has_dew_debug = (info & 64u32) != 0u32;
+    if !ln_protect_output(&out_path, &obj_path, compiler, &eff_opts, false) {
+        return 3; // special code: aliased input, MUST NOT unlink out_path!
+    }
+    var dbg_bits = 0u32;
+    if has_dew_debug {
+        let dbg_raw: Array<U8> = [];
+        if !el_read_section_streaming(&obj_path, machine, ".dew.debug", &dbg_raw) {
+            cli_write_stderr_str("dew link: could not read .dew.debug section\n");
+            return 1;
+        }
+        let dflags_i = de_native_debug_flags(&dbg_raw);
+        if dflags_i < 0 {
+            cli_write_stderr_str("dew link: invalid .dew.debug header or flags\n");
+            return 1;
+        }
+        let df = reinterpret::<U32>(dflags_i);
+        dbg_bits = 2048u32;
+        if (df & 8u32) != 0u32 { dbg_bits = dbg_bits | 4096u32; }
+        if (df & 16u32) != 0u32 { dbg_bits = dbg_bits | 8192u32; }
+        if !emit_macos_objs {
+            let sym_out: Array<U8> = [];
+            ld_desktop_symbols_path(&out_path, is_macos, &sym_out);
+            if !ln_protect_output(&sym_out, &obj_path, compiler, &eff_opts, false) {
+                return 3;
+            }
+        }
+    }
+
+    let clang_ovr: Array<U8> = [];
+    let _ = ln_get_first_tagged(&eff_opts, u8_from_u32_trunc('G'), &clang_ovr);
+    let clang: Array<U8> = [];
+    if !cli_find_opt_or_tool(&clang_ovr, "CLANG", "clang", "gcc", &clang) {
+        cli_write_stderr_str("dew link: missing clang for desktop link\n");
+        return 1;
+    }
+
+    let sdk: Array<U8> = [];
+    if is_macos && !emit_macos_objs {
+        if !ld_resolve_macos_sdk(&eff_opts, root, &sdk) { return 1; }
+    }
+
+    // Detect Windows network imports
+    let compiler_only = compiler_host && !debugger_host;
+    var windows_net = false;
+    if is_win && !compiler_only {
+        if (info & 256u32) != 0u32 {
+            windows_net = true;
+        } else {
+            let nm_ovr: Array<U8> = [];
+            let _ = ln_get_first_tagged(&eff_opts, u8_from_u32_trunc('N'), &nm_ovr);
+            let nfo = cli_pack_count(&foreign_objs);
+            let fp: Array<U8> = [];
+            var fi = 0u32;
+            while fi < nfo {
+                cli_buf_clear(&fp);
+                if cli_pack_get(&foreign_objs, fi, &fp) && ld_extra_input_needs_win_net(&fp, &nm_ovr, machine) {
+                    windows_net = true;
+                    break;
+                }
+                fi = fi + 1u32;
+            }
+        }
+    }
+
+    let work: Array<U8> = [];
+    if !cli_make_temp_dir("dew-desktop-", &work) {
+        cli_write_stderr_str("dew link: could not create temp directory\n");
+        return 1;
+    }
+
+    var prep_bits = (flags & 255u32) | dbg_bits;
+    if (info & 1u32) != 0u32 { prep_bits = prep_bits | 256u32; }
+    let desktop_bits = (if is_macos { 1u32 } else { 0u32 }) | (if windows_net { 2u32 } else { 0u32 });
+
+    let build_ctx: Array<U8> = [];
+    cli_pack_push_bytes(&build_ctx, root);
+    cli_pack_push_bytes(&build_ctx, compiler);
+    cli_pack_push_bytes(&build_ctx, &arch);
+    cli_pack_push_bytes(&build_ctx, &work);
+    cli_pack_push_bytes(&build_ctx, &clang);
+    cli_pack_push_bytes(&build_ctx, &obj_path);
+
+    let objects: Array<U8> = [];
+    if !ld_build_desktop_objects(&build_ctx, &eff_opts, prep_bits, desktop_bits, &objects) {
+        cli_remove_tree(&work);
+        return 1;
+    }
+
+    // --emit-macos-objects: stage Mach-O .obj files in output directory
+    if emit_macos_objs {
+        if cli_file_exists(&out_path) || cli_is_dir(&out_path) {
+            cli_write_stderr_str("dew link: --emit-macos-objects output directory already exists\n");
+            cli_remove_tree(&work);
+            return 1;
+        }
+        if !process_mkdir_p(&out_path) {
+            cli_remove_tree(&work);
+            return 1;
+        }
+        let nobj = cli_pack_count(&objects);
+        let op: Array<U8> = [];
+        let bn: Array<U8> = [];
+        let dst: Array<U8> = [];
+        let blob: Array<U8> = [];
+        var oi = 0u32;
+        while oi < nobj {
+            cli_buf_clear(&op);
+            if cli_pack_get(&objects, oi, &op) {
+                cli_buf_clear(&bn);
+                path_basename(&op, &bn);
+                cli_buf_clear(&dst);
+                path_join(&out_path, &bn, &dst);
+                cli_buf_clear(&blob);
+                if !cli_read_file_all(&op, &blob) || !cli_write_file_all(&dst, &blob) {
+                    cli_remove_tree(&work);
+                    return 1;
+                }
+            }
+            oi = oi + 1u32;
+        }
+        cli_remove_tree(&work);
+        return 0;
+    }
+
+    let raw_link_dirs: Array<U8> = [];
+    let link_libs: Array<U8> = [];
+    let link_args: Array<U8> = [];
+    ln_collect_tagged(&eff_opts, u8_from_u32_trunc('L'), &raw_link_dirs);
+    ln_collect_tagged(&eff_opts, u8_from_u32_trunc('l'), &link_libs);
+    ln_collect_tagged(&eff_opts, u8_from_u32_trunc('A'), &link_args);
+
+    // Normalize link_dirs and foreign_objs to absolute paths so `cwd = work` (Windows debug) works with relative CLI args.
+    let cwd: Array<U8> = [];
+    let _ = env_cwd(&cwd);
+    let link_dirs: Array<U8> = [];
+    let abs_foreign: Array<U8> = [];
+    let tmp_p: Array<U8> = [];
+    let norm_p: Array<U8> = [];
+    var ni = 0u32;
+    while ni < cli_pack_count(&raw_link_dirs) {
+        cli_buf_clear(&tmp_p);
+        if cli_pack_get(&raw_link_dirs, ni, &tmp_p) {
+            ln_normalize_abs_path(&cwd, &tmp_p, &norm_p);
+            cli_pack_push_bytes(&link_dirs, &norm_p);
+        }
+        ni = ni + 1u32;
+    }
+    ni = 0u32;
+    while ni < cli_pack_count(&foreign_objs) {
+        cli_buf_clear(&tmp_p);
+        if cli_pack_get(&foreign_objs, ni, &tmp_p) {
+            ln_normalize_abs_path(&cwd, &tmp_p, &norm_p);
+            cli_pack_push_bytes(&abs_foreign, &norm_p);
+        }
+        ni = ni + 1u32;
+    }
+
+    let out_base: Array<U8> = [];
+    path_basename(&out_path, &out_base);
+
+    if is_macos {
+        let staged_dir: Array<U8> = [];
+        path_join_str(&work, "linked", &staged_dir);
+        let _ = process_mkdir_p(&staged_dir);
+        let staged: Array<U8> = [];
+        path_join(&staged_dir, &out_base, &staged);
+
+        let order_file: Array<U8> = [];
+        let has_order = (info & 4u32) != 0u32 && ld_macos_locality_order(&obj_path, machine, &work, &order_file);
+
+        let on_darwin = args_buf_eq_str_val(platform_os(), "macos");
+        let argv: Array<U8> = [];
+        let link_bin: Array<U8> = [];
+        let tmp: Array<U8> = [];
+        if on_darwin {
+            cli_buf_append(&link_bin, &clang);
+            argv_push_bytes(&argv, &link_bin);
+            bytes_append_string(&tmp, "--target=");
+            cli_buf_append(&tmp, &arch);
+            bytes_append_string(&tmp, "-apple-macos12");
+            argv_push_bytes(&argv, &tmp);
+            argv_push_str(&argv, "-isysroot");
+            argv_push_bytes(&argv, &sdk);
+            argv_push_str(&argv, "-nostdlib");
+            if has_order {
+                argv_push_str(&argv, "-Wl,-order_file");
+                cli_buf_clear(&tmp);
+                bytes_append_string(&tmp, "-Wl,");
+                cli_buf_append(&tmp, &order_file);
+                argv_push_bytes(&argv, &tmp);
+            }
+        } else {
+            let lld_ovr: Array<U8> = [];
+            let _ = ln_get_first_tagged(&eff_opts, u8_from_u32_trunc('H'), &lld_ovr);
+            if !cli_find_opt_or_tool(&lld_ovr, "LLD", "lld", "ld64.lld", &link_bin) {
+                cli_write_stderr_str("dew link: missing lld for macOS cross-link\n");
+                cli_remove_tree(&work);
+                return 1;
+            }
+            let lld_base: Array<U8> = [];
+            let _ = path_basename(&link_bin, &lld_base);
+            argv_push_bytes(&argv, &link_bin);
+            if !args_buf_starts_with(&lld_base, "ld64.lld") {
+                argv_push_str(&argv, "-flavor");
+                argv_push_str(&argv, "darwin");
+            }
+            argv_push_str(&argv, "-arch");
+            argv_push_str(&argv, if machine == 183u32 { "arm64" } else { "x86_64" });
+            argv_push_str(&argv, "-platform_version");
+            argv_push_str(&argv, "macos");
+            argv_push_str(&argv, "12.0");
+            argv_push_str(&argv, "12.0");
+            argv_push_str(&argv, "-syslibroot");
+            argv_push_bytes(&argv, &sdk);
+            if has_order {
+                argv_push_str(&argv, "-order_file");
+                argv_push_bytes(&argv, &order_file);
+            }
+        }
+        ln_push_packed_into_argv(&objects, "", &argv);
+        ln_push_packed_into_argv(&abs_foreign, "", &argv);
+        ln_push_packed_into_argv(&link_dirs, "-L", &argv);
+        ln_push_packed_into_argv(&link_libs, "-l", &argv);
+        ln_push_packed_into_argv(&link_args, "", &argv);
+        argv_push_str(&argv, "-lSystem");
+        argv_push_str(&argv, "-o");
+        argv_push_bytes(&argv, &staged);
+        let empty_cwd: Array<U8> = [];
+        let res = process_run(&link_bin, &argv, &empty_cwd);
+        if res.spawn_err != 0 || res.exit_code != 0 {
+            cli_remove_tree(&work);
+            return if res.spawn_err != 0 { 1 } else { res.exit_code };
+        }
+
+        if has_dew_debug {
+            if on_darwin {
+                let ent_path: Array<U8> = [];
+                path_join_str(&work, "debug.entitlements", &ent_path);
+                let plist: Array<U8> = [];
+                bytes_append_string(&plist, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>com.apple.security.get-task-allow</key>\n\t<true/>\n</dict>\n</plist>\n");
+                let _ = cli_write_file_all(&ent_path, &plist);
+                let cs: Array<U8> = [];
+                if process_find_str_in_path("codesign", &cs) {
+                    let cargv: Array<U8> = [];
+                    argv_push_bytes(&cargv, &cs);
+                    argv_push_str(&cargv, "--force");
+                    argv_push_str(&cargv, "--sign");
+                    argv_push_str(&cargv, "-");
+                    argv_push_str(&cargv, "--entitlements");
+                    argv_push_bytes(&cargv, &ent_path);
+                    argv_push_bytes(&cargv, &staged);
+                    let r1 = process_run(&cs, &cargv, root);
+                    if r1.spawn_err != 0 || r1.exit_code != 0 { cli_remove_tree(&work); return 1; }
+                }
+            }
+            let dsym_ovr: Array<U8> = [];
+            let _ = ln_get_first_tagged(&eff_opts, u8_from_u32_trunc('U'), &dsym_ovr);
+            let dsymutil: Array<U8> = [];
+            if !cli_find_opt_or_tool(&dsym_ovr, "DSYMUTIL", "dsymutil", "llvm-dsymutil", &dsymutil) {
+                cli_write_stderr_str("dew link: missing dsymutil\n");
+                cli_remove_tree(&work);
+                return 1;
+            }
+            let staged_dsym: Array<U8> = [];
+            ld_desktop_symbols_path(&staged, true, &staged_dsym);
+            let dargv: Array<U8> = [];
+            argv_push_bytes(&dargv, &dsymutil);
+            argv_push_bytes(&dargv, &staged);
+            argv_push_str(&dargv, "-o");
+            argv_push_bytes(&dargv, &staged_dsym);
+            let dr = process_run(&dsymutil, &dargv, root);
+            if dr.spawn_err != 0 || dr.exit_code != 0 { cli_remove_tree(&work); return 1; }
+            let final_dsym: Array<U8> = [];
+            ld_desktop_symbols_path(&out_path, true, &final_dsym);
+            cli_remove_tree(&final_dsym);
+            if !ld_copy_dir_recursive(&staged_dsym, &final_dsym) { cli_remove_tree(&work); return 1; }
+        }
+        let ok = ld_publish_atomic(&staged, &out_path);
+        cli_remove_tree(&work);
+        return if ok { 0 } else { 1 };
+    }
+
+    // Windows PE/COFF linking via llvm-dlltool + lld -flavor link
+    let dll_ovr: Array<U8> = [];
+    let _ = ln_get_first_tagged(&eff_opts, u8_from_u32_trunc('V'), &dll_ovr);
+    let dlltool: Array<U8> = [];
+    if !cli_find_opt_or_tool(&dll_ovr, "LLVM_DLLTOOL", "llvm-dlltool", "", &dlltool) {
+        cli_write_stderr_str("dew link: missing llvm-dlltool for Windows link\n");
+        cli_remove_tree(&work);
+        return 1;
+    }
+    let lld_ovr: Array<U8> = [];
+    let _ = ln_get_first_tagged(&eff_opts, u8_from_u32_trunc('H'), &lld_ovr);
+    let lld: Array<U8> = [];
+    if !cli_find_opt_or_tool(&lld_ovr, "LLD", "lld", "lld-link", &lld) {
+        cli_write_stderr_str("dew link: missing lld for Windows link\n");
+        cli_remove_tree(&work);
+        return 1;
+    }
+
+    let dll_arch = if machine == 183u32 { "arm64" } else { "i386:x86-64" };
+    let k32_def: Array<U8> = [];
+    path_join_str(root, if debugger_host { "dewbug/native/kernel32_debug.def" } else { "runtime/foundation/kernel32.def" }, &k32_def);
+    let k32_lib: Array<U8> = [];
+    path_join_str(&work, "kernel32.lib", &k32_lib);
+    let dargv: Array<U8> = [];
+    argv_push_bytes(&dargv, &dlltool);
+    argv_push_str(&dargv, "-m");
+    argv_push_str(&dargv, dll_arch);
+    argv_push_str(&dargv, "-d");
+    argv_push_bytes(&dargv, &k32_def);
+    argv_push_str(&dargv, "-l");
+    argv_push_bytes(&dargv, &k32_lib);
+    let r_k32 = process_run(&dlltool, &dargv, root);
+    if r_k32.spawn_err != 0 || r_k32.exit_code != 0 { cli_remove_tree(&work); return 1; }
+
+    let ws2_lib: Array<U8> = [];
+    if windows_net {
+        let ws2_def: Array<U8> = [];
+        path_join_str(root, "runtime/foundation/ws2_32.def", &ws2_def);
+        path_join_str(&work, "ws2_32.lib", &ws2_lib);
+        cli_buf_clear(&dargv);
+        argv_push_bytes(&dargv, &dlltool);
+        argv_push_str(&dargv, "-m");
+        argv_push_str(&dargv, dll_arch);
+        argv_push_str(&dargv, "-d");
+        argv_push_bytes(&dargv, &ws2_def);
+        argv_push_str(&dargv, "-l");
+        argv_push_bytes(&dargv, &ws2_lib);
+        let r_ws2 = process_run(&dlltool, &dargv, root);
+        if r_ws2.spawn_err != 0 || r_ws2.exit_code != 0 { cli_remove_tree(&work); return 1; }
+    }
+
+    // Format Windows link libs (append .lib unless already ending in .lib case-insensitively)
+    let win_libs: Array<U8> = [];
+    let nl = cli_pack_count(&link_libs);
+    let litem: Array<U8> = [];
+    var li = 0u32;
+    while li < nl {
+        cli_buf_clear(&litem);
+        if cli_pack_get(&link_libs, li, &litem) {
+            let has_lib_ext = litem.length >= 4u32 &&
+                litem[litem.length - 4u32] == u8_from_u32_trunc('.') &&
+                (litem[litem.length - 3u32] == u8_from_u32_trunc('l') || litem[litem.length - 3u32] == u8_from_u32_trunc('L')) &&
+                (litem[litem.length - 2u32] == u8_from_u32_trunc('i') || litem[litem.length - 2u32] == u8_from_u32_trunc('I')) &&
+                (litem[litem.length - 1u32] == u8_from_u32_trunc('b') || litem[litem.length - 1u32] == u8_from_u32_trunc('B'));
+            if !has_lib_ext {
+                bytes_append_string(&litem, ".lib");
+            }
+            cli_pack_push_bytes(&win_libs, &litem);
+        }
+        li = li + 1u32;
+    }
+
+    let lld_base: Array<U8> = [];
+    let _ = path_basename(&lld, &lld_base);
+    let argv: Array<U8> = [];
+    argv_push_bytes(&argv, &lld);
+    if !args_buf_starts_with(&lld_base, "lld-link") {
+        argv_push_str(&argv, "-flavor");
+        argv_push_str(&argv, "link");
+    }
+    argv_push_str(&argv, "/entry:mainCRTStartup");
+    argv_push_str(&argv, "/subsystem:console");
+    argv_push_str(&argv, "/nodefaultlib");
+
+    let tmp: Array<U8> = [];
+    if has_dew_debug {
+        let linked_dir: Array<U8> = [];
+        path_join_str(&work, "linked", &linked_dir);
+        let _ = process_mkdir_p(&linked_dir);
+        let rel_staged: Array<U8> = [];
+        bytes_append_string(&rel_staged, "linked/");
+        cli_buf_append(&rel_staged, &out_base);
+        let rel_pdb: Array<U8> = [];
+        ld_desktop_symbols_path(&rel_staged, false, &rel_pdb);
+
+        bytes_append_string(&tmp, "/out:");
+        cli_buf_append(&tmp, &rel_staged);
+        argv_push_bytes(&argv, &tmp);
+        argv_push_str(&argv, "/debug:full");
+        argv_push_str(&argv, "/Brepro");
+        cli_buf_clear(&tmp);
+        bytes_append_string(&tmp, "/pdb:");
+        cli_buf_append(&tmp, &rel_pdb);
+        argv_push_bytes(&argv, &tmp);
+        argv_push_str(&argv, "/pdbaltpath:%_PDB%");
+        argv_push_str(&argv, "/pdbsourcepath:/dew-build");
+        ln_push_packed_into_argv(&link_dirs, "/LIBPATH:", &argv);
+        // Pass objects relative to `work` (their basenames!) for deterministic PDB paths!
+        let nobj = cli_pack_count(&objects);
+        let op: Array<U8> = [];
+        var oi = 0u32;
+        while oi < nobj {
+            cli_buf_clear(&op);
+            if cli_pack_get(&objects, oi, &op) {
+                cli_buf_clear(&tmp);
+                path_basename(&op, &tmp);
+                argv_push_bytes(&argv, &tmp);
+            }
+            oi = oi + 1u32;
+        }
+        ln_push_packed_into_argv(&abs_foreign, "", &argv);
+        ln_push_packed_into_argv(&win_libs, "", &argv);
+        argv_push_str(&argv, "kernel32.lib");
+        if windows_net { argv_push_str(&argv, "ws2_32.lib"); }
+        ln_push_packed_into_argv(&link_args, "", &argv);
+
+        let res = process_run(&lld, &argv, &work);
+        if res.spawn_err != 0 || res.exit_code != 0 {
+            cli_remove_tree(&work);
+            return if res.spawn_err != 0 { 1 } else { res.exit_code };
+        }
+        let abs_pdb: Array<U8> = [];
+        path_join(&work, &rel_pdb, &abs_pdb);
+        let final_pdb: Array<U8> = [];
+        ld_desktop_symbols_path(&out_path, false, &final_pdb);
+        let abs_staged: Array<U8> = [];
+        path_join(&work, &rel_staged, &abs_staged);
+        let ok = ld_publish_atomic(&abs_pdb, &final_pdb) && ld_publish_atomic(&abs_staged, &out_path);
+        cli_remove_tree(&work);
+        return if ok { 0 } else { 1 };
+    }
+
+    let staged: Array<U8> = [];
+    path_join(&work, &out_base, &staged);
+    bytes_append_string(&tmp, "/out:");
+    cli_buf_append(&tmp, &staged);
+    argv_push_bytes(&argv, &tmp);
+    ln_push_packed_into_argv(&link_dirs, "/LIBPATH:", &argv);
+    ln_push_packed_into_argv(&objects, "", &argv);
+    ln_push_packed_into_argv(&abs_foreign, "", &argv);
+    ln_push_packed_into_argv(&win_libs, "", &argv);
+    argv_push_bytes(&argv, &k32_lib);
+    if windows_net { argv_push_bytes(&argv, &ws2_lib); }
+    ln_push_packed_into_argv(&link_args, "", &argv);
+    let empty_cwd: Array<U8> = [];
+    let res = process_run(&lld, &argv, &empty_cwd);
+    if res.spawn_err != 0 || res.exit_code != 0 {
+        cli_remove_tree(&work);
+        return if res.spawn_err != 0 { 1 } else { res.exit_code };
+    }
+    let ok = ld_publish_atomic(&staged, &out_path);
+    cli_remove_tree(&work);
+    if ok { 0 } else { 1 }
+}

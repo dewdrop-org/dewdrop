@@ -32,7 +32,7 @@ A concise one-page reference for writing, compiling, and testing Dew.
 
 ./dew bench [--save base.json | --compare base.json]  # Run bench "..." { ... } blocks
 
-python3 scripts/link_native.py linux-x86_64 app.o app
+build/dewlink app.o -o app --os linux --target x86_64
 python3 scripts/link_wasm.py app.wasm app-wasi.wasm         # add --wasi2 for adapter-free WASI 0.2
 wasmtime run -W multi-memory=y app-wasi.wasm
 ```

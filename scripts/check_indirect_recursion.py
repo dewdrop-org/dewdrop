@@ -90,10 +90,8 @@ def check_acyclic(compiler: Path, runner: tuple[str, ...], directory: Path) -> N
         obj = directory / f"{name}.o"
         obj.write_bytes(native_object(compiler, name))
         executable = directory / name
-        linked = run([
-            sys.executable, ROOT / "scripts" / "link_native.py", "linux-x86_64", obj, executable,
-            "--runtime-dew", compiler,
-        ])
+        from native_link import dewlink_command
+        linked = run(dewlink_command("linux-x86_64", obj, executable, "--compiler", compiler))
         if linked.returncode:
             fail(name, "native link", linked)
         result = run([*runner, executable])

@@ -187,7 +187,8 @@ def main():
         probe_bin = work / "static_probe"
         with probe_obj.open("wb") as out:
             run((str(COMPILER), "-Dtarget=x86_64", str(probe_src)), stdout=out)
-        run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64", str(probe_obj), str(probe_bin)))
+        from native_link import dewlink_command
+        run(dewlink_command("linux-x86_64", probe_obj, probe_bin))
         elf_headers = run(("readelf", "-lW", str(probe_bin)), capture_output=True).stdout
         symbols = run(("readelf", "-sW", str(probe_bin)), capture_output=True).stdout
         check_freestanding(elf_headers, symbols)
@@ -218,8 +219,7 @@ def main():
                 str(ROOT / "stdlib/io.dew"),
                 str(ROOT / "stdlib/fs.dew"),
             ), stdout=out)
-        run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64",
-             str(mtime_obj), str(mtime_bin)), cwd=ROOT)
+        run(dewlink_command("linux-x86_64", mtime_obj, mtime_bin), cwd=ROOT)
         run((str(mtime_bin),), status=42, cwd=work)
         print("Linux statx modification-time mapping passed", flush=True)
 
@@ -250,8 +250,7 @@ def main():
                 str(ROOT / "stdlib/io.dew"),
                 str(ROOT / "stdlib/fs.dew"),
             ), stdout=out)
-        run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64",
-             str(sym_obj), str(sym_bin)), cwd=ROOT)
+        run(dewlink_command("linux-x86_64", sym_obj, sym_bin), cwd=ROOT)
         run((str(sym_bin),), status=42, cwd=work)
         if dir_link.is_symlink() or dir_link.exists():
             raise AssertionError("fs_remove_all left dir-link behind")
@@ -278,7 +277,7 @@ def main():
                     str(ROOT / "stdlib/fs.dew"),
                     str(ROOT / "stdlib/tls.dew"),
                 ), stdout=out)
-            run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64", str(tls_obj), str(tls_bin)))
+            run(dewlink_command("linux-x86_64", tls_obj, tls_bin))
             run((str(tls_bin),), status=42, cwd=work, timeout=15)
             print("Linux host OpenSSL TLS 1.3 (cert verify reject + custom CA + ALPN + streaming HTTPS) passed!", flush=True)
 

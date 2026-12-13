@@ -77,8 +77,10 @@ uint32_t increment(uint32_t value) { return value + delta; }
     package_fixture.write_text(fixture.read_text().replace(NAMESPACE, PACKAGE))
     child = work / "src"
     child.mkdir()
+    from native_link import dewlink_command
     link_wasm = (sys.executable, ROOT / "scripts/link_wasm.py")
-    link_native = (sys.executable, ROOT / "scripts/link_native.py", "linux-x86_64")
+    def link_native(obj, out, *extra, **kwargs):
+        return run(*dewlink_command("linux-x86_64", obj, out, *extra), **kwargs)
     config = wasmtime.Config()
     config.wasm_multi_memory = True
     engine = wasmtime.Engine(config)
@@ -98,7 +100,7 @@ uint32_t increment(uint32_t value) { return value + delta; }
     assert not stale_wasm.exists()
     stale_native = work / "stale-native"
     stale_native.write_bytes(b"stale")
-    run(*link_native, invalid, stale_native, status=1, capture_output=True)
+    link_native(invalid, stale_native, status=1, capture_output=True)
     assert not stale_native.exists()
 
     compiler = args.compiler.resolve()
@@ -121,11 +123,11 @@ uint32_t increment(uint32_t value) { return value + delta; }
     native_alias = work / "native-provider-alias.a"
     shutil.copyfile(archive, native_alias)
     native_before = native_alias.read_bytes()
-    run(*link_native, native, native_alias, "--link-object", native_alias,
-        status=1, capture_output=True)
+    link_native(native, native_alias, "--link-object", native_alias,
+                status=1, capture_output=True)
     assert native_alias.read_bytes() == native_before
-    unknown = run(*link_native, native, work / "app", "--lockfile", lockfile,
-                  "--link-object", archive, status=1, capture_output=True)
+    unknown = link_native(native, work / "app", "--lockfile", lockfile,
+                          "--link-object", archive, status=1, capture_output=True)
     assert b"no matching package in dew.lock" in unknown.stderr
     run(*link_wasm, raw, command, "--link-module", NAMESPACE, provider)
     assert run_wasi(engine, wasmtime.Module.from_file(engine, command), work) == (42, b"", b"")
@@ -138,7 +140,7 @@ uint32_t increment(uint32_t value) { return value + delta; }
 
     compile_source(package_fixture, "wasm32-unknown", raw)
     compile_source(package_fixture, "x86_64", native)
-    run(*link_native, native, work / "app", cwd=child)
+    link_native(native, work / "app", cwd=child)
     run(work / "app", status=42)
     run(*link_wasm, raw, command, "--lockfile", lockfile)
     assert run_wasi(engine, wasmtime.Module.from_file(engine, command), work) == (42, b"", b"")
@@ -147,7 +149,7 @@ uint32_t increment(uint32_t value) { return value + delta; }
     missing.write_text(package_fixture.read_text().replace('"observe"', '"missing-symbol"'))
     compile_source(missing, "wasm32-unknown", raw)
     compile_source(missing, "x86_64", native)
-    unresolved = run(*link_native, native, work / "app", "--lockfile", lockfile, status=1, capture_output=True)
+    unresolved = link_native(native, work / "app", "--lockfile", lockfile, status=1, capture_output=True)
     assert b"does not define required symbols: missing-symbol" in unresolved.stderr
     unresolved = run(*link_wasm, raw, command, "--lockfile", lockfile, status=1, capture_output=True)
     assert PACKAGE.encode() + b".missing-symbol" in unresolved.stderr
@@ -183,7 +185,7 @@ uint32_t increment(uint32_t value) { return value + delta; }
         }
         source.write_text(bindings[host] + main)
         compile_source(source, "x86_64", native)
-        unresolved = run(*link_native, native, work / "app", status=1, capture_output=True)
+        unresolved = link_native(native, work / "app", status=1, capture_output=True)
         assert f"unresolved native extern namespace {alias!r}".encode() in unresolved.stderr
         run(*link_wasm, raw, command)
         linked = wasmtime.Module.from_file(engine, command)

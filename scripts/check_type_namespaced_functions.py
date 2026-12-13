@@ -38,7 +38,8 @@ def compile_and_run_both(
 
     proc_nat = run([str(compiler), "-Dtarget=x86_64", *(str(s) for s in sources)])
     obj.write_bytes(proc_nat.stdout)
-    run([sys.executable, str(ROOT / "scripts" / "link_native.py"), "linux-x86_64", str(obj), str(exe), "--runtime-dew", str(compiler)])
+    from native_link import dewlink_command
+    run(dewlink_command("linux-x86_64", obj, exe, "--compiler", compiler))
     res_nat = run([str(exe)], check=False)
     if res_nat.returncode != expected_exit:
         raise AssertionError(
@@ -202,7 +203,8 @@ pub fn main() -> I32 {
     obj = tmp / "fnptr_ns.o"
     exe = tmp / "fnptr_ns.bin"
     obj.write_bytes(run([str(compiler), "-Dtarget=x86_64", str(fnptr_src)]).stdout)
-    run([sys.executable, str(ROOT / "scripts" / "link_native.py"), "linux-x86_64", str(obj), str(exe), "--runtime-dew", str(compiler)])
+    from native_link import dewlink_command
+    run(dewlink_command("linux-x86_64", obj, exe, "--compiler", compiler))
     run([str(exe)])
 
 

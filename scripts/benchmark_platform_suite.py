@@ -26,7 +26,6 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPILER = ROOT / "build" / "dewdrop-dew"
-LINK_NATIVE = ROOT / "scripts" / "link_native.py"
 MEASURE_SRC = ROOT / "scripts" / "measure_process.c"
 
 FANOUT_KERNEL = """
@@ -88,7 +87,8 @@ def run_checked(cmd: list[str], *, cwd: Path = ROOT, stdout_path: Path | None = 
 def build_dew_tool(target_arch: str, sources: list[str], out_bin: Path) -> Path:
     obj = out_bin.with_suffix(".o")
     run_checked([str(COMPILER), f"-Dtarget={target_arch}", "-Dos=linux", *sources], stdout_path=obj)
-    cmd = [sys.executable, str(LINK_NATIVE), "--runtime-dew", str(COMPILER), f"linux-{target_arch}", str(obj), str(out_bin)]
+    from native_link import dewlink_command
+    cmd = dewlink_command(f"linux-{target_arch}", obj, out_bin, "--compiler", COMPILER)
     run_checked(cmd)
     return out_bin
 

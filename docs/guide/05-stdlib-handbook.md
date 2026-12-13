@@ -488,7 +488,7 @@ Type: `pub opaque` `TlsStream`. Provides host-backed TLS with strict peer certif
 - **Connections:** `tls_supported()`, `tls_connect(host, port)`, `tls_connect_bytes(&host, port)`, `tls_connect_with_ca(host, port, &ca_pem, alpn)`, `tls_connect_custom(...)`, `tls_alpn(stream, &out)`, `tls_read`, `tls_write`, `tls_shutdown`, `tls_close`.
 - **Streams:** `tls_reader(stream)` and `tls_writer(stream)`.
 - **HTTPS:** `https_send(method, HttpsRequest, HttpsResponseOut) -> Result<U32, IoError>` and `https_send_follow(method, req, out, max_redirects)` (structured requests capturing both CRLF response headers and body, with case-insensitive `https_header_get`), plus `https_request` / `https_request_bytes` / `https_get`. `Ok(status)` is the server's HTTP status, including non-2xx responses. The helper appends up to `max_body` response bytes to `body_out`; a HEAD response appends none.
-- **Platform support & zero-libc preservation on Linux:** Host OpenSSL TLS is currently Linux-only; macOS and Windows link `tls_unsupported.dew` (`tls_supported() == false`). On Linux, `scripts/link_native.py` automatically links the host OpenSSL provider (`--host-tls`) **only** when `ds_tls_*` symbols are referenced; binaries that do not use TLS stay 100% static and zero-libc.
+- **Platform support & zero-libc preservation on Linux:** Host OpenSSL TLS is currently Linux-only; macOS and Windows link `tls_unsupported.dew` (`tls_supported() == false`). On Linux, `dewlink` automatically links the host OpenSSL provider (`--host-tls`) **only** when `ds_tls_*` symbols are referenced; binaries that do not use TLS stay 100% static and zero-libc.
 
 ```dew
 let empty: Array<U8> = []

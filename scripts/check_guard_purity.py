@@ -84,8 +84,9 @@ def check(compiler, arch, directory):
         artifact = directory / "pure.o"
         artifact.write_bytes(compiled.stdout)
         executable = directory / "pure"
-        subprocess.run([sys.executable, ROOT / "scripts/link_native.py", f"linux-{arch}", artifact, executable,
-                        "--runtime-dew", compiler], cwd=ROOT, timeout=30, check=True)
+        from native_link import dewlink_command
+        subprocess.run(dewlink_command(f"linux-{arch}", artifact, executable, "--compiler", compiler),
+                       cwd=ROOT, timeout=30, check=True)
         result = subprocess.run([executable], capture_output=True, timeout=5)
         if result.returncode != 42:
             raise AssertionError(f"{profile} pure guard returned {result.returncode}, expected 42")

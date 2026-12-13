@@ -42,13 +42,13 @@ def main():
                                  cwd=ROOT, stdout=out, stderr=subprocess.PIPE, timeout=60)
         if res.returncode != 0 or res.stderr:
             raise RuntimeError(f"build/dewdrop-dew failed ({res.returncode}): {res.stderr.decode(errors='replace')}")
-        link_cmd = [sys.executable, str(ROOT / "scripts/link_native.py"), args.platform,
-                    "--runtime-dew", str(args.compiler)]
+        from native_link import dewlink_command
+        extra = ["--compiler", str(args.compiler)]
         if use_host:
-            link_cmd.append("--debugger-host")
+            extra.append("--debugger-host")
         if args.emit_macos_objects:
-            link_cmd.append("--emit-macos-objects")
-        link_cmd.extend((str(obj), str(args.output)))
+            extra.append("--emit-macos-objects")
+        link_cmd = dewlink_command(args.platform, obj, args.output, *extra)
         subprocess.run(link_cmd, cwd=ROOT, check=True, timeout=60)
         if host == "linux":
             readelf = shutil.which("llvm-readelf") or shutil.which("readelf")

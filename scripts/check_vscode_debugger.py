@@ -12,8 +12,7 @@ import sys
 import tempfile
 import time
 
-from link_native import ROOT
-from native_link import C_FLAGS
+from native_link import C_FLAGS, ROOT
 from self_host_matrix import native_host_arch, native_host_os
 
 

@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BENCH_DIR = ROOT / "benchmarks" / "stdlib"
 BUILD_DIR = ROOT / "build" / "stdlib_benchmarks"
 COMPILER = ROOT / "build" / "dewdrop-dew"
-LINK_NATIVE = ROOT / "scripts" / "link_native.py"
+DEWLINK = ROOT / "build" / "dewlink"
 
 DEW_STDLIB_FILES = [
     "stdlib/types.dew",
@@ -130,12 +130,15 @@ def build_dew(src_files: list[Path], out_bin: Path, *, bench_stats: bool = False
     if r.returncode != 0:
         raise RuntimeError(f"Dew compile failed:\n{r.stderr.decode()}")
     link_cmd = [
-        sys.executable,
-        str(LINK_NATIVE),
-        "linux-x86_64",
+        str(DEWLINK),
         str(obj),
+        "-o",
         str(out_bin),
-        "--runtime-dew",
+        "--target",
+        "x86_64",
+        "--os",
+        "linux",
+        "--compiler",
         str(COMPILER),
     ]
     if bench_stats:

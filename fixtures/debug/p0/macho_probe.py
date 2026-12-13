@@ -5,7 +5,7 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
-from link_native import translated_assembly
+from native_link import translated_assembly
 
 
 def convert(input_path, output_path):

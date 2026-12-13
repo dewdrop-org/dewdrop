@@ -146,7 +146,8 @@ def main():
                 for target, output in (("x86_64", obj), ("wasm32-wasi", wasm_obj)):
                     with output.open("wb") as artifact:
                         run((compiler, f"-Dtarget={target}", source, *library_sources(name)), stdout=artifact)
-                run((sys.executable, ROOT / "scripts/link_native.py", "linux-x86_64", obj, native))
+                from native_link import dewlink_command
+                run(dewlink_command("linux-x86_64", obj, native, "--compiler", compiler))
                 run((sys.executable, ROOT / "scripts/link_wasm.py", wasm_obj, command, *link_flags))
                 run((native,), status=status, cwd=mod_work, timeout=15)
                 run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", *wasm_flags, command), status=status, cwd=mod_work, timeout=15)

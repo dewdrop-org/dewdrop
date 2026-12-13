@@ -52,17 +52,17 @@ check-proof-kernel: check-proofs
     done
 
 # Exercise production symbol, keyword and local binding lookup.
-check-name-resolution: self-host
+check-name-resolution: dewlink
     {{ quote(PYTHON) }} scripts/check_name_resolution.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_binding_growth.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ if os() + "/" + arch() == "linux/x86_64" { quote(PYTHON) + " scripts/check_short_name_key.py --compiler " + quote(SELF_HOST_EXE) } else { "echo 'Skipping the linked x86-64 short-name probe on this host'" } }}
 
 # Execute the Windows AArch64 frame layout inside a Linux QEMU calling harness.
-check-arm-saved-frame: self-host
+check-arm-saved-frame: dewlink
     {{ quote(PYTHON) }} scripts/check_arm_saved_frame.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Exercise record optimizer traces, initializer effects and generic-table growth on Linux.
-check-record-compiler: self-host check-proofs
+check-record-compiler: dewlink check-proofs
     {{ quote(PYTHON) }} scripts/check_lean_record_passes.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_lean_record_init.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_name_resolution.py --compiler {{ quote(SELF_HOST_EXE) }} --lean
@@ -79,7 +79,7 @@ check-call-compiler: dew check-proofs
     {{ quote(PYTHON) }} scripts/check_lean_recursion_runtime.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Check production token spans and fresh scalar artifacts against their source bytes.
-check-lexer-compiler: self-host check-proofs
+check-lexer-compiler: dewlink check-proofs
     {{ quote(PYTHON) }} scripts/check_lean_lexer.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_lean_lexer_scalar.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_expression_line_breaks.py --compiler {{ quote(SELF_HOST_EXE) }}
@@ -90,7 +90,7 @@ check-lexer-compiler: self-host check-proofs
     fi
 
 # Replay packed cache records and pre-encoding row relocation on a Linux compiler host.
-check-tape-compiler: self-host check-proofs
+check-tape-compiler: dewlink check-proofs
     {{ quote(PYTHON) }} scripts/check_tape_dispatch.py
     {{ quote(PYTHON) }} scripts/check_lean_tape_compaction.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_lean_tape_cache.py --compiler {{ quote(SELF_HOST_EXE) }}
@@ -129,11 +129,11 @@ check-proof-artifacts: dew check-proofs
     fi
 
 # Build and execute a fresh freestanding runtime foundation with no Zig commands.
-check-foundation *args: self-host
+check-foundation *args: dewlink
     {{ quote(PYTHON) }} scripts/check_foundation.py --dew-compiler {{ quote(SELF_HOST_EXE) }} {{ args }}
 
 # Run ordinary checked fixtures against the Dew serial runtime.
-check-checked-runtime *args: self-host
+check-checked-runtime *args: dewlink
     {{ quote(PYTHON) }} scripts/check_checked_runtime.py --dew {{ quote(SELF_HOST_EXE) }} {{ args }}
 
 # Regenerate stdlib/manifest.json from stdlib/*.dew.
@@ -160,13 +160,13 @@ check-encoders: self-host
         --compiler {{ quote(SELF_HOST_EXE) }} \
         --llvm-mc {{ quote(LLVM_MC) }} --llvm-objcopy {{ quote(LLVM_OBJCOPY) }}
 
-check-cross: self-host
+check-cross: dewlink
     {{ quote(PYTHON) }} scripts/check_cross.py --compiler {{ quote(SELF_HOST_EXE) }} --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }}
 
 check-wasm-runtime: self-host
     {{ quote(PYTHON) }} scripts/check_wasm_runtime.py --compiler {{ quote(SELF_HOST_EXE) }}
 
-check-desktop: self-host
+check-desktop: dewlink
     {{ quote(PYTHON) }} scripts/check_desktop_runtime.py --compiler {{ quote(SELF_HOST_EXE) }} \
         --runtime-dew {{ quote(SELF_HOST_EXE) }} --objdump {{ quote(OBJDUMP) }} \
         --readobj {{ quote(READOBJ) }} {{ wine_arg }}
@@ -187,9 +187,11 @@ self-host:
     if [[ -x "$output" && -f "$stamp" && "$(command cat "$stamp")" == "$spec" ]]; then
         outdated=false
         for source in justfile \
-            scripts/build_self_host.py scripts/link_native.py scripts/native_link.py \
+            scripts/build_self_host.py scripts/native_link.py \
             tooling/cli/checked_runtime.dew tooling/cli/link_native.dew \
-            scripts/checked_runtime.py scripts/link_checked_desktop.py \
+            tooling/cli/link_desktop.dew tooling/cli/link_desktop_debug.dew \
+            tooling/cli/dwarf_elf.dew tooling/cli/dwarf_obj.dew \
+            scripts/checked_runtime.py \
             scripts/debug_runtime_layout.py scripts/dwarf_elf.py scripts/dwarf_macho.py \
             scripts/codeview.py scripts/windows_unwind.py scripts/package_link.py \
             scripts/compiler_test_command.py scripts/self_host_matrix.py; do
@@ -232,15 +234,34 @@ self-host:
         if [[ -n "$linker" ]]; then
             mapfile -t sh_sources < <(sed 's|^|self_host/|' self_host/sources.txt)
             "$stages/seed$suffix" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage1.o"
-            "$linker" --compiler-host --target x86_64 --os linux --compiler "$stages/seed$suffix" "$stages/stage1.o" -o "$stages/stage1"
+            DEW_ROOT="$PWD" "$linker" --compiler-host --target x86_64 --os linux --compiler "$stages/seed$suffix" "$stages/stage1.o" -o "$stages/stage1"
             "$stages/stage1" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage2.o"
-            "$linker" --compiler-host --target x86_64 --os linux --compiler "$stages/stage1" "$stages/stage2.o" -o "$stages/stage2"
+            DEW_ROOT="$PWD" "$linker" --compiler-host --target x86_64 --os linux --compiler "$stages/stage1" "$stages/stage2.o" -o "$stages/stage2"
             "$stages/stage2" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage3.o"
-            "$linker" --compiler-host --target x86_64 --os linux --compiler "$stages/stage2" "$stages/stage3.o" -o "$stages/stage3"
+            DEW_ROOT="$PWD" "$linker" --compiler-host --target x86_64 --os linux --compiler "$stages/stage2" "$stages/stage3.o" -o "$stages/stage3"
         else
             {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/stage1" --dew-compiler "$stages/seed$suffix"
-            {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/stage2" --dew-compiler "$stages/stage1"
-            {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/stage3" --dew-compiler "$stages/stage2"
+            mapfile -t link_srcs < <(grep -v '^[[:space:]]*#' tooling/cli/sources_link.txt | grep -v '^[[:space:]]*$')
+            "$stages/stage1" -Dtarget=x86_64 -Dos=linux "${link_srcs[@]}" > "$stages/dewlink.o"
+            seed_linker="${DEW_SEED_LINKER:-}"
+            if [[ -z "$seed_linker" ]]; then
+                for cand in build/dewlink build/seed/dewlink "$(command -v dewlink 2>/dev/null || true)" "$HOME/.dewdrop/dewlink"; do
+                    if [[ -n "$cand" && -x "$cand" ]]; then
+                        seed_linker="$cand"
+                        break
+                    fi
+                done
+            fi
+            if [[ -z "$seed_linker" ]]; then
+                sh scripts/install.sh --dir "$PWD/build/seed" --no-modify-path
+                seed_linker="$PWD/build/seed/dewlink"
+            fi
+            DEW_ROOT="$PWD" "$seed_linker" "$stages/dewlink.o" -o "$stages/dewlink" --target x86_64 --os linux --compiler "$stages/stage1" --strip
+            mapfile -t sh_sources < <(sed 's|^|self_host/|' self_host/sources.txt)
+            "$stages/stage1" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage2.o"
+            DEW_ROOT="$PWD" "$stages/dewlink" --compiler-host --target x86_64 --os linux --compiler "$stages/stage1" "$stages/stage2.o" -o "$stages/stage2"
+            "$stages/stage2" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage3.o"
+            DEW_ROOT="$PWD" "$stages/dewlink" --compiler-host --target x86_64 --os linux --compiler "$stages/stage2" "$stages/stage3.o" -o "$stages/stage3"
         fi
         cmp -- "$stages/stage2" "$stages/stage3"
         mv -- "$stages/stage3" "$output"
@@ -293,8 +314,20 @@ _build-cli-tool name manifest bootstrap_link="false":
     if [[ -x build/dewlink ]]; then
         build/dewlink "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
     elif [[ {{ quote(bootstrap_link) }} == true ]]; then
-        {{ quote(PYTHON) }} scripts/link_native.py {{ quote(SELF_HOST_PLATFORM) }} "$tmp_obj" "$output.tmp" --runtime-dew {{ quote(SELF_HOST_EXE) }}
-        {{ quote(STRIP) }} {{ STRIP_FLAGS }} "$output.tmp" || true
+        seed_linker="${DEW_SEED_LINKER:-}"
+        if [[ -z "$seed_linker" ]]; then
+            for cand in build/seed/dewlink "$(command -v dewlink 2>/dev/null || true)" "$HOME/.dewdrop/dewlink"; do
+                if [[ -n "$cand" && -x "$cand" ]]; then
+                    seed_linker="$cand"
+                    break
+                fi
+            done
+        fi
+        if [[ -z "$seed_linker" ]]; then
+            sh scripts/install.sh --dir "$PWD/build/seed" --no-modify-path
+            seed_linker="$PWD/build/seed/dewlink"
+        fi
+        DEW_ROOT="$PWD" "$seed_linker" "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
     else
         echo "missing build/dewlink" >&2
         exit 1
@@ -400,7 +433,7 @@ release-linux: self-host
     mv "$temporary" "$output"
     printf 'built %s: %s -> %s bytes\n' "$output" "$(wc -c < "$input")" "$(wc -c < "$output")"
 
-check-self-host-native: self-host
+check-self-host-native: dewlink
     {{ quote(PYTHON) }} scripts/check_self_host_native.py --prepare-with {{ quote(SELF_HOST_EXE) }} --compiler {{ quote(SELF_HOST_EXE) }} \
         --report build/self-host-measurements.json
 
@@ -416,7 +449,7 @@ check-spills: dew
 check-diagnostics: dew
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_diagnostics.dew -- --compiler {{ quote(SELF_HOST_EXE) }}
 
-check-scoped-tasks: self-host
+check-scoped-tasks: dewlink
     {{ quote(PYTHON) }} scripts/check_scoped_tasks.py --compiler {{ quote(SELF_HOST_EXE) }} {{ wine_arg }}
 
 check-self-host-rebuild: self-host
@@ -426,37 +459,30 @@ check-self-host-rebuild: self-host
 
 check-self-host-native-rebuild: check-self-host-rebuild _link-self-host-rebuild check-self-host-parity _check-self-host-fp
 
-_link-self-host-rebuild:
+_link-self-host-rebuild: dewlink
     #!/usr/bin/env bash
     set -euo pipefail
     platform={{ quote(SELF_HOST_PLATFORM) }}
+    os_name="${platform%%-*}"
     arch={{ quote(SELF_HOST_ARCH) }}
     suffix={{ quote(SELF_HOST_SUFFIX) }}
     rebuild={{ quote(SELF_REBUILD) }}
     if [[ "$(uname -s)" == Linux ]]; then
         {{ quote(just_executable()) }} dew
     fi
-    linker=""
-    if [[ "$platform" == linux-* ]]; then
-        linker=$({{ quote(just_executable()) }} --quiet _fresh-compiler-host-dewlink)
-    fi
-    if [[ -n "$linker" ]]; then
-        "$linker" --compiler-host --target "$arch" --os linux --compiler {{ quote(SELF_HOST_EXE) }} \
-            "$rebuild/fixtures/complete-compiler.$arch.o" -o "$rebuild/dewdrop-native$suffix"
-    else
-        {{ quote(PYTHON) }} scripts/link_native.py "$platform" "$rebuild/fixtures/complete-compiler.$arch.o" \
-            "$rebuild/dewdrop-native$suffix" --compiler-host --runtime-dew {{ quote(SELF_HOST_EXE) }}
-    fi
+    build/dewlink --compiler-host --target "$arch" --os "$os_name" --compiler {{ quote(SELF_HOST_EXE) }} \
+        "$rebuild/fixtures/complete-compiler.$arch.o" -o "$rebuild/dewdrop-native$suffix"
     {{ quote(SELF_HOST_EXE) }} -Dtarget="$arch" < fixtures/self-host-native.dew > "$rebuild/probe.o"
-    {{ quote(PYTHON) }} scripts/link_native.py "$platform" "$rebuild/probe.o" "$rebuild/probe$suffix"
+    build/dewlink --target "$arch" --os "$os_name" --compiler {{ quote(SELF_HOST_EXE) }} \
+        "$rebuild/probe.o" -o "$rebuild/probe$suffix"
     if [[ -x build/dew ]]; then
         probes=$(build/dew run @scripts/dew/std_deps.rsp scripts/dew/self_host_matrix.dew -- execution-probes)
     else
         probes=$({{ quote(PYTHON) }} scripts/self_host_matrix.py execution-probes)
     fi
     for fixture in $probes; do
-        {{ quote(PYTHON) }} scripts/link_native.py "$platform" "$rebuild/fixtures/$fixture.$arch.o" \
-            "$rebuild/$fixture$suffix"
+        build/dewlink --target "$arch" --os "$os_name" --compiler {{ quote(SELF_HOST_EXE) }} \
+            "$rebuild/fixtures/$fixture.$arch.o" -o "$rebuild/$fixture$suffix"
     done
 
 check-self-host-parity:
@@ -471,16 +497,16 @@ _check-self-host-fp:
             --compiler {{ quote(SELF_REBUILD / "dewdrop-native") }} --cc {{ quote(CC) }}; \
     fi
 
-check-stdlib-modules *modules: self-host check-stdlib-manifest
+check-stdlib-modules *modules: dewlink check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_stdlib_modules.py --compiler {{ quote(SELF_HOST_EXE) }} {{ modules }}
 
 check-io-net-tls-wasi2: dew dewtest check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_io_net_tls_wasi2.py
 
-check-foreign-imports: self-host
+check-foreign-imports: dewlink
     {{ quote(PYTHON) }} scripts/check_foreign_imports.py --compiler {{ quote(SELF_HOST_EXE) }}
 
-check-native-ffi *args: self-host
+check-native-ffi *args: dewlink
     {{ quote(PYTHON) }} scripts/check_native_ffi.py --compiler {{ quote(SELF_HOST_EXE) }} {{ args }}
 
 dewbug: dew dewlink
@@ -599,7 +625,7 @@ dewfmt: dew
     fi
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_fmt.dew
 
-dewdis: self-host
+dewdis: self-host dewlink
     #!/usr/bin/env bash
     set -euo pipefail
     output=build/dewdis
@@ -607,7 +633,7 @@ dewdis: self-host
     mapfile -t srcs < <(grep -v '^[[:space:]]*#' "$manifest" | grep -v '^[[:space:]]*$')
     if [[ -x "$output" ]]; then
         outdated=false
-        for f in {{ quote(SELF_HOST_EXE) }} justfile scripts/build_dis.py scripts/link_native.py \
+        for f in {{ quote(SELF_HOST_EXE) }} justfile scripts/build_dis.py build/dewlink \
             "$manifest" "${srcs[@]}"; do
             if [[ -e "$f" && "$f" -nt "$output" ]]; then
                 outdated=true
@@ -636,7 +662,7 @@ check-opaque-newtypes: dew dewtest
     {{ quote(PYTHON) }} scripts/check_opaque_newtypes.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify type-namespaced functions, value/ref receiver aliasing, and stdlib methods.
-check-type-namespaced-functions: self-host check-stdlib-manifest
+check-type-namespaced-functions: dewlink check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_type_namespaced_functions.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify native memory primitives, layouts, atomics, kernel profile, and allocators.
@@ -648,7 +674,7 @@ check-ir-dump *args: dew
     {{ quote(PYTHON) }} scripts/check_ir_dump.py --compiler {{ quote(SELF_HOST_EXE) }} {{ args }}
 
 # Verify the opt-in SSA IR verifier (--verify-ir), fault-injection checks, and capacity guards.
-check-verify-ir: self-host
+check-verify-ir: dewlink
     {{ quote(PYTHON) }} scripts/check_verify_ir.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify cross-backend isolation boundaries in self_host/.

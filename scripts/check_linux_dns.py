@@ -133,9 +133,9 @@ def main():
         compiler = args.compiler.resolve()
         with obj.open("wb") as output:
             subprocess.run((compiler, f"-Dtarget={arch}", "-Dos=linux", *sources), stdout=output, check=True)
-        runtime = ("--runtime-dew", compiler)
-        subprocess.run((sys.executable, ROOT / "scripts/link_native.py", f"linux-{arch}", obj, executable,
-                        "--clang", args.clang, "--lld", args.lld, *runtime), check=True)
+        from native_link import dewlink_command
+        subprocess.run(dewlink_command(f"linux-{arch}", obj, executable,
+                                       "--clang", args.clang, "--lld", args.lld, "--compiler", compiler), check=True)
         subprocess.run(("unshare", "--user", "--map-root-user", "--mount", "--net", "--propagation", "private",
                         "--", "sh", "-eu", "-c", ENTER_NAMESPACE, "dewdrop-dns", hosts, resolv, sys.executable,
                         Path(__file__).resolve(), executable), timeout=25, check=True)

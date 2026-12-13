@@ -88,7 +88,8 @@ def check_debug_optimization(compiler, bootstrap, sources, work):
         object_path.write_bytes(artifact(
             compiler, bootstrap, source, object_path, ("-Dtarget=x86_64", "-Dos=linux", "--opt=debug"),
         ))
-        success(invoke(sys.executable, ROOT / "scripts" / "link_native.py", "linux-x86_64", object_path, executable))
+        from native_link import dewlink_command
+        success(invoke(*dewlink_command("linux-x86_64", object_path, executable)))
         result = invoke(executable)
         if result.returncode != expected or result.stderr or result.stdout:
             raise AssertionError(f"{compiler}: {source} debug optimization had unexpected behavior: {result}")

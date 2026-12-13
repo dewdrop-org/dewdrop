@@ -22,7 +22,7 @@ DEBUG_TOOL_PATHS = (
 )
 CLI_MODULES = (
     "bench_dew", "build_self_host", "checked_runtime", "cli_common", "codeview", "debug_runtime_layout", "dew_debug_types",
-    "dwarf_elf", "dwarf_macho", "link_checked_desktop", "link_native", "link_wasm", "link_wasm_js",
+    "dwarf_elf", "dwarf_macho", "link_wasm", "link_wasm_js",
     "native_link", "package_link", "self_host_matrix", "stdlib_resolve", "test_dew", "wasm_debug", "windows_unwind",
 )
 TOOL_BINARIES = ("dewlink", "dewfmt", "dewbug", "dewtest", "dewbench", "dewdis", "dewpkg")
@@ -197,28 +197,29 @@ def add_formatter(archive: ArchiveWriter, args, compiler: Path, work: Path) -> N
 
 
 def smoke_cli_project(cli_cmd, windows: bool) -> None:
+    clean_env = {k: v for k, v in os.environ.items() if k != "DEWLINK"}
     with tempfile.TemporaryDirectory(prefix="dew-user-project-") as directory:
         project = Path(directory)
         source = project / "hello.dew"
         example = 'pub fn main()->U32 {42}\n\ntest "answer" {assert(main()==42)}\n'
         source.write_text(example, encoding="ascii")
-        subprocess.run((*cli_cmd, "fmt", source.name), cwd=project, check=True, timeout=60)
+        subprocess.run((*cli_cmd, "fmt", source.name), cwd=project, env=clean_env, check=True, timeout=60)
         if source.read_text(encoding="ascii") == example:
             raise RuntimeError("packaged formatter left the unformatted example unchanged")
-        subprocess.run((*cli_cmd, "fmt", "--check", source.name), cwd=project, check=True, timeout=60)
-        tests = subprocess.check_output((*cli_cmd, "test", source.name), cwd=project, timeout=120)
+        subprocess.run((*cli_cmd, "fmt", "--check", source.name), cwd=project, env=clean_env, check=True, timeout=60)
+        tests = subprocess.check_output((*cli_cmd, "test", source.name), cwd=project, env=clean_env, timeout=120)
         if b"1 passed, 0 failed" not in tests:
             raise RuntimeError(f"packaged test runner did not run the example: {tests!r}")
         binary = project / ("hello.exe" if windows else "hello")
-        subprocess.run((*cli_cmd, "build", "-o", binary.name, source.name), cwd=project, check=True, timeout=120)
-        if subprocess.run((binary,), cwd=project, timeout=30).returncode != 42:
+        subprocess.run((*cli_cmd, "build", "-o", binary.name, source.name), cwd=project, env=clean_env, check=True, timeout=120)
+        if subprocess.run((binary,), cwd=project, env=clean_env, timeout=30).returncode != 42:
             raise RuntimeError("packaged native example did not return 42")
         # Also verify out-of-the-box stdlib auto-resolution from the installed archive
         stdlib_src = project / "greet.dew"
         stdlib_src.write_text('pub fn main() -> I32 {\n    write_ln("hello-stdlib");\n    0\n}\n', encoding="ascii")
         greet_bin = project / ("greet.exe" if windows else "greet")
-        subprocess.run((*cli_cmd, "build", "-o", greet_bin.name, stdlib_src.name), cwd=project, check=True, timeout=120)
-        greet_out = subprocess.check_output((greet_bin,), cwd=project, timeout=30)
+        subprocess.run((*cli_cmd, "build", "-o", greet_bin.name, stdlib_src.name), cwd=project, env=clean_env, check=True, timeout=120)
+        greet_out = subprocess.check_output((greet_bin,), cwd=project, env=clean_env, timeout=30)
         if b"hello-stdlib" not in greet_out:
             raise RuntimeError(f"packaged stdlib auto-resolution binary produced unexpected output: {greet_out!r}")
 
@@ -268,14 +269,25 @@ def package(args) -> None:
                     with obj.open("wb") as stream:
                         subprocess.run([compiler, f"-Dtarget={native_host_arch()}", "-Dos=linux", *sources],
                                        cwd=ROOT, stdout=stream, check=True)
+                    from native_link import dewlink_command
                     tool = work / pkg_name
-                    subprocess.run([sys.executable, ROOT / "scripts/link_native.py", platform, obj, tool,
-                                    "--host-tls", "--allow-extern", "libc", "--runtime-dew", compiler], check=True)
+                    subprocess.run(dewlink_command(platform, obj, tool,
+                                                   "--host-tls", "--allow-extern", "libc", "--compiler", compiler), cwd=ROOT, check=True)
                     subprocess.run(["strip", "-s", tool], check=True)
                     archive.add_bytes(pkg_name, tool.read_bytes(), 0o755)
+                extra_names = set()
                 for extra_bin in args.extra_bin:
                     extra_path = extra_bin.resolve(strict=True)
+                    extra_names.add(extra_path.name)
                     archive.add_bytes(extra_path.name, extra_path.read_bytes(), 0o755)
+                if (
+                    args.native_cli is None
+                    and sys.platform.startswith("linux")
+                    and not (args.windows or args.launcher)
+                    and "dewlink" not in extra_names
+                ):
+                    from native_link import find_dewlink
+                    archive.add_bytes("dewlink", find_dewlink().read_bytes(), 0o755)
                 if args.native_cli is None and args.compiler_kind == "dew":
                     add_formatter(archive, args, compiler, work)
             if args.with_debug_tools:
@@ -311,16 +323,16 @@ def package(args) -> None:
                 subprocess.run((*args.launcher, installer, "--help"), cwd=work, stdout=subprocess.DEVNULL,
                                timeout=30, check=True)
             suffix = ".exe" if (args.native_cli and args.windows) else ""
+            exe_suffix = ".exe" if args.windows else ""
             cli = extracted / f"dew{suffix}"
             cli.chmod(0o755)
             formatter = extracted / "dewfmt"
             if formatter.is_file():
                 formatter.chmod(0o755)
-            if args.native_cli:
-                for tool in TOOL_BINARIES:
-                    tpath = extracted / f"{tool}{suffix}"
-                    if tpath.is_file():
-                        tpath.chmod(0o755)
+            for tool in TOOL_BINARIES:
+                tpath = extracted / f"{tool}{exe_suffix}"
+                if tpath.is_file():
+                    tpath.chmod(0o755)
             cli_cmd = (*args.launcher, cli) if args.native_cli else (sys.executable, cli)
             if args.native_cli and args.launcher:
                 # Under user-mode emulation (e.g. qemu-riscv64 without binfmt_misc),

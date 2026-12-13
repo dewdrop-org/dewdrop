@@ -37,7 +37,7 @@ from cli_common import (
     parse_module_specs,
     resolve_stdlib_sources,
 )
-from link_native import FORMATS, global_functions, object_sections, read_string, text_section_names
+from native_link import FORMATS, dewlink_command, global_functions, object_sections, read_string, text_section_names
 from link_wasm import exports, sections
 from package_link import compiler_source_args, package_artifact, package_lock
 from self_host_matrix import native_host_arch, native_host_os
@@ -710,9 +710,8 @@ def run_benchmarks(args) -> int:
             print("No matching Dew benchmarks found.")
             return 0
 
-        linker = [sys.executable]
         if target_platform is None:
-            linker.append(str(ROOT / "scripts" / "link_wasm.py"))
+            linker = [sys.executable, str(ROOT / "scripts" / "link_wasm.py")]
             if wasi2:
                 linker.append("--wasi2")
             executable = work / "bench.wasm"
@@ -723,16 +722,15 @@ def run_benchmarks(args) -> int:
                            "-S", "inherit-network=y", "-S", "allow-ip-name-lookup=y", str(executable))
             else:
                 command = ("wasmtime", "run", "-W", "multi-memory=y", "--dir=.", str(executable))
-        else:
-            linker.extend((str(ROOT / "scripts" / "link_native.py"), target_platform))
-            executable = work / ("bench.exe" if target_platform.startswith("windows-") else "bench")
-            command = (*launcher, str(executable))
-        linker.extend((str(artifact), str(executable), "--runtime-dew", str(compiler), "--bench-config", bench_config))
-        if target_platform is None:
+            linker.extend((str(artifact), str(executable), "--runtime-dew", str(compiler), "--bench-config", bench_config))
             if lockfile:
                 linker.extend(("--lockfile", str(lockfile)))
         else:
-            linker.extend(native_link_cli_args(args, resolve_paths=True))
+            executable = work / ("bench.exe" if target_platform.startswith("windows-") else "bench")
+            command = (*launcher, str(executable))
+            linker = dewlink_command(target_platform, artifact, executable, "--runtime-dew", compiler,
+                                     "--bench-config", bench_config,
+                                     *native_link_cli_args(args, resolve_paths=True), root=ROOT)
 
         measure_helper = build_measure_helper(work, env)
         results = []
