@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-from build_self_host import ROOT, source_files
+from self_host_matrix import ROOT, source_files
 
 
 PROLOGUE = "    native_prologue(code, arity, homes, function, module, if has_vectors"

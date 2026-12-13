@@ -1,7 +1,12 @@
 """Shared target and fixture matrix for self-host parity checks."""
 
 import argparse
+from pathlib import Path
 import platform
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCES = ROOT / "self_host" / "sources.txt"
 
 
 HOST_PLATFORMS = (
@@ -40,6 +45,17 @@ def native_host_arch():
 
 def native_host_os():
     return {"Linux": "linux", "Darwin": "macos", "Windows": "windows"}.get(platform.system(), "unknown")
+
+
+def source_files(executable=False):
+    for name in SOURCES.read_text(encoding="utf-8").splitlines():
+        path = SOURCES.with_name(name)
+        if executable or path.name != "main.dew":
+            yield path
+
+
+def combined_source(executable=False):
+    return "\n".join(path.read_text(encoding="utf-8") for path in source_files(executable))
 
 
 def main():

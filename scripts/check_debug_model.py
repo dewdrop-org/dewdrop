@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-from build_self_host import ROOT, source_files, write_debug_source_package
+from self_host_matrix import ROOT, source_files
 from dwarf_elf import DebugElf, DebugRecords, object_debug_model
 
 

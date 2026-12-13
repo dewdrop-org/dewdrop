@@ -59,7 +59,7 @@ files larger than 64 KiB use 32 KiB windows. The other files use 4 KiB windows.
 It stages 3 KiB of output at a time.
 The lexer passes tokens as pairs of source offsets without allocating records.
 Linux x86-64, AArch64, and RV64 use the libc-free runtime. Build other host
-executables with `scripts/build_self_host.py --dew-compiler build/dewdrop-dew`
+executables with `build/dew self-host <platform> <output> --compiler build/dewdrop-dew`
 and the appropriate platform from `linux-x86_64`, `linux-aarch64`,
 `linux-riscv64`, `macos-aarch64`, `macos-x86_64`, and `windows-x86_64`.
 

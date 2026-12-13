@@ -16,13 +16,12 @@ from time import perf_counter
 import wasmtime
 
 from check_feature_flags import check_feature_flags, check_target_flags
-from build_self_host import combined_source, source_files
 from check_self_host_native import (
     CASES, NATIVE_TARGETS, PACKAGE_CASE, REBUILD_CASES, REJECTED, ROOT, SELF_SOURCE, check_source_files, fixture_profile,
 )
 from native_link import object_sections
 from package_source_fixture import prepare_package
-from self_host_matrix import native_host_arch, native_host_os
+from self_host_matrix import combined_source, native_host_arch, native_host_os, source_files
 
 sys.path.insert(0, str(ROOT / "runtime"))
 from wasm_host import Host

@@ -202,8 +202,8 @@ Release debug builds emit byte-identical executable sections to `--debug-info=no
 Build a debuggable `dewdrop-dew` that retains original `self_host/*.dew` paths:
 
 ```sh
-python3 scripts/build_self_host.py linux-x86_64 build/debug/dewdrop-dew \
-  --dew-compiler build/dewdrop-dew --opt debug --debug-info full --debug-runtime inspect
+build/dew self-host linux-x86_64 build/debug/dewdrop-dew \
+  --compiler build/dewdrop-dew --opt debug --debug-info full --debug-runtime inspect
 ```
 
 Set breakpoints directly in `self_host/module.dew` (or any other `self_host/` file) and inspect compiler state with `dewbug`.

@@ -15,9 +15,8 @@ import sys
 import tempfile
 import time
 
-from build_self_host import source_files
 from package_source_fixture import package_sources
-from self_host_matrix import EXECUTION_PROBES, SELF_HOST_NATIVE_TARGETS, native_host_arch, native_host_os
+from self_host_matrix import EXECUTION_PROBES, SELF_HOST_NATIVE_TARGETS, native_host_arch, native_host_os, source_files
 
 ROOT = Path(__file__).resolve().parents[1]
 SELF_SOURCE = "complete-compiler"
