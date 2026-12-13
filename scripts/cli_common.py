@@ -10,7 +10,7 @@ import subprocess
 from self_host_matrix import native_host_arch, native_host_os
 from stdlib_resolve import resolve_stdlib_sources
 
-DEW_VERSION = "dewdrop 0.2.0 (self-hosted)"
+DEW_VERSION = "dewdrop 0.3.0 (self-hosted)"
 
 
 class OutputAliasesInput(ValueError):
