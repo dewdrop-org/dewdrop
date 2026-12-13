@@ -469,6 +469,7 @@ check-nested-loop-spills: self-host
 
 check-spills: dew
     {{ quote(PYTHON) }} scripts/check_nested_loop_spills.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_x86_rematerialization.py --compiler {{ quote(SELF_HOST_EXE) }}
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_register_spills.dew -- {{ quote(SELF_HOST_EXE) }}
 
 check-diagnostics: dew
