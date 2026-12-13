@@ -197,8 +197,9 @@ def desktop_symbols(output, host):
     return output.with_name(output.name + ".dSYM") if host == "macos" else output.with_suffix(".pdb")
 
 
-def compiler_hot_paths(args, target, tasks):
+def compiler_hot_paths(args, target, tasks, *, uses_libc=False):
     return (args.compiler_host
+            and not uses_libc
             and getattr(args, "max_scratch_slots", 256) == 256
             and (target == "x86_64" or (target == "riscv64" and not tasks))
             and not getattr(args, "native_debug_inspect", False))
@@ -245,7 +246,7 @@ def linux_objects(args, work, target, *, tasks=False, host_tls=False, host_libc=
         sources.append("runtime/linux/compiler_io.S")
     if getattr(args, "debugger_host", False):
         sources.append("dewbug/native/linux_ptrace.S")
-    if compiler_hot_paths(args, target, tasks):
+    if compiler_hot_paths(args, target, tasks, uses_libc=uses_libc):
         sources.append("runtime/linux/compiler_hot_paths.S" if target == "x86_64" else f"runtime/linux/compiler_hot_paths_{target}.S")
     if tasks:
         sources.extend(("runtime/checked/task_options.S", "runtime/foundation/linux_thread.S"))
