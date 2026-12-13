@@ -196,6 +196,23 @@ async function testRulesAndParity(dew) {
         '    arry.push(a)\n' +
         '}\n',
     ],
+    [
+      'file-private local declarations and identifier preservation',
+      'local   const   MASK : U32 = 0xFF\n' +
+        'local  struct  Scratch { x : U32 }\n' +
+        'local  enum  Mode { A ; B( U32 ) }\n' +
+        'local  type  Word = U32\n' +
+        'local  fn  helper( local : Array<U32> ) -> U32 {\n' +
+        'local[0] - 1\n' +
+        '}\n',
+      'local const MASK: U32 = 0xFF\n' +
+        'local struct Scratch { x: U32 }\n' +
+        'local enum Mode { A; B(U32) }\n' +
+        'local type Word = U32\n' +
+        'local fn helper(local: Array<U32>) -> U32 {\n' +
+        '    local[0] - 1\n' +
+        '}\n',
+    ],
   ];
 
   for (const [label, input, expected] of cases) {

@@ -262,6 +262,18 @@ def check_cases(compiler, work):
             "dewdrop: break or continue outside of loop",
             2, 5, "    break", "    ", "^^^^^",
         ),
+        (
+            "pub_local_conflict.dew",
+            "pub local fn f() -> U32 { 1 }\n",
+            "dewdrop: conflicting visibility modifier",
+            1, 5, "pub local fn f() -> U32 { 1 }", "    ", "^^^^^",
+        ),
+        (
+            "local_pub_conflict.dew",
+            "local pub fn f() -> U32 { 1 }\n",
+            "dewdrop: conflicting visibility modifier",
+            1, 7, "local pub fn f() -> U32 { 1 }", "      ", "^^^",
+        ),
     )
     for name, src, header, line_no, col_no, line_text, pad, carets in extra_cases:
         p = work / name
@@ -270,6 +282,23 @@ def check_cases(compiler, work):
         want = expected_snippet(header, f"{p}:{line_no}:{col_no}", line_no, line_text, pad, carets)
         if res.returncode != 1 or res.stdout or res.stderr != want:
             raise AssertionError(f"{name} mismatch:\ngot:  {res.stderr!r}\nwant: {want!r}")
+
+    # 11b. Multi-file cross-file access to a `local` declaration reports exact file:line:col and caret span.
+    loc_a = work / "local_a.dew"
+    loc_b = work / "local_b.dew"
+    loc_a.write_text("local fn hidden() -> U32 { 7 }\n", encoding="utf-8")
+    loc_b.write_text("pub fn main() -> U32 {\n    hidden()\n}\n", encoding="utf-8")
+    res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", loc_a, loc_b)
+    want = expected_snippet(
+        "dewdrop: `hidden` is local to another file",
+        f"{loc_b}:2:5",
+        2,
+        "    hidden()",
+        "    ",
+        "^^^^^^",
+    )
+    if res.returncode != 1 or res.stdout or res.stderr != want:
+        raise AssertionError(f"cross-file local mismatch:\ngot:  {res.stderr!r}\nwant: {want!r}")
 
     # 12. Unsupported SIMD operand/type combinations must be rejected rather than silently miscompiled.
     invalid_simd_cases = (

@@ -38,11 +38,14 @@ compiler without adding source features.
 
 A Dew module is the joined contents of one or more `.dew` source files. The
 front end places a logical line break between adjacent files, including empty
-files, before compiling the module. All top-level declarations in the joined
-module share one scope and may refer to declarations in any other file.
-Declaration order does not restrict function or type references.
+files, before compiling the module. By default, top-level declarations in the
+joined module share one package-wide scope and may refer to declarations in any
+other file. Declaration order does not restrict function or type references.
 
-Top-level names are unique across the joined module. Build tooling supplies
+Top-level package-wide names are unique across the joined module. A declaration
+marked `local` is **file-private**: it is visible only within the source file
+that declares it, and separate files in the same compilation may each declare
+identical `local` names without colliding. Build tooling supplies
 the source files and the compiler resolves all their declarations together.
 Declare calls across a package or host ABI with `extern`.
 
@@ -97,6 +100,12 @@ extern export import callback ref null guard
 ```
 
 `import` is reserved for future use and has no grammar production.
+
+`local` is a **contextual visibility modifier** recognized only at the start of
+a top-level declaration (before `fn`, `recursive`, `unsafe`, `const`, `static`,
+`struct`, `enum`, `opaque`, or `type`). Outside top-level declaration heads,
+`local` remains a valid ordinary identifier (for variables, parameters, fields,
+and function names).
 
 `self` and `Self` have special meanings inside an `impl`. An identifier whose
 first byte is `_` is a wildcard in a pattern and does not create a binding.
@@ -196,13 +205,14 @@ declaration     = visibility? function-decl
                 | visibility? record-decl
                 | visibility? root-decl
                 | visibility? const-decl
-                | type-decl
+                | visibility? static-decl
+                | "local"? type-decl
                 | impl-decl
                 | extern-decl
                 | extern-block
                 | export-decl
                 | callback-decl
-visibility      = "pub"
+visibility      = "pub" | "local"
 
 function-decl   = "recursive"? function-head block
 function-head   = "fn" (identifier "::")? identifier type-params?
@@ -254,7 +264,7 @@ parameters. Names in one parameter list must be distinct.
 `pub fn main` must have no parameters.
 
 `opaque` is permitted only on `struct` and `enum` declarations (optionally
-preceded by `pub`). An `opaque` type may be constructed—via `Type::{ ... }`,
+preceded by `pub` or `local`). An `opaque` type may be constructed—via `Type::{ ... }`,
 contextual `{ ... }`, `Enum::Variant`, or contextual unqualified variants—only
 from source files belonging to the same module that declared it. All files in
 the current project share one module; external modules supplied via
@@ -267,6 +277,42 @@ host-representable scalar ABI. A public function with an aggregate signature
 remains callable inside the module but is not exported. `export fn` and
 `callback fn` require scalar ABI signatures. A `callback fn` returns `U32` and
 may only be entered by its host; Dew source cannot call it directly.
+
+### 2.0 File-private (`local`) declarations
+
+Prefix a top-level `fn` (including `recursive fn`, `unsafe fn`, generic `fn`,
+and type-namespaced `fn Type::name`), `const`, `static`, `struct`, `enum`
+(including `opaque struct` / `opaque enum`), or `type` declaration with `local`
+to restrict its visibility to the source file in which it is declared:
+
+```dew
+// parser_a.dew
+local const MASK: U32 = 0xFF
+local struct Scratch { value: U32 }
+local fn helper(x: U32) -> U32 { x & MASK }
+```
+
+- **Isolation across files:** Two `.dew` files in the same compilation may each
+  declare identical `local` names (`local fn helper`, `local const MASK`,
+  `local struct Scratch`, `local fn Point::helper`, etc.) without duplicate-name
+  errors or linker symbol collisions. Internal emitted symbols for `local`
+  functions and statics are deterministically disambiguated per file
+  (`.local.<file_index>`) while non-`local` symbols remain unchanged.
+- **Cross-file rejection:** Referencing another file's `local` function,
+  method, constant, static, struct, enum, or type alias is a compile error.
+- **Same-file shadowing vs. duplicates:** A `local` declaration may coexist with
+  a package-wide declaration of the same name in *another* file (resolving to
+  the `local` declaration inside its declaring file and the package-wide
+  declaration elsewhere). Declaring two items with the same name in the *same*
+  file—whether both `local` or one `local` and one package-wide—is a duplicate
+  declaration error.
+- **Methods on `local` types:** A type-namespaced function `fn T::m` whose
+  namespace `T` is a `local` type must also be declared `local fn T::m`.
+- **Conflicting modifiers:** `local` cannot be combined with `pub`, `export`,
+  `extern`, `test`, `bench`, or repeated (`local local`), and cannot follow
+  `opaque` (`local opaque struct` is valid; `opaque local struct` is rejected).
+  `#feature(...)`, `#locality(...)`, and layout attributes (`#repr`, `#align`,
+  `#non_zero`, `#section`) precede `local`.
 
 An `extern fn` names a native host symbol or a WebAssembly function import. An
 `extern callback fn` marks a foreign call that may synchronously re-enter one
