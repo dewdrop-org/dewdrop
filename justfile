@@ -665,6 +665,10 @@ check-ir-dump *args: dew
 check-verify-ir: dewlink
     {{ quote(PYTHON) }} scripts/check_verify_ir.py --compiler {{ quote(SELF_HOST_EXE) }}
 
+# Verify mid-end VEC_PLAN IR, TargetProfile vector capability/cost gating, and cross-target parity.
+check-vec-loop-plan: dewlink
+    {{ quote(PYTHON) }} scripts/check_vec_loop_plan.py --compiler {{ quote(SELF_HOST_EXE) }}
+
 # Verify cross-backend isolation boundaries in self_host/.
 check-backend-isolation:
     {{ quote(PYTHON) }} scripts/check_backend_isolation.py
@@ -696,6 +700,7 @@ pre-pr: self-host check-stdlib-manifest check-backend-isolation check-ir-schema
     {{ quote(just_executable()) }} check
     {{ quote(just_executable()) }} check-diagnostics
     {{ quote(just_executable()) }} check-verify-ir
+    {{ quote(just_executable()) }} check-vec-loop-plan
     {{ quote(just_executable()) }} check-foundation
     {{ quote(just_executable()) }} check-checked-runtime --require-emulators
     {{ quote(just_executable()) }} check-self-host-native-rebuild

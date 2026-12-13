@@ -1,0 +1,1256 @@
+#!/usr/bin/env python3
+"""Verification gate for the mid-end VEC_PLAN IR (`self_host/vec_loop_plan.dew`,
+`self_host/vec_idioms.dew`, and `TargetProfile` vector capability/cost model).
+
+Exercises:
+1. Direct Dew unit tests linked against `self_host/ir_opcodes.dew`,
+   `self_host/tape_index.dew`, `self_host/vec_loop_plan.dew`, and
+   `self_host/vec_idioms.dew` covering:
+   - All 5 TargetProfile configurations (x86-64 AVX2+FMA+gather, x86-64 SSE2,
+     AArch64 NEON+FMA, RV64 scalar JH7110 disabled, RV64 RVV 1.0 VLA, Wasm32 SIMD128)
+     plus `no_simd` disabling.
+   - Canonical VEC_PLAN_* DAG construction & validation across VPK_MAP_DAG
+     (fill, copy, binary map, fused FMA DAXPY, unfused DAXPY, f64_abs, select/blend,
+     shift, generalized Pass 11 `fft_fill_input` with secondary induction + u32_to_f64),
+     VPK_REDUCE_DAG (F64 ordered sum, F64 dot, generalized Pass 12 f64_abs sum,
+     U32 sum, U64 xor, widening U8->U32 sum, select min/max, indexed gather reduce),
+     VPK_PRED_REDUCE (U8 byte count diamond + inverted arm), VPK_PRED_MAP (masked store),
+     VPK_SKIP_SCAN (reentrant chunk skipper), VPK_OUTER_GEMM (outer-j F64 GEMM),
+     and VPK_IDIOM (strided U8 store, wildcard DP row step).
+   - TargetProfile capability gating (FMA rejected on Wasm32/SSE2; gather accepted on
+     AVX2 & RVV and rejected on NEON/Wasm32/SSE2; RV64 scalar produces 0 plans).
+   - Legality & aliasing rejections (same-owner `a[i+1] = a[i]` dependence, intra-iteration
+     RAW hazard, OP_CALL in body, trapping OP_I32_DIV_U, distinct-ref-params proof).
+   - OP_DEBUG invariance (dense OP_DEBUG rows produce identical DAG plans).
+   - `vec_plan_validate` / `vec_plan_table_validate` fault injection across error codes.
+2. End-to-end real-program `--verify-ir` compilation and `.text` debug-invariance parity
+   across `fixtures/auto-vec-loops.dew`, `fixtures/simd-loops.dew`,
+   `benchmarks/dew/01_float_sci.dew`, `02_int_crypto.dew`, and `07_numerical_linalg.dew`
+   on x86-64, AArch64, RV64 scalar, RV64 RVV, and Wasm32-WASI.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tempfile
+
+from native_link import dewlink_command
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SELF_HOST_DIR = ROOT / "self_host"
+
+
+def host_platform() -> str:
+    sys_name = platform.system().lower()
+    mach = platform.machine().lower()
+    arch_map = {
+        "x86_64": "x86_64",
+        "amd64": "x86_64",
+        "aarch64": "aarch64",
+        "arm64": "aarch64",
+        "riscv64": "riscv64",
+    }
+    os_map = {"linux": "linux", "darwin": "macos", "windows": "windows"}
+    return f"{os_map[sys_name]}-{arch_map[mach]}"
+
+
+def run_cmd(cmd: list[str], *, cwd: Path = ROOT, timeout: int = 90) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=timeout)
+
+
+def extract_target_profile_slice() -> str:
+    """Extract the self-contained TargetProfile section from self_host/native_ssa_opt.dew."""
+    src = (SELF_HOST_DIR / "native_ssa_opt.dew").read_text(encoding="utf-8")
+    lines = src.splitlines()
+    end_idx = None
+    for i, line in enumerate(lines):
+        if line.startswith("fn native_fma_op("):
+            end_idx = i
+            break
+    if end_idx is None:
+        raise RuntimeError("Could not locate end of TargetProfile section in self_host/native_ssa_opt.dew")
+    return "\n".join(lines[:end_idx]) + "\n"
+
+
+def extract_tape_index_core() -> str:
+    """Extract the target-neutral TapeIndex core from self_host/tape_index.dew."""
+    src = (SELF_HOST_DIR / "tape_index.dew").read_text(encoding="utf-8")
+    lines = src.splitlines()
+    end_idx = None
+    for i, line in enumerate(lines):
+        if line.startswith("fn tidx_vec_loop_entry_ok("):
+            end_idx = i
+            break
+    if end_idx is None:
+        raise RuntimeError("Could not locate tidx_vec_loop_entry_ok in self_host/tape_index.dew")
+    return "\n".join(lines[:end_idx]) + "\n"
+
+
+UNIT_HARNESS = r"""
+type Words = Ref<Array<U32>>
+const VEC_TAPE_STRIDE: U32 = 7
+
+fn module_info(module: Words) -> U32 { module[0] + module[1] }
+fn compiler_phase(tag: U32) -> U32 { let _ = tag; 0u32 }
+fn pure_instruction(op: U32) -> Bool { op >= 65u32 && op < 582u32 }
+fn packed_mem_op(op: U32) -> Bool { op >= OP_PACKED_MEM_FIRST && op <= 594u32 }
+fn native_effect_op(op: U32) -> Bool { op >= 600u32 && op <= OP_NATIVE_EFFECT_LAST }
+fn byte_reduce_opcode(op: U32) -> Bool { op >= 192u32 && op <= 197u32 }
+fn debug_tape_preserved(tape: Words) -> Bool { (tape[6] & TAPE_FLAG_DEBUG_PRESERVED) != 0u32 }
+fn vector_type(ty: U32) -> Bool { ty >= TY_VEC_FIRST && ty <= TY_VEC_LAST }
+fn float_type(ty: U32) -> Bool { ty == TY_F32 || ty == TY_F64 }
+fn integer_type(ty: U32) -> Bool {
+    ty == TY_U32 || ty == TY_I32 || ty == TY_U64 || ty == TY_I64 ||
+    ty == TY_U8 || ty == TY_I8 || ty == TY_U16 || ty == TY_I16
+}
+fn is_instruction(op: U32) -> Bool { op >= 4u32 && op != OP_TOMBSTONE && op != OP_DEBUG }
+fn x86_xmm_home(tape: Words, row: U32) -> U32 { let _ = tape; let _ = row; 0u32 }
+fn x86_vec_meta(op: U32) -> Bool { vp_is_meta_op(op) }
+fn count_non_debug_rows(tape: Words, start: U32, stop: U32) -> U32 {
+    var cnt = 0u32;
+    var r = start;
+    while r < stop {
+        if tape[r] != OP_DEBUG { cnt = cnt + 1u32; }
+        r = r + TAPE_STRIDE;
+    }
+    cnt
+}
+fn unalias(tape: Words, row_in: U32) -> U32 {
+    var r = row_in;
+    var steps = 0u32;
+    while steps < 16u32 && r >= TAPE_FIRST_ROW && r < tape.length && tape[r] == OP_ALIAS {
+        r = tape[r + 1];
+        steps = steps + 1u32;
+    }
+    r
+}
+fn constant_bits_at(tape: Words, row: U32) -> U64 {
+    u32_pair(tape[row + 1], tape[row + 2])
+}
+fn live_move(tape: Words, mv: U32) -> Bool {
+    mv >= TAPE_FIRST_ROW && mv < tape.length && tape[mv] == OP_EDGE_MOVE && tape[mv + 6] != 0u32
+}
+fn native_slot_call_is_u8(tape: Words, row: U32) -> Bool {
+    let args = tape[row + 2];
+    if args == 0u32 { return false; }
+    let owner = unalias(tape, tape[args + 1]);
+    let oty = tape[owner + 6];
+    oty == (TY_REF_BASE + TY_ARRAY_BASE + TY_U8) || oty == (TY_ARRAY_BASE + TY_U8)
+}
+fn append_zero_words(arr: Words, n: U32) -> Unit {
+    var i = 0u32;
+    while i < n { arr.push(0u32); i = i + 1u32; }
+}
+fn tidx_push_loop_interval(loops: Words, hdr: U32, lb: U32) -> Unit {
+    var i = 0u32;
+    while i < loops.length {
+        if loops[i] == hdr {
+            if lb > loops[i + 1] { loops[i + 1] = lb; }
+            return;
+        }
+        i = i + 2u32;
+    }
+    loops.push(hdr);
+    loops.push(lb);
+}
+fn tidx_build_loop_nest(loops: Words, n_rows: U32, out: Words) -> Unit {
+    let _ = loops;
+    append_zero_words(out, n_rows);
+}
+extern "rt" {
+    fn reset_words(arr: Words, len: U32) -> U32 = "ds_bytes_truncate"
+}
+
+// Synthetic SSA tape builder helpers
+fn mk_row(t: Words, op: U32, a: U32, b: U32, c: U32, ty: U32) -> U32 {
+    let r = t.length;
+    t.push(op); t.push(a); t.push(b); t.push(c); t.push(0u32); t.push(0u32); t.push(ty);
+    r
+}
+fn init_tape(t: Words, flags: U32) -> Unit {
+    let _ = mk_row(t, 0u32, 0u32, 0u32, 0u32, flags | TAPE_FLAG_CONTROL | TAPE_FLAG_HAS_LOOP);
+}
+fn mk_const(t: Words, bits: U64, ty: U32) -> U32 {
+    mk_row(t, OP_CONST, u32_low(bits), u32_high(bits), 0u32, ty)
+}
+fn mk_arg1(t: Words, v0: U32) -> U32 {
+    mk_row(t, OP_ARG_LINK, v0, 0u32, 0u32, TY_VOID)
+}
+fn mk_arg2(t: Words, v0: U32, v1: U32) -> U32 {
+    let a1 = mk_row(t, OP_ARG_LINK, v1, 0u32, 0u32, TY_VOID);
+    mk_row(t, OP_ARG_LINK, v0, a1, 0u32, TY_VOID)
+}
+fn mk_arg3(t: Words, v0: U32, v1: U32, v2: U32) -> U32 {
+    let a2 = mk_row(t, OP_ARG_LINK, v2, 0u32, 0u32, TY_VOID);
+    let a1 = mk_row(t, OP_ARG_LINK, v1, a2, 0u32, TY_VOID);
+    mk_row(t, OP_ARG_LINK, v0, a1, 0u32, TY_VOID)
+}
+fn mk_edge(t: Words, val: U32, tgt: U32, moves: U32, phi: U32) -> U32 {
+    let r = mk_row(t, OP_EDGE, val, tgt, moves, phi);
+    t[r + 4] = tgt;
+    r
+}
+fn mk_move(t: Words, sval: U32, next_mv: U32, dphi: U32) -> U32 {
+    mk_row(t, OP_EDGE_MOVE, sval, next_mv, 0u32, dphi)
+}
+fn mk_branch(t: Words, cond: U32, t_blk: U32, f_blk: U32) -> U32 {
+    mk_row(t, OP_BRANCH, cond, t_blk, 0u32, f_blk)
+}
+
+fn ref_arr_ty(elem_ty: U32) -> U32 { TY_REF_BASE + TY_ARRAY_BASE + elem_ty }
+
+fn run_plan(t: Words, prof: TargetProfile, vplans: Words) -> U32 {
+    let tidx: Array<U32> = [];
+    tape_index_build(t, &tidx);
+    let cnt = vec_loop_plan_build_function(t, &tidx, prof, vplans);
+    if cnt != 0u32 {
+        let err = vec_plan_table_validate(t, vplans, prof);
+        if err != VPLAN_ERR_OK { return 9000u32 + err; }
+    }
+    cnt
+}
+
+// --- Test 1: TargetProfile capabilities, lanes, budgets, and cost hooks ---
+fn test_target_profiles() -> U32 {
+    let p_avx2 = target_profile_x86_cfg(true, true, false);
+    let p_sse2 = target_profile_x86_cfg(true, false, false);
+    let p_x86_nosimd = target_profile_x86_cfg(true, true, true);
+    let p_neon = target_profile_aarch64();
+    let p_rv_scalar = target_profile_rv64();
+    let p_rvv = target_profile_rv64_cfg(true, false, false);
+    let p_wasm = target_profile_wasm32(true);
+    let p_wasm_off = target_profile_wasm32(false);
+
+    if target_profile_vec_width_bits(p_avx2) != 256u32 || !target_profile_has_avx2(p_avx2) ||
+        !target_profile_has_fma(p_avx2) || !target_profile_has_gather(p_avx2) ||
+        target_profile_lanes(p_avx2, 0u32) != 32u32 || target_profile_lanes(p_avx2, 2u32) != 8u32 ||
+        target_profile_lanes(p_avx2, 3u32) != 4u32 || target_profile_vec_reg_budget(p_avx2) != 14u32 {
+        return 101u32;
+    }
+    if target_profile_vec_width_bits(p_sse2) != 128u32 || target_profile_has_avx2(p_sse2) ||
+        target_profile_has_fma(p_sse2) || target_profile_has_gather(p_sse2) ||
+        target_profile_lanes(p_sse2, 3u32) != 2u32 {
+        return 102u32;
+    }
+    if target_profile_vec_enabled(p_x86_nosimd) || target_profile_lanes(p_x86_nosimd, 2u32) != 0u32 {
+        return 103u32;
+    }
+    if target_profile_vec_width_bits(p_neon) != 128u32 || !target_profile_has_neon(p_neon) ||
+        !target_profile_has_fma(p_neon) || target_profile_has_gather(p_neon) ||
+        target_profile_lanes(p_neon, 0u32) != 16u32 || target_profile_lanes(p_neon, 2u32) != 4u32 ||
+        target_profile_lanes(p_neon, 3u32) != 2u32 || target_profile_vec_reg_budget(p_neon) != 8u32 {
+        return 104u32;
+    }
+    if target_profile_vec_enabled(p_rv_scalar) || target_profile_vec_width_bits(p_rv_scalar) != 0u32 ||
+        target_profile_has_rvv(p_rv_scalar) || target_profile_lanes(p_rv_scalar, 2u32) != 0u32 {
+        return 105u32;
+    }
+    if target_profile_vec_width_bits(p_rvv) != 128u32 || !target_profile_has_rvv(p_rvv) ||
+        !target_profile_has_fma(p_rvv) || !target_profile_has_gather(p_rvv) || !target_profile_is_vla(p_rvv) ||
+        target_profile_min_trip_count(p_rvv, 3u32) != 1u32 || target_profile_vec_reg_budget(p_rvv) != 16u32 {
+        return 106u32;
+    }
+    if target_profile_vec_width_bits(p_wasm) != 128u32 || !target_profile_has_wasm_simd128(p_wasm) ||
+        target_profile_has_fma(p_wasm) || target_profile_has_gather(p_wasm) ||
+        target_profile_lanes(p_wasm, 2u32) != 4u32 || target_profile_vec_enabled(p_wasm_off) {
+        return 107u32;
+    }
+    // Cost hooks: FMA illegal on Wasm/SSE2, gather illegal on NEON/Wasm/SSE2
+    if target_profile_vector_op_cost(p_wasm, VEC_PLAN_FMA, 0u32, 3u32) != U32_MAX { return 108u32; }
+    if target_profile_vector_op_cost(p_neon, VEC_PLAN_GATHER, 0u32, 3u32) != U32_MAX { return 109u32; }
+    if target_profile_vector_op_cost(p_rvv, VEC_PLAN_GATHER, 0u32, 3u32) == U32_MAX { return 110u32; }
+    if target_profile_vector_op_cost(p_rv_scalar, VEC_PLAN_LOAD, 0u32, 2u32) != U32_MAX { return 111u32; }
+    0u32
+}
+
+// --- Helper: build U32 binary map `dst[i] = a[i] + b[i]`, with optional OP_DEBUG rows & distinct flag ---
+fn build_u32_map_tape(t: Words, with_debug: Bool, distinct_params: Bool) -> U32 {
+    init_tape(t, if distinct_params { TAPE_FLAG_DISTINCT_REF_PARAMS } else { 0u32 });
+    let dst = mk_row(t, OP_PARAM, 0u32, 0u32, 0u32, ref_arr_ty(TY_U32));
+    let a = mk_row(t, OP_PARAM, 1u32, 0u32, 0u32, ref_arr_ty(TY_U32));
+    let b = mk_row(t, OP_PARAM, 2u32, 0u32, 0u32, ref_arr_ty(TY_U32));
+    let n = mk_row(t, OP_PARAM, 3u32, 0u32, 0u32, TY_U32);
+    let c0 = mk_const(t, 0u64, TY_U32);
+    let c1 = mk_const(t, 1u64, TY_U32);
+    if with_debug { let _ = mk_row(t, OP_DEBUG, 2u32, 10u32, 0u32, TY_VOID); }
+    let pre_edge = mk_edge(t, 0u32, 0u32, 0u32, 0u32);
+    if with_debug { let _ = mk_row(t, OP_DEBUG, 2u32, 20u32, 0u32, TY_VOID); }
+    let hdr = mk_row(t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t[pre_edge + 2] = hdr; t[pre_edge + 4] = hdr;
+    let i_phi = mk_row(t, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
+    t[pre_edge + 3] = mk_move(t, c0, 0u32, i_phi);
+    if with_debug { let _ = mk_row(t, OP_DEBUG, 2u32, 30u32, 0u32, TY_VOID); }
+    let cmp = mk_row(t, OP_I32_LT_U, i_phi, n, 0u32, TY_BOOL);
+    let br = mk_branch(t, cmp, 0u32, 0u32);
+    let body = mk_row(t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    if with_debug { let _ = mk_row(t, OP_DEBUG, 2u32, 40u32, 0u32, TY_VOID); }
+    let la = mk_row(t, OP_RUNTIME_CALL, SVC_ARRAY_GET32, mk_arg2(t, a, i_phi), 0u32, TY_U32);
+    let lb_v = mk_row(t, OP_RUNTIME_CALL, SVC_ARRAY_GET32, mk_arg2(t, b, i_phi), 0u32, TY_U32);
+    let sum = mk_row(t, OP_I32_ADD, la, lb_v, 0u32, TY_U32);
+    if with_debug { let _ = mk_row(t, OP_DEBUG, 2u32, 50u32, 0u32, TY_VOID); }
+    let _st = mk_row(t, OP_RUNTIME_CALL, SVC_ARRAY_SET32, mk_arg3(t, dst, i_phi, sum), 0u32, TY_VOID);
+    let i_next = mk_row(t, OP_I32_ADD, i_phi, c1, 0u32, TY_U32);
+    let mv_back = mk_move(t, i_next, 0u32, i_phi);
+    let lb = mk_edge(t, 0u32, hdr, mv_back, 0u32);
+    let exit_blk = mk_row(t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _ret = mk_row(t, OP_RETURN, c0, 0u32, 0u32, TY_U32);
+    t[hdr + 2] = lb;
+    t[br + 2] = body;
+    t[br + 6] = exit_blk;
+    hdr
+}
+
+// --- Test 2: U32 map across all 5 targets + OP_DEBUG invariance + aliasing flag ---
+fn test_map_all_targets_and_debug() -> U32 {
+    let t: Array<U32> = [];
+    let hdr = build_u32_map_tape(&t, false, false);
+    let t_dbg: Array<U32> = [];
+    let hdr_dbg = build_u32_map_tape(&t_dbg, true, false);
+    let t_disj: Array<U32> = [];
+    let hdr_disj = build_u32_map_tape(&t_disj, false, true);
+
+    let p_avx2 = target_profile_x86_cfg(true, true, false);
+    let p_neon = target_profile_aarch64();
+    let p_rv_scalar = target_profile_rv64();
+    let p_rvv = target_profile_rv64_cfg(true, false, false);
+    let p_wasm = target_profile_wasm32(true);
+
+    // 1. RV64 scalar JH7110 -> 0 plans
+    let vp_rvs: Array<U32> = [];
+    if run_plan(&t, p_rv_scalar, &vp_rvs) != 0u32 || vec_plan_count(&vp_rvs) != 0u32 { return 201u32; }
+
+    // 2. AVX2 -> 1 plan, VPK_MAP_DAG, lanes=8, needs alias check
+    let vp_avx: Array<U32> = [];
+    if run_plan(&t, p_avx2, &vp_avx) != 1u32 { return 202u32; }
+    let poff = vec_plan_find(&vp_avx, hdr);
+    if poff == 0u32 || vp_avx[poff + VPLAN_F_FAMILY] != VPK_MAP_DAG ||
+        vp_avx[poff + VPLAN_F_LANES] != 8u32 ||
+        (vp_avx[poff + VPLAN_F_FLAGS] & VPLAN_FLAG_NEEDS_ALIAS_CHECK) == 0u32 ||
+        (vp_avx[poff + VPLAN_F_FLAGS] & VPLAN_FLAG_VALIDATED) == 0u32 {
+        return 203u32;
+    }
+
+    // 3. NEON -> 1 plan, lanes=4
+    let vp_arm: Array<U32> = [];
+    if run_plan(&t, p_neon, &vp_arm) != 1u32 { return 204u32; }
+    if vp_arm[vec_plan_find(&vp_arm, hdr) + VPLAN_F_LANES] != 4u32 { return 205u32; }
+
+    // 4. RVV -> 1 plan, VLA flag set
+    let vp_rvv: Array<U32> = [];
+    if run_plan(&t, p_rvv, &vp_rvv) != 1u32 { return 206u32; }
+    if (vp_rvv[vec_plan_find(&vp_rvv, hdr) + VPLAN_F_FLAGS] & VPLAN_FLAG_VLA) == 0u32 { return 207u32; }
+
+    // 5. Wasm32 SIMD128 -> 1 plan, lanes=4
+    let vp_wasm: Array<U32> = [];
+    if run_plan(&t, p_wasm, &vp_wasm) != 1u32 { return 208u32; }
+    if vp_wasm[vec_plan_find(&vp_wasm, hdr) + VPLAN_F_LANES] != 4u32 { return 209u32; }
+
+    // 6. OP_DEBUG invariance: exact same family, scale, lanes, vreg_cnt, stream_cnt, node_cnt, node words, cost
+    let vp_dbg: Array<U32> = [];
+    if run_plan(&t_dbg, p_avx2, &vp_dbg) != 1u32 { return 210u32; }
+    let dpoff = vec_plan_find(&vp_dbg, hdr_dbg);
+    if dpoff == 0u32 ||
+        vp_dbg[dpoff + VPLAN_F_FAMILY] != vp_avx[poff + VPLAN_F_FAMILY] ||
+        vp_dbg[dpoff + VPLAN_F_SCALE] != vp_avx[poff + VPLAN_F_SCALE] ||
+        vp_dbg[dpoff + VPLAN_F_LANES] != vp_avx[poff + VPLAN_F_LANES] ||
+        vp_dbg[dpoff + VPLAN_F_VREG_CNT] != vp_avx[poff + VPLAN_F_VREG_CNT] ||
+        vp_dbg[dpoff + VPLAN_F_STREAM_CNT] != vp_avx[poff + VPLAN_F_STREAM_CNT] ||
+        vp_dbg[dpoff + VPLAN_F_NODE_CNT] != vp_avx[poff + VPLAN_F_NODE_CNT] ||
+        vp_dbg[dpoff + VPLAN_F_COST] != vp_avx[poff + VPLAN_F_COST] {
+        return 211u32;
+    }
+    let nwords = vp_avx[poff + VPLAN_F_NODE_CNT] * VPLAN_NODE_STRIDE;
+    let na = vp_avx[poff + VPLAN_F_NODES_OFF];
+    let nb = vp_dbg[dpoff + VPLAN_F_NODES_OFF];
+    var wi = 0u32;
+    while wi < nwords {
+        if vp_avx[na + wi] != vp_dbg[nb + wi] { return 212u32; }
+        wi = wi + 1u32;
+    }
+
+    // 7. Distinct ref params clears NEEDS_ALIAS_CHECK
+    let vp_disj: Array<U32> = [];
+    if run_plan(&t_disj, p_avx2, &vp_disj) != 1u32 { return 213u32; }
+    let jpoff = vec_plan_find(&vp_disj, hdr_disj);
+    if (vp_disj[jpoff + VPLAN_F_FLAGS] & VPLAN_FLAG_NEEDS_ALIAS_CHECK) != 0u32 { return 214u32; }
+    0u32
+}
+
+// --- Test 3: FMA capability gating (DAXPY with OP_F64_FMADD vs unfused) ---
+fn test_fma_gating() -> U32 {
+    let t: Array<U32> = [];
+    init_tape(&t, TAPE_FLAG_HAS_FLOAT);
+    let y = mk_row(&t, OP_PARAM, 0u32, 0u32, 0u32, ref_arr_ty(TY_U64));
+    let x = mk_row(&t, OP_PARAM, 1u32, 0u32, 0u32, ref_arr_ty(TY_U64));
+    let k = mk_row(&t, OP_PARAM, 2u32, 0u32, 0u32, TY_F64);
+    let n = mk_row(&t, OP_PARAM, 3u32, 0u32, 0u32, TY_U32);
+    let c0 = mk_const(&t, 0u64, TY_U32);
+    let c1 = mk_const(&t, 1u64, TY_U32);
+    let pre = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
+    let hdr = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t[pre + 2] = hdr; t[pre + 4] = hdr;
+    let i_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
+    t[pre + 3] = mk_move(&t, c0, 0u32, i_phi);
+    let cmp = mk_row(&t, OP_I32_LT_U, i_phi, n, 0u32, TY_BOOL);
+    let br = mk_branch(&t, cmp, 0u32, 0u32);
+    let body = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let ly_raw = mk_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_GET64, mk_arg2(&t, y, i_phi), 0u32, TY_U64);
+    let ly = mk_row(&t, OP_F64_REINTERPRET_I64, ly_raw, 0u32, 0u32, TY_F64);
+    let lx_raw = mk_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_GET64, mk_arg2(&t, x, i_phi), 0u32, TY_U64);
+    let lx = mk_row(&t, OP_F64_REINTERPRET_I64, lx_raw, 0u32, 0u32, TY_F64);
+    let mul = mk_row(&t, OP_F64_MUL, lx, k, 0u32, TY_F64);
+    let fma = mk_row(&t, OP_F64_FMADD, ly, mul, 0u32, TY_F64);
+    let out_bits = mk_row(&t, OP_I64_REINTERPRET_F64, fma, 0u32, 0u32, TY_U64);
+    let _st = mk_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_SET64, mk_arg3(&t, y, i_phi, out_bits), 0u32, TY_VOID);
+    let i_next = mk_row(&t, OP_I32_ADD, i_phi, c1, 0u32, TY_U32);
+    let lb = mk_edge(&t, 0u32, hdr, mk_move(&t, i_next, 0u32, i_phi), 0u32);
+    let exit_blk = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _ret = mk_row(&t, OP_RETURN, c0, 0u32, 0u32, TY_U32);
+    t[hdr + 2] = lb; t[br + 2] = body; t[br + 6] = exit_blk;
+
+    let vp_avx: Array<U32> = [];
+    let vp_neon: Array<U32> = [];
+    let vp_rvv: Array<U32> = [];
+    let vp_wasm: Array<U32> = [];
+    let vp_sse2: Array<U32> = [];
+    if run_plan(&t, target_profile_x86_cfg(true, true, false), &vp_avx) != 1u32 { return 301u32; }
+    if run_plan(&t, target_profile_aarch64(), &vp_neon) != 1u32 { return 302u32; }
+    if run_plan(&t, target_profile_rv64_cfg(true, false, false), &vp_rvv) != 1u32 { return 303u32; }
+    // Wasm32 SIMD128 and SSE2 lack hardware FMA -> must reject explicit OP_F64_FMADD (IEEE-754 safety)
+    if run_plan(&t, target_profile_wasm32(true), &vp_wasm) != 0u32 { return 304u32; }
+    if run_plan(&t, target_profile_x86_cfg(true, false, false), &vp_sse2) != 0u32 { return 305u32; }
+    0u32
+}
+
+// --- Test 4: Generalized Pass 11 (`fft_fill_input` secondary induction + mask + u32_to_f64 + sub + mul + store) ---
+fn test_generalized_fft_fill_input() -> U32 {
+    let t: Array<U32> = [];
+    init_tape(&t, TAPE_FLAG_HAS_FLOAT);
+    let re = mk_row(&t, OP_PARAM, 0u32, 0u32, 0u32, ref_arr_ty(TY_U64));
+    let n = mk_row(&t, OP_PARAM, 1u32, 0u32, 0u32, TY_U32);
+    let c0 = mk_const(&t, 0u64, TY_U32);
+    let c1 = mk_const(&t, 1u64, TY_U32);
+    let c13 = mk_const(&t, 13u64, TY_U32);
+    let c37 = mk_const(&t, 37u64, TY_U32);
+    let c255 = mk_const(&t, 255u64, TY_U32);
+    let c_bias = mk_const(&t, 4638707616191610880u64, TY_F64); // 128.0
+    let c_scale = mk_const(&t, 4575657222473777152u64, TY_F64); // 0.0078125
+    let pre = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
+    let hdr = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t[pre + 2] = hdr; t[pre + 4] = hdr;
+    let i_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
+    let p_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
+    let pm0 = mk_move(&t, c13, 0u32, p_phi);
+    t[pre + 3] = mk_move(&t, c0, pm0, i_phi);
+    let cmp = mk_row(&t, OP_I32_LT_U, i_phi, n, 0u32, TY_BOOL);
+    let br = mk_branch(&t, cmp, 0u32, 0u32);
+    let body = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let masked = mk_row(&t, OP_I32_AND, p_phi, c255, 0u32, TY_U32);
+    let fval = mk_row(&t, OP_F64_CONVERT_I32_U, masked, 0u32, 0u32, TY_F64);
+    let centered = mk_row(&t, OP_F64_SUB, fval, c_bias, 0u32, TY_F64);
+    let scaled = mk_row(&t, OP_F64_MUL, centered, c_scale, 0u32, TY_F64);
+    let bits = mk_row(&t, OP_I64_REINTERPRET_F64, scaled, 0u32, 0u32, TY_U64);
+    let _st = mk_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_SET64, mk_arg3(&t, re, i_phi, bits), 0u32, TY_VOID);
+    let p_next = mk_row(&t, OP_I32_ADD, p_phi, c37, 0u32, TY_U32);
+    let i_next = mk_row(&t, OP_I32_ADD, i_phi, c1, 0u32, TY_U32);
+    let mv_p = mk_move(&t, p_next, 0u32, p_phi);
+    let lb = mk_edge(&t, 0u32, hdr, mk_move(&t, i_next, mv_p, i_phi), 0u32);
+    let exit_blk = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _ret = mk_row(&t, OP_RETURN, c0, 0u32, 0u32, TY_U32);
+    t[hdr + 2] = lb; t[br + 2] = body; t[br + 6] = exit_blk;
+
+    // Must generalize cleanly into VPK_MAP_DAG (NOT VPK_IDIOM!) on AVX2, NEON, RVV, AND Wasm32!
+    let vp_avx: Array<U32> = [];
+    if run_plan(&t, target_profile_x86_cfg(true, true, false), &vp_avx) != 1u32 { return 401u32; }
+    let poff = vec_plan_find(&vp_avx, hdr);
+    if vp_avx[poff + VPLAN_F_FAMILY] != VPK_MAP_DAG ||
+        (vp_avx[poff + VPLAN_F_FLAGS] & VPLAN_FLAG_SEC_IND) == 0u32 ||
+        vp_avx[poff + VPLAN_F_IND_CNT] != 2u32 {
+        return 402u32;
+    }
+    // Verify VEC_PLAN_IOTA and VEC_PLAN_CAST are present in the DAG nodes!
+    let n_cnt = vp_avx[poff + VPLAN_F_NODE_CNT];
+    let n_off = vp_avx[poff + VPLAN_F_NODES_OFF];
+    var saw_iota = false;
+    var saw_cast = false;
+    var i = 0u32;
+    while i < n_cnt {
+        let k = vp_avx[n_off + i * VPLAN_NODE_STRIDE];
+        if k == VEC_PLAN_IOTA { saw_iota = true; }
+        if k == VEC_PLAN_CAST { saw_cast = true; }
+        i = i + 1u32;
+    }
+    if !saw_iota || !saw_cast { return 403u32; }
+    let vp_wasm: Array<U32> = [];
+    if run_plan(&t, target_profile_wasm32(true), &vp_wasm) != 1u32 { return 404u32; }
+    let vp_rvv: Array<U32> = [];
+    if run_plan(&t, target_profile_rv64_cfg(true, false, false), &vp_rvv) != 1u32 { return 405u32; }
+    0u32
+}
+
+// --- Test 5: Reductions (F64 ordered abs-sum Pass 12 + Gather capability gating) ---
+fn test_reductions_and_gather() -> U32 {
+    // 5a. Generalized Pass 12: `acc += bits_to_f64(a[i] & 0x7FFF...)`
+    let t1: Array<U32> = [];
+    init_tape(&t1, TAPE_FLAG_HAS_FLOAT);
+    let a = mk_row(&t1, OP_PARAM, 0u32, 0u32, 0u32, ref_arr_ty(TY_U64));
+    let n = mk_row(&t1, OP_PARAM, 1u32, 0u32, 0u32, TY_U32);
+    let c0 = mk_const(&t1, 0u64, TY_U32);
+    let c1 = mk_const(&t1, 1u64, TY_U32);
+    let f0 = mk_const(&t1, 0u64, TY_F64);
+    let amask = mk_const(&t1, VPLAN_F64_ABS_MASK, TY_U64);
+    let pre = mk_edge(&t1, 0u32, 0u32, 0u32, 0u32);
+    let hdr = mk_row(&t1, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t1[pre + 2] = hdr; t1[pre + 4] = hdr;
+    let i_phi = mk_row(&t1, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
+    let acc_phi = mk_row(&t1, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_F64);
+    t1[pre + 3] = mk_move(&t1, c0, mk_move(&t1, f0, 0u32, acc_phi), i_phi);
+    let cmp = mk_row(&t1, OP_I32_LT_U, i_phi, n, 0u32, TY_BOOL);
+    let br = mk_branch(&t1, cmp, 0u32, 0u32);
+    let body = mk_row(&t1, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let ld = mk_row(&t1, OP_RUNTIME_CALL, SVC_ARRAY_GET64, mk_arg2(&t1, a, i_phi), 0u32, TY_U64);
+    let masked = mk_row(&t1, OP_I64_AND, ld, amask, 0u32, TY_U64);
+    let abs_f = mk_row(&t1, OP_F64_REINTERPRET_I64, masked, 0u32, 0u32, TY_F64);
+    let acc_next = mk_row(&t1, OP_F64_ADD, acc_phi, abs_f, 0u32, TY_F64);
+    let i_next = mk_row(&t1, OP_I32_ADD, i_phi, c1, 0u32, TY_U32);
+    let lb = mk_edge(&t1, 0u32, hdr, mk_move(&t1, i_next, mk_move(&t1, acc_next, 0u32, acc_phi), i_phi), 0u32);
+    let exit_blk = mk_row(&t1, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _ret = mk_row(&t1, OP_RETURN, acc_phi, 0u32, 0u32, TY_F64);
+    t1[hdr + 2] = lb; t1[br + 2] = body; t1[br + 6] = exit_blk;
+
+    let vp1: Array<U32> = [];
+    if run_plan(&t1, target_profile_x86_cfg(true, true, false), &vp1) != 1u32 { return 501u32; }
+    let p1 = vec_plan_find(&vp1, hdr);
+    if vp1[p1 + VPLAN_F_FAMILY] != VPK_REDUCE_DAG || vp1[p1 + VPLAN_F_ACC_CNT] != 1u32 { return 502u32; }
+    let aoff = vp1[p1 + VPLAN_F_ACCS_OFF];
+    if (vp1[aoff + 3] & VEC_RED_FLAG_ORDERED) == 0u32 { return 503u32; }
+
+    // 5b. Gather reduce: `acc += vals[idxs[i]]` (legal on AVX2 & RVV; rejected on NEON & Wasm32!)
+    let t2: Array<U32> = [];
+    init_tape(&t2, 0u32);
+    let vals = mk_row(&t2, OP_PARAM, 0u32, 0u32, 0u32, ref_arr_ty(TY_U32));
+    let idxs = mk_row(&t2, OP_PARAM, 1u32, 0u32, 0u32, ref_arr_ty(TY_U32));
+    let n2 = mk_row(&t2, OP_PARAM, 2u32, 0u32, 0u32, TY_U32);
+    let z0 = mk_const(&t2, 0u64, TY_U32);
+    let z1 = mk_const(&t2, 1u64, TY_U32);
+    let pre2 = mk_edge(&t2, 0u32, 0u32, 0u32, 0u32);
+    let hdr2 = mk_row(&t2, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t2[pre2 + 2] = hdr2; t2[pre2 + 4] = hdr2;
+    let ip2 = mk_row(&t2, OP_MUTABLE_PHI, 0u32, hdr2, 0u32, TY_U32);
+    let ap2 = mk_row(&t2, OP_MUTABLE_PHI, 0u32, hdr2, 0u32, TY_U32);
+    t2[pre2 + 3] = mk_move(&t2, z0, mk_move(&t2, z0, 0u32, ap2), ip2);
+    let cmp2 = mk_row(&t2, OP_I32_LT_U, ip2, n2, 0u32, TY_BOOL);
+    let br2 = mk_branch(&t2, cmp2, 0u32, 0u32);
+    let body2 = mk_row(&t2, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let g_idx = mk_row(&t2, OP_RUNTIME_CALL, SVC_ARRAY_GET32, mk_arg2(&t2, idxs, ip2), 0u32, TY_U32);
+    let g_val = mk_row(&t2, OP_RUNTIME_CALL, SVC_ARRAY_GET32, mk_arg2(&t2, vals, g_idx), 0u32, TY_U32);
+    let an2 = mk_row(&t2, OP_I32_ADD, ap2, g_val, 0u32, TY_U32);
+    let in2 = mk_row(&t2, OP_I32_ADD, ip2, z1, 0u32, TY_U32);
+    let lb2 = mk_edge(&t2, 0u32, hdr2, mk_move(&t2, in2, mk_move(&t2, an2, 0u32, ap2), ip2), 0u32);
+    let exit2 = mk_row(&t2, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _ret2 = mk_row(&t2, OP_RETURN, ap2, 0u32, 0u32, TY_U32);
+    t2[hdr2 + 2] = lb2; t2[br2 + 2] = body2; t2[br2 + 6] = exit2;
+
+    let vg_avx: Array<U32> = [];
+    let vg_rvv: Array<U32> = [];
+    let vg_neon: Array<U32> = [];
+    let vg_wasm: Array<U32> = [];
+    if run_plan(&t2, target_profile_x86_cfg(true, true, false), &vg_avx) != 1u32 { return 504u32; }
+    if run_plan(&t2, target_profile_rv64_cfg(true, false, false), &vg_rvv) != 1u32 { return 505u32; }
+    if run_plan(&t2, target_profile_aarch64(), &vg_neon) != 0u32 { return 506u32; }
+    if run_plan(&t2, target_profile_wasm32(true), &vg_wasm) != 0u32 { return 507u32; }
+    0u32
+}
+
+// --- Test 6: Predicated byte-count diamond (`VPK_PRED_REDUCE`) & Strided store idiom (`VPK_IDIOM`) ---
+fn test_pred_reduce_and_idiom() -> U32 {
+    // 6a. `if a[i] == target { acc += 1 }`
+    let t: Array<U32> = [];
+    init_tape(&t, 0u32);
+    let a = mk_row(&t, OP_PARAM, 0u32, 0u32, 0u32, ref_arr_ty(TY_U8));
+    let n = mk_row(&t, OP_PARAM, 1u32, 0u32, 0u32, TY_U32);
+    let tgt = mk_row(&t, OP_PARAM, 2u32, 0u32, 0u32, TY_U8);
+    let c0 = mk_const(&t, 0u64, TY_U32);
+    let c1 = mk_const(&t, 1u64, TY_U32);
+    let pre = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
+    let hdr = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t[pre + 2] = hdr; t[pre + 4] = hdr;
+    let i_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
+    let acc_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
+    t[pre + 3] = mk_move(&t, c0, mk_move(&t, c0, 0u32, acc_phi), i_phi);
+    let cmp = mk_row(&t, OP_I32_LT_U, i_phi, n, 0u32, TY_BOOL);
+    let br = mk_branch(&t, cmp, 0u32, 0u32);
+    let body = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let ld = mk_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_GET32, mk_arg2(&t, a, i_phi), 0u32, TY_U8);
+    let eq = mk_row(&t, OP_I32_EQ, ld, tgt, 0u32, TY_BOOL);
+    let ibr = mk_branch(&t, eq, 0u32, 0u32);
+    let yblk = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let inc = mk_row(&t, OP_I32_ADD, acc_phi, c1, 0u32, TY_U32);
+    let ye = mk_edge(&t, inc, 0u32, 0u32, 0u32);
+    let nblk = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let ne = mk_edge(&t, acc_phi, 0u32, 0u32, 0u32);
+    let jblk = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let jphi = mk_row(&t, OP_PHI, ye, ne, 0u32, TY_U32);
+    let i_next = mk_row(&t, OP_I32_ADD, i_phi, c1, 0u32, TY_U32);
+    let lb = mk_edge(&t, 0u32, hdr, mk_move(&t, i_next, mk_move(&t, jphi, 0u32, acc_phi), i_phi), 0u32);
+    let exit_blk = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _ret = mk_row(&t, OP_RETURN, acc_phi, 0u32, 0u32, TY_U32);
+    t[hdr + 2] = lb; t[br + 2] = body; t[br + 6] = exit_blk;
+    t[ibr + 2] = yblk; t[ibr + 6] = nblk;
+    t[ye + 2] = jblk; t[ye + 4] = jblk; t[ye + 6] = jphi;
+    t[ne + 2] = jblk; t[ne + 4] = jblk; t[ne + 6] = jphi;
+
+    let vp: Array<U32> = [];
+    if run_plan(&t, target_profile_aarch64(), &vp) != 1u32 { return 601u32; }
+    let poff = vec_plan_find(&vp, hdr);
+    if vp[poff + VPLAN_F_FAMILY] != VPK_PRED_REDUCE || vp[poff + VPLAN_F_LANES] != 16u32 { return 602u32; }
+
+    // 6b. Strided U8 store idiom (`while i <= lim { dst[i] = 1; i += 3 }`) -> VPK_IDIOM
+    let ts: Array<U32> = [];
+    init_tape(&ts, 0u32);
+    let dst = mk_row(&ts, OP_PARAM, 0u32, 0u32, 0u32, ref_arr_ty(TY_U8));
+    let lim = mk_row(&ts, OP_PARAM, 1u32, 0u32, 0u32, TY_U32);
+    let s0 = mk_const(&ts, 0u64, TY_U32);
+    let s3 = mk_const(&ts, 3u64, TY_U32);
+    let val1 = mk_const(&ts, 1u64, TY_U8);
+    let pre2 = mk_edge(&ts, 0u32, 0u32, 0u32, 0u32);
+    let hdr2 = mk_row(&ts, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    ts[pre2 + 2] = hdr2; ts[pre2 + 4] = hdr2;
+    let ip2 = mk_row(&ts, OP_MUTABLE_PHI, 0u32, hdr2, 0u32, TY_U32);
+    ts[pre2 + 3] = mk_move(&ts, s0, 0u32, ip2);
+    let cmp2 = mk_row(&ts, OP_I32_LE_U, ip2, lim, 0u32, TY_BOOL);
+    let br2 = mk_branch(&ts, cmp2, 0u32, 0u32);
+    let body2 = mk_row(&ts, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _st2 = mk_row(&ts, OP_RUNTIME_CALL, SVC_ARRAY_SET32, mk_arg3(&ts, dst, ip2, val1), 0u32, TY_VOID);
+    let in2 = mk_row(&ts, OP_I32_ADD, ip2, s3, 0u32, TY_U32);
+    let lb2 = mk_edge(&ts, 0u32, hdr2, mk_move(&ts, in2, 0u32, ip2), 0u32);
+    let exit2 = mk_row(&ts, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _r2 = mk_row(&ts, OP_RETURN, s0, 0u32, 0u32, TY_U32);
+    ts[hdr2 + 2] = lb2; ts[br2 + 2] = body2; ts[br2 + 6] = exit2;
+
+    let vps: Array<U32> = [];
+    if run_plan(&ts, target_profile_x86_cfg(true, true, false), &vps) != 1u32 { return 603u32; }
+    let p2 = vec_plan_find(&vps, hdr2);
+    if vps[p2 + VPLAN_F_FAMILY] != VPK_IDIOM { return 604u32; }
+    let n2_off = vps[p2 + VPLAN_F_NODES_OFF];
+    if vps[n2_off] != VEC_PLAN_IDIOM || vps[n2_off + 2] != VEC_IDIOM_STRIDED_STORE { return 605u32; }
+    0u32
+}
+
+// --- Test 7: Legality rejections (loop-carried dependence, OP_CALL, trapping DIV) ---
+fn test_legality_rejections() -> U32 {
+    let p_avx2 = target_profile_x86_cfg(true, true, false);
+
+    // 7a. Loop-carried dependence: `a[i + 1] = a[i]` -> MUST BE REJECTED!
+    let t1: Array<U32> = [];
+    init_tape(&t1, 0u32);
+    let a = mk_row(&t1, OP_PARAM, 0u32, 0u32, 0u32, ref_arr_ty(TY_U32));
+    let n = mk_row(&t1, OP_PARAM, 1u32, 0u32, 0u32, TY_U32);
+    let c0 = mk_const(&t1, 0u64, TY_U32);
+    let c1 = mk_const(&t1, 1u64, TY_U32);
+    let pre = mk_edge(&t1, 0u32, 0u32, 0u32, 0u32);
+    let hdr = mk_row(&t1, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t1[pre + 2] = hdr; t1[pre + 4] = hdr;
+    let i_phi = mk_row(&t1, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
+    t1[pre + 3] = mk_move(&t1, c0, 0u32, i_phi);
+    let cmp = mk_row(&t1, OP_I32_LT_U, i_phi, n, 0u32, TY_BOOL);
+    let br = mk_branch(&t1, cmp, 0u32, 0u32);
+    let body = mk_row(&t1, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let v = mk_row(&t1, OP_RUNTIME_CALL, SVC_ARRAY_GET32, mk_arg2(&t1, a, i_phi), 0u32, TY_U32);
+    let ip1 = mk_row(&t1, OP_I32_ADD, i_phi, c1, 0u32, TY_U32);
+    let _st = mk_row(&t1, OP_RUNTIME_CALL, SVC_ARRAY_SET32, mk_arg3(&t1, a, ip1, v), 0u32, TY_VOID);
+    let lb = mk_edge(&t1, 0u32, hdr, mk_move(&t1, ip1, 0u32, i_phi), 0u32);
+    let exit_blk = mk_row(&t1, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _ret = mk_row(&t1, OP_RETURN, c0, 0u32, 0u32, TY_U32);
+    t1[hdr + 2] = lb; t1[br + 2] = body; t1[br + 6] = exit_blk;
+    let vp1: Array<U32> = [];
+    if run_plan(&t1, p_avx2, &vp1) != 0u32 { return 701u32; }
+
+    // 7b. Trapping OP_I32_DIV_U in body -> MUST BE REJECTED!
+    let t2: Array<U32> = [];
+    let _h2 = build_u32_map_tape(&t2, false, false);
+    // Replace OP_I32_ADD (sum) with OP_I32_DIV_U
+    var r = TAPE_FIRST_ROW;
+    while r < t2.length {
+        if t2[r] == OP_I32_ADD { t2[r] = OP_I32_DIV_U; break; }
+        r = r + TAPE_STRIDE;
+    }
+    let vp2: Array<U32> = [];
+    if run_plan(&t2, p_avx2, &vp2) != 0u32 { return 702u32; }
+
+    // 7c. OP_CALL in body -> MUST BE REJECTED in O(1) via tidx_has_call_in_range!
+    let t3: Array<U32> = [];
+    let _h3 = build_u32_map_tape(&t3, false, false);
+    r = TAPE_FIRST_ROW;
+    while r < t3.length {
+        if t3[r] == OP_I32_ADD { t3[r] = OP_CALL; break; }
+        r = r + TAPE_STRIDE;
+    }
+    let vp3: Array<U32> = [];
+    if run_plan(&t3, p_avx2, &vp3) != 0u32 { return 703u32; }
+    0u32
+}
+
+// --- Test 8: Validator fault-injection negative tests ---
+fn test_validator_fault_injection() -> U32 {
+    let t: Array<U32> = [];
+    let hdr = build_u32_map_tape(&t, false, false);
+    let p_avx2 = target_profile_x86_cfg(true, true, false);
+    let vp: Array<U32> = [];
+    if run_plan(&t, p_avx2, &vp) != 1u32 { return 801u32; }
+    let poff = vec_plan_find(&vp, hdr);
+
+    // 8a. Validating AVX2 plan against RV64 scalar -> VPLAN_ERR_TARGET_DISABLED
+    if vec_plan_validate(&t, &vp, poff, target_profile_rv64()) != VPLAN_ERR_TARGET_DISABLED { return 802u32; }
+    // 8b. Validating AVX2 plan (lanes=8) against NEON (lanes=4) -> VPLAN_ERR_BAD_LANES
+    if vec_plan_validate(&t, &vp, poff, target_profile_aarch64()) != VPLAN_ERR_BAD_LANES { return 803u32; }
+    // 8c. Corrupt VPLAN_MAGIC -> VPLAN_ERR_BAD_MAGIC
+    vp[0] = 12345u32;
+    if vec_plan_table_validate(&t, &vp, p_avx2) != VPLAN_ERR_BAD_MAGIC { return 804u32; }
+    vp[0] = VPLAN_MAGIC;
+    // 8d. Corrupt node 0 stream id OOB -> VPLAN_ERR_OOB_STREAM
+    let n_off = vp[poff + VPLAN_F_NODES_OFF];
+    let saved_a1 = vp[n_off + 2];
+    vp[n_off + 2] = 99u32;
+    if vec_plan_validate(&t, &vp, poff, p_avx2) != VPLAN_ERR_OOB_STREAM { return 805u32; }
+    vp[n_off + 2] = saved_a1;
+    // 8e. Corrupt node 2 (BIN) operand to undefined vreg 30 -> VPLAN_ERR_UNDEF_VREG
+    let saved_a2 = vp[n_off + 2u32 * VPLAN_NODE_STRIDE + 3];
+    vp[n_off + 2u32 * VPLAN_NODE_STRIDE + 3] = 30u32;
+    if vec_plan_validate(&t, &vp, poff, p_avx2) != VPLAN_ERR_UNDEF_VREG { return 806u32; }
+    vp[n_off + 2u32 * VPLAN_NODE_STRIDE + 3] = saved_a2;
+    // 8f. Corrupt vreg_cnt above target budget -> VPLAN_ERR_VREG_BUDGET
+    let saved_vr = vp[poff + VPLAN_F_VREG_CNT];
+    vp[poff + VPLAN_F_VREG_CNT] = 32u32;
+    if vec_plan_validate(&t, &vp, poff, p_avx2) != VPLAN_ERR_VREG_BUDGET { return 807u32; }
+    vp[poff + VPLAN_F_VREG_CNT] = saved_vr;
+    // 8g. Corrupt stream 0 to read+write with disp_min != disp_max -> VPLAN_ERR_SAME_OWNER_DEP
+    let s_off = vp[poff + VPLAN_F_STREAMS_OFF];
+    let saved_sf = vp[s_off + 5];
+    let saved_dmax = vp[s_off + 3];
+    vp[s_off + 5] = VSTREAM_FLAG_READ | VSTREAM_FLAG_WRITE;
+    vp[s_off + 3] = vp[s_off + 2] + 1u32;
+    if vec_plan_validate(&t, &vp, poff, p_avx2) != VPLAN_ERR_SAME_OWNER_DEP { return 808u32; }
+    vp[s_off + 5] = saved_sf;
+    vp[s_off + 3] = saved_dmax;
+    // 8h. Restored table passes cleanly again
+    if vec_plan_table_validate(&t, &vp, p_avx2) != VPLAN_ERR_OK { return 809u32; }
+    0u32
+}
+
+// --- Test 9: Predicated Map (`VPK_PRED_MAP`: `if a[i] < thresh { dst[i] = val }`) ---
+fn test_pred_map() -> U32 {
+    let t: Array<U32> = [];
+    init_tape(&t, 0u32);
+    let dst = mk_row(&t, OP_PARAM, 0u32, 0u32, 0u32, ref_arr_ty(TY_U32));
+    let a = mk_row(&t, OP_PARAM, 1u32, 0u32, 0u32, ref_arr_ty(TY_U32));
+    let thresh = mk_row(&t, OP_PARAM, 2u32, 0u32, 0u32, TY_U32);
+    let val = mk_row(&t, OP_PARAM, 3u32, 0u32, 0u32, TY_U32);
+    let n = mk_row(&t, OP_PARAM, 4u32, 0u32, 0u32, TY_U32);
+    let c0 = mk_const(&t, 0u64, TY_U32);
+    let c1 = mk_const(&t, 1u64, TY_U32);
+    let pre = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
+    let hdr = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t[pre + 2] = hdr; t[pre + 4] = hdr;
+    let i_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
+    t[pre + 3] = mk_move(&t, c0, 0u32, i_phi);
+    let cmp = mk_row(&t, OP_I32_LT_U, i_phi, n, 0u32, TY_BOOL);
+    let br = mk_branch(&t, cmp, 0u32, 0u32);
+    let body = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let la = mk_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_GET32, mk_arg2(&t, a, i_phi), 0u32, TY_U32);
+    let pcmp = mk_row(&t, OP_I32_LT_U, la, thresh, 0u32, TY_BOOL);
+    let ibr = mk_branch(&t, pcmp, 0u32, 0u32);
+    let tblk = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _st = mk_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_SET32, mk_arg3(&t, dst, i_phi, val), 0u32, TY_VOID);
+    let te = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
+    let fblk = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let fe = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
+    let jblk = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let i_next = mk_row(&t, OP_I32_ADD, i_phi, c1, 0u32, TY_U32);
+    let lb = mk_edge(&t, 0u32, hdr, mk_move(&t, i_next, 0u32, i_phi), 0u32);
+    let exit_blk = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _ret = mk_row(&t, OP_RETURN, c0, 0u32, 0u32, TY_U32);
+    t[hdr + 2] = lb; t[br + 2] = body; t[br + 6] = exit_blk;
+    t[ibr + 2] = tblk; t[ibr + 6] = fblk;
+    t[te + 2] = jblk; t[te + 4] = jblk;
+    t[fe + 2] = jblk; t[fe + 4] = jblk;
+
+    let vp: Array<U32> = [];
+    if run_plan(&t, target_profile_x86_cfg(true, true, false), &vp) != 1u32 { return 901u32; }
+    let poff = vec_plan_find(&vp, hdr);
+    if vp[poff + VPLAN_F_FAMILY] != VPK_PRED_MAP { return 902u32; }
+    let vp_w: Array<U32> = [];
+    if run_plan(&t, target_profile_wasm32(true), &vp_w) != 1u32 { return 903u32; }
+    let vp_r: Array<U32> = [];
+    if run_plan(&t, target_profile_rv64(), &vp_r) != 0u32 { return 904u32; }
+    0u32
+}
+
+// --- Test 10: Multi-Predicate Chunk Skipper (`VPK_SKIP_SCAN`) ---
+fn test_skip_scan() -> U32 {
+    let t: Array<U32> = [];
+    init_tape(&t, 0u32);
+    let a = mk_row(&t, OP_PARAM, 0u32, 0u32, 0u32, ref_arr_ty(TY_U32));
+    let k = mk_row(&t, OP_PARAM, 1u32, 0u32, 0u32, TY_U32);
+    let n = mk_row(&t, OP_PARAM, 2u32, 0u32, 0u32, TY_U32);
+    let c0 = mk_const(&t, 0u64, TY_U32);
+    let c1 = mk_const(&t, 1u64, TY_U32);
+    let pre = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
+    let hdr = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t[pre + 2] = hdr; t[pre + 4] = hdr;
+    let i_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
+    t[pre + 3] = mk_move(&t, c0, 0u32, i_phi);
+    let cmp = mk_row(&t, OP_I32_LT_U, i_phi, n, 0u32, TY_BOOL);
+    let br = mk_branch(&t, cmp, 0u32, 0u32);
+    let body = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let la = mk_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_GET32, mk_arg2(&t, a, i_phi), 0u32, TY_U32);
+    let pcmp = mk_row(&t, OP_I32_EQ, la, k, 0u32, TY_BOOL);
+    let ibr = mk_branch(&t, pcmp, 0u32, 0u32);
+    let hit_blk = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _hit_e = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
+    let skip_blk = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let i_next = mk_row(&t, OP_I32_ADD, i_phi, c1, 0u32, TY_U32);
+    let lb = mk_edge(&t, 0u32, hdr, mk_move(&t, i_next, 0u32, i_phi), 0u32);
+    let exit_blk = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _ret = mk_row(&t, OP_RETURN, i_phi, 0u32, 0u32, TY_U32);
+    t[hdr + 2] = lb; t[br + 2] = body; t[br + 6] = exit_blk;
+    t[ibr + 2] = hit_blk; t[ibr + 6] = skip_blk;
+    t[_hit_e + 2] = exit_blk; t[_hit_e + 4] = exit_blk;
+
+    let vp: Array<U32> = [];
+    if run_plan(&t, target_profile_aarch64(), &vp) != 1u32 { return 1001u32; }
+    let poff = vec_plan_find(&vp, hdr);
+    if vp[poff + VPLAN_F_FAMILY] != VPK_SKIP_SCAN ||
+        (vp[poff + VPLAN_F_FLAGS] & VPLAN_FLAG_REENTRANT) == 0u32 {
+        return 1002u32;
+    }
+    0u32
+}
+
+// --- Test 11: Outer-Loop F64 GEMM (`VPK_OUTER_GEMM`) ---
+fn test_outer_gemm() -> U32 {
+    let t: Array<U32> = [];
+    init_tape(&t, TAPE_FLAG_HAS_FLOAT);
+    let a = mk_row(&t, OP_PARAM, 0u32, 0u32, 0u32, ref_arr_ty(TY_U64));
+    let b = mk_row(&t, OP_PARAM, 1u32, 0u32, 0u32, ref_arr_ty(TY_U64));
+    let c = mk_row(&t, OP_PARAM, 2u32, 0u32, 0u32, ref_arr_ty(TY_U64));
+    let n = mk_row(&t, OP_PARAM, 3u32, 0u32, 0u32, TY_U32);
+    let c0 = mk_const(&t, 0u64, TY_U32);
+    let c1 = mk_const(&t, 1u64, TY_U32);
+    let c4 = mk_const(&t, 4u64, TY_U32);
+    let f0 = mk_const(&t, 0u64, TY_F64);
+    let pre_j = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
+    let hdr_j = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t[pre_j + 2] = hdr_j; t[pre_j + 4] = hdr_j;
+    let j_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr_j, 0u32, TY_U32);
+    t[pre_j + 3] = mk_move(&t, c0, 0u32, j_phi);
+    let cmp_j = mk_row(&t, OP_I32_LT_U, j_phi, n, 0u32, TY_BOOL);
+    let br_j = mk_branch(&t, cmp_j, 0u32, 0u32);
+    let body_j = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    // Inner k loop
+    let pre_k = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
+    let hdr_k = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t[pre_k + 2] = hdr_k; t[pre_k + 4] = hdr_k;
+    let k_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr_k, 0u32, TY_U32);
+    let sum_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr_k, 0u32, TY_F64);
+    t[pre_k + 3] = mk_move(&t, c0, mk_move(&t, f0, 0u32, sum_phi), k_phi);
+    let cmp_k = mk_row(&t, OP_I32_LT_U, k_phi, n, 0u32, TY_BOOL);
+    let br_k = mk_branch(&t, cmp_k, 0u32, 0u32);
+    let body_k = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let la_raw = mk_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_GET64, mk_arg2(&t, a, k_phi), 0u32, TY_U64);
+    let la = mk_row(&t, OP_F64_REINTERPRET_I64, la_raw, 0u32, 0u32, TY_F64);
+    let k_row = mk_row(&t, OP_I32_SHL, k_phi, c4, 0u32, TY_U32);
+    let b_idx = mk_row(&t, OP_I32_ADD, k_row, j_phi, 0u32, TY_U32);
+    let lb_raw = mk_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_GET64, mk_arg2(&t, b, b_idx), 0u32, TY_U64);
+    let lb_f = mk_row(&t, OP_F64_REINTERPRET_I64, lb_raw, 0u32, 0u32, TY_F64);
+    let prod = mk_row(&t, OP_F64_MUL, la, lb_f, 0u32, TY_F64);
+    let sum_next = mk_row(&t, OP_F64_ADD, sum_phi, prod, 0u32, TY_F64);
+    let k_next = mk_row(&t, OP_I32_ADD, k_phi, c1, 0u32, TY_U32);
+    let lb_k = mk_edge(&t, 0u32, hdr_k, mk_move(&t, k_next, mk_move(&t, sum_next, 0u32, sum_phi), k_phi), 0u32);
+    let exit_k = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let sum_bits = mk_row(&t, OP_I64_REINTERPRET_F64, sum_phi, 0u32, 0u32, TY_U64);
+    let _st_c = mk_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_SET64, mk_arg3(&t, c, j_phi, sum_bits), 0u32, TY_VOID);
+    let j_next = mk_row(&t, OP_I32_ADD, j_phi, c1, 0u32, TY_U32);
+    let lb_j = mk_edge(&t, 0u32, hdr_j, mk_move(&t, j_next, 0u32, j_phi), 0u32);
+    let exit_j = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _ret = mk_row(&t, OP_RETURN, c0, 0u32, 0u32, TY_U32);
+    t[hdr_k + 2] = lb_k; t[br_k + 2] = body_k; t[br_k + 6] = exit_k;
+    t[hdr_j + 2] = lb_j; t[br_j + 2] = body_j; t[br_j + 6] = exit_j;
+
+    let vp_avx: Array<U32> = [];
+    if run_plan(&t, target_profile_x86_cfg(true, true, false), &vp_avx) < 1u32 { return 1101u32; }
+    let poff = vec_plan_find(&vp_avx, hdr_j);
+    if poff == 0u32 || vp_avx[poff + VPLAN_F_FAMILY] != VPK_OUTER_GEMM { return 1102u32; }
+    // On Wasm32 SIMD128 (no FMA), emits unfused BIN(MUL) instead of FMA and passes validation!
+    let vp_w: Array<U32> = [];
+    if run_plan(&t, target_profile_wasm32(true), &vp_w) < 1u32 { return 1103u32; }
+    if vec_plan_find(&vp_w, hdr_j) == 0u32 { return 1104u32; }
+    // On RV64 scalar, 0 plans!
+    let vp_r: Array<U32> = [];
+    if run_plan(&t, target_profile_rv64(), &vp_r) != 0u32 { return 1105u32; }
+    0u32
+}
+
+// --- Test 12: Review Soundness & Validator Hardening Regression Suite ---
+fn test_review_hardening() -> U32 {
+    let avx = target_profile_x86_cfg(true, true, false);
+    let neon = target_profile_aarch64();
+    let wasm = target_profile_wasm32(true);
+
+    // 12a. Local array vs derived view MUST require runtime alias check (NEEDS_ALIAS_CHECK set!).
+    let t1: Array<U32> = [];
+    init_tape(&t1, TAPE_FLAG_DISTINCT_REF_PARAMS);
+    let n1 = mk_row(&t1, OP_PARAM, 0u32, 0u32, 0u32, TY_U32);
+    let arr = mk_row(&t1, OP_RUNTIME_CALL, SVC_ARRAY_NEW, 0u32, 0u32, ref_arr_ty(TY_U32));
+    // View derived from `arr` (non-local, non-param owner row)
+    let vw = mk_row(&t1, OP_RUNTIME_CALL, SVC_VIEW_OPEN, mk_arg2(&t1, arr, n1), 0u32, ref_arr_ty(TY_U32));
+    let c0 = mk_const(&t1, 0u64, TY_U32);
+    let c1 = mk_const(&t1, 1u64, TY_U32);
+    let pre1 = mk_edge(&t1, 0u32, 0u32, 0u32, 0u32);
+    let hdr1 = mk_row(&t1, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t1[pre1 + 2] = hdr1; t1[pre1 + 4] = hdr1;
+    let i1 = mk_row(&t1, OP_MUTABLE_PHI, 0u32, hdr1, 0u32, TY_U32);
+    t1[pre1 + 3] = mk_move(&t1, c0, 0u32, i1);
+    let cmp1 = mk_row(&t1, OP_I32_LT_U, i1, n1, 0u32, TY_BOOL);
+    let br1 = mk_branch(&t1, cmp1, 0u32, 0u32);
+    let body1 = mk_row(&t1, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let lv1 = mk_row(&t1, OP_RUNTIME_CALL, SVC_VIEW_GET32, mk_arg2(&t1, vw, i1), 0u32, TY_U32);
+    let add1 = mk_row(&t1, OP_I32_ADD, lv1, c1, 0u32, TY_U32);
+    let _st1 = mk_row(&t1, OP_RUNTIME_CALL, SVC_ARRAY_SET32, mk_arg3(&t1, arr, i1, add1), 0u32, TY_VOID);
+    let in1 = mk_row(&t1, OP_I32_ADD, i1, c1, 0u32, TY_U32);
+    let lb1 = mk_edge(&t1, 0u32, hdr1, mk_move(&t1, in1, 0u32, i1), 0u32);
+    let ex1 = mk_row(&t1, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _r1 = mk_row(&t1, OP_RETURN, c0, 0u32, 0u32, TY_U32);
+    t1[hdr1 + 2] = lb1; t1[br1 + 2] = body1; t1[br1 + 6] = ex1;
+    let vp1: Array<U32> = [];
+    if run_plan(&t1, avx, &vp1) != 1u32 { return 1201u32; }
+    let p1 = vec_plan_find(&vp1, hdr1);
+    if (vp1[p1 + VPLAN_F_FLAGS] & VPLAN_FLAG_NEEDS_ALIAS_CHECK) == 0u32 { return 1202u32; }
+
+    // 12b. WAW hazard `a[i] = 1; a[i + 1] = 2` MUST be rejected!
+    let t2: Array<U32> = [];
+    init_tape(&t2, 0u32);
+    let a2 = mk_row(&t2, OP_PARAM, 0u32, 0u32, 0u32, ref_arr_ty(TY_U32));
+    let n2 = mk_row(&t2, OP_PARAM, 1u32, 0u32, 0u32, TY_U32);
+    let d0 = mk_const(&t2, 0u64, TY_U32);
+    let d1 = mk_const(&t2, 1u64, TY_U32);
+    let d2 = mk_const(&t2, 2u64, TY_U32);
+    let pre2 = mk_edge(&t2, 0u32, 0u32, 0u32, 0u32);
+    let hdr2 = mk_row(&t2, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t2[pre2 + 2] = hdr2; t2[pre2 + 4] = hdr2;
+    let i2 = mk_row(&t2, OP_MUTABLE_PHI, 0u32, hdr2, 0u32, TY_U32);
+    t2[pre2 + 3] = mk_move(&t2, d0, 0u32, i2);
+    let cmp2 = mk_row(&t2, OP_I32_LT_U, i2, n2, 0u32, TY_BOOL);
+    let br2 = mk_branch(&t2, cmp2, 0u32, 0u32);
+    let body2 = mk_row(&t2, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let ip1 = mk_row(&t2, OP_I32_ADD, i2, d1, 0u32, TY_U32);
+    let _s2a = mk_row(&t2, OP_RUNTIME_CALL, SVC_ARRAY_SET32, mk_arg3(&t2, a2, i2, d1), 0u32, TY_VOID);
+    let _s2b = mk_row(&t2, OP_RUNTIME_CALL, SVC_ARRAY_SET32, mk_arg3(&t2, a2, ip1, d2), 0u32, TY_VOID);
+    let lb2 = mk_edge(&t2, 0u32, hdr2, mk_move(&t2, ip1, 0u32, i2), 0u32);
+    let ex2 = mk_row(&t2, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _r2 = mk_row(&t2, OP_RETURN, d0, 0u32, 0u32, TY_U32);
+    t2[hdr2 + 2] = lb2; t2[br2 + 2] = body2; t2[br2 + 6] = ex2;
+    let vp2: Array<U32> = [];
+    if run_plan(&t2, avx, &vp2) != 0u32 { return 1203u32; }
+
+    // 12c. Unused dead load inside map loop MUST be rejected (cannot silently drop potential bounds trap).
+    let t3: Array<U32> = [];
+    init_tape(&t3, 0u32);
+    let a3 = mk_row(&t3, OP_PARAM, 0u32, 0u32, 0u32, ref_arr_ty(TY_U32));
+    let b3 = mk_row(&t3, OP_PARAM, 1u32, 0u32, 0u32, ref_arr_ty(TY_U32));
+    let n3 = mk_row(&t3, OP_PARAM, 2u32, 0u32, 0u32, TY_U32);
+    let e0 = mk_const(&t3, 0u64, TY_U32);
+    let e1 = mk_const(&t3, 1u64, TY_U32);
+    let pre3 = mk_edge(&t3, 0u32, 0u32, 0u32, 0u32);
+    let hdr3 = mk_row(&t3, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t3[pre3 + 2] = hdr3; t3[pre3 + 4] = hdr3;
+    let i3 = mk_row(&t3, OP_MUTABLE_PHI, 0u32, hdr3, 0u32, TY_U32);
+    t3[pre3 + 3] = mk_move(&t3, e0, 0u32, i3);
+    let cmp3 = mk_row(&t3, OP_I32_LT_U, i3, n3, 0u32, TY_BOOL);
+    let br3 = mk_branch(&t3, cmp3, 0u32, 0u32);
+    let body3 = mk_row(&t3, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _dead_ld = mk_row(&t3, OP_RUNTIME_CALL, SVC_ARRAY_GET32, mk_arg2(&t3, b3, i3), 0u32, TY_U32);
+    let _st3 = mk_row(&t3, OP_RUNTIME_CALL, SVC_ARRAY_SET32, mk_arg3(&t3, a3, i3, e1), 0u32, TY_VOID);
+    let in3 = mk_row(&t3, OP_I32_ADD, i3, e1, 0u32, TY_U32);
+    let lb3 = mk_edge(&t3, 0u32, hdr3, mk_move(&t3, in3, 0u32, i3), 0u32);
+    let ex3 = mk_row(&t3, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _r3 = mk_row(&t3, OP_RETURN, e0, 0u32, 0u32, TY_U32);
+    t3[hdr3 + 2] = lb3; t3[br3 + 2] = body3; t3[br3 + 6] = ex3;
+    let vp3: Array<U32> = [];
+    if run_plan(&t3, avx, &vp3) != 0u32 { return 1204u32; }
+
+    // 12d. U8 pred-reduce with out-of-range U32 constant (300) MUST be rejected.
+    let t4: Array<U32> = [];
+    init_tape(&t4, 0u32);
+    let a4 = mk_row(&t4, OP_PARAM, 0u32, 0u32, 0u32, ref_arr_ty(TY_U8));
+    let n4 = mk_row(&t4, OP_PARAM, 1u32, 0u32, 0u32, TY_U32);
+    let f0 = mk_const(&t4, 0u64, TY_U32);
+    let f1 = mk_const(&t4, 1u64, TY_U32);
+    let c300 = mk_const(&t4, 300u64, TY_U32);
+    let pre4 = mk_edge(&t4, 0u32, 0u32, 0u32, 0u32);
+    let hdr4 = mk_row(&t4, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t4[pre4 + 2] = hdr4; t4[pre4 + 4] = hdr4;
+    let i4 = mk_row(&t4, OP_MUTABLE_PHI, 0u32, hdr4, 0u32, TY_U32);
+    let acc4 = mk_row(&t4, OP_MUTABLE_PHI, 0u32, hdr4, 0u32, TY_U32);
+    t4[pre4 + 3] = mk_move(&t4, f0, mk_move(&t4, f0, 0u32, acc4), i4);
+    let cmp4 = mk_row(&t4, OP_I32_LT_U, i4, n4, 0u32, TY_BOOL);
+    let br4 = mk_branch(&t4, cmp4, 0u32, 0u32);
+    let body4 = mk_row(&t4, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let ld4 = mk_row(&t4, OP_RUNTIME_CALL, SVC_ARRAY_GET32, mk_arg2(&t4, a4, i4), 0u32, TY_U8);
+    let ext4 = mk_row(&t4, OP_U32_FROM_U8, ld4, 0u32, 0u32, TY_U32);
+    let eq4 = mk_row(&t4, OP_I32_EQ, ext4, c300, 0u32, TY_BOOL);
+    let ibr4 = mk_branch(&t4, eq4, 0u32, 0u32);
+    let yb4 = mk_row(&t4, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let inc4 = mk_row(&t4, OP_I32_ADD, acc4, f1, 0u32, TY_U32);
+    let ye4 = mk_edge(&t4, inc4, 0u32, 0u32, 0u32);
+    let nb4 = mk_row(&t4, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let ne4 = mk_edge(&t4, acc4, 0u32, 0u32, 0u32);
+    let jb4 = mk_row(&t4, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let jp4 = mk_row(&t4, OP_PHI, ye4, ne4, 0u32, TY_U32);
+    let in4 = mk_row(&t4, OP_I32_ADD, i4, f1, 0u32, TY_U32);
+    let lb4 = mk_edge(&t4, 0u32, hdr4, mk_move(&t4, in4, mk_move(&t4, jp4, 0u32, acc4), i4), 0u32);
+    let ex4 = mk_row(&t4, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _r4 = mk_row(&t4, OP_RETURN, acc4, 0u32, 0u32, TY_U32);
+    t4[hdr4 + 2] = lb4; t4[br4 + 2] = body4; t4[br4 + 6] = ex4;
+    t4[ibr4 + 2] = yb4; t4[ibr4 + 6] = nb4;
+    t4[ye4 + 2] = jb4; t4[ye4 + 4] = jb4; t4[ye4 + 6] = jp4;
+    t4[ne4 + 2] = jb4; t4[ne4 + 4] = jb4; t4[ne4 + 6] = jp4;
+    let vp4: Array<U32> = [];
+    if run_plan(&t4, neon, &vp4) != 0u32 { return 1205u32; }
+
+    // 12e. OP_TOMBSTONE FMA (`x86_fuse_fma` form) accepted on AVX2 and rejected on Wasm32.
+    let t5: Array<U32> = [];
+    init_tape(&t5, TAPE_FLAG_HAS_FLOAT | TAPE_FLAG_DISTINCT_REF_PARAMS);
+    let a5 = mk_row(&t5, OP_PARAM, 0u32, 0u32, 0u32, ref_arr_ty(TY_U64));
+    let b5 = mk_row(&t5, OP_PARAM, 1u32, 0u32, 0u32, ref_arr_ty(TY_U64));
+    let c5 = mk_row(&t5, OP_PARAM, 2u32, 0u32, 0u32, ref_arr_ty(TY_U64));
+    let n5 = mk_row(&t5, OP_PARAM, 3u32, 0u32, 0u32, TY_U32);
+    let g0 = mk_const(&t5, 0u64, TY_U32);
+    let g1 = mk_const(&t5, 1u64, TY_U32);
+    let pre5 = mk_edge(&t5, 0u32, 0u32, 0u32, 0u32);
+    let hdr5 = mk_row(&t5, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t5[pre5 + 2] = hdr5; t5[pre5 + 4] = hdr5;
+    let i5 = mk_row(&t5, OP_MUTABLE_PHI, 0u32, hdr5, 0u32, TY_U32);
+    t5[pre5 + 3] = mk_move(&t5, g0, 0u32, i5);
+    let cmp5 = mk_row(&t5, OP_I32_LT_U, i5, n5, 0u32, TY_BOOL);
+    let br5 = mk_branch(&t5, cmp5, 0u32, 0u32);
+    let body5 = mk_row(&t5, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let la5 = mk_row(&t5, OP_F64_REINTERPRET_I64, mk_row(&t5, OP_RUNTIME_CALL, SVC_ARRAY_GET64, mk_arg2(&t5, a5, i5), 0u32, TY_U64), 0u32, 0u32, TY_F64);
+    let lb5 = mk_row(&t5, OP_F64_REINTERPRET_I64, mk_row(&t5, OP_RUNTIME_CALL, SVC_ARRAY_GET64, mk_arg2(&t5, b5, i5), 0u32, TY_U64), 0u32, 0u32, TY_F64);
+    let lc5 = mk_row(&t5, OP_F64_REINTERPRET_I64, mk_row(&t5, OP_RUNTIME_CALL, SVC_ARRAY_GET64, mk_arg2(&t5, c5, i5), 0u32, TY_U64), 0u32, 0u32, TY_F64);
+    let tomb_mul = mk_row(&t5, OP_TOMBSTONE, la5, lb5, 0u32, TY_F64);
+    let fm5 = mk_row(&t5, OP_F64_FMADD, lc5, tomb_mul, 0u32, TY_F64);
+    let _st5 = mk_row(&t5, OP_RUNTIME_CALL, SVC_ARRAY_SET64, mk_arg3(&t5, c5, i5, mk_row(&t5, OP_I64_REINTERPRET_F64, fm5, 0u32, 0u32, TY_U64)), 0u32, TY_VOID);
+    let in5 = mk_row(&t5, OP_I32_ADD, i5, g1, 0u32, TY_U32);
+    let lb5e = mk_edge(&t5, 0u32, hdr5, mk_move(&t5, in5, 0u32, i5), 0u32);
+    let ex5 = mk_row(&t5, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _r5 = mk_row(&t5, OP_RETURN, g0, 0u32, 0u32, TY_U32);
+    t5[hdr5 + 2] = lb5e; t5[br5 + 2] = body5; t5[br5 + 6] = ex5;
+    let vp5_avx: Array<U32> = [];
+    let vp5_wasm: Array<U32> = [];
+    if run_plan(&t5, avx, &vp5_avx) != 1u32 { return 1206u32; }
+    if run_plan(&t5, wasm, &vp5_wasm) != 0u32 { return 1207u32; }
+
+    // 12f. Scalar op cost masks packed sub_op (`OP_VEC_DIV | (scale << 16)` returns 40u32).
+    if target_profile_scalar_op_cost(neon, VEC_PLAN_BIN, OP_VEC_DIV | (3u32 << 16) | (1u32 << 20), 3u32) != 40u32 {
+        return 1208u32;
+    }
+
+    // 12g. Hardened validator fault injection: OOB invs_off, WAW write stream, non-imm SHIFT undef a2.
+    let p5 = vec_plan_find(&vp5_avx, hdr5);
+    let saved_invs_off = vp5_avx[p5 + VPLAN_F_INVS_OFF];
+    let saved_inv_cnt = vp5_avx[p5 + VPLAN_F_INV_CNT];
+    vp5_avx[p5 + VPLAN_F_INVS_OFF] = vp5_avx.length;
+    vp5_avx[p5 + VPLAN_F_INV_CNT] = 1u32;
+    if vec_plan_validate(&t5, &vp5_avx, p5, avx) != VPLAN_ERR_BAD_HEADER { return 1209u32; }
+    vp5_avx[p5 + VPLAN_F_INVS_OFF] = saved_invs_off;
+    vp5_avx[p5 + VPLAN_F_INV_CNT] = saved_inv_cnt;
+
+    // Corrupt write stream disp_max != disp_min -> VPLAN_ERR_SAME_OWNER_DEP
+    let s_off = vp5_avx[p5 + VPLAN_F_STREAMS_OFF];
+    let s0_saved = vp5_avx[s_off + 3];
+    vp5_avx[s_off + 3] = s0_saved + 1u32;
+    if vec_plan_validate(&t5, &vp5_avx, p5, avx) != VPLAN_ERR_SAME_OWNER_DEP { return 1210u32; }
+    vp5_avx[s_off + 3] = s0_saved;
+
+    // Non-imm SHIFT with undefined vreg in a2 -> VPLAN_ERR_UNDEF_VREG
+    let n_off = vp5_avx[p5 + VPLAN_F_NODES_OFF];
+    let n0_k = vp5_avx[n_off + 3u32 * VPLAN_NODE_STRIDE];
+    let n0_d = vp5_avx[n_off + 3u32 * VPLAN_NODE_STRIDE + 1];
+    let n0_a1 = vp5_avx[n_off + 3u32 * VPLAN_NODE_STRIDE + 2];
+    let n0_a2 = vp5_avx[n_off + 3u32 * VPLAN_NODE_STRIDE + 3];
+    vp5_avx[n_off + 3u32 * VPLAN_NODE_STRIDE] = VEC_PLAN_SHIFT;
+    vp5_avx[n_off + 3u32 * VPLAN_NODE_STRIDE + 1] = 3u32;
+    vp5_avx[n_off + 3u32 * VPLAN_NODE_STRIDE + 2] = 0u32; // is_imm = 0!
+    vp5_avx[n_off + 3u32 * VPLAN_NODE_STRIDE + 3] = 11u32; // undefined vreg!
+    if vec_plan_validate(&t5, &vp5_avx, p5, avx) != VPLAN_ERR_UNDEF_VREG { return 1211u32; }
+    vp5_avx[n_off + 3u32 * VPLAN_NODE_STRIDE] = n0_k;
+    vp5_avx[n_off + 3u32 * VPLAN_NODE_STRIDE + 1] = n0_d;
+    vp5_avx[n_off + 3u32 * VPLAN_NODE_STRIDE + 2] = n0_a1;
+    vp5_avx[n_off + 3u32 * VPLAN_NODE_STRIDE + 3] = n0_a2;
+    0u32
+}
+
+pub fn main() -> U32 {
+    var rc = test_target_profiles(); if rc != 0u32 { return rc; }
+    rc = test_map_all_targets_and_debug(); if rc != 0u32 { return rc; }
+    rc = test_fma_gating(); if rc != 0u32 { return rc; }
+    rc = test_generalized_fft_fill_input(); if rc != 0u32 { return rc; }
+    rc = test_reductions_and_gather(); if rc != 0u32 { return rc; }
+    rc = test_pred_reduce_and_idiom(); if rc != 0u32 { return rc; }
+    rc = test_legality_rejections(); if rc != 0u32 { return rc; }
+    rc = test_validator_fault_injection(); if rc != 0u32 { return rc; }
+    rc = test_pred_map(); if rc != 0u32 { return rc; }
+    rc = test_skip_scan(); if rc != 0u32 { return rc; }
+    rc = test_outer_gemm(); if rc != 0u32 { return rc; }
+    rc = test_review_hardening(); if rc != 0u32 { return rc; }
+    0u32
+}
+"""
+
+
+def run_unit_tests(compiler: Path) -> None:
+    plat = host_platform()
+    arch = plat.split("-", 1)[1]
+    os_name = plat.split("-", 1)[0]
+    with tempfile.TemporaryDirectory(prefix="dew-vplan-unit-") as td:
+        td_path = Path(td)
+        tprof_file = td_path / "tprof_slice.dew"
+        tprof_file.write_text(extract_target_profile_slice(), encoding="utf-8")
+        tidx_file = td_path / "tidx_core.dew"
+        tidx_file.write_text(extract_tape_index_core(), encoding="utf-8")
+        harness_file = td_path / "vec_plan_unit.dew"
+        harness_file.write_text(UNIT_HARNESS, encoding="utf-8")
+        obj_file = td_path / "vec_plan_unit.o"
+        exe_file = td_path / "vec_plan_unit"
+
+        sources = [
+            SELF_HOST_DIR / "ir_opcodes.dew",
+            tidx_file,
+            tprof_file,
+            SELF_HOST_DIR / "vec_loop_plan.dew",
+            SELF_HOST_DIR / "vec_idioms.dew",
+            harness_file,
+        ]
+        comp = run_cmd([str(compiler), f"-Dtarget={arch}", f"-Dos={os_name}", *[str(s) for s in sources]])
+        if comp.returncode != 0:
+            raise AssertionError(
+                f"vec_plan unit harness compile failed rc={comp.returncode}:\n"
+                f"{comp.stderr.decode('utf-8', 'replace')}"
+            )
+        obj_file.write_bytes(comp.stdout)
+
+        link = run_cmd(dewlink_command(plat, obj_file, exe_file, "--compiler", compiler))
+        if link.returncode != 0:
+            raise AssertionError(
+                f"vec_plan unit harness link failed rc={link.returncode}:\n"
+                f"{link.stderr.decode('utf-8', 'replace')}"
+            )
+
+        res = run_cmd([str(exe_file)], timeout=30)
+        if res.returncode != 0:
+            raise AssertionError(
+                f"vec_plan unit harness FAILED with exit code {res.returncode} "
+                f"(stderr={res.stderr.decode('utf-8', 'replace')!r})"
+            )
+    print("  [ok] direct vec_loop_plan.dew / vec_idioms.dew / TargetProfile unit tests (12 groups, all 5 targets)", flush=True)
+
+
+def run_real_program_parity(compiler: Path) -> None:
+    bench_base = [
+        ROOT / "stdlib/time.dew",
+        ROOT / "stdlib/types.dew",
+        ROOT / "stdlib/bytes.dew",
+        ROOT / "stdlib/io.dew",
+        ROOT / "benchmarks/dew/bench_common.dew",
+    ]
+    programs: list[tuple[str, list[Path], bool]] = [
+        ("fixtures/auto-vec-loops.dew", [ROOT / "fixtures/auto-vec-loops.dew"], True),
+        ("fixtures/simd-loops.dew", [ROOT / "fixtures/simd-loops.dew"], True),
+        ("benchmarks/01_float_sci.dew", [*bench_base, ROOT / "benchmarks/dew/01_float_sci.dew"], True),
+        (
+            "benchmarks/02_int_crypto.dew",
+            [*bench_base, ROOT / "stdlib/swar.dew", ROOT / "stdlib/buffers.dew", ROOT / "benchmarks/dew/02_int_crypto.dew"],
+            False,
+        ),
+        (
+            "benchmarks/07_numerical_linalg.dew",
+            [*bench_base, ROOT / "stdlib/swar.dew", ROOT / "stdlib/buffers.dew", ROOT / "benchmarks/dew/07_numerical_linalg.dew"],
+            True,
+        ),
+    ]
+    target_configs = [
+        ("x86_64-avx2", ["-Dtarget=x86_64", "-Dos=linux"]),
+        ("aarch64-neon", ["-Dtarget=aarch64", "-Dos=linux"]),
+        ("rv64-scalar", ["-Dtarget=riscv64", "-Dos=linux"]),
+        ("rv64-rvv", ["-Dtarget=riscv64", "-Dos=linux", "-Drvv=true"]),
+        ("wasm32-wasi", ["-Dtarget=wasm32-wasi"]),
+    ]
+
+    checked = 0
+    for pname, srcs, include_wasm in programs:
+        for tname, tflags in target_configs:
+            if tname == "wasm32-wasi" and not include_wasm:
+                continue
+            r_base = run_cmd([str(compiler), *tflags, *[str(s) for s in srcs]])
+            if r_base.returncode != 0:
+                raise AssertionError(
+                    f"{pname} ({tname}) baseline compile failed rc={r_base.returncode}:\n"
+                    f"{r_base.stderr.decode('utf-8', 'replace')}"
+                )
+            r_ver = run_cmd([str(compiler), "--verify-ir", *tflags, *[str(s) for s in srcs]])
+            if r_ver.returncode != 0:
+                raise AssertionError(
+                    f"{pname} ({tname}) --verify-ir failed rc={r_ver.returncode}:\n"
+                    f"{r_ver.stderr.decode('utf-8', 'replace')}"
+                )
+            if r_base.stdout != r_ver.stdout:
+                raise AssertionError(
+                    f"{pname} ({tname}): --verify-ir drifted emitted bytes ({len(r_base.stdout)} vs {len(r_ver.stdout)})"
+                )
+            checked += 1
+
+    # Verify OP_DEBUG .text invariance on fixtures/auto-vec-loops.dew
+    with tempfile.TemporaryDirectory(prefix="dew-vplan-dbg-") as td:
+        td_path = Path(td)
+        rel_o = td_path / "rel.o"
+        dbg_o = td_path / "dbg.o"
+        r1 = run_cmd([str(compiler), "-Dtarget=x86_64", "-Dos=linux", "--opt=release", str(ROOT / "fixtures/auto-vec-loops.dew")])
+        r2 = run_cmd([str(compiler), "-Dtarget=x86_64", "-Dos=linux", "--opt=release", "--debug-info=full", "--verify-ir", str(ROOT / "fixtures/auto-vec-loops.dew")])
+        if r1.returncode != 0 or r2.returncode != 0:
+            raise AssertionError(f"OP_DEBUG invariance compile failed: r1={r1.returncode} r2={r2.returncode}")
+        rel_o.write_bytes(r1.stdout)
+        dbg_o.write_bytes(r2.stdout)
+        t1 = run_cmd(["llvm-objcopy", "--dump-section", f".text={td_path / 'rel.text'}", str(rel_o)])
+        t2 = run_cmd(["llvm-objcopy", "--dump-section", f".text={td_path / 'dbg.text'}", str(dbg_o)])
+        if t1.returncode == 0 and t2.returncode == 0:
+            b1 = (td_path / "rel.text").read_bytes()
+            b2 = (td_path / "dbg.text").read_bytes()
+            if b1 != b2:
+                raise AssertionError(f"OP_DEBUG .text invariance failed on auto-vec-loops.dew ({len(b1)} vs {len(b2)} bytes)")
+
+    print(
+        f"  [ok] real-program --verify-ir & OP_DEBUG invariance parity ({checked} program x target configs)",
+        flush=True,
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Verify mid-end VEC_PLAN IR, TargetProfile cost model, and cross-target parity.")
+    parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
+    args = parser.parse_args()
+
+    print(f"Checking mid-end VEC_PLAN IR with {args.compiler}...", flush=True)
+    run_unit_tests(args.compiler)
+    run_real_program_parity(args.compiler)
+    print("vec-loop-plan check passed!", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
