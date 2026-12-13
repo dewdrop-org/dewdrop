@@ -4,6 +4,7 @@
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -555,6 +556,561 @@ export fn kmain(dtb: USize, asid: USize) -> U64 {
     print("PASS: RV64 bare-metal -Dos=none -Dprofile=kernel S-mode privileged encodings (25 exact word checks, 0 dd_*, 0 UND, 0 FP/SIMD)")
 
 
+def _lld_gnu_cmd():
+    ld_lld = shutil.which("ld.lld")
+    if ld_lld:
+        return [ld_lld]
+    lld = shutil.which("lld")
+    if lld:
+        return [lld, "-flavor", "gnu"]
+    raise RuntimeError("neither ld.lld nor lld found on PATH")
+
+
+def check_per_hart_freestanding_scratch(compiler, td):
+    per_hart_mod = ROOT / "runtime/foundation/per_hart_scratch.dew"
+    clang = shutil.which("clang")
+    assert clang, "clang is required for per-hart runtime isolation checks"
+    lld_cmd = _lld_gnu_cmd()
+
+    # 1. Compilation, symbol-purity, FP/SIMD-freedom, and exact encoding verification
+    #    across RV64 (tp, sscratch), x86-64 (gs, fs), AArch64 (tpidr_el0, tpidr_el1), and hook mode.
+    def fn_body(dis, name):
+        marker = f"<{name}>:"
+        idx = dis.find(marker)
+        assert idx != -1, f"missing <{name}> in objdump"
+        end = dis.find("\n\n", idx)
+        return dis[idx:] if end == -1 else dis[idx:end]
+
+    def fn_words32(dis, name):
+        body = fn_body(dis, name)
+        words = []
+        for line in body.splitlines()[1:]:
+            if ":" not in line:
+                continue
+            rest = line.split(":", 1)[1].strip().split()
+            if rest and len(rest[0]) == 8:
+                try:
+                    words.append(int(rest[0], 16))
+                except ValueError:
+                    pass
+        return words, body
+
+    for tgt, mode, get_word, set_word in (
+        ("riscv64", "tp", 0x00020513, 0x00050213),
+        ("riscv64", "sscratch", 0x14002573, 0x14051073),
+        ("aarch64", "tpidr_el0", 0xd53bd040, 0xd51bd040),
+        ("aarch64", "tpidr_el1", 0xd538d080, 0xd518d080),
+    ):
+        obj = td / f"per_hart_{tgt}_{mode}.o"
+        r = run([str(compiler), f"-Dtarget={tgt}", "-Dos=none", "-Dprofile=kernel",
+                 f"-Dper_hart={mode}", str(per_hart_mod)], capture_output=True)
+        assert r.returncode == 0, f"per_hart {tgt}/{mode} failed:\n{r.stderr.decode()}"
+        obj.write_bytes(r.stdout)
+        syms = run(["readelf", "-Ws", str(obj)], capture_output=True, text=True).stdout
+        assert "dd_" not in syms, f"unexpected dd_* symbol in {tgt}/{mode}:\n{syms}"
+        for line in syms.splitlines():
+            assert not ("GLOBAL" in line and "UND" in line), f"unexpected UND in {tgt}/{mode}: {line}"
+        mattr = ["--mattr=+a,+m,+zba,+zbb,+zicsr,+zifencei"] if tgt == "riscv64" else []
+        dis = run(["llvm-objdump", "-d", *mattr, str(obj)], capture_output=True, text=True).stdout
+        assert "<unknown>" not in dis, f"<unknown> in {tgt}/{mode} disassembly"
+        if tgt == "riscv64":
+            for fp_tok in ("\tfld\t", "\tfsd\t", "\tfadd.", "\tvset"):
+                assert fp_tok not in dis, f"unexpected FP/SIMD `{fp_tok.strip()}` in RV64 per-hart kernel object"
+        elif tgt == "aarch64":
+            for fp_tok in ("\tfadd\t", "\tfmul\t", "\tldr\td", "\tstr\td", "\tldr\tq", "\tstr\tq"):
+                assert fp_tok not in dis, f"unexpected FP/SIMD `{fp_tok.strip()}` in AArch64 per-hart kernel object"
+        cur_words, cur_body = fn_words32(dis, "ddf_hart_context_current")
+        bind_words, bind_body = fn_words32(dis, "ddf_hart_context_bind")
+        assert get_word in cur_words, f"{tgt}/{mode} missing get word 0x{get_word:08x}:\n{cur_body}"
+        assert set_word in bind_words, f"{tgt}/{mode} missing set word 0x{set_word:08x}:\n{bind_body}"
+
+    for mode, get_hex, set_hex, seg_tok in (
+        ("gs", "65 48 8b 04 25 00 00 00 00", "65 48 89 3c 25 00 00 00 00", "%gs:0x0"),
+        ("fs", "64 48 8b 04 25 00 00 00 00", "64 48 89 3c 25 00 00 00 00", "%fs:0x0"),
+    ):
+        obj = td / f"per_hart_x86_{mode}.o"
+        r = run([str(compiler), "-Dtarget=x86_64", "-Dos=none", "-Dprofile=kernel",
+                 "-Dclobber=true", f"-Dper_hart={mode}", str(per_hart_mod)], capture_output=True)
+        assert r.returncode == 0, f"per_hart x86_64/{mode} failed:\n{r.stderr.decode()}"
+        obj.write_bytes(r.stdout)
+        syms = run(["readelf", "-Ws", str(obj)], capture_output=True, text=True).stdout
+        assert "dd_" not in syms, f"unexpected dd_* symbol in x86_64/{mode}:\n{syms}"
+        for line in syms.splitlines():
+            assert not ("GLOBAL" in line and "UND" in line), f"unexpected UND in x86_64/{mode}: {line}"
+        dis = run(["llvm-objdump", "-d", str(obj)], capture_output=True, text=True).stdout
+        assert "xmm" not in dis and "ymm" not in dis, f"unexpected SIMD in x86_64/{mode}"
+        cur_body = fn_body(dis, "ddf_hart_context_current")
+        bind_body = fn_body(dis, "ddf_hart_context_bind")
+        assert get_hex in cur_body and seg_tok in cur_body, f"missing {seg_tok} load in {mode}:\n{cur_body}"
+        assert set_hex in bind_body and seg_tok in bind_body, f"missing {seg_tok} store in {mode}:\n{bind_body}"
+
+    # Verify -Dper_hart=hook leaves ONLY ddf_per_hart_context_{get,set} undefined (0 dd_*, 0 FP/SIMD).
+    for tgt in ("riscv64", "x86_64", "aarch64"):
+        obj = td / f"per_hart_{tgt}_hook.o"
+        r = run([str(compiler), f"-Dtarget={tgt}", "-Dos=none", "-Dprofile=kernel",
+                 "-Dper_hart=hook", str(per_hart_mod)], capture_output=True)
+        assert r.returncode == 0, f"per_hart {tgt}/hook failed:\n{r.stderr.decode()}"
+        obj.write_bytes(r.stdout)
+        syms = run(["readelf", "-Ws", str(obj)], capture_output=True, text=True).stdout
+        assert "dd_" not in syms, f"unexpected dd_* symbol in {tgt}/hook:\n{syms}"
+        und = set()
+        for line in syms.splitlines():
+            parts = line.split()
+            if len(parts) >= 8 and parts[4] == "GLOBAL" and parts[6] == "UND":
+                und.add(parts[7])
+        assert und == {"ddf_per_hart_context_get", "ddf_per_hart_context_set"}, f"{tgt}/hook UND mismatch: {und}"
+
+    # 2. Live multi-hart runtime isolation test (freestanding kernel profile, compact + full tiers + nested ISR).
+    iso_src = td / "per_hart_iso.dew"
+    iso_src.write_text(r'''
+#align(64)
+static mut HART0_BUF: [U8; 4096] = zeroed
+
+#align(64)
+static mut HART1_BUF: [U8; 107008] = zeroed
+
+#align(64)
+static mut ISR_BUF: [U8; 4096] = zeroed
+
+export fn run_per_hart_isolation() -> U32 {
+    let h0 = u64_from_usize(addr_of_mut(HART0_BUF))
+    let h1 = u64_from_usize(addr_of_mut(HART1_BUF))
+    let isr = u64_from_usize(addr_of_mut(ISR_BUF))
+
+    // Reject invalid initializations (null, misaligned, undersized, address wraparound).
+    if ddf_hart_context_init(0u64, 4096u64, 0u64) { return 1u32; }
+    if ddf_hart_context_init(h0 + 8u64, 4096u64, 0u64) { return 2u32; }
+    if ddf_hart_context_init(h0, 2048u64, 0u64) { return 3u32; }
+    if ddf_hart_context_init(0xFFFF_FFFF_FFFF_F800u64, 4096u64, 0u64) { return 52u32; }
+
+    // Boot hart initializes all 3 per-hart contexts before binding.
+    if !ddf_hart_context_init(h0, 4096u64, 10u64) { return 4u32; }
+    if !ddf_hart_context_init(h1, 107008u64, 20u64) { return 5u32; }
+    if !ddf_hart_context_init(isr, 4096u64, 99u64) { return 6u32; }
+
+    // Bind Hart 0 (compact 4 KiB tier: 36 slots x 16 U32 words / 64B).
+    let _ = ddf_hart_context_bind(h0)
+    if ddf_hart_context_current() != h0 { return 7u32; }
+    if ddf_hart_id() != 10u64 { return 8u32; }
+    if ddf_hart_slot_limit() != 36u32 { return 9u32; }
+    if !ddf_hart_check_balanced() { return 10u32; }
+
+    if ddf_hart_recur_enter() != 1u32 { return 11u32; }
+    if ddf_hart_recur_enter() != 2u32 { return 12u32; }
+    if ddf_hart_recur_enter() != 3u32 { return 13u32; }
+    if ddf_hart_recur_depth() != 3u32 { return 14u32; }
+
+    let m0 = ddf_hart_mark()
+    if m0 != 0u32 { return 15u32; }
+    let s0 = ddf_hart_scratch_alloc()
+    let s1 = ddf_hart_scratch_alloc()
+    let b0 = ddf_hart_scratch_alloc_bytes()
+    if s0 != 0u32 || s1 != 1u32 || b0 != 2u32 { return 16u32; }
+    if ddf_hart_scratch_cap(s0) != 16u32 || ddf_hart_scratch_cap(b0) != 64u32 { return 17u32; }
+    let _ = ddf_hart_scratch_push32(s0, 0x11110001u32)
+    let _ = ddf_hart_scratch_push32(s0, 0x11110002u32)
+    let _ = ddf_hart_scratch_set32(s0, 1u32, 0x11119999u32)
+    let _ = ddf_hart_scratch_push32(s1, 0x11120001u32)
+    let _ = ddf_hart_scratch_push8(b0, 0xA1u32)
+    let _ = ddf_hart_scratch_push8(b0, 0xA2u32)
+    let s0_data = ddf_hart_scratch_data(s0)
+
+    // Switch to Hart 1 (full 107008B checked-layout tier: 256 slots).
+    let prev1 = ddf_hart_context_bind(h1)
+    if prev1 != h0 { return 18u32; }
+    if ddf_hart_context_current() != h1 { return 19u32; }
+    if ddf_hart_id() != 20u64 || ddf_hart_slot_limit() != 256u32 { return 20u32; }
+    if ddf_hart_recur_depth() != 0u32 || ddf_hart_mark() != 0u32 || !ddf_hart_check_balanced() { return 21u32; }
+
+    var d = 1u32
+    while d <= 5u32 {
+        if ddf_hart_recur_enter() != d { return 22u32; }
+        d = d + 1u32
+    }
+    let m1 = ddf_hart_mark()
+    var hi = 0u32
+    while hi < 66u32 {
+        let h = ddf_hart_scratch_alloc()
+        if h != hi { return 23u32; }
+        let _ = ddf_hart_scratch_push32(h, 0x22220000u32 + hi)
+        hi = hi + 1u32
+    }
+    if ddf_hart_scratch_cap(0u32) != 256u32 || ddf_hart_scratch_cap(65u32) != 8u32 { return 24u32; }
+    let b1 = ddf_hart_scratch_alloc_bytes()
+    if b1 != 66u32 || ddf_hart_scratch_cap(b1) != 64u32 { return 25u32; }
+    let _ = ddf_hart_scratch_push8(b1, 0x55u32)
+    let _ = ddf_hart_scratch_push8(b1, 0xAAu32)
+
+    // Nested ISR context save & restore while Hart 1 is mid-activation.
+    let saved = ddf_hart_context_bind(isr)
+    if saved != h1 { return 26u32; }
+    if ddf_hart_id() != 99u64 || ddf_hart_recur_depth() != 0u32 || ddf_hart_mark() != 0u32 { return 27u32; }
+    if ddf_hart_recur_enter() != 1u32 || ddf_hart_recur_enter() != 2u32 { return 28u32; }
+    let isr_slot = ddf_hart_scratch_alloc()
+    let _ = ddf_hart_scratch_push32(isr_slot, 0xDEAD0001u32)
+    if ddf_hart_scratch_get32(isr_slot, 0u32) != 0xDEAD0001u32 { return 29u32; }
+    let _ = ddf_hart_restore(0u32)
+    if ddf_hart_recur_leave() != 1u32 || ddf_hart_recur_leave() != 0u32 { return 30u32; }
+    if !ddf_hart_check_balanced() { return 31u32; }
+    if ddf_hart_context_bind(saved) != isr { return 32u32; }
+
+    // Hart 1 must remain completely untouched after nested ISR.
+    if ddf_hart_recur_depth() != 5u32 || ddf_hart_mark() != 67u32 { return 33u32; }
+    if ddf_hart_scratch_get32(0u32, 0u32) != 0x22220000u32 || ddf_hart_scratch_get32(65u32, 0u32) != 0x22220041u32 { return 34u32; }
+    if ddf_hart_scratch_get8(b1, 0u32) != 0x55u32 || ddf_hart_scratch_get8(b1, 1u32) != 0xAAu32 { return 35u32; }
+
+    // Switch back to Hart 0: verify Hart 1 & ISR did not perturb Hart 0.
+    if ddf_hart_context_bind(h0) != h1 { return 36u32; }
+    if ddf_hart_id() != 10u64 || ddf_hart_recur_depth() != 3u32 || ddf_hart_mark() != 3u32 { return 37u32; }
+    if ddf_hart_scratch_get32(s0, 0u32) != 0x11110001u32 || ddf_hart_scratch_get32(s0, 1u32) != 0x11119999u32 { return 38u32; }
+    if ddf_hart_scratch_get32(s1, 0u32) != 0x11120001u32 { return 39u32; }
+    if ddf_hart_scratch_get8(b0, 0u32) != 0xA1u32 || ddf_hart_scratch_get8(b0, 1u32) != 0xA2u32 { return 40u32; }
+
+    // Restore Hart 0 scratch & leave recursion; verify restored slot storage is zeroed.
+    let _ = ddf_hart_restore(m0)
+    if ddf_hart_mark() != 0u32 { return 41u32; }
+    if unsafe { raw_read::<U32>(usize_from_u64_trunc(s0_data)) } != 0u32 { return 42u32; }
+    if ddf_hart_recur_leave() != 2u32 || ddf_hart_recur_leave() != 1u32 || ddf_hart_recur_leave() != 0u32 { return 43u32; }
+    if !ddf_hart_check_balanced() { return 44u32; }
+
+    // Switch back to Hart 1: verify Hart 0 teardown did not perturb Hart 1.
+    if ddf_hart_context_bind(h1) != h0 { return 45u32; }
+    if ddf_hart_recur_depth() != 5u32 || ddf_hart_mark() != 67u32 { return 46u32; }
+    if ddf_hart_scratch_get32(65u32, 0u32) != 0x22220041u32 { return 47u32; }
+    let _ = ddf_hart_restore(m1)
+    d = 5u32
+    while d > 0u32 {
+        d = d - 1u32
+        if ddf_hart_recur_leave() != d { return 48u32; }
+    }
+    if !ddf_hart_check_balanced() { return 49u32; }
+    if ddf_hart_context_bind(0u64) != h1 { return 50u32; }
+    if ddf_hart_context_current() != 0u64 { return 51u32; }
+    0u32
+}
+''')
+
+    def run_isolation_case(tgt, mode, stub_asm, emulator=None):
+        obj = td / f"iso_{tgt}_{mode}.o"
+        extra = ["-Dclobber=true"] if tgt == "x86_64" else []
+        r = run([str(compiler), f"-Dtarget={tgt}", "-Dos=none", "-Dprofile=kernel",
+                 *extra, f"-Dper_hart={mode}", str(per_hart_mod), str(iso_src)], capture_output=True)
+        assert r.returncode == 0, f"iso {tgt}/{mode} compile failed:\n{r.stderr.decode()}"
+        obj.write_bytes(r.stdout)
+        stub_s = td / f"stub_{tgt}_{mode}.S"
+        stub_s.write_text(stub_asm)
+        stub_o = td / f"stub_{tgt}_{mode}.o"
+        arch_flags = ("-march=rv64imafd", "-mabi=lp64d") if tgt == "riscv64" else ()
+        r_asm = run([clang, f"--target={tgt}-linux-gnu", *arch_flags, "-c", str(stub_s), "-o", str(stub_o)],
+                    capture_output=True, text=True)
+        assert r_asm.returncode == 0, f"stub asm failed for {tgt}/{mode}:\n{r_asm.stderr}"
+        exe = td / f"iso_{tgt}_{mode}"
+        r_ld = run([*lld_cmd, "-static", "-o", str(exe), str(stub_o), str(obj)],
+                   capture_output=True, text=True)
+        assert r_ld.returncode == 0, f"link failed for {tgt}/{mode}:\n{r_ld.stderr}"
+        cmd = [emulator, str(exe)] if emulator else [str(exe)]
+        ex = run(cmd, capture_output=True, timeout=30)
+        assert ex.returncode == 0, f"per-hart isolation failed on {tgt}/{mode}: rc={ex.returncode}"
+
+    # x86-64 native: GS (arch_prctl ARCH_SET_GS=0x1001), FS (ARCH_SET_FS=0x1002), and hook.
+    for mode, prctl_code in (("gs", "0x1001"), ("fs", "0x1002")):
+        run_isolation_case("x86_64", mode, f'''
+.text
+.globl _start
+_start:
+    and $-16, %rsp
+    lea .Lseg_slot(%rip), %rsi
+    mov ${prctl_code}, %edi
+    mov $158, %eax
+    syscall
+    test %rax, %rax
+    jne .Lfail
+    call run_per_hart_isolation
+    mov %eax, %edi
+    mov $231, %eax
+    syscall
+.Lfail:
+    mov $99, %edi
+    mov $231, %eax
+    syscall
+.bss
+.balign 64
+.Lseg_slot:
+    .zero 64
+''')
+    run_isolation_case("x86_64", "hook", '''
+.text
+.globl _start, ddf_per_hart_context_get, ddf_per_hart_context_set
+_start:
+    and $-16, %rsp
+    call run_per_hart_isolation
+    mov %eax, %edi
+    mov $231, %eax
+    syscall
+ddf_per_hart_context_get:
+    mov .Lhook_slot(%rip), %rax
+    ret
+ddf_per_hart_context_set:
+    mov %rdi, .Lhook_slot(%rip)
+    ret
+.bss
+.balign 8
+.Lhook_slot:
+    .zero 8
+''')
+
+    executed_modes = ["x86_64:gs", "x86_64:fs", "x86_64:hook"]
+    qemu_rv = shutil.which("qemu-riscv64-static") or shutil.which("qemu-riscv64")
+    if qemu_rv:
+        run_isolation_case("riscv64", "tp", '''
+.text
+.globl _start
+_start:
+    mv tp, zero
+    call run_per_hart_isolation
+    li a7, 94
+    ecall
+''', emulator=qemu_rv)
+        executed_modes.append("riscv64:tp(QEMU)")
+
+    qemu_arm = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+    if qemu_arm:
+        run_isolation_case("aarch64", "tpidr_el0", '''
+.text
+.globl _start
+_start:
+    msr tpidr_el0, xzr
+    bl run_per_hart_isolation
+    mov x8, #94
+    svc #0
+''', emulator=qemu_arm)
+        executed_modes.append("aarch64:tpidr_el0(QEMU)")
+
+    # 2b. Runtime trap-path probes on x86-64 (-Dper_hart=gs): verify every violation deterministically
+    #     executes hardware_trap (ud2 -> SIGILL, returncode == -4 / non-zero).
+    trap_cases = (
+        ("unbound_mark", "let _ = ddf_hart_mark(); 0u32"),
+        ("bind_uninit", "let h = u64_from_usize(addr_of_mut(TRAP_BUF)); let _ = ddf_hart_context_bind(h); 0u32"),
+        ("bind_near_u64_max", "let _ = ddf_hart_context_bind(0xFFFF_FFFF_FFFF_FFC0u64); 0u32"),
+        ("recur_underflow", "let h = u64_from_usize(addr_of_mut(TRAP_BUF)); let _ = ddf_hart_context_init(h, 4096u64, 1u64); let _ = ddf_hart_context_bind(h); let _ = ddf_hart_recur_leave(); 0u32"),
+        ("recur_overflow", "let h = u64_from_usize(addr_of_mut(TRAP_BUF)); let _ = ddf_hart_context_init(h, 4096u64, 1u64); let _ = ddf_hart_context_bind(h); var i = 0u32; while i <= 256u32 { let _ = ddf_hart_recur_enter(); i = i + 1u32; }; 0u32"),
+        ("restore_bad_mark", "let h = u64_from_usize(addr_of_mut(TRAP_BUF)); let _ = ddf_hart_context_init(h, 4096u64, 1u64); let _ = ddf_hart_context_bind(h); let _ = ddf_hart_restore(1u32); 0u32"),
+        ("slot_cap_overflow", "let h = u64_from_usize(addr_of_mut(TRAP_BUF)); let _ = ddf_hart_context_init(h, 4096u64, 1u64); let _ = ddf_hart_context_bind(h); let s = ddf_hart_scratch_alloc(); var i = 0u32; while i <= 16u32 { let _ = ddf_hart_scratch_push32(s, i); i = i + 1u32; }; 0u32"),
+        ("type_mismatch", "let h = u64_from_usize(addr_of_mut(TRAP_BUF)); let _ = ddf_hart_context_init(h, 4096u64, 1u64); let _ = ddf_hart_context_bind(h); let b = ddf_hart_scratch_alloc_bytes(); let _ = ddf_hart_scratch_push32(b, 1u32); 0u32"),
+        ("oob_get32", "let h = u64_from_usize(addr_of_mut(TRAP_BUF)); let _ = ddf_hart_context_init(h, 4096u64, 1u64); let _ = ddf_hart_context_bind(h); let s = ddf_hart_scratch_alloc(); let _ = ddf_hart_scratch_push32(s, 7u32); let _ = ddf_hart_scratch_get32(s, 1u32); 0u32"),
+        ("corrupt_len", "let h = u64_from_usize(addr_of_mut(TRAP_BUF)); let _ = ddf_hart_context_init(h, 4096u64, 1u64); let _ = ddf_hart_context_bind(h); let s = ddf_hart_scratch_alloc(); unsafe { raw_write::<U32>(usize_from_u64_trunc(h + 512u64), 999u32) }; let _ = ddf_hart_scratch_len(s); 0u32"),
+    )
+    trap_stub_o = td / "stub_x86_64_gs.o"
+    for case_name, body in trap_cases:
+        tsrc = td / f"trap_{case_name}.dew"
+        tsrc.write_text(
+            "#align(64)\nstatic mut TRAP_BUF: [U8; 4096] = zeroed\n"
+            f"export fn run_per_hart_isolation() -> U32 {{ {body} }}\n"
+        )
+        tobj = td / f"trap_{case_name}.o"
+        r = run([str(compiler), "-Dtarget=x86_64", "-Dos=none", "-Dprofile=kernel",
+                 "-Dper_hart=gs", str(per_hart_mod), str(tsrc)], capture_output=True)
+        assert r.returncode == 0, f"trap case {case_name} compile failed:\n{r.stderr.decode()}"
+        tobj.write_bytes(r.stdout)
+        texe = td / f"trap_{case_name}"
+        r_ld = run([*lld_cmd, "-static", "-o", str(texe), str(trap_stub_o), str(tobj)],
+                   capture_output=True, text=True)
+        assert r_ld.returncode == 0, r_ld.stderr
+        ex = run([str(texe)], capture_output=True, timeout=30)
+        assert ex.returncode == -4, f"trap case {case_name} expected SIGILL (-4), got {ex.returncode}"
+
+    # 3. Opt-in checked runtime (`runtime/checked/`) with -Dper_hart=gs (x86-64) & -Dper_hart=tp (RV64):
+    #    Verify dd_recur_enter / dd_mark_impl read the per-hart anchor directly (no dd_checked_state)
+    #    and run a live 2-hart isolation probe on x86-64 using real dd_array / dd_push / dd_recur_enter!
+    checked_core = [
+        ROOT / "runtime/foundation/unit.dew",
+        ROOT / "runtime/foundation/native_memory.dew",
+        ROOT / "runtime/checked/lifecycle.dew",
+        ROOT / "runtime/checked/roots.dew",
+        ROOT / "runtime/checked/aggregates.dew",
+        ROOT / "runtime/checked/references.dew",
+        ROOT / "runtime/checked/native.dew",
+        ROOT / "runtime/checked/linux.dew",
+    ]
+    for tgt, mode, tok in (("riscv64", "tp", ", tp"), ("x86_64", "gs", "%gs:0x0")):
+        cobj = td / f"checked_per_hart_{tgt}.o"
+        extra = ["-Dclobber=true"] if tgt == "x86_64" else []
+        r = run([str(compiler), f"-Dtarget={tgt}", "-Dos=linux", *extra, f"-Dper_hart={mode}",
+                 *[str(p) for p in checked_core]], capture_output=True)
+        assert r.returncode == 0, f"checked runtime per_hart {tgt}/{mode} failed:\n{r.stderr.decode()}"
+        cobj.write_bytes(r.stdout)
+        mattr = ["--mattr=+a,+m,+zba,+zbb,+zicsr,+zifencei"] if tgt == "riscv64" else []
+        dis = run(["llvm-objdump", "-d", *mattr, str(cobj)], capture_output=True, text=True).stdout
+        for fn in ("dd_mark_impl", "dd_recur_enter", "dd_recur_leave"):
+            body = fn_body(dis, fn)
+            assert tok in body, f"checked {tgt}/{mode} {fn} missing {tok}:\n{body}"
+            assert "dd_checked_state" not in body, f"checked {tgt}/{mode} {fn} unexpectedly referenced dd_checked_state:\n{body}"
+
+    # Verify -Dtasks_enabled=true takes precedence over -Dper_hart=gs (including owner-only dd_callback).
+    tasks_checked_core = [
+        *checked_core,
+        ROOT / "runtime/checked/tasks.dew",
+        ROOT / "runtime/checked/tasks_linux.dew",
+    ]
+    tobj_tasks = td / "checked_tasks_and_per_hart.o"
+    r_tk = run([str(compiler), "-Dtarget=x86_64", "-Dos=linux", "-Dtasks_enabled=true",
+                "-Dper_hart=gs", *[str(p) for p in tasks_checked_core]], capture_output=True)
+    assert r_tk.returncode == 0, f"tasks_enabled+per_hart compile failed:\n{r_tk.stderr.decode()}"
+    tobj_tasks.write_bytes(r_tk.stdout)
+    dis_tk = run(["llvm-objdump", "-d", "-r", str(tobj_tasks)], capture_output=True, text=True).stdout
+    cb_body = fn_body(dis_tk, "dd_callback")
+    assert "dd_checked_state" in cb_body, f"dd_callback lost owner check under tasks_enabled+per_hart:\n{cb_body}"
+    assert "%gs:0x0" not in cb_body, f"dd_callback unexpectedly used %gs:0x0 under tasks_enabled=true:\n{cb_body}"
+
+    # Execute 2-hart checked-runtime isolation on native x86-64 via %gs:0
+    chk_probe_s = td / "checked_per_hart_probe.S"
+    chk_probe_s.write_text('''
+.text
+.globl _start
+_start:
+    and $-16, %rsp
+    lea .Lgs_slot(%rip), %rsi
+    mov $0x1001, %edi          # ARCH_SET_GS
+    mov $158, %eax             # arch_prctl
+    syscall
+    test %rax, %rax
+    jne .Lfail
+
+    // Bind Hart 0 checked context (369152 bytes)
+    lea .Lctx0(%rip), %rdi
+    call dd_per_hart_bind
+    call dd_recur_enter
+    cmp $1, %eax
+    jne .Lfail
+    call dd_recur_enter
+    cmp $2, %eax
+    jne .Lfail
+    call dd_array
+    mov %eax, %r12d            # h0 handle
+    mov %r12d, %edi
+    mov $0x10101010, %esi
+    call dd_push
+
+    // Switch to Hart 1 checked context
+    lea .Lctx1(%rip), %rdi
+    call dd_per_hart_bind
+    call dd_mark_impl
+    test %eax, %eax
+    jne .Lfail
+    call dd_recur_enter
+    cmp $1, %eax
+    jne .Lfail
+    call dd_array
+    mov %eax, %r13d            # h1 handle (must also start at 0!)
+    test %r13d, %r13d
+    jne .Lfail
+    mov %r13d, %edi
+    mov $0x20202020, %esi
+    call dd_push
+
+    // Switch back to Hart 0 and verify scratch value & depth are untouched
+    lea .Lctx0(%rip), %rdi
+    call dd_per_hart_bind
+    mov %r12d, %edi
+    xor %esi, %esi
+    call dd_get
+    cmp $0x10101010, %eax
+    jne .Lfail
+    xor %edi, %edi
+    call dd_restore
+    call dd_recur_leave
+    cmp $1, %eax
+    jne .Lfail
+    call dd_recur_leave
+    test %eax, %eax
+    jne .Lfail
+
+    // Switch back to Hart 1 and verify Hart 0 teardown did not disturb Hart 1
+    lea .Lctx1(%rip), %rdi
+    call dd_per_hart_bind
+    mov %r13d, %edi
+    xor %esi, %esi
+    call dd_get
+    cmp $0x20202020, %eax
+    jne .Lfail
+    xor %edi, %edi
+    call dd_restore
+    call dd_recur_leave
+    test %eax, %eax
+    jne .Lfail
+
+    xor %edi, %edi
+    mov $231, %eax
+    syscall
+.Lfail:
+    mov $1, %edi
+    mov $231, %eax
+    syscall
+
+.bss
+.balign 64
+.Lgs_slot:
+    .zero 64
+.balign 64
+.Lctx0:
+    .zero 369152
+.balign 64
+.Lctx1:
+    .zero 369152
+.globl dd_checked_state, dd_checked_messages, dd_checked_command_data, dd_checked_stats_buffer
+.globl dd_proc_args, dd_run_entry, dd_main_entry, dd_event_entry, dd_before_run
+.globl dd_compiler_options, dd_bridge_entry, dd_stub_start, dd_stub_end, dd_stub_target, dd_stub_bias
+dd_checked_state: .zero 512
+dd_checked_messages: .zero 4096
+dd_checked_command_data: .zero 256
+dd_checked_stats_buffer: .zero 256
+dd_proc_args: .zero 16
+dd_run_entry: .zero 8
+dd_main_entry: .zero 8
+dd_event_entry: .zero 8
+dd_before_run: .zero 8
+dd_compiler_options: .zero 8
+dd_bridge_entry: .zero 8
+dd_stub_start: .zero 8
+dd_stub_end: .zero 8
+dd_stub_target: .zero 8
+dd_stub_bias: .zero 8
+.text
+.globl dd_bridge, dd_call_main, dd_call_before_run
+.globl dd_os_reserve, dd_os_commit, dd_os_publish, dd_os_release, dd_os_write, dd_os_exit
+.globl ddf_mmap, ddf_mremap, ddf_madvise
+dd_bridge:
+dd_call_main:
+dd_call_before_run:
+dd_os_reserve:
+dd_os_commit:
+dd_os_publish:
+dd_os_release:
+dd_os_write:
+ddf_mmap:
+ddf_mremap:
+ddf_madvise:
+    xor %eax, %eax
+    ret
+dd_os_exit:
+    mov $231, %eax
+    syscall
+    ud2
+''')
+    chk_probe_o = td / "checked_per_hart_probe.o"
+    r_pa = run([clang, "--target=x86_64-linux-gnu", "-c", str(chk_probe_s), "-o", str(chk_probe_o)],
+               capture_output=True, text=True)
+    assert r_pa.returncode == 0, r_pa.stderr
+    chk_exe = td / "checked_per_hart_probe"
+    r_pld = run([*lld_cmd, "-static", "-o", str(chk_exe), str(chk_probe_o), str(td / "checked_per_hart_x86_64.o")],
+                capture_output=True, text=True)
+    assert r_pld.returncode == 0, r_pld.stderr
+    chk_ex = run([str(chk_exe)], capture_output=True, timeout=30)
+    assert chk_ex.returncode == 0, f"checked runtime 2-hart isolation failed: rc={chk_ex.returncode}"
+
+    print(f"PASS: per-hart freestanding scratch context (RV64 tp/sscratch, x86-64 gs/fs, AArch64 tpidr_el0/1, hook; {len(trap_cases)} trap probes; live isolation: {', '.join(executed_modes)} + checked runtime %gs:0)")
+
+
 def check_unsafe_fn_pointer(dew, compiler, td):
     source = td / "unsafe_fn_pointer.dew"
     source.write_text(r'''
@@ -649,6 +1205,7 @@ def main():
         check_stdlib_and_allocators(dew, compiler, td_path)
         check_bare_metal_kernel(dew, compiler, td_path)
         check_rv64_bare_metal_kernel(dew, compiler, td_path)
+        check_per_hart_freestanding_scratch(compiler, td_path)
         check_unsafe_fn_pointer(dew, compiler, td_path)
         check_negatives(compiler, td_path)
     print("ALL NATIVE MEMORY & KERNEL FOUNDATION CHECKS PASSED!")
