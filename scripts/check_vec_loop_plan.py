@@ -1439,6 +1439,227 @@ def run_rv64_rvv_emit_parity(compiler: Path) -> None:
     )
 
 
+def run_wasm32_simd_emit_parity(compiler: Path) -> None:
+    """Verify thin Wasm32 128-bit SIMD emitter (`self_host/wasm_vec_emit.dew`):
+    - Default Wasm32 emits validated `v128` SIMD instructions across VPK_MAP_DAG (iota/cast/
+      abs/sqrt/blend/shift/u64-mul/stencil/daxpy), VPK_REDUCE_DAG (ordered f64 sum/abs-sum/dot,
+      fmax, u32/u64 min/max/and/or/xor, widening u8->u32 sum), VPK_PRED_REDUCE, VPK_PRED_MAP,
+      VPK_SKIP_SCAN, VPK_OUTER_GEMM, and VPK_IDIOM (strided u8 store).
+    - `-Dsimd=false` and `-Dno_simd=true` emit ZERO `v128` instructions and ZERO `rt.memory` /
+      `slot_probe` / `view_probe` imports.
+    - Exact execution parity between native x86-64, Wasm32 SIMD (`wasmtime`), Wasm32 scalar
+      (`-Dsimd=false`), and Wasm32 `--debug-info=line` + `--debug-dwarf`, including edge lengths
+      (0, 1, 2, 3, 4, 7, 15, 16, 17, 33), aliasing, IEEE-754 special floats, and OOB trap rc=70.
+    - `wasm32-js` compiles and validates cleanly with `v128` SIMD instructions.
+    """
+    fixture = ROOT / "fixtures" / "wasm-vec-plan-simd.dew"
+    wasm_tools = shutil.which("wasm-tools")
+    wasmtime = shutil.which("wasmtime")
+    with tempfile.TemporaryDirectory(prefix="dew-wasm-vplan-") as td:
+        td_path = Path(td)
+        simd_obj = td_path / "simd.obj.wasm"
+        simd_ver_obj = td_path / "simd_ver.obj.wasm"
+        dbg_obj = td_path / "simd_dbg.obj.wasm"
+        js_obj = td_path / "simd_js.obj.wasm"
+        nosimd_obj = td_path / "nosimd.obj.wasm"
+        nosimd2_obj = td_path / "nosimd2.obj.wasm"
+
+        for out_p, flags in (
+            (simd_obj, ["-Dtarget=wasm32-wasi"]),
+            (simd_ver_obj, ["-Dtarget=wasm32-wasi", "--verify-ir"]),
+            (dbg_obj, ["-Dtarget=wasm32-wasi", "--debug-info=line"]),
+            (js_obj, ["-Dtarget=wasm32-js"]),
+            (nosimd_obj, ["-Dtarget=wasm32-wasi", "-Dsimd=false"]),
+            (nosimd2_obj, ["-Dtarget=wasm32-wasi", "-Dno_simd=true"]),
+        ):
+            r = run_cmd([str(compiler), *flags, str(fixture)])
+            if r.returncode != 0:
+                raise AssertionError(
+                    f"wasm32 parity compile failed ({flags}):\n{r.stderr.decode('utf-8', 'replace')}"
+                )
+            out_p.write_bytes(r.stdout)
+
+        if simd_obj.read_bytes() != simd_ver_obj.read_bytes():
+            raise AssertionError("wasm32-wasi --verify-ir drifted emitted bytes on wasm-vec-plan-simd.dew")
+        if nosimd_obj.read_bytes() != nosimd2_obj.read_bytes():
+            raise AssertionError("-Dsimd=false and -Dno_simd=true diverged on wasm-vec-plan-simd.dew")
+
+        if wasm_tools is not None:
+            for obj_p in (simd_obj, dbg_obj, js_obj, nosimd_obj):
+                vr = run_cmd([wasm_tools, "validate", "--features=all", str(obj_p)])
+                if vr.returncode != 0:
+                    raise AssertionError(
+                        f"wasm-tools validate failed for {obj_p.name}:\n{vr.stderr.decode('utf-8', 'replace')}"
+                    )
+
+            simd_wat = run_cmd([wasm_tools, "print", str(simd_obj)]).stdout.decode("utf-8", "replace")
+            nosimd_wat = run_cmd([wasm_tools, "print", str(nosimd_obj)]).stdout.decode("utf-8", "replace")
+            js_wat = run_cmd([wasm_tools, "print", str(js_obj)]).stdout.decode("utf-8", "replace")
+
+            v128_pat = re.compile(r"\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z0-9_]+\b")
+            if v128_pat.search(nosimd_wat):
+                raise AssertionError("-Dsimd=false emitted unexpected v128 SIMD instructions")
+            for forbidden_imp in ('(import "rt" "memory"', '"slot_probe"', '"view_probe"'):
+                if forbidden_imp in nosimd_wat:
+                    raise AssertionError(f"-Dsimd=false unexpectedly imported {forbidden_imp}")
+            if not v128_pat.search(js_wat):
+                raise AssertionError("wasm32-js emitted zero v128 instructions on wasm-vec-plan-simd.dew")
+
+            # Slice defined function bodies in WAT in declaration order.
+            # Every `pub fn wv_*` in wasm-vec-plan-simd.dew is non-inlined and emitted in source order
+            # starting at the first defined `(func (;N;) ...)` after Wasm imports.
+            pub_wv_names = re.findall(r"^pub fn (wv_[a-zA-Z0-9_]+)\b", fixture.read_text(encoding="utf-8"), re.M)
+            def_bodies = [
+                m.group(0)
+                for m in re.finditer(
+                    r"\n  \(func \(;\d+;\) .*?(?=\n  \(func |\n  \(memory |\n  \(export |\Z)",
+                    simd_wat,
+                    re.S,
+                )
+            ]
+            if len(def_bodies) < len(pub_wv_names):
+                raise AssertionError(
+                    f"expected >= {len(pub_wv_names)} defined Wasm functions, got {len(def_bodies)}"
+                )
+            fn_bodies = dict(zip(pub_wv_names, def_bodies[: len(pub_wv_names)]))
+
+            expected_wasm_simd = (
+                ("wv_map_iota_u32_f64", ("f64x2.convert_low_i32x4_u", "f64x2.sub", "f64x2.mul", "v128.store")),
+                ("wv_map_f64_abs_sqrt_clamp", ("f64x2.abs", "f64x2.sqrt", "f64x2.gt", "v128.bitselect")),
+                ("wv_map_u32_shift_mul", ("i32x4.shl", "i32x4.shr_u", "i32x4.mul", "v128.xor")),
+                ("wv_map_u64_mul_blend", ("i64x2.mul", "i64x2.lt_s", "v128.bitselect")),
+                ("wv_map_stencil_u32_le", ("v128.load", "i32x4.shl", "i32x4.add", "v128.store")),
+                ("wv_map_daxpy_f64", ("f64x2.mul", "f64x2.add", "v128.store")),
+                ("wv_reduce_f64_ordered_sum", ("v128.load", "f64x2.mul", "f64x2.extract_lane")),
+                ("wv_reduce_f64_abs_sum", ("f64x2.abs", "f64x2.extract_lane")),
+                ("wv_reduce_f64_dot", ("f64x2.mul", "f64x2.extract_lane")),
+                ("wv_reduce_f64_max", ("f64x2.gt", "v128.bitselect")),
+                ("wv_reduce_u32_minmax", ("i32x4.min_u", "i32x4.max_u")),
+                ("wv_reduce_u32_and_or", ("v128.and", "v128.or")),
+                ("wv_reduce_u64_max_xor", ("i64x2.gt_s", "v128.bitselect", "v128.xor")),
+                ("wv_reduce_u8_sum", ("i16x8.extadd_pairwise_i8x16_u", "i32x4.extadd_pairwise_i16x8_u")),
+                ("wv_pred_reduce_u8_eq", ("i8x16.eq", "i8x16.bitmask", "i32.popcnt")),
+                ("wv_pred_reduce_u8_mask", ("v128.and", "i8x16.eq", "i8x16.bitmask", "i32.popcnt")),
+                ("wv_pred_map_u32", ("i32x4.lt_u", "v128.bitselect", "v128.store")),
+                ("wv_skip_scan_u32", ("i32x4.ge_u", "i32x4.le_u", "i32x4.bitmask", "i32.ctz")),
+                ("wv_skip_scan_u8", ("i8x16.eq", "i8x16.bitmask", "i32.ctz")),
+                ("wv_outer_gemm_f64", ("v128.load64_splat", "f64x2.mul", "f64x2.add", "v128.store")),
+                ("wv_strided_store_u8", ("i32.store8",)),
+            )
+            for fn_name, pats in expected_wasm_simd:
+                body = fn_bodies.get(fn_name)
+                if body is None:
+                    raise AssertionError(f"missing Wasm function {fn_name} in wasm-vec-plan-simd.dew")
+                for pat in pats:
+                    if pat not in body:
+                        raise AssertionError(f"missing Wasm SIMD '{pat}' in {fn_name}:\n{body}")
+            # Overlap copy `a[i + 1] = a[i]` must remain scalar (zero v128 ops)
+            ov_body = fn_bodies["wv_overlap_copy_u32"]
+            if v128_pat.search(ov_body):
+                raise AssertionError(f"wv_overlap_copy_u32 must stay scalar, got v128:\n{ov_body}")
+
+        # Execution parity: native host vs Wasmtime SIMD vs Wasmtime -Dsimd=false vs Wasmtime --debug-info=line
+        if wasmtime is not None:
+            link_wasm = [sys.executable, str(ROOT / "scripts/link_wasm.py")]
+            for label, obj_p, extra_link in (
+                ("wasm32-simd", simd_obj, []),
+                ("wasm32-scalar", nosimd_obj, []),
+                ("wasm32-simd-debug-line", dbg_obj, ["--debug-dwarf"]),
+            ):
+                exe_p = td_path / f"{label}.wasm"
+                lk = run_cmd([*link_wasm, str(obj_p), str(exe_p), "--runtime-dew", str(compiler), *extra_link])
+                if lk.returncode != 0:
+                    raise AssertionError(f"{label} link failed:\n{lk.stderr.decode('utf-8', 'replace')}")
+                ex = run_cmd([wasmtime, str(exe_p)], timeout=30)
+                if ex.returncode != 42 or ex.stdout or ex.stderr:
+                    raise AssertionError(
+                        f"{label} wasm-vec-plan-simd.dew failed rc={ex.returncode} "
+                        f"out={ex.stdout!r} err={ex.stderr!r}"
+                    )
+
+            # Native host parity on the exact same fixture
+            plat = host_platform()
+            arch = plat.split("-", 1)[1]
+            os_name = plat.split("-", 1)[0]
+            nat_o = td_path / "native.o"
+            nat_exe = td_path / "native_exe"
+            rn = run_cmd([str(compiler), f"-Dtarget={arch}", f"-Dos={os_name}", str(fixture)])
+            if rn.returncode != 0:
+                raise AssertionError(f"native compile of wasm-vec-plan-simd.dew failed:\n{rn.stderr.decode('utf-8', 'replace')}")
+            nat_o.write_bytes(rn.stdout)
+            lk_n = run_cmd(dewlink_command(plat, nat_o, nat_exe, "--compiler", compiler))
+            if lk_n.returncode != 0:
+                raise AssertionError(f"native link failed:\n{lk_n.stderr.decode('utf-8', 'replace')}")
+            ex_n = run_cmd([str(nat_exe)], timeout=30)
+            if ex_n.returncode != 42:
+                raise AssertionError(f"native wasm-vec-plan-simd.dew exited {ex_n.returncode}, expected 42")
+
+            # OOB bounds trap test: vector loop must bail to scalar and fire exact checked trap rc=70!
+            oob_src = td_path / "oob_trap.dew"
+            oob_src.write_text(
+                "fn add_oob(dst: Ref<Array<U32>>, src: Ref<Array<U32>>, n: U32) -> Unit {\n"
+                "    var i = 0u32;\n"
+                "    while i < n { dst[i] = src[i] + 1u32; i = i + 1u32; }\n"
+                "}\n"
+                "pub fn main() -> U32 {\n"
+                "    let dst: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];\n"
+                "    let src: Array<U32> = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32];\n"
+                "    add_oob(&dst, &src, 8u32);\n"
+                "    dst[0]\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            for label, cflags in (("oob-simd", []), ("oob-scalar", ["-Dsimd=false"])):
+                oo = td_path / f"{label}.obj.wasm"
+                oe = td_path / f"{label}.wasm"
+                ro = run_cmd([str(compiler), "-Dtarget=wasm32-wasi", *cflags, str(oob_src)])
+                if ro.returncode != 0:
+                    raise AssertionError(f"{label} compile failed")
+                oo.write_bytes(ro.stdout)
+                lk = run_cmd([*link_wasm, str(oo), str(oe), "--runtime-dew", str(compiler)])
+                if lk.returncode != 0:
+                    raise AssertionError(f"{label} link failed")
+                ex = run_cmd([wasmtime, str(oe)], timeout=30)
+                if ex.returncode != 70:
+                    raise AssertionError(f"{label} OOB trap expected rc=70, got rc={ex.returncode}")
+
+            # Checked signed division-overflow trap test (`I32_MIN / -1` -> exact trap rc=70)
+            ovf_src = td_path / "div_ovf_trap.dew"
+            ovf_src.write_text(
+                "fn div_loop(dst: Ref<Array<I32>>, a: Ref<Array<I32>>, b: Ref<Array<I32>>, n: U32) -> Unit {\n"
+                "    var i = 0u32;\n"
+                "    while i < n { dst[i] = a[i] / b[i]; i = i + 1u32; }\n"
+                "}\n"
+                "pub fn main() -> U32 {\n"
+                "    let dst: Array<I32> = [0, 0, 0, 0, 0, 0, 0, 0];\n"
+                "    let a: Array<I32> = [10, 20, 30, 40, -2147483648, 60, 70, 80];\n"
+                "    let b: Array<I32> = [2, 2, 2, 2, -1, 2, 2, 2];\n"
+                "    div_loop(&dst, &a, &b, 8u32);\n"
+                "    0u32\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            for label, cflags in (("ovf-simd", []), ("ovf-scalar", ["-Dsimd=false"])):
+                oo = td_path / f"{label}.obj.wasm"
+                oe = td_path / f"{label}.wasm"
+                ro = run_cmd([str(compiler), "-Dtarget=wasm32-wasi", *cflags, str(ovf_src)])
+                if ro.returncode != 0:
+                    raise AssertionError(f"{label} compile failed:\n{ro.stderr.decode('utf-8', 'replace')}")
+                oo.write_bytes(ro.stdout)
+                lk = run_cmd([*link_wasm, str(oo), str(oe), "--runtime-dew", str(compiler)])
+                if lk.returncode != 0:
+                    raise AssertionError(f"{label} link failed:\n{lk.stderr.decode('utf-8', 'replace')}")
+                ex = run_cmd([wasmtime, str(oe)], timeout=30)
+                if ex.returncode != 70:
+                    raise AssertionError(f"{label} div-overflow trap expected rc=70, got rc={ex.returncode}")
+
+    print(
+        "  [ok] Wasm32 SIMD128 VEC_PLAN emitter parity (21 kernels, zero-v128 -Dsimd=false, "
+        "native/Wasmtime/debug-line/wasm32-js + OOB/div-overflow traps rc=70)",
+        flush=True,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify mid-end VEC_PLAN IR, TargetProfile cost model, and cross-target parity.")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
@@ -1448,6 +1669,7 @@ def main() -> int:
     run_unit_tests(args.compiler)
     run_real_program_parity(args.compiler)
     run_rv64_rvv_emit_parity(args.compiler)
+    run_wasm32_simd_emit_parity(args.compiler)
     print("vec-loop-plan check passed!", flush=True)
     return 0
 

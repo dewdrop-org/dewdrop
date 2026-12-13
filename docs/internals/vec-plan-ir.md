@@ -1,8 +1,8 @@
 # Mid-End Vector Loop Plan IR (`VEC_PLAN`)
 
-> **Status:** Normative internal specification (introduced in **PR-26**, Wave 4 foundation; **PR-29** RV64 RVV 1.0 cutover landed).
+> **Status:** Normative internal specification (introduced in **PR-26**, Wave 4 foundation; **PR-29** RV64 RVV 1.0, **PR-28** AArch64 NEON, and **PR-37** Wasm32 SIMD128 cutovers landed).
 > **Implementation:** `self_host/vec_loop_plan.dew` (generic DAG recognizer + validator), `self_host/vec_idioms.dew` (opt-in bounded domain idioms), `self_host/native_ssa_opt.dew` (`TargetProfile` vector capabilities & cost model), and `self_host/ir_opcodes.dew` (shared schema constants).
-> **Consumers:** Thin per-ISA emitters: **PR-29** (`self_host/rv64_vec_emit.dew`, RV64 RVV 1.0 — **landed**), plus follow-up PRs **PR-27** (x86-64 AVX2/SSE2), **PR-28** (AArch64 NEON), and **PR-37** (Wasm32 SIMD128).
+> **Consumers:** Thin per-ISA emitters: **PR-28** (`self_host/aarch64_vec_emit.dew`, AArch64 NEON — **landed**), **PR-29** (`self_host/rv64_vec_emit.dew`, RV64 RVV 1.0 — **landed**), **PR-37** (`self_host/wasm_vec_emit.dew`, Wasm32 SIMD128 — **landed**), plus follow-up **PR-27** (x86-64 AVX2/SSE2).
 
 ---
 
@@ -322,7 +322,7 @@ In **PR-29** (landed), `self_host/rv64_vec_loops.dew` was deleted and replaced w
 
 In `PR-27`..`PR-28`, the x86-64 and AArch64 emitters similarly call `let plan = vec_plan_find(vplans, hdr);` and dispatch on `plan_family`, allowing deletion of the remaining duplicated recognizers in `native_vec_loops.dew`, `native_vec_loops_ext.dew`, and `aarch64_vec_loops.dew`.
 
-In `PR-37`, the Wasm32 backend runs `vec_loop_plan_build_function` with `target_profile_wasm32(true)` directly on the post-`label_control` SSA tape (no native slot hoisting needed!) and lowers `VEC_PLAN_*` nodes straight to WebAssembly `v128` instructions.
+In **PR-37** (landed), the Wasm32 backend runs `vec_loop_plan_build_function` with `target_profile_wasm32(true)` immediately after `plan_scalar_with_debug` (post-`label_control` and post-liveness) and lowers validated `VPK_MAP_DAG`, `VPK_REDUCE_DAG`, `VPK_PRED_REDUCE`, `VPK_PRED_MAP`, `VPK_SKIP_SCAN`, `VPK_OUTER_GEMM`, and `VEC_IDIOM_STRIDED_STORE` plans in `self_host/wasm_vec_emit.dew` directly to 128-bit WebAssembly `v128` instructions over imported `"rt" "memory"` (memory index `0`) with preheader `slot_probe`/`view_probe` bounds and byte-range aliasing guards, bit-exact ordered FP reductions, and unchanged scalar epilogues/traps. Passing `-Dsimd=false` (or `-Dno_simd=true`), `--opt=debug`, or compiling `freestanding;` cleanly disables Wasm `VEC_PLAN` emission (zero `v128` ops and zero `"rt" "memory"`/`slot_probe`/`view_probe` imports).
 
 ---
 
