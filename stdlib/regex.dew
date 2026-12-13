@@ -1,0 +1,1102 @@
+// Linear-time Thompson NFA / PikeVM regular expression engine (zero recursion,
+// zero backtracking / ReDoS, zero GC).
+// Compiles regex patterns into flat caller-owned Array<U32> bytecode.
+// Requires stdlib/bytes.dew (for ByteSpan and slice helpers).
+
+pub const REGEX_ERR_SYNTAX: U32 = 1u32
+pub const REGEX_ERR_UNBALANCED_PAREN: U32 = 2u32
+pub const REGEX_ERR_UNCLOSED_CLASS: U32 = 3u32
+pub const REGEX_ERR_BAD_QUANTIFIER: U32 = 4u32
+pub const REGEX_ERR_TOO_COMPLEX: U32 = 5u32
+
+pub struct RegexError {
+    code: U32
+    offset: U32
+}
+
+pub struct Regex {}
+
+local const RE_MAGIC: U32 = 0x52454731u32
+local const RE_HEADER_WORDS: U32 = 4u32
+local const RE_MAX_INSTS: U32 = 4096u32
+local const RE_MAX_CLASSES: U32 = 256u32
+local const RE_MAX_DEPTH: U32 = 64u32
+local const RE_MAX_REPEAT: U32 = 256u32
+local const RE_NO_ATOM: U32 = 0xffffffffu32
+
+// Bytecode opcodes (packed in word0 = (op << 24) | (arg1 & 0x00FFFFFF), word1 = arg2).
+local const RE_OP_MATCH: U32 = 1u32
+local const RE_OP_CHAR: U32 = 2u32
+local const RE_OP_ANY: U32 = 3u32
+local const RE_OP_CLASS: U32 = 4u32
+local const RE_OP_BOL: U32 = 5u32
+local const RE_OP_EOL: U32 = 6u32
+local const RE_OP_JMP: U32 = 7u32
+local const RE_OP_SPLIT: U32 = 8u32
+local const RE_OP_DIGIT: U32 = 9u32
+local const RE_OP_NDIGIT: U32 = 10u32
+local const RE_OP_WORD: U32 = 11u32
+local const RE_OP_NWORD: U32 = 12u32
+local const RE_OP_SPACE: U32 = 13u32
+local const RE_OP_NSPACE: U32 = 14u32
+
+local fn re_err(code: U32, offset: U32) -> RegexError {
+    RegexError::{ code: code; offset: offset }
+}
+
+local fn re_pack_w0(op: U32, arg1: U32) -> U32 {
+    (op << 24u32) | (arg1 & 0x00ffffffu32)
+}
+
+local fn re_inst_op(w0: U32) -> U32 { w0 >> 24u32 }
+local fn re_inst_arg1(w0: U32) -> U32 { w0 & 0x00ffffffu32 }
+
+local fn re_set_inst(insts: &Array<U32>, pc: U32, op: U32, arg1: U32, arg2: U32) -> Unit {
+    let idx = pc << 1u32;
+    insts[idx] = re_pack_w0(op, arg1);
+    insts[idx + 1u32] = arg2;
+}
+
+local fn re_pop_u32_stack(arr: &Array<U32>, len_box: &Array<U32>) -> U32 {
+    let n = len_box[0u32] - 1u32;
+    len_box[0u32] = n;
+    arr[n]
+}
+
+local fn re_push_u32_stack(arr: &Array<U32>, len_box: &Array<U32>, val: U32) -> Unit {
+    let n = len_box[0u32];
+    if n < arr.length {
+        arr[n] = val;
+    } else {
+        arr.push(val);
+    }
+    len_box[0u32] = n + 1u32;
+}
+
+local fn re_inst_push(insts: &Array<U32>, inst_len: &Array<U32>, op: U32, arg1: U32, arg2: U32) -> Bool {
+    let pc = inst_len[0u32];
+    if pc >= RE_MAX_INSTS { return false; }
+    let idx = pc << 1u32;
+    let w0 = re_pack_w0(op, arg1);
+    if idx + 1u32 < insts.length {
+        insts[idx] = w0;
+        insts[idx + 1u32] = arg2;
+    } else {
+        insts.push(w0);
+        insts.push(arg2);
+    }
+    inst_len[0u32] = pc + 1u32;
+    true
+}
+
+local fn re_inst_insert_slot(insts: &Array<U32>, inst_len: &Array<U32>, start: U32) -> Bool {
+    let n = inst_len[0u32];
+    if n >= RE_MAX_INSTS { return false; }
+    let end_idx = n << 1u32;
+    if end_idx + 1u32 >= insts.length {
+        insts.push(0u32);
+        insts.push(0u32);
+    }
+    var pc = n;
+    while pc > start {
+        pc = pc - 1u32;
+        let src_i = pc << 1u32;
+        let dst_i = (pc + 1u32) << 1u32;
+        var w0 = insts[src_i];
+        var w1 = insts[src_i + 1u32];
+        let op = re_inst_op(w0);
+        if op == RE_OP_JMP {
+            let t = re_inst_arg1(w0);
+            if t >= start { w0 = re_pack_w0(op, t + 1u32); }
+        } else if op == RE_OP_SPLIT {
+            let t1 = re_inst_arg1(w0);
+            let t2 = w1;
+            let nt1 = if t1 >= start { t1 + 1u32 } else { t1 };
+            let nt2 = if t2 >= start { t2 + 1u32 } else { t2 };
+            w0 = re_pack_w0(op, nt1);
+            w1 = nt2;
+        }
+        insts[dst_i] = w0;
+        insts[dst_i + 1u32] = w1;
+    }
+    inst_len[0u32] = n + 1u32;
+    true
+}
+
+local fn re_inst_append_rel(insts: &Array<U32>, inst_len: &Array<U32>, rel_buf: &Array<U32>) -> Bool {
+    let cnt = rel_buf.length >> 1u32;
+    let base = inst_len[0u32];
+    if base + cnt > RE_MAX_INSTS { return false; }
+    var k = 0u32;
+    while k < cnt {
+        let idx = k << 1u32;
+        var w0 = rel_buf[idx];
+        var w1 = rel_buf[idx + 1u32];
+        let op = re_inst_op(w0);
+        if op == RE_OP_JMP {
+            w0 = re_pack_w0(op, base + re_inst_arg1(w0));
+        } else if op == RE_OP_SPLIT {
+            w0 = re_pack_w0(op, base + re_inst_arg1(w0));
+            w1 = base + w1;
+        }
+        let dst = (base + k) << 1u32;
+        if dst + 1u32 < insts.length {
+            insts[dst] = w0;
+            insts[dst + 1u32] = w1;
+        } else {
+            insts.push(w0);
+            insts.push(w1);
+        }
+        k = k + 1u32;
+    }
+    inst_len[0u32] = base + cnt;
+    true
+}
+
+local fn re_is_word_byte(b: U8) -> Bool {
+    ascii_is_alnum(b) || b == u8_from_u32_trunc('_')
+}
+
+local fn re_class_set_bit(bits: &Array<U32>, b: U32) -> Unit {
+    let w = b >> 5u32;
+    let mask = 1u32 << (b & 31u32);
+    bits[w] = bits[w] | mask;
+}
+
+local fn re_class_set_range(bits: &Array<U32>, lo: U32, hi: U32) -> Unit {
+    var b = lo;
+    while b <= hi {
+        re_class_set_bit(bits, b);
+        b = b + 1u32;
+    }
+}
+
+local fn re_class_add_shorthand(bits: &Array<U32>, ch: U8) -> Bool {
+    var b = 0u32;
+    if ch == u8_from_u32_trunc('d') {
+        re_class_set_range(bits, '0', '9');
+        return true;
+    }
+    if ch == u8_from_u32_trunc('D') {
+        while b < 256u32 {
+            if !ascii_is_digit(u8_from_u32_trunc(b)) { re_class_set_bit(bits, b); }
+            b = b + 1u32;
+        }
+        return true;
+    }
+    if ch == u8_from_u32_trunc('w') {
+        while b < 256u32 {
+            if re_is_word_byte(u8_from_u32_trunc(b)) { re_class_set_bit(bits, b); }
+            b = b + 1u32;
+        }
+        return true;
+    }
+    if ch == u8_from_u32_trunc('W') {
+        while b < 256u32 {
+            if !re_is_word_byte(u8_from_u32_trunc(b)) { re_class_set_bit(bits, b); }
+            b = b + 1u32;
+        }
+        return true;
+    }
+    if ch == u8_from_u32_trunc('s') {
+        while b < 256u32 {
+            if ascii_is_space(u8_from_u32_trunc(b)) { re_class_set_bit(bits, b); }
+            b = b + 1u32;
+        }
+        return true;
+    }
+    if ch == u8_from_u32_trunc('S') {
+        while b < 256u32 {
+            if !ascii_is_space(u8_from_u32_trunc(b)) { re_class_set_bit(bits, b); }
+            b = b + 1u32;
+        }
+        return true;
+    }
+    false
+}
+
+// Decodes a single-byte escape. Returns 0..255 for literal byte, or 0xFFFFFFFF if invalid.
+local fn re_decode_char_escape(ch: U8) -> U32 {
+    if ch == u8_from_u32_trunc('n') { return 10u32; }
+    if ch == u8_from_u32_trunc('r') { return 13u32; }
+    if ch == u8_from_u32_trunc('t') { return 9u32; }
+    if ch == u8_from_u32_trunc('f') { return 12u32; }
+    if ch == u8_from_u32_trunc('v') { return 11u32; }
+    if ch == u8_from_u32_trunc('0') { return 0u32; }
+    if !ascii_is_alnum(ch) { return u32_from_u8(ch); }
+    0xffffffffu32
+}
+
+// Parses a character class starting right after '[' at `start_pos`.
+// Appends 8 U32 words into `classes` on success and returns the index right after ']'.
+local fn re_parse_class(
+    pattern: &Array<U8>,
+    start_pos: U32,
+    classes: &Array<U32>
+) -> Result<U32, RegexError> {
+    let pat_len = pattern.length;
+    if (classes.length >> 3u32) >= RE_MAX_CLASSES {
+        return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, start_pos));
+    }
+    let bits: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    var i = start_pos;
+    var neg = false;
+    if i < pat_len && pattern[i] == u8_from_u32_trunc('^') {
+        neg = true;
+        i = i + 1u32;
+    }
+    var first = true;
+    var has_prev = false;
+    var prev_ch = 0u32;
+    while i < pat_len {
+        let ch = pattern[i];
+        if ch == u8_from_u32_trunc(']') && !first {
+            if has_prev {
+                re_class_set_bit(&bits, prev_ch);
+            }
+            if neg {
+                var w = 0u32;
+                while w < 8u32 {
+                    bits[w] = bits[w] ^ 0xffffffffu32;
+                    w = w + 1u32;
+                }
+            }
+            var w = 0u32;
+            while w < 8u32 {
+                classes.push(bits[w]);
+                w = w + 1u32;
+            }
+            return Result::Ok(i + 1u32);
+        }
+        first = false;
+        // Range operator a-z (only when a literal precedes '-' and ']' does not immediately follow)
+        if ch == u8_from_u32_trunc('-') && has_prev && i + 1u32 < pat_len && pattern[i + 1u32] != u8_from_u32_trunc(']') {
+            let dash_pos = i;
+            i = i + 1u32;
+            var hi = 0u32;
+            if pattern[i] == u8_from_u32_trunc('\\') {
+                if i + 1u32 >= pat_len {
+                    return Result::Err(re_err(REGEX_ERR_UNCLOSED_CLASS, i));
+                }
+                let esc = re_decode_char_escape(pattern[i + 1u32]);
+                if esc == 0xffffffffu32 {
+                    return Result::Err(re_err(REGEX_ERR_SYNTAX, i));
+                }
+                hi = esc;
+                i = i + 2u32;
+            } else {
+                hi = u32_from_u8(pattern[i]);
+                i = i + 1u32;
+            }
+            if prev_ch > hi {
+                return Result::Err(re_err(REGEX_ERR_SYNTAX, dash_pos));
+            }
+            re_class_set_range(&bits, prev_ch, hi);
+            has_prev = false;
+            continue;
+        }
+        if has_prev {
+            re_class_set_bit(&bits, prev_ch);
+            has_prev = false;
+        }
+        if ch == u8_from_u32_trunc('\\') {
+            if i + 1u32 >= pat_len {
+                return Result::Err(re_err(REGEX_ERR_UNCLOSED_CLASS, i));
+            }
+            let next_b = pattern[i + 1u32];
+            if re_class_add_shorthand(&bits, next_b) {
+                // Shorthand class cannot start a range (e.g. [\d-z])
+                if i + 2u32 < pat_len && pattern[i + 2u32] == u8_from_u32_trunc('-') && i + 3u32 < pat_len && pattern[i + 3u32] != u8_from_u32_trunc(']') {
+                    return Result::Err(re_err(REGEX_ERR_SYNTAX, i + 2u32));
+                }
+                i = i + 2u32;
+            } else {
+                let esc = re_decode_char_escape(next_b);
+                if esc == 0xffffffffu32 {
+                    return Result::Err(re_err(REGEX_ERR_SYNTAX, i));
+                }
+                prev_ch = esc;
+                has_prev = true;
+                i = i + 2u32;
+            }
+        } else {
+            prev_ch = u32_from_u8(ch);
+            has_prev = true;
+            i = i + 1u32;
+        }
+    }
+    Result::Err(re_err(REGEX_ERR_UNCLOSED_CLASS, start_pos))
+}
+
+// Parses `{m}`, `{m,}`, or `{m,n}` starting at '{'.
+// On success writes [min_rep, max_rep (0xFFFFFFFF for unbounded), next_pos] into `out3`.
+local fn re_parse_braces(
+    pattern: &Array<U8>,
+    brace_pos: U32,
+    out3: &Array<U32>
+) -> Result<U32, RegexError> {
+    let n = pattern.length;
+    var i = brace_pos + 1u32;
+    if i >= n || !ascii_is_digit(pattern[i]) {
+        return Result::Err(re_err(REGEX_ERR_BAD_QUANTIFIER, brace_pos));
+    }
+    var min_v = 0u32;
+    while i < n && ascii_is_digit(pattern[i]) {
+        let d = u32_from_u8(pattern[i] - u8_from_u32_trunc('0'));
+        min_v = min_v * 10u32 + d;
+        if min_v > RE_MAX_REPEAT {
+            return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, brace_pos));
+        }
+        i = i + 1u32;
+    }
+    if i < n && pattern[i] == u8_from_u32_trunc('}') {
+        out3[0u32] = min_v;
+        out3[1u32] = min_v;
+        out3[2u32] = i + 1u32;
+        return Result::Ok(i + 1u32);
+    }
+    if i >= n || pattern[i] != u8_from_u32_trunc(',') {
+        return Result::Err(re_err(REGEX_ERR_BAD_QUANTIFIER, brace_pos));
+    }
+    i = i + 1u32;
+    if i < n && pattern[i] == u8_from_u32_trunc('}') {
+        out3[0u32] = min_v;
+        out3[1u32] = 0xffffffffu32;
+        out3[2u32] = i + 1u32;
+        return Result::Ok(i + 1u32);
+    }
+    if i >= n || !ascii_is_digit(pattern[i]) {
+        return Result::Err(re_err(REGEX_ERR_BAD_QUANTIFIER, brace_pos));
+    }
+    var max_v = 0u32;
+    while i < n && ascii_is_digit(pattern[i]) {
+        let d = u32_from_u8(pattern[i] - u8_from_u32_trunc('0'));
+        max_v = max_v * 10u32 + d;
+        if max_v > RE_MAX_REPEAT {
+            return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, brace_pos));
+        }
+        i = i + 1u32;
+    }
+    if i >= n || pattern[i] != u8_from_u32_trunc('}') {
+        return Result::Err(re_err(REGEX_ERR_BAD_QUANTIFIER, brace_pos));
+    }
+    if max_v < min_v {
+        return Result::Err(re_err(REGEX_ERR_BAD_QUANTIFIER, brace_pos));
+    }
+    out3[0u32] = min_v;
+    out3[1u32] = max_v;
+    out3[2u32] = i + 1u32;
+    Result::Ok(i + 1u32)
+}
+
+// Applies `{min_v, max_v}` (with max_v == 0xFFFFFFFF for unbounded) to atom [atom_start .. inst_len).
+local fn re_apply_repeat(
+    insts: &Array<U32>,
+    inst_len: &Array<U32>,
+    atom_start: U32,
+    min_v: U32,
+    max_v: U32,
+    lazy: Bool
+) -> Bool {
+    let end_pc = inst_len[0u32];
+    let atom_len = end_pc - atom_start;
+    // Snapshot relative copy of the atom
+    let rel: Array<U32> = [];
+    var k = 0u32;
+    while k < atom_len {
+        let idx = (atom_start + k) << 1u32;
+        var w0 = insts[idx];
+        var w1 = insts[idx + 1u32];
+        let op = re_inst_op(w0);
+        if op == RE_OP_JMP {
+            w0 = re_pack_w0(op, re_inst_arg1(w0) - atom_start);
+        } else if op == RE_OP_SPLIT {
+            w0 = re_pack_w0(op, re_inst_arg1(w0) - atom_start);
+            w1 = w1 - atom_start;
+        }
+        rel.push(w0);
+        rel.push(w1);
+        k = k + 1u32;
+    }
+
+    // Rewind logical length to atom_start
+    inst_len[0u32] = atom_start;
+
+    if max_v == 0xffffffffu32 {
+        // {min_v,}
+        if min_v == 0u32 {
+            // Same as *
+            if atom_start + atom_len + 2u32 > RE_MAX_INSTS { return false; }
+            let split_pc = inst_len[0u32];
+            let body_pc = split_pc + 1u32;
+            let after_pc = split_pc + atom_len + 2u32;
+            let t1 = if lazy { after_pc } else { body_pc };
+            let t2 = if lazy { body_pc } else { after_pc };
+            if !re_inst_push(insts, inst_len, RE_OP_SPLIT, t1, t2) { return false; }
+            if !re_inst_append_rel(insts, inst_len, &rel) { return false; }
+            return re_inst_push(insts, inst_len, RE_OP_JMP, split_pc, 0u32);
+        }
+        // Emit min_v mandatory copies, then SPLIT looping back to the last copy
+        var last_start = atom_start;
+        var c = 0u32;
+        while c < min_v {
+            last_start = inst_len[0u32];
+            if !re_inst_append_rel(insts, inst_len, &rel) { return false; }
+            c = c + 1u32;
+        }
+        let after_pc = inst_len[0u32] + 1u32;
+        let t1 = if lazy { after_pc } else { last_start };
+        let t2 = if lazy { last_start } else { after_pc };
+        return re_inst_push(insts, inst_len, RE_OP_SPLIT, t1, t2);
+    }
+
+    // Bounded {min_v, max_v}: emit min_v mandatory copies + (max_v - min_v) optional copies
+    var c = 0u32;
+    while c < min_v {
+        if !re_inst_append_rel(insts, inst_len, &rel) { return false; }
+        c = c + 1u32;
+    }
+    let opt_cnt = max_v - min_v;
+    let after_all = inst_len[0u32] + opt_cnt * (atom_len + 1u32);
+    if after_all > RE_MAX_INSTS { return false; }
+    var o = 0u32;
+    while o < opt_cnt {
+        let split_pc = inst_len[0u32];
+        let body_pc = split_pc + 1u32;
+        let t1 = if lazy { after_all } else { body_pc };
+        let t2 = if lazy { body_pc } else { after_all };
+        if !re_inst_push(insts, inst_len, RE_OP_SPLIT, t1, t2) { return false; }
+        if !re_inst_append_rel(insts, inst_len, &rel) { return false; }
+        o = o + 1u32;
+    }
+    true
+}
+
+// Compiles regex pattern bytes into flat Array<U32> bytecode in `prog`.
+// Any previous bytecode in `prog` is invalidated immediately (so a failed compile
+// never silently executes a stale pattern). Returns the instruction count on success.
+pub fn regex_compile_bytes(pattern: &Array<U8>, prog: &Array<U32>) -> Result<U32, RegexError> {
+    if prog.length > 0u32 { prog[0u32] = 0u32; }
+    let pat_len = pattern.length;
+    let insts: Array<U32> = [];
+    let inst_len: Array<U32> = [0u32];
+    let classes: Array<U32> = [];
+
+    // Explicit group stack (frame 0 is the root expression)
+    let grp_start: Array<U32> = [0u32];
+    let grp_branch_start: Array<U32> = [0u32];
+    let grp_jmp_base: Array<U32> = [0u32];
+    let grp_depth: Array<U32> = [1u32];
+
+    let jmp_stack: Array<U32> = [];
+    let jmp_len: Array<U32> = [0u32];
+
+    let brace_out: Array<U32> = [0u32, 0u32, 0u32];
+    var atom_start = RE_NO_ATOM;
+    var i = 0u32;
+
+    while i < pat_len {
+        let ch = pattern[i];
+        if ch == u8_from_u32_trunc('(') {
+            if grp_depth[0u32] >= RE_MAX_DEPTH {
+                return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
+            }
+            let cur_pc = inst_len[0u32];
+            let d = grp_depth[0u32];
+            if d < grp_start.length {
+                grp_start[d] = cur_pc;
+                grp_branch_start[d] = cur_pc;
+                grp_jmp_base[d] = jmp_len[0u32];
+            } else {
+                grp_start.push(cur_pc);
+                grp_branch_start.push(cur_pc);
+                grp_jmp_base.push(jmp_len[0u32]);
+            }
+            grp_depth[0u32] = d + 1u32;
+            atom_start = RE_NO_ATOM;
+            i = i + 1u32;
+        } else if ch == u8_from_u32_trunc(')') {
+            if grp_depth[0u32] <= 1u32 {
+                return Result::Err(re_err(REGEX_ERR_UNBALANCED_PAREN, i));
+            }
+            let d = grp_depth[0u32] - 1u32;
+            grp_depth[0u32] = d;
+            let g_start = grp_start[d];
+            let j_base = grp_jmp_base[d];
+            let g_end = inst_len[0u32];
+            // Patch all alternation JMPs belonging to this group
+            while jmp_len[0u32] > j_base {
+                let jpc = re_pop_u32_stack(&jmp_stack, &jmp_len);
+                re_set_inst(&insts, jpc, RE_OP_JMP, g_end, 0u32);
+            }
+            atom_start = g_start;
+            i = i + 1u32;
+        } else if ch == u8_from_u32_trunc('|') {
+            let d = grp_depth[0u32] - 1u32;
+            let b_start = grp_branch_start[d];
+            if !re_inst_insert_slot(&insts, &inst_len, b_start) {
+                return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
+            }
+            let jmp_pc = inst_len[0u32];
+            if !re_inst_push(&insts, &inst_len, RE_OP_JMP, 0u32, 0u32) {
+                return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
+            }
+            let next_branch = inst_len[0u32];
+            re_set_inst(&insts, b_start, RE_OP_SPLIT, b_start + 1u32, next_branch);
+            re_push_u32_stack(&jmp_stack, &jmp_len, jmp_pc);
+            grp_branch_start[d] = next_branch;
+            atom_start = RE_NO_ATOM;
+            i = i + 1u32;
+        } else if ch == u8_from_u32_trunc('*') || ch == u8_from_u32_trunc('+') || ch == u8_from_u32_trunc('?') {
+            if atom_start == RE_NO_ATOM {
+                return Result::Err(re_err(REGEX_ERR_BAD_QUANTIFIER, i));
+            }
+            var lazy = false;
+            var next_i = i + 1u32;
+            if next_i < pat_len && pattern[next_i] == u8_from_u32_trunc('?') {
+                lazy = true;
+                next_i = next_i + 1u32;
+            }
+            if ch == u8_from_u32_trunc('+') {
+                let after = inst_len[0u32] + 1u32;
+                let t1 = if lazy { after } else { atom_start };
+                let t2 = if lazy { atom_start } else { after };
+                if !re_inst_push(&insts, &inst_len, RE_OP_SPLIT, t1, t2) {
+                    return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
+                }
+            } else if ch == u8_from_u32_trunc('*') {
+                if !re_inst_insert_slot(&insts, &inst_len, atom_start) {
+                    return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
+                }
+                if !re_inst_push(&insts, &inst_len, RE_OP_JMP, atom_start, 0u32) {
+                    return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
+                }
+                let after = inst_len[0u32];
+                let body = atom_start + 1u32;
+                let t1 = if lazy { after } else { body };
+                let t2 = if lazy { body } else { after };
+                re_set_inst(&insts, atom_start, RE_OP_SPLIT, t1, t2);
+            } else {
+                // '?'
+                if !re_inst_insert_slot(&insts, &inst_len, atom_start) {
+                    return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
+                }
+                let after = inst_len[0u32];
+                let body = atom_start + 1u32;
+                let t1 = if lazy { after } else { body };
+                let t2 = if lazy { body } else { after };
+                re_set_inst(&insts, atom_start, RE_OP_SPLIT, t1, t2);
+            }
+            atom_start = RE_NO_ATOM;
+            i = next_i;
+        } else if ch == u8_from_u32_trunc('{') {
+            if atom_start == RE_NO_ATOM {
+                return Result::Err(re_err(REGEX_ERR_BAD_QUANTIFIER, i));
+            }
+            match re_parse_braces(pattern, i, &brace_out) {
+                Err(e) => return Result::Err(e)
+                Ok(_) => {}
+            }
+            let min_v = brace_out[0u32];
+            let max_v = brace_out[1u32];
+            var next_i = brace_out[2u32];
+            var lazy = false;
+            if next_i < pat_len && pattern[next_i] == u8_from_u32_trunc('?') {
+                lazy = true;
+                next_i = next_i + 1u32;
+            }
+            if !re_apply_repeat(&insts, &inst_len, atom_start, min_v, max_v, lazy) {
+                return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
+            }
+            atom_start = RE_NO_ATOM;
+            i = next_i;
+        } else if ch == u8_from_u32_trunc('.') {
+            atom_start = inst_len[0u32];
+            if !re_inst_push(&insts, &inst_len, RE_OP_ANY, 0u32, 0u32) {
+                return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
+            }
+            i = i + 1u32;
+        } else if ch == u8_from_u32_trunc('^') {
+            if !re_inst_push(&insts, &inst_len, RE_OP_BOL, 0u32, 0u32) {
+                return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
+            }
+            atom_start = RE_NO_ATOM;
+            i = i + 1u32;
+        } else if ch == u8_from_u32_trunc('$') {
+            if !re_inst_push(&insts, &inst_len, RE_OP_EOL, 0u32, 0u32) {
+                return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
+            }
+            atom_start = RE_NO_ATOM;
+            i = i + 1u32;
+        } else if ch == u8_from_u32_trunc('[') {
+            let cid = classes.length >> 3u32;
+            match re_parse_class(pattern, i + 1u32, &classes) {
+                Err(e) => return Result::Err(e)
+                Ok(next_i) => {
+                    atom_start = inst_len[0u32];
+                    if !re_inst_push(&insts, &inst_len, RE_OP_CLASS, cid, 0u32) {
+                        return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
+                    }
+                    i = next_i;
+                }
+            }
+        } else if ch == u8_from_u32_trunc('\\') {
+            if i + 1u32 >= pat_len {
+                return Result::Err(re_err(REGEX_ERR_SYNTAX, i));
+            }
+            let esc_b = pattern[i + 1u32];
+            atom_start = inst_len[0u32];
+            if esc_b == u8_from_u32_trunc('d') {
+                if !re_inst_push(&insts, &inst_len, RE_OP_DIGIT, 0u32, 0u32) { return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i)); }
+            } else if esc_b == u8_from_u32_trunc('D') {
+                if !re_inst_push(&insts, &inst_len, RE_OP_NDIGIT, 0u32, 0u32) { return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i)); }
+            } else if esc_b == u8_from_u32_trunc('w') {
+                if !re_inst_push(&insts, &inst_len, RE_OP_WORD, 0u32, 0u32) { return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i)); }
+            } else if esc_b == u8_from_u32_trunc('W') {
+                if !re_inst_push(&insts, &inst_len, RE_OP_NWORD, 0u32, 0u32) { return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i)); }
+            } else if esc_b == u8_from_u32_trunc('s') {
+                if !re_inst_push(&insts, &inst_len, RE_OP_SPACE, 0u32, 0u32) { return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i)); }
+            } else if esc_b == u8_from_u32_trunc('S') {
+                if !re_inst_push(&insts, &inst_len, RE_OP_NSPACE, 0u32, 0u32) { return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i)); }
+            } else {
+                let lit = re_decode_char_escape(esc_b);
+                if lit == 0xffffffffu32 {
+                    return Result::Err(re_err(REGEX_ERR_SYNTAX, i));
+                }
+                if !re_inst_push(&insts, &inst_len, RE_OP_CHAR, lit, 0u32) {
+                    return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
+                }
+            }
+            i = i + 2u32;
+        } else {
+            atom_start = inst_len[0u32];
+            if !re_inst_push(&insts, &inst_len, RE_OP_CHAR, u32_from_u8(ch), 0u32) {
+                return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
+            }
+            i = i + 1u32;
+        }
+    }
+
+    if grp_depth[0u32] != 1u32 {
+        return Result::Err(re_err(REGEX_ERR_UNBALANCED_PAREN, pat_len));
+    }
+    let final_pc = inst_len[0u32];
+    while jmp_len[0u32] > 0u32 {
+        let jpc = re_pop_u32_stack(&jmp_stack, &jmp_len);
+        re_set_inst(&insts, jpc, RE_OP_JMP, final_pc, 0u32);
+    }
+    if !re_inst_push(&insts, &inst_len, RE_OP_MATCH, 0u32, 0u32) {
+        return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, pat_len));
+    }
+
+    let n_insts = inst_len[0u32];
+    let n_classes = classes.length >> 3u32;
+    let total_words = RE_HEADER_WORDS + (n_insts << 1u32) + classes.length;
+    while prog.length < total_words {
+        prog.push(0u32);
+    }
+    prog[0u32] = RE_MAGIC;
+    prog[1u32] = n_insts;
+    prog[2u32] = n_classes;
+    prog[3u32] = 0u32;
+    var w = 0u32;
+    let inst_words = n_insts << 1u32;
+    while w < inst_words {
+        prog[RE_HEADER_WORDS + w] = insts[w];
+        w = w + 1u32;
+    }
+    let class_base = RE_HEADER_WORDS + inst_words;
+    var cw = 0u32;
+    while cw < classes.length {
+        prog[class_base + cw] = classes[cw];
+        cw = cw + 1u32;
+    }
+    Result::Ok(n_insts)
+}
+
+pub fn regex_compile(pattern: String, prog: &Array<U32>) -> Result<U32, RegexError> {
+    if pattern == null {
+        return Result::Err(re_err(REGEX_ERR_SYNTAX, 0u32));
+    }
+    let buf: Array<U8> = [];
+    let _ = bytes_append_string(&buf, pattern);
+    regex_compile_bytes(&buf, prog)
+}
+
+// ============================================================================
+// Thompson NFA / PikeVM execution (O(N * M) worst-case, zero recursion)
+// ============================================================================
+
+local fn re_prog_valid(prog: &Array<U32>) -> Bool {
+    if prog.length < RE_HEADER_WORDS { return false; }
+    if prog[0u32] != RE_MAGIC { return false; }
+    let n_insts = prog[1u32];
+    let n_classes = prog[2u32];
+    let start_pc = prog[3u32];
+    if n_insts == 0u32 || n_insts > RE_MAX_INSTS { return false; }
+    if n_classes > RE_MAX_CLASSES { return false; }
+    if start_pc >= n_insts { return false; }
+    let needed = RE_HEADER_WORDS + (n_insts << 1u32) + (n_classes << 3u32);
+    prog.length >= needed
+}
+
+local fn re_byte_matches_inst(prog: &Array<U32>, pc: U32, ch: U8) -> Bool {
+    let w0 = prog[RE_HEADER_WORDS + (pc << 1u32)];
+    let op = re_inst_op(w0);
+    if op == RE_OP_CHAR {
+        return u32_from_u8(ch) == re_inst_arg1(w0);
+    }
+    if op == RE_OP_ANY {
+        return ch != u8_from_u32_trunc('\n');
+    }
+    if op == RE_OP_CLASS {
+        let cid = re_inst_arg1(w0);
+        let n_insts = prog[1u32];
+        let n_classes = prog[2u32];
+        if cid >= n_classes { return false; }
+        let base = RE_HEADER_WORDS + (n_insts << 1u32) + (cid << 3u32);
+        let b = u32_from_u8(ch);
+        let word = prog[base + (b >> 5u32)];
+        return ((word >> (b & 31u32)) & 1u32) != 0u32;
+    }
+    if op == RE_OP_DIGIT { return ascii_is_digit(ch); }
+    if op == RE_OP_NDIGIT { return !ascii_is_digit(ch); }
+    if op == RE_OP_WORD { return re_is_word_byte(ch); }
+    if op == RE_OP_NWORD { return !re_is_word_byte(ch); }
+    if op == RE_OP_SPACE { return ascii_is_space(ch); }
+    if op == RE_OP_NSPACE { return !ascii_is_space(ch); }
+    false
+}
+
+// Iterative epsilon-closure adding (pc, start_pos) into (list_pc, list_start, list_len).
+// Packs meta = [pos, text_len, gen, start_pos] to stay within 6 parameters.
+local fn re_add_thread(
+    prog: &Array<U32>,
+    pc: U32,
+    meta: &Array<U32>,
+    visited: &Array<U32>,
+    list_pc: &Array<U32>,
+    list_state: &Array<U32>
+) -> Unit {
+    // list_state layout:
+    //   list_state[0] = list_len
+    //   list_state[1..] -> start_pos parallel to list_pc? Even simpler:
+    //   encode in list_pc: list_pc stores interleaved [pc, start_pos] pairs!
+    //   And list_state is the scratch epsilon stack with list_state[0] = list_len?
+    //   No, keep eps stack separate as a local Array<U32> (tiny, reused or short-lived)!
+    let n_insts = prog[1u32];
+    let pos = meta[0u32];
+    let text_len = meta[1u32];
+    let gen = meta[2u32];
+    let start_pos = meta[3u32];
+
+    // list_state[0] = current logical length of list_pc (in pairs)
+    // list_state[1] = current logical length of eps stack (stored starting at list_state[2..])
+    var eps_len = 0u32;
+    if pc < n_insts {
+        if 2u32 < list_state.length {
+            list_state[2u32] = pc;
+        } else {
+            list_state.push(pc);
+        }
+        eps_len = 1u32;
+    }
+    while eps_len > 0u32 {
+        eps_len = eps_len - 1u32;
+        let p = list_state[2u32 + eps_len];
+        if p >= n_insts || visited[p] == gen { continue; }
+        visited[p] = gen;
+        let idx = RE_HEADER_WORDS + (p << 1u32);
+        let w0 = prog[idx];
+        let op = re_inst_op(w0);
+        if op == RE_OP_JMP {
+            let t = re_inst_arg1(w0);
+            if t < n_insts && visited[t] != gen {
+                if 2u32 + eps_len < list_state.length {
+                    list_state[2u32 + eps_len] = t;
+                } else {
+                    list_state.push(t);
+                }
+                eps_len = eps_len + 1u32;
+            }
+        } else if op == RE_OP_SPLIT {
+            let t1 = re_inst_arg1(w0);
+            let t2 = prog[idx + 1u32];
+            // Push t2 first, then t1 so LIFO explores t1 (higher priority) first.
+            if t2 < n_insts && visited[t2] != gen {
+                if 2u32 + eps_len < list_state.length {
+                    list_state[2u32 + eps_len] = t2;
+                } else {
+                    list_state.push(t2);
+                }
+                eps_len = eps_len + 1u32;
+            }
+            if t1 < n_insts && visited[t1] != gen {
+                if 2u32 + eps_len < list_state.length {
+                    list_state[2u32 + eps_len] = t1;
+                } else {
+                    list_state.push(t1);
+                }
+                eps_len = eps_len + 1u32;
+            }
+        } else if op == RE_OP_BOL {
+            if pos == 0u32 && p + 1u32 < n_insts && visited[p + 1u32] != gen {
+                if 2u32 + eps_len < list_state.length {
+                    list_state[2u32 + eps_len] = p + 1u32;
+                } else {
+                    list_state.push(p + 1u32);
+                }
+                eps_len = eps_len + 1u32;
+            }
+        } else if op == RE_OP_EOL {
+            if pos == text_len && p + 1u32 < n_insts && visited[p + 1u32] != gen {
+                if 2u32 + eps_len < list_state.length {
+                    list_state[2u32 + eps_len] = p + 1u32;
+                } else {
+                    list_state.push(p + 1u32);
+                }
+                eps_len = eps_len + 1u32;
+            }
+        } else {
+            // Consuming instruction or RE_OP_MATCH: append (p, start_pos) pair to list_pc
+            let cnt = list_state[0u32];
+            let slot = cnt << 1u32;
+            if slot + 1u32 < list_pc.length {
+                list_pc[slot] = p;
+                list_pc[slot + 1u32] = start_pos;
+            } else {
+                list_pc.push(p);
+                list_pc.push(start_pos);
+            }
+            list_state[0u32] = cnt + 1u32;
+        }
+    }
+}
+
+// Finds leftmost match in text[0..text_len) starting at or after `search_start`.
+local fn re_find_bounded(
+    prog: &Array<U32>,
+    text: &Array<U8>,
+    text_len: U32,
+    search_start: U32
+) -> Option<ByteSpan> {
+    if !re_prog_valid(prog) || search_start > text_len { return Option::None; }
+    let n_insts = prog[1u32];
+    let start_pc = prog[3u32];
+
+    let visited: Array<U32> = [];
+    var k = 0u32;
+    while k < n_insts {
+        visited.push(0u32);
+        k = k + 1u32;
+    }
+
+    // Active thread lists store interleaved [pc, start_pos] pairs.
+    let clist: Array<U32> = [];
+    let nlist: Array<U32> = [];
+    // cstate[0] = clist pair count; nstate[0] = nlist pair count; [2..] = eps scratch stack
+    let cstate: Array<U32> = [0u32, 0u32];
+    let nstate: Array<U32> = [0u32, 0u32];
+    let meta: Array<U32> = [search_start, text_len, 1u32, search_start];
+
+    var clist_gen = 1u32;
+    var nlist_gen = 2u32;
+    re_add_thread(prog, start_pc, &meta, &visited, &clist, &cstate);
+
+    var found = false;
+    var best_start = 0u32;
+    var best_end = 0u32;
+    var i = search_start;
+
+    while i <= text_len {
+        if i > search_start && !found {
+            meta[0u32] = i;
+            meta[2u32] = clist_gen;
+            meta[3u32] = i;
+            re_add_thread(prog, start_pc, &meta, &visited, &clist, &cstate);
+        }
+
+        let clen = cstate[0u32];
+        nstate[0u32] = 0u32;
+        if i < text_len {
+            let ch = text[i];
+            if nlist_gen == 0xffffffffu32 {
+                var z = 0u32;
+                while z < n_insts {
+                    visited[z] = 0u32;
+                    z = z + 1u32;
+                }
+                nlist_gen = 1u32;
+            }
+            meta[0u32] = i + 1u32;
+            meta[2u32] = nlist_gen;
+            var t = 0u32;
+            while t < clen {
+                let p = clist[t << 1u32];
+                let st = clist[(t << 1u32) + 1u32];
+                let op = re_inst_op(prog[RE_HEADER_WORDS + (p << 1u32)]);
+                if op == RE_OP_MATCH {
+                    found = true;
+                    best_start = st;
+                    best_end = i;
+                    break;
+                }
+                if re_byte_matches_inst(prog, p, ch) {
+                    meta[3u32] = st;
+                    re_add_thread(prog, p + 1u32, &meta, &visited, &nlist, &nstate);
+                }
+                t = t + 1u32;
+            }
+        } else {
+            var t = 0u32;
+            while t < clen {
+                let p = clist[t << 1u32];
+                let st = clist[(t << 1u32) + 1u32];
+                let op = re_inst_op(prog[RE_HEADER_WORDS + (p << 1u32)]);
+                if op == RE_OP_MATCH {
+                    found = true;
+                    best_start = st;
+                    best_end = i;
+                    break;
+                }
+                t = t + 1u32;
+            }
+            break;
+        }
+
+        let nlen = nstate[0u32];
+        if found && nlen == 0u32 { break; }
+
+        // Copy nlist -> clist
+        let nwords = nlen << 1u32;
+        while clist.length < nwords {
+            clist.push(0u32);
+        }
+        var c = 0u32;
+        while c < nwords {
+            clist[c] = nlist[c];
+            c = c + 1u32;
+        }
+        cstate[0u32] = nlen;
+        clist_gen = nlist_gen;
+        nlist_gen = nlist_gen + 1u32;
+        i = i + 1u32;
+    }
+
+    if found {
+        Option::Some(ByteSpan::new(best_start, best_end))
+    } else {
+        Option::None
+    }
+}
+
+pub fn regex_is_match(prog: &Array<U32>, text: &Array<U8>) -> Bool {
+    re_find_bounded(prog, text, text.length, 0u32) is Some(_)
+}
+
+pub fn regex_is_match_str(prog: &Array<U32>, text: String) -> Bool {
+    if text == null { return false; }
+    let buf: Array<U8> = [];
+    let _ = bytes_append_string(&buf, text);
+    regex_is_match(prog, &buf)
+}
+
+pub fn regex_find(prog: &Array<U32>, text: &Array<U8>, start: U32) -> Option<ByteSpan> {
+    re_find_bounded(prog, text, text.length, start)
+}
+
+// Appends all non-overlapping leftmost match ByteSpans (packed as U64) to `out_spans`.
+// Returns the number of matches appended.
+pub fn regex_find_all(prog: &Array<U32>, text: &Array<U8>, out_spans: &Array<U64>) -> U32 {
+    if !re_prog_valid(prog) { return 0u32; }
+    let text_len = text.length;
+    var cursor = 0u32;
+    var count = 0u32;
+    while cursor <= text_len {
+        match re_find_bounded(prog, text, text_len, cursor) {
+            None => { break; }
+            Some(span) => {
+                out_spans.push(span.raw());
+                count = count + 1u32;
+                let s = span.start();
+                let e = span.end();
+                if e > s {
+                    cursor = e;
+                } else {
+                    if e >= text_len { break; }
+                    cursor = e + 1u32;
+                }
+            }
+        }
+    }
+    count
+}
+
+// Replaces all non-overlapping matches in `text` with `repl`, appending to `out`.
+// Returns the new length of `out`.
+pub fn regex_replace_all(prog: &Array<U32>, text: &Array<U8>, repl: String, out: &Array<U8>) -> U32 {
+    let text_len = text.length;
+    if !re_prog_valid(prog) {
+        return bytes_slice_append(out, text, 0u32, text_len);
+    }
+    var cursor = 0u32;
+    while cursor <= text_len {
+        match re_find_bounded(prog, text, text_len, cursor) {
+            None => {
+                let _ = bytes_slice_append(out, text, cursor, text_len);
+                break;
+            }
+            Some(span) => {
+                let s = span.start();
+                let e = span.end();
+                let _ = bytes_slice_append(out, text, cursor, s);
+                if repl != null && repl.len > 0u32 {
+                    let _ = bytes_append_string(out, repl);
+                }
+                if e > s {
+                    cursor = e;
+                } else {
+                    if e >= text_len {
+                        cursor = text_len;
+                        break;
+                    }
+                    out.push(text[e]);
+                    cursor = e + 1u32;
+                }
+            }
+        }
+    }
+    out.length
+}
+
+// ============================================================================
+// Type-namespaced Regex static wrappers
+// ============================================================================
+
+pub fn Regex::compile(pattern: String, prog: &Array<U32>) -> Result<U32, RegexError> {
+    regex_compile(pattern, prog)
+}
+
+pub fn Regex::compile_bytes(pattern: &Array<U8>, prog: &Array<U32>) -> Result<U32, RegexError> {
+    regex_compile_bytes(pattern, prog)
+}
+
+pub fn Regex::is_match(prog: &Array<U32>, text: &Array<U8>) -> Bool {
+    regex_is_match(prog, text)
+}
+
+pub fn Regex::is_match_str(prog: &Array<U32>, text: String) -> Bool {
+    regex_is_match_str(prog, text)
+}
+
+pub fn Regex::find(prog: &Array<U32>, text: &Array<U8>, start: U32) -> Option<ByteSpan> {
+    regex_find(prog, text, start)
+}
+
+pub fn Regex::find_all(prog: &Array<U32>, text: &Array<U8>, out_spans: &Array<U64>) -> U32 {
+    regex_find_all(prog, text, out_spans)
+}
+
+pub fn Regex::replace_all(prog: &Array<U32>, text: &Array<U8>, repl: String, out: &Array<U8>) -> U32 {
+    regex_replace_all(prog, text, repl, out)
+}

@@ -1,0 +1,480 @@
+// Byte-level Levenshtein edit distance and Myers O((N+M)D) line diff with
+// unified diff formatting.
+// Requires stdlib/bytes.dew (for ByteSpan and slice helpers).
+
+pub const DIFF_EQUAL: U32 = 0u32
+pub const DIFF_DELETE: U32 = 1u32
+pub const DIFF_INSERT: U32 = 2u32
+
+local const DIFF_MAX_MYERS_D: U32 = 1024u32
+local const DIFF_IDX_MASK: U32 = 0x7fffffffu32
+local const DIFF_IDX_MASK64: U64 = 0x7fffffffu64
+
+// Zero-overhead thin newtype packing (kind: 2 bits, a_line: 31 bits, b_line: 31 bits).
+pub enum DiffOp {
+    DiffOp(U64)
+}
+
+pub fn DiffOp::new(kind: U32, a_line: U32, b_line: U32) -> DiffOp {
+    let k = u64_from_u32(kind & 3u32) << 62u64;
+    let b = (u64_from_u32(b_line) & DIFF_IDX_MASK64) << 31u64;
+    let a = u64_from_u32(a_line) & DIFF_IDX_MASK64;
+    DiffOp::DiffOp(k | b | a)
+}
+
+pub fn DiffOp::from_raw(raw: U64) -> DiffOp { DiffOp::DiffOp(raw) }
+pub fn DiffOp::raw(op: DiffOp) -> U64 { match op { DiffOp(v) => v } }
+pub fn DiffOp::kind(op: DiffOp) -> U32 { u32_low(op.raw() >> 62u64) }
+pub fn DiffOp::a_line(op: DiffOp) -> U32 { u32_low(op.raw()) & DIFF_IDX_MASK }
+pub fn DiffOp::b_line(op: DiffOp) -> U32 { u32_low((op.raw() >> 31u64) & DIFF_IDX_MASK64) }
+pub fn DiffOp::is_equal(op: DiffOp) -> Bool { op.kind() == DIFF_EQUAL }
+pub fn DiffOp::is_delete(op: DiffOp) -> Bool { op.kind() == DIFF_DELETE }
+pub fn DiffOp::is_insert(op: DiffOp) -> Bool { op.kind() == DIFF_INSERT }
+
+// ============================================================================
+// Levenshtein edit distance — two-row O(min(N, M)) space
+// ============================================================================
+
+local fn diff_lev_impl(
+    long_b: &Array<U8>,
+    long_off: U32,
+    long_len: U32,
+    short_b: &Array<U8>,
+    short_off: U32,
+    short_len: U32
+) -> U32 {
+    if short_len == 0u32 { return long_len; }
+    if long_len == 0u32 { return short_len; }
+    let prev: Array<U32> = [];
+    let curr: Array<U32> = [];
+    var j = 0u32;
+    while j <= short_len {
+        prev.push(j);
+        curr.push(0u32);
+        j = j + 1u32;
+    }
+    var i = 0u32;
+    while i < long_len {
+        let ca = long_b[long_off + i];
+        curr[0u32] = i + 1u32;
+        var k = 0u32;
+        while k < short_len {
+            let cost = if ca == short_b[short_off + k] { 0u32 } else { 1u32 };
+            let del_c = prev[k + 1u32] + 1u32;
+            let ins_c = curr[k] + 1u32;
+            let sub_c = prev[k] + cost;
+            var best = if del_c < ins_c { del_c } else { ins_c };
+            if sub_c < best { best = sub_c; }
+            curr[k + 1u32] = best;
+            k = k + 1u32;
+        }
+        var c = 0u32;
+        while c <= short_len {
+            prev[c] = curr[c];
+            c = c + 1u32;
+        }
+        i = i + 1u32;
+    }
+    prev[short_len]
+}
+
+// Computes the byte-level Levenshtein edit distance between `a` and `b` in O(min(N, M)) space.
+pub fn diff_levenshtein(a: &Array<U8>, b: &Array<U8>) -> U32 {
+    var a_len = a.length;
+    var b_len = b.length;
+    // Strip common prefix
+    var pre = 0u32;
+    while pre < a_len && pre < b_len && a[pre] == b[pre] {
+        pre = pre + 1u32;
+    }
+    a_len = a_len - pre;
+    b_len = b_len - pre;
+    // Strip common suffix
+    while a_len > 0u32 && b_len > 0u32 && a[pre + a_len - 1u32] == b[pre + b_len - 1u32] {
+        a_len = a_len - 1u32;
+        b_len = b_len - 1u32;
+    }
+    if a_len >= b_len {
+        diff_lev_impl(a, pre, a_len, b, pre, b_len)
+    } else {
+        diff_lev_impl(b, pre, b_len, a, pre, a_len)
+    }
+}
+
+pub fn diff_levenshtein_str(a: String, b: String) -> U32 {
+    let ba: Array<U8> = [];
+    let bb: Array<U8> = [];
+    if a != null { let _ = bytes_append_string(&ba, a); }
+    if b != null { let _ = bytes_append_string(&bb, b); }
+    diff_levenshtein(&ba, &bb)
+}
+
+// ============================================================================
+// Myers O((N+M)D) line diff + unified diff formatter
+// ============================================================================
+
+local fn diff_hash_slice(buf: &Array<U8>, start: U32, end: U32) -> U64 {
+    var h = 14695981039346656037u64;
+    var i = start;
+    while i < end {
+        h = (h ^ u64_from_u32(u32_from_u8(buf[i]))) * 1099511628211u64;
+        i = i + 1u32;
+    }
+    h
+}
+
+// Splits `buf` into line spans [start, end) (excluding '\n') and FNV-1a hashes.
+local fn diff_split_lines(buf: &Array<U8>, spans: &Array<U64>, hashes: &Array<U64>) -> U32 {
+    let n = buf.length;
+    var pos = 0u32;
+    while pos < n {
+        let start = pos;
+        while pos < n && buf[pos] != u8_from_u32_trunc('\n') {
+            pos = pos + 1u32;
+        }
+        let end = pos;
+        spans.push(ByteSpan::new(start, end).raw());
+        hashes.push(diff_hash_slice(buf, start, end));
+        if pos < n {
+            pos = pos + 1u32;
+        }
+    }
+    spans.length
+}
+
+local fn diff_lines_eq(
+    a: &Array<U8>,
+    b: &Array<U8>,
+    a_span_raw: U64,
+    b_span_raw: U64,
+    ha: U64,
+    hb: U64
+) -> Bool {
+    if ha != hb { return false; }
+    let as_ = u32_low(a_span_raw);
+    let ae = u32_high(a_span_raw);
+    let bs = u32_low(b_span_raw);
+    let be = u32_high(b_span_raw);
+    bytes_slice_eq(a, as_, ae, b, bs, be)
+}
+
+local fn diff_push_u32_dec(out: &Array<U8>, val: U32) -> Unit {
+    if val == 0u32 {
+        out.push(u8_from_u32_trunc('0'));
+        return;
+    }
+    let rev: Array<U8> = [];
+    var n = val;
+    while n > 0u32 {
+        rev.push(u8_from_u32_trunc(48u32 + (n % 10u32)));
+        n = n / 10u32;
+    }
+    var i = rev.length;
+    while i > 0u32 {
+        i = i - 1u32;
+        out.push(rev[i]);
+    }
+}
+
+// Computes line-level edit operations transforming `a` into `b` using Myers O((N+M)D)
+// shortest edit script (with bounded trace fallback for very large edit distances).
+// Appends packed DiffOp U64 values to `ops_out` and returns the number of ops appended.
+pub fn diff_lines(a: &Array<U8>, b: &Array<U8>, ops_out: &Array<U64>) -> U32 {
+    let a_spans: Array<U64> = [];
+    let a_hashes: Array<U64> = [];
+    let b_spans: Array<U64> = [];
+    let b_hashes: Array<U64> = [];
+    let a_total = diff_split_lines(a, &a_spans, &a_hashes);
+    let b_total = diff_split_lines(b, &b_spans, &b_hashes);
+    let init_ops = ops_out.length;
+
+    // Trim common prefix lines
+    var pre = 0u32;
+    while pre < a_total && pre < b_total && diff_lines_eq(a, b, a_spans[pre], b_spans[pre], a_hashes[pre], b_hashes[pre]) {
+        ops_out.push(DiffOp::new(DIFF_EQUAL, pre, pre).raw());
+        pre = pre + 1u32;
+    }
+
+    // Trim common suffix lines
+    var suf = 0u32;
+    let max_suf_a = a_total - pre;
+    let max_suf_b = b_total - pre;
+    while suf < max_suf_a && suf < max_suf_b {
+        let ai = a_total - 1u32 - suf;
+        let bi = b_total - 1u32 - suf;
+        if !diff_lines_eq(a, b, a_spans[ai], b_spans[bi], a_hashes[ai], b_hashes[bi]) { break; }
+        suf = suf + 1u32;
+    }
+
+    let n = a_total - pre - suf;
+    let m = b_total - pre - suf;
+
+    if n == 0u32 && m == 0u32 {
+        // Nothing in middle
+    } else if n == 0u32 {
+        var j = 0u32;
+        while j < m {
+            ops_out.push(DiffOp::new(DIFF_INSERT, pre, pre + j).raw());
+            j = j + 1u32;
+        }
+    } else if m == 0u32 {
+        var i = 0u32;
+        while i < n {
+            ops_out.push(DiffOp::new(DIFF_DELETE, pre + i, pre).raw());
+            i = i + 1u32;
+        }
+    } else {
+        let limit_d = if n >= DIFF_MAX_MYERS_D || m >= DIFF_MAX_MYERS_D || n + m >= DIFF_MAX_MYERS_D {
+            DIFF_MAX_MYERS_D
+        } else {
+            n + m
+        };
+        // Flat triangular trace: step d stores 2*d + 1 entries starting at index d*d.
+        let trace: Array<U32> = [];
+
+        // d = 0 diagonal snake
+        var x0 = 0u32;
+        var y0 = 0u32;
+        while x0 < n && y0 < m && diff_lines_eq(a, b, a_spans[pre + x0], b_spans[pre + y0], a_hashes[pre + x0], b_hashes[pre + y0]) {
+            x0 = x0 + 1u32;
+            y0 = y0 + 1u32;
+        }
+        trace.push(x0);
+
+        var d_found = 0xffffffffu32;
+        if x0 >= n && y0 >= m {
+            d_found = 0u32;
+        } else {
+            var d = 1u32;
+            while d <= limit_d {
+                let prev_base = (d - 1u32) * (d - 1u32);
+                let cur_base = d * d;
+                let row_len = (d << 1u32) + 1u32;
+                var z = 0u32;
+                while z < row_len {
+                    trace.push(0u32);
+                    z = z + 1u32;
+                }
+                var k_idx = 0u32;
+                while k_idx <= (d << 1u32) {
+                    var x = 0u32;
+                    if k_idx == 0u32 || (k_idx < (d << 1u32) && trace[prev_base + k_idx - 2u32] < trace[prev_base + k_idx]) {
+                        // Down move (INSERT) from k + 1
+                        x = trace[prev_base + k_idx];
+                    } else {
+                        // Right move (DELETE) from k - 1
+                        x = trace[prev_base + k_idx - 2u32] + 1u32;
+                    }
+                    var y = x + d - k_idx;
+                    while x < n && y < m && diff_lines_eq(a, b, a_spans[pre + x], b_spans[pre + y], a_hashes[pre + x], b_hashes[pre + y]) {
+                        x = x + 1u32;
+                        y = y + 1u32;
+                    }
+                    trace[cur_base + k_idx] = x;
+                    if x >= n && y >= m {
+                        d_found = d;
+                        break;
+                    }
+                    k_idx = k_idx + 2u32;
+                }
+                if d_found != 0xffffffffu32 { break; }
+                d = d + 1u32;
+            }
+        }
+
+        if d_found == 0xffffffffu32 {
+            // Bounded fallback when edit distance exceeds DIFF_MAX_MYERS_D
+            var i = 0u32;
+            while i < n {
+                ops_out.push(DiffOp::new(DIFF_DELETE, pre + i, pre).raw());
+                i = i + 1u32;
+            }
+            var j = 0u32;
+            while j < m {
+                ops_out.push(DiffOp::new(DIFF_INSERT, pre + n, pre + j).raw());
+                j = j + 1u32;
+            }
+        } else {
+            // Backtrack from (n, m) down to (0, 0)
+            let rev_ops: Array<U64> = [];
+            var bx = n;
+            var by = m;
+            var bd = d_found;
+            while bd > 0u32 {
+                let prev_base = (bd - 1u32) * (bd - 1u32);
+                let k_idx = bx + bd - by;
+                if k_idx == 0u32 || (k_idx < (bd << 1u32) && trace[prev_base + k_idx - 2u32] < trace[prev_base + k_idx]) {
+                    let prev_x = trace[prev_base + k_idx];
+                    let prev_y = prev_x + (bd - 1u32) - k_idx;
+                    while bx > prev_x && by > prev_y + 1u32 {
+                        bx = bx - 1u32;
+                        by = by - 1u32;
+                        rev_ops.push(DiffOp::new(DIFF_EQUAL, pre + bx, pre + by).raw());
+                    }
+                    by = by - 1u32;
+                    rev_ops.push(DiffOp::new(DIFF_INSERT, pre + bx, pre + by).raw());
+                } else {
+                    let prev_x = trace[prev_base + k_idx - 2u32];
+                    let prev_y = prev_x + bd + 1u32 - k_idx;
+                    while bx > prev_x + 1u32 && by > prev_y {
+                        bx = bx - 1u32;
+                        by = by - 1u32;
+                        rev_ops.push(DiffOp::new(DIFF_EQUAL, pre + bx, pre + by).raw());
+                    }
+                    bx = bx - 1u32;
+                    rev_ops.push(DiffOp::new(DIFF_DELETE, pre + bx, pre + by).raw());
+                }
+                bd = bd - 1u32;
+            }
+            while bx > 0u32 && by > 0u32 {
+                bx = bx - 1u32;
+                by = by - 1u32;
+                rev_ops.push(DiffOp::new(DIFF_EQUAL, pre + bx, pre + by).raw());
+            }
+            var r = rev_ops.length;
+            while r > 0u32 {
+                r = r - 1u32;
+                ops_out.push(rev_ops[r]);
+            }
+        }
+    }
+
+    // Emit common suffix lines
+    var s = 0u32;
+    while s < suf {
+        let ai = a_total - suf + s;
+        let bi = b_total - suf + s;
+        ops_out.push(DiffOp::new(DIFF_EQUAL, ai, bi).raw());
+        s = s + 1u32;
+    }
+
+    ops_out.length - init_ops
+}
+
+// Formats line diff operations in unified diff format (3 lines of context per hunk).
+// Emits nothing when there are no deletions or insertions. Returns the new length of `out`.
+pub fn diff_format_unified(
+    a: &Array<U8>,
+    b: &Array<U8>,
+    ops: &Array<U64>,
+    out: &Array<U8>
+) -> U32 {
+    let a_spans: Array<U64> = [];
+    let a_hashes: Array<U64> = [];
+    let b_spans: Array<U64> = [];
+    let b_hashes: Array<U64> = [];
+    let _ = diff_split_lines(a, &a_spans, &a_hashes);
+    let _ = diff_split_lines(b, &b_spans, &b_hashes);
+
+    let ctx = 3u32;
+    let total = ops.length;
+    var i = 0u32;
+    while i < total {
+        // Advance to next non-equal op
+        while i < total && DiffOp::from_raw(ops[i]).is_equal() {
+            i = i + 1u32;
+        }
+        if i >= total { break; }
+
+        let hunk_start = if i > ctx { i - ctx } else { 0u32 };
+        var last_change = i;
+        var scan = i + 1u32;
+        while scan < total {
+            if !DiffOp::from_raw(ops[scan]).is_equal() {
+                last_change = scan;
+            } else if scan > last_change + (ctx << 1u32) {
+                break;
+            }
+            scan = scan + 1u32;
+        }
+        let hunk_end = if last_change + 1u32 + ctx < total { last_change + 1u32 + ctx } else { total };
+
+        // Compute 1-based hunk header coordinates
+        var a_count = 0u32;
+        var b_count = 0u32;
+        var a_first = 0u32;
+        var b_first = 0u32;
+        var have_a = false;
+        var have_b = false;
+        var k = hunk_start;
+        while k < hunk_end {
+            let op = DiffOp::from_raw(ops[k]);
+            let kind = op.kind();
+            if kind == DIFF_EQUAL {
+                if !have_a { a_first = op.a_line(); have_a = true; }
+                if !have_b { b_first = op.b_line(); have_b = true; }
+                a_count = a_count + 1u32;
+                b_count = b_count + 1u32;
+            } else if kind == DIFF_DELETE {
+                if !have_a { a_first = op.a_line(); have_a = true; }
+                if !have_b { b_first = op.b_line(); have_b = true; }
+                a_count = a_count + 1u32;
+            } else {
+                if !have_a { a_first = op.a_line(); have_a = true; }
+                if !have_b { b_first = op.b_line(); have_b = true; }
+                b_count = b_count + 1u32;
+            }
+            k = k + 1u32;
+        }
+
+        let a_hdr_start = if a_count == 0u32 { a_first } else { a_first + 1u32 };
+        let b_hdr_start = if b_count == 0u32 { b_first } else { b_first + 1u32 };
+
+        let _ = bytes_append_string(out, "@@ -");
+        diff_push_u32_dec(out, a_hdr_start);
+        out.push(u8_from_u32_trunc(','));
+        diff_push_u32_dec(out, a_count);
+        let _ = bytes_append_string(out, " +");
+        diff_push_u32_dec(out, b_hdr_start);
+        out.push(u8_from_u32_trunc(','));
+        diff_push_u32_dec(out, b_count);
+        let _ = bytes_append_string(out, " @@\n");
+
+        var m = hunk_start;
+        while m < hunk_end {
+            let op = DiffOp::from_raw(ops[m]);
+            let kind = op.kind();
+            if kind == DIFF_EQUAL {
+                let idx = op.a_line();
+                out.push(u8_from_u32_trunc(' '));
+                if idx < a_spans.length {
+                    let sp = ByteSpan::from_raw(a_spans[idx]);
+                    let _ = bytes_slice_append(out, a, sp.start(), sp.end());
+                }
+                out.push(u8_from_u32_trunc('\n'));
+            } else if kind == DIFF_DELETE {
+                let idx = op.a_line();
+                out.push(u8_from_u32_trunc('-'));
+                if idx < a_spans.length {
+                    let sp = ByteSpan::from_raw(a_spans[idx]);
+                    let _ = bytes_slice_append(out, a, sp.start(), sp.end());
+                }
+                out.push(u8_from_u32_trunc('\n'));
+            } else {
+                let idx = op.b_line();
+                out.push(u8_from_u32_trunc('+'));
+                if idx < b_spans.length {
+                    let sp = ByteSpan::from_raw(b_spans[idx]);
+                    let _ = bytes_slice_append(out, b, sp.start(), sp.end());
+                }
+                out.push(u8_from_u32_trunc('\n'));
+            }
+            m = m + 1u32;
+        }
+        i = hunk_end;
+    }
+    out.length
+}
+
+// ============================================================================
+// Type-namespaced Diff static wrappers
+// ============================================================================
+
+pub struct Diff {}
+
+pub fn Diff::levenshtein(a: &Array<U8>, b: &Array<U8>) -> U32 { diff_levenshtein(a, b) }
+pub fn Diff::levenshtein_str(a: String, b: String) -> U32 { diff_levenshtein_str(a, b) }
+pub fn Diff::lines(a: &Array<U8>, b: &Array<U8>, ops_out: &Array<U64>) -> U32 { diff_lines(a, b, ops_out) }
+pub fn Diff::format_unified(a: &Array<U8>, b: &Array<U8>, ops: &Array<U64>, out: &Array<U8>) -> U32 {
+    diff_format_unified(a, b, ops, out)
+}

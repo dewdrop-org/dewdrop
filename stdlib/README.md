@@ -1,4 +1,4 @@
-# Dew standard library (58 modules)
+# Dew standard library (63 modules)
 
 The `dew` CLI (`dew build`, `dew run`, `dew check`, `dew test`, `dew bench`, `dew compile`, and `dew dump ir`) and the VS Code LSP **automatically resolve standard library modules and their transitive dependencies** based on the symbols your code uses—with zero language syntax changes:
 
@@ -21,10 +21,10 @@ Pass `--no-auto-stdlib` to opt out of symbol-based auto-resolution, or set `DEW_
 
 The machine-readable module and symbol table lives in `stdlib/manifest.json` (generated and checked with `python3 scripts/generate_stdlib_manifest.py --check` or `just check-stdlib-manifest`).
 
-Most stdlib modules (49 of 50 auto-resolved modules) also provide type-namespaced functions and methods (e.g. `Array::reverse`, `String::starts_with`, `Option::unwrap_or`, `F64::sqrt`, `F32::parse`, `Duration::from_secs`, `Instant::now`, `OpenFlags::write`, `ProcFlags::none`, `ByteSpan::new`, `Crc32::new`, `Fnv1a64::new`, `Adler32::new`, `SplitMix64::new`, `ParsedUrl::parse`, `Command::new`, `BinBuf::new`, `BinReader::new`, `PathBuf::new`, `LineScanner::new`, `CsvReader::default`, `CsvWriter::default`, `Utf8Iter::new`, `HeaderIter::new`, `JsonDoc::parse`, `Base64::encode`, `Hex::encode`, `Env::exe`, `Platform::os`, `Glob::matches`, `Uuid::parse`, `HashMap::new`, `Flags::new`, `YamlDoc::parse`, `TomlDoc::parse`) alongside the classic free-function APIs. Concrete `struct`/`enum`/`pub opaque` types support dot-call syntax (`file.read(...)`, `uuid.format(&out)`, `d.as_secs()`, `flags.create().truncate()`, `w.write_u32_le(...)`, `p.push("src")`) with automatic `T` ↔ `Ref<T>` value/ref aliasing, while transparent `type` aliases (`HashMap`, `Flags`, `Reader`, `SplitMix64`, `YamlDoc`, `TomlDoc`) require explicit `Type::method(...)` qualification. Auto-resolution in `dew` and the LSP triggers on qualified `Type::method` calls and stdlib-declared type names; bare dot-calls on prelude/built-in types (such as `xs.reverse()` or `opt.unwrap_or(...)`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
+Most stdlib modules (54 of 55 auto-resolved modules) also provide type-namespaced functions and methods (e.g. `Array::reverse`, `String::starts_with`, `Option::unwrap_or`, `F64::sqrt`, `F32::parse`, `Duration::from_secs`, `Instant::now`, `OpenFlags::write`, `ProcFlags::none`, `ByteSpan::new`, `Crc32::new`, `Fnv1a64::new`, `Adler32::new`, `SplitMix64::new`, `ParsedUrl::parse`, `Command::new`, `BinBuf::new`, `BinReader::new`, `PathBuf::new`, `LineScanner::new`, `CsvReader::default`, `CsvWriter::default`, `Utf8Iter::new`, `HeaderIter::new`, `JsonDoc::parse`, `Base64::encode`, `Hex::encode`, `Env::exe`, `Platform::os`, `Glob::matches`, `Uuid::parse`, `HashMap::new`, `Flags::new`, `YamlDoc::parse`, `TomlDoc::parse`, `Fmt::bytes`, `Logger::default`, `Regex::compile`, `Diff::lines`, `Stats::mean`) alongside the classic free-function APIs. Concrete `struct`/`enum`/`pub opaque` types support dot-call syntax (`file.read(...)`, `uuid.format(&out)`, `d.as_secs()`, `flags.create().truncate()`, `w.write_u32_le(...)`, `p.push("src")`, `logger.format_into(...)`, `op.is_insert()`) with automatic `T` ↔ `Ref<T>` value/ref aliasing, while transparent `type` aliases (`HashMap`, `Flags`, `Reader`, `SplitMix64`, `YamlDoc`, `TomlDoc`) require explicit `Type::method(...)` qualification. Auto-resolution in `dew` and the LSP triggers on qualified `Type::method` calls and stdlib-declared type names; bare dot-calls on prelude/built-in types (such as `xs.reverse()` or `opt.unwrap_or(...)`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
 
 **Nominal types vs. transparent handle aliases in `stdlib/`:**
-- **Nominal structs & thin single-value newtype enums** (`Duration`, `Instant`, `OpenFlags`, `ProcFlags`, `ByteSpan`, `Crc32`, `Fnv1a64`, `Adler32`, `BinBuf`, `BinReader`, `PathBuf`, `LineScanner`, `CsvReader`, `CsvWriter`, `Utf8Iter`, `HeaderIter`, `ParsedUrl`, `Command`, `JsonError`, `JsonDoc`, `JsonVal`, `Uuid`, `SemVer`, `DateTimeUtc`, `Range`, `Option`, `Result`, `Ordering`, `SlotKey`, `MiniBloom`, `PhysAddr`, `VirtAddr`, `PageAddr`, `FrameId`, `DmaAddr`, `UserPtr`, `MmioPtr`, `PerCpuPtr`, `Handle`, `Ptr<t>`, `MutPtr<t>`, `NonNull<t>`) are distinct compile-time types (thin newtypes have zero runtime overhead and zero copies) and support both `Type::method(...)` and `value.method(...)` dot-call syntax.
+- **Nominal structs & thin single-value newtype enums** (`Duration`, `Instant`, `OpenFlags`, `ProcFlags`, `ByteSpan`, `DiffOp`, `Crc32`, `Fnv1a64`, `Adler32`, `BinBuf`, `BinReader`, `PathBuf`, `LineScanner`, `CsvReader`, `CsvWriter`, `Utf8Iter`, `HeaderIter`, `ParsedUrl`, `Command`, `JsonError`, `JsonDoc`, `JsonVal`, `Logger`, `LogLevel`, `LogFormat`, `RegexError`, `Uuid`, `SemVer`, `DateTimeUtc`, `Range`, `Option`, `Result`, `Ordering`, `SlotKey`, `MiniBloom`, `PhysAddr`, `VirtAddr`, `PageAddr`, `FrameId`, `DmaAddr`, `UserPtr`, `MmioPtr`, `PerCpuPtr`, `Handle`, `Ptr<t>`, `MutPtr<t>`, `NonNull<t>`) are distinct compile-time types (thin newtypes have zero runtime overhead and zero copies) and support both `Type::method(...)` and `value.method(...)` dot-call syntax.
 - **Intentionally transparent `type` aliases** erase to their underlying type so callers retain direct operator or flat checked-array compatibility:
   - Integer lane aliases: `Swar32 = U32` and `Swar64 = U64` (`swar.dew`), kept transparent so bitwise/arithmetic operators work directly without unwrapping.
   - Backing-array collection/buffer/document handles: `HashMap`, `HashSet`, `StringMap`, `StringSet`, `Deque`, `BinaryHeap`, `MaxHeap`, `BitSet`, `BTreeMap`, `BTreeSet`, `BloomFilter`, `DisjointSet`, `FenwickTree`, `LruCache`, `SlotMap`, `Interner`, `ByteTrie`, `JsonState`, `Sha256State`, `SplitMix64`, `Reader`, `Writer` (`Array<U64>`), `ByteBuffer`, `StringBuilder`, `StringList`, `Flags` (`Array<U8>`), `YamlDoc`, `TomlDoc` (`Array<U32>`), and their `Ref<Array<...>>` view aliases (`Arena`, `BTree`, `Bits`, `Bloom`, `Dsu`, `Fenwick`, `Heap`, `Lru`, `Ring`, `SymbolTable`, `Table`, `Trie`).
@@ -102,6 +102,29 @@ Most stdlib modules (49 of 50 auto-resolved modules) also provide type-namespace
   array type currently supported by Dew's growable arrays (see also
   `fast_sort.dew` for linear-time radix/counting sorts, total-order float
   bit-array sorts, and native `fn_ptr` comparator sorts).
+- `fmt.dew` *(standalone)*: human-readable byte and duration formatting
+  (`Fmt::bytes`, `Fmt::duration`), comma-grouped `U64`/`I64` formatting
+  (`I64_MIN`-safe), zero-padded hex (`Fmt::hex_u64`), left/right padding,
+  and `{}` template substitution with `{{`/`}}` escapes.
+- `log.dew` *(requires `bytes.dew`, `env.dew`, `io.dew`, `time.dew`, `types.dew`)*:
+  zero-GC structured logger (`LogLevel`, `LogFormat::Text`/`JsonLines`,
+  `Logger::default`/`new`/`from_env`/`with_timestamps`/`enabled`/
+  `format_into`/`format_kv_into`/`emit`/`emit_kv`, plus `log_debug`/
+  `log_info`/`log_warn`/`log_error`) with full JSON string escaping.
+- `regex.dew` *(requires `bytes.dew`)*: linear-time Thompson NFA / PikeVM
+  regular expression engine (`Regex::compile*`, `Regex::is_match*`,
+  `Regex::find`, `Regex::find_all`, `Regex::replace_all`, `RegexError`) —
+  zero recursion, zero backtracking / ReDoS, bounded flat `Array<U32>`
+  bytecode supporting literals, `.`, `^`/`$`, escapes, character classes,
+  groups, alternation, greedy/lazy `*`/`+`/`?`, and bounded `{m,n}`.
+- `diff.dew` *(requires `bytes.dew`)*: two-row `O(min(N,M))`-space byte
+  Levenshtein distance (`Diff::levenshtein*`) and Myers `O((N+M)D)` line
+  diff (`Diff::lines`, thin newtype `DiffOp`, `Diff::format_unified`).
+- `stats.dew` *(requires `math.dew`, `fast_sort.dew`, `types.dew`, `io.dew`, `bytes.dew`)*:
+  descriptive statistics and non-mutating quantiles on native `Array<F64>`
+  (`Stats::sum`/`mean`/`min`/`max`/`variance`/`sample_variance`/`stddev`/
+  `median`/`percentile`/`iqr`/`mad`/`dot`/`covariance`/`correlation`) using
+  compensated summation and numerically stable one-pass Welford recurrences.
 
 Parsers return `Option<T>` and reject empty strings, signs without digits,
 non-decimal bytes, and overflow. Formatting, mutation, and append helpers return
