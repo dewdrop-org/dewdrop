@@ -700,6 +700,10 @@ check-local-visibility: dewlink
 check-profile-caps: dew dewlink
     {{ quote(PYTHON) }} scripts/check_profile_caps.py --compiler {{ quote(SELF_HOST_EXE) }}
 
+# Verify recursive function optimizations (TCO, shrink-wrapping, 1-level self-inlining, probe promotion).
+check-recursive-opts: dew dewlink
+    {{ quote(PYTHON) }} scripts/check_recursive_opts.py --compiler {{ quote(SELF_HOST_EXE) }}
+
 # Verify native memory primitives, layouts, atomics, kernel profile, and allocators.
 check-native-memory: self-host dewlink
     {{ quote(PYTHON) }} scripts/check_native_memory.py --compiler {{ quote(SELF_HOST_EXE) }}
