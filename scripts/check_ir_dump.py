@@ -208,6 +208,9 @@ pub fn const_leaf() -> I32 {
 
     ir = run_cmd([sys.executable, str(DEW), "dump", "ir", "--compiler", str(compiler), str(src)]).stdout
     check_ir_invariants(ir, expected_hash=expected_hash, expected_stage="pre-lowering", expect_guards=False)
+    ir_dbg = run_cmd([str(compiler), "--dump-ir", "--debug-info=full", str(src)]).stdout
+    check_ir_invariants(ir_dbg, expected_hash=expected_hash, expected_stage="pre-lowering", expect_guards=False)
+    assert b";; debug line " in ir_dbg and b";; debug local " in ir_dbg and b";; debug value " in ir_dbg, ir_dbg[:400]
     assert b'  import func "provider"."log_i32" (i32) -> ()\n' in ir
     assert b'  export "choose" func ' in ir
     assert b";; Functions: 1 imported, " in ir

@@ -93,11 +93,6 @@ fn debug_tape_error(tape: Words, module: Words) -> U32 {
             let binding = tape[row + 4];
             let value = tape[row + 5];
             let scope = tape[row + 6];
-            if kind == DEBUG_KIND_BINDING {
-                if start != 0 || stop != 0 || binding != 0 || value != 0 || scope != 0 { return 2; }
-                row = row + 7;
-                continue;
-            }
             if kind < 1 || kind > 14 { return 2; }
             if kind == 13 || kind == 14 {
                 if debug_valid_span(start, stop) == 0 { return 8; }
@@ -110,12 +105,11 @@ fn debug_tape_error(tape: Words, module: Words) -> U32 {
             if kind == 1 && scope != 0 &&
                 (start < tape[scope + 2] || stop > tape[scope + 3]) { return 3; }
             if (kind == 9 || kind == 11 || kind == 13 || kind == 14) &&
-                (binding < 2 || binding > module.length - 4 || module[binding + 3] >= 3) { return 4; }
+                (binding < 2 || binding > module.length - 4 || module[binding + MOD_FN_KIND] > MOD_KIND_EXTERN) { return 4; }
             let links = debug_tape_link_mask(kind);
             if (links & 16) != 0 {
                 if binding < 7 || binding >= row || binding % 7 != 0 { return 4; }
-                if tape[binding] != OP_BINDING && tape[binding] != OP_TOMBSTONE &&
-                    !(tape[binding] == OP_DEBUG && tape[binding + 1] == DEBUG_KIND_BINDING) { return 5; }
+                if tape[binding] != OP_BINDING && tape[binding] != OP_TOMBSTONE { return 5; }
             }
             if kind == 8 && value == 0 { return 6; }
             if (links & 32) != 0 && (kind != 10 || value > 1) {
@@ -127,19 +121,286 @@ fn debug_tape_error(tape: Words, module: Words) -> U32 {
     0
 }
 
+fn dbg_records_start(dbg: Words) -> U32 {
+    if dbg.length < DBG_HDR_WORDS { return dbg.length; }
+    DBG_HDR_WORDS + dbg[3] * DBG_SCOPE_STRIDE
+}
+
+fn dbg_scope_start(dbg: Words, sid: U32) -> U32 {
+    if sid == 0 { dbg[0] } else { dbg[DBG_HDR_WORDS + (sid - 1) * DBG_SCOPE_STRIDE] }
+}
+
+fn dbg_scope_end(dbg: Words, sid: U32) -> U32 {
+    if sid == 0 { dbg[1] } else { dbg[DBG_HDR_WORDS + (sid - 1) * DBG_SCOPE_STRIDE + 1] }
+}
+
+fn debug_side_hash(key: U32) -> U32 {
+    let h = key * 2654435761u32;
+    h ^ (h >> 16)
+}
+
+fn debug_side_grow(module: Words) -> Unit {
+    let info = module_info(module);
+    let old_tbl = module[info + MOD_INFO_DEBUG_SIDE_TABLE];
+    let old_cap = module[info + MOD_INFO_DEBUG_SIDE_CAP];
+    let new_cap = if old_cap == 0 { 64u32 } else { old_cap * 2 };
+    let new_tbl = module.length;
+    append_zero_words(module, new_cap * 2);
+    module[info + MOD_INFO_DEBUG_SIDE_TABLE] = new_tbl;
+    module[info + MOD_INFO_DEBUG_SIDE_CAP] = new_cap;
+    if old_cap == 0 { return; }
+    let mask = new_cap - 1;
+    var i = 0u32;
+    while i < old_cap {
+        let k = module[old_tbl + i * 2];
+        if k != 0 {
+            let v = module[old_tbl + i * 2 + 1];
+            var slot = debug_side_hash(k) & mask;
+            while module[new_tbl + slot * 2] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            module[new_tbl + slot * 2] = k;
+            module[new_tbl + slot * 2 + 1] = v;
+        }
+        i = i + 1;
+    }
+}
+
+struct DebugSideCtx {
+    dbg: Words;
+    bstate: Words;
+}
+
+struct WasmDebugCtx {
+    dbg: Words;
+    bstate: Words;
+    source_rows: Words;
+    debug_state: Words;
+}
+
+fn debug_side_save(module: Words, key: U32, dbg: Words) -> Unit {
+    if key == 0 || dbg.length < DBG_HDR_WORDS { return; }
+    let info = module_info(module);
+    let cap = module[info + MOD_INFO_DEBUG_SIDE_CAP];
+    let count = module[info + MOD_INFO_DEBUG_SIDE_COUNT];
+    if cap == 0 || (count + 1) * 2 >= cap {
+        debug_side_grow(module);
+    }
+    let fn_first = dbg[0];
+    let num_scopes = dbg[3];
+    let rec_base = dbg_records_start(dbg);
+    let blob = module.length;
+    module.push(dbg.length);
+    // Copy header (4 words) + scope table verbatim.
+    let _ = copy_code_words(module, module.length, dbg, 0, rec_base);
+    // Bitmask-pack event records:
+    //   bits 0..3   : kind (2..14)
+    //   bits 4..11  : scope_id (if < 256)
+    //   bits 12..21 : anchor row delta (if < 1024)
+    //   bit 22      : extended anchor delta follows
+    //   bit 23      : extended scope_id follows
+    //   bit 24      : packed 1-word span (start - fn_first | ((stop - start) << 16))
+    //   bit 25      : non-zero binding_or_mod follows
+    //   bit 26      : non-zero value_or_type follows
+    var prev_anchor = TAPE_FIRST_ROW;
+    var rec = rec_base;
+    while rec + DBG_REC_STRIDE <= dbg.length {
+        let anchor = dbg[rec];
+        let kind = dbg[rec + 1];
+        let start = dbg[rec + 2];
+        let stop = dbg[rec + 3];
+        let bdg = dbg[rec + 4];
+        let val = dbg[rec + 5];
+        let sc = dbg[rec + 6];
+        let ad = if anchor >= prev_anchor { (anchor - prev_anchor) / TAPE_STRIDE } else { U32_MAX };
+        prev_anchor = anchor;
+        var tag = kind & 15u32;
+        if sc < 256u32 { tag = tag | (sc << 4); } else { tag = tag | 8388608u32; }
+        if ad < 1024u32 { tag = tag | (ad << 12); } else { tag = tag | 4194304u32; }
+        let pack_span = kind != 13 && kind != 14 && start >= fn_first &&
+            start - fn_first < 65536u32 && stop >= start && stop - start < 65536u32;
+        if pack_span { tag = tag | 16777216u32; }
+        if bdg != 0 { tag = tag | 33554432u32; }
+        if val != 0 { tag = tag | 67108864u32; }
+        module.push(tag);
+        if ad >= 1024u32 { module.push(anchor); }
+        if sc >= 256u32 { module.push(sc); }
+        if pack_span {
+            module.push((start - fn_first) | ((stop - start) << 16));
+        } else {
+            module.push(start);
+            module.push(stop);
+        }
+        if bdg != 0 { module.push(bdg); }
+        if val != 0 { module.push(val); }
+        rec = rec + DBG_REC_STRIDE;
+    }
+    let tbl = module[info + MOD_INFO_DEBUG_SIDE_TABLE];
+    let mask = module[info + MOD_INFO_DEBUG_SIDE_CAP] - 1;
+    var slot = debug_side_hash(key) & mask;
+    while true {
+        let cur = module[tbl + slot * 2];
+        if cur == 0 {
+            module[tbl + slot * 2] = key;
+            module[tbl + slot * 2 + 1] = blob;
+            module[info + MOD_INFO_DEBUG_SIDE_COUNT] = module[info + MOD_INFO_DEBUG_SIDE_COUNT] + 1;
+            return;
+        }
+        if cur == key {
+            module[tbl + slot * 2 + 1] = blob;
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+fn debug_side_find(module: Words, key: U32) -> U32 {
+    if key == 0 || module.length < 2 || module[0] == 0 { return 0; }
+    let info = module_info(module);
+    if info + MOD_INFO_DEBUG_SIDE_CAP >= module.length { return 0; }
+    let cap = module[info + MOD_INFO_DEBUG_SIDE_CAP];
+    if cap == 0 { return 0; }
+    let tbl = module[info + MOD_INFO_DEBUG_SIDE_TABLE];
+    let mask = cap - 1;
+    var slot = debug_side_hash(key) & mask;
+    var steps = 0u32;
+    while steps < cap {
+        let cur = module[tbl + slot * 2];
+        if cur == 0 { return 0; }
+        if cur == key { return module[tbl + slot * 2 + 1]; }
+        slot = (slot + 1) & mask;
+        steps = steps + 1;
+    }
+    0
+}
+
+fn debug_side_load(module: Words, key: U32, out: Words) -> Bool {
+    let _ = reset_words(out, 0);
+    let blob = debug_side_find(module, key);
+    if blob == 0 { return false; }
+    let total_len = module[blob];
+    if total_len < DBG_HDR_WORDS { return false; }
+    let fn_first = module[blob + 1];
+    let num_scopes = module[blob + 4];
+    let rec_base = DBG_HDR_WORDS + num_scopes * DBG_SCOPE_STRIDE;
+    let _ = copy_code_words(out, 0, module, blob + 1, rec_base);
+    var cur = blob + 1 + rec_base;
+    var prev_anchor = TAPE_FIRST_ROW;
+    while out.length < total_len {
+        let tag = module[cur];
+        cur = cur + 1;
+        let kind = tag & 15u32;
+        let anchor = if (tag & 4194304u32) != 0 {
+            let a = module[cur]; cur = cur + 1; a
+        } else {
+            prev_anchor + ((tag >> 12) & 1023u32) * TAPE_STRIDE
+        };
+        prev_anchor = anchor;
+        let sc = if (tag & 8388608u32) != 0 {
+            let s = module[cur]; cur = cur + 1; s
+        } else {
+            (tag >> 4) & 255u32
+        };
+        var start = 0u32;
+        var stop = 0u32;
+        if (tag & 16777216u32) != 0 {
+            let sp = module[cur]; cur = cur + 1;
+            start = fn_first + (sp & 65535u32);
+            stop = start + (sp >> 16);
+        } else {
+            start = module[cur];
+            stop = module[cur + 1];
+            cur = cur + 2;
+        }
+        let bdg = if (tag & 33554432u32) != 0 { let b = module[cur]; cur = cur + 1; b } else { 0u32 };
+        let val = if (tag & 67108864u32) != 0 { let v = module[cur]; cur = cur + 1; v } else { 0u32 };
+        out.push(anchor);
+        out.push(kind);
+        out.push(start);
+        out.push(stop);
+        out.push(bdg);
+        out.push(val);
+        out.push(sc);
+    }
+    true
+}
+
+fn debug_side_remap(dbg: Words, anchor_remap: Words, val_remap: Words, old_end: U32, suppress_moved: Bool) -> Unit {
+    if dbg.length < DBG_HDR_WORDS { return; }
+    let rec_base = dbg_records_start(dbg);
+    let has_anchor = anchor_remap.length != 0;
+    let has_val = val_remap.length != 0;
+    var rec = rec_base;
+    while rec + DBG_REC_STRIDE <= dbg.length {
+        if has_anchor {
+            let a = dbg[rec];
+            if a >= TAPE_FIRST_ROW && a <= old_end {
+                let ai = row_index(a);
+                if ai * TAPE_STRIDE == a && ai < anchor_remap.length {
+                    dbg[rec] = anchor_remap[ai];
+                }
+            }
+        }
+        if has_val {
+            let kind = dbg[rec + 1];
+            let links = debug_tape_link_mask(kind);
+            if (links & 32u32) != 0 && (kind != 10 || dbg[rec + 5] > 1) {
+                let v = dbg[rec + 5];
+                if v >= TAPE_FIRST_ROW && v < old_end {
+                    let vi = row_index(v);
+                    if vi * TAPE_STRIDE == v && vi < val_remap.length {
+                        let dest = val_remap[vi];
+                        if suppress_moved && dest != v && kind >= 3 && kind <= 6 {
+                            dbg[rec + 5] = 0;
+                        } else if suppress_moved && kind == 10 && dest >= dbg[rec] {
+                            dbg[rec + 5] = 1u32;
+                        } else if dest == 0 {
+                            dbg[rec + 5] = if kind == 10 { 1u32 } else { 0u32 };
+                        } else {
+                            dbg[rec + 5] = dest;
+                        }
+                    }
+                }
+            }
+        }
+        rec = rec + DBG_REC_STRIDE;
+    }
+}
+
+fn debug_side_validate(dbg: Words, tape_end: U32, module: Words, check_spans: Bool, allow_suppressed: Bool) -> U32 {
+    let base_err = verify_debug_side_status(dbg, tape_end, module, allow_suppressed);
+    if base_err != 0 || !check_spans { return base_err; }
+    if debug_valid_span(dbg[0], dbg[1]) == 0 { return 8; }
+    var rec = dbg_records_start(dbg);
+    while rec + DBG_REC_STRIDE <= dbg.length {
+        let kind = dbg[rec + 1];
+        if (kind == 13 || kind == 14) && debug_valid_span(dbg[rec + 2], dbg[rec + 3]) == 0 { return 8; }
+        rec = rec + DBG_REC_STRIDE;
+    }
+    0
+}
+
 fn retained_debug_tape_error(module: Words, routine: U32) -> U32 {
     // Give each decoded body its own scratch frame. The module can contain
     // many more cached routines than there are live checked array handles.
     let nodes: Array<U32> = [];
-    load_body(module, module[routine + 11], &nodes);
-    debug_tape_error(&nodes, module)
+    load_body(module, module[routine + MOD_FN_BODY_STORE], &nodes);
+    var r = TAPE_FIRST_ROW;
+    while r < nodes.length {
+        if nodes[r] == OP_DEBUG { return 2; }
+        r = r + TAPE_STRIDE;
+    }
+    let dbg_buf: Array<U32> = [];
+    if !debug_side_load(module, routine, &dbg_buf) { return 1; }
+    let allow_supp = !debug_tape_preserved(&nodes);
+    debug_side_validate(&dbg_buf, nodes.length, module, true, allow_supp)
 }
 
 fn verify_retained_debug_tapes(module: Words, routines: Words) -> U64 {
     var ordinal = 0u32;
     while ordinal < routines.length {
         let routine = routines[ordinal];
-        if module[routine + 3] != 2 {
+        if module[routine + MOD_FN_KIND] != MOD_KIND_EXTERN {
             let status = retained_debug_tape_error(module, routine);
             if status != 0 { return u32_pair(module[routine] + 1, status); }
         }

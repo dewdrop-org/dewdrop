@@ -177,6 +177,19 @@ fn append_zero_words(arr: Words, n: U32) -> Unit {
     var i = 0u32;
     while i < n { arr.push(0); i = i + 1; }
 }
+fn copy_code_words(dst: Words, first: U32, src: Words, start: U32, count: U32) -> U32 {
+    var i = 0u32;
+    while i < count {
+        if first + i < dst.length { dst[first + i] = src[start + i]; }
+        else { dst.push(src[start + i]); }
+        i = i + 1;
+    }
+    count
+}
+fn dbg_records_start(dbg: Words) -> U32 {
+    if dbg.length < DBG_HDR_WORDS { return dbg.length; }
+    DBG_HDR_WORDS + dbg[3] * DBG_SCOPE_STRIDE
+}
 extern "rt" {
     fn reset_words(arr: Words, len: U32) -> U32 = "ds_bytes_truncate"
 }
@@ -742,9 +755,10 @@ fn case_39() -> U32 {
     expect_fail_staged(&t2, r3, VERIFY_STAGE_NORMALIZED, VERIFY_ERR_DANGLING_ALIAS, bad, 39)
 }
 
-// 40. normalize_tape converts OP_DEBUG-referenced OP_BINDING to DEBUG_KIND_BINDING and strips unreferenced bindings
+// 40. normalize_tape_with_debug extracts OP_DEBUG into parallel side-table and leaves zero OP_DEBUG / OP_BINDING in tape
 fn case_40() -> U32 {
     let t: Array<U32> = [];
+    let dbg: Array<U32> = [];
     new_tape(&t);
     t[6] = 1073741824u32;
     let _hdr = push_row(&t, OP_DEBUG, 0, 0, 100, 0);
@@ -757,10 +771,100 @@ fn case_40() -> U32 {
     t[dbg_bind + 4] = live_bdg;
     t[dbg_bind + 5] = a;
     let out = push_row(&t, OP_I32_ADD, a, p, 0, TY_U32);
-    let new_res = normalize_tape(&t, out);
-    // _hdr=7, p=14, scope=21, _dead_bdg stripped, live_bdg -> DEBUG_KIND_BINDING at 28, a stripped.
-    if t[28] != OP_DEBUG || t[29] != DEBUG_KIND_BINDING { return 540; }
+    let new_res = normalize_tape_with_debug(&t, out, &dbg);
+    // Only p (row 7) and out (row 14) survive in the compacted tape; zero OP_DEBUG / OP_BINDING remain.
+    if t.length != 21 || t[7] != OP_PARAM || t[14] != OP_I32_ADD || new_res != 14 { return 540; }
+    // Side-table: header [0, 100, 1, 1], 1 scope [0, 100, 0], 1 event record anchored at row 14 (out).
+    if dbg.length != 14 || dbg[0] != 0 || dbg[1] != 100 || dbg[2] != 1 || dbg[3] != 1 { return 541; }
+    let r0 = dbg_records_start(&dbg);
+    if dbg[r0] != 14 || dbg[r0 + 1] != 4 || dbg[r0 + 4] != 1 || dbg[r0 + 5] != 7 || dbg[r0 + 6] != 1 { return 542; }
+    let m: Array<U32> = [0, 0];
+    let err: Array<U32> = [0, 0, 0];
+    if !verify_debug_side_table(&dbg, &t, &m, false, &err) { return 543; }
     expect_ok_staged(&t, new_res, VERIFY_STAGE_NORMALIZED, 40)
+}
+
+// 45. VERIFY_STAGE_NORMALIZED and VERIFY_STAGE_NO_DEBUG reject any stray OP_DEBUG row in the tape
+fn case_45() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    t[6] = 1073741824u32;
+    let hdr = push_row(&t, OP_DEBUG, 0, 0, 100, 0);
+    let p = push_row(&t, OP_PARAM, 0, 0, 0, TY_U32);
+    let rc1 = expect_fail_staged(&t, p, VERIFY_STAGE_NORMALIZED, VERIFY_ERR_BAD_DEBUG, hdr, 45);
+    if rc1 != 0 { return rc1; }
+    expect_fail_staged(&t, p, VERIFY_STAGE_NO_DEBUG, VERIFY_ERR_BAD_DEBUG, hdr, 45)
+}
+
+// 46. Second normalization shifts rows and remaps existing side-table, and verify_debug_side_table rejects corrupted side-tables
+fn case_46() -> U32 {
+    let t: Array<U32> = [];
+    let dbg: Array<U32> = [];
+    new_tape(&t);
+    t[6] = 1073741824u32;
+    let _hdr = push_row(&t, OP_DEBUG, 0, 0, 100, 0);
+    let p = push_row(&t, OP_PARAM, 0, 0, 0, TY_U32);
+    let c = push_row(&t, OP_CONST, 1, 0, 0, TY_U32);
+    let b = push_row(&t, OP_BINDING, 0, 0, 0, TY_U32);
+    let _stmt = push_row(&t, OP_DEBUG, 2, 10, 20, 0);
+    let add = push_row(&t, OP_I32_ADD, p, c, 0, TY_U32);
+    let _ev = push_row(&t, OP_DEBUG, 4, 20, 30, 0);
+    t[_ev + 4] = b;
+    t[_ev + 5] = add;
+    let res1 = normalize_tape_with_debug(&t, add, &dbg);
+    if res1 != 21 || t.length != 28 { return 546; }
+    // Rewrite row 14 (const) to OP_TOMBSTONE and point add's rhs to row 7 so pass 2 genuinely compacts row 21 -> 14.
+    t[14] = OP_TOMBSTONE;
+    t[21 + 2] = 7;
+    let res2 = normalize_tape_with_debug(&t, res1, &dbg);
+    if res2 != 14 || t.length != 21 { return 546; }
+    let r0 = dbg_records_start(&dbg);
+    // Statement anchor shifted 21 -> 14; trailing binding anchor shifted 28 -> 21 and value shifted 21 -> 14.
+    if dbg[r0] != 14 || dbg[r0 + DBG_REC_STRIDE] != 21 || dbg[r0 + DBG_REC_STRIDE + 5] != 14 { return 546; }
+    let m: Array<U32> = [0, 0];
+    let err: Array<U32> = [0, 0, 0];
+    if !verify_debug_side_table(&dbg, &t, &m, false, &err) { return 547; }
+    // Corrupt anchor monotonicity: make second record anchor < first record anchor.
+    let saved_a = dbg[r0 + DBG_REC_STRIDE];
+    dbg[r0 + DBG_REC_STRIDE] = 7;
+    if verify_debug_side_table(&dbg, &t, &m, false, &err) { return 548; }
+    dbg[r0 + DBG_REC_STRIDE] = saved_a;
+    // Corrupt anchor out-of-bounds.
+    dbg[r0 + DBG_REC_STRIDE] = t.length + 7;
+    if verify_debug_side_table(&dbg, &t, &m, false, &err) { return 549; }
+    dbg[r0 + DBG_REC_STRIDE] = saved_a;
+    // Corrupt kind to 1 (scope kind not allowed in records).
+    dbg[r0 + 1] = 1;
+    if verify_debug_side_table(&dbg, &t, &m, false, &err) { return 550; }
+    dbg[r0 + 1] = 2;
+    // Corrupt binding_id out of range.
+    dbg[r0 + DBG_REC_STRIDE + 4] = 99;
+    if verify_debug_side_table(&dbg, &t, &m, false, &err) { return 551; }
+    dbg[r0 + DBG_REC_STRIDE + 4] = 1;
+    // value == 0 is allowed as unavailable sentinel on binding kinds 3..6, but rejected on kind 12.
+    dbg[r0 + DBG_REC_STRIDE + 5] = 0;
+    if !verify_debug_side_table(&dbg, &t, &m, false, &err) { return 552; }
+    dbg[r0 + DBG_REC_STRIDE + 1] = 12;
+    if verify_debug_side_table(&dbg, &t, &m, false, &err) { return 553; }
+    dbg[r0 + DBG_REC_STRIDE + 1] = 4;
+    // Corrupt value >= anchor: rejected when allow_suppressed == false.
+    dbg[r0 + DBG_REC_STRIDE] = 14;
+    dbg[r0 + DBG_REC_STRIDE + 5] = 14;
+    if verify_debug_side_table(&dbg, &t, &m, false, &err) { return 554; }
+    dbg[r0 + DBG_REC_STRIDE] = saved_a;
+    // Corrupt misaligned value.
+    dbg[r0 + DBG_REC_STRIDE + 5] = 9;
+    if verify_debug_side_table(&dbg, &t, &m, false, &err) { return 555; }
+    dbg[r0 + DBG_REC_STRIDE + 5] = 14;
+    // Corrupt scope_id > num_scopes.
+    dbg[r0 + DBG_REC_STRIDE + 6] = 1;
+    if verify_debug_side_table(&dbg, &t, &m, false, &err) { return 556; }
+    dbg[r0 + DBG_REC_STRIDE + 6] = 0;
+    // Corrupt num_scopes with overflowing U32 multiplier (0x55555555 * 3 wraps U32).
+    dbg[3] = 0x55555555u32;
+    if verify_debug_side_table(&dbg, &t, &m, false, &err) { return 557; }
+    dbg[3] = 0;
+    0
 }
 
 // 41. normalize_tape pins demanded OP_TOMBSTONE for verify_ir, while cascading undemanded tombstone chains
@@ -957,6 +1061,8 @@ pub fn main() -> U32 {
     rc = case_42(); if rc != 0 { return rc; }
     rc = case_43(); if rc != 0 { return rc; }
     rc = case_44(); if rc != 0 { return rc; }
+    rc = case_45(); if rc != 0 { return rc; }
+    rc = case_46(); if rc != 0 { return rc; }
     0
 }
 """
@@ -999,7 +1105,7 @@ def check_synthetic_unit_tests(compiler: Path, work: Path):
             f"synthetic verify_ir unit test failed with exit code {run_res.returncode} "
             f"(1xx=unexpected fail, 2xx=unexpected pass, 3xx=wrong reason, 4xx=wrong row)"
         )
-    print("  [ok] 44/44 synthetic verify_ssa_tape & normalize_tape invariant unit tests passed", flush=True)
+    print("  [ok] 46/46 synthetic verify_ssa_tape & normalize_tape invariant unit tests passed", flush=True)
 
 
 def check_e2e_pr95_fault_injection(compiler: Path, work: Path):
@@ -1371,6 +1477,86 @@ def check_outer_const_no_orphan_scratch_mark(compiler: Path, work: Path) -> None
     print("  [ok] outer-const loop versioning scratch.mark tombstone check passed", flush=True)
 
 
+def extract_elf64_section(data: bytes, target_name: bytes) -> bytes:
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        raise AssertionError("expected 64-bit little-endian ELF object")
+    e_shoff = int.from_bytes(data[40:48], "little")
+    e_shentsize = int.from_bytes(data[58:60], "little")
+    e_shnum = int.from_bytes(data[60:62], "little")
+    e_shstrndx = int.from_bytes(data[62:64], "little")
+    str_hdr = e_shoff + e_shstrndx * e_shentsize
+    str_off = int.from_bytes(data[str_hdr + 24:str_hdr + 32], "little")
+    str_size = int.from_bytes(data[str_hdr + 32:str_hdr + 40], "little")
+    shstr = data[str_off:str_off + str_size]
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sh_name = int.from_bytes(data[off:off + 4], "little")
+        end = shstr.find(b"\x00", sh_name)
+        name = shstr[sh_name:end] if end >= 0 else shstr[sh_name:]
+        if name == target_name:
+            sec_off = int.from_bytes(data[off + 24:off + 32], "little")
+            sec_size = int.from_bytes(data[off + 32:off + 40], "little")
+            return data[sec_off:sec_off + sec_size]
+    raise AssertionError(f"ELF section {target_name!r} not found")
+
+
+def check_release_debug_text_identity(compiler: Path, work: Path) -> None:
+    """PR-11: --opt=release --debug-info=full/line must emit byte-identical .text to --opt=release."""
+    sources = [str(p) for p in self_host_sources()]
+    base = run_cmd([str(compiler), "--target=x86_64", "--opt=release", *sources], timeout=120)
+    if base.returncode != 0:
+        raise AssertionError(f"self_host release build failed: {base.stderr.decode('utf-8', 'replace')}")
+    base_text = extract_elf64_section(base.stdout, b".text")
+    for mode in ("full", "line"):
+        dbg = run_cmd(
+            [str(compiler), "--target=x86_64", "--opt=release", f"--debug-info={mode}", *sources],
+            timeout=120,
+        )
+        if dbg.returncode != 0:
+            raise AssertionError(f"self_host release --debug-info={mode} failed: {dbg.stderr.decode('utf-8', 'replace')}")
+        dbg_text = extract_elf64_section(dbg.stdout, b".text")
+        if dbg_text != base_text:
+            raise AssertionError(
+                f"self_host x86_64 .text diverged for --debug-info={mode}: "
+                f"none={len(base_text)}B vs {mode}={len(dbg_text)}B"
+            )
+
+    # Multi-feature fixture across x86_64, aarch64, riscv64
+    fixture = work / "debug_text_identity.dew"
+    fixture.write_text(
+        "fn helper(x: U32, y: U32) -> U32 {\n"
+        "    let sum = x + y;\n"
+        "    if sum > 10u32 { sum * 3u32 - 1u32 } else { sum + 7u32 }\n"
+        "}\n"
+        "fn loop_work(a: Ref<Array<U32>>, n: U32) -> U32 {\n"
+        "    var acc = 0u32;\n"
+        "    var i = 0u32;\n"
+        "    while i < n {\n"
+        "        let v = a[i];\n"
+        "        acc = acc + helper(v, i);\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn main() -> I32 {\n"
+        "    let a: Array<U32> = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32];\n"
+        "    let r = loop_work(&a, black_box(8u32));\n"
+        "    if r == 0u32 { 1 } else { 0 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    for target in ("x86_64", "aarch64", "riscv64"):
+        r0 = run_cmd([str(compiler), f"--target={target}", "--opt=release", str(fixture)], timeout=30)
+        r1 = run_cmd([str(compiler), f"--target={target}", "--opt=release", "--debug-info=full", str(fixture)], timeout=30)
+        if r0.returncode != 0 or r1.returncode != 0:
+            raise AssertionError(f"debug_text_identity failed on {target}: rc0={r0.returncode}, rc1={r1.returncode}")
+        t0 = extract_elf64_section(r0.stdout, b".text")
+        t1 = extract_elf64_section(r1.stdout, b".text")
+        if t0 != t1:
+            raise AssertionError(f"fixture {target} .text diverged under --debug-info=full: {len(t0)}B vs {len(t1)}B")
+    print(f"  [ok] release --debug-info=full/line .text byte-identity check passed (self_host x86_64={len(base_text)}B + x86_64/aarch64/riscv64)", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify --verify-ir SSA verifier and capacity guards.")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
@@ -1391,6 +1577,7 @@ def main() -> int:
         check_loop_version_soundness(compiler, work)
         check_phi_zext_dirty_upper32(compiler, work)
         check_outer_const_no_orphan_scratch_mark(compiler, work)
+        check_release_debug_text_identity(compiler, work)
 
     print("All --verify-ir & capacity-guard checks passed.")
     return 0
