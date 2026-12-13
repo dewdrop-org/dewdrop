@@ -1078,9 +1078,9 @@ console.log(callBuildReport('Wasm', 77, 12345678901234567n, 98.5));`,
     slug: 'stdlib',
     group: 'Standard Library & Targets',
     title: 'Standard Library Reference',
-    shortTitle: 'stdlib (58 modules)',
+    shortTitle: 'stdlib (63 modules)',
     monoLabel: true,
-    lead: 'Dewdrop includes 58 source modules for collections, packed byte buffers, SWAR/SIMD kernels, console I/O, files, CLI flags, networking, crypto, compression, JSON/YAML/TOML/CSV, ULP-gated math, atomics, and freestanding primitives—with type-namespaced methods across 39 modules.',
+    lead: 'Dewdrop includes 63 source modules for collections, packed byte buffers, SWAR/SIMD kernels, console I/O, files, CLI flags, networking, crypto, compression, JSON/YAML/TOML/CSV, ULP-gated math, atomics, and freestanding primitives—with type-namespaced methods across 54 of 55 auto-resolved modules.',
     sections: [
       {
         id: 'usage',

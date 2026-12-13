@@ -2292,6 +2292,76 @@ fn x86_gap_handle_first_set_resize(tape: Words, module: Words, start: U32, stop:
     stop
 }
 
+// Demote any PROBE_RO_* probe whose live span contains an unhoisted, non-disjoint,
+// non-proven-in-bounds SVC_ARRAY_SET* / SVC_VIEW_SET* that could append & reallocate
+// backing storage without refreshing active RO probes.
+fn x86_demote_unhoisted_set_ro_probes(tape: Words, module: Words, probes: Words, actions: Words) -> Unit {
+    if probes.length == 0 { return; }
+    var has_ro = false;
+    var pi0 = 0u32;
+    while pi0 < probes.length {
+        if (probes[pi0 + 2] & PROBE_RO_MASK) != 0 { has_ro = true; break; }
+        pi0 = pi0 + PROBE_STRIDE;
+    }
+    if !has_ro { return; }
+    let end = tape.length;
+    let distinct_fn = (tape[6] & TAPE_DISTINCT_REF_PARAMS_BIT) != 0;
+    var changed = true;
+    while changed {
+        changed = false;
+        var acur = 0u32;
+        var batch = 7u32;
+        while batch < end {
+            var mask = tape_row_mask(tape, batch, MASK_OP_RUNTIME_CALL, 0u64, U32_MAX);
+            var scan = batch;
+            while mask != 0 {
+                if (mask & 1) != 0 {
+                    let svc = tape[scan + 1] & RUNTIME_SVC_MASK;
+                    if svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+                        svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 {
+                        while acur < actions.length && actions[acur] < scan { acur = acur + 3; }
+                        let hoisted_ro = acur < actions.length && actions[acur] == scan &&
+                            (probes[actions[acur + 1] + 2] & PROBE_RO_MASK) != 0;
+                        if !hoisted_ro {
+                            var ph = unalias(tape, tape[tape[scan + 2] + 1]);
+                            if tape[ph] == OP_RUNTIME_CALL && (tape[ph + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_BORROW {
+                                ph = unalias(tape, tape[tape[ph + 2] + 1]);
+                            }
+                            let wide_bit = if svc == SVC_ARRAY_SET64 || svc == SVC_VIEW_SET64 { 1u32 } else { 0u32 };
+                            let p_svc = if tape[ph] == OP_RUNTIME_CALL { tape[ph + 1] & RUNTIME_SVC_MASK } else { 0u32 };
+                            let p_local = tape[ph] == OP_OBJECT_ALLOC ||
+                                (tape[ph] == OP_RUNTIME_CALL && (p_svc == SVC_ARRAY_NEW || p_svc == SVC_ARRAY_NEW_U8));
+                            let p_ty = tape[ph + 6];
+                            var pi = 0u32;
+                            while pi < probes.length {
+                                if (probes[pi + 2] & PROBE_RO_MASK) != 0 &&
+                                    probes[pi] <= scan && scan <= probes[pi + 5] {
+                                    let h = probes[pi + 1];
+                                    let h_ty = tape[h + 6];
+                                    let h_param = tape[h] == OP_PARAM;
+                                    let diff_elem = (owned_array(p_ty) || array_view(p_ty)) && (owned_array(h_ty) || array_view(h_ty)) &&
+                                        repr_type(module, array_element_in(module, p_ty)) != repr_type(module, array_element_in(module, h_ty));
+                                    let disjoint = ph != h && ((h_param && p_local) || diff_elem ||
+                                        (distinct_fn && h_param && tape[ph] == OP_PARAM));
+                                    if !disjoint && !x86_set_proven_inbounds(tape, probes[pi], scan, ph, wide_bit | (if ph == h { 2u32 } else { 0u32 })) {
+                                        probes[pi + 2] = probes[pi + 2] & (U32_MAX ^ PROBE_RO_MASK);
+                                        probes[pi + 4] = 0;
+                                        changed = true;
+                                    }
+                                }
+                                pi = pi + PROBE_STRIDE;
+                            }
+                        }
+                    }
+                }
+                mask = mask >> 1;
+                scan = scan + TAPE_STRIDE;
+            }
+            batch = batch + ROW_MASK_BATCH_WORDS;
+        }
+    }
+}
+
 // Verify no non-disjoint SVC_ARRAY_SET* or SVC_VIEW_SET* in `start..stop` can grow/reallocate `handle`.
 fn x86_gap_handle_no_set_resize(tape: Words, module: Words, start: U32, stop: U32, handle: U32) -> Bool {
     x86_gap_handle_first_set_resize(tape, module, start, stop, handle) >= stop
@@ -2796,6 +2866,7 @@ fn x86_plan_slot_hoists(hctx: NativeHoistCtx, skipped: Words, function_homes: U6
             }
             sbatch = sbatch + ROW_MASK_BATCH_WORDS;
         }
+        x86_demote_unhoisted_set_ro_probes(tape, module, probes, actions);
         next_h = x86_hoist_param_struct_probes(tape, probes, actions, next_h, can_slot);
         if has_ref_probe {
             x86_elide_proven_bounds(tape, module, probes, actions,
@@ -3431,6 +3502,7 @@ fn x86_plan_slot_hoists(hctx: NativeHoistCtx, skipped: Words, function_homes: U6
         }
         hbatch = hbatch + ROW_MASK_BATCH_WORDS;
     }
+    x86_demote_unhoisted_set_ro_probes(tape, module, probes, actions);
     next_home = x86_hoist_param_struct_probes(tape, probes, actions, next_home, can_slot);
     let risc_deep = is_rv && end <= 24000;
     if v3 && !is_rv { x86_merge_len_probes_into_ro(tape, module, probes, actions); }

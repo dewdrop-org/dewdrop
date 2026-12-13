@@ -1070,8 +1070,7 @@ fast_entry ds_compiler_row_mask
     lea 896(%r10), %rcx
     cmp %r9, %rcx
     ja .Lrm_lo_tail
-    cmpl $-1, %r8d
-    jne .Lrm_hi0_full
+    jmp .Lrm_hi0_full
 .p2align 4
 .Lrm_lo_full:
     mov (%r10), %esi
