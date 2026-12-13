@@ -128,6 +128,11 @@ class Host:
         self.poisoned = False
         linker = wasmtime.Linker(engine)
         for item in module.imports:
+            if isinstance(item.type, wasmtime.MemoryType) and item.module == "rt" and item.name == "memory":
+                min_pages = max(1, item.type.limits.min)
+                rt_mem = wasmtime.Memory(self.store, wasmtime.MemoryType(wasmtime.Limits(min_pages, item.type.limits.max)))
+                linker.define(self.store, item.module, item.name, rt_mem)
+                continue
             prefix = {"rt": "rt_", "host": "host_"}[item.module]
             implementation = getattr(self, prefix + item.name)
             linker.define_func(
@@ -167,6 +172,16 @@ class Host:
         if signed and exponent >= 1 << 63:
             trap("negative integer exponent")
         return pow(base, exponent, 1 << 64)
+
+    @staticmethod
+    def rt_slot_probe(_caller, _handle):
+        # Python mock host stores arrays in Python Slot objects rather than Wasm linear memory;
+        # returning 0 causes Wasm SIMD VEC_PLAN preheaders to fall back cleanly to scalar rt.* calls.
+        return 0
+
+    @staticmethod
+    def rt_view_probe(_caller, _reference):
+        return 0
 
     @staticmethod
     def rt_numeric_trap(caller, reason):

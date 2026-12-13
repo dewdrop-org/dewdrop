@@ -1401,6 +1401,42 @@ fn inline_retire_dead_borrows(tape: Words, borrows: Words, first: U32, body_star
     }
 }
 
+// Small pure/accessor private leaf helpers (e.g. bits_to_f64, f64_to_bits,
+// f64_get, f64_set, f64_abs) inline on Wasm32 so VEC_PLAN sees call-free loop bodies.
+// Rejects allocating/borrowing runtime services (which need per-call scratch reclaim)
+// and rejects branching helpers that invoke runtime services (preserving DCE/call-count observability).
+fn wasm_inline_leaf_candidate(tape: Words, module: Words, fn_row: U32) -> Bool {
+    if freestanding_module(module) || module[fn_row + MOD_FN_KIND] != MOD_KIND_FN { return false; }
+    if tape.length > 24u32 * TAPE_STRIDE { return false; }
+    var has_br = false;
+    var has_rt = false;
+    var r = TAPE_FIRST_ROW;
+    while r < tape.length {
+        let op = tape[r];
+        if op == OP_CALL && tape[r + 5] < U32_SIGN_BIT { return false; }
+        if op == OP_EDGE && tape[r + 2] < r { return false; }
+        if op == OP_BRANCH { has_br = true; }
+        if op == OP_OBJECT_ALLOC || (op >= OP_SCRATCH_MARK && op <= OP_SCRATCH_RESTORE) { return false; }
+        if op == OP_RUNTIME_CALL {
+            has_rt = true;
+            let svc = tape[r + 1];
+            let safe_accessor =
+                svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 ||
+                svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_SET32 ||
+                svc == SVC_ARRAY_GET64 || svc == SVC_ARRAY_SET64 ||
+                svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64 ||
+                svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64 ||
+                svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 ||
+                svc == SVC_REF_GET32 || svc == SVC_REF_SET32 ||
+                svc == SVC_REF_GET64 || svc == SVC_REF_SET64;
+            if !safe_accessor { return false; }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if has_br && has_rt { return false; }
+    native_inline_candidate(tape, module, fn_row)
+}
+
 fn native_inline_candidate(tape: Words, module: Words, fn_row: U32) -> Bool {
     let ret_ty = module[fn_row + MOD_FN_RETURN_TYPE];
     if ret_ty == 0 { return false; }
@@ -2311,7 +2347,7 @@ fn lower_call(tape: Words, module: Words, routines: U64, arguments: U64, close: 
         }
     }
     if total_leaf(module, callee) ||
-        ((module[module_info(module) + MOD_INFO_TARGET] & TARGET_ARCH_MASK) != 0 &&
+        (((module[module_info(module) + MOD_INFO_TARGET] & TARGET_ARCH_MASK) != 0 || !freestanding_module(module)) &&
          (module[callee + MOD_FN_EFFECTS] & MOD_EFFECT_INLINE_CANDIDATE) != 0 && !debug_tape_preserved(tape)) {
         let summary = module[callee + MOD_FN_EFFECTS];
         let op = if total_leaf(module, callee) { (summary >> 8) & 255u32 } else { 0u32 };
@@ -3143,7 +3179,7 @@ fn plan_runtime_imports(module: Words, flags: U64, signatures: Words, sig_index:
     var type_bytes = 0u32;
     var import_bytes = 0u32;
     var ordinal = 0u32;
-    while ordinal <= 38 {
+    while ordinal <= 40 {
         let service = ordered_service(ordinal);
         if service_present(flags, service) {
             let key = expand_runtime_signature(runtime_signature(service));
@@ -3171,7 +3207,7 @@ fn expand_runtime_signature(compact: U32) -> U32 {
 fn emit_runtime_imports(flags: U64, types: Words) -> U32 {
     var index = 0u32;
     var ordinal = 0u32;
-    while ordinal <= 38 {
+    while ordinal <= 40 {
         let service = ordered_service(ordinal);
         if service_present(flags, service) {
             runtime_import(runtime_name(service), types[index]);
@@ -3556,9 +3592,17 @@ fn emit_module(module: Words, routines: Words) -> U32 {
         }
         signature = signature + 1;
     }
-    section(2, unsigned_leb_size(imports) + import_bytes);
-    emit_unsigned_leb(imports);
+    let rt_mem = wasm_imports_rt_memory(module);
+    let mem_imports = if rt_mem { 1u32 } else { 0u32 };
+    let mem_import_bytes = if rt_mem { 13u32 } else { 0u32 };
+    section(2, unsigned_leb_size(imports + mem_imports) + import_bytes + mem_import_bytes);
+    emit_unsigned_leb(imports + mem_imports);
     emit_runtime_imports(flags, &runtime_types);
+    if rt_mem {
+        wasm_name("rt");
+        wasm_name("memory");
+        bytes("\x02\x00\x00");
+    }
     ordinal = 0;
     while ordinal < count_routines {
         let row = routines[ordinal];
@@ -3648,19 +3692,24 @@ fn emit_module(module: Words, routines: Words) -> U32 {
         wasm_name("__dew_stack_restore"); artifact_word(0); emit_unsigned_leb(helper_base + 2);
         wasm_name("__dew_stack_reset"); artifact_word(0); emit_unsigned_leb(helper_base + 3);
     }
+    let mem_base = if rt_mem { 1u32 } else { 0u32 };
     if raw_unit {
         wasm_name("memory"); bytes("\x02\x00");
         wasm_name("$application"); bytes("\x02\x01");
-    } else { wasm_name("$scratch"); bytes("\x02\x00"); }
+    } else {
+        wasm_name("$scratch");
+        artifact_word(2);
+        artifact_word(mem_base);
+    }
     if js_bytes_export {
         wasm_name("$bytes");
         artifact_word(2);
-        artifact_word(if raw_unit { 2u32 } else { 1u32 });
+        artifact_word(if raw_unit { 2u32 } else { mem_base + 1u32 });
     }
     if arena != 0 {
         wasm_name("$arena");
         artifact_word(2);
-        artifact_word(memories - 1);
+        artifact_word(mem_base + memories - 1u32);
     }
 
     let emit_passive_data = passive_str && module[info + MOD_INFO_LITERAL_PAYLOAD] != 0;

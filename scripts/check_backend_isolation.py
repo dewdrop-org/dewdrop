@@ -144,6 +144,8 @@ def classify_backend_file(filename: str) -> str | None:
         return "rv"
     if filename.startswith(("aarch64", "a64", "arm_", "native_aarch64", "native_arm")):
         return "arm"
+    if filename == "wasm_vec_emit.dew":
+        return "wasm"
     return None
 
 
