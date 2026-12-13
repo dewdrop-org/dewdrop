@@ -575,6 +575,121 @@ fn ir_call_arg_at(tape: Words, first_item: U32, ordinal: U32) -> U32 {
     0
 }
 
+fn ir_row_hoisted_param(meta: Words, row: U32) -> Bool {
+    if row < 7 { return false; }
+    (meta[ir_meta_slot(row / 7) + 2] & 8) != 0
+}
+
+fn ir_ref_arr_disjoint(module: Words, tape: Words, param_row: U32, arr: U32) -> Bool {
+    let h_ty = tape[param_row + 6];
+    if !element_reference(h_ty) { return false; }
+    var ph = ir_resolve(tape, arr);
+    if ph >= 7 && tape[ph] == OP_RUNTIME_CALL && (tape[ph + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_BORROW {
+        ph = ir_resolve(tape, ir_call_arg_at(tape, tape[ph + 2], 0));
+    }
+    if ph < 7 { return false; }
+    let p_svc = if tape[ph] == OP_RUNTIME_CALL { tape[ph + 1] & RUNTIME_SVC_MASK } else { 0u32 };
+    if tape[ph] == OP_OBJECT_ALLOC || (tape[ph] == OP_RUNTIME_CALL && (p_svc == SVC_ARRAY_NEW || p_svc == SVC_ARRAY_NEW_U8)) {
+        return true;
+    }
+    let p_ty = tape[ph + 6];
+    if owned_array(p_ty) || array_view(p_ty) {
+        let elem_p = array_element_in(module, p_ty);
+        if array_elem_is_aggregate(module, elem_p) { return false; }
+        return repr_type(module, elem_p) != repr_type(module, h_ty - TY_REF_BASE);
+    }
+    false
+}
+
+fn ir_param_hoist_safe(module: Words, tape: Words, meta: Words, loops: Words, param_row: U32) -> Bool {
+    let pty = tape[param_row + 6];
+    let is_ref = element_reference(pty);
+    let is_view = array_view(pty);
+    if !is_ref && !is_view { return false; }
+    var uses = 0u32;
+    var in_loop = false;
+    var r = 7u32;
+    while r < tape.length {
+        if ir_row_live(meta, r / 7) {
+            let op = tape[r];
+            if op == OP_OBJECT_REPLACE || op == OP_SCRATCH_MARK || op == OP_OBJECT_COPY ||
+                op == OP_SCRATCH_RESTORE || op == OP_OBJECT_REGION || native_effect_op(op) {
+                return false;
+            }
+            if op == OP_CALL {
+                let callee = tape[r + 1];
+                let call_ok = total_leaf(module, callee) || ro_stdlib_extern(module, callee) ||
+                    native_non_resizing_callee(module, callee) ||
+                    native_call_disjoint_from_handle(tape, module, r, param_row);
+                if !call_ok { return false; }
+            } else if op == OP_RUNTIME_CALL {
+                let svc = tape[r + 1] & RUNTIME_SVC_MASK;
+                let arg0 = ir_resolve(tape, ir_call_arg_at(tape, tape[r + 2], 0));
+                if is_ref {
+                    if svc >= SVC_REF_GET32 && svc <= SVC_REF_SET64 {
+                        if arg0 == param_row {
+                            uses = uses + 1;
+                            var li = 0u32;
+                            while li < loops.length {
+                                if r >= loops[li] && r <= loops[li + 1] { in_loop = true; break; }
+                                li = li + 2;
+                            }
+                        }
+                    } else if svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+                        svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+                        svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 ||
+                        svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64 {
+                        if !ir_ref_arr_disjoint(module, tape, param_row, arg0) { return false; }
+                    } else if !(svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8 ||
+                        svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 ||
+                        svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_GET64 || svc == SVC_ARRAY_BORROW ||
+                        svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64 ||
+                        svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64 || svc == SVC_NUMERIC_TRAP) {
+                        return false;
+                    }
+                } else {
+                    if (svc >= SVC_VIEW_OPEN && svc <= SVC_VIEW_PUSH64) && arg0 == param_row {
+                        uses = uses + 1;
+                        var li = 0u32;
+                        while li < loops.length {
+                            if r >= loops[li] && r <= loops[li + 1] { in_loop = true; break; }
+                            li = li + 2;
+                        }
+                    } else if !(svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8 ||
+                        svc == SVC_ARRAY_LEN32 || (svc >= SVC_ARRAY_GET32 && svc <= SVC_ARRAY_PUSH64) ||
+                        svc == SVC_ARRAY_BORROW || (svc >= SVC_VIEW_OPEN && svc <= SVC_REF_SET64) ||
+                        svc == SVC_NUMERIC_TRAP) {
+                        return false;
+                    }
+                }
+            }
+        }
+        r = r + 7;
+    }
+    uses >= 2 || in_loop
+}
+
+fn ir_mark_hoisted_params(module: Words, tape: Words, meta: Words) -> Unit {
+    let loop_buf: Array<U32> = [];
+    let loops = &loop_buf;
+    var r = 7u32;
+    while r < tape.length {
+        if tape[r] == OP_EDGE && tape[r + 2] < r && tape[tape[r + 2]] == OP_BLOCK {
+            loops.push(tape[r + 2]);
+            loops.push(r);
+        }
+        r = r + 7;
+    }
+    r = 7;
+    while r < tape.length {
+        if tape[r] == OP_PARAM && ir_param_hoist_safe(module, tape, meta, loops, r) {
+            let fslot = ir_meta_slot(r / 7) + 2;
+            meta[fslot] = meta[fslot] | 8u32;
+        }
+        r = r + 7;
+    }
+}
+
 fn ir_dump_implicit_guards(tape: Words, row: U32, meta: Words) -> Unit {
     let op = tape[row];
     let left = tape[row + 1];
@@ -624,33 +739,54 @@ fn ir_dump_implicit_guards(tape: Words, row: U32, meta: Words) -> Unit {
             ir_value(tape, arg1);
             ir_text(" ;; implicit\n");
             meta[6] = meta[6] + 1;
-        } else if svc == 5 || svc == 12 || svc == 17 || svc == 18 || svc == 19 || svc == 20 {
-            ir_text("  guard.handle ");
-            ir_value(tape, arg0);
-            ir_text(" ;; implicit\n");
-            meta[6] = meta[6] + 1;
-        } else if svc == 9 || svc == 10 || svc == 13 || svc == 14 || svc == 16 ||
-            svc == 21 || svc == 22 || svc == 23 || svc == 24 {
-            ir_text("  guard.handle ");
-            ir_value(tape, arg0);
-            ir_text(" ;; implicit\n  guard.bounds ");
+        } else if svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 || svc == SVC_ARRAY_BORROW ||
+            svc == SVC_VIEW_OPEN || svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64 {
+            let hoisted_h = (svc == SVC_VIEW_OPEN || svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64) &&
+                ir_row_hoisted_param(meta, ir_resolve(tape, arg0));
+            if !hoisted_h {
+                ir_text("  guard.handle ");
+                ir_value(tape, arg0);
+                ir_text(" ;; implicit\n");
+                meta[6] = meta[6] + 1;
+            }
+        } else if svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_GET64 ||
+            svc == SVC_ARRAY_SET64 || svc == SVC_ARRAY_REF ||
+            svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64 || svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 {
+            let hoisted_h = (svc >= SVC_VIEW_GET32 && svc <= SVC_VIEW_SET64) &&
+                ir_row_hoisted_param(meta, ir_resolve(tape, arg0));
+            if !hoisted_h {
+                ir_text("  guard.handle ");
+                ir_value(tape, arg0);
+                ir_text(" ;; implicit\n");
+                meta[6] = meta[6] + 1;
+            }
+            ir_text("  guard.bounds ");
             ir_value(tape, arg0);
             ir_text(", ");
             ir_value(tape, arg1);
             ir_text(" ;; implicit\n");
-            meta[6] = meta[6] + 2;
-        } else if svc == 11 || svc == 15 || svc == 25 || svc == 26 {
-            ir_text("  guard.handle ");
-            ir_value(tape, arg0);
-            ir_text(" ;; implicit\n  guard.capacity ");
-            ir_value(tape, arg0);
-            ir_text(" ;; implicit\n");
-            meta[6] = meta[6] + 2;
-        } else if svc >= 27 && svc <= 30 {
-            ir_text("  guard.ref ");
+            meta[6] = meta[6] + 1;
+        } else if svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+            svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64 {
+            let hoisted_h = (svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64) &&
+                ir_row_hoisted_param(meta, ir_resolve(tape, arg0));
+            if !hoisted_h {
+                ir_text("  guard.handle ");
+                ir_value(tape, arg0);
+                ir_text(" ;; implicit\n");
+                meta[6] = meta[6] + 1;
+            }
+            ir_text("  guard.capacity ");
             ir_value(tape, arg0);
             ir_text(" ;; implicit\n");
             meta[6] = meta[6] + 1;
+        } else if svc >= SVC_REF_GET32 && svc <= SVC_REF_SET64 {
+            if !ir_row_hoisted_param(meta, ir_resolve(tape, arg0)) {
+                ir_text("  guard.ref ");
+                ir_value(tape, arg0);
+                ir_text(" ;; implicit\n");
+                meta[6] = meta[6] + 1;
+            }
         } else if svc == 35 {
             ir_text("  guard.task_limit ;; implicit\n");
             meta[6] = meta[6] + 1;
@@ -1529,6 +1665,23 @@ fn ir_dump_function(module: Words, fn_row: U32, preserve: Bool, show_guards: Boo
         if has_frame {
             ir_text("  guard.frame ;; prologue\n");
             meta[6] = meta[6] + 1;
+        }
+        if !preserve && !freestanding_module(module) {
+            ir_mark_hoisted_params(module, tape, meta);
+            row = 7;
+            while row < tape.length {
+                if tape[row] == OP_PARAM && ir_row_hoisted_param(meta, row) {
+                    if element_reference(tape[row + 6]) {
+                        ir_text("  guard.ref $");
+                    } else {
+                        ir_text("  guard.handle $");
+                    }
+                    ir_u32(row / 7);
+                    ir_text(" ;; hoisted\n");
+                    meta[6] = meta[6] + 1;
+                }
+                row = row + 7;
+            }
         }
     }
 
