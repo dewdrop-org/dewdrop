@@ -66,6 +66,7 @@ export fn dd_first_byte(address: U64) -> U32 { raw_load8(address) }
 - **Bit reinterpretation:** Signed and floating interpretations use equal-width `i32_from_bits`, `i64_from_bits`, `f32_from_bits`, `f64_from_bits`, and their inverse `*_bits` intrinsics. Narrow signed loads sign-extend in Dew before reinterpreting; floating loads and stores compose raw integer access with bit casts and preserve payload bits.
 - **Unchecked unsigned division:** `u32_div_nonzero` and `u32_rem_nonzero` take two `U32` operands and emit native/Wasm unsigned division or remainder instructions without inserting a managed numeric trap. Trusted callers (such as the checked runtime after validating zero/overflow) must establish that the divisor is nonzero; a zero divisor has no portable result or diagnostic under the raw contract.
 - **Linux thread identity:** `linux_thread_key` (`() -> U64`, freestanding Linux units) reads the per-thread key installed by Linux entry and worker adapters: `fs:0` on x86-64, `TPIDR_EL0` on AArch64, and `tp` on RV64. The checked runtime compares this key against the recorded owner before accessing state.
+- **Per-hart anchor intrinsics (`dew.raw`):** Freestanding native units (including `-Dos=none -Dprofile=kernel`) may declare architecture-specific per-hart pointer accessors (`() -> U64` for `*_get` and `(U64) -> Unit` for `*_set`): `per_hart_tp_get`/`per_hart_tp_set` (`mv a0, tp` / `mv tp, a0`) and `per_hart_sscratch_get`/`per_hart_sscratch_set` (`csrrs a0, sscratch, zero` / `csrrw zero, sscratch, a0`) on RV64; `per_hart_gs_get`/`per_hart_gs_set` (`movq %gs:0, %rax` / `movq %rdi, %gs:0`) and `per_hart_fs_get`/`per_hart_fs_set` (`movq %fs:0, %rax` / `movq %rdi, %fs:0`) on x86-64; and `per_hart_tpidr_el0_get`/`per_hart_tpidr_el0_set` and `per_hart_tpidr_el1_get`/`per_hart_tpidr_el1_set` (`mrs`/`msr`) on AArch64. Declarations for a mismatched architecture or Wasm fail compile-time validation.
 - **Bulk memory:**
   - *Native:* `memcpy` requires non-overlapping spans; `memmove` handles either direction of overlap; `memset` truncates the fill byte and supports zeroing. A zero count performs no memory access.
   - *Wasm:* Uses bulk-memory range checks (including zero-length offsets at the end of memory). `move` handles overlap within runtime memory (memory 0); `fill` writes runtime memory; `copy_from_application` and `copy_to_application` encode distinct memory indices in `memory.copy` destination/source order; `application_load8` and `application_store8` explicitly select memory 1. Both memories start at 1 page; `*_size` and `*_grow` return page counts (`*_grow` returns all-ones on failure and leaves memory unchanged). Releasing a scratch allocation makes its page reusable.
@@ -92,6 +93,50 @@ Exchange and CAS return the observed value. CAS retries an unsuccessful store-co
   - *Linux:* Workers publish results with a release store and wake a private futex; waiters pass the expected old word into the kernel and recheck after wakeup. Join loads the kernel-cleared TID (`CHILD_CLEARTID`) with acquire ordering and retries after interrupted waits, changed values, or spurious wakes. The kernel clears and wakes the shared futex on child exit; the stack and its 64 KiB guard are reclaimed only after that clear. A terminal wait error exits while the stack is still live.
   - *macOS & Windows:* Use pthread or Win32 join and check the publication word under a mutex or SRW lock before condition waits, rechecking after spurious wakeups.
   - *Wasm:* Remains serial with no shared-memory or atomic wait support.
+
+---
+
+## Per-Hart Freestanding Scratch Context
+
+Multi-hart / SMP freestanding kernels (`-Dos=none -Dprofile=kernel`) have no OS TLS, `mmap`, or worker pool, so sharing a single global `dd_checked_state` across CPUs is unsound. Dewdrop provides a configurable per-hart context anchor selected at compile time via `-Dper_hart=<mode>` that binds each hart's activation scratch slots and bounded recursion-depth counter to its own caller-owned context buffer with zero global mutable state.
+
+### Anchor Modes (`-Dper_hart=<mode>`)
+
+| Mode | Target | Read lowering | Write lowering | Notes |
+| --- | --- | --- | --- | --- |
+| `-Dper_hart=tp` | RV64 | `mv a0, tp` (`0x00020513`) | `mv tp, a0` (`0x00050213`) | Default RV64 kernel per-hart register; `tp` (`x4`) is never allocated by RV64 codegen. |
+| `-Dper_hart=sscratch` | RV64 | `csrrs a0, sscratch, zero` (`0x14002573`) | `csrrw zero, sscratch, a0` (`0x14051073`) | S-mode supervisor scratch CSR (`0x140`); requires S-mode privilege at runtime. |
+| `-Dper_hart=gs` | x86-64 | `movq %gs:0, %rax` | `movq %rdi, %gs:0` | Kernel per-CPU GS segment slot at offset `0`; boot code initializes `IA32_GS_BASE` (`0xC0000101`) or `arch_prctl(ARCH_SET_GS)` to a writable per-CPU area. (Not for Windows userspace where `%gs:0` is OS-owned TEB/NT_TIB.) |
+| `-Dper_hart=fs` | x86-64 | `movq %fs:0, %rax` | `movq %rdi, %fs:0` | FS segment slot at offset `0`; boot code initializes `IA32_FS_BASE` (`0xC0000100`) or `arch_prctl(ARCH_SET_FS)`. |
+| `-Dper_hart=tpidr_el0` | AArch64 | `mrs x0, tpidr_el0` (`0xd53bd040`) | `msr tpidr_el0, x0` (`0xd51bd040`) | EL0/EL1 thread ID register. |
+| `-Dper_hart=tpidr_el1` | AArch64 | `mrs x0, tpidr_el1` (`0xd538d080`) | `msr tpidr_el1, x0` (`0xd518d080`) | EL1 privileged thread ID register. |
+| `-Dper_hart=hook` | Any native | `extern "dew.platform"` `ddf_per_hart_context_get() -> U64` | `extern "dew.platform"` `ddf_per_hart_context_set(U64) -> Unit` | Custom BSP / hypervisor platform hook; only these two platform symbols remain undefined in the object. |
+
+### Freestanding Kernel Module (`runtime/foundation/per_hart_scratch.dew`)
+
+Compile `runtime/foundation/per_hart_scratch.dew` directly into a `-Dos=none -Dprofile=kernel -Dper_hart=<mode>` build (zero `dd_*` symbols, zero `UND` symbols outside `hook` mode, zero FP/SIMD instructions, zero dynamic allocation):
+
+- **Binary-compatible context layout:** Uses the same header and 32-byte slot offsets as [`runtime/checked/layout.md`](../runtime/checked/layout.md):
+  - `+0`: `U32` `scratch_top` (LIFO activation scratch watermark)
+  - `+8`: `U32` `recur_depth` (bounded recursion depth `0..256`)
+  - `+48`: `U64` `owner_key` (self-anchor validation tag equal to the context base address)
+  - `+384..415`: per-hart geometry metadata (`slot_limit`, `inline_bytes`, `hart_id`, `data_offset`, `total_bytes`) stored in the unused checked-header gap so full contexts remain layout-compatible with `runtime/checked/`
+  - `+512`: `slot_limit` 32-byte scratch slot descriptors followed by 64-byte-aligned inline buffers
+- **Two sizing tiers:**
+  - *Compact kernel context* (`4096 <= total_bytes < 107008`, e.g., one 4 KiB page per hart): allocates `floor((total_bytes - 512) / 96)` rounded down to an even count (up to 256) of 64-byte-aligned inline slots (16 `U32` words or 64 bytes each; 36 slots in 4 KiB).
+  - *Full checked-layout context* (`total_bytes >= 107008`, or `369152` when also hosting arena slots): 256 scratch slots with the standard tiered inline buffers (`64 × 1024 B` at `+16896` and `192 × 128 B` at `+82432`).
+- **Lifecycle, SMP, and trap/ISR re-entrancy:**
+  - `ddf_hart_context_init(context, total_bytes, hart_id) -> Bool` validates 64-byte alignment, non-null base, minimum size (`>= 4096`), and no address wraparound, zeroes the context, and writes geometry metadata without mutating the calling hart's anchor (so the boot hart can initialize all secondary harts before booting them).
+  - `ddf_hart_context_bind(context) -> U64` validates `context` (or accepts `0` to unbind), writes the hardware anchor, and returns the previous anchor pointer so nested trap/ISR handlers can save the interrupted context, bind a distinct ISR-local scratch context, run, verify `ddf_hart_check_balanced()`, and restore the previous context before returning. Trap/ISR handlers **must** bind a distinct ISR context (or mask interrupts) rather than re-entering an interrupted hart's active scratch context.
+  - Activation scratch operations (`ddf_hart_mark`, `ddf_hart_restore`, `ddf_hart_scratch_alloc`, `ddf_hart_scratch_alloc_bytes`, `ddf_hart_scratch_push32`/`get32`/`set32`, `ddf_hart_scratch_push8`/`get8`, `ddf_hart_scratch_len`/`cap`/`data`) and recursion accounting (`ddf_hart_recur_enter`, `ddf_hart_recur_leave`, `ddf_hart_recur_depth`, `ddf_hart_check_balanced`) validate the bound anchor and recompute slot buffer addresses from validated bounds, executing `hardware_trap` on any violation.
+
+### Opt-In Checked Runtime Integration (`runtime/checked/`)
+
+When `-Dper_hart=<mode>` is omitted, all default Linux, macOS, Windows, and Wasm checked-runtime builds remain byte-for-byte unchanged with zero overhead. When `-Dper_hart=<mode>` is explicitly supplied (with `tasks_enabled != "true"`):
+
+- `runtime/checked/lifecycle.dew` resolves `checked_context()` and `checked_context_or_zero()` directly from the per-hart anchor instead of `dd_checked_state`, trapping with reason `19` if unbound or misaligned, and exports `dd_per_hart_bind(context) -> Address` (enforcing 64-byte alignment) and `dd_per_hart_current() -> Address`. If `-Dtasks_enabled=true` is also set, the task executor takes precedence (including owner-thread-only `dd_callback` permits).
+- `runtime/checked/linux.dew` disables the single-owner global slab cache (`use_owner_scratch() == false`, `checked_finish_scratch` no-op) so concurrent harts never race on `dd_checked_state + LINUX_CONTEXT_BYTES`.
+- **Host ownership contract:** Opt-in `-Dper_hart=<mode>` in `runtime/checked/` is intended for custom multi-hart hosts that own `_start` and bind 64-byte-aligned 369,152-byte zeroed contexts via `dd_per_hart_bind` (not standard Linux `entries.S`/`dd_main` binaries where `%fs:0`/`tp`/`tpidr_el0` holds the Linux TLS TCB). Do not combine `-Dper_hart=<mode>` with single-hart `-Dbench_stats=true`, and pass one of the exact mode strings above (`tp`, `sscratch`, `gs`, `fs`, `tpidr_el0`, `tpidr_el1`, `hook`).
 
 ---
 

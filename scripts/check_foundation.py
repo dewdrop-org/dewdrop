@@ -76,12 +76,26 @@ def check_rejections(compiler, self_hosted, work):
         ('freestanding;\nextern "dew.platform" { fn alias() -> U32 = "entry"; }\n'
          'export fn entry() -> U32 { alias() }\n', b"resolves back"),
         ('freestanding;\nextern "dew.raw" { fn key() -> U32 = "linux_thread_key"; }\n', b"invalid raw"),
+        ('freestanding;\nextern "dew.raw" { fn g() -> U32 = "per_hart_gs_get"; }\n', b"invalid raw"),
+        ('freestanding;\nextern "dew.raw" { fn g(x: U64) -> U64 = "per_hart_gs_get"; }\n', b"invalid raw"),
+        ('freestanding;\nextern "dew.raw" { fn s(v: U32) -> Unit = "per_hart_gs_set"; }\n', b"invalid raw"),
+        ('freestanding;\nextern "dew.raw" { fn s(v: U64) -> U64 = "per_hart_gs_set"; }\n', b"invalid raw"),
+        ('freestanding;\nextern "dew.raw" { fn s() -> Unit = "per_hart_fs_set"; }\n', b"invalid raw"),
     ]
     linux_options = ("-Dtarget=x86_64", "-Dos=linux")
     cases = [(example, reason, linux_options) for example, reason in examples]
     thread_key = 'freestanding;\nextern "dew.raw" { fn key() -> U64 = "linux_thread_key"; }\n'
     cases.extend((thread_key, b"unsupported", options) for options in (
         ("-Dtarget=x86_64", "-Dos=windows"), ("-Dtarget=wasm32-wasi",),
+    ))
+    cases.extend((
+        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_tp_get"; }\n', b"unsupported", ("-Dtarget=x86_64", "-Dos=none")),
+        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_sscratch_get"; }\n', b"unsupported", ("-Dtarget=x86_64", "-Dos=none")),
+        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_gs_get"; }\n', b"unsupported", ("-Dtarget=riscv64", "-Dos=none")),
+        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_fs_get"; }\n', b"unsupported", ("-Dtarget=aarch64", "-Dos=none")),
+        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_tpidr_el0_get"; }\n', b"unsupported", ("-Dtarget=x86_64", "-Dos=none")),
+        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_tp_get"; }\n', b"unsupported", ("-Dtarget=wasm32-wasi",)),
+        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_gs_get"; }\n', b"unsupported", ("-Dtarget=wasm32-wasi",)),
     ))
     for index, (example, reason, options) in enumerate(cases):
         source = work / f"reject-{index}.input.dew"

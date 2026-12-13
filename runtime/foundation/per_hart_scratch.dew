@@ -1,0 +1,372 @@
+// Freestanding per-hart scratch context and bounded recursion accounting.
+// Zero global mutable state, zero OS/TLS dependencies, zero dd_* symbols,
+// zero FP/SIMD usage. Anchors all activation scratch slots and recursion depth
+// through the CPU/hart register or platform hook selected by -Dper_hart=<mode>.
+//
+// Supported -Dper_hart modes:
+//   RV64:    -Dper_hart=tp | -Dper_hart=sscratch
+//   x86-64:  -Dper_hart=gs | -Dper_hart=fs
+//   AArch64: -Dper_hart=tpidr_el0 | -Dper_hart=tpidr_el1
+//   Custom:  -Dper_hart=hook  (binds ddf_per_hart_context_get / _set)
+
+extern "dew.raw" {
+    fn hart_raw_load8(address: U64) -> U32 = "load8";
+    fn hart_raw_load32(address: U64) -> U32 = "load32";
+    fn hart_raw_load64(address: U64) -> U64 = "load64";
+    fn hart_raw_store8(address: U64, value: U32) -> Unit = "store8";
+    fn hart_raw_store32(address: U64, value: U32) -> Unit = "store32";
+    fn hart_raw_store64(address: U64, value: U64) -> Unit = "store64";
+    fn hart_trap() -> Unit = "hardware_trap";
+}
+
+#feature(per_hart == "tp")
+extern "dew.raw" {
+    fn hart_anchor_get() -> U64 = "per_hart_tp_get";
+    fn hart_anchor_set(context: U64) -> Unit = "per_hart_tp_set";
+}
+
+#feature(per_hart == "sscratch")
+extern "dew.raw" {
+    fn hart_anchor_get() -> U64 = "per_hart_sscratch_get";
+    fn hart_anchor_set(context: U64) -> Unit = "per_hart_sscratch_set";
+}
+
+#feature(per_hart == "gs")
+extern "dew.raw" {
+    fn hart_anchor_get() -> U64 = "per_hart_gs_get";
+    fn hart_anchor_set(context: U64) -> Unit = "per_hart_gs_set";
+}
+
+#feature(per_hart == "fs")
+extern "dew.raw" {
+    fn hart_anchor_get() -> U64 = "per_hart_fs_get";
+    fn hart_anchor_set(context: U64) -> Unit = "per_hart_fs_set";
+}
+
+#feature(per_hart == "tpidr_el0")
+extern "dew.raw" {
+    fn hart_anchor_get() -> U64 = "per_hart_tpidr_el0_get";
+    fn hart_anchor_set(context: U64) -> Unit = "per_hart_tpidr_el0_set";
+}
+
+#feature(per_hart == "tpidr_el1")
+extern "dew.raw" {
+    fn hart_anchor_get() -> U64 = "per_hart_tpidr_el1_get";
+    fn hart_anchor_set(context: U64) -> Unit = "per_hart_tpidr_el1_set";
+}
+
+#feature(per_hart == "hook")
+extern "dew.platform" {
+    fn hart_anchor_get() -> U64 = "ddf_per_hart_context_get";
+    fn hart_anchor_set(context: U64) -> Unit = "ddf_per_hart_context_set";
+}
+
+// Header and slot offsets match runtime/checked/layout.md.
+// Per-hart geometry metadata lives in the unused 384..415 header range
+// so full 107008/369152-byte contexts stay binary-compatible with checked contexts.
+const HART_OFF_SCRATCH_TOP: U64 = 0
+const HART_OFF_ARENA_TOP: U64 = 4
+const HART_OFF_RECUR_DEPTH: U64 = 8
+const HART_OFF_CALLBACK_DEPTH: U64 = 12
+const HART_OFF_OWNER_KEY: U64 = 48
+const HART_OFF_SLOT_LIMIT: U64 = 384
+const HART_OFF_INLINE_BYTES: U64 = 388
+const HART_OFF_HART_ID: U64 = 392
+const HART_OFF_DATA_OFFSET: U64 = 400
+const HART_OFF_TOTAL_BYTES: U64 = 408
+const HART_OFF_SLOTS: U64 = 512
+
+const HART_FULL_LARGE_DATA_OFF: U64 = 16896
+const HART_FULL_SMALL_DATA_OFF: U64 = 82432
+const HART_FULL_SCRATCH_BYTES: U64 = 107008
+const HART_MIN_COMPACT_BYTES: U64 = 4096
+const HART_COMPACT_INLINE_BYTES: U32 = 64
+const HART_MAX_SLOTS: U32 = 256
+const HART_MAX_RECUR_DEPTH: U32 = 256
+
+const HART_SLOT_BYTES_FLAG: U32 = 536870912
+const HART_SLOT_OBSERVED_FLAG: U32 = 1073741824
+const HART_SLOT_GEN_MASK: U32 = 16777215
+
+fn hart_zero_bytes(base: U64, count: U64) -> Unit {
+    var at = 0u64;
+    let end8 = count & 18446744073709551608u64;
+    while at < end8 {
+        hart_raw_store64(base + at, 0u64);
+        at = at + 8u64;
+    }
+    while at < count {
+        hart_raw_store8(base + at, 0u32);
+        at = at + 1u64;
+    }
+}
+
+fn hart_valid_context(context: U64) -> Bool {
+    if context == 0u64 || (context & 63u64) != 0u64 ||
+        context > 18446744073709551615u64 - HART_MIN_COMPACT_BYTES { return false; }
+    if hart_raw_load64(context + HART_OFF_OWNER_KEY) != context { return false; }
+    let limit = hart_raw_load32(context + HART_OFF_SLOT_LIMIT);
+    if limit == 0u32 || limit > HART_MAX_SLOTS { return false; }
+    let total = hart_raw_load64(context + HART_OFF_TOTAL_BYTES);
+    if total < HART_MIN_COMPACT_BYTES { return false; }
+    if total > 18446744073709551615u64 - context { return false; }
+    let inline_bytes = hart_raw_load32(context + HART_OFF_INLINE_BYTES);
+    if inline_bytes == 0u32 {
+        return total >= HART_FULL_SCRATCH_BYTES && limit == HART_MAX_SLOTS;
+    }
+    if inline_bytes != HART_COMPACT_INLINE_BYTES { return false; }
+    let data_off = hart_raw_load64(context + HART_OFF_DATA_OFFSET);
+    if (data_off & 63u64) != 0u64 { return false; }
+    let slots_end = HART_OFF_SLOTS + (u32_pair(limit, 0) << 5);
+    if data_off < slots_end { return false; }
+    let data_bytes = u32_pair(limit, 0) << 6;
+    data_off <= total && data_bytes <= total - data_off
+}
+
+fn hart_context() -> U64 {
+    let context = hart_anchor_get();
+    if !hart_valid_context(context) { hart_trap(); }
+    context
+}
+
+fn hart_slot_storage(context: U64, handle: U32) -> U64 {
+    let inline_bytes = hart_raw_load32(context + HART_OFF_INLINE_BYTES);
+    if inline_bytes == 0u32 {
+        if handle < 64u32 {
+            return context + HART_FULL_LARGE_DATA_OFF + (u32_pair(handle, 0) << 10);
+        }
+        return context + HART_FULL_SMALL_DATA_OFF + (u32_pair(handle - 64u32, 0) << 7);
+    }
+    context + hart_raw_load64(context + HART_OFF_DATA_OFFSET) + (u32_pair(handle, 0) << 6)
+}
+
+fn hart_slot_cap_limit(context: U64, handle: U32, is_bytes: Bool) -> U32 {
+    let inline_bytes = hart_raw_load32(context + HART_OFF_INLINE_BYTES);
+    if inline_bytes == 0u32 {
+        if handle < 64u32 {
+            return if is_bytes { 960u32 } else { 256u32 };
+        }
+        return if is_bytes { 64u32 } else { 8u32 };
+    }
+    if is_bytes { 64u32 } else { 16u32 }
+}
+
+fn hart_slot_at(context: U64, handle: U32) -> U64 {
+    let top = hart_raw_load32(context + HART_OFF_SCRATCH_TOP);
+    let limit = hart_raw_load32(context + HART_OFF_SLOT_LIMIT);
+    if top > limit || handle >= top { hart_trap(); }
+    context + HART_OFF_SLOTS + (u32_pair(handle, 0) << 5)
+}
+
+// Initialize a caller-owned, 64-byte-aligned per-hart scratch context buffer.
+// Does not bind the current CPU's hardware anchor so the boot hart can
+// initialize secondary harts' contexts before bringing them online.
+export fn ddf_hart_context_init(context: U64, total_bytes: U64, hart_id: U64) -> Bool {
+    if context == 0u64 || (context & 63u64) != 0u64 { return false; }
+    if total_bytes < HART_MIN_COMPACT_BYTES { return false; }
+    if total_bytes > 18446744073709551615u64 - context { return false; }
+    if total_bytes >= HART_FULL_SCRATCH_BYTES {
+        hart_zero_bytes(context, HART_FULL_SCRATCH_BYTES);
+        hart_raw_store32(context + HART_OFF_SLOT_LIMIT, HART_MAX_SLOTS);
+        hart_raw_store32(context + HART_OFF_INLINE_BYTES, 0u32);
+        hart_raw_store64(context + HART_OFF_HART_ID, hart_id);
+        hart_raw_store64(context + HART_OFF_DATA_OFFSET, HART_FULL_LARGE_DATA_OFF);
+        hart_raw_store64(context + HART_OFF_TOTAL_BYTES, total_bytes);
+        hart_raw_store64(context + HART_OFF_OWNER_KEY, context);
+        return true;
+    }
+    // Compact layout: each slot uses 32B descriptor + 64B inline buffer = 96B.
+    // Stepping by 2 slots keeps data_offset (512 + slots * 32) 64-byte aligned.
+    var slots = 0u32;
+    while slots + 2u32 <= HART_MAX_SLOTS {
+        let next = slots + 2u32;
+        let needed = HART_OFF_SLOTS + u32_pair(next, 0) * 96u64;
+        if needed > total_bytes { break; }
+        slots = next;
+    }
+    if slots == 0u32 { return false; }
+    let data_offset = HART_OFF_SLOTS + (u32_pair(slots, 0) << 5);
+    let init_bytes = data_offset + (u32_pair(slots, 0) << 6);
+    hart_zero_bytes(context, init_bytes);
+    hart_raw_store32(context + HART_OFF_SLOT_LIMIT, slots);
+    hart_raw_store32(context + HART_OFF_INLINE_BYTES, HART_COMPACT_INLINE_BYTES);
+    hart_raw_store64(context + HART_OFF_HART_ID, hart_id);
+    hart_raw_store64(context + HART_OFF_DATA_OFFSET, data_offset);
+    hart_raw_store64(context + HART_OFF_TOTAL_BYTES, total_bytes);
+    hart_raw_store64(context + HART_OFF_OWNER_KEY, context);
+    true
+}
+
+// Bind a validated context (or 0 to unbind) to the calling hart's anchor.
+// Returns the previous anchor value so trap/ISR handlers can save & restore.
+export fn ddf_hart_context_bind(context: U64) -> U64 {
+    let previous = hart_anchor_get();
+    if context != 0u64 && !hart_valid_context(context) { hart_trap(); }
+    hart_anchor_set(context);
+    previous
+}
+
+export fn ddf_hart_context_current() -> U64 { hart_anchor_get() }
+
+export fn ddf_hart_id() -> U64 { hart_raw_load64(hart_context() + HART_OFF_HART_ID) }
+
+export fn ddf_hart_slot_limit() -> U32 { hart_raw_load32(hart_context() + HART_OFF_SLOT_LIMIT) }
+
+export fn ddf_hart_mark() -> U32 { hart_raw_load32(hart_context() + HART_OFF_SCRATCH_TOP) }
+
+export fn ddf_hart_restore(mark: U32) -> U32 {
+    let context = hart_context();
+    var top = hart_raw_load32(context + HART_OFF_SCRATCH_TOP);
+    let limit = hart_raw_load32(context + HART_OFF_SLOT_LIMIT);
+    if top > limit || mark > top { hart_trap(); }
+    if mark == top { return 0u32; }
+    while top != mark {
+        top = top - 1u32;
+        let slot = context + HART_OFF_SLOTS + (u32_pair(top, 0) << 5);
+        hart_raw_store32(slot + 8u64, 0u32);
+        let is_bytes = (hart_raw_load32(slot + 4u64) & HART_SLOT_BYTES_FLAG) != 0u32;
+        let max_cap = hart_slot_cap_limit(context, top, is_bytes);
+        let used = hart_raw_load32(slot);
+        let bounded = if used > max_cap { max_cap } else { used };
+        if bounded != 0u32 {
+            let nbytes = if is_bytes { u32_pair(bounded, 0) } else { u32_pair(bounded, 0) << 2 };
+            hart_zero_bytes(hart_slot_storage(context, top), nbytes);
+        }
+        hart_raw_store32(slot, 0u32);
+        hart_raw_store32(context + HART_OFF_SCRATCH_TOP, top);
+    }
+    0u32
+}
+
+fn hart_alloc_slot(is_bytes: Bool) -> U32 {
+    let context = hart_context();
+    let handle = hart_raw_load32(context + HART_OFF_SCRATCH_TOP);
+    let limit = hart_raw_load32(context + HART_OFF_SLOT_LIMIT);
+    if handle >= limit { hart_trap(); }
+    let slot = context + HART_OFF_SLOTS + (u32_pair(handle, 0) << 5);
+    let state = hart_raw_load32(slot + 4u64);
+    var gen = state & HART_SLOT_GEN_MASK;
+    if (state & HART_SLOT_OBSERVED_FLAG) != 0u32 {
+        if gen >= 16777214u32 { hart_trap(); }
+        gen = gen + 1u32;
+        hart_raw_store32(slot + 8u64, 0u32);
+    }
+    let flags = if is_bytes { HART_SLOT_BYTES_FLAG } else { 0u32 };
+    hart_raw_store32(slot + 4u64, gen | flags);
+    hart_raw_store32(slot, 0u32);
+    hart_raw_store32(slot + 12u64, hart_slot_cap_limit(context, handle, is_bytes));
+    hart_raw_store64(slot + 16u64, hart_slot_storage(context, handle));
+    hart_raw_store64(slot + 24u64, 0u64);
+    hart_raw_store32(context + HART_OFF_SCRATCH_TOP, handle + 1u32);
+    handle
+}
+
+export fn ddf_hart_scratch_alloc() -> U32 { hart_alloc_slot(false) }
+
+export fn ddf_hart_scratch_alloc_bytes() -> U32 { hart_alloc_slot(true) }
+
+export fn ddf_hart_scratch_len(handle: U32) -> U32 {
+    let context = hart_context();
+    let slot = hart_slot_at(context, handle);
+    let is_bytes = (hart_raw_load32(slot + 4u64) & HART_SLOT_BYTES_FLAG) != 0u32;
+    let max_cap = hart_slot_cap_limit(context, handle, is_bytes);
+    let len = hart_raw_load32(slot);
+    if len > max_cap { hart_trap(); }
+    len
+}
+
+export fn ddf_hart_scratch_cap(handle: U32) -> U32 {
+    let context = hart_context();
+    let slot = hart_slot_at(context, handle);
+    let is_bytes = (hart_raw_load32(slot + 4u64) & HART_SLOT_BYTES_FLAG) != 0u32;
+    hart_slot_cap_limit(context, handle, is_bytes)
+}
+
+export fn ddf_hart_scratch_data(handle: U32) -> U64 {
+    let context = hart_context();
+    let _ = hart_slot_at(context, handle);
+    hart_slot_storage(context, handle)
+}
+
+export fn ddf_hart_scratch_push32(handle: U32, value: U32) -> U32 {
+    let context = hart_context();
+    let slot = hart_slot_at(context, handle);
+    if (hart_raw_load32(slot + 4u64) & HART_SLOT_BYTES_FLAG) != 0u32 { hart_trap(); }
+    let len = hart_raw_load32(slot);
+    let max_cap = hart_slot_cap_limit(context, handle, false);
+    if len >= max_cap { hart_trap(); }
+    let base = hart_slot_storage(context, handle);
+    hart_raw_store32(base + (u32_pair(len, 0) << 2), value);
+    hart_raw_store32(slot, len + 1u32);
+    len
+}
+
+export fn ddf_hart_scratch_get32(handle: U32, index: U32) -> U32 {
+    let context = hart_context();
+    let slot = hart_slot_at(context, handle);
+    if (hart_raw_load32(slot + 4u64) & HART_SLOT_BYTES_FLAG) != 0u32 { hart_trap(); }
+    let len = hart_raw_load32(slot);
+    let max_cap = hart_slot_cap_limit(context, handle, false);
+    if len > max_cap || index >= len { hart_trap(); }
+    hart_raw_load32(hart_slot_storage(context, handle) + (u32_pair(index, 0) << 2))
+}
+
+export fn ddf_hart_scratch_set32(handle: U32, index: U32, value: U32) -> U32 {
+    let context = hart_context();
+    let slot = hart_slot_at(context, handle);
+    if (hart_raw_load32(slot + 4u64) & HART_SLOT_BYTES_FLAG) != 0u32 { hart_trap(); }
+    let len = hart_raw_load32(slot);
+    let max_cap = hart_slot_cap_limit(context, handle, false);
+    if len > max_cap || index >= len { hart_trap(); }
+    hart_raw_store32(hart_slot_storage(context, handle) + (u32_pair(index, 0) << 2), value);
+    value
+}
+
+export fn ddf_hart_scratch_push8(handle: U32, value: U32) -> U32 {
+    let context = hart_context();
+    let slot = hart_slot_at(context, handle);
+    if (hart_raw_load32(slot + 4u64) & HART_SLOT_BYTES_FLAG) == 0u32 { hart_trap(); }
+    let len = hart_raw_load32(slot);
+    let max_cap = hart_slot_cap_limit(context, handle, true);
+    if len >= max_cap { hart_trap(); }
+    let base = hart_slot_storage(context, handle);
+    hart_raw_store8(base + u32_pair(len, 0), value);
+    hart_raw_store32(slot, len + 1u32);
+    len
+}
+
+export fn ddf_hart_scratch_get8(handle: U32, index: U32) -> U32 {
+    let context = hart_context();
+    let slot = hart_slot_at(context, handle);
+    if (hart_raw_load32(slot + 4u64) & HART_SLOT_BYTES_FLAG) == 0u32 { hart_trap(); }
+    let len = hart_raw_load32(slot);
+    let max_cap = hart_slot_cap_limit(context, handle, true);
+    if len > max_cap || index >= len { hart_trap(); }
+    hart_raw_load8(hart_slot_storage(context, handle) + u32_pair(index, 0))
+}
+
+export fn ddf_hart_recur_enter() -> U32 {
+    let context = hart_context();
+    let level = hart_raw_load32(context + HART_OFF_RECUR_DEPTH);
+    if level >= HART_MAX_RECUR_DEPTH { hart_trap(); }
+    hart_raw_store32(context + HART_OFF_RECUR_DEPTH, level + 1u32);
+    level + 1u32
+}
+
+export fn ddf_hart_recur_leave() -> U32 {
+    let context = hart_context();
+    let level = hart_raw_load32(context + HART_OFF_RECUR_DEPTH);
+    if level == 0u32 { hart_trap(); }
+    hart_raw_store32(context + HART_OFF_RECUR_DEPTH, level - 1u32);
+    level - 1u32
+}
+
+export fn ddf_hart_recur_depth() -> U32 {
+    hart_raw_load32(hart_context() + HART_OFF_RECUR_DEPTH)
+}
+
+export fn ddf_hart_check_balanced() -> Bool {
+    let context = hart_context();
+    hart_raw_load32(context + HART_OFF_SCRATCH_TOP) == 0u32 &&
+        hart_raw_load32(context + HART_OFF_RECUR_DEPTH) == 0u32
+}
