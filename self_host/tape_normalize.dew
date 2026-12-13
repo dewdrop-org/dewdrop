@@ -35,6 +35,7 @@ const NORM_SCAN_STRIP: U32 = 1
 const NORM_SCAN_ALIAS: U32 = 2
 const NORM_SCAN_CTRL: U32 = 4
 const NORM_SCAN_DEBUG: U32 = 8
+const NORM_SCAN_TOMBSTONE: U32 = 16
 
 fn norm_row_index(row: U32) -> U32 {
     u32_high(u32_pair(row, 0) * ROW_DIV7_MAGIC)
@@ -154,33 +155,43 @@ fn norm_remap_addr(remap: Words, addr: U32, end: U32) -> U32 {
 fn norm_scan_summary(tape: Words) -> U32 {
     let end = tape.length;
     var flags = 0u32;
-    var row = TAPE_FIRST_ROW;
-    while row < end {
-        let op = tape[row];
-        if norm_is_alias_op(op) {
-            flags = flags | NORM_SCAN_STRIP | NORM_SCAN_ALIAS;
-        } else if op == OP_DEBUG {
-            flags = flags | NORM_SCAN_STRIP | NORM_SCAN_DEBUG;
-        } else if norm_is_frontend_dead_op(op) || op == OP_TOMBSTONE {
-            flags = flags | NORM_SCAN_STRIP;
-        } else if op == OP_EDGE || op == OP_PHI {
-            flags = flags | NORM_SCAN_CTRL;
-        } else if op == OP_EDGE_MOVE {
-            flags = flags | NORM_SCAN_CTRL;
-            let e = tape[row + 4];
-            let p = tape[row + 6];
-            if !norm_valid_row(e, end) || tape[e] != OP_EDGE ||
-                !norm_valid_row(p, end) || tape[p] != OP_PHI {
-                flags = flags | NORM_SCAN_STRIP;
+    var batch = TAPE_FIRST_ROW;
+    while batch < end {
+        var mask = tape_row_mask(tape, batch, NORM_SCAN_LOW_MASK, 0u64, U32_MAX);
+        var row = batch;
+        while mask != 0 {
+            if (mask & 1) != 0 {
+                let op = tape[row];
+                if norm_is_alias_op(op) {
+                    flags = flags | NORM_SCAN_STRIP | NORM_SCAN_ALIAS;
+                } else if op == OP_DEBUG {
+                    flags = flags | NORM_SCAN_STRIP | NORM_SCAN_DEBUG;
+                } else if op == OP_TOMBSTONE {
+                    flags = flags | NORM_SCAN_STRIP | NORM_SCAN_TOMBSTONE;
+                } else if norm_is_frontend_dead_op(op) {
+                    flags = flags | NORM_SCAN_STRIP;
+                } else if op == OP_EDGE || op == OP_PHI {
+                    flags = flags | NORM_SCAN_CTRL;
+                } else if op == OP_EDGE_MOVE {
+                    flags = flags | NORM_SCAN_CTRL;
+                    let e = tape[row + 4];
+                    let p = tape[row + 6];
+                    if !norm_valid_row(e, end) || tape[e] != OP_EDGE ||
+                        !norm_valid_row(p, end) || tape[p] != OP_PHI {
+                        flags = flags | NORM_SCAN_STRIP;
+                    }
+                } else if op == OP_SELECT {
+                    flags = flags | NORM_SCAN_CTRL;
+                    let p = tape[row + 3];
+                    if norm_valid_row(p, end) && (tape[p] == OP_ALIAS || tape[p] == OP_TOMBSTONE) {
+                        flags = flags | NORM_SCAN_STRIP;
+                    }
+                }
             }
-        } else if op == OP_SELECT {
-            flags = flags | NORM_SCAN_CTRL;
-            let p = tape[row + 3];
-            if norm_valid_row(p, end) && (tape[p] == OP_ALIAS || tape[p] == OP_TOMBSTONE) {
-                flags = flags | NORM_SCAN_STRIP;
-            }
+            mask = mask >> 1;
+            row = row + TAPE_STRIDE;
         }
-        row = row + TAPE_STRIDE;
+        batch = batch + ROW_MASK_BATCH_WORDS;
     }
     flags
 }
@@ -559,6 +570,7 @@ fn normalize_tape_with_debug(tape: Words, result: U32, dbg: Words) -> U32 {
     let has_alias = (scan_flags & NORM_SCAN_ALIAS) != 0;
     let has_ctrl = (scan_flags & NORM_SCAN_CTRL) != 0;
     let has_inline_dbg = (scan_flags & NORM_SCAN_DEBUG) != 0;
+    let has_tombstone = (scan_flags & NORM_SCAN_TOMBSTONE) != 0;
 
     let alias_buf: Array<U32> = [];
     let alias_root = &alias_buf;
@@ -788,50 +800,53 @@ fn normalize_tape_with_debug(tape: Words, result: U32, dbg: Words) -> U32 {
 
     // Phase 3: Rewrite value operands to canonical roots,
     // and track whether any kept row references a stripped OP_TOMBSTONE.
+    // When neither OP_ALIAS/OP_BOOL_PROOF nor OP_TOMBSTONE exists, Phase 3 is a no-op.
     var saw_tomb_ref = false;
-    row = TAPE_FIRST_ROW;
-    ri = 1u32;
-    while row < end {
-        let op = tape[row];
-        if (strip_flags[ri] & NORM_STATE_MASK) == NORM_KEEP {
-            if norm_is_alias_op(op) {
-                let raw_t = tape[row + 1];
-                if norm_valid_row(raw_t, end) && (strip_flags[norm_row_index(raw_t)] & NORM_STATE_MASK) == NORM_STRIP {
-                    tape[row + 1] = 0;
-                }
-            } else {
-                let vmask = norm_value_mask(tape, row, op);
-                var field = 1u32;
-                while (vmask >> field) != 0 {
-                    if (vmask & (1u32 << field)) != 0 {
-                        let resolved = norm_resolve_val(alias_root, has_alias, tape[row + field], end);
-                        tape[row + field] = resolved;
-                        if norm_valid_row(resolved, end) &&
-                            (strip_flags[norm_row_index(resolved)] & NORM_STATE_MASK) == NORM_STRIP &&
-                            tape[resolved] == OP_TOMBSTONE {
+    if has_alias || has_tombstone {
+        row = TAPE_FIRST_ROW;
+        ri = 1u32;
+        while row < end {
+            let op = tape[row];
+            if (strip_flags[ri] & NORM_STATE_MASK) == NORM_KEEP {
+                if norm_is_alias_op(op) {
+                    let raw_t = tape[row + 1];
+                    if norm_valid_row(raw_t, end) && (strip_flags[norm_row_index(raw_t)] & NORM_STATE_MASK) == NORM_STRIP {
+                        tape[row + 1] = 0;
+                    }
+                } else {
+                    let vmask = norm_value_mask(tape, row, op);
+                    var field = 1u32;
+                    while (vmask >> field) != 0 {
+                        if (vmask & (1u32 << field)) != 0 {
+                            let resolved = norm_resolve_val(alias_root, has_alias, tape[row + field], end);
+                            tape[row + field] = resolved;
+                            if has_tombstone && norm_valid_row(resolved, end) &&
+                                (strip_flags[norm_row_index(resolved)] & NORM_STATE_MASK) == NORM_STRIP &&
+                                tape[resolved] == OP_TOMBSTONE {
+                                saw_tomb_ref = true;
+                            }
+                        }
+                        field = field + 1;
+                    }
+                    if op == OP_CALL && tape[row + 5] >= U32_SIGN_BIT &&
+                        (tape[row + 6] < TY_VEC_FIRST || tape[row + 6] > TY_VEC_LAST) {
+                        let f = norm_resolve_val(alias_root, has_alias, tape[row + 5] & U32_LOW31_MASK, end);
+                        tape[row + 5] = U32_SIGN_BIT | f;
+                        if has_tombstone && norm_valid_row(f, end) &&
+                            (strip_flags[norm_row_index(f)] & NORM_STATE_MASK) == NORM_STRIP &&
+                            tape[f] == OP_TOMBSTONE {
                             saw_tomb_ref = true;
                         }
                     }
-                    field = field + 1;
-                }
-                if op == OP_CALL && tape[row + 5] >= U32_SIGN_BIT &&
-                    (tape[row + 6] < TY_VEC_FIRST || tape[row + 6] > TY_VEC_LAST) {
-                    let f = norm_resolve_val(alias_root, has_alias, tape[row + 5] & U32_LOW31_MASK, end);
-                    tape[row + 5] = U32_SIGN_BIT | f;
-                    if norm_valid_row(f, end) &&
-                        (strip_flags[norm_row_index(f)] & NORM_STATE_MASK) == NORM_STRIP &&
-                        tape[f] == OP_TOMBSTONE {
-                        saw_tomb_ref = true;
-                    }
                 }
             }
+            row = row + TAPE_STRIDE;
+            ri = ri + 1;
         }
-        row = row + TAPE_STRIDE;
-        ri = ri + 1;
     }
 
     let resolved_result = norm_resolve_val(alias_root, has_alias, result, end);
-    if norm_valid_row(resolved_result, end) &&
+    if has_tombstone && norm_valid_row(resolved_result, end) &&
         (strip_flags[norm_row_index(resolved_result)] & NORM_STATE_MASK) == NORM_STRIP &&
         tape[resolved_result] == OP_TOMBSTONE {
         saw_tomb_ref = true;

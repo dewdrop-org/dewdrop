@@ -20,10 +20,11 @@ from self_host_matrix import native_host_arch
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "fixtures"
 LINUX_PROBES = ("self-host-native.dew", "growable-arrays.dew")
-BYTE_PROBES = ("checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew", "checked/general_arrays_and_structs.dew", "checked/ref_hoist_soundness.dew", "checked/copy_elision.dew")
+BYTE_PROBES = ("checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew", "checked/general_arrays_and_structs.dew", "checked/ref_hoist_soundness.dew", "checked/copy_elision.dew", "checked/ro_agg_copy_elision.dew")
 GENERAL_ARRAYS_PROBE = "checked/general_arrays_and_structs.dew"
 REF_HOIST_PROBE = "checked/ref_hoist_soundness.dew"
 COPY_ELISION_PROBE = "checked/copy_elision.dew"
+RO_AGG_COPY_ELISION_PROBE = "checked/ro_agg_copy_elision.dew"
 REFERENCE_PROBE = "checked/reference-lifetime.dew"
 DIV_ZERO_TRAP = b"trap: division by zero\n"
 SIGNED_OVERFLOW_TRAP = b"trap: signed division overflow\n"
@@ -198,6 +199,36 @@ def verify_copy_elision(args, target, obj, subdir):
         assert rel_txt.read_bytes() == dbg_txt.read_bytes(), f"{target}: OP_DEBUG drift on copy_elision.dew"
 
 
+def verify_ro_agg_copy_elision(args, target, subdir):
+    ro_fns = ("ro_topdown_caller", "ro_topdown_callee", "ro_self_rec", "ro_mutual_a", "ro_mutual_b")
+    ir = execute(args.dew, f"-Dtarget={target}", "--dump-ir", FIXTURES / RO_AGG_COPY_ELISION_PROBE, capture=True).decode("utf-8", errors="replace")
+
+    def ir_section(name):
+        marker = f"func {name}:"
+        start = ir.find(marker)
+        assert start != -1, f"{target}: missing IR section {name}"
+        nxt = ir.find("\nfunc ", start + len(marker))
+        return ir[start:] if nxt == -1 else ir[start:nxt]
+
+    for fn in ro_fns:
+        sec = ir_section(fn)
+        assert "object.copy" not in sec, f"{target}/{fn}: expected 0 object.copy in IR:\n{sec}"
+
+    objcopy = shutil.which("llvm-objcopy") or (shutil.which("objcopy") if target == "x86_64" else None)
+    if objcopy:
+        rel_o = subdir / "ro_agg_rel.o"
+        dbg_o = subdir / "ro_agg_dbg.o"
+        with rel_o.open("wb") as stream:
+            subprocess.run((args.dew, f"-Dtarget={target}", "--opt=release", "--verify-after-each-pass", FIXTURES / RO_AGG_COPY_ELISION_PROBE),
+                           check=True, cwd=ROOT, stdout=stream, timeout=120)
+        with dbg_o.open("wb") as stream:
+            subprocess.run((args.dew, f"-Dtarget={target}", "--opt=release", "--debug-info=full", "--verify-after-each-pass", FIXTURES / RO_AGG_COPY_ELISION_PROBE),
+                           check=True, cwd=ROOT, stdout=stream, timeout=120)
+        rel_text = execute(objcopy, "--dump-section", ".text=/dev/stdout", rel_o, capture=True)
+        dbg_text = execute(objcopy, "--dump-section", ".text=/dev/stdout", dbg_o, capture=True)
+        assert rel_text == dbg_text, f"{target}: ro_agg_copy_elision --opt=release vs --debug-info=full .text mismatch"
+
+
 def check_native_target(args, work, runtime, target):
     emulator = ()
     if target != native_host_arch():
@@ -215,6 +246,8 @@ def check_native_target(args, work, runtime, target):
             verify_ref_hoist_and_cold_traps(args, target, obj, subdir)
         if fixture == COPY_ELISION_PROBE:
             verify_copy_elision(args, target, obj, subdir)
+        if fixture == RO_AGG_COPY_ELISION_PROBE:
+            verify_ro_agg_copy_elision(args, target, subdir)
         is_native_probe = fixture == "self-host-native.dew"
         variants = ((), ("-Dvectors_enabled=false",)) if name == "utf8" else ((),)
         for number, variant in enumerate(variants):

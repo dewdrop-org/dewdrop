@@ -684,3 +684,257 @@ fn elide_last_use_copies(tape: Words, module: Words, result_in: U32, dbg: Words)
     let rem_flags = ce_scan_remaining_flags(tape);
     u32_pair(new_result, CE_FLAG_CHANGED | rem_flags)
 }
+
+fn ce_ro_safe_between(tape: Words, row: U32, src: U32) -> Bool {
+    let op = tape[row];
+    if op == OP_OBJECT_COPY || op == OP_ARG_LINK || op == OP_SCRATCH_MARK ||
+        op == OP_CONST || op == OP_PARAM || op == OP_PARAM_U8 ||
+        op == OP_OBJECT_LOAD || op == OP_OBJECT_ALLOC || op == OP_OBJECT_ELIDED ||
+        op == OP_REBRAND || op == OP_ALIAS || op == OP_TOMBSTONE ||
+        op == OP_PLANNER_BARRIER || op == OP_BYTES_LITERAL ||
+        op == OP_U32_LOW || op == OP_U32_HIGH || op == OP_U32_PAIR ||
+        op == OP_U32_FROM_U8 || op == OP_U8_SHR_IMM ||
+        op == OP_BYTES_LEN || op == OP_BYTES_IS_NULL {
+        return true;
+    }
+    if op == OP_OBJECT_STORE {
+        return tape[row + 1] != src;
+    }
+    op >= OP_SCALAR_BIN_FIRST && !native_effect_op(op) && !packed_mem_op(op)
+}
+
+fn ce_cleanup_empty_call_marks_linear(tape: Words, module: Words) -> U32 {
+    let end = tape.length;
+    let n_rows = row_index(end);
+    let mark_uses_buf: Array<U32> = [];
+    let mark_uses = &mark_uses_buf;
+    append_zero_words(mark_uses, n_rows);
+
+    var r = TAPE_FIRST_ROW;
+    while r < end {
+        if tape[r] == OP_SCRATCH_RESTORE {
+            let m = tape[r + 1];
+            if ce_valid_row(m, end) && tape[m] == OP_SCRATCH_MARK {
+                let mi = row_index(m);
+                mark_uses[mi] = mark_uses[mi] + 1;
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    var removed = 0u32;
+    r = TAPE_FIRST_ROW;
+    while r < end {
+        if tape[r] == OP_SCRATCH_RESTORE {
+            let m = tape[r + 1];
+            if ce_valid_row(m, end) && m < r && tape[m] == OP_SCRATCH_MARK &&
+                mark_uses[row_index(m)] == 1u32 {
+                var ok = true;
+                var saw_elided_copy = false;
+                var scan = m + TAPE_STRIDE;
+                while scan < r {
+                    let sop = tape[scan];
+                    if sop == OP_ALIAS {
+                        saw_elided_copy = true;
+                    } else if sop == OP_ARG_LINK || sop == OP_TOMBSTONE || sop == OP_REBRAND || sop == OP_PLANNER_BARRIER {
+                        // Safe inert/metadata row between mark and restore (no control ops allowed).
+                    } else if sop == OP_CALL {
+                        let callee = tape[scan + 1];
+                        if module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                    scan = scan + TAPE_STRIDE;
+                }
+                if ok && saw_elided_copy {
+                    var k = 0u32;
+                    while k < TAPE_STRIDE {
+                        tape[m + k] = 0u32;
+                        tape[r + k] = 0u32;
+                        k = k + 1;
+                    }
+                    tape[m] = OP_TOMBSTONE;
+                    tape[r] = OP_TOMBSTONE;
+                    removed = removed + 1;
+                }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    removed
+}
+
+// Post-finish pass: strip redundant OP_OBJECT_COPY rows whose sole use is as a non-sret
+// argument to a proven MOD_EFFECT_RO_AGG callee, then clean up now-empty scratch mark/restore
+// brackets and compact with debug side-table preservation.
+// Returns u32_pair(new_result_node, flags) combining CE_FLAG_*.
+fn elide_ro_agg_copies(tape: Words, module: Words, result_in: U32, dbg: Words) -> U64 {
+    let end = tape.length;
+    if end <= TAPE_FIRST_ROW || freestanding_module(module) || debug_tape_preserved(tape) {
+        return u32_pair(result_in, 0u32);
+    }
+
+    var has_any_copy = false;
+    var fbatch = TAPE_FIRST_ROW;
+    while fbatch < end {
+        if tape_row_mask(tape, fbatch, MASK_OP_OBJECT_COPY, 0u64, U32_MAX) != 0u32 {
+            has_any_copy = true;
+            break;
+        }
+        fbatch = fbatch + ROW_MASK_BATCH_WORDS;
+    }
+    if !has_any_copy { return u32_pair(result_in, 0u32); }
+
+    let n_rows = row_index(end);
+    let copy_rows_buf: Array<U32> = [];
+    let copy_map_buf: Array<U32> = [];
+    let copy_rows = &copy_rows_buf;
+    let copy_map = &copy_map_buf;
+    append_zero_words(copy_map, n_rows);
+
+    var r = TAPE_FIRST_ROW;
+    while r < end {
+        if tape[r] == OP_OBJECT_COPY {
+            let src = tape[r + 1];
+            if ce_valid_row(src, end) && tape[src] != OP_OBJECT_SLICE && tape[src] != OP_OBJECT_ELIDED &&
+                tape[r + 6] == tape[src + 6] && !shape_has_owned_array_ty(module, tape[r + 6]) {
+                copy_rows.push(r);
+                copy_map[row_index(r)] = copy_rows.length;
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    let n_copies = copy_rows.length;
+    if n_copies == 0u32 { return u32_pair(result_in, 0u32); }
+
+    let use_cnt_buf: Array<U32> = [];
+    let use_call_buf: Array<U32> = [];
+    let bad_buf: Array<U32> = [];
+    let use_cnt = &use_cnt_buf;
+    let use_call = &use_call_buf;
+    let bad = &bad_buf;
+    append_zero_words(use_cnt, n_copies);
+    append_zero_words(use_call, n_copies);
+    append_zero_words(bad, n_copies);
+
+    if ce_valid_row(result_in, end) {
+        let id1 = copy_map[row_index(result_in)];
+        if id1 != 0u32 { bad[id1 - 1] = 1u32; }
+    }
+
+    r = TAPE_FIRST_ROW;
+    while r < end {
+        let op = tape[r];
+        if op == OP_CALL {
+            let callee = tape[r + 1];
+            let callee_ro = (module[callee + MOD_FN_EFFECTS] & MOD_EFFECT_RO_AGG) != 0u32;
+            let callee_arity = module[callee + MOD_FN_ARITY];
+            let callee_agg_ret = module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN &&
+                is_aggregate_repr(module, module[callee + MOD_FN_RETURN_TYPE]);
+            var sret_dst = 0u32;
+            if callee_agg_ret {
+                var a2 = tape[r + 2];
+                var o2 = 0u32;
+                while a2 != 0u32 {
+                    if o2 == callee_arity { sret_dst = tape[a2 + 1]; break; }
+                    a2 = tape[a2 + 2];
+                    o2 = o2 + 1;
+                }
+            }
+            var arg = tape[r + 2];
+            var ord = 0u32;
+            while arg != 0u32 {
+                let av = tape[arg + 1];
+                if ce_valid_row(av, end) {
+                    let id1 = copy_map[row_index(av)];
+                    if id1 != 0u32 {
+                        let cid = id1 - 1;
+                        use_cnt[cid] = use_cnt[cid] + 1;
+                        let src = tape[av + 1];
+                        if callee_ro && ord < callee_arity && use_cnt[cid] == 1u32 && src != sret_dst {
+                            use_call[cid] = r;
+                        } else {
+                            bad[cid] = 1u32;
+                        }
+                    }
+                }
+                arg = tape[arg + 2];
+                ord = ord + 1;
+            }
+            if tape[r + 5] >= U32_SIGN_BIT && (tape[r + 6] < TY_VEC_FIRST || tape[r + 6] > TY_VEC_LAST) {
+                let dv = tape[r + 5] & U32_LOW31_MASK;
+                if ce_valid_row(dv, end) {
+                    let id1 = copy_map[row_index(dv)];
+                    if id1 != 0u32 { bad[id1 - 1] = 1u32; }
+                }
+            }
+        } else if op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_op(op) || op == OP_VEC_SELECT {
+            var arg = tape[r + 2];
+            while arg != 0u32 {
+                let av = tape[arg + 1];
+                if ce_valid_row(av, end) {
+                    let id1 = copy_map[row_index(av)];
+                    if id1 != 0u32 { bad[id1 - 1] = 1u32; }
+                }
+                arg = tape[arg + 2];
+            }
+        } else if op != OP_ARG_LINK && op != OP_BLOCK && op != OP_PHI &&
+            op != OP_CONST && op != OP_PARAM && op != OP_TOMBSTONE && op != OP_MATCH_ENTRY {
+            let vmask = norm_value_mask(tape, r, op);
+            var field = 1u32;
+            while (vmask >> field) != 0u32 {
+                if (vmask & (1u32 << field)) != 0u32 {
+                    let uv = tape[r + field];
+                    if ce_valid_row(uv, end) {
+                        let id1 = copy_map[row_index(uv)];
+                        if id1 != 0u32 { bad[id1 - 1] = 1u32; }
+                    }
+                }
+                field = field + 1;
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    var elided_count = 0u32;
+    var ci = 0u32;
+    while ci < n_copies {
+        if bad[ci] == 0u32 && use_cnt[ci] == 1u32 {
+            let crow = copy_rows[ci];
+            let call_row = use_call[ci];
+            if call_row > crow {
+                let src = tape[crow + 1];
+                var ok = true;
+                var scan = crow + TAPE_STRIDE;
+                while scan < call_row {
+                    if !ce_ro_safe_between(tape, scan, src) {
+                        ok = false;
+                        break;
+                    }
+                    scan = scan + TAPE_STRIDE;
+                }
+                if ok {
+                    tape[crow] = OP_ALIAS;
+                    tape[crow + 1] = src;
+                    tape[crow + 2] = 0u32;
+                    tape[crow + 3] = 0u32;
+                    tape[crow + 4] = 0u32;
+                    tape[crow + 5] = 0u32;
+                    elided_count = elided_count + 1;
+                }
+            }
+        }
+        ci = ci + 1;
+    }
+
+    if elided_count == 0u32 { return u32_pair(result_in, 0u32); }
+
+    let _ = ce_cleanup_empty_call_marks_linear(tape, module);
+    let new_result = normalize_tape_with_debug(tape, result_in, dbg);
+    let rem_flags = ce_scan_remaining_flags(tape);
+    u32_pair(new_result, CE_FLAG_CHANGED | rem_flags)
+}
