@@ -422,7 +422,11 @@ check-clobber: dew
 check-loop-alignment: dew
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_loop_alignment.dew -- {{ quote(SELF_HOST_EXE) }}
 
+check-nested-loop-spills: self-host
+    {{ quote(PYTHON) }} scripts/check_nested_loop_spills.py --compiler {{ quote(SELF_HOST_EXE) }}
+
 check-spills: dew
+    {{ quote(PYTHON) }} scripts/check_nested_loop_spills.py --compiler {{ quote(SELF_HOST_EXE) }}
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_register_spills.dew -- {{ quote(SELF_HOST_EXE) }}
 
 check-diagnostics: dew
@@ -691,6 +695,7 @@ pre-pr: self-host check-stdlib-manifest check-backend-isolation check-ir-schema
     {{ quote(just_executable()) }} check-checked-runtime --require-emulators
     {{ quote(just_executable()) }} check-self-host-native-rebuild
     {{ quote(just_executable()) }} check-clobber
+    {{ quote(just_executable()) }} check-nested-loop-spills
     {{ quote(just_executable()) }} check-dewbug
     {{ quote(just_executable()) }} check-language-service
     {{ quote(just_executable()) }} check-cross

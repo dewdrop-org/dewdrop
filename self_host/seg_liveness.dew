@@ -38,13 +38,16 @@ const SL_CTX_HDR_WORDS: U32 = 16
 //   +3: max loop nest
 //   +4: seg_off (word offset into `sl_segs`, pairs of [lo, hi])
 //   +5: seg_len (number of [lo, hi] segments)
-const SL_ITEM_STRIDE: U32 = 6
+//   +6: spill_cost (saturating sum of 10^loop_depth over defs and uses)
+const SL_ITEM_STRIDE: U32 = 7
 const SL_ITEM_ROW: U32 = 0
 const SL_ITEM_KIND: U32 = 1
 const SL_ITEM_FLAGS: U32 = 2
 const SL_ITEM_NEST: U32 = 3
 const SL_ITEM_SEG_OFF: U32 = 4
 const SL_ITEM_SEG_LEN: U32 = 5
+const SL_ITEM_COST: U32 = 6
+const SL_COST_CAP: U32 = 1000000000u32
 
 const SL_FLAG_COAL_ONLY: U32 = 1
 const SL_FLAG_CROSS_CALL: U32 = 2
@@ -271,6 +274,15 @@ fn sl_build_cfg(tape: Words, result_node: U32, ctx: Words) -> Unit {
     }
     ctx[SL_CTX_CALLS_OFF] = calls_off;
     ctx[SL_CTX_CALLS_LEN] = calls.length;
+}
+
+fn sl_sat_add_cost(cur: U32, delta: U32) -> U32 {
+    if cur >= SL_COST_CAP || delta >= SL_COST_CAP - cur { SL_COST_CAP } else { cur + delta }
+}
+
+fn sl_add_item_cost(items: Words, ii: U32, delta: U32) -> Unit {
+    let idx = ii * SL_ITEM_STRIDE + SL_ITEM_COST;
+    items[idx] = sl_sat_add_cost(items[idx], delta);
 }
 
 fn sl_loop_nest_at(ctx: Words, row: U32) -> U32 {
@@ -696,6 +708,7 @@ fn sl_build_segments(tape: Words, module: Words, ctx: Words, items: Words, map: 
         if ln > items[base + SL_ITEM_NEST] { items[base + SL_ITEM_NEST] = ln; }
         if iop != OP_PHI && iop != OP_MUTABLE_PHI {
             sl_record_event(d_heads, d_pool, ii, (ic << 1) + 1);
+            if lnoff_b != 0 { sl_add_item_cost(items, ii, tidx_loop_depth_weight(ln)); }
         } else if iop == OP_MUTABLE_PHI {
             // Ensure even a dead loop-header OP_MUTABLE_PHI reserves its header entry point.
             let hblk = tape[irow + 2];
@@ -753,6 +766,7 @@ fn sl_build_segments(tape: Words, module: Words, ctx: Words, items: Words, map: 
                             if dp_eff != dpos { sl_record_event(u_heads, u_pool, dmi, upos); }
                             let dbase = dmi * SL_ITEM_STRIDE;
                             if ln_e > items[dbase + SL_ITEM_NEST] { items[dbase + SL_ITEM_NEST] = ln_e; }
+                            if lnoff_b != 0 { sl_add_item_cost(items, dmi, tidx_loop_depth_weight(ln_e)); }
                         }
                     }
                 }
@@ -777,6 +791,7 @@ fn sl_build_segments(tape: Words, module: Words, ctx: Words, items: Words, map: 
                     if dp0 != dpos { sl_record_event(u_heads, u_pool, pmi, upos); }
                     let pbase = pmi * SL_ITEM_STRIDE;
                     if ln_e > items[pbase + SL_ITEM_NEST] { items[pbase + SL_ITEM_NEST] = ln_e; }
+                    if lnoff_b != 0 { sl_add_item_cost(items, pmi, tidx_loop_depth_weight(ln_e)); }
                 }
             }
         } else if op == OP_SELECT {
@@ -792,6 +807,7 @@ fn sl_build_segments(tape: Words, module: Words, ctx: Words, items: Words, map: 
                     let ln_s = if lnoff_b != 0 && ri < n_rows { ctx[lnoff_b + ri] } else { 0u32 };
                     let sbase = smi * SL_ITEM_STRIDE;
                     if ln_s > items[sbase + SL_ITEM_NEST] { items[sbase + SL_ITEM_NEST] = ln_s; }
+                    if lnoff_b != 0 { sl_add_item_cost(items, smi, tidx_loop_depth_weight(ln_s)); }
                 }
             }
         } else if op == OP_CALL || op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_op(op) {
@@ -887,7 +903,7 @@ fn sl_build_segments(tape: Words, module: Words, ctx: Words, items: Words, map: 
     let defs_tmp = &defs_tmp_buf;
     append_zero_words(b_st, n_blks << 3);
 
-    // Map compact index -> block index for O(1) def/use block lookup.
+    // Map compact index -> block index (and loop-depth spill weight when loops exist) in O(N).
     let cidx_blk_buf: Array<U32> = [];
     let cidx_blk = &cidx_blk_buf;
     append_zero_words(cidx_blk, n_cidx + 2);
@@ -902,6 +918,36 @@ fn sl_build_segments(tape: Words, module: Words, ctx: Words, items: Words, map: 
         bi2 = bi2 + 1;
     }
     cidx_blk[n_cidx + 1] = n_blks - 1;
+
+    // Accumulate 10^loop_depth use spill cost for every item in O(N + U) when loops exist (OP_DEBUG-invariant).
+    if lnoff_b != 0 {
+        let cidx_w_buf: Array<U32> = [];
+        let cidx_w = &cidx_w_buf;
+        append_zero_words(cidx_w, n_cidx + 2);
+        var ri_w = 1u32;
+        while ri_w < n_rows {
+            let cw = ctx[cidx_off + ri_w];
+            if cw != 0 && cw <= n_cidx {
+                cidx_w[cw] = tidx_loop_depth_weight(ctx[lnoff_b + ri_w]);
+            }
+            ri_w = ri_w + 1;
+        }
+        cidx_w[n_cidx + 1] = 1u32;
+        ii = 0;
+        while ii < n_items {
+            var uc_c = u_heads[ii];
+            var u_acc = 0u32;
+            while uc_c != 0 {
+                let ui_c = (uc_c - 1) << 1;
+                let ci_c = u_pool[ui_c] >> 1;
+                let uw = if ci_c < cidx_w.length && cidx_w[ci_c] != 0 { cidx_w[ci_c] } else { 1u32 };
+                u_acc = sl_sat_add_cost(u_acc, uw);
+                uc_c = u_pool[ui_c + 1];
+            }
+            if u_acc != 0 { sl_add_item_cost(items, ii, u_acc); }
+            ii = ii + 1;
+        }
+    }
 
     var stamp = 0u32;
     let fall_ret_pos = (n_cidx << 1) + 2;
@@ -1457,6 +1503,7 @@ fn sl_add_item(items: Words, map: Words, row: U32, kind: U32, flags: U32) -> U32
     items.push(0u32);
     items.push(0u32);
     items.push(0u32);
+    items.push(0u32);
     ii
 }
 
@@ -1541,6 +1588,71 @@ fn sl_sort_roots_by_start(order: Words, items: Words, seg_pool: Words, count: U3
             let t2 = order[cur];
             order[cur] = order[swap];
             order[swap] = t2;
+            cur = swap;
+        }
+        stop = stop - 1;
+    }
+}
+
+fn sl_home_less(a: U32, b: U32, hcosts: Words) -> Bool {
+    // True iff slot `a` should rank BEFORE slot `b` (higher spill cost first; lower old slot breaks ties).
+    let ca = hcosts[a];
+    let cb = hcosts[b];
+    ca > cb || (ca == cb && a < b)
+}
+
+// Sort home slot indices `hord[0..count)` by descending spill cost (iterative heapsort, O(H log H)).
+fn sl_sort_homes_by_cost_desc(hord: Words, hcosts: Words, count: U32) -> Unit {
+    if count <= 1 { return; }
+    if count <= 24 {
+        var i = 1u32;
+        while i < count {
+            let key = hord[i];
+            var j = i;
+            while j > 0 && sl_home_less(key, hord[j - 1], hcosts) {
+                hord[j] = hord[j - 1];
+                j = j - 1;
+            }
+            hord[j] = key;
+            i = i + 1;
+        }
+        return;
+    }
+    var start = count >> 1;
+    while start > 0 {
+        start = start - 1;
+        var cur = start;
+        while true {
+            let left = (cur << 1) + 1;
+            if left >= count { break; }
+            var swap = cur;
+            if sl_home_less(hord[swap], hord[left], hcosts) { swap = left; }
+            let right = left + 1;
+            if right < count && sl_home_less(hord[swap], hord[right], hcosts) { swap = right; }
+            if swap == cur { break; }
+            let tmp = hord[cur];
+            hord[cur] = hord[swap];
+            hord[swap] = tmp;
+            cur = swap;
+        }
+    }
+    var stop = count - 1;
+    while stop > 0 {
+        let tmp = hord[stop];
+        hord[stop] = hord[0];
+        hord[0] = tmp;
+        var cur = 0u32;
+        while true {
+            let left = (cur << 1) + 1;
+            if left >= stop { break; }
+            var swap = cur;
+            if sl_home_less(hord[swap], hord[left], hcosts) { swap = left; }
+            let right = left + 1;
+            if right < stop && sl_home_less(hord[swap], hord[right], hcosts) { swap = right; }
+            if swap == cur { break; }
+            let t2 = hord[cur];
+            hord[cur] = hord[swap];
+            hord[swap] = t2;
             cur = swap;
         }
         stop = stop - 1;
@@ -1894,6 +2006,7 @@ fn sl_assign_fixed_homes(
             if items[bd + SL_ITEM_NEST] > items[bk + SL_ITEM_NEST] {
                 items[bk + SL_ITEM_NEST] = items[bd + SL_ITEM_NEST];
             }
+            sl_add_item_cost(items, keep, items[bd + SL_ITEM_COST]);
             let rk_row = items[bk + SL_ITEM_ROW];
             let rd_row = items[bd + SL_ITEM_ROW];
             if tape[rk_row] == OP_MUTABLE_PHI {
@@ -1921,6 +2034,8 @@ fn sl_assign_fixed_homes(
     // Fast flat list for small functions (<= 48 roots); per-kind active/free min-heaps for large functions (O(R log H)).
     let hst_buf: Array<U32> = [];
     let hst = &hst_buf;
+    let hcost_buf: Array<U32> = [];
+    let hcosts = &hcost_buf;
     var h_cnt = 0u32;
     var max_hot_gp = 0u32;
     var max_hot_fp = 0u32;
@@ -1942,6 +2057,7 @@ fn sl_assign_fixed_homes(
             let is_xc = (items[base + SL_ITEM_FLAGS] & SL_FLAG_CROSS_CALL) != 0;
             let ikind = if raw_kind == 0 && is_xc { 3u32 } else { raw_kind };
             let r_hot = items[base + SL_ITEM_NEST] != 0;
+            let r_cost = items[base + SL_ITEM_COST];
 
             if collect_warns && r_hot {
                 var active_gp = 0u32;
@@ -1981,6 +2097,7 @@ fn sl_assign_fixed_homes(
                 tape[irow + 5] = arity + chosen;
                 hst[cb] = istop;
                 if r_hot { hst[cb + 2] = 1; }
+                hcosts[chosen] = sl_sat_add_cost(hcosts[chosen], r_cost);
             } else {
                 let slot = locals.length;
                 tape[irow + 5] = arity + slot;
@@ -1990,6 +2107,7 @@ fn sl_assign_fixed_homes(
                 hst.push(ikind);
                 hst.push(if r_hot { 1u32 } else { 0u32 });
                 hst.push(U32_MAX);
+                hcosts.push(r_cost);
                 if kh[ikind] == U32_MAX {
                     kh[ikind] = h_cnt;
                 } else {
@@ -2029,6 +2147,7 @@ fn sl_assign_fixed_homes(
             let is_xc = (items[base + SL_ITEM_FLAGS] & SL_FLAG_CROSS_CALL) != 0;
             let ikind = if raw_kind == 0 && is_xc { 3u32 } else { raw_kind };
             let r_hot = items[base + SL_ITEM_NEST] != 0;
+            let r_cost = items[base + SL_ITEM_COST];
 
             if ikind == 0 || (collect_warns && r_hot) {
                 if istart > 0 && clen != 0 {
@@ -2121,6 +2240,7 @@ fn sl_assign_fixed_homes(
                 tape[irow + 5] = arity + chosen;
                 hst[cb] = istop;
                 if r_hot { hst[cb + 2] = 1; }
+                hcosts[chosen] = sl_sat_add_cost(hcosts[chosen], r_cost);
             } else {
                 let slot = locals.length;
                 home_id = h_cnt;
@@ -2131,6 +2251,7 @@ fn sl_assign_fixed_homes(
                 hst.push(ikind);
                 hst.push(if r_hot { 1u32 } else { 0u32 });
                 hst.push(U32_MAX);
+                hcosts.push(r_cost);
                 h_cnt = h_cnt + 1;
             }
             let act_key = u32_pair(home_id, istop);
@@ -2139,6 +2260,48 @@ fn sl_assign_fixed_homes(
             else if ikind == 2 { hlens[2] = sl_heap_push_u64(&act2, hlens[2], act_key); }
             else { hlens[3] = sl_heap_push_u64(&act3, hlens[3], act_key); }
             k = k + 1;
+        }
+    }
+
+    // Rank virtual home slots 0..h_cnt-1 by descending 10^loop_depth spill cost (O(H log H))
+    // when the function contains loops so inner-loop values claim callee-saved / low home slots
+    // ahead of outer-loop and cold values, while preserving exact flat-code slot order.
+    if ctx[SL_CTX_LNEST_OFF] != 0 && h_cnt > 1 && locals.length == h_cnt {
+        let hord_buf: Array<U32> = [];
+        let hord = &hord_buf;
+        var hi_r = 0u32;
+        while hi_r < h_cnt {
+            hord.push(hi_r);
+            hi_r = hi_r + 1;
+        }
+        sl_sort_homes_by_cost_desc(hord, hcosts, h_cnt);
+        let hmap_buf: Array<U32> = [];
+        let hmap = &hmap_buf;
+        let loc_tmp_buf: Array<U32> = [];
+        let loc_tmp = &loc_tmp_buf;
+        append_zero_words(hmap, h_cnt);
+        var changed = false;
+        hi_r = 0;
+        while hi_r < h_cnt {
+            let old_s = hord[hi_r];
+            hmap[old_s] = hi_r;
+            loc_tmp.push(locals[old_s]);
+            if old_s != hi_r { changed = true; }
+            hi_r = hi_r + 1;
+        }
+        if changed {
+            hi_r = 0;
+            while hi_r < h_cnt {
+                locals[hi_r] = loc_tmp[hi_r];
+                hi_r = hi_r + 1;
+            }
+            var rk = 0u32;
+            while rk < order.length {
+                let rrow = items[order[rk] * SL_ITEM_STRIDE + SL_ITEM_ROW];
+                let old_s = tape[rrow + 5] - arity;
+                tape[rrow + 5] = arity + hmap[old_s];
+                rk = rk + 1;
+            }
         }
     }
 
