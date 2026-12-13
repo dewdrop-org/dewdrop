@@ -682,6 +682,18 @@ async function runTests() {
     assertHasScope(lines[11], 'u32_from_u64_trunc', 'support.function.builtin.dew');
   }
 
+  // 7e. Contextual `local` visibility modifier vs ordinary identifier
+  {
+    const lines = tokenizeLines(dewGrammar, [
+      'local fn helper(x: U32) -> U32 { x + 1 }',
+      'local const MASK: U32 = 0xFF',
+      'let local = 1u32',
+    ], vsctm);
+    assertHasScope(lines[0], 'local', 'storage.modifier.dew');
+    assertHasScope(lines[1], 'local', 'storage.modifier.dew');
+    assertLacksScope(lines[2], 'local', 'storage.modifier.dew');
+  }
+
   // 8. Types: valid scalars (including I8/U16/I16/USize/ISize) & 128/256-bit vectors vs unsupported scalars (F16, I128, U128)
   {
     const lines = tokenizeLines(dewGrammar, [

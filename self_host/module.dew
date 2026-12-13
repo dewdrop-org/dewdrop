@@ -56,12 +56,94 @@ fn probe_symbol(module: Words, hash: U64, name: Token, quoted_extent: U32) -> U3
     0
 }
 
+fn source_file_of(module: Words, position: U32) -> U32 {
+    let info = module_info(module);
+    let table = module[info + MOD_INFO_SOURCE_FILES];
+    let count = module[info + MOD_INFO_SOURCE_FILE_COUNT];
+    if count == 0 { return 0; }
+    var low = 0u32;
+    var high = count;
+    while low < high {
+        let mid = low + ((high - low) >> 1);
+        if module[table + mid * 3 + 1] < position { low = mid + 1; }
+        else { high = mid; }
+    }
+    if low >= count { return 0; }
+    low + 1
+}
+
+fn mix_local_hash64(hash: U64, file_id: U32) -> U64 {
+    let salt = u32_pair(file_id, file_id ^ BINDING_SALT_PRIME) * FNV64_PRIME;
+    (hash ^ salt ^ ((hash << 13u64) | (hash >> 51u64))) * FNV64_PRIME
+}
+
+fn probe_local_symbol(module: Words, file_id: U32, hash: U64, name: Token) -> U32 {
+    let info = module_info(module);
+    let table = module[info + MOD_INFO_LOCAL_SYM_TABLE];
+    let capacity = module[info + MOD_INFO_LOCAL_SYM_CAP];
+    let hbase = module[info + MOD_INFO_LOCAL_SYM_HASHES];
+    let local_map = module[info + MOD_INFO_LOCAL_ROW_MAP];
+    let packed_offsets = module[info + MOD_INFO_SYM_HASHES] + (module[1] << 1);
+    let mixed = mix_local_hash64(hash, file_id);
+    let lo = u32_low(mixed);
+    let hi = u32_high(mixed);
+    let mask = capacity - 1;
+    var slot = lo & mask;
+    while true {
+        let row = module[table + slot];
+        if row == 0 { return table + slot; }
+        let hidx = hbase + (slot << 1);
+        if module[hidx] == lo && module[hidx + 1] == hi &&
+            module[local_map + (row - 2) / MOD_FN_STRIDE] == file_id {
+            let first = module[row];
+            let stop = module[row + MOD_FN_NAME_END];
+            let query = u32_low(name);
+            let count = stop - first;
+            let matches = if u32_high(name) - query != count { false }
+                else if count == 0 || query == first { true }
+                else if count > PACKED_SYMBOL_MAX_BYTES { source_name_equal(query, first, count) }
+                else {
+                    let packed = module[packed_offsets + (row - 2) / MOD_FN_STRIDE];
+                    source_packed_name_equal(module, packed, query, count)
+                };
+            if matches { return table + slot; }
+        }
+        slot = (slot + 1) & mask;
+    }
+    0
+}
+
 fn find_symbol_hash(module: Words, hash: U64, name: Token) -> U32 {
     probe_symbol(module, hash, name, U32_MAX)
 }
 
 fn find_symbol(module: Words, first: U32, stop: U32) -> U32 {
-    find_symbol_hash(module, source_name_hash64(first, stop), u32_pair(first, stop))
+    let h64 = source_name_hash64(first, stop);
+    let tok = u32_pair(first, stop);
+    if module[module_info(module) + MOD_INFO_LOCAL_SYM_CAP] != 0 {
+        let fid = source_file_of(module, first);
+        if fid != 0 {
+            let lslot = probe_local_symbol(module, fid, h64, tok);
+            if module[lslot] != 0 { return lslot; }
+        }
+    }
+    find_symbol_hash(module, h64, tok)
+}
+
+fn exists_local_symbol_elsewhere(module: Words, first: U32, stop: U32) -> Bool {
+    let info = module_info(module);
+    let capacity = module[info + MOD_INFO_LOCAL_SYM_CAP];
+    if capacity == 0 { return false; }
+    let table = module[info + MOD_INFO_LOCAL_SYM_TABLE];
+    var slot = 0u32;
+    while slot < capacity {
+        let row = module[table + slot];
+        if row != 0 && same_name(module[row], module[row + MOD_FN_NAME_END], first, stop) {
+            return true;
+        }
+        slot = slot + 1;
+    }
+    false
 }
 
 fn ns_builtin_name_for_scalar(ty: U32) -> String {
@@ -181,10 +263,8 @@ fn ns_type_matches_string(entry_first: U32, entry_stop: U32, text: String) -> Bo
     ns_source_eq_string(entry_first, entry_stop, text)
 }
 
-fn ns_fn_type_span(module: Words, row: U32) -> U64 {
+fn base_decl_row(module: Words, row: U32) -> U32 {
     let info = module_info(module);
-    let map = module[info + INFO_NS_FN_ROW_MAP];
-    if map == 0 { return 0u64; }
     var base_row = row;
     var hops = 0u32;
     while base_row >= module[0] && hops < 8 {
@@ -195,7 +275,7 @@ fn ns_fn_type_span(module: Words, row: U32) -> U64 {
         } else if specialized_routine(module, base_row) {
             base_row = module[base_row + 24];
         } else {
-            var variant = module[info + 14];
+            var variant = module[info + MOD_INFO_VALUE_VARIANTS];
             while variant != 0 {
                 if module[variant + 2] == base_row {
                     base_row = module[variant];
@@ -207,16 +287,30 @@ fn ns_fn_type_span(module: Words, row: U32) -> U64 {
         if base_row == prev { break; }
         hops = hops + 1;
     }
+    base_row
+}
+
+fn decl_local_file(module: Words, row: U32) -> U32 {
+    let info = module_info(module);
+    let map = module[info + MOD_INFO_LOCAL_ROW_MAP];
+    if map == 0 { return 0; }
+    let base_row = base_decl_row(module, row);
+    if base_row >= module[0] || base_row < 2 { return 0; }
+    module[map + (base_row - 2) / MOD_FN_STRIDE]
+}
+
+fn ns_fn_type_span(module: Words, row: U32) -> U64 {
+    let info = module_info(module);
+    let map = module[info + MOD_INFO_NS_FN_ROW_MAP];
+    if map == 0 { return 0u64; }
+    let base_row = base_decl_row(module, row);
     if base_row >= module[0] || base_row < 2 { return 0u64; }
-    let entry = module[map + (base_row - 2) / 23];
+    let entry = module[map + (base_row - 2) / MOD_FN_STRIDE];
     if entry == 0 { return 0u64; }
     u32_pair(module[entry + 1], module[entry + 2])
 }
 
-fn find_mangled_ns_collision(module: Words, tf: U32, ts: U32, mf: U32, ms: U32) -> U32 {
-    let tlen = ts - tf;
-    let mlen = ms - mf;
-    let want_len = tlen + 2 + mlen;
+fn mangled_ns_hash64(tf: U32, ts: U32, mf: U32, ms: U32) -> U64 {
     var h = FNV64_OFFSET_BASIS;
     var i = tf;
     while i < ts {
@@ -230,10 +324,18 @@ fn find_mangled_ns_collision(module: Words, tf: U32, ts: U32, mf: U32, ms: U32) 
         h = (h ^ u32_pair(source_byte(i), 0)) * FNV64_PRIME;
         i = i + 1;
     }
+    h
+}
+
+fn find_mangled_ns_collision(module: Words, tf: U32, ts: U32, mf: U32, ms: U32) -> U32 {
+    let tlen = ts - tf;
+    let mlen = ms - mf;
+    let want_len = tlen + 2 + mlen;
+    let h = mangled_ns_hash64(tf, ts, mf, ms);
     let slots = module[0];
     let capacity = module[1];
     let mask = capacity - 1;
-    let hbase = module[module_info(module) + INFO_SYM_HASHES];
+    let hbase = module[module_info(module) + MOD_INFO_SYM_HASHES];
     let lo = u32_low(h);
     let hi = u32_high(h);
     var slot = lo & mask;
@@ -243,14 +345,14 @@ fn find_mangled_ns_collision(module: Words, tf: U32, ts: U32, mf: U32, ms: U32) 
         let hidx = hbase + (slot << 1);
         if module[hidx] == lo && module[hidx + 1] == hi {
             let first = module[row];
-            let stop = module[row + 1];
+            let stop = module[row + MOD_FN_NAME_END];
             if stop - first == want_len &&
                 source_name_equal(first, tf, tlen) &&
                 source_byte(first + tlen) == ASCII_UNDERSCORE &&
                 source_byte(first + tlen + 1) == ASCII_UNDERSCORE &&
                 source_name_equal(first + tlen + 2, mf, mlen) {
-                let kind = module[row + 3];
-                if kind <= 2 || kind == 6 { return row; }
+                let kind = module[row + MOD_FN_KIND];
+                if kind <= MOD_KIND_EXTERN || kind == MOD_KIND_GENERIC { return row; }
             }
         }
         slot = (slot + 1) & mask;
@@ -258,12 +360,53 @@ fn find_mangled_ns_collision(module: Words, tf: U32, ts: U32, mf: U32, ms: U32) 
     0
 }
 
-fn find_ns_fn(module: Words, type_first: U32, type_stop: U32, method_first: U32, method_stop: U32) -> U32 {
+fn find_mangled_local_ns_collision(module: Words, file_id: U32, tf: U32, ts: U32, mf: U32, ms: U32) -> U32 {
     let info = module_info(module);
-    let cap = module[info + INFO_NS_FN_CAP];
+    let capacity = module[info + MOD_INFO_LOCAL_SYM_CAP];
+    if capacity == 0 { return 0; }
+    let tlen = ts - tf;
+    let mlen = ms - mf;
+    let want_len = tlen + 2 + mlen;
+    let table = module[info + MOD_INFO_LOCAL_SYM_TABLE];
+    let hbase = module[info + MOD_INFO_LOCAL_SYM_HASHES];
+    let local_map = module[info + MOD_INFO_LOCAL_ROW_MAP];
+    let mixed = mix_local_hash64(mangled_ns_hash64(tf, ts, mf, ms), file_id);
+    let lo = u32_low(mixed);
+    let hi = u32_high(mixed);
+    let mask = capacity - 1;
+    var slot = lo & mask;
+    while true {
+        let row = module[table + slot];
+        if row == 0 { return 0; }
+        let hidx = hbase + (slot << 1);
+        if module[hidx] == lo && module[hidx + 1] == hi &&
+            module[local_map + (row - 2) / MOD_FN_STRIDE] == file_id {
+            let first = module[row];
+            let stop = module[row + MOD_FN_NAME_END];
+            if stop - first == want_len &&
+                source_name_equal(first, tf, tlen) &&
+                source_byte(first + tlen) == ASCII_UNDERSCORE &&
+                source_byte(first + tlen + 1) == ASCII_UNDERSCORE &&
+                source_name_equal(first + tlen + 2, mf, mlen) {
+                let kind = module[row + MOD_FN_KIND];
+                if kind <= MOD_KIND_EXTERN || kind == MOD_KIND_GENERIC { return row; }
+            }
+        }
+        slot = (slot + 1) & mask;
+    }
+    0
+}
+
+fn probe_ns_fn_source(module: Words, base_h: U64, file_id: U32, type_span: Token, method_span: Token) -> U32 {
+    let info = module_info(module);
+    let cap = module[info + MOD_INFO_NS_FN_CAP];
     if cap == 0 { return 0; }
-    let table = module[info + INFO_NS_FN_TABLE];
-    let h = ns_combine_hash64(ns_type_hash_source(type_first, type_stop), ns_source_hash64(method_first, method_stop));
+    let table = module[info + MOD_INFO_NS_FN_TABLE];
+    let type_first = u32_low(type_span);
+    let type_stop = u32_high(type_span);
+    let method_first = u32_low(method_span);
+    let method_stop = u32_high(method_span);
+    let h = if file_id == 0 { base_h } else { mix_local_hash64(base_h, file_id) };
     let lo = u32_low(h);
     let hi = u32_high(h);
     let mask = cap - 1;
@@ -273,8 +416,51 @@ fn find_ns_fn(module: Words, type_first: U32, type_stop: U32, method_first: U32,
         if entry == 0 { return 0; }
         if module[entry + 3] == lo && module[entry + 4] == hi {
             let row = module[entry];
-            if same_name(module[row], module[row + 1], method_first, method_stop) &&
+            if decl_local_file(module, row) == file_id &&
+                same_name(module[row], module[row + MOD_FN_NAME_END], method_first, method_stop) &&
                 ns_type_matches_source(module[entry + 1], module[entry + 2], type_first, type_stop) {
+                return row;
+            }
+        }
+        slot = (slot + 1) & mask;
+    }
+    0
+}
+
+fn find_ns_fn(module: Words, type_first: U32, type_stop: U32, method_first: U32, method_stop: U32) -> U32 {
+    let info = module_info(module);
+    if module[info + MOD_INFO_NS_FN_CAP] == 0 { return 0; }
+    let type_span = u32_pair(type_first, type_stop);
+    let method_span = u32_pair(method_first, method_stop);
+    let base_h = ns_combine_hash64(ns_type_hash_source(type_first, type_stop), ns_source_hash64(method_first, method_stop));
+    if module[info + MOD_INFO_LOCAL_ROW_MAP] != 0 {
+        let fid = source_file_of(module, method_first);
+        if fid != 0 {
+            let found = probe_ns_fn_source(module, base_h, fid, type_span, method_span);
+            if found != 0 { return found; }
+        }
+    }
+    probe_ns_fn_source(module, base_h, 0, type_span, method_span)
+}
+
+fn probe_ns_fn_str(module: Words, base_h: U64, file_id: U32, type_name: String, method_first: U32, method_stop: U32) -> U32 {
+    let info = module_info(module);
+    let cap = module[info + MOD_INFO_NS_FN_CAP];
+    if cap == 0 { return 0; }
+    let table = module[info + MOD_INFO_NS_FN_TABLE];
+    let h = if file_id == 0 { base_h } else { mix_local_hash64(base_h, file_id) };
+    let lo = u32_low(h);
+    let hi = u32_high(h);
+    let mask = cap - 1;
+    var slot = lo & mask;
+    while true {
+        let entry = module[table + slot];
+        if entry == 0 { return 0; }
+        if module[entry + 3] == lo && module[entry + 4] == hi {
+            let row = module[entry];
+            if decl_local_file(module, row) == file_id &&
+                same_name(module[row], module[row + MOD_FN_NAME_END], method_first, method_stop) &&
+                ns_type_matches_string(module[entry + 1], module[entry + 2], type_name) {
                 return row;
             }
         }
@@ -285,31 +471,32 @@ fn find_ns_fn(module: Words, type_first: U32, type_stop: U32, method_first: U32,
 
 fn find_ns_fn_str(module: Words, type_name: String, method_first: U32, method_stop: U32) -> U32 {
     let info = module_info(module);
-    let cap = module[info + INFO_NS_FN_CAP];
-    if cap == 0 { return 0; }
-    let table = module[info + INFO_NS_FN_TABLE];
-    let h = ns_combine_hash64(ns_string_hash64(type_name), ns_source_hash64(method_first, method_stop));
-    let lo = u32_low(h);
-    let hi = u32_high(h);
-    let mask = cap - 1;
-    var slot = lo & mask;
-    while true {
-        let entry = module[table + slot];
-        if entry == 0 { return 0; }
-        if module[entry + 3] == lo && module[entry + 4] == hi {
-            let row = module[entry];
-            if same_name(module[row], module[row + 1], method_first, method_stop) &&
-                ns_type_matches_string(module[entry + 1], module[entry + 2], type_name) {
-                return row;
-            }
+    if module[info + MOD_INFO_NS_FN_CAP] == 0 { return 0; }
+    let base_h = ns_combine_hash64(ns_string_hash64(type_name), ns_source_hash64(method_first, method_stop));
+    if module[info + MOD_INFO_LOCAL_ROW_MAP] != 0 {
+        let fid = source_file_of(module, method_first);
+        if fid != 0 {
+            let found = probe_ns_fn_str(module, base_h, fid, type_name, method_first, method_stop);
+            if found != 0 { return found; }
         }
-        slot = (slot + 1) & mask;
     }
-    0
+    probe_ns_fn_str(module, base_h, 0, type_name, method_first, method_stop)
+}
+
+fn find_static_ns_fn(module: Words, type_first: U32, type_stop: U32, method_first: U32, method_stop: U32) -> U32 {
+    let ns_fn = find_ns_fn(module, type_first, type_stop, method_first, method_stop);
+    if ns_fn == 0 || module[module_info(module) + MOD_INFO_LOCAL_ROW_MAP] == 0 { return ns_fn; }
+    let entry = module[find_symbol(module, type_first, type_stop)];
+    if entry != 0 && decl_local_file(module, entry) != 0 &&
+        decl_local_file(module, ns_fn) != decl_local_file(module, entry) {
+        return 0;
+    }
+    ns_fn
 }
 
 fn find_receiver_ns_fn(module: Words, owner_ty: U32, method_first: U32, method_stop: U32) -> U32 {
-    if module[module_info(module) + INFO_NS_FN_CAP] == 0 { return 0; }
+    let info = module_info(module);
+    if module[info + MOD_INFO_NS_FN_CAP] == 0 { return 0; }
     if owned_array(owner_ty) {
         return find_ns_fn_str(module, "Array", method_first, method_stop);
     }
@@ -329,13 +516,97 @@ fn find_receiver_ns_fn(module: Words, owner_ty: U32, method_first: U32, method_s
     }
     if nominal_type(owner_ty) {
         let family = type_family(module, owner_ty - 16384);
-        return find_ns_fn(module, module[family], module[family + 1], method_first, method_stop);
+        let tf = module[family];
+        let ts = module[family + MOD_FN_NAME_END];
+        let type_span = u32_pair(tf, ts);
+        let method_span = u32_pair(method_first, method_stop);
+        let base_h = ns_combine_hash64(ns_type_hash_source(tf, ts), ns_source_hash64(method_first, method_stop));
+        let fam_fid = decl_local_file(module, family);
+        if fam_fid != 0 {
+            let call_fid = source_file_of(module, method_first);
+            if fam_fid != call_fid { return 0; }
+            return probe_ns_fn_source(module, base_h, call_fid, type_span, method_span);
+        }
+        if module[info + MOD_INFO_LOCAL_ROW_MAP] != 0 {
+            let call_fid = source_file_of(module, method_first);
+            let shadowed_local = call_fid != 0 && module[info + MOD_INFO_LOCAL_SYM_CAP] != 0 &&
+                module[probe_local_symbol(module, call_fid, source_name_hash64(tf, ts), type_span)] != 0;
+            if call_fid != 0 && !shadowed_local {
+                let found = probe_ns_fn_source(module, base_h, call_fid, type_span, method_span);
+                if found != 0 { return found; }
+            }
+        }
+        return probe_ns_fn_source(module, base_h, 0, type_span, method_span);
     }
     let builtin_name = ns_builtin_name_for_scalar(owner_ty);
     if builtin_name != null {
         return find_ns_fn_str(module, builtin_name, method_first, method_stop);
     }
     0
+}
+
+fn exists_local_ns_fn_elsewhere(module: Words, tf: U32, ts: U32, mf: U32, ms: U32) -> Bool {
+    let info = module_info(module);
+    let cap = module[info + MOD_INFO_NS_FN_CAP];
+    if cap == 0 || module[info + MOD_INFO_LOCAL_ROW_MAP] == 0 { return false; }
+    let table = module[info + MOD_INFO_NS_FN_TABLE];
+    var slot = 0u32;
+    while slot < cap {
+        let entry = module[table + slot];
+        if entry != 0 {
+            let row = module[entry];
+            if decl_local_file(module, row) != 0 &&
+                same_name(module[row], module[row + MOD_FN_NAME_END], mf, ms) &&
+                ns_type_matches_source(module[entry + 1], module[entry + 2], tf, ts) {
+                return true;
+            }
+        }
+        slot = slot + 1;
+    }
+    false
+}
+
+fn exists_local_ns_fn_str_elsewhere(module: Words, type_name: String, mf: U32, ms: U32) -> Bool {
+    let info = module_info(module);
+    let cap = module[info + MOD_INFO_NS_FN_CAP];
+    if cap == 0 || module[info + MOD_INFO_LOCAL_ROW_MAP] == 0 { return false; }
+    let table = module[info + MOD_INFO_NS_FN_TABLE];
+    var slot = 0u32;
+    while slot < cap {
+        let entry = module[table + slot];
+        if entry != 0 {
+            let row = module[entry];
+            if decl_local_file(module, row) != 0 &&
+                same_name(module[row], module[row + MOD_FN_NAME_END], mf, ms) &&
+                ns_type_matches_string(module[entry + 1], module[entry + 2], type_name) {
+                return true;
+            }
+        }
+        slot = slot + 1;
+    }
+    false
+}
+
+fn exists_local_receiver_ns_fn_elsewhere(module: Words, owner_ty: U32, mf: U32, ms: U32) -> Bool {
+    let info = module_info(module);
+    if module[info + MOD_INFO_NS_FN_CAP] == 0 || module[info + MOD_INFO_LOCAL_ROW_MAP] == 0 { return false; }
+    if owned_array(owner_ty) { return exists_local_ns_fn_str_elsewhere(module, "Array", mf, ms); }
+    if array_view(owner_ty) {
+        return exists_local_ns_fn_str_elsewhere(module, "Array", mf, ms) ||
+            exists_local_ns_fn_str_elsewhere(module, "Ref", mf, ms);
+    }
+    if element_reference(owner_ty) {
+        let inner_name = ns_builtin_name_for_scalar(owner_ty - 128);
+        if inner_name != null && exists_local_ns_fn_str_elsewhere(module, inner_name, mf, ms) { return true; }
+        return exists_local_ns_fn_str_elsewhere(module, "Ref", mf, ms);
+    }
+    if nominal_type(owner_ty) {
+        let family = type_family(module, owner_ty - 16384);
+        return exists_local_ns_fn_elsewhere(module, module[family], module[family + MOD_FN_NAME_END], mf, ms);
+    }
+    let builtin_name = ns_builtin_name_for_scalar(owner_ty);
+    if builtin_name != null { return exists_local_ns_fn_str_elsewhere(module, builtin_name, mf, ms); }
+    false
 }
 
 fn ns_valid_type_namespace(module: Words, first: U32, stop: U32) -> Bool {
@@ -413,15 +684,17 @@ fn diag_alias_rhs_span(module: Words, alias_decl: U32) -> U64 {
 
 fn diag_find_other_ns_fn_type(module: Words, mf: U32, ms: U32) -> U64 {
     let info = module_info(module);
-    let cap = module[info + INFO_NS_FN_CAP];
+    let cap = module[info + MOD_INFO_NS_FN_CAP];
     if cap == 0 { return 0u64; }
-    let table = module[info + INFO_NS_FN_TABLE];
+    let table = module[info + MOD_INFO_NS_FN_TABLE];
+    let qfid = source_file_of(module, mf);
     var slot = 0u32;
     while slot < cap {
         let entry = module[table + slot];
         if entry != 0 {
             let row = module[entry];
-            if same_name(module[row], module[row + 1], mf, ms) {
+            let efid = decl_local_file(module, row);
+            if (efid == 0 || efid == qfid) && same_name(module[row], module[row + MOD_FN_NAME_END], mf, ms) {
                 return u32_pair(module[entry + 1], module[entry + 2]);
             }
         }
@@ -441,15 +714,17 @@ fn diag_alias_matches_receiver_ty(alias_ty: U32, owner_ty: U32) -> Bool {
 
 fn diag_find_alias_ns_fn_for_type(module: Words, owner_ty: U32, mf: U32, ms: U32) -> U32 {
     let info = module_info(module);
-    let cap = module[info + INFO_NS_FN_CAP];
+    let cap = module[info + MOD_INFO_NS_FN_CAP];
     if cap == 0 { return 0; }
-    let table = module[info + INFO_NS_FN_TABLE];
+    let table = module[info + MOD_INFO_NS_FN_TABLE];
+    let qfid = source_file_of(module, mf);
     var slot = 0u32;
     while slot < cap {
         let entry = module[table + slot];
         if entry != 0 {
             let row = module[entry];
-            if same_name(module[row], module[row + 1], mf, ms) {
+            let efid = decl_local_file(module, row);
+            if (efid == 0 || efid == qfid) && same_name(module[row], module[row + MOD_FN_NAME_END], mf, ms) {
                 let decl = module[find_symbol(module, module[entry + 1], module[entry + 2])];
                 if decl != 0 && module[decl + MOD_FN_KIND] == MOD_KIND_TYPE &&
                     diag_alias_matches_receiver_ty(module[decl + MOD_FN_RETURN_TYPE], owner_ty) {
@@ -526,6 +801,9 @@ fn record_ns_diag_detail(module: Words, slot: U32, value: U32) -> Unit {
 }
 
 fn diagnose_unresolved_static_ns(module: Words, tf: U32, ts: U32, mf: U32, ms: U32) -> U64 {
+    if exists_local_ns_fn_elsewhere(module, tf, ts, mf, ms) {
+        return expression_diagnostic(module, mf, ms, DIAG_LOCAL_OTHER_FILE);
+    }
     record_ns_diag_detail(module, 0, mf);
     record_ns_diag_detail(module, 1, ms);
     record_ns_diag_detail(module, 2, tf);
@@ -565,6 +843,10 @@ fn diagnose_unresolved_static_ns(module: Words, tf: U32, ts: U32, mf: U32, ms: U
 
 fn diagnose_unresolved_dot_method(module: Words, tape: Words, receiver: U32, mf: U32, ms: U32) -> U64 {
     let owner_ty = tape[receiver + 6];
+    if exists_local_receiver_ns_fn_elsewhere(module, owner_ty, mf, ms) ||
+        exists_local_symbol_elsewhere(module, mf, ms) {
+        return expression_diagnostic(module, mf, ms, DIAG_LOCAL_OTHER_FILE);
+    }
     let owner = diag_owner_span_or_tag(module, owner_ty);
     record_ns_diag_detail(module, 0, mf);
     record_ns_diag_detail(module, 1, ms);
@@ -950,18 +1232,54 @@ fn declaration(first: U32, limit: U32, decls: Words, error_at: Ref<U32>, mode: U
         return test_declaration(token, limit, decls, error_at, decl_mode == 3, true);
     }
     var visible = 0u32;
+    var is_local = false;
     let explicit_export = matches_export(token);
-    if matches_pub(token) || explicit_export {
+    if feature_word(token, "local") {
+        is_local = true;
+        token = scan_range(u32_high(token), limit);
+        if matches_pub(token) || matches_export(token) || foreign_spelling(token) || feature_word(token, "local") {
+            decls[0] = u32_high(token);
+            decls[1] = DIAG_CONFLICTING_VIS;
+            ref_set(error_at, u32_low(token));
+            return 4294967295u32;
+        }
+        if feature_word(token, "test") || feature_word(token, "bench") {
+            decls[0] = u32_high(token);
+            decls[1] = DIAG_LOCAL_INVALID_DECL;
+            ref_set(error_at, u32_low(token));
+            return 4294967295u32;
+        }
+    } else if matches_pub(token) || explicit_export {
         visible = 1;
         token = scan_range(u32_high(token), limit);
+        if feature_word(token, "local") {
+            decls[0] = u32_high(token);
+            decls[1] = DIAG_CONFLICTING_VIS;
+            ref_set(error_at, u32_low(token));
+            return 4294967295u32;
+        }
     } else if foreign_spelling(token) {
         if locality != 0 { ref_set(error_at, u32_low(token)); return 4294967295u32; }
         visible = 2;
         token = scan_range(u32_high(token), limit);
+        if feature_word(token, "local") {
+            decls[0] = u32_high(token);
+            decls[1] = DIAG_CONFLICTING_VIS;
+            ref_set(error_at, u32_low(token));
+            return 4294967295u32;
+        }
         if token_tag(token) == 34 { return foreign_block(token, limit, decls, error_at, js_mode, localities); }
     }
     let is_opaque = visible < 2 && !explicit_export && opaque_spelling(u32_low(token), u32_high(token));
-    if is_opaque { token = scan_range(u32_high(token), limit); }
+    if is_opaque {
+        token = scan_range(u32_high(token), limit);
+        if feature_word(token, "local") {
+            decls[0] = u32_high(token);
+            decls[1] = DIAG_CONFLICTING_VIS;
+            ref_set(error_at, u32_low(token));
+            return 4294967295u32;
+        }
+    }
     let shape_kind = if struct_spelling(token) { 3u32 } else if enum_spelling(token) { 4u32 } else { 0u32 };
     if is_opaque && shape_kind == 0 {
         ref_set(error_at, u32_low(token));
@@ -1037,6 +1355,11 @@ fn declaration(first: U32, limit: U32, decls: Words, error_at: Ref<U32>, mode: U
         }
         let srow = decls.length;
         store_declaration(decls, name, u32_pair(0, 8), u32_pair(sflags, 0), type_span, u32_pair(u32_low(first_rhs), rhs_end));
+        if is_local {
+            localities.push(srow | LOC_LOCAL_DECL_BIT);
+            localities.push(0);
+            localities.push(0);
+        }
         if section_span != 0 {
             localities.push(srow | 2147483648u32);
             localities.push(u32_low(section_span));
@@ -1113,7 +1436,13 @@ fn declaration(first: U32, limit: U32, decls: Words, error_at: Ref<U32>, mode: U
             ref_set(error_at, u32_low(tail));
             return 4294967295u32;
         }
+        let crow = decls.length;
         store_declaration(decls, name, u32_pair(0, 7), 0u64, type_span, u32_pair(u32_low(first_rhs), rhs_end));
+        if is_local {
+            localities.push(crow | LOC_LOCAL_DECL_BIT);
+            localities.push(0);
+            localities.push(0);
+        }
         return if semicolon { u32_high(tail) } else { u32_low(tail) };
     }
     if alias || (visible < 2 && !explicit_export && shape_kind != 0) {
@@ -1146,6 +1475,11 @@ fn declaration(first: U32, limit: U32, decls: Words, error_at: Ref<U32>, mode: U
             }
             store_declaration(decls, name, u32_pair(0, 5), 0u64, range, u32_pair(u32_high(open), u32_high(target)));
             decls[row + 22] = u32_low(params);
+            if is_local {
+                localities.push(row | LOC_LOCAL_DECL_BIT);
+                localities.push(0);
+                localities.push(0);
+            }
             return if semicolon { u32_high(tail) } else { u32_low(tail) };
         }
         if token_tag(open) != 123 {
@@ -1176,6 +1510,11 @@ fn declaration(first: U32, limit: U32, decls: Words, error_at: Ref<U32>, mode: U
                     u32_pair(shape_flags, 0),
                     range, u32_pair(u32_high(open), stop - 1));
                 decls[row + 22] = u32_low(params);
+                if is_local {
+                    localities.push(row | LOC_LOCAL_DECL_BIT);
+                    localities.push(0);
+                    localities.push(0);
+                }
                 stop
             };
             Unclosed => { ref_set(error_at, limit); 4294967295u32 };
@@ -1187,6 +1526,11 @@ fn declaration(first: U32, limit: U32, decls: Words, error_at: Ref<U32>, mode: U
     if is_unsafe_decl { token = scan_range(u32_high(token), limit); }
     let row = decls.length;
     let next = routine_declaration(u32_pair(u32_low(token), limit), decls, error_at, visible | (if explicit_export { 4u32 } else { 0u32 }) | js_mode, 0u64, localities);
+    if next != 4294967295u32 && is_local {
+        localities.push(row | LOC_LOCAL_DECL_BIT);
+        localities.push(0);
+        localities.push(0);
+    }
     if next != 4294967295u32 && locality != 0 {
         localities.push(row);
         localities.push(u32_low(locality));
@@ -1227,6 +1571,12 @@ fn routine_declaration(bounds: U64, decls: Words, error_at: Ref<U32>, mode: U32,
     let explicit_export = (mode & 4) != 0;
     let guarded = visible < 2 && recursive_spelling(token);
     if guarded { token = scan_range(u32_high(token), limit); }
+    if visible == 2 && feature_word(token, "local") {
+        decls[0] = u32_high(token);
+        decls[1] = DIAG_CONFLICTING_VIS;
+        ref_set(error_at, u32_low(token));
+        return 4294967295u32;
+    }
     ref_set(error_at, u32_low(token));
     if !matches_fn(token) { return 4294967295u32; }
     var symbol = scan_range(u32_high(token), limit);
@@ -1674,7 +2024,7 @@ fn prescan_address_taken_candidates(module: Words) -> Unit {
                             let after_m = scan_range(u32_high(member), stop);
                             let m_call = token_tag(after_m) == 40 && !line_before(u32_high(member), after_m);
                             if !m_call {
-                                let ns_entry = find_ns_fn(module, at, tok_end, u32_low(member), u32_high(member));
+                                let ns_entry = find_static_ns_fn(module, at, tok_end, u32_low(member), u32_high(member));
                                 if ns_entry != 0 && can_trim_scalar_parameters(module, ns_entry) {
                                     mark_trim_inhibited(module, ns_entry);
                                 }
@@ -3637,7 +3987,17 @@ fn copy_locality(module: Words, src: U32, dst: U32) -> Unit {
     if tok != 0 { record_locality(module, dst, tok); }
 }
 
-fn install_prelude(module: Words, error_at: Ref<U32>) -> U32 {
+fn decl_marked_local_in_buf(localities: Words, row: U32) -> Bool {
+    var i = 0u32;
+    while i < localities.length {
+        let raw = localities[i];
+        if (raw & LOC_LOCAL_DECL_BIT) != 0 && (raw & LOC_ATTR_INDEX_MASK) == row { return true; }
+        i = i + 3;
+    }
+    false
+}
+
+fn install_prelude(module: Words, localities: Words, error_at: Ref<U32>) -> U32 {
     let end = module.length;
     let empty: Array<U32> = [];
     var index = 0u32;
@@ -3648,8 +4008,9 @@ fn install_prelude(module: Words, error_at: Ref<U32>) -> U32 {
         let name = scan_range(u32_high(scan_range(first, limit)), limit);
         var row = 2u32;
         while row < end {
-            if same_name(u32_low(name), u32_high(name), module[row], module[row + 1]) { break; }
-            row = row + 23;
+            if !decl_marked_local_in_buf(localities, row) &&
+                same_name(u32_low(name), u32_high(name), module[row], module[row + MOD_FN_NAME_END]) { break; }
+            row = row + MOD_FN_STRIDE;
         }
         if row == end && declaration(first, limit, module, error_at, 0, &empty) == 4294967295u32 {
             return ref_get(error_at) + 1;
@@ -3659,7 +4020,7 @@ fn install_prelude(module: Words, error_at: Ref<U32>) -> U32 {
     0
 }
 
-fn index_symbols(module: Words, localities: Words) -> U32 {
+fn index_symbols(module: Words, localities: Words, file_mod_buf: Words) -> U32 {
     let end = module.length;
     let count = (end - 2) / 23;
     if end >= 33538048u32 || count >= 268435456u32 {
@@ -3749,6 +4110,16 @@ fn index_symbols(module: Words, localities: Words) -> U32 {
     module.push(0); module.push(0); module.push(0); module.push(0); module.push(0);
     // freestanding Wasm host-stack & global emission slots (info + 89 .. info + 91)
     module.push(0); module.push(0); module.push(0);
+    // file-private (`local`) symbol table & row map slots (info + 92 .. info + 95)
+    module.push(0); module.push(0); module.push(0); module.push(0);
+    let mod_table_start = module.length;
+    var fm_i = 0u32;
+    while fm_i < file_mod_buf.length {
+        module.push(file_mod_buf[fm_i]);
+        fm_i = fm_i + 1;
+    }
+    module[module_info(module) + MOD_INFO_SOURCE_FILES] = mod_table_start;
+    module[module_info(module) + MOD_INFO_SOURCE_FILE_COUNT] = file_mod_buf.length / 3;
     let fact_index = module.length;
     let fact_capacity = if capacity < 512 { 512u32 } else { capacity };
     module[module_info(module) + 21] = fact_index;
@@ -3772,10 +4143,30 @@ fn index_symbols(module: Words, localities: Words) -> U32 {
     append_zero_words(module, 2048);
     module[module_info(module) + 34] = 1024;
     var ns_count = 0u32;
+    var local_count = 0u32;
     var li = 0u32;
     while li < localities.length {
-        if (localities[li] & LOC_NS_FN_BIT) != 0 { ns_count = ns_count + 1; }
+        let raw = localities[li];
+        if (raw & LOC_NS_FN_BIT) != 0 { ns_count = ns_count + 1; }
+        if (raw & LOC_LOCAL_DECL_BIT) != 0 { local_count = local_count + 1; }
         li = li + 3;
+    }
+    var local_row_map = 0u32;
+    if local_count != 0 {
+        let info_l = module_info(module);
+        local_row_map = module.length;
+        append_zero_words(module, count);
+        module[info_l + MOD_INFO_LOCAL_ROW_MAP] = local_row_map;
+        li = 0;
+        while li < localities.length {
+            let raw = localities[li];
+            if (raw & LOC_LOCAL_DECL_BIT) != 0 {
+                let lrow = raw & LOC_ATTR_INDEX_MASK;
+                let fid = source_file_of(module, module[lrow]);
+                module[local_row_map + (lrow - 2) / MOD_FN_STRIDE] = fid;
+            }
+            li = li + 3;
+        }
     }
     var ns_row_map = 0u32;
     if ns_count != 0 {
@@ -3786,76 +4177,146 @@ fn index_symbols(module: Words, localities: Words) -> U32 {
         while ns_cap / 2 < ns_count { ns_cap = ns_cap * 2; }
         let ns_table = module.length;
         append_zero_words(module, ns_cap);
-        module[info + INFO_NS_FN_TABLE] = ns_table;
-        module[info + INFO_NS_FN_CAP] = ns_cap;
-        module[info + INFO_NS_FN_COUNT] = ns_count;
-        module[info + INFO_NS_FN_ROW_MAP] = ns_row_map;
+        module[info + MOD_INFO_NS_FN_TABLE] = ns_table;
+        module[info + MOD_INFO_NS_FN_CAP] = ns_cap;
+        module[info + MOD_INFO_NS_FN_COUNT] = ns_count;
+        module[info + MOD_INFO_NS_FN_ROW_MAP] = ns_row_map;
         let ns_mask = ns_cap - 1;
-        li = 0;
-        while li < localities.length {
-            let raw = localities[li];
-            if (raw & LOC_NS_FN_BIT) != 0 {
-                let ns_row = raw & LOC_ATTR_INDEX_MASK;
-                let tf = localities[li + 1];
-                let ts = localities[li + 2];
-                let mf = module[ns_row];
-                let ms = module[ns_row + 1];
-                let h = ns_combine_hash64(ns_type_hash_source(tf, ts), ns_source_hash64(mf, ms));
-                let lo = u32_low(h);
-                let hi = u32_high(h);
-                var slot = lo & ns_mask;
-                while true {
-                    let existing = module[ns_table + slot];
-                    if existing == 0 {
-                        let entry = module.length;
-                        module.push(ns_row);
-                        module.push(tf);
-                        module.push(ts);
-                        module.push(lo);
-                        module.push(hi);
-                        module[ns_table + slot] = entry;
-                        module[ns_row_map + (ns_row - 2) / 23] = entry;
-                        break;
-                    }
-                    if module[existing + 3] == lo && module[existing + 4] == hi {
-                        let erow = module[existing];
-                        if same_name(module[erow], module[erow + 1], mf, ms) &&
-                            ns_type_matches_source(module[existing + 1], module[existing + 2], tf, ts) {
-                            record_diagnostic(module, 207, ms);
-                            return tf + 1;
+        // Pass 1: non-local namespaced functions, then Pass 2: file-local namespaced functions.
+        var ns_pass = 0u32;
+        while ns_pass < 2 {
+            if ns_pass == 1 && local_count == 0 { break; }
+            li = 0;
+            while li < localities.length {
+                let raw = localities[li];
+                if (raw & LOC_NS_FN_BIT) != 0 {
+                    let ns_row = raw & LOC_ATTR_INDEX_MASK;
+                    let entry_fid = if local_row_map != 0 { module[local_row_map + (ns_row - 2) / MOD_FN_STRIDE] } else { 0u32 };
+                    if (ns_pass == 0 && entry_fid == 0) || (ns_pass == 1 && entry_fid != 0) {
+                        let tf = localities[li + 1];
+                        let ts = localities[li + 2];
+                        let mf = module[ns_row];
+                        let ms = module[ns_row + MOD_FN_NAME_END];
+                        let base_h = ns_combine_hash64(ns_type_hash_source(tf, ts), ns_source_hash64(mf, ms));
+                        if entry_fid != 0 {
+                            let pkg_ns = probe_ns_fn_source(module, base_h, 0, u32_pair(tf, ts), u32_pair(mf, ms));
+                            if pkg_ns != 0 && source_file_of(module, module[pkg_ns]) == entry_fid {
+                                record_diagnostic(module, 207, ms);
+                                return tf + 1;
+                            }
+                        }
+                        let h = if entry_fid == 0 { base_h } else { mix_local_hash64(base_h, entry_fid) };
+                        let lo = u32_low(h);
+                        let hi = u32_high(h);
+                        var slot = lo & ns_mask;
+                        while true {
+                            let existing = module[ns_table + slot];
+                            if existing == 0 {
+                                let entry = module.length;
+                                module.push(ns_row);
+                                module.push(tf);
+                                module.push(ts);
+                                module.push(lo);
+                                module.push(hi);
+                                module[ns_table + slot] = entry;
+                                module[ns_row_map + (ns_row - 2) / MOD_FN_STRIDE] = entry;
+                                break;
+                            }
+                            if module[existing + 3] == lo && module[existing + 4] == hi {
+                                let erow = module[existing];
+                                let existing_fid = if local_row_map != 0 { module[local_row_map + (erow - 2) / MOD_FN_STRIDE] } else { 0u32 };
+                                if existing_fid == entry_fid &&
+                                    same_name(module[erow], module[erow + MOD_FN_NAME_END], mf, ms) &&
+                                    ns_type_matches_source(module[existing + 1], module[existing + 2], tf, ts) {
+                                    record_diagnostic(module, 207, ms);
+                                    return tf + 1;
+                                }
+                            }
+                            slot = (slot + 1) & ns_mask;
                         }
                     }
-                    slot = (slot + 1) & ns_mask;
                 }
+                li = li + 3;
             }
-            li = li + 3;
+            ns_pass = ns_pass + 1;
         }
     }
+    var local_sym_count = 0u32;
     var row = 2u32;
     while row < end {
-        let is_ns = ns_row_map != 0 && module[ns_row_map + (row - 2) / 23] != 0;
+        let is_ns = ns_row_map != 0 && module[ns_row_map + (row - 2) / MOD_FN_STRIDE] != 0;
+        let is_loc = local_row_map != 0 && module[local_row_map + (row - 2) / MOD_FN_STRIDE] != 0;
         if !special_entry_function(module, row) && !is_ns {
-            let first = module[row];
-            let stop = module[row + 1];
-            let h64 = source_name_hash64(first, stop);
-            let slot = find_symbol_hash(module, h64, u32_pair(first, stop));
-            if module[slot] != 0 {
-                record_diagnostic(module, 207, stop);
-                return first + 1;
-            }
-            module[slot] = row;
-            let hidx = sym_hashes + ((slot - end) << 1);
-            module[hidx] = u32_low(h64);
-            module[hidx + 1] = u32_high(h64);
-            let bytes = stop - first;
-            if bytes != 0 && bytes <= PACKED_SYMBOL_MAX_BYTES {
-                let packed = module.length;
-                module[packed_offsets + (row - 2) / 23] = packed;
-                append_zero_words(module, (bytes + 3) >> 2);
-                source_pack_name(module, packed, first, bytes);
+            if is_loc {
+                local_sym_count = local_sym_count + 1;
+            } else {
+                let first = module[row];
+                let stop = module[row + MOD_FN_NAME_END];
+                let h64 = source_name_hash64(first, stop);
+                let slot = find_symbol_hash(module, h64, u32_pair(first, stop));
+                if module[slot] != 0 {
+                    record_diagnostic(module, 207, stop);
+                    return first + 1;
+                }
+                module[slot] = row;
+                let hidx = sym_hashes + ((slot - end) << 1);
+                module[hidx] = u32_low(h64);
+                module[hidx + 1] = u32_high(h64);
+                let bytes = stop - first;
+                if bytes != 0 && bytes <= PACKED_SYMBOL_MAX_BYTES {
+                    let packed = module.length;
+                    module[packed_offsets + (row - 2) / MOD_FN_STRIDE] = packed;
+                    append_zero_words(module, (bytes + 3) >> 2);
+                    source_pack_name(module, packed, first, bytes);
+                }
             }
         }
-        row = row + 23;
+        row = row + MOD_FN_STRIDE;
+    }
+    if local_sym_count != 0 {
+        let info_l = module_info(module);
+        var lcap = 4u32;
+        while lcap / 2 < local_sym_count { lcap = lcap * 2; }
+        let ltable = module.length;
+        append_zero_words(module, lcap);
+        let lhashes = module.length;
+        append_zero_words(module, lcap << 1);
+        module[info_l + MOD_INFO_LOCAL_SYM_TABLE] = ltable;
+        module[info_l + MOD_INFO_LOCAL_SYM_CAP] = lcap;
+        module[info_l + MOD_INFO_LOCAL_SYM_HASHES] = lhashes;
+        row = 2;
+        while row < end {
+            let is_ns = ns_row_map != 0 && module[ns_row_map + (row - 2) / MOD_FN_STRIDE] != 0;
+            let fid = module[local_row_map + (row - 2) / MOD_FN_STRIDE];
+            if !special_entry_function(module, row) && !is_ns && fid != 0 {
+                let first = module[row];
+                let stop = module[row + MOD_FN_NAME_END];
+                let h64 = source_name_hash64(first, stop);
+                let pkg_row = module[find_symbol_hash(module, h64, u32_pair(first, stop))];
+                if pkg_row != 0 && source_file_of(module, module[pkg_row]) == fid {
+                    record_diagnostic(module, 207, stop);
+                    return first + 1;
+                }
+                let lslot = probe_local_symbol(module, fid, h64, u32_pair(first, stop));
+                if module[lslot] != 0 {
+                    record_diagnostic(module, 207, stop);
+                    return first + 1;
+                }
+                module[lslot] = row;
+                let mixed = mix_local_hash64(h64, fid);
+                let lhidx = lhashes + ((lslot - ltable) << 1);
+                module[lhidx] = u32_low(mixed);
+                module[lhidx + 1] = u32_high(mixed);
+                let bytes = stop - first;
+                if bytes != 0 && bytes <= PACKED_SYMBOL_MAX_BYTES {
+                    let packed = module.length;
+                    module[packed_offsets + (row - 2) / MOD_FN_STRIDE] = packed;
+                    append_zero_words(module, (bytes + 3) >> 2);
+                    source_pack_name(module, packed, first, bytes);
+                }
+            }
+            row = row + MOD_FN_STRIDE;
+        }
     }
     if ns_count != 0 {
         li = 0;
@@ -3866,16 +4327,28 @@ fn index_symbols(module: Words, localities: Words) -> U32 {
                 let tf = localities[li + 1];
                 let ts = localities[li + 2];
                 let mf = module[ns_row];
-                let ms = module[ns_row + 1];
+                let ms = module[ns_row + MOD_FN_NAME_END];
                 if !ns_valid_type_namespace(module, tf, ts) {
-                    record_diagnostic(module, 206, ts);
+                    record_diagnostic(module, if exists_local_symbol_elsewhere(module, tf, ts) { DIAG_LOCAL_OTHER_FILE } else { 206u32 }, ts);
                     return tf + 1;
                 }
-                if find_mangled_ns_collision(module, tf, ts, mf, ms) != 0 {
-                    record_diagnostic(module, 207, ms);
-                    return mf + 1;
-                }
+                let ns_fid = if local_row_map != 0 { module[local_row_map + (ns_row - 2) / MOD_FN_STRIDE] } else { 0u32 };
                 let type_entry = module[find_symbol(module, tf, ts)];
+                if type_entry != 0 && decl_local_file(module, type_entry) != 0 && ns_fid == 0 {
+                    record_diagnostic(module, DIAG_LOCAL_NS_REQUIRED, ms);
+                    return tf + 1;
+                }
+                if ns_fid == 0 {
+                    if find_mangled_ns_collision(module, tf, ts, mf, ms) != 0 {
+                        record_diagnostic(module, 207, ms);
+                        return mf + 1;
+                    }
+                } else {
+                    if find_mangled_local_ns_collision(module, ns_fid, tf, ts, mf, ms) != 0 {
+                        record_diagnostic(module, 207, ms);
+                        return mf + 1;
+                    }
+                }
                 if type_entry != 0 && module[type_entry + MOD_FN_KIND] == MOD_KIND_ENUM {
                     let st = collect_shape(module, type_entry);
                     if st != 0 { return st; }
@@ -4647,6 +5120,11 @@ fn compile_module(root_end: U32, target: U32, error_out: Words, debug_profile: U
                     error_out[0] = CAP_OVERFLOW_ERR_CODE;
                     return err_pos + 1;
                 }
+                if module[1] != 0 {
+                    error_out[0] = module[1];
+                    error_out[1] = module[0];
+                    return err_pos + 1;
+                }
                 let tok = scan_range(err_pos, limit);
                 if import_spelling(tok) {
                     error_out[0] = 221;
@@ -4668,14 +5146,14 @@ fn compile_module(root_end: U32, target: U32, error_out: Words, debug_profile: U
         limit = next;
     }
     let user_source_end = limit;
-    let prelude_status = if raw_unit { 0u32 } else { install_prelude(module, error_at) };
+    let prelude_status = if raw_unit { 0u32 } else { install_prelude(module, &locality_buf, error_at) };
     if prelude_status != 0 { return prelude_status; }
     if (debug_profile & 3) != 0 && debug_prepare_sources() == 0 {
         error_out[0] = 108;
         return 1;
     }
     if time_passes { let _ = compiler_phase(1); }
-    let indexed = index_symbols(module, &locality_buf);
+    let indexed = index_symbols(module, &locality_buf, &file_mod_buf);
     if indexed != 0 {
         if module[0] == 0 {
             error_out[0] = CAP_OVERFLOW_ERR_CODE;
@@ -4683,14 +5161,6 @@ fn compile_module(root_end: U32, target: U32, error_out: Words, debug_profile: U
         }
         return finish_module_error(module, error_out, indexed);
     }
-    let mod_table_start = module.length;
-    var fm_i = 0u32;
-    while fm_i < file_mod_buf.length {
-        module.push(file_mod_buf[fm_i]);
-        fm_i = fm_i + 1;
-    }
-    module[module_info(module) + 49] = mod_table_start;
-    module[module_info(module) + 50] = file_mod_buf.length / 3;
     var loc_i = 0u32;
     while loc_i < locality_buf.length {
         let raw_row = locality_buf[loc_i];
@@ -4699,7 +5169,7 @@ fn compile_module(root_end: U32, target: U32, error_out: Words, debug_profile: U
             record_section_attr(module, raw_row & 1073741823u32, span);
         } else if (raw_row & 1073741824u32) != 0 {
             record_unsafe_fn(module, raw_row & 1073741823u32);
-        } else if (raw_row & LOC_NS_FN_BIT) == 0 {
+        } else if (raw_row & (LOC_NS_FN_BIT | LOC_LOCAL_DECL_BIT)) == 0 {
             record_locality(module, raw_row, span);
         }
         loc_i = loc_i + 3;

@@ -594,6 +594,54 @@ async function testAuditRegressions() {
   for (let i = 0; i + 6 < leakDiags.length; i += 7) leakCodes.push(leakDiags[i + 6]);
   assert.equal(leakCodes.filter((c) => c === 11).length, 2, `expected 2 E011 scope-leak diagnostics, got ${leakCodes}`);
 
+  // 2b. File-private `local` declarations do not collide across files, but still collide in the same file.
+  const locFileA = 'local const K: U32 = 1\nlocal fn helper() -> U32 { K }\n';
+  const locFileB = 'local const K: U32 = 2\nlocal fn helper() -> U32 { K }\npub fn main() -> U32 { helper() }\n';
+  const locJoined = locFileA + '\n' + locFileB;
+  const locAEnd = Buffer.byteLength(locFileA, 'utf8');
+  const locBStart = locAEnd + 1;
+  const locBEnd = Buffer.byteLength(locJoined, 'utf8');
+  const locDiags = dew.analyze_diagnostics(locJoined, [0, locBStart], [locAEnd, locBEnd]);
+  assert.deepEqual(locDiags, [], `unexpected diagnostics on distinct-file local decls: ${locDiags}`);
+  const locDupSrc = 'local fn dup() -> U32 { 1 }\nlocal fn dup() -> U32 { 2 }\n';
+  const locDupDiags = dew.analyze_diagnostics(locDupSrc, [0], [Buffer.byteLength(locDupSrc, 'utf8')]);
+  const locDupCodes = [];
+  for (let i = 0; i + 6 < locDupDiags.length; i += 7) locDupCodes.push(locDupDiags[i + 6]);
+  assert.ok(locDupCodes.includes(10), `expected duplicate diagnostic E010 for same-file local dup, got: ${locDupCodes}`);
+
+  // 2c. LSP completions must exclude other files' `local` types and methods in dot, Type::, and type contexts.
+  const compA = [
+    'struct Shared { x: U32 }',
+    'local struct HiddenType { y: U32 }',
+    'local fn Shared::hidden_method(self: Shared) -> U32 { self.x }',
+    'fn Shared::visible_method(self: Shared) -> U32 { self.x }',
+    '',
+  ].join('\n');
+  const compB = [
+    'pub fn check(s: Shared) -> U32 {',
+    '    let a = s.h',
+    '    let b = Shared::h',
+    '    let c: Hid',
+    '    0',
+    '}',
+    '',
+  ].join('\n');
+  const compJoined = compA + '\n' + compB;
+  const compAEnd = Buffer.byteLength(compA, 'utf8');
+  const compBStart = compAEnd + 1;
+  const compBEnd = Buffer.byteLength(compJoined, 'utf8');
+  const compLabels = (line, col) => {
+    const raw = dew.query_completions(compJoined, [0, compBStart], [compAEnd, compBEnd], { file_idx: 1, line, col });
+    const labels = [];
+    for (let i = 0; i + 5 < raw.length; i += 6) {
+      if (raw[i + 5] === 0) labels.push(Buffer.from(compJoined, 'utf8').subarray(raw[i + 1], raw[i + 2]).toString('utf8'));
+    }
+    return labels;
+  };
+  assert.ok(!compLabels(1, 15).includes('hidden_method'), 'dot completion leaked cross-file local method');
+  assert.ok(!compLabels(2, 21).includes('hidden_method'), 'qualified completion leaked cross-file local method');
+  assert.ok(!compLabels(3, 14).includes('HiddenType'), 'type completion leaked cross-file local type');
+
   // 3. LSP ancestor sources.txt discovery and >16 sibling file discovery.
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-audit-'));
   try {
