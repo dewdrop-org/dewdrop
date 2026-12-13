@@ -4,6 +4,7 @@ if not __debug__:
     raise SystemExit("check_wasm_runtime.py requires assertions; do not run Python with -O")
 
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -195,7 +196,7 @@ def check(args, directory):
         check=True,
         env={**os.environ, "DEW_COMPILER": str(args.compiler.resolve()), "DEW_USE_PYTHON_CLI": "1"},
     )
-    assert run_wasi(engine, crypto_out, directory) == (42, b"", b"")
+    assert run_wasi(engine, wasmtime.Module.from_file(engine, str(crypto_out)), directory) == (42, b"", b"")
 
     # Sweep #3 [A5-2]: erase_newtypes must erase OP_DEBUG kind 8 type IDs so --opt=debug --debug-info=full
     # validates cleanly on Wasm for U64/F64 thin newtypes.
@@ -220,7 +221,7 @@ def check(args, directory):
          str(nt_dbg_raw), str(nt_dbg_linked), "--runtime-dew", str(args.compiler)],
         check=True,
     )
-    assert run_wasi(engine, nt_dbg_linked, directory) == (42, b"", b"")
+    assert run_wasi(engine, wasmtime.Module.from_file(engine, str(nt_dbg_linked)), directory) == (42, b"", b"")
 
     # First-class 128-bit packed loads/stores must trap cleanly on OOB and U32 wraparound under WASI.
     packed_oob_src = directory / "simd-packed-oob.dew"
