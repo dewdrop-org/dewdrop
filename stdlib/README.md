@@ -21,10 +21,10 @@ Pass `--no-auto-stdlib` to opt out of symbol-based auto-resolution, or set `DEW_
 
 The machine-readable module and symbol table lives in `stdlib/manifest.json` (generated and checked with `python3 scripts/generate_stdlib_manifest.py --check` or `just check-stdlib-manifest`).
 
-Most stdlib modules (48 of 58) also provide type-namespaced functions and methods (e.g. `Array::reverse`, `String::starts_with`, `Option::unwrap_or`, `F64::sqrt`, `F32::parse`, `Duration::from_secs`, `Instant::now`, `OpenFlags::write`, `ProcFlags::none`, `ByteSpan::new`, `Crc32::new`, `Fnv1a64::new`, `Adler32::new`, `SplitMix64::new`, `Base64::encode`, `Hex::encode`, `Env::exe`, `Platform::os`, `Glob::matches`, `Uuid::parse`, `HashMap::new`, `Flags::new`, `YamlDoc::parse`, `TomlDoc::parse`) alongside the classic free-function APIs. Concrete `struct`/`enum`/`pub opaque` types support dot-call syntax (`file.read(...)`, `uuid.format(&out)`, `d.as_secs()`, `flags.create().truncate()`) with automatic `T` ↔ `Ref<T>` value/ref aliasing, while transparent `type` aliases (`HashMap`, `Flags`, `Reader`, `SplitMix64`, `YamlDoc`, `TomlDoc`) require explicit `Type::method(...)` qualification. Auto-resolution in `dew` and the LSP triggers on qualified `Type::method` calls and stdlib-declared type names; bare dot-calls on prelude/built-in types (such as `xs.reverse()` or `opt.unwrap_or(...)`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
+Most stdlib modules (49 of 50 auto-resolved modules) also provide type-namespaced functions and methods (e.g. `Array::reverse`, `String::starts_with`, `Option::unwrap_or`, `F64::sqrt`, `F32::parse`, `Duration::from_secs`, `Instant::now`, `OpenFlags::write`, `ProcFlags::none`, `ByteSpan::new`, `Crc32::new`, `Fnv1a64::new`, `Adler32::new`, `SplitMix64::new`, `ParsedUrl::parse`, `Command::new`, `BinBuf::new`, `BinReader::new`, `PathBuf::new`, `LineScanner::new`, `CsvReader::default`, `CsvWriter::default`, `Utf8Iter::new`, `HeaderIter::new`, `JsonDoc::parse`, `Base64::encode`, `Hex::encode`, `Env::exe`, `Platform::os`, `Glob::matches`, `Uuid::parse`, `HashMap::new`, `Flags::new`, `YamlDoc::parse`, `TomlDoc::parse`) alongside the classic free-function APIs. Concrete `struct`/`enum`/`pub opaque` types support dot-call syntax (`file.read(...)`, `uuid.format(&out)`, `d.as_secs()`, `flags.create().truncate()`, `w.write_u32_le(...)`, `p.push("src")`) with automatic `T` ↔ `Ref<T>` value/ref aliasing, while transparent `type` aliases (`HashMap`, `Flags`, `Reader`, `SplitMix64`, `YamlDoc`, `TomlDoc`) require explicit `Type::method(...)` qualification. Auto-resolution in `dew` and the LSP triggers on qualified `Type::method` calls and stdlib-declared type names; bare dot-calls on prelude/built-in types (such as `xs.reverse()` or `opt.unwrap_or(...)`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
 
 **Nominal types vs. transparent handle aliases in `stdlib/`:**
-- **Nominal structs & thin single-value newtype enums** (`Duration`, `Instant`, `OpenFlags`, `ProcFlags`, `ByteSpan`, `Crc32`, `Fnv1a64`, `Adler32`, `Uuid`, `SemVer`, `DateTimeUtc`, `Range`, `Option`, `Result`, `Ordering`, `SlotKey`, `MiniBloom`, `PhysAddr`, `VirtAddr`, `PageAddr`, `FrameId`, `DmaAddr`, `UserPtr`, `MmioPtr`, `PerCpuPtr`, `Handle`, `Ptr<t>`, `MutPtr<t>`, `NonNull<t>`) are distinct compile-time types (thin newtypes have zero runtime overhead) and support both `Type::method(...)` and `value.method(...)` dot-call syntax.
+- **Nominal structs & thin single-value newtype enums** (`Duration`, `Instant`, `OpenFlags`, `ProcFlags`, `ByteSpan`, `Crc32`, `Fnv1a64`, `Adler32`, `BinBuf`, `BinReader`, `PathBuf`, `LineScanner`, `CsvReader`, `CsvWriter`, `Utf8Iter`, `HeaderIter`, `ParsedUrl`, `Command`, `JsonError`, `JsonDoc`, `JsonVal`, `Uuid`, `SemVer`, `DateTimeUtc`, `Range`, `Option`, `Result`, `Ordering`, `SlotKey`, `MiniBloom`, `PhysAddr`, `VirtAddr`, `PageAddr`, `FrameId`, `DmaAddr`, `UserPtr`, `MmioPtr`, `PerCpuPtr`, `Handle`, `Ptr<t>`, `MutPtr<t>`, `NonNull<t>`) are distinct compile-time types (thin newtypes have zero runtime overhead and zero copies) and support both `Type::method(...)` and `value.method(...)` dot-call syntax.
 - **Intentionally transparent `type` aliases** erase to their underlying type so callers retain direct operator or flat checked-array compatibility:
   - Integer lane aliases: `Swar32 = U32` and `Swar64 = U64` (`swar.dew`), kept transparent so bitwise/arithmetic operators work directly without unwrapping.
   - Backing-array collection/buffer/document handles: `HashMap`, `HashSet`, `StringMap`, `StringSet`, `Deque`, `BinaryHeap`, `MaxHeap`, `BitSet`, `BTreeMap`, `BTreeSet`, `BloomFilter`, `DisjointSet`, `FenwickTree`, `LruCache`, `SlotMap`, `Interner`, `ByteTrie`, `JsonState`, `Sha256State`, `SplitMix64`, `Reader`, `Writer` (`Array<U64>`), `ByteBuffer`, `StringBuilder`, `StringList`, `Flags` (`Array<U8>`), `YamlDoc`, `TomlDoc` (`Array<U32>`), and their `Ref<Array<...>>` view aliases (`Arena`, `BTree`, `Bits`, `Bloom`, `Dsu`, `Fenwick`, `Heap`, `Lru`, `Ring`, `SymbolTable`, `Table`, `Trie`).
@@ -52,9 +52,10 @@ Most stdlib modules (48 of 58) also provide type-namespaced functions and method
   1-byte `Array<U8>` (64B aligned + 64B zeroed slack) and freestanding
   SWAR/SIMD bulk byte kernels (`ds_bytes_*`).
 - `utf8.dew`: SWAR/SIMD-accelerated UTF-8 validation (`ds_utf8_valid`,
-  `utf8_is_valid`), codepoint decoding/encoding (`utf8_decode_next`,
-  `utf8_encode_char`, `utf8_char_count`, `utf8_is_char_boundary`), and
-  UTF-8 ↔ UTF-16LE (`w"..."`) conversion.
+  `utf8_is_valid`), zero-copy `Utf8Iter` cursor and `Utf8::*` static namespace,
+  codepoint decoding/encoding (`utf8_decode_next`, `utf8_encode_char`,
+  `utf8_char_count`, `utf8_is_char_boundary`), and UTF-8 ↔ UTF-16LE (`w"..."`)
+  conversion.
 - `strlist.dew` *(requires `bytes.dew`)*: single-slot NUL-separated `StringList`
   (`StringList::new`, `strlist_new`, `strlist_push_*`, `strlist_count`, `strlist_get`,
   `strlist_contains*`, `strlist_sort`).
@@ -79,8 +80,10 @@ Most stdlib modules (48 of 58) also provide type-namespaced functions and method
   `\`) and raw wildcard matching (`Glob::matches*`, `glob_match*`, `glob_match_raw*`).
 - `semver.dew`: SemVer 2.0.0 parsing, comparison, formatting, and range matching
   (`SemVer::*`, `^`, `~`, `=`, `>`, `>=`, `<`, `<=`, `*`, `,`, `||`).
-- `csv.dew`: RFC 4180 zero-DOM tape row parser, field unescaper, and auto-quoting
-  writer (`csv_parse_row`, `csv_decode_field`, `csv_write_field`, `csv_write_field_str`).
+- `csv.dew`: RFC 4180 zero-DOM tape row parser, field unescaper, auto-quoting
+  writer (`csv_parse_row`, `csv_decode_field`, `csv_write_field`,
+  `csv_write_field_str`), plus zero-copy `CsvReader` cursor and `CsvWriter`
+  builder.
 - `uuid.dew`: RFC 9562 16-byte `Uuid` value type, parser, formatter, and v4/v7
   constructors (`Uuid::*`, `uuid_parse*`, `uuid_format*`, `uuid_v4_from_bytes`,
   `uuid_v7_from_parts`).
@@ -186,21 +189,24 @@ compiled by native- and WASI-hosted Dew compilers.
 
 `json.dew` reads UTF-8 from a borrowed `Array<U8>`. `json_parse` appends
 three `U32` words per token to a caller-owned array: kind, start byte, and
-exclusive end byte. Named constants `JSON_OBJ_BEGIN`..`JSON_NULL` (1–9) and
+exclusive end byte, while `json_parse_checked` and `JsonDoc::parse` return
+structured `Result<..., JsonError>` (`JSON_ERR_SYNTAX` / `JSON_ERR_OVERFLOW`
+with exact byte `offset`). Named constants `JSON_OBJ_BEGIN`..`JSON_NULL` (1–9) and
 `JSON_NOT_FOUND` identify token kinds (string ranges include quotes, and object
 keys precede their values). Tape navigation helpers (`json_token_count`,
 `json_token_kind`/`start`/`end`, `json_skip`, `json_decode_string`,
 `json_object_get[_bytes][_pos]`, `json_array_len`/`get[_pos]`,
-`json_token_is_null`/`as_bool`/`as_u64`/`as_i64`/`as_f64`) traverse parsed tokens
-directly without allocating a DOM, and streaming `JsonState` (`json_writer_new`,
-`json_write_obj_begin`/`end`, `json_write_arr_begin`/`end`, `json_write_key*`,
-`json_write_str`/`bytes`/`u64`/`i64`/`bool`/`null`/`raw_bytes`) builds compact
-JSON safely without manual comma tracking. `json_print` and `json_pretty` validate and append
-compact or indented JSON, preserving object order, duplicate keys, string
-escapes, and number spelling. Validation errors return the error byte offset
-plus one (or `4294967295u32` on temp buffer overflow) and leave the caller's
-output intact. Use `json_string_value` and `json_quote` for raw string decoding
-and quoting.
+`json_token_is_null`/`as_bool`/`as_u64`/`as_i64`/`as_f64`) and zero-copy
+`JsonDoc`/`JsonVal` handles traverse parsed tokens directly without allocating
+a DOM, and streaming `JsonState` (`json_writer_new`, `json_write_obj_begin`/
+`end`, `json_write_arr_begin`/`end`, `json_write_key*`, `json_write_str`/
+`bytes`/`u64`/`i64`/`f64`/`f64_field`/`bool`/`null`/`raw_bytes`, emitting `null`
+for `NaN`/`±Inf`) builds compact JSON safely without manual comma tracking.
+`json_print` and `json_pretty` validate and append compact or indented JSON,
+preserving object order, duplicate keys, string escapes, and number spelling.
+Validation errors return the error byte offset plus one (or `4294967295u32` on
+temp buffer overflow) and leave the caller's output intact. Use
+`json_string_value` and `json_quote` for raw string decoding and quoting.
 
 `buffers.dew` supplies `ByteBuffer` and `StringBuilder`. Create a buffer with `buffer_new`, then borrow it to
 reserve capacity, append, or push bytes. `builder_append` adds a `String`.
@@ -209,7 +215,8 @@ reserve capacity, append, or push bytes. `builder_append` adds a `String`.
 immutable `String` remains the type of string literals. `buffer_ascii_prefix` counts consecutive ASCII bytes from a given byte index.
 
 `files.dew` supports Linux paths and paths relative to WASI Preview 1's first
-preopened directory. `read_file(path, &output, limit)` appends up to the
+preopened directory (`Files::*`, `read_file`, `write_file`, `file_line`, and
+zero-copy `LineScanner` returning `Option<ByteSpan>`). `read_file(path, &output, limit)` appends up to the
 specified byte count and rolls back the append on failure. `write_file`
 creates or truncates the file and writes the entire byte array. Both return
 a success flag. `file_line(&input, first)` returns the exclusive line end
@@ -242,7 +249,7 @@ Run the networking fixtures with
 `python3 scripts/check_stdlib_modules.py --wasi-sockets-adapter path/to/adapter.wasm net`.
 
 `http.dew` provides a blocking, cleartext HTTP/1.1 client plus pure-Dew HTTP/1.1
-wire helpers. `http_request`, `http_request_bytes`, and `http_request_follow`
+wire helpers (`Http::*` static namespace and zero-copy `HeaderIter` cursor). `http_request`, `http_request_bytes`, and `http_request_follow`
 return the final status code, append CRLF-terminated response header lines and
 the decoded body to separate arrays, and handle content-length, chunked, and
 close-delimited responses plus redirects. Also provides `http_header_get`,
@@ -259,11 +266,13 @@ stateful `SplitMix64` handle (`SplitMix64::new`, `next_u64`, `next_u32`,
 `random_shuffle_u32`/`random_shuffle_u64`).
 
 `url.dew` parses absolute ASCII URLs with an authority, including bracketed
-IPv6 hosts and optional ports. `url_parse` and `url_parse_bytes` append
-13 words addressed by named `URL_*` offset constants (`URL_ABSENT` when a
-query, fragment, or port is omitted), alongside RFC 3986 percent-encoding
-(`url_encode`, `url_encode_str`, `url_decode`, `url_decode_slice`) and query
-helpers (`url_query_get`, `url_query_append`).
+IPv6 hosts and optional ports. `ParsedUrl` (`ParsedUrl::parse`/`parse_bytes`
+with `.scheme`/`.host`/`.port`/`.path`/`.query`/`.fragment`/`.query_get`/
+`.has_query`/`.has_fragment`) and `Url::*` provide zero-copy span access over
+the source buffer, alongside the classic 13-word `url_parse`/`url_parse_bytes`
+(`URL_*` / `URL_ABSENT`), RFC 3986 percent-encoding (`url_encode`,
+`url_encode_str`, `url_decode`, `url_decode_slice`), and query helpers
+(`url_query_get`, `url_query_append`).
 
 `base64.dew` and `hex.dew` append encoded or decoded bytes to caller-owned
 arrays (also available via `Base64::*` and `Hex::*` static namespaces).
@@ -378,26 +387,30 @@ for full collection unit/stress coverage (`dew` auto-resolves the collection mod
   `flag_pos_count`, `flag_pos_get`, `flags_error`, `flags_format_usage`),
   dogfooded by `dewdis`.
 - `binbuf.dew` *(requires `bytes.dew`)*: Portable typed binary buffer builder,
-  backpatcher, and reader over `Array<U8>` (`Endian`, `binbuf_new`, `binbuf_align`,
-  LE/BE integer and float writes/reads/patches, LEB128 varints, fixed byte
-  arrays, and numeric array codecs).
+  backpatcher, and reader over `Array<U8>` (`Endian`, zero-overhead thin newtypes
+  `BinBuf` writer and `BinReader` cursor, `binbuf_new`, `binbuf_align`, LE/BE
+  integer and float writes/reads/patches, LEB128 varints, fixed byte arrays,
+  and numeric array codecs).
 - `env.dew` *(requires `bytes.dew`)*: Process environment variable, working
   directory, executable path, home directory, and temp directory helpers
   (`Env::*`, `env_get`, `env_get_bytes`, `env_has`, `env_cwd`, `env_exe`,
   `env_home_dir`, `env_temp_dir`).
 - `path.dew` *(standalone)*: Pure byte-level portable filesystem path
-  manipulation (`path_is_abs`, `path_is_relative`, `path_join`, `path_join_str`,
+  manipulation (`PathBuf` zero-copy builder, `Path::*` static namespace,
+  `path_is_abs`, `path_is_relative`, `path_join`, `path_join_str`,
   `path_dirname`, `path_basename`, `path_extension`, `path_stem`,
   `path_normalize`, `path_has_suffix`, `path_with_suffix`), POSIX `/` on
   Unix/Wasm and Windows `\` + drive-prefix aware on Windows.
 - `process.dew` *(requires `bytes.dew`, `types.dew`, `io.dew`, `env.dew`,
   `path.dew`, `fs.dew`)*: Native child process spawning, capture, `exec`,
-  `PATH` lookup, and filesystem helpers (`ProcessResult` with `.is_ok()` /
-  `.exit_or()`, thin newtype `ProcFlags`, `process_pid`, `process_exit`,
-  `process_chmod`, `process_is_executable`, `process_same_file`,
-  `argv_push_str`, `argv_push_bytes`, `process_find_in_path`, `process_exec`,
-  `process_run`, `process_run_io`, `process_run_flags`, `process_run_to_file`,
-  `process_capture`, `process_mkdir_p`).
+  `PATH` lookup, and filesystem helpers (zero-copy `Command` builder with
+  `.arg`/`.cwd`/`.flags`/`.quiet`/`.run`/`.capture`, `ProcessResult` with
+  `.is_ok()` / `.exit_or()`, thin newtype `ProcFlags`, `process_pid`,
+  `process_exit`, `process_chmod`, `process_is_executable`,
+  `process_same_file`, `argv_push_str`, `argv_push_bytes`,
+  `process_find_in_path`, `process_exec`, `process_run`, `process_run_io`,
+  `process_run_flags`, `process_run_to_file`, `process_capture`,
+  `process_mkdir_p`).
 - `fs.dew`: Capability-oriented synchronous filesystem (`pub opaque` `Dir`,
   `File`, `DirIter`, thin newtype `OpenFlags`, plus `FileStat`, `SeekFrom`,
   `FileKind`) with `fs_cwd`, `fs_preopen`, `dir_open_dir`, `dir_open_file`,
