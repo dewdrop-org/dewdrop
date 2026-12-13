@@ -391,6 +391,119 @@ pub fn rebrand_id(x: U32) -> U32 {
     assert b"  packed.store_u32 " in ir and b" = packed.load_u32 " in ir, ir.decode()
 
 
+def check_ref_hoist_guards(compiler: Path, work: Path):
+    """PR-15: verify hoisted guard.ref / guard.handle reporting and aliasing conservatism."""
+    src = work / "ref_hoist_guards.dew"
+    src.write_text(
+        """
+fn ref_loop(r: Ref<U32>, n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        acc = acc + ref_get(r);
+        let _ = ref_set(r, acc);
+        i = i + 1u32;
+    }
+    acc
+}
+
+fn ref_straight(r: Ref<U32>) -> U32 {
+    let a = ref_get(r);
+    let b = ref_get(r);
+    let _ = ref_set(r, a + b + 1u32);
+    ref_get(r)
+}
+
+fn ref_aliasing_push(r: Ref<U32>, xs: Ref<Array<U32>>) -> U32 {
+    let a = ref_get(r);
+    xs.push(a);
+    let _ = ref_set(r, a + 1u32);
+    ref_get(r)
+}
+
+fn id_u32(x: U32) -> U32 { x + 1u32 }
+
+fn ref_indirect_call(r: Ref<U32>, cb: fn(U32) -> U32) -> U32 {
+    let a = ref_get(r);
+    let b = cb(a);
+    let _ = ref_set(r, b);
+    ref_get(r)
+}
+
+fn view_open_elem(xs: Ref<Array<U32>>) -> U32 {
+    let r = &xs[0u32];
+    let n = xs.length;
+    ref_get(r) + n
+}
+
+fn view_two_loops(xs: Ref<Array<U32>>, ys: Ref<Array<U32>>) -> U32 {
+    let n = xs.length;
+    var s = 0u32;
+    var i = 0u32;
+    while i < n {
+        s = s + xs[i];
+        i = i + 1u32;
+    }
+    var j = 0u32;
+    while j < ys.length {
+        s = s + ys[j];
+        j = j + 1u32;
+    }
+    s
+}
+
+pub fn entry(n: U32) -> U32 {
+    let a: Array<U32> = [1u32, 2u32, 3u32];
+    let r = &a[0u32];
+    ref_loop(r, n) + ref_straight(r) + ref_aliasing_push(r, &a) +
+        ref_indirect_call(r, id_u32) + view_open_elem(&a) + view_two_loops(&a, &a)
+}
+""".lstrip(),
+        encoding="utf-8",
+    )
+    expected_hash = fnv1a64(src.read_bytes())
+    guarded = run_cmd([sys.executable, str(DEW), "dump", "ir", "--compiler", str(compiler), "--guards", str(src)]).stdout
+    check_ir_invariants(guarded, expected_hash=expected_hash, expected_stage="pre-lowering", expect_guards=True)
+    text = guarded.decode("utf-8")
+
+    def section(name):
+        m = re.search(rf"func {name}:.*?(?=\nfunc |\Z)", text, re.S)
+        assert m, f"missing func {name}"
+        return m.group(0)
+
+    loop_sec = section("ref_loop")
+    assert "  guard.ref $1 ;; hoisted\n" in loop_sec, loop_sec
+    assert "  guard.ref $1 ;; implicit\n" not in loop_sec, loop_sec
+
+    straight_sec = section("ref_straight")
+    assert "  guard.ref $1 ;; hoisted\n" in straight_sec, straight_sec
+    assert "  guard.ref $1 ;; implicit\n" not in straight_sec, straight_sec
+
+    alias_sec = section("ref_aliasing_push")
+    assert "  guard.ref $1 ;; hoisted\n" not in alias_sec, alias_sec
+    assert alias_sec.count("  guard.ref $1 ;; implicit\n") == 3, alias_sec
+
+    ind_sec = section("ref_indirect_call")
+    assert "  guard.ref $1 ;; hoisted\n" not in ind_sec, ind_sec
+    assert ind_sec.count("  guard.ref $1 ;; implicit\n") == 3, ind_sec
+
+    open_sec = section("view_open_elem")
+    assert "  guard.handle $1 ;; hoisted\n" not in open_sec, open_sec
+    assert "  guard.handle $1 ;; implicit\n" in open_sec, open_sec
+
+    view_sec = section("view_two_loops")
+    assert "  guard.handle $1 ;; hoisted\n" in view_sec, view_sec
+    assert "  guard.handle $2 ;; hoisted\n" in view_sec, view_sec
+    assert "  guard.handle $1 ;; implicit\n" not in view_sec, view_sec
+    assert "  guard.handle $2 ;; implicit\n" not in view_sec, view_sec
+
+    no_opt = run_cmd(
+        [sys.executable, str(DEW), "dump", "ir", "--compiler", str(compiler), "--no-optimize", "--guards", str(src)]
+    ).stdout
+    check_ir_invariants(no_opt, expected_hash=expected_hash, expected_stage="as-lifted optimizer passes disabled", expect_guards=True)
+    assert b";; hoisted\n" not in no_opt, no_opt.decode("utf-8")
+
+
 def check_self_host(compiler: Path):
     sources = [str(ROOT / "self_host" / name) for name in (ROOT / "self_host" / "sources.txt").read_text().splitlines() if name]
     for flags, stage, expect_guards in (
@@ -412,6 +525,7 @@ def main():
         check_core_features(compiler, work)
         check_freestanding(compiler, work)
         check_audit34_simd_packed_rebrand(compiler, work)
+        check_ref_hoist_guards(compiler, work)
     check_self_host(compiler)
     print("IR disassembler checks passed (features, guards, freestanding, CLI, and full self-host).")
 
