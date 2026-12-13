@@ -38,7 +38,7 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 3. **Self-hosted all the way down (zero Zig, zero libc on Linux):**
    Both the compiler (`self_host/`) and the production checked runtime and compiler driver (`runtime/checked/`, `runtime/driver/`) are written in Dew (`freestanding;` Dew for runtime layers). Linux executables link statically with **no libc** and no dynamic interpreter. Do not reintroduce Zig or unnecessary external runtime dependencies.
 4. **Checked, bounded memory safety without a GC:**
-   Dew has no garbage collector, no general-purpose heap allocator, no destructors, no unwinding, and no raw pointers in checked code. Safety rests on isolated, bounded regions (256 activation scratch slots with LIFO reclaim, 256-node immutable recursive arena, generational checked handles `Ref<T>`/`Ref<Array<T>>`, opt-in `recursive fn` depth limits, and lexically scoped `spawn`/`join` tasks). Violations deterministically **trap** (native exit code `70`).
+   Dew has no garbage collector, no general-purpose heap allocator, no destructors, no unwinding, and no raw pointers in checked code. Safety rests on isolated, bounded regions (activation scratch slots with LIFO reclaim — default 256, profile-configurable `1..4096` via `-Dprofile=compact|checked|large` or `-Dmax_scratch_slots=N`; 256-node immutable recursive arena; generational checked handles `&T`/`Ref<T>` and `&Array<T>`/`Ref<Array<T>>`; opt-in `recursive fn` depth limits — default 256, configurable `1..65536` via `-Dmax_recursion_depth=N`; and lexically scoped `spawn`/`join` tasks). Violations deterministically **trap** (native exit code `70`).
 5. **Explicitness and disciplined scope:**
    - Zero implicit numeric promotions—binary operands must match types exactly.
    - No `import` statements or module namespaces—package files share one flat scope; cross-package/host boundaries use explicit `extern` declarations and `dew.lock`.
@@ -52,22 +52,23 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 
 | Path | Role |
 | --- | --- |
-| `self_host/` | Self-hosted Dew compiler (build order lives in `self_host/sources.txt`). |
+| `self_host/` | Self-hosted Dew compiler (70 `.dew` files; build order lives in `self_host/sources.txt`). |
 | `runtime/checked/` | Production checked runtime written in `freestanding;` Dew (memory, packed `Array<U8>`, references, traps, tasks, collections, Linux/macOS/Windows streams/FS/proc/sockets/TLS, SWAR/SIMD & stdlib `ds_*` intrinsics). |
-| `runtime/driver/` | Freestanding Dew compiler host (CLI options, feature B-tree, sliding source windows, tape packing, `test` launcher). |
+| `runtime/driver/` | Freestanding Dew compiler host (CLI options, feature B-tree, sliding source windows, tape packing, `--time-passes`, `test` launcher). |
 | `runtime/bench/` | Freestanding native benchmark harness for `dew bench`. |
-| `runtime/linux/`, `runtime/foundation/`, `runtime/wasm/` | Minimal OS/ABI assembly (Linux, macOS, Windows/Winsock2 thunks), WAT adapters, and WASI 0.2 WIT interfaces. |
+| `runtime/linux/`, `runtime/foundation/`, `runtime/wasm/` | Minimal OS/ABI assembly (Linux, macOS, Windows/Winsock2 thunks), per-hart freestanding scratch context (`per_hart_scratch.dew`), WAT adapters, and WASI 0.2 WIT interfaces. |
+| `boot/` | Bare-metal boot/trap assembly shims (`boot/rv64_sbi_entry.S` for RV64 OpenSBI S-mode kernels). |
 | `stdlib/` | 58 standard library `.dew` modules (`stdlib/README.md` and `docs/guide/05-stdlib-handbook.md`), with type-namespaced methods across 39 modules. |
-| `tooling/` | Self-hosted Dew developer tooling: `dew`, `dewlink`, `dewtest`, `dewbench`, `dewfmt`, `dewbug`, the Linux package installer `dewpkg` (`tooling/dewpkg/`, host OpenSSL), and the Wasm-backed language service core (`tooling/analysis/`). |
+| `tooling/` | Self-hosted Dew developer tooling: `dew`, `dewlink`, `dewtest`, `dewbench`, `dewfmt`, `dewdis`, differential fuzzers (`dewfuzz`, `dewtapefuzz`), the Linux package installer `dewpkg` (`tooling/dewpkg/`, host OpenSSL), and the Wasm-backed language service core (`tooling/analysis/`). |
 | `dewbug/` | 100% self-hosted Dew-native debugger (DWARF/PDB/Mach-O/PE decoders, `in_tape_reter`, stdio DAP server, OS hosts). See [`docs/debugging-guide.md`](docs/debugging-guide.md) and [`docs/debugging-architecture.md`](docs/debugging-architecture.md). |
 | `editors/vscode/` | VS Code extension (TextMate grammar, snippets, Wasm-backed LSP server, formatting, native `dewbug` debugging). |
 | `scripts/` | Build, Wasm link (`link_wasm.py`, `link_wasm_js.py`), install (`install.sh`, `install.ps1`), Python env wrapper (`dew-python`), and verification scripts. |
-| `fixtures/` | Language, stdlib, runtime, encoder, debug, tooling, and regression test fixtures. |
-| `docs/` | Human-readable guides (`docs/README.md`, `docs/guide/`), debugging docs, and normative specs (`docs/dew-syntax.md`, `docs/runtime.md`, `docs/self-host.md`, `docs/ir-opcodes.md`). |
-| `dew` | Top-level CLI wrapper (`./dew` compiles to stdout; `./dew build`, `./dew fmt`, `./dew test`, `./dew bench`, `./dew dump ir`). |
+| `fixtures/` | Language, stdlib, runtime, encoder, debug, kernel, tooling, and regression test fixtures. |
+| `docs/` | Human-readable guides (`docs/README.md`, `docs/guide/`), debugging docs, and normative specs (`docs/dew-syntax.md`, `docs/cli.md`, `docs/runtime.md`, `docs/self-host.md`, `docs/ir-opcodes.md`, `docs/encoders.md`). |
+| `dew` | Top-level CLI wrapper (`./dew` compiles to stdout; `./dew build`, `./dew run`, `./dew check`, `./dew fmt`, `./dew test`, `./dew bench`, `./dew dump ir`, `./dew debug`, `./dew self-host`). |
 
 ### Self-hosted compiler (`build/dewdrop-dew`)
-- **`build/dewdrop-dew` (via `./dew`):** Self-hosted Dew compiler (the former Goose Stage-0 bootstrap was retired after `v0.1.0` / tag `bootstrap-goose-final`). Multi-file inputs or **seekable** stdin (pipes fail with exit `2`), writes artifact to stdout; `./dew` auto-resolves stdlib modules via `dew.json` and `stdlib/manifest.json` (`--no-auto-stdlib` to opt out). Supports `x86_64` (AVX2/FMA/BMI v3 by default), `aarch64` (128-bit NEON auto-vectorization), `riscv64` (scalar RV64GC default; `-Drvv=true` for VLEN-agnostic RVV 1.0 auto-vectorization), `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (`wasm-js`) (+ `-fp16`), general `Array<T>` element types & struct-owned growable arrays, type-namespaced functions (`fn Type::name<t>(...) -> Ret`) with value/ref method aliasing, on-demand runtime linking & executable DCE, up to 32 parameters (warning above 6 on x86-64, 8 on AArch64/RV64), `spawn`/`join`, `guard`, `--test`, `--bench`, `--time-passes`, and `--debug-info=line|full` (`line` only on Wasm; not a bare boolean flag).
+- **`build/dewdrop-dew` (via `./dew`):** Self-hosted Dew compiler (the former Goose Stage-0 bootstrap was retired after `v0.1.0` / tag `bootstrap-goose-final`). Multi-file inputs or **seekable** stdin (pipes fail with exit `2`), writes artifact to stdout; `./dew` auto-resolves stdlib modules via `dew.json` and `stdlib/manifest.json` (`--no-auto-stdlib` to opt out). Supports 4-phase backward native emitters across `x86_64` (AVX2/FMA/BMI v3 by default), `aarch64` (128-bit NEON), and `riscv64` (RV64GC + Zba/Zbb default, `-Dzba=false`/`-Dzbb=false` opt-out, `-Drvv=true` for VLEN-agnostic RVV 1.0, plus S-mode/OpenSBI bare-metal kernels via `-Dos=none -Dprofile=kernel -Dper_hart=tp`), and `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (`wasm-js`) (+ `-fp16`) sharing unified mid-end `VEC_PLAN` auto-vectorization (including 128-bit Wasm SIMD). Includes `&T` shorthand for `Ref<T>`, `local` file-private visibility, general `Array<T>` element types (including `Array<F64>`/`Array<F32>`) & struct-owned growable arrays, type-namespaced functions (`fn Type::name<t>(...) -> Ret`) with value/ref method aliasing, profile-configurable bounded caps (`-Dprofile=checked|compact|large|kernel`, `-Dmax_specializations=N`, `-Dmax_scratch_slots=N`, `-Dmax_recursion_depth=N`), on-demand runtime linking & executable DCE, up to 32 parameters (warning above 6 on x86-64, 8 on AArch64/RV64), `spawn`/`join`, `guard`, `--test`, `--bench`, `--verify-ir` / `--verify-after-each-pass`, `--tape-ir`, `--time-passes[=summary|detail|folded]`, and `--debug-info=line|full` (`line` only on Wasm; not a bare boolean flag).
 - **Seed bootstrap (`just self-host`):** Compiles `self_host/` through a 3-stage fixed point (`seed -> stage1 -> stage2 -> stage3`, verifying `cmp stage2 stage3`) using `DEW_SEED_COMPILER`, an existing local/installed `dewdrop`, or the latest published GitHub release fetched and SHA-256-verified by `scripts/install.sh`.
 
 ---
@@ -103,19 +104,19 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 
 Pinned tools are listed in [`.mise.toml`](.mise.toml) (`mise trust && mise install`). `justfile` automatically resolves a `wasmtime`-capable Python via `scripts/dew-python` (falling back to `build/.venv`, `build/check-env`, or `uv run --with-requirements requirements-check.txt`).
 
-> **Note on `just` recipes:** Several recipes accept variadic `*args` (`check`, `check-foundation`, `check-checked-runtime`, `check-stdlib-modules`, `check-native-ffi`, `check-ir-dump`). Always run them in **separate** `just` commands (`just check-checked-runtime && just check`), never chained in one `just` call.
+> **Note on `just` recipes:** Several recipes accept variadic `*args` (`fetch-seed`, `test`, `check-foundation`, `check-checked-runtime`, `check-stdlib-modules`, `check-native-ffi`, `check-ir-dump`, `check-fuzz`, `fuzz-smoke`, `check-tape-fuzz`, `tape-fuzz-smoke`). Always run them in **separate** `just` commands (`just check-checked-runtime && just check`), never chained in one `just` call.
 
 ```sh
 just pre-pr                                    # CI-critical local meta-gate (run before opening a PR)
 just self-host                                 # Build fixed-point build/dewdrop-dew from seed Dewdrop compiler
 just fetch-seed                                # Download and verify the latest published Dewdrop seed binary
-just tools                                     # Build the standalone tools, including dewpkg
+just tools                                     # Build standalone tools (dew, dewlink, dewfmt, dewbug, dewtest, dewbench, dewdis, dewpkg)
 just check-dewpkg                              # Package contracts, resolution, install, and consumer build
 just install                                   # Install self-hosted compiler + tools into ~/.dewdrop and ~/.local/bin
 just test <path/to/test.dew ...>               # Run first-class Dew tests (bare `./dew test` at repo root has no sources)
 ./dew bench <path/to/bench.dew>                # Run first-class Dew benchmarks (bench "..." { ... })
 just check-fmt                                 # Build language-service + dewfmt and run formatter suite
-just check                                     # First-shelf stdlib, feature/target flags, and opaque/newtype checks
+just check                                     # Stdlib, feature flags, opaque/newtypes, methods, local, &T, and profile caps
 just check-foundation                          # Freestanding runtime foundation with self-hosted compiler
 just check-self-host-native                    # Self-hosted native parity and compile-time/RSS benchmark
 just check-self-host-native-rebuild            # Full self-rebuild & byte-identical fixed-point gate (native + Wasmtime)
@@ -129,16 +130,29 @@ just check-wasm-runtime                        # WASI Preview 1 and Facet 0.1 ru
 just check-wasm-js                             # wasm32-js ESM + TypeScript bundle checks
 just check-wide-params                         # Up to 32 function parameters & target spill warnings
 just check-clobber                             # Register-clobber verifier checks
-just check-spills                              # Register-spill diagnostic checks
+just check-spills                              # Register-spill, nested-loop spill, remat, and x86 backward coverage checks
 just check-diagnostics                         # Line/column source diagnostic checks
 just check-opaque-newtypes                     # Opaque ADT & thin newtype enum checks
+just check-type-namespaced-functions           # Type-namespaced methods & value/ref receiver aliasing checks
+just check-unary-ref-types                     # Unary `&T` reference type shorthand checks
+just check-local-visibility                    # File-private (`local`) visibility checks
+just check-profile-caps                        # Profile-configurable bounded capacity caps checks
+just check-recursive-opts                      # Recursive function optimization checks (TCO, shrink-wrap, self-inline, probe)
 just check-native-memory                       # Native memory, layouts, atomics, kernel profile & allocator checks
 just check-ir-dump                             # Self-hosted SSA tape IR disassembler & --guards checks
+just check-verify-ir                           # Opt-in SSA IR verifier (--verify-ir) & capacity guard checks
+just check-vec-loop-plan                       # Mid-end VEC_PLAN IR, TargetProfile gating & 4-ISA parity checks
+just check-backend-isolation                   # Cross-backend isolation boundary checks in self_host/
+just check-ir-schema                           # IR schema single-source-of-truth & raw-opcode ratchet checks
+just check-scalar-bitmanip-wide-ops            # First-class scalar bit-manip, math, and wide-arithmetic checks
+just check-fuzz                                # Deterministic 15-seed 4-target differential fuzz smoke (dewfuzz)
+just check-tape-fuzz                           # Deterministic 20-seed 4-target direct SSA-tape fuzz smoke (dewtapefuzz)
 just check-bench                               # First-class bench / black_box / dewbench suite
-just check-cli                                 # Standalone CLI/linker/test/bench consistency checks
+just check-cli                                 # Standalone CLI/linker/test/bench/dewdis consistency checks
 just check-language-service                    # TextMate grammar, Wasm-backed LSP, and formatter suite
 just check-dewbug                              # 100% self-hosted dewbug debugger checks
 just check-cross                               # x86-64, AArch64, and RV64 (non-RVV + explicit RVV) QEMU cross-target checks
-just check-encoders                            # Self-hosted Dewdrop x86-64 encoder (LLVM MC + known-answer corpus) checks
+just check-encoders                            # Self-hosted x86-64, RV64 privileged, and RV64 Zba/Zbb encoder checks
+just check-proofs                              # Lean 4 formal proofs & axiom/keyword audits
 just release-linux                             # Stripped Linux release + byte-identical output check
 ```

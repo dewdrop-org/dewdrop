@@ -7,7 +7,7 @@ This document defines the memory, safety, provenance, aliasing, initialization, 
 ## 1. Coexistence of Checked and Native Memory
 
 Dewdrop preserves its checked memory model without compromise:
-- **Checked layer (default safe Dew):** `Ref<T>`, general `Array<T>` (scalars, `String`, `Ref<T>`, and fixed-layout structs/enums/tuples), struct-owned growable arrays with deep copy/replace semantics, compact 1-byte packed `Array<U8>` (64-byte aligned base + 64-byte zeroed slack), `Ref<Array<T>>`, 256 bounded activation scratch slots (LIFO reclaim), immutable recursive arena, generational handle checks, and lexically scoped `spawn`/`join` tasks. No garbage collector, no implicit heap allocator, no raw pointers in safe code; violations deterministically trap (exit code `70`).
+- **Checked layer (default safe Dew):** `&T` / `Ref<T>`, general `Array<T>` (scalars, `F32`/`F64`, `String`, `Ref<T>`, and fixed-layout structs/enums/tuples), struct-owned growable arrays with deep copy/replace semantics, compact 1-byte packed `Array<U8>` (64-byte aligned base + 64-byte zeroed slack), `&Array<T>` / `Ref<Array<T>>`, bounded activation scratch slots (default 256, configurable `1..4096` via `-Dmax_scratch_slots=N` or `-Dprofile=compact|large`, LIFO reclaim), immutable recursive arena, generational handle checks, and lexically scoped `spawn`/`join` tasks. No garbage collector, no implicit heap allocator, no raw pointers in safe code; violations deterministically trap (exit code `70`).
 - **Native layer (explicit `unsafe` systems code):** Caller-managed physical/virtual memory accessed through opaque transparent pointer wrappers (`Ptr<T>`, `MutPtr<T>`, `NonNull<T>`) and typed slices (`Slice<T>`, `MutSlice<T>`), backed by caller-provided arenas, stack allocations (`uninit`/`zeroed`), `static` buffers, or hardware MMIO mappings.
 - **No replacement of `Ref<T>`:** `Ref<T>` handles remain checked generational references and are never silently converted to or from `Ptr<T>`/`MutPtr<T>`.
 - **Auditability invariant:** Every operation capable of violating memory safety (raw load/store, volatile MMIO, unaligned access, bulk copy/move/set, pointer-offset dereference, `#non_zero` unchecked construction, atomic raw access, privileged CPU instruction) is gated behind explicit `unsafe { ... }` or `unsafe fn` — including in `freestanding;` and `-Dprofile=kernel` builds.
@@ -42,7 +42,7 @@ For any `unsafe` memory access of type `T` at address `addr`:
 ## 3. Aliasing, Mutability, and Volatility
 
 - **`Ptr<T>` vs. `MutPtr<T>`:** `Ptr<T>` expresses read-only intent; `MutPtr<T>` expresses read-write intent. Unlike Rust's `&mut T`, raw `MutPtr<T>` values **may alias** unless an API's safety contract specifies disjointness (for example, `raw_mem_copy` requires non-overlapping `[src, src+n)` and `[dst, dst+n)`, whereas `raw_mem_move` permits overlap).
-- **Compiler assumptions today:** Dewdrop does **not** perform speculative type-based alias analysis (TBAA) across `unsafe` raw loads/stores (`OP_RAW_LOAD`, `OP_RAW_STORE`, `OP_MEM_BULK`, `OP_ATOMIC_OP`, `OP_FENCE`). All native memory effect opcodes (`600..612`) are treated as full memory-effect barriers by SSA DCE, CSE, SROA, dead-store elimination, loop-invariant code motion, and fast-loop vectorizers.
+- **Compiler assumptions today:** Dewdrop does **not** perform speculative type-based alias analysis (TBAA) across `unsafe` raw loads/stores (`OP_MEM_LOAD`, `OP_MEM_STORE`, `OP_MEM_BULK`, `OP_ATOMIC_LOAD`..`OP_ATOMIC_CAS`, `OP_MEM_FENCE`). All native memory effect opcodes (`600..615`, `OP_NATIVE_EFFECT_FIRST..OP_NATIVE_EFFECT_LAST`) are treated as full memory-effect barriers by SSA DCE, CSE, SROA, dead-store elimination, loop-invariant code motion, and fast-loop vectorizers.
 - **Volatile accesses (`raw_read_volatile`, `raw_write_volatile`):** Guaranteed never to be elided, duplicated, reordered past other volatile accesses or fences, or merged by the compiler. Volatile accesses provide **compiler ordering** for MMIO/device registers, **not** inter-thread synchronization (use atomics/fences for SMP synchronization).
 
 ---
@@ -50,7 +50,7 @@ For any `unsafe` memory access of type `T` at address `addr`:
 ## 4. Initialization and Lifetime Semantics
 
 - **Stack `uninit` and `zeroed`:**
-  - `var buf: T = zeroed;` reserves an aligned stack slot (`OP_ALLOCA`) and zero-initializes all `sizeof::<T>()` bytes before first use.
+  - `var buf: T = zeroed;` reserves an aligned stack slot (`OP_STACK_ALLOCA`) and zero-initializes all `sizeof::<T>()` bytes before first use.
   - `var buf: T = uninit;` reserves an aligned stack slot without zeroing. Reading uninitialized bytes before writing them is undefined behavior.
 - **Static `uninit` and `zeroed`:**
   - `static [mut] S: T = zeroed;` is placed in `.bss` (zero-filled by the OS loader or early kernel `.bss` clear).

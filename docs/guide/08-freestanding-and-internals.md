@@ -37,7 +37,7 @@ Three trusted `extern` namespaces become available (and are rejected in ordinary
 
 | Namespace | Availability | Capabilities |
 | --- | --- | --- |
-| **`extern "dew.raw"`** | Native & Wasm | Compiler-lowered machine intrinsics (never emitted as imports):<br>• Little-endian memory: `load8/16/32/64`, `store8/16/32/64`<br>• Bitcasts: `i32_from_bits`, `i64_from_bits`, `f32_from_bits`, `f64_from_bits`, and `*_bits`<br>• Unchecked math: `u32_div_nonzero`, `u32_rem_nonzero`<br>• Bulk memory: `memcpy`, `memmove`, `memset` (native); `move`, `fill`, `copy_from_application`, `copy_to_application`, `application_load8/store8`, `memory_size/grow`, `application_size/grow` (Wasm)<br>• Native atomics: `atomic_load_{relaxed,acquire}_{u32,u64}`, `atomic_store_{relaxed,release}_{u32,u64}`, `atomic_exchange_acqrel_u32`, `atomic_compare_exchange_acqrel_u32`<br>• Indirect call & traps: `call_u32(fn_addr, arg)` (native), `linux_thread_key()` (Linux: `fs:0`/`tpidr_el0`/`tp`), `hardware_trap()` |
+| **`extern "dew.raw"`** | Native & Wasm | Compiler-lowered machine intrinsics (never emitted as imports):<br>• Little-endian memory: `load8/16/32/64`, `store8/16/32/64`<br>• Bitcasts: `i32_from_bits`, `i64_from_bits`, `f32_from_bits`, `f64_from_bits`, and `*_bits`<br>• Unchecked math: `u32_div_nonzero`, `u32_rem_nonzero`<br>• Bulk memory: `memcpy`, `memmove`, `memset` (native); `move`, `fill`, `copy_from_application`, `copy_to_application`, `application_load8/store8`, `memory_size/grow`, `application_size/grow` (Wasm)<br>• Native atomics: `atomic_load_{relaxed,acquire}_{u32,u64}`, `atomic_store_{relaxed,release}_{u32,u64}`, `atomic_exchange_acqrel_u32`, `atomic_compare_exchange_acqrel_u32`<br>• Per-hart anchors & compile-time caps: `per_hart_{tp,sscratch,gs,fs,tpidr_el0,tpidr_el1}_{get,set}` (for `-Dper_hart=...`), `config_max_{specializations,scratch_slots,recursion_depth}`<br>• Indirect call & traps: `call_u32(fn_addr, arg)` (native), `linux_thread_key()` (Linux: `fs:0`/`tpidr_el0`/`tp`), `hardware_trap()` |
 | **`extern "dew.platform"`** | Native only | Direct, unguarded calls to OS or fixed-assembly platform leaf symbols (`dd_os_reserve`, syscall wrappers, etc.). Cannot call back into symbols exported by the same freestanding unit. |
 | **`extern "dew.address"`** | Native only | Zero-argument `() -> U64` bindings returning the PC-relative address (`lea sym(%rip)` / `adrp+add`) of a data or function symbol in the linked image. |
 
@@ -85,19 +85,19 @@ flowchart LR
 
 ## 3. Codebase Map: Navigating `self_host/`
 
-All **60** source files in `self_host/sources.txt`, grouped by subsystem:
+All **70** source files in `self_host/sources.txt`, grouped by subsystem:
 
 | Subsystem | Files | What to Look Here For |
 | --- | --- | --- |
 | **Lexing & Guards** | `lexer.dew`, `features.dew`, `freestanding.dew`, `guards.dew` | Token scanning, `#feature` skipping, freestanding validation & raw intrinsics, top-of-function `guard` declarations |
-| **Types, Layouts & Pointers** | `scalar_types.dew`, `float_bits.dew`, `simd.dew`, `type_syntax.dew`, `generic_types.dew`, `generic_routines.dew`, `native_layout.dew`, `native_ptr.dew` | Exact base-$2^{32}$ decimal-to-IEEE-754 float parsing, type interning, generic inference & monomorphization, `#repr`/`#align` layouts, inline arrays `[T; N]`, `unsafe` raw pointers/atomics/alloca/fn pointers |
+| **Types, Layouts & Pointers** | `scalar_types.dew`, `float_bits.dew`, `simd.dew`, `type_syntax.dew`, `generic_types.dew`, `generic_routines.dew`, `native_layout.dew`, `native_ptr.dew` | Exact base-$2^{32}$ decimal-to-IEEE-754 float parsing, type interning, `&T` shorthand, generic inference & monomorphization, `#repr`/`#align` layouts, inline arrays `[T; N]`, `unsafe` raw pointers/atomics/alloca/fn pointers/RV64 S-mode privileged ops |
 | **Aggregates & Data** | `records.dew`, `tuples.dew`, `enums.dew`, `arrays.dew`, `byte_sequences.dew` | Struct/enum word layouts, recursive arena boxing, array/ref lowering, 256-byte string literal checkpoints |
-| **SSA Tape, IR & Control** | `ir_opcodes.dew`, `ir_dump.dew`, `scalar_tape.dew`, `control.dew`, `variables.dew`, `loops.dew`, `match.dew`, `tasks.dew` | Central SSA opcode constants, `--dump-ir` tape disassembler, core 7-word SSA tape, `var` phis & parallel edge copies, exhaustive `match` + variant facts, `spawn`/`join` affine verification |
-| **Debug Metadata** | `debug_tape.dew`, `native_debug.dew`, `native_debug_types.dew` | Line/column and binding location recording, `.dew.debug` (`DEWDBG02`), `.debug_dew_types` (`DEWTYP01`), `.debug_dew_sources` (`DEWSRC01`) |
-| **Optimizations & Analysis** | `range_proofs.dew`, `loop_rewrites.dew`, `loop_vector_reduction.dew`, `byte_reduction.dew`, `tape_index.dew`, `seg_liveness.dew`, `return_facts.dew` | Path-sensitive bounds/null proofs, loop unrolling & vector reduction lowering, SIMD byte reduction (including RVV 1.0), $O(N)$ `TapeIndex`, exact segmented liveness & coalescing, recursive return-fact fixed-point & constant arg propagation |
-| **Wasm & JS Backends** | `wasm_runtime.dew`, `scalar_wasm.dew`, `js_abi.dew` | Runtime service import planning, multi-memory core Wasm binary writer, `wasm32-js` (`DEWJS01`) ESM metadata |
-| **Native Backend** | `native_bytes.dew`, `x86.dew`, `aarch64.dew`, `riscv64.dew`, `native_machine.dew`, `native_simd.dew`, `native_clobber.dew`, `x86_schedule.dew`, `x86_vec_emit.dew`, `native_map.dew`, `native_tape.dew`, `x86_abi.dew`, `x86_peepholes.dew`, `x86_backward.dew`, `native_aarch64.dew`, `aarch64_vec_emit.dew`, `native_rv64.dew`, `rv64_vec_emit.dew`, `elf.dew` | Machine-code encoders (x86-64, AArch64, RV64IMAFD + RVV 1.0), register-clobber & spill planning, x86-64 ABI/peepholes/100%-backward lowering & scheduling, AArch64/RV64 lowering, thin `VEC_PLAN` emitters for AVX2/NEON/RVV 1.0 & elementwise map passes, SSE2/NEON/RVV/FP16 codegen, relocatable ELF64 writer |
-| **Orchestration** | `module.dew`, `main.dew` | Top-level compilation pipeline, prelude installation, `--test`/`--bench` emission, entry point & diagnostics |
+| **SSA Tape, IR & Control** | `ir_opcodes.dew`, `ir_dump.dew`, `scalar_tape.dew`, `tape_normalize.dew`, `verify_ir.dew`, `tape_loader.dew`, `control.dew`, `variables.dew`, `loops.dew`, `match.dew`, `tasks.dew` | Single-source-of-truth SSA schema constants, `--dump-ir` tape disassembler, core 7-word SSA tape, post-frontend normalization, opt-in `--verify-ir` / `--verify-after-each-pass` verifier, `--tape-ir` direct SSA-tape loader, `var` unified `OP_PHI` + `OP_EDGE_MOVE`, exhaustive `match` + variant facts, `spawn`/`join` affine verification |
+| **Debug Metadata** | `debug_tape.dew`, `native_debug.dew`, `native_debug_types.dew` | Parallel debug side-table (`dbg` / `debug_side_remap`, extracted from `OP_DEBUG` post-normalization), `.dew.debug` (`DEWDBG02`), `.debug_dew_types` (`DEWTYP01`), `.debug_dew_sources` (`DEWSRC01`) |
+| **Shared Mid-End & Vector Planning** | `range_proofs.dew`, `loop_rewrites.dew`, `loop_vector_reduction.dew`, `byte_reduction.dew`, `tape_index.dew`, `seg_liveness.dew`, `native_ssa_opt.dew`, `recur_opt.dew`, `copy_elision.dew`, `vec_loop_plan.dew`, `vec_idioms.dew`, `return_facts.dew` | Path-sensitive bounds/null proofs, loop unrolling & SIMD byte reductions, $O(N)$ `TapeIndex`, segmented liveness with loop-depth weighting, `TargetProfile`-gated shared Tape IR passes (LICM/IVSR, if-conversion, CSE), recursive TCO/shrink-wrapping/self-inlining, last-use `OP_OBJECT_COPY` elision, unified 4-ISA `VEC_PLAN` & idioms, interprocedural return-fact ranges & array min-length propagation |
+| **Wasm & JS Backends** | `wasm_runtime.dew`, `scalar_wasm.dew`, `wasm_vec_emit.dew`, `js_abi.dew` | Runtime service import planning, multi-memory core Wasm binary writer, 128-bit Wasm SIMD `VEC_PLAN` emitter, `wasm32-js` (`DEWJS01`) ESM metadata |
+| **Native Backends** | `native_bytes.dew`, `x86.dew`, `aarch64.dew`, `riscv64.dew`, `native_machine.dew`, `native_simd.dew`, `native_clobber.dew`, `x86_schedule.dew`, `native_map.dew`, `native_tape.dew`, `x86_abi.dew`, `x86_peepholes.dew`, `x86_vec_emit.dew`, `x86_backward.dew`, `native_aarch64.dew`, `aarch64_vec_emit.dew`, `aarch64_backward.dew`, `native_rv64.dew`, `rv64_vec_emit.dew`, `rv64_backward.dew`, `elf.dew` | Machine-code encoders (x86-64, AArch64, RV64GC + Zba/Zbb + S-mode + RVV 1.0), register-clobber & spill planning, 4-phase backward emitters for all 3 native ISAs (`x86_backward.dew`, `aarch64_backward.dew`, `rv64_backward.dew`), thin `VEC_PLAN` emitters for AVX2/NEON/RVV 1.0, SSE2/NEON/RVV/FP16 codegen, relocatable ELF64 writer |
+| **Orchestration** | `module.dew`, `main.dew` | Top-level compilation pipeline, `local` visibility & prelude installation, `--test`/`--bench` emission, entry point & diagnostics |
 
 ---
 
@@ -106,9 +106,9 @@ All **60** source files in `self_host/sources.txt`, grouped by subsystem:
 - **`runtime/checked/`:** The freestanding Dew implementation of memory regions (`aggregates.dew`, `references.dew`, `roots.dew`, including 256 scratch slots and packed 64-byte-aligned `Array<U8>` with 64-byte zeroed slack), numeric traps (`numeric.dew`), lifecycle & callbacks (`lifecycle.dew`), task pool & OS thread backends (`tasks.dew`, `tasks_{linux,macos,windows}.dew`), accelerated collection & SWAR/SIMD bulk byte/UTF-8 kernels (`collections_*.dew`, `ds_bytes_*`, `ds_utf8_*`), Zig-style streams, sync FS, and process/net backends across Linux, macOS, and Windows (`streams.dew`, `fs.dew`, `stdlib_io_{macos,windows}.dew`, `stdlib_proc_{macos,windows}.dew`, `net*.dew`, `stdlib_io_wasip2.dew`, `wasi2_cabi.dew`), host TLS (`tls*.dew`, `tls_linux_openssl.c`), `wasm32-js` runtime (`wasm_js.dew`), and stdlib native services (`bytes.dew`, `codecs.dew`, `url.dew`, `json.dew`, `files.dew`, `time.dew`, `http.dew`).
 - **`runtime/driver/`:** The freestanding Dew compiler host—CLI parsing (`options.dew`), 2-3-4 B-tree feature flag table (`features.dew`), source window cache (`scanner.dew`, `sources.dew`), 3 KiB artifact stager (`artifact.dew`), retained-tape packer (`tape.dew`), and Linux/macOS `dew test` dispatcher (`test_command.dew`).
 - **`runtime/bench/`:** Freestanding native benchmark harness (`native_harness.dew`) used by `dew bench`.
-- **`runtime/linux/` & `runtime/foundation/`:** Minimal assembly adapters for libc-free Linux startup/syscalls/TLS (x86-64, AArch64, RV64), macOS ABI (`macos_abi.S`), Windows entry, Win64 & Winsock2 ABI thunks (`windows_abi.S`, `windows_net_abi.S`, `ws2_32.def`), plus `runtime/linux/compiler_hot_paths.S` (x86-64/RV64 hot-path fast routines for compiler builds).
-- **`runtime/wasm/`:** WAT host glue for WASI Preview 1 (`wasi.wat`), pure WASI 0.2 (`wasi2_os.wat`, `wasi2-wit/`), Facet 0.1 (`facet.wat`), command entry (`command.wat`), WASI file I/O (`stdlib_io_wasi.wat`), and legacy WASI 0.2 socket WIT (`sockets-wit/`).
-- **`tooling/` & `dewbug/`:** Self-hosted Dew developer tools—the CLI driver (`tooling/cli/`, including `dew.json` & automatic stdlib resolution), `dewlink` (with on-demand runtime linking & executable DCE), the zero-AST streaming formatter (`tooling/fmt/dew_fmt.dew`), the Wasm-backed LSP language service core (`tooling/analysis/`), the disassembler (`dewdis`), and the 100% self-hosted zero-libc debugger (`dewbug/`).
+- **`runtime/linux/` & `runtime/foundation/`:** Minimal assembly adapters for libc-free Linux startup/syscalls/TLS (x86-64, AArch64, RV64), macOS entry (`macos_entry.S`), Windows entry & Win64 ABI thunks (`windows_abi.S`, `ws2_32.def`), per-hart freestanding scratch context (`per_hart_scratch.dew`), plus `runtime/linux/compiler_hot_paths.S` (x86-64/RV64 hot-path fast routines for compiler builds). Checked-runtime ABI shims (`macos_abi.S`, `windows_net_abi.S`, `stdlib_io_wasi.wat`) live alongside their callers in `runtime/checked/`.
+- **`runtime/wasm/`:** WAT host glue for WASI Preview 1 (`wasi.wat`), pure WASI 0.2 (`wasi2_os.wat`, `wasi2-wit/`), Facet 0.1 (`facet.wat`), command entry (`command.wat`), and legacy WASI 0.2 socket WIT (`sockets-wit/`).
+- **`tooling/` & `dewbug/`:** Self-hosted Dew developer tools—the CLI driver (`tooling/cli/`, including `dew.json`, `dew self-host`, and automatic stdlib resolution), `dewlink` (with on-demand runtime linking, bare-metal `--os none`, & executable DCE), `dewtest` & `dewbench`, the zero-AST streaming formatter (`tooling/fmt/dew_fmt.dew`), the Wasm-backed LSP language service core (`tooling/analysis/`), the disassembler (`dewdis`), differential fuzzers (`dewfuzz`, `dewtapefuzz`), Linux `dewpkg`, and the 100% self-hosted zero-libc debugger (`dewbug/`).
 
 ---
 
@@ -138,7 +138,7 @@ The legacy Goose Stage-0 bootstrap (`compiler/*.goose`) was retired after `v0.1.
 | Capability | Self-Hosted (`build/dewdrop-dew` via `./dew`) |
 | --- | --- |
 | **CLI style** | `./dew [SUBCOMMAND] [OPTS] [SRC ...]` (auto-discovers `dew.json` + stdlib modules; bare invocation compiles to stdout) |
-| **Targets** | `x86_64` (AVX2/FMA/BMI), `aarch64` (128-bit NEON), `riscv64` (RV64GC default; `-Drvv=true` for RVV 1.0), `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (`wasm-js`) (+ `-fp16`) |
+| **Targets** | `x86_64` (AVX2/FMA/BMI), `aarch64` (128-bit NEON), `riscv64` (RV64GC + Zba/Zbb default; `-Drvv=true` for RVV 1.0; OpenSBI S-mode kernels), `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (`wasm-js`) (+ `-fp16`), all with 4-ISA `VEC_PLAN` auto-vectorization |
 | **Function parameters** | Up to 32 parameters (stack spill + target-aware warning >6 x86-64 / >8 AArch64 & RV64) |
 | **Methods & namespaces** | Type-namespaced functions (`fn Type::name<t>(...) -> Ret`), first-parameter dot calls, and automatic `T` ↔ `Ref<T>` value/ref aliasing |
 | **Arrays & iteration** | General `Array<T>` element types (scalars, `String`, `Ref<T>`, inline structs/enums/tuples), struct-owned growable arrays, packed 64B-aligned `Array<U8>`, `for item in array` / `for (a, b) in pairs`, and `.push(...)` |
@@ -156,9 +156,14 @@ The legacy Goose Stage-0 bootstrap (`compiler/*.goose`) was retired after `v0.1.
 Run `just --list` for all recipes. Key verification gates:
 
 ```sh
-just check                          # First-shelf stdlib, feature/target flags, opaque/newtypes, and type-namespaced functions
-just check-cross                    # Cross-target x86-64, AArch64, and RV64 (scalar RV64GC + explicit -Drvv=true RVV) QEMU checks
-just check-encoders                 # Self-hosted Dewdrop x86-64 encoder (LLVM MC + known-answer corpus) checks
+just pre-pr                         # CI-critical local meta-gate
+just check                          # Stdlib, feature flags, opaque/newtypes, methods, local, &T, and profile caps
+just check-verify-ir                # Opt-in SSA IR verifier (--verify-ir) & capacity guards
+just check-vec-loop-plan            # Mid-end VEC_PLAN IR, TargetProfile gating & 4-ISA parity
+just check-backend-isolation        # Cross-backend isolation boundaries in self_host/
+just check-ir-schema                # Single-source-of-truth IR schema & raw-opcode ratchet
+just check-cross                    # Cross-target x86-64, AArch64, and RV64 (scalar + explicit -Drvv=true RVV) QEMU checks
+just check-encoders                 # Self-hosted x86-64, RV64 privileged, and RV64 Zba/Zbb encoder checks
 just check-wasm-runtime             # Linked WASI Preview 1 and Facet 0.1 checks under Wasmtime
 just check-wasm-js                  # wasm32-js ESM + TypeScript bundle verification
 just check-desktop                  # macOS and Windows runtime checks (pass WINE=... on Linux)
@@ -170,8 +175,10 @@ just check-wide-params              # Up to 32 function parameters & target spil
 just check-bench                    # First-class bench / black_box / ./dew bench suite
 just check-fmt                      # Zero-AST streaming Dew formatter suite
 just check-language-service         # TextMate grammar, Wasm-backed LSP, and formatter suite
-just check-dewbug                 # 100% self-hosted dewbug debugger checks
+just check-dewbug                   # 100% self-hosted dewbug debugger checks
 just check-checked-runtime          # Production Dew checked runtime verification
+just check-fuzz                     # 15-seed 4-target differential fuzz smoke (dewfuzz)
+just check-tape-fuzz                # 20-seed 4-target direct SSA-tape fuzz smoke (dewtapefuzz)
 just check-self-host-native-rebuild # Full self-rebuild & byte-identical fixed-point gate
 ```
 

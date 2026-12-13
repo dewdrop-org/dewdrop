@@ -8,14 +8,16 @@ Running `just tools` produces compact, static binaries in `build/` (and in Linux
 
 | Binary | Subcommand | Role |
 | --- | --- | --- |
-| `dew` | `dew ...` | Front-end driver (`build`, `run`, `compile`, `check`, `dump ir`, `help`, `--version`) and subcommand dispatcher. |
-| `dewlink` | `dew link` / `dew debug --bundle` | Native ELF64/DWARF5, macOS/Windows (including on-demand `ws2_32.dll`), WASI/Facet, and `wasm32-js` linker with on-demand runtime linking, executable dead-function elimination (DCE), and `--strip`. |
+| `dew` | `dew ...` | Front-end driver (`build`, `run`, `compile`, `check`, `dump ir`, `self-host`, `stage-artifacts`, `resolve-stdlib`, `help`, `--version`) and subcommand dispatcher. |
+| `dewlink` | `dew link` / `dew debug --bundle` | Native ELF64/DWARF5 (including bare-metal `--os none`), macOS/Windows (including on-demand `ws2_32.dll`), WASI/Facet, and `wasm32-js` linker with on-demand runtime linking, executable dead-function elimination (DCE), and `--strip`. |
 | `dewfmt` | `dew fmt` | Zero-AST streaming source formatter. |
 | `dewbug` | `dew debug` | 100% self-hosted native & DAP debugger. |
-| `dewtest` | `dew test` | Test discovery and execution runner. |
+| `dewtest` | `dew test` | Test discovery, execution runner, and self-host rebuild/parity verifier (`self-host-native`, `self-host-wasm`, `self-host-matrix`). |
 | `dewbench` | `dew bench` | Benchmark runner and baseline comparator. |
 | `dewdis` | *(standalone)* | Self-hosted disassembler for compiled `.wasm` modules (WAT) and native ELF `.o` objects (`x86_64`, `aarch64`, `riscv64`). |
 | `dewpkg` | `dew install` | Package installer, capsule packer, and deterministic `dew.lock` resolver (Linux; links host OpenSSL). |
+
+*(Additional developer fuzzers `build/dewfuzz` and `build/dewtapefuzz` are built with `just dewfuzz` and `just dewtapefuzz`.)*
 
 > **Desktop platforms (macOS & Windows):** Native `dewdrop`, `dewbug`, and `dewdis` binaries ship alongside the Python `dew` wrapper and bundled Wasm formatter/LSP, with full native stdlib runtime parity for console I/O, filesystem, clocks, args/env, processes, and IPv4/IPv6 TCP/UDP networking.
 
@@ -36,6 +38,9 @@ Running `just tools` produces compact, static binaries in `build/` (and in Linux
 | `dew link [OPTIONS] OBJECT [OBJECT ...] -o OUTPUT` | Link one or more pre-compiled Dew `.o` or `.wasm` artifacts using the native, bare-metal, WASI, or Wasm-JS linker. |
 | `dew debug [OPTIONS] ...` | Launch `dewbug` or build a split-symbol debug bundle. |
 | `dew install [PACKAGE ...]` | Install and lock `dew.json` package dependencies (dispatches to `dewpkg install`). |
+| `dew self-host PLATFORM OUTPUT [OPTIONS]` | Build the self-hosted compiler executable for `linux-{x86_64,aarch64,riscv64}`, `macos-{aarch64,x86_64}`, or `windows-x86_64`. |
+| `dew stage-artifacts [OPTIONS]` | Stage cross-platform self-host parity fixtures and artifacts. |
+| `dew resolve-stdlib [OPTIONS] [SOURCE ...]` | Print the auto-resolved `stdlib/*.dew` module paths for the supplied sources. |
 | `dew help [SUBCOMMAND]` | Show top-level or subcommand usage. |
 | `dew --version` / `-V` | Print the Dewdrop version string. |
 
@@ -69,7 +74,7 @@ arguments (`--` ends option parsing).
 | `--target <T>` | `x86_64`, `aarch64`, `riscv64`, `wasm32-wasi`, `wasm32-wasip2`, `wasm32-unknown`, `wasm32-js` (plus `-fp16` suffixes). Aliases: `wasm-js` → `wasm32-js`, `wasm-wasi` → `wasm32-wasi`, `wasi2` / `wasm-wasip2` → `wasm32-wasip2`. | `build`, `run`, `compile`, `check`, `test`, `bench`, `dump`, `link` |
 | `--os <OS>` | `linux`, `macos`, `windows`, `wasi`, `facet`, `js`, `none`, `unknown`. | `build`, `run`, `compile`, `check`, `test`, `bench`, `dump`, `link` |
 | `--runner <R>` | `native`, `wasmtime`, `slipstream`. | `run`, `test`, `bench` |
-| `-D NAME=VALUE` / `-DNAME=VALUE` | Define a compile-time `#feature` flag. `-Dtarget=...`, `-Dos=...`, and `-Druntime=...` remain accepted as backwards-compatible aliases for `--target`, `--os`, and `--runner`. On `riscv64`, Zba + Zbb bitmanip extensions are enabled by default (StarFive JH7110 / RVA22); pass `-Dzba=false` and/or `-Dzbb=false` to target pure RV64GC without Zba/Zbb instructions, or pass `-Drvv=true` to enable VLEN-agnostic RVV 1.0 auto-vectorization (default `riscv64` emits zero RVV instructions). | All compiler subcommands + `dewdrop-dew` |
+| `-D NAME=VALUE` / `-DNAME=VALUE` | Define a compile-time `#feature` flag. `-Dtarget=...`, `-Dos=...`, and `-Druntime=...` remain accepted as backwards-compatible aliases for `--target`, `--os`, and `--runner`. Built-in compiler defines include `-Dprofile=checked\|compact\|large\|kernel`, bounded capacity overrides `-Dmax_specializations=N` (`1..65536`), `-Dmax_scratch_slots=N` (`1..4096`), and `-Dmax_recursion_depth=N` (`1..65536`), per-hart scratch anchors (`-Dper_hart=tp\|sscratch\|gs\|fs\|tpidr_el0\|tpidr_el1`), `-Dno_simd=true` / `-Dsimd=false`, `-Dclobber=true`, and `-Dspills=true`. On `riscv64`, Zba + Zbb bitmanip extensions are enabled by default (StarFive JH7110 / RVA22); pass `-Dzba=false` and/or `-Dzbb=false` to target pure RV64GC without Zba/Zbb instructions, or pass `-Drvv=true` to enable VLEN-agnostic RVV 1.0 auto-vectorization (default `riscv64` emits zero RVV instructions). | All compiler subcommands + `dewdrop-dew` |
 
 ### 3.2 Output
 
@@ -90,9 +95,13 @@ arguments (`--` ends option parsing).
 | `--debug-info <MODE>` | `none`, `line`, or `full`. |
 | `--debug-runtime <MODE>` | `off` or `inspect`. |
 | `--debug-prefix-map OLD=NEW` | Remap source paths recorded in debug info (repeatable). |
-| `--module NAME FILE` / `--module NAME=FILE` | Associate a source file with an external module namespace (repeatable). In `dewdrop-dew`, `--module NAME` / `--module=NAME` sets the active namespace for following files. |
+| `--module NAME FILE` | Associate a source file with an external module namespace (repeatable). In `dewdrop-dew`, `--module NAME` / `--module=NAME` sets the active namespace for following files. |
 | `--compiler PATH` | Override the `dewdrop-dew` compiler binary path. |
 | `--no-auto-stdlib` | Disable automatic symbol-based standard library module resolution (supported across `build`, `run`, `compile`, `check`, `test`, `bench`, and `dump ir`). |
+| `--verify-ir` | Run the SSA IR invariant verifier (`self_host/verify_ir.dew`) at key pipeline boundaries (`build`, `run`, `compile`, `check`, `test`, `bench`, `dump ir`, and `dewdrop-dew`). |
+| `--verify-after-each-pass` | Run the SSA IR invariant verifier after every individual mid-end/planning pass. |
+| `--time-passes[=summary\|detail\|folded]` | *(Direct `dewdrop-dew`)* Report per-phase or per-sub-pass compile timing to stderr (`summary` keeps parallel compilation; `detail` runs single-threaded with per-sub-pass breakdown and top-16 slowest functions; `folded` emits flamegraph stacks). |
+| `--tape-ir` | *(Direct `dewdrop-dew`)* Accept direct SSA-tape input generated by `dewtapefuzz` (`self_host/tape_loader.dew`). |
 
 ### 3.4 Native and Wasm Linking
 

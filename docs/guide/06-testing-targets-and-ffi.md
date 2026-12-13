@@ -115,8 +115,8 @@ Select output targets with `-Dtarget=TARGET` and override the OS seen by `#featu
 | `-Dtarget` value | Output Format | Default `-Dos` | Other Allowed `-Dos` |
 | --- | --- | --- | --- |
 | `x86_64`, `x86_64-fp16` | Relocatable ELF64 object (x86-64-v3 AVX2/FMA/BMI by default; scalar-only under `-Dno_simd=true` / `-Dprofile=kernel`) | Host OS (`linux`, `macos`, `windows`) | `linux`, `macos`, `windows`, `unknown`, `none` |
-| `aarch64`, `aarch64-fp16` | Relocatable ELF64 object (128-bit NEON auto-vectorization) | Host OS | `linux`, `macos`, `windows`, `unknown` |
-| `riscv64`, `riscv64-fp16` | Relocatable ELF64 object (scalar RV64GC default; `-Drvv=true` enables VLEN-agnostic RVV 1.0 auto-vectorization) | Host OS | `linux`, `unknown` |
+| `aarch64`, `aarch64-fp16` | Relocatable ELF64 object (128-bit NEON auto-vectorization) | Host OS | `linux`, `macos`, `windows`, `unknown`, `none` |
+| `riscv64`, `riscv64-fp16` | Relocatable ELF64 object (scalar RV64GC + Zba/Zbb default; `-Dzba=false`/`-Dzbb=false` opt-out; `-Drvv=true` enables VLEN-agnostic RVV 1.0 auto-vectorization) | Host OS | `linux`, `macos`, `windows`, `unknown`, `none` |
 | `wasm32-wasi`, `wasm32-wasi-fp16` | Multi-memory core Wasm module | `wasi` | *(only `wasi`)* |
 | `wasm32-unknown`, `wasm32-unknown-fp16` | Multi-memory core Wasm module | `unknown` | `facet` |
 | `wasm32-js` (`wasm-js`), `wasm32-js-fp16` *(self-hosted)* | Multi-memory Wasm + `DEWJS01` ESM metadata | `js` | *(only `js`)* |
@@ -127,7 +127,7 @@ Select output targets with `-Dtarget=TARGET` and override the OS seen by `#featu
 
 | Platform | Linking Model | Runtime Characteristics |
 | --- | --- | --- |
-| **Linux x86-64 / AArch64 / RV64** | Static ELF, **zero libc** (`dewlink` / `lld -flavor gnu -static`; on-demand runtime linking, executable DCE, auto-links OpenSSL only if `stdlib/tls.dew` is used) | Full checked runtime, parallel scoped tasks, streams/sync FS, IPv4/IPv6 TCP+UDP, DNS, HTTP/TLS, AVX2 / 128-bit NEON / opt-in `-Drvv=true` RVV 1.0 auto-vectorization, self-hosted compiler host |
+| **Linux x86-64 / AArch64 / RV64** | Static ELF, **zero libc** (`dewlink` / `lld -flavor gnu -static`; on-demand runtime linking, executable DCE, auto-links OpenSSL only if `stdlib/tls.dew` is used; bare-metal `--os none --text-base` supported for S-mode/OpenSBI kernels) | Full checked runtime, parallel scoped tasks, streams/sync FS, IPv4/IPv6 TCP+UDP, DNS, HTTP/TLS, AVX2 / 128-bit NEON / RV64 Zba+Zbb & opt-in `-Drvv=true` RVV 1.0 auto-vectorization, self-hosted compiler host |
 | **macOS x86-64 / AArch64** | ELF translated to Mach-O, links `libSystem` | Full native checked runtime & stdlib parity (streams, sync FS, clocks, args/env, processes, IPv4/IPv6 TCP+UDP/DNS), `MAP_JIT` code publication, parallel scoped tasks (pthreads), self-hosted compiler host *(host TLS remains Linux-only; desktop archives ship native `dewdrop`/`dewbug`/`dewdis` + Python `dew` wrapper + Wasm fmt/LSP)* |
 | **Windows x86-64 / AArch64** | ELF translated to COFF, imports `kernel32` (and `ws2_32.dll` on demand when networking is used) | Full native checked runtime & stdlib parity (streams, sync FS, clocks, args/env, processes, IPv4/IPv6 TCP+UDP/DNS via Winsock2 thunks), parallel scoped tasks (Win32), SysV-to-Win64 thunks; x86-64 supports compiler host *(host TLS remains Linux-only)* |
 | **Wasm WASI Preview 1** | Core Wasm merged with checked runtime + `wasi.wat` | Multi-memory command (`_start` + `memory`), files (preopen), clocks, serial tasks, WASI self-hosted compiler |
@@ -170,7 +170,10 @@ Useful native linking flags (accepted by `dewlink`, `dew build`, and `dew test` 
 - `--lockfile path/to/dew.lock` — supply an explicit package lockfile.
 - `--host-tls` — explicitly link the Linux host OpenSSL provider (auto-enabled when `ds_tls_*` symbols are referenced).
 - `--compiler build/dewdrop-dew` (or `--runtime-dew`) *(for `dewlink`)* — specify the self-hosted compiler binary used to compile runtime objects.
+- `--text-base ADDR` / `--image-base ADDR` and `--stack-size BYTES` *(with `--os none`)* — link bare-metal ELF64 kernel images at a 4 KiB-aligned load address (such as `0x80200000` with [`boot/rv64_sbi_entry.S`](../../boot/README.md)), placing `.text.boot` at `ADDR` and synthesizing `__bss_start`/`__bss_end`/`__stack_top`.
+- `--strip` — strip symbols/section metadata from linked native executables.
 - `--compiler-host` / `--debugger-host` *(for `dewlink`)* — link the compiler-driver I/O layer or `dewbug` OS debugger host adapter.
+- `dew self-host PLATFORM OUTPUT` — cross-build the self-hosted compiler for `linux-{x86_64,aarch64,riscv64}`, `macos-{aarch64,x86_64}`, or `windows-x86_64`.
 
 ### WebAssembly linking (`scripts/link_wasm.py`)
 

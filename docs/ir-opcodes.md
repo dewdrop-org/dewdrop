@@ -6,6 +6,10 @@ Row `0` is the tape header / scope anchor. Live instructions start at row `7` (`
 
 All numeric opcode constants are defined centrally in [`self_host/ir_opcodes.dew`](../self_host/ir_opcodes.dew), and the human-readable tape disassembler lives in [`self_host/ir_dump.dew`](../self_host/ir_dump.dew).
 
+> **Post-normalization invariants (`self_host/tape_normalize.dew`, `self_host/verify_ir.dew`):**
+> - **Parallel debug side-table:** The frontend emits `OP_DEBUG` (`16`) inline, then `normalize_tape_with_debug` extracts every `OP_DEBUG` record into a separate parallel side-table (`self_host/debug_tape.dew`: 4-word header, 3-word scope entries, 7-word records keyed by SSA row ID), leaving **zero** `OP_DEBUG` rows in the normalized SSA tape (`VERIFY_STAGE_NO_DEBUG`). Mid-end and backend passes update the side-table via `debug_side_remap`, ensuring `--opt=release --debug-info=full` emits byte-identical `.text` to `--opt=release`.
+> - **Preserved `c`-word immediates:** Opcodes with an immediate payload in word `c` (`+3`) pre-liveness (`op_has_c_imm`: `OP_BYTES_COUNT`, `OP_VEC_REPLACE`, `OP_VEC_SHUFFLE`) have `(row, c)` extracted into a sorted `imms` side-table (`tape_imm_lookup`) immediately before `demand` writes liveness use-counts into `+3`.
+
 ## Disassembling IR
 
 ```sh
@@ -37,7 +41,7 @@ Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit im
 | `13` | `OP_OBJECT_LOAD` | `a`=owner, `b`=word offset, `ty`=type | `$id = <ty>.object.load $a, offset <off>` |
 | `14` | `OP_OBJECT_REPLACE` | `a`=dest, `b`=src, `ty`=0 | `object.replace $a, $b` |
 | `15` | `OP_PARAM_U8` | `a`=ordinal, `ty`=u8 | `$id = param <ord>` |
-| `16` | `OP_DEBUG` | debug metadata record | *(metadata)* |
+| `16` | `OP_DEBUG` | frontend debug metadata record (extracted to parallel side-table by `tape_normalize.dew`) | *(metadata)* |
 | `17` | `OP_U8_SHR_IMM` | `a`=val, `b`=shift const, `ty`=u8 | `$id = u8.shr_u $a, $b` |
 | `18` | `OP_SCRATCH_MARK` | `ty`=u32 | `$id = scratch.mark` |
 | `19` | `OP_OBJECT_COPY` | `a`=owner, `ty`=type | `$id = object.copy $a` |
@@ -74,7 +78,7 @@ Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit im
 | `53` | `OP_DEFERRED_LOAD` | `a`=owner, `b`=slot, `ty`=type | `$id = <ty>.object.load $a, offset <off>` |
 | `54` | `OP_DEFERRED_SLICE` | `a`=owner, `b`=packed, `ty`=type | `$id = object.slice $a, offset <off> words <w>` |
 | `55` | `OP_PATTERN_SLOT` | parser pattern slot | *(metadata)* |
-| `56` | `OP_TRAP` | `a`=reason (`0..4`), `ty`=0 | `trap <reason> ;; $id` |
+| `56` | `OP_TRAP` | `a`=reason (`0..4` traps; `5..6` native recur enter/leave guards), `ty`=0 | `trap <reason> ;; $id` |
 | `57..59` | `OP_RANGE_FACT`, `OP_RANGE_SCOPE`, `OP_PLANNER_BARRIER` | parser/planner metadata | *(metadata)* |
 | `60` | `OP_MATCH_TABLE` | `a`=index, `b`=table row (`OP_MATCH_ENTRY`), `ty`=u32 | `$id = match.table $a, [v0, ...], default <d>` |
 | `61` | `OP_MATCH_ENTRY` | dense match table header/entry | *(consumed by `OP_MATCH_TABLE`)* |
@@ -104,6 +108,8 @@ Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit im
 | `160..163` | `OP_F64_ADD` .. `OP_F64_DIV` | `$id = f64.<add\|sub\|mul\|div> $a, $b` |
 | `164..166` | `OP_F64_FMADD`, `OP_F64_FNMADD`, `OP_F64_FMSUB` | fused `F64` multiply-add/sub (`a`, `b`, `c` in row) |
 | `172..173` | `OP_I64_EXTEND_I32_S`, `OP_I64_EXTEND_I32_U` | sign- / zero-extend 32-bit integer to 64-bit |
+| `174` | `OP_I32_WRAP_I64` | wrap 64-bit integer to 32-bit |
+| `178..187` | `OP_F32_CONVERT_I32_S` .. `OP_F64_PROMOTE_F32` | integer-to-float conversions (`178..181`, `183..186`), `f32.demote_f64` (`182`), `f64.promote_f32` (`187`) |
 | `188..191` | `OP_I32_REINTERPRET_F32` .. `OP_F64_REINTERPRET_I64` | `$id = <dst_ty>.reinterpret_<src_ty> $a` |
 
 ## Byte Reduction Opcodes (`192..197`)
@@ -161,45 +167,51 @@ Pure, single-result SSA opcodes (eligible for compile-time constant folding, com
 | `576..578` | `OP_VEC_SHL` .. `OP_VEC_ROTL` | `a`=src_vec, `b`=shift_imm — lane-wise `simd_shl` (`576`), `simd_shr` (`577`), `simd_rotl` (`578`) |
 | `579..581` | `OP_VEC_FMADD`, `OP_VEC_FNMADD`, `OP_VEC_FMSUB` | fused vector multiply-add/sub (`a`, `b`, `c` in row) |
 
-## Packed Memory Opcodes (`582..594`)
+## Packed Memory & Vector Extension Opcodes (`582..599`)
 
-Bounds-checked vector and scalar loads/stores over packed `Array<T>` storage (`packed_mem_op`, `OP_PACKED_MEM_FIRST = 582` .. `594`):
+Bounds-checked vector and scalar loads/stores over packed `Array<T>` storage (`packed_mem_op`, `OP_PACKED_MEM_FIRST = 582` .. `594`), plus vector min/max and permute ops (`595..599`):
 
 | ID | Constant | Intrinsic / Semantics |
 | --- | --- | --- |
-| `582` | `OP_PACKED_MEM_FIRST` | `simd_load_f64x4` (256-bit `F64x4` load) |
+| `582` | `OP_PACKED_LOAD_F64X4` (`OP_PACKED_MEM_FIRST`) | `simd_load_f64x4` (256-bit `F64x4` load) |
 | `583` | `OP_PACKED_LOAD_U32X8` | `simd_load_u32x8` (256-bit `U32x8` load) |
-| `584` | *(packed load)* | `simd_load_u64x4` (256-bit `U64x4` load) |
+| `584` | `OP_PACKED_LOAD_U64X4` | `simd_load_u64x4` (256-bit `U64x4` load) |
 | `585` | `OP_PACKED_LOAD_BYTES32` | `simd_load_u8x32` (256-bit `U8x32` load) |
-| `586` | *(packed store)* | `simd_store_f64x4` (256-bit `F64x4` store) |
+| `586` | `OP_PACKED_STORE_F64X4` | `simd_store_f64x4` (256-bit `F64x4` store) |
 | `587` | `OP_PACKED_STORE_U32X8` | `simd_store_u32x8` (256-bit `U32x8` store) |
-| `588` | `OP_PACKED_VEC_LAST` | `simd_store_u64x4` (256-bit `U64x4` store) |
+| `588` | `OP_PACKED_STORE_U64X4` (`OP_PACKED_VEC_LAST`) | `simd_store_u64x4` (256-bit `U64x4` store) |
 | `589` | `OP_PACKED_LOAD_U8` | `packed_get_u8` |
 | `590` | `OP_PACKED_LOAD_U32` | `packed_get_u32` |
-| `591` | *(packed load)* | `packed_get_u64` |
-| `592` | *(packed store)* | `packed_set_u8` |
-| `593` | *(packed store)* | `packed_set_u32` |
-| `594` | *(packed store)* | `packed_set_u64` |
+| `591` | `OP_PACKED_LOAD_U64` | `packed_get_u64` |
+| `592` | `OP_PACKED_STORE_U8` | `packed_set_u8` |
+| `593` | `OP_PACKED_STORE_U32` | `packed_set_u32` |
+| `594` | `OP_PACKED_STORE_U64` | `packed_set_u64` |
+| `595..598` | `OP_VEC_SMIN`, `OP_VEC_SMAX`, `OP_VEC_UMIN`, `OP_VEC_UMAX` | Signed/unsigned vector lane min/max |
+| `599` | `OP_VEC_PERM4` | 4-lane vector permutation |
 
-## Native Effect Opcodes (`600..612`)
+## Native Effect & Wasm Host Opcodes (`600..616`)
 
-Low-level memory, atomic, stack, and privileged operations emitted for `unsafe` and native systems/kernel intrinsics (`OP_NATIVE_EFFECT_FIRST = 600` .. `612`; classified as `IR_PROP_EFFECT`):
+Low-level memory, atomic, stack, privileged, and Wasm host-stack operations (`OP_NATIVE_EFFECT_FIRST = 600` .. `OP_NATIVE_EFFECT_LAST = 615`, classified as `IR_PROP_EFFECT`), plus parser-only task-join metadata (`616`):
 
 | ID | Constant | Disassembly | Semantics |
 | --- | --- | --- | --- |
-| `600` | `OP_NATIVE_EFFECT_FIRST` | `$id = mem.load ...` | Typed raw/volatile/unaligned memory load |
-| `601` | *(native effect)* | `mem.store ...` | Typed raw/volatile/unaligned memory store |
-| `602` | *(native effect)* | `$id = atomic.load ...` | Hardware atomic load with explicit ordering |
-| `603` | *(native effect)* | `atomic.store ...` | Hardware atomic store with explicit ordering |
-| `604` | *(native effect)* | `$id = atomic.rmw ...` | Atomic read-modify-write (exchange/add/sub/and/or/xor) |
-| `605` | *(native effect)* | `$id = atomic.cas ...` | Atomic compare-and-exchange |
-| `606` | *(native effect)* | `mem.fence` | Hardware or compiler memory barrier |
+| `600` | `OP_MEM_LOAD` (`OP_NATIVE_EFFECT_FIRST`) | `$id = mem.load ...` | Typed raw/volatile/unaligned memory load |
+| `601` | `OP_MEM_STORE` | `mem.store ...` | Typed raw/volatile/unaligned memory store |
+| `602` | `OP_ATOMIC_LOAD` | `$id = atomic.load ...` | Hardware atomic load with explicit ordering |
+| `603` | `OP_ATOMIC_STORE` | `atomic.store ...` | Hardware atomic store with explicit ordering |
+| `604` | `OP_ATOMIC_RMW` | `$id = atomic.rmw ...` | Atomic read-modify-write (exchange/add/sub/and/or/xor) |
+| `605` | `OP_ATOMIC_CAS` | `$id = atomic.cas ...` | Atomic compare-and-exchange |
+| `606` | `OP_MEM_FENCE` | `mem.fence` | Hardware or compiler memory barrier |
 | `607` | `OP_STACK_ALLOCA` | `$id = stack.alloca` | Aligned stack-frame allocation (`uninit` / `zeroed` / address-taken local) |
-| `608` | *(native effect)* | `$id = addr.static` | Address of a `static` item |
-| `609` | *(native effect)* | `$id = call.indirect ...` | Indirect call through a typed function pointer |
-| `610` | *(native effect)* | `$id = addr.func` | Address of a function declaration (`fn_ptr` / `fn_ptr_address`) |
-| `611` | *(native effect)* | `mem.bulk ...` | Bulk raw `memcpy` / `memmove` / `memset` |
-| `612` | *(native effect)* | `[$id = ]cpu.priv ...` | Privileged/kernel CPU intrinsics (`cpu_pause`, `cpu_halt`, `irq_*`, `port_in/out*`, `cr2`/`cr3`, `invlpg`, `rdmsr`/`wrmsr`) |
+| `608` | `OP_ADDR_STATIC` | `$id = addr.static` | Address of a `static` item |
+| `609` | `OP_CALL_INDIRECT` | `$id = call.indirect ...` | Indirect call through a typed function pointer |
+| `610` | `OP_ADDR_FUNC` | `$id = addr.func` | Address of a function declaration (`fn_ptr` / `fn_ptr_address`) |
+| `611` | `OP_MEM_BULK` | `mem.bulk ...` | Bulk raw `memcpy` / `memmove` / `memset` |
+| `612` | `OP_CPU_PRIV` | `[$id = ]cpu.priv ...` | Privileged/kernel CPU intrinsics: x86-64 (`cpu_pause`, `cpu_halt`, `irq_*`, `port_in/out*`, `cr2`/`cr3`, `invlpg`, `rdmsr`/`wrmsr`) and RV64 S-mode (`csrrw`/`csrrs`/`csrrc`/`csrrwi`/`csrrsi`/`csrrci`, `sfence_vma`, `fence_i`, `wfi`, `sret`, `ecall`, `ebreak`) |
+| `613` | `OP_WASM_GLOBAL_GET` | *(Wasm global load)* | Read a compiler-managed Wasm global |
+| `614` | `OP_WASM_GLOBAL_SET` | *(Wasm global store)* | Write a compiler-managed Wasm global |
+| `615` | `OP_HOST_STACK_OP` (`OP_NATIVE_EFFECT_LAST`) | *(Wasm host-stack op)* | Freestanding Wasm shadow/host stack maintenance |
+| `616` | `OP_TASK_JOIN_CHECK` | *(metadata)* | Parser-only task join validation marker; retired to `OP_TOMBSTONE` by `validate_task_joins` |
 
 ## First-Class SIMD Shuffle, Select & 128-Bit Packed Memory Opcodes (`617..624`)
 

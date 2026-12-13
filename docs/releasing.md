@@ -1,6 +1,6 @@
-# Releasing Dewdrop & Retiring the Goose Bootstrap
+# Releasing Dewdrop
 
-This document describes Dewdrop's tag-triggered release pipeline (`.github/workflows/release.yml`), the one-time `@dewlang/cli` npm Trusted Publishing setup, and the post-release cutover that removes the Goose bootstrap compiler (`compiler/`) from `master`.
+This document describes Dewdrop's tag-triggered release pipeline (`.github/workflows/release.yml`), the `@dewlang/cli` npm Trusted Publishing and VS Code Marketplace / Open VSX setup, and the historical record of the post-`v0.1.0` Goose bootstrap retirement.
 
 ---
 
@@ -57,43 +57,25 @@ Every `v*.*.*` tag push (or manual `workflow_dispatch` dry-run) runs the full ve
 ### Dry-run before tagging
 Trigger **Actions → Release Dewdrop → Run workflow** with `publish_github_release: false` and `publish_npm: false`. This runs all Stage-1 gates, builds and smoke-tests all 8 target archives, and uploads `release-bundle-v0.0.0-dryrun` for inspection.
 
-### Cutting the first release (`v0.1.0`)
+### Cutting a release
 ```sh
 git checkout master && git pull --ff-only
-# 1. Permanently bookmark the final Goose-capable commit for recovery:
-git tag -a bootstrap-goose-final -m "Final commit with Goose bootstrap compiler in compiler/"
-git push origin bootstrap-goose-final
-
-# 2. Cut the release tag to trigger .github/workflows/release.yml:
-git tag -a v0.1.0 -m "Dewdrop v0.1.0"
-git push origin v0.1.0
+git tag -a v0.2.0 -m "Dewdrop v0.2.0"
+git push origin v0.2.0
 ```
 
 ---
 
-## 4. Post-Release Goose Bootstrap Retirement & `mise` Setup (Phase 2)
+## 4. `mise` Distribution & Historical Goose Bootstrap Retirement
 
-Our release archive layout (`dewdrop-<platform>.tar.gz` / `.zip` with a single top-level `dewdrop-<platform>/` directory and executables at its root) matches `mise`'s built-in `github:` backend auto-detection out of the box (`mise` automatically picks the matching OS/arch archive, strips the single top-level folder, keeps `runtime/` and `stdlib/` alongside the binaries, and puts `dewdrop`, `dew`, `dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`, `dewdis`, and `dewpkg` on `PATH`).
+Our release archive layout (`dewdrop-<platform>.tar.gz` / `.zip` with a single top-level `dewdrop-<platform>/` directory and executables at its root) matches `mise`'s built-in `github:` backend auto-detection out of the box (`mise` automatically picks the matching OS/arch archive, strips the single top-level folder, keeps `runtime/` and `stdlib/` alongside the binaries, and puts `dewdrop`, `dew`, `dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`, `dewdis`, and `dewpkg` on `PATH`):
 
-Once `v0.1.0` is published on GitHub Releases (and `bootstrap-goose-final` is pushed):
+```sh
+mise use -g github:jtenner/dewdrop
+```
 
-1. Open a follow-up PR that:
-   - Replaces `"github:aardappel/goose" = "2026.5"` in `.mise.toml` with the pinned Dewdrop release (plus per-platform SHA-256 checksums from `SHA256SUMS.txt` or `mise.lock`):
-     ```toml
-     [tools]
-     "github:jtenner/dewdrop" = "0.1.0"
-     "github:WebAssembly/wabt" = "1.0.42"
-     just = "1.59.0"
-     wasmtime = "51.0.1"
-     wasm-tools = "1.264.0"
-     ```
-   - Switches `just self-host` and `.github/workflows/self-host.yml` to build Stage 1 directly with the `mise`-installed `dewdrop` binary (`DEW_BOOTSTRAP=$(mise which dewdrop)` or `dewdrop` on `PATH`, with `dewdrop-wasm32-wasi.tar.gz` under Wasmtime as universal fallback for exotic hosts).
-   - Removes `compiler/` from `master` (`git rm -r compiler/`).
-2. End users can also install Dewdrop via `mise`:
-   ```sh
-   mise use -g github:jtenner/dewdrop
-   ```
-3. Recovery of the Goose bootstrap compiler at any time remains one command away:
-   ```sh
-   git checkout bootstrap-goose-final -- compiler/
-   ```
+**Historical record (completed after `v0.1.0`):** After `v0.1.0` shipped, the former Goose Stage-0 bootstrap (`compiler/`) was permanently archived at tag `bootstrap-goose-final` and removed from `master`. Today `just self-host` bootstraps directly from a published or local `dewdrop` seed binary (`just fetch-seed`, `DEW_SEED_COMPILER`, or `mise`). Recovery of the historical Goose bootstrap compiler at any time remains one command away:
+
+```sh
+git checkout bootstrap-goose-final -- compiler/
+```

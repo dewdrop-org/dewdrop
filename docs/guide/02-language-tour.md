@@ -52,13 +52,15 @@ Unreachable statements after an unconditional `return`, `break`, or `continue` a
 
 ### Integer literals
 
-Integer literals are decimal and may use `_` between digits for readability (`1_000_000`). Supported type suffixes are `u8`, `i32`, `u32`, `U` (alias for `u32`), `i64`, and `u64`:
+Integer literals may be decimal, hexadecimal (`0x` / `0X`), or binary (`0b` / `0B`), and may use `_` between digits for readability (`1_000_000`, `0xFF_00`, `0b1010_0101`). Supported type suffixes are `u8`, `i8`, `u16`, `i16`, `i32`, `u32`, `U` (alias for `u32`), `i64`, `u64`, `usize`, and `isize`:
 
 ```dew
 let byte: U8 = 255u8
 let signed = -42i32
 let unsigned = 1_000u32
 let alias_u32 = 1_000U
+let mask = 0xFFu32
+let flags = 0b0101_1010u8
 let wide = 9_000_000_000u64
 let min_i32: I32 = -2147483648
 ```
@@ -80,12 +82,14 @@ let quarter = 0.25f32
 
 The compiler rounds decimal literals directly to IEEE-754 binary32 or binary64 using round-to-nearest-even.
 
-### Strings and byte literals
+### Strings, UTF-16, byte, and character literals
 
-- `"hello\n"` has type `String` — an immutable, contiguous sequence of bytes.
+- `"hello\n"` has type `String` — an immutable, contiguous sequence of UTF-8 bytes.
 - `b"ABC"` has fixed byte array type `[U8; 3]`.
-- Supported escapes: `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, and `\xHH` (two hex digits).
-- Strings cannot span raw physical newlines.
+- `w"hi"` encodes its decoded Unicode scalar values as immutable little-endian UTF-16 bytes (`[U8; N]`, 2 bytes per BMP code point, 4 bytes for surrogate pairs).
+- `'a'`, `'\n'`, `'\x41'`, and `'\u{1F4A7}'` are **character literals** of type `U32` evaluating to their Unicode scalar value (also usable directly as constant `match` patterns).
+- Supported escapes: `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\xHH` (two hex digits), and `\u{H...}` (1–6 hex digits for a valid Unicode scalar value).
+- Quoted string and character literals cannot span raw physical newlines.
 - `.len` returns byte length (`U32`) and `s[i]` returns a `U8` byte. Indexing out of range traps.
 
 ### No implicit numeric promotions
@@ -155,7 +159,10 @@ fn check_positive(n: I32) -> Unit {
 Key rules:
 - **Up to 32 parameters** per function (31 if returning a dynamic aggregate, since the hidden destination uses one ABI slot). When ABI parameters exceed the target's register argument count (**6** on x86-64, **8** on AArch64 and RV64; silent on Wasm), arguments spill cleanly on the stack and the compiler emits a target-aware spill warning.
 - **Explicit early return:** `return expr` exits early; bare `return` returns `Unit`.
-- **Visibility:** `pub fn` exports a function at the native/Wasm ABI boundary *if* its parameters and return type are host-representable scalars (or JS-hoistable types on `wasm32-js`); otherwise it remains callable within the Dew package.
+- **Visibility (`pub`, default package-wide, and `local`):**
+  - Default (no modifier): visible to all files in the same package.
+  - `pub fn`: exports a function at the native/Wasm ABI boundary *if* its parameters and return type are host-representable scalars (or JS-hoistable types on `wasm32-js`); otherwise it remains callable within the Dew package.
+  - `local`: restricts a top-level `fn` (including `recursive fn`, `unsafe fn`, generic `fn`, and `fn Type::name`), `const`, `static`, `struct`, `enum`, or `type` declaration to the **single source file** that declares it, allowing different files in a multi-file package to reuse helper names like `local fn parse_step` without colliding.
 - **Evaluation order:** Function arguments, struct initializers, array elements, and binary operands always evaluate strictly **left to right**.
 
 ### Type-namespaced functions & method calls
@@ -323,11 +330,12 @@ Pass values on the CLI:
 ./dew -Dmode=fast -Ddebug=on app.dew > app.o
 ```
 
-Built-in features always defined by the compiler:
+Built-in features and standard compiler `-D` defines:
 - `target` — e.g., `"x86_64"`, `"aarch64"`, `"riscv64"`, `"wasm32-wasi"`, `"wasm32-unknown"`, `"wasm32-js"`, or their `"-fp16"` variants.
-- `os` — `"linux"`, `"macos"`, `"windows"`, `"wasi"`, `"facet"`, `"js"`, or `"unknown"`.
+- `os` — `"linux"`, `"macos"`, `"windows"`, `"wasi"`, `"facet"`, `"js"`, `"none"`, or `"unknown"`.
 - `runtime` — set automatically by `dew test` (`"native"`, `"wasmtime"`, or `"slipstream"`).
-- `rvv` — pass `-Drvv=true` on `riscv64` to opt into VLEN-agnostic RVV 1.0 auto-vectorization (default `riscv64` stays scalar RV64GC).
+- `profile` — `"checked"` (default), `"compact"` (64 scratch slots / 64 recursion depth), `"large"` (1024 specializations / scratch slots / recursion depth), or `"kernel"` (bare-metal freestanding + `-Dno_simd=true`). Individual caps can also be tuned via `-Dmax_specializations=N`, `-Dmax_scratch_slots=N`, and `-Dmax_recursion_depth=N`.
+- `rvv`, `zba`, `zbb` — on `riscv64`, Zba and Zbb bitmanip extensions are enabled by default (`-Dzba=false` / `-Dzbb=false` to disable for pure RV64GC); pass `-Drvv=true` to opt into VLEN-agnostic RVV 1.0 auto-vectorization.
 
 Expressions support `==`, `!=`, `&&` (higher precedence), `||`, and parentheses. Unset custom flags make `==` false and `!=` true. Excluded declarations are skipped by the lexer, so keep their braces and string literals balanced.
 
@@ -335,9 +343,9 @@ Expressions support `==`, `!=`, `&&` (higher precedence), `||`, and parentheses.
 
 ## 9. Six Things That Surprise Newcomers
 
-1. **Strings don't support `==` on content:** `a == b` on `String` is only valid when comparing against `null` (`s != null`). Use `String::eq(a, b)` or `bytes_equal(a, b)` from [`stdlib/bytes.dew`](05-stdlib-handbook.md#5-bytes-strings--builders-stdlibbytesdew-stdlibbuffersdew) to compare string contents.
+1. **Strings don't support `==` on content:** `a == b` on `String` is only valid when comparing against `null` (`s != null`). Use `String::eq(a, b)` or `bytes_equal(a, b)` from [`stdlib/bytes.dew`](05-stdlib-handbook.md#5-bytes-strings-builders--binary-buffers-bytesdew-buffersdew-binbufdew) to compare string contents.
 2. **Named fields use newlines or `;`, not commas:** Write `Point::{ x: 1; y: 2 }` (or put each field on its own line), never `Point::{ x: 1, y: 2 }`. The same rule applies to struct definitions, named enum variants, and named patterns.
-3. **Arrays are copied on by-value calls:** Passing `items: Array<U32>` gives the callee an independent copy! To mutate an array—or avoid copying it—pass `&items` to a parameter of type `Ref<Array<U32>>` (or dot-call a `Ref<Array<U32>>` method, which auto-borrows `&items`).
+3. **Arrays are copied on by-value calls:** Passing `items: Array<U32>` gives the callee an independent copy! To mutate an array—or avoid copying it—pass `&items` to a parameter of type `&Array<U32>` / `Ref<Array<U32>>` (or dot-call a `&Array<U32>` method, which auto-borrows `&items`).
 4. **No implicit integer widening:** `1u8 + 1u32` is a compile error. Write `u32_from_u8(1u8) + 1u32`.
 5. **Unsuffixed integers default to `I32`, not `U32`:** When writing a `U32` loop counter without a type annotation, write `var i = 0u32` (or `var i: U32 = 0`).
 6. **No `import` statements:** Project `.dew` files share one flat scope (`dew` auto-discovers `src/**/*.dew` next to `dew.json` and auto-resolves `stdlib/*.dew` modules from referenced symbols or `dew.json` `"stdlib"`; pass `--no-auto-stdlib` or invoke `dewdrop-dew` directly if you want manual stdlib file lists).

@@ -117,7 +117,11 @@ SIMD values can be locals, function parameters, and return values inside Dew, bu
 | `simd_mul(a, b)` | Lane-wise multiply (16-, 32-, 64-bit integer and float lanes) |
 | `simd_div(a, b)` | Lane-wise divide (floating-point vectors only) |
 | `simd_sum(v)` | Horizontal sum of lanes |
-| `simd_and(a, b)`, `simd_or(a, b)`, `simd_xor(a, b)` | Bitwise 128-bit operations |
+| `simd_and(a, b)`, `simd_or(a, b)`, `simd_xor(a, b)`, `simd_andnot(a, b)` | Bitwise 128-bit operations |
+| `simd_cmpeq(a, b)`, `simd_lt(a, b)`, `simd_le(a, b)`, `simd_movemask(v)` | Lane-wise comparisons and MSB lane bitmask extraction |
+| `simd_sqrt(v)`, `simd_shl(v, n)`, `simd_shr(v, n)`, `simd_rotl(v, n)` | Lane-wise floating-point square root and immediate integer shifts/rotates |
+| `simd_shuffle(a, b, ...)`, `simd_swizzle(v, idx)`, `simd_select(mask, t, f)` | Constant 2-input lane shuffle, dynamic 16-byte swizzle, and bitwise vector select |
+| `simd_load_{f64x2,u32x4,u8x16}`, `simd_store_{f64x2,u32x4,u8x16}` | Bounds-checked 128-bit packed array loads and stores (plus 256-bit `f64x4`/`u32x8`/`u64x4` loads & stores and `simd_load_u8x32` on x86-64 AVX2) |
 
 ### Lane extraction rules
 
@@ -152,13 +156,14 @@ test "SIMD F32x4 lanes" {
 
 ## 3. Automatic Loop Optimizations & Cross-Target Auto-Vectorization
 
-Even when you write plain scalar Dew loops, the self-hosted compiler's target-independent SSA passes (`range_proofs.dew`, `loop_rewrites.dew`, `loop_vector_reduction.dew`, `byte_reduction.dew`) and native vectorizers run across **all three native backends** (`x86_64`, `aarch64`, and `riscv64`):
+Even when you write plain scalar Dew loops, the self-hosted compiler's target-independent SSA passes (`range_proofs.dew`, `loop_rewrites.dew`, `loop_vector_reduction.dew`, `byte_reduction.dew`, `native_ssa_opt.dew`) and unified mid-end `VEC_PLAN` vectorizer (`vec_loop_plan.dew`, `vec_idioms.dew`; see [`docs/internals/vec-plan-ir.md`](../internals/vec-plan-ir.md)) run across **all four target ISAs** (`x86_64`, `aarch64`, `riscv64`, and `wasm32`):
 
-1. **Counted loop unrolling & SSA loop opts:** Unit-step loops with small statically known trip counts unroll on the SSA tape, while guards, bounds checks, and loop-invariant address calculations hoist out of loops across x86-64, AArch64, and RV64 (including edge-probe jump threading and strided loop pointers on RV64).
-2. **Backend loop auto-vectorization:**
-   - **x86-64 (`x86_vec_emit.dew`, `native_map.dew`):** AVX2/FMA/BMI (with SSE2 fallback) `VEC_PLAN` lowering and elementwise map passes enabled by default (x86-64-v3).
-   - **AArch64 (`aarch64_vec_loops.dew`):** Optimizing AArch64 backend with register banks, slot hoisting, and 128-bit NEON loop auto-vectorization.
-   - **RV64 (`rv64_vec_loops.dew`):** Scalar RV64GC by default so non-vector hardware (like StarFive VisionFive 2) executes cleanly; pass **`-Drvv=true`** to enable VLEN-agnostic RVV 1.0 loop auto-vectorization.
+1. **Counted loop unrolling & shared SSA loop opts:** Unit-step loops with small statically known trip counts unroll on the SSA tape, while guards, bounds checks, LICM/IVSR, and loop-invariant address calculations hoist out of loops across x86-64, AArch64, RV64, and Wasm32.
+2. **Unified 4-ISA `VEC_PLAN` auto-vectorization (strictly backend-isolated thin emitters):**
+   - **x86-64 (`x86_vec_emit.dew`, `native_map.dew`):** 256-bit AVX2/FMA/BMI (with 128-bit SSE2 fallback) `VEC_PLAN` lowering enabled by default (x86-64-v3).
+   - **AArch64 (`aarch64_vec_emit.dew`):** 128-bit NEON+FMA `VEC_PLAN` lowering alongside the 4-phase backward AArch64 emitter (`aarch64_backward.dew`).
+   - **RV64 (`rv64_vec_emit.dew`):** Scalar RV64GC + Zba/Zbb by default so non-vector hardware (like StarFive VisionFive 2) executes cleanly; pass **`-Drvv=true`** to enable VLEN-agnostic RVV 1.0 `VEC_PLAN` lowering alongside the 4-phase backward RV64 emitter (`rv64_backward.dew`).
+   - **Wasm32 (`wasm_vec_emit.dew`):** 128-bit WebAssembly `v128` SIMD `VEC_PLAN` lowering over checked linear memory (disable with `-Dsimd=false` or `-Dno_simd=true`).
 3. **Automatic SIMD byte reductions & packed byte kernels:** Zero-based loops that accumulate a `U8` **sum**, **AND**, **OR**, or **XOR** over an immutable `String` lower to a vectorized 128-bit SIMD loop plus a checked scalar remainder on native and Wasm, and stdlib byte/UTF-8 operations run on freestanding SWAR/SIMD kernels backed by 64-byte-aligned packed `Array<U8>` buffers with 64 bytes of zeroed slack.
 
 ```dew

@@ -14,11 +14,11 @@ Understanding this model takes five minutes and unlocks idiomatic, high-performa
 flowchart TD
     ctx["Execution Context (360.5 KiB per command / task)"]
     ctx --> stack["Machine Call Stack<br/>(scalars, SIMD, local frames)"]
-    ctx --> scratch["Activation Scratch (256 slots)<br/>LIFO frame reclaim on function return"]
+    ctx --> scratch["Activation Scratch (default 256 slots)<br/>LIFO frame reclaim on function return"]
     ctx --> arena["Recursive Arena (256 nodes)<br/>Immutable boxed recursive enum snapshots"]
     ctx --> literals["Immutable Literal Data<br/>Strings and fixed byte arrays"]
     ctx --> roots["Exact Roots (up to 8 tapes)<br/>Stage-0 append-only records"]
-    ctx --> guards["Depth Guards<br/>Recursion limit + 32 callback permits"]
+    ctx --> guards["Depth Guards<br/>Recursion limit (default 256) + 32 callback permits"]
 
     scratch --> inline["Inline buffer (256 or 8 words;<br/>packed Array&lt;U8&gt;: 960 B or 64 B + 64 B slack)"]
     scratch --> overflow["Overflow OS mapping / Wasm pages<br/>(64 KiB doubling for large arrays)"]
@@ -38,7 +38,7 @@ Why separate regions?
 ### Supported element types
 
 Growable arrays support:
-- All scalar integers, target integers, booleans, and floats: `Bool`, `U8`, `I8`, `U16`, `I16`, `I32`, `U32`, `I64`, `U64`, `USize`, `ISize`, `F32`, `F64` (and thin newtypes over them)
+- All scalar integers, target integers, booleans, and IEEE-754 floats: `Bool`, `U8`, `I8`, `U16`, `I16`, `I32`, `U32`, `I64`, `U64`, `USize`, `ISize`, `F32`, `F64` (and thin newtypes over them) — including first-class `Array<F64>` and `Array<F32>` with full stdlib array/sort/search helpers (`stdlib/arrays.dew`, `stdlib/fast_sort.dew`) and mid-end SIMD loop auto-vectorization
 - `String` (checked indexing, `.push`, `.len`/`.length`, `for`, `&arr` borrows, `null`)
 - Checked scalar/`String` element references (`Ref<T>`)
 - Fixed-layout inline aggregates (1..256 scalar words): `Array<Struct>`, `Array<Enum>`, and `Array<(A, B, ...)>` stored contiguously inline in the backing buffer
@@ -173,9 +173,9 @@ test "element references survive array growth" {
 
 ### How can `&items[0]` survive reallocation without dangling?
 
-A `Ref<T>` is **not a raw memory address**. Internally, it is a 64-bit checked handle encoding:
-- **High 32 bits:** a 24-bit **generation serial** + 8-bit **scratch slot index**.
-- **Low 32 bits:** the logical element index (or `0xFFFFFFFF` for a whole-array `Ref<Array<T>>`).
+A `Ref<T>` (shorthand `&T`) is **not a raw memory address**. Internally, it is a 64-bit checked handle encoding:
+- **High 32 bits:** a 24-bit **generation serial** + 8-bit **scratch slot index** (widening automatically to a 20-bit generation + 12-bit slot index when `-Dmax_scratch_slots=N` exceeds 256).
+- **Low 32 bits:** the logical element index (or `0xFFFFFFFF` for a whole-array `&Array<T>` / `Ref<Array<T>>`).
 
 Because the handle refers to the *slot and logical index* rather than a raw pointer:
 1. **Growth preserves validity:** Reallocating the backing buffer updates the slot's internal storage pointer while keeping its generation and slot index unchanged.
@@ -220,14 +220,14 @@ Key properties:
 - **Zero allocation:** String literals live in read-only data (or a dedicated Wasm data memory) and carry no runtime scratch slot.
 - **Byte-oriented:** `.len` returns byte count (`U32`), and `s[i]` returns `U8`. Dew does not perform Unicode normalization or scalar-value indexing.
 - **Nullable:** `null` represents an absent `String` (or `[U8; N]` when expected). Calling `.len` or indexing `null` traps.
-- **No content `==`:** `s == null` and `s != null` are built in; for content equality or ordering, use `bytes_equal` and `bytes_compare` from [`stdlib/bytes.dew`](05-stdlib-handbook.md#5-bytes-strings--builders-stdlibbytesdew-stdlibbuffersdew).
+- **No content `==`:** `s == null` and `s != null` are built in; for content equality or ordering, use `bytes_equal` and `bytes_compare` from [`stdlib/bytes.dew`](05-stdlib-handbook.md#5-bytes-strings-builders--binary-buffers-bytesdew-buffersdew-binbufdew).
 - **Building & scanning dynamic strings:** Use packed `Array<U8>`, `ByteBuffer`, or `StringBuilder` from `stdlib/buffers.dew`, SWAR/SIMD-accelerated byte and UTF-8 kernels in `stdlib/bytes.dew` + `stdlib/utf8.dew`, and `StringList` in `stdlib/strlist.dew`.
 
 ---
 
 ## 6. Staying Well Within Bounds: Practical Memory Tips
 
-Because scratch slots (256 per context) and recursive arena nodes (256 per context) are deliberately bounded:
+Because scratch slots (default 256 per context; configurable `1..4096` via `-Dmax_scratch_slots=N` or `-Dprofile=compact|large`), recursion depth (default 256; configurable `1..65536` via `-Dmax_recursion_depth=N` or `-Dprofile=compact|large`), and recursive arena nodes (256 per context) are deliberately bounded:
 
 1. **Reuse buffers in loops:** Allocate `let buf: Array<U8> = []` *outside* a loop or inside a helper function that returns cleanly, rather than allocating a brand-new `Array<T>` on every iteration of a loop inside the same function (each new array in the same frame consumes another scratch slot until the function returns!).
    ```dew

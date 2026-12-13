@@ -117,8 +117,8 @@ test "parse and format integers" {
 | `array_copy<t>` | `(input: Ref<Array<t>>) -> Array<t>` | Returns an independent copy |
 | `array_copy_range<t>` | `(input: Ref<Array<t>>, first: U32, stop: U32) -> Array<t>` | Copies `[first, stop)`; asserts valid bounds |
 | `array_reverse<t>` | `(items: Ref<Array<t>>) -> U32` | Reverses in place |
-| `array_index_{u8,u32,i32,u64,i64}` / `array_contains_*` | `(items: Ref<Array<T>>, sought: T)` | First matching index or membership test |
-| `array_{truncate,clear,pop,swap_remove,reserve}_{u8,u32,i32,u64,i64}` | `(items: Ref<Array<T>>, ...)` | In-place length, pop, O(1) swap-remove, and reserve helpers |
+| `array_index_{u8,u32,i32,u64,i64,f32,f64}` / `array_contains_*` | `(items: Ref<Array<T>>, sought: T)` | First matching index or membership test |
+| `array_{truncate,clear,pop,swap_remove,reserve}_{u8,u32,i32,u64,i64,f32,f64}` | `(items: Ref<Array<T>>, ...)` | In-place length, pop, O(1) swap-remove, and reserve helpers (including `Array::*` methods and native `F32`/`F64` arrays) |
 
 ### `stdlib/sort.dew`
 
@@ -268,7 +268,7 @@ All extended collections occupy a **single** checked `Array<U64>` (or `Array<I64
 | `stdlib/disjoint_set.dew` | `DisjointSet` | Union-Find with iterative path-halving + union-by-size, `dsu_connected`, `dsu_component_size`, `dsu_components`, `dsu_add`, `dsu_reset` |
 | `stdlib/fenwick.dew` | `FenwickTree` | Binary Indexed Tree (`I64`), $O(N)$ `fenwick_from_array`, $O(\log N)$ `fenwick_add`, `fenwick_prefix_sum`, `fenwick_range_sum`, binary-lifted `fenwick_lower_bound` |
 | `stdlib/trie.dew` | `Interner`, `ByteTrie` | $O(1)$ packed UTF-8 string interner (`U32` symbol IDs) + compact 24B/node prefix trie with `trie_prefix_count` and `trie_longest_prefix` |
-| `stdlib/fast_sort.dew` *(needs `types.dew`)* | uses `SearchResult` | Linear-time 8-bit LSD Radix Sort (`fast_sort_u32/i32/u64/i64`), $O(N)$ `fast_sort_u8` counting sort, IEEE-754 total-order `sort_f64_bits`/`sort_f32_bits`/`sort_f64_bits_paired`, native `fn`-pointer `sort_{u32,i32,u64,i64}_by`, branchless `binary_search_*`, $O(N)$ `nth_element_*`, `is_sorted_*`, `dedup_*` |
+| `stdlib/fast_sort.dew` *(needs `types.dew`)* | uses `SearchResult` | Linear-time 8-bit LSD Radix Sort (`fast_sort_u32/i32/u64/i64`), $O(N)$ `fast_sort_u8` counting sort, direct IEEE-754 total-order float sorting & search (`sort_f64`/`sort_f32`/`sort_f64_paired`, `is_sorted_f64`/`f32`, `binary_search_f64`/`f32` plus `sort_f64_bits`/`sort_f32_bits`/`sort_f64_bits_paired`), native `fn`-pointer `sort_{u32,i32,u64,i64}_by`, branchless `binary_search_*`, $O(N)$ `nth_element_*`, `is_sorted_*`, `dedup_*` |
 | `stdlib/bloom.dew` | `BloomFilter`, opaque `MiniBloom` | 512-bit cache-line blocked Bloom filter (1 cache line/query + SIMD `bloom_union`) and 64-bit register `pub opaque` `MiniBloom` |
 
 > **Tight-loop tip:** In Dew, aggregate returns such as `Option<T>` allocate a caller-scoped scratch slot (256 slots per activation; non-escaping loop temporaries are reclaimed per iteration). Inside long loops within one function, prefer the zero-scratch scalar helpers (`map_get`, `btree_pop_min_key`, `bitset_next_set_or`, `slotmap_get_or`, `slotmap_delete`, `lru_get`, `binary_search_u64_pos`, `fenwick_lower_bound_raw`).
@@ -517,7 +517,7 @@ Zero-allocation, freestanding- and bare-metal-kernel-profile-safe (`-Dos=none -D
 | `stdlib/ptr.dew` | *(standalone)* | Opaque transparent `Ptr<t>`, `MutPtr<t>`, and `#non_zero NonNull<t>` with typed arithmetic (`ptr_add`, `ptr_sub`, `ptr_offset`, `ptr_byte_offset`, `ptr_diff`), alignment checks, aligned/unaligned/volatile reads & writes, bulk copy/move/set, and `non_null_new`/`non_null_from_addr` |
 | `stdlib/slice.dew` | `ptr.dew` | Two-word `#repr(C)` non-owning `Slice<t>` and `MutSlice<t>` with checked (`slice_get`, `slice_at`, `mut_slice_set`, `slice_subrange`) and `unsafe` unchecked indexing plus bulk fill/copy helpers |
 | `stdlib/addr.dew` | `ptr.dew` | Nine distinct opaque zero-overhead address-domain types (`PhysAddr`, `VirtAddr`, `PageAddr`, `FrameId`, `DmaAddr`, `UserPtr<t>`, `MmioPtr<t>`, `PerCpuPtr<t>`, `Handle<t>`) preventing domain mixing at compile time |
-| `stdlib/atomic.dew` | `ptr.dew` | Explicit-ordering `AtomicU32`, `AtomicU64`, `AtomicUSize`, and `AtomicBool` (`U32`-backed for native `xchg`/`cas`) wrappers (`ORDER_RELAXED`..`ORDER_SEQCST`), compiler/hardware fences, `SpinLock`, `Once`, `RwSpinLock`, `WaitGroup`, and lock-free `SpscRing` |
+| `stdlib/atomic.dew` | `ptr.dew` | Explicit-ordering `AtomicU32`, `AtomicU64`, `AtomicUSize`, and `AtomicBool` (`U32`-backed for native `xchg`/`cas`) wrappers (`ORDER_RELAXED`..`ORDER_SEQ_CST`), compiler/hardware fences, `SpinLock`, `Once`, `RwSpinLock`, `WaitGroup`, and lock-free `SpscRing` |
 | `stdlib/alloc_foundation.dew` | `ptr.dew`, `addr.dew` | Seven caller-backed, zero-heap allocators and intrusive structures: `BumpAllocator`, `ObjectPool<t>`, `FrameBitmapAllocator`, `IntrusiveList`, `IntrusiveAvlTree`, `RingBuffer<t>`, and 4 KiB page-sized `SlabAllocator<t>` |
 
 Run `just check-native-memory` to verify the full native systems, opacity, allocator, and `-Dos=none -Dprofile=kernel` suite.
@@ -550,6 +550,6 @@ test "deterministic PRNG" {
 
 - `stdlib/wasi.dew` declares 40 `extern "std:wasi"` Preview 1 imports (args, environ, clocks, `proc_exit`, `random_get`, `fd_*`, `path_*`, `sock_*`).
 - `stdlib/facet.dew` declares 29 `extern "std:facet"` Facet 0.1 imports (`abi_version`, `proc_exit`, `sleep_for`, `fd_*`, `path_*`, `socket_*`, `poll_*`).
-- `stdlib/option.dew` provides an optional explicit `enum Option<t> { None, Some(t) }` matching the compiler prelude.
+- `stdlib/option.dew` provides an optional explicit `enum Option<t> { None; Some(t) }` matching the compiler prelude.
 
 **Next:** [Testing, Targets, Linking & Foreign Functions →](06-testing-targets-and-ffi.md)

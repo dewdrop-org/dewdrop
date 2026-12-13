@@ -22,7 +22,7 @@ Before PR-26, auto-vectorization lived entirely inside target-specific machine-c
 
 ### Cross-Backend Leakage Eliminated by the Mid-End Split
 
-Because there was no target-neutral loop recognizer, `aarch64_vec_loops.dew` imported 14 `x86_*` helpers from `native_vec_loops.dew` and the former `rv64_vec_loops.dew` imported 2 `x86_*` and 4 `arm_*` helpers (tracked in `LEGACY_CROSS_BACKEND_ALLOWLIST` in `scripts/check_backend_isolation.py`). Both `self_host/vec_loop_plan.dew` and `self_host/vec_idioms.dew`—as well as the PR-29 RV64 emitter `self_host/rv64_vec_emit.dew`—are **strictly backend-isolated**: zero `x86_*`, `arm_*`/`a64_*`/`aarch64_*`, or `rv_*`/`rv64_*`/`riscv_*` cross-backend symbol references, enforced by `just check-backend-isolation` (all 6 RV64 legacy allowlist entries were removed in PR-29).
+Because there was no target-neutral loop recognizer, the former `aarch64_vec_loops.dew` imported 14 `x86_*` helpers from the former `native_vec_loops.dew` and the former `rv64_vec_loops.dew` imported 2 `x86_*` and 4 `arm_*` helpers (tracked in `LEGACY_CROSS_BACKEND_ALLOWLIST` in `scripts/check_backend_isolation.py`). Both `self_host/vec_loop_plan.dew` and `self_host/vec_idioms.dew`—as well as all four thin emitters (`self_host/x86_vec_emit.dew`, `self_host/aarch64_vec_emit.dew`, `self_host/rv64_vec_emit.dew`, and `self_host/wasm_vec_emit.dew`)—are **strictly backend-isolated**: zero cross-backend symbol references, enforced by `just check-backend-isolation` (all legacy vector-loop allowlist entries were removed once PR-27, PR-28, and PR-29 landed).
 
 ### Complete Inventory of Existing Loop Recognizers & Classification
 
@@ -112,7 +112,7 @@ Every recognized vector loop plan is stored in a flat, packed `Words` (`Ref<Arra
 
 ### Canonical `VEC_PLAN_*` Node Kinds
 
-Node kinds `1..11` intentionally preserve exact numerical compatibility with the legacy x86-64 `VEC_PLAN_*` constants (formerly in `native_vec_loops.dew`, now canonically owned by `self_host/ir_opcodes.dew`), while `12..21` complete the ISA-neutral mid-end vocabulary. Nodes marked **(reserved)** are defined in the schema and accepted by `vec_plan_validate` for `PR-27`..`PR-29`/`PR-37` backend specialization, while all other nodes are actively emitted by `self_host/vec_loop_plan.dew` in PR-26:
+Node kinds `1..11` intentionally preserve exact numerical compatibility with the legacy x86-64 `VEC_PLAN_*` constants (formerly in `native_vec_loops.dew`, now canonically owned by `self_host/ir_opcodes.dew`), while `12..21` complete the ISA-neutral mid-end vocabulary. Nodes marked **(reserved)** are defined in the schema and accepted by `vec_plan_validate`, while all other nodes are actively emitted by `self_host/vec_loop_plan.dew` and consumed by the 4-ISA emitters:
 
 | ID | Constant | Semantics | Node Layout `[kind, dst_vreg, a1, a2]` |
 | ---: | --- | --- | --- |
@@ -169,7 +169,7 @@ Per-Plan Record at `plan_off` (24-word fixed header + 5 flat sub-tables):
                           bit 3: reentrant_dispatch, bit 4: has_secondary_ind,
                           bit 5: has_pred_diamond, bit 6: needs_alias_check,
                           bit 7: vla_target, bit 8: validated)
-  +6  : idx_phi          (primary induction OP_MUTABLE_PHI row)
+  +6  : idx_phi          (primary induction OP_PHI row)
   +7  : idx_upd          (primary induction update row `idx + step`)
   +8  : lim_row          (loop-invariant trip limit SSA row)
   +9  : step             (positive constant induction step, usually 1)
@@ -202,17 +202,17 @@ Per-Plan Record at `plan_off` (24-word fixed header + 5 flat sub-tables):
    - `+7`: `stride_elems` (element stride per primary step, usually `1`; `0` for indexed gather)
 
 2. **Invariants** (`stride = 2` words per invariant `inv_idx`):
-   - `+0`: `ssa_row` (dominating constant, param, pre-loop value, or invariant `OP_MUTABLE_PHI`)
+   - `+0`: `ssa_row` (dominating constant, param, pre-loop value, or invariant `OP_PHI`)
    - `+1`: `inv_flags` (`bit 0` = is_fp, `bit 1` = is_const, `bits 8..11` = elem_scale)
 
 3. **Inductions** (`stride = 4` words per induction `ind_idx`, `ind_idx == 0` is always the primary loop index):
-   - `+0`: `phi_row` (`OP_MUTABLE_PHI` row at `hdr_row`)
+   - `+0`: `phi_row` (`OP_PHI` row at `hdr_row`)
    - `+1`: `upd_row` (body `OP_I32_ADD` update row)
    - `+2`: `step` (constant additive step per scalar iteration)
    - `+3`: `ind_flags` (`bit 0` = primary, `bit 1` = derived_affine_from_primary, `bits 8..15` = elem_scale)
 
 4. **Accumulators** (`stride = 6` words per accumulator `acc_idx`):
-   - `+0`: `phi_row` (`OP_MUTABLE_PHI` row at `hdr_row`)
+   - `+0`: `phi_row` (`OP_PHI` row at `hdr_row`)
    - `+1`: `upd_row` (loop-body reduction update row)
    - `+2`: `red_kind` (`VEC_RED_*`)
    - `+3`: `red_flags` (`VEC_RED_FLAG_ORDERED`, `VEC_RED_FLAG_WIDEN`)

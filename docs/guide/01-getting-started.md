@@ -46,7 +46,7 @@ From the repository root, run:
 just self-host
 ```
 
-This builds `build/dewdrop-dew` — the **self-hosted Dew compiler** (60 files in `self_host/*.dew`) — through a 3-stage fixed point (`seed -> stage1 -> stage2 -> stage3`, verifying byte-identical `stage2 == stage3`) and links it as a standalone native executable.
+This builds `build/dewdrop-dew` — the **self-hosted Dew compiler** (70 files in `self_host/*.dew`) — through a 3-stage fixed point (`seed -> stage1 -> stage2 -> stage3`, verifying byte-identical `stage2 == stage3`) and links it as a standalone native executable.
 
 > **Tip:** Add the repository root to your `PATH` (or invoke `./dew`) so you can run the `dew` CLI directly. Release archives ship the `dew` wrapper (and `dew.cmd` on Windows) alongside `dewdrop`.
 
@@ -160,7 +160,7 @@ How multi-file compilation works:
 - All top-level declarations across all supplied files share **one flat package scope**.
 - **Declaration order does not matter**—functions and types in `main.dew` can freely call private or public functions declared in `math.dew`, and vice versa.
 - **Automatic stdlib resolution:** `dew` scans your sources against `stdlib/manifest.json` and automatically adds any stdlib modules and transitive dependencies you reference (you can also pin modules in `dew.json` via `"stdlib": ["io", "json"]` or opt out with `--no-auto-stdlib`).
-- Top-level names must be unique across the joined files; per-type method names live in their own `Type::method` namespace without colliding.
+- Top-level names must be unique across the joined files; use `local` (`local fn`, `local const`, `local static`, `local struct`, `local enum`, `local type`) to keep file-private helpers isolated to a single source file without colliding across files, and per-type method names live in their own `Type::method` namespace without colliding.
 - Calls to external native libraries, Wasm host imports, or locked packages use [`extern` blocks](06-testing-targets-and-ffi.md#5-foreign-functions-extern).
 
 ---
@@ -230,11 +230,11 @@ Dewdrop also ships a zero-AST streaming formatter and a statistical benchmark ru
 
 ## 7. Compiler & Tooling Binaries
 
-From a source checkout, `just self-host` builds `build/dewdrop-dew` (60 files in `self_host/*.dew`) and `just tools` builds the standalone CLI suite (`dew`, `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `dewbug`, `dewdis`, and Linux `dewpkg`).
+From a source checkout, `just self-host` builds `build/dewdrop-dew` (70 files in `self_host/*.dew`) and `just tools` builds the standalone CLI suite (`dew`, `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `dewbug`, `dewdis`, and Linux `dewpkg`).
 
 For everyday development, invoke everything through `./dew` (or installed `dew`):
 - `dew build` / `dew run` / `dew compile` / `dew check` — automatically resolve stdlib modules, discover `dew.json` projects, and apply on-demand runtime linking + executable dead-function elimination.
-- `dew test` / `dew bench` / `dew fmt` / `dew debug` / `dew dump ir` — unified test, benchmark, formatter, debugger, and SSA tape inspector commands.
+- `dew test` / `dew bench` / `dew fmt` / `dew debug` / `dew dump ir` / `dew self-host` — unified test, benchmark, formatter, native `dewbug` debugger, SSA tape inspector, and cross-platform self-host builder commands.
 
 See [Freestanding Dew & Compiler Internals](08-freestanding-and-internals.md) for the compiler pipeline and 3-stage self-hosting fixed point.
 
@@ -252,7 +252,7 @@ See [Freestanding Dew & Compiler Internals](08-freestanding-and-internals.md) fo
 # Select an explicit target
 ./dew -Dtarget=x86_64 main.dew > app.o
 ./dew -Dtarget=aarch64 main.dew > app.o
-./dew -Dtarget=riscv64 main.dew > app.o            # scalar RV64GC default
+./dew -Dtarget=riscv64 main.dew > app.o            # scalar RV64GC + Zba/Zbb default
 ./dew -Dtarget=riscv64 -Drvv=true main.dew > app.o # opt-in RVV 1.0 auto-vectorization
 ./dew -Dtarget=wasm32-wasi main.dew > app.wasm
 ./dew -Dtarget=wasm32-unknown main.dew > app.wasm
@@ -263,15 +263,18 @@ See [Freestanding Dew & Compiler Internals](08-freestanding-and-internals.md) fo
 # Enable FP16 SIMD profiles (append -fp16)
 ./dew -Dtarget=x86_64-fp16 main.dew > app.o
 
-# Pass custom feature flags or override OS
+# Pass custom feature flags, OS overrides, or profile capacity caps
 ./dew -Dtarget=aarch64 -Dos=macos -Dmode=fast main.dew > app.o
+./dew build -Dprofile=large -o build/app main.dew
 
-# Format, test, and benchmark (stdlib modules resolve automatically; pass --no-auto-stdlib to opt out)
+# Format, test, benchmark, debug, and inspect SSA IR
 ./dew fmt main.dew
 ./dew test
 ./dew test -Dtarget=wasm32-wasi app.dew
 ./dew test -Dtarget=wasm32-wasip2 app.dew
 ./dew bench
+./dew debug
+./dew dump ir main.dew
 ```
 
 **Next:** [A Tour of Dew →](02-language-tour.md)

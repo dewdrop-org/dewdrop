@@ -8,9 +8,11 @@ Dew gives you expressive algebraic data types—products (tuples), structs, tagg
 
 | Type | Lowercase Alias | Meaning |
 | --- | --- | --- |
-| `U8` | `u8` | Unsigned 8-bit integer (`0..255`) |
+| `U8`, `I8` | `u8`, `i8` | Unsigned (`0..255`) and signed (`-128..127`) 8-bit integers |
+| `U16`, `I16` | `u16`, `i16` | Unsigned and signed 16-bit integers |
 | `I32`, `U32` | `i32`, `u32` | Signed and unsigned 32-bit integers |
 | `I64`, `U64` | `i64`, `u64` | Signed and unsigned 64-bit integers |
+| `USize`, `ISize` | `usize`, `isize` | Target pointer-width integers (64-bit on native, 32-bit on `wasm32-*`) |
 | `F32`, `F64` | `f32`, `f64` | IEEE-754 single and double precision floats |
 | `Bool` | `bool` | `true` or `false` |
 | `Unit` | `()` | Single unit value `()` |
@@ -163,7 +165,7 @@ type IntBox = Box<I32>
 
 ### Generic types and functions
 
-Structs, enums, aliases, and free functions accept up to **6 type parameters**. Generic functions are monomorphized on demand (up to 256 specializations per module):
+Structs, enums, aliases, and free functions accept up to **6 type parameters**. Generic functions are monomorphized on demand (default 256 specializations per module; configurable `1..65536` via `-Dmax_specializations=N` or `-Dprofile=large`):
 
 ```dew
 fn identity<t>(value: t) -> t {
@@ -276,6 +278,6 @@ Dew keeps its type system small, fast to compile, and transparent at the machine
 | **Closures / Lambdas** | Write named free functions and pass explicit state (or a `Ref<Array<T>>` buffer) as arguments. |
 | **Derives (`#[derive(...)]`)** | Write small explicit helper functions (e.g., `point_equal(a, b)`). |
 | **Inherent `impl Type { ... }` blocks** | Declare **type-namespaced functions** directly with `fn Point::sum(p: Point) -> I32` and call them positionally (`Point::sum(p)`) or with dot-call syntax (`p.sum()`), with automatic `T` ↔ `Ref<T>` value/ref aliasing. |
-| **Module paths / `import` trees** | Package files share one flat scope, while per-type namespaces (`fn Type::method(...)`, used across 39 stdlib modules like `Flags::new`, `HashMap::put`, `YamlDoc::parse`, `TomlDoc::parse`) keep method names scoped to their types without collisions. |
+| **Module paths / `import` trees** | Package files share one flat scope, file-private helpers use `local` (`local fn`, `local struct`, `local const`, etc.), and per-type namespaces (`fn Type::method(...)`, used across 39 stdlib modules like `Flags::new`, `HashMap::put`, `YamlDoc::parse`, `TomlDoc::parse`) keep method names scoped to their types without collisions. |
 
 **Next:** [Memory, Ownership, Arrays & Checked References →](04-memory-arrays-and-references.md)

@@ -36,13 +36,13 @@ For user setup, VS Code configuration, and step-by-step walkthroughs, see the [D
 
 ---
 
-## 3. Compiler Source Model & `OP_DEBUG` Retention
+## 3. Compiler Source Model, `OP_DEBUG`, and Parallel Debug Side-Table
 
-The self-hosted compiler (`self_host/`) preserves debug metadata directly inside its packed 7-word SSA tape using **`OP_DEBUG` (opcode 16)** without introducing an AST:
+The self-hosted compiler (`self_host/`) emits debug metadata during parsing via **`OP_DEBUG` (opcode 16)** without introducing an AST, and then extracts those records into a **parallel debug side-table** (`self_host/debug_tape.dew`) keyed by SSA row ID during post-frontend normalization (`normalize_tape_with_debug` in `self_host/tape_normalize.dew`):
 
 - Source files are indexed once per file (CRLF counts as one newline; UTF-8 byte offsets map to UTF-16 columns) within the sliding source windows (`runtime/driver/scanner.dew`), storing a 64-bit FNV-1a content fingerprint per file.
-- Every mid-end optimization pass that scans or rewrites tape rows must preserve `OP_DEBUG` rows without altering optimization decisions when `--opt=release` is active (`BUILD-04`).
-- `OP_DEBUG` record fields after the opcode are `(kind, src_start, src_end, key, payload, enclosing_scope)`:
+- After normalization, **zero** `OP_DEBUG` rows remain in the SSA tape (`VERIFY_STAGE_NO_DEBUG` in `self_host/verify_ir.dew`), so mid-end and backend passes never branch on inline debug rows. Any pass that inserts, deletes, or reorders tape rows updates the parallel side-table via `debug_side_remap` so `--opt=release --debug-info=full` emits byte-identical `.text` to `--opt=release` (`BUILD-04`).
+- Frontend `OP_DEBUG` fields after the opcode are `(kind, src_start, src_end, key, payload, enclosing_scope)` (stored in the side-table as 7-word records `[anchor_row, kind, start, stop, binding_or_mod, value_or_type, scope_id]`):
 
 | Kind | Record | Key | Payload |
 | ---: | --- | --- | --- |
@@ -189,9 +189,9 @@ Measured on the full self-hosted compiler (`self_host/`, `linux-x86_64`, AMD Ryz
 ### 8.1 Layer Isolation
 
 Always attribute bugs to the responsible layer before editing:
-1. **Compiler front/mid-end (`self_host/`):** `OP_DEBUG` retention, source spans, lexical scopes, `BUILD-04`.
-2. **Debug emitter (`self_host/native_debug.dew`, `self_host/wasm_debug.dew`):** `DEWDBG02` / Wasm custom-section encoding.
-3. **Materializer & linker (`tooling/cli/dwarf_*.dew`, `scripts/dwarf_*.py`, `scripts/codeview.py`, `scripts/wasm_debug.py`, `scripts/build_debug.py`):** DWARF 5 / Mach-O dSYM / CodeView PDB / split symbols.
+1. **Compiler front/mid-end (`self_host/`):** `OP_DEBUG` emission, parallel debug side-table (`self_host/debug_tape.dew`, `debug_side_remap`), source spans, lexical scopes, `BUILD-04`.
+2. **Debug emitter (`self_host/native_debug.dew`, `self_host/native_debug_types.dew`, `self_host/scalar_wasm.dew`):** `DEWDBG02` / `DEWTYP01` / Wasm custom-section encoding.
+3. **Materializer & linker (`tooling/cli/dwarf_*.dew`, `tooling/cli/wasm_debug.dew`, `scripts/dwarf_*.py`, `scripts/codeview.py`, `scripts/wasm_debug.py`, `scripts/build_debug.py`):** DWARF 5 / Mach-O dSYM / CodeView PDB / split symbols.
 4. **Checked runtime ABI (`runtime/checked/`, `scripts/debug_runtime_layout.py`):** `DEWRT001`, fault hook, task seqlock registry.
 5. **Debugger core & hosts (`dewbug/src/`, `dewbug/native/`):** `in_tape_reter`, decoders, DAP server, `tb_*` OS hosts.
 6. **VS Code extension (`editors/vscode/`):** native `dew build` task + `dewbug` DAP launch + `Dew Tasks` view.
