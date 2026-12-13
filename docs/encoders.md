@@ -21,7 +21,7 @@ This builds and executes `scripts/dew/check_x86_encoder.dew` with `build/dewdrop
 
 The typed native emitters cover the shared arithmetic core used by the compiler. AArch64 Advanced SIMD and RVV 1.0 provide typed integer add/subtract, 16- and 32-bit lane multiply, bitwise AND/OR/XOR, and F32/F64 add/subtract/multiply/divide. AArch64 takes the lane width on each operation; RVV sets `vsetvli` for the lane width and VLEN-independent vector operations.
 
-The x86-64 backend has the same arithmetic surface through its VEX/AVX2/FMA helpers in `self_host/x86.dew`, plus synthesized 64-bit integer vector multiply and specialized vector loop helpers (`self_host/native_vec_loops.dew`).
+The x86-64 backend has the same arithmetic surface through its VEX/AVX2/FMA helpers in `self_host/x86.dew`, plus synthesized 64-bit integer vector multiply and `VEC_PLAN` lowering in `self_host/x86_vec_emit.dew`.
 
 `simd-encoder-gaps.dew` executes every shared typed arithmetic operation and lane-width variant, plus U64x2 multiply through the AArch64 scalar fallback and native RVV path. `just check-cross` runs the AArch64 and RV64 objects under QEMU (including RVV VLEN 128 and 256) and compares results against native x86-64 execution.
 

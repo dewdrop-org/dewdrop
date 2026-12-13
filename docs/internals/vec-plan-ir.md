@@ -1,8 +1,8 @@
 # Mid-End Vector Loop Plan IR (`VEC_PLAN`)
 
-> **Status:** Normative internal specification (introduced in **PR-26**, Wave 4 foundation; **PR-29** RV64 RVV 1.0, **PR-28** AArch64 NEON, and **PR-37** Wasm32 SIMD128 cutovers landed).
+> **Status:** Normative internal specification (introduced in **PR-26**, Wave 4 foundation; **PR-27** x86-64 AVX2/FMA/SSE2, **PR-28** AArch64 NEON, **PR-29** RV64 RVV 1.0, and **PR-37** Wasm32 SIMD128 cutovers all landed).
 > **Implementation:** `self_host/vec_loop_plan.dew` (generic DAG recognizer + validator), `self_host/vec_idioms.dew` (opt-in bounded domain idioms), `self_host/native_ssa_opt.dew` (`TargetProfile` vector capabilities & cost model), and `self_host/ir_opcodes.dew` (shared schema constants).
-> **Consumers:** Thin per-ISA emitters: **PR-28** (`self_host/aarch64_vec_emit.dew`, AArch64 NEON — **landed**), **PR-29** (`self_host/rv64_vec_emit.dew`, RV64 RVV 1.0 — **landed**), **PR-37** (`self_host/wasm_vec_emit.dew`, Wasm32 SIMD128 — **landed**), plus follow-up **PR-27** (x86-64 AVX2/SSE2).
+> **Consumers:** Thin per-ISA emitters: **PR-27** (`self_host/x86_vec_emit.dew`, x86-64 AVX2/FMA + SSE2 — **landed**), **PR-28** (`self_host/aarch64_vec_emit.dew`, AArch64 NEON — **landed**), **PR-29** (`self_host/rv64_vec_emit.dew`, RV64 RVV 1.0 — **landed**), and **PR-37** (`self_host/wasm_vec_emit.dew`, Wasm32 SIMD128 — **landed**).
 
 ---
 
@@ -320,7 +320,9 @@ Every `VEC_PLAN` executes as a **guarded pre-loop fast path** immediately before
 
 In **PR-29** (landed), `self_host/rv64_vec_loops.dew` was deleted and replaced with `self_host/rv64_vec_emit.dew`, which lowers validated `VPK_MAP_DAG`, `VPK_REDUCE_DAG`, `VPK_PRED_REDUCE`, `VPK_PRED_MAP`, `VPK_SKIP_SCAN`, and `VPK_OUTER_GEMM` plans to VLEN-agnostic RVV 1.0 instructions (`vsetvli` with consistent `SEW/LMUL` ratios across mixed-width DAGs, `vle*`/`vse*`, `vfmacc.vf`/`vfnmsac.vf`, bit-exact ordered `vfredosum.vs`, widening `vwredsumu.vs`, `vred*`, `vluxei*.v` with per-iteration bounds guard + mid-loop scalar bailout, `vmerge.vvm`, `vcpop.m`, `vfirst.m`) using only caller-saved `v0..v23` (never touching `v24..v31` or emitting `vsetvli zero, zero`). On default non-RVV RV64GC (`-Drvv` unset, e.g., StarFive JH7110 / VisionFive 2), `target_profile_vec_enabled(prof)` is `false`, `vplans` stays empty in $O(1)$, and zero RVV instructions are emitted.
 
-In `PR-27`..`PR-28`, the x86-64 and AArch64 emitters similarly call `let plan = vec_plan_find(vplans, hdr);` and dispatch on `plan_family`, allowing deletion of the remaining duplicated recognizers in `native_vec_loops.dew`, `native_vec_loops_ext.dew`, and `aarch64_vec_loops.dew`.
+In **PR-27** (landed), `self_host/native_vec_loops.dew` and `self_host/native_vec_loops_ext.dew` (~1.09 MB / 22,793 lines combined) were deleted and replaced with the thin, strictly backend-isolated `self_host/x86_vec_emit.dew` (~210 KB), which queries `vec_plan_find(vplans, hdr)` and lowers validated `VPK_MAP_DAG`, `VPK_REDUCE_DAG`, `VPK_PRED_REDUCE`, `VPK_PRED_MAP`, `VPK_SKIP_SCAN`, `VPK_PREFIX_SCAN`, `VPK_OUTER_GEMM`, and `VPK_IDIOM` plans directly to x86-64 AVX2/FMA (with SSE2 fallback and full 256-bit YMM preservation when a function uses explicit SIMD vectors). Passing `-Dno_simd=true` (or `-Dsimd=false`) cleanly disables x86-64 `VEC_PLAN` emission with zero `ymm` instructions.
+
+In **PR-28** (landed), `self_host/aarch64_vec_loops.dew` was similarly replaced with `self_host/aarch64_vec_emit.dew` lowering `VEC_PLAN` directly to 128-bit AArch64 NEON with zero legacy cross-backend allowlist entries.
 
 In **PR-37** (landed), the Wasm32 backend runs `vec_loop_plan_build_function` with `target_profile_wasm32(true)` immediately after `plan_scalar_with_debug` (post-`label_control` and post-liveness) and lowers validated `VPK_MAP_DAG`, `VPK_REDUCE_DAG`, `VPK_PRED_REDUCE`, `VPK_PRED_MAP`, `VPK_SKIP_SCAN`, `VPK_OUTER_GEMM`, and `VEC_IDIOM_STRIDED_STORE` plans in `self_host/wasm_vec_emit.dew` directly to 128-bit WebAssembly `v128` instructions over imported `"rt" "memory"` (memory index `0`) with preheader `slot_probe`/`view_probe` bounds and byte-range aliasing guards, bit-exact ordered FP reductions, and unchanged scalar epilogues/traps. Passing `-Dsimd=false` (or `-Dno_simd=true`), `--opt=debug`, or compiling `freestanding;` cleanly disables Wasm `VEC_PLAN` emission (zero `v128` ops and zero `"rt" "memory"`/`slot_probe`/`view_probe` imports).
 
@@ -346,5 +348,7 @@ Benchmark-specific or non-elementwise domain kernels that cannot be expressed as
   11. `VEC_IDIOM_STRIDED_STORE = 15`: Constant-strided byte fill (sieve marking).
   12. `VEC_IDIOM_AFFINE_FILTER = 16`: Variable-cursor packed-U64 filter compaction (Pass 7).
   13. `VEC_IDIOM_OUTER_ESCAPE = 17`: Bounded divergent-iteration F64 escape-time outer loop (Mandelbrot).
+  14. `VEC_IDIOM_FUSED_LOOPS = 18`: Adjacent counted loop fusion (`VPK_IDIOM` fused multi-stage loop lowering, including if-converted `OP_SELECT` accumulators).
+  15. `VEC_IDIOM_SUMDIFF_EXTREMES = 19`: Multi-accumulator packed sum/difference min/max reduction (Pass 8).
 
 Note that **Pass 11 (`fft_fill_input`)** and **Pass 12 (`f64_abs_sum_reduce`)** are **NOT** in `vec_idioms.dew`—both were generalized into standard composable `VPK_MAP_DAG` and `VPK_REDUCE_DAG` plans in `self_host/vec_loop_plan.dew`!

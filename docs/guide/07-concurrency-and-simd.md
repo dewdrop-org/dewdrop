@@ -156,7 +156,7 @@ Even when you write plain scalar Dew loops, the self-hosted compiler's target-in
 
 1. **Counted loop unrolling & SSA loop opts:** Unit-step loops with small statically known trip counts unroll on the SSA tape, while guards, bounds checks, and loop-invariant address calculations hoist out of loops across x86-64, AArch64, and RV64 (including edge-probe jump threading and strided loop pointers on RV64).
 2. **Backend loop auto-vectorization:**
-   - **x86-64 (`native_vec_loops.dew`, `native_map.dew`):** AVX2/FMA/BMI loop vectorization and elementwise map passes enabled by default (x86-64-v3).
+   - **x86-64 (`x86_vec_emit.dew`, `native_map.dew`):** AVX2/FMA/BMI (with SSE2 fallback) `VEC_PLAN` lowering and elementwise map passes enabled by default (x86-64-v3).
    - **AArch64 (`aarch64_vec_loops.dew`):** Optimizing AArch64 backend with register banks, slot hoisting, and 128-bit NEON loop auto-vectorization.
    - **RV64 (`rv64_vec_loops.dew`):** Scalar RV64GC by default so non-vector hardware (like StarFive VisionFive 2) executes cleanly; pass **`-Drvv=true`** to enable VLEN-agnostic RVV 1.0 loop auto-vectorization.
 3. **Automatic SIMD byte reductions & packed byte kernels:** Zero-based loops that accumulate a `U8` **sum**, **AND**, **OR**, or **XOR** over an immutable `String` lower to a vectorized 128-bit SIMD loop plus a checked scalar remainder on native and Wasm, and stdlib byte/UTF-8 operations run on freestanding SWAR/SIMD kernels backed by 64-byte-aligned packed `Array<U8>` buffers with 64 bytes of zeroed slack.
