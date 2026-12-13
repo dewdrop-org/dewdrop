@@ -92,8 +92,11 @@ Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit im
 | `81..90` | `OP_I64_EQ` .. `OP_I64_GE_U` | `$id = <ty>.cmp.<eq\|ne\|lt_s\|lt_u\|gt_s\|gt_u\|le_s\|le_u\|ge_s\|ge_u> $a, $b` |
 | `91..96` | `OP_F32_EQ` .. `OP_F32_GE` | `$id = f32.cmp.<eq\|ne\|lt\|gt\|le\|ge> $a, $b` |
 | `97..102` | `OP_F64_EQ` .. `OP_F64_GE` | `$id = f64.cmp.<eq\|ne\|lt\|gt\|le\|ge> $a, $b` |
+| `103..105` | `OP_I32_CLZ`, `OP_I32_CTZ`, `OP_I32_POPCNT` | `$id = <ty>.<clz\|ctz\|popcnt> $a` (32-bit; `clz(0) == 32`, `ctz(0) == 32`, range `[0, 32]`) |
 | `106..120` | `OP_I32_ADD` .. `OP_I32_ROTR` | `$id = <ty>.<add\|sub\|mul\|div_s\|div_u\|rem_s\|rem_u\|and\|or\|xor\|shl\|shr_s\|shr_u\|rotl\|rotr> $a, $b` |
+| `121..123` | `OP_I64_CLZ`, `OP_I64_CTZ`, `OP_I64_POPCNT` | `$id = <ty>.<clz\|ctz\|popcnt> $a` (64-bit; `clz(0) == 64`, `ctz(0) == 64`, range `[0, 64]`) |
 | `124..138` | `OP_I64_ADD` .. `OP_I64_ROTR` | `$id = <ty>.<add\|sub\|mul\|div_s\|div_u\|rem_s\|rem_u\|and\|or\|xor\|shl\|shr_s\|shr_u\|rotl\|rotr> $a, $b` |
+| `139`, `153` | `OP_F32_ABS`, `OP_F64_ABS` | `$id = <f32\|f64>.abs $a` (IEEE-754 sign-bit clear) |
 | `140`, `154` | `OP_F32_NEG`, `OP_F64_NEG` | `$id = <f32\|f64>.neg $a` |
 | `145`, `159` | `OP_F32_SQRT`, `OP_F64_SQRT` | `$id = <f32\|f64>.sqrt $a` |
 | `146..149` | `OP_F32_ADD` .. `OP_F32_DIV` | `$id = f32.<add\|sub\|mul\|div> $a, $b` |
@@ -115,6 +118,29 @@ Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit im
 | `195` | `OP_BYTES_REDUCE_XOR` | `a`=owner, `b`=bound, `ty`=u8 | `$id = bytes.reduce.xor $a, $b[, start <s>]` |
 | `196` | `OP_BYTES_REDUCE_SUM_U64` | `a`=owner, `b`=bound, `ty`=u32 | `$id = bytes.reduce.sum_u64 $a, $b[, start <s>]` |
 | `197` | `OP_BYTES_COUNT` | `a`=owner, `b`=bound, `c`=needle (`0..255`), `ty`=u32 | `$id = bytes.count $a, $b, needle <n>[, start <s>]` |
+
+## Extended Scalar Bit-Manip, Math & Wide-Arithmetic Opcodes (`198..213`)
+
+Pure, single-result SSA opcodes (eligible for compile-time constant folding, commutative GVN/CSE, and unsigned/known-bit range analysis):
+
+| ID | Constant | Row Layout (`a, b, ty`) | Disassembly / Exact Semantics |
+| --- | --- | --- | --- |
+| `198` | `OP_I32_BSWAP` | `a`=i32/u32, `ty`=i32/u32 | `$id = <ty>.bswap $a` — reverse 4 bytes of low 32 bits |
+| `199` | `OP_I64_BSWAP` | `a`=i64/u64, `ty`=i64/u64 | `$id = <ty>.bswap $a` — reverse 8 bytes of 64-bit integer |
+| `200` | `OP_I32_MIN_S` | `a, b`=i32/u32, `ty`=i32/u32 | `$id = <ty>.min_s $a, $b` — signed 32-bit minimum (commutative) |
+| `201` | `OP_I32_MIN_U` | `a, b`=i32/u32, `ty`=i32/u32 | `$id = <ty>.min_u $a, $b` — unsigned 32-bit minimum (commutative) |
+| `202` | `OP_I32_MAX_S` | `a, b`=i32/u32, `ty`=i32/u32 | `$id = <ty>.max_s $a, $b` — signed 32-bit maximum (commutative) |
+| `203` | `OP_I32_MAX_U` | `a, b`=i32/u32, `ty`=i32/u32 | `$id = <ty>.max_u $a, $b` — unsigned 32-bit maximum (commutative) |
+| `204` | `OP_I64_MIN_S` | `a, b`=i64/u64, `ty`=i64/u64 | `$id = <ty>.min_s $a, $b` — signed 64-bit minimum (commutative) |
+| `205` | `OP_I64_MIN_U` | `a, b`=i64/u64, `ty`=i64/u64 | `$id = <ty>.min_u $a, $b` — unsigned 64-bit minimum (commutative) |
+| `206` | `OP_I64_MAX_S` | `a, b`=i64/u64, `ty`=i64/u64 | `$id = <ty>.max_s $a, $b` — signed 64-bit maximum (commutative) |
+| `207` | `OP_I64_MAX_U` | `a, b`=i64/u64, `ty`=i64/u64 | `$id = <ty>.max_u $a, $b` — unsigned 64-bit maximum (commutative) |
+| `208` | `OP_I32_ABS` | `a`=i32/u32, `ty`=i32/u32 | `$id = <ty>.abs $a` — wrapping two's-complement 32-bit abs (`abs(I32::MIN) == I32::MIN`) |
+| `209` | `OP_I64_ABS` | `a`=i64/u64, `ty`=i64/u64 | `$id = <ty>.abs $a` — wrapping two's-complement 64-bit abs (`abs(I64::MIN) == I64::MIN`) |
+| `210` | `OP_U64_MUL_HI` | `a, b`=u64/i64, `ty`=u64/i64 | `$id = <ty>.mul_wide_u $a, $b` — high 64 bits of unsigned 64x64->128 product (commutative) |
+| `211` | `OP_I64_MUL_HI_S` | `a, b`=i64/u64, `ty`=i64/u64 | `$id = <ty>.mul_wide_s $a, $b` — high 64 bits of signed 64x64->128 product (commutative) |
+| `212` | `OP_U32_ADD_CARRY` | `a, b`=u32/i32, `ty`=u32/i32/bool | `$id = <ty>.add_carry $a, $b` — unsigned 32-bit add carry-out (`0` or `1`, commutative) |
+| `213` | `OP_U64_ADD_CARRY` | `a, b`=u64/i64, `ty`=u64/i64 | `$id = <ty>.add_carry $a, $b` — unsigned 64-bit add carry-out (`0` or `1`, commutative) |
 
 ## SIMD Vector Opcodes (`512..530`, `576..581`)
 

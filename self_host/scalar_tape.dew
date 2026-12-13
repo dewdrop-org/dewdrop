@@ -488,7 +488,8 @@ fn lower_division(tape: Words, op: U32, left: U32, right: U32, ty: U32) -> U32 {
 }
 
 fn float_unary(op: U32) -> Bool {
-    op == OP_F32_NEG || op == OP_F32_SQRT || op == OP_F64_NEG || op == OP_F64_SQRT ||
+    op == OP_F32_ABS || op == OP_F32_NEG || op == OP_F32_SQRT ||
+        op == OP_F64_ABS || op == OP_F64_NEG || op == OP_F64_SQRT ||
         (op >= OP_I32_REINTERPRET_F32 && op <= OP_F64_REINTERPRET_I64)
 }
 fn int_unary_extend(op: U32) -> Bool { op == OP_I64_EXTEND_I32_S || op == OP_I64_EXTEND_I32_U }
@@ -742,8 +743,195 @@ fn row_index(row: U32) -> U32 {
 }
 
 fn commutative(op: U32) -> Bool {
-    op >= COMMUTATIVE_OP_FIRST && op <= COMMUTATIVE_OP_LAST &&
-        ((COMMUTATIVE_OP_SHIFT70_MASK >> u32_pair(op - COMMUTATIVE_OP_FIRST, 0)) & 1) != 0
+    (op >= COMMUTATIVE_OP_FIRST && op <= COMMUTATIVE_OP_LAST &&
+        ((COMMUTATIVE_OP_SHIFT70_MASK >> u32_pair(op - COMMUTATIVE_OP_FIRST, 0)) & 1) != 0) ||
+        scalar_ext_binary_op(op)
+}
+
+fn const_popcnt32(word: U32) -> U32 {
+    let b = word - ((word >> 1u32) & 0x5555_5555u32);
+    let c = (b & 0x3333_3333u32) + ((b >> 2u32) & 0x3333_3333u32);
+    let d = (c + (c >> 4u32)) & 0x0f0f_0f0fu32;
+    (d * 0x0101_0101u32) >> 24u32
+}
+
+fn const_popcnt64(word: U64) -> U64 {
+    u32_pair(const_popcnt32(u32_low(word)) + const_popcnt32(u32_high(word)), 0)
+}
+
+fn const_clz32(x: U32) -> U32 {
+    if x == 0u32 { return 32u32; }
+    var v = x;
+    var n = 0u32;
+    if (v & 0xFFFF_0000u32) == 0u32 { n = n + 16u32; v = v << 16u32; }
+    if (v & 0xFF00_0000u32) == 0u32 { n = n + 8u32; v = v << 8u32; }
+    if (v & 0xF000_0000u32) == 0u32 { n = n + 4u32; v = v << 4u32; }
+    if (v & 0xC000_0000u32) == 0u32 { n = n + 2u32; v = v << 2u32; }
+    if (v & 0x8000_0000u32) == 0u32 { n = n + 1u32; }
+    n
+}
+
+fn const_clz64(x: U64) -> U64 {
+    if x == 0u64 { return 64u64; }
+    let hi = u32_high(x);
+    u32_pair(if hi != 0u32 { const_clz32(hi) } else { 32u32 + const_clz32(u32_low(x)) }, 0)
+}
+
+fn const_ctz32(x: U32) -> U32 {
+    if x == 0u32 { return 32u32; }
+    const_popcnt32((x & (0u32 - x)) - 1u32)
+}
+
+fn const_ctz64(x: U64) -> U64 {
+    if x == 0u64 { return 64u64; }
+    let lo = u32_low(x);
+    u32_pair(if lo != 0u32 { const_ctz32(lo) } else { 32u32 + const_ctz32(u32_high(x)) }, 0)
+}
+
+fn const_bswap32(x: U32) -> U32 {
+    ((x & 0x0000_00FFu32) << 24u32) |
+        ((x & 0x0000_FF00u32) << 8u32) |
+        ((x >> 8u32) & 0x0000_FF00u32) |
+        ((x >> 24u32) & 0x0000_00FFu32)
+}
+
+fn const_bswap64(x: U64) -> U64 {
+    u32_pair(const_bswap32(u32_high(x)), const_bswap32(u32_low(x)))
+}
+
+fn const_u64_mul_hi(a: U64, b: U64) -> U64 {
+    let a_lo = a & U64_LOW32_MASK;
+    let a_hi = a >> 32u64;
+    let b_lo = b & U64_LOW32_MASK;
+    let b_hi = b >> 32u64;
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+    let mid = (p0 >> 32u64) + (p1 & U64_LOW32_MASK) + (p2 & U64_LOW32_MASK);
+    p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid >> 32u64)
+}
+
+fn const_i64_mul_hi_s(a: U64, b: U64) -> U64 {
+    var hi = const_u64_mul_hi(a, b);
+    if (a & U64_SIGN_BIT) != 0u64 { hi = hi - b; }
+    if (b & U64_SIGN_BIT) != 0u64 { hi = hi - a; }
+    hi
+}
+
+// Fold scalar bit-count, float/int abs, bswap, min/max, wide-mul, and add-carry.
+// Returns 1 if rewritten to OP_CONST, 2 if rewritten to OP_ALIAS, 0 otherwise.
+fn fold_scalar_ext_op(tape: Words, row: U32, op: U32) -> U32 {
+    let left = tape[row + 1];
+    let right = tape[row + 2];
+    if op == OP_F32_ABS || op == OP_F64_ABS {
+        if tape[left] == OP_CONST {
+            let bits = constant_bits_at(tape, left);
+            let res = if op == OP_F32_ABS { bits & 0x7FFF_FFFFu64 } else { bits & 0x7FFF_FFFF_FFFF_FFFFu64 };
+            tape[row] = OP_CONST;
+            tape[row + 1] = u32_low(res);
+            tape[row + 2] = u32_high(res);
+            return 1u32;
+        }
+        if tape[left] == op {
+            tape[row] = OP_ALIAS;
+            tape[row + 1] = left;
+            return 2u32;
+        }
+        return 0u32;
+    }
+    if scalar_bitcount_op(op) || scalar_ext_unary_op(op) {
+        if tape[left] == OP_CONST {
+            let bits = constant_bits_at(tape, left);
+            let lo = u32_low(bits);
+            let res: U64 = match op {
+                OP_I32_CLZ => u32_pair(const_clz32(lo), 0)
+                OP_I32_CTZ => u32_pair(const_ctz32(lo), 0)
+                OP_I32_POPCNT => u32_pair(const_popcnt32(lo), 0)
+                OP_I64_CLZ => const_clz64(bits)
+                OP_I64_CTZ => const_ctz64(bits)
+                OP_I64_POPCNT => const_popcnt64(bits)
+                OP_I32_BSWAP => u32_pair(const_bswap32(lo), 0)
+                OP_I64_BSWAP => const_bswap64(bits)
+                OP_I32_ABS => u32_pair(if (lo & U32_SIGN_BIT) != 0 { 0u32 - lo } else { lo }, 0)
+                _ => if (bits & U64_SIGN_BIT) != 0u64 { 0u64 - bits } else { bits }
+            };
+            tape[row] = OP_CONST;
+            tape[row + 1] = u32_low(res);
+            tape[row + 2] = u32_high(res);
+            return 1u32;
+        }
+        if (op == OP_I32_BSWAP || op == OP_I64_BSWAP) && tape[left] == op {
+            let inner = unalias(tape, tape[left + 1]);
+            if inner >= TAPE_FIRST_ROW && tape[inner + 6] == tape[row + 6] {
+                tape[row] = OP_ALIAS;
+                tape[row + 1] = inner;
+                return 2u32;
+            }
+        }
+        if (op == OP_I32_ABS || op == OP_I64_ABS) && tape[left] == op && tape[left + 6] == tape[row + 6] {
+            tape[row] = OP_ALIAS;
+            tape[row + 1] = left;
+            return 2u32;
+        }
+        return 0u32;
+    }
+    if !scalar_ext_binary_op(op) { return 0u32; }
+    if op >= OP_I32_MIN_S && op <= OP_I64_MAX_U && left == right && tape[left + 6] == tape[row + 6] {
+        tape[row] = OP_ALIAS;
+        tape[row + 1] = left;
+        return 2u32;
+    }
+    if tape[left] == OP_CONST && tape[right] == OP_CONST {
+        let a = constant_bits_at(tape, left);
+        let b = constant_bits_at(tape, right);
+        let a32 = u32_low(a);
+        let b32 = u32_low(b);
+        let res: U64 = match op {
+            OP_I32_MIN_S => u32_pair(if signed_order(TY_I32, a) < signed_order(TY_I32, b) { a32 } else { b32 }, 0)
+            OP_I32_MIN_U => u32_pair(if a32 < b32 { a32 } else { b32 }, 0)
+            OP_I32_MAX_S => u32_pair(if signed_order(TY_I32, a) > signed_order(TY_I32, b) { a32 } else { b32 }, 0)
+            OP_I32_MAX_U => u32_pair(if a32 > b32 { a32 } else { b32 }, 0)
+            OP_I64_MIN_S => if signed_order(TY_I64, a) < signed_order(TY_I64, b) { a } else { b }
+            OP_I64_MIN_U => if a < b { a } else { b }
+            OP_I64_MAX_S => if signed_order(TY_I64, a) > signed_order(TY_I64, b) { a } else { b }
+            OP_I64_MAX_U => if a > b { a } else { b }
+            OP_U64_MUL_HI => const_u64_mul_hi(a, b)
+            OP_I64_MUL_HI_S => const_i64_mul_hi_s(a, b)
+            OP_U32_ADD_CARRY => if a32 + b32 < a32 { 1u64 } else { 0u64 }
+            _ => if a + b < a { 1u64 } else { 0u64 }
+        };
+        tape[row] = OP_CONST;
+        tape[row + 1] = u32_low(res);
+        tape[row + 2] = u32_high(res);
+        return 1u32;
+    }
+    if op == OP_U64_MUL_HI {
+        if (tape[left] == OP_CONST && constant_bits_at(tape, left) <= 1u64) ||
+            (tape[right] == OP_CONST && constant_bits_at(tape, right) <= 1u64) {
+            tape[row] = OP_CONST;
+            tape[row + 1] = 0;
+            tape[row + 2] = 0;
+            return 1u32;
+        }
+    } else if op == OP_I64_MUL_HI_S || op == OP_U64_ADD_CARRY {
+        if (tape[left] == OP_CONST && constant_bits_at(tape, left) == 0u64) ||
+            (tape[right] == OP_CONST && constant_bits_at(tape, right) == 0u64) {
+            tape[row] = OP_CONST;
+            tape[row + 1] = 0;
+            tape[row + 2] = 0;
+            return 1u32;
+        }
+    } else if op == OP_U32_ADD_CARRY {
+        if (tape[left] == OP_CONST && u32_low(constant_bits_at(tape, left)) == 0u32) ||
+            (tape[right] == OP_CONST && u32_low(constant_bits_at(tape, right)) == 0u32) {
+            tape[row] = OP_CONST;
+            tape[row + 1] = 0;
+            tape[row + 2] = 0;
+            return 1u32;
+        }
+    }
+    0u32
 }
 
 fn equivalent(tape: Words, previous: U32, op: U32, left: U32, right: U32, ty: U32) -> Bool {
@@ -1486,6 +1674,13 @@ fn canonicalize_nodes(tape: Words, module: Words, target: U32) -> U32 {
                         continue;
                     }
                 }
+            } else if scalar_bitmanip_or_ext_op(op) || op == OP_F32_ABS || op == OP_F64_ABS {
+                let sf = fold_scalar_ext_op(tape, row, op);
+                if sf == 1 { op = OP_CONST; }
+                else if sf == 2 {
+                    row = row + TAPE_STRIDE;
+                    continue;
+                }
             } else if is_bin && op <= OP_I64_SHR_U_LAST && (left == right || (tape[left] == OP_CONST && tape[right] == OP_CONST)) &&
                 fold_alias_user(tape, row, op) {
                 op = OP_CONST;
@@ -1498,8 +1693,9 @@ fn canonicalize_nodes(tape: Words, module: Words, target: U32) -> U32 {
                     left = u32_low(fin);
                     right = u32_high(fin);
                 }
-                let is_comm = op >= COMMUTATIVE_OP_FIRST && op <= COMMUTATIVE_OP_LAST &&
-                    ((COMMUTATIVE_OP_SHIFT70_MASK >> u32_pair(op - COMMUTATIVE_OP_FIRST, 0)) & 1) != 0;
+                let is_comm = (op >= COMMUTATIVE_OP_FIRST && op <= COMMUTATIVE_OP_LAST &&
+                    ((COMMUTATIVE_OP_SHIFT70_MASK >> u32_pair(op - COMMUTATIVE_OP_FIRST, 0)) & 1) != 0) ||
+                    scalar_ext_binary_op(op);
                 var low = left;
                 var high = right;
                 if is_comm && left > right { low = right; high = left; }
@@ -1516,7 +1712,7 @@ fn canonicalize_nodes(tape: Words, module: Words, target: U32) -> U32 {
                         let pb = u32_high(pin);
                         if (pa == left && pb == right) || (is_comm && pa == right && pb == left) {
                             if op == OP_CONST || previous >= region { break; }
-                            if control && integer_tape_operator(op) != 0 && integer_type(tape[left + 6]) {
+                            if control && (integer_tape_operator(op) != 0 || scalar_bitmanip_or_ext_op(op)) && integer_type(tape[left + 6]) {
                                 if regions.length == 0 { value_regions(tape, &regions, &parents); }
                                 if region_dominates(&parents, regions[row_index(previous)], region) { break; }
                             }
@@ -1792,7 +1988,7 @@ fn binary_instruction(op: U32) -> Bool {
             op != OP_F32_ABS
     } else if op < OP_VEC_FIRST {
         op != OP_F32_NEG && op != OP_F32_SQRT && op != OP_F64_ABS && op != OP_F64_NEG && op != OP_F64_SQRT &&
-            (op < OP_I64_EXTEND_I32_S || op > OP_F64_REINTERPRET_I64)
+            (op < OP_I64_EXTEND_I32_S || op > OP_F64_REINTERPRET_I64) && !scalar_ext_unary_op(op)
     } else if op <= OP_VEC_LAST {
         (op >= OP_VEC_ADD && op <= OP_VEC_LE) || op == OP_VEC_REPLACE || op == OP_VEC_FMADD || op == OP_VEC_FNMADD || op == OP_VEC_FMSUB
     } else {
@@ -2255,6 +2451,138 @@ fn propagate_tape_facts(tape: Words) -> U32 {
                     k1 = umin;
                     k0 = umin ^ U64_MAX;
                 } else if umin == umax && (norm == 110 || norm == 112) && bmin == bmax && bmin != 0u64 {
+                    tape[row] = OP_CONST;
+                    tape[row + 1] = u32_low(umin);
+                    tape[row + 2] = u32_high(umin);
+                    rewrote_any = 2;
+                    k1 = umin;
+                    k0 = umin ^ U64_MAX;
+                }
+            }
+        } else if (scalar_bitcount_op(op) || scalar_ext_unary_op(op)) && is_int {
+            let l = unalias(tape, tape[row + 1]);
+            if l >= TAPE_FIRST_ROW && l < row {
+                handled = true;
+                let li = row_index(l);
+                let ak0 = fact_k0(facts, li); let ak1 = fact_k1(facts, li);
+                let amin = fact_umin(facts, li); let amax = fact_umax(facts, li);
+                let wide = (op >= OP_I64_CLZ && op <= OP_I64_POPCNT) || op == OP_I64_BSWAP || op == OP_I64_ABS;
+                let wmask = if wide { U64_MAX } else { u32_pair(U32_MAX, 0) };
+                k0 = wmask ^ U64_MAX;
+                umax = wmask;
+                if scalar_bitcount_op(op) {
+                    let bits_lim = if wide { 64u64 } else { 32u64 };
+                    umin = 0u64;
+                    umax = bits_lim;
+                    if amin >= 1u64 {
+                        if op == OP_I32_POPCNT || op == OP_I64_POPCNT { umin = 1u64; }
+                        else { umax = bits_lim - 1u64; }
+                    }
+                    k0 = fact_fill_below_msb(umax) ^ U64_MAX;
+                } else if op == OP_I32_BSWAP || op == OP_I64_BSWAP {
+                    if wide {
+                        k0 = const_bswap64(ak0);
+                        k1 = const_bswap64(ak1);
+                    } else {
+                        k0 = u32_pair(const_bswap32(u32_low(ak0)), U32_MAX);
+                        k1 = u32_pair(const_bswap32(u32_low(ak1)), 0);
+                    }
+                    umin = k1;
+                    umax = (k0 ^ U64_MAX) & wmask;
+                } else if op == OP_I32_ABS || op == OP_I64_ABS {
+                    let sbit = if wide { U64_SIGN_BIT } else { u32_pair(U32_SIGN_BIT, 0) };
+                    if (ak0 & sbit) != 0u64 {
+                        k0 = ak0 | (wmask ^ U64_MAX);
+                        k1 = ak1 & wmask;
+                        umin = amin;
+                        umax = amax;
+                        if tape[l + 6] == ty {
+                            tape[row] = OP_ALIAS;
+                            tape[row + 1] = l;
+                            rewrote_any = 2;
+                        }
+                    } else {
+                        umin = 0u64;
+                        umax = if amin > sbit || amax < sbit { sbit - 1u64 } else { sbit };
+                        if umax < sbit { k0 = (wmask ^ U64_MAX) | sbit; }
+                    }
+                }
+            }
+        } else if scalar_ext_binary_op(op) && is_int {
+            let l = unalias(tape, tape[row + 1]);
+            let r = unalias(tape, tape[row + 2]);
+            if l >= TAPE_FIRST_ROW && l < row && r >= TAPE_FIRST_ROW && r < row {
+                handled = true;
+                let li = row_index(l);
+                let r_i = row_index(r);
+                let ak0 = fact_k0(facts, li); let ak1 = fact_k1(facts, li);
+                let bk0 = fact_k0(facts, r_i); let bk1 = fact_k1(facts, r_i);
+                let amin = fact_umin(facts, li); let amax = fact_umax(facts, li);
+                let bmin = fact_umin(facts, r_i); let bmax = fact_umax(facts, r_i);
+                let wide = scalar_ext_wide_op(op);
+                let wmask = if wide { U64_MAX } else { u32_pair(U32_MAX, 0) };
+                let sbit = if wide { U64_SIGN_BIT } else { u32_pair(U32_SIGN_BIT, 0) };
+                k0 = wmask ^ U64_MAX;
+                umax = wmask;
+                var aliased_e = 0u32;
+                if op == OP_I32_MIN_U || op == OP_I64_MIN_U {
+                    k0 = (ak0 & bk0) | (wmask ^ U64_MAX);
+                    k1 = ak1 & bk1;
+                    umin = if amin < bmin { amin } else { bmin };
+                    umax = if amax < bmax { amax } else { bmax };
+                    if amax <= bmin && tape[l + 6] == ty { aliased_e = l; }
+                    else if bmax <= amin && tape[r + 6] == ty { aliased_e = r; }
+                } else if op == OP_I32_MAX_U || op == OP_I64_MAX_U {
+                    k0 = (ak0 & bk0) | (wmask ^ U64_MAX);
+                    k1 = ak1 & bk1;
+                    umin = if amin > bmin { amin } else { bmin };
+                    umax = if amax > bmax { amax } else { bmax };
+                    if amin >= bmax && tape[l + 6] == ty { aliased_e = l; }
+                    else if bmin >= amax && tape[r + 6] == ty { aliased_e = r; }
+                } else if op == OP_I32_MIN_S || op == OP_I64_MIN_S {
+                    k0 = (ak0 & bk0) | (wmask ^ U64_MAX);
+                    k1 = ak1 & bk1;
+                    if ((ak0 & bk0) & sbit) != 0u64 {
+                        umin = if amin < bmin { amin } else { bmin };
+                        umax = if amax < bmax { amax } else { bmax };
+                        if amax <= bmin && tape[l + 6] == ty { aliased_e = l; }
+                        else if bmax <= amin && tape[r + 6] == ty { aliased_e = r; }
+                    }
+                } else if op == OP_I32_MAX_S || op == OP_I64_MAX_S {
+                    k0 = (ak0 & bk0) | (wmask ^ U64_MAX);
+                    k1 = ak1 & bk1;
+                    if ((ak0 & bk0) & sbit) != 0u64 {
+                        umin = if amin > bmin { amin } else { bmin };
+                        umax = if amax > bmax { amax } else { bmax };
+                        if amin >= bmax && tape[l + 6] == ty { aliased_e = l; }
+                        else if bmin >= amax && tape[r + 6] == ty { aliased_e = r; }
+                    } else if ((ak0 | bk0) & sbit) != 0u64 {
+                        k0 = k0 | sbit;
+                        umax = sbit - 1u64;
+                    }
+                } else if op == OP_U64_MUL_HI {
+                    umin = const_u64_mul_hi(amin, bmin);
+                    umax = const_u64_mul_hi(amax, bmax);
+                } else if op == OP_I64_MUL_HI_S {
+                    if ((ak0 & bk0) & U64_SIGN_BIT) != 0u64 {
+                        umin = const_u64_mul_hi(amin, bmin);
+                        umax = const_u64_mul_hi(amax, bmax);
+                    }
+                } else if op == OP_U32_ADD_CARRY || op == OP_U64_ADD_CARRY {
+                    umin = 0u64;
+                    umax = 1u64;
+                    if amax <= wmask && bmax <= wmask && amax <= wmask - bmax {
+                        umax = 0u64;
+                    } else if amin <= wmask && bmin <= wmask && amin > wmask - bmin {
+                        umin = 1u64;
+                    }
+                    k0 = if umax == 0u64 { U64_MAX } else { 1u64 ^ U64_MAX };
+                }
+                if aliased_e != 0 {
+                    tape[row] = OP_ALIAS;
+                    tape[row + 1] = aliased_e;
+                    rewrote_any = 2;
+                } else if umin == umax {
                     tape[row] = OP_CONST;
                     tape[row + 1] = u32_low(umin);
                     tape[row + 2] = u32_high(umin);
@@ -3233,9 +3561,13 @@ fn rv_bswap64_pair_info(tape: Words, row: U32) -> U32 {
     if tape[row] != OP_U32_PAIR || narrow_int_type(tape[row + 6]) { return 0; }
     let lo = unalias(tape, tape[row + 1]);
     let hi = unalias(tape, tape[row + 2]);
-    let lo_src = x86_bswap32_info(tape, lo);
+    var lo_src = 0u32;
+    if lo >= TAPE_FIRST_ROW && tape[lo] == OP_I32_BSWAP { lo_src = unalias(tape, tape[lo + 1]); }
+    else { lo_src = x86_bswap32_info(tape, lo); }
     if lo_src == 0 { return 0; }
-    let hi_src = x86_bswap32_info(tape, hi);
+    var hi_src = 0u32;
+    if hi >= TAPE_FIRST_ROW && tape[hi] == OP_I32_BSWAP { hi_src = unalias(tape, tape[hi + 1]); }
+    else { hi_src = x86_bswap32_info(tape, hi); }
     if hi_src == 0 { return 0; }
     let ls = unalias(tape, lo_src);
     let hs = unalias(tape, hi_src);
@@ -3243,6 +3575,537 @@ fn rv_bswap64_pair_info(tape: Words, row: U32) -> U32 {
     let x = unalias(tape, tape[ls + 1]);
     if x < TAPE_FIRST_ROW || unalias(tape, tape[hs + 1]) != x { return 0; }
     x
+}
+
+fn ctz_arg_src(tape: Words, arg_in: U32, wide: Bool) -> U32 {
+    let x = unalias(tape, arg_in);
+    let sub_op = if wide { OP_I64_SUB } else { OP_I32_SUB };
+    let and_op = if wide { OP_I64_AND } else { OP_I32_AND };
+    if x < TAPE_FIRST_ROW || tape[x] != sub_op || !x86_const_u64_eq(tape, unalias(tape, tape[x + 2]), 1u64) { return 0; }
+    let low = unalias(tape, tape[x + 1]);
+    if low < TAPE_FIRST_ROW || tape[low] != and_op { return 0; }
+    let ll = unalias(tape, tape[low + 1]);
+    let lr = unalias(tape, tape[low + 2]);
+    var res = 0u32;
+    if lr >= TAPE_FIRST_ROW && tape[lr] == sub_op && x86_const_u64_eq(tape, unalias(tape, tape[lr + 1]), 0u64) &&
+        unalias(tape, tape[lr + 2]) == ll { res = ll; }
+    else if ll >= TAPE_FIRST_ROW && tape[ll] == sub_op && x86_const_u64_eq(tape, unalias(tape, tape[ll + 1]), 0u64) &&
+        unalias(tape, tape[ll + 2]) == lr { res = lr; }
+    if res >= TAPE_FIRST_ROW && !narrow_int_type(tape[res + 6]) && is_wide(tape[res + 6]) == wide { res } else { 0u32 }
+}
+
+fn clz_arg_src(tape: Words, arg_in: U32, wide: Bool) -> U32 {
+    let x = unalias(tape, arg_in);
+    let xor_op = if wide { OP_I64_XOR } else { OP_I32_XOR };
+    let or_op = if wide { OP_I64_OR } else { OP_I32_OR };
+    let shr_op = if wide { OP_I64_SHR_U } else { OP_I32_SHR_U };
+    if x < TAPE_FIRST_ROW { return 0; }
+    let inv = rv_bitnot_src(tape, x, xor_op);
+    if inv == 0 { return 0; }
+    let s16 = if wide {
+        let s32 = rv_smear_step(tape, inv, or_op, shr_op, 32u64);
+        rv_smear_step(tape, s32, or_op, shr_op, 16u64)
+    } else {
+        rv_smear_step(tape, inv, or_op, shr_op, 16u64)
+    };
+    let s8 = rv_smear_step(tape, s16, or_op, shr_op, 8u64);
+    let s4 = rv_smear_step(tape, s8, or_op, shr_op, 4u64);
+    let s2 = rv_smear_step(tape, s4, or_op, shr_op, 2u64);
+    let res = rv_smear_step(tape, s2, or_op, shr_op, 1u64);
+    if res >= TAPE_FIRST_ROW && !narrow_int_type(tape[res + 6]) && is_wide(tape[res + 6]) == wide { res } else { 0u32 }
+}
+
+fn u64_half_src(tape: Words, node_in: U32, is_hi: Bool) -> U32 {
+    let n = unalias(tape, node_in);
+    if n < TAPE_FIRST_ROW { return 0; }
+    if is_hi {
+        if tape[n] == OP_I64_SHR_U && x86_const_u64_eq(tape, unalias(tape, tape[n + 2]), 32u64) {
+            return unalias(tape, tape[n + 1]);
+        }
+        return 0;
+    }
+    let m = x86_other_const_op(tape, n, OP_I64_AND, U64_LOW32_MASK);
+    if m != 0 { unalias(tape, m) } else { 0u32 }
+}
+
+fn u64_mul_half_match(tape: Words, mul_in: U32, a: U32, a_hi: Bool, b: U32, b_hi: Bool) -> Bool {
+    let m = unalias(tape, mul_in);
+    if m < TAPE_FIRST_ROW || tape[m] != OP_I64_MUL { return false; }
+    let ml = unalias(tape, tape[m + 1]);
+    let mr = unalias(tape, tape[m + 2]);
+    let sl0 = u64_half_src(tape, ml, a_hi);
+    let sr0 = u64_half_src(tape, mr, b_hi);
+    if sl0 == a && sr0 == b { return true; }
+    let sl1 = u64_half_src(tape, mr, a_hi);
+    let sr1 = u64_half_src(tape, ml, b_hi);
+    sl1 == a && sr1 == b
+}
+
+fn collect_i64_add_terms(tape: Words, root: U32, out: Words, cap: U32) -> Bool {
+    let stack_buf: Array<U32> = [unalias(tape, root)];
+    let stack = &stack_buf;
+    var si = 0u32;
+    while si < stack.length {
+        let cur = unalias(tape, stack[si]);
+        si = si + 1;
+        if cur >= TAPE_FIRST_ROW && tape[cur] == OP_I64_ADD && out.length + (stack.length - si) + 2 <= cap {
+            stack.push(unalias(tape, tape[cur + 1]));
+            stack.push(unalias(tape, tape[cur + 2]));
+        } else {
+            if out.length >= cap { return false; }
+            out.push(cur);
+        }
+    }
+    out.length == cap
+}
+
+fn u64_mul_hi_info(tape: Words, row: U32) -> U64 {
+    // Match schoolbook u64_mul_hi(a, b): p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+    // where mid = (p0 >> 32) + (p1 & 0xFFFFFFFF) + (p2 & 0xFFFFFFFF).
+    if tape[row] != OP_I64_ADD || !is_wide(tape[row + 6]) { return 0u64; }
+    let terms_buf: Array<U32> = [];
+    let terms = &terms_buf;
+    if !collect_i64_add_terms(tape, row, terms, 4) { return 0u64; }
+    var p3 = 0u32;
+    var sh0 = 0u32;
+    var sh1 = 0u32;
+    var sh2 = 0u32;
+    var ti = 0u32;
+    while ti < 4 {
+        let t = terms[ti];
+        if t < TAPE_FIRST_ROW { return 0u64; }
+        if tape[t] == OP_I64_MUL {
+            if p3 != 0 { return 0u64; }
+            p3 = t;
+        } else if tape[t] == OP_I64_SHR_U && x86_const_u64_eq(tape, unalias(tape, tape[t + 2]), 32u64) {
+            let s = unalias(tape, tape[t + 1]);
+            if sh0 == 0 { sh0 = s; }
+            else if sh1 == 0 { sh1 = s; }
+            else if sh2 == 0 { sh2 = s; }
+            else { return 0u64; }
+        } else { return 0u64; }
+        ti = ti + 1;
+    }
+    if p3 == 0 || sh2 == 0 { return 0u64; }
+    let a = u64_half_src(tape, tape[p3 + 1], true);
+    let b = u64_half_src(tape, tape[p3 + 2], true);
+    if a < TAPE_FIRST_ROW || b < TAPE_FIRST_ROW || !is_wide(tape[a + 6]) || !is_wide(tape[b + 6]) { return 0u64; }
+    var mid = 0u32;
+    var p1 = 0u32;
+    var p2 = 0u32;
+    var k = 0u32;
+    while k < 3 {
+        let cur = if k == 0 { sh0 } else if k == 1 { sh1 } else { sh2 };
+        if cur >= TAPE_FIRST_ROW && tape[cur] == OP_I64_ADD {
+            if mid != 0 { return 0u64; }
+            mid = cur;
+        } else if cur >= TAPE_FIRST_ROW && tape[cur] == OP_I64_MUL {
+            if p1 == 0 && u64_mul_half_match(tape, cur, a, false, b, true) { p1 = cur; }
+            else if p2 == 0 && u64_mul_half_match(tape, cur, a, true, b, false) { p2 = cur; }
+            else { return 0u64; }
+        } else { return 0u64; }
+        k = k + 1;
+    }
+    if mid == 0 || p1 == 0 || p2 == 0 { return 0u64; }
+    let mterms_buf: Array<U32> = [];
+    let mterms = &mterms_buf;
+    if !collect_i64_add_terms(tape, mid, mterms, 3) { return 0u64; }
+    var has_p0 = false;
+    var has_p1 = false;
+    var has_p2 = false;
+    var mi = 0u32;
+    while mi < 3 {
+        let mt = mterms[mi];
+        if mt < TAPE_FIRST_ROW { return 0u64; }
+        if tape[mt] == OP_I64_SHR_U && x86_const_u64_eq(tape, unalias(tape, tape[mt + 2]), 32u64) &&
+            u64_mul_half_match(tape, tape[mt + 1], a, false, b, false) {
+            if has_p0 { return 0u64; }
+            has_p0 = true;
+        } else {
+            let masked = u64_half_src(tape, mt, false);
+            if masked == 0 { return 0u64; }
+            if !has_p1 && (masked == p1 || u64_mul_half_match(tape, masked, a, false, b, true)) { has_p1 = true; }
+            else if !has_p2 && (masked == p2 || u64_mul_half_match(tape, masked, a, true, b, false)) { has_p2 = true; }
+            else { return 0u64; }
+        }
+        mi = mi + 1;
+    }
+    if has_p0 && has_p1 && has_p2 { u32_pair(a, b) } else { 0u64 }
+}
+
+fn peel_bitcast64(tape: Words, node_in: U32) -> U32 {
+    var cur = unalias(tape, node_in);
+    var hops = 0u32;
+    while hops < 4 && cur >= TAPE_FIRST_ROW && tape[cur] == OP_U32_FROM_U8 && is_wide(tape[cur + 6]) {
+        let inner = unalias(tape, tape[cur + 1]);
+        if inner < TAPE_FIRST_ROW || !is_wide(tape[inner + 6]) { break; }
+        cur = inner;
+        hops = hops + 1;
+    }
+    cur
+}
+
+fn match_sign_mask_and(tape: Words, node_in: U32, x: U32, y: U32) -> Bool {
+    let n = unalias(tape, node_in);
+    if n < TAPE_FIRST_ROW || tape[n] != OP_I64_AND { return false; }
+    let l = unalias(tape, tape[n + 1]);
+    let r = unalias(tape, tape[n + 2]);
+    if l >= TAPE_FIRST_ROW && tape[l] == OP_I64_SHR_S && peel_bitcast64(tape, tape[l + 1]) == x &&
+        x86_const_u64_eq(tape, unalias(tape, tape[l + 2]), 63u64) && peel_bitcast64(tape, r) == y { return true; }
+    r >= TAPE_FIRST_ROW && tape[r] == OP_I64_SHR_S && peel_bitcast64(tape, tape[r + 1]) == x &&
+        x86_const_u64_eq(tape, unalias(tape, tape[r + 2]), 63u64) && peel_bitcast64(tape, l) == y
+}
+
+fn i64_mul_hi_s_info(tape: Words, row: U32) -> U64 {
+    // Match (OP_U64_MUL_HI(a, b) - ((a >>s 63) & b)) - ((b >>s 63) & a).
+    if tape[row] != OP_I64_SUB || !is_wide(tape[row + 6]) { return 0u64; }
+    let s1 = unalias(tape, tape[row + 1]);
+    let t2 = unalias(tape, tape[row + 2]);
+    if s1 < TAPE_FIRST_ROW || tape[s1] != OP_I64_SUB { return 0u64; }
+    let uh = peel_bitcast64(tape, tape[s1 + 1]);
+    let t1 = unalias(tape, tape[s1 + 2]);
+    if uh < TAPE_FIRST_ROW || tape[uh] != OP_U64_MUL_HI { return 0u64; }
+    let a = peel_bitcast64(tape, tape[uh + 1]);
+    let b = peel_bitcast64(tape, tape[uh + 2]);
+    if (match_sign_mask_and(tape, t1, a, b) && match_sign_mask_and(tape, t2, b, a)) ||
+        (match_sign_mask_and(tape, t1, b, a) && match_sign_mask_and(tape, t2, a, b)) {
+        return u32_pair(a, b);
+    }
+    0u64
+}
+
+fn add_carry_cmp_info(tape: Words, cmp_in: U32, wide: Bool, inverted: Bool) -> U64 {
+    let cmp = unalias(tape, cmp_in);
+    if cmp < TAPE_FIRST_ROW { return 0u64; }
+    let cop = tape[cmp];
+    let lt_op = if wide { OP_I64_LT_U } else { OP_I32_LT_U };
+    let gt_op = if wide { OP_I64_GT_U } else { OP_I32_GT_U };
+    let le_op = if wide { OP_I64_LE_U } else { OP_I32_LE_U };
+    let ge_op = if wide { OP_I64_GE_U } else { OP_I32_GE_U };
+    let add_op = if wide { OP_I64_ADD } else { OP_I32_ADD };
+    let sub_op = if wide { OP_I64_SUB } else { OP_I32_SUB };
+    let max_val = if wide { U64_MAX } else { U64_LOW32_MASK };
+    let want_lt = if inverted { ge_op } else { lt_op };
+    let want_gt = if inverted { le_op } else { gt_op };
+    if cop != want_lt && cop != want_gt { return 0u64; }
+    let cl = unalias(tape, tape[cmp + 1]);
+    let cr = unalias(tape, tape[cmp + 2]);
+    if cl < TAPE_FIRST_ROW || cr < TAPE_FIRST_ROW { return 0u64; }
+    let sum_node = if cop == want_lt { cl } else { cr };
+    let other = if cop == want_lt { cr } else { cl };
+    if tape[sum_node] == add_op {
+        let a = unalias(tape, tape[sum_node + 1]);
+        let b = unalias(tape, tape[sum_node + 2]);
+        if (other == a || other == b) && a >= TAPE_FIRST_ROW && b >= TAPE_FIRST_ROW &&
+            !narrow_int_type(tape[a + 6]) && !narrow_int_type(tape[b + 6]) &&
+            is_wide(tape[a + 6]) == wide && is_wide(tape[b + 6]) == wide {
+            return u32_pair(a, b);
+        }
+    }
+    // Match `a > MAX - b` (or `MAX - b < a`).
+    let diff_node = if cop == want_gt { cr } else { cl };
+    let lhs_a = if cop == want_gt { cl } else { cr };
+    if tape[diff_node] == sub_op && x86_const_u64_eq(tape, unalias(tape, tape[diff_node + 1]), max_val) {
+        let rhs_b = unalias(tape, tape[diff_node + 2]);
+        if lhs_a >= TAPE_FIRST_ROW && rhs_b >= TAPE_FIRST_ROW &&
+            !narrow_int_type(tape[lhs_a + 6]) && !narrow_int_type(tape[rhs_b + 6]) &&
+            is_wide(tape[lhs_a + 6]) == wide && is_wide(tape[rhs_b + 6]) == wide {
+            return u32_pair(lhs_a, rhs_b);
+        }
+    }
+    0u64
+}
+
+fn int_minmax_op_from_cmp(cop: U32, direct: Bool, wide: Bool) -> U32 {
+    let norm = if wide { cop - 11u32 } else { cop };
+    let base = if wide { OP_I64_MIN_S } else { OP_I32_MIN_S };
+    match norm {
+        OP_I32_LT_S, OP_I32_LE_S => base + (if direct { 0u32 } else { 2u32 })
+        OP_I32_LT_U, OP_I32_LE_U => base + (if direct { 1u32 } else { 3u32 })
+        OP_I32_GT_S, OP_I32_GE_S => base + (if direct { 2u32 } else { 0u32 })
+        OP_I32_GT_U, OP_I32_GE_U => base + (if direct { 3u32 } else { 1u32 })
+        _ => 0u32
+    }
+}
+
+fn int_abs_from_select(tape: Words, cond: U32, yes: U32, no: U32, wide: Bool) -> U32 {
+    let cop = tape[cond];
+    let norm = if wide {
+        if cop < OP_I64_LT_S || cop > OP_I64_GE_U { return 0; }
+        cop - 11u32
+    } else {
+        if cop < OP_I32_LT_S || cop > OP_I32_GE_U { return 0; }
+        cop
+    };
+    if norm != OP_I32_LT_S && norm != OP_I32_LE_S && norm != OP_I32_GT_S && norm != OP_I32_GE_S { return 0; }
+    let cl = unalias(tape, tape[cond + 1]);
+    let cr = unalias(tape, tape[cond + 2]);
+    let sub_op = if wide { OP_I64_SUB } else { OP_I32_SUB };
+    var x = 0u32;
+    var neg_is_yes = false;
+    if x86_const_u64_eq(tape, cr, 0u64) {
+        x = cl;
+        neg_is_yes = norm == OP_I32_LT_S || norm == OP_I32_LE_S;
+    } else if x86_const_u64_eq(tape, cl, 0u64) {
+        x = cr;
+        neg_is_yes = norm == OP_I32_GT_S || norm == OP_I32_GE_S;
+    } else { return 0; }
+    if x < TAPE_FIRST_ROW || narrow_int_type(tape[x + 6]) || is_wide(tape[x + 6]) != wide { return 0; }
+    let pos_arm = if neg_is_yes { no } else { yes };
+    let neg_arm = if neg_is_yes { yes } else { no };
+    if pos_arm == x && neg_arm >= TAPE_FIRST_ROW && tape[neg_arm] == sub_op &&
+        x86_const_u64_eq(tape, unalias(tape, tape[neg_arm + 1]), 0u64) &&
+        unalias(tape, tape[neg_arm + 2]) == x {
+        return x;
+    }
+    0u32
+}
+
+fn int_abs_from_branchless(tape: Words, row: U32, wide: Bool) -> U32 {
+    // Match (x ^ m) - m where m = x >>s (31 | 63).
+    let sub_op = if wide { OP_I64_SUB } else { OP_I32_SUB };
+    let xor_op = if wide { OP_I64_XOR } else { OP_I32_XOR };
+    let shr_op = if wide { OP_I64_SHR_S } else { OP_I32_SHR_S };
+    let sh_amt = if wide { 63u64 } else { 31u64 };
+    if tape[row] != sub_op || narrow_int_type(tape[row + 6]) || is_wide(tape[row + 6]) != wide { return 0; }
+    let lhs = unalias(tape, tape[row + 1]);
+    let m = unalias(tape, tape[row + 2]);
+    if lhs < TAPE_FIRST_ROW || m < TAPE_FIRST_ROW || tape[lhs] != xor_op || tape[m] != shr_op { return 0; }
+    if !x86_const_u64_eq(tape, unalias(tape, tape[m + 2]), sh_amt) { return 0; }
+    let x = unalias(tape, tape[m + 1]);
+    if x < TAPE_FIRST_ROW || narrow_int_type(tape[x + 6]) || is_wide(tape[x + 6]) != wide { return 0; }
+    let xl = unalias(tape, tape[lhs + 1]);
+    let xr = unalias(tape, tape[lhs + 2]);
+    if (xl == x && xr == m) || (xl == m && xr == x) { x } else { 0u32 }
+}
+
+// Mid-end canonical idiom lifting: lowers portable Dew SWAR bit-counts, byte-swaps,
+// integer min/max/abs, float bit-mask abs, schoolbook u64/i64 mul_hi, and add-carry
+// into first-class SSA opcodes (OP_DEBUG-preserving, single linear O(N) forward pass).
+fn lift_scalar_ops(tape: Words) -> Bool {
+    let end = tape.length;
+    if end < 14 { return false; }
+    var lifted = false;
+    var row = TAPE_FIRST_ROW;
+    while row < end {
+        let op = tape[row];
+        let ty = tape[row + 6];
+        if op == OP_I32_SHR_U && !narrow_int_type(ty) {
+            let c32 = rv_ctz32_info(tape, row);
+            if c32 != 0 && !narrow_int_type(tape[c32 + 6]) && !is_wide(tape[c32 + 6]) {
+                tape[row] = OP_I32_CTZ; tape[row + 1] = c32; tape[row + 2] = 0; lifted = true;
+            } else {
+                let l32 = rv_clz32_info(tape, row);
+                if l32 != 0 && !narrow_int_type(tape[l32 + 6]) && !is_wide(tape[l32 + 6]) {
+                    tape[row] = OP_I32_CLZ; tape[row + 1] = l32; tape[row + 2] = 0; lifted = true;
+                } else {
+                    let p32 = rv_popcnt32_info(tape, row);
+                    if p32 != 0 && !narrow_int_type(tape[p32 + 6]) && !is_wide(tape[p32 + 6]) {
+                        tape[row] = OP_I32_POPCNT; tape[row + 1] = p32; tape[row + 2] = 0; lifted = true;
+                    }
+                }
+            }
+        } else if op == OP_I64_SHR_U && is_wide(ty) {
+            let c64 = x86_ctz64_info(tape, row);
+            if c64 != 0 && is_wide(tape[c64 + 6]) {
+                tape[row] = OP_I64_CTZ; tape[row + 1] = c64; tape[row + 2] = 0; lifted = true;
+            } else {
+                let l64 = rv_clz64_info(tape, row);
+                if l64 != 0 && is_wide(tape[l64 + 6]) {
+                    tape[row] = OP_I64_CLZ; tape[row + 1] = l64; tape[row + 2] = 0; lifted = true;
+                } else {
+                    let p64 = x86_popcnt64_info(tape, row);
+                    if p64 != 0 && is_wide(tape[p64 + 6]) {
+                        tape[row] = OP_I64_POPCNT; tape[row + 1] = p64; tape[row + 2] = 0; lifted = true;
+                    }
+                }
+            }
+        } else if op == OP_I32_POPCNT || op == OP_I64_POPCNT {
+            let wide_p = op == OP_I64_POPCNT;
+            let arg = tape[row + 1];
+            let cs = ctz_arg_src(tape, arg, wide_p);
+            if cs != 0 {
+                tape[row] = if wide_p { OP_I64_CTZ } else { OP_I32_CTZ };
+                tape[row + 1] = cs; tape[row + 2] = 0; lifted = true;
+            } else {
+                let ls = clz_arg_src(tape, arg, wide_p);
+                if ls != 0 {
+                    tape[row] = if wide_p { OP_I64_CLZ } else { OP_I32_CLZ };
+                    tape[row + 1] = ls; tape[row + 2] = 0; lifted = true;
+                }
+            }
+        } else if op == OP_I32_OR && !narrow_int_type(ty) {
+            let bs32 = x86_bswap32_info(tape, row);
+            if bs32 != 0 && !narrow_int_type(tape[bs32 + 6]) && !is_wide(tape[bs32 + 6]) {
+                tape[row] = OP_I32_BSWAP; tape[row + 1] = bs32; tape[row + 2] = 0; lifted = true;
+            }
+        } else if op == OP_U32_PAIR && is_wide(ty) {
+            let bs64 = rv_bswap64_pair_info(tape, row);
+            if bs64 != 0 && is_wide(tape[bs64 + 6]) {
+                tape[row] = OP_I64_BSWAP; tape[row + 1] = bs64; tape[row + 2] = 0; lifted = true;
+            } else if x86_const_u64_eq(tape, unalias(tape, tape[row + 2]), 0u64) {
+                var lo_c = unalias(tape, tape[row + 1]);
+                if lo_c >= TAPE_FIRST_ROW && tape[lo_c] == OP_U32_FROM_U8 { lo_c = unalias(tape, tape[lo_c + 1]); }
+                let ac64 = add_carry_cmp_info(tape, lo_c, true, false);
+                if ac64 != 0u64 {
+                    tape[row] = OP_U64_ADD_CARRY;
+                    tape[row + 1] = u32_low(ac64);
+                    tape[row + 2] = u32_high(ac64);
+                    lifted = true;
+                }
+            }
+        } else if op == OP_F32_REINTERPRET_I32 && ty == TY_F32 {
+            let a = unalias(tape, tape[row + 1]);
+            let masked = x86_other_const_op(tape, a, OP_I32_AND, 0x7FFF_FFFFu64);
+            if masked != 0 {
+                let m = unalias(tape, masked);
+                if m >= TAPE_FIRST_ROW && tape[m] == OP_I32_REINTERPRET_F32 {
+                    let fx = unalias(tape, tape[m + 1]);
+                    if fx >= TAPE_FIRST_ROW && tape[fx + 6] == TY_F32 {
+                        tape[row] = OP_F32_ABS; tape[row + 1] = fx; tape[row + 2] = 0;
+                        tape[6] = tape[6] | TAPE_FLAG_NATIVE_FLOAT;
+                        lifted = true;
+                    }
+                }
+            }
+        } else if op == OP_F64_REINTERPRET_I64 && ty == TY_F64 {
+            let a = unalias(tape, tape[row + 1]);
+            let masked = x86_other_const_op(tape, a, OP_I64_AND, 0x7FFF_FFFF_FFFF_FFFFu64);
+            if masked != 0 {
+                let m = unalias(tape, masked);
+                if m >= TAPE_FIRST_ROW && tape[m] == OP_I64_REINTERPRET_F64 {
+                    let fx = unalias(tape, tape[m + 1]);
+                    if fx >= TAPE_FIRST_ROW && tape[fx + 6] == TY_F64 {
+                        tape[row] = OP_F64_ABS; tape[row + 1] = fx; tape[row + 2] = 0;
+                        tape[6] = tape[6] | TAPE_FLAG_NATIVE_FLOAT;
+                        lifted = true;
+                    }
+                }
+            }
+        } else if op == OP_I32_SUB && !narrow_int_type(ty) {
+            let abs32 = int_abs_from_branchless(tape, row, false);
+            if abs32 != 0 {
+                tape[row] = OP_I32_ABS; tape[row + 1] = abs32; tape[row + 2] = 0; lifted = true;
+            }
+        } else if op == OP_I64_SUB && is_wide(ty) {
+            let abs64 = int_abs_from_branchless(tape, row, true);
+            if abs64 != 0 {
+                tape[row] = OP_I64_ABS; tape[row + 1] = abs64; tape[row + 2] = 0; lifted = true;
+            } else {
+                let sm = i64_mul_hi_s_info(tape, row);
+                if sm != 0u64 {
+                    tape[row] = OP_I64_MUL_HI_S;
+                    tape[row + 1] = u32_low(sm);
+                    tape[row + 2] = u32_high(sm);
+                    lifted = true;
+                }
+            }
+        } else if op == OP_I64_ADD && is_wide(ty) {
+            let um = u64_mul_hi_info(tape, row);
+            if um != 0u64 {
+                tape[row] = OP_U64_MUL_HI;
+                tape[row + 1] = u32_low(um);
+                tape[row + 2] = u32_high(um);
+                lifted = true;
+            }
+        } else if op == OP_U32_FROM_U8 && (ty == TY_U32 || ty == TY_I32) {
+            let ac32 = add_carry_cmp_info(tape, tape[row + 1], false, false);
+            if ac32 != 0u64 {
+                tape[row] = OP_U32_ADD_CARRY;
+                tape[row + 1] = u32_low(ac32);
+                tape[row + 2] = u32_high(ac32);
+                lifted = true;
+            }
+        } else if op == OP_I64_EXTEND_I32_U && is_wide(ty) {
+            var src_c = unalias(tape, tape[row + 1]);
+            if src_c >= TAPE_FIRST_ROW && tape[src_c] == OP_U32_FROM_U8 { src_c = unalias(tape, tape[src_c + 1]); }
+            let ac64 = add_carry_cmp_info(tape, src_c, true, false);
+            if ac64 != 0u64 {
+                tape[row] = OP_U64_ADD_CARRY;
+                tape[row + 1] = u32_low(ac64);
+                tape[row + 2] = u32_high(ac64);
+                lifted = true;
+            }
+        } else if op == OP_SELECT {
+            let phi = tape[row + 3];
+            if phi > row && phi < end && tape[phi] == OP_PHI && tape[phi + 1] == 0 && tape[phi + 2] == 0 {
+                let pty = tape[phi + 6];
+                if pty == TY_U32 || pty == TY_I32 || pty == TY_U64 || pty == TY_I64 {
+                    let wide_s = is_wide(pty);
+                    let yes = unalias(tape, tape[row + 1]);
+                    let no = unalias(tape, tape[row + 2]);
+                    let cond = unalias(tape, tape[row + 6]);
+                    var new_op = 0u32;
+                    var new_a = 0u32;
+                    var new_b = 0u32;
+                    if cond >= TAPE_FIRST_ROW {
+                        // 1. Unsigned add-carry: if cond { 1 } else { 0 } (or inverted { 0 } else { 1 })
+                        if x86_const_u64_eq(tape, yes, 1u64) && x86_const_u64_eq(tape, no, 0u64) {
+                            let ac = add_carry_cmp_info(tape, cond, wide_s, false);
+                            if ac != 0u64 {
+                                new_op = if wide_s { OP_U64_ADD_CARRY } else { OP_U32_ADD_CARRY };
+                                new_a = u32_low(ac);
+                                new_b = u32_high(ac);
+                            }
+                        } else if x86_const_u64_eq(tape, yes, 0u64) && x86_const_u64_eq(tape, no, 1u64) {
+                            let ac = add_carry_cmp_info(tape, cond, wide_s, true);
+                            if ac != 0u64 {
+                                new_op = if wide_s { OP_U64_ADD_CARRY } else { OP_U32_ADD_CARRY };
+                                new_a = u32_low(ac);
+                                new_b = u32_high(ac);
+                            }
+                        }
+                        // 2. Integer min / max: if a < b { a } else { b }
+                        if new_op == 0 {
+                            let cop = tape[cond];
+                            let valid_cmp = if wide_s { cop >= OP_I64_LT_S && cop <= OP_I64_GE_U }
+                                else { cop >= OP_I32_LT_S && cop <= OP_I32_GE_U };
+                            if valid_cmp {
+                                let cl = unalias(tape, tape[cond + 1]);
+                                let cr = unalias(tape, tape[cond + 2]);
+                                if cl >= TAPE_FIRST_ROW && cr >= TAPE_FIRST_ROW &&
+                                    !narrow_int_type(tape[cl + 6]) && !narrow_int_type(tape[cr + 6]) &&
+                                    is_wide(tape[cl + 6]) == wide_s && is_wide(tape[cr + 6]) == wide_s {
+                                    if yes == cl && no == cr {
+                                        new_op = int_minmax_op_from_cmp(cop, true, wide_s);
+                                        new_a = cl; new_b = cr;
+                                    } else if yes == cr && no == cl {
+                                        new_op = int_minmax_op_from_cmp(cop, false, wide_s);
+                                        new_a = cl; new_b = cr;
+                                    }
+                                }
+                            }
+                        }
+                        // 3. Integer abs: if x < 0 { 0 - x } else { x }
+                        if new_op == 0 {
+                            let ax = int_abs_from_select(tape, cond, yes, no, wide_s);
+                            if ax != 0 {
+                                new_op = if wide_s { OP_I64_ABS } else { OP_I32_ABS };
+                                new_a = ax;
+                                new_b = 0;
+                            }
+                        }
+                    }
+                    if new_op != 0 {
+                        tape[phi] = new_op;
+                        tape[phi + 1] = new_a;
+                        tape[phi + 2] = new_b;
+                        tape[phi + 3] = 0;
+                        tape[phi + 4] = 0;
+                        tape[phi + 5] = 0;
+                        tape[row] = OP_TOMBSTONE;
+                        tape[row + 1] = 0;
+                        tape[row + 2] = 0;
+                        tape[row + 3] = 0;
+                        tape[row + 6] = 0;
+                        lifted = true;
+                    }
+                }
+            }
+        }
+        row = row + TAPE_STRIDE;
+    }
+    lifted
 }
 
 fn rv_var_rot_peel(tape: Words, node: U32, and_op: U32, width: U64) -> U32 {
@@ -3470,10 +4333,13 @@ fn native_forward_producer(tape: Words, row: U32, op: U32, module: Words) -> Boo
     if op == OP_CALL {
         return tape[row + 5] < U32_SIGN_BIT && native_non_foreign_call(tape, row, module);
     }
-    native_integer_binary(op) || op == OP_U8_SHR_IMM || op == OP_BYTES_ADDR || op == OP_U32_LOW || op == OP_U32_HIGH || op == OP_U32_PAIR ||
+    native_integer_binary(op) || scalar_bitmanip_or_ext_op(op) ||
+        op == OP_U8_SHR_IMM || op == OP_BYTES_ADDR || op == OP_U32_LOW || op == OP_U32_HIGH || op == OP_U32_PAIR ||
         op == OP_OBJECT_LOAD || op == OP_RUNTIME_CALL || op == OP_BYTES_LEN || op == OP_BYTES_LOAD8 || op == OP_BYTES_IS_NULL || op == OP_BLACK_BOX || op == OP_U32_FROM_U8 ||
         op == OP_I64_EXTEND_I32_S || op == OP_I64_EXTEND_I32_U ||
-        op == OP_F32_NEG || op == OP_F32_SQRT || op == OP_F64_NEG || op == OP_F64_SQRT || (op >= OP_I32_REINTERPRET_F32 && op <= OP_F64_REINTERPRET_I64) ||
+        op == OP_F32_ABS || op == OP_F32_NEG || op == OP_F32_SQRT ||
+        op == OP_F64_ABS || op == OP_F64_NEG || op == OP_F64_SQRT ||
+        (op >= OP_I32_REINTERPRET_F32 && op <= OP_F64_REINTERPRET_I64) ||
         float_arithmetic(op) || float_comparison(op) || op == OP_VEC_SUM || op == OP_VEC_MOVEMASK ||
         (op >= OP_I32_EQ && op <= OP_I32_GE_U) || (op >= OP_I64_EQ && op <= OP_I64_GE_U)
 }
@@ -5456,8 +6322,197 @@ fn encode_value(encoding: Words, tape: Words, input: U32) -> U32 {
     0
 }
 
-fn encode_primitive(encoding: Words, tape: Words, row: U32, op: U32) -> U32 {
+fn wasm_ext_locals(tape: Words, locals: Words, arity: U32) -> U32 {
+    var need32 = false;
+    var need64 = false;
+    var need_mul64 = false;
+    var row = TAPE_FIRST_ROW;
+    while row < tape.length {
+        let op = tape[row];
+        if scalar_ext_op(op) && tape[row + 3] != 0 {
+            if scalar_ext_wide_op(op) {
+                need64 = true;
+                if op == OP_U64_MUL_HI || op == OP_I64_MUL_HI_S { need_mul64 = true; }
+            } else {
+                need32 = true;
+            }
+        }
+        row = row + TAPE_STRIDE;
+    }
+    var lo = 0u32;
+    var hi = 0u32;
+    if need32 {
+        lo = arity + locals.length + 1;
+        locals.push(127);
+        locals.push(127);
+    }
+    if need64 {
+        hi = arity + locals.length + 1;
+        locals.push(126);
+        locals.push(126);
+        if need_mul64 {
+            locals.push(126);
+            locals.push(126);
+        }
+    }
+    lo | (hi << 16)
+}
+
+fn encode_scalar_ext_wasm(encoding: Words, tape: Words, row: U32, op: U32, ext_home: U32) -> U32 {
+    let left = tape[row + 1];
+    let right = tape[row + 2];
+    let s32 = (ext_home & 65535u32) - 1;
+    let s64 = (ext_home >> 16) - 1;
+    if op == OP_I32_BSWAP {
+        encode_value(encoding, tape, left);
+        wasm_byte(encoding, 65); wasm_byte(encoding, 16); wasm_byte(encoding, 119); // i32.rotl 16
+        wasm_local(encoding, 33, s32);
+        wasm_local(encoding, 32, s32);
+        wasm_byte(encoding, 65); write_sleb(encoding, 0x00FF_00FFu64, TY_U32); wasm_byte(encoding, 113);
+        wasm_byte(encoding, 65); wasm_byte(encoding, 8); wasm_byte(encoding, 116);
+        wasm_local(encoding, 32, s32);
+        wasm_byte(encoding, 65); wasm_byte(encoding, 8); wasm_byte(encoding, 118);
+        wasm_byte(encoding, 65); write_sleb(encoding, 0x00FF_00FFu64, TY_U32); wasm_byte(encoding, 113);
+        return wasm_byte(encoding, 114);
+    }
+    if op == OP_I64_BSWAP {
+        encode_value(encoding, tape, left);
+        wasm_byte(encoding, 66); wasm_byte(encoding, 32); wasm_byte(encoding, 137); // i64.rotl 32
+        wasm_local(encoding, 33, s64);
+        wasm_local(encoding, 32, s64);
+        wasm_byte(encoding, 66); write_sleb(encoding, 0x0000_FFFF_0000_FFFFu64, TY_U64); wasm_byte(encoding, 131);
+        wasm_byte(encoding, 66); wasm_byte(encoding, 16); wasm_byte(encoding, 134);
+        wasm_local(encoding, 32, s64);
+        wasm_byte(encoding, 66); wasm_byte(encoding, 16); wasm_byte(encoding, 136);
+        wasm_byte(encoding, 66); write_sleb(encoding, 0x0000_FFFF_0000_FFFFu64, TY_U64); wasm_byte(encoding, 131);
+        wasm_byte(encoding, 132);
+        wasm_local(encoding, 33, s64);
+        wasm_local(encoding, 32, s64);
+        wasm_byte(encoding, 66); write_sleb(encoding, 0x00FF_00FF_00FF_00FFu64, TY_U64); wasm_byte(encoding, 131);
+        wasm_byte(encoding, 66); wasm_byte(encoding, 8); wasm_byte(encoding, 134);
+        wasm_local(encoding, 32, s64);
+        wasm_byte(encoding, 66); wasm_byte(encoding, 8); wasm_byte(encoding, 136);
+        wasm_byte(encoding, 66); write_sleb(encoding, 0x00FF_00FF_00FF_00FFu64, TY_U64); wasm_byte(encoding, 131);
+        return wasm_byte(encoding, 132);
+    }
+    if op == OP_I32_ABS || op == OP_I64_ABS {
+        let wide = op == OP_I64_ABS;
+        let lx = if wide { s64 } else { s32 };
+        let lm = lx + 1;
+        encode_value(encoding, tape, left);
+        wasm_local(encoding, 34, lx); // tee x
+        wasm_local(encoding, 32, lx); // get x
+        wasm_byte(encoding, if wide { 66u32 } else { 65u32 });
+        write_sleb(encoding, if wide { 63u64 } else { 31u64 }, if wide { TY_U64 } else { TY_U32 });
+        wasm_byte(encoding, if wide { 135u32 } else { 117u32 }); // shr_s
+        wasm_local(encoding, 34, lm); // tee m
+        wasm_byte(encoding, if wide { 133u32 } else { 115u32 }); // xor
+        wasm_local(encoding, 32, lm); // get m
+        return wasm_byte(encoding, if wide { 125u32 } else { 107u32 }); // sub
+    }
+    if op >= OP_I32_MIN_S && op <= OP_I64_MAX_U {
+        let wide = op >= OP_I64_MIN_S;
+        let la = if wide { s64 } else { s32 };
+        let lb = la + 1;
+        encode_value(encoding, tape, left);
+        wasm_local(encoding, 34, la);
+        encode_value(encoding, tape, right);
+        wasm_local(encoding, 34, lb);
+        wasm_local(encoding, 32, la);
+        wasm_local(encoding, 32, lb);
+        let cmp_op = match op {
+            OP_I32_MIN_S => OP_I32_LT_S
+            OP_I32_MIN_U => OP_I32_LT_U
+            OP_I32_MAX_S => OP_I32_GT_S
+            OP_I32_MAX_U => OP_I32_GT_U
+            OP_I64_MIN_S => OP_I64_LT_S
+            OP_I64_MIN_U => OP_I64_LT_U
+            OP_I64_MAX_S => OP_I64_GT_S
+            _ => OP_I64_GT_U
+        };
+        wasm_byte(encoding, cmp_op);
+        return wasm_byte(encoding, 27); // select
+    }
+    if op == OP_U32_ADD_CARRY || op == OP_U64_ADD_CARRY {
+        let wide = op == OP_U64_ADD_CARRY;
+        let la = if wide { s64 } else { s32 };
+        encode_value(encoding, tape, left);
+        wasm_local(encoding, 34, la);
+        encode_value(encoding, tape, right);
+        wasm_byte(encoding, if wide { OP_I64_ADD } else { OP_I32_ADD });
+        wasm_local(encoding, 32, la);
+        wasm_byte(encoding, if wide { OP_I64_LT_U } else { OP_I32_LT_U });
+        if wide { return wasm_byte(encoding, OP_I64_EXTEND_I32_U); }
+        return 0;
+    }
+    // OP_U64_MUL_HI / OP_I64_MUL_HI_S
+    let la = s64;
+    let lb = s64 + 1;
+    let lp1 = s64 + 2;
+    let lp2 = s64 + 3;
+    encode_value(encoding, tape, left);
+    wasm_local(encoding, 33, la);
+    encode_value(encoding, tape, right);
+    wasm_local(encoding, 33, lb);
+    // p1 = (a & 0xFFFFFFFF) * (b >> 32)
+    wasm_local(encoding, 32, la);
+    wasm_byte(encoding, 66); write_sleb(encoding, U64_LOW32_MASK, TY_U64); wasm_byte(encoding, 131);
+    wasm_local(encoding, 32, lb);
+    wasm_byte(encoding, 66); wasm_byte(encoding, 32); wasm_byte(encoding, 136);
+    wasm_byte(encoding, 126);
+    wasm_local(encoding, 33, lp1);
+    // p2 = (a >> 32) * (b & 0xFFFFFFFF)
+    wasm_local(encoding, 32, la);
+    wasm_byte(encoding, 66); wasm_byte(encoding, 32); wasm_byte(encoding, 136);
+    wasm_local(encoding, 32, lb);
+    wasm_byte(encoding, 66); write_sleb(encoding, U64_LOW32_MASK, TY_U64); wasm_byte(encoding, 131);
+    wasm_byte(encoding, 126);
+    wasm_local(encoding, 33, lp2);
+    // p3 + (p1 >> 32) + (p2 >> 32)
+    wasm_local(encoding, 32, la);
+    wasm_byte(encoding, 66); wasm_byte(encoding, 32); wasm_byte(encoding, 136);
+    wasm_local(encoding, 32, lb);
+    wasm_byte(encoding, 66); wasm_byte(encoding, 32); wasm_byte(encoding, 136);
+    wasm_byte(encoding, 126);
+    wasm_local(encoding, 32, lp1);
+    wasm_byte(encoding, 66); wasm_byte(encoding, 32); wasm_byte(encoding, 136);
+    wasm_byte(encoding, 124);
+    wasm_local(encoding, 32, lp2);
+    wasm_byte(encoding, 66); wasm_byte(encoding, 32); wasm_byte(encoding, 136);
+    wasm_byte(encoding, 124);
+    // + ((((a & 0xFFFFFFFF)*(b & 0xFFFFFFFF) >> 32) + (p1 & 0xFFFFFFFF) + (p2 & 0xFFFFFFFF)) >> 32)
+    wasm_local(encoding, 32, la);
+    wasm_byte(encoding, 66); write_sleb(encoding, U64_LOW32_MASK, TY_U64); wasm_byte(encoding, 131);
+    wasm_local(encoding, 32, lb);
+    wasm_byte(encoding, 66); write_sleb(encoding, U64_LOW32_MASK, TY_U64); wasm_byte(encoding, 131);
+    wasm_byte(encoding, 126);
+    wasm_byte(encoding, 66); wasm_byte(encoding, 32); wasm_byte(encoding, 136);
+    wasm_local(encoding, 32, lp1);
+    wasm_byte(encoding, 66); write_sleb(encoding, U64_LOW32_MASK, TY_U64); wasm_byte(encoding, 131);
+    wasm_byte(encoding, 124);
+    wasm_local(encoding, 32, lp2);
+    wasm_byte(encoding, 66); write_sleb(encoding, U64_LOW32_MASK, TY_U64); wasm_byte(encoding, 131);
+    wasm_byte(encoding, 124);
+    wasm_byte(encoding, 66); wasm_byte(encoding, 32); wasm_byte(encoding, 136);
+    wasm_byte(encoding, 124);
+    if op == OP_I64_MUL_HI_S {
+        wasm_local(encoding, 32, la);
+        wasm_byte(encoding, 66); write_sleb(encoding, 63u64, TY_U64); wasm_byte(encoding, 135);
+        wasm_local(encoding, 32, lb);
+        wasm_byte(encoding, 131);
+        wasm_byte(encoding, 125);
+        wasm_local(encoding, 32, lb);
+        wasm_byte(encoding, 66); write_sleb(encoding, 63u64, TY_U64); wasm_byte(encoding, 135);
+        wasm_local(encoding, 32, la);
+        wasm_byte(encoding, 131);
+        wasm_byte(encoding, 125);
+    }
+    0
+}
+
+fn encode_primitive(encoding: Words, tape: Words, row: U32, op: U32, ext_home: U32) -> U32 {
     if op == OP_PARAM_U8 { return wasm_local(encoding, 32, tape[row + 1]); }
+    if scalar_ext_op(op) { return encode_scalar_ext_wasm(encoding, tape, row, op, ext_home); }
     let left = tape[row + 1];
     let right = tape[row + 2];
     if op == OP_I32_EQ || op == OP_I64_EQ {
@@ -5469,7 +6524,9 @@ fn encode_primitive(encoding: Words, tape: Words, row: U32, op: U32) -> U32 {
     }
     encode_value(encoding, tape, left);
     if op == OP_U32_FROM_U8 || op == OP_BLACK_BOX { return 0; } // U8->U32 identity or black_box optimization barrier
-    if float_unary(op) || int_unary_extend(op) || op == OP_I32_EQZ || op == OP_I64_EQZ { return wasm_byte(encoding, op); }
+    if float_unary(op) || int_unary_extend(op) || scalar_bitcount_op(op) || op == OP_I32_EQZ || op == OP_I64_EQZ {
+        return wasm_byte(encoding, op);
+    }
     if op == OP_U32_LOW { return wasm_byte(encoding, 167); } // i32.wrap_i64
     if op == OP_U32_HIGH {
         wasm_byte(encoding, 66); wasm_byte(encoding, 32); wasm_byte(encoding, 136);
@@ -5735,6 +6792,7 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, mo
         }
     }
     let half_home = wasm_half_local(tape, local_layout, arity);
+    let ext_home = wasm_ext_locals(tape, local_layout, arity);
     let reduction_home = if (tape[6] & 1024) != 0 { wasm_reduction_locals(tape, local_layout, arity) } else { 0u32 };
     let byte_mem_idx = if wasm_imports_rt_memory(module) { 2u32 } else { 1u32 };
     let vec_locs_buf: Array<U32> = [];
@@ -5874,7 +6932,7 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, mo
             else if byte_reduce_opcode(op) { encode_byte_reduction(encoding, tape, row, op, reduction_home | (byte_mem_idx << 24), imms); }
             else if op == OP_MATCH_TABLE { encode_dense_match(encoding, tape, row); }
             else if vector_opcode(op) { encode_vector(encoding, tape, row, op, half_home, imms); }
-            else { encode_primitive(encoding, tape, row, op); }
+            else { encode_primitive(encoding, tape, row, op, ext_home); }
             let out_ty = tape[row + 6];
             if used != 0 && narrow_int_type(out_ty) {
                 if out_ty == TY_U8 && op != OP_U8_SHR_IMM && op != OP_I32_AND && op != OP_I32_OR && op != OP_I32_XOR && op != OP_I32_SHR_U {
