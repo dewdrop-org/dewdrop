@@ -430,10 +430,81 @@ fn x86_emit_inline_recur_enter(code: Words, fixups: Words, flags: U64, guard_exi
     code_bytes(code, 0x08488Bu32, 3); // mov 0x8(%rax), %ecx
     code_bytes(code, 0xF981u32, 2); // cmp $max_depth, %ecx
     code_bytes(code, max_depth, 4);
-    guard_exits.push(native_jump(code, if max_depth == RECUR_MAX_DEPTH { X86_JCC_JE } else { X86_JCC_JAE }));
+    guard_exits.push(native_jump(code, X86_JCC_JAE));
     guard_exits.push(GUARD_REASON_RECUR_ENTER);
     code_bytes(code, 0x01C183u32, 3); // add $1, %ecx
     code_bytes(code, 0x084889u32, 3); // mov %ecx, 0x8(%rax)
+}
+
+fn x86_emit_inline_recur_enter_notls(code: Words, fixups: Words, flags: U64, guard_exits: Words, max_depth: U32) -> Unit {
+    // Private self-entry: normal entry already verified dd_checked_state.owner == %fs:0.
+    code_bytes(code, 0x058D48u32, 3); // lea dd_checked_state(%rip), %rax
+    code_fixup(fixups, FIXUP_KIND_SYMBOL_ADDR, code_bytes(code, 0, 4), runtime_index(flags, SVC_CHECKED_STATE));
+    code_bytes(code, 0x08488Bu32, 3); // mov 0x8(%rax), %ecx
+    code_bytes(code, 0xF981u32, 2);   // cmp $max_depth, %ecx
+    code_bytes(code, max_depth, 4);
+    guard_exits.push(native_jump(code, X86_JCC_JAE));
+    guard_exits.push(GUARD_REASON_RECUR_ENTER);
+    code_bytes(code, 0x01C183u32, 3); // add $1, %ecx
+    code_bytes(code, 0x084889u32, 3); // mov %ecx, 0x8(%rax)
+}
+
+fn x86_emit_inline_recur_leave_fast(code: Words, fixups: Words, flags: U64) -> Unit {
+    // Clobbers only %rcx (preserves %rax, %rdx, %xmm0, and all volatile GP regs).
+    code_bytes(code, 0x0D8D48u32, 3); // lea dd_checked_state(%rip), %rcx
+    code_fixup(fixups, FIXUP_KIND_SYMBOL_ADDR, code_bytes(code, 0, 4), runtime_index(flags, SVC_CHECKED_STATE));
+    code_bytes(code, 0x01086983u32, 4); // subl $1, 0x8(%rcx)
+}
+
+fn x86_emit_recur_shrink_wrap(code: Words, fixups: Words, flags: U64, sw_info: Words, max_depth: U32) -> Unit {
+    // Clobbers ONLY %r10, %r11, and flags before jumping to `.Lprologue`,
+    // preserving all 6 System V argument registers (%rdi..%r9), all callee-saved regs, and %rsp.
+    let cmp32 = sw_info[1];
+    let r_lhs = x86_argument(sw_info[2]);
+    let rhs_is_param = sw_info[3] != 0;
+    let rhs_val = sw_info[4];
+    let invert = sw_info[5] != 0;
+    let ret_kind = sw_info[6];
+    let ret_lo = sw_info[7];
+    let ret_hi = sw_info[8];
+    let cmp_wide = sw_info[9] != 0;
+    let ret_wide = sw_info[10] != 0;
+    if rhs_is_param {
+        let r_rhs = x86_argument(rhs_val);
+        let rex = (if cmp_wide { 72u32 } else { 64u32 }) | ((r_rhs >> 3) << 2) | (r_lhs >> 3);
+        let insn = 57u32 | ((192u32 | ((r_rhs & 7) << 3) | (r_lhs & 7)) << 8); // cmp r_rhs, r_lhs
+        if rex != 64 { code_bytes(code, rex | (insn << 8), 3); }
+        else { code_bytes(code, insn, 2); }
+    } else {
+        let imm64 = if cmp_wide && rhs_val >= U32_SIGN_BIT { u32_pair(rhs_val, U32_MAX) } else { u32_pair(rhs_val, 0) };
+        let _ = x86_cmp_reg_imm(code, r_lhs, imm64, cmp_wide);
+    }
+    // Branch to `.Lprologue` when NOT taking the early-return base case.
+    let short_taken = native_condition(cmp32) - 32u32;
+    let skip_jcc = if invert { short_taken } else { short_taken ^ 1u32 };
+    let j_cond = code_bytes(code, skip_jcc, 2) + 1;
+    // Read-only recursion cap + TLS ownership check (no writes to dd_checked_state.recur_depth!).
+    code_bytes(code, 0x158D4Cu32, 3); // lea dd_checked_state(%rip), %r10
+    code_fixup(fixups, FIXUP_KIND_SYMBOL_ADDR, code_bytes(code, 0, 4), runtime_index(flags, SVC_CHECKED_STATE));
+    code_bytes(code, 0x305A8B4Du32, 4); // mov 0x30(%r10), %r11
+    code_bytes(code, 0x1C3B4C64u32, 4); // cmp %fs:0x0, %r11
+    code_bytes(code, 0x25u32, 1);
+    code_bytes(code, 0u32, 4);
+    let j_tls = code_bytes(code, 0x75u32, 2) + 1; // jne .Lprologue
+    code_bytes(code, 0x087A8141u32, 4); // cmpl $max_depth, 0x8(%r10)
+    code_bytes(code, max_depth, 4);
+    let j_cap = code_bytes(code, 0x73u32, 2) + 1; // jae .Lprologue
+    // Base case confirmed and depth < max_depth: load return value into %rax and return immediately!
+    if ret_kind == 1 {
+        let _ = x86_immediate(code, 0, u32_pair(ret_lo, ret_hi), ret_wide);
+    } else {
+        let _ = x86_move(code, 0, x86_argument(ret_lo), ret_wide);
+    }
+    code_bytes(code, 0xC3u32, 1); // retq
+    let pro_pc = code[0];
+    let _ = x86_patch_rel8(code, j_cond, pro_pc);
+    let _ = x86_patch_rel8(code, j_tls, pro_pc);
+    let _ = x86_patch_rel8(code, j_cap, pro_pc);
 }
 
 fn x86_emit_inline_recur_leave(code: Words, fixups: Words, flags: U64, guard_exits: Words) -> Unit {
@@ -975,6 +1046,39 @@ fn x86_param_ordinal(tape: Words, param_row: U32) -> U32 {
         r = r + 7;
     }
     ord
+}
+
+fn x86_probe_len_needed(tape: Words, probes: Words, actions: Words, pi: U32) -> Bool {
+    let idx1 = (pi / PROBE_STRIDE) + 1;
+    var pj = 0u32;
+    while pj < probes.length {
+        let pf = probes[pj + 2];
+        if (pf & PROBE_MIN_LEN_BIT) != 0 {
+            if ((pf >> 8) & 63u32) == idx1 || ((pf >> 14) & 63u32) == idx1 ||
+                ((pf >> 20) & 63u32) == idx1 || ((pf >> 26) & 63u32) == idx1 {
+                return true;
+            }
+        }
+        pj = pj + PROBE_STRIDE;
+    }
+    var ai = 0u32;
+    while ai < actions.length {
+        if actions[ai + 1] == pi {
+            let arow = actions[ai];
+            let af = actions[ai + 2];
+            let kind = af & U32_LOW31_MASK;
+            if (af & U32_SIGN_BIT) == 0 && kind != ACTION_KIND_ELIDED { return true; }
+            if tape[arow] == OP_RUNTIME_CALL && tape[arow + 3] != 0 {
+                let svc = tape[arow + 1] & RUNTIME_SVC_MASK;
+                if svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 ||
+                    svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64 {
+                    return true;
+                }
+            }
+        }
+        ai = ai + 3;
+    }
+    false
 }
 
 fn x86_entry_probes_self_fast_ok(tape: Words, probes: Words, arity: U32, pmap: Words) -> Bool {
@@ -2788,7 +2892,7 @@ fn x86_loop_slot_safe_op(tape: Words, row_in: U32, module: Words) -> Bool {
     }
     if op == 28 {
         let svc = tape[row + 1] & 63;
-        return svc == 4 || svc == 5 || (svc >= 9 && svc <= 15) || svc == 17 ||
+        return svc == SVC_RECUR_ENTER || svc == SVC_RECUR_LEAVE || svc == 4 || svc == 5 || (svc >= 9 && svc <= 15) || svc == 17 ||
             (svc >= 19 && svc <= 30) || svc == 33 || svc == 40;
     }
     true
@@ -2807,7 +2911,7 @@ fn x86_loop_ro_op(tape: Words, row_in: U32, module: Words) -> Bool {
     }
     if op == 28 {
         let svc = tape[row + 1] & 63;
-        return svc == 5 || svc == 9 || svc == 10 || svc == 12 || svc == 13 || svc == 14 || svc == 17 ||
+        return svc == SVC_RECUR_ENTER || svc == SVC_RECUR_LEAVE || svc == 5 || svc == 9 || svc == 10 || svc == 12 || svc == 13 || svc == 14 || svc == 17 ||
             svc == 19 || svc == 20 || svc == 21 || svc == 22 || svc == 23 || svc == 24 ||
             (svc >= 27 && svc <= 30) || svc == 33;
     }
@@ -3938,6 +4042,14 @@ fn x86_plan_slot_hoists(hctx: NativeHoistCtx, skipped: Words, function_homes: U6
     x86_fuse_fp_reads(tape, probes, actions);
     x86_elide_proven_bounds(tape, module, probes, actions,
         u32_pair((if v3 || risc_deep { 1u32 } else { 0u32 }) | (if !is_rv && v3 { 2u32 } else { 0u32 }), u32_high(function_homes)), tidx);
+    var pi_sr = 0u32;
+    while pi_sr < probes.length {
+        if (probes[pi_sr + 2] & PROBE_RO_MASK) != 0 && probes[pi_sr + 4] == U32_MAX {
+            probes[pi_sr + 4] = next_home;
+            next_home = next_home + 1;
+        }
+        pi_sr = pi_sr + PROBE_STRIDE;
+    }
     next_home
 }
 
@@ -7303,7 +7415,7 @@ fn x86_build_shrink_ops(tape: Words, module: Words, out: Words) -> Unit {
             if !safe { out.push(scan); }
         } else if code == OP_RUNTIME_CALL {
             let svc = tape[scan + 1] & RUNTIME_SVC_MASK;
-            let allowed = svc == 5 || (svc >= 9 && svc <= 15) || svc == 17 || (svc >= 19 && svc <= 26);
+            let allowed = svc == SVC_RECUR_ENTER || svc == SVC_RECUR_LEAVE || svc == 5 || (svc >= 9 && svc <= 15) || svc == 17 || (svc >= 19 && svc <= 26);
             if !allowed { out.push(scan); }
         }
         scan = scan + 7;
@@ -7355,7 +7467,7 @@ fn x86_last_len_invalidation_for(tape: Words, module: Words, owner: U32, shrink_
             }
         } else if code == OP_RUNTIME_CALL {
             let service = tape[scan + 1] & RUNTIME_SVC_MASK;
-            let safe = service == 4 || service == 5 || (service >= 9 && service <= 15) ||
+            let safe = service == SVC_RECUR_ENTER || service == SVC_RECUR_LEAVE || service == 4 || service == 5 || (service >= 9 && service <= 15) ||
                 service == 17 || (service >= 19 && service <= 30) || service == 33;
             if !safe {
                 last = scan;
@@ -9172,6 +9284,132 @@ fn x86_widen_pure_row(tape: Words, scan: U32, pi_handle: U32) -> Bool {
     false
 }
 
+fn x86_self_rec_ro_candidates(tape: Words, module: Words, function: U32, probes: Words, actions: Words, cand_ro: Words) -> Bool {
+    if !recursive_function(module, function) || !native_non_shrinking_callee(module, function) ||
+        guard_entry_for_unchecked(module, function) == 0 || probes.length == 0 {
+        return false;
+    }
+    let entry = tape[5];
+    let end = tape.length;
+    var has_self_call = false;
+    var scan = entry;
+    while scan < end {
+        let op = tape[scan];
+        if op == OP_CALL {
+            if tape[scan + 5] >= U32_SIGN_BIT { return false; }
+            let callee = tape[scan + 1];
+            if callee == function {
+                has_self_call = true;
+            } else if !x86_loop_ro_op(tape, scan, module) {
+                return false;
+            }
+        } else if !x86_loop_ro_op(tape, scan, module) {
+            return false;
+        }
+        scan = scan + TAPE_STRIDE;
+    }
+    if !has_self_call { return false; }
+    let pcnt = probes.length / PROBE_STRIDE;
+    append_zero_words(cand_ro, pcnt);
+    var any = false;
+    let distinct_params = (tape[6] & TAPE_DISTINCT_REF_PARAMS_BIT) != 0;
+    var pk = 0u32;
+    while pk < pcnt {
+        let pi = pk * PROBE_STRIDE;
+        let pf = probes[pi + 2];
+        let handle = probes[pi + 1];
+        if probes[pi] == entry && (pf & (PROBE_RO_MASK | PROBE_SUB_BIT | PROBE_REF_BIT)) == 0 &&
+            tape[handle] == OP_PARAM && (pf & PROBE_VIEW_BIT) != 0 {
+            var has_sub_child = false;
+            var pj_sub = 0u32;
+            while pj_sub < probes.length {
+                let pjf = probes[pj_sub + 2];
+                if (pjf & PROBE_SUB_BIT) != 0 && (pjf >> PROBE_SUB_PARENT_SHIFT) == probes[pi + 3] {
+                    has_sub_child = true;
+                    break;
+                }
+                pj_sub = pj_sub + PROBE_STRIDE;
+            }
+            if has_sub_child { pk = pk + 1; continue; }
+            var want_ro = 0u32;
+            var ok_acts = true;
+            var has_write = false;
+            var ai = 0u32;
+            while ai < actions.length {
+                if actions[ai + 1] == pi {
+                    let ar = actions[ai];
+                    let af = actions[ai + 2] & U32_LOW31_MASK;
+                    if af == ACTION_KIND_ELIDED || tape[ar] != OP_RUNTIME_CALL {
+                        ok_acts = false;
+                        break;
+                    }
+                    let asvc = tape[ar + 1] & RUNTIME_SVC_MASK;
+                    let is_w = asvc == SVC_VIEW_SET32 || asvc == SVC_VIEW_SET64;
+                    let is_r = asvc == SVC_VIEW_GET32 || asvc == SVC_VIEW_GET64;
+                    if !is_w && !is_r { ok_acts = false; break; }
+                    if is_w { has_write = true; }
+                    let wbit = if asvc == SVC_VIEW_GET64 || asvc == SVC_VIEW_SET64 { PROBE_RO_U64 } else { PROBE_RO_U32 };
+                    if want_ro == 0 { want_ro = wbit; }
+                    else if want_ro != wbit { ok_acts = false; break; }
+                }
+                ai = ai + 3;
+            }
+            if ok_acts && want_ro != 0 && has_write {
+                // Verify every self-call passes `handle` at its own ordinal and no potentially-aliasing
+                // write outside `pi`'s actions can grow `handle`.
+                let h_ord = tape[handle + 1];
+                let h_ty = tape[handle + 6];
+                var ok_h = true;
+                scan = entry;
+                while scan < end && ok_h {
+                    let op = tape[scan];
+                    if op == OP_CALL && tape[scan + 1] == function {
+                        var al = tape[scan + 2];
+                        var idx = 0u32;
+                        while al != 0 && idx < h_ord { al = tape[al + 2]; idx = idx + 1; }
+                        if al == 0 || unalias(tape, tape[al + 1]) != handle { ok_h = false; }
+                    } else if op == OP_RUNTIME_CALL {
+                        let svc = tape[scan + 1] & RUNTIME_SVC_MASK;
+                        if svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+                            svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 {
+                            var ph = unalias(tape, tape[tape[scan + 2] + 1]);
+                            if tape[ph] == OP_RUNTIME_CALL && (tape[ph + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_BORROW {
+                                ph = unalias(tape, tape[tape[ph + 2] + 1]);
+                            }
+                            if ph == handle {
+                                // Must be covered by `pi`'s actions list so we verify its bounds proof.
+                                var covered = false;
+                                var aj = 0u32;
+                                while aj < actions.length {
+                                    if actions[aj] == scan && actions[aj + 1] == pi { covered = true; break; }
+                                    aj = aj + 3;
+                                }
+                                if !covered { ok_h = false; }
+                            } else {
+                                let p_svc = if tape[ph] == OP_RUNTIME_CALL { tape[ph + 1] & RUNTIME_SVC_MASK } else { 0u32 };
+                                let p_local = tape[ph] == OP_OBJECT_ALLOC ||
+                                    (tape[ph] == OP_RUNTIME_CALL && (p_svc == SVC_ARRAY_NEW || p_svc == SVC_ARRAY_NEW_U8));
+                                let p_ty = tape[ph + 6];
+                                let diff_elem = (owned_array(p_ty) || array_view(p_ty)) && (owned_array(h_ty) || array_view(h_ty)) &&
+                                    repr_type(module, array_element_in(module, p_ty)) != repr_type(module, array_element_in(module, h_ty));
+                                let disjoint = p_local || diff_elem || (distinct_params && tape[ph] == OP_PARAM);
+                                if !disjoint { ok_h = false; }
+                            }
+                        }
+                    }
+                    scan = scan + TAPE_STRIDE;
+                }
+                if ok_h {
+                    cand_ro[pk] = want_ro;
+                    any = true;
+                }
+            }
+        }
+        pk = pk + 1;
+    }
+    any
+}
+
 fn x86_elide_proven_bounds(tape: Words, module: Words, probes: Words, actions: Words, v3_fn: U64, tidx: Words) -> Unit {
     let v3_bits = u32_low(v3_fn);
     let v3 = (v3_bits & 1) != 0;
@@ -9428,6 +9666,9 @@ fn x86_elide_proven_bounds(tape: Words, module: Words, probes: Words, actions: W
     let ainfo_buf: Array<U32> = [];
     let a_info = &ainfo_buf; // stride 3 per action: [jidx, jbase, joff]
     append_zero_words(a_info, actions.length);
+    let cand_ro_buf: Array<U32> = [];
+    let cand_ro = &cand_ro_buf;
+    let has_cand_ro = v3 && x86_self_rec_ro_candidates(tape, module, function, probes, actions, cand_ro);
 
     var ai = 0u32;
     var aord = 0u32;
@@ -9483,7 +9724,7 @@ fn x86_elide_proven_bounds(tape: Words, module: Words, probes: Words, actions: W
                     p_cur = prev_p[aj / 3];
                 }
             }
-        } else if kind != 2 && (pflags & 6) != 0 {
+        } else if kind != 2 && ((pflags & PROBE_RO_MASK) != 0 || (has_cand_ro && cand_ro[pk_ep] != 0)) {
             let rop = tape[r];
             let is_mem = rop == 12 || rop == 13 || kind == 3;
             var proven = false;
@@ -10457,6 +10698,45 @@ fn x86_elide_proven_bounds(tape: Words, module: Words, probes: Words, actions: W
     while pi_clr < probes.length {
         probes[pi_clr + 2] = probes[pi_clr + 2] & (U32_MAX ^ (U32_SIGN_BIT | U32_BIT30));
         pi_clr = pi_clr + 6;
+    }
+    if has_cand_ro {
+        var pk_sr = 0u32;
+        while pk_sr < cand_ro.length {
+            let ro_bit_sr = cand_ro[pk_sr];
+            if ro_bit_sr != 0 {
+                let pi_sr = pk_sr * PROBE_STRIDE;
+                var all_w_proven = true;
+                var ai_sr = 0u32;
+                while ai_sr < actions.length {
+                    if actions[ai_sr + 1] == pi_sr {
+                        let ar_sr = actions[ai_sr];
+                        if tape[ar_sr] == OP_RUNTIME_CALL {
+                            let asvc_sr = tape[ar_sr + 1] & RUNTIME_SVC_MASK;
+                            if (asvc_sr == SVC_VIEW_SET32 || asvc_sr == SVC_VIEW_SET64 ||
+                                asvc_sr == SVC_ARRAY_SET32 || asvc_sr == SVC_ARRAY_SET64) &&
+                                (actions[ai_sr + 2] & U32_SIGN_BIT) == 0 {
+                                all_w_proven = false;
+                                break;
+                            }
+                        }
+                    }
+                    ai_sr = ai_sr + 3;
+                }
+                if all_w_proven {
+                    probes[pi_sr + 2] = probes[pi_sr + 2] | ro_bit_sr;
+                    probes[pi_sr + 4] = U32_MAX;
+                } else {
+                    ai_sr = 0;
+                    while ai_sr < actions.length {
+                        if actions[ai_sr + 1] == pi_sr {
+                            actions[ai_sr + 2] = actions[ai_sr + 2] & U32_LOW31_MASK;
+                        }
+                        ai_sr = ai_sr + 3;
+                    }
+                }
+            }
+            pk_sr = pk_sr + 1;
+        }
     }
     // Post-bounds-check redundant &(2^k - 1) mask elision on bounds-elided packed_mem_op indices.
     if can_widen {
