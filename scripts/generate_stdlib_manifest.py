@@ -52,9 +52,13 @@ INTERNAL_EXTERN_EXPORTS = frozenset({
 })
 
 _TOKEN_RE = re.compile(r"[0-9][0-9A-Za-z_]*(?:\.[0-9][0-9A-Za-z_]*)?|[A-Za-z_][A-Za-z0-9_]*|::|->|\S")
-_DECL_MODIFIERS = frozenset({"pub", "opaque", "recursive", "unsafe", "extern"})
+_DECL_MODIFIERS = frozenset({"pub", "local", "opaque", "recursive", "unsafe", "extern"})
 _DECL_KINDS = frozenset({"fn", "struct", "enum", "type", "const", "static"})
 _BINDING_PREV = frozenset({"let", "var", "fn", "struct", "enum", "type", "const", "static"})
+
+
+def _is_internal_extern(name: str) -> bool:
+    return name.startswith("rt_") or "_rt_" in name or name in INTERNAL_EXTERN_EXPORTS
 
 
 def strip_comments_and_literals(text: str) -> str:
@@ -105,8 +109,8 @@ def strip_comments_and_literals(text: str) -> str:
     return "".join(out)
 
 
-def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], set[str]]:
-    """Return (exports, all_decls, all_idents) for a stdlib .dew file."""
+def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], list[str], set[str]]:
+    """Return (exports, all_decls, local_decls, all_idents) for a stdlib .dew file."""
     clean = strip_comments_and_literals(path.read_text(encoding="utf-8"))
     tokens = _TOKEN_RE.findall(clean)
     depth = 0
@@ -114,6 +118,7 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], set[str]]:
     extern_depth = -1
     exports: set[str] = set()
     decls: set[str] = set()
+    local_decls: set[str] = set()
     i = 0
     n = len(tokens)
     while i < n:
@@ -148,16 +153,19 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], set[str]]:
                         name = tokens[k + 1]
                         step = 2
                     decls.add(name)
-                    if not name.startswith("rt_") and not name.startswith("binbuf_rt_") and name not in INTERNAL_EXTERN_EXPORTS:
+                    if not _is_internal_extern(name):
                         exports.add(name)
                     i = k + step
                     continue
             if tok in _DECL_MODIFIERS:
                 is_pub = tok == "pub"
+                is_local = tok == "local"
                 j = i + 1
                 while j < n and tokens[j] in _DECL_MODIFIERS:
                     if tokens[j] == "pub":
                         is_pub = True
+                    elif tokens[j] == "local":
+                        is_local = True
                     j += 1
                 if j < n and tokens[j] in _DECL_KINDS and j + 1 < n:
                     kind = tokens[j]
@@ -167,9 +175,12 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], set[str]]:
                     else:
                         name = tokens[j + 1]
                         step = 2
-                    decls.add(name)
-                    if is_pub or kind in ("type", "struct", "enum"):
-                        exports.add(name)
+                    if is_local:
+                        local_decls.add(name)
+                    else:
+                        decls.add(name)
+                        if is_pub or kind in ("type", "struct", "enum"):
+                            exports.add(name)
                     i = j + step
                     continue
             elif tok in _DECL_KINDS and i + 1 < n:
@@ -181,7 +192,7 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], set[str]]:
                     step = 2
                 decls.add(name)
                 if in_extern:
-                    if not name.startswith("rt_") and not name.startswith("binbuf_rt_") and name not in INTERNAL_EXTERN_EXPORTS:
+                    if not _is_internal_extern(name):
                         exports.add(name)
                 elif tok in ("type", "struct", "enum"):
                     exports.add(name)
@@ -213,17 +224,17 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], set[str]]:
                 if nxt == "::" and idx + 2 < n and tokens[idx + 2] and (tokens[idx + 2][0].isalpha() or tokens[idx + 2][0] == "_"):
                     idents.add(f"{tok}::{tokens[idx + 2]}")
         idx += 1
-    return sorted(exports), sorted(decls), idents
+    return sorted(exports), sorted(decls), sorted(local_decls), idents
 
 
 def build_manifest(stdlib_dir: Path = STDLIB_DIR) -> dict:
     files = sorted(stdlib_dir.glob("*.dew"))
-    parsed: dict[str, tuple[list[str], list[str], set[str]]] = {}
+    parsed: dict[str, tuple[list[str], list[str], list[str], set[str]]] = {}
     for path in files:
         parsed[path.stem] = parse_stdlib_module(path)
 
     sym_owner: dict[str, str] = {}
-    for stem, (_, decls, _) in sorted(parsed.items()):
+    for stem, (_, decls, _, _) in sorted(parsed.items()):
         if stem in CONFLICTING_ABI_MODULES:
             continue
         for decl in decls:
@@ -234,8 +245,8 @@ def build_manifest(stdlib_dir: Path = STDLIB_DIR) -> dict:
             sym_owner[decl] = stem
 
     direct_deps: dict[str, list[str]] = {}
-    for stem, (_, decls, idents) in sorted(parsed.items()):
-        own = set(decls)
+    for stem, (_, decls, local_decls, idents) in sorted(parsed.items()):
+        own = set(decls) | set(local_decls)
         deps: set[str] = set()
         for ident in idents:
             if ident in own:
@@ -268,7 +279,7 @@ def build_manifest(stdlib_dir: Path = STDLIB_DIR) -> dict:
 
     modules: dict[str, dict] = {}
     for stem in sorted(parsed):
-        exports, decls, _ = parsed[stem]
+        exports, decls, _, _ = parsed[stem]
         auto = stem not in NON_AUTO_MODULES
         exported = exports if auto else []
         exported_set = set(exported)

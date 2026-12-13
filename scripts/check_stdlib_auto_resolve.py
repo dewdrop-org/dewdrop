@@ -611,7 +611,7 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
                     "}\n"
                 ),
             },
-            ["arrays", "bytes", "math", "compress", "numbers", "types"],
+            ["arrays", "bytes", "math", "numbers", "types"],
             {},
         ),
         (
@@ -628,7 +628,7 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
                     "}\n"
                 ),
             },
-            ["bytes", "math", "compress", "numbers"],
+            ["bytes", "math", "numbers"],
             {},
         ),
         (
@@ -704,7 +704,7 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
                     "}\n"
                 ),
             },
-            ["math", "compress", "numbers"],
+            ["math", "numbers"],
             {},
         ),
         (
