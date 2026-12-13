@@ -1,0 +1,665 @@
+// Target-neutral SSA recursion optimizations:
+//   1. Self-recursive tail-call optimization (TCO) lowering tail-position
+//      self-calls into a structured SSA loop with exact `max_recursion_depth`
+//      accounting across x86-64, AArch64, RV64, and Wasm32.
+
+fn tco_emit_row(out: Words, is_orig: Words, op: U32, a: U32, b: U32, ty: U32) -> U32 {
+    let nr = out.length;
+    out.push(op);
+    out.push(a);
+    out.push(b);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    out.push(ty);
+    is_orig.push(0);
+    nr
+}
+
+fn tco_emit_const_u32(out: Words, is_orig: Words, val: U32) -> U32 {
+    tco_emit_row(out, is_orig, OP_CONST, val, 0, TY_U32)
+}
+
+fn tco_is_fma_op(op: U32) -> Bool {
+    (op >= OP_F32_FMADD && op <= OP_F32_FMSUB) ||
+        (op >= OP_F64_FMADD && op <= OP_F64_FMSUB) ||
+        (op >= OP_VEC_FMADD && op <= OP_VEC_FMSUB)
+}
+
+fn tco_type_supported(module: Words, ty: U32) -> Bool {
+    if ty == TY_VOID || vector_type(ty) || owned_array(ty) || is_aggregate_repr(module, ty) {
+        return false;
+    }
+    true
+}
+
+fn tco_next_real(tape: Words, start: U32, end: U32) -> U32 {
+    var s = start;
+    while s < end {
+        let op = tape[s];
+        if op != OP_TOMBSTONE && op != OP_DEBUG && op != OP_ALIAS &&
+            op != OP_RANGE_FACT && op != OP_RANGE_SCOPE && op != OP_PLANNER_BARRIER {
+            return s;
+        }
+        s = s + TAPE_STRIDE;
+    }
+    end
+}
+
+fn tco_mark_arg_links(tape: Words, arg_head: U32, skip_arg: Words) -> Bool {
+    var al = arg_head;
+    var count = 0u32;
+    while al != 0 {
+        if al < TAPE_FIRST_ROW || al >= tape.length || tape[al] != OP_ARG_LINK { return false; }
+        let idx = row_index(al);
+        if skip_arg[idx] != 0 { return false; }
+        skip_arg[idx] = 1;
+        count = count + 1;
+        if count > 16 { return false; }
+        al = tape[al + 2];
+    }
+    true
+}
+
+fn tco_rewrite_self_tail_calls(tape: Words, result_in: U32, module: Words, fn_row: U32, dbg: Words) -> U32 {
+    if debug_tape_preserved(tape) || freestanding_module(module) || !recursive_function(module, fn_row) {
+        return result_in;
+    }
+    if (tape[6] & (TAPE_FLAG_EXPLICIT_RECUR_ENTER | TAPE_FLAG_HAS_ALLOCA | TAPE_FLAG_TASK | TAPE_FLAG_VECTOR)) != 0 {
+        return result_in;
+    }
+    if omitted_parameters(module, fn_row) != 0 { return result_in; }
+    if module[fn_row + MOD_FN_KIND] >= MOD_KIND_EXTERN { return result_in; }
+    let arity = module[fn_row + MOD_FN_ARITY];
+    if arity > 16 { return result_in; }
+    let ret_ty = repr_type(module, module[fn_row + MOD_FN_RETURN_TYPE]);
+    if !tco_type_supported(module, ret_ty) { return result_in; }
+    if (module[fn_row + MOD_FN_EFFECTS] & 256u32) != 0 { return result_in; }
+
+    let end = tape.length;
+    let body_start = tape[5];
+    if body_start < TAPE_FIRST_ROW || body_start >= end { return result_in; }
+    let n_rows = row_index(end);
+    if n_rows < 3 || n_rows > 16384 { return result_in; }
+    let result = if result_in != 0 { unalias(tape, result_in) } else { 0u32 };
+
+    // Collect parameters defined before `body_start`.
+    let param_rows_buf: Array<U32> = [];
+    let param_rows = &param_rows_buf;
+    append_zero_words(param_rows, arity);
+    var pcount = 0u32;
+    var r = TAPE_FIRST_ROW;
+    while r < body_start {
+        let op = tape[r];
+        if op == OP_PARAM || op == OP_PARAM_U8 {
+            let ord = tape[r + 1];
+            if ord >= arity || param_rows[ord] != 0 { return result_in; }
+            if !tco_type_supported(module, tape[r + 6]) { return result_in; }
+            param_rows[ord] = r;
+            pcount = pcount + 1;
+        } else if op != OP_CONST && op != OP_TOMBSTONE && op != OP_DEBUG && op != OP_ALIAS {
+            return result_in;
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if pcount != arity { return result_in; }
+
+    // Pass 1: quick scan for self-calls, forbidden ops, non-edge predecessors of blocks,
+    // and use counts of rows referenced by operands.
+    let blk_non_edge_pred_buf: Array<U32> = [];
+    let blk_non_edge_pred = &blk_non_edge_pred_buf;
+    append_zero_words(blk_non_edge_pred, n_rows);
+    let blk_phi_buf: Array<U32> = [];
+    let blk_phi = &blk_phi_buf;
+    append_zero_words(blk_phi, n_rows);
+    let blk_end_buf: Array<U32> = [];
+    let blk_end = &blk_end_buf;
+    append_zero_words(blk_end, n_rows);
+    let use_cnt_buf: Array<U32> = [];
+    let use_cnt = &use_cnt_buf;
+    append_zero_words(use_cnt, n_rows);
+
+    var has_self_call = false;
+    var cur_blk = 0u32;
+    var prev_ended = true;
+    r = body_start;
+    while r < end {
+        let op = tape[r];
+        if op == OP_BLOCK {
+            if !prev_ended { blk_non_edge_pred[row_index(r)] = 1; }
+            if cur_blk != 0 { blk_end[row_index(cur_blk)] = r; }
+            cur_blk = r;
+            prev_ended = false;
+            r = r + TAPE_STRIDE;
+            continue;
+        }
+        if op == OP_OBJECT_ALLOC || op == OP_OBJECT_COPY || op == OP_OBJECT_REPLACE ||
+            op == OP_OBJECT_REGION || op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE ||
+            op == OP_MATCH_TABLE || op == OP_MATCH_ENTRY || op == OP_CALL_INDIRECT ||
+            native_effect_op(op) || tco_is_fma_op(op) {
+            return result_in;
+        }
+        if op == OP_RUNTIME_CALL {
+            let svc = tape[r + 1] & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8 ||
+                svc == SVC_RECUR_ENTER || svc == SVC_RECUR_LEAVE ||
+                svc == SVC_MARK || svc == SVC_RESTORE ||
+                svc == SVC_ENTER || svc == SVC_LEAVE ||
+                svc == task_spawn_service() {
+                return result_in;
+            }
+        }
+        if op == OP_CALL {
+            if tape[r + 5] >= U32_SIGN_BIT { return result_in; }
+            let callee = tape[r + 1];
+            if callee == fn_row {
+                has_self_call = true;
+            } else if !total_leaf(module, callee) {
+                return result_in;
+            }
+        }
+        if op == OP_PHI {
+            if cur_blk == 0 || blk_phi[row_index(cur_blk)] != 0 {
+                if cur_blk != 0 { blk_phi[row_index(cur_blk)] = U32_MAX; }
+            } else {
+                blk_phi[row_index(cur_blk)] = r;
+            }
+        } else if op == OP_MUTABLE_PHI {
+            if cur_blk != 0 { blk_phi[row_index(cur_blk)] = U32_MAX; }
+        }
+        if op == OP_BRANCH {
+            let y = tape[r + 2];
+            let n = tape[r + 6];
+            if y >= TAPE_FIRST_ROW && y < end { blk_non_edge_pred[row_index(y)] = 1; }
+            if n >= TAPE_FIRST_ROW && n < end { blk_non_edge_pred[row_index(n)] = 1; }
+            prev_ended = true;
+        } else if op == OP_EDGE {
+            let tgt = tape[r + 2];
+            if tape[r + 3] != 0 && tgt >= TAPE_FIRST_ROW && tgt < end {
+                blk_non_edge_pred[row_index(tgt)] = 1;
+            }
+            prev_ended = true;
+        } else if op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE {
+            prev_ended = true;
+        } else if op != OP_TOMBSTONE && op != OP_DEBUG && op != OP_ARG_LINK && op != OP_EDGE_MOVE &&
+            op != OP_RANGE_FACT && op != OP_RANGE_SCOPE && op != OP_PLANNER_BARRIER {
+            prev_ended = false;
+        }
+        // Count operand uses for non-call / return-phi safety checks.
+        if op != OP_CONST && op != OP_PARAM && op != OP_PARAM_U8 && op != OP_TOMBSTONE &&
+            op != OP_DEBUG && op != OP_ALIAS && op != OP_BLOCK {
+            var lmask = native_licm_reloc_mask(tape, r);
+            if op == OP_EDGE { lmask = lmask & (U32_MAX ^ 64u32); }
+            var lf = 1u32;
+            while (lmask >> lf) != 0 {
+                if (lmask & (1u32 << lf)) != 0 {
+                    let a = tape[r + lf];
+                    if a >= TAPE_FIRST_ROW && a < end {
+                        let ua = unalias(tape, a);
+                        if ua >= TAPE_FIRST_ROW && ua < end {
+                            let uai = row_index(ua);
+                            if use_cnt[uai] < U32_MAX { use_cnt[uai] = use_cnt[uai] + 1; }
+                        }
+                    }
+                }
+                lf = lf + 1;
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if !has_self_call { return result_in; }
+    if cur_blk != 0 { blk_end[row_index(cur_blk)] = end; }
+    if result >= TAPE_FIRST_ROW && result < end {
+        let ri_res = row_index(result);
+        if use_cnt[ri_res] < U32_MAX { use_cnt[ri_res] = use_cnt[ri_res] + 1; }
+    }
+
+    // Pass 2: identify pure return-through-phi join blocks (`ret_phi_blk`).
+    // A block B qualifies iff:
+    //   - every predecessor is an OP_EDGE with no OP_EDGE_MOVE (blk_non_edge_pred == 0),
+    //   - B contains a single OP_PHI p whose only use is B's terminator,
+    //   - B contains no other live instructions,
+    //   - B terminates in OP_RETURN(p), fallthrough result == p, or OP_EDGE(p, B2, p2)
+    //     where B2 is also a `ret_phi_blk`.
+    let ret_phi_blk_buf: Array<U32> = [];
+    let ret_phi_blk = &ret_phi_blk_buf;
+    append_zero_words(ret_phi_blk, n_rows);
+    var changed = true;
+    var rounds = 0u32;
+    while changed && rounds < 8 {
+        changed = false;
+        rounds = rounds + 1;
+        r = end;
+        while r > body_start {
+            r = r - TAPE_STRIDE;
+            if tape[r] != OP_BLOCK { continue; }
+            let bi = row_index(r);
+            if ret_phi_blk[bi] != 0 || blk_non_edge_pred[bi] != 0 { continue; }
+            let phi = blk_phi[bi];
+            if phi == 0 || phi == U32_MAX { continue; }
+            let bend = blk_end[bi];
+            if bend <= r { continue; }
+            // Verify all edges targeting B target this phi cleanly.
+            let first = tco_next_real(tape, r + TAPE_STRIDE, bend);
+            if first != phi { continue; }
+            let second = tco_next_real(tape, phi + TAPE_STRIDE, bend);
+            var ok_ret = false;
+            if second == bend {
+                if bend == end && result == phi && use_cnt[row_index(phi)] == 1 {
+                    ok_ret = true;
+                }
+            } else if tape[second] == OP_RETURN {
+                let rv = unalias(tape, tape[second + 1]);
+                if rv == phi && use_cnt[row_index(phi)] == 1 {
+                    ok_ret = true;
+                }
+            } else if tape[second] == OP_EDGE && tape[second + 3] == 0 {
+                let ev = unalias(tape, tape[second + 1]);
+                let etgt = tape[second + 2];
+                if ev == phi && etgt > r && etgt < end &&
+                    ret_phi_blk[row_index(etgt)] != 0 && use_cnt[row_index(phi)] == 1 {
+                    ok_ret = true;
+                }
+            }
+            if ok_ret {
+                ret_phi_blk[bi] = 1;
+                changed = true;
+            }
+        }
+    }
+
+    // Verify every OP_EDGE targeting a ret_phi_blk actually targets its phi (no extra edges).
+    r = body_start;
+    while r < end {
+        if tape[r] == OP_EDGE {
+            let tgt = tape[r + 2];
+            if tgt >= TAPE_FIRST_ROW && tgt < end && ret_phi_blk[row_index(tgt)] != 0 {
+                if tape[r + 3] != 0 || tape[r + 6] != blk_phi[row_index(tgt)] {
+                    ret_phi_blk[row_index(tgt)] = 0;
+                }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    // Pass 3: verify EVERY self-call is a valid tail call and record its consumer & arg links.
+    // Any non-tail self-call aborts TCO for this function so recur_depth remains 100% exact.
+    let is_tail_call_buf: Array<U32> = [];
+    let is_tail_call = &is_tail_call_buf;
+    append_zero_words(is_tail_call, n_rows);
+    let skip_row_buf: Array<U32> = [];
+    let skip_row = &skip_row_buf;
+    append_zero_words(skip_row, n_rows);
+    let ret_phi_used_buf: Array<U32> = [];
+    let ret_phi_used = &ret_phi_used_buf;
+    append_zero_words(ret_phi_used, n_rows);
+    let param_var_buf: Array<U32> = [];
+    let param_var = &param_var_buf;
+    append_zero_words(param_var, arity);
+
+    var tail_count = 0u32;
+    r = body_start;
+    while r < end {
+        if tape[r] == OP_CALL && tape[r + 1] == fn_row {
+            let ci = row_index(r);
+            let nxt = tco_next_real(tape, r + TAPE_STRIDE, end);
+            var ok_tail = false;
+            if nxt == end {
+                if result == r && use_cnt[ci] == 1 {
+                    ok_tail = true;
+                } else if ret_ty == TY_UNIT && use_cnt[ci] == 0 && (result == 0 || tape[result] == OP_CONST) {
+                    ok_tail = true;
+                }
+            } else if tape[nxt] == OP_RETURN {
+                let rv = unalias(tape, tape[nxt + 1]);
+                if rv == r && use_cnt[ci] == 1 {
+                    ok_tail = true;
+                    skip_row[row_index(nxt)] = 1;
+                } else if ret_ty == TY_UNIT && use_cnt[ci] == 0 && tape[rv] == OP_CONST {
+                    ok_tail = true;
+                    skip_row[row_index(nxt)] = 1;
+                }
+            } else if tape[nxt] == OP_EDGE && tape[nxt + 3] == 0 {
+                let tgt = tape[nxt + 2];
+                if tgt >= TAPE_FIRST_ROW && tgt < end && ret_phi_blk[row_index(tgt)] != 0 {
+                    let ev = unalias(tape, tape[nxt + 1]);
+                    if ev == r && use_cnt[ci] == 1 {
+                        ok_tail = true;
+                        skip_row[row_index(nxt)] = 1;
+                        ret_phi_used[row_index(tgt)] = 1;
+                    } else if ret_ty == TY_UNIT && use_cnt[ci] == 0 && tape[ev] == OP_CONST {
+                        ok_tail = true;
+                        skip_row[row_index(nxt)] = 1;
+                        ret_phi_used[row_index(tgt)] = 1;
+                    }
+                }
+            }
+            if !ok_tail { return result_in; }
+            // Check exact argument count and track which parameters vary across tail calls.
+            var al = tape[r + 2];
+            var ac = 0u32;
+            while al != 0 {
+                if ac >= arity || al < TAPE_FIRST_ROW || al >= end || tape[al] != OP_ARG_LINK {
+                    return result_in;
+                }
+                let av = unalias(tape, tape[al + 1]);
+                if av < TAPE_FIRST_ROW || av >= r { return result_in; }
+                if av != param_rows[ac] { param_var[ac] = 1; }
+                ac = ac + 1;
+                al = tape[al + 2];
+            }
+            if ac != arity { return result_in; }
+            if !tco_mark_arg_links(tape, tape[r + 2], skip_row) { return result_in; }
+            is_tail_call[ci] = 1;
+            tail_count = tail_count + 1;
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if tail_count == 0 { return result_in; }
+
+    // Propagate `ret_phi_used` forward across chained `ret_phi_blk`s so every block
+    // whose predecessor edge was rewritten is also marked for deletion.
+    var pchanged = true;
+    while pchanged {
+        pchanged = false;
+        r = body_start;
+        while r < end {
+            if tape[r] == OP_BLOCK {
+                let bi = row_index(r);
+                if ret_phi_used[bi] != 0 {
+                    let bend = blk_end[bi];
+                    let phi = blk_phi[bi];
+                    let second = tco_next_real(tape, phi + TAPE_STRIDE, bend);
+                    if second < bend && tape[second] == OP_EDGE {
+                        let tgt = tape[second + 2];
+                        if tgt >= TAPE_FIRST_ROW && tgt < end && ret_phi_blk[row_index(tgt)] != 0 &&
+                            ret_phi_used[row_index(tgt)] == 0 {
+                            ret_phi_used[row_index(tgt)] = 1;
+                            pchanged = true;
+                        }
+                    }
+                }
+            }
+            r = r + TAPE_STRIDE;
+        }
+    }
+
+    // Mark all rows inside used `ret_phi_blk`s as skipped; mark non-tail OP_EDGEs
+    // targeting a used `ret_phi_blk` to be lowered directly to OP_RETURN.
+    let edge_to_ret_buf: Array<U32> = [];
+    let edge_to_ret = &edge_to_ret_buf;
+    append_zero_words(edge_to_ret, n_rows);
+    r = body_start;
+    while r < end {
+        if tape[r] == OP_BLOCK && ret_phi_used[row_index(r)] != 0 {
+            let bend = blk_end[row_index(r)];
+            var s = r;
+            while s < bend {
+                skip_row[row_index(s)] = 1;
+                s = s + TAPE_STRIDE;
+            }
+            r = bend;
+            continue;
+        }
+        if tape[r] == OP_EDGE && skip_row[row_index(r)] == 0 {
+            let tgt = tape[r + 2];
+            if tgt >= TAPE_FIRST_ROW && tgt < end && ret_phi_used[row_index(tgt)] != 0 {
+                edge_to_ret[row_index(r)] = 1;
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    // Pass 4: build rewritten SSA tape in `out`.
+    let out_buf: Array<U32> = [];
+    let out = &out_buf;
+    let is_orig_buf: Array<U32> = [];
+    let is_orig = &is_orig_buf;
+    var h = 0u32;
+    while h < TAPE_STRIDE { out.push(tape[h]); h = h + 1; }
+    is_orig.push(0);
+
+    let remap_buf: Array<U32> = [];
+    let remap = &remap_buf;
+    append_zero_words(remap, n_rows + 1);
+    let track_dbg = dbg.length >= DBG_HDR_WORDS;
+    let anchor_remap_buf: Array<U32> = [];
+    let anchor_remap = &anchor_remap_buf;
+    let dbg_remap_buf: Array<U32> = [];
+    let dbg_remap = &dbg_remap_buf;
+    if track_dbg {
+        append_zero_words(anchor_remap, n_rows + 1);
+        append_zero_words(dbg_remap, n_rows + 1);
+    }
+
+    // Copy pre-body constants & parameters (`7 .. body_start`).
+    let new_param_rows_buf: Array<U32> = [];
+    let new_param_rows = &new_param_rows_buf;
+    append_zero_words(new_param_rows, arity);
+    r = TAPE_FIRST_ROW;
+    while r < body_start {
+        let ri = row_index(r);
+        if track_dbg { anchor_remap[ri] = out.length; }
+        let nr = out.length;
+        remap[ri] = nr;
+        if track_dbg { dbg_remap[ri] = nr; }
+        var k = 0u32;
+        while k < TAPE_STRIDE { out.push(tape[r + k]); k = k + 1; }
+        is_orig.push(1);
+        if tape[r] == OP_PARAM || tape[r] == OP_PARAM_U8 {
+            new_param_rows[tape[r + 1]] = nr;
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    // Emit pre-body constants for recursion depth tracking (respecting profile/CLI cap!).
+    let max_depth = module_max_recursion_depth(module);
+    let max_depth_const = tco_emit_const_u32(out, is_orig, max_depth);
+    let one_const = tco_emit_const_u32(out, is_orig, 1u32);
+
+    // Emit explicit entry `dd_recur_enter()` right at `new_body_start`.
+    let new_body_start = out.length;
+    let d0_row = tco_emit_row(out, is_orig, OP_RUNTIME_CALL, SVC_RECUR_ENTER, 0, TY_U32);
+    let entry_edge = tco_emit_row(out, is_orig, OP_EDGE, 0, 0, 0);
+    let tco_hdr = tco_emit_row(out, is_orig, OP_BLOCK, 0, 0, 0);
+    out[entry_edge + 2] = tco_hdr;
+
+    // Create loop-header OP_MUTABLE_PHIs for variant parameters + `cur_depth`.
+    let param_phis_buf: Array<U32> = [];
+    let param_phis = &param_phis_buf;
+    append_zero_words(param_phis, arity);
+    var pi = 0u32;
+    while pi < arity {
+        if param_var[pi] != 0 {
+            let pty = tape[param_rows[pi] + 6];
+            let pphi = tco_emit_row(out, is_orig, OP_MUTABLE_PHI, 0, tco_hdr, pty);
+            param_phis[pi] = pphi;
+        }
+        pi = pi + 1;
+    }
+    let cur_depth_phi = tco_emit_row(out, is_orig, OP_MUTABLE_PHI, 0, tco_hdr, TY_U32);
+
+    // Wire entry edge moves right after loop header phis (matching `loops.dew` layout).
+    pi = 0;
+    while pi < arity {
+        if param_var[pi] != 0 {
+            let _ = edge_move(out, entry_edge, param_phis[pi], new_param_rows[pi]);
+            is_orig.push(0);
+            remap[row_index(param_rows[pi])] = param_phis[pi];
+        }
+        pi = pi + 1;
+    }
+    let _ = edge_move(out, entry_edge, cur_depth_phi, d0_row);
+    is_orig.push(0);
+
+    // Emit remapped body rows, rewriting tail calls into checked backedges to `tco_hdr`.
+    let trap_brs_buf: Array<U32> = [];
+    let trap_brs = &trap_brs_buf;
+    let back_moves_buf: Array<U32> = [];
+    let back_moves = &back_moves_buf; // pairs: [move_row, orig_arg_row]
+    var last_body_op = 0u32;
+    r = body_start;
+    while r < end {
+        let ri = row_index(r);
+        if track_dbg { anchor_remap[ri] = out.length; }
+        if skip_row[ri] != 0 {
+            let nr = tco_emit_row(out, is_orig, OP_TOMBSTONE, 0, 0, 0);
+            remap[ri] = nr;
+            if track_dbg { dbg_remap[ri] = 0; }
+            r = r + TAPE_STRIDE;
+            continue;
+        }
+        if is_tail_call[ri] != 0 {
+            let ovf = tco_emit_row(out, is_orig, OP_I32_GE_U, cur_depth_phi, max_depth_const, TY_BOOL);
+            let br = tco_emit_row(out, is_orig, OP_BRANCH, ovf, 0, 0);
+            trap_brs.push(br);
+            let cont_blk = tco_emit_row(out, is_orig, OP_BLOCK, 0, 0, 0);
+            out[br + 6] = cont_blk;
+            let next_d = tco_emit_row(out, is_orig, OP_I32_ADD, cur_depth_phi, one_const, TY_U32);
+            let back_edge = tco_emit_row(out, is_orig, OP_EDGE, 0, tco_hdr, 0);
+            var al = tape[r + 2];
+            var ai = 0u32;
+            while al != 0 {
+                if param_var[ai] != 0 {
+                    let av = unalias(tape, tape[al + 1]);
+                    let mv_row = out.length;
+                    let _ = edge_move(out, back_edge, param_phis[ai], av);
+                    is_orig.push(0);
+                    back_moves.push(mv_row);
+                    back_moves.push(av);
+                }
+                ai = ai + 1;
+                al = tape[al + 2];
+            }
+            let _ = edge_move(out, back_edge, cur_depth_phi, next_d);
+            is_orig.push(0);
+            remap[ri] = back_edge;
+            if track_dbg { dbg_remap[ri] = 0; }
+            last_body_op = OP_EDGE;
+            r = r + TAPE_STRIDE;
+            continue;
+        }
+        if edge_to_ret[ri] != 0 {
+            let nr = out.length;
+            remap[ri] = nr;
+            if track_dbg { dbg_remap[ri] = nr; }
+            out.push(OP_RETURN);
+            out.push(tape[r + 1]);
+            out.push(0);
+            out.push(0);
+            out.push(0);
+            out.push(0);
+            out.push(0);
+            is_orig.push(1);
+            last_body_op = OP_RETURN;
+            r = r + TAPE_STRIDE;
+            continue;
+        }
+        let op = tape[r];
+        let nr = out.length;
+        remap[ri] = nr;
+        if track_dbg { dbg_remap[ri] = nr; }
+        var k = 0u32;
+        while k < TAPE_STRIDE { out.push(tape[r + k]); k = k + 1; }
+        if op == OP_BLOCK {
+            out[nr + 1] = 0;
+            out[nr + 2] = 0;
+            out[nr + 3] = 0;
+            out[nr + 4] = 0;
+            out[nr + 5] = 0;
+            out[nr + 6] = 0;
+        } else if op == OP_BRANCH || op == OP_EDGE {
+            out[nr + 4] = 0;
+        }
+        is_orig.push(1);
+        if op != OP_TOMBSTONE && op != OP_DEBUG && op != OP_ALIAS &&
+            op != OP_ARG_LINK && op != OP_EDGE_MOVE &&
+            op != OP_RANGE_FACT && op != OP_RANGE_SCOPE && op != OP_PLANNER_BARRIER {
+            last_body_op = op;
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    // Materialize reachable non-tail fallthrough `result` as an explicit `OP_RETURN`
+    // before the cold trap loop so every normal exit returns cleanly.
+    if result != 0 && is_tail_call[row_index(result)] == 0 && skip_row[row_index(result)] == 0 &&
+        last_body_op != OP_RETURN && last_body_op != OP_EDGE && last_body_op != OP_BRANCH &&
+        last_body_op != OP_TRAP && last_body_op != OP_UNREACHABLE {
+        let nr_ret = out.length;
+        out.push(OP_RETURN);
+        out.push(result);
+        out.push(0);
+        out.push(0);
+        out.push(0);
+        out.push(0);
+        out.push(0);
+        is_orig.push(1);
+    }
+
+    // Emit shared cold recursion-exhaustion trap loop AFTER the TCO loop so all
+    // forward branches out of the loop satisfy structured Wasm CFG rules.
+    let trap_entry_blk = tco_emit_row(out, is_orig, OP_BLOCK, 0, 0, 0);
+    var ti = 0u32;
+    while ti < trap_brs.length {
+        out[trap_brs[ti] + 2] = trap_entry_blk;
+        ti = ti + 1;
+    }
+    let trap_entry_edge = tco_emit_row(out, is_orig, OP_EDGE, 0, 0, 0);
+    let trap_loop_blk = tco_emit_row(out, is_orig, OP_BLOCK, 0, 0, 0);
+    out[trap_entry_edge + 2] = trap_loop_blk;
+    let _ = tco_emit_row(out, is_orig, OP_RUNTIME_CALL, SVC_RECUR_ENTER, 0, TY_U32);
+    let _ = tco_emit_row(out, is_orig, OP_EDGE, 0, trap_loop_blk, 0);
+
+    remap[n_rows] = out.length;
+
+    // Patch backedge move source operands using `remap`.
+    var bmi = 0u32;
+    while bmi < back_moves.length {
+        let mrow = back_moves[bmi];
+        let orig_a = back_moves[bmi + 1];
+        out[mrow + 1] = remap[row_index(orig_a)];
+        bmi = bmi + 2;
+    }
+
+    // Relocate all copied original rows using `remap`.
+    let out_end = out.length;
+    var orow = TAPE_FIRST_ROW;
+    var ori = 1u32;
+    while orow < out_end {
+        if is_orig[ori] != 0 {
+            let op = out[orow];
+            if op != OP_CONST && op != OP_PARAM && op != OP_PARAM_U8 && op != OP_BLOCK && op != OP_TOMBSTONE && op != OP_DEBUG {
+                let lmask = native_licm_reloc_mask(out, orow);
+                var lf = 1u32;
+                while (lmask >> lf) != 0 {
+                    if (lmask & (1u32 << lf)) != 0 {
+                        let a = out[orow + lf];
+                        if a >= TAPE_FIRST_ROW && a < end {
+                            let ari = row_index(a);
+                            if ari * TAPE_STRIDE == a && remap[ari] != 0 {
+                                out[orow + lf] = remap[ari];
+                            }
+                        }
+                    }
+                    lf = lf + 1;
+                }
+            }
+        }
+        orow = orow + TAPE_STRIDE;
+        ori = ori + 1;
+    }
+
+    // Update header metadata and copy back into `tape`.
+    out[3] = 0;
+    out[4] = 0;
+    out[5] = new_body_start;
+    out[6] = (tape[6] | TAPE_FLAG_CONTROL | TAPE_FLAG_MUTABLE | TAPE_FLAG_IN_LOOP | TAPE_FLAG_HAS_LOOP | TAPE_FLAG_EXPLICIT_RECUR_ENTER);
+    let _ = copy_code_words(tape, 0, out, 0, end);
+    var wi = end;
+    while wi < out_end { tape.push(out[wi]); wi = wi + 1; }
+    if track_dbg {
+        anchor_remap[n_rows] = out_end;
+        debug_side_remap(dbg, anchor_remap, dbg_remap, end, false);
+    }
+    0u32
+}
