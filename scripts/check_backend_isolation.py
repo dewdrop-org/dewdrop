@@ -29,9 +29,9 @@ SSA_OPT_FORBIDDEN_RC_CONST = re.compile(
 
 # Shrink-only allowlist of legacy shared SSA pattern matchers still referenced
 # across RV64/AArch64 files. X86 backend files (x86.dew, x86_schedule.dew,
-# x86_abi.dew, x86_peepholes.dew, x86_legacy_fwd.dew, x86_vec_emit.dew,
-# x86_backward.dew), rv64_backward.dew, and low-level target encoders
-# (x86.dew, riscv64.dew, aarch64.dew) intentionally have ZERO allowlisted entries.
+# x86_abi.dew, x86_peepholes.dew, x86_vec_emit.dew, x86_backward.dew),
+# rv64_backward.dew, and low-level target encoders (x86.dew, riscv64.dew,
+# aarch64.dew) intentionally have ZERO allowlisted entries.
 #
 # Adding a new cross-backend reference fails the check; removing one also fails
 # until the stale entry is removed here so the boundary can only tighten.
@@ -196,15 +196,21 @@ def main() -> int:
     backend_files_checked = 0
     visited_allowlist_keys: set[tuple[str, str]] = set()
 
+    if (SELF_HOST / "x86_legacy_fwd.dew").exists():
+        errors.append("self_host/x86_legacy_fwd.dew must remain deleted (100% x86-64 backward coverage)")
+
     for path in load_self_host_files():
         rel = path.relative_to(ROOT).as_posix()
         raw = path.read_text(encoding="utf-8")
         stripped = strip_comments_and_strings(raw)
 
-        # Retired cross-backend constant must never reappear anywhere in self_host/.
+        # Retired legacy forward x86-64 symbols must never reappear anywhere in self_host/.
         for lineno, line in enumerate(stripped.splitlines(), 1):
-            if re.search(r"\bX86_RC_RV_VGP_MASK\b", line):
-                errors.append(f"{rel}:{lineno}: retired cross-backend symbol X86_RC_RV_VGP_MASK")
+            for m in re.finditer(
+                r"\b(?:X86_RC_[A-Za-z0-9_]*|x86_rc_[A-Za-z0-9_]*|x86_chk_[A-Za-z0-9_]*|x86_window_home|x86_try_direct_op)\b",
+                line,
+            ):
+                errors.append(f"{rel}:{lineno}: retired legacy x86 forward symbol {m.group(0)}")
 
         if path.name == "native_ssa_opt.dew":
             for lineno, line in enumerate(stripped.splitlines(), 1):
