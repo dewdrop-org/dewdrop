@@ -5327,6 +5327,7 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
     let frame = (bits & PLAN_BIT_FRAME) != 0;
     let guarded = (bits & PLAN_BIT_GUARDED) != 0;
     let inline_recur = (bits & PLAN_BIT_INLINE_RECUR) != 0;
+    let recur_fast_inline = inline_recur && recur_no_extern_calls(tape, module, function);
     let preserved = (bits & PLAN_BIT_PRESERVED) != 0;
     let debugging = (bits & PLAN_BIT_DEBUGGING) != 0;
     let full_debug = (bits & PLAN_BIT_FULL_DEBUG) != 0;
@@ -8027,6 +8028,14 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
     bw_compute_seg_pools(tape, probes, bw_rows, seg_pool, tidx, u32_pair(cur_seg, global_mask));
     // Emit prologue ONCE into `pro_buf` so prologue CFI rules are never duplicated.
     let pro_buf: Array<U32> = [0u32, pre_code[1] & (U32_MAX ^ 128u32)];
+    let pro_fix: Array<U32> = [];
+    if inline_recur && !preserved && !frame && !has_vectors && !check_clobbers && !native_register_leaf(code) &&
+        (module[module_info(module) + MOD_INFO_DEBUG_PROFILE] & PLATFORM_FLAG_WIN_ABI) == 0 {
+        let sw_info: Array<U32> = [];
+        if recur_match_shrink_wrap(tape, result, module, function, &sw_info) {
+            x86_emit_recur_shrink_wrap(&pro_buf, &pro_fix, flags, &sw_info, module_max_recursion_depth(module));
+        }
+    }
     let _ = native_prologue(&pro_buf, arity, homes, function, module, pmap);
     let pro_len = pro_buf[0];
     if tp {
@@ -8164,7 +8173,6 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
         rot_homes == 0u64 && !has_rcx_home && (module[module_info(module) + MOD_INFO_DEBUG_PROFILE] & PLATFORM_FLAG_WIN_ABI) == 0 &&
         (code[1] & (X86_FLAG_LEAF_ARITY4 | X86_FLAG_LEAF_WIDE)) == 0 &&
         !has_vectors && !frame && !native_register_leaf(code) &&
-        (tape[6] & TAPE_FLAG_EXPLICIT_RECUR_ENTER) == 0 &&
         x86_entry_probes_self_fast_ok(tape, probes, arity, pmap);
     self_post_probe_rev = U32_MAX;
     post_entry_rev = U32_MAX;
@@ -8179,7 +8187,10 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
             bw_mark_val_spilled(bcode, tape, bw_spilled, result);
             bw_reset_ins(ins, bcode[1]);
             let g0_e = guard_exits.length;
-            if inline_recur { x86_emit_inline_recur_leave(ins, ins_fix, flags, &guard_exits); }
+            if inline_recur {
+                if recur_fast_inline { x86_emit_inline_recur_leave_fast(ins, ins_fix, flags); }
+                else { x86_emit_inline_recur_leave(ins, ins_fix, flags, &guard_exits); }
+            }
             let ep_nodbg = u32_pair(u32_low(epilogue_restore), u32_high(epilogue_restore) | U32_SIGN_BIT);
             let _ = native_epilogue(ins, tape, u32_pair(result, 0), ins_fix, flags, ep_nodbg);
             let rlen_e = if native_register_leaf(ins) { 1u32 } else { bw_x86_return_len(ins, u32_high(epilogue_restore)) };
@@ -9046,7 +9057,10 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
                     bw_mark_val_spilled(bcode, tape, bw_spilled, tape[brow + 1]);
                     bw_reset_ins(ins, bcode[1]);
                     let g0_r = guard_exits.length;
-                    if inline_recur { x86_emit_inline_recur_leave(ins, ins_fix, flags, &guard_exits); }
+                    if inline_recur {
+                        if recur_fast_inline { x86_emit_inline_recur_leave_fast(ins, ins_fix, flags); }
+                        else { x86_emit_inline_recur_leave(ins, ins_fix, flags, &guard_exits); }
+                    }
                     let ep_nodbg_r = u32_pair(u32_low(epilogue_restore), u32_high(epilogue_restore) | U32_SIGN_BIT);
                     let _ = native_epilogue(ins, tape, u32_pair(tape[brow + 1], 0), ins_fix, flags, ep_nodbg_r);
                     let rlen_r = if native_register_leaf(ins) { 1u32 } else { bw_x86_return_len(ins, u32_high(epilogue_restore)) };
@@ -9107,7 +9121,36 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
                     }
                 }
             } else if op == OP_CALL || op == OP_RUNTIME_CALL {
-                if bw_can_simple_call(tape, brow, module, code) {
+                let rsvc_bw = if op == OP_RUNTIME_CALL { tape[brow + 1] & RUNTIME_SVC_MASK } else { 0u32 };
+                let is_trap_loop_enter_bw = op == OP_RUNTIME_CALL && rsvc_bw == SVC_RECUR_ENTER &&
+                    tape[brow + 3] == 0 && brow + TAPE_STRIDE < end && tape[brow + TAPE_STRIDE] == OP_EDGE;
+                if op == OP_RUNTIME_CALL && inline_recur &&
+                    ((rsvc_bw == SVC_RECUR_ENTER && !is_trap_loop_enter_bw) ||
+                     (rsvc_bw == SVC_RECUR_LEAVE && tape[brow + 3] == 0)) {
+                    bw_flush_all(bcode, ins, bw_st, bw_spilled);
+                    bw_mark_row_spilled(bcode, tape, bw_spilled, brow, bw_uses);
+                    bw_reset_ins(ins, bcode[1]);
+                    let g0_ir = guard_exits.length;
+                    if rsvc_bw == SVC_RECUR_ENTER {
+                        if brow > tape[5] && recur_fast_inline {
+                            x86_emit_inline_recur_enter_notls(ins, ins_fix, flags, &guard_exits, module_max_recursion_depth(module));
+                        } else {
+                            x86_emit_inline_recur_enter(ins, ins_fix, flags, &guard_exits, module_max_recursion_depth(module));
+                        }
+                        if tape[brow + 3] != 0 {
+                            code_bytes(ins, 0xC889u32, 2); // mov %ecx, %eax
+                            if tape[brow + 5] != 0 {
+                                let _ = native_slot(ins, 0, tape[brow + 5], false, false);
+                            }
+                        }
+                    } else {
+                        if recur_fast_inline { x86_emit_inline_recur_leave_fast(ins, ins_fix, flags); }
+                        else { x86_emit_inline_recur_leave(ins, ins_fix, flags, &guard_exits); }
+                    }
+                    let r1_ir = bw_commit_chunk(bcode, ins, ins_fix, fixups);
+                    var gi_ir = g0_ir;
+                    while gi_ir < guard_exits.length { guard_exits[gi_ir] = r1_ir - guard_exits[gi_ir]; gi_ir = gi_ir + 2; }
+                } else if bw_can_simple_call(tape, brow, module, code) {
                     let explicit = op == OP_CALL;
                     let callee = tape[brow + 1];
                     let call_sym = if explicit { module[callee + MOD_FN_INDEX] } else { runtime_index(flags, callee & RUNTIME_SVC_MASK) };
@@ -9637,7 +9680,11 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
     }
     if post_entry_rev != U32_MAX && bcode[0] != post_entry_rev { self_fast_ok = false; }
     let saved_bflags = bcode[1];
-    let _ = bw_prepend_ins(bcode, &pro_buf);
+    if pro_fix.length != 0 {
+        let _ = bw_commit_chunk(bcode, &pro_buf, &pro_fix, fixups);
+    } else {
+        let _ = bw_prepend_ins(bcode, &pro_buf);
+    }
     bcode[1] = saved_bflags;
     if tp {
         trace_phase(PHASE_SUB_END | PHASE_SUB_BW_PHASE2);
@@ -9819,8 +9866,11 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
         code[1] = saved_c1 & (U32_MAX ^ 128u32);
         let _ = native_prologue(code, arity, homes, function, module, pmap);
         code[1] = saved_c1;
-        if guarded {
-            if inline_recur { x86_emit_inline_recur_enter(code, fixups, flags, &guard_exits, module_max_recursion_depth(module)); }
+        if guarded && (tape[6] & TAPE_FLAG_EXPLICIT_RECUR_ENTER) == 0 {
+            if inline_recur {
+                if recur_fast_inline { x86_emit_inline_recur_enter_notls(code, fixups, flags, &guard_exits, module_max_recursion_depth(module)); }
+                else { x86_emit_inline_recur_enter(code, fixups, flags, &guard_exits, module_max_recursion_depth(module)); }
+            }
             else { let _ = native_service(code, fixups, flags, 1); }
         }
         var need_caller_rbp = false;
@@ -9828,7 +9878,8 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
         while spi < probes.length {
             if probes[spi] == tape[5] {
                 if x86_home_reg(code, probes[spi + 3]) >= X86_REG_NONE ||
-                    ((probes[spi + 2] & 6) != 0 && x86_home_reg(code, probes[spi + 4]) >= X86_REG_NONE) {
+                    ((probes[spi + 2] & 6) != 0 && x86_probe_len_needed(probes, actions, spi) &&
+                        x86_home_reg(code, probes[spi + 4]) >= X86_REG_NONE) {
                     need_caller_rbp = true;
                     break;
                 }
@@ -9845,7 +9896,7 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
                         let _ = x86_load_caller_slot(code, dh);
                         let _ = x86_slot(code, X86_REG_RCX, dh, false, true);
                     }
-                    if (probes[spi + 2] & 6) != 0 {
+                    if (probes[spi + 2] & 6) != 0 && x86_probe_len_needed(probes, actions, spi) {
                         let ah = probes[spi + 4];
                         if x86_home_reg(code, ah) >= X86_REG_NONE {
                             let _ = x86_load_caller_slot(code, ah);

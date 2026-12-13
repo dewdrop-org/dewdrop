@@ -12,6 +12,12 @@ fn native_emit_inline_recur_leave(code: Words, fixups: Words, flags: U64, guard_
     else { x86_emit_inline_recur_leave(code, fixups, flags, guard_exits); }
 }
 
+fn native_emit_inline_recur_leave_fast(code: Words, fixups: Words, flags: U64) -> Unit {
+    if arm_target(code) { arm_emit_inline_recur_leave_fast(code, fixups, flags); }
+    else if rv_target(code) { rv_emit_inline_recur_leave_fast(code, fixups, flags); }
+    else { x86_emit_inline_recur_leave_fast(code, fixups, flags); }
+}
+
 fn native_emit_slot_probes(code: Words, tape: Words, row: U32, probes: Words, fixups: Words, flags: U64) -> U32 {
     if rv_target(code) { return rv_emit_slot_probes(code, tape, row, probes, fixups, flags); }
     if arm_target(code) { return arm_emit_slot_probes(code, tape, row, probes, fixups, flags); }
@@ -2210,6 +2216,7 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
     }
     if !debug_tape_preserved(tape) {
         result = tco_rewrite_self_tail_calls(tape, result, module, function, dbg);
+        result = recur_self_inline_one_level(tape, result, module, function, dbg);
         if verify_each_pass_enabled(module) && !verify_ir_pass(tape, module, function, result, VERIFY_PASS_TCO) {
             if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_PRE_PLAN); }
             return 0;
@@ -2521,6 +2528,7 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
     let rv_defer_traps = rv_target(code) && !native_register_leaf(code) && !debug_tape_preserved(tape);
     let arm_defer_traps = arm_target(code) && !arm_win(code) && !native_register_leaf(code) && !debug_tape_preserved(tape);
     let inline_recur = guarded && (defer_traps || rv_defer_traps || arm_defer_traps) && service_present(flags, SVC_CHECKED_STATE);
+    let recur_fast_inline = inline_recur && recur_no_extern_calls(tape, module, function);
     let no_simd_mode = (module[module_info(module) + 63] & 4) != 0;
     if rv_target(code) && no_simd_mode { code[1] = code[1] | RV_FLAG_NO_SIMD; }
     if rv_target(code) && (native_checks & NATIVE_CHECK_NO_ZBA) != 0 {
@@ -3083,6 +3091,17 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
     let foreign_leave = if check_clobbers && service_present(flags, 32) { runtime_index(flags, 32) } else { U32_MAX };
     let foreign_calls = u32_pair(foreign_enter, foreign_leave);
     let rv_fs_base = if (rv_target(code) || (arm_target(code) && !arm_win(code))) && rv_fs_mask != 0 { homes } else { 0u32 };
+    if (rv_target(code) || (arm_target(code) && !arm_win(code))) && inline_recur && !preserved &&
+        !frame && !has_vectors && !check_clobbers && !native_register_leaf(code) {
+        let sw_info: Array<U32> = [];
+        if recur_match_shrink_wrap(tape, result, module, function, &sw_info) {
+            if arm_target(code) {
+                arm_emit_recur_shrink_wrap(code, fixups, flags, &sw_info, module_max_recursion_depth(module));
+            } else {
+                rv_emit_recur_shrink_wrap(code, fixups, flags, &sw_info, module_max_recursion_depth(module));
+            }
+        }
+    }
     if rv_target(code) && !has_vectors && pmap.length != 0 {
         rv_prologue_with_pmap(code, arity, homes, function, module, pmap);
     } else if arm_target(code) && pmap.length != 0 {
@@ -4017,7 +4036,10 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
             native_rc_flush_and_clear_at(code, &rc, row);
             rc_fallthrough_blk = 0;
             if debugging && code[0] > debug_pc { native_debug_line(debug_position, code[0], 4); }
-            if inline_recur { native_emit_inline_recur_leave(code, fixups, flags, &guard_exits); }
+            if inline_recur {
+                if recur_fast_inline { native_emit_inline_recur_leave_fast(code, fixups, flags); }
+                else { native_emit_inline_recur_leave(code, fixups, flags, &guard_exits); }
+            }
             native_epilogue(code, tape, u32_pair(tape[row + 1], prior), fixups, flags, epilogue_restore);
         }
         else if op == 26 {
@@ -4124,6 +4146,40 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
                 let raw_res = arm_emit_raw_mem(code, tape, row, module, prior);
                 if raw_res != 0 {
                     if raw_res == 2 && forward_results { forwarded = row; }
+                    hoist_handled = true;
+                }
+            }
+            if !hoist_handled && op == OP_RUNTIME_CALL && inline_recur {
+                let rsvc_ir = tape[row + 1] & RUNTIME_SVC_MASK;
+                let is_trap_loop_enter = rsvc_ir == SVC_RECUR_ENTER && tape[row + 3] == 0 &&
+                    row + TAPE_STRIDE < end && tape[row + TAPE_STRIDE] == OP_EDGE;
+                if (rsvc_ir == SVC_RECUR_ENTER && !is_trap_loop_enter) ||
+                    (rsvc_ir == SVC_RECUR_LEAVE && tape[row + 3] == 0) {
+                    native_rc_flush_and_clear_at(code, &rc, row);
+                    if rsvc_ir == SVC_RECUR_ENTER {
+                        if row > tape[5] && recur_fast_inline && rv_target(code) {
+                            rv_emit_inline_recur_enter_notls(code, fixups, flags, &guard_exits, module_max_recursion_depth(module));
+                        } else {
+                            native_emit_inline_recur_enter(code, fixups, flags, &guard_exits, module_max_recursion_depth(module));
+                        }
+                        if tape[row + 3] != 0 {
+                            if arm_target(code) {
+                                let _ = native_move(code, 0, 17, false);
+                            } else if rv_target(code) {
+                                let _ = rv_move(code, 10, 6, false);
+                            } else {
+                                code_bytes(code, 0xC889u32, 2); // mov %ecx, %eax
+                            }
+                            if tape[row + 5] != 0 {
+                                let _ = native_slot(code, native_ret(code), tape[row + 5], false, false);
+                            } else if forward_results {
+                                forwarded = row;
+                            }
+                        }
+                    } else {
+                        if recur_fast_inline { native_emit_inline_recur_leave_fast(code, fixups, flags); }
+                        else { native_emit_inline_recur_leave(code, fixups, flags, &guard_exits); }
+                    }
                     hoist_handled = true;
                 }
             }
@@ -4563,7 +4619,10 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
         native_rc_flush_and_clear(code, &rc);
         let first_fixup = if check_clobbers { fixups.length } else { 0u32 };
         if debugging && code[0] > debug_pc { native_debug_line(debug_position, code[0], 4); }
-        if inline_recur { native_emit_inline_recur_leave(code, fixups, flags, &guard_exits); }
+        if inline_recur {
+            if recur_fast_inline { native_emit_inline_recur_leave_fast(code, fixups, flags); }
+            else { native_emit_inline_recur_leave(code, fixups, flags, &guard_exits); }
+        }
         native_epilogue(code, tape, u32_pair(result, forwarded), fixups, flags, epilogue_restore);
         if check_clobbers {
             x86_clobber_record_calls(&clobber_calls, fixups, first_fixup, u32_pair(end, 1), foreign_calls);
@@ -4604,11 +4663,17 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
     if self_call_patches.length != 0 {
         let self_entry_pc = code[0];
         rv_prologue_with_pmap(code, arity, homes, function, module, pmap);
-        if guarded { native_service(code, fixups, flags, 1); }
+        if guarded && (tape[6] & TAPE_FLAG_EXPLICIT_RECUR_ENTER) == 0 {
+            if inline_recur {
+                if recur_fast_inline { rv_emit_inline_recur_enter_notls(code, fixups, flags, &guard_exits, module_max_recursion_depth(module)); }
+                else { rv_emit_inline_recur_enter(code, fixups, flags, &guard_exits, module_max_recursion_depth(module)); }
+            } else { native_service(code, fixups, flags, 1); }
+        }
         var need_caller_rbp = false;
         var spi = 0u32;
         while spi < probes.length {
-            if probes[spi] == tape[5] && (probes[spi + 3] >= 11 || ((probes[spi + 2] & 6) != 0 && probes[spi + 4] >= 11)) {
+            if probes[spi] == tape[5] && (probes[spi + 3] >= 11 || ((probes[spi + 2] & 6) != 0 &&
+                x86_probe_len_needed(probes, actions, spi) && probes[spi + 4] >= 11)) {
                 need_caller_rbp = true;
                 break;
             }
@@ -4624,7 +4689,7 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
                         rv_load_from_fp(code, 5, 6, dh);
                         rv_slot(code, 6, dh, false, true);
                     }
-                    if (probes[spi + 2] & 6) != 0 {
+                    if (probes[spi + 2] & 6) != 0 && x86_probe_len_needed(probes, actions, spi) {
                         let ah = probes[spi + 4];
                         if ah >= 11 {
                             rv_load_from_fp(code, 5, 6, ah);
