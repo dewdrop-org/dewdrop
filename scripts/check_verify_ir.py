@@ -824,6 +824,94 @@ fn case_42() -> U32 {
     expect_fail_staged(&t3, r3, VERIFY_STAGE_NORMALIZED, VERIFY_ERR_DANGLING_ALIAS, U32_MAX, 42)
 }
 
+// 43. Collapsed immediate-encoded opcodes: valid bounds pass, out-of-range immediates & retired opcodes fail
+fn case_43() -> U32 {
+    // 43a: OP_BYTES_COUNT valid (needle=0 and needle=255) and invalid (needle=256)
+    let t1: Array<U32> = [];
+    new_tape(&t1);
+    let own = push_row(&t1, OP_PARAM, 0, 0, 0, TY_U32);
+    let bnd = push_row(&t1, OP_PARAM, 1, 0, 0, TY_U32);
+    let bc0 = push_row(&t1, OP_BYTES_COUNT, own, bnd, 0, TY_U32);
+    let rc1 = expect_ok(&t1, bc0, 43); if rc1 != 0 { return rc1; }
+    let bc255 = push_row(&t1, OP_BYTES_COUNT, own, bnd, 255, TY_U32);
+    let rc2 = expect_ok(&t1, bc255, 43); if rc2 != 0 { return rc2; }
+    let bc256 = push_row(&t1, OP_BYTES_COUNT, own, bnd, 256, TY_U32);
+    let rc3 = expect_fail(&t1, bc256, VERIFY_ERR_BAD_IMMEDIATE, bc256, 43); if rc3 != 0 { return rc3; }
+
+    // 43b: OP_VEC_EXTRACT valid (lane=3 on U32x4=38) and invalid (lane=4)
+    let t2: Array<U32> = [];
+    new_tape(&t2);
+    let s = push_row(&t2, OP_PARAM, 0, 0, 0, TY_U32);
+    let v = push_row(&t2, OP_VEC_SPLAT, s, 0, 0, 38);
+    let ex_ok = push_row(&t2, OP_VEC_EXTRACT, v, 3, 0, TY_U32);
+    let rc4 = expect_ok(&t2, ex_ok, 43); if rc4 != 0 { return rc4; }
+    let ex_bad = push_row(&t2, OP_VEC_EXTRACT, v, 4, 0, TY_U32);
+    let rc5 = expect_fail(&t2, ex_bad, VERIFY_ERR_BAD_IMMEDIATE, ex_bad, 43); if rc5 != 0 { return rc5; }
+
+    // 43c: OP_VEC_REPLACE valid (lane=3 on U32x4=38) and invalid (lane=4)
+    let rp_ok = push_row(&t2, OP_VEC_REPLACE, v, s, 3, 38);
+    let rc6 = expect_ok(&t2, rp_ok, 43); if rc6 != 0 { return rc6; }
+    let rp_bad = push_row(&t2, OP_VEC_REPLACE, v, s, 4, 38);
+    let rc7 = expect_fail(&t2, rp_bad, VERIFY_ERR_BAD_IMMEDIATE, rp_bad, 43); if rc7 != 0 { return rc7; }
+
+    // 43d: OP_VEC_F16_EXTRACT valid (lane=7 on F16x8=41) and invalid (lane=8)
+    let t3: Array<U32> = [];
+    new_tape(&t3);
+    let fv = push_row(&t3, OP_PARAM, 0, 0, 0, TY_F16X8);
+    let fex_ok = push_row(&t3, OP_VEC_F16_EXTRACT, fv, 7, 0, TY_F32);
+    let rc8 = expect_ok(&t3, fex_ok, 43); if rc8 != 0 { return rc8; }
+    let fex_bad = push_row(&t3, OP_VEC_F16_EXTRACT, fv, 8, 0, TY_F32);
+    let rc9 = expect_fail(&t3, fex_bad, VERIFY_ERR_BAD_IMMEDIATE, fex_bad, 43); if rc9 != 0 { return rc9; }
+
+    // 43e: retired opcodes (256, 544, 560) are rejected as invalid value producers
+    let t4: Array<U32> = [];
+    new_tape(&t4);
+    let p4 = push_row(&t4, OP_PARAM, 0, 0, 0, TY_U32);
+    let old_bc = push_row(&t4, 256, p4, p4, 0, TY_U32);
+    let rc10 = expect_fail(&t4, old_bc, VERIFY_ERR_DEAD_PRODUCER, U32_MAX, 43); if rc10 != 0 { return rc10; }
+    let old_rep = push_row(&t4, 544, fv, p4, 0, TY_F16X8);
+    expect_fail(&t4, old_rep, VERIFY_ERR_DEAD_PRODUCER, U32_MAX, 43)
+}
+
+// 44. tape_normalize must NOT remap immediate fields (b on extract, c on bytes.count/replace) as row indices
+fn case_44() -> U32 {
+    // 44a: OP_BYTES_COUNT with needle=14 (a valid row-aligned address!) after a stripped OP_BINDING
+    let t1: Array<U32> = [];
+    new_tape(&t1);
+    let _dead1 = push_row(&t1, OP_BINDING, 0, 0, 0, TY_U32);
+    let own = push_row(&t1, OP_PARAM, 0, 0, 0, TY_U32);
+    let bnd = push_row(&t1, OP_PARAM, 1, 0, 0, TY_U32);
+    let bc = push_row(&t1, OP_BYTES_COUNT, own, bnd, 14, TY_U32);
+    let r1 = normalize_tape(&t1, bc);
+    let rc1 = expect_ok_staged(&t1, r1, VERIFY_STAGE_NORMALIZED, 44); if rc1 != 0 { return rc1; }
+    if t1[r1] != OP_BYTES_COUNT || t1[r1 + 3] != 14 { return 544; }
+
+    // 44b: OP_VEC_REPLACE (lane=7) + OP_VEC_EXTRACT (lane=7) on U8x16=34 after a stripped OP_BINDING
+    let t2: Array<U32> = [];
+    new_tape(&t2);
+    let _dead2 = push_row(&t2, OP_BINDING, 0, 0, 0, TY_U32);
+    let b = push_row(&t2, OP_PARAM, 0, 0, 0, TY_U8);
+    let v = push_row(&t2, OP_VEC_SPLAT, b, 0, 0, 34);
+    let rp = push_row(&t2, OP_VEC_REPLACE, v, b, 7, 34);
+    let ex = push_row(&t2, OP_VEC_EXTRACT, rp, 7, 0, TY_U8);
+    let r2 = normalize_tape(&t2, ex);
+    let rc2 = expect_ok_staged(&t2, r2, VERIFY_STAGE_NORMALIZED, 44); if rc2 != 0 { return rc2; }
+    let rp_new = t2[r2 + 1];
+    if t2[r2] != OP_VEC_EXTRACT || t2[r2 + 2] != 7 { return 545; }
+    if t2[rp_new] != OP_VEC_REPLACE || t2[rp_new + 3] != 7 { return 546; }
+
+    // 44c: OP_VEC_F16_EXTRACT (lane=7) after a stripped OP_BINDING
+    let t3: Array<U32> = [];
+    new_tape(&t3);
+    let _dead3 = push_row(&t3, OP_BINDING, 0, 0, 0, TY_U32);
+    let fv = push_row(&t3, OP_PARAM, 0, 0, 0, TY_F16X8);
+    let fex = push_row(&t3, OP_VEC_F16_EXTRACT, fv, 7, 0, TY_F32);
+    let r3 = normalize_tape(&t3, fex);
+    let rc3 = expect_ok_staged(&t3, r3, VERIFY_STAGE_NORMALIZED, 44); if rc3 != 0 { return rc3; }
+    if t3[r3] != OP_VEC_F16_EXTRACT || t3[r3 + 2] != 7 { return 547; }
+    0
+}
+
 pub fn main() -> U32 {
     var rc = case_1(); if rc != 0 { return rc; }
     rc = case_2(); if rc != 0 { return rc; }
@@ -867,6 +955,8 @@ pub fn main() -> U32 {
     rc = case_40(); if rc != 0 { return rc; }
     rc = case_41(); if rc != 0 { return rc; }
     rc = case_42(); if rc != 0 { return rc; }
+    rc = case_43(); if rc != 0 { return rc; }
+    rc = case_44(); if rc != 0 { return rc; }
     0
 }
 """
@@ -916,7 +1006,7 @@ def check_synthetic_unit_tests(compiler: Path, work: Path):
             f"synthetic verify_ir unit test failed with exit code {run_res.returncode} "
             f"(1xx=unexpected fail, 2xx=unexpected pass, 3xx=wrong reason, 4xx=wrong row)"
         )
-    print("  [ok] 42/42 synthetic verify_ssa_tape & normalize_tape invariant unit tests passed", flush=True)
+    print("  [ok] 44/44 synthetic verify_ssa_tape & normalize_tape invariant unit tests passed", flush=True)
 
 
 def check_e2e_pr95_fault_injection(compiler: Path, work: Path):

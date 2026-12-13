@@ -103,18 +103,22 @@ Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit im
 | `172..173` | `OP_I64_EXTEND_I32_S`, `OP_I64_EXTEND_I32_U` | sign- / zero-extend 32-bit integer to 64-bit |
 | `188..191` | `OP_I32_REINTERPRET_F32` .. `OP_F64_REINTERPRET_I64` | `$id = <dst_ty>.reinterpret_<src_ty> $a` |
 
-## Byte Reduction Opcodes (`192..196`, `256..511`)
+## Byte Reduction Opcodes (`192..197`)
 
-| ID / Range | Constant | Disassembly |
-| --- | --- | --- |
-| `192` | `OP_BYTES_REDUCE_SUM` | `$id = bytes.reduce.sum $a, $b[, start <s>]` |
-| `193` | `OP_BYTES_REDUCE_AND` | `$id = bytes.reduce.and $a, $b[, start <s>]` |
-| `194` | `OP_BYTES_REDUCE_OR` | `$id = bytes.reduce.or $a, $b[, start <s>]` |
-| `195` | `OP_BYTES_REDUCE_XOR` | `$id = bytes.reduce.xor $a, $b[, start <s>]` |
-| `196` | `OP_BYTES_REDUCE_SUM_U64` | `$id = bytes.reduce.sum_u64 $a, $b[, start <s>]` |
-| `256..511` | `OP_BYTES_COUNT_BASE + needle` | `$id = bytes.count $a, $b, needle <n>[, start <s>]` |
+*(Opcode range `256..511` was previously occupied by `OP_BYTES_COUNT_BASE + needle` and is now retired.)*
 
-## SIMD Vector Opcodes (`512..581`)
+| ID / Range | Constant | Row Layout (`a, b, c, ty`) | Disassembly |
+| --- | --- | --- | --- |
+| `192` | `OP_BYTES_REDUCE_SUM` | `a`=owner, `b`=bound, `ty`=u8 | `$id = bytes.reduce.sum $a, $b[, start <s>]` |
+| `193` | `OP_BYTES_REDUCE_AND` | `a`=owner, `b`=bound, `ty`=u8 | `$id = bytes.reduce.and $a, $b[, start <s>]` |
+| `194` | `OP_BYTES_REDUCE_OR` | `a`=owner, `b`=bound, `ty`=u8 | `$id = bytes.reduce.or $a, $b[, start <s>]` |
+| `195` | `OP_BYTES_REDUCE_XOR` | `a`=owner, `b`=bound, `ty`=u8 | `$id = bytes.reduce.xor $a, $b[, start <s>]` |
+| `196` | `OP_BYTES_REDUCE_SUM_U64` | `a`=owner, `b`=bound, `ty`=u32 | `$id = bytes.reduce.sum_u64 $a, $b[, start <s>]` |
+| `197` | `OP_BYTES_COUNT` | `a`=owner, `b`=bound, `c`=needle (`0..255`), `ty`=u32 | `$id = bytes.count $a, $b, needle <n>[, start <s>]` |
+
+## SIMD Vector Opcodes (`512..530`, `576..581`)
+
+*(Opcode range `531..575` was previously occupied by per-lane `OP_VEC_EXTRACT`/`OP_VEC_REPLACE`/`OP_VEC_F16_EXTRACT` ranges and is now retired.)*
 
 | ID / Range | Constant | Disassembly / Semantics |
 | --- | --- | --- |
@@ -122,13 +126,13 @@ Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit im
 | `513` | `OP_VEC_REINTERPRET` | `$id = <vec>.reinterpret_<src_vec> $a` |
 | `514` | `OP_VEC_SUM` | `$id = <src_vec>.sum $a` |
 | `515..521` | `OP_VEC_ADD` .. `OP_VEC_XOR` | `$id = <vec>.<add\|sub\|mul\|div\|and\|or\|xor> $a, $b` |
-| `522..525` | *(SIMD intrinsic)* | `simd_andnot` (`522`), `simd_cmpeq` (`523`), `simd_lt` (`524`), `simd_le` (`525`) |
+| `522..525` | `OP_VEC_ANDNOT` .. `OP_VEC_LE` | `simd_andnot` (`522`), `simd_cmpeq` (`523`), `simd_lt` (`524`), `simd_le` (`525`) |
 | `526` | `OP_VEC_MOVEMASK` | lane-MSB bitmask (`simd_movemask`) |
-| `527` | *(SIMD intrinsic)* | lane-wise square root (`simd_sqrt`) |
-| `528..543` | `OP_VEC_EXTRACT_BASE + lane` | `$id = <src_vec>.extract_lane $a, <lane>` |
-| `544..559` | `OP_VEC_REPLACE_BASE + lane` | `$id = <vec>.replace_lane $a, $b, <lane>` |
-| `560..575` | `OP_VEC_F16_EXTRACT_BASE + lane` | `$id = f16x8.extract_lane $a, <lane>` |
-| `576..578` | *(SIMD intrinsic)* | lane-wise `simd_shl` (`576`), `simd_shr` (`577`), `simd_rotl` (`578`) |
+| `527` | `OP_VEC_SQRT` | lane-wise square root (`simd_sqrt`) |
+| `528` | `OP_VEC_EXTRACT` | `a`=src_vec, `b`=lane (`0..15`), `ty`=lane_ty — `$id = <src_vec>.extract_lane $a, <lane>` |
+| `529` | `OP_VEC_REPLACE` | `a`=src_vec, `b`=elem, `c`=lane (`0..15`), `ty`=vec_ty — `$id = <vec>.replace_lane $a, $b, <lane>` |
+| `530` | `OP_VEC_F16_EXTRACT` | `a`=f16x8_vec, `b`=lane (`0..7`), `ty`=f32 — `$id = f16x8.extract_lane $a, <lane>` |
+| `576..578` | `OP_VEC_SHL` .. `OP_VEC_ROTL` | `a`=src_vec, `b`=shift_imm — lane-wise `simd_shl` (`576`), `simd_shr` (`577`), `simd_rotl` (`578`) |
 | `579..581` | `OP_VEC_FMADD`, `OP_VEC_FNMADD`, `OP_VEC_FMSUB` | fused vector multiply-add/sub (`a`, `b`, `c` in row) |
 
 ## Packed Memory Opcodes (`582..594`)
