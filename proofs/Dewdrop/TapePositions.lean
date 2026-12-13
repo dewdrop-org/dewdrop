@@ -3,7 +3,7 @@ import Dewdrop.TapeCompactionEntry
 import Dewdrop.AxiomAudit
 
 /-!
-Position stores in `compact_cached_tape` in `self_host/module.dew`.
+Position stores in `compact_cached_tape` in `self_host/40_driver/module.dew`.
 The pin phase supplies an array with one slot per original row, including
 slot zero for the header. The plan chooses each scanned span before the
 compactor writes its positions. A keep writes one slot. A collapsed run

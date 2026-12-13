@@ -1,7 +1,7 @@
 import Dewdrop.SourceWindow
 
 /-! Offset-only model of the ordinary `scan_range` fallback in
-`self_host/lexer.dew` and the matching loops in `runtime/driver/scanner.dew`.
+`self_host/10_frontend/lexer.dew` and the matching loops in `runtime/driver/scanner.dew`.
 The production driver's fast-token hook returns its fallback sentinel. Byte
 access is abstracted as a coherent view of the source. All callers supply
 `start ≤ limit`; the machine implementation additionally uses U32 offsets.

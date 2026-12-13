@@ -1,6 +1,6 @@
 import Dewdrop.X86Scalar
 
-/-! Semantics of the four x86 stack-home cache slots in self_host/native_tape.dew.
+/-! Semantics of the four x86 stack-home cache slots in self_host/30_backends/native_tape.dew.
 A home names a disjoint eight-byte spill slot. A full-width store updates that
 slot. The model assumes correct addressing by native_slot, valid metadata and
 a fixed register reservation policy. Cache entries are erased at an unknown

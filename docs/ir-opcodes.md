@@ -1,13 +1,13 @@
 # Dewdrop IR SSA Tape Opcodes
 
-Dewdrop lowers Dew source directly into a flat, function-local 7-word SSA tape (`self_host/scalar_tape.dew`). Every row occupies 7 `U32` words `[op, a, b, c, d, e, ty]`, and its SSA value ID in disassembled IR is `$id` where `id = row / 7`.
+Dewdrop lowers Dew source directly into a flat, function-local 7-word SSA tape (`self_host/10_frontend/scalar_tape.dew`). Every row occupies 7 `U32` words `[op, a, b, c, d, e, ty]`, and its SSA value ID in disassembled IR is `$id` where `id = row / 7`.
 
 Row `0` is the tape header / scope anchor. Live instructions start at row `7` (`$1`).
 
-All numeric opcode constants are defined centrally in [`self_host/ir_opcodes.dew`](../self_host/ir_opcodes.dew), and the human-readable tape disassembler lives in [`self_host/ir_dump.dew`](../self_host/ir_dump.dew).
+All numeric opcode constants are defined centrally in [`self_host/00_schema/ir_opcodes.dew`](../self_host/00_schema/ir_opcodes.dew), and the human-readable tape disassembler lives in [`self_host/20_midend/ir_dump.dew`](../self_host/20_midend/ir_dump.dew).
 
-> **Post-normalization invariants (`self_host/tape_normalize.dew`, `self_host/verify_ir.dew`):**
-> - **Parallel debug side-table:** The frontend emits `OP_DEBUG` (`16`) inline, then `normalize_tape_with_debug` extracts every `OP_DEBUG` record into a separate parallel side-table (`self_host/debug_tape.dew`: 4-word header, 3-word scope entries, 7-word records keyed by SSA row ID), leaving **zero** `OP_DEBUG` rows in the normalized SSA tape (`VERIFY_STAGE_NO_DEBUG`). Mid-end and backend passes update the side-table via `debug_side_remap`, ensuring `--opt=release --debug-info=full` emits byte-identical `.text` to `--opt=release`.
+> **Post-normalization invariants (`self_host/00_schema/tape_normalize.dew`, `self_host/00_schema/verify_ir.dew`):**
+> - **Parallel debug side-table:** The frontend emits `OP_DEBUG` (`16`) inline, then `normalize_tape_with_debug` extracts every `OP_DEBUG` record into a separate parallel side-table (`self_host/00_schema/debug_tape.dew`: 4-word header, 3-word scope entries, 7-word records keyed by SSA row ID), leaving **zero** `OP_DEBUG` rows in the normalized SSA tape (`VERIFY_STAGE_NO_DEBUG`). Mid-end and backend passes update the side-table via `debug_side_remap`, ensuring `--opt=release --debug-info=full` emits byte-identical `.text` to `--opt=release`.
 > - **Preserved `c`-word immediates:** Opcodes with an immediate payload in word `c` (`+3`) pre-liveness (`op_has_c_imm`: `OP_BYTES_COUNT`, `OP_VEC_REPLACE`, `OP_VEC_SHUFFLE`) have `(row, c)` extracted into a sorted `imms` side-table (`tape_imm_lookup`) immediately before `demand` writes liveness use-counts into `+3`.
 
 ## Disassembling IR

@@ -1,7 +1,7 @@
 import Dewdrop.IdentifierProbe
 
 /-!
-Insertion into the top-level open-addressed symbol table in `self_host/module.dew`.
+Insertion into the top-level open-addressed symbol table in `self_host/40_driver/module.dew`.
 The model indexes physical cells without representing the packed declaration
 rows or the split hash-word storage. A probe makes at most one full traversal.
 The compiler's mask on a power-of-two capacity implements the modular home

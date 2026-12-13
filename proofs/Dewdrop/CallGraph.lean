@@ -1,6 +1,6 @@
 import Std
 
-/-! Ordinary direct recursion in `self_host/module.dew`, `scalar_wasm.dew`,
+/-! Ordinary direct recursion in `self_host/40_driver/module.dew`, `scalar_wasm.dew`,
 `guards.dew`, and `tasks.dew`.
 
 The analyzer records source dependencies before tape optimization. A marked

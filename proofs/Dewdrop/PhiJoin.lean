@@ -6,7 +6,7 @@ open Dewdrop.ScopeFacts Dewdrop.RelationLowering
 
 /-!
 Models the scalar phi in `join_branch_edges` and the opcode-24 to opcode-3
-rewrite in `prune_folded_branches` (self_host/control.dew). A finite execution
+rewrite in `prune_folded_branches` (self_host/10_frontend/control.dew). A finite execution
 prefix retains both the incoming transfer row and the destination block.
 The simulation allows loops and arbitrary block order. The model
 assumes a sound live-block certificate and a correspondence between graph

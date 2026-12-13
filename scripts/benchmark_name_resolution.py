@@ -56,8 +56,8 @@ def ensure_stable(stamps):
 
 def source_sets(root, scratch):
     manifest = root / "self_host" / "sources.txt"
-    entries = manifest.read_text(encoding="utf-8").splitlines()
-    if not entries or entries[-1] != "main.dew" or len(set(entries)) != len(entries):
+    entries = [line.strip() for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip() and not line.strip().startswith("#")]
+    if not entries or Path(entries[-1]).name != "main.dew" or len(set(entries)) != len(entries):
         raise ValueError(f"unexpected self-host source manifest: {manifest}")
     sources = [Path("self_host") / entry for entry in entries]
     for source in sources:

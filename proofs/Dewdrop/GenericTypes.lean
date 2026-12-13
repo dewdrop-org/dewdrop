@@ -1,7 +1,7 @@
 import Std
 
 /-!
-The nominal record/enum path in `self_host/generic_types.dew`,
+The nominal record/enum path in `self_host/10_frontend/generic_types.dew`,
 `type_syntax.dew`, and `records.dew`. Each instance keeps its template row
 and the base of its ordered argument words at shape offsets 20 and 19.
 Resolving a bare parameter uses the one-based result of

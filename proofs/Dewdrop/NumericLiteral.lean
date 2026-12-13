@@ -2,9 +2,9 @@ import Dewdrop.Lexer
 import Dewdrop.ScalarSource
 
 /-!
-The portable lexer's numeric-token boundary (`self_host/lexer.dew`,
+The portable lexer's numeric-token boundary (`self_host/10_frontend/lexer.dew`,
 `numeric_end`) and integer literal decoding (`integer_literal` in
-`self_host/scalar_wasm.dew`). Input to the scanner starts at the token, after
+`self_host/30_backends/scalar_wasm.dew`). Input to the scanner starts at the token, after
 layout. Unary `-` is a separate token and supplies the decoder's sign flag.
 The scanner consumes decimal fraction and exponent syntax where the compiler
 does. Floating-point decoding and type inference for floating contexts are

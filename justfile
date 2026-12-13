@@ -730,6 +730,10 @@ check-verify-ir: dewlink
 check-vec-loop-plan: dewlink
     {{ quote(PYTHON) }} scripts/check_vec_loop_plan.py --compiler {{ quote(SELF_HOST_EXE) }}
 
+# Verify numbered self_host/ layer directionality and cross-backend isolation via dewtest.
+check-layers: dewtest
+    build/dewtest check-layers --self-test
+
 # Verify cross-backend isolation boundaries in self_host/.
 check-backend-isolation:
     {{ quote(PYTHON) }} scripts/check_backend_isolation.py
@@ -757,7 +761,7 @@ tape-fuzz-smoke *args: dewtapefuzz
 # Run the CI-critical local pre-PR verification gates in one command.
 # Note: invoke variadic `*args` recipes (check, check-foundation, check-checked-runtime,
 # check-stdlib-modules, check-native-ffi, check-ir-dump) in separate `just` calls.
-pre-pr: self-host check-stdlib-manifest check-backend-isolation check-ir-schema
+pre-pr: self-host check-stdlib-manifest check-layers check-backend-isolation check-ir-schema
     {{ quote(just_executable()) }} check
     {{ quote(just_executable()) }} check-diagnostics
     {{ quote(just_executable()) }} check-verify-ir

@@ -1,0 +1,879 @@
+fn js_target(module: Words) -> Bool { (module[module_info(module) + 7] & 8) != 0 }
+
+fn js_supported_scalar(ty: U32) -> Bool {
+    (ty >= 1 && ty <= 6) || ty == 8 || ty == 9 || ty == 10
+}
+
+fn js_direct_type(ty: U32) -> Bool {
+    js_supported_scalar(ty) || byte_sequence(ty) || (owned_array(ty) && array_element(ty) >= 1 && array_element(ty) <= 6) || tuple_type(ty)
+}
+
+fn js_scalar_status(ty: U32) -> U32 {
+    if vector_type(ty) || array_reference(ty) || fixed_array(ty) { return 0; }
+    if byte_sequence(ty) { return 3; }
+    if js_supported_scalar(ty) { return 1; }
+    if owned_array(ty) { return if array_element(ty) >= 1 && array_element(ty) <= 6 { 1u32 } else { 0u32 }; }
+    0
+}
+
+fn js_has_niche_zero(module: Words, ty_in: U32) -> Bool {
+    var cur = ty_in;
+    var depth = 0u32;
+    while depth < 64u32 {
+        if is_niche_zero_type(module, cur) || type_has_zero_niche(module, cur) { return true; }
+        if !nominal_type(cur) || !is_single_value_enum(module, cur - 16384) { return false; }
+        cur = newtype_inner(module, cur);
+        depth = depth + 1u32;
+    }
+    false
+}
+
+fn js_non_nominal_status(module: Words, ty: U32) -> U32 {
+    if tuple_type(ty) {
+        let count = tuple_count(module, ty);
+        var index = 0u32;
+        var acc = 1u32;
+        while index < count {
+            let raw_elem = tuple_element(module, ty, index);
+            if js_has_niche_zero(module, raw_elem) { return 0; }
+            let elem = repr_type(module, raw_elem);
+            acc = js_combine_status(acc, js_scalar_status(elem));
+            if acc == 0 { return 0; }
+            index = index + 1;
+        }
+        return acc;
+    }
+    js_scalar_status(ty)
+}
+
+fn js_combine_status(a: U32, b: U32) -> U32 {
+    if (a & 1) == 0 || (b & 1) == 0 { 0u32 } else { 1u32 | ((a | b) & 2u32) }
+}
+
+fn js_discriminator_field(module: Words, field: U32) -> Bool {
+    let a = module[field];
+    let b = module[field + 1];
+    let first = if a <= b { a } else { b };
+    let stop = if a <= b { b } else { a };
+    stop - first == 3 && source_byte(first) == 116 && source_byte(first + 1) == 97 &&
+        source_byte(first + 2) == 103
+}
+
+fn js_collect_field_edges(module: Words, fields: U32, count: U32, edges: Words, status: U32,
+                          reject_discriminator: Bool) -> U32 {
+    var field = fields;
+    let end = fields + count * 4;
+    var acc = status;
+    while field < end {
+        if reject_discriminator && js_discriminator_field(module, field) { return 0; }
+        let raw_ty = module[field + 2];
+        if js_has_niche_zero(module, raw_ty) { return 0; }
+        let ty = repr_type(module, raw_ty);
+        if nominal_type(ty) {
+            let child = ty - 16384;
+            let cached = module[child + 17];
+            if cached != 0 {
+                acc = js_combine_status(acc, cached & 3);
+            } else {
+                edges.push(child);
+            }
+        } else {
+            acc = js_combine_status(acc, js_non_nominal_status(module, ty));
+        }
+        field = field + 4;
+    }
+    acc
+}
+
+fn js_discover_shape(module: Words, shape: U32, nodes: Words, edges: Words, next_index: U32) -> U32 {
+    let id = nodes.length / 7;
+    module[shape + 18] = id;
+    let edge_start = edges.length;
+    var status = 1u32;
+    if module[shape + 3] == 3 {
+        if (module[shape + 15] & SHAPE_HAS_OWNED_ARRAY) != 0 {
+            status = 0;
+        } else {
+            status = js_collect_field_edges(module, module[shape + 8], module[shape + 2], edges, status, false);
+        }
+    } else {
+        var variant = module[shape + 8];
+        var remaining = module[shape + 2];
+        while remaining != 0 {
+            status = js_collect_field_edges(module, variant + 6, module[variant + 3], edges, status,
+                                            module[variant + 2] == 2);
+            variant = module[variant + 4];
+            remaining = remaining - 1;
+        }
+    }
+    let edge_end = edges.length;
+    // 7 words per node: shape, index, low, on_stack, status, edge_cur, edge_end
+    nodes.push(shape);
+    nodes.push(next_index);
+    nodes.push(next_index);
+    nodes.push(1);
+    nodes.push(status);
+    nodes.push(edge_start);
+    nodes.push(edge_end);
+    id
+}
+
+// Walks the full reachable type graph (including boxed recursive back-edges)
+// iteratively using Tarjan's SCC algorithm and caches finalized status per
+// nominal shape in module[shape + 17] (4 | status), achieving O(V + E) total work.
+// Returns a bitmask: bit 0 = valid for wasm32-js, bit 1 = requires byte memory.
+fn js_inspect_type(module: Words, start_ty: U32) -> U32 {
+    if js_has_niche_zero(module, start_ty) { return 0; }
+    let eff_ty = repr_type(module, start_ty);
+    if !nominal_type(eff_ty) { return js_non_nominal_status(module, eff_ty); }
+    let start_shape = eff_ty - 16384;
+    let initial = module[start_shape + 17];
+    if initial != 0 { return initial & 3; }
+
+    let node_buf: Array<U32> = [0, 0, 0, 0, 0, 0, 0];
+    let nodes = &node_buf;
+    let edge_buf: Array<U32> = [];
+    let edges = &edge_buf;
+    let dfs_buf: Array<U32> = [];
+    let dfs = &dfs_buf;
+    let tarjan_buf: Array<U32> = [];
+    let tarjan = &tarjan_buf;
+
+    var next_index = 1u32;
+    let root_id = js_discover_shape(module, start_shape, nodes, edges, next_index);
+    next_index = next_index + 1;
+    dfs.push(root_id);
+    var dfs_top = 1u32;
+    tarjan.push(root_id);
+    var tarjan_top = 1u32;
+
+    while dfs_top != 0 {
+        let u_id = dfs[dfs_top - 1];
+        let u_off = u_id * 7;
+        let cur = nodes[u_off + 5];
+        if cur < nodes[u_off + 6] {
+            nodes[u_off + 5] = cur + 1;
+            let child = edges[cur];
+            let cached = module[child + 17];
+            if cached != 0 {
+                nodes[u_off + 4] = js_combine_status(nodes[u_off + 4], cached & 3);
+            } else {
+                let v_id = module[child + 18];
+                if v_id == 0 {
+                    let new_id = js_discover_shape(module, child, nodes, edges, next_index);
+                    next_index = next_index + 1;
+                    if dfs_top == dfs.length { dfs.push(new_id); } else { dfs[dfs_top] = new_id; }
+                    dfs_top = dfs_top + 1;
+                    if tarjan_top == tarjan.length { tarjan.push(new_id); } else { tarjan[tarjan_top] = new_id; }
+                    tarjan_top = tarjan_top + 1;
+                } else if nodes[v_id * 7 + 3] != 0 {
+                    let v_idx = nodes[v_id * 7 + 1];
+                    if v_idx < nodes[u_off + 2] { nodes[u_off + 2] = v_idx; }
+                }
+            }
+        } else {
+            dfs_top = dfs_top - 1;
+            if nodes[u_off + 2] == nodes[u_off + 1] {
+                var scc_status = 1u32;
+                var scan = tarjan_top;
+                while true {
+                    scan = scan - 1;
+                    let w_id = tarjan[scan];
+                    scc_status = js_combine_status(scc_status, nodes[w_id * 7 + 4]);
+                    if w_id == u_id { break; }
+                }
+                var finalize = scan;
+                while finalize < tarjan_top {
+                    let w_id = tarjan[finalize];
+                    let w_off = w_id * 7;
+                    nodes[w_off + 3] = 0;
+                    nodes[w_off + 4] = scc_status;
+                    module[nodes[w_off] + 17] = 4u32 | scc_status;
+                    finalize = finalize + 1;
+                }
+                tarjan_top = scan;
+            }
+            if dfs_top != 0 {
+                let p_id = dfs[dfs_top - 1];
+                let p_off = p_id * 7;
+                if nodes[u_off + 2] < nodes[p_off + 2] { nodes[p_off + 2] = nodes[u_off + 2]; }
+                nodes[p_off + 4] = js_combine_status(nodes[p_off + 4], nodes[u_off + 4]);
+            }
+        }
+    }
+
+    var clear = 7u32;
+    while clear < nodes.length {
+        module[nodes[clear] + 18] = 0;
+        clear = clear + 7;
+    }
+    module[start_shape + 17] & 3
+}
+
+fn js_type_valid(module: Words, ty: U32, _nesting: U32) -> Bool {
+    (js_inspect_type(module, ty) & 1) != 0
+}
+
+// Flat-table layouts stored in `module` by return-fact and argument-fact passes:
+// - pending body: [routine, patch, next, end, dep0, ...]
+// - replay patch: [prefix_src, prefix_len, suffix_src, suffix_len, mid_len, hdr0..2, mid...]
+// - arg facts:    [next, routine, exact_mask, (lo, hi) * arity, varying_mask]
+// - fwd edge:     [next, src_facts, src_ord, dst_facts, dst_ord]
+const PENDING_PATCH_OFF: U32 = 1
+const PENDING_END_OFF: U32 = 3
+const PENDING_DEPS_OFF: U32 = 4
+const ARG_FACT_ROUTINE_OFF: U32 = 1
+const ARG_FACT_EXACT_OFF: U32 = 2
+const ARG_FACT_VALS_OFF: U32 = 3
+const ARG_FACT_VAL_STRIDE: U32 = 2
+// A fact is a representative exact constant. RF_TOP (0) means varying and
+// RF_BOTTOM (1) means there has been no reachable return yet.
+fn intersect_return_fact(tape: Words, a: U32, b: U32) -> U32 {
+    if a == RF_BOTTOM { return b; }
+    if b == RF_BOTTOM || a == b { return a; }
+    if a == RF_TOP || b == RF_TOP || constant_bits_at(tape, a) != constant_bits_at(tape, b) { return RF_TOP; }
+    a
+}
+
+recursive fn collect_return_value(tape: Words, module: Words, row: U32, input: U32, nesting: U32, budget: Ref<U32>) -> U32 {
+    let node = unalias(tape, input);
+    let remaining = ref_get(budget);
+    if node <= RF_BOTTOM || nesting == 64 || remaining == 0 { return RF_TOP; }
+    ref_set(budget, remaining - 1);
+    let op = tape[node];
+    if op == OP_CONST { return node; }
+    if op == OP_CALL {
+        let callee = tape[node + 1];
+        if module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN || module[callee + MOD_FN_STATE] == MOD_FN_STATE_VARYING { return RF_TOP; }
+        if module[callee + MOD_FN_STATE] == MOD_FN_STATE_CONST {
+            return constant_node(tape, tape[node + 6], u32_pair(module[callee + MOD_FN_FOLD_LO], module[callee + MOD_FN_FOLD_HI]));
+        }
+        let dependency = module.length;
+        module.push(callee); module.push(module[row + MOD_FN_TYPE_INDEX]);
+        module[row + MOD_FN_TYPE_INDEX] = dependency;
+        return RF_BOTTOM;
+    }
+    if op != OP_PHI { return RF_TOP; }
+    var fact = RF_BOTTOM;
+    var incoming = false;
+    var move = tape[node + 1];
+    while move != 0 && fact != RF_TOP {
+        let e = tape[move + 4];
+        if e != 0 && tape[e] == OP_EDGE {
+            let value = unalias(tape, tape[move + 1]);
+            if value != node {
+                incoming = true;
+                fact = intersect_return_fact(tape, fact, collect_return_value(tape, module, row, value, nesting + 1, budget));
+            }
+        }
+        move = tape[move + 5];
+    }
+    if incoming { fact } else { RF_TOP }
+}
+
+fn collect_return_facts(tape: Words, module: Words, row: U32, tail: U32, control_returns: Bool) -> U32 {
+    let budget_cell: Array<U32> = [256];
+    let budget = &budget_cell[0];
+    var fact = if tail == 0 { RF_BOTTOM } else { collect_return_value(tape, module, row, tail, 0, budget) };
+    if control_returns {
+        let end = tape.length;
+        var at = TAPE_FIRST_ROW;
+        while at < end && fact != RF_TOP {
+            if tape[at] == OP_RETURN {
+                ref_set(budget, 256);
+                fact = intersect_return_fact(tape, fact, collect_return_value(tape, module, row, tape[at + 1], 0, budget));
+            }
+            at = at + TAPE_STRIDE;
+        }
+    }
+    if fact > RF_BOTTOM {
+        module[row + MOD_FN_FOLD_LO] = tape[fact + 1];
+        module[row + MOD_FN_FOLD_HI] = tape[fact + 2];
+    }
+    if fact == RF_TOP { return MOD_FN_STATE_VARYING; }
+    if module[row + MOD_FN_TYPE_INDEX] == 0 { return if fact > RF_BOTTOM { MOD_FN_STATE_CONST } else { MOD_FN_STATE_VARYING }; }
+    let head = module_info(module) + MOD_INFO_DEFERRED_RETURNS;
+    let equation = module.length;
+    module.push(row); module.push(module[head]);
+    module[head] = equation;
+    if fact > RF_BOTTOM { MOD_FN_STATE_DEFERRED_CONST } else { MOD_FN_STATE_DEFERRED_BOTTOM }
+}
+
+fn queue_pending_body(module: Words, routine: U32, tape: Words) -> U32 {
+    let head = module_info(module) + MOD_INFO_PENDING_BODIES;
+    let pending = module.length;
+    module.push(routine); module.push(0); module.push(module[head]); module.push(0);
+    var row = TAPE_FIRST_ROW;
+    let end = tape.length;
+    while row < end {
+        if tape[row] == OP_CALL {
+            let callee = tape[row + 1];
+            let st = module[callee + MOD_FN_STATE];
+            if module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN && st != MOD_FN_STATE_CONST && st != MOD_FN_STATE_VARYING {
+                module.push(callee);
+            }
+        }
+        row = row + TAPE_STRIDE;
+    }
+    module[pending + PENDING_END_OFF] = module.length;
+    module[head] = pending;
+    pending
+}
+
+// The header and changed middle are literals. The body prefix and suffix
+// are copied from the immutable final entry, which is live until emission.
+// Treat packed words as opaque so the oracle can use its own row codec.
+fn retain_replay(module: Words, routine: U32, pending: U32, original: Words) -> U32 {
+    var dep = pending + PENDING_DEPS_OFF;
+    while dep < module[pending + PENDING_END_OFF] {
+        let callee = module[dep];
+        if module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN && module[callee + MOD_FN_STATE] != MOD_FN_STATE_VARYING { break; }
+        dep = dep + 1;
+    }
+    if dep == module[pending + PENDING_END_OFF] { return 0; }
+    let final = module[routine + MOD_FN_BODY_STORE];
+    let words = original.length;
+    // Both codecs begin with result and row count. The production codec
+    // also has a byte count. Keep the first three words verbatim.
+    let header = 3u32;
+    let extent = if final == 0 { 0u32 } else { module.length - final };
+    var prefix = header;
+    while prefix < words && prefix < extent && original[prefix] == module[final + prefix] { prefix = prefix + 1; }
+    var suffix = 0u32;
+    while suffix < words - prefix && suffix < extent && extent - suffix > prefix &&
+          original[words - 1 - suffix] == module[final + extent - 1 - suffix] { suffix = suffix + 1; }
+    let patch = module.length;
+    module[pending + PENDING_PATCH_OFF] = patch;
+    module.push(final + header); module.push(prefix - header);
+    module.push(final + extent - suffix); module.push(suffix);
+    let middle = words - prefix - suffix;
+    module.push(middle);
+    copy_code_words(module, module.length, original, 0, header);
+    copy_code_words(module, module.length, original, prefix, middle);
+    0
+}
+
+fn argument_fact_candidate(tape: Words) -> Bool {
+    // Replaying these small scalar bodies can remove tests and division
+    // guards. With no calls or backedges it cannot add a call site.
+    if tape[2] != 0 || tape.length > 448 || (tape[6] & (TAPE_FLAG_IN_LOOP | TAPE_FLAG_LOOP_REWRITTEN)) != 0 { return false; }
+    var row = TAPE_FIRST_ROW;
+    while row < tape.length {
+        let op = tape[row];
+        if op == OP_BRANCH || op == OP_SELECT || (op >= OP_I32_DIV_S && op <= OP_I32_REM_U) || (op >= OP_I64_DIV_S && op <= OP_I64_REM_U) { return true; }
+        row = row + TAPE_STRIDE;
+    }
+    false
+}
+
+fn grow_private_argument_index(module: Words, routine: U32) -> Unit {
+    let info = module_info(module);
+    let old_cap = module[info + MOD_INFO_FACT_CAP];
+    if old_cap >= U32_BIT30 {
+        report_capacity_overflow(module, module[routine], module[routine + MOD_FN_NAME_END], CAP_TBL_PARAM_FACTS, old_cap);
+        assert(false);
+    }
+    let new_cap = old_cap * 2;
+    let new_index = module.length;
+    append_zero_words(module, new_cap);
+    let mask = new_cap - 1;
+    var f = module[info + MOD_INFO_PARAM_FACTS];
+    while f != 0 {
+        let r = module[f + ARG_FACT_ROUTINE_OFF];
+        var slot = r & mask;
+        while module[new_index + slot] != 0 {
+            slot = (slot + 1) & mask;
+        }
+        module[new_index + slot] = f;
+        f = module[f];
+    }
+    module[info + MOD_INFO_FACT_INDEX] = new_index;
+    module[info + MOD_INFO_FACT_CAP] = new_cap;
+}
+
+fn private_argument_record(module: Words, routine: U32) -> U32 {
+    let info = module_info(module);
+    let head = info + MOD_INFO_PARAM_FACTS;
+    var index = module[info + MOD_INFO_FACT_INDEX];
+    var capacity = module[info + MOD_INFO_FACT_CAP];
+    var slot = routine & (capacity - 1);
+    var probes = 0u32;
+    while module[index + slot] != 0 {
+        let facts = module[index + slot];
+        if module[facts + ARG_FACT_ROUTINE_OFF] == routine { return facts; }
+        probes = probes + 1;
+        if probes >= capacity / 2 {
+            grow_private_argument_index(module, routine);
+            index = module[info + MOD_INFO_FACT_INDEX];
+            capacity = module[info + MOD_INFO_FACT_CAP];
+            slot = routine & (capacity - 1);
+            probes = 0;
+            continue;
+        }
+        slot = (slot + 1) & (capacity - 1);
+    }
+    let facts = module.length;
+    module.push(module[head]);
+    module.push(routine);
+    module.push(0); // exact ordinals, followed by two words per argument
+    var ordinal = 0u32;
+    while ordinal < module[routine + MOD_FN_ARITY] {
+        module.push(0);
+        module.push(0);
+        ordinal = ordinal + 1;
+    }
+    module.push(0); // varying ordinals
+    module[head] = facts;
+    module[index + slot] = facts;
+    facts
+}
+
+fn varying_arguments(module: Words, facts: U32) -> U32 {
+    facts + ARG_FACT_VALS_OFF + ARG_FACT_VAL_STRIDE * module[module[facts + ARG_FACT_ROUTINE_OFF] + MOD_FN_ARITY]
+}
+
+// Each fact progresses from unseen to exact to varying, or from unseen
+// directly to varying. Keep exact bits separate from both states.
+fn merge_argument_fact(module: Words, facts: U32, ordinal: U32, bits: U64, known: Bool) -> Bool {
+    let bit = 1u32 << ordinal;
+    let varying = varying_arguments(module, facts);
+    if (module[varying] & bit) != 0 { return false; }
+    let exact = module[facts + ARG_FACT_EXACT_OFF];
+    let slot = facts + ARG_FACT_VALS_OFF + ARG_FACT_VAL_STRIDE * ordinal;
+    if known {
+        if (exact & bit) == 0 {
+            module[facts + ARG_FACT_EXACT_OFF] = exact | bit;
+            module[slot] = u32_low(bits);
+            module[slot + 1] = u32_high(bits);
+            return true;
+        }
+        if bits == u32_pair(module[slot], module[slot + 1]) { return false; }
+    }
+    module[facts + ARG_FACT_EXACT_OFF] = exact & (U32_MAX ^ bit);
+    module[varying] = module[varying] | bit;
+    true
+}
+
+fn record_argument_inputs(tape: Words, module: Words, caller: U32, callee: U32, first: U32) -> U32 {
+    let facts = private_argument_record(module, callee);
+    let arity = module[callee + MOD_FN_ARITY];
+    if is_address_taken(module, callee) {
+        var idx = 0u32;
+        while idx < arity && idx < 32 {
+            let _ = merge_argument_fact(module, facts, idx, 0u64, false);
+            idx = idx + 1;
+        }
+        return 0;
+    }
+    var link = first;
+    var ordinal = 0u32;
+    while ordinal < arity {
+        let value = unalias(tape, tape[link + 1]);
+        let op = tape[value];
+        if op == OP_CONST {
+            merge_argument_fact(module, facts, ordinal, constant_bits_at(tape, value), true);
+        } else if (op == OP_PARAM || op == OP_PARAM_U8) && can_trim_scalar_parameters(module, caller) {
+            if (module[varying_arguments(module, facts)] & (1u32 << ordinal)) == 0 {
+                let parent = private_argument_record(module, caller);
+                let head = module_info(module) + MOD_INFO_FORWARDED_PARAMS;
+                let equation = module.length;
+                module.push(module[head]);
+                module.push(parent);
+                module.push(tape[value + 1]);
+                module.push(facts);
+                module.push(ordinal);
+                module[head] = equation;
+                module[caller + MOD_FN_EFFECTS] = module[caller + MOD_FN_EFFECTS] | MOD_EFFECT_ARG_FORWARDED;
+            }
+        } else {
+            merge_argument_fact(module, facts, ordinal, 0, false);
+        }
+        link = tape[link + 2];
+        ordinal = ordinal + 1;
+    }
+    0
+}
+
+fn ret_fact_lookup(module: Words, routine: U32) -> U32 {
+    if routine == 0 { return 0; }
+    let info = module_info(module);
+    let base = module[info + MOD_INFO_RET_FACT_HASH];
+    if base == 0 { return 0; }
+    let mask = module[info + MOD_INFO_RET_FACT_CAP] - 1;
+    var slot = ((routine * BINDING_SALT_PRIME) ^ (routine >> 16)) & mask;
+    while true {
+        let at = base + slot * RF_HASH_STRIDE;
+        let key = module[at];
+        if key == 0 { return 0; }
+        if key == routine { return module[at + 1]; }
+        slot = (slot + 1) & mask;
+    }
+    0
+}
+
+fn rf_routine_map_put(table: Words, row: U32, value: U32) -> Unit {
+    let mask = (table.length >> 1) - 1;
+    var slot = ((row * BINDING_SALT_PRIME) ^ (row >> 16)) & mask;
+    while true {
+        let at = slot * RF_HASH_STRIDE;
+        if table[at] == 0 || table[at] == row {
+            table[at] = row;
+            table[at + 1] = value;
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+fn rf_routine_map_lookup(table: Words, row: U32) -> U32 {
+    if table.length == 0 || row == 0 { return 0; }
+    let mask = (table.length >> 1) - 1;
+    var slot = ((row * BINDING_SALT_PRIME) ^ (row >> 16)) & mask;
+    while true {
+        let at = slot * RF_HASH_STRIDE;
+        let key = table[at];
+        if key == 0 { return 0; }
+        if key == row { return table[at + 1]; }
+        slot = (slot + 1) & mask;
+    }
+    0
+}
+
+fn rf_unwrap_array_owner(tape: Words, node_in: U32) -> U32 {
+    var n = unalias(tape, node_in);
+    var steps = 0u32;
+    while n >= TAPE_FIRST_ROW && tape[n] == OP_RUNTIME_CALL && steps < 4 {
+        let svc = tape[n + 1] & RUNTIME_SVC_MASK;
+        if svc != SVC_ARRAY_BORROW && svc != SVC_VIEW_OPEN { break; }
+        let args = tape[n + 2];
+        if args == 0 { break; }
+        n = unalias(tape, tape[args + 1]);
+        steps = steps + 1;
+    }
+    n
+}
+
+fn rf_call_sret_distinct(tape: Words, call_row: U32, sret_h: U32) -> Bool {
+    var link = tape[call_row + 2];
+    if link == 0 { return false; }
+    while tape[link + 2] != 0 {
+        if rf_unwrap_array_owner(tape, tape[link + 1]) == sret_h { return false; }
+        link = tape[link + 2];
+    }
+    unalias(tape, tape[link + 1]) == sret_h
+}
+
+// Backend-agnostic exact segmented live ranges (lifetime holes), weighted
+// copy-affinity coalescing, and hot-loop coalescing/pressure diagnostics.
+//
+// All positions use compact half-row coordinates over the OP_DEBUG-free normalized tape:
+//   use_pos(cidx) = cidx * 2
+//   def_pos(cidx) = cidx * 2 + 1
+// Because debug metadata lives in a parallel side-table outside the SSA tape, every live-range
+// segment, coalescing decision, and home assignment is strictly invariant under
+// --opt=release vs --opt=release --debug-info=full (BUILD-04).
+//
+// Typed CFG, loop-nesting, and call-table context (backed by one flat Words buffer).
+struct SegLiveCtx {
+    n_rows: U32;
+    n_blks: U32;
+    n_cidx: U32;
+    result_node: U32;
+    row_cidx_off: U32;
+    row_blk_off: U32;
+    blk_start_off: U32;
+    blk_end_off: U32;
+    pred_head_off: U32;
+    pred_blk_off: U32;
+    pred_next_off: U32;
+    lnest_off: U32;
+    calls_off: U32;
+    calls_len: U32;
+    target: U32;
+    data: Words;
+}
+
+fn sl_is_call_row(tape: Words, row: U32) -> Bool {
+    let op = tape[row];
+    op == OP_CALL || op == OP_OBJECT_ELIDED || op == OP_OBJECT_ALLOC || op == OP_OBJECT_REPLACE ||
+        (op >= OP_SCRATCH_MARK && op <= OP_SCRATCH_RESTORE) || op == OP_OBJECT_REGION ||
+        byte_reduce_opcode(op) || native_call_like_op(op)
+}
+
+fn sl_add_pred(data: Words, ph_off: U32, pred_blk: Words, pred_next: Words, target_blk: U32, from_blk: U32) -> Unit {
+    var cur = data[ph_off + target_blk];
+    while cur != 0 {
+        if pred_blk[cur - 1] == from_blk { return; }
+        cur = pred_next[cur - 1];
+    }
+    let nid = pred_blk.length + 1;
+    pred_blk.push(from_blk);
+    pred_next.push(data[ph_off + target_blk]);
+    data[ph_off + target_blk] = nid;
+}
+
+// Build CFG, compact row indices, loop nesting, and sorted call positions.
+fn sl_build_cfg(tape: Words, result_node: U32, target: U32, data: Words) -> SegLiveCtx {
+    let end = tape.length;
+    let n_rows = row_index(end);
+
+    let row_cidx_off = data.length;
+    append_zero_words(data, n_rows + 1);
+    let row_blk_off = data.length;
+    append_zero_words(data, n_rows + 1);
+
+    let bstart_buf: Array<U32> = [];
+    let bend_buf: Array<U32> = [];
+    let loops_buf: Array<U32> = [];
+    let calls_buf: Array<U32> = [];
+    let bstart = &bstart_buf;
+    let bend = &bend_buf;
+    let loops = &loops_buf;
+    let calls = &calls_buf;
+
+    // Block 0 is the entry block (starts at first non-debug row).
+    bstart.push(1u32);
+    bend.push(1u32);
+    var cur_blk = 0u32;
+    var cur_cidx = 0u32;
+    var row = 7u32;
+    var ri = 1u32;
+    while row < end {
+        let op = tape[row];
+        cur_cidx = cur_cidx + 1;
+        if op == OP_BLOCK {
+            if cur_cidx > 1 {
+                cur_blk = cur_blk + 1;
+                bstart.push(cur_cidx);
+                bend.push(cur_cidx);
+            } else {
+                bstart[0] = cur_cidx;
+                bend[0] = cur_cidx;
+            }
+            if tape[row + 2] > row {
+                loops.push(row);
+                loops.push(tape[row + 2]);
+            }
+        } else {
+            if cur_cidx > bend[cur_blk] { bend[cur_blk] = cur_cidx; }
+            if op == OP_EDGE && tape[row + 2] < row && tape[row + 2] >= 7 && tape[tape[row + 2]] == OP_BLOCK {
+                loops.push(tape[row + 2]);
+                loops.push(row);
+            }
+            if sl_is_call_row(tape, row) {
+                calls.push(cur_cidx);
+            }
+        }
+        data[row_cidx_off + ri] = cur_cidx;
+        data[row_blk_off + ri] = cur_blk;
+        row = row + 7;
+        ri = ri + 1;
+    }
+    let n_blks = bstart.length;
+
+    let bstart_off = data.length;
+    append_zero_words(data, n_blks);
+    let _ = copy_code_words(data, bstart_off, bstart, 0, n_blks);
+    let bend_off = data.length;
+    append_zero_words(data, n_blks);
+    let _ = copy_code_words(data, bend_off, bend, 0, n_blks);
+
+    let pred_head_off = data.length;
+    append_zero_words(data, n_blks);
+
+    let pblk_buf: Array<U32> = [];
+    let pnext_buf: Array<U32> = [];
+    let pblk = &pblk_buf;
+    let pnext = &pnext_buf;
+
+    // Second pass: record CFG edges (OP_EDGE, OP_BRANCH, and fallthrough between blocks).
+    var blk_terminated = false;
+    var active_blk = 0u32;
+    var cbatch = 7u32;
+    while cbatch < end {
+        var cmask = tape_row_mask(tape, cbatch, MASK_OP_CFG_TERM, 0u64, U32_MAX);
+        row = cbatch;
+        while cmask != 0 {
+            if (cmask & 1) != 0 {
+                let op = tape[row];
+                let b = data[row_blk_off + row_index(row)];
+                if b != active_blk {
+                    if !blk_terminated {
+                        sl_add_pred(data, pred_head_off, pblk, pnext, b, active_blk);
+                    }
+                    var fb = active_blk + 1;
+                    while fb < b {
+                        sl_add_pred(data, pred_head_off, pblk, pnext, fb + 1, fb);
+                        fb = fb + 1;
+                    }
+                    active_blk = b;
+                    blk_terminated = false;
+                }
+                if !blk_terminated {
+                    if op == OP_EDGE {
+                        let tgt = tape[row + 2];
+                        if tgt >= 7 && tgt < end {
+                            let tb = data[row_blk_off + row_index(tgt)];
+                            sl_add_pred(data, pred_head_off, pblk, pnext, tb, b);
+                        }
+                        blk_terminated = true;
+                    } else if op == OP_BRANCH {
+                        let t1 = tape[row + 2];
+                        let t2 = tape[row + 6];
+                        if t1 >= 7 && t1 < end {
+                            sl_add_pred(data, pred_head_off, pblk, pnext, data[row_blk_off + row_index(t1)], b);
+                        }
+                        if t2 >= 7 && t2 < end {
+                            sl_add_pred(data, pred_head_off, pblk, pnext, data[row_blk_off + row_index(t2)], b);
+                        }
+                        blk_terminated = true;
+                    } else if op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE {
+                        blk_terminated = true;
+                    }
+                }
+            }
+            cmask = cmask >> 1;
+            row = row + 7;
+        }
+        cbatch = cbatch + ROW_MASK_BATCH_WORDS;
+    }
+
+    let pblk_off = data.length;
+    if pblk.length != 0 {
+        append_zero_words(data, pblk.length);
+        let _ = copy_code_words(data, pblk_off, pblk, 0, pblk.length);
+    }
+    let pnext_off = data.length;
+    if pnext.length != 0 {
+        append_zero_words(data, pnext.length);
+        let _ = copy_code_words(data, pnext_off, pnext, 0, pnext.length);
+    }
+
+    // Deduplicated integer loop nesting depth per tape row index (0 outside loops, 1, 2, ...).
+    var lnest_off = 0u32;
+    if loops.length != 0 {
+        lnest_off = data.length;
+        tidx_build_loop_depth(loops, n_rows, data);
+    }
+
+    let calls_off = data.length;
+    if calls.length != 0 {
+        append_zero_words(data, calls.length);
+        let _ = copy_code_words(data, calls_off, calls, 0, calls.length);
+    }
+    SegLiveCtx::{
+        n_rows: n_rows;
+        n_blks: n_blks;
+        n_cidx: cur_cidx;
+        result_node: result_node;
+        row_cidx_off: row_cidx_off;
+        row_blk_off: row_blk_off;
+        blk_start_off: bstart_off;
+        blk_end_off: bend_off;
+        pred_head_off: pred_head_off;
+        pred_blk_off: pblk_off;
+        pred_next_off: pnext_off;
+        lnest_off: lnest_off;
+        calls_off: calls_off;
+        calls_len: calls.length;
+        target: target;
+        data: data
+    }
+}
+
+fn tidx_build_loop_depth(loops: Words, n_rows: U32, out_depth: Words) -> Unit {
+    if loops.length == 0 { return; }
+    let max_be_buf: Array<U32> = [];
+    let max_be = &max_be_buf;
+    append_zero_words(max_be, n_rows);
+    var li = 0u32;
+    while li < loops.length {
+        let lhi = loops[li] / 7;
+        let lb = loops[li + 1];
+        if lhi < n_rows && lb > max_be[lhi] { max_be[lhi] = lb; }
+        li = li + 2;
+    }
+    let base = out_depth.length;
+    append_zero_words(out_depth, n_rows + 1);
+    var hri = 1u32;
+    while hri < n_rows {
+        let lb = max_be[hri];
+        if lb != 0 {
+            let le_i = lb / 7;
+            out_depth[base + hri] = out_depth[base + hri] + 1;
+            if le_i + 1 < n_rows { out_depth[base + le_i + 1] = out_depth[base + le_i + 1] - 1; }
+        }
+        hri = hri + 1;
+    }
+    var acc = 0u32;
+    var ri = 0u32;
+    while ri < n_rows {
+        acc = acc + out_depth[base + ri];
+        out_depth[base + ri] = acc;
+        ri = ri + 1;
+    }
+}
+
+fn native_contains_row(rows: Words, target: U32) -> Bool {
+    var i = 0u32;
+    while i < rows.length {
+        if rows[i] == target { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+fn native_callee_svc_mask_ok(module: Words, callee: U32, allow_mask: U32, require_analyzed: Bool) -> Bool {
+    if module[callee + 3] == CALLEE_KIND_EXTERN { return ro_stdlib_extern(module, callee); }
+    let deny_mask = U32_MAX ^ allow_mask;
+    if (require_analyzed && module[callee + 6] < 2) ||
+        (module[callee + 22] & CALLEE_MUT_FLAGS_MASK) != 0 { return false; }
+    if (module[callee + 14] & deny_mask) != 0 { return false; }
+    if module[callee + 8] == 0 { return true; }
+    let chk_nr = allow_mask == X86_NON_RESIZE_SVC_ALLOW_MASK;
+    let chk_ns = allow_mask == X86_NON_SHRINK_SVC_ALLOW_MASK;
+    let seen_buf: Array<U32> = [];
+    let seen = &seen_buf;
+    seen.push(callee);
+    var head = 0u32;
+    while head < seen.length {
+        let cur = seen[head];
+        head = head + 1;
+        var edge = module[cur + 8];
+        while edge != 0 {
+            let sub = module[edge];
+            let skind = module[sub + 3];
+            if skind == CALLEE_KIND_EXTERN {
+                if !ro_stdlib_extern(module, sub) { return false; }
+            } else {
+                let ssumm = module[sub + 22];
+                if (require_analyzed && module[sub + 6] < 2) ||
+                    (ssumm & CALLEE_MUT_FLAGS_MASK) != 0 ||
+                    (module[sub + 14] & deny_mask) != 0 { return false; }
+                if chk_nr && (ssumm & DECL_NR_CHECKED_BIT) != 0 && (ssumm & DECL_NR_OK_BIT) == 0 { return false; }
+                if chk_ns && (ssumm & DECL_NS_CHECKED_BIT) != 0 && (ssumm & DECL_NS_OK_BIT) == 0 { return false; }
+                if !native_contains_row(seen, sub) {
+                    if seen.length >= X86_NON_RESIZE_BFS_LIMIT { return false; }
+                    seen.push(sub);
+                }
+            }
+            edge = module[edge + 1];
+        }
+    }
+    true
+}
+
+fn native_non_resizing_callee(module: Words, callee: U32) -> Bool {
+    let kind = module[callee + 3];
+    if kind == CALLEE_KIND_EXTERN { return ro_stdlib_extern(module, callee); }
+    if total_leaf(module, callee) { return true; }
+    let summ = module[callee + 22];
+    if (summ & DECL_NR_CHECKED_BIT) != 0 { return (summ & DECL_NR_OK_BIT) != 0; }
+    let ok = native_callee_svc_mask_ok(module, callee, X86_NON_RESIZE_SVC_ALLOW_MASK, false);
+    if module[callee + 6] >= 2 {
+        let bits = if ok { DECL_NR_CHECKED_BIT | DECL_NR_OK_BIT | DECL_NS_CHECKED_BIT | DECL_NS_OK_BIT } else { DECL_NR_CHECKED_BIT };
+        module[callee + 22] = module[callee + 22] | bits;
+    }
+    ok
+}
+

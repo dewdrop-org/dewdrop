@@ -4,7 +4,7 @@ import Std
 # Native scalar stack homes
 
 This is the memory arm of native_slot and native_spill in
-self_host/native_machine.dew, with x86_slot, arm_slot and rv_slot in their
+self_host/30_backends/native_machine.dew, with x86_slot, arm_slot and rv_slot in their
 respective backend files. A home reaching this path has already been
 classified as a stack home. Prologue layout uses the actual allocated
 home count, including the reduced x86 count where the compiler selects

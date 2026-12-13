@@ -4,7 +4,7 @@ namespace Dewdrop.Relation
 
 /-!
 This models the mask operations and early returns in `relation_test` in
-`self_host/range_proofs.dew`. The inputs are the normalized integer comparisons
+`self_host/10_frontend/range_proofs.dew`. The inputs are the normalized integer comparisons
 for the queried operand pair, in scope-chain order. The model assumes that the
 tape walker identifies the correct pair, direction, branch truth and integer
 order for each fact.

@@ -1,6 +1,6 @@
 import Std
 
-/-! Models of the integer encodings used by `self_host/riscv64.dew`.
+/-! Models of the integer encodings used by `self_host/30_backends/riscv64.dew`.
 The field layouts and register effects follow the RISC-V unprivileged ISA,
 RV32I and RV64I base integer instruction sets. Registers here are five-bit
 indices. The encoder callers supply fields at their declared widths. -/

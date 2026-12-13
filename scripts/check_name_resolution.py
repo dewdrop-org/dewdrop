@@ -463,28 +463,28 @@ def link(platform, artifact, destination, runtime_compiler, *, compiler_host=Fal
 
 
 def build_collision_compiler(work, compiler, arch, platform):
-    module = work / "module.dew"
-    original = (ROOT / "self_host" / module.name).read_text(encoding="utf-8")
+    module = work / "module_eval.dew"
+    original = (ROOT / "self_host" / "10_frontend" / module.name).read_text(encoding="utf-8")
     for suffix, word_type in (("", "U32"), ("64", "U64")):
         declaration = f'fn source_name_hash{suffix}(first: U32, stop: U32) -> {word_type} = "dh_source_name_hash{suffix}";'
         original = replace_once(original, declaration, declaration.replace("fn source_", "fn resolution_real_", 1))
     module.write_text(original + HASH_OVERRIDE, encoding="utf-8")
 
     freestanding = work / "freestanding.dew"
-    original = (ROOT / "self_host" / freestanding.name).read_text(encoding="utf-8")
+    original = (ROOT / "self_host" / "10_frontend" / freestanding.name).read_text(encoding="utf-8")
     raw_declaration = "fn raw_symbol_hash64(first: U32, stop: U32) -> U64 {"
     freestanding.write_text(replace_once(original, raw_declaration, raw_declaration + RAW_HASH_OVERRIDE),
                             encoding="utf-8")
 
     generics = work / "generic_types.dew"
-    original = (ROOT / "self_host" / generics.name).read_text(encoding="utf-8")
+    original = (ROOT / "self_host" / "10_frontend" / generics.name).read_text(encoding="utf-8")
     hash_declaration = "fn type_instance_hash(template: U32, arguments: Words) -> U32 {"
     generics.write_text(replace_once(original, hash_declaration,
                                     hash_declaration.replace("fn ", "fn resolution_real_", 1))
                         + INSTANCE_HASH_OVERRIDE, encoding="utf-8")
 
     dump = work / "ir_dump.dew"
-    original = (ROOT / "self_host" / dump.name).read_text(encoding="utf-8")
+    original = (ROOT / "self_host" / "20_midend" / dump.name).read_text(encoding="utf-8")
     dump_declaration = "fn emit_ir(module: Words, routines: Words, root_end: U32, user_source_end: U32, show_guards: Bool) -> U32 {"
     dump.write_text(replace_once(original, dump_declaration,
                                 dump_declaration + "\n    resolution_dump_instance_table(module);")

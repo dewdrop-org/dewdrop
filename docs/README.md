@@ -58,7 +58,7 @@ Alongside the human-readable guides above, this repository maintains normative t
 | [Dew Language Specification](dew-syntax.md) | Normative grammar, type system, `local` visibility, `&T` shorthand, memory model, ABI rules, limits, and native/kernel primitives. |
 | [CLI Specification](cli.md) | Canonical `dew` subcommands, standalone binaries (`dewlink`, `dewtest`, `dewbench`, `dewfmt`, `dewbug`, `dewdis`, `dewpkg`), flags, exit codes, and `dew.json` discovery. |
 | [Self-Host Compiler Notes](self-host.md) | Self-hosted compiler build, 3 native 4-phase backward emitters, unified `VEC_PLAN`, IR verifier/fuzzers, release stripping, coverage summary, and fixed-point verification. |
-| [IR SSA Tape Opcodes](ir-opcodes.md) | Authoritative 7-word SSA tape opcodes (`self_host/ir_opcodes.dew`), parallel debug side-table, and `dew dump ir` disassembly format. |
+| [IR SSA Tape Opcodes](ir-opcodes.md) | Authoritative 7-word SSA tape opcodes (`self_host/00_schema/ir_opcodes.dew`), parallel debug side-table, and `dew dump ir` disassembly format. |
 | [Mid-End `VEC_PLAN` IR](internals/vec-plan-ir.md) | Unified `TargetProfile`-gated auto-vectorization DAG IR and 4-ISA lowering (`x86_64`, `aarch64`, `riscv64`, `wasm32`). |
 | [Runtime Specification & Platform Contract](runtime.md) | `freestanding;` ABI, `dew.raw`/`dew.platform`/`dew.address`, atomics, per-hart scratch context, profile-configurable caps, OS syscall tables, scoped task executor, linking, target support matrix, and performance measurements. |
 | [Native ABI Specification](native-abi.md) | Native scalar/aggregate layouts (`#repr`, `#align`), zero-niche `Option<T>`, ELF64 static sections, and bare-metal kernel profile (`-Dos=none -Dprofile=kernel`). |

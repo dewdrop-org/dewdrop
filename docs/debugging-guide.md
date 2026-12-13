@@ -199,14 +199,14 @@ Release debug builds emit byte-identical executable sections to `--debug-info=no
 
 ### 4.6 Debugging the Self-Hosted Compiler (`self_host/`)
 
-Build a debuggable `dewdrop-dew` that retains original `self_host/*.dew` paths:
+Build a debuggable `dewdrop-dew` that retains original `self_host/` paths:
 
 ```sh
 build/dew self-host linux-x86_64 build/debug/dewdrop-dew \
   --compiler build/dewdrop-dew --opt debug --debug-info full --debug-runtime inspect
 ```
 
-Set breakpoints directly in `self_host/module.dew` (or any other `self_host/` file) and inspect compiler state with `dewbug`.
+Set breakpoints directly in `self_host/40_driver/module.dew` (or any other `self_host/` file) and inspect compiler state with `dewbug`.
 
 ---
 

@@ -7,7 +7,7 @@ Executable semantics for the visible scalar CFG in `--dump-ir --no-optimize`.
 Register and block names are the Nat IDs printed in the dump. Jump arguments
 are evaluated in the predecessor environment before any target parameters
 are written, matching the block parameters and edge arguments in
-`self_host/ir_dump.dew`. One step evaluates one block. Backedges use the same
+`self_host/20_midend/ir_dump.dew`. One step evaluates one block. Backedges use the same
 transfer operation as forward jumps, and fuel bounds the number of blocks
 evaluated.
 

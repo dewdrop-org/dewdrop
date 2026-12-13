@@ -4,7 +4,7 @@ import Dewdrop.ScalarSourceText
 namespace Dewdrop.IdentifierHash
 
 /-!
-`bind_scalar` in `self_host/scalar_tape.dew` saves source offsets in the binding
+`bind_scalar` in `self_host/10_frontend/scalar_tape.dew` saves source offsets in the binding
 row, hashes the name, and prepends a link when its bucket is occupied.
 `local_binding_hash` checks the bucket generation. Previously both the direct
 entry and `local_binding_chain` selected the first stored 64-bit hash equal to

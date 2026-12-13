@@ -6,7 +6,7 @@ open Dewdrop.Relation
 
 /-!
 The sign, exponent and fraction geometry used by `fp_compare` and
-`fp_quiet_comparison` in self_host/float_bits.dew. F32 inputs are the
+`fp_quiet_comparison` in self_host/10_frontend/float_bits.dew. F32 inputs are the
 zero-extended 32-bit tape constants. A finite number is interpreted as an
 exact signed integer multiple of the format's least positive subnormal.
 The two infinities get ordered markers outside the finite range. NaNs are

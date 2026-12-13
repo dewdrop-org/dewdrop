@@ -218,7 +218,7 @@ def fixtures(work):
 
 def build_traced(work, compiler, arch, clang, cases):
     main = work / "main.dew"
-    original = (ROOT / "self_host" / "main.dew").read_text(encoding="utf-8")
+    original = (ROOT / "self_host" / "40_driver" / "main.dew").read_text(encoding="utf-8")
     site = "    if limit == 4294967295u32 { return 2; }"
     if original.count(site) != 1:
         raise ValueError("expected the production compiler source-initialization check")

@@ -4,8 +4,8 @@ import Dewdrop.Lexer
 # Hash directive extents and name-token classification
 
 This models the hash branch of `lexeme_end` and the token predicates in
-`self_host/lexer.dew`. The matching word's byte-by-byte comparison is
-`feature_word` in `self_host/features.dew`. Offset arithmetic assumes the
+`self_host/10_frontend/lexer.dew`. The matching word's byte-by-byte comparison is
+`feature_word` in `self_host/10_frontend/features.dew`. Offset arithmetic assumes the
 caller's ordered, representable range. Parsing directive arguments and the
 parser's other reserved identifiers are separate.
 -/

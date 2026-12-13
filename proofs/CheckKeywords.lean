@@ -5,7 +5,7 @@ import Lean.Elab.Command
 open Lean Elab Command
 
 run_cmd do
-  let opcodeSource ← IO.FS.readFile "../self_host/ir_opcodes.dew"
+  let opcodeSource ← IO.FS.readFile "../self_host/00_schema/ir_opcodes.dew"
   let expected := ["let", "var", "while", "break", "continue", "return", "guard",
     "if", "match", "unsafe", "null", "true", "false", "join"]
   let profiles := [("const HASH_KW_", false), ("const KEY_KW_", true)]

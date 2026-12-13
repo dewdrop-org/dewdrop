@@ -2,7 +2,7 @@ import Dewdrop.TapeCompaction
 import Dewdrop.AxiomAudit
 
 /-!
-The forward word-copy pass of `compact_cached_tape` in `self_host/module.dew`.
+The forward word-copy pass of `compact_cached_tape` in `self_host/40_driver/module.dew`.
 `TapeCompaction.Plan` gives the results of the pin checks and tombstone scans.
 A singleton uses the current memory at each of its seven loads. A scanned
 run emits a planner barrier and zero payload before advancing past the entire

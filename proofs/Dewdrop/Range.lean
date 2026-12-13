@@ -2,7 +2,7 @@ import Std
 
 namespace Dewdrop
 
-/-- The Boolean test in `self_host/range_proofs.dew`, including its raw opcode default. -/
+/-- The Boolean test in `self_host/10_frontend/range_proofs.dew`, including its raw opcode default. -/
 def rangeImplies (op : UInt32) (bound lower upper : UInt64) : Bool :=
   if upper < lower then true
   else

@@ -1,8 +1,8 @@
 # Mid-End Vector Loop Plan IR (`VEC_PLAN`)
 
 > **Status:** Normative internal specification (introduced in **PR-26**, Wave 4 foundation; **PR-27** x86-64 AVX2/FMA/SSE2, **PR-28** AArch64 NEON, **PR-29** RV64 RVV 1.0, and **PR-37** Wasm32 SIMD128 cutovers all landed).
-> **Implementation:** `self_host/vec_loop_plan.dew` (generic DAG recognizer + validator), `self_host/vec_idioms.dew` (opt-in bounded domain idioms), `self_host/native_ssa_opt.dew` (`TargetProfile` vector capabilities & cost model), and `self_host/ir_opcodes.dew` (shared schema constants).
-> **Consumers:** Thin per-ISA emitters: **PR-27** (`self_host/x86_vec_emit.dew`, x86-64 AVX2/FMA + SSE2 — **landed**), **PR-28** (`self_host/aarch64_vec_emit.dew`, AArch64 NEON — **landed**), **PR-29** (`self_host/rv64_vec_emit.dew`, RV64 RVV 1.0 — **landed**), and **PR-37** (`self_host/wasm_vec_emit.dew`, Wasm32 SIMD128 — **landed**).
+> **Implementation:** `self_host/20_midend/vec_loop_plan.dew` (generic DAG recognizer + validator), `self_host/20_midend/vec_idioms.dew` (opt-in bounded domain idioms), `self_host/20_midend/native_ssa_opt.dew` (`TargetProfile` vector capabilities & cost model), and `self_host/00_schema/ir_opcodes.dew` (shared schema constants).
+> **Consumers:** Thin per-ISA emitters: **PR-27** (`self_host/30_backends/x86_vec_emit.dew`, x86-64 AVX2/FMA + SSE2 — **landed**), **PR-28** (`self_host/30_backends/aarch64_vec_emit.dew`, AArch64 NEON — **landed**), **PR-29** (`self_host/30_backends/rv64_vec_emit.dew`, RV64 RVV 1.0 — **landed**), and **PR-37** (`self_host/30_backends/wasm_vec_emit.dew`, Wasm32 SIMD128 — **landed**).
 
 ---
 
@@ -16,17 +16,17 @@ Before PR-26, auto-vectorization lived entirely inside target-specific machine-c
 | `self_host/native_vec_loops_ext.dew` | 4,026 | 194 KB | 9 | Extended x86-64-v3 passes (Passes 7–15) |
 | `self_host/aarch64_vec_loops.dew` | 3,244 | 159 KB | 8 | AArch64 128-bit NEON recognizers & emitters |
 | `self_host/rv64_vec_loops.dew` | 934 | 51 KB | 1 | RV64 `-Drvv=true` RVV 1.0 recognizer & emitter |
-| `self_host/native_map.dew` | 2,127 | 100 KB | 2 | x86-64 integer map & find-element prefixes |
-| `self_host/loop_vector_reduction.dew` | 398 | 20 KB | 2 | Early SSA tape rewrite for fixed U64x4 reductions & matching-index sums |
+| `self_host/30_backends/native_map.dew` | 2,127 | 100 KB | 2 | x86-64 integer map & find-element prefixes |
+| `self_host/10_frontend/loop_vector_reduction.dew` | 398 | 20 KB | 2 | Early SSA tape rewrite for fixed U64x4 reductions & matching-index sums |
 | **Total** | **29,559** | **1,402 KB** | **55** | **Duplicated recognition + interleaved emission** |
 
 ### Cross-Backend Leakage Eliminated by the Mid-End Split
 
-Because there was no target-neutral loop recognizer, the former `aarch64_vec_loops.dew` imported 14 `x86_*` helpers from the former `native_vec_loops.dew` and the former `rv64_vec_loops.dew` imported 2 `x86_*` and 4 `arm_*` helpers (tracked in `LEGACY_CROSS_BACKEND_ALLOWLIST` in `scripts/check_backend_isolation.py`). Both `self_host/vec_loop_plan.dew` and `self_host/vec_idioms.dew`—as well as all four thin emitters (`self_host/x86_vec_emit.dew`, `self_host/aarch64_vec_emit.dew`, `self_host/rv64_vec_emit.dew`, and `self_host/wasm_vec_emit.dew`)—are **strictly backend-isolated**: zero cross-backend symbol references, enforced by `just check-backend-isolation` (all legacy vector-loop allowlist entries were removed once PR-27, PR-28, and PR-29 landed).
+Because there was no target-neutral loop recognizer, the former `aarch64_vec_loops.dew` imported 14 `x86_*` helpers from the former `native_vec_loops.dew` and the former `rv64_vec_loops.dew` imported 2 `x86_*` and 4 `arm_*` helpers (tracked in `LEGACY_CROSS_BACKEND_ALLOWLIST` in `scripts/check_backend_isolation.py`). Both `self_host/20_midend/vec_loop_plan.dew` and `self_host/20_midend/vec_idioms.dew`—as well as all four thin emitters (`self_host/30_backends/x86_vec_emit.dew`, `self_host/30_backends/aarch64_vec_emit.dew`, `self_host/30_backends/rv64_vec_emit.dew`, and `self_host/30_backends/wasm_vec_emit.dew`)—are **strictly backend-isolated**: zero cross-backend symbol references, enforced by `just check-backend-isolation` (all legacy vector-loop allowlist entries were removed once PR-27, PR-28, and PR-29 landed).
 
 ### Complete Inventory of Existing Loop Recognizers & Classification
 
-Every existing recognizer across all four backend files and `native_map.dew` is mapped below to either a **generic composable `VEC_PLAN` family** (in `self_host/vec_loop_plan.dew`) or an **explicitly bounded opt-in idiom** (in `self_host/vec_idioms.dew`):
+Every existing recognizer across all four backend files and `native_map.dew` is mapped below to either a **generic composable `VEC_PLAN` family** (in `self_host/20_midend/vec_loop_plan.dew`) or an **explicitly bounded opt-in idiom** (in `self_host/20_midend/vec_idioms.dew`):
 
 | Existing Recognizer(s) | ISA(s) Today | PR-26 Target Home | Plan Family / Idiom | Notes |
 | --- | --- | --- | --- | --- |
@@ -55,7 +55,7 @@ Every existing recognizer across all four backend files and `native_map.dew` is 
 
 ## 2. `TargetProfile` Parameterization & Cost Model
 
-All legality and profitability decisions are parameterized by a single zero-allocation scalar `TargetProfile` (`type TargetProfile = U64`, defined in `self_host/native_ssa_opt.dew`):
+All legality and profitability decisions are parameterized by a single zero-allocation scalar `TargetProfile` (`type TargetProfile = U64`, defined in `self_host/20_midend/native_ssa_opt.dew`):
 
 ### Bit Layout (`U64`)
 
@@ -112,7 +112,7 @@ Every recognized vector loop plan is stored in a flat, packed `Words` (`Ref<Arra
 
 ### Canonical `VEC_PLAN_*` Node Kinds
 
-Node kinds `1..11` intentionally preserve exact numerical compatibility with the legacy x86-64 `VEC_PLAN_*` constants (formerly in `native_vec_loops.dew`, now canonically owned by `self_host/ir_opcodes.dew`), while `12..21` complete the ISA-neutral mid-end vocabulary. Nodes marked **(reserved)** are defined in the schema and accepted by `vec_plan_validate`, while all other nodes are actively emitted by `self_host/vec_loop_plan.dew` and consumed by the 4-ISA emitters:
+Node kinds `1..11` intentionally preserve exact numerical compatibility with the legacy x86-64 `VEC_PLAN_*` constants (formerly in `native_vec_loops.dew`, now canonically owned by `self_host/00_schema/ir_opcodes.dew`), while `12..21` complete the ISA-neutral mid-end vocabulary. Nodes marked **(reserved)** are defined in the schema and accepted by `vec_plan_validate`, while all other nodes are actively emitted by `self_host/20_midend/vec_loop_plan.dew` and consumed by the 4-ISA emitters:
 
 | ID | Constant | Semantics | Node Layout `[kind, dst_vreg, a1, a2]` |
 | ---: | --- | --- | --- |
@@ -136,7 +136,7 @@ Node kinds `1..11` intentionally preserve exact numerical compatibility with the
 | `18` | `VEC_PLAN_CMP` | General typed vector comparison producing lane mask (`VEC_CMP_EQ=0`, `NE=1`, `LT_S=2`, `LT_U=3`, `LE_S=4`, `LE_U=5`, `GT_S=6`, `GT_U=7`, `GE_S=8`, `GE_U=9`) | `dst = mask_vreg`, `a1 = cmp_pred \| (elem_scale << 8) \| (is_fp << 12)`, `a2 = lhs_vreg \| (rhs_vreg << 8)` |
 | `19` | `VEC_PLAN_GATHER` | Indexed gather load `stream[idx_vreg]` (only legal when `target_profile_has_gather(prof)`) | `dst = vreg`, `a1 = sid \| (elem_scale << 8)`, `a2 = idx_vreg \| (idx_scale << 8)` |
 | `20` | `VEC_PLAN_PRED_COUNT` | Predicated match count update (`acc += popcount(mask)`) | `dst = acc_idx`, `a1 = pred_kind \| (elem_scale << 8)`, `a2 = mask_vreg` |
-| `21` | `VEC_PLAN_IDIOM` | Bounded opt-in domain idiom from `self_host/vec_idioms.dew` | `dst = 0`, `a1 = idiom_kind`, `a2 = aux_count` |
+| `21` | `VEC_PLAN_IDIOM` | Bounded opt-in domain idiom from `self_host/20_midend/vec_idioms.dew` | `dst = 0`, `a1 = idiom_kind`, `a2 = aux_count` |
 
 ### Canonical Reduction Kinds (`VEC_RED_*`) and Flags
 
@@ -304,8 +304,8 @@ Every `VEC_PLAN` executes as a **guarded pre-loop fast path** immediately before
                          |
                          v
        vec_loop_plan_build_function(tape, tidx, prof, vplans)
-         |-- Generic DAG recognizer (`self_host/vec_loop_plan.dew`)
-         |-- Optional bounded idioms (`self_host/vec_idioms.dew`)
+         |-- Generic DAG recognizer (`self_host/20_midend/vec_loop_plan.dew`)
+         |-- Optional bounded idioms (`self_host/20_midend/vec_idioms.dew`)
          +-- Self-validator (`vec_plan_table_validate`, active under `--verify-ir`)
                          |
                          v
@@ -318,19 +318,19 @@ Every `VEC_PLAN` executes as a **guarded pre-loop fast path** immediately before
     (256/128b)  NEON(128b)   (VLA vsetvli)  (v128)
 ```
 
-In **PR-29** (landed), `self_host/rv64_vec_loops.dew` was deleted and replaced with `self_host/rv64_vec_emit.dew`, which lowers validated `VPK_MAP_DAG`, `VPK_REDUCE_DAG`, `VPK_PRED_REDUCE`, `VPK_PRED_MAP`, `VPK_SKIP_SCAN`, and `VPK_OUTER_GEMM` plans to VLEN-agnostic RVV 1.0 instructions (`vsetvli` with consistent `SEW/LMUL` ratios across mixed-width DAGs, `vle*`/`vse*`, `vfmacc.vf`/`vfnmsac.vf`, bit-exact ordered `vfredosum.vs`, widening `vwredsumu.vs`, `vred*`, `vluxei*.v` with per-iteration bounds guard + mid-loop scalar bailout, `vmerge.vvm`, `vcpop.m`, `vfirst.m`) using only caller-saved `v0..v23` (never touching `v24..v31` or emitting `vsetvli zero, zero`). On default non-RVV RV64GC (`-Drvv` unset, e.g., StarFive JH7110 / VisionFive 2), `target_profile_vec_enabled(prof)` is `false`, `vplans` stays empty in $O(1)$, and zero RVV instructions are emitted.
+In **PR-29** (landed), `self_host/rv64_vec_loops.dew` was deleted and replaced with `self_host/30_backends/rv64_vec_emit.dew`, which lowers validated `VPK_MAP_DAG`, `VPK_REDUCE_DAG`, `VPK_PRED_REDUCE`, `VPK_PRED_MAP`, `VPK_SKIP_SCAN`, and `VPK_OUTER_GEMM` plans to VLEN-agnostic RVV 1.0 instructions (`vsetvli` with consistent `SEW/LMUL` ratios across mixed-width DAGs, `vle*`/`vse*`, `vfmacc.vf`/`vfnmsac.vf`, bit-exact ordered `vfredosum.vs`, widening `vwredsumu.vs`, `vred*`, `vluxei*.v` with per-iteration bounds guard + mid-loop scalar bailout, `vmerge.vvm`, `vcpop.m`, `vfirst.m`) using only caller-saved `v0..v23` (never touching `v24..v31` or emitting `vsetvli zero, zero`). On default non-RVV RV64GC (`-Drvv` unset, e.g., StarFive JH7110 / VisionFive 2), `target_profile_vec_enabled(prof)` is `false`, `vplans` stays empty in $O(1)$, and zero RVV instructions are emitted.
 
-In **PR-27** (landed), `self_host/native_vec_loops.dew` and `self_host/native_vec_loops_ext.dew` (~1.09 MB / 22,793 lines combined) were deleted and replaced with the thin, strictly backend-isolated `self_host/x86_vec_emit.dew` (~210 KB), which queries `vec_plan_find(vplans, hdr)` and lowers validated `VPK_MAP_DAG`, `VPK_REDUCE_DAG`, `VPK_PRED_REDUCE`, `VPK_PRED_MAP`, `VPK_SKIP_SCAN`, `VPK_PREFIX_SCAN`, `VPK_OUTER_GEMM`, and `VPK_IDIOM` plans directly to x86-64 AVX2/FMA (with SSE2 fallback and full 256-bit YMM preservation when a function uses explicit SIMD vectors). Passing `-Dno_simd=true` (or `-Dsimd=false`) cleanly disables x86-64 `VEC_PLAN` emission with zero `ymm` instructions.
+In **PR-27** (landed), `self_host/native_vec_loops.dew` and `self_host/native_vec_loops_ext.dew` (~1.09 MB / 22,793 lines combined) were deleted and replaced with the thin, strictly backend-isolated `self_host/30_backends/x86_vec_emit.dew` (~210 KB), which queries `vec_plan_find(vplans, hdr)` and lowers validated `VPK_MAP_DAG`, `VPK_REDUCE_DAG`, `VPK_PRED_REDUCE`, `VPK_PRED_MAP`, `VPK_SKIP_SCAN`, `VPK_PREFIX_SCAN`, `VPK_OUTER_GEMM`, and `VPK_IDIOM` plans directly to x86-64 AVX2/FMA (with SSE2 fallback and full 256-bit YMM preservation when a function uses explicit SIMD vectors). Passing `-Dno_simd=true` (or `-Dsimd=false`) cleanly disables x86-64 `VEC_PLAN` emission with zero `ymm` instructions.
 
-In **PR-28** (landed), `self_host/aarch64_vec_loops.dew` was similarly replaced with `self_host/aarch64_vec_emit.dew` lowering `VEC_PLAN` directly to 128-bit AArch64 NEON with zero legacy cross-backend allowlist entries.
+In **PR-28** (landed), `self_host/aarch64_vec_loops.dew` was similarly replaced with `self_host/30_backends/aarch64_vec_emit.dew` lowering `VEC_PLAN` directly to 128-bit AArch64 NEON with zero legacy cross-backend allowlist entries.
 
-In **PR-37** (landed), the Wasm32 backend runs `vec_loop_plan_build_function` with `target_profile_wasm32(true)` immediately after `plan_scalar_with_debug` (post-`label_control` and post-liveness) and lowers validated `VPK_MAP_DAG`, `VPK_REDUCE_DAG`, `VPK_PRED_REDUCE`, `VPK_PRED_MAP`, `VPK_SKIP_SCAN`, `VPK_OUTER_GEMM`, and `VEC_IDIOM_STRIDED_STORE` plans in `self_host/wasm_vec_emit.dew` directly to 128-bit WebAssembly `v128` instructions over imported `"rt" "memory"` (memory index `0`) with preheader `slot_probe`/`view_probe` bounds and byte-range aliasing guards, bit-exact ordered FP reductions, and unchanged scalar epilogues/traps. Passing `-Dsimd=false` (or `-Dno_simd=true`), `--opt=debug`, or compiling `freestanding;` cleanly disables Wasm `VEC_PLAN` emission (zero `v128` ops and zero `"rt" "memory"`/`slot_probe`/`view_probe` imports).
+In **PR-37** (landed), the Wasm32 backend runs `vec_loop_plan_build_function` with `target_profile_wasm32(true)` immediately after `plan_scalar_with_debug` (post-`label_control` and post-liveness) and lowers validated `VPK_MAP_DAG`, `VPK_REDUCE_DAG`, `VPK_PRED_REDUCE`, `VPK_PRED_MAP`, `VPK_SKIP_SCAN`, `VPK_OUTER_GEMM`, and `VEC_IDIOM_STRIDED_STORE` plans in `self_host/30_backends/wasm_vec_emit.dew` directly to 128-bit WebAssembly `v128` instructions over imported `"rt" "memory"` (memory index `0`) with preheader `slot_probe`/`view_probe` bounds and byte-range aliasing guards, bit-exact ordered FP reductions, and unchanged scalar epilogues/traps. Passing `-Dsimd=false` (or `-Dno_simd=true`), `--opt=debug`, or compiling `freestanding;` cleanly disables Wasm `VEC_PLAN` emission (zero `v128` ops and zero `"rt" "memory"`/`slot_probe`/`view_probe` imports).
 
 ---
 
-## 7. Bounded Domain Idioms (`self_host/vec_idioms.dew`)
+## 7. Bounded Domain Idioms (`self_host/20_midend/vec_idioms.dew`)
 
-Benchmark-specific or non-elementwise domain kernels that cannot be expressed as a compact generic `VEC_PLAN` DAG are strictly isolated in `self_host/vec_idioms.dew` behind `vec_idiom_try_recognize(...)`:
+Benchmark-specific or non-elementwise domain kernels that cannot be expressed as a compact generic `VEC_PLAN` DAG are strictly isolated in `self_host/20_midend/vec_idioms.dew` behind `vec_idiom_try_recognize(...)`:
 
 - **Opt-in boundary:** Generic DAG recognition (`VPK_MAP_DAG`, `VPK_REDUCE_DAG`, `VPK_PRED_REDUCE`, `VPK_SKIP_SCAN`, `VPK_PRED_MAP`, `VPK_PREFIX_SCAN`, `VPK_OUTER_GEMM`) ALWAYS runs first. `vec_idiom_try_recognize` is invoked ONLY if no generic plan matched AND `target_profile_vec_enabled(prof)` is true.
 - **Zero leakage:** `vec_idioms.dew` is checked by `scripts/check_backend_isolation.py` alongside `vec_loop_plan.dew` and contains zero ISA-specific instructions or register encodings.
@@ -351,4 +351,4 @@ Benchmark-specific or non-elementwise domain kernels that cannot be expressed as
   14. `VEC_IDIOM_FUSED_LOOPS = 18`: Adjacent counted loop fusion (`VPK_IDIOM` fused multi-stage loop lowering, including if-converted `OP_SELECT` accumulators).
   15. `VEC_IDIOM_SUMDIFF_EXTREMES = 19`: Multi-accumulator packed sum/difference min/max reduction (Pass 8).
 
-Note that **Pass 11 (`fft_fill_input`)** and **Pass 12 (`f64_abs_sum_reduce`)** are **NOT** in `vec_idioms.dew`—both were generalized into standard composable `VPK_MAP_DAG` and `VPK_REDUCE_DAG` plans in `self_host/vec_loop_plan.dew`!
+Note that **Pass 11 (`fft_fill_input`)** and **Pass 12 (`f64_abs_sum_reduce`)** are **NOT** in `vec_idioms.dew`—both were generalized into standard composable `VPK_MAP_DAG` and `VPK_REDUCE_DAG` plans in `self_host/20_midend/vec_loop_plan.dew`!

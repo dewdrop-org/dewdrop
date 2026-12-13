@@ -4,7 +4,7 @@ import Std
 An abstract model of bucket lookup with cached fingerprints, exact name bytes,
 and lexical scope rollback. It applies to arbitrary bucket partitioning and
 arbitrary fingerprint collisions. The production functions in
-`self_host/scalar_tape.dew` compare source spans after a full fingerprint
+`self_host/10_frontend/scalar_tape.dew` compare source spans after a full fingerprint
 match. This model describes that lookup using immutable name bytes and
 represents each bucket as its ordered list of live entries.
 -/

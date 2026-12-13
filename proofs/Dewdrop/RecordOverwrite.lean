@@ -1,6 +1,6 @@
 import Dewdrop.ScopeFacts
 
-/-! The forward overwrite search in `self_host/records.dew`. A row address is a
+/-! The forward overwrite search in `self_host/10_frontend/records.dew`. A row address is a
 word offset in a seven-word tape. We track one ordinary, in-bounds word of an
 unescaped, nonrecursive object. Allocation has already initialized its full
 word count. A direct store to this word succeeds and its row has no SSA users.

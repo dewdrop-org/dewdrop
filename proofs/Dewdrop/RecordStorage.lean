@@ -2,7 +2,7 @@ import Dewdrop.RecordLayout
 import Dewdrop.NativeSpillMemory
 import Dewdrop.RegionCopy
 
-/-! Byte semantics of the checked record path in self_host/records.dew.
+/-! Byte semantics of the checked record path in self_host/10_frontend/records.dew.
 After type resolution and field lookup, store_inline_field writes one
 32-bit word or writes low (op 9) and high (op 10) at adjacent slots.
 load_inline_words reads those slots and pair_inline_field joins them (op 11).

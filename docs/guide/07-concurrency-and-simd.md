@@ -34,7 +34,7 @@ Notice two subtle syntax details:
 
 ### Compile-time safety rules
 
-The self-hosted compiler (`self_host/tasks.dew`) statically proves every task is safe before emitting any code:
+The self-hosted compiler (`self_host/10_frontend/tasks.dew`) statically proves every task is safe before emitting any code:
 
 | Rule | Why & What Happens |
 | --- | --- |
@@ -167,7 +167,7 @@ Even when you write plain scalar Dew loops, the self-hosted compiler's target-in
 3. **Automatic SIMD byte reductions & packed byte kernels:** Zero-based loops that accumulate a `U8` **sum**, **AND**, **OR**, or **XOR** over an immutable `String` lower to a vectorized 128-bit SIMD loop plus a checked scalar remainder on native and Wasm, and stdlib byte/UTF-8 operations run on freestanding SWAR/SIMD kernels backed by 64-byte-aligned packed `Array<U8>` buffers with 64 bytes of zeroed slack.
 
 ```dew
-// Automatically vectorized by `self_host/byte_reduction.dew`!
+// Automatically vectorized by `self_host/30_backends/byte_reduction.dew`!
 fn xor_checksum(text: String) -> U32 {
     var i = 0u32
     var acc = 0u32

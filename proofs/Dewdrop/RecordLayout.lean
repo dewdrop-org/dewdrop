@@ -1,7 +1,7 @@
 import Std
 
 /-! The checked scalar-word branch of `field_layout` and its callers in
-`self_host/records.dew`. Inputs are the fields selected by collection and
+`self_host/10_frontend/records.dew`. Inputs are the fields selected by collection and
 classified by resolution, including each already laid-out child's word count.
 The model does not perform type resolution or verify the legality of recursive
 backedges. Native repr/padding and fixed inline array layouts are separate. -/

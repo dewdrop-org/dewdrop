@@ -4,8 +4,8 @@ namespace Dewdrop.VectorReduction
 
 /-!
 The widened byte sum matched by `vectorize_counted_loop` in
-`self_host/loop_rewrites.dew` (opcode 196) and lowered by
-`encode_byte_reduction` in `self_host/byte_reduction.dew` for Wasm memory32.
+`self_host/10_frontend/loop_rewrites.dew` (opcode 196) and lowered by
+`encode_byte_reduction` in `self_host/30_backends/byte_reduction.dew` for Wasm memory32.
 
 The matcher supplies an unsigned exclusive bound from the checked length of
 the same immutable byte owner, a constant U32 start and an index step of one.

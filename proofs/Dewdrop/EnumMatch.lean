@@ -3,7 +3,7 @@ import Std
 namespace Dewdrop.EnumMatch
 
 /-!
-Checked enum and Bool match coverage in self_host/match.dew. The compiler
+Checked enum and Bool match coverage in self_host/10_frontend/match.dew. The compiler
 stores complete-pattern constant rows in a linked list and increments a U32
 count after rejecting duplicate constant bits. An arm commits all of its
 complete alternatives together, only when it has no guard. The covered-rest

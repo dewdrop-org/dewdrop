@@ -2,11 +2,11 @@
 """IR schema integrity & raw-numeric comparison ratchet lint for self_host/.
 
 Checks two invariants:
-1. Single source of truth: `self_host/ir_opcodes.dew` is in `self_host/sources.txt`,
+1. Single source of truth: `self_host/00_schema/ir_opcodes.dew` is in `self_host/sources.txt`,
    defines all required IR/module schema families (`OP_*`, `TY_*`, `TAPE_FLAG_*`,
    `MOD_FN_*`, `MOD_KIND_*`, `MOD_INFO_*`, `HOME_*`, `FIXUP_KIND_*`,
    `GUARD_REASON_*`, `SVC_*`, `PROBE_STRIDE`, `FAST_PUSH_STRIDE`), and no other
-   `self_host/*.dew` file defines duplicate `const` declarations with those
+   `self_host/**/*.dew` file defines duplicate `const` declarations with those
    canonical prefixes.
 2. Raw numeric comparison ratchet: detects raw numeric comparisons against:
    - `tape[row]` (opcode word, including `0` for `OP_CONST`, excluding header `tape[0..6]`)
@@ -27,7 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SELF_HOST = ROOT / "self_host"
-SCHEMA_FILE = SELF_HOST / "ir_opcodes.dew"
+SCHEMA_FILE = SELF_HOST / "00_schema" / "ir_opcodes.dew"
 SOURCES_FILE = SELF_HOST / "sources.txt"
 BASELINE_FILE = ROOT / "scripts" / "ir_schema_baseline.json"
 
@@ -265,9 +265,9 @@ def check_schema_integrity() -> list[str]:
     if not SOURCES_FILE.exists():
         return [f"missing sources manifest: {SOURCES_FILE}"]
 
-    sources = [line.strip() for line in SOURCES_FILE.read_text(encoding="utf-8").splitlines() if line.strip()]
-    if "ir_opcodes.dew" not in sources:
-        errors.append("self_host/sources.txt does not list ir_opcodes.dew")
+    sources = [line.strip() for line in SOURCES_FILE.read_text(encoding="utf-8").splitlines() if line.strip() and not line.strip().startswith("#")]
+    if "00_schema/ir_opcodes.dew" not in sources:
+        errors.append("self_host/sources.txt does not list 00_schema/ir_opcodes.dew")
 
     schema_text = strip_comments_and_strings(SCHEMA_FILE.read_text(encoding="utf-8"))
     defined: set[str] = set()
@@ -276,17 +276,17 @@ def check_schema_integrity() -> list[str]:
         if m:
             name = m.group(1)
             if name in defined:
-                errors.append(f"duplicate const `{name}` inside self_host/ir_opcodes.dew")
+                errors.append(f"duplicate const `{name}` inside self_host/00_schema/ir_opcodes.dew")
             defined.add(name)
 
     for prefix in REQUIRED_SCHEMA_PREFIXES:
         if not any(name.startswith(prefix) for name in defined):
-            errors.append(f"self_host/ir_opcodes.dew defines no `{prefix}*` constants")
+            errors.append(f"self_host/00_schema/ir_opcodes.dew defines no `{prefix}*` constants")
     for exact in REQUIRED_EXACT_CONSTS:
         if exact not in defined:
-            errors.append(f"self_host/ir_opcodes.dew is missing required constant `{exact}`")
+            errors.append(f"self_host/00_schema/ir_opcodes.dew is missing required constant `{exact}`")
 
-    for path in sorted(SELF_HOST.glob("*.dew")):
+    for path in sorted(SELF_HOST.rglob("*.dew")):
         if path == SCHEMA_FILE:
             continue
         clean = strip_comments_and_strings(path.read_text(encoding="utf-8"))
@@ -295,7 +295,7 @@ def check_schema_integrity() -> list[str]:
             if m:
                 rel = path.relative_to(ROOT).as_posix()
                 errors.append(
-                    f"{rel}:{lineno}: schema constant `{m.group(0).strip()}` must live in self_host/ir_opcodes.dew"
+                    f"{rel}:{lineno}: schema constant `{m.group(0).strip()}` must live in self_host/00_schema/ir_opcodes.dew"
                 )
 
     return errors
@@ -354,7 +354,7 @@ def run_self_tests() -> None:
 def scan_all_self_host() -> tuple[dict[str, dict[str, int]], dict[str, dict[str, list[tuple[int, str]]]]]:
     counts: dict[str, dict[str, int]] = {}
     details: dict[str, dict[str, list[tuple[int, str]]]] = {}
-    for path in sorted(SELF_HOST.glob("*.dew")):
+    for path in sorted(SELF_HOST.rglob("*.dew")):
         rel = path.relative_to(ROOT).as_posix()
         hits = scan_source(path.read_text(encoding="utf-8"))
         fc = {cat: len(hits[cat]) for cat in CATEGORIES}
@@ -415,7 +415,7 @@ def main() -> int:
             if c_val > b_val:
                 failures.append(
                     f"{rel}: `{cat}` increased from baseline cap {b_val} to {c_val} "
-                    f"(use named constants from self_host/ir_opcodes.dew)"
+                    f"(use named constants from self_host/00_schema/ir_opcodes.dew)"
                 )
                 for lineno, snippet in details.get(rel, {}).get(cat, []):
                     failures.append(f"    {rel}:{lineno}: {snippet}")
@@ -438,7 +438,7 @@ def main() -> int:
     totals = {cat: sum(v[cat] for v in counts.values()) for cat in CATEGORIES}
     cap_totals = {cat: sum(v.get(cat, 0) for v in baseline.values()) for cat in CATEGORIES}
     print(
-        f"ir-schema ok: self_host/ir_opcodes.dew verified; "
+        f"ir-schema ok: self_host/00_schema/ir_opcodes.dew verified; "
         f"raw-numeric counts tape_op={totals['tape_op']}/{cap_totals['tape_op']}, "
         f"tape_ty={totals['tape_ty']}/{cap_totals['tape_ty']}, "
         f"module_field={totals['module_field']}/{cap_totals['module_field']}"

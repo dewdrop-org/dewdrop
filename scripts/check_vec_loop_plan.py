@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Verification gate for the mid-end VEC_PLAN IR (`self_host/vec_loop_plan.dew`,
-`self_host/vec_idioms.dew`, and `TargetProfile` vector capability/cost model).
+"""Verification gate for the mid-end VEC_PLAN IR (`self_host/20_midend/vec_loop_plan.dew`,
+`self_host/20_midend/vec_idioms.dew`, and `TargetProfile` vector capability/cost model).
 
 Exercises:
-1. Direct Dew unit tests linked against `self_host/ir_opcodes.dew`,
-   `self_host/tape_index.dew`, `self_host/vec_loop_plan.dew`, and
-   `self_host/vec_idioms.dew` covering:
+1. Direct Dew unit tests linked against `self_host/00_schema/ir_opcodes.dew`,
+   `self_host/20_midend/tape_index.dew`, `self_host/20_midend/vec_loop_plan.dew`, and
+   `self_host/20_midend/vec_idioms.dew` covering:
    - All 5 TargetProfile configurations (x86-64 AVX2+FMA+gather, x86-64 SSE2,
      AArch64 NEON+FMA, RV64 scalar JH7110 disabled, RV64 RVV 1.0 VLA, Wasm32 SIMD128)
      plus `no_simd` disabling.
@@ -66,8 +66,8 @@ def run_cmd(cmd: list[str], *, cwd: Path = ROOT, timeout: int = 90) -> subproces
 
 
 def extract_target_profile_slice() -> str:
-    """Extract the self-contained TargetProfile section from self_host/native_ssa_opt.dew."""
-    src = (SELF_HOST_DIR / "native_ssa_opt.dew").read_text(encoding="utf-8")
+    """Extract the self-contained TargetProfile section from self_host/20_midend/native_ssa_opt.dew."""
+    src = (SELF_HOST_DIR / "20_midend" / "native_ssa_opt.dew").read_text(encoding="utf-8")
     lines = src.splitlines()
     end_idx = None
     for i, line in enumerate(lines):
@@ -75,13 +75,13 @@ def extract_target_profile_slice() -> str:
             end_idx = i
             break
     if end_idx is None:
-        raise RuntimeError("Could not locate end of TargetProfile section in self_host/native_ssa_opt.dew")
+        raise RuntimeError("Could not locate end of TargetProfile section in self_host/20_midend/native_ssa_opt.dew")
     return "\n".join(lines[:end_idx]) + "\n"
 
 
 def extract_tape_index_core() -> str:
-    """Extract the target-neutral TapeIndex core from self_host/tape_index.dew."""
-    src = (SELF_HOST_DIR / "tape_index.dew").read_text(encoding="utf-8")
+    """Extract the target-neutral TapeIndex core from self_host/20_midend/tape_index.dew."""
+    src = (SELF_HOST_DIR / "20_midend" / "tape_index.dew").read_text(encoding="utf-8")
     lines = src.splitlines()
     end_idx = None
     for i, line in enumerate(lines):
@@ -89,7 +89,7 @@ def extract_tape_index_core() -> str:
             end_idx = i
             break
     if end_idx is None:
-        raise RuntimeError("Could not locate tidx_vec_loop_entry_ok in self_host/tape_index.dew")
+        raise RuntimeError("Could not locate tidx_vec_loop_entry_ok in self_host/20_midend/tape_index.dew")
     return "\n".join(lines[:end_idx]) + "\n"
 
 
@@ -1140,11 +1140,11 @@ def run_unit_tests(compiler: Path) -> None:
         exe_file = td_path / "vec_plan_unit"
 
         sources = [
-            SELF_HOST_DIR / "ir_opcodes.dew",
+            SELF_HOST_DIR / "00_schema" / "ir_opcodes.dew",
             tidx_file,
             tprof_file,
-            SELF_HOST_DIR / "vec_loop_plan.dew",
-            SELF_HOST_DIR / "vec_idioms.dew",
+            SELF_HOST_DIR / "20_midend" / "vec_loop_plan.dew",
+            SELF_HOST_DIR / "20_midend" / "vec_idioms.dew",
             harness_file,
         ]
         comp = run_cmd([str(compiler), f"-Dtarget={arch}", f"-Dos={os_name}", *[str(s) for s in sources]])
@@ -1317,7 +1317,7 @@ def run_real_program_parity(compiler: Path) -> None:
 
 
 def run_rv64_rvv_emit_parity(compiler: Path) -> None:
-    """Verify thin RV64 RVV 1.0 emitter (`self_host/rv64_vec_emit.dew`):
+    """Verify thin RV64 RVV 1.0 emitter (`self_host/30_backends/rv64_vec_emit.dew`):
     - Default RV64GC (no `-Drvv=true`) emits ZERO RVV instructions and has byte-identical
       `.text` under `--opt=release --debug-info=full`.
     - `-Drvv=true` emits real RVV instructions across VPK_MAP_DAG (iota/cast/blend/4-stream/stencil),
@@ -1440,7 +1440,7 @@ def run_rv64_rvv_emit_parity(compiler: Path) -> None:
 
 
 def run_wasm32_simd_emit_parity(compiler: Path) -> None:
-    """Verify thin Wasm32 128-bit SIMD emitter (`self_host/wasm_vec_emit.dew`):
+    """Verify thin Wasm32 128-bit SIMD emitter (`self_host/30_backends/wasm_vec_emit.dew`):
     - Default Wasm32 emits validated `v128` SIMD instructions across VPK_MAP_DAG (iota/cast/
       abs/sqrt/blend/shift/u64-mul/stencil/daxpy), VPK_REDUCE_DAG (ordered f64 sum/abs-sum/dot,
       fmax, u32/u64 min/max/and/or/xor, widening u8->u32 sum), VPK_PRED_REDUCE, VPK_PRED_MAP,
@@ -1661,7 +1661,7 @@ def run_wasm32_simd_emit_parity(compiler: Path) -> None:
 
 
 def run_x86_64_vec_emit_parity(compiler: Path) -> None:
-    """Verify thin x86-64 AVX2/FMA/SSE2 emitter (`self_host/x86_vec_emit.dew`):
+    """Verify thin x86-64 AVX2/FMA/SSE2 emitter (`self_host/30_backends/x86_vec_emit.dew`):
     - Default x86-64-v3 (`--opt=release`) emits real AVX2/FMA/gather/movemask instructions across
       VPK_MAP_DAG, VPK_REDUCE_DAG (ordered f64, u32/u64 min/max/and/or/xor, indexed gather),
       VPK_PRED_REDUCE, VPK_PRED_MAP, VPK_SKIP_SCAN, VPK_OUTER_GEMM, and VPK_IDIOM, while keeping
