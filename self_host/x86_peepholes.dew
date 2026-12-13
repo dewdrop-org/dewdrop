@@ -10628,6 +10628,270 @@ fn x86_try_slot_cmp_select_fuse(code: Words, tape: Words, row_prior: U64, probes
     choice
 }
 
+// Read-only matcher for immediate slot read-modify-write fusion (`arr[idx] op= rhs`).
+// Returns `write` row on match or `0`.
+fn x86_match_slot_update(code: Words, tape: Words, row_prior: U64, probes: Words, actions: Words, cursor: U32) -> U32 {
+    let row = u32_low(row_prior);
+    let prior = u32_high(row_prior);
+    if cursor + 5 >= actions.length || actions[cursor + 2] != U32_SIGN_BIT ||
+        actions[cursor + 5] != U32_SIGN_BIT || actions[cursor + 1] != actions[cursor + 4] { return 0; }
+    let ty = tape[row + 6];
+    if ty != TY_U32 && ty != TY_I32 && ty != TY_U64 && ty != TY_I64 { return 0; }
+    let wide = ty == TY_U64 || ty == TY_I64;
+    let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+    let local = svc == (if wide { SVC_ARRAY_GET64 } else { SVC_ARRAY_GET32 });
+    if (!local && svc != (if wide { SVC_VIEW_GET64 } else { SVC_VIEW_GET32 })) || tape[row + 3] != 1 { return 0; }
+    let write = actions[cursor + 3];
+    let store_svc = svc + (if local { 1u32 } else { 2u32 });
+    if tape[write] != OP_RUNTIME_CALL || (tape[write + 1] & RUNTIME_SVC_MASK) != store_svc || tape[write + 3] != 0 ||
+        (row < tape[5] && tape[5] <= write) { return 0; }
+    let alu = native_next_real(tape, row);
+    if alu == 0 || native_next_real(tape, alu) != write ||
+        tape[alu + 6] != ty || (tape[alu + 3] & (U32_SIGN_BIT | U32_LOW28_MASK)) != 1 { return 0; }
+    let aop = tape[alu];
+    if wide && aop < OP_I64_ADD { return 0; }
+    let scalar = aop - (if wide { 18u32 } else { 0u32 });
+    if scalar != OP_I32_ADD && scalar != OP_I32_SUB && scalar != OP_I32_AND &&
+        scalar != OP_I32_OR && scalar != OP_I32_XOR { return 0; }
+    let al = unalias(tape, tape[alu + 1]);
+    let ar = unalias(tape, tape[alu + 2]);
+    let rhs = if al == row { ar } else if ar == row && scalar != OP_I32_SUB { al } else { 0u32 };
+    if rhs == 0 || rhs == row || native_forwarded(tape, rhs) { return 0; }
+    var use_imm = false;
+    var rreg = X86_REG_NONE;
+    if tape[rhs] == OP_CONST {
+        if constant_bits_at(tape, rhs) > 127u64 { return 0; }
+        use_imm = true;
+    } else {
+        let rhome = native_home_of(tape, rhs);
+        if rhome == 0 || rhome - 1 >= HOME_XMM_TAG { return 0; }
+        rreg = x86_home_reg(code, rhome - 1);
+    }
+    let rargs = tape[row + 2];
+    let wargs = tape[write + 2];
+    let widx = tape[wargs + 2];
+    let idx = unalias(tape, tape[tape[rargs + 2] + 1]);
+    if unalias(tape, tape[rargs + 1]) != unalias(tape, tape[wargs + 1]) ||
+        idx != unalias(tape, tape[widx + 1]) || unalias(tape, tape[tape[widx + 2] + 1]) != alu { return 0; }
+    let pi = actions[cursor + 1];
+    if (probes[pi + 2] & PROBE_RO_MASK) != (if wide { PROBE_RO_U64 } else { PROBE_RO_U32 }) { return 0; }
+    let dscale = if wide { 3u32 } else { 2u32 };
+    let split = native_idx_disp_split(tape, idx, dscale, u32_pair(row, prior));
+    let idx_src = u32_low(split);
+    let idx_disp = u32_high(split);
+    let const_direct = tape[idx_src] == OP_CONST && idx_disp == 0 &&
+        (constant_bits_at(tape, idx_src) << u32_pair(dscale, 0)) <= 2147483647u64;
+    let prior_eff = if prior == (U32_MAX - 1) { 0u32 } else { prior };
+    let ireg = if const_direct { X86_REG_NONE } else { x86_idx_gpr(code, tape, idx_src, prior_eff) };
+    let reg = x86_home_reg(code, probes[pi + 3]);
+    if !const_direct && reg >= X86_REG_NONE && ireg == X86_REG_RCX { return 0; }
+    if !use_imm {
+        if !const_direct && ireg == 0 && rreg == X86_REG_RAX { return 0; }
+        if reg >= X86_REG_NONE && rreg == X86_REG_RCX { return 0; }
+    }
+    write
+}
+
+// Read-only matcher for bounds-proven RO scalar GET32/GET64 fused into adjacent integer ALU.
+// Returns `alu` row on match or `0`.
+fn x86_match_slot_alu_fuse(code: Words, tape: Words, row_prior: U64, probes: Words, actions: Words, cursor: U32) -> U32 {
+    let row = u32_low(row_prior);
+    let prior = u32_high(row_prior);
+    let act_flags = actions[cursor + 2];
+    if (act_flags & U32_SIGN_BIT) == 0 || (act_flags & U32_LOW31_MASK) != 0 { return 0; }
+    let ty = tape[row + 6];
+    if ty != TY_U32 && ty != TY_I32 && ty != TY_U64 && ty != TY_I64 { return 0; }
+    let wide = ty == TY_U64 || ty == TY_I64;
+    let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+    if wide {
+        if svc != SVC_ARRAY_GET64 && svc != SVC_VIEW_GET64 { return 0; }
+    } else {
+        if svc != SVC_ARRAY_GET32 && svc != SVC_VIEW_GET32 { return 0; }
+    }
+    if (tape[row + 3] & (U32_SIGN_BIT | U32_LOW28_MASK)) != 1 { return 0; }
+    let alu = native_next_real(tape, row);
+    if alu == 0 || tape[row + 4] != alu || tape[alu + 3] == 0 || tape[alu + 6] != ty ||
+        (row < tape[5] && tape[5] <= alu) { return 0; }
+    let aop = tape[alu];
+    let norm = if wide {
+        if aop < OP_I64_ADD { return 0; }
+        aop - 18u32
+    } else { aop };
+    if norm != OP_I32_ADD && norm != OP_I32_SUB && norm != OP_I32_MUL &&
+        norm != OP_I32_AND && norm != OP_I32_OR && norm != OP_I32_XOR { return 0; }
+    let al = unalias(tape, tape[alu + 1]);
+    let ar = unalias(tape, tape[alu + 2]);
+    if al == row && ar == row { return 0; }
+    if norm == OP_I32_SUB && ar != row { return 0; }
+    let other = if al == row { ar } else if ar == row { al } else { return 0; };
+    if tape[other] == OP_CONST || native_forwarded(tape, other) { return 0; }
+    let dhome = tape[alu + 5];
+    if dhome == 0 || dhome >= HOME_XMM_TAG { return 0; }
+    let ohome = native_home_of(tape, other);
+    if ohome == 0 || ohome - 1 >= HOME_XMM_TAG { return 0; }
+    let oreg = x86_home_reg(code, ohome - 1);
+    let pi = actions[cursor + 1];
+    if (probes[pi + 2] & PROBE_RO_MASK) != (if wide { PROBE_RO_U64 } else { PROBE_RO_U32 }) { return 0; }
+    let dscale = if wide { 3u32 } else { 2u32 };
+    let idx = unalias(tape, tape[tape[tape[row + 2] + 2] + 1]);
+    let split = native_idx_disp_split(tape, idx, dscale, u32_pair(row, prior));
+    let idx_src = u32_low(split);
+    let ireg_pre = x86_idx_gpr(code, tape, idx_src, prior);
+    let reg = x86_home_reg(code, probes[pi + 3]);
+    if reg >= X86_REG_NONE && (ireg_pre == X86_REG_RCX || oreg == X86_REG_RCX) { return 0; }
+    alu
+}
+
+// Read-only matcher for bounds-proven RO scalar GET32/GET64 fused into compare + OP_BRANCH.
+// Returns `br` row on match or `0`.
+fn x86_match_slot_cmp_branch_fuse(code: Words, tape: Words, row_prior: U64, probes: Words, actions: Words, cursor: U32) -> U32 {
+    let row = u32_low(row_prior);
+    let prior = u32_high(row_prior);
+    let act_flags = actions[cursor + 2];
+    if (act_flags & U32_SIGN_BIT) == 0 || (act_flags & U32_LOW31_MASK) != 0 { return 0; }
+    let ty = tape[row + 6];
+    if ty != TY_U32 && ty != TY_I32 && ty != TY_U64 && ty != TY_I64 { return 0; }
+    let wide = ty == TY_U64 || ty == TY_I64;
+    let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+    if wide {
+        if svc != SVC_ARRAY_GET64 && svc != SVC_VIEW_GET64 { return 0; }
+    } else {
+        if svc != SVC_ARRAY_GET32 && svc != SVC_VIEW_GET32 { return 0; }
+    }
+    if (tape[row + 3] & (U32_SIGN_BIT | U32_LOW28_MASK)) != 1 { return 0; }
+    let cmp = native_next_real(tape, row);
+    if cmp == 0 || tape[row + 4] != cmp || !fused_branch_compare(tape, cmp) { return 0; }
+    let cop = tape[cmp];
+    if wide {
+        if cop < OP_I64_EQ || cop > OP_I64_GE_U { return 0; }
+    } else {
+        if cop < OP_I32_EQ || cop > OP_I32_GE_U { return 0; }
+    }
+    let br = native_next_real(tape, cmp);
+    if br == 0 || tape[br] != OP_BRANCH || unalias(tape, tape[br + 1]) != cmp { return 0; }
+    if row < tape[5] && tape[5] <= br { return 0; }
+    let yes = tape[br + 2];
+    let no = tape[br + 6];
+    if yes > br && no > br && yes != no {
+        let ey = x86_short_arm_edge(tape, yes, tape.length);
+        let en = x86_short_arm_edge(tape, no, tape.length);
+        if (ey != 0 && tape[ey + 2] == no) || (en != 0 && tape[en + 2] == yes) ||
+            (ey != 0 && en != 0 && tape[ey + 2] == tape[en + 2]) {
+            return 0;
+        }
+    }
+    let cl = unalias(tape, tape[cmp + 1]);
+    let cr = unalias(tape, tape[cmp + 2]);
+    if cl == row && cr == row { return 0; }
+    let other = if cl == row { cr } else if cr == row { cl } else { return 0; };
+    let pi = actions[cursor + 1];
+    if (probes[pi + 2] & PROBE_RO_MASK) != (if wide { PROBE_RO_U64 } else { PROBE_RO_U32 }) { return 0; }
+    var use_imm = false;
+    var oreg = X86_REG_NONE;
+    if tape[other] == OP_CONST {
+        let lit = constant_bits_at(tape, other);
+        if wide && lit + 2147483648u64 > 4294967295u64 { return 0; }
+        use_imm = true;
+    } else {
+        if native_forwarded(tape, other) { return 0; }
+        let oh = native_home_of(tape, other);
+        if oh == 0 || oh - 1 >= HOME_XMM_TAG { return 0; }
+        oreg = x86_home_reg(code, oh - 1);
+    }
+    let dscale = if wide { 3u32 } else { 2u32 };
+    let idx = unalias(tape, tape[tape[tape[row + 2] + 2] + 1]);
+    let split = native_idx_disp_split(tape, idx, dscale, u32_pair(row, prior));
+    let idx_src = u32_low(split);
+    let ireg_pre = x86_idx_gpr(code, tape, idx_src, prior);
+    let reg = x86_home_reg(code, probes[pi + 3]);
+    if reg >= X86_REG_NONE && ireg_pre == X86_REG_RCX { return 0; }
+    if !use_imm {
+        if ireg_pre == 0 && oreg == X86_REG_RAX { return 0; }
+        if reg >= X86_REG_NONE && oreg == X86_REG_RCX { return 0; }
+    }
+    br
+}
+
+// Read-only matcher for bounds-proven RO scalar GET32/GET64 fused into compare + OP_SELECT.
+// Returns `choice` (OP_SELECT row) on match or `0`.
+fn x86_match_slot_cmp_select_fuse(code: Words, tape: Words, row_prior: U64, probes: Words, actions: Words, cursor: U32) -> U32 {
+    let row = u32_low(row_prior);
+    let prior = u32_high(row_prior);
+    let act_flags = actions[cursor + 2];
+    if (act_flags & U32_SIGN_BIT) == 0 || (act_flags & U32_LOW31_MASK) != 0 { return 0; }
+    let ty = tape[row + 6];
+    if ty != TY_U32 && ty != TY_I32 && ty != TY_U64 && ty != TY_I64 { return 0; }
+    let wide = ty == TY_U64 || ty == TY_I64;
+    let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+    if wide {
+        if svc != SVC_ARRAY_GET64 && svc != SVC_VIEW_GET64 { return 0; }
+    } else {
+        if svc != SVC_ARRAY_GET32 && svc != SVC_VIEW_GET32 { return 0; }
+    }
+    if (tape[row + 3] & (U32_SIGN_BIT | U32_LOW28_MASK)) != 1 { return 0; }
+    let cmp = native_next_real(tape, row);
+    if cmp == 0 || tape[row + 4] != cmp || (tape[cmp + 3] & (U32_SIGN_BIT | U32_LOW28_MASK)) != 1 { return 0; }
+    let cop = tape[cmp];
+    if wide {
+        if cop < OP_I64_EQ || cop > OP_I64_GE_U { return 0; }
+    } else {
+        if cop < OP_I32_EQ || cop > OP_I32_GE_U { return 0; }
+    }
+    let choice = tape[cmp + 4];
+    if choice <= cmp || choice >= tape.length || tape[choice] != OP_SELECT ||
+        unalias(tape, tape[choice + 6]) != cmp || (row < tape[5] && tape[5] <= choice) { return 0; }
+    var at = cmp + 7;
+    while at < choice {
+        let aop = tape[at];
+        let dead_lbl = aop == OP_BLOCK && x86_label_is_dead(tape, at);
+        if !dead_lbl && aop != OP_CONST && aop != OP_BINDING && aop != OP_ALIAS && aop != OP_PHI &&
+            aop != OP_TOMBSTONE && aop != OP_MUTABLE_SNAPSHOT && aop != OP_LOOP_CONTEXT &&
+            aop != OP_PATTERN_STATE && aop != OP_PATTERN_BINDING &&
+            aop != OP_BOOL_PROOF && aop != OP_TAG_FACT &&
+            aop != OP_RANGE_FACT && aop != OP_RANGE_SCOPE && aop != OP_PLANNER_BARRIER {
+            return 0;
+        }
+        at = at + 7;
+    }
+    let phi = tape[choice + 3];
+    let yes = tape[choice + 1];
+    let no = tape[choice + 2];
+    if !integer_type(tape[phi + 6]) || tape[phi + 3] == 0 { return 0; }
+    if native_forwarded(tape, yes) || native_forwarded(tape, no) { return 0; }
+    if tape[yes] == OP_CONST && tape[no] == OP_CONST {
+        let yv = constant_bits_at(tape, yes);
+        let nv = constant_bits_at(tape, no);
+        if (yv == 1u64 && nv == 0u64) || (yv == 0u64 && nv == 1u64) { return 0; }
+    }
+    let cl = unalias(tape, tape[cmp + 1]);
+    let cr = unalias(tape, tape[cmp + 2]);
+    if cl == row && cr == row { return 0; }
+    let other = if cl == row { cr } else if cr == row { cl } else { return 0; };
+    let pi = actions[cursor + 1];
+    if (probes[pi + 2] & PROBE_RO_MASK) != (if wide { PROBE_RO_U64 } else { PROBE_RO_U32 }) { return 0; }
+    var use_imm = false;
+    var oreg = X86_REG_NONE;
+    if tape[other] == OP_CONST {
+        let lit = constant_bits_at(tape, other);
+        if wide && lit + 2147483648u64 > 4294967295u64 { return 0; }
+        use_imm = true;
+    } else {
+        if native_forwarded(tape, other) { return 0; }
+        let oh = native_home_of(tape, other);
+        if oh == 0 || oh - 1 >= HOME_XMM_TAG { return 0; }
+        oreg = x86_home_reg(code, oh - 1);
+    }
+    let dscale = if wide { 3u32 } else { 2u32 };
+    let idx = unalias(tape, tape[tape[tape[row + 2] + 2] + 1]);
+    let split = native_idx_disp_split(tape, idx, dscale, u32_pair(row, prior));
+    let idx_src = u32_low(split);
+    let ireg_pre = x86_idx_gpr(code, tape, idx_src, prior);
+    let reg = x86_home_reg(code, probes[pi + 3]);
+    if reg >= X86_REG_NONE { return 0; }
+    if !use_imm && ireg_pre == 0 && oreg == X86_REG_RAX { return 0; }
+    choice
+}
+
 // Peel up to two levels of `OP_I32_ADD(x, const_k)` to return (base_row, const_offset).
 fn x86_lc_split_idx(tape: Words, idx_in: U32) -> U64 {
     var cur = unalias(tape, idx_in);
