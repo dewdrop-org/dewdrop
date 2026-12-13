@@ -640,7 +640,7 @@ check-type-namespaced-functions: self-host check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_type_namespaced_functions.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify native memory primitives, layouts, atomics, kernel profile, and allocators.
-check-native-memory: self-host
+check-native-memory: self-host dewlink
     {{ quote(PYTHON) }} scripts/check_native_memory.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify the self-hosted IR tape disassembler, --guards, and dew dump ir CLI.
