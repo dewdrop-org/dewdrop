@@ -1,6 +1,8 @@
 """Build and verify the 100% self-hosted Dew debugger core (dewbug) across native, AArch64, and Wasmtime."""
 
 import argparse
+import ast
+import base64
 import json
 from pathlib import Path
 import re
@@ -256,10 +258,22 @@ def check_target_backend_isolation():
             if arches != {"x86_64", "aarch64"}:
                 errors.append(f"{rel}: {sym} missing required arch coverage (got {sorted(arches)}, expected x86_64 & aarch64)")
 
+    # 5. Zero legacy Python debugger (`debugger.*`) imports in `scripts/check_dewbug.py`
+    self_tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=str(Path(__file__)))
+    for node in ast.walk(self_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "debugger" or alias.name.startswith("debugger."):
+                    errors.append(f"scripts/check_dewbug.py:{node.lineno}: forbidden legacy import `{alias.name}`")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "debugger" or mod.startswith("debugger."):
+                errors.append(f"scripts/check_dewbug.py:{node.lineno}: forbidden legacy import `from {mod}`")
+
     if errors:
         raise AssertionError("dewbug target-backend isolation check failed:\n  " + "\n  ".join(errors))
     print(
-        f"  [ok] dewbug target-backend isolation & cross-platform host ABI parity passed "
+        f"  [ok] dewbug target-backend isolation, zero-legacy-import & host ABI parity passed "
         f"({len(tb_native)} tb_* ops, {len(expected_sigs)} host symbols)"
     )
 
@@ -344,6 +358,21 @@ class DapClient:
         return rc, stderr
 
 
+def frame_vars(client: DapClient, frame_id: int):
+    """Fetch Arguments and Locals scopes for `frame_id` and return (args_map, locals_map, combined_map, scopes)."""
+    r_sc = client.request("scopes", {"frameId": frame_id})
+    assert r_sc["success"], r_sc
+    scopes = r_sc["body"]["scopes"]
+    assert [s["name"] for s in scopes] == ["Arguments", "Locals"], scopes
+    assert [s.get("presentationHint") for s in scopes] == ["arguments", "locals"], scopes
+    arg_list = client.request("variables", {"variablesReference": scopes[0]["variablesReference"]})["body"]["variables"]
+    loc_list = client.request("variables", {"variablesReference": scopes[1]["variablesReference"]})["body"]["variables"]
+    args_map = {v["name"]: v for v in arg_list}
+    locs_map = {v["name"]: v for v in loc_list}
+    combined = {**args_map, **locs_map}
+    return args_map, locs_map, combined, scopes
+
+
 def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, probe_tasks, probe_agg, work):
     # Session 1: multi-file main.dew + bump.dew (2 BP hits, unwound caller, in_tape_reter, stale handles, setVariable)
     c1 = DapClient(dap_bin)
@@ -380,18 +409,15 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
         assert f0["name"] == "bump" and f0["line"] == 2 and f0["source"]["path"].endswith("bump.dew"), f0
         assert f1["name"] == "caller" and f1["line"] == 7 and f1["source"]["path"].endswith("main.dew"), f1
 
-        r_sc0 = c1.request("scopes", {"frameId": f0["id"]})
-        scope0 = r_sc0["body"]["scopes"][0]["variablesReference"]
-        v0 = {v["name"]: v for v in c1.request("variables", {"variablesReference": scope0})["body"]["variables"]}
-        assert v0["input"]["value"] == "8" and v0["input"]["type"] == "U32", v0
+        a0, l0, v0, sc0 = frame_vars(c1, f0["id"])
+        scope0 = sc0[0]["variablesReference"]
+        assert a0["input"]["value"] == "8" and a0["input"]["type"] == "U32", (a0, l0)
 
         r_ev1 = c1.request("evaluate", {"frameId": f0["id"], "expression": "input * 2u32 + 1u32"})
         assert r_ev1["success"] and r_ev1["body"]["result"] == "17" and r_ev1["body"]["type"] == "U32", r_ev1
 
-        r_sc1 = c1.request("scopes", {"frameId": f1["id"]})
-        scope1 = r_sc1["body"]["scopes"][0]["variablesReference"]
-        v1 = {v["name"]: v for v in c1.request("variables", {"variablesReference": scope1})["body"]["variables"]}
-        assert v1["index"]["value"] == "0", v1
+        a1, l1, v1, _ = frame_vars(c1, f1["id"])
+        assert l1["index"]["value"] == "0", (a1, l1)
 
         r_ev_caller = c1.request("evaluate", {"frameId": f1["id"], "expression": "index + 10u32"})
         assert r_ev_caller["success"] and r_ev_caller["body"]["result"] == "10", r_ev_caller
@@ -438,10 +464,18 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
 
         f0 = c2.request("stackTrace", {"threadId": 1})["body"]["stackFrames"][0]
         assert f0["name"] == "inspect" and f0["line"] == 8
-        sc = c2.request("scopes", {"frameId": f0["id"]})["body"]["scopes"][0]["variablesReference"]
-        vs = {v["name"]: v for v in c2.request("variables", {"variablesReference": sc})["body"]["variables"]}
+        a2, _, vs, _ = frame_vars(c2, f0["id"])
+        assert "data" in a2 and "first" in a2, a2
         assert vs["data"]["value"] == "[len=142]" and vs["data"]["indexedVariables"] == 142 and vs["data"]["variablesReference"] > 0, vs
         assert vs["first"]["value"] == "42", vs
+
+        # Live checked-array indexing & expandable handle evaluation (VS Code smoke parity)
+        r_ev_idx = c2.request("evaluate", {"frameId": f0["id"], "expression": "data[1] + first"})
+        assert r_ev_idx["success"] and r_ev_idx["body"]["result"] == "9223372036854775851" and r_ev_idx["body"]["type"] == "U64", r_ev_idx
+        r_ev_arr = c2.request("evaluate", {"frameId": f0["id"], "expression": "data"})
+        assert r_ev_arr["success"] and r_ev_arr["body"]["variablesReference"] > 0, r_ev_arr
+        ev_arr_p0 = c2.request("variables", {"variablesReference": r_ev_arr["body"]["variablesReference"], "start": 0, "count": 2})["body"]["variables"]
+        assert [x["value"] for x in ev_arr_p0] == ["42", "9223372036854775809"], ev_arr_p0
 
         p0 = c2.request("variables", {"variablesReference": vs["data"]["variablesReference"], "start": 0, "count": 4})["body"]["variables"]
         assert [x["value"] for x in p0] == ["42", "9223372036854775809", "18446744073709551614", "18446744073709551614"], p0
@@ -566,14 +600,13 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
         ev_exc = c7.wait_event("stopped")
         assert ev_exc["body"]["reason"] == "exception", ev_exc
         r_ei = c7.request("exceptionInfo", {"threadId": 1})
-        assert r_ei["success"] and r_ei["body"]["exceptionId"] == "dew.checked_trap.38", r_ei
+        assert r_ei["success"] and r_ei["body"]["exceptionId"] == "dew.checked.38", r_ei
         assert "assertion failed" in r_ei["body"]["description"], r_ei
         frames = c7.request("stackTrace", {"threadId": 1})["body"]["stackFrames"]
         user_frames = [f for f in frames if f["name"] == "checked_failure"]
         assert user_frames and user_frames[0]["line"] == 3, frames
-        sc = c7.request("scopes", {"frameId": user_frames[0]["id"]})["body"]["scopes"][0]["variablesReference"]
-        vs = {v["name"]: v for v in c7.request("variables", {"variablesReference": sc})["body"]["variables"]}
-        assert vs["before"]["value"] == "42", vs
+        _, l7, vs, _ = frame_vars(c7, user_frames[0]["id"])
+        assert l7["before"]["value"] == "42" and vs["before"]["value"] == "42", vs
         assert c7.request("continue", {"threadId": 1})["success"]
         assert c7.wait_event("exited")["body"]["exitCode"] == 70
         c7.wait_event("terminated")
@@ -605,8 +638,7 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
         names = [f["name"] for f in frames]
         assert "leaf_step" in names and "mid_step" in names and "compute" in names, frames
         comp_frame = [f for f in frames if f["name"] == "compute"][0]
-        sc = c8.request("scopes", {"frameId": comp_frame["id"]})["body"]["scopes"][0]["variablesReference"]
-        vs = {v["name"]: v for v in c8.request("variables", {"variablesReference": sc})["body"]["variables"]}
+        _, _, vs, _ = frame_vars(c8, comp_frame["id"])
         assert vs["dead_tmp"]["value"] == "<unavailable>", vs
         assert vs["folded"]["value"] == "42", vs
         assert vs["combined"]["value"] == str((7 << 32) | 4), vs
@@ -618,7 +650,7 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
         rc, stderr = c8.close()
     assert rc == 0, f"DAP session 8 (optimized inline + DW_OP_piece) exited {rc}: {stderr!r}"
 
-    # Session 9: Logical tasks (tasks.dew: dewdrop/tasks seqlock snapshot)
+    # Session 9: Logical tasks (tasks.dew: dewdrop/tasks seqlock snapshot + joined history + stepInTargets)
     c9 = DapClient(dap_bin)
     try:
         assert c9.request("initialize")["success"]
@@ -626,17 +658,38 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
         assert c9.request("launch", {"program": str(probe_tasks.relative_to(ROOT))})["success"]
         r_bp = c9.request("setBreakpoints", {
             "source": {"path": "fixtures/debug/native/tasks.dew"},
-            "breakpoints": [{"line": 19}],
+            "breakpoints": [{"line": 17}, {"line": 19}],
         })
-        assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True, r_bp
+        assert r_bp["success"] and len(r_bp["body"]["breakpoints"]) == 2
+        assert all(bp["verified"] is True for bp in r_bp["body"]["breakpoints"]), r_bp
         assert c9.request("configurationDone")["success"]
+        assert c9.wait_event("stopped")["body"]["reason"] == "breakpoint"
+        # Stopped on line 17 (`let child = spawn branch(23u32)`) -> stepInTargets finds `branch`
+        f17 = c9.request("stackTrace", {"threadId": 1, "levels": 1})["body"]["stackFrames"][0]
+        assert f17["line"] == 17, f17
+        r_sit = c9.request("stepInTargets", {"frameId": f17["id"]})
+        assert r_sit["success"] and r_sit["body"]["targets"], r_sit
+        branch_target = next((t for t in r_sit["body"]["targets"] if "branch" in t["label"]), None)
+        assert branch_target is not None, r_sit
+        # Single-threaded ptrace fails closed cleanly on stepIn(targetId) rather than risking SIGTRAP on untraced worker
+        r_sit_go = c9.request("stepIn", {"threadId": 1, "targetId": branch_target["id"]})
+        assert r_sit_go["success"] is False and "multi-thread" in r_sit_go.get("message", ""), r_sit_go
+        # Continue to line 19 after join completes -> dewdrop/tasks history ring has joined tasks with string IDs
+        assert c9.request("continue", {"threadId": 1})["success"]
         assert c9.wait_event("stopped")["body"]["reason"] == "breakpoint"
         r_tasks = c9.request("dewdrop/tasks")
         assert r_tasks["success"] and "tasks" in r_tasks["body"] and r_tasks["body"]["historyUsed"] >= 1, r_tasks
-        if r_tasks["body"]["tasks"]:
-            tid = r_tasks["body"]["tasks"][0]["id"]
-            r_sel = c9.request("dewdrop/selectTask", {"taskId": tid})
-            assert r_sel["success"] and r_sel["body"]["taskId"] == tid, r_sel
+        tasks = r_tasks["body"]["tasks"]
+        assert len(tasks) >= 1, r_tasks
+        t0 = tasks[0]
+        assert isinstance(t0["id"], str) and isinstance(t0["parentId"], str), t0
+        assert t0["state"] in ("queued", "running", "completed", "joined", "failed", "context transition"), t0
+        assert any(t.get("result") == "42" for t in tasks), tasks
+        # Joined task must be rejected cleanly by selectTask (never silently aliased to main frame 0)
+        joined = next((t for t in tasks if t["state"] == "joined"), None)
+        assert joined is not None, tasks
+        r_sel = c9.request("dewdrop/selectTask", {"taskId": joined["id"]})
+        assert r_sel["success"] is False and "no live frame" in r_sel.get("message", ""), r_sel
         assert c9.request("setBreakpoints", {
             "source": {"path": "fixtures/debug/native/tasks.dew"},
             "breakpoints": [],
@@ -654,17 +707,28 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
     victim = subprocess.Popen([str(probe_dbg)], cwd=ROOT)
     # Use a sleeping child process we can reliably attach to without racing exit
     victim.wait(timeout=10)
-    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    sleeper = subprocess.Popen([
+        sys.executable, "-c",
+        "import ctypes, time\n"
+        "try:\n"
+        "  ctypes.CDLL('libc.so.6').prctl(0x59616d61, -1, 0, 0, 0)\n"
+        "except Exception:\n"
+        "  pass\n"
+        "time.sleep(30)\n",
+    ])
     c10 = DapClient(dap_bin)
     try:
         assert c10.request("initialize")["success"]
         c10.wait_event("initialized")
         r_att = c10.request("attach", {"pid": sleeper.pid})
         if r_att["success"]:
+            c10.wait_event("process")
             assert c10.request("configurationDone")["success"]
             assert c10.wait_event("stopped")["body"]["reason"] == "entry"
             mods = c10.request("modules")["body"]["modules"]
             assert len(mods) == 1 and mods[0]["path"] == f"/proc/{sleeper.pid}/exe", mods
+            # terminate must be rejected on an attached process
+            assert c10.request("terminate")["success"] is False
             assert c10.request("disconnect")["success"]
             assert sleeper.poll() is None, "detached process should still be alive"
         else:
@@ -703,12 +767,12 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
         assert c11.wait_event("stopped")["body"]["reason"] == "breakpoint"
 
         f0 = c11.request("stackTrace", {"threadId": 1})["body"]["stackFrames"][0]
-        sc = c11.request("scopes", {"frameId": f0["id"]})["body"]["scopes"][0]["variablesReference"]
-        vs = {v["name"]: v for v in c11.request("variables", {"variablesReference": sc})["body"]["variables"]}
+        _, l11, vs, _ = frame_vars(c11, f0["id"])
         assert vs["point"]["value"].startswith("Point {") and vs["point"]["variablesReference"] > 0, vs
         assert vs["choice"]["value"].startswith("Choice::Found") and vs["choice"]["variablesReference"] > 0, vs
         assert vs["absent"]["value"] == "Choice::Missing", vs
         assert vs["payload"]["value"].startswith("Box {") and vs["payload"]["variablesReference"] > 0, vs
+        assert l11["bias"]["value"] == "-2.5", l11
 
         # Expand Point struct fields
         pt_fields = {v["name"]: v["value"] for v in c11.request("variables", {"variablesReference": vs["point"]["variablesReference"]})["body"]["variables"]}
@@ -721,6 +785,18 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
         # Expand Box struct fields
         bx_fields = {v["name"]: v["value"] for v in c11.request("variables", {"variablesReference": vs["payload"]["variablesReference"]})["body"]["variables"]}
         assert bx_fields["serial"] == "18446744073709551614", bx_fields
+
+        # Live nested struct/enum/tuple field evaluation via in_tape_reter
+        for expr, expected_val, expected_ty in (
+            ("point.position", "40", "U32"),
+            ("payload.choice.point.position", "40", "U32"),
+            ("payload.serial", "18446744073709551614", "U64"),
+            ("product.0", "42", "U32"),
+            ("product.1", "-2.5", "F64"),
+            ("bias", "-2.5", "F64"),
+        ):
+            r_ev = c11.request("evaluate", {"frameId": f0["id"], "expression": expr})
+            assert r_ev["success"] and r_ev["body"]["result"] == expected_val and r_ev["body"]["type"] == expected_ty, (expr, r_ev)
 
         assert c11.request("continue", {"threadId": 1})["success"]
         assert c11.wait_event("exited")["body"]["exitCode"] == 42
@@ -863,6 +939,8 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
             assert cf.request(step_cmd, {"threadId": 1})["success"]
             ev = cf.wait_event("stopped")
             assert ev["body"]["reason"] == "exception", f"{step_cmd} on SIGSEGV got {ev!r}"
+            r_ei = cf.request("exceptionInfo", {"threadId": 1})
+            assert r_ei["success"] and r_ei["body"]["exceptionId"] == "native.11", f"{step_cmd} exceptionInfo got {r_ei!r}"
             assert cf.request("disconnect")["success"]
         finally:
             rc, stderr = cf.close()
@@ -916,6 +994,535 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
         finally:
             rc, stderr = ck.close()
         assert rc == 0, f"DAP session 15 ({step_cmd} on SIGKILL) exited {rc}: {stderr!r}"
+
+    # Session 16: values.dew (3+ stack frames, F32/F64/I64/I32/U8/Bool/Unit, Arguments vs Locals, float eval)
+    probe_vals = work / "probe-values"
+    subprocess.run(
+        (sys.executable, str(ROOT / "scripts/build_debug.py"),
+         "--compiler", str(ROOT / "build/dewdrop-dew"), "--platform", "linux-x86_64",
+         "--source", str(ROOT / "fixtures/debug/native/values.dew"),
+         "--opt", "debug", "--debug-info", "full", "--debug-runtime", "inspect",
+         "--output", str(probe_vals)),
+        cwd=ROOT, check=True, timeout=60,
+    )
+    c16 = DapClient(dap_bin)
+    try:
+        assert c16.request("initialize")["success"]
+        c16.wait_event("initialized")
+        assert c16.request("launch", {"program": str(probe_vals)})["success"]
+        r_bp = c16.request("setBreakpoints", {
+            "source": {"path": "fixtures/debug/native/values.dew"},
+            "breakpoints": [{"line": 3}],
+        })
+        assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True, r_bp
+        assert c16.request("configurationDone")["success"]
+        assert c16.wait_event("stopped")["body"]["reason"] == "breakpoint"
+        frames = c16.request("stackTrace", {"threadId": 1})["body"]["stackFrames"]
+        assert len(frames) >= 3, frames
+        assert frames[0]["name"] == "clobber" and frames[1]["name"] == "inspect_values" and frames[2]["name"] == "main", frames[:3]
+        args_iv, locs_iv, _, _ = frame_vars(c16, frames[1]["id"])
+        assert args_iv["a"]["value"] == "2" and args_iv["f"]["value"] == "7", args_iv
+        assert locs_iv["exact"]["value"] == "18446744073709551614", locs_iv
+        assert locs_iv["signed"]["value"] == "-9007199254740993", locs_iv
+        assert locs_iv["negative"]["value"] == "-23", locs_iv
+        assert locs_iv["byte_value"]["value"] == "251", locs_iv
+        assert locs_iv["enabled"]["value"] == "true", locs_iv
+        assert locs_iv["single"]["value"] == "-2.5", locs_iv
+        assert locs_iv["double"]["value"] == "17.125", locs_iv
+        assert locs_iv["unit_value"]["value"] == "()", locs_iv
+        r_f32 = c16.request("evaluate", {"frameId": frames[1]["id"], "expression": "single + 1.0f32"})
+        assert r_f32["success"] and r_f32["body"]["result"] == "-1.5" and r_f32["body"]["type"] == "F32", r_f32
+        r_f64 = c16.request("evaluate", {"frameId": frames[1]["id"], "expression": "double * 2.0f64"})
+        assert r_f64["success"] and r_f64["body"]["result"] == "34.25" and r_f64["body"]["type"] == "F64", r_f64
+        assert c16.request("continue", {"threadId": 1})["success"]
+        assert c16.wait_event("exited")["body"]["exitCode"] == 42
+        c16.wait_event("terminated")
+        assert c16.request("disconnect")["success"]
+    finally:
+        rc, stderr = c16.close()
+    assert rc == 0, f"DAP session 16 (values.dew) exited {rc}: {stderr!r}"
+
+    # Session 17: generic_breakpoints.dew (generic fn BP hits all specializations + dewdrop/breakpointInstances)
+    probe_gen = work / "probe-generic-bps"
+    subprocess.run(
+        (sys.executable, str(ROOT / "scripts/build_debug.py"),
+         "--compiler", str(ROOT / "build/dewdrop-dew"), "--platform", "linux-x86_64",
+         "--source", str(ROOT / "fixtures/debug/native/generic_breakpoints.dew"),
+         "--opt", "debug", "--debug-info", "full", "--debug-runtime", "inspect",
+         "--output", str(probe_gen)),
+        cwd=ROOT, check=True, timeout=60,
+    )
+    c17 = DapClient(dap_bin)
+    try:
+        assert c17.request("initialize")["success"]
+        c17.wait_event("initialized")
+        assert c17.request("launch", {"program": str(probe_gen)})["success"]
+        r_fb = c17.request("setFunctionBreakpoints", {"breakpoints": [{"name": "retain"}]})
+        assert r_fb["success"] and r_fb["body"]["breakpoints"][0]["verified"] is True, r_fb
+        bp_id = r_fb["body"]["breakpoints"][0]["id"]
+        r_inst = c17.request("dewdrop/breakpointInstances", {"breakpointId": bp_id})
+        assert r_inst["success"] and r_inst["body"]["totalInstances"] == 2, r_inst
+        assert c17.request("configurationDone")["success"]
+        # Hit #1: retain::<U32>(7u32)
+        assert c17.wait_event("stopped")["body"]["reason"] == "breakpoint"
+        f_g1 = c17.request("stackTrace", {"threadId": 1, "levels": 1})["body"]["stackFrames"][0]
+        assert c17.request("evaluate", {"frameId": f_g1["id"], "expression": "input"})["body"]["result"] == "7"
+        # Hit #2: retain::<U64>(18446744073709551614u64)
+        assert c17.request("continue", {"threadId": 1})["success"]
+        assert c17.wait_event("stopped")["body"]["reason"] == "breakpoint"
+        f_g2 = c17.request("stackTrace", {"threadId": 1, "levels": 1})["body"]["stackFrames"][0]
+        assert c17.request("evaluate", {"frameId": f_g2["id"], "expression": "input"})["body"]["result"] == "18446744073709551614"
+        assert c17.request("continue", {"threadId": 1})["success"]
+        assert c17.wait_event("exited")["body"]["exitCode"] == 42
+        c17.wait_event("terminated")
+        assert c17.request("disconnect")["success"]
+    finally:
+        rc, stderr = c17.close()
+    assert rc == 0, f"DAP session 17 (generic_breakpoints.dew) exited {rc}: {stderr!r}"
+
+    # Session 18: statement_steps.dew (column BPs, stepIn/next/stepOut + continued events, recursive 4+ frames)
+    probe_stmt = work / "probe-statement-steps"
+    subprocess.run(
+        (sys.executable, str(ROOT / "scripts/build_debug.py"),
+         "--compiler", str(ROOT / "build/dewdrop-dew"), "--platform", "linux-x86_64",
+         "--source", str(ROOT / "fixtures/debug/native/statement_steps.dew"),
+         "--opt", "debug", "--debug-info", "full", "--debug-runtime", "inspect",
+         "--output", str(probe_stmt)),
+        cwd=ROOT, check=True, timeout=60,
+    )
+    c18 = DapClient(dap_bin)
+    try:
+        assert c18.request("initialize")["success"]
+        c18.wait_event("initialized")
+        assert c18.request("launch", {"program": str(probe_stmt)})["success"]
+        r_locs = c18.request("breakpointLocations", {
+            "source": {"path": "fixtures/debug/native/statement_steps.dew"},
+            "line": 7,
+        })
+        assert r_locs["success"] and len(r_locs["body"]["breakpoints"]) >= 2, r_locs
+        first_col = r_locs["body"]["breakpoints"][0]["column"]
+        r_bp = c18.request("setBreakpoints", {
+            "source": {"path": "fixtures/debug/native/statement_steps.dew"},
+            "breakpoints": [{"line": 7, "column": first_col}, {"line": 10}, {"line": 17, "condition": "input == 0u32"}],
+        })
+        assert r_bp["success"] and all(bp["verified"] is True for bp in r_bp["body"]["breakpoints"]), r_bp
+        assert c18.request("configurationDone")["success"]
+        assert c18.wait_event("stopped")["body"]["reason"] == "breakpoint"
+        # next emits continued + stopped(step)
+        assert c18.request("next", {"threadId": 1})["success"]
+        c18.wait_event("continued")
+        assert c18.wait_event("stopped")["body"]["reason"] == "step"
+        # Continue to line 10 (`let answer = add(state)`) -> stepIn enters `add` -> stepOut returns to `main`
+        assert c18.request("continue", {"threadId": 1})["success"]
+        assert c18.wait_event("stopped")["body"]["reason"] == "breakpoint"
+        assert c18.request("stepIn", {"threadId": 1})["success"]
+        c18.wait_event("continued")
+        assert c18.wait_event("stopped")["body"]["reason"] == "step"
+        f_add = c18.request("stackTrace", {"threadId": 1, "levels": 1})["body"]["stackFrames"][0]
+        assert f_add["name"] == "add", f_add
+        assert c18.request("stepOut", {"threadId": 1})["success"]
+        c18.wait_event("continued")
+        assert c18.wait_event("stopped")["body"]["reason"] == "step"
+        f_back = c18.request("stackTrace", {"threadId": 1, "levels": 1})["body"]["stackFrames"][0]
+        assert f_back["name"] == "main", f_back
+        # Continue to recursive climb(0u32) -> 4 climb frames + main
+        assert c18.request("continue", {"threadId": 1})["success"]
+        assert c18.wait_event("stopped")["body"]["reason"] == "breakpoint"
+        st_rec = c18.request("stackTrace", {"threadId": 1})["body"]["stackFrames"]
+        climb_frames = [f for f in st_rec if f["name"] == "climb"]
+        assert len(climb_frames) >= 4, st_rec
+        # Clear BPs before stepping out of recursive climb(0) -> lands in climb(1) with 3 climb frames
+        assert c18.request("setBreakpoints", {
+            "source": {"path": "fixtures/debug/native/statement_steps.dew"},
+            "breakpoints": [],
+        })["success"]
+        assert c18.request("stepOut", {"threadId": 1})["success"]
+        c18.wait_event("continued")
+        assert c18.wait_event("stopped")["body"]["reason"] == "step"
+        st_after = c18.request("stackTrace", {"threadId": 1})["body"]["stackFrames"]
+        climb_after = [f for f in st_after if f["name"] == "climb"]
+        assert len(climb_after) == len(climb_frames) - 1, (len(climb_frames), st_after)
+        assert c18.request("evaluate", {"frameId": climb_after[0]["id"], "expression": "input"})["body"]["result"] == "1"
+        assert c18.request("continue", {"threadId": 1})["success"]
+        assert c18.wait_event("exited")["body"]["exitCode"] == 42
+        c18.wait_event("terminated")
+        assert c18.request("disconnect")["success"]
+    finally:
+        rc, stderr = c18.close()
+    assert rc == 0, f"DAP session 18 (statement_steps.dew) exited {rc}: {stderr!r}"
+
+    # Session 19: setExceptionBreakpoints toggling, restart, exceptionInfo gating & hitCondition validation
+    c19a = DapClient(dap_bin)
+    try:
+        assert c19a.request("initialize")["success"]
+        c19a.wait_event("initialized")
+        assert c19a.request("launch", {"program": str(probe_fail.relative_to(ROOT))})["success"]
+        r_eb_on = c19a.request("setExceptionBreakpoints", {"filters": ["dewChecked"]})
+        assert r_eb_on["success"] and r_eb_on["body"]["breakpoints"][0]["verified"] is True, r_eb_on
+        assert c19a.request("setExceptionBreakpoints", {"filters": ["badFilter"]})["success"] is False
+        # Disable dewChecked -> failure.dew exits 70 directly without stopping on exception
+        r_eb_off = c19a.request("setExceptionBreakpoints", {"filters": []})
+        assert r_eb_off["success"] and r_eb_off["body"]["breakpoints"] == [], r_eb_off
+        assert c19a.request("configurationDone")["success"]
+        assert c19a.wait_event("exited")["body"]["exitCode"] == 70
+        c19a.wait_event("terminated")
+        assert c19a.request("disconnect")["success"]
+    finally:
+        rc, stderr = c19a.close()
+    assert rc == 0, f"DAP session 19a (setExceptionBreakpoints) exited {rc}: {stderr!r}"
+
+    c19b = DapClient(dap_bin)
+    try:
+        assert c19b.request("initialize")["success"]
+        c19b.wait_event("initialized")
+        assert c19b.request("launch", {"program": str(probe_dbg.relative_to(ROOT))})["success"]
+        # Invalid hitCondition fails upfront with verified: false + message
+        r_bad_hc = c19b.request("setBreakpoints", {
+            "source": {"path": "fixtures/debug/native/bump.dew"},
+            "breakpoints": [{"line": 2, "hitCondition": "not_a_rule"}],
+        })
+        assert r_bad_hc["success"] and r_bad_hc["body"]["breakpoints"][0]["verified"] is False and r_bad_hc["body"]["breakpoints"][0].get("message"), r_bad_hc
+        # Set valid BP, hit once, verify exceptionInfo rejected on BP stop, then restart and hit input==8 again
+        r_bp = c19b.request("setBreakpoints", {
+            "source": {"path": "fixtures/debug/native/bump.dew"},
+            "breakpoints": [{"line": 2}],
+        })
+        assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True
+        assert c19b.request("configurationDone")["success"]
+        assert c19b.wait_event("stopped")["body"]["reason"] == "breakpoint"
+        assert c19b.request("exceptionInfo", {"threadId": 1})["success"] is False
+        assert c19b.request("continue", {"threadId": 1})["success"]
+        assert c19b.wait_event("stopped")["body"]["reason"] == "breakpoint"
+        f_second = c19b.request("stackTrace", {"threadId": 1, "levels": 1})["body"]["stackFrames"][0]
+        assert c19b.request("evaluate", {"frameId": f_second["id"], "expression": "input"})["body"]["result"] == "25"
+        # Restart preserves BP, resets hit count, and stops at first hit (input == 8)
+        assert c19b.request("restart")["success"]
+        assert c19b.wait_event("stopped")["body"]["reason"] == "breakpoint"
+        f_restarted = c19b.request("stackTrace", {"threadId": 1, "levels": 1})["body"]["stackFrames"][0]
+        assert c19b.request("evaluate", {"frameId": f_restarted["id"], "expression": "input"})["body"]["result"] == "8"
+        assert c19b.request("setBreakpoints", {"source": {"path": "fixtures/debug/native/bump.dew"}, "breakpoints": []})["success"]
+        assert c19b.request("continue", {"threadId": 1})["success"]
+        assert c19b.wait_event("exited")["body"]["exitCode"] == 75
+        c19b.wait_event("terminated")
+        assert c19b.request("disconnect")["success"]
+    finally:
+        rc, stderr = c19b.close()
+    assert rc == 0, f"DAP session 19b (restart / hitCondition / exceptionInfo gating) exited {rc}: {stderr!r}"
+
+    # Session 20: sourceMap, sourceReference, allowModifiedSources, 0-based line 0, and binary stdout (output.dew)
+    native_dir = str((ROOT / "fixtures/debug/native").resolve())
+    probe_mapped = work / "probe-mapped"
+    subprocess.run(
+        (sys.executable, str(ROOT / "scripts/build_debug.py"),
+         "--compiler", str(ROOT / "build/dewdrop-dew"), "--platform", "linux-x86_64",
+         "--source", str(ROOT / "fixtures/debug/native/main.dew"),
+         "--source", str(ROOT / "fixtures/debug/native/bump.dew"),
+         "--debug-prefix-map", f"{native_dir}=/virtual/dew",
+         "--opt", "debug", "--debug-info", "full", "--debug-runtime", "inspect",
+         "--output", str(probe_mapped)),
+        cwd=ROOT, check=True, timeout=60,
+    )
+    c20a = DapClient(dap_bin)
+    try:
+        assert c20a.request("initialize")["success"]
+        c20a.wait_event("initialized")
+        assert c20a.request("launch", {
+            "program": str(probe_mapped),
+            "sourceMap": [["/virtual/dew", native_dir]],
+        })["success"]
+        r_ls = c20a.request("loadedSources")
+        assert r_ls["success"], r_ls
+        bump_src = next((s for s in r_ls["body"]["sources"] if s["path"].endswith("bump.dew")), None)
+        assert bump_src is not None and bump_src["path"].startswith(native_dir), r_ls
+        assert bump_src.get("sourceReference", 0) > 0, bump_src
+        r_src = c20a.request("source", {"sourceReference": bump_src["sourceReference"]})
+        assert r_src["success"] and "fn bump" in r_src["body"]["content"] and r_src["body"].get("mimeType") == "text/plain", r_src
+        r_bp = c20a.request("setBreakpoints", {
+            "source": {"path": str(Path(native_dir) / "bump.dew")},
+            "breakpoints": [{"line": 2}],
+        })
+        assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True, r_bp
+        assert c20a.request("configurationDone")["success"]
+        assert c20a.wait_event("stopped")["body"]["reason"] == "breakpoint"
+        f_m = c20a.request("stackTrace", {"threadId": 1, "levels": 1})["body"]["stackFrames"][0]
+        assert f_m["source"]["path"] == str(Path(native_dir) / "bump.dew"), f_m
+        assert c20a.request("setBreakpoints", {"source": {"path": str(Path(native_dir) / "bump.dew")}, "breakpoints": []})["success"]
+        assert c20a.request("continue", {"threadId": 1})["success"]
+        assert c20a.wait_event("exited")["body"]["exitCode"] == 75
+        c20a.wait_event("terminated")
+        assert c20a.request("disconnect")["success"]
+    finally:
+        rc, stderr = c20a.close()
+    assert rc == 0, f"DAP session 20a (sourceMap / sourceReference) exited {rc}: {stderr!r}"
+
+    # 20b: allowModifiedSources enforcement + 0-based line 0 BP
+    mod_src = work / "one_line.dew"
+    mod_src.write_text("pub fn main() -> U32 { 42u32 }\n", encoding="utf-8")
+    mod_bin = work / "one-line-bin"
+    subprocess.run(
+        (sys.executable, str(ROOT / "scripts/build_debug.py"),
+         "--compiler", str(ROOT / "build/dewdrop-dew"), "--platform", "linux-x86_64",
+         "--source", str(mod_src),
+         "--opt", "debug", "--debug-info", "full", "--debug-runtime", "inspect",
+         "--output", str(mod_bin)),
+        cwd=ROOT, check=True, timeout=60,
+    )
+    # 0-based line 0 BP check before modifying source
+    c20b = DapClient(dap_bin)
+    try:
+        assert c20b.request("initialize", {"linesStartAt1": False, "columnsStartAt1": False})["success"]
+        c20b.wait_event("initialized")
+        assert c20b.request("launch", {"program": str(mod_bin)})["success"]
+        r_bp0 = c20b.request("setBreakpoints", {
+            "source": {"path": str(mod_src)},
+            "breakpoints": [{"line": 0}],
+        })
+        assert r_bp0["success"] and r_bp0["body"]["breakpoints"][0]["verified"] is True and r_bp0["body"]["breakpoints"][0]["line"] == 0, r_bp0
+        assert c20b.request("configurationDone")["success"]
+        assert c20b.wait_event("stopped")["body"]["reason"] == "breakpoint"
+        assert c20b.request("continue", {"threadId": 1})["success"]
+        assert c20b.wait_event("exited")["body"]["exitCode"] == 42
+        c20b.wait_event("terminated")
+        assert c20b.request("disconnect")["success"]
+    finally:
+        rc, stderr = c20b.close()
+    assert rc == 0, f"DAP session 20b (0-based line 0 BP) exited {rc}: {stderr!r}"
+
+    # Modify source on disk: rejected when allowModifiedSources=false, allowed when true
+    mod_src.write_text("pub fn main() -> U32 { 42u32 } // edited\n", encoding="utf-8")
+    for allow_mod, expect_ok in ((False, False), (True, True)):
+        c20m = DapClient(dap_bin)
+        try:
+            assert c20m.request("initialize")["success"]
+            c20m.wait_event("initialized")
+            assert c20m.request("launch", {"program": str(mod_bin), "allowModifiedSources": allow_mod, "stopOnEntry": True})["success"]
+            r_s = c20m.request("source", {"source": {"path": str(mod_src)}})
+            assert r_s["success"] is expect_ok, (allow_mod, r_s)
+            assert c20m.request("disconnect")["success"]
+        finally:
+            rc, stderr = c20m.close()
+        assert rc == 0, f"DAP session 20b (allowModifiedSources={allow_mod}) exited {rc}: {stderr!r}"
+
+    # 20c: binary stdout capture (raw bytes 0x00 0xFF 0x41 -> lossless base64 in DAP output event)
+    out_src = work / "binary_output.dew"
+    out_src.write_text(
+        'extern "rt" {\n'
+        '    fn rt_writer_init(w: Ref<Array<U64>>, kind: U32, handle: U32, cap: U32) -> U32 = "ds_writer_init"\n'
+        '    fn rt_writer_write_byte(w: Ref<Array<U64>>, byte: U32) -> I32 = "ds_writer_write_byte"\n'
+        '    fn rt_writer_flush(w: Ref<Array<U64>>) -> I32 = "ds_writer_flush"\n'
+        '}\n'
+        'pub fn main() -> U32 {\n'
+        '    let w: Array<U64> = []\n'
+        '    rt_writer_init(&w, 2u32, 1u32, 64u32)\n'
+        '    rt_writer_write_byte(&w, 0u32)\n'
+        '    rt_writer_write_byte(&w, 255u32)\n'
+        '    rt_writer_write_byte(&w, 65u32)\n'
+        '    rt_writer_flush(&w)\n'
+        '    42u32\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    probe_out = work / "probe-output"
+    subprocess.run(
+        (sys.executable, str(ROOT / "scripts/build_debug.py"),
+         "--compiler", str(ROOT / "build/dewdrop-dew"), "--platform", "linux-x86_64",
+         "--source", str(out_src),
+         "--opt", "debug", "--debug-info", "full", "--debug-runtime", "inspect",
+         "--output", str(probe_out)),
+        cwd=ROOT, check=True, timeout=60,
+    )
+    c20c = DapClient(dap_bin)
+    try:
+        assert c20c.request("initialize")["success"]
+        c20c.wait_event("initialized")
+        assert c20c.request("launch", {"program": str(probe_out)})["success"]
+        assert c20c.request("configurationDone")["success"]
+        assert c20c.wait_event("exited")["body"]["exitCode"] == 42
+        c20c.wait_event("terminated")
+        raw_stdout = b"".join(
+            base64.b64decode(ev["body"]["data"]["bytes"])
+            for ev in c20c.events
+            if ev.get("event") == "output" and ev["body"].get("category") == "stdout" and isinstance(ev["body"].get("data"), dict)
+        )
+        assert raw_stdout == b"\x00\xffA", f"expected raw binary stdout b'\\x00\\xffA', got {raw_stdout!r}"
+        assert c20c.request("disconnect")["success"]
+    finally:
+        rc, stderr = c20c.close()
+    assert rc == 0, f"DAP session 20c (output.dew binary stdout) exited {rc}: {stderr!r}"
+
+
+def run_wasm_fixture_checks(compiler: Path, wasmtime: str, work: Path):
+    """Compile and verify all 6 Dew-syntax Wasm debug fixtures (linked+provider, memory, trap, scalar, failure, tasks) exclusively through dewbug."""
+    node = shutil.which("node")
+    if not node:
+        raise AssertionError("node is required to verify dewbug Wasm-JS fixture inspection")
+
+    # 1. Build dewbug Wasm-JS bundle (`dewbug.mjs` + `dewbug.wasm`) directly from dewbug/sources_wasm.txt
+    dewbug_mjs = work / "dewbug.mjs"
+    subprocess.run(
+        (sys.executable, str(ROOT / "dew"), "build", "--compiler", str(compiler),
+         "-Dtarget=wasm-js", "--no-top-level-await", "-o", str(dewbug_mjs),
+         *(str(p) for p in dewbug_wasm_sources())),
+        cwd=ROOT, check=True, capture_output=True, timeout=120,
+    )
+    assert dewbug_mjs.exists() and dewbug_mjs.with_suffix(".wasm").exists()
+
+    # 2. Build all Wasm debug fixtures under fixtures/debug/wasm/ + p0/scalar.dew + native/failure.dew + native/tasks.dew
+    wasm_dir = ROOT / "fixtures/debug/wasm"
+    fixtures_manifest = []
+
+    def build_wasm_fixture(name: str, sources: list[Path], expected_src: Path, expected_exit: int | None, extra_link: list[str] | None = None):
+        obj = work / f"wasm_{name}.obj.wasm"
+        out = work / f"wasm_{name}.wasm"
+        compile_dew(compiler, "wasm32-wasi", ["--opt=debug", "--debug-info=full"], sources, obj)
+        cmd = [sys.executable, str(ROOT / "scripts/link_wasm.py"), str(obj), str(out), "--debug-dwarf"]
+        if extra_link:
+            cmd.extend(extra_link)
+        subprocess.run(cmd, cwd=ROOT, check=True, timeout=60)
+        if expected_exit is not None:
+            res = subprocess.run((wasmtime, "run", "-W", "multi-memory=y", str(out)), capture_output=True, timeout=30)
+            if expected_exit == -1:
+                assert res.returncode != 0, f"Wasm trap fixture {name} unexpectedly exited 0"
+            else:
+                assert res.returncode == expected_exit, f"Wasm fixture {name} exited {res.returncode} (expected {expected_exit}): {res.stderr!r}"
+        fixtures_manifest.append({
+            "name": name,
+            "obj": str(obj),
+            "wasm": str(out),
+            "source": str(expected_src),
+            "sourceName": expected_src.name,
+        })
+
+    build_wasm_fixture("scalar", [ROOT / "fixtures/debug/p0/scalar.dew"], ROOT / "fixtures/debug/p0/scalar.dew", 22)
+    build_wasm_fixture("failure", [ROOT / "fixtures/debug/native/failure.dew"], ROOT / "fixtures/debug/native/failure.dew", 70)
+    build_wasm_fixture("tasks", [ROOT / "fixtures/debug/native/tasks.dew"], ROOT / "fixtures/debug/native/tasks.dew", 42)
+
+    # Cross-module linked provider (linked.dew + provider.dew)
+    prov_obj = work / "wasm_provider.obj.wasm"
+    compile_dew(compiler, "wasm32-wasi", ["--opt=debug", "--debug-info=full"], [wasm_dir / "provider.dew"], prov_obj)
+    build_wasm_fixture("linked", [wasm_dir / "linked.dew"], wasm_dir / "linked.dew", 42,
+                       extra_link=["--link-module", "probe", str(prov_obj)])
+
+    # Independent Wasm memories (memory.dew + grow.wat + read.wat) & Wasm trap (trap.dew + read.wat)
+    wat2wasm = shutil.which("wat2wasm")
+    assert wat2wasm, "wat2wasm is required to compile fixtures/debug/wasm/{grow,read}.wat"
+    first_wasm = work / "wasm_first.wasm"
+    second_wasm = work / "wasm_second.wasm"
+    subprocess.run((wat2wasm, str(wasm_dir / "grow.wat"), "-o", str(first_wasm)), cwd=ROOT, check=True, timeout=30)
+    subprocess.run((wat2wasm, str(wasm_dir / "read.wat"), "-o", str(second_wasm)), cwd=ROOT, check=True, timeout=30)
+    build_wasm_fixture("memory", [wasm_dir / "memory.dew"], wasm_dir / "memory.dew", 42,
+                       extra_link=["--link-module", "first", str(first_wasm), "--link-module", "second", str(second_wasm)])
+    build_wasm_fixture("trap", [wasm_dir / "trap.dew"], wasm_dir / "trap.dew", -1,
+                       extra_link=["--link-module", "second", str(second_wasm)])
+
+    manifest_path = work / "wasm_fixtures.json"
+    manifest_path.write_text(json.dumps(fixtures_manifest), encoding="utf-8")
+
+    # 3. Verify EVERY Wasm fixture + Bug #61 + float evaluation exclusively via dewbug.mjs / dewbug.wasm
+    verifier_js = work / "verify_wasm_fixtures.mjs"
+    verifier_js.write_text(
+        "import assert from 'node:assert/strict';\n"
+        "import fs from 'node:fs';\n"
+        "import { pathToFileURL } from 'node:url';\n"
+        "const [mjsPath, manifestPath] = process.argv.slice(2);\n"
+        "const mod = await import(pathToFileURL(mjsPath).href);\n"
+        "const api = await mod.instantiate(fs.readFileSync(mjsPath.replace(/\\.mjs$/, '.wasm')));\n"
+        "const dec = new TextDecoder();\n"
+        "const fixtures = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));\n"
+        "function readUleb(buf, pos) {\n"
+        "  let val = 0, shift = 0;\n"
+        "  while (pos < buf.length) {\n"
+        "    const b = buf[pos++];\n"
+        "    val |= (b & 0x7f) << shift;\n"
+        "    if ((b & 0x80) === 0) return [val >>> 0, pos];\n"
+        "    shift += 7;\n"
+        "  }\n"
+        "  throw new Error('truncated uleb128');\n"
+        "}\n"
+        "for (const f of fixtures) {\n"
+        "  const obj = new Uint8Array(fs.readFileSync(f.obj));\n"
+        "  const wasm = new Uint8Array(fs.readFileSync(f.wasm));\n"
+        "  const srcBytes = new Uint8Array(fs.readFileSync(f.source));\n"
+        "  // 1. Object dew.debug.sources + FNV-1a-64 fingerprint match via dewbug\n"
+        "  const srcSec = api.dewbug_wasm_custom_section(obj, 'dew.debug.sources');\n"
+        "  assert.equal(srcSec[0], 1, `${f.name}: missing dew.debug.sources in object`);\n"
+        "  const srcSlice = obj.slice(srcSec[1], srcSec[2]);\n"
+        "  let [ver, at] = readUleb(srcSlice, 0);\n"
+        "  assert.ok(ver >= 1 && ver <= 4, `${f.name}: unexpected dew.debug.sources version ${ver}`);\n"
+        "  let srcCount;\n"
+        "  [srcCount, at] = readUleb(srcSlice, at);\n"
+        "  assert.ok(srcCount >= 1, `${f.name}: empty dew.debug.sources`);\n"
+        "  const wantFp = api.dewbug_fnv1a64(srcBytes);\n"
+        "  const dv = new DataView(srcSlice.buffer, srcSlice.byteOffset, srcSlice.byteLength);\n"
+        "  let matchedSrc = false;\n"
+        "  for (let i = 0; i < srcCount; i++) {\n"
+        "    let plen;\n"
+        "    [plen, at] = readUleb(srcSlice, at);\n"
+        "    const p = dec.decode(srcSlice.slice(at, at + plen));\n"
+        "    at += plen;\n"
+        "    const fpLo = dv.getUint32(at, true);\n"
+        "    const fpHi = dv.getUint32(at + 4, true);\n"
+        "    at += 8;\n"
+        "    if (p.endsWith(f.sourceName)) {\n"
+        "      assert.equal(fpLo, wantFp[0], `${f.name}: fp lo mismatch`);\n"
+        "      assert.equal(fpHi, wantFp[1], `${f.name}: fp hi mismatch`);\n"
+        "      matchedSrc = true;\n"
+        "    }\n"
+        "  }\n"
+        "  assert.ok(matchedSrc, `${f.name}: source ${f.sourceName} not found in dew.debug.sources`);\n"
+        "  // 2. Final linked .wasm dew.debug.image + DWARF 5 custom sections (.debug_line, .debug_info, .debug_abbrev)\n"
+        "  const imgSec = api.dewbug_wasm_custom_section(wasm, 'dew.debug.image');\n"
+        "  assert.equal(imgSec[0], 1, `${f.name}: missing dew.debug.image in linked wasm`);\n"
+        "  const img = JSON.parse(dec.decode(wasm.slice(imgSec[1], imgSec[2])));\n"
+        "  assert.equal(img.version, 1, `${f.name}: unexpected dew.debug.image version`);\n"
+        "  assert.ok(Array.isArray(img.memories) && img.memories.length >= 1, `${f.name}: missing memories`);\n"
+        "  if (f.name === 'memory') {\n"
+        "    assert.ok(img.memories.some((m) => m[0] === 'first' && m[1] === 'data'), `memory: missing first.data`);\n"
+        "    assert.ok(img.memories.some((m) => m[0] === 'second' && m[1] === 'data'), `memory: missing second.data`);\n"
+        "  }\n"
+        "  if (f.name === 'tasks') {\n"
+        "    assert.ok(Array.isArray(img.tasks) && img.tasks.length >= 1, `tasks: missing Wasm serial task metadata`);\n"
+        "  }\n"
+        "  for (const secName of ['.debug_line', '.debug_info', '.debug_abbrev']) {\n"
+        "    const sec = api.dewbug_wasm_custom_section(wasm, secName);\n"
+        "    assert.equal(sec[0], 1, `${f.name}: missing ${secName} in linked wasm`);\n"
+        "    assert.ok(sec[2] > sec[1], `${f.name}: empty ${secName}`);\n"
+        "  }\n"
+        "  const lineSec = api.dewbug_wasm_custom_section(wasm, '.debug_line');\n"
+        "  const decoded = api.dewbug_dwarf_decode_lines_slice(wasm, lineSec[1], lineSec[2] - lineSec[1]);\n"
+        "  assert.equal(decoded[0], 0, `${f.name}: DWARF .debug_line decode failed`);\n"
+        "  const fileCount = decoded[1];\n"
+        "  const rowCount = decoded[2];\n"
+        "  assert.ok(fileCount >= 1 && rowCount >= 1, `${f.name}: empty DWARF line table`);\n"
+        "  const files = [];\n"
+        "  for (let i = 0; i < fileCount; i++) {\n"
+        "    files.push(dec.decode(wasm.slice(decoded[3 + i * 2], decoded[4 + i * 2])));\n"
+        "  }\n"
+        "  assert.ok(files.some((p) => p.endsWith(f.sourceName)), `${f.name}: ${f.sourceName} missing from .debug_line files ${files}`);\n"
+        "  if (f.name === 'linked') {\n"
+        "    assert.ok(files.some((p) => p.endsWith('provider.dew')), `linked: provider.dew missing from .debug_line files ${files}`);\n"
+        "  }\n"
+        "}\n"
+        "// 3. Bug #61 & float evaluation exclusively via dewbug.wasm in_tape_reter\n"
+        "const emptyU8 = new Uint8Array(0);\n"
+        "const emptyU32 = new Uint32Array(0);\n"
+        "const u64 = (r) => BigInt(r[2]) | (BigInt(r[3]) << 32n);\n"
+        "const e1 = api.dewbug_eval_expr('5000000000 + 1', emptyU8, emptyU32);\n"
+        "assert.equal(e1[0], 0); assert.equal(e1[1], 5); assert.equal(u64(e1), 5000000001n);\n"
+        "const e2 = api.dewbug_eval_expr('0x1_0000_0000 == 0', emptyU8, emptyU32);\n"
+        "assert.equal(e2[0], 0); assert.equal(e2[1], 1); assert.equal(u64(e2), 0n);\n"
+        "const e3 = api.dewbug_eval_expr('-5000000000 + 1', emptyU8, emptyU32);\n"
+        "assert.equal(e3[0], 0); assert.equal(e3[1], 5); assert.equal(BigInt.asIntN(64, u64(e3)), -4999999999n);\n"
+        "const e4 = api.dewbug_eval_expr('17.125f64 * 2.0f64', emptyU8, emptyU32);\n"
+        "assert.equal(e4[0], 0); assert.equal(e4[1], 11); assert.equal(u64(e4), 0x4041200000000000n);\n"
+        "console.log(`verified ${fixtures.length} Wasm debug fixtures exclusively through dewbug.wasm`);\n",
+        encoding="utf-8",
+    )
+    res = subprocess.run((node, str(verifier_js), str(dewbug_mjs), str(manifest_path)),
+                         cwd=ROOT, capture_output=True, text=True, timeout=60)
+    if res.returncode != 0:
+        raise AssertionError(f"dewbug Wasm fixture verification failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+    print(f"  [ok] {res.stdout.strip()} (zero debugger/*.py dependency)")
 
 
 def main():
@@ -1111,7 +1718,10 @@ def main():
                     subprocess.check_output((readelf, "-sW", str(dap_bin))),
                 )
             run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, probe_tasks, probe_agg, work)
-            print(f"  [ok] dewbug self-hosted stdio DAP server passed 14-session suite ({dap_bin.stat().st_size} B static zero-libc ELF)")
+            print(f"  [ok] dewbug self-hosted stdio DAP server passed 20-session parity suite ({dap_bin.stat().st_size} B static zero-libc ELF)")
+
+            # Exclusive dewbug verification of all fixtures/debug/wasm/ artifacts (+ scalar/failure/tasks) via dewbug.wasm
+            run_wasm_fixture_checks(args.compiler, args.wasmtime, work)
 
             arm64_dap_o = work / "dewbug-dap-arm64.o"
             arm64_dap_bin = work / "dewbug-dap-arm64"
@@ -1316,20 +1926,10 @@ def main():
                 assert "S_DEFRANGE_REGISTER_REL" not in dump, dump
         print("  [ok] Windows CodeView optimized constant/register location checks passed (x86_64 + aarch64)")
 
-        # Wave 3D regression checks (#57, #61, #67)
-        sys.path.insert(0, str(ROOT))
-        from debugger.evaluate import Value as EvalValue, evaluate as eval_dew
+        # Wave 3D regression checks (#57, #67; Bug #61 verified exclusively via dewbug self_test + dewbug.wasm above)
         from types import SimpleNamespace
         from link_native import resolve_named_providers
         import bench_dew
-
-        # Bug #61: nested tuple access t.0.1 and >32-bit unsuffixed integer literals
-        inner = EvalValue("Tuple", None, field=lambda k: EvalValue("I32", 99) if k == "1" else EvalValue("I32", 11))
-        outer = EvalValue("Tuple", None, field=lambda k: inner if k == "0" else EvalValue("I32", 0))
-        assert eval_dew("t.0.1", lambda n: outer).data == 99
-        assert eval_dew("5000000000 + 1", lambda n: outer).data == 5000000001
-        assert eval_dew("0x1_0000_0000 == 0", lambda n: outer).data is False
-        assert eval_dew("-5000000000 + 1", lambda n: outer).data == -4999999999
 
         # Bug #57: non-ds_* extern "rt" under SimpleNamespace without compiler_host must not AttributeError
         try:
@@ -1346,7 +1946,7 @@ def main():
             cwd=work, env=_os.environ.copy(), measure_helper=None,
         )
         assert rc_b == 0 and out_b == b"ok" and len(err_b) == 200000
-        print("  [ok] Wave 3D regression checks passed (#57, #61, #67)")
+        print("  [ok] Wave 3D regression checks passed (#57, #61 via dewbug, #67)")
 
     print("100% self-hosted dewbug verification PASSED.")
 
