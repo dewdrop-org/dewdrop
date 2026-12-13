@@ -1725,6 +1725,151 @@ async function testWave3cLspRegressions() {
   }
 }
 
+async function testUnaryRefTypesLsp() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-unary-ref-'));
+  try {
+    const filePath = path.join(tmpDir, 'unary_ref.dew');
+    const src = [
+      'struct Point {',
+      '    x: U32',
+      '    y: U32',
+      '}',
+      'type PtBuf = &Array<Point>',
+      'fn Array::count_items<t>(self: &Array<t>) -> U32 {',
+      '    self.len',
+      '}',
+      'fn inspect(pts: &Array<Point>, r: &U32, alias_buf: PtBuf) -> U32 {',
+      '    let val = ref_get(r);',
+      '    let mut total = val;',
+      '    for p in pts {',
+      '        total = total + p.x;',
+      '    }',
+      '    let n = pts.count_items();',
+      '    let m = alias_buf.len;',
+      '    total + n + m',
+      '}',
+    ].join('\n') + '\n';
+    fs.writeFileSync(filePath, src);
+
+    const child = spawn(process.execPath, [SERVER_PATH], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const client = new LspTestClient(child);
+    try {
+      await client.request('initialize', {
+        processId: null,
+        rootUri: pathToFileURL(tmpDir).toString(),
+        capabilities: {},
+      });
+      client.notify('initialized', {});
+
+      const uri = pathToFileURL(filePath).toString();
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri, languageId: 'dew', version: 1, text: src },
+      });
+      const diags = await client.waitForDiagnostics(uri);
+      const errors = (diags || []).filter((d) => d.severity === 1);
+      assert.equal(errors.length, 0, `expected zero diagnostics for &T syntax, got ${JSON.stringify(errors)}`);
+
+      // Hover on `pts` parameter should display `&Array<Point>`
+      const ptsHover = await client.request('textDocument/hover', {
+        textDocument: { uri },
+        position: { line: 8, character: 11 },
+      });
+      assert.ok(
+        ptsHover && ptsHover.contents && String(ptsHover.contents.value || ptsHover.contents).includes('&Array<Point>'),
+        `expected &Array<Point> in hover for pts, got ${JSON.stringify(ptsHover)}`,
+      );
+
+      // Hover on `val` (`let val = ref_get(r)` where `r: &U32`) should infer `U32`
+      const valHover = await client.request('textDocument/hover', {
+        textDocument: { uri },
+        position: { line: 9, character: 9 },
+      });
+      assert.ok(
+        valHover && valHover.contents && String(valHover.contents.value || valHover.contents).includes('U32'),
+        `expected U32 in hover for ref_get(r: &U32), got ${JSON.stringify(valHover)}`,
+      );
+
+      // Go-to-definition on `Point` inside `&Array<Point>` should jump to `struct Point` (line 0)
+      const ptDef = await client.request('textDocument/definition', {
+        textDocument: { uri },
+        position: { line: 8, character: 24 },
+      });
+      const ptLoc = Array.isArray(ptDef) ? ptDef[0] : ptDef;
+      assert.ok(ptLoc && ptLoc.range && ptLoc.range.start.line === 0,
+        `expected Point in &Array<Point> to jump to line 0, got ${JSON.stringify(ptDef)}`);
+
+      // Go-to-definition on `pts.count_items()` should jump to `fn Array::count_items` (line 5)
+      const methDef = await client.request('textDocument/definition', {
+        textDocument: { uri },
+        position: { line: 14, character: 18 },
+      });
+      const methLoc = Array.isArray(methDef) ? methDef[0] : methDef;
+      assert.ok(methLoc && methLoc.range && methLoc.range.start.line === 5,
+        `expected pts.count_items() to jump to line 5, got ${JSON.stringify(methDef)}`);
+
+      // Completion on `p.` inside `for p in pts` (`pts: &Array<Point>`) should include Point fields `x`, `y`
+      const pComp = await client.request('textDocument/completion', {
+        textDocument: { uri },
+        position: { line: 12, character: 26 },
+      });
+      const pItems = Array.isArray(pComp) ? pComp : (pComp && pComp.items) || [];
+      assert.ok(pItems.some((it) => it.label === 'x') && pItems.some((it) => it.label === 'y'),
+        `expected Point field completions on for-loop elem of &Array<Point>, got ${JSON.stringify(pItems.map((i) => i.label))}`);
+
+      // Completion on `pts.` (`&Array<Point>`) should include `len`, `push`, and `count_items`
+      const ptsComp = await client.request('textDocument/completion', {
+        textDocument: { uri },
+        position: { line: 14, character: 16 },
+      });
+      const ptsItems = Array.isArray(ptsComp) ? ptsComp : (ptsComp && ptsComp.items) || [];
+      assert.ok(
+        ptsItems.some((it) => it.label === 'len') &&
+        ptsItems.some((it) => it.label === 'push') &&
+        ptsItems.some((it) => it.label === 'count_items'),
+        `expected Array built-in and method completions on &Array<Point>, got ${JSON.stringify(ptsItems.map((i) => i.label))}`,
+      );
+
+      // Type-position completion after `&` (`fn incomplete(x: &, y: U32) -> U32`) + parameter recovery
+      const editPath = path.join(tmpDir, 'incomplete_amp.dew');
+      const editUri = pathToFileURL(editPath).toString();
+      const editSrc = 'struct Item { v: U32 }\nfn incomplete(x: &, y: U32) -> U32 {\n    y\n}\n';
+      fs.writeFileSync(editPath, editSrc);
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: editUri, languageId: 'dew', version: 1, text: editSrc },
+      });
+      await client.waitForDiagnostics(editUri);
+      const ampComp = await client.request('textDocument/completion', {
+        textDocument: { uri: editUri },
+        position: { line: 1, character: 18 },
+      });
+      const ampItems = Array.isArray(ampComp) ? ampComp : (ampComp && ampComp.items) || [];
+      assert.ok(
+        ampItems.some((it) => it.label === 'U32') &&
+        ampItems.some((it) => it.label === 'Array') &&
+        ampItems.some((it) => it.label === 'Item'),
+        `expected built-in and user type completions after &: got ${JSON.stringify(ampItems.map((i) => i.label))}`,
+      );
+      const yHover = await client.request('textDocument/hover', {
+        textDocument: { uri: editUri },
+        position: { line: 2, character: 4 },
+      });
+      assert.ok(
+        yHover && yHover.contents && String(yHover.contents.value || yHover.contents).includes('U32'),
+        `expected parameter y to recover and hover as U32 after incomplete x: &,: got ${JSON.stringify(yHover)}`,
+      );
+
+      await client.request('shutdown');
+      client.notify('exit');
+    } finally {
+      child.kill();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run python3 scripts/build_language_service.py first.`);
   await testDirectWasmModule();
@@ -1736,6 +1881,7 @@ async function main() {
   await testGeneralArraysAndMultiArrayStructs();
   await testTypeNamespacedFunctionsLsp();
   await testWave3cLspRegressions();
+  await testUnaryRefTypesLsp();
   console.log('DEW LANGUAGE SERVICE TESTS PASSED');
 }
 

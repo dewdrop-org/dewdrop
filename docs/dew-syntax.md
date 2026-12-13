@@ -574,6 +574,7 @@ type         = scalar-type
              | identifier "<" types ">"
              | "Array" "<" type ">"
              | "Ref" "<" type ">"
+             | "&" type
              | "unsafe"? "fn" "(" (type ("," type)* ","?)? ")" "->" type
              | "[" ("U8" | "u8") ";" decimal "]"
              | "(" ")"
@@ -820,11 +821,15 @@ beyond that position traps. `array_push(array, value)` returns the zero-based
 index written, while `.push(value)` returns the new length. `for` and indexed
 operations observe logical elements rather than backing words.
 
-`Ref<T>` is either an element reference for a supported scalar `T` or a borrow
-of an `Array<T>`. `&array[index]` and `array_ref` create an element reference.
-`&array` creates a borrowed array view. `ref_get` and `ref_set` access an
-element reference; ordinary indexing, `.len`, and `.push` work through a
-borrowed array view.
+`Ref<T>` (or its unary shorthand `&T`, such as `&U32`, `&String`, or `&Array<T>`)
+is either an element reference for a supported scalar/`String` `T` or a borrow
+of an `Array<T>`. `&T` lowers identically to `Ref<T>` in every type position
+(parameters, return types, `let`/`var` annotations, generic arguments, struct/enum
+fields, `type` aliases, and type-namespaced methods), so `&T` and `Ref<T>` are
+interchangeable and represent the exact same type. `&array[index]` and `array_ref`
+create an element reference. `&array` creates a borrowed array view. `ref_get` and
+`ref_set` access an element reference; ordinary indexing, `.len`, and `.push` work
+through a borrowed array view.
 
 A reference contains checked identity, not a raw address. It follows an array
 element when the backing allocation grows. Copying a reference preserves its

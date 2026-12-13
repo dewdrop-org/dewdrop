@@ -102,12 +102,14 @@ When an array grows past its inline buffer, the runtime transparently promotes i
 
 ---
 
-## 3. Copy-by-Value vs. Borrowing (`Ref<Array<T>>`)
+## 3. Copy-by-Value vs. Borrowing (`Ref<Array<T>>` / `&Array<T>`)
 
 This is the single most important rule for working with arrays and structs in Dew:
 
 > **Passing an `Array<T>` by value copies it.**  
-> **Passing `&array` to a `Ref<Array<T>>` borrows the caller's storage with zero copy.**
+> **Passing `&array` to a `Ref<Array<T>>` (shorthand: `&Array<T>`) borrows the caller's storage with zero copy.**
+
+`&T` is a first-class shorthand for `Ref<T>` in every type position—`&Array<U32>` and `Ref<Array<U32>>` (and `&U32` and `Ref<U32>`) are the exact same type and can be used interchangeably.
 
 Watch the difference in action:
 
@@ -141,7 +143,7 @@ Notice how convenient borrowed array views are:
 
 ---
 
-## 4. Element References (`Ref<T>`) & Generational Safety
+## 4. Element References (`Ref<T>` / `&T`) & Generational Safety
 
 You can also borrow a single scalar element inside an array using `&array[index]` (or `array_ref(array, index)`), then read or update it with `ref_get` and `ref_set`:
 

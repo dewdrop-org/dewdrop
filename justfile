@@ -151,6 +151,7 @@ check: dew dewtest check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_opaque_newtypes.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_type_namespaced_functions.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_local_visibility.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_unary_ref_types.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 check-stdlib: self-host check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} \
@@ -687,6 +688,10 @@ check-opaque-newtypes: dew dewtest
 # Verify type-namespaced functions, value/ref receiver aliasing, and stdlib methods.
 check-type-namespaced-functions: dewlink check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_type_namespaced_functions.py --compiler {{ quote(SELF_HOST_EXE) }}
+
+# Verify unary `&T` reference type syntax across native, Wasm, cross-targets, and diagnostics.
+check-unary-ref-types: dewlink
+    {{ quote(PYTHON) }} scripts/check_unary_ref_types.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify file-private (`local`) visibility across multi-file packages.
 check-local-visibility: dewlink
