@@ -259,3 +259,74 @@ Every optimization in PR-08 must satisfy **all** of the following budgets (verif
 | **Per-pass asymptotic complexity** | $O(A \cdot N^3)$, $O(N_{spilled}^2)$, $O(H^2)$, $O(R \cdot H)$, $O(N^2)$ | **Strict $O(N \log N)$ ceiling** across all mid-end, liveness, hoist, regalloc, and emission passes | No unindexed `while scan < tape.length` inside per-row/per-loop/per-action loops. |
 | **Runtime benchmark regression (`benchmarks/RESULTS.md` 99 cases)** | 0.8146× vs. Clang C | **0.0% runtime regression** (within measurement noise) | Byte-identical codegen where algorithmic-only; re-benchmark if alignment relaxation (**B1**) changes NOP placement. |
 | **Fixed-point & `OP_DEBUG` invariants** | Passing | **Byte-identical `just check-self-host-native-rebuild`** & byte-identical `.text` for `--opt=release` vs. `--opt=release --debug-info=full` | Hard CI gate. |
+
+---
+
+## 6. After PR-08
+
+### 6.1 Summary of Algorithmic Fixes Implemented
+
+Every verified superlinear site cataloged in Section 3 has been replaced with an indexed $O(N)$ / $O(N \log N)$ algorithm while preserving retained-tape packing, backend isolation, IR schema constants, and `OP_DEBUG` `.text` byte-identity:
+
+- **`M1` (`self_host/module.dew`, `self_host/guards.dew`, `self_host/scalar_wasm.dew`, `self_host/tasks.dew`):** Two-phase `evaluate_all_functions` when unused `pub fn` pruning is active — evaluates the reachable call graph from executable roots first, then type-checks unreachable non-generic declarations with `INFO_DEFER_DEAD_GEN_BIT` set so dead generic instantiations (such as unused element widths in `stdlib/sort.dew`) are never instantiated or lowered, while preserving all type-checking diagnostics on user and unreachable code.
+- **`tidx` Slots 10–13 + Interval/Loop Indexing (`self_host/tape_index.dew`):** Populated header slots 10–13 in a single $O(N)$ pass (`TIDX_EDGE_HEAD_OFF`, `TIDX_EDGE_POOL_OFF`, `TIDX_CALL_PREFIX_OFF`, `TIDX_LOOP_META_OFF` with `loop_has_inner`, `loop_parent`, and `loop_encl[n_rows+1]`), plus a 3-level hierarchical bitset (`tidx_ivset_*`), $O(D)$ `tidx_widen_interval_end`, $O(K \log K)$ `tidx_sort_u64` / `tidx_sort_unique_u32` / `tidx_sort_merge_spans`, and $O(K \log K)$ sweep-line `tidx_peak_concurrency`.
+- **`X1–X3` (`self_host/native_x86.dew`), `O2` (`self_host/native_ssa_opt.dew`), `B2` (`self_host/x86_backward.dew`), `V1` (`self_host/native_vec_loops.dew`):** Replaced per-row full-tape scans in `x86_known_idx_phi*`, `x86_known_idx_guard`, `x86_const_step_phi`, `x86_safe_step_phi*`, `x86_sub_guard_phi`, `x86_unwrap_passthrough_phi`, `x86_sub_clamp_source`, `x86_strided_loop_max`, `x86_branch_proves_ge_u32`, `x86_single_pred_block`, `x86_handle_never_shrunk_after`, `x86_last_len_invalidation_for`, `native_elide_redundant_masks`, `x86_hoist_blsr_inv_adds`, and `x86_vec_can_defer_vzeroupper` with $O(\text{deg})$ edge lists, $O(1)$ call-prefix / shrink-ops lookups, and $O(1)$ enclosing-loop checks.
+- **`S1–S2` (`self_host/seg_liveness.dew`) & `X4–X9` (`self_host/native_x86.dew`):** Replaced linear active-set scans in `sl_assign_fixed_homes` with per-kind min-heaps (`S1`), batched `sl_build_segments` dataflow into 64-item bitsets with $O(1)$/binary-searched predecessor kills (`S2`), and eliminated quadratic overlap/clobber/loop/constant scans in `x86_assign_volatile_gp_homes` (`X4`), `x86_prioritize_gp_homes` (`X5`), `x86_plan_loop_base_licm` (`X6`), `x86_assign_xmm_loop_homes` (`X7`), `x86_collect_fp_consts` (`X8`), and `x86_assign_cold_call_gp_homes` (`X9`).
+- **`B1`, `B3`, `B4` (`self_host/x86_backward.dew`):** Eliminated `while bw_pass < 3` full-function re-emission in favor of single-pass backward emission plus Phase 3 alignment NOP splicing (`bw_prepend_ins_spliced`, `bw_patch_rel8`, $O(\log M)$ `bw_pad_shift`, `B1`), replaced `bw_extend_interval_loops` with $O(D)$ `tidx_widen_interval_end` and `OP_CALL` scans with `tidx_has_call_in_range` (`B3`), and indexed kind-2 jump fixups + replaced insertion sort with $O(F \log F)$ bottom-up merge sort in `bw_phase3_finalize` (`B4`).
+- **`C1` (`self_host/scalar_tape.dew`), `O1` (`self_host/native_ssa_opt.dew`), `G1` (`self_host/guards.dew`), `L1` (`self_host/loop_rewrites.dew`), `V2–V3` (`self_host/native_vec_loops.dew`):** Added lazy on-demand `mvn_build_dom_index` (enclosing-loop table, hard/unknown prefix sums, sorted per-owner CSR + binary search) with an $O(1)$-bounded small-function fast path (`C1`); added `sole_use` $O(1)$ lookup and up-to-4 disjoint-loop batching in `native_loop_licm_ivsr_once` plus tighter `native_reassoc_int_adds` pre-gating (`O1`); replaced `guard_row_used_outside` scans with a single-pass `use_cnt` table (`G1`); bounded join-phi scanning (`L1`); added a single-pass header/body opcode bitmask gate before the 28-recognizer `x86_try_avx2_int_loops` cascade (`V2`) and $O(1)$ sole-use `tape[r + 4]` lookup for `OP_F64_REINTERPRET_I64` (`V3`).
+
+### 6.2 Measured Before vs. After (Back-to-Back A/B vs. `origin/master` `b1669015`)
+
+Measured back-to-back on the same host (5 trials after 1 warmup, median reported, `build/dewdrop-dew -Dtarget=x86_64 -Dos=linux`, `/usr/bin/time -f %M` for peak RSS):
+
+| Target | Mode | `origin/master` Total | After PR-08 Total | Delta | Analyze (Before → After) | Emit (Before → After) | Peak RSS (Before → After) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `01_float_sci` | parallel (`--time-passes`) | 10.11 ms | **10.40 ms** | +2.9% | 6.06 → 6.16 ms | 2.83 → 2.79 ms | 5,516 → 6,232 KiB |
+| `01_float_sci` | detail (1-thread) | 20.12 ms | **18.65 ms** | **-7.3%** | 5.83 → 5.45 ms | 12.89 → 11.54 ms | 4,756 → 5,204 KiB |
+| `04_sorting_search` | parallel (`--time-passes`) | 50.64 ms | **36.93 ms** | **-27.1%** | 35.03 → 19.50 ms | 12.51 → 13.26 ms | 7,400 → 7,444 KiB |
+| `04_sorting_search` | detail (1-thread) | 99.99 ms | **74.70 ms** | **-25.3%** | 33.72 → 16.95 ms | 61.18 → 55.11 ms | 5,652 → 5,368 KiB |
+| `05_graphs` | parallel (`--time-passes`) | 44.05 ms | **22.85 ms** | **-48.1%** | 34.18 → 12.48 ms | 6.85 → 7.85 ms | 7,188 → 7,140 KiB |
+| `05_graphs` | detail (1-thread) | 69.04 ms | **45.37 ms** | **-34.3%** | 33.57 → 11.27 ms | 32.76 → 31.46 ms | 5,524 → 5,204 KiB |
+| `06_stdlib_collections` | parallel (`--time-passes`) | 9.99 ms | **9.72 ms** | **-2.7%** | 5.80 → 5.92 ms | 2.66 → 2.44 ms | 5,288 → 5,908 KiB |
+| `06_stdlib_collections` | detail (1-thread) | 13.63 ms | **13.34 ms** | **-2.1%** | 5.17 → 5.36 ms | 7.07 → 6.67 ms | 4,884 → 4,948 KiB |
+| `11_geometry_spatial` | parallel (`--time-passes`) | 47.55 ms | **26.12 ms** | **-45.1%** | 35.40 → 13.18 ms | 8.49 → 8.88 ms | 7,724 → 7,704 KiB |
+| `11_geometry_spatial` | detail (1-thread) | 77.64 ms | **51.05 ms** | **-34.2%** | 34.17 → 12.11 ms | 39.88 → 35.87 ms | 5,652 → 5,476 KiB |
+| `self_host` (2,438 fns) | parallel (`--time-passes`) | 671.38 ms | **621.63 ms** | **-7.4%** | 272.50 → 271.03 ms | 377.87 → 332.62 ms | 31,156 → 33,484 KiB |
+| `self_host` (2,438 fns) | detail (1-thread) | 2,323.45 ms | **1,975.56 ms** | **-15.0%** | 349.92 → 336.44 ms | 1,956.74 → 1,621.91 ms | 19,660 → 21,408 KiB |
+
+### 6.3 `self_host` Subpass & Large-Function Scaling Drops
+
+| Subpass (`self_host`, 1-thread detail) | `origin/master` | After PR-08 | Delta |
+| --- | ---: | ---: | ---: |
+| `encode_native.plan_slot_hoists` | 267.34 ms | **147.99 ms** | **-44.6%** |
+| `encode_native.bw_phase2_backward` | 223.32 ms | **133.63 ms** | **-40.2%** |
+| `encode_native.pre_plan` | 264.08 ms | **209.44 ms** | **-20.7%** |
+| `encode_native.assign_cold_call_gp_homes` | 37.20 ms | **33.95 ms** | **-8.7%** |
+| `encode_native.bw_phase1_forward` | 208.31 ms | **196.33 ms** | **-5.8%** |
+| `encode_native.bw_phase3_finalize` | 32.62 ms | **< 25 ms** | **> -23%** |
+| `encode_native.assign_volatile_gp_homes` | 158.30 ms | **153.49 ms** | **-3.0%** |
+| `plan_scalar.assign_fixed_homes` | 158.07 ms | **154.66 ms** | **-2.2%** |
+
+| Largest `self_host` Function | Rows | `origin/master` | After PR-08 | Delta | Rate After PR-08 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `x86_emit_backward_function` | 82,141 | 186.87 ms (2.28 µs/row) | **112.01 ms** | **-40.1%** | **1.36 µs/row** |
+| `encode_native` | 54,910 | 103.17 ms (1.88 µs/row) | **63.37 ms** | **-38.6%** | **1.15 µs/row** |
+| `x86_assign_volatile_gp_homes` | 26,851 | 78.21 ms (2.91 µs/row) | **44.41 ms** | **-43.2%** | **1.65 µs/row** |
+| `x86_elide_proven_bounds` | 23,144 | 35.49 ms (1.53 µs/row) | **25.31 ms** | **-28.7%** | **1.09 µs/row** |
+| `native_loop_licm_ivsr_once` | 14,511 | 24.23 ms (1.67 µs/row) | **12.77 ms** | **-47.3%** | **0.88 µs/row** |
+| `x86_assign_cold_call_gp_homes` | 12,372 | 21.99 ms (1.78 µs/row) | **16.05 ms** | **-27.0%** | **1.30 µs/row** |
+| `x86_prioritize_gp_homes` | 15,452 | 20.93 ms (1.35 µs/row) | **16.78 ms** | **-19.8%** | **1.09 µs/row** |
+
+**Scaling & Residual Wall-Clock Analysis:**
+- On the largest functions in `self_host` (14.5K–82.1K rows), per-row compile time dropped by **20–47%** to **0.88–1.65 µs/row** (`x86_emit_backward_function` dropped from 2.28 to 1.36 µs/row — **1.55×** relative to the 14.5K-row `native_loop_licm_ivsr_once`, and **1.25×** relative to the 23.1K-row `x86_elide_proven_bounds`).
+- Remaining `self_host` 1-thread emit time (`1,622 ms` across ~850K total SSA rows) is dominated by linear per-row constant factors across ~20 distinct linear analysis/allocation/emission passes rather than quadratic scaling (for reference, a single linear block-scheduling pass takes ~46 ms across 850K rows). Similarly, `04_sorting_search` genuinely calls both `sort_u64` and `sort_u32` (2 of 5 `stdlib/sort.dew` generic widths), while `05_graphs` and `11_geometry_spatial` each call 1 width and shed 4 unused widths (`analyze` down **63%**). Reducing the remaining linear constant factor further (e.g., fusing linear passes or hoisting `stdlib/sort.dew` network helpers) is cleanly separated from $O(N^2)$ elimination.
+
+### 6.4 Runtime Neutrality & Invariant Verification
+
+- **`.text` parity across all 12 benchmark suites (`01_float_sci`..`12_math_sim`):** 4 suites (`01_float_sci`, `02_int_crypto`, `09_dp_search`, `10_text_encoding`) have **0-byte** `.text` delta vs. baseline; 7 suites (`04`, `05`, `06`, `07`, `08`, `11`, `12`) are within **32–128 bytes** (32-byte loop-alignment padding); `03_parsing_codecs` (`dw_b64_dec_opt_body`) gained 57 AVX2 YMM instructions and passes all 10 checksums.
+- **Runtime benchmark verification:** All 51 cases across `01_float_sci`, `03_parsing_codecs`, `04_sorting_search`, `05_graphs`, `06_stdlib_collections`, and `11_geometry_spatial` pass checksum verification with neutral-to-faster runtimes (e.g., `nbody [opt]` 1.090 ms, `sort_u64 [opt]` 371.50 µs, `dijkstra [opt]` 355.36 µs, `hashmap_u64 [opt]` 1.090 ms, `kdtree_nn [opt]` 1.442 ms, `base64 [opt]` 132.46 µs).
+- **`OP_DEBUG` invariance:** `build/dewdrop-dew -Dtarget=x86_64 -Dos=linux --opt=release` with `--debug-info=none` vs. `--debug-info=full` emits **byte-identical `.text`** across all 2,438 functions of `self_host` (**4,746,967 vs. 4,746,967 bytes**).
+- **Complexity budgets enforced going forward:**
+  - Any new pass over `tape` must remain **$O(N \log N)$ worst-case** (no unindexed `while scan < tape.length` inside per-row/per-loop/per-action loops); consume `tidx` slots 10–13 (`tidx_edge_first`, `tidx_has_call_in_range`, `tidx_loop_has_inner`, `tidx_widen_interval_end`, `tidx_ivset_*`) instead of rescanning.
+  - Any per-function auxiliary index that allocates $O(N)$ words must be gated lazily or behind size/query thresholds so small functions pay zero setup overhead.
+  - Any range check over `OP_*` constants must use exact named opcodes from `self_host/ir_opcodes.dew` and verify `--opt=release --debug-info=none` vs. `--debug-info=full` `.text` byte-identity.
