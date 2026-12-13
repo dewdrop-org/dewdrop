@@ -470,6 +470,9 @@ check-loop-alignment: dew
 check-nested-loop-spills: self-host
     {{ quote(PYTHON) }} scripts/check_nested_loop_spills.py --compiler {{ quote(SELF_HOST_EXE) }}
 
+check-compile-budget *args: self-host
+    {{ quote(PYTHON) }} scripts/check_compile_budget.py --compiler {{ quote(SELF_HOST_EXE) }} {{ args }}
+
 check-x86-backward-coverage: self-host
     {{ quote(PYTHON) }} scripts/check_x86_backward_coverage.py --compiler {{ quote(SELF_HOST_EXE) }}
 
