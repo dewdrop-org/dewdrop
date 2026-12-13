@@ -152,6 +152,7 @@ check: dew dewtest check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_type_namespaced_functions.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_local_visibility.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_unary_ref_types.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_profile_caps.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 check-stdlib: self-host check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} \
@@ -696,6 +697,10 @@ check-unary-ref-types: dewlink
 # Verify file-private (`local`) visibility across multi-file packages.
 check-local-visibility: dewlink
     {{ quote(PYTHON) }} scripts/check_local_visibility.py --compiler {{ quote(SELF_HOST_EXE) }}
+
+# Verify profile-configurable 256 caps (specializations, scratch slots, recursion depth).
+check-profile-caps: dew dewlink
+    {{ quote(PYTHON) }} scripts/check_profile_caps.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify native memory primitives, layouts, atomics, kernel profile, and allocators.
 check-native-memory: self-host dewlink

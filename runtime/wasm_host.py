@@ -39,19 +39,61 @@ class Slot:
     has_references: bool = False
     growable: bool = False
 
-    def identity(self, handle):
+    def identity(self, handle, scratch_bits=SCRATCH_BITS):
         if self.serial == 0:
             self.serial = 1
         self.has_references = True
-        return ((self.serial << SCRATCH_BITS) | handle) << 32
+        return ((self.serial << scratch_bits) | handle) << 32
 
-    def invalidate_references(self):
+    def invalidate_references(self, max_serial=MAX_SERIAL):
         if not self.has_references:
             return
-        if self.serial >= MAX_SERIAL:
+        if self.serial >= max_serial:
             trap("array reference identity exhausted")
         self.serial += 1
         self.has_references = False
+
+
+def _read_wasm_caps(path):
+    data = open(path, "rb").read()
+    if len(data) < 8 or data[:4] != b"\x00asm":
+        return ARRAYS, RECURSION_LIMIT
+    pos = 8
+    while pos < len(data):
+        kind = data[pos]
+        pos += 1
+        size = 0
+        shift = 0
+        while pos < len(data):
+            b = data[pos]
+            pos += 1
+            size |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+        end = pos + size
+        if kind == 0:
+            nlen = 0
+            shift = 0
+            p = pos
+            while p < end:
+                b = data[p]
+                p += 1
+                nlen |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            if data[p:p + nlen] == b"dew.caps":
+                body = data[p + nlen:end]
+                if len(body) != 12 or int.from_bytes(body[0:4], "little") != 0x50414344:
+                    raise ValueError("malformed dew.caps custom section")
+                scratch = int.from_bytes(body[4:8], "little")
+                recur = int.from_bytes(body[8:12], "little")
+                if not (1 <= scratch <= 4096) or not (1 <= recur <= 65536):
+                    raise ValueError(f"out-of-range dew.caps values: scratch={scratch}, recur={recur}")
+                return scratch, recur
+        pos = end
+    return ARRAYS, RECURSION_LIMIT
 
 
 def trap(reason):
@@ -70,10 +112,14 @@ class Host:
             for export in module.exports
             if isinstance(export.type, wasmtime.MemoryType) and not export.name.startswith("$")
         ]
+        self.max_scratch, self.max_recur = _read_wasm_caps(path)
+        self.scratch_bits = 8 if self.max_scratch <= 256 else 12
+        self.scratch_mask = (1 << self.scratch_bits) - 1
+        self.max_serial = (1 << (32 - self.scratch_bits)) - 2
         self.top = 0
         self.recursion = 0
         self.exit_code = 0
-        self.scratch = [Slot() for _ in range(ARRAYS)]
+        self.scratch = [Slot() for _ in range(self.max_scratch)]
         self.arena = []
         self.armed = []
         self.output = bytearray()
@@ -204,7 +250,7 @@ class Host:
         return 0
 
     def rt_recur_enter(self, _caller):
-        if self.recursion == RECURSION_LIMIT:
+        if self.recursion >= self.max_recur:
             trap("recursion limit exhausted")
         self.recursion += 1
         return self.recursion
@@ -227,11 +273,11 @@ class Host:
         return 0
 
     def rt_array(self, _caller):
-        if self.top == ARRAYS:
+        if self.top >= self.max_scratch:
             trap("scratch capacity exhausted")
         handle = self.top
         slot = self.scratch[handle]
-        slot.invalidate_references()
+        slot.invalidate_references(self.max_serial)
         slot.growable = True
         self.top += 1
         return handle
@@ -303,7 +349,7 @@ class Host:
         target, source = self.slot(dest), self.slot(src)
         if dest != src:
             if target.growable:
-                target.invalidate_references()
+                target.invalidate_references(self.max_serial)
             try:
                 target.words = source.words[:]
             except (MemoryError, OverflowError):
@@ -431,7 +477,7 @@ class Host:
         slot = self.slot(handle)
         if not slot.growable:
             trap("invalid array reference")
-        return slot.identity(handle) | U32_MAX
+        return slot.identity(handle, self.scratch_bits) | U32_MAX
 
     def rt_open_array(self, _caller, reference):
         if reference & U32_MAX != U32_MAX:
@@ -723,17 +769,17 @@ class Host:
         if not slot.growable or width not in (1, 2):
             trap("invalid array reference")
         self.word_offset(slot, index, width)
-        return slot.identity(handle) | index
+        return slot.identity(handle, self.scratch_bits) | index
 
     def reference_slot(self, reference):
         identity = reference >> 32
         if identity == U32_MAX:
             trap("expired array reference")
-        handle = identity & SCRATCH_MASK
+        handle = identity & self.scratch_mask
         if handle >= self.top:
             trap("expired array reference")
         slot = self.scratch[handle]
-        if not slot.growable or not slot.has_references or slot.serial != identity >> SCRATCH_BITS:
+        if not slot.growable or not slot.has_references or slot.serial != identity >> self.scratch_bits:
             trap("expired array reference")
         return slot, handle
 

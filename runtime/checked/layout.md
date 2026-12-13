@@ -38,8 +38,15 @@ capacity is the extent in words, saturated at the largest U32 length.
 A root stores its U64 address at offset 0 and U32 count, stride, capacity,
 committed bytes, and reserved bytes at offsets 8, 12, 16, 20, and 24.
 
-The owner context ends at byte 369152. Linux places per-class reusable scratch
-slab caches directly after that context. Standard Linux executables cache up to
+The owner context ends at byte 369152 for the default 256-slot checked profile.
+When `max_scratch_slots = S` (`1..4096`) is overridden via `-Dmax_scratch_slots=S`
+or `-Dprofile=compact|large`, `arena_slots` begins at `512 + 32*S`, the
+64-byte-aligned large inline tier (`min(S, 64) × 1024 B`) begins at
+`align64(512 + 32*S + 8192)`, the small inline tier (`max(0, S - 64) × 128 B`)
+follows immediately, and the 256 arena buffers (`262144 B`) finish the context.
+Reference identities pack `(generation << 8) | handle` (24+8 bits) for `S <= 256`
+and `(generation << 12) | handle` (20+12 bits) for `257 <= S <= 4096`. Linux
+places per-class reusable scratch slab caches directly after that context. Standard Linux executables cache up to
 four slabs per class from 64 KiB through 8 MiB (counts at offset `+256`). Linux
 compiler hosts (`compiler_host == "true"`) use a 16 KiB minimum slab, 1.25×
 growth above 1 MiB, `MADV_NOHUGEPAGE` at >= 2 MiB, and five size classes (8 KiB

@@ -1474,7 +1474,7 @@ suggestions:
 | --- | --- |
 | Function parameters | 32 in self-host (spill warning >6 x86-64 / >8 AArch64 & RV64); 6 in bootstrap |
 | Type parameters or applied type arguments | 6 |
-| Generic function specializations per source file | 256 |
+| Generic function specializations per source file | 256 default (configurable `1..65536` via `-Dmax_specializations=N` or `-Dprofile=...`) |
 | Product fields | 32 |
 | Struct fields or one variant's payload fields | 256 |
 | Enum variants | 256 |
@@ -1483,9 +1483,9 @@ suggestions:
 | Expression operator nesting | 64 pending operators |
 | Exact roots per module | 8 |
 | Exact-root reserved extent | 32 64-KiB pages each |
-| Scratch slots per context | 256 |
+| Scratch slots per context | 256 default (configurable `1..4096` via `-Dmax_scratch_slots=N` or `-Dprofile=...`) |
 | Recursive arena nodes | 256 |
-| Marked recursive entries | 256 live |
+| Marked recursive entries | 256 live default (configurable `1..65536` via `-Dmax_recursion_depth=N` or `-Dprofile=...`) |
 | Callback permits | 32 live |
 
 The implementation reads bootstrap sources through a 64-KiB window. The
@@ -1659,6 +1659,14 @@ profile:
 - Provides privileged `unsafe` CPU intrinsics (`cpu_pause`, `cpu_halt`,
   `irq_disable`, `irq_enable`, `port_in8/16/32`, `port_out8/16/32`, `read_cr2`,
   `read_cr3`, `write_cr3`, `invlpg`, `rdmsr`, `wrmsr`).
+
+Bounded capacities default to `256` under `-Dprofile=checked` (the default) and
+`-Dprofile=kernel`, and can be overridden cleanly via `-Dprofile=compact`
+(`64` scratch slots, `64` recursion depth), `-Dprofile=large` (`1024`
+specializations, `1024` scratch slots, `1024` recursion depth), or explicit
+`-Dmax_specializations=N` (`1..65536`), `-Dmax_scratch_slots=N` (`1..4096`), and
+`-Dmax_recursion_depth=N` (`1..65536`) flags (see
+[Profile-Configurable Bounded Capacities](runtime.md#profile-configurable-bounded-capacities)).
 
 The exact-record, callback, conditional-native, and executable-code forms are
 low-level Stage 0 facilities, not evidence for traits, source imports,
