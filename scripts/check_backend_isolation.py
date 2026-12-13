@@ -45,16 +45,6 @@ LEGACY_CROSS_BACKEND_ALLOWLIST: dict[tuple[str, str], set[str]] = {
         "x86_swar_lane_info",
         "x86_u32_to_f64_info",
     },
-    ("rv64_vec_loops.dew", "x86"): {
-        "x86_vec_loop_entry_ok",
-        "x86_vec_meta",
-    },
-    ("rv64_vec_loops.dew", "arm"): {
-        "arm_vl_classify_map_op",
-        "arm_vl_is_inv_or_phi",
-        "arm_vl_parse_stream",
-        "arm_vl_unwrap_fp",
-    },
     ("native_aarch64.dew", "x86"): {
         "x86_bswap32_info",
         "x86_ctz64_info",

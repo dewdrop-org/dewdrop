@@ -34,6 +34,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import platform
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1240,6 +1242,129 @@ def run_real_program_parity(compiler: Path) -> None:
     )
 
 
+def run_rv64_rvv_emit_parity(compiler: Path) -> None:
+    """Verify thin RV64 RVV 1.0 emitter (`self_host/rv64_vec_emit.dew`):
+    - Default RV64GC (no `-Drvv=true`) emits ZERO RVV instructions and has byte-identical
+      `.text` under `--opt=release --debug-info=full`.
+    - `-Drvv=true` emits real RVV instructions across VPK_MAP_DAG (iota/cast/blend/4-stream/stencil),
+      VPK_REDUCE_DAG (f64 abs sum, min/max/and/or, indexed gather), VPK_PRED_REDUCE, VPK_PRED_MAP,
+      VPK_SKIP_SCAN, and VPK_OUTER_GEMM, never touches v24..v31, never emits `vsetvli zero, zero`,
+      and has byte-identical `.text` under `--opt=release --debug-info=full`.
+    - When `qemu-riscv64` is available, executes scalar RV64GC, RVV VLEN=128, and RVV VLEN=256
+      verifying exact parity and OOB gather trap exit code 70.
+    """
+    fixture = ROOT / "fixtures" / "rvv-vec-plan-parity.dew"
+    with tempfile.TemporaryDirectory(prefix="dew-rv64-vplan-") as td:
+        td_path = Path(td)
+        sc_o = td_path / "scalar.o"
+        sc_dbg_o = td_path / "scalar_dbg.o"
+        rvv_o = td_path / "rvv.o"
+        rvv_dbg_o = td_path / "rvv_dbg.o"
+
+        for out_p, flags in (
+            (sc_o, ["-Dtarget=riscv64", "-Dos=linux", "--opt=release"]),
+            (sc_dbg_o, ["-Dtarget=riscv64", "-Dos=linux", "--opt=release", "--debug-info=full"]),
+            (rvv_o, ["-Dtarget=riscv64", "-Dos=linux", "--opt=release", "-Drvv=true"]),
+            (rvv_dbg_o, ["-Dtarget=riscv64", "-Dos=linux", "--opt=release", "-Drvv=true", "--debug-info=full", "--verify-ir"]),
+        ):
+            r = run_cmd([str(compiler), *flags, str(fixture)])
+            if r.returncode != 0:
+                raise AssertionError(f"rv64 parity compile failed ({flags}):\n{r.stderr.decode('utf-8', 'replace')}")
+            out_p.write_bytes(r.stdout)
+
+        # 1. Verify --opt=release --debug-info=full .text byte-identity for BOTH RV64GC and -Drvv=true
+        for label, a_o, b_o in (("rv64-scalar", sc_o, sc_dbg_o), ("rv64-rvv", rvv_o, rvv_dbg_o)):
+            t1 = run_cmd(["llvm-objcopy", "--dump-section", f".text={td_path / (label + '_a.text')}", str(a_o)])
+            t2 = run_cmd(["llvm-objcopy", "--dump-section", f".text={td_path / (label + '_b.text')}", str(b_o)])
+            if t1.returncode != 0 or t2.returncode != 0:
+                raise AssertionError(f"llvm-objcopy failed for {label}")
+            ba = (td_path / f"{label}_a.text").read_bytes()
+            bb = (td_path / f"{label}_b.text").read_bytes()
+            if ba != bb:
+                raise AssertionError(f"{label} --debug-info=full .text drifted ({len(ba)} vs {len(bb)} bytes)")
+
+        # 2. Disassembly assertions
+        objdump_args = ["llvm-objdump", "-d", "--mattr=+m,+f,+d,+v,+zba,+zbb"]
+        sc_asm = run_cmd([*objdump_args, str(sc_o)]).stdout.decode("utf-8", "replace")
+        if re.search(r"\b(?:vsetvli|vsetivli|vle\d+\.v|vse\d+\.v|vfmacc|vfredosum|vredsum|vcpop\.m|vfirst\.m|vluxei)\b", sc_asm):
+            raise AssertionError("default RV64GC emitted unexpected RVV instructions on rvv-vec-plan-parity.dew")
+
+        rvv_asm = run_cmd([*objdump_args, str(rvv_o)]).stdout.decode("utf-8", "replace")
+        if re.search(r"\bv(?:2[4-9]|3[01])\b", rvv_asm):
+            raise AssertionError("RV64 -Drvv=true rvv-vec-plan-parity.dew clobbers v24-v31")
+        if "vsetvli\tzero, zero," in rvv_asm:
+            raise AssertionError("RV64 -Drvv=true rvv-vec-plan-parity.dew emitted illegal vsetvli zero, zero")
+
+        # Slice per-function assembly and verify each VEC_PLAN family emits real RVV instructions
+        fn_asms: dict[str, str] = {}
+        cur_fn: str | None = None
+        cur_lines: list[str] = []
+        for line in rvv_asm.splitlines():
+            m = re.match(r"^[0-9a-f]+ <([^>]+)>:", line)
+            if m:
+                if cur_fn is not None:
+                    fn_asms[cur_fn] = "\n".join(cur_lines)
+                cur_fn = m.group(1)
+                cur_lines = [line]
+            elif cur_fn is not None:
+                cur_lines.append(line)
+        if cur_fn is not None:
+            fn_asms[cur_fn] = "\n".join(cur_lines)
+
+        expected_rvv = (
+            ("dw_map_iota_cast_f64", ("vsetvli", "vid.v", "vfwcvt.f.xu.v")),
+            ("dw_map_4stream_blend", ("vsetvli", "vsll.vi", "vsrl.vi", "vmerge.vvm")),
+            ("dw_map_stencil_le", ("vsetvli", "vle32.v", "vse32.v")),
+            ("dw_reduce_f64_abs_sum", ("vsetvli", "vfabs.v", "vfredosum.vs")),
+            ("dw_reduce_int_multi", ("vsetvli", "vredmin.vs", "vredmax.vs")),
+            ("dw_reduce_u32_and_or", ("vsetvli", "vredand.vs", "vredor.vs")),
+            ("dw_reduce_gather_f64", ("vsetvli", "vluxei64.v", "vfredosum.vs")),
+            ("dw_pred_count_u8_mask", ("vsetvli", "vcpop.m")),
+            ("dw_pred_map_u32", ("vsetvli", "vmerge.vvm", "vse32.v")),
+            ("dw_skip_scan_u32", ("vsetvli", "vfirst.m")),
+            ("dw_outer_gemm_row", ("vsetvli", "vfmacc.vf")),
+        )
+        for fn_name, pats in expected_rvv:
+            body = fn_asms.get(fn_name, "")
+            for pat in pats:
+                if pat not in body:
+                    raise AssertionError(f"missing RVV '{pat}' in {fn_name}:\n{body}")
+
+        # 3. QEMU execution parity (RV64GC scalar vs RVV VLEN=128 vs RVV VLEN=256 + OOB gather trap)
+        qemu = shutil.which("qemu-riscv64") or shutil.which("qemu-riscv64-static")
+        if qemu is not None:
+            sc_exe = td_path / "scalar_exe"
+            rvv_exe = td_path / "rvv_exe"
+            for obj_p, exe_p in ((sc_o, sc_exe), (rvv_o, rvv_exe)):
+                lk = run_cmd(dewlink_command("linux-riscv64", obj_p, exe_p, "--compiler", compiler))
+                if lk.returncode != 0:
+                    raise AssertionError(f"dewlink linux-riscv64 failed:\n{lk.stderr.decode('utf-8', 'replace')}")
+
+            rvv_cpu = "rv64,v=true,vext_spec=v1.0,elen=64"
+            for label, cmd in (
+                ("rv64-scalar", [qemu, "-cpu", "rv64,v=false", str(sc_exe)]),
+                ("rv64-rvv-vlen128", [qemu, "-cpu", f"{rvv_cpu},vlen=128", str(rvv_exe)]),
+                ("rv64-rvv-vlen256", [qemu, "-cpu", f"{rvv_cpu},vlen=256", str(rvv_exe)]),
+            ):
+                ex = run_cmd(cmd, timeout=30)
+                if ex.returncode != 42 or ex.stdout or ex.stderr:
+                    raise AssertionError(
+                        f"{label} rvv-vec-plan-parity.dew failed rc={ex.returncode} "
+                        f"out={ex.stdout!r} err={ex.stderr!r}"
+                    )
+            for vlen in (128, 256):
+                tr = run_cmd([qemu, "-cpu", f"{rvv_cpu},vlen={vlen}", str(rvv_exe), "trap"], timeout=30)
+                if tr.returncode != 70:
+                    raise AssertionError(
+                        f"rv64-rvv-vlen{vlen} OOB gather expected trap rc=70, got rc={tr.returncode}"
+                    )
+
+    print(
+        "  [ok] RV64 RVV VEC_PLAN emitter parity (11 families, zero-RVV scalar, VLEN=128/256 QEMU, OOB gather trap, --debug-info=full .text)",
+        flush=True,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify mid-end VEC_PLAN IR, TargetProfile cost model, and cross-target parity.")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
@@ -1248,6 +1373,7 @@ def main() -> int:
     print(f"Checking mid-end VEC_PLAN IR with {args.compiler}...", flush=True)
     run_unit_tests(args.compiler)
     run_real_program_parity(args.compiler)
+    run_rv64_rvv_emit_parity(args.compiler)
     print("vec-loop-plan check passed!", flush=True)
     return 0
 
