@@ -141,6 +141,9 @@ slow_tail dd_view_probe
 .p2align 2
 fast_entry ds_compiler_reset_words
     slot .Lslow_ds_compiler_reset_words
+    lw t4, 4(t0)
+    slli t4, t4, 34
+    bltz t4, .Lslow_ds_compiler_reset_words
     lw t1, 0(t0)
     bltu t1, a1, .Lslow_ds_compiler_reset_words
     sw a1, 0(t0)
@@ -151,6 +154,9 @@ slow_tail ds_compiler_reset_words
 .p2align 2
 fast_entry ds_compiler_unalias
     slot .Lslow_ds_compiler_unalias
+    lw t4, 4(t0)
+    slli t4, t4, 34
+    bltz t4, .Lslow_ds_compiler_unalias
     lwu t1, 0(t0)           /* len (u64) */
     ld t2, 16(t0)           /* base */
     slli t3, a1, 32

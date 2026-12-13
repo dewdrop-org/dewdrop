@@ -88,8 +88,13 @@ function formatWasm(dew, text, indent = 4) {
 }
 
 function formatNative(text, indent = 4) {
-  const res = spawnSync(NATIVE_FMT, ['--indent', String(indent)], { input: text, encoding: 'utf8' });
-  assert.equal(res.status, 0, `native dewfmt failed: ${res.stderr}`);
+  const maxBuffer = Math.max(16 * 1024 * 1024, Buffer.byteLength(text, 'utf8') * 4);
+  const res = spawnSync(NATIVE_FMT, ['--indent', String(indent)], {
+    input: text,
+    encoding: 'utf8',
+    maxBuffer,
+  });
+  assert.equal(res.status, 0, `native dewfmt failed: ${res.error?.message || res.stderr}`);
   return res.stdout;
 }
 
@@ -194,6 +199,21 @@ async function testRulesAndParity(dew) {
       'pub fn Array::push<t>(val: Ref<Array<t>>, a: t) -> U32 {\n' +
         '    let n = Array::push::<U32>(&arry, a);\n' +
         '    arry.push(a)\n' +
+        '}\n',
+    ],
+    [
+      'fixed arrays in generics and block comments before binary operators',
+      'pub fn f(a: Array<[U32; 4]>, b: Option<Array<[U32; 4]>>, v: U32x4) -> U32 {\n' +
+        'let arr = reinterpret::<[U32; 4]>(v);\n' +
+        'let m = arr[0] /* low byte */ & 0xff;\n' +
+        'let d = m /* delta */ - 1;\n' +
+        'd\n' +
+        '}\n',
+      'pub fn f(a: Array<[U32; 4]>, b: Option<Array<[U32; 4]>>, v: U32x4) -> U32 {\n' +
+        '    let arr = reinterpret::<[U32; 4]>(v);\n' +
+        '    let m = arr[0] /* low byte */ & 0xff;\n' +
+        '    let d = m /* delta */ - 1;\n' +
+        '    d\n' +
         '}\n',
     ],
     [

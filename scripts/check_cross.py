@@ -94,7 +94,15 @@ def check_target(args, work, target, qemu):
         exe = work / f"{target}-{tag}"
         half = fixture == "simd-fp16.dew"
         profile = target + "-fp16" if half else target
-        compile_dew(args.compiler, profile, ROOT / "fixtures" / fixture, obj)
+        extra_compile = ("-Drvv=true",) if (not arm and fixture == "simd-loops.dew") else ()
+        compile_dew(args.compiler, profile, ROOT / "fixtures" / fixture, obj, extra_compile)
+        if not arm and fixture == "simd-loops.dew":
+            # Verify default RV64GC (-Drvv=false) does NOT leak RVV instructions into byte reductions.
+            gc_sl_obj = work / f"{target}-gc-{tag}.o"
+            compile_dew(args.compiler, profile, ROOT / "fixtures" / fixture, gc_sl_obj)
+            gc_sum_asm = body(args, gc_sl_obj, "sum_bytes", extra_objdump)
+            if b"vsetvli" in gc_sum_asm or b"vsetivli" in gc_sum_asm or b"vwredsumu.vs" in gc_sum_asm:
+                raise AssertionError(f"default RV64GC (-Drvv=false) leaked RVV into sum_bytes in {gc_sl_obj}")
         header, _ = run(args.readelf, "-hrW", obj)
         if not re.search(rb"Machine:\s+" + machine + rb"\b", header):
             raise AssertionError(f"wrong ELF machine in {obj}")
@@ -356,10 +364,10 @@ def check_target(args, work, target, qemu):
             raise AssertionError("RV64 -Dzbb=false corrupted or leaked Zbb in simd-lanes.dew")
         link_program(args, work, target, shared, simd_nozbb_obj, simd_nozbb_exe)
         run(qemu, "-cpu", f"{RVV_CPU},vlen=128", simd_nozbb_exe, status=42)
-        # Verify -Dzba=false preserves RVV byte reductions in simd-loops.dew (no RV_FLAG_NO_SIMD collision)
+        # Verify -Drvv=true -Dzba=false preserves RVV byte reductions in simd-loops.dew (no RV_FLAG_NO_SIMD collision)
         sl_nozba_obj = work / "riscv64-nozba-simd-loops.o"
         sl_nozba_exe = work / "riscv64-nozba-simd-loops"
-        compile_dew(args.compiler, target, ROOT / "fixtures/simd-loops.dew", sl_nozba_obj, ("-Dzba=false",))
+        compile_dew(args.compiler, target, ROOT / "fixtures/simd-loops.dew", sl_nozba_obj, ("-Drvv=true", "-Dzba=false"))
         sl_nozba_asm, _ = run(args.objdump, "-d", *extra_objdump, sl_nozba_obj)
         if RV64_ZBA_RE.search(sl_nozba_asm):
             raise AssertionError("RV64 -Dzba=false leaked Zba in simd-loops.dew")

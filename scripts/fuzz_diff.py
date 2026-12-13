@@ -167,10 +167,10 @@ class RuntimeCache:
             self.wasm_static.append((out_bin, label))
 
     def link_native(self, target: str, obj: Path, exe: Path, timeout: float) -> tuple[bool, int, bytes, bytes]:
+        flavor = () if Path(self.args.lld).name.startswith("ld.lld") else ("-flavor", "gnu")
         cmd = [
             self.args.lld,
-            "-flavor",
-            "gnu",
+            *flavor,
             "-static",
             "--build-id=none",
             *map(str, self.native_objs[target]),
