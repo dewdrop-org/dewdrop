@@ -60,15 +60,137 @@ fn native_home_of(tape: Words, value: U32) -> U32 {
     home + 1
 }
 
-fn native_rc_clear(rc: Words) -> Unit {
-    if rc.length < X86_RC_LEN { return; }
-    rc[0] = 0; rc[1] = 0;
-    rc[2] = 0; rc[3] = 0;
-    rc[4] = 0; rc[5] = 0;
-    rc[6] = 0; rc[7] = 0;
-    if rc.length > 23 { rc[23] = 0; }
-    if rc.length > 29 { rc[27] = 0; rc[29] = 0; }
-    if rc.length > 34 { rc[34] = 0; }
+fn native_rc_clear(code: Words, rc: Words) -> Unit {
+    if rv_target(code) { rv64_rc_clear(rc); }
+    else if arm_target(code) { a64_rc_clear(rc); }
+    else { x86_rc_clear(rc); }
+}
+
+fn native_is_int_cmp_op(op: U32) -> Bool {
+    op >= 70 && op <= 90 && op != 80
+}
+
+fn native_operand_live_at(tape: Words, node: U32, from_row: U32, logic_row: U32, branch: U32, other: U32) -> Bool {
+    if node < 7 || tape[node] == OP_CONST { return true; }
+    let nh1 = native_home_of(tape, node);
+    if native_forwarded(tape, node) || nh1 == 0 { return false; }
+    if tape[node + 4] >= branch { return true; }
+    let nh = nh1 - 1;
+    var s = from_row + 7;
+    while s < logic_row {
+        if s != other {
+            let sop = tape[s];
+            if sop == OP_CONST || sop == OP_DEBUG || sop == OP_TOMBSTONE || sop == OP_ALIAS ||
+                sop == OP_EDGE_MOVE || sop == OP_RANGE_FACT || sop == OP_RANGE_SCOPE ||
+                sop == OP_BOOL_PROOF || sop == OP_PLANNER_BARRIER || sop == OP_BINDING ||
+                sop == OP_ARG_LINK || sop == TAPE_OP_NARROW_ALIAS {
+                // Zero emitted bytes / does not clobber node.
+            } else if pure_instruction(sop) && tape[s + 5] != nh {
+                // Pure ALU instruction writing a different home does not clobber node.
+            } else {
+                return false;
+            }
+        }
+        s = s + 7;
+    }
+    true
+}
+
+fn native_fused_bool_cmp(tape: Words, c: U32, logic_row: U32, branch: U32, other: U32) -> Bool {
+    if c < 7 || c >= logic_row || !native_is_int_cmp_op(tape[c]) { return false; }
+    if (tape[c + 3] & (U32_MAX ^ U32_BIT29)) != 1 || tape[c + 4] != logic_row { return false; }
+    let entry = tape[5];
+    if c < entry && entry <= branch { return false; }
+    if !fused_branch_same_block(tape, c + 7, branch) { return false; }
+    let l = unalias(tape, tape[c + 1]);
+    let r = unalias(tape, tape[c + 2]);
+    let oth_ok = if other != 0 && other >= 7 && other < logic_row && native_is_int_cmp_op(tape[other]) &&
+        (tape[other + 3] & (U32_MAX ^ U32_BIT29)) == 1 && tape[other + 4] == logic_row { other } else { 0u32 };
+    native_operand_live_at(tape, l, c, logic_row, branch, oth_ok) &&
+        native_operand_live_at(tape, r, c, logic_row, branch, oth_ok)
+}
+
+fn native_fused_bool_branch(tape: Words, row: U32) -> Bool {
+    if debug_tape_preserved(tape) || row < 7 || row >= tape.length { return false; }
+    let op = tape[row];
+    if op != 114 && op != 113 { return false; }
+    if tape[row + 6] != TY_BOOL { return false; }
+    let use_cons = tape_word_pair(tape, row + 3);
+    let branch = u32_high(use_cons);
+    if (u32_low(use_cons) & (U32_MAX ^ U32_BIT29)) != 1 || branch >= tape.length { return false; }
+    let entry = tape[5];
+    if row < entry && entry <= branch { return false; }
+    let br_pair = tape_word_pair(tape, branch);
+    if u32_low(br_pair) != OP_BRANCH || u32_high(br_pair) != row { return false; }
+    if row + 7 != branch && !fused_branch_gap_ok(tape, row + 7, branch) { return false; }
+    let a = unalias(tape, tape[row + 1]);
+    let b = unalias(tape, tape[row + 2]);
+    if a < 7 || b < 7 || tape[a + 6] != TY_BOOL || tape[b + 6] != TY_BOOL { return false; }
+    let a_cmp = native_fused_bool_cmp(tape, a, row, branch, b);
+    let b_cmp = native_fused_bool_cmp(tape, b, row, branch, a);
+    if !a_cmp && !b_cmp { return false; }
+    if !a_cmp && (native_forwarded(tape, a) || (native_home_of(tape, a) == 0 && tape[a] != OP_CONST)) { return false; }
+    if !b_cmp && (native_forwarded(tape, b) || (native_home_of(tape, b) == 0 && tape[b] != OP_CONST)) { return false; }
+    true
+}
+
+fn native_fused_bool_cmp_skip(tape: Words, row: U32) -> Bool {
+    if debug_tape_preserved(tape) || row < 7 || row >= tape.length || !native_is_int_cmp_op(tape[row]) { return false; }
+    if (tape[row + 3] & (U32_MAX ^ U32_BIT29)) != 1 { return false; }
+    let parent = tape[row + 4];
+    if parent <= row || parent >= tape.length || !native_fused_bool_branch(tape, parent) { return false; }
+    let branch = tape[parent + 4];
+    let pa = unalias(tape, tape[parent + 1]);
+    let pb = unalias(tape, tape[parent + 2]);
+    if pa != row && pb != row { return false; }
+    let other = if pa == row { pb } else { pa };
+    native_fused_bool_cmp(tape, row, parent, branch, other)
+}
+
+fn native_fused_select_compare(tape: Words, row: U32) -> Bool {
+    if debug_tape_preserved(tape) || row < 7 || row >= tape.length { return false; }
+    let op = tape[row];
+    if op != 70 && op != 71 && op != 81 && op != 82 { return false; }
+    if (tape[row + 3] & U32_LOW28_MASK) != 1 || (tape[row + 3] & U32_BIT28) != 0 { return false; }
+    let sel = tape[row + 4];
+    if sel <= row || sel >= tape.length || tape[sel] != 26 { return false; }
+    let entry = tape[5];
+    if row < entry && entry <= sel { return false; }
+    if unalias(tape, tape[sel + 6]) != row { return false; }
+    var nr = native_next_real(tape, row);
+    while nr != 0 && nr < sel {
+        let nop = tape[nr];
+        if nop == 24 || nop == 38 || nop == 39 || nop == 44 || nop == 45 || nop == 51 || nop == 52 {
+            nr = native_next_real(tape, nr);
+        } else { break; }
+    }
+    if nr != sel { return false; }
+    let phi = tape[sel + 3];
+    if phi < 7 || phi >= tape.length || tape[phi + 3] == 0 { return false; }
+    if !integer_type(tape[phi + 6]) || tape[phi + 5] >= U32_SIGN_BIT { return false; }
+    let l = unalias(tape, tape[row + 1]);
+    let r = unalias(tape, tape[row + 2]);
+    if l < 7 || r < 7 || tape[l] == OP_CONST || tape[r] != OP_CONST { return false; }
+    constant_bits_at(tape, r) == 0u64
+}
+
+fn native_entry_probe_ok(tape: Words, start: U32, stop: U32, handle: U32) -> Bool {
+    var has_ret = false;
+    var has_len_guard = false;
+    var s = start;
+    while s < stop {
+        let op = tape[s];
+        if op == OP_RETURN { has_ret = true; }
+        else if !has_ret && op == OP_RUNTIME_CALL {
+            let svc = tape[s + 1] & RUNTIME_SVC_MASK;
+            if svc == 5 || svc == 12 || svc == 19 || svc == 20 {
+                let a0 = tape[s + 2];
+                if a0 != 0 && unalias(tape, tape[a0 + 1]) == handle { has_len_guard = true; }
+            }
+        }
+        s = s + 7;
+    }
+    !has_ret || has_len_guard
 }
 
 fn native_empty_passthrough_block(tape: Words, blk: U32, target: U32) -> Bool {
