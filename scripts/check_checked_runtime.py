@@ -20,8 +20,9 @@ from self_host_matrix import native_host_arch
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "fixtures"
 LINUX_PROBES = ("self-host-native.dew", "growable-arrays.dew")
-BYTE_PROBES = ("checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew", "checked/general_arrays_and_structs.dew")
+BYTE_PROBES = ("checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew", "checked/general_arrays_and_structs.dew", "checked/ref_hoist_soundness.dew")
 GENERAL_ARRAYS_PROBE = "checked/general_arrays_and_structs.dew"
+REF_HOIST_PROBE = "checked/ref_hoist_soundness.dew"
 REFERENCE_PROBE = "checked/reference-lifetime.dew"
 DIV_ZERO_TRAP = b"trap: division by zero\n"
 SIGNED_OVERFLOW_TRAP = b"trap: signed division overflow\n"
@@ -56,6 +57,63 @@ def compile_application(args, fixture, target, output):
                        check=True, cwd=ROOT, stdout=stream, timeout=120)
 
 
+def verify_ref_hoist_and_cold_traps(args, target, obj, subdir):
+    objdump = shutil.which("llvm-objdump")
+    if objdump:
+        dis = execute(objdump, "-dr", obj, capture=True).decode("utf-8", errors="replace")
+
+        def fn_lines(symbol):
+            marker = f"<{symbol}>:"
+            start = dis.find(marker)
+            assert start != -1, f"{target}: missing symbol {symbol}"
+            rest = dis[start:].splitlines()
+            out = []
+            for line in rest[1:]:
+                if not line.strip():
+                    break
+                out.append(line)
+            return out
+
+        def split_at_ret(lines, symbol):
+            ret_idx = None
+            for idx, line in enumerate(lines):
+                parts = line.split("\t")
+                mnem = parts[-1].strip().split()[0] if parts else ""
+                if mnem in ("ret", "retq"):
+                    ret_idx = idx
+                    break
+            assert ret_idx is not None, f"{target}: no ret in {symbol}"
+            return "\n".join(lines[:ret_idx]), "\n".join(lines[ret_idx + 1:])
+
+        for sym in ("dw_ref_loop_u32", "dw_ref_straight_u32", "dw_ref_loop_u64", "dw_ref_straight_u64", "dw_ref_loop_u8"):
+            hot, cold = split_at_ret(fn_lines(sym), sym)
+            assert hot.count("dd_ref_probe") == 1, f"{target}/{sym}: expected 1 dd_ref_probe in hot path:\n{hot}"
+            assert "dd_ref_get" not in hot and "dd_ref_set" not in hot, f"{target}/{sym}: unexpected dd_ref_get/set in hot path:\n{hot}"
+            assert "dd_ref_get" in cold, f"{target}/{sym}: expected cold dd_ref_get slow stub after ret:\n{cold}"
+
+        for sym in ("dw_div_and_trap", "dw_packed_unhoisted"):
+            hot, cold = split_at_ret(fn_lines(sym), sym)
+            assert "dd_numeric_trap" not in hot and "dd_trap" not in hot, f"{target}/{sym}: inline trap in hot path:\n{hot}"
+            assert "dd_numeric_trap" in cold or "dd_trap" in cold, f"{target}/{sym}: expected outlined trap in cold tail:\n{cold}"
+
+    if target == "x86_64":
+        objcopy = shutil.which("objcopy") or shutil.which("llvm-objcopy")
+        if objcopy:
+            rel_o = subdir / "ref_hoist_rel.o"
+            dbg_o = subdir / "ref_hoist_dbg.o"
+            with rel_o.open("wb") as stream:
+                subprocess.run((args.dew, f"-Dtarget={target}", "--opt=release", FIXTURES / REF_HOIST_PROBE),
+                               check=True, cwd=ROOT, stdout=stream, timeout=120)
+            with dbg_o.open("wb") as stream:
+                subprocess.run((args.dew, f"-Dtarget={target}", "--opt=release", "--debug-info=full", FIXTURES / REF_HOIST_PROBE),
+                               check=True, cwd=ROOT, stdout=stream, timeout=120)
+            rel_txt = subdir / "ref_hoist_rel.text"
+            dbg_txt = subdir / "ref_hoist_dbg.text"
+            execute(objcopy, "-O", "binary", "-j", ".text", rel_o, rel_txt)
+            execute(objcopy, "-O", "binary", "-j", ".text", dbg_o, dbg_txt)
+            assert rel_txt.read_bytes() == dbg_txt.read_bytes(), "OP_DEBUG drift: --opt=release --debug-info=full .text differs from --opt=release"
+
+
 def check_native_target(args, work, runtime, target):
     emulator = ()
     if target != native_host_arch():
@@ -69,6 +127,8 @@ def check_native_target(args, work, runtime, target):
         subdir.mkdir()
         obj = subdir / "application.o"
         compile_application(args, fixture, target, obj)
+        if fixture == REF_HOIST_PROBE:
+            verify_ref_hoist_and_cold_traps(args, target, obj, subdir)
         is_native_probe = fixture == "self-host-native.dew"
         variants = ((), ("-Dvectors_enabled=false",)) if name == "utf8" else ((),)
         for number, variant in enumerate(variants):
@@ -88,7 +148,7 @@ def check_native_target(args, work, runtime, target):
             if target == "riscv64" and not variant:
                 launcher += ("-cpu", "rv64,v=true,vlen=128,vext_spec=v1.0")
             command = (*launcher, executable)
-            verify_process(command, 0 if is_native_probe or fixture in (REFERENCE_PROBE, GENERAL_ARRAYS_PROBE) else 42, b"")
+            verify_process(command, 0 if is_native_probe or fixture in (REFERENCE_PROBE, GENERAL_ARRAYS_PROBE, REF_HOIST_PROBE) else 42, b"")
             if is_native_probe:
                 verify_process((*command, "trap"), 70, stderr=DIV_ZERO_TRAP)
                 verify_process((*command, "callback-trap"), 70, stderr=SIGNED_OVERFLOW_TRAP)
@@ -98,6 +158,9 @@ def check_native_target(args, work, runtime, target):
             if fixture == GENERAL_ARRAYS_PROBE:
                 for mode in ("trap", "callback-trap"):
                     verify_process((*command, mode), 70, stderr=OOB_TRAP)
+            if fixture == REF_HOIST_PROBE:
+                for mode in ("trap", "callback-trap"):
+                    verify_process((*command, mode), 70, stderr=EXPIRED)
     return f"linux-{target}: compiled and linked" + (", executed" if emulator is not None else "")
 
 
@@ -131,14 +194,18 @@ def check_wasm(args, work, runtime):
         assert run(module, 2) == (70, b"", TRAP_DIV)
     assert run_wasi(engine, build("self-host-native.dew"), work) == (0, b"", b"")
     for fixture in ("growable-arrays.dew", *BYTE_PROBES):
-        mod = build(fixture, "--fixture-host") if fixture == GENERAL_ARRAYS_PROBE else build(fixture)
-        expected_status = 0 if fixture == GENERAL_ARRAYS_PROBE else 42
+        mod = build(fixture, "--fixture-host") if fixture in (GENERAL_ARRAYS_PROBE, REF_HOIST_PROBE) else build(fixture)
+        expected_status = 0 if fixture in (GENERAL_ARRAYS_PROBE, REF_HOIST_PROBE) else 42
         assert run_wasi(engine, mod, work) == (expected_status, b"", b"")
         if fixture == GENERAL_ARRAYS_PROBE:
             assert run_wasi(engine, mod, work, 1) == (70, b"", OOB_TRAP)
             assert run_wasi(engine, mod, work, 2) == (70, b"", OOB_TRAP)
             assert run_wasi(engine, mod, work, 3) == (70, b"", EXPIRED)
             assert run_wasi(engine, mod, work, 4) == (70, b"", SCRATCH_EXHAUSTED_TRAP)
+        if fixture == REF_HOIST_PROBE:
+            assert run_wasi(engine, mod, work, 1) == (70, b"", EXPIRED)
+            assert run_wasi(engine, mod, work, 2) == (70, b"", EXPIRED)
+            assert run_wasi(engine, mod, work, 3) == (70, b"", EXPIRED)
     scalar_config = wasmtime.Config()
     scalar_config.wasm_multi_memory = True
     scalar_config.wasm_relaxed_simd = False
