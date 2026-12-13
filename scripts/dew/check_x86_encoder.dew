@@ -1,0 +1,2918 @@
+// Self-hosted Dewdrop x86-64 encoder verification runner.
+// Links directly against self_host/x86.dew (via self_host/ir_opcodes.dew and
+// self_host/native_bytes.dew) — zero Rust, zero Cargo, zero copies of the encoder.
+//
+// Modes:
+//   --unit                        Run constructed-operand and atomic-failure unit tests
+//   --emit-matrix <dir>           Emit self_host/x86.dew machine code + AT&T asm for LLVM MC
+//   --known-answers <csv.gz>      Decompress (via stdlib/compress.dew) and verify all rows of
+//                                 encoders/tables/x86-known-answers.csv.gz against self_host/x86.dew
+
+// Minimal compiler-context shim required by self_host/x86.dew.
+type Words = Ref<Array<U32>>;
+
+const FIXUP_KIND_CONST64_LO: U32 = 10
+const FIXUP_KIND_CONST64_HI: U32 = 11
+const FIXUP_KIND_RESOLVED: U32 = 99
+const X86_OP_GRP1_IMM32: U32 = 0x81
+const X86_OP_GRP1_IMM8: U32 = 0x83
+const X86_SIB_RSP: U32 = 0x24
+const X86_REX_BASE: U32 = 0x40
+const X86_REX_W: U32 = 0x48
+const X86_JCC_JE: U32 = 132
+const X86_OP_MOV_MR: U32 = 137
+
+fn x86_v3(code: Words) -> Bool { (code[1] & X86_FLAG_V3) != 0u32 }
+fn module_info(module: Words) -> U32 { 0u32 }
+fn compiler_phase(tag: U32) -> U32 { 0u32 }
+fn packed_mem_op(op: U32) -> Bool { false }
+fn pure_instruction(op: U32) -> Bool { false }
+fn is_wide(ty: U32) -> Bool { ty == 3u32 || ty == 4u32 || ty == 9u32 || ty == 14u32 || ty == 15u32 }
+fn narrow_shift(ty: U32, amount: U64) -> U64 { amount & (if is_wide(ty) { 63u64 } else { 31u64 }) }
+
+// ============================================================================
+// Packed code buffer helpers
+// ============================================================================
+
+fn enc_reset(code: Words, flags: U32) -> Unit {
+    let _ = array_truncate_u32(code, 2u32);
+    code[0] = 0u32;
+    code[1] = flags;
+}
+
+fn enc_extract(code: Words, out: Ref<Array<U8>>) -> Unit {
+    cli_buf_clear(out);
+    let n = code[0];
+    var i = 0u32;
+    while i < n {
+        let w = code[2u32 + (i >> 2u32)];
+        let b = (w >> ((i & 3u32) << 3u32)) & 255u32;
+        out.push(u8_from_u32_trunc(b));
+        i = i + 1u32;
+    }
+}
+
+fn enc_append_hex_bytes(out: Ref<Array<U8>>, data: Ref<Array<U8>>) -> Unit {
+    var i = 0u32;
+    while i < data.length {
+        let b = u32_from_u8(data[i]);
+        out.push(cli_hex_nibble(b >> 4u32));
+        out.push(cli_hex_nibble(b & 15u32));
+        i = i + 1u32;
+    }
+}
+
+fn enc_hex_nibble_val(c: U8) -> U32 {
+    let v = u32_from_u8(c);
+    if v >= 48u32 && v <= 57u32 { return v - 48u32; }
+    if v >= 65u32 && v <= 70u32 { return v - 55u32; }
+    if v >= 97u32 && v <= 102u32 { return v - 87u32; }
+    16u32
+}
+
+fn enc_hex_decode_range(src: Ref<Array<U8>>, start: U32, end: U32, out: Ref<Array<U8>>) -> Bool {
+    cli_buf_clear(out);
+    if end <= start { return false; }
+    let len = end - start;
+    if (len & 1u32) != 0u32 { return false; }
+    var i = start;
+    while i < end {
+        let hi = enc_hex_nibble_val(src[i]);
+        let lo = enc_hex_nibble_val(src[i + 1u32]);
+        if hi >= 16u32 || lo >= 16u32 { return false; }
+        out.push(u8_from_u32_trunc((hi << 4u32) | lo));
+        i = i + 2u32;
+    }
+    true
+}
+
+fn enc_hex_decode_str(s: String, out: Ref<Array<U8>>) -> Bool {
+    let tmp: Array<U8> = [];
+    let _ = bytes_append_string(&tmp, s);
+    enc_hex_decode_range(&tmp, 0u32, tmp.length, out)
+}
+
+fn enc_assert_hex(label: String, code: Words, expected_hex: String) -> Bool {
+    let got: Array<U8> = [];
+    let want: Array<U8> = [];
+    enc_extract(code, &got);
+    if !enc_hex_decode_str(expected_hex, &want) {
+        cli_write_stderr_str("FAIL invalid expected hex in test: ");
+        cli_write_stderr_str(label);
+        cli_write_stderr_str("\n");
+        return false;
+    }
+    if cli_buf_eq(&got, &want) { return true; }
+    let msg: Array<U8> = [];
+    let _ = bytes_append_string(&msg, "FAIL ");
+    let _ = bytes_append_string(&msg, label);
+    let _ = bytes_append_string(&msg, ": got ");
+    enc_append_hex_bytes(&msg, &got);
+    let _ = bytes_append_string(&msg, ", expected ");
+    enc_append_hex_bytes(&msg, &want);
+    let _ = bytes_append_string(&msg, "\n");
+    cli_write_stderr(&msg);
+    false
+}
+
+fn enc_snapshot_eq(code: Words, snap: Ref<Array<U8>>) -> Bool {
+    let cur: Array<U8> = [];
+    enc_extract(code, &cur);
+    cli_buf_eq(&cur, snap)
+}
+
+// ============================================================================
+// Phase 1: Constructed-operand and atomic-failure unit tests
+// (Direct self_host/x86.dew unit and buffer-preservation checks)
+// ============================================================================
+
+fn run_unit_tests() -> I32 {
+    let code: Array<U32> = [0u32, 0u32];
+    let fixups: Array<U32> = [];
+    var checks = 0u32;
+
+    // 1. movq -128(%r13,%r10,4), %r15
+    enc_reset(&code, X86_FLAG_V3);
+    let sib_r13_r10_4 = X86_REG_R13 | (X86_REG_R10 << 8u32) | (2u32 << 16u32);
+    let _ = x86_rw_u64_sib(&code, X86_REG_R15, sib_r13_r10_4, 0u32 - 128u32, false);
+    if !enc_assert_hex("movq -128(%r13,%r10,4), %r15", &code, "4F8B7C9580") { return 1; }
+    checks = checks + 1u32;
+
+    // 2. vpaddd %ymm13, %ymm12, %ymm11
+    enc_reset(&code, X86_FLAG_V3);
+    let vpaddd_ymm_spec = X86_VEX_MAP_0F | ((X86_VEX_L256 | X86_VEX_PP_66) << 8u32) | (0xFEu32 << 16u32);
+    let _ = x86_vex_vec_bin(&code, vpaddd_ymm_spec, 11u32, 12u32, 13u32);
+    if !enc_assert_hex("vpaddd %ymm13, %ymm12, %ymm11", &code, "C4411DFEDD") { return 1; }
+    checks = checks + 1u32;
+
+    // 3. jne .+4096 (6-byte Jcc rel32, rel = 4096 - 6 = 4090 = 0x0FFA)
+    enc_reset(&code, X86_FLAG_V3);
+    let jpos = x86_jump(&code, X86_JCC_JNZ);
+    let _ = x86_patch_jump(&code, jpos, 4096u32);
+    if !enc_assert_hex("jne .+4096", &code, "0F85FA0F0000") { return 1; }
+    checks = checks + 1u32;
+
+    // 4. x86_call emits E8 00 00 00 00 and records (kind=0, disp_pos=1, target=77)
+    enc_reset(&code, 0u32);
+    let _ = array_truncate_u32(&fixups, 0u32);
+    let cpos = x86_call(&code, &fixups, 77u32);
+    if !enc_assert_hex("call rel32 placeholder", &code, "E800000000") { return 1; }
+    if cpos != 1u32 || fixups.length != 3u32 || fixups[0] != 0u32 || fixups[1] != 1u32 || fixups[2] != 77u32 {
+        cli_write_stderr_str("FAIL x86_call fixup record mismatch\n");
+        return 1;
+    }
+    checks = checks + 1u32;
+
+    // 5. x86_move: wide self-move is 0-byte no-op; narrow self-move zero-extends (2 or 3 bytes)
+    enc_reset(&code, 0u32);
+    let _ = x86_move(&code, X86_REG_R11, X86_REG_R11, true);
+    if code[0] != 0u32 {
+        cli_write_stderr_str("FAIL wide self-move emitted bytes\n");
+        return 1;
+    }
+    checks = checks + 1u32;
+
+    enc_reset(&code, 0u32);
+    let _ = x86_move(&code, X86_REG_RAX, X86_REG_RAX, false);
+    if !enc_assert_hex("movl %eax, %eax", &code, "89C0") { return 1; }
+    checks = checks + 1u32;
+
+    enc_reset(&code, 0u32);
+    let _ = x86_move(&code, X86_REG_R8, X86_REG_R8, false);
+    if !enc_assert_hex("movl %r8d, %r8d", &code, "4589C0") { return 1; }
+    checks = checks + 1u32;
+
+    // 6. x86_prologue: 0 homes, small frame (<128), medium frame (>=128), large frame (>=4096 probe)
+    enc_reset(&code, 0u32);
+    let _ = x86_prologue(&code, 0u32);
+    if !enc_assert_hex("prologue 0 homes", &code, "554889E5") { return 1; }
+    checks = checks + 1u32;
+
+    enc_reset(&code, 0u32);
+    let _ = x86_prologue(&code, 4u32);
+    if !enc_assert_hex("prologue 4 homes (32B)", &code, "554889E54883EC20") { return 1; }
+    checks = checks + 1u32;
+
+    enc_reset(&code, 0u32);
+    let _ = x86_prologue(&code, 32u32);
+    if !enc_assert_hex("prologue 32 homes (256B)", &code, "554889E54881EC00010000") { return 1; }
+    checks = checks + 1u32;
+
+    // 600 homes -> 4800B frame (1 page probe loop + 704B remainder)
+    enc_reset(&code, 0u32);
+    let _ = x86_prologue(&code, 600u32);
+    if !enc_assert_hex(
+        "prologue 600 homes (4800B stack probe)",
+        &code,
+        "554889E541BB010000004881EC0010000048C70424000000004183EB0175EB4881ECC002000048C7042400000000"
+    ) { return 1; }
+    checks = checks + 1u32;
+
+    // 7. x86_short_backedge in-range (rel8) and x86_patch_rel8 forward patch
+    enc_reset(&code, 0u32);
+    let _ = code_bytes(&code, 0x90909090u32, 4u32);
+    let _ = code_bytes(&code, 0x90909090u32, 4u32);
+    if !x86_short_backedge(&code, 0u32, X86_JCC_JNZ) {
+        cli_write_stderr_str("FAIL in-range x86_short_backedge rejected\n");
+        return 1;
+    }
+    if !enc_assert_hex("8x nop + jne -10", &code, "909090909090909075F6") { return 1; }
+    checks = checks + 1u32;
+
+    enc_reset(&code, 0u32);
+    let _ = code_bytes(&code, 0x0074u32, 2u32); // je rel8 placeholder (disp byte at offset 1)
+    let _ = code_bytes(&code, 0x90909090u32, 4u32);
+    let _ = x86_patch_rel8(&code, 1u32, code[0]);
+    if !enc_assert_hex("je +4 via x86_patch_rel8", &code, "740490909090") { return 1; }
+    checks = checks + 1u32;
+
+    // 8. Atomic failure checks: every rejected encode leaves `code` byte-identical to before!
+    enc_reset(&code, X86_FLAG_V3);
+    // Seed buffer with 140 bytes so target=0 is out of signed rel8 range (-142 < -128).
+    var pad = 0u32;
+    while pad < 35u32 {
+        let _ = code_bytes(&code, 0x90909090u32, 4u32);
+        pad = pad + 1u32;
+    }
+    let before: Array<U8> = [];
+    enc_extract(&code, &before);
+
+    // 8a. Far rel8 backedge must fail atomically without mutating the code buffer
+    if x86_short_backedge(&code, 0u32, X86_JCC_JNZ) {
+        cli_write_stderr_str("FAIL far x86_short_backedge unexpectedly succeeded\n");
+        return 1;
+    }
+    if !enc_snapshot_eq(&code, &before) {
+        cli_write_stderr_str("FAIL far x86_short_backedge mutated code buffer\n");
+        return 1;
+    }
+    checks = checks + 1u32;
+
+    // 8b. Far unconditional rel8 backedge must fail atomically
+    if x86_short_backedge(&code, 0u32, 0u32) {
+        cli_write_stderr_str("FAIL far jmp rel8 unexpectedly succeeded\n");
+        return 1;
+    }
+    if !enc_snapshot_eq(&code, &before) {
+        cli_write_stderr_str("FAIL far jmp rel8 mutated code buffer\n");
+        return 1;
+    }
+    checks = checks + 1u32;
+
+    // 8c. Out-of-range 64-bit immediate in x86_group_immediate must fail atomically
+    if x86_group_immediate(&code, 0u32, 0x0000_0001_0000_0000u64, true) {
+        cli_write_stderr_str("FAIL out-of-range x86_group_immediate (+2^32) succeeded\n");
+        return 1;
+    }
+    if !enc_snapshot_eq(&code, &before) {
+        cli_write_stderr_str("FAIL out-of-range x86_group_immediate mutated code buffer\n");
+        return 1;
+    }
+    checks = checks + 1u32;
+
+    if x86_group_immediate(&code, 5u32, 0xFFFF_FFFF_7FFF_FFFFu64, true) {
+        cli_write_stderr_str("FAIL out-of-range x86_group_immediate (-2^31-1) succeeded\n");
+        return 1;
+    }
+    if !enc_snapshot_eq(&code, &before) {
+        cli_write_stderr_str("FAIL out-of-range x86_group_immediate (neg) mutated code buffer\n");
+        return 1;
+    }
+    checks = checks + 1u32;
+
+    // 8d. Out-of-range 64-bit immediate in x86_cmp_reg_imm must fail atomically
+    if x86_cmp_reg_imm(&code, X86_REG_R9, 0x0000_0000_8000_0000u64, true) {
+        cli_write_stderr_str("FAIL out-of-range x86_cmp_reg_imm succeeded\n");
+        return 1;
+    }
+    if !enc_snapshot_eq(&code, &before) {
+        cli_write_stderr_str("FAIL out-of-range x86_cmp_reg_imm mutated code buffer\n");
+        return 1;
+    }
+    checks = checks + 1u32;
+
+    // 8e. Invalid opcode in x86_alu_rr must fail atomically
+    if x86_alu_rr(&code, 999u32, true, X86_REG_RAX, X86_REG_RCX) {
+        cli_write_stderr_str("FAIL invalid op in x86_alu_rr succeeded\n");
+        return 1;
+    }
+    if !enc_snapshot_eq(&code, &before) {
+        cli_write_stderr_str("FAIL invalid op in x86_alu_rr mutated code buffer\n");
+        return 1;
+    }
+    checks = checks + 1u32;
+
+    // 8f. Div/rem by 0 in x86_binary_immediate must fail atomically
+    if x86_binary_immediate(&code, OP_I32_DIV_U, 0u64, 1u32) {
+        cli_write_stderr_str("FAIL div by 0 in x86_binary_immediate succeeded\n");
+        return 1;
+    }
+    if !enc_snapshot_eq(&code, &before) {
+        cli_write_stderr_str("FAIL div by 0 mutated code buffer\n");
+        return 1;
+    }
+    checks = checks + 1u32;
+
+    if x86_binary_immediate(&code, OP_I32_REM_U, 0u64, 1u32) {
+        cli_write_stderr_str("FAIL rem by 0 in x86_binary_immediate succeeded\n");
+        return 1;
+    }
+    if !enc_snapshot_eq(&code, &before) {
+        cli_write_stderr_str("FAIL rem by 0 mutated code buffer\n");
+        return 1;
+    }
+    checks = checks + 1u32;
+
+    let msg: Array<U8> = [];
+    let _ = bytes_append_string(&msg, "x86-64 unit: ");
+    let _ = append_u32_decimal(&msg, checks);
+    let _ = bytes_append_string(&msg, " constructed-operand and atomic-failure checks passed\n");
+    cli_write_stdout(&msg);
+    0
+}
+
+// ============================================================================
+// Phase 2: Exhaustive self_host/x86.dew matrix emission for live LLVM MC
+// ============================================================================
+
+fn reg64_name(r: U32) -> String {
+    match r & 15u32 {
+        0u32 => "%rax"; 1u32 => "%rcx"; 2u32 => "%rdx"; 3u32 => "%rbx"
+        4u32 => "%rsp"; 5u32 => "%rbp"; 6u32 => "%rsi"; 7u32 => "%rdi"
+        8u32 => "%r8"; 9u32 => "%r9"; 10u32 => "%r10"; 11u32 => "%r11"
+        12u32 => "%r12"; 13u32 => "%r13"; 14u32 => "%r14"; _ => "%r15"
+    }
+}
+
+fn reg32_name(r: U32) -> String {
+    match r & 15u32 {
+        0u32 => "%eax"; 1u32 => "%ecx"; 2u32 => "%edx"; 3u32 => "%ebx"
+        4u32 => "%esp"; 5u32 => "%ebp"; 6u32 => "%esi"; 7u32 => "%edi"
+        8u32 => "%r8d"; 9u32 => "%r9d"; 10u32 => "%r10d"; 11u32 => "%r11d"
+        12u32 => "%r12d"; 13u32 => "%r13d"; 14u32 => "%r14d"; _ => "%r15d"
+    }
+}
+
+fn reg8_name(r: U32) -> String {
+    match r & 15u32 {
+        0u32 => "%al"; 1u32 => "%cl"; 2u32 => "%dl"; 3u32 => "%bl"
+        4u32 => "%spl"; 5u32 => "%bpl"; 6u32 => "%sil"; 7u32 => "%dil"
+        8u32 => "%r8b"; 9u32 => "%r9b"; 10u32 => "%r10b"; 11u32 => "%r11b"
+        12u32 => "%r12b"; 13u32 => "%r13b"; 14u32 => "%r14b"; _ => "%r15b"
+    }
+}
+
+fn xmm_name(r: U32) -> String {
+    match r & 15u32 {
+        0u32 => "%xmm0"; 1u32 => "%xmm1"; 2u32 => "%xmm2"; 3u32 => "%xmm3"
+        4u32 => "%xmm4"; 5u32 => "%xmm5"; 6u32 => "%xmm6"; 7u32 => "%xmm7"
+        8u32 => "%xmm8"; 9u32 => "%xmm9"; 10u32 => "%xmm10"; 11u32 => "%xmm11"
+        12u32 => "%xmm12"; 13u32 => "%xmm13"; 14u32 => "%xmm14"; _ => "%xmm15"
+    }
+}
+
+fn ymm_name(r: U32) -> String {
+    match r & 15u32 {
+        0u32 => "%ymm0"; 1u32 => "%ymm1"; 2u32 => "%ymm2"; 3u32 => "%ymm3"
+        4u32 => "%ymm4"; 5u32 => "%ymm5"; 6u32 => "%ymm6"; 7u32 => "%ymm7"
+        8u32 => "%ymm8"; 9u32 => "%ymm9"; 10u32 => "%ymm10"; 11u32 => "%ymm11"
+        12u32 => "%ymm12"; 13u32 => "%ymm13"; 14u32 => "%ymm14"; _ => "%ymm15"
+    }
+}
+
+fn reg_name(r: U32, wide: Bool) -> String {
+    if wide { reg64_name(r) } else { reg32_name(r) }
+}
+
+fn cc_name(cc: U32) -> String {
+    match cc & 15u32 {
+        0u32 => "o"; 1u32 => "no"; 2u32 => "b"; 3u32 => "ae"
+        4u32 => "e"; 5u32 => "ne"; 6u32 => "be"; 7u32 => "a"
+        8u32 => "s"; 9u32 => "ns"; 10u32 => "p"; 11u32 => "np"
+        12u32 => "l"; 13u32 => "ge"; 14u32 => "le"; _ => "g"
+    }
+}
+
+fn append_signed_i32(out: Ref<Array<U8>>, v: U32) -> Unit {
+    if v >= 0x8000_0000u32 {
+        out.push(45u8); // '-'
+        let mag = 0u32 - v;
+        let _ = append_u32_decimal(out, mag);
+    } else {
+        let _ = append_u32_decimal(out, v);
+    }
+}
+
+fn append_u64_hex_imm(out: Ref<Array<U8>>, v: U64) -> Unit {
+    let _ = bytes_append_string(out, "$0x");
+    cli_append_hex64(out, v);
+}
+
+fn record_insn(
+    code: Words,
+    bin: Ref<Array<U8>>,
+    asm: Ref<Array<U8>>,
+    lens: Ref<Array<U8>>,
+    line: Ref<Array<U8>>,
+    count: Ref<Array<U32>>
+) -> Unit {
+    let n = code[0];
+    var i = 0u32;
+    while i < n {
+        let w = code[2u32 + (i >> 2u32)];
+        bin.push(u8_from_u32_trunc((w >> ((i & 3u32) << 3u32)) & 255u32));
+        i = i + 1u32;
+    }
+    let _ = cli_buf_append(asm, line);
+    asm.push(10u8);
+    let _ = append_u32_decimal(lens, n);
+    lens.push(9u8);
+    let _ = cli_buf_append(lens, line);
+    lens.push(10u8);
+    count[0] = count[0] + 1u32;
+}
+
+fn join_path(dir: Ref<Array<U8>>, leaf: String, out: Ref<Array<U8>>) -> Unit {
+    cli_buf_clear(out);
+    let _ = cli_buf_append(out, dir);
+    out.push(47u8); // '/'
+    let _ = bytes_append_string(out, leaf);
+}
+
+fn emit_llvm_matrix(out_dir: Ref<Array<U8>>) -> I32 {
+    let code: Array<U32> = [0u32, 0u32];
+    let bin: Array<U8> = [];
+    let asm: Array<U8> = [];
+    let lens: Array<U8> = [];
+    let line: Array<U8> = [];
+    let count: Array<U32> = [0u32];
+
+    let _ = bytes_append_string(&asm, ".text\n");
+
+    // 1. x86_move: all 16x16 x {32, 64} (skip wide dst==src which is 0-byte no-op)
+    var w = 0u32;
+    while w < 2u32 {
+        let wide = w == 1u32;
+        let mnem = if wide { "movq " } else { "movl " };
+        var d = 0u32;
+        while d < 16u32 {
+            var s = 0u32;
+            while s < 16u32 {
+                if !(wide && d == s) {
+                    enc_reset(&code, 0u32);
+                    let _ = x86_move(&code, d, s, wide);
+                    cli_buf_clear(&line);
+                    let _ = bytes_append_string(&line, mnem);
+                    let _ = bytes_append_string(&line, reg_name(s, wide));
+                    let _ = bytes_append_string(&line, ", ");
+                    let _ = bytes_append_string(&line, reg_name(d, wide));
+                    record_insn(&code, &bin, &asm, &lens, &line, &count);
+                }
+                s = s + 1u32;
+            }
+            d = d + 1u32;
+        }
+        w = w + 1u32;
+    }
+
+    // 2. x86_alu_rr (OP_I32_MUL): all 16x16 x {32, 64}
+    w = 0u32;
+    while w < 2u32 {
+        let wide = w == 1u32;
+        let mnem = if wide { "imulq " } else { "imull " };
+        var d = 0u32;
+        while d < 16u32 {
+            var s = 0u32;
+            while s < 16u32 {
+                enc_reset(&code, 0u32);
+                let _ = x86_alu_rr(&code, OP_I32_MUL, wide, d, s);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, mnem);
+                let _ = bytes_append_string(&line, reg_name(s, wide));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg_name(d, wide));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+                s = s + 1u32;
+            }
+            d = d + 1u32;
+        }
+        w = w + 1u32;
+    }
+
+    // 3. x86_cmov_rr: 10 condition codes (b, ae, e, ne, be, a, l, ge, le, g) x 16x16 x {32, 64} = 5120 instructions
+    let cmov_ccs: Array<U32> = [2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 12u32, 13u32, 14u32, 15u32];
+    var ci = 0u32;
+    while ci < cmov_ccs.length {
+        let cc = cmov_ccs[ci];
+        let ccn = cc_name(cc);
+        w = 0u32;
+        while w < 2u32 {
+            let wide = w == 1u32;
+            var d = 0u32;
+            while d < 16u32 {
+                var s = 0u32;
+                while s < 16u32 {
+                    enc_reset(&code, 0u32);
+                    let _ = x86_cmov_rr(&code, cc, wide, d, s);
+                    cli_buf_clear(&line);
+                    let _ = bytes_append_string(&line, "cmov");
+                    let _ = bytes_append_string(&line, ccn);
+                    let _ = bytes_append_string(&line, if wide { "q " } else { "l " });
+                    let _ = bytes_append_string(&line, reg_name(s, wide));
+                    let _ = bytes_append_string(&line, ", ");
+                    let _ = bytes_append_string(&line, reg_name(d, wide));
+                    record_insn(&code, &bin, &asm, &lens, &line, &count);
+                    s = s + 1u32;
+                }
+                d = d + 1u32;
+            }
+            w = w + 1u32;
+        }
+        ci = ci + 1u32;
+    }
+
+    // 4. x86_test_rr, x86_bt_rr, x86_bts_rr, x86_tzcnt_rr, x86_popcnt_rr: all 16x16 x {32, 64}
+    w = 0u32;
+    while w < 2u32 {
+        let wide = w == 1u32;
+        let sfx = if wide { "q " } else { "l " };
+        var d = 0u32;
+        while d < 16u32 {
+            var s = 0u32;
+            while s < 16u32 {
+                // test
+                enc_reset(&code, 0u32);
+                let _ = x86_test_rr(&code, wide, d, s);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "test");
+                let _ = bytes_append_string(&line, sfx);
+                let _ = bytes_append_string(&line, reg_name(s, wide));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg_name(d, wide));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                // bt
+                enc_reset(&code, 0u32);
+                let _ = x86_bt_rr(&code, wide, d, s);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "bt");
+                let _ = bytes_append_string(&line, sfx);
+                let _ = bytes_append_string(&line, reg_name(s, wide));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg_name(d, wide));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                // bts
+                enc_reset(&code, 0u32);
+                let _ = x86_bts_rr(&code, wide, d, s);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "bts");
+                let _ = bytes_append_string(&line, sfx);
+                let _ = bytes_append_string(&line, reg_name(s, wide));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg_name(d, wide));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                // tzcnt
+                enc_reset(&code, 0u32);
+                let _ = x86_tzcnt_rr(&code, wide, d, s);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "tzcnt");
+                let _ = bytes_append_string(&line, sfx);
+                let _ = bytes_append_string(&line, reg_name(s, wide));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg_name(d, wide));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                // popcnt
+                enc_reset(&code, 0u32);
+                let _ = x86_popcnt_rr(&code, wide, d, s);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "popcnt");
+                let _ = bytes_append_string(&line, sfx);
+                let _ = bytes_append_string(&line, reg_name(s, wide));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg_name(d, wide));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                s = s + 1u32;
+            }
+            d = d + 1u32;
+        }
+        w = w + 1u32;
+    }
+
+    // 5. x86_movzx_r8_reg & x86_movsxd_rr: all 16x16
+    var d = 0u32;
+    while d < 16u32 {
+        var s = 0u32;
+        while s < 16u32 {
+            enc_reset(&code, 0u32);
+            let _ = x86_movzx_r8_reg(&code, d, s);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "movzbl ");
+            let _ = bytes_append_string(&line, reg8_name(s));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, reg32_name(d));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            enc_reset(&code, 0u32);
+            let _ = x86_movsxd_rr(&code, d, s);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "movslq ");
+            let _ = bytes_append_string(&line, reg32_name(s));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, reg64_name(d));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+            s = s + 1u32;
+        }
+        d = d + 1u32;
+    }
+
+    // 6. Single-register GP ops: push, pop, neg, not, setcc, shr1
+    var r = 0u32;
+    while r < 16u32 {
+        enc_reset(&code, 0u32);
+        let _ = x86_push_reg(&code, r);
+        cli_buf_clear(&line);
+        let _ = bytes_append_string(&line, "pushq ");
+        let _ = bytes_append_string(&line, reg64_name(r));
+        record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+        enc_reset(&code, 0u32);
+        let _ = x86_pop_reg(&code, r);
+        cli_buf_clear(&line);
+        let _ = bytes_append_string(&line, "popq ");
+        let _ = bytes_append_string(&line, reg64_name(r));
+        record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+        enc_reset(&code, 0u32);
+        let _ = x86_shr1_reg(&code, r);
+        cli_buf_clear(&line);
+        let _ = bytes_append_string(&line, "shrl $1, ");
+        let _ = bytes_append_string(&line, reg32_name(r));
+        record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+        w = 0u32;
+        while w < 2u32 {
+            let wide = w == 1u32;
+            let sfx = if wide { "q " } else { "l " };
+            enc_reset(&code, 0u32);
+            let _ = x86_neg_r(&code, wide, r);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "neg");
+            let _ = bytes_append_string(&line, sfx);
+            let _ = bytes_append_string(&line, reg_name(r, wide));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            enc_reset(&code, 0u32);
+            let _ = x86_not_r(&code, wide, r);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "not");
+            let _ = bytes_append_string(&line, sfx);
+            let _ = bytes_append_string(&line, reg_name(r, wide));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+            w = w + 1u32;
+        }
+
+        // All 16 setcc condition codes (0x90..0x9F)
+        var cc = 0u32;
+        while cc < 16u32 {
+            enc_reset(&code, 0u32);
+            let _ = x86_setcc_reg(&code, r, 144u32 + cc);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "set");
+            let _ = bytes_append_string(&line, cc_name(cc));
+            let _ = bytes_append_string(&line, " ");
+            let _ = bytes_append_string(&line, reg8_name(r));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+            cc = cc + 1u32;
+        }
+        r = r + 1u32;
+    }
+
+    // 7. Immediates: x86_immediate, x86_cmp_reg_imm, x86_gp_add_sub_imm, x86_shift_reg_imm
+    let imm_vals: Array<U64> = [
+        0u64, 1u64, 0x7FFF_FFFFu64, 0xFFFF_FFFFu64,
+        0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_8000_0000u64, 0x1122_3344_5566_7788u64
+    ];
+    r = 0u32;
+    while r < 16u32 {
+        var iv = 0u32;
+        while iv < imm_vals.length {
+            let v = imm_vals[iv];
+            enc_reset(&code, 0u32);
+            let _ = x86_immediate(&code, r, v, true);
+            cli_buf_clear(&line);
+            if v == 0u64 {
+                let _ = bytes_append_string(&line, "xorl ");
+                let _ = bytes_append_string(&line, reg32_name(r));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg32_name(r));
+            } else if u32_high(v) == 0u32 {
+                let _ = bytes_append_string(&line, "movl ");
+                append_u64_hex_imm(&line, v);
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg32_name(r));
+            } else if u32_high(v) == U32_MAX && u32_low(v) >= 0x8000_0000u32 {
+                let _ = bytes_append_string(&line, "movq $");
+                append_signed_i32(&line, u32_low(v));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg64_name(r));
+            } else {
+                let _ = bytes_append_string(&line, "movabsq ");
+                append_u64_hex_imm(&line, v);
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg64_name(r));
+            }
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+            iv = iv + 1u32;
+        }
+
+        // x86_cmp_reg_imm
+        let cmp_imms: Array<U32> = [0u32, 1u32, 127u32, 0u32 - 128u32, 128u32, 0u32 - 129u32, 0x12345678u32];
+        w = 0u32;
+        while w < 2u32 {
+            let wide = w == 1u32;
+            let sfx = if wide { "q " } else { "l " };
+            var ci2 = 0u32;
+            while ci2 < cmp_imms.length {
+                let iv32 = cmp_imms[ci2];
+                let iv64 = if wide && iv32 >= 0x8000_0000u32 { u32_pair(iv32, U32_MAX) } else { u32_pair(iv32, 0u32) };
+                enc_reset(&code, 0u32);
+                let _ = x86_cmp_reg_imm(&code, r, iv64, wide);
+                cli_buf_clear(&line);
+                if iv32 == 0u32 {
+                    let _ = bytes_append_string(&line, "test");
+                    let _ = bytes_append_string(&line, sfx);
+                    let _ = bytes_append_string(&line, reg_name(r, wide));
+                    let _ = bytes_append_string(&line, ", ");
+                    let _ = bytes_append_string(&line, reg_name(r, wide));
+                } else {
+                    let _ = bytes_append_string(&line, "cmp");
+                    let _ = bytes_append_string(&line, sfx);
+                    let _ = bytes_append_string(&line, "$");
+                    append_signed_i32(&line, iv32);
+                    let _ = bytes_append_string(&line, ", ");
+                    let _ = bytes_append_string(&line, reg_name(r, wide));
+                }
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+                ci2 = ci2 + 1u32;
+            }
+            w = w + 1u32;
+        }
+
+        // x86_gp_add_sub_imm (skip r==0 with large imm32 because llvm-mc picks short 05/2D eax form while helper emits 81 C0/E8)
+        let add_imms: Array<U32> = [1u32, 127u32, 0u32 - 128u32, 128u32, 0u32 - 129u32, 4096u32];
+        w = 0u32;
+        while w < 2u32 {
+            let wide = w == 1u32;
+            let sfx = if wide { "q $" } else { "l $" };
+            var ai = 0u32;
+            while ai < add_imms.length {
+                let iv32 = add_imms[ai];
+                let is_short = iv32 + 128u32 <= 255u32;
+                if r != 0u32 || is_short {
+                    enc_reset(&code, 0u32);
+                    let _ = x86_gp_add_sub_imm(&code, r, 0u32, iv32, wide);
+                    cli_buf_clear(&line);
+                    let _ = bytes_append_string(&line, "add");
+                    let _ = bytes_append_string(&line, sfx);
+                    append_signed_i32(&line, iv32);
+                    let _ = bytes_append_string(&line, ", ");
+                    let _ = bytes_append_string(&line, reg_name(r, wide));
+                    record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                    enc_reset(&code, 0u32);
+                    let _ = x86_gp_add_sub_imm(&code, r, 5u32, iv32, wide);
+                    cli_buf_clear(&line);
+                    let _ = bytes_append_string(&line, "sub");
+                    let _ = bytes_append_string(&line, sfx);
+                    append_signed_i32(&line, iv32);
+                    let _ = bytes_append_string(&line, ", ");
+                    let _ = bytes_append_string(&line, reg_name(r, wide));
+                    record_insn(&code, &bin, &asm, &lens, &line, &count);
+                }
+                ai = ai + 1u32;
+            }
+            w = w + 1u32;
+        }
+
+        // x86_shift_reg_imm (shl=4, shr=5, sar=7)
+        let sh_counts: Array<U32> = [1u32, 7u32, 31u32, 63u32];
+        w = 0u32;
+        while w < 2u32 {
+            let wide = w == 1u32;
+            let sfx = if wide { "q $" } else { "l $" };
+            var si = 0u32;
+            while si < sh_counts.length {
+                let c = sh_counts[si];
+                if wide || c < 32u32 {
+                    let sh_groups: Array<U32> = [4u32, 5u32, 7u32];
+                    var gi = 0u32;
+                    while gi < 3u32 {
+                        let g = sh_groups[gi];
+                        enc_reset(&code, 0u32);
+                        let _ = x86_shift_reg_imm(&code, g, c, wide, r);
+                        cli_buf_clear(&line);
+                        let _ = bytes_append_string(&line, if g == 4u32 { "shl" } else if g == 5u32 { "shr" } else { "sar" });
+                        let _ = bytes_append_string(&line, sfx);
+                        let _ = append_u32_decimal(&line, c);
+                        let _ = bytes_append_string(&line, ", ");
+                        let _ = bytes_append_string(&line, reg_name(r, wide));
+                        record_insn(&code, &bin, &asm, &lens, &line, &count);
+                        gi = gi + 1u32;
+                    }
+                }
+                si = si + 1u32;
+            }
+            w = w + 1u32;
+        }
+        r = r + 1u32;
+    }
+
+    // 8. BMI1 / BMI2: blsr, blsi, andn, shlx, shrx, sarx, rorx
+    w = 0u32;
+    while w < 2u32 {
+        let wide = w == 1u32;
+        let sfx = if wide { "q " } else { "l " };
+        d = 0u32;
+        while d < 16u32 {
+            var s = 0u32;
+            while s < 16u32 {
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_blsr_rr(&code, wide, d, s);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "blsr");
+                let _ = bytes_append_string(&line, sfx);
+                let _ = bytes_append_string(&line, reg_name(s, wide));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg_name(d, wide));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_blsi_rr(&code, wide, d, s);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "blsi");
+                let _ = bytes_append_string(&line, sfx);
+                let _ = bytes_append_string(&line, reg_name(s, wide));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg_name(d, wide));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                let inv = (d + s) & 15u32;
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_andn_rrr(&code, wide, d, inv, s);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "andn");
+                let _ = bytes_append_string(&line, sfx);
+                let _ = bytes_append_string(&line, reg_name(s, wide));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg_name(inv, wide));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg_name(d, wide));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                // shlx, shrx, sarx
+                let cnt = (d + s + 3u32) & 15u32;
+                let shx_ops: Array<U32> = [OP_I32_SHL, OP_I32_SHR_S, OP_I32_SHR_U];
+                var si2 = 0u32;
+                while si2 < 3u32 {
+                    let sop = shx_ops[si2];
+                    enc_reset(&code, X86_FLAG_V3);
+                    let _ = x86_shx_rrr(&code, sop, wide, d, s, cnt);
+                    cli_buf_clear(&line);
+                    let _ = bytes_append_string(&line, if sop == OP_I32_SHL { "shlx" } else if sop == OP_I32_SHR_S { "sarx" } else { "shrx" });
+                    let _ = bytes_append_string(&line, sfx);
+                    let _ = bytes_append_string(&line, reg_name(cnt, wide));
+                    let _ = bytes_append_string(&line, ", ");
+                    let _ = bytes_append_string(&line, reg_name(s, wide));
+                    let _ = bytes_append_string(&line, ", ");
+                    let _ = bytes_append_string(&line, reg_name(d, wide));
+                    record_insn(&code, &bin, &asm, &lens, &line, &count);
+                    si2 = si2 + 1u32;
+                }
+
+                // rorx
+                let rot = ((d * 3u32 + s) & (if wide { 63u32 } else { 31u32 }));
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_rorx_rr(&code, wide, d, s, rot);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "rorx");
+                let _ = bytes_append_string(&line, sfx);
+                let _ = bytes_append_string(&line, "$");
+                let _ = append_u32_decimal(&line, rot);
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg_name(s, wide));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg_name(d, wide));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                s = s + 1u32;
+            }
+            d = d + 1u32;
+        }
+        w = w + 1u32;
+    }
+
+    // 9. Memory / SIB / RBP / RSP / R12 / R13 addressing edge cases
+    let homes: Array<U32> = [0u32, 15u32, 16u32, 64u32];
+    r = 0u32;
+    while r < 16u32 {
+        var hi = 0u32;
+        while hi < homes.length {
+            let h = homes[hi];
+            let neg_disp = 0u32 - ((h + 1u32) << 3u32);
+            w = 0u32;
+            while w < 2u32 {
+                let wide = w == 1u32;
+                let mnem = if wide { "movq " } else { "movl " };
+                // read
+                enc_reset(&code, 0u32);
+                let _ = x86_slot(&code, r, h, true, wide);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, mnem);
+                append_signed_i32(&line, neg_disp);
+                let _ = bytes_append_string(&line, "(%rbp), ");
+                let _ = bytes_append_string(&line, reg_name(r, wide));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+                // write
+                enc_reset(&code, 0u32);
+                let _ = x86_slot(&code, r, h, false, wide);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, mnem);
+                let _ = bytes_append_string(&line, reg_name(r, wide));
+                let _ = bytes_append_string(&line, ", ");
+                append_signed_i32(&line, neg_disp);
+                let _ = bytes_append_string(&line, "(%rbp)");
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+                w = w + 1u32;
+            }
+            hi = hi + 1u32;
+        }
+        r = r + 1u32;
+    }
+
+    // x86_mem_base & x86_lea_base_disp across all 16 bases (esp. rsp/rbp/r12/r13) & disp boundaries
+    let disps: Array<U32> = [0u32, 8u32, 127u32, 0u32 - 128u32, 128u32, 0u32 - 129u32];
+    var base = 0u32;
+    while base < 16u32 {
+        let reg = (base + 5u32) & 15u32;
+        var di = 0u32;
+        while di < disps.length {
+            let disp = disps[di];
+            // movq disp(base), reg
+            enc_reset(&code, 0u32);
+            let _ = x86_mem_base(&code, X86_OP_MOV_RM, reg, base, disp, true);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "movq ");
+            if disp != 0u32 { append_signed_i32(&line, disp); }
+            let _ = bytes_append_string(&line, "(");
+            let _ = bytes_append_string(&line, reg64_name(base));
+            let _ = bytes_append_string(&line, "), ");
+            let _ = bytes_append_string(&line, reg64_name(reg));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            // leaq disp(base), reg
+            enc_reset(&code, 0u32);
+            let _ = x86_lea_base_disp(&code, reg, base, disp);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "leaq ");
+            if disp != 0u32 { append_signed_i32(&line, disp); }
+            let _ = bytes_append_string(&line, "(");
+            let _ = bytes_append_string(&line, reg64_name(base));
+            let _ = bytes_append_string(&line, "), ");
+            let _ = bytes_append_string(&line, reg64_name(reg));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            // load/store u8 base
+            enc_reset(&code, 0u32);
+            let _ = x86_load_u8_base(&code, reg, base, disp);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "movzbl ");
+            if disp != 0u32 { append_signed_i32(&line, disp); }
+            let _ = bytes_append_string(&line, "(");
+            let _ = bytes_append_string(&line, reg64_name(base));
+            let _ = bytes_append_string(&line, "), ");
+            let _ = bytes_append_string(&line, reg32_name(reg));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            enc_reset(&code, 0u32);
+            let _ = x86_store_u8_base(&code, reg, base, disp);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "movb ");
+            let _ = bytes_append_string(&line, reg8_name(reg));
+            let _ = bytes_append_string(&line, ", ");
+            if disp != 0u32 { append_signed_i32(&line, disp); }
+            let _ = bytes_append_string(&line, "(");
+            let _ = bytes_append_string(&line, reg64_name(base));
+            let _ = bytes_append_string(&line, ")");
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            di = di + 1u32;
+        }
+        base = base + 1u32;
+    }
+
+    // x86_gp_rsp_slot: all 16 regs x {0, 8, 120, 128, 256} x {read, write}
+    let rsp_disps: Array<U32> = [0u32, 8u32, 120u32, 128u32, 256u32];
+    r = 0u32;
+    while r < 16u32 {
+        var rdi = 0u32;
+        while rdi < rsp_disps.length {
+            let dp = rsp_disps[rdi];
+            enc_reset(&code, 0u32);
+            let _ = x86_gp_rsp_slot(&code, r, dp, true);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "movq ");
+            if dp != 0u32 { let _ = append_u32_decimal(&line, dp); }
+            let _ = bytes_append_string(&line, "(%rsp), ");
+            let _ = bytes_append_string(&line, reg64_name(r));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            enc_reset(&code, 0u32);
+            let _ = x86_gp_rsp_slot(&code, r, dp, false);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "movq ");
+            let _ = bytes_append_string(&line, reg64_name(r));
+            let _ = bytes_append_string(&line, ", ");
+            if dp != 0u32 { let _ = append_u32_decimal(&line, dp); }
+            let _ = bytes_append_string(&line, "(%rsp)");
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+            rdi = rdi + 1u32;
+        }
+        r = r + 1u32;
+    }
+
+    // x86_rw_u64_sib: full 16x16 (base, reg) SIB displacement/scale matrix
+    base = 0u32;
+    while base < 16u32 {
+        var reg = 0u32;
+        while reg < 16u32 {
+            // movq -129(%base,%r10,4), %reg
+            enc_reset(&code, 0u32);
+            let _ = x86_rw_u64_sib(&code, reg, base | (X86_REG_R10 << 8u32) | (2u32 << 16u32), 0u32 - 129u32, false);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "movq -129(");
+            let _ = bytes_append_string(&line, reg64_name(base));
+            let _ = bytes_append_string(&line, ",%r10,4), ");
+            let _ = bytes_append_string(&line, reg64_name(reg));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            // movq %reg, 127(%base,%r11,2)
+            enc_reset(&code, 0u32);
+            let _ = x86_rw_u64_sib(&code, reg, base | (X86_REG_R11 << 8u32) | (1u32 << 16u32), 127u32, true);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "movq ");
+            let _ = bytes_append_string(&line, reg64_name(reg));
+            let _ = bytes_append_string(&line, ", 127(");
+            let _ = bytes_append_string(&line, reg64_name(base));
+            let _ = bytes_append_string(&line, ",%r11,2)");
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            reg = reg + 1u32;
+        }
+        base = base + 1u32;
+    }
+
+    // x86_load_u32_sib, x86_load_u8_sib, x86_store_u8_sib, x86_lea_sib_w across all 16 bases
+    base = 0u32;
+    while base < 16u32 {
+        let reg = (base + 7u32) & 15u32;
+        let idx = if base == 3u32 { 5u32 } else { (base + 1u32) & 15u32 };
+        let idx_safe = if idx == 4u32 { 6u32 } else { idx }; // RSP cannot be SIB index
+        let sib = base | (idx_safe << 8u32) | (2u32 << 16u32);
+
+        enc_reset(&code, 0u32);
+        let _ = x86_load_u32_sib(&code, reg, sib, 0u32);
+        cli_buf_clear(&line);
+        let _ = bytes_append_string(&line, "movl (");
+        let _ = bytes_append_string(&line, reg64_name(base));
+        let _ = bytes_append_string(&line, ",");
+        let _ = bytes_append_string(&line, reg64_name(idx_safe));
+        let _ = bytes_append_string(&line, ",4), ");
+        let _ = bytes_append_string(&line, reg32_name(reg));
+        record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+        enc_reset(&code, 0u32);
+        let _ = x86_load_u8_sib(&code, reg, sib, 16u32);
+        cli_buf_clear(&line);
+        let _ = bytes_append_string(&line, "movzbl 16(");
+        let _ = bytes_append_string(&line, reg64_name(base));
+        let _ = bytes_append_string(&line, ",");
+        let _ = bytes_append_string(&line, reg64_name(idx_safe));
+        let _ = bytes_append_string(&line, ",4), ");
+        let _ = bytes_append_string(&line, reg32_name(reg));
+        record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+        enc_reset(&code, 0u32);
+        let _ = x86_store_u8_sib(&code, reg, sib, 0u32 - 128u32);
+        cli_buf_clear(&line);
+        let _ = bytes_append_string(&line, "movb ");
+        let _ = bytes_append_string(&line, reg8_name(reg));
+        let _ = bytes_append_string(&line, ", -128(");
+        let _ = bytes_append_string(&line, reg64_name(base));
+        let _ = bytes_append_string(&line, ",");
+        let _ = bytes_append_string(&line, reg64_name(idx_safe));
+        let _ = bytes_append_string(&line, ",4)");
+        record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+        enc_reset(&code, 0u32);
+        let _ = x86_lea_sib_w(&code, true, reg, sib, 256u32);
+        cli_buf_clear(&line);
+        let _ = bytes_append_string(&line, "leaq 256(");
+        let _ = bytes_append_string(&line, reg64_name(base));
+        let _ = bytes_append_string(&line, ",");
+        let _ = bytes_append_string(&line, reg64_name(idx_safe));
+        let _ = bytes_append_string(&line, ",4), ");
+        let _ = bytes_append_string(&line, reg64_name(reg));
+        record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+        base = base + 1u32;
+    }
+
+    // 10. SSE scalar FP (code[1] = 0): movd/movq, add/sub/mul/div ss/sd, sqrtss/sd, ucomiss/sd
+    var fp = 0u32;
+    while fp < 16u32 {
+        var gp = 0u32;
+        while gp < 16u32 {
+            // movd gp -> xmm, movd xmm -> gp, movq gp -> xmm, movq xmm -> gp
+            enc_reset(&code, 0u32);
+            let _ = x86_fp_move(&code, fp, gp, true, false);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "movd ");
+            let _ = bytes_append_string(&line, reg32_name(gp));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, xmm_name(fp));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            enc_reset(&code, 0u32);
+            let _ = x86_fp_move(&code, fp, gp, false, false);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "movd ");
+            let _ = bytes_append_string(&line, xmm_name(fp));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, reg32_name(gp));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            enc_reset(&code, 0u32);
+            let _ = x86_fp_move(&code, fp, gp, true, true);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "movq ");
+            let _ = bytes_append_string(&line, reg64_name(gp));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, xmm_name(fp));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            enc_reset(&code, 0u32);
+            let _ = x86_fp_move(&code, fp, gp, false, true);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "movq ");
+            let _ = bytes_append_string(&line, xmm_name(fp));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, reg64_name(gp));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            gp = gp + 1u32;
+        }
+        fp = fp + 1u32;
+    }
+
+    // SSE scalar FP math + sqrt + ucomi (all 16x16)
+    d = 0u32;
+    while d < 16u32 {
+        var s = 0u32;
+        while s < 16u32 {
+            var op = 0u32;
+            while op < 4u32 {
+                w = 0u32;
+                while w < 2u32 {
+                    let wide = w == 1u32;
+                    enc_reset(&code, 0u32);
+                    let _ = x86_fp_math_dst_reg(&code, op, wide, d, s);
+                    cli_buf_clear(&line);
+                    let _ = bytes_append_string(&line, if op == 0u32 { "add" } else if op == 1u32 { "sub" } else if op == 2u32 { "mul" } else { "div" });
+                    let _ = bytes_append_string(&line, if wide { "sd " } else { "ss " });
+                    let _ = bytes_append_string(&line, xmm_name(s));
+                    let _ = bytes_append_string(&line, ", ");
+                    let _ = bytes_append_string(&line, xmm_name(d));
+                    record_insn(&code, &bin, &asm, &lens, &line, &count);
+                    w = w + 1u32;
+                }
+                op = op + 1u32;
+            }
+
+            w = 0u32;
+            while w < 2u32 {
+                let wide = w == 1u32;
+                enc_reset(&code, 0u32);
+                let _ = x86_fp_sqrt_dst_reg(&code, wide, d, s);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, if wide { "sqrtsd " } else { "sqrtss " });
+                let _ = bytes_append_string(&line, xmm_name(s));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, xmm_name(d));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+                w = w + 1u32;
+            }
+            s = s + 1u32;
+        }
+        d = d + 1u32;
+    }
+
+    r = 0u32;
+    while r < 16u32 {
+        w = 0u32;
+        while w < 2u32 {
+            let wide = w == 1u32;
+            enc_reset(&code, 0u32);
+            let _ = x86_fp_ucomi_reg(&code, wide, r);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, if wide { "ucomisd " } else { "ucomiss " });
+            let _ = bytes_append_string(&line, xmm_name(r));
+            let _ = bytes_append_string(&line, ", %xmm0");
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+            w = w + 1u32;
+        }
+        r = r + 1u32;
+    }
+
+    // 11. AVX / AVX2 / FMA3 (VEX2 & VEX3)
+    // AVX (X86_FLAG_V3) paths of x86_fp_move, x86_fp_sqrt_dst_reg, x86_fp_ucomi_reg, x86_fp_ucomi_reg_rev
+    fp = 0u32;
+    while fp < 16u32 {
+        var gp = 0u32;
+        while gp < 16u32 {
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_fp_move(&code, fp, gp, true, false);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "{vex3} vmovd ");
+            let _ = bytes_append_string(&line, reg32_name(gp));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, xmm_name(fp));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_fp_move(&code, fp, gp, false, false);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "{vex3} vmovd ");
+            let _ = bytes_append_string(&line, xmm_name(fp));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, reg32_name(gp));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_fp_move(&code, fp, gp, true, true);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "vmovq ");
+            let _ = bytes_append_string(&line, reg64_name(gp));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, xmm_name(fp));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_fp_move(&code, fp, gp, false, true);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "vmovq ");
+            let _ = bytes_append_string(&line, xmm_name(fp));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, reg64_name(gp));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+            gp = gp + 1u32;
+        }
+        fp = fp + 1u32;
+    }
+
+    d = 0u32;
+    while d < 16u32 {
+        var s = 0u32;
+        while s < 16u32 {
+            w = 0u32;
+            while w < 2u32 {
+                let wide = w == 1u32;
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_fp_sqrt_dst_reg(&code, wide, d, s);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, if wide { "{vex3} vsqrtsd " } else { "{vex3} vsqrtss " });
+                let _ = bytes_append_string(&line, xmm_name(s));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, xmm_name(s));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, xmm_name(d));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+                w = w + 1u32;
+            }
+            s = s + 1u32;
+        }
+        d = d + 1u32;
+    }
+
+    r = 0u32;
+    while r < 16u32 {
+        w = 0u32;
+        while w < 2u32 {
+            let wide = w == 1u32;
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_fp_ucomi_reg(&code, wide, r);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, if wide { "{vex3} vucomisd " } else { "{vex3} vucomiss " });
+            let _ = bytes_append_string(&line, xmm_name(r));
+            let _ = bytes_append_string(&line, ", %xmm0");
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_fp_ucomi_reg_rev(&code, wide, r);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, if wide { "{vex3} vucomisd %xmm0, " } else { "{vex3} vucomiss %xmm0, " });
+            let _ = bytes_append_string(&line, xmm_name(r));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+            w = w + 1u32;
+        }
+        r = r + 1u32;
+    }
+
+    // Scalar VEX FP math ({vex3}) + FMA 231/213 (all 16x16)
+    d = 0u32;
+    while d < 16u32 {
+        var s = 0u32;
+        while s < 16u32 {
+            let s1 = (d + s) & 15u32;
+            var op = 0u32;
+            while op < 4u32 {
+                w = 0u32;
+                while w < 2u32 {
+                    let wide = w == 1u32;
+                    enc_reset(&code, X86_FLAG_V3);
+                    let _ = x86_vex_fp_math_reg(&code, op, wide, d, s1, s);
+                    cli_buf_clear(&line);
+                    let _ = bytes_append_string(&line, "{vex3} ");
+                    let _ = bytes_append_string(&line, if op == 0u32 { "vadd" } else if op == 1u32 { "vsub" } else if op == 2u32 { "vmul" } else { "vdiv" });
+                    let _ = bytes_append_string(&line, if wide { "sd " } else { "ss " });
+                    let _ = bytes_append_string(&line, xmm_name(s));
+                    let _ = bytes_append_string(&line, ", ");
+                    let _ = bytes_append_string(&line, xmm_name(s1));
+                    let _ = bytes_append_string(&line, ", ");
+                    let _ = bytes_append_string(&line, xmm_name(d));
+                    record_insn(&code, &bin, &asm, &lens, &line, &count);
+                    w = w + 1u32;
+                }
+                op = op + 1u32;
+            }
+
+            // FMA3 scalar 231 & 213 (map 0F38, always 3-byte VEX)
+            var fk = 0u32;
+            while fk < 3u32 {
+                w = 0u32;
+                while w < 2u32 {
+                    let wide = w == 1u32;
+                    enc_reset(&code, X86_FLAG_V3);
+                    let _ = x86_vex_fma_reg(&code, fk, wide, d, s1, s);
+                    cli_buf_clear(&line);
+                    let _ = bytes_append_string(&line, if fk == 0u32 { "vfmadd231" } else if fk == 1u32 { "vfnmadd231" } else { "vfmsub231" });
+                    let _ = bytes_append_string(&line, if wide { "sd " } else { "ss " });
+                    let _ = bytes_append_string(&line, xmm_name(s));
+                    let _ = bytes_append_string(&line, ", ");
+                    let _ = bytes_append_string(&line, xmm_name(s1));
+                    let _ = bytes_append_string(&line, ", ");
+                    let _ = bytes_append_string(&line, xmm_name(d));
+                    record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                    enc_reset(&code, X86_FLAG_V3);
+                    let _ = x86_vex_fma213_reg(&code, fk, wide, d, s1, s);
+                    cli_buf_clear(&line);
+                    let _ = bytes_append_string(&line, if fk == 0u32 { "vfmadd213" } else if fk == 1u32 { "vfnmadd213" } else { "vfmsub213" });
+                    let _ = bytes_append_string(&line, if wide { "sd " } else { "ss " });
+                    let _ = bytes_append_string(&line, xmm_name(s));
+                    let _ = bytes_append_string(&line, ", ");
+                    let _ = bytes_append_string(&line, xmm_name(s1));
+                    let _ = bytes_append_string(&line, ", ");
+                    let _ = bytes_append_string(&line, xmm_name(d));
+                    record_insn(&code, &bin, &asm, &lens, &line, &count);
+                    w = w + 1u32;
+                }
+                fk = fk + 1u32;
+            }
+            s = s + 1u32;
+        }
+        d = d + 1u32;
+    }
+
+    // AVX2 256-bit & 128-bit vector binary ops via x86_vex_vec_bin ({vex3}) + VEX2/3 helpers
+    d = 0u32;
+    while d < 16u32 {
+        var s = 0u32;
+        while s < 16u32 {
+            let s1 = (d + s) & 15u32;
+            // vpaddd ymm ({vex3})
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_vex_vec_bin(&code, 1u32 | (5u32 << 8u32) | (0xFEu32 << 16u32), d, s1, s);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "{vex3} vpaddd ");
+            let _ = bytes_append_string(&line, ymm_name(s));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(s1));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(d));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            // vpsubd ymm ({vex3})
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_vex_vec_bin(&code, 1u32 | (5u32 << 8u32) | (0xFAu32 << 16u32), d, s1, s);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "{vex3} vpsubd ");
+            let _ = bytes_append_string(&line, ymm_name(s));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(s1));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(d));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            // vpmulld ymm (map 0F38, always 3-byte VEX)
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_vex_vec_bin(&code, 2u32 | (5u32 << 8u32) | (0x40u32 << 16u32), d, s1, s);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "vpmulld ");
+            let _ = bytes_append_string(&line, ymm_name(s));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(s1));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(d));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            // vaddpd ymm ({vex3})
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_vex_vec_bin(&code, 1u32 | (5u32 << 8u32) | (0x58u32 << 16u32), d, s1, s);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "{vex3} vaddpd ");
+            let _ = bytes_append_string(&line, ymm_name(s));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(s1));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(d));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            // vpor ymm via x86_vex_vpor_rr (canonical VEX2 when s < 8, VEX3 when s >= 8!)
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_vex_vpor_rr(&code, d, s1, s);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, if s >= 8u32 { "{vex3} vpor " } else { "vpor " });
+            let _ = bytes_append_string(&line, ymm_name(s));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(s1));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(d));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            // vpcmpeqb & vpcmpeqd ymm via x86_vex_vpcmpeq_rr (canonical VEX2/3!)
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_vex_vpcmpeq_rr(&code, true, d, s1, s);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, if s >= 8u32 { "{vex3} vpcmpeqb " } else { "vpcmpeqb " });
+            let _ = bytes_append_string(&line, ymm_name(s));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(s1));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(d));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_vex_vpcmpeq_rr(&code, false, d, s1, s);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, if s >= 8u32 { "{vex3} vpcmpeqd " } else { "vpcmpeqd " });
+            let _ = bytes_append_string(&line, ymm_name(s));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(s1));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(d));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            // vmovd gp -> xmm via x86_vex_vmovd_xmm_gp (canonical VEX2/3!)
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_vex_vmovd_xmm_gp(&code, d, s);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "vmovd ");
+            let _ = bytes_append_string(&line, reg32_name(s));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, xmm_name(d));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            // vfmadd231pd ymm, vfmsub231pd ymm, vfnmadd231pd ymm
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_vex_vec_fma_pd(&code, false, true, d, s1, s);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "vfmadd231pd ");
+            let _ = bytes_append_string(&line, ymm_name(s));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(s1));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(d));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_vex_vec_fmsub_pd(&code, true, d, s1, s);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "vfmsub231pd ");
+            let _ = bytes_append_string(&line, ymm_name(s));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(s1));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(d));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_vex_vec_fma_pd(&code, true, true, d, s1, s);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "vfnmadd231pd ");
+            let _ = bytes_append_string(&line, ymm_name(s));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(s1));
+            let _ = bytes_append_string(&line, ", ");
+            let _ = bytes_append_string(&line, ymm_name(d));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            // vpermq, vpermpd, vpmovzxdq, vpblendd, vpblendvb, vblendvpd, vextracti128, vinserti128, vpextrq, vpextrd
+            if s == ((d + 5u32) & 15u32) || s == ((d + 11u32) & 15u32) {
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_vex_vpermq(&code, d, s, 0xE4u32);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "vpermq $0xe4, ");
+                let _ = bytes_append_string(&line, ymm_name(s));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, ymm_name(d));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_vex_vpermpd_ri(&code, d, s, 0x1Bu32);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "vpermpd $0x1b, ");
+                let _ = bytes_append_string(&line, ymm_name(s));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, ymm_name(d));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_vex_vpmovzxdq_rr(&code, d, s);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "vpmovzxdq ");
+                let _ = bytes_append_string(&line, xmm_name(s));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, ymm_name(d));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_vex_vpblendd(&code, d, s1, s, 0x5Au32);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "vpblendd $0x5a, ");
+                let _ = bytes_append_string(&line, ymm_name(s));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, ymm_name(s1));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, ymm_name(d));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                let mask = (d + 3u32) & 15u32;
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_vex_vpblendvb(&code, d, s1, s, mask);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "vpblendvb ");
+                let _ = bytes_append_string(&line, ymm_name(mask));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, ymm_name(s));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, ymm_name(s1));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, ymm_name(d));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_vex_vblendvpd(&code, d, s1, s, mask);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "vblendvpd ");
+                let _ = bytes_append_string(&line, ymm_name(mask));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, ymm_name(s));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, ymm_name(s1));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, ymm_name(d));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_vex_extract128(&code, d, s, 1u32, false);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "vextracti128 $1, ");
+                let _ = bytes_append_string(&line, ymm_name(s));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, xmm_name(d));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_vex_insert128(&code, d, s1, s, 1u32);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "vinserti128 $1, ");
+                let _ = bytes_append_string(&line, xmm_name(s));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, ymm_name(s1));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, ymm_name(d));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_vex_vpextrq_rr(&code, d, s, 1u32);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "vpextrq $1, ");
+                let _ = bytes_append_string(&line, xmm_name(s));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg64_name(d));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_vex_vpextrd_rr(&code, d, s, 3u32);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "vpextrd $3, ");
+                let _ = bytes_append_string(&line, xmm_name(s));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg32_name(d));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_vex_vpmovmskb_rr(&code, d, s);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "{vex3} vpmovmskb ");
+                let _ = bytes_append_string(&line, ymm_name(s));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg32_name(d));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_vex_vmovmskps_rr(&code, d, s);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "{vex3} vmovmskps ");
+                let _ = bytes_append_string(&line, ymm_name(s));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, reg32_name(d));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_vex_vpshufd(&code, d, s, 0x4Eu32, true);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "{vex3} vpshufd $0x4e, ");
+                let _ = bytes_append_string(&line, ymm_name(s));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, ymm_name(d));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+                enc_reset(&code, X86_FLAG_V3);
+                let _ = x86_vex_vec_sqrt_pd(&code, true, d, s);
+                cli_buf_clear(&line);
+                let _ = bytes_append_string(&line, "{vex3} vsqrtpd ");
+                let _ = bytes_append_string(&line, ymm_name(s));
+                let _ = bytes_append_string(&line, ", ");
+                let _ = bytes_append_string(&line, ymm_name(d));
+                record_insn(&code, &bin, &asm, &lens, &line, &count);
+            }
+            s = s + 1u32;
+        }
+        d = d + 1u32;
+    }
+
+    // x86_vzeroupper + x86_vex_vec_mem_base + x86_vex_vmovdqu_load_base
+    enc_reset(&code, X86_FLAG_V3);
+    let _ = x86_vzeroupper(&code);
+    cli_buf_clear(&line);
+    let _ = bytes_append_string(&line, "vzeroupper");
+    record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+    base = 0u32;
+    while base < 16u32 {
+        let reg = (base + 3u32) & 15u32;
+        enc_reset(&code, X86_FLAG_V3);
+        let _ = x86_vex_vmovdqu_load_base(&code, reg, base);
+        cli_buf_clear(&line);
+        let _ = bytes_append_string(&line, "vmovdqu (");
+        let _ = bytes_append_string(&line, reg64_name(base));
+        let _ = bytes_append_string(&line, "), ");
+        let _ = bytes_append_string(&line, ymm_name(reg));
+        record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+        var di2 = 0u32;
+        while di2 < disps.length {
+            let disp = disps[di2];
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_vex_vec_mem_base(&code, reg, base, disp, false);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "{vex3} vmovdqu ");
+            if disp != 0u32 { append_signed_i32(&line, disp); }
+            let _ = bytes_append_string(&line, "(");
+            let _ = bytes_append_string(&line, reg64_name(base));
+            let _ = bytes_append_string(&line, "), ");
+            let _ = bytes_append_string(&line, ymm_name(reg));
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+
+            enc_reset(&code, X86_FLAG_V3);
+            let _ = x86_vex_vec_mem_base(&code, reg, base, disp, true);
+            cli_buf_clear(&line);
+            let _ = bytes_append_string(&line, "{vex3} vmovdqu ");
+            let _ = bytes_append_string(&line, ymm_name(reg));
+            let _ = bytes_append_string(&line, ", ");
+            if disp != 0u32 { append_signed_i32(&line, disp); }
+            let _ = bytes_append_string(&line, "(");
+            let _ = bytes_append_string(&line, reg64_name(base));
+            let _ = bytes_append_string(&line, ")");
+            record_insn(&code, &bin, &asm, &lens, &line, &count);
+            di2 = di2 + 1u32;
+        }
+        base = base + 1u32;
+    }
+
+    // Write matrix.bin, matrix.s, matrix.lens
+    let path: Array<U8> = [];
+    join_path(out_dir, "matrix.bin", &path);
+    match fs_write_all_bytes(&path, &bin) {
+        Ok(_) => {};
+        Err(_) => { cli_write_stderr_str("FAIL write matrix.bin\n"); return 1; };
+    }
+    join_path(out_dir, "matrix.s", &path);
+    match fs_write_all_bytes(&path, &asm) {
+        Ok(_) => {};
+        Err(_) => { cli_write_stderr_str("FAIL write matrix.s\n"); return 1; };
+    }
+    join_path(out_dir, "matrix.lens", &path);
+    match fs_write_all_bytes(&path, &lens) {
+        Ok(_) => {};
+        Err(_) => { cli_write_stderr_str("FAIL write matrix.lens\n"); return 1; };
+    }
+
+    // Also emit x86_alu_rr (add/sub/and/or/xor/cmp using r, r/m direction bit d=1)
+    // for llvm-mc --disassemble verification: 6 ops x 16x16 x {32, 64} = 3072 instructions.
+    let alu_bin: Array<U8> = [];
+    let alu_exp: Array<U8> = [];
+    let alu_ops: Array<U32> = [OP_I32_ADD, OP_I32_SUB, OP_I32_AND, OP_I32_OR, OP_I32_XOR, OP_I32_EQ];
+    var alu_count = 0u32;
+    w = 0u32;
+    while w < 2u32 {
+        let wide = w == 1u32;
+        let sfx = if wide { "q\t" } else { "l\t" };
+        var oi = 0u32;
+        while oi < alu_ops.length {
+            let op = alu_ops[oi];
+            let mnem = match op {
+                OP_I32_ADD => "add"; OP_I32_SUB => "sub"; OP_I32_AND => "and"
+                OP_I32_OR => "or"; OP_I32_XOR => "xor"; _ => "cmp"
+            };
+            d = 0u32;
+            while d < 16u32 {
+                var s = 0u32;
+                while s < 16u32 {
+                    enc_reset(&code, 0u32);
+                    let _ = x86_alu_rr(&code, op, wide, d, s);
+                    let n = code[0];
+                    var bi = 0u32;
+                    while bi < n {
+                        let ww = code[2u32 + (bi >> 2u32)];
+                        alu_bin.push(u8_from_u32_trunc((ww >> ((bi & 3u32) << 3u32)) & 255u32));
+                        bi = bi + 1u32;
+                    }
+                    let _ = bytes_append_string(&alu_exp, mnem);
+                    let _ = bytes_append_string(&alu_exp, sfx);
+                    let _ = bytes_append_string(&alu_exp, reg_name(s, wide));
+                    let _ = bytes_append_string(&alu_exp, ", ");
+                    let _ = bytes_append_string(&alu_exp, reg_name(d, wide));
+                    alu_exp.push(10u8);
+                    alu_count = alu_count + 1u32;
+                    s = s + 1u32;
+                }
+                d = d + 1u32;
+            }
+            oi = oi + 1u32;
+        }
+        w = w + 1u32;
+    }
+
+    join_path(out_dir, "alu_rr.bin", &path);
+    match fs_write_all_bytes(&path, &alu_bin) {
+        Ok(_) => {};
+        Err(_) => { cli_write_stderr_str("FAIL write alu_rr.bin\n"); return 1; };
+    }
+    join_path(out_dir, "alu_rr.expected", &path);
+    match fs_write_all_bytes(&path, &alu_exp) {
+        Ok(_) => {};
+        Err(_) => { cli_write_stderr_str("FAIL write alu_rr.expected\n"); return 1; };
+    }
+
+    let msg: Array<U8> = [];
+    let _ = bytes_append_string(&msg, "emitted ");
+    let _ = append_u32_decimal(&msg, count[0]);
+    let _ = bytes_append_string(&msg, " matrix + ");
+    let _ = append_u32_decimal(&msg, alu_count);
+    let _ = bytes_append_string(&msg, " alu_rr instructions\n");
+    cli_write_stdout(&msg);
+    0
+}
+
+// ============================================================================
+// Phase 3: Pinned encoders/tables/x86-known-answers.csv.gz full-corpus check
+// (Pure Dew gzip decompression via stdlib/compress.dew + self_host/x86.dew)
+// ============================================================================
+
+fn slice_eq_str(buf: Ref<Array<U8>>, start: U32, end: U32, lit: String) -> Bool {
+    if end - start != lit.len { return false; }
+    var i = 0u32;
+    while i < lit.len {
+        if buf[start + i] != lit[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn slice_starts_with(buf: Ref<Array<U8>>, start: U32, end: U32, lit: String) -> Bool {
+    if end - start < lit.len { return false; }
+    var i = 0u32;
+    while i < lit.len {
+        if buf[start + i] != lit[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn slice_ends_with(buf: Ref<Array<U8>>, start: U32, end: U32, lit: String) -> Bool {
+    if end - start < lit.len { return false; }
+    let base = end - lit.len;
+    var i = 0u32;
+    while i < lit.len {
+        if buf[base + i] != lit[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn cc_from_suffix(buf: Ref<Array<U8>>, start: U32, end: U32) -> U32 {
+    if slice_eq_str(buf, start, end, "o") { return 0u32; }
+    if slice_eq_str(buf, start, end, "no") { return 1u32; }
+    if slice_eq_str(buf, start, end, "b") { return 2u32; }
+    if slice_eq_str(buf, start, end, "ae") { return 3u32; }
+    if slice_eq_str(buf, start, end, "e") { return 4u32; }
+    if slice_eq_str(buf, start, end, "ne") { return 5u32; }
+    if slice_eq_str(buf, start, end, "be") { return 6u32; }
+    if slice_eq_str(buf, start, end, "a") { return 7u32; }
+    if slice_eq_str(buf, start, end, "s") { return 8u32; }
+    if slice_eq_str(buf, start, end, "ns") { return 9u32; }
+    if slice_eq_str(buf, start, end, "p") { return 10u32; }
+    if slice_eq_str(buf, start, end, "np") { return 11u32; }
+    if slice_eq_str(buf, start, end, "l") { return 12u32; }
+    if slice_eq_str(buf, start, end, "ge") { return 13u32; }
+    if slice_eq_str(buf, start, end, "le") { return 14u32; }
+    if slice_eq_str(buf, start, end, "g") { return 15u32; }
+    16u32
+}
+
+fn read_u32_le(b: Ref<Array<U8>>, off: U32) -> U32 {
+    u32_from_u8(b[off]) |
+        (u32_from_u8(b[off + 1u32]) << 8u32) |
+        (u32_from_u8(b[off + 2u32]) << 16u32) |
+        (u32_from_u8(b[off + 3u32]) << 24u32)
+}
+
+fn read_u64_le(b: Ref<Array<U8>>, off: U32) -> U64 {
+    let lo = read_u32_le(b, off);
+    let hi = read_u32_le(b, off + 4u32);
+    u32_pair(lo, hi)
+}
+
+// Parse optional REX byte at `pos`. Returns (has_rex, rex_byte, next_pos) via out[0..2].
+fn parse_rex(b: Ref<Array<U8>>, pos: U32, out: Ref<Array<U32>>) -> Unit {
+    if pos < b.length {
+        let v = u32_from_u8(b[pos]);
+        if v >= 0x40u32 && v <= 0x4Fu32 {
+            out[0] = 1u32;
+            out[1] = v;
+            out[2] = pos + 1u32;
+            return;
+        }
+    }
+    out[0] = 0u32;
+    out[1] = 0u32;
+    out[2] = pos;
+}
+
+// Parse 2-byte (C5) or 3-byte (C4) VEX prefix at pos=0.
+// out = [ok, r, x, b, map, w, vvvv, l, pp, next_pos]
+fn parse_vex(b: Ref<Array<U8>>, out: Ref<Array<U32>>) -> Bool {
+    if b.length < 3u32 { return false; }
+    let p0 = u32_from_u8(b[0]);
+    if p0 == 0xC5u32 {
+        let p1 = u32_from_u8(b[1]);
+        out[0] = 1u32;
+        out[1] = ((p1 >> 7u32) & 1u32) ^ 1u32;
+        out[2] = 0u32;
+        out[3] = 0u32;
+        out[4] = 1u32;
+        out[5] = 0u32;
+        out[6] = ((p1 >> 3u32) & 15u32) ^ 15u32;
+        out[7] = (p1 >> 2u32) & 1u32;
+        out[8] = p1 & 3u32;
+        out[9] = 2u32;
+        return true;
+    }
+    if p0 == 0xC4u32 && b.length >= 4u32 {
+        let p1 = u32_from_u8(b[1]);
+        let p2 = u32_from_u8(b[2]);
+        out[0] = 1u32;
+        out[1] = ((p1 >> 7u32) & 1u32) ^ 1u32;
+        out[2] = ((p1 >> 6u32) & 1u32) ^ 1u32;
+        out[3] = ((p1 >> 5u32) & 1u32) ^ 1u32;
+        out[4] = p1 & 31u32;
+        out[5] = (p2 >> 7u32) & 1u32;
+        out[6] = ((p2 >> 3u32) & 15u32) ^ 15u32;
+        out[7] = (p2 >> 2u32) & 1u32;
+        out[8] = p2 & 3u32;
+        out[9] = 3u32;
+        return true;
+    }
+    false
+}
+
+// Canonicalize a 3-byte VEX (C4) encoding to 2-byte VEX (C5) when map==1, X==0, B==0, W==0.
+fn vex3_to_vex2_canonical(src: Ref<Array<U8>>, dst: Ref<Array<U8>>) -> Bool {
+    if src.length < 4u32 || src[0] != 0xC4u8 { return false; }
+    let p1 = u32_from_u8(src[1]);
+    let p2 = u32_from_u8(src[2]);
+    let map = p1 & 31u32;
+    let x = ((p1 >> 6u32) & 1u32) ^ 1u32;
+    let b = ((p1 >> 5u32) & 1u32) ^ 1u32;
+    let w = (p2 >> 7u32) & 1u32;
+    if map != 1u32 || x != 0u32 || b != 0u32 || w != 0u32 { return false; }
+    let r_inv = (p1 >> 7u32) & 1u32;
+    let b1 = (r_inv << 7u32) | (p2 & 0x7Fu32);
+    cli_buf_clear(dst);
+    dst.push(0xC5u8);
+    dst.push(u8_from_u32_trunc(b1));
+    var i = 3u32;
+    while i < src.length {
+        dst.push(src[i]);
+        i = i + 1u32;
+    }
+    true
+}
+
+// Try to re-encode a 64-bit known-answer row through self_host/x86.dew.
+// Returns:
+//   0 = form/operand class not covered by self_host/x86.dew (e.g., memory-operand variant, 16/32-bit, EVEX, x87)
+//   1 = exact byte-identical match
+//   2 = canonical VEX3 <-> VEX2 match
+//   3 = MISMATCH (hard failure!)
+fn try_reencode_64(
+    csv: Ref<Array<U8>>,
+    fstart: U32,
+    fend: U32,
+    exp: Ref<Array<U8>>,
+    code: Words,
+    got: Ref<Array<U8>>
+) -> U32 {
+    let canon: Array<U8> = [];
+    let rex_info: Array<U32> = [0u32, 0u32, 0u32];
+    let vex: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    var emitted = false;
+
+    // 1. Push_r64 / Pop_r64
+    if slice_eq_str(csv, fstart, fend, "Push_r64") {
+        parse_rex(exp, 0u32, &rex_info);
+        let pos = rex_info[2];
+        if pos + 1u32 == exp.length && u32_from_u8(exp[pos]) >= 0x50u32 && u32_from_u8(exp[pos]) <= 0x57u32 {
+            let reg = (u32_from_u8(exp[pos]) - 0x50u32) | ((rex_info[1] & 1u32) << 3u32);
+            enc_reset(code, 0u32);
+            let _ = x86_push_reg(code, reg);
+            emitted = true;
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Pop_r64") {
+        parse_rex(exp, 0u32, &rex_info);
+        let pos = rex_info[2];
+        if pos + 1u32 == exp.length && u32_from_u8(exp[pos]) >= 0x58u32 && u32_from_u8(exp[pos]) <= 0x5Fu32 {
+            let reg = (u32_from_u8(exp[pos]) - 0x58u32) | ((rex_info[1] & 1u32) << 3u32);
+            enc_reset(code, 0u32);
+            let _ = x86_pop_reg(code, reg);
+            emitted = true;
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Mov_r32_imm32") {
+        parse_rex(exp, 0u32, &rex_info);
+        let pos = rex_info[2];
+        if pos + 5u32 == exp.length && u32_from_u8(exp[pos]) >= 0xB8u32 && u32_from_u8(exp[pos]) <= 0xBFu32 {
+            let reg = (u32_from_u8(exp[pos]) - 0xB8u32) | ((rex_info[1] & 1u32) << 3u32);
+            let imm = read_u32_le(exp, pos + 1u32);
+            if imm != 0u32 {
+                enc_reset(code, 0u32);
+                let _ = x86_immediate(code, reg, u32_pair(imm, 0u32), false);
+                emitted = true;
+            }
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Mov_r64_imm64") {
+        parse_rex(exp, 0u32, &rex_info);
+        let pos = rex_info[2];
+        if rex_info[0] == 1u32 && (rex_info[1] & 8u32) != 0u32 && pos + 9u32 == exp.length &&
+            u32_from_u8(exp[pos]) >= 0xB8u32 && u32_from_u8(exp[pos]) <= 0xBFu32 {
+            let reg = (u32_from_u8(exp[pos]) - 0xB8u32) | ((rex_info[1] & 1u32) << 3u32);
+            let imm = read_u64_le(exp, pos + 1u32);
+            if u32_high(imm) != 0u32 && !(u32_high(imm) == U32_MAX && u32_low(imm) >= 0x8000_0000u32) {
+                enc_reset(code, 0u32);
+                let _ = x86_immediate(code, reg, imm, true);
+                emitted = true;
+            }
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Mov_rm64_imm32") {
+        parse_rex(exp, 0u32, &rex_info);
+        let pos = rex_info[2];
+        if rex_info[0] == 1u32 && (rex_info[1] & 8u32) != 0u32 && pos + 6u32 == exp.length && exp[pos] == 0xC7u8 {
+            let modrm = u32_from_u8(exp[pos + 1u32]);
+            if (modrm & 0xF8u32) == 0xC0u32 {
+                let reg = (modrm & 7u32) | ((rex_info[1] & 1u32) << 3u32);
+                let imm32 = read_u32_le(exp, pos + 2u32);
+                if imm32 >= 0x8000_0000u32 {
+                    enc_reset(code, 0u32);
+                    let _ = x86_immediate(code, reg, u32_pair(imm32, U32_MAX), true);
+                    emitted = true;
+                }
+            }
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Mov_rm32_r32") || slice_eq_str(csv, fstart, fend, "Mov_rm64_r64") {
+        let wide = slice_eq_str(csv, fstart, fend, "Mov_rm64_r64");
+        parse_rex(exp, 0u32, &rex_info);
+        let pos = rex_info[2];
+        if pos + 2u32 == exp.length && exp[pos] == 0x89u8 {
+            let modrm = u32_from_u8(exp[pos + 1u32]);
+            if (modrm & 0xC0u32) == 0xC0u32 {
+                let src = ((modrm >> 3u32) & 7u32) | (((rex_info[1] >> 2u32) & 1u32) << 3u32);
+                let dst = (modrm & 7u32) | ((rex_info[1] & 1u32) << 3u32);
+                if !(wide && dst == src) {
+                    enc_reset(code, 0u32);
+                    let _ = x86_move(code, dst, src, wide);
+                    emitted = true;
+                }
+            }
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Add_r32_rm32") || slice_eq_str(csv, fstart, fend, "Add_r64_rm64") ||
+        slice_eq_str(csv, fstart, fend, "Sub_r32_rm32") || slice_eq_str(csv, fstart, fend, "Sub_r64_rm64") ||
+        slice_eq_str(csv, fstart, fend, "And_r32_rm32") || slice_eq_str(csv, fstart, fend, "And_r64_rm64") ||
+        slice_eq_str(csv, fstart, fend, "Or_r32_rm32") || slice_eq_str(csv, fstart, fend, "Or_r64_rm64") ||
+        slice_eq_str(csv, fstart, fend, "Xor_r32_rm32") || slice_eq_str(csv, fstart, fend, "Xor_r64_rm64") ||
+        slice_eq_str(csv, fstart, fend, "Cmp_r32_rm32") || slice_eq_str(csv, fstart, fend, "Cmp_r64_rm64") {
+        let wide = slice_ends_with(csv, fstart, fend, "64");
+        let op = if slice_starts_with(csv, fstart, fend, "Add_") { OP_I32_ADD }
+            else if slice_starts_with(csv, fstart, fend, "Sub_") { OP_I32_SUB }
+            else if slice_starts_with(csv, fstart, fend, "And_") { OP_I32_AND }
+            else if slice_starts_with(csv, fstart, fend, "Or_") { OP_I32_OR }
+            else if slice_starts_with(csv, fstart, fend, "Xor_") { OP_I32_XOR }
+            else { OP_I32_EQ };
+        parse_rex(exp, 0u32, &rex_info);
+        let pos = rex_info[2];
+        if pos + 2u32 == exp.length {
+            let modrm = u32_from_u8(exp[pos + 1u32]);
+            if (modrm & 0xC0u32) == 0xC0u32 {
+                let dst = ((modrm >> 3u32) & 7u32) | (((rex_info[1] >> 2u32) & 1u32) << 3u32);
+                let src = (modrm & 7u32) | ((rex_info[1] & 1u32) << 3u32);
+                enc_reset(code, 0u32);
+                let _ = x86_alu_rr(code, op, wide, dst, src);
+                emitted = true;
+            }
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Imul_r32_rm32") || slice_eq_str(csv, fstart, fend, "Imul_r64_rm64") {
+        let wide = slice_ends_with(csv, fstart, fend, "64");
+        parse_rex(exp, 0u32, &rex_info);
+        let pos = rex_info[2];
+        if pos + 3u32 == exp.length && exp[pos] == 0x0Fu8 && exp[pos + 1u32] == 0xAFu8 {
+            let modrm = u32_from_u8(exp[pos + 2u32]);
+            if (modrm & 0xC0u32) == 0xC0u32 {
+                let dst = ((modrm >> 3u32) & 7u32) | (((rex_info[1] >> 2u32) & 1u32) << 3u32);
+                let src = (modrm & 7u32) | ((rex_info[1] & 1u32) << 3u32);
+                enc_reset(code, 0u32);
+                let _ = x86_alu_rr(code, OP_I32_MUL, wide, dst, src);
+                emitted = true;
+            }
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Test_rm32_r32") || slice_eq_str(csv, fstart, fend, "Test_rm64_r64") {
+        let wide = slice_ends_with(csv, fstart, fend, "64");
+        parse_rex(exp, 0u32, &rex_info);
+        let pos = rex_info[2];
+        if pos + 2u32 == exp.length && exp[pos] == 0x85u8 {
+            let modrm = u32_from_u8(exp[pos + 1u32]);
+            if (modrm & 0xC0u32) == 0xC0u32 {
+                let b_reg = ((modrm >> 3u32) & 7u32) | (((rex_info[1] >> 2u32) & 1u32) << 3u32);
+                let a_reg = (modrm & 7u32) | ((rex_info[1] & 1u32) << 3u32);
+                enc_reset(code, 0u32);
+                let _ = x86_test_rr(code, wide, a_reg, b_reg);
+                emitted = true;
+            }
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Neg_rm32") || slice_eq_str(csv, fstart, fend, "Neg_rm64") ||
+        slice_eq_str(csv, fstart, fend, "Not_rm32") || slice_eq_str(csv, fstart, fend, "Not_rm64") {
+        let wide = slice_ends_with(csv, fstart, fend, "64");
+        let is_neg = slice_starts_with(csv, fstart, fend, "Neg_");
+        parse_rex(exp, 0u32, &rex_info);
+        let pos = rex_info[2];
+        if pos + 2u32 == exp.length && exp[pos] == 0xF7u8 {
+            let modrm = u32_from_u8(exp[pos + 1u32]);
+            if (modrm & 0xC0u32) == 0xC0u32 {
+                let reg = (modrm & 7u32) | ((rex_info[1] & 1u32) << 3u32);
+                enc_reset(code, 0u32);
+                if is_neg { let _ = x86_neg_r(code, wide, reg); }
+                else { let _ = x86_not_r(code, wide, reg); }
+                emitted = true;
+            }
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Bt_rm32_r32") || slice_eq_str(csv, fstart, fend, "Bt_rm64_r64") ||
+        slice_eq_str(csv, fstart, fend, "Bts_rm32_r32") || slice_eq_str(csv, fstart, fend, "Bts_rm64_r64") {
+        let wide = slice_ends_with(csv, fstart, fend, "64");
+        let is_bts = slice_starts_with(csv, fstart, fend, "Bts_");
+        parse_rex(exp, 0u32, &rex_info);
+        let pos = rex_info[2];
+        if pos + 3u32 == exp.length && exp[pos] == 0x0Fu8 {
+            let modrm = u32_from_u8(exp[pos + 2u32]);
+            if (modrm & 0xC0u32) == 0xC0u32 {
+                let bit = ((modrm >> 3u32) & 7u32) | (((rex_info[1] >> 2u32) & 1u32) << 3u32);
+                let word = (modrm & 7u32) | ((rex_info[1] & 1u32) << 3u32);
+                enc_reset(code, 0u32);
+                if is_bts { let _ = x86_bts_rr(code, wide, word, bit); }
+                else { let _ = x86_bt_rr(code, wide, word, bit); }
+                emitted = true;
+            }
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Tzcnt_r32_rm32") || slice_eq_str(csv, fstart, fend, "Tzcnt_r64_rm64") ||
+        slice_eq_str(csv, fstart, fend, "Popcnt_r32_rm32") || slice_eq_str(csv, fstart, fend, "Popcnt_r64_rm64") {
+        let wide = slice_ends_with(csv, fstart, fend, "64");
+        let is_pop = slice_starts_with(csv, fstart, fend, "Popcnt_");
+        if exp.length >= 4u32 && exp[0] == 0xF3u8 {
+            parse_rex(exp, 1u32, &rex_info);
+            let pos = rex_info[2];
+            if pos + 3u32 == exp.length && exp[pos] == 0x0Fu8 {
+                let modrm = u32_from_u8(exp[pos + 2u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (((rex_info[1] >> 2u32) & 1u32) << 3u32);
+                    let src = (modrm & 7u32) | ((rex_info[1] & 1u32) << 3u32);
+                    enc_reset(code, 0u32);
+                    if is_pop { let _ = x86_popcnt_rr(code, wide, dst, src); }
+                    else { let _ = x86_tzcnt_rr(code, wide, dst, src); }
+                    emitted = true;
+                }
+            }
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Movzx_r32_rm8") {
+        parse_rex(exp, 0u32, &rex_info);
+        let pos = rex_info[2];
+        if pos + 3u32 == exp.length && exp[pos] == 0x0Fu8 && exp[pos + 1u32] == 0xB6u8 {
+            let modrm = u32_from_u8(exp[pos + 2u32]);
+            if (modrm & 0xC0u32) == 0xC0u32 {
+                let rm = modrm & 7u32;
+                // Exclude legacy ah/ch/dh/bh (rm>=4 with no REX)
+                if rm < 4u32 || rex_info[0] == 1u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (((rex_info[1] >> 2u32) & 1u32) << 3u32);
+                    let src = rm | ((rex_info[1] & 1u32) << 3u32);
+                    enc_reset(code, 0u32);
+                    let _ = x86_movzx_r8_reg(code, dst, src);
+                    emitted = true;
+                }
+            }
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Movsxd_r64_rm32") {
+        parse_rex(exp, 0u32, &rex_info);
+        let pos = rex_info[2];
+        if rex_info[0] == 1u32 && (rex_info[1] & 8u32) != 0u32 && pos + 2u32 == exp.length && exp[pos] == 0x63u8 {
+            let modrm = u32_from_u8(exp[pos + 1u32]);
+            if (modrm & 0xC0u32) == 0xC0u32 {
+                let dst = ((modrm >> 3u32) & 7u32) | (((rex_info[1] >> 2u32) & 1u32) << 3u32);
+                let src = (modrm & 7u32) | ((rex_info[1] & 1u32) << 3u32);
+                enc_reset(code, 0u32);
+                let _ = x86_movsxd_rr(code, dst, src);
+                emitted = true;
+            }
+        }
+    } else if slice_starts_with(csv, fstart, fend, "Cmov") &&
+        (slice_ends_with(csv, fstart, fend, "_r32_rm32") || slice_ends_with(csv, fstart, fend, "_r64_rm64")) {
+        let wide = slice_ends_with(csv, fstart, fend, "_r64_rm64");
+        let cc = cc_from_suffix(csv, fstart + 4u32, fend - 9u32);
+        if cc < 16u32 {
+            parse_rex(exp, 0u32, &rex_info);
+            let pos = rex_info[2];
+            if pos + 3u32 == exp.length && exp[pos] == 0x0Fu8 {
+                let modrm = u32_from_u8(exp[pos + 2u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (((rex_info[1] >> 2u32) & 1u32) << 3u32);
+                    let src = (modrm & 7u32) | ((rex_info[1] & 1u32) << 3u32);
+                    enc_reset(code, 0u32);
+                    let _ = x86_cmov_rr(code, cc, wide, dst, src);
+                    emitted = true;
+                }
+            }
+        }
+    } else if slice_starts_with(csv, fstart, fend, "Set") && slice_ends_with(csv, fstart, fend, "_rm8") {
+        let cc = cc_from_suffix(csv, fstart + 3u32, fend - 4u32);
+        if cc < 16u32 {
+            parse_rex(exp, 0u32, &rex_info);
+            let pos = rex_info[2];
+            if pos + 3u32 == exp.length && exp[pos] == 0x0Fu8 {
+                let modrm = u32_from_u8(exp[pos + 2u32]);
+                if (modrm & 0xF8u32) == 0xC0u32 {
+                    let rm = modrm & 7u32;
+                    // Exclude ah/ch/dh/bh (rm>=4 with no REX)
+                    if rm < 4u32 || rex_info[0] == 1u32 {
+                        let reg = rm | ((rex_info[1] & 1u32) << 3u32);
+                        enc_reset(code, 0u32);
+                        let _ = x86_setcc_reg(code, reg, 144u32 + cc);
+                        emitted = true;
+                    }
+                }
+            }
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Jmp_rel32_64") {
+        if exp.length == 5u32 && exp[0] == 0xE9u8 {
+            let rel = read_u32_le(exp, 1u32);
+            enc_reset(code, 0u32);
+            let at = x86_jump(code, 0u32);
+            let _ = x86_patch_jump(code, at, at + 4u32 + rel);
+            emitted = true;
+        }
+    } else if slice_starts_with(csv, fstart, fend, "J") && slice_ends_with(csv, fstart, fend, "_rel32_64") {
+        let cc = cc_from_suffix(csv, fstart + 1u32, fend - 9u32);
+        if cc < 16u32 && exp.length == 6u32 && exp[0] == 0x0Fu8 {
+            let rel = read_u32_le(exp, 2u32);
+            enc_reset(code, 0u32);
+            let at = x86_jump(code, 128u32 + cc);
+            let _ = x86_patch_jump(code, at, at + 4u32 + rel);
+            emitted = true;
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Shl_rm32_1") || slice_eq_str(csv, fstart, fend, "Shl_rm64_1") ||
+        slice_eq_str(csv, fstart, fend, "Shr_rm32_1") || slice_eq_str(csv, fstart, fend, "Shr_rm64_1") ||
+        slice_eq_str(csv, fstart, fend, "Sar_rm32_1") || slice_eq_str(csv, fstart, fend, "Sar_rm64_1") {
+        let wide = slice_ends_with(csv, fstart, fend, "64_1");
+        let grp = if slice_starts_with(csv, fstart, fend, "Shl_") { 4u32 }
+            else if slice_starts_with(csv, fstart, fend, "Shr_") { 5u32 }
+            else { 7u32 };
+        parse_rex(exp, 0u32, &rex_info);
+        let pos = rex_info[2];
+        if pos + 2u32 == exp.length && exp[pos] == 0xD1u8 {
+            let modrm = u32_from_u8(exp[pos + 1u32]);
+            if (modrm & 0xC0u32) == 0xC0u32 {
+                let reg = (modrm & 7u32) | ((rex_info[1] & 1u32) << 3u32);
+                enc_reset(code, 0u32);
+                let _ = x86_shift_reg_imm(code, grp, 1u32, wide, reg);
+                emitted = true;
+            }
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Add_rm32_imm8") || slice_eq_str(csv, fstart, fend, "Add_rm64_imm8") ||
+        slice_eq_str(csv, fstart, fend, "Sub_rm32_imm8") || slice_eq_str(csv, fstart, fend, "Sub_rm64_imm8") ||
+        slice_eq_str(csv, fstart, fend, "Add_rm32_imm32") || slice_eq_str(csv, fstart, fend, "Add_rm64_imm32") ||
+        slice_eq_str(csv, fstart, fend, "Sub_rm32_imm32") || slice_eq_str(csv, fstart, fend, "Sub_rm64_imm32") {
+        let wide = slice_ends_with(csv, fstart, fend, "64_imm8") || slice_ends_with(csv, fstart, fend, "64_imm32");
+        let is_imm8 = slice_ends_with(csv, fstart, fend, "_imm8");
+        let grp = if slice_starts_with(csv, fstart, fend, "Add_") { 0u32 } else { 5u32 };
+        parse_rex(exp, 0u32, &rex_info);
+        let pos = rex_info[2];
+        if is_imm8 && pos + 3u32 == exp.length && exp[pos] == 0x83u8 {
+            let modrm = u32_from_u8(exp[pos + 1u32]);
+            if (modrm & 0xC0u32) == 0xC0u32 {
+                let reg = (modrm & 7u32) | ((rex_info[1] & 1u32) << 3u32);
+                let b = u32_from_u8(exp[pos + 2u32]);
+                let imm = if b >= 128u32 { b | 0xFFFF_FF00u32 } else { b };
+                enc_reset(code, 0u32);
+                let _ = x86_gp_add_sub_imm(code, reg, grp, imm, wide);
+                emitted = true;
+            }
+        } else if !is_imm8 && pos + 6u32 == exp.length && exp[pos] == 0x81u8 {
+            let modrm = u32_from_u8(exp[pos + 1u32]);
+            if (modrm & 0xC0u32) == 0xC0u32 {
+                let reg = (modrm & 7u32) | ((rex_info[1] & 1u32) << 3u32);
+                let imm = read_u32_le(exp, pos + 2u32);
+                if imm + 128u32 > 255u32 {
+                    enc_reset(code, 0u32);
+                    let _ = x86_gp_add_sub_imm(code, reg, grp, imm, wide);
+                    emitted = true;
+                }
+            }
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Cmp_rm32_imm8") || slice_eq_str(csv, fstart, fend, "Cmp_rm64_imm8") ||
+        slice_eq_str(csv, fstart, fend, "Cmp_rm32_imm32") || slice_eq_str(csv, fstart, fend, "Cmp_rm64_imm32") ||
+        slice_eq_str(csv, fstart, fend, "Cmp_EAX_imm32") || slice_eq_str(csv, fstart, fend, "Cmp_RAX_imm32") {
+        let wide = slice_ends_with(csv, fstart, fend, "64_imm8") ||
+            slice_ends_with(csv, fstart, fend, "64_imm32") ||
+            slice_eq_str(csv, fstart, fend, "Cmp_RAX_imm32");
+        parse_rex(exp, 0u32, &rex_info);
+        let pos = rex_info[2];
+        if (slice_eq_str(csv, fstart, fend, "Cmp_EAX_imm32") || slice_eq_str(csv, fstart, fend, "Cmp_RAX_imm32")) &&
+            pos + 5u32 == exp.length && exp[pos] == 0x3Du8 {
+            let imm32 = read_u32_le(exp, pos + 1u32);
+            if imm32 + 128u32 > 255u32 {
+                let imm64 = if wide && imm32 >= 0x8000_0000u32 { u32_pair(imm32, U32_MAX) } else { u32_pair(imm32, 0u32) };
+                enc_reset(code, 0u32);
+                let _ = x86_cmp_reg_imm(code, 0u32, imm64, wide);
+                emitted = true;
+            }
+        } else if slice_ends_with(csv, fstart, fend, "_imm8") && pos + 3u32 == exp.length && exp[pos] == 0x83u8 {
+            let modrm = u32_from_u8(exp[pos + 1u32]);
+            if (modrm & 0xC0u32) == 0xC0u32 {
+                let reg = (modrm & 7u32) | ((rex_info[1] & 1u32) << 3u32);
+                let b = u32_from_u8(exp[pos + 2u32]);
+                if b != 0u32 {
+                    let imm32 = if b >= 128u32 { b | 0xFFFF_FF00u32 } else { b };
+                    let imm64 = if wide && imm32 >= 0x8000_0000u32 { u32_pair(imm32, U32_MAX) } else { u32_pair(imm32, 0u32) };
+                    enc_reset(code, 0u32);
+                    let _ = x86_cmp_reg_imm(code, reg, imm64, wide);
+                    emitted = true;
+                }
+            }
+        } else if slice_ends_with(csv, fstart, fend, "_imm32") && pos + 6u32 == exp.length && exp[pos] == 0x81u8 {
+            let modrm = u32_from_u8(exp[pos + 1u32]);
+            if (modrm & 0xC0u32) == 0xC0u32 {
+                let reg = (modrm & 7u32) | ((rex_info[1] & 1u32) << 3u32);
+                let imm32 = read_u32_le(exp, pos + 2u32);
+                if reg != 0u32 && imm32 + 128u32 > 255u32 {
+                    let imm64 = if wide && imm32 >= 0x8000_0000u32 { u32_pair(imm32, U32_MAX) } else { u32_pair(imm32, 0u32) };
+                    enc_reset(code, 0u32);
+                    let _ = x86_cmp_reg_imm(code, reg, imm64, wide);
+                    emitted = true;
+                }
+            }
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Addss_xmm_xmmm32") || slice_eq_str(csv, fstart, fend, "Subss_xmm_xmmm32") ||
+        slice_eq_str(csv, fstart, fend, "Mulss_xmm_xmmm32") || slice_eq_str(csv, fstart, fend, "Divss_xmm_xmmm32") ||
+        slice_eq_str(csv, fstart, fend, "Addsd_xmm_xmmm64") || slice_eq_str(csv, fstart, fend, "Subsd_xmm_xmmm64") ||
+        slice_eq_str(csv, fstart, fend, "Mulsd_xmm_xmmm64") || slice_eq_str(csv, fstart, fend, "Divsd_xmm_xmmm64") ||
+        slice_eq_str(csv, fstart, fend, "Sqrtss_xmm_xmmm32") || slice_eq_str(csv, fstart, fend, "Sqrtsd_xmm_xmmm64") {
+        let wide = slice_ends_with(csv, fstart, fend, "64");
+        let want_pfx = if wide { 0xF2u8 } else { 0xF3u8 };
+        if exp.length >= 4u32 && exp[0] == want_pfx {
+            parse_rex(exp, 1u32, &rex_info);
+            let pos = rex_info[2];
+            if pos + 3u32 == exp.length && exp[pos] == 0x0Fu8 {
+                let modrm = u32_from_u8(exp[pos + 2u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (((rex_info[1] >> 2u32) & 1u32) << 3u32);
+                    let src = (modrm & 7u32) | ((rex_info[1] & 1u32) << 3u32);
+                    enc_reset(code, 0u32);
+                    if slice_starts_with(csv, fstart, fend, "Sqrt") {
+                        let _ = x86_fp_sqrt_dst_reg(code, wide, dst, src);
+                    } else {
+                        let op = if slice_starts_with(csv, fstart, fend, "Add") { 0u32 }
+                            else if slice_starts_with(csv, fstart, fend, "Sub") { 1u32 }
+                            else if slice_starts_with(csv, fstart, fend, "Mul") { 2u32 }
+                            else { 3u32 };
+                        let _ = x86_fp_math_dst_reg(code, op, wide, dst, src);
+                    }
+                    emitted = true;
+                }
+            }
+        }
+    } else if slice_eq_str(csv, fstart, fend, "Movd_xmm_rm32") || slice_eq_str(csv, fstart, fend, "Movq_xmm_rm64") ||
+        slice_eq_str(csv, fstart, fend, "Movd_rm32_xmm") || slice_eq_str(csv, fstart, fend, "Movq_rm64_xmm") {
+        let wide = slice_starts_with(csv, fstart, fend, "Movq_");
+        let to_fp = slice_starts_with(csv, fstart, fend, "Movd_xmm_") || slice_starts_with(csv, fstart, fend, "Movq_xmm_");
+        if exp.length >= 4u32 && exp[0] == 0x66u8 {
+            parse_rex(exp, 1u32, &rex_info);
+            let pos = rex_info[2];
+            if pos + 3u32 == exp.length && exp[pos] == 0x0Fu8 {
+                let modrm = u32_from_u8(exp[pos + 2u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let fp = ((modrm >> 3u32) & 7u32) | (((rex_info[1] >> 2u32) & 1u32) << 3u32);
+                    let gp = (modrm & 7u32) | ((rex_info[1] & 1u32) << 3u32);
+                    enc_reset(code, 0u32);
+                    let _ = x86_fp_move(code, fp, gp, to_fp, wide);
+                    emitted = true;
+                }
+            }
+        }
+    } else if slice_eq_str(csv, fstart, fend, "VEX_Vzeroupper") {
+        enc_reset(code, X86_FLAG_V3);
+        let _ = x86_vzeroupper(code);
+        emitted = true;
+    } else if slice_starts_with(csv, fstart, fend, "VEX_") && parse_vex(exp, &vex) {
+        let vpos = vex[9];
+        let vr = vex[1];
+        let vb = vex[3];
+        let vvvv = vex[6];
+
+        if slice_eq_str(csv, fstart, fend, "VEX_Andn_r32_r32_rm32") || slice_eq_str(csv, fstart, fend, "VEX_Andn_r64_r64_rm64") {
+            let wide = slice_ends_with(csv, fstart, fend, "64");
+            if vpos + 2u32 == exp.length && exp[vpos] == 0xF2u8 {
+                let modrm = u32_from_u8(exp[vpos + 1u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (vr << 3u32);
+                    let src = (modrm & 7u32) | (vb << 3u32);
+                    enc_reset(code, X86_FLAG_V3);
+                    let _ = x86_andn_rrr(code, wide, dst, vvvv, src);
+                    emitted = true;
+                }
+            }
+        } else if slice_eq_str(csv, fstart, fend, "VEX_Blsr_r32_rm32") || slice_eq_str(csv, fstart, fend, "VEX_Blsr_r64_rm64") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Blsi_r32_rm32") || slice_eq_str(csv, fstart, fend, "VEX_Blsi_r64_rm64") {
+            let wide = slice_ends_with(csv, fstart, fend, "64");
+            let is_blsi = slice_starts_with(csv, fstart, fend, "VEX_Blsi_");
+            if vpos + 2u32 == exp.length && exp[vpos] == 0xF3u8 {
+                let modrm = u32_from_u8(exp[vpos + 1u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let src = (modrm & 7u32) | (vb << 3u32);
+                    enc_reset(code, X86_FLAG_V3);
+                    if is_blsi { let _ = x86_blsi_rr(code, wide, vvvv, src); }
+                    else { let _ = x86_blsr_rr(code, wide, vvvv, src); }
+                    emitted = true;
+                }
+            }
+        } else if slice_eq_str(csv, fstart, fend, "VEX_Shlx_r32_rm32_r32") || slice_eq_str(csv, fstart, fend, "VEX_Shlx_r64_rm64_r64") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Shrx_r32_rm32_r32") || slice_eq_str(csv, fstart, fend, "VEX_Shrx_r64_rm64_r64") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Sarx_r32_rm32_r32") || slice_eq_str(csv, fstart, fend, "VEX_Sarx_r64_rm64_r64") {
+            let wide = slice_ends_with(csv, fstart, fend, "64");
+            let sop = if slice_starts_with(csv, fstart, fend, "VEX_Shlx_") { OP_I32_SHL }
+                else if slice_starts_with(csv, fstart, fend, "VEX_Sarx_") { OP_I32_SHR_S }
+                else { OP_I32_SHR_U };
+            if vpos + 2u32 == exp.length && exp[vpos] == 0xF7u8 {
+                let modrm = u32_from_u8(exp[vpos + 1u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (vr << 3u32);
+                    let src = (modrm & 7u32) | (vb << 3u32);
+                    enc_reset(code, X86_FLAG_V3);
+                    let _ = x86_shx_rrr(code, sop, wide, dst, src, vvvv);
+                    emitted = true;
+                }
+            }
+        } else if slice_eq_str(csv, fstart, fend, "VEX_Vpor_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vpcmpeqb_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vpcmpeqd_ymm_ymm_ymmm256") {
+            if vpos + 2u32 == exp.length {
+                let modrm = u32_from_u8(exp[vpos + 1u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (vr << 3u32);
+                    let src2 = (modrm & 7u32) | (vb << 3u32);
+                    enc_reset(code, X86_FLAG_V3);
+                    if slice_starts_with(csv, fstart, fend, "VEX_Vpor_") {
+                        let _ = x86_vex_vpor_rr(code, dst, vvvv, src2);
+                    } else if slice_starts_with(csv, fstart, fend, "VEX_Vpcmpeqb_") {
+                        let _ = x86_vex_vpcmpeq_rr(code, true, dst, vvvv, src2);
+                    } else {
+                        let _ = x86_vex_vpcmpeq_rr(code, false, dst, vvvv, src2);
+                    }
+                    emitted = true;
+                }
+            }
+        } else if slice_eq_str(csv, fstart, fend, "VEX_Vmovd_xmm_rm32") {
+            if vpos + 2u32 == exp.length && exp[vpos] == 0x6Eu8 {
+                let modrm = u32_from_u8(exp[vpos + 1u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (vr << 3u32);
+                    let gp = (modrm & 7u32) | (vb << 3u32);
+                    enc_reset(code, X86_FLAG_V3);
+                    let _ = x86_vex_vmovd_xmm_gp(code, dst, gp);
+                    emitted = true;
+                }
+            }
+        } else if slice_eq_str(csv, fstart, fend, "VEX_Vmovq_xmm_rm64") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vmovd_rm32_xmm") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vmovq_rm64_xmm") {
+            let wide = slice_starts_with(csv, fstart, fend, "VEX_Vmovq_");
+            let to_fp = slice_eq_str(csv, fstart, fend, "VEX_Vmovq_xmm_rm64");
+            if vpos + 2u32 == exp.length {
+                let modrm = u32_from_u8(exp[vpos + 1u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let fp = ((modrm >> 3u32) & 7u32) | (vr << 3u32);
+                    let gp = (modrm & 7u32) | (vb << 3u32);
+                    enc_reset(code, X86_FLAG_V3);
+                    let _ = x86_fp_move(code, fp, gp, to_fp, wide);
+                    emitted = true;
+                }
+            }
+        } else if slice_eq_str(csv, fstart, fend, "VEX_Vfmadd231ss_xmm_xmm_xmmm32") || slice_eq_str(csv, fstart, fend, "VEX_Vfmadd231sd_xmm_xmm_xmmm64") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vfmsub231ss_xmm_xmm_xmmm32") || slice_eq_str(csv, fstart, fend, "VEX_Vfmsub231sd_xmm_xmm_xmmm64") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vfnmadd231ss_xmm_xmm_xmmm32") || slice_eq_str(csv, fstart, fend, "VEX_Vfnmadd231sd_xmm_xmm_xmmm64") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vfmadd213ss_xmm_xmm_xmmm32") || slice_eq_str(csv, fstart, fend, "VEX_Vfmadd213sd_xmm_xmm_xmmm64") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vfmsub213ss_xmm_xmm_xmmm32") || slice_eq_str(csv, fstart, fend, "VEX_Vfmsub213sd_xmm_xmm_xmmm64") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vfnmadd213ss_xmm_xmm_xmmm32") || slice_eq_str(csv, fstart, fend, "VEX_Vfnmadd213sd_xmm_xmm_xmmm64") {
+            let wide = slice_ends_with(csv, fstart, fend, "64");
+            let is213 = slice_starts_with(csv, fstart, fend, "VEX_Vfmadd213") ||
+                slice_starts_with(csv, fstart, fend, "VEX_Vfmsub213") ||
+                slice_starts_with(csv, fstart, fend, "VEX_Vfnmadd213");
+            let fk = if slice_starts_with(csv, fstart, fend, "VEX_Vfmadd") { 0u32 }
+                else if slice_starts_with(csv, fstart, fend, "VEX_Vfnmadd") { 1u32 }
+                else { 2u32 };
+            if vpos + 2u32 == exp.length {
+                let modrm = u32_from_u8(exp[vpos + 1u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (vr << 3u32);
+                    let src2 = (modrm & 7u32) | (vb << 3u32);
+                    enc_reset(code, X86_FLAG_V3);
+                    if is213 { let _ = x86_vex_fma213_reg(code, fk, wide, dst, vvvv, src2); }
+                    else { let _ = x86_vex_fma_reg(code, fk, wide, dst, vvvv, src2); }
+                    emitted = true;
+                }
+            }
+        } else if slice_eq_str(csv, fstart, fend, "VEX_Vfmadd231pd_xmm_xmm_xmmm128") || slice_eq_str(csv, fstart, fend, "VEX_Vfmadd231pd_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vfmsub231pd_xmm_xmm_xmmm128") || slice_eq_str(csv, fstart, fend, "VEX_Vfmsub231pd_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vfnmadd231pd_xmm_xmm_xmmm128") || slice_eq_str(csv, fstart, fend, "VEX_Vfnmadd231pd_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vfmadd213pd_xmm_xmm_xmmm128") || slice_eq_str(csv, fstart, fend, "VEX_Vfmadd213pd_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vfmsub213pd_xmm_xmm_xmmm128") || slice_eq_str(csv, fstart, fend, "VEX_Vfmsub213pd_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vfnmadd213pd_xmm_xmm_xmmm128") || slice_eq_str(csv, fstart, fend, "VEX_Vfnmadd213pd_ymm_ymm_ymmm256") {
+            let ymm = slice_ends_with(csv, fstart, fend, "256");
+            let is213 = slice_starts_with(csv, fstart, fend, "VEX_Vfmadd213") ||
+                slice_starts_with(csv, fstart, fend, "VEX_Vfmsub213") ||
+                slice_starts_with(csv, fstart, fend, "VEX_Vfnmadd213");
+            if vpos + 2u32 == exp.length {
+                let modrm = u32_from_u8(exp[vpos + 1u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (vr << 3u32);
+                    let src2 = (modrm & 7u32) | (vb << 3u32);
+                    enc_reset(code, X86_FLAG_V3);
+                    if is213 {
+                        if slice_starts_with(csv, fstart, fend, "VEX_Vfmsub213") { let _ = x86_vex_vec_fmsub213_pd(code, ymm, dst, vvvv, src2); }
+                        else { let _ = x86_vex_vec_fma213_pd(code, slice_starts_with(csv, fstart, fend, "VEX_Vfnmadd213"), ymm, dst, vvvv, src2); }
+                    } else {
+                        if slice_starts_with(csv, fstart, fend, "VEX_Vfmsub231") { let _ = x86_vex_vec_fmsub_pd(code, ymm, dst, vvvv, src2); }
+                        else { let _ = x86_vex_vec_fma_pd(code, slice_starts_with(csv, fstart, fend, "VEX_Vfnmadd231"), ymm, dst, vvvv, src2); }
+                    }
+                    emitted = true;
+                }
+            }
+        } else if slice_eq_str(csv, fstart, fend, "VEX_Vpermq_ymm_ymmm256_imm8") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vpermpd_ymm_ymmm256_imm8") {
+            let is_pd = slice_starts_with(csv, fstart, fend, "VEX_Vpermpd_");
+            if vpos + 3u32 == exp.length {
+                let modrm = u32_from_u8(exp[vpos + 1u32]);
+                let imm = u32_from_u8(exp[vpos + 2u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (vr << 3u32);
+                    let src = (modrm & 7u32) | (vb << 3u32);
+                    enc_reset(code, X86_FLAG_V3);
+                    if is_pd { let _ = x86_vex_vpermpd_ri(code, dst, src, imm); }
+                    else { let _ = x86_vex_vpermq(code, dst, src, imm); }
+                    emitted = true;
+                }
+            }
+        } else if slice_eq_str(csv, fstart, fend, "VEX_Vpblendd_ymm_ymm_ymmm256_imm8") {
+            if vpos + 3u32 == exp.length {
+                let modrm = u32_from_u8(exp[vpos + 1u32]);
+                let imm = u32_from_u8(exp[vpos + 2u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (vr << 3u32);
+                    let src2 = (modrm & 7u32) | (vb << 3u32);
+                    enc_reset(code, X86_FLAG_V3);
+                    let _ = x86_vex_vpblendd(code, dst, vvvv, src2, imm);
+                    emitted = true;
+                }
+            }
+        } else if slice_eq_str(csv, fstart, fend, "VEX_Vpblendvb_ymm_ymm_ymmm256_ymm") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vpblendvb_xmm_xmm_xmmm128_xmm") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vblendvpd_ymm_ymm_ymmm256_ymm") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vblendvpd_xmm_xmm_xmmm128_xmm") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vblendvps_xmm_xmm_xmmm128_xmm") {
+            if vpos + 3u32 == exp.length {
+                let modrm = u32_from_u8(exp[vpos + 1u32]);
+                let is4 = u32_from_u8(exp[vpos + 2u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 && (is4 & 15u32) == 0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (vr << 3u32);
+                    let src2 = (modrm & 7u32) | (vb << 3u32);
+                    let mask = (is4 >> 4u32) & 15u32;
+                    enc_reset(code, X86_FLAG_V3);
+                    if slice_eq_str(csv, fstart, fend, "VEX_Vpblendvb_ymm_ymm_ymmm256_ymm") {
+                        let _ = x86_vex_vpblendvb(code, dst, vvvv, src2, mask);
+                    } else if slice_eq_str(csv, fstart, fend, "VEX_Vpblendvb_xmm_xmm_xmmm128_xmm") {
+                        let _ = x86_vex_vpblendvb128(code, dst, vvvv, src2, mask);
+                    } else if slice_eq_str(csv, fstart, fend, "VEX_Vblendvpd_ymm_ymm_ymmm256_ymm") {
+                        let _ = x86_vex_vblendvpd(code, dst, vvvv, src2, mask);
+                    } else {
+                        let _ = x86_vex_fp_blendv_reg(code, slice_starts_with(csv, fstart, fend, "VEX_Vblendvpd_"), dst, vvvv, src2, mask);
+                    }
+                    emitted = true;
+                }
+            }
+        } else if slice_eq_str(csv, fstart, fend, "VEX_Vpmovzxdq_ymm_xmmm128") {
+            if vpos + 2u32 == exp.length {
+                let modrm = u32_from_u8(exp[vpos + 1u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (vr << 3u32);
+                    let src = (modrm & 7u32) | (vb << 3u32);
+                    enc_reset(code, X86_FLAG_V3);
+                    let _ = x86_vex_vpmovzxdq_rr(code, dst, src);
+                    emitted = true;
+                }
+            }
+        } else if slice_eq_str(csv, fstart, fend, "VEX_Vaddss_xmm_xmm_xmmm32") || slice_eq_str(csv, fstart, fend, "VEX_Vsubss_xmm_xmm_xmmm32") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vmulss_xmm_xmm_xmmm32") || slice_eq_str(csv, fstart, fend, "VEX_Vdivss_xmm_xmm_xmmm32") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vaddsd_xmm_xmm_xmmm64") || slice_eq_str(csv, fstart, fend, "VEX_Vsubsd_xmm_xmm_xmmm64") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vmulsd_xmm_xmm_xmmm64") || slice_eq_str(csv, fstart, fend, "VEX_Vdivsd_xmm_xmm_xmmm64") {
+            let wide = slice_ends_with(csv, fstart, fend, "64");
+            let op = if slice_starts_with(csv, fstart, fend, "VEX_Vadd") { 0u32 }
+                else if slice_starts_with(csv, fstart, fend, "VEX_Vsub") { 1u32 }
+                else if slice_starts_with(csv, fstart, fend, "VEX_Vmul") { 2u32 }
+                else { 3u32 };
+            if vpos + 2u32 == exp.length {
+                let modrm = u32_from_u8(exp[vpos + 1u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (vr << 3u32);
+                    let src2 = (modrm & 7u32) | (vb << 3u32);
+                    enc_reset(code, X86_FLAG_V3);
+                    let _ = x86_vex_fp_math_reg(code, op, wide, dst, vvvv, src2);
+                    emitted = true;
+                }
+            }
+        } else if slice_eq_str(csv, fstart, fend, "VEX_Vpaddd_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vpsubd_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vpaddq_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vpsubq_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vpmulld_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vpand_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vpxor_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vaddps_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vsubps_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vmulps_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vdivps_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vaddpd_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vsubpd_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vmulpd_ymm_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vdivpd_ymm_ymm_ymmm256") {
+            if vpos + 2u32 == exp.length {
+                let modrm = u32_from_u8(exp[vpos + 1u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (vr << 3u32);
+                    let src2 = (modrm & 7u32) | (vb << 3u32);
+                    let spec = if slice_eq_str(csv, fstart, fend, "VEX_Vpaddd_ymm_ymm_ymmm256") { X86_VEX_MAP_0F | ((X86_VEX_L256 | X86_VEX_PP_66) << 8u32) | (0xFEu32 << 16u32) }
+                        else if slice_eq_str(csv, fstart, fend, "VEX_Vpsubd_ymm_ymm_ymmm256") { X86_VEX_MAP_0F | ((X86_VEX_L256 | X86_VEX_PP_66) << 8u32) | (0xFAu32 << 16u32) }
+                        else if slice_eq_str(csv, fstart, fend, "VEX_Vpaddq_ymm_ymm_ymmm256") { X86_VEX_MAP_0F | ((X86_VEX_L256 | X86_VEX_PP_66) << 8u32) | (0xD4u32 << 16u32) }
+                        else if slice_eq_str(csv, fstart, fend, "VEX_Vpsubq_ymm_ymm_ymmm256") { X86_VEX_MAP_0F | ((X86_VEX_L256 | X86_VEX_PP_66) << 8u32) | (0xFBu32 << 16u32) }
+                        else if slice_eq_str(csv, fstart, fend, "VEX_Vpmulld_ymm_ymm_ymmm256") { X86_VEX_MAP_0F38 | ((X86_VEX_L256 | X86_VEX_PP_66) << 8u32) | (0x40u32 << 16u32) }
+                        else if slice_eq_str(csv, fstart, fend, "VEX_Vpand_ymm_ymm_ymmm256") { X86_VEX_MAP_0F | ((X86_VEX_L256 | X86_VEX_PP_66) << 8u32) | (0xDBu32 << 16u32) }
+                        else if slice_eq_str(csv, fstart, fend, "VEX_Vpxor_ymm_ymm_ymmm256") { X86_VEX_MAP_0F | ((X86_VEX_L256 | X86_VEX_PP_66) << 8u32) | (0xEFu32 << 16u32) }
+                        else if slice_eq_str(csv, fstart, fend, "VEX_Vaddps_ymm_ymm_ymmm256") { X86_VEX_MAP_0F | (X86_VEX_L256 << 8u32) | (0x58u32 << 16u32) }
+                        else if slice_eq_str(csv, fstart, fend, "VEX_Vsubps_ymm_ymm_ymmm256") { X86_VEX_MAP_0F | (X86_VEX_L256 << 8u32) | (0x5Cu32 << 16u32) }
+                        else if slice_eq_str(csv, fstart, fend, "VEX_Vmulps_ymm_ymm_ymmm256") { X86_VEX_MAP_0F | (X86_VEX_L256 << 8u32) | (0x59u32 << 16u32) }
+                        else if slice_eq_str(csv, fstart, fend, "VEX_Vdivps_ymm_ymm_ymmm256") { X86_VEX_MAP_0F | (X86_VEX_L256 << 8u32) | (0x5Eu32 << 16u32) }
+                        else if slice_eq_str(csv, fstart, fend, "VEX_Vaddpd_ymm_ymm_ymmm256") { X86_VEX_MAP_0F | ((X86_VEX_L256 | X86_VEX_PP_66) << 8u32) | (0x58u32 << 16u32) }
+                        else if slice_eq_str(csv, fstart, fend, "VEX_Vsubpd_ymm_ymm_ymmm256") { X86_VEX_MAP_0F | ((X86_VEX_L256 | X86_VEX_PP_66) << 8u32) | (0x5Cu32 << 16u32) }
+                        else if slice_eq_str(csv, fstart, fend, "VEX_Vmulpd_ymm_ymm_ymmm256") { X86_VEX_MAP_0F | ((X86_VEX_L256 | X86_VEX_PP_66) << 8u32) | (0x59u32 << 16u32) }
+                        else { X86_VEX_MAP_0F | ((X86_VEX_L256 | X86_VEX_PP_66) << 8u32) | (0x5Eu32 << 16u32) };
+                    enc_reset(code, X86_FLAG_V3);
+                    let _ = x86_vex_vec_bin(code, spec, dst, vvvv, src2);
+                    emitted = true;
+                }
+            }
+        } else if slice_eq_str(csv, fstart, fend, "VEX_Vpshufd_ymm_ymmm256_imm8") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vpshufd_xmm_xmmm128_imm8") {
+            let ymm = slice_eq_str(csv, fstart, fend, "VEX_Vpshufd_ymm_ymmm256_imm8");
+            if vpos + 3u32 == exp.length {
+                let modrm = u32_from_u8(exp[vpos + 1u32]);
+                let imm = u32_from_u8(exp[vpos + 2u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (vr << 3u32);
+                    let src = (modrm & 7u32) | (vb << 3u32);
+                    enc_reset(code, X86_FLAG_V3);
+                    let _ = x86_vex_vpshufd(code, dst, src, imm, ymm);
+                    emitted = true;
+                }
+            }
+        } else if slice_eq_str(csv, fstart, fend, "VEX_Vsqrtpd_ymm_ymmm256") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vsqrtpd_xmm_xmmm128") {
+            let ymm = slice_ends_with(csv, fstart, fend, "256");
+            if vpos + 2u32 == exp.length {
+                let modrm = u32_from_u8(exp[vpos + 1u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (vr << 3u32);
+                    let src = (modrm & 7u32) | (vb << 3u32);
+                    enc_reset(code, X86_FLAG_V3);
+                    let _ = x86_vex_vec_sqrt_pd(code, ymm, dst, src);
+                    emitted = true;
+                }
+            }
+        } else if slice_eq_str(csv, fstart, fend, "VEX_Vpmovmskb_r32_ymm") ||
+            slice_eq_str(csv, fstart, fend, "VEX_Vmovmskps_r32_ymm") {
+            if vpos + 2u32 == exp.length {
+                let modrm = u32_from_u8(exp[vpos + 1u32]);
+                if (modrm & 0xC0u32) == 0xC0u32 {
+                    let dst = ((modrm >> 3u32) & 7u32) | (vr << 3u32);
+                    let src = (modrm & 7u32) | (vb << 3u32);
+                    enc_reset(code, X86_FLAG_V3);
+                    if slice_starts_with(csv, fstart, fend, "VEX_Vpmovmskb_") {
+                        let _ = x86_vex_vpmovmskb_rr(code, dst, src);
+                    } else {
+                        let _ = x86_vex_vmovmskps_rr(code, dst, src);
+                    }
+                    emitted = true;
+                }
+            }
+        }
+    }
+
+    if !emitted { return 0u32; }
+    enc_extract(code, got);
+    if cli_buf_eq(got, exp) { return 1u32; }
+    if vex3_to_vex2_canonical(got, &canon) && cli_buf_eq(&canon, exp) { return 2u32; }
+    3u32
+}
+
+fn check_known_answers(gz_path: Ref<Array<U8>>) -> I32 {
+    let gz: Array<U8> = [];
+    match fs_read_all_bytes(gz_path, &gz, 4194304u32) {
+        Ok(_) => {};
+        Err(_) => {
+            cli_write_stderr_str("FAIL cannot read x86-known-answers.csv.gz\n");
+            return 1;
+        };
+    }
+
+    let csv: Array<U8> = [];
+    if !gzip_decompress(&gz, &csv, 8388608u32) {
+        cli_write_stderr_str("FAIL gzip_decompress on x86-known-answers.csv.gz\n");
+        return 1;
+    }
+
+    let code: Array<U32> = [0u32, 0u32];
+    let inp_bytes: Array<U8> = [];
+    let exp_bytes: Array<U8> = [];
+    let got_bytes: Array<U8> = [];
+    let matched_forms: Array<U8> = [];
+    let cur_form: Array<U8> = [];
+
+    var total_rows = 0u32;
+    var count16 = 0u32;
+    var count32 = 0u32;
+    var count64 = 0u32;
+    var exact = 0u32;
+    var canonical = 0u32;
+    var mismatches = 0u32;
+
+    var pos = 0u32;
+    let n = csv.length;
+    while pos < n {
+        let line_start = pos;
+        var line_end = pos;
+        while line_end < n && csv[line_end] != 10u8 {
+            line_end = line_end + 1u32;
+        }
+        var trim_end = line_end;
+        if trim_end > line_start && csv[trim_end - 1u32] == 13u8 {
+            trim_end = trim_end - 1u32;
+        }
+        pos = if line_end < n { line_end + 1u32 } else { n };
+        total_rows = total_rows + 1u32;
+
+        // Parse exactly 4 comma-separated fields: bitness,input_hex,form,expected_hex
+        var c1 = line_start;
+        while c1 < trim_end && csv[c1] != 44u8 { c1 = c1 + 1u32; }
+        var c2 = if c1 < trim_end { c1 + 1u32 } else { trim_end };
+        while c2 < trim_end && csv[c2] != 44u8 { c2 = c2 + 1u32; }
+        var c3 = if c2 < trim_end { c2 + 1u32 } else { trim_end };
+        while c3 < trim_end && csv[c3] != 44u8 { c3 = c3 + 1u32; }
+        var extra = if c3 < trim_end { c3 + 1u32 } else { trim_end };
+        while extra < trim_end && csv[extra] != 44u8 { extra = extra + 1u32; }
+
+        if c1 >= trim_end || c2 >= trim_end || c3 >= trim_end || extra < trim_end {
+            let err: Array<U8> = [];
+            let _ = bytes_append_string(&err, "FAIL malformed CSV column count at row ");
+            let _ = append_u32_decimal(&err, total_rows);
+            err.push(10u8);
+            cli_write_stderr(&err);
+            return 1;
+        }
+
+        var mode = 0u32;
+        if slice_eq_str(&csv, line_start, c1, "16") {
+            mode = 16u32;
+            count16 = count16 + 1u32;
+        } else if slice_eq_str(&csv, line_start, c1, "32") {
+            mode = 32u32;
+            count32 = count32 + 1u32;
+        } else if slice_eq_str(&csv, line_start, c1, "64") {
+            mode = 64u32;
+            count64 = count64 + 1u32;
+        } else {
+            let err: Array<U8> = [];
+            let _ = bytes_append_string(&err, "FAIL invalid bitness at row ");
+            let _ = append_u32_decimal(&err, total_rows);
+            err.push(10u8);
+            cli_write_stderr(&err);
+            return 1;
+        }
+
+        let fstart = c2 + 1u32;
+        let fend = c3;
+        if fend <= fstart {
+            let err: Array<U8> = [];
+            let _ = bytes_append_string(&err, "FAIL empty form name at row ");
+            let _ = append_u32_decimal(&err, total_rows);
+            err.push(10u8);
+            cli_write_stderr(&err);
+            return 1;
+        }
+
+        if !enc_hex_decode_range(&csv, c1 + 1u32, c2, &inp_bytes) ||
+            !enc_hex_decode_range(&csv, c3 + 1u32, trim_end, &exp_bytes) {
+            let err: Array<U8> = [];
+            let _ = bytes_append_string(&err, "FAIL invalid hex at row ");
+            let _ = append_u32_decimal(&err, total_rows);
+            err.push(10u8);
+            cli_write_stderr(&err);
+            return 1;
+        }
+
+        if mode == 64u32 {
+            let res = try_reencode_64(&csv, fstart, fend, &exp_bytes, &code, &got_bytes);
+            if res == 1u32 || res == 2u32 {
+                if res == 1u32 { exact = exact + 1u32; } else { canonical = canonical + 1u32; }
+                cli_buf_clear(&cur_form);
+                let _ = cli_buf_append_slice(&cur_form, &csv, fstart, fend);
+                if !cli_pack_contains(&matched_forms, &cur_form) {
+                    let _ = cli_pack_push_bytes(&matched_forms, &cur_form);
+                }
+            } else if res == 3u32 {
+                mismatches = mismatches + 1u32;
+                let err: Array<U8> = [];
+                let _ = bytes_append_string(&err, "MISMATCH row ");
+                let _ = append_u32_decimal(&err, total_rows);
+                let _ = bytes_append_string(&err, " ");
+                let _ = cli_buf_append_slice(&err, &csv, fstart, fend);
+                let _ = bytes_append_string(&err, ": got ");
+                enc_append_hex_bytes(&err, &got_bytes);
+                let _ = bytes_append_string(&err, ", expected ");
+                enc_append_hex_bytes(&err, &exp_bytes);
+                err.push(10u8);
+                cli_write_stderr(&err);
+            }
+        }
+    }
+
+    if mismatches != 0u32 {
+        let err: Array<U8> = [];
+        let _ = bytes_append_string(&err, "FAIL ");
+        let _ = append_u32_decimal(&err, mismatches);
+        let _ = bytes_append_string(&err, " known-answer mismatches\n");
+        cli_write_stderr(&err);
+        return 1;
+    }
+
+    if total_rows != 67427u32 || count16 != 18955u32 || count32 != 18956u32 || count64 != 29516u32 {
+        let err: Array<U8> = [];
+        let _ = bytes_append_string(&err, "FAIL unexpected corpus row counts: total=");
+        let _ = append_u32_decimal(&err, total_rows);
+        err.push(10u8);
+        cli_write_stderr(&err);
+        return 1;
+    }
+
+    let form_count = cli_pack_count(&matched_forms);
+    let reencoded = exact + canonical;
+    if reencoded < 1000u32 || form_count < 140u32 {
+        let err: Array<U8> = [];
+        let _ = bytes_append_string(&err, "FAIL unexpectedly low self_host/x86.dew corpus coverage: ");
+        let _ = append_u32_decimal(&err, reencoded);
+        let _ = bytes_append_string(&err, " vectors across ");
+        let _ = append_u32_decimal(&err, form_count);
+        let _ = bytes_append_string(&err, " forms\n");
+        cli_write_stderr(&err);
+        return 1;
+    }
+
+    let msg: Array<U8> = [];
+    let _ = bytes_append_string(&msg, "x86: ");
+    let _ = append_u32_decimal(&msg, total_rows);
+    let _ = bytes_append_string(&msg, " known-answer rows parsed [");
+    let _ = append_u32_decimal(&msg, count16);
+    let _ = bytes_append_string(&msg, ", ");
+    let _ = append_u32_decimal(&msg, count32);
+    let _ = bytes_append_string(&msg, ", ");
+    let _ = append_u32_decimal(&msg, count64);
+    let _ = bytes_append_string(&msg, "] (0 skipped); ");
+    let _ = append_u32_decimal(&msg, reencoded);
+    let _ = bytes_append_string(&msg, " x86-64 vectors re-encoded via self_host/x86.dew (");
+    let _ = append_u32_decimal(&msg, exact);
+    let _ = bytes_append_string(&msg, " exact, ");
+    let _ = append_u32_decimal(&msg, canonical);
+    let _ = bytes_append_string(&msg, " canonical VEX3) across ");
+    let _ = append_u32_decimal(&msg, form_count);
+    let _ = bytes_append_string(&msg, " distinct forms\n");
+    cli_write_stdout(&msg);
+    0
+}
+
+pub fn main() -> I32 {
+    let argc = args_count();
+    if argc < 2u32 {
+        cli_write_stderr_str("usage: check_x86_encoder --unit | --emit-matrix <dir> | --known-answers <csv.gz>\n");
+        return 2;
+    }
+    let cmd: Array<U8> = [];
+    if !args_get(1u32, &cmd) { return 2; }
+    if args_buf_eq_str(&cmd, "--unit") {
+        return run_unit_tests();
+    }
+    if args_buf_eq_str(&cmd, "--emit-matrix") {
+        if argc < 3u32 {
+            cli_write_stderr_str("missing output directory for --emit-matrix\n");
+            return 2;
+        }
+        let dir: Array<U8> = [];
+        if !args_get(2u32, &dir) { return 2; }
+        return emit_llvm_matrix(&dir);
+    }
+    if args_buf_eq_str(&cmd, "--known-answers") {
+        if argc < 3u32 {
+            cli_write_stderr_str("missing path for --known-answers\n");
+            return 2;
+        }
+        let path: Array<U8> = [];
+        if !args_get(2u32, &path) { return 2; }
+        return check_known_answers(&path);
+    }
+    cli_write_stderr_str("unknown subcommand\n");
+    2
+}

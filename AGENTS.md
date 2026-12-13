@@ -140,6 +140,6 @@ just check-cli                                 # Standalone CLI/linker/test/benc
 just check-language-service                    # TextMate grammar, Wasm-backed LSP, and formatter suite
 just check-dewbug                              # 100% self-hosted dewbug debugger checks
 just check-cross                               # x86-64, AArch64, and RV64 (non-RVV + explicit RVV) QEMU cross-target checks
-just check-encoders                            # Standalone Rust x86-64 encoder corpus checks
+just check-encoders                            # Self-hosted Dewdrop x86-64 encoder (LLVM MC + known-answer corpus) checks
 just release-linux                             # Stripped Linux release + byte-identical output check
 ```

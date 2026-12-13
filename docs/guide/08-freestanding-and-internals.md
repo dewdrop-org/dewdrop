@@ -158,7 +158,7 @@ Run `just --list` for all recipes. Key verification gates:
 ```sh
 just check                          # First-shelf stdlib, feature/target flags, opaque/newtypes, and type-namespaced functions
 just check-cross                    # Cross-target x86-64, AArch64, and RV64 (scalar RV64GC + explicit -Drvv=true RVV) QEMU checks
-just check-encoders                 # Standalone x86/AArch64/RV64/Wasm encoder & LLVM MC corpus checks
+just check-encoders                 # Self-hosted Dewdrop x86-64 encoder (LLVM MC + known-answer corpus) checks
 just check-wasm-runtime             # Linked WASI Preview 1 and Facet 0.1 checks under Wasmtime
 just check-wasm-js                  # wasm32-js ESM + TypeScript bundle verification
 just check-desktop                  # macOS and Windows runtime checks (pass WINE=... on Linux)
