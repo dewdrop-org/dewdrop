@@ -230,10 +230,15 @@ self-host:
     stages=$(mktemp -d "$directory/.self-host.XXXXXX")
     trap 'rm -rf -- "$stages"' EXIT
     cp --preserve=mode -- "$seed" "$stages/seed$suffix"
+    sh_sources=()
+    while IFS= read -r src || [[ -n "$src" ]]; do
+        src="${src%$'\r'}"
+        [[ -z "$src" || "$src" == \#* ]] && continue
+        sh_sources+=("self_host/$src")
+    done < self_host/sources.txt
     if [[ "$mode" == fixed-point ]]; then
         linker=$({{ quote(just_executable()) }} --quiet _fresh-compiler-host-dewlink)
         if [[ -n "$linker" ]]; then
-            mapfile -t sh_sources < <(sed 's|^|self_host/|' self_host/sources.txt)
             "$stages/seed$suffix" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage1.o"
             DEW_ROOT="$PWD" "$linker" --compiler-host --target x86_64 --os linux --compiler "$stages/seed$suffix" "$stages/stage1.o" -o "$stages/stage1"
             "$stages/stage1" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage2.o"
@@ -241,10 +246,14 @@ self-host:
             "$stages/stage2" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage3.o"
             DEW_ROOT="$PWD" "$linker" --compiler-host --target x86_64 --os linux --compiler "$stages/stage2" "$stages/stage3.o" -o "$stages/stage3"
         else
-            mapfile -t sh_sources < <(sed 's|^|self_host/|' self_host/sources.txt)
             "$stages/seed$suffix" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage1.o"
             {{ quote(PYTHON) }} scripts/native_link.py --bootstrap-linux x86_64 "$stages/stage1.o" "$stages/stage1" --compiler "$stages/seed$suffix" --compiler-host
-            mapfile -t link_srcs < <(grep -v '^[[:space:]]*#' tooling/cli/sources_link.txt | grep -v '^[[:space:]]*$')
+            link_srcs=()
+            while IFS= read -r src || [[ -n "$src" ]]; do
+                src="${src%$'\r'}"
+                [[ -z "$src" || "$src" == \#* ]] && continue
+                link_srcs+=("$src")
+            done < tooling/cli/sources_link.txt
             "$stages/stage1" -Dtarget=x86_64 -Dos=linux "${link_srcs[@]}" > "$stages/dewlink.o"
             {{ quote(PYTHON) }} scripts/native_link.py --bootstrap-linux x86_64 "$stages/dewlink.o" "$stages/dewlink" --compiler "$stages/stage1"
             "$stages/stage1" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage2.o"
@@ -255,24 +264,28 @@ self-host:
         cmp -- "$stages/stage2" "$stages/stage3"
         mv -- "$stages/stage3" "$output"
     else
-        if [[ -x build/dew && -n "$({{ quote(just_executable()) }} --quiet _fresh-compiler-host-dewlink)" ]]; then
-            build/dew self-host "$platform" "$output" --compiler "$stages/seed$suffix"
+        host_suffix=""
+        case "$(uname -s)" in
+            MINGW*|MSYS*|CYGWIN*) host_suffix=".exe" ;;
+        esac
+        fresh_linker=$({{ quote(just_executable()) }} --quiet _fresh-compiler-host-dewlink)
+        if [[ -x "build/dew$host_suffix" && -n "$fresh_linker" ]]; then
+            "build/dew$host_suffix" self-host "$platform" "$output" --compiler "$stages/seed$suffix"
         else
             os_name="${platform%%-*}"
             arch="${platform#*-}"
-            mapfile -t sh_sources < <(sed 's|^|self_host/|' self_host/sources.txt)
             "$stages/seed$suffix" -Dtarget="$arch" -Dos="$os_name" "${sh_sources[@]}" > "$stages/out.o"
-            if [[ "$os_name" == linux && ! -x build/dewlink && -z "${DEWLINK:-}" ]]; then
+            if [[ "$os_name" == linux && -z "$fresh_linker" && -z "${DEWLINK:-}" ]]; then
                 {{ quote(PYTHON) }} scripts/native_link.py --bootstrap-linux "$arch" "$stages/out.o" "$output" --compiler "$stages/seed$suffix" --compiler-host
             else
-                linker="${DEWLINK:-}"
+                linker="${DEWLINK:-$fresh_linker}"
                 if [[ -z "$linker" ]]; then
-                    if [[ -x "build/dewlink$suffix" ]]; then
-                        linker="build/dewlink$suffix"
-                    elif [[ -x "build/seed/dewlink$suffix" ]]; then
-                        linker="build/seed/dewlink$suffix"
-                    elif command -v "dewlink$suffix" >/dev/null 2>&1; then
-                        linker="$(command -v "dewlink$suffix")"
+                    if [[ -x "build/dewlink$host_suffix" ]]; then
+                        linker="build/dewlink$host_suffix"
+                    elif [[ -x "build/seed/dewlink$host_suffix" ]]; then
+                        linker="build/seed/dewlink$host_suffix"
+                    elif command -v "dewlink$host_suffix" >/dev/null 2>&1; then
+                        linker="$(command -v "dewlink$host_suffix")"
                     else
                         echo "dewlink binary not found; build dewlink or set DEWLINK" >&2
                         exit 1
