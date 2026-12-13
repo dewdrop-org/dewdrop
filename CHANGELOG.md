@@ -6,21 +6,33 @@ Dewdrop follows `0.x` pre-1.0 versioning: minor releases (`0.x.0`) may refine sy
 
 ---
 
-## [Unreleased]
+## [0.3.0] — 2026-12-13
 
-Major language ergonomics, standard library expansion, cross-platform parity, and backend optimization updates since `v0.2.0`.
+Major language ergonomics, 4-ISA unified compiler architecture, self-compile performance, standard library expansion (`46 → 63` modules), and reliability release.
 
 ### Highlights
 
-- **Type-namespaced functions & value/ref method aliasing**: Declare methods directly in a type's namespace (`fn Type::name<t>(...) -> Ret`) and call them via `Type::name(...)` or dot syntax `val.name(...)` with automatic `T` ↔ `Ref<T>` receiver aliasing (owned `Array<T>` auto-borrows to `Ref<Array<T>>`, borrowed `Ref<Array<T>>` opens to `Array<T>`, `Ref<T>` dereferences to `T`). Added type-namespaced methods across 39 standard library modules.
-- **General `Array<T>` element types, struct-owned growable arrays & 256 scratch slots**: `Array<T>` now holds fixed-layout structs, enums, and tuples alongside scalars and strings; structs can own one or more growable `Array<T>` fields with deep copy/replace semantics; `for item in array` / `for (a, b) in pairs` iteration works natively in the self-hosted compiler; activation scratch ceiling raised from 80 to 256 slots.
-- **`dew.json` & automatic standard library resolution**: `dew` scans source files against `stdlib/manifest.json` (and reads `"stdlib"` in `dew.json`) to pull in required stdlib modules and transitive dependencies automatically—no manual `stdlib/*.dew` CLI arguments needed (`--no-auto-stdlib` to opt out).
-- **Standard library expansion (46 → 58 modules) & SWAR/SIMD performance**:
-  - New modules: `yaml.dew` (YAML 1.2), `toml.dew` (TOML 1.0), `crypto.dew` (streaming SHA-256/SHA-512, AVX2 BLAKE3, HKDF, PBKDF2, HMAC), `compress.dew` (DEFLATE/zlib/gzip), `csv.dew`, `glob.dew`, `semver.dew`, `uuid.dew`, `utf8.dew`, `strlist.dew`, `math.dew` (table-driven transcendentals, Payne-Hanek trig, strict ULP accuracy gate), and `platform.dew`, plus `SpinLock`, `RwSpinLock`, `Once`, `WaitGroup`, `SpscRing` in `atomic.dew` and opaque FS/net/TLS/collection handles.
-  - Packed 1-byte `Array<U8>` storage with 64-byte aligned base + 64-byte zeroed slack, freestanding SWAR/SIMD bulk byte & UTF-8 kernels, Eisel-Lemire/Ryu exact float parsing & formatting, on-demand runtime linking, and executable dead-function elimination (DCE).
-- **AArch64 & RV64 optimizer parity + NEON/RVV auto-vectorization**: Unlocked full SSA, guard, inline, loop, and liveness passes on AArch64 and RV64, added 128-bit NEON loop auto-vectorization on AArch64 and opt-in VLEN-agnostic RVV 1.0 loop auto-vectorization on RV64 (`-Drvv=true`; default RV64GC stays scalar).
-- **Native macOS & Windows stdlib parity**: Full native console streams, filesystem, clocks, args/env, process spawning, and IPv4/IPv6 TCP/UDP/DNS networking backends on macOS and Windows (with on-demand `ws2_32.dll` linking on Windows).
-- **Codebase reliability audit**: Resolved 105 bugs across the compiler frontend, SSA/vectorizers, runtime, stdlib, tooling, `dewbug`, and VS Code extension.
+- **Language ergonomics**:
+  - Unary `&T` shorthand for `Ref<T>` in every type position and file-private `local` visibility (`local fn` / `const` / `struct` / `opaque enum`).
+  - Type-namespaced functions (`fn Type::name<t>(...) -> Ret`) with automatic `T` ↔ `Ref<T>` value/ref receiver aliasing, plus type-namespaced methods across the standard library.
+  - General `Array<T>` element types (fixed-layout structs, enums, tuples), struct-owned growable arrays with deep copy/replace semantics, native `Array<F64>` / `Array<F32>` support with `stdlib/arrays.dew` sort & search helpers, and native `for item in array` / `for (a, b) in pairs` iteration.
+  - Activation scratch ceiling raised from 80 to 256 slots, with profile-configurable bounded capacity caps (`-Dprofile=compact|checked|large|kernel`, `-Dmax_specializations=N`, `-Dmax_scratch_slots=N`, `-Dmax_recursion_depth=N`).
+- **4-ISA unified compiler architecture**:
+  - 4-phase backward register-allocating emitters across all three native ISAs (`x86_64`, `aarch64`, and `riscv64`) with Belady's MIN eviction, 1-step forwarding, `10^loop_depth` spill weighting, and dead forward emitters deleted.
+  - Unified mid-end `VEC_PLAN` SIMD loop planner shared across all 4 targets: x86-64 AVX2/FMA/BMI (v3 default), AArch64 128-bit NEON, opt-in VLEN-agnostic RVV 1.0 (`-Drvv=true`), and 128-bit WebAssembly SIMD, alongside first-class SIMD and scalar bit-manip/math/wide-arithmetic IR opcodes.
+  - Default RV64 Zba & Zbb bitmanip encoders (`-Dzba=false`/`-Dzbb=false` opt-out, verified against LLVM MC) and S-mode/OpenSBI bare-metal kernel profile (`-Dos=none -Dprofile=kernel -Dper_hart=tp`, bare-metal ELF64 `dewlink`, Sv39 Hello Kernel fixture).
+  - Unified block parameters + `OP_EDGE_MOVE`, parallel `OP_DEBUG` side-table (`--opt=release --debug-info=full` emits byte-identical `.text` to `--opt=release`), CFG last-use `OP_OBJECT_COPY` elision, hoisted `&T` entry guards, interprocedural return-range facts, and `recursive fn` tail-call optimization, shrink-wrapping, and 1-level self-inlining.
+  - Strict 5-layer `self_host/` layout (`00_schema/`..`40_driver/`) enforced by `dewtest check-layers`, opt-in `--verify-ir` / `--verify-after-each-pass` SSA verifier, and fast-gated pre-encode final tape compaction.
+- **Self-compile performance & cross-OS parallelism**:
+  - Runtime slab/allocator overhaul (`mmap`/`munmap` churn `-99.1%`), eliminated O(N²) compile-time spikes, bounded parallel finish RSS, vectorized tape normalization and load CSE, and enabled the parallel compiler driver on macOS and Windows alongside Linux.
+  - Automated `just check-compile-budget` guard plus tiered CI: fast Tier 0 PR Gate (`just check-tier0`, < 60 s) and Tier 1 Nightly/Release 4-ISA matrix, Lean 4 proofs, differential fuzzing, and benchmarks.
+- **Standard library expansion (`46 → 63` modules) & ergonomics**:
+  - `dew.json` manifest support and automatic standard library module resolution (`--no-auto-stdlib` to opt out), plus native macOS and Windows I/O, filesystem, clocks, args/env, process, and IPv4/IPv6 TCP/UDP/DNS parity.
+  - 17 new modules since `v0.2.0`: `yaml.dew`, `toml.dew`, `crypto.dew` (streaming SHA-256/SHA-512, AVX2 BLAKE3, HKDF, PBKDF2, HMAC), `compress.dew` (DEFLATE/zlib/gzip), `csv.dew`, `glob.dew`, `semver.dew`, `uuid.dew`, `utf8.dew`, `strlist.dew`, `math.dew` (table-driven ULP-gated transcendentals), `platform.dew`, `fmt.dew`, `log.dew`, `regex.dew`, `diff.dew`, and `stats.dew`, plus `SpinLock`/`RwSpinLock`/`Once`/`WaitGroup`/`SpscRing` in `atomic.dew`.
+  - Packed 64-byte-aligned `Array<U8>` SWAR/SIMD kernels, zero-copy thin newtypes, builders/cursors, 192-bit 0-ULP Ryu `json_write_f64` & structured `JsonError`, 28 zero-copy nominal collection/buffer handles (`*Handle`) across 20 modules, on-demand runtime linking, and executable DCE.
+- **Tooling, verification & website**:
+  - Ported native linking and self-host build/check drivers into pure-Dew `dew`, `dewlink`, and `dewtest`, cut over VS Code exclusively to `dewbug` (retiring legacy `debugger/`), served LSP metadata from `dew-language.wasm`, and added Freestanding Wasm ABI v2.
+  - Added differential fuzzers (`dewfuzz` and direct SSA-tape `--tape-ir` `dewtapefuzz`), upgraded the Astro + Monaco website and browser playground, completed a full documentation audit (`0` broken links), and landed **233 verified reliability fixes** (105 initial audit fixes + 128 across 3 full-codebase 8-agent bug-hunt sweeps).
 
 ---
 
