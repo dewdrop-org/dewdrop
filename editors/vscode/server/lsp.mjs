@@ -13,50 +13,21 @@ import {
   setStdlibScannerEngine,
 } from './stdlib-resolve.mjs';
 import {
-  BUILTIN_COMPLETIONS,
-  BUILTIN_DOCS,
-  BUILTIN_SIGNATURES,
-  DIAGNOSTIC_MESSAGES,
-  SEMANTIC_TOKEN_MODIFIERS,
-  SEMANTIC_TOKEN_TYPES,
   applyFormatPlan,
-  cleanDocComment,
-  formatHoverContent,
+  formatHoverMarkdown,
+  getBuiltinCompletion,
+  getBuiltinSignature,
+  getCodeActionForDiagnostic,
+  getDiagnosticMeta,
+  getRenameErrorMessage,
+  getSemanticTokenLegend,
   splitSignatureParams,
+  unquoteDewString,
 } from './dew-metadata.mjs';
 
-export { SEMANTIC_TOKEN_TYPES, SEMANTIC_TOKEN_MODIFIERS, applyFormatPlan };
+export { applyFormatPlan };
 
-function declKindToCompletionKind(k) {
-  switch (k) {
-    case 1: case 5: return 3; // Function
-    case 2: return 22; // Struct
-    case 3: return 13; // Enum
-    case 4: return 25; // TypeParameter / Type alias
-    case 7: return 5; // Field
-    case 8: return 20; // EnumMember
-    case 10: return 21; // Constant (const)
-    case 11: return 6; // Variable (static)
-    case 13: return 14; // Keyword/Directive
-    case 26: return 25; // Generic TypeParameter
-    default: return 6; // Variable
-  }
-}
-
-function declKindToSymbolKind(k) {
-  switch (k) {
-    case 1: case 5: case 6: return 12; // Function
-    case 2: return 23; // Struct
-    case 3: return 10; // Enum
-    case 4: return 26; // TypeParameter / Type alias
-    case 7: return 8; // Field
-    case 8: return 22; // EnumMember
-    case 9: return 2; // Module (extern block)
-    case 10: return 14; // Constant (const)
-    case 11: return 13; // Variable (static)
-    default: return 13; // Variable
-  }
-}
+const SKIP_DIRS = new Set(['.git', 'node_modules', 'build', '.dew', 'dist', 'dist-docs', '.astro', 'target']);
 
 function makeRange(sl, sc, el, ec) {
   return {
@@ -248,15 +219,64 @@ export function createLanguageService(dew, notify = () => {}) {
     };
   }
 
+  function readSourcesManifest(dir, checkTarget = null) {
+    const sourcesTxt = path.join(dir, 'sources.txt');
+    if (!fs.existsSync(sourcesTxt)) return null;
+    try {
+      const listed = [];
+      let includesTarget = checkTarget === null || dir === path.dirname(checkTarget);
+      for (const rawLine of fs.readFileSync(sourcesTxt, 'utf8').split(/\r?\n/)) {
+        const entry = rawLine.trim();
+        if (!entry || entry.startsWith('#')) continue;
+        const full = path.resolve(dir, entry);
+        if (checkTarget && full === checkTarget) includesTarget = true;
+        if (openDocs.has(pathToFileURL(full).href) || fs.existsSync(full)) {
+          listed.push(full);
+        }
+      }
+      return includesTarget && listed.length > 0 ? listed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function scanDewDir(rootDir, recursive, addPath, warnOnTruncate = false) {
+    const collected = [];
+    const walk = (cur) => {
+      if (collected.length > MAX_DISCOVERED_FILES) return;
+      let entries;
+      try {
+        entries = fs.readdirSync(cur, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const ent of entries) {
+        if (collected.length > MAX_DISCOVERED_FILES) break;
+        if (ent.isFile() && (ent.name.endsWith('.dew') || ent.name.endsWith('.dw'))) {
+          collected.push(path.join(cur, ent.name));
+        } else if (recursive && ent.isDirectory() && !SKIP_DIRS.has(ent.name)) {
+          walk(path.join(cur, ent.name));
+        }
+      }
+    };
+    walk(rootDir);
+    const limit = Math.min(collected.length, MAX_DISCOVERED_FILES);
+    for (let i = 0; i < limit; i += 1) addPath(collected[i]);
+    if (warnOnTruncate && collected.length > MAX_DISCOVERED_FILES && !warnedDirs.has(rootDir)) {
+      warnedDirs.add(rootDir);
+      notify('window/logMessage', {
+        type: 2,
+        message: `Dew LSP: directory ${rootDir} contains more than ${MAX_DISCOVERED_FILES} Dew files; truncated discovery. Add a sources.txt manifest to control package membership.`,
+      });
+    }
+  }
+
   function discoverProjectUris(targetUri, now = Date.now()) {
     const normTarget = normalizeUri(targetUri);
     const fsPath = uriToFsPath(normTarget);
-    if (!fsPath) {
-      return [normTarget];
-    }
+    if (!fsPath) return [normTarget];
     const resolvedTarget = path.resolve(fsPath);
-    // When opening a stdlib/*.dew file directly (e.g. via Go-to-Definition), scope it to
-    // just that module + its manifest transitive deps rather than scanning all 46 stdlib files.
     const stdlibClosure = resolveStdlibModuleClosure(resolvedTarget);
     if (stdlibClosure) {
       return stdlibClosure.map((p) => pathToFileURL(path.resolve(p)).href);
@@ -265,9 +285,7 @@ export function createLanguageService(dew, notify = () => {}) {
 
     const cachedDir = dirCache.get(dir);
     if (cachedDir && (now - cachedDir.scannedAt) < FS_CACHE_TTL_MS) {
-      if (cachedDir.uriSet.has(normTarget)) {
-        return cachedDir.uris;
-      }
+      if (cachedDir.uriSet.has(normTarget)) return cachedDir.uris;
       const uris = [...cachedDir.uris, normTarget];
       cachedDir.uris = uris;
       cachedDir.uriSet.add(normTarget);
@@ -284,34 +302,15 @@ export function createLanguageService(dew, notify = () => {}) {
       }
     };
 
-    // Walk ancestor directories for `sources.txt` (if target is in its manifest or dir) or `dew.json`.
     let curDir = dir;
     let packageRoot = null;
     while (true) {
-      const sourcesTxt = path.join(curDir, 'sources.txt');
-      if (fs.existsSync(sourcesTxt)) {
-        try {
-          const lines = fs.readFileSync(sourcesTxt, 'utf8').split(/\r?\n/);
-          const listed = [];
-          let includesTarget = curDir === dir;
-          for (const line of lines) {
-            const entry = line.trim();
-            if (!entry || entry.startsWith('#')) continue;
-            const full = path.resolve(curDir, entry);
-            if (full === resolvedTarget) includesTarget = true;
-            if (openDocs.has(pathToFileURL(full).href) || fs.existsSync(full)) {
-              listed.push(full);
-            }
-          }
-          if (includesTarget && listed.length > 0) {
-            for (const p of listed) addPath(p);
-            addPath(resolvedTarget);
-            dirCache.set(dir, { uris, uriSet: seen, scannedAt: now });
-            return uris;
-          }
-        } catch {
-          // Ignore unreadable sources.txt and continue searching
-        }
+      const listed = readSourcesManifest(curDir, resolvedTarget);
+      if (listed) {
+        for (const p of listed) addPath(p);
+        addPath(resolvedTarget);
+        dirCache.set(dir, { uris, uriSet: seen, scannedAt: now });
+        return uris;
       }
       if (!packageRoot && fs.existsSync(path.join(curDir, 'dew.json'))) {
         packageRoot = curDir;
@@ -321,52 +320,18 @@ export function createLanguageService(dew, notify = () => {}) {
       curDir = parent;
     }
 
-    const SKIP_DIRS = new Set(['.git', 'node_modules', 'build', '.dew', 'dist', 'dist-docs', '.astro']);
-    const scanDir = (d, recursive = false) => {
-      const collected = [];
-      const walk = (cur) => {
-        if (collected.length > MAX_DISCOVERED_FILES) return;
-        let entries;
-        try {
-          entries = fs.readdirSync(cur, { withFileTypes: true });
-        } catch {
-          return;
-        }
-        entries.sort((a, b) => a.name.localeCompare(b.name));
-        for (const ent of entries) {
-          if (collected.length > MAX_DISCOVERED_FILES) break;
-          if (ent.isFile() && (ent.name.endsWith('.dew') || ent.name.endsWith('.dw'))) {
-            collected.push(path.join(cur, ent.name));
-          } else if (recursive && ent.isDirectory() && !SKIP_DIRS.has(ent.name)) {
-            walk(path.join(cur, ent.name));
-          }
-        }
-      };
-      walk(d);
-      const limit = Math.min(collected.length, MAX_DISCOVERED_FILES);
-      for (let i = 0; i < limit; i += 1) {
-        addPath(collected[i]);
-      }
-      if (collected.length > MAX_DISCOVERED_FILES && !warnedDirs.has(d)) {
-        warnedDirs.add(d);
-        notify('window/logMessage', {
-          type: 2,
-          message: `Dew LSP: directory ${d} contains more than ${MAX_DISCOVERED_FILES} Dew files; truncated discovery. Add a sources.txt manifest to control package membership.`,
-        });
-      }
-    };
     if (packageRoot) {
       const srcDir = path.join(packageRoot, 'src');
       if (fs.existsSync(srcDir) && fs.statSync(srcDir).isDirectory()) {
-        scanDir(srcDir, true);
+        scanDewDir(srcDir, true, addPath, true);
       } else {
-        scanDir(packageRoot, false);
+        scanDewDir(packageRoot, false, addPath, true);
       }
       if (dir !== packageRoot && !dir.startsWith(srcDir + path.sep) && dir !== srcDir) {
-        scanDir(dir, false);
+        scanDewDir(dir, false, addPath, true);
       }
     } else {
-      scanDir(dir, false);
+      scanDewDir(dir, false, addPath, true);
     }
     const openScopeDir = packageRoot || dir;
     for (const openUri of openDocs.keys()) {
@@ -376,9 +341,7 @@ export function createLanguageService(dew, notify = () => {}) {
       if (packageRoot) {
         const srcDir = path.join(packageRoot, 'src');
         const inSrc = fs.existsSync(srcDir) && resolvedOpen.startsWith(srcDir + path.sep);
-        if (inSrc || path.dirname(resolvedOpen) === openScopeDir) {
-          addPath(resolvedOpen);
-        }
+        if (inSrc || path.dirname(resolvedOpen) === openScopeDir) addPath(resolvedOpen);
       } else if (path.dirname(resolvedOpen) === dir) {
         addPath(resolvedOpen);
       }
@@ -412,47 +375,14 @@ export function createLanguageService(dew, notify = () => {}) {
         uris.push(u);
       }
     };
-    const sourcesTxt = path.join(root, 'sources.txt');
-    let fromSourcesTxt = false;
-    if (fs.existsSync(sourcesTxt)) {
-      try {
-        for (const rawLine of fs.readFileSync(sourcesTxt, 'utf8').split(/\r?\n/)) {
-          const entry = rawLine.trim();
-          if (!entry || entry.startsWith('#')) continue;
-          const full = path.resolve(root, entry);
-          if (openDocs.has(pathToFileURL(full).href) || fs.existsSync(full)) {
-            addPath(full);
-          }
-        }
-        if (uris.length > 0) fromSourcesTxt = true;
-      } catch {
-        // fall through to directory scan
-      }
-    }
-    if (!fromSourcesTxt) {
-      const SKIP_DIRS = new Set(['.git', 'node_modules', 'build', '.dew', 'dist', 'dist-docs', '.astro']);
+    const listed = readSourcesManifest(root);
+    if (listed) {
+      for (const p of listed) addPath(p);
+    } else {
       const srcDir = path.join(root, 'src');
       const scanRoot = fs.existsSync(srcDir) && fs.statSync(srcDir).isDirectory() ? srcDir : root;
       const recursive = scanRoot === srcDir;
-      const walk = (cur) => {
-        if (uris.length >= MAX_DISCOVERED_FILES) return;
-        let entries;
-        try {
-          entries = fs.readdirSync(cur, { withFileTypes: true });
-        } catch {
-          return;
-        }
-        entries.sort((a, b) => a.name.localeCompare(b.name));
-        for (const ent of entries) {
-          if (uris.length >= MAX_DISCOVERED_FILES) break;
-          if (ent.isFile() && (ent.name.endsWith('.dew') || ent.name.endsWith('.dw'))) {
-            addPath(path.join(cur, ent.name));
-          } else if (recursive && ent.isDirectory() && !SKIP_DIRS.has(ent.name)) {
-            walk(path.join(cur, ent.name));
-          }
-        }
-      };
-      walk(scanRoot);
+      scanDewDir(scanRoot, recursive, addPath, false);
       for (const openUri of openDocs.keys()) {
         const op = uriToFsPath(openUri);
         if (!op) continue;
@@ -481,9 +411,7 @@ export function createLanguageService(dew, notify = () => {}) {
       workspaceDir: root,
       engine: dew,
     });
-    for (const sp of extraStdlib) {
-      addPath(sp);
-    }
+    for (const sp of extraStdlib) addPath(sp);
     return { root, uris };
   }
 
@@ -659,8 +587,7 @@ export function createLanguageService(dew, notify = () => {}) {
     const end = offset + length;
     for (let i = offset; i + 6 < end; i += 7) {
       if (expectedFileIdx !== null && raw[i] !== expectedFileIdx) continue;
-      const codeNum = raw[i + 6];
-      const [codeStr, message] = DIAGNOSTIC_MESSAGES[codeNum] || [`E${String(codeNum).padStart(3, '0')}`, 'Analysis error'];
+      const [codeStr, message] = getDiagnosticMeta(dew, raw[i + 6]);
       out.push({
         range: makeRange(raw[i + 1], raw[i + 2], raw[i + 3], raw[i + 4]),
         severity: raw[i + 5],
@@ -684,7 +611,7 @@ export function createLanguageService(dew, notify = () => {}) {
       const selectionRange = makeRange(raw[i + 8], raw[i + 9], raw[i + 10], raw[i + 11]);
       const sym = {
         name,
-        kind: declKindToSymbolKind(kind),
+        kind: dew.metadata_decl_symbol_kind(kind),
         range,
         selectionRange,
         children: [],
@@ -761,13 +688,10 @@ export function createLanguageService(dew, notify = () => {}) {
     }
     const name = sliceBytes(view.sourceBytes, res.name_start, res.name_end);
     const sig = sliceBytes(view.sourceBytes, res.sig_start, res.sig_end);
-    const doc = cleanDocComment(sliceBytes(view.sourceBytes, res.doc_start, res.doc_end));
-    const { codeBlock, extraDoc } = formatHoverContent(res.kind, name, sig, doc);
-
-    const parts = [`\`\`\`dew\n${codeBlock}\n\`\`\``];
-    if (extraDoc) parts.push(extraDoc);
+    const rawDoc = sliceBytes(view.sourceBytes, res.doc_start, res.doc_end);
+    const value = formatHoverMarkdown(dew, res.kind, name, sig, rawDoc);
     const result = {
-      contents: { kind: 'markdown', value: parts.join('\n\n') },
+      contents: { kind: 'markdown', value },
       range: makeRange(res.range_start_line, res.range_start_col, res.range_end_line, res.range_end_col),
     };
     proj.cache.hoverByKey.set(key, result);
@@ -822,17 +746,8 @@ export function createLanguageService(dew, notify = () => {}) {
     return locations;
   }
 
-  function extractPrefixAt(proj, pos) {
-    const docText = proj.records[proj.targetIndex].text;
-    const off = utf16PositionToOffset(docText, pos);
-    let s = off;
-    while (s > 0 && /[A-Za-z0-9_]/.test(docText[s - 1])) s -= 1;
-    return docText.slice(s, off).toLowerCase();
-  }
-
   function handleCompletion(params) {
     const proj = assembleProject(params.textDocument.uri);
-    const prefixLower = extractPrefixAt(proj, params.position);
     const view = proj.getFullView();
     const raw = dew.query_completions(view.source, view.fileStarts, view.fileEnds, {
       file_idx: proj.targetIndex,
@@ -850,16 +765,17 @@ export function createLanguageService(dew, notify = () => {}) {
       let sortTier = '1_';
       let docText;
       if (bid > 0) {
-        const entry = BUILTIN_COMPLETIONS[bid];
+        const entry = getBuiltinCompletion(dew, bid);
         if (!entry) continue;
-        [label, lspKind, detail] = entry;
-        if (prefixLower && !label.toLowerCase().startsWith(prefixLower)) continue;
+        label = entry.label;
+        lspKind = entry.kind;
+        detail = entry.detail;
         sortTier = (bid >= 101 && bid <= 125) ? '0_' : '2_';
-        docText = BUILTIN_DOCS[label] || BUILTIN_DOCS[`#${label}`];
+        docText = entry.doc || undefined;
       } else {
         label = sliceBytes(view.sourceBytes, raw[i + 1], raw[i + 2]);
         detail = sliceBytes(view.sourceBytes, raw[i + 3], raw[i + 4]) || undefined;
-        lspKind = declKindToCompletionKind(kind);
+        lspKind = dew.metadata_decl_completion_kind(kind);
         if (kind === 7 || kind === 8 || kind >= 20) sortTier = '0_';
       }
       if (!label || seen.has(label)) continue;
@@ -896,11 +812,12 @@ export function createLanguageService(dew, notify = () => {}) {
     let label = sliceBytes(view.sourceBytes, res.sig_start, res.sig_end);
     let docStr = '';
     if (!label && name) {
-      label = BUILTIN_SIGNATURES[name] || '';
-      docStr = BUILTIN_DOCS[name] || '';
+      const builtinSig = getBuiltinSignature(dew, name);
+      label = builtinSig.label;
+      docStr = builtinSig.doc;
     }
     if (!label) return null;
-    const paramLabels = splitSignatureParams(label);
+    const paramLabels = splitSignatureParams(dew, label);
     const sigInfo = {
       label,
       parameters: paramLabels.map((p) => ({ label: p })),
@@ -1010,7 +927,7 @@ export function createLanguageService(dew, notify = () => {}) {
         if (!name) continue;
         const sym = {
           name,
-          kind: declKindToSymbolKind(raw[i + 1]),
+          kind: dew.metadata_decl_symbol_kind(raw[i + 1]),
           location: {
             uri: uris[fidx],
             range: makeRange(raw[i + 6], raw[i + 7], raw[i + 8], raw[i + 9]),
@@ -1091,74 +1008,22 @@ export function createLanguageService(dew, notify = () => {}) {
   function handleCodeAction(params) {
     const uri = normalizeUri(params.textDocument.uri);
     const proj = assembleProject(uri);
-    const docText = proj.records[proj.targetIndex].text;
-    const lines = docText.split(/\r?\n/);
+    const lines = proj.records[proj.targetIndex].text.split(/\r?\n/);
     const diagnostics = params.context?.diagnostics || [];
     const actions = [];
-
     for (const diag of diagnostics) {
       const code = String(diag.code || '');
-      if (code === 'E009' && diag.range) {
-        actions.push({
-          title: 'Replace `,` with `;`',
-          kind: 'quickfix',
-          diagnostics: [diag],
-          isPreferred: true,
-          edit: { changes: { [uri]: [{ range: diag.range, newText: ';' }] } },
-        });
-      } else if (code === 'E007' && diag.range) {
-        const ln = diag.range.start.line;
-        const lineText = lines[ln] || '';
-        const closeParen = lineText.indexOf(')', diag.range.end.character);
-        if (closeParen >= 0) {
-          const insertPos = { line: ln, character: closeParen + 1 };
-          actions.push({
-            title: 'Insert explicit `-> Unit` return type',
-            kind: 'quickfix',
-            diagnostics: [diag],
-            isPreferred: true,
-            edit: { changes: { [uri]: [{ range: { start: insertPos, end: insertPos }, newText: ' -> Unit' }] } },
-          });
-        }
-      } else if (code === 'E005' && diag.range) {
-        const ln = diag.range.start.line;
-        const nextLine = Math.min(lines.length, ln + 1);
-        actions.push({
-          title: 'Remove unsupported `import` statement',
-          kind: 'quickfix',
-          diagnostics: [diag],
-          edit: {
-            changes: {
-              [uri]: [{
-                range: { start: { line: ln, character: 0 }, end: { line: nextLine, character: 0 } },
-                newText: '',
-              }],
-            },
-          },
-        });
-      } else if (code === 'E016' && diag.range) {
-        const ln = diag.range.start.line;
-        const lineText = lines[ln] || '';
-        const ident = lineText.slice(diag.range.start.character, diag.range.end.character);
-        if (ident) {
-          const upper = ident.toUpperCase();
-          actions.push({
-            title: `Rename constant to \`${upper}\``,
-            kind: 'quickfix',
-            diagnostics: [diag],
-            isPreferred: true,
-            edit: { changes: { [uri]: [{ range: diag.range, newText: upper }] } },
-          });
-        }
-      } else if (code === 'E020' && diag.range) {
-        actions.push({
-          title: 'Replace `panic` with `return` for freestanding module',
-          kind: 'quickfix',
-          diagnostics: [diag],
-          isPreferred: true,
-          edit: { changes: { [uri]: [{ range: diag.range, newText: 'return' }] } },
-        });
-      }
+      if (!code || !diag.range) continue;
+      const fix = getCodeActionForDiagnostic(dew, lines[diag.range.start.line] || '', lines.length, code, diag.range);
+      if (!fix) continue;
+      const action = {
+        title: fix.title,
+        kind: 'quickfix',
+        diagnostics: [diag],
+        edit: { changes: { [uri]: [{ range: fix.range, newText: fix.newText }] } },
+      };
+      if (fix.preferred) action.isPreferred = true;
+      actions.push(action);
     }
     return actions;
   }
@@ -1169,7 +1034,7 @@ export function createLanguageService(dew, notify = () => {}) {
     const name = sliceBytes(sourceBytes, raw[offset + 3], raw[offset + 4]) || '<unnamed>';
     return {
       name,
-      kind: declKindToSymbolKind(raw[offset + 2]),
+      kind: dew.metadata_decl_symbol_kind(raw[offset + 2]),
       uri: uris[fidx],
       range: makeRange(raw[offset + 5], raw[offset + 6], raw[offset + 7], raw[offset + 8]),
       selectionRange: makeRange(raw[offset + 9], raw[offset + 10], raw[offset + 11], raw[offset + 12]),
@@ -1246,34 +1111,6 @@ export function createLanguageService(dew, notify = () => {}) {
     return out;
   }
 
-  function unquoteDewString(raw) {
-    if (raw.length < 2 || raw[0] !== '"' || raw[raw.length - 1] !== '"') return raw;
-    const inner = raw.slice(1, -1);
-    let out = '';
-    for (let i = 0; i < inner.length; i++) {
-      const ch = inner[i];
-      if (ch === '\\' && i + 1 < inner.length) {
-        const next = inner[++i];
-        if (next === 'n') out += '\n';
-        else if (next === 'r') out += '\r';
-        else if (next === 't') out += '\t';
-        else if (next === '0') out += '\0';
-        else if (next === '\\') out += '\\';
-        else if (next === '"') out += '"';
-        else if (next === "'") out += "'";
-        else if (next === 'x' && i + 2 < inner.length && /^[0-9a-fA-F]{2}$/.test(inner.slice(i + 1, i + 3))) {
-          out += String.fromCharCode(parseInt(inner.slice(i + 1, i + 3), 16));
-          i += 2;
-        } else {
-          out += next;
-        }
-      } else {
-        out += ch;
-      }
-    }
-    return out;
-  }
-
   function handleCodeLens(params) {
     const proj = assembleProject(params.textDocument.uri);
     const cached = proj.cache.codeLensesByFile.get(proj.targetIndex);
@@ -1290,9 +1127,8 @@ export function createLanguageService(dew, notify = () => {}) {
       const ec = raw[i + 6];
       const count = raw[i + 7];
       if (kind === 6) {
-        const name = unquoteDewString(sliceBytes(view.sourceBytes, raw[i + 1], raw[i + 2]));
-        const lineText = sliceBytes(view.sourceBytes, view.fileStarts[proj.targetIndex], raw[i + 1]);
-        const isBench = /\bbench\s*$/.test(lineText);
+        const name = unquoteDewString(dew, sliceBytes(view.sourceBytes, raw[i + 1], raw[i + 2]));
+        const isBench = count === 1;
         lenses.push({
           range: makeRange(sl, sc, el, ec),
           command: {
@@ -1327,19 +1163,24 @@ export function createLanguageService(dew, notify = () => {}) {
     return { data };
   }
 
-  function handlePrepareRename(params) {
-    const proj = assembleProject(params.textDocument.uri);
+  function isStdlibTarget(proj, view, position) {
     const targetUri = proj.uris[proj.targetIndex];
-    if (proj.stdlibUriSet && proj.stdlibUriSet.has(targetUri)) return null;
-    const view = proj.getFullView();
+    if (proj.stdlibUriSet && proj.stdlibUriSet.has(targetUri)) return true;
     const defRes = dew.query_definition(view.source, view.fileStarts, view.fileEnds, {
       file_idx: proj.targetIndex,
-      line: params.position.line,
-      col: params.position.character,
+      line: position.line,
+      col: position.character,
     });
-    if (defRes.found && defRes.file_idx < proj.uris.length && proj.stdlibUriSet && proj.stdlibUriSet.has(proj.uris[defRes.file_idx])) {
-      return null;
-    }
+    return Boolean(
+      defRes.found && defRes.file_idx < proj.uris.length &&
+      proj.stdlibUriSet && proj.stdlibUriSet.has(proj.uris[defRes.file_idx]),
+    );
+  }
+
+  function handlePrepareRename(params) {
+    const proj = assembleProject(params.textDocument.uri);
+    const view = proj.getFullView();
+    if (isStdlibTarget(proj, view, params.position)) return null;
     const raw = dew.query_rename(
       view.source,
       view.fileStarts,
@@ -1357,19 +1198,8 @@ export function createLanguageService(dew, notify = () => {}) {
 
   function handleRename(params) {
     const proj = assembleProject(params.textDocument.uri);
-    const targetUri = proj.uris[proj.targetIndex];
-    if (proj.stdlibUriSet && proj.stdlibUriSet.has(targetUri)) {
-      const err = new Error('Cannot rename a standard library symbol');
-      err.code = -32602;
-      throw err;
-    }
     const view = proj.getFullView();
-    const defRes = dew.query_definition(view.source, view.fileStarts, view.fileEnds, {
-      file_idx: proj.targetIndex,
-      line: params.position.line,
-      col: params.position.character,
-    });
-    if (defRes.found && defRes.file_idx < proj.uris.length && proj.stdlibUriSet && proj.stdlibUriSet.has(proj.uris[defRes.file_idx])) {
+    if (isStdlibTarget(proj, view, params.position)) {
       const err = new Error('Cannot rename a standard library symbol');
       err.code = -32602;
       throw err;
@@ -1386,13 +1216,7 @@ export function createLanguageService(dew, notify = () => {}) {
       params.newName ?? '',
     );
     if (raw.length === 0 || raw[0] !== 0) {
-      const status = raw[0] ?? 1;
-      const errMsg =
-        status === 2 ? `Invalid Dew identifier: "${params.newName}"`
-          : status === 3 ? `Cannot rename to reserved Dew keyword or built-in type: "${params.newName}"`
-            : status === 4 ? `Name collision: "${params.newName}" is already declared in this scope`
-              : 'Symbol at cursor cannot be renamed';
-      const err = new Error(errMsg);
+      const err = new Error(getRenameErrorMessage(dew, raw[0] ?? 1, params.newName ?? ''));
       err.code = -32602;
       throw err;
     }
@@ -1469,10 +1293,7 @@ export function createLanguageService(dew, notify = () => {}) {
             selectionRangeProvider: true,
             codeLensProvider: { resolveProvider: false },
             semanticTokensProvider: {
-              legend: {
-                tokenTypes: SEMANTIC_TOKEN_TYPES,
-                tokenModifiers: SEMANTIC_TOKEN_MODIFIERS,
-              },
+              legend: getSemanticTokenLegend(dew),
               full: true,
             },
             renameProvider: { prepareProvider: true },

@@ -39,14 +39,13 @@ import {
   type DewLanguageEngine,
 } from './wasm-compiler';
 import {
-  BUILTIN_COMPLETIONS,
-  BUILTIN_DOCS,
-  BUILTIN_SIGNATURES,
-  DIAGNOSTIC_MESSAGES,
-  SEMANTIC_TOKEN_MODIFIERS,
-  SEMANTIC_TOKEN_TYPES,
-  cleanDocComment,
-  formatHoverContent,
+  formatHoverMarkdown,
+  getBuiltinCompletion,
+  getBuiltinSignature,
+  getCodeActionForDiagnostic,
+  getDiagnosticMeta,
+  getRenameErrorMessage,
+  getSemanticTokenLegend,
   splitSignatureParams,
 } from '../../../../editors/vscode/server/dew-metadata.mjs';
 import { buildPlaygroundPrelude } from './prelude';
@@ -112,6 +111,7 @@ function declKindToCompletionKind(kind: number): monaco.languages.CompletionItem
     case 3:
       return monaco.languages.CompletionItemKind.Enum;
     case 4:
+    case 26:
       return monaco.languages.CompletionItemKind.TypeParameter;
     case 7:
       return monaco.languages.CompletionItemKind.Field;
@@ -149,6 +149,7 @@ function declKindToSymbolKind(kind: number): monaco.languages.SymbolKind {
 }
 
 let dewRegistered = false;
+let semanticTokensRegistered = false;
 let dewEngine: DewLanguageEngine | null = null;
 
 function singleView(model: monaco.editor.ITextModel) {
@@ -344,21 +345,6 @@ function registerDewLanguageOnce() {
     },
   });
 
-  // 1. Semantic Tokens (live semantic coloring from dew-language.wasm)
-  monaco.languages.registerDocumentSemanticTokensProvider('dew', {
-    getLegend: () => ({
-      tokenTypes: SEMANTIC_TOKEN_TYPES,
-      tokenModifiers: SEMANTIC_TOKEN_MODIFIERS,
-    }),
-    provideDocumentSemanticTokens(model) {
-      if (!dewEngine) return null;
-      const { source, starts, ends } = singleView(model);
-      const raw = dewEngine.query_semantic_tokens(source, starts, ends, 0);
-      return { data: Uint32Array.from(raw) };
-    },
-    releaseDocumentSemanticTokens() {},
-  });
-
   // 2. Hover
   monaco.languages.registerHoverProvider('dew', {
     provideHover(model, position) {
@@ -372,14 +358,12 @@ function registerDewLanguageOnce() {
       if (!res.found) return null;
       const name = sliceBytes(sourceBytes, res.name_start, res.name_end);
       const sig = sliceBytes(sourceBytes, res.sig_start, res.sig_end);
-      const doc = cleanDocComment(sliceBytes(sourceBytes, res.doc_start, res.doc_end));
-      const { codeBlock, extraDoc } = formatHoverContent(res.kind, name, sig, doc);
+      const rawDoc = sliceBytes(sourceBytes, res.doc_start, res.doc_end);
+      const markdown = formatHoverMarkdown(dewEngine, res.kind, name, sig, rawDoc);
 
-      const contents: monaco.IMarkdownString[] = [{ value: `\`\`\`dew\n${codeBlock}\n\`\`\`` }];
-      if (extraDoc) contents.push({ value: extraDoc });
       return {
         range: toMonacoRange(res.range_start_line, res.range_start_col, res.range_end_line, res.range_end_col),
-        contents,
+        contents: [{ value: markdown }],
       };
     },
   });
@@ -402,7 +386,6 @@ function registerDewLanguageOnce() {
         startColumn: word.startColumn,
         endColumn: word.endColumn,
       };
-      const prefixLower = word.word.toLowerCase();
       const suggestions: monaco.languages.CompletionItem[] = [];
       const seen = new Set<string>();
 
@@ -415,14 +398,13 @@ function registerDewLanguageOnce() {
         let sortTier = '1_';
         let docText: string | undefined;
         if (bid > 0) {
-          const entry = BUILTIN_COMPLETIONS[bid];
+          const entry = getBuiltinCompletion(dewEngine, bid);
           if (!entry) continue;
-          label = entry[0];
-          monacoKind = lspKindToMonacoCompletion(entry[1]);
-          detail = entry[2];
-          if (prefixLower && !label.toLowerCase().startsWith(prefixLower)) continue;
+          label = entry.label;
+          monacoKind = lspKindToMonacoCompletion(entry.kind);
+          detail = entry.detail;
           sortTier = bid >= 101 && bid <= 125 ? '0_' : '2_';
-          docText = BUILTIN_DOCS[label] || BUILTIN_DOCS[`#${label}`];
+          docText = entry.doc || undefined;
         } else {
           label = sliceBytes(sourceBytes, raw[i + 1], raw[i + 2]);
           detail = sliceBytes(sourceBytes, raw[i + 3], raw[i + 4]);
@@ -458,14 +440,17 @@ function registerDewLanguageOnce() {
       });
       if (!res.found) return null;
       const name = sliceBytes(sourceBytes, res.name_start, res.name_end);
-      const label = sliceBytes(sourceBytes, res.sig_start, res.sig_end) || BUILTIN_SIGNATURES[name] || '';
+      const sigSlice = sliceBytes(sourceBytes, res.sig_start, res.sig_end);
+      const builtinSig = !sigSlice && name ? getBuiltinSignature(dewEngine, name) : { label: '', doc: '' };
+      const label = sigSlice || builtinSig.label;
       if (!label) return null;
-      const params = splitSignatureParams(label);
+      const params = splitSignatureParams(dewEngine, label);
       return {
         value: {
           signatures: [
             {
               label,
+              documentation: builtinSig.doc ? { value: builtinSig.doc } : undefined,
               parameters: params.map((p) => ({ label: p })),
             },
           ],
@@ -658,7 +643,7 @@ function registerDewLanguageOnce() {
         newName,
       );
       if (raw.length === 0 || raw[0] !== 0) {
-        return { edits: [], rejectReason: `Cannot rename symbol to "${newName}"` };
+        return { edits: [], rejectReason: getRenameErrorMessage(dewEngine, raw[0] ?? 1, newName) };
       }
       const edits: monaco.languages.IWorkspaceTextEdit[] = [];
       for (let i = 1; i + 4 < raw.length; i += 5) {
@@ -694,37 +679,46 @@ function registerDewLanguageOnce() {
     },
   });
 
-  // 11. Quick Fixes (E009 comma -> semicolon)
+  // 11. Quick Fixes (backed by dew-language.wasm)
   monaco.languages.registerCodeActionProvider('dew', {
     provideCodeActions(model, _range, context) {
+      if (!dewEngine) return { actions: [], dispose() {} };
       const actions: monaco.languages.CodeAction[] = [];
+      const lineCount = model.getLineCount();
       for (const marker of context.markers) {
         const code = typeof marker.code === 'string' ? marker.code : marker.code?.value;
-        if (code === 'E009') {
-          actions.push({
-            title: 'Replace `,` with `;`',
-            kind: 'quickfix',
-            isPreferred: true,
-            diagnostics: [marker],
-            edit: {
-              edits: [
-                {
-                  resource: model.uri,
-                  textEdit: {
-                    range: {
-                      startLineNumber: marker.startLineNumber,
-                      startColumn: marker.startColumn,
-                      endLineNumber: marker.endLineNumber,
-                      endColumn: marker.endColumn,
-                    },
-                    text: ';',
-                  },
-                  versionId: model.getVersionId(),
+        if (!code) continue;
+        const lineText = marker.startLineNumber >= 1 && marker.startLineNumber <= lineCount
+          ? model.getLineContent(marker.startLineNumber)
+          : '';
+        const fix = getCodeActionForDiagnostic(dewEngine, lineText, lineCount, code, {
+          start: { line: marker.startLineNumber - 1, character: marker.startColumn - 1 },
+          end: { line: marker.endLineNumber - 1, character: marker.endColumn - 1 },
+        });
+        if (!fix) continue;
+        actions.push({
+          title: fix.title,
+          kind: 'quickfix',
+          isPreferred: fix.preferred,
+          diagnostics: [marker],
+          edit: {
+            edits: [
+              {
+                resource: model.uri,
+                textEdit: {
+                  range: toMonacoRange(
+                    fix.range.start.line,
+                    fix.range.start.character,
+                    fix.range.end.line,
+                    fix.range.end.character,
+                  ),
+                  text: fix.newText,
                 },
-              ],
-            },
-          });
-        }
+                versionId: model.getVersionId(),
+              },
+            ],
+          },
+        });
       }
       return { actions, dispose() {} };
     },
@@ -1070,11 +1064,7 @@ export async function mountDewMonaco(options: {
     const markers: monaco.editor.IMarkerData[] = [];
     const nextLsp: DiagnosticEntry[] = [];
     for (let i = 0; i + 6 < raw.length; i += 7) {
-      const codeNum = raw[i + 6];
-      const [codeStr, message] = DIAGNOSTIC_MESSAGES[codeNum] || [
-        `E${String(codeNum).padStart(3, '0')}`,
-        'Analysis error',
-      ];
+      const [codeStr, message] = getDiagnosticMeta(dewEngine, raw[i + 6]);
       const sev = raw[i + 5];
       const isWarn = sev === 2;
       const monacoSev = isWarn ? monaco.MarkerSeverity.Warning : monaco.MarkerSeverity.Error;
@@ -1149,6 +1139,20 @@ export async function mountDewMonaco(options: {
   loadLanguageEngine()
     .then((engine) => {
       dewEngine = engine;
+      if (!semanticTokensRegistered) {
+        semanticTokensRegistered = true;
+        const legend = getSemanticTokenLegend(engine);
+        monaco.languages.registerDocumentSemanticTokensProvider('dew', {
+          getLegend: () => legend,
+          provideDocumentSemanticTokens(m) {
+            if (!dewEngine) return null;
+            const { source, starts, ends } = singleView(m);
+            const raw = dewEngine.query_semantic_tokens(source, starts, ends, 0);
+            return { data: Uint32Array.from(raw) };
+          },
+          releaseDocumentSemanticTokens() {},
+        });
+      }
       refreshDiagnostics();
       // Force semantic tokens & inlay hints refresh once Wasm engine comes online
       editor.setModel(model);
