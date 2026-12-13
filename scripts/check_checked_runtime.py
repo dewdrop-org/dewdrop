@@ -96,22 +96,21 @@ def verify_ref_hoist_and_cold_traps(args, target, obj, subdir):
             assert "dd_numeric_trap" not in hot and "dd_trap" not in hot, f"{target}/{sym}: inline trap in hot path:\n{hot}"
             assert "dd_numeric_trap" in cold or "dd_trap" in cold, f"{target}/{sym}: expected outlined trap in cold tail:\n{cold}"
 
-    if target == "x86_64":
-        objcopy = shutil.which("objcopy") or shutil.which("llvm-objcopy")
-        if objcopy:
-            rel_o = subdir / "ref_hoist_rel.o"
-            dbg_o = subdir / "ref_hoist_dbg.o"
-            with rel_o.open("wb") as stream:
-                subprocess.run((args.dew, f"-Dtarget={target}", "--opt=release", FIXTURES / REF_HOIST_PROBE),
-                               check=True, cwd=ROOT, stdout=stream, timeout=120)
-            with dbg_o.open("wb") as stream:
-                subprocess.run((args.dew, f"-Dtarget={target}", "--opt=release", "--debug-info=full", FIXTURES / REF_HOIST_PROBE),
-                               check=True, cwd=ROOT, stdout=stream, timeout=120)
-            rel_txt = subdir / "ref_hoist_rel.text"
-            dbg_txt = subdir / "ref_hoist_dbg.text"
-            execute(objcopy, "-O", "binary", "-j", ".text", rel_o, rel_txt)
-            execute(objcopy, "-O", "binary", "-j", ".text", dbg_o, dbg_txt)
-            assert rel_txt.read_bytes() == dbg_txt.read_bytes(), "OP_DEBUG drift: --opt=release --debug-info=full .text differs from --opt=release"
+    objcopy = shutil.which("llvm-objcopy") or (shutil.which("objcopy") if target == "x86_64" else None)
+    if objcopy:
+        rel_o = subdir / "ref_hoist_rel.o"
+        dbg_o = subdir / "ref_hoist_dbg.o"
+        with rel_o.open("wb") as stream:
+            subprocess.run((args.dew, f"-Dtarget={target}", "--opt=release", FIXTURES / REF_HOIST_PROBE),
+                           check=True, cwd=ROOT, stdout=stream, timeout=120)
+        with dbg_o.open("wb") as stream:
+            subprocess.run((args.dew, f"-Dtarget={target}", "--opt=release", "--debug-info=full", FIXTURES / REF_HOIST_PROBE),
+                           check=True, cwd=ROOT, stdout=stream, timeout=120)
+        rel_txt = subdir / "ref_hoist_rel.text"
+        dbg_txt = subdir / "ref_hoist_dbg.text"
+        execute(objcopy, "-O", "binary", "-j", ".text", rel_o, rel_txt)
+        execute(objcopy, "-O", "binary", "-j", ".text", dbg_o, dbg_txt)
+        assert rel_txt.read_bytes() == dbg_txt.read_bytes(), f"{target}: OP_DEBUG drift: --opt=release --debug-info=full .text differs from --opt=release"
 
 
 def check_native_target(args, work, runtime, target):
@@ -161,6 +160,30 @@ def check_native_target(args, work, runtime, target):
             if fixture == REF_HOIST_PROBE:
                 for mode in ("trap", "callback-trap"):
                     verify_process((*command, mode), 70, stderr=EXPIRED)
+                # Also verify native straight-line stale Ref<U64> and Ref<U8> deterministic traps.
+                straight_src = subdir / "stale_straight.dew"
+                straight_src.write_text(
+                    "fn stale64() -> Ref<U64> { let a: Array<U64> = [1u64, 2u64]; &a[0u32] }\n"
+                    "fn stale8() -> Ref<U8> { let a: Array<U8> = [1u8, 2u8]; &a[0u32] }\n"
+                    "fn use64(r: Ref<U64>) -> U64 { let a = ref_get(r); let b = ref_get(r); let _ = ref_set(r, a + b); ref_get(r) }\n"
+                    "fn use8(r: Ref<U8>) -> U8 { let a = ref_get(r); let b = ref_get(r); let _ = ref_set(r, a + b); ref_get(r) }\n"
+                    "pub fn run(mode: U32) -> U32 {\n"
+                    "    if mode == 1u32 { let r = stale64(); let _ = use64(r); return 0u32; }\n"
+                    "    if mode == 2u32 { let r = stale8(); let _ = use8(r); return 0u32; }\n"
+                    "    let a64: Array<U64> = [3u64]; let a8: Array<U8> = [4u8];\n"
+                    "    assert(use64(&a64[0u32]) == 6u64 && use8(&a8[0u32]) == 8u8); 0u32\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                straight_o = subdir / "stale_straight.o"
+                straight_bin = subdir / "stale_straight"
+                compile_application(args, straight_src, target, straight_o)
+                execute(*dewlink_command(f"linux-{target}", straight_o, straight_bin,
+                                         "--clang", args.clang, "--lld", args.lld, *runtime))
+                s_cmd = (*launcher, straight_bin)
+                verify_process(s_cmd, 0, b"")
+                for mode in ("trap", "callback-trap"):
+                    verify_process((*s_cmd, mode), 70, stderr=EXPIRED)
     return f"linux-{target}: compiled and linked" + (", executed" if emulator is not None else "")
 
 

@@ -418,6 +418,21 @@ fn ref_aliasing_push(r: Ref<U32>, xs: Ref<Array<U32>>) -> U32 {
     ref_get(r)
 }
 
+fn id_u32(x: U32) -> U32 { x + 1u32 }
+
+fn ref_indirect_call(r: Ref<U32>, cb: fn(U32) -> U32) -> U32 {
+    let a = ref_get(r);
+    let b = cb(a);
+    let _ = ref_set(r, b);
+    ref_get(r)
+}
+
+fn view_open_elem(xs: Ref<Array<U32>>) -> U32 {
+    let r = &xs[0u32];
+    let n = xs.length;
+    ref_get(r) + n
+}
+
 fn view_two_loops(xs: Ref<Array<U32>>, ys: Ref<Array<U32>>) -> U32 {
     let n = xs.length;
     var s = 0u32;
@@ -437,7 +452,8 @@ fn view_two_loops(xs: Ref<Array<U32>>, ys: Ref<Array<U32>>) -> U32 {
 pub fn entry(n: U32) -> U32 {
     let a: Array<U32> = [1u32, 2u32, 3u32];
     let r = &a[0u32];
-    ref_loop(r, n) + ref_straight(r) + ref_aliasing_push(r, &a) + view_two_loops(&a, &a)
+    ref_loop(r, n) + ref_straight(r) + ref_aliasing_push(r, &a) +
+        ref_indirect_call(r, id_u32) + view_open_elem(&a) + view_two_loops(&a, &a)
 }
 """.lstrip(),
         encoding="utf-8",
@@ -463,6 +479,14 @@ pub fn entry(n: U32) -> U32 {
     alias_sec = section("ref_aliasing_push")
     assert "  guard.ref $1 ;; hoisted\n" not in alias_sec, alias_sec
     assert alias_sec.count("  guard.ref $1 ;; implicit\n") == 3, alias_sec
+
+    ind_sec = section("ref_indirect_call")
+    assert "  guard.ref $1 ;; hoisted\n" not in ind_sec, ind_sec
+    assert ind_sec.count("  guard.ref $1 ;; implicit\n") == 3, ind_sec
+
+    open_sec = section("view_open_elem")
+    assert "  guard.handle $1 ;; hoisted\n" not in open_sec, open_sec
+    assert "  guard.handle $1 ;; implicit\n" in open_sec, open_sec
 
     view_sec = section("view_two_loops")
     assert "  guard.handle $1 ;; hoisted\n" in view_sec, view_sec
