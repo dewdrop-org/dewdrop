@@ -139,6 +139,62 @@ fast_entry dd_view_probe
 slow_tail dd_view_probe
 
 .p2align 2
+fast_entry dd_get
+    context .Lslow_dd_get
+    lwu t1, 0(t0)
+    slli t2, a0, 32
+    srli t2, t2, 32
+    bgeu t2, t1, .Lslow_dd_get
+    slli t2, t2, 5
+    addi t0, t0, 512
+    add t0, t0, t2
+    lw t4, 4(t0)
+    slli t4, t4, 34
+    bltz t4, .Lslow_dd_get
+    lwu t1, 0(t0)
+    slli t3, a1, 32
+    srli t3, t3, 32
+    bgeu t3, t1, .Lslow_dd_get
+    ld t2, 16(t0)
+    slli t3, t3, 2
+    add t2, t2, t3
+    lw a0, 0(t2)
+    ret
+slow_tail dd_get
+
+.p2align 2
+fast_entry dd_set
+    context .Lslow_dd_set
+    lwu t1, 0(t0)
+    slli t2, a0, 32
+    srli t2, t2, 32
+    bgeu t2, t1, .Lslow_dd_set
+    slli t2, t2, 5
+    addi t0, t0, 512
+    add t0, t0, t2
+    lw t4, 4(t0)
+    slli t4, t4, 34
+    bltz t4, .Lslow_dd_set
+    lwu t1, 0(t0)
+    slli t3, a1, 32
+    srli t3, t3, 32
+    bgeu t3, t1, .Lslow_dd_set
+    ld t2, 16(t0)
+    slli t3, t3, 2
+    add t2, t2, t3
+    sw a2, 0(t2)
+    mv a0, a2
+    ret
+slow_tail dd_set
+
+passthrough dd_push
+passthrough dd_array_length
+passthrough dd_slot_probe
+passthrough dd_borrow_array
+passthrough dd_ref_get
+passthrough dd_ref_set
+
+.p2align 2
 fast_entry ds_compiler_reset_words
     slot .Lslow_ds_compiler_reset_words
     lw t4, 4(t0)

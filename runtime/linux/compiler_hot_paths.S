@@ -119,6 +119,169 @@ fast_entry dd_view_probe
 slow_tail dd_view_probe
 
 .p2align 4
+fast_entry dd_get
+    context .Lslow_dd_get
+    cmp (%r10), %edi
+    jae .Lslow_dd_get
+    mov %edi, %eax
+    shl $5, %eax
+    lea 512(%r10,%rax), %r10
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_dd_get
+    cmp (%r10), %esi
+    jae .Lslow_dd_get
+    mov %esi, %esi
+    mov 16(%r10), %rax
+    mov (%rax,%rsi,4), %eax
+    ret
+slow_tail dd_get
+
+.p2align 4
+fast_entry dd_set
+    context .Lslow_dd_set
+    cmp (%r10), %edi
+    jae .Lslow_dd_set
+    mov %edi, %eax
+    shl $5, %eax
+    lea 512(%r10,%rax), %r10
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_dd_set
+    cmp (%r10), %esi
+    jae .Lslow_dd_set
+    mov %esi, %esi
+    mov 16(%r10), %rax
+    mov %edx, (%rax,%rsi,4)
+    mov %edx, %eax
+    ret
+slow_tail dd_set
+
+.p2align 4
+fast_entry dd_push
+    context .Lslow_dd_push
+    cmp (%r10), %edi
+    jae .Lslow_dd_push
+    mov %edi, %eax
+    shl $5, %eax
+    lea 512(%r10,%rax), %r10
+    mov 4(%r10), %ecx
+    testl $0x80000000, %ecx
+    jz .Lslow_dd_push
+    testl $0x20000000, %ecx
+    jnz .Lslow_dd_push
+    mov (%r10), %eax
+    cmp 12(%r10), %eax
+    jae .Lslow_dd_push
+    mov 16(%r10), %rcx
+    mov %esi, (%rcx,%rax,4)
+    lea 1(%rax), %ecx
+    mov %ecx, (%r10)
+    ret
+slow_tail dd_push
+
+.p2align 4
+fast_entry dd_array_length
+    context .Lslow_dd_array_length
+    cmp (%r10), %edi
+    jae .Lslow_dd_array_length
+    mov %edi, %eax
+    shl $5, %eax
+    mov 512(%r10,%rax), %eax
+    ret
+slow_tail dd_array_length
+
+.p2align 4
+fast_entry dd_slot_probe
+    context .Lslow_dd_slot_probe
+    cmp (%r10), %edi
+    jae .Lslow_dd_slot_probe
+    mov %edi, %eax
+    shl $5, %eax
+    lea 512(%r10,%rax), %rax
+    ret
+slow_tail dd_slot_probe
+
+.p2align 4
+fast_entry dd_borrow_array
+    context .Lslow_dd_borrow_array
+    cmp (%r10), %edi
+    jae .Lslow_dd_borrow_array
+    mov %edi, %eax
+    shl $5, %eax
+    lea 512(%r10,%rax), %r10
+    mov 4(%r10), %ecx
+    testl $0x80000000, %ecx
+    jz .Lslow_dd_borrow_array
+    mov %ecx, %edx
+    and $0x00ffffff, %edx
+    mov $1, %r11d
+    test %edx, %edx
+    cmove %r11d, %edx
+    and $0xa0000000, %ecx
+    or $0x40000000, %ecx
+    or %edx, %ecx
+    mov %ecx, 4(%r10)
+    shl $8, %edx
+    or %edi, %edx
+    mov %edx, %ecx
+    not %ecx
+    mov %ecx, 8(%r10)
+    mov %edx, %eax
+    shl $32, %rax
+    mov $0xffffffff, %ecx
+    or %rcx, %rax
+    ret
+slow_tail dd_borrow_array
+
+.p2align 4
+fast_entry dd_ref_get
+    context .Lslow_dd_ref_get
+    mov %rdi, %rax
+    shr $32, %rax
+    mov %eax, %r11d
+    and $255, %r11d
+    shl $5, %r11d
+    lea 512(%r10,%r11), %r10
+    not %eax
+    test %eax, %eax
+    jz .Lslow_dd_ref_get
+    cmp %eax, 8(%r10)
+    jne .Lslow_dd_ref_get
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_dd_ref_get
+    cmp (%r10), %edi
+    jae .Lslow_dd_ref_get
+    mov %edi, %ecx
+    mov 16(%r10), %rax
+    mov (%rax,%rcx,4), %eax
+    ret
+slow_tail dd_ref_get
+
+.p2align 4
+fast_entry dd_ref_set
+    context .Lslow_dd_ref_set
+    mov %rdi, %rax
+    shr $32, %rax
+    mov %eax, %r11d
+    and $255, %r11d
+    shl $5, %r11d
+    lea 512(%r10,%r11), %r10
+    not %eax
+    test %eax, %eax
+    jz .Lslow_dd_ref_set
+    cmp %eax, 8(%r10)
+    jne .Lslow_dd_ref_set
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_dd_ref_set
+    cmp (%r10), %edi
+    jae .Lslow_dd_ref_set
+    mov %edi, %ecx
+    mov 16(%r10), %rax
+    mov %esi, (%rax,%rcx,4)
+    mov %esi, %eax
+    ret
+slow_tail dd_ref_set
+
+.p2align 4
 fast_entry ds_compiler_reset_words
     slot .Lslow_ds_compiler_reset_words
     testl $0x20000000, 4(%r10)
