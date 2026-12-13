@@ -199,7 +199,7 @@ Release debug builds emit byte-identical executable sections to `--debug-info=no
 
 ### 4.6 Debugging the Self-Hosted Compiler (`self_host/`)
 
-Build a debuggable `dewdrop-dew` that retains original `self_host/*.dew` paths:
+Build a debuggable `dewdrop-dew` that retains original `self_host/` paths:
 
 ```sh
 build/dew self-host linux-x86_64 build/debug/dewdrop-dew \

@@ -46,7 +46,7 @@ From the repository root, run:
 just self-host
 ```
 
-This builds `build/dewdrop-dew` — the **self-hosted Dew compiler** (70 files in `self_host/*.dew`) — through a 3-stage fixed point (`seed -> stage1 -> stage2 -> stage3`, verifying byte-identical `stage2 == stage3`) and links it as a standalone native executable.
+This builds `build/dewdrop-dew` — the **self-hosted Dew compiler** (81 files across `self_host/00_schema/`..`40_driver/`) — through a 3-stage fixed point (`seed -> stage1 -> stage2 -> stage3`, verifying byte-identical `stage2 == stage3`) and links it as a standalone native executable.
 
 > **Tip:** Add the repository root to your `PATH` (or invoke `./dew`) so you can run the `dew` CLI directly. Release archives ship the `dew` wrapper (and `dew.cmd` on Windows) alongside `dewdrop`.
 
@@ -230,7 +230,7 @@ Dewdrop also ships a zero-AST streaming formatter and a statistical benchmark ru
 
 ## 7. Compiler & Tooling Binaries
 
-From a source checkout, `just self-host` builds `build/dewdrop-dew` (70 files in `self_host/*.dew`) and `just tools` builds the standalone CLI suite (`dew`, `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `dewbug`, `dewdis`, and Linux `dewpkg`).
+From a source checkout, `just self-host` builds `build/dewdrop-dew` (81 files across `self_host/00_schema/`..`40_driver/`) and `just tools` builds the standalone CLI suite (`dew`, `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `dewbug`, `dewdis`, and Linux `dewpkg`).
 
 For everyday development, invoke everything through `./dew` (or installed `dew`):
 - `dew build` / `dew run` / `dew compile` / `dew check` — automatically resolve stdlib modules, discover `dew.json` projects, and apply on-demand runtime linking + executable dead-function elimination.

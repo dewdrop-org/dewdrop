@@ -2,7 +2,7 @@
 """Platform, developer toolchain, multi-core spawn/join, and code-density benchmarks.
 
 Measures:
-  1. `dewfmt` zero-AST streaming formatter throughput (3.14 MiB `self_host/*.dew`)
+  1. `dewfmt` zero-AST streaming formatter throughput (`self_host/` sources)
   2. `dewlink` pure-Dew ELF64 linker speed & RSS (linking `self_host` object)
   3. Multi-core `spawn`/`join` 4-way parallel fan-out scaling (direct, 0/1/2/4 workers)
   4. `llvm-objdump` RV64 vs x86-64 instruction-mix telemetry on `opt_passes_bench.dew`
