@@ -188,13 +188,18 @@ offline example.
 
 | Task | Command |
 | --- | --- |
-| **Format code** | `dew fmt hello.dew` *(add `--check` for CI; the macOS and Windows packages use Node.js for the bundled Wasm formatter)* |
+| **Build & run (cached)** | `dew run hello.dew` *(auto-resolves stdlib modules; pass `--` to forward program args)* |
+| **Build native / WASI / JS** | `dew build -o hello hello.dew` / `dew build -Dtarget=wasm-js -o dist/app app.dew` |
+| **Type-check only** | `dew check hello.dew` |
+| **Format code** | `dew fmt hello.dew` *(add `--check` for CI; macOS and Windows archives use Node.js for the bundled Wasm formatter)* |
 | **Run tests** | `dew test` *(auto-discovers `src/**/*.dew` and `tests/**/*.dew`)* |
 | **Run benchmarks** | `dew bench` *(runs `bench "..." { ... }` blocks with `black_box`)* |
-| **Build JS/TS ESM bundle** | `dew build -Dtarget=wasm-js -o dist/app app.dew` |
+| **Debug natively** | `dew debug` *(launches the 100% self-hosted zero-libc `dewbug` DAP debugger)* |
+| **Inspect SSA IR** | `dew dump ir hello.dew` *(add `--guards` or `--no-optimize`)* |
 | **Compile object** | `dew compile -o app.o app.dew` *(auto-resolves stdlib; add `--no-auto-stdlib` to opt out)* |
 
-Editor support (TextMate syntax highlighting, Wasm-backed LSP, formatting, and integrated debugging via `dewbug`) lives in [`editors/vscode/`](editors/vscode/).
+Editor support (TextMate syntax highlighting, Wasm-backed LSP, formatting, and integrated native debugging via `dewbug`) lives in [`editors/vscode/`](editors/vscode/).
+Other standalone binaries shipped with the toolchain include `dewlink` (linker with bare-metal `--os none` support), `dewdis` (ELF/Wasm disassembler), and Linux `dewpkg` (`dew install`).
 
 ---
 

@@ -1,13 +1,16 @@
 # Dew self-hosted compiler
 
-The implementation under `self_host/` compiles Dew to WebAssembly
-(`wasm32-wasi`, `wasm32-unknown`, `wasm32-js`) and to relocatable x86-64,
-AArch64, and RV64 ELF64 objects. The bootstrap compiler, built with unchanged
-Goose, generates the first native executable. Dew then compiles its full source
-into the objects used by the native and WASI rebuild checks. The rebuilt
-compilers reproduce the module and native objects byte for byte. On native
-Linux x86-64, `just self-host` installs the Dew-built executable after comparing
-two consecutive Dew-built stages byte for byte.
+The implementation under `self_host/` (70 files listed in `self_host/sources.txt`)
+compiles Dew to WebAssembly (`wasm32-wasi`, `wasm32-unknown`, `wasm32-js`) and
+to relocatable x86-64, AArch64, and RV64 ELF64 objects. The former Goose Stage-0
+bootstrap was retired after `v0.1.0` (preserved at tag `bootstrap-goose-final`).
+Today `just self-host` builds `build/dewdrop-dew` directly from a seed Dewdrop
+binary (`DEW_SEED_COMPILER`, an existing local/installed `dewdrop`, or the latest
+verified GitHub release fetched by `scripts/install.sh`). On native Linux x86-64,
+`just self-host` runs a 3-stage fixed point (`seed -> stage1 -> stage2 -> stage3`),
+verifying `cmp stage2 stage3` byte for byte before installing `build/dewdrop-dew`.
+The rebuilt native and WASI compilers reproduce all fixture modules and native
+objects byte for byte under `just check-self-host-native-rebuild`.
 
 ```sh
 mise install
@@ -64,7 +67,7 @@ and the appropriate platform from `linux-x86_64`, `linux-aarch64`,
 `linux-riscv64`, `macos-aarch64`, `macos-x86_64`, and `windows-x86_64`.
 
 To measure the native Linux self-build with the same Wasm target as the parity
-check, run this after `just check-self-host-native-rebuild` with Goose and the Dew runtime.
+check, run this after `just check-self-host-native-rebuild`:
 
 ```sh
 cc -O2 scripts/measure_process.c -o build/measure-process
@@ -79,27 +82,58 @@ The [retained-tape scaling benchmark](retained-tape-scaling.md) generates up to
 16,384 input-dependent public routines and records raw wall-time and peak-RSS
 samples for both Wasm and x86-64 emission.
 
-## Shared mid-end and backend discipline
+## Shared mid-end, 4-phase backward emitters, and IR verification
 
 Target-independent SSA optimizations live in the shared Tape IR mid-end
-(`self_host/native_ssa_opt.dew`) and scalar planner (`plan_scalar_with_debug`
-in `self_host/scalar_tape.dew`), gated by a single packed `TargetProfile`
-(`TPROF_*` capability/profitability flags and vector width). Shared passes —
-including dominating load/length CSE and store-to-load forwarding
-(`native_cse_dominating_loads`), nested/outer-loop LICM and affine IVSR
-(`native_loop_licm_ivsr`), pure diamond if-conversion (`native_ifconv_diamonds`),
-demanded SIMD lane elimination (`native_elim_dead_simd_lanes`), integer
-reinterpret aliasing (`native_alias_int_reinterprets`), local CSE, and
-range-proven mask elision — run across x86-64, AArch64, RV64, and Wasm32
-wherever `TargetProfile` enables them.
+(`self_host/native_ssa_opt.dew`), post-frontend normalizer
+(`self_host/tape_normalize.dew`), recursive optimizer (`self_host/recur_opt.dew`),
+last-use copy elider (`self_host/copy_elision.dew`), and scalar planner
+(`plan_scalar_with_debug` in `self_host/scalar_tape.dew`), gated by a single
+packed `TargetProfile` (`TPROF_*` capability/profitability flags and vector
+width). Shared passes — including dominating load/length CSE and store-to-load
+forwarding (`native_cse_dominating_loads`), nested/outer-loop LICM and affine
+IVSR (`native_loop_licm_ivsr`), pure diamond if-conversion
+(`native_ifconv_diamonds`), demanded SIMD lane elimination
+(`native_elim_dead_simd_lanes`), integer reinterpret aliasing
+(`native_alias_int_reinterprets`), local CSE, range-proven mask elision,
+interprocedural return-fact ranges & array min-length propagation
+(`self_host/return_facts.dew`), tail-call optimization / shrink-wrapping /
+1-level self-inlining (`self_host/recur_opt.dew`), and CFG liveness-based
+`OP_OBJECT_COPY` elision (`self_host/copy_elision.dew`) — run across x86-64,
+AArch64, RV64, and Wasm32 wherever `TargetProfile` enables them.
+
+- **Unified 4-ISA `VEC_PLAN` auto-vectorization:** `self_host/vec_loop_plan.dew`
+  and `self_host/vec_idioms.dew` produce validated target-neutral `VEC_PLAN`
+  tables (see [`docs/internals/vec-plan-ir.md`](internals/vec-plan-ir.md))
+  consumed by thin, strictly backend-isolated emitters for all four ISAs:
+  `self_host/x86_vec_emit.dew` (AVX2/FMA + SSE2), `self_host/aarch64_vec_emit.dew`
+  (128-bit NEON), `self_host/rv64_vec_emit.dew` (VLEN-agnostic RVV 1.0 under
+  `-Drvv=true`), and `self_host/wasm_vec_emit.dew` (128-bit Wasm `v128` SIMD).
+- **4-phase backward native emitters across all 3 native ISAs:** All legacy
+  forward native emitters have been deleted. Code generation for x86-64
+  (`self_host/x86_backward.dew` at 100% coverage, supported by `x86_abi.dew`
+  and `x86_peepholes.dew`), AArch64 (`self_host/aarch64_backward.dew`), and
+  RV64 (`self_host/rv64_backward.dew` with Belady's MIN and 1-step forwarding)
+  uses the 4-phase backward architecture with loop-depth (`10^depth`) spill
+  weighting in `self_host/seg_liveness.dew`.
+- **Opt-in SSA IR verifier & differential fuzzing:** Pass `--verify-ir` or
+  `--verify-after-each-pass` to run `self_host/verify_ir.dew` across pipeline
+  and pass boundaries (checking dominance, SSA types, normalized-stage
+  invariants, zero surviving `OP_DEBUG` rows post-normalization, liveness, and
+  homing). Run `just check-fuzz` (`build/dewfuzz`) and `just check-tape-fuzz`
+  (`build/dewtapefuzz` targeting `--tape-ir` via `self_host/tape_loader.dew`)
+  for deterministic 4-target differential fuzzing across x86-64, AArch64, RV64,
+  and `wasm32-wasi`.
 
 **Backend discipline:** New optimizations belong in the shared Tape IR
 (`self_host/native_ssa_opt.dew`) gated by `TargetProfile` (`TPROF_*`) first;
 add ISA-specific lowering in a target emitter only when a measured benchmark
-demonstrates a clear need. Any mid-end pass that inserts, deletes, or reorders
-tape rows must update the parallel debug side-table (`dbg` via
-`debug_side_remap`) so `--opt=release --debug-info=full` keeps byte-identical
-`.text` to `--opt=release` on every native target.
+demonstrates a clear need. Cross-backend boundaries are enforced by
+`just check-backend-isolation` and IR schema constants by `just check-ir-schema`.
+Any mid-end pass that inserts, deletes, or reorders tape rows must update the
+parallel debug side-table (`dbg` via `debug_side_remap` in
+`self_host/debug_tape.dew`) so `--opt=release --debug-info=full` keeps
+byte-identical `.text` to `--opt=release` on every native target.
 
 ## Native register diagnostics
 
@@ -107,8 +141,9 @@ Both options are off by default. They run while the self-hosted compiler emits
 native code and send diagnostics to stderr. Successful compilations emit the
 same object bytes with either option enabled.
 
-- `-Dclobber=true` checks x86-64 register assignments for overlapping live
-  values in general-purpose and XMM registers and for values left in
+- `-Dclobber=true` checks native register assignments (`x86_64`, `aarch64`, and
+  `riscv64`, implemented in `self_host/native_clobber.dew`) for overlapping live
+  values in general-purpose and vector/FP registers and for values left in
   caller-saved registers across calls. A violation names the register and
   gives the function location. The compiler exits with status `1` before
   writing the object.
@@ -198,9 +233,9 @@ build/dewdrop-dew -Dtarget=wasm32-unknown main.dew math.dew > project.wasm
 Use [`extern`](dew-syntax.md#2-module-grammar-and-declarations) for calls to an installed
 package or a host binding. The compiler reserves the `import` keyword.
 
-The Dew compiler's ordered file list is in `self_host/sources.txt`. The Goose
-bootstrap reads a concatenated copy of those files. The rebuild checks compare
-the artifacts from both forms byte for byte.
+The Dew compiler's ordered 70-file manifest lives in `self_host/sources.txt`.
+`just self-host` and `just check-self-host-native-rebuild` compile those files
+directly and compare consecutive native and Wasm stages byte for byte.
 
 ## Compiler coverage
 
@@ -289,13 +324,18 @@ Later fields can use the types inferred from earlier initializers.
 Generic functions specialize on demand from explicit `name::<Type>(...)`
 arguments, value arguments, and expected result types. They share the
 ordinary call ABI, and the compiler keeps at most 256 routine specializations
-per module. An opt-in recursive specialization can invoke itself using the
-same runtime recursion guard as a non-generic routine.
+per module by default (configurable `1..65536` via `-Dmax_specializations=N` or
+`-Dprofile=large`). An opt-in recursive specialization can invoke itself using
+the same runtime recursion guard as a non-generic routine.
 
-`value.method(arg)` calls the free function `method(value, arg)`.
-The receiver is evaluated before the remaining arguments. Dot calls support
-generic inference and explicit type arguments, such as
-`value.method::<U32>(arg)`, and use the same ownership rules as other calls.
+`value.method(arg)` resolves `Type::method` in the receiver's type namespace
+first (unwrapping `&T` / `Ref<T>` and `&Array<T>` / `Ref<Array<T>>`, with
+automatic `T` ↔ `Ref<T>` receiver aliasing) before falling back to the free
+function `method(value, arg)`. The receiver is evaluated before the remaining
+arguments. Dot calls support generic inference and explicit type arguments, such
+as `value.method::<U32>(arg)`, and use the same ownership rules as other calls.
+File-private `local` declarations isolate helpers, constants, statics, and types
+to their declaring source file.
 
 Exhaustive `match` supports scalar cases and nested tuple, struct, and enum
 patterns. Comma-separated alternatives bind the same names and types. An
@@ -315,15 +355,16 @@ store immutable snapshots in the checked arena. A recursive value can
 cross a call without retaining its source scratch frame. Pattern matching
 checks the enclosing tag before following a boxed payload path.
 
-`just check-self-host-native` checks multi-function modules, a 32 MiB comment
-workload that crosses source windows, and a 4,096-term expression against
-artifacts produced by the Goose bootstrap. Its report is
-`build/self-host-measurements.json`. `just check-self-host-rebuild` uses
-Wasmtime's Python package, Binaryen, and `wat2wasm`. It verifies the three
-output formats and saves its artifacts under `build/self-rebuild/`.
-`just check-self-host-native-rebuild` also links the Dew-generated object,
-rebuilds all three outputs with that executable, and runs the native probe.
-The GitHub workflow runs those comparisons with Dew-generated executables on
-all five target runners and saves elapsed time and peak RSS. It also executes
-the baseline SIMD, nested aggregate, generic type and function,
+`just check-self-host-native` runs `build/dewtest self-host-native`, checking
+multi-function modules, a 32 MiB comment workload that crosses source windows,
+and a 4,096-term expression, writing its report to
+`build/self-host-measurements.json`. `just check-self-host-rebuild` runs
+`build/dewtest self-host-native` and `build/dewtest self-host-wasm` (using
+Wasmtime, Binaryen, and `wat2wasm`), verifying the output formats and saving
+artifacts under `build/self-rebuild/`. `just check-self-host-native-rebuild`
+also links the Dew-generated object via `build/dewlink`, rebuilds all outputs
+with that executable, runs the native probes, and checks native floating-point
+effects. The GitHub workflow runs those comparisons with Dew-generated
+executables across target runners and saves elapsed time and peak RSS. It also
+executes the baseline SIMD, nested aggregate, generic type and function,
 growable-array, and dot-call fixtures on each native runner and under Wasmtime.

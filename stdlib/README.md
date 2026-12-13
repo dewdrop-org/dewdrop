@@ -40,9 +40,10 @@ Most stdlib modules (39 of 58) also provide type-namespaced functions and method
   (`U8`/`I8`/`U16`/`I16`/`U32`/`I32`/`U64`/`I64`), checked/saturating integer
   arithmetic, and `u64_mul_hi`.
 - `option.dew`: an optional explicit declaration of the prelude's `Option<T>`.
-- `arrays.dew`: by-reference (`Ref<Array<t>>`) extend, repeat, fill, copy,
+- `arrays.dew`: by-reference (`&Array<t>` / `Ref<Array<t>>`) extend, repeat, fill, copy,
   range-copy, reverse, scalar linear search, and `truncate`/`clear`/`pop`/
-  `swap_remove`/`reserve` helpers for growable arrays.
+  `swap_remove`/`reserve` helpers for growable integer and native `F32`/`F64`
+  arrays (with `Array::*` methods).
 - `bytes.dew`: immutable `String` and zero-copy `Ref<Array<U8>>`/slice equality,
   ordering, case-insensitive comparison, prefix/suffix/search (`bytes_buf_find`),
   ASCII classification and case folding, trim, `split_once`, `replace`, and
@@ -326,9 +327,11 @@ kernels (`runtime/checked/collections_*.dew`):
   longest-prefix matching (`trie_longest_prefix`).
 - `fast_sort.dew` *(requires `types.dew`)*: Linear-time 8-bit LSD Radix Sort
   with skip-pass and small-N insertion fast-paths (`fast_sort_u32/i32/u64/i64`),
-  `O(N)` counting sort (`fast_sort_u8`), branchless binary search returning
-  `SearchResult`, `O(N)` Quickselect `nth_element_u64`/`i64`, `is_sorted`, and
-  in-place `dedup`.
+  `O(N)` counting sort (`fast_sort_u8`), direct IEEE-754 total-order float sorting
+  and search (`sort_f64`/`sort_f32`/`sort_f64_paired`, `is_sorted_f64`/`f32`,
+  `binary_search_f64`/`f32` plus `sort_f64_bits`/`sort_f32_bits`/`sort_f64_bits_paired`),
+  branchless binary search returning `SearchResult`, `O(N)` Quickselect
+  `nth_element_u64`/`i64`, `is_sorted`, and in-place `dedup`.
 - `bloom.dew`: 512-bit cache-line blocked `BloomFilter` (1 cache line per query
   + SIMD `bloom_union`) and zero-allocation 64-bit register `pub opaque` `MiniBloom`.
 

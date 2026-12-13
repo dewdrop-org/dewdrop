@@ -259,8 +259,7 @@ value is returned. The self-hosted compiler supports up to 32 declared
 parameters (at most 31 when returning a dynamic aggregate, since the hidden
 destination uses one ABI slot) and emits a target-aware spill warning when ABI
 parameters exceed the target register count (6 on x86-64, 8 on AArch64 and RV64;
-silent on Wasm). The Goose bootstrap compiler supports at most six declared ABI
-parameters. Names in one parameter list must be distinct.
+silent on Wasm). Names in one parameter list must be distinct.
 `pub fn main` must have no parameters.
 
 `opaque` is permitted only on `struct` and `enum` declarations (optionally
@@ -1472,7 +1471,7 @@ suggestions:
 
 | Resource | Limit |
 | --- | --- |
-| Function parameters | 32 in self-host (spill warning >6 x86-64 / >8 AArch64 & RV64); 6 in bootstrap |
+| Function parameters | 32 (spill warning >6 x86-64 / >8 AArch64 & RV64) |
 | Type parameters or applied type arguments | 6 |
 | Generic function specializations per source file | 256 default (configurable `1..65536` via `-Dmax_specializations=N` or `-Dprofile=...`) |
 | Product fields | 32 |
@@ -1529,12 +1528,13 @@ The following are intentionally outside the profile:
 These exclusions are compatibility commitments. A future feature is not part
 of this profile merely because another Goose-like language has it.
 
-## 13. Current implementation discrepancies and driver extensions
+## 13. Prelude and historical Stage-0 coverage notes
 
-The grammar above describes all implemented profile constructs, but the two
-front ends do not yet accept the same complete set. These differences are
-part of the current implementation contract rather than permission to infer
-new syntax from one parser.
+The former Goose Stage-0 bootstrap (`compiler/`) was retired after `v0.1.0`
+(preserved at tag `bootstrap-goose-final`). Today the self-hosted compiler in
+`self_host/` is the sole Dewdrop compiler; the historical comparison below
+records the remaining Stage-0 grammar items that are intentionally not part of
+the self-hosted language.
 
 ### 13.1 `Option` and `Result` prelude
 
@@ -1549,27 +1549,25 @@ enum Result<t, e> { Ok(t); Err(e) }
 A top-level declaration using either name shadows that prelude name throughout
 the module.
 
-### 13.2 Front-end coverage differences
+### 13.2 Self-hosted vs. retired Stage-0 coverage
 
-The front ends differ in the following constructs and targets.
-
-| Construct or target | Goose bootstrap | Dew self-host |
+| Construct or target | Retired Stage-0 (`bootstrap-goose-final`) | Dew self-host (`self_host/`) |
 | --- | --- | --- |
-| Concrete inherent `impl Type { ... }` | Accepted | No `impl` declaration parser |
+| Concrete inherent `impl Type { ... }` | Accepted | Replaced by type-namespaced `fn Type::name(...)` |
 | Exact `record` and `root` declarations | Accepted | Not parsed |
 | `callback fn`, `extern callback fn`, `const if native`, and native code capabilities | Accepted | Not parsed or lowered as source facilities |
 | Scoped tasks (`spawn` / `join`) | Outside bootstrap grammar | Accepted |
 | `bench` declarations & `black_box` | Outside bootstrap grammar | Accepted (`--bench` / `dew bench`) |
 | `wasm32-js` (`wasm-js`) ESM target | Not emitted | Accepted (`dew build -Dtarget=wasm-js`) |
 | Function parameters | Up to 6 | Up to 32 (stack spill + target-aware warnings) |
-| RV64 ELF emission (`riscv64`, `riscv64-fp16`) | Accepted | Accepted (RV64IMAFD + RVV 1.0 + Zvfh) |
+| RV64 ELF emission (`riscv64`, `riscv64-fp16`) | Accepted | Accepted (RV64GC + Zba/Zbb + S-mode + opt-in `-Drvv=true` RVV 1.0 + Zvfh) |
+| `&T` shorthand, `local` visibility, profile-configurable caps (`-Dprofile`, `-Dmax_*`) | Outside bootstrap grammar | Accepted |
 | Native memory foundation (`USize`/`ISize`, `I8`/`U16`/`I16`, `#repr`/`#align`/`#non_zero`/`#section`, `unsafe`, raw memory, fn pointers, zero-niche `Option`, atomics, `static`, `-Dos=none -Dprofile=kernel`) | Outside bootstrap grammar | Accepted |
 
-Both compilers support positional calls and first-parameter method calls
-(`value.f(arg)` desugaring to `f(value, arg)`, including generic `value.f::<T>(arg)`)
-for free functions. Concrete inherent methods are implemented in the Goose
-bootstrap. Array member operations such as `values.push(value)` are available
-in both compilers.
+The self-hosted compiler supports positional calls, type-namespaced methods
+(`fn Type::name(...)`), and first-parameter method calls (`value.f(arg)`,
+including generic `value.f::<T>(arg)` and automatic `T` ↔ `Ref<T>` value/ref
+aliasing). Array member operations such as `values.push(value)` are built in.
 
 ## 14. Native memory, `unsafe`, atomics, and bare-metal kernel profile
 
@@ -1654,11 +1652,16 @@ Compiling with `-Dos=none -Dprofile=kernel` activates the bare-metal kernel
 profile:
 - Forces freestanding mode (no `dd_*` checked runtime dependencies) and disables
   auto-SIMD/XMM/YMM register emission (`-Dno_simd=true`).
-- Supports `--emit-obj` object output and `--nostdlib` linking with custom
-  linker scripts (`--link-arg=-Tlinker.ld`).
-- Provides privileged `unsafe` CPU intrinsics (`cpu_pause`, `cpu_halt`,
+- Supports `--emit-obj` object output, bare-metal ELF64 linking via
+  `dewlink --os none --text-base ADDR [--stack-size BYTES]` (with synthesized
+  `__bss_start`/`__bss_end`/`__stack_top` and canonical RV64 OpenSBI boot shim
+  [`boot/rv64_sbi_entry.S`](../boot/README.md)), and `--nostdlib` linking with
+  custom linker scripts (`--link-arg=-Tlinker.ld`).
+- Provides privileged `unsafe` CPU intrinsics: x86-64 (`cpu_pause`, `cpu_halt`,
   `irq_disable`, `irq_enable`, `port_in8/16/32`, `port_out8/16/32`, `read_cr2`,
-  `read_cr3`, `write_cr3`, `invlpg`, `rdmsr`, `wrmsr`).
+  `read_cr3`, `write_cr3`, `invlpg`, `rdmsr`, `wrmsr`) and RV64 S-mode / Zicsr /
+  Zifencei (`csrrw`, `csrrs`, `csrrc`, `csrrwi`, `csrrsi`, `csrrci`,
+  `sfence_vma`, `fence_i`, `wfi`, `sret`, `ecall`, `ebreak`).
 
 Bounded capacities default to `256` under `-Dprofile=checked` (the default) and
 `-Dprofile=kernel`, and can be overridden cleanly via `-Dprofile=compact`

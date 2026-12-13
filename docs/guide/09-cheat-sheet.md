@@ -12,17 +12,23 @@ A concise one-page reference for writing, compiling, and testing Dew.
 ./dew check main.dew                               # Type-check without emitting output
 ./dew main.dew lib.dew > app.o                     # Compile to native ELF object (host arch)
 ./dew < main.dew > app.o                           # Compile from seekable stdin (native only)
-./dew -Dtarget=riscv64 main.dew > app-rv.o         # Cross-compile to RISC-V 64 (scalar RV64GC default)
+./dew -Dtarget=riscv64 main.dew > app-rv.o         # Cross-compile to RISC-V 64 (RV64GC + Zba/Zbb default)
+./dew -Dtarget=riscv64 -Dzba=false -Dzbb=false main.dew > rv.o # Pure RV64GC without Zba/Zbb
 ./dew -Dtarget=riscv64 -Drvv=true main.dew > rv.o  # Opt into VLEN-agnostic RVV 1.0 auto-vectorization
 ./dew -Dtarget=wasm32-wasi main.dew > app.wasm     # Compile to WASI core Wasm module
 ./dew -Dtarget=aarch64 -Dos=macos main.dew > a.o   # Cross-compile with explicit OS feature
 ./dew -Dmode=fast main.dew > app.o                 # Pass custom #feature flag
-./dew --no-auto-stdlib main.dew > app.o            # Disable automatic stdlib resolution
-./dew -Dtarget=x86_64 -Dclobber=true main.dew > app.o # Check x86-64 register assignments
+./dew -Dprofile=large main.dew > app.o             # Raise caps (or -Dprofile=compact / -Dmax_*=N)
+./dew compile --no-auto-stdlib main.dew > app.o    # Disable automatic stdlib resolution
+./dew --verify-ir main.dew > app.o                 # Run SSA IR invariant verifier
+./dew -Dtarget=x86_64 -Dclobber=true main.dew > app.o # Check native register assignments (x86-64/AArch64/RV64)
 ./dew -Dspills=true main.dew > app.o                # Warn about excessive native register spills
 
 ./dew build -Dtarget=wasm-js -o dist/app app.dew   # Emit .wasm + ESM .mjs + .d.ts bundle
 ./dew fmt [--check] [--stdout] main.dew            # Format Dew source (zero-AST streaming)
+./dew dump ir [--guards] [--no-optimize] main.dew  # Inspect SSA IR tape
+./dew debug                                        # Launch 100% self-hosted dewbug debugger
+./dew self-host linux-aarch64 build/dewdrop-arm64  # Cross-build self-hosted compiler
 
 ./dew test                                         # Discover & run project tests natively
 ./dew test file.dew                                # Run tests in specific files (auto-resolves stdlib)
@@ -46,10 +52,10 @@ for supported targets, warning counts, and a combined example.
 
 | Category | Syntax | Notes |
 | --- | --- | --- |
-| **Integers** | `U8`, `I32`, `U32`, `I64`, `U64` (or lowercase) | Suffixes: `u8`, `i32`, `u32`/`U`, `i64`, `u64`. Unsuffixed defaults to `I32`. No implicit promotions. |
+| **Integers** | `U8`, `I8`, `U16`, `I16`, `I32`, `U32`, `I64`, `U64`, `USize`, `ISize` (or lowercase) | Decimal, `0x` hex, `0b` binary. Suffixes: `u8`, `i8`, `u16`, `i16`, `i32`, `u32`/`U`, `i64`, `u64`, `usize`, `isize`. Unsuffixed defaults to `I32`. No implicit promotions. |
 | **Floats** | `F32`, `F64` (or lowercase) | Suffixes: `f32`, `f64`. Unsuffixed defaults to `F64`. |
 | **Bool / Unit** | `Bool` (`true`, `false`), `Unit` / `()` | `if` and `while` require `Bool`. |
-| **Byte sequences** | `String` (`"hi\n"`), `[U8; N]` (`b"hi"`) | Immutable, byte-indexed (`s.len`, `s[i]`), nullable (`null`). Use `bytes_equal` for content equality. |
+| **Strings, bytes & chars** | `String` (`"hi\n"`), `[U8; N]` (`b"hi"`, `w"hi"`), char `'a'` (`U32`) | Immutable, byte-indexed (`s.len`, `s[i]`), nullable (`null`). `w"..."` encodes UTF-16LE bytes; `'a'`/`'\u{...}'` yields Unicode scalar `U32`. Use `bytes_equal` for content equality. |
 | **Arrays & Refs** | `Array<T>`, `&Array<T>` / `Ref<Array<T>>`, `&T` / `Ref<T>` | `&T` is shorthand for `Ref<T>` (exact same type). `T` in `Array<T>` can be any scalar/float/narrow/target int, `String`, scalar/`String` `&T`, or fixed-layout inline struct/enum/tuple. Structs may own `Array<T>` fields (deep copy/replace). `Array<U8>` is packed 1B/elem (64B aligned + 64B zeroed slack). Arrays copy on call; pass `&arr` to borrow (dot-calls auto-borrow `Array<T>` → `&Array<T>`). |
 | **Products** | `(T, U, ...)` | 2–4 scalar fields; destructure with `let (a, b) = pair`. Use `struct` for larger/nested aggregates. |
 | **Structs / Enums** | `struct S<t> { mut a: t; b: U32 }` / `enum E<t> { A; B(t); C { x: t } }` | Separate named fields with newlines or `;` (never commas). Construct with `S::{ a: 1; b: 2 }` or `{ a: 1; b: 2 }` (contextual). `Option<T>` & `Result<T, E>` are in the prelude. |
@@ -61,6 +67,7 @@ for supported targets, warning counts, and a combined example.
 
 ```dew
 type Pair<t> = (t, t)                              // Transparent alias
+local fn helper(x: U32) -> U32 { x + 1u32 }        // File-private (`local` fn/const/static/struct/enum/type)
 fn add(a: I32, b: I32) -> I32 { a + b }            // Free function (`a.add(b)` == `add(a, b)`)
 fn Vec2::scale(v: Vec2, k: U32) -> Vec2 { ... }    // Type-namespaced method (`v.scale(k)` / `Vec2::scale(v, k)`)
 fn safe_div(a: U32, b: U32) -> U32 {               // Top-of-body pure guards (trigger on true)
@@ -132,12 +139,12 @@ let n = if value is Some(x) && x > 0 { x } else { 0 }  // Guarded conditional bi
 | --- | --- |
 | Function parameters | 32 (spill warning >6 x86-64 / >8 AArch64 & RV64) |
 | Type parameters / applied type arguments | 6 |
-| Generic function specializations per module | 256 |
+| Generic function specializations per module | 256 default (configurable `1..65536` via `-Dmax_specializations=N` or `-Dprofile=large`) |
 | Product fields | 2–4 scalar fields |
 | Struct fields / enum variants / inline aggregate words | 256 / 256 / 256 words |
-| Scratch slots per context | 256 (64 × 256-word [or 960B+64B slack `Array<U8>`] + 192 × 8-word [or 64B+64B slack `Array<U8>`]; arrays overflow dynamically) |
+| Scratch slots per context | 256 default (configurable `1..4096` via `-Dmax_scratch_slots=N` or `-Dprofile=compact\|large`; 64 × 256-word + remainder × 8-word inline, arrays overflow dynamically) |
 | Recursive arena nodes | 256 (max 256 words each) |
-| Live `recursive fn` depth / callback permits | 256 / 32 |
+| Live `recursive fn` depth / callback permits | 256 default (configurable `1..65536` via `-Dmax_recursion_depth=N` or `-Dprofile=compact\|large`) / 32 |
 | Scoped task pool (native) | 2 workers, 16-job queue, 64 task records (`DEW_TASK_WORKERS`, `DEW_TASK_QUEUE`) |
 | Trap exit code (native) | `70` (stderr prints `trap: ...`) |
 
@@ -146,7 +153,8 @@ let n = if value is Some(x) && x > 0 { x } else { 0 }  // Guarded conditional bi
 ## Reserved Keywords
 
 ```text
-pub mut impl recursive enum match type is true false let var return
+pub opaque mut impl recursive enum match type is true false let var return
 if else while break continue for in const native record struct root fn
-extern export import callback ref null
+extern export import callback ref null guard
 ```
+*(Contextual visibility modifier: `local` at the start of a top-level declaration.)*
