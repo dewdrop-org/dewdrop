@@ -44,10 +44,10 @@ Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit im
 | `20` | `OP_SCRATCH_RESTORE` | `a`=mark, `ty`=0 | `scratch.restore $a` |
 | `21` | `OP_BLOCK` | basic block header | `block-<N>: [($p0, ...)]` |
 | `22` | `OP_BRANCH` | `a`=cond, `b`=yes_block, `ty`=no_block | `branch $a, block-<Y>, block-<N> ;; $id` |
-| `23` | `OP_EDGE` | `a`=phi24 val, `b`=target block, `c`=move list, `ty`=phi24 | `jump block-<T>[, $v0, ...] ;; $id` |
-| `24` | `OP_PHI` | `a`=yes_edge, `b`=no_edge, `ty`=type | block parameter `($id)` (or target of `OP_SELECT`) |
+| `23` | `OP_EDGE` | `b`=target block, `c`=move list head, `e`=move list tail (`ty`=0) | `jump block-<T>[, $v0, ...] ;; $id` |
+| `24` | `OP_RETIRED_PHI` | *(retired; unified into `OP_PHI` = 38 + `OP_EDGE_MOVE`)* | *(rejected by verifier)* |
 | `25` | `OP_RETURN` | `a`=value, `ty`=0 | `return $a ;; $id` |
-| `26` | `OP_SELECT` | `a`=yes, `b`=no, `c`=phi24, `ty`=cond | `$phi = select $cond, $yes, $no` |
+| `26` | `OP_SELECT` | `a`=yes, `b`=no, `c`=phi (`OP_PHI`), `ty`=cond | `$phi = select $cond, $yes, $no` |
 | `27` | `OP_TOMBSTONE` | retired row | *(metadata)* |
 | `28` | `OP_RUNTIME_CALL` | `a`=service ID, `b`=arg list, `ty`=type | `$id = runtime.<name> ...` |
 | `29` | `OP_BYTES_LITERAL` | `a`=literal entry, `ty`=type | `$id = bytes.const "<escaped>"` |
@@ -57,9 +57,9 @@ Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit im
 | `33` | `OP_BYTES_ADDR` | `a`=base, `b`=index, `ty`=u32 | `$id = bytes.addr $a, $b` |
 | `34` | `OP_BYTES_LOAD8` | `a`=addr, `ty`=u8 | `$id = bytes.load8_u $a` |
 | `35` | `OP_BYTES_IS_NULL` | `a`=val, `ty`=bool | `$id = bytes.is_null $a` |
-| `36` | `OP_EDGE_MOVE` | `a`=val, `b`=next move, `ty`=phi38 | *(consumed by `OP_EDGE`)* |
+| `36` | `OP_EDGE_MOVE` | `a`=val, `b`=next move on edge, `c`=prev move, `d`=edge, `e`=next move on phi, `ty`=phi (`OP_PHI`) | *(consumed by `OP_EDGE`)* |
 | `37` | `OP_MUTABLE_SNAPSHOT` | parser mutable snapshot | *(metadata)* |
-| `38` | `OP_MUTABLE_PHI` | `b`=owner block, `ty`=type | block parameter `($id)` |
+| `38` | `OP_PHI` | `a`=move list head (`0` if `OP_SELECT` target), `b`=owner `OP_BLOCK` (`0` if `OP_SELECT` target), `ty`=type | block parameter `($id)` (or target of `OP_SELECT`) |
 | `39` | `OP_LOOP_CONTEXT` | parser loop context | *(metadata)* |
 | `40` | `OP_GUARD_ZERO` | `a`=divisor, `ty`=0 | `guard.zero $a` |
 | `41` | `OP_GUARD_DIV_OVERFLOW` | `a`=lhs, `b`=rhs, `ty`=0 | `guard.div $a, $b` |

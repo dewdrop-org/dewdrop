@@ -204,6 +204,18 @@ fn new_tape(t: Words) -> Unit {
     push_row(t, 0, 0, 0, 0, 0);
 }
 
+fn add_edge_move(t: Words, edge: U32, phi: U32, val: U32) -> U32 {
+    let mv = push_row(t, OP_EDGE_MOVE, val, 0, 0, phi);
+    let tail = t[edge + 5];
+    if tail == 0 { t[edge + 3] = mv; } else { t[tail + 2] = mv; }
+    t[edge + 5] = mv;
+    t[mv + 3] = tail;
+    t[mv + 4] = edge;
+    t[mv + 5] = t[phi + 1];
+    t[phi + 1] = mv;
+    mv
+}
+
 fn expect_ok(t: Words, result: U32, code_id: U32) -> U32 {
     let m: Array<U32> = [0, 0];
     let err: Array<U32> = [0, 0, 0];
@@ -359,20 +371,21 @@ fn case_14() -> U32 {
     let t: Array<U32> = [];
     new_tape(&t);
     let blk = push_row(&t, OP_BLOCK, 0, 0, 0, 0);
-    let phi = push_row(&t, OP_MUTABLE_PHI, 0, blk, 0, TY_U32);
+    let phi = push_row(&t, OP_PHI, 0, blk, 0, TY_U32);
     let c = push_row(&t, OP_CONST, 9, 0, 0, TY_U32);
     let mv = push_row(&t, OP_EDGE_MOVE, c, 28, 0, phi);
     let e = push_row(&t, OP_EDGE, 0, blk, mv, 0);
+    t[mv + 4] = e;
     expect_fail(&t, 0, VERIFY_ERR_BAD_MOVE_LIST, e, 14)
 }
 
-// 15. Demanded OP_MUTABLE_PHI whose owner block is OP_UNREACHABLE
+// 15. Demanded OP_PHI whose owner block is OP_UNREACHABLE
 fn case_15() -> U32 {
     let t: Array<U32> = [];
     new_tape(&t);
     let dead_blk = push_row(&t, OP_UNREACHABLE, 0, 0, 0, 0);
     let _live_blk = push_row(&t, OP_BLOCK, 0, 0, 0, 0);
-    let phi = push_row(&t, OP_MUTABLE_PHI, 0, dead_blk, 0, TY_U32);
+    let phi = push_row(&t, OP_PHI, 0, dead_blk, 0, TY_U32);
     expect_fail(&t, phi, VERIFY_ERR_BAD_PHI_OWNER, phi, 15)
 }
 
@@ -444,7 +457,7 @@ fn case_20() -> U32 {
     expect_fail(&t, bad, VERIFY_ERR_DOMINANCE, bad, 20)
 }
 
-// 21. Valid dominance: entry-block def used in both arms and diamond join block via OP_PHI
+// 21. Valid dominance: entry-block def used in both arms and diamond join block via OP_PHI + OP_EDGE_MOVE
 fn case_21() -> U32 {
     let t: Array<U32> = [];
     new_tape(&t);
@@ -453,12 +466,14 @@ fn case_21() -> U32 {
     let _br = push_row(&t, OP_BRANCH, cond, 28, 0, 49);     // 21
     let _by = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 28
     let yv = push_row(&t, OP_I32_ADD, x, x, 0, TY_U32);     // 35
-    let ey = push_row(&t, OP_EDGE, yv, 63, 0, 70);          // 42 -> phi=70
+    let ey = push_row(&t, OP_EDGE, 0, 63, 0, 0);            // 42
     let _bn = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 49
-    let en = push_row(&t, OP_EDGE, x, 63, 0, 70);           // 56 -> phi=70
-    let _bj = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 63
-    let phi = push_row(&t, OP_PHI, ey, en, 0, TY_U32);      // 70
-    let out = push_row(&t, OP_I32_ADD, phi, x, 0, TY_U32);  // 77
+    let en = push_row(&t, OP_EDGE, 0, 63, 0, 0);            // 56
+    let bj = push_row(&t, OP_BLOCK, 0, 0, 0, 0);            // 63
+    let phi = push_row(&t, OP_PHI, 0, bj, 0, TY_U32);       // 70
+    let _my = add_edge_move(&t, ey, phi, yv);               // 77
+    let _mn = add_edge_move(&t, en, phi, x);                // 84
+    let out = push_row(&t, OP_I32_ADD, phi, x, 0, TY_U32);  // 91
     expect_ok(&t, out, 21)
 }
 
@@ -516,13 +531,13 @@ fn case_26() -> U32 {
     expect_fail_staged(&t, s, VERIFY_STAGE_LABELED, VERIFY_ERR_BAD_BLOCK_TARGET, blk, 26)
 }
 
-// 27. OP_PHI incoming edge pointing to OP_CONST instead of OP_EDGE/OP_SELECT/OP_TOMBSTONE
+// 27. Orphaned OP_PHI (owner == 0 with no OP_SELECT producer)
 fn case_27() -> U32 {
     let t: Array<U32> = [];
     new_tape(&t);
-    let c = push_row(&t, OP_CONST, 5, 0, 0, TY_U32);
-    let phi = push_row(&t, OP_PHI, c, 0, 0, TY_U32);
-    expect_fail(&t, phi, VERIFY_ERR_BAD_PHI_EDGE, phi, 27)
+    let _c = push_row(&t, OP_CONST, 5, 0, 0, TY_U32);
+    let phi = push_row(&t, OP_PHI, 0, 0, 0, TY_U32);
+    expect_fail(&t, phi, VERIFY_ERR_BAD_PHI_OWNER, phi, 27)
 }
 
 // 28. Row type inconsistency: OP_I32_ADD taking a TY_U64 operand
@@ -543,7 +558,7 @@ fn case_29() -> U32 {
     expect_fail(&t, bad_c, VERIFY_ERR_BAD_TYPE, bad_c, 29)
 }
 
-// 30. OP_EDGE -> OP_PHI type mismatch (TY_F64 source into TY_U32 OP_PHI)
+// 30. OP_EDGE_MOVE -> OP_PHI type mismatch (TY_F64 source into TY_U32 OP_PHI)
 fn case_30() -> U32 {
     let t: Array<U32> = [];
     new_tape(&t);
@@ -552,24 +567,26 @@ fn case_30() -> U32 {
     let f = push_row(&t, OP_PARAM, 2, 0, 0, TY_F64);        // 21
     let _br = push_row(&t, OP_BRANCH, cond, 35, 0, 49);     // 28
     let _by = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 35
-    let ey = push_row(&t, OP_EDGE, f, 63, 0, 70);           // 42: TY_F64 into TY_U32 phi!
+    let ey = push_row(&t, OP_EDGE, 0, 63, 0, 0);            // 42
     let _bn = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 49
-    let en = push_row(&t, OP_EDGE, x, 63, 0, 70);           // 56
-    let _bj = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 63
-    let phi = push_row(&t, OP_PHI, ey, en, 0, TY_U32);      // 70
+    let en = push_row(&t, OP_EDGE, 0, 63, 0, 0);            // 56
+    let bj = push_row(&t, OP_BLOCK, 0, 0, 0, 0);            // 63
+    let phi = push_row(&t, OP_PHI, 0, bj, 0, TY_U32);       // 70
+    let _my = add_edge_move(&t, ey, phi, f);                // 77: TY_F64 into TY_U32 phi!
+    let _mn = add_edge_move(&t, en, phi, x);                // 84
     expect_fail(&t, phi, VERIFY_ERR_BAD_EDGE_TYPE, ey, 30)
 }
 
-// 31. OP_EDGE_MOVE -> OP_MUTABLE_PHI type mismatch (TY_U64 source into TY_U32 OP_MUTABLE_PHI)
+// 31. OP_EDGE_MOVE -> loop-header OP_PHI type mismatch (TY_U64 source into TY_U32 OP_PHI)
 fn case_31() -> U32 {
     let t: Array<U32> = [];
     new_tape(&t);
     let x64 = push_row(&t, OP_PARAM, 0, 0, 0, TY_U64);      // 7
     let _e0 = push_row(&t, OP_EDGE, 0, 21, 0, 0);           // 14 -> blk=21
     let blk = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 21
-    let phi = push_row(&t, OP_MUTABLE_PHI, 0, blk, 0, TY_U32); // 28
-    let mv = push_row(&t, OP_EDGE_MOVE, x64, 0, 0, phi);    // 35
-    let e_back = push_row(&t, OP_EDGE, 0, blk, mv, 0);      // 42
+    let phi = push_row(&t, OP_PHI, 0, blk, 0, TY_U32);      // 28
+    let e_back = push_row(&t, OP_EDGE, 0, blk, 0, 0);       // 35
+    let _mv = add_edge_move(&t, e_back, phi, x64);          // 42
     expect_fail(&t, phi, VERIFY_ERR_BAD_EDGE_TYPE, e_back, 31)
 }
 
@@ -711,20 +728,20 @@ fn case_38() -> U32 {
     let by = push_row(&t, OP_BLOCK, 0, 0, 0, 0);
     let arg = push_row(&t, OP_ARG_LINK, a2, 0, 0, 0);
     let call = push_row(&t, OP_CALL, 0, arg, 0, TY_U32);
-    let ey = push_row(&t, OP_EDGE, call, 0, 0, 0);
+    let ey = push_row(&t, OP_EDGE, 0, 0, 0, 0);
     let bn = push_row(&t, OP_BLOCK, 0, 0, 0, 0);
-    let en = push_row(&t, OP_EDGE, a2, 0, 0, 0);
+    let en = push_row(&t, OP_EDGE, 0, 0, 0, 0);
     let bj = push_row(&t, OP_BLOCK, 0, 0, 0, 0);
-    let phi = push_row(&t, OP_PHI, ey, en, 0, TY_U32);
+    let phi = push_row(&t, OP_PHI, 0, bj, 0, TY_U32);
+    let _my = add_edge_move(&t, ey, phi, call);
+    let _mn = add_edge_move(&t, en, phi, a2);
     let fma = push_row(&t, OP_F64_FMADD, f, f, f, TY_F64);
     let _use_fma = push_row(&t, OP_BLACK_BOX, fma, 0, 0, TY_F64);
     let res_alias = push_row(&t, OP_ALIAS, phi, 0, 0, TY_U32);
     t[br + 2] = by;
     t[br + 6] = bn;
     t[ey + 2] = bj;
-    t[ey + 6] = phi;
     t[en + 2] = bj;
-    t[en + 6] = phi;
     let before_len = t.length;
     let new_res = normalize_tape(&t, res_alias);
     if t.length >= before_len { return 538; }
@@ -1016,6 +1033,62 @@ fn case_44() -> U32 {
     0
 }
 
+// 47. Unified OP_PHI invariants: reject retired OP_RETIRED_PHI (24), non-zero OP_EDGE[+6],
+//     and OP_SELECT-target OP_PHI with non-zero move/owner fields.
+fn case_47() -> U32 {
+    // 47a: retired opcode 24 is rejected everywhere
+    let t1: Array<U32> = [];
+    new_tape(&t1);
+    let p1 = push_row(&t1, OP_PARAM, 0, 0, 0, TY_U32);
+    let old_phi = push_row(&t1, OP_RETIRED_PHI, 0, 0, 0, TY_U32);
+    let rc1 = expect_fail(&t1, p1, VERIFY_ERR_SURVIVING_FRONTEND_OP, old_phi, 47);
+    if rc1 != 0 { return rc1; }
+
+    // 47b: non-zero OP_EDGE[+6] is rejected
+    let t2: Array<U32> = [];
+    new_tape(&t2);
+    let x2 = push_row(&t2, OP_PARAM, 0, 0, 0, TY_U32);
+    let e2 = push_row(&t2, OP_EDGE, x2, 21, 0, 28);
+    let bj2 = push_row(&t2, OP_BLOCK, 0, 0, 0, 0);
+    let _phi2 = push_row(&t2, OP_PHI, 0, bj2, 0, TY_U32);
+    let rc2 = expect_fail(&t2, 0, VERIFY_ERR_BAD_EDGE_TARGET, e2, 47);
+    if rc2 != 0 { return rc2; }
+
+    // 47c: OP_SELECT-target OP_PHI with non-zero +1/+2 is rejected
+    let t3: Array<U32> = [];
+    new_tape(&t3);
+    let c3 = push_row(&t3, OP_PARAM, 0, 0, 0, TY_BOOL);
+    let a3 = push_row(&t3, OP_PARAM, 1, 0, 0, TY_U32);
+    let b3 = push_row(&t3, OP_PARAM, 2, 0, 0, TY_U32);
+    let sel3 = push_row(&t3, OP_SELECT, a3, b3, 35, c3);
+    let phi3 = push_row(&t3, OP_PHI, sel3, 0, 0, TY_U32);
+    let rc3 = expect_fail(&t3, phi3, VERIFY_ERR_BAD_PHI_OWNER, phi3, 47);
+    if rc3 != 0 { return rc3; }
+
+    // 47d: OP_EDGE_MOVE with mismatched back-link (+4 != owning edge) is rejected
+    let t4: Array<U32> = [];
+    new_tape(&t4);
+    let x4 = push_row(&t4, OP_PARAM, 0, 0, 0, TY_U32);
+    let e4 = push_row(&t4, OP_EDGE, 0, 21, 0, 0);
+    let bj4 = push_row(&t4, OP_BLOCK, 0, 0, 0, 0);
+    let phi4 = push_row(&t4, OP_PHI, 0, bj4, 0, TY_U32);
+    let mv4 = add_edge_move(&t4, e4, phi4, x4);
+    t4[mv4 + 4] = 0;
+    let rc4 = expect_fail(&t4, phi4, VERIFY_ERR_BAD_MOVE_LIST, mv4, 47);
+    if rc4 != 0 { return rc4; }
+
+    // 47e: OP_EDGE_MOVE targeting an OP_PHI owned by a different block is rejected
+    let t5: Array<U32> = [];
+    new_tape(&t5);
+    let x5 = push_row(&t5, OP_PARAM, 0, 0, 0, TY_U32);
+    let e5 = push_row(&t5, OP_EDGE, 0, 21, 0, 0);
+    let bj5 = push_row(&t5, OP_BLOCK, 0, 0, 0, 0);
+    let other5 = push_row(&t5, OP_BLOCK, 0, 0, 0, 0);
+    let phi5 = push_row(&t5, OP_PHI, 0, other5, 0, TY_U32);
+    let _mv5 = add_edge_move(&t5, e5, phi5, x5);
+    expect_fail(&t5, phi5, VERIFY_ERR_BAD_PHI_OWNER, phi5, 47)
+}
+
 pub fn main() -> U32 {
     var rc = case_1(); if rc != 0 { return rc; }
     rc = case_2(); if rc != 0 { return rc; }
@@ -1063,6 +1136,7 @@ pub fn main() -> U32 {
     rc = case_44(); if rc != 0 { return rc; }
     rc = case_45(); if rc != 0 { return rc; }
     rc = case_46(); if rc != 0 { return rc; }
+    rc = case_47(); if rc != 0 { return rc; }
     0
 }
 """
@@ -1105,7 +1179,7 @@ def check_synthetic_unit_tests(compiler: Path, work: Path):
             f"synthetic verify_ir unit test failed with exit code {run_res.returncode} "
             f"(1xx=unexpected fail, 2xx=unexpected pass, 3xx=wrong reason, 4xx=wrong row)"
         )
-    print("  [ok] 46/46 synthetic verify_ssa_tape & normalize_tape invariant unit tests passed", flush=True)
+    print("  [ok] 47/47 synthetic verify_ssa_tape & normalize_tape invariant unit tests passed", flush=True)
 
 
 def check_e2e_pr95_fault_injection(compiler: Path, work: Path):
@@ -1390,7 +1464,7 @@ def check_loop_version_soundness(compiler: Path, work: Path):
 
 
 def check_phi_zext_dirty_upper32(compiler: Path, work: Path):
-    """Audit #17: x86-64 must not elide 32-to-64 zero-extension on OP_PHI/OP_MUTABLE_PHI receiving dirty upper 32 bits."""
+    """Audit #17: x86-64 must not elide 32-to-64 zero-extension on OP_PHI receiving dirty upper 32 bits."""
     cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
     if not cc or sys.platform != "linux":
         print("  [skip] phi zext dirty-upper-32 check skipped (requires Linux host cc)", flush=True)
@@ -1444,7 +1518,7 @@ def check_phi_zext_dirty_upper32(compiler: Path, work: Path):
     run = run_cmd([str(exe)], timeout=15)
     if run.returncode != 0:
         raise AssertionError(f"phi_zext_dirty runtime check failed: rc={run.returncode}")
-    print("  [ok] x86-64 OP_PHI/OP_MUTABLE_PHI dirty upper-32 zero-extension check passed", flush=True)
+    print("  [ok] x86-64 OP_PHI dirty upper-32 zero-extension check passed", flush=True)
 
 
 def check_outer_const_no_orphan_scratch_mark(compiler: Path, work: Path) -> None:

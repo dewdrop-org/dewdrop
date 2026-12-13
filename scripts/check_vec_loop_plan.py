@@ -284,7 +284,7 @@ fn build_u32_map_tape(t: Words, with_debug: Bool, distinct_params: Bool) -> U32 
     if with_debug { let _ = mk_row(t, OP_DEBUG, 2u32, 20u32, 0u32, TY_VOID); }
     let hdr = mk_row(t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     t[pre_edge + 2] = hdr; t[pre_edge + 4] = hdr;
-    let i_phi = mk_row(t, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
+    let i_phi = mk_row(t, OP_PHI, 0u32, hdr, 0u32, TY_U32);
     t[pre_edge + 3] = mk_move(t, c0, 0u32, i_phi);
     if with_debug { let _ = mk_row(t, OP_DEBUG, 2u32, 30u32, 0u32, TY_VOID); }
     let cmp = mk_row(t, OP_I32_LT_U, i_phi, n, 0u32, TY_BOOL);
@@ -396,7 +396,7 @@ fn test_fma_gating() -> U32 {
     let pre = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
     let hdr = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     t[pre + 2] = hdr; t[pre + 4] = hdr;
-    let i_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
+    let i_phi = mk_row(&t, OP_PHI, 0u32, hdr, 0u32, TY_U32);
     t[pre + 3] = mk_move(&t, c0, 0u32, i_phi);
     let cmp = mk_row(&t, OP_I32_LT_U, i_phi, n, 0u32, TY_BOOL);
     let br = mk_branch(&t, cmp, 0u32, 0u32);
@@ -445,8 +445,8 @@ fn test_generalized_fft_fill_input() -> U32 {
     let pre = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
     let hdr = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     t[pre + 2] = hdr; t[pre + 4] = hdr;
-    let i_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
-    let p_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
+    let i_phi = mk_row(&t, OP_PHI, 0u32, hdr, 0u32, TY_U32);
+    let p_phi = mk_row(&t, OP_PHI, 0u32, hdr, 0u32, TY_U32);
     let pm0 = mk_move(&t, c13, 0u32, p_phi);
     t[pre + 3] = mk_move(&t, c0, pm0, i_phi);
     let cmp = mk_row(&t, OP_I32_LT_U, i_phi, n, 0u32, TY_BOOL);
@@ -509,8 +509,8 @@ fn test_reductions_and_gather() -> U32 {
     let pre = mk_edge(&t1, 0u32, 0u32, 0u32, 0u32);
     let hdr = mk_row(&t1, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     t1[pre + 2] = hdr; t1[pre + 4] = hdr;
-    let i_phi = mk_row(&t1, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
-    let acc_phi = mk_row(&t1, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_F64);
+    let i_phi = mk_row(&t1, OP_PHI, 0u32, hdr, 0u32, TY_U32);
+    let acc_phi = mk_row(&t1, OP_PHI, 0u32, hdr, 0u32, TY_F64);
     t1[pre + 3] = mk_move(&t1, c0, mk_move(&t1, f0, 0u32, acc_phi), i_phi);
     let cmp = mk_row(&t1, OP_I32_LT_U, i_phi, n, 0u32, TY_BOOL);
     let br = mk_branch(&t1, cmp, 0u32, 0u32);
@@ -543,8 +543,8 @@ fn test_reductions_and_gather() -> U32 {
     let pre2 = mk_edge(&t2, 0u32, 0u32, 0u32, 0u32);
     let hdr2 = mk_row(&t2, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     t2[pre2 + 2] = hdr2; t2[pre2 + 4] = hdr2;
-    let ip2 = mk_row(&t2, OP_MUTABLE_PHI, 0u32, hdr2, 0u32, TY_U32);
-    let ap2 = mk_row(&t2, OP_MUTABLE_PHI, 0u32, hdr2, 0u32, TY_U32);
+    let ip2 = mk_row(&t2, OP_PHI, 0u32, hdr2, 0u32, TY_U32);
+    let ap2 = mk_row(&t2, OP_PHI, 0u32, hdr2, 0u32, TY_U32);
     t2[pre2 + 3] = mk_move(&t2, z0, mk_move(&t2, z0, 0u32, ap2), ip2);
     let cmp2 = mk_row(&t2, OP_I32_LT_U, ip2, n2, 0u32, TY_BOOL);
     let br2 = mk_branch(&t2, cmp2, 0u32, 0u32);
@@ -582,8 +582,8 @@ fn test_pred_reduce_and_idiom() -> U32 {
     let pre = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
     let hdr = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     t[pre + 2] = hdr; t[pre + 4] = hdr;
-    let i_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
-    let acc_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
+    let i_phi = mk_row(&t, OP_PHI, 0u32, hdr, 0u32, TY_U32);
+    let acc_phi = mk_row(&t, OP_PHI, 0u32, hdr, 0u32, TY_U32);
     t[pre + 3] = mk_move(&t, c0, mk_move(&t, c0, 0u32, acc_phi), i_phi);
     let cmp = mk_row(&t, OP_I32_LT_U, i_phi, n, 0u32, TY_BOOL);
     let br = mk_branch(&t, cmp, 0u32, 0u32);
@@ -593,19 +593,23 @@ fn test_pred_reduce_and_idiom() -> U32 {
     let ibr = mk_branch(&t, eq, 0u32, 0u32);
     let yblk = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     let inc = mk_row(&t, OP_I32_ADD, acc_phi, c1, 0u32, TY_U32);
-    let ye = mk_edge(&t, inc, 0u32, 0u32, 0u32);
+    let ye = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
     let nblk = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
-    let ne = mk_edge(&t, acc_phi, 0u32, 0u32, 0u32);
+    let ne = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
     let jblk = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
-    let jphi = mk_row(&t, OP_PHI, ye, ne, 0u32, TY_U32);
+    let jphi = mk_row(&t, OP_PHI, 0u32, jblk, 0u32, TY_U32);
+    let ymv = mk_move(&t, inc, 0u32, jphi);
+    t[ymv + 4] = ye; t[ye + 3] = ymv; t[ye + 5] = ymv; t[ymv + 5] = t[jphi + 1]; t[jphi + 1] = ymv;
+    let nmv = mk_move(&t, acc_phi, 0u32, jphi);
+    t[nmv + 4] = ne; t[ne + 3] = nmv; t[ne + 5] = nmv; t[nmv + 5] = t[jphi + 1]; t[jphi + 1] = nmv;
     let i_next = mk_row(&t, OP_I32_ADD, i_phi, c1, 0u32, TY_U32);
     let lb = mk_edge(&t, 0u32, hdr, mk_move(&t, i_next, mk_move(&t, jphi, 0u32, acc_phi), i_phi), 0u32);
     let exit_blk = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     let _ret = mk_row(&t, OP_RETURN, acc_phi, 0u32, 0u32, TY_U32);
     t[hdr + 2] = lb; t[br + 2] = body; t[br + 6] = exit_blk;
     t[ibr + 2] = yblk; t[ibr + 6] = nblk;
-    t[ye + 2] = jblk; t[ye + 4] = jblk; t[ye + 6] = jphi;
-    t[ne + 2] = jblk; t[ne + 4] = jblk; t[ne + 6] = jphi;
+    t[ye + 2] = jblk; t[ye + 4] = jblk;
+    t[ne + 2] = jblk; t[ne + 4] = jblk;
 
     let vp: Array<U32> = [];
     if run_plan(&t, target_profile_aarch64(), &vp) != 1u32 { return 601u32; }
@@ -623,7 +627,7 @@ fn test_pred_reduce_and_idiom() -> U32 {
     let pre2 = mk_edge(&ts, 0u32, 0u32, 0u32, 0u32);
     let hdr2 = mk_row(&ts, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     ts[pre2 + 2] = hdr2; ts[pre2 + 4] = hdr2;
-    let ip2 = mk_row(&ts, OP_MUTABLE_PHI, 0u32, hdr2, 0u32, TY_U32);
+    let ip2 = mk_row(&ts, OP_PHI, 0u32, hdr2, 0u32, TY_U32);
     ts[pre2 + 3] = mk_move(&ts, s0, 0u32, ip2);
     let cmp2 = mk_row(&ts, OP_I32_LE_U, ip2, lim, 0u32, TY_BOOL);
     let br2 = mk_branch(&ts, cmp2, 0u32, 0u32);
@@ -658,7 +662,7 @@ fn test_legality_rejections() -> U32 {
     let pre = mk_edge(&t1, 0u32, 0u32, 0u32, 0u32);
     let hdr = mk_row(&t1, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     t1[pre + 2] = hdr; t1[pre + 4] = hdr;
-    let i_phi = mk_row(&t1, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
+    let i_phi = mk_row(&t1, OP_PHI, 0u32, hdr, 0u32, TY_U32);
     t1[pre + 3] = mk_move(&t1, c0, 0u32, i_phi);
     let cmp = mk_row(&t1, OP_I32_LT_U, i_phi, n, 0u32, TY_BOOL);
     let br = mk_branch(&t1, cmp, 0u32, 0u32);
@@ -759,7 +763,7 @@ fn test_pred_map() -> U32 {
     let pre = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
     let hdr = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     t[pre + 2] = hdr; t[pre + 4] = hdr;
-    let i_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
+    let i_phi = mk_row(&t, OP_PHI, 0u32, hdr, 0u32, TY_U32);
     t[pre + 3] = mk_move(&t, c0, 0u32, i_phi);
     let cmp = mk_row(&t, OP_I32_LT_U, i_phi, n, 0u32, TY_BOOL);
     let br = mk_branch(&t, cmp, 0u32, 0u32);
@@ -805,7 +809,7 @@ fn test_skip_scan() -> U32 {
     let pre = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
     let hdr = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     t[pre + 2] = hdr; t[pre + 4] = hdr;
-    let i_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr, 0u32, TY_U32);
+    let i_phi = mk_row(&t, OP_PHI, 0u32, hdr, 0u32, TY_U32);
     t[pre + 3] = mk_move(&t, c0, 0u32, i_phi);
     let cmp = mk_row(&t, OP_I32_LT_U, i_phi, n, 0u32, TY_BOOL);
     let br = mk_branch(&t, cmp, 0u32, 0u32);
@@ -849,7 +853,7 @@ fn test_outer_gemm() -> U32 {
     let pre_j = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
     let hdr_j = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     t[pre_j + 2] = hdr_j; t[pre_j + 4] = hdr_j;
-    let j_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr_j, 0u32, TY_U32);
+    let j_phi = mk_row(&t, OP_PHI, 0u32, hdr_j, 0u32, TY_U32);
     t[pre_j + 3] = mk_move(&t, c0, 0u32, j_phi);
     let cmp_j = mk_row(&t, OP_I32_LT_U, j_phi, n, 0u32, TY_BOOL);
     let br_j = mk_branch(&t, cmp_j, 0u32, 0u32);
@@ -858,8 +862,8 @@ fn test_outer_gemm() -> U32 {
     let pre_k = mk_edge(&t, 0u32, 0u32, 0u32, 0u32);
     let hdr_k = mk_row(&t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     t[pre_k + 2] = hdr_k; t[pre_k + 4] = hdr_k;
-    let k_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr_k, 0u32, TY_U32);
-    let sum_phi = mk_row(&t, OP_MUTABLE_PHI, 0u32, hdr_k, 0u32, TY_F64);
+    let k_phi = mk_row(&t, OP_PHI, 0u32, hdr_k, 0u32, TY_U32);
+    let sum_phi = mk_row(&t, OP_PHI, 0u32, hdr_k, 0u32, TY_F64);
     t[pre_k + 3] = mk_move(&t, c0, mk_move(&t, f0, 0u32, sum_phi), k_phi);
     let cmp_k = mk_row(&t, OP_I32_LT_U, k_phi, n, 0u32, TY_BOOL);
     let br_k = mk_branch(&t, cmp_k, 0u32, 0u32);
@@ -916,7 +920,7 @@ fn test_review_hardening() -> U32 {
     let pre1 = mk_edge(&t1, 0u32, 0u32, 0u32, 0u32);
     let hdr1 = mk_row(&t1, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     t1[pre1 + 2] = hdr1; t1[pre1 + 4] = hdr1;
-    let i1 = mk_row(&t1, OP_MUTABLE_PHI, 0u32, hdr1, 0u32, TY_U32);
+    let i1 = mk_row(&t1, OP_PHI, 0u32, hdr1, 0u32, TY_U32);
     t1[pre1 + 3] = mk_move(&t1, c0, 0u32, i1);
     let cmp1 = mk_row(&t1, OP_I32_LT_U, i1, n1, 0u32, TY_BOOL);
     let br1 = mk_branch(&t1, cmp1, 0u32, 0u32);
@@ -945,7 +949,7 @@ fn test_review_hardening() -> U32 {
     let pre2 = mk_edge(&t2, 0u32, 0u32, 0u32, 0u32);
     let hdr2 = mk_row(&t2, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     t2[pre2 + 2] = hdr2; t2[pre2 + 4] = hdr2;
-    let i2 = mk_row(&t2, OP_MUTABLE_PHI, 0u32, hdr2, 0u32, TY_U32);
+    let i2 = mk_row(&t2, OP_PHI, 0u32, hdr2, 0u32, TY_U32);
     t2[pre2 + 3] = mk_move(&t2, d0, 0u32, i2);
     let cmp2 = mk_row(&t2, OP_I32_LT_U, i2, n2, 0u32, TY_BOOL);
     let br2 = mk_branch(&t2, cmp2, 0u32, 0u32);
@@ -971,7 +975,7 @@ fn test_review_hardening() -> U32 {
     let pre3 = mk_edge(&t3, 0u32, 0u32, 0u32, 0u32);
     let hdr3 = mk_row(&t3, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     t3[pre3 + 2] = hdr3; t3[pre3 + 4] = hdr3;
-    let i3 = mk_row(&t3, OP_MUTABLE_PHI, 0u32, hdr3, 0u32, TY_U32);
+    let i3 = mk_row(&t3, OP_PHI, 0u32, hdr3, 0u32, TY_U32);
     t3[pre3 + 3] = mk_move(&t3, e0, 0u32, i3);
     let cmp3 = mk_row(&t3, OP_I32_LT_U, i3, n3, 0u32, TY_BOOL);
     let br3 = mk_branch(&t3, cmp3, 0u32, 0u32);
@@ -997,8 +1001,8 @@ fn test_review_hardening() -> U32 {
     let pre4 = mk_edge(&t4, 0u32, 0u32, 0u32, 0u32);
     let hdr4 = mk_row(&t4, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     t4[pre4 + 2] = hdr4; t4[pre4 + 4] = hdr4;
-    let i4 = mk_row(&t4, OP_MUTABLE_PHI, 0u32, hdr4, 0u32, TY_U32);
-    let acc4 = mk_row(&t4, OP_MUTABLE_PHI, 0u32, hdr4, 0u32, TY_U32);
+    let i4 = mk_row(&t4, OP_PHI, 0u32, hdr4, 0u32, TY_U32);
+    let acc4 = mk_row(&t4, OP_PHI, 0u32, hdr4, 0u32, TY_U32);
     t4[pre4 + 3] = mk_move(&t4, f0, mk_move(&t4, f0, 0u32, acc4), i4);
     let cmp4 = mk_row(&t4, OP_I32_LT_U, i4, n4, 0u32, TY_BOOL);
     let br4 = mk_branch(&t4, cmp4, 0u32, 0u32);
@@ -1009,19 +1013,23 @@ fn test_review_hardening() -> U32 {
     let ibr4 = mk_branch(&t4, eq4, 0u32, 0u32);
     let yb4 = mk_row(&t4, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     let inc4 = mk_row(&t4, OP_I32_ADD, acc4, f1, 0u32, TY_U32);
-    let ye4 = mk_edge(&t4, inc4, 0u32, 0u32, 0u32);
+    let ye4 = mk_edge(&t4, 0u32, 0u32, 0u32, 0u32);
     let nb4 = mk_row(&t4, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
-    let ne4 = mk_edge(&t4, acc4, 0u32, 0u32, 0u32);
+    let ne4 = mk_edge(&t4, 0u32, 0u32, 0u32, 0u32);
     let jb4 = mk_row(&t4, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
-    let jp4 = mk_row(&t4, OP_PHI, ye4, ne4, 0u32, TY_U32);
+    let jp4 = mk_row(&t4, OP_PHI, 0u32, jb4, 0u32, TY_U32);
+    let ymv4 = mk_move(&t4, inc4, 0u32, jp4);
+    t4[ymv4 + 4] = ye4; t4[ye4 + 3] = ymv4; t4[ye4 + 5] = ymv4; t4[ymv4 + 5] = t4[jp4 + 1]; t4[jp4 + 1] = ymv4;
+    let nmv4 = mk_move(&t4, acc4, 0u32, jp4);
+    t4[nmv4 + 4] = ne4; t4[ne4 + 3] = nmv4; t4[ne4 + 5] = nmv4; t4[nmv4 + 5] = t4[jp4 + 1]; t4[jp4 + 1] = nmv4;
     let in4 = mk_row(&t4, OP_I32_ADD, i4, f1, 0u32, TY_U32);
     let lb4 = mk_edge(&t4, 0u32, hdr4, mk_move(&t4, in4, mk_move(&t4, jp4, 0u32, acc4), i4), 0u32);
     let ex4 = mk_row(&t4, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     let _r4 = mk_row(&t4, OP_RETURN, acc4, 0u32, 0u32, TY_U32);
     t4[hdr4 + 2] = lb4; t4[br4 + 2] = body4; t4[br4 + 6] = ex4;
     t4[ibr4 + 2] = yb4; t4[ibr4 + 6] = nb4;
-    t4[ye4 + 2] = jb4; t4[ye4 + 4] = jb4; t4[ye4 + 6] = jp4;
-    t4[ne4 + 2] = jb4; t4[ne4 + 4] = jb4; t4[ne4 + 6] = jp4;
+    t4[ye4 + 2] = jb4; t4[ye4 + 4] = jb4;
+    t4[ne4 + 2] = jb4; t4[ne4 + 4] = jb4;
     let vp4: Array<U32> = [];
     if run_plan(&t4, neon, &vp4) != 0u32 { return 1205u32; }
 
@@ -1037,7 +1045,7 @@ fn test_review_hardening() -> U32 {
     let pre5 = mk_edge(&t5, 0u32, 0u32, 0u32, 0u32);
     let hdr5 = mk_row(&t5, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
     t5[pre5 + 2] = hdr5; t5[pre5 + 4] = hdr5;
-    let i5 = mk_row(&t5, OP_MUTABLE_PHI, 0u32, hdr5, 0u32, TY_U32);
+    let i5 = mk_row(&t5, OP_PHI, 0u32, hdr5, 0u32, TY_U32);
     t5[pre5 + 3] = mk_move(&t5, g0, 0u32, i5);
     let cmp5 = mk_row(&t5, OP_I32_LT_U, i5, n5, 0u32, TY_BOOL);
     let br5 = mk_branch(&t5, cmp5, 0u32, 0u32);
