@@ -1641,6 +1641,136 @@ fn ln_prepare_app_debug(
     reinterpret::<I32>(extra)
 }
 
+fn ln_link_bare_metal_lld(
+    root: Ref<Array<U8>>,
+    obj_path: Ref<Array<U8>>,
+    out_path: Ref<Array<U8>>,
+    packed_opts: Ref<Array<U8>>
+) -> I32 {
+    let lld: Array<U8> = [];
+    if !cli_find_env_or_tool("LLD", "ld.lld", "lld", &lld) {
+        cli_write_stderr_str("dew link: missing lld for bare-metal external link\n");
+        return 1;
+    }
+    let dir: Array<U8> = [];
+    path_dirname(out_path, &dir);
+    if !args_buf_eq_str(&dir, ".") { let _ = process_mkdir_p(&dir); }
+
+    let pending: Array<U8> = [];
+    let _ = cli_buf_append(&pending, out_path);
+    bytes_append_string(&pending, ".tmp.");
+    let _ = append_u32_decimal(&pending, process_pid());
+
+    let foreign_objs: Array<U8> = [];
+    let link_dirs: Array<U8> = [];
+    let link_libs: Array<U8> = [];
+    let link_args: Array<U8> = [];
+    ln_collect_tagged(packed_opts, 79u8, &foreign_objs);
+    ln_collect_tagged(packed_opts, 76u8, &link_dirs);
+    ln_collect_tagged(packed_opts, 108u8, &link_libs);
+    ln_collect_tagged(packed_opts, 65u8, &link_args);
+
+    let argv: Array<U8> = [];
+    argv_push_bytes(&argv, &lld);
+    if !path_has_suffix(&lld, "ld.lld") {
+        argv_push_str(&argv, "-flavor");
+        argv_push_str(&argv, "gnu");
+    }
+    argv_push_str(&argv, "--nostdlib");
+    argv_push_str(&argv, "-o");
+    argv_push_bytes(&argv, &pending);
+    argv_push_bytes(&argv, obj_path);
+    ln_push_packed_into_argv(&foreign_objs, "", &argv);
+    ln_push_packed_into_argv(&link_dirs, "-L", &argv);
+    ln_push_packed_into_argv(&link_libs, "-l", &argv);
+    ln_push_packed_into_argv(&link_args, "", &argv);
+
+    let res = process_run(&lld, &argv, root);
+    let rc = if res.spawn_err != 0 { 1 } else { res.exit_code };
+    if rc != 0 {
+        let _ = cli_unlink_file(&pending);
+        return rc;
+    }
+    if !cli_rename_path(&pending, out_path) {
+        let _ = cli_unlink_file(&pending);
+        return 1;
+    }
+    0
+}
+
+fn ln_link_bare_metal(
+    root: Ref<Array<U8>>,
+    platform: Ref<Array<U8>>,
+    obj_path: Ref<Array<U8>>,
+    out_path: Ref<Array<U8>>,
+    packed_opts: Ref<Array<U8>>
+) -> I32 {
+    let arch: Array<U8> = [];
+    cli_buf_append_slice(&arch, platform, 5u32, platform.length);
+    let machine = cli_arch_machine(&arch);
+    if machine == 0u32 {
+        ca_err("dew link", "unsupported bare-metal architecture");
+        return 2;
+    }
+
+    let nopt = cli_pack_count(packed_opts);
+    let tmp: Array<U8> = [];
+    let sub: Array<U8> = [];
+    var has_ext_flags = false;
+    var has_bm_flags = false;
+    let all_objs: Array<U8> = [];
+    cli_pack_push_bytes(&all_objs, obj_path);
+    let el_opts: Array<U8> = [];
+    cli_pack_push_str(&el_opts, "M:1");
+
+    var i = 0u32;
+    while i < nopt {
+        cli_buf_clear(&tmp);
+        if cli_pack_get(packed_opts, i, &tmp) && tmp.length >= 2u32 && tmp[1u32] == 58u8 {
+            let tag = tmp[0u32];
+            if tag == 76u8 || tag == 108u8 || tag == 65u8 {
+                has_ext_flags = true;
+            } else if tag == 79u8 { // O:<obj>
+                cli_buf_clear(&sub);
+                let _ = cli_buf_append_slice(&sub, &tmp, 2u32, tmp.length);
+                cli_pack_push_bytes(&all_objs, &sub);
+            } else if tag == 88u8 { // X:<addr> (--text-base / --image-base)
+                has_bm_flags = true;
+                cli_buf_clear(&sub);
+                bytes_append_string(&sub, "B:");
+                let _ = cli_buf_append_slice(&sub, &tmp, 2u32, tmp.length);
+                cli_pack_push_bytes(&el_opts, &sub);
+            } else if tag == 90u8 { // Z:<bytes> (--stack-size)
+                has_bm_flags = true;
+                cli_buf_clear(&sub);
+                bytes_append_string(&sub, "S:");
+                let _ = cli_buf_append_slice(&sub, &tmp, 2u32, tmp.length);
+                cli_pack_push_bytes(&el_opts, &sub);
+            }
+        }
+        i = i + 1u32;
+    }
+
+    if has_ext_flags {
+        if has_bm_flags {
+            ca_err("dew link", "cannot combine --text-base/--stack-size with -L/-l/--link-arg in bare-metal mode");
+            return 2;
+        }
+        return ln_link_bare_metal_lld(root, obj_path, out_path, packed_opts);
+    }
+
+    cli_buf_clear(&tmp);
+    path_dirname(out_path, &tmp);
+    if !args_buf_eq_str(&tmp, ".") { let _ = process_mkdir_p(&tmp); }
+
+    let rc = el_link_static_elf64(&all_objs, &el_opts, out_path, machine);
+    if rc == 2 {
+        ca_err("dew link", "bare-metal ELF link encountered an unsupported object or relocation feature");
+        return 1;
+    }
+    rc
+}
+
 // Primary native link entrypoint (5 parameters max!).
 // `meta_packed` = `platform\0obj_path\0out_path\0`
 // `flags`: bit 0 = host_libc, bit 1 = host_tls, bit 2 = compiler_host, bit 3 = debugger_host
@@ -1658,6 +1788,16 @@ pub fn cli_link_native_cmd(
         !cli_pack_get(meta_packed, 1u32, &obj_path) ||
         !cli_pack_get(meta_packed, 2u32, &out_path) {
         cli_write_stderr_str("dew link: missing platform, object, or output path\n");
+        return 2;
+    }
+
+    if args_buf_starts_with(&platform, "none-") {
+        return ln_link_bare_metal(root, &platform, &obj_path, &out_path, packed_opts);
+    }
+
+    let bm_probe: Array<U8> = [];
+    if ln_get_first_tagged(packed_opts, 88u8, &bm_probe) || ln_get_first_tagged(packed_opts, 90u8, &bm_probe) {
+        ca_err("dew link", "--text-base/--image-base/--stack-size require --os none");
         return 2;
     }
 

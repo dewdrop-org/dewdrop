@@ -112,6 +112,56 @@ fn el_align_up_u64(v: U64, align: U64) -> U64 {
     (v + mask) & (0u64 - align)
 }
 
+fn el_checked_add_u64(a: U64, b: U64, ovf: Ref<Array<U32>>) -> U64 {
+    if b > (18446744073709551615u64 - a) {
+        ovf[0u32] = 1u32;
+        return 0u64;
+    }
+    a + b
+}
+
+fn el_checked_align_up_u64(v: U64, align: U64, ovf: Ref<Array<U32>>) -> U64 {
+    if align <= 1u64 { return v; }
+    let mask = align - 1u64;
+    if v > (18446744073709551615u64 - mask) {
+        ovf[0u32] = 1u32;
+        return 0u64;
+    }
+    (v + mask) & (0u64 - align)
+}
+
+// Strict U64 integer parser accepting hex ("0x..." / "0X...") or unsigned decimal.
+// Rejects empty strings, invalid characters, signs, and U64 overflows.
+pub fn el_parse_u64_addr(buf: Ref<Array<U8>>, start: U32, end: U32, out: Ref<Array<U64>>) -> Bool {
+    if start >= end || end > buf.length { return false; }
+    var p = start;
+    var val = 0u64;
+    if end - start >= 2u32 && buf[start] == 48u8 && (buf[start + 1u32] == 120u8 || buf[start + 1u32] == 88u8) {
+        p = start + 2u32;
+        if p >= end { return false; }
+        while p < end {
+            let d = cli_hex_decode_digit(buf[p]);
+            if d < 0 { return false; }
+            if (val >> 60u64) != 0u64 { return false; }
+            val = (val << 4u64) | u64_from_u32(reinterpret::<U32>(d));
+            p = p + 1u32;
+        }
+    } else {
+        while p < end {
+            let b = buf[p];
+            if b < 48u8 || b > 57u8 { return false; }
+            let d = u64_from_u32(u32_from_u8(b - 48u8));
+            if val > 1844674407370955161u64 || (val == 1844674407370955161u64 && d > 5u64) {
+                return false;
+            }
+            val = val * 10u64 + d;
+            p = p + 1u32;
+        }
+    }
+    if out.length == 0u32 { out.push(val); } else { out[0u32] = val; }
+    true
+}
+
 fn el_cstr_len(tab: Ref<Array<U8>>, off: U32) -> U32 {
     if off >= tab.length { return 0u32; }
     var i = off;
@@ -210,8 +260,9 @@ fn el_hash_str(s: String) -> U32 {
 //     23: sec_vaddr
 //     24: rela_off
 //     25: got_count
-//     26 + k*2 + 0: u32_pair(got_oi, got_sym_idx)
-//     26 + k*2 + 1: got_resolved_vaddr
+//     57..61: bare-metal flags/base/stack/phdr presence
+//     64 + k*2 + 0: u32_pair(got_oi, got_sym_idx)
+//     64 + k*2 + 1: got_resolved_vaddr
 // ============================================================================
 
 fn el_sym_get_val(sym_tab: Ref<Array<U32>>, gi: U32) -> U64 {
@@ -961,7 +1012,14 @@ fn el_scan_headers(
             if sh_type == 8u32 {
                 bucket = 5u32; // .bss
             } else if (sh_flags & 4u64) != 0u64 {
-                bucket = 3u32; // .text
+                let nlen = if sh_name < shstr.length { el_cstr_len(&shstr, sh_name) } else { 0u32 };
+                if el_slice_eq_str(&shstr, sh_name, nlen, ".text.boot") {
+                    bucket = 15u32; // .text.boot (strictly first in RX)
+                } else if el_slice_starts_with(&shstr, sh_name, nlen, ".text.boot.") {
+                    bucket = 16u32; // .text.boot.* (sorted after .text.boot)
+                } else {
+                    bucket = 3u32; // .text
+                }
             } else if (sh_flags & 1u64) != 0u64 {
                 bucket = 4u32; // .data
             } else {
@@ -1068,12 +1126,15 @@ fn el_scan_locality_names(
     var k = 1u32;
     while k < shnum {
         let sb = (sec_base + k) * 9u32;
-        if u32_high(sec_tab[sb]) == 3u32 {
+        let bkt = u32_high(sec_tab[sb]);
+        if bkt == 3u32 || bkt == 16u32 {
             let sh_name = u32_low(sec_tab[sb + 2u32]);
             let nlen = el_cstr_len(&shstr, sh_name);
-            if el_slice_starts_with(&shstr, sh_name, nlen, ".text.locality.") {
-                let oi = u32_low(sec_tab[sb]);
-                sec_tab[sb] = u32_pair(oi, 2u32); // promote to bucket 2
+            if bkt == 16u32 || el_slice_starts_with(&shstr, sh_name, nlen, ".text.locality.") {
+                if bkt == 3u32 {
+                    let oi = u32_low(sec_tab[sb]);
+                    sec_tab[sb] = u32_pair(oi, 2u32); // promote to bucket 2
+                }
                 let p_off = pool.length;
                 var j = 0u32;
                 while j < nlen {
@@ -1303,6 +1364,34 @@ fn el_apply_link_opts(
             let tag = item[0u32];
             if tag == 73u8 { // I:1 -> emit .note.gnu.build-id (SHA-1)
                 if item.length > 2u32 && item[2u32] == 49u8 { ctx[32u32] = 1u64; }
+            } else if tag == 77u8 { // M:1 -> bare-metal ELF64 layout mode
+                if item.length > 2u32 && item[2u32] == 49u8 { ctx[57u32] = ctx[57u32] | 1u64; }
+            } else if tag == 66u8 { // B:<addr> -> custom --text-base / --image-base
+                let parsed: Array<U64> = [];
+                if !el_parse_u64_addr(&item, 2u32, item.length, &parsed) {
+                    ca_err("dew link", "invalid --text-base address (expected hex 0x... or unsigned decimal U64)");
+                    return false;
+                }
+                let base_addr = parsed[0u32];
+                if base_addr == 0u64 || (base_addr & 4095u64) != 0u64 {
+                    ca_err("dew link", "--text-base must be non-zero and 4 KiB page-aligned");
+                    return false;
+                }
+                ctx[57u32] = ctx[57u32] | 3u64;
+                ctx[58u32] = base_addr;
+            } else if tag == 83u8 { // S:<bytes> -> custom --stack-size
+                let parsed: Array<U64> = [];
+                if !el_parse_u64_addr(&item, 2u32, item.length, &parsed) {
+                    ca_err("dew link", "invalid --stack-size value (expected hex 0x... or unsigned decimal U64)");
+                    return false;
+                }
+                let stack_sz = parsed[0u32];
+                if stack_sz == 0u64 || (stack_sz & 15u64) != 0u64 {
+                    ca_err("dew link", "--stack-size must be non-zero and 16-byte aligned");
+                    return false;
+                }
+                ctx[57u32] = ctx[57u32] | 4u64;
+                ctx[59u32] = stack_sz;
             } else if tag == 68u8 { // D:NAME=TARGET
                 let eq = cli_buf_find_byte(&item, 61u8, 2u32);
                 if eq <= 2u32 || eq + 1u32 >= item.length {
@@ -1363,6 +1452,20 @@ fn el_sym_is_defined(sym_tab: Ref<Array<U32>>, gi: U32) -> Bool {
     false
 }
 
+fn el_is_linker_sym(machine: U32, pool: Ref<Array<U8>>, off: U32, len: U32) -> Bool {
+    if machine == 243u32 && el_slice_eq_str(pool, off, len, "__global_pointer$") { return true; }
+    el_slice_eq_str(pool, off, len, "__bss_start") ||
+    el_slice_eq_str(pool, off, len, "__bss_end") ||
+    el_slice_eq_str(pool, off, len, "__stack_top") ||
+    el_slice_eq_str(pool, off, len, "__stack_bottom") ||
+    el_slice_eq_str(pool, off, len, "__text_start") ||
+    el_slice_eq_str(pool, off, len, "__text_end") ||
+    el_slice_eq_str(pool, off, len, "__rodata_start") ||
+    el_slice_eq_str(pool, off, len, "__rodata_end") ||
+    el_slice_eq_str(pool, off, len, "__data_start") ||
+    el_slice_eq_str(pool, off, len, "__data_end")
+}
+
 fn el_check_undefined(machine: U32, pool: Ref<Array<U8>>, sym_tab: Ref<Array<U32>>) -> Bool {
     let nsyms = sym_tab.length / 12u32;
     let msg: Array<U8> = [];
@@ -1384,22 +1487,22 @@ fn el_check_undefined(machine: U32, pool: Ref<Array<U8>>, sym_tab: Ref<Array<U32
                     d = d + 1u32;
                 }
                 let tb = tgt * 12u32;
-                if missing < 16u32 {
-                    binbuf_clear(&msg);
-                    let _ = cli_buf_append_slice(&msg, pool, sym_tab[tb], sym_tab[tb] + sym_tab[tb + 1u32]);
-                    ca_err_detail("dew link", "undefined symbol: ", &msg);
+                if !el_is_linker_sym(machine, pool, sym_tab[tb], sym_tab[tb + 1u32]) {
+                    if missing < 16u32 {
+                        binbuf_clear(&msg);
+                        let _ = cli_buf_append_slice(&msg, pool, sym_tab[tb], sym_tab[tb] + sym_tab[tb + 1u32]);
+                        ca_err_detail("dew link", "undefined symbol: ", &msg);
+                    }
+                    missing = missing + 1u32;
+                    ok = false;
                 }
-                missing = missing + 1u32;
-                ok = false;
             }
         } else if st == 1u32 || (wrap_kind != 0u32 && has_strong_undef) {
             var target = gi;
             if wrap_kind != 0u32 { target = sym_tab[base + 6u32]; }
             if !el_sym_is_defined(sym_tab, target) {
                 let tb = target * 12u32;
-                let is_rv_gp = machine == 243u32 &&
-                    el_slice_eq_str(pool, sym_tab[tb], sym_tab[tb + 1u32], "__global_pointer$");
-                if !is_rv_gp {
+                if !el_is_linker_sym(machine, pool, sym_tab[tb], sym_tab[tb + 1u32]) {
                     if missing < 16u32 {
                         binbuf_clear(&msg);
                         let _ = cli_buf_append_slice(&msg, pool, sym_tab[tb], sym_tab[tb] + sym_tab[tb + 1u32]);
@@ -1435,13 +1538,589 @@ fn el_sort_locality(loc_list: Ref<Array<U32>>, sec_tab: Ref<Array<U64>>, pool: R
     }
 }
 
+fn el_has_undef_stack_sym(pool: Ref<Array<U8>>, sym_tab: Ref<Array<U32>>) -> Bool {
+    let nsyms = sym_tab.length / 12u32;
+    var gi = 0u32;
+    while gi < nsyms {
+        let base = gi * 12u32;
+        if sym_tab[base + 2u32] < 2u32 {
+            let off = sym_tab[base];
+            let len = sym_tab[base + 1u32];
+            if el_slice_eq_str(pool, off, len, "__stack_top") ||
+                el_slice_eq_str(pool, off, len, "__stack_bottom") {
+                return true;
+            }
+        }
+        gi = gi + 1u32;
+    }
+    false
+}
+
+fn el_has_common_sym(sym_tab: Ref<Array<U32>>) -> Bool {
+    let nsyms = sym_tab.length / 12u32;
+    var gi = 0u32;
+    while gi < nsyms {
+        if sym_tab[gi * 12u32 + 2u32] == 4u32 { return true; }
+        gi = gi + 1u32;
+    }
+    false
+}
+
+fn el_synthesize_linker_syms(
+    machine: U32,
+    pool: Ref<Array<U8>>,
+    sym_tab: Ref<Array<U32>>,
+    vals: Ref<Array<U64>>
+) -> Unit {
+    let nsyms = sym_tab.length / 12u32;
+    var gi = 0u32;
+    while gi < nsyms {
+        let base = gi * 12u32;
+        if sym_tab[base + 2u32] < 2u32 {
+            let off = sym_tab[base];
+            let len = sym_tab[base + 1u32];
+            var matched = true;
+            var v = 0u64;
+            if machine == 243u32 && el_slice_eq_str(pool, off, len, "__global_pointer$") {
+                v = vals[10u32];
+            } else if el_slice_eq_str(pool, off, len, "__text_start") {
+                v = vals[0u32];
+            } else if el_slice_eq_str(pool, off, len, "__text_end") {
+                v = vals[1u32];
+            } else if el_slice_eq_str(pool, off, len, "__rodata_start") {
+                v = vals[2u32];
+            } else if el_slice_eq_str(pool, off, len, "__rodata_end") {
+                v = vals[3u32];
+            } else if el_slice_eq_str(pool, off, len, "__data_start") {
+                v = vals[4u32];
+            } else if el_slice_eq_str(pool, off, len, "__data_end") {
+                v = vals[5u32];
+            } else if el_slice_eq_str(pool, off, len, "__bss_start") {
+                v = vals[6u32];
+            } else if el_slice_eq_str(pool, off, len, "__bss_end") {
+                v = vals[7u32];
+            } else if el_slice_eq_str(pool, off, len, "__stack_bottom") {
+                v = vals[8u32];
+            } else if el_slice_eq_str(pool, off, len, "__stack_top") {
+                v = vals[9u32];
+            } else {
+                matched = false;
+            }
+            if matched {
+                sym_tab[base + 2u32] = 5u32; // SHN_ABS
+                sym_tab[base + 4u32] = 16u32; // STB_GLOBAL | STT_NOTYPE
+                el_sym_set_val(sym_tab, gi, v);
+            }
+        }
+        gi = gi + 1u32;
+    }
+}
+
+fn el_resolve_defsym_aliases(sym_tab: Ref<Array<U32>>) -> Unit {
+    let nsyms = sym_tab.length / 12u32;
+    var gi = 0u32;
+    while gi < nsyms {
+        let base = gi * 12u32;
+        if sym_tab[base + 2u32] == 6u32 {
+            var cur = sym_tab[base + 3u32];
+            var d = 0u32;
+            while d < 8u32 && sym_tab[cur * 12u32 + 2u32] == 6u32 {
+                cur = sym_tab[cur * 12u32 + 3u32];
+                d = d + 1u32;
+            }
+            el_sym_set_val(sym_tab, gi, el_sym_get_val(sym_tab, cur));
+            el_sym_set_size(sym_tab, gi, el_sym_get_size(sym_tab, cur));
+        }
+        gi = gi + 1u32;
+    }
+}
+
+fn el_layout_debug_sections(sec_tab: Ref<Array<U64>>, dbg_start: U64, ctx: Ref<Array<U64>>) -> U64 {
+    let nsecs = sec_tab.length / 9u32;
+    var dbg_cur = dbg_start;
+    var db = 6u32;
+    while db <= 13u32 {
+        let base_al = if db == 11u32 { 8u64 } else { 1u64 };
+        var rel_off = 0u64;
+        var has_any = false;
+        var sec_file_start = 0u64;
+        var si = 0u32;
+        while si < nsecs {
+            let sb = si * 9u32;
+            if u32_high(sec_tab[sb]) == db && sec_tab[sb + 4u32] > 0u64 {
+                if !has_any {
+                    dbg_cur = el_align_up_u64(dbg_cur, base_al);
+                    sec_file_start = dbg_cur;
+                    has_any = true;
+                }
+                let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
+                let sz = sec_tab[sb + 4u32];
+                rel_off = el_align_up_u64(rel_off, al);
+                sec_tab[sb + 6u32] = rel_off;
+                sec_tab[sb + 7u32] = sec_file_start + rel_off;
+                rel_off = rel_off + sz;
+            }
+            si = si + 1u32;
+        }
+        let slot = 41u32 + (db - 6u32) * 2u32;
+        if has_any {
+            ctx[slot] = sec_file_start;
+            ctx[slot + 1u32] = rel_off;
+            dbg_cur = sec_file_start + rel_off;
+        } else {
+            ctx[slot] = 0u64;
+            ctx[slot + 1u32] = 0u64;
+        }
+        db = db + 1u32;
+    }
+    dbg_cur
+}
+
+fn el_bm_place_sec(
+    sec_tab: Ref<Array<U64>>,
+    si: U32,
+    state: Ref<Array<U64>>,
+    ovf: Ref<Array<U32>>
+) -> Bool {
+    let sb = si * 9u32;
+    let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
+    let sz = sec_tab[sb + 4u32];
+    if al > 4096u64 {
+        ca_err("dew link", "bare-metal section alignment exceeds 4 KiB page size");
+        ovf[0u32] = 2u32;
+        return false;
+    }
+    if sz == 0u64 {
+        sec_tab[sb + 6u32] = state[0u32];
+        sec_tab[sb + 7u32] = state[1u32];
+        return true;
+    }
+    let cur_v = state[0u32];
+    let cur_o = state[1u32];
+    let aligned_v = el_checked_align_up_u64(cur_v, al, ovf);
+    if ovf[0u32] != 0u32 { return false; }
+    let pad = aligned_v - cur_v;
+    let next_o = el_checked_add_u64(cur_o, pad, ovf);
+    if ovf[0u32] != 0u32 { return false; }
+    sec_tab[sb + 6u32] = aligned_v;
+    sec_tab[sb + 7u32] = next_o;
+    state[0u32] = el_checked_add_u64(aligned_v, sz, ovf);
+    state[1u32] = el_checked_add_u64(next_o, sz, ovf);
+    ovf[0u32] == 0u32
+}
+
+fn el_bm_err_if_ovf(ovf: Ref<Array<U32>>) -> Bool {
+    if ovf[0u32] == 1u32 {
+        ca_err("dew link", "virtual address space overflow");
+    }
+    false
+}
+
+fn el_bm_align_seg(state: Ref<Array<U64>>, page_size: U64, ovf: Ref<Array<U32>>) -> Bool {
+    let cur_v = state[0u32];
+    let aligned_v = el_checked_align_up_u64(cur_v, page_size, ovf);
+    if ovf[0u32] != 0u32 { return false; }
+    let pad = aligned_v - cur_v;
+    state[0u32] = aligned_v;
+    state[1u32] = el_checked_add_u64(state[1u32], pad, ovf);
+    ovf[0u32] == 0u32
+}
+
+fn el_compute_layout_bare_metal(
+    machine: U32,
+    sec_tab: Ref<Array<U64>>,
+    pool: Ref<Array<U8>>,
+    sym_tab: Ref<Array<U32>>,
+    ctx: Ref<Array<U64>>
+) -> Bool {
+    let page_size = 4096u64;
+    let text_base = if (ctx[57u32] & 2u64) != 0u64 { ctx[58u32] } else { 2097152u64 };
+    let want_build_id = ctx[32u32] != 0u64;
+    let nsecs = sec_tab.length / 9u32;
+    let got_count = u32_low(ctx[25u32]);
+    let ovf: Array<U32> = [0u32];
+    let state: Array<U64> = [text_base, 4096u64]; // [cur_vaddr, cur_off]
+
+    // 1. RX segment: strictly starts at text_base (p_offset = 0x1000, headers stay outside PT_LOAD).
+    //    Order: bucket 15 (.text.boot) -> bucket 16 (.text.boot.* sorted) ->
+    //           bucket 2 (.text.locality.* sorted) -> bucket 3 (.text).
+    let rx_vaddr = state[0u32];
+    let rx_off = state[1u32];
+
+    var si = 0u32;
+    while si < nsecs {
+        if u32_high(sec_tab[si * 9u32]) == 15u32 {
+            if !el_bm_place_sec(sec_tab, si, &state, &ovf) { return el_bm_err_if_ovf(&ovf); }
+        }
+        si = si + 1u32;
+    }
+
+    let boot_sub: Array<U32> = [];
+    let loc_list: Array<U32> = [];
+    si = 0u32;
+    while si < nsecs {
+        let bkt = u32_high(sec_tab[si * 9u32]);
+        if bkt == 16u32 { boot_sub.push(si); }
+        else if bkt == 2u32 { loc_list.push(si); }
+        si = si + 1u32;
+    }
+    if boot_sub.length > 1u32 { el_sort_locality(&boot_sub, sec_tab, pool); }
+    if loc_list.length > 1u32 { el_sort_locality(&loc_list, sec_tab, pool); }
+
+    var li = 0u32;
+    while li < boot_sub.length {
+        if !el_bm_place_sec(sec_tab, boot_sub[li], &state, &ovf) { return el_bm_err_if_ovf(&ovf); }
+        li = li + 1u32;
+    }
+    li = 0u32;
+    while li < loc_list.length {
+        if !el_bm_place_sec(sec_tab, loc_list[li], &state, &ovf) { return el_bm_err_if_ovf(&ovf); }
+        li = li + 1u32;
+    }
+    si = 0u32;
+    while si < nsecs {
+        if u32_high(sec_tab[si * 9u32]) == 3u32 {
+            if !el_bm_place_sec(sec_tab, si, &state, &ovf) { return el_bm_err_if_ovf(&ovf); }
+        }
+        si = si + 1u32;
+    }
+    let rx_filesz = state[1u32] - rx_off;
+    let has_rx = rx_filesz > 0u64;
+
+    // 2. RO segment (optional, emitted only if .rodata / .eh_frame / build-id has bytes).
+    var has_ro_content = want_build_id;
+    si = 0u32;
+    while si < nsecs {
+        let bkt = u32_high(sec_tab[si * 9u32]);
+        if (bkt == 1u32 || bkt == 14u32) && sec_tab[si * 9u32 + 4u32] > 0u64 {
+            has_ro_content = true;
+            break;
+        }
+        si = si + 1u32;
+    }
+
+    var ro_vaddr = state[0u32];
+    var ro_off = state[1u32];
+    var ro_filesz = 0u64;
+    var rodata_vaddr = state[0u32];
+    var rodata_off = state[1u32];
+    var rodata_sz = 0u64;
+    var build_id_vaddr = 0u64;
+    var build_id_off = 0u64;
+    var eh_vaddr = 0u64;
+    var eh_off = 0u64;
+    var eh_sz = 0u64;
+    var has_eh = false;
+
+    if has_ro_content {
+        if has_rx && !el_bm_align_seg(&state, page_size, &ovf) {
+            ca_err("dew link", "virtual address space overflow");
+            return false;
+        }
+        ro_vaddr = state[0u32];
+        ro_off = state[1u32];
+        if want_build_id {
+            build_id_vaddr = state[0u32];
+            build_id_off = state[1u32];
+            state[0u32] = el_checked_add_u64(state[0u32], 36u64, &ovf);
+            state[1u32] = el_checked_add_u64(state[1u32], 36u64, &ovf);
+            if ovf[0u32] != 0u32 {
+                ca_err("dew link", "virtual address space overflow");
+                return false;
+            }
+        }
+        rodata_vaddr = state[0u32];
+        rodata_off = state[1u32];
+        si = 0u32;
+        while si < nsecs {
+            if u32_high(sec_tab[si * 9u32]) == 1u32 {
+                if !el_bm_place_sec(sec_tab, si, &state, &ovf) { return el_bm_err_if_ovf(&ovf); }
+            }
+            si = si + 1u32;
+        }
+        rodata_sz = state[1u32] - rodata_off;
+        si = 0u32;
+        while si < nsecs {
+            let sb = si * 9u32;
+            if u32_high(sec_tab[sb]) == 14u32 && sec_tab[sb + 4u32] > 0u64 {
+                if !has_eh {
+                    if !el_bm_align_seg(&state, 8u64, &ovf) { return el_bm_err_if_ovf(&ovf); }
+                    eh_vaddr = state[0u32];
+                    eh_off = state[1u32];
+                    has_eh = true;
+                }
+                if !el_bm_place_sec(sec_tab, si, &state, &ovf) { return el_bm_err_if_ovf(&ovf); }
+            }
+            si = si + 1u32;
+        }
+        if has_eh {
+            state[0u32] = el_checked_add_u64(state[0u32], 4u64, &ovf);
+            state[1u32] = el_checked_add_u64(state[1u32], 4u64, &ovf);
+            if ovf[0u32] != 0u32 {
+                ca_err("dew link", "virtual address space overflow");
+                return false;
+            }
+            eh_sz = state[1u32] - eh_off;
+        }
+        ro_filesz = state[1u32] - ro_off;
+    } else {
+        si = 0u32;
+        while si < nsecs {
+            let sb = si * 9u32;
+            if u32_high(sec_tab[sb]) == 1u32 {
+                sec_tab[sb + 6u32] = rodata_vaddr;
+                sec_tab[sb + 7u32] = rodata_off;
+            }
+            si = si + 1u32;
+        }
+    }
+
+    // 3. RW segment (optional: .data + .got + .bss + SHN_COMMON + optional stack).
+    let need_stack = (ctx[57u32] & 4u64) != 0u64 || el_has_undef_stack_sym(pool, sym_tab);
+    var has_rw_content = got_count > 0u32 || need_stack || el_has_common_sym(sym_tab);
+    if !has_rw_content {
+        si = 0u32;
+        while si < nsecs {
+            let bkt = u32_high(sec_tab[si * 9u32]);
+            if (bkt == 4u32 || bkt == 5u32) && sec_tab[si * 9u32 + 4u32] > 0u64 {
+                has_rw_content = true;
+                break;
+            }
+            si = si + 1u32;
+        }
+    }
+
+    if has_rw_content && (has_rx || has_ro_content) {
+        if !el_bm_align_seg(&state, page_size, &ovf) {
+            ca_err("dew link", "virtual address space overflow");
+            return false;
+        }
+    }
+    let rw_vaddr = state[0u32];
+    let rw_off = state[1u32];
+
+    if has_rw_content {
+        si = 0u32;
+        while si < nsecs {
+            if u32_high(sec_tab[si * 9u32]) == 4u32 {
+                if !el_bm_place_sec(sec_tab, si, &state, &ovf) { return el_bm_err_if_ovf(&ovf); }
+            }
+            si = si + 1u32;
+        }
+    } else {
+        si = 0u32;
+        while si < nsecs {
+            let sb = si * 9u32;
+            if u32_high(sec_tab[sb]) == 4u32 {
+                if u64_from_u32(u32_low(sec_tab[sb + 1u32])) > page_size {
+                    ca_err("dew link", "bare-metal section alignment exceeds 4 KiB page size");
+                    return false;
+                }
+                sec_tab[sb + 6u32] = rw_vaddr;
+                sec_tab[sb + 7u32] = rw_off;
+            }
+            si = si + 1u32;
+        }
+    }
+
+    var got_vaddr = state[0u32];
+    var got_off = state[1u32];
+    if got_count > 0u32 {
+        if !el_bm_align_seg(&state, 8u64, &ovf) {
+            ca_err("dew link", "virtual address space overflow");
+            return false;
+        }
+        got_vaddr = state[0u32];
+        got_off = state[1u32];
+        let got_bytes = u64_from_u32(got_count) * 8u64;
+        state[0u32] = el_checked_add_u64(state[0u32], got_bytes, &ovf);
+        state[1u32] = el_checked_add_u64(state[1u32], got_bytes, &ovf);
+        if ovf[0u32] != 0u32 {
+            ca_err("dew link", "virtual address space overflow");
+            return false;
+        }
+    }
+    let rw_filesz = state[1u32] - rw_off;
+    let data_end_vaddr = state[0u32];
+
+    var cur_mem = if has_rw_content { el_checked_align_up_u64(data_end_vaddr, 8u64, &ovf) } else { data_end_vaddr };
+    if ovf[0u32] != 0u32 {
+        ca_err("dew link", "virtual address space overflow");
+        return false;
+    }
+    var bss_vaddr = cur_mem;
+    var has_bss = false;
+    si = 0u32;
+    while si < nsecs {
+        let sb = si * 9u32;
+        if u32_high(sec_tab[sb]) == 5u32 {
+            let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
+            let sz = sec_tab[sb + 4u32];
+            if al > page_size {
+                ca_err("dew link", "bare-metal section alignment exceeds 4 KiB page size");
+                return false;
+            }
+            if sz == 0u64 {
+                sec_tab[sb + 6u32] = cur_mem;
+                sec_tab[sb + 7u32] = state[1u32];
+            } else {
+                cur_mem = el_checked_align_up_u64(cur_mem, al, &ovf);
+                if ovf[0u32] != 0u32 {
+                    ca_err("dew link", "virtual address space overflow");
+                    return false;
+                }
+                if !has_bss { bss_vaddr = cur_mem; has_bss = true; }
+                sec_tab[sb + 6u32] = cur_mem;
+                sec_tab[sb + 7u32] = state[1u32];
+                cur_mem = el_checked_add_u64(cur_mem, sz, &ovf);
+                if ovf[0u32] != 0u32 {
+                    ca_err("dew link", "virtual address space overflow");
+                    return false;
+                }
+            }
+        }
+        si = si + 1u32;
+    }
+
+    // Finalize defined symbol addresses and place SHN_COMMON symbols in .bss.
+    let nsyms = sym_tab.length / 12u32;
+    var gi = 0u32;
+    while gi < nsyms {
+        let base = gi * 12u32;
+        let st = sym_tab[base + 2u32];
+        if st == 2u32 || st == 3u32 {
+            let def_si = sym_tab[base + 3u32];
+            let sv = el_checked_add_u64(sec_tab[def_si * 9u32 + 6u32], el_sym_get_val(sym_tab, gi), &ovf);
+            if ovf[0u32] != 0u32 {
+                ca_err("dew link", "virtual address space overflow");
+                return false;
+            }
+            el_sym_set_val(sym_tab, gi, sv);
+        } else if st == 4u32 {
+            let al = el_sym_get_val(sym_tab, gi);
+            let sz = el_sym_get_size(sym_tab, gi);
+            if al > page_size {
+                ca_err("dew link", "bare-metal section alignment exceeds 4 KiB page size");
+                return false;
+            }
+            cur_mem = el_checked_align_up_u64(cur_mem, if al == 0u64 { 1u64 } else { al }, &ovf);
+            if ovf[0u32] != 0u32 {
+                ca_err("dew link", "virtual address space overflow");
+                return false;
+            }
+            if !has_bss && sz > 0u64 { bss_vaddr = cur_mem; has_bss = true; }
+            el_sym_set_val(sym_tab, gi, cur_mem);
+            cur_mem = el_checked_add_u64(cur_mem, sz, &ovf);
+            if ovf[0u32] != 0u32 {
+                ca_err("dew link", "virtual address space overflow");
+                return false;
+            }
+        }
+        gi = gi + 1u32;
+    }
+
+    var bss_end = bss_vaddr;
+    if has_bss {
+        bss_end = el_checked_align_up_u64(cur_mem, 8u64, &ovf);
+        if ovf[0u32] != 0u32 {
+            ca_err("dew link", "virtual address space overflow");
+            return false;
+        }
+        cur_mem = bss_end;
+    } else if !need_stack {
+        bss_vaddr = data_end_vaddr;
+        bss_end = data_end_vaddr;
+        cur_mem = data_end_vaddr;
+    } else {
+        cur_mem = data_end_vaddr;
+    }
+
+    let stack_size = if (ctx[57u32] & 4u64) != 0u64 { ctx[59u32] } else { 65536u64 };
+    var stack_base = bss_end;
+    var stack_top = bss_end;
+    if need_stack {
+        stack_base = el_checked_align_up_u64(bss_end, 16u64, &ovf);
+        stack_top = el_checked_add_u64(stack_base, stack_size, &ovf);
+        if ovf[0u32] != 0u32 {
+            ca_err("dew link", "virtual address space overflow");
+            return false;
+        }
+        cur_mem = stack_top;
+    }
+
+    let gp_val = if rw_vaddr <= 18446744073709549567u64 { rw_vaddr + 2048u64 } else { rw_vaddr };
+    let sym_vals: Array<U64> = [
+        rx_vaddr,
+        rx_vaddr + rx_filesz,
+        rodata_vaddr,
+        rodata_vaddr + rodata_sz,
+        rw_vaddr,
+        data_end_vaddr,
+        bss_vaddr,
+        bss_end,
+        stack_base,
+        stack_top,
+        gp_val
+    ];
+    el_synthesize_linker_syms(machine, pool, sym_tab, &sym_vals);
+    el_resolve_defsym_aliases(sym_tab);
+
+    let rw_memsz = cur_mem - rw_vaddr;
+    let bss_sz = bss_end - bss_vaddr;
+    var phnum = 0u64;
+    if has_rx { phnum = phnum + 1u64; }
+    if has_ro_content { phnum = phnum + 1u64; }
+    if rw_memsz > 0u64 { phnum = phnum + 1u64; }
+    if want_build_id { phnum = phnum + 1u64; }
+
+    let dbg_start = if rw_memsz > 0u64 { rw_off + rw_filesz }
+        else if has_ro_content { ro_off + ro_filesz }
+        else if has_rx { rx_off + rx_filesz }
+        else { 4096u64 };
+    let dbg_cur = el_layout_debug_sections(sec_tab, dbg_start, ctx);
+
+    ctx[0u32] = page_size;
+    ctx[1u32] = text_base;
+    ctx[2u32] = phnum;
+    ctx[3u32] = ro_vaddr;
+    ctx[4u32] = ro_off;
+    ctx[5u32] = ro_filesz;
+    ctx[6u32] = rodata_vaddr;
+    ctx[7u32] = rodata_off;
+    ctx[8u32] = rodata_sz;
+    ctx[9u32] = rx_vaddr;
+    ctx[10u32] = rx_off;
+    ctx[11u32] = rx_filesz;
+    ctx[12u32] = rw_vaddr;
+    ctx[13u32] = rw_off;
+    ctx[14u32] = rw_filesz;
+    ctx[15u32] = rw_memsz;
+    ctx[16u32] = got_vaddr;
+    ctx[17u32] = got_off;
+    ctx[18u32] = bss_vaddr;
+    ctx[19u32] = bss_sz;
+    ctx[33u32] = build_id_vaddr;
+    ctx[34u32] = build_id_off;
+    ctx[35u32] = eh_vaddr;
+    ctx[36u32] = eh_off;
+    ctx[37u32] = eh_sz;
+    ctx[38u32] = dbg_cur;
+    ctx[60u32] = if has_ro_content { 1u64 } else { 0u64 };
+    ctx[61u32] = if has_rx { 1u64 } else { 0u64 };
+    true
+}
+
 fn el_compute_layout(
     machine: U32,
     sec_tab: Ref<Array<U64>>,
     pool: Ref<Array<U8>>,
     sym_tab: Ref<Array<U32>>,
     ctx: Ref<Array<U64>>
-) -> Unit {
+) -> Bool {
+    if (ctx[57u32] & 1u64) != 0u64 {
+        return el_compute_layout_bare_metal(machine, sec_tab, pool, sym_tab, ctx);
+    }
+
     let page_size = if machine == 183u32 { 65536u64 } else { 4096u64 };
     let base_vaddr = 2097152u64; // 0x200000
     let want_build_id = ctx[32u32] != 0u64;
@@ -1506,20 +2185,50 @@ fn el_compute_layout(
     }
     let ro_filesz = cur_off;
 
-    // 2. RX segment: sorted bucket 2 (.text.locality.*) + bucket 3 (.text*)
+    // 2. RX segment: bucket 15 (.text.boot) + sorted bucket 16 (.text.boot.*) +
+    //    sorted bucket 2 (.text.locality.*) + bucket 3 (.text*)
     cur_off = el_align_up_u64(cur_off, page_size);
     let rx_off = cur_off;
     let rx_vaddr = base_vaddr + cur_off;
 
+    si = 0u32;
+    while si < nsecs {
+        let sb = si * 9u32;
+        if u32_high(sec_tab[sb]) == 15u32 {
+            let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
+            let sz = sec_tab[sb + 4u32];
+            cur_off = el_align_up_u64(cur_off, al);
+            sec_tab[sb + 6u32] = base_vaddr + cur_off;
+            sec_tab[sb + 7u32] = cur_off;
+            cur_off = cur_off + sz;
+        }
+        si = si + 1u32;
+    }
+
+    let boot_sub: Array<U32> = [];
     let loc_list: Array<U32> = [];
     si = 0u32;
     while si < nsecs {
-        if u32_high(sec_tab[si * 9u32]) == 2u32 { loc_list.push(si); }
+        let bkt = u32_high(sec_tab[si * 9u32]);
+        if bkt == 16u32 { boot_sub.push(si); }
+        else if bkt == 2u32 { loc_list.push(si); }
         si = si + 1u32;
     }
+    if boot_sub.length > 1u32 { el_sort_locality(&boot_sub, sec_tab, pool); }
     if loc_list.length > 1u32 { el_sort_locality(&loc_list, sec_tab, pool); }
 
     var li = 0u32;
+    while li < boot_sub.length {
+        let sb = boot_sub[li] * 9u32;
+        let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
+        let sz = sec_tab[sb + 4u32];
+        cur_off = el_align_up_u64(cur_off, al);
+        sec_tab[sb + 6u32] = base_vaddr + cur_off;
+        sec_tab[sb + 7u32] = cur_off;
+        cur_off = cur_off + sz;
+        li = li + 1u32;
+    }
+    li = 0u32;
     while li < loc_list.length {
         let sb = loc_list[li] * 9u32;
         let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
@@ -1606,74 +2315,49 @@ fn el_compute_layout(
             if first_bss { bss_vaddr = cur_mem; first_bss = false; }
             el_sym_set_val(sym_tab, gi, cur_mem);
             cur_mem = cur_mem + sz;
-        } else if machine == 243u32 && st < 2u32 &&
-            el_slice_eq_str(pool, sym_tab[base], sym_tab[base + 1u32], "__global_pointer$") {
-            sym_tab[base + 2u32] = 5u32; // SHN_ABS
-            el_sym_set_val(sym_tab, gi, rw_vaddr + 2048u64);
         }
         gi = gi + 1u32;
     }
 
-    // Resolve --defsym aliases now that target vaddrs are finalized.
-    gi = 0u32;
-    while gi < nsyms {
-        let base = gi * 12u32;
-        if sym_tab[base + 2u32] == 6u32 {
-            var cur = sym_tab[base + 3u32];
-            var d = 0u32;
-            while d < 8u32 && sym_tab[cur * 12u32 + 2u32] == 6u32 {
-                cur = sym_tab[cur * 12u32 + 3u32];
-                d = d + 1u32;
-            }
-            el_sym_set_val(sym_tab, gi, el_sym_get_val(sym_tab, cur));
-            el_sym_set_size(sym_tab, gi, el_sym_get_size(sym_tab, cur));
+    let bss_end = cur_mem;
+    let need_stack = (ctx[57u32] & 4u64) != 0u64 || el_has_undef_stack_sym(pool, sym_tab);
+    let stack_size = if (ctx[57u32] & 4u64) != 0u64 { ctx[59u32] } else { 65536u64 };
+    var stack_base = bss_end;
+    var stack_top = bss_end;
+    if need_stack {
+        let ovf: Array<U32> = [0u32];
+        stack_base = el_checked_align_up_u64(bss_end, 16u64, &ovf);
+        stack_top = el_checked_add_u64(stack_base, stack_size, &ovf);
+        if ovf[0u32] != 0u32 {
+            ca_err("dew link", "virtual address space overflow");
+            return false;
         }
-        gi = gi + 1u32;
+        cur_mem = stack_top;
     }
+
+    let sym_vals: Array<U64> = [
+        rx_vaddr,
+        rx_vaddr + rx_filesz,
+        rodata_vaddr,
+        rodata_vaddr + rodata_sz,
+        rw_vaddr,
+        rw_vaddr + rw_filesz,
+        bss_vaddr,
+        bss_end,
+        stack_base,
+        stack_top,
+        rw_vaddr + 2048u64
+    ];
+    el_synthesize_linker_syms(machine, pool, sym_tab, &sym_vals);
+    el_resolve_defsym_aliases(sym_tab);
 
     let rw_memsz = cur_mem - rw_vaddr;
-    let bss_sz = cur_mem - bss_vaddr;
+    let bss_sz = bss_end - bss_vaddr;
     var phnum = if rw_memsz > 0u64 { 4u64 } else { 3u64 };
     if want_build_id { phnum = phnum + 1u64; }
 
-    // 4. Non-alloc .debug_* sections (buckets 6..13) laid out sequentially after loadable segments.
-    // Each input section's `out_vaddr` is its offset within the merged .debug_* section!
-    var dbg_cur = if rw_memsz > 0u64 { rw_off + rw_filesz } else { rx_off + rx_filesz };
-    var db = 6u32;
-    while db <= 13u32 {
-        let base_al = if db == 11u32 { 8u64 } else { 1u64 };
-        var rel_off = 0u64;
-        var has_any = false;
-        var sec_file_start = 0u64;
-        si = 0u32;
-        while si < nsecs {
-            let sb = si * 9u32;
-            if u32_high(sec_tab[sb]) == db && sec_tab[sb + 4u32] > 0u64 {
-                if !has_any {
-                    dbg_cur = el_align_up_u64(dbg_cur, base_al);
-                    sec_file_start = dbg_cur;
-                    has_any = true;
-                }
-                let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
-                let sz = sec_tab[sb + 4u32];
-                rel_off = el_align_up_u64(rel_off, al);
-                sec_tab[sb + 6u32] = rel_off;
-                sec_tab[sb + 7u32] = sec_file_start + rel_off;
-                rel_off = rel_off + sz;
-            }
-            si = si + 1u32;
-        }
-        let slot = 41u32 + (db - 6u32) * 2u32;
-        if has_any {
-            ctx[slot] = sec_file_start;
-            ctx[slot + 1u32] = rel_off;
-            dbg_cur = sec_file_start + rel_off;
-        } else {
-            ctx[slot] = 0u64;
-            ctx[slot + 1u32] = 0u64;
-        }
-        db = db + 1u32;
-    }
+    let dbg_start = if rw_memsz > 0u64 { rw_off + rw_filesz } else { rx_off + rx_filesz };
+    let dbg_cur = el_layout_debug_sections(sec_tab, dbg_start, ctx);
 
     ctx[0u32] = page_size;
     ctx[1u32] = base_vaddr;
@@ -1701,6 +2385,9 @@ fn el_compute_layout(
     ctx[36u32] = eh_off;
     ctx[37u32] = eh_sz;
     ctx[38u32] = dbg_cur;
+    ctx[60u32] = 1u64;
+    ctx[61u32] = 1u64;
+    true
 }
 
 // ============================================================================
@@ -1939,9 +2626,19 @@ fn el_apply_reloc_riscv64(
         binbuf_patch_u32_le(sec_buf, r_off, old + u32_low(s_plus_a));
         return 0;
     }
+    if r_type == 36u32 { // R_RISCV_ADD64
+        let old = binbuf_read_u64_le(sec_buf, r_off);
+        binbuf_patch_u64_le(sec_buf, r_off, old + s_plus_a);
+        return 0;
+    }
     if r_type == 39u32 { // R_RISCV_SUB32
         let old = binbuf_read_u32_le(sec_buf, r_off);
         binbuf_patch_u32_le(sec_buf, r_off, old - u32_low(s_plus_a));
+        return 0;
+    }
+    if r_type == 40u32 { // R_RISCV_SUB64
+        let old = binbuf_read_u64_le(sec_buf, r_off);
+        binbuf_patch_u64_le(sec_buf, r_off, old - s_plus_a);
         return 0;
     }
     if r_type == 44u32 { // R_RISCV_RVC_BRANCH
@@ -2042,7 +2739,7 @@ fn el_reloc_width(machine: U32, r_type: U32) -> U32 {
         return 0u32;
     }
     if machine == 243u32 {
-        if r_type == 2u32 || r_type == 18u32 || r_type == 19u32 { return 8u32; }
+        if r_type == 2u32 || r_type == 18u32 || r_type == 19u32 || r_type == 36u32 || r_type == 40u32 { return 8u32; }
         if r_type == 1u32 || r_type == 16u32 || r_type == 17u32 || r_type == 20u32 ||
             r_type == 23u32 || r_type == 24u32 || r_type == 25u32 || r_type == 26u32 ||
             r_type == 27u32 || r_type == 28u32 || r_type == 35u32 || r_type == 39u32 ||
@@ -2264,59 +2961,105 @@ fn el_write_elf_and_phdrs(
     let _ = binbuf_write_u16_le(&b, u16_from_u32_trunc(u32_low(ctx[39u32])));
     let _ = binbuf_write_u16_le(&b, u16_from_u32_trunc(u32_low(ctx[40u32])));
 
-    // PHDR 0: PT_LOAD RO
-    let _ = binbuf_write_u32_le(&b, 1u32);
-    let _ = binbuf_write_u32_le(&b, 4u32);
-    let _ = binbuf_write_u64_le(&b, ro_off);
-    let _ = binbuf_write_u64_le(&b, ro_vaddr);
-    let _ = binbuf_write_u64_le(&b, ro_vaddr);
-    let _ = binbuf_write_u64_le(&b, ro_filesz);
-    let _ = binbuf_write_u64_le(&b, ro_filesz);
-    let _ = binbuf_write_u64_le(&b, page_size);
-
-    // PHDR 1: PT_LOAD RX
-    let _ = binbuf_write_u32_le(&b, 1u32);
-    let _ = binbuf_write_u32_le(&b, 5u32);
-    let _ = binbuf_write_u64_le(&b, rx_off);
-    let _ = binbuf_write_u64_le(&b, rx_vaddr);
-    let _ = binbuf_write_u64_le(&b, rx_vaddr);
-    let _ = binbuf_write_u64_le(&b, rx_filesz);
-    let _ = binbuf_write_u64_le(&b, rx_filesz);
-    let _ = binbuf_write_u64_le(&b, page_size);
-
-    // PHDR 2 (optional): PT_LOAD RW
-    if rw_memsz > 0u64 {
+    let bare_metal = (ctx[57u32] & 1u64) != 0u64;
+    if bare_metal {
+        // Bare-metal PHDRs in ascending vaddr/offset order (headers stay outside PT_LOAD):
+        //   optional PT_LOAD RX -> optional PT_LOAD RO -> optional PT_LOAD RW -> optional PT_NOTE.
+        if ctx[61u32] != 0u64 {
+            let _ = binbuf_write_u32_le(&b, 1u32);
+            let _ = binbuf_write_u32_le(&b, 5u32);
+            let _ = binbuf_write_u64_le(&b, rx_off);
+            let _ = binbuf_write_u64_le(&b, rx_vaddr);
+            let _ = binbuf_write_u64_le(&b, rx_vaddr);
+            let _ = binbuf_write_u64_le(&b, rx_filesz);
+            let _ = binbuf_write_u64_le(&b, rx_filesz);
+            let _ = binbuf_write_u64_le(&b, page_size);
+        }
+        if ctx[60u32] != 0u64 {
+            let _ = binbuf_write_u32_le(&b, 1u32);
+            let _ = binbuf_write_u32_le(&b, 4u32);
+            let _ = binbuf_write_u64_le(&b, ro_off);
+            let _ = binbuf_write_u64_le(&b, ro_vaddr);
+            let _ = binbuf_write_u64_le(&b, ro_vaddr);
+            let _ = binbuf_write_u64_le(&b, ro_filesz);
+            let _ = binbuf_write_u64_le(&b, ro_filesz);
+            let _ = binbuf_write_u64_le(&b, page_size);
+        }
+        if rw_memsz > 0u64 {
+            let _ = binbuf_write_u32_le(&b, 1u32);
+            let _ = binbuf_write_u32_le(&b, 6u32);
+            let _ = binbuf_write_u64_le(&b, rw_off);
+            let _ = binbuf_write_u64_le(&b, rw_vaddr);
+            let _ = binbuf_write_u64_le(&b, rw_vaddr);
+            let _ = binbuf_write_u64_le(&b, rw_filesz);
+            let _ = binbuf_write_u64_le(&b, rw_memsz);
+            let _ = binbuf_write_u64_le(&b, page_size);
+        }
+        if ctx[32u32] != 0u64 {
+            let _ = binbuf_write_u32_le(&b, 4u32); // PT_NOTE
+            let _ = binbuf_write_u32_le(&b, 4u32); // PF_R
+            let _ = binbuf_write_u64_le(&b, ctx[34u32]);
+            let _ = binbuf_write_u64_le(&b, ctx[33u32]);
+            let _ = binbuf_write_u64_le(&b, ctx[33u32]);
+            let _ = binbuf_write_u64_le(&b, 36u64);
+            let _ = binbuf_write_u64_le(&b, 36u64);
+            let _ = binbuf_write_u64_le(&b, 4u64);
+        }
+    } else {
+        // PHDR 0: PT_LOAD RO
         let _ = binbuf_write_u32_le(&b, 1u32);
-        let _ = binbuf_write_u32_le(&b, 6u32);
-        let _ = binbuf_write_u64_le(&b, rw_off);
-        let _ = binbuf_write_u64_le(&b, rw_vaddr);
-        let _ = binbuf_write_u64_le(&b, rw_vaddr);
-        let _ = binbuf_write_u64_le(&b, rw_filesz);
-        let _ = binbuf_write_u64_le(&b, rw_memsz);
+        let _ = binbuf_write_u32_le(&b, 4u32);
+        let _ = binbuf_write_u64_le(&b, ro_off);
+        let _ = binbuf_write_u64_le(&b, ro_vaddr);
+        let _ = binbuf_write_u64_le(&b, ro_vaddr);
+        let _ = binbuf_write_u64_le(&b, ro_filesz);
+        let _ = binbuf_write_u64_le(&b, ro_filesz);
         let _ = binbuf_write_u64_le(&b, page_size);
-    }
 
-    // Optional PT_NOTE for .note.gnu.build-id
-    if ctx[32u32] != 0u64 {
-        let _ = binbuf_write_u32_le(&b, 4u32); // PT_NOTE
-        let _ = binbuf_write_u32_le(&b, 4u32); // PF_R
-        let _ = binbuf_write_u64_le(&b, ctx[34u32]);
-        let _ = binbuf_write_u64_le(&b, ctx[33u32]);
-        let _ = binbuf_write_u64_le(&b, ctx[33u32]);
-        let _ = binbuf_write_u64_le(&b, 36u64);
-        let _ = binbuf_write_u64_le(&b, 36u64);
-        let _ = binbuf_write_u64_le(&b, 4u64);
-    }
+        // PHDR 1: PT_LOAD RX
+        let _ = binbuf_write_u32_le(&b, 1u32);
+        let _ = binbuf_write_u32_le(&b, 5u32);
+        let _ = binbuf_write_u64_le(&b, rx_off);
+        let _ = binbuf_write_u64_le(&b, rx_vaddr);
+        let _ = binbuf_write_u64_le(&b, rx_vaddr);
+        let _ = binbuf_write_u64_le(&b, rx_filesz);
+        let _ = binbuf_write_u64_le(&b, rx_filesz);
+        let _ = binbuf_write_u64_le(&b, page_size);
 
-    // Final PHDR: PT_GNU_STACK (non-executable)
-    let _ = binbuf_write_u32_le(&b, 1685382481u32);
-    let _ = binbuf_write_u32_le(&b, 6u32);
-    let _ = binbuf_write_u64_le(&b, 0u64);
-    let _ = binbuf_write_u64_le(&b, 0u64);
-    let _ = binbuf_write_u64_le(&b, 0u64);
-    let _ = binbuf_write_u64_le(&b, 0u64);
-    let _ = binbuf_write_u64_le(&b, 0u64);
-    let _ = binbuf_write_u64_le(&b, 16u64);
+        // PHDR 2 (optional): PT_LOAD RW
+        if rw_memsz > 0u64 {
+            let _ = binbuf_write_u32_le(&b, 1u32);
+            let _ = binbuf_write_u32_le(&b, 6u32);
+            let _ = binbuf_write_u64_le(&b, rw_off);
+            let _ = binbuf_write_u64_le(&b, rw_vaddr);
+            let _ = binbuf_write_u64_le(&b, rw_vaddr);
+            let _ = binbuf_write_u64_le(&b, rw_filesz);
+            let _ = binbuf_write_u64_le(&b, rw_memsz);
+            let _ = binbuf_write_u64_le(&b, page_size);
+        }
+
+        // Optional PT_NOTE for .note.gnu.build-id
+        if ctx[32u32] != 0u64 {
+            let _ = binbuf_write_u32_le(&b, 4u32); // PT_NOTE
+            let _ = binbuf_write_u32_le(&b, 4u32); // PF_R
+            let _ = binbuf_write_u64_le(&b, ctx[34u32]);
+            let _ = binbuf_write_u64_le(&b, ctx[33u32]);
+            let _ = binbuf_write_u64_le(&b, ctx[33u32]);
+            let _ = binbuf_write_u64_le(&b, 36u64);
+            let _ = binbuf_write_u64_le(&b, 36u64);
+            let _ = binbuf_write_u64_le(&b, 4u64);
+        }
+
+        // Final PHDR: PT_GNU_STACK (non-executable)
+        let _ = binbuf_write_u32_le(&b, 1685382481u32);
+        let _ = binbuf_write_u32_le(&b, 6u32);
+        let _ = binbuf_write_u64_le(&b, 0u64);
+        let _ = binbuf_write_u64_le(&b, 0u64);
+        let _ = binbuf_write_u64_le(&b, 0u64);
+        let _ = binbuf_write_u64_le(&b, 0u64);
+        let _ = binbuf_write_u64_le(&b, 0u64);
+        let _ = binbuf_write_u64_le(&b, 16u64);
+    }
 
     let pos: Array<U64> = [];
     el_pwrite_buf(out_fd, 0u64, &b, &pos)
@@ -2348,7 +3091,7 @@ fn el_sym_out_shndx(sym_tab: Ref<Array<U32>>, sec_tab: Ref<Array<U64>>, gi: U32)
     if st == 2u32 || st == 3u32 {
         let bkt = u32_high(sec_tab[sym_tab[cur * 12u32 + 3u32] * 9u32]);
         if bkt == 1u32 { return 1u16; }
-        if bkt == 2u32 || bkt == 3u32 { return 2u16; }
+        if bkt == 2u32 || bkt == 3u32 || bkt == 15u32 || bkt == 16u32 { return 2u16; }
         if bkt == 4u32 { return 3u16; }
         if bkt == 5u32 { return 4u16; }
     }
@@ -2543,7 +3286,7 @@ fn el_emit_sections_loop(
     while k < shnum {
         let sb = (sec_base + k) * 9u32;
         let bkt = u32_high(sec_tab[sb]);
-        if (bkt >= 1u32 && bkt <= 4u32) || (bkt >= 6u32 && bkt <= 14u32) {
+        if (bkt >= 1u32 && bkt <= 4u32) || (bkt >= 6u32 && bkt <= 16u32) {
             let rcnt = u32_high(sec_tab[sb + 1u32]);
             let in_off = sec_tab[sb + 3u32];
             let sz = sec_tab[sb + 4u32];
@@ -2673,16 +3416,7 @@ pub fn el_link_static_elf64(
     if !el_check_undefined(machine, &pool, &sym_tab) { return 1; }
 
     // Compute segment & section layout and finalize symbol virtual addresses.
-    el_compute_layout(machine, &sec_tab, &pool, &sym_tab, &ctx);
-
-    // Synthesize RISC-V __global_pointer$ if referenced and not already defined.
-    if machine == 243u32 {
-        let gp_gi = el_sym_find_str("__global_pointer$", &pool, &sym_tab, &ht);
-        if gp_gi != 4294967295u32 && !el_sym_is_defined(&sym_tab, gp_gi) {
-            sym_tab[gp_gi * 12u32 + 2u32] = 5u32; // SHN_ABS
-            el_sym_set_val(&sym_tab, gp_gi, ctx[12u32] + 2048u64);
-        }
-    }
+    if !el_compute_layout(machine, &sec_tab, &pool, &sym_tab, &ctx) { return 1; }
 
     let entry_gi = el_sym_find_str("_start", &pool, &sym_tab, &ht);
     if entry_gi == 4294967295u32 || !el_sym_is_defined(&sym_tab, entry_gi) {
