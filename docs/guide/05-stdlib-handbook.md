@@ -40,19 +40,21 @@ build/dewdrop-dew app.dew stdlib/bytes.dew stdlib/json.dew > build/app.o
 
 ### Dependency rule
 
-Across all **58** stdlib modules, the shared dependency modules are **`stdlib/bytes.dew`**, **`stdlib/types.dew`**, **`stdlib/io.dew`**, **`stdlib/args.dew`**, **`stdlib/env.dew`**, **`stdlib/path.dew`**, **`stdlib/fs.dew`**, **`stdlib/ptr.dew`**, and **`stdlib/addr.dew`**:
+Across all **63** stdlib modules, the shared dependency modules are **`stdlib/bytes.dew`**, **`stdlib/types.dew`**, **`stdlib/io.dew`**, **`stdlib/args.dew`**, **`stdlib/env.dew`**, **`stdlib/path.dew`**, **`stdlib/fs.dew`**, **`stdlib/time.dew`**, **`stdlib/math.dew`**, **`stdlib/fast_sort.dew`**, **`stdlib/ptr.dew`**, and **`stdlib/addr.dew`**:
 
 | If you use... | Also include |
 | --- | --- |
-| `args.dew`, `binbuf.dew`, `buffers.dew`, `env.dew`, `files.dew`, `http.dew`, `net.dew`, `strlist.dew`, `url.dew` | `stdlib/bytes.dew` |
+| `args.dew`, `binbuf.dew`, `buffers.dew`, `diff.dew`, `env.dew`, `files.dew`, `http.dew`, `net.dew`, `regex.dew`, `strlist.dew`, `url.dew` | `stdlib/bytes.dew` |
 | `flags.dew` | `stdlib/bytes.dew`, `stdlib/args.dew` |
 | `btree.dew`, `fast_sort.dew` | `stdlib/types.dew` |
 | `io.dew` | `stdlib/types.dew`, `stdlib/bytes.dew` |
 | `fs.dew`, `sockets.dew`, `tls.dew` | `stdlib/types.dew`, `stdlib/bytes.dew`, `stdlib/io.dew` |
+| `log.dew` | `stdlib/bytes.dew`, `stdlib/env.dew`, `stdlib/types.dew`, `stdlib/io.dew`, `stdlib/time.dew` |
+| `stats.dew` | `stdlib/bytes.dew`, `stdlib/types.dew`, `stdlib/io.dew`, `stdlib/fast_sort.dew`, `stdlib/math.dew` |
 | `process.dew` | `stdlib/bytes.dew`, `stdlib/types.dew`, `stdlib/io.dew`, `stdlib/env.dew`, `stdlib/path.dew`, `stdlib/fs.dew` |
 | `addr.dew`, `atomic.dew`, `slice.dew` | `stdlib/ptr.dew` |
 | `alloc_foundation.dew` | `stdlib/ptr.dew`, `stdlib/addr.dew` |
-| `arena.dew`, `arrays.dew`, `base64.dew`, `bitset.dew`, `bloom.dew`, `bytes.dew`, `compress.dew`, `crypto.dew`, `csv.dew`, `deque.dew`, `disjoint_set.dew`, `facet.dew`, `fenwick.dew`, `glob.dew`, `hash.dew`, `heap.dew`, `hex.dew`, `json.dew`, `lru.dew`, `math.dew`, `numbers.dew`, `option.dew`, `path.dew`, `platform.dew`, `ptr.dew`, `random.dew`, `semver.dew`, `sort.dew`, `swar.dew`, `time.dew`, `toml.dew`, `trie.dew`, `types.dew`, `utf8.dew`, `uuid.dew`, `wasi.dew`, `yaml.dew` | *(standalone — `Option` and `Result` are built into the compiler prelude)* |
+| `arena.dew`, `arrays.dew`, `base64.dew`, `bitset.dew`, `bloom.dew`, `bytes.dew`, `compress.dew`, `crypto.dew`, `csv.dew`, `deque.dew`, `disjoint_set.dew`, `facet.dew`, `fenwick.dew`, `fmt.dew`, `glob.dew`, `hash.dew`, `heap.dew`, `hex.dew`, `json.dew`, `lru.dew`, `math.dew`, `numbers.dew`, `option.dew`, `path.dew`, `platform.dew`, `ptr.dew`, `random.dew`, `semver.dew`, `sort.dew`, `swar.dew`, `time.dew`, `toml.dew`, `trie.dew`, `types.dew`, `utf8.dew`, `uuid.dew`, `wasi.dew`, `yaml.dew` | *(standalone — `Option` and `Result` are built into the compiler prelude)* |
 
 > **Target-specific raw Wasm ABI files:** `stdlib/wasi.dew` and `stdlib/facet.dew` declare raw `extern "std:wasi"` / `extern "std:facet"` host imports; do not combine them with each other or with `stdlib/args.dew` (which declares `args_get`).
 
@@ -68,8 +70,8 @@ The entire standard library follows a consistent, zero-surprise style:
 2. **Atomic rollback on error:** Fallible appending functions (`base64_decode`, `hex_decode`, `read_file`, `builder_finish`, `json_parse`, `json_print`, `url_parse`, `http_request`, `time_iso_utc`) leave your output array **completely intact** when they fail.
 3. **Mutating helpers return the new length:** Functions like `array_extend`, `bytes_append_string`, `append_u32_decimal`, `sort_u32`, `deque_push_back`, and `heap_push` return the resulting `U32` length.
 4. **Fallback-based containers:** `hash`, `deque`, and `heap` lookups/pops take a caller-chosen `fallback: U64` so they stay lightweight and non-allocating; use `*_contains` or `*_len` when you need to distinguish an empty/missing entry from a stored fallback value.
-5. **Type-namespaced methods (49 of 50 auto-resolved modules) & transparent aliases vs. thin newtypes:**
-   - **Nominal `struct`, `pub opaque`, and thin single-value newtype `enum` types** (such as `Duration`, `Instant`, `OpenFlags`, `ProcFlags`, `ByteSpan`, `Crc32`, `Fnv1a64`, `Adler32`, `BinBuf`, `BinReader`, `PathBuf`, `LineScanner`, `CsvReader`, `CsvWriter`, `Utf8Iter`, `HeaderIter`, `ParsedUrl`, `Command`, `JsonError`, `JsonDoc`, `JsonVal`, `Dir`, `File`, `TcpStream`, `TcpListener`, `UdpSocket`, `TlsStream`, `Uuid`, `SemVer`, `DateTimeUtc`, `SlotKey`, `MiniBloom`, `Ordering`, `IpAddr`, `SocketAddr`, `PhysAddr`, `Ptr<t>`, `Atomic*`, `SpinLock`, `Option<t>`, `Result<t, e>`) support both qualified `Type::method(...)` calls and `value.method(...)` dot-call syntax with automatic `T` ↔ `Ref<T>` value/ref aliasing (thin newtypes over `&Array<T>` or scalars compile with zero runtime overhead and zero `OP_OBJECT_COPY`).
+5. **Type-namespaced methods (54 of 55 auto-resolved modules) & transparent aliases vs. thin newtypes:**
+   - **Nominal `struct`, `pub opaque`, and thin single-value newtype `enum` types** (such as `Duration`, `Instant`, `OpenFlags`, `ProcFlags`, `ByteSpan`, `DiffOp`, `Crc32`, `Fnv1a64`, `Adler32`, `BinBuf`, `BinReader`, `PathBuf`, `LineScanner`, `CsvReader`, `CsvWriter`, `Utf8Iter`, `HeaderIter`, `ParsedUrl`, `Command`, `JsonError`, `JsonDoc`, `JsonVal`, `Logger`, `LogLevel`, `LogFormat`, `RegexError`, `Dir`, `File`, `TcpStream`, `TcpListener`, `UdpSocket`, `TlsStream`, `Uuid`, `SemVer`, `DateTimeUtc`, `SlotKey`, `MiniBloom`, `Ordering`, `IpAddr`, `SocketAddr`, `PhysAddr`, `Ptr<t>`, `Atomic*`, `SpinLock`, `Option<t>`, `Result<t, e>`) support both qualified `Type::method(...)` calls and `value.method(...)` dot-call syntax with automatic `T` ↔ `Ref<T>` value/ref aliasing (thin newtypes over `&Array<T>` or scalars compile with zero runtime overhead and zero `OP_OBJECT_COPY`).
    - **Intentionally transparent `type` aliases** — integer lane aliases (`Swar32 = U32`, `Swar64 = U64`) and flat backing-array handles (`HashMap = Array<U64>`, `Flags = Array<U8>`, `Deque = Array<U64>`, `BitSet = Array<U64>`, `Reader = Array<U64>`, `Writer = Array<U64>`, `JsonState = Array<U64>`, `Sha256State = Array<U64>`, `SplitMix64 = Array<U64>`, `YamlDoc = Array<U32>`, `TomlDoc = Array<U32>`, etc., plus their `Ref<Array<...>>` view aliases) — erase to their underlying type so existing callers keep direct operator and checked-array compatibility. Call their namespaced functions with explicit qualification (`Flags::new(...)`, `Flags::parse(&cli)`, `HashMap::put(&m, k, v)`, `YamlDoc::parse(&src, &doc)`, `Swar64::has_zero_u8(w)`), because dot-call syntax dispatches on the erased underlying type (`Array` or `U64`). In your own code, define a thin single-value newtype enum (`enum MyHandle { MyHandle(U64) }`) whenever you want nominal dot-method dispatch with zero runtime cost.
    - **Built-in/prelude namespaces** (`Array::`, `String::`, `U8::`, `U32::`, `I32::`, `U64::`, `I64::`, `F32::`, `F64::`, `Option::`, `Result::`): `dew` auto-resolves on qualified `Type::method` calls and stdlib-declared types; bare dot-calls on built-ins (`xs.reverse()`, `s.starts_with(...)`, `x.sqrt()`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
 
@@ -555,5 +557,19 @@ test "deterministic PRNG" {
 - `stdlib/wasi.dew` declares 40 `extern "std:wasi"` Preview 1 imports (args, environ, clocks, `proc_exit`, `random_get`, `fd_*`, `path_*`, `sock_*`).
 - `stdlib/facet.dew` declares 29 `extern "std:facet"` Facet 0.1 imports (`abi_version`, `proc_exit`, `sleep_for`, `fd_*`, `path_*`, `socket_*`, `poll_*`).
 - `stdlib/option.dew` provides an optional explicit `enum Option<t> { None; Some(t) }` matching the compiler prelude.
+
+---
+
+## 13. Formatting, Logging, Regex, Diff & Statistics (`fmt.dew`, `log.dew`, `regex.dew`, `diff.dew`, `stats.dew`)
+
+Pure-Dew, zero-GC utility modules with `Type::method` namespaces and zero leaked private helpers:
+
+| Module | Requires | Key Types & Functions |
+| --- | --- | --- |
+| `stdlib/fmt.dew` | *(standalone)* | `Fmt::bytes` / `fmt_bytes_human` (`"1.50 KiB"`), `Fmt::duration` / `fmt_duration_human` (`"148.3 ms"`), `Fmt::u64_commas`, `Fmt::i64_commas` (`I64_MIN`-safe), `Fmt::hex_u64`, `Fmt::pad_left*`/`pad_right*`, `Fmt::template1/2/3*` (`"{}"` substitution with `"{{"`/`"}}"` escapes) |
+| `stdlib/log.dew` | `bytes.dew`, `env.dew`, `io.dew`, `time.dew`, `types.dew` | `LogLevel` (`Trace`..`Off`, `parse`/`as_str`/`rank`), `LogFormat` (`Text`/`JsonLines`), `Logger` (`default`/`new`/`from_env`/`with_timestamps`/`enabled`/`format_into`/`format_kv_into`/`emit`/`emit_kv`), plus `log_debug`/`log_info`/`log_warn`/`log_error` |
+| `stdlib/regex.dew` | `bytes.dew` | Linear-time Thompson NFA / PikeVM (`O(N*M)`, zero recursion, zero ReDoS): `Regex::compile*` -> `Result<U32, RegexError>`, `Regex::is_match*`, `Regex::find` -> `Option<ByteSpan>`, `Regex::find_all`, `Regex::replace_all` |
+| `stdlib/diff.dew` | `bytes.dew` | Two-row `O(min(N,M))`-space `Diff::levenshtein*`, Myers `O((N+M)D)` line diff `Diff::lines` with zero-overhead thin newtype `DiffOp` (`DIFF_EQUAL`/`DIFF_DELETE`/`DIFF_INSERT`), and `Diff::format_unified` |
+| `stdlib/stats.dew` | `math.dew`, `fast_sort.dew`, `types.dew`, `io.dew`, `bytes.dew` | Native `Array<F64>` `Stats::sum` (Neumaier), `mean`, `min`, `max`, Welford `variance`/`sample_variance`/`stddev`, non-mutating `median`/`percentile`/`iqr`/`mad`, `dot`, `covariance`/`sample_covariance`, and `correlation` |
 
 **Next:** [Testing, Targets, Linking & Foreign Functions →](06-testing-targets-and-ffi.md)
