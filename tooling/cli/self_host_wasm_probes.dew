@@ -1,0 +1,1553 @@
+// Wasm self-host runtime probe builders and verification suites:
+//   - reusable checked-runtime preload builder (`rt_host.wasm`)
+//   - `check_match`, `check_projection_dce`, `check_native_branch_fusion`,
+//     `check_tape_dce`, `check_tape_cache`
+//   - `check_feature_flags`, `check_feature_fields`, `check_target_flags`
+
+pub fn shw_find_dewlink(root: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Bool {
+    let env_bin: Array<U8> = [];
+    if env_get("DEWLINK", &env_bin) && env_bin.length > 0u32 {
+        let cwd: Array<U8> = [];
+        if !env_cwd(&cwd) { let _ = cli_buf_append(&cwd, root); }
+        let resolved: Array<U8> = [];
+        shf_resolve_path(&cwd, &env_bin, &resolved);
+        if cli_file_exists(&resolved) {
+            cli_buf_clear(out);
+            let _ = cli_buf_append(out, &resolved);
+            return true;
+        }
+    }
+    cli_find_tool(root, "dewlink", out)
+}
+
+pub fn shw_wat_to_wasm(wat_path: Ref<Array<U8>>, out_wasm: Ref<Array<U8>>, cwd: Ref<Array<U8>>) -> Bool {
+    let tool: Array<U8> = [];
+    let argv: Array<U8> = [];
+    if process_find_str_in_path("wasm-tools", &tool) {
+        let _ = argv_push_bytes(&argv, &tool);
+        let _ = argv_push_str(&argv, "parse");
+        let _ = argv_push_bytes(&argv, wat_path);
+        let _ = argv_push_str(&argv, "-o");
+        let _ = argv_push_bytes(&argv, out_wasm);
+    } else if process_find_str_in_path("wat2wasm", &tool) {
+        let _ = argv_push_bytes(&argv, &tool);
+        let _ = argv_push_str(&argv, "--enable-multi-memory");
+        let _ = argv_push_str(&argv, "--enable-simd");
+        let _ = argv_push_str(&argv, "--enable-bulk-memory");
+        let _ = argv_push_bytes(&argv, wat_path);
+        let _ = argv_push_str(&argv, "-o");
+        let _ = argv_push_bytes(&argv, out_wasm);
+    } else {
+        cli_write_stderr_str("self-host-wasm: neither wasm-tools nor wat2wasm found in PATH\n");
+        return false;
+    }
+    let out_cap: Array<U8> = [];
+    let err_cap: Array<U8> = [];
+    let res = process_capture(&tool, &argv, cwd, &out_cap, &err_cap);
+    if res.spawn_err != 0 || res.exit_code != 0 {
+        cli_write_stderr_str("self-host-wasm: WAT parse failed for ");
+        cli_write_stderr(wat_path);
+        cli_write_stderr_str(": ");
+        cli_write_stderr(&err_cap);
+        cli_write_stderr_str("\n");
+        return false;
+    }
+    true
+}
+
+fn shw_append_wat_bytes(out: Ref<Array<U8>>, data: Ref<Array<U8>>) -> Unit {
+    out.push(u8_from_u32_trunc('"'));
+    var i = 0u32;
+    while i < data.length {
+        let b = data[i];
+        out.push(u8_from_u32_trunc('\\'));
+        out.push(cli_hex_nibble(u32_from_u8(b) >> 4u32));
+        out.push(cli_hex_nibble(u32_from_u8(b)));
+        i = i + 1u32;
+    }
+    out.push(u8_from_u32_trunc('"'));
+}
+
+// Rewrite checked runtime Wasm export names (strip `dd_` prefix, map `dd_mark_impl` -> `mark`).
+fn shw_rewrite_rt_exports(raw: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Bool {
+    if !ew_wasm_check_header(raw) { return false; }
+    cli_buf_clear(out);
+    let _ = cli_buf_append_slice(out, raw, 0u32, 8u32);
+    let next: Array<U32> = [0u32];
+    var pos = 8u32;
+    let items: Array<U8> = [];
+    let mapped: Array<U8> = [];
+    let payload: Array<U8> = [];
+
+    while pos < raw.length {
+        let sec_id = raw[pos];
+        pos = pos + 1u32;
+        let sec_size = bp_read_uleb32(raw, pos, &next);
+        let body_start = next[0u32];
+        if body_start > raw.length || raw.length - body_start < sec_size { return false; }
+        let body_end = body_start + sec_size;
+        if sec_id != 7u8 {
+            out.push(sec_id);
+            bp_push_uleb32(out, sec_size);
+            let _ = cli_buf_append_slice(out, raw, body_start, body_end);
+        } else {
+            let count = bp_read_uleb32(raw, body_start, &next);
+            var p = next[0u32];
+            cli_buf_clear(&items);
+            var kept = 0u32;
+            var i = 0u32;
+            while i < count {
+                let nlen = bp_read_uleb32(raw, p, &next);
+                let ns = next[0u32];
+                if ns > body_end || body_end - ns < nlen { return false; }
+                let ne = ns + nlen;
+                if ne >= body_end { return false; }
+                let kind = raw[ne];
+                let idx = bp_read_uleb32(raw, ne + 1u32, &next);
+                p = next[0u32];
+                cli_buf_clear(&mapped);
+                var keep = false;
+                if kind == 2u8 && ew_slice_eq_str(raw, ns, ne, "memory") {
+                    let _ = bytes_append_string(&mapped, "memory");
+                    keep = true;
+                } else if kind == 0u8 {
+                    if ew_slice_eq_str(raw, ns, ne, "dd_wasm_run") {
+                        let _ = bytes_append_string(&mapped, "$call");
+                        keep = true;
+                    } else if ew_slice_eq_str(raw, ns, ne, "dd_mark_impl") {
+                        let _ = bytes_append_string(&mapped, "mark");
+                        keep = true;
+                    } else if ew_slice_starts_with(raw, ns, ne, "ds_") || ew_slice_eq_str(raw, ns, ne, "cabi_realloc") {
+                        let _ = cli_buf_append_slice(&mapped, raw, ns, ne);
+                        keep = true;
+                    } else if ew_slice_starts_with(raw, ns, ne, "dd_") &&
+                        !ew_slice_starts_with(raw, ns, ne, "dd_code_") &&
+                        !ew_slice_eq_str(raw, ns, ne, "dd_main") &&
+                        !ew_slice_eq_str(raw, ns, ne, "dd_alignment_trap") &&
+                        !ew_slice_eq_str(raw, ns, ne, "dd_field_address") {
+                        let _ = cli_buf_append_slice(&mapped, raw, ns + 3u32, ne);
+                        keep = true;
+                    }
+                }
+                if keep {
+                    bp_push_uleb32(&items, mapped.length);
+                    let _ = cli_buf_append(&items, &mapped);
+                    items.push(kind);
+                    bp_push_uleb32(&items, idx);
+                    kept = kept + 1u32;
+                }
+                i = i + 1u32;
+            }
+            cli_buf_clear(&payload);
+            bp_push_uleb32(&payload, kept);
+            let _ = cli_buf_append(&payload, &items);
+            out.push(7u8);
+            bp_push_uleb32(out, payload.length);
+            let _ = cli_buf_append(out, &payload);
+        }
+        pos = body_end;
+    }
+    true
+}
+
+// Build reusable `rt_host.wasm` exporting all `rt.*` functions for `wasmtime --preload rt=rt_host.wasm`.
+pub fn shw_build_rt_host(
+    root: Ref<Array<U8>>,
+    compiler: Ref<Array<U8>>,
+    work_dir: Ref<Array<U8>>,
+    out_rt_host: Ref<Array<U8>>
+) -> Bool {
+    // 1. Compile core checked Wasm runtime files (no unused WASI2 sockets/IO imports)
+    let files: Array<U8> = [];
+    crt_append_runtime_file(root, "runtime/foundation/unit.dew", &files);
+    crt_append_compiler_core(root, &files);
+    crt_append_runtime_file(root, "runtime/checked/wasm.dew", &files);
+
+    let rt_raw_path: Array<U8> = [];
+    let rt_rew_path: Array<U8> = [];
+    let _ = path_join_str(work_dir, "rt_raw.wasm", &rt_raw_path);
+    let _ = path_join_str(work_dir, "rt_rew.wasm", &rt_rew_path);
+
+    let cargv: Array<U8> = [];
+    let _ = argv_push_bytes(&cargv, compiler);
+    let _ = argv_push_str(&cargv, "-Dtarget=wasm32-wasi");
+    let _ = argv_push_str(&cargv, "-Dvectors_enabled=true");
+    let nf = cli_pack_count(&files);
+    let item: Array<U8> = [];
+    var i = 0u32;
+    while i < nf {
+        cli_buf_clear(&item);
+        let _ = cli_pack_get(&files, i, &item);
+        let _ = argv_push_bytes(&cargv, &item);
+        i = i + 1u32;
+    }
+    let cres = process_run_to_file(compiler, &cargv, root, &rt_raw_path);
+    if cres.spawn_err != 0 || cres.exit_code != 0 {
+        cli_write_stderr_str("self-host-wasm: failed compiling checked Wasm runtime\n");
+        return false;
+    }
+
+    let raw_bytes: Array<U8> = [];
+    let rew_bytes: Array<U8> = [];
+    if !cli_read_file_all(&rt_raw_path, &raw_bytes) ||
+        !shw_rewrite_rt_exports(&raw_bytes, &rew_bytes) ||
+        !cli_write_file_all(&rt_rew_path, &rew_bytes) {
+        cli_write_stderr_str("self-host-wasm: failed rewriting checked Wasm runtime exports\n");
+        return false;
+    }
+
+    // 2. Write host_stub.wat and checked_host.wat
+    let host_stub_wat: Array<U8> = [];
+    let host_stub_wasm: Array<U8> = [];
+    let _ = path_join_str(work_dir, "rt_host_stub.wat", &host_stub_wat);
+    let _ = path_join_str(work_dir, "rt_host_stub.wasm", &host_stub_wasm);
+    if !shf_write_str_file(&host_stub_wat,
+        "(module\n  (func (export \"root_commit\") (param i32 i32) (result i32) (i32.const 0))\n  (func (export \"root_clear\") (param i32 i32 i32))\n  (func (export \"root_copy\") (param i32 i32 i32 i32))\n  (func (export \"entry_is_run\") (result i32) (i32.const 0))\n  (func (export \"entry_invoke\") (param i32) (result i32) (i32.const 0))\n  (func (export \"entry_event\") (param i32) (result i32) (i32.const 0))\n)\n") {
+        return false;
+    }
+    if !shw_wat_to_wasm(&host_stub_wat, &host_stub_wasm, root) { return false; }
+
+    let chk_wat: Array<U8> = [];
+    let chk_wasm: Array<U8> = [];
+    let _ = path_join_str(work_dir, "rt_checked_host.wat", &chk_wat);
+    let _ = path_join_str(work_dir, "rt_checked_host.wasm", &chk_wasm);
+    let diag_msgs: Array<U8> = [];
+    if !crt_build_diagnostic_records(root, &diag_msgs) { return false; }
+    let wat: Array<U8> = [];
+    let _ = bytes_append_string(&wat, "(module\n  (import \"rt\" \"memory\" (memory $runtime 1))\n");
+    let _ = bytes_append_string(&wat, "  (import \"host\" \"root_commit\" (func $rc (param i32 i32) (result i32)))\n");
+    let _ = bytes_append_string(&wat, "  (import \"host\" \"root_clear\" (func $rcl (param i32 i32 i32)))\n");
+    let _ = bytes_append_string(&wat, "  (import \"host\" \"root_copy\" (func $rcp (param i32 i32 i32 i32)))\n");
+    let _ = bytes_append_string(&wat, "  (import \"host\" \"entry_is_run\" (func $eir (result i32)))\n");
+    let _ = bytes_append_string(&wat, "  (import \"host\" \"entry_invoke\" (func $ei (param i32) (result i32)))\n");
+    let _ = bytes_append_string(&wat, "  (import \"host\" \"entry_event\" (func $ee (param i32) (result i32)))\n");
+    let _ = bytes_append_string(&wat, "  (export \"root_commit\" (func $rc))\n");
+    let _ = bytes_append_string(&wat, "  (export \"root_clear\" (func $rcl))\n");
+    let _ = bytes_append_string(&wat, "  (export \"root_copy\" (func $rcp))\n");
+    let _ = bytes_append_string(&wat, "  (export \"entry_is_run\" (func $eir))\n");
+    let _ = bytes_append_string(&wat, "  (export \"entry_invoke\" (func $ei))\n");
+    let _ = bytes_append_string(&wat, "  (export \"entry_event\" (func $ee))\n");
+    let _ = bytes_append_string(&wat, "  (data (memory $runtime) (i32.const 1024) ");
+    shw_append_wat_bytes(&wat, &diag_msgs);
+    let _ = bytes_append_string(&wat, ")\n");
+    let _ = bytes_append_string(&wat, "  (func $init_ctx (local $p i32) (local.set $p (memory.grow $runtime (i32.const 6))) (i32.store $runtime (i32.const 40) (i32.shl (local.get $p) (i32.const 16))) (i64.store $runtime (i32.add (i32.shl (local.get $p) (i32.const 16)) (i32.const 48)) (i64.const 1)))\n");
+    let _ = bytes_append_string(&wat, "  (start $init_ctx)\n)\n");
+    if !cli_write_file_all(&chk_wat, &wat) { return false; }
+    if !shw_wat_to_wasm(&chk_wat, &chk_wasm, root) { return false; }
+
+    // 3. Parse WASI os WAT adapter
+    let os_wat: Array<U8> = [];
+    let os_wasm: Array<U8> = [];
+    let _ = path_join_str(root, "runtime/wasm/wasi.wat", &os_wat);
+    let _ = path_join_str(work_dir, "rt_os.wasm", &os_wasm);
+    if !shw_wat_to_wasm(&os_wat, &os_wasm, root) { return false; }
+
+    // 4. Merge into rt_host.wasm keeping all rt exports
+    let merge: Array<U8> = [];
+    if !process_find_str_in_path("wasm-merge", &merge) {
+        cli_write_stderr_str("self-host-wasm: wasm-merge not found in PATH\n");
+        return false;
+    }
+    let margv: Array<U8> = [];
+    let _ = argv_push_bytes(&margv, &merge);
+    let _ = argv_push_bytes(&margv, &rt_rew_path);
+    let _ = argv_push_str(&margv, "rt");
+    let _ = argv_push_bytes(&margv, &host_stub_wasm);
+    let _ = argv_push_str(&margv, "host");
+    let _ = argv_push_bytes(&margv, &chk_wasm);
+    let _ = argv_push_str(&margv, "checked.host");
+    let _ = argv_push_bytes(&margv, &os_wasm);
+    let _ = argv_push_str(&margv, "os");
+    let _ = argv_push_str(&margv, "--enable-bulk-memory");
+    let _ = argv_push_str(&margv, "--enable-simd");
+    let _ = argv_push_str(&margv, "--enable-multimemory");
+    let _ = argv_push_str(&margv, "--enable-sign-ext");
+    let _ = argv_push_str(&margv, "--enable-nontrapping-float-to-int");
+    let _ = argv_push_str(&margv, "--rename-export-conflicts");
+    let _ = argv_push_str(&margv, "-o");
+    let _ = argv_push_bytes(&margv, out_rt_host);
+
+    let out_cap: Array<U8> = [];
+    let err_cap: Array<U8> = [];
+    let mres = process_capture(&merge, &margv, root, &out_cap, &err_cap);
+    if mres.spawn_err != 0 || mres.exit_code != 0 {
+        cli_write_stderr_str("self-host-wasm: wasm-merge rt_host failed: ");
+        cli_write_stderr(&err_cap);
+        cli_write_stderr_str("\n");
+        return false;
+    }
+    true
+}
+
+// Parse first integer line from wasmtime `--invoke` stdout.
+pub fn shw_parse_invoke_i32(stdout_buf: Ref<Array<U8>>, out_val: Ref<Array<I32>>) -> Bool {
+    var pos = 0u32;
+    let tok: Array<U8> = [];
+    while pos < stdout_buf.length {
+        let pair = file_line(stdout_buf, pos);
+        if pair == 18446744073709551615u64 { break; }
+        let le = u32_low(pair);
+        let np = u32_high(pair);
+        var s = pos;
+        var e = le;
+        while s < e && (stdout_buf[s] == 32u8 || stdout_buf[s] == 9u8 || stdout_buf[s] == 13u8) { s = s + 1u32; }
+        while e > s && (stdout_buf[e - 1u32] == 32u8 || stdout_buf[e - 1u32] == 9u8 || stdout_buf[e - 1u32] == 13u8) { e = e - 1u32; }
+        if e > s {
+            cli_buf_clear(&tok);
+            let _ = cli_buf_append_slice(&tok, stdout_buf, s, e);
+            match parse_i32_decimal_bytes(&tok) {
+                Option::Some(v) => { out_val[0u32] = v; return true; }
+                Option::None => {}
+            }
+        }
+        if np <= pos { break; }
+        pos = np;
+    }
+    false
+}
+
+pub fn shw_invoke_wasm_i32(
+    wasmtime_bin: Ref<Array<U8>>,
+    rt_host: Ref<Array<U8>>,
+    module_path: Ref<Array<U8>>,
+    fn_name: String,
+    fn_args: Ref<Array<U8>>,
+    out_val: Ref<Array<I32>>
+) -> Bool {
+    let argv: Array<U8> = [];
+    let _ = argv_push_bytes(&argv, wasmtime_bin);
+    let _ = argv_push_str(&argv, "run");
+    let _ = argv_push_str(&argv, "-W");
+    let _ = argv_push_str(&argv, "multi-memory=y");
+    let preload: Array<U8> = [];
+    let _ = bytes_append_string(&preload, "rt=");
+    let _ = cli_buf_append(&preload, rt_host);
+    let _ = argv_push_str(&argv, "--preload");
+    let _ = argv_push_bytes(&argv, &preload);
+    let _ = argv_push_str(&argv, "--invoke");
+    let _ = argv_push_str(&argv, fn_name);
+    let _ = argv_push_bytes(&argv, module_path);
+    let na = cli_pack_count(fn_args);
+    let a: Array<U8> = [];
+    var i = 0u32;
+    while i < na {
+        cli_buf_clear(&a);
+        let _ = cli_pack_get(fn_args, i, &a);
+        let _ = argv_push_bytes(&argv, &a);
+        i = i + 1u32;
+    }
+    let cwd: Array<U8> = [];
+    let out_cap: Array<U8> = [];
+    let err_cap: Array<U8> = [];
+    let res = process_capture(wasmtime_bin, &argv, &cwd, &out_cap, &err_cap);
+    if res.spawn_err != 0 || res.exit_code != 0 {
+        cli_write_stderr_str("self-host-wasm: wasmtime invoke ");
+        cli_write_stderr_str(fn_name);
+        cli_write_stderr_str(" failed: ");
+        cli_write_stderr(&err_cap);
+        cli_write_stderr_str("\n");
+        return false;
+    }
+    shw_parse_invoke_i32(&out_cap, out_val)
+}
+
+pub fn shw_invoke_wasm_expect_trap(
+    wasmtime_bin: Ref<Array<U8>>,
+    rt_host: Ref<Array<U8>>,
+    module_path: Ref<Array<U8>>,
+    fn_name: String,
+    expected_substr: String
+) -> Bool {
+    let argv: Array<U8> = [];
+    let _ = argv_push_bytes(&argv, wasmtime_bin);
+    let _ = argv_push_str(&argv, "run");
+    let _ = argv_push_str(&argv, "-W");
+    let _ = argv_push_str(&argv, "multi-memory=y");
+    let preload: Array<U8> = [];
+    let _ = bytes_append_string(&preload, "rt=");
+    let _ = cli_buf_append(&preload, rt_host);
+    let _ = argv_push_str(&argv, "--preload");
+    let _ = argv_push_bytes(&argv, &preload);
+    let _ = argv_push_str(&argv, "--invoke");
+    let _ = argv_push_str(&argv, fn_name);
+    let _ = argv_push_bytes(&argv, module_path);
+    let cwd: Array<U8> = [];
+    let out_cap: Array<U8> = [];
+    let err_cap: Array<U8> = [];
+    let res = process_capture(wasmtime_bin, &argv, &cwd, &out_cap, &err_cap);
+    res.spawn_err == 0 && res.exit_code != 0 && shf_buf_contains_str(&err_cap, expected_substr)
+}
+
+// ============================================================================
+// check_match: two(0/1, 0..7), dispatch(0..7), while_return(0..4), mark() == 0
+// ============================================================================
+
+pub fn shw_check_match(
+    wasmtime_bin: Ref<Array<U8>>,
+    rt_host: Ref<Array<U8>>,
+    match_wasm: Ref<Array<U8>>,
+    work_dir: Ref<Array<U8>>
+) -> Bool {
+    let drv_wat: Array<U8> = [];
+    let drv_wasm: Array<U8> = [];
+    let _ = path_join_str(work_dir, "match_driver.wat", &drv_wat);
+    let _ = path_join_str(work_dir, "match_driver.wasm", &drv_wasm);
+    let wat: Array<U8> = [];
+    let _ = bytes_append_string(&wat, "(module\n");
+    let _ = bytes_append_string(&wat, "  (import \"rt\" \"mark\" (func $mark (result i32)))\n");
+    let _ = bytes_append_string(&wat, "  (import \"app\" \"two\" (func $two (param i32 i32) (result i32)))\n");
+    let _ = bytes_append_string(&wat, "  (import \"app\" \"dispatch\" (func $dispatch (param i32) (result i32)))\n");
+    let _ = bytes_append_string(&wat, "  (import \"app\" \"while_return\" (func $while_return (param i32) (result i32)))\n");
+    let _ = bytes_append_string(&wat, "  (func (export \"run\") (result i32)\n");
+    let _ = bytes_append_string(&wat, "    (local $x i32) (local $exp i32)\n");
+    let _ = bytes_append_string(&wat, "    (loop $L1\n");
+    let _ = bytes_append_string(&wat, "      (if (i32.ne (call $two (i32.const 0) (local.get $x)) (i32.const 0)) (then (unreachable)))\n");
+    let _ = bytes_append_string(&wat, "      (if (i32.ne (call $two (i32.const 1) (local.get $x)) (local.get $x)) (then (unreachable)))\n");
+    let _ = bytes_append_string(&wat, "      (local.set $exp (if (result i32) (i32.and (i32.ge_u (local.get $x) (i32.const 1)) (i32.le_u (local.get $x) (i32.const 3))) (then (i32.const 5)) (else (i32.add (local.get $x) (i32.const 1)))))\n");
+    let _ = bytes_append_string(&wat, "      (if (i32.ne (call $dispatch (local.get $x)) (local.get $exp)) (then (unreachable)))\n");
+    let _ = bytes_append_string(&wat, "      (if (i32.ne (call $mark) (i32.const 0)) (then (unreachable)))\n");
+    let _ = bytes_append_string(&wat, "      (local.set $x (i32.add (local.get $x) (i32.const 1)))\n");
+    let _ = bytes_append_string(&wat, "      (br_if $L1 (i32.lt_u (local.get $x) (i32.const 8))))\n");
+    let _ = bytes_append_string(&wat, "    (local.set $x (i32.const 0))\n");
+    let _ = bytes_append_string(&wat, "    (loop $L2\n");
+    let _ = bytes_append_string(&wat, "      (if (i32.ne (call $while_return (local.get $x)) (i32.const 4)) (then (unreachable)))\n");
+    let _ = bytes_append_string(&wat, "      (if (i32.ne (call $mark) (i32.const 0)) (then (unreachable)))\n");
+    let _ = bytes_append_string(&wat, "      (local.set $x (i32.add (local.get $x) (i32.const 1)))\n");
+    let _ = bytes_append_string(&wat, "      (br_if $L2 (i32.lt_u (local.get $x) (i32.const 5))))\n");
+    let _ = bytes_append_string(&wat, "    (i32.const 42))\n)\n");
+    if !cli_write_file_all(&drv_wat, &wat) { return false; }
+    let cwd: Array<U8> = [];
+    if !shw_wat_to_wasm(&drv_wat, &drv_wasm, &cwd) { return false; }
+
+    let argv: Array<U8> = [];
+    let _ = argv_push_bytes(&argv, wasmtime_bin);
+    let _ = argv_push_str(&argv, "run");
+    let _ = argv_push_str(&argv, "-W");
+    let _ = argv_push_str(&argv, "multi-memory=y");
+    let pl_rt: Array<U8> = [];
+    let _ = bytes_append_string(&pl_rt, "rt=");
+    let _ = cli_buf_append(&pl_rt, rt_host);
+    let pl_app: Array<U8> = [];
+    let _ = bytes_append_string(&pl_app, "app=");
+    let _ = cli_buf_append(&pl_app, match_wasm);
+    let _ = argv_push_str(&argv, "--preload");
+    let _ = argv_push_bytes(&argv, &pl_rt);
+    let _ = argv_push_str(&argv, "--preload");
+    let _ = argv_push_bytes(&argv, &pl_app);
+    let _ = argv_push_str(&argv, "--invoke");
+    let _ = argv_push_str(&argv, "run");
+    let _ = argv_push_bytes(&argv, &drv_wasm);
+
+    let out_cap: Array<U8> = [];
+    let err_cap: Array<U8> = [];
+    let res = process_capture(wasmtime_bin, &argv, &cwd, &out_cap, &err_cap);
+    let val: Array<I32> = [0];
+    if res.spawn_err != 0 || res.exit_code != 0 || !shw_parse_invoke_i32(&out_cap, &val) || val[0u32] != 42 {
+        cli_write_stderr_str("self-host-wasm: check_match failed: ");
+        cli_write_stderr(&err_cap);
+        cli_write_stderr_str("\n");
+        return false;
+    }
+    true
+}
+
+// ============================================================================
+// Instrumented rt wrapper (`probe_rt.wasm`) & host wrapper (`probe_host.wasm`)
+// ============================================================================
+
+pub fn shw_build_probe_rt(work_dir: Ref<Array<U8>>, out_wasm: Ref<Array<U8>>) -> Bool {
+    let wat_path: Array<U8> = [];
+    let _ = path_join_str(work_dir, "probe_rt.wat", &wat_path);
+    let w: Array<U8> = [];
+    let _ = bytes_append_string(&w, "(module\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"mark\" (func $mark (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"restore\" (func $restore (param i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"array\" (func $array (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"object\" (func $object (param i32 i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"array_length\" (func $array_length (param i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"replace\" (func $replace (param i32 i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"copy\" (func $copy (param i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"region\" (func $region (param i32 i32 i32 i32 i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"get\" (func $get (param i32 i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"set\" (func $set (param i32 i32 i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"push\" (func $push (param i32 i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"get64\" (func $get64 (param i32 i32) (result i64)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"set64\" (func $set64 (param i32 i32 i64) (result i64)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"borrow_array\" (func $borrow_array (param i32) (result i64)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"view_len\" (func $view_len (param i64) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"view_get\" (func $view_get (param i64 i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"view_set\" (func $view_set (param i64 i32 i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"numeric_trap\" (func $numeric_trap (param i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"assert\" (func $assert (param i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"recur_enter\" (func $recur_enter (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"recur_leave\" (func $recur_leave (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"enter\" (func $enter (param i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt_inner\" \"leave\" (func $leave (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (global $c_vs (mut i32) (i32.const 0))\n");
+    let _ = bytes_append_string(&w, "  (global $c_obj (mut i32) (i32.const 0))\n");
+    let _ = bytes_append_string(&w, "  (global $c_get (mut i32) (i32.const 0))\n");
+    let _ = bytes_append_string(&w, "  (global $c_reg (mut i32) (i32.const 0))\n");
+    let _ = bytes_append_string(&w, "  (export \"mark\" (func $mark))\n");
+    let _ = bytes_append_string(&w, "  (export \"restore\" (func $restore))\n");
+    let _ = bytes_append_string(&w, "  (export \"array\" (func $array))\n");
+    let _ = bytes_append_string(&w, "  (export \"array_length\" (func $array_length))\n");
+    let _ = bytes_append_string(&w, "  (export \"replace\" (func $replace))\n");
+    let _ = bytes_append_string(&w, "  (export \"copy\" (func $copy))\n");
+    let _ = bytes_append_string(&w, "  (export \"set\" (func $set))\n");
+    let _ = bytes_append_string(&w, "  (export \"push\" (func $push))\n");
+    let _ = bytes_append_string(&w, "  (export \"get64\" (func $get64))\n");
+    let _ = bytes_append_string(&w, "  (export \"set64\" (func $set64))\n");
+    let _ = bytes_append_string(&w, "  (export \"borrow_array\" (func $borrow_array))\n");
+    let _ = bytes_append_string(&w, "  (export \"view_len\" (func $view_len))\n");
+    let _ = bytes_append_string(&w, "  (export \"view_get\" (func $view_get))\n");
+    let _ = bytes_append_string(&w, "  (export \"numeric_trap\" (func $numeric_trap))\n");
+    let _ = bytes_append_string(&w, "  (export \"assert\" (func $assert))\n");
+    let _ = bytes_append_string(&w, "  (export \"recur_enter\" (func $recur_enter))\n");
+    let _ = bytes_append_string(&w, "  (export \"recur_leave\" (func $recur_leave))\n");
+    let _ = bytes_append_string(&w, "  (export \"enter\" (func $enter))\n");
+    let _ = bytes_append_string(&w, "  (export \"leave\" (func $leave))\n");
+    let _ = bytes_append_string(&w, "  (func (export \"view_set\") (param i64 i32 i32) (result i32) (global.set $c_vs (i32.add (global.get $c_vs) (i32.const 1))) (call $view_set (local.get 0) (local.get 1) (local.get 2)))\n");
+    let _ = bytes_append_string(&w, "  (func (export \"object\") (param i32 i32) (result i32) (global.set $c_obj (i32.add (global.get $c_obj) (i32.const 1))) (call $object (local.get 0) (local.get 1)))\n");
+    let _ = bytes_append_string(&w, "  (func (export \"get\") (param i32 i32) (result i32) (global.set $c_get (i32.add (global.get $c_get) (i32.const 1))) (call $get (local.get 0) (local.get 1)))\n");
+    let _ = bytes_append_string(&w, "  (func (export \"region\") (param i32 i32 i32 i32 i32) (result i32) (global.set $c_reg (i32.add (global.get $c_reg) (i32.const 1))) (call $region (local.get 0) (local.get 1) (local.get 2) (local.get 3) (local.get 4)))\n");
+    let _ = bytes_append_string(&w, "  (func (export \"c_vs\") (result i32) (global.get $c_vs))\n");
+    let _ = bytes_append_string(&w, "  (func (export \"c_obj\") (result i32) (global.get $c_obj))\n");
+    let _ = bytes_append_string(&w, "  (func (export \"c_get\") (result i32) (global.get $c_get))\n");
+    let _ = bytes_append_string(&w, "  (func (export \"c_reg\") (result i32) (global.get $c_reg))\n");
+    let _ = bytes_append_string(&w, ")\n");
+    if !cli_write_file_all(&wat_path, &w) { return false; }
+    let cwd: Array<U8> = [];
+    shw_wat_to_wasm(&wat_path, out_wasm, &cwd)
+}
+
+pub fn shw_build_probe_host(work_dir: Ref<Array<U8>>, out_wasm: Ref<Array<U8>>) -> Bool {
+    // Emits "T:<8-hex-digits>\n" to stderr (fd=2) on every trace_value(v) call and returns v.
+    let wat_path: Array<U8> = [];
+    let _ = path_join_str(work_dir, "probe_host.wat", &wat_path);
+    let w: Array<U8> = [];
+    let _ = bytes_append_string(&w, "(module\n");
+    let _ = bytes_append_string(&w, "  (import \"wasi_snapshot_preview1\" \"fd_write\" (func $fd_write (param i32 i32 i32 i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (memory (export \"memory\") 1)\n");
+    let _ = bytes_append_string(&w, "  (data (i32.const 64) \"0123456789abcdef\")\n");
+    let _ = bytes_append_string(&w, "  (func (export \"trace_value\") (param $v i32) (result i32)\n");
+    let _ = bytes_append_string(&w, "    (local $i i32) (local $nib i32)\n");
+    let _ = bytes_append_string(&w, "    (i32.store8 (i32.const 16) (i32.const 84))\n");  // 'T'
+    let _ = bytes_append_string(&w, "    (i32.store8 (i32.const 17) (i32.const 58))\n");  // ':'
+    let _ = bytes_append_string(&w, "    (local.set $i (i32.const 0))\n");
+    let _ = bytes_append_string(&w, "    (loop $L\n");
+    let _ = bytes_append_string(&w, "      (local.set $nib (i32.and (i32.shr_u (local.get $v) (i32.mul (i32.sub (i32.const 7) (local.get $i)) (i32.const 4))) (i32.const 15)))\n");
+    let _ = bytes_append_string(&w, "      (i32.store8 (i32.add (i32.const 18) (local.get $i)) (i32.load8_u (i32.add (i32.const 64) (local.get $nib))))\n");
+    let _ = bytes_append_string(&w, "      (local.set $i (i32.add (local.get $i) (i32.const 1)))\n");
+    let _ = bytes_append_string(&w, "      (br_if $L (i32.lt_u (local.get $i) (i32.const 8))))\n");
+    let _ = bytes_append_string(&w, "    (i32.store8 (i32.const 26) (i32.const 10))\n");  // '\n'
+    let _ = bytes_append_string(&w, "    (i32.store (i32.const 0) (i32.const 16))\n");
+    let _ = bytes_append_string(&w, "    (i32.store (i32.const 4) (i32.const 11))\n");
+    let _ = bytes_append_string(&w, "    (drop (call $fd_write (i32.const 2) (i32.const 0) (i32.const 1) (i32.const 8)))\n");
+    let _ = bytes_append_string(&w, "    (local.get $v))\n)\n");
+    if !cli_write_file_all(&wat_path, &w) { return false; }
+    let cwd: Array<U8> = [];
+    shw_wat_to_wasm(&wat_path, out_wasm, &cwd)
+}
+
+// ============================================================================
+// check_native_branch_fusion: verify x86-64 fused compare + jge/jae in .text
+// ============================================================================
+
+pub fn shw_check_native_branch_fusion(
+    root: Ref<Array<U8>>,
+    compiler: Ref<Array<U8>>,
+    work_dir: Ref<Array<U8>>
+) -> Bool {
+    let src_path: Array<U8> = [];
+    let obj_path: Array<U8> = [];
+    let err_path: Array<U8> = [];
+    let _ = path_join_str(work_dir, "branch.dew", &src_path);
+    let _ = path_join_str(work_dir, "branch.o", &obj_path);
+    let _ = path_join_str(work_dir, "branch.err", &err_path);
+
+    let src: Array<U8> = [];
+    let argv: Array<U8> = [];
+    let obj_data: Array<U8> = [];
+
+    var k = 0u32;
+    while k < 2u32 {
+        let ty = if k == 0u32 { "I64" } else { "U64" };
+        let cond_long = if k == 0u32 { 141u8 } else { 131u8 };  // 0x8D (jge), 0x83 (jae)
+        let cond_short = if k == 0u32 { 125u8 } else { 115u8 }; // 0x7D, 0x73
+        cli_buf_clear(&src);
+        let _ = bytes_append_string(&src, "freestanding;\nextern \"dew.platform\" { fn edge(x:U64)->U64 = \"edge\"; }\nexport fn early_check(a:");
+        let _ = bytes_append_string(&src, ty);
+        let _ = bytes_append_string(&src, ", b:");
+        let _ = bytes_append_string(&src, ty);
+        let _ = bytes_append_string(&src, ")->U64 { if a < b { return edge(7); }; 9 }\n");
+        if !cli_write_file_all(&src_path, &src) { return false; }
+
+        cli_buf_clear(&argv);
+        let _ = argv_push_bytes(&argv, compiler);
+        let _ = argv_push_str(&argv, "-Dtarget=x86_64");
+        let _ = argv_push_str(&argv, "-Dos=linux");
+        let io_p: Array<U8> = [];
+        shf_pack_io_paths(&src_path, &obj_path, &err_path, &io_p);
+        let res = shf_run_cmd_io(compiler, &argv, root, &io_p);
+        if res.spawn_err != 0 || res.exit_code != 0 {
+            cli_write_stderr_str("self-host-wasm: branch fusion compile failed\n");
+            return false;
+        }
+        cli_buf_clear(&obj_data);
+        let span: Array<U32> = [];
+        if !cli_read_file_all(&obj_path, &obj_data) ||
+            !ew_elf_find_section(&obj_data, 62u32, ".text", &span) ||
+            span.length < 2u32 {
+            cli_write_stderr_str("self-host-wasm: branch fusion missing .text\n");
+            return false;
+        }
+        let ts = span[0u32];
+        let te = ts + span[1u32];
+        var found = false;
+        var p = ts;
+        while p + 4u32 <= te {
+            let b0 = obj_data[p];
+            let b1 = obj_data[p + 1u32];
+            let b2 = obj_data[p + 2u32];
+            if b0 >= 72u8 && b0 <= 79u8 && (b1 == 57u8 || b1 == 59u8) && b2 >= 192u8 {
+                let b3 = obj_data[p + 3u32];
+                if b3 == cond_short {
+                    found = true;
+                    break;
+                }
+                if b3 == 15u8 && p + 5u32 <= te && obj_data[p + 4u32] == cond_long {
+                    found = true;
+                    break;
+                }
+            }
+            p = p + 1u32;
+        }
+        if !found {
+            cli_write_stderr_str("self-host-wasm: unfused ");
+            cli_write_stderr_str(ty);
+            cli_write_stderr_str(" guard\n");
+            return false;
+        }
+        k = k + 1u32;
+    }
+    true
+}
+
+// ============================================================================
+// check_projection_dce: compare rt.object/get/region counts wildcard vs unused
+// ============================================================================
+
+fn shw_run_proj_probe(
+    wasmtime_bin: Ref<Array<U8>>,
+    rt_host: Ref<Array<U8>>,
+    probe_rt: Ref<Array<U8>>,
+    proj_wasm: Ref<Array<U8>>,
+    work_dir: Ref<Array<U8>>,
+    out_packed_counts: Ref<Array<I32>>
+) -> Bool {
+    let drv_wat: Array<U8> = [];
+    let drv_wasm: Array<U8> = [];
+    let _ = path_join_str(work_dir, "proj_driver.wat", &drv_wat);
+    let _ = path_join_str(work_dir, "proj_driver.wasm", &drv_wasm);
+    let w: Array<U8> = [];
+    let _ = bytes_append_string(&w, "(module\n");
+    let _ = bytes_append_string(&w, "  (import \"rt\" \"mark\" (func $mark (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt\" \"c_obj\" (func $c_obj (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt\" \"c_get\" (func $c_get (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"rt\" \"c_reg\" (func $c_reg (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"app\" \"probe\" (func $probe (param i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (func (export \"run\") (result i32)\n");
+    let _ = bytes_append_string(&w, "    (if (i32.ne (call $probe (i32.const 1)) (i32.const 6)) (then (unreachable)))\n");
+    let _ = bytes_append_string(&w, "    (if (i32.ne (call $probe (i32.const 0)) (i32.const 0)) (then (unreachable)))\n");
+    let _ = bytes_append_string(&w, "    (if (i32.ne (call $mark) (i32.const 0)) (then (unreachable)))\n");
+    let _ = bytes_append_string(&w, "    (i32.or (i32.shl (call $c_obj) (i32.const 20)) (i32.or (i32.shl (call $c_get) (i32.const 10)) (call $c_reg))))\n)\n");
+    if !cli_write_file_all(&drv_wat, &w) { return false; }
+    let cwd: Array<U8> = [];
+    if !shw_wat_to_wasm(&drv_wat, &drv_wasm, &cwd) { return false; }
+
+    let argv: Array<U8> = [];
+    let _ = argv_push_bytes(&argv, wasmtime_bin);
+    let _ = argv_push_str(&argv, "run");
+    let _ = argv_push_str(&argv, "-W");
+    let _ = argv_push_str(&argv, "multi-memory=y");
+    let p1: Array<U8> = [];
+    let _ = bytes_append_string(&p1, "rt_inner=");
+    let _ = cli_buf_append(&p1, rt_host);
+    let p2: Array<U8> = [];
+    let _ = bytes_append_string(&p2, "rt=");
+    let _ = cli_buf_append(&p2, probe_rt);
+    let p3: Array<U8> = [];
+    let _ = bytes_append_string(&p3, "app=");
+    let _ = cli_buf_append(&p3, proj_wasm);
+    let _ = argv_push_str(&argv, "--preload");
+    let _ = argv_push_bytes(&argv, &p1);
+    let _ = argv_push_str(&argv, "--preload");
+    let _ = argv_push_bytes(&argv, &p2);
+    let _ = argv_push_str(&argv, "--preload");
+    let _ = argv_push_bytes(&argv, &p3);
+    let _ = argv_push_str(&argv, "--invoke");
+    let _ = argv_push_str(&argv, "run");
+    let _ = argv_push_bytes(&argv, &drv_wasm);
+
+    let out_cap: Array<U8> = [];
+    let err_cap: Array<U8> = [];
+    let res = process_capture(wasmtime_bin, &argv, &cwd, &out_cap, &err_cap);
+    if res.spawn_err != 0 || res.exit_code != 0 || !shw_parse_invoke_i32(&out_cap, out_packed_counts) {
+        cli_write_stderr_str("self-host-wasm: projection DCE probe failed: ");
+        cli_write_stderr(&err_cap);
+        cli_write_stderr_str("\n");
+        return false;
+    }
+    true
+}
+
+// ============================================================================
+// check_tape_dce: verify unreachable host import pruned, events & writes exact
+// ============================================================================
+
+fn shw_extract_trace_lines(stderr_buf: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Unit {
+    cli_buf_clear(out);
+    var pos = 0u32;
+    let n = stderr_buf.length;
+    while pos < n {
+        let end = match bytes_buf_find_byte_from(stderr_buf, 10u8, pos) {
+            Option::Some(idx) => idx
+            Option::None => n
+        };
+        if end >= pos + 2u32 && stderr_buf[pos] == u8_from_u32_trunc('T') && stderr_buf[pos + 1u32] == u8_from_u32_trunc(':') {
+            var k = pos;
+            while k < end {
+                out.push(stderr_buf[k]);
+                k = k + 1u32;
+            }
+            out.push(10u8);
+        }
+        if end >= n { break; }
+        pos = end + 1u32;
+    }
+}
+
+pub fn shw_verify_tape_dce_runtime(
+    wasmtime_bin: Ref<Array<U8>>,
+    rt_host: Ref<Array<U8>>,
+    probe_rt: Ref<Array<U8>>,
+    probe_host: Ref<Array<U8>>,
+    tape_dce_wasm: Ref<Array<U8>>,
+    work_dir: Ref<Array<U8>>
+) -> Bool {
+    // 1. Verify unreachable_event import was pruned
+    let wasm_bytes: Array<U8> = [];
+    if !cli_read_file_all(tape_dce_wasm, &wasm_bytes) { return false; }
+    let imods: Array<U8> = [];
+    let inames: Array<U8> = [];
+    let ikinds: Array<U32> = [];
+    if !ew_wasm_all_imports(&wasm_bytes, &imods, &inames, &ikinds) { return false; }
+    let ni = cli_pack_count(&inames);
+    let nm: Array<U8> = [];
+    var i = 0u32;
+    while i < ni {
+        cli_buf_clear(&nm);
+        let _ = cli_pack_get(&inames, i, &nm);
+        if args_buf_eq_str(&nm, "unreachable_event") {
+            cli_write_stderr_str("self-host-wasm: tape-dce retained unreachable_event import\n");
+            return false;
+        }
+        i = i + 1u32;
+    }
+
+    let p_inner: Array<U8> = [];
+    let _ = bytes_append_string(&p_inner, "rt_inner=");
+    let _ = cli_buf_append(&p_inner, rt_host);
+    let p_rt: Array<U8> = [];
+    let _ = bytes_append_string(&p_rt, "rt=");
+    let _ = cli_buf_append(&p_rt, probe_rt);
+    let p_host: Array<U8> = [];
+    let _ = bytes_append_string(&p_host, "host=");
+    let _ = cli_buf_append(&p_host, probe_host);
+    let p_app: Array<U8> = [];
+    let _ = bytes_append_string(&p_app, "app=");
+    let _ = cli_buf_append(&p_app, tape_dce_wasm);
+    let cwd: Array<U8> = [];
+
+    // 2. Driver for folded(42)==31, bounded(0)==17 (1 write), bounded(1)==3 (1 write), observable(0)==25, observable(1)==26
+    let drv_wat: Array<U8> = [];
+    let drv_wasm: Array<U8> = [];
+    let _ = path_join_str(work_dir, "tape_dce_drv.wat", &drv_wat);
+    let _ = path_join_str(work_dir, "tape_dce_drv.wasm", &drv_wasm);
+    let w: Array<U8> = [];
+    let _ = bytes_append_string(&w, "(module\n");
+    let _ = bytes_append_string(&w, "  (import \"rt\" \"c_vs\" (func $c_vs (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"app\" \"folded\" (func $folded (param i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"app\" \"bounded\" (func $bounded (param i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (import \"app\" \"observable\" (func $observable (param i32) (result i32)))\n");
+    let _ = bytes_append_string(&w, "  (func (export \"run\") (result i32)\n");
+    let _ = bytes_append_string(&w, "    (local $w0 i32)\n");
+    let _ = bytes_append_string(&w, "    (if (i32.ne (call $folded (i32.const 42)) (i32.const 31)) (then (unreachable)))\n");
+    let _ = bytes_append_string(&w, "    (local.set $w0 (call $c_vs))\n");
+    let _ = bytes_append_string(&w, "    (if (i32.ne (call $bounded (i32.const 0)) (i32.const 17)) (then (unreachable)))\n");
+    let _ = bytes_append_string(&w, "    (if (i32.ne (i32.sub (call $c_vs) (local.get $w0)) (i32.const 1)) (then (unreachable)))\n");
+    let _ = bytes_append_string(&w, "    (local.set $w0 (call $c_vs))\n");
+    let _ = bytes_append_string(&w, "    (if (i32.ne (call $bounded (i32.const 1)) (i32.const 3)) (then (unreachable)))\n");
+    let _ = bytes_append_string(&w, "    (if (i32.ne (i32.sub (call $c_vs) (local.get $w0)) (i32.const 0)) (then (unreachable)))\n");
+    let _ = bytes_append_string(&w, "    (if (i32.ne (call $observable (i32.const 0)) (i32.const 25)) (then (unreachable)))\n");
+    let _ = bytes_append_string(&w, "    (if (i32.ne (call $observable (i32.const 1)) (i32.const 26)) (then (unreachable)))\n");
+    let _ = bytes_append_string(&w, "    (i32.const 42))\n)\n");
+    if !cli_write_file_all(&drv_wat, &w) { return false; }
+    if !shw_wat_to_wasm(&drv_wat, &drv_wasm, &cwd) { return false; }
+
+    let argv: Array<U8> = [];
+    let _ = argv_push_bytes(&argv, wasmtime_bin);
+    let _ = argv_push_str(&argv, "run");
+    let _ = argv_push_str(&argv, "-W");
+    let _ = argv_push_str(&argv, "multi-memory=y");
+    let _ = argv_push_str(&argv, "--preload");
+    let _ = argv_push_bytes(&argv, &p_inner);
+    let _ = argv_push_str(&argv, "--preload");
+    let _ = argv_push_bytes(&argv, &p_rt);
+    let _ = argv_push_str(&argv, "--preload");
+    let _ = argv_push_bytes(&argv, &p_host);
+    let _ = argv_push_str(&argv, "--preload");
+    let _ = argv_push_bytes(&argv, &p_app);
+    let _ = argv_push_str(&argv, "--invoke");
+    let _ = argv_push_str(&argv, "run");
+    let _ = argv_push_bytes(&argv, &drv_wasm);
+
+    let out_cap: Array<U8> = [];
+    let err_cap: Array<U8> = [];
+    let res = process_capture(wasmtime_bin, &argv, &cwd, &out_cap, &err_cap);
+    let val: Array<I32> = [0];
+    let traces: Array<U8> = [];
+    shw_extract_trace_lines(&err_cap, &traces);
+    // Expected trace events: folded(42)->[42,11,31], observable(0)->[7,7,17], observable(1)->[7,7,17]
+    let exp_events = "T:0000002a\nT:0000000b\nT:0000001f\nT:00000007\nT:00000007\nT:00000011\nT:00000007\nT:00000007\nT:00000011\n";
+    if res.spawn_err != 0 || res.exit_code != 0 || !shw_parse_invoke_i32(&out_cap, &val) ||
+        val[0u32] != 42 || !args_buf_eq_str(&traces, exp_events) {
+        cli_write_stderr_str("self-host-wasm: tape-dce run failed: traces=");
+        cli_write_stderr(&traces);
+        cli_write_stderr_str(" stderr=");
+        cli_write_stderr(&err_cap);
+        cli_write_stderr_str("\n");
+        return false;
+    }
+
+    // 3. observable(2) must trap with "bounds" after recording ONLY [7]
+    cli_buf_clear(&argv);
+    let _ = argv_push_bytes(&argv, wasmtime_bin);
+    let _ = argv_push_str(&argv, "run");
+    let _ = argv_push_str(&argv, "-W");
+    let _ = argv_push_str(&argv, "multi-memory=y");
+    let _ = argv_push_str(&argv, "--preload");
+    let _ = argv_push_bytes(&argv, &p_inner);
+    let _ = argv_push_str(&argv, "--preload");
+    let _ = argv_push_bytes(&argv, &p_rt);
+    let _ = argv_push_str(&argv, "--preload");
+    let _ = argv_push_bytes(&argv, &p_host);
+    let _ = argv_push_str(&argv, "--invoke");
+    let _ = argv_push_str(&argv, "observable");
+    let _ = argv_push_bytes(&argv, tape_dce_wasm);
+    let _ = argv_push_str(&argv, "2");
+    cli_buf_clear(&out_cap);
+    cli_buf_clear(&err_cap);
+    let tr = process_capture(wasmtime_bin, &argv, &cwd, &out_cap, &err_cap);
+    shw_extract_trace_lines(&err_cap, &traces);
+    if tr.spawn_err != 0 || tr.exit_code == 0 ||
+        !shf_buf_contains_str(&err_cap, "bounds") ||
+        !args_buf_eq_str(&traces, "T:00000007\n") {
+        cli_write_stderr_str("self-host-wasm: tape-dce observable(2) trap check failed: traces=");
+        cli_write_stderr(&traces);
+        cli_write_stderr_str(" stderr=");
+        cli_write_stderr(&err_cap);
+        cli_write_stderr_str("\n");
+        return false;
+    }
+    true
+}
+
+// ============================================================================
+// Feature, field, target, and OS flag checks (native + WASI compiler hosts)
+// ============================================================================
+
+fn shw_compile_flag_case(
+    mode_wasi: Bool,
+    host_paths: Ref<Array<U8>>,
+    source: Ref<Array<U8>>,
+    artifact: Ref<Array<U8>>,
+    flags: Ref<Array<U8>>
+) -> I32 {
+    // host_paths: [compiler, wasmtime_bin, wasi_compiler, work_dir, err_path]
+    let compiler: Array<U8> = [];
+    let wasmtime_bin: Array<U8> = [];
+    let wasi_comp: Array<U8> = [];
+    let work_dir: Array<U8> = [];
+    let err_path: Array<U8> = [];
+    let _ = cli_pack_get(host_paths, 0u32, &compiler);
+    let _ = cli_pack_get(host_paths, 1u32, &wasmtime_bin);
+    let _ = cli_pack_get(host_paths, 2u32, &wasi_comp);
+    let _ = cli_pack_get(host_paths, 3u32, &work_dir);
+    let _ = cli_pack_get(host_paths, 4u32, &err_path);
+
+    let _ = cli_unlink_file(artifact);
+    let argv: Array<U8> = [];
+    let nf = cli_pack_count(flags);
+    let fl: Array<U8> = [];
+    let empty: Array<U8> = [];
+
+    if !mode_wasi {
+        let _ = argv_push_bytes(&argv, &compiler);
+        var i = 0u32;
+        while i < nf {
+            cli_buf_clear(&fl);
+            let _ = cli_pack_get(flags, i, &fl);
+            let _ = argv_push_bytes(&argv, &fl);
+            i = i + 1u32;
+        }
+        let _ = argv_push_bytes(&argv, source);
+        let io_p: Array<U8> = [];
+        shf_pack_io_paths(&empty, artifact, &err_path, &io_p);
+        let res = shf_run_cmd_io(&compiler, &argv, &work_dir, &io_p);
+        if res.spawn_err != 0 { return -1; }
+        return res.exit_code;
+    }
+
+    // WASI compiler: preopen source parent as /
+    let parent: Array<U8> = [];
+    let base: Array<U8> = [];
+    let _ = path_dirname(source, &parent);
+    let _ = path_basename(source, &base);
+    let dir_arg: Array<U8> = [];
+    let _ = bytes_append_string(&dir_arg, "--dir=");
+    let _ = cli_buf_append(&dir_arg, &parent);
+    let _ = bytes_append_string(&dir_arg, "::/");
+
+    let _ = argv_push_bytes(&argv, &wasmtime_bin);
+    let _ = argv_push_str(&argv, "run");
+    let _ = argv_push_str(&argv, "--allow-precompiled");
+    let _ = argv_push_str(&argv, "-W");
+    let _ = argv_push_str(&argv, "multi-memory=y");
+    let _ = argv_push_bytes(&argv, &dir_arg);
+    let _ = argv_push_bytes(&argv, &wasi_comp);
+    let _ = argv_push_bytes(&argv, &base);
+    var i = 0u32;
+    while i < nf {
+        cli_buf_clear(&fl);
+        let _ = cli_pack_get(flags, i, &fl);
+        let _ = argv_push_bytes(&argv, &fl);
+        i = i + 1u32;
+    }
+    let io_p: Array<U8> = [];
+    shf_pack_io_paths(&empty, artifact, &err_path, &io_p);
+    let res = shf_run_cmd_io(&wasmtime_bin, &argv, &work_dir, &io_p);
+    if res.spawn_err != 0 { return -1; }
+    res.exit_code
+}
+
+fn shw_check_exports_exact(
+    wasmtime_bin: Ref<Array<U8>>,
+    rt_host: Ref<Array<U8>>,
+    artifact: Ref<Array<U8>>,
+    exp_names: Ref<Array<U8>>,
+    exp_vals: Ref<Array<I32>>
+) -> Bool {
+    let data: Array<U8> = [];
+    if !cli_read_file_all(artifact, &data) { return false; }
+    let anames: Array<U8> = [];
+    let akinds: Array<U32> = [];
+    let aidx: Array<U32> = [];
+    if !ew_wasm_all_exports(&data, &anames, &akinds, &aidx) { return false; }
+
+    let actual_fns: Array<U8> = [];
+    let nm: Array<U8> = [];
+    var i = 0u32;
+    while i < akinds.length {
+        if akinds[i] == 0u32 {
+            cli_buf_clear(&nm);
+            let _ = cli_pack_get(&anames, i, &nm);
+            if nm.length > 0u32 && nm[0u32] != u8_from_u32_trunc('$') {
+                let _ = cli_pack_push_bytes(&actual_fns, &nm);
+            }
+        }
+        i = i + 1u32;
+    }
+    let ne = cli_pack_count(exp_names);
+    if cli_pack_count(&actual_fns) != ne {
+        cli_write_stderr_str("self-host-wasm: feature flag export count mismatch\n");
+        return false;
+    }
+
+    // Build a single WAT driver that invokes all expected exports and checks return values
+    let dir: Array<U8> = [];
+    let _ = path_dirname(artifact, &dir);
+    let drv_wat: Array<U8> = [];
+    let drv_wasm: Array<U8> = [];
+    let _ = path_join_str(&dir, "feat_drv.wat", &drv_wat);
+    let _ = path_join_str(&dir, "feat_drv.wasm", &drv_wasm);
+    let w: Array<U8> = [];
+    let _ = bytes_append_string(&w, "(module\n");
+    i = 0u32;
+    while i < ne {
+        cli_buf_clear(&nm);
+        let _ = cli_pack_get(exp_names, i, &nm);
+        if !cli_pack_contains(&actual_fns, &nm) {
+            cli_write_stderr_str("self-host-wasm: missing expected feature export ");
+            cli_write_stderr(&nm);
+            cli_write_stderr_str("\n");
+            return false;
+        }
+        let _ = bytes_append_string(&w, "  (import \"app\" \"");
+        let _ = cli_buf_append(&w, &nm);
+        let _ = bytes_append_string(&w, "\" (func $f");
+        let _ = append_u32_decimal(&w, i);
+        let _ = bytes_append_string(&w, " (result i32)))\n");
+        i = i + 1u32;
+    }
+    let _ = bytes_append_string(&w, "  (func (export \"run\") (result i32)\n");
+    i = 0u32;
+    while i < ne {
+        let _ = bytes_append_string(&w, "    (if (i32.ne (call $f");
+        let _ = append_u32_decimal(&w, i);
+        let _ = bytes_append_string(&w, ") (i32.const ");
+        let _ = append_i32_decimal(&w, exp_vals[i]);
+        let _ = bytes_append_string(&w, ")) (then (unreachable)))\n");
+        i = i + 1u32;
+    }
+    let _ = bytes_append_string(&w, "    (i32.const 42))\n)\n");
+    if !cli_write_file_all(&drv_wat, &w) { return false; }
+    let cwd: Array<U8> = [];
+    if !shw_wat_to_wasm(&drv_wat, &drv_wasm, &cwd) { return false; }
+
+    let argv: Array<U8> = [];
+    let _ = argv_push_bytes(&argv, wasmtime_bin);
+    let _ = argv_push_str(&argv, "run");
+    let _ = argv_push_str(&argv, "-W");
+    let _ = argv_push_str(&argv, "multi-memory=y");
+    let p_rt: Array<U8> = [];
+    let _ = bytes_append_string(&p_rt, "rt=");
+    let _ = cli_buf_append(&p_rt, rt_host);
+    let p_app: Array<U8> = [];
+    let _ = bytes_append_string(&p_app, "app=");
+    let _ = cli_buf_append(&p_app, artifact);
+    let _ = argv_push_str(&argv, "--preload");
+    let _ = argv_push_bytes(&argv, &p_rt);
+    let _ = argv_push_str(&argv, "--preload");
+    let _ = argv_push_bytes(&argv, &p_app);
+    let _ = argv_push_str(&argv, "--invoke");
+    let _ = argv_push_str(&argv, "run");
+    let _ = argv_push_bytes(&argv, &drv_wasm);
+    let out_cap: Array<U8> = [];
+    let err_cap: Array<U8> = [];
+    let res = process_capture(wasmtime_bin, &argv, &cwd, &out_cap, &err_cap);
+    let val: Array<I32> = [0];
+    res.spawn_err == 0 && res.exit_code == 0 && shw_parse_invoke_i32(&out_cap, &val) && val[0u32] == 42
+}
+
+fn shw_check_feature_fields(
+    mode_wasi: Bool,
+    host_paths: Ref<Array<U8>>,
+    rt_host: Ref<Array<U8>>,
+    dir: Ref<Array<U8>>
+) -> Bool {
+    let wasmtime_bin: Array<U8> = [];
+    let _ = cli_pack_get(host_paths, 1u32, &wasmtime_bin);
+
+    let src: Array<U8> = [];
+    let art: Array<U8> = [];
+    let _ = path_join_str(dir, "feature-fields.dew", &src);
+    let _ = path_join_str(dir, "feature-fields.wasm", &art);
+
+    let ftxt: Array<U8> = [];
+    let _ = bytes_append_string(&ftxt, "struct Packet<t> {\n    #feature(mode == \"fast\") #feature(extra == \"on\") mut head: t;\n");
+    let _ = bytes_append_string(&ftxt, "    #feature(mode != \"fast\" || extra != \"on\") head: U32\n");
+    let _ = bytes_append_string(&ftxt, "    #feature(disabled == \"yes\") skipped:\n        Missing<Other<(U32, [U8; 2])>> // nested delimiters and semicolon\n    tail: U32\n}\n");
+    let _ = bytes_append_string(&ftxt, "enum Reply {\n    Data {\n        #feature(mode == \"fast\" && extra == \"on\") bonus: U32;\n");
+    let _ = bytes_append_string(&ftxt, "        common: U32\n        #feature(disabled == \"yes\") skipped: Unknown\n    }\n}\n");
+    let _ = bytes_append_string(&ftxt, "#feature(mode == \"fast\" && extra == \"on\")\npub fn field_selection() -> U32 {\n");
+    let _ = bytes_append_string(&ftxt, "    let packet: Packet<U64> = Packet::{head: 0; tail: 40};\n    packet.head = 42u64;\n");
+    let _ = bytes_append_string(&ftxt, "    let reply = Reply::Data::{common: packet.tail; bonus: 2};\n");
+    let _ = bytes_append_string(&ftxt, "    match reply { Data {common: value; bonus: extra} => if packet.head == 42u64 { value + extra } else { 0 } }\n}\n");
+    let _ = bytes_append_string(&ftxt, "#feature(mode != \"fast\" || extra != \"on\")\npub fn field_selection() -> U32 {\n");
+    let _ = bytes_append_string(&ftxt, "    let packet: Packet<U64> = Packet::{head: 10; tail: 2};\n");
+    let _ = bytes_append_string(&ftxt, "    let reply = Reply::Data::{common: packet.tail};\n");
+    let _ = bytes_append_string(&ftxt, "    match reply { Data {common: value} => value + packet.head }\n}\n");
+    if !cli_write_file_all(&src, &ftxt) { return false; }
+
+    let flags: Array<U8> = [];
+    let empty_args: Array<U8> = [];
+    let val: Array<I32> = [0];
+
+    var c = 0u32;
+    while c < 3u32 {
+        cli_buf_clear(&flags);
+        if !mode_wasi { let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32-wasi"); }
+        if c >= 1u32 { let _ = cli_pack_push_str(&flags, "-Dmode=fast"); }
+        if c == 2u32 { let _ = cli_pack_push_str(&flags, "-Dextra=on"); }
+        let exp = if c == 2u32 { 42 } else { 12 };
+        if shw_compile_flag_case(mode_wasi, host_paths, &src, &art, &flags) != 0 {
+            cli_write_stderr_str("self-host-wasm: feature-fields compile failed\n");
+            return false;
+        }
+        if !shw_invoke_wasm_i32(&wasmtime_bin, rt_host, &art, "field_selection", &empty_args, &val) || val[0u32] != exp {
+            cli_write_stderr_str("self-host-wasm: feature-fields runtime check failed\n");
+            return false;
+        }
+        c = c + 1u32;
+    }
+
+    cli_buf_clear(&flags);
+    if !mode_wasi { let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32-wasi"); }
+    let _ = cli_pack_push_str(&flags, "-Ddisabled=yes");
+    if shw_compile_flag_case(mode_wasi, host_paths, &src, &art, &flags) != 1 {
+        cli_write_stderr_str("self-host-wasm: feature-fields disabled case did not fail with exit 1\n");
+        return false;
+    }
+
+    if !shf_write_str_file(&src,
+        "struct Empty { #feature(extra == \"on\") value: U32 }\npub fn field_selection() -> U32 { let empty = Empty::{}; 42 }\n") {
+        return false;
+    }
+    cli_buf_clear(&flags);
+    if !mode_wasi { let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32-wasi"); }
+    if shw_compile_flag_case(mode_wasi, host_paths, &src, &art, &flags) != 0 {
+        cli_write_stderr_str("self-host-wasm: empty gated struct compile failed\n");
+        return false;
+    }
+
+    let invalids: Array<U8> = [];
+    let _ = cli_pack_push_str(&invalids, "struct Bad { #feature(mode == \"fast\") }\n");
+    let _ = cli_pack_push_str(&invalids, "struct Bad { #feature(mode == \"fast\") field: }\n");
+    let _ = cli_pack_push_str(&invalids, "struct Bad { #feature(mode == \"fast\") #feature(mode = \"safe\") field: U32 }\n");
+    let _ = cli_pack_push_str(&invalids, "struct Bad { #feature(mode == \"fast\") field: Outer<Inner<U32> }\n");
+    let _ = cli_pack_push_str(&invalids, "struct Bad { #feature(mode == \"fast\") field: \"unclosed\nother: U32 }\n");
+    let _ = cli_pack_push_str(&invalids, "struct Bad { #feature(mode == \"fast\") field: U32 other: U32 }\n");
+    let _ = cli_pack_push_str(&invalids, "struct Bad { #feature(mode == \"fast\") field: U32 #feature(mode != \"fast\") other: U32 }\n");
+    let _ = cli_pack_push_str(&invalids, "struct Bad { field: U32; #feature(mode != \"fast\") field: U32 }\n");
+    let _ = cli_pack_push_str(&invalids, "struct Packet { #feature(mode == \"fast\") absent: U32; present: U32 }\npub fn main() -> U32 { let packet = Packet::{absent: 1; present: 2}; packet.present }\n");
+    let _ = cli_pack_push_str(&invalids, "struct Packet { #feature(mode == \"fast\") absent: U32; present: U32 }\npub fn main() -> U32 { let packet = Packet::{present: 2}; packet.absent }\n");
+
+    let ninv = cli_pack_count(&invalids);
+    let bad: Array<U8> = [];
+    var i = 0u32;
+    while i < ninv {
+        cli_buf_clear(&bad);
+        let _ = cli_pack_get(&invalids, i, &bad);
+        if !cli_write_file_all(&src, &bad) { return false; }
+        if shw_compile_flag_case(mode_wasi, host_paths, &src, &art, &flags) != 1 || cli_file_size(&art) != 0u64 {
+            cli_write_stderr_str("self-host-wasm: invalid feature-field case accepted\n");
+            return false;
+        }
+        i = i + 1u32;
+    }
+    true
+}
+
+pub fn shw_check_feature_flags(
+    mode_wasi: Bool,
+    host_paths: Ref<Array<U8>>,
+    rt_host: Ref<Array<U8>>,
+    dir: Ref<Array<U8>>
+) -> Bool {
+    let wasmtime_bin: Array<U8> = [];
+    let _ = cli_pack_get(host_paths, 1u32, &wasmtime_bin);
+
+    let src: Array<U8> = [];
+    let art: Array<U8> = [];
+    let _ = path_join_str(dir, "features.dew", &src);
+    let _ = path_join_str(dir, "features.wasm", &art);
+
+    let fsrc: Array<U8> = [];
+    let _ = bytes_append_string(&fsrc, "pub fn fallback() -> U32 { 1 }\n\n");
+    let _ = bytes_append_string(&fsrc, "#feature(mode == \"fast\")\ntype ResultWord =\n    U32\n\n");
+    let _ = bytes_append_string(&fsrc, "#feature(mode == \"fast\")\nfn choose() -> ResultWord { 42 }\n");
+    let _ = bytes_append_string(&fsrc, "#feature(mode == \"safe\")\nfn choose() -> U32 { 12 }\n\n");
+    let _ = bytes_append_string(&fsrc, "#feature(mode == \"fast\")\npub fn selected() -> U32 { choose() }\n");
+    let _ = bytes_append_string(&fsrc, "#feature(mode == \"safe\")\npub fn selected() -> U32 { choose() }\n\n");
+    let _ = bytes_append_string(&fsrc, "#feature(mode == \"f\\x61st\") #feature(extra == \"a=b\")\npub fn both() -> U32 { 7 }\n");
+    let _ = bytes_append_string(&fsrc, "#feature(empty == \"\")\npub fn empty_flag() -> U32 { 9 }\n");
+    let _ = bytes_append_string(&fsrc, "#feature(mode != \"FAST\")\npub fn not_uppercase() -> U32 { 13 }\n");
+    let _ = bytes_append_string(&fsrc, "#feature((mode == \"fast\" || mode == \"safe\") && extra == \"a=b\")\npub fn with_extra() -> U32 { 14 }\n");
+    let _ = bytes_append_string(&fsrc, "#feature(mode == \"fast\" || mode == \"safe\" && extra == \"different\")\npub fn precedence() -> U32 { 15 }\n\n");
+    let _ = bytes_append_string(&fsrc, "#feature(disabled == \"yes\")\npub fn invalid(value: Unknown) -> U32 {\n    missing(1); let s = \"{ } //\"; // } #feature(ignored)\n    if true { missing_again() }\n}\n");
+    let _ = bytes_append_string(&fsrc, "#feature(disabled == \"yes\")\nextern \"unused\" {\n    fn bad(value: Unknown) -> Unknown = \"bad\"\n}\n");
+    let _ = bytes_append_string(&fsrc, "#feature(disabled == \"yes\")\nextern fn absent(\n    value: Unknown\n) ->\n    Unknown;\n");
+    let _ = bytes_append_string(&fsrc, "#feature(disabled == \"yes\")\npub extern fn public_absent(value: Unknown) -> Unknown;\n");
+    let _ = bytes_append_string(&fsrc, "#feature(disabled == \"yes\")\npub extern callback fn callback_absent(value: Unknown) -> Unknown;\n");
+    let _ = bytes_append_string(&fsrc, "#feature(disabled == \"yes\")\ntype Broken =\n    Unknown<\n        Other<\n            U32\n        >>\n");
+    if !cli_write_file_all(&src, &fsrc) { return false; }
+
+    let flags: Array<U8> = [];
+    let enames: Array<U8> = [];
+    let evals: Array<I32> = [];
+
+    // 5 valid flag combinations
+    var c = 0u32;
+    while c < 5u32 {
+        cli_buf_clear(&flags);
+        cli_buf_clear(&enames);
+        let _ = evals;
+        let vals_c: Array<I32> = [];
+        if !mode_wasi { let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32-wasi"); }
+        if c == 0u32 {
+            let _ = cli_pack_push_str(&enames, "fallback"); vals_c.push(1);
+            let _ = cli_pack_push_str(&enames, "not_uppercase"); vals_c.push(13);
+        } else if c == 1u32 {
+            let _ = cli_pack_push_str(&flags, "-Dmode=fast");
+            let _ = cli_pack_push_str(&flags, "-Dextra=a=b");
+            let _ = cli_pack_push_str(&flags, "-Dempty=");
+            let _ = cli_pack_push_str(&enames, "fallback"); vals_c.push(1);
+            let _ = cli_pack_push_str(&enames, "selected"); vals_c.push(42);
+            let _ = cli_pack_push_str(&enames, "both"); vals_c.push(7);
+            let _ = cli_pack_push_str(&enames, "empty_flag"); vals_c.push(9);
+            let _ = cli_pack_push_str(&enames, "not_uppercase"); vals_c.push(13);
+            let _ = cli_pack_push_str(&enames, "with_extra"); vals_c.push(14);
+            let _ = cli_pack_push_str(&enames, "precedence"); vals_c.push(15);
+        } else if c == 2u32 {
+            let _ = cli_pack_push_str(&flags, "-Dmode=fast");
+            let _ = cli_pack_push_str(&enames, "fallback"); vals_c.push(1);
+            let _ = cli_pack_push_str(&enames, "selected"); vals_c.push(42);
+            let _ = cli_pack_push_str(&enames, "not_uppercase"); vals_c.push(13);
+            let _ = cli_pack_push_str(&enames, "precedence"); vals_c.push(15);
+        } else if c == 3u32 {
+            let _ = cli_pack_push_str(&flags, "-Dmode=safe");
+            let _ = cli_pack_push_str(&flags, "-Dextra=a=b");
+            let _ = cli_pack_push_str(&enames, "fallback"); vals_c.push(1);
+            let _ = cli_pack_push_str(&enames, "selected"); vals_c.push(12);
+            let _ = cli_pack_push_str(&enames, "not_uppercase"); vals_c.push(13);
+            let _ = cli_pack_push_str(&enames, "with_extra"); vals_c.push(14);
+        } else {
+            let _ = cli_pack_push_str(&flags, "-Dmode=FAST");
+            let _ = cli_pack_push_str(&enames, "fallback"); vals_c.push(1);
+        }
+        if shw_compile_flag_case(mode_wasi, host_paths, &src, &art, &flags) != 0 {
+            cli_write_stderr_str("self-host-wasm: feature flag selection compile failed\n");
+            return false;
+        }
+        if !shw_check_exports_exact(&wasmtime_bin, rt_host, &art, &enames, &vals_c) { return false; }
+        c = c + 1u32;
+    }
+
+    // 4 invalid -D option cases (status 2)
+    c = 0u32;
+    while c < 4u32 {
+        cli_buf_clear(&flags);
+        if !mode_wasi { let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32-wasi"); }
+        if c == 0u32 { let _ = cli_pack_push_str(&flags, "-D"); }
+        else if c == 1u32 { let _ = cli_pack_push_str(&flags, "-Dmode"); }
+        else if c == 2u32 { let _ = cli_pack_push_str(&flags, "-D9mode=fast"); }
+        else {
+            let _ = cli_pack_push_str(&flags, "-Dmode=fast");
+            let _ = cli_pack_push_str(&flags, "-Dmode=safe");
+        }
+        if shw_compile_flag_case(mode_wasi, host_paths, &src, &art, &flags) != 2 || cli_file_size(&art) != 0u64 {
+            cli_write_stderr_str("self-host-wasm: invalid -D flag check failed\n");
+            return false;
+        }
+        c = c + 1u32;
+    }
+
+    // -Ddisabled=yes -> status 1
+    cli_buf_clear(&flags);
+    if !mode_wasi { let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32-wasi"); }
+    let _ = cli_pack_push_str(&flags, "-Ddisabled=yes");
+    if shw_compile_flag_case(mode_wasi, host_paths, &src, &art, &flags) != 1 {
+        cli_write_stderr_str("self-host-wasm: -Ddisabled=yes did not fail with exit 1\n");
+        return false;
+    }
+
+    // 10 invalid #feature syntax cases (status 1)
+    let deep_bad: Array<U8> = [];
+    let _ = bytes_append_string(&deep_bad, "#feature(");
+    var p = 0u32;
+    while p < 32u32 { deep_bad.push(u8_from_u32_trunc('(')); p = p + 1u32; }
+    let _ = bytes_append_string(&deep_bad, "mode == \"fast\"");
+    p = 0u32;
+    while p < 33u32 { deep_bad.push(u8_from_u32_trunc(')')); p = p + 1u32; }
+    let _ = bytes_append_string(&deep_bad, " fn fail() -> U32 { 1 }\n");
+
+    let inv: Array<U8> = [];
+    let _ = cli_pack_push_str(&inv, "#feature(mode = \"fast\") fn fail() -> U32 { 1 }\n");
+    let _ = cli_pack_push_str(&inv, "#feature(mode == \"fast\" && mode = \"safe\") fn fail() -> U32 { 1 }\n");
+    let _ = cli_pack_push_str(&inv, "#feature(mode != \"fast\" || mode == ) fn fail() -> U32 { 1 }\n");
+    let _ = cli_pack_push_str(&inv, "#feature((mode == \"fast\") fn fail() -> U32 { 1 }\n");
+    let _ = cli_pack_push_bytes(&inv, &deep_bad);
+    let _ = cli_pack_push_str(&inv, "#feature(mode == \"fast\")\n");
+    let _ = cli_pack_push_str(&inv, "#feature(mode == \"fast\") fn unclosed() -> U32 {\n");
+    let _ = cli_pack_push_str(&inv, "#feature(mode == \"\\q\") fn fail() -> U32 { 1 }\n");
+    let _ = cli_pack_push_str(&inv, "#feature(mode == \"fast\") type Alias = U32\ninvalid_outside_the_declaration\n");
+    let _ = cli_pack_push_str(&inv, "pub fn main() -> U32 { #feature(mode == \"fast\") 42 }\n");
+
+    cli_buf_clear(&flags);
+    if !mode_wasi { let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32-wasi"); }
+    let ninv = cli_pack_count(&inv);
+    let bad: Array<U8> = [];
+    var i = 0u32;
+    while i < ninv {
+        cli_buf_clear(&bad);
+        let _ = cli_pack_get(&inv, i, &bad);
+        if !cli_write_file_all(&src, &bad) { return false; }
+        if shw_compile_flag_case(mode_wasi, host_paths, &src, &art, &flags) != 1 || cli_file_size(&art) != 0u64 {
+            cli_write_stderr_str("self-host-wasm: invalid #feature syntax accepted\n");
+            return false;
+        }
+        i = i + 1u32;
+    }
+
+    // 195-flag B-tree split stress test with deterministic Fisher-Yates shuffle
+    let names: Array<U8> = [];
+    let nm: Array<U8> = [];
+    i = 0u32;
+    while i < 192u32 {
+        cli_buf_clear(&nm);
+        let _ = bytes_append_string(&nm, "flag");
+        let _ = append_u32_decimal(&nm, i);
+        let _ = cli_pack_push_bytes(&names, &nm);
+        i = i + 1u32;
+    }
+    let _ = cli_pack_push_str(&names, "flag");
+    let _ = cli_pack_push_str(&names, "flagA");
+    let _ = cli_pack_push_str(&names, "flag_");
+    let nn = cli_pack_count(&names);
+
+    let order: Array<U32> = [];
+    i = 0u32;
+    while i < nn { order.push(i); i = i + 1u32; }
+    var rng = 687u64;
+    var j = nn;
+    while j > 1u32 {
+        j = j - 1u32;
+        rng = rng ^ (rng >> 12u64);
+        rng = rng ^ (rng << 25u64);
+        rng = rng ^ (rng >> 27u64);
+        let k = u32_low((rng * 2685821657736338717u64) % u32_pair(j + 1u32, 0u32));
+        let tmp = order[j];
+        order[j] = order[k];
+        order[k] = tmp;
+    }
+
+    cli_buf_clear(&flags);
+    if !mode_wasi { let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32-wasi"); }
+    let dflag: Array<U8> = [];
+    i = 0u32;
+    while i < nn {
+        cli_buf_clear(&nm);
+        cli_buf_clear(&dflag);
+        let _ = cli_pack_get(&names, order[i], &nm);
+        let _ = bytes_append_string(&dflag, "-D");
+        let _ = cli_buf_append(&dflag, &nm);
+        dflag.push(u8_from_u32_trunc('='));
+        let _ = cli_buf_append(&dflag, &nm);
+        let _ = cli_pack_push_bytes(&flags, &dflag);
+        i = i + 1u32;
+    }
+
+    cli_buf_clear(&fsrc);
+    let _ = bytes_append_string(&fsrc, "#feature(");
+    i = 0u32;
+    while i < nn {
+        if i > 0u32 { let _ = bytes_append_string(&fsrc, " &&\n    "); }
+        cli_buf_clear(&nm);
+        let _ = cli_pack_get(&names, i, &nm);
+        let _ = cli_buf_append(&fsrc, &nm);
+        let _ = bytes_append_string(&fsrc, " == \"");
+        let _ = cli_buf_append(&fsrc, &nm);
+        fsrc.push(u8_from_u32_trunc('"'));
+        i = i + 1u32;
+    }
+    let _ = bytes_append_string(&fsrc, ")\npub fn all_flags() -> U32 { 42 }\n");
+    if !cli_write_file_all(&src, &fsrc) { return false; }
+
+    if shw_compile_flag_case(mode_wasi, host_paths, &src, &art, &flags) != 0 {
+        cli_write_stderr_str("self-host-wasm: 195-flag B-tree compile failed\n");
+        return false;
+    }
+    let empty_args: Array<U8> = [];
+    let val: Array<I32> = [0];
+    if !shw_invoke_wasm_i32(&wasmtime_bin, rt_host, &art, "all_flags", &empty_args, &val) || val[0u32] != 42 {
+        cli_write_stderr_str("self-host-wasm: 195-flag B-tree check failed\n");
+        return false;
+    }
+    let _ = cli_pack_push_str(&flags, "-Dflag=duplicate");
+    if shw_compile_flag_case(mode_wasi, host_paths, &src, &art, &flags) != 2 {
+        cli_write_stderr_str("self-host-wasm: duplicate -Dflag in 195-flag test did not fail with exit 2\n");
+        return false;
+    }
+
+    shw_check_feature_fields(mode_wasi, host_paths, rt_host, dir)
+}
+
+fn shw_check_one_target_case(
+    mode_wasi: Bool,
+    host_paths: Ref<Array<U8>>,
+    rt_host: Ref<Array<U8>>,
+    paths_pair: Ref<Array<U8>>,
+    target_os_pair: Ref<Array<U8>>,
+    flags: Ref<Array<U8>>
+) -> Bool {
+    let wasmtime_bin: Array<U8> = [];
+    let _ = cli_pack_get(host_paths, 1u32, &wasmtime_bin);
+    let src: Array<U8> = [];
+    let art: Array<U8> = [];
+    let target: Array<U8> = [];
+    let os_name: Array<U8> = [];
+    let _ = cli_pack_get(paths_pair, 0u32, &src);
+    let _ = cli_pack_get(paths_pair, 1u32, &art);
+    let _ = cli_pack_get(target_os_pair, 0u32, &target);
+    let _ = cli_pack_get(target_os_pair, 1u32, &os_name);
+
+    let txt: Array<U8> = [];
+    let _ = bytes_append_string(&txt, "#feature(target == \"");
+    let _ = cli_buf_append(&txt, &target);
+    let _ = bytes_append_string(&txt, "\" && os == \"");
+    let _ = cli_buf_append(&txt, &os_name);
+    let _ = bytes_append_string(&txt, "\")\npub fn main() -> U32 { 42 }\n#feature(target != \"");
+    let _ = cli_buf_append(&txt, &target);
+    let _ = bytes_append_string(&txt, "\" || os != \"");
+    let _ = cli_buf_append(&txt, &os_name);
+    let _ = bytes_append_string(&txt, "\")\npub fn invalid() -> U32 { unknown() }\n");
+    if !cli_write_file_all(&src, &txt) { return false; }
+
+    if shw_compile_flag_case(mode_wasi, host_paths, &src, &art, flags) != 0 {
+        cli_write_stderr_str("self-host-wasm: target flag case failed for ");
+        cli_write_stderr(&target);
+        cli_write_stderr_str("/");
+        cli_write_stderr(&os_name);
+        cli_write_stderr_str("\n");
+        return false;
+    }
+
+    let data: Array<U8> = [];
+    if !cli_read_file_all(&art, &data) || data.length < 20u32 { return false; }
+    if args_buf_starts_with(&target, "wasm32-") {
+        if !ew_wasm_check_header(&data) { return false; }
+        let empty_args: Array<U8> = [];
+        let val: Array<I32> = [0];
+        if !shw_invoke_wasm_i32(&wasmtime_bin, rt_host, &art, "main", &empty_args, &val) || val[0u32] != 42 {
+            return false;
+        }
+    } else {
+        if data[0u32] != 127u8 || data[1u32] != 69u8 || data[2u32] != 76u8 || data[3u32] != 70u8 { return false; }
+        let em = u32_from_u8(data[18u32]) | (u32_from_u8(data[19u32]) << 8u32);
+        let exp_em = if args_buf_eq_str(&target, "x86_64") { 62u32 }
+            else if args_buf_eq_str(&target, "aarch64") { 183u32 }
+            else { 243u32 };
+        if em != exp_em { return false; }
+    }
+    true
+}
+
+pub fn shw_check_target_flags(
+    mode_wasi: Bool,
+    host_paths: Ref<Array<U8>>,
+    rt_host: Ref<Array<U8>>,
+    dir: Ref<Array<U8>>,
+    default_target: String,
+    native_os: String
+) -> Bool {
+    let src: Array<U8> = [];
+    let art: Array<U8> = [];
+    let _ = path_join_str(dir, "target-feature.dew", &src);
+    let _ = path_join_str(dir, "target-feature.out", &art);
+    let ppair: Array<U8> = [];
+    let _ = cli_pack_push_bytes(&ppair, &src);
+    let _ = cli_pack_push_bytes(&ppair, &art);
+
+    let tpair: Array<U8> = [];
+    let flags: Array<U8> = [];
+
+    // 1. Default target/OS
+    let _ = cli_pack_push_str(&tpair, default_target);
+    let _ = cli_pack_push_str(&tpair, if mode_wasi { "wasi" } else { native_os });
+    if !shw_check_one_target_case(mode_wasi, host_paths, rt_host, &ppair, &tpair, &flags) { return false; }
+
+    // 2. wasm32-wasi / wasm32-unknown (+/- fp16) + facet
+    var s = 0u32;
+    while s < 2u32 {
+        let wasi_t = if s == 0u32 { "wasm32-wasi" } else { "wasm32-wasi-fp16" };
+        let unk_t = if s == 0u32 { "wasm32-unknown" } else { "wasm32-unknown-fp16" };
+        let f_wasi = if s == 0u32 { "-Dtarget=wasm32-wasi" } else { "-Dtarget=wasm32-wasi-fp16" };
+        let f_unk = if s == 0u32 { "-Dtarget=wasm32-unknown" } else { "-Dtarget=wasm32-unknown-fp16" };
+
+        cli_buf_clear(&tpair); cli_buf_clear(&flags);
+        let _ = cli_pack_push_str(&tpair, wasi_t); let _ = cli_pack_push_str(&tpair, "wasi");
+        let _ = cli_pack_push_str(&flags, f_wasi);
+        if !shw_check_one_target_case(mode_wasi, host_paths, rt_host, &ppair, &tpair, &flags) { return false; }
+
+        cli_buf_clear(&tpair); cli_buf_clear(&flags);
+        let _ = cli_pack_push_str(&tpair, unk_t); let _ = cli_pack_push_str(&tpair, "unknown");
+        let _ = cli_pack_push_str(&flags, f_unk);
+        if !shw_check_one_target_case(mode_wasi, host_paths, rt_host, &ppair, &tpair, &flags) { return false; }
+
+        cli_buf_clear(&tpair); cli_buf_clear(&flags);
+        let _ = cli_pack_push_str(&tpair, unk_t); let _ = cli_pack_push_str(&tpair, "facet");
+        let _ = cli_pack_push_str(&flags, "-Dos=facet");
+        let _ = cli_pack_push_str(&flags, f_unk);
+        if !shw_check_one_target_case(mode_wasi, host_paths, rt_host, &ppair, &tpair, &flags) { return false; }
+        s = s + 1u32;
+    }
+
+    // 3. x86_64 and aarch64 with default native_os
+    var ti = 0u32;
+    while ti < 2u32 {
+        let tgt = if ti == 0u32 { "x86_64" } else { "aarch64" };
+        let fl = if ti == 0u32 { "-Dtarget=x86_64" } else { "-Dtarget=aarch64" };
+        cli_buf_clear(&tpair); cli_buf_clear(&flags);
+        let _ = cli_pack_push_str(&tpair, tgt); let _ = cli_pack_push_str(&tpair, native_os);
+        let _ = cli_pack_push_str(&flags, fl);
+        if !shw_check_one_target_case(mode_wasi, host_paths, rt_host, &ppair, &tpair, &flags) { return false; }
+        ti = ti + 1u32;
+    }
+
+    // 4. aarch64 across linux, macos, windows, unknown
+    let oses: Array<U8> = [];
+    let _ = cli_pack_push_str(&oses, "linux");
+    let _ = cli_pack_push_str(&oses, "macos");
+    let _ = cli_pack_push_str(&oses, "windows");
+    let _ = cli_pack_push_str(&oses, "unknown");
+    let os_b: Array<U8> = [];
+    let oflag: Array<U8> = [];
+    var oi = 0u32;
+    while oi < 4u32 {
+        cli_buf_clear(&os_b); cli_buf_clear(&oflag); cli_buf_clear(&tpair); cli_buf_clear(&flags);
+        let _ = cli_pack_get(&oses, oi, &os_b);
+        let _ = bytes_append_string(&oflag, "-Dos=");
+        let _ = cli_buf_append(&oflag, &os_b);
+        let _ = cli_pack_push_str(&tpair, "aarch64");
+        let _ = cli_pack_push_bytes(&tpair, &os_b);
+        let _ = cli_pack_push_str(&flags, "-Dtarget=aarch64");
+        let _ = cli_pack_push_bytes(&flags, &oflag);
+        if !shw_check_one_target_case(mode_wasi, host_paths, rt_host, &ppair, &tpair, &flags) { return false; }
+        oi = oi + 1u32;
+    }
+
+    // 5. Explicit wasm32-wasi + wasi
+    cli_buf_clear(&tpair); cli_buf_clear(&flags);
+    let _ = cli_pack_push_str(&tpair, "wasm32-wasi"); let _ = cli_pack_push_str(&tpair, "wasi");
+    let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32-wasi");
+    let _ = cli_pack_push_str(&flags, "-Dos=wasi");
+    if !shw_check_one_target_case(mode_wasi, host_paths, rt_host, &ppair, &tpair, &flags) { return false; }
+
+    // 6. All 15 invalid target/OS flag combinations (must exit 2, empty artifact)
+    var b = 0u32;
+    while b < 15u32 {
+        cli_buf_clear(&flags);
+        if b == 0u32 { let _ = cli_pack_push_str(&flags, "-Dtarget="); }
+        else if b == 1u32 { let _ = cli_pack_push_str(&flags, "-Dtarget=invalid"); }
+        else if b == 2u32 { let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32"); }
+        else if b == 3u32 { let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32-fp16"); }
+        else if b == 4u32 { let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32-unknown"); let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32-wasi"); }
+        else if b == 5u32 { let _ = cli_pack_push_str(&flags, "--unknown-option=wasm32-wasi"); }
+        else if b == 6u32 { let _ = cli_pack_push_str(&flags, "-Dos="); }
+        else if b == 7u32 { let _ = cli_pack_push_str(&flags, "-Dos=darwin"); }
+        else if b == 8u32 { let _ = cli_pack_push_str(&flags, "-Dos=facet"); let _ = cli_pack_push_str(&flags, "-Dos=unknown"); let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32-unknown"); }
+        else if b == 9u32 { let _ = cli_pack_push_str(&flags, "-Dos=facet"); let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32-wasi"); }
+        else if b == 10u32 { let _ = cli_pack_push_str(&flags, "-Dos=unknown"); let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32-wasi-fp16"); }
+        else if b == 11u32 { let _ = cli_pack_push_str(&flags, "-Dos=wasi"); let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32-unknown"); }
+        else if b == 12u32 { let _ = cli_pack_push_str(&flags, "-Dos=linux"); let _ = cli_pack_push_str(&flags, "-Dtarget=wasm32-unknown"); }
+        else if b == 13u32 { let _ = cli_pack_push_str(&flags, "-Dos=facet"); let _ = cli_pack_push_str(&flags, "-Dtarget=x86_64"); }
+        else { let _ = cli_pack_push_str(&flags, "-Dos=wasi"); let _ = cli_pack_push_str(&flags, "-Dtarget=x86_64"); }
+        if shw_compile_flag_case(mode_wasi, host_paths, &src, &art, &flags) != 2 || cli_file_size(&art) != 0u64 {
+            cli_write_stderr_str("self-host-wasm: invalid target/os flag case accepted\n");
+            return false;
+        }
+        b = b + 1u32;
+    }
+    true
+}

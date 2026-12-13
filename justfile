@@ -454,8 +454,8 @@ release-linux: self-host
     mv "$temporary" "$output"
     printf 'built %s: %s -> %s bytes\n' "$output" "$(wc -c < "$input")" "$(wc -c < "$output")"
 
-check-self-host-native: dewlink
-    {{ quote(PYTHON) }} scripts/check_self_host_native.py --prepare-with {{ quote(SELF_HOST_EXE) }} --compiler {{ quote(SELF_HOST_EXE) }} \
+check-self-host-native: dewtest
+    build/dewtest self-host-native --prepare-with {{ quote(SELF_HOST_EXE) }} --compiler {{ quote(SELF_HOST_EXE) }} \
         --report build/self-host-measurements.json
 
 check-clobber: dew
@@ -477,14 +477,14 @@ check-diagnostics: dew
 check-scoped-tasks: dewlink
     {{ quote(PYTHON) }} scripts/check_scoped_tasks.py --compiler {{ quote(SELF_HOST_EXE) }} {{ wine_arg }}
 
-check-self-host-rebuild: self-host
-    {{ quote(PYTHON) }} scripts/check_self_host_native.py --prepare-with {{ quote(SELF_HOST_EXE) }} --fixtures {{ quote(SELF_REBUILD / "fixtures") }}
-    {{ quote(PYTHON) }} scripts/check_self_host_wasm.py --compiler {{ quote(SELF_HOST_EXE) }} \
+check-self-host-rebuild: self-host dewlink dewtest
+    build/dewtest self-host-native --prepare-with {{ quote(SELF_HOST_EXE) }} --fixtures {{ quote(SELF_REBUILD / "fixtures") }}
+    build/dewtest self-host-wasm --compiler {{ quote(SELF_HOST_EXE) }} \
         --fixtures {{ quote(SELF_REBUILD / "fixtures") }} --output {{ quote(SELF_REBUILD) }}
 
 check-self-host-native-rebuild: check-self-host-rebuild _link-self-host-rebuild check-self-host-parity _check-self-host-fp
 
-_link-self-host-rebuild: dewlink
+_link-self-host-rebuild: dewlink dewtest
     #!/usr/bin/env bash
     set -euo pipefail
     platform={{ quote(SELF_HOST_PLATFORM) }}
@@ -500,19 +500,16 @@ _link-self-host-rebuild: dewlink
     {{ quote(SELF_HOST_EXE) }} -Dtarget="$arch" < fixtures/self-host-native.dew > "$rebuild/probe.o"
     build/dewlink --target "$arch" --os "$os_name" --compiler {{ quote(SELF_HOST_EXE) }} \
         "$rebuild/probe.o" -o "$rebuild/probe$suffix"
-    if [[ -x build/dew ]]; then
-        probes=$(build/dew run @scripts/dew/std_deps.rsp scripts/dew/self_host_matrix.dew -- execution-probes)
-    else
-        probes=$({{ quote(PYTHON) }} scripts/self_host_matrix.py execution-probes)
-    fi
+    probes=$(build/dewtest self-host-matrix execution-probes)
     for fixture in $probes; do
         build/dewlink --target "$arch" --os "$os_name" --compiler {{ quote(SELF_HOST_EXE) }} \
             "$rebuild/fixtures/$fixture.$arch.o" -o "$rebuild/$fixture$suffix"
     done
 
-check-self-host-parity:
-    {{ quote(PYTHON) }} scripts/check_self_host_parity.py --compiler {{ quote(SELF_PARITY_COMPILER) }} \
-        --fixtures {{ quote(SELF_PARITY_FIXTURES) }} --probe {{ quote(SELF_PARITY_PROBE) }} \
+check-self-host-parity: dewtest
+    build/dewtest self-host-native --compiler {{ quote(SELF_PARITY_COMPILER) }} \
+        --fixtures {{ quote(SELF_PARITY_FIXTURES) }} --rebuild --rebuild-native-all \
+        --probe {{ quote(SELF_PARITY_PROBE) }} \
         --execution-probe-directory {{ quote(SELF_PARITY_PROBE_DIRECTORY) }} \
         --execution-probe-suffix {{ quote(SELF_PARITY_PROBE_SUFFIX) }} --report {{ quote(SELF_PARITY_REPORT) }}
 
