@@ -1,8 +1,8 @@
 # Mid-End Vector Loop Plan IR (`VEC_PLAN`)
 
-> **Status:** Normative internal specification (introduced in **PR-26**, Wave 4 foundation).
+> **Status:** Normative internal specification (introduced in **PR-26**, Wave 4 foundation; **PR-29** RV64 RVV 1.0 cutover landed).
 > **Implementation:** `self_host/vec_loop_plan.dew` (generic DAG recognizer + validator), `self_host/vec_idioms.dew` (opt-in bounded domain idioms), `self_host/native_ssa_opt.dew` (`TargetProfile` vector capabilities & cost model), and `self_host/ir_opcodes.dew` (shared schema constants).
-> **Consumers:** Thin per-ISA emitters in follow-up PRs: **PR-27** (x86-64 AVX2/SSE2), **PR-28** (AArch64 NEON), **PR-29** (RV64 RVV 1.0), and **PR-37** (Wasm32 SIMD128).
+> **Consumers:** Thin per-ISA emitters: **PR-29** (`self_host/rv64_vec_emit.dew`, RV64 RVV 1.0 — **landed**), plus follow-up PRs **PR-27** (x86-64 AVX2/SSE2), **PR-28** (AArch64 NEON), and **PR-37** (Wasm32 SIMD128).
 
 ---
 
@@ -22,7 +22,7 @@ Before PR-26, auto-vectorization lived entirely inside target-specific machine-c
 
 ### Cross-Backend Leakage Eliminated by the Mid-End Split
 
-Because there was no target-neutral loop recognizer, `aarch64_vec_loops.dew` imported 14 `x86_*` helpers from `native_vec_loops.dew` and `rv64_vec_loops.dew` imported 2 `x86_*` and 4 `arm_*` helpers (all tracked in `LEGACY_CROSS_BACKEND_ALLOWLIST` in `scripts/check_backend_isolation.py`). Both `self_host/vec_loop_plan.dew` and `self_host/vec_idioms.dew` are **strictly backend-isolated**: zero `x86_*`, `arm_*`/`a64_*`/`aarch64_*`, or `rv_*`/`rv64_*`/`riscv_*` symbol references, enforced by `just check-backend-isolation`.
+Because there was no target-neutral loop recognizer, `aarch64_vec_loops.dew` imported 14 `x86_*` helpers from `native_vec_loops.dew` and the former `rv64_vec_loops.dew` imported 2 `x86_*` and 4 `arm_*` helpers (tracked in `LEGACY_CROSS_BACKEND_ALLOWLIST` in `scripts/check_backend_isolation.py`). Both `self_host/vec_loop_plan.dew` and `self_host/vec_idioms.dew`—as well as the PR-29 RV64 emitter `self_host/rv64_vec_emit.dew`—are **strictly backend-isolated**: zero `x86_*`, `arm_*`/`a64_*`/`aarch64_*`, or `rv_*`/`rv64_*`/`riscv_*` cross-backend symbol references, enforced by `just check-backend-isolation` (all 6 RV64 legacy allowlist entries were removed in PR-29).
 
 ### Complete Inventory of Existing Loop Recognizers & Classification
 
@@ -318,7 +318,9 @@ Every `VEC_PLAN` executes as a **guarded pre-loop fast path** immediately before
     (256/128b)  NEON(128b)   (VLA vsetvli)  (v128)
 ```
 
-In `PR-27`..`PR-29`, each native backend's loop emission site simply calls `let plan = vec_plan_find(vplans, hdr);` and dispatches on `plan_family` to a thin ~400–800 line ISA emitter that walks `nodes_off .. nodes_off + node_count * 4` and emits native vector instructions for each canonical `VEC_PLAN_*` opcode, resolving each stream's `first_call_row` to its hoisted probe `pi` via `actions`. Once cut over, the ~1.28 MB of duplicated recognizers in `native_vec_loops.dew`, `native_vec_loops_ext.dew`, `aarch64_vec_loops.dew`, and `rv64_vec_loops.dew` can be deleted cleanly.
+In **PR-29** (landed), `self_host/rv64_vec_loops.dew` was deleted and replaced with `self_host/rv64_vec_emit.dew`, which lowers validated `VPK_MAP_DAG`, `VPK_REDUCE_DAG`, `VPK_PRED_REDUCE`, `VPK_PRED_MAP`, `VPK_SKIP_SCAN`, and `VPK_OUTER_GEMM` plans to VLEN-agnostic RVV 1.0 instructions (`vsetvli` with consistent `SEW/LMUL` ratios across mixed-width DAGs, `vle*`/`vse*`, `vfmacc.vf`/`vfnmsac.vf`, bit-exact ordered `vfredosum.vs`, widening `vwredsumu.vs`, `vred*`, `vluxei*.v` with per-iteration bounds guard + mid-loop scalar bailout, `vmerge.vvm`, `vcpop.m`, `vfirst.m`) using only caller-saved `v0..v23` (never touching `v24..v31` or emitting `vsetvli zero, zero`). On default non-RVV RV64GC (`-Drvv` unset, e.g., StarFive JH7110 / VisionFive 2), `target_profile_vec_enabled(prof)` is `false`, `vplans` stays empty in $O(1)$, and zero RVV instructions are emitted.
+
+In `PR-27`..`PR-28`, the x86-64 and AArch64 emitters similarly call `let plan = vec_plan_find(vplans, hdr);` and dispatch on `plan_family`, allowing deletion of the remaining duplicated recognizers in `native_vec_loops.dew`, `native_vec_loops_ext.dew`, and `aarch64_vec_loops.dew`.
 
 In `PR-37`, the Wasm32 backend runs `vec_loop_plan_build_function` with `target_profile_wasm32(true)` directly on the post-`label_control` SSA tape (no native slot hoisting needed!) and lowers `VEC_PLAN_*` nodes straight to WebAssembly `v128` instructions.
 

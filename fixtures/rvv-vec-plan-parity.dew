@@ -1,0 +1,359 @@
+// End-to-end RV64 RVV 1.0 VEC_PLAN parity fixture.
+// Exercises VPK_MAP_DAG (iota, u32->f64 cast, shifts, unary abs/sqrt, blend,
+// 4-stream stack frame, stencil, inclusive <=), VPK_REDUCE_DAG (ordered f64 abs sum,
+// int min/max/and/or, multi-acc, indexed gather + OOB trap), VPK_PRED_REDUCE,
+// VPK_PRED_MAP, VPK_SKIP_SCAN, and VPK_OUTER_GEMM.
+
+extern "rt" {
+    fn rt_arg_count() -> U32 = "ds_args_count"
+}
+
+fn f64_to_bits(x: F64) -> U64 { reinterpret::<U64>(x) }
+fn bits_to_f64(b: U64) -> F64 { reinterpret::<F64>(b) }
+fn f64_from_u32(n: U32) -> F64 {
+    bits_to_f64(4841369599423283200u64 | u32_pair(n, 0u32)) - 4503599627370496.0
+}
+
+// 1. VPK_MAP_DAG: secondary induction + iota + u32->f64 cast (generalized fft_fill_input)
+fn map_iota_cast_f64(out: Ref<Array<U64>>, n: U32) -> Unit {
+    var i = 0u32;
+    var acc = 17u32;
+    while i < n {
+        let masked = acc & 255u32;
+        out[i] = f64_to_bits(f64_from_u32(masked) * 0.125 - 1.5);
+        acc = acc + 13u32;
+        i = i + 1u32;
+    }
+}
+
+// 2. VPK_MAP_DAG: 4-stream (sp-backed pointers) + shifts + blend clamp
+fn map_4stream_blend(
+    dst: Ref<Array<U32>>,
+    a: Ref<Array<U32>>,
+    b: Ref<Array<U32>>,
+    c: Ref<Array<U32>>,
+    thresh: U32,
+    n: U32
+) -> Unit {
+    var i = 0u32;
+    while i < n {
+        let v = ((a[i] << 2u32) ^ (b[i] >> 1u32)) + c[i];
+        dst[i] = if v < thresh { v } else { thresh };
+        i = i + 1u32;
+    }
+}
+
+// 3. VPK_MAP_DAG: 3-point stencil with positive displacements + inclusive `<=`
+fn map_stencil_le(dst: Ref<Array<U32>>, src: Ref<Array<U32>>, last_i: U32) -> Unit {
+    var i = 0u32;
+    while i <= last_i {
+        dst[i] = src[i] + src[i + 1u32] + src[i + 2u32];
+        i = i + 1u32;
+    }
+}
+
+// 4. VPK_REDUCE_DAG: ordered F64 abs sum (generalized Pass 12)
+fn reduce_f64_abs_sum(a: Ref<Array<U64>>, n: U32) -> U64 {
+    var acc = 0.0;
+    var i = 0u32;
+    while i < n {
+        let v = bits_to_f64(a[i] & 9223372036854775807u64);
+        acc = acc + v;
+        i = i + 1u32;
+    }
+    f64_to_bits(acc)
+}
+
+// 5. VPK_REDUCE_DAG: multi-accumulator integer (min_s + max_s + and + or)
+fn reduce_int_multi(a: Ref<Array<I32>>, n: U32) -> U64 {
+    var mn = 2147483647;
+    var mx = -2147483647 - 1;
+    var i = 0u32;
+    while i < n {
+        let v = a[i];
+        if v < mn { mn = v; }
+        if v > mx { mx = v; }
+        i = i + 1u32;
+    }
+    u32_pair(reinterpret::<U32>(mn), reinterpret::<U32>(mx))
+}
+
+fn reduce_u32_and_or(a: Ref<Array<U32>>, n: U32) -> U64 {
+    var r_and = 0xffff_ffffu32;
+    var r_or = 0u32;
+    var i = 0u32;
+    while i < n {
+        let v = a[i];
+        r_and = r_and & v;
+        r_or = r_or | v;
+        i = i + 1u32;
+    }
+    u32_pair(r_and, r_or)
+}
+
+// 6. VPK_REDUCE_DAG + VEC_PLAN_GATHER: indexed gather F64 sum
+fn reduce_gather_f64(tbl: Ref<Array<U64>>, idx: Ref<Array<U32>>, n: U32) -> U64 {
+    var acc = 0.0;
+    var i = 0u32;
+    while i < n {
+        let k = idx[i];
+        acc = acc + bits_to_f64(tbl[k]);
+        i = i + 1u32;
+    }
+    f64_to_bits(acc)
+}
+
+// 7. VPK_PRED_REDUCE: U8 masked match count (`(a[i] & 15) == 5`)
+fn pred_count_u8_mask(a: Ref<Array<U8>>, n: U32) -> U32 {
+    var cnt = 0u32;
+    var i = 0u32;
+    while i < n {
+        if (u32_from_u8(a[i]) & 15u32) == 5u32 {
+            cnt = cnt + 1u32;
+        }
+        i = i + 1u32;
+    }
+    cnt
+}
+
+// 8. VPK_PRED_MAP: predicated store (`if a[i] < thresh { dst[i] = val }`)
+fn pred_map_u32(dst: Ref<Array<U32>>, a: Ref<Array<U32>>, thresh: U32, val: U32, n: U32) -> Unit {
+    var i = 0u32;
+    while i < n {
+        if a[i] < thresh {
+            dst[i] = val;
+        }
+        i = i + 1u32;
+    }
+}
+
+// 9. VPK_SKIP_SCAN: reentrant chunk skipper with non-trivial hit body
+fn skip_scan_u32(a: Ref<Array<U32>>, b: Ref<Array<U32>>, n: U32, lo: U32, hi: U32) -> U64 {
+    var hash = 0x9e3779b97f4a7c15u64;
+    var i = 0u32;
+    while i < n {
+        if a[i] > lo {
+            if b[i] < hi {
+                hash = (hash * 1315423911u64) ^ u32_pair(i, a[i] ^ b[i]);
+            }
+        }
+        i = i + 1u32;
+    }
+    hash
+}
+
+// 10. VPK_OUTER_GEMM: outer-j F64 GEMM (stride 16, odd n=11 exercises VLA tails)
+fn outer_gemm_row(
+    c: Ref<Array<U64>>,
+    a: Ref<Array<U64>>,
+    b: Ref<Array<U64>>,
+    row_base: U32,
+    n: U32
+) -> Unit {
+    var j = 0u32;
+    while j < n {
+        var sum = 0.0;
+        var k = 0u32;
+        while k < n {
+            sum = sum + bits_to_f64(a[row_base + k]) * bits_to_f64(b[(k << 4u32) + j]);
+            k = k + 1u32;
+        }
+        c[row_base + j] = f64_to_bits(sum);
+        j = j + 1u32;
+    }
+}
+
+fn mix(h: U64, v: U64) -> U64 {
+    let x = h ^ v;
+    (x * 0x9e3779b97f4a7c15u64) ^ (x >> 27u64)
+}
+
+pub fn main() -> I32 {
+    let n = 37u32;
+
+    // Trap-test mode when invoked with any CLI argument: must trap with exit 70 on OOB gather!
+    if rt_arg_count() > 1u32 {
+        let tbl: Array<U64> = [f64_to_bits(1.0), f64_to_bits(2.0), f64_to_bits(3.0), f64_to_bits(4.0)];
+        let bad_idx: Array<U32> = [0u32, 1u32, 2u32, 3u32, 0u32, 99u32, 1u32, 2u32];
+        let _ = reduce_gather_f64(&tbl, &bad_idx, 8u32);
+        return 0;
+    }
+
+    var h = 0x123456789abcdef0u64;
+
+    // 1. map_iota_cast_f64
+    let fbuf: Array<U64> = [];
+    var i = 0u32;
+    while i < n { fbuf.push(0u64); i = i + 1u32; }
+    map_iota_cast_f64(&fbuf, n);
+    i = 0u32;
+    while i < n {
+        let exp = f64_to_bits(f64_from_u32((17u32 + i * 13u32) & 255u32) * 0.125 - 1.5);
+        if fbuf[i] != exp { return 1; }
+        h = mix(h, fbuf[i]);
+        i = i + 1u32;
+    }
+
+    // 2. map_4stream_blend
+    let a32: Array<U32> = [];
+    let b32: Array<U32> = [];
+    let c32: Array<U32> = [];
+    let d32: Array<U32> = [];
+    i = 0u32;
+    while i < n + 2u32 {
+        a32.push(i * 17u32 + 3u32);
+        b32.push(i * 31u32 + 11u32);
+        c32.push(i * 7u32 + 5u32);
+        d32.push(0u32);
+        i = i + 1u32;
+    }
+    map_4stream_blend(&d32, &a32, &b32, &c32, 1500u32, n);
+    i = 0u32;
+    while i < n {
+        let v = ((a32[i] << 2u32) ^ (b32[i] >> 1u32)) + c32[i];
+        let exp = if v < 1500u32 { v } else { 1500u32 };
+        if d32[i] != exp { return 2; }
+        h = mix(h, u32_pair(d32[i], 0u32));
+        i = i + 1u32;
+    }
+
+    // 3. map_stencil_le (inclusive <=)
+    map_stencil_le(&d32, &a32, n - 1u32);
+    i = 0u32;
+    while i < n {
+        if d32[i] != a32[i] + a32[i + 1u32] + a32[i + 2u32] { return 3; }
+        h = mix(h, u32_pair(d32[i], 0u32));
+        i = i + 1u32;
+    }
+
+    // 4. reduce_f64_abs_sum (negative values included!)
+    let neg_f: Array<U64> = [];
+    var exp_abs = 0.0;
+    i = 0u32;
+    while i < n {
+        let raw = f64_from_u32(i) * 0.5 - 9.25;
+        neg_f.push(f64_to_bits(raw));
+        let av = if raw < 0.0 { 0.0 - raw } else { raw };
+        exp_abs = exp_abs + av;
+        i = i + 1u32;
+    }
+    let got_abs = reduce_f64_abs_sum(&neg_f, n);
+    if got_abs != f64_to_bits(exp_abs) { return 4; }
+    h = mix(h, got_abs);
+
+    // 5. reduce_int_multi & reduce_u32_and_or
+    let s32: Array<I32> = [];
+    var exp_mn = 2147483647;
+    var exp_mx = -2147483647 - 1;
+    i = 0u32;
+    while i < n {
+        let v = reinterpret::<I32>((i * 73u32 + 19u32) & 127u32) - 64;
+        s32.push(v);
+        if v < exp_mn { exp_mn = v; }
+        if v > exp_mx { exp_mx = v; }
+        i = i + 1u32;
+    }
+    let mm = reduce_int_multi(&s32, n);
+    if mm != u32_pair(reinterpret::<U32>(exp_mn), reinterpret::<U32>(exp_mx)) { return 5; }
+    let ao = reduce_u32_and_or(&a32, n);
+    var exp_and = 0xffff_ffffu32;
+    var exp_or = 0u32;
+    i = 0u32;
+    while i < n {
+        exp_and = exp_and & a32[i];
+        exp_or = exp_or | a32[i];
+        i = i + 1u32;
+    }
+    if ao != u32_pair(exp_and, exp_or) { return 6; }
+    h = mix(h, mm ^ ao);
+
+    // 6. reduce_gather_f64
+    let gidx: Array<U32> = [];
+    var exp_g = 0.0;
+    i = 0u32;
+    while i < n {
+        let k = (i * 11u32 + 5u32) % n;
+        gidx.push(k);
+        exp_g = exp_g + bits_to_f64(fbuf[k]);
+        i = i + 1u32;
+    }
+    let got_g = reduce_gather_f64(&fbuf, &gidx, n);
+    if got_g != f64_to_bits(exp_g) { return 7; }
+    h = mix(h, got_g);
+
+    // 7. pred_count_u8_mask
+    let bytes: Array<U8> = [];
+    var exp_pc = 0u32;
+    i = 0u32;
+    while i < 73u32 {
+        let b = u8_from_u32_trunc((i * 19u32 + 7u32) & 255u32);
+        bytes.push(b);
+        if (u32_from_u8(b) & 15u32) == 5u32 { exp_pc = exp_pc + 1u32; }
+        i = i + 1u32;
+    }
+    if pred_count_u8_mask(&bytes, 73u32) != exp_pc { return 8; }
+    h = mix(h, u32_pair(exp_pc, 0u32));
+
+    // 8. pred_map_u32
+    i = 0u32;
+    while i < n { d32[i] = 9999u32; i = i + 1u32; }
+    pred_map_u32(&d32, &a32, 300u32, 4242u32, n);
+    i = 0u32;
+    while i < n {
+        let exp = if a32[i] < 300u32 { 4242u32 } else { 9999u32 };
+        if d32[i] != exp { return 9; }
+        h = mix(h, u32_pair(d32[i], 0u32));
+        i = i + 1u32;
+    }
+
+    // 9. skip_scan_u32
+    let got_sk = skip_scan_u32(&a32, &b32, n, 250u32, 900u32);
+    var exp_sk = 0x9e3779b97f4a7c15u64;
+    i = 0u32;
+    while i < n {
+        if a32[i] > 250u32 && b32[i] < 900u32 {
+            exp_sk = (exp_sk * 1315423911u64) ^ u32_pair(i, a32[i] ^ b32[i]);
+        }
+        i = i + 1u32;
+    }
+    if got_sk != exp_sk { return 10; }
+    h = mix(h, got_sk);
+
+    // 10. outer_gemm_row (11x11 odd matrix size with stride-16 B to exercise VLA tails at VLEN=128 & 256!)
+    let gn = 11u32;
+    let ga: Array<U64> = [];
+    let gb: Array<U64> = [];
+    let gc: Array<U64> = [];
+    i = 0u32;
+    while i < gn * 16u32 {
+        ga.push(f64_to_bits(f64_from_u32((i * 7u32 + 1u32) & 15u32) * 0.25));
+        gb.push(f64_to_bits(f64_from_u32((i * 11u32 + 3u32) & 15u32) * 0.5));
+        gc.push(0u64);
+        i = i + 1u32;
+    }
+    var row = 0u32;
+    while row < gn {
+        outer_gemm_row(&gc, &ga, &gb, row << 4u32, gn);
+        row = row + 1u32;
+    }
+    row = 0u32;
+    while row < gn {
+        var col = 0u32;
+        while col < gn {
+            var exp_sum = 0.0;
+            var k = 0u32;
+            while k < gn {
+                exp_sum = exp_sum + bits_to_f64(ga[(row << 4u32) + k]) * bits_to_f64(gb[(k << 4u32) + col]);
+                k = k + 1u32;
+            }
+            let diff = bits_to_f64(gc[(row << 4u32) + col]) - exp_sum;
+            if diff > 0.0000000001 || diff < -0.0000000001 { return 11; }
+            h = mix(h, gc[(row << 4u32) + col]);
+            col = col + 1u32;
+        }
+        row = row + 1u32;
+    }
+
+    if h == 0u64 { return 12; }
+    42
+}
