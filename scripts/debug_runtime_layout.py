@@ -78,7 +78,22 @@ MUTATION_ENTRIES = (
 )
 
 
-def storage_sections(tasks, host):
+def _layout_values_for(max_scratch_slots=256):
+    values = list(LAYOUT.values())
+    if max_scratch_slots != 256:
+        lg = min(max_scratch_slots, 64)
+        sm = max_scratch_slots - lg
+        arena_off = 512 + (max_scratch_slots << 5)
+        large_off = (arena_off + 8192 + 63) & ~63
+        small_off = large_off + (lg << 10)
+        arena_data_off = small_off + (sm << 7)
+        values[0] = arena_data_off + 262144
+        values[5] = max_scratch_slots
+        values[6] = arena_off
+    return values
+
+
+def storage_sections(tasks, host, max_scratch_slots=256):
     prefix = "_" if host == "macos" else ""
     state_name = prefix + "dd_debug_state"
     symbol = prefix + SYMBOL
@@ -88,7 +103,7 @@ def storage_sections(tasks, host):
         ".ascii \"DEWRT001\"",
         f".long {DESCRIPTOR_BYTES}, {VERSION}, {ABI}, 8, 1, {FEATURE_OWNER | (FEATURE_TASKS if tasks else 0)}",
         f".quad {prefix}dd_checked_state, {state_name}, {prefix}dd_debug_checked_fault",
-        ".long " + ", ".join(str(value) for value in LAYOUT.values()),
+        ".long " + ", ".join(str(value) for value in _layout_values_for(max_scratch_slots)),
     )
     if host == "linux":
         state = (*state[:2], f".hidden {state_name}", *state[2:])

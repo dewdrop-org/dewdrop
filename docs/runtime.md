@@ -67,6 +67,7 @@ export fn dd_first_byte(address: U64) -> U32 { raw_load8(address) }
 - **Unchecked unsigned division:** `u32_div_nonzero` and `u32_rem_nonzero` take two `U32` operands and emit native/Wasm unsigned division or remainder instructions without inserting a managed numeric trap. Trusted callers (such as the checked runtime after validating zero/overflow) must establish that the divisor is nonzero; a zero divisor has no portable result or diagnostic under the raw contract.
 - **Linux thread identity:** `linux_thread_key` (`() -> U64`, freestanding Linux units) reads the per-thread key installed by Linux entry and worker adapters: `fs:0` on x86-64, `TPIDR_EL0` on AArch64, and `tp` on RV64. The checked runtime compares this key against the recorded owner before accessing state.
 - **Per-hart anchor intrinsics (`dew.raw`):** Freestanding native units (including `-Dos=none -Dprofile=kernel`) may declare architecture-specific per-hart pointer accessors (`() -> U64` for `*_get` and `(U64) -> Unit` for `*_set`): `per_hart_tp_get`/`per_hart_tp_set` (`mv a0, tp` / `mv tp, a0`) and `per_hart_sscratch_get`/`per_hart_sscratch_set` (`csrrs a0, sscratch, zero` / `csrrw zero, sscratch, a0`) on RV64; `per_hart_gs_get`/`per_hart_gs_set` (`movq %gs:0, %rax` / `movq %rdi, %gs:0`) and `per_hart_fs_get`/`per_hart_fs_set` (`movq %fs:0, %rax` / `movq %rdi, %fs:0`) on x86-64; and `per_hart_tpidr_el0_get`/`per_hart_tpidr_el0_set` and `per_hart_tpidr_el1_get`/`per_hart_tpidr_el1_set` (`mrs`/`msr`) on AArch64. Declarations for a mismatched architecture or Wasm fail compile-time validation.
+- **Profile capacity intrinsics (`dew.raw`):** Freestanding units on any target (native or Wasm) may declare zero-argument `() -> U32` intrinsics `config_max_specializations`, `config_max_scratch_slots`, and `config_max_recursion_depth`, which fold directly into compile-time `U32` constants reflecting the resolved profile defaults and `-Dmax_*` overrides. The virtual read-only `#feature(custom_caps == "true")` predicate is `"true"` whenever `max_scratch_slots != 256` or `max_recursion_depth != 256`.
 - **Bulk memory:**
   - *Native:* `memcpy` requires non-overlapping spans; `memmove` handles either direction of overlap; `memset` truncates the fill byte and supports zeroing. A zero count performs no memory access.
   - *Wasm:* Uses bulk-memory range checks (including zero-length offsets at the end of memory). `move` handles overlap within runtime memory (memory 0); `fill` writes runtime memory; `copy_from_application` and `copy_to_application` encode distinct memory indices in `memory.copy` destination/source order; `application_load8` and `application_store8` explicitly select memory 1. Both memories start at 1 page; `*_size` and `*_grow` return page counts (`*_grow` returns all-ones on failure and leaves memory unchanged). Releasing a scratch allocation makes its page reusable.
@@ -118,13 +119,13 @@ Compile `runtime/foundation/per_hart_scratch.dew` directly into a `-Dos=none -Dp
 
 - **Binary-compatible context layout:** Uses the same header and 32-byte slot offsets as [`runtime/checked/layout.md`](../runtime/checked/layout.md):
   - `+0`: `U32` `scratch_top` (LIFO activation scratch watermark)
-  - `+8`: `U32` `recur_depth` (bounded recursion depth `0..256`)
+  - `+8`: `U32` `recur_depth` (bounded recursion depth `0..max_recursion_depth`, default `256`)
   - `+48`: `U64` `owner_key` (self-anchor validation tag equal to the context base address)
   - `+384..415`: per-hart geometry metadata (`slot_limit`, `inline_bytes`, `hart_id`, `data_offset`, `total_bytes`) stored in the unused checked-header gap so full contexts remain layout-compatible with `runtime/checked/`
   - `+512`: `slot_limit` 32-byte scratch slot descriptors followed by 64-byte-aligned inline buffers
 - **Two sizing tiers:**
-  - *Compact kernel context* (`4096 <= total_bytes < 107008`, e.g., one 4 KiB page per hart): allocates `floor((total_bytes - 512) / 96)` rounded down to an even count (up to 256) of 64-byte-aligned inline slots (16 `U32` words or 64 bytes each; 36 slots in 4 KiB).
-  - *Full checked-layout context* (`total_bytes >= 107008`, or `369152` when also hosting arena slots): 256 scratch slots with the standard tiered inline buffers (`64 × 1024 B` at `+16896` and `192 × 128 B` at `+82432`).
+  - *Compact kernel context* (`4096 <= total_bytes < ddf_hart_full_context_bytes()`, e.g., one 4 KiB page per hart): allocates `floor((total_bytes - 512) / 96)` rounded down to an even count (or `max_scratch_slots` if odd and aligned storage fits), capped at `max_scratch_slots` (default `256`), of 64-byte-aligned inline slots (16 `U32` words or 64 bytes each; 36 slots in 4 KiB under the default `256` cap).
+  - *Full checked-layout context* (`total_bytes >= ddf_hart_full_context_bytes()`, `107008` bytes at default `256` slots, or `369152` when also hosting arena slots): `max_scratch_slots` scratch slots with tiered inline buffers (`min(max_scratch_slots, 64) × 1024 B` and `max(0, max_scratch_slots - 64) × 128 B`). `ddf_hart_recur_limit()` and `ddf_hart_full_context_bytes()` expose the compiled recursion cap and full-tier byte threshold.
 - **Lifecycle, SMP, and trap/ISR re-entrancy:**
   - `ddf_hart_context_init(context, total_bytes, hart_id) -> Bool` validates 64-byte alignment, non-null base, minimum size (`>= 4096`), and no address wraparound, zeroes the context, and writes geometry metadata without mutating the calling hart's anchor (so the boot hart can initialize all secondary harts before booting them).
   - `ddf_hart_context_bind(context) -> U64` validates `context` (or accepts `0` to unbind), writes the hardware anchor, and returns the previous anchor pointer so nested trap/ISR handlers can save the interrupted context, bind a distinct ISR-local scratch context, run, verify `ddf_hart_check_balanced()`, and restore the previous context before returning. Trap/ISR handlers **must** bind a distinct ISR context (or mask interrupts) rather than re-entering an interrupted hart's active scratch context.
@@ -145,6 +146,28 @@ For end-to-end bare-metal RV64 S-mode kernels combining `-Dos=none -Dprofile=ker
 - **Boot & trap-entry shim:** [`boot/rv64_sbi_entry.S`](../boot/rv64_sbi_entry.S) places `_start` in `.text.boot` (strictly `0x80200000`), preserves OpenSBI `a0`/`a1`, zeroes `[__bss_start, __bss_end)`, aligns `sp` to 16 bytes from `__stack_top`, installs a 4-byte-aligned direct-mode `stvec` trap vector (`_rv64_trap_entry`) saving all 16 caller-saved GPRs + `sstatus` before calling `k_trap_handler(scause, sepc, stval) -> U64` and returning via `sret`, and exposes `sbi_ecall(arg0, arg1, arg2, fid, eid) -> I64`.
 - **Sv39/OpenSBI reference fixture:** [`fixtures/kernel/rv64_sbi_hello.dew`](../fixtures/kernel/rv64_sbi_hello.dew) boots under OpenSBI, prints its banner via DBCN (`EID=0x4442434E`) with legacy console fallback (`EID=0x01`), initializes and binds compact per-hart + ISR scratch contexts via `runtime/foundation/per_hart_scratch.dew`, activates Sv39 (`satp` `MODE=8`) with 1 GiB identity-mapped gigapages (`V|R|W|X|A|D`), self-tests `stvec` via `ebreak`, and shuts down cleanly via SBI SRST (`EID=0x53525354`, `FID=0`).
 - **Build, QEMU `virt`, and StarFive VisionFive 2 U-Boot TFTP instructions:** See [`boot/README.md`](../boot/README.md). Verified automatically by `just check-native-memory`.
+
+---
+
+## Profile-Configurable Bounded Capacities
+
+Checked userspace keeps **256** as the exact default for generic routine specializations, activation scratch slots, and recursion depth so default binaries, runtime ABI, and self-hosted compiler artifacts remain 100% byte-identical. Target profiles and explicit `-D` build flags override these caps cleanly with compile-time validation (invalid, zero, negative, non-numeric, or out-of-range values fail immediately with exit status `2`):
+
+| Flag / Profile | `max_specializations` (`1..65536`) | `max_scratch_slots` (`1..4096`) | `max_recursion_depth` (`1..65536`) | Notes |
+| --- | ---: | ---: | ---: | --- |
+| Default / `-Dprofile=checked` | `256` | `256` | `256` | Standard checked userspace ABI (`369152`-byte context, 8-bit handle + 24-bit generation). |
+| `-Dprofile=kernel` | `256` | `256` | `256` | Bare-metal freestanding + no-SIMD profile; combine with `-Dmax_*` to tighten or expand per-hart caps. |
+| `-Dprofile=compact` | `256` | `64` | `64` | Reduced-footprint profile (`338432`-byte checked context; all 64 scratch slots in the 1024 B inline tier). |
+| `-Dprofile=large` | `1024` | `1024` | `1024` | Expanded-capacity profile (`492032`-byte checked context; 12-bit handle + 20-bit generation). |
+| `-Dmax_specializations=N` | `N` | *(profile)* | *(profile)* | Compile-time cap on concrete generic routine specializations per module. |
+| `-Dmax_scratch_slots=N` | *(profile)* | `N` | *(profile)* | Synchronizes runtime slot limit, reference handle mask (`8` bits for `<=256`, `12` bits for `257..4096`), inline tiers, `dd_checked_state` BSS size, task activation size, and Wasm context pages. |
+| `-Dmax_recursion_depth=N` | *(profile)* | *(profile)* | `N` | Synchronizes native inline recursion fast paths (`x86_64`, `aarch64`, `riscv64`), `dd_recur_enter`, and `ddf_hart_recur_enter`. |
+
+### Compiler, Runtime, and Linker Synchronization
+
+- **Zero drift on default builds:** When `max_scratch_slots == 256` and `max_recursion_depth == 256`, no metadata section is emitted, `dewlink` reads `storage_sizes.checked_state_bytes` from `runtime/manifest.json`, and all emitted code and storage match the baseline byte for byte.
+- **Automatic `.dew.caps` / `"dew.caps"` propagation:** When a checked build overrides `max_scratch_slots` or `max_recursion_depth`, the compiler emits a 12-byte metadata section (`.dew.caps` with `SHF_EXCLUDE` in ELF64 objects; custom section `"dew.caps"` in core Wasm modules) carrying magic `"DCAP"` LE plus the two `U32` caps.
+- **Strict mismatch rejection:** `dewlink` (`link_native.dew`, `link_desktop.dew`, `link_wasm.dew`, `link_wasm_js.dew`) and the Python linkers (`scripts/link_wasm.py`, `scripts/link_wasm_js.py`) automatically adopt the object's `.dew.caps` when compiling the checked runtime and sizing `dd_checked_state`, and **fail loudly at link time** if explicit linker `-D` cap flags or multiple input objects disagree.
 
 ---
 

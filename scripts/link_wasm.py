@@ -7,7 +7,8 @@ import subprocess
 import tempfile
 
 from checked_runtime import (
-    COMPILER_HOST_EXPORTS, add_runtime_selection, compile_checked, runtime_compiler, wasm_storage,
+    COMPILER_HOST_EXPORTS, add_runtime_selection, compile_checked, parse_caps_payload,
+    reconcile_caps, runtime_compiler, wasm_storage,
 )
 from package_link import package_artifact, package_lock
 
@@ -528,6 +529,23 @@ def link(args):
                     return True
         return False
 
+    def read_wasm_caps(mod_bytes):
+        for kind, payload in sections(mod_bytes):
+            if kind == 0:
+                name, after = read_name(payload, 0)
+                if name == "dew.caps":
+                    return parse_caps_payload(payload[after:])
+        return None
+
+    max_scratch, max_recur = reconcile_caps(args, read_wasm_caps(app))
+    for prov_ns, prov_path in providers.items():
+        prov_bytes = prov_path.read_bytes()
+        prov_caps = read_wasm_caps(prov_bytes)
+        if prov_caps is not None:
+            if prov_caps != (max_scratch, max_recur):
+                raise ValueError(f"conflicting dew.caps in provider {prov_ns!r}: {prov_caps} vs {(max_scratch, max_recur)}")
+        elif any(mod == "rt" for mod, _, _ in imports(prov_bytes)) and (max_scratch, max_recur) != (256, 256):
+            raise ValueError(f"conflicting dew.caps in provider {prov_ns!r}: default (256, 256) vs {(max_scratch, max_recur)}")
     debug = None
     auto_debug = (not args.debug_dwarf and not args.wasi_sockets_adapter and not wasi2 and not args.compiler_host and
                   (has_debug_sources(app) or any(has_debug_sources(mod.read_bytes()) for mod in providers.values())))
@@ -541,7 +559,8 @@ def link(args):
         work = Path(temporary)
         runtime = compile_checked(args, work, "wasm32-wasi", "wasm", wasi=binding == "wasi",
                                   wasi_sockets=bool(args.wasi_sockets_adapter), wasi2=wasi2,
-                                  wasm_debug=debug is not None)
+                                  wasm_debug=debug is not None,
+                                  max_scratch_slots=max_scratch, max_recursion_depth=max_recur)
         raw_runtime = work / "rt.wasm"
         runtime_data = replace_exports(runtime.read_bytes(), runtime_names)
         raw_runtime.write_bytes(debug.track_memories(runtime_data, "rt") if debug else runtime_data)

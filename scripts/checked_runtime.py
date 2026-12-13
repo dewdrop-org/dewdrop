@@ -73,12 +73,84 @@ COMMAND_STRINGS = tuple(MANIFEST["command_strings"])
 COMPILER_HOT_PATHS = tuple(MANIFEST["compiler_hot_paths"])
 COMPILER_HOST_EXPORTS = MANIFEST["compiler_host_exports"]
 
+CAP_DEFAULT_SCRATCH = 256
+CAP_MAX_SCRATCH = 4096
+CAP_DEFAULT_RECUR = 256
+CAP_MAX_RECUR = 65536
+CAPS_MAGIC = 0x50414344  # "DCAP" LE
+
+
+def checked_state_bytes(max_scratch=CAP_DEFAULT_SCRATCH):
+    if max_scratch == CAP_DEFAULT_SCRATCH:
+        return CONTEXT_BYTES
+    lg = min(max_scratch, 64)
+    sm = max_scratch - lg
+    arena_off = 512 + (max_scratch << 5)
+    large_off = (arena_off + 8192 + 63) & ~63
+    small_off = large_off + (lg << 10)
+    arena_data_off = small_off + (sm << 7)
+    return arena_data_off + 262144
+
+
+def parse_caps_payload(payload):
+    if len(payload) != 12:
+        raise ValueError("malformed dew.caps payload length")
+    magic = int.from_bytes(payload[0:4], "little")
+    scratch = int.from_bytes(payload[4:8], "little")
+    recur = int.from_bytes(payload[8:12], "little")
+    if magic != CAPS_MAGIC or not (1 <= scratch <= CAP_MAX_SCRATCH) or not (1 <= recur <= CAP_MAX_RECUR):
+        raise ValueError("malformed dew.caps payload values")
+    return scratch, recur
+
+
+def resolve_cli_caps(args):
+    prof = getattr(args, "profile", None)
+    def_scratch, def_recur, mask = CAP_DEFAULT_SCRATCH, CAP_DEFAULT_RECUR, 0
+    if prof is not None:
+        if prof == "compact":
+            def_scratch, def_recur, mask = 64, 64, 3
+        elif prof == "large":
+            def_scratch, def_recur, mask = 1024, 1024, 3
+        elif prof in ("checked", "kernel"):
+            def_scratch, def_recur, mask = 256, 256, 3
+        else:
+            raise ValueError(f"unknown profile: {prof!r}")
+    s = getattr(args, "max_scratch_slots", None)
+    if s is not None:
+        if not (1 <= s <= CAP_MAX_SCRATCH):
+            raise ValueError(f"invalid max_scratch_slots (expected 1..{CAP_MAX_SCRATCH}): {s}")
+        def_scratch = s
+        mask |= 1
+    r = getattr(args, "max_recursion_depth", None)
+    if r is not None:
+        if not (1 <= r <= CAP_MAX_RECUR):
+            raise ValueError(f"invalid max_recursion_depth (expected 1..{CAP_MAX_RECUR}): {r}")
+        def_recur = r
+        mask |= 2
+    return def_scratch, def_recur, mask
+
+
+def reconcile_caps(args, obj_caps):
+    cli_s, cli_r, mask = resolve_cli_caps(args)
+    obj_s, obj_r = obj_caps if obj_caps is not None else (CAP_DEFAULT_SCRATCH, CAP_DEFAULT_RECUR)
+    if (mask & 1) and cli_s != obj_s:
+        raise ValueError(f"max_scratch_slots mismatch: object has {obj_s}, linker flag has {cli_s}")
+    if (mask & 2) and cli_r != obj_r:
+        raise ValueError(f"max_recursion_depth mismatch: object has {obj_r}, linker flag has {cli_r}")
+    return obj_s, obj_r
+
 
 def add_runtime_selection(parser):
     parser.add_argument("--runtime-dew", type=Path, metavar="COMPILER",
                         help="use the Dew serial runtime compiled by this Dew compiler")
     parser.add_argument("-Dvectors_enabled", dest="vectors_enabled", default="true",
                         choices=("true", "false"), help="select SIMD in the Dew runtime byte scanner (default: true)")
+    parser.add_argument("-Dprofile", dest="profile", default=None,
+                        help="bounded-capacity profile (checked, kernel, compact, large)")
+    parser.add_argument("-Dmax_scratch_slots", dest="max_scratch_slots", type=int, default=None,
+                        help="override checked activation scratch slot cap (1..4096, default: 256)")
+    parser.add_argument("-Dmax_recursion_depth", dest="max_recursion_depth", type=int, default=None,
+                        help="override checked recursion depth cap (1..65536, default: 256)")
     parser.add_argument("--bench-stats", dest="bench_stats", action="store_true",
                         help="enable opt-in runtime allocation/mmap counters for benchmark probing")
     parser.add_argument("--runtime-target", default=None,
@@ -93,7 +165,7 @@ def _cache_source_key(path):
     return path.relative_to(ROOT) if path.is_relative_to(ROOT) else Path("cache") / path.name
 
 
-def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False, wasi2=False, host_tls=False, host_libc=False, tasks=False, wasm_debug=False, js_host=False, windows_net=False, demand_groups=None):
+def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False, wasi2=False, host_tls=False, host_libc=False, tasks=False, wasm_debug=False, js_host=False, windows_net=False, demand_groups=None, max_scratch_slots=CAP_DEFAULT_SCRATCH, max_recursion_depth=CAP_DEFAULT_RECUR):
     if (ROOT / "self_host").is_dir():
         cache = ROOT / "build" / "cache" / "dew-runtime"
     else:
@@ -199,6 +271,10 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
         options.append("-Dtasks_enabled=true")
     if inspect or wasm_debug:
         options.append("-Ddebug_inspection=true")
+    if max_scratch_slots != CAP_DEFAULT_SCRATCH:
+        options.append(f"-Dmax_scratch_slots={max_scratch_slots}")
+    if max_recursion_depth != CAP_DEFAULT_RECUR:
+        options.append(f"-Dmax_recursion_depth={max_recursion_depth}")
     debug_info = getattr(args, "native_debug_info", "none")
     if debug_info != "none":
         optimization = getattr(args, "native_debug_optimization", "debug")
@@ -265,7 +341,7 @@ def compiler_records():
     return bytes(header + payload)
 
 
-def native_storage(work, host, *, compiler_host=False, debugger_host=False, tasks=False, inspect=False):
+def native_storage(work, host, *, compiler_host=False, debugger_host=False, tasks=False, inspect=False, max_scratch_slots=CAP_DEFAULT_SCRATCH):
     prefix = "_" if host == "macos" else ""
 
     def data(symbol, contents):
@@ -285,7 +361,7 @@ def native_storage(work, host, *, compiler_host=False, debugger_host=False, task
         else STORAGE_SIZES["scratch_spares_linux"] if host == "linux"
         else STORAGE_SIZES["scratch_spares_desktop"]
     )
-    lines = [".bss", *zero("dd_checked_state", CONTEXT_BYTES + scratch_spares),
+    lines = [".bss", *zero("dd_checked_state", checked_state_bytes(max_scratch_slots) + scratch_spares),
              *zero("dd_checked_stats_buffer", STORAGE_SIZES["stats_buffer_bytes"]),
              *zero("dd_proc_args", STORAGE_SIZES["proc_args_bytes"])]
     compiler_only = compiler_host and not debugger_host
@@ -301,7 +377,7 @@ def native_storage(work, host, *, compiler_host=False, debugger_host=False, task
     if tasks:
         lines.extend(zero("dd_task_state", STORAGE_SIZES["task_state_bytes"]))
     if inspect:
-        debug_state, debug_descriptor = storage_sections(tasks, host)
+        debug_state, debug_descriptor = storage_sections(tasks, host, max_scratch_slots=max_scratch_slots)
         lines.extend(debug_state)
     sections = {"macos": ".section __TEXT,__const", "windows": '.section .rdata,"dr"',
                 "linux": ".section .rodata"}

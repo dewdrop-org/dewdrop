@@ -8,7 +8,14 @@ import re
 import subprocess
 import tempfile
 
-from checked_runtime import add_runtime_selection, compile_checked, runtime_compiler, wasm_storage
+from checked_runtime import (
+    add_runtime_selection,
+    compile_checked,
+    parse_caps_payload,
+    reconcile_caps,
+    runtime_compiler,
+    wasm_storage,
+)
 from link_wasm import (
     FEATURES,
     HEADER,
@@ -1049,9 +1056,28 @@ def link_js(args):
             require_fault=False, required=getattr(args, "debug_dwarf", False),
         )
 
+    def read_wasm_caps(mod_bytes):
+        for kind, payload in sections(mod_bytes):
+            if kind == 0:
+                name, after = read_name(payload, 0)
+                if name == "dew.caps":
+                    return parse_caps_payload(payload[after:])
+        return None
+
+    max_scratch, max_recur = reconcile_caps(args, read_wasm_caps(app))
+    for prov_ns, prov_path in providers.items():
+        prov_bytes = prov_path.read_bytes()
+        prov_caps = read_wasm_caps(prov_bytes)
+        if prov_caps is not None:
+            if prov_caps != (max_scratch, max_recur):
+                raise ValueError(f"conflicting dew.caps in provider {prov_ns!r}: {prov_caps} vs {(max_scratch, max_recur)}")
+        elif any(mod == "rt" for mod, _, _ in read_imports(prov_bytes)) and (max_scratch, max_recur) != (256, 256):
+            raise ValueError(f"conflicting dew.caps in provider {prov_ns!r}: default (256, 256) vs {(max_scratch, max_recur)}")
+
     with tempfile.TemporaryDirectory(prefix="dewdrop-wasm-js-") as temporary:
         work = Path(temporary)
-        runtime = compile_checked(args, work, "wasm32-unknown", "wasm", wasi=False, js_host=True)
+        runtime = compile_checked(args, work, "wasm32-unknown", "wasm", wasi=False, js_host=True,
+                                  max_scratch_slots=max_scratch, max_recursion_depth=max_recur)
         raw_runtime = work / "rt.wasm"
         rt_bytes = replace_exports(runtime.read_bytes(), js_runtime_names)
         raw_runtime.write_bytes(debug.track_memories(rt_bytes, "rt") if debug else rt_bytes)
