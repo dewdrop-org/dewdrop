@@ -6,7 +6,7 @@ This document describes Dewdrop's tag-triggered release pipeline (`.github/workf
 
 ## 1. Release Artifacts
 
-Every `v*.*.*` tag push (or manual `workflow_dispatch` dry-run) runs the full verification gate first, then builds 8 isolated target archives in parallel (each in its own top-level folder with its own `LICENSE` and `.sha256` sidecar), followed by a unified `SHA256SUMS.txt`:
+Every `v*.*.*` tag push (or manual `workflow_dispatch` dry-run) runs the full Stage-1 verification gate (`verify-build`, `verify-tier0` via `just check-tier0`, `verify-core`, `verify-stdlib-runtime`, and `verify-targets-tooling`) in parallel with `.github/workflows/nightly.yml` (full 4-ISA matrix, Lean 4 proofs, 10-minute differential fuzzing, and benchmark/budget tracking), then builds 9 isolated target artifacts in parallel (each archive in its own top-level folder with its own `LICENSE` and `.sha256` sidecar), followed by a unified `SHA256SUMS.txt`:
 
 | Target | Archive | Contents |
 | --- | --- | --- |
@@ -55,7 +55,7 @@ Every `v*.*.*` tag push (or manual `workflow_dispatch` dry-run) runs the full ve
 ## 3. Dry-Run & Cutting a Release
 
 ### Dry-run before tagging
-Trigger **Actions → Release Dewdrop → Run workflow** with `publish_github_release: false` and `publish_npm: false`. This runs all Stage-1 gates, builds and smoke-tests all 8 target archives, and uploads `release-bundle-v0.0.0-dryrun` for inspection.
+Trigger **Actions → Release Dewdrop → Run workflow** with `publish_github_release: false` and `publish_npm: false`. This runs all Stage-1 gates, builds and smoke-tests all 9 release artifacts, and uploads `release-bundle-v0.0.0-dryrun` for inspection.
 
 ### Cutting a release
 ```sh
