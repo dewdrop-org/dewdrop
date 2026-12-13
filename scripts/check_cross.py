@@ -387,6 +387,7 @@ def check_target(args, work, target, qemu):
         check_rv64_backward(args, work, shared, qemu, extra_objdump)
     if arm:
         check_aarch64_backward_emitter(args, work, shared, qemu)
+    check_sweep3_cross_parity(args, work, target, qemu, shared)
     print(f"{target}: {len(FIXTURES)} fixtures passed")
 
 
@@ -800,6 +801,17 @@ def check_aarch64_backward_emitter(args, work, shared, qemu):
     hi_out, hi_err = run(qemu, hi_exe, status=42)
     if hi_out or hi_err:
         raise AssertionError(f"aarch64 hiaddr-fusion produced {hi_out!r} {hi_err!r}")
+
+
+def check_sweep3_cross_parity(args, work, target, qemu, shared):
+    src = ROOT / "fixtures/sweep3-cross-parity.dew"
+    obj = work / f"{target}-sweep3-cross-parity.o"
+    exe = work / f"{target}-sweep3-cross-parity"
+    compile_dew(args.compiler, target, src, obj, ("--opt=release", "-Dclobber=true"))
+    link_program(args, work, target, shared, obj, exe)
+    out, err = run(qemu, exe, status=42)
+    if out or err:
+        raise AssertionError(f"{target} sweep3-cross-parity produced {out!r} {err!r}")
 
 
 def main():

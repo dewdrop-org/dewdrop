@@ -215,6 +215,10 @@ def add_native_link_options(parser, *, include_macos_sdk: bool = True) -> None:
                         help="pass an extra raw argument to the native linker")
     parser.add_argument("--host-tls", action="store_true", help="link the Linux host OpenSSL TLS provider")
     parser.add_argument("--strip", action="store_true", help="strip symbols and unwind metadata from Linux executables")
+    parser.add_argument("--text-base", "--image-base", dest="text_base", metavar="ADDR",
+                        help="set the virtual load address for bare-metal ELF64 linking (--os none)")
+    parser.add_argument("--stack-size", dest="stack_size", metavar="BYTES",
+                        help="set the stack size for bare-metal or native linking")
     if include_macos_sdk:
         parser.add_argument("--macos-sdk", type=Path, help="use this macOS SDK for a macOS native link")
 
@@ -271,6 +275,10 @@ def native_link_cli_args(args, *, resolve_paths: bool = False) -> list[str]:
         out.append("--host-tls")
     if getattr(args, "macos_sdk", None):
         out.extend(("--macos-sdk", fmt(args.macos_sdk)))
+    if getattr(args, "text_base", None):
+        out.extend(("--text-base", str(args.text_base)))
+    if getattr(args, "stack_size", None):
+        out.extend(("--stack-size", str(args.stack_size)))
     for mapping in getattr(args, "debug_prefix_map", ()):
         out.extend(("--debug-prefix-map", mapping))
     return out
@@ -287,6 +295,8 @@ def has_native_link_flags(args) -> bool:
         or getattr(args, "link_arg", None)
         or getattr(args, "host_tls", False)
         or getattr(args, "macos_sdk", None)
+        or getattr(args, "text_base", None)
+        or getattr(args, "stack_size", None)
     )
 
 

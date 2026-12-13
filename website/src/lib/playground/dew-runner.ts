@@ -369,10 +369,14 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
     view_set64: (h: bigint, idx: number, val: bigint) => write64(resolveView(h), idx, val),
     view_push: (h: bigint, val: number) => push32(resolveView(h), val),
     view_push64: (h: bigint, val: bigint) => push64(resolveView(h), val),
-    array_ref: (id: number, idx: number) => {
+    array_ref: (id: number, idx: number, width: number = 1) => {
       const s = getLiveSlot(id);
       const i = idx >>> 0;
-      const len = Math.max(s.words.length, s.bytes.length);
+      const w = width >>> 0;
+      if (s.kind === 'object' || (w === 2 && s.kind === 'array_u8')) {
+        throw new DewRuntimeTrap('invalid array reference target');
+      }
+      const len = s.kind === 'array_u8' ? s.bytes.length : (w === 2 ? s.words.length >>> 1 : s.words.length);
       if (i >= len) throw new DewRuntimeTrap(`reference index ${i} out of bounds (len ${len})`);
       const h = nextHandle++;
       refs.set(h, { slot: id, gen: s.gen, index: i });
@@ -406,8 +410,14 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
       if (dstOff + count > target.length || srcOff + count > source.length) {
         throw new DewRuntimeTrap('invalid aggregate field extent');
       }
-      for (let k = 0; k < count; k += 1) {
-        target[dstOff + k] = source[srcOff + k] | 0;
+      if (destId === srcId && dstOff > srcOff) {
+        for (let k = count - 1; k >= 0; k -= 1) {
+          target[dstOff + k] = source[srcOff + k] | 0;
+        }
+      } else {
+        for (let k = 0; k < count; k += 1) {
+          target[dstOff + k] = source[srcOff + k] | 0;
+        }
       }
       return 0;
     },

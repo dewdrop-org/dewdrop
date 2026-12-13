@@ -163,9 +163,64 @@ def check(args, directory):
                 fault2["trap_count"] == 1 and fault2["context_addr"] != 0 and fault2["msg"] == TRAP_DIV), fault2
     assert run_wasi(engine, build(ROOT / "fixtures" / "self-host-native.dew", "self-host-native"), directory) == (0, b"", b"")
     for fixture in ("simd-loops.dew", "simd-first-class-ops.dew", "growable-arrays.dew",
-                    "shared-mid-end-opts.dew", "shared-mid-end-simd.dew", "checked/utf8.dew"):
+                    "shared-mid-end-opts.dew", "shared-mid-end-simd.dew", "checked/utf8.dew",
+                    "sweep3-cross-parity.dew"):
         module = build(ROOT / "fixtures" / fixture, Path(fixture).stem)
         assert run_wasi(engine, module, directory) == (42, b"", b"")
+
+    # Sweep #3 Mandatory Bug #3: checked Wasm OP_STACK_ALLOCA (stdlib/crypto.dew SHA-256 + BLAKE3)
+    # must compile, link cleanly with wasm-merge, restore $__host_sp across iterations, and compute exact digests.
+    crypto_src = directory / "sweep3-wasm-crypto.dew"
+    crypto_src.write_text(
+        'pub fn main() -> U32 {\n'
+        '    let data: Array<U8> = [97u8, 98u8, 99u8];\n'
+        '    var iter = 0u32;\n'
+        '    while iter < 32u32 {\n'
+        '        let hex: Array<U8> = [];\n'
+        '        sha256_hex(&data, &hex);\n'
+        '        if !bytes_buf_eq_str(&hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") { return 1u32; }\n'
+        '        let digest: Array<U8> = [];\n'
+        '        blake3(&data, &digest);\n'
+        '        if digest.length != 32u32 || digest[0u32] != 0x64u8 { return 2u32; }\n'
+        '        iter = iter + 1u32;\n'
+        '    }\n'
+        '    42u32\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    crypto_out = directory / "sweep3-wasm-crypto.wasm"
+    subprocess.run(
+        [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-wasi",
+         "-o", str(crypto_out), str(crypto_src)],
+        check=True,
+        env={**os.environ, "DEW_COMPILER": str(args.compiler.resolve()), "DEW_USE_PYTHON_CLI": "1"},
+    )
+    assert run_wasi(engine, crypto_out, directory) == (42, b"", b"")
+
+    # Sweep #3 [A5-2]: erase_newtypes must erase OP_DEBUG kind 8 type IDs so --opt=debug --debug-info=full
+    # validates cleanly on Wasm for U64/F64 thin newtypes.
+    nt_dbg_src = directory / "sweep3-newtype-debug.dew"
+    nt_dbg_src.write_text(
+        'enum Hash64 { Hash64(U64) }\n'
+        'pub fn main() -> U32 {\n'
+        '    let h = Hash64::Hash64(42u64);\n'
+        '    let v = match h { Hash64(x) => x };\n'
+        '    u32_low(v)\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    nt_dbg_raw = directory / "sweep3-newtype-debug.raw.wasm"
+    nt_dbg_raw.write_bytes(subprocess.run(
+        [str(args.compiler), "-Dtarget=wasm32-wasi", "--opt=debug", "--debug-info=full", str(nt_dbg_src)],
+        check=True, capture_output=True,
+    ).stdout)
+    nt_dbg_linked = directory / "sweep3-newtype-debug.wasm"
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "link_wasm.py"),
+         str(nt_dbg_raw), str(nt_dbg_linked), "--runtime-dew", str(args.compiler)],
+        check=True,
+    )
+    assert run_wasi(engine, nt_dbg_linked, directory) == (42, b"", b"")
 
     # First-class 128-bit packed loads/stores must trap cleanly on OOB and U32 wraparound under WASI.
     packed_oob_src = directory / "simd-packed-oob.dew"
