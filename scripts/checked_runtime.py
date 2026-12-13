@@ -259,7 +259,7 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
         files.append(CHECKED / "debug_wasm.dew")
     suffix = ".wasm" if host == "wasm" else ".o"
     options = [f"-Dtarget={target}", f"-Dvectors_enabled={args.vectors_enabled}"]
-    if host == "linux" and getattr(args, "compiler_host", False):
+    if host != "wasm" and getattr(args, "compiler_host", False):
         options.append("-Dcompiler_host=true")
     if getattr(args, "bench_stats", False):
         options.append("-Dbench_stats=true")
