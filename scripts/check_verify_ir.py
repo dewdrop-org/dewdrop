@@ -122,6 +122,15 @@ def check_positive_fixtures(compiler: Path):
         ("match-byte-table x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/match-byte-table.dew"]),
         ("guarded-patterns x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/guarded-patterns.dew"]),
         ("recursive-aggregates x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/recursive-aggregates.dew"]),
+        ("shared-mid-end-opts x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/shared-mid-end-opts.dew"]),
+        ("shared-mid-end-opts x86_64 debug-full", ["-Dtarget=x86_64", "-Dos=linux", "--opt=release", "--debug-info=full"], [ROOT / "fixtures/shared-mid-end-opts.dew"]),
+        ("shared-mid-end-opts aarch64", ["-Dtarget=aarch64", "-Dos=linux"], [ROOT / "fixtures/shared-mid-end-opts.dew"]),
+        ("shared-mid-end-opts riscv64", ["-Dtarget=riscv64", "-Dos=linux"], [ROOT / "fixtures/shared-mid-end-opts.dew"]),
+        ("shared-mid-end-opts wasm32-wasi", ["-Dtarget=wasm32-wasi"], [ROOT / "fixtures/shared-mid-end-opts.dew"]),
+        ("shared-mid-end-simd x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/shared-mid-end-simd.dew"]),
+        ("shared-mid-end-simd aarch64", ["-Dtarget=aarch64", "-Dos=linux"], [ROOT / "fixtures/shared-mid-end-simd.dew"]),
+        ("shared-mid-end-simd riscv64", ["-Dtarget=riscv64", "-Dos=linux"], [ROOT / "fixtures/shared-mid-end-simd.dew"]),
+        ("shared-mid-end-simd wasm32-wasi", ["-Dtarget=wasm32-wasi"], [ROOT / "fixtures/shared-mid-end-simd.dew"]),
     ]
     for label, args, srcs in fixture_cases:
         assert_compile_parity(compiler, label, args, srcs, verify_flag="--verify-ir")
