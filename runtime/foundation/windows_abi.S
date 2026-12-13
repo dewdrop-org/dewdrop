@@ -327,6 +327,7 @@ win create_pipe, CreatePipe
 win set_handle_info, SetHandleInformation
 win exit_code_proc, GetExitCodeProcess
 win peek_named_pipe, PeekNamedPipe
+win process_memory_info, K32GetProcessMemoryInfo
 #endif
 
 
