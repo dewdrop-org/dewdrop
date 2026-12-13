@@ -2,6 +2,7 @@ export interface PlaygroundExample {
   id: string;
   label: string;
   filename: string;
+  description: string;
   code: string;
 }
 
@@ -10,6 +11,7 @@ export const PLAYGROUND_EXAMPLES: PlaygroundExample[] = [
     id: 'hello',
     label: 'Hello, World',
     filename: 'hello.dew',
+    description: 'Minimal entry point using the built-in playground write_ln helper.',
     code: `pub fn main() -> U32 {
     write_ln("Hello, world!")
     0
@@ -18,13 +20,15 @@ export const PLAYGROUND_EXAMPLES: PlaygroundExample[] = [
   },
   {
     id: 'borrows',
-    label: 'Borrows, Arrays & for',
+    label: '&T Borrows, Arrays & for',
     filename: 'borrows.dew',
+    description: 'Unary &T shorthand for Ref<T>, zero-copy dot-call auto-borrowing, and top-of-function guards.',
     code: `fn push_copy(items: Array<U32>, value: U32) -> U32 {
     items.push(value)
 }
 
-fn fill_squares(dst: Ref<Array<U32>>, count: U32) -> U32 {
+// &Array<U32> is shorthand for Ref<Array<U32>>
+fn fill_squares(dst: &Array<U32>, count: U32) -> U32 {
     guard count == 0 return 0
     var i: U32 = 1
     while i <= count {
@@ -36,7 +40,7 @@ fn fill_squares(dst: Ref<Array<U32>>, count: U32) -> U32 {
 
 pub fn main() -> U32 {
     let nums: Array<U32> = []
-    // Dot-call auto-borrows owned Array<U32> -> Ref<Array<U32>> (zero copy)
+    // Dot-call auto-borrows owned Array<U32> -> &Array<U32> (zero copy)
     let filled = nums.fill_squares(6)
     let copy_len = push_copy(nums, 999)
 
@@ -53,9 +57,90 @@ pub fn main() -> U32 {
 `,
   },
   {
+    id: 'float-arrays',
+    label: 'Array<F64> Numeric Loops',
+    filename: 'dot_f64.dew',
+    description: 'Native Array<F64> storage, &Array<F64> borrows, and file-private local helpers.',
+    code: `local fn scale_in_place(xs: &Array<F64>, factor: F64) -> Unit {
+    guard xs.len == 0 return ()
+    var i: U32 = 0
+    while i < xs.len {
+        xs[i] = xs[i] * factor
+        i = i + 1
+    }
+}
+
+local fn dot_f64(a: &Array<F64>, b: &Array<F64>) -> F64 {
+    guard a.len != b.len return 0.0
+    var acc: F64 = 0.0
+    var i: U32 = 0
+    while i < a.len {
+        acc = acc + a[i] * b[i]
+        i = i + 1
+    }
+    acc
+}
+
+pub fn main() -> U32 {
+    let weights: Array<F64> = [0.5, 1.25, 2.0, 0.75]
+    let samples: Array<F64> = [4.0, 8.0, 6.0, 12.0]
+
+    weights.scale_in_place(2.0)
+    let score = dot_f64(&weights, &samples)
+
+    write("len   = "); log_u32(weights.len)
+    write("dot64 = "); log_f64(score)
+    0
+}
+`,
+  },
+  {
+    id: 'local-newtypes',
+    label: 'local & Opaque Newtypes',
+    filename: 'units.dew',
+    description: 'Zero-overhead thin opaque newtypes, file-private local helpers, and character literals.',
+    code: `local const MAX_SPEED_MPS: U32 = 340
+
+opaque enum Meters {
+    Meters(U32)
+}
+
+local fn clamp_speed(v: U32) -> U32 {
+    guard v > MAX_SPEED_MPS return MAX_SPEED_MPS
+    v
+}
+
+fn Meters::new(raw: U32) -> Meters {
+    Meters::Meters(clamp_speed(raw))
+}
+
+fn Meters::raw(m: Meters) -> U32 {
+    match m {
+        Meters(v) => v
+    }
+}
+
+fn Meters::add(a: Meters, b: Meters) -> Meters {
+    Meters::new(a.raw() + b.raw())
+}
+
+pub fn main() -> U32 {
+    let leg1 = Meters::new(120)
+    let leg2 = Meters::new(260)
+    let total = leg1.add(leg2)
+    let unit_code: U32 = 'm'
+
+    write("clamped meters = "); log_u32(total.raw())
+    write("ASCII 'm'      = "); log_u32(unit_code)
+    0
+}
+`,
+  },
+  {
     id: 'struct-arrays',
     label: 'Struct Arrays & Methods',
     filename: 'points.dew',
+    description: 'Structs owning growable Array<Point>, type-namespaced methods, and &Array<Point> borrows.',
     code: `struct Point {
     x: U32
     y: U32
@@ -74,7 +159,7 @@ fn Point::manhattan(p: Point) -> U32 {
     p.x + p.y
 }
 
-fn sum_distances(points: Ref<Array<Point>>) -> U32 {
+fn sum_distances(points: &Array<Point>) -> U32 {
     guard points.len == 0 return 0
     var total: U32 = 0
     for p in points {
@@ -107,6 +192,7 @@ pub fn main() -> U32 {
     id: 'guards',
     label: 'Guards & Structs',
     filename: 'guards.dew',
+    description: 'Top-of-function guard preconditions paired with mutable struct fields.',
     code: `struct Vec2 {
     mut x: U32
     y: U32
@@ -138,6 +224,7 @@ pub fn main() -> U32 {
     id: 'enums',
     label: 'Enums, Match & Array<Enum>',
     filename: 'shapes.dew',
+    description: 'Exhaustive pattern matching over tagged enums stored inline in Array<Shape>.',
     code: `enum Shape {
     Empty
     Circle(U32)
@@ -183,6 +270,7 @@ pub fn main() -> U32 {
     id: 'dot-calls',
     label: 'Type Methods & Dot Chains',
     filename: 'chains.dew',
+    description: 'Type-namespaced methods chained across multiple lines with generic turbofish calls.',
     code: `struct Vec2 {
     x: U32
     y: U32
@@ -224,6 +312,7 @@ pub fn main() -> U32 {
     id: 'simd',
     label: '128-bit SIMD',
     filename: 'simd.dew',
+    description: 'Portable 128-bit SIMD intrinsics lowering to AVX2, NEON, RVV, and Wasm SIMD.',
     code: `fn make_vec4(a: U32, b: U32, c: U32, d: U32) -> U32x4 {
     let v0 = simd_splat::<U32x4>(a)
     let v1 = simd_replace(v0, 1, b)
@@ -251,6 +340,7 @@ pub fn main() -> U32 {
     id: 'recursion',
     label: 'Recursion & Depth Guard',
     filename: 'recursion.dew',
+    description: 'Opt-in recursive fn with 256-frame depth safety, tail-call optimization, and guards.',
     code: `recursive fn fib(n: U32) -> U32 {
     guard n <= 1 return n
     fib(n - 1) + fib(n - 2)
@@ -270,9 +360,10 @@ pub fn main() -> U32 {
   },
   {
     id: 'refs',
-    label: 'Element Refs',
+    label: 'Generational &T Element Refs',
     filename: 'element_refs.dew',
-    code: `fn bump(slot: Ref<U32>, delta: U32) -> U32 {
+    description: 'Checked element references (&U32) that survive array reallocation safely.',
+    code: `fn bump(slot: &U32, delta: U32) -> U32 {
     let next = ref_get(slot) + delta
     ref_set(slot, next)
     next
@@ -296,6 +387,7 @@ pub fn main() -> U32 {
     id: 'traps',
     label: 'Safety Trap (Exit 70)',
     filename: 'safety_trap.dew',
+    description: 'Deterministic trap exit code 70 on guard panic or bounds violation.',
     code: `fn checked_ratio(total: U32, buckets: U32) -> U32 {
     guard buckets == 0 panic
     total / buckets

@@ -411,8 +411,10 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
       }
       return 0;
     },
-    slot_probe: () => 0,
-    view_probe: () => 0,
+    memory: new WebAssembly.Memory({ initial: 1 }),
+    slot_probe: () => 0n,
+    view_probe: () => 0n,
+    ref_probe: () => 0n,
     checked_state: () => 0,
   };
 

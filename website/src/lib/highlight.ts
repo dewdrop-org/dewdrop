@@ -1,10 +1,12 @@
 const KEYWORDS = new Set([
   'fn',
   'pub',
+  'local',
   'let',
   'mut',
   'var',
   'const',
+  'static',
   'struct',
   'enum',
   'type',
@@ -30,6 +32,7 @@ const KEYWORDS = new Set([
   'bench',
   'is',
   'as',
+  'unsafe',
   'true',
   'false',
   'null',
@@ -38,6 +41,12 @@ const KEYWORDS = new Set([
 const TYPES = new Set([
   'U8',
   'u8',
+  'I8',
+  'i8',
+  'U16',
+  'u16',
+  'I16',
+  'i16',
   'I32',
   'i32',
   'U32',
@@ -46,6 +55,10 @@ const TYPES = new Set([
   'i64',
   'U64',
   'u64',
+  'USize',
+  'usize',
+  'ISize',
+  'isize',
   'F16',
   'f16',
   'F32',
@@ -58,6 +71,8 @@ const TYPES = new Set([
   'String',
   'Array',
   'Ref',
+  'Ptr',
+  'MutPtr',
   'Option',
   'Result',
   'Some',
@@ -69,8 +84,12 @@ const TYPES = new Set([
   'V128',
   'I8x16',
   'U8x16',
+  'I16x8',
+  'U16x8',
   'I32x4',
   'U32x4',
+  'I64x2',
+  'U64x2',
   'F32x4',
   'F64x2',
 ]);
@@ -162,15 +181,41 @@ export function highlightDew(source: string): string {
       continue;
     }
 
-    // Identifiers, keywords, and types
+    // Unary &T reference type shorthand (e.g. : &U32, &Array<Point>, (&String))
+    const prevCh = i > 0 ? source[i - 1] : '';
+    if (ch === '&' && next !== '&' && /[A-Z]/.test(next) && !/[A-Za-z0-9_)\]]/.test(prevCh)) {
+      out += '<span class="dew-ty">&amp;</span>';
+      i += 1;
+      continue;
+    }
+
+    // Identifiers, keywords, types, Type::method calls, and function names
     if (/[A-Za-z_]/.test(ch)) {
       let j = i + 1;
       while (j < n && /[A-Za-z0-9_]/.test(source[j])) j += 1;
       const word = source.slice(i, j);
+      const isTypeNamespace = source[j] === ':' && source[j + 1] === ':' && /^[A-Z]/.test(word);
       if (KEYWORDS.has(word)) {
         out += `<span class="dew-kw">${escapeHtml(word)}</span>`;
-      } else if (TYPES.has(word)) {
+      } else if (TYPES.has(word) || isTypeNamespace) {
         out += `<span class="dew-ty">${escapeHtml(word)}</span>`;
+        if (isTypeNamespace) {
+          out += '::';
+          j += 2;
+          if (j < n && /[A-Za-z_]/.test(source[j])) {
+            let k = j + 1;
+            while (k < n && /[A-Za-z0-9_]/.test(source[k])) k += 1;
+            const member = source.slice(j, k);
+            if (/^[A-Z]/.test(member)) {
+              out += `<span class="dew-ty">${escapeHtml(member)}</span>`;
+            } else {
+              out += `<span class="dew-fn">${escapeHtml(member)}</span>`;
+            }
+            j = k;
+          }
+        }
+      } else if (source[j] === '(' || (source[j] === ':' && source[j + 1] === ':' && source[j + 2] === '<')) {
+        out += `<span class="dew-fn">${escapeHtml(word)}</span>`;
       } else {
         out += escapeHtml(word);
       }
@@ -687,4 +732,76 @@ export function highlightJs(source: string): string {
   }
 
   return out;
+}
+
+const SH_COMMANDS = new Set([
+  'dew', 'dewlink', 'dewbug', 'dewtest', 'dewbench', 'dewfmt', 'dewdis', 'dewpkg',
+  'curl', 'sh', 'npm', 'mise', 'irm', 'iex', 'sha256sum', 'xattr', 'cd', 'just',
+]);
+
+export function highlightSh(source: string): string {
+  return source
+    .split('\n')
+    .map((line) => {
+      let out = '';
+      let i = 0;
+      const n = line.length;
+      let isFirstToken = true;
+      while (i < n) {
+        const ch = line[i];
+        if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
+          out += `<span class="dew-cmt">${escapeHtml(line.slice(i))}</span>`;
+          break;
+        }
+        if (ch === '"' || ch === "'") {
+          const quote = ch;
+          let j = i + 1;
+          while (j < n && line[j] !== quote) {
+            if (line[j] === '\\' && j + 1 < n) j += 2;
+            else j += 1;
+          }
+          if (j < n) j += 1;
+          out += `<span class="dew-str">${escapeHtml(line.slice(i, j))}</span>`;
+          isFirstToken = false;
+          i = j;
+          continue;
+        }
+        if (/\s/.test(ch)) {
+          out += escapeHtml(ch);
+          i += 1;
+          continue;
+        }
+        if (ch === '|' || ch === '&') {
+          out += `<span class="dew-cmt">${escapeHtml(ch)}</span>`;
+          isFirstToken = true;
+          i += 1;
+          continue;
+        }
+        let j = i;
+        while (
+          j < n &&
+          !/\s/.test(line[j]) &&
+          line[j] !== '|' &&
+          line[j] !== '&' &&
+          line[j] !== '"' &&
+          line[j] !== "'"
+        ) {
+          j += 1;
+        }
+        const tok = line.slice(i, j);
+        if (isFirstToken && SH_COMMANDS.has(tok)) {
+          out += `<span class="dew-kw">${escapeHtml(tok)}</span>`;
+        } else if (tok.startsWith('-')) {
+          out += `<span class="dew-attr">${escapeHtml(tok)}</span>`;
+        } else if (/^https?:\/\//.test(tok)) {
+          out += `<span class="dew-str">${escapeHtml(tok)}</span>`;
+        } else {
+          out += escapeHtml(tok);
+        }
+        isFirstToken = false;
+        i = j;
+      }
+      return out;
+    })
+    .join('\n');
 }

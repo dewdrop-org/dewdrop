@@ -91,34 +91,42 @@ mise use -g github:jtenner/dewdrop`,
       },
       {
         id: 'compile-commands',
-        heading: 'Targets',
+        heading: 'Targets & inspection',
+        paragraphs: [
+          'Dewdrop compiles through a single direct-to-SSA pipeline into four target architectures—all sharing the same `VEC_PLAN` auto-vectorizer—plus first-class IR dumps and self-hosted native debugging.',
+        ],
         table: {
-          headers: ['Command', 'Target', 'Output'],
+          headers: ['Command', 'Target / Mode', 'Output'],
           rows: [
             {
               col1: 'dew compile -Dtarget=x86_64 -o hello.o hello.dew',
-              col2: 'x86_64 ELF64',
-              col3: 'Native object file using x86-64-v3 (AVX2, FMA, BMI) by default.',
+              col2: 'x86_64 ELF64 / Mach-O / PE',
+              col3: '4-phase backward emitter using x86-64-v3 (AVX2, FMA, BMI) by default; static zero-libc Linux via `dewlink`.',
             },
             {
               col1: 'dew compile -Dtarget=aarch64 -o hello.o hello.dew',
-              col2: 'aarch64 ELF64',
-              col3: '64-bit ARM object file with 128-bit NEON auto-vectorization.',
+              col2: 'aarch64 ELF64 / Mach-O',
+              col3: '4-phase backward emitter with 128-bit NEON auto-vectorization for Linux, Android, and Apple Silicon.',
             },
             {
               col1: 'dew compile -Dtarget=riscv64 -o hello.o hello.dew',
               col2: 'riscv64 LP64D',
-              col3: 'Scalar RV64GC by default; add `-Drvv=true` for VLEN-agnostic RVV 1.0 auto-vectorization.',
+              col3: '4-phase backward emitter with Zba/Zbb bitmanip enabled by default (`-Dzba=false -Dzbb=false` for pure RV64GC; `-Drvv=true` for VLEN-agnostic RVV 1.0).',
             },
             {
               col1: 'dew compile -Dtarget=wasm32-wasi -o hello.wasm hello.dew',
               col2: 'WASI Preview 1/2',
-              col3: 'Standalone WebAssembly module.',
+              col3: 'Standalone WebAssembly module with shared `VEC_PLAN` 128-bit Wasm SIMD.',
             },
             {
               col1: 'dew build -Dtarget=wasm-js -o dist/hello hello.dew',
               col2: 'JS / TS ESM',
               col3: 'Importable `.wasm`, `.mjs`, and `.d.ts` bundle.',
+            },
+            {
+              col1: 'dew dump ir hello.dew',
+              col2: 'SSA Tape IR',
+              col3: 'Prints the optimized 7-word SSA tape (add `--no-optimize` for raw lowering or `--guards` to inspect guard elision).',
             },
           ],
         },
@@ -128,9 +136,9 @@ mise use -g github:jtenner/dewdrop`,
   {
     slug: 'cli-and-packages',
     group: 'Getting Started',
-    title: 'CLI, Testing, Benchmarks & Packages',
-    shortTitle: 'CLI & Packages',
-    lead: 'As a project grows, you need tests, benchmarks, formatting, and pinned dependencies. Dewdrop ships all of these tools in one suite.',
+    title: 'CLI, Debugging, Benchmarks & Packages',
+    shortTitle: 'CLI, Debugger & Packages',
+    lead: 'Dewdrop ships a 100% self-hosted developer suite—compiler, native linker, debugger, test runner, benchmark harness, formatter, disassembler, and package manager—with zero Zig or libc dependencies on Linux.',
     sections: [
       {
         id: 'cli-overview',
@@ -141,7 +149,12 @@ mise use -g github:jtenner/dewdrop`,
             {
               col1: 'dew build / dew run [FILE ...]',
               col2: 'dew + dewlink',
-              col3: 'Auto-discovers `dew.json`, auto-resolves stdlib modules (`--no-auto-stdlib` to opt out), and links on demand with executable DCE.',
+              col3: 'Auto-discovers `dew.json`, auto-resolves stdlib modules (`--no-auto-stdlib` to opt out), and links static ELF64/Mach-O/PE or bare-metal ELF64 with executable DCE.',
+            },
+            {
+              col1: 'dewbug <binary>',
+              col2: 'dewbug',
+              col3: '100% self-hosted DWARF/PDB/DAP debugger (compile with `--debug-info=line` or `--debug-info=full`; `--opt=release --debug-info=full` emits byte-identical `.text`).',
             },
             {
               col1: 'dew test path/to/file.dew',
@@ -151,22 +164,27 @@ mise use -g github:jtenner/dewdrop`,
             {
               col1: 'dew bench path/to/bench.dew',
               col2: 'dewbench',
-              col3: 'Runs `bench "..." { ... }` blocks and supports `--save`, `--compare`, and `--json`.',
+              col3: 'Runs `bench "..." { ... }` blocks with `black_box`, `--save`, `--compare`, and `--json`.',
             },
             {
               col1: 'dew fmt [--check] [FILE ...]',
               col2: 'dewfmt',
-              col3: 'Formats Dew source in place, or verifies formatting in CI.',
+              col3: 'Formats Dew source in place, or verifies canonical formatting in CI.',
             },
             {
               col1: 'dewdis --wasm|--x86_64|--aarch64|--riscv64 <file>',
               col2: 'dewdis',
-              col3: 'Disassembles `.wasm` modules to WAT and ELF `.o` objects to assembly.',
+              col3: 'Pure-Dew disassembler for `.wasm` modules (WAT) and native `.o` objects.',
+            },
+            {
+              col1: 'dew dump ir / --time-passes',
+              col2: 'dewdrop',
+              col3: 'Inspects lowered SSA tape IR (`--dump-ir`, `--guards`) or profiles per-phase compiler latency (`--time-passes`).',
             },
             {
               col1: 'dewpkg install',
               col2: 'dewpkg',
-              col3: 'Resolves dependencies from `dew.json` and writes pinned hashes to `dew.lock`.',
+              col3: 'Resolves dependencies from `dew.json`, packs source capsules, and writes SHA-256 pinned `dew.lock`.',
             },
           ],
         },
@@ -212,9 +230,9 @@ bench "gcd throughput" {
     sections: [
       {
         id: 'copy-vs-borrow',
-        heading: 'Copy a value or borrow it in place',
+        heading: 'Copy a value or borrow with `&T`',
         paragraphs: [
-          'Passing an `Array<T>` by value gives the callee its own copy, so the caller stays untouched. When you want to update an array in place without copying, pass `&items` as a `Ref<Array<T>>` borrow—or dot-call a `Ref<Array<T>>` function directly on an owned `Array<T>` to auto-borrow with zero copy.',
+          'Passing an `Array<T>` by value gives the callee its own copy (with CFG last-use copy elision avoiding redundant copies when the caller never reads it again). To mutate in place with zero copy, pass `&items` using the unary **`&T`** shorthand (`&Array<U32>`, identical to `Ref<Array<U32>>`)—or dot-call directly on an owned `Array<T>` to auto-borrow.',
         ],
         code: {
           filename: 'borrows.dew',
@@ -223,14 +241,15 @@ bench "gcd throughput" {
     items.push(value)     // mutates the callee's private copy only
 }
 
-fn append_in_place(items: Ref<Array<U32>>, value: U32) -> U32 {
+// &Array<U32> is exact shorthand for Ref<Array<U32>>
+fn append_in_place(items: &Array<U32>, value: U32) -> U32 {
     items.push(value)     // mutates the caller's array directly (zero copy)
 }
 
 pub fn main() -> U32 {
     let data: Array<U32> = [1, 2]
     let copy_len = append_to_copy(data, 99)
-    // Dot-call auto-borrows owned Array<U32> -> Ref<Array<U32>>
+    // Dot-call auto-borrows owned Array<U32> -> &Array<U32>
     let shared_len = data.append_in_place(3)
 
     var total: U32 = 0
@@ -242,32 +261,53 @@ pub fn main() -> U32 {
         },
       },
       {
+        id: 'float-arrays',
+        heading: 'Native `Array<F64>` and `Array<F32>` numeric loops',
+        paragraphs: [
+          'Floating-point arrays (`Array<F64>` and `Array<F32>`) are first-class growable arrays with native indexing, `&Array<F64>` borrows, `for` iteration, `stdlib/arrays.dew` sorting/search helpers, and mid-end `VEC_PLAN` SIMD auto-vectorization.',
+        ],
+        code: {
+          filename: 'dot_f64.dew',
+          playgroundExample: 'float-arrays',
+          source: `local fn dot_f64(a: &Array<F64>, b: &Array<F64>) -> F64 {
+    guard a.len != b.len return 0.0
+    var acc: F64 = 0.0
+    var i: U32 = 0
+    while i < a.len {
+        acc = acc + a[i] * b[i]
+        i = i + 1
+    }
+    acc
+}`,
+        },
+      },
+      {
         id: 'region-table',
         heading: 'What the runtime checks',
         paragraphs: [
-          'Every command runs with 256 bounded activation scratch slots. Because every handle tracks its bounds and generation, invalid memory access never corrupts state silently—instead, the program traps with exit code 70.',
+          'Every command runs with 256 bounded activation scratch slots (with profile-configurable capacity caps for tight environments). Native backends hoist `&T` / `&Array<T>` entry guards and outline cold traps so hot loops run at full register speed while invalid accesses still deterministically trap with exit code 70.',
         ],
         table: {
           headers: ['Primitive', 'How it works', 'If a check fails'],
           rows: [
             {
               col1: 'Array<T>',
-              col2: 'Growable array of scalars, `String`, `Ref<T>`, or inline structs/enums/tuples (structs may also own `Array<T>` fields). `Array<U8>` is packed 1B/elem with 64-byte alignment and 64-byte zeroed slack.',
+              col2: 'Growable array of integers, `F32`/`F64`, `String`, `&T`, or inline structs/enums/tuples (structs may own `Array<T>` fields). `Array<U8>` is packed 1B/elem with 64B alignment & zeroed slack.',
               col3: 'Out-of-bounds access traps with exit code 70.',
             },
             {
-              col1: 'Ref<Array<T>>',
-              col2: 'Checked borrow created with `&arr` (or auto-borrowed via dot-call) to mutate an array without copying.',
+              col1: '&Array<T> / Ref<Array<T>>',
+              col2: 'Checked borrow created with `&arr` (or auto-borrowed via dot-call). `&T` lowers identically to `Ref<T>` in every type position.',
               col3: 'Using a borrow after its frame returns traps with exit code 70.',
             },
             {
-              col1: 'Ref<T>',
+              col1: '&T / Ref<T>',
               col2: 'Generational handle to one element via `&arr[i]` (`ref_get` / `ref_set`).',
               col3: 'Survives array growth; traps with exit code 70 if used after its frame returns.',
             },
             {
               col1: 'recursive fn',
-              col2: 'Opt-in recursion capped at a 256-frame depth limit.',
+              col2: 'Opt-in recursion capped at a 256-frame depth limit, with tail-call optimization and shrink-wrapping.',
               col3: 'Exceeding the depth limit traps cleanly.',
             },
           ],
@@ -284,19 +324,25 @@ pub fn main() -> U32 {
     sections: [
       {
         id: 'bindings',
-        heading: 'Bindings and explicit math',
+        heading: 'Bindings, `local` visibility & explicit math',
         paragraphs: [
-          'Use `let` for values that stay fixed and `var` (or `let mut`) when a variable must change. Both sides of an arithmetic operator must have the exact same type, so width changes always appear in the code.',
+          'Use `let` for values that stay fixed and `var` (or `let mut`) when a variable must change. Package files share one flat scope with no `import` statements; prefix declarations with **`local`** (`local fn`, `local const`, `local struct`, `local opaque enum`) to keep helpers strictly file-private without name collisions across files. Both sides of an arithmetic operator must have the exact same type.',
         ],
         code: {
           filename: 'numerics.dew',
-          source: `fn compute_score(boost: Bool) -> I32 {
-    let base: I32 = 20
-    var bonus: I32 = 0
-    if boost {
-        bonus = 22
-    }
-    base + bonus
+          playgroundExample: 'local-newtypes',
+          source: `/* File-private constants and helpers stay invisible to other package files */
+local const BONUS_MASK: U32 = 0x3F
+local const FLAG_BITS: U32 = 0b0010_1010
+
+local fn compute_bonus(boost: Bool) -> U32 {
+    if boost { FLAG_BITS & BONUS_MASK } else { 0 }
+}
+
+fn compute_score(boost: Bool) -> U32 {
+    let base: U32 = 20
+    let tag: U32 = 'A'            // character literal (Unicode scalar U32)
+    base + compute_bonus(boost) + (tag - 'A')
 }
 
 fn pack_pair(lo: U32, hi: U32) -> U64 {
@@ -309,7 +355,7 @@ fn pack_pair(lo: U32, hi: U32) -> U64 {
         id: 'method-calls',
         heading: 'Type-namespaced methods and dot chains',
         paragraphs: [
-          'Declare functions inside a type namespace (`fn Vec2::translate(...)`) or as free functions, and call them positionally or with dot syntax (`v.translate(...)`). Method lookup checks `Type::method` first, automatically aliases `T` ↔ `Ref<T>` receivers on arrays and element refs, and lets chains span multiple lines without parentheses. Transparent `type` aliases (such as `HashMap` or `Flags`) use explicit `Alias::method(...)` qualification.',
+          'Declare functions inside a type namespace (`fn Vec2::translate(...)`) or as free functions, and call them positionally or with dot syntax (`v.translate(...)`). Method lookup checks `Type::method` first, automatically aliases `T` ↔ `&T` (`Ref<T>`) receivers on arrays and element refs, and lets chains span multiple lines without parentheses. Transparent `type` aliases (such as `HashMap` or `Flags`) use explicit `Alias::method(...)` qualification.',
         ],
         code: {
           filename: 'dot_calls.dew',
@@ -340,22 +386,22 @@ pub fn main() -> U32 {
       },
       {
         id: 'numerics-table',
-        heading: 'Built-in scalar types',
+        heading: 'Built-in scalar & literal types',
         paragraphs: [
-          'Pick the integer or float width that matches your data. Integer arithmetic wraps cleanly, while division by zero always traps.',
+          'Pick the integer or float width that matches your data. Hex (`0xFF`), binary (`0b1010`), char (`\'a\'`, `\'\\n\'`), byte array (`b"..."`), and UTF-16LE (`w"..."`) literals are built in; integer arithmetic wraps cleanly while division by zero always traps.',
         ],
         table: {
-          headers: ['Type', 'Aliases & Suffixes', 'Behavior'],
+          headers: ['Type', 'Aliases & Literals', 'Behavior'],
           rows: [
             {
               col1: 'U8',
-              col2: 'u8 · 255u8',
+              col2: 'u8 · 255u8 · 0xFFu8 · 0b1111_0000u8',
               col3: 'Unsigned 8-bit integer. Convert to `U32` with `u32_from_u8(b)`.',
             },
             {
               col1: 'I32 / U32',
-              col2: 'i32, u32 · -42i32, 1_000u32',
-              col3: 'Wrapping `+`, `-`, and `*`. Division by zero traps.',
+              col2: "i32, u32 · -42i32, 1_000u32, 'a', '\\n'",
+              col3: 'Wrapping `+`, `-`, and `*`. Character literals evaluate to Unicode scalar `U32`. Division by zero traps.',
             },
             {
               col1: 'I64 / U64',
@@ -363,14 +409,14 @@ pub fn main() -> U32 {
               col3: 'Pack and unpack 32-bit halves with `u32_pair`, `u32_low`, and `u32_high`.',
             },
             {
-              col1: 'F32 / F64',
-              col2: 'f32, f64 · 0.25f32, 6.02e23f64',
-              col3: 'Standard IEEE-754 32-bit and 64-bit floating-point numbers.',
+              col1: 'F16 / F32 / F64',
+              col2: 'f16, f32, f64 · 0.25f32, 6.02e23f64',
+              col3: 'IEEE-754 floating-point numbers with first-class `Array<F32>` / `Array<F64>` and SIMD support.',
             },
             {
-              col1: 'String / [U8; N]',
+              col1: 'String / [U8; N] / [U16; N]',
               col2: '"hello\\n", b"ABC", w"UTF16"',
-              col3: 'Immutable byte sequences with `.len` and bounds-checked indexing.',
+              col3: 'Immutable UTF-8 strings, byte arrays (`b"..."`), and Windows/UEFI UTF-16LE literals (`w"..."`) with `.len` and bounds-checked indexing.',
             },
           ],
         },
@@ -407,7 +453,7 @@ fn Shape::area(s: Shape) -> U32 {
     }
 }
 
-fn total_area(shapes: Ref<Array<Shape>>) -> U32 {
+fn total_area(shapes: &Array<Shape>) -> U32 {
     var sum: U32 = 0
     for s in shapes {
         sum = sum + s.area()
@@ -418,9 +464,9 @@ fn total_area(shapes: Ref<Array<Shape>>) -> U32 {
       },
       {
         id: 'decorators-table',
-        heading: 'Data layouts and compile-time guards',
+        heading: 'Data layouts, opaque newtypes & `#` decorators',
         paragraphs: [
-          'Structs can also own growable `Array<T>` fields with deterministic deep-copy semantics, while opaque newtypes and `#` directives enforce tighter type and platform boundaries.',
+          'Structs can own growable `Array<T>` fields with deterministic deep-copy semantics. Decorators always use `#` (`#repr`, `#align`, `#non_zero`, `#section`, `#locality`, `#feature`), never `@`, and precede visibility modifiers like `pub` or `local`.',
         ],
         table: {
           headers: ['Construct', 'Syntax', 'How it behaves'],
@@ -436,14 +482,19 @@ fn total_area(shapes: Ref<Array<Shape>>) -> U32 {
               col3: 'Nominal value record; mutable fields use `mut`, and owned `Array<T>` fields deep-copy on value pass/return.',
             },
             {
-              col1: 'Opaque Newtype',
+              col1: 'Opaque Thin Newtype',
               col2: 'opaque enum Handle { Handle(U32) }',
-              col3: 'Separates distinct nominal types at compile time with no runtime cost.',
+              col3: 'Single-variant tuple enum erases completely to its inner scalar with zero tag word or runtime overhead.',
             },
             {
-              col1: 'Feature Guard',
-              col2: '#feature(os == "linux")',
-              col3: 'Includes or skips declarations by OS, target, or feature flag.',
+              col1: 'Memory Layout',
+              col2: '#repr(C) · #align(64) · #non_zero',
+              col3: 'Controls C ABI struct layout, cache-line alignment, and niche optimization for `Option<T>`.',
+            },
+            {
+              col1: 'Placement & Platform',
+              col2: '#feature(os == "linux") · #locality("hot") · #section(".boot")',
+              col3: 'Conditionally includes declarations by target/OS/flag, clusters hot functions for `dewlink`, or places bare-metal symbols in custom ELF sections.',
             },
           ],
         },
@@ -479,17 +530,17 @@ fn require_nonzero(b: U32) -> U32 {
       },
       {
         id: 'tasks-simd',
-        heading: 'Parallel work and SIMD',
+        heading: 'Parallel work, unified `VEC_PLAN` SIMD & recursion',
         paragraphs: [
-          'Because tasks are scoped to a block with `spawn` and `join`, child work always finishes before its parent frame reclaims memory.',
+          'Because tasks are scoped to a block with `spawn` and `join`, child work always finishes before its parent frame reclaims memory. Counted numeric loops lower once into the shared mid-end `VEC_PLAN` IR and emit vector code across all four backends.',
         ],
         table: {
           headers: ['Feature', 'Native targets', 'WebAssembly'],
           rows: [
             {
               col1: 'guard <cond> return/panic',
-              col2: 'Inlined and removed when proven safe at direct call sites.',
-              col3: 'Same behavior; `panic` traps cleanly.',
+              col2: 'Elided when proven safe at direct call sites; inspect with `--guards`.',
+              col3: 'Same behavior; `panic` traps cleanly with exit code 70.',
             },
             {
               col1: 'spawn / join',
@@ -497,9 +548,14 @@ fn require_nonzero(b: U32) -> U32 {
               col3: 'Runs in deterministic serial order under WASI.',
             },
             {
-              col1: '128-bit SIMD + auto-vec',
-              col2: 'AVX2/FMA/BMI on x86-64, 128-bit NEON on AArch64, and opt-in `-Drvv=true` RVV 1.0 on RV64 (scalar RV64GC default).',
-              col3: 'Lowers to WebAssembly SIMD 128 and FP16.',
+              col1: 'VEC_PLAN + 128-bit SIMD',
+              col2: 'AVX2/FMA/BMI on x86-64, 128-bit NEON on AArch64, and opt-in `-Drvv=true` VLEN-agnostic RVV 1.0 on RV64.',
+              col3: 'Shares the same `VEC_PLAN` mid-end lowering to 128-bit WebAssembly SIMD and FP16.',
+            },
+            {
+              col1: 'recursive fn',
+              col2: 'Bounded 256-frame recursion with tail-call optimization, shrink-wrapping, and 1-level self-inlining.',
+              col3: 'Bounded 256-frame recursion with deterministic depth-limit traps.',
             },
           ],
         },
@@ -534,9 +590,9 @@ pub fn main() -> U32 {
       },
       {
         id: 'target-matrix',
-        heading: 'Supported build targets',
+        heading: '4-ISA compiler architecture & supported targets',
         paragraphs: [
-          'Switch between native machines and WebAssembly runtimes with a single `-Dtarget` flag.',
+          'All three native backends (`x86_64`, `aarch64`, `riscv64`) compile through 4-phase backward register-allocating emitters (segmented liveness, Belady MIN eviction, 1-step forwarding, `10^loop_depth` spill weighting) and share the `VEC_PLAN` mid-end with `wasm32`. Switch targets with a single `-Dtarget` flag.',
         ],
         table: {
           headers: ['Target flag', 'Output format', 'Notes'],
@@ -544,22 +600,22 @@ pub fn main() -> U32 {
             {
               col1: '-Dtarget=x86_64',
               col2: 'ELF64 / Mach-O / PE',
-              col3: 'x86-64-v3 default, static zero-libc Linux with on-demand runtime linking & DCE, plus full native macOS/Windows stdlib parity (`ws2_32.dll` on demand on Windows).',
+              col3: '4-phase backward emitter, x86-64-v3 (AVX2/FMA/BMI) default, static zero-libc Linux via `dewlink`, plus full native macOS/Windows stdlib parity.',
             },
             {
               col1: '-Dtarget=aarch64',
               col2: 'ELF64 / Mach-O',
-              col3: 'Optimizing AArch64 backend with 128-bit NEON auto-vectorization for Linux and Apple Silicon.',
+              col3: '4-phase backward emitter with unified `VEC_PLAN` 128-bit NEON auto-vectorization for Linux, Android, and Apple Silicon.',
             },
             {
               col1: '-Dtarget=riscv64',
               col2: 'ELF64 (LP64D)',
-              col3: 'Scalar RV64GC default (SiFive U74 safe); add `-Drvv=true` for VLEN-agnostic RVV 1.0 auto-vectorization.',
+              col3: '4-phase backward emitter with Zba/Zbb bitmanip enabled by default (`-Dzba=false -Dzbb=false` for pure RV64GC); add `-Drvv=true` for RVV 1.0 or `-Dos=none -Dprofile=kernel` for S-mode/OpenSBI bare-metal ELF64.',
             },
             {
               col1: '-Dtarget=wasm32-wasi',
               col2: 'WASI Preview 1 / 2',
-              col3: 'Add `--wasi2` to emit WASI 0.2 components.',
+              col3: 'Add `--wasi2` to emit WASI 0.2 components; shares `VEC_PLAN` 128-bit Wasm SIMD lowering.',
             },
             {
               col1: '-Dtarget=wasm32-unknown',
@@ -1047,9 +1103,9 @@ dew build -o build/app app.dew`,
           headers: ['Modules', 'Area', 'What they provide'],
           rows: [
             {
-              col1: 'hash.dew · btree.dew · heap.dew · lru.dew',
+              col1: 'arrays.dew · hash.dew · btree.dew · heap.dew · lru.dew',
               col2: 'Collections',
-              col3: 'SWAR hash maps, B-trees, 4-ary heaps, LRU caches, tries, opaque `SlotKey` arenas, bloom filters, and Fenwick trees.',
+              col3: 'Native `Array<F64>`/`Array<F32>`/integer sort & search, SWAR hash maps, B-trees, 4-ary heaps, LRU caches, tries, opaque `SlotKey` arenas, bloom filters, and Fenwick trees.',
             },
             {
               col1: 'bytes.dew · utf8.dew · binbuf.dew · swar.dew',
@@ -1173,7 +1229,7 @@ dew fmt --check main.dew`,
         ],
         code: {
           filename: 'compile.mjs',
-          lang: 'plain',
+          lang: 'js',
           source: `import { compile, formatSource } from '@dewlang/cli';
 
 const result = await compile({
@@ -1195,4 +1251,54 @@ console.log(formatted.text);`,
 
 export function getDocBySlug(slug: string): DocPage | undefined {
   return DOC_PAGES.find((page) => page.slug === slug);
+}
+
+export interface DocSearchItem {
+  slug: string;
+  sectionId?: string;
+  group: DocPage['group'];
+  pageTitle: string;
+  title: string;
+  snippet: string;
+  keywords: string;
+}
+
+function cleanMarkdown(text: string): string {
+  return text.replace(/`/g, '').replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
+}
+
+export function getDocsSearchIndex(): DocSearchItem[] {
+  const items: DocSearchItem[] = [];
+  for (const page of DOC_PAGES) {
+    items.push({
+      slug: page.slug,
+      group: page.group,
+      pageTitle: page.shortTitle,
+      title: page.title,
+      snippet: cleanMarkdown(page.lead),
+      keywords: `${page.slug} ${page.shortTitle} ${page.group}`.toLowerCase(),
+    });
+    for (const section of page.sections) {
+      const heading = cleanMarkdown(section.heading);
+      const firstPara = section.paragraphs?.[0]
+        ? cleanMarkdown(section.paragraphs[0])
+        : section.callout?.body
+          ? cleanMarkdown(section.callout.body)
+          : section.table?.rows.map((r) => cleanMarkdown(r.col1)).slice(0, 4).join(' · ') ?? cleanMarkdown(page.lead);
+      const tableKeywords = section.table
+        ? section.table.rows.map((r) => `${r.col1} ${r.col2} ${r.col3}`).join(' ')
+        : '';
+      const stepKeywords = section.steps ? section.steps.join(' ') : '';
+      items.push({
+        slug: page.slug,
+        sectionId: section.id,
+        group: page.group,
+        pageTitle: page.shortTitle,
+        title: heading,
+        snippet: firstPara.slice(0, 170),
+        keywords: cleanMarkdown(`${page.title} ${heading} ${tableKeywords} ${stepKeywords} ${(section.paragraphs ?? []).join(' ')}`).toLowerCase(),
+      });
+    }
+  }
+  return items;
 }
