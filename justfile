@@ -650,7 +650,7 @@ check-type-namespaced-functions: dewlink check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_type_namespaced_functions.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify file-private (`local`) visibility across multi-file packages.
-check-local-visibility: self-host
+check-local-visibility: dewlink
     {{ quote(PYTHON) }} scripts/check_local_visibility.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify native memory primitives, layouts, atomics, kernel profile, and allocators.
