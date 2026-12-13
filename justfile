@@ -317,6 +317,10 @@ dewtest: dewlink
 dewbench: dewlink
     @{{ quote(just_executable()) }} _build-cli-tool dewbench tooling/cli/sources_bench.txt
 
+# Build the standalone zero-libc native Dew differential fuzzer generator (`build/dewfuzz`).
+dewfuzz: dewlink
+    @{{ quote(just_executable()) }} _build-cli-tool dewfuzz tooling/fuzz/sources.txt
+
 # Build the standalone Dew package installer with the Linux host TLS provider.
 dewpkg: dewlink
     #!/usr/bin/env bash
@@ -654,6 +658,14 @@ check-backend-isolation:
 # Verify IR schema single-source-of-truth and raw-numeric comparison ratchet in self_host/.
 check-ir-schema:
     {{ quote(PYTHON) }} scripts/check_ir_schema.py
+
+# Run a fast deterministic 15-seed differential fuzz smoke across x86_64, aarch64, riscv64, and wasm32-wasi.
+check-fuzz *args: dewfuzz
+    {{ quote(PYTHON) }} scripts/fuzz_diff.py --compiler {{ quote(SELF_HOST_EXE) }} --generator build/dewfuzz {{ args }}
+
+# Run a 50-seed differential fuzz smoke (or pass `--seeds N` / `--minutes M` for Tier 1 CI).
+fuzz-smoke *args: dewfuzz
+    {{ quote(PYTHON) }} scripts/fuzz_diff.py --compiler {{ quote(SELF_HOST_EXE) }} --generator build/dewfuzz --default-seeds 50 {{ args }}
 
 # Run the CI-critical local pre-PR verification gates in one command.
 # Note: invoke variadic `*args` recipes (check, check-foundation, check-checked-runtime,
