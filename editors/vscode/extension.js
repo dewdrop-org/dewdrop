@@ -186,11 +186,6 @@ function workspacePath(folder, value) {
   return path.resolve(folder?.uri.fsPath || process.cwd(), value);
 }
 
-function options(root) {
-  const searchPath = [root, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter);
-  return { cwd: root, env: { ...process.env, PYTHONPATH: searchPath } };
-}
-
 function nativePlatform() {
   const arch = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
   const host = { linux: 'linux', darwin: 'macos', win32: 'windows' }[process.platform];
@@ -222,18 +217,24 @@ function resolveNativeBin(extension, folder, config, explicitPath, binName) {
   if (explicitPath) {
     return workspacePath(folder, explicitPath);
   }
+  const names = Array.isArray(binName) ? binName : [binName];
   const root = checkout(extension, config || {});
   const installDir = defaultDewdropInstallDir();
-  const candidates = [
-    findOnPath(binName),
-    path.join(installDir, binName),
-    path.join(root, 'build', binName),
-    path.join(root, binName),
-  ].filter(Boolean);
+  const rootCandidates = [];
+  const globalCandidates = [];
+  for (const name of names) {
+    rootCandidates.push(path.join(root, 'build', name), path.join(root, name));
+    const onPath = findOnPath(name);
+    if (onPath) globalCandidates.push(onPath);
+    globalCandidates.push(path.join(installDir, name));
+  }
+  const candidates = (config && config.dewdropRoot)
+    ? [...rootCandidates, ...globalCandidates]
+    : [...globalCandidates, ...rootCandidates];
   for (const cand of candidates) {
     if (fsSync.existsSync(cand)) return cand;
   }
-  return path.join(root, 'build', binName);
+  return path.join(root, 'build', names[0]);
 }
 
 function findExistingNativeBin(extension, folder, config, explicitPath, binName) {
@@ -243,22 +244,7 @@ function findExistingNativeBin(extension, folder, config, explicitPath, binName)
 
 function findNativeDewBin(extension, folder, config) {
   const names = process.platform === 'win32' ? ['dew.exe', 'dew.cmd'] : ['dew'];
-  for (const name of names) {
-    const found = findExistingNativeBin(extension, folder, config, null, name);
-    if (found) return found;
-  }
-  return null;
-}
-
-function resolveCheckoutBuildDebug(extension, folder, config) {
-  const cfg = config || {};
-  const root = checkout(extension, cfg);
-  const buildDebugScript = path.join(root, 'scripts', 'build_debug.py');
-  if (!fsSync.existsSync(buildDebugScript)) return null;
-  const compilerName = process.platform === 'win32' ? 'dewdrop-dew.exe' : 'dewdrop-dew';
-  const compiler = cfg.compiler ? workspacePath(folder, cfg.compiler) : path.join(root, 'build', compilerName);
-  if (!fsSync.existsSync(compiler)) return null;
-  return { root, buildDebugScript, compiler };
+  return findExistingNativeBin(extension, folder, config, null, names);
 }
 
 function wrapCommandForPlatform(executable, args) {
@@ -277,45 +263,26 @@ function wrapCommandForPlatform(executable, args) {
   return { command: executable, args };
 }
 
-function buildCommand(extension, folder, configuration, platform, stagedDirectory) {
-  const { host, arch } = platform;
+function buildCommand(extension, folder, configuration) {
   const program = workspacePath(folder, configuration.program);
-  const checkoutBuild = resolveCheckoutBuildDebug(extension, folder, configuration);
-  if (!checkoutBuild) {
-    const dewBin = findNativeDewBin(extension, folder, configuration);
-    if (!dewBin) {
-      throw new Error('Native Dew CLI (`dew`) not found. Install Dewdrop (https://dewdrop.sh/downloads) or build with `just self-host && just tools`.');
-    }
-    // Standalone `dew build` emits full DWARF for native dewbug breakpoints/stepping/locals;
-    // `--debug-runtime=inspect` is currently only supported via checkout `scripts/build_debug.py`.
-    const rawArgs = ['build', '--opt=debug', '--debug-info=full'];
-    if (configuration.compiler) {
-      rawArgs.push('--compiler', workspacePath(folder, configuration.compiler));
-    }
-    rawArgs.push('-o', program);
-    for (const source of configuration.sources) {
-      rawArgs.push(workspacePath(folder, source));
-    }
-    const { command, args } = wrapCommandForPlatform(dewBin, rawArgs);
-    return { python: command, args, runtime: { cwd: folder?.uri.fsPath || process.cwd(), env: { ...process.env } } };
+  const dewBin = findNativeDewBin(extension, folder, configuration);
+  if (!dewBin) {
+    throw new Error('Native Dew CLI (`dew`) not found. Install Dewdrop (https://dewdrop.sh/downloads) or build with `just self-host && just tools`.');
   }
-  const { root, buildDebugScript, compiler } = checkoutBuild;
-  const output = stagedDirectory || (host === 'linux' ? program : `${program}.zip`);
-  const args = [buildDebugScript, '--compiler', compiler,
-    '--compiler-kind', 'dew', '--platform', `${host}-${arch}`, '--output', output,
-    '--debug-runtime', configuration.runtimeInspection === false ? 'off' : 'inspect'];
-  if (stagedDirectory) {
-    args.push('--directory');
-  } else if (host !== 'linux') {
-    args.push('--bundle');
+  const runtimeMode = configuration.runtimeInspection === false ? 'off' : 'inspect';
+  const rawArgs = ['build', '--opt=debug', '--debug-info=full', `--debug-runtime=${runtimeMode}`];
+  if (configuration.compiler) {
+    rawArgs.push('--compiler', workspacePath(folder, configuration.compiler));
   }
+  rawArgs.push('-o', program);
   for (const source of configuration.sources) {
-    args.push('--source', workspacePath(folder, source));
+    rawArgs.push(workspacePath(folder, source));
   }
-  return { python: 'python3', args, runtime: options(root) };
+  const { command, args } = wrapCommandForPlatform(dewBin, rawArgs);
+  return { command, args, runtime: { cwd: folder?.uri.fsPath || process.cwd(), env: { ...process.env } } };
 }
 
-function windowsBuildTerminal({ python, args, runtime }) {
+function windowsBuildTerminal({ command, args, runtime }) {
   const output = new vscode.EventEmitter();
   const exited = new vscode.EventEmitter();
   let child;
@@ -337,7 +304,7 @@ function windowsBuildTerminal({ python, args, runtime }) {
         return;
       }
       try {
-        child = childProcess.spawn(python, args, { ...runtime, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        child = childProcess.spawn(command, args, { ...runtime, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
       } catch (error) {
         write(`Could not start the Dew build: ${error.message}\n`);
         finish(1);
@@ -371,16 +338,16 @@ function windowsBuildTerminal({ python, args, runtime }) {
   };
 }
 
-function buildTask(extension, folder, configuration, name, stagedDirectory) {
+function buildTask(extension, folder, configuration, name) {
   const platform = nativePlatform();
   const definition = { ...configuration, type: 'dewdrop' };
   let execution;
   if (platform.host === 'windows') {
     execution = new vscode.CustomExecution(async (resolved) =>
-      windowsBuildTerminal(buildCommand(extension, folder, { ...definition, ...resolved }, platform, stagedDirectory)));
+      windowsBuildTerminal(buildCommand(extension, folder, { ...definition, ...resolved })));
   } else {
-    const { python, args, runtime } = buildCommand(extension, folder, configuration, platform, stagedDirectory);
-    execution = new vscode.ProcessExecution(python, args, runtime);
+    const { command, args, runtime } = buildCommand(extension, folder, configuration);
+    execution = new vscode.ProcessExecution(command, args, runtime);
   }
   const task = new vscode.Task(definition, folder || vscode.TaskScope.Workspace, name, 'dewdrop', execution, []);
   task.group = vscode.TaskGroup.Build;
@@ -518,14 +485,6 @@ class TasksView {
 function activate(extension) {
   activateLanguageClient(extension);
   const taskView = new TasksView();
-  const stagedPrograms = new Map();
-  async function removeStagedProgram(program) {
-    const staging = stagedPrograms.get(program);
-    if (staging) {
-      stagedPrograms.delete(program);
-      await fs.rm(staging, { recursive: true, force: true });
-    }
-  }
   extension.subscriptions.push(taskView.changed, vscode.window.registerTreeDataProvider('dewdrop.tasks', taskView));
   extension.subscriptions.push(vscode.tasks.registerTaskProvider('dewdrop', {
     provideTasks: () => [],
@@ -572,22 +531,10 @@ function activate(extension) {
           if (!Array.isArray(config.sources) || config.sources.length === 0) {
             throw new Error('List the Dew input files in the sources setting.');
           }
-          const { host } = nativePlatform();
           const name = path.basename(config.program);
           const title = `Build ${name}`;
-          const useCheckoutStaging = host !== 'linux' && Boolean(resolveCheckoutBuildDebug(extension, folder, config));
-          if (!useCheckoutStaging) {
-            await fs.mkdir(path.dirname(config.program), { recursive: true });
-            await executeBuild(buildTask(extension, folder, config, title));
-          } else {
-            config.cwd ||= folder?.uri.fsPath || process.cwd();
-            const staging = await fs.mkdtemp(path.join(os.tmpdir(), 'dewdrop-editor-'));
-            const directory = path.join(staging, name);
-            const filename = host === 'windows' && !name.toLowerCase().endsWith('.exe') ? `${name}.exe` : name;
-            config.program = path.join(directory, filename);
-            stagedPrograms.set(config.program, staging);
-            await executeBuild(buildTask(extension, folder, config, title, directory));
-          }
+          await fs.mkdir(path.dirname(config.program), { recursive: true });
+          await executeBuild(buildTask(extension, folder, config, title));
         }
         if (!config.preLaunchTask) {
           await fs.access(config.program).catch(() => {
@@ -596,7 +543,6 @@ function activate(extension) {
         }
         return config;
       } catch (error) {
-        await removeStagedProgram(config.program).catch(() => {});
         vscode.window.showErrorMessage(error.message);
         return undefined;
       }
@@ -611,16 +557,12 @@ function activate(extension) {
       try {
         await fs.access(dewbugBin);
       } catch {
-        await removeStagedProgram(config.program).catch(() => {});
         throw new Error(`Dew self-hosted debugger (dewbug) is missing: ${dewbugBin}. Install Dewdrop (https://dewdrop.sh/downloads) or build it with \`just dewbug\`.`);
       }
       return new vscode.DebugAdapterExecutable(dewbugBin, [], {
         cwd: config.cwd || session.workspaceFolder?.uri.fsPath || root,
       });
     },
-  }));
-  extension.subscriptions.push(vscode.debug.onDidTerminateDebugSession((session) => {
-    void removeStagedProgram(session.configuration.program).catch(() => {});
   }));
   extension.subscriptions.push(vscode.debug.registerDebugAdapterTrackerFactory('dewdrop', {
     createDebugAdapterTracker(session) {

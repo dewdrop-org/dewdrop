@@ -44,13 +44,8 @@ Start here to install the toolchain, run your first program and tests, and learn
 
 | Document | Purpose |
 | --- | --- |
-| [Source Debugging Overview](debugging.md) | Building with `--debug-info`, inspecting Dew programs in LLDB and VS Code. |
-| [Debugging Tutorial](debugging-tutorial.md) | Step-by-step walkthrough of breakpoints, watches, compound values, and task debugging. |
-| [Dew DAP Service & VS Code Extension](dew-debugger.md) | Full VS Code extension setup, DAP requests, watches, and task inspection. |
-| [`dewbug` Self-Hosted Debugger](dewbug.md) | Architecture and usage of Dewdrop's 100% self-hosted zero-libc Dew debugger (`just dewbug`). |
-| [Platform Debugging & Symbols](debugging-platforms.md) | Linux x86-64/AArch64/RV64, macOS `.dSYM`, and Windows `.pdb` verification and symbol pairing. |
-| [Wasmtime Core WASI Debugging](debugging-wasmtime.md) | Source debugging core WASI commands under Wasmtime 51.0.1. |
-| [Debugging Runtime & Model](debugging-runtime.md) | Checked-runtime inspection hooks (`DEWRT01`), [debug metadata model](debugging-model.md), and [performance notes](debugging-performance.md). |
+| [Debugging Guide (`dewbug`)](debugging-guide.md) | Building with `--debug-info` / `--debug-runtime=inspect`, VS Code `dewbug` setup, stepping/watch/task/optimized/self-host walkthroughs, and split-symbol bundles. |
+| [Debugging Architecture & Internals](debugging-architecture.md) | Self-hosted `dewbug` module architecture, `OP_DEBUG`, `DEWDBG02`/`DEWTYP01`/`DEWSRC01`/`DEWRT001` formats, DAP capability matrix, platform host status, resource limits, and performance baselines. |
 
 ---
 

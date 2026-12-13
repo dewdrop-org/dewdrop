@@ -26,13 +26,13 @@ function waitFor(label, register, predicate) {
 
 async function checkBuildCancellation(folder, config) {
   const root = path.join(folder.uri.fsPath, 'cancel build');
-  const scripts = path.join(root, 'scripts');
   const marker = path.join(root, 'started');
-  await fs.mkdir(scripts, { recursive: true });
-  await fs.writeFile(path.join(scripts, 'build_debug.py'), [
-    'from pathlib import Path', 'import os, time',
-    'Path("started").write_text(str(os.getpid()))', 'time.sleep(12)', '',
-  ].join('\n'));
+  await fs.mkdir(root, { recursive: true });
+  await fs.writeFile(path.join(root, 'dew.cmd'), [
+    '@echo off',
+    `powershell -NoProfile -Command "$PID | Set-Content -NoNewline '${marker}'; Start-Sleep -Seconds 12"`,
+    '',
+  ].join('\r\n'));
   const launched = vscode.debug.startDebugging(folder, {
     ...config, name: 'Dew cancelled build', dewdropRoot: root,
     program: path.join(folder.uri.fsPath, 'cancelled'),
@@ -67,6 +67,7 @@ async function checkBuildCancellation(folder, config) {
 async function smoke(record) {
   const root = process.env.DEW_VSCODE_REPO;
   const compiler = process.env.DEW_VSCODE_COMPILER;
+  const dewbug = process.env.DEW_VSCODE_DEWBUG || undefined;
   const python = process.env.DEW_VSCODE_PYTHON;
   const folder = vscode.workspace.workspaceFolders[0];
   const extension = vscode.extensions.getExtension('dewdrop.dewdrop-lang');
@@ -103,7 +104,7 @@ async function smoke(record) {
   try {
     const arrival = waitFor('the launch breakpoint', received.event, ({ message }) => message.event === 'stopped');
     assert.equal(await vscode.debug.startDebugging(folder, {
-      name: 'Dew launch smoke test', type: 'dewdrop', request: 'launch', dewdropRoot: root,
+      name: 'Dew launch smoke test', type: 'dewdrop', request: 'launch', dewdropRoot: root, dewbug,
       build: true, compiler, sources: [file.fsPath], program: path.join(folder.uri.fsPath, 'launch'),
       runtimeInspection: true,
     }), true);
@@ -121,34 +122,35 @@ async function smoke(record) {
     await record('Dew build, source breakpoint, exact watch, and launch exit passed');
 
     const tasks = vscode.Uri.file(path.join(root, 'fixtures/debug/native/tasks.dew'));
-    const taskBreakpoint = new vscode.SourceBreakpoint(new vscode.Location(tasks, new vscode.Position(16, 0)));
-    vscode.debug.addBreakpoints([taskBreakpoint]);
+    const spawnBreakpoint = new vscode.SourceBreakpoint(new vscode.Location(tasks, new vscode.Position(16, 0)));
+    const joinedBreakpoint = new vscode.SourceBreakpoint(new vscode.Location(tasks, new vscode.Position(18, 0)));
+    vscode.debug.addBreakpoints([spawnBreakpoint, joinedBreakpoint]);
     try {
       let taskStop = waitFor('the task spawn breakpoint', received.event, ({ message }) => message.event === 'stopped');
       assert.equal(await vscode.debug.startDebugging(folder, {
-        name: 'Dew tasks smoke test', type: 'dewdrop', request: 'launch', dewdropRoot: root,
+        name: 'Dew tasks smoke test', type: 'dewdrop', request: 'launch', dewdropRoot: root, dewbug,
         build: true, compiler, sources: [tasks.fsPath], program: path.join(folder.uri.fsPath, 'tasks'),
-        runtimeInspection: true, env: { DEW_TASK_WORKERS: '0' },
+        runtimeInspection: true,
       }), true);
       const beforeSpawn = await taskStop;
       const threadId = beforeSpawn.message.body.threadId;
       const { stackFrames: [parent] } = await beforeSpawn.session.customRequest('stackTrace', { threadId, levels: 1 });
-      const { targets: [child] } = await beforeSpawn.session.customRequest('stepInTargets', { frameId: parent.id });
-      taskStop = waitFor('the child task stop', received.event, ({ message }) => message.event === 'stopped');
-      await beforeSpawn.session.customRequest('stepIn', { threadId, targetId: child.id });
-      assert.equal((await taskStop).message.body.description, 'spawned Dew task');
-      const { tasks: [running] } = await beforeSpawn.session.customRequest('dewdrop/tasks');
-      assert.equal(running.state, 'running');
-      await vscode.commands.executeCommand('dewdrop.selectTask', running.id);
-      assert.ok(vscode.window.visibleTextEditors.some((editor) => editor.document.uri.fsPath === tasks.fsPath &&
-        editor.selection.active.line === 6));
+      const { targets } = await beforeSpawn.session.customRequest('stepInTargets', { frameId: parent.id });
+      assert.ok(targets.some((target) => target.label.includes('branch')),
+        `expected stepInTargets to discover spawned branch, got ${JSON.stringify(targets)}`);
+      taskStop = waitFor('the post-join task breakpoint', received.event, ({ message }) => message.event === 'stopped');
+      await beforeSpawn.session.customRequest('continue', { threadId });
+      await taskStop;
+      const { tasks: taskRecords } = await beforeSpawn.session.customRequest('dewdrop/tasks');
+      assert.ok(taskRecords.some((record) => record.state === 'joined' && record.result === '42'),
+        `expected joined task with result 42, got ${JSON.stringify(taskRecords)}`);
       const endTask = waitFor('task session termination', vscode.debug.onDidTerminateDebugSession,
         (value) => value.id === beforeSpawn.session.id);
       await vscode.debug.stopDebugging(beforeSpawn.session);
       await endTask;
-      await record('Dew spawned task step, selection, and owned disconnect passed');
+      await record('Dew task stepInTargets, joined task history, and owned disconnect passed');
     } finally {
-      vscode.debug.removeBreakpoints([taskBreakpoint]);
+      vscode.debug.removeBreakpoints([spawnBreakpoint, joinedBreakpoint]);
     }
 
     const program = process.env.DEW_VSCODE_ATTACH_PROGRAM;
@@ -164,7 +166,7 @@ async function smoke(record) {
       assert.equal(ready.toString(), 'R');
       const arrival = waitFor('the attach entry stop', received.event, ({ message }) => message.event === 'stopped');
       assert.equal(await vscode.debug.startDebugging(folder, {
-        name: 'Dew attach smoke test', type: 'dewdrop', request: 'attach', program,
+        name: 'Dew attach smoke test', type: 'dewdrop', request: 'attach', program, dewbug,
         processId: attached.pid, dewdropRoot: root, sourceMap: [['/dew-build/sources', 'moved sources']],
       }), true);
       const { session, message } = await arrival;
@@ -209,10 +211,6 @@ async function smoke(record) {
             encoding: 'utf8', timeout: 2000,
           });
           await record(`Attached target state ${status.stdout?.trim() || 'unavailable'}`);
-          const snapshot = spawnSync(python, ['-c',
-            'import sys; from debugger.macos_process import process_state; print(process_state(int(sys.argv[1])))',
-            String(attached.pid)], { cwd: root, encoding: 'utf8', timeout: 2000 });
-          await record(`Attached target process record ${snapshot.stdout?.trim() || snapshot.stderr?.trim() || 'unavailable'}`);
         }
         throw error;
       } finally {

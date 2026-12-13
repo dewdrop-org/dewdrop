@@ -59,9 +59,8 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 | `runtime/linux/`, `runtime/foundation/`, `runtime/wasm/` | Minimal OS/ABI assembly (Linux, macOS, Windows/Winsock2 thunks), WAT adapters, and WASI 0.2 WIT interfaces. |
 | `stdlib/` | 58 standard library `.dew` modules (`stdlib/README.md` and `docs/guide/05-stdlib-handbook.md`), with type-namespaced methods across 39 modules. |
 | `tooling/` | Self-hosted Dew developer tooling: `dew`, `dewlink`, `dewtest`, `dewbench`, `dewfmt`, `dewbug`, the Linux package installer `dewpkg` (`tooling/dewpkg/`, host OpenSSL), and the Wasm-backed language service core (`tooling/analysis/`). |
-| `dewbug/` | 100% self-hosted Dew-native debugger (DWARF/PDB/Mach-O/PE decoders, `in_tape_reter`, stdio DAP server, OS hosts). |
-| `debugger/` | **Deprecated & frozen** legacy Python DAP debugger (LLDB/Wasmtime), kept solely as a differential reference oracle until cutover completes ([cutover checklist](docs/dewbug.md#8-legacy-python-debugger-cutover-checklist)). Do not add new features. |
-| `editors/vscode/` | VS Code extension (TextMate grammar, snippets, Wasm-backed LSP server, formatting, `dewbug`/LLDB debugging). |
+| `dewbug/` | 100% self-hosted Dew-native debugger (DWARF/PDB/Mach-O/PE decoders, `in_tape_reter`, stdio DAP server, OS hosts). See [`docs/debugging-guide.md`](docs/debugging-guide.md) and [`docs/debugging-architecture.md`](docs/debugging-architecture.md). |
+| `editors/vscode/` | VS Code extension (TextMate grammar, snippets, Wasm-backed LSP server, formatting, native `dewbug` debugging). |
 | `scripts/` | Build, link (`link_native.py`, `link_wasm.py`, `link_wasm_js.py`), install (`install.sh`, `install.ps1`), Python env wrapper (`dew-python`), and verification scripts. |
 | `fixtures/` | Language, stdlib, runtime, encoder, debug, tooling, and regression test fixtures. |
 | `docs/` | Human-readable guides (`docs/README.md`, `docs/guide/`), debugging docs, and normative specs (`docs/dew-syntax.md`, `docs/runtime.md`, `docs/self-host.md`, `docs/ir-opcodes.md`). |
@@ -82,8 +81,7 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 - **Scratch-file hygiene:** Never drop loose `.dew` files or `dew.json` directly into `/tmp/` (an ancestor `/tmp/dew.json` hijacks LSP discovery) or leave untracked `findings.md` files in the repo root. Always use `mktemp -d` or a subdirectory under `build/`.
 
 ### Debugging, Profiling & Timeouts
-- **Dogfood `dewbug`:** Use Dewdrop's self-hosted debugger (`just dewbug`, `./build/dewbug`) for debugging Dew programs rather than reaching for `gdb` or `lldb`.
-- **`debugger/` is frozen & deprecated:** Do not add features or new dependencies to the legacy Python debugger under `debugger/`. All new debugger work targets `dewbug/`; follow the verified gap audit and deprecation path in [`docs/dewbug.md`](docs/dewbug.md#8-legacy-python-debugger-cutover-checklist).
+- **Dogfood `dewbug`:** Use Dewdrop's 100% self-hosted debugger (`just dewbug`, `./build/dewbug`) for debugging Dew programs rather than reaching for `gdb` or `lldb`. See [`docs/debugging-guide.md`](docs/debugging-guide.md) and [`docs/debugging-architecture.md`](docs/debugging-architecture.md).
 - **Always bound debugger/emulator commands with `timeout`:** Wrap `dewbug`, `gdb`, QEMU, and interactive probes with a hard timeout (e.g., `timeout 30s ...`) so a hung target or loop can never stall a session.
 - **Use `--time-passes` for compiler latency:** Run `build/dewdrop-dew --time-passes ...` to profile compiler phases without `perf` or ad-hoc `gdb` loops.
 

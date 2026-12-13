@@ -102,7 +102,7 @@ Format Dew source files with the zero-AST, zero-libc streaming formatter (`tooli
 
 ### VS Code extension, LSP & Source Debugging
 
-[`editors/vscode/`](../../editors/vscode/) provides Dew TextMate syntax highlighting (including Markdown ` ```dew ` fences), snippets, a Wasm-backed LSP language service (`tooling/analysis/`, built via `just language-service`), formatting, and integrated DAP debugging via either the 100% self-hosted zero-libc debugger **[`dewbug`](../dewbug.md)** (`just dewbug`, `"debuggerBackend": "dewbug"`) or LLDB ([Debugging overview](../debugging.md)).
+[`editors/vscode/`](../../editors/vscode/) provides Dew TextMate syntax highlighting (including Markdown ` ```dew ` fences), snippets, a Wasm-backed LSP language service (`tooling/analysis/`, built via `just language-service`), formatting, and integrated DAP debugging exclusively via the 100% self-hosted zero-libc debugger **[`dewbug`](../debugging-guide.md)** (`just dewbug`; internals in [Debugging Architecture](../debugging-architecture.md)).
 
 ---
 

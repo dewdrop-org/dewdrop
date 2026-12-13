@@ -17,11 +17,9 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DEBUG_TOOL_PATHS = (
-    "debugger", "editors/vscode", "fixtures/debug", "fixtures/scoped-task-probe.dew", "fixtures/checked/task-records.c",
-    "fixtures/checked/task-records.dew", "runtime", "scripts", "docs/dew-debugger.md", "docs/debugging*.md",
-    "docs/dewbug.md",
+    "dewbug", "editors/vscode", "fixtures/debug", "fixtures/scoped-task-probe.dew", "fixtures/checked/task-records.c",
+    "fixtures/checked/task-records.dew", "runtime", "scripts", "docs/debugging-guide.md", "docs/debugging-architecture.md",
 )
-WINDOWS_SERVER_FILES = ("lldb-server.exe", "LLVM-LICENSE.txt", "MinGW-w64-LICENSE.txt", "MinGW-w64-runtime-LICENSE.txt")
 CLI_MODULES = (
     "bench_dew", "build_self_host", "checked_runtime", "cli_common", "codeview", "debug_runtime_layout", "dew_debug_types",
     "dwarf_elf", "dwarf_macho", "link_checked_desktop", "link_native", "link_wasm", "link_wasm_js",
@@ -282,10 +280,6 @@ def package(args) -> None:
                     add_formatter(archive, args, compiler, work)
             if args.with_debug_tools:
                 add_debug_tools(archive)
-            if args.windows_debug_server:
-                for filename in WINDOWS_SERVER_FILES:
-                    path = args.windows_debug_server / filename
-                    archive.add_bytes(f"debugger/llvm/{filename}", path.read_bytes(), 0o644)
 
         extracted_base = work / "extracted"
         extract_archive(pending, extracted_base)
@@ -414,9 +408,7 @@ def main() -> None:
     parser.add_argument("--formatter-bundle", type=Path,
                         help="directory with the prebuilt portable dew-language.mjs and .wasm")
     parser.add_argument("--with-debug-tools", action="store_true",
-                        help="include the native debugger, editor extension, runtime sources and debug fixtures")
-    parser.add_argument("--windows-debug-server", type=Path,
-                        help="include a Windows LLDB server built by scripts/build_windows_debug_server.sh")
+                        help="include dewbug sources, editor extension, runtime sources and debug fixtures")
     parser.add_argument("--sha256", action="store_true",
                         help="write a <output>.sha256 checksum file alongside the archive")
     parser.add_argument("--wasmtime", default="wasmtime")
@@ -426,8 +418,6 @@ def main() -> None:
         parser.error("--with-debug-tools requires a native compiler package")
     if args.wasi_bundle and not args.wasi:
         parser.error("--wasi-bundle requires --wasi")
-    if args.windows_debug_server and not (args.windows and args.with_debug_tools):
-        parser.error("--windows-debug-server requires --windows and --with-debug-tools")
     package(args)
 
 
