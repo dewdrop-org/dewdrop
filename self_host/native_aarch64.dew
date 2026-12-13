@@ -1180,13 +1180,20 @@ fn arm_emit_packed_mem_hoisted(code: Words, tape: Words, row_prior: U64, probes:
     let pflags = probes[pi + 2];
     let slot_home = probes[pi + 3];
     let aux_home = probes[pi + 4];
-    let is_store = op >= OP_PACKED_STORE_U8;
-    let size_log = if op == OP_PACKED_LOAD_U8 || op == OP_PACKED_STORE_U8 { 0u32 } else if op == OP_PACKED_LOAD_U32 || op == OP_PACKED_STORE_U32 { 2u32 } else { 3u32 };
-    let width_bytes = 1u32 << size_log;
+    let is_128 = packed_128_op(op);
+    let is_store = packed_store_op(op);
+    let is_f64_128 = op == OP_PACKED_LOAD_F64X2 || op == OP_PACKED_STORE_F64X2;
+    let is_u32_128 = op == OP_PACKED_LOAD_U32X4 || op == OP_PACKED_STORE_U32X4;
+    let size_log = if op == OP_PACKED_LOAD_U8 || op == OP_PACKED_STORE_U8 || op == OP_PACKED_LOAD_U8X16 || op == OP_PACKED_STORE_U8X16 { 0u32 }
+        else if op == OP_PACKED_LOAD_U32 || op == OP_PACKED_STORE_U32 || is_u32_128 { 2u32 }
+        else { 3u32 };
+    let width_bytes = if is_128 {
+        if is_f64_128 { 2u32 } else if is_u32_128 { 4u32 } else { 16u32 }
+    } else { 1u32 << size_log };
     let a1 = tape[tape[row + 2] + 2];
     let idx_node = unalias(tape, tape[a1 + 1]);
     var val_r = 2u32;
-    if is_store {
+    if is_store && !is_128 {
         let vnode = unalias(tape, tape[tape[a1 + 2] + 1]);
         if tape[vnode] == OP_CONST && constant_bits_at(tape, vnode) == 0u64 {
             val_r = 31u32; // wzr/xzr
@@ -1194,21 +1201,27 @@ fn arm_emit_packed_mem_hoisted(code: Words, tape: Words, row_prior: U64, probes:
             val_r = arm_gp_operand(code, tape, vnode, prior, 2);
         }
     }
-    let fb = if val_r == 0 { 1u32 } else { 0u32 };
-    let idx_r = arm_gp_operand(code, tape, idx_node, if val_r == 0 { 0u32 } else { prior }, fb);
+    let fb = if !is_128 && val_r == 0 { 1u32 } else { 0u32 };
+    let idx_r = arm_gp_operand(code, tape, idx_node, if !is_128 && val_r == 0 { 0u32 } else { prior }, fb);
     var jae_pos = 0u32;
     if !bounds_elided {
-        // Check (u64)idx + width_bytes > (u64)len_bytes
+        // Check (u64)idx + width_bytes > (u64)len
         if (pflags & 6) != 0 {
             let len_r = arm_load_home_reg(code, aux_home, 17, false);
-            // len_r is u64 element count (pflags & 4) -> byte len = len_r << 3 (or << 2 if u32)
-            let sh = if (pflags & 4) != 0 { 3u32 } else { 2u32 };
             arm_zext32_reg(code, 16, len_r);
-            arm_alu_imm_reg(code, OP_I32_SHL, 16, 16, u32_pair(sh, 0), TY_U64); // lsl x16, x16, #sh
+            if !is_128 {
+                let sh = if (pflags & 4) != 0 { 3u32 } else { 2u32 };
+                arm_alu_imm_reg(code, OP_I32_SHL, 16, 16, u32_pair(sh, 0), TY_U64); // lsl x16, x16, #sh
+            }
         } else {
             let sbase = arm_load_home_reg(code, slot_home, 8, true);
-            arm_mem_uimm(code, sbase, 0, 16, 2); // ldr w16, [sbase] (len_words)
-            arm_alu_imm_reg(code, OP_I32_SHL, 16, 16, 2u64, TY_U64);       // lsl x16, x16, #2 (bytes)
+            arm_mem_uimm(code, sbase, 0, 16, 2); // ldr w16, [sbase] (len_words or byte len)
+            if is_128 {
+                if is_f64_128 { arm_alu_imm_reg(code, OP_I32_SHR_U, 16, 16, 1u64, TY_U32); }
+                arm_zext32_reg(code, 16, 16);
+            } else {
+                arm_alu_imm_reg(code, OP_I32_SHL, 16, 16, 2u64, TY_U64);       // lsl x16, x16, #2 (bytes)
+            }
         }
         arm_zext32_reg(code, 17, idx_r);
         if width_bytes > 1 { arm_alu_imm_reg(code, OP_I32_ADD, 17, 17, u32_pair(width_bytes, 0), TY_U64); }
@@ -1222,6 +1235,25 @@ fn arm_emit_packed_mem_hoisted(code: Words, tape: Words, row_prior: U64, probes:
         arm_mem_uimm(code, sbase, 16, 8, 3);
         8u32
     };
+    if is_128 {
+        if is_store {
+            let vnode = unalias(tape, tape[tape[a1 + 2] + 1]);
+            let vhome = tape[vnode + 5];
+            let vreg = if vhome >= HOME_XMM_TAG { vhome & 31 } else { native_vector_read(code, tape, vnode, 0); 0u32 };
+            arm_word(code, 0x8B204000u32 | (idx_r << 16) | (size_log << 10) | (data_r << 5) | 16u32); // add x16, xData, wIdx, uxtw #scale
+            arm_word(code, 0x3D800000u32 | (16u32 << 5) | vreg); // str qV, [x16]
+            if !bounds_elided { stubs.push(jae_pos); stubs.push(code[0]); stubs.push(0); stubs.push(0); stubs.push(0); stubs.push(0); }
+            return false;
+        }
+        arm_word(code, 0x8B204000u32 | (idx_r << 16) | (size_log << 10) | (data_r << 5) | 16u32); // add x16, xData, wIdx, uxtw #scale
+        let used = tape[row + 3];
+        let dhome = tape[row + 5];
+        let dreg = if used != 0 && dhome >= HOME_XMM_TAG { dhome & 31 } else { 0u32 };
+        arm_word(code, 0x3DC00000u32 | (16u32 << 5) | dreg); // ldr qD, [x16]
+        if used != 0 && dhome < HOME_XMM_TAG { native_vector_slot(code, 0, dhome, false); }
+        if !bounds_elided { stubs.push(jae_pos); stubs.push(code[0]); stubs.push(0); stubs.push(0); stubs.push(0); stubs.push(0); }
+        return false;
+    }
     // AArch64 supports hardware unaligned ldrb/ldr w/ldr x directly at byte offset!
     // Use add x16, data_r, wIdx, uxtw (size_log=0 byte offset!) + ldr/str [x16].
     if size_log == 0 {
@@ -1259,9 +1291,16 @@ fn arm_emit_packed_mem_hoisted(code: Words, tape: Words, row_prior: U64, probes:
 
 fn arm_emit_packed_mem_unhoisted(code: Words, tape: Words, row: U32, fixups: Words, flags: U64, guard_exits: Words) -> Bool {
     let op = tape[row];
-    let is_store = op >= OP_PACKED_STORE_U8;
-    let size_log = if op == OP_PACKED_LOAD_U8 || op == OP_PACKED_STORE_U8 { 0u32 } else if op == OP_PACKED_LOAD_U32 || op == OP_PACKED_STORE_U32 { 2u32 } else { 3u32 };
-    let width_bytes = 1u32 << size_log;
+    let is_128 = packed_128_op(op);
+    let is_store = packed_store_op(op);
+    let is_f64_128 = op == OP_PACKED_LOAD_F64X2 || op == OP_PACKED_STORE_F64X2;
+    let is_u32_128 = op == OP_PACKED_LOAD_U32X4 || op == OP_PACKED_STORE_U32X4;
+    let size_log = if op == OP_PACKED_LOAD_U8 || op == OP_PACKED_STORE_U8 || op == OP_PACKED_LOAD_U8X16 || op == OP_PACKED_STORE_U8X16 { 0u32 }
+        else if op == OP_PACKED_LOAD_U32 || op == OP_PACKED_STORE_U32 || is_u32_128 { 2u32 }
+        else { 3u32 };
+    let width_bytes = if is_128 {
+        if is_f64_128 { 2u32 } else if is_u32_128 { 4u32 } else { 16u32 }
+    } else { 1u32 << size_log };
     let a0 = tape[row + 2];
     let a1 = tape[a0 + 2];
     let arr_node = unalias(tape, tape[a0 + 1]);
@@ -1270,11 +1309,15 @@ fn arm_emit_packed_mem_unhoisted(code: Words, tape: Words, row: U32, fixups: Wor
     native_read(code, tape, arr_node, 0);
     native_service(code, fixups, flags, if is_view { SVC_VIEW_SLOT } else { SVC_ARRAY_SLOT }); // x0 = ArraySlot*
     arm_move_reg(code, 8, 0, true); // x8 = slot*
-    native_read(code, tape, idx_node, 1); // w1 = byte index
-    if is_store { native_read(code, tape, tape[tape[a1 + 2] + 1], 2); } // x2 = val
-    // Bounds check: (u64)w1 + width_bytes <= (u64)(slot->len_words) << 2
+    native_read(code, tape, idx_node, 1); // w1 = index
+    if is_store && !is_128 { native_read(code, tape, tape[tape[a1 + 2] + 1], 2); } // x2 = val
     arm_mem_uimm(code, 8, 0, 16, 2); // ldr w16, [x8]
-    arm_alu_imm_reg(code, OP_I32_SHL, 16, 16, 2u64, TY_U64);   // lsl x16, x16, #2
+    if is_128 {
+        if is_f64_128 { arm_alu_imm_reg(code, OP_I32_SHR_U, 16, 16, 1u64, TY_U32); }
+        arm_zext32_reg(code, 16, 16);
+    } else {
+        arm_alu_imm_reg(code, OP_I32_SHL, 16, 16, 2u64, TY_U64);   // lsl x16, x16, #2
+    }
     arm_zext32_reg(code, 17, 1);
     if width_bytes > 1 { arm_alu_imm_reg(code, OP_I32_ADD, 17, 17, u32_pair(width_bytes, 0), TY_U64); }
     arm_cmp_regs(code, true, 17, 16);
@@ -1282,6 +1325,23 @@ fn arm_emit_packed_mem_unhoisted(code: Words, tape: Words, row: U32, fixups: Wor
     guard_exits.push(fail_br);
     guard_exits.push(GUARD_REASON_BOUNDS);
     arm_mem_uimm(code, 8, 16, 8, 3); // ldr x8, [x8, #16] (data)
+    if is_128 {
+        if is_store {
+            let vnode = unalias(tape, tape[tape[a1 + 2] + 1]);
+            let vhome = tape[vnode + 5];
+            let vreg = if vhome >= HOME_XMM_TAG { vhome & 31 } else { native_vector_read(code, tape, vnode, 0); 0u32 };
+            arm_word(code, 0x8B204000u32 | (1u32 << 16) | (size_log << 10) | (8u32 << 5) | 16u32); // add x16, x8, w1, uxtw #scale
+            arm_word(code, 0x3D800000u32 | (16u32 << 5) | vreg); // str qV, [x16]
+            return false;
+        }
+        arm_word(code, 0x8B204000u32 | (1u32 << 16) | (size_log << 10) | (8u32 << 5) | 16u32); // add x16, x8, w1, uxtw #scale
+        let used = tape[row + 3];
+        let dhome = tape[row + 5];
+        let dreg = if used != 0 && dhome >= HOME_XMM_TAG { dhome & 31 } else { 0u32 };
+        arm_word(code, 0x3DC00000u32 | (16u32 << 5) | dreg); // ldr qD, [x16]
+        if used != 0 && dhome < HOME_XMM_TAG { native_vector_slot(code, 0, dhome, false); }
+        return false;
+    }
     if size_log == 0 {
         if is_store { arm_mem_scaled(code, 8, 1, 2, 32u32); return false; }
         arm_mem_scaled(code, 8, 1, 0, 0u32);

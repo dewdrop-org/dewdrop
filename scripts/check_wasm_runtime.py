@@ -162,10 +162,26 @@ def check(args, directory):
                 fault2["first_reason"] == TRAP_REASON_DIV and fault2["status"] == 70 and
                 fault2["trap_count"] == 1 and fault2["context_addr"] != 0 and fault2["msg"] == TRAP_DIV), fault2
     assert run_wasi(engine, build(ROOT / "fixtures" / "self-host-native.dew", "self-host-native"), directory) == (0, b"", b"")
-    for fixture in ("simd-loops.dew", "growable-arrays.dew", "shared-mid-end-opts.dew",
-                    "shared-mid-end-simd.dew", "checked/utf8.dew"):
+    for fixture in ("simd-loops.dew", "simd-first-class-ops.dew", "growable-arrays.dew",
+                    "shared-mid-end-opts.dew", "shared-mid-end-simd.dew", "checked/utf8.dew"):
         module = build(ROOT / "fixtures" / fixture, Path(fixture).stem)
         assert run_wasi(engine, module, directory) == (42, b"", b"")
+
+    # First-class 128-bit packed loads/stores must trap cleanly on OOB and U32 wraparound under WASI.
+    packed_oob_src = directory / "simd-packed-oob.dew"
+    packed_oob_src.write_text(
+        "export fn run(mode: U32) -> U32 {\n"
+        "  if mode == 1u32 { let a: Array<F64> = [1.0, 2.0]; let _ = simd_load_f64x2(a, black_box(1u32)); return 0u32; }\n"
+        "  if mode == 2u32 { let a: Array<U32> = [1u32, 2u32, 3u32]; simd_store_u32x4(a, black_box(0u32), simd_splat<U32x4>(9u32)); return 0u32; }\n"
+        "  if mode == 3u32 { let a: Array<U8> = [0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8,16u8]; let _ = simd_load_u8x16(a, black_box(0xFFFFFFF0u32)); return 0u32; }\n"
+        "  42u32\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    packed_oob_mod = build(packed_oob_src, "simd-packed-oob", fixture_host=True)
+    for oob_mode in (1, 2, 3):
+        rc_oob, out_oob, err_oob = run_wasi(engine, packed_oob_mod, directory, oob_mode)
+        assert rc_oob == 70 and not out_oob and b"bounds" in err_oob, (oob_mode, rc_oob, out_oob, err_oob)
 
     # Audit #22: ds_proc_exit must forward code & 255 on WASI and Facet instead of hardcoding 1.
     for code in (0, 42):

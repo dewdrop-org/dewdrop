@@ -17,7 +17,7 @@ from self_host_matrix import SELF_HOST_NATIVE_TARGETS
 ROOT = Path(__file__).resolve().parents[1]
 RVV_CPU = "rv64,v=true,vext_spec=v1.0,elen=64"
 RVV_FIXTURES = frozenset({
-    "simd-lanes.dew", "simd-loops.dew",
+    "simd-lanes.dew", "simd-loops.dew", "simd-first-class-ops.dew",
     "simd-fp16.dew", "rvv-variant-pressure.dew",
     "shared-mid-end-simd.dew",
     "checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew",
@@ -25,6 +25,7 @@ RVV_FIXTURES = frozenset({
 FIXTURES = (
     "self-host-native.dew", "ir-pruning.dew",
     "ssa-followups.dew", "simd-lanes.dew", "simd-loops.dew",
+    "simd-first-class-ops.dew",
     "simd-fp16.dew", "growable-arrays.dew",
     "rvv-variant-pressure.dew", "loop-carried-branches.dew",
     "auto-vec-loops.dew",
@@ -159,7 +160,32 @@ def check_target(args, work, target, qemu):
             fp_asm = body(args, obj, "ifconv_fp_empty_arm", extra_objdump)
             if b"fcsel" not in fp_asm:
                 raise AssertionError(f"missing AArch64 fcsel in {fixture} ifconv_fp_empty_arm:\n{fp_asm.decode()}")
-        if not arm and fixture in ("simd-lanes.dew", "simd-loops.dew", "simd-fp16.dew", "rvv-variant-pressure.dew"):
+        if fixture == "simd-first-class-ops.dew":
+            asm_all, _ = run(args.objdump, "-d", *extra_objdump, obj)
+            if arm:
+                for pat in (b"\ttbl\t", b"\tbsl\t", b"\tldr\tq", b"\tstr\tq"):
+                    if pat not in asm_all:
+                        raise AssertionError(f"missing AArch64 NEON {pat.decode()!r} in {obj}")
+            else:
+                for pat in (b"vrgather.vv", b"vmsleu.vi", b"vmerge.vvm", b"vand.vv", b"vle8.v", b"vse8.v"):
+                    if pat not in asm_all:
+                        raise AssertionError(f"missing RVV {pat.decode()!r} in {obj}")
+            # Verify 128-bit packed bounds checks trap (including U32 wraparound) on AArch64 and RV64.
+            for oob_name, oob_body in (
+                ("u32x4-oob", "let a: Array<U32> = [1u32, 2u32, 3u32, 4u32]; let v = simd_load_u32x4(a, black_box(1u32)); if simd_extract(v, 0) == 0u32 { 1 } else { 0 }"),
+                ("u8x16-wrap", "let a: Array<U8> = [0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8,16u8,17u8]; simd_store_u8x16(a, black_box(0xFFFFFFF0u32), simd_splat<U8x16>(9u8)); 0"),
+            ):
+                oob_src = work / f"{target}-{oob_name}.dew"
+                oob_obj = work / f"{target}-{oob_name}.o"
+                oob_exe = work / f"{target}-{oob_name}"
+                oob_src.write_text(f"pub fn main() -> I32 {{ {oob_body} }}\n", encoding="utf-8")
+                compile_dew(args.compiler, profile, oob_src, oob_obj)
+                link_program(args, work, target, shared, oob_obj, oob_exe)
+                oob_cmd = (qemu, oob_exe) if arm else (qemu, "-cpu", f"{RVV_CPU},vlen=128", oob_exe)
+                oob_out, oob_err = run(*oob_cmd, status=70)
+                if oob_out or b"bounds" not in oob_err:
+                    raise AssertionError(f"{target} {oob_name} expected bounds trap, got {oob_out!r} {oob_err!r}")
+        if not arm and fixture in ("simd-lanes.dew", "simd-loops.dew", "simd-first-class-ops.dew", "simd-fp16.dew", "rvv-variant-pressure.dew"):
             assembly, _ = run(args.objdump, "-d", *extra_objdump, obj)
             if re.search(rb"\bv(?:2[4-9]|3[01])\b", assembly):
                 raise AssertionError(f"RV64 variant-CC function clobbers v24-v31 in {obj}")
@@ -188,8 +214,8 @@ def check_target(args, work, target, qemu):
                 out, err = run(*command, mode, status=70)
                 if out or trap_msg not in err:
                     raise AssertionError(f"{target} {mode} produced {out!r} {err!r}")
-        if not arm and fixture in ("simd-lanes.dew", "simd-loops.dew", "simd-fp16.dew",
-                                   "rvv-variant-pressure.dew", "loop-carried-branches.dew"):
+        if not arm and fixture in ("simd-lanes.dew", "simd-loops.dew", "simd-first-class-ops.dew",
+                                   "simd-fp16.dew", "rvv-variant-pressure.dew", "loop-carried-branches.dew"):
             out, err = run(qemu, "-cpu", f"{RVV_CPU},vlen=256{features}", exe, status=42)
             if out or err:
                 raise AssertionError(f"{fixture} at RVV VLEN=256 produced {out!r} {err!r}")
