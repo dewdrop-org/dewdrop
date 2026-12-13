@@ -1331,9 +1331,7 @@ export function createLanguageService(dew, notify = () => {}) {
         const updated = applyContentChanges(existing.text, params.contentChanges || []);
         const newSigHash = computeSigHash(updated);
         const sigUnchanged = oldSigHash !== null && newSigHash !== null && oldSigHash === newSigHash;
-        if (!sigUnchanged) {
-          workspaceSymbolsCache = null;
-        }
+        workspaceSymbolsCache = null;
         const buf = Buffer.from(updated, 'utf8');
         openDocs.set(uri, {
           gen: nextDocGen++,

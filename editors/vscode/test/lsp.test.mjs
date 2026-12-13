@@ -1001,22 +1001,43 @@ async function testModernDewAndLsp317() {
       assert.strictEqual(runBenchLens.command.arguments?.[1], 'modern bench',
         `Run Bench CodeLens must pass unquoted bench name, got ${JSON.stringify(runBenchLens.command.arguments)}`);
 
-      // Code Action quick-fixes (`E009` comma->semicolon, `E007` insert `-> Unit`)
+      // Code Action quick-fixes (`E009` comma->semicolon, `E007` insert `-> Unit`, including nested parens)
       const fixPath = path.join(tmpDir, 'fixes.dew');
       const fixUri = pathToFileURL(fixPath).href;
-      const fixSrc = 'struct Bad { a: U32, b: U32 }\nfn missing_ret() { }\n';
+      const fixSrc = 'struct Bad { a: U32, b: U32 }\nfn missing_ret() { }\nfn cb_param(cb: fn(I32) -> I32) { }\n';
       client.clearNotifications();
       client.notify('textDocument/didOpen', {
         textDocument: { uri: fixUri, languageId: 'dew', version: 1, text: fixSrc },
       });
-      const fixDiags = await client.waitForDiagnostics(fixUri, (d) => d.length >= 2);
+      const fixDiags = await client.waitForDiagnostics(fixUri, (d) => d.length >= 3);
       const actions = await client.request('textDocument/codeAction', {
         textDocument: { uri: fixUri },
-        range: { start: { line: 0, character: 0 }, end: { line: 2, character: 0 } },
+        range: { start: { line: 0, character: 0 }, end: { line: 3, character: 0 } },
         context: { diagnostics: fixDiags },
       });
       assert.ok(actions.some((a) => a.title.includes(';')), `Expected E009 quick fix, got ${JSON.stringify(actions)}`);
       assert.ok(actions.some((a) => a.title.includes('-> Unit')), `Expected E007 quick fix, got ${JSON.stringify(actions)}`);
+      const cbFix = actions.find((a) => a.title.includes('-> Unit') &&
+        a.edit?.changes?.[fixUri]?.some((e) => e.range.start.line === 2));
+      assert.ok(cbFix, `Expected E007 quick fix on line 2, got ${JSON.stringify(actions)}`);
+      const cbEdit = cbFix.edit.changes[fixUri][0];
+      assert.strictEqual(cbEdit.range.start.character, 'fn cb_param(cb: fn(I32) -> I32)'.length,
+        `E007 quick fix must insert after outer ')', got col ${cbEdit.range.start.character}`);
+
+      // Workspace symbol cache must invalidate on body-only newline edits (sigUnchanged === true)
+      const symsBefore = await client.request('workspace/symbol', { query: 'cb_param' });
+      const cbBefore = symsBefore.find((s) => s.name === 'cb_param');
+      assert.ok(cbBefore && cbBefore.location.range.start.line === 2,
+        `Expected cb_param at line 2 before edit, got ${JSON.stringify(symsBefore)}`);
+      const shiftedSrc = 'struct Bad { a: U32, b: U32 }\nfn missing_ret() {\n\n\n}\nfn cb_param(cb: fn(I32) -> I32) { }\n';
+      client.notify('textDocument/didChange', {
+        textDocument: { uri: fixUri, version: 2 },
+        contentChanges: [{ text: shiftedSrc }],
+      });
+      const symsAfter = await client.request('workspace/symbol', { query: 'cb_param' });
+      const cbAfter = symsAfter.find((s) => s.name === 'cb_param');
+      assert.ok(cbAfter && cbAfter.location.range.start.line === 5,
+        `Expected cb_param at line 5 after body-only edit, got ${JSON.stringify(symsAfter)}`);
 
       // Latency check on real large file (`stdlib/json.dew`)
       const jsonPath = path.join(REPO_ROOT, 'stdlib', 'json.dew');

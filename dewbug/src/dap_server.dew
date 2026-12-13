@@ -1074,7 +1074,7 @@ fn dap_eval_checked_ref_var(
         dap_push_u64(out_val, u32_pair(count, 0u32));
         bytes_append_string(out_val, "]");
         out_meta[0u32] = count;
-        out_meta[1u32] = elem_w | (elem_enc << 16u32);
+        out_meta[1u32] = (elem_w & 4095u32) | ((elem_enc & 15u32) << 12u32) | (elem_tid << 16u32);
         out_meta[2u32] = 1u32;
         return slot.storage;
     }
@@ -1697,19 +1697,55 @@ fn dap_format_one_local(
     }
 }
 
+struct ArrPageCtx {
+    storage: U64
+    start_and_count: U64
+    elem_spec: U32
+}
+
 fn dap_append_array_page(
-    pid: U32,
-    storage: U64,
-    start_and_count: U64,
-    elem_spec: U32,
+    state: Ref<Array<U32>>,
+    elf: Ref<Array<U8>>,
+    sess_u32: Ref<Array<U32>>,
+    sess_u64: Ref<Array<U64>>,
+    ctx: ArrPageCtx,
     body: Ref<Array<U8>>,
 ) -> Bool {
-    let start = u32_low(start_and_count);
-    let count = u32_high(start_and_count);
+    let pid = state[DAP_ST_PID];
+    let storage = ctx.storage;
+    let start = u32_low(ctx.start_and_count);
+    let count = u32_high(ctx.start_and_count);
     if count == 0u32 { return true; }
-    let elem_w = elem_spec & 65535u32;
-    let elem_enc = elem_spec >> 16u32;
+    let elem_w = ctx.elem_spec & 4095u32;
+    let elem_enc = (ctx.elem_spec >> 12u32) & 15u32;
+    let elem_tid = ctx.elem_spec >> 16u32;
     if elem_w == 0u32 || elem_w > 65536u32 { return false; }
+    if elem_tid != 0u32 {
+        var idx = 0u32;
+        let agg_val: Array<U8> = [];
+        let dsz: Array<U32> = [0u32];
+        while idx < count {
+            if idx > 0u32 { body.push(44u8); }
+            let elem_addr = storage + u32_pair(start + idx, 0u32) * u32_pair(elem_w, 0u32);
+            ll_clear_u8(&agg_val);
+            dsz[0u32] = 0u32;
+            let exp = dap_format_dew_agg_summary(state, elf, elem_tid, elem_addr, &agg_val, &dsz);
+            var ah = 0u32;
+            if exp != 0u32 && dsz[0u32] > 0u32 {
+                let aidx = dap_push_var_ref(state, sess_u64, elem_addr, u32_pair(elem_tid, dsz[0u32]));
+                ah = dap_handles_put(state, sess_u32, 4u32, aidx);
+            }
+            bytes_append_string(body, "{\"name\":\"[");
+            dap_push_u64(body, u32_pair(start + idx, 0u32));
+            bytes_append_string(body, "]\",\"value\":");
+            json_quote(&agg_val, body);
+            bytes_append_string(body, ",\"type\":\"Aggregate\",\"variablesReference\":");
+            dap_push_u64(body, u32_pair(ah, 0u32));
+            bytes_append_string(body, "}");
+            idx = idx + 1u32;
+        }
+        return true;
+    }
     let max_per_chunk = 65536u32 / elem_w;
     let chunk_cap = if max_per_chunk == 0u32 { 1u32 } else { max_per_chunk };
     let page: Array<U8> = [];
@@ -1927,16 +1963,98 @@ fn dap_add_logical_bp(
     true
 }
 
+struct BpLiveIo {
+    env_names: Ref<Array<U8>>
+    env_meta: Ref<Array<U32>>
+    out_hit_ids: Ref<Array<U32>>
+    out_wire: Ref<Array<U8>>
+}
+
+fn dap_eval_live_bp_condition(
+    state: Ref<Array<U32>>,
+    elf: Ref<Array<U8>>,
+    sess_u64: Ref<Array<U64>>,
+    cond: Ref<Array<U8>>,
+    io: BpLiveIo,
+) -> U32 {
+    if cond.length == 0u32 { return 1u32; }
+    let ek = dap_eval_live_expr(state, elf, sess_u64, cond, io.env_names, io.env_meta);
+    if u32_low(ek) != 0u32 || u32_high(ek) != 1u32 { return 2u32; }
+    let bits = sess_u64[DAP_U64_EVAL_HANDLES_OFF + 127u32 * 4u32];
+    if bits != 0u64 { 1u32 } else { 0u32 }
+}
+
+fn dap_eval_live_logpoint(
+    state: Ref<Array<U32>>,
+    elf: Ref<Array<U8>>,
+    sess_u64: Ref<Array<U64>>,
+    tmpl: Ref<Array<U8>>,
+    io: BpLiveIo,
+    out: Ref<Array<U8>>,
+) -> Unit {
+    var i = 0u32;
+    while i < tmpl.length {
+        let ch = tmpl[i];
+        if ch == 123u8 {
+            if i + 1u32 < tmpl.length && tmpl[i + 1u32] == 123u8 {
+                out.push(123u8);
+                i = i + 2u32;
+                continue;
+            }
+            var end = i + 1u32;
+            while end < tmpl.length && tmpl[end] != 125u8 { end = end + 1u32; }
+            if end < tmpl.length && end > i + 1u32 {
+                let expr: Array<U8> = [];
+                var k = i + 1u32;
+                while k < end { expr.push(tmpl[k]); k = k + 1u32; }
+                let ek = dap_eval_live_expr(state, elf, sess_u64, &expr, io.env_names, io.env_meta);
+                let ev_err = u32_low(ek);
+                let ev_kind = u32_high(ek);
+                if ev_err == 0u32 {
+                    let ev_bits = sess_u64[DAP_U64_EVAL_HANDLES_OFF + 127u32 * 4u32];
+                    if ev_kind == 8u32 {
+                        let hid = u32_low(ev_bits);
+                        if hid > 0u32 && hid <= state[DAP_ST_EVAL_HANDLES_LEN] && hid <= DAP_U64_EVAL_HANDLES_CAP {
+                            let hb = DAP_U64_EVAL_HANDLES_OFF + (hid - 1u32) * 4u32;
+                            if sess_u64[hb] == 1u64 {
+                                bytes_append_string(out, "[len=");
+                                dap_push_u64(out, u32_pair(u32_low(sess_u64[hb + 2u32]), 0u32));
+                                bytes_append_string(out, "]");
+                            } else {
+                                let dsz: Array<U32> = [0u32];
+                                let _ = dap_format_dew_agg_summary(state, elf, u32_low(sess_u64[hb + 2u32]), sess_u64[hb + 1u32], out, &dsz);
+                            }
+                        } else {
+                            bytes_append_string(out, "<eval error>");
+                        }
+                    } else {
+                        dap_push_scalar_val(out, ev_kind, ev_bits);
+                    }
+                } else {
+                    bytes_append_string(out, "<eval error>");
+                }
+                i = end + 1u32;
+                continue;
+            }
+        } else if ch == 125u8 && i + 1u32 < tmpl.length && tmpl[i + 1u32] == 125u8 {
+            out.push(125u8);
+            i = i + 2u32;
+            continue;
+        }
+        out.push(ch);
+        i = i + 1u32;
+    }
+}
+
 // Evaluate all logical breakpoints sharing address `hbp`.
-// Appends each stopping logical breakpoint ID into `out_hit_ids`.
+// Appends each stopping logical breakpoint ID into `io.out_hit_ids`.
 // Returns: 0 = continue silently (all matched logical BPs filtered or logpoints), 1 = stop!
 fn dap_eval_logical_bps(
     state: Ref<Array<U32>>,
+    elf: Ref<Array<U8>>,
     sess_u32: Ref<Array<U32>>,
-    env_names: Ref<Array<U8>>,
-    env_meta: Ref<Array<U32>>,
-    out_hit_ids: Ref<Array<U32>>,
-    out_wire: Ref<Array<U8>>,
+    sess_u64: Ref<Array<U64>>,
+    io: BpLiveIo,
 ) -> U32 {
     let hbp = u32_pair(state[DAP_ST_HIT_BP_LO], state[DAP_ST_HIT_BP_HI]);
     let meta_len = state[DAP_ST_BP_META_LEN];
@@ -1965,7 +2083,7 @@ fn dap_eval_logical_bps(
                 if ce > cs {
                     let cond: Array<U8> = [];
                     dap_u32_load_bytes(sess_u32, DAP_U32_BP_STRS_OFF + cs, ce - cs, &cond);
-                    let cr = dap_eval_bp_condition_strict(&cond, env_names, env_meta);
+                    let cr = dap_eval_live_bp_condition(state, elf, sess_u64, &cond, io);
                     if cr == 0u32 {
                         passes = false;
                     } else if cr == 2u32 {
@@ -1978,7 +2096,7 @@ fn dap_eval_logical_bps(
                         bytes_append_string(&cb, "{\"category\":\"console\",\"output\":");
                         json_quote(&cmsg, &cb);
                         bytes_append_string(&cb, "}");
-                        dap_emit_event(state, "output", &cb, out_wire);
+                        dap_emit_event(state, "output", &cb, io.out_wire);
                     }
                 }
             }
@@ -1990,22 +2108,22 @@ fn dap_eval_logical_bps(
                     let tmpl: Array<U8> = [];
                     dap_u32_load_bytes(sess_u32, DAP_U32_BP_STRS_OFF + ls, le - ls, &tmpl);
                     let msg: Array<U8> = [];
-                    dap_eval_logpoint(&tmpl, env_names, env_meta, &msg);
+                    dap_eval_live_logpoint(state, elf, sess_u64, &tmpl, io, &msg);
                     msg.push(10u8);
                     let ob: Array<U8> = [];
                     bytes_append_string(&ob, "{\"category\":\"console\",\"output\":");
                     json_quote(&msg, &ob);
                     bytes_append_string(&ob, "}");
-                    dap_emit_event(state, "output", &ob, out_wire);
+                    dap_emit_event(state, "output", &ob, io.out_wire);
                 } else {
-                    out_hit_ids.push(bpid);
+                    io.out_hit_ids.push(bpid);
                 }
             }
         }
         mb = mb + 12u32;
     }
     if !matched_any { return 1u32; }
-    if out_hit_ids.length > 0u32 { 1u32 } else { 0u32 }
+    if io.out_hit_ids.length > 0u32 { 1u32 } else { 0u32 }
 }
 
 fn dap_emit_bp_stopped(
@@ -2036,6 +2154,7 @@ fn dap_step_past_bp(
     state: Ref<Array<U32>>,
     bps: Ref<Array<U64>>,
     hit_bp: U64,
+    sess_u64: Ref<Array<U64>>,
     body: Ref<Array<U8>>,
     out_wire: Ref<Array<U8>>,
 ) -> Bool {
@@ -2061,6 +2180,11 @@ fn dap_step_past_bp(
         dap_emit_event(state, "terminated", body, out_wire);
         return false;
     }
+    let uregs_f: Array<U64> = [];
+    let dregs_f: Array<U64> = [];
+    tb_get_registers(state[DAP_ST_PID], &uregs_f, &dregs_f);
+    state[DAP_ST_UREGS_LEN] = dap_u64_store_slice(sess_u64, DAP_U64_UREGS_OFF, DAP_U64_UREGS_CAP, &uregs_f);
+    state[DAP_ST_DREGS_LEN] = dap_u64_store_slice(sess_u64, DAP_U64_DREGS_OFF, DAP_U64_DREGS_CAP, &dregs_f);
     state[DAP_ST_PHASE] = DAP_PHASE_STOPPED;
     state[DAP_ST_STOP_EXC_KIND] = 2u32;
     state[DAP_ST_LAST_FAULT_CODE] = sig_box[0u32];
@@ -2185,12 +2309,30 @@ fn dap_run_until_stop(
             ri = ri + 1u32;
         }
         fregs_pc.push(hbp);
+        state[DAP_ST_UREGS_LEN] = dap_u64_store_slice(sess_u64, DAP_U64_UREGS_OFF, DAP_U64_UREGS_CAP, &uregs);
+        state[DAP_ST_DREGS_LEN] = dap_u64_store_slice(sess_u64, DAP_U64_DREGS_OFF, DAP_U64_DREGS_CAP, &dregs);
+        state[DAP_ST_FRAME_COUNT] = 0u32;
+        dap_capture_frames(state, elf, sess_u64);
+        state[DAP_ST_EVAL_HANDLES_LEN] = 0u32;
         dap_bind_vars_at_pc(state, elf, sess_u32, &fregs_pc, &env_names, &env_meta);
+        let saved_fn_lo_bp = state[DAP_ST_NEXT_FN_LO_LO];
+        state[DAP_ST_NEXT_FN_LO_LO] = 0u32;
+        dap_bind_checked_vars_for_frame(state, elf, sess_u32, sess_u64, &env_names, &env_meta);
+        state[DAP_ST_NEXT_FN_LO_LO] = saved_fn_lo_bp;
         ll_clear_u32(&hit_ids);
-        if dap_eval_logical_bps(state, sess_u32, &env_names, &env_meta, &hit_ids, out_wire) == 0u32 {
+        let bp_io = BpLiveIo::{
+            env_names: &env_names
+            env_meta: &env_meta
+            out_hit_ids: &hit_ids
+            out_wire: out_wire
+        };
+        if dap_eval_logical_bps(state, elf, sess_u32, sess_u64, bp_io) == 0u32 {
             state[DAP_ST_HIT_BP_HI] = 0u32;
             state[DAP_ST_HIT_BP_LO] = 0u32;
-            if !dap_step_past_bp(state, &bps, hbp, &body, out_wire) { break; }
+            if !dap_step_past_bp(state, &bps, hbp, sess_u64, &body, out_wire) {
+                state[DAP_ST_BPS_LEN] = dap_u64_store_slice(sess_u64, DAP_U64_BPS_OFF, DAP_U64_BPS_CAP, &bps);
+                return;
+            }
             state[DAP_ST_PHASE] = DAP_PHASE_RUNNING;
             tb_continue(state[DAP_ST_PID], 0u32);
             continue;
@@ -2485,9 +2627,11 @@ fn dap_cmd_launch(
             dap_emit_err(state, payload, "symbol file build identity mismatch", out_wire);
             return;
         }
-        ll_clear_u8(elf);
-        var si = 0u32;
-        while si < sym_buf.length { elf.push(sym_buf[si]); si = si + 1u32; }
+        if !ll_bytes_match_magic(&sym_buf, 0u32, "Microsoft C/C++ MSF 7.00") {
+            ll_clear_u8(elf);
+            var si = 0u32;
+            while si < sym_buf.length { elf.push(sym_buf[si]); si = si + 1u32; }
+        }
     }
     state[DAP_ST_PROG_PATH_LEN] = dap_u32_store_bytes(sess_u32, DAP_U32_PROG_PATH_OFF, DAP_U32_PROG_PATH_CAP, &prog);
     dap_load_debug_tables(state, elf, sess_u32);
@@ -2608,9 +2752,11 @@ fn dap_cmd_attach(
             dap_emit_err(state, payload, "symbol file build identity mismatch", out_wire);
             return;
         }
-        ll_clear_u8(elf);
-        var si = 0u32;
-        while si < sym_buf.length { elf.push(sym_buf[si]); si = si + 1u32; }
+        if !ll_bytes_match_magic(&sym_buf, 0u32, "Microsoft C/C++ MSF 7.00") {
+            ll_clear_u8(elf);
+            var si = 0u32;
+            while si < sym_buf.length { elf.push(sym_buf[si]); si = si + 1u32; }
+        }
     }
     state[DAP_ST_PROG_PATH_LEN] = dap_u32_store_bytes(sess_u32, DAP_U32_PROG_PATH_OFF, DAP_U32_PROG_PATH_CAP, &exe_path);
     dap_load_debug_tables(state, elf, sess_u32);
@@ -2956,19 +3102,22 @@ fn dap_cmd_set_exception_bps(
     let pid = state[DAP_ST_PID];
     let bps: Array<U64> = [];
     dap_u64_load_slice(sess_u64, DAP_U64_BPS_OFF, state[DAP_ST_BPS_LEN], &bps);
+    let prev_off = state[DAP_ST_EXC_CHECKED_OFF];
     var verified = false;
     if want_checked {
-        state[DAP_ST_EXC_CHECKED_OFF] = 0u32;
         if fault_addr != 0u64 && pid != 0u32 {
-            if tb_bp_find(&bps, fault_addr) != 4294967295u32 {
+            if prev_off == 0u32 && tb_bp_find(&bps, fault_addr) != 4294967295u32 {
                 verified = true;
             } else {
                 verified = tb_bp_insert(pid, &bps, fault_addr);
             }
         }
+        if verified || fault_addr == 0u64 || pid == 0u32 {
+            state[DAP_ST_EXC_CHECKED_OFF] = 0u32;
+        }
     } else {
         state[DAP_ST_EXC_CHECKED_OFF] = 1u32;
-        if fault_addr != 0u64 && pid != 0u32 && tb_bp_find(&bps, fault_addr) != 4294967295u32 {
+        if prev_off == 0u32 && fault_addr != 0u64 && pid != 0u32 && tb_bp_find(&bps, fault_addr) != 4294967295u32 {
             tb_bp_remove(pid, &bps, fault_addr);
         }
     }
@@ -3597,7 +3746,8 @@ fn dap_cmd_variables(
         if count > 256u32 { count = 256u32; }
         if start >= total { count = 0u32; } else if count > total - start { count = total - start; }
         bytes_append_string(&body, "{\"variables\":[");
-        if !dap_append_array_page(state[DAP_ST_PID], storage, u32_pair(start, count), elem_w, &body) {
+        let pctx = ArrPageCtx::{ storage: storage; start_and_count: u32_pair(start, count); elem_spec: elem_w };
+        if !dap_append_array_page(state, elf, sess_u32, sess_u64, pctx, &body) {
             dap_emit_err(state, payload, "failed to read array page", out_wire);
             return;
         }
@@ -3722,10 +3872,12 @@ fn dap_cmd_evaluate(
             let cnt = u32_low(hmeta_a);
             let ew = u32_high(hmeta_a);
             let eenc = u32_low(hmeta_b);
+            let etid = u32_high(hmeta_b);
             bytes_append_string(&val_s, "[len=");
             dap_push_u64(&val_s, u32_pair(cnt, 0u32));
             bytes_append_string(&val_s, "]");
-            let aidx = dap_push_var_ref(state, sess_u64, haddr, u32_pair(cnt, ew | (eenc << 16u32)));
+            let espec = (ew & 4095u32) | ((eenc & 15u32) << 12u32) | (etid << 16u32);
+            let aidx = dap_push_var_ref(state, sess_u64, haddr, u32_pair(cnt, espec));
             let ah = dap_handles_put(state, sess_u32, 3u32, aidx);
             bytes_append_string(&body, "{\"result\":");
             json_quote(&val_s, &body);
@@ -3789,7 +3941,7 @@ fn dap_cmd_continue(
     if hit_bp != 0u64 {
         let bps: Array<U64> = [];
         dap_u64_load_slice(sess_u64, DAP_U64_BPS_OFF, state[DAP_ST_BPS_LEN], &bps);
-        let ok_step = dap_step_past_bp(state, &bps, hit_bp, &body, out_wire);
+        let ok_step = dap_step_past_bp(state, &bps, hit_bp, sess_u64, &body, out_wire);
         state[DAP_ST_BPS_LEN] = dap_u64_store_slice(sess_u64, DAP_U64_BPS_OFF, DAP_U64_BPS_CAP, &bps);
         if !ok_step { return; }
     }
@@ -4012,11 +4164,21 @@ fn dap_cmd_next(
         dap_refresh_runtime(state);
         dap_emit_err(state, payload, "single-step unsupported on this host", out_wire);
     } else if state[DAP_ST_PHASE] == DAP_PHASE_STOPPED {
+        dap_emit_ok(state, payload, &empty, out_wire);
+        bytes_append_string(&body, "{\"threadId\":1,\"allThreadsContinued\":true}");
+        dap_emit_event(state, "continued", &body, out_wire);
+        ll_clear_u8(&body);
+        bytes_append_string(&body, "{\"category\":\"console\",\"output\":\"step-over instruction budget exceeded\\n\"}");
+        dap_emit_event(state, "output", &body, out_wire);
+        ll_clear_u8(&body);
         dap_refresh_runtime(state);
-        dap_emit_err(state, payload, "step-over instruction budget exceeded", out_wire);
+        bytes_append_string(&body, "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
+        dap_emit_event(state, "stopped", &body, out_wire);
     } else {
         dap_flush_child_output(state, out_wire);
         dap_emit_ok(state, payload, &empty, out_wire);
+        bytes_append_string(&body, "{\"threadId\":1,\"allThreadsContinued\":true}");
+        dap_emit_event(state, "continued", &body, out_wire);
         state[DAP_ST_PHASE] = DAP_PHASE_EXITED;
         state[DAP_ST_PID] = 0u32;
         if state[DAP_ST_LAST_EXIT_CODE] != 4294967295u32 {
