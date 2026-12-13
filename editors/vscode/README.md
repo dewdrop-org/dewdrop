@@ -17,7 +17,7 @@ Runs **100% out of the box** for editing, formatting, and whole-project compilat
 - **Formatting (`dew fmt`)** powered by the Dew-compiled Wasm formatter.
 - **Whole-project Wasm compilation (`Dewdrop: Compile Project (Wasm)`):** compiles your entire Dew project (including unsaved editor buffers) using bundled `dewdrop.wasm`.
 - **Native DAP debugging (`dewbug`):**
-  - Clicking **Play (▶)** on any `.dew` file or pressing **`F5`** builds the current Dew project with full DWARF debug info (`dew build --opt=debug --debug-info=full`) and launches native **`dewbug`** (auto-discovered on `PATH` or `~/.dewdrop/dewbug`) with in-editor line breakpoints, stepping, locals/registers, and the **Dew Tasks** view for `spawn`/`join` inspection.
+  - Clicking **Play (▶)** on any `.dew` file or pressing **`F5`** builds the current Dew project with full DWARF debug info (`dew build --opt=debug --debug-info=full --debug-runtime=inspect`) and launches native **`dewbug`** (auto-discovered on `PATH` or `~/.dewdrop/dewbug`) with in-editor line breakpoints, stepping, locals/registers, and the **Dew Tasks** view for `spawn`/`join` inspection.
 
 ## Commands
 

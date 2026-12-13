@@ -258,7 +258,9 @@ def check_target_backend_isolation():
             if arches != {"x86_64", "aarch64"}:
                 errors.append(f"{rel}: {sym} missing required arch coverage (got {sorted(arches)}, expected x86_64 & aarch64)")
 
-    # 5. Zero legacy Python debugger (`debugger.*`) imports in `scripts/check_dewbug.py`
+    # 5. Legacy Python debugger (`debugger/`) must stay deleted and never imported
+    if (ROOT / "debugger").exists():
+        errors.append("legacy `debugger/` directory must not exist; use `dewbug/` exclusively")
     self_tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=str(Path(__file__)))
     for node in ast.walk(self_tree):
         if isinstance(node, ast.Import):

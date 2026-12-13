@@ -1,4 +1,4 @@
-"""Run the Dew extension in an isolated VS Code development window."""
+"""Run the Dew extension in an isolated VS Code development window using dewbug."""
 
 import argparse
 from contextlib import suppress
@@ -11,17 +11,37 @@ import subprocess
 import sys
 import tempfile
 import time
-from unittest.mock import patch
 
-from check_debug_probe import run
-from check_dew_debugger import check_attach_wait
-from check_native_debug import SOURCES, build
 from link_native import ROOT
 from native_link import C_FLAGS
 from self_host_matrix import native_host_arch, native_host_os
 
 
 PASSED = "DEW VSCODE SMOKE PASSED\n"
+SOURCES = ROOT / "fixtures" / "debug" / "native"
+BUILD_TIMEOUT = 30
+
+
+def run(*command, **kwargs):
+    return subprocess.run(command, check=True, cwd=ROOT, timeout=BUILD_TIMEOUT, **kwargs)
+
+
+def build_debug_fixture(compiler, output, *args, sources, platform):
+    command = [
+        sys.executable,
+        ROOT / "scripts" / "build_debug.py",
+        "--compiler",
+        compiler,
+        "--compiler-kind",
+        "dew",
+        "--platform",
+        platform,
+        "--output",
+        output,
+    ]
+    for source in sources:
+        command.extend(("--source", source))
+    run(*command, *args)
 
 
 def macos_editor_binary(command):
@@ -78,9 +98,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     host, arch = native_host_os(), native_host_arch()
     windows = host == "windows"
+    exe_suffix = ".exe" if windows else ""
     parser.add_argument("--code", default="code")
-    parser.add_argument("--compiler", type=Path,
-                        default=ROOT / ("build/dewdrop-dew.exe" if windows else "build/dewdrop-dew"))
+    parser.add_argument("--compiler", type=Path, default=ROOT / f"build/dewdrop-dew{exe_suffix}")
+    parser.add_argument("--dewbug", type=Path, default=ROOT / f"build/dewbug{exe_suffix}")
     parser.add_argument("--timeout", type=int, default=90, help="editor timeout in seconds (default: 90)")
     parser.add_argument("--event-timeout", type=int, default=20, help="debug event timeout in seconds (default: 20)")
     args = parser.parse_args()
@@ -89,6 +110,9 @@ def main():
     if (host, arch) != ("windows", "x86_64") and (host not in ("linux", "macos") or arch not in ("x86_64", "aarch64")):
         parser.error("the VS Code smoke test requires Linux or macOS x86-64 or AArch64, or Windows x86-64")
     compiler = args.compiler.resolve()
+    dewbug = args.dewbug.resolve()
+    if not dewbug.is_file():
+        parser.error(f"self-hosted dewbug binary not found: {dewbug} (build with `just dewbug`)")
     extension = ROOT / "editors/vscode"
     with tempfile.TemporaryDirectory(prefix="dewdrop-vscode-", ignore_cleanup_errors=windows) as directory:
         scratch = Path(directory).resolve()
@@ -109,9 +133,19 @@ def main():
         if host != "linux":
             attach_program /= "attach.exe" if windows else "attach"
             delivery = ("--directory",)
-        build(compiler, "dew", attach_output, "--debug-runtime", "inspect",
-              "--debug-prefix-map", f"{SOURCES}=/dew-build/sources", "--link-object", provider, *delivery,
-              sources=(attach_source,), platform=f"{host}-{arch}")
+        build_debug_fixture(
+            compiler,
+            attach_output,
+            "--debug-runtime",
+            "inspect",
+            "--debug-prefix-map",
+            f"{SOURCES}=/dew-build/sources",
+            "--link-object",
+            provider,
+            *delivery,
+            sources=(attach_source,),
+            platform=f"{host}-{arch}",
+        )
         macos_editor = macos_editor_binary(args.code) if host == "macos" else None
         launcher = ((macos_editor, "--force-disable-user-env") if macos_editor else (args.code, "--wait"))
         command = (*launcher, "--new-window", "--disable-workspace-trust", "--skip-welcome",
@@ -120,23 +154,14 @@ def main():
             workspace,
         )
         env = os.environ | {
-            "DEW_VSCODE_REPO": str(ROOT), "DEW_VSCODE_REPORT": str(report), "DEW_VSCODE_COMPILER": str(compiler),
-            "DEW_VSCODE_EVENT_TIMEOUT": str(args.event_timeout), "DEW_VSCODE_PYTHON": sys.executable,
+            "DEW_VSCODE_REPO": str(ROOT),
+            "DEW_VSCODE_REPORT": str(report),
+            "DEW_VSCODE_COMPILER": str(compiler),
+            "DEW_VSCODE_DEWBUG": str(dewbug),
+            "DEW_VSCODE_EVENT_TIMEOUT": str(args.event_timeout),
+            "DEW_VSCODE_PYTHON": sys.executable,
             "DEW_VSCODE_ATTACH_PROGRAM": str(attach_program),
         }
-        debugserver_log = scratch / "debugserver.log"
-        if host == "macos":
-            # Compare the exact editor binary in a headless session first.
-            logging = {"LLDB_DEBUGSERVER_LOG_FILE": str(debugserver_log), "LLDB_DEBUGSERVER_LOG_FLAGS": "0x200e"}
-            with patch.dict(os.environ, logging):
-                try:
-                    check_attach_wait(attach_program, (("/dew-build/sources", SOURCES.as_posix()),), pause=False)
-                except (AssertionError, OSError, TimeoutError, subprocess.SubprocessError):
-                    print_debugserver_log(debugserver_log)
-                    raise
-            print("Dew headless attach and detach of the editor fixture passed")
-            debugserver_log.unlink(missing_ok=True)
-            env.update(logging)
         # The editor starts descendants that can keep an output pipe open
         # after its launcher exits. A file lets the wait honor its deadline.
         with tempfile.TemporaryFile() as output:
@@ -153,14 +178,8 @@ def main():
             if failed or not evidence.endswith(PASSED):
                 output.seek(0)
                 details = output.read().decode("utf-8", errors="replace")
-                print_debugserver_log(debugserver_log)
                 raise AssertionError(f"{failed or 'VS Code exited without a passing report'}\n{evidence}\n{details}")
         print(evidence, end="")
-
-
-def print_debugserver_log(path):
-    if path.is_file():
-        print("\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-140:]), flush=True)
 
 
 if __name__ == "__main__":

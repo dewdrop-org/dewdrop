@@ -371,6 +371,9 @@ async function runTests() {
   const langClientSrc = fs.readFileSync(path.join(path.dirname(PACKAGE_PATH), 'language-client.js'), 'utf8');
   assert.ok(!/\bpython3?\b/.test(langClientSrc),
     'Language client must not invoke Python when opening a Dew file');
+  const extensionSrc = fs.readFileSync(path.join(path.dirname(PACKAGE_PATH), 'extension.js'), 'utf8');
+  assert.ok(!/\bpython3?\b/.test(extensionSrc) && !/debugger\.adapter|build_debug\.py/.test(extensionSrc),
+    'VS Code extension must launch dew and dewbug natively without Python or legacy debugger.adapter');
 
   // 2. Comments (// line comments and /* ... */ block comments, Unicode stays comment)
   {

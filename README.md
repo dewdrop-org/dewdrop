@@ -49,7 +49,7 @@ To build from source, run `just self-host`. See [GETTING_STARTED.md](GETTING_STA
 
 ## Debugging
 
-Dewdrop ships **`dewbug`** (`dewbug/`), a 100% self-hosted Dew-native DAP debugger (`just dewbug`). The legacy Python LLDB/Wasmtime debugger under **`debugger/`** is **frozen and deprecated** — kept solely as a differential reference oracle during cutover with no new features accepted — and will be removed once the [cutover checklist](docs/dewbug.md#8-legacy-python-debugger-cutover-checklist) is complete.
+Dewdrop ships **`dewbug`** (`dewbug/`), a 100% self-hosted zero-libc Dew-native DAP debugger (`just dewbug`), integrated directly into the VS Code extension (`editors/vscode/`). See the [Debugging Guide](docs/debugging-guide.md) and [Debugging Architecture & Internals](docs/debugging-architecture.md).
 
 ## License
 
