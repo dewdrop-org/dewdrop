@@ -2189,7 +2189,7 @@ fn native_reassoc_int_adds(tape: Words, result: U32, dbg: Words) -> U32 {
             }
         } else if is_instruction(op) && op != OP_CALL && op != OP_BYTES_LITERAL &&
             op != OP_OBJECT_ELIDED && op != OP_OBJECT_ALLOC && op != OP_SCRATCH_MARK &&
-            op != OP_PARAM_U8 && !packed_mem_op(op) && !native_effect_op(op) {
+            op != OP_PARAM_U8 && op != OP_VEC_SELECT && !packed_mem_op(op) && !native_effect_op(op) {
             let raw_l = tape[r + 1];
             var hl = 0u32;
             if raw_l >= 7 && raw_l < end && row_index(raw_l) * 7 == raw_l {
@@ -2982,31 +2982,45 @@ fn simd_mark_dem(tape: Words, dem: Words, end: U32, node: U32, mask: U32) -> Uni
     }
 }
 
-fn simd_chase_replace(tape: Words, node: U32, lane: U32) -> U32 {
+fn simd_chase_replace(tape: Words, node: U32, lane: U32) -> U64 {
     var cur = node;
+    var cur_lane = lane;
     var hops = 0u32;
     while hops < 32 {
         cur = unalias(tape, cur);
         let op = tape[cur];
         if op == OP_VEC_REPLACE {
-            if tape[cur + 3] == lane { return cur; }
+            if tape[cur + 3] == cur_lane { return u32_pair(cur, cur_lane); }
             cur = tape[cur + 1];
             hops = hops + 1;
+        } else if op == OP_VEC_SHUFFLE && lane_size(tape[cur + 6]) != 0 {
+            let lanes = vector_lanes(tape[cur + 6]);
+            let src_l = (tape[cur + 3] >> (cur_lane << 2)) & 15u32;
+            if src_l < lanes {
+                cur = tape[cur + 1];
+                cur_lane = src_l;
+            } else {
+                cur = tape[cur + 2];
+                cur_lane = src_l - lanes;
+            }
+            hops = hops + 1;
         } else {
-            return cur;
+            return u32_pair(cur, cur_lane);
         }
     }
-    0
+    0u64
 }
 
 fn simd_chase_scalar_lane(tape: Words, node: U32, lane: U32) -> U32 {
-    let cur = simd_chase_replace(tape, node, lane);
+    let chased = simd_chase_replace(tape, node, lane);
+    let cur = u32_low(chased);
+    let eff_lane = u32_high(chased);
     if cur == 0 { return 0; }
     let vty = tape[cur + 6];
     if vty == TY_F16X8 || vty == TY_I8X16 || vty == TY_I16X8 || vty == TY_U16X8 { return 0; }
     let op = tape[cur];
     if op == OP_VEC_SPLAT { return unalias(tape, tape[cur + 1]); }
-    if op == OP_VEC_REPLACE && tape[cur + 3] == lane { return unalias(tape, tape[cur + 2]); }
+    if op == OP_VEC_REPLACE && tape[cur + 3] == eff_lane { return unalias(tape, tape[cur + 2]); }
     0
 }
 
@@ -3072,6 +3086,36 @@ fn native_elim_dead_simd_lanes(tape: Words, result_node: U32) -> Bool {
                 (op >= OP_VEC_SMIN && op <= OP_VEC_UMAX) {
                 simd_mark_dem(tape, dem, end, tape[row + 2], m);
             }
+        } else if op == OP_VEC_SHUFFLE {
+            let sty = tape[row + 6];
+            if lane_size(sty) == 0 {
+                simd_mark_dem(tape, dem, end, tape[row + 1], U32_MAX);
+                simd_mark_dem(tape, dem, end, tape[row + 2], U32_MAX);
+            } else {
+                let lanes = vector_lanes(sty);
+                let smask = tape[row + 3];
+                let dmask = dem[idx];
+                var ma = 0u32;
+                var mb = 0u32;
+                var k = 0u32;
+                while k < lanes {
+                    if (dmask & (1u32 << k)) != 0 {
+                        let sl = (smask >> (k << 2)) & 15u32;
+                        if sl < lanes { ma = ma | (1u32 << sl); }
+                        else { mb = mb | (1u32 << (sl - lanes)); }
+                    }
+                    k = k + 1;
+                }
+                simd_mark_dem(tape, dem, end, tape[row + 1], ma);
+                simd_mark_dem(tape, dem, end, tape[row + 2], mb);
+            }
+        } else if op == OP_VEC_SELECT {
+            let dmask = dem[idx];
+            var item = tape[row + 2];
+            while item != 0 {
+                simd_mark_dem(tape, dem, end, tape[item + 1], dmask);
+                item = tape[item + 2];
+            }
         } else if op == OP_VEC_REINTERPRET || op == OP_VEC_SUM || op == OP_VEC_MOVEMASK || op == OP_VEC_PERM4 {
             simd_mark_dem(tape, dem, end, tape[row + 1], U32_MAX);
         } else if op == OP_CALL || op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_op(op) {
@@ -3134,14 +3178,16 @@ fn native_elim_dead_simd_lanes(tape: Words, result_node: U32) -> Bool {
                 tape[row + 2] = 0;
                 changed = true;
             } else {
-                let cur = simd_chase_replace(tape, src, lane);
+                let chased = simd_chase_replace(tape, src, lane);
+                let cur = u32_low(chased);
+                let eff_lane = u32_high(chased);
                 if cur != 0 && simd_is_int32_64_vec_ty(tape[cur + 6]) {
                     let cop = tape[cur];
                     let wide = lane_size(tape[cur + 6]) == 3;
                     let sop = simd_scalar_bin_op(cop, wide);
                     if sop != 0 {
-                        let sl = simd_chase_scalar_lane(tape, tape[cur + 1], lane);
-                        let sr = simd_chase_scalar_lane(tape, tape[cur + 2], lane);
+                        let sl = simd_chase_scalar_lane(tape, tape[cur + 1], eff_lane);
+                        let sr = simd_chase_scalar_lane(tape, tape[cur + 2], eff_lane);
                         if sl != 0 && sr != 0 && tape[sl + 6] == ty && tape[sr + 6] == ty {
                             tape[row] = sop;
                             tape[row + 1] = sl;

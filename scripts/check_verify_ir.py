@@ -113,6 +113,11 @@ def check_positive_fixtures(compiler: Path):
         ("type-namespaced-functions debug-full", ["-Dtarget=x86_64", "-Dos=linux", "--opt=release", "--debug-info=full"], [ROOT / "fixtures/type-namespaced-functions.dew"]),
         ("auto-vec-loops x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/auto-vec-loops.dew"]),
         ("simd-loops x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/simd-loops.dew"]),
+        ("simd-first-class-ops x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/simd-first-class-ops.dew"]),
+        ("simd-first-class-ops x86_64 debug-full", ["-Dtarget=x86_64", "-Dos=linux", "--opt=release", "--debug-info=full"], [ROOT / "fixtures/simd-first-class-ops.dew"]),
+        ("simd-first-class-ops aarch64", ["-Dtarget=aarch64", "-Dos=linux"], [ROOT / "fixtures/simd-first-class-ops.dew"]),
+        ("simd-first-class-ops riscv64", ["-Dtarget=riscv64", "-Dos=linux"], [ROOT / "fixtures/simd-first-class-ops.dew"]),
+        ("simd-first-class-ops wasm32-wasi", ["-Dtarget=wasm32-wasi"], [ROOT / "fixtures/simd-first-class-ops.dew"]),
         ("stdlib x86_64", ["-Dtarget=x86_64", "-Dos=linux"], stdlib_bundle),
         ("stdlib wasm32-wasi", ["-Dtarget=wasm32-wasi"], stdlib_bundle),
         ("guards x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/guards.dew"]),
@@ -1098,6 +1103,64 @@ fn case_47() -> U32 {
     expect_fail(&t5, phi5, VERIFY_ERR_BAD_PHI_OWNER, phi5, 47)
 }
 
+fn case_48() -> U32 {
+    // 48a: OP_VEC_SHUFFLE valid U32x4 mask survives normalize_tape + verify_ssa_tape
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let _dead = push_row(&t, OP_BINDING, 0, 0, 0, TY_U32);
+    let va = push_row(&t, OP_PARAM, 0, 0, 0, TY_U32X4);
+    let vb = push_row(&t, OP_PARAM, 1, 0, 0, TY_U32X4);
+    let sh = push_row(&t, OP_VEC_SHUFFLE, va, vb, 0x00007520u32, TY_U32X4);
+    let r = normalize_tape(&t, sh);
+    let rc = expect_ok_staged(&t, r, VERIFY_STAGE_NORMALIZED, 48); if rc != 0 { return rc; }
+    if t[r] != OP_VEC_SHUFFLE || t[r + 3] != 0x00007520u32 { return 551; }
+
+    // 48b: OP_VEC_SHUFFLE rejects out-of-range lane index (>= 2*lanes) and non-zero high nibbles
+    let t2: Array<U32> = [];
+    new_tape(&t2);
+    let va2 = push_row(&t2, OP_PARAM, 0, 0, 0, TY_U32X4);
+    let vb2 = push_row(&t2, OP_PARAM, 1, 0, 0, TY_U32X4);
+    let bad_lane = push_row(&t2, OP_VEC_SHUFFLE, va2, vb2, 0x00000008u32, TY_U32X4);
+    let rc2 = expect_fail(&t2, bad_lane, VERIFY_ERR_BAD_IMMEDIATE, bad_lane, 48); if rc2 != 0 { return rc2; }
+    t2[bad_lane + 3] = 0x00013210u32;
+    let rc3 = expect_fail(&t2, bad_lane, VERIFY_ERR_BAD_IMMEDIATE, bad_lane, 48); if rc3 != 0 { return rc3; }
+
+    // 48c: OP_VEC_SHUFFLE on U8x16 requires c == 0 (dynamic swizzle)
+    let t3: Array<U32> = [];
+    new_tape(&t3);
+    let u8a = push_row(&t3, OP_PARAM, 0, 0, 0, TY_U8X16);
+    let u8b = push_row(&t3, OP_PARAM, 1, 0, 0, TY_U8X16);
+    let sw = push_row(&t3, OP_VEC_SHUFFLE, u8a, u8b, 0, TY_U8X16);
+    let rc4 = expect_ok(&t3, sw, 48); if rc4 != 0 { return rc4; }
+    t3[sw + 3] = 1;
+    let rc5 = expect_fail(&t3, sw, VERIFY_ERR_BAD_IMMEDIATE, sw, 48); if rc5 != 0 { return rc5; }
+
+    // 48d: OP_VEC_SELECT valid 3-arg OP_ARG_LINK list survives normalize_tape; 2-arg rejected
+    let t4: Array<U32> = [];
+    new_tape(&t4);
+    let _dead4 = push_row(&t4, OP_BINDING, 0, 0, 0, TY_U32);
+    let m = push_row(&t4, OP_PARAM, 0, 0, 0, TY_U32X4);
+    let vt = push_row(&t4, OP_PARAM, 1, 0, 0, TY_U32X4);
+    let vf = push_row(&t4, OP_PARAM, 2, 0, 0, TY_U32X4);
+    let l2 = push_row(&t4, OP_ARG_LINK, vf, 0, 0, 0);
+    let l1 = push_row(&t4, OP_ARG_LINK, vt, l2, 0, 0);
+    let l0 = push_row(&t4, OP_ARG_LINK, m, l1, 0, 0);
+    let sel = push_row(&t4, OP_VEC_SELECT, 0, l0, 0, TY_U32X4);
+    let r4 = normalize_tape(&t4, sel);
+    let rc6 = expect_ok_staged(&t4, r4, VERIFY_STAGE_NORMALIZED, 48); if rc6 != 0 { return rc6; }
+    if t4[r4] != OP_VEC_SELECT { return 552; }
+
+    let t5: Array<U32> = [];
+    new_tape(&t5);
+    let m5 = push_row(&t5, OP_PARAM, 0, 0, 0, TY_U32X4);
+    let vt5 = push_row(&t5, OP_PARAM, 1, 0, 0, TY_U32X4);
+    let b1 = push_row(&t5, OP_ARG_LINK, vt5, 0, 0, 0);
+    let b0 = push_row(&t5, OP_ARG_LINK, m5, b1, 0, 0);
+    let bad_sel = push_row(&t5, OP_VEC_SELECT, 0, b0, 0, TY_U32X4);
+    let rc7 = expect_fail(&t5, bad_sel, VERIFY_ERR_BAD_ARG_LIST, bad_sel, 48); if rc7 != 0 { return rc7; }
+    0
+}
+
 pub fn main() -> U32 {
     var rc = case_1(); if rc != 0 { return rc; }
     rc = case_2(); if rc != 0 { return rc; }
@@ -1146,6 +1209,7 @@ pub fn main() -> U32 {
     rc = case_45(); if rc != 0 { return rc; }
     rc = case_46(); if rc != 0 { return rc; }
     rc = case_47(); if rc != 0 { return rc; }
+    rc = case_48(); if rc != 0 { return rc; }
     0
 }
 """

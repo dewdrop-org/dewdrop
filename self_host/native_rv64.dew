@@ -296,7 +296,7 @@ fn rv_est_row_bytes(tape: Words, s: U32, rvv_on: Bool) -> U32 {
         return 112u32 + rv_est_arg_count(tape, tape[s + 2]) * 40u32;
     }
     if packed_mem_op(sop) { return 300u32; }
-    if vector_opcode(sop) || (sop >= 595 && sop <= OP_VEC_PERM4) { return 240u32; }
+    if vector_opcode(sop) || packed_128_op(sop) || (sop >= 595 && sop <= OP_VEC_PERM4) { return 240u32; }
     if byte_reduce_opcode(sop) { return 320u32; }
     if sop == OP_OBJECT_ALLOC { return 360u32; }
     if sop == OP_OBJECT_ELIDED { return 64u32; }
@@ -4791,14 +4791,24 @@ fn rv_emit_packed_mem_hoisted(code: Words, tape: Words, probes: Words, stubs: Wo
     let slot_home = probes[pi + 3];
     let aux_home = probes[pi + 4];
     let op = tape[row];
-    let is_store = op >= 592;
-    let span: U32 = match op { 590, 593 => 4; 591, 594 => 8; _ => 1 };
+    let is_128 = packed_128_op(op);
+    let is_store = packed_store_op(op);
+    let is_f64_128 = op == OP_PACKED_LOAD_F64X2 || op == OP_PACKED_STORE_F64X2;
+    let is_u32_128 = op == OP_PACKED_LOAD_U32X4 || op == OP_PACKED_STORE_U32X4;
+    let scale = if is_f64_128 { 3u32 } else if is_u32_128 { 2u32 } else { 0u32 };
+    let span: U32 = match op {
+        OP_PACKED_LOAD_F64X2, OP_PACKED_STORE_F64X2 => 2;
+        OP_PACKED_LOAD_U32X4, OP_PACKED_STORE_U32X4, OP_PACKED_LOAD_U32, OP_PACKED_STORE_U32 => 4;
+        OP_PACKED_LOAD_U64, OP_PACKED_STORE_U64 => 8;
+        OP_PACKED_LOAD_U8X16, OP_PACKED_STORE_U8X16 => 16;
+        _ => 1
+    };
     let ro = (pflags & 6) != 0;
     let a1_node = tape[tape[row + 2] + 2];
     let arg1 = unalias(tape, tape[a1_node + 1]);
     var idx_r = 10u32;
     var val_r = 12u32;
-    if is_store {
+    if is_store && !is_128 {
         let arg2 = unalias(tape, tape[tape[a1_node + 2] + 1]);
         val_r = rv_rc_peek_reg(code, tape, arg2, prior, rc);
         idx_r = rv_rc_peek_reg(code, tape, arg1, prior, rc);
@@ -4812,13 +4822,14 @@ fn rv_emit_packed_mem_hoisted(code: Words, tape: Words, probes: Words, stubs: Wo
         idx_r = rv_rc_peek_reg(code, tape, arg1, prior, rc);
         if idx_r == 32 { idx_r = rv_rc_operand(code, tape, u32_pair(arg1, prior), rc, 10u32 | (32u32 << 8) | (32u32 << 16)); }
     }
-    let avoid_v = if is_store { val_r } else { 32u32 };
+    let avoid_v = if is_store && !is_128 { val_r } else { 32u32 };
     let avoid_iv = (idx_r << 8) | (avoid_v << 16);
     var base_r = 5u32;
     if ro {
         if !bounds_elided {
             let len_r = rv_rc_load_home(code, rc, aux_home, false, 5u32 | avoid_iv);
-            rv_i(code, 3, len_r, 1, 5, 19); // slli t0, len_r, 3 (len_bytes)
+            if is_128 { rv_zext_w(code, 5, len_r); }
+            else { rv_i(code, 3, len_r, 1, 5, 19); } // slli t0, len_r, 3 (len_bytes)
             var jae_pos = 0u32;
             let short_br = rv_can_short_stub(code, tape, row, probes, rc);
             if span == 1 {
@@ -4844,9 +4855,14 @@ fn rv_emit_packed_mem_hoisted(code: Words, tape: Words, probes: Words, stubs: Wo
         base_r = rv_rc_load_home(code, rc, slot_home, true, 5u32 | avoid_iv);
     } else {
         let slot_r = rv_rc_load_home(code, rc, slot_home, true, 29u32 | avoid_iv);
-        rv_i(code, 0, slot_r, 2, 5, 3); // lw t0, 0(slot_r)
-        rv_i(code, 1, 5, 5, 5, 27);     // srliw t0, t0, 1
-        rv_i(code, 3, 5, 1, 5, 19);     // slli t0, t0, 3
+        if is_128 {
+            rv_i(code, 0, slot_r, 6, 5, 3); // lwu t0, 0(slot_r)
+            if is_f64_128 { rv_i(code, 1, 5, 5, 5, 19); } // srli t0, t0, 1
+        } else {
+            rv_i(code, 0, slot_r, 2, 5, 3); // lw t0, 0(slot_r)
+            rv_i(code, 1, 5, 5, 5, 27);     // srliw t0, t0, 1
+            rv_i(code, 3, 5, 1, 5, 19);     // slli t0, t0, 3
+        }
         var jae_pos = 0u32;
         let short_br = rv_can_short_stub(code, tape, row, probes, rc);
         if span == 1 {
@@ -4871,6 +4887,29 @@ fn rv_emit_packed_mem_hoisted(code: Words, tape: Words, probes: Words, stubs: Wo
         rv_i(code, 16, slot_r, 3, 5, 3); // ld t0, 16(slot_r)
         base_r = 5;
     }
+    if is_128 {
+        if is_store {
+            let vnode = unalias(tape, tape[tape[a1_node + 2] + 1]);
+            let vhome = tape[vnode + 5];
+            let vreg = if vhome >= HOME_XMM_TAG { rv_vreg(vhome & 31) } else { native_vector_read(code, tape, vnode, 0); 1u32 };
+            rv_zext_w(code, 29, idx_r);
+            if scale != 0 { rv_i(code, scale, 29, 1, 29, 19); } // slli t4, t4, scale
+            rv_r(code, 0, 29, base_r, 0, (29u32 << 7) | 51u32); // add t4, base_r, t4
+            rv_vshape(code, 0);
+            rv_word(code, 33554471u32 | (29u32 << 15) | (vreg << 7)); // vse8.v vreg, (t4)
+            return false;
+        }
+        rv_zext_w(code, 29, idx_r);
+        if scale != 0 { rv_i(code, scale, 29, 1, 29, 19); } // slli t4, t4, scale
+        rv_r(code, 0, 29, base_r, 0, (29u32 << 7) | 51u32); // add t4, base_r, t4
+        let used = tape[row + 3];
+        let dhome = tape[row + 5];
+        let dreg = if used != 0 && dhome >= HOME_XMM_TAG { rv_vreg(dhome & 31) } else { 1u32 };
+        rv_vshape(code, 0);
+        rv_word(code, 33554439u32 | (29u32 << 15) | (dreg << 7)); // vle8.v dreg, (t4)
+        if used != 0 && dhome < HOME_XMM_TAG { native_vector_slot(code, 0, dhome, false); }
+        return false;
+    }
     if is_store {
         rv_packed_scalar_mem(code, op, base_r, idx_r, val_r);
         return false;
@@ -4886,27 +4925,42 @@ fn rv_emit_packed_mem_hoisted(code: Words, tape: Words, probes: Words, stubs: Wo
 
 fn rv_emit_packed_mem_unhoisted(code: Words, tape: Words, row: U32, fixups: Words, flags: U64, guard_exits: Words) -> Bool {
     let op = tape[row];
-    let is_store = op >= 592;
-    let span: U32 = match op { 590, 593 => 4; 591, 594 => 8; _ => 1 };
+    let is_128 = packed_128_op(op);
+    let is_store = packed_store_op(op);
+    let is_f64_128 = op == OP_PACKED_LOAD_F64X2 || op == OP_PACKED_STORE_F64X2;
+    let is_u32_128 = op == OP_PACKED_LOAD_U32X4 || op == OP_PACKED_STORE_U32X4;
+    let scale = if is_f64_128 { 3u32 } else if is_u32_128 { 2u32 } else { 0u32 };
+    let span: U32 = match op {
+        OP_PACKED_LOAD_F64X2, OP_PACKED_STORE_F64X2 => 2;
+        OP_PACKED_LOAD_U32X4, OP_PACKED_STORE_U32X4, OP_PACKED_LOAD_U32, OP_PACKED_STORE_U32 => 4;
+        OP_PACKED_LOAD_U64, OP_PACKED_STORE_U64 => 8;
+        OP_PACKED_LOAD_U8X16, OP_PACKED_STORE_U8X16 => 16;
+        _ => 1
+    };
     let a0_node = tape[row + 2];
     let arr = unalias(tape, tape[a0_node + 1]);
     let a1_node = tape[a0_node + 2];
     let arg1 = unalias(tape, tape[a1_node + 1]);
     let is_view = array_view(tape[arr + 6]);
     native_read(code, tape, arr, 10);
-    native_service(code, fixups, flags, if is_view { 38u32 } else { 37u32 });
+    native_service(code, fixups, flags, if is_view { SVC_VIEW_SLOT } else { SVC_ARRAY_SLOT });
     rv_i(code, 4080, 2, 0, 2, 19); // addi sp, sp, -16
     rv_s(code, 0, 10, 2, 3);       // sd a0, 0(sp)
     native_read(code, tape, arg1, 10);
-    if is_store {
+    if is_store && !is_128 {
         let arg2 = unalias(tape, tape[tape[a1_node + 2] + 1]);
         native_read(code, tape, arg2, 12);
     }
     rv_i(code, 0, 2, 3, 29, 3);    // ld t4, 0(sp)
     rv_i(code, 16, 2, 0, 2, 19);   // addi sp, sp, 16
-    rv_i(code, 0, 29, 2, 5, 3);    // lw t0, 0(t4)
-    rv_i(code, 1, 5, 5, 5, 27);    // srliw t0, t0, 1
-    rv_i(code, 3, 5, 1, 5, 19);    // slli t0, t0, 3
+    if is_128 {
+        rv_i(code, 0, 29, 6, 5, 3); // lwu t0, 0(t4)
+        if is_f64_128 { rv_i(code, 1, 5, 5, 5, 19); } // srli t0, t0, 1
+    } else {
+        rv_i(code, 0, 29, 2, 5, 3);    // lw t0, 0(t4)
+        rv_i(code, 1, 5, 5, 5, 27);    // srliw t0, t0, 1
+        rv_i(code, 3, 5, 1, 5, 19);    // slli t0, t0, 3
+    }
     var jae_pos = 0u32;
     if span == 1 {
         rv_branch_cond_regs(code, 130, 10, 5, 8, false);
@@ -4919,6 +4973,31 @@ fn rv_emit_packed_mem_unhoisted(code: Words, tape: Words, row: U32, fixups: Word
         jae_pos = rv_word(code, 111u32);
     }
     rv_i(code, 16, 29, 3, 5, 3);   // ld t0, 16(t4) (data_ptr)
+    if is_128 {
+        if is_store {
+            let vnode = unalias(tape, tape[tape[a1_node + 2] + 1]);
+            let vhome = tape[vnode + 5];
+            let vreg = if vhome >= HOME_XMM_TAG { rv_vreg(vhome & 31) } else { native_vector_read(code, tape, vnode, 0); 1u32 };
+            rv_zext_w(code, 29, 10);
+            if scale != 0 { rv_i(code, scale, 29, 1, 29, 19); } // slli t4, t4, scale
+            rv_r(code, 0, 29, 5, 0, (29u32 << 7) | 51u32); // add t4, t0, t4
+            rv_vshape(code, 0);
+            rv_word(code, 33554471u32 | (29u32 << 15) | (vreg << 7)); // vse8.v vreg, (t4)
+        } else {
+            rv_zext_w(code, 29, 10);
+            if scale != 0 { rv_i(code, scale, 29, 1, 29, 19); } // slli t4, t4, scale
+            rv_r(code, 0, 29, 5, 0, (29u32 << 7) | 51u32); // add t4, t0, t4
+            let used = tape[row + 3];
+            let dhome = tape[row + 5];
+            let dreg = if used != 0 && dhome >= HOME_XMM_TAG { rv_vreg(dhome & 31) } else { 1u32 };
+            rv_vshape(code, 0);
+            rv_word(code, 33554439u32 | (29u32 << 15) | (dreg << 7)); // vle8.v dreg, (t4)
+            if used != 0 && dhome < HOME_XMM_TAG { native_vector_slot(code, 0, dhome, false); }
+        }
+        guard_exits.push(jae_pos);
+        guard_exits.push(GUARD_REASON_BOUNDS);
+        return false;
+    }
     rv_packed_scalar_mem(code, op, 5, 10, if is_store { 12u32 } else { 10u32 });
     if !is_store && tape[row + 3] != 0 && tape[row + 5] != 0 {
         native_slot(code, 10, tape[row + 5], false, true);

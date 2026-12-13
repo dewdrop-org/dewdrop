@@ -234,7 +234,8 @@ fn native_vector_horizon(tape: Words, spills: Words, module: Words, rv: Bool) ->
         // An RV64 call with >8 vector arguments writes v16..v23, so inputs must be spilled.
         if foreign || wide_rv_call { next_call = row - 1; }
         else if op == 4 || op == 6 || op == 8 || op == 18 || op == 28 ||
-            native_call_like_op(op) || active_memory_op(tape, row, op) {
+            native_call_like_op(op) || active_memory_op(tape, row, op) ||
+            (packed_mem_op(op) && (tape[row + 1] & RUNTIME_SVC_HOISTED_BIT) == 0) {
             next_call = row;
         }
     }
@@ -659,6 +660,7 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
             let signed_int_lt = sop == 524 && (sty == 33 || sty == 35 || sty == 37 || sty == 39 || sty == 45);
             if ((sop == 524 || sop == 525) && sty != 42 && sty != 43 && sty != 48 && !signed_int_lt) ||
                 (sop == OP_VEC_REPLACE && sty == 47) ||
+                sop == OP_VEC_SHUFFLE || sop == OP_VEC_SELECT ||
                 sop == OP_VEC_FMADD || sop == OP_VEC_FNMADD || sop == OP_VEC_FMSUB {
                 if min_base < 3u32 { min_base = 3u32; }
             }
@@ -1672,11 +1674,175 @@ fn x86_emit_vec_rotl_shift(code: Words, sflag: U32, dreg: U32, sreg: U32, imm_wi
     }
 }
 
-fn arm_vector_instruction_direct(code: Words, tape: Words, row: U32, op: U32, shape: U32, lane_log: U32) -> U32 {
+fn vec_shuffle_byte_qwords(mask: U32, lanes: U32, lane_log: U32, mode: U32, out_q: Words) -> U32 {
+    // mode 0: combined 0..31 byte indices (AArch64 2-reg TBL)
+    // mode 1: 0..15 for lanes from a, 0x80 for lanes from b (x86 VPSHUFB)
+    // mode 2: 0..15 for lanes from b, 0x80 for lanes from a (x86 VPSHUFB)
+    // mode 3: 0..15 for lanes from a, 0 for lanes from b (RVV vrgather)
+    // mode 4: 0..15 for lanes from b, 0 for lanes from a (RVV vrgather)
+    // Returns 16-bit bitmask of output bytes sourced from b.
+    let width = 1u32 << lane_log;
+    var lo = 0u64;
+    var hi = 0u64;
+    var b_mask = 0u32;
+    var k = 0u32;
+    while k < lanes {
+        let src_l = (mask >> (k << 2)) & 15u32;
+        let from_b = src_l >= lanes;
+        let local_l = if from_b { src_l - lanes } else { src_l };
+        var bi = 0u32;
+        while bi < width {
+            let dst_b = (k << lane_log) + bi;
+            if from_b { b_mask = b_mask | (1u32 << dst_b); }
+            let byte_v: U32 = if mode == 0 {
+                (src_l << lane_log) + bi
+            } else if mode == 1 {
+                if from_b { 128u32 } else { (local_l << lane_log) + bi }
+            } else if mode == 2 {
+                if from_b { (local_l << lane_log) + bi } else { 128u32 }
+            } else if mode == 3 {
+                if from_b { 0u32 } else { (local_l << lane_log) + bi }
+            } else {
+                if from_b { (local_l << lane_log) + bi } else { 0u32 }
+            };
+            let bv64 = u32_pair(byte_v, 0);
+            if dst_b < 8 { lo = lo | (bv64 << u32_pair(dst_b << 3, 0)); }
+            else { hi = hi | (bv64 << u32_pair((dst_b - 8) << 3, 0)); }
+            bi = bi + 1;
+        }
+        k = k + 1;
+    }
+    out_q[0] = u32_low(lo);
+    out_q[1] = u32_high(lo);
+    out_q[2] = u32_low(hi);
+    out_q[3] = u32_high(hi);
+    b_mask
+}
+
+recursive fn x86_mask_is_lane_uniform_depth(tape: Words, node: U32, shape: U32, depth: U32) -> Bool {
+    if depth == 0 { return false; }
+    let u = unalias(tape, node);
+    if u < TAPE_FIRST_ROW { return false; }
+    let op = tape[u];
+    let ty = tape[u + 6];
+    if (op == OP_VEC_CMPEQ || op == OP_VEC_LT || op == OP_VEC_LE) && lane_size(ty) >= lane_size(shape) {
+        return true;
+    }
+    if op == OP_VEC_REINTERPRET {
+        return x86_mask_is_lane_uniform_depth(tape, tape[u + 1], shape, depth - 1);
+    }
+    if op == OP_VEC_SPLAT {
+        let sc = unalias(tape, tape[u + 1]);
+        if tape[sc] == OP_CONST {
+            let bits = constant_bits_at(tape, sc);
+            if bits == 0u64 { return true; }
+            if ty == TY_F16X8 { return false; }
+            let llog = lane_size(ty);
+            if llog == 0 { return (bits & 255u64) == 255u64; }
+            if llog == 1 { return (bits & 65535u64) == 65535u64; }
+            if llog == 2 { return (bits & 4294967295u64) == 4294967295u64; }
+            return bits == U64_MAX;
+        }
+        return false;
+    }
+    if op >= OP_VEC_AND && op <= OP_VEC_ANDNOT {
+        return x86_mask_is_lane_uniform_depth(tape, tape[u + 1], shape, depth - 1) &&
+            x86_mask_is_lane_uniform_depth(tape, tape[u + 2], shape, depth - 1);
+    }
+    false
+}
+
+fn x86_load_const128_xmm(code: Words, reg: U32, lo: U64, hi: U64) -> Unit {
+    x86_stack_adjust(code, 16, false);
+    x86_immediate(code, 0, lo, true);
+    code_bytes(code, 0x24048948u32, 4); // mov %rax, (%rsp)
+    x86_immediate(code, 0, hi, true);
+    code_bytes(code, 0x24448948u32, 4); code_bytes(code, 8, 1); // mov %rax, 8(%rsp)
+    x86_vex_vec_rsp(code, reg, 0, true, false);
+    x86_stack_adjust(code, 16, true);
+}
+
+fn rv_load_const128_vreg(code: Words, vreg: U32, lo: U64, hi: U64) -> Unit {
+    rv_i(code, 4080, 2, 0, 2, 19); // addi sp, sp, -16
+    rv_immediate(code, 5, lo, true);
+    rv_s(code, 0, 5, 2, 3);        // sd t0, 0(sp)
+    rv_immediate(code, 5, hi, true);
+    rv_s(code, 8, 5, 2, 3);        // sd t0, 8(sp)
+    rv_vshape(code, 0);
+    rv_word(code, 33554439u32 | (2u32 << 15) | (vreg << 7)); // vle8.v vreg, (sp)
+    rv_i(code, 16, 2, 0, 2, 19);   // addi sp, sp, 16
+}
+
+fn arm_vector_instruction_direct(code: Words, tape: Words, row: U32, op: U32, shape: U32, imms: Words) -> U32 {
+    let lane_log = lane_size(shape);
+    if op == OP_VEC_SELECT {
+        let dhome = tape[row + 5];
+        let dreg = if dhome >= HOME_XMM_TAG && tape[row + 3] != 0 { dhome & 31 } else { 0u32 };
+        let ret_ok = if dreg != 0 { 1u32 } else { 0u32 };
+        let l0 = tape[row + 2];
+        let l1 = tape[l0 + 2];
+        let l2 = tape[l1 + 2];
+        let vm = unalias(tape, tape[l0 + 1]);
+        let vt = unalias(tape, tape[l1 + 1]);
+        let vf = unalias(tape, tape[l2 + 1]);
+        let mh = tape[vm + 5];
+        let th = tape[vt + 5];
+        let fh = tape[vf + 5];
+        let mreg = if mh >= HOME_XMM_TAG { mh & 31 } else { native_vector_read(code, tape, vm, 0); 0u32 };
+        let treg = if th >= HOME_XMM_TAG { th & 31 } else if vt == vm { mreg } else { native_vector_read(code, tape, vt, 1); 1u32 };
+        let freg = if fh >= HOME_XMM_TAG { fh & 31 } else if vf == vm { mreg } else if vf == vt { treg } else { native_vector_read(code, tape, vf, 2); 2u32 };
+        if dreg == freg && dreg != treg && dreg != mreg {
+            arm_word(code, 0x6EA01C00u32 | (mreg << 16) | (treg << 5) | dreg); // bit vD.16b, vT.16b, vM.16b
+            return ret_ok;
+        }
+        if dreg == treg && dreg != freg && dreg != mreg {
+            arm_word(code, 0x6EE01C00u32 | (mreg << 16) | (freg << 5) | dreg); // bif vD.16b, vF.16b, vM.16b
+            return ret_ok;
+        }
+        if dreg == mreg {
+            arm_word(code, 0x6E601C00u32 | (freg << 16) | (treg << 5) | dreg); // bsl vD.16b, vT.16b, vF.16b
+            return ret_ok;
+        }
+        if dreg != treg && dreg != freg {
+            native_vector_move(code, dreg, mreg);
+            arm_word(code, 0x6E601C00u32 | (freg << 16) | (treg << 5) | dreg); // bsl vD.16b, vT.16b, vF.16b
+            return ret_ok;
+        }
+        native_vector_move(code, 3, mreg);
+        arm_word(code, 0x6E601C00u32 | (freg << 16) | (treg << 5) | 3u32); // bsl v3.16b, vT.16b, vF.16b
+        native_vector_move(code, dreg, 3);
+        return ret_ok;
+    }
     let source = unalias(tape, tape[row + 1]);
     let dhome = tape[row + 5];
     let dreg = if dhome >= HOME_XMM_TAG && tape[row + 3] != 0 { dhome & 31 } else { 0u32 };
     let ret_ok = if dreg != 0 { 1u32 } else { 0u32 };
+    if op == OP_VEC_SHUFFLE {
+        let right = unalias(tape, tape[row + 2]);
+        let lhome = tape[source + 5];
+        let rhome = tape[right + 5];
+        let lreg = if lhome >= HOME_XMM_TAG { lhome & 31 } else { native_vector_read(code, tape, source, 0); 0u32 };
+        let rreg = if rhome >= HOME_XMM_TAG { rhome & 31 } else if right == source { lreg } else { native_vector_read(code, tape, right, 1); 1u32 };
+        if lane_log == 0 {
+            arm_word(code, 0x4E000000u32 | (rreg << 16) | (lreg << 5) | dreg); // tbl vD.16b, {vL.16b}, vR.16b
+            return ret_ok;
+        }
+        let smask = tape_imm_lookup(imms, row);
+        let qbuf: Array<U32> = [0, 0, 0, 0];
+        let b_mask = vec_shuffle_byte_qwords(smask, vector_lanes(shape), lane_log, 0, &qbuf);
+        arm_immediate(code, 16, u32_pair(qbuf[0], qbuf[1]), true);
+        arm_immediate(code, 17, u32_pair(qbuf[2], qbuf[3]), true);
+        arm_word(code, 0x9E670000u32 | (16u32 << 5) | 2u32); // fmov d2, x16
+        arm_word(code, 0x4E181C00u32 | (17u32 << 5) | 2u32); // mov v2.d[1], x17
+        if b_mask == 0 {
+            arm_word(code, 0x4E000000u32 | (2u32 << 16) | (lreg << 5) | dreg); // tbl vD.16b, {vL.16b}, v2.16b
+            return ret_ok;
+        }
+        if lreg != 0 { native_vector_move(code, 0, lreg); }
+        if rreg != 1 { native_vector_move(code, 1, rreg); }
+        arm_word(code, 0x4E002000u32 | (2u32 << 16) | (0u32 << 5) | dreg); // tbl vD.16b, {v0.16b, v1.16b}, v2.16b
+        return ret_ok;
+    }
     if op == 513 {
         let shome = tape[source + 5];
         if dreg != 0 && shome >= HOME_XMM_TAG && (shome & 31) == dreg { return 1; }
@@ -1794,15 +1960,241 @@ fn arm_vector_instruction_direct(code: Words, tape: Words, row: U32, op: U32, sh
 }
 
 fn native_vector_instruction(code: Words, tape: Words, row: U32, op: U32, fixups: Words, imms: Words) -> U32 {
-    let source = unalias(tape, tape[row + 1]);
-    let shape = if op == OP_VEC_SPLAT { tape[row + 6] } else { tape[source + 6] };
+    let source = if op == OP_VEC_SELECT { 0u32 } else { unalias(tape, tape[row + 1]) };
+    let shape = if op == OP_VEC_SPLAT || op == OP_VEC_SELECT { tape[row + 6] } else { tape[source + 6] };
     let lane_log = lane_size(shape);
     if arm_target(code) && !arm_win(code) {
-        let arm_res = arm_vector_instruction_direct(code, tape, row, op, shape, lane_log);
+        let arm_res = arm_vector_instruction_direct(code, tape, row, op, shape, imms);
         if arm_res != 2 { return arm_res; }
     }
     let v3 = x86_v3(code);
     let allow_rip = v3 && !debug_tape_preserved(tape);
+    if op == OP_VEC_SELECT {
+        let l0 = tape[row + 2];
+        let l1 = tape[l0 + 2];
+        let l2 = tape[l1 + 2];
+        let vm = unalias(tape, tape[l0 + 1]);
+        let vt = unalias(tape, tape[l1 + 1]);
+        let vf = unalias(tape, tape[l2 + 1]);
+        if rv_target(code) {
+            native_vector_read(code, tape, vm, 0); // v1 = mask
+            native_vector_read(code, tape, vt, 1); // v2 = true
+            native_vector_read(code, tape, vf, 2); // v3 = false
+            rv_vshape(code, 0);
+            rv_vop(code, 9, 0, 4, 2, 1);   // vand.vv v4, v2, v1
+            rv_vop(code, 11, 3, 5, 1, 31); // vnot.v v5, v1
+            rv_vop(code, 9, 0, 5, 3, 5);   // vand.vv v5, v3, v5
+            rv_vop(code, 10, 0, 1, 4, 5);  // vor.vv v1, v4, v5
+            return 0;
+        }
+        if arm_target(code) {
+            native_vector_read(code, tape, vm, 0);
+            native_vector_read(code, tape, vt, 1);
+            native_vector_read(code, tape, vf, 2);
+            arm_word(code, 0x6E601C00u32 | (2u32 << 16) | (1u32 << 5) | 0u32); // bsl v0.16b, v1.16b, v2.16b
+            return 0;
+        }
+        if v3 {
+            let ymm = wide_vector_type(shape);
+            let lbit = if ymm { X86_VEX_L256 } else { 0u32 };
+            let dhome = tape[row + 5];
+            let dreg = if dhome >= HOME_XMM_TAG && tape[row + 3] != 0 { dhome & 31 } else { 0u32 };
+            let mh = tape[vm + 5];
+            let th = tape[vt + 5];
+            let fh = tape[vf + 5];
+            let mreg = if mh >= HOME_XMM_TAG { mh & 31 } else { native_vector_read_rip(code, fixups, tape, vm, 0); 0u32 };
+            let treg = if th >= HOME_XMM_TAG { th & 31 } else if vt == vm { mreg } else { native_vector_read_rip(code, fixups, tape, vt, 1); 1u32 };
+            let freg = if fh >= HOME_XMM_TAG { fh & 31 } else if vf == vm { mreg } else if vf == vt { treg } else { native_vector_read_rip(code, fixups, tape, vf, 2); 2u32 };
+            if vt == vf {
+                if dreg != treg {
+                    x86_vex_vec_bin(code, x86_vex_spec(X86_VEX_MAP_0F, lbit | X86_VEX_PP_66, 235), dreg, treg, treg);
+                }
+            } else if x86_mask_is_lane_uniform_depth(tape, vm, shape, 8) {
+                let kind: U32 = if lane_log == 3 { 2u32 } else if lane_log == 2 { 1u32 } else { 0u32 };
+                let kf = kind | (if ymm { 4u32 } else { 0u32 });
+                x86_vex_vblendv_reg(code, kf, dreg, freg, treg, mreg);
+            } else {
+                x86_vex_vec_bin(code, x86_vex_spec(X86_VEX_MAP_0F, lbit | X86_VEX_PP_66, 219), 1, treg, mreg); // vpand
+                x86_vex_vec_bin(code, x86_vex_spec(X86_VEX_MAP_0F, lbit | X86_VEX_PP_66, 223), 2, mreg, freg); // vpandn (~m & f)
+                x86_vex_vec_bin(code, x86_vex_spec(X86_VEX_MAP_0F, lbit | X86_VEX_PP_66, 235), dreg, 1, 2);    // vpor
+            }
+            return if dreg != 0 { 1u32 } else { 0u32 };
+        }
+        // Baseline x86-64 SSE2 bitwise select
+        native_vector_read(code, tape, vm, 0);
+        native_vector_read(code, tape, vt, 1);
+        native_vector_read(code, tape, vf, 2);
+        x86_vector_reg(code, 102, 219, 1, 0); // pand xmm1, xmm0 (t & m)
+        x86_vector_reg(code, 102, 223, 0, 2); // pandn xmm0, xmm2 (~m & f)
+        x86_vector_reg(code, 102, 235, 0, 1); // por xmm0, xmm1
+        return 0;
+    }
+    if op == OP_VEC_SHUFFLE {
+        let right = unalias(tape, tape[row + 2]);
+        let smask = tape_imm_lookup(imms, row);
+        if rv_target(code) {
+            native_vector_read(code, tape, source, 0); // v1 = a
+            native_vector_read(code, tape, right, 1);  // v2 = b
+            rv_vshape(code, 0);
+            if lane_log == 0 {
+                rv_vop(code, 12, 0, 3, 1, 2);        // vrgather.vv v3, v1, v2
+                rv_vop(code, 28, 3, 0, 2, 15);       // vmsleu.vi v0, v2, 15
+                rv_vop(code, 23, 3, 4, 0, 0);        // vmv.v.i v4, 0
+                rv_vop_masked(code, 23, 0, 1, 4, 3); // vmerge.vvm v1, v4, v3, v0
+                return 0;
+            }
+            let lanes = vector_lanes(shape);
+            let qbuf: Array<U32> = [0, 0, 0, 0];
+            let b_mask = vec_shuffle_byte_qwords(smask, lanes, lane_log, 3, &qbuf);
+            rv_load_const128_vreg(code, 3, u32_pair(qbuf[0], qbuf[1]), u32_pair(qbuf[2], qbuf[3]));
+            rv_vop(code, 12, 0, 4, 1, 3); // vrgather.vv v4, v1, v3
+            if b_mask == 0 {
+                rv_vop(code, 23, 0, 1, 0, 4); // vmv.v.v v1, v4
+                return 0;
+            }
+            let _ = vec_shuffle_byte_qwords(smask, lanes, lane_log, 4, &qbuf);
+            rv_load_const128_vreg(code, 3, u32_pair(qbuf[0], qbuf[1]), u32_pair(qbuf[2], qbuf[3]));
+            rv_vop(code, 12, 0, 5, 2, 3); // vrgather.vv v5, v2, v3
+            rv_immediate(code, 5, u32_pair(b_mask, 0), false);
+            rv_word(code, 3431002199u32); // vsetivli x0, 1, e16, m1, ta, ma
+            rv_vop(code, 16, 6, 0, 0, 5); // vmv.s.x v0, t0
+            rv_vshape(code, 0);
+            rv_vop_masked(code, 23, 0, 1, 4, 5); // vmerge.vvm v1, v4, v5, v0
+            return 0;
+        }
+        if arm_target(code) {
+            native_vector_read(code, tape, source, 0);
+            native_vector_read(code, tape, right, 1);
+            if lane_log == 0 {
+                arm_word(code, 0x4E000000u32 | (1u32 << 16) | (0u32 << 5) | 0u32); // tbl v0.16b, {v0.16b}, v1.16b
+                return 0;
+            }
+            let qbuf: Array<U32> = [0, 0, 0, 0];
+            let _ = vec_shuffle_byte_qwords(smask, vector_lanes(shape), lane_log, 0, &qbuf);
+            arm_immediate(code, 16, u32_pair(qbuf[0], qbuf[1]), true);
+            arm_immediate(code, 17, u32_pair(qbuf[2], qbuf[3]), true);
+            arm_word(code, 0x9E670000u32 | (16u32 << 5) | 2u32); // fmov d2, x16
+            arm_word(code, 0x4E181C00u32 | (17u32 << 5) | 2u32); // mov v2.d[1], x17
+            arm_word(code, 0x4E002000u32 | (2u32 << 16) | (0u32 << 5) | 0u32); // tbl v0.16b, {v0.16b, v1.16b}, v2.16b
+            return 0;
+        }
+        if v3 {
+            let dhome = tape[row + 5];
+            let dreg = if dhome >= HOME_XMM_TAG && tape[row + 3] != 0 { dhome & 31 } else { 0u32 };
+            let lhome = tape[source + 5];
+            let rhome = tape[right + 5];
+            let lreg = if lhome >= HOME_XMM_TAG { lhome & 31 } else { native_vector_read_rip(code, fixups, tape, source, 0); 0u32 };
+            let rreg = if rhome >= HOME_XMM_TAG { rhome & 31 } else if right == source { lreg } else { native_vector_read_rip(code, fixups, tape, right, 1); 1u32 };
+            if lane_log == 0 {
+                // Saturating add 0x70 maps idx in 16..127 to >= 0x80 (zeroed by vpshufb), preserving 0..15 low nibbles!
+                x86_immediate(code, 0, 0x70707070u64, false);
+                x86_fp_move(code, 2, 0, true, false);
+                x86_vex_vpshufd128(code, 2, 2, 0);
+                x86_vex_vpaddusb128(code, 2, rreg, 2);
+                x86_vex_vpshufb128(code, dreg, lreg, 2);
+                return if dreg != 0 { 1u32 } else { 0u32 };
+            }
+            if lane_log == 3 {
+                let l0 = smask & 15u32;
+                let l1 = (smask >> 4) & 15u32;
+                if l0 < 2 && l1 < 2 { x86_vex_vpermilpd_ri(code, dreg, lreg, l0 | (l1 << 1)); }
+                else if l0 >= 2 && l1 >= 2 { x86_vex_vpermilpd_ri(code, dreg, rreg, (l0 - 2) | ((l1 - 2) << 1)); }
+                else if l0 < 2 { x86_vex_vshufpd_rri(code, dreg, lreg, rreg, l0 | ((l1 - 2) << 1)); }
+                else { x86_vex_vshufpd_rri(code, dreg, rreg, lreg, (l0 - 2) | (l1 << 1)); }
+                return if dreg != 0 { 1u32 } else { 0u32 };
+            }
+            if lane_log == 2 {
+                let l0 = smask & 15u32;
+                let l1 = (smask >> 4) & 15u32;
+                let l2 = (smask >> 8) & 15u32;
+                let l3 = (smask >> 12) & 15u32;
+                if l0 < 4 && l1 < 4 && l2 < 4 && l3 < 4 {
+                    x86_vex_vpshufd128(code, dreg, lreg, l0 | (l1 << 2) | (l2 << 4) | (l3 << 6));
+                } else if l0 >= 4 && l1 >= 4 && l2 >= 4 && l3 >= 4 {
+                    x86_vex_vpshufd128(code, dreg, rreg, (l0 - 4) | ((l1 - 4) << 2) | ((l2 - 4) << 4) | ((l3 - 4) << 6));
+                } else if l0 < 4 && l1 < 4 && l2 >= 4 && l3 >= 4 {
+                    x86_vex_vshufps_rri(code, dreg, lreg, rreg, l0 | (l1 << 2) | ((l2 - 4) << 4) | ((l3 - 4) << 6));
+                } else {
+                    let ia = (if l0 < 4 { l0 } else { 0u32 }) | ((if l1 < 4 { l1 } else { 0u32 }) << 2) |
+                        ((if l2 < 4 { l2 } else { 0u32 }) << 4) | ((if l3 < 4 { l3 } else { 0u32 }) << 6);
+                    let ib = (if l0 >= 4 { l0 - 4 } else { 0u32 }) | ((if l1 >= 4 { l1 - 4 } else { 0u32 }) << 2) |
+                        ((if l2 >= 4 { l2 - 4 } else { 0u32 }) << 4) | ((if l3 >= 4 { l3 - 4 } else { 0u32 }) << 6);
+                    let bm = (if l0 >= 4 { 1u32 } else { 0u32 }) | (if l1 >= 4 { 2u32 } else { 0u32 }) |
+                        (if l2 >= 4 { 4u32 } else { 0u32 }) | (if l3 >= 4 { 8u32 } else { 0u32 });
+                    x86_vex_vpshufd128(code, 2, lreg, ia);
+                    x86_vex_vpshufd128(code, 1, rreg, ib);
+                    x86_vex_vpblendd128(code, dreg, 2, 1, bm);
+                }
+                return if dreg != 0 { 1u32 } else { 0u32 };
+            }
+            // lane_log == 1 (I16x8 / U16x8) via vpshufb
+            let qbuf: Array<U32> = [0, 0, 0, 0];
+            let b_mask = vec_shuffle_byte_qwords(smask, 8, 1, 1, &qbuf);
+            if b_mask == 0 {
+                x86_load_const128_xmm(code, 2, u32_pair(qbuf[0], qbuf[1]), u32_pair(qbuf[2], qbuf[3]));
+                x86_vex_vpshufb128(code, dreg, lreg, 2);
+                return if dreg != 0 { 1u32 } else { 0u32 };
+            }
+            if b_mask == 65535u32 {
+                let _ = vec_shuffle_byte_qwords(smask, 8, 1, 2, &qbuf);
+                x86_load_const128_xmm(code, 2, u32_pair(qbuf[0], qbuf[1]), u32_pair(qbuf[2], qbuf[3]));
+                x86_vex_vpshufb128(code, dreg, rreg, 2);
+                return if dreg != 0 { 1u32 } else { 0u32 };
+            }
+            x86_load_const128_xmm(code, 2, u32_pair(qbuf[0], qbuf[1]), u32_pair(qbuf[2], qbuf[3]));
+            x86_vex_vpshufb128(code, 2, lreg, 2);
+            let rreg_b = if rreg == 0 { native_vector_move(code, 1, 0); 1u32 } else { rreg };
+            let _ = vec_shuffle_byte_qwords(smask, 8, 1, 2, &qbuf);
+            x86_load_const128_xmm(code, 0, u32_pair(qbuf[0], qbuf[1]), u32_pair(qbuf[2], qbuf[3]));
+            x86_vex_vpshufb128(code, 1, rreg_b, 0);
+            x86_vex_vec_bin(code, x86_vex_spec(X86_VEX_MAP_0F, X86_VEX_PP_66, 235), dreg, 2, 1);
+            return if dreg != 0 { 1u32 } else { 0u32 };
+        }
+        // Baseline x86-64 SSE2 shuffle/swizzle fallback via 48-byte stack scratch [a:0..15, b:16..31, out:32..47]
+        native_vector_read(code, tape, source, 0);
+        native_vector_read(code, tape, right, 1);
+        x86_stack_adjust(code, 48, false);
+        // movdqu xmm0, [rsp]; movdqu xmm1, [rsp+16]
+        code_bytes(code, 0x7F0FF3u32, 3); code_bytes(code, 0x2404u32, 2);
+        code_bytes(code, 0x7F0FF3u32, 3); code_bytes(code, 0x10244Cu32, 3);
+        if lane_log == 0 {
+            var bi = 0u32;
+            while bi < 16 {
+                // movzbl (16+bi)(%rsp), %eax
+                code_bytes(code, 0x2444B60Fu32, 4); code_bytes(code, 16 + bi, 1);
+                // cmp $16, %eax; jae +6 (zero); movzbl (%rsp,%rax,1), %eax; jmp +2; xor %eax,%eax
+                code_bytes(code, 0x10F883u32, 3); // cmp $16, %eax
+                code_bytes(code, 0x0673u32, 2);   // jae +6 -> xor
+                code_bytes(code, 0x0404B60Fu32, 4); // movzbl (%rsp,%rax,1), %eax
+                code_bytes(code, 0x02EBu32, 2);   // jmp +2
+                code_bytes(code, 0xC031u32, 2);   // xor %eax, %eax
+                // mov %al, (32+bi)(%rsp)
+                code_bytes(code, 0x244488u32, 3); code_bytes(code, 32 + bi, 1);
+                bi = bi + 1;
+            }
+        } else {
+            let lanes = vector_lanes(shape);
+            var k = 0u32;
+            while k < lanes {
+                let src_b = ((smask >> (k << 2)) & 15u32) << lane_log;
+                let dst_b = 32u32 + (k << lane_log);
+                if lane_log == 3 {
+                    code_bytes(code, 0x24448B48u32, 4); code_bytes(code, src_b, 1);
+                    code_bytes(code, 0x24448948u32, 4); code_bytes(code, dst_b, 1);
+                } else if lane_log == 2 {
+                    code_bytes(code, 0x24448Bu32, 3); code_bytes(code, src_b, 1);
+                    code_bytes(code, 0x244489u32, 3); code_bytes(code, dst_b, 1);
+                } else {
+                    code_bytes(code, 0x2444B70Fu32, 4); code_bytes(code, src_b, 1); // movzwl
+                    code_bytes(code, 0x448966u32, 3); code_bytes(code, 0x24u32 | (dst_b << 8), 2); // mov %ax, disp(%rsp)
+                }
+                k = k + 1;
+            }
+        }
+        code_bytes(code, 0x6F0FF3u32, 3); code_bytes(code, 0x202444u32, 3); // movdqu 32(%rsp), %xmm0
+        x86_stack_adjust(code, 48, true);
+        return 0;
+    }
     if op == OP_VEC_SPLAT {
         if allow_rip && tape[source] == OP_CONST && shape != TY_F16X8 {
             let dhome = tape[row + 5];

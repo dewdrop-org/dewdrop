@@ -744,6 +744,68 @@ pub fn check_neg_range(x: U32) -> U32 {
             assert trun.returncode == 70, (case_name, trun.returncode, trun.stdout, trun.stderr)
 
 
+def check_simd_first_class_ops(compiler: Path, work: Path):
+    fixture = ROOT / "fixtures" / "simd-first-class-ops.dew"
+    ir = run_cmd([sys.executable, str(DEW), "dump", "ir", "--compiler", str(compiler), str(fixture)]).stdout
+    check_ir_invariants(ir, expected_stage="pre-lowering")
+    text = ir.decode("utf-8")
+    for token in (
+        "f64x2.shuffle",
+        "u32x4.shuffle",
+        "f32x4.shuffle",
+        "u16x8.shuffle",
+        "u8x16.swizzle",
+        "i8x16.swizzle",
+        "u32x4.select",
+        "f64x2.select",
+        "u8x16.select",
+        "packed.load_f64x2",
+        "packed.store_f64x2",
+        "packed.load_u32x4",
+        "packed.store_u32x4",
+        "packed.load_u8x16",
+        "packed.store_u8x16",
+    ):
+        assert token in text, f"missing {token!r} in IR dump of simd-first-class-ops.dew"
+    # Verify CSE/GVN + identity folding in shuffle_f64x2 (dup merged, [0, 1] folded).
+    m = re.search(r"func shuffle_f64x2\b.*?(?=\nfunc |\Z)", text, re.S)
+    assert m, "missing shuffle_f64x2 in IR dump"
+    fn_text = m.group(0)
+    assert fn_text.count("[1, 0]") == 1, f"expected CSE on f64x2.shuffle [1, 0]:\n{fn_text}"
+    assert "[0, 1]" not in fn_text, f"expected identity f64x2.shuffle [0, 1] folded away:\n{fn_text}"
+
+    # Verify x86-64-v3 lane-uniform blend (vblendvps/vblendvpd) and baseline SSE2 (-Dno_simd=true) execution.
+    if platform.system().lower() == "linux" and platform.machine().lower() in ("x86_64", "amd64"):
+        v3_src = work / "simd_v3_blend.dew"
+        v3_src.write_text(
+            "export fn blend_cmp(x: U32, y: U32) -> U32 {\n"
+            "  let a = simd_u32x4(x, x + 1u32, x + 2u32, x + 3u32);\n"
+            "  let b = simd_u32x4(y, y + 9u32, y + 2u32, y + 8u32);\n"
+            "  let m = simd_cmpeq(a, b);\n"
+            "  let r = simd_select(m, simd_u32x4(10u32, 20u32, 30u32, 40u32), simd_u32x4(1u32, 2u32, 3u32, 4u32));\n"
+            "  let fa = simd_replace(simd_splat<F64x2>(1.0), 1, 9.0);\n"
+            "  let fb = simd_replace(simd_splat<F64x2>(5.0), 1, 2.0);\n"
+            "  let fr = simd_select(reinterpret<F64x2>(simd_lt(fa, fb)), fa, fb);\n"
+            "  if simd_extract(fr, 0) == 1.0 && simd_extract(fr, 1) == 2.0 { simd_sum(r) } else { 0u32 }\n"
+            "}\n"
+            "pub fn main() -> I32 { if blend_cmp(black_box(7u32), black_box(7u32)) == 46u32 { 42i32 } else { 0i32 } }\n",
+            encoding="utf-8",
+        )
+        v3_obj = work / "simd_v3_blend.o"
+        v3_obj.write_bytes(run_cmd([str(compiler), "-Dtarget=x86_64", "-Dos=linux", str(v3_src)]).stdout)
+        v3_bin = work / "simd_v3_blend"
+        run_cmd([sys.executable, str(DEW), "build", "--compiler", str(compiler), "-o", str(v3_bin), str(v3_src)])
+        assert subprocess.run([str(v3_bin)], capture_output=True, timeout=15).returncode == 42
+        objdump = subprocess.run(["llvm-objdump", "-d", "--disassemble-symbols=dw_blend_cmp", str(v3_obj)], capture_output=True, timeout=15)
+        if objdump.returncode == 0:
+            asm = objdump.stdout.decode("utf-8", "replace")
+            assert "vblendvps" in asm and "vblendvpd" in asm, asm
+
+        sse2_bin = work / "simd_sse2"
+        run_cmd([sys.executable, str(DEW), "build", "--compiler", str(compiler), "-Dno_simd=true", "-o", str(sse2_bin), str(fixture)])
+        assert subprocess.run([str(sse2_bin)], capture_output=True, timeout=15).returncode == 42
+
+
 def check_self_host(compiler: Path):
     sources = [str(ROOT / "self_host" / name) for name in (ROOT / "self_host" / "sources.txt").read_text().splitlines() if name]
     for flags, stage, expect_guards in (
@@ -765,6 +827,7 @@ def main():
         check_core_features(compiler, work)
         check_freestanding(compiler, work)
         check_audit34_simd_packed_rebrand(compiler, work)
+        check_simd_first_class_ops(compiler, work)
         check_ref_hoist_guards(compiler, work)
         check_interprocedural_return_facts_guards(compiler, work)
     check_self_host(compiler)

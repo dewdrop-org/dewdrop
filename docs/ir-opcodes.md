@@ -174,3 +174,18 @@ Low-level memory, atomic, stack, and privileged operations emitted for `unsafe` 
 | `610` | *(native effect)* | `$id = addr.func` | Address of a function declaration (`fn_ptr` / `fn_ptr_address`) |
 | `611` | *(native effect)* | `mem.bulk ...` | Bulk raw `memcpy` / `memmove` / `memset` |
 | `612` | *(native effect)* | `[$id = ]cpu.priv ...` | Privileged/kernel CPU intrinsics (`cpu_pause`, `cpu_halt`, `irq_*`, `port_in/out*`, `cr2`/`cr3`, `invlpg`, `rdmsr`/`wrmsr`) |
+
+## First-Class SIMD Shuffle, Select & 128-Bit Packed Memory Opcodes (`617..624`)
+
+Cross-target first-class SSA opcodes for vector lane shuffle/swizzle, bitwise vector select, and bounds-checked 128-bit packed `Array<T>` / `Ref<Array<T>>` loads and stores:
+
+| ID | Constant | Row Layout (`a, b, c, ty`) | Disassembly / Semantics |
+| --- | --- | --- | --- |
+| `617` | `OP_VEC_SHUFFLE` | `a`=vec_a, `b`=vec_b (or `idx` for `U8x16`/`I8x16`), `c`=nibble-packed lane mask (or `0` for dynamic byte swizzle; extracted into `imms` pre-liveness), `ty`=vec_ty | `$id = <vec>.shuffle $a, $b, [l0, ...]` (constant 2-input lane shuffle on 2/4/8-lane 128-bit vectors; nibble `k` in `0..2*lanes-1`), or `$id = <u8x16\|i8x16>.swizzle $a, $b` (dynamic 16-byte swizzle where `idx[i] >= 16` yields `0`) |
+| `618` | `OP_VEC_SELECT` | `a`=0, `b`=`OP_ARG_LINK` list `[mask, true_vec, false_vec]`, `ty`=vec_ty | `$id = <vec>.select $mask, $true, $false` — exact bitwise select `(true & mask) \| (false & ~mask)` (pure; supports CSE/GVN and dead-lane propagation) |
+| `619` | `OP_PACKED_LOAD_F64X2` | `a`=hoist flags, `b`=`OP_ARG_LINK` list `[arr, idx]`, `ty`=`F64x2` | `$id = packed.load_f64x2 $arr, $idx` (`Array<F64>`/`Array<U64>` + `Ref<...>`, checks `(u64)idx + 2 <= len`) |
+| `620` | `OP_PACKED_LOAD_U32X4` | `a`=hoist flags, `b`=`OP_ARG_LINK` list `[arr, idx]`, `ty`=`U32x4` | `$id = packed.load_u32x4 $arr, $idx` (`Array<U32>` + `Ref<...>`, checks `(u64)idx + 4 <= len`) |
+| `621` | `OP_PACKED_LOAD_U8X16` | `a`=hoist flags, `b`=`OP_ARG_LINK` list `[arr, idx]`, `ty`=`U8x16` | `$id = packed.load_u8x16 $arr, $idx` (`Array<U8>` + `Ref<...>`, checks `(u64)idx + 16 <= len`) |
+| `622` | `OP_PACKED_STORE_F64X2` | `a`=hoist flags, `b`=`OP_ARG_LINK` list `[arr, idx, val]`, `ty`=`Unit` | `packed.store_f64x2 $arr, $idx, $val` (`Array<F64>`/`Array<U64>` + `Ref<...>`, checks `(u64)idx + 2 <= len` before storing) |
+| `623` | `OP_PACKED_STORE_U32X4` | `a`=hoist flags, `b`=`OP_ARG_LINK` list `[arr, idx, val]`, `ty`=`Unit` | `packed.store_u32x4 $arr, $idx, $val` (`Array<U32>` + `Ref<...>`, checks `(u64)idx + 4 <= len` before storing) |
+| `624` | `OP_PACKED_STORE_U8X16` | `a`=hoist flags, `b`=`OP_ARG_LINK` list `[arr, idx, val]`, `ty`=`Unit` | `packed.store_u8x16 $arr, $idx, $val` (`Array<U8>` + `Ref<...>`, checks `(u64)idx + 16 <= len` before storing) |
