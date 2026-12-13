@@ -1,0 +1,277 @@
+// Direct 7-word SSA-tape body loader for opt-in `--tape-ir` mode (polyglot frontend contract).
+//
+// When `--tape-ir` is enabled, any function body beginning with `tape_ir` bypasses the
+// Dew statement/expression parser (`parse_body`) and loads raw 7-word SSA rows
+// `[op, a, b, c, d, e, ty]` directly into the compiler's function tape, feeding straight
+// into `verify_ir` -> `tape_normalize` -> mid-end passes -> native/Wasm backends.
+//
+// Body grammar (comments and `;` separators are ignored by the standard lexer):
+//   tape_ir <flags_u32> <result_row_u32>
+//   <op> <a> <b> <c> <d> <e> <ty>
+//   ...
+// For `OP_CALL`, `<a>` may be written `@callee_name` to resolve a declaration row in `module`.
+
+fn is_tape_ir_body(module: Words, row: U32) -> Bool {
+    let start = module[row + MOD_FN_BODY_START];
+    let limit = module[row + MOD_FN_BODY_END];
+    if start >= limit { return false; }
+    let tok = scan_range(start, limit);
+    feature_word(tok, "tape_ir")
+}
+
+fn tape_loader_skip_semi(cursor_in: U32, limit: U32) -> U32 {
+    var cursor = cursor_in;
+    while true {
+        let tok = scan_range(cursor, limit);
+        let first = u32_low(tok);
+        let stop = u32_high(tok);
+        if first == stop || source_byte(first) != ';' { return cursor; }
+        cursor = stop;
+    }
+    cursor
+}
+
+// Parse an unsigned 32-bit decimal or 0x-hex literal; returns u32_pair(value, 1) on success.
+fn tape_loader_parse_u32(first: U32, stop: U32) -> U64 {
+    if first >= stop { return 0u64; }
+    var pos = first;
+    var base = 10u32;
+    if stop - first >= 2 && source_byte(first) == '0' {
+        let p = source_byte(first + 1) | 0x20u32;
+        if p == 'x' { base = 16; pos = first + 2; }
+    }
+    var val = 0u64;
+    var digits = 0u32;
+    let base64 = u32_pair(base, 0);
+    let max64 = u32_pair(U32_MAX, 0);
+    while pos < stop {
+        let ch = source_byte(pos);
+        if ch == '_' {
+            pos = pos + 1;
+            continue;
+        }
+        let d = radix_digit(ch, base);
+        if d >= base { return 0u64; }
+        val = val * base64 + u32_pair(d, 0);
+        if val > max64 { return 0u64; }
+        digits = digits + 1;
+        pos = pos + 1;
+    }
+    if digits == 0 { return 0u64; }
+    u32_pair(u32_low(val), 1)
+}
+
+fn tape_loader_is_float_op(op: U32) -> Bool {
+    (op >= OP_F32_EQ && op <= OP_F64_GE) ||
+        (op >= OP_F32_ABS && op <= OP_F64_FMSUB) ||
+        (op >= OP_F32_CONVERT_I32_S && op <= OP_F64_REINTERPRET_I64)
+}
+
+fn tape_loader_valid_callee(module: Words, callee: U32) -> Bool {
+    let decl_end = module[0];
+    if callee < 2 || callee >= decl_end || callee + MOD_FN_EFFECTS >= module.length {
+        return false;
+    }
+    if ((callee - 2) % MOD_FN_STRIDE) != 0 { return false; }
+    module[callee + MOD_FN_KIND] <= MOD_KIND_EXTERN
+}
+
+// Pre-validate an OP_ARG_LINK chain (bounds, alignment, acyclic, exact arity, valid acyclic arg values)
+// before calling compiler helpers that assume well-formed argument lists; malformed chains are left
+// untouched so VERIFY_PASS_INJECT reports VERIFY_ERR_BAD_ARG_LIST loudly.
+fn tape_loader_valid_arg_list(tape: Words, first: U32, expected_arity: U32) -> Bool {
+    let end = tape.length;
+    var link = first;
+    var count = 0u32;
+    while link != 0 {
+        if count >= 32 || link < TAPE_FIRST_ROW || link >= end ||
+            (link % TAPE_STRIDE) != 0 || tape[link] != OP_ARG_LINK {
+            return false;
+        }
+        var av = tape[link + 1];
+        if av != 1 {
+            var hops = 0u32;
+            while true {
+                if av < TAPE_FIRST_ROW || av >= end || (av % TAPE_STRIDE) != 0 { return false; }
+                let aop = tape[av];
+                if aop != OP_ALIAS && aop != OP_BOOL_PROOF { break; }
+                hops = hops + 1;
+                if hops >= 64 { return false; }
+                av = tape[av + 1];
+            }
+        }
+        count = count + 1;
+        link = tape[link + 2];
+    }
+    count == expected_arity
+}
+
+fn load_direct_tape(row: U32, module: Words, tape: Words, facts: U32) -> U64 {
+    let start = module[row + MOD_FN_BODY_START];
+    let limit = module[row + MOD_FN_BODY_END];
+    let head = scan_range(start, limit);
+    if !feature_word(head, "tape_ir") { return expression_error(u32_low(head)); }
+
+    let flags_tok = scan_range(u32_high(head), limit);
+    let parsed_flags = tape_loader_parse_u32(u32_low(flags_tok), u32_high(flags_tok));
+    if u32_high(parsed_flags) == 0 { return expression_error(u32_low(flags_tok)); }
+    let explicit_flags = u32_low(parsed_flags);
+
+    let res_tok = scan_range(u32_high(flags_tok), limit);
+    let parsed_res = tape_loader_parse_u32(u32_low(res_tok), u32_high(res_tok));
+    if u32_high(parsed_res) == 0 { return expression_error(u32_low(res_tok)); }
+    let result_row = u32_low(parsed_res);
+
+    let exact = if facts == 0 { 0u32 } else { module[facts + 2] };
+    var cursor = tape_loader_skip_semi(u32_high(res_tok), limit);
+    var param_end = TAPE_FIRST_ROW;
+    let words_buf: Array<U32> = [0, 0, 0, 0, 0, 0, 0];
+    let words = &words_buf;
+
+    while true {
+        cursor = tape_loader_skip_semi(cursor, limit);
+        let first_tok = scan_range(cursor, limit);
+        let t_first = u32_low(first_tok);
+        let t_stop = u32_high(first_tok);
+        if t_first == t_stop { break; }
+
+        let op_parsed = tape_loader_parse_u32(t_first, t_stop);
+        if u32_high(op_parsed) == 0 { return expression_error(t_first); }
+        let op = u32_low(op_parsed);
+        words[0] = op;
+        cursor = t_stop;
+
+        var wi = 1u32;
+        while wi < TAPE_STRIDE {
+            let tok = scan_range(cursor, limit);
+            let wf = u32_low(tok);
+            let ws = u32_high(tok);
+            if wf == ws { return expression_error(wf); }
+            if wi == 1 && op == OP_CALL && source_byte(wf) == '@' {
+                let sym = scan_range(ws, limit);
+                let sf = u32_low(sym);
+                let ss = u32_high(sym);
+                if sf == ss { return expression_error(sf); }
+                let slot = find_symbol(module, sf, ss);
+                let callee = module[slot];
+                if callee == 0 || module[callee + MOD_FN_KIND] >= MOD_KIND_STRUCT {
+                    return expression_error(sf);
+                }
+                words[1] = callee;
+                cursor = ss;
+            } else {
+                let parsed = tape_loader_parse_u32(wf, ws);
+                if u32_high(parsed) == 0 { return expression_error(wf); }
+                words[wi] = u32_low(parsed);
+                cursor = ws;
+            }
+            wi = wi + 1;
+        }
+
+        if facts != 0 && (op == OP_PARAM || op == OP_PARAM_U8) &&
+            words[1] < 32 && (exact & (1u32 << words[1])) != 0 {
+            let slot = facts + 3 + 2 * words[1];
+            tape.push(OP_CONST);
+            tape.push(module[slot]);
+            tape.push(module[slot + 1]);
+            tape.push(0);
+            tape.push(0);
+            tape.push(0);
+            tape.push(words[6]);
+        } else {
+            tape.push(words[0]);
+            tape.push(words[1]);
+            tape.push(words[2]);
+            tape.push(words[3]);
+            tape.push(words[4]);
+            tape.push(words[5]);
+            tape.push(words[6]);
+        }
+        // Track param_end across all original OP_PARAM/OP_PARAM_U8 rows, even when
+        // `facts != 0` replaces an earlier parameter with OP_CONST.
+        if op == OP_PARAM || op == OP_PARAM_U8 {
+            param_end = tape.length;
+        }
+    }
+
+    // Derive required header metadata (`tape[2]`, `tape[5]`, `tape[6]`), track recursion &
+    // private argument facts, and synchronize trimmed-parameter ABI for valid `OP_CALL` rows.
+    let end = tape.length;
+    var flags = explicit_flags;
+    var last_call = 0u32;
+    var r = TAPE_FIRST_ROW;
+    while r < end {
+        let rop = tape[r];
+        let rty = tape[r + 6];
+        if rop == OP_BLOCK || rop == OP_BRANCH || rop == OP_EDGE || rop == OP_PHI ||
+            rop == OP_SELECT || rop == OP_RETURN || rop == OP_UNREACHABLE {
+            flags = flags | TAPE_FLAG_CONTROL;
+        }
+        if rop == OP_MUTABLE_PHI || rop == OP_EDGE_MOVE {
+            flags = flags | TAPE_FLAG_CONTROL | TAPE_FLAG_MUTABLE;
+        }
+        if (rop == OP_EDGE || rop == OP_BRANCH) && tape[r + 2] >= TAPE_FIRST_ROW && tape[r + 2] < r {
+            flags = flags | TAPE_FLAG_CONTROL | TAPE_FLAG_IN_LOOP;
+        }
+        if rop == OP_GUARD_NULL || rop == OP_GUARD_BOUNDS ||
+            (rop >= OP_GUARD_ZERO && rop <= OP_GUARD_TRUE) {
+            flags = flags | TAPE_FLAG_GUARD;
+        }
+        if rop == OP_TRAP {
+            flags = flags | TAPE_FLAG_TRAP;
+        }
+        if rop == OP_BLACK_BOX || rop == OP_RUNTIME_CALL || native_effect_op(rop) {
+            flags = flags | TAPE_FLAG_MEMORY_EFFECT;
+        }
+        if float_type(rty) || tape_loader_is_float_op(rop) {
+            flags = flags | TAPE_FLAG_NATIVE_FLOAT;
+        }
+        if vector_type(rty) {
+            flags = flags | TAPE_FLAG_VECTOR;
+        }
+        if rop == OP_CALL {
+            last_call = r;
+            let callee = tape[r + 1];
+            if tape_loader_valid_callee(module, callee) {
+                record_recursion_call(module, callee);
+                let ckind = module[callee + MOD_FN_KIND];
+                let cstate = module[callee + MOD_FN_STATE];
+                let carity = module[callee + MOD_FN_ARITY];
+                let valid_args = tape_loader_valid_arg_list(tape, tape[r + 2], carity);
+                if ckind != MOD_KIND_EXTERN {
+                    if cstate == MOD_FN_STATE_UNSEEN {
+                        mark_trim_inhibited(module, callee);
+                    }
+                    if valid_args &&
+                        (module[callee + MOD_FN_EFFECTS] & (MOD_EFFECT_ARG_REPLAY | MOD_EFFECT_ARG_FORWARDED)) != 0 {
+                        let _ = record_argument_inputs(tape, module, row, callee, tape[r + 2]);
+                    } else if ckind == MOD_KIND_FN && carity > 0 {
+                        let cfacts = private_argument_record(module, callee);
+                        var pi = 0u32;
+                        while pi < carity && pi < 32 {
+                            let _ = merge_argument_fact(module, cfacts, pi, 0u64, false);
+                            pi = pi + 1;
+                        }
+                    }
+                }
+                let omitted = omitted_parameters(module, callee);
+                if omitted != 0 && valid_args {
+                    tape[r + 2] = retain_call_arguments(tape, tape[r + 2], omitted);
+                }
+                if ckind != MOD_KIND_EXTERN &&
+                    cstate != MOD_FN_STATE_CONST && cstate != MOD_FN_STATE_VARYING {
+                    flags = flags | TAPE_FLAG_PENDING_CALL;
+                }
+                if total_leaf(module, callee) {
+                    flags = flags | TAPE_FLAG_TOTAL_LEAF_CALL;
+                }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    tape[2] = last_call;
+    tape[5] = param_end;
+    tape[6] = tape[6] | flags;
+    u32_pair(result_row, limit)
+}

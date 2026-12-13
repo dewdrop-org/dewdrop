@@ -321,6 +321,10 @@ dewbench: dewlink
 dewfuzz: dewlink
     @{{ quote(just_executable()) }} _build-cli-tool dewfuzz tooling/fuzz/sources.txt
 
+# Build the standalone zero-libc native direct SSA-tape fuzzer generator (`build/dewtapefuzz`).
+dewtapefuzz: dewlink
+    @{{ quote(just_executable()) }} _build-cli-tool dewtapefuzz tooling/fuzz/sources_tape.txt
+
 # Build the standalone Dew package installer with the Linux host TLS provider.
 dewpkg: dewlink
     #!/usr/bin/env bash
@@ -666,6 +670,14 @@ check-fuzz *args: dewfuzz
 # Run a 50-seed differential fuzz smoke (or pass `--seeds N` / `--minutes M` for Tier 1 CI).
 fuzz-smoke *args: dewfuzz
     {{ quote(PYTHON) }} scripts/fuzz_diff.py --compiler {{ quote(SELF_HOST_EXE) }} --generator build/dewfuzz --default-seeds 50 {{ args }}
+
+# Run a fast deterministic 20-seed direct SSA-tape differential fuzz smoke across x86_64, aarch64, riscv64, and wasm32-wasi.
+check-tape-fuzz *args: dewtapefuzz
+    {{ quote(PYTHON) }} scripts/tape_fuzz_diff.py --compiler {{ quote(SELF_HOST_EXE) }} --generator build/dewtapefuzz {{ args }}
+
+# Run a 50-seed direct SSA-tape differential fuzz smoke across all 4 targets.
+tape-fuzz-smoke *args: dewtapefuzz
+    {{ quote(PYTHON) }} scripts/tape_fuzz_diff.py --compiler {{ quote(SELF_HOST_EXE) }} --generator build/dewtapefuzz --default-seeds 50 {{ args }}
 
 # Run the CI-critical local pre-PR verification gates in one command.
 # Note: invoke variadic `*args` recipes (check, check-foundation, check-checked-runtime,
