@@ -201,6 +201,7 @@ def verify_copy_elision(args, target, obj, subdir):
 
 def verify_ro_agg_copy_elision(args, target, subdir):
     ro_fns = ("ro_topdown_caller", "ro_topdown_callee", "ro_self_rec", "ro_mutual_a", "ro_mutual_b")
+    kept_fns = ("mut_arr_caller", "mut_mutual_caller", "alias_arr_and_holder_caller")
     ir = execute(args.dew, f"-Dtarget={target}", "--dump-ir", FIXTURES / RO_AGG_COPY_ELISION_PROBE, capture=True).decode("utf-8", errors="replace")
 
     def ir_section(name):
@@ -213,6 +214,9 @@ def verify_ro_agg_copy_elision(args, target, subdir):
     for fn in ro_fns:
         sec = ir_section(fn)
         assert "object.copy" not in sec, f"{target}/{fn}: expected 0 object.copy in IR:\n{sec}"
+    for fn in kept_fns:
+        sec = ir_section(fn)
+        assert "object.copy" in sec, f"{target}/{fn}: expected preserved object.copy in IR:\n{sec}"
 
     objcopy = shutil.which("llvm-objcopy") or (shutil.which("objcopy") if target == "x86_64" else None)
     if objcopy:

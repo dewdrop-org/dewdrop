@@ -2812,6 +2812,9 @@ fn evaluate_function_with_arguments(row: U32, module: Words, facts: U32) -> U32 
         }
     }
     record_parameter_regions(tape, module, row, u32_low(result));
+    if (module[module_info(module) + MOD_INFO_TARGET] & TARGET_ARCH_MASK) != 0 && !preserve {
+        record_readonly_agg_params_pre(tape, module, row, u32_low(result));
+    }
     if can_defer_finish(tape, module, row, facts, preserve, debugging) {
         let raw_tail = u32_low(result);
         let rc_buf: Array<U32> = [0, 0];
@@ -2986,24 +2989,31 @@ fn ro_agg_sig_eligible(module: Words, fn_row: U32) -> Bool {
     let arity = module[fn_row + MOD_FN_ARITY];
     var has_agg = false;
     var has_owned_arr = false;
+    var has_non_arr_agg = false;
     var has_ref = false;
     var ord = 0u32;
     while ord < arity {
         let pty = parameter_type(module, fn_row, ord);
         if shape_has_owned_array_ty(module, pty) { return false; }
-        if owned_array(pty) { has_owned_arr = true; }
+        if owned_array(pty) {
+            has_owned_arr = true;
+            has_agg = true;
+        } else if is_aggregate_repr(module, pty) {
+            has_non_arr_agg = true;
+            has_agg = true;
+        }
         if array_view(pty) || element_reference(pty) { has_ref = true; }
-        if is_aggregate_repr(module, pty) { has_agg = true; }
         ord = ord + 1;
     }
-    has_agg && !(has_owned_arr && has_ref)
+    has_agg && !(has_owned_arr && (has_ref || has_non_arr_agg))
 }
 
 // Scan `tape` to check whether `fn_row` only reads its aggregate parameters.
-// When `collect_deps` is true, direct calls passing an aggregate param to another eligible callee
-// are recorded into `out_deps` (for optimistic greatest-fixed-point propagation across cycles and
-// out-of-order lowering); otherwise requires callee to already carry MOD_EFFECT_RO_AGG (or self).
-fn ro_agg_scan_body(tape: Words, module: Words, fn_tail: U64, out_deps: Words, collect_deps: Bool) -> Bool {
+// `mode`: 0 = pre-finish conservative (disallows OP_OBJECT_COPY of agg param since
+//   elide_last_use_copies may later transfer it to a mutating callee; requires callee RO),
+//   1 = post-copy-elision local (allows OP_OBJECT_COPY and self-calls; requires callee RO),
+//   2 = post-finish GFP (allows OP_OBJECT_COPY, self-calls, and records eligible callees into out_deps).
+fn ro_agg_scan_body(tape: Words, module: Words, fn_tail: U64, out_deps: Words, mode: U32) -> Bool {
     let fn_row = u32_low(fn_tail);
     let tail = u32_high(fn_tail);
     if !ro_agg_sig_eligible(module, fn_row) { return false; }
@@ -3013,8 +3023,8 @@ fn ro_agg_scan_body(tape: Words, module: Words, fn_tail: U64, out_deps: Words, c
     var row = TAPE_FIRST_ROW;
     while row < end {
         let op = tape[row];
-        if op == OP_OBJECT_LOAD || op == OP_OBJECT_COPY {
-            // dd_get(handle, word_idx) / dd_copy(handle): read-only access to source handle.
+        if op == OP_OBJECT_LOAD || (mode != 0 && op == OP_OBJECT_COPY) {
+            // dd_get(handle, word_idx) (and post-copy-elision dd_copy(handle)): read-only on source handle.
         } else if op == OP_RUNTIME_CALL {
             let svc = tape[row + 1] & RUNTIME_SVC_MASK;
             let ro_svc = svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_LEN64 || svc == SVC_ARRAY_GET64;
@@ -3033,7 +3043,7 @@ fn ro_agg_scan_body(tape: Words, module: Words, fn_tail: U64, out_deps: Words, c
                 if is_ro_agg_param(tape, tape[item + 1], arity) {
                     if ci >= callee_arity { return false; }
                     if callee != fn_row && !callee_ro {
-                        if !collect_deps || !ro_agg_sig_eligible(module, callee) { return false; }
+                        if mode != 2 || !ro_agg_sig_eligible(module, callee) { return false; }
                         out_deps.push(callee);
                     }
                 }
@@ -3058,10 +3068,11 @@ fn ro_agg_scan_body(tape: Words, module: Words, fn_tail: U64, out_deps: Words, c
             if is_ro_agg_param(tape, tape[row + 1], arity) ||
                 is_ro_agg_param(tape, tape[row + 2], arity) ||
                 is_ro_agg_param(tape, tape[row + 6], arity) { return false; }
-        } else if op != OP_CONST && op != OP_PARAM && op != OP_BINDING && op != OP_ALIAS && op != OP_ARG_LINK &&
+        } else if !norm_is_frontend_dead_op(op) && !norm_is_alias_op(op) &&
+            op != OP_CONST && op != OP_PARAM && op != OP_ARG_LINK &&
             op != OP_OBJECT_ELIDED && op != OP_OBJECT_ALLOC && op != OP_PARAM_U8 &&
             op != OP_SCRATCH_MARK && op != OP_BLOCK && op != OP_PHI && op != OP_TOMBSTONE && op != OP_BYTES_LITERAL &&
-            op != OP_TRAP && op != OP_RANGE_FACT && op != OP_RANGE_SCOPE && op != OP_PLANNER_BARRIER {
+            op != OP_TRAP && op != OP_PLANNER_BARRIER && op != OP_DEBUG {
             if is_ro_agg_param(tape, tape[row + 1], arity) { return false; }
             if (op == OP_OBJECT_STORE || op == OP_OBJECT_REPLACE || op == OP_OBJECT_REGION || binary_instruction(op)) &&
                 is_ro_agg_param(tape, tape[row + 2], arity) { return false; }
@@ -3071,9 +3082,19 @@ fn ro_agg_scan_body(tape: Words, module: Words, fn_tail: U64, out_deps: Words, c
     true
 }
 
-fn check_readonly_agg_params_par(tape: Words, module: Words, fn_row: U32) -> Bool {
+fn record_readonly_agg_params_pre(tape: Words, module: Words, fn_row: U32, tail: U32) -> U32 {
+    if (module[fn_row + MOD_FN_EFFECTS] & MOD_EFFECT_RO_AGG) != 0 { return 0; }
     let empty_deps: Array<U32> = [];
-    ro_agg_scan_body(tape, module, u32_pair(fn_row, 0u32), &empty_deps, false)
+    if ro_agg_scan_body(tape, module, u32_pair(fn_row, tail), &empty_deps, 0u32) {
+        module[fn_row + MOD_FN_EFFECTS] = module[fn_row + MOD_FN_EFFECTS] | MOD_EFFECT_RO_AGG;
+    }
+    0
+}
+
+fn check_readonly_agg_params_par(tape: Words, module: Words, fn_row: U32) -> Bool {
+    if (module[fn_row + MOD_FN_EFFECTS] & MOD_EFFECT_RO_AGG) != 0 { return true; }
+    let empty_deps: Array<U32> = [];
+    ro_agg_scan_body(tape, module, u32_pair(fn_row, 0u32), &empty_deps, 1u32)
 }
 
 fn record_readonly_agg_params(tape: Words, module: Words, fn_row: U32) -> U32 {
@@ -3135,7 +3156,7 @@ fn propagate_readonly_agg_params(module: Words, routines: Words) -> U32 {
             let _ = reset_words(tape, 0);
             let _ = reset_words(deps, 0);
             let tail = load_body(module, module[f + MOD_FN_BODY_STORE], tape);
-            if !debug_tape_preserved(tape) && ro_agg_scan_body(tape, module, u32_pair(f, tail), deps, true) {
+            if !debug_tape_preserved(tape) && ro_agg_scan_body(tape, module, u32_pair(f, tail), deps, 2u32) {
                 var ok = true;
                 var di = 0u32;
                 while di < deps.length {
@@ -3451,19 +3472,25 @@ fn has_aggregate_parameter(module: Words, row: U32) -> Bool {
     false
 }
 
-fn has_non_inline_call(tape: Words, module: Words) -> Bool {
+fn has_non_inline_call(tape: Words, module: Words, entry_only: Bool) -> Bool {
     if freestanding_module(module) { return false; }
     let end = tape.length;
-    let call_mask = 1u64 << 4;
-    var batch = 7u32;
+    let query_mask = if entry_only { MASK_OP_CALL | MASK_OP_BRANCH_MATCH } else { MASK_OP_CALL };
+    var batch = TAPE_FIRST_ROW;
     while batch < end {
-        var mask = tape_row_mask(tape, batch, call_mask, 0u64, U32_MAX);
+        var mask = tape_row_mask(tape, batch, query_mask, 0u64, U32_MAX);
         var at = batch;
         while mask != 0 {
-            if (mask & 1) != 0 && tape[at + 5] < U32_SIGN_BIT {
-                let callee = tape[at + 1];
-                if !trusted_stdlib_extern(module, callee) && !total_leaf(module, callee) {
-                    return true;
+            if (mask & 1) != 0 {
+                let op = tape[at];
+                if entry_only && (op == OP_BRANCH || op == OP_MATCH_TABLE) {
+                    return false;
+                }
+                if op == OP_CALL && tape[at + 5] < U32_SIGN_BIT {
+                    let callee = tape[at + 1];
+                    if !trusted_stdlib_extern(module, callee) && !total_leaf(module, callee) {
+                        return true;
+                    }
                 }
             }
             mask = mask >> 1;
@@ -3479,8 +3506,8 @@ fn could_be_native_inline(tape: Words, module: Words, row: U32) -> Bool {
     if module[row + MOD_FN_KIND] == MOD_KIND_EXTERN || (module[row + MOD_FN_SIG_FLAGS] & MOD_FLAG_EXPOSED) != 0 ||
         recursive_function(module, row) || module[row + MOD_FN_ARITY] > 10 ||
         is_aggregate_repr(module, module[row + MOD_FN_RETURN_TYPE]) { return false; }
-    if tape.length >= 3647 { return false; }
-    !has_non_inline_call(tape, module)
+    if tape.length >= 7000 { return false; }
+    !has_non_inline_call(tape, module, tape.length < 2500)
 }
 
 fn precheck_return_leaf(tape: Words, module: Words, input: U32) -> U32 {
