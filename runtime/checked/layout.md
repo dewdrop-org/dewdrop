@@ -13,6 +13,9 @@ independent of the checked Dew aggregate layout.
 | 64 | 32 one-byte callback permits |
 | 96 | Per-activation clock result storage |
 | 128 | Eight 32-byte roots |
+| 384 | 32-byte per-hart geometry metadata (`slot_limit`, `inline_bytes`, `hart_id`, `data_offset`, `total_bytes`) |
+| 416 | 64-byte per-activation native networking syscall scratch |
+| 480 | 32-byte dummy slot |
 | 512 | 256 scratch slots, each 32 bytes |
 | 8704 | 256 arena slots, each 32 bytes |
 | 16896 | 64 scratch buffers of 1024 bytes each (64-byte aligned; 256 U32 words or 960 bytes + 64B zeroed slack) |

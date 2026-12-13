@@ -1557,6 +1557,30 @@ def check_release_debug_text_identity(compiler: Path, work: Path) -> None:
     print(f"  [ok] release --debug-info=full/line .text byte-identity check passed (self_host x86_64={len(base_text)}B + x86_64/aarch64/riscv64)", flush=True)
 
 
+def check_wide_string_struct_verify_ir(compiler: Path, work: Path) -> None:
+    """Verify --verify-ir accepts 64-bit String fields stored/loaded via OP_U32_LOW/HIGH/PAIR."""
+    src = work / "wide_string_struct.dew"
+    src.write_text(
+        "struct S { s: String }\n"
+        "pub fn main() -> U32 {\n"
+        "    let x = S::{ s: \"hello\" };\n"
+        "    x.s.len\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    for target in ("x86_64", "aarch64", "riscv64"):
+        res = run_cmd(
+            [str(compiler), f"-Dtarget={target}", "-Dos=linux", "--verify-after-each-pass", str(src)],
+            timeout=30,
+        )
+        if res.returncode != 0:
+            raise AssertionError(
+                f"wide_string_struct --verify-after-each-pass failed on {target}: rc={res.returncode}\n"
+                f"{res.stderr.decode('utf-8', 'replace')}"
+            )
+    print("  [ok] 64-bit String struct field --verify-after-each-pass check passed (x86_64, aarch64, riscv64)", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify --verify-ir SSA verifier and capacity guards.")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
@@ -1578,6 +1602,7 @@ def main() -> int:
         check_phi_zext_dirty_upper32(compiler, work)
         check_outer_const_no_orphan_scratch_mark(compiler, work)
         check_release_debug_text_identity(compiler, work)
+        check_wide_string_struct_verify_ir(compiler, work)
 
     print("All --verify-ir & capacity-guard checks passed.")
     return 0

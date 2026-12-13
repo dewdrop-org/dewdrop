@@ -144,7 +144,7 @@ update-stdlib-manifest:
 check-stdlib-manifest:
     {{ quote(PYTHON) }} scripts/generate_stdlib_manifest.py --check
 
-check *args: dew dewtest check-stdlib-manifest
+check: dew dewtest check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} \
         --wasm-validate {{ quote(WASM_VALIDATE) }}
     {{ quote(PYTHON) }} scripts/check_feature_flags.py --compiler {{ quote(SELF_HOST_EXE) }}

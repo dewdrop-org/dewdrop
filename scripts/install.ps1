@@ -245,37 +245,36 @@ try {
         Write-Info "Downloading $($asset.Url)"
         Invoke-WebRequest -Uri $asset.Url -OutFile $archivePath -UseBasicParsing
 
-        $expected = $null
-        if ($asset.ChecksumUrl) {
-            try {
-                $candidate = ((Invoke-RestMethod -Uri $asset.ChecksumUrl -UseBasicParsing) -split "\s+")[0].Trim()
-                if ($candidate -match '^[0-9a-fA-F]{64}$') {
-                    $expected = $candidate
-                }
-            } catch {
-                $expected = $null
-            }
-        }
-        if (-not $expected -and $asset.SumsUrl) {
-            $sumsText = Invoke-RestMethod -Uri $asset.SumsUrl -UseBasicParsing
-            foreach ($line in ($sumsText -split "`r?`n")) {
-                $parts = $line.Trim() -split "\s+"
-                if ($parts.Length -ge 2 -and ($parts[1] -eq $asset.Name -or $parts[1] -eq ("*" + $asset.Name))) {
-                    $candidate = $parts[0].Trim()
+        if ($SkipVerify) {
+            Write-Warn "Skipping SHA-256 verification because -SkipVerify / DEW_SKIP_VERIFY=1 was requested."
+        } else {
+            $expected = $null
+            if ($asset.ChecksumUrl) {
+                try {
+                    $candidate = ((Invoke-RestMethod -Uri $asset.ChecksumUrl -UseBasicParsing) -split "\s+")[0].Trim()
                     if ($candidate -match '^[0-9a-fA-F]{64}$') {
                         $expected = $candidate
-                        break
+                    }
+                } catch {
+                    $expected = $null
+                }
+            }
+            if (-not $expected -and $asset.SumsUrl) {
+                $sumsText = Invoke-RestMethod -Uri $asset.SumsUrl -UseBasicParsing
+                foreach ($line in ($sumsText -split "`r?`n")) {
+                    $parts = $line.Trim() -split "\s+"
+                    if ($parts.Length -ge 2 -and ($parts[1] -eq $asset.Name -or $parts[1] -eq ("*" + $asset.Name))) {
+                        $candidate = $parts[0].Trim()
+                        if ($candidate -match '^[0-9a-fA-F]{64}$') {
+                            $expected = $candidate
+                            break
+                        }
                     }
                 }
             }
-        }
-        if (-not $expected) {
-            if ($SkipVerify) {
-                Write-Warn "Skipping SHA-256 verification because -SkipVerify / DEW_SKIP_VERIFY=1 was requested."
-            } else {
+            if (-not $expected) {
                 throw "No valid SHA-256 checksum found for $($asset.Name); aborting download (pass -SkipVerify or set DEW_SKIP_VERIFY=1 to override)."
             }
-        } else {
             $actual = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash
             if ($actual -ine $expected) {
                 throw "Checksum mismatch for $($asset.Name): expected $expected, got $actual"
