@@ -2243,8 +2243,94 @@ fn x86_loop_handle_ro_cached(tape: Words, module: Words, loops: Words, cache: Wo
     res
 }
 
-// Verify no non-disjoint SVC_ARRAY_SET* or SVC_VIEW_SET* in `start..stop` can grow/reallocate `handle`.
-fn x86_gap_handle_no_set_resize(tape: Words, module: Words, start: U32, stop: U32, handle: U32) -> Bool {
+// Prove that an SVC_ARRAY_SET* or SVC_VIEW_SET* at `scan` is guaranteed in-bounds
+// (`idx < len(ph)`), so it can never take the `idx == len` append/resize path.
+// `wide_same` packs bit 0 = 64-bit element width, bit 1 = `ph == handle` with no shrink from `start`.
+fn x86_set_proven_inbounds(tape: Words, start: U32, scan: U32, ph: U32, wide_same: U32) -> Bool {
+    let a0 = tape[scan + 2];
+    if a0 == 0 { return false; }
+    let a1 = tape[a0 + 2];
+    if a1 == 0 { return false; }
+    let idx = unalias(tape, tape[a1 + 1]);
+    let wide = (wide_same & 1u32) != 0;
+    let same_handle = (wide_same & 2u32) != 0;
+    let entry = tape[5];
+    // 1. Same-block prior GET(ph, idx) with no intervening call/control/shrink.
+    var cur = scan;
+    while cur > entry {
+        cur = cur - TAPE_STRIDE;
+        let op = tape[cur];
+        if op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE || op == OP_MATCH_TABLE ||
+            op == OP_RETURN || op == OP_CALL || op == OP_CALL_INDIRECT {
+            break;
+        }
+        if op == OP_RUNTIME_CALL {
+            let gsvc = tape[cur + 1] & RUNTIME_SVC_MASK;
+            let match_get = if wide {
+                gsvc == SVC_ARRAY_GET64 || gsvc == SVC_VIEW_GET64
+            } else {
+                gsvc == SVC_ARRAY_GET32 || gsvc == SVC_VIEW_GET32
+            };
+            if match_get {
+                let ga0 = tape[cur + 2];
+                if ga0 != 0 && tape[ga0 + 2] != 0 {
+                    var gh = unalias(tape, tape[ga0 + 1]);
+                    if tape[gh] == OP_RUNTIME_CALL && (tape[gh + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_BORROW {
+                        gh = unalias(tape, tape[tape[gh + 2] + 1]);
+                    }
+                    if gh == ph && unalias(tape, tape[tape[ga0 + 2] + 1]) == idx {
+                        return true;
+                    }
+                }
+            }
+            let non_shrink_svc = gsvc == SVC_RECUR_ENTER || gsvc == SVC_RECUR_LEAVE ||
+                gsvc == SVC_ARRAY_LEN32 || gsvc == SVC_ARRAY_GET32 || gsvc == SVC_ARRAY_SET32 ||
+                gsvc == SVC_ARRAY_LEN64 || gsvc == SVC_ARRAY_GET64 || gsvc == SVC_ARRAY_SET64 ||
+                gsvc == SVC_ARRAY_BORROW || gsvc == SVC_VIEW_LEN32 || gsvc == SVC_VIEW_LEN64 ||
+                gsvc == SVC_VIEW_GET32 || gsvc == SVC_VIEW_GET64 || gsvc == SVC_VIEW_SET32 ||
+                gsvc == SVC_VIEW_SET64 || gsvc == SVC_NUMERIC_TRAP ||
+                (gsvc >= SVC_REF_GET32 && gsvc <= SVC_REF_SET64);
+            if !non_shrink_svc { break; }
+        }
+    }
+    // 2. Entry-block dominating GET(ph, idx) when caller verified no shrink of `handle` from `entry`.
+    if same_handle && start == entry {
+        var ecur = entry;
+        while ecur < scan {
+            let op = tape[ecur];
+            if (op == OP_BLOCK && ecur > entry) || op == OP_BRANCH || op == OP_EDGE ||
+                op == OP_MATCH_TABLE || op == OP_RETURN {
+                break;
+            }
+            if op == OP_RUNTIME_CALL {
+                let gsvc = tape[ecur + 1] & RUNTIME_SVC_MASK;
+                let match_get = if wide {
+                    gsvc == SVC_ARRAY_GET64 || gsvc == SVC_VIEW_GET64
+                } else {
+                    gsvc == SVC_ARRAY_GET32 || gsvc == SVC_VIEW_GET32
+                };
+                if match_get {
+                    let ga0 = tape[ecur + 2];
+                    if ga0 != 0 && tape[ga0 + 2] != 0 {
+                        var gh = unalias(tape, tape[ga0 + 1]);
+                        if tape[gh] == OP_RUNTIME_CALL && (tape[gh + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_BORROW {
+                            gh = unalias(tape, tape[tape[gh + 2] + 1]);
+                        }
+                        if gh == ph && unalias(tape, tape[tape[ga0 + 2] + 1]) == idx {
+                            return true;
+                        }
+                    }
+                }
+            }
+            ecur = ecur + TAPE_STRIDE;
+        }
+    }
+    false
+}
+
+// Return the first non-disjoint, non-proven-in-bounds SVC_ARRAY_SET* or SVC_VIEW_SET* in
+// `start..stop` that could grow/reallocate `handle`, or `stop` if none exists.
+fn x86_gap_handle_first_set_resize(tape: Words, module: Words, start: U32, stop: U32, handle: U32) -> U32 {
     let h_ty = tape[handle + 6];
     let h_param = tape[handle] == OP_PARAM;
     let distinct_params = h_param && (tape[6] & TAPE_DISTINCT_REF_PARAMS_BIT) != 0;
@@ -2262,24 +2348,33 @@ fn x86_gap_handle_no_set_resize(tape: Words, module: Words, start: U32, stop: U3
                     if tape[ph] == OP_RUNTIME_CALL && (tape[ph + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_BORROW {
                         ph = unalias(tape, tape[tape[ph + 2] + 1]);
                     }
-                    if ph == handle { return false; }
-                    let p_svc = if tape[ph] == OP_RUNTIME_CALL { tape[ph + 1] & RUNTIME_SVC_MASK } else { 0u32 };
-                    let p_local = tape[ph] == OP_OBJECT_ALLOC ||
-                        (tape[ph] == OP_RUNTIME_CALL && (p_svc == SVC_ARRAY_NEW || p_svc == SVC_ARRAY_NEW_U8));
-                    let p_ty = tape[ph + 6];
-                    let diff_elem = (owned_array(p_ty) || array_view(p_ty)) && (owned_array(h_ty) || array_view(h_ty)) &&
-                        repr_type(module, array_element_in(module, p_ty)) != repr_type(module, array_element_in(module, h_ty));
-                    let disjoint = (h_param && p_local) || diff_elem ||
-                        (distinct_params && tape[ph] == OP_PARAM && ph != handle);
-                    if !disjoint { return false; }
+                    let wide_bit = if svc == SVC_ARRAY_SET64 || svc == SVC_VIEW_SET64 { 1u32 } else { 0u32 };
+                    if ph == handle {
+                        if !x86_set_proven_inbounds(tape, start, scan, ph, wide_bit | 2u32) { return scan; }
+                    } else {
+                        let p_svc = if tape[ph] == OP_RUNTIME_CALL { tape[ph + 1] & RUNTIME_SVC_MASK } else { 0u32 };
+                        let p_local = tape[ph] == OP_OBJECT_ALLOC ||
+                            (tape[ph] == OP_RUNTIME_CALL && (p_svc == SVC_ARRAY_NEW || p_svc == SVC_ARRAY_NEW_U8));
+                        let p_ty = tape[ph + 6];
+                        let diff_elem = (owned_array(p_ty) || array_view(p_ty)) && (owned_array(h_ty) || array_view(h_ty)) &&
+                            repr_type(module, array_element_in(module, p_ty)) != repr_type(module, array_element_in(module, h_ty));
+                        let disjoint = (h_param && p_local) || diff_elem ||
+                            (distinct_params && tape[ph] == OP_PARAM && ph != handle);
+                        if !disjoint && !x86_set_proven_inbounds(tape, start, scan, ph, wide_bit) { return scan; }
+                    }
                 }
             }
             mask = mask >> 1;
-            scan = scan + 7;
+            scan = scan + TAPE_STRIDE;
         }
         batch = batch + ROW_MASK_BATCH_WORDS;
     }
-    true
+    stop
+}
+
+// Verify no non-disjoint SVC_ARRAY_SET* or SVC_VIEW_SET* in `start..stop` can grow/reallocate `handle`.
+fn x86_gap_handle_no_set_resize(tape: Words, module: Words, start: U32, stop: U32, handle: U32) -> Bool {
+    x86_gap_handle_first_set_resize(tape, module, start, stop, handle) >= stop
 }
 
 fn x86_entry_handle_ro_cached(tape: Words, module: Words, cache: Words, entry_v3: U32, best_pre: U32, handle: U32) -> Bool {
@@ -4216,6 +4311,12 @@ fn x86_hoist_entry_lens(tape: Words, module: Words, probes: Words, actions: Word
                                 while ei < ep_idx.length {
                                     let pj = ep_idx[ei];
                                     if probes[pj + 1] == h && (probes[pj + 2] & 6) == want_bits {
+                                        var pstop = row;
+                                        var li = 0u32;
+                                        while li < loops.length {
+                                            if row >= loops[li] && row <= loops[li + 1] && loops[li + 1] > pstop { pstop = loops[li + 1]; }
+                                            li = li + 2;
+                                        }
                                         var nr_ok = false;
                                         if !saw_label &&
                                             (no_resize_fn || x86_no_resize_between_for(tape, module, entry, row, h)) &&
@@ -4226,20 +4327,15 @@ fn x86_hoist_entry_lens(tape: Words, module: Words, probes: Words, actions: Word
                                             let pk = pj / PROBE_STRIDE;
                                             var st = ep_nr[pk];
                                             if st == 0 {
-                                                st = if (no_resize_fn || x86_no_resize_between_for(tape, module, entry, end, h)) &&
-                                                    x86_gap_handle_no_set_resize(tape, module, entry, end, h) { 2u32 } else { 1u32 };
+                                                st = if no_resize_fn || x86_no_resize_between_for(tape, module, entry, end, h) {
+                                                    x86_gap_handle_first_set_resize(tape, module, entry, end, h) + 2u32
+                                                } else { 1u32 };
                                                 ep_nr[pk] = st;
                                             }
-                                            nr_ok = st == 2;
+                                            nr_ok = st >= 2 && pstop < st - 2;
                                         }
                                         if nr_ok {
                                             out.push(row); out.push(pj); out.push(if (probes[pj + 2] & PROBE_VIEW_BIT) != 0 { 0u32 } else { U32_SIGN_BIT });
-                                            var pstop = row;
-                                            var li = 0u32;
-                                            while li < loops.length {
-                                                if row >= loops[li] && row <= loops[li + 1] && loops[li + 1] > pstop { pstop = loops[li + 1]; }
-                                                li = li + 2;
-                                            }
                                             if pstop > probes[pj + 5] { probes[pj + 5] = pstop; }
                                             added = true;
                                             break;
@@ -4260,19 +4356,20 @@ fn x86_hoist_entry_lens(tape: Words, module: Words, probes: Words, actions: Word
                                         let pk = pj / PROBE_STRIDE;
                                         var st = ep_nr[pk];
                                         if st == 0 {
-                                            st = if (no_resize_fn || x86_no_resize_between_for(tape, module, entry, end, h)) &&
-                                                x86_gap_handle_no_set_resize(tape, module, entry, end, h) { 2u32 } else { 1u32 };
+                                            st = if no_resize_fn || x86_no_resize_between_for(tape, module, entry, end, h) {
+                                                x86_gap_handle_first_set_resize(tape, module, entry, end, h) + 2u32
+                                            } else { 1u32 };
                                             ep_nr[pk] = st;
                                         }
-                                        let nr_ok = st == 2;
+                                        var pstop = row;
+                                        var li = 0u32;
+                                        while li < loops.length {
+                                            if row >= loops[li] && row <= loops[li + 1] && loops[li + 1] > pstop { pstop = loops[li + 1]; }
+                                            li = li + 2;
+                                        }
+                                        let nr_ok = st >= 2 && pstop < st - 2;
                                         if nr_ok {
                                             out.push(row); out.push(pj); out.push(0);
-                                            var pstop = row;
-                                            var li = 0u32;
-                                            while li < loops.length {
-                                                if row >= loops[li] && row <= loops[li + 1] && loops[li + 1] > pstop { pstop = loops[li + 1]; }
-                                                li = li + 2;
-                                            }
                                             if pstop > probes[pj + 5] { probes[pj + 5] = pstop; }
                                             added = true;
                                             break;
@@ -4319,19 +4416,20 @@ fn x86_hoist_entry_lens(tape: Words, module: Words, probes: Words, actions: Word
                                     let pk = pj / PROBE_STRIDE;
                                     var st = ep_nr[pk];
                                     if st == 0 {
-                                        st = if (no_resize_fn || x86_no_resize_between_for(tape, module, entry, end, h)) &&
-                                            x86_gap_handle_no_set_resize(tape, module, entry, end, h) { 2u32 } else { 1u32 };
+                                        st = if no_resize_fn || x86_no_resize_between_for(tape, module, entry, end, h) {
+                                            x86_gap_handle_first_set_resize(tape, module, entry, end, h) + 2u32
+                                        } else { 1u32 };
                                         ep_nr[pk] = st;
                                     }
-                                    let nr_ok = st == 2;
+                                    var pstop = row;
+                                    var li = 0u32;
+                                    while li < loops.length {
+                                        if row >= loops[li] && row <= loops[li + 1] && loops[li + 1] > pstop { pstop = loops[li + 1]; }
+                                        li = li + 2;
+                                    }
+                                    let nr_ok = st >= 2 && pstop < st - 2;
                                     if nr_ok {
                                         out.push(row); out.push(pj); out.push(0);
-                                        var pstop = row;
-                                        var li = 0u32;
-                                        while li < loops.length {
-                                            if row >= loops[li] && row <= loops[li + 1] && loops[li + 1] > pstop { pstop = loops[li + 1]; }
-                                            li = li + 2;
-                                        }
                                         if pstop > probes[pj + 5] { probes[pj + 5] = pstop; }
                                         added = true;
                                         break;
