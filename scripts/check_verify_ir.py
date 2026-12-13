@@ -120,6 +120,7 @@ def check_positive_fixtures(compiler: Path):
         ("ir-pruning x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/ir-pruning.dew"]),
         ("return-facts x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/return-facts.dew"]),
         ("match-byte-table x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/match-byte-table.dew"]),
+        ("guarded-patterns x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/guarded-patterns.dew"]),
         ("recursive-aggregates x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/recursive-aggregates.dew"]),
     ]
     for label, args, srcs in fixture_cases:
@@ -175,6 +176,9 @@ fn debug_tape_link_mask(kind: U32) -> U32 {
 fn append_zero_words(arr: Words, n: U32) -> Unit {
     var i = 0u32;
     while i < n { arr.push(0); i = i + 1; }
+}
+extern "rt" {
+    fn reset_words(arr: Words, len: U32) -> U32 = "ds_bytes_truncate"
 }
 
 fn push_row(t: Words, op: U32, a: U32, b: U32, c: U32, ty: U32) -> U32 {
@@ -630,6 +634,196 @@ fn case_36() -> U32 {
     expect_fail(&t, bad_v, VERIFY_ERR_BAD_TYPE, bad_v, 36)
 }
 
+// 37. VERIFY_STAGE_NORMALIZED rejects surviving OP_ALIAS, OP_BOOL_PROOF, frontend-only ops, and OP_TOMBSTONE
+fn case_37() -> U32 {
+    let t1: Array<U32> = [];
+    new_tape(&t1);
+    let p1 = push_row(&t1, OP_PARAM, 0, 0, 0, TY_U32);
+    let a1 = push_row(&t1, OP_ALIAS, p1, 0, 0, TY_U32);
+    let rc1 = expect_fail_staged(&t1, p1, VERIFY_STAGE_NORMALIZED, VERIFY_ERR_SURVIVING_ALIAS, a1, 37);
+    if rc1 != 0 { return rc1; }
+
+    let t2: Array<U32> = [];
+    new_tape(&t2);
+    let p2 = push_row(&t2, OP_PARAM, 0, 0, 0, TY_BOOL);
+    let bp = push_row(&t2, OP_BOOL_PROOF, p2, 0, 0, TY_BOOL);
+    let rc2 = expect_fail_staged(&t2, p2, VERIFY_STAGE_NORMALIZED, VERIFY_ERR_SURVIVING_ALIAS, bp, 37);
+    if rc2 != 0 { return rc2; }
+
+    let t3: Array<U32> = [];
+    new_tape(&t3);
+    let p3 = push_row(&t3, OP_PARAM, 0, 0, 0, TY_U32);
+    let b3 = push_row(&t3, OP_BINDING, 0, 0, 0, TY_U32);
+    let rc3 = expect_fail_staged(&t3, p3, VERIFY_STAGE_NORMALIZED, VERIFY_ERR_SURVIVING_FRONTEND_OP, b3, 37);
+    if rc3 != 0 { return rc3; }
+
+    let t4: Array<U32> = [];
+    new_tape(&t4);
+    let p4 = push_row(&t4, OP_PARAM, 0, 0, 0, TY_U32);
+    let lc = push_row(&t4, OP_LOOP_CONTEXT, 0, 0, 0, 0);
+    let rc4 = expect_fail_staged(&t4, p4, VERIFY_STAGE_NORMALIZED, VERIFY_ERR_SURVIVING_FRONTEND_OP, lc, 37);
+    if rc4 != 0 { return rc4; }
+
+    let t5: Array<U32> = [];
+    new_tape(&t5);
+    let p5 = push_row(&t5, OP_PARAM, 0, 0, 0, TY_U32);
+    let ts = push_row(&t5, OP_TOMBSTONE, 0, 0, 0, 0);
+    expect_fail_staged(&t5, p5, VERIFY_STAGE_NORMALIZED, VERIFY_ERR_SURVIVING_FRONTEND_OP, ts, 37)
+}
+
+// 38. normalize_tape resolves multi-hop OP_ALIAS/OP_BOOL_PROOF, strips frontend rows, compacts & remaps CFG/call/FMA/header
+fn case_38() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let cond = push_row(&t, OP_PARAM, 0, 0, 0, TY_BOOL);
+    let x = push_row(&t, OP_PARAM, 1, 0, 0, TY_U32);
+    let f = push_row(&t, OP_PARAM, 2, 0, 0, TY_F64);
+    let _bdg = push_row(&t, OP_BINDING, 0, 0, 0, TY_U32);
+    t[5] = _bdg;
+    let a1 = push_row(&t, OP_ALIAS, x, 0, 0, TY_U32);
+    let a2 = push_row(&t, OP_ALIAS, a1, 0, 0, TY_U32);
+    let bp = push_row(&t, OP_BOOL_PROOF, cond, 0, 0, TY_BOOL);
+    let _snap = push_row(&t, OP_MUTABLE_SNAPSHOT, 0, 0, 0, 0);
+    let _lc = push_row(&t, OP_LOOP_CONTEXT, 0, 0, 0, 0);
+    let _ps = push_row(&t, OP_PATTERN_STATE, 0, 0, 0, 0);
+    let _pb = push_row(&t, OP_PATTERN_BINDING, 0, 0, 0, 0);
+    let _pl = push_row(&t, OP_PATTERN_SLOT, 0, 0, 0, 0);
+    let _gb = push_row(&t, OP_GENERIC_BINDINGS, 0, 0, 0, 0);
+    let _ga = push_row(&t, OP_GENERIC_ALIAS, 0, 0, 0, 0);
+    let _tf = push_row(&t, OP_TAG_FACT, 0, 0, 0, 0);
+    let _rf = push_row(&t, OP_RANGE_FACT, 0, 0, 0, 0);
+    let _rs = push_row(&t, OP_RANGE_SCOPE, 0, 0, 0, 0);
+    let _ts = push_row(&t, OP_TOMBSTONE, 0, 0, 0, 0);
+    let br = push_row(&t, OP_BRANCH, bp, 0, 0, 0);
+    let by = push_row(&t, OP_BLOCK, 0, 0, 0, 0);
+    let arg = push_row(&t, OP_ARG_LINK, a2, 0, 0, 0);
+    let call = push_row(&t, OP_CALL, 0, arg, 0, TY_U32);
+    let ey = push_row(&t, OP_EDGE, call, 0, 0, 0);
+    let bn = push_row(&t, OP_BLOCK, 0, 0, 0, 0);
+    let en = push_row(&t, OP_EDGE, a2, 0, 0, 0);
+    let bj = push_row(&t, OP_BLOCK, 0, 0, 0, 0);
+    let phi = push_row(&t, OP_PHI, ey, en, 0, TY_U32);
+    let fma = push_row(&t, OP_F64_FMADD, f, f, f, TY_F64);
+    let _use_fma = push_row(&t, OP_BLACK_BOX, fma, 0, 0, TY_F64);
+    let res_alias = push_row(&t, OP_ALIAS, phi, 0, 0, TY_U32);
+    t[br + 2] = by;
+    t[br + 6] = bn;
+    t[ey + 2] = bj;
+    t[ey + 6] = phi;
+    t[en + 2] = bj;
+    t[en + 6] = phi;
+    let before_len = t.length;
+    let new_res = normalize_tape(&t, res_alias);
+    if t.length >= before_len { return 538; }
+    if t[5] != 28 { return 538; } // OP_PARAM x3 at 7,14,21 -> first body row (OP_BRANCH) compacted to 28
+    if t[new_res] != OP_PHI { return 538; }
+    expect_ok_staged(&t, new_res, VERIFY_STAGE_NORMALIZED, 38)
+}
+
+// 39. normalize_tape preserves cyclic and dangling OP_ALIAS so verify_ir catches them
+fn case_39() -> U32 {
+    let t1: Array<U32> = [];
+    new_tape(&t1);
+    let a1 = push_row(&t1, OP_ALIAS, 14, 0, 0, TY_U32);
+    let _a2 = push_row(&t1, OP_ALIAS, a1, 0, 0, TY_U32);
+    let s1 = push_row(&t1, OP_U32_LOW, a1, 0, 0, TY_U32);
+    let r1 = normalize_tape(&t1, s1);
+    let rc1 = expect_fail_staged(&t1, r1, VERIFY_STAGE_NORMALIZED, VERIFY_ERR_ALIAS_CYCLE, U32_MAX, 39);
+    if rc1 != 0 { return rc1; }
+
+    let t2: Array<U32> = [];
+    new_tape(&t2);
+    let p2 = push_row(&t2, OP_PARAM, 0, 0, 0, TY_U32);
+    let bad = push_row(&t2, OP_ALIAS, 700, 0, 0, TY_U32);
+    let r2 = normalize_tape(&t2, bad);
+    let rc2 = expect_fail_staged(&t2, r2, VERIFY_STAGE_NORMALIZED, VERIFY_ERR_OOB_OPERAND, t2.length, 39);
+    if rc2 != 0 { return rc2; }
+    let r3 = normalize_tape(&t2, p2);
+    expect_fail_staged(&t2, r3, VERIFY_STAGE_NORMALIZED, VERIFY_ERR_DANGLING_ALIAS, bad, 39)
+}
+
+// 40. normalize_tape converts OP_DEBUG-referenced OP_BINDING to DEBUG_KIND_BINDING and strips unreferenced bindings
+fn case_40() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    t[6] = 1073741824u32;
+    let _hdr = push_row(&t, OP_DEBUG, 0, 0, 100, 0);
+    let p = push_row(&t, OP_PARAM, 0, 0, 0, TY_U32);
+    let scope = push_row(&t, OP_DEBUG, 1, 0, 100, 0);
+    let _dead_bdg = push_row(&t, OP_BINDING, 0, 0, 0, TY_U32);
+    let live_bdg = push_row(&t, OP_BINDING, 0, 0, 0, TY_U32);
+    let a = push_row(&t, OP_ALIAS, p, 0, 0, TY_U32);
+    let dbg_bind = push_row(&t, OP_DEBUG, 4, 10, 20, scope);
+    t[dbg_bind + 4] = live_bdg;
+    t[dbg_bind + 5] = a;
+    let out = push_row(&t, OP_I32_ADD, a, p, 0, TY_U32);
+    let new_res = normalize_tape(&t, out);
+    // _hdr=7, p=14, scope=21, _dead_bdg stripped, live_bdg -> DEBUG_KIND_BINDING at 28, a stripped.
+    if t[28] != OP_DEBUG || t[29] != DEBUG_KIND_BINDING { return 540; }
+    expect_ok_staged(&t, new_res, VERIFY_STAGE_NORMALIZED, 40)
+}
+
+// 41. normalize_tape pins demanded OP_TOMBSTONE for verify_ir, while cascading undemanded tombstone chains
+fn case_41() -> U32 {
+    // 41a: demanded tombstone must remain pinned so verify_ir catches VERIFY_ERR_TOMBSTONE_REF
+    let t1: Array<U32> = [];
+    new_tape(&t1);
+    let p1 = push_row(&t1, OP_PARAM, 0, 0, 0, TY_U32);
+    let ts1 = push_row(&t1, OP_TOMBSTONE, 0, 0, 0, TY_U32);
+    let add1 = push_row(&t1, OP_I32_ADD, p1, ts1, 0, TY_U32);
+    let r1 = normalize_tape(&t1, add1);
+    let rc1 = expect_fail_staged(&t1, r1, VERIFY_STAGE_NORMALIZED, VERIFY_ERR_TOMBSTONE_REF, r1, 41);
+    if rc1 != 0 { return rc1; }
+
+    // 41b: undemanded pure chain referencing a tombstone is stripped cleanly and passes VERIFY_STAGE_NORMALIZED
+    let t2: Array<U32> = [];
+    new_tape(&t2);
+    let p2 = push_row(&t2, OP_PARAM, 0, 0, 0, TY_U32);
+    let ts2 = push_row(&t2, OP_TOMBSTONE, 0, 0, 0, TY_U32);
+    let _dead_pair = push_row(&t2, OP_U32_PAIR, ts2, p2, 0, TY_U64);
+    let _dead_low = push_row(&t2, OP_U32_LOW, _dead_pair, 0, 0, TY_U32);
+    let r2 = normalize_tape(&t2, p2);
+    if t2.length != 14 { return 541; }
+    expect_ok_staged(&t2, r2, VERIFY_STAGE_NORMALIZED, 41)
+}
+
+// 42. Review regression checks: OP_DEFERRED_SLICE row+7 slot preservation, OP_BRANCH +5 clear,
+//     and dangling OP_ALIAS -> stripped OP_BINDING never silently healing onto a compacted neighbor.
+fn case_42() -> U32 {
+    // 42a: OP_DEFERRED_SLICE (words != 0) converts legacy row+7 OP_TOMBSTONE to OP_PLANNER_BARRIER
+    let t1: Array<U32> = [];
+    new_tape(&t1);
+    let p1 = push_row(&t1, OP_PARAM, 0, 0, 0, TY_U64);
+    let _dead = push_row(&t1, OP_BINDING, 0, 0, 0, TY_U32);
+    let ds = push_row(&t1, OP_DEFERRED_SLICE, p1, 1u32 << 18, 0, TY_U64);
+    let _slot = push_row(&t1, OP_TOMBSTONE, 0, 0, 0, 0);
+    let r1 = normalize_tape(&t1, ds);
+    if r1 != 14 || t1.length != 28 || t1[21] != OP_PLANNER_BARRIER { return 542; }
+    let rc1 = expect_ok_staged(&t1, r1, VERIFY_STAGE_NORMALIZED, 42);
+    if rc1 != 0 { return rc1; }
+
+    // 42b: OP_BRANCH +5 stale pre-hoist slot is cleared to 0
+    let t2: Array<U32> = [];
+    new_tape(&t2);
+    let c2 = push_row(&t2, OP_PARAM, 0, 0, 0, TY_BOOL);
+    let pre = push_row(&t2, OP_TOMBSTONE, 0, 0, 0, 0);
+    let br = push_row(&t2, OP_BRANCH, c2, 28, 0, 35);
+    t2[br + 5] = pre;
+    let _b1 = push_row(&t2, OP_BLOCK, 0, 0, 0, 0);
+    let _b2 = push_row(&t2, OP_BLOCK, 0, 0, 0, 0);
+    let _ = normalize_tape(&t2, 0);
+    if t2[14] != OP_BRANCH || t2[14 + 5] != 0 { return 542; }
+
+    // 42c: malformed OP_ALIAS pointing to stripped OP_BINDING stays dangling (does not heal onto OP_PARAM)
+    let t3: Array<U32> = [];
+    new_tape(&t3);
+    let bad_bdg = push_row(&t3, OP_BINDING, 0, 0, 0, TY_U32);
+    let p3 = push_row(&t3, OP_PARAM, 0, 0, 0, TY_U32);
+    let bad_a = push_row(&t3, OP_ALIAS, bad_bdg, 0, 0, TY_U32);
+    let r3 = normalize_tape(&t3, p3);
+    expect_fail_staged(&t3, r3, VERIFY_STAGE_NORMALIZED, VERIFY_ERR_DANGLING_ALIAS, U32_MAX, 42)
+}
+
 pub fn main() -> U32 {
     var rc = case_1(); if rc != 0 { return rc; }
     rc = case_2(); if rc != 0 { return rc; }
@@ -667,6 +861,12 @@ pub fn main() -> U32 {
     rc = case_34(); if rc != 0 { return rc; }
     rc = case_35(); if rc != 0 { return rc; }
     rc = case_36(); if rc != 0 { return rc; }
+    rc = case_37(); if rc != 0 { return rc; }
+    rc = case_38(); if rc != 0 { return rc; }
+    rc = case_39(); if rc != 0 { return rc; }
+    rc = case_40(); if rc != 0 { return rc; }
+    rc = case_41(); if rc != 0 { return rc; }
+    rc = case_42(); if rc != 0 { return rc; }
     0
 }
 """
@@ -686,6 +886,7 @@ def check_synthetic_unit_tests(compiler: Path, work: Path):
         f"-Dtarget={arch}",
         f"-Dos={os_name}",
         str(SELF_HOST_DIR / "ir_opcodes.dew"),
+        str(SELF_HOST_DIR / "tape_normalize.dew"),
         str(SELF_HOST_DIR / "verify_ir.dew"),
         str(harness_src),
     ])
@@ -715,7 +916,7 @@ def check_synthetic_unit_tests(compiler: Path, work: Path):
             f"synthetic verify_ir unit test failed with exit code {run_res.returncode} "
             f"(1xx=unexpected fail, 2xx=unexpected pass, 3xx=wrong reason, 4xx=wrong row)"
         )
-    print("  [ok] 36/36 synthetic verify_ssa_tape invariant unit tests passed", flush=True)
+    print("  [ok] 42/42 synthetic verify_ssa_tape & normalize_tape invariant unit tests passed", flush=True)
 
 
 def check_e2e_pr95_fault_injection(compiler: Path, work: Path):
