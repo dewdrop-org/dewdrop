@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Verification gate for the opt-in SSA IR verifier (`--verify-ir`) and capacity guards.
+"""Verification gate for the opt-in SSA IR verifier (`--verify-ir`, `--verify-after-each-pass`) and capacity guards.
 
 Exercises:
 1. Positive / byte-identical parity on the full self-hosted compiler (`self_host/`) across
    x86_64 (release, debug, release + --debug-info=full), aarch64, riscv64, and wasm32-wasi,
-   plus key language/optimization/stdlib fixtures.
-2. CLI option checks (duplicate `--verify-ir` rejection, `--dump-ir --verify-ir` compatibility).
-3. Direct synthetic SSA tape unit tests invoking `verify_ssa_tape` from `self_host/verify_ir.dew`
-   across every verified invariant (codes 1..16, including tombstoned OP_CONST, OOB/unaligned
-   operands, cyclic aliases, use-before-def, dead producers, invalid branch/edge/phi/select/
-   edge-move/arg-link/match-table/OP_DEBUG rows).
+   plus key language/optimization/stdlib fixtures under both `--verify-ir` and `--verify-after-each-pass`.
+2. CLI option checks (duplicate `--verify-ir` / `--verify-after-each-pass` rejection, combined
+   flags, and `--dump-ir` compatibility).
+3. Direct synthetic SSA tape unit tests invoking `verify_ssa_tape` / `verify_ssa_tape_staged`
+   from `self_host/verify_ir.dew` across every verified invariant (codes 1..24, including
+   tombstoned OP_CONST, OOB/unaligned operands, cyclic/dangling aliases, use-before-def,
+   dominance, dead producers, invalid branch/edge/phi/select/edge-move/arg-link/match-table/
+   OP_DEBUG rows, block backedge metadata, row & edge-move types, post-liveness use-count/
+   last-use exactness, post-homing HOME_* tags, and binary SIMD min/max opcodes 595..598).
 4. End-to-end compiler fault injection reverting the `op != OP_CONST` guard in
-   `self_host/control.dew:prune_control` to prove `--verify-ir` catches the exact PR #95 bug.
+   `self_host/control.dew:prune_control` to prove `--verify-ir` catches it at `finish` and
+   `--verify-after-each-pass` pinpoints it immediately at `simplify-control`.
 5. Loud capacity-overflow diagnostics and dynamic growth checks (struct fields, enum variants,
    enum payload fields, generic routine specializations, generic type parameters, and
    `private_argument_record` hash-table growth past 512 entries).
@@ -54,20 +58,27 @@ def run_cmd(cmd, *, cwd=ROOT, timeout=90):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=timeout)
 
 
-def assert_compile_parity(compiler: Path, label: str, extra_args: list[str], sources: list[Path]):
+def assert_compile_parity(
+    compiler: Path,
+    label: str,
+    extra_args: list[str],
+    sources: list[Path],
+    *,
+    verify_flag: str = "--verify-ir",
+):
     base_cmd = [str(compiler), *extra_args, *[str(s) for s in sources]]
-    ver_cmd = [str(compiler), "--verify-ir", *extra_args, *[str(s) for s in sources]]
+    ver_cmd = [str(compiler), verify_flag, *extra_args, *[str(s) for s in sources]]
     r_base = run_cmd(base_cmd)
     if r_base.returncode != 0:
         raise AssertionError(f"{label} (baseline) failed rc={r_base.returncode}:\n{r_base.stderr.decode('utf-8', 'replace')}")
     r_ver = run_cmd(ver_cmd)
     if r_ver.returncode != 0:
-        raise AssertionError(f"{label} (--verify-ir) failed rc={r_ver.returncode}:\n{r_ver.stderr.decode('utf-8', 'replace')}")
+        raise AssertionError(f"{label} ({verify_flag}) failed rc={r_ver.returncode}:\n{r_ver.stderr.decode('utf-8', 'replace')}")
     if r_ver.stderr:
-        raise AssertionError(f"{label} (--verify-ir) emitted unexpected stderr:\n{r_ver.stderr.decode('utf-8', 'replace')}")
+        raise AssertionError(f"{label} ({verify_flag}) emitted unexpected stderr:\n{r_ver.stderr.decode('utf-8', 'replace')}")
     if r_base.stdout != r_ver.stdout:
         raise AssertionError(
-            f"{label}: --verify-ir changed output bytes ({len(r_base.stdout)} vs {len(r_ver.stdout)})"
+            f"{label}: {verify_flag} changed output bytes ({len(r_base.stdout)} vs {len(r_ver.stdout)})"
         )
 
 
@@ -82,8 +93,9 @@ def check_positive_self_host(compiler: Path):
         ("self_host wasm32-wasi release", ["-Dtarget=wasm32-wasi"]),
     ]
     for label, args in configs:
-        assert_compile_parity(compiler, label, args, sh)
-    print(f"  [ok] self_host --verify-ir parity ({len(configs)} target/mode configs)", flush=True)
+        assert_compile_parity(compiler, label, args, sh, verify_flag="--verify-ir")
+        assert_compile_parity(compiler, label, args, sh, verify_flag="--verify-after-each-pass")
+    print(f"  [ok] self_host --verify-ir & --verify-after-each-pass parity ({len(configs)} target/mode configs)", flush=True)
 
 
 def check_positive_fixtures(compiler: Path):
@@ -111,20 +123,34 @@ def check_positive_fixtures(compiler: Path):
         ("recursive-aggregates x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/recursive-aggregates.dew"]),
     ]
     for label, args, srcs in fixture_cases:
-        assert_compile_parity(compiler, label, args, srcs)
+        assert_compile_parity(compiler, label, args, srcs, verify_flag="--verify-ir")
+        assert_compile_parity(compiler, label, args, srcs, verify_flag="--verify-after-each-pass")
 
-    # Duplicate --verify-ir option must fail cleanly with exit 2 and no stdout.
+    # Duplicate --verify-ir / --verify-after-each-pass options must fail cleanly with exit 2 and no stdout.
     dup = run_cmd([str(compiler), "--verify-ir", "--verify-ir", str(ROOT / "fixtures/scalars.dew")])
     if dup.returncode != 2 or dup.stdout or b"duplicate option: --verify-ir" not in dup.stderr:
         raise AssertionError(f"duplicate --verify-ir check failed: rc={dup.returncode} out={len(dup.stdout)} err={dup.stderr!r}")
 
-    # --dump-ir --verify-ir must succeed cleanly and match --dump-ir.
+    dup_each = run_cmd([str(compiler), "--verify-after-each-pass", "--verify-after-each-pass", str(ROOT / "fixtures/scalars.dew")])
+    if dup_each.returncode != 2 or dup_each.stdout or b"duplicate option: --verify-after-each-pass" not in dup_each.stderr:
+        raise AssertionError(f"duplicate --verify-after-each-pass check failed: rc={dup_each.returncode} out={len(dup_each.stdout)} err={dup_each.stderr!r}")
+
+    # Combined --verify-ir --verify-after-each-pass must succeed cleanly with identical bytes.
+    comb = run_cmd([str(compiler), "--verify-ir", "--verify-after-each-pass", str(ROOT / "fixtures/type-namespaced-functions.dew")])
+    plain = run_cmd([str(compiler), str(ROOT / "fixtures/type-namespaced-functions.dew")])
+    if comb.returncode != 0 or comb.stderr or comb.stdout != plain.stdout:
+        raise AssertionError(f"combined --verify-ir --verify-after-each-pass failed: rc={comb.returncode} err={comb.stderr!r}")
+
+    # --dump-ir --verify-ir and --dump-ir --verify-after-each-pass must succeed cleanly and match --dump-ir.
     dump_plain = run_cmd([str(compiler), "--dump-ir", str(ROOT / "fixtures/type-namespaced-functions.dew")])
     dump_ver = run_cmd([str(compiler), "--dump-ir", "--verify-ir", str(ROOT / "fixtures/type-namespaced-functions.dew")])
+    dump_each = run_cmd([str(compiler), "--dump-ir", "--verify-after-each-pass", str(ROOT / "fixtures/type-namespaced-functions.dew")])
     if dump_plain.returncode != 0 or dump_ver.returncode != 0 or dump_plain.stdout != dump_ver.stdout:
         raise AssertionError(f"--dump-ir --verify-ir mismatch: rc={dump_ver.returncode} err={dump_ver.stderr!r}")
+    if dump_each.returncode != 0 or dump_each.stderr or dump_plain.stdout != dump_each.stdout:
+        raise AssertionError(f"--dump-ir --verify-after-each-pass mismatch: rc={dump_each.returncode} err={dump_each.stderr!r}")
 
-    print(f"  [ok] fixture --verify-ir parity ({len(fixture_cases)} fixture configs + CLI flags)", flush=True)
+    print(f"  [ok] fixture --verify-ir & --verify-after-each-pass parity ({len(fixture_cases)} fixture configs + CLI flags)", flush=True)
 
 
 SYNTHETIC_UNIT_HARNESS = r"""
@@ -134,7 +160,7 @@ fn module_info(module: Words) -> U32 { module[0] + module[1] }
 fn compiler_phase(tag: U32) -> U32 { let _ = tag; 0 }
 fn pure_instruction(op: U32) -> Bool { op >= 65 && op < 582 }
 fn packed_mem_op(op: U32) -> Bool { op >= OP_PACKED_MEM_FIRST && op <= 594 }
-fn native_effect_op(op: U32) -> Bool { op >= 600 && op <= 612 }
+fn native_effect_op(op: U32) -> Bool { op >= 600 && op <= OP_NATIVE_EFFECT_LAST }
 fn debug_tape_enabled(tape: Words) -> Bool { (tape[6] & 1073741824u32) != 0 }
 fn debug_tape_error(tape: Words, module: Words) -> U32 { let _ = tape; let _ = module; 0 }
 fn compile_spill_warning(first: U32, end: U32, loads: U32, stores: U32) -> U32 {
@@ -362,10 +388,246 @@ fn case_18() -> U32 {
     expect_fail(&t, 0, VERIFY_ERR_BAD_DEBUG, bad_dbg, 18)
 }
 
+fn expect_ok_staged(t: Words, result: U32, stage_flags: U32, code_id: U32) -> U32 {
+    let m: Array<U32> = [0, 0];
+    let err: Array<U32> = [0, 0, 0];
+    if !verify_ssa_tape_staged(t, &m, result, 0, stage_flags, &err) { return 100 + code_id; }
+    0
+}
+
+fn expect_fail_staged(t: Words, result: U32, stage_flags: U32, want_reason: U32, want_row: U32, code_id: U32) -> U32 {
+    let m: Array<U32> = [0, 0];
+    let err: Array<U32> = [0, 0, 0];
+    if verify_ssa_tape_staged(t, &m, result, 0, stage_flags, &err) { return 200 + code_id; }
+    if err[0] != want_reason { return 300 + code_id; }
+    if want_row != U32_MAX && err[1] != want_row { return 400 + code_id; }
+    0
+}
+
 // 19. Non-multiple-of-7 tape length
 fn case_19() -> U32 {
     let t: Array<U32> = [0, 0, 0, 0, 0, 0, 0, 1, 2];
     expect_fail(&t, 0, VERIFY_ERR_TAPE_LEN, 0, 19)
+}
+
+// 20. Dominance violation: value defined in `yes` arm used in diamond join block
+fn case_20() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let cond = push_row(&t, OP_PARAM, 0, 0, 0, TY_BOOL);    // 7
+    let x = push_row(&t, OP_PARAM, 1, 0, 0, TY_U32);        // 14
+    let _br = push_row(&t, OP_BRANCH, cond, 28, 0, 49);     // 21 -> yes=28, no=49
+    let _by = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 28
+    let yv = push_row(&t, OP_I32_ADD, x, x, 0, TY_U32);     // 35 (only defined in yes arm!)
+    let _ey = push_row(&t, OP_EDGE, 0, 63, 0, 0);           // 42 -> join=63
+    let _bn = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 49
+    let _en = push_row(&t, OP_EDGE, 0, 63, 0, 0);           // 56 -> join=63
+    let _bj = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 63
+    let bad = push_row(&t, OP_I32_ADD, yv, x, 0, TY_U32);   // 70 (yv does not dominate join!)
+    expect_fail(&t, bad, VERIFY_ERR_DOMINANCE, bad, 20)
+}
+
+// 21. Valid dominance: entry-block def used in both arms and diamond join block via OP_PHI
+fn case_21() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let cond = push_row(&t, OP_PARAM, 0, 0, 0, TY_BOOL);    // 7
+    let x = push_row(&t, OP_PARAM, 1, 0, 0, TY_U32);        // 14
+    let _br = push_row(&t, OP_BRANCH, cond, 28, 0, 49);     // 21
+    let _by = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 28
+    let yv = push_row(&t, OP_I32_ADD, x, x, 0, TY_U32);     // 35
+    let ey = push_row(&t, OP_EDGE, yv, 63, 0, 70);          // 42 -> phi=70
+    let _bn = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 49
+    let en = push_row(&t, OP_EDGE, x, 63, 0, 70);           // 56 -> phi=70
+    let _bj = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 63
+    let phi = push_row(&t, OP_PHI, ey, en, 0, TY_U32);      // 70
+    let out = push_row(&t, OP_I32_ADD, phi, x, 0, TY_U32);  // 77
+    expect_ok(&t, out, 21)
+}
+
+// 22. Dangling undemanded OP_ALIAS pointing out of bounds
+fn case_22() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let p = push_row(&t, OP_PARAM, 0, 0, 0, TY_U32);
+    let bad_alias = push_row(&t, OP_ALIAS, 700, 0, 0, TY_U32);
+    expect_fail(&t, p, VERIFY_ERR_DANGLING_ALIAS, bad_alias, 22)
+}
+
+// 23. Cyclic undemanded OP_ALIAS chain
+fn case_23() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let p = push_row(&t, OP_PARAM, 0, 0, 0, TY_U32);        // 7
+    let a1 = push_row(&t, OP_ALIAS, 21, 0, 0, TY_U32);      // 14 -> 21
+    let _a2 = push_row(&t, OP_ALIAS, a1, 0, 0, TY_U32);     // 21 -> 14
+    expect_fail(&t, p, VERIFY_ERR_DANGLING_ALIAS, a1, 23)
+}
+
+// 24. Undemanded OP_ALIAS targeting a non-producer OP_BLOCK row
+fn case_24() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let p = push_row(&t, OP_PARAM, 0, 0, 0, TY_U32);
+    let blk = push_row(&t, OP_BLOCK, 0, 0, 0, 0);
+    let bad_alias = push_row(&t, OP_ALIAS, blk, 0, 0, TY_U32);
+    expect_fail(&t, p, VERIFY_ERR_DANGLING_ALIAS, bad_alias, 24)
+}
+
+// 25. Irreducible CFG: backward OP_EDGE to a non-dominating sibling OP_BLOCK
+fn case_25() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let cond = push_row(&t, OP_PARAM, 0, 0, 0, TY_BOOL);    // 7
+    let _br = push_row(&t, OP_BRANCH, cond, 21, 0, 35);     // 14 -> yes=21, no=35
+    let by = push_row(&t, OP_BLOCK, 0, 0, 0, 0);            // 21
+    let _ey = push_row(&t, OP_EDGE, 0, 49, 0, 0);           // 28 -> join=49
+    let _bn = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 35
+    let bad_e = push_row(&t, OP_EDGE, 0, by, 0, 0);         // 42 -> backward jump to sibling `by`!
+    let _bj = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 49
+    expect_fail(&t, 0, VERIFY_ERR_BAD_BLOCK_TARGET, bad_e, 25)
+}
+
+// 26. Post-label_control corrupted OP_BLOCK loop backedge metadata
+fn case_26() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let p = push_row(&t, OP_PARAM, 0, 0, 0, TY_U32);        // 7
+    let blk = push_row(&t, OP_BLOCK, 0, 21, 0, 0);          // 14: claims backedge at row 21 (not an OP_EDGE!)
+    let c = push_row(&t, OP_CONST, 1, 0, 0, TY_U32);        // 21
+    let s = push_row(&t, OP_I32_ADD, p, c, 0, TY_U32);      // 28
+    expect_fail_staged(&t, s, VERIFY_STAGE_LABELED, VERIFY_ERR_BAD_BLOCK_TARGET, blk, 26)
+}
+
+// 27. OP_PHI incoming edge pointing to OP_CONST instead of OP_EDGE/OP_SELECT/OP_TOMBSTONE
+fn case_27() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let c = push_row(&t, OP_CONST, 5, 0, 0, TY_U32);
+    let phi = push_row(&t, OP_PHI, c, 0, 0, TY_U32);
+    expect_fail(&t, phi, VERIFY_ERR_BAD_PHI_EDGE, phi, 27)
+}
+
+// 28. Row type inconsistency: OP_I32_ADD taking a TY_U64 operand
+fn case_28() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let p32 = push_row(&t, OP_PARAM, 0, 0, 0, TY_U32);
+    let p64 = push_row(&t, OP_PARAM, 1, 0, 0, TY_U64);
+    let bad = push_row(&t, OP_I32_ADD, p32, p64, 0, TY_U32);
+    expect_fail(&t, bad, VERIFY_ERR_BAD_TYPE, bad, 28)
+}
+
+// 29. Demanded value producer with invalid/void type 0
+fn case_29() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let bad_c = push_row(&t, OP_CONST, 7, 0, 0, 0);
+    expect_fail(&t, bad_c, VERIFY_ERR_BAD_TYPE, bad_c, 29)
+}
+
+// 30. OP_EDGE -> OP_PHI type mismatch (TY_F64 source into TY_U32 OP_PHI)
+fn case_30() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let cond = push_row(&t, OP_PARAM, 0, 0, 0, TY_BOOL);    // 7
+    let x = push_row(&t, OP_PARAM, 1, 0, 0, TY_U32);        // 14
+    let f = push_row(&t, OP_PARAM, 2, 0, 0, TY_F64);        // 21
+    let _br = push_row(&t, OP_BRANCH, cond, 35, 0, 49);     // 28
+    let _by = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 35
+    let ey = push_row(&t, OP_EDGE, f, 63, 0, 70);           // 42: TY_F64 into TY_U32 phi!
+    let _bn = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 49
+    let en = push_row(&t, OP_EDGE, x, 63, 0, 70);           // 56
+    let _bj = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 63
+    let phi = push_row(&t, OP_PHI, ey, en, 0, TY_U32);      // 70
+    expect_fail(&t, phi, VERIFY_ERR_BAD_EDGE_TYPE, ey, 30)
+}
+
+// 31. OP_EDGE_MOVE -> OP_MUTABLE_PHI type mismatch (TY_U64 source into TY_U32 OP_MUTABLE_PHI)
+fn case_31() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let x64 = push_row(&t, OP_PARAM, 0, 0, 0, TY_U64);      // 7
+    let _e0 = push_row(&t, OP_EDGE, 0, 21, 0, 0);           // 14 -> blk=21
+    let blk = push_row(&t, OP_BLOCK, 0, 0, 0, 0);           // 21
+    let phi = push_row(&t, OP_MUTABLE_PHI, 0, blk, 0, TY_U32); // 28
+    let mv = push_row(&t, OP_EDGE_MOVE, x64, 0, 0, phi);    // 35
+    let e_back = push_row(&t, OP_EDGE, 0, blk, mv, 0);      // 42
+    expect_fail(&t, phi, VERIFY_ERR_BAD_EDGE_TYPE, e_back, 31)
+}
+
+// 32. Post-liveness exactness: valid exact liveness passes, and zeroed use_count fails
+fn case_32() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let p = push_row(&t, OP_PARAM, 0, 0, 0, TY_U32);        // 7
+    let c = push_row(&t, OP_CONST, 42, 0, 0, TY_U32);       // 14
+    let s = push_row(&t, OP_I32_ADD, p, c, 0, TY_U32);      // 21
+    let end = t.length;                                     // 28
+    t[p + 3] = 1; t[p + 4] = s;
+    t[c + 3] = 1; t[c + 4] = s;
+    t[s + 3] = 1; t[s + 4] = end;
+    let st = VERIFY_STAGE_LIVENESS | VERIFY_STAGE_EXACT_LIVENESS;
+    let ok = expect_ok_staged(&t, s, st, 32);
+    if ok != 0 { return ok; }
+    t[p + 3] = 0; // corrupt use_count to 0 while `s` still uses `p`
+    expect_fail_staged(&t, s, st, VERIFY_ERR_BAD_USE_COUNT, p, 32)
+}
+
+// 33. Post-liveness last_use violation: last_use precedes a live consumer
+fn case_33() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let p = push_row(&t, OP_PARAM, 0, 0, 0, TY_U32);        // 7
+    let s1 = push_row(&t, OP_I32_ADD, p, p, 0, TY_U32);     // 14
+    let s2 = push_row(&t, OP_I32_ADD, s1, p, 0, TY_U32);    // 21
+    let end = t.length;                                     // 28
+    t[p + 3] = 3; t[p + 4] = s1; // stale! `s2` (row 21) also uses `p`
+    t[s1 + 3] = 1; t[s1 + 4] = s2;
+    t[s2 + 3] = 1; t[s2 + 4] = end;
+    expect_fail_staged(&t, s2, VERIFY_STAGE_LIVENESS, VERIFY_ERR_BAD_LAST_USE, p, 33)
+}
+
+// 34. Post-homing HOME_XMM_TAG assigned to an integer row
+fn case_34() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let p = push_row(&t, OP_PARAM, 0, 0, 0, TY_U32);
+    let s = push_row(&t, OP_I32_ADD, p, p, 0, TY_U32);
+    t[s + 5] = HOME_XMM_TAG | 2u32;
+    let st = VERIFY_STAGE_HOMING | (TARGET_ARCH_X86_64 << VERIFY_STAGE_ARCH_SHIFT);
+    expect_fail_staged(&t, s, st, VERIFY_ERR_BAD_HOME, s, 34)
+}
+
+// 35. Post-homing valid GP+XMM tags pass, and out-of-range x86_64 GP reg (20) fails
+fn case_35() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let p = push_row(&t, OP_PARAM, 0, 0, 0, TY_U32);
+    let f = push_row(&t, OP_PARAM, 1, 0, 0, TY_F64);
+    let s = push_row(&t, OP_I32_ADD, p, p, 0, TY_U32);
+    let fs = push_row(&t, OP_F64_ADD, f, f, 0, TY_F64);
+    let _ret = push_row(&t, OP_RETURN, s, 0, 0, 0);
+    t[s + 5] = HOME_GP_TAG | 3u32;
+    t[fs + 5] = HOME_XMM_TAG | 4u32;
+    let st = VERIFY_STAGE_HOMING | (TARGET_ARCH_X86_64 << VERIFY_STAGE_ARCH_SHIFT);
+    let ok = expect_ok_staged(&t, fs, st, 35);
+    if ok != 0 { return ok; }
+    t[s + 5] = HOME_GP_TAG | 20u32; // invalid x86_64 GP register (>= 16)
+    expect_fail_staged(&t, fs, st, VERIFY_ERR_BAD_HOME, s, 35)
+}
+
+// 36. Binary SIMD min/max opcode (OP_VEC_SMIN) validates RHS vector type
+fn case_36() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let v = push_row(&t, OP_PARAM, 0, 0, 0, TY_I32X4);
+    let s = push_row(&t, OP_PARAM, 1, 0, 0, TY_U32);        // scalar U32 (invalid RHS for vec smin!)
+    let ok_v = push_row(&t, OP_VEC_SMIN, v, v, 0, TY_I32X4);
+    let ok = expect_ok(&t, ok_v, 36);
+    if ok != 0 { return ok; }
+    let bad_v = push_row(&t, OP_VEC_SMIN, v, s, 0, TY_I32X4);
+    expect_fail(&t, bad_v, VERIFY_ERR_BAD_TYPE, bad_v, 36)
 }
 
 pub fn main() -> U32 {
@@ -388,6 +650,23 @@ pub fn main() -> U32 {
     rc = case_17(); if rc != 0 { return rc; }
     rc = case_18(); if rc != 0 { return rc; }
     rc = case_19(); if rc != 0 { return rc; }
+    rc = case_20(); if rc != 0 { return rc; }
+    rc = case_21(); if rc != 0 { return rc; }
+    rc = case_22(); if rc != 0 { return rc; }
+    rc = case_23(); if rc != 0 { return rc; }
+    rc = case_24(); if rc != 0 { return rc; }
+    rc = case_25(); if rc != 0 { return rc; }
+    rc = case_26(); if rc != 0 { return rc; }
+    rc = case_27(); if rc != 0 { return rc; }
+    rc = case_28(); if rc != 0 { return rc; }
+    rc = case_29(); if rc != 0 { return rc; }
+    rc = case_30(); if rc != 0 { return rc; }
+    rc = case_31(); if rc != 0 { return rc; }
+    rc = case_32(); if rc != 0 { return rc; }
+    rc = case_33(); if rc != 0 { return rc; }
+    rc = case_34(); if rc != 0 { return rc; }
+    rc = case_35(); if rc != 0 { return rc; }
+    rc = case_36(); if rc != 0 { return rc; }
     0
 }
 """
@@ -436,7 +715,7 @@ def check_synthetic_unit_tests(compiler: Path, work: Path):
             f"synthetic verify_ir unit test failed with exit code {run_res.returncode} "
             f"(1xx=unexpected fail, 2xx=unexpected pass, 3xx=wrong reason, 4xx=wrong row)"
         )
-    print("  [ok] 19/19 synthetic verify_ssa_tape invariant unit tests passed", flush=True)
+    print("  [ok] 36/36 synthetic verify_ssa_tape invariant unit tests passed", flush=True)
 
 
 def check_e2e_pr95_fault_injection(compiler: Path, work: Path):
@@ -506,12 +785,27 @@ pub fn trigger(x: U32) -> U32 {
         if expected not in stderr_txt:
             raise AssertionError(f"PR #95 fault injection stderr missing {expected!r}:\n{stderr_txt}")
 
-    # Confirm the clean compiler passes the exact same reproducer with --verify-ir.
+    # With --verify-after-each-pass, the fault must be pinpointed immediately at `simplify-control`.
+    caught_each = run_cmd([str(faulty_bin), "--verify-after-each-pass", f"-Dtarget={arch}", f"-Dos={os_name}", str(repro)])
+    stderr_each = caught_each.stderr.decode("utf-8", "replace")
+    if caught_each.returncode != 3 or caught_each.stdout:
+        raise AssertionError(
+            f"PR #95 --verify-after-each-pass fault injection: expected exit 3 and 0 stdout bytes, "
+            f"got rc={caught_each.returncode}, out={len(caught_each.stdout)} B, stderr:\n{stderr_each}"
+        )
+    for expected in ("dewdrop: IR verification failed in `trigger`", "pass simplify-control", "tombstoned/retired producer row"):
+        if expected not in stderr_each:
+            raise AssertionError(f"PR #95 --verify-after-each-pass stderr missing {expected!r}:\n{stderr_each}")
+
+    # Confirm the clean compiler passes the exact same reproducer with both flags.
     clean = run_cmd([str(compiler), "--verify-ir", f"-Dtarget={arch}", f"-Dos={os_name}", str(repro)])
     if clean.returncode != 0 or clean.stderr:
-        raise AssertionError(f"clean compiler rejected PR #95 reproducer: rc={clean.returncode}\n{clean.stderr!r}")
+        raise AssertionError(f"clean compiler rejected PR #95 reproducer (--verify-ir): rc={clean.returncode}\n{clean.stderr!r}")
+    clean_each = run_cmd([str(compiler), "--verify-after-each-pass", f"-Dtarget={arch}", f"-Dos={os_name}", str(repro)])
+    if clean_each.returncode != 0 or clean_each.stderr:
+        raise AssertionError(f"clean compiler rejected PR #95 reproducer (--verify-after-each-pass): rc={clean_each.returncode}\n{clean_each.stderr!r}")
 
-    print("  [ok] end-to-end PR #95 fault injection (reverted control.dew OP_CONST guard caught with exit 3)", flush=True)
+    print("  [ok] end-to-end PR #95 fault injection (caught at finish with --verify-ir & simplify-control with --verify-after-each-pass)", flush=True)
 
 
 def check_capacity_overflows(compiler: Path, work: Path):
