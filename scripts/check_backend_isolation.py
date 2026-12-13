@@ -64,22 +64,6 @@ LEGACY_CROSS_BACKEND_ALLOWLIST: dict[tuple[str, str], set[str]] = {
         "rv_range_match_pair",
         "rv_thread_block",
     },
-    ("aarch64_vec_loops.dew", "x86"): {
-        "x86_aff_inv_ok",
-        "x86_dp_is_sub_one",
-        "x86_dp_parse_pat_idx",
-        "x86_u8_phi_single_edge",
-        "x86_u8_skip_entry_ok",
-        "x86_u8_skip_match_fast_arm",
-        "x86_u8_strip_u8_widen",
-        "x86_vec_add_const",
-        "x86_vec_find_act_pi",
-        "x86_vec_loop_entry_ok",
-        "x86_vec_meta",
-        "x86_vec_parse_affine_addr",
-        "x86_vec_valid_u32_inv",
-        "x86_vec_valid_u8_inv",
-    },
 }
 
 

@@ -1217,27 +1217,93 @@ def run_real_program_parity(compiler: Path) -> None:
                 )
             checked += 1
 
-    # Verify OP_DEBUG .text invariance on fixtures/auto-vec-loops.dew
+    # Verify OP_DEBUG .text invariance on x86_64 and aarch64 across auto-vec fixtures
     with tempfile.TemporaryDirectory(prefix="dew-vplan-dbg-") as td:
         td_path = Path(td)
-        rel_o = td_path / "rel.o"
-        dbg_o = td_path / "dbg.o"
-        r1 = run_cmd([str(compiler), "-Dtarget=x86_64", "-Dos=linux", "--opt=release", str(ROOT / "fixtures/auto-vec-loops.dew")])
-        r2 = run_cmd([str(compiler), "-Dtarget=x86_64", "-Dos=linux", "--opt=release", "--debug-info=full", "--verify-ir", str(ROOT / "fixtures/auto-vec-loops.dew")])
-        if r1.returncode != 0 or r2.returncode != 0:
-            raise AssertionError(f"OP_DEBUG invariance compile failed: r1={r1.returncode} r2={r2.returncode}")
-        rel_o.write_bytes(r1.stdout)
-        dbg_o.write_bytes(r2.stdout)
-        t1 = run_cmd(["llvm-objcopy", "--dump-section", f".text={td_path / 'rel.text'}", str(rel_o)])
-        t2 = run_cmd(["llvm-objcopy", "--dump-section", f".text={td_path / 'dbg.text'}", str(dbg_o)])
-        if t1.returncode == 0 and t2.returncode == 0:
-            b1 = (td_path / "rel.text").read_bytes()
-            b2 = (td_path / "dbg.text").read_bytes()
-            if b1 != b2:
-                raise AssertionError(f"OP_DEBUG .text invariance failed on auto-vec-loops.dew ({len(b1)} vs {len(b2)} bytes)")
+        for dbg_target, dbg_src in (
+            ("x86_64", ROOT / "fixtures/auto-vec-loops.dew"),
+            ("aarch64", ROOT / "fixtures/auto-vec-loops.dew"),
+            ("aarch64", ROOT / "fixtures/aarch64-vec-plan-neon.dew"),
+        ):
+            rel_o = td_path / f"{dbg_target}-{dbg_src.stem}-rel.o"
+            dbg_o = td_path / f"{dbg_target}-{dbg_src.stem}-dbg.o"
+            r1 = run_cmd([str(compiler), f"-Dtarget={dbg_target}", "-Dos=linux", "--opt=release", str(dbg_src)])
+            r2 = run_cmd([str(compiler), f"-Dtarget={dbg_target}", "-Dos=linux", "--opt=release", "--debug-info=full", "--verify-ir", str(dbg_src)])
+            if r1.returncode != 0 or r2.returncode != 0:
+                raise AssertionError(f"OP_DEBUG invariance compile failed ({dbg_target} {dbg_src.name}): r1={r1.returncode} r2={r2.returncode}")
+            rel_o.write_bytes(r1.stdout)
+            dbg_o.write_bytes(r2.stdout)
+            t1_p = td_path / f"{dbg_target}-{dbg_src.stem}-rel.text"
+            t2_p = td_path / f"{dbg_target}-{dbg_src.stem}-dbg.text"
+            t1 = run_cmd(["llvm-objcopy", "--dump-section", f".text={t1_p}", str(rel_o)])
+            t2 = run_cmd(["llvm-objcopy", "--dump-section", f".text={t2_p}", str(dbg_o)])
+            if t1.returncode == 0 and t2.returncode == 0:
+                b1 = t1_p.read_bytes()
+                b2 = t2_p.read_bytes()
+                if b1 != b2:
+                    raise AssertionError(f"OP_DEBUG .text invariance failed on {dbg_target} {dbg_src.name} ({len(b1)} vs {len(b2)} bytes)")
+
+        # Verify AArch64 NEON VEC_PLAN emission & QEMU execution parity when qemu-aarch64 is available.
+        import shutil
+        qemu_a64 = shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
+        if qemu_a64 and shutil.which("clang") and (shutil.which("lld") or shutil.which("ld.lld")):
+            neon_o = td_path / "aarch64-aarch64-vec-plan-neon-rel.o"
+            dis = run_cmd(["llvm-objdump", "-d", str(neon_o)])
+            if dis.returncode == 0:
+                asm = dis.stdout.decode("utf-8", "replace")
+                fn_asm: dict[str, str] = {}
+                cur_fn: str | None = None
+                cur_lines: list[str] = []
+                for line in asm.splitlines():
+                    if line.endswith(">:") and "<" in line:
+                        if cur_fn is not None:
+                            fn_asm[cur_fn] = "\n".join(cur_lines)
+                        cur_fn = line.split("<", 1)[1].split(">:", 1)[0]
+                        cur_lines = []
+                    elif cur_fn is not None:
+                        cur_lines.append(line)
+                if cur_fn is not None:
+                    fn_asm[cur_fn] = "\n".join(cur_lines)
+                per_fn_checks = (
+                    ("dw_map_iota_u32_to_f64", ("ucvtf\tv", "ushll\tv")),
+                    ("dw_map_f64_abs_sqrt", ("fabs\tv", "fsqrt\tv")),
+                    ("dw_map_u32_shift_xor", ("shl\tv", "ushr\tv", "eor\tv")),
+                    ("dw_map_f64_blend_clamp", ("fcmgt\tv", "bsl\tv")),
+                    ("dw_reduce_f64_max", ("fcmgt\tv", "bsl\tv")),
+                    ("dw_reduce_u32_min", ("umin\tv", "uminv\ts")),
+                    ("dw_reduce_u32_max", ("umax\tv", "umaxv\ts")),
+                    ("dw_reduce_u32_or", ("orr\tv", "ext\tv")),
+                    ("dw_pred_reduce_u8_ne", ("cmeq\tv", "bic\tv", "uaddlp\tv", "uadalp\tv")),
+                    ("dw_pred_map_u32", ("cmhi\tv", "bsl\tv")),
+                    ("dw_reg_range_count_u32", ("and\tv", "sub\tv")),
+                    ("dw_reg_f64_cmp_count_u32", ("fcmgt\tv", "sub\tv", "addp\td")),
+                    ("dw_reg_mixed_width_add", ("addp\td",)),
+                    ("dw_reg_mixed_width_and", ("and\tv", "ext\tv")),
+                    ("dw_reg_mixed_width_or", ("orr\tv", "ext\tv")),
+                    ("dw_reg_mixed_width_min", ("umin\tv",)),
+                    ("dw_outer_gemm_row_f64", ("fmla\tv",)),
+                )
+                for fn_name, expected_ops in per_fn_checks:
+                    body = fn_asm.get(fn_name, "")
+                    for expected_op in expected_ops:
+                        if expected_op not in body:
+                            raise AssertionError(
+                                f"missing AArch64 NEON `{expected_op.strip()}` in {fn_name} (aarch64-vec-plan-neon.dew)"
+                            )
+            neon_exe = td_path / "aarch64-vec-plan-neon"
+            r_link = run_cmd([
+                sys.executable, str(ROOT / "scripts/native_link.py"),
+                "--bootstrap-linux", "aarch64", str(neon_o), str(neon_exe),
+                "--compiler", str(compiler),
+            ])
+            if r_link.returncode != 0:
+                raise AssertionError(f"aarch64-vec-plan-neon link failed:\n{r_link.stderr.decode('utf-8', 'replace')}")
+            r_exec = run_cmd([qemu_a64, str(neon_exe)], timeout=30)
+            if r_exec.returncode != 42:
+                raise AssertionError(f"aarch64-vec-plan-neon exited {r_exec.returncode}, expected 42")
 
     print(
-        f"  [ok] real-program --verify-ir & OP_DEBUG invariance parity ({checked} program x target configs)",
+        f"  [ok] real-program --verify-ir & OP_DEBUG invariance parity ({checked} program x target configs + AArch64 NEON VEC_PLAN QEMU parity)",
         flush=True,
     )
 
