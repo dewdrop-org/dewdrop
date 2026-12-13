@@ -121,7 +121,8 @@ const BW_DBG_EV_STRIDE: U32 = 3
 //   (low 16 bits of [7] = guard_end, bit 31 = has_dispatch_off, bits 16..30 = dispatch_off)
 const BW_PRE_STRIDE: U32 = 8
 
-// Backward register allocator state layout (`st: Array<U32>`, length 56):
+// Backward register allocator state layout (`st: Array<U32>`, header length 79,
+// followed optionally by packed 4-bit per-row loop depths when function has loops):
 //   [0..15]  : bw_home[r] (0 = free, home + 1 = stack home expected in reg r)
 //   [16..31] : bw_wide[r] (0 = 32-bit, 1 = 64-bit)
 //   [32]     : safe_pool_mask (free volatile GP subset of r8..r11, rsi, rdi for current segment)
@@ -132,6 +133,8 @@ const BW_PRE_STRIDE: U32 = 8
 //   [37]     : rax_ok_row (immediately preceding scalar/RO-get/call producer row eligible for RAX)
 //   [38..53] : bw_want_ri[r] (Belady MIN priority: prev touch row/7 in segment, 0 = live-in)
 //   [54]     : cur_want_ri (temporary priority for current bw_resolve_operand call)
+//   [62..77] : bw_weight[r] (10^loop_depth spill weight for resident reg r)
+//   [78]     : cur_weight (temporary 10^loop_depth weight for current bw_resolve_operand call)
 const BW_ST_POOL: U32 = 32
 const BW_ST_EVICT: U32 = 33
 const BW_ST_FLAGS: U32 = 34
@@ -146,7 +149,9 @@ const BW_ST_FWD_REG: U32 = 58
 const BW_ST_CPOOL_POS: U32 = 59
 const BW_ST_CPOOL_LO: U32 = 60
 const BW_ST_CPOOL_HI: U32 = 61
-const BW_ST_LEN: U32 = 62
+const BW_ST_WEIGHT_BASE: U32 = 62
+const BW_ST_CUR_WEIGHT: U32 = 78
+const BW_ST_LEN: U32 = 79
 const BW_FWD_HALF_MUL: U32 = 16
 
 // Safe volatile GP registers that scalar ALU, cmp, shift, div, select, guard,
@@ -626,6 +631,7 @@ fn bw_flush_reg(bcode: Words, ins: Words, st: Words, spilled: Words, reg: U32) -
     st[reg] = 0;
     st[16 + reg] = 0;
     st[BW_ST_WANT_BASE + reg] = 0;
+    st[BW_ST_WEIGHT_BASE + reg] = 0;
 }
 
 fn bw_flush_mask(bcode: Words, ins: Words, st: Words, spilled: Words, mask: U32) -> Unit {
@@ -696,6 +702,7 @@ fn bw_flush_entry_params(bcode: Words, ins: Words, st: Words, spilled: Words, ta
                     st[r] = 0;
                     st[16 + r] = 0;
                     st[BW_ST_WANT_BASE + r] = 0;
+                    st[BW_ST_WEIGHT_BASE + r] = 0;
                     break;
                 }
                 pi = pi + 1;
@@ -726,6 +733,12 @@ fn bw_flush_home(bcode: Words, ins: Words, st: Words, spilled: Words, home: U32)
     }
 }
 
+fn bw_row_spill_weight(st: Words, ri: U32) -> U32 {
+    let slot = BW_ST_LEN + (ri >> 3);
+    if slot >= st.length { return 1u32; }
+    tidx_loop_depth_weight((st[slot] >> ((ri & 7) << 2)) & 15u32)
+}
+
 fn bw_pick_reg(bcode: Words, ins: Words, st: Words, spilled: Words, h_wide: U64, pref_avoid: U64) -> U32 {
     let home = u32_low(h_wide);
     let wide = u32_high(h_wide) != 0;
@@ -746,10 +759,12 @@ fn bw_pick_reg(bcode: Words, ins: Words, st: Words, spilled: Words, h_wide: U64,
     }
     // Prefer requested register if free and in pool.
     let want_ri = st[BW_ST_CUR_WANT];
+    let want_w = st[BW_ST_CUR_WEIGHT];
     if pref < X86_REG_NONE && (pool & (1u32 << pref)) != 0 && st[pref] == 0 {
         st[pref] = home + 1;
         st[16 + pref] = if wide { 1u32 } else { 0u32 };
         st[BW_ST_WANT_BASE + pref] = want_ri;
+        st[BW_ST_WEIGHT_BASE + pref] = want_w;
         st[BW_ST_FLAGS] = st[BW_ST_FLAGS] | BW_ST_FLAG_USED_VGP;
         return pref;
     }
@@ -761,38 +776,46 @@ fn bw_pick_reg(bcode: Words, ins: Words, st: Words, spilled: Words, h_wide: U64,
             st[r] = home + 1;
             st[16 + r] = if wide { 1u32 } else { 0u32 };
             st[BW_ST_WANT_BASE + r] = want_ri;
+            st[BW_ST_WEIGHT_BASE + r] = want_w;
             st[BW_ST_FLAGS] = st[BW_ST_FLAGS] | BW_ST_FLAG_USED_VGP;
             return r;
         }
         order = order + 1;
     }
-    // Pool full: Belady's MIN optimal backward eviction — evict the register whose
-    // next-earlier touch (`bw_want_ri[r]`) is furthest back (smallest row index; 0 = live-in).
+    // Pool full: evict the lowest 10^loop_depth spill-weight victim first, breaking
+    // ties with Belady's MIN (furthest-back next-earlier touch `bw_want_ri[r]`; 0 = live-in).
     let start = st[BW_ST_EVICT] % 6;
     var best_r = X86_REG_NONE;
     var best_idx = 0u32;
+    var best_weight = U32_MAX;
     var best_want = U32_MAX;
     order = 0;
     while order < 6 {
         let idx = (start + order) % 6;
         let r = if idx < 4 { 8u32 + idx } else { 2u32 + idx };
         if (pool & (1u32 << r)) != 0 {
+            let rw = st[BW_ST_WEIGHT_BASE + r];
             let w = st[BW_ST_WANT_BASE + r];
-            if w < best_want {
+            if rw < best_weight || (rw == best_weight && w < best_want) {
+                best_weight = rw;
                 best_want = w;
                 best_r = r;
                 best_idx = idx;
-                if w == 0 { break; }
+                if rw <= 1u32 && w == 0 { break; }
             }
         }
         order = order + 1;
     }
     if best_r < X86_REG_NONE {
+        // Never evict a strictly higher loop-depth value to cache a shallower one;
+        // returning X86_REG_NONE lets the caller fold or load the shallower operand directly.
+        if best_weight > want_w { return X86_REG_NONE; }
         bw_flush_reg(bcode, ins, st, spilled, best_r);
         st[BW_ST_EVICT] = best_idx + 1;
         st[best_r] = home + 1;
         st[16 + best_r] = if wide { 1u32 } else { 0u32 };
         st[BW_ST_WANT_BASE + best_r] = want_ri;
+        st[BW_ST_WEIGHT_BASE + best_r] = want_w;
         st[BW_ST_FLAGS] = st[BW_ST_FLAGS] | BW_ST_FLAG_USED_VGP;
         return best_r;
     }
@@ -828,9 +851,13 @@ fn bw_resolve_operand(bcode: Words, ins: Words, st: Words, spilled: Words, tape:
     }
     let wide = native_wide(tape, val);
     let want_ri = val / 7;
+    // Weight by the defining row's loop depth: all eviction candidates pay the same reload cost
+    // at the current instruction, while evicting a register forces a spill store at its definition.
+    let want_w = bw_row_spill_weight(st, want_ri);
     let cur = bw_find_home(st, home, wide);
     if cur < X86_REG_NONE {
         st[BW_ST_WANT_BASE + cur] = want_ri;
+        if want_w > st[BW_ST_WEIGHT_BASE + cur] { st[BW_ST_WEIGHT_BASE + cur] = want_w; }
         return cur;
     }
     // Zero-pressure 1-step backward RAX forwarding when `val` is the immediately preceding producer.
@@ -840,6 +867,7 @@ fn bw_resolve_operand(bcode: Words, ins: Words, st: Words, spilled: Words, tape:
     }
     if keep && st[BW_ST_POOL] != 0 {
         st[BW_ST_CUR_WANT] = want_ri;
+        st[BW_ST_CUR_WEIGHT] = want_w;
         return bw_pick_reg(bcode, ins, st, spilled, u32_pair(home, if wide { 1u32 } else { 0u32 }), u32_pair(pref, avoid));
     }
     X86_REG_NONE
@@ -2813,6 +2841,7 @@ fn bw_emit_simple_call(
                 st[existing] = 0;
                 st[16 + existing] = 0;
                 st[BW_ST_WANT_BASE + existing] = 0;
+                st[BW_ST_WEIGHT_BASE + existing] = 0;
             } else {
                 bw_flush_reg(bcode, ins, st, spilled, existing);
             }
@@ -2913,7 +2942,9 @@ fn bw_emit_simple_call(
                             if chosen < X86_REG_NONE {
                                 st[chosen] = h + 1;
                                 st[16 + chosen] = if wide { 1u32 } else { 0u32 };
-                                st[BW_ST_WANT_BASE + chosen] = v / 7;
+                                let v_ri = v / 7;
+                                st[BW_ST_WANT_BASE + chosen] = v_ri;
+                                st[BW_ST_WEIGHT_BASE + chosen] = bw_row_spill_weight(st, v_ri);
                                 st[BW_ST_FLAGS] = st[BW_ST_FLAGS] | BW_ST_FLAG_USED_VGP;
                                 used_bw = used_bw | (1u32 << chosen);
                                 arg_src_reg[i] = chosen;
@@ -3390,6 +3421,7 @@ fn bw_def_prepare(bcode: Words, ins: Words, st: Words, spilled: Words, dhome_wid
             st[existing] = 0;
             st[16 + existing] = 0;
             st[BW_ST_WANT_BASE + existing] = 0;
+            st[BW_ST_WEIGHT_BASE + existing] = 0;
         } else {
             bw_flush_reg(bcode, ins, st, spilled, existing);
         }
@@ -7199,6 +7231,19 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
     let ins_fix = &ins_fix_buf;
     let bw_st_buf: Array<U32> = [];
     append_zero_words(&bw_st_buf, BW_ST_LEN);
+    if tidx[TIDX_LNEST_OFF] != 0 {
+        let pack_words = ((n_rows + 1) + 7) >> 3;
+        append_zero_words(&bw_st_buf, pack_words);
+        var lri = 0u32;
+        while lri <= n_rows {
+            let ld = tidx_row_loop_depth(tidx, lri);
+            if ld != 0 {
+                let pslot = BW_ST_LEN + (lri >> 3);
+                bw_st_buf[pslot] = bw_st_buf[pslot] | (ld << ((lri & 7) << 2));
+            }
+            lri = lri + 1;
+        }
+    }
     let bw_st = &bw_st_buf;
     let bw_spilled = h_stamp;
     let dbg_ev: Array<U32> = [];
