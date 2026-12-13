@@ -385,6 +385,8 @@ def check_target(args, work, target, qemu):
         link_program(args, work, target, shared, rvv_nozba_obj, rvv_nozba_exe)
         run(qemu, "-cpu", f"{RVV_CPU},vlen=128", rvv_nozba_exe, status=42)
         check_rv64_backward(args, work, shared, qemu, extra_objdump)
+    if arm:
+        check_aarch64_backward_emitter(args, work, shared, qemu)
     print(f"{target}: {len(FIXTURES)} fixtures passed")
 
 
@@ -504,6 +506,300 @@ def check_rv64_backward(args, work, shared, qemu, extra_objdump):
             f"rv64 backward spill bound regressed on 01_float_sci.dew: {total_spills} (expected 1..580)\n"
             f"{spill_err.decode(errors='replace')}"
         )
+
+
+def check_aarch64_backward_emitter(args, work, shared, qemu):
+    """Verify AArch64 backward emitter invariants: volatile-pool spill drop, >1 MiB branch relaxation,
+    macOS/Windows x18 non-clobber, DWARF CFI, and --opt=release --debug-info=full .text byte-identity."""
+    # 1. High-pressure GP + FP kernel (tests x0..x15 + v0..v7/v16..v31 volatile pools, Belady's MIN,
+    #    1-step forwarding, low spills, macOS/Windows x18 non-clobber, DWARF CFI, and debug .text identity).
+    hp_src = work / "aarch64-bw-pressure.dew"
+    hp_src.write_text(
+        "fn mix_gp_fp(n: U32, a0: U64, b0: U64, f0: F64, f1: F64) -> U64 {\n"
+        "    var i = 0u32;\n"
+        "    var x0 = a0; var x1 = b0; var x2 = a0 ^ b0; var x3 = a0 + b0;\n"
+        "    var y0 = f0; var y1 = f1; var y2 = f0 + f1; var y3 = f0 - f1;\n"
+        "    while i < n {\n"
+        "        let t0 = (x0 + x1) ^ (x2 * 3u64);\n"
+        "        let t1 = (x1 + x2) ^ (x3 * 5u64);\n"
+        "        let t2 = (x2 + x3) ^ (t0 >> 7u64);\n"
+        "        let t3 = (x3 + t0) ^ (t1 << 3u64);\n"
+        "        x0 = t0 ^ t2; x1 = t1 + t3; x2 = t2 ^ (t0 + 1u64); x3 = t3 + (t1 ^ 7u64);\n"
+        "        let g0 = y0 * 0.5 + y1;\n"
+        "        let g1 = y1 * 0.25 + y2;\n"
+        "        let g2 = y2 * 0.75 - y3;\n"
+        "        let g3 = y3 * 0.5 + g0;\n"
+        "        y0 = g0 + g2 * 0.125; y1 = g1 - g3 * 0.125; y2 = g2 + 0.0625; y3 = g3 - 0.0625;\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    let fsum = if (y0 + y1 + y2 + y3) > 0.0 { 0x55aau64 } else { 0xaa55u64 };\n"
+        "    x0 ^ x1 ^ x2 ^ x3 ^ fsum\n"
+        "}\n"
+        "pub fn main() -> U32 {\n"
+        "    let r = mix_gp_fp(64u32, 0x123456789abcdef0u64, 0xfedcba9876543210u64, 1.5, 2.25);\n"
+        "    if r != 0u64 { 42u32 } else { 1u32 }\n"
+        "}\n"
+    )
+    hp_obj = work / "aarch64-bw-hp.o"
+    hp_dbg = work / "aarch64-bw-hp-dbg.o"
+    hp_exe = work / "aarch64-bw-hp"
+    hp_bytes, hp_spills = run(args.compiler, "-Dtarget=aarch64", "-Dos=linux", "--opt=release", "-Dspills=true", hp_src)
+    hp_obj.write_bytes(hp_bytes)
+    if b"excessive register spilling" in hp_spills:
+        raise AssertionError(f"aarch64 backward emitter triggered excessive spilling on mix_gp_fp:\n{hp_spills.decode()}")
+    compile_dew(args.compiler, "aarch64", hp_src, hp_dbg, ("--opt=release", "--debug-info=full"))
+    hp_rel_bin = work / "aarch64-bw-hp-rel.bin"
+    hp_dbg_bin = work / "aarch64-bw-hp-dbg.bin"
+    run(args.objcopy, "--only-section=.text", "-O", "binary", hp_obj, hp_rel_bin)
+    run(args.objcopy, "--only-section=.text", "-O", "binary", hp_dbg, hp_dbg_bin)
+    if hp_rel_bin.read_bytes() != hp_dbg_bin.read_bytes():
+        raise AssertionError("aarch64 backward emitter .text mismatch under --opt=release --debug-info=full")
+    dewlink = ROOT / "build/dewlink"
+    if dewlink.exists():
+        hp_dbg_exe = work / "aarch64-bw-hp-dbg"
+        run(dewlink, hp_dbg, "-o", hp_dbg_exe, "--target", "aarch64", "--os", "linux", "--compiler", args.compiler)
+        cfi_out, _ = run(args.readelf, "--debug-dump=frames", hp_dbg_exe)
+        if b"FDE" not in cfi_out or b"DW_CFA_def_cfa" not in cfi_out or b"DW_CFA_offset" not in cfi_out:
+            raise AssertionError("aarch64 backward emitter --debug-info=full missing DWARF CFI FDEs")
+    else:
+        sec_out, _ = run(args.readelf, "-SW", hp_dbg)
+        if b".dew.debug" not in sec_out:
+            raise AssertionError("aarch64 backward emitter --debug-info=full missing .dew.debug section")
+    link_program(args, work, "aarch64", shared, hp_obj, hp_exe)
+    hp_out, hp_err = run(qemu, hp_exe, status=42)
+    if hp_out or hp_err:
+        raise AssertionError(f"aarch64 bw pressure produced {hp_out!r} {hp_err!r}")
+
+    # 2. macOS and Windows AArch64 x18 platform-register non-clobber verification.
+    x18_re = re.compile(rb"\b[xw]18\b")
+    for os_name in ("macos", "windows"):
+        os_obj = work / f"aarch64-bw-{os_name}.o"
+        out_bytes, _ = run(args.compiler, "-Dtarget=aarch64", f"-Dos={os_name}", str(hp_src))
+        os_obj.write_bytes(out_bytes)
+        os_asm, _ = run(args.objdump, "-d", os_obj)
+        if x18_re.search(os_asm):
+            raise AssertionError(f"aarch64-{os_name} backward emitter referenced reserved platform register x18/w18")
+
+    # 3. Exact >1 MiB conditional branch relaxation (tbz/cbz/b.cond -> inv_branch .+8; b target)
+    #    + post-relaxation --opt=release --debug-info=full .text byte-identity + QEMU execution.
+    lb_lines = [
+        "pub fn long_br(flag: U32, x0: U64) -> U64 {",
+        "    var x = x0;",
+        "    if flag != 0u32 {",
+        "        if flag < 10u32 {",
+        "            if (flag & 1u32) != 0u32 {",
+    ]
+    for i in range(1, 56001):
+        c = ((i * 0x9E3779B97F4A7C15 + 0x123456789ABCDEF1) & ((1 << 64) - 1)) | (1 << 62) | (1 << 46) | (1 << 30) | (1 << 14)
+        lb_lines.append(f"                x = x ^ {c}u64;")
+    lb_lines += [
+        "            }",
+        "        }",
+        "    }",
+        "    if flag == 0u32 { x = x + 10u64; }",
+        "    x",
+        "}",
+        "pub fn main() -> U32 {",
+        "    let a = long_br(0u32, 32u64);",
+        "    let b = long_br(2u32, 40u64);",
+        "    let c = long_br(11u32, 50u64);",
+        "    let d = long_br(1u32, 32u64);",
+        "    if a == 42u64 && b == 40u64 && c == 50u64 && d != 32u64 { 42u32 } else { 1u32 }",
+        "}",
+    ]
+    lb_src = work / "aarch64-bw-long-br.dew"
+    lb_src.write_text("\n".join(lb_lines) + "\n")
+    lb_obj = work / "aarch64-bw-long-br.o"
+    lb_dbg = work / "aarch64-bw-long-br-dbg.o"
+    lb_exe = work / "aarch64-bw-long-br"
+    compile_dew(args.compiler, "aarch64", lb_src, lb_obj, ("--opt=release",))
+    compile_dew(args.compiler, "aarch64", lb_src, lb_dbg, ("--opt=release", "--debug-info=full"))
+    lb_rel_bin = work / "aarch64-bw-lb-rel.bin"
+    lb_dbg_bin = work / "aarch64-bw-lb-dbg.bin"
+    run(args.objcopy, "--only-section=.text", "-O", "binary", lb_obj, lb_rel_bin)
+    run(args.objcopy, "--only-section=.text", "-O", "binary", lb_dbg, lb_dbg_bin)
+    if len(lb_rel_bin.read_bytes()) <= (1 << 20):
+        raise AssertionError(f"long-branch test .text unexpectedly <= 1 MiB ({len(lb_rel_bin.read_bytes())} B)")
+    if lb_rel_bin.read_bytes() != lb_dbg_bin.read_bytes():
+        raise AssertionError("aarch64 >1 MiB relaxed branch .text mismatch under --opt=release --debug-info=full")
+    lb_asm, _ = run(args.objdump, "-d", lb_obj)
+    if x18_re.search(lb_asm):
+        raise AssertionError("aarch64 long-branch object referenced reserved x18/w18")
+    link_program(args, work, "aarch64", shared, lb_obj, lb_exe)
+    lb_out, lb_err = run(qemu, lb_exe, status=42)
+    if lb_out or lb_err:
+        raise AssertionError(f"aarch64 long-branch executable produced {lb_out!r} {lb_err!r}")
+
+    # 4. Forwarded x0/d0 operand collision + folded-constant call + narrow-int call return regression.
+    fwd_src = work / "aarch64-bw-fwd-x0-d0.dew"
+    fwd_src.write_text(
+        "fn step_gp(v: U64) -> U64 { black_box(v + 7u64) }\n"
+        "fn step_fp(v: F64) -> F64 { black_box(v + 0.5) }\n"
+        "fn ret_const_u64() -> U64 { 0x123456789u64 }\n"
+        "fn ret_neg_i8(v: I8) -> I8 { black_box(v - 10i8) }\n"
+        "fn test_gp_fwd(a: U64) -> U64 {\n"
+        "    let v0 = a + 1u64; let v1 = a + 2u64; let v2 = a + 3u64; let v3 = a + 4u64;\n"
+        "    let v4 = a + 5u64; let v5 = a + 6u64; let v6 = a + 7u64; let v7 = a + 8u64;\n"
+        "    let v8 = a + 9u64; let v9 = a + 10u64; let v10 = a + 11u64; let v11 = a + 12u64;\n"
+        "    let v12 = a + 13u64; let v13 = a + 14u64; let v14 = a + 15u64; let v15 = a + 16u64;\n"
+        "    let v16 = a + 17u64; let v17 = a + 18u64; let v18 = a + 19u64; let v19 = a + 20u64;\n"
+        "    let d0 = v19 - step_gp(a);\n"
+        "    let d1 = v18 - step_gp(v0);\n"
+        "    let c = ret_const_u64();\n"
+        "    let n = ret_neg_i8(5i8);\n"
+        "    let sum = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11 + v12 + v13 + v14 + v15 + v16 + v17 + v18 + v19;\n"
+        "    if n < 0i8 { sum + d0 + d1 + c } else { 0u64 }\n"
+        "}\n"
+        "fn test_fp_fwd(a: F64) -> F64 {\n"
+        "    let f0 = a + 1.0; let f1 = a + 2.0; let f2 = a + 3.0; let f3 = a + 4.0;\n"
+        "    let f4 = a + 5.0; let f5 = a + 6.0; let f6 = a + 7.0; let f7 = a + 8.0;\n"
+        "    let f8 = a + 9.0; let f9 = a + 10.0; let f10 = a + 11.0; let f11 = a + 12.0;\n"
+        "    let f12 = a + 13.0; let f13 = a + 14.0; let f14 = a + 15.0; let f15 = a + 16.0;\n"
+        "    let f16 = a + 17.0; let f17 = a + 18.0; let f18 = a + 19.0; let f19 = a + 20.0;\n"
+        "    let f20 = a + 21.0; let f21 = a + 22.0; let f22 = a + 23.0; let f23 = a + 24.0;\n"
+        "    let f24 = a + 25.0; let f25 = a + 26.0;\n"
+        "    let d0 = f25 - step_fp(a);\n"
+        "    let d1 = f24 - step_fp(f0);\n"
+        "    f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9 + f10 + f11 + f12 + f13 + f14 + f15 + f16 + f17 + f18 + f19 + f20 + f21 + f22 + f23 + f24 + f25 + d0 + d1\n"
+        "}\n"
+        "pub fn main() -> U32 {\n"
+        "    let g = test_gp_fwd(100u64);\n"
+        "    let f = test_fp_fwd(10.0);\n"
+        "    // v0..v19 = 20*100 + 210 = 2210; d0 = 120 - 107 = 13; d1 = 119 - 108 = 11; sum+d0+d1 = 2234\n"
+        "    // f0..f25 = 26*10 + 351 = 611; d0 = 36 - 10.5 = 25.5; d1 = 35 - 11.5 = 23.5; total = 660.0\n"
+        "    if g == 2234u64 + 0x123456789u64 && f == 660.0 { 42u32 } else { 1u32 }\n"
+        "}\n"
+    )
+    fwd_obj = work / "aarch64-bw-fwd.o"
+    fwd_exe = work / "aarch64-bw-fwd"
+    compile_dew(args.compiler, "aarch64", fwd_src, fwd_obj, ("--opt=release",))
+    link_program(args, work, "aarch64", shared, fwd_obj, fwd_exe)
+    fwd_out, fwd_err = run(qemu, fwd_exe, status=42)
+    if fwd_out or fwd_err:
+        raise AssertionError(f"aarch64 bw fwd-x0-d0 produced {fwd_out!r} {fwd_err!r}")
+
+    # 5. Freestanding dead raw_load* with folded [base + disp] / [base + idx * 4] regression
+    #    (exact macOS/Windows desktop runtime release_slot_storage / dd_finish pattern) +
+    #    macos-aarch64 & windows-aarch64 disassembly/relocation integrity audit.
+    raw_src = work / "aarch64-bw-dead-raw-load.dew"
+    raw_src.write_text(
+        "freestanding;\n"
+        "type Address = U64;\n"
+        'extern "dew.raw" {\n'
+        '    fn raw_load32(address: Address) -> U32 = "load32";\n'
+        '    fn raw_load64(address: Address) -> U64 = "load64";\n'
+        '    fn raw_store64(address: Address, value: U64) -> Unit = "store64";\n'
+        "}\n"
+        "fn ignore_args(base: Address, ext: U64, a: U32, b: U32) -> Bool {\n"
+        "    let _ = ext; let _ = a; let _ = b;\n"
+        "    base != 0u64\n"
+        "}\n"
+        "export fn release_like(slot: Address, idx: U32) -> U32 {\n"
+        "    let ext = raw_load64(slot + 24u64);\n"
+        "    if ext != 0u64 {\n"
+        "        let dead_disp = raw_load32(slot + 4u64);\n"
+        "        let dead_idx = raw_load32(slot + (u32_pair(idx, 0u32) << 2u64));\n"
+        "        if ignore_args(raw_load64(slot + 16u64), ext, dead_disp, dead_idx) {\n"
+        "            raw_store64(slot + 16u64, 0u64);\n"
+        "            return 1u32;\n"
+        "        }\n"
+        "    }\n"
+        "    0u32\n"
+        "}\n"
+    )
+    sp_adj_re = re.compile(rb"\b(?:add|sub)\tsp,\s*sp,\s*#(0x[0-9a-f]+|\d+)")
+    raw_x0_re = re.compile(rb"\b(?:ldr|ldrb|ldrh)\s+[wx]0,\s*\[x0\]")
+    audit_cases = [
+        ("linux", raw_src, True),
+        ("macos", raw_src, True),
+        ("windows", raw_src, True),
+        ("macos", ROOT / "fixtures/growable-arrays.dew", False),
+        ("windows", ROOT / "fixtures/self-host-native.dew", False),
+    ]
+    for os_name, src_path, check_dead_raw in audit_cases:
+        aobj = work / f"aarch64-bw-audit-{os_name}-{src_path.stem}.o"
+        adata, _ = run(args.compiler, "-Dtarget=aarch64", f"-Dos={os_name}", "--opt=release", src_path)
+        aobj.write_bytes(adata)
+        aasm, _ = run(args.objdump, "-d", "-r", aobj)
+        if x18_re.search(aasm):
+            raise AssertionError(f"aarch64-{os_name} {src_path.name} referenced reserved x18/w18")
+        for m in sp_adj_re.finditer(aasm):
+            if int(m.group(1), 0) % 16 != 0:
+                raise AssertionError(f"aarch64-{os_name} {src_path.name} unaligned SP adjust: {m.group(0)!r}")
+        alines = aasm.splitlines()
+        for idx_l, ln in enumerate(alines):
+            if check_dead_raw and raw_x0_re.search(ln):
+                raise AssertionError(f"aarch64-{os_name} dead raw_load emitted uninitialized [x0] load: {ln!r}")
+            if b"R_AARCH64_" in ln and idx_l > 0:
+                prev = alines[idx_l - 1]
+                if (b"CALL26" in ln or b"JUMP26" in ln) and b"\tbl\t" not in prev and b"\tb\t" not in prev:
+                    raise AssertionError(f"aarch64-{os_name} mismatched CALL26/JUMP26 reloc: {prev!r} || {ln!r}")
+                if b"ADR_PREL_PG_HI21" in ln and b"\tadrp\t" not in prev:
+                    raise AssertionError(f"aarch64-{os_name} mismatched ADRP reloc: {prev!r} || {ln!r}")
+                if b"ADD_ABS_LO12" in ln and b"\tadd\t" not in prev and b"\tldr" not in prev and b"\tstr" not in prev:
+                    raise AssertionError(f"aarch64-{os_name} mismatched LO12 reloc: {prev!r} || {ln!r}")
+
+    # 6. >4 GiB String pointer width preservation (macOS/Windows >4 GiB .rodata) +
+    #    arm_fused_u32_low in FUSED_ALU + (a >> k) & 1 == 0 (ubfx/tbz conflict) regression.
+    hi_src = work / "aarch64-bw-hiaddr-fusion.dew"
+    hi_src.write_text(
+        "fn str_sum(s: String, salt: U32) -> U32 {\n"
+        "    if s == null { return 0u32; }\n"
+        "    var acc = salt;\n"
+        "    var i = 0u32;\n"
+        "    while i < s.len {\n"
+        "        acc = acc + u32_from_u8(s[i]);\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "fn choose_str(flag: Bool) -> String {\n"
+        '    let a = "alpha-hi-str";\n'
+        '    let b = "beta-hi-str!";\n'
+        "    if flag { a } else { b }\n"
+        "}\n"
+        "fn spill_strings(n: U32) -> U32 {\n"
+        '    let s0 = "one-111"; let s1 = "two-222"; let s2 = "thr-333"; let s3 = "fou-444";\n'
+        '    let s4 = "fiv-555"; let s5 = "six-666"; let s6 = "sev-777"; let s7 = "eig-888";\n'
+        '    let s8 = "nin-999"; let s9 = "ten-000"; let s10 = "elv-aaa"; let s11 = "twv-bbb";\n'
+        "    var cur = choose_str(n > 0u32);\n"
+        "    let c0 = black_box(str_sum(s0, n));\n"
+        "    let c1 = black_box(str_sum(s1, c0));\n"
+        "    let c2 = black_box(str_sum(s2, c1));\n"
+        "    let c3 = black_box(str_sum(s3, c2));\n"
+        "    let c4 = black_box(str_sum(s4, c3));\n"
+        "    let c5 = black_box(str_sum(s5, c4));\n"
+        "    let c6 = black_box(str_sum(s6, c5));\n"
+        "    let c7 = black_box(str_sum(s7, c6));\n"
+        "    let c8 = black_box(str_sum(s8, c7));\n"
+        "    let c9 = black_box(str_sum(s9, c8));\n"
+        "    let c10 = black_box(str_sum(s10, c9));\n"
+        "    let c11 = black_box(str_sum(s11, c10));\n"
+        '    if c11 == 0u32 { cur = "fallback"; }\n'
+        "    str_sum(cur, c11)\n"
+        "}\n"
+        "fn test_fused_u32_low_and_tbz(x: U64, base: U32, flags: U32) -> U32 {\n"
+        "    let packed = base | (u32_low(x) << 6u32);\n"
+        "    let bit16 = if ((flags >> 16u32) & 1u32) == 0u32 { 10u32 } else { 20u32 };\n"
+        "    packed + bit16\n"
+        "}\n"
+        "pub fn main() -> U32 {\n"
+        "    let h = spill_strings(1u32);\n"
+        "    let f0 = test_fused_u32_low_and_tbz(0x1234567800000005u64, 3u32, 0x00000000u32);\n"
+        "    let f1 = test_fused_u32_low_and_tbz(0xdeadbeef00000007u64, 1u32, 0x00010000u32);\n"
+        "    // f0 = (3 | (5 << 6)) + 10 = 323 + 10 = 333\n"
+        "    // f1 = (1 | (7 << 6)) + 20 = 449 + 20 = 469\n"
+        "    if h > 1000u32 && f0 == 333u32 && f1 == 469u32 { 42u32 } else { 1u32 }\n"
+        "}\n"
+    )
+    hi_obj = work / "aarch64-bw-hiaddr-fusion.o"
+    hi_exe = work / "aarch64-bw-hiaddr-fusion"
+    compile_dew(args.compiler, "aarch64", hi_src, hi_obj, ("--opt=release",))
+    run(args.lld, "-flavor", "gnu", "-static", "--build-id=none", "--image-base=0x140000000",
+        *shared, hi_obj, "-o", hi_exe)
+    hi_out, hi_err = run(qemu, hi_exe, status=42)
+    if hi_out or hi_err:
+        raise AssertionError(f"aarch64 hiaddr-fusion produced {hi_out!r} {hi_err!r}")
 
 
 def main():
