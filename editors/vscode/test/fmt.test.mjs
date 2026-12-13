@@ -213,6 +213,27 @@ async function testRulesAndParity(dew) {
         '    local[0] - 1\n' +
         '}\n',
     ],
+    [
+      'unary &T reference type shorthand formatting',
+      'type   Words = &  Array < U32 >\n' +
+        'enum  MaybeRef { None ; Elem( & U32 ) ; View( & Array < U32 > ) }\n' +
+        'pub fn  Array::add < t > ( val : & Array < t > , x : t ) -> & t {\n' +
+        'let r : & U32 = & val[0];\n' +
+        'let arr : Array < & U32 > = [r];\n' +
+        'let opt : Option < & Array < U32 > > = Option :: < & Array < U32 > > :: Some( val );\n' +
+        'let mask = if true { 1u32 } else { 2u32 } & 0xffu32;\n' +
+        '& val[0]\n' +
+        '}\n',
+      'type Words = &Array<U32>\n' +
+        'enum MaybeRef { None; Elem(&U32); View(&Array<U32>) }\n' +
+        'pub fn Array::add<t>(val: &Array<t>, x: t) -> &t {\n' +
+        '    let r: &U32 = &val[0];\n' +
+        '    let arr: Array<&U32> = [r];\n' +
+        '    let opt: Option<&Array<U32>> = Option::<&Array<U32>>::Some(val);\n' +
+        '    let mask = if true { 1u32 } else { 2u32 } & 0xffu32;\n' +
+        '    &val[0]\n' +
+        '}\n',
+    ],
   ];
 
   for (const [label, input, expected] of cases) {

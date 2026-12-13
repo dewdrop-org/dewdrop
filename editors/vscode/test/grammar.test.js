@@ -716,6 +716,25 @@ async function runTests() {
     }
   }
 
+  // 8b. Unary `&T` reference type shorthand in type annotations and generic arguments
+  {
+    const lines = tokenizeLines(dewGrammar, [
+      'fn demo<t>(xs: &Array<t>, r: &U32) -> &Array<U8> {',
+      '  let nested: Option<&Array<U32>> = Option::<&Array<U32>>::Some(&a)',
+      '  let refs: Array<&U32> = [&a[0]]',
+      '}',
+    ], vsctm);
+    assertHasScope(lines[0], 'Array', 'support.type.builtin.dew');
+    assertHasScope(lines[0], 'U32', 'support.type.primitive.dew');
+    assertHasScope(lines[0], 'U8', 'support.type.primitive.dew');
+    assertHasScope(lines[1], '&', 'storage.modifier.reference.dew');
+    assertHasScope(lines[1], 'Option', 'support.type.builtin.dew');
+    assertHasScope(lines[1], 'Array', 'support.type.builtin.dew');
+    assertHasScope(lines[2], '&', 'storage.modifier.reference.dew');
+    assertHasScope(lines[2], 'U32', 'support.type.primitive.dew');
+    assert.equal(lines[3].ruleStack.depth, 1, 'Rule stack leaked after unary &T types');
+  }
+
   // 9. Built-ins vs member properties
   {
     const lines = tokenizeLines(dewGrammar, [
