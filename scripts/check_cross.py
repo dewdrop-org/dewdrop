@@ -678,6 +678,67 @@ def check_aarch64_backward_emitter(args, work, shared, qemu):
     if fwd_out or fwd_err:
         raise AssertionError(f"aarch64 bw fwd-x0-d0 produced {fwd_out!r} {fwd_err!r}")
 
+    # 5. Freestanding dead raw_load* with folded [base + disp] / [base + idx * 4] regression
+    #    (exact macOS/Windows desktop runtime release_slot_storage / dd_finish pattern) +
+    #    macos-aarch64 & windows-aarch64 disassembly/relocation integrity audit.
+    raw_src = work / "aarch64-bw-dead-raw-load.dew"
+    raw_src.write_text(
+        "freestanding;\n"
+        "type Address = U64;\n"
+        'extern "dew.raw" {\n'
+        '    fn raw_load32(address: Address) -> U32 = "load32";\n'
+        '    fn raw_load64(address: Address) -> U64 = "load64";\n'
+        '    fn raw_store64(address: Address, value: U64) -> Unit = "store64";\n'
+        "}\n"
+        "fn ignore_args(base: Address, ext: U64, a: U32, b: U32) -> Bool {\n"
+        "    let _ = ext; let _ = a; let _ = b;\n"
+        "    base != 0u64\n"
+        "}\n"
+        "export fn release_like(slot: Address, idx: U32) -> U32 {\n"
+        "    let ext = raw_load64(slot + 24u64);\n"
+        "    if ext != 0u64 {\n"
+        "        let dead_disp = raw_load32(slot + 4u64);\n"
+        "        let dead_idx = raw_load32(slot + (u32_pair(idx, 0u32) << 2u64));\n"
+        "        if ignore_args(raw_load64(slot + 16u64), ext, dead_disp, dead_idx) {\n"
+        "            raw_store64(slot + 16u64, 0u64);\n"
+        "            return 1u32;\n"
+        "        }\n"
+        "    }\n"
+        "    0u32\n"
+        "}\n"
+    )
+    sp_adj_re = re.compile(rb"\b(?:add|sub)\tsp,\s*sp,\s*#(0x[0-9a-f]+|\d+)")
+    raw_x0_re = re.compile(rb"\b(?:ldr|ldrb|ldrh)\s+[wx]0,\s*\[x0\]")
+    audit_cases = [
+        ("linux", raw_src, True),
+        ("macos", raw_src, True),
+        ("windows", raw_src, True),
+        ("macos", ROOT / "fixtures/growable-arrays.dew", False),
+        ("windows", ROOT / "fixtures/self-host-native.dew", False),
+    ]
+    for os_name, src_path, check_dead_raw in audit_cases:
+        aobj = work / f"aarch64-bw-audit-{os_name}-{src_path.stem}.o"
+        adata, _ = run(args.compiler, "-Dtarget=aarch64", f"-Dos={os_name}", "--opt=release", src_path)
+        aobj.write_bytes(adata)
+        aasm, _ = run(args.objdump, "-d", "-r", aobj)
+        if x18_re.search(aasm):
+            raise AssertionError(f"aarch64-{os_name} {src_path.name} referenced reserved x18/w18")
+        for m in sp_adj_re.finditer(aasm):
+            if int(m.group(1), 0) % 16 != 0:
+                raise AssertionError(f"aarch64-{os_name} {src_path.name} unaligned SP adjust: {m.group(0)!r}")
+        alines = aasm.splitlines()
+        for idx_l, ln in enumerate(alines):
+            if check_dead_raw and raw_x0_re.search(ln):
+                raise AssertionError(f"aarch64-{os_name} dead raw_load emitted uninitialized [x0] load: {ln!r}")
+            if b"R_AARCH64_" in ln and idx_l > 0:
+                prev = alines[idx_l - 1]
+                if (b"CALL26" in ln or b"JUMP26" in ln) and b"\tbl\t" not in prev and b"\tb\t" not in prev:
+                    raise AssertionError(f"aarch64-{os_name} mismatched CALL26/JUMP26 reloc: {prev!r} || {ln!r}")
+                if b"ADR_PREL_PG_HI21" in ln and b"\tadrp\t" not in prev:
+                    raise AssertionError(f"aarch64-{os_name} mismatched ADRP reloc: {prev!r} || {ln!r}")
+                if b"ADD_ABS_LO12" in ln and b"\tadd\t" not in prev and b"\tldr" not in prev and b"\tstr" not in prev:
+                    raise AssertionError(f"aarch64-{os_name} mismatched LO12 reloc: {prev!r} || {ln!r}")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
