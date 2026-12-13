@@ -22,7 +22,7 @@ Work required to keep compile time and peak RSS strictly linear as `self_host/` 
 
 - [ ] **Close the native self-build emitter wall-time gap.**
   The Dew-rebuilt native compiler meets fixed-point and peak-RSS budgets but incurs higher scalar register traffic, stack-home spills, and uninlined freestanding helper call overhead than the former optimized release baseline (see [`docs/runtime.md#performance-measurements`](runtime.md#performance-measurements)). Reduce frame/spill overhead and inline small hot freestanding runtime helpers in `runtime/checked/` and `runtime/driver/`.
-  - Files: [`self_host/native_tape.dew`](../self_host/native_tape.dew), [`self_host/native_x86.dew`](../self_host/native_x86.dew), [`self_host/native_aarch64.dew`](../self_host/native_aarch64.dew), [`self_host/native_rv64.dew`](../self_host/native_rv64.dew)
+  - Files: [`self_host/native_tape.dew`](../self_host/native_tape.dew), [`self_host/x86_abi.dew`](../self_host/x86_abi.dew), [`self_host/x86_peepholes.dew`](../self_host/x86_peepholes.dew), [`self_host/native_aarch64.dew`](../self_host/native_aarch64.dew), [`self_host/native_rv64.dew`](../self_host/native_rv64.dew)
 
 - [ ] **Preserve peak-RSS headroom during module-array growth.**
   Avoid resident-memory spikes when large compiler tables grow (e.g. holding both old and new mappings resident during copy or triggering 2 MiB transparent huge page backing on Linux). Maintain comfortable headroom below the 2,000,000-byte peak-RSS budget across the full self-host build.
@@ -48,7 +48,7 @@ Targeted codegen and SSA-tape passes with high expected payoff on runtime benchm
 
 - [ ] **Native dense jump tables and shared nested match projections** *(follow-up to #12)*.
   Wasm emits `br_table` for dense `U32` literal matches too wide for 64-bit packed lookup, while native backends still fall back to balanced decision trees; nested enum payload projections are not yet shared across guarded arms. Emitting native jump tables and sharing nested payload projections speeds up lexers, parsers, and bytecode dispatch loops.
-  - Files: [`self_host/match.dew`](../self_host/match.dew), [`self_host/native_x86.dew`](../self_host/native_x86.dew), [`self_host/native_aarch64.dew`](../self_host/native_aarch64.dew), [`self_host/native_rv64.dew`](../self_host/native_rv64.dew)
+  - Files: [`self_host/match.dew`](../self_host/match.dew), [`self_host/x86_peepholes.dew`](../self_host/x86_peepholes.dew), [`self_host/native_aarch64.dew`](../self_host/native_aarch64.dew), [`self_host/native_rv64.dew`](../self_host/native_rv64.dew)
 
 - [ ] **Scalarized private aggregate ABI and loop-carried scratch field promotion** *(follow-ups to #15, #19)*.
   Tail-position destination forwarding, contiguous-range argument copy trimming, and two-arm forward-join scalar field phis (up to 8 fields) are in place. Passing demanded scalar fields directly across non-tail private calls and promoting nonescaping loop-carried scratch handles to SSA phis eliminates checked copy traffic in tight loops while preserving observable scratch-exhaustion traps.

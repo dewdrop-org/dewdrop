@@ -29,8 +29,9 @@ SSA_OPT_FORBIDDEN_RC_CONST = re.compile(
 
 # Shrink-only allowlist of legacy shared SSA pattern matchers still referenced
 # across RV64/AArch64 files. X86 backend files (x86.dew, x86_schedule.dew,
-# native_x86.dew, x86_backward.dew) and low-level target encoders (x86.dew,
-# riscv64.dew, aarch64.dew) intentionally have ZERO allowlisted entries.
+# x86_abi.dew, x86_peepholes.dew, x86_legacy_fwd.dew, x86_backward.dew) and
+# low-level target encoders (x86.dew, riscv64.dew, aarch64.dew) intentionally
+# have ZERO allowlisted entries.
 #
 # Adding a new cross-backend reference fails the check; removing one also fails
 # until the stale entry is removed here so the boundary can only tighten.
