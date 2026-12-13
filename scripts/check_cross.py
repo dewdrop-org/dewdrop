@@ -384,7 +384,126 @@ def check_target(args, work, target, qemu):
             raise AssertionError("RV64 -Drvv=true -Dzba=false leaked Zba in auto-vec-loops.dew")
         link_program(args, work, target, shared, rvv_nozba_obj, rvv_nozba_exe)
         run(qemu, "-cpu", f"{RVV_CPU},vlen=128", rvv_nozba_exe, status=42)
+        check_rv64_backward(args, work, shared, qemu, extra_objdump)
     print(f"{target}: {len(FIXTURES)} fixtures passed")
+
+
+def check_rv64_backward(args, work, shared, qemu, extra_objdump):
+    # 1. Exact Phase-3 >4 KiB B-type relaxation (forward branch, loop backedge, and array bounds stub)
+    #    plus --opt=release --debug-info=full .text byte-identity and -Dzba=false -Dzbb=false zero-leak.
+    lines = [
+        "fn long_relaxed(flag: Bool, arr: Ref<Array<U64>>, idx: U32, trips: U32) -> U64 {",
+        "    var acc: U64 = arr[idx];",
+        "    var i: U32 = 0u32;",
+        "    while i < trips {",
+        "        var v: U64 = acc ^ u64_from_u32(i);",
+        "        if flag {",
+    ]
+    for k in range(180):
+        c1 = ((k * 2654435761) + 0x9E3779B9) & 0xFFFFFFFF
+        c2 = ((k * 2246822519) + 0x85EBCA6B) & 0xFFFFFFFF
+        lines.append(f"            v = (v ^ 0x{c1:08x}{c2:08x}u64) + u64_from_u32({k + 1}u32);")
+    lines.extend([
+        "        }",
+        "        acc = acc + (v & 255u64);",
+        "        i = i + 1u32;",
+        "    }",
+        "    acc",
+        "}",
+        "fn zba_u32_low_chain(base: U64, x: U64) -> U64 {",
+        "    let lo = u32_low(x);",
+        "    let sh = u64_from_u32(lo) << 3u64;",
+        "    base + sh",
+        "}",
+        "fn sign_branch_u32_low(x: U64) -> U32 {",
+        "    if (u32_low(x) >> 31u32) == 0u32 { 11u32 } else { 22u32 }",
+        "}",
+    ])
+    lb_body = "\n".join(lines) + "\n"
+    lb_src = work / "rv64-bw-long-branch.dew"
+    lb_src.write_text(
+        lb_body
+        + "pub fn main() -> I32 {\n"
+        + "    let arr: Array<U64> = [10u64, 20u64, 30u64, 40u64];\n"
+        + "    let a = long_relaxed(true, &arr, black_box(1u32), black_box(3u32));\n"
+        + "    let b = long_relaxed(false, &arr, black_box(2u32), black_box(3u32));\n"
+        + "    let c = zba_u32_low_chain(black_box(100u64), black_box(0x1_0000_0005u64));\n"
+        + "    let d1 = sign_branch_u32_low(black_box(0x1_0000_0001u64));\n"
+        + "    let d2 = sign_branch_u32_low(black_box(0x0_8000_0001u64));\n"
+        + "    if a != b && b == 244u64 && c == 140u64 && d1 == 11u32 && d2 == 22u32 { 42 } else { 1 }\n"
+        + "}\n",
+        encoding="utf-8",
+    )
+    lb_oob_src = work / "rv64-bw-long-branch-oob.dew"
+    lb_oob_src.write_text(
+        lb_body
+        + "pub fn main() -> I32 {\n"
+        + "    let arr: Array<U64> = [10u64, 20u64, 30u64, 40u64];\n"
+        + "    let _ = long_relaxed(false, &arr, black_box(9u32), black_box(1u32));\n"
+        + "    1\n"
+        + "}\n",
+        encoding="utf-8",
+    )
+    lb_obj = work / "rv64-bw-long-branch.o"
+    lb_dbg = work / "rv64-bw-long-branch-dbg.o"
+    lb_gc = work / "rv64-bw-long-branch-gc.o"
+    lb_exe = work / "rv64-bw-long-branch"
+    lb_oob_obj = work / "rv64-bw-long-branch-oob.o"
+    lb_oob_exe = work / "rv64-bw-long-branch-oob"
+    compile_dew(args.compiler, "riscv64", lb_src, lb_obj)
+    compile_dew(args.compiler, "riscv64", lb_src, lb_dbg, ("--opt=release", "--debug-info=full"))
+    compile_dew(args.compiler, "riscv64", lb_src, lb_gc, ("-Dzba=false", "-Dzbb=false"))
+    compile_dew(args.compiler, "riscv64", lb_oob_src, lb_oob_obj)
+    # Confirm long_relaxed exceeds RV64 +/-4 KiB B-type range so Phase-3 relaxation actually ran.
+    syms, _ = run(args.readelf, "-Ws", lb_obj)
+    lr_size = 0
+    for line in syms.splitlines():
+        fields = line.split()
+        if len(fields) >= 8 and fields[3] == b"FUNC" and fields[-1] == b"dw_long_relaxed":
+            lr_size = int(fields[2])
+            break
+    if lr_size <= 4096:
+        raise AssertionError(f"rv64 long_relaxed unexpectedly small ({lr_size}B <= 4096B)")
+    rel_bin = work / "rv64-lb-rel.bin"
+    dbg_bin = work / "rv64-lb-dbg.bin"
+    run(args.objcopy, "--only-section=.text", "-O", "binary", lb_obj, rel_bin)
+    run(args.objcopy, "--only-section=.text", "-O", "binary", lb_dbg, dbg_bin)
+    if rel_bin.read_bytes() != dbg_bin.read_bytes():
+        raise AssertionError("RV64 long-branch .text mismatch under --opt=release --debug-info=full")
+    gc_asm, _ = run(args.objdump, "-d", *extra_objdump, lb_gc)
+    if b"<unknown>" in gc_asm or RV64_ZBA_RE.search(gc_asm) or RV64_ZBB_RE.search(gc_asm):
+        raise AssertionError("RV64 long-branch -Dzba=false -Dzbb=false leaked Zba/Zbb or bad encoding")
+    link_program(args, work, "riscv64", shared, lb_obj, lb_exe)
+    out, err = run(qemu, "-cpu", "rv64,v=false", lb_exe, status=42)
+    if out or err:
+        raise AssertionError(f"rv64 long-branch normal run produced {out!r} {err!r}")
+    link_program(args, work, "riscv64", shared, lb_oob_obj, lb_oob_exe)
+    out, err = run(qemu, "-cpu", "rv64,v=false", lb_oob_exe, status=70)
+    if out or b"bounds" not in err:
+        raise AssertionError(f"rv64 long-branch OOB stub expected bounds trap, got {out!r} {err!r}")
+
+    # 2. Verify RV64 backward emitter spill-count reduction bound on benchmarks/dew/01_float_sci.dew
+    #    (pre-backward baseline: 667 spills [529L/138S]; backward emitter: <= 580 spills).
+    sci_srcs = [
+        ROOT / "stdlib/time.dew",
+        ROOT / "stdlib/types.dew",
+        ROOT / "stdlib/bytes.dew",
+        ROOT / "stdlib/io.dew",
+        ROOT / "benchmarks/dew/bench_common.dew",
+        ROOT / "benchmarks/dew/01_float_sci.dew",
+    ]
+    for p in sci_srcs:
+        if not p.exists():
+            raise AssertionError(f"missing RV64 spill benchmark source: {p}")
+    _, spill_err = run(args.compiler, "-Dtarget=riscv64", "-Dos=linux", "-Dspills=true", *sci_srcs)
+    total_spills = 0
+    for m in re.finditer(rb"(\d+) stack-home loads, (\d+) stack-home stores", spill_err):
+        total_spills += int(m.group(1)) + int(m.group(2))
+    if total_spills == 0 or total_spills > 580:
+        raise AssertionError(
+            f"rv64 backward spill bound regressed on 01_float_sci.dew: {total_spills} (expected 1..580)\n"
+            f"{spill_err.decode(errors='replace')}"
+        )
 
 
 def main():
