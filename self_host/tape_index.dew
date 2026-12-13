@@ -250,12 +250,37 @@ fn tape_index_build(tape: Words, tidx: Words) -> Unit {
             if stk_len != 0 {
                 let parent = stk[stk_len - 1];
                 if loops_buf[(parent << 1) + 1] >= llb {
-                    tidx[lm_off + parent] = 1u32;
+                    tidx[lm_off + parent] = tidx[lm_off + parent] | 1u32;
+                    tidx[lm_off + lmi] = (parent + 1) << 1;
                 }
             }
             if stk_len < stk.length { stk[stk_len] = lmi; } else { stk.push(lmi); }
             stk_len = stk_len + 1;
             lmi = lmi + 1;
+        }
+        // Append innermost enclosing loop (1-based, active for ls <= row < le) per row index 0..n_rows.
+        let encl_off = tidx.length;
+        append_zero_words(tidx, n_rows + 1);
+        stk_len = 0;
+        var lcur = 0u32;
+        var eri = 0u32;
+        var erow = 0u32;
+        while eri <= n_rows {
+            while stk_len != 0 && loops_buf[(stk[stk_len - 1] << 1) + 1] <= erow {
+                stk_len = stk_len - 1;
+            }
+            while lcur < n_loops && loops_buf[lcur << 1] <= erow {
+                if loops_buf[(lcur << 1) + 1] > erow {
+                    if stk_len < stk.length { stk[stk_len] = lcur; } else { stk.push(lcur); }
+                    stk_len = stk_len + 1;
+                }
+                lcur = lcur + 1;
+            }
+            if stk_len != 0 {
+                tidx[encl_off + eri] = stk[stk_len - 1] + 1;
+            }
+            eri = eri + 1;
+            erow = erow + 7;
         }
         tidx[TIDX_LOOP_META_OFF] = lm_off;
         let lnest_off = tidx.length;
@@ -302,7 +327,40 @@ fn tidx_has_call_in_range(tidx: Words, start_row: U32, end_row: U32) -> Bool {
 fn tidx_loop_has_inner(tidx: Words, loop_idx: U32) -> Bool {
     let off = tidx[TIDX_LOOP_META_OFF];
     if off == 0 { return false; }
-    tidx[off + loop_idx] != 0
+    (tidx[off + loop_idx] & 1) != 0
+}
+
+fn tidx_widen_interval_end(tidx: Words, def_row: U32, last_row: U32) -> U32 {
+    if last_row <= def_row { return last_row; }
+    let lm_off = tidx[TIDX_LOOP_META_OFF];
+    if lm_off == 0 { return last_row; }
+    let n_loops = tidx[TIDX_LOOPS_LEN] >> 1;
+    let loff = tidx[TIDX_LOOPS_OFF];
+    let n_rows = tidx[TIDX_N_ROWS];
+    var hi = last_row;
+    var ri = hi / 7;
+    if ri > n_rows { ri = n_rows; }
+    var cur = tidx[lm_off + n_loops + ri];
+    while cur != 0 {
+        let lidx = cur - 1;
+        let ls = tidx[loff + (lidx << 1)];
+        if ls <= def_row { break; }
+        let le = tidx[loff + (lidx << 1) + 1];
+        if le > hi { hi = le; }
+        cur = tidx[lm_off + lidx] >> 1;
+    }
+    hi
+}
+
+fn tidx_enclosing_loop_hdr(tidx: Words, row: U32) -> U32 {
+    let lm_off = tidx[TIDX_LOOP_META_OFF];
+    if lm_off == 0 { return 0u32; }
+    let n_loops = tidx[TIDX_LOOPS_LEN] >> 1;
+    let ri = row / 7;
+    if ri > tidx[TIDX_N_ROWS] { return 0u32; }
+    let cur = tidx[lm_off + n_loops + ri];
+    if cur == 0 { return 0u32; }
+    tidx[tidx[TIDX_LOOPS_OFF] + ((cur - 1) << 1)]
 }
 
 fn tidx_copy_loops(tidx: Words, out: Words) -> Unit {
@@ -916,4 +974,285 @@ fn tape_row_reads_target(tape: Words, row: U32, target: U32, flags: U32, scratch
         i = i + 1;
     }
     false
+}
+
+// 3-level hierarchical bitset for O(1) disjoint interval overlap queries and amortized O(1) inserts.
+// Header (4 U64 words):
+//   [0]: u32_pair(n_regs, n_pos)
+//   [1]: u32_pair(n0, n1)
+//   [2]: u32_pair(n2, stride)
+//   [3]: 0
+fn tidx_ivset_init(ivset: Ref<Array<U64>>, n_regs: U32, n_pos_in: U32) -> Unit {
+    let n_pos = if n_pos_in == 0 { 1u32 } else { n_pos_in };
+    let n0 = (n_pos + 63) >> 6;
+    let n1 = (n0 + 63) >> 6;
+    let n2 = (n1 + 63) >> 6;
+    let stride = n0 + n1 + n2;
+    ivset.push(u32_pair(n_regs, n_pos));
+    ivset.push(u32_pair(n0, n1));
+    ivset.push(u32_pair(n2, stride));
+    ivset.push(0u64);
+    let total = n_regs * stride;
+    var i = 0u32;
+    while i < total {
+        ivset.push(0u64);
+        i = i + 1;
+    }
+}
+
+fn tidx_ivset_overlaps(ivset: Ref<Array<U64>>, reg: U32, lo_in: U32, hi_in: U32) -> Bool {
+    let n_pos = u32_high(ivset[0]);
+    let lo = if lo_in >= n_pos { n_pos - 1 } else { lo_in };
+    let hi = if hi_in >= n_pos { n_pos - 1 } else { hi_in };
+    if lo > hi { return false; }
+    let n0 = u32_low(ivset[1]);
+    let n1 = u32_high(ivset[1]);
+    let stride = u32_high(ivset[2]);
+    let b0 = 4u32 + reg * stride;
+    let w0 = lo >> 6;
+    let w1 = hi >> 6;
+    let m_lo = U64_MAX << u32_pair(lo & 63, 0);
+    let m_hi = U64_MAX >> u32_pair(63 - (hi & 63), 0);
+    if w0 == w1 {
+        return (ivset[b0 + w0] & (m_lo & m_hi)) != 0u64;
+    }
+    if (ivset[b0 + w0] & m_lo) != 0u64 || (ivset[b0 + w1] & m_hi) != 0u64 {
+        return true;
+    }
+    let a = w0 + 1;
+    let b = w1 - 1;
+    if a > b { return false; }
+    let b1 = b0 + n0;
+    let u0 = a >> 6;
+    let u1 = b >> 6;
+    let um_lo = U64_MAX << u32_pair(a & 63, 0);
+    let um_hi = U64_MAX >> u32_pair(63 - (b & 63), 0);
+    if u0 == u1 {
+        return (ivset[b1 + u0] & (um_lo & um_hi)) != 0u64;
+    }
+    if (ivset[b1 + u0] & um_lo) != 0u64 || (ivset[b1 + u1] & um_hi) != 0u64 {
+        return true;
+    }
+    let b2 = b1 + n1;
+    let c = u0 + 1;
+    let d = u1 - 1;
+    if c > d { return false; }
+    let v0 = c >> 6;
+    let v1 = d >> 6;
+    let vm_lo = U64_MAX << u32_pair(c & 63, 0);
+    let vm_hi = U64_MAX >> u32_pair(63 - (d & 63), 0);
+    if v0 == v1 {
+        return (ivset[b2 + v0] & (vm_lo & vm_hi)) != 0u64;
+    }
+    if (ivset[b2 + v0] & vm_lo) != 0u64 || (ivset[b2 + v1] & vm_hi) != 0u64 {
+        return true;
+    }
+    var v = v0 + 1;
+    while v < v1 {
+        if ivset[b2 + v] != 0u64 { return true; }
+        v = v + 1;
+    }
+    false
+}
+
+fn tidx_ivset_insert(ivset: Ref<Array<U64>>, reg: U32, lo_in: U32, hi_in: U32) -> Unit {
+    let n_pos = u32_high(ivset[0]);
+    let lo = if lo_in >= n_pos { n_pos - 1 } else { lo_in };
+    let hi = if hi_in >= n_pos { n_pos - 1 } else { hi_in };
+    if lo > hi { return; }
+    let n0 = u32_low(ivset[1]);
+    let n1 = u32_high(ivset[1]);
+    let stride = u32_high(ivset[2]);
+    let b0 = 4u32 + reg * stride;
+    let b1 = b0 + n0;
+    let b2 = b1 + n1;
+    let w0 = lo >> 6;
+    let w1 = hi >> 6;
+    let m_lo = U64_MAX << u32_pair(lo & 63, 0);
+    let m_hi = U64_MAX >> u32_pair(63 - (hi & 63), 0);
+    if w0 == w1 {
+        ivset[b0 + w0] = ivset[b0 + w0] | (m_lo & m_hi);
+        let u0 = w0 >> 6;
+        ivset[b1 + u0] = ivset[b1 + u0] | (1u64 << u32_pair(w0 & 63, 0));
+        ivset[b2 + (u0 >> 6)] = ivset[b2 + (u0 >> 6)] | (1u64 << u32_pair(u0 & 63, 0));
+        return;
+    }
+    ivset[b0 + w0] = ivset[b0 + w0] | m_lo;
+    let u0_w = w0 >> 6;
+    ivset[b1 + u0_w] = ivset[b1 + u0_w] | (1u64 << u32_pair(w0 & 63, 0));
+    ivset[b2 + (u0_w >> 6)] = ivset[b2 + (u0_w >> 6)] | (1u64 << u32_pair(u0_w & 63, 0));
+
+    ivset[b0 + w1] = ivset[b0 + w1] | m_hi;
+    let u1_w = w1 >> 6;
+    ivset[b1 + u1_w] = ivset[b1 + u1_w] | (1u64 << u32_pair(w1 & 63, 0));
+    ivset[b2 + (u1_w >> 6)] = ivset[b2 + (u1_w >> 6)] | (1u64 << u32_pair(u1_w & 63, 0));
+
+    let a = w0 + 1;
+    let b = w1 - 1;
+    if a > b { return; }
+    var w = a;
+    while w <= b {
+        ivset[b0 + w] = U64_MAX;
+        w = w + 1;
+    }
+    let u0 = a >> 6;
+    let u1 = b >> 6;
+    let um_lo = U64_MAX << u32_pair(a & 63, 0);
+    let um_hi = U64_MAX >> u32_pair(63 - (b & 63), 0);
+    if u0 == u1 {
+        ivset[b1 + u0] = ivset[b1 + u0] | (um_lo & um_hi);
+        ivset[b2 + (u0 >> 6)] = ivset[b2 + (u0 >> 6)] | (1u64 << u32_pair(u0 & 63, 0));
+        return;
+    }
+    ivset[b1 + u0] = ivset[b1 + u0] | um_lo;
+    ivset[b2 + (u0 >> 6)] = ivset[b2 + (u0 >> 6)] | (1u64 << u32_pair(u0 & 63, 0));
+    ivset[b1 + u1] = ivset[b1 + u1] | um_hi;
+    ivset[b2 + (u1 >> 6)] = ivset[b2 + (u1 >> 6)] | (1u64 << u32_pair(u1 & 63, 0));
+    var u = u0 + 1;
+    while u < u1 {
+        ivset[b1 + u] = U64_MAX;
+        ivset[b2 + (u >> 6)] = ivset[b2 + (u >> 6)] | (1u64 << u32_pair(u & 63, 0));
+        u = u + 1;
+    }
+}
+
+fn tidx_sort_u64(arr: Ref<Array<U64>>, count: U32) -> Unit {
+    if count <= 1 { return; }
+    if count <= 24 {
+        var i = 1u32;
+        while i < count {
+            let key = arr[i];
+            var j = i;
+            while j > 0 && arr[j - 1] > key {
+                arr[j] = arr[j - 1];
+                j = j - 1;
+            }
+            arr[j] = key;
+            i = i + 1;
+        }
+        return;
+    }
+    var start = count >> 1;
+    while start > 0 {
+        start = start - 1;
+        var cur = start;
+        while true {
+            let left = (cur << 1) + 1;
+            if left >= count { break; }
+            var swap = cur;
+            if arr[swap] < arr[left] { swap = left; }
+            let right = left + 1;
+            if right < count && arr[swap] < arr[right] { swap = right; }
+            if swap == cur { break; }
+            let tmp = arr[cur];
+            arr[cur] = arr[swap];
+            arr[swap] = tmp;
+            cur = swap;
+        }
+    }
+    var stop = count - 1;
+    while stop > 0 {
+        let tmp = arr[stop];
+        arr[stop] = arr[0];
+        arr[0] = tmp;
+        var cur = 0u32;
+        while true {
+            let left = (cur << 1) + 1;
+            if left >= stop { break; }
+            var swap = cur;
+            if arr[swap] < arr[left] { swap = left; }
+            let right = left + 1;
+            if right < stop && arr[swap] < arr[right] { swap = right; }
+            if swap == cur { break; }
+            let t2 = arr[cur];
+            arr[cur] = arr[swap];
+            arr[swap] = t2;
+            cur = swap;
+        }
+        stop = stop - 1;
+    }
+}
+
+fn tidx_sort_unique_u32(arr: Words) -> Unit {
+    let n = arr.length;
+    if n <= 1 { return; }
+    sl_sort_u32(arr, n);
+    var out = 1u32;
+    var i = 1u32;
+    while i < n {
+        if arr[i] != arr[out - 1] {
+            arr[out] = arr[i];
+            out = out + 1;
+        }
+        i = i + 1;
+    }
+    let _ = reset_words(arr, out);
+}
+
+fn tidx_sort_merge_spans(spans: Words) -> Unit {
+    let m = spans.length >> 1;
+    if m <= 1 { return; }
+    let tmp_buf: Array<U64> = [];
+    let tmp = &tmp_buf;
+    var i = 0u32;
+    while i < m {
+        tmp.push(u32_pair(spans[(i << 1) + 1], spans[i << 1]));
+        i = i + 1;
+    }
+    tidx_sort_u64(tmp, m);
+    var out = 0u32;
+    i = 0;
+    while i < m {
+        let lo = u32_high(tmp[i]);
+        let hi = u32_low(tmp[i]);
+        if out != 0 && lo <= spans[out - 1] {
+            if hi > spans[out - 1] { spans[out - 1] = hi; }
+        } else {
+            spans[out] = lo;
+            spans[out + 1] = hi;
+            out = out + 2;
+        }
+        i = i + 1;
+    }
+    let _ = reset_words(spans, out);
+}
+
+fn tidx_spans_overlap(spans: Words, lo: U32, hi: U32) -> Bool {
+    let m = spans.length >> 1;
+    if m == 0 || lo > hi { return false; }
+    var l = 0u32;
+    var r = m;
+    while l < r {
+        let mid = l + ((r - l) >> 1);
+        if spans[(mid << 1) + 1] < lo { l = mid + 1; } else { r = mid; }
+    }
+    l < m && spans[l << 1] <= hi
+}
+
+fn tidx_peak_concurrency(h_lo: Words, h_hi: Words, ids: Words) -> U32 {
+    let n = ids.length;
+    if n == 0 { return 0; }
+    let ev_buf: Array<U32> = [];
+    let ev = &ev_buf;
+    var i = 0u32;
+    while i < n {
+        let h = ids[i];
+        ev.push(h_lo[h] << 1);
+        ev.push((h_hi[h] << 1) | 1);
+        i = i + 1;
+    }
+    sl_sort_u32(ev, ev.length);
+    var cur = 0u32;
+    var peak = 0u32;
+    i = 0;
+    while i < ev.length {
+        if (ev[i] & 1) == 0 {
+            cur = cur + 1;
+            if cur > peak { peak = cur; }
+        } else {
+            cur = cur - 1;
+        }
+        i = i + 1;
+    }
+    peak
 }
