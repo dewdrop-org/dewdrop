@@ -24,7 +24,7 @@ RVV_FIXTURES = frozenset({
 })
 FIXTURES = (
     "self-host-native.dew", "ir-pruning.dew",
-    "ssa-followups.dew", "simd-lanes.dew", "simd-loops.dew",
+    "ssa-followups.dew", "scalar-bitmanip-wide-ops.dew", "simd-lanes.dew", "simd-loops.dew",
     "simd-first-class-ops.dew",
     "simd-fp16.dew", "growable-arrays.dew",
     "rvv-variant-pressure.dew", "loop-carried-branches.dew",

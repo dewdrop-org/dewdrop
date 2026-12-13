@@ -166,6 +166,9 @@ check-encoders: self-host
 check-cross: dewlink
     {{ quote(PYTHON) }} scripts/check_cross.py --compiler {{ quote(SELF_HOST_EXE) }} --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }}
 
+check-scalar-bitmanip-wide-ops: dewlink
+    {{ quote(PYTHON) }} scripts/check_scalar_bitmanip_wide_ops.py --compiler {{ quote(SELF_HOST_EXE) }} --objdump {{ quote(OBJDUMP) }}
+
 check-wasm-runtime: self-host
     {{ quote(PYTHON) }} scripts/check_wasm_runtime.py --compiler {{ quote(SELF_HOST_EXE) }}
 
