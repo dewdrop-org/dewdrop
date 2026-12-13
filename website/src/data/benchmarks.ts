@@ -44,6 +44,7 @@ export interface BenchmarkDataset {
 
 export const BENCHMARKS: BenchmarkDataset = {
   "cpu": "Ryzen 7 8845HS",
+  "resultsFile": "RESULTS.md",
   "totalCases": 99,
   "idiomaticCases": 51,
   "optimizedCases": 48,

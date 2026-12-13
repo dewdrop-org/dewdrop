@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
  * Sync hosted install scripts (`install.sh`, `install.ps1`) and WebAssembly
- * compiler/formatter artifacts (`dewdrop.wasm`, `dew-language.{mjs,wasm}`)
- * into `website/public/` before Astro dev/build.
+ * compiler/formatter/disassembler artifacts (`dewdrop.wasm`,
+ * `dew-language.{mjs,wasm}`, `dewdis.{mjs,wasm}`) into `website/public/`
+ * before Astro dev/build.
  */
 
 import fs from 'node:fs';
@@ -32,34 +33,45 @@ for (const scriptName of ['install.sh', 'install.ps1']) {
   }
 }
 
-// 2. Sync Wasm playground artifacts (dewdrop.wasm, dew-language.*, dewdis.*)
-const wasmFiles = ['dewdrop.wasm', 'dew-language.mjs', 'dew-language.wasm', 'dewdis.mjs', 'dewdis.wasm'];
+// 2. Sync Wasm playground artifacts independently so core compiler/LSP binaries
+// always sync even when optional disassembler binaries live in another directory.
+const coreWasmFiles = ['dewdrop.wasm', 'dew-language.mjs', 'dew-language.wasm'];
+const optionalWasmFiles = ['dewdis.mjs', 'dewdis.wasm'];
 const wasmSearchDirs = [
   path.join(repoRoot, 'build', 'language-service'),
   path.join(websiteRoot, 'node_modules', '@dewlang', 'cli', 'dist'),
   path.join(repoRoot, 'packages', 'cli', 'dist'),
 ];
 
-const foundDir = wasmSearchDirs.find((dir) =>
-  wasmFiles.every((file) => fs.existsSync(path.join(dir, file))),
-);
+const syncedFiles = [];
+const missingCore = [];
+const missingOptional = [];
 
-if (foundDir) {
-  for (const file of wasmFiles) {
+for (const file of [...coreWasmFiles, ...optionalWasmFiles]) {
+  const dst = path.join(wasmOutDir, file);
+  const foundDir = wasmSearchDirs.find((dir) => fs.existsSync(path.join(dir, file)));
+  if (foundDir) {
     const src = path.join(foundDir, file);
-    const dst = path.join(wasmOutDir, file);
     fs.copyFileSync(src, dst);
     fs.chmodSync(dst, 0o644);
+    syncedFiles.push(`${file} (${path.relative(websiteRoot, foundDir)})`);
+  } else if (!fs.existsSync(dst)) {
+    if (coreWasmFiles.includes(file)) missingCore.push(file);
+    else missingOptional.push(file);
   }
-  console.log(
-    `[sync-assets] synced Wasm playground bundle from ${path.relative(websiteRoot, foundDir)} -> public/wasm/`,
+}
+
+if (syncedFiles.length > 0) {
+  console.log(`[sync-assets] synced ${syncedFiles.length} Wasm asset(s) -> public/wasm/`);
+}
+
+if (missingCore.length > 0) {
+  console.warn(
+    `[sync-assets] Note: Core Wasm playground binaries missing (${missingCore.join(', ')}).\n` +
+      '              Run `just language-service` in the repo root to enable live in-browser compilation.',
   );
-} else {
-  const alreadyPresent = wasmFiles.every((file) => fs.existsSync(path.join(wasmOutDir, file)));
-  if (!alreadyPresent) {
-    console.warn(
-      '[sync-assets] Note: Wasm playground binaries not found in ../build/language-service/ or @dewlang/cli.\n' +
-        '              Run `just language-service` in the repo root to enable live in-browser compilation.',
-    );
-  }
+} else if (missingOptional.length > 0) {
+  console.warn(
+    `[sync-assets] Note: Optional disassembler bundle missing (${missingOptional.join(', ')}); live compilation and SSA IR tabs remain active.`,
+  );
 }

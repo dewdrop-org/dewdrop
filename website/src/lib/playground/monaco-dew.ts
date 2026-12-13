@@ -212,16 +212,17 @@ function registerDewLanguageOnce() {
   // Immediate Monarch tokenizer (active before Wasm loads + alongside semantic tokens)
   monaco.languages.setMonarchTokensProvider('dew', {
     keywords: [
-      'fn', 'pub', 'let', 'mut', 'var', 'const', 'static', 'struct', 'enum', 'type',
+      'fn', 'pub', 'local', 'let', 'mut', 'var', 'const', 'static', 'struct', 'enum', 'type',
       'opaque', 'match', 'if', 'else', 'while', 'for', 'in', 'break', 'continue',
       'return', 'guard', 'panic', 'recursive', 'extern', 'export', 'freestanding',
       'spawn', 'join', 'test', 'bench', 'is', 'as', 'unsafe', 'true', 'false', 'null',
     ],
     typeKeywords: [
       'U8', 'I8', 'U16', 'I16', 'I32', 'U32', 'I64', 'U64', 'USize', 'ISize',
-      'F16', 'F32', 'F64', 'Bool', 'Unit', 'String', 'Array', 'Ref', 'Option',
-      'Result', 'Task', 'Address', 'V128', 'I8x16', 'U8x16', 'I32x4', 'U32x4',
-      'F32x4', 'F64x2', 'u8', 'i32', 'u32', 'i64', 'u64', 'f32', 'f64', 'bool',
+      'F16', 'F32', 'F64', 'Bool', 'Unit', 'String', 'Array', 'Ref', 'Ptr', 'MutPtr',
+      'Option', 'Result', 'Task', 'Address', 'V128', 'I8x16', 'U8x16', 'I16x8', 'U16x8',
+      'I32x4', 'U32x4', 'I64x2', 'U64x2', 'F32x4', 'F64x2',
+      'u8', 'i8', 'u16', 'i16', 'i32', 'u32', 'i64', 'u64', 'usize', 'isize', 'f16', 'f32', 'f64', 'bool',
     ],
     tokenizer: {
       root: [
@@ -234,6 +235,9 @@ function registerDewLanguageOnce() {
         [/0x[0-9a-fA-F_]+[a-zA-Z0-9_]*/, 'number'],
         [/0b[01_]+[a-zA-Z0-9_]*/, 'number'],
         [/\d[\d_]*(\.\d[\d_]*)?([eE][+-]?\d[\d_]*)?[a-zA-Z0-9_]*/, 'number'],
+        [/&(?=[A-Z][A-Za-z0-9_]*)/, 'type'],
+        [/([A-Z][A-Za-z0-9_]*)(::)([a-z_][A-Za-z0-9_]*)/, ['type', 'operator', 'function']],
+        [/([A-Z][A-Za-z0-9_]*)(::)([A-Z][A-Za-z0-9_]*)/, ['type', 'operator', 'enumMember']],
         [/::|->|=>|==|!=|<=|>=|&&|\|\||<<|>>|\*\*/, 'operator'],
         [
           /[A-Za-z_][A-Za-z0-9_]*/,
@@ -986,6 +990,7 @@ export async function mountDewMonaco(options: {
   container: HTMLElement;
   initialCode: string;
   onRunShortcut: () => void;
+  onFormatShortcut?: () => void;
   onDiagnosticsChange?: (info: {
     errors: number;
     warnings: number;
@@ -1038,6 +1043,15 @@ export async function mountDewMonaco(options: {
   // Ctrl/Cmd + Enter runs the playground
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
     options.onRunShortcut();
+  });
+
+  // Shift + Alt + F formats the document via dew-language.wasm
+  editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF, () => {
+    if (options.onFormatShortcut) {
+      options.onFormatShortcut();
+    } else {
+      editor.getAction('editor.action.formatDocument')?.run();
+    }
   });
 
   let lspItems: DiagnosticEntry[] = [];
