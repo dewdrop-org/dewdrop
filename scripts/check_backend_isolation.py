@@ -238,6 +238,15 @@ def main() -> int:
             errors.extend(check_native_rc_clear_no_raw_indices(stripped))
             continue
 
+        if path.name in ("vec_loop_plan.dew", "vec_idioms.dew"):
+            for target_name, pat in TARGET_PATTERNS.items():
+                for lineno, line in enumerate(stripped.splitlines(), 1):
+                    for m in pat.finditer(line):
+                        errors.append(
+                            f"{rel}:{lineno}: mid-end {path.name} must not reference {target_name} backend symbol {m.group(0)}"
+                        )
+            continue
+
         owner = classify_backend_file(path.name)
         if owner is None:
             continue

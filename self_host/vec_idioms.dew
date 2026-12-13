@@ -1,0 +1,292 @@
+// ============================================================================
+// Opt-In Bounded Domain / Benchmark Idiom Recognizers (`self_host/vec_idioms.dew`)
+//
+// Strictly separated from generic DAG recognition in `self_host/vec_loop_plan.dew`.
+// See docs/internals/vec-plan-ir.md Section 7 for the bounded idiom catalog.
+// Strictly target-neutral: zero x86/AArch64/RV64 backend references.
+// ============================================================================
+
+const VEC_IDIOM_DP_ROW_STEP: U32 = 1
+const VEC_IDIOM_EDIT_DIST_ROW: U32 = 2
+const VEC_IDIOM_RADIX_HIST_U32: U32 = 3
+const VEC_IDIOM_RADIX_HIST_U64_HI2: U32 = 4
+const VEC_IDIOM_BASE64_ENC12: U32 = 5
+const VEC_IDIOM_BASE64_DEC4: U32 = 6
+const VEC_IDIOM_U8_PACK3TO4: U32 = 7
+const VEC_IDIOM_U8_UNPACK4TO3: U32 = 8
+const VEC_IDIOM_BYTE_LUT: U32 = 9
+const VEC_IDIOM_MATRIX_SLP: U32 = 10
+const VEC_IDIOM_BITBOARD_LIFE: U32 = 11
+const VEC_IDIOM_BITSET_QUERY: U32 = 12
+const VEC_IDIOM_BITSCAN: U32 = 13
+const VEC_IDIOM_MAC_CARRY: U32 = 14
+const VEC_IDIOM_STRIDED_STORE: U32 = 15
+const VEC_IDIOM_AFFINE_FILTER: U32 = 16
+const VEC_IDIOM_OUTER_ESCAPE: U32 = 17
+
+// Check if `row` computes `base - 1u32`.
+fn vi_is_sub_one(tape: Words, row_in: U32, base: U32) -> Bool {
+    let r = unalias(tape, row_in);
+    if r < TAPE_FIRST_ROW || r >= tape.length || tape[r] != OP_I32_SUB { return false; }
+    let l = unalias(tape, tape[r + 1]);
+    let rr = unalias(tape, tape[r + 2]);
+    l == base && tape[rr] == OP_CONST && constant_bits_at(tape, rr) == 1u64
+}
+
+// Recognize constant-strided byte fill (`while i <= lim { dst[i] = val; i += stride }`, e.g. sieve).
+fn vi_try_strided_u8_store(
+    ctx: VecPlanCtx,
+    prof: TargetProfile,
+    cand_accs: Words,
+    vplans: Words,
+    plan_idx_buf: Words
+) -> Bool {
+    if cand_accs.length != 0u32 { return false; }
+    let tape = ctx.tape;
+    let hinfo = ctx.hinfo;
+    let hdr = hinfo[0];
+    let lb = hinfo[1];
+    let body = hinfo[3];
+    let idx_phi = hinfo[5];
+    let step = hinfo[8];
+    if step < 2u32 { return false; }
+
+    var store_row = 0u32;
+    var r = body + TAPE_STRIDE;
+    while r < lb {
+        let op = tape[r];
+        if vp_is_meta_op(op) || r == hinfo[6] {
+            r = r + TAPE_STRIDE;
+            continue;
+        }
+        if tape[r + 4] > lb { return false; }
+        if op == OP_RUNTIME_CALL {
+            let mcls = vp_classify_mem_call(tape, r);
+            if mcls == U32_MAX || (mcls & 4u32) == 0u32 || (mcls & 3u32) != 0u32 || store_row != 0u32 {
+                return false;
+            }
+            store_row = r;
+        } else {
+            return false;
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if store_row == 0u32 { return false; }
+
+    let args = tape[store_row + 2];
+    if args == 0u32 { return false; }
+    let idx_a = tape[args + 2];
+    if idx_a == 0u32 { return false; }
+    let val_a = tape[idx_a + 2];
+    if val_a == 0u32 { return false; }
+    let owner = unalias(tape, tape[args + 1]);
+    let val_r = unalias(tape, tape[val_a + 1]);
+    if !vp_is_inv(tape, owner, hdr, ctx.inv_phis) || !vp_is_inv(tape, val_r, hdr, ctx.inv_phis) { return false; }
+    let aff = vp_parse_affine_addr(tape, tape[idx_a + 1], idx_phi, hdr, ctx.inv_phis);
+    if aff == U64_MAX { return false; }
+
+    let lanes = target_profile_lanes(prof, 0u32);
+    if lanes < 2u32 { return false; }
+
+    let sid = vp_add_stream(ctx.streams, owner, u32_low(aff), u32_high(aff), vp_classify_mem_call(tape, store_row), store_row);
+    if sid == U32_MAX { return false; }
+    ctx.streams[sid * VPLAN_STREAM_STRIDE + 7] = step;
+    let _ = vp_find_or_add_inv(tape, ctx.invs, val_r, 0u32, false);
+    ctx.inds.push(idx_phi); ctx.inds.push(hinfo[6]); ctx.inds.push(step); ctx.inds.push(1u32 | (2u32 << 8));
+    ctx.nodes.push(VEC_PLAN_IDIOM); ctx.nodes.push(0u32); ctx.nodes.push(VEC_IDIOM_STRIDED_STORE); ctx.nodes.push(step);
+
+    let meta: Array<U32> = [
+        VPK_IDIOM, hinfo[9] | (if target_profile_is_vla(prof) { VPLAN_FLAG_VLA } else { 0u32 }),
+        0u32, lanes, 0u32, 10u32, 10u32, target_profile_flags(prof)
+    ];
+    let _ = vp_emit_plan_ctx(vplans, plan_idx_buf, ctx, &meta);
+    true
+}
+
+// Recognize wildcard/glob DP row step (shared by x86-64 and AArch64):
+//   `while j <= m { c = pat[j - 1]; if c == STAR { dst[j] = src[j] | dst[j - 1] }
+//                   else if c == WILD || c == sc { dst[j] = src[j - 1] } else { dst[j] = 0 }; j += 1; }`
+fn vi_try_dp_row_step(
+    ctx: VecPlanCtx,
+    prof: TargetProfile,
+    cand_accs: Words,
+    vplans: Words,
+    plan_idx_buf: Words
+) -> Bool {
+    let tape = ctx.tape;
+    let hinfo = ctx.hinfo;
+    if cand_accs.length != 0u32 || hinfo[8] != 1u32 { return false; }
+    let hdr = hinfo[0];
+    let lb = hinfo[1];
+    let body = hinfo[3];
+    let j_phi = hinfo[5];
+
+    let loads: Array<U32> = [];
+    let stores: Array<U32> = [];
+    let branches: Array<U32> = [];
+    var dst_owner = 0u32;
+    var dst_first_call = 0u32;
+    var r = body + TAPE_STRIDE;
+    while r < lb {
+        let op = tape[r];
+        if vp_is_meta_op(op) { r = r + TAPE_STRIDE; continue; }
+        if vp_is_forbidden_body_op(op) { return false; }
+        if op == OP_SELECT && tape[r + 3] >= TAPE_FIRST_ROW && tape[tape[r + 3]] == OP_MUTABLE_PHI { return false; }
+        if r != hinfo[6] && tape[r + 4] > lb { return false; }
+        if op == OP_BRANCH {
+            branches.push(r);
+        } else if op == OP_RUNTIME_CALL {
+            let mcls = vp_classify_mem_call(tape, r);
+            if mcls == U32_MAX || (mcls & 3u32) != 2u32 { return false; }
+            let args = tape[r + 2];
+            if args == 0u32 { return false; }
+            let idx_a = tape[args + 2];
+            if idx_a == 0u32 { return false; }
+            let owner = unalias(tape, tape[args + 1]);
+            let idx_e = unalias(tape, tape[idx_a + 1]);
+            if !vp_is_inv(tape, owner, hdr, ctx.inv_phis) { return false; }
+            if (mcls & 4u32) != 0u32 {
+                let val_a = tape[idx_a + 2];
+                if val_a == 0u32 || idx_e != j_phi { return false; }
+                if dst_owner == 0u32 { dst_owner = owner; dst_first_call = r; }
+                else if dst_owner != owner { return false; }
+                stores.push(r);
+                stores.push(unalias(tape, tape[val_a + 1]));
+            } else {
+                if idx_e != j_phi && !vi_is_sub_one(tape, idx_e, j_phi) { return false; }
+                loads.push(r);
+                loads.push(owner);
+                loads.push(if idx_e == j_phi { 1u32 } else { 0u32 });
+            }
+        } else if op != OP_BLOCK && op != OP_EDGE && op != OP_I32_SUB && op != OP_I32_ADD &&
+            op != OP_I32_OR && op != OP_I32_EQ && op != OP_I32_NE && op != OP_I32_AND &&
+            op != OP_U32_FROM_U8 && op != OP_REBRAND {
+            return false;
+        }
+        r = r + TAPE_STRIDE;
+    }
+    // Require exact structure: 2..4 branches, 4 loads (pat[j-1], src[j], src[j-1], dst[j-1]), 3 stores to dst[j].
+    if branches.length < 2u32 || branches.length > 4u32 ||
+        loads.length != 12u32 || stores.length != 6u32 || dst_owner == 0u32 {
+        return false;
+    }
+
+    // Order-independent load attribution using known `dst_owner` and `idx == j_phi` (`src[j]`).
+    var src_j_load = 0u32;
+    var src_owner = 0u32;
+    var li = 0u32;
+    while li < loads.length {
+        if loads[li + 2] == 1u32 {
+            if src_j_load != 0u32 { return false; }
+            src_j_load = loads[li];
+            src_owner = loads[li + 1];
+        }
+        li = li + 3u32;
+    }
+    if src_j_load == 0u32 || src_owner == dst_owner { return false; }
+
+    var pat_load = 0u32;
+    var pat_owner = 0u32;
+    var src_jm1_load = 0u32;
+    var dst_jm1_load = 0u32;
+    li = 0u32;
+    while li < loads.length {
+        if loads[li + 2] == 0u32 {
+            let lrow = loads[li];
+            let lown = loads[li + 1];
+            if lown == dst_owner {
+                if dst_jm1_load != 0u32 { return false; }
+                dst_jm1_load = lrow;
+            } else if lown == src_owner {
+                if src_jm1_load != 0u32 { return false; }
+                src_jm1_load = lrow;
+            } else {
+                if pat_load != 0u32 { return false; }
+                pat_load = lrow;
+                pat_owner = lown;
+            }
+        }
+        li = li + 3u32;
+    }
+    if pat_load == 0u32 || src_jm1_load == 0u32 || dst_jm1_load == 0u32 { return false; }
+
+    // Validate exact three stored values: `src[j] | dst[j-1]`, `src[j-1]`, and `0`.
+    var has_or_store = false;
+    var has_diag_store = false;
+    var has_zero_store = false;
+    var si = 0u32;
+    while si < stores.length {
+        let sval = stores[si + 1];
+        if sval == src_jm1_load {
+            has_diag_store = true;
+        } else if tape[sval] == OP_CONST && constant_bits_at(tape, sval) == 0u64 {
+            has_zero_store = true;
+        } else if tape[sval] == OP_I32_OR {
+            let ol = unalias(tape, tape[sval + 1]);
+            let orr = unalias(tape, tape[sval + 2]);
+            if (ol == src_j_load && orr == dst_jm1_load) || (ol == dst_jm1_load && orr == src_j_load) {
+                has_or_store = true;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        si = si + 2u32;
+    }
+    if !has_or_store || !has_diag_store || !has_zero_store { return false; }
+
+    // Validate every branch compares `pat[j-1]` against a loop-invariant wildcard/char value,
+    // and record those invariants in `ctx.invs` (STAR, WILD, sc) for backend emission.
+    var bi = 0u32;
+    while bi < branches.length {
+        let cmp = unalias(tape, tape[branches[bi] + 1]);
+        let cop = tape[cmp];
+        if cop != OP_I32_EQ && cop != OP_I32_NE { return false; }
+        let cl = unalias(tape, tape[cmp + 1]);
+        let cr = unalias(tape, tape[cmp + 2]);
+        var inv_r = 0u32;
+        if cl == pat_load && vp_is_inv(tape, cr, hdr, ctx.inv_phis) { inv_r = cr; }
+        else if cr == pat_load && vp_is_inv(tape, cl, hdr, ctx.inv_phis) { inv_r = cl; }
+        else { return false; }
+        if vp_find_or_add_inv(tape, ctx.invs, inv_r, 2u32, false) == U32_MAX { return false; }
+        bi = bi + 1u32;
+    }
+    if ctx.invs.length < 4u32 || ctx.invs.length > 6u32 { return false; }
+
+    let lanes = target_profile_lanes(prof, 2u32);
+    if lanes < 2u32 { return false; }
+    let s_pat = vp_add_stream(ctx.streams, pat_owner, 0u32, VPLAN_DISP_BIAS - 1u32, vp_classify_mem_call(tape, pat_load), pat_load);
+    let s_src = vp_add_stream(ctx.streams, src_owner, 0u32, VPLAN_DISP_BIAS - 1u32, vp_classify_mem_call(tape, src_jm1_load), src_jm1_load);
+    let _ = vp_add_stream(ctx.streams, src_owner, 0u32, VPLAN_DISP_BIAS, vp_classify_mem_call(tape, src_j_load), src_j_load);
+    let s_dst = vp_add_stream(ctx.streams, dst_owner, 0u32, VPLAN_DISP_BIAS, vp_classify_mem_call(tape, dst_first_call), dst_first_call);
+    let _ = vp_add_stream(ctx.streams, dst_owner, 0u32, VPLAN_DISP_BIAS - 1u32, vp_classify_mem_call(tape, dst_jm1_load), dst_jm1_load);
+    if s_pat == U32_MAX || s_src == U32_MAX || s_dst == U32_MAX { return false; }
+
+    ctx.inds.push(j_phi); ctx.inds.push(hinfo[6]); ctx.inds.push(1u32); ctx.inds.push(1u32 | (2u32 << 8));
+    ctx.nodes.push(VEC_PLAN_IDIOM); ctx.nodes.push(0u32); ctx.nodes.push(VEC_IDIOM_DP_ROW_STEP); ctx.nodes.push(0u32);
+    let pflags = hinfo[9] | VPLAN_FLAG_NEEDS_ALIAS_CHECK | (if target_profile_is_vla(prof) { VPLAN_FLAG_VLA } else { 0u32 });
+    let meta: Array<U32> = [
+        VPK_IDIOM, pflags, 2u32, lanes, 0u32, 30u32, 15u32, target_profile_flags(prof)
+    ];
+    let _ = vp_emit_plan_ctx(vplans, plan_idx_buf, ctx, &meta);
+    true
+}
+
+// Entry point for opt-in bounded domain idioms (called ONLY after generic DAG recognizers decline).
+fn vec_idiom_try_recognize(
+    ctx: VecPlanCtx,
+    prof: TargetProfile,
+    cand_accs: Words,
+    vplans: Words,
+    plan_idx_buf: Words
+) -> Bool {
+    if !target_profile_vec_enabled(prof) { return false; }
+    if vi_try_strided_u8_store(ctx, prof, cand_accs, vplans, plan_idx_buf) {
+        return true;
+    }
+    if vi_try_dp_row_step(ctx, prof, cand_accs, vplans, plan_idx_buf) {
+        return true;
+    }
+    false
+}
