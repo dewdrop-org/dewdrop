@@ -5,7 +5,9 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import platform
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -504,6 +506,244 @@ pub fn entry(n: U32) -> U32 {
     assert b";; hoisted\n" not in no_opt, no_opt.decode("utf-8")
 
 
+def check_interprocedural_return_facts_guards(compiler: Path, work: Path):
+    """PR-17: verify interprocedural array-length & scalar-range return-fact guard elimination and soundness."""
+    fixture = ROOT / "fixtures" / "interprocedural-return-facts.dew"
+    ir = run_cmd(
+        [str(compiler), "--target", "x86_64", "--verify-ir", "--verify-after-each-pass", "--dump-ir", "--guards", str(fixture)]
+    ).stdout
+    check_ir_invariants(ir, expected_hash=fnv1a64(fixture.read_bytes()), expected_stage="pre-lowering", expect_guards=True)
+    decoded = ir.decode("utf-8")
+
+    def fn_sec(name: str) -> str:
+        m = re.search(rf"func {re.escape(name)}:.*?(?=\nfunc |\Z)", decoded, re.S)
+        assert m, f"missing func {name} in IR dump"
+        return m.group(0)
+
+    # All explicit assert/guard.true checks in caller_nonempty must be eliminated.
+    nonempty_sec = fn_sec("caller_nonempty")
+    assert ";; guards: explicit=0 (zero=0 div=0 null=0 bounds=0 true=0)" in nonempty_sec, nonempty_sec
+
+    # All 3 fixed-array guard.bounds and 1 guard.zero in caller_bounded_fixed must be eliminated.
+    bounded_sec = fn_sec("caller_bounded_fixed")
+    assert ";; guards: explicit=0 (zero=0 div=0 null=0 bounds=0 true=0)" in bounded_sec, bounded_sec
+
+    # String indexing guard.bounds in caller_str_idx must be eliminated.
+    str_sec = fn_sec("caller_str_idx")
+    assert "guard.bounds " not in str_sec, str_sec
+    assert "bounds=0" in str_sec, str_sec
+
+    # Negative IR preservation: unprovable/mixed/empty/OOB/growing-recursive cases MUST retain their guards.
+    neg_src = work / "rf_negative.dew"
+    neg_src.write_text(
+        """
+const TBL: [U32; 8] = [10u32, 20u32, 30u32, 40u32, 50u32, 60u32, 70u32, 80u32]
+
+pub fn make_maybe_empty(b: Bool) -> Array<U32> {
+    if b { return [1u32]; }
+    let empty: Array<U32> = [];
+    empty
+}
+pub recursive fn make_bad_rec(n: U32) -> Array<U32> {
+    if n == 0u32 { let e: Array<U32> = []; return e; }
+    make_bad_rec(n - 1u32)
+}
+pub fn make_n_loop(n: U32) -> Array<U32> {
+    let a: Array<U32> = [];
+    var i = 0u32;
+    while i < n { a.push(i); i = i + 1u32; }
+    a
+}
+pub recursive fn bad_bound(x: U32, d: U32) -> U32 {
+    if d == 0u32 { return if x <= 8u32 { x } else { 8u32 }; }
+    bad_bound(x, d - 1u32)
+}
+pub recursive fn grow_rec(n: U32) -> U32 {
+    if n == 0u32 { return 0u32; }
+    grow_rec(n - 1u32) + 1u32
+}
+pub recursive fn maybe_zero(x: U32, d: U32) -> U32 {
+    if d == 0u32 { return if x == 5u32 { 0u32 } else { 1u32 }; }
+    maybe_zero(x, d - 1u32)
+}
+pub recursive fn mutual_oob_a(x: U32, d: U32) -> U32 {
+    if d == 0u32 { return x & 7u32; }
+    mutual_oob_b(x, d - 1u32)
+}
+pub recursive fn mutual_oob_b(x: U32, d: U32) -> U32 {
+    if d == 0u32 { return x; }
+    mutual_oob_a(x, d - 1u32)
+}
+
+pub fn make_pushed_then_replaced() -> Array<U32> {
+    var a: Array<U32> = [1u32, 2u32];
+    a = [];
+    a
+}
+pub fn make_lit_neg() -> Array<U32> {
+    [11u32, 22u32, 33u32]
+}
+pub recursive fn find_in_arr_neg(a: Ref<Array<U32>>, target: U32, i: U32) -> U32 {
+    guard a.length == 0u32 panic;
+    if i >= a.length { return 0u32; }
+    if a[i] == target { return i; }
+    find_in_arr_neg(a, target, i + 1u32)
+}
+pub fn caller_replaced(b: Bool) -> U32 {
+    var a = make_lit_neg();
+    if b { a = []; }
+    a[0]
+}
+pub fn caller_idx_replaced(b: Bool) -> U32 {
+    var a: Array<U32> = [10u32, 20u32, 30u32];
+    let idx = find_in_arr_neg(&a, 30u32, 0u32);
+    if b { a = [1u32]; }
+    a[idx]
+}
+pub fn len_before_push_and_find() -> U32 {
+    let a: Array<U32> = [10u32];
+    let old_len = a.length;
+    a.push(20u32);
+    let idx = find_in_arr_neg(&a, 20u32, 0u32);
+    assert(idx < old_len);
+    idx
+}
+pub fn phi_max_lt_call_bug(b: Bool) -> U32 {
+    var a: Array<U32> = [10u32, 20u32, 30u32];
+    var idx = 0u32;
+    if b {
+        idx = find_in_arr_neg(&a, 30u32, 0u32);
+        a = [1u32];
+    } else {
+        idx = find_in_arr_neg(&a, 10u32, 0u32);
+    }
+    assert(idx < a.length);
+    idx
+}
+pub fn stale_len_cond() -> Array<U32> {
+    var a: Array<U32> = [1u32, 2u32];
+    let n = a.length;
+    a = [];
+    if n >= 1u32 { return a; }
+    [99u32]
+}
+pub fn nested_loop_unsound(flag: Bool) -> Array<U32> {
+    if flag { return [1u32]; }
+    var a: Array<U32> = [];
+    var i = 0u32;
+    while i < 4u32 {
+        var j = 0u32;
+        while j < 4u32 {
+            var k = 0u32;
+            while k < 4u32 {
+                a.push(1u32);
+                k = k + 1u32;
+            }
+            j = j + 1u32;
+        }
+        a = [];
+        i = i + 1u32;
+    }
+    a
+}
+pub fn header_shrink_loop() -> Array<U32> {
+    var a: Array<U32> = [];
+    var i = 0u32;
+    while (if true { a = []; i < 4u32 } else { false }) {
+        a.push(1u32);
+        i = i + 1u32;
+    }
+    a
+}
+
+pub fn check_neg_empty(b: Bool, n: U32) -> U32 {
+    let a = make_maybe_empty(b);
+    assert(a.length != 0u32);
+    let r = make_bad_rec(n);
+    assert(r.length != 0u32);
+    let l = make_n_loop(n);
+    assert(l.length != 0u32);
+    let s = make_pushed_then_replaced();
+    assert(s.length != 0u32);
+    a[0] + r[0] + l[0] + s[0]
+}
+pub fn check_neg_range(x: U32) -> U32 {
+    let i1 = bad_bound(x, 2u32);
+    let i2 = grow_rec(x);
+    let i3 = mutual_oob_a(x, 2u32);
+    let d = maybe_zero(x, 2u32);
+    (TBL[i1] + TBL[i2] + TBL[i3]) / d
+}
+""".lstrip(),
+        encoding="utf-8",
+    )
+    neg_ir = run_cmd(
+        [str(compiler), "--target", "x86_64", "--verify-ir", "--verify-after-each-pass", "--dump-ir", "--guards", str(neg_src)]
+    ).stdout
+    check_ir_invariants(neg_ir, expected_hash=fnv1a64(neg_src.read_bytes()), expected_stage="pre-lowering", expect_guards=True)
+    neg_decoded = neg_ir.decode("utf-8")
+    neg_empty_sec = re.search(r"func check_neg_empty:.*?(?=\nfunc |\Z)", neg_decoded, re.S).group(0)
+    assert "true=4" in neg_empty_sec, neg_empty_sec
+    neg_range_sec = re.search(r"func check_neg_range:.*?(?=\nfunc |\Z)", neg_decoded, re.S).group(0)
+    assert "zero=1" in neg_range_sec and "bounds=3" in neg_range_sec, neg_range_sec
+
+    if sys.platform == "linux" and platform.machine() in ("x86_64", "amd64"):
+        # Positive native execution (exit 0) + release .text byte-identical with --debug-info=full.
+        pos_bin = work / "rf_pos"
+        run_cmd([sys.executable, str(DEW), "build", "--compiler", str(compiler), "-o", str(pos_bin), str(fixture)])
+        pos_run = subprocess.run([str(pos_bin)], capture_output=True, timeout=15)
+        assert pos_run.returncode == 0, (pos_run.returncode, pos_run.stdout, pos_run.stderr)
+
+        def extract_elf_text(obj: bytes) -> bytes:
+            shoff, shentsize, shnum, shstrndx = struct.unpack_from("<QHHH", obj, 40)[:4] if False else (
+                struct.unpack_from("<Q", obj, 40)[0],
+                struct.unpack_from("<H", obj, 58)[0],
+                struct.unpack_from("<H", obj, 60)[0],
+                struct.unpack_from("<H", obj, 62)[0],
+            )
+            str_off, str_sz = struct.unpack_from("<QQ", obj, shoff + shstrndx * shentsize + 24)
+            shstr = obj[str_off : str_off + str_sz]
+            for si in range(shnum):
+                ent = shoff + si * shentsize
+                name_off = struct.unpack_from("<I", obj, ent)[0]
+                end_nul = shstr.index(0, name_off)
+                if shstr[name_off:end_nul] == b".text":
+                    off, sz = struct.unpack_from("<QQ", obj, ent + 24)
+                    return obj[off : off + sz]
+            raise AssertionError("missing .text section in ELF object")
+
+        obj_none = run_cmd([str(compiler), "--target", "x86_64", "--opt", "release", "--debug-info=none", str(fixture)]).stdout
+        obj_full = run_cmd([str(compiler), "--target", "x86_64", "--opt", "release", "--debug-info=full", str(fixture)]).stdout
+        assert extract_elf_text(obj_none) == extract_elf_text(obj_full), "OP_DEBUG drift: .text differs between --debug-info=none and --debug-info=full"
+
+        # Negative must-trap native execution tests (every case MUST trap with exit 70).
+        neg_base = neg_src.read_text(encoding="utf-8")
+        trap_cases = [
+            ("maybe_empty", "make_maybe_empty(false)[0]"),
+            ("bad_rec", "make_bad_rec(3u32)[0]"),
+            ("n_loop_zero", "make_n_loop(0u32)[0]"),
+            ("pushed_then_replaced", "make_pushed_then_replaced()[0]"),
+            ("caller_replaced", "caller_replaced(true)"),
+            ("caller_idx_replaced", "caller_idx_replaced(true)"),
+            ("len_before_push_and_find", "len_before_push_and_find()"),
+            ("phi_max_lt_call_bug", "phi_max_lt_call_bug(true)"),
+            ("stale_len_cond", "stale_len_cond()[0]"),
+            ("nested_loop_unsound", "nested_loop_unsound(false)[0]"),
+            ("header_shrink_loop", "header_shrink_loop()[0]"),
+            ("bad_bound", "TBL[bad_bound(8u32, 2u32)]"),
+            ("grow_rec", "TBL[grow_rec(8u32)]"),
+            ("maybe_zero", "100u32 / maybe_zero(5u32, 2u32)"),
+            ("mutual_oob", "TBL[mutual_oob_a(9u32, 1u32)]"),
+        ]
+        for case_name, expr in trap_cases:
+            csrc = work / f"rf_trap_{case_name}.dew"
+            cbin = work / f"rf_trap_{case_name}"
+            csrc.write_text(neg_base + f"\npub fn main() -> U32 {{\n    {expr}\n}}\n", encoding="utf-8")
+            run_cmd([sys.executable, str(DEW), "build", "--compiler", str(compiler), "-o", str(cbin), str(csrc)])
+            trun = subprocess.run([str(cbin)], capture_output=True, timeout=15)
+            assert trun.returncode == 70, (case_name, trun.returncode, trun.stdout, trun.stderr)
+
+
 def check_self_host(compiler: Path):
     sources = [str(ROOT / "self_host" / name) for name in (ROOT / "self_host" / "sources.txt").read_text().splitlines() if name]
     for flags, stage, expect_guards in (
@@ -526,6 +766,7 @@ def main():
         check_freestanding(compiler, work)
         check_audit34_simd_packed_rebrand(compiler, work)
         check_ref_hoist_guards(compiler, work)
+        check_interprocedural_return_facts_guards(compiler, work)
     check_self_host(compiler)
     print("IR disassembler checks passed (features, guards, freestanding, CLI, and full self-host).")
 
