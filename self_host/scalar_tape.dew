@@ -4500,51 +4500,324 @@ fn mvn_record_entry(tab: Words, own: U32, idx: U32, svc: U32, val_row: U32, src_
     }
 }
 
-fn mvn_dom_event_safe(tape: Words, local_fresh: Words, mut_ev: Words, loops: Words, def_cur: U64, own_idx_len: U64) -> Bool {
+// Packed header offsets for `mvn_idx` (lazy per-function index for O(1)/O(log M) `mvn_dom_event_safe`):
+const MVN_IDX_N_ROWS: U32 = 0
+const MVN_IDX_HARD_OFF: U32 = 1
+const MVN_IDX_UNK_OFF: U32 = 2
+const MVN_IDX_LAST_OWN_OFF: U32 = 3
+const MVN_IDX_OWN_OFF_OFF: U32 = 4
+const MVN_IDX_OWN_POOL_OFF: U32 = 5
+const MVN_IDX_NF_OFF: U32 = 6
+const MVN_IDX_NF_LEN: U32 = 7
+const MVN_IDX_LOOP_ENCL_OFF: U32 = 8
+const MVN_IDX_LOOP_PAR_OFF: U32 = 9
+const MVN_IDX_HDR_WORDS: U32 = 10
+
+fn mvn_dom_event_safe_small(tape: Words, local_fresh: Words, mut_ev: Words, loops: Words, def_cur: U64, own_idx_len: U64) -> Bool {
     let def_row = u32_low(def_cur);
     let cur_row = u32_high(def_cur);
     let own = u32_low(own_idx_len);
     let idx_raw = u32_high(own_idx_len);
     let is_len = (idx_raw & U32_SIGN_BIT) != 0;
     let idx = idx_raw & U32_LOW31_MASK;
+    let own_fresh = own >= 7 && own < tape.length && local_fresh[own / 7] != 0;
     var chk_end = cur_row;
     var li = 0u32;
     while li < loops.length {
         let lh = loops[li];
         let lb = loops[li + 1];
-        if lh > def_row && lh < cur_row && lb >= cur_row && lb > chk_end { chk_end = lb; }
+        if lh > def_row && lh < cur_row && cur_row <= lb && lb > chk_end {
+            chk_end = lb;
+        }
         li = li + 2;
     }
-    let n_ev = mut_ev.length >> 2;
-    if n_ev == 0 { return true; }
+    var ei = 0u32;
+    while ei < mut_ev.length {
+        let er = mut_ev[ei];
+        if er > def_row {
+            if er >= chk_end { break; }
+            let ek = mut_ev[ei + 1];
+            if ek == 5 { return false; }
+            if ek == 1 {
+                let eown = mut_ev[ei + 2];
+                let eidx = mut_ev[ei + 3];
+                if !mvn_owners_disjoint(tape, local_fresh, own, eown) &&
+                    (is_len || !(own == eown && mvn_indices_disjoint(tape, idx, eidx))) {
+                    return false;
+                }
+            } else if ek == 2 {
+                if !mvn_owners_disjoint(tape, local_fresh, own, mut_ev[ei + 2]) { return false; }
+            } else if ek == 3 {
+                if !own_fresh { return false; }
+            } else if ek == 4 {
+                if !own_fresh || mut_ev[ei + 2] == own { return false; }
+            }
+        }
+        ei = ei + 4;
+    }
+    true
+}
+
+fn mvn_build_dom_index(tape: Words, local_fresh: Words, mut_ev: Words, loops: Words, idx_out: Words) -> Unit {
+    let n_rows = tape.length / 7;
+    append_zero_words(idx_out, MVN_IDX_HDR_WORDS);
+    idx_out[MVN_IDX_N_ROWS] = n_rows;
+
+    // 1. Build O(D) enclosing-loop index (active for lh < row <= lb) + parent pointers.
+    if loops.length != 0 {
+        let n_loops = loops.length >> 1;
+        let par_off = idx_out.length;
+        append_zero_words(idx_out, n_loops);
+        let stk_buf: Array<U32> = [];
+        let stk = &stk_buf;
+        var stk_len = 0u32;
+        var li = 0u32;
+        while li < n_loops {
+            let lh = loops[li << 1];
+            let lb = loops[(li << 1) + 1];
+            while stk_len != 0 && loops[(stk[stk_len - 1] << 1) + 1] < lh {
+                stk_len = stk_len - 1;
+            }
+            if stk_len != 0 {
+                let p = stk[stk_len - 1];
+                if loops[(p << 1) + 1] >= lb {
+                    idx_out[par_off + li] = p + 1;
+                }
+            }
+            if stk_len < stk.length { stk[stk_len] = li; } else { stk.push(li); }
+            stk_len = stk_len + 1;
+            li = li + 1;
+        }
+        let encl_off = idx_out.length;
+        append_zero_words(idx_out, n_rows + 1);
+        stk_len = 0;
+        var lcur = 0u32;
+        var eri = 0u32;
+        var erow = 0u32;
+        while eri <= n_rows {
+            while stk_len != 0 && loops[(stk[stk_len - 1] << 1) + 1] < erow {
+                stk_len = stk_len - 1;
+            }
+            while lcur < n_loops && loops[lcur << 1] < erow {
+                if loops[(lcur << 1) + 1] >= erow {
+                    if stk_len < stk.length { stk[stk_len] = lcur; } else { stk.push(lcur); }
+                    stk_len = stk_len + 1;
+                }
+                lcur = lcur + 1;
+            }
+            if stk_len != 0 {
+                idx_out[encl_off + eri] = stk[stk_len - 1] + 1;
+            }
+            eri = eri + 1;
+            erow = erow + 7;
+        }
+        idx_out[MVN_IDX_LOOP_PAR_OFF] = par_off;
+        idx_out[MVN_IDX_LOOP_ENCL_OFF] = encl_off;
+    }
+
+    if mut_ev.length == 0 { return; }
+
+    // 2. Build hard-clobber & unknown-mutation prefix sums, sorted per-owner CSR, and non-fresh event list.
+    let hard_off = idx_out.length;
+    append_zero_words(idx_out, n_rows + 1);
+    let unk_off = idx_out.length;
+    append_zero_words(idx_out, n_rows + 1);
+    let last_own_off = idx_out.length;
+    append_zero_words(idx_out, n_rows + 1);
+    let own_off_off = idx_out.length;
+    append_zero_words(idx_out, n_rows + 2);
+    idx_out[MVN_IDX_HARD_OFF] = hard_off;
+    idx_out[MVN_IDX_UNK_OFF] = unk_off;
+    idx_out[MVN_IDX_LAST_OWN_OFF] = last_own_off;
+    idx_out[MVN_IDX_OWN_OFF_OFF] = own_off_off;
+
+    let nf_buf: Array<U32> = [];
+    let nf_ev = &nf_buf;
+    var ei = 0u32;
+    while ei < mut_ev.length {
+        let er = mut_ev[ei];
+        let ek = mut_ev[ei + 1];
+        let eown = mut_ev[ei + 2];
+        let eidx = mut_ev[ei + 3];
+        let eri = er / 7;
+        if eri <= n_rows {
+            if ek == 5 { idx_out[hard_off + eri] = idx_out[hard_off + eri] + 1; }
+            else if ek == 3 || ek == 4 { idx_out[unk_off + eri] = idx_out[unk_off + eri] + 1; }
+        }
+        if (ek == 1 || ek == 2 || ek == 4) && eown >= 7 && eown < tape.length {
+            let eoi = eown / 7;
+            if eoi <= n_rows {
+                idx_out[last_own_off + eoi] = er;
+                if local_fresh[eoi] != 0 {
+                    idx_out[own_off_off + eoi + 1] = idx_out[own_off_off + eoi + 1] + 1;
+                }
+            }
+        }
+        if ek == 1 || ek == 2 {
+            let e_fresh = eown >= 7 && eown < tape.length && local_fresh[eown / 7] != 0;
+            if !e_fresh {
+                nf_ev.push(er); nf_ev.push(ek); nf_ev.push(eown); nf_ev.push(eidx);
+            }
+        }
+        ei = ei + 4;
+    }
+    var hacc = 0u32;
+    var uacc = 0u32;
+    var oacc = 0u32;
+    var ri = 0u32;
+    while ri <= n_rows {
+        hacc = hacc + idx_out[hard_off + ri];
+        uacc = uacc + idx_out[unk_off + ri];
+        oacc = oacc + idx_out[own_off_off + ri];
+        idx_out[hard_off + ri] = hacc;
+        idx_out[unk_off + ri] = uacc;
+        idx_out[own_off_off + ri] = oacc;
+        ri = ri + 1;
+    }
+    oacc = oacc + idx_out[own_off_off + n_rows + 1];
+    idx_out[own_off_off + n_rows + 1] = oacc;
+
+    // Fill sorted per-owner CSR pool (stride 3: [er, ek, eidx]) in O(M).
+    let own_pool_off = idx_out.length;
+    idx_out[MVN_IDX_OWN_POOL_OFF] = own_pool_off;
+    if oacc != 0 {
+        append_zero_words(idx_out, oacc * 3);
+        let cur_buf: Array<U32> = [];
+        let cur_pos = &cur_buf;
+        ri = 0;
+        while ri <= n_rows {
+            cur_pos.push(idx_out[own_off_off + ri]);
+            ri = ri + 1;
+        }
+        ei = 0;
+        while ei < mut_ev.length {
+            let er = mut_ev[ei];
+            let ek = mut_ev[ei + 1];
+            let eown = mut_ev[ei + 2];
+            let eidx = mut_ev[ei + 3];
+            if (ek == 1 || ek == 2 || ek == 4) && eown >= 7 && eown < tape.length {
+                let eoi = eown / 7;
+                if eoi <= n_rows && local_fresh[eoi] != 0 {
+                    let slot = cur_pos[eoi];
+                    cur_pos[eoi] = slot + 1;
+                    let base = own_pool_off + slot * 3;
+                    idx_out[base] = er;
+                    idx_out[base + 1] = ek;
+                    idx_out[base + 2] = eidx;
+                }
+            }
+            ei = ei + 4;
+        }
+    }
+
+    let nf_off = idx_out.length;
+    var nfi = 0u32;
+    while nfi < nf_ev.length {
+        idx_out.push(nf_ev[nfi]);
+        nfi = nfi + 1;
+    }
+    idx_out[MVN_IDX_NF_OFF] = nf_off;
+    idx_out[MVN_IDX_NF_LEN] = nf_ev.length;
+}
+
+fn mvn_dom_event_safe(tape: Words, local_fresh: Words, mvn_idx: Words, loops: Words, def_cur: U64, own_idx_len: U64) -> Bool {
+    let def_row = u32_low(def_cur);
+    let cur_row = u32_high(def_cur);
+    let own = u32_low(own_idx_len);
+    let idx_raw = u32_high(own_idx_len);
+    let is_len = (idx_raw & U32_SIGN_BIT) != 0;
+    let idx = idx_raw & U32_LOW31_MASK;
+    let n_rows = mvn_idx[MVN_IDX_N_ROWS];
+    var chk_end = cur_row;
+    let encl_off = mvn_idx[MVN_IDX_LOOP_ENCL_OFF];
+    if encl_off != 0 {
+        let par_off = mvn_idx[MVN_IDX_LOOP_PAR_OFF];
+        var cri = cur_row / 7;
+        if cri > n_rows { cri = n_rows; }
+        var lcur = mvn_idx[encl_off + cri];
+        while lcur != 0 {
+            let lidx = lcur - 1;
+            let lh = loops[lidx << 1];
+            if lh <= def_row { break; }
+            let lb = loops[(lidx << 1) + 1];
+            if lb > chk_end { chk_end = lb; }
+            lcur = mvn_idx[par_off + lidx];
+        }
+    }
+    let hard_off = mvn_idx[MVN_IDX_HARD_OFF];
+    if hard_off == 0 { return true; }
+    let lo_ri = def_row / 7;
+    let hi_ri = if chk_end >= 7 { (chk_end - 7) / 7 } else { 0u32 };
+    if hi_ri <= lo_ri { return true; }
+    let hi_c = if hi_ri <= n_rows { hi_ri } else { n_rows };
+    let lo_c = if lo_ri <= n_rows { lo_ri } else { n_rows };
+    // O(1) hard-clobber reject.
+    if mvn_idx[hard_off + hi_c] != mvn_idx[hard_off + lo_c] { return false; }
+
     let own_fresh = own >= 7 && own < tape.length && local_fresh[own / 7] != 0;
-    // Binary search for first mutation event with er > def_row.
+    if own_fresh {
+        let own_ri = own / 7;
+        // O(1) accept if `own` has no mutation events strictly after `def_row`.
+        if mvn_idx[mvn_idx[MVN_IDX_LAST_OWN_OFF] + own_ri] <= def_row { return true; }
+        let own_off_off = mvn_idx[MVN_IDX_OWN_OFF_OFF];
+        let lo0 = mvn_idx[own_off_off + own_ri];
+        let hi0 = mvn_idx[own_off_off + own_ri + 1];
+        let pool_off = mvn_idx[MVN_IDX_OWN_POOL_OFF];
+        var lo = lo0;
+        var hi = hi0;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if mvn_idx[pool_off + mid * 3] <= def_row { lo = mid + 1; } else { hi = mid; }
+        }
+        var scanned = 0u32;
+        while lo < hi0 {
+            let base = pool_off + lo * 3;
+            let er = mvn_idx[base];
+            if er >= chk_end { break; }
+            scanned = scanned + 1;
+            if scanned > 64 { return false; }
+            let ek = mvn_idx[base + 1];
+            if ek == 1 {
+                if is_len || !mvn_indices_disjoint(tape, idx, mvn_idx[base + 2]) { return false; }
+            } else {
+                return false;
+            }
+            lo = lo + 1;
+        }
+        return true;
+    }
+
+    // Non-fresh owner: O(1) unknown/runtime-other reject.
+    let unk_off = mvn_idx[MVN_IDX_UNK_OFF];
+    if mvn_idx[unk_off + hi_c] != mvn_idx[unk_off + lo_c] { return false; }
+
+    let nf_len = mvn_idx[MVN_IDX_NF_LEN];
+    let n_ev = nf_len >> 2;
+    if n_ev == 0 { return true; }
+    let nf_off = mvn_idx[MVN_IDX_NF_OFF];
     var lo = 0u32;
     var hi = n_ev;
     while lo < hi {
         let mid = lo + ((hi - lo) >> 1);
-        if mut_ev[mid << 2] <= def_row { lo = mid + 1; } else { hi = mid; }
+        if mvn_idx[nf_off + (mid << 2)] <= def_row { lo = mid + 1; } else { hi = mid; }
     }
     var ei = lo << 2;
-    while ei < mut_ev.length {
-        let er = mut_ev[ei];
+    var scanned = 0u32;
+    while ei < nf_len {
+        let er = mvn_idx[nf_off + ei];
         if er >= chk_end { break; }
-        let ek = mut_ev[ei + 1]; // 1 = set, 2 = push, 3 = unknown_non_fresh, 4 = runtime_other, 5 = hard_clobber
-        if ek == 5 { return false; }
+        scanned = scanned + 1;
+        if scanned > 64 { return false; }
+        let ek = mvn_idx[nf_off + ei + 1];
+        let eown = mvn_idx[nf_off + ei + 2];
         if ek == 1 {
-            let eown = mut_ev[ei + 2];
-            let eidx = mut_ev[ei + 3];
+            let eidx = mvn_idx[nf_off + ei + 3];
             if !mvn_owners_disjoint(tape, local_fresh, own, eown) &&
                 (is_len || !(own == eown && mvn_indices_disjoint(tape, idx, eidx))) {
                 return false;
             }
-        } else if ek == 2 {
-            let eown = mut_ev[ei + 2];
+        } else {
             if !mvn_owners_disjoint(tape, local_fresh, own, eown) { return false; }
-        } else if ek == 3 {
-            if !own_fresh { return false; }
-        } else if ek == 4 {
-            if !own_fresh || mut_ev[ei + 2] == own { return false; }
         }
         ei = ei + 4;
     }
@@ -4623,15 +4896,13 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
             if et >= 7 && et < end { preds[et / 7] = preds[et / 7] + 1; }
             if et >= 7 && et < row && tape[et] == OP_BLOCK {
                 if tape[et + 2] == 0 { has_match = true; }
-                loops.push(et);
-                loops.push(row);
+                tidx_push_loop_interval(loops, et, row);
             }
         } else if op == OP_MATCH_TABLE {
             has_match = true;
         } else if op == OP_BLOCK {
             if tape[row + 2] > row {
-                loops.push(row);
-                loops.push(tape[row + 2]);
+                tidx_push_loop_interval(loops, row, tape[row + 2]);
             }
             if row > 7 {
                 let prev = x86_prev_real_op(tape, row);
@@ -4692,7 +4963,12 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
     let par_buf: Array<U32> = [];
     let regions = &reg_buf;
     let parents = &par_buf;
-    if !has_match { value_regions(tape, regions, parents); }
+    let mvn_idx_buf: Array<U32> = [];
+    let mvn_idx = &mvn_idx_buf;
+    var dom_queries = 0u32;
+    if !has_match {
+        value_regions(tape, regions, parents);
+    }
     // [owner, idx, load_svc, val_row, src_tag]
     let tab_buf: Array<U32> = [];
     let tab = &tab_buf;
@@ -4838,7 +5114,18 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
                                 region_dominates(parents, dom_loads[di + 5], cur_reg) {
                                 let drow = dom_loads[di + 4];
                                 let oil = u32_pair(own, if is_len { U32_SIGN_BIT } else { idx });
-                                if mvn_dom_event_safe(tape, local_fresh, mut_ev, loops, u32_pair(drow, row), oil) {
+                                dom_queries = dom_queries + 1;
+                                let safe = if mut_ev.length == 0 {
+                                    true
+                                } else if mvn_idx.length != 0 {
+                                    mvn_dom_event_safe(tape, local_fresh, mvn_idx, loops, u32_pair(drow, row), oil)
+                                } else if dom_queries < 8 || (mut_ev.length <= 64 && loops.length <= 16) {
+                                    mvn_dom_event_safe_small(tape, local_fresh, mut_ev, loops, u32_pair(drow, row), oil)
+                                } else {
+                                    mvn_build_dom_index(tape, local_fresh, mut_ev, loops, mvn_idx);
+                                    mvn_dom_event_safe(tape, local_fresh, mvn_idx, loops, u32_pair(drow, row), oil)
+                                };
+                                if safe {
                                     hit = dom_loads[di + 3];
                                     break;
                                 }

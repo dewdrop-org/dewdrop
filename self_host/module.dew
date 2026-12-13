@@ -2070,7 +2070,7 @@ fn parse_body(row: U32, module: Words, nesting: U32, tape: Words, facts: U32) ->
     if u32_high(result) == 4294967295u32 { return result; }
     let bad_join = validate_task_joins(tape);
     if bad_join != 0 { return expression_error(bad_join - 1); }
-    if unchecked_entry != 0 { elide_proven_guard_panics(tape, module, row, unchecked_entry); }
+    if unchecked_entry != 0 { elide_proven_guard_panics(tape, module, row, unchecked_entry, u32_low(result)); }
     if u32_low(result) == 0 {
         retain_regions(tape, module, row, 0);
         return result;
@@ -4245,24 +4245,30 @@ fn executable_root_function(module: Words, row: U32) -> Bool {
         feature_word(name, "emit_parallel_worker")
 }
 
+fn prune_unused_pub_enabled(module: Words, end: U32) -> Bool {
+    if freestanding_module(module) || !target_is_64bit(module) ||
+        module[module_info(module) + MOD_INFO_TEST_BUILD] != 0 || (compiler_testing() & 768) != 0 {
+        return false;
+    }
+    var has_main = false;
+    var has_foreign_extern = false;
+    var scan = 2u32;
+    while scan < end {
+        if exposed_function(module, scan) && main_spelling(module[scan], module[scan + MOD_FN_NAME_END]) {
+            has_main = true;
+        }
+        if module[scan + MOD_FN_KIND] == MOD_KIND_EXTERN && !trusted_stdlib_extern(module, scan) {
+            has_foreign_extern = true;
+        }
+        scan = scan + MOD_FN_STRIDE;
+    }
+    has_main && !has_foreign_extern
+}
+
 fn plan_reachability(module: Words, routines: Words) -> U32 {
     let queue: Array<U32> = [];
     let end = module[0];
-    var has_main = false;
-    var has_foreign_extern = false;
-    if !freestanding_module(module) && target_is_64bit(module) && module[module_info(module) + MOD_INFO_TEST_BUILD] == 0 && (compiler_testing() & 768) == 0 {
-        var scan = 2u32;
-        while scan < end {
-            if exposed_function(module, scan) && main_spelling(module[scan], module[scan + MOD_FN_NAME_END]) {
-                has_main = true;
-            }
-            if module[scan + MOD_FN_KIND] == MOD_KIND_EXTERN && !trusted_stdlib_extern(module, scan) {
-                has_foreign_extern = true;
-            }
-            scan = scan + MOD_FN_STRIDE;
-        }
-    }
-    let prune_unused_pub = has_main && !has_foreign_extern;
+    let prune_unused_pub = prune_unused_pub_enabled(module, end);
     var row = 2u32;
     while row < end {
         if exposed_function(module, row) && (!prune_unused_pub || executable_root_function(module, row)) {
@@ -4399,42 +4405,173 @@ fn opaque_constructible(module: Words, shape: U32, at: U32) -> Bool {
     source_module_of(module, at) == source_module_of(module, module[family])
 }
 
+fn eval_vis_insert(vis: Words, count: Ref<U32>, key: U32) -> Bool {
+    if ref_get(count) * 2 >= vis.length {
+        let old_len = vis.length;
+        let new_len = if old_len == 0 { 64u32 } else { old_len * 2 };
+        let old: Array<U32> = [];
+        var oi = 0u32;
+        while oi < old_len {
+            if vis[oi] != 0 { old.push(vis[oi]); }
+            oi = oi + 1;
+        }
+        let _ = reset_words(vis, 0);
+        append_zero_words(vis, new_len);
+        let nmask = new_len - 1;
+        oi = 0;
+        while oi < old.length {
+            let k = old[oi];
+            var s = ((k * BINDING_SALT_PRIME) ^ (k >> 16)) & nmask;
+            while vis[s] != 0 { s = (s + 1) & nmask; }
+            vis[s] = k;
+            oi = oi + 1;
+        }
+    }
+    let mask = vis.length - 1;
+    var slot = ((key * BINDING_SALT_PRIME) ^ (key >> 16)) & mask;
+    while vis[slot] != 0 {
+        if vis[slot] == key { return false; }
+        slot = (slot + 1) & mask;
+    }
+    vis[slot] = key;
+    ref_set(count, ref_get(count) + 1);
+    true
+}
+
 fn evaluate_all_functions(module: Words, end: U32, debug_profile: U32, raw_unit: Bool, error_out: Words) -> U32 {
     let defer_meta_buf: Array<U32> = [];
     let defer_tapes_buf: Array<U32> = [];
     let par_finish = (debug_profile & 7) == 0 && !time_passes_detail(module) && !verify_ir_enabled(module) && par_emit_workers() > 1;
-    if par_finish { let _ = par_stage_begin(&defer_meta_buf, &defer_tapes_buf); }
-    var row = 2u32;
-    while row < end {
-        let status = evaluate_function(row, module);
-        if status != 0 {
-            if par_finish { let _ = par_stage_end(); }
-            if raw_unit || debug_profile != 0 { error_out[0] = module[module_info(module) + 24]; }
-            return finish_module_error(module, error_out, status);
+    let info = module_info(module);
+    if prune_unused_pub_enabled(module, end) {
+        let vis_buf: Array<U32> = [];
+        let vis_cnt_cell: Array<U32> = [0u32];
+        let vis_cnt = &vis_cnt_cell[0];
+        let batch_buf: Array<U32> = [];
+        let bfs_buf: Array<U32> = [];
+        var row = 2u32;
+        while row < end {
+            if exposed_function(module, row) && executable_root_function(module, row) {
+                if eval_vis_insert(&vis_buf, vis_cnt, row) { batch_buf.push(row); }
+            }
+            row = row + MOD_FN_STRIDE;
         }
-        if par_finish && defer_tapes_buf.length >= 1200000 {
+        while batch_buf.length != 0 {
+            if par_finish { let _ = par_stage_begin(&defer_meta_buf, &defer_tapes_buf); }
+            var bi = 0u32;
+            while bi < batch_buf.length {
+                let fn_row = batch_buf[bi];
+                if module[fn_row + MOD_FN_STATE] == MOD_FN_STATE_UNSEEN {
+                    let status = evaluate_function(fn_row, module);
+                    if status != 0 {
+                        if par_finish { let _ = par_stage_end(); }
+                        if raw_unit || debug_profile != 0 { error_out[0] = module[info + MOD_INFO_REJECTED_DEP]; }
+                        return finish_module_error(module, error_out, status);
+                    }
+                    if par_finish && defer_tapes_buf.length >= 1200000 {
+                        let _ = par_stage_end();
+                        run_deferred_finishes(module, &defer_meta_buf, &defer_tapes_buf);
+                        let _ = reset_words(&defer_meta_buf, 0);
+                        let _ = reset_words(&defer_tapes_buf, 0);
+                        let _ = par_stage_begin(&defer_meta_buf, &defer_tapes_buf);
+                    }
+                }
+                bfs_buf.push(fn_row);
+                bi = bi + 1;
+            }
+            if par_finish {
+                let _ = par_stage_end();
+                run_deferred_finishes(module, &defer_meta_buf, &defer_tapes_buf);
+                let _ = reset_words(&defer_meta_buf, 0);
+                let _ = reset_words(&defer_tapes_buf, 0);
+            }
+            let _ = reset_words(&batch_buf, 0);
+            var qi = 0u32;
+            while qi < bfs_buf.length {
+                let caller = bfs_buf[qi];
+                var edge = module[caller + MOD_FN_CALLS_HEAD];
+                while edge != 0 {
+                    let target = module[edge];
+                    let raw = if module[target + MOD_FN_KIND] == MOD_KIND_EXTERN { module[target + MOD_FN_BODY_STORE] } else { 0u32 };
+                    let intrinsic = raw != 0 && raw != raw_symbol_opcode();
+                    if !intrinsic && module[target + MOD_FN_KIND] < MOD_KIND_EXTERN && eval_vis_insert(&vis_buf, vis_cnt, target) {
+                        if module[target + MOD_FN_STATE] == MOD_FN_STATE_UNSEEN {
+                            batch_buf.push(target);
+                        } else {
+                            bfs_buf.push(target);
+                        }
+                    }
+                    edge = module[edge + 1];
+                }
+                qi = qi + 1;
+            }
+            let _ = reset_words(&bfs_buf, 0);
+        }
+        // Phase B: type-check all remaining non-generic declarations without
+        // instantiating/lowering dead generic specializations they reference.
+        module[info + MOD_INFO_KERNEL_FLAGS] = module[info + MOD_INFO_KERNEL_FLAGS] | INFO_DEFER_DEAD_GEN_BIT;
+        if par_finish { let _ = par_stage_begin(&defer_meta_buf, &defer_tapes_buf); }
+        row = 2;
+        while row < end {
+            if module[row + MOD_FN_STATE] == MOD_FN_STATE_UNSEEN {
+                let status = evaluate_function(row, module);
+                if status != 0 {
+                    module[info + MOD_INFO_KERNEL_FLAGS] = module[info + MOD_INFO_KERNEL_FLAGS] & (U32_MAX ^ INFO_DEFER_DEAD_GEN_BIT);
+                    if par_finish { let _ = par_stage_end(); }
+                    if raw_unit || debug_profile != 0 { error_out[0] = module[info + MOD_INFO_REJECTED_DEP]; }
+                    return finish_module_error(module, error_out, status);
+                }
+                if par_finish && defer_tapes_buf.length >= 1200000 {
+                    let _ = par_stage_end();
+                    run_deferred_finishes(module, &defer_meta_buf, &defer_tapes_buf);
+                    let _ = reset_words(&defer_meta_buf, 0);
+                    let _ = reset_words(&defer_tapes_buf, 0);
+                    let _ = par_stage_begin(&defer_meta_buf, &defer_tapes_buf);
+                }
+            }
+            row = row + MOD_FN_STRIDE;
+        }
+        module[info + MOD_INFO_KERNEL_FLAGS] = module[info + MOD_INFO_KERNEL_FLAGS] & (U32_MAX ^ INFO_DEFER_DEAD_GEN_BIT);
+        if par_finish {
             let _ = par_stage_end();
             run_deferred_finishes(module, &defer_meta_buf, &defer_tapes_buf);
-            let _ = reset_words(&defer_meta_buf, 0);
-            let _ = reset_words(&defer_tapes_buf, 0);
-            let _ = par_stage_begin(&defer_meta_buf, &defer_tapes_buf);
         }
-        row = row + MOD_FN_STRIDE;
-    }
-    row = module[module_info(module) + MOD_INFO_GEN_FN_HEAD];
-    while row != 0 {
-        let status = evaluate_function(row, module);
-        if status != 0 {
-            if par_finish { let _ = par_stage_end(); }
-            if raw_unit || debug_profile != 0 { error_out[0] = module[module_info(module) + MOD_INFO_REJECTED_DEP]; }
-            return finish_module_error(module, error_out, status);
+    } else {
+        if par_finish { let _ = par_stage_begin(&defer_meta_buf, &defer_tapes_buf); }
+        var row = 2u32;
+        while row < end {
+            let status = evaluate_function(row, module);
+            if status != 0 {
+                if par_finish { let _ = par_stage_end(); }
+                if raw_unit || debug_profile != 0 { error_out[0] = module[info + MOD_INFO_REJECTED_DEP]; }
+                return finish_module_error(module, error_out, status);
+            }
+            if par_finish && defer_tapes_buf.length >= 1200000 {
+                let _ = par_stage_end();
+                run_deferred_finishes(module, &defer_meta_buf, &defer_tapes_buf);
+                let _ = reset_words(&defer_meta_buf, 0);
+                let _ = reset_words(&defer_tapes_buf, 0);
+                let _ = par_stage_begin(&defer_meta_buf, &defer_tapes_buf);
+            }
+            row = row + MOD_FN_STRIDE;
         }
-        row = module[row + 26];
+        row = module[info + MOD_INFO_GEN_FN_HEAD];
+        while row != 0 {
+            let status = evaluate_function(row, module);
+            if status != 0 {
+                if par_finish { let _ = par_stage_end(); }
+                if raw_unit || debug_profile != 0 { error_out[0] = module[info + MOD_INFO_REJECTED_DEP]; }
+                return finish_module_error(module, error_out, status);
+            }
+            row = module[row + 26];
+        }
+        if par_finish {
+            let _ = par_stage_end();
+            run_deferred_finishes(module, &defer_meta_buf, &defer_tapes_buf);
+        }
     }
     if par_finish {
-        let _ = par_stage_end();
-        run_deferred_finishes(module, &defer_meta_buf, &defer_tapes_buf);
-        if (module[module_info(module) + MOD_INFO_TARGET] & TARGET_ARCH_MASK) == 0 {
+        if (module[info + MOD_INFO_TARGET] & TARGET_ARCH_MASK) == 0 {
             var rf_chg = true;
             while rf_chg {
                 rf_chg = false;
@@ -4446,9 +4583,9 @@ fn evaluate_all_functions(module: Words, end: U32, debug_profile: U32, raw_unit:
                     }
                     r2 = r2 + MOD_FN_STRIDE;
                 }
-                r2 = module[module_info(module) + MOD_INFO_GEN_FN_HEAD];
+                r2 = module[info + MOD_INFO_GEN_FN_HEAD];
                 while r2 != 0 {
-                    if (module[r2 + MOD_FN_EFFECTS] & MOD_EFFECT_NO_FRAME) == 0 {
+                    if module[r2 + MOD_FN_STATE] != MOD_FN_STATE_UNSEEN && (module[r2 + MOD_FN_EFFECTS] & MOD_EFFECT_NO_FRAME) == 0 {
                         record_frame_summary(module, r2);
                         if (module[r2 + MOD_FN_EFFECTS] & MOD_EFFECT_NO_FRAME) != 0 { rf_chg = true; }
                     }

@@ -97,6 +97,7 @@ const BW_BLK_FT_OK: U32 = 1
 const BW_BLK_PAD_SHIFT: U32 = 8
 const BW_BLK_PAD_MASK: U32 = 31
 const BW_BLK_PAD_CLEAR_MASK: U32 = 255
+const BW_ALIGN_TARGET_BIT: U32 = 0x8000_0000
 
 // `BW_F_AUX2` encoding for BW_PLAN_BIT_BRANCH:
 const BW_BITBR_ROW_MASK: U32 = 0x00FF_FFFF
@@ -235,6 +236,79 @@ fn bw_commit_chunk(bcode: Words, ins: Words, ins_fixups: Words, bw_fixups: Words
     r1
 }
 
+fn bw_emit_reverse_slice(dst: Words, src: Words, rev_lo: U32, rev_hi: U32) -> Unit {
+    var rem = rev_hi;
+    while rem >= rev_lo + 4 {
+        rem = rem - 4;
+        let b3 = bw_read_byte(src, rem + 3);
+        let b2 = bw_read_byte(src, rem + 2);
+        let b1 = bw_read_byte(src, rem + 1);
+        let b0 = bw_read_byte(src, rem);
+        code_bytes(dst, b3 | (b2 << 8) | (b1 << 16) | (b0 << 24), 4);
+    }
+    if rem > rev_lo {
+        var bits = 0u32;
+        var shift = 0u32;
+        while rem > rev_lo {
+            rem = rem - 1;
+            bits = bits | (bw_read_byte(src, rem) << shift);
+            shift = shift + 8;
+        }
+        code_bytes(dst, bits, shift >> 3);
+    }
+}
+
+fn bw_prepend_ins_spliced(code: Words, bcode: Words, pads: Words) -> U32 {
+    code[1] = bcode[1];
+    let raw_total = bcode[0];
+    var cur_f = 0u32;
+    var pi = 0u32;
+    while pi < pads.length {
+        let target_f = pads[pi];
+        let ap = pads[pi + 1];
+        if target_f > cur_f {
+            bw_emit_reverse_slice(code, bcode, raw_total - target_f, raw_total - cur_f);
+            cur_f = target_f;
+        }
+        if ap != 0 {
+            x86_nop_pad(code, ap);
+        }
+        pi = pi + 3;
+    }
+    if raw_total > cur_f {
+        bw_emit_reverse_slice(code, bcode, 0u32, raw_total - cur_f);
+    }
+    code[0]
+}
+
+fn bw_pad_shift(pads: Words, raw_fwd: U32) -> U32 {
+    let m = pads.length / 3;
+    if m == 0 || raw_fwd < pads[0] { return 0u32; }
+    var lo = 0u32;
+    var hi = m;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if pads[mid * 3] <= raw_fwd { lo = mid + 1; } else { hi = mid; }
+    }
+    if lo == 0 { 0u32 } else { pads[(lo - 1) * 3 + 2] }
+}
+
+fn bw_patch_rel8(code: Words, pos: U32, target: U32) -> Unit {
+    let rel = (target - (pos + 1)) & 255u32;
+    let wi = 2u32 + (pos >> 2);
+    let sh = (pos & 3) << 3;
+    code[wi] = (code[wi] & (U32_MAX ^ (255u32 << sh))) | (rel << sh);
+}
+
+fn bw_record_align_rev(bw_rows: Words, rev: U32) -> Unit {
+    if rev != 0 && rev >= bw_rows[BW_F_BLOCK_REV] {
+        bw_rows[BW_F_SEG] = bw_rows[BW_F_AUX2];
+        bw_rows[BW_F_AUX2] = bw_rows[BW_F_AUX];
+        bw_rows[BW_F_AUX] = bw_rows[BW_F_BLOCK_REV];
+        bw_rows[BW_F_BLOCK_REV] = rev;
+    }
+}
+
 fn bw_emit_jump_to_block(bcode: Words, ins: Words, bw_fixups: Words, bw_rows: Words, target_blk: U32, cond: U32) -> Unit {
     let base = (target_blk / 7) * BW_ROW_STRIDE;
     let trev = if base + BW_F_BLOCK_REV < bw_rows.length { bw_rows[base + BW_F_BLOCK_REV] } else { U32_MAX };
@@ -242,18 +316,35 @@ fn bw_emit_jump_to_block(bcode: Words, ins: Words, bw_fixups: Words, bw_rows: Wo
         // Forward jump: target block was already emitted, so exact byte distance is known now.
         let disp = bcode[0] - trev;
         if disp == 0 { return; }
-        bw_reset_ins(ins, bcode[1]);
-        if disp <= 127 {
-            if cond == X86_JCC_NONE { code_bytes(ins, X86_OP_JMP_REL8 | (disp << 8), 2); }
-            else { code_bytes(ins, (cond - X86_JCC_SHORT_DELTA) | (disp << 8), 2); }
-        } else {
-            if cond == X86_JCC_NONE { code_bytes(ins, X86_OP_JMP_REL32, 1); code_bytes(ins, disp, 4); }
-            else { code_bytes(ins, X86_ESC_0F | (cond << 8), 2); code_bytes(ins, disp, 4); }
+        // Only emit direct disp if no alignment splice point lies in [trev, bcode[0]].
+        if trev > bw_rows[BW_F_BLOCK_REV] {
+            bw_reset_ins(ins, bcode[1]);
+            if disp <= 127 {
+                if cond == X86_JCC_NONE { code_bytes(ins, X86_OP_JMP_REL8 | (disp << 8), 2); }
+                else { code_bytes(ins, (cond - X86_JCC_SHORT_DELTA) | (disp << 8), 2); }
+            } else {
+                if cond == X86_JCC_NONE { code_bytes(ins, X86_OP_JMP_REL32, 1); code_bytes(ins, disp, 4); }
+                else { code_bytes(ins, X86_ESC_0F | (cond << 8), 2); code_bytes(ins, disp, 4); }
+            }
+            let _ = bw_prepend_ins(bcode, ins);
+            return;
         }
-        let _ = bw_prepend_ins(bcode, ins);
-        return;
+        // If guaranteed to fit in signed rel8 after at most k <= 3 alignment splices (<= 31B each),
+        // keep the exact 2-byte rel8 encoding and patch its 1-byte displacement in Phase 3.
+        let k_splices = if trev > bw_rows[BW_F_AUX] { 1u32 }
+            else if trev > bw_rows[BW_F_AUX2] { 2u32 }
+            else if trev > bw_rows[BW_F_SEG] { 3u32 }
+            else { 4u32 };
+        if k_splices <= 3 && disp + k_splices * 31 <= 127 {
+            bw_reset_ins(ins, bcode[1]);
+            if cond == X86_JCC_NONE { code_bytes(ins, X86_OP_JMP_REL8, 2); }
+            else { code_bytes(ins, cond - X86_JCC_SHORT_DELTA, 2); }
+            let r1_s = bw_prepend_ins(bcode, ins);
+            let _ = code_fixup(bw_fixups, FIXUP_KIND_JUMP, r1_s - 1, target_blk | U32_SIGN_BIT);
+            return;
+        }
     }
-    // Backward jump (loop backedge): emit rel32 placeholder and record reverse fixup key.
+    // Backward jump or wide splice-crossing forward jump: emit rel32 placeholder and record reverse fixup key.
     bw_reset_ins(ins, bcode[1]);
     let loc = x86_jump(ins, cond);
     let r1 = bw_prepend_ins(bcode, ins);
@@ -356,26 +447,6 @@ fn bw_mark_seg_busy(bw_rows: Words, seg_pool: Words, lo_hi: U64, reg_bit: U32) -
     }
 }
 
-fn bw_extend_interval_loops(loops: Words, lo_in: U32, hi_in: U32) -> U64 {
-    var lo = lo_in;
-    var hi = hi_in;
-    var changed = true;
-    while changed {
-        changed = false;
-        var li = 0u32;
-        while li < loops.length {
-            let ls = loops[li];
-            let le = loops[li + 1];
-            if lo < ls && hi >= ls && hi < le {
-                hi = le;
-                changed = true;
-            }
-            li = li + 2;
-        }
-    }
-    u32_pair(lo, hi)
-}
-
 // Compute per-segment available volatile GP register masks in O(N) linear time.
 // Static volatile GP intervals from `x86_assign_volatile_gp_homes` and `probes` are
 // excluded ONLY in segments they overlap, unlocking all free registers elsewhere!
@@ -384,13 +455,15 @@ fn bw_compute_seg_pools(
     probes: Words,
     bw_rows: Words,
     seg_pool: Words,
-    num_segs_gmask: U64,
-    result_node: U32
+    tidx: Words,
+    num_segs_gmask: U64
 ) -> Unit {
+    let result_node = seg_pool[0];
     let num_segs = u32_low(num_segs_gmask);
     let global_mask = u32_high(num_segs_gmask);
     let base_pool = BW_SAFE_VOLATILE_MASK & (U32_MAX ^ global_mask);
-    var si = 0u32;
+    seg_pool[0] = base_pool;
+    var si = 1u32;
     while si <= num_segs {
         seg_pool.push(base_pool);
         si = si + 1;
@@ -398,10 +471,8 @@ fn bw_compute_seg_pools(
     if base_pool == 0 { return; }
     let end = tape.length;
     let n_rows = end / 7;
-    let loops_buf: Array<U32> = [];
     let pmin_buf: Array<U32> = [];
     let pmax_buf: Array<U32> = [];
-    let loops = &loops_buf;
     let pmin = &pmin_buf;
     let pmax = &pmax_buf;
     append_zero_words(pmin, n_rows + 1);
@@ -410,10 +481,6 @@ fn bw_compute_seg_pools(
     while row < end {
         let op = tape[row];
         if op == OP_EDGE {
-            if tape[row + 2] < row {
-                loops.push(tape[row + 2]);
-                loops.push(row);
-            }
             let pphi = tape[row + 6];
             if pphi != 0 && pphi < end && tape[pphi] == OP_PHI && tape[pphi + 3] != 0 {
                 let pi_r = pphi / 7;
@@ -470,7 +537,7 @@ fn bw_compute_seg_pools(
                             }
                         }
                     }
-                    let ext = bw_extend_interval_loops(loops, lo, hi);
+                    let ext = u32_pair(lo, tidx_widen_interval_end(tidx, lo, hi));
                     bw_mark_seg_busy(bw_rows, seg_pool, ext, bit);
                 }
             }
@@ -482,7 +549,8 @@ fn bw_compute_seg_pools(
     while pi < probes.length {
         let plo = probes[pi];
         let phi_end = if probes[pi + 5] < end { probes[pi + 5] } else if end >= 7 { end - 7 } else { 0u32 };
-        let pext = bw_extend_interval_loops(loops, plo, if phi_end < plo { plo } else { phi_end });
+        let phi_in = if phi_end < plo { plo } else { phi_end };
+        let pext = u32_pair(plo, tidx_widen_interval_end(tidx, plo, phi_in));
         let sh = probes[pi + 3];
         if sh >= HOME_GP_TAG && sh < HOME_XMM_TAG {
             let sbit = 1u32 << (sh & 15);
@@ -3951,23 +4019,76 @@ fn bw_sort_fixups(fixups: Words) -> Unit {
         fixups[hi] = k; fixups[hi + 1] = p; fixups[hi + 2] = d;
         lo = lo + X86_FIXUP_STRIDE;
     }
-    // Insertion sort by ascending `position`.
-    var cur = X86_FIXUP_STRIDE;
-    while cur < out {
-        let k = fixups[cur];
-        let p = fixups[cur + 1];
-        let d = fixups[cur + 2];
-        var j = cur;
-        while j >= X86_FIXUP_STRIDE && fixups[j - 2] > p {
-            fixups[j] = fixups[j - 3];
-            fixups[j + 1] = fixups[j - 2];
-            fixups[j + 2] = fixups[j - 1];
-            j = j - X86_FIXUP_STRIDE;
+    // Check if already sorted (common case after reversing backward-pass fixups).
+    var sorted = true;
+    var chk = X86_FIXUP_STRIDE;
+    while chk < out {
+        if fixups[chk - 2] > fixups[chk + 1] { sorted = false; break; }
+        chk = chk + X86_FIXUP_STRIDE;
+    }
+    if sorted { return; }
+    let n_fix = out / X86_FIXUP_STRIDE;
+    if n_fix <= 24 {
+        var cur = X86_FIXUP_STRIDE;
+        while cur < out {
+            let k = fixups[cur];
+            let p = fixups[cur + 1];
+            let d = fixups[cur + 2];
+            var j = cur;
+            while j >= X86_FIXUP_STRIDE && fixups[j - 2] > p {
+                fixups[j] = fixups[j - 3];
+                fixups[j + 1] = fixups[j - 2];
+                fixups[j + 2] = fixups[j - 1];
+                j = j - X86_FIXUP_STRIDE;
+            }
+            fixups[j] = k;
+            fixups[j + 1] = p;
+            fixups[j + 2] = d;
+            cur = cur + X86_FIXUP_STRIDE;
         }
-        fixups[j] = k;
-        fixups[j + 1] = p;
-        fixups[j + 2] = d;
-        cur = cur + X86_FIXUP_STRIDE;
+        return;
+    }
+    // Bottom-up merge sort by ascending `position`: O(F log F) worst-case.
+    let tmp_buf: Array<U32> = [];
+    let tmp = &tmp_buf;
+    append_zero_words(tmp, out);
+    var width = 1u32;
+    while width < n_fix {
+        var left = 0u32;
+        while left < n_fix {
+            var mid = left + width;
+            if mid > n_fix { mid = n_fix; }
+            var right = left + (width << 1);
+            if right > n_fix { right = n_fix; }
+            var ia = left * X86_FIXUP_STRIDE;
+            let ia_end = mid * X86_FIXUP_STRIDE;
+            var ib = ia_end;
+            let ib_end = right * X86_FIXUP_STRIDE;
+            var dst = ia;
+            while ia < ia_end && ib < ib_end {
+                if fixups[ia + 1] <= fixups[ib + 1] {
+                    tmp[dst] = fixups[ia]; tmp[dst + 1] = fixups[ia + 1]; tmp[dst + 2] = fixups[ia + 2];
+                    ia = ia + X86_FIXUP_STRIDE;
+                } else {
+                    tmp[dst] = fixups[ib]; tmp[dst + 1] = fixups[ib + 1]; tmp[dst + 2] = fixups[ib + 2];
+                    ib = ib + X86_FIXUP_STRIDE;
+                }
+                dst = dst + X86_FIXUP_STRIDE;
+            }
+            while ia < ia_end {
+                tmp[dst] = fixups[ia]; tmp[dst + 1] = fixups[ia + 1]; tmp[dst + 2] = fixups[ia + 2];
+                ia = ia + X86_FIXUP_STRIDE;
+                dst = dst + X86_FIXUP_STRIDE;
+            }
+            while ib < ib_end {
+                tmp[dst] = fixups[ib]; tmp[dst + 1] = fixups[ib + 1]; tmp[dst + 2] = fixups[ib + 2];
+                ib = ib + X86_FIXUP_STRIDE;
+                dst = dst + X86_FIXUP_STRIDE;
+            }
+            left = right;
+        }
+        let _ = copy_code_words(fixups, 0, tmp, 0, out);
+        width = width << 1;
     }
 }
 
@@ -4090,7 +4211,7 @@ fn bw_replay_debug_events(code: Words, tape: Words, binding_tape: Words, module:
 // Output stride in `blsr_hoists`: 8 words:
 //   [0]=body_blk, [1]=br_r, [2]=iv_reg|wide_iv_bit, [3]=acc_reg|wide_acc_bit,
 //   [4]=inv_reg (or X86_REG_NONE), [5]=inv_row, [6]=inv_const_lo, [7]=inv_const_hi
-fn x86_hoist_blsr_inv_adds(code: Words, tape: Words, bot_loops: Words, blsr_hoists: Words) -> Unit {
+fn x86_hoist_blsr_inv_adds(code: Words, tape: Words, bot_loops: Words, blsr_hoists: Words, tidx: Words) -> Unit {
     let end = tape.length;
     var bi = 0u32;
     while bi < bot_loops.length {
@@ -4125,21 +4246,11 @@ fn x86_hoist_blsr_inv_adds(code: Words, tape: Words, bot_loops: Words, blsr_hois
                 var shape_ok = br_adj && exit_blk > lb &&
                     ((tape[br_r + 2] == body_blk && tape[br_r + 6] == exit_blk) ||
                      (tape[br_r + 6] == body_blk && tape[br_r + 2] == exit_blk));
-                // Verify no other branch/edge targets body_blk in the entire function.
+                // Verify no other branch/edge targets body_blk in the entire function (O(1) via tidx).
                 if shape_ok {
-                    var sr = 7u32;
-                    while sr < end {
-                        let sop = tape[sr];
-                        if sop == OP_BRANCH {
-                            if sr != br_r && (tape[sr + 2] == body_blk || tape[sr + 6] == body_blk) {
-                                shape_ok = false; break;
-                            }
-                        } else if sop == OP_EDGE {
-                            if tape[sr + 2] == body_blk { shape_ok = false; break; }
-                        } else if sop == OP_MATCH_TABLE {
-                            shape_ok = false; break;
-                        }
-                        sr = sr + 7;
+                    if (tidx[TIDX_FLAGS] & TIDX_FLAG_HAS_MATCH_TABLE) != 0 ||
+                        !tidx_single_pred_block(tape, tidx, body_blk, br_r) {
+                        shape_ok = false;
                     }
                 }
                 // Verify body_blk..lb is single-block, pure, trap-free, and collect written GP regs.
@@ -4439,7 +4550,7 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
         x86_collect_bottom_counted_loops(code, tape, probes, &bot_loops, tidx, result);
         x86_collect_bottom_load_loops(code, tape, probes, actions, &bot_loops, tidx);
         if is_v3 && bot_loops.length != 0 {
-            x86_hoist_blsr_inv_adds(code, tape, &bot_loops, &blsr_hoists);
+            x86_hoist_blsr_inv_adds(code, tape, &bot_loops, &blsr_hoists, tidx);
         }
         if tp { trace_phase(PHASE_SUB_END | PHASE_SUB_BOT_LOOPS); }
     }
@@ -4791,18 +4902,6 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
                 bw_rows[rb + BW_F_SEG] = cur_seg;
             }
             bw_rows[rb + BW_F_AUX2] = if ft_ok { BW_BLK_FT_OK } else { 0u32 };
-            if align_loops && tape[fwd_row + 2] > fwd_row && x86_align_counted_loop(tape, fwd_row, actions) {
-                var align_blk = fwd_row;
-                var bli_al = 0u32;
-                while bli_al < bot_loops.length {
-                    if bot_loops[bli_al + BOT_F_BACKEDGE] == tape[fwd_row + 2] && bot_loops[bli_al] != 0 {
-                        align_blk = bot_loops[bli_al];
-                        break;
-                    }
-                    bli_al = bli_al + BOT_LOOP_STRIDE;
-                }
-                align_targets.push(align_blk);
-            }
             // Check AVX2 / map / find_elem / u8-skip / stencil loop lowering on loop headers.
             if bw_vec_ok && tape[fwd_row + 2] > fwd_row {
                 if tp { trace_phase(PHASE_SUB_BEGIN | PHASE_SUB_BW_VEC_LOOPS); }
@@ -4820,24 +4919,7 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
                         rsi = rsi + X86_RCX_SPAN_STRIDE;
                     }
                 }
-                var loop_has_call = false;
-                if !rcx_busy {
-                    var cbatch = fwd_row + 7;
-                    while cbatch < lb_vec {
-                        let cmask = tape_row_mask(tape, cbatch, 16u64, 0, U32_MAX);
-                        if cmask != 0 {
-                            var crow = cbatch;
-                            var cm = cmask;
-                            while cm != 0 && crow < lb_vec {
-                                if (cm & 1) != 0 { loop_has_call = true; break; }
-                                cm = cm >> 1;
-                                crow = crow + 7;
-                            }
-                            if loop_has_call { break; }
-                        }
-                        cbatch = cbatch + ROW_MASK_BATCH_WORDS;
-                    }
-                }
+                let loop_has_call = !rcx_busy && tidx_has_call_in_range(tidx, fwd_row + 7, lb_vec);
                 if !rcx_busy && !loop_has_call &&
                 (!has_vec_regs || !tidx_vec_live_at(tidx, fwd_row)) &&
                 (base_licms.length == 0 || !x86_has_base_licm_hdr(&base_licms, fwd_row)) {
@@ -4943,6 +5025,18 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
                 }
                 if tp { trace_phase(PHASE_SUB_END | PHASE_SUB_BW_VEC_LOOPS); }
             }
+            if align_loops && tape[fwd_row + 2] > fwd_row && x86_align_counted_loop(tape, fwd_row, actions) {
+                var align_blk = fwd_row;
+                var bli_al = 0u32;
+                while bli_al < bot_loops.length {
+                    if bot_loops[bli_al + BOT_F_BACKEDGE] == tape[fwd_row + 2] && bot_loops[bli_al] != 0 {
+                        align_blk = bot_loops[bli_al];
+                        break;
+                    }
+                    bli_al = bli_al + BOT_LOOP_STRIDE;
+                }
+                align_targets.push(align_blk);
+            }
             if is_v3 && !preserved && !check_clobbers && !align_loops {
                 if tape[fwd_row + 2] > fwd_row {
                     let lb_al = tape[fwd_row + 2];
@@ -4956,13 +5050,9 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
                         bli_al = bli_al + BOT_LOOP_STRIDE;
                     }
                     if !has_bot_al {
-                        var inner_al = true;
-                        var scan_al = fwd_row + 7;
-                        while scan_al < lb_al {
-                            if tape[scan_al] == OP_CALL { inner_al = false; break; }
-                            scan_al = scan_al + 7;
+                        if !tidx_has_call_in_range(tidx, fwd_row + 7, lb_al) {
+                            align_targets.push(fwd_row | U32_SIGN_BIT);
                         }
-                        if inner_al { align_targets.push(fwd_row | U32_SIGN_BIT); }
                     }
                 } else if bot_loops.length != 0 {
                     var bli_b = 0u32;
@@ -4970,13 +5060,9 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
                         if bot_loops[bli_b] == fwd_row && (bot_loops[bli_b + BOT_F_REG_FLAGS] & BOT_FLAG_ROTATED_KIND_MASK) != 0 {
                             let hdr_b = tape[bot_loops[bli_b + BOT_F_BACKEDGE] + 2];
                             let lb_b = if hdr_b < end && tape[hdr_b + 2] > fwd_row { tape[hdr_b + 2] } else { bot_loops[bli_b + BOT_F_BACKEDGE] };
-                            var inner_b = true;
-                            var scan_b = fwd_row + 7;
-                            while scan_b < lb_b {
-                                if tape[scan_b] == OP_CALL { inner_b = false; break; }
-                                scan_b = scan_b + 7;
+                            if !tidx_has_call_in_range(tidx, fwd_row + 7, lb_b) {
+                                align_targets.push(fwd_row | U32_SIGN_BIT);
                             }
-                            if inner_b { align_targets.push(fwd_row | U32_SIGN_BIT); }
                             break;
                         }
                         bli_b = bli_b + BOT_LOOP_STRIDE;
@@ -7089,9 +7175,9 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
         bw_coalesce_zero_stores(code, tape, bw_rows, probes, actions, has_vectors);
     }
     // Compute per-segment available volatile GP register pools.
-    let seg_pool_buf: Array<U32> = [];
+    let seg_pool_buf: Array<U32> = [result];
     let seg_pool = &seg_pool_buf;
-    bw_compute_seg_pools(tape, probes, bw_rows, seg_pool, u32_pair(cur_seg, global_mask), result);
+    bw_compute_seg_pools(tape, probes, bw_rows, seg_pool, tidx, u32_pair(cur_seg, global_mask));
     // Emit prologue ONCE into `pro_buf` so prologue CFI rules are never duplicated.
     let pro_buf: Array<U32> = [0u32, pre_code[1] & (U32_MAX ^ 128u32)];
     let _ = native_prologue(&pro_buf, arity, homes, function, module, pmap);
@@ -7123,12 +7209,23 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
     let n_pre_chunks = pre_meta.length / BW_PRE_STRIDE;
     var pci_init = 0u32;
     while pci_init < n_pre_chunks { pre_chunk_rev.push(U32_MAX); pci_init = pci_init + 1; }
-    var bw_pass = 0u32;
+    // Mark align target blocks so Phase 2 tracks `last_align_rev` in bw_rows[BW_F_BLOCK_REV] (row 0)
+    // and emits splice-safe rel32 fixups for forward jumps crossing an align target (single-pass B1).
+    bw_rows[BW_F_BLOCK_REV] = 0u32;
+    bw_rows[BW_F_AUX] = 0u32;
+    bw_rows[BW_F_AUX2] = 0u32;
+    bw_rows[BW_F_SEG] = 0u32;
+    var ali_m = 0u32;
+    while ali_m < align_targets.length {
+        let ablk_m = align_targets[ali_m] & 1073741823u32;
+        let arb_m = (ablk_m / 7) * BW_ROW_STRIDE;
+        bw_rows[arb_m + BW_F_AUX2] = bw_rows[arb_m + BW_F_AUX2] | BW_ALIGN_TARGET_BIT;
+        ali_m = ali_m + 1;
+    }
     let guard_exits: Array<U32> = [];
     let self_call_patches: Array<U32> = [];
     let clobber_calls_buf: Array<U32> = [];
     let clobber_calls = &clobber_calls_buf;
-    while bw_pass < 3 {
     reset_words(bcode, 2); bcode[0] = 0u32; bcode[1] = pre_code[1];
     reset_words(fixups, 0);
     reset_words(stubs, 0);
@@ -7275,11 +7372,8 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
                 } else if (mode_blk & BW_PRE_BIND_MASK) == BW_PRE_BIND_BEFORE {
                     bw_rows[rb + BW_F_BLOCK_REV] = r1_p - ((mode_blk >> BW_PRE_BIND_OFF_SHIFT) & BW_PRE_BIND_OFF_MASK);
                 }
-                let pre_pad = (mode_blk >> BW_PRE_PAD_SHIFT) & BW_PRE_PAD_MASK;
-                if pre_pad != 0 {
-                    bw_reset_ins(ins, bcode[1]);
-                    x86_nop_pad(ins, pre_pad);
-                    let _ = bw_prepend_ins(bcode, ins);
+                if (mode_blk & BW_ALIGN_TARGET_BIT) != 0 {
+                    bw_record_align_rev(bw_rows, r1_p);
                 }
             }
         } else if plan == BW_PLAN_CMP_GUARD {
@@ -7826,12 +7920,8 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
                     bw_flush_all(bcode, ins, bw_st, bw_spilled);
                 }
                 bw_rows[rb + BW_F_BLOCK_REV] = bcode[0];
-                // Emit loop-alignment NOPs immediately BEFORE the loop label (so after block_rev!).
-                let apad = (blk_aux2 >> BW_BLK_PAD_SHIFT) & BW_BLK_PAD_MASK;
-                if apad != 0 {
-                    bw_reset_ins(ins, bcode[1]);
-                    x86_nop_pad(ins, apad);
-                    let _ = bw_prepend_ins(bcode, ins);
+                if (blk_aux2 & BW_ALIGN_TARGET_BIT) != 0 {
+                    bw_record_align_rev(bw_rows, bcode[0]);
                 }
                 // Emit fast_push entry load BEFORE block label (so after recording block_rev!).
                 if fast_push.length != 0 {
@@ -8571,71 +8661,6 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
         bw_flush_all(bcode, ins, bw_st, bw_spilled);
     }
     if post_entry_rev != U32_MAX && bcode[0] != post_entry_rev { self_fast_ok = false; }
-    if align_targets.length != 0 && bw_pass < 2 {
-        let est_total = bcode[0] + pro_len;
-        var cum_pad = 0u32;
-        var need_redo = false;
-        var ali = 0u32;
-        while ali < align_targets.length {
-            let raw_a = align_targets[ali];
-            let ablk = raw_a & 1073741823u32;
-            let is32_a = (raw_a & U32_SIGN_BIT) != 0;
-            let is_pre_a = (raw_a & U32_BIT30) != 0;
-            let arb = (ablk / 7) * BW_ROW_STRIDE;
-            if is_pre_a {
-                let cid_a = bw_rows[arb + BW_F_AUX];
-                let arev_p = if cid_a < pre_chunk_rev.length { pre_chunk_rev[cid_a] } else { U32_MAX };
-                if arev_p != U32_MAX {
-                    let b0_a = pre_meta[cid_a * BW_PRE_STRIDE];
-                    let old_ap = (bw_rows[arb + BW_F_AUX2] >> BW_PRE_PAD_SHIFT) & BW_PRE_PAD_MASK;
-                    let fwd_pc = est_total - arev_p + cum_pad;
-                    let delta_ap = (b0_a - fwd_pc) & 31;
-                    if delta_ap != 0 {
-                        let new_ap = (old_ap + delta_ap) & 31;
-                        bw_rows[arb + BW_F_AUX2] = (bw_rows[arb + BW_F_AUX2] & BW_PRE_PAD_CLEAR_MASK) | (new_ap << BW_PRE_PAD_SHIFT);
-                        cum_pad = cum_pad + new_ap - old_ap;
-                        need_redo = true;
-                    }
-                }
-            } else {
-                let arev = bw_rows[arb + BW_F_BLOCK_REV];
-                if arev != U32_MAX {
-                    let old_ap = (bw_rows[arb + BW_F_AUX2] >> BW_BLK_PAD_SHIFT) & BW_BLK_PAD_MASK;
-                    let fwd_pc = est_total - arev + cum_pad;
-                    if is32_a {
-                        let delta_ap = (0u32 - fwd_pc) & 31;
-                        if delta_ap != 0 {
-                            let new_ap = (old_ap + delta_ap) & 31;
-                            bw_rows[arb + BW_F_AUX2] = (bw_rows[arb + BW_F_AUX2] & BW_BLK_PAD_CLEAR_MASK) | (new_ap << BW_BLK_PAD_SHIFT);
-                            cum_pad = cum_pad + new_ap - old_ap;
-                            need_redo = true;
-                        }
-                    } else if bw_pass == 0 {
-                        let ap = (0u32 - text_at - fwd_pc) & 15;
-                        if ap != 0 && ap <= 7 {
-                            bw_rows[arb + BW_F_AUX2] = (bw_rows[arb + BW_F_AUX2] & BW_BLK_PAD_CLEAR_MASK) | (ap << BW_BLK_PAD_SHIFT);
-                            cum_pad = cum_pad + ap;
-                            need_redo = true;
-                        }
-                    }
-                }
-            }
-            ali = ali + 1;
-        }
-        if need_redo {
-            var rri = 0u32;
-            while rri <= n_rows {
-                bw_rows[rri * BW_ROW_STRIDE + BW_F_BLOCK_REV] = U32_MAX;
-                rri = rri + 1;
-            }
-            var pci_rst = 0u32;
-            while pci_rst < pre_chunk_rev.length { pre_chunk_rev[pci_rst] = U32_MAX; pci_rst = pci_rst + 1; }
-            bw_pass = bw_pass + 1;
-            continue;
-        }
-    }
-    break;
-    }
     let saved_bflags = bcode[1];
     let _ = bw_prepend_ins(bcode, &pro_buf);
     bcode[1] = saved_bflags;
@@ -8643,21 +8668,123 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
         trace_phase(PHASE_SUB_END | PHASE_SUB_BW_PHASE2);
         trace_phase(PHASE_SUB_BEGIN | PHASE_SUB_BW_PHASE3);
     }
-    // --- Phase 3: Finalize `bcode` -> `code` (reverse into forward order) ---
-    let total_len = bw_prepend_ins(code, bcode);
+    // --- Phase 3: Finalize `bcode` -> `code` with single-pass alignment NOP splicing ---
+    let raw_total = bcode[0];
+    let pads_buf: Array<U32> = [];
+    let pads = &pads_buf; // stride 3: [raw_fwd, pad_len, cum_pad_after]
+    if align_targets.length != 0 {
+        let a_ord_buf: Array<U64> = [];
+        let a_ord = &a_ord_buf;
+        var ali = 0u32;
+        while ali < align_targets.length {
+            let raw_a = align_targets[ali];
+            let ablk = raw_a & 1073741823u32;
+            let is_pre_a = (raw_a & U32_BIT30) != 0;
+            let arb = (ablk / 7) * BW_ROW_STRIDE;
+            var arev_u = U32_MAX;
+            if is_pre_a {
+                let cid_a = bw_rows[arb + BW_F_AUX];
+                if cid_a < pre_chunk_rev.length { arev_u = pre_chunk_rev[cid_a]; }
+            } else {
+                arev_u = bw_rows[arb + BW_F_BLOCK_REV];
+            }
+            if arev_u != U32_MAX && arev_u <= raw_total {
+                a_ord.push(u32_pair(raw_a, raw_total - arev_u));
+            }
+            ali = ali + 1;
+        }
+        tidx_sort_u64(a_ord, a_ord.length);
+        var cum_pad = 0u32;
+        var oi_a = 0u32;
+        while oi_a < a_ord.length {
+            let raw_fwd = u32_high(a_ord[oi_a]);
+            // Deduplicate coincident targets at the same raw_fwd, keeping the last (strictest alignment bits).
+            if oi_a + 1 < a_ord.length && u32_high(a_ord[oi_a + 1]) == raw_fwd {
+                oi_a = oi_a + 1;
+                continue;
+            }
+            let raw_a = u32_low(a_ord[oi_a]);
+            let ablk = raw_a & 1073741823u32;
+            let is32_a = (raw_a & U32_SIGN_BIT) != 0;
+            let is_pre_a = (raw_a & U32_BIT30) != 0;
+            let fwd_pc = raw_fwd + cum_pad;
+            var ap = 0u32;
+            if is_pre_a {
+                let cid_a = bw_rows[(ablk / 7) * BW_ROW_STRIDE + BW_F_AUX];
+                let b0_a = pre_meta[cid_a * BW_PRE_STRIDE];
+                ap = (b0_a - fwd_pc) & 31;
+            } else if is32_a {
+                ap = (0u32 - fwd_pc) & 31;
+            } else {
+                let ap16 = (0u32 - text_at - fwd_pc) & 15;
+                if ap16 <= 7 { ap = ap16; }
+            }
+            if ap != 0 {
+                cum_pad = cum_pad + ap;
+                pads.push(raw_fwd);
+                pads.push(ap);
+                pads.push(cum_pad);
+            }
+            oi_a = oi_a + 1;
+        }
+    }
+    let has_pads = pads.length != 0;
+    let total_len = if has_pads { bw_prepend_ins_spliced(code, bcode, pads) } else { bw_prepend_ins(code, bcode) };
+    if has_pads {
+        var rri_p = 1u32;
+        while rri_p <= n_rows {
+            let brev_p = bw_rows[rri_p * BW_ROW_STRIDE + BW_F_BLOCK_REV];
+            if brev_p != U32_MAX {
+                let rf = raw_total - brev_p;
+                bw_rows[rri_p * BW_ROW_STRIDE + BW_F_BLOCK_REV] = total_len - (rf + bw_pad_shift(pads, rf));
+            }
+            rri_p = rri_p + 1;
+        }
+        if self_post_probe_rev != U32_MAX {
+            let rf_sp = raw_total - self_post_probe_rev;
+            self_post_probe_rev = total_len - (rf_sp + bw_pad_shift(pads, rf_sp));
+        }
+        if debugging {
+            var di_p = 0u32;
+            while di_p < dbg_ev.length {
+                let rf_d = raw_total - dbg_ev[di_p + 2];
+                dbg_ev[di_p + 2] = total_len - (rf_d + bw_pad_shift(pads, rf_d));
+                di_p = di_p + 3;
+            }
+        }
+    }
     // Convert reverse fixup keys -> forward offsets & resolve intra-function block jumps.
+    let need_k2_idx = cold_calls.length != 0 || cold_exits.length != 0;
+    let k2_head_buf: Array<U32> = [];
+    let k2_pool_buf: Array<U32> = [];
+    let k2_head = &k2_head_buf;
+    let k2_pool = &k2_pool_buf; // [fi, next_1based]
+    if need_k2_idx { append_zero_words(k2_head, n_rows + 1); }
     var fi_fin = 0u32;
     while fi_fin < fixups.length {
         let kind = fixups[fi_fin];
         if kind != FIXUP_KIND_RESOLVED {
-            let fwd_pos = total_len - fixups[fi_fin + 1];
+            let raw_fwd = raw_total - fixups[fi_fin + 1];
+            let fwd_pos = if has_pads { raw_fwd + bw_pad_shift(pads, raw_fwd) } else { raw_fwd };
             fixups[fi_fin + 1] = fwd_pos;
             if kind == FIXUP_KIND_JUMP {
-                let dst_b = fixups[fi_fin + 2];
-                let trev = bw_rows[(dst_b / 7) * BW_ROW_STRIDE + BW_F_BLOCK_REV];
+                let dst_raw = fixups[fi_fin + 2];
+                let is_rel8 = (dst_raw & U32_SIGN_BIT) != 0;
+                let dst_b = dst_raw & U32_LOW31_MASK;
+                let dst_ri = dst_b / 7;
+                let trev = bw_rows[dst_ri * BW_ROW_STRIDE + BW_F_BLOCK_REV];
                 if trev != U32_MAX {
-                    let _ = x86_patch_jump(code, fwd_pos, total_len - trev);
+                    if is_rel8 {
+                        bw_patch_rel8(code, fwd_pos, total_len - trev);
+                    } else {
+                        let _ = x86_patch_jump(code, fwd_pos, total_len - trev);
+                    }
                     fixups[fi_fin] = FIXUP_KIND_RESOLVED;
+                } else if need_k2_idx && dst_ri <= n_rows {
+                    let nid = (k2_pool.length >> 1) + 1;
+                    k2_pool.push(fi_fin);
+                    k2_pool.push(k2_head[dst_ri]);
+                    k2_head[dst_ri] = nid;
                 }
             }
         }
@@ -8666,42 +8793,26 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
     // Convert stubs, guard_exits, self_call_patches to forward PCs.
     var si_fin = 0u32;
     while si_fin < stubs.length {
-        stubs[si_fin] = total_len - stubs[si_fin];
-        stubs[si_fin + 1] = total_len - stubs[si_fin + 1];
+        let r0_s = raw_total - stubs[si_fin];
+        let r1_s = raw_total - stubs[si_fin + 1];
+        stubs[si_fin] = if has_pads { r0_s + bw_pad_shift(pads, r0_s) } else { r0_s };
+        stubs[si_fin + 1] = if has_pads { r1_s + bw_pad_shift(pads, r1_s) } else { r1_s };
         si_fin = si_fin + X86_STUB_STRIDE;
     }
     var gi_fin = 0u32;
     while gi_fin < guard_exits.length {
-        guard_exits[gi_fin] = total_len - guard_exits[gi_fin];
+        let r0_g = raw_total - guard_exits[gi_fin];
+        guard_exits[gi_fin] = if has_pads { r0_g + bw_pad_shift(pads, r0_g) } else { r0_g };
         gi_fin = gi_fin + X86_GUARD_EXIT_STRIDE;
     }
     var sci_fin = 0u32;
     while sci_fin < self_call_patches.length {
-        self_call_patches[sci_fin] = total_len - self_call_patches[sci_fin];
+        let r0_sc = raw_total - self_call_patches[sci_fin];
+        self_call_patches[sci_fin] = if has_pads { r0_sc + bw_pad_shift(pads, r0_sc) } else { r0_sc };
         sci_fin = sci_fin + 1;
     }
     if check_clobbers {
-        // Sort clobber_calls ascending (backward pass pushes in descending order).
-        var cc_lo = 0u32;
-        var cc_hi = clobber_calls.length;
-        while cc_lo + 1 < cc_hi {
-            cc_hi = cc_hi - 1;
-            let tmp_cc = clobber_calls[cc_lo];
-            clobber_calls[cc_lo] = clobber_calls[cc_hi];
-            clobber_calls[cc_hi] = tmp_cc;
-            cc_lo = cc_lo + 1;
-        }
-        var cc_i = 1u32;
-        while cc_i < clobber_calls.length {
-            let cv = clobber_calls[cc_i];
-            var cc_j = cc_i;
-            while cc_j > 0 && clobber_calls[cc_j - 1] > cv {
-                clobber_calls[cc_j] = clobber_calls[cc_j - 1];
-                cc_j = cc_j - 1;
-            }
-            clobber_calls[cc_j] = cv;
-            cc_i = cc_i + 1;
-        }
+        sl_sort_u32(clobber_calls, clobber_calls.length);
         var gci_chk = 0u32;
         while gci_chk < gp_consts.length {
             if gp_consts[gci_chk] != 0 { fp_consts.push(gp_consts[gci_chk]); }
@@ -8805,14 +8916,19 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
     while ci < cold_calls.length {
         let yes_cc = cold_calls[ci];
         let cold_pc = code[0];
-        // Patch any unresolved kind-2 jump targeting `yes_cc`.
-        var fi_cc = 0u32;
-        while fi_cc < fixups.length {
-            if fixups[fi_cc] == 2 && fixups[fi_cc + 2] == yes_cc {
-                let _ = x86_patch_jump(code, fixups[fi_cc + 1], cold_pc);
-                fixups[fi_cc] = FIXUP_KIND_RESOLVED;
+        // Patch any unresolved kind-2 jump targeting `yes_cc` via O(deg) target index.
+        let cc_ri = yes_cc / 7;
+        if cc_ri <= n_rows {
+            var k2c = k2_head[cc_ri];
+            while k2c != 0 {
+                let fi_cc = k2_pool[(k2c - 1) << 1];
+                if fixups[fi_cc] == FIXUP_KIND_JUMP && fixups[fi_cc + 2] == yes_cc {
+                    let _ = x86_patch_jump(code, fixups[fi_cc + 1], cold_pc);
+                    fixups[fi_cc] = FIXUP_KIND_RESOLVED;
+                }
+                k2c = k2_pool[((k2c - 1) << 1) + 1];
             }
-            fi_cc = fi_cc + 3;
+            k2_head[cc_ri] = 0;
         }
         let cold_gp_mask = if gp_call_saves.length != 0 { x86_gp_call_save_mask(gp_call_saves, cold_calls[ci + 1]) } else { 0u32 };
         if cold_gp_mask != 0 { x86_emit_gp_call_saves(code, cold_gp_mask, gp_call_save_base, false); }
@@ -8824,7 +8940,15 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
         if next_rev != U32_MAX {
             let _ = x86_patch_jump(code, j_cc, total_len - next_rev);
         } else {
-            let _ = code_fixup(fixups, 2, j_cc, next_cc);
+            let new_fi = fixups.length;
+            let _ = code_fixup(fixups, FIXUP_KIND_JUMP, j_cc, next_cc);
+            let n_ri = next_cc / 7;
+            if n_ri <= n_rows {
+                let nid = (k2_pool.length >> 1) + 1;
+                k2_pool.push(new_fi);
+                k2_pool.push(k2_head[n_ri]);
+                k2_head[n_ri] = nid;
+            }
         }
         ci = ci + 3;
     }
@@ -8833,13 +8957,18 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
         let cold_blk = cold_exits[cei];
         let cedge = cold_exits[cei + 1];
         let cold_pc = code[0];
-        var fi_ce = 0u32;
-        while fi_ce < fixups.length {
-            if fixups[fi_ce] == 2 && fixups[fi_ce + 2] == cold_blk {
-                let _ = x86_patch_jump(code, fixups[fi_ce + 1], cold_pc);
-                fixups[fi_ce] = FIXUP_KIND_RESOLVED;
+        let ce_ri = cold_blk / 7;
+        if ce_ri <= n_rows {
+            var k2e = k2_head[ce_ri];
+            while k2e != 0 {
+                let fi_ce = k2_pool[(k2e - 1) << 1];
+                if fixups[fi_ce] == FIXUP_KIND_JUMP && fixups[fi_ce + 2] == cold_blk {
+                    let _ = x86_patch_jump(code, fixups[fi_ce + 1], cold_pc);
+                    fixups[fi_ce] = FIXUP_KIND_RESOLVED;
+                }
+                k2e = k2_pool[((k2e - 1) << 1) + 1];
             }
-            fi_ce = fi_ce + 3;
+            k2_head[ce_ri] = 0;
         }
         let f0_ce = fixups.length;
         let saved_cflw = tape[cedge + 4];
@@ -8848,11 +8977,18 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
         tape[cedge + 4] = saved_cflw;
         var fi_ce2 = f0_ce;
         while fi_ce2 < fixups.length {
-            if fixups[fi_ce2] == 2 {
-                let trev_ce = bw_rows[(fixups[fi_ce2 + 2] / 7) * BW_ROW_STRIDE + BW_F_BLOCK_REV];
+            if fixups[fi_ce2] == FIXUP_KIND_JUMP {
+                let d_ce = fixups[fi_ce2 + 2];
+                let d_ri = d_ce / 7;
+                let trev_ce = bw_rows[d_ri * BW_ROW_STRIDE + BW_F_BLOCK_REV];
                 if trev_ce != U32_MAX {
                     let _ = x86_patch_jump(code, fixups[fi_ce2 + 1], total_len - trev_ce);
                     fixups[fi_ce2] = FIXUP_KIND_RESOLVED;
+                } else if d_ri <= n_rows {
+                    let nid = (k2_pool.length >> 1) + 1;
+                    k2_pool.push(fi_ce2);
+                    k2_pool.push(k2_head[d_ri]);
+                    k2_head[d_ri] = nid;
                 }
             }
             fi_ce2 = fi_ce2 + 3;
