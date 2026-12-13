@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,244 @@ def dewbug_sources(*, include_tests=False):
     if include_tests:
         sources.append(ROOT / "dewbug/tests/self_test.dew")
     return sources
+
+
+def dewbug_wasm_sources():
+    return [ROOT / line.strip()
+            for line in (ROOT / "dewbug/sources_wasm.txt").read_text(encoding="utf-8").splitlines()
+            if line.strip()]
+
+
+def _strip_dew_comments_and_strings(source: str, *, strip_strings: bool = True) -> str:
+    out = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            out.append("  ")
+            i += 2
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == "/" and nxt == "*":
+            out.append("  ")
+            i += 2
+            while i < n:
+                if source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+        elif (
+            ch == '"'
+            or (
+                ch in ("b", "w")
+                and nxt == '"'
+                and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_"))
+            )
+        ):
+            if ch in ("b", "w"):
+                out.append("  " if strip_strings else source[i : i + 2])
+                i += 2
+            else:
+                out.append(" " if strip_strings else ch)
+                i += 1
+            while i < n:
+                c = source[i]
+                if c == "\\" and i + 1 < n:
+                    if strip_strings:
+                        out.append(" ")
+                        out.append("\n" if source[i + 1] == "\n" else " ")
+                    else:
+                        out.append(source[i : i + 2])
+                    i += 2
+                elif c == '"':
+                    out.append(" " if strip_strings else c)
+                    i += 1
+                    break
+                else:
+                    out.append(("\n" if c == "\n" else " ") if strip_strings else c)
+                    i += 1
+        elif ch == "'":
+            out.append(" " if strip_strings else ch)
+            i += 1
+            while i < n:
+                c = source[i]
+                if c == "\\" and i + 1 < n:
+                    if strip_strings:
+                        out.append(" ")
+                        out.append("\n" if source[i + 1] == "\n" else " ")
+                    else:
+                        out.append(source[i : i + 2])
+                    i += 2
+                elif c == "'":
+                    out.append(" " if strip_strings else c)
+                    i += 1
+                    break
+                else:
+                    out.append(("\n" if c == "\n" else " ") if strip_strings else c)
+                    i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _parse_dew_param_types(params_raw: str, *, normalize_ref_to_u64: bool = False) -> tuple[str, ...]:
+    types = []
+    for part in params_raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" not in part:
+            types.append(part)
+            continue
+        ty = re.sub(r"\s+", "", part.split(":", 1)[1])
+        if normalize_ref_to_u64 and ty.startswith("Ref<"):
+            ty = "U64"
+        types.append(ty)
+    return tuple(types)
+
+
+def check_target_backend_isolation():
+    """Enforce zero OS/host branching in DAP core, tb_* Wasm-JS parity, and host ABI parity across Linux/macOS/Windows."""
+    errors = []
+
+    # 1. Manifests must include dewbug/src/target_backend.dew
+    for manifest in ("dewbug/sources.txt", "dewbug/sources_wasm.txt"):
+        entries = [line.strip() for line in (ROOT / manifest).read_text(encoding="utf-8").splitlines() if line.strip()]
+        if "dewbug/src/target_backend.dew" not in entries:
+            errors.append(f"{manifest}: missing dewbug/src/target_backend.dew")
+
+    # 2. DAP core modules must have zero #feature, extern blocks, OS paths, direct stdlib file I/O,
+    #    format-specific ELF/Mach-O/PE calls, or direct host/ptrace/arch calls.
+    forbidden_code_re = re.compile(
+        r"#\s*feature\b"
+        r"|\bextern\b"
+        r"|\b(?:read_file|write_file|read_path|write_path|ds_file_read|ds_file_write)\b"
+        r"|\b(?:dbg_host_|ds_dbg_host_|ll_proc_|ll_bp_|ll_arch_|ll_stdio_|ll_host_|ll_drain_|ll_live_|ll_sys_|ddf_win_|ll_x64_|ll_arm64_|ll_elf64_|ll_macho64_|ll_pe_)[A-Za-z0-9_]*\b"
+    )
+    for rel in ("dewbug/src/dap_server.dew", "dewbug/src/dap_features.dew"):
+        raw = (ROOT / rel).read_text(encoding="utf-8")
+        code_only = _strip_dew_comments_and_strings(raw, strip_strings=True)
+        for lineno, line in enumerate(code_only.splitlines(), 1):
+            for match in forbidden_code_re.finditer(line):
+                errors.append(
+                    f"{rel}:{lineno}: forbidden OS/host coupling `{match.group(0)}` (route through dewbug/src/target_backend.dew)"
+                )
+        no_comments = _strip_dew_comments_and_strings(raw, strip_strings=False)
+        for lineno, line in enumerate(no_comments.splitlines(), 1):
+            if "/proc/" in line:
+                errors.append(
+                    f"{rel}:{lineno}: OS-specific `/proc/` path must live behind dewbug/src/target_backend.dew"
+                )
+
+    # 3. target_backend.dew Wasm-JS vs native/WASI signature parity for every tb_* function
+    tb_src = _strip_dew_comments_and_strings(
+        (ROOT / "dewbug/src/target_backend.dew").read_text(encoding="utf-8"), strip_strings=False
+    )
+    tb_fn_re = re.compile(
+        r"#feature\(([^)]+)\)\s*(?:pub\s+)?fn\s+(tb_[A-Za-z0-9_]+)\s*\(([^)]*)\)\s*->\s*([A-Za-z0-9_<>]+)"
+    )
+    tb_native = {}
+    tb_wasm = {}
+    tb_kind_guards = set()
+    for m in tb_fn_re.finditer(tb_src):
+        guard, sym, params_raw, ret_ty = m.group(1), m.group(2), m.group(3), m.group(4).strip()
+        sig = (_parse_dew_param_types(params_raw), ret_ty)
+        is_wasm_only = 'target == "wasm32-js"' in guard and 'target != "wasm32-js"' not in guard
+        is_non_wasm = 'target != "wasm32-js"' in guard and 'target == "wasm32-js"' not in guard
+        if sym == "tb_backend_kind":
+            if is_wasm_only:
+                tb_kind_guards.add("wasm")
+                tb_wasm[sym] = sig
+            elif is_non_wasm and 'debugger_host == "true"' in guard:
+                tb_kind_guards.add("live")
+                tb_native[sym] = sig
+            elif is_non_wasm and 'debugger_host != "true"' in guard:
+                tb_kind_guards.add("mock")
+                if sym in tb_native and tb_native[sym] != sig:
+                    errors.append(f"dewbug/src/target_backend.dew: conflicting signatures for {sym}")
+                tb_native[sym] = sig
+            else:
+                errors.append(f"dewbug/src/target_backend.dew: unexpected #feature guard for {sym}: {guard}")
+            continue
+        if is_wasm_only:
+            tb_wasm[sym] = sig
+        elif is_non_wasm:
+            tb_native[sym] = sig
+        else:
+            errors.append(f"dewbug/src/target_backend.dew: unexpected #feature guard for {sym}: {guard}")
+    if tb_kind_guards != {"wasm", "live", "mock"}:
+        errors.append(f"dewbug/src/target_backend.dew: tb_backend_kind guards incomplete: {sorted(tb_kind_guards)}")
+    if len(tb_native) < 25:
+        errors.append(f"dewbug/src/target_backend.dew: expected >= 25 tb_* functions, found {len(tb_native)}")
+    for sym in sorted(set(tb_native) - set(tb_wasm)):
+        errors.append(f"dewbug/src/target_backend.dew: missing wasm32-js implementation for {sym}")
+    for sym in sorted(set(tb_wasm) - set(tb_native)):
+        errors.append(f"dewbug/src/target_backend.dew: missing native/WASI implementation for {sym}")
+    for sym in sorted(set(tb_native) & set(tb_wasm)):
+        if tb_native[sym] != tb_wasm[sym]:
+            errors.append(
+                f"dewbug/src/target_backend.dew: signature mismatch for {sym}: native={tb_native[sym]} vs wasm={tb_wasm[sym]}"
+            )
+
+    # 4. Cross-platform host ABI parity: Linux, macOS, and Windows adapters must export identical
+    #    ds_dbg_host_* parameter/return types, with both x86_64 and aarch64 register hooks.
+    ptrace_src = _strip_dew_comments_and_strings((ROOT / "dewbug/src/ptrace.dew").read_text(encoding="utf-8"), strip_strings=False)
+    extern_re = re.compile(r'fn\s+dbg_host_[A-Za-z0-9_]+\s*\(([^)]*)\)\s*->\s*([A-Za-z0-9_<>]+)\s*=\s*"(ds_dbg_host_[A-Za-z0-9_]+)"')
+    expected_sigs = {}
+    for m in extern_re.finditer(ptrace_src):
+        params_raw, ret_ty, sym = m.group(1).strip(), m.group(2).strip(), m.group(3)
+        expected_sigs[sym] = (_parse_dew_param_types(params_raw, normalize_ref_to_u64=True), ret_ty)
+    if len(expected_sigs) < 16:
+        errors.append(f"dewbug/src/ptrace.dew: expected >= 16 ds_dbg_host_* externs, found {len(expected_sigs)}")
+
+    export_re = re.compile(
+        r"(?:#feature\(([^)]+)\)\s*)?export\s+fn\s+(ds_dbg_host_[A-Za-z0-9_]+)\s*\(([^)]*)\)\s*->\s*([A-Za-z0-9_<>]+)"
+    )
+    arch_required_syms = ("ds_dbg_host_get_regs", "ds_dbg_host_set_regs")
+    for rel in (
+        "dewbug/native/ptrace_host.dew",
+        "dewbug/native/macos_mach_host.dew",
+        "dewbug/native/windows_debug_host.dew",
+    ):
+        host_src = _strip_dew_comments_and_strings((ROOT / rel).read_text(encoding="utf-8"), strip_strings=False)
+        found_sigs = {}
+        arch_coverage = {sym: set() for sym in arch_required_syms}
+        for m in export_re.finditer(host_src):
+            guard, sym, params_raw, ret_ty = m.group(1) or "", m.group(2), m.group(3).strip(), m.group(4).strip()
+            sig = (_parse_dew_param_types(params_raw), ret_ty)
+            if sym in found_sigs and found_sigs[sym] != sig:
+                errors.append(f"{rel}: conflicting arch signatures for {sym}: {found_sigs[sym]} vs {sig}")
+            found_sigs[sym] = sig
+            if sym in arch_coverage:
+                if 'target == "x86_64"' in guard:
+                    arch_coverage[sym].add("x86_64")
+                if 'target == "aarch64"' in guard:
+                    arch_coverage[sym].add("aarch64")
+        missing = sorted(set(expected_sigs) - set(found_sigs))
+        extra = sorted(set(found_sigs) - set(expected_sigs))
+        if missing:
+            errors.append(f"{rel}: missing ds_dbg_host_* exports: {missing}")
+        if extra:
+            errors.append(f"{rel}: unexpected ds_dbg_host_* exports: {extra}")
+        for sym in sorted(set(expected_sigs) & set(found_sigs)):
+            if found_sigs[sym] != expected_sigs[sym]:
+                errors.append(f"{rel}: signature mismatch for {sym}: got {found_sigs[sym]}, expected {expected_sigs[sym]}")
+        for sym, arches in arch_coverage.items():
+            if arches != {"x86_64", "aarch64"}:
+                errors.append(f"{rel}: {sym} missing required arch coverage (got {sorted(arches)}, expected x86_64 & aarch64)")
+
+    if errors:
+        raise AssertionError("dewbug target-backend isolation check failed:\n  " + "\n  ".join(errors))
+    print(
+        f"  [ok] dewbug target-backend isolation & cross-platform host ABI parity passed "
+        f"({len(tb_native)} tb_* ops, {len(expected_sigs)} host symbols)"
+    )
 
 
 def compile_dew(compiler, target, extra_flags, sources, output):
@@ -689,6 +928,9 @@ def main():
     test_sources = dewbug_sources(include_tests=True)
     print(f"Checking 100% self-hosted dewbug ({len(sources)} production + 1 test Dew source files, zero external compilers/libraries)...")
 
+    # Verify DAP core isolation & Linux/macOS/Windows host ABI parity
+    check_target_backend_isolation()
+
     # Sanity-check parity constants against frozen Python oracle
     assert fnv1a64(b"hello") == 11831194018420276491, "FNV-1a-64 test vector mismatch"
     assert rt_layout.DESCRIPTOR_BYTES == 288 and len(rt_layout.LAYOUT) == 58, "runtime layout size mismatch"
@@ -748,6 +990,12 @@ def main():
         if res.returncode != 42:
             raise AssertionError(f"Wasmtime dewbug self-test exited {res.returncode} (expected 42): {res.stderr!r}")
         print(f"  [ok] Wasm32-WASI self-test passed under Wasmtime (exit=42, {wasm_cmd.stat().st_size} B)")
+
+        # 4b. Wasm32-JS dewbug bundle compilation (`dewbug/sources_wasm.txt`, ensuring target_backend.dew compiles cleanly for wasm-js)
+        wasm_js_obj = work / "dewbug-wasm-js.wasm"
+        compile_dew(args.compiler, "wasm32-js", [], dewbug_wasm_sources(), wasm_js_obj)
+        assert wasm_js_obj.stat().st_size > 0
+        print(f"  [ok] Wasm32-JS dewbug module compiled cleanly ({len(dewbug_wasm_sources())} sources, {wasm_js_obj.stat().st_size} B)")
 
         # 5. Live ELF64 + DWARF 5 inspection + Live zero-LLDB ptrace debugging by dewbug itself!
         probe_dbg = ROOT / "build/dewbug-probe-debug"
