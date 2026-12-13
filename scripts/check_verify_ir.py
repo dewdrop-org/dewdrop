@@ -191,6 +191,22 @@ fn append_zero_words(arr: Words, n: U32) -> Unit {
     var i = 0u32;
     while i < n { arr.push(0); i = i + 1; }
 }
+fn tape_row_mask(tape: Words, start: U32, low_mask: U64, high_mask: U64, above: U32) -> U32 {
+    var mask = 0u32;
+    var row = start;
+    var bit = 0u32;
+    let end = tape.length;
+    while bit < 32u32 && row < end {
+        let op = tape[row];
+        let hit = if op < 64u32 { ((low_mask >> u32_pair(op, 0u32)) & 1u64) != 0u64 }
+            else if op < 128u32 { ((high_mask >> u32_pair(op - 64u32, 0u32)) & 1u64) != 0u64 }
+            else { false };
+        if hit || op >= above { mask = mask | (1u32 << bit); }
+        row = row + TAPE_STRIDE;
+        bit = bit + 1u32;
+    }
+    mask
+}
 fn copy_code_words(dst: Words, first: U32, src: Words, start: U32, count: U32) -> U32 {
     var i = 0u32;
     while i < count {
