@@ -1,16 +1,74 @@
 """Standalone self-hosted Dewdrop x86-64 encoder verification suite."""
 
 import argparse
+from dataclasses import dataclass
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 
+import check_native_encoder_corpus as native_corpus
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TABLES = ROOT / "encoders" / "tables"
 ARTIFACTS = ROOT / "build" / "encoders"
+
+RV64_PRIV_RUNNER_SOURCES = (
+    "stdlib/types.dew",
+    "stdlib/bytes.dew",
+    "stdlib/arrays.dew",
+    "stdlib/crypto.dew",
+    "stdlib/strlist.dew",
+    "stdlib/math.dew",
+    "stdlib/numbers.dew",
+    "stdlib/io.dew",
+    "stdlib/fs.dew",
+    "stdlib/files.dew",
+    "stdlib/args.dew",
+    "stdlib/env.dew",
+    "stdlib/path.dew",
+    "stdlib/process.dew",
+    "stdlib/platform.dew",
+    "tooling/cli/cli_util.dew",
+    "self_host/ir_opcodes.dew",
+    "self_host/native_bytes.dew",
+    "self_host/riscv64.dew",
+    "scripts/dew/check_rv64_priv_encoder.dew",
+)
+
+RV64_PRIV_FORM_KINDS = {
+    "rv_zicsr:csrrw": 0,
+    "rv_zicsr:csrrs": 1,
+    "rv_zicsr:csrrc": 2,
+    "rv_zicsr:csrrwi": 3,
+    "rv_zicsr:csrrsi": 4,
+    "rv_zicsr:csrrci": 5,
+    "rv_s:sfence.vma": 6,
+    "rv_zifencei:fence.i": 7,
+    "rv_system:wfi": 8,
+    "rv_s:sret": 9,
+    "rv_i:ecall": 10,
+    "rv_i:ebreak": 11,
+}
+
+
+@dataclass(frozen=True)
+class DecField:
+    name: str
+    mask: int
+    forbidden: int | None
+
+
+@dataclass(frozen=True)
+class DecForm:
+    name: str
+    width: int
+    value: int
+    fixed: int
+    fields: tuple[DecField, ...]
 
 RUNNER_SOURCES = (
     "stdlib/types.dew",
@@ -51,10 +109,10 @@ def run(*args, stdin=None, require_empty_stderr=False):
     return result.stdout
 
 
-def build_runner(compiler, directory):
-    obj = directory / "check_x86_encoder.o"
-    exe = directory / "check_x86_encoder"
-    data = run(str(compiler), "-Dtarget=x86_64", "-Dos=linux", *RUNNER_SOURCES)
+def build_dew_runner(compiler, directory, name, sources):
+    obj = directory / f"{name}.o"
+    exe = directory / name
+    data = run(str(compiler), "-Dtarget=x86_64", "-Dos=linux", *sources)
     obj.write_bytes(data)
     run(
         sys.executable,
@@ -66,6 +124,121 @@ def build_runner(compiler, directory):
         str(compiler),
     )
     return exe
+
+
+def build_runner(compiler, directory):
+    return build_dew_runner(compiler, directory, "check_x86_encoder", RUNNER_SOURCES)
+
+
+def load_dec_forms(path):
+    raw = path.read_bytes()
+    magic, count = struct.unpack_from("<4sI", raw, 0)
+    if magic != b"DEC\x01":
+        raise AssertionError(f"{path}: unexpected catalog magic {magic!r}")
+    offsets = struct.unpack_from(f"<{count}I", raw, 8)
+    forms = []
+    for off in offsets:
+        name_len, width, nfields, value, fixed = struct.unpack_from("<HBBII", raw, off)
+        pos = off + 12
+        name = raw[pos : pos + name_len].decode("utf-8")
+        pos += name_len
+        fields = []
+        for _ in range(nfields):
+            flen, has_forb, mask, forb = struct.unpack_from("<BBII", raw, pos)
+            pos += 10
+            fname = raw[pos : pos + flen].decode("utf-8")
+            pos += flen
+            fields.append(DecField(fname, mask, forb if has_forb else None))
+        forms.append(DecForm(name, width, value, fixed, tuple(fields)))
+    return forms
+
+
+def verify_rv64_priv_matrix(args, directory):
+    got = (directory / "rv64_priv_matrix.bin").read_bytes()
+    obj = directory / "rv64-priv-matrix.o"
+    expected_bin = directory / "rv64-priv-matrix-llvm.bin"
+    run(
+        args.llvm_mc,
+        "-triple=riscv64",
+        "-mattr=+zicsr,+zifencei",
+        "-filetype=obj",
+        str(directory / "rv64_priv_matrix.s"),
+        "-o",
+        str(obj),
+    )
+    run(args.llvm_objcopy, "--only-section=.text", "-O", "binary", str(obj), str(expected_bin))
+    expected = expected_bin.read_bytes()
+    if got != expected:
+        n = min(len(got), len(expected)) // 4
+        asm_lines = [
+            line for line in (directory / "rv64_priv_matrix.s").read_text().splitlines()
+            if line.strip() and not line.strip().startswith(".")
+        ]
+        for idx in range(n):
+            g = got[idx * 4 : idx * 4 + 4]
+            e = expected[idx * 4 : idx * 4 + 4]
+            if g != e:
+                ins = asm_lines[idx] if idx < len(asm_lines) else f"#{idx}"
+                raise AssertionError(
+                    f"RV64 privileged matrix mismatch at #{idx + 1} (`{ins}`): "
+                    f"self_host/riscv64.dew={g.hex().upper()} vs llvm-mc={e.hex().upper()}"
+                )
+        raise AssertionError(
+            f"RV64 privileged matrix byte length mismatch: {len(got)} vs {len(expected)}"
+        )
+    return len(got) // 4, len(got)
+
+
+def verify_rv64_priv_corpus(runner, directory):
+    all_forms = load_dec_forms(TABLES / "riscv.dec")
+    priv_forms = [form for form in all_forms if form.name in RV64_PRIV_FORM_KINDS]
+    found_names = {form.name for form in priv_forms}
+    missing = sorted(set(RV64_PRIV_FORM_KINDS) - found_names)
+    if missing:
+        raise AssertionError(f"encoders/tables/riscv.dec missing RV64 privileged forms: {missing}")
+
+    corpus = native_corpus.load_corpus(TABLES / "native-llvm-known-answers.json.gz")
+    priv_mnemonics = {form.name.split(":", 1)[-1].split("#", 1)[0] for form in priv_forms}
+    filtered = {
+        "arm_mnemonics": corpus.get("arm_mnemonics", {}),
+        "vectors": {
+            "riscv": [v for v in corpus["vectors"]["riscv"] if v[0] in priv_mnemonics]
+        },
+    }
+    cases_path = directory / "rv64_priv_corpus_cases.tsv"
+
+    def encode_case(index, case_args, expected):
+        form = priv_forms[index]
+        kind = RV64_PRIV_FORM_KINDS[form.name]
+        by_name = {field.name: value for field, value in zip(form.fields, case_args)}
+        a0 = a1 = a2 = 0
+        if kind <= 2:
+            a0, a1, a2 = by_name["rd"], by_name["csr"], by_name["rs1"]
+        elif kind <= 5:
+            a0, a1, a2 = by_name["rd"], by_name["csr"], by_name["zimm5"]
+        elif kind == 6:
+            a0, a1 = by_name["rs1"], by_name["rs2"]
+        elif kind == 7:
+            # Canonical fence.i has zero reserved fields (imm12=rs1=rd=0).
+            if by_name.get("imm12", 0) or by_name.get("rs1", 0) or by_name.get("rd", 0):
+                return ""
+        word = int.from_bytes(expected, "little")
+        return f"{kind}\t{a0}\t{a1}\t{a2}\t{word}\n"
+
+    with cases_path.open("w", encoding="utf-8") as stream:
+        summary, identified, matched = native_corpus.match_known_answers(
+            "riscv",
+            filtered,
+            priv_forms,
+            stream,
+            encode_case,
+            found_names,
+            directory,
+        )
+    if identified != len(RV64_PRIV_FORM_KINDS) or matched == 0:
+        raise AssertionError(f"unexpected RV64 privileged corpus coverage: {summary}")
+    out = run(str(runner), "--verify-cases", str(cases_path)).decode().strip()
+    return [summary, *out.splitlines()]
 
 
 def compile_assembly(args, directory, name, assembly):
@@ -186,6 +359,20 @@ def main():
 
         ka_out = run(str(runner), "--known-answers", str(TABLES / "x86-known-answers.csv.gz")).decode().strip()
         report.extend(ka_out.splitlines())
+
+        rv_runner = build_dew_runner(
+            args.compiler, directory, "check_rv64_priv_encoder", RV64_PRIV_RUNNER_SOURCES
+        )
+        rv_unit_out = run(str(rv_runner), "--unit").decode().strip()
+        report.extend(rv_unit_out.splitlines())
+
+        run(str(rv_runner), "--emit-matrix", str(directory))
+        rv_matrix_count, rv_matrix_bytes = verify_rv64_priv_matrix(args, directory)
+        report.append(
+            f"RV64 privileged LLVM MC matrix: {rv_matrix_count} byte-identical instructions "
+            f"({rv_matrix_bytes} bytes, all 12 encoders in self_host/riscv64.dew)"
+        )
+        report.extend(verify_rv64_priv_corpus(rv_runner, directory))
 
     elapsed = time.monotonic() - t0
     version_lines = [line.strip() for line in run(args.llvm_mc, "--version").decode().splitlines() if line.strip()]
