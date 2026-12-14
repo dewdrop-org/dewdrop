@@ -265,7 +265,7 @@ def verify_rv64_priv_corpus(runner, directory):
             priv_forms,
             stream,
             encode_case,
-            found_names,
+            set(),
             directory,
         )
     if identified != len(RV64_PRIV_FORM_KINDS) or matched == 0:
@@ -345,7 +345,7 @@ def verify_rv64_bitmanip_corpus(runner, directory):
             bm_forms,
             stream,
             encode_case,
-            found_names,
+            set(),
             directory,
         )
     if identified != len(RV64_BITMANIP_FORM_KINDS) or matched == 0:

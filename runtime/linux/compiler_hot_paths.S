@@ -298,15 +298,19 @@ fast_entry ds_compiler_unalias
     jae .Lslow_ds_compiler_unalias
     mov (%r8,%rax,4), %edx
     cmp $3, %edx
-    je .Luna_loop
+    je .Luna_enter_loop
     cmp $51, %edx
-    je .Luna_loop
+    je .Luna_enter_loop
     cmp $4, %edx
     je .Luna_call
     ret
+.Luna_enter_loop:
+    mov %ecx, %r11d
 .Luna_loop:
     cmp $1, %eax
     jbe .Luna_done
+    sub $1, %r11d
+    jb .Lslow_ds_compiler_unalias
     lea 1(%rax), %r9d
     cmp %ecx, %r9d
     jae .Lslow_ds_compiler_unalias

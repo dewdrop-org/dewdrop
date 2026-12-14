@@ -427,6 +427,22 @@ async function testLspStdioServer() {
         }),
         (err) => err.code === -32602,
       );
+      await assert.rejects(
+        () => client.request('textDocument/rename', {
+          textDocument: { uri: mainUri },
+          position: { line: 2, character: 16 },
+          newName: 'StrView',
+        }),
+        (err) => err.code === -32602,
+      );
+      await assert.rejects(
+        () => client.request('textDocument/rename', {
+          textDocument: { uri: mainUri },
+          position: { line: 2, character: 16 },
+          newName: 'local',
+        }),
+        (err) => err.code === -32602,
+      );
 
       // 11. Incremental didChange + unsaved overlay across files
       client.clearNotifications();
@@ -1947,6 +1963,78 @@ async function testDewdropWasmCliPathDisambiguation() {
   }
 }
 
+async function testStrViewAndLocalKeywordLsp() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-strview-local-'));
+  try {
+    const filePath = path.join(tmpDir, 'strview_local.dew');
+    const src = [
+      'local fn StrView::len(v: StrView) -> U32 {',
+      '    v.len',
+      '}',
+      'pub fn measure(v: StrView) -> U32 {',
+      '    StrView::len(v)',
+      '}',
+    ].join('\n') + '\n';
+    fs.writeFileSync(filePath, src, 'utf8');
+
+    const child = spawn(process.execPath, [SERVER_PATH], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, DEW_LANGUAGE_SERVICE: MODULE_PATH },
+    });
+    const client = new LspTestClient(child);
+    try {
+      await client.request('initialize', {
+        processId: process.pid,
+        rootUri: pathToFileURL(tmpDir).toString(),
+        capabilities: {},
+      });
+      client.notify('initialized', {});
+
+      const uri = pathToFileURL(filePath).toString();
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri, languageId: 'dew', version: 1, text: src },
+      });
+      const diags = await client.waitForDiagnostics(uri);
+      assert.deepEqual(diags, [], `expected zero diagnostics for StrView::len and local fn, got ${JSON.stringify(diags)}`);
+
+      // Hover on `StrView` in `v: StrView` (line 3, col 19) returns built-in StrView documentation.
+      const hoverStrView = await client.request('textDocument/hover', {
+        textDocument: { uri },
+        position: { line: 3, character: 19 },
+      });
+      assert.ok(
+        hoverStrView && hoverStrView.contents && String(hoverStrView.contents.value || hoverStrView.contents).includes('Non-owning read-only byte/UTF-8 view'),
+        `expected StrView built-in hover doc, got ${JSON.stringify(hoverStrView)}`,
+      );
+
+      // Renaming `measure` to built-in type `StrView` or keyword `local` must fail with JSON-RPC -32602.
+      await assert.rejects(
+        () => client.request('textDocument/rename', {
+          textDocument: { uri },
+          position: { line: 3, character: 8 },
+          newName: 'StrView',
+        }),
+        (err) => err.code === -32602,
+      );
+      await assert.rejects(
+        () => client.request('textDocument/rename', {
+          textDocument: { uri },
+          position: { line: 3, character: 8 },
+          newName: 'local',
+        }),
+        (err) => err.code === -32602,
+      );
+
+      await client.request('shutdown');
+      client.notify('exit');
+    } finally {
+      child.kill();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run python3 scripts/build_language_service.py first.`);
   await testDirectWasmModule();
@@ -1960,6 +2048,7 @@ async function main() {
   await testTypeNamespacedFunctionsLsp();
   await testWave3cLspRegressions();
   await testUnaryRefTypesLsp();
+  await testStrViewAndLocalKeywordLsp();
   console.log('DEW LANGUAGE SERVICE TESTS PASSED');
 }
 

@@ -281,6 +281,35 @@ async function testRulesAndParity(dew) {
         '    0u32\n' +
         '}\n',
     ],
+    [
+      'as, spawn, join, test, bench keywords and member/user call preservation',
+      'fn worker(x: U32) -> U32 { x + 1 }\n' +
+        'fn join(x: U32) -> U32 { x + 2 }\n' +
+        'test   "kw_spacing"{\n' +
+        'let h = spawn worker(1);\n' +
+        'let v = join h + join(2);\n' +
+        'let y = v as(U32);\n' +
+        'let p = Path::join(a, b);\n' +
+        'let ok = bits.test(3);\n' +
+        'assert(y > 0 && p > 0 && ok);\n' +
+        '}\n' +
+        'bench  "kw_bench"{\n' +
+        'worker(1)\n' +
+        '}\n',
+      'fn worker(x: U32) -> U32 { x + 1 }\n' +
+        'fn join(x: U32) -> U32 { x + 2 }\n' +
+        'test "kw_spacing" {\n' +
+        '    let h = spawn worker(1);\n' +
+        '    let v = join h + join(2);\n' +
+        '    let y = v as (U32);\n' +
+        '    let p = Path::join(a, b);\n' +
+        '    let ok = bits.test(3);\n' +
+        '    assert(y > 0 && p > 0 && ok);\n' +
+        '}\n' +
+        'bench "kw_bench" {\n' +
+        '    worker(1)\n' +
+        '}\n',
+    ],
   ];
 
   for (const [label, input, expected] of cases) {
