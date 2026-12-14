@@ -254,6 +254,33 @@ async function testRulesAndParity(dew) {
         '    &val[0]\n' +
         '}\n',
     ],
+    [
+      'PascalCase and SCREAMING_SNAKE_CASE const comparisons vs generic type args',
+      'const   Max : U32 = 10\n' +
+        'const   MAX : U32 = 10\n' +
+        'type   Boxed = IO < U32 >\n' +
+        'pub fn cmp_const(n: U32, m: U32) -> U32 {\n' +
+        'if Max<n&&m>0{\n' +
+        'let a=MAX<n&&m>0;\n' +
+        'let b=foo(Max<n,m>0);\n' +
+        'let c=bar(Max<n,m>(n+1));\n' +
+        'return 1u32;\n' +
+        '}\n' +
+        '0u32\n' +
+        '}\n',
+      'const Max: U32 = 10\n' +
+        'const MAX: U32 = 10\n' +
+        'type Boxed = IO<U32>\n' +
+        'pub fn cmp_const(n: U32, m: U32) -> U32 {\n' +
+        '    if Max < n && m > 0 {\n' +
+        '        let a = MAX < n && m > 0;\n' +
+        '        let b = foo(Max < n, m > 0);\n' +
+        '        let c = bar(Max < n, m > (n + 1));\n' +
+        '        return 1u32;\n' +
+        '    }\n' +
+        '    0u32\n' +
+        '}\n',
+    ],
   ];
 
   for (const [label, input, expected] of cases) {
@@ -335,13 +362,24 @@ function testCli() {
     assert.equal(piped.status, 0);
     assert.equal(piped.stdout, clean);
 
-    // Invalid or missing indentation values are usage errors in both CLI implementations.
+    // Invalid or missing indentation values and unknown flags are usage errors in both CLI implementations.
     for (const cli of [[NATIVE_FMT], [process.execPath, WASM_FMT_CLI]]) {
-      for (const args of [['--indent'], ['--indent', '0'], ['--indent', '9'], ['--indent', '2.5'], ['--indent', 'nope']]) {
+      for (const args of [['--indent'], ['--indent', '0'], ['--indent', '9'], ['--indent', '2.5'], ['--indent', 'nope'], ['--unknown-flag'], ['-x']]) {
         const invalid = spawnSync(cli[0], [...cli.slice(1), ...args], { input: messy, encoding: 'utf8' });
-        assert.equal(invalid.status, 2, `${cli.join(' ')} ${args.join(' ')} must reject invalid indent`);
+        assert.equal(invalid.status, 2, `${cli.join(' ')} ${args.join(' ')} must reject invalid args`);
       }
     }
+
+    // --check combined with --stdout on file args must still exit 1 on unformatted files and 0 on clean files.
+    const messyCopy = path.join(tmpDir, 'messy_copy.dew');
+    fs.writeFileSync(messyCopy, messy, 'utf8');
+    const chkOutMessy = spawnSync(process.execPath, [WASM_FMT_CLI, '--check', '--stdout', messyCopy], { encoding: 'utf8' });
+    assert.equal(chkOutMessy.status, 1, 'fmt-cli.mjs --check --stdout on messy file must exit 1');
+    assert.equal(chkOutMessy.stdout, clean);
+    assert.equal(fs.readFileSync(messyCopy, 'utf8'), messy, '--check --stdout must not modify file');
+    const chkOutClean = spawnSync(process.execPath, [WASM_FMT_CLI, '--check', '--stdout', f], { encoding: 'utf8' });
+    assert.equal(chkOutClean.status, 0, 'fmt-cli.mjs --check --stdout on clean file must exit 0');
+    assert.equal(chkOutClean.stdout, clean);
 
     console.log('  ./dew fmt CLI (--check, --stdout, in-place, stdin) passed');
   } finally {

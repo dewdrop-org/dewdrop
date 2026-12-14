@@ -1871,6 +1871,39 @@ async function testUnaryRefTypesLsp() {
   }
 }
 
+async function testDewdropWasmCliPathDisambiguation() {
+  const { prepareCliInputs } = await import('../server/dewdrop-wasm.mjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-wasm-cli-paths-'));
+  try {
+    const dirA = path.join(tmpDir, 'a');
+    const dirB = path.join(tmpDir, 'b');
+    const workDir = path.join(tmpDir, 'work');
+    fs.mkdirSync(dirA);
+    fs.mkdirSync(dirB);
+    fs.mkdirSync(workDir);
+    const fileA = path.join(dirA, 'main.dew');
+    const fileB = path.join(dirB, 'main.dew');
+    const fileRel = path.join(workDir, 'main.dew');
+    fs.writeFileSync(fileA, 'pub fn a() -> U32 { 1u32 }\n');
+    fs.writeFileSync(fileB, 'pub fn b() -> U32 { 2u32 }\n');
+    fs.writeFileSync(fileRel, 'pub fn rel() -> U32 { 3u32 }\n');
+
+    const res = prepareCliInputs(['--target=x86_64', fileA, fileB], workDir);
+    assert.equal(Object.keys(res.files).length, 2, 'colliding absolute basenames must not overwrite each other');
+    assert.notEqual(res.compilerArgs[1], res.compilerArgs[2]);
+    assert.equal(res.files[res.compilerArgs[1]].toString(), 'pub fn a() -> U32 { 1u32 }\n');
+    assert.equal(res.files[res.compilerArgs[2]].toString(), 'pub fn b() -> U32 { 2u32 }\n');
+
+    const mixed = prepareCliInputs([fileA, 'main.dew'], workDir);
+    assert.equal(Object.keys(mixed.files).length, 2, 'absolute and relative files with same basename must not collide');
+    assert.notEqual(mixed.compilerArgs[0], mixed.compilerArgs[1]);
+    assert.equal(mixed.files[mixed.compilerArgs[0]].toString(), 'pub fn a() -> U32 { 1u32 }\n');
+    assert.equal(mixed.files[mixed.compilerArgs[1]].toString(), 'pub fn rel() -> U32 { 3u32 }\n');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run python3 scripts/build_language_service.py first.`);
   await testDirectWasmModule();
@@ -1878,6 +1911,7 @@ async function main() {
   await testAuditRegressions();
   await testModernDewAndLsp317();
   await testDewdropWasmCompiler();
+  await testDewdropWasmCliPathDisambiguation();
   await testStdlibAutoResolutionLsp();
   await testGeneralArraysAndMultiArrayStructs();
   await testTypeNamespacedFunctionsLsp();

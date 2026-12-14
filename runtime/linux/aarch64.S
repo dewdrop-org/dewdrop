@@ -51,6 +51,8 @@ dd_os_commit:
     mov x2, #3                     // PROT_READ | PROT_WRITE
     b .Lprotect
 dd_os_publish:
+    mov x2, #5                     // PROT_READ | PROT_EXEC
+    cbz x1, .Lprotect
     // Clean data to the point of unification, then invalidate instruction lines.
     mrs x3, ctr_el0
     mov x4, #4
@@ -74,7 +76,6 @@ dd_os_publish:
     b.lo 2b
     dsb ish
     isb
-    mov x2, #5                     // PROT_READ | PROT_EXEC
 .Lprotect:
     mov x8, #226                   // mprotect
     svc #0

@@ -677,6 +677,97 @@ def main():
         for want_sec in ("dew.debug.image", ".debug_abbrev", ".debug_info", ".debug_line", ".debug_loc"):
             assert want_sec in py_custom, f"python link_wasm_js missing {want_sec}"
 
+        # 14. Regression (#37): Tuple and Enum payloads containing Array<T> must lower/hoist
+        #     identically in both scripts/link_wasm_js.py and pure-Dew dewlink.
+        def enc_uleb(value: int) -> bytes:
+            out = bytearray()
+            while True:
+                byte = value & 0x7F
+                value >>= 7
+                if value:
+                    out.append(byte | 0x80)
+                else:
+                    out.append(byte)
+                    return bytes(out)
+
+        def enc_abi_str(text: str) -> bytes:
+            raw = text.encode("utf-8")
+            return enc_uleb(len(raw)) + raw
+
+        arr_wat = work / "arr_agg.wat"
+        arr_wat.write_text(
+            '(module\n'
+            '  (import "rt" "get" (func $get (param i32 i32) (result i32)))\n'
+            '  (import "rt" "set" (func $set (param i32 i32 i32) (result i32)))\n'
+            '  (func (export "echo_tuple") (param $in i32) (param $dest i32) (result i32)\n'
+            '    (drop (call $set (local.get $dest) (i32.const 0) (call $get (local.get $in) (i32.const 0))))\n'
+            '    (drop (call $set (local.get $dest) (i32.const 1) (i32.add (call $get (local.get $in) (i32.const 1)) (i32.const 10))))\n'
+            '    (local.get $dest)\n'
+            '  )\n'
+            '  (func (export "echo_enum") (param $in i32) (param $dest i32) (result i32)\n'
+            '    (drop (call $set (local.get $dest) (i32.const 0) (call $get (local.get $in) (i32.const 0))))\n'
+            '    (drop (call $set (local.get $dest) (i32.const 1) (call $get (local.get $in) (i32.const 1))))\n'
+            '    (drop (call $set (local.get $dest) (i32.const 2) (call $get (local.get $in) (i32.const 2))))\n'
+            '    (local.get $dest)\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        arr_base = work / "arr_agg_base.wasm"
+        subprocess.run(["wat2wasm", str(arr_wat), "-o", str(arr_base)], check=True)
+        arr_abi = bytearray(b"DEWJS01\0")
+        arr_abi += enc_uleb(0)
+        arr_abi += enc_uleb(2)
+        arr_abi += enc_abi_str("echo_tuple") + enc_uleb(1) + enc_abi_str("t") + enc_uleb(200) + enc_uleb(200)
+        arr_abi += enc_abi_str("echo_enum") + enc_uleb(1) + enc_abi_str("p") + enc_uleb(201) + enc_uleb(201)
+        arr_abi += enc_uleb(0)
+        arr_abi += enc_uleb(5)
+        arr_abi += enc_uleb(100) + bytes([1]) + enc_uleb(2)
+        arr_abi += enc_uleb(101) + bytes([1]) + enc_uleb(6)
+        arr_abi += enc_uleb(102) + bytes([1]) + enc_uleb(3)
+        arr_abi += enc_uleb(200) + bytes([3]) + enc_uleb(2) + enc_uleb(2) + enc_uleb(100) + enc_uleb(0) + enc_uleb(1) + enc_uleb(1)
+        arr_abi += enc_uleb(201) + bytes([5]) + enc_abi_str("Packet") + enc_uleb(3) + enc_uleb(4)
+        arr_abi += enc_abi_str("Empty") + bytes([0]) + enc_uleb(0)
+        arr_abi += enc_abi_str("Bytes") + bytes([1]) + enc_uleb(1) + enc_abi_str("") + enc_uleb(101) + enc_uleb(1) + bytes([0])
+        arr_abi += enc_abi_str("Pair") + bytes([1]) + enc_uleb(2) + enc_abi_str("") + enc_uleb(100) + enc_uleb(1) + bytes([0]) + enc_abi_str("") + enc_uleb(1) + enc_uleb(2) + bytes([0])
+        arr_abi += enc_abi_str("Named") + bytes([2]) + enc_uleb(2) + enc_abi_str("nums") + enc_uleb(102) + enc_uleb(1) + bytes([0]) + enc_abi_str("code") + enc_uleb(1) + enc_uleb(2) + bytes([0])
+        arr_custom = enc_abi_str("dew.js.abi") + bytes(arr_abi)
+        arr_raw = work / "arr_agg.raw.wasm"
+        arr_raw.write_bytes(arr_base.read_bytes() + bytes([0]) + enc_uleb(len(arr_custom)) + arr_custom)
+
+        arr_py_dir = work / "arr_py"
+        arr_py_dir.mkdir()
+        subprocess.run(
+            [sys.executable, str(ROOT / "scripts/link_wasm_js.py"),
+             "--runtime-dew", str(compiler), str(arr_raw), str(arr_py_dir / "arr.mjs")],
+            cwd=ROOT, check=True, timeout=60,
+        )
+        arr_dew_dir = work / "arr_dew"
+        arr_dew_dir.mkdir()
+        subprocess.run(
+            [sys.executable, str(ROOT / "dew"), "link", "--target=wasm32-js",
+             "--compiler", str(compiler), str(arr_raw), "-o", str(arr_dew_dir / "arr.mjs")],
+            cwd=ROOT, check=True, timeout=60,
+        )
+        assert (arr_py_dir / "arr.mjs").read_text(encoding="utf-8") == (arr_dew_dir / "arr.mjs").read_text(encoding="utf-8")
+        assert (arr_py_dir / "arr.d.ts").read_text(encoding="utf-8") == (arr_dew_dir / "arr.d.ts").read_text(encoding="utf-8")
+        arr_verify = (
+            'import assert from "node:assert/strict";\n'
+            'import * as m from "./arr.mjs";\n'
+            'assert.deepEqual(m.echo_tuple([[1, -2, 3], 7]), [[1, -2, 3], 17]);\n'
+            'assert.deepEqual(m.echo_enum({ tag: "Empty" }), { tag: "Empty" });\n'
+            'const b = m.echo_enum({ tag: "Bytes", value: new Uint8Array([1, 2, 255]) });\n'
+            'assert.equal(b.tag, "Bytes");\n'
+            'assert.ok(b.value instanceof Uint8Array);\n'
+            'assert.deepEqual([...b.value], [1, 2, 255]);\n'
+            'assert.deepEqual(m.echo_enum({ tag: "Pair", values: [[10, -5], 41] }), { tag: "Pair", values: [[10, -5], 41] });\n'
+            'assert.deepEqual(m.echo_enum({ tag: "Named", nums: [1n, 9007199254740995n], code: 99 }), { tag: "Named", nums: [1n, 9007199254740995n], code: 99 });\n'
+        )
+        for out_dir in (arr_py_dir, arr_dew_dir):
+            subprocess.run(["wasm-validate", str(out_dir / "arr.wasm")], check=True)
+            (out_dir / "verify_arr.mjs").write_text(arr_verify, encoding="utf-8")
+            subprocess.run(["node", str(out_dir / "verify_arr.mjs")], cwd=out_dir, check=True, timeout=30)
+
 
 if __name__ == "__main__":
     main()

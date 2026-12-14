@@ -113,14 +113,19 @@ fn wasi_wait(pollable: U32) -> Unit {
     wasi_drop_poll(pollable);
 }
 
-// Wait for `pollable` up to `timeout_ms` (0 = block without timeout).
-// Returns true if `pollable` became ready, false if timed out.
-fn wasi2_wait_timeout(pollable: U32, timeout_ms: U32) -> Bool {
-    if timeout_ms == 0 {
-        wasi_wait(pollable);
-        return true;
-    }
-    let timer = wasi2_sub_duration(u32_pair(timeout_ms, 0) * 1000000u64);
+fn wasi2_effective_timeout_ns(timeout_ms: U32) -> U64 {
+    let eff_ms = if timeout_ms == 0 { 30000u32 } else { timeout_ms };
+    u32_pair(eff_ms, 0) * 1000000u64
+}
+
+fn wasi2_deadline_from_ms(timeout_ms: U32) -> U64 {
+    let dur = wasi2_effective_timeout_ns(timeout_ms);
+    let now = wasi2_mono_now();
+    if now > 18446744073709551615u64 - dur { 18446744073709551615u64 } else { now + dur }
+}
+
+fn wasi2_wait_duration_ns(pollable: U32, duration_ns: U64) -> Bool {
+    let timer = wasi2_sub_duration(duration_ns);
     let ret = wasi2_big_ret();
     let list_ptr = u32_low(ret) + 64;
     raw_store32(u32_pair(list_ptr, 0), pollable);
@@ -139,6 +144,21 @@ fn wasi2_wait_timeout(pollable: U32, timeout_ms: U32) -> Bool {
     wasi_drop_poll(timer);
     wasi_drop_poll(pollable);
     ready
+}
+
+fn wasi2_wait_deadline(pollable: U32, deadline_ns: U64) -> Bool {
+    let now = wasi2_mono_now();
+    if now >= deadline_ns {
+        wasi_drop_poll(pollable);
+        return false;
+    }
+    wasi2_wait_duration_ns(pollable, deadline_ns - now)
+}
+
+// Wait for `pollable` up to `timeout_ms` (0 = default 30_000 ms, matching Linux/macOS/Windows).
+// Returns true if `pollable` became ready, false if timed out.
+fn wasi2_wait_timeout(pollable: U32, timeout_ms: U32) -> Bool {
+    wasi2_wait_duration_ns(pollable, wasi2_effective_timeout_ns(timeout_ms))
 }
 
 fn wasi2_decode_sockaddr_result(addr_base: Address, out: Address) -> Bool {
@@ -313,27 +333,47 @@ fn net_plat_set_timeout(row: Address, read_ms: U32, write_ms: U32) -> I32 {
     0
 }
 
+fn wasi2_tcp_read_deadline(row: Address, out: Address, count: U32, deadline_ns: U64) -> I32 {
+    if raw_load32(row + 12) != 3 { return -12; }
+    if count == 0 { return 0; }
+    let input = raw_load32(row + 4);
+    let result = wasi_socket_result();
+    var empty_reads = 0u32;
+    while empty_reads < 64 {
+        if !wasi2_wait_deadline(wasi2_input_sub(input), deadline_ns) { return -4; } // TimedOut
+        wasi2_cabi_begin(u32_low(out), count);
+        wasi_stream_read(input, u32_pair(count, 0), u32_low(result));
+        wasi2_cabi_end();
+        if raw_load8(result) != 0 {
+            if raw_load8(result + 4) == 1 { return 0; } // closed
+            wasi_drop_stream_error(raw_load32(result + 8));
+            return -10;
+        }
+        let received = raw_load32(result + 8);
+        if received > count { return -10; }
+        if received != 0 {
+            let ptr = raw_load32(result + 4);
+            if ptr != u32_low(out) { memcpy(out, u32_pair(ptr, 0), u32_pair(received, 0)); }
+            return net_i32_from_bits(received);
+        }
+        empty_reads = empty_reads + 1;
+    }
+    -10
+}
+
 fn net_plat_tcp_read(row: Address, out: Address, count: U32) -> I32 {
     if raw_load32(row + 12) != 3 { return -12; }
     if count == 0 { return 0; }
-    let timeout_ms = raw_load32(row + 48);
-    if timeout_ms != 0 {
-        let input = raw_load32(row + 4);
-        if !wasi2_wait_timeout(wasi2_input_sub(input), timeout_ms) { return -4; } // TimedOut
-    }
-    let got = tcp_read(row, out, count);
-    if got > count { return -10; }
-    net_i32_from_bits(got)
+    let deadline = wasi2_deadline_from_ms(raw_load32(row + 48));
+    wasi2_tcp_read_deadline(row, out, count, deadline)
 }
 
 fn net_plat_tcp_write(row: Address, input: Address, count: U32) -> I32 {
     if raw_load32(row + 12) != 3 { return -12; }
     if count == 0 { return 0; }
     let timeout_ms = raw_load32(row + 52);
-    if timeout_ms != 0 {
-        let output = raw_load32(row + 8);
-        if !wasi2_wait_timeout(wasi2_output_sub(output), timeout_ms) { return -4; } // TimedOut
-    }
+    let output = raw_load32(row + 8);
+    if !wasi2_wait_timeout(wasi2_output_sub(output), timeout_ms) { return -4; } // TimedOut
     let wrote = tcp_write(row, input, count);
     if wrote == 0 || wrote > count { return -7; }
     net_i32_from_bits(wrote)
@@ -399,30 +439,8 @@ fn tcp_port(socket: Address) -> U32 {
 }
 
 fn tcp_read(socket: Address, out: Address, count: U32) -> U32 {
-    if raw_load32(socket + 12) != 3 { return 4294967295u32; }
-    if count == 0 { return 0; }
-    let input = raw_load32(socket + 4);
-    let result = wasi_socket_result();
-    var empty_reads = 0u32;
-    while empty_reads < 64 {
-        wasi2_cabi_begin(u32_low(out), count);
-        wasi_stream_read(input, u32_pair(count, 0), u32_low(result));
-        wasi2_cabi_end();
-        if raw_load8(result) != 0 {
-            if raw_load8(result + 4) == 1 { return 0; } // closed
-            wasi_drop_stream_error(raw_load32(result + 8));
-            return 4294967295u32;
-        }
-        let received = raw_load32(result + 8);
-        if received > count { return 4294967295u32; }
-        if received != 0 {
-            let ptr = raw_load32(result + 4);
-            if ptr != u32_low(out) { memcpy(out, u32_pair(ptr, 0), u32_pair(received, 0)); }
-            return received;
-        }
-        empty_reads = empty_reads + 1;
-    }
-    4294967295u32
+    let res = wasi2_tcp_read_deadline(socket, out, count, wasi2_deadline_from_ms(0u32));
+    if res < 0 { 4294967295u32 } else { i32_bits(res) }
 }
 
 fn tcp_write(socket: Address, input: Address, count: U32) -> U32 {
@@ -532,6 +550,7 @@ fn net_plat_udp_send_to(row: Address, data: Address, count: U32, addr: Address) 
     let out_stream = raw_load32(row + 8);
     let ret = wasi2_big_ret();
     let timeout_ms = raw_load32(row + 52);
+    let deadline = wasi2_deadline_from_ms(timeout_ms);
     // Build single outgoing-datagram (44 bytes) at ret + 128
     let dgram = ret + 128;
     memset(dgram, 0, 44);
@@ -578,7 +597,7 @@ fn net_plat_udp_send_to(row: Address, data: Address, count: U32, addr: Address) 
                 return net_i32_from_bits(count);
             }
         }
-        if !wasi2_wait_timeout(wasi2_udp_out_sub(out_stream), timeout_ms) { return -4; }
+        if !wasi2_wait_deadline(wasi2_udp_out_sub(out_stream), deadline) { return -4; }
     }
     -3
 }
@@ -587,6 +606,7 @@ fn net_plat_udp_recv_from(row: Address, out: Address, max_bytes: U32, addr_out: 
     if raw_load32(row + 12) != 7 { return -6; }
     let in_stream = raw_load32(row + 4);
     let timeout_ms = raw_load32(row + 48);
+    let deadline = wasi2_deadline_from_ms(timeout_ms);
     let page = checked_take_scratch(131072);
     if page == 0 { return -8; }
     let ret = wasi2_big_ret();
@@ -614,7 +634,7 @@ fn net_plat_udp_recv_from(row: Address, out: Address, max_bytes: U32, addr_out: 
                 break;
             }
         }
-        if !wasi2_wait_timeout(wasi2_udp_in_sub(in_stream), timeout_ms) {
+        if !wasi2_wait_deadline(wasi2_udp_in_sub(in_stream), deadline) {
             res = -4; // TimedOut
             break;
         }
