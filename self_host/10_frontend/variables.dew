@@ -120,6 +120,60 @@ fn abort_branch_mutables(tape: Words, module: Words, frame: U32) -> Unit {
     }
 }
 
+fn make_phi(tape: Words, module: Words, block: U32, ty: U32) -> U32 {
+    if repr_type(module, ty) == TY_STR_VIEW {
+        let p_phi = value_node(tape, OP_PHI, 0, block, span_ptr_type(module));
+        let l_phi = value_node(tape, OP_PHI, 0, block, TY_U32);
+        let node = value_node(tape, OP_SPAN_MAKE, p_phi, l_phi, ty);
+        return node;
+    }
+    value_node(tape, OP_PHI, 0, block, ty)
+}
+
+fn set_phi_block(tape: Words, phi: U32, block: U32) -> Unit {
+    if tape[phi] == OP_SPAN_MAKE {
+        tape[tape[phi + 1] + 2] = block;
+        tape[tape[phi + 2] + 2] = block;
+        return;
+    }
+    tape[phi + 2] = block;
+}
+
+fn kill_phi(tape: Words, phi: U32) -> Unit {
+    if tape[phi] == OP_SPAN_MAKE {
+        tape[tape[phi + 1]] = OP_TOMBSTONE;
+        tape[tape[phi + 2]] = OP_TOMBSTONE;
+    }
+    tape[phi] = OP_TOMBSTONE;
+}
+
+fn relocate_phi_single(tape: Words, old_phi: U32, join: U32) -> U32 {
+    let new_phi = value_node(tape, OP_PHI, tape[old_phi + 1], join, tape[old_phi + 6]);
+    tape[new_phi + 5] = tape[old_phi + 5];
+    var mv = tape[old_phi + 1];
+    while mv != 0 {
+        tape[mv + 6] = new_phi;
+        mv = tape[mv + 5];
+    }
+    tape[old_phi] = OP_TOMBSTONE;
+    tape[old_phi + 1] = 0;
+    tape[old_phi + 2] = 0;
+    tape[old_phi + 5] = 0;
+    new_phi
+}
+
+fn relocate_phi(tape: Words, old_phi: U32, join: U32) -> U32 {
+    if tape[old_phi] == OP_SPAN_MAKE {
+        let new_p = relocate_phi_single(tape, tape[old_phi + 1], join);
+        let new_l = relocate_phi_single(tape, tape[old_phi + 2], join);
+        let node = value_node(tape, OP_SPAN_MAKE, new_p, new_l, tape[old_phi + 6]);
+        tape[node + 3] = tape[old_phi + 3];
+        tape[old_phi] = OP_TOMBSTONE;
+        return node;
+    }
+    relocate_phi_single(tape, old_phi, join)
+}
+
 fn join_branch_mutables(tape: Words, module: Words, frame: U32, yes: U32, no: U32, block: U32) -> Unit {
     if frame == 0 { return; }
     let parent = tape[frame + 1];
@@ -140,7 +194,7 @@ fn join_branch_mutables(tape: Words, module: Words, frame: U32, yes: U32, no: U3
             if parent != 0 { log_branch_mutable(tape, parent, binding, entry); }
             tape[binding + 3] = right;
         } else if left != right {
-            let phi = value_node(tape, OP_PHI, 0, block, tape[left + 6]);
+            let phi = make_phi(tape, module, block, tape[left + 6]);
             edge_move(tape, yes, phi, left);
             edge_move(tape, no, phi, right);
             if parent != 0 { log_branch_mutable(tape, parent, binding, entry); }
@@ -167,6 +221,9 @@ fn parse_assignment(bounds: U64, name: U64, nesting: U32, module: Words, caller:
     let value = expression(u32_pair(u32_high(equals), limit), pack_expression_mode(module, 1, ty), nesting, module, caller, tape);
     if u32_high(value) == 4294967295u32 { return value; }
     var node = u32_low(value);
+    if node > 1 && ty == TY_STR_VIEW && tape[node + 6] != TY_STR_VIEW && can_coerce_to_str_view(tape[node + 6]) {
+        node = coerce_to_str_view(tape, module, caller, node);
+    }
     if node <= 1 || tape[node + 6] != ty { return expression_diagnostic(module, u32_high(equals), 0, 214); }
     if shape_has_owned_array_ty(module, ty) {
         let u = unalias(tape, node);
@@ -214,7 +271,7 @@ fn switch_arm(tape: Words, snapshot: U32) -> U32 {
 
 // A move (36) belongs to an edge and a phi. The edge's list is doubly linked
 // so inputs are read in declaration order and destinations written in reverse.
-fn edge_move(tape: Words, edge: U32, phi: U32, value: U32) -> U32 {
+fn edge_move_single(tape: Words, edge: U32, phi: U32, value: U32) -> U32 {
     let move = value_node(tape, 36, value, 0, phi);
     let tail = tape[edge + 5];
     if tail == 0 { tape[edge + 3] = move; }
@@ -227,6 +284,17 @@ fn edge_move(tape: Words, edge: U32, phi: U32, value: U32) -> U32 {
     0
 }
 
+fn edge_move(tape: Words, edge: U32, phi: U32, value: U32) -> U32 {
+    if tape[phi] == OP_SPAN_MAKE {
+        let cur = unalias(tape, value);
+        if tape[cur + 3] != 0 { tape[phi + 3] = 1; }
+        edge_move_single(tape, edge, tape[phi + 1], tape[cur + 1]);
+        edge_move_single(tape, edge, tape[phi + 2], tape[cur + 2]);
+        return 0;
+    }
+    edge_move_single(tape, edge, phi, value)
+}
+
 fn join_mutables(tape: Words, snapshot: U32, yes: U32, no: U32, block: U32) -> U32 {
     var item = snapshot;
     while item != 0 {
@@ -235,7 +303,14 @@ fn join_mutables(tape: Words, snapshot: U32, yes: U32, no: U32, block: U32) -> U
         let right = tape[binding + 3];
         if no == 0 { tape[binding + 3] = left; }
         else if yes != 0 && left != right {
-            let phi = value_node(tape, OP_PHI, 0, block, tape[left + 6]);
+            let lcur = unalias(tape, left);
+            let phi = if tape[lcur] == OP_SPAN_MAKE {
+                let p_phi = value_node(tape, OP_PHI, 0, block, tape[tape[lcur + 1] + 6]);
+                let l_phi = value_node(tape, OP_PHI, 0, block, TY_U32);
+                value_node(tape, OP_SPAN_MAKE, p_phi, l_phi, tape[lcur + 6])
+            } else {
+                value_node(tape, OP_PHI, 0, block, tape[left + 6])
+            };
             edge_move(tape, yes, phi, left);
             edge_move(tape, no, phi, right);
             tape[binding + 3] = phi;

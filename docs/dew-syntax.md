@@ -906,12 +906,43 @@ aggregate fields. They are rejected at foreign and exported ABI boundaries.
 array length is part of its type. A contextual list such as `[0, 255]` may
 construct a fixed byte array when `[U8; 2]` is expected.
 
-`.len` returns the byte count and `value[index]` returns `U8`. Mutation is not
-supported. `null` represents an absent byte sequence; without an expected
-fixed-array type it is a null `String`. Equality and inequality on byte
-sequences are defined only when one operand is `null`; there is no content
-comparison operator. Length or indexing on `null`, and out-of-range indexing,
-trap.
+`.len` and `.length` both return the byte count (`U32`), and `value[index]`
+returns `U8`. Mutation is not supported. `null` represents an absent byte
+sequence; without an expected fixed-array type it is a null `String`. Equality
+and inequality on byte sequences are defined only when one operand is `null`;
+there is no content comparison operator. Length or indexing on `null`, and
+out-of-range indexing, trap.
+
+### 3.8 Read-only byte views (`StrView`)
+
+`StrView` is a first-class, non-owning, read-only byte/UTF-8 view scalarized on
+the SSA tape to a `(ptr, len)` pair (zero heap allocation, zero scratch slots).
+It unifies `String`, `[U8; N]`, `Array<U8>`, and `&Array<U8>` at API boundaries:
+
+- **Implicit coercions:** `String`, `[U8; N]`, `Array<U8>`, and `&Array<U8>`
+  implicitly coerce to `StrView` in function arguments, `let`/`var` bindings,
+  assignments, `if`/`else`/`match` arms, `return`/`guard` values, struct/enum/tuple
+  constructors, and `Array<StrView>` literals/pushes/stores. Coercing a `null`
+  `String` produces an empty `StrView` (`len == 0`). Implicit coercion targets
+  `StrView` directly and never bypasses nominal or `opaque` thin newtypes
+  wrapping `StrView`.
+- **Operations:** `.len` and `.length` return `U32`, `v[index]` returns `U8`
+  with deterministic bounds checking (trap exit 70 on OOB), `v.slice(start, end)`
+  returns a sub-`StrView` (also available directly on `String`, `[U8; N]`,
+  `Array<U8>`, and `&Array<U8>`; traps if `start > end` or `end > len`), and
+  `for b in v` iterates bytes. `StrView` values are immutable (`v[i] = ...` is
+  a compile-time error).
+- **Storage & collections:** `StrView` can be stored in structs, enums
+  (`Option<StrView>`), tuples, thin newtypes, and `Array<StrView>` (providing
+  O(1) random access over many slices with a single scratch slot).
+- **Lifetime & aliasing:** `StrView` snapshots `(ptr, len)` at creation time;
+  do not read from a `StrView` after mutating/growing/clearing the backing
+  `Array<U8>` it borrows. Returning a `StrView` (or an aggregate containing one)
+  that borrows a local `Array<U8>`, or storing a local-origin `StrView` into a
+  caller-owned `&Struct` or `&Array<StrView>`, is rejected at compile time.
+  Views borrowing `String`, `[U8; N]`, or caller-provided `StrView`/`&Array<U8>`
+  parameters may be returned freely. Like `&T`, `StrView` is rejected at C/Wasm
+  foreign and exported ABI boundaries (and in `fn_ptr`).
 
 ## 4. Bindings, blocks, and evaluation
 

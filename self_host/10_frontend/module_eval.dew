@@ -160,6 +160,7 @@ fn ns_builtin_name_for_scalar(ty: U32) -> String {
         14, 18 => "USize"
         15, 19 => "ISize"
         16 => "String"
+        17 => "StrView"
         32 => "V128"
         33 => "I8x16"
         34 => "U8x16"
@@ -187,6 +188,7 @@ fn ns_canonical_builtin_source(first: U32, stop: U32) -> String {
     let vec = vector_spelling(first, stop);
     if vec != 0 { return ns_builtin_name_for_scalar(vec); }
     if string_spelling(first, stop) { return "String"; }
+    if str_view_spelling(first, stop) { return "StrView"; }
     if array_spelling(first, stop) { return "Array"; }
     null
 }
@@ -971,14 +973,82 @@ fn runtime_array_binding(module: Words, row: U32) -> Bool {
         host_name_starts(module[row + 7], module[row + 16], "ds_")
 }
 
+fn fn_span_param_mask(module: Words, row: U32) -> U32 {
+    let info = module_info(module);
+    let cap = module[info + MOD_INFO_SPAN_PARAM_CAP];
+    if cap == 0 || row == 0 { return 0; }
+    let base = module[info + MOD_INFO_SPAN_PARAM_HASH];
+    let mask = cap - 1;
+    var slot = ((row * BINDING_SALT_PRIME) ^ (row >> 16)) & mask;
+    while true {
+        let at = base + slot * 2;
+        let key = module[at];
+        if key == 0 { return 0; }
+        if key == row { return module[at + 1]; }
+        slot = (slot + 1) & mask;
+    }
+    0
+}
+
+fn grow_span_param_hash(module: Words, info: U32) -> Unit {
+    let old_base = module[info + MOD_INFO_SPAN_PARAM_HASH];
+    let old_cap = module[info + MOD_INFO_SPAN_PARAM_CAP];
+    let new_cap = if old_cap == 0 { 32u32 } else { old_cap * 2 };
+    let new_base = module.length;
+    append_zero_words(module, new_cap * 2);
+    let mask = new_cap - 1;
+    var i = 0u32;
+    while i < old_cap {
+        let key = module[old_base + i * 2];
+        if key != 0 {
+            var slot = ((key * BINDING_SALT_PRIME) ^ (key >> 16)) & mask;
+            while module[new_base + slot * 2] != 0 { slot = (slot + 1) & mask; }
+            module[new_base + slot * 2] = key;
+            module[new_base + slot * 2 + 1] = module[old_base + i * 2 + 1];
+        }
+        i = i + 1;
+    }
+    module[info + MOD_INFO_SPAN_PARAM_HASH] = new_base;
+    module[info + MOD_INFO_SPAN_PARAM_CAP] = new_cap;
+}
+
+fn set_fn_span_param_mask(module: Words, row: U32, span_mask: U32) -> Unit {
+    if span_mask == 0 || row == 0 { return; }
+    let info = module_info(module);
+    if module[info + MOD_INFO_SPAN_PARAM_CAP] == 0 { grow_span_param_hash(module, info); }
+    var cap = module[info + MOD_INFO_SPAN_PARAM_CAP];
+    var base = module[info + MOD_INFO_SPAN_PARAM_HASH];
+    var used = 0u32;
+    var j = 0u32;
+    while j < cap {
+        if module[base + j * 2] != 0 { used = used + 1; }
+        j = j + 1;
+    }
+    if (used + 1) * 2 > cap {
+        grow_span_param_hash(module, info);
+        cap = module[info + MOD_INFO_SPAN_PARAM_CAP];
+        base = module[info + MOD_INFO_SPAN_PARAM_HASH];
+    }
+    let mask = cap - 1;
+    var slot = ((row * BINDING_SALT_PRIME) ^ (row >> 16)) & mask;
+    while true {
+        let at = base + slot * 2;
+        let key = module[at];
+        if key == 0 || key == row {
+            module[at] = row;
+            module[at + 1] = span_mask;
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
 fn resolve_parameter_types(module: Words, row: U32) -> U32 {
-    let table = module.length;
     let limit = module[row + 13];
     let arity = module[row + 2];
     let context = routine_type_context(module, row);
-    module[row + 19] = table;
-    var reserve = 0u32;
-    while reserve < arity { module.push(0); reserve = reserve + 1; }
+    let raw_types: Array<U32> = [];
+    var has_span = false;
     var cursor = module[row + 12];
     var index = 0u32;
     while index < arity {
@@ -986,18 +1056,83 @@ fn resolve_parameter_types(module: Words, row: U32) -> U32 {
         let colon = scan_range(u32_high(name), limit);
         let ty = require_type_layout(module, resolve_type_range(u32_high(colon), limit, module, context, 0, module));
         if u32_high(ty) == 4294967295u32 { return u32_low(ty) + 1; }
-        let boundary_ok = boundary_exposed_type(module, u32_low(ty));
+        let pty = u32_low(ty);
+        let boundary_ok = boundary_exposed_type(module, pty);
         if !boundary_ok && (module[row + MOD_FN_KIND] == MOD_KIND_EXTERN || (module[row + MOD_FN_SIG_FLAGS] & MOD_FLAG_EXPOSED) != 0) {
-            // Standard-library runtime shims accept checked array borrows as U64.
-            if module[row + MOD_FN_KIND] != MOD_KIND_EXTERN || !(element_reference(u32_low(ty)) || array_view(u32_low(ty))) || !runtime_array_binding(module, row) {
+            // Standard-library runtime shims accept checked array borrows as U64 and StrView as (ptr, len).
+            let span_rt_ok = repr_type(module, pty) == TY_STR_VIEW && target_is_64bit(module);
+            if module[row + MOD_FN_KIND] != MOD_KIND_EXTERN || !(element_reference(pty) || array_view(pty) || span_rt_ok) || !runtime_array_binding(module, row) {
                 return u32_low(name) + 1;
             }
         }
-        module[table + index] = u32_low(ty);
+        if repr_type(module, pty) == TY_STR_VIEW { has_span = true; }
+        raw_types.push(pty);
         cursor = u32_high(scan_range(u32_high(ty), limit));
         index = index + 1;
     }
+    if !has_span {
+        if returns_via_sret(module, module[row + MOD_FN_RETURN_TYPE]) && arity >= 32 {
+            return module[row] + 1;
+        }
+        let table = module.length;
+        module[row + 19] = table;
+        index = 0;
+        while index < arity {
+            module.push(raw_types[index]);
+            index = index + 1;
+        }
+        return 0;
+    }
+    let abi_types: Array<U32> = [];
+    let span_raw_types: Array<U32> = [];
+    var span_mask = 0u32;
+    let ptr_ty = span_ptr_type(module);
+    let max_abi = if returns_via_sret(module, module[row + MOD_FN_RETURN_TYPE]) { 31u32 } else { 32u32 };
+    index = 0;
+    while index < arity {
+        let pty = raw_types[index];
+        if repr_type(module, pty) == TY_STR_VIEW {
+            if abi_types.length + 2 > max_abi { return module[row] + 1; }
+            span_mask = span_mask | (1u32 << abi_types.length);
+            abi_types.push(ptr_ty);
+            abi_types.push(TY_U32);
+            span_raw_types.push(pty);
+        } else {
+            if abi_types.length + 1 > max_abi { return module[row] + 1; }
+            abi_types.push(pty);
+        }
+        index = index + 1;
+    }
+    let abi_arity_n = abi_types.length;
+    let table = module.length;
+    module[row + 19] = table;
+    index = 0;
+    while index < abi_arity_n {
+        module.push(abi_types[index]);
+        index = index + 1;
+    }
+    index = 0;
+    while index < span_raw_types.length {
+        module.push(span_raw_types[index]);
+        index = index + 1;
+    }
+    module[row + MOD_FN_ARITY] = abi_arity_n;
+    // Mark all 6 packed signature slots as deferred (7) so parameter_type always reads MOD_FN_FULL_PARAMS.
+    module[row + MOD_FN_SIG_FLAGS] = (module[row + MOD_FN_SIG_FLAGS] & 0xFFFC_0000u32) | 0x0003_FFFFu32 | MOD_FLAG_DEFERRED_PARAMS;
+    set_fn_span_param_mask(module, row, span_mask);
     0
+}
+
+fn span_param_nominal_type(module: Words, row: U32, abi_idx: U32) -> U32 {
+    let sm = fn_span_param_mask(module, row);
+    let below = if abi_idx == 0 { 0u32 } else { sm & ((1u32 << abi_idx) - 1) };
+    var k = 0u32;
+    var b = below;
+    while b != 0 {
+        b = b & (b - 1);
+        k = k + 1;
+    }
+    module[module[row + 19] + module[row + MOD_FN_ARITY] + k]
 }
 
 fn parameter_type(module: Words, row: U32, ordinal: U32) -> U32 {
@@ -1013,8 +1148,9 @@ fn target_parameter_limit(target: U32) -> U32 {
 
 fn excess_parameter_span(module: Words, row: U32, reg_limit: U32, result_ty: U32) -> U64 {
     let arity = module[row + 2];
-    let first_excess = if is_aggregate_repr(module, result_ty) { reg_limit - 1 } else { reg_limit };
+    let first_excess = if returns_via_sret(module, result_ty) { reg_limit - 1 } else { reg_limit };
     if first_excess >= arity { return u32_pair(module[row], module[row + 1]); }
+    let sm = fn_span_param_mask(module, row);
     let limit = module[row + 13];
     var cursor = module[row + 12];
     var param_index = 0u32;
@@ -1025,14 +1161,15 @@ fn excess_parameter_span(module: Words, row: U32, reg_limit: U32, result_ty: U32
         let tok = scan_range(cursor, limit);
         let tag = token_tag(tok);
         if tag == 0 { break; }
-        if param_index == first_excess && excess_start == 0 { excess_start = u32_low(tok); }
+        let span_width = if (sm & (1u32 << param_index)) != 0 { 2u32 } else { 1u32 };
+        if param_index + span_width > first_excess && excess_start == 0 { excess_start = u32_low(tok); }
         if tag == 40 || tag == 91 || tag == 60 {
             nesting = nesting + 1;
         } else if tag == 41 || tag == 93 || tag == 62 {
             let width = if tag == 62 { u32_high(tok) - u32_low(tok) } else { 1u32 };
             nesting = if nesting >= width { nesting - width } else { 0u32 };
         } else if tag == 44 && nesting == 0 {
-            param_index = param_index + 1;
+            param_index = param_index + span_width;
             cursor = u32_high(tok);
             continue;
         }
@@ -2242,8 +2379,10 @@ fn wasm_vec_simd_enabled(module: Words) -> Bool {
 }
 
 fn wasm_imports_rt_memory(module: Words) -> Bool {
+    let info = module_info(module);
+    if (module[info + MOD_INFO_RUNTIME_FLAGS_HI] & (16u32 | 32u32)) != 0u32 { return true; }
     if !wasm_vec_simd_enabled(module) { return false; }
-    let low = module[module_info(module)];
+    let low = module[info];
     (low & (157184u32 | 31457280u32)) != 0u32
 }
 
@@ -2280,6 +2419,7 @@ fn boundary_exposed_type(module: Words, ty: U32) -> Bool {
 
 fn exposed_function(module: Words, row: U32) -> Bool {
     if module[row + MOD_FN_KIND] != MOD_KIND_PUB || !boundary_exposed_type(module, module[row + MOD_FN_RETURN_TYPE]) { return false; }
+    if fn_span_param_mask(module, row) != 0 { return false; }
     if is_aggregate_repr(module, module[row + MOD_FN_RETURN_TYPE]) && module[row + MOD_FN_ARITY] == 6 &&
         !wasm_freestanding_sret_type(module, module[row + MOD_FN_RETURN_TYPE]) { return false; }
     if module[module_info(module) + MOD_INFO_TEST_BUILD] != 0 && !special_entry_function(module, row) && ns_fn_type_span(module, row) == 0 {
@@ -2352,6 +2492,10 @@ fn parse_binding(first: U32, limit: U32, nesting: U32, module: Words, row: U32, 
     let semicolon = token_tag(tail) == 59;
     if !semicolon && !line_before(u32_high(value), tail) { return expression_error(u32_low(tail)); }
     var node = u32_low(value);
+    if node > 1 && expected == TY_STR_VIEW &&
+        tape[node + 6] != TY_STR_VIEW && can_coerce_to_str_view(tape[node + 6]) {
+        node = coerce_to_str_view(tape, module, row, node);
+    }
     if node <= 1 || (expected != 0 && tape[node + 6] != expected) { return expression_error(u32_low(symbol)); }
     if shape_has_owned_array_ty(module, tape[node + 6]) {
         let u = unalias(tape, node);
@@ -2403,8 +2547,29 @@ fn parse_body(row: U32, module: Words, nesting: U32, tape: Words, facts: U32) ->
     let result_type = module[row + 18];
     let fs_sret = wasm_freestanding_sret_type(module, result_type);
     let param_shift = if fs_sret { 1u32 } else { 0u32 };
+    let span_mask = fn_span_param_mask(module, row);
     while parameter < arity {
         let start = cursor;
+        if (span_mask & (1u32 << parameter)) != 0 {
+            let p_ty = parameter_type(module, row, parameter);
+            let l_ty = parameter_type(module, row, parameter + 1);
+            let p_val = if (exact & (1u32 << parameter)) != 0 {
+                let slot = facts + 3 + 2 * parameter;
+                constant_node(tape, p_ty, u32_pair(module[slot], module[slot + 1]))
+            } else { value_node(tape, OP_PARAM, parameter + param_shift, 0, p_ty) };
+            let l_val = if (exact & (1u32 << (parameter + 1))) != 0 {
+                let slot = facts + 3 + 2 * (parameter + 1);
+                constant_node(tape, l_ty, u32_pair(module[slot], module[slot + 1]))
+            } else { value_node(tape, OP_PARAM, parameter + 1 + param_shift, 0, l_ty) };
+            let raw_span_val = make_span_node(tape, p_val, l_val, false);
+            let nom_ty = span_param_nominal_type(module, row, parameter);
+            let span_val = if nom_ty != TY_STR_VIEW { rebrand_value(tape, raw_span_val, nom_ty) } else { raw_span_val };
+            if checked_entry != 0 { param_nodes.push(p_val); param_nodes.push(l_val); }
+            cursor = bind_parameter(start, parameter_stop, span_val, module, tape);
+            if cursor == 4294967295u32 { return expression_error(start); }
+            parameter = parameter + 2;
+            continue;
+        }
         let ty = parameter_type(module, row, parameter);
         let eff_ty = repr_type(module, ty);
         let op = if narrow_int_type(eff_ty) { 15u32 } else { 1u32 };
@@ -2422,7 +2587,7 @@ fn parse_body(row: U32, module: Words, nesting: U32, tape: Words, facts: U32) ->
     let limit = module[row + 5];
     let start = module[row + 4];
     if fs_sret { tape[4] = value_node(tape, 1, 0, 0, result_type); }
-    else if is_aggregate_repr(module, result_type) { tape[4] = value_node(tape, 1, arity, 0, result_type); }
+    else if returns_via_sret(module, result_type) { tape[4] = value_node(tape, 1, arity, 0, result_type); }
     if checked_entry != 0 {
         let guarded_res = parse_guard_header_checked(tape, module, row, checked_entry, nesting);
         if u32_high(guarded_res) == 4294967295u32 { return guarded_res; }
@@ -2480,8 +2645,8 @@ fn record_body_effects(tape: Words, module: Words, caller: U32, target: U32, res
     var has_return = result != 0;
     let end = tape.length;
     let low_ops = (1u64 << 4) | (1u64 << 6) | (1u64 << 8) | (7u64 << 12) |
-        (3u64 << 19) | (1u64 << 23) | (1u64 << 25) | (1u64 << 28) | (7u64 << 30) |
-        (1u64 << 34) | (15u64 << 40) | (1u64 << 47) | (1u64 << 56);
+        (3u64 << 19) | (1u64 << 23) | (1u64 << 25) | (1u64 << 28) | (31u64 << 30) |
+        (15u64 << 40) | (1u64 << 47) | (1u64 << 56);
     let native_target = (target & 3) != 0;
     let comparisons = if native_target { 4095u64 << 27 } else { 0u64 }; // opcodes 91..102
     let above = if native_target { 146u32 } else { 600u32 };
@@ -2507,13 +2672,21 @@ fn record_body_effects(tape: Words, module: Words, caller: U32, target: U32, res
                 else if service == SVC_ARRAY_PUSH_WORDS { byte_flags = byte_flags | 512u32; }
                 else if service == SVC_ARRAY_GET_WORDS { byte_flags = byte_flags | 1024u32; }
                 else if service == SVC_ARRAY_SET_WORDS { byte_flags = byte_flags | 2048u32; }
+                else if service == SVC_ARRAY_SLOT {
+                    let info_sp = module_info(module);
+                    module[info_sp + MOD_INFO_SPAN_PROBE_FLAGS] = module[info_sp + MOD_INFO_SPAN_PROBE_FLAGS] | 16u32;
+                }
+                else if service == SVC_VIEW_SLOT {
+                    let info_vp = module_info(module);
+                    module[info_vp + MOD_INFO_SPAN_PROBE_FLAGS] = module[info_vp + MOD_INFO_SPAN_PROBE_FLAGS] | 32u32;
+                }
             }
             if op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS || (op >= OP_GUARD_ZERO && op <= OP_GUARD_TRUE) || op == OP_TRAP || packed_mem_op(op) { byte_flags = byte_flags | 1u32; }
             if packed_mem_op(op) {
                 let p_arr = tape[tape[row + 2] + 1];
                 flags = flags | packed_mem_runtime_flags(op, tape[p_arr + 6], target);
             }
-            if op == OP_BYTES_LEN || op == OP_BYTES_LOAD8 { byte_flags = byte_flags | 2u32; }
+            if op == OP_BYTES_LEN || op == OP_BYTES_LOAD8 || op == OP_BYTES_ADDR { byte_flags = byte_flags | 2u32; }
             if op == OP_OBJECT_REGION && region_live(tape, row) { byte_flags = byte_flags | 4u32; }
             if op == OP_OBJECT_ALLOC && (first & 512) != 0 { byte_flags = byte_flags | 8u32; }
             if op == OP_BLACK_BOX || (op >= OP_FP_EFFECT_FIRST && native_fp_effect(tape, row, op, target)) { byte_flags = byte_flags | 16u32; }
@@ -3749,8 +3922,8 @@ fn collect_body_effects_par(tape: Words, module: Words, caller_target: U64, resu
     var has_return = result != 0;
     let end = tape.length;
     let low_ops = (1u64 << 4) | (1u64 << 6) | (1u64 << 8) | (7u64 << 12) |
-        (3u64 << 19) | (1u64 << 23) | (1u64 << 25) | (1u64 << 28) | (7u64 << 30) |
-        (1u64 << 34) | (15u64 << 40) | (1u64 << 47) | (1u64 << 56);
+        (3u64 << 19) | (1u64 << 23) | (1u64 << 25) | (1u64 << 28) | (31u64 << 30) |
+        (15u64 << 40) | (1u64 << 47) | (1u64 << 56);
     let native_target = (target & TARGET_ARCH_MASK) != 0;
     let comparisons = if native_target { 4095u64 << 27 } else { 0u64 };
     let above = if native_target { OP_F32_ADD } else { OP_NATIVE_EFFECT_FIRST };
@@ -3776,13 +3949,15 @@ fn collect_body_effects_par(tape: Words, module: Words, caller_target: U64, resu
                 else if service == SVC_ARRAY_PUSH_WORDS { byte_flags = byte_flags | 512u32; }
                 else if service == SVC_ARRAY_GET_WORDS { byte_flags = byte_flags | 1024u32; }
                 else if service == SVC_ARRAY_SET_WORDS { byte_flags = byte_flags | 2048u32; }
+                else if service == SVC_ARRAY_SLOT { byte_flags = byte_flags | MOD_EFFECT_SLOT_PROBE; }
+                else if service == SVC_VIEW_SLOT { byte_flags = byte_flags | MOD_EFFECT_VIEW_PROBE; }
             }
             if op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS || (op >= OP_GUARD_ZERO && op <= OP_GUARD_TRUE) || op == OP_TRAP || packed_mem_op(op) { byte_flags = byte_flags | 1u32; }
             if packed_mem_op(op) {
                 let p_arr = tape[tape[row + 2] + 1];
                 flags = flags | packed_mem_runtime_flags(op, tape[p_arr + 6], target);
             }
-            if op == OP_BYTES_LEN || op == OP_BYTES_LOAD8 { byte_flags = byte_flags | 2u32; }
+            if op == OP_BYTES_LEN || op == OP_BYTES_LOAD8 || op == OP_BYTES_ADDR { byte_flags = byte_flags | 2u32; }
             if op == OP_OBJECT_REGION && region_live(tape, row) { byte_flags = byte_flags | 4u32; }
             if op == OP_OBJECT_ALLOC && (first & 512) != 0 { byte_flags = byte_flags | 8u32; }
             if op == OP_BLACK_BOX || (op >= OP_FP_EFFECT_FIRST && native_fp_effect(tape, row, op, target)) { byte_flags = byte_flags | 16u32; }
@@ -4286,8 +4461,14 @@ fn run_deferred_finishes(module: Words, defer_meta: Words, defer_tapes: Words) -
             pos = pos + 1;
             k = k + 1;
         }
+        let probe_bits = (byte_flags & (MOD_EFFECT_SLOT_PROBE | MOD_EFFECT_VIEW_PROBE)) >> 18;
+        if probe_bits != 0 {
+            let info_pb = module_info(module);
+            module[info_pb + MOD_INFO_SPAN_PROBE_FLAGS] = module[info_pb + MOD_INFO_SPAN_PROBE_FLAGS] | probe_bits;
+        }
+        let clean_byte_flags = byte_flags & (U32_MAX ^ (MOD_EFFECT_SLOT_PROBE | MOD_EFFECT_VIEW_PROBE));
         module[row + 14] = flags;
-        module[row + 22] = byte_flags | extra_22 |
+        module[row + 22] = clean_byte_flags | extra_22 |
             (module[row + 22] & (297795584u32 | DECL_PARAM_PAIR_CALL_BIT | DECL_BAD_DISTINCT_REF_BIT));
         if no_xmm != 0 { module[row + 15] = module[row + 15] | no_xmm; }
         k = 0;
@@ -4551,6 +4732,8 @@ fn index_symbols(module: Words, localities: Words, file_mod_buf: Words) -> U32 {
     module.push(256); module.push(256); module.push(256);
     // interprocedural extended return-fact hash table slots (info + 102 .. info + 103)
     module.push(0); module.push(0);
+    // StrView expanded parameter mask hash table slots + probe flags (info + 104 .. info + 106)
+    module.push(0); module.push(0); module.push(0);
     let mod_table_start = module.length;
     var fm_i = 0u32;
     while fm_i < file_mod_buf.length {
@@ -5258,7 +5441,8 @@ fn plan_reachability(module: Words, routines: Words) -> U32 {
     }
     if freestanding_module(module) { flags = 0; byte_flags = 0; }
     module[info] = flags;
-    module[info + MOD_INFO_RUNTIME_FLAGS_HI] = (byte_flags & 1) | ((byte_flags & 4) >> 1) | ((byte_flags & 3840) >> 1);
+    let span_probes = if freestanding_module(module) { 0u32 } else { module[info + MOD_INFO_SPAN_PROBE_FLAGS] };
+    module[info + MOD_INFO_RUNTIME_FLAGS_HI] = (byte_flags & 1) | ((byte_flags & 4) >> 1) | ((byte_flags & 3840) >> 1) | span_probes;
     module[info + MOD_INFO_BYTE_MEMORY] = byte_flags & 10;
     let services = runtime_flags(module);
     var index = runtime_index(services, 45);

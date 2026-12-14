@@ -549,10 +549,545 @@ fn byte_member(tape: Words, module: Words, owner: U32, field: U64) -> U64 {
     let stop = u32_high(field);
     let is_len = stop - first == 3 && source_byte(first) == 108 && source_byte(first + 1) == 101 &&
         source_byte(first + 2) == 110;
-    let is_length = (fixed_bytes(tape[owner + 6]) || fixed_array(tape[owner + 6])) &&
-        stop - first == 6 && feature_word(field, "length");
+    let is_length = stop - first == 6 && feature_word(field, "length");
     if !is_len && !is_length { return expression_error(first); }
     u32_pair(byte_length(tape, module, owner), stop)
+}
+
+fn is_slice_spelling(first: U32, stop: U32) -> Bool {
+    stop - first == 5 && source_byte(first) == 115 && source_byte(first + 1) == 108 &&
+        source_byte(first + 2) == 105 && source_byte(first + 3) == 99 && source_byte(first + 4) == 101
+}
+
+fn is_len_or_length_spelling(field: U64) -> Bool {
+    let first = u32_low(field);
+    let stop = u32_high(field);
+    let count = stop - first;
+    if count == 3 {
+        return source_byte(first) == 108 && source_byte(first + 1) == 101 && source_byte(first + 2) == 110;
+    }
+    count == 6 && feature_word(field, "length")
+}
+
+fn make_span_node(tape: Words, ptr: U32, len: U32, is_local: Bool) -> U32 {
+    let node = value_node(tape, OP_SPAN_MAKE, ptr, len, TY_STR_VIEW);
+    if is_local {
+        tape[node + 3] = 1;
+        tape[6] = tape[6] | TAPE_FLAG_LOCAL_SPAN;
+    }
+    node
+}
+
+fn span_ptr(tape: Words, value: U32) -> U32 {
+    let cur = unalias(tape, value);
+    tape[cur + 1]
+}
+
+fn span_len(tape: Words, value: U32) -> U32 {
+    let cur = unalias(tape, value);
+    tape[cur + 2]
+}
+
+fn span_is_local(tape: Words, value: U32) -> Bool {
+    let cur = unalias(tape, value);
+    cur >= TAPE_FIRST_ROW && tape[cur] == OP_SPAN_MAKE && tape[cur + 3] != 0
+}
+
+fn can_coerce_to_str_view(ty: U32) -> Bool {
+    ty == TY_STR_VIEW || ty == TY_STRING || fixed_bytes(ty) ||
+        ty == TY_ARRAY_BASE + TY_U8 || ty == TY_VIEW_BASE + TY_U8
+}
+
+fn str_view_borrow_is_local(tape: Words, value: U32) -> Bool {
+    var cur = unalias(tape, value);
+    var steps = 0u32;
+    while cur >= TAPE_FIRST_ROW && steps < 8 && tape[cur] == OP_REBRAND {
+        cur = unalias(tape, tape[cur + 1]);
+        steps = steps + 1;
+    }
+    if cur < TAPE_FIRST_ROW { return false; }
+    let op = tape[cur];
+    if op == OP_SPAN_MAKE { return tape[cur + 3] != 0; }
+    if op == OP_PARAM { return false; }
+    let ty = tape[cur + 6];
+    if ty == TY_ARRAY_BASE + TY_U8 { return true; }
+    if ty == TY_VIEW_BASE + TY_U8 {
+        if op == OP_PHI {
+            var mv = tape[cur + 1];
+            while mv != 0 {
+                var src = unalias(tape, tape[mv + 1]);
+                var s2 = 0u32;
+                while src >= TAPE_FIRST_ROW && s2 < 8 && tape[src] == OP_REBRAND {
+                    src = unalias(tape, tape[src + 1]);
+                    s2 = s2 + 1;
+                }
+                if src >= TAPE_FIRST_ROW && tape[src] != OP_PARAM && src != cur { return true; }
+                mv = tape[mv + 5];
+            }
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+fn ref_is_local(tape: Words, owner: U32) -> Bool {
+    var cur = unalias(tape, owner);
+    var steps = 0u32;
+    while cur >= TAPE_FIRST_ROW && steps < 8 {
+        let op = tape[cur];
+        if op == OP_OBJECT_ALLOC || op == OP_OBJECT_ELIDED { return true; }
+        if op == OP_PARAM { return false; }
+        if op == OP_REBRAND || op == OP_OBJECT_SLICE || op == OP_I64_ADD || op == OP_I32_ADD {
+            cur = unalias(tape, tape[cur + 1]);
+            steps = steps + 1;
+            continue;
+        }
+        if op == OP_RUNTIME_CALL {
+            let svc = tape[cur + 1] & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8 { return true; }
+            if svc == SVC_ARRAY_REF || svc == SVC_ARRAY_BORROW || svc == SVC_VIEW_OPEN {
+                let args = tape[cur + 2];
+                if args == 0 { return false; }
+                cur = unalias(tape, tape[args + 1]);
+                steps = steps + 1;
+                continue;
+            }
+        }
+        break;
+    }
+    false
+}
+
+recursive fn type_can_contain_str_view(module: Words, ty: U32, depth: U32) -> Bool {
+    if depth >= 16 { return true; }
+    let eff = repr_type(module, ty);
+    if eff == TY_STR_VIEW { return true; }
+    if owned_array(eff) || array_view(eff) {
+        return type_can_contain_str_view(module, array_element_in(module, eff), depth + 1);
+    }
+    if nominal_ref(eff) {
+        return type_can_contain_str_view(module, nominal_ref_target(eff), depth + 1);
+    }
+    if fixed_array(eff) {
+        return type_can_contain_str_view(module, fixed_array_element(eff), depth + 1);
+    }
+    if inline_array_type(eff) {
+        return type_can_contain_str_view(module, inline_array_elem(module, eff), depth + 1);
+    }
+    if tuple_type(eff) {
+        let count = tuple_count(module, eff);
+        var i = 0u32;
+        while i < count {
+            if type_can_contain_str_view(module, tuple_element(module, eff, i), depth + 1) { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+    if nominal_type(eff) {
+        let shape = eff - TY_NOMINAL_BASE;
+        if module[shape + MOD_FN_STATE] != MOD_FN_STATE_CONST { return true; }
+        let skind = module[shape + MOD_FN_KIND];
+        if skind == MOD_KIND_STRUCT {
+            let fields = module[shape + 8];
+            let count = module[shape + 2];
+            var i = 0u32;
+            while i < count {
+                let fty = module[fields + i * 4 + 2];
+                if fty != eff && type_can_contain_str_view(module, fty, depth + 1) { return true; }
+                i = i + 1;
+            }
+            return false;
+        }
+        if skind == MOD_KIND_ENUM {
+            var variant = module[shape + 8];
+            var remaining = module[shape + 2];
+            while remaining != 0 {
+                let fbase = variant + 6;
+                let fcount = module[variant + 3];
+                var i = 0u32;
+                while i < fcount {
+                    let fty = module[fbase + i * 4 + 2];
+                    if fty != eff && type_can_contain_str_view(module, fty, depth + 1) { return true; }
+                    i = i + 1;
+                }
+                variant = module[variant + 4];
+                remaining = remaining - 1;
+            }
+            return false;
+        }
+    }
+    false
+}
+
+fn value_has_local_span(tape: Words, module: Words, root: U32) -> Bool {
+    if root < TAPE_FIRST_ROW { return false; }
+    if span_is_local(tape, root) { return true; }
+    if (tape[6] & TAPE_FLAG_LOCAL_SPAN) == 0 { return false; }
+    let ur0 = unalias(tape, root);
+    if ur0 < TAPE_FIRST_ROW || ur0 >= tape.length { return false; }
+    if !type_can_contain_str_view(module, tape[ur0 + 6], 0) { return false; }
+    let end = tape.length;
+    let n_rows = end / TAPE_STRIDE;
+    let tbuf: Array<U32> = [];
+    let tainted = &tbuf;
+    append_zero_words(tainted, n_rows);
+    var row = TAPE_FIRST_ROW;
+    while row < end {
+        if tape[row] == OP_SPAN_MAKE && tape[row + 3] != 0 {
+            tainted[row / TAPE_STRIDE] = 1;
+            let p = unalias(tape, tape[row + 1]);
+            if p >= TAPE_FIRST_ROW && p < end { tainted[p / TAPE_STRIDE] = 1; }
+        }
+        row = row + TAPE_STRIDE;
+    }
+    var pass = 0u32;
+    while pass < n_rows {
+        var changed = false;
+        row = TAPE_FIRST_ROW;
+        while row < end {
+            let op = tape[row];
+            let ri = row / TAPE_STRIDE;
+            if op == OP_ALIAS || op == OP_REBRAND || op == OP_OBJECT_COPY || op == OP_OBJECT_SLICE ||
+                op == OP_OBJECT_LOAD || op == OP_DEFERRED_LOAD ||
+                op == OP_U32_LOW || op == OP_U32_HIGH || op == OP_SPAN_MAKE ||
+                op == OP_I64_ADD || op == OP_I32_ADD || op == OP_BLACK_BOX {
+                let s = unalias(tape, tape[row + 1]);
+                if s >= TAPE_FIRST_ROW && s < end && tainted[s / TAPE_STRIDE] != 0 && tainted[ri] == 0 {
+                    tainted[ri] = 1;
+                    changed = true;
+                }
+                if (op == OP_REBRAND || op == OP_I64_ADD || op == OP_I32_ADD || op == OP_OBJECT_SLICE) &&
+                    tainted[ri] != 0 && s >= TAPE_FIRST_ROW && s < end &&
+                    (nominal_ref(tape[row + 6]) || nominal_ref(tape[s + 6])) && tainted[s / TAPE_STRIDE] == 0 {
+                    tainted[s / TAPE_STRIDE] = 1;
+                    changed = true;
+                }
+            } else if op == OP_U32_PAIR {
+                let s1 = unalias(tape, tape[row + 1]);
+                let s2 = unalias(tape, tape[row + 2]);
+                if ((s1 >= TAPE_FIRST_ROW && s1 < end && tainted[s1 / TAPE_STRIDE] != 0) ||
+                    (s2 >= TAPE_FIRST_ROW && s2 < end && tainted[s2 / TAPE_STRIDE] != 0)) && tainted[ri] == 0 {
+                    tainted[ri] = 1;
+                    changed = true;
+                }
+            } else if op == OP_OBJECT_STORE || op == OP_OBJECT_REPLACE {
+                let dst = unalias(tape, tape[row + 1]);
+                let src = unalias(tape, tape[row + 2]);
+                if dst >= TAPE_FIRST_ROW && dst < end && src >= TAPE_FIRST_ROW && src < end &&
+                    tainted[src / TAPE_STRIDE] != 0 && tainted[dst / TAPE_STRIDE] == 0 {
+                    tainted[dst / TAPE_STRIDE] = 1;
+                    changed = true;
+                }
+            } else if op == OP_OBJECT_REGION {
+                let dst = unalias(tape, tape[row + 1]);
+                let src = unalias(tape, tape[row + 2]);
+                if dst >= TAPE_FIRST_ROW && dst < end && src >= TAPE_FIRST_ROW && src < end &&
+                    tainted[src / TAPE_STRIDE] != 0 && tainted[dst / TAPE_STRIDE] == 0 {
+                    tainted[dst / TAPE_STRIDE] = 1;
+                    changed = true;
+                }
+            } else if op == OP_EDGE_MOVE {
+                let src = unalias(tape, tape[row + 1]);
+                let dst = tape[row + 6];
+                if src >= TAPE_FIRST_ROW && src < end && dst >= TAPE_FIRST_ROW && dst < end &&
+                    tainted[src / TAPE_STRIDE] != 0 && tainted[dst / TAPE_STRIDE] == 0 {
+                    tainted[dst / TAPE_STRIDE] = 1;
+                    changed = true;
+                }
+            } else if op == OP_SELECT {
+                let s1 = unalias(tape, tape[row + 1]);
+                let s2 = unalias(tape, tape[row + 2]);
+                let dst = tape[row + 3];
+                if dst >= TAPE_FIRST_ROW && dst < end && tainted[dst / TAPE_STRIDE] == 0 &&
+                    ((s1 >= TAPE_FIRST_ROW && s1 < end && tainted[s1 / TAPE_STRIDE] != 0) ||
+                     (s2 >= TAPE_FIRST_ROW && s2 < end && tainted[s2 / TAPE_STRIDE] != 0)) {
+                    tainted[dst / TAPE_STRIDE] = 1;
+                    changed = true;
+                }
+            } else if op == OP_RUNTIME_CALL {
+                let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+                let args = tape[row + 2];
+                if (svc == SVC_ARRAY_PUSH_WORDS || svc == SVC_ARRAY_SET_WORDS || svc == SVC_ARRAY_GET_WORDS) && args != 0 {
+                    let a0 = unalias(tape, tape[args + 1]);
+                    let l1 = tape[args + 2];
+                    let l2 = if l1 != 0 { tape[l1 + 2] } else { 0u32 };
+                    let a_src = if svc == SVC_ARRAY_PUSH_WORDS {
+                        if l1 != 0 { unalias(tape, tape[l1 + 1]) } else { 0u32 }
+                    } else {
+                        if l2 != 0 { unalias(tape, tape[l2 + 1]) } else { 0u32 }
+                    };
+                    if svc == SVC_ARRAY_GET_WORDS {
+                        if a0 >= TAPE_FIRST_ROW && a0 < end && tainted[a0 / TAPE_STRIDE] != 0 &&
+                            a_src >= TAPE_FIRST_ROW && a_src < end && tainted[a_src / TAPE_STRIDE] == 0 {
+                            tainted[a_src / TAPE_STRIDE] = 1;
+                            changed = true;
+                        }
+                    } else if a_src >= TAPE_FIRST_ROW && a_src < end && tainted[a_src / TAPE_STRIDE] != 0 &&
+                        a0 >= TAPE_FIRST_ROW && a0 < end && tainted[a0 / TAPE_STRIDE] == 0 {
+                        tainted[a0 / TAPE_STRIDE] = 1;
+                        changed = true;
+                    }
+                } else if (svc == SVC_REF_SET32 || svc == SVC_REF_SET64) && args != 0 {
+                    let dst_r = unalias(tape, tape[args + 1]);
+                    let l1 = tape[args + 2];
+                    let val_r = if l1 != 0 { unalias(tape, tape[l1 + 1]) } else { 0u32 };
+                    if val_r >= TAPE_FIRST_ROW && val_r < end && tainted[val_r / TAPE_STRIDE] != 0 &&
+                        dst_r >= TAPE_FIRST_ROW && dst_r < end && tainted[dst_r / TAPE_STRIDE] == 0 {
+                        tainted[dst_r / TAPE_STRIDE] = 1;
+                        changed = true;
+                    }
+                } else if (svc == SVC_REF_GET32 || svc == SVC_REF_GET64) && args != 0 {
+                    let src_r = unalias(tape, tape[args + 1]);
+                    if src_r >= TAPE_FIRST_ROW && src_r < end && tainted[src_r / TAPE_STRIDE] != 0 && tainted[ri] == 0 {
+                        tainted[ri] = 1;
+                        changed = true;
+                    }
+                } else if (svc == SVC_ARRAY_BORROW || svc == SVC_VIEW_OPEN || svc == SVC_ARRAY_REF) && args != 0 {
+                    let own = unalias(tape, tape[args + 1]);
+                    let rty = tape[row + 6];
+                    if own >= TAPE_FIRST_ROW && own < end && type_can_contain_str_view(module, rty, 0) {
+                        if tainted[own / TAPE_STRIDE] != 0 && tainted[ri] == 0 {
+                            tainted[ri] = 1;
+                            changed = true;
+                        } else if tainted[ri] != 0 && tainted[own / TAPE_STRIDE] == 0 {
+                            tainted[own / TAPE_STRIDE] = 1;
+                            changed = true;
+                        }
+                    }
+                }
+            } else if op == OP_CALL {
+                let callee_row = tape[row + 1];
+                let cty = if callee_row != 0 { module[callee_row + MOD_FN_RETURN_TYPE] } else { tape[row + 6] };
+                var arg_tainted = false;
+                var link = tape[row + 2];
+                var last_arg = 0u32;
+                while link != 0 {
+                    let av = unalias(tape, tape[link + 1]);
+                    last_arg = av;
+                    if av >= TAPE_FIRST_ROW && av < end &&
+                        (tainted[av / TAPE_STRIDE] != 0 || str_view_borrow_is_local(tape, av)) {
+                        arg_tainted = true;
+                    }
+                    link = tape[link + 2];
+                }
+                if arg_tainted {
+                    if type_can_contain_str_view(module, cty, 0) {
+                        if tainted[ri] == 0 { tainted[ri] = 1; changed = true; }
+                        if (is_aggregate_repr(module, cty) || repr_type(module, cty) == TY_STR_VIEW) &&
+                            last_arg >= TAPE_FIRST_ROW && last_arg < end &&
+                            tainted[last_arg / TAPE_STRIDE] == 0 {
+                            tainted[last_arg / TAPE_STRIDE] = 1;
+                            changed = true;
+                        }
+                    }
+                    link = tape[row + 2];
+                    while link != 0 {
+                        let av = unalias(tape, tape[link + 1]);
+                        if av >= TAPE_FIRST_ROW && av < end {
+                            let aty = tape[av + 6];
+                            if (nominal_ref(aty) || array_view(aty)) &&
+                                type_can_contain_str_view(module, aty, 0) &&
+                                tainted[av / TAPE_STRIDE] == 0 {
+                                tainted[av / TAPE_STRIDE] = 1;
+                                changed = true;
+                            }
+                        }
+                        link = tape[link + 2];
+                    }
+                }
+            }
+            row = row + TAPE_STRIDE;
+        }
+        if !changed { break; }
+        pass = pass + 1;
+    }
+    let ur = unalias(tape, root);
+    if ur < TAPE_FIRST_ROW || ur >= end { return false; }
+    tainted[ur / TAPE_STRIDE] != 0
+}
+
+fn emit_bytes_data_ptr(tape: Words, module: Words, owner: U32) -> U32 {
+    tape[6] = tape[6] | TAPE_FLAG_BYTE_SEQ;
+    if target_is_64bit(module) {
+        return value_node(tape, OP_BYTES_ADDR, owner, constant_node(tape, TY_U32, 4u64), TY_U64);
+    }
+    if freestanding_module(module) {
+        return value_node(tape, OP_I32_OR, owner, constant_node(tape, TY_U32, 0x8000_0000u64), TY_U32);
+    }
+    let addr = value_node(tape, OP_BYTES_ADDR, owner, constant_node(tape, TY_U32, 4u64), TY_U32);
+    value_node(tape, OP_I32_OR, addr, constant_node(tape, TY_U32, 0x8000_0000u64), TY_U32)
+}
+
+fn coerce_to_str_view(tape: Words, module: Words, caller: U32, value: U32) -> U32 {
+    if value <= 1 { return 0; }
+    let cur = unalias(tape, value);
+    let ty = tape[cur + 6];
+    if ty == TY_STR_VIEW { return cur; }
+    let pty = span_ptr_type(module);
+    if ty == TY_STRING || fixed_bytes(ty) {
+        if tape[cur] == OP_BYTES_LITERAL {
+            let len = constant_node(tape, TY_U32, u32_pair(module[tape[cur + 1] + 2], 0));
+            let ptr = emit_bytes_data_ptr(tape, module, cur);
+            return make_span_node(tape, ptr, len, false);
+        }
+        if tape[cur] == OP_CONST && constant_bits_at(tape, cur) == 0u64 {
+            return make_span_node(tape, constant_node(tape, pty, 0u64), constant_node(tape, TY_U32, 0u64), false);
+        }
+        if known_nonnull(tape, cur) {
+            let len = if fixed_bytes(ty) { constant_node(tape, TY_U32, u32_pair(fixed_array_length(ty), 0)) }
+                      else { tape[6] = tape[6] | TAPE_FLAG_BYTE_SEQ; value_node(tape, OP_BYTES_LEN, cur, 0, TY_U32) };
+            let ptr = emit_bytes_data_ptr(tape, module, cur);
+            return make_span_node(tape, ptr, len, false);
+        }
+        // Nullable dynamic String / [U8; N]: null coerces safely to empty StrView (0, 0).
+        tape[6] = tape[6] | TAPE_FLAG_CONTROL | TAPE_FLAG_BYTE_SEQ;
+        let is_null = value_node(tape, OP_BYTES_IS_NULL, cur, 0, TY_BOOL);
+        let branch = value_node(tape, OP_BRANCH, is_null, 0, 0);
+        tape[branch + 2] = begin_region(tape);
+        let z_ptr = constant_node(tape, pty, 0u64);
+        let z_len = constant_node(tape, TY_U32, 0u64);
+        let yes_edge = value_node(tape, OP_EDGE, 0, 0, 0);
+        tape[branch + 6] = begin_region(tape);
+        let n_len = if fixed_bytes(ty) { constant_node(tape, TY_U32, u32_pair(fixed_array_length(ty), 0)) }
+                    else { value_node(tape, OP_BYTES_LEN, cur, 0, TY_U32) };
+        let n_ptr = emit_bytes_data_ptr(tape, module, cur);
+        let no_edge = value_node(tape, OP_EDGE, 0, 0, 0);
+        let join = begin_region(tape);
+        tape[yes_edge + 2] = join;
+        tape[no_edge + 2] = join;
+        let p_phi = value_node(tape, OP_PHI, 0, join, pty);
+        let l_phi = value_node(tape, OP_PHI, 0, join, TY_U32);
+        edge_move(tape, yes_edge, p_phi, z_ptr);
+        edge_move(tape, yes_edge, l_phi, z_len);
+        edge_move(tape, no_edge, p_phi, n_ptr);
+        edge_move(tape, no_edge, l_phi, n_len);
+        return make_span_node(tape, p_phi, l_phi, false);
+    }
+    if ty == TY_ARRAY_BASE + TY_U8 {
+        let slot = runtime_one(tape, SVC_ARRAY_SLOT, cur, TY_U64);
+        if target_is_64bit(module) {
+            let len = value_node(tape, OP_MEM_LOAD, 4u32 | MEM_LOAD_RT_MEM_BIT, effect_args1(tape, slot), TY_U32);
+            let p_addr = lower_operation(tape, 43, slot, constant_node(tape, TY_U64, 16u64));
+            let ptr = value_node(tape, OP_MEM_LOAD, 8u32 | MEM_LOAD_RT_MEM_BIT, effect_args1(tape, p_addr), TY_U64);
+            return make_span_node(tape, ptr, len, true);
+        }
+        let slot32 = value_node(tape, OP_U32_LOW, slot, 0, TY_U32);
+        let len = value_node(tape, OP_MEM_LOAD, 4u32 | MEM_LOAD_RT_MEM_BIT, effect_args1(tape, slot32), TY_U32);
+        let p_addr = lower_operation(tape, 43, slot32, constant_node(tape, TY_U32, 16u64));
+        let ptr = value_node(tape, OP_MEM_LOAD, 4u32 | MEM_LOAD_RT_MEM_BIT, effect_args1(tape, p_addr), TY_U32);
+        return make_span_node(tape, ptr, len, true);
+    }
+    if ty == TY_VIEW_BASE + TY_U8 {
+        // SVC_VIEW_LEN32 validates the generational reference (traps on stale ref) and reads len.
+        let len = runtime_one(tape, SVC_VIEW_LEN32, cur, TY_U32);
+        let slot = runtime_one(tape, SVC_VIEW_SLOT, cur, TY_U64);
+        let is_local = str_view_borrow_is_local(tape, cur);
+        if target_is_64bit(module) {
+            let p_addr = lower_operation(tape, 43, slot, constant_node(tape, TY_U64, 16u64));
+            let ptr = value_node(tape, OP_MEM_LOAD, 8u32 | MEM_LOAD_RT_MEM_BIT, effect_args1(tape, p_addr), TY_U64);
+            return make_span_node(tape, ptr, len, is_local);
+        }
+        let slot32 = value_node(tape, OP_U32_LOW, slot, 0, TY_U32);
+        let p_addr = lower_operation(tape, 43, slot32, constant_node(tape, TY_U32, 16u64));
+        let ptr = value_node(tape, OP_MEM_LOAD, 4u32 | MEM_LOAD_RT_MEM_BIT, effect_args1(tape, p_addr), TY_U32);
+        return make_span_node(tape, ptr, len, is_local);
+    }
+    0
+}
+
+fn emit_span_slice(tape: Words, module: Words, span: U32, start: U32, end: U32) -> U32 {
+    let ptr = span_ptr(tape, span);
+    let len = span_len(tape, span);
+    let is_local = span_is_local(tape, span);
+    // Bounds check: end <= len && start <= end (trap on violation).
+    let ok_end = lower_operation(tape, 259, end, len);
+    let ok_start = lower_operation(tape, 259, start, end);
+    let ok = lower_operation(tape, 38, ok_end, ok_start);
+    tape[6] = tape[6] | TAPE_FLAG_GUARD;
+    guard_node(tape, OP_GUARD_TRUE, ok, 0);
+    let new_len = lower_operation(tape, 45, end, start);
+    let new_ptr = if target_is_64bit(module) {
+        let start64 = if tape[start] == OP_CONST {
+            constant_node(tape, TY_U64, u32_pair(tape[start + 1], 0))
+        } else {
+            value_node(tape, OP_I64_EXTEND_I32_U, start, 0, TY_U64)
+        };
+        lower_operation(tape, 43, ptr, start64)
+    } else {
+        lower_operation(tape, 43, ptr, start)
+    };
+    make_span_node(tape, new_ptr, new_len, is_local)
+}
+
+fn parse_slice_call(bounds: U64, nesting: U32, module: Words, owners: U64, tape: Words) -> U64 {
+    let owner = u32_low(owners);
+    let caller = u32_high(owners);
+    let limit = u32_high(bounds);
+    let first_arg = expression(bounds, pack_expression_mode(module, 1, TY_U32), nesting | EXPR_SOFT, module, caller, tape);
+    if u32_high(first_arg) == U32_MAX { return first_arg; }
+    let start = u32_low(first_arg);
+    if start <= 1 || tape[start + 6] != TY_U32 { return expression_error(u32_low(bounds)); }
+    let comma = scan_range(u32_high(first_arg), limit);
+    if token_tag(comma) != 44 { return expression_error(u32_low(comma)); }
+    let second_arg = expression(u32_pair(u32_high(comma), limit), pack_expression_mode(module, 1, TY_U32), nesting | EXPR_SOFT, module, caller, tape);
+    if u32_high(second_arg) == U32_MAX { return second_arg; }
+    let end = u32_low(second_arg);
+    if end <= 1 || tape[end + 6] != TY_U32 { return expression_error(u32_high(comma)); }
+    var close = scan_range(u32_high(second_arg), limit);
+    if token_tag(close) == 44 { close = scan_range(u32_high(close), limit); }
+    if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+    let span = coerce_to_str_view(tape, module, caller, owner);
+    if span == 0 { return expression_error(u32_low(bounds)); }
+    u32_pair(emit_span_slice(tape, module, span, start, end), u32_high(close))
+}
+
+fn span_member(field: Token, limit: U32, nesting: U32, module: Words, owners: U64, tape: Words) -> U64 {
+    let owner = u32_low(owners);
+    let first = u32_low(field);
+    let stop = u32_high(field);
+    if is_len_or_length_spelling(field) {
+        return u32_pair(span_len(tape, owner), stop);
+    }
+    if is_slice_spelling(first, stop) {
+        let open = scan_range(stop, limit);
+        if token_tag(open) != 40 { return expression_error(u32_low(open)); }
+        return parse_slice_call(u32_pair(u32_high(open), limit), nesting, module, owners, tape);
+    }
+    expression_error(first)
+}
+
+fn span_index(bounds: U64, nesting: U32, module: Words, owners: U64, tape: Words) -> U64 {
+    let owner = u32_low(owners);
+    let limit = u32_high(bounds);
+    let index = expression(bounds, 17, nesting | EXPR_SOFT, module, u32_high(owners), tape);
+    if u32_high(index) == U32_MAX { return index; }
+    let position = u32_low(index);
+    if position <= 1 || (tape[position + 6] != TY_U32 && tape[position + 6] != TY_I32) {
+        return expression_error(u32_low(bounds));
+    }
+    let close = scan_range(u32_high(index), limit);
+    if range_tag(u32_low(close), u32_high(close)) != 93 { return expression_error(u32_low(close)); }
+    let ptr = span_ptr(tape, owner);
+    let len = span_len(tape, owner);
+    if (tape[position + 6] != TY_U32 || tape[len] != OP_CONST ||
+            !fixed_index_in_bounds(tape, position, constant_bits_at(tape, len))) &&
+            !known_dynamic_bounds(tape, position, len) {
+        tape[6] = tape[6] | TAPE_FLAG_BYTE_SEQ;
+        guard_node(tape, OP_GUARD_BOUNDS, position, len);
+    }
+    let pos_u32 = rebrand_value(tape, position, TY_U32);
+    let addr = if target_is_64bit(module) {
+        let idx64 = if tape[pos_u32] == OP_CONST {
+            constant_node(tape, TY_U64, u32_pair(tape[pos_u32 + 1], 0))
+        } else {
+            value_node(tape, OP_I64_EXTEND_I32_U, pos_u32, 0, TY_U64)
+        };
+        lower_operation(tape, 43, ptr, idx64)
+    } else {
+        lower_operation(tape, 43, ptr, pos_u32)
+    };
+    u32_pair(value_node(tape, OP_MEM_LOAD, 1u32 | MEM_LOAD_SPAN_BIT, effect_args1(tape, addr), TY_U8), u32_high(close))
 }
 
 fn fixed_index_in_bounds(tape: Words, position: U32, extent: U64) -> Bool {
