@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildFunctionExample } from './stdlib-examples.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2249,6 +2250,7 @@ export function buildStdlibDocs() {
         returnDescription: describeReturn(f, modName),
         signature: f.signature,
         description,
+        example: buildFunctionExample(modName, f),
         isUnsafe: f.isUnsafe,
         isRecursive: f.isRecursive,
         externAbi: f.externAbi,

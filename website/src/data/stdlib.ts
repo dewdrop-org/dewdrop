@@ -17,6 +17,7 @@ export interface StdlibFunction {
   returnDescription: string;
   signature: string;
   description: string;
+  example: string;
   isUnsafe: boolean;
   isRecursive: boolean;
   externAbi: string | null;
