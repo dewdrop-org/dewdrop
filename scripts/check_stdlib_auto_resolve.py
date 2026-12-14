@@ -56,10 +56,10 @@ def check_cli_mode(mode_name: str, dew_cmd: list[str], base_env: dict[str, str])
         hello = work / "hello.dew"
         hello.write_text(
             'pub fn main() -> I32 {\n'
-            '    let m = map_new();\n'
-            '    map_put(&m, 7u64, 42u64);\n'
+            '    let m = HashMap::new();\n'
+            '    m.put(7u64, 42u64);\n'
             '    write_ln("Hello, world!");\n'
-            '    if map_get(&m, 7u64, 0u64) == 42u64 { 0 } else { 1 }\n'
+            '    if m.get(7u64, 0u64) == 42u64 { 0 } else { 1 }\n'
             '}\n',
             encoding="utf-8",
         )
@@ -88,9 +88,9 @@ def check_cli_mode(mode_name: str, dew_cmd: list[str], base_env: dict[str, str])
         multi.write_text(
             'test "hash + json + fs + flags + process auto-resolve" {\n'
             '    // hash\n'
-            '    let m = map_new();\n'
-            '    map_put(&m, 1u64, 99u64);\n'
-            '    assert(map_get(&m, 1u64, 0u64) == 99u64);\n'
+            '    let m = HashMap::new();\n'
+            '    m.put(1u64, 99u64);\n'
+            '    assert(m.get(1u64, 0u64) == 99u64);\n'
             '    // json\n'
             '    let raw: Array<U8> = [];\n'
             '    bytes_append_string(&raw, "{\\"ok\\":true}");\n'
@@ -100,16 +100,16 @@ def check_cli_mode(mode_name: str, dew_cmd: list[str], base_env: dict[str, str])
             '    let cwd_dir = fs_cwd();\n'
             '    assert(cwd_dir.handle >= 0u32);\n'
             '    // flags (transitive: bytes, args, flags)\n'
-            '    let fl = flags_new("demo", "demo cli");\n'
-            '    flag_bool(&fl, "verbose", \'v\', "verbose output");\n'
-            '    assert(!flag_has(&fl, "verbose"));\n'
+            '    let fl = Flags::new("demo", "demo cli");\n'
+            '    fl.bool_flag("verbose", \'v\', "verbose output");\n'
+            '    assert(!fl.has("verbose"));\n'
             '    // process (transitive: types, bytes, io, env, path, fs, process)\n'
             '    assert(process_pid() > 0u32);\n'
             '}\n'
             'bench "auto stdlib hash lookup" {\n'
-            '    let m = map_new();\n'
-            '    map_put(&m, 7u64, 123u64);\n'
-            '    let _ = black_box(map_get(&m, black_box(7u64), 0u64));\n'
+            '    let m = HashMap::new();\n'
+            '    m.put(7u64, 123u64);\n'
+            '    let _ = black_box(m.get(black_box(7u64), 0u64));\n'
             '}\n',
             encoding="utf-8",
         )
@@ -134,10 +134,10 @@ def check_cli_mode(mode_name: str, dew_cmd: list[str], base_env: dict[str, str])
         )
         (mf_proj / "src" / "main.dew").write_text(
             'pub fn main() -> I32 {\n'
-            '    let bt = btree_new();\n'
-            '    btree_put(&bt, 10u64, 42u64);\n'
+            '    let bt = BTreeMap::new();\n'
+            '    bt.put(10u64, 42u64);\n'
             '    write_ln("from-manifest");\n'
-            '    if btree_get(&bt, 10u64, 0u64) == 42u64 { 0 } else { 1 }\n'
+            '    if bt.get(10u64, 0u64) == 42u64 { 0 } else { 1 }\n'
             '}\n',
             encoding="utf-8",
         )
@@ -196,10 +196,10 @@ def check_cli_mode(mode_name: str, dew_cmd: list[str], base_env: dict[str, str])
         mixed = work / "mixed.dew"
         mixed.write_text(
             'pub fn main() -> I32 {\n'
-            '    let m = map_new();\n'
-            '    map_put(&m, 1u64, 5u64);\n'
+            '    let m = HashMap::new();\n'
+            '    m.put(1u64, 5u64);\n'
             '    write_ln("mixed-ok");\n'
-            '    if map_get(&m, 1u64, 0u64) == 5u64 { 0 } else { 1 }\n'
+            '    if m.get(1u64, 0u64) == 5u64 { 0 } else { 1 }\n'
             '}\n',
             encoding="utf-8",
         )
@@ -417,9 +417,9 @@ def check_cli_mode(mode_name: str, dew_cmd: list[str], base_env: dict[str, str])
         float_app = work / "float_app.dew"
         float_app.write_text(
             'pub fn main() -> I32 {\n'
-            '    let b = binbuf_new();\n'
-            '    let _ = binbuf_write_f64_le(&b, 2.5);\n'
-            '    let v = 1.0 + binbuf_read_f64_le(&b, 0u32);\n'
+            '    let b = BinBuf::new();\n'
+            '    let _ = b.write_f64_le(2.5);\n'
+            '    let v = 1.0 + b.read_f64_le(0u32);\n'
             '    if v > 3.0 { 0 } else { 1 }\n'
             '}\n',
             encoding="utf-8",
@@ -819,7 +819,7 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
             {
                 "main.dew": (
                     "pub fn main() -> I32 {\n"
-                    "    let _ = btree_new();\n"
+                    "    let _ = BTreeMap::new();\n"
                     "    0\n"
                     "}\n"
                 ),

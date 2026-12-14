@@ -313,16 +313,16 @@ fn run() -> U32 {
     let ysrc: Array<U8> = [];
     let _ = bytes_append_string(&ysrc, "answer: 42\\n");
     let ydoc = YamlDoc::new();
-    if !YamlDoc::parse(&ysrc, &ydoc) { return 40u32; }
-    let ynode = YamlDoc::map_get(&ysrc, &ydoc, YamlDoc::root(), "answer").unwrap_or(0u32);
-    if YamlDoc::as_i64(&ysrc, &ydoc, ynode).unwrap_or(0i64) != 42i64 { return 41u32; }
+    if !ydoc.parse(&ysrc) { return 40u32; }
+    let ynode = ydoc.map_get(&ysrc, YamlDoc::root(), "answer").unwrap_or(0u32);
+    if ydoc.as_i64(&ysrc, ynode).unwrap_or(0i64) != 42i64 { return 41u32; }
 
     let tsrc: Array<U8> = [];
     let _ = bytes_append_string(&tsrc, "answer = 42\\n");
     let tdoc = TomlDoc::new();
-    if !TomlDoc::parse(&tsrc, &tdoc) { return 43u32; }
-    let tnode = TomlDoc::table_get(&tsrc, &tdoc, TomlDoc::root(), "answer").unwrap_or(0u32);
-    if TomlDoc::as_i64(&tsrc, &tdoc, tnode).unwrap_or(0i64) != 42i64 { return 44u32; }
+    if !tdoc.parse(&tsrc) { return 43u32; }
+    let tnode = tdoc.table_get(&tsrc, TomlDoc::root(), "answer").unwrap_or(0u32);
+    if tdoc.as_i64(&tsrc, tnode).unwrap_or(0i64) != 42i64 { return 44u32; }
 
     42u32
 }

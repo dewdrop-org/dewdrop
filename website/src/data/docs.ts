@@ -357,7 +357,7 @@ fn pack_pair(lo: U32, hi: U32) -> U64 {
         id: 'method-calls',
         heading: 'Type-namespaced methods and dot chains',
         paragraphs: [
-          'Declare functions inside a type namespace (`fn Vec2::translate(...)`) or as free functions, and call them positionally or with dot syntax (`v.translate(...)`). Method lookup checks `Type::method` first, automatically aliases `T` ↔ `&T` receivers on structs, newtypes, arrays, and element refs, and lets chains span multiple lines without parentheses. Transparent `type` aliases (such as `HashMap` or `Flags`) use explicit `Alias::method(...)` qualification.',
+          'Declare functions inside a type namespace (`fn Vec2::translate(...)`) or as free functions, and call them positionally or with dot syntax (`v.translate(...)`). Method lookup checks `Type::method` first, automatically aliases `T` ↔ `&T` receivers on structs, opaque newtypes (including all array-backed stdlib types like `HashMap` and `Flags`), arrays, and element refs, and lets chains span multiple lines without parentheses. User-defined transparent `type` aliases use explicit `Alias::method(...)` qualification.',
         ],
         code: {
           filename: 'dot_calls.dew',
@@ -1156,30 +1156,30 @@ dew build -o build/app app.dew`,
         id: 'console-and-flags',
         heading: 'Build a CLI with `io.dew` and `Flags`',
         paragraphs: [
-          'Combine `stdlib/io.dew` and `stdlib/flags.dew` to read command-line flags and standard input with the same code on native Linux, macOS, Windows, and WASI. Because `Flags` is a transparent alias for `Array<U8>`, call its methods with `Flags::...` qualification (or wrap `&cli` with `Flags::handle(&cli)`); `dew run greet.dew` resolves all stdlib dependencies automatically.',
+          'Combine `stdlib/io.dew` and `stdlib/flags.dew` to read command-line flags and standard input with the same code on native Linux, macOS, Windows, and WASI. `Flags` is a zero-overhead opaque thin newtype (`pub opaque enum Flags { Flags(Array<U8>) }`), so its constructors live under `Flags::new(...)` and all operations use direct dot-call methods (`cli.str_flag(...)`, `cli.parse()`, `cli.get(...)`); `dew run greet.dew` resolves all stdlib dependencies automatically.',
         ],
         code: {
           filename: 'greet.dew',
           source: `pub fn main() -> I32 {
     let cli = Flags::new("greet", "Echo a line from stdin with a prefix.")
-    Flags::str_flag(&cli, "prefix", 'p', "Output prefix")
-    Flags::bool_flag(&cli, "help", 'h', "Show usage")
+    cli.str_flag("prefix", 'p', "Output prefix")
+    cli.bool_flag("help", 'h', "Show usage")
 
-    if !Flags::parse(&cli) {
+    if !cli.parse() {
         let err: Array<U8> = []
-        let _ = Flags::error(&cli, &err)
+        let _ = cli.error(&err)
         let _ = write_err_ln_bytes(&err)
         return 2
     }
-    if Flags::has(&cli, "help") {
+    if cli.has("help") {
         let usage: Array<U8> = []
-        let _ = Flags::format_usage(&cli, &usage, "[OPTIONS]")
+        let _ = cli.format_usage(&usage, "[OPTIONS]")
         let _ = write_bytes(&usage)
         return 0
     }
 
     let prefix: Array<U8> = []
-    if !Flags::get(&cli, "prefix", &prefix) {
+    if !cli.get("prefix", &prefix) {
         let _ = bytes_append_string(&prefix, "Hello, ")
     }
 

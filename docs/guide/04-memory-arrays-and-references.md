@@ -193,12 +193,18 @@ Because the handle refers to the *slot and logical index* rather than a raw poin
 
 ### Idiom: Mutable Scalar State Across Calls
 
-Dew does not let you take `&local_scalar` of a stack variable—references always point into an array slot. When an API needs mutable scalar state (such as `stdlib/random.dew`), store it in a 1-element array and borrow element `0`:
+Dew does not let you take `&local_scalar` of a stack variable—references always point into an array slot. When a helper needs mutable scalar state across calls, store it in a 1-element array and borrow element `0` (or wrap the 1-element array in an opaque thin newtype, as `SplitMix64` in `stdlib/random.dew` does):
 
 ```dew
-let rng: Array<U64> = [random_seed(12345u64)]
-let first = random_next_u32(&rng[0])
-let second = random_next_u32(&rng[0])
+fn bump(counter: &U64) -> U64 {
+    let next = ref_get(counter) + 1u64
+    ref_set(counter, next)
+    next
+}
+
+let state: Array<U64> = [0u64]
+let first = bump(&state[0])
+let second = bump(&state[0])
 ```
 
 ---

@@ -87,7 +87,7 @@ export interface StdlibFunctionGroup {
 
 /**
  * Group a module's functions cleanly into:
- *   1. Type-namespaced methods (e.g., `HashMap`, `HashMapHandle`, `SemVer`, ...)
+ *   1. Type-namespaced methods (e.g., `HashMap`, `Flags`, `SemVer`, ...)
  *   2. Free / extern functions (preserving source declaration order)
  */
 export function groupStdlibFunctions(mod: StdlibModuleDoc): StdlibFunctionGroup[] {

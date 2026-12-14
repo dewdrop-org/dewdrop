@@ -244,7 +244,7 @@ def main() -> int:
         "    out.push(10u8);",
         "}",
         "pub fn main() -> U32 {",
-        "    let w = writer_stdout();",
+        "    let w = Writer::stdout();",
         "    let line: Array<U8> = [];",
     ]
     for idx, (dew_fn, _, _, pts) in enumerate(unary_cases):
@@ -255,7 +255,7 @@ def main() -> int:
         lines.append(f"        let r = {dew_fn}(reinterpret::<F64>(u{idx}[i{idx}]));")
         lines.append(f"        let _ = bytes_buf_truncate(&line, 0u32);")
         lines.append(f"        emit_u64_hex(&line, reinterpret::<U64>(r));")
-        lines.append(f"        let _ = writer_write_all(&w, &line);")
+        lines.append(f"        let _ = w.write_all(&line);")
         lines.append(f"        i{idx} = i{idx} + 1u32;")
         lines.append("    }")
     for idx, (dew_fn, _, _, pts) in enumerate(binary_cases):
@@ -268,10 +268,10 @@ def main() -> int:
         lines.append(f"        let r = {dew_fn}(reinterpret::<F64>(ba{idx}[j{idx}]), reinterpret::<F64>(bb{idx}[j{idx}]));")
         lines.append(f"        let _ = bytes_buf_truncate(&line, 0u32);")
         lines.append(f"        emit_u64_hex(&line, reinterpret::<U64>(r));")
-        lines.append(f"        let _ = writer_write_all(&w, &line);")
+        lines.append(f"        let _ = w.write_all(&line);")
         lines.append(f"        j{idx} = j{idx} + 1u32;")
         lines.append("    }")
-    lines.append("    let _ = writer_flush(&w);")
+    lines.append("    let _ = w.flush();")
     lines.append("    0u32")
     lines.append("}")
 
