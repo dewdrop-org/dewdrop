@@ -1155,15 +1155,15 @@ async function testStdlibAutoResolutionLsp() {
   const wasmPath = resolveCompilerWasmPath();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-stdlib-auto-'));
   try {
-    // 1. Standalone file calling write_ln and map_new with zero manual stdlib files
+    // 1. Standalone file calling write_ln and HashMap::new with zero manual stdlib files
     const appPath = path.join(tmpDir, 'hello.dew');
     const appUri = pathToFileURL(appPath).href;
     const appSrc = [
       'pub fn main() -> I32 {',
-      '    let m = map_new();',
-      '    map_put(&m, 7u64, 42u64);',
+      '    let m = HashMap::new();',
+      '    let _ = m.put(7u64, 42u64);',
       '    write_ln("Hello from LSP!");',
-      '    if map_get(&m, 7u64, 0u64) == 42u64 { 0 } else { 1 }',
+      '    if m.get(7u64, 0u64) == 42u64 { 0 } else { 1 }',
       '}',
       '',
     ].join('\n');
@@ -1177,9 +1177,9 @@ async function testStdlibAutoResolutionLsp() {
     const mfAppUri = pathToFileURL(mfAppPath).href;
     const mfAppSrc = [
       'pub fn main() -> I32 {',
-      '    let b = btree_new();',
-      '    btree_put(&b, 1u64, 2u64);',
-      '    if btree_get(&b, 1u64, 0u64) == 2u64 { 0 } else { 1 }',
+      '    let b = BTreeMap::new();',
+      '    let _ = b.put(1u64, 2u64);',
+      '    if b.get(1u64, 0u64) == 2u64 { 0 } else { 1 }',
       '}',
       '',
     ].join('\n');
@@ -1218,7 +1218,7 @@ async function testStdlibAutoResolutionLsp() {
       client.notify('textDocument/didOpen', {
         textDocument: { uri: appUri, languageId: 'dew', version: 1, text: appSrc },
       });
-      assert.deepEqual(await client.waitForDiagnostics(appUri), [], 'hello.dew using write_ln/map_new should have 0 diagnostics');
+      assert.deepEqual(await client.waitForDiagnostics(appUri), [], 'hello.dew using write_ln/HashMap::new should have 0 diagnostics');
 
       const hoverWriteLn = await client.request('textDocument/hover', {
         textDocument: { uri: appUri },
@@ -1245,9 +1245,9 @@ async function testStdlibAutoResolutionLsp() {
       });
       assert.equal(checkRes.exitCode, 0, `LSP compileCheck on auto-stdlib file failed: ${checkRes.stderr}`);
 
-      // Inline source compileCheck also auto-resolves stdlib (including after float literals like `1.0 + binbuf_read_f64_le`)
+      // Inline source compileCheck also auto-resolves stdlib (including after float literals like `1.0 + b.read_f64_le`)
       const inlineCheck = await client.request('dewdrop/compileCheck', {
-        source: 'pub fn main() -> I32 {\n    let b = binbuf_new();\n    let _ = binbuf_write_f64_le(&b, 2.5);\n    let v = 1.0 + binbuf_read_f64_le(&b, 0u32);\n    write_ln("inline");\n    if v > 3.0 { 0 } else { 1 }\n}\n',
+        source: 'pub fn main() -> I32 {\n    let b = BinBuf::new();\n    let _ = b.write_f64_le(2.5);\n    let v = 1.0 + b.read_f64_le(0u32);\n    write_ln("inline");\n    if v > 3.0 { 0 } else { 1 }\n}\n',
         fileName: 'inline.dew',
         target: 'wasm32-wasi',
       });
