@@ -273,7 +273,7 @@ Cache-friendly **4-ary** opaque heaps ordered by `U64` (`pub opaque enum BinaryH
 | `Option::from_bool(cond, value)` | `option_from_bool` | `<t>(cond: Bool, value: t) -> Option<t>` | `Some(value)` if `cond`, else `None` |
 | `Option::keep_if` / `opt.keep_if(keep)` | `option_keep_if` | `<t>(opt: Option<t>, keep: Bool) -> Option<t>` | Keeps `opt` when `keep` is `true`, else `None` |
 | `Option::flatten` / `opt.flatten()` | `option_flatten` | `<t>(opt: Option<Option<t>>) -> Option<t>` | Unwraps one layer of `Option<Option<t>>` |
-| `Option::zip` / `opt.zip(other)` | `option_zip` | `<t, u>(first: Option<t>, second: Option<u>) -> Option<(t, u)>` | Pairs two `Some` values into `Some((a, b))`, else `None` |
+| `Option::zip` / `opt.zip(other)` | `option_zip` | `<t, u>(first: Option<t>, second: Option<u>) -> Option<(t, u)>` | Pairs two `Some` scalar/`StrView` values into `Some((a, b))`, else `None` |
 | `Option::transpose` / `opt.transpose()` | `option_transpose` | `<t, e>(opt: Option<Result<t, e>>) -> Result<Option<t>, e>` | Flips `Option<Result<t, e>>` into `Result<Option<t>, e>` |
 
 **Native function-pointer combinators (`x86_64`, `aarch64`, `riscv64`; `#feature`-gated off Wasm):**
@@ -291,7 +291,7 @@ test "option combinators" {
 }
 ```
 
-> **Design notes:** `Option<NonNull<T>>` and `Option<fn(...) -> ...>` use single-word zero-niche lowering (`0` = `None`) and work seamlessly with all `Option::*` combinators. Methods that require traits (`unwrap_or_default`, `contains`), closures, or mutable enum borrows (`take`/`replace`) are intentionally omitted—use `unwrap_or`, `match` / `is Some(v)`, or `var` reassignment instead.
+> **Design notes:** `Option<NonNull<T>>` and `Option<fn(...) -> ...>` use single-word zero-niche lowering (`0` = `None`) and work seamlessly with every `Option::*` combinator except `Option::zip` (Dew tuples only hold scalar/`StrView` elements—use `Option::zip_with` or `match` for `NonNull<T>`, `fn(...)`, or `struct` payloads). Methods that require traits (`unwrap_or_default`, `contains`), closures, or mutable enum borrows (`take`/`replace`) are intentionally omitted—use `unwrap_or`, `match` / `is Some(v)`, or `var` reassignment instead.
 
 ### Core Algebraic Types & SWAR (`stdlib/types.dew`, `stdlib/swar.dew`)
 

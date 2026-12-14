@@ -1150,6 +1150,8 @@ function buildArgExpr(modName, fn, param, usedVars, existingSetup, state) {
   if (rawType === 'Swar64') return { setup: [], expr: '0x4142434445464748u64' };
 
   if (/^[a-z]$/.test(rawType)) {
+    if (low === 'fallback') return { setup: [], expr: '0u32' };
+    if (low === 'err') return { setup: [], expr: '-1i32' };
     return { setup: [], expr: '42u32' };
   }
 

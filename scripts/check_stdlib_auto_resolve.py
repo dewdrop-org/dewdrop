@@ -898,6 +898,35 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
             [],
             {},
         ),
+        (
+            "user-shadowed enum Option also blocks option_* free-function auto-resolution",
+            {
+                "main.dew": (
+                    "enum Option<t> { Custom(t) }\n"
+                    "pub fn main() -> I32 {\n"
+                    "    let x: Option<I32> = Option::Custom(0);\n"
+                    "    let _ = option_unwrap_or;\n"
+                    "    match x { Option::Custom(v) => v }\n"
+                    "}\n"
+                ),
+            },
+            [],
+            {},
+        ),
+        (
+            "user Option:: extension method does not block option.dew auto-resolution",
+            {
+                "main.dew": (
+                    "fn Option::custom_ext<t>(opt: Option<t>) -> Bool { opt is Option::Some(_) }\n"
+                    "pub fn main() -> I32 {\n"
+                    "    let x: Option<U32> = Option::Some(42u32);\n"
+                    "    if Option::custom_ext(x) && Option::unwrap_or(x, 0u32) == 42u32 { 0 } else { 1 }\n"
+                    "}\n"
+                ),
+            },
+            ["option"],
+            {},
+        ),
     ]
 
     with tempfile.TemporaryDirectory(prefix="dew-stdlib-parity-") as td:

@@ -265,18 +265,18 @@ function explicitStdlibStem(fsPath, stdlibDir, modules) {
   return null;
 }
 
-function symCollides(sym, occupiedDecls) {
+function symCollides(sym, occupiedDecls, userDecls) {
   if (occupiedDecls.has(sym)) return true;
   const sep = sym.indexOf('::');
-  return sep > 0 && occupiedDecls.has(sym.slice(0, sep));
+  return sep > 0 && userDecls.has(sym.slice(0, sep));
 }
 
-function tryAddStdlibModules(missing, stdlibDir, modules, selected, orderedToAdd, occupiedDecls) {
+function tryAddStdlibModules(missing, stdlibDir, modules, selected, orderedToAdd, occupiedDecls, userDecls) {
   for (const m of missing) {
     const minfo = modules[m];
     if (!minfo || !fs.existsSync(path.join(stdlibDir, `${m}.dew`))) return;
     for (const sym of [...minfo.exports, ...minfo.private_decls]) {
-      if (symCollides(sym, occupiedDecls)) return;
+      if (symCollides(sym, occupiedDecls, userDecls)) return;
     }
   }
   for (const m of missing) {
@@ -363,12 +363,16 @@ export function resolveStdlibFiles(
       const minfo = modules[m];
       for (const sym of [...minfo.exports, ...minfo.private_decls]) occupiedDecls.add(sym);
     }
+    const userDecls = new Set();
     const userRefs = new Set();
     let anyFreestanding = false;
     for (const f of userFiles) {
       if (!f.text) continue;
       const { decls, refs, isFreestanding } = scanDewSourceWasm(f.text, engine);
-      for (const d of decls) occupiedDecls.add(d);
+      for (const d of decls) {
+        userDecls.add(d);
+        occupiedDecls.add(d);
+      }
       for (const r of refs) userRefs.add(r);
       if (isFreestanding) anyFreestanding = true;
     }
@@ -376,7 +380,7 @@ export function resolveStdlibFiles(
       for (const cliMod of [...selected].sort()) {
         const missingDeps = (modules[cliMod].deps || []).filter((d) => !selected.has(d));
         if (missingDeps.length > 0) {
-          tryAddStdlibModules(missingDeps, stdlibDir, modules, selected, orderedToAdd, occupiedDecls);
+          tryAddStdlibModules(missingDeps, stdlibDir, modules, selected, orderedToAdd, occupiedDecls, userDecls);
         }
       }
       if (userRefs.size > 0) {
@@ -390,7 +394,7 @@ export function resolveStdlibFiles(
           const info = modules[cand];
           const missing = [...info.deps, cand].filter((m) => !selected.has(m));
           if (missing.length > 0) {
-            tryAddStdlibModules(missing, stdlibDir, modules, selected, orderedToAdd, occupiedDecls);
+            tryAddStdlibModules(missing, stdlibDir, modules, selected, orderedToAdd, occupiedDecls, userDecls);
           }
         }
       }

@@ -1293,7 +1293,7 @@ async function testStdlibAutoResolutionLsp() {
       });
       assert.equal(ioCheck.files.length, 3, `Opening stdlib/io.dew should scope to 3 closure files (bytes, types, io), got ${JSON.stringify(ioCheck.files)}`);
 
-      // stdlib/option.dew opened directly has 0 diagnostics, and auto-resolved Option::* provides hover + completions
+      // stdlib/option.dew opened directly has 0 diagnostics and scopes to 1 file, and auto-resolved Option::* provides hover + completions
       const optStdPath = path.join(REPO_ROOT, 'stdlib', 'option.dew');
       const optStdUri = pathToFileURL(optStdPath).href;
       client.clearNotifications();
@@ -1301,6 +1301,11 @@ async function testStdlibAutoResolutionLsp() {
         textDocument: { uri: optStdUri, languageId: 'dew', version: 1, text: fs.readFileSync(optStdPath, 'utf8') },
       });
       assert.deepEqual(await client.waitForDiagnostics(optStdUri), [], 'stdlib/option.dew opened directly should have 0 diagnostics');
+      const optCheck = await client.request('dewdrop/compileCheck', {
+        textDocument: { uri: optStdUri },
+        target: 'wasm32-wasi',
+      });
+      assert.equal(optCheck.files.length, 1, `Opening stdlib/option.dew should scope to 1 closure file (option), got ${JSON.stringify(optCheck.files)}`);
 
       const optUserPath = path.join(tmpDir, 'opt_user.dew');
       const optUserUri = pathToFileURL(optUserPath).href;

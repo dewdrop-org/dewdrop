@@ -152,6 +152,56 @@ def main():
                 run((native,), status=status, cwd=mod_work, timeout=15)
                 run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", *wasm_flags, command), status=status, cwd=mod_work, timeout=15)
                 messages.append(f"{name}: passed on Linux x86-64 and WASI")
+                if name == "option":
+                    opt_test_sources = (
+                        FIXTURES / "tests/option_test.dew",
+                        *library_sources("option"),
+                    )
+                    opt_trap_sources = (
+                        FIXTURES / "deps/option_traps.dew",
+                        *library_sources("option"),
+                    )
+
+                    def run_opt_unit_suite(target_flags, expected_summary):
+                        res = subprocess.run(
+                            (compiler, "test", *target_flags, *opt_test_sources),
+                            cwd=ROOT,
+                            capture_output=True,
+                            timeout=30,
+                        )
+                        lines = res.stdout.decode("utf-8", errors="replace").splitlines()
+                        if res.returncode != 0 or not lines or lines[-1] != expected_summary:
+                            raise RuntimeError(
+                                f"option unit suite failed for {target_flags or ('native',)}: "
+                                f"rc={res.returncode} stdout={lines!r} stderr={res.stderr!r}"
+                            )
+
+                    def run_opt_trap_suite(target_flags):
+                        res = subprocess.run(
+                            (compiler, "test", *target_flags, *opt_trap_sources),
+                            cwd=ROOT,
+                            capture_output=True,
+                            timeout=30,
+                        )
+                        lines = res.stdout.decode("utf-8", errors="replace").splitlines()
+                        if res.returncode != 1 or not lines or lines[-1] != "0 passed, 2 failed":
+                            raise RuntimeError(
+                                f"option trap suite failed for {target_flags or ('native',)}: "
+                                f"rc={res.returncode} stdout={lines!r} stderr={res.stderr!r}"
+                            )
+                        if b"trap: assertion failed" not in res.stderr:
+                            raise RuntimeError(f"option trap suite did not emit assertion trap: {res.stderr!r}")
+
+                    with ThreadPoolExecutor(max_workers=2) as opt_pool:
+                        opt_futures = [
+                            opt_pool.submit(run_opt_unit_suite, (), "4 passed, 0 failed"),
+                            opt_pool.submit(run_opt_unit_suite, ("--target=wasm32-wasi",), "3 passed, 0 failed"),
+                            opt_pool.submit(run_opt_trap_suite, ()),
+                            opt_pool.submit(run_opt_trap_suite, ("--target=wasm32-wasi",)),
+                        ]
+                        for fut in opt_futures:
+                            fut.result()
+                    messages.append("option: unit tests (native fn_ptr + WASI) and 2/2 unwrap(None) traps verified")
                 if name == "collections":
                     trap_sources = (
                         FIXTURES / "deps/collections_traps.dew",

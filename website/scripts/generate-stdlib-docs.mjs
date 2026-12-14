@@ -2148,7 +2148,12 @@ function describeReturn(fn, modName) {
   const ret = fn.returnType;
   if (ret === 'Unit') return 'No return value (`Unit`).';
   if (ret === 'Bool') {
-    if (fn.shortName.startsWith('is_') || fn.shortName.startsWith('has_') || fn.shortName.startsWith('contains')) {
+    if (
+      fn.shortName.startsWith('is_') ||
+      fn.shortName.startsWith('has_') ||
+      fn.shortName.startsWith('contains') ||
+      fn.shortName.startsWith('option_is_')
+    ) {
       return '`true` if the condition holds, `false` otherwise.';
     }
     return '`true` on success or match, `false` otherwise.';
