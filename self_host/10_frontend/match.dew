@@ -227,6 +227,9 @@ fn pattern_slot(module: Words, tape: Words, state: U32, field: U64) -> U32 {
                 cur_ty = niche_zero_payload_type(module, cur_ty - TY_NOMINAL_BASE);
             } else if is_newtype(module, cur_ty) {
                 cur_ty = newtype_inner(module, cur_ty);
+            } else if nominal_ref(cur_ty) && is_newtype(module, nominal_ref_target(cur_ty)) {
+                cur_ty = reference_type_in(module, newtype_inner(module, nominal_ref_target(cur_ty)));
+                if cur_ty == 0 { break; }
             } else {
                 break;
             }
@@ -372,6 +375,22 @@ fn variant_matches(bounds: U64, declaration: U64, context: U64, module: Words, t
     let variant = u32_low(declaration);
     let state = u32_low(context);
     let field = u32_high(declaration);
+    if nominal_ref(field) && is_newtype(module, nominal_ref_target(field)) {
+        let limit = u32_high(bounds);
+        let open = scan_range(u32_low(bounds), limit);
+        if token_tag(open) != 40 { return expression_error(u32_low(open)); }
+        let inner_ref = reference_type_in(module, newtype_inner(module, nominal_ref_target(field)));
+        if inner_ref == 0 { return expression_error(u32_low(open)); }
+        let inner_pat = member_pattern(u32_pair(u32_high(open), limit), u32_pair(inner_ref, u32_high(context)),
+                                       state, module, tape, nesting + 1);
+        if u32_high(inner_pat) == 4294967295u32 { return inner_pat; }
+        var close = scan_range(u32_high(inner_pat), limit);
+        if token_tag(close) == 44 { close = scan_range(u32_high(close), limit); }
+        if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+        let payload = u32_low(inner_pat);
+        let complete = if payload == 0 { 1u32 } else { 0u32 };
+        return u32_pair(payload + complete, u32_high(close));
+    }
     if is_newtype(module, field) {
         let parsed = variant_payload_patterns(bounds, variant, context, module, tape, nesting);
         if u32_high(parsed) == 4294967295u32 { return parsed; }
@@ -442,6 +461,21 @@ recursive fn member_pattern(bounds: U64, field: U64, state: U32, module: Words, 
         let lit = constant_node(tape, ty, u32_pair(module[c + 7], module[c + 8]));
         let actual = pattern_slot(module, tape, state, field);
         return u32_pair(lower_operation(tape, 256, actual, lit), stop);
+    }
+    if nominal_ref(ty) && is_newtype(module, nominal_ref_target(ty)) {
+        let shape = nominal_ref_target(ty) - 16384;
+        let selected = pattern_variant(token, limit, shape, module);
+        if u32_high(selected) == 4294967295u32 { return selected; }
+        let variant = u32_low(selected);
+        if variant != 0 {
+            let payload = variant_matches(u32_pair(u32_high(selected), limit), u32_pair(variant, ty),
+                                          context, module, tape, nesting);
+            if u32_high(payload) == 4294967295u32 { return payload; }
+            let complete = u32_low(payload) % 7;
+            return u32_pair(u32_low(payload) - complete, u32_high(payload));
+        }
+        let split = scan_range(stop, limit);
+        if (head >= 65 && head <= 90) || token_tag(split) == 123 || token_tag(split) == 40 { return expression_error(at); }
     }
     if nominal_type(ty) {
         let shape = ty - 16384;
@@ -674,14 +708,21 @@ fn unchanged_guard(tape: Words, snapshot: U32) -> Bool {
     true
 }
 
-fn pattern_subject(tape: Words, module: Words, caller: U32, owner: U32) -> U32 {
+fn pattern_subject(tape: Words, module: Words, caller: U32, owner_in: U32) -> U32 {
+    var owner = owner_in;
     let ty = tape[owner + 6];
-    let shape = if nominal_type(ty) { ty - 16384 } else { 0u32 };
+    let shape = if nominal_type(ty) { ty - 16384 }
+                else if nominal_ref(ty) && is_newtype(module, nominal_ref_target(ty)) { nominal_ref_target(ty) - 16384 }
+                else { 0u32 };
     if is_inline_aggregate_repr(module, ty) {
+        if nominal_ref(tape[u32_low(aggregate_storage(tape, owner)) + 6]) {
+            owner = own_aggregate(tape, owner, module, caller);
+            if owner == 0 { return 0; }
+        }
         if !materialize_local(tape, owner, module, caller) { return 0; }
     }
     let state = value_node(tape, 44, owner, shape, 0);
-    tape[state + 3] = if shape != 0 && module[shape + 3] == 4 && !is_newtype(module, ty) && !shape_is_niche_zero(module, shape) {
+    tape[state + 3] = if shape != 0 && module[shape + 3] == 4 && !is_newtype(module, ty) && !nominal_ref(ty) && !shape_is_niche_zero(module, shape) {
         pattern_slot(module, tape, state, 1u64)
     } else { owner };
     state
@@ -906,10 +947,9 @@ recursive fn match_expression(bounds: U64, hint: U32, nesting: U32, module: Word
     let shape = tape[state + 2];
     var coverage = if ty == 5 { 2u32 } else if ty == 6 { 256u32 } else { 0u32 };
     if shape != 0 && module[shape + 3] == 4 { coverage = module[shape + 2]; }
-    tape[6] = tape[6] | 33u32;
     let scope = tape[1];
+    let prev_flags = tape[6];
     let snapshot = if (tape[6] & 4) != 0 { snapshot_mutables(tape) } else { 0u32 };
-    log_snapshot_to_branch(tape, module, snapshot);
     var item = snapshot;
     while item != 0 {
         tape[item + 6] = value_node(tape, OP_PHI, 0, 0, tape[tape[item + 3] + 6]);
@@ -918,13 +958,65 @@ recursive fn match_expression(bounds: U64, hint: U32, nesting: U32, module: Word
     let cases: Array<U32> = [];
     let covered = &cases;
     var cursor = u32_high(open);
+    let debugging = debug_tape_enabled(tape);
+    let start_block = tape[3];
+    let debug_scope0 = if debugging { debug_tape_scope(tape, cursor) } else { 0u32 };
+    let labels0 = match_labels(u32_pair(cursor, limit), state, module, tape, covered, coverage);
+    if u32_high(labels0) == 4294967295u32 { return labels0; }
+    let arrow0 = scan_range(u32_high(labels0), limit);
+    if u32_low(labels0) == 0 && tape[3] == start_block && !if_spelling(u32_low(arrow0), u32_high(arrow0)) {
+        // Single unconditional exhaustive arm: retire unused pre-match snapshot/phis
+        // and lower straight-line in the current block so leaf inlining stays unblocked.
+        item = snapshot;
+        while item != 0 {
+            let dead_phi = tape[item + 6];
+            if dead_phi != 0 { tape[dead_phi] = OP_TOMBSTONE; }
+            tape[item] = OP_TOMBSTONE;
+            item = tape[item + 2];
+        }
+        tape[6] = prev_flags;
+        bind_match_fields(tape, state, u32_high(labels0), module, caller);
+        let body = scan_range(u32_high(arrow0), limit);
+        let debug_statement = if debugging && token_tag(body) != 123 { debug_tape_statement(tape, body) } else { 0u32 };
+        let value = if return_spelling(u32_low(body), u32_high(body)) {
+            let ret_after = statement_boundary(u32_high(body), limit, false);
+            let operand = if u32_high(ret_after) != 0 { u32_pair(1, u32_high(body)) }
+            else { expression(u32_pair(u32_high(body), limit), pack_expression_mode(module, 1, module[caller + 18]),
+                              nesting, module, caller, tape) };
+            if u32_high(operand) == 4294967295u32 { return operand; }
+            let prepared = prepare_return(tape, u32_low(operand), module, caller, u32_high(operand));
+            if u32_high(prepared) == 4294967295u32 { return prepared; }
+            finish_tasks(tape, 0, 0, module);
+            value_node(tape, 25, u32_low(prepared), 0, 0);
+            u32_pair(0, u32_high(operand))
+        } else if token_tag(body) == 123 {
+            block_items(u32_pair(u32_high(body), limit), hint << 1, nesting, module, caller, tape)
+        } else {
+            expression(u32_pair(u32_low(body), limit), pack_expression_mode(module, 1, hint), nesting, module, caller, tape)
+        };
+        if u32_high(value) == 4294967295u32 { return value; }
+        if debugging {
+            if debug_statement != 0 { tape[debug_statement + 3] = u32_high(value); }
+            debug_tape_end_bindings(tape, scope, u32_high(value));
+            debug_tape_close_scope(tape, debug_scope0, u32_high(value));
+        }
+        restore_scope(tape, module, scope);
+        var after = scan_range(u32_high(value), limit);
+        if token_tag(after) == 59 { after = scan_range(u32_high(after), limit); }
+        else if token_tag(after) != 125 && !line_before(u32_high(value), after) { return expression_error(u32_low(after)); }
+        if token_tag(after) != 125 { return expression_error(u32_low(after)); }
+        return u32_pair(u32_low(value), u32_high(after));
+    }
+    tape[6] = tape[6] | 33u32;
+    log_snapshot_to_branch(tape, module, snapshot);
     var edges = 0u32;
     var result_type = 0u32;
-    let debugging = debug_tape_enabled(tape);
+    var first_arm = true;
     while true {
-        let debug_scope = if debugging { debug_tape_scope(tape, cursor) } else { 0u32 };
-        let labels = match_labels(u32_pair(cursor, limit), state, module, tape, covered, coverage);
+        let debug_scope = if first_arm { debug_scope0 } else if debugging { debug_tape_scope(tape, cursor) } else { 0u32 };
+        let labels = if first_arm { labels0 } else { match_labels(u32_pair(cursor, limit), state, module, tape, covered, coverage) };
         if u32_high(labels) == 4294967295u32 { return labels; }
+        first_arm = false;
         let reject = u32_low(labels);
         bind_match_fields(tape, state, u32_high(labels), module, caller);
         var arrow = scan_range(u32_high(labels), limit);

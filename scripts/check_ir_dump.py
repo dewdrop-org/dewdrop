@@ -215,6 +215,7 @@ pub fn const_leaf() -> I32 {
     assert b";; debug line " in ir_dbg and b";; debug local " in ir_dbg and b";; debug value " in ir_dbg, ir_dbg[:400]
     assert b'  import func "provider"."log_i32" (i32) -> ()\n' in ir
     assert b'  export "choose" func ' in ir
+    assert b"\nstructs\n  struct Pair (words 2) {\n    x: i32 @0\n    y: i32 @1\n  }\n" in ir
     assert b";; Functions: 1 imported, " in ir
     assert b" = select " in ir
     assert b" = f64.neg " in ir
