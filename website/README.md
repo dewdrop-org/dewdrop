@@ -3,7 +3,7 @@
 Static Astro and Tailwind CSS website for the **Dewdrop** programming language (`https://dewdrop.sh` and `https://docs.dewdrop.sh`):
 
 - **Homepage** (`/`) — Hero with modern Dew sample, install switcher, measured benchmark metrics, interactive Direct-to-SSA 4-ISA compiler pipeline, interactive hardware benchmark visualizer, self-hosted 8-tool showcase, and community links.
-- **Documentation** (`/docs` and `/docs/[slug]`, deployed standalone to `docs.dewdrop.sh`) — Language guide (`&T`, `local`, `Array<F64>`/`Array<F32>`, `guard`, opaque newtypes, SIMD), CLI & `dewbug` reference, Wasm freestanding ABI tutorial, 58-module standard library overview, `@dewlang/cli` docs, and instant `Cmd/Ctrl+K` client-side docs search.
+- **Documentation** (`/docs`, `/docs/[slug]`, and `/docs/stdlib/[module]`, deployed standalone to `docs.dewdrop.sh`) — Language guide (`&T`, `StrView`, `b'x'`, `local`, `Array<F64>`/`Array<F32>`, `guard`, opaque newtypes, SIMD), CLI & `dewbug` reference, Wasm freestanding ABI tutorial, 63-module standard library reference (overview + 63 per-module API pages), `@dewlang/cli` docs, and instant `Cmd/Ctrl+K` client-side docs search.
 - **Playground** (`/playground`) — Client-side Dew compilation, formatting (`Shift+Alt+F`), execution in a killable Web Worker, clickable diagnostics, live SSA Tape IR (`--dump-ir`), and WAT / x86-64 / AArch64 / RISC-V 64 disassembly powered by `dewdrop.wasm`, `dew-language.wasm`, and `dewdis.wasm`.
 - **Downloads** (`/downloads`) — Hosted installers (`/install.sh`, `/install.ps1`), `@dewlang/cli`, platform-filtered release archives, and copyable SHA-256 verification commands.
 - **Changelog** (`/changelog`) — Chronological release and compiler-wave timeline.

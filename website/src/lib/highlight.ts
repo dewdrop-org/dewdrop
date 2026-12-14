@@ -69,6 +69,7 @@ const TYPES = new Set([
   'bool',
   'Unit',
   'String',
+  'StrView',
   'Array',
   'Ptr',
   'MutPtr',

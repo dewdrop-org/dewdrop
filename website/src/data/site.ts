@@ -7,8 +7,8 @@ export const SITE = {
   url: 'https://dewdrop.sh',
   docsDomain: 'docs.dewdrop.sh',
   docsUrl: 'https://docs.dewdrop.sh',
-  version: 'v0.3.1',
-  releaseDate: '2026-12-13',
+  version: 'v0.3.2',
+  releaseDate: '2026-12-14',
   repo: 'jtenner/dewdrop',
   githubUrl: 'https://github.com/jtenner/dewdrop',
   releasesUrl: 'https://github.com/jtenner/dewdrop/releases',
@@ -124,8 +124,8 @@ export const PIPELINE_STAGES: PipelineStage[] = [
     summary:
       'Reads multi-file packages through two bounded sliding windows with (start, end) byte-offset tokens—no token heap, no preprocessor, and no hidden imports.',
     highlights: [
-      'Unary &T checked reference types, b\'x\' byte character literals, and file-private local visibility',
-      'Top-of-function guard preconditions, #feature/#repr/#align/#locality decorators',
+      'First-class StrView zero-copy views, unary &T checked borrows, b\'x\' byte literals, and file-private local visibility',
+      'Unified --target/--os/--profile flags, typed -F #feature flags, and -D compile-time global constants',
       'Char literals, b"..." byte arrays, w"..." UTF-16LE literals, and native Array<F64>/Array<F32>',
     ],
     artifacts: ['scanner.dew', 'lexer.dew', 'module.dew'],
@@ -171,7 +171,7 @@ export const PIPELINE_STAGES: PipelineStage[] = [
     highlights: [
       'x86_64: AVX2/FMA/BMI (x86-64-v3) default with SIMD constant-pool rematerialization',
       'aarch64: 128-bit NEON auto-vectorization for Linux, Android, and Apple Silicon',
-      'riscv64: RV64GC + Zba/Zbb bitmanip + opt-in VLEN-agnostic RVV 1.0 + S-mode/OpenSBI kernel support',
+      'riscv64: RV64GC + Zba/Zbb bitmanip + opt-in VLEN-agnostic RVV 1.0 (--rvv) + S-mode/OpenSBI kernel support',
       'wasm32: wasm32-wasi (P1/P2), wasm32-unknown freestanding, and wasm32-js with 128-bit SIMD',
     ],
     artifacts: ['x86_backward.dew', 'aarch64_backward.dew', 'rv64_backward.dew', 'wasm32'],

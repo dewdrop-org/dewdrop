@@ -1,3 +1,5 @@
+import { STDLIB_MODULES } from './stdlib';
+
 export interface DocTableRow {
   col1: string;
   col2: string;
@@ -99,27 +101,27 @@ mise use -g github:jtenner/dewdrop`,
           headers: ['Command', 'Target / Mode', 'Output'],
           rows: [
             {
-              col1: 'dew compile -Dtarget=x86_64 -o hello.o hello.dew',
+              col1: 'dew compile --target=x86_64 -o hello.o hello.dew',
               col2: 'x86_64 ELF64 / Mach-O / PE',
               col3: '4-phase backward emitter using x86-64-v3 (AVX2, FMA, BMI) by default; static zero-libc Linux via `dewlink`.',
             },
             {
-              col1: 'dew compile -Dtarget=aarch64 -o hello.o hello.dew',
+              col1: 'dew compile --target=aarch64 -o hello.o hello.dew',
               col2: 'aarch64 ELF64 / Mach-O',
               col3: '4-phase backward emitter with 128-bit NEON auto-vectorization for Linux, Android, and Apple Silicon.',
             },
             {
-              col1: 'dew compile -Dtarget=riscv64 -o hello.o hello.dew',
+              col1: 'dew compile --target=riscv64 -o hello.o hello.dew',
               col2: 'riscv64 LP64D',
-              col3: '4-phase backward emitter with Zba/Zbb bitmanip enabled by default (`-Dzba=false -Dzbb=false` for pure RV64GC; `-Drvv=true` for VLEN-agnostic RVV 1.0).',
+              col3: '4-phase backward emitter with Zba/Zbb bitmanip enabled by default (`--no-zba --no-zbb` for pure RV64GC; `--rvv` for VLEN-agnostic RVV 1.0).',
             },
             {
-              col1: 'dew compile -Dtarget=wasm32-wasi -o hello.wasm hello.dew',
+              col1: 'dew compile --target=wasm32-wasi -o hello.wasm hello.dew',
               col2: 'WASI Preview 1/2',
               col3: 'Standalone WebAssembly module with shared `VEC_PLAN` 128-bit Wasm SIMD.',
             },
             {
-              col1: 'dew build -Dtarget=wasm-js -o dist/hello hello.dew',
+              col1: 'dew build --target=wasm-js -o dist/hello hello.dew',
               col2: 'JS / TS ESM',
               col3: 'Importable `.wasm`, `.mjs`, and `.d.ts` bundle.',
             },
@@ -297,12 +299,12 @@ pub fn main() -> U32 {
             },
             {
               col1: '&Array<T>',
-              col2: 'Checked borrow created with `&arr` (or auto-borrowed via dot-call). `&T` lowers identically to `&T` in every type position.',
+              col2: 'Checked borrow created with `&arr` (or auto-borrowed via dot-call) for zero-copy in-place mutation.',
               col3: 'Using a borrow after its frame returns traps with exit code 70.',
             },
             {
-              col1: '&T / &T',
-              col2: 'Generational handle to one element via `&arr[i]` (`ref_get` / `ref_set`).',
+              col1: '&T',
+              col2: 'Generational handle to one element or struct (`&arr[i]`, `&val`) supporting zero-copy field access and `ref_get` / `ref_set`.',
               col3: 'Survives array growth; traps with exit code 70 if used after its frame returns.',
             },
             {
@@ -355,7 +357,7 @@ fn pack_pair(lo: U32, hi: U32) -> U64 {
         id: 'method-calls',
         heading: 'Type-namespaced methods and dot chains',
         paragraphs: [
-          'Declare functions inside a type namespace (`fn Vec2::translate(...)`) or as free functions, and call them positionally or with dot syntax (`v.translate(...)`). Method lookup checks `Type::method` first, automatically aliases `T` ↔ `&T` (`&T`) receivers on arrays and element refs, and lets chains span multiple lines without parentheses. Transparent `type` aliases (such as `HashMap` or `Flags`) use explicit `Alias::method(...)` qualification.',
+          'Declare functions inside a type namespace (`fn Vec2::translate(...)`) or as free functions, and call them positionally or with dot syntax (`v.translate(...)`). Method lookup checks `Type::method` first, automatically aliases `T` ↔ `&T` receivers on structs, newtypes, arrays, and element refs, and lets chains span multiple lines without parentheses. Transparent `type` aliases (such as `HashMap` or `Flags`) use explicit `Alias::method(...)` qualification.',
         ],
         code: {
           filename: 'dot_calls.dew',
@@ -395,8 +397,8 @@ pub fn main() -> U32 {
           rows: [
             {
               col1: 'U8',
-              col2: 'u8 · 255u8 · 0xFFu8 · 0b1111_0000u8',
-              col3: 'Unsigned 8-bit integer. Convert to `U32` with `u32_from_u8(b)`.',
+              col2: "u8 · 255u8 · b'A' · b'\\n' · 0xFFu8 · 0b1111_0000u8",
+              col3: 'Unsigned 8-bit integer with first-class `b\'x\'` byte character literals. Convert to `U32` with `u32_from_u8(b)`.',
             },
             {
               col1: 'I32 / U32',
@@ -414,9 +416,9 @@ pub fn main() -> U32 {
               col3: 'IEEE-754 floating-point numbers with first-class `Array<F32>` / `Array<F64>` and SIMD support.',
             },
             {
-              col1: 'String / [U8; N] / [U16; N]',
+              col1: 'String / StrView / [U8; N] / [U16; N]',
               col2: '"hello\\n", b"ABC", w"UTF16"',
-              col3: 'Immutable UTF-8 strings, byte arrays (`b"..."`), and Windows/UEFI UTF-16LE literals (`w"..."`) with `.len` and bounds-checked indexing.',
+              col3: 'Immutable UTF-8 strings, first-class zero-copy `StrView` (accepting `String` or `&Array<U8>`), byte arrays (`b"..."`), and UTF-16LE literals (`w"..."`) with unified `.len` and bounds-checked indexing.',
             },
           ],
         },
@@ -549,7 +551,7 @@ fn require_nonzero(b: U32) -> U32 {
             },
             {
               col1: 'VEC_PLAN + 128-bit SIMD',
-              col2: 'AVX2/FMA/BMI on x86-64, 128-bit NEON on AArch64, and opt-in `-Drvv=true` VLEN-agnostic RVV 1.0 on RV64.',
+              col2: 'AVX2/FMA/BMI on x86-64, 128-bit NEON on AArch64, and opt-in `--rvv` VLEN-agnostic RVV 1.0 on RV64.',
               col3: 'Shares the same `VEC_PLAN` mid-end lowering to 128-bit WebAssembly SIMD and FP16.',
             },
             {
@@ -592,38 +594,38 @@ pub fn main() -> U32 {
         id: 'target-matrix',
         heading: '4-ISA compiler architecture & supported targets',
         paragraphs: [
-          'All three native backends (`x86_64`, `aarch64`, `riscv64`) compile through 4-phase backward register-allocating emitters (segmented liveness, Belady MIN eviction, 1-step forwarding, `10^loop_depth` spill weighting) and share the `VEC_PLAN` mid-end with `wasm32`. Switch targets with a single `-Dtarget` flag.',
+          'All three native backends (`x86_64`, `aarch64`, `riscv64`) compile through 4-phase backward register-allocating emitters (segmented liveness, Belady MIN eviction, 1-step forwarding, `10^loop_depth` spill weighting) and share the `VEC_PLAN` mid-end with `wasm32`. Switch targets with a single `--target` flag.',
         ],
         table: {
           headers: ['Target flag', 'Output format', 'Notes'],
           rows: [
             {
-              col1: '-Dtarget=x86_64',
+              col1: '--target=x86_64',
               col2: 'ELF64 / Mach-O / PE',
               col3: '4-phase backward emitter, x86-64-v3 (AVX2/FMA/BMI) default, static zero-libc Linux via `dewlink`, plus full native macOS/Windows stdlib parity.',
             },
             {
-              col1: '-Dtarget=aarch64',
+              col1: '--target=aarch64',
               col2: 'ELF64 / Mach-O',
               col3: '4-phase backward emitter with unified `VEC_PLAN` 128-bit NEON auto-vectorization for Linux, Android, and Apple Silicon.',
             },
             {
-              col1: '-Dtarget=riscv64',
+              col1: '--target=riscv64',
               col2: 'ELF64 (LP64D)',
-              col3: '4-phase backward emitter with Zba/Zbb bitmanip enabled by default (`-Dzba=false -Dzbb=false` for pure RV64GC); add `-Drvv=true` for RVV 1.0 or `-Dos=none -Dprofile=kernel` for S-mode/OpenSBI bare-metal ELF64.',
+              col3: '4-phase backward emitter with Zba/Zbb bitmanip enabled by default (`--no-zba --no-zbb` for pure RV64GC); add `--rvv` for RVV 1.0 or `--os=none --profile=kernel` for S-mode/OpenSBI bare-metal ELF64.',
             },
             {
-              col1: '-Dtarget=wasm32-wasi',
+              col1: '--target=wasm32-wasi',
               col2: 'WASI Preview 1 / 2',
-              col3: 'Add `--wasi2` to emit WASI 0.2 components; shares `VEC_PLAN` 128-bit Wasm SIMD lowering.',
+              col3: 'Add `--wasi2` (or `--target=wasm32-wasip2`) to emit WASI 0.2 components; shares `VEC_PLAN` 128-bit Wasm SIMD lowering.',
             },
             {
-              col1: '-Dtarget=wasm32-unknown',
+              col1: '--target=wasm32-unknown',
               col2: 'Core Wasm (.wasm)',
               col3: 'Standalone multi-memory Wasm module. Pair with `freestanding;` for zero runtime imports (see **Wasm Freestanding ABI**).',
             },
             {
-              col1: '-Dtarget=wasm32-js',
+              col1: '--target=wasm32-js',
               col2: '.wasm + .mjs + .d.ts',
               col3: 'Generates a typed ESM bundle with string and array marshalling.',
             },
@@ -637,23 +639,23 @@ pub fn main() -> U32 {
     group: 'Standard Library & Targets',
     title: 'WebAssembly Freestanding ABI Tutorial',
     shortTitle: 'Wasm Freestanding ABI',
-    lead: 'Build zero-runtime, zero-import WebAssembly modules with `freestanding;` and `-Dtarget=wasm32-unknown`. Learn the two-memory contract, the compiler-provided host stack API, passive-data UTF-8 strings, and how complicated `#repr(C)` structs are returned on the stack via `sret`.',
+    lead: 'Build zero-runtime, zero-import WebAssembly modules with `freestanding;` and `--target=wasm32-unknown`. Learn the two-memory contract, the compiler-provided host stack API, passive-data UTF-8 strings, and how complicated `#repr(C)` structs are returned on the stack via `sret`.',
     sections: [
       {
         id: 'overview',
         heading: 'When to use freestanding Wasm',
         paragraphs: [
-          'If you want automatic JavaScript and TypeScript bindings for Dew’s managed collections, compile with `-Dtarget=wasm-js`. Reach for `freestanding;` with `-Dtarget=wasm32-unknown` when you want a tiny, standalone core Wasm module with **zero checked-runtime (`rt.*`) imports**—ideal for plugins, compute/DSP kernels, custom JS/Rust/Go/Wasmtime embedders, or writing a runtime itself.',
+          'If you want automatic JavaScript and TypeScript bindings for Dew’s managed collections, compile with `--target=wasm-js`. Reach for `freestanding;` with `--target=wasm32-unknown` when you want a tiny, standalone core Wasm module with **zero checked-runtime (`rt.*`) imports**—ideal for plugins, compute/DSP kernels, custom JS/Rust/Go/Wasmtime embedders, or writing a runtime itself.',
           'Place `freestanding;` as the very first tokens of your first source file and compile directly to a `.wasm` binary. Neither `dew compile` nor `dew build` links the checked runtime for `wasm32-unknown`.',
         ],
         code: {
           filename: 'build.sh',
           lang: 'sh',
           source: `# Compile a freestanding Dew module straight to a standalone core Wasm binary
-dew compile -Dtarget=wasm32-unknown -o abi_demo.wasm abi_demo.dew
+dew compile --target=wasm32-unknown -o abi_demo.wasm abi_demo.dew
 
 # Equivalent: dew build emits the core module directly for wasm32-unknown
-dew build -Dtarget=wasm32-unknown -o abi_demo.wasm abi_demo.dew`,
+dew build --target=wasm32-unknown -o abi_demo.wasm abi_demo.dew`,
         },
       },
       {
@@ -1075,18 +1077,72 @@ console.log(callBuildReport('Wasm', 77, 12345678901234567n, 98.5));`,
     ],
   },
   {
+    slug: 'npm-cli',
+    group: 'Standard Library & Targets',
+    title: '@dewlang/cli — WebAssembly CLI & ESM API',
+    shortTitle: '@dewlang/cli',
+    monoLabel: true,
+    lead: 'If you work in a JavaScript or TypeScript environment, `@dewlang/cli` runs the Dewdrop compiler, formatter, and debugger inside Node.js 20+ with no native install.',
+    sections: [
+      {
+        id: 'npm-install',
+        heading: 'Use it from the command line',
+        paragraphs: [
+          'Install the package globally to use the same `dew` commands on any machine that runs Node.js.',
+        ],
+        code: {
+          filename: 'cli_usage.sh',
+          lang: 'sh',
+          source: `npm install -g @dewlang/cli
+
+# Compile Dew to WebAssembly or native object files
+dew compile --target=wasm32-wasi -o main.wasm main.dew
+dew compile --target=x86_64 --os=linux -o main.o main.dew
+
+# Type-check or format source
+dew check main.dew
+dew fmt --check main.dew`,
+        },
+      },
+      {
+        id: 'esm-api',
+        heading: 'Call the compiler from JavaScript or TypeScript',
+        paragraphs: [
+          'You can also import `compile` and `formatSource` directly to compile in-memory files, read diagnostics, or format code inside build tools and web apps.',
+        ],
+        code: {
+          filename: 'compile.mjs',
+          lang: 'js',
+          source: `import { compile, formatSource } from '@dewlang/cli';
+
+const result = await compile({
+  args: ['--target=wasm32-wasi', 'main.dew'],
+  files: {
+    'main.dew': 'pub fn main() -> U32 { 42 }\\n',
+  },
+});
+
+console.log(result.exitCode, result.artifact.length, result.diagnostics);
+
+const formatted = await formatSource('pub fn main()->U32{42}\\n');
+console.log(formatted.text);`,
+        },
+      },
+    ],
+  },
+  {
     slug: 'stdlib',
     group: 'Standard Library & Targets',
     title: 'Standard Library Reference',
     shortTitle: 'stdlib (63 modules)',
     monoLabel: true,
-    lead: 'Dewdrop includes 63 source modules for collections, packed byte buffers, SWAR/SIMD kernels, console I/O, files, CLI flags, networking, crypto, compression, JSON/YAML/TOML/CSV, ULP-gated math, atomics, and freestanding primitives—with type-namespaced methods across 54 of 55 auto-resolved modules.',
+    lead: 'Dewdrop includes 63 source modules for collections, packed byte buffers, `StrView`/UTF-8, SWAR/SIMD kernels, console I/O, files, CLI flags, networking, crypto, compression, JSON/YAML/TOML/CSV, ULP-gated math, atomics, and freestanding primitives. Select any module below or in the left sidebar to browse every type, constant, function, and parameter.',
     sections: [
       {
         id: 'usage',
         heading: 'Automatic stdlib resolution & `dew.json`',
         paragraphs: [
-          'You no longer need to pass `stdlib/*.dew` paths manually: `dew` scans your sources against `stdlib/manifest.json` and pulls in required stdlib modules and transitive dependencies automatically. You can also pin modules in `dew.json` via `"stdlib": ["io", "flags", "yaml"]`, or pass `--no-auto-stdlib` to opt out.',
+          'You do not need to pass `stdlib/*.dew` paths manually: `dew` scans your sources against `stdlib/manifest.json` and pulls in required stdlib modules and transitive dependencies automatically. You can also pin modules in `dew.json` via `"stdlib": ["io", "flags", "yaml"]`, or pass `--no-auto-stdlib` to opt out.',
         ],
         code: {
           filename: 'build_with_stdlib.sh',
@@ -1097,59 +1153,10 @@ dew build -o build/app app.dew`,
         },
       },
       {
-        id: 'modules-table',
-        heading: 'Core modules',
-        table: {
-          headers: ['Modules', 'Area', 'What they provide'],
-          rows: [
-            {
-              col1: 'arrays.dew · hash.dew · btree.dew · heap.dew · lru.dew',
-              col2: 'Collections',
-              col3: 'Native `Array<F64>`/`Array<F32>`/integer sort & search, SWAR hash maps, B-trees, 4-ary heaps, LRU caches, tries, opaque `SlotKey` arenas, bloom filters, and Fenwick trees.',
-            },
-            {
-              col1: 'bytes.dew · utf8.dew · binbuf.dew · swar.dew',
-              col2: 'Bytes & UTF-8',
-              col3: 'Packed 64B-aligned `Array<U8>`, SWAR/SIMD bulk byte & UTF-8 kernels, `StringList`, and typed binary codecs.',
-            },
-            {
-              col1: 'io.dew · fs.dew · files.dew · path.dew',
-              col2: 'Console & Files',
-              col3: '`write`, `write_ln`, `read_in`, buffered streams, opaque `Dir`/`File` sync FS, atomic writes, and portable paths across Linux, macOS, Windows, and WASI.',
-            },
-            {
-              col1: 'args.dew · flags.dew · env.dew · process.dew · platform.dew',
-              col2: 'CLI & Process',
-              col3: 'Cross-target args, `Flags::*` parser, env/temp dirs, child processes, and compile-time target/OS introspection.',
-            },
-            {
-              col1: 'sockets.dew · net.dew · tls.dew · http.dew · url.dew',
-              col2: 'Networking',
-              col3: 'Opaque IPv4/IPv6 TCP & UDP sockets (Linux, macOS, Windows, WASI 0.2), Linux host OpenSSL TLS, HTTP/1.1 wire & redirect helpers, and URL parsing.',
-            },
-            {
-              col1: 'json.dew · yaml.dew · toml.dew · csv.dew · semver.dew · uuid.dew · glob.dew',
-              col2: 'Formats',
-              col3: 'Zero-DOM tape/node-table JSON, YAML 1.2 (`YamlDoc::*`), TOML 1.0 (`TomlDoc::*`), RFC 4180 CSV, SemVer 2.0, UUID v4/v7, and path globs.',
-            },
-            {
-              col1: 'crypto.dew · compress.dew · numbers.dew · math.dew',
-              col2: 'Crypto, Zip & Math',
-              col3: 'Zero-libc SHA-256/SHA-512, AVX2 BLAKE3, HKDF/PBKDF2, DEFLATE/zlib/gzip, Eisel-Lemire/Ryu floats, and ULP-gated transcendentals.',
-            },
-            {
-              col1: 'atomic.dew · arena.dew · alloc_foundation.dew · ptr.dew',
-              col2: 'Systems & Atomics',
-              col3: '`Atomic*`, `SpinLock`, `RwSpinLock`, `Once`, `WaitGroup`, `SpscRing`, typed addresses, and freestanding allocators.',
-            },
-          ],
-        },
-      },
-      {
         id: 'console-and-flags',
         heading: 'Build a CLI with `io.dew` and `Flags`',
         paragraphs: [
-          'Combine `stdlib/io.dew` and `stdlib/flags.dew` to read command-line flags and standard input with the same code on native Linux, macOS, Windows, and WASI. Because `Flags` is a transparent alias for `Array<U8>`, call its methods with `Flags::...` qualification; `dew run greet.dew` resolves all stdlib dependencies automatically.',
+          'Combine `stdlib/io.dew` and `stdlib/flags.dew` to read command-line flags and standard input with the same code on native Linux, macOS, Windows, and WASI. Because `Flags` is a transparent alias for `Array<U8>`, call its methods with `Flags::...` qualification (or wrap `&cli` with `Flags::handle(&cli)`); `dew run greet.dew` resolves all stdlib dependencies automatically.',
         ],
         code: {
           filename: 'greet.dew',
@@ -1189,60 +1196,6 @@ dew build -o build/app app.dew`,
         }
     }
 }`,
-        },
-      },
-    ],
-  },
-  {
-    slug: 'npm-cli',
-    group: 'Standard Library & Targets',
-    title: '@dewlang/cli — WebAssembly CLI & ESM API',
-    shortTitle: '@dewlang/cli',
-    monoLabel: true,
-    lead: 'If you work in a JavaScript or TypeScript environment, `@dewlang/cli` runs the Dewdrop compiler, formatter, and debugger inside Node.js 20+ with no native install.',
-    sections: [
-      {
-        id: 'npm-install',
-        heading: 'Use it from the command line',
-        paragraphs: [
-          'Install the package globally to use the same `dew` commands on any machine that runs Node.js.',
-        ],
-        code: {
-          filename: 'cli_usage.sh',
-          lang: 'sh',
-          source: `npm install -g @dewlang/cli
-
-# Compile Dew to WebAssembly or native object files
-dew compile -Dtarget=wasm32-wasi -o main.wasm main.dew
-dew compile -Dtarget=x86_64 -Dos=linux -o main.o main.dew
-
-# Type-check or format source
-dew check main.dew
-dew fmt --check main.dew`,
-        },
-      },
-      {
-        id: 'esm-api',
-        heading: 'Call the compiler from JavaScript or TypeScript',
-        paragraphs: [
-          'You can also import `compile` and `formatSource` directly to compile in-memory files, read diagnostics, or format code inside build tools and web apps.',
-        ],
-        code: {
-          filename: 'compile.mjs',
-          lang: 'js',
-          source: `import { compile, formatSource } from '@dewlang/cli';
-
-const result = await compile({
-  args: ['-Dtarget=wasm32-wasi', 'main.dew'],
-  files: {
-    'main.dew': 'pub fn main() -> U32 { 42 }\\n',
-  },
-});
-
-console.log(result.exitCode, result.artifact.length, result.diagnostics);
-
-const formatted = await formatSource('pub fn main()->U32{42}\\n');
-console.log(formatted.text);`,
         },
       },
     ],
@@ -1299,6 +1252,21 @@ export function getDocsSearchIndex(): DocSearchItem[] {
         keywords: cleanMarkdown(`${page.title} ${heading} ${tableKeywords} ${stepKeywords} ${(section.paragraphs ?? []).join(' ')}`).toLowerCase(),
       });
     }
+  }
+  for (const mod of STDLIB_MODULES) {
+    const fnNames = mod.functions.map((f) => f.name).join(' ');
+    const typeNames = mod.types.map((t) => t.name).join(' ');
+    const constNames = mod.constants.map((c) => c.name).join(' ');
+    items.push({
+      slug: mod.slug,
+      group: 'Standard Library & Targets',
+      pageTitle: 'stdlib',
+      title: mod.filename,
+      snippet: cleanMarkdown(mod.summary).slice(0, 170),
+      keywords: cleanMarkdown(
+        `stdlib ${mod.name} ${mod.filename} ${mod.category} ${mod.summary} ${typeNames} ${constNames} ${fnNames}`,
+      ).toLowerCase(),
+    });
   }
   return items;
 }

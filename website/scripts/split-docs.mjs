@@ -34,6 +34,20 @@ function redirectHtml(targetUrl) {
 `;
 }
 
+function collectNestedRoutes(rootDir, relPrefix = '') {
+  const routes = [];
+  for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    const full = path.join(rootDir, entry.name);
+    if (fs.existsSync(path.join(full, 'index.html'))) {
+      routes.push(rel);
+    }
+    routes.push(...collectNestedRoutes(full, rel));
+  }
+  return routes;
+}
+
 if (!fs.existsSync(docsSrcDir)) {
   console.error('[split-docs] Missing dist/docs — run `astro build` first.');
   process.exit(1);
@@ -50,26 +64,24 @@ for (const shared of ['_astro', 'favicon.svg']) {
   }
 }
 
-const slugs = [];
 for (const entry of fs.readdirSync(docsSrcDir, { withFileTypes: true })) {
   const src = path.join(docsSrcDir, entry.name);
   const dst = path.join(distDocsDir, entry.name);
   fs.cpSync(src, dst, { recursive: true });
-  if (entry.isDirectory()) {
-    slugs.push(entry.name);
-  }
 }
+
+const routeSlugs = collectNestedRoutes(distDocsDir);
 
 // 2. Replace dist/docs/* on the main site with lightweight redirects to docs.dewdrop.sh
 fs.rmSync(docsSrcDir, { recursive: true, force: true });
 fs.mkdirSync(docsSrcDir, { recursive: true });
 fs.writeFileSync(path.join(docsSrcDir, 'index.html'), redirectHtml(`${DOCS_ORIGIN}/`));
-for (const slug of slugs) {
-  const slugDir = path.join(docsSrcDir, slug);
+for (const slug of routeSlugs) {
+  const slugDir = path.join(docsSrcDir, ...slug.split('/'));
   fs.mkdirSync(slugDir, { recursive: true });
   fs.writeFileSync(path.join(slugDir, 'index.html'), redirectHtml(`${DOCS_ORIGIN}/${slug}/`));
 }
 
 console.log(
-  `[split-docs] built docs.dewdrop.sh bundle (${slugs.length} chapter routes) -> dist-docs/ and wrote redirects in dist/docs/`,
+  `[split-docs] built docs.dewdrop.sh bundle (${routeSlugs.length} chapter & stdlib routes) -> dist-docs/ and wrote redirects in dist/docs/`,
 );
