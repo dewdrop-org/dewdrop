@@ -284,6 +284,67 @@ def check_compile_rejections(compiler: pathlib.Path, tmp: pathlib.Path) -> None:
             "pub fn main() -> U32 { let p = fn_ptr(f); 0 }\n",
             None,
         ),
+        (
+            "newtype_call_rejects_raw_string",
+            "enum Tok { Tok(StrView) }\n"
+            "fn take(t: Tok) -> U32 { match t { Tok::Tok(v) => v.len } }\n"
+            "pub fn main() -> U32 { take(\"raw\") }\n",
+            None,
+        ),
+        (
+            "opaque_newtype_rejects_raw_binding_and_return",
+            "opaque enum Secret { Secret(StrView) }\n"
+            "fn leak() -> Secret { \"raw\" }\n"
+            "pub fn main() -> U32 { let _ = leak(); 0 }\n",
+            None,
+        ),
+        (
+            "escape_return_array_strview_via_call",
+            "fn make_arr(v: StrView) -> Array<StrView> { let a: Array<StrView> = [v]; a }\n"
+            "fn bad() -> Array<StrView> { let b: Array<U8> = [65u8]; make_arr(b) }\n"
+            "pub fn main() -> U32 { 0 }\n",
+            "local Array<U8>",
+        ),
+        (
+            "escape_return_tuple_via_call",
+            "fn make_pair(v: StrView) -> (StrView, U32) { (v, v.len) }\n"
+            "fn bad() -> (StrView, U32) { let b: Array<U8> = [65u8]; make_pair(b) }\n"
+            "pub fn main() -> U32 { 0 }\n",
+            "local Array<U8>",
+        ),
+        (
+            "escape_local_ref_struct_write_then_return",
+            "struct H { mut v: StrView }\n"
+            "fn bad() -> H { let b: Array<U8> = [65u8]; let h = H::{ v: \"\" }; let r = &h; r.v = b; h }\n"
+            "pub fn main() -> U32 { 0 }\n",
+            "local Array<U8>",
+        ),
+        (
+            "escape_local_ref_array_push_then_return",
+            "fn bad() -> Array<StrView> { let b: Array<U8> = [65u8]; let xs: Array<StrView> = []; let r = &xs; r.push(b); xs }\n"
+            "pub fn main() -> U32 { 0 }\n",
+            "local Array<U8>",
+        ),
+        (
+            "escape_helper_out_param_nonlocal",
+            "fn fill(src: &Array<U8>, out: &Array<StrView>) -> Unit { out.push(src); }\n"
+            "fn bad(out: &Array<StrView>) -> Unit { let b: Array<U8> = [65u8]; fill(&b, out); }\n"
+            "pub fn main() -> U32 { 0 }\n",
+            "local Array<U8>",
+        ),
+        (
+            "escape_helper_out_param_local_then_return",
+            "fn fill(src: &Array<U8>, out: &Array<StrView>) -> Unit { out.push(src); }\n"
+            "fn bad() -> Array<StrView> { let b: Array<U8> = [65u8]; let out: Array<StrView> = []; fill(&b, &out); out }\n"
+            "pub fn main() -> U32 { 0 }\n",
+            "local Array<U8>",
+        ),
+        (
+            "abi_arity_32_plus_sret_overflow",
+            "fn bad(" + ", ".join(f"a{i}: U32" for i in range(32)) + ") -> StrView { \"x\" }\n"
+            "pub fn main() -> U32 { 0 }\n",
+            None,
+        ),
     ]
     for name, src, expect_substr in cases:
         path = tmp / f"reject_{name}.dew"

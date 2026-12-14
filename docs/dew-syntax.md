@@ -922,7 +922,10 @@ It unifies `String`, `[U8; N]`, `Array<U8>`, and `&Array<U8>` at API boundaries:
 - **Implicit coercions:** `String`, `[U8; N]`, `Array<U8>`, and `&Array<U8>`
   implicitly coerce to `StrView` in function arguments, `let`/`var` bindings,
   assignments, `if`/`else`/`match` arms, `return`/`guard` values, struct/enum/tuple
-  constructors, and `Array<StrView>` literals/pushes/stores.
+  constructors, and `Array<StrView>` literals/pushes/stores. Coercing a `null`
+  `String` produces an empty `StrView` (`len == 0`). Implicit coercion targets
+  `StrView` directly and never bypasses nominal or `opaque` thin newtypes
+  wrapping `StrView`.
 - **Operations:** `.len` and `.length` return `U32`, `v[index]` returns `U8`
   with deterministic bounds checking (trap exit 70 on OOB), `v.slice(start, end)`
   returns a sub-`StrView` (also available directly on `String`, `[U8; N]`,
@@ -932,7 +935,9 @@ It unifies `String`, `[U8; N]`, `Array<U8>`, and `&Array<U8>` at API boundaries:
 - **Storage & collections:** `StrView` can be stored in structs, enums
   (`Option<StrView>`), tuples, thin newtypes, and `Array<StrView>` (providing
   O(1) random access over many slices with a single scratch slot).
-- **Lifetime safety:** Returning a `StrView` (or an aggregate containing one)
+- **Lifetime & aliasing:** `StrView` snapshots `(ptr, len)` at creation time;
+  do not read from a `StrView` after mutating/growing/clearing the backing
+  `Array<U8>` it borrows. Returning a `StrView` (or an aggregate containing one)
   that borrows a local `Array<U8>`, or storing a local-origin `StrView` into a
   caller-owned `&Struct` or `&Array<StrView>`, is rejected at compile time.
   Views borrowing `String`, `[U8; N]`, or caller-provided `StrView`/`&Array<U8>`
