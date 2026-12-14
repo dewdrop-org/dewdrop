@@ -189,23 +189,27 @@ theorem lexeme_onLine (source : ByteSource) (first limit : Nat) (ordered : first
     · rename_i char
       exact char_onLine source first limit inside char
     · split
-      · rename_i quoted
-        dsimp only
-        split
-        · rename_i prefixed
-          have ⟨_, quoteInside, quote⟩ := (LexerPriority.prefixedQuote_iff source first limit).mp prefixed
-          exact OnLine.append (.one (head inside)) (quote_onLine source (first + 1) limit quoteInside quote)
-        · rename_i plain
-          have quote : source first = 34 := by simpa [plain] using quoted
-          exact quote_onLine source first limit inside quote
+      · rename_i prefChar
+        have ⟨_, charInside, quote⟩ := (LexerPriority.prefixedChar_iff source first limit).mp prefChar
+        exact OnLine.append (.one (head inside)) (char_onLine source (first + 1) limit charInside quote)
       · split
-        · rename_i number
-          exact number_onLine source first limit inside number
+        · rename_i quoted
+          dsimp only
+          split
+          · rename_i prefixed
+            have ⟨_, quoteInside, quote⟩ := (LexerPriority.prefixedQuote_iff source first limit).mp prefixed
+            exact OnLine.append (.one (head inside)) (quote_onLine source (first + 1) limit quoteInside quote)
+          · rename_i plain
+            have quote : source first = 34 := by simpa [plain] using quoted
+            exact quote_onLine source first limit inside quote
         · split
-          · exact word_onLine source first limit inside (head inside)
+          · rename_i number
+            exact number_onLine source first limit inside number
           · split
-            · exact directive_onLine source first limit inside (head inside)
-            · exact punctuation_onLine source first limit (head inside)
+            · exact word_onLine source first limit inside (head inside)
+            · split
+              · exact directive_onLine source first limit inside (head inside)
+              · exact punctuation_onLine source first limit (head inside)
 
 theorem scanRange_onLine (source : ByteSource) (start limit : Nat) (ordered : start ≤ limit) :
     let span := LexerComplete.scanRange source start limit

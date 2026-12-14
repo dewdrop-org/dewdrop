@@ -238,7 +238,8 @@ def reservedWord (source : ByteSource) (span : Span) : Option ReservedWord :=
 
 def prefixedString (source : ByteSource) (span : Span) : Bool :=
   let head := source span.first
-  (head == 98 || head == 119) && decide (2 ≤ span.stop - span.first) && source (span.first + 1) == 34
+  ((head == 98 || head == 119) && decide (2 ≤ span.stop - span.first) && source (span.first + 1) == 34) ||
+    (head == 98 && decide (2 ≤ span.stop - span.first) && source (span.first + 1) == 39)
 
 private theorem reservedWord_congr (left right : ByteSource) (span : Span)
     (head : left span.first = right span.first)

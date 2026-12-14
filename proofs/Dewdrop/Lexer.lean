@@ -282,6 +282,7 @@ private def unsupportedStart (source : ByteSource) (start limit : Nat) : Bool :=
   let first := source start
   first == 39 || first == 34 ||
     ((first == 98 || first == 119) && decide (start + 1 < limit) && source (start + 1) == 34) ||
+    (first == 98 && decide (start + 1 < limit) && source (start + 1) == 39) ||
     (first == 35 && decide (start + 8 ≤ limit))
 
 /-- The ordinary branches of `lexeme_end` in the original priority order. -/

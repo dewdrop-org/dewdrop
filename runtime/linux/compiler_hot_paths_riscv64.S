@@ -727,7 +727,7 @@ fast_entry dh_source_scan_token
     j .Ltok_done
 .Ltok_ident_check:
     li a3, 98               /* 'b' */
-    beq t1, a3, .Ltok_bw
+    beq t1, a3, .Ltok_b
     li a3, 119              /* 'w' */
     bne t1, a3, .Ltok_ident
 .Ltok_bw:
@@ -735,6 +735,15 @@ fast_entry dh_source_scan_token
     add t0, t4, t2
     lbu t6, 0(t0)
     li a3, 34               /* '"' */
+    beq t6, a3, .Lslow_dh_source_scan_token
+    j .Ltok_ident
+.Ltok_b:
+    bgeu t2, t3, .Ltok_bw_end
+    add t0, t4, t2
+    lbu t6, 0(t0)
+    li a3, 34               /* '"' */
+    beq t6, a3, .Lslow_dh_source_scan_token
+    li a3, 39               /* '\'' */
     beq t6, a3, .Lslow_dh_source_scan_token
     j .Ltok_ident
 .Ltok_bw_end:

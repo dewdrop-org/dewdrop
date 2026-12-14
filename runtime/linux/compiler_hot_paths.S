@@ -892,15 +892,24 @@ fast_entry dh_source_scan_token
     jne .Lslow_dh_source_scan_token
     jmp .Ltok_done
 .Ltok_ident_check:
-    /* Reject b" and w" prefixed strings */
+    /* Reject b", b', and w" prefixed literals */
     cmp $98, %eax
-    je .Ltok_bw
+    je .Ltok_b
     cmp $119, %eax
     jne .Ltok_ident
 .Ltok_bw:
     cmp %r9d, %edi
     jae .Ltok_bw_end
     cmpb $34, (%r8,%rdi)
+    je .Lslow_dh_source_scan_token
+    jmp .Ltok_ident
+.Ltok_b:
+    cmp %r9d, %edi
+    jae .Ltok_bw_end
+    movzbl (%r8,%rdi), %ecx
+    cmp $34, %ecx
+    je .Lslow_dh_source_scan_token
+    cmp $39, %ecx
     je .Lslow_dh_source_scan_token
     jmp .Ltok_ident
 .Ltok_bw_end:
