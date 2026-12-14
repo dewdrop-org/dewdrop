@@ -86,7 +86,7 @@ test "inactive" { missing_function() }
 
     negative_cases = (
         (("--runner=unknown",), b"unknown test runtime"),
-        (("--runner=wasmtime", "--runner=native"), b"duplicate feature: runtime"),
+        (("--runner=wasmtime", "--runner=native"), b"duplicate option: --runner"),
         (("--runner=wasmtime", "--target=x86_64"), b"requires a wasm32-wasi target"),
         (("--runner=native", "--target=wasm32-wasi"), b"requires a supported native target"),
     )

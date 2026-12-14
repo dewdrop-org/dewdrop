@@ -54,8 +54,20 @@ RESERVED_DEFINE_NAMES = frozenset({
 })
 
 
-def parse_defines(defines, *, target: str | None = None, os_name: str | None = None,
-                  runner: str | None = None) -> tuple[dict[str, str], bool]:
+def _single_option(flag: str, value) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return None
+        if len(value) > 1:
+            raise ValueError(f"duplicate option: {flag}")
+        return str(value[0])
+    return str(value)
+
+
+def parse_defines(defines, *, target=None, os_name=None,
+                  runner=None) -> tuple[dict[str, str], bool]:
     """Parse -D compile-time constants plus first-class --target / --os / --runner.
 
     Returns (meta_dict, wasi2_flag) where meta_dict holds 'target', 'os', 'runtime'
@@ -72,12 +84,15 @@ def parse_defines(defines, *, target: str | None = None, os_name: str | None = N
             raise ValueError(f"duplicate constant define: {name}")
         parsed[name] = value if sep else None
 
-    if target is not None:
-        parsed["target"] = target
-    if os_name is not None:
-        parsed["os"] = os_name
-    if runner is not None:
-        parsed["runtime"] = runner
+    target_val = _single_option("--target", target)
+    os_val = _single_option("--os", os_name)
+    runner_val = _single_option("--runner", runner)
+    if target_val is not None:
+        parsed["target"] = target_val
+    if os_val is not None:
+        parsed["os"] = os_val
+    if runner_val is not None:
+        parsed["runtime"] = runner_val
 
     wasi2 = False
     if "target" in parsed:
@@ -174,10 +189,13 @@ def parse_module_specs(raw_specs) -> list[tuple[str, str]]:
 
 
 def add_target_options(parser, *, with_runner: bool = False) -> None:
-    parser.add_argument("--target", help="compilation target (e.g. x86_64, aarch64, riscv64, wasm32-wasi, wasm32-wasip2, wasm32-js)")
-    parser.add_argument("--os", dest="os_name", help="target operating system (e.g. linux, macos, windows, wasi, facet, js, none)")
+    parser.add_argument("--target", action="append", default=[],
+                        help="compilation target (e.g. x86_64, aarch64, riscv64, wasm32-wasi, wasm32-wasip2, wasm32-js)")
+    parser.add_argument("--os", dest="os_name", action="append", default=[],
+                        help="target operating system (e.g. linux, macos, windows, wasi, facet, js, none)")
     if with_runner:
-        parser.add_argument("--runner", help="execution runner (native, wasmtime, slipstream, or qemu)")
+        parser.add_argument("--runner", action="append", default=[],
+                            help="execution runner (native, wasmtime, slipstream, or qemu)")
     parser.add_argument("--profile", choices=("checked", "compact", "large", "kernel"),
                         help="runtime capacity/compilation profile")
     parser.add_argument("--max-specializations", dest="max_specializations", type=int,
