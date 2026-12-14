@@ -770,9 +770,23 @@ fn net_plat_tcp_connect(row: Address, addr: Address) -> I32 {
     0
 }
 
+fn linux_net_deadline_from_ms(timeout_ms: U32) -> U64 {
+    let dur_ns = if timeout_ms == 0 { 30000000000u64 } else { u32_pair(timeout_ms, 0) * 1000000u64 };
+    let now = ds_monotonic_nanos();
+    if now == 18446744073709551615u64 { return 18446744073709551615u64; }
+    if now > 18446744073709551615u64 - dur_ns { 18446744073709551615u64 } else { now + dur_ns }
+}
+
+fn linux_net_wait_budget(scratch: Address, fd: U32, events: U32, timeout_ms: U32, deadline_ns: U64) -> Bool {
+    if deadline_ns != 18446744073709551615u64 {
+        return linux_net_wait_deadline(scratch, fd, events, deadline_ns);
+    }
+    linux_net_wait(scratch, fd, events, linux_timeout_sec(timeout_ms), linux_timeout_ns(timeout_ms))
+}
+
 fn net_plat_tcp_listen(row: Address, addr: Address, backlog: U32) -> I32 {
     let family = raw_load32(addr);
-    let res = linux_open_sock_family(family, 1);
+    let res = linux_open_sock_family(family, 2049); // SOCK_STREAM | SOCK_NONBLOCK
     if linux_is_err(res) { return linux_errno_to_io(res); }
     let fd = u32_low(res);
     let scratch = linux_net_scratch();
@@ -799,19 +813,44 @@ fn net_plat_tcp_accept(listener: Address, peer: Address, peer_out: Address) -> I
     let listener_flags = linux_net_load_u32(listener + 4);
     if (listener_flags & 3) != 0 { return -6; }
     let fd = raw_load32(listener);
+    let read_ms = linux_net_load_u32(listener + 48);
     let scratch = linux_net_scratch();
     let len_ptr = scratch + 32;
-    raw_store32(len_ptr, 28);
-    var res = linux_net_accept(fd, scratch, len_ptr, 524288);
-    while res == 18446744073709551612u64 {
+    let deadline_ns = if read_ms > 0 { linux_net_deadline_from_ms(read_ms) } else { 18446744073709551615u64 };
+    var spins = 0u32;
+    while true {
+        if read_ms > 0 {
+            if !linux_net_wait_budget(scratch, fd, 1, read_ms, deadline_ns) { return -4; } // TimedOut
+        }
         raw_store32(len_ptr, 28);
-        res = linux_net_accept(fd, scratch, len_ptr, 524288);
+        var res = linux_net_accept(fd, scratch, len_ptr, 524288);
+        while res == 18446744073709551612u64 {
+            raw_store32(len_ptr, 28);
+            res = linux_net_accept(fd, scratch, len_ptr, 524288);
+        }
+        if res == 18446744073709551605u64 {
+            // -EAGAIN / -EWOULDBLOCK
+            if read_ms > 0 {
+                spins = spins + 1;
+                if deadline_ns == 18446744073709551615u64 && spins >= 16 { return -4; }
+                continue;
+            }
+            linux_net_pollfd(scratch, fd, 1);
+            var ready = linux_net_ppoll(scratch, 1, 0, 0, 0);
+            while ready == 18446744073709551612u64 {
+                ready = linux_net_ppoll(scratch, 1, 0, 0, 0);
+            }
+            if linux_is_err(ready) { return linux_errno_to_io(ready); }
+            if ready != 1 { return -6; }
+            continue;
+        }
+        if linux_is_err(res) { return linux_errno_to_io(res); }
+        let _ = linux_decode_sockaddr(scratch, raw_load32(len_ptr), peer_out);
+        raw_store32(peer, u32_low(res));
+        raw_store32(peer + 4, 1 | (listener_flags & 4));
+        return 0;
     }
-    if linux_is_err(res) { return linux_errno_to_io(res); }
-    let _ = linux_decode_sockaddr(scratch, raw_load32(len_ptr), peer_out);
-    raw_store32(peer, u32_low(res));
-    raw_store32(peer + 4, 1 | (listener_flags & 4));
-    0
+    -6
 }
 
 fn net_plat_tcp_shutdown(row: Address, how: U32) -> I32 {
@@ -835,14 +874,27 @@ fn net_plat_tcp_read(row: Address, out: Address, count: U32) -> I32 {
     let fd = raw_load32(row);
     let timeout_ms = linux_net_load_u32(row + 48);
     let scratch = linux_net_scratch();
-    if !linux_net_wait(scratch, fd, 1, linux_timeout_sec(timeout_ms), linux_timeout_ns(timeout_ms)) {
-        return -4; // TimedOut
-    }
     let extent = u32_pair(count, 0);
-    var res = linux_net_read(fd, out, extent);
-    while res == 18446744073709551612u64 { res = linux_net_read(fd, out, extent); }
-    if linux_is_err(res) { return linux_errno_to_io(res); }
-    net_i32_from_bits(u32_low(res))
+    let deadline_ns = linux_net_deadline_from_ms(timeout_ms);
+    var spins = 0u32;
+    while true {
+        if !linux_net_wait_budget(scratch, fd, 1, timeout_ms, deadline_ns) {
+            return -4; // TimedOut
+        }
+        var res = linux_net_recvfrom(fd, out, extent, 64, 0, 0); // MSG_DONTWAIT
+        while res == 18446744073709551612u64 {
+            res = linux_net_recvfrom(fd, out, extent, 64, 0, 0);
+        }
+        if res == 18446744073709551605u64 {
+            // -EAGAIN / -EWOULDBLOCK
+            spins = spins + 1;
+            if deadline_ns == 18446744073709551615u64 && spins >= 16 { return -4; }
+            continue;
+        }
+        if linux_is_err(res) { return linux_errno_to_io(res); }
+        return net_i32_from_bits(u32_low(res));
+    }
+    -4
 }
 
 fn net_plat_tcp_write(row: Address, input: Address, count: U32) -> I32 {
@@ -850,14 +902,27 @@ fn net_plat_tcp_write(row: Address, input: Address, count: U32) -> I32 {
     let fd = raw_load32(row);
     let timeout_ms = linux_net_load_u32(row + 52);
     let scratch = linux_net_scratch();
-    if !linux_net_wait(scratch, fd, 4, linux_timeout_sec(timeout_ms), linux_timeout_ns(timeout_ms)) {
-        return -4; // TimedOut
-    }
     let extent = u32_pair(count, 0);
-    var res = linux_net_send(fd, input, extent, 16384, 0, 0);
-    while res == 18446744073709551612u64 { res = linux_net_send(fd, input, extent, 16384, 0, 0); }
-    if linux_is_err(res) { return linux_errno_to_io(res); }
-    net_i32_from_bits(u32_low(res))
+    let deadline_ns = linux_net_deadline_from_ms(timeout_ms);
+    var spins = 0u32;
+    while true {
+        if !linux_net_wait_budget(scratch, fd, 4, timeout_ms, deadline_ns) {
+            return -4; // TimedOut
+        }
+        var res = linux_net_send(fd, input, extent, 16448, 0, 0); // MSG_NOSIGNAL | MSG_DONTWAIT
+        while res == 18446744073709551612u64 {
+            res = linux_net_send(fd, input, extent, 16448, 0, 0);
+        }
+        if res == 18446744073709551605u64 {
+            // -EAGAIN / -EWOULDBLOCK
+            spins = spins + 1;
+            if deadline_ns == 18446744073709551615u64 && spins >= 16 { return -4; }
+            continue;
+        }
+        if linux_is_err(res) { return linux_errno_to_io(res); }
+        return net_i32_from_bits(u32_low(res));
+    }
+    -4
 }
 
 fn net_plat_local_addr(row: Address, out: Address) -> I32 {
@@ -916,20 +981,31 @@ fn net_plat_udp_send_to(row: Address, data: Address, count: U32, addr: Address) 
     let fd = raw_load32(row);
     let timeout_ms = linux_net_load_u32(row + 52);
     let scratch = linux_net_scratch();
-    if !linux_net_wait(scratch, fd, 4, linux_timeout_sec(timeout_ms), linux_timeout_ns(timeout_ms)) { return -4; }
-    var sa = 0u64;
-    var sa_len = 0u32;
-    if addr != 0 {
-        sa = scratch;
-        sa_len = linux_encode_sockaddr(addr, sa);
-    }
     let extent = u32_pair(count, 0);
-    var res = linux_net_send(fd, data, extent, 16384, sa, sa_len);
-    while res == 18446744073709551612u64 {
-        res = linux_net_send(fd, data, extent, 16384, sa, sa_len);
+    let deadline_ns = linux_net_deadline_from_ms(timeout_ms);
+    var spins = 0u32;
+    while true {
+        if !linux_net_wait_budget(scratch, fd, 4, timeout_ms, deadline_ns) { return -4; }
+        var sa = 0u64;
+        var sa_len = 0u32;
+        if addr != 0 {
+            sa = scratch;
+            sa_len = linux_encode_sockaddr(addr, sa);
+        }
+        var res = linux_net_send(fd, data, extent, 16448, sa, sa_len); // MSG_NOSIGNAL | MSG_DONTWAIT
+        while res == 18446744073709551612u64 {
+            res = linux_net_send(fd, data, extent, 16448, sa, sa_len);
+        }
+        if res == 18446744073709551605u64 {
+            // -EAGAIN / -EWOULDBLOCK
+            spins = spins + 1;
+            if deadline_ns == 18446744073709551615u64 && spins >= 16 { return -4; }
+            continue;
+        }
+        if linux_is_err(res) { return linux_errno_to_io(res); }
+        return net_i32_from_bits(u32_low(res));
     }
-    if linux_is_err(res) { return linux_errno_to_io(res); }
-    net_i32_from_bits(u32_low(res))
+    -4
 }
 
 fn net_plat_udp_recv_from(row: Address, out: Address, max_bytes: U32, addr_out: Address) -> I32 {
@@ -937,19 +1013,30 @@ fn net_plat_udp_recv_from(row: Address, out: Address, max_bytes: U32, addr_out: 
     let fd = raw_load32(row);
     let timeout_ms = linux_net_load_u32(row + 48);
     let scratch = linux_net_scratch();
-    if !linux_net_wait(scratch, fd, 1, linux_timeout_sec(timeout_ms), linux_timeout_ns(timeout_ms)) { return -4; }
     let sa = if addr_out != 0 { scratch } else { 0u64 };
     let len_ptr = if addr_out != 0 { scratch + 32 } else { 0u64 };
-    if len_ptr != 0 { raw_store32(len_ptr, 28); }
     let extent = u32_pair(max_bytes, 0);
-    var res = linux_net_recvfrom(fd, out, extent, 0, sa, len_ptr);
-    while res == 18446744073709551612u64 {
+    let deadline_ns = linux_net_deadline_from_ms(timeout_ms);
+    var spins = 0u32;
+    while true {
+        if !linux_net_wait_budget(scratch, fd, 1, timeout_ms, deadline_ns) { return -4; }
         if len_ptr != 0 { raw_store32(len_ptr, 28); }
-        res = linux_net_recvfrom(fd, out, extent, 0, sa, len_ptr);
+        var res = linux_net_recvfrom(fd, out, extent, 64, sa, len_ptr); // MSG_DONTWAIT
+        while res == 18446744073709551612u64 {
+            if len_ptr != 0 { raw_store32(len_ptr, 28); }
+            res = linux_net_recvfrom(fd, out, extent, 64, sa, len_ptr);
+        }
+        if res == 18446744073709551605u64 {
+            // -EAGAIN / -EWOULDBLOCK
+            spins = spins + 1;
+            if deadline_ns == 18446744073709551615u64 && spins >= 16 { return -4; }
+            continue;
+        }
+        if linux_is_err(res) { return linux_errno_to_io(res); }
+        if addr_out != 0 {
+            let _ = linux_decode_sockaddr(sa, raw_load32(len_ptr), addr_out);
+        }
+        return net_i32_from_bits(u32_low(res));
     }
-    if linux_is_err(res) { return linux_errno_to_io(res); }
-    if addr_out != 0 {
-        let _ = linux_decode_sockaddr(sa, raw_load32(len_ptr), addr_out);
-    }
-    net_i32_from_bits(u32_low(res))
+    -4
 }

@@ -70,10 +70,14 @@ fn macos_net_load_be64(input: Address) -> U64 {
 
 fn macos_net_configure_fd(fd: U32, nonblock: Bool) -> Unit {
     let _ = macos_net_fcntl(fd, 2u32, 1u64); // F_SETFD, FD_CLOEXEC
-    if nonblock {
-        let cur = macos_net_fcntl(fd, 3u32, 0u64); // F_GETFL
-        if cur != 4294967295u32 {
-            let _ = macos_net_fcntl(fd, 4u32, u32_pair(cur | 4u32, 0)); // F_SETFL, O_NONBLOCK=4
+    let cur = macos_net_fcntl(fd, 3u32, 0u64); // F_GETFL
+    if cur != 4294967295u32 {
+        if nonblock {
+            if (cur & 4u32) == 0 {
+                let _ = macos_net_fcntl(fd, 4u32, u32_pair(cur | 4u32, 0)); // F_SETFL, O_NONBLOCK=4
+            }
+        } else if (cur & 4u32) != 0 {
+            let _ = macos_net_fcntl(fd, 4u32, u32_pair(cur & 4294967291u32, 0)); // clear O_NONBLOCK
         }
     }
     let opt = macos_net_scratch() + 48;
@@ -387,10 +391,33 @@ fn net_plat_tcp_connect(row: Address, addr: Address) -> I32 {
     0
 }
 
+fn macos_net_deadline_from_ms(timeout_ms: U32) -> U64 {
+    let ms = if timeout_ms == 0 { 30000u32 } else if timeout_ms > 2147483647u32 { 2147483647u32 } else { timeout_ms };
+    let dur = u32_pair(ms, 0) * 1000000u64;
+    let now = ds_monotonic_nanos();
+    if now == 18446744073709551615u64 { return 18446744073709551615u64; }
+    if now > 18446744073709551615u64 - dur { 18446744073709551615u64 } else { now + dur }
+}
+
+fn macos_net_wait_budget(scratch: Address, fd: U32, events: U32, timeout_ms: U32, deadline_ns: U64) -> Bool {
+    if deadline_ns == 18446744073709551615u64 {
+        return macos_net_wait_ms(scratch, fd, events, timeout_ms);
+    }
+    let now = ds_monotonic_nanos();
+    if now == 18446744073709551615u64 || now >= deadline_ns { return false; }
+    let rem_ns = deadline_ns - now;
+    let rem_sec = stdlib_seconds_from_ns(rem_ns);
+    let sub_ms = divide_nonzero(u32_low(rem_ns - rem_sec * 1000000000u64), 1000000);
+    var rem_ms = if rem_sec >= 2147482u64 { 2147483647u32 } else { u32_low(rem_sec) * 1000u32 + sub_ms };
+    if rem_ms == 0 { rem_ms = 1; }
+    macos_net_wait_ms(scratch, fd, events, rem_ms)
+}
+
 fn net_plat_tcp_listen(row: Address, addr: Address, backlog: U32) -> I32 {
     let family = raw_load32(addr);
     let fd = macos_open_sock_family(family, 1u32);
     if fd == 4294967295u32 { return macos_last_io_err(); }
+    macos_net_configure_fd(fd, true);
     let scratch = macos_net_scratch();
     raw_store32(scratch + 32, 1);
     let _ = macos_net_setsockopt(fd, 65535u32, 4u32, scratch + 32, 4u32); // SOL_SOCKET, SO_REUSEADDR
@@ -414,20 +441,48 @@ fn net_plat_tcp_accept(listener: Address, peer: Address, peer_out: Address) -> I
     let listener_flags = macos_net_load_u32(listener + 4);
     if (listener_flags & 3) != 0 { return -6; }
     let fd = raw_load32(listener);
+    let read_ms = macos_net_load_u32(listener + 48);
     let scratch = macos_net_scratch();
     let len_ptr = scratch + 32;
-    raw_store32(len_ptr, 28);
-    var res = macos_net_accept(fd, scratch, len_ptr);
-    while res == 4294967295u32 && macos_errno() == 4 {
+    let deadline_ns = if read_ms > 0 { macos_net_deadline_from_ms(read_ms) } else { 18446744073709551615u64 };
+    var spins = 0u32;
+    while true {
+        if read_ms > 0 {
+            if !macos_net_wait_budget(scratch, fd, 1u32, read_ms, deadline_ns) { return -4; } // TimedOut
+        }
         raw_store32(len_ptr, 28);
-        res = macos_net_accept(fd, scratch, len_ptr);
+        var res = macos_net_accept(fd, scratch, len_ptr);
+        while res == 4294967295u32 && macos_errno() == 4 {
+            raw_store32(len_ptr, 28);
+            res = macos_net_accept(fd, scratch, len_ptr);
+        }
+        if res == 4294967295u32 {
+            if macos_errno() == 35 { // EAGAIN / EWOULDBLOCK
+                if read_ms > 0 {
+                    spins = spins + 1;
+                    if deadline_ns == 18446744073709551615u64 && spins >= 16 { return -4; }
+                    continue;
+                }
+                raw_store32(scratch, fd);
+                raw_store16(scratch + 4, 1);
+                raw_store16(scratch + 6, 0);
+                var ready = macos_net_poll(scratch, 1, -1);
+                while ready < 0 && macos_errno() == 4 {
+                    ready = macos_net_poll(scratch, 1, -1);
+                }
+                if ready < 0 { return macos_last_io_err(); }
+                if ready != 1 { return -6; }
+                continue;
+            }
+            return macos_last_io_err();
+        }
+        macos_net_configure_fd(res, false);
+        let _ = macos_decode_sockaddr(scratch, raw_load32(len_ptr), peer_out);
+        raw_store32(peer, res);
+        raw_store32(peer + 4, 1 | (listener_flags & 4));
+        return 0;
     }
-    if res == 4294967295u32 { return macos_last_io_err(); }
-    macos_net_configure_fd(res, false);
-    let _ = macos_decode_sockaddr(scratch, raw_load32(len_ptr), peer_out);
-    raw_store32(peer, res);
-    raw_store32(peer + 4, 1 | (listener_flags & 4));
-    0
+    -6
 }
 
 fn net_plat_tcp_shutdown(row: Address, how: U32) -> I32 {
@@ -451,14 +506,26 @@ fn net_plat_tcp_read(row: Address, out: Address, count: U32) -> I32 {
     let fd = raw_load32(row);
     let timeout_ms = macos_net_load_u32(row + 48);
     let scratch = macos_net_scratch();
-    if !macos_net_wait_ms(scratch, fd, 1u32, timeout_ms) { return -4; }
     let extent = u32_pair(count, 0);
-    var res = macos_net_recv(fd, out, extent, 0u32);
-    while res == 18446744073709551615u64 && macos_errno() == 4 {
-        res = macos_net_recv(fd, out, extent, 0u32);
+    let deadline_ns = macos_net_deadline_from_ms(timeout_ms);
+    var spins = 0u32;
+    while true {
+        if !macos_net_wait_budget(scratch, fd, 1u32, timeout_ms, deadline_ns) { return -4; }
+        var res = macos_net_recv(fd, out, extent, 128u32); // MSG_DONTWAIT
+        while res == 18446744073709551615u64 && macos_errno() == 4 {
+            res = macos_net_recv(fd, out, extent, 128u32);
+        }
+        if res == 18446744073709551615u64 {
+            if macos_errno() == 35 { // EAGAIN / EWOULDBLOCK
+                spins = spins + 1;
+                if deadline_ns == 18446744073709551615u64 && spins >= 16 { return -4; }
+                continue;
+            }
+            return macos_last_io_err();
+        }
+        return net_i32_from_bits(u32_low(res));
     }
-    if res == 18446744073709551615u64 { return macos_last_io_err(); }
-    net_i32_from_bits(u32_low(res))
+    -4
 }
 
 fn net_plat_tcp_write(row: Address, input: Address, count: U32) -> I32 {
@@ -466,14 +533,26 @@ fn net_plat_tcp_write(row: Address, input: Address, count: U32) -> I32 {
     let fd = raw_load32(row);
     let timeout_ms = macos_net_load_u32(row + 52);
     let scratch = macos_net_scratch();
-    if !macos_net_wait_ms(scratch, fd, 4u32, timeout_ms) { return -4; }
     let extent = u32_pair(count, 0);
-    var res = macos_net_send(fd, input, extent, 0u32);
-    while res == 18446744073709551615u64 && macos_errno() == 4 {
-        res = macos_net_send(fd, input, extent, 0u32);
+    let deadline_ns = macos_net_deadline_from_ms(timeout_ms);
+    var spins = 0u32;
+    while true {
+        if !macos_net_wait_budget(scratch, fd, 4u32, timeout_ms, deadline_ns) { return -4; }
+        var res = macos_net_send(fd, input, extent, 128u32); // MSG_DONTWAIT
+        while res == 18446744073709551615u64 && macos_errno() == 4 {
+            res = macos_net_send(fd, input, extent, 128u32);
+        }
+        if res == 18446744073709551615u64 {
+            if macos_errno() == 35 { // EAGAIN / EWOULDBLOCK
+                spins = spins + 1;
+                if deadline_ns == 18446744073709551615u64 && spins >= 16 { return -4; }
+                continue;
+            }
+            return macos_last_io_err();
+        }
+        return net_i32_from_bits(u32_low(res));
     }
-    if res == 18446744073709551615u64 { return macos_last_io_err(); }
-    net_i32_from_bits(u32_low(res))
+    -4
 }
 
 fn net_plat_local_addr(row: Address, out: Address) -> I32 {
@@ -531,20 +610,32 @@ fn net_plat_udp_send_to(row: Address, data: Address, count: U32, addr: Address) 
     let fd = raw_load32(row);
     let timeout_ms = macos_net_load_u32(row + 52);
     let scratch = macos_net_scratch();
-    if !macos_net_wait_ms(scratch, fd, 4u32, timeout_ms) { return -4; }
-    var sa = 0u64;
-    var sa_len = 0u32;
-    if addr != 0 {
-        sa = scratch;
-        sa_len = macos_encode_sockaddr(addr, sa);
-    }
     let extent = u32_pair(count, 0);
-    var res = macos_net_sendto(fd, data, extent, 0u32, sa, sa_len);
-    while res == 18446744073709551615u64 && macos_errno() == 4 {
-        res = macos_net_sendto(fd, data, extent, 0u32, sa, sa_len);
+    let deadline_ns = macos_net_deadline_from_ms(timeout_ms);
+    var spins = 0u32;
+    while true {
+        if !macos_net_wait_budget(scratch, fd, 4u32, timeout_ms, deadline_ns) { return -4; }
+        var sa = 0u64;
+        var sa_len = 0u32;
+        if addr != 0 {
+            sa = scratch;
+            sa_len = macos_encode_sockaddr(addr, sa);
+        }
+        var res = macos_net_sendto(fd, data, extent, 128u32, sa, sa_len); // MSG_DONTWAIT
+        while res == 18446744073709551615u64 && macos_errno() == 4 {
+            res = macos_net_sendto(fd, data, extent, 128u32, sa, sa_len);
+        }
+        if res == 18446744073709551615u64 {
+            if macos_errno() == 35 { // EAGAIN / EWOULDBLOCK
+                spins = spins + 1;
+                if deadline_ns == 18446744073709551615u64 && spins >= 16 { return -4; }
+                continue;
+            }
+            return macos_last_io_err();
+        }
+        return net_i32_from_bits(u32_low(res));
     }
-    if res == 18446744073709551615u64 { return macos_last_io_err(); }
-    net_i32_from_bits(u32_low(res))
+    -4
 }
 
 fn net_plat_udp_recv_from(row: Address, out: Address, max_bytes: U32, addr_out: Address) -> I32 {
@@ -552,19 +643,31 @@ fn net_plat_udp_recv_from(row: Address, out: Address, max_bytes: U32, addr_out: 
     let fd = raw_load32(row);
     let timeout_ms = macos_net_load_u32(row + 48);
     let scratch = macos_net_scratch();
-    if !macos_net_wait_ms(scratch, fd, 1u32, timeout_ms) { return -4; }
     let sa = if addr_out != 0 { scratch } else { 0u64 };
     let len_ptr = if addr_out != 0 { scratch + 32 } else { 0u64 };
-    if len_ptr != 0 { raw_store32(len_ptr, 28); }
     let extent = u32_pair(max_bytes, 0);
-    var res = macos_net_recvfrom(fd, out, extent, 0u32, sa, len_ptr);
-    while res == 18446744073709551615u64 && macos_errno() == 4 {
+    let deadline_ns = macos_net_deadline_from_ms(timeout_ms);
+    var spins = 0u32;
+    while true {
+        if !macos_net_wait_budget(scratch, fd, 1u32, timeout_ms, deadline_ns) { return -4; }
         if len_ptr != 0 { raw_store32(len_ptr, 28); }
-        res = macos_net_recvfrom(fd, out, extent, 0u32, sa, len_ptr);
+        var res = macos_net_recvfrom(fd, out, extent, 128u32, sa, len_ptr); // MSG_DONTWAIT
+        while res == 18446744073709551615u64 && macos_errno() == 4 {
+            if len_ptr != 0 { raw_store32(len_ptr, 28); }
+            res = macos_net_recvfrom(fd, out, extent, 128u32, sa, len_ptr);
+        }
+        if res == 18446744073709551615u64 {
+            if macos_errno() == 35 { // EAGAIN / EWOULDBLOCK
+                spins = spins + 1;
+                if deadline_ns == 18446744073709551615u64 && spins >= 16 { return -4; }
+                continue;
+            }
+            return macos_last_io_err();
+        }
+        if addr_out != 0 {
+            let _ = macos_decode_sockaddr(sa, raw_load32(len_ptr), addr_out);
+        }
+        return net_i32_from_bits(u32_low(res));
     }
-    if res == 18446744073709551615u64 { return macos_last_io_err(); }
-    if addr_out != 0 {
-        let _ = macos_decode_sockaddr(sa, raw_load32(len_ptr), addr_out);
-    }
-    net_i32_from_bits(u32_low(res))
+    -4
 }

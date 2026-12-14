@@ -226,16 +226,20 @@ fast_entry ds_compiler_unalias
     add t4, t2, t4
     lwu t5, 0(t4)
     li t6, 3
-    beq t5, t6, .Luna_loop
+    beq t5, t6, .Luna_enter_loop
     li t6, 51
-    beq t5, t6, .Luna_loop
+    beq t5, t6, .Luna_enter_loop
     li t6, 4
     beq t5, t6, .Luna_call
     sext.w a0, t3
     ret
+.Luna_enter_loop:
+    mv t0, t1
 .Luna_loop:
     li t6, 1
     bleu t3, t6, .Luna_done
+    beqz t0, .Lslow_ds_compiler_unalias
+    addi t0, t0, -1
     addi t6, t3, 1
     bgeu t6, t1, .Lslow_ds_compiler_unalias
     lwu t3, 4(t4)

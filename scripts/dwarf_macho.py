@@ -38,9 +38,18 @@ def assembly_sections(sections, function_labels, assembly_bytes):
     starts = sorted(function_labels)
     for name, section in sections.items():
         if name == ".debug_dew_types":
-            yield ".section __DATA_CONST,__dew_debug_type"
+            sectname = "__dew_debug_type"
+            directive = f".section __DATA_CONST,{sectname}"
+        elif name == ".debug_dew_sources":
+            sectname = "__dew_sources"
+            directive = f".section __DWARF,{sectname},regular,debug"
         else:
-            yield f".section __DWARF,_{name.replace('.', '_')},regular,debug"
+            sectname = f"_{name.replace('.', '_')}"
+            directive = f".section __DWARF,{sectname},regular,debug"
+        assert len(sectname.encode("utf-8")) <= 16, (
+            f"Mach-O section name exceeds 16 bytes: {sectname!r} (from {name!r})"
+        )
+        yield directive
         position = 0
         for fixup in section.fixups:
             yield from assembly_bytes(section.data[position:fixup.offset])
