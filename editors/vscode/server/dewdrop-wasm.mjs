@@ -420,27 +420,93 @@ export async function compileWithWasm(options = {}) {
   return { exitCode, artifact, stderr, diagnostics, elapsedMs };
 }
 
-// Standalone CLI entry point: `node dewdrop-wasm.mjs [--target=...] file.dew ...`
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === __filename;
-if (isMain) {
-  const cliArgs = process.argv.slice(2);
+/**
+ * Parse standalone CLI arguments and map input file paths to collision-free virtual keys.
+ *
+ * @param {string[]} cliArgs
+ * @param {string} [cwd]
+ * @returns {{ outPath: string | null; compilerArgs: string[]; files: Record<string, Buffer> }}
+ */
+export function prepareCliInputs(cliArgs, cwd = process.cwd()) {
   let outPath = null;
-  const compilerArgs = [];
-  const files = {};
+  const parsed = [];
+  const reservedKeys = new Set();
+  const absBaseCounts = new Map();
+  const seenAbsResolved = new Set();
+
   for (let i = 0; i < cliArgs.length; i++) {
     const arg = cliArgs[i];
     if (arg === '-o' && i + 1 < cliArgs.length) {
       outPath = cliArgs[++i];
       continue;
     }
-    if (!arg.startsWith('-') && fs.existsSync(arg) && fs.statSync(arg).isFile()) {
-      const virtualName = path.isAbsolute(arg) ? path.basename(arg) : arg.replace(/\\/g, '/');
-      files[virtualName] = fs.readFileSync(arg);
-      compilerArgs.push(virtualName);
+    const resolved = !arg.startsWith('-') ? path.resolve(cwd, arg) : null;
+    if (resolved && fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+      if (path.isAbsolute(arg)) {
+        const rel = path.relative(cwd, resolved);
+        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+          const virt = rel.replace(/\\/g, '/');
+          reservedKeys.add(normalizeVirtualKey(virt));
+          parsed.push({ kind: 'file', arg, resolved, preferred: virt, isOutsideAbs: false });
+        } else {
+          const base = path.basename(resolved);
+          const normBase = normalizeVirtualKey(base);
+          if (!seenAbsResolved.has(resolved)) {
+            seenAbsResolved.add(resolved);
+            absBaseCounts.set(normBase, (absBaseCounts.get(normBase) || 0) + 1);
+          }
+          parsed.push({ kind: 'file', arg, resolved, preferred: base, isOutsideAbs: true });
+        }
+      } else {
+        const virt = arg.replace(/\\/g, '/');
+        reservedKeys.add(normalizeVirtualKey(virt));
+        parsed.push({ kind: 'file', arg, resolved, preferred: virt, isOutsideAbs: false });
+      }
     } else {
-      compilerArgs.push(arg);
+      parsed.push({ kind: 'arg', arg });
     }
   }
+
+  const compilerArgs = [];
+  const files = {};
+  const usedVirtual = new Map();
+  const resolvedToVirtual = new Map();
+  let absIdx = 0;
+
+  for (const item of parsed) {
+    if (item.kind === 'arg') {
+      compilerArgs.push(item.arg);
+      continue;
+    }
+    const existing = resolvedToVirtual.get(item.resolved);
+    if (existing !== undefined) {
+      compilerArgs.push(existing);
+      continue;
+    }
+    let virtualName = item.preferred;
+    let norm = normalizeVirtualKey(virtualName);
+    const needsDisambig = item.isOutsideAbs
+      ? (reservedKeys.has(norm) || (absBaseCounts.get(norm) || 0) > 1 || usedVirtual.has(norm))
+      : (usedVirtual.has(norm) && usedVirtual.get(norm) !== item.resolved);
+    if (needsDisambig) {
+      const base = path.basename(item.resolved);
+      do {
+        virtualName = `__abs_${absIdx++}/${base}`;
+        norm = normalizeVirtualKey(virtualName);
+      } while (usedVirtual.has(norm) || reservedKeys.has(norm));
+    }
+    usedVirtual.set(norm, item.resolved);
+    resolvedToVirtual.set(item.resolved, virtualName);
+    files[virtualName] = fs.readFileSync(item.resolved);
+    compilerArgs.push(virtualName);
+  }
+  return { outPath, compilerArgs, files };
+}
+
+// Standalone CLI entry point: `node dewdrop-wasm.mjs [--target=...] file.dew ...`
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === __filename;
+if (isMain) {
+  const { outPath, compilerArgs, files } = prepareCliInputs(process.argv.slice(2), process.cwd());
   compileWithWasm({ args: compilerArgs, files, preopenDir: process.cwd() })
     .then((res) => {
       if (res.stderr) process.stderr.write(res.stderr);

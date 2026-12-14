@@ -489,6 +489,8 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
         tdef = types[tid]
         if tdef["kind"] == "fixed_bytes":
             lines.append(f"rt.__dew_js_set({handle_expr}, {slot_expr}, __lowerFixedBytes({expr}, {tdef['length']}));")
+        elif tdef["kind"] == "array":
+            lines.append(f"rt.__dew_js_set({handle_expr}, {slot_expr}, __lower_arr_t{tid}({expr}));")
         elif tdef["kind"] in ("struct", "enum", "tuple"):
             lines.append(f"__lower_t{tid}({handle_expr}, {slot_expr}, {expr});")
         else:
@@ -522,6 +524,8 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
         tdef = types[tid]
         if tdef["kind"] == "fixed_bytes":
             return f"__hoistFixedBytes(rt.__dew_js_get({handle_expr}, {slot_expr}), {tdef['length']})"
+        if tdef["kind"] == "array":
+            return f"__hoist_arr_t{tid}(rt.__dew_js_get({handle_expr}, {slot_expr}) >>> 0)"
         if tdef["kind"] in ("struct", "enum", "tuple"):
             return f"__hoist_t{tid}({handle_expr}, {slot_expr})"
         raise ValueError(f"unsupported inline field type {tid}")

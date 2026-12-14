@@ -31,20 +31,28 @@ async function main() {
   let indentWidth = 4;
   const files = [];
 
+  let positionalOnly = false;
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i];
-    if (a === '-h' || a === '--help') {
+    if (!positionalOnly && a === '--') {
+      positionalOnly = true;
+      continue;
+    }
+    if (!positionalOnly && (a === '-h' || a === '--help')) {
       process.stdout.write('usage: dew fmt [--check] [--stdout] [--indent N] [FILE ...]\n');
       return 0;
     }
-    if (a === '--check') checkOnly = true;
-    else if (a === '--stdout') toStdout = true;
-    else if (a === '-w') toStdout = false;
-    else if (a === '--indent') {
+    if (!positionalOnly && a === '--check') checkOnly = true;
+    else if (!positionalOnly && a === '--stdout') toStdout = true;
+    else if (!positionalOnly && a === '-w') toStdout = false;
+    else if (!positionalOnly && a === '--indent') {
       if (i + 1 >= args.length) return 2;
       const value = Number(args[++i]);
       if (!Number.isInteger(value) || value < 1 || value > 8) return 2;
       indentWidth = value;
+    } else if (!positionalOnly && a.startsWith('-') && a.length > 1) {
+      process.stderr.write(`dew fmt: unknown option '${a}'\n`);
+      return 2;
     } else {
       files.push(a);
     }
@@ -66,7 +74,7 @@ async function main() {
     const res = applyFormatPlan(text, ops);
     if (isStdin || toStdout) {
       process.stdout.write(res.bytes);
-      if (isStdin && checkOnly && res.changed && exitCode === 0) exitCode = 1;
+      if (checkOnly && res.changed && exitCode === 0) exitCode = 1;
     } else if (checkOnly) {
       if (res.changed) {
         process.stdout.write(`${target}\n`);

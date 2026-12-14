@@ -56,11 +56,12 @@ fast_entry dd_view_get
     lw t4, 4(t0)
     slli t4, t4, 34
     bltz t4, .Lslow_dd_view_get
-    lw t1, 0(t0)
-    bgeu a1, t1, .Lslow_dd_view_get
-    ld t2, 16(t0)
+    lwu t1, 0(t0)
     slli t3, a1, 32
-    srli t3, t3, 30
+    srli t3, t3, 32
+    bgeu t3, t1, .Lslow_dd_view_get
+    ld t2, 16(t0)
+    slli t3, t3, 2
     add t2, t2, t3
     lw a0, 0(t2)
     ret
@@ -93,11 +94,12 @@ fast_entry dd_view_set
     lw t4, 4(t0)
     slli t4, t4, 34
     bltz t4, .Lslow_dd_view_set
-    lw t1, 0(t0)
-    bgeu a1, t1, .Lslow_dd_view_set
-    ld t2, 16(t0)
+    lwu t1, 0(t0)
     slli t3, a1, 32
-    srli t3, t3, 30
+    srli t3, t3, 32
+    bgeu t3, t1, .Lslow_dd_view_set
+    ld t2, 16(t0)
+    slli t3, t3, 2
     add t2, t2, t3
     sw a2, 0(t2)
     mv a0, a2
@@ -200,9 +202,11 @@ fast_entry ds_compiler_reset_words
     lw t4, 4(t0)
     slli t4, t4, 34
     bltz t4, .Lslow_ds_compiler_reset_words
-    lw t1, 0(t0)
-    bltu t1, a1, .Lslow_ds_compiler_reset_words
-    sw a1, 0(t0)
+    lwu t1, 0(t0)
+    slli t3, a1, 32
+    srli t3, t3, 32
+    bltu t1, t3, .Lslow_ds_compiler_reset_words
+    sw t3, 0(t0)
     li a0, 0
     ret
 slow_tail ds_compiler_reset_words
@@ -267,7 +271,8 @@ fast_entry dd_enter
     lwu t1, 12(t0)
     li t2, 32
     bgeu t1, t2, .Lslow_dd_enter
-    snez t3, a0
+    slli t3, a0, 32
+    snez t3, t3
     add t2, t0, t1
     sb t3, 64(t2)
     addiw t1, t1, 1
