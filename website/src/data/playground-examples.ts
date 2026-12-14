@@ -189,6 +189,90 @@ pub fn main() -> U32 {
 `,
   },
   {
+    id: 'impl-sort',
+    label: '#impl & Generic Sort',
+    filename: 'impl_sort.dew',
+    description: 'Zero-vtable #impl(ord|eq|and|or) type methods, <T: ord> generic Array::sort, and &T comparisons.',
+    code: `struct Task {
+    priority: I32
+    id: I32
+}
+
+#impl(ord)
+pub fn Task::cmp(a: &Task, b: &Task) -> I32 {
+    if a.priority < b.priority { return -1 }
+    if a.priority > b.priority { return 1 }
+    if a.id < b.id { -1 } else if a.id > b.id { 1 } else { 0 }
+}
+
+#impl(eq)
+pub fn Task::eq(a: &Task, b: &Task) -> Bool {
+    a.priority == b.priority && a.id == b.id
+}
+
+struct Perms {
+    bits: U32
+}
+
+#impl(and)
+pub fn Perms::and(a: &Perms, b: &Perms) -> Perms {
+    Perms::{ bits: a.bits & b.bits }
+}
+
+#impl(or)
+pub fn Perms::or(a: &Perms, b: &Perms) -> Perms {
+    Perms::{ bits: a.bits | b.bits }
+}
+
+fn Array::sort<T: ord>(items: &Array<T>) -> U32 {
+    var i: U32 = 1
+    while i < items.len {
+        let key = items[i]
+        var j = i
+        while j > 0 {
+            let prev = items[j - 1]
+            if Ord::cmp(key, prev) >= 0 { break }
+            items[j] = prev
+            j = j - 1
+        }
+        items[j] = key
+        i = i + 1
+    }
+    items.len
+}
+
+fn mask_both<T: and + or>(a: T, b: T, mask: T) -> T {
+    (a | b) & mask
+}
+
+pub fn main() -> U32 {
+    let tasks: Array<Task> = [
+        Task::{ priority: 3; id: 10 },
+        Task::{ priority: 1; id: 22 },
+        Task::{ priority: 1; id: 5 },
+        Task::{ priority: 2; id: 7 }
+    ]
+    let _ = tasks.sort()
+
+    // Works on built-in scalars too, plus direct &T reference comparisons
+    let nums: Array<I32> = [42, -3, 19, 0]
+    let _ = nums.sort()
+    let t0 = tasks[0]
+    let t1 = tasks[1]
+
+    let read = Perms::{ bits: 0b0100 }
+    let write_p = Perms::{ bits: 0b0010 }
+    let allowed = mask_both(read, write_p, Perms::{ bits: 0b0101 })
+
+    write("first task id = "); log_i32(t0.id)
+    write("&t0 < &t1     = "); log_bool(&t0 < &t1)
+    write("min num       = "); log_i32(nums[0])
+    write("masked perms  = "); log_u32(allowed.bits)
+    0
+}
+`,
+  },
+  {
     id: 'guards',
     label: 'Guards & Structs',
     filename: 'guards.dew',

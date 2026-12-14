@@ -133,7 +133,7 @@ pub fn main() -> I32 {
             """
 struct OnlyEq { v: I32 }
 #impl(eq)
-fn only_eq_fn(a: OnlyEq, b: OnlyEq) -> Bool { a.v == b.v }
+fn OnlyEq::eq(a: OnlyEq, b: OnlyEq) -> Bool { a.v == b.v }
 fn need_both<K: eq + hash>(a: K, b: K) -> U64 {
     if a == b { Hash::hash(a) } else { 0u64 }
 }
@@ -181,9 +181,9 @@ pub fn main() -> I32 {
             """
 struct Dup { v: I32 }
 #impl(ord)
-fn cmp1(a: Dup, b: Dup) -> I32 { if a.v < b.v { -1 } else if a.v > b.v { 1 } else { 0 } }
+fn Dup::cmp1(a: Dup, b: Dup) -> I32 { if a.v < b.v { -1 } else if a.v > b.v { 1 } else { 0 } }
 #impl(ord)
-fn cmp2(a: Dup, b: Dup) -> I32 { 0 }
+fn Dup::cmp2(a: Dup, b: Dup) -> I32 { 0 }
 pub fn main() -> I32 { 0 }
 """,
             "duplicate #impl(...) implementation",
@@ -196,7 +196,7 @@ pub fn main() -> I32 { 0 }
             "override_builtin_ord",
             """
 #impl(ord)
-fn bad_i32_cmp(a: I32, b: I32) -> I32 { 0 }
+fn I32::bad_cmp(a: I32, b: I32) -> I32 { 0 }
 pub fn main() -> I32 { 0 }
 """,
             "duplicate #impl(...) implementation",
@@ -210,7 +210,7 @@ pub fn main() -> I32 { 0 }
             """
 struct Pt { x: I32 }
 #impl(ord)
-fn bad_ord(a: Pt, b: Pt) -> Bool { a.x < b.x }
+fn Pt::bad_ord(a: Pt, b: Pt) -> Bool { a.x < b.x }
 pub fn main() -> I32 { 0 }
 """,
             "signature does not match",
@@ -223,7 +223,7 @@ pub fn main() -> I32 { 0 }
             """
 struct Pt { x: I32 }
 #impl(ord)
-fn bad_ord(a: Pt, b: I32) -> I32 { 0 }
+fn Pt::bad_ord(a: Pt, b: I32) -> I32 { 0 }
 pub fn main() -> I32 { 0 }
 """,
             "signature does not match",
@@ -236,7 +236,7 @@ pub fn main() -> I32 { 0 }
             """
 struct Pt { x: I32 }
 #impl(hash)
-fn bad_hash(a: Pt, seed: U64) -> U64 { seed }
+fn Pt::bad_hash(a: Pt, seed: U64) -> U64 { seed }
 pub fn main() -> I32 { 0 }
 """,
             "signature does not match",
@@ -247,8 +247,9 @@ pub fn main() -> I32 { 0 }
             tmp,
             "invalid_sig_default_unit",
             """
+struct Pt { x: I32 }
 #impl(default)
-fn bad_default() -> Unit { }
+fn Pt::bad_default() -> Unit { }
 pub fn main() -> I32 { 0 }
 """,
             "signature does not match",
@@ -261,7 +262,7 @@ pub fn main() -> I32 { 0 }
             """
 struct Pt { x: I32 }
 #impl(ord)
-fn bad_mixed_ord(a: &Pt, b: Pt) -> I32 { 0 }
+fn Pt::bad_mixed_ord(a: &Pt, b: Pt) -> I32 { 0 }
 pub fn main() -> I32 { 0 }
 """,
             "signature does not match",
@@ -274,7 +275,7 @@ pub fn main() -> I32 { 0 }
             """
 struct Pt { x: I32 }
 #impl(default)
-fn bad_default_ref() -> &Pt {
+fn Pt::bad_default_ref() -> &Pt {
     let p = Pt::{ x: 0 };
     &p
 }
@@ -290,7 +291,7 @@ pub fn main() -> I32 { 0 }
             """
 struct Mask { bits: U32 }
 #impl(and)
-fn bad_and(a: Mask, b: Mask) -> U32 { a.bits & b.bits }
+fn Mask::bad_and(a: Mask, b: Mask) -> U32 { a.bits & b.bits }
 pub fn main() -> I32 { 0 }
 """,
             "signature does not match",
@@ -302,7 +303,7 @@ pub fn main() -> I32 { 0 }
             "override_builtin_and",
             """
 #impl(and)
-fn bad_u32_and(a: U32, b: U32) -> U32 { a & b }
+fn U32::bad_and(a: U32, b: U32) -> U32 { a & b }
 pub fn main() -> I32 { 0 }
 """,
             "duplicate #impl(...) implementation",
@@ -314,7 +315,7 @@ pub fn main() -> I32 { 0 }
             "override_builtin_logical_and",
             """
 #impl(logical_and)
-fn bad_bool_land(a: Bool, b: Bool) -> Bool { a && b }
+fn Bool::bad_land(a: Bool, b: Bool) -> Bool { a && b }
 pub fn main() -> I32 { 0 }
 """,
             "duplicate #impl(...) implementation",
@@ -357,7 +358,7 @@ pub fn main() -> I32 {
             """
 struct Pt { x: I32 }
 #impl(default)
-fn pt_def() -> Pt { Pt::{ x: 0 } }
+fn Pt::default() -> Pt { Pt::{ x: 0 } }
 fn mk<T: default>() -> T { Default::default::<T>() }
 pub fn main() -> I32 {
     let _ = mk::<&Pt>();
@@ -367,7 +368,34 @@ pub fn main() -> I32 {
             "does not satisfy required #impl(...) constraint",
         )
 
-        # 10. Invalid targets (#impl on struct, const, local fn, generic fn, extern fn)
+        # 10. Invalid targets (#impl on bare free fn, mismatched type namespace, struct, local fn, generic fn)
+        check_negative(
+            compiler,
+            tmp,
+            "invalid_target_free_fn",
+            """
+struct Pt { x: I32 }
+#impl(ord)
+fn pt_cmp(a: Pt, b: Pt) -> I32 { if a.x < b.x { -1 } else if a.x > b.x { 1 } else { 0 } }
+pub fn main() -> I32 { 0 }
+""",
+            "#impl(...) is only valid on concrete, non-extern, non-local type methods (fn Type::name)",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "invalid_sig_wrong_namespace",
+            """
+struct Pt { x: I32 }
+struct Other { x: I32 }
+#impl(ord)
+fn Other::cmp(a: Pt, b: Pt) -> I32 { if a.x < b.x { -1 } else if a.x > b.x { 1 } else { 0 } }
+pub fn main() -> I32 { 0 }
+""",
+            "signature does not match",
+        )
+
         check_negative(
             compiler,
             tmp,
@@ -387,7 +415,7 @@ pub fn main() -> I32 { 0 }
             """
 struct Pt { x: I32 }
 #impl(ord)
-local fn bad_local(a: Pt, b: Pt) -> I32 { 0 }
+local fn Pt::bad_local(a: Pt, b: Pt) -> I32 { 0 }
 pub fn main() -> I32 { 0 }
 """,
             "#impl(...) is only valid on concrete",
@@ -398,8 +426,9 @@ pub fn main() -> I32 { 0 }
             tmp,
             "invalid_target_generic",
             """
+struct Pt { x: I32 }
 #impl(ord)
-fn bad_gen<T>(a: T, b: T) -> I32 { 0 }
+fn Pt::bad_gen<T>(a: T, b: T) -> I32 { 0 }
 pub fn main() -> I32 { 0 }
 """,
             "#impl(...) is only valid on concrete",

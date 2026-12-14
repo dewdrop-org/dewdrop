@@ -120,13 +120,17 @@ test "parse and format integers" {
 | `array_copy<t>` | `(input: &Array<t>) -> Array<t>` | Returns an independent copy |
 | `array_copy_range<t>` | `(input: &Array<t>, first: U32, stop: U32) -> Array<t>` | Copies `[first, stop)`; asserts valid bounds |
 | `array_reverse<t>` | `(items: &Array<t>) -> U32` | Reverses in place |
-| `array_index_{u8,u32,i32,u64,i64,f32,f64}` / `array_contains_*` | `(items: &Array<T>, sought: T)` | First matching index or membership test |
+| `array_index_of<T: eq>` / `array_contains<T: eq>` | `(items: &Array<T>, sought: T) -> Option<U32> \| Bool` | Generic `#impl(eq)` linear search and membership test (`Array::index_of`, `Array::contains`) |
+| `array_index_{u8,u32,i32,u64,i64,f32,f64}` / `array_contains_*` | `(items: &Array<T>, sought: T)` | Type-specific scalar linear search or membership test |
 | `array_{truncate,clear,pop,swap_remove,reserve}_{u8,u32,i32,u64,i64,f32,f64}` | `(items: &Array<T>, ...)` | In-place length, pop, O(1) swap-remove, and reserve helpers (including `Array::*` methods and native `F32`/`F64` arrays) |
 
 ### `stdlib/sort.dew`
 
-These functions sort integer arrays in ascending order using in-place introsort.
+Provides both generic `#impl(ord)` sorting/searching for any ordered `Array<T>` (including structs, enums, thin newtypes, `String`, `StrView`, `&T` references, floats with NaN-safe total order, and integers) and specialized scalar introsorts:
 
+- `sort<T: ord>(items: &Array<T>) -> U32` (`Array::sort`) — iterative insertion sort (`<= 24`) + heapsort fallback
+- `is_sorted<T: ord>(items: &Array<T>) -> Bool` (`Array::is_sorted`)
+- `binary_search<T: ord>(items: &Array<T>, target: T) -> Option<U32>` (`Array::binary_search`)
 - `sort_u8(items: &Array<U8>) -> U32`
 - `sort_u32(items: &Array<U32>) -> U32`
 - `sort_i32(items: &Array<I32>) -> U32`
@@ -134,12 +138,23 @@ These functions sort integer arrays in ascending order using in-place introsort.
 - `sort_i64(items: &Array<I64>) -> U32`
 
 ```dew
-test "sorting and reversing arrays" {
+struct Score { points: I32; id: I32 }
+
+#impl(ord)
+pub fn Score::cmp(a: &Score, b: &Score) -> I32 {
+    if a.points < b.points { return -1 }
+    if a.points > b.points { return 1 }
+    if a.id < b.id { -1 } else if a.id > b.id { 1 } else { 0 }
+}
+
+test "generic and scalar sorting" {
     let nums: Array<I32> = [30, -5, 42, 0]
-    sort_i32(&nums)
-    assert(nums[0] == -5 && nums[1] == 0 && nums[2] == 30 && nums[3] == 42)
-    array_reverse(&nums)
-    assert(nums[0] == 42 && nums[3] == -5)
+    nums.sort()
+    assert(nums.is_sorted() && nums[0] == -5 && nums[3] == 42)
+
+    let scores: Array<Score> = [Score::{ points: 20; id: 2 }, Score::{ points: 10; id: 1 }]
+    scores.sort()
+    assert(scores[0].points == 10 && scores[1].points == 20)
 }
 ```
 
@@ -149,7 +164,7 @@ test "sorting and reversing arrays" {
 
 ### `stdlib/bytes.dew`
 
-Backed by packed 1-byte `Array<U8>` storage (64-byte aligned base + 64-byte zeroed slack) and freestanding SWAR/SIMD bulk kernels (`ds_bytes_equal`, `ds_bytes_compare`, `ds_bytes_find_byte`, `ds_bytes_rfind_byte`, `ds_bytes_find_slice`, `ds_bytes_append_slice`, `ds_bytes_ascii_case`, `ds_bytes_eq_ci`, `ds_bytes_fill`). Also provides `U8::is_ascii_*` / `U8::to_ascii_*` and `String::eq` / `compare` / `starts_with` / `ends_with` / `find` / `contains` type-namespaced methods.
+Backed by packed 1-byte `Array<U8>` storage (64-byte aligned base + 64-byte zeroed slack) and freestanding SWAR/SIMD bulk kernels (`ds_bytes_equal`, `ds_bytes_compare`, `ds_bytes_find_byte`, `ds_bytes_rfind_byte`, `ds_bytes_find_slice`, `ds_bytes_append_slice`, `ds_bytes_ascii_case`, `ds_bytes_eq_ci`, `ds_bytes_fill`). Also provides `U8::is_ascii_*` / `U8::to_ascii_*`, `String` and `StrView` `#impl(eq)` / `#impl(ord)` / `#impl(hash)` / `#impl(default)` methods (`eq`, `compare`, `hash`, `default`), plus `starts_with` / `ends_with` / `find` / `contains` type-namespaced methods.
 
 | Function | Signature | Notes |
 | --- | --- | --- |

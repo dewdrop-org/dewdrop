@@ -198,9 +198,16 @@ break, semicolon, closing brace, or end of input where the parser accepts an
 item boundary.
 
 ```text
-module          = (feature-test* locality-hint? declaration)*
+module          = (feature-test* locality-hint? decl-attr* declaration)*
 feature-test    = "#feature" "(" feature-or ")"
 locality-hint   = "#locality" "(" string-literal ")"
+decl-attr       = "#non_zero"
+                | "#repr" "(" ("C" | "packed" | "transparent") ")"
+                | "#align" "(" integer-literal ")"
+                | "#section" "(" string-literal ")"
+                | "#impl" "(" impl-class ")"
+impl-class      = "eq" | "ord" | "hash" | "default"
+                | "and" | "or" | "logical_and" | "logical_or"
 feature-or      = feature-and ("||" feature-and)*
 feature-and     = feature-term ("&&" feature-term)*
 feature-term    = identifier ("==" | "!=") string-literal
@@ -227,7 +234,8 @@ function-head   = "fn" (identifier "::")? identifier type-params?
                   "(" parameters? ")" "->" type
 parameters      = parameter ("," parameter)* ","?
 parameter       = identifier ":" type
-type-params     = "<" identifier ("," identifier)* ">"
+type-params     = "<" type-param ("," type-param)* ","? ">"
+type-param      = identifier (":" impl-class ("+" impl-class)*)?
 test-decl       = "test" string-literal block
 bench-decl      = "bench" string-literal block
 
@@ -609,6 +617,60 @@ template's group.
 `group_id` contiguously across files and packages. Keep hot groups compact
 (typically under L1 instruction cache capacity) so unrelated cold code does not
 dilute the cluster. On Wasm targets, `#locality` is validated and ignored.
+
+### 2.6 Capability decorators (`#impl`) and type-variable constraints
+
+`#impl(<class>)` attaches a zero-vtable, statically monomorphized capability
+implementation to a concrete, non-`extern`, non-`export`, non-`local`
+**type-namespaced method** (`fn Type::name(...) -> Ret`). Bare free functions
+and methods whose `Type::` namespace does not match the implemented target type
+are rejected at compile time.
+
+| Class | Required signature (`T` or `&T` params) | Built-in types | Operators / class call |
+| --- | --- | --- | --- |
+| `#impl(eq)` | `fn Type::name(a: T, b: T) -> Bool` | Integers, floats, `Bool` | `==`, `!=`, `Eq::eq(a, b)` |
+| `#impl(ord)` | `fn Type::name(a: T, b: T) -> I32` (`<0`, `0`, `>0`) | Integers, floats *(NaN-safe total order in `Ord::cmp`)* | `<`, `<=`, `>`, `>=`, `Ord::cmp(a, b)` |
+| `#impl(hash)` | `fn Type::name(v: T) -> U64` | Integers, `Bool` | `Hash::hash(v)` |
+| `#impl(default)` | `fn Type::name() -> T` *(non-`Unit`, non-ref)* | Integers (`0`), floats (`0.0`), `Bool` (`false`) | `Default::default::<T>()` / `let x: T = Default::default()` |
+| `#impl(and)` | `fn Type::name(a: T, b: T) -> T` | Integers | `&`, `And::and(a, b)` |
+| `#impl(or)` | `fn Type::name(a: T, b: T) -> T` | Integers | `\|`, `Or::or(a, b)` |
+| `#impl(logical_and)` | `fn Type::name(a: T, b: T) -> Bool \| T` | `Bool` | `&&`, `LogicalAnd::logical_and(a, b)` |
+| `#impl(logical_or)` | `fn Type::name(a: T, b: T) -> Bool \| T` | `Bool` | `\|\|`, `LogicalOr::logical_or(a, b)` |
+
+```dew
+struct Point { x: I32; y: I32 }
+
+#impl(ord)
+pub fn Point::cmp(a: &Point, b: &Point) -> I32 {
+    if a.x < b.x { return -1 }
+    if a.x > b.x { return 1 }
+    if a.y < b.y { -1 } else if a.y > b.y { 1 } else { 0 }
+}
+
+#impl(eq)
+pub fn Point::eq(a: &Point, b: &Point) -> Bool {
+    a.x == b.x && a.y == b.y
+}
+```
+
+- **Coherence:** At most one `#impl(<class>)` may be declared per `(class, type)`
+  in a module, and built-in scalar capabilities cannot be overridden.
+- **Borrowed `&T` parameters & reference comparisons:** Except for `default`,
+  `#impl` methods may take either `(T, T)` or `(&T, &T)` (and `(T)` or `(&T)`
+  for `hash`). Call sites automatically coerce between `T` and `&T`. Checked
+  references `&T` inherit all capabilities of `T` except `default` and may be
+  compared directly with `<`, `<=`, `>`, `>=`, `Ord::cmp`, `Eq::eq`, and
+  `Hash::hash`. Scalar element-reference `==`/`!=` (`&arr[i] == &arr[j]`) and
+  references to types without `#impl(eq)` continue to compare checked reference
+  identity; `Eq::eq(&a, &b)` and `&Struct == &Struct` (when `#impl(eq)` is
+  defined) compare by value.
+- **Type-variable constraints:** Generic functions, structs, enums, and type
+  aliases may constrain type parameters with `<T: ord>` or compound bounds
+  `<K: eq + hash, V: default>`. Constraints are checked at specialization time
+  regardless of declaration order.
+- **Built-in short-circuiting preserved:** `&&` and `||` on `Bool` retain
+  short-circuit evaluation and boolean range/pattern proofs; `#impl(logical_and)`
+  and `#impl(logical_or)` apply only to non-`Bool` types (and `&Bool`).
 
 ## 3. Types
 
