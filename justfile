@@ -156,6 +156,7 @@ check: dew dewtest check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_byte_char_literals.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_struct_borrows.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_profile_caps.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_impl_decorators.py --compiler {{ quote(SELF_HOST_EXE) }} --dewtest build/dewtest
 
 check-stdlib: self-host check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} \
@@ -719,6 +720,10 @@ check-struct-borrows: dewlink
 # Verify file-private (`local`) visibility across multi-file packages.
 check-local-visibility: dewlink
     {{ quote(PYTHON) }} scripts/check_local_visibility.py --compiler {{ quote(SELF_HOST_EXE) }}
+
+# Verify #impl(eq|ord|hash|default) decorators, type-variable constraints, and generic Array::sort.
+check-impl-decorators: dewtest
+    {{ quote(PYTHON) }} scripts/check_impl_decorators.py --compiler {{ quote(SELF_HOST_EXE) }} --dewtest build/dewtest
 
 # Verify profile-configurable 256 caps (specializations, scratch slots, recursion depth).
 check-profile-caps: dew dewlink
