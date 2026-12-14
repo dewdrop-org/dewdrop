@@ -7,7 +7,7 @@ export const SITE = {
   url: 'https://dewdrop.sh',
   docsDomain: 'docs.dewdrop.sh',
   docsUrl: 'https://docs.dewdrop.sh',
-  version: 'v0.3.0',
+  version: 'v0.3.1',
   releaseDate: '2026-12-13',
   repo: 'jtenner/dewdrop',
   githubUrl: 'https://github.com/jtenner/dewdrop',
