@@ -208,6 +208,7 @@ decl-attr       = "#non_zero"
                 | "#impl" "(" impl-class ")"
 impl-class      = "eq" | "ord" | "hash" | "default"
                 | "and" | "or" | "logical_and" | "logical_or"
+                | "add" | "sub" | "mul" | "div" | "rem" | "neg"
 feature-or      = feature-and ("||" feature-and)*
 feature-and     = feature-term ("&&" feature-term)*
 feature-term    = identifier ("==" | "!=") string-literal
@@ -636,6 +637,12 @@ are rejected at compile time.
 | `#impl(or)` | `fn Type::name(a: T, b: T) -> T` | Integers | `\|`, `Or::or(a, b)` |
 | `#impl(logical_and)` | `fn Type::name(a: T, b: T) -> Bool \| T` | `Bool` | `&&`, `LogicalAnd::logical_and(a, b)` |
 | `#impl(logical_or)` | `fn Type::name(a: T, b: T) -> Bool \| T` | `Bool` | `\|\|`, `LogicalOr::logical_or(a, b)` |
+| `#impl(add)` | `fn Type::name(a: T, b: T) -> T` | Integers, floats | `+`, `Add::add(a, b)` |
+| `#impl(sub)` | `fn Type::name(a: T, b: T) -> T` | Integers, floats | `-`, `Sub::sub(a, b)` |
+| `#impl(mul)` | `fn Type::name(a: T, b: T) -> T` | Integers, floats | `*`, `Mul::mul(a, b)` |
+| `#impl(div)` | `fn Type::name(a: T, b: T) -> T` | Integers, floats | `/`, `Div::div(a, b)` |
+| `#impl(rem)` | `fn Type::name(a: T, b: T) -> T` | Integers | `%`, `Rem::rem(a, b)` |
+| `#impl(neg)` | `fn Type::name(a: T) -> T` | Integers, floats | unary `-`, `Neg::neg(a)` |
 
 ```dew
 struct Point { x: I32; y: I32 }
@@ -666,8 +673,15 @@ pub fn Point::eq(a: &Point, b: &Point) -> Bool {
   defined) compare by value.
 - **Type-variable constraints:** Generic functions, structs, enums, and type
   aliases may constrain type parameters with `<T: ord>` or compound bounds
-  `<K: eq + hash, V: default>`. Constraints are checked at specialization time
-  regardless of declaration order.
+  `<K: eq + hash, V: default>` or `<T: add + sub + default>`. Constraints are
+  checked at specialization time regardless of declaration order. Generic static
+  methods may pass type arguments on the type name (`HashMap::<K, V>::new()`),
+  on the method (`HashMap::new::<K, V>()`), or infer them from an expected type
+  (`let m: HashMap<K, V> = HashMap::new()`).
+- **Built-in `Array<T>` length/capacity methods:** Every checked `Array<T>`
+  (for any element type `T`, including structs and enums) supports built-in
+  `.push(v)`, `.truncate(n) -> U32`, `.clear() -> Unit`, and
+  `.reserve(cap) -> Bool` in addition to `.length` / `.len`.
 - **Built-in short-circuiting preserved:** `&&` and `||` on `Bool` retain
   short-circuit evaluation and boolean range/pattern proofs; `#impl(logical_and)`
   and `#impl(logical_or)` apply only to non-`Bool` types (and `&Bool`).

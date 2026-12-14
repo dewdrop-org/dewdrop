@@ -219,22 +219,22 @@ function buildReceiverSetup(typeName, fn, varName = null) {
     case 'HashMap':
       return {
         setup: pre
-          ? [`let ${v} = HashMap::new()`, `let _ = ${v}.put(7u64, 42u64)`]
-          : [`let ${v} = HashMap::new()`],
+          ? [`let ${v}: HashMap<U64, U64> = HashMap::new()`, `let _ = ${v}.put(7u64, 42u64)`]
+          : [`let ${v}: HashMap<U64, U64> = HashMap::new()`],
         expr: v,
       };
     case 'HashSet':
       return {
         setup: pre
-          ? [`let ${v} = HashSet::new()`, `let _ = ${v}.add(7u64)`]
-          : [`let ${v} = HashSet::new()`],
+          ? [`let ${v}: HashSet<U64> = HashSet::new()`, `let _ = ${v}.add(7u64)`]
+          : [`let ${v}: HashSet<U64> = HashSet::new()`],
         expr: v,
       };
     case 'StringMap':
       return {
         setup: pre
-          ? [`let ${v} = StringMap::new()`, `let _ = ${v}.put("hits", 10u64)`]
-          : [`let ${v} = StringMap::new()`],
+          ? [`let ${v}: StringMap<U64> = StringMap::new()`, `let _ = ${v}.put("hits", 10u64)`]
+          : [`let ${v}: StringMap<U64> = StringMap::new()`],
         expr: v,
       };
     case 'StringSet':
@@ -247,36 +247,36 @@ function buildReceiverSetup(typeName, fn, varName = null) {
     case 'Deque':
       return {
         setup: pre
-          ? [`let ${v} = Deque::new()`, `let _ = ${v}.push_back(10u64)`, `let _ = ${v}.push_back(20u64)`]
-          : [`let ${v} = Deque::new()`],
+          ? [`let ${v}: Deque<U64> = Deque::new()`, `let _ = ${v}.push_back(10u64)`, `let _ = ${v}.push_back(20u64)`]
+          : [`let ${v}: Deque<U64> = Deque::new()`],
         expr: v,
       };
     case 'BinaryHeap':
       return {
         setup: pre
-          ? [`let ${v} = BinaryHeap::new()`, `let _ = ${v}.push(30u64)`, `let _ = ${v}.push(10u64)`]
-          : [`let ${v} = BinaryHeap::new()`],
+          ? [`let ${v}: BinaryHeap<U64> = BinaryHeap::new()`, `let _ = ${v}.push(30u64)`, `let _ = ${v}.push(10u64)`]
+          : [`let ${v}: BinaryHeap<U64> = BinaryHeap::new()`],
         expr: v,
       };
     case 'MaxHeap':
       return {
         setup: pre
-          ? [`let ${v} = MaxHeap::new()`, `let _ = ${v}.push(10u64)`, `let _ = ${v}.push(30u64)`]
-          : [`let ${v} = MaxHeap::new()`],
+          ? [`let ${v}: MaxHeap<U64> = MaxHeap::new()`, `let _ = ${v}.push(10u64)`, `let _ = ${v}.push(30u64)`]
+          : [`let ${v}: MaxHeap<U64> = MaxHeap::new()`],
         expr: v,
       };
     case 'BTreeMap':
       return {
         setup: pre
-          ? [`let ${v} = BTreeMap::new()`, `let _ = ${v}.put(10u64, 100u64)`, `let _ = ${v}.put(20u64, 200u64)`]
-          : [`let ${v} = BTreeMap::new()`],
+          ? [`let ${v}: BTreeMap<U64, U64> = BTreeMap::new()`, `let _ = ${v}.put(10u64, 100u64)`, `let _ = ${v}.put(20u64, 200u64)`]
+          : [`let ${v}: BTreeMap<U64, U64> = BTreeMap::new()`],
         expr: v,
       };
     case 'BTreeSet':
       return {
         setup: pre
-          ? [`let ${v} = BTreeSet::new()`, `let _ = ${v}.insert(10u64)`, `let _ = ${v}.insert(20u64)`]
-          : [`let ${v} = BTreeSet::new()`],
+          ? [`let ${v}: BTreeSet<U64> = BTreeSet::new()`, `let _ = ${v}.add(10u64)`, `let _ = ${v}.add(20u64)`]
+          : [`let ${v}: BTreeSet<U64> = BTreeSet::new()`],
         expr: v,
       };
     case 'BitSet':
@@ -289,34 +289,34 @@ function buildReceiverSetup(typeName, fn, varName = null) {
     case 'BloomFilter':
       return {
         setup: pre
-          ? [`let ${v} = BloomFilter::new(1024u32, 10u32)`, `let _ = ${v}.insert_u64(42u64)`]
-          : [`let ${v} = BloomFilter::new(1024u32, 10u32)`],
+          ? [`let ${v}: BloomFilter<U64> = BloomFilter::new(1024u32, 10u32)`, `let _ = ${v}.insert(42u64)`]
+          : [`let ${v}: BloomFilter<U64> = BloomFilter::new(1024u32, 10u32)`],
         expr: v,
       };
     case 'MiniBloom':
       return {
         setup: pre
-          ? [`let ${v} = MiniBloom::empty().insert(42u64)`]
-          : [`let ${v} = MiniBloom::empty()`],
+          ? [`let ${v} = MiniBloom::<U64>::empty().insert(42u64)`]
+          : [`let ${v}: MiniBloom<U64> = MiniBloom::empty()`],
         expr: v,
       };
     case 'SlotMap':
       return {
         setup: pre
-          ? [`let ${v} = SlotMap::new()`, `let key = ${v}.insert(42u64)`]
-          : [`let ${v} = SlotMap::new()`],
+          ? [`let ${v}: SlotMap<U64> = SlotMap::new()`, `let key = ${v}.insert(42u64)`]
+          : [`let ${v}: SlotMap<U64> = SlotMap::new()`],
         expr: v,
       };
     case 'SlotKey':
       return {
-        setup: [`let sm = SlotMap::new()`, `let ${v} = sm.insert(42u64)`],
+        setup: [`let sm: SlotMap<U64> = SlotMap::new()`, `let ${v} = sm.insert(42u64)`],
         expr: v,
       };
     case 'LruCache':
       return {
         setup: pre
-          ? [`let ${v} = LruCache::new(64u32)`, `let _ = ${v}.put(1u64, 100u64)`]
-          : [`let ${v} = LruCache::new(64u32)`],
+          ? [`let ${v}: LruCache<U64, U64> = LruCache::new(64u32)`, `let _ = ${v}.put(1u64, 100u64)`]
+          : [`let ${v}: LruCache<U64, U64> = LruCache::new(64u32)`],
         expr: v,
       };
     case 'DisjointSet':
@@ -329,8 +329,8 @@ function buildReceiverSetup(typeName, fn, varName = null) {
     case 'FenwickTree':
       return {
         setup: pre
-          ? [`let ${v} = FenwickTree::new(8u32)`, `let _ = ${v}.add(2u32, 15i64)`]
-          : [`let ${v} = FenwickTree::new(8u32)`],
+          ? [`let ${v}: FenwickTree<I64> = FenwickTree::new(8u32)`, `let _ = ${v}.add(2u32, 15i64)`]
+          : [`let ${v}: FenwickTree<I64> = FenwickTree::new(8u32)`],
         expr: v,
       };
     case 'Interner':
@@ -343,8 +343,8 @@ function buildReceiverSetup(typeName, fn, varName = null) {
     case 'ByteTrie':
       return {
         setup: pre
-          ? [`let ${v} = ByteTrie::new()`, `let _ = ${v}.put("http", 80u64)`]
-          : [`let ${v} = ByteTrie::new()`],
+          ? [`let ${v}: ByteTrie<U64> = ByteTrie::new()`, `let _ = ${v}.put("http", 80u64)`]
+          : [`let ${v}: ByteTrie<U64> = ByteTrie::new()`],
         expr: v,
       };
     case 'ByteBuffer':

@@ -360,46 +360,53 @@ kernels (`runtime/checked/collections_*.dew`):
   (8xU8 / 4xU16 / 2xU32) lane operations (`splat`, `extract`, `replace`, `add`,
   `sub`, `eq`, `bitmask`, `find_zero`, `find_byte`, `popcnt`, `ctz`) portable
   across all native and Wasm targets.
-- `hash.dew`: Swiss-SWAR 8-way parallel control-byte opaque `HashMap`,
-  `HashSet`, `StringMap`, and `StringSet` (87.5% load factor, in-place
-  rehashing, packed 1B/byte string pool, register fast-path for <=16-byte string
-  keys, plus zero-copy `*_slice` methods and `.get_opt`, `.get_or_insert`,
-  `.keys`, `.values`, `.reserve`, `.clear`, `.compact`).
-- `deque.dew`: In-place growing opaque circular `Deque` with `.get`, `.set`,
-  `.rotate_left`, `.rotate_right`, `.clear`, `.drain_front`, and
-  `Option`-returning pop/peek methods.
-- `btree.dew` *(requires `types.dew`)*: Flat-pool order-16 opaque `BTreeMap`
-  and `BTreeSet` (15 keys/node, iterative top-down splits and borrows/merges
-  with node recycling) supporting `.min`/`.max`, `.pop_min`/`.pop_max`,
-  `.lower_bound`/`.upper_bound`, and `Bound<U64>` range scans.
+- `hash.dew`: Generic Swiss-SWAR 8-way parallel control-byte opaque
+  `HashMap<K: hash + eq, V>`, `HashSet<T: hash + eq>`, `StringMap<V>`, and
+  `StringSet` (87.5% load factor, in-place rehashing, dense live storage with
+  no `#impl(default)` requirement on `K`/`V`, packed 1B/byte string pool,
+  register fast-path for <=16-byte string keys, plus zero-copy `*_slice`
+  methods and `.get_opt`, `.get_or_insert`, `.keys`, `.values`, `.reserve`,
+  `.clear`, `.compact`).
+- `deque.dew`: Generic in-place growing opaque `Deque<T>` (two-stack dense
+  storage, works for any struct/enum/scalar `T` without `#impl(default)`) with
+  `.get`, `.set`, `.rotate_left`, `.rotate_right`, `.clear`, `.drain_front`,
+  and `Option<T>`-returning pop/peek methods.
+- `btree.dew` *(requires `types.dew`)*: Generic flat-pool order-16 opaque
+  `BTreeMap<K: ord, V>`, `BTreeSet<T: ord>`, and `BTreeEntry<K, V>` (15
+  keys/node, iterative top-down splits and borrows/merges with node recycling)
+  supporting `.min`/`.max`, `.pop_min`/`.pop_max`, `.lower_bound`/`.upper_bound`,
+  and `Bound<K>` range scans.
 - `bitset.dew`: 64-bit word-packed opaque `BitSet` with 128-bit SIMD bulk
   `.and`/`.or`/`.xor`/`.and_not`, SWAR `.count`, and `O(popcount)` sparse
   iteration (`.next_set`, `.next_set_or`, `.first_set`, `.last_set`).
-- `arena.dew`: Generational dense opaque `SlotMap` returning ABA-safe
-  `pub opaque` `SlotKey` handles with `O(1)` `.insert`, checked `.get`/`.set`,
-  `.remove`/`.delete`, and dense iteration.
-- `lru.dew`: Fixed-capacity `O(1)` opaque `LruCache` (SWAR hash index +
-  intrusive doubly-linked list) with zero post-init allocations, `.peek`, and
-  `.hits()`/`.misses()` counters.
+- `arena.dew`: Generic generational dense opaque `SlotMap<V>` returning
+  ABA-safe phantom-typed `pub opaque` `SlotKey<V>` handles with `O(1)`
+  `.insert`, checked `.get`/`.set`, `.remove`/`.delete`, and dense iteration.
+- `lru.dew`: Generic fixed-capacity `O(1)` opaque `LruCache<K: hash + eq, V>`
+  (SWAR hash index + intrusive doubly-linked list) with dense entry slots,
+  `.peek`, and `.hits()`/`.misses()` counters.
 - `disjoint_set.dew`: Opaque `DisjointSet` (Union-Find) with iterative
   path-halving, union-by-size, live `.components()` count, `.add()`, and
   `.reset()`.
-- `fenwick.dew`: Opaque `FenwickTree` (Binary Indexed Tree) for `I64` with
-  `O(N)` `FenwickTree::from_array`, `O(log N)` `.add`/`.prefix_sum`/`.range_sum`,
-  and binary-lifted `.lower_bound`.
+- `fenwick.dew`: Generic opaque `FenwickTree<T: add + sub + default>` (Binary
+  Indexed Tree for scalars and `#impl(add|sub|default)` structs like `Duration`)
+  with `O(N)` `FenwickTree::from_array`, `O(log N)` `.add`/`.prefix_sum`/
+  `.range_sum`/`.get`/`.set`, binary-lifted `.lower_bound`, and signed-safe
+  `.lower_bound_scan`.
 - `trie.dew`: `O(1)` opaque `Interner` (packed UTF-8 pool + dense `U32` symbol
-  IDs) and compact 24B/node opaque `ByteTrie` supporting exact lookup,
-  `.prefix_count`, and `.longest_prefix`.
+  IDs) and generic compact opaque `ByteTrie<V>` + `TrieMatch<V>` supporting
+  exact lookup, `.prefix_count`, and `.longest_prefix`.
 - `fast_sort.dew` *(requires `types.dew`)*: Linear-time 8-bit LSD Radix Sort
   with skip-pass and small-N insertion fast-paths (`fast_sort_u32/i32/u64/i64`),
   `O(N)` counting sort (`fast_sort_u8`), direct IEEE-754 total-order float sorting
   and search (`sort_f64`/`sort_f32`/`sort_f64_paired`, `is_sorted_f64`/`f32`,
   `binary_search_f64`/`f32` plus `sort_f64_bits`/`sort_f32_bits`/`sort_f64_bits_paired`),
   branchless binary search returning `SearchResult`, `O(N)` Quickselect
-  `nth_element_u64`/`i64`, `is_sorted`, and in-place `dedup`.
-- `bloom.dew`: 512-bit cache-line blocked opaque `BloomFilter` (1 cache line
-  per query + SIMD `.union(&other)`) and zero-allocation 64-bit register
-  `pub opaque` `MiniBloom`.
+  (`nth_element<T: ord>` + `nth_element_u64`/`i64`), `is_sorted`, and in-place
+  `dedup<T: eq>` / `dedup_*`.
+- `bloom.dew`: Generic 512-bit cache-line blocked opaque `BloomFilter<T: hash>`
+  (1 cache line per query + SIMD `.union(&other)`) and zero-allocation 64-bit
+  register `pub opaque` `MiniBloom<T: hash>`.
 
 Run `just check-stdlib-modules hash json bytes fs deque random codecs heap time collections`
 to verify every stdlib module on Linux x86-64 and WASI,

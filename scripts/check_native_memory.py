@@ -112,6 +112,20 @@ struct Item {
     pad: U32
 }
 
+#repr(C)
+struct VmaKey {
+    asid: U32
+    pad: U32
+    base: U64
+}
+
+#impl(ord)
+pub fn VmaKey::cmp(a: VmaKey, b: VmaKey) -> I32 {
+    if a.asid < b.asid { return -1; }
+    if a.asid > b.asid { return 1; }
+    if a.base < b.base { -1 } else if a.base > b.base { 1 } else { 0 }
+}
+
 fn fn_mul(a: U32, b: U32) -> U32 { a * b }
 
 export fn test_typed_ptr_load(p: Ptr<U64>) -> U64 {
@@ -222,17 +236,17 @@ fn run_all() -> U32 {
     if popped != 8usize { return 27; }
 
     // 9. IntrusiveAvlTree (randomized 96-node stress + full invariant verification)
-    var tree: IntrusiveAvlTree = zeroed
-    let tp = mut_ptr_from_addr::<IntrusiveAvlTree>(addr_of_mut(tree))
+    var tree: IntrusiveAvlTree<U64> = zeroed
+    let tp = mut_ptr_from_addr::<IntrusiveAvlTree<U64>>(addr_of_mut(tree))
     avl_tree_init(tp)
-    var nodes: [AvlNode; 96] = zeroed
+    var nodes: [AvlNode<U64>; 96] = zeroed
     let nb = addr_of_mut(nodes)
     var rng = 0x9E3779B97F4A7C15u64
     i = 0usize
     while i < 96usize {
         rng = rng * 6364136223846793005u64 + 1442695040888963407u64
         let k = ((rng >> 20u64) & 0xFFFFu64) * 128u64 + u64_from_usize(i)
-        let np = mut_ptr_from_addr::<AvlNode>(nb + i * sizeof::<AvlNode>())
+        let np = mut_ptr_from_addr::<AvlNode<U64>>(nb + i * sizeof::<AvlNode<U64>>())
         avl_node_init(np, k)
         if !unsafe { avl_insert(tp, non_null_new_unchecked(np)) } { return 28; }
         if !unsafe { avl_verify_invariants(mut_ptr_as_const(tp)) } { return 29; }
@@ -240,7 +254,7 @@ fn run_all() -> U32 {
     }
     i = 0usize
     while i < 96usize {
-        let np = mut_ptr_from_addr::<AvlNode>(nb + i * sizeof::<AvlNode>())
+        let np = mut_ptr_from_addr::<AvlNode<U64>>(nb + i * sizeof::<AvlNode<U64>>())
         unsafe { avl_remove(tp, non_null_new_unchecked(np)) }
         if !unsafe { avl_verify_invariants(mut_ptr_as_const(tp)) } { return 30; }
         i = i + 2usize
@@ -274,6 +288,33 @@ fn run_all() -> U32 {
     if !unsafe { slab_free::<Item>(slp, s0) } { return 37; }
     match unsafe { slab_reclaim_empty_page::<Item>(slp) } { Option::Some(_) => { let _ = 0u32; }; Option::None => return 38 }
     if slab_page_count::<Item>(mut_ptr_as_const(slp)) != 0usize { return 39; }
+
+    // 12. Struct-keyed IntrusiveAvlTree<VmaKey> + MutSlice::fill<VmaKey>
+    var vma_tree: IntrusiveAvlTree<VmaKey> = zeroed
+    let vtp = mut_ptr_from_addr::<IntrusiveAvlTree<VmaKey>>(addr_of_mut(vma_tree))
+    avl_tree_init(vtp)
+    var vma_nodes: [AvlNode<VmaKey>; 16] = zeroed
+    let vnb = addr_of_mut(vma_nodes)
+    i = 0usize
+    while i < 16usize {
+        let vk = VmaKey::{ asid: u32_from_usize(i & 3usize); pad: 0u32; base: u64_from_usize((15usize - i) * 4096usize) }
+        let np = mut_ptr_from_addr::<AvlNode<VmaKey>>(vnb + i * sizeof::<AvlNode<VmaKey>>())
+        avl_node_init(np, vk)
+        if !unsafe { avl_insert(vtp, non_null_new_unchecked(np)) } { return 40; }
+        if !unsafe { avl_verify_invariants(mut_ptr_as_const(vtp)) } { return 41; }
+        i = i + 1usize
+    }
+    let needle = VmaKey::{ asid: 1u32; pad: 0u32; base: 14u64 * 4096u64 }
+    match unsafe { avl_find(mut_ptr_as_const(vtp), needle) } {
+        Option::Some(_) => {}
+        Option::None => return 42
+    }
+    var vma_buf: [VmaKey; 4] = zeroed
+    let vms = unsafe { mut_slice_from_raw_parts::<VmaKey>(mut_ptr_from_addr::<VmaKey>(addr_of_mut(vma_buf)), 4usize) }
+    MutSlice::fill(vms, needle)
+    let vcs = mut_slice_as_const::<VmaKey>(vms)
+    let f3 = slice_at::<VmaKey>(vcs, 3usize)
+    if f3.asid != 1u32 || f3.base != 14u64 * 4096u64 { return 43; }
     0u32
 }
 

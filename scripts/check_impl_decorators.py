@@ -473,6 +473,88 @@ pub fn main() -> I32 { 0 }
 """,
         )
 
+        # 13. Arithmetic #impl(add|sub|mul|div|rem|neg) negative checks
+        check_negative(
+            compiler,
+            tmp,
+            "unsatisfied_rem_f64",
+            """
+fn my_rem<T: rem>(a: T, b: T) -> T { a % b }
+pub fn main() -> I32 {
+    let _ = my_rem(5.0f64, 2.0f64);
+    0
+}
+""",
+            "does not satisfy required #impl(...) constraint",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "unsatisfied_neg_bool",
+            """
+fn my_neg<T: neg>(a: T) -> T { -a }
+pub fn main() -> I32 {
+    let _ = my_neg(true);
+    0
+}
+""",
+            "does not satisfy required #impl(...) constraint",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "unsatisfied_add_struct",
+            """
+struct Plain { x: I64 }
+fn my_add<T: add>(a: T, b: T) -> T { a + b }
+pub fn main() -> I32 {
+    let _ = my_add(Plain::{ x: 1i64 }, Plain::{ x: 2i64 });
+    0
+}
+""",
+            "does not satisfy required #impl(...) constraint",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "invalid_sig_add_ret",
+            """
+struct Vec2 { x: I64; y: I64 }
+#impl(add)
+fn Vec2::bad_add(a: Vec2, b: Vec2) -> I64 { a.x + b.x }
+pub fn main() -> I32 { 0 }
+""",
+            "signature does not match",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "invalid_sig_neg_arity",
+            """
+struct Vec2 { x: I64; y: I64 }
+#impl(neg)
+fn Vec2::bad_neg(a: Vec2, b: Vec2) -> Vec2 { a }
+pub fn main() -> I32 { 0 }
+""",
+            "signature does not match",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "override_builtin_add",
+            """
+#impl(add)
+fn I32::bad_add(a: I32, b: I32) -> I32 { a + b }
+pub fn main() -> I32 { 0 }
+""",
+            "duplicate #impl(...) implementation",
+        )
+
     print("check_impl_decorators: all positive, --verify-ir, and negative checks passed")
     return 0
 
