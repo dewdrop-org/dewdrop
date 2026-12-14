@@ -103,7 +103,7 @@ async function testRulesAndParity(dew) {
     [
       'struct, operators, unary, generics, shifts, calls, inline comments',
       'struct   Point{\r\nx:I32   \r\n   y :   I32\r\n}\r\n\r\n\r\n' +
-        'pub fn  demo<T>(a:Ref<Array<U32>>,b:I32)->I32{   // head\r\n' +
+        'pub fn  demo<T>(a:&Array<U32>,b:I32)->I32{   // head\r\n' +
         'let p=Point::{x:-1;y:b+2};  \r\n' +
         'let r=&a[0];\r\n' +
         'let sh=(b>>2)&(3-1);\r\n' +
@@ -117,7 +117,7 @@ async function testRulesAndParity(dew) {
         '    x: I32\n' +
         '    y: I32\n' +
         '}\n\n' +
-        'pub fn demo<T>(a: Ref<Array<U32>>, b: I32) -> I32 { // head\n' +
+        'pub fn demo<T>(a: &Array<U32>, b: I32) -> I32 { // head\n' +
         '    let p = Point::{ x: -1; y: b + 2 };\n' +
         '    let r = &a[0];\n' +
         '    let sh = (b >> 2) & (3 - 1);\n' +
@@ -139,12 +139,12 @@ async function testRulesAndParity(dew) {
         '#locality ( "hot_parse" )\n' +
         'fn  one ( ) -> U32 {  1 }\n' +
         'fn empty()->Unit{}\n' +
-        'fn cast(v:V128)->U32{let w=reinterpret::<U32x4>(v);let s=b"hi\\x00";w[0]}\n',
+        'fn cast(v:V128)->U32{let w=reinterpret::<U32x4>(v);let s=b"hi\\x00";let c:U8=b\'a\';let nl=b\'\\n\';w[0]}\n',
       '#feature(mode == "fast")\n' +
         '#locality("hot_parse")\n' +
         'fn one() -> U32 { 1 }\n' +
         'fn empty() -> Unit {}\n' +
-        'fn cast(v: V128) -> U32 { let w = reinterpret::<U32x4>(v); let s = b"hi\\x00"; w[0] }\n',
+        'fn cast(v: V128) -> U32 { let w = reinterpret::<U32x4>(v); let s = b"hi\\x00"; let c: U8 = b\'a\'; let nl = b\'\\n\'; w[0] }\n',
     ],
     [
       'multiline continuation operators and nested multiline calls',
@@ -192,11 +192,11 @@ async function testRulesAndParity(dew) {
     ],
     [
       'type-namespaced functions and generic method syntax',
-      'pub fn   Array::push < t > ( val : Ref < Array < t > > , a : t ) -> U32 {\n' +
+      'pub fn   Array::push < t > ( val : & Array < t > , a : t ) -> U32 {\n' +
         'let n = Array::push :: < U32 > ( & arry , a );\n' +
         'arry.push( a )\n' +
         '}\n',
-      'pub fn Array::push<t>(val: Ref<Array<t>>, a: t) -> U32 {\n' +
+      'pub fn Array::push<t>(val: &Array<t>, a: t) -> U32 {\n' +
         '    let n = Array::push::<U32>(&arry, a);\n' +
         '    arry.push(a)\n' +
         '}\n',
