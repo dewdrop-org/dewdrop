@@ -6,6 +6,22 @@ Dewdrop follows `0.x` pre-1.0 versioning: minor releases (`0.x.0`) may refine sy
 
 ---
 
+## [0.3.1] — 2026-12-13
+
+Checked struct & thin-newtype borrows across all 4 targets, SSA IR `structs` definitions, standard library zero-copy refactors, and CLI performance & packaging fixes.
+
+### Highlights
+
+- **Checked `&Struct` / `Ref<Struct>` & `&Newtype` borrows (x86-64, AArch64, RISC-V 64, Wasm32)**:
+  - Reuses Dewdrop's generational checked handle model with zero new runtime ABI entries, `dd_ref_probe` loop hoisting, and deterministic exit-`70` traps on stale, escaping, or out-of-bounds borrows.
+  - Supports zero-copy `&s` on locals/params, scalar field reads/writes (`r.x`, `r.x = ...`), nested borrows (`&r.inner`, `&r.items`, `r.items.push(...)`), `&arr[i]` on `Array<Struct>`, automatic `Struct` ↔ `&Struct` and `Newtype` ↔ `&Newtype` dot-call receiver aliasing, `&Newtype` pattern unwrapping, and straight-line single-arm `match` lowering (zero extra basic blocks/phis).
+- **SSA IR text format `structs` section**: `--dump-ir` now emits concrete and generic-instantiated `structs` definitions (word counts, `mut` fields, types, and `@offset` layouts) and `ref<Type>` formatting.
+- **Standard library & CLI zero-copy refactors & O(N) fix**:
+  - Refactored struct receivers and internal helpers across `stdlib/log.dew`, `stdlib/process.dew`, `stdlib/csv.dew`, `stdlib/json.dew`, `stdlib/url.dew`, `stdlib/semver.dew`, `stdlib/time.dew`, `stdlib/tls.dew`, `stdlib/sockets.dew`, `tooling/cli/stdlib_resolve.dew`, and `tooling/dewpkg/registry.dew` to borrow `&Struct` (`wave_s1_modules_test.dew` `object.copy` `16 → 2` with zero `Logger` copies, `wave_e2_builders_test.dew` `scratch.mark` `24 → 11`).
+  - Fixed an O(N²) `cli_pack_get` scan in `tooling/cli/stdlib_resolve.dew` (`build/dew dump ir` on all 81 `self_host/` files: `>60s → ~1.6s`) and updated `@dewlang/cli` repository URLs to `dewdrop-org/dewdrop`.
+
+---
+
 ## [0.3.0] — 2026-12-13
 
 Major language ergonomics, 4-ISA unified compiler architecture, self-compile performance, standard library expansion (`46 → 63` modules), and reliability release.
