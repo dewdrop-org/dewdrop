@@ -257,14 +257,114 @@ pub fn main() -> I32 { 0 }
         check_negative(
             compiler,
             tmp,
-            "invalid_sig_ref_param",
+            "invalid_sig_mixed_ref_param",
             """
 struct Pt { x: I32 }
 #impl(ord)
-fn bad_ref_ord(a: &Pt, b: &Pt) -> I32 { 0 }
+fn bad_mixed_ord(a: &Pt, b: Pt) -> I32 { 0 }
 pub fn main() -> I32 { 0 }
 """,
             "signature does not match",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "invalid_sig_default_ref",
+            """
+struct Pt { x: I32 }
+#impl(default)
+fn bad_default_ref() -> &Pt {
+    let p = Pt::{ x: 0 };
+    &p
+}
+pub fn main() -> I32 { 0 }
+""",
+            "signature does not match",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "invalid_sig_and_ret",
+            """
+struct Mask { bits: U32 }
+#impl(and)
+fn bad_and(a: Mask, b: Mask) -> U32 { a.bits & b.bits }
+pub fn main() -> I32 { 0 }
+""",
+            "signature does not match",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "override_builtin_and",
+            """
+#impl(and)
+fn bad_u32_and(a: U32, b: U32) -> U32 { a & b }
+pub fn main() -> I32 { 0 }
+""",
+            "duplicate #impl(...) implementation",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "override_builtin_logical_and",
+            """
+#impl(logical_and)
+fn bad_bool_land(a: Bool, b: Bool) -> Bool { a && b }
+pub fn main() -> I32 { 0 }
+""",
+            "duplicate #impl(...) implementation",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "unsatisfied_and_or",
+            """
+struct Plain { x: U32 }
+fn combine<T: and + or>(a: T, b: T) -> T { a | b }
+pub fn main() -> I32 {
+    let _ = combine(Plain::{ x: 1 }, Plain::{ x: 2 });
+    0
+}
+""",
+            "does not satisfy required #impl(...) constraint",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "unsatisfied_logical_and",
+            """
+struct Plain { x: U32 }
+fn check<T: logical_and>(a: T, b: T) -> Bool { a && b }
+pub fn main() -> I32 {
+    let _ = check(Plain::{ x: 1 }, Plain::{ x: 2 });
+    0
+}
+""",
+            "does not satisfy required #impl(...) constraint",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "unsatisfied_ref_default",
+            """
+struct Pt { x: I32 }
+#impl(default)
+fn pt_def() -> Pt { Pt::{ x: 0 } }
+fn mk<T: default>() -> T { Default::default::<T>() }
+pub fn main() -> I32 {
+    let _ = mk::<&Pt>();
+    0
+}
+""",
+            "does not satisfy required #impl(...) constraint",
         )
 
         # 10. Invalid targets (#impl on struct, const, local fn, generic fn, extern fn)
