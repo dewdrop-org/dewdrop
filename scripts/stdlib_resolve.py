@@ -30,7 +30,7 @@ EMBEDDED_RESOLVER_RULES: dict = {
         "Array", "Bool", "Err", "F16", "F16x8", "F32", "F32x4", "F64", "F64x2",
         "F64x4", "I8", "I8x16", "I16", "I16x8", "I32", "I32x4", "I32x8", "I64",
         "I64x2", "ISize", "None", "Ok", "Option", "Ref", "Result", "Some",
-        "String", "U8", "U8x16", "U8x32", "U16", "U16x8", "U32", "U32x4",
+        "String", "StrView", "U8", "U8x16", "U8x32", "U16", "U16x8", "U32", "U32x4",
         "U32x8", "U64", "U64x2", "U64x4", "USize", "Unit", "V128",
     ],
     "decl_modifiers": ["pub", "opaque", "recursive", "unsafe", "extern", "export"],
@@ -43,7 +43,7 @@ EMBEDDED_RESOLVER_RULES: dict = {
         "USize", "ISize", "F32", "F64", "Bool", "Unit", "String",
         "V128", "I8x16", "U8x16", "I16x8", "U16x8", "I32x4", "U32x4",
         "I64x2", "U64x2", "F16x8", "F32x4", "F64x2", "U8x32", "I32x8",
-        "U32x8", "U64x4", "F64x4",
+        "U32x8", "U64x4", "F64x4", "StrView",
     ],
     "canon_builtin_types": {
         "u8": "U8", "i8": "I8", "u16": "U16", "i16": "I16",

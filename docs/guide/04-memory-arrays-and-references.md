@@ -39,7 +39,7 @@ Why separate regions?
 
 Growable arrays support:
 - All scalar integers, target integers, booleans, and IEEE-754 floats: `Bool`, `U8`, `I8`, `U16`, `I16`, `I32`, `U32`, `I64`, `U64`, `USize`, `ISize`, `F32`, `F64` (and thin newtypes over them) — including first-class `Array<F64>` and `Array<F32>` with full stdlib array/sort/search helpers (`stdlib/arrays.dew`, `stdlib/fast_sort.dew`) and mid-end SIMD loop auto-vectorization
-- `String` (checked indexing, `.push`, `.len`/`.length`, `for`, `&arr` borrows, `null`)
+- `String` and `StrView` (checked indexing, `.push`, `.len`/`.length`, `for`, `&arr` borrows; `Array<StrView>` gives O(1) random indexing over byte slices in 1 scratch slot)
 - Checked scalar/`String` element references (`&T`)
 - Fixed-layout inline aggregates (1..256 scalar words): `Array<Struct>`, `Array<Enum>`, and `Array<(A, B, ...)>` stored contiguously inline in the backing buffer
 
@@ -218,7 +218,8 @@ assert(magic.len == 4 && magic[3] == 1u8)
 
 Key properties:
 - **Zero allocation:** String literals live in read-only data (or a dedicated Wasm data memory) and carry no runtime scratch slot.
-- **Byte-oriented:** `.len` returns byte count (`U32`), and `s[i]` returns `U8`. Dew does not perform Unicode normalization or scalar-value indexing.
+- **Byte-oriented:** `.len` and `.length` both return the byte count (`U32`) uniformly across `String`, `[U8; N]`, `[T; N]`, `Array<T>`, `&Array<T>`, and `StrView`, and `s[i]` returns `U8`. Dew does not perform Unicode normalization or scalar-value indexing.
+- **Unified read-only views (`StrView`):** Prefer `StrView` for read-only functions that accept either `String` literals or mutable `Array<U8>`/`&Array<U8>` buffers without copying. `String`, `[U8; N]`, `Array<U8>`, and `&Array<U8>` implicitly coerce to `StrView`, and all support `.slice(start, end) -> StrView` and `for b in v`. Returning or storing a `StrView` that borrows a local `Array<U8>` into a caller-visible location is rejected at compile time.
 - **Nullable:** `null` represents an absent `String` (or `[U8; N]` when expected). Calling `.len` or indexing `null` traps.
 - **No content `==`:** `s == null` and `s != null` are built in; for content equality or ordering, use `bytes_equal` and `bytes_compare` from [`stdlib/bytes.dew`](05-stdlib-handbook.md#5-bytes-strings-builders--binary-buffers-bytesdew-buffersdew-binbufdew).
 - **Building & scanning dynamic strings:** Use packed `Array<U8>`, `ByteBuffer`, or `StringBuilder` from `stdlib/buffers.dew`, SWAR/SIMD-accelerated byte and UTF-8 kernels in `stdlib/bytes.dew` + `stdlib/utf8.dew`, and `StringList` in `stdlib/strlist.dew`.
