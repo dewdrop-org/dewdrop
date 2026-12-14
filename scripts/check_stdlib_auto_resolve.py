@@ -611,7 +611,7 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
                     "}\n"
                 ),
             },
-            ["arrays", "bytes", "math", "numbers", "types"],
+            ["arrays", "bytes", "math", "numbers", "option"],
             {},
         ),
         (
@@ -867,6 +867,64 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
                 ),
             },
             [],
+            {},
+        ),
+        (
+            "option.dew auto-resolves standalone without pulling types.dew",
+            {
+                "main.dew": (
+                    "pub fn main() -> I32 {\n"
+                    "    let nested: Option<Option<U32>> = Option::Some(Option::Some(42u32));\n"
+                    "    let flat = Option::flatten(nested);\n"
+                    "    if option_unwrap_or(flat, 0u32) == 42u32 { 0 } else { 1 }\n"
+                    "}\n"
+                ),
+            },
+            ["option"],
+            {},
+        ),
+        (
+            "user-shadowed enum Option blocks option.dew auto-resolution",
+            {
+                "main.dew": (
+                    "enum Option<t> { Custom(t) }\n"
+                    "pub fn main() -> I32 {\n"
+                    "    let x: Option<I32> = Option::Custom(0);\n"
+                    "    let _ = Option::is_some;\n"
+                    "    match x { Option::Custom(v) => v }\n"
+                    "}\n"
+                ),
+            },
+            [],
+            {},
+        ),
+        (
+            "user-shadowed enum Option also blocks option_* free-function auto-resolution",
+            {
+                "main.dew": (
+                    "enum Option<t> { Custom(t) }\n"
+                    "pub fn main() -> I32 {\n"
+                    "    let x: Option<I32> = Option::Custom(0);\n"
+                    "    let _ = option_unwrap_or;\n"
+                    "    match x { Option::Custom(v) => v }\n"
+                    "}\n"
+                ),
+            },
+            [],
+            {},
+        ),
+        (
+            "user Option:: extension method does not block option.dew auto-resolution",
+            {
+                "main.dew": (
+                    "fn Option::custom_ext<t>(opt: Option<t>) -> Bool { opt is Option::Some(_) }\n"
+                    "pub fn main() -> I32 {\n"
+                    "    let x: Option<U32> = Option::Some(42u32);\n"
+                    "    if Option::custom_ext(x) && Option::unwrap_or(x, 0u32) == 42u32 { 0 } else { 1 }\n"
+                    "}\n"
+                ),
+            },
+            ["option"],
             {},
         ),
     ]

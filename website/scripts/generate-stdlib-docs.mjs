@@ -72,12 +72,12 @@ const MODULE_META = {
   types: {
     category: 'Core Types & Utilities',
     summary: 'Core algebraic enums (`Ordering`, `Either`, `ControlFlow`, `Bound`, `SearchResult`, `CollectionError`, `IoError`, `Poll`, `Range`) and zero-overhead combinators.',
-    details: 'Complements the compiler prelude’s `Option<T>` and `Result<T, E>` with shared ordering, range, error, and control-flow enums plus generic combinators and numeric clamps used across the entire standard library.',
+    details: 'Complements the compiler prelude’s `Option<T>` (see `stdlib/option.dew`) and `Result<T, E>` with shared ordering, range, error, and control-flow enums plus generic combinators and numeric clamps used across the entire standard library.',
   },
   option: {
     category: 'Core Types & Utilities',
-    summary: 'Explicit standalone declaration of the compiler prelude’s `Option<T>` enum.',
-    details: 'Provides an explicit `Option<t>` definition (`None` / `Some(t)`) for freestanding or joined units compiled without the standard prelude. Never auto-included because `Option<T>` is already built into the compiler prelude.',
+    summary: 'Zero-overhead generic combinators and `Option::*` / dot-call methods for the compiler prelude’s `Option<T>`.',
+    details: 'Standalone, auto-resolved combinators for `Option<t>`: portable predicates (`is_some`, `is_none`), extraction (`unwrap`, `unwrap_or`), conversions (`ok_or`, `transpose`), boolean construction/filtering (`from_bool`, `keep_if`), logical chaining (`and`, `or`, `xor`), `flatten`, and `zip`, plus native `#feature`-gated `fn_ptr` helpers (`map`, `map_or`, `map_or_else`, `filter`, `unwrap_or_else`, `ok_or_else`, `is_some_and`, `is_none_or`, `zip_with`, `inspect`). Prelude-only `Option::Some`/`Option::None` pulls zero stdlib modules.',
   },
   fmt: {
     category: 'Core Types & Utilities',
@@ -1422,7 +1422,7 @@ function stripModulePrefix(modName, fnShort) {
     modName === 'swar' ? 'swar32_' : '',
     modName === 'swar' ? 'swar64_' : '',
     modName === 'types' ? 'ordering_' : '',
-    modName === 'types' ? 'option_' : '',
+    modName === 'option' ? 'option_' : '',
     modName === 'types' ? 'result_' : '',
     modName === 'types' ? 'either_' : '',
     modName === 'types' ? 'control_flow_' : '',
@@ -1658,6 +1658,36 @@ function describeFunction(modName, fn) {
     if (action === 'error') return 'Copy the last flag-parsing error message into the destination buffer.';
     if (action === 'get_u32') return 'Retrieve a parsed `U32` flag value (or return `None` / fallback if unset).';
     if (action === 'get_i64') return 'Retrieve a parsed `I64` flag value (or return `None` / fallback if unset).';
+  }
+
+  // 8b. Option<T> combinators (option.dew)
+  if (modName === 'option') {
+    const optOps = {
+      is_some: 'Return `true` if the `Option<t>` holds a `Some(value)` payload.',
+      is_none: 'Return `true` if the `Option<t>` is `None`.',
+      unwrap_or: 'Return the contained `Some` value, or `fallback` if `None`.',
+      unwrap: 'Return the contained `Some` value, or deterministically trap (exit code `70`) if `None`.',
+      ok_or: 'Convert `Some(value)` into `Result::Ok(value)` and `None` into `Result::Err(err)`.',
+      and: 'Return `None` if `first` is `None`, otherwise return `second`.',
+      or: 'Return `first` if it is `Some`, otherwise return `second`.',
+      xor: 'Return `Some` if exactly one of `first` or `second` is `Some`, otherwise return `None`.',
+      from_bool: 'Construct `Option::Some(value)` when `cond` is `true`, or `Option::None` when `false`.',
+      keep_if: 'Keep `opt` unchanged when `keep` is `true`, or turn it into `Option::None` when `false`.',
+      flatten: 'Unwrap one layer of nesting from `Option<Option<t>>` into `Option<t>`.',
+      zip: 'Combine two `Some` options into `Option::Some((a, b))`, returning `None` if either is `None`.',
+      transpose: 'Transpose `Option<Result<t, e>>` into `Result<Option<t>, e>` (`None` becomes `Ok(None)`).',
+      map: 'Native (`fn_ptr`): transform a `Some(value)` payload with `f` into `Option::Some(f(value))`, preserving `None`.',
+      map_or: 'Native (`fn_ptr`): apply `f` to the `Some` payload, or return `fallback` if `None`.',
+      map_or_else: 'Native (`fn_ptr`): apply `f` to the `Some` payload, or lazily compute a fallback via `default_f()` if `None`.',
+      filter: 'Native (`fn_ptr`): keep `Some(value)` if `pred(value)` returns `true`, otherwise return `None`.',
+      unwrap_or_else: 'Native (`fn_ptr`): return the `Some` payload, or lazily compute a fallback via `f()` if `None`.',
+      ok_or_else: 'Native (`fn_ptr`): convert `Some(value)` into `Result::Ok(value)`, or lazily compute `Result::Err(err_f())` if `None`.',
+      is_some_and: 'Native (`fn_ptr`): return `true` if `opt` is `Some(value)` and `pred(value)` returns `true`.',
+      is_none_or: 'Native (`fn_ptr`): return `true` if `opt` is `None`, or if `opt` is `Some(value)` and `pred(value)` returns `true`.',
+      zip_with: 'Native (`fn_ptr`): combine two `Some` payloads with `f(a, b)` into `Option::Some(f(a, b))`, returning `None` if either is `None`.',
+      inspect: 'Native (`fn_ptr`): invoke side-effect callback `f(value)` when `Some(value)` and return `opt` unchanged.',
+    };
+    if (optOps[action]) return optOps[action];
   }
 
   // 9. Pointers & Addresses (ptr.dew, addr.dew, slice.dew)
@@ -2118,7 +2148,12 @@ function describeReturn(fn, modName) {
   const ret = fn.returnType;
   if (ret === 'Unit') return 'No return value (`Unit`).';
   if (ret === 'Bool') {
-    if (fn.shortName.startsWith('is_') || fn.shortName.startsWith('has_') || fn.shortName.startsWith('contains')) {
+    if (
+      fn.shortName.startsWith('is_') ||
+      fn.shortName.startsWith('has_') ||
+      fn.shortName.startsWith('contains') ||
+      fn.shortName.startsWith('option_is_')
+    ) {
       return '`true` if the condition holds, `false` otherwise.';
     }
     return '`true` on success or match, `false` otherwise.';

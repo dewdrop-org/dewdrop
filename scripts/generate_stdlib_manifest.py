@@ -19,19 +19,18 @@ ROOT = Path(__file__).resolve().parents[1]
 STDLIB_DIR = ROOT / "stdlib"
 MANIFEST_PATH = STDLIB_DIR / "manifest.json"
 
-# Target-specific raw ABI / prelude-duplicate modules whose top-level names conflict with
-# portable stdlib modules (`args_get`) or the compiler prelude (`Option`).
-CONFLICTING_ABI_MODULES = frozenset({"wasi", "facet", "option"})
+# Target-specific raw ABI modules whose top-level names conflict with
+# portable stdlib modules (`args_get`).
+CONFLICTING_ABI_MODULES = frozenset({"wasi", "facet"})
 
 # Modules that must NEVER be auto-included into flat root scope:
-# - wasi, facet, option: raw target ABI / prelude duplicates
+# - wasi, facet: raw target ABI modules
 # - addr, ptr, slice, atomic, alloc_foundation: low-level unsafe/opaque systems modules
 #   whose opaque boundaries and native-only atomics require explicit opt-in.
 # All remain valid when listed explicitly in dew.json `"stdlib"` or passed on the CLI.
 NON_AUTO_MODULES = frozenset({
     "wasi",
     "facet",
-    "option",
     "addr",
     "ptr",
     "slice",
@@ -55,6 +54,24 @@ _TOKEN_RE = re.compile(r"[0-9][0-9A-Za-z_]*(?:\.[0-9][0-9A-Za-z_]*)?|[A-Za-z_][A
 _DECL_MODIFIERS = frozenset({"pub", "local", "opaque", "recursive", "unsafe", "extern"})
 _DECL_KINDS = frozenset({"fn", "struct", "enum", "type", "const", "static"})
 _BINDING_PREV = frozenset({"let", "var", "fn", "struct", "enum", "type", "const", "static"})
+
+
+def _is_ident(tok: str) -> bool:
+    return bool(tok) and (tok[0].isalpha() or tok[0] == "_")
+
+
+def _parse_decl_name(tokens: list[str], kind_idx: int) -> tuple[str | None, int]:
+    n = len(tokens)
+    kind = tokens[kind_idx]
+    if kind_idx + 1 >= n or not _is_ident(tokens[kind_idx + 1]):
+        return None, 1
+    if kind == "static" and tokens[kind_idx + 1] == "mut":
+        if kind_idx + 2 < n and _is_ident(tokens[kind_idx + 2]):
+            return tokens[kind_idx + 2], 3
+        return None, 2
+    if kind == "fn" and kind_idx + 3 < n and tokens[kind_idx + 2] == "::" and _is_ident(tokens[kind_idx + 3]):
+        return f"{tokens[kind_idx + 1]}::{tokens[kind_idx + 3]}", 4
+    return tokens[kind_idx + 1], 2
 
 
 def _is_internal_extern(name: str) -> bool:
@@ -145,18 +162,14 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], list[str], se
                     depth += 1
                     i = k + 1
                     continue
-                if k < n and tokens[k] in ("fn", "static") and k + 1 < n:
-                    if tokens[k] == "fn" and k + 3 < n and tokens[k + 2] == "::":
-                        name = f"{tokens[k + 1]}::{tokens[k + 3]}"
-                        step = 4
-                    else:
-                        name = tokens[k + 1]
-                        step = 2
-                    decls.add(name)
-                    if not _is_internal_extern(name):
-                        exports.add(name)
-                    i = k + step
-                    continue
+                if k < n and tokens[k] in ("fn", "static"):
+                    name, step = _parse_decl_name(tokens, k)
+                    if name is not None:
+                        decls.add(name)
+                        if not _is_internal_extern(name):
+                            exports.add(name)
+                        i = k + step
+                        continue
             if tok in _DECL_MODIFIERS:
                 is_pub = tok == "pub"
                 is_local = tok == "local"
@@ -167,44 +180,36 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], list[str], se
                     elif tokens[j] == "local":
                         is_local = True
                     j += 1
-                if j < n and tokens[j] in _DECL_KINDS and j + 1 < n:
+                if j < n and tokens[j] in _DECL_KINDS:
                     kind = tokens[j]
-                    if kind == "fn" and j + 3 < n and tokens[j + 2] == "::":
-                        name = f"{tokens[j + 1]}::{tokens[j + 3]}"
-                        step = 4
-                    else:
-                        name = tokens[j + 1]
-                        step = 2
-                    if is_local:
-                        local_decls.add(name)
-                    else:
-                        decls.add(name)
-                        if is_pub or kind in ("type", "struct", "enum"):
+                    name, step = _parse_decl_name(tokens, j)
+                    if name is not None:
+                        if is_local:
+                            local_decls.add(name)
+                        else:
+                            decls.add(name)
+                            if is_pub or kind in ("type", "struct", "enum"):
+                                exports.add(name)
+                        i = j + step
+                        continue
+            elif tok in _DECL_KINDS:
+                name, step = _parse_decl_name(tokens, i)
+                if name is not None:
+                    decls.add(name)
+                    if in_extern:
+                        if not _is_internal_extern(name):
                             exports.add(name)
-                    i = j + step
-                    continue
-            elif tok in _DECL_KINDS and i + 1 < n:
-                if tok == "fn" and i + 3 < n and tokens[i + 2] == "::":
-                    name = f"{tokens[i + 1]}::{tokens[i + 3]}"
-                    step = 4
-                else:
-                    name = tokens[i + 1]
-                    step = 2
-                decls.add(name)
-                if in_extern:
-                    if not _is_internal_extern(name):
+                    elif tok in ("type", "struct", "enum"):
                         exports.add(name)
-                elif tok in ("type", "struct", "enum"):
-                    exports.add(name)
-                i += step
-                continue
+                    i += step
+                    continue
         i += 1
     # Collect referenced identifiers, filtering .field, param:, ::Variant, #decorator(...), and let/var bindings
     idents: set[str] = set()
     idx = 0
     while idx < n:
         tok = tokens[idx]
-        if tok == "#" and idx + 1 < n and (tokens[idx + 1][0].isalpha() or tokens[idx + 1][0] == "_"):
+        if tok == "#" and idx + 1 < n and _is_ident(tokens[idx + 1]):
             idx += 2
             if idx < n and tokens[idx] == "(":
                 pdepth = 1
@@ -216,12 +221,12 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], list[str], se
                         pdepth -= 1
                     idx += 1
             continue
-        if tok and (tok[0].isalpha() or tok[0] == "_"):
+        if _is_ident(tok):
             prev = tokens[idx - 1] if idx > 0 else ""
             nxt = tokens[idx + 1] if idx + 1 < n else ""
             if prev not in (".", "#", "::") and prev not in _BINDING_PREV and nxt != ":":
                 idents.add(tok)
-                if nxt == "::" and idx + 2 < n and tokens[idx + 2] and (tokens[idx + 2][0].isalpha() or tokens[idx + 2][0] == "_"):
+                if nxt == "::" and idx + 2 < n and _is_ident(tokens[idx + 2]):
                     idents.add(f"{tok}::{tokens[idx + 2]}")
         idx += 1
     return sorted(exports), sorted(decls), sorted(local_decls), idents

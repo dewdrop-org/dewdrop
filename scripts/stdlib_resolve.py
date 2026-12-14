@@ -378,6 +378,13 @@ def _nearest_dew_json(start_dir: Path) -> Path | None:
     return None
 
 
+def _sym_collides(sym: str, occupied_decls: set[str], user_decls: set[str]) -> bool:
+    if sym in occupied_decls:
+        return True
+    sep = sym.find("::")
+    return sep > 0 and sym[:sep] in user_decls
+
+
 def _is_explicit_stdlib_path(path: Path, project_dir: Path, stdlib_dir: Path | None, modules: dict) -> str | None:
     resolved = (project_dir / path).resolve() if not path.is_absolute() else path.resolve()
     if resolved.suffix != ".dew":
@@ -496,6 +503,7 @@ def resolve_stdlib_sources(
             occupied_decls.update(info.get("exports", ()))
             occupied_decls.update(info.get("private_decls", ()))
 
+        pure_user_decls: set[str] = set()
         user_refs: set[str] = set()
         any_freestanding = False
         for src in user_files:
@@ -507,6 +515,7 @@ def resolve_stdlib_sources(
             except OSError:
                 continue
             d, r, fs = scan_dew_source(text)
+            pure_user_decls.update(d)
             occupied_decls.update(d)
             user_refs.update(r)
             if fs:
@@ -525,7 +534,7 @@ def resolve_stdlib_sources(
                         break
                     info = modules[m]
                     for sym in (*info.get("exports", ()), *info.get("private_decls", ())):
-                        if sym in occupied_decls:
+                        if _sym_collides(sym, occupied_decls, pure_user_decls):
                             blocked = True
                             break
                     if blocked:
@@ -565,7 +574,7 @@ def resolve_stdlib_sources(
                         break
                     info = modules[m]
                     for sym in (*info.get("exports", ()), *info.get("private_decls", ())):
-                        if sym in occupied_decls:
+                        if _sym_collides(sym, occupied_decls, pure_user_decls):
                             blocked = True
                             break
                     if blocked:

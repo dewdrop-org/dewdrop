@@ -231,11 +231,16 @@ fn run() -> U32 {
     let lower_a: U8 = 97u8;
     if lower_a.to_ascii_upper() != 65u8 { return 10u32; }
 
-    // types (Option, Result, Ordering, Range, scalar clamp/min/max)
-    let some_v: Option<U32> = Option::Some(9u32);
-    let none_v: Option<U32> = Option::None;
-    if !some_v.is_some() || some_v.unwrap_or(0u32) != 9u32 || some_v.unwrap() != 9u32 { return 11u32; }
-    if none_v.unwrap_or(7u32) != 7u32 { return 12u32; }
+    // option + types (Option, Result, Ordering, Range, scalar clamp/min/max)
+    let some_v: Option<U32> = Option::from_bool(true, 9u32);
+    let none_v: Option<U32> = Option::from_bool(false, 9u32);
+    if !some_v.is_some() || !none_v.is_none() || some_v.unwrap_or(0u32) != 9u32 || some_v.unwrap() != 9u32 { return 11u32; }
+    if none_v.unwrap_or(7u32) != 7u32 || some_v.keep_if(false).is_some() { return 12u32; }
+    if !some_v.and(Option::Some(true)).unwrap_or(false) || none_v.or(some_v).unwrap_or(0u32) != 9u32 { return 45u32; }
+    if some_v.xor(some_v).is_some() || !(Option::Some(some_v).flatten().unwrap_or(0u32) == 9u32) { return 46u32; }
+    if !(some_v.zip(Option::Some(true)) is Option::Some((9u32, true))) { return 47u32; }
+    let tr_opt: Option<Result<U32, U32>> = Option::Some(Result::Ok(9u32));
+    if !(tr_opt.transpose() is Result::Ok(Option::Some(9u32))) { return 48u32; }
     let ok_v: Result<U32, U32> = Result::Ok(12u32);
     if !ok_v.is_ok() || ok_v.unwrap_or(0u32) != 12u32 || ok_v.unwrap() != 12u32 { return 13u32; }
     let ord = (5u32).cmp(10u32);
@@ -336,6 +341,7 @@ pub fn main() -> I32 {
     stdlib_files = [
         ROOT / "stdlib" / name
         for name in (
+            "option.dew",
             "types.dew",
             "arrays.dew",
             "bytes.dew",

@@ -995,6 +995,38 @@ function buildArgExpr(modName, fn, param, usedVars, existingSetup, state) {
         expr: 'cmp_asc',
       };
     }
+    if (rawType === 'fn(t) -> Bool') {
+      return {
+        setup: ['// predicate: fn is_even(x: U32) -> Bool { (x & 1u32) == 0u32 }'],
+        expr: 'fn_ptr(is_even)',
+      };
+    }
+    if (rawType === 'fn(t) -> u') {
+      return {
+        setup: ['// mapper: fn double_u32(x: U32) -> U32 { x * 2u32 }'],
+        expr: 'fn_ptr(double_u32)',
+      };
+    }
+    if (rawType === 'fn() -> t' || rawType === 'fn() -> u' || rawType === 'fn() -> e') {
+      const helper = low === 'err_f' ? 'make_err' : 'make_default';
+      const body = low === 'err_f' ? 'fn make_err() -> I32 { -1 }' : 'fn make_default() -> U32 { 0u32 }';
+      return {
+        setup: [`// supplier: ${body}`],
+        expr: `fn_ptr(${helper})`,
+      };
+    }
+    if (rawType === 'fn(t, u) -> v') {
+      return {
+        setup: ['// combiner: fn add_u32(a: U32, b: U32) -> U32 { a + b }'],
+        expr: 'fn_ptr(add_u32)',
+      };
+    }
+    if (rawType === 'fn(t) -> Unit') {
+      return {
+        setup: ['// visitor: fn record_u32(x: U32) -> Unit { let _ = x; }'],
+        expr: 'fn_ptr(record_u32)',
+      };
+    }
     return { setup: [], expr: 'callback' };
   }
 
@@ -1118,6 +1150,8 @@ function buildArgExpr(modName, fn, param, usedVars, existingSetup, state) {
   if (rawType === 'Swar64') return { setup: [], expr: '0x4142434445464748u64' };
 
   if (/^[a-z]$/.test(rawType)) {
+    if (low === 'fallback') return { setup: [], expr: '0u32' };
+    if (low === 'err') return { setup: [], expr: '-1i32' };
     return { setup: [], expr: '42u32' };
   }
 
@@ -1178,6 +1212,12 @@ function buildArgExpr(modName, fn, param, usedVars, existingSetup, state) {
     };
   }
 
+  if (rawType === 'Option<Option<t>>') {
+    return { setup: [], expr: 'Option::<Option<U32>>::Some(Option::Some(42u32))' };
+  }
+  if (rawType === 'Option<Result<t, e>>') {
+    return { setup: [], expr: 'Option::<Result<U32, I32>>::Some(Result::Ok(42u32))' };
+  }
   if (base === 'SlotKey' && usedVars.has('key')) {
     return { setup: [], expr: 'key' };
   }

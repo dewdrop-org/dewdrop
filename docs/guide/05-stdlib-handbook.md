@@ -31,7 +31,7 @@ Projects can also pin stdlib modules explicitly in `dew.json` (accepting bare st
 - **Opt out:** Pass `--no-auto-stdlib` to disable symbol-based auto-resolution (explicit `dew.json` `"stdlib"` entries and CLI file arguments still apply).
 - **Collision safety:** Auto-resolution never includes a stdlib module if any of its top-level declarations collide with a symbol declared in your own sources, and skips `freestanding;` compilation units.
 - **No duplicates:** Explicit `stdlib/*.dew` file arguments (e.g. `dew build app.dew stdlib/io.dew stdlib/bytes.dew stdlib/types.dew`) are deduplicated cleanly against auto-resolved modules.
-- **Explicit-only modules:** `wasi.dew`, `facet.dew`, `option.dew`, and the low-level `unsafe`/opaque systems modules (`ptr.dew`, `addr.dew`, `slice.dew`, `atomic.dew`, `alloc_foundation.dew`) are never auto-included (`Option` is already in the prelude; list the others explicitly in `dew.json` `"stdlib"` or on the CLI when needed).
+- **Explicit-only modules:** `wasi.dew`, `facet.dew`, and the low-level `unsafe`/opaque systems modules (`ptr.dew`, `addr.dew`, `slice.dew`, `atomic.dew`, `alloc_foundation.dew`) are never auto-included (list them explicitly in `dew.json` `"stdlib"` or on the CLI when needed). `stdlib/option.dew` is auto-resolved whenever you reference `Option::*` methods or `option_*` functions, while prelude-only `Option::Some`/`Option::None` pulls zero stdlib modules.
 - **Direct compiler invocation:** When invoking `build/dewdrop-dew` directly (without `dew build`/`run`/`check`/`test`/`bench`/`compile`/`dump ir`), pass the `.dew` files explicitly:
 
 ```sh
@@ -254,9 +254,48 @@ Cache-friendly **4-ary** opaque heaps ordered by `U64` (`pub opaque enum BinaryH
 
 > **Priority queue tip:** Pack `(payload, priority)` with `u32_pair(payload, priority)` so priority occupies the high 32 bits! Smaller priorities pop first, and `u32_low(item)` recovers your payload.
 
+### `Option<T>` Combinators (`stdlib/option.dew`)
+
+`Option<T>` (`enum Option<t> { None; Some(t) }`) is built into the compiler prelude—using `Option<T>`, `Option::Some(v)`, `Option::None`, `match`, or `is` pulls zero stdlib modules. When you want combinators or dot-call methods (`opt.unwrap_or(...)`, `opt.flatten()`, `opt.transpose()`), `stdlib/option.dew` is standalone, zero-dependency, and auto-resolved on any `Option::*` or `option_*` reference (or via `"stdlib": ["option"]` in `dew.json`).
+
+**Portable combinators (all native and Wasm targets):**
+
+| Method (`Option::*`) | Free function | Signature | Notes |
+| --- | --- | --- | --- |
+| `Option::is_some` / `opt.is_some()` | `option_is_some` | `<t>(opt: Option<t>) -> Bool` | `true` iff `Some(_)` |
+| `Option::is_none` / `opt.is_none()` | `option_is_none` | `<t>(opt: Option<t>) -> Bool` | `true` iff `None` |
+| `Option::unwrap_or` / `opt.unwrap_or(fallback)` | `option_unwrap_or` | `<t>(opt: Option<t>, fallback: t) -> t` | Unwraps `Some` or returns `fallback` |
+| `Option::unwrap` / `opt.unwrap()` | `option_unwrap` | `<t>(opt: Option<t>) -> t` | Unwraps `Some` or deterministically traps (exit `70`) |
+| `Option::ok_or` / `opt.ok_or(err)` | `option_ok_or` | `<t, e>(opt: Option<t>, err: e) -> Result<t, e>` | Converts `Some(v)` → `Ok(v)`, `None` → `Err(err)` |
+| `Option::and` / `opt.and(other)` | `option_and` | `<t, u>(first: Option<t>, second: Option<u>) -> Option<u>` | Returns `None` if `first` is `None`, else `second` |
+| `Option::or` / `opt.or(other)` | `option_or` | `<t>(first: Option<t>, second: Option<t>) -> Option<t>` | Returns `first` if `Some`, else `second` |
+| `Option::xor` / `opt.xor(other)` | `option_xor` | `<t>(first: Option<t>, second: Option<t>) -> Option<t>` | `Some` iff exactly one operand is `Some` |
+| `Option::from_bool(cond, value)` | `option_from_bool` | `<t>(cond: Bool, value: t) -> Option<t>` | `Some(value)` if `cond`, else `None` |
+| `Option::keep_if` / `opt.keep_if(keep)` | `option_keep_if` | `<t>(opt: Option<t>, keep: Bool) -> Option<t>` | Keeps `opt` when `keep` is `true`, else `None` |
+| `Option::flatten` / `opt.flatten()` | `option_flatten` | `<t>(opt: Option<Option<t>>) -> Option<t>` | Unwraps one layer of `Option<Option<t>>` |
+| `Option::zip` / `opt.zip(other)` | `option_zip` | `<t, u>(first: Option<t>, second: Option<u>) -> Option<(t, u)>` | Pairs two `Some` scalar/`StrView` values into `Some((a, b))`, else `None` |
+| `Option::transpose` / `opt.transpose()` | `option_transpose` | `<t, e>(opt: Option<Result<t, e>>) -> Result<Option<t>, e>` | Flips `Option<Result<t, e>>` into `Result<Option<t>, e>` |
+
+**Native function-pointer combinators (`x86_64`, `aarch64`, `riscv64`; `#feature`-gated off Wasm):**
+Pass top-level scalar/register-ABI helpers with `fn_ptr(helper)`: `Option::map` (`option_map`), `Option::map_or` (`option_map_or`), `Option::map_or_else` (`option_map_or_else`), `Option::filter` (`option_filter`), `Option::unwrap_or_else` (`option_unwrap_or_else`), `Option::ok_or_else` (`option_ok_or_else`), `Option::is_some_and` (`option_is_some_and`), `Option::is_none_or` (`option_is_none_or`), `Option::zip_with` (`option_zip_with`), and `Option::inspect` (`option_inspect`).
+
+```dew
+test "option combinators" {
+    let port = Option::from_bool(true, 8080u32)
+        .keep_if(true)
+        .unwrap_or(80u32)
+    assert(port == 8080u32)
+
+    let nested: Option<Option<U32>> = Option::Some(Option::Some(42u32))
+    assert(nested.flatten().ok_or(-1) is Result::Ok(42u32))
+}
+```
+
+> **Design notes:** `Option<NonNull<T>>` and `Option<fn(...) -> ...>` use single-word zero-niche lowering (`0` = `None`) and work seamlessly with every `Option::*` combinator except `Option::zip` (Dew tuples only hold scalar/`StrView` elements—use `Option::zip_with` or `match` for `NonNull<T>`, `fn(...)`, or `struct` payloads). Methods that require traits (`unwrap_or_default`, `contains`), closures, or mutable enum borrows (`take`/`replace`) are intentionally omitted—use `unwrap_or`, `match` / `is Some(v)`, or `var` reassignment instead.
+
 ### Core Algebraic Types & SWAR (`stdlib/types.dew`, `stdlib/swar.dew`)
 
-- **`stdlib/types.dew`**: `Ordering` (`Less`, `Equal`, `Greater`), `Either<l, r>`, `ControlFlow<b, c>`, `Bound<t>` (`Unbounded`, `Included`, `Excluded`), `EntryState<v>`, `SearchResult` (`Found`, `Missing`), `CollectionError`, `IoError`, `Poll<t>`, `Range<t>`, numeric `cmp_*`/`min_*`/`max_*`/`clamp_*`, and generic `option_*`/`result_*`/`either_*`/`control_*` combinators.
+- **`stdlib/types.dew`**: `Ordering` (`Less`, `Equal`, `Greater`), `Either<l, r>`, `ControlFlow<b, c>`, `Bound<t>` (`Unbounded`, `Included`, `Excluded`), `EntryState<v>`, `SearchResult` (`Found`, `Missing`), `CollectionError`, `IoError`, `Poll<t>`, `Range<t>`, numeric `cmp_*`/`min_*`/`max_*`/`clamp_*`, and generic `result_*`/`either_*`/`control_*` combinators.
 - **`stdlib/swar.dew`**: Pure register-parallel `Swar32` (4×`U8` / 2×`U16`) and `Swar64` (8×`U8` / 4×`U16` / 2×`U32`) operations (`splat`, `extract`, `replace`, `add`, `sub`, `eq`, `bitmask`, `find_zero`, `find_byte`, `popcnt`, `ctz`).
 
 ### Extended High-Performance Collections
@@ -532,7 +571,7 @@ Run `just check-native-memory` to verify the full native systems, opacity, alloc
 
 ---
 
-## 12. Randomness & Host Declarations (`random.dew`, `wasi.dew`, `facet.dew`, `option.dew`)
+## 12. Randomness & Host Declarations (`random.dew`, `wasi.dew`, `facet.dew`)
 
 ### Deterministic PRNG (`stdlib/random.dew`)
 
@@ -558,7 +597,6 @@ test "deterministic PRNG" {
 
 - `stdlib/wasi.dew` declares 40 `extern "std:wasi"` Preview 1 imports (args, environ, clocks, `proc_exit`, `random_get`, `fd_*`, `path_*`, `sock_*`).
 - `stdlib/facet.dew` declares 29 `extern "std:facet"` Facet 0.1 imports (`abi_version`, `proc_exit`, `sleep_for`, `fd_*`, `path_*`, `socket_*`, `poll_*`).
-- `stdlib/option.dew` provides an optional explicit `enum Option<t> { None; Some(t) }` matching the compiler prelude.
 
 ---
 
