@@ -1,35 +1,30 @@
 // Generic open-addressed hash maps and sets over any `#impl(hash + eq)` key
 // and any fixed-layout struct, enum, or scalar value type (no #impl(default) needed):
-//   - HashMap<K: hash + eq, V>: dense entries + compact 1B control-byte index table
-//   - HashSet<T: hash + eq>:    dense keys + compact 1B control-byte index table
-//   - StringMap<V>:             runtime-backed packed byte-pool key index + dense Array<V>
+//   - HashMap<K: hash + eq, V>: packed 32-bit (7-bit tag | 25-bit index) slots + dense keys/vals + backshift delete
+//   - HashSet<T: hash + eq>:    packed 32-bit slots + dense keys + backshift delete
+//   - StringMap<V>:             packed 32-bit slots + inline <=8B keys + overflow byte pool + dense vals
 //   - StringSet:                runtime-backed packed byte-pool string set
 
 pub opaque struct HashMap<K: hash + eq, V> {
-    ctrl: Array<U8>
-    buckets: Array<U32>
-    hashes: Array<U64>
+    slots: Array<U32>
     keys: Array<K>
     vals: Array<V>
-    mut cap: U32
-    mut tombstones: U32
     seed: U64
 }
 
 pub opaque struct HashSet<T: hash + eq> {
-    ctrl: Array<U8>
-    buckets: Array<U32>
-    hashes: Array<U64>
+    slots: Array<U32>
     keys: Array<T>
-    mut cap: U32
-    mut tombstones: U32
     seed: U64
 }
 
 pub opaque struct StringMap<V> {
-    index: Array<U64>
+    slots: Array<U32>
+    key_lo: Array<U64>
+    key_len: Array<U32>
+    pool: Array<U8>
     vals: Array<V>
-    free_slots: Array<U32>
+    seed: U64
 }
 
 pub opaque enum StringSet {
@@ -37,40 +32,35 @@ pub opaque enum StringSet {
 }
 
 extern "rt" {
+    fn rt_hash_append_zeros(arr: &Array<U32>, count: U32) -> U32 = "ds_bytes_append_zeros"
     fn rt_hash_init(table: &Array<U64>, min_cap: U32, kind: U32, seed: U64) -> U32 = "ds_hash_init"
-    fn rt_hash_slot_val(table: &Array<U64>, idx: U32) -> U64 = "ds_hash_slot_val"
     fn rt_hash_len(map: &Array<U64>) -> U32 = "ds_hash_len"
     fn rt_hash_clear(map: &Array<U64>) -> U32 = "ds_hash_clear"
     fn rt_hash_reserve(map: &Array<U64>, additional: U32) -> U32 = "ds_hash_reserve"
     fn rt_hash_str_put_bytes(map: &Array<U64>, bytes: &Array<U8>, start: U32, len: U32, value: U64) -> Bool = "ds_hash_str_put_bytes"
-    fn rt_hash_str_get_bytes(map: &Array<U64>, bytes: &Array<U8>, start: U32, len: U32, fallback: U64) -> U64 = "ds_hash_str_get_bytes"
     fn rt_hash_str_contains_bytes(map: &Array<U64>, bytes: &Array<U8>, start: U32, len: U32) -> Bool = "ds_hash_str_contains_bytes"
     fn rt_hash_str_remove_bytes(map: &Array<U64>, bytes: &Array<U8>, start: U32, len: U32) -> Bool = "ds_hash_str_remove_bytes"
     fn rt_hash_str_put_small(table: &Array<U64>, lo: U64, hi: U64, len: U32, value: U64) -> Bool = "ds_hash_str_put_small"
-    fn rt_hash_str_get_small(table: &Array<U64>, lo: U64, hi: U64, len: U32, fallback: U64) -> U64 = "ds_hash_str_get_small"
-    fn rt_hash_str_probe_small(table: &Array<U64>, lo: U64, hi: U64, len: U32) -> U32 = "ds_hash_str_probe_small"
-    fn rt_hash_str_probe_bytes(table: &Array<U64>, bytes: &Array<U8>, start: U32, len: U32) -> U32 = "ds_hash_str_probe_bytes"
     fn rt_hash_str_contains_small(table: &Array<U64>, lo: U64, hi: U64, len: U32) -> Bool = "ds_hash_str_contains_small"
     fn rt_hash_str_remove_small(table: &Array<U64>, lo: U64, hi: U64, len: U32) -> Bool = "ds_hash_str_remove_small"
     fn rt_hash_str_compact(src: &Array<U64>, dst: &Array<U64>) -> U32 = "ds_hash_str_compact"
 }
 
-local const HASH_CTRL_EMPTY: U8 = 0u8
-local const HASH_CTRL_TOMB: U8 = 128u8
 local const HASH_NOT_FOUND: U32 = 4294967295u32
+local const HASH_IDX_MASK: U32 = 33554431u32      // low 25 bits (up to 33,554,431 entries)
+local const HASH_TAG_MASK: U32 = 4261412864u32    // top 7 bits (non-zero 1..127 << 25)
+local const HASH_FIB_MUL: U64 = 11400714819323198485u64
 
 local fn hash_default_seed() -> U64 { 11400714819323198485u64 }
 
 local fn hash_mix64(raw: U64, seed: U64) -> U64 {
     let x = raw ^ seed;
-    let m = (x ^ (x >> 30u64)) * 13787848793156543929u64;
-    let n = (m ^ (m >> 27u64)) * 10723151780598845931u64;
-    n ^ (n >> 31u64)
+    (x ^ (x >> 32u64)) * HASH_FIB_MUL
 }
 
-local fn hash_h2_tag(h: U64) -> U8 {
-    let t = u8_from_u32_trunc(u32_low(h >> 57u64) & 127u32);
-    if t == 0u8 { 1u8 } else { t }
+local fn hash_tag_bits(h: U64) -> U32 {
+    let t = u32_low(h) & HASH_TAG_MASK;
+    if t == 0u32 { 33554432u32 } else { t }
 }
 
 local fn hash_pow2_cap(min_cap: U32) -> U32 {
@@ -82,67 +72,31 @@ local fn hash_pow2_cap(min_cap: U32) -> U32 {
     cap
 }
 
-local fn hash_max_load(cap: U32) -> U32 {
-    // 75% load factor keeps probe chains very short while staying compact.
-    (cap * 3u32) >> 2u32
-}
-
-local fn hash_init_tables(ctrl: &Array<U8>, buckets: &Array<U32>, cap: U32) -> Unit {
-    ctrl.clear();
-    buckets.clear();
-    let _ = ctrl.reserve(cap);
-    let _ = buckets.reserve(cap);
-    var i = 0u32;
-    while i < cap {
-        ctrl.push(HASH_CTRL_EMPTY);
-        buckets.push(0u32);
-        i = i + 1u32;
-    }
+local fn hash_reset_slots(slots: &Array<U32>, cap: U32) -> Unit {
+    slots.clear();
+    let _ = rt_hash_append_zeros(slots, cap);
 }
 
 // ============================================================================
 // HashMap<K: hash + eq, V> internal helpers & methods
 // ============================================================================
 
-local fn hashmap_rehash<K: hash + eq, V>(self: &HashMap<K, V>, new_cap: U32) -> Unit {
+local fn hm_rehash<K: hash + eq>(slots: &Array<U32>, keys: &Array<K>, seed: U64, new_cap: U32) -> Unit {
     let cap = hash_pow2_cap(new_cap);
-    hash_init_tables(&self.ctrl, &self.buckets, cap);
-    self.cap = cap;
-    self.tombstones = 0u32;
+    hash_reset_slots(slots, cap);
     let mask = cap - 1u32;
+    let n = keys.length;
     var i = 0u32;
-    let n = self.hashes.length;
     while i < n {
-        let h = self.hashes[i];
-        let tag = hash_h2_tag(h);
-        var slot = u32_low(h) & mask;
-        while self.ctrl[slot] != HASH_CTRL_EMPTY {
+        let h = hash_mix64(Hash::hash(keys[i]), seed);
+        let tag = hash_tag_bits(h);
+        var slot = u32_high(h) & mask;
+        while slots[slot] != 0u32 {
             slot = (slot + 1u32) & mask;
         }
-        self.ctrl[slot] = tag;
-        self.buckets[slot] = i;
+        slots[slot] = tag | i;
         i = i + 1u32;
     }
-}
-
-local fn hashmap_probe<K: hash + eq, V>(self: &HashMap<K, V>, key: K, h: U64) -> U32 {
-    let mask = self.cap - 1u32;
-    let tag = hash_h2_tag(h);
-    var slot = u32_low(h) & mask;
-    var probes = 0u32;
-    while probes < self.cap {
-        let c = self.ctrl[slot];
-        if c == HASH_CTRL_EMPTY { return HASH_NOT_FOUND; }
-        if c == tag {
-            let idx = self.buckets[slot];
-            if self.hashes[idx] == h && Eq::eq(self.keys[idx], key) {
-                return slot;
-            }
-        }
-        slot = (slot + 1u32) & mask;
-        probes = probes + 1u32;
-    }
-    HASH_NOT_FOUND
 }
 
 pub fn HashMap::new<K: hash + eq, V>() -> HashMap<K, V> {
@@ -152,186 +106,272 @@ pub fn HashMap::new<K: hash + eq, V>() -> HashMap<K, V> {
 pub fn HashMap::with_capacity<K: hash + eq, V>(capacity: U32) -> HashMap<K, V> {
     let min_buckets = if capacity == 0u32 { 8u32 } else { ((capacity * 4u32) / 3u32) + 2u32 };
     let cap = hash_pow2_cap(min_buckets);
-    let ctrl: Array<U8> = [];
-    let buckets: Array<U32> = [];
-    hash_init_tables(&ctrl, &buckets, cap);
-    let hashes: Array<U64> = [];
+    let slots: Array<U32> = [];
+    let _ = rt_hash_append_zeros(&slots, cap);
     let keys: Array<K> = [];
     let vals: Array<V> = [];
     if capacity > 0u32 {
-        let _ = hashes.reserve(capacity);
         let _ = keys.reserve(capacity);
         let _ = vals.reserve(capacity);
     }
-    HashMap::<K, V>::{
-        ctrl: ctrl
-        buckets: buckets
-        hashes: hashes
-        keys: keys
-        vals: vals
-        cap: cap
-        tombstones: 0u32
-        seed: hash_default_seed()
-    }
+    HashMap::<K, V>::{ slots: slots; keys: keys; vals: vals; seed: hash_default_seed() }
 }
 
 pub fn HashMap::new_seeded<K: hash + eq, V>(seed: U64) -> HashMap<K, V> {
-    let cap = 8u32;
-    let ctrl: Array<U8> = [];
-    let buckets: Array<U32> = [];
-    hash_init_tables(&ctrl, &buckets, cap);
-    let hashes: Array<U64> = [];
+    let slots: Array<U32> = [];
+    let _ = rt_hash_append_zeros(&slots, 8u32);
     let keys: Array<K> = [];
     let vals: Array<V> = [];
-    HashMap::<K, V>::{
-        ctrl: ctrl
-        buckets: buckets
-        hashes: hashes
-        keys: keys
-        vals: vals
-        cap: cap
-        tombstones: 0u32
-        seed: seed
-    }
+    HashMap::<K, V>::{ slots: slots; keys: keys; vals: vals; seed: seed }
 }
 
 pub fn HashMap::put<K: hash + eq, V>(self: &HashMap<K, V>, key: K, value: V) -> Bool {
-    if self.keys.length + self.tombstones + 1u32 > hash_max_load(self.cap) {
-        let next_cap = if self.keys.length * 2u32 < self.cap { self.cap } else { self.cap << 1u32 };
-        hashmap_rehash(self, next_cap);
+    let cap0 = self.slots.length;
+    if (self.keys.length + 1u32) > ((cap0 * 3u32) >> 2u32) {
+        hm_rehash(&self.slots, &self.keys, self.seed, cap0 << 1u32);
     }
+    let mask = self.slots.length - 1u32;
     let h = hash_mix64(Hash::hash(key), self.seed);
-    let tag = hash_h2_tag(h);
-    let mask = self.cap - 1u32;
-    var slot = u32_low(h) & mask;
-    var first_tomb = HASH_NOT_FOUND;
-    var probes = 0u32;
-    while probes < self.cap {
-        let c = self.ctrl[slot];
-        if c == HASH_CTRL_EMPTY {
-            let dst = if first_tomb != HASH_NOT_FOUND {
-                self.tombstones = self.tombstones - 1u32;
-                first_tomb
-            } else { slot };
+    let tag = hash_tag_bits(h);
+    var slot = u32_high(h) & mask;
+    while true {
+        let e = self.slots[slot];
+        if e == 0u32 {
             let idx = self.keys.length;
-            self.hashes.push(h);
+            assert(idx <= HASH_IDX_MASK);
             self.keys.push(key);
             self.vals.push(value);
-            self.ctrl[dst] = tag;
-            self.buckets[dst] = idx;
+            self.slots[slot] = tag | idx;
             return true;
         }
-        if c == HASH_CTRL_TOMB {
-            if first_tomb == HASH_NOT_FOUND { first_tomb = slot; }
-        } else if c == tag {
-            let idx = self.buckets[slot];
-            if self.hashes[idx] == h && Eq::eq(self.keys[idx], key) {
+        if (e & HASH_TAG_MASK) == tag {
+            let idx = e & HASH_IDX_MASK;
+            if self.keys[idx] == key {
                 self.vals[idx] = value;
                 return false;
             }
         }
         slot = (slot + 1u32) & mask;
-        probes = probes + 1u32;
     }
-    assert(first_tomb != HASH_NOT_FOUND);
-    self.tombstones = self.tombstones - 1u32;
-    let idx = self.keys.length;
-    self.hashes.push(h);
-    self.keys.push(key);
-    self.vals.push(value);
-    self.ctrl[first_tomb] = tag;
-    self.buckets[first_tomb] = idx;
-    true
+    false
 }
 
 pub fn HashMap::get<K: hash + eq, V>(self: &HashMap<K, V>, key: K, fallback: V) -> V {
+    let cap = self.slots.length;
+    if cap == 0u32 { return fallback; }
+    let mask = cap - 1u32;
     let h = hash_mix64(Hash::hash(key), self.seed);
-    let slot = hashmap_probe(self, key, h);
-    if slot == HASH_NOT_FOUND { fallback } else { self.vals[self.buckets[slot]] }
+    let tag = hash_tag_bits(h);
+    var slot = u32_high(h) & mask;
+    while true {
+        let e = self.slots[slot];
+        if e == 0u32 { return fallback; }
+        if (e & HASH_TAG_MASK) == tag {
+            let idx = e & HASH_IDX_MASK;
+            if self.keys[idx] == key { return self.vals[idx]; }
+        }
+        slot = (slot + 1u32) & mask;
+    }
+    fallback
 }
 
 pub fn HashMap::get_opt<K: hash + eq, V>(self: &HashMap<K, V>, key: K) -> Option<V> {
+    let cap = self.slots.length;
+    if cap == 0u32 { return Option::None; }
+    let mask = cap - 1u32;
     let h = hash_mix64(Hash::hash(key), self.seed);
-    let slot = hashmap_probe(self, key, h);
-    if slot == HASH_NOT_FOUND { Option::None } else { Option::Some(self.vals[self.buckets[slot]]) }
+    let tag = hash_tag_bits(h);
+    var slot = u32_high(h) & mask;
+    while true {
+        let e = self.slots[slot];
+        if e == 0u32 { return Option::None; }
+        if (e & HASH_TAG_MASK) == tag {
+            let idx = e & HASH_IDX_MASK;
+            if self.keys[idx] == key { return Option::Some(self.vals[idx]); }
+        }
+        slot = (slot + 1u32) & mask;
+    }
+    Option::None
 }
 
 pub fn HashMap::get_or_insert<K: hash + eq, V>(self: &HashMap<K, V>, key: K, default_value: V) -> V {
+    let cap0 = self.slots.length;
+    if (self.keys.length + 1u32) > ((cap0 * 3u32) >> 2u32) {
+        hm_rehash(&self.slots, &self.keys, self.seed, cap0 << 1u32);
+    }
+    let mask = self.slots.length - 1u32;
     let h = hash_mix64(Hash::hash(key), self.seed);
-    let slot = hashmap_probe(self, key, h);
-    if slot != HASH_NOT_FOUND { return self.vals[self.buckets[slot]]; }
-    let _ = self.put(key, default_value);
+    let tag = hash_tag_bits(h);
+    var slot = u32_high(h) & mask;
+    while true {
+        let e = self.slots[slot];
+        if e == 0u32 {
+            let idx = self.keys.length;
+            assert(idx <= HASH_IDX_MASK);
+            self.keys.push(key);
+            self.vals.push(default_value);
+            self.slots[slot] = tag | idx;
+            return default_value;
+        }
+        if (e & HASH_TAG_MASK) == tag {
+            let idx = e & HASH_IDX_MASK;
+            if self.keys[idx] == key { return self.vals[idx]; }
+        }
+        slot = (slot + 1u32) & mask;
+    }
     default_value
 }
 
 pub fn HashMap::contains<K: hash + eq, V>(self: &HashMap<K, V>, key: K) -> Bool {
+    let cap = self.slots.length;
+    if cap == 0u32 { return false; }
+    let mask = cap - 1u32;
     let h = hash_mix64(Hash::hash(key), self.seed);
-    hashmap_probe(self, key, h) != HASH_NOT_FOUND
-}
-
-pub fn HashMap::remove_opt<K: hash + eq, V>(self: &HashMap<K, V>, key: K) -> Option<V> {
-    let h = hash_mix64(Hash::hash(key), self.seed);
-    let slot = hashmap_probe(self, key, h);
-    if slot == HASH_NOT_FOUND { return Option::None; }
-    let idx = self.buckets[slot];
-    let removed = self.vals[idx];
-    self.ctrl[slot] = HASH_CTRL_TOMB;
-    self.tombstones = self.tombstones + 1u32;
-    let last = self.keys.length - 1u32;
-    if idx != last {
-        let moved_h = self.hashes[last];
-        self.hashes[idx] = moved_h;
-        self.keys[idx] = self.keys[last];
-        self.vals[idx] = self.vals[last];
-        // Update the bucket that pointed to `last` to now point to `idx`.
-        let mask = self.cap - 1u32;
-        let mtag = hash_h2_tag(moved_h);
-        var ms = u32_low(moved_h) & mask;
-        while true {
-            if self.ctrl[ms] == mtag && self.buckets[ms] == last {
-                self.buckets[ms] = idx;
-                break;
-            }
-            ms = (ms + 1u32) & mask;
+    let tag = hash_tag_bits(h);
+    var slot = u32_high(h) & mask;
+    while true {
+        let e = self.slots[slot];
+        if e == 0u32 { return false; }
+        if (e & HASH_TAG_MASK) == tag {
+            let idx = e & HASH_IDX_MASK;
+            if self.keys[idx] == key { return true; }
         }
+        slot = (slot + 1u32) & mask;
     }
-    let _ = self.hashes.truncate(last);
-    let _ = self.keys.truncate(last);
-    let _ = self.vals.truncate(last);
-    Option::Some(removed)
+    false
 }
 
 pub fn HashMap::remove<K: hash + eq, V>(self: &HashMap<K, V>, key: K) -> Bool {
-    self.remove_opt(key) is Option::Some(_)
+    let cap = self.slots.length;
+    if cap == 0u32 { return false; }
+    let mask = cap - 1u32;
+    let seed = self.seed;
+    let h = hash_mix64(Hash::hash(key), seed);
+    let tag = hash_tag_bits(h);
+    var slot = u32_high(h) & mask;
+    var found_idx = HASH_NOT_FOUND;
+    while true {
+        let e = self.slots[slot];
+        if e == 0u32 { return false; }
+        if (e & HASH_TAG_MASK) == tag {
+            let idx = e & HASH_IDX_MASK;
+            if self.keys[idx] == key {
+                found_idx = idx;
+                break;
+            }
+        }
+        slot = (slot + 1u32) & mask;
+    }
+    var hole = slot;
+    var cur = (hole + 1u32) & mask;
+    while true {
+        let ce = self.slots[cur];
+        if ce == 0u32 { break; }
+        let cidx = ce & HASH_IDX_MASK;
+        let home = u32_high(hash_mix64(Hash::hash(self.keys[cidx]), seed)) & mask;
+        if ((cur - home) & mask) >= ((cur - hole) & mask) {
+            self.slots[hole] = ce;
+            hole = cur;
+        }
+        cur = (cur + 1u32) & mask;
+    }
+    self.slots[hole] = 0u32;
+
+    let last = self.keys.length - 1u32;
+    if found_idx != last {
+        let moved_k = self.keys[last];
+        self.keys[found_idx] = moved_k;
+        self.vals[found_idx] = self.vals[last];
+        let mh = hash_mix64(Hash::hash(moved_k), seed);
+        let mtag = hash_tag_bits(mh);
+        let want = mtag | last;
+        var ms = u32_high(mh) & mask;
+        while self.slots[ms] != want {
+            ms = (ms + 1u32) & mask;
+        }
+        self.slots[ms] = mtag | found_idx;
+    }
+    let _ = self.keys.truncate(last);
+    let _ = self.vals.truncate(last);
+    true
+}
+
+pub fn HashMap::remove_opt<K: hash + eq, V>(self: &HashMap<K, V>, key: K) -> Option<V> {
+    let cap = self.slots.length;
+    if cap == 0u32 { return Option::None; }
+    let mask = cap - 1u32;
+    let seed = self.seed;
+    let h = hash_mix64(Hash::hash(key), seed);
+    let tag = hash_tag_bits(h);
+    var slot = u32_high(h) & mask;
+    var found_idx = HASH_NOT_FOUND;
+    while true {
+        let e = self.slots[slot];
+        if e == 0u32 { return Option::None; }
+        if (e & HASH_TAG_MASK) == tag {
+            let idx = e & HASH_IDX_MASK;
+            if self.keys[idx] == key {
+                found_idx = idx;
+                break;
+            }
+        }
+        slot = (slot + 1u32) & mask;
+    }
+    let removed = self.vals[found_idx];
+    var hole = slot;
+    var cur = (hole + 1u32) & mask;
+    while true {
+        let ce = self.slots[cur];
+        if ce == 0u32 { break; }
+        let cidx = ce & HASH_IDX_MASK;
+        let home = u32_high(hash_mix64(Hash::hash(self.keys[cidx]), seed)) & mask;
+        if ((cur - home) & mask) >= ((cur - hole) & mask) {
+            self.slots[hole] = ce;
+            hole = cur;
+        }
+        cur = (cur + 1u32) & mask;
+    }
+    self.slots[hole] = 0u32;
+
+    let last = self.keys.length - 1u32;
+    if found_idx != last {
+        let moved_k = self.keys[last];
+        self.keys[found_idx] = moved_k;
+        self.vals[found_idx] = self.vals[last];
+        let mh = hash_mix64(Hash::hash(moved_k), seed);
+        let mtag = hash_tag_bits(mh);
+        let want = mtag | last;
+        var ms = u32_high(mh) & mask;
+        while self.slots[ms] != want {
+            ms = (ms + 1u32) & mask;
+        }
+        self.slots[ms] = mtag | found_idx;
+    }
+    let _ = self.keys.truncate(last);
+    let _ = self.vals.truncate(last);
+    Option::Some(removed)
 }
 
 pub fn HashMap::len<K: hash + eq, V>(self: &HashMap<K, V>) -> U32 { self.keys.length }
 pub fn HashMap::is_empty<K: hash + eq, V>(self: &HashMap<K, V>) -> Bool { self.keys.length == 0u32 }
 
 pub fn HashMap::clear<K: hash + eq, V>(self: &HashMap<K, V>) -> U32 {
-    self.hashes.clear();
+    let cap = self.slots.length;
     self.keys.clear();
     self.vals.clear();
-    var i = 0u32;
-    let cap = self.cap;
-    while i < cap {
-        self.ctrl[i] = HASH_CTRL_EMPTY;
-        i = i + 1u32;
-    }
-    self.tombstones = 0u32;
+    hash_reset_slots(&self.slots, cap);
     0u32
 }
 
 pub fn HashMap::reserve<K: hash + eq, V>(self: &HashMap<K, V>, additional: U32) -> U32 {
     let needed = self.keys.length + additional;
     let min_buckets = ((needed * 4u32) / 3u32) + 2u32;
-    if min_buckets > self.cap {
-        hashmap_rehash(self, min_buckets);
+    if min_buckets > self.slots.length {
+        hm_rehash(&self.slots, &self.keys, self.seed, min_buckets);
     }
-    let _ = self.hashes.reserve(needed);
     let _ = self.keys.reserve(needed);
     let _ = self.vals.reserve(needed);
-    self.cap
+    self.slots.length
 }
 
 pub fn HashMap::keys<K: hash + eq, V>(self: &HashMap<K, V>, output: &Array<K>) -> U32 {
@@ -355,49 +395,8 @@ pub fn HashMap::values<K: hash + eq, V>(self: &HashMap<K, V>, output: &Array<V>)
 }
 
 // ============================================================================
-// HashSet<T: hash + eq> internal helpers & methods
+// HashSet<T: hash + eq> methods
 // ============================================================================
-
-local fn hashset_rehash<T: hash + eq>(self: &HashSet<T>, new_cap: U32) -> Unit {
-    let cap = hash_pow2_cap(new_cap);
-    hash_init_tables(&self.ctrl, &self.buckets, cap);
-    self.cap = cap;
-    self.tombstones = 0u32;
-    let mask = cap - 1u32;
-    var i = 0u32;
-    let n = self.hashes.length;
-    while i < n {
-        let h = self.hashes[i];
-        let tag = hash_h2_tag(h);
-        var slot = u32_low(h) & mask;
-        while self.ctrl[slot] != HASH_CTRL_EMPTY {
-            slot = (slot + 1u32) & mask;
-        }
-        self.ctrl[slot] = tag;
-        self.buckets[slot] = i;
-        i = i + 1u32;
-    }
-}
-
-local fn hashset_probe<T: hash + eq>(self: &HashSet<T>, key: T, h: U64) -> U32 {
-    let mask = self.cap - 1u32;
-    let tag = hash_h2_tag(h);
-    var slot = u32_low(h) & mask;
-    var probes = 0u32;
-    while probes < self.cap {
-        let c = self.ctrl[slot];
-        if c == HASH_CTRL_EMPTY { return HASH_NOT_FOUND; }
-        if c == tag {
-            let idx = self.buckets[slot];
-            if self.hashes[idx] == h && Eq::eq(self.keys[idx], key) {
-                return slot;
-            }
-        }
-        slot = (slot + 1u32) & mask;
-        probes = probes + 1u32;
-    }
-    HASH_NOT_FOUND
-}
 
 pub fn HashSet::new<T: hash + eq>() -> HashSet<T> {
     HashSet::<T>::new_seeded(hash_default_seed())
@@ -406,119 +405,115 @@ pub fn HashSet::new<T: hash + eq>() -> HashSet<T> {
 pub fn HashSet::with_capacity<T: hash + eq>(capacity: U32) -> HashSet<T> {
     let min_buckets = if capacity == 0u32 { 8u32 } else { ((capacity * 4u32) / 3u32) + 2u32 };
     let cap = hash_pow2_cap(min_buckets);
-    let ctrl: Array<U8> = [];
-    let buckets: Array<U32> = [];
-    hash_init_tables(&ctrl, &buckets, cap);
-    let hashes: Array<U64> = [];
+    let slots: Array<U32> = [];
+    let _ = rt_hash_append_zeros(&slots, cap);
     let keys: Array<T> = [];
-    if capacity > 0u32 {
-        let _ = hashes.reserve(capacity);
-        let _ = keys.reserve(capacity);
-    }
-    HashSet::<T>::{
-        ctrl: ctrl
-        buckets: buckets
-        hashes: hashes
-        keys: keys
-        cap: cap
-        tombstones: 0u32
-        seed: hash_default_seed()
-    }
+    if capacity > 0u32 { let _ = keys.reserve(capacity); }
+    HashSet::<T>::{ slots: slots; keys: keys; seed: hash_default_seed() }
 }
 
 pub fn HashSet::new_seeded<T: hash + eq>(seed: U64) -> HashSet<T> {
-    let cap = 8u32;
-    let ctrl: Array<U8> = [];
-    let buckets: Array<U32> = [];
-    hash_init_tables(&ctrl, &buckets, cap);
-    let hashes: Array<U64> = [];
+    let slots: Array<U32> = [];
+    let _ = rt_hash_append_zeros(&slots, 8u32);
     let keys: Array<T> = [];
-    HashSet::<T>::{
-        ctrl: ctrl
-        buckets: buckets
-        hashes: hashes
-        keys: keys
-        cap: cap
-        tombstones: 0u32
-        seed: seed
-    }
+    HashSet::<T>::{ slots: slots; keys: keys; seed: seed }
 }
 
 pub fn HashSet::add<T: hash + eq>(self: &HashSet<T>, key: T) -> Bool {
-    if self.keys.length + self.tombstones + 1u32 > hash_max_load(self.cap) {
-        let next_cap = if self.keys.length * 2u32 < self.cap { self.cap } else { self.cap << 1u32 };
-        hashset_rehash(self, next_cap);
+    let cap0 = self.slots.length;
+    if (self.keys.length + 1u32) > ((cap0 * 3u32) >> 2u32) {
+        hm_rehash(&self.slots, &self.keys, self.seed, cap0 << 1u32);
     }
+    let mask = self.slots.length - 1u32;
     let h = hash_mix64(Hash::hash(key), self.seed);
-    let tag = hash_h2_tag(h);
-    let mask = self.cap - 1u32;
-    var slot = u32_low(h) & mask;
-    var first_tomb = HASH_NOT_FOUND;
-    var probes = 0u32;
-    while probes < self.cap {
-        let c = self.ctrl[slot];
-        if c == HASH_CTRL_EMPTY {
-            let dst = if first_tomb != HASH_NOT_FOUND {
-                self.tombstones = self.tombstones - 1u32;
-                first_tomb
-            } else { slot };
+    let tag = hash_tag_bits(h);
+    var slot = u32_high(h) & mask;
+    while true {
+        let e = self.slots[slot];
+        if e == 0u32 {
             let idx = self.keys.length;
-            self.hashes.push(h);
+            assert(idx <= HASH_IDX_MASK);
             self.keys.push(key);
-            self.ctrl[dst] = tag;
-            self.buckets[dst] = idx;
+            self.slots[slot] = tag | idx;
             return true;
         }
-        if c == HASH_CTRL_TOMB {
-            if first_tomb == HASH_NOT_FOUND { first_tomb = slot; }
-        } else if c == tag {
-            let idx = self.buckets[slot];
-            if self.hashes[idx] == h && Eq::eq(self.keys[idx], key) {
-                return false;
-            }
+        if (e & HASH_TAG_MASK) == tag {
+            let idx = e & HASH_IDX_MASK;
+            if self.keys[idx] == key { return false; }
         }
         slot = (slot + 1u32) & mask;
-        probes = probes + 1u32;
     }
-    assert(first_tomb != HASH_NOT_FOUND);
-    self.tombstones = self.tombstones - 1u32;
-    let idx = self.keys.length;
-    self.hashes.push(h);
-    self.keys.push(key);
-    self.ctrl[first_tomb] = tag;
-    self.buckets[first_tomb] = idx;
-    true
+    false
 }
 
 pub fn HashSet::contains<T: hash + eq>(self: &HashSet<T>, key: T) -> Bool {
+    let cap = self.slots.length;
+    if cap == 0u32 { return false; }
+    let mask = cap - 1u32;
     let h = hash_mix64(Hash::hash(key), self.seed);
-    hashset_probe(self, key, h) != HASH_NOT_FOUND
+    let tag = hash_tag_bits(h);
+    var slot = u32_high(h) & mask;
+    while true {
+        let e = self.slots[slot];
+        if e == 0u32 { return false; }
+        if (e & HASH_TAG_MASK) == tag {
+            let idx = e & HASH_IDX_MASK;
+            if self.keys[idx] == key { return true; }
+        }
+        slot = (slot + 1u32) & mask;
+    }
+    false
 }
 
 pub fn HashSet::remove<T: hash + eq>(self: &HashSet<T>, key: T) -> Bool {
-    let h = hash_mix64(Hash::hash(key), self.seed);
-    let slot = hashset_probe(self, key, h);
-    if slot == HASH_NOT_FOUND { return false; }
-    let idx = self.buckets[slot];
-    self.ctrl[slot] = HASH_CTRL_TOMB;
-    self.tombstones = self.tombstones + 1u32;
-    let last = self.keys.length - 1u32;
-    if idx != last {
-        let moved_h = self.hashes[last];
-        self.hashes[idx] = moved_h;
-        self.keys[idx] = self.keys[last];
-        let mask = self.cap - 1u32;
-        let mtag = hash_h2_tag(moved_h);
-        var ms = u32_low(moved_h) & mask;
-        while true {
-            if self.ctrl[ms] == mtag && self.buckets[ms] == last {
-                self.buckets[ms] = idx;
+    let cap = self.slots.length;
+    if cap == 0u32 { return false; }
+    let mask = cap - 1u32;
+    let seed = self.seed;
+    let h = hash_mix64(Hash::hash(key), seed);
+    let tag = hash_tag_bits(h);
+    var slot = u32_high(h) & mask;
+    var found_idx = HASH_NOT_FOUND;
+    while true {
+        let e = self.slots[slot];
+        if e == 0u32 { return false; }
+        if (e & HASH_TAG_MASK) == tag {
+            let idx = e & HASH_IDX_MASK;
+            if self.keys[idx] == key {
+                found_idx = idx;
                 break;
             }
+        }
+        slot = (slot + 1u32) & mask;
+    }
+    var hole = slot;
+    var cur = (hole + 1u32) & mask;
+    while true {
+        let ce = self.slots[cur];
+        if ce == 0u32 { break; }
+        let cidx = ce & HASH_IDX_MASK;
+        let home = u32_high(hash_mix64(Hash::hash(self.keys[cidx]), seed)) & mask;
+        if ((cur - home) & mask) >= ((cur - hole) & mask) {
+            self.slots[hole] = ce;
+            hole = cur;
+        }
+        cur = (cur + 1u32) & mask;
+    }
+    self.slots[hole] = 0u32;
+
+    let last = self.keys.length - 1u32;
+    if found_idx != last {
+        let moved_k = self.keys[last];
+        self.keys[found_idx] = moved_k;
+        let mh = hash_mix64(Hash::hash(moved_k), seed);
+        let mtag = hash_tag_bits(mh);
+        let want = mtag | last;
+        var ms = u32_high(mh) & mask;
+        while self.slots[ms] != want {
             ms = (ms + 1u32) & mask;
         }
+        self.slots[ms] = mtag | found_idx;
     }
-    let _ = self.hashes.truncate(last);
     let _ = self.keys.truncate(last);
     true
 }
@@ -527,27 +522,20 @@ pub fn HashSet::len<T: hash + eq>(self: &HashSet<T>) -> U32 { self.keys.length }
 pub fn HashSet::is_empty<T: hash + eq>(self: &HashSet<T>) -> Bool { self.keys.length == 0u32 }
 
 pub fn HashSet::clear<T: hash + eq>(self: &HashSet<T>) -> U32 {
-    self.hashes.clear();
+    let cap = self.slots.length;
     self.keys.clear();
-    var i = 0u32;
-    let cap = self.cap;
-    while i < cap {
-        self.ctrl[i] = HASH_CTRL_EMPTY;
-        i = i + 1u32;
-    }
-    self.tombstones = 0u32;
+    hash_reset_slots(&self.slots, cap);
     0u32
 }
 
 pub fn HashSet::reserve<T: hash + eq>(self: &HashSet<T>, additional: U32) -> U32 {
     let needed = self.keys.length + additional;
     let min_buckets = ((needed * 4u32) / 3u32) + 2u32;
-    if min_buckets > self.cap {
-        hashset_rehash(self, min_buckets);
+    if min_buckets > self.slots.length {
+        hm_rehash(&self.slots, &self.keys, self.seed, min_buckets);
     }
-    let _ = self.hashes.reserve(needed);
     let _ = self.keys.reserve(needed);
-    self.cap
+    self.slots.length
 }
 
 pub fn HashSet::to_array<T: hash + eq>(self: &HashSet<T>, output: &Array<T>) -> U32 {
@@ -561,7 +549,654 @@ pub fn HashSet::to_array<T: hash + eq>(self: &HashSet<T>, output: &Array<T>) -> 
 }
 
 // ============================================================================
-// StringMap<V> & StringSet helpers
+// StringMap<V> helpers & methods
+// ============================================================================
+
+local fn sm_pack_slice_le(bytes: &Array<U8>, start: U32, len: U32) -> U64 {
+    if len == 8u32 {
+        let b0 = u32_from_u8(bytes[start]) | (u32_from_u8(bytes[start + 1u32]) << 8u32) |
+            (u32_from_u8(bytes[start + 2u32]) << 16u32) | (u32_from_u8(bytes[start + 3u32]) << 24u32);
+        let b1 = u32_from_u8(bytes[start + 4u32]) | (u32_from_u8(bytes[start + 5u32]) << 8u32) |
+            (u32_from_u8(bytes[start + 6u32]) << 16u32) | (u32_from_u8(bytes[start + 7u32]) << 24u32);
+        return u32_pair(b0, b1);
+    }
+    var lo = 0u32;
+    var hi = 0u32;
+    if len >= 4u32 {
+        lo = u32_from_u8(bytes[start]) | (u32_from_u8(bytes[start + 1u32]) << 8u32) |
+            (u32_from_u8(bytes[start + 2u32]) << 16u32) | (u32_from_u8(bytes[start + 3u32]) << 24u32);
+        if len >= 5u32 { hi = u32_from_u8(bytes[start + 4u32]); }
+        if len >= 6u32 { hi = hi | (u32_from_u8(bytes[start + 5u32]) << 8u32); }
+        if len >= 7u32 { hi = hi | (u32_from_u8(bytes[start + 6u32]) << 16u32); }
+    } else {
+        if len >= 1u32 { lo = u32_from_u8(bytes[start]); }
+        if len >= 2u32 { lo = lo | (u32_from_u8(bytes[start + 1u32]) << 8u32); }
+        if len >= 3u32 { lo = lo | (u32_from_u8(bytes[start + 2u32]) << 16u32); }
+    }
+    u32_pair(lo, hi)
+}
+
+local fn sm_hash_long_slice(bytes: &Array<U8>, start: U32, len: U32, seed: U64) -> U64 {
+    var h = (14695981039346656037u64 ^ seed) ^ u64_from_u32(len);
+    var i = 0u32;
+    while i < len {
+        h = (h ^ u64_from_u32(u32_from_u8(bytes[start + i]))) * 1099511628211u64;
+        i = i + 1u32;
+    }
+    hash_mix64(h, seed)
+}
+
+local fn sm_hash_long_str(text: String, seed: U64) -> U64 {
+    let len = text.len;
+    var h = (14695981039346656037u64 ^ seed) ^ u64_from_u32(len);
+    var i = 0u32;
+    while i < len {
+        h = (h ^ u64_from_u32(u32_from_u8(text[i]))) * 1099511628211u64;
+        i = i + 1u32;
+    }
+    hash_mix64(h, seed)
+}
+
+local fn sm_entry_hash<V>(self: &StringMap<V>, idx: U32) -> U64 {
+    let kl = self.key_len[idx];
+    if kl <= 8u32 {
+        return hash_mix64(self.key_lo[idx] ^ u64_from_u32(kl), self.seed);
+    }
+    sm_hash_long_slice(&self.pool, u32_low(self.key_lo[idx]), kl, self.seed)
+}
+
+local fn sm_eq_long_slice(pool: &Array<U8>, off: U32, bytes: &Array<U8>, start: U32, len: U32) -> Bool {
+    var i = 0u32;
+    while i < len {
+        if pool[off + i] != bytes[start + i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn sm_eq_long_str(pool: &Array<U8>, off: U32, text: String, len: U32) -> Bool {
+    var i = 0u32;
+    while i < len {
+        if pool[off + i] != text[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn sm_rehash<V>(self: &StringMap<V>, new_cap: U32) -> Unit {
+    let cap = hash_pow2_cap(new_cap);
+    hash_reset_slots(&self.slots, cap);
+    let mask = cap - 1u32;
+    let n = self.key_len.length;
+    var i = 0u32;
+    while i < n {
+        let h = sm_entry_hash(self, i);
+        let tag = hash_tag_bits(h);
+        var slot = u32_high(h) & mask;
+        while self.slots[slot] != 0u32 {
+            slot = (slot + 1u32) & mask;
+        }
+        self.slots[slot] = tag | i;
+        i = i + 1u32;
+    }
+}
+
+local fn sm_find_slice<V>(self: &StringMap<V>, bytes: &Array<U8>, start: U32, len: U32) -> U32 {
+    assert(start <= bytes.length && len <= bytes.length - start);
+    let cap = self.slots.length;
+    if cap == 0u32 { return HASH_NOT_FOUND; }
+    let mask = cap - 1u32;
+    if len <= 8u32 {
+        let lo = sm_pack_slice_le(bytes, start, len);
+        let h = hash_mix64(lo ^ u64_from_u32(len), self.seed);
+        let tag = hash_tag_bits(h);
+        var slot = u32_high(h) & mask;
+        while true {
+            let e = self.slots[slot];
+            if e == 0u32 { return HASH_NOT_FOUND; }
+            if (e & HASH_TAG_MASK) == tag {
+                let idx = e & HASH_IDX_MASK;
+                if self.key_lo[idx] == lo && self.key_len[idx] == len { return idx; }
+            }
+            slot = (slot + 1u32) & mask;
+        }
+        return HASH_NOT_FOUND;
+    }
+    let h = sm_hash_long_slice(bytes, start, len, self.seed);
+    let tag = hash_tag_bits(h);
+    var slot = u32_high(h) & mask;
+    while true {
+        let e = self.slots[slot];
+        if e == 0u32 { return HASH_NOT_FOUND; }
+        if (e & HASH_TAG_MASK) == tag {
+            let idx = e & HASH_IDX_MASK;
+            if self.key_len[idx] == len && sm_eq_long_slice(&self.pool, u32_low(self.key_lo[idx]), bytes, start, len) {
+                return idx;
+            }
+        }
+        slot = (slot + 1u32) & mask;
+    }
+    HASH_NOT_FOUND
+}
+
+local fn sm_find_str<V>(self: &StringMap<V>, text: String) -> U32 {
+    assert(text != null);
+    let len = text.len;
+    let cap = self.slots.length;
+    if cap == 0u32 { return HASH_NOT_FOUND; }
+    let mask = cap - 1u32;
+    if len <= 8u32 {
+        let lo = hash_pack_lo(text);
+        let h = hash_mix64(lo ^ u64_from_u32(len), self.seed);
+        let tag = hash_tag_bits(h);
+        var slot = u32_high(h) & mask;
+        while true {
+            let e = self.slots[slot];
+            if e == 0u32 { return HASH_NOT_FOUND; }
+            if (e & HASH_TAG_MASK) == tag {
+                let idx = e & HASH_IDX_MASK;
+                if self.key_lo[idx] == lo && self.key_len[idx] == len { return idx; }
+            }
+            slot = (slot + 1u32) & mask;
+        }
+        return HASH_NOT_FOUND;
+    }
+    let h = sm_hash_long_str(text, self.seed);
+    let tag = hash_tag_bits(h);
+    var slot = u32_high(h) & mask;
+    while true {
+        let e = self.slots[slot];
+        if e == 0u32 { return HASH_NOT_FOUND; }
+        if (e & HASH_TAG_MASK) == tag {
+            let idx = e & HASH_IDX_MASK;
+            if self.key_len[idx] == len && sm_eq_long_str(&self.pool, u32_low(self.key_lo[idx]), text, len) {
+                return idx;
+            }
+        }
+        slot = (slot + 1u32) & mask;
+    }
+    HASH_NOT_FOUND
+}
+
+local fn sm_delete_at_slot<V>(self: &StringMap<V>, slot: U32, found_idx: U32) -> Unit {
+    let mask = self.slots.length - 1u32;
+    var hole = slot;
+    var cur = (hole + 1u32) & mask;
+    while true {
+        let ce = self.slots[cur];
+        if ce == 0u32 { break; }
+        let cidx = ce & HASH_IDX_MASK;
+        let home = u32_high(sm_entry_hash(self, cidx)) & mask;
+        if ((cur - home) & mask) >= ((cur - hole) & mask) {
+            self.slots[hole] = ce;
+            hole = cur;
+        }
+        cur = (cur + 1u32) & mask;
+    }
+    self.slots[hole] = 0u32;
+
+    let last = self.key_len.length - 1u32;
+    if found_idx != last {
+        let mh = sm_entry_hash(self, last);
+        self.key_lo[found_idx] = self.key_lo[last];
+        self.key_len[found_idx] = self.key_len[last];
+        self.vals[found_idx] = self.vals[last];
+        let mtag = hash_tag_bits(mh);
+        let want = mtag | last;
+        var ms = u32_high(mh) & mask;
+        while self.slots[ms] != want {
+            ms = (ms + 1u32) & mask;
+        }
+        self.slots[ms] = mtag | found_idx;
+    }
+    let _ = self.key_lo.truncate(last);
+    let _ = self.key_len.truncate(last);
+    let _ = self.vals.truncate(last);
+}
+
+pub fn StringMap::new<V>() -> StringMap<V> {
+    StringMap::<V>::new_seeded(hash_default_seed())
+}
+
+pub fn StringMap::with_capacity<V>(capacity: U32) -> StringMap<V> {
+    let min_buckets = if capacity == 0u32 { 8u32 } else { ((capacity * 4u32) / 3u32) + 2u32 };
+    let cap = hash_pow2_cap(min_buckets);
+    let slots: Array<U32> = [];
+    let _ = rt_hash_append_zeros(&slots, cap);
+    let key_lo: Array<U64> = [];
+    let key_len: Array<U32> = [];
+    let pool: Array<U8> = [];
+    let vals: Array<V> = [];
+    if capacity > 0u32 {
+        let _ = key_lo.reserve(capacity);
+        let _ = key_len.reserve(capacity);
+        let _ = vals.reserve(capacity);
+    }
+    StringMap::<V>::{ slots: slots; key_lo: key_lo; key_len: key_len; pool: pool; vals: vals; seed: hash_default_seed() }
+}
+
+pub fn StringMap::new_seeded<V>(seed: U64) -> StringMap<V> {
+    let slots: Array<U32> = [];
+    let _ = rt_hash_append_zeros(&slots, 8u32);
+    let key_lo: Array<U64> = [];
+    let key_len: Array<U32> = [];
+    let pool: Array<U8> = [];
+    let vals: Array<V> = [];
+    StringMap::<V>::{ slots: slots; key_lo: key_lo; key_len: key_len; pool: pool; vals: vals; seed: seed }
+}
+
+pub fn StringMap::put<V>(self: &StringMap<V>, key: String, value: V) -> Bool {
+    assert(key != null);
+    let len = key.len;
+    let cap0 = self.slots.length;
+    if (self.key_len.length + 1u32) > ((cap0 * 3u32) >> 2u32) {
+        sm_rehash(self, cap0 << 1u32);
+    }
+    let mask = self.slots.length - 1u32;
+    if len <= 8u32 {
+        let lo = hash_pack_lo(key);
+        let h = hash_mix64(lo ^ u64_from_u32(len), self.seed);
+        let tag = hash_tag_bits(h);
+        var slot = u32_high(h) & mask;
+        while true {
+            let e = self.slots[slot];
+            if e == 0u32 {
+                let idx = self.key_len.length;
+                assert(idx <= HASH_IDX_MASK);
+                self.key_lo.push(lo);
+                self.key_len.push(len);
+                self.vals.push(value);
+                self.slots[slot] = tag | idx;
+                return true;
+            }
+            if (e & HASH_TAG_MASK) == tag {
+                let idx = e & HASH_IDX_MASK;
+                if self.key_lo[idx] == lo && self.key_len[idx] == len {
+                    self.vals[idx] = value;
+                    return false;
+                }
+            }
+            slot = (slot + 1u32) & mask;
+        }
+        return false;
+    }
+    let h = sm_hash_long_str(key, self.seed);
+    let tag = hash_tag_bits(h);
+    var slot = u32_high(h) & mask;
+    while true {
+        let e = self.slots[slot];
+        if e == 0u32 {
+            let idx = self.key_len.length;
+            assert(idx <= HASH_IDX_MASK);
+            let off = self.pool.length;
+            var i = 0u32;
+            while i < len {
+                self.pool.push(key[i]);
+                i = i + 1u32;
+            }
+            self.key_lo.push(u64_from_u32(off));
+            self.key_len.push(len);
+            self.vals.push(value);
+            self.slots[slot] = tag | idx;
+            return true;
+        }
+        if (e & HASH_TAG_MASK) == tag {
+            let idx = e & HASH_IDX_MASK;
+            if self.key_len[idx] == len && sm_eq_long_str(&self.pool, u32_low(self.key_lo[idx]), key, len) {
+                self.vals[idx] = value;
+                return false;
+            }
+        }
+        slot = (slot + 1u32) & mask;
+    }
+    false
+}
+
+pub fn StringMap::put_slice<V>(self: &StringMap<V>, bytes: &Array<U8>, start: U32, len: U32, value: V) -> Bool {
+    assert(start <= bytes.length && len <= bytes.length - start);
+    let cap0 = self.slots.length;
+    if (self.key_len.length + 1u32) > ((cap0 * 3u32) >> 2u32) {
+        sm_rehash(self, cap0 << 1u32);
+    }
+    let mask = self.slots.length - 1u32;
+    if len <= 8u32 {
+        let lo = sm_pack_slice_le(bytes, start, len);
+        let h = hash_mix64(lo ^ u64_from_u32(len), self.seed);
+        let tag = hash_tag_bits(h);
+        var slot = u32_high(h) & mask;
+        while true {
+            let e = self.slots[slot];
+            if e == 0u32 {
+                let idx = self.key_len.length;
+                assert(idx <= HASH_IDX_MASK);
+                self.key_lo.push(lo);
+                self.key_len.push(len);
+                self.vals.push(value);
+                self.slots[slot] = tag | idx;
+                return true;
+            }
+            if (e & HASH_TAG_MASK) == tag {
+                let idx = e & HASH_IDX_MASK;
+                if self.key_lo[idx] == lo && self.key_len[idx] == len {
+                    self.vals[idx] = value;
+                    return false;
+                }
+            }
+            slot = (slot + 1u32) & mask;
+        }
+        return false;
+    }
+    let h = sm_hash_long_slice(bytes, start, len, self.seed);
+    let tag = hash_tag_bits(h);
+    var slot = u32_high(h) & mask;
+    while true {
+        let e = self.slots[slot];
+        if e == 0u32 {
+            let idx = self.key_len.length;
+            assert(idx <= HASH_IDX_MASK);
+            let off = self.pool.length;
+            var i = 0u32;
+            while i < len {
+                self.pool.push(bytes[start + i]);
+                i = i + 1u32;
+            }
+            self.key_lo.push(u64_from_u32(off));
+            self.key_len.push(len);
+            self.vals.push(value);
+            self.slots[slot] = tag | idx;
+            return true;
+        }
+        if (e & HASH_TAG_MASK) == tag {
+            let idx = e & HASH_IDX_MASK;
+            if self.key_len[idx] == len && sm_eq_long_slice(&self.pool, u32_low(self.key_lo[idx]), bytes, start, len) {
+                self.vals[idx] = value;
+                return false;
+            }
+        }
+        slot = (slot + 1u32) & mask;
+    }
+    false
+}
+
+pub fn StringMap::get<V>(self: &StringMap<V>, key: String, fallback: V) -> V {
+    let idx = sm_find_str(self, key);
+    if idx == HASH_NOT_FOUND { fallback } else { self.vals[idx] }
+}
+
+pub fn StringMap::get_slice<V>(self: &StringMap<V>, bytes: &Array<U8>, start: U32, len: U32, fallback: V) -> V {
+    let idx = sm_find_slice(self, bytes, start, len);
+    if idx == HASH_NOT_FOUND { fallback } else { self.vals[idx] }
+}
+
+pub fn StringMap::get_opt<V>(self: &StringMap<V>, key: String) -> Option<V> {
+    let idx = sm_find_str(self, key);
+    if idx == HASH_NOT_FOUND { Option::None } else { Option::Some(self.vals[idx]) }
+}
+
+pub fn StringMap::get_slice_opt<V>(self: &StringMap<V>, bytes: &Array<U8>, start: U32, len: U32) -> Option<V> {
+    let idx = sm_find_slice(self, bytes, start, len);
+    if idx == HASH_NOT_FOUND { Option::None } else { Option::Some(self.vals[idx]) }
+}
+
+pub fn StringMap::get_or_insert<V>(self: &StringMap<V>, key: String, default_value: V) -> V {
+    let idx = sm_find_str(self, key);
+    if idx != HASH_NOT_FOUND { return self.vals[idx]; }
+    let _ = self.put(key, default_value);
+    default_value
+}
+
+pub fn StringMap::inc<V: add + default>(self: &StringMap<V>, key: String, delta: V) -> V {
+    assert(key != null);
+    let len = key.len;
+    if len <= 8u32 {
+        let cap0 = self.slots.length;
+        if (self.key_len.length + 1u32) > ((cap0 * 3u32) >> 2u32) {
+            sm_rehash(self, cap0 << 1u32);
+        }
+        let mask = self.slots.length - 1u32;
+        let lo = hash_pack_lo(key);
+        let h = hash_mix64(lo ^ u64_from_u32(len), self.seed);
+        let tag = hash_tag_bits(h);
+        var slot = u32_high(h) & mask;
+        while true {
+            let e = self.slots[slot];
+            if e == 0u32 {
+                let idx = self.key_len.length;
+                assert(idx <= HASH_IDX_MASK);
+                let init = Default::default::<V>() + delta;
+                self.key_lo.push(lo);
+                self.key_len.push(len);
+                self.vals.push(init);
+                self.slots[slot] = tag | idx;
+                return init;
+            }
+            if (e & HASH_TAG_MASK) == tag {
+                let idx = e & HASH_IDX_MASK;
+                if self.key_lo[idx] == lo && self.key_len[idx] == len {
+                    let next = self.vals[idx] + delta;
+                    self.vals[idx] = next;
+                    return next;
+                }
+            }
+            slot = (slot + 1u32) & mask;
+        }
+    }
+    let idx = sm_find_str(self, key);
+    if idx != HASH_NOT_FOUND {
+        let next = self.vals[idx] + delta;
+        self.vals[idx] = next;
+        return next;
+    }
+    let init = Default::default::<V>() + delta;
+    let _ = self.put(key, init);
+    init
+}
+
+pub fn StringMap::inc_slice<V: add + default>(self: &StringMap<V>, bytes: &Array<U8>, start: U32, len: U32, delta: V) -> V {
+    assert(start <= bytes.length && len <= bytes.length - start);
+    if len <= 8u32 {
+        let cap0 = self.slots.length;
+        if (self.key_len.length + 1u32) > ((cap0 * 3u32) >> 2u32) {
+            sm_rehash(self, cap0 << 1u32);
+        }
+        let mask = self.slots.length - 1u32;
+        let lo = sm_pack_slice_le(bytes, start, len);
+        let h = hash_mix64(lo ^ u64_from_u32(len), self.seed);
+        let tag = hash_tag_bits(h);
+        var slot = u32_high(h) & mask;
+        while true {
+            let e = self.slots[slot];
+            if e == 0u32 {
+                let idx = self.key_len.length;
+                assert(idx <= HASH_IDX_MASK);
+                let init = Default::default::<V>() + delta;
+                self.key_lo.push(lo);
+                self.key_len.push(len);
+                self.vals.push(init);
+                self.slots[slot] = tag | idx;
+                return init;
+            }
+            if (e & HASH_TAG_MASK) == tag {
+                let idx = e & HASH_IDX_MASK;
+                if self.key_lo[idx] == lo && self.key_len[idx] == len {
+                    let next = self.vals[idx] + delta;
+                    self.vals[idx] = next;
+                    return next;
+                }
+            }
+            slot = (slot + 1u32) & mask;
+        }
+    }
+    let idx = sm_find_slice(self, bytes, start, len);
+    if idx != HASH_NOT_FOUND {
+        let next = self.vals[idx] + delta;
+        self.vals[idx] = next;
+        return next;
+    }
+    let init = Default::default::<V>() + delta;
+    let _ = self.put_slice(bytes, start, len, init);
+    init
+}
+
+pub fn StringMap::contains<V>(self: &StringMap<V>, key: String) -> Bool {
+    sm_find_str(self, key) != HASH_NOT_FOUND
+}
+
+pub fn StringMap::contains_slice<V>(self: &StringMap<V>, bytes: &Array<U8>, start: U32, len: U32) -> Bool {
+    sm_find_slice(self, bytes, start, len) != HASH_NOT_FOUND
+}
+
+pub fn StringMap::remove<V>(self: &StringMap<V>, key: String) -> Bool {
+    assert(key != null);
+    let len = key.len;
+    let cap = self.slots.length;
+    if cap == 0u32 { return false; }
+    let mask = cap - 1u32;
+    if len <= 8u32 {
+        let lo = hash_pack_lo(key);
+        let h = hash_mix64(lo ^ u64_from_u32(len), self.seed);
+        let tag = hash_tag_bits(h);
+        var slot = u32_high(h) & mask;
+        while true {
+            let e = self.slots[slot];
+            if e == 0u32 { return false; }
+            if (e & HASH_TAG_MASK) == tag {
+                let idx = e & HASH_IDX_MASK;
+                if self.key_lo[idx] == lo && self.key_len[idx] == len {
+                    sm_delete_at_slot(self, slot, idx);
+                    return true;
+                }
+            }
+            slot = (slot + 1u32) & mask;
+        }
+        return false;
+    }
+    let h = sm_hash_long_str(key, self.seed);
+    let tag = hash_tag_bits(h);
+    var slot = u32_high(h) & mask;
+    while true {
+        let e = self.slots[slot];
+        if e == 0u32 { return false; }
+        if (e & HASH_TAG_MASK) == tag {
+            let idx = e & HASH_IDX_MASK;
+            if self.key_len[idx] == len && sm_eq_long_str(&self.pool, u32_low(self.key_lo[idx]), key, len) {
+                sm_delete_at_slot(self, slot, idx);
+                return true;
+            }
+        }
+        slot = (slot + 1u32) & mask;
+    }
+    false
+}
+
+pub fn StringMap::remove_slice<V>(self: &StringMap<V>, bytes: &Array<U8>, start: U32, len: U32) -> Bool {
+    assert(start <= bytes.length && len <= bytes.length - start);
+    let cap = self.slots.length;
+    if cap == 0u32 { return false; }
+    let mask = cap - 1u32;
+    if len <= 8u32 {
+        let lo = sm_pack_slice_le(bytes, start, len);
+        let h = hash_mix64(lo ^ u64_from_u32(len), self.seed);
+        let tag = hash_tag_bits(h);
+        var slot = u32_high(h) & mask;
+        while true {
+            let e = self.slots[slot];
+            if e == 0u32 { return false; }
+            if (e & HASH_TAG_MASK) == tag {
+                let idx = e & HASH_IDX_MASK;
+                if self.key_lo[idx] == lo && self.key_len[idx] == len {
+                    sm_delete_at_slot(self, slot, idx);
+                    return true;
+                }
+            }
+            slot = (slot + 1u32) & mask;
+        }
+        return false;
+    }
+    let h = sm_hash_long_slice(bytes, start, len, self.seed);
+    let tag = hash_tag_bits(h);
+    var slot = u32_high(h) & mask;
+    while true {
+        let e = self.slots[slot];
+        if e == 0u32 { return false; }
+        if (e & HASH_TAG_MASK) == tag {
+            let idx = e & HASH_IDX_MASK;
+            if self.key_len[idx] == len && sm_eq_long_slice(&self.pool, u32_low(self.key_lo[idx]), bytes, start, len) {
+                sm_delete_at_slot(self, slot, idx);
+                return true;
+            }
+        }
+        slot = (slot + 1u32) & mask;
+    }
+    false
+}
+
+pub fn StringMap::len<V>(self: &StringMap<V>) -> U32 { self.key_len.length }
+pub fn StringMap::is_empty<V>(self: &StringMap<V>) -> Bool { self.key_len.length == 0u32 }
+
+pub fn StringMap::clear<V>(self: &StringMap<V>) -> U32 {
+    let cap = self.slots.length;
+    self.key_lo.clear();
+    self.key_len.clear();
+    self.pool.clear();
+    self.vals.clear();
+    hash_reset_slots(&self.slots, cap);
+    0u32
+}
+
+pub fn StringMap::reserve<V>(self: &StringMap<V>, additional: U32) -> U32 {
+    let needed = self.key_len.length + additional;
+    let min_buckets = ((needed * 4u32) / 3u32) + 2u32;
+    if min_buckets > self.slots.length {
+        sm_rehash(self, min_buckets);
+    }
+    let _ = self.key_lo.reserve(needed);
+    let _ = self.key_len.reserve(needed);
+    let _ = self.vals.reserve(needed);
+    self.slots.length
+}
+
+pub fn StringMap::compact<V>(self: &StringMap<V>) -> StringMap<V> {
+    let n = self.key_len.length;
+    let min_buckets = if n == 0u32 { 8u32 } else { ((n * 4u32) / 3u32) + 2u32 };
+    let cap = hash_pow2_cap(min_buckets);
+    let out_slots: Array<U32> = [];
+    let _ = rt_hash_append_zeros(&out_slots, cap);
+    let out_lo: Array<U64> = [];
+    let out_len: Array<U32> = [];
+    let out_pool: Array<U8> = [];
+    let out_vals: Array<V> = [];
+    if n > 0u32 {
+        let _ = out_lo.reserve(n);
+        let _ = out_len.reserve(n);
+        let _ = out_vals.reserve(n);
+    }
+    var i = 0u32;
+    while i < n {
+        let kl = self.key_len[i];
+        if kl <= 8u32 {
+            out_lo.push(self.key_lo[i]);
+        } else {
+            let old_off = u32_low(self.key_lo[i]);
+            let new_off = out_pool.length;
+            var j = 0u32;
+            while j < kl {
+                out_pool.push(self.pool[old_off + j]);
+                j = j + 1u32;
+            }
+            out_lo.push(u64_from_u32(new_off));
+        }
+        out_len.push(kl);
+        out_vals.push(self.vals[i]);
+        i = i + 1u32;
+    }
+    let out = StringMap::<V>::{ slots: out_slots; key_lo: out_lo; key_len: out_len; pool: out_pool; vals: out_vals; seed: self.seed };
+    sm_rehash(&out, cap);
+    out
+}
+
+// ============================================================================
+// StringSet helpers & methods (thin opaque enum over runtime table)
 // ============================================================================
 
 local fn hash_pack_lo(text: String) -> U64 {
@@ -637,18 +1272,6 @@ local fn str_table_put(map: &Array<U64>, key: String, value: U64) -> Bool {
     rt_hash_str_put_bytes(map, &buf, 0, key.len, value)
 }
 
-local fn str_table_probe(map: &Array<U64>, key: String) -> U32 {
-    assert(key != null);
-    if key.len <= 8u32 {
-        return rt_hash_str_probe_small(map, hash_pack_lo(key), 0u64, key.len);
-    }
-    if key.len <= 16u32 {
-        return rt_hash_str_probe_small(map, hash_pack_lo(key), hash_pack_hi(key), key.len);
-    }
-    let buf = hash_string_to_bytes(key);
-    rt_hash_str_probe_bytes(map, &buf, 0u32, key.len)
-}
-
 local fn str_table_contains(map: &Array<U64>, key: String) -> Bool {
     assert(key != null);
     if key.len <= 8u32 {
@@ -672,189 +1295,6 @@ local fn str_table_remove(map: &Array<U64>, key: String) -> Bool {
     let buf = hash_string_to_bytes(key);
     rt_hash_str_remove_bytes(map, &buf, 0, key.len)
 }
-
-local fn strmap_alloc_slot<V>(self: &StringMap<V>, value: V) -> U32 {
-    if self.free_slots.length > 0u32 {
-        let last = self.free_slots.length - 1u32;
-        let idx = self.free_slots[last];
-        let _ = self.free_slots.truncate(last);
-        self.vals[idx] = value;
-        return idx;
-    }
-    let idx = self.vals.length;
-    self.vals.push(value);
-    idx
-}
-
-// ============================================================================
-// StringMap<V> methods
-// ============================================================================
-
-pub fn StringMap::new<V>() -> StringMap<V> {
-    let index: Array<U64> = [];
-    rt_hash_init(&index, 8, 1, hash_default_seed());
-    let vals: Array<V> = [];
-    let free_slots: Array<U32> = [];
-    StringMap::<V>::{ index: index; vals: vals; free_slots: free_slots }
-}
-
-pub fn StringMap::with_capacity<V>(capacity: U32) -> StringMap<V> {
-    let index: Array<U64> = [];
-    rt_hash_init(&index, capacity, 1, hash_default_seed());
-    let vals: Array<V> = [];
-    if capacity > 0u32 { let _ = vals.reserve(capacity); }
-    let free_slots: Array<U32> = [];
-    StringMap::<V>::{ index: index; vals: vals; free_slots: free_slots }
-}
-
-pub fn StringMap::new_seeded<V>(seed: U64) -> StringMap<V> {
-    let index: Array<U64> = [];
-    rt_hash_init(&index, 8, 1, seed);
-    let vals: Array<V> = [];
-    let free_slots: Array<U32> = [];
-    StringMap::<V>::{ index: index; vals: vals; free_slots: free_slots }
-}
-
-pub fn StringMap::put<V>(self: &StringMap<V>, key: String, value: V) -> Bool {
-    let slot = str_table_probe(&self.index, key);
-    if slot != HASH_NOT_FOUND {
-        let vidx = u32_low(rt_hash_slot_val(&self.index, slot));
-        self.vals[vidx] = value;
-        return false;
-    }
-    let vidx = strmap_alloc_slot(self, value);
-    str_table_put(&self.index, key, u64_from_u32(vidx))
-}
-
-pub fn StringMap::put_slice<V>(self: &StringMap<V>, bytes: &Array<U8>, start: U32, len: U32, value: V) -> Bool {
-    let slot = rt_hash_str_probe_bytes(&self.index, bytes, start, len);
-    if slot != HASH_NOT_FOUND {
-        let vidx = u32_low(rt_hash_slot_val(&self.index, slot));
-        self.vals[vidx] = value;
-        return false;
-    }
-    let vidx = strmap_alloc_slot(self, value);
-    rt_hash_str_put_bytes(&self.index, bytes, start, len, u64_from_u32(vidx))
-}
-
-pub fn StringMap::get<V>(self: &StringMap<V>, key: String, fallback: V) -> V {
-    let slot = str_table_probe(&self.index, key);
-    if slot == HASH_NOT_FOUND { fallback } else { self.vals[u32_low(rt_hash_slot_val(&self.index, slot))] }
-}
-
-pub fn StringMap::get_slice<V>(self: &StringMap<V>, bytes: &Array<U8>, start: U32, len: U32, fallback: V) -> V {
-    let slot = rt_hash_str_probe_bytes(&self.index, bytes, start, len);
-    if slot == HASH_NOT_FOUND { fallback } else { self.vals[u32_low(rt_hash_slot_val(&self.index, slot))] }
-}
-
-pub fn StringMap::get_opt<V>(self: &StringMap<V>, key: String) -> Option<V> {
-    let slot = str_table_probe(&self.index, key);
-    if slot == HASH_NOT_FOUND { Option::None } else { Option::Some(self.vals[u32_low(rt_hash_slot_val(&self.index, slot))]) }
-}
-
-pub fn StringMap::get_slice_opt<V>(self: &StringMap<V>, bytes: &Array<U8>, start: U32, len: U32) -> Option<V> {
-    let slot = rt_hash_str_probe_bytes(&self.index, bytes, start, len);
-    if slot == HASH_NOT_FOUND { Option::None } else { Option::Some(self.vals[u32_low(rt_hash_slot_val(&self.index, slot))]) }
-}
-
-pub fn StringMap::get_or_insert<V>(self: &StringMap<V>, key: String, default_value: V) -> V {
-    let slot = str_table_probe(&self.index, key);
-    if slot != HASH_NOT_FOUND { return self.vals[u32_low(rt_hash_slot_val(&self.index, slot))]; }
-    let vidx = strmap_alloc_slot(self, default_value);
-    let _ = str_table_put(&self.index, key, u64_from_u32(vidx));
-    default_value
-}
-
-pub fn StringMap::inc<V: add + default>(self: &StringMap<V>, key: String, delta: V) -> V {
-    let slot = str_table_probe(&self.index, key);
-    if slot != HASH_NOT_FOUND {
-        let vidx = u32_low(rt_hash_slot_val(&self.index, slot));
-        let next = Add::add(self.vals[vidx], delta);
-        self.vals[vidx] = next;
-        return next;
-    }
-    let init = Add::add(Default::default::<V>(), delta);
-    let vidx = strmap_alloc_slot(self, init);
-    let _ = str_table_put(&self.index, key, u64_from_u32(vidx));
-    init
-}
-
-pub fn StringMap::inc_slice<V: add + default>(self: &StringMap<V>, bytes: &Array<U8>, start: U32, len: U32, delta: V) -> V {
-    let slot = rt_hash_str_probe_bytes(&self.index, bytes, start, len);
-    if slot != HASH_NOT_FOUND {
-        let vidx = u32_low(rt_hash_slot_val(&self.index, slot));
-        let next = Add::add(self.vals[vidx], delta);
-        self.vals[vidx] = next;
-        return next;
-    }
-    let init = Add::add(Default::default::<V>(), delta);
-    let vidx = strmap_alloc_slot(self, init);
-    let _ = rt_hash_str_put_bytes(&self.index, bytes, start, len, u64_from_u32(vidx));
-    init
-}
-
-pub fn StringMap::contains<V>(self: &StringMap<V>, key: String) -> Bool {
-    str_table_contains(&self.index, key)
-}
-
-pub fn StringMap::contains_slice<V>(self: &StringMap<V>, bytes: &Array<U8>, start: U32, len: U32) -> Bool {
-    rt_hash_str_contains_bytes(&self.index, bytes, start, len)
-}
-
-pub fn StringMap::remove<V>(self: &StringMap<V>, key: String) -> Bool {
-    let slot = str_table_probe(&self.index, key);
-    if slot == HASH_NOT_FOUND { return false; }
-    let vidx = u32_low(rt_hash_slot_val(&self.index, slot));
-    let ok = str_table_remove(&self.index, key);
-    if ok { self.free_slots.push(vidx); }
-    ok
-}
-
-pub fn StringMap::remove_slice<V>(self: &StringMap<V>, bytes: &Array<U8>, start: U32, len: U32) -> Bool {
-    let slot = rt_hash_str_probe_bytes(&self.index, bytes, start, len);
-    if slot == HASH_NOT_FOUND { return false; }
-    let vidx = u32_low(rt_hash_slot_val(&self.index, slot));
-    let ok = rt_hash_str_remove_bytes(&self.index, bytes, start, len);
-    if ok { self.free_slots.push(vidx); }
-    ok
-}
-
-pub fn StringMap::len<V>(self: &StringMap<V>) -> U32 { rt_hash_len(&self.index) }
-pub fn StringMap::is_empty<V>(self: &StringMap<V>) -> Bool { rt_hash_len(&self.index) == 0u32 }
-
-pub fn StringMap::clear<V>(self: &StringMap<V>) -> U32 {
-    self.vals.clear();
-    self.free_slots.clear();
-    rt_hash_clear(&self.index)
-}
-
-pub fn StringMap::reserve<V>(self: &StringMap<V>, additional: U32) -> U32 {
-    let _ = self.vals.reserve(self.vals.length + additional);
-    rt_hash_reserve(&self.index, additional)
-}
-
-pub fn StringMap::compact<V>(self: &StringMap<V>) -> StringMap<V> {
-    let out_idx: Array<U64> = [];
-    rt_hash_str_compact(&self.index, &out_idx);
-    let out_vals: Array<V> = [];
-    let _ = out_vals.reserve(self.vals.length);
-    var i = 0u32;
-    while i < self.vals.length {
-        out_vals.push(self.vals[i]);
-        i = i + 1u32;
-    }
-    let out_free: Array<U32> = [];
-    var f = 0u32;
-    while f < self.free_slots.length {
-        out_free.push(self.free_slots[f]);
-        f = f + 1u32;
-    }
-    StringMap::<V>::{ index: out_idx; vals: out_vals; free_slots: out_free }
-}
-
-// ============================================================================
-// StringSet methods
-// ============================================================================
 
 pub fn StringSet::new() -> StringSet {
     let storage: Array<U64> = [];

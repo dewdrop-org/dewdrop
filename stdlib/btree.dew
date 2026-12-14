@@ -1,17 +1,16 @@
-// Generic flat-pool B-Tree (order 16, min degree 8) for ordered maps and sets
-// over any `#impl(ord)` key K and any fixed-layout struct, enum, or scalar V
-// (no #impl(default) needed). Supports O(log N) lookup, insert, delete,
-// min/max, predecessor/successor, and Bound<K> range queries.
+// Generic inline flat-pool B-Tree (order 16, min degree 8) for ordered maps
+// and sets over any `#impl(ord)` key K and any fixed-layout struct, enum, or
+// scalar V (no #impl(default) needed). Keys and values live contiguously per
+// node (stride 16 = `nid << 4`) for cache-line locality and power-of-2 indexing.
 // Requires stdlib/types.dew.
+
+extern "rt" {
+    fn rt_bt_append_zeros(arr: &Array<U32>, count: U32) -> U32 = "ds_bytes_append_zeros"
+}
 
 local const BT_T: U32 = 8u32
 local const BT_MAX_KEYS: U32 = 15u32
 local const BT_MIN_KEYS: U32 = 7u32
-local const BT_NODE_STRIDE: U32 = 34u32
-local const BT_OFF_COUNT: U32 = 0u32
-local const BT_OFF_LEAF: U32 = 1u32
-local const BT_OFF_ENTRIES: U32 = 2u32
-local const BT_OFF_CHILDREN: U32 = 17u32
 local const BT_NONE: U32 = 4294967295u32
 
 pub struct BTreeEntry<K, V> {
@@ -20,11 +19,11 @@ pub struct BTreeEntry<K, V> {
 }
 
 pub opaque struct BTreeMap<K: ord, V> {
-    nodes: Array<U32>
+    info: Array<U32>       // 1 word per node: count | (is_leaf << 16)
+    children: Array<U32>   // stride 16 per node (nid << 4)
+    keys: Array<K>         // stride 16 per node (nid << 4)
+    vals: Array<V>         // stride 16 per node (nid << 4)
     free_nodes: Array<U32>
-    keys: Array<K>
-    vals: Array<V>
-    free_entries: Array<U32>
     mut root: U32
     mut len: U32
 }
@@ -33,344 +32,320 @@ pub opaque struct BTreeSet<T: ord> {
     map: BTreeMap<T, U8>
 }
 
-// ============================================================================
-// Internal flat-pool helpers
-// ============================================================================
+local fn bt_pack_info(cnt: U32, is_leaf: U32) -> U32 {
+    cnt | (is_leaf << 16u32)
+}
 
-local fn bt_alloc_node(nodes: &Array<U32>, free_nodes: &Array<U32>, is_leaf: U32) -> U32 {
-    if free_nodes.length > 0u32 {
-        let last = free_nodes.length - 1u32;
-        let nid = free_nodes[last];
-        let _ = free_nodes.truncate(last);
-        let base = nid * BT_NODE_STRIDE;
-        nodes[base + BT_OFF_COUNT] = 0u32;
-        nodes[base + BT_OFF_LEAF] = is_leaf;
+local fn bt_alloc_node<K: ord, V>(self: &BTreeMap<K, V>, is_leaf: U32, fill_k: K, fill_v: V) -> U32 {
+    if self.free_nodes.length > 0u32 {
+        let last = self.free_nodes.length - 1u32;
+        let nid = self.free_nodes[last];
+        let _ = self.free_nodes.truncate(last);
+        self.info[nid] = bt_pack_info(0u32, is_leaf);
         return nid;
     }
-    let nid = nodes.length / BT_NODE_STRIDE;
-    nodes.push(0u32);
-    nodes.push(is_leaf);
-    var i = 2u32;
-    while i < BT_NODE_STRIDE {
-        nodes.push(0u32);
+    let nid = self.info.length;
+    self.info.push(bt_pack_info(0u32, is_leaf));
+    let _ = rt_bt_append_zeros(&self.children, 16u32);
+    var i = 0u32;
+    while i < 16u32 {
+        self.keys.push(fill_k);
+        self.vals.push(fill_v);
         i = i + 1u32;
     }
     nid
 }
 
-local fn bt_alloc_entry<K: ord, V>(self: &BTreeMap<K, V>, key: K, value: V) -> U32 {
-    if self.free_entries.length > 0u32 {
-        let last = self.free_entries.length - 1u32;
-        let eid = self.free_entries[last];
-        let _ = self.free_entries.truncate(last);
-        self.keys[eid] = key;
-        self.vals[eid] = value;
-        return eid;
-    }
-    let eid = self.keys.length;
-    self.keys.push(key);
-    self.vals.push(value);
-    eid
-}
+local fn bt_split_child<K: ord, V>(self: &BTreeMap<K, V>, parent: U32, child_idx: U32) -> Unit {
+    let pbase = parent << 4u32;
+    let left = self.children[pbase + child_idx];
+    let lbase = left << 4u32;
+    let is_leaf = self.info[left] >> 16u32;
+    let med_k = self.keys[lbase + BT_MIN_KEYS];
+    let med_v = self.vals[lbase + BT_MIN_KEYS];
+    let right = bt_alloc_node(self, is_leaf, med_k, med_v);
+    let rbase = right << 4u32;
 
-// Binary search within a single node for the first index i with keys[entries[i]] >= key.
-local fn bt_node_lower<K: ord, V>(self: &BTreeMap<K, V>, nid: U32, key: K) -> U32 {
-    let base = nid * BT_NODE_STRIDE;
-    let cnt = self.nodes[base + BT_OFF_COUNT];
-    var lo = 0u32;
-    var hi = cnt;
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1u32);
-        let eid = self.nodes[base + BT_OFF_ENTRIES + mid];
-        if Ord::cmp(self.keys[eid], key) < 0 {
-            lo = mid + 1u32;
-        } else {
-            hi = mid;
-        }
-    }
-    lo
-}
-
-// Split full child `child_idx` (count == 15) of non-full `parent`.
-local fn bt_split_child(nodes: &Array<U32>, free_nodes: &Array<U32>, parent: U32, child_idx: U32) -> Unit {
-    let pbase = parent * BT_NODE_STRIDE;
-    let left = nodes[pbase + BT_OFF_CHILDREN + child_idx];
-    let lbase = left * BT_NODE_STRIDE;
-    let is_leaf = nodes[lbase + BT_OFF_LEAF];
-    let right = bt_alloc_node(nodes, free_nodes, is_leaf);
-    let rbase = right * BT_NODE_STRIDE;
-    // Median key is at index 7 (BT_MIN_KEYS); right gets keys 8..14 (7 keys).
-    let median_eid = nodes[lbase + BT_OFF_ENTRIES + BT_MIN_KEYS];
     var j = 0u32;
     while j < BT_MIN_KEYS {
-        nodes[rbase + BT_OFF_ENTRIES + j] = nodes[lbase + BT_OFF_ENTRIES + BT_T + j];
+        self.keys[rbase + j] = self.keys[lbase + BT_T + j];
+        self.vals[rbase + j] = self.vals[lbase + BT_T + j];
         j = j + 1u32;
     }
     if is_leaf == 0u32 {
         var c = 0u32;
         while c < BT_T {
-            nodes[rbase + BT_OFF_CHILDREN + c] = nodes[lbase + BT_OFF_CHILDREN + BT_T + c];
+            self.children[rbase + c] = self.children[lbase + BT_T + c];
             c = c + 1u32;
         }
     }
-    nodes[rbase + BT_OFF_COUNT] = BT_MIN_KEYS;
-    nodes[lbase + BT_OFF_COUNT] = BT_MIN_KEYS;
+    self.info[right] = bt_pack_info(BT_MIN_KEYS, is_leaf);
+    self.info[left] = bt_pack_info(BT_MIN_KEYS, is_leaf);
 
-    // Shift parent children and entries right by 1 to insert median + right.
-    let pcnt = nodes[pbase + BT_OFF_COUNT];
+    let pinfo = self.info[parent];
+    let pcnt = pinfo & 65535u32;
     var ci = pcnt;
     while ci > child_idx {
-        nodes[pbase + BT_OFF_CHILDREN + ci + 1u32] = nodes[pbase + BT_OFF_CHILDREN + ci];
+        self.children[pbase + ci + 1u32] = self.children[pbase + ci];
         ci = ci - 1u32;
     }
-    nodes[pbase + BT_OFF_CHILDREN + child_idx + 1u32] = right;
+    self.children[pbase + child_idx + 1u32] = right;
     var ki = pcnt;
     while ki > child_idx {
-        nodes[pbase + BT_OFF_ENTRIES + ki] = nodes[pbase + BT_OFF_ENTRIES + ki - 1u32];
+        self.keys[pbase + ki] = self.keys[pbase + ki - 1u32];
+        self.vals[pbase + ki] = self.vals[pbase + ki - 1u32];
         ki = ki - 1u32;
     }
-    nodes[pbase + BT_OFF_ENTRIES + child_idx] = median_eid;
-    nodes[pbase + BT_OFF_COUNT] = pcnt + 1u32;
+    self.keys[pbase + child_idx] = med_k;
+    self.vals[pbase + child_idx] = med_v;
+    self.info[parent] = bt_pack_info(pcnt + 1u32, pinfo >> 16u32);
 }
 
-// Merge child[idx], parent's key[idx], and child[idx + 1] into child[idx].
-local fn bt_merge_children(nodes: &Array<U32>, free_nodes: &Array<U32>, parent: U32, idx: U32) -> U32 {
-    let pbase = parent * BT_NODE_STRIDE;
-    let left = nodes[pbase + BT_OFF_CHILDREN + idx];
-    let right = nodes[pbase + BT_OFF_CHILDREN + idx + 1u32];
-    let lbase = left * BT_NODE_STRIDE;
-    let rbase = right * BT_NODE_STRIDE;
-    let lcnt = nodes[lbase + BT_OFF_COUNT];
-    let rcnt = nodes[rbase + BT_OFF_COUNT];
+local fn bt_merge_children<K: ord, V>(self: &BTreeMap<K, V>, parent: U32, idx: U32) -> U32 {
+    let pbase = parent << 4u32;
+    let left = self.children[pbase + idx];
+    let right = self.children[pbase + idx + 1u32];
+    let lbase = left << 4u32;
+    let rbase = right << 4u32;
+    let linfo = self.info[left];
+    let lcnt = linfo & 65535u32;
+    let is_leaf = linfo >> 16u32;
+    let rcnt = self.info[right] & 65535u32;
 
-    nodes[lbase + BT_OFF_ENTRIES + lcnt] = nodes[pbase + BT_OFF_ENTRIES + idx];
+    self.keys[lbase + lcnt] = self.keys[pbase + idx];
+    self.vals[lbase + lcnt] = self.vals[pbase + idx];
     var j = 0u32;
     while j < rcnt {
-        nodes[lbase + BT_OFF_ENTRIES + lcnt + 1u32 + j] = nodes[rbase + BT_OFF_ENTRIES + j];
+        self.keys[lbase + lcnt + 1u32 + j] = self.keys[rbase + j];
+        self.vals[lbase + lcnt + 1u32 + j] = self.vals[rbase + j];
         j = j + 1u32;
     }
-    if nodes[lbase + BT_OFF_LEAF] == 0u32 {
+    if is_leaf == 0u32 {
         var c = 0u32;
         while c <= rcnt {
-            nodes[lbase + BT_OFF_CHILDREN + lcnt + 1u32 + c] = nodes[rbase + BT_OFF_CHILDREN + c];
+            self.children[lbase + lcnt + 1u32 + c] = self.children[rbase + c];
             c = c + 1u32;
         }
     }
-    nodes[lbase + BT_OFF_COUNT] = lcnt + 1u32 + rcnt;
+    self.info[left] = bt_pack_info(lcnt + 1u32 + rcnt, is_leaf);
 
-    let pcnt = nodes[pbase + BT_OFF_COUNT];
+    let pinfo = self.info[parent];
+    let pcnt = pinfo & 65535u32;
     var ki = idx + 1u32;
     while ki < pcnt {
-        nodes[pbase + BT_OFF_ENTRIES + ki - 1u32] = nodes[pbase + BT_OFF_ENTRIES + ki];
+        self.keys[pbase + ki - 1u32] = self.keys[pbase + ki];
+        self.vals[pbase + ki - 1u32] = self.vals[pbase + ki];
         ki = ki + 1u32;
     }
     var ci = idx + 2u32;
     while ci <= pcnt {
-        nodes[pbase + BT_OFF_CHILDREN + ci - 1u32] = nodes[pbase + BT_OFF_CHILDREN + ci];
+        self.children[pbase + ci - 1u32] = self.children[pbase + ci];
         ci = ci + 1u32;
     }
-    nodes[pbase + BT_OFF_COUNT] = pcnt - 1u32;
-    free_nodes.push(right);
+    self.info[parent] = bt_pack_info(pcnt - 1u32, pinfo >> 16u32);
+    self.free_nodes.push(right);
     left
 }
 
-// Ensure child `idx` of `parent` has at least BT_T (8) keys before descending.
-// Returns the (possibly updated) child index to descend into.
-local fn bt_ensure_child_min(nodes: &Array<U32>, free_nodes: &Array<U32>, parent: U32, idx: U32) -> U32 {
-    let pbase = parent * BT_NODE_STRIDE;
-    let pcnt = nodes[pbase + BT_OFF_COUNT];
-    let child = nodes[pbase + BT_OFF_CHILDREN + idx];
-    let cbase = child * BT_NODE_STRIDE;
-    if nodes[cbase + BT_OFF_COUNT] >= BT_T { return idx; }
+local fn bt_ensure_child_min<K: ord, V>(self: &BTreeMap<K, V>, parent: U32, idx: U32) -> U32 {
+    let pbase = parent << 4u32;
+    let pcnt = self.info[parent] & 65535u32;
+    let child = self.children[pbase + idx];
+    let cinfo = self.info[child];
+    let ccnt = cinfo & 65535u32;
+    if ccnt >= BT_T { return idx; }
+    let cbase = child << 4u32;
+    let cleaf = cinfo >> 16u32;
 
-    // Try borrowing from left sibling.
     if idx > 0u32 {
-        let lsib = nodes[pbase + BT_OFF_CHILDREN + idx - 1u32];
-        let lbase = lsib * BT_NODE_STRIDE;
-        let lcnt = nodes[lbase + BT_OFF_COUNT];
+        let lsib = self.children[pbase + idx - 1u32];
+        let linfo = self.info[lsib];
+        let lcnt = linfo & 65535u32;
         if lcnt >= BT_T {
-            let ccnt = nodes[cbase + BT_OFF_COUNT];
+            let lbase = lsib << 4u32;
             var ki = ccnt;
             while ki > 0u32 {
-                nodes[cbase + BT_OFF_ENTRIES + ki] = nodes[cbase + BT_OFF_ENTRIES + ki - 1u32];
+                self.keys[cbase + ki] = self.keys[cbase + ki - 1u32];
+                self.vals[cbase + ki] = self.vals[cbase + ki - 1u32];
                 ki = ki - 1u32;
             }
-            nodes[cbase + BT_OFF_ENTRIES] = nodes[pbase + BT_OFF_ENTRIES + idx - 1u32];
-            if nodes[cbase + BT_OFF_LEAF] == 0u32 {
+            self.keys[cbase] = self.keys[pbase + idx - 1u32];
+            self.vals[cbase] = self.vals[pbase + idx - 1u32];
+            if cleaf == 0u32 {
                 var ci = ccnt + 1u32;
                 while ci > 0u32 {
-                    nodes[cbase + BT_OFF_CHILDREN + ci] = nodes[cbase + BT_OFF_CHILDREN + ci - 1u32];
+                    self.children[cbase + ci] = self.children[cbase + ci - 1u32];
                     ci = ci - 1u32;
                 }
-                nodes[cbase + BT_OFF_CHILDREN] = nodes[lbase + BT_OFF_CHILDREN + lcnt];
+                self.children[cbase] = self.children[lbase + lcnt];
             }
-            nodes[pbase + BT_OFF_ENTRIES + idx - 1u32] = nodes[lbase + BT_OFF_ENTRIES + lcnt - 1u32];
-            nodes[cbase + BT_OFF_COUNT] = ccnt + 1u32;
-            nodes[lbase + BT_OFF_COUNT] = lcnt - 1u32;
+            self.keys[pbase + idx - 1u32] = self.keys[lbase + lcnt - 1u32];
+            self.vals[pbase + idx - 1u32] = self.vals[lbase + lcnt - 1u32];
+            self.info[child] = bt_pack_info(ccnt + 1u32, cleaf);
+            self.info[lsib] = bt_pack_info(lcnt - 1u32, linfo >> 16u32);
             return idx;
         }
     }
 
-    // Try borrowing from right sibling.
     if idx < pcnt {
-        let rsib = nodes[pbase + BT_OFF_CHILDREN + idx + 1u32];
-        let rbase = rsib * BT_NODE_STRIDE;
-        let rcnt = nodes[rbase + BT_OFF_COUNT];
+        let rsib = self.children[pbase + idx + 1u32];
+        let rinfo = self.info[rsib];
+        let rcnt = rinfo & 65535u32;
         if rcnt >= BT_T {
-            let ccnt = nodes[cbase + BT_OFF_COUNT];
-            nodes[cbase + BT_OFF_ENTRIES + ccnt] = nodes[pbase + BT_OFF_ENTRIES + idx];
-            if nodes[cbase + BT_OFF_LEAF] == 0u32 {
-                nodes[cbase + BT_OFF_CHILDREN + ccnt + 1u32] = nodes[rbase + BT_OFF_CHILDREN];
+            let rbase = rsib << 4u32;
+            let rleaf = rinfo >> 16u32;
+            self.keys[cbase + ccnt] = self.keys[pbase + idx];
+            self.vals[cbase + ccnt] = self.vals[pbase + idx];
+            if cleaf == 0u32 {
+                self.children[cbase + ccnt + 1u32] = self.children[rbase];
             }
-            nodes[pbase + BT_OFF_ENTRIES + idx] = nodes[rbase + BT_OFF_ENTRIES];
+            self.keys[pbase + idx] = self.keys[rbase];
+            self.vals[pbase + idx] = self.vals[rbase];
             var ki = 1u32;
             while ki < rcnt {
-                nodes[rbase + BT_OFF_ENTRIES + ki - 1u32] = nodes[rbase + BT_OFF_ENTRIES + ki];
+                self.keys[rbase + ki - 1u32] = self.keys[rbase + ki];
+                self.vals[rbase + ki - 1u32] = self.vals[rbase + ki];
                 ki = ki + 1u32;
             }
-            if nodes[rbase + BT_OFF_LEAF] == 0u32 {
+            if rleaf == 0u32 {
                 var ci = 1u32;
                 while ci <= rcnt {
-                    nodes[rbase + BT_OFF_CHILDREN + ci - 1u32] = nodes[rbase + BT_OFF_CHILDREN + ci];
+                    self.children[rbase + ci - 1u32] = self.children[rbase + ci];
                     ci = ci + 1u32;
                 }
             }
-            nodes[cbase + BT_OFF_COUNT] = ccnt + 1u32;
-            nodes[rbase + BT_OFF_COUNT] = rcnt - 1u32;
+            self.info[child] = bt_pack_info(ccnt + 1u32, cleaf);
+            self.info[rsib] = bt_pack_info(rcnt - 1u32, rleaf);
             return idx;
         }
     }
 
-    // Merge with a sibling.
     if idx < pcnt {
-        let _ = bt_merge_children(nodes, free_nodes, parent, idx);
+        let _ = bt_merge_children(self, parent, idx);
         idx
     } else {
-        let _ = bt_merge_children(nodes, free_nodes, parent, idx - 1u32);
+        let _ = bt_merge_children(self, parent, idx - 1u32);
         idx - 1u32
     }
 }
 
-// Find entry index of exact key, or BT_NONE if absent.
-local fn bt_find_entry<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> U32 {
-    if self.len == 0u32 { return BT_NONE; }
-    var cur = self.root;
-    while true {
-        let base = cur * BT_NODE_STRIDE;
-        let cnt = self.nodes[base + BT_OFF_COUNT];
-        let pos = bt_node_lower(self, cur, key);
-        if pos < cnt {
-            let eid = self.nodes[base + BT_OFF_ENTRIES + pos];
-            if Ord::cmp(self.keys[eid], key) == 0 { return eid; }
+local fn bt_shrink_root<K: ord, V>(self: &BTreeMap<K, V>) -> Unit {
+    let root = self.root;
+    if root == BT_NONE { return; }
+    let rinfo = self.info[root];
+    if (rinfo & 65535u32) == 0u32 {
+        self.free_nodes.push(root);
+        if (rinfo >> 16u32) == 0u32 {
+            self.root = self.children[root << 4u32];
+        } else {
+            self.root = BT_NONE;
         }
-        if self.nodes[base + BT_OFF_LEAF] != 0u32 { return BT_NONE; }
-        cur = self.nodes[base + BT_OFF_CHILDREN + pos];
+    }
+}
+
+local fn bt_find_slot<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> U32 {
+    let root = self.root;
+    if root == BT_NONE { return BT_NONE; }
+    var cur = root;
+    while true {
+        let ci = self.info[cur];
+        let cnt = ci & 65535u32;
+        let base = cur << 4u32;
+        var lo = 0u32;
+        var hi = cnt;
+        while lo < hi {
+            let mid = (lo + hi) >> 1u32;
+            if self.keys[base + mid] < key {
+                lo = mid + 1u32;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < cnt && !(key < self.keys[base + lo]) {
+            return base + lo;
+        }
+        if (ci >> 16u32) != 0u32 { return BT_NONE; }
+        cur = self.children[base + lo];
     }
     BT_NONE
 }
 
-// Remove an entry by key from subtree rooted at `start_node`, returning its freed entry index
-// (or BT_NONE if not found). Uses iterative top-down CLRS rebalancing.
-local fn bt_remove_key_eid<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> U32 {
-    if self.len == 0u32 { return BT_NONE; }
-    var cur = self.root;
-    var target = key;
-    var saved_eid = BT_NONE;
-    var replace_node = BT_NONE;
-    var replace_pos = 0u32;
-    // mode: 0 = search by target key, 1 = descend rightmost (predecessor), 2 = descend leftmost (successor)
-    var mode = 0u32;
+local fn bt_min_slot<K: ord, V>(self: &BTreeMap<K, V>) -> U32 {
+    let root = self.root;
+    if root == BT_NONE { return BT_NONE; }
+    var cur = root;
+    while (self.info[cur] >> 16u32) == 0u32 {
+        cur = self.children[cur << 4u32];
+    }
+    cur << 4u32
+}
 
+local fn bt_max_slot<K: ord, V>(self: &BTreeMap<K, V>) -> U32 {
+    let root = self.root;
+    if root == BT_NONE { return BT_NONE; }
+    var cur = root;
     while true {
-        let base = cur * BT_NODE_STRIDE;
-        let cnt = self.nodes[base + BT_OFF_COUNT];
-        let is_leaf = self.nodes[base + BT_OFF_LEAF];
-
-        if mode == 1u32 {
-            // Descending to rightmost leaf for predecessor.
-            if is_leaf != 0u32 {
-                let pred_eid = self.nodes[base + BT_OFF_ENTRIES + cnt - 1u32];
-                self.nodes[base + BT_OFF_COUNT] = cnt - 1u32;
-                let rp_base = replace_node * BT_NODE_STRIDE;
-                self.nodes[rp_base + BT_OFF_ENTRIES + replace_pos] = pred_eid;
-                break;
-            }
-            let cidx = bt_ensure_child_min(&self.nodes, &self.free_nodes, cur, cnt);
-            cur = self.nodes[base + BT_OFF_CHILDREN + cidx];
-            continue;
-        }
-        if mode == 2u32 {
-            // Descending to leftmost leaf for successor.
-            if is_leaf != 0u32 {
-                let succ_eid = self.nodes[base + BT_OFF_ENTRIES];
-                var ki = 1u32;
-                while ki < cnt {
-                    self.nodes[base + BT_OFF_ENTRIES + ki - 1u32] = self.nodes[base + BT_OFF_ENTRIES + ki];
-                    ki = ki + 1u32;
-                }
-                self.nodes[base + BT_OFF_COUNT] = cnt - 1u32;
-                let rp_base = replace_node * BT_NODE_STRIDE;
-                self.nodes[rp_base + BT_OFF_ENTRIES + replace_pos] = succ_eid;
-                break;
-            }
-            let cidx = bt_ensure_child_min(&self.nodes, &self.free_nodes, cur, 0u32);
-            cur = self.nodes[base + BT_OFF_CHILDREN + cidx];
-            continue;
-        }
-
-        let pos = bt_node_lower(self, cur, target);
-        let hit = pos < cnt && Ord::cmp(self.keys[self.nodes[base + BT_OFF_ENTRIES + pos]], target) == 0;
-
-        if is_leaf != 0u32 {
-            if !hit { return BT_NONE; }
-            saved_eid = self.nodes[base + BT_OFF_ENTRIES + pos];
-            var ki = pos + 1u32;
-            while ki < cnt {
-                self.nodes[base + BT_OFF_ENTRIES + ki - 1u32] = self.nodes[base + BT_OFF_ENTRIES + ki];
-                ki = ki + 1u32;
-            }
-            self.nodes[base + BT_OFF_COUNT] = cnt - 1u32;
-            break;
-        }
-
-        if hit {
-            let lchild = self.nodes[base + BT_OFF_CHILDREN + pos];
-            let rchild = self.nodes[base + BT_OFF_CHILDREN + pos + 1u32];
-            if self.nodes[lchild * BT_NODE_STRIDE + BT_OFF_COUNT] >= BT_T {
-                saved_eid = self.nodes[base + BT_OFF_ENTRIES + pos];
-                replace_node = cur;
-                replace_pos = pos;
-                cur = lchild;
-                mode = 1u32;
-                continue;
-            }
-            if self.nodes[rchild * BT_NODE_STRIDE + BT_OFF_COUNT] >= BT_T {
-                saved_eid = self.nodes[base + BT_OFF_ENTRIES + pos];
-                replace_node = cur;
-                replace_pos = pos;
-                cur = rchild;
-                mode = 2u32;
-                continue;
-            }
-            // Both children have BT_MIN_KEYS; merge them so target descends into merged child.
-            let merged = bt_merge_children(&self.nodes, &self.free_nodes, cur, pos);
-            cur = merged;
-            continue;
-        }
-
-        let cidx = bt_ensure_child_min(&self.nodes, &self.free_nodes, cur, pos);
-        cur = self.nodes[base + BT_OFF_CHILDREN + cidx];
+        let ci = self.info[cur];
+        let cnt = ci & 65535u32;
+        if (ci >> 16u32) != 0u32 { return (cur << 4u32) + cnt - 1u32; }
+        cur = self.children[(cur << 4u32) + cnt];
     }
+    BT_NONE
+}
 
-    // Shrink root if it became empty and is internal.
-    let rbase = self.root * BT_NODE_STRIDE;
-    if self.nodes[rbase + BT_OFF_COUNT] == 0u32 && self.nodes[rbase + BT_OFF_LEAF] == 0u32 {
-        let old_root = self.root;
-        self.root = self.nodes[rbase + BT_OFF_CHILDREN];
-        self.free_nodes.push(old_root);
+local fn bt_lower_bound_slot<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> U32 {
+    let root = self.root;
+    if root == BT_NONE { return BT_NONE; }
+    var cur = root;
+    var best = BT_NONE;
+    while true {
+        let ci = self.info[cur];
+        let cnt = ci & 65535u32;
+        let base = cur << 4u32;
+        var lo = 0u32;
+        var hi = cnt;
+        while lo < hi {
+            let mid = (lo + hi) >> 1u32;
+            if self.keys[base + mid] < key {
+                lo = mid + 1u32;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < cnt {
+            best = base + lo;
+            if !(key < self.keys[best]) { return best; }
+        }
+        if (ci >> 16u32) != 0u32 { return best; }
+        cur = self.children[base + lo];
     }
-    self.len = self.len - 1u32;
-    saved_eid
+    best
+}
+
+local fn bt_upper_bound_slot<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> U32 {
+    let root = self.root;
+    if root == BT_NONE { return BT_NONE; }
+    var cur = root;
+    var best = BT_NONE;
+    while true {
+        let ci = self.info[cur];
+        let cnt = ci & 65535u32;
+        let base = cur << 4u32;
+        var lo = 0u32;
+        var hi = cnt;
+        while lo < hi {
+            let mid = (lo + hi) >> 1u32;
+            if !(key < self.keys[base + mid]) {
+                lo = mid + 1u32;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < cnt { best = base + lo; }
+        if (ci >> 16u32) != 0u32 { return best; }
+        cur = self.children[base + lo];
+    }
+    best
 }
 
 // ============================================================================
@@ -378,19 +353,18 @@ local fn bt_remove_key_eid<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> U32 {
 // ============================================================================
 
 pub fn BTreeMap::new<K: ord, V>() -> BTreeMap<K, V> {
-    let nodes: Array<U32> = [];
-    let free_nodes: Array<U32> = [];
-    let root = bt_alloc_node(&nodes, &free_nodes, 1u32);
+    let info: Array<U32> = [];
+    let children: Array<U32> = [];
     let keys: Array<K> = [];
     let vals: Array<V> = [];
-    let free_entries: Array<U32> = [];
+    let free_nodes: Array<U32> = [];
     BTreeMap::<K, V>::{
-        nodes: nodes
-        free_nodes: free_nodes
+        info: info
+        children: children
         keys: keys
         vals: vals
-        free_entries: free_entries
-        root: root
+        free_nodes: free_nodes
+        root: BT_NONE
         len: 0u32
     }
 }
@@ -399,266 +373,369 @@ pub fn BTreeMap::len<K: ord, V>(self: &BTreeMap<K, V>) -> U32 { self.len }
 pub fn BTreeMap::is_empty<K: ord, V>(self: &BTreeMap<K, V>) -> Bool { self.len == 0u32 }
 
 pub fn BTreeMap::clear<K: ord, V>(self: &BTreeMap<K, V>) -> U32 {
-    self.nodes.clear();
-    self.free_nodes.clear();
+    self.info.clear();
+    self.children.clear();
     self.keys.clear();
     self.vals.clear();
-    self.free_entries.clear();
-    self.root = bt_alloc_node(&self.nodes, &self.free_nodes, 1u32);
+    self.free_nodes.clear();
+    self.root = BT_NONE;
     self.len = 0u32;
     0u32
 }
 
 pub fn BTreeMap::put<K: ord, V>(self: &BTreeMap<K, V>, key: K, value: V) -> Bool {
-    // Check for existing key first so we never split unnecessarily on update.
-    let existing = bt_find_entry(self, key);
-    if existing != BT_NONE {
-        self.vals[existing] = value;
-        return false;
+    var root = self.root;
+    if root == BT_NONE {
+        let nid = bt_alloc_node(self, 1u32, key, value);
+        let base = nid << 4u32;
+        self.keys[base] = key;
+        self.vals[base] = value;
+        self.info[nid] = bt_pack_info(1u32, 1u32);
+        self.root = nid;
+        self.len = 1u32;
+        return true;
     }
-
-    let rbase = self.root * BT_NODE_STRIDE;
-    if self.nodes[rbase + BT_OFF_COUNT] == BT_MAX_KEYS {
-        let new_root = bt_alloc_node(&self.nodes, &self.free_nodes, 0u32);
-        let nrbase = new_root * BT_NODE_STRIDE;
-        self.nodes[nrbase + BT_OFF_CHILDREN] = self.root;
+    if (self.info[root] & 65535u32) == BT_MAX_KEYS {
+        let new_root = bt_alloc_node(self, 0u32, key, value);
+        self.children[new_root << 4u32] = root;
         self.root = new_root;
-        bt_split_child(&self.nodes, &self.free_nodes, new_root, 0u32);
+        bt_split_child(self, new_root, 0u32);
+        root = new_root;
     }
-
-    let eid = bt_alloc_entry(self, key, value);
-    var cur = self.root;
+    var cur = root;
     while true {
-        let base = cur * BT_NODE_STRIDE;
-        let cnt = self.nodes[base + BT_OFF_COUNT];
-        let pos = bt_node_lower(self, cur, key);
-        if self.nodes[base + BT_OFF_LEAF] != 0u32 {
-            var ki = cnt;
-            while ki > pos {
-                self.nodes[base + BT_OFF_ENTRIES + ki] = self.nodes[base + BT_OFF_ENTRIES + ki - 1u32];
-                ki = ki - 1u32;
-            }
-            self.nodes[base + BT_OFF_ENTRIES + pos] = eid;
-            self.nodes[base + BT_OFF_COUNT] = cnt + 1u32;
-            self.len = self.len + 1u32;
-            return true;
-        }
-        var cidx = pos;
-        let child = self.nodes[base + BT_OFF_CHILDREN + cidx];
-        if self.nodes[child * BT_NODE_STRIDE + BT_OFF_COUNT] == BT_MAX_KEYS {
-            bt_split_child(&self.nodes, &self.free_nodes, cur, cidx);
-            let med_eid = self.nodes[base + BT_OFF_ENTRIES + cidx];
-            if Ord::cmp(key, self.keys[med_eid]) > 0 {
-                cidx = cidx + 1u32;
-            }
-        }
-        cur = self.nodes[base + BT_OFF_CHILDREN + cidx];
-    }
-    true
-}
-
-pub fn BTreeMap::get<K: ord, V>(self: &BTreeMap<K, V>, key: K, fallback: V) -> V {
-    let eid = bt_find_entry(self, key);
-    if eid == BT_NONE { fallback } else { self.vals[eid] }
-}
-
-pub fn BTreeMap::get_opt<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> Option<V> {
-    let eid = bt_find_entry(self, key);
-    if eid == BT_NONE { Option::None } else { Option::Some(self.vals[eid]) }
-}
-
-pub fn BTreeMap::contains<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> Bool {
-    bt_find_entry(self, key) != BT_NONE
-}
-
-pub fn BTreeMap::remove_opt<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> Option<V> {
-    let eid = bt_remove_key_eid(self, key);
-    if eid == BT_NONE { return Option::None; }
-    let v = self.vals[eid];
-    self.free_entries.push(eid);
-    Option::Some(v)
-}
-
-pub fn BTreeMap::remove<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> Bool {
-    let eid = bt_remove_key_eid(self, key);
-    if eid == BT_NONE { return false; }
-    self.free_entries.push(eid);
-    true
-}
-
-local fn bt_min_eid<K: ord, V>(self: &BTreeMap<K, V>) -> U32 {
-    if self.len == 0u32 { return BT_NONE; }
-    var cur = self.root;
-    while self.nodes[cur * BT_NODE_STRIDE + BT_OFF_LEAF] == 0u32 {
-        cur = self.nodes[cur * BT_NODE_STRIDE + BT_OFF_CHILDREN];
-    }
-    self.nodes[cur * BT_NODE_STRIDE + BT_OFF_ENTRIES]
-}
-
-local fn bt_max_eid<K: ord, V>(self: &BTreeMap<K, V>) -> U32 {
-    if self.len == 0u32 { return BT_NONE; }
-    var cur = self.root;
-    while self.nodes[cur * BT_NODE_STRIDE + BT_OFF_LEAF] == 0u32 {
-        let cnt = self.nodes[cur * BT_NODE_STRIDE + BT_OFF_COUNT];
-        cur = self.nodes[cur * BT_NODE_STRIDE + BT_OFF_CHILDREN + cnt];
-    }
-    let cnt = self.nodes[cur * BT_NODE_STRIDE + BT_OFF_COUNT];
-    self.nodes[cur * BT_NODE_STRIDE + BT_OFF_ENTRIES + cnt - 1u32]
-}
-
-local fn bt_lower_bound_eid<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> U32 {
-    if self.len == 0u32 { return BT_NONE; }
-    var cur = self.root;
-    var best = BT_NONE;
-    while true {
-        let base = cur * BT_NODE_STRIDE;
-        let cnt = self.nodes[base + BT_OFF_COUNT];
-        let pos = bt_node_lower(self, cur, key);
-        if pos < cnt {
-            best = self.nodes[base + BT_OFF_ENTRIES + pos];
-            if Ord::cmp(self.keys[best], key) == 0 { return best; }
-        }
-        if self.nodes[base + BT_OFF_LEAF] != 0u32 { return best; }
-        cur = self.nodes[base + BT_OFF_CHILDREN + pos];
-    }
-    best
-}
-
-local fn bt_upper_bound_eid<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> U32 {
-    if self.len == 0u32 { return BT_NONE; }
-    var cur = self.root;
-    var best = BT_NONE;
-    while true {
-        let base = cur * BT_NODE_STRIDE;
-        let cnt = self.nodes[base + BT_OFF_COUNT];
+        let ci = self.info[cur];
+        let cnt = ci & 65535u32;
+        let base = cur << 4u32;
         var lo = 0u32;
         var hi = cnt;
         while lo < hi {
-            let mid = lo + ((hi - lo) >> 1u32);
-            let eid = self.nodes[base + BT_OFF_ENTRIES + mid];
-            if Ord::cmp(self.keys[eid], key) <= 0 {
+            let mid = (lo + hi) >> 1u32;
+            if self.keys[base + mid] < key {
                 lo = mid + 1u32;
             } else {
                 hi = mid;
             }
         }
-        if lo < cnt { best = self.nodes[base + BT_OFF_ENTRIES + lo]; }
-        if self.nodes[base + BT_OFF_LEAF] != 0u32 { return best; }
-        cur = self.nodes[base + BT_OFF_CHILDREN + lo];
+        if lo < cnt && !(key < self.keys[base + lo]) {
+            self.vals[base + lo] = value;
+            return false;
+        }
+        if (ci >> 16u32) != 0u32 {
+            var ki = cnt;
+            while ki > lo {
+                self.keys[base + ki] = self.keys[base + ki - 1u32];
+                self.vals[base + ki] = self.vals[base + ki - 1u32];
+                ki = ki - 1u32;
+            }
+            self.keys[base + lo] = key;
+            self.vals[base + lo] = value;
+            self.info[cur] = bt_pack_info(cnt + 1u32, 1u32);
+            self.len = self.len + 1u32;
+            return true;
+        }
+        var cidx = lo;
+        let child = self.children[base + cidx];
+        if (self.info[child] & 65535u32) == BT_MAX_KEYS {
+            bt_split_child(self, cur, cidx);
+            let med_k = self.keys[base + cidx];
+            if !(key < med_k) {
+                if !(med_k < key) {
+                    self.vals[base + cidx] = value;
+                    return false;
+                }
+                cidx = cidx + 1u32;
+            }
+        }
+        cur = self.children[base + cidx];
     }
-    best
+    true
+}
+
+pub fn BTreeMap::get<K: ord, V>(self: &BTreeMap<K, V>, key: K, fallback: V) -> V {
+    let root = self.root;
+    if root == BT_NONE { return fallback; }
+    var cur = root;
+    while true {
+        let ci = self.info[cur];
+        let cnt = ci & 65535u32;
+        let base = cur << 4u32;
+        var lo = 0u32;
+        var hi = cnt;
+        while lo < hi {
+            let mid = (lo + hi) >> 1u32;
+            if self.keys[base + mid] < key {
+                lo = mid + 1u32;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < cnt && !(key < self.keys[base + lo]) {
+            return self.vals[base + lo];
+        }
+        if (ci >> 16u32) != 0u32 { return fallback; }
+        cur = self.children[base + lo];
+    }
+    fallback
+}
+
+pub fn BTreeMap::get_opt<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> Option<V> {
+    let slot = bt_find_slot(self, key);
+    if slot == BT_NONE { Option::None } else { Option::Some(self.vals[slot]) }
+}
+
+pub fn BTreeMap::contains<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> Bool {
+    bt_find_slot(self, key) != BT_NONE
+}
+
+pub fn BTreeMap::remove<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> Bool {
+    let root = self.root;
+    if root == BT_NONE { return false; }
+    var cur = root;
+    var replace_slot = BT_NONE;
+    var mode = 0u32;
+
+    while true {
+        let ci = self.info[cur];
+        let cnt = ci & 65535u32;
+        let is_leaf = ci >> 16u32;
+        let base = cur << 4u32;
+
+        if mode == 1u32 {
+            if is_leaf != 0u32 {
+                self.keys[replace_slot] = self.keys[base + cnt - 1u32];
+                self.vals[replace_slot] = self.vals[base + cnt - 1u32];
+                self.info[cur] = bt_pack_info(cnt - 1u32, 1u32);
+                break;
+            }
+            let cidx = bt_ensure_child_min(self, cur, cnt);
+            cur = self.children[base + cidx];
+            continue;
+        }
+        if mode == 2u32 {
+            if is_leaf != 0u32 {
+                self.keys[replace_slot] = self.keys[base];
+                self.vals[replace_slot] = self.vals[base];
+                var ki = 1u32;
+                while ki < cnt {
+                    self.keys[base + ki - 1u32] = self.keys[base + ki];
+                    self.vals[base + ki - 1u32] = self.vals[base + ki];
+                    ki = ki + 1u32;
+                }
+                self.info[cur] = bt_pack_info(cnt - 1u32, 1u32);
+                break;
+            }
+            let cidx = bt_ensure_child_min(self, cur, 0u32);
+            cur = self.children[base + cidx];
+            continue;
+        }
+
+        var lo = 0u32;
+        var hi = cnt;
+        while lo < hi {
+            let mid = (lo + hi) >> 1u32;
+            if self.keys[base + mid] < key {
+                lo = mid + 1u32;
+            } else {
+                hi = mid;
+            }
+        }
+        let hit = lo < cnt && !(key < self.keys[base + lo]);
+
+        if is_leaf != 0u32 {
+            if !hit { return false; }
+            var ki = lo + 1u32;
+            while ki < cnt {
+                self.keys[base + ki - 1u32] = self.keys[base + ki];
+                self.vals[base + ki - 1u32] = self.vals[base + ki];
+                ki = ki + 1u32;
+            }
+            self.info[cur] = bt_pack_info(cnt - 1u32, 1u32);
+            break;
+        }
+
+        if hit {
+            let lchild = self.children[base + lo];
+            let rchild = self.children[base + lo + 1u32];
+            if (self.info[lchild] & 65535u32) >= BT_T {
+                replace_slot = base + lo;
+                cur = lchild;
+                mode = 1u32;
+                continue;
+            }
+            if (self.info[rchild] & 65535u32) >= BT_T {
+                replace_slot = base + lo;
+                cur = rchild;
+                mode = 2u32;
+                continue;
+            }
+            cur = bt_merge_children(self, cur, lo);
+            continue;
+        }
+
+        let cidx = bt_ensure_child_min(self, cur, lo);
+        cur = self.children[base + cidx];
+    }
+
+    self.len = self.len - 1u32;
+    bt_shrink_root(self);
+    true
+}
+
+pub fn BTreeMap::remove_opt<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> Option<V> {
+    let slot = bt_find_slot(self, key);
+    if slot == BT_NONE { return Option::None; }
+    let v = self.vals[slot];
+    let _ = self.remove(key);
+    Option::Some(v)
 }
 
 pub fn BTreeMap::min<K: ord, V>(self: &BTreeMap<K, V>) -> Option<BTreeEntry<K, V>> {
-    let eid = bt_min_eid(self);
-    if eid == BT_NONE { Option::None }
-    else { Option::Some(BTreeEntry::<K, V>::{ key: self.keys[eid]; value: self.vals[eid] }) }
+    let slot = bt_min_slot(self);
+    if slot == BT_NONE { Option::None }
+    else { Option::Some(BTreeEntry::<K, V>::{ key: self.keys[slot]; value: self.vals[slot] }) }
 }
 
 pub fn BTreeMap::max<K: ord, V>(self: &BTreeMap<K, V>) -> Option<BTreeEntry<K, V>> {
-    let eid = bt_max_eid(self);
-    if eid == BT_NONE { Option::None }
-    else { Option::Some(BTreeEntry::<K, V>::{ key: self.keys[eid]; value: self.vals[eid] }) }
+    let slot = bt_max_slot(self);
+    if slot == BT_NONE { Option::None }
+    else { Option::Some(BTreeEntry::<K, V>::{ key: self.keys[slot]; value: self.vals[slot] }) }
+}
+
+pub fn BTreeMap::pop_min_key<K: ord, V>(self: &BTreeMap<K, V>, fallback: K) -> K {
+    let root = self.root;
+    if root == BT_NONE { return fallback; }
+    var cur = root;
+    while true {
+        let ci = self.info[cur];
+        let cnt = ci & 65535u32;
+        let base = cur << 4u32;
+        if (ci >> 16u32) != 0u32 {
+            let out_k = self.keys[base];
+            var ki = 1u32;
+            while ki < cnt {
+                self.keys[base + ki - 1u32] = self.keys[base + ki];
+                self.vals[base + ki - 1u32] = self.vals[base + ki];
+                ki = ki + 1u32;
+            }
+            self.info[cur] = bt_pack_info(cnt - 1u32, 1u32);
+            self.len = self.len - 1u32;
+            bt_shrink_root(self);
+            return out_k;
+        }
+        let cidx = bt_ensure_child_min(self, cur, 0u32);
+        cur = self.children[base + cidx];
+    }
+    fallback
+}
+
+pub fn BTreeMap::pop_max_key<K: ord, V>(self: &BTreeMap<K, V>, fallback: K) -> K {
+    let root = self.root;
+    if root == BT_NONE { return fallback; }
+    var cur = root;
+    while true {
+        let ci = self.info[cur];
+        let cnt = ci & 65535u32;
+        let base = cur << 4u32;
+        if (ci >> 16u32) != 0u32 {
+            let out_k = self.keys[base + cnt - 1u32];
+            self.info[cur] = bt_pack_info(cnt - 1u32, 1u32);
+            self.len = self.len - 1u32;
+            bt_shrink_root(self);
+            return out_k;
+        }
+        let cidx = bt_ensure_child_min(self, cur, cnt);
+        cur = self.children[base + cidx];
+    }
+    fallback
 }
 
 pub fn BTreeMap::pop_min<K: ord, V>(self: &BTreeMap<K, V>) -> Option<BTreeEntry<K, V>> {
-    let eid = bt_min_eid(self);
-    if eid == BT_NONE { return Option::None; }
-    let k = self.keys[eid];
-    let v = self.vals[eid];
-    let freed = bt_remove_key_eid(self, k);
-    if freed != BT_NONE { self.free_entries.push(freed); }
+    let slot = bt_min_slot(self);
+    if slot == BT_NONE { return Option::None; }
+    let k = self.keys[slot];
+    let v = self.vals[slot];
+    let _ = self.pop_min_key(k);
     Option::Some(BTreeEntry::<K, V>::{ key: k; value: v })
 }
 
 pub fn BTreeMap::pop_max<K: ord, V>(self: &BTreeMap<K, V>) -> Option<BTreeEntry<K, V>> {
-    let eid = bt_max_eid(self);
-    if eid == BT_NONE { return Option::None; }
-    let k = self.keys[eid];
-    let v = self.vals[eid];
-    let freed = bt_remove_key_eid(self, k);
-    if freed != BT_NONE { self.free_entries.push(freed); }
+    let slot = bt_max_slot(self);
+    if slot == BT_NONE { return Option::None; }
+    let k = self.keys[slot];
+    let v = self.vals[slot];
+    let _ = self.pop_max_key(k);
     Option::Some(BTreeEntry::<K, V>::{ key: k; value: v })
 }
 
 pub fn BTreeMap::min_key<K: ord, V>(self: &BTreeMap<K, V>, fallback: K) -> K {
-    let eid = bt_min_eid(self);
-    if eid == BT_NONE { fallback } else { self.keys[eid] }
+    let slot = bt_min_slot(self);
+    if slot == BT_NONE { fallback } else { self.keys[slot] }
 }
 
 pub fn BTreeMap::max_key<K: ord, V>(self: &BTreeMap<K, V>, fallback: K) -> K {
-    let eid = bt_max_eid(self);
-    if eid == BT_NONE { fallback } else { self.keys[eid] }
-}
-
-pub fn BTreeMap::pop_min_key<K: ord, V>(self: &BTreeMap<K, V>, fallback: K) -> K {
-    match self.pop_min() {
-        Some(e) => e.key
-        None => fallback
-    }
-}
-
-pub fn BTreeMap::pop_max_key<K: ord, V>(self: &BTreeMap<K, V>, fallback: K) -> K {
-    match self.pop_max() {
-        Some(e) => e.key
-        None => fallback
-    }
+    let slot = bt_max_slot(self);
+    if slot == BT_NONE { fallback } else { self.keys[slot] }
 }
 
 pub fn BTreeMap::lower_key<K: ord, V>(self: &BTreeMap<K, V>, key: K, fallback: K) -> K {
-    let eid = bt_lower_bound_eid(self, key);
-    if eid == BT_NONE { fallback } else { self.keys[eid] }
+    let slot = bt_lower_bound_slot(self, key);
+    if slot == BT_NONE { fallback } else { self.keys[slot] }
 }
 
 pub fn BTreeMap::upper_key<K: ord, V>(self: &BTreeMap<K, V>, key: K, fallback: K) -> K {
-    let eid = bt_upper_bound_eid(self, key);
-    if eid == BT_NONE { fallback } else { self.keys[eid] }
+    let slot = bt_upper_bound_slot(self, key);
+    if slot == BT_NONE { fallback } else { self.keys[slot] }
 }
 
 pub fn BTreeMap::lower_bound<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> Option<BTreeEntry<K, V>> {
-    let eid = bt_lower_bound_eid(self, key);
-    if eid == BT_NONE { Option::None }
-    else { Option::Some(BTreeEntry::<K, V>::{ key: self.keys[eid]; value: self.vals[eid] }) }
+    let slot = bt_lower_bound_slot(self, key);
+    if slot == BT_NONE { Option::None }
+    else { Option::Some(BTreeEntry::<K, V>::{ key: self.keys[slot]; value: self.vals[slot] }) }
 }
 
 pub fn BTreeMap::upper_bound<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> Option<BTreeEntry<K, V>> {
-    let eid = bt_upper_bound_eid(self, key);
-    if eid == BT_NONE { Option::None }
-    else { Option::Some(BTreeEntry::<K, V>::{ key: self.keys[eid]; value: self.vals[eid] }) }
+    let slot = bt_upper_bound_slot(self, key);
+    if slot == BT_NONE { Option::None }
+    else { Option::Some(BTreeEntry::<K, V>::{ key: self.keys[slot]; value: self.vals[slot] }) }
 }
 
 local fn bt_ge_lo<K: ord>(key: K, lo: Bound<K>) -> Bool {
     match lo {
         Unbounded => true
-        Included(v) => Ord::cmp(key, v) >= 0
-        Excluded(v) => Ord::cmp(key, v) > 0
+        Included(v) => !(key < v)
+        Excluded(v) => v < key
     }
 }
 
 local fn bt_le_hi<K: ord>(key: K, hi: Bound<K>) -> Bool {
     match hi {
         Unbounded => true
-        Included(v) => Ord::cmp(key, v) <= 0
-        Excluded(v) => Ord::cmp(key, v) < 0
+        Included(v) => !(v < key)
+        Excluded(v) => key < v
     }
 }
 
 local fn bt_start_pos<K: ord, V>(self: &BTreeMap<K, V>, nid: U32, lo: Bound<K>) -> U32 {
+    let cnt = self.info[nid] & 65535u32;
+    let base = nid << 4u32;
     match lo {
         Unbounded => 0u32
-        Included(v) => bt_node_lower(self, nid, v)
-        Excluded(v) => {
-            let base = nid * BT_NODE_STRIDE;
-            let cnt = self.nodes[base + BT_OFF_COUNT];
+        Included(v) => {
             var l = 0u32;
             var h = cnt;
             while l < h {
-                let m = l + ((h - l) >> 1u32);
-                if Ord::cmp(self.keys[self.nodes[base + BT_OFF_ENTRIES + m]], v) <= 0 {
-                    l = m + 1u32;
-                } else {
-                    h = m;
-                }
+                let m = (l + h) >> 1u32;
+                if self.keys[base + m] < v { l = m + 1u32; } else { h = m; }
+            }
+            l
+        }
+        Excluded(v) => {
+            var l = 0u32;
+            var h = cnt;
+            while l < h {
+                let m = (l + h) >> 1u32;
+                if !(v < self.keys[base + m]) { l = m + 1u32; } else { h = m; }
             }
             l
         }
@@ -671,46 +748,45 @@ pub fn BTreeMap::range_keys<K: ord, V>(
     hi: Bound<K>,
     out_keys: &Array<K>,
 ) -> U32 {
-    if self.len == 0u32 { return 0u32; }
+    let root = self.root;
+    if root == BT_NONE { return 0u32; }
     let s_node: Array<U32> = [];
     let s_idx: Array<U32> = [];
-    // Descend to starting position along `lo`.
-    var cur = self.root;
+    var cur = root;
     while true {
-        let base = cur * BT_NODE_STRIDE;
         let pos = bt_start_pos(self, cur, lo);
         s_node.push(cur);
         s_idx.push(pos);
-        if self.nodes[base + BT_OFF_LEAF] != 0u32 { break; }
-        cur = self.nodes[base + BT_OFF_CHILDREN + pos];
+        if (self.info[cur] >> 16u32) != 0u32 { break; }
+        cur = self.children[(cur << 4u32) + pos];
     }
     var count = 0u32;
     while s_node.length > 0u32 {
         let top = s_node.length - 1u32;
         let nid = s_node[top];
         let pos = s_idx[top];
-        let base = nid * BT_NODE_STRIDE;
-        let cnt = self.nodes[base + BT_OFF_COUNT];
+        let ci = self.info[nid];
+        let cnt = ci & 65535u32;
         if pos >= cnt {
             let _ = s_node.truncate(top);
             let _ = s_idx.truncate(top);
             continue;
         }
-        let eid = self.nodes[base + BT_OFF_ENTRIES + pos];
-        let k = self.keys[eid];
+        let base = nid << 4u32;
+        let k = self.keys[base + pos];
         if !bt_le_hi(k, hi) { break; }
         if bt_ge_lo(k, lo) {
             out_keys.push(k);
             count = count + 1u32;
         }
         s_idx[top] = pos + 1u32;
-        if self.nodes[base + BT_OFF_LEAF] == 0u32 {
-            var c = self.nodes[base + BT_OFF_CHILDREN + pos + 1u32];
+        if (ci >> 16u32) == 0u32 {
+            var c = self.children[base + pos + 1u32];
             while true {
                 s_node.push(c);
                 s_idx.push(0u32);
-                if self.nodes[c * BT_NODE_STRIDE + BT_OFF_LEAF] != 0u32 { break; }
-                c = self.nodes[c * BT_NODE_STRIDE + BT_OFF_CHILDREN];
+                if (self.info[c] >> 16u32) != 0u32 { break; }
+                c = self.children[c << 4u32];
             }
         }
     }
@@ -724,46 +800,46 @@ pub fn BTreeMap::range_entries<K: ord, V>(
     out_keys: &Array<K>,
     out_vals: &Array<V>,
 ) -> U32 {
-    if self.len == 0u32 { return 0u32; }
+    let root = self.root;
+    if root == BT_NONE { return 0u32; }
     let s_node: Array<U32> = [];
     let s_idx: Array<U32> = [];
-    var cur = self.root;
+    var cur = root;
     while true {
-        let base = cur * BT_NODE_STRIDE;
         let pos = bt_start_pos(self, cur, lo);
         s_node.push(cur);
         s_idx.push(pos);
-        if self.nodes[base + BT_OFF_LEAF] != 0u32 { break; }
-        cur = self.nodes[base + BT_OFF_CHILDREN + pos];
+        if (self.info[cur] >> 16u32) != 0u32 { break; }
+        cur = self.children[(cur << 4u32) + pos];
     }
     var count = 0u32;
     while s_node.length > 0u32 {
         let top = s_node.length - 1u32;
         let nid = s_node[top];
         let pos = s_idx[top];
-        let base = nid * BT_NODE_STRIDE;
-        let cnt = self.nodes[base + BT_OFF_COUNT];
+        let ci = self.info[nid];
+        let cnt = ci & 65535u32;
         if pos >= cnt {
             let _ = s_node.truncate(top);
             let _ = s_idx.truncate(top);
             continue;
         }
-        let eid = self.nodes[base + BT_OFF_ENTRIES + pos];
-        let k = self.keys[eid];
+        let base = nid << 4u32;
+        let k = self.keys[base + pos];
         if !bt_le_hi(k, hi) { break; }
         if bt_ge_lo(k, lo) {
             out_keys.push(k);
-            out_vals.push(self.vals[eid]);
+            out_vals.push(self.vals[base + pos]);
             count = count + 1u32;
         }
         s_idx[top] = pos + 1u32;
-        if self.nodes[base + BT_OFF_LEAF] == 0u32 {
-            var c = self.nodes[base + BT_OFF_CHILDREN + pos + 1u32];
+        if (ci >> 16u32) == 0u32 {
+            var c = self.children[base + pos + 1u32];
             while true {
                 s_node.push(c);
                 s_idx.push(0u32);
-                if self.nodes[c * BT_NODE_STRIDE + BT_OFF_LEAF] != 0u32 { break; }
-                c = self.nodes[c * BT_NODE_STRIDE + BT_OFF_CHILDREN];
+                if (self.info[c] >> 16u32) != 0u32 { break; }
+                c = self.children[c << 4u32];
             }
         }
     }
