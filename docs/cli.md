@@ -67,14 +67,37 @@ stdout.
 All applicable subcommands accept flags in any position relative to source
 arguments (`--` ends option parsing).
 
-### 3.1 Target, OS, and Runner
+### 3.1 Target, OS, Runner, Profile, and Codegen Flags
+
+All flags that change compiler targeting, ISA codegen, runtime capacities, or compiler diagnostics are first-class `--` flags (shared consistently across `dew`, `dewdrop-dew`, and `dewlink`):
 
 | Flag | Values / Aliases | Applies to |
 | --- | --- | --- |
-| `--target <T>` | `x86_64`, `aarch64`, `riscv64`, `wasm32-wasi`, `wasm32-wasip2`, `wasm32-unknown`, `wasm32-js` (plus `-fp16` suffixes). Aliases: `wasm-js` → `wasm32-js`, `wasm-wasi` → `wasm32-wasi`, `wasi2` / `wasm-wasip2` → `wasm32-wasip2`. | `build`, `run`, `compile`, `check`, `test`, `bench`, `dump`, `link` |
-| `--os <OS>` | `linux`, `macos`, `windows`, `wasi`, `facet`, `js`, `none`, `unknown`. | `build`, `run`, `compile`, `check`, `test`, `bench`, `dump`, `link` |
-| `--runner <R>` | `native`, `wasmtime`, `slipstream`. | `run`, `test`, `bench` |
-| `-D NAME=VALUE` / `-DNAME=VALUE` | Define a compile-time `#feature` flag. `-Dtarget=...`, `-Dos=...`, and `-Druntime=...` remain accepted as backwards-compatible aliases for `--target`, `--os`, and `--runner`. Built-in compiler defines include `-Dprofile=checked\|compact\|large\|kernel`, bounded capacity overrides `-Dmax_specializations=N` (`1..65536`), `-Dmax_scratch_slots=N` (`1..4096`), and `-Dmax_recursion_depth=N` (`1..65536`), per-hart scratch anchors (`-Dper_hart=tp\|sscratch\|gs\|fs\|tpidr_el0\|tpidr_el1`), `-Dno_simd=true` / `-Dsimd=false`, `-Dclobber=true`, and `-Dspills=true`. On `riscv64`, Zba + Zbb bitmanip extensions are enabled by default (StarFive JH7110 / RVA22); pass `-Dzba=false` and/or `-Dzbb=false` to target pure RV64GC without Zba/Zbb instructions, or pass `-Drvv=true` to enable VLEN-agnostic RVV 1.0 auto-vectorization (default `riscv64` emits zero RVV instructions). | All compiler subcommands + `dewdrop-dew` |
+| `--target <T>` | `x86_64`, `aarch64`, `riscv64`, `wasm32-wasi`, `wasm32-wasip2`, `wasm32-unknown`, `wasm32-js` (plus `-fp16` suffixes). Aliases: `wasm-js` → `wasm32-js`, `wasm-wasi` → `wasm32-wasi`, `wasi2` / `wasm-wasip2` → `wasm32-wasip2`. | `build`, `run`, `compile`, `check`, `test`, `bench`, `dump`, `link`, `dewdrop-dew` |
+| `--os <OS>` | `linux`, `macos`, `windows`, `wasi`, `facet`, `js`, `none`, `unknown`. | `build`, `run`, `compile`, `check`, `test`, `bench`, `dump`, `link`, `dewdrop-dew` |
+| `--runner <R>` | `native`, `wasmtime`, `slipstream`, `qemu-<arch>`. | `run`, `test`, `bench` |
+| `--profile <P>` | `checked` *(default)*, `compact`, `large`, `kernel`. Sets default bounded capacities (`compact`: 64 scratch/recur; `large`: 1024 spec/scratch/recur; `kernel`: bare-metal freestanding profile, implies `--no-simd`). | All compiler subcommands + `dewlink` + `dewdrop-dew` |
+| `--max-specializations <N>` | `1..65536` (default `256`, or `1024` under `--profile large`). | All compiler subcommands + `dewdrop-dew` |
+| `--max-scratch-slots <N>` | `1..4096` (default `256`, `64` under `compact`, `1024` under `large`). | All compiler subcommands + `dewlink` + `dewdrop-dew` |
+| `--max-recursion-depth <N>` | `1..65536` (default `256`, `64` under `compact`, `1024` under `large`). | All compiler subcommands + `dewlink` + `dewdrop-dew` |
+| `--per-hart <REG>` | `none`, `tp`, `sscratch`, `gs`, `fs`, `tpidr_el0`, `tpidr_el1`, `hook`. Select freestanding per-hart scratch anchor register. | All compiler subcommands + `dewdrop-dew` |
+| `--no-simd` | Disable SIMD auto-vectorization (and set built-in `#feature(no_simd)`). | All compiler subcommands + `dewdrop-dew` |
+| `--rvv` | Enable VLEN-agnostic RVV 1.0 auto-vectorization on `riscv64` (default `riscv64` emits zero RVV instructions). | All compiler subcommands + `dewdrop-dew` |
+| `--no-zba`, `--no-zbb` | Disable `riscv64` Zba / Zbb bitmanip instructions (enabled by default for StarFive JH7110 / RVA22) to target pure RV64GC. | All compiler subcommands + `dewdrop-dew` |
+| `--verify-clobber` | Run native register-clobber verifier checks during codegen. | All compiler subcommands + `dewdrop-dew` |
+| `--warn-spills` | Emit register-spill and hot-loop pressure diagnostics. | All compiler subcommands + `dewdrop-dew` |
+| `--align-loops[=auto\|off]` | Enable (`--align-loops` / `--align-loops=auto`) or disable (`--align-loops=off`) automatic x86-64 loop alignment. | All compiler subcommands + `dewdrop-dew` |
+| `--no-lifetime-window` | Disable lifetime-window block scheduling. | All compiler subcommands + `dewdrop-dew` |
+| `--no-vectors` | Disable SIMD byte-scanner paths in the linked Dew checked runtime. | `build`, `run`, `test`, `bench`, `link` |
+
+### 3.1b Feature Flags (`-F`) and Compile-Time Constants (`-D`)
+
+`-F` and `-D` are strictly separated from compiler-behavior flags and from each other:
+
+| Flag | Syntax & Semantics | Applies to |
+| --- | --- | --- |
+| `-F NAME[=VALUE]` / `-FNAME[=VALUE]` | Define a typed compile-time `#feature(...)` flag (hyphens in `NAME` normalize to `_`, so `-Ffoo-bar` is queried as `foo_bar`). Value typing: bare `-Ffoo-bar` → `Bool` (`true`); `-Ffoo-bar=true` / `false` → `Bool`; signed 64-bit decimal integer (e.g. `-Ffoo-bar=1`, `-Ffoo-bar=-5`) → `I64`; any other value (e.g. `-Ffoo-bar=baz`, `-Fempty=`) → `String`. Built-in read-only compiler facts (`target`, `os`, `profile`, `per_hart`, `custom_caps`) cannot be overridden via `-F`. | All compiler subcommands + `dewdrop-dew` |
+| `-D NAME[=VALUE]` / `-DNAME[=VALUE]` | Define a developer-visible compile-time global `const` binding exposed directly in Dew code (including `freestanding;` units). Literals are typed automatically (`42` → `I32`, `42u32` → `U32`, `-7i64` → `I64`, `0xFFu32` → `U32`, `3.14` → `F64`, `3.14f32` → `F32`, `true`/`false` → `Bool`, `"42"` or bare words like `hello` / `0.3.1` → `String`; bare `-D NAME` defaults to `I32` `1`). Legacy targeting/compiler keys (`-Dtarget=...`, `-Dos=...`, `-Dprofile=...`, etc.) are rejected with exit `2`. **Planned C-interop note:** `-D` definitions are stored in a raw `(name, value)` driver table so they will also be exposed directly into C preprocessing/parsing contexts when Dewdrop adds C code support. | All compiler subcommands + `dewdrop-dew` |
 
 ### 3.2 Output
 

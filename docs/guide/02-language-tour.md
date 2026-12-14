@@ -334,8 +334,8 @@ Built-in features and standard compiler `-D` defines:
 - `target` — e.g., `"x86_64"`, `"aarch64"`, `"riscv64"`, `"wasm32-wasi"`, `"wasm32-unknown"`, `"wasm32-js"`, or their `"-fp16"` variants.
 - `os` — `"linux"`, `"macos"`, `"windows"`, `"wasi"`, `"facet"`, `"js"`, `"none"`, or `"unknown"`.
 - `runtime` — set automatically by `dew test` (`"native"`, `"wasmtime"`, or `"slipstream"`).
-- `profile` — `"checked"` (default), `"compact"` (64 scratch slots / 64 recursion depth), `"large"` (1024 specializations / scratch slots / recursion depth), or `"kernel"` (bare-metal freestanding + `-Dno_simd=true`). Individual caps can also be tuned via `-Dmax_specializations=N`, `-Dmax_scratch_slots=N`, and `-Dmax_recursion_depth=N`.
-- `rvv`, `zba`, `zbb` — on `riscv64`, Zba and Zbb bitmanip extensions are enabled by default (`-Dzba=false` / `-Dzbb=false` to disable for pure RV64GC); pass `-Drvv=true` to opt into VLEN-agnostic RVV 1.0 auto-vectorization.
+- `profile` — `"checked"` (default), `"compact"` (64 scratch slots / 64 recursion depth), `"large"` (1024 specializations / scratch slots / recursion depth), or `"kernel"` (bare-metal freestanding + `--no-simd`). Individual caps can also be tuned via `--max-specializations=N`, `--max-scratch-slots=N`, and `--max-recursion-depth=N`.
+- `rvv`, `zba`, `zbb` — on `riscv64`, Zba and Zbb bitmanip extensions are enabled by default (`--no-zba` / `--no-zbb` to disable for pure RV64GC); pass `--rvv` to opt into VLEN-agnostic RVV 1.0 auto-vectorization.
 
 Expressions support `==`, `!=`, `&&` (higher precedence), `||`, and parentheses. Unset custom flags make `==` false and `!=` true. Excluded declarations are skipped by the lexer, so keep their braces and string literals balanced.
 

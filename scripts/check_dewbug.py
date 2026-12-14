@@ -180,13 +180,13 @@ def check_target_backend_isolation():
             if is_wasm_only:
                 tb_kind_guards.add("wasm")
                 tb_wasm[sym] = sig
-            elif is_non_wasm and 'debugger_host == "true"' in guard:
-                tb_kind_guards.add("live")
-                tb_native[sym] = sig
-            elif is_non_wasm and 'debugger_host != "true"' in guard:
+            elif is_non_wasm and "!debugger_host" in guard:
                 tb_kind_guards.add("mock")
                 if sym in tb_native and tb_native[sym] != sig:
                     errors.append(f"dewbug/src/target_backend.dew: conflicting signatures for {sym}")
+                tb_native[sym] = sig
+            elif is_non_wasm and re.search(r"(?<![!\w])debugger_host\b", guard):
+                tb_kind_guards.add("live")
                 tb_native[sym] = sig
             else:
                 errors.append(f"dewbug/src/target_backend.dew: unexpected #feature guard for {sym}: {guard}")

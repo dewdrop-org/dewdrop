@@ -412,49 +412,89 @@ narrow field trap before publishing a partial record.
 These exact records are not ordinary `struct` types and are not accepted in
 ordinary function signatures.
 
-### 2.2 Feature flags
+### 2.2 Feature flags (`-F`) and compile-time constants (`-D`)
 
-Pass `-Dname=value` to set a feature for every source file in a compilation.
-Names follow the identifier grammar and can appear once on the command line.
-Values are case-sensitive strings. An explicit empty value uses `-Dname=`.
-Quote the entire argument in your shell if the value contains spaces.
+Dew separates compiler-behavior options (`--target`, `--os`, `--profile`,
+`--max-specializations`, `--max-scratch-slots`, `--max-recursion-depth`,
+`--per-hart`, `--no-simd`, `--rvv`, `--no-zba`, `--no-zbb`, `--verify-clobber`,
+`--warn-spills`, `--align-loops`, `--no-lifetime-window`) from `#feature(...)`
+feature flags (`-F`) and developer-exposed compile-time constants (`-D`).
+
+#### Feature flags (`-F`)
+
+Pass `-Fname` or `-Fname=value` to set a typed `#feature(...)` flag for every
+source file in a compilation. Names start with an ASCII letter or `_` and may
+contain ASCII letters, digits, `_`, or `-`; hyphens normalize to `_` (so
+`-Ffoo-bar` is queried as `foo_bar`). Feature names can appear once on the
+command line.
+
+Values are typed strictly:
+- `-Ffoo-bar` (no `=`) → `Bool` (`true`)
+- `-Ffoo-bar=true` / `-Ffoo-bar=false` → `Bool`
+- `-Ffoo-bar=1` / `-Ffoo-bar=-42` (signed 64-bit decimal integer) → `I64`
+- `-Ffoo-bar=baz` (any other value, including empty `-Fempty=`) → `String`
 
 ```dew
-#feature(mode == "fast")
+#feature(use_fast && tier >= 2 && mode == "fast")
 pub fn selected() -> U32 { 42 }
 
-#feature(mode == "safe")
+#feature(!use_fast || mode == "safe")
 pub fn selected() -> U32 { 12 }
 ```
 
 ```sh
-build/dewdrop-dew -Dtarget=wasm32-unknown -Dmode=fast app.dew > app.wasm
-build/dewdrop -Dtarget=wasm32-unknown -Dmode=fast app.dew app.wasm
+build/dewdrop-dew --target=wasm32-unknown -Fuse-fast -Ftier=2 -Fmode=fast app.dew > app.wasm
 ```
 
 `#feature` guards the next top-level declaration in the same source file or
 the next named field inside a struct, enum variant, or exact record.
-The compiler compares the feature value with the decoded string literal.
-`target` is always defined and matches the selected output target, such as
-`"x86_64"`, `"aarch64"`, `"riscv64"`, `"wasm32-unknown"`, `"wasm32-wasi"`,
-`"wasm32-js"`, or their `"-fp16"` variants. A native compiler defaults to its
-own architecture. The WASI-hosted compiler defaults to `"wasm32-wasi"`.
+Expressions support:
+- Bare boolean tests: `name` (true iff `name` is `Bool(true)`) and unary `!expr`
+- Boolean comparisons: `name == true`, `name != true`, `name == false`, `name != false`
+- Signed 64-bit integer comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=`
+- String comparisons: `== "..."`, `!= "..."`
+- Logical `&&` (higher precedence), `||`, and parentheses `(...)`
 
-`os` is also always defined. For native output it defaults to the compiler
-host's OS (`"linux"`, `"macos"`, or `"windows"`) or `"unknown"` when the
-host has no supported native OS. Use `-Dos=macos`, for example, to select
-macOS declarations when cross-compiling native code. Native targets also
-accept an explicit `-Dos=unknown`.
+Built-in read-only compiler facts are always available to `#feature(...)` and
+cannot be overridden via `-F`:
+- `target`: `"x86_64"`, `"aarch64"`, `"riscv64"`, `"wasm32-unknown"`,
+  `"wasm32-wasi"`, `"wasm32-js"`, or their `"-fp16"` variants. A native
+  compiler defaults to its own architecture; the WASI-hosted compiler defaults
+  to `"wasm32-wasi"`.
+- `os`: `"linux"`, `"macos"`, `"windows"`, `"unknown"`, `"none"`, `"wasi"`,
+  `"facet"`, or `"js"`. Use `--os=macos`, `--os=none`, or `--os=facet` to
+  select target OS declarations. The compiler rejects unsupported target and OS
+  combinations.
+- `profile`: `"checked"`, `"compact"`, `"large"`, or `"kernel"`.
+- `per_hart`: selected `--per-hart` register name when passed.
+- `custom_caps`: `"true"` whenever `--max-scratch-slots` or
+  `--max-recursion-depth` differs from `256`.
+- `no_simd`: `Bool(true)` when `--no-simd` or `--profile=kernel` is active
+  (unless explicitly set as a user `-Fno-simd` feature).
 
-`wasm32-wasi` sets `os` to `"wasi"`. `wasm32-js` (`wasm-js`) sets `os` to
-`"js"`. `wasm32-unknown` sets it to `"unknown"` and accepts `-Dos=facet` for
-code guarded by `#feature(os == "facet")`. These rules also apply to the FP16
-profiles. The compiler rejects unsupported target and OS combinations.
+For other flags, a missing value makes bare `name`, `==`, `<`, `<=`, `>`, `>=`
+false, and `!name` and `!=` true. Multiple `#feature` directives can guard the
+same declaration or field and must all match.
 
-For other flags, a missing value makes `==` false and `!=` true. Use `&&` and
-`||` to combine comparisons. `&&` binds more tightly than `||`, and parentheses
-can change the grouping. Multiple `#feature` directives can guard the same
-declaration or field and must all match.
+#### Compile-time constants (`-D`)
+
+Pass `-DNAME=VALUE` (or `-D NAME=VALUE`) to define a global compile-time `const`
+binding visible directly in Dew source code (including `freestanding;` units).
+Literals are typed automatically:
+- Bare `-DNAME` (no `=`) → `I32` (`1`)
+- Integers & typed integers (`42` → `I32`, `42u32` → `U32`, `-7i64` → `I64`, `0xFFu32`, `0b1010u8`)
+- Floats (`3.14` → `F64`, `3.14f32` → `F32`)
+- Booleans (`true`, `false` → `Bool`)
+- Strings (quoted `"42"`, `b"..."`, `w"..."`, or bare words like `hello` / `0.3.1` → `String`)
+
+`-D` definitions are strictly separate from `-F` feature flags (they do not
+populate `#feature(...)`) and legacy targeting/compiler keys (`--target=...`,
+`--os=...`, `--profile=...`, etc.) are rejected with exit `2`.
+
+> **Planned C-context support:** The compiler driver retains raw `-D`
+> `(name, value)` entries independently of Dew `const` synthesis so that `-D`
+> definitions will also be exposed directly to C preprocessing and parsing
+> contexts when Dewdrop adds C code support.
 
 The lexer skips excluded declarations before parsing or name resolution.
 Keep their outer delimiters and quoted literals closed so the lexer can find
@@ -500,8 +540,8 @@ case. The runner exits with a nonzero status if any test fails.
 ```sh
 dew test
 dew test math.dew math_tests.dew
-dew test -Dtarget=wasm32-wasi
-dew test -Druntime=slipstream -Dtarget=wasm-wasi
+dew test --target=wasm32-wasi
+dew test --runner=slipstream --target=wasm-wasi
 ```
 
 With no source arguments, `dew test` looks for the nearest `dew.json` in the
@@ -511,10 +551,10 @@ and falls back to the current directory when there is no manifest. It reads
 It also includes `tests/**/*.dew`. It sorts the paths before compilation.
 Pass source paths explicitly to control which files compile together.
 
-Tests default to the host's native target. An explicit `-Dtarget` selects
+Tests default to the host's native target. An explicit `--target` selects
 the target. Tests run natively for the host target and use Wasmtime by
-default for `wasm32-wasi`. Use `-Druntime` to select a compatible runner.
-Supplying only `-Druntime=wasmtime` or `-Druntime=slipstream` selects
+default for `wasm32-wasi`. Use `--runner` to select a compatible runner.
+Supplying only `--runner=wasmtime` or `--runner=slipstream` selects
 `wasm32-wasi`.
 `wasm-wasi` is a CLI alias for `wasm32-wasi`, and `wasm32-wasip2` (aliases
 `wasm-wasip2`, `wasi2`) compiles for `wasm32-wasi` and links with
@@ -534,7 +574,7 @@ in checked source units, together with the `black_box(expr)` optimization
 barrier. Normal builds and `--test` builds skip `bench` bodies completely;
 `--bench` emits each active benchmark as an entry executed by `dew bench`
 (supporting `--list`, `-k`, `--samples`, `--save`, `--compare`, `--json`, and
-`-Dtarget=...`). `#feature` guards apply to `bench` declarations just like
+`--target=...`). `#feature` guards apply to `bench` declarations just like
 `test` declarations.
 
 ### 2.5 Locality hints
@@ -1454,7 +1494,7 @@ pub fn main() -> U32 {
 From the repository root, compile and link this source as a command.
 
 ```sh
-build/dewdrop-dew -Dtarget=wasm32-wasi app.dew > build/app.wasm
+build/dewdrop-dew --target=wasm32-wasi app.dew > build/app.wasm
 python3 scripts/link_wasm.py build/app.wasm build/app-command.wasm
 ```
 
@@ -1485,7 +1525,7 @@ suggestions:
 | --- | --- |
 | Function parameters | 32 (spill warning >6 x86-64 / >8 AArch64 & RV64) |
 | Type parameters or applied type arguments | 6 |
-| Generic function specializations per source file | 256 default (configurable `1..65536` via `-Dmax_specializations=N` or `-Dprofile=...`) |
+| Generic function specializations per source file | 256 default (configurable `1..65536` via `--max-specializations=N` or `--profile=...`) |
 | Product fields | 32 |
 | Struct fields or one variant's payload fields | 256 |
 | Enum variants | 256 |
@@ -1494,9 +1534,9 @@ suggestions:
 | Expression operator nesting | 64 pending operators |
 | Exact roots per module | 8 |
 | Exact-root reserved extent | 32 64-KiB pages each |
-| Scratch slots per context | 256 default (configurable `1..4096` via `-Dmax_scratch_slots=N` or `-Dprofile=...`) |
+| Scratch slots per context | 256 default (configurable `1..4096` via `--max-scratch-slots=N` or `--profile=...`) |
 | Recursive arena nodes | 256 |
-| Marked recursive entries | 256 live default (configurable `1..65536` via `-Dmax_recursion_depth=N` or `-Dprofile=...`) |
+| Marked recursive entries | 256 live default (configurable `1..65536` via `--max-recursion-depth=N` or `--profile=...`) |
 | Callback permits | 32 live |
 
 The implementation reads bootstrap sources through a 64-KiB window. The
@@ -1570,11 +1610,11 @@ the module.
 | `callback fn`, `extern callback fn`, `const if native`, and native code capabilities | Accepted | Not parsed or lowered as source facilities |
 | Scoped tasks (`spawn` / `join`) | Outside bootstrap grammar | Accepted |
 | `bench` declarations & `black_box` | Outside bootstrap grammar | Accepted (`--bench` / `dew bench`) |
-| `wasm32-js` (`wasm-js`) ESM target | Not emitted | Accepted (`dew build -Dtarget=wasm-js`) |
+| `wasm32-js` (`wasm-js`) ESM target | Not emitted | Accepted (`dew build --target=wasm-js`) |
 | Function parameters | Up to 6 | Up to 32 (stack spill + target-aware warnings) |
-| RV64 ELF emission (`riscv64`, `riscv64-fp16`) | Accepted | Accepted (RV64GC + Zba/Zbb + S-mode + opt-in `-Drvv=true` RVV 1.0 + Zvfh) |
-| `&T` shorthand, `local` visibility, profile-configurable caps (`-Dprofile`, `-Dmax_*`) | Outside bootstrap grammar | Accepted |
-| Native memory foundation (`USize`/`ISize`, `I8`/`U16`/`I16`, `#repr`/`#align`/`#non_zero`/`#section`, `unsafe`, raw memory, fn pointers, zero-niche `Option`, atomics, `static`, `-Dos=none -Dprofile=kernel`) | Outside bootstrap grammar | Accepted |
+| RV64 ELF emission (`riscv64`, `riscv64-fp16`) | Accepted | Accepted (RV64GC + Zba/Zbb + S-mode + opt-in `--rvv` RVV 1.0 + Zvfh) |
+| `&T` shorthand, `local` visibility, profile-configurable caps (`--profile`, `--max-*`) | Outside bootstrap grammar | Accepted |
+| Native memory foundation (`USize`/`ISize`, `I8`/`U16`/`I16`, `#repr`/`#align`/`#non_zero`/`#section`, `unsafe`, raw memory, fn pointers, zero-niche `Option`, atomics, `static`, `--os=none --profile=kernel`) | Outside bootstrap grammar | Accepted |
 
 The self-hosted compiler supports positional calls, type-namespaced methods
 (`fn Type::name(...)`), and first-parameter method calls (`value.f(arg)`,
@@ -1618,7 +1658,7 @@ during semantic analysis:
 ### 14.2 Explicit `unsafe`, raw memory, stack storage, and function pointers
 
 Unsafe operations require either an `unsafe { ... }` block or an `unsafe fn`
-body (enforced uniformly, including inside `freestanding;` and `-Dprofile=kernel`
+body (enforced uniformly, including inside `freestanding;` and `--profile=kernel`
 units):
 - Typed raw loads/stores: `raw_read::<T>(addr)`, `raw_write::<T>(addr, val)`,
   `raw_read_unaligned::<T>(addr)`, `raw_write_unaligned::<T>(addr, val)`,
@@ -1660,10 +1700,10 @@ Module-level `[pub] static [mut] NAME: Type = zeroed | uninit | const_expr`
 declarations emit ELF64 `.bss`, `.data`, `.rodata`, or custom `#section("...")`
 symbols with requested `#align(N)`.
 
-Compiling with `-Dos=none -Dprofile=kernel` activates the bare-metal kernel
+Compiling with `--os=none --profile=kernel` activates the bare-metal kernel
 profile:
 - Forces freestanding mode (no `dd_*` checked runtime dependencies) and disables
-  auto-SIMD/XMM/YMM register emission (`-Dno_simd=true`).
+  auto-SIMD/XMM/YMM register emission (`--no-simd`).
 - Supports `--emit-obj` object output, bare-metal ELF64 linking via
   `dewlink --os none --text-base ADDR [--stack-size BYTES]` (with synthesized
   `__bss_start`/`__bss_end`/`__stack_top` and canonical RV64 OpenSBI boot shim
@@ -1675,12 +1715,12 @@ profile:
   Zifencei (`csrrw`, `csrrs`, `csrrc`, `csrrwi`, `csrrsi`, `csrrci`,
   `sfence_vma`, `fence_i`, `wfi`, `sret`, `ecall`, `ebreak`).
 
-Bounded capacities default to `256` under `-Dprofile=checked` (the default) and
-`-Dprofile=kernel`, and can be overridden cleanly via `-Dprofile=compact`
-(`64` scratch slots, `64` recursion depth), `-Dprofile=large` (`1024`
+Bounded capacities default to `256` under `--profile=checked` (the default) and
+`--profile=kernel`, and can be overridden cleanly via `--profile=compact`
+(`64` scratch slots, `64` recursion depth), `--profile=large` (`1024`
 specializations, `1024` scratch slots, `1024` recursion depth), or explicit
-`-Dmax_specializations=N` (`1..65536`), `-Dmax_scratch_slots=N` (`1..4096`), and
-`-Dmax_recursion_depth=N` (`1..65536`) flags (see
+`--max-specializations=N` (`1..65536`), `--max-scratch-slots=N` (`1..4096`), and
+`--max-recursion-depth=N` (`1..65536`) flags (see
 [Profile-Configurable Bounded Capacities](runtime.md#profile-configurable-bounded-capacities)).
 
 The exact-record, callback, conditional-native, and executable-code forms are

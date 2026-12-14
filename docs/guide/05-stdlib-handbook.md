@@ -58,7 +58,7 @@ Across all **63** stdlib modules, the shared dependency modules are **`stdlib/by
 
 > **Target-specific raw Wasm ABI files:** `stdlib/wasi.dew` and `stdlib/facet.dew` declare raw `extern "std:wasi"` / `extern "std:facet"` host imports; do not combine them with each other or with `stdlib/args.dew` (which declares `args_get`).
 
-*(For `fs.dew` and `sockets.dew` on WASI 0.2, link with `scripts/link_wasm.py --wasi2` or run `dew test -Dtarget=wasm32-wasip2`. For legacy `net.dew`/`http.dew` on Wasm, link with `--wasi-sockets-adapter`; see [Networking, Streams, FS & TLS](#10-zig-style-streams-sync-fs-ipv4ipv6-sockets-and-host-tls).)*
+*(For `fs.dew` and `sockets.dew` on WASI 0.2, link with `scripts/link_wasm.py --wasi2` or run `dew test --target=wasm32-wasip2`. For legacy `net.dew`/`http.dew` on Wasm, link with `--wasi-sockets-adapter`; see [Networking, Streams, FS & TLS](#10-zig-style-streams-sync-fs-ipv4ipv6-sockets-and-host-tls).)*
 
 ---
 
@@ -431,7 +431,7 @@ Returns the final HTTP status code (or `0` on transport/URL/framing/size failure
 **Linking for WASI 0.2 sockets:**
 
 ```sh
-./dew compile -Dtarget=wasm32-wasi -o build/app.wasm app.dew
+./dew compile --target=wasm32-wasi -o build/app.wasm app.dew
 python3 scripts/link_wasm.py build/app.wasm build/app-sockets.wasm \
   --wasi-sockets-adapter path/to/wasi_snapshot_preview1.command.wasm
 wasmtime run -S inherit-network=y -S allow-ip-name-lookup=y build/app-sockets.wasm
@@ -443,7 +443,7 @@ wasmtime run -S inherit-network=y -S allow-ip-name-lookup=y build/app-sockets.wa
 
 ## 10. Zig-Style Streams, Sync FS, IPv4/IPv6 Sockets, and Host TLS
 
-`dew` resolves `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` automatically when you use these modules (pass them explicitly only with direct `build/dewdrop-dew` or `--no-auto-stdlib`). All four return typed `Result<T, IoError>` values and run on zero-libc Linux syscalls (with host OpenSSL TLS), native macOS (`libSystem`), native Windows (`kernel32.dll` + on-demand `ws2_32.dll`), and pure adapter-free WASI 0.2 (`--wasi2` / `-Dtarget=wasm32-wasip2`). Host TLS (`stdlib/tls.dew`) remains Linux-only; macOS and Windows return `tls_supported() == false`.
+`dew` resolves `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` automatically when you use these modules (pass them explicitly only with direct `build/dewdrop-dew` or `--no-auto-stdlib`). All four return typed `Result<T, IoError>` values and run on zero-libc Linux syscalls (with host OpenSSL TLS), native macOS (`libSystem`), native Windows (`kernel32.dll` + on-demand `ws2_32.dll`), and pure adapter-free WASI 0.2 (`--wasi2` / `--target=wasm32-wasip2`). Host TLS (`stdlib/tls.dew`) remains Linux-only; macOS and Windows return `tls_supported() == false`.
 
 ### Buffered Streams (`stdlib/io.dew`)
 
@@ -481,12 +481,12 @@ Types: `IpAddr`, `SocketAddr`, `pub opaque` `TcpStream`, `TcpListener`, `UdpSock
 **Linking for pure adapter-free WASI 0.2:**
 
 ```sh
-./dew compile -Dtarget=wasm32-wasi -o build/app.wasm app.dew
+./dew compile --target=wasm32-wasi -o build/app.wasm app.dew
 python3 scripts/link_wasm.py --wasi2 build/app.wasm build/app-wasi2.wasm
 wasmtime run -W multi-memory=y --dir=. -S inherit-network=y -S allow-ip-name-lookup=y build/app-wasi2.wasm
 ```
 
-Or run tests directly with `./dew test -Dtarget=wasm32-wasip2 ...`.
+Or run tests directly with `./dew test --target=wasm32-wasip2 ...`.
 
 ### Host TLS 1.3 & Streaming HTTPS (`stdlib/tls.dew`)
 
@@ -517,7 +517,7 @@ Run `just check-io-net-tls-wasi2` to exercise the full streams, FS, IPv4/IPv6 TC
 
 ## 11. Native Systems & Kernel Foundation (`ptr.dew`, `slice.dew`, `addr.dew`, `atomic.dew`, `alloc_foundation.dew`)
 
-Zero-allocation, freestanding- and bare-metal-kernel-profile-safe (`-Dos=none -Dprofile=kernel`) modules built on transparent opaque single-variant ADTs, `#repr(C)`/`#align(N)` layouts, zero-niche `Option<NonNull<t>>`, and explicit `unsafe` blocks:
+Zero-allocation, freestanding- and bare-metal-kernel-profile-safe (`--os=none --profile=kernel`) modules built on transparent opaque single-variant ADTs, `#repr(C)`/`#align(N)` layouts, zero-niche `Option<NonNull<t>>`, and explicit `unsafe` blocks:
 
 | Module | Requires | Types & Highlights |
 | --- | --- | --- |
@@ -527,7 +527,7 @@ Zero-allocation, freestanding- and bare-metal-kernel-profile-safe (`-Dos=none -D
 | `stdlib/atomic.dew` | `ptr.dew` | Explicit-ordering `AtomicU32`, `AtomicU64`, `AtomicUSize`, and `AtomicBool` (`U32`-backed for native `xchg`/`cas`) wrappers (`ORDER_RELAXED`..`ORDER_SEQ_CST`), compiler/hardware fences, `SpinLock`, `Once`, `RwSpinLock`, `WaitGroup`, and lock-free `SpscRing` |
 | `stdlib/alloc_foundation.dew` | `ptr.dew`, `addr.dew` | Seven caller-backed, zero-heap allocators and intrusive structures: `BumpAllocator`, `ObjectPool<t>`, `FrameBitmapAllocator`, `IntrusiveList`, `IntrusiveAvlTree`, `RingBuffer<t>`, and 4 KiB page-sized `SlabAllocator<t>` |
 
-Run `just check-native-memory` to verify the full native systems, opacity, allocator, and `-Dos=none -Dprofile=kernel` suite.
+Run `just check-native-memory` to verify the full native systems, opacity, allocator, and `--os=none --profile=kernel` suite.
 
 ---
 

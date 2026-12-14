@@ -1073,7 +1073,7 @@ async function testDewdropWasmCompiler() {
 
   // 1. Direct in-process compilation of valid Dew source -> valid Wasm binary
   const ok = await compileWithWasm({
-    args: ['-Dtarget=wasm32-wasi', 'ok.dew'],
+    args: ['--target=wasm32-wasi', 'ok.dew'],
     files: { 'ok.dew': 'pub fn main() -> U32 { 42u32 }\n' },
   });
   assert.equal(ok.exitCode, 0, `dewdrop.wasm failed on valid source: ${ok.stderr}`);
@@ -1081,7 +1081,7 @@ async function testDewdropWasmCompiler() {
 
   // 2. Direct in-process compilation of invalid Dew source -> structured diagnostic
   const bad = await compileWithWasm({
-    args: ['-Dtarget=wasm32-wasi', 'bad.dew'],
+    args: ['--target=wasm32-wasi', 'bad.dew'],
     files: { 'bad.dew': 'pub fn main() -> U32 {\n    let x: U32 = 1u64;\n    x\n}\n' },
   });
   assert.notEqual(bad.exitCode, 0);
@@ -1350,7 +1350,7 @@ async function testGeneralArraysAndMultiArrayStructs() {
   ].join('\n');
 
   const compiled = await compileWithWasm({
-    args: ['-Dtarget=wasm32-wasi', 'graph.dew'],
+    args: ['--target=wasm32-wasi', 'graph.dew'],
     files: { 'graph.dew': sample },
   });
   assert.equal(compiled.exitCode, 0, `dewdrop.wasm failed on general arrays / multi-array struct: ${compiled.stderr}`);

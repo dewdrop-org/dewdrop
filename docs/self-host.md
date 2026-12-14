@@ -17,7 +17,7 @@ objects byte for byte under `just check-self-host-native-rebuild`.
 mise install
 just self-host
 printf 'pub fn main()->U32 { 42 }\n' > build/example.dew
-build/dewdrop-dew -Dtarget=wasm32-unknown < build/example.dew > build/example.wasm
+build/dewdrop-dew --target=wasm32-unknown < build/example.dew > build/example.wasm
 build/dewdrop-dew < build/example.dew > build/example.o
 build/dewlink build/example.o -o build/example --os linux --target x86_64
 just check-self-host-native
@@ -38,15 +38,15 @@ The native command defaults to the architecture it was built for: x86-64,
 AArch64, or RV64. It accepts one or more source paths and reads a seekable
 source file on stdin when given no paths. The WASI command defaults to
 `wasm32-wasi` and takes source paths relative to the first preopened directory.
-Use `-Dtarget=TARGET` to select `x86_64`, `aarch64`, `riscv64`,
+Use `--target=TARGET` to select `x86_64`, `aarch64`, `riscv64`,
 `wasm32-unknown`, `wasm32-wasi`, or `wasm32-js` (`wasm-js`). Add `-fp16` to the
 target value for the FP16 profile.
 Guards such as `#feature(target == "wasm32-wasi")` use the selected target.
-Use `-Dos=OS` to override the [output environment](dew-syntax.md#22-feature-flags)
+Use `--os=OS` to override the [output environment](dew-syntax.md#22-feature-flags)
 seen by feature guards.
 Core Wasm targets emit a core module; link it with `scripts/link_wasm.py`
 (or `--wasi2` for an adapter-free WASI 0.2 component) to produce a WASI command,
-or use `dew build -Dtarget=wasm-js -o OUTPUT ...` to emit a `.wasm` + `.mjs` +
+or use `dew build --target=wasm-js -o OUTPUT ...` to emit a `.wasm` + `.mjs` +
 `.d.ts` ESM bundle.
 Both commands write diagnostics to stderr and emit an artifact to stdout after
 accepting the entire package.
@@ -72,7 +72,7 @@ check, run this after `just check-self-host-native-rebuild`:
 
 ```sh
 cc -O2 scripts/measure_process.c -o build/measure-process
-build/measure-process build/self-rebuild/dewdrop-native -Dtarget=wasm32-wasi \
+build/measure-process build/self-rebuild/dewdrop-native --target=wasm32-wasi \
   $(sed 's|^|self_host/|' self_host/sources.txt) > build/self-build-budget.wasm
 ```
 
@@ -89,8 +89,8 @@ Dewdrop organizes compiler, runtime, and CI verification into explicit tiers bac
 
 | Tier | Scope | Required gates |
 | --- | --- | --- |
-| **Tier 0 (Fast PR Gate, `just check-tier0`)** | Fast first-signal gate right after `build` in `.github/workflows/self-host.yml` and Stage 1 of `.github/workflows/release.yml` (< 60 s) | Self-compile budget & determinism (`just check-compile-budget`: `dd_copy == 0`, `w=0 == default` parity, peak RSS & latency), SSA IR verifier (`--verify-ir` / `--verify-after-each-pass` via `just check-verify-ir`), `--opt=release --debug-info=full` `.text` byte-identity (`just check-x86-backward-coverage`, `just check-checked-runtime`), register-clobber verification (`-Dclobber=true` via `just check-clobber`), numbered-layer directionality (`just check-layers`), cross-backend isolation (`just check-backend-isolation`), IR schema integrity (`just check-ir-schema`), fast self-host parity (`just check-self-host-native`), checked runtime (`fixtures/checked/`), and fast proof-fixture verification (`just check-proofs-fast` over `fixtures/proofs/`). |
-| **Tier 1 (PR Core + Nightly & Release)** | **PR-blocking:** `linux-x86_64`, `wasm32` (`wasm32-wasi`, `wasm32-unknown`, `wasm32-js`), plus multi-OS native parity matrix (`linux-aarch64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`) on compiler/runtime changes and `master`. **Nightly & Release (`.github/workflows/nightly.yml`, `.github/workflows/release.yml`):** full 4-ISA QEMU/Wasmtime matrix, Windows/macOS/Linux/RV64 release builds. | PR: 3-stage fixed-point rebuild (`cmp stage2 stage3` via `just ci-bootstrap-self-host` and `just check-self-host-native-rebuild`), `just ci-core`, `just ci-stdlib-runtime`, `just ci-targets-tooling`, and `python dew ci verify-native`. Nightly & Release: full 4-ISA QEMU/Wasmtime matrix (`just ci-nightly-matrix`), Lean 4 formal proofs & compiler witness replay (`just ci-nightly-proofs`), extended 10-minute 4-target differential fuzzing (`just ci-nightly-fuzz` running `dewfuzz` + `dewtapefuzz` with `--verify-after-each-pass` and `-Dclobber=true`), and the full 99-benchmark suite + compile-time/peak-RSS regression tracking (`just ci-nightly-benchmarks`). |
+| **Tier 0 (Fast PR Gate, `just check-tier0`)** | Fast first-signal gate right after `build` in `.github/workflows/self-host.yml` and Stage 1 of `.github/workflows/release.yml` (< 60 s) | Self-compile budget & determinism (`just check-compile-budget`: `dd_copy == 0`, `w=0 == default` parity, peak RSS & latency), SSA IR verifier (`--verify-ir` / `--verify-after-each-pass` via `just check-verify-ir`), `--opt=release --debug-info=full` `.text` byte-identity (`just check-x86-backward-coverage`, `just check-checked-runtime`), register-clobber verification (`--verify-clobber` via `just check-clobber`), numbered-layer directionality (`just check-layers`), cross-backend isolation (`just check-backend-isolation`), IR schema integrity (`just check-ir-schema`), fast self-host parity (`just check-self-host-native`), checked runtime (`fixtures/checked/`), and fast proof-fixture verification (`just check-proofs-fast` over `fixtures/proofs/`). |
+| **Tier 1 (PR Core + Nightly & Release)** | **PR-blocking:** `linux-x86_64`, `wasm32` (`wasm32-wasi`, `wasm32-unknown`, `wasm32-js`), plus multi-OS native parity matrix (`linux-aarch64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`) on compiler/runtime changes and `master`. **Nightly & Release (`.github/workflows/nightly.yml`, `.github/workflows/release.yml`):** full 4-ISA QEMU/Wasmtime matrix, Windows/macOS/Linux/RV64 release builds. | PR: 3-stage fixed-point rebuild (`cmp stage2 stage3` via `just ci-bootstrap-self-host` and `just check-self-host-native-rebuild`), `just ci-core`, `just ci-stdlib-runtime`, `just ci-targets-tooling`, and `python dew ci verify-native`. Nightly & Release: full 4-ISA QEMU/Wasmtime matrix (`just ci-nightly-matrix`), Lean 4 formal proofs & compiler witness replay (`just ci-nightly-proofs`), extended 10-minute 4-target differential fuzzing (`just ci-nightly-fuzz` running `dewfuzz` + `dewtapefuzz` with `--verify-after-each-pass` and `--verify-clobber`), and the full 99-benchmark suite + compile-time/peak-RSS regression tracking (`just ci-nightly-benchmarks`). |
 
 Every PR must keep Tier 0 and PR-blocking Tier 1 jobs green before merge. `.github/workflows/nightly.yml` runs the extended Tier 1 matrix daily (`schedule`), on manual `workflow_dispatch`, and on every `v*.*.*` release tag.
 
@@ -152,7 +152,7 @@ AArch64, RV64, and Wasm32 wherever `TargetProfile` enables them.
   consumed by thin, strictly backend-isolated emitters for all four ISAs:
   `self_host/30_backends/x86_vec_emit.dew` (AVX2/FMA + SSE2), `self_host/30_backends/aarch64_vec_emit.dew`
   (128-bit NEON), `self_host/30_backends/rv64_vec_emit.dew` (VLEN-agnostic RVV 1.0 under
-  `-Drvv=true`), and `self_host/30_backends/wasm_vec_emit.dew` (128-bit Wasm `v128` SIMD).
+  `--rvv`), and `self_host/30_backends/wasm_vec_emit.dew` (128-bit Wasm `v128` SIMD).
 - **4-phase backward native emitters across all 3 native ISAs:** All legacy
   forward native emitters have been deleted. Code generation for x86-64
   (`self_host/30_backends/x86_backward.dew` at 100% coverage, supported by `x86_abi.dew`
@@ -185,13 +185,13 @@ Both options are off by default. They run while the self-hosted compiler emits
 native code and send diagnostics to stderr. Successful compilations emit the
 same object bytes with either option enabled.
 
-- `-Dclobber=true` checks native register assignments (`x86_64`, `aarch64`, and
+- `--verify-clobber` checks native register assignments (`x86_64`, `aarch64`, and
   `riscv64`, implemented in `self_host/30_backends/native_clobber.dew`) for overlapping live
   values in general-purpose and vector/FP registers and for values left in
   caller-saved registers across calls. A violation names the register and
   gives the function location. The compiler exits with status `1` before
   writing the object.
-- `-Dspills=true` warns on x86-64, AArch64, and RV64 when a function emits at
+- `--warn-spills` warns on x86-64, AArch64, and RV64 when a function emits at
   least 16 stack-home loads and stores combined. The warning gives both
   static access counts. An x86 read-modify-write counts as one load and
   one store. The counts exclude the prologue, register saves and restores,
@@ -201,7 +201,7 @@ same object bytes with either option enabled.
 After `just self-host`, run both checks from the repository root.
 
 ```sh
-./dew -Dtarget=x86_64 -Dclobber=true -Dspills=true \
+./dew --target=x86_64 --verify-clobber --warn-spills \
   fixtures/simd-loops.dew > build/simd-loops.o
 ```
 
@@ -212,7 +212,7 @@ verify the diagnostics and compare object bytes.
 Optimized native builds (`x86-64`, `aarch64`, and `riscv64`, excluding
 WebAssembly) schedule instructions before assigning register and stack homes.
 This includes release builds with line or full debug information.
-Use `-Dlifetime_window=false` to disable scheduling for a comparison.
+Use `--no-lifetime-window` to disable scheduling for a comparison.
 Debug optimization mode preserves source order.
 
 The scheduler groups up to 14 integer operations and checked record-field
@@ -254,7 +254,7 @@ pairs, checks stdout, and compares elapsed wall time. It selects the aligned
 executable for a median paired saving of at least 2% with at least eight wins.
 The decision applies to the whole executable on the training machine and input.
 
-Use `-Dalign_loops=auto` to generate the candidate directly. The x86 emitter
+Use `--align-loops=auto` to generate the candidate directly. The x86 emitter
 considers compact innermost unsigned counted loops, including eligible checked
 accesses. It skips known counts below 64 emitted iterations. Input-dependent
 bounds and nested loop-invariant steps are estimates. It adds a single NOP
@@ -271,7 +271,7 @@ the sources.
 
 ```sh
 build/dewdrop-dew main.dew math.dew > project.o
-build/dewdrop-dew -Dtarget=wasm32-unknown main.dew math.dew > project.wasm
+build/dewdrop-dew --target=wasm32-unknown main.dew math.dew > project.wasm
 ```
 
 Use [`extern`](dew-syntax.md#2-module-grammar-and-declarations) for calls to an installed
@@ -369,8 +369,8 @@ Later fields can use the types inferred from earlier initializers.
 Generic functions specialize on demand from explicit `name::<Type>(...)`
 arguments, value arguments, and expected result types. They share the
 ordinary call ABI, and the compiler keeps at most 256 routine specializations
-per module by default (configurable `1..65536` via `-Dmax_specializations=N` or
-`-Dprofile=large`). An opt-in recursive specialization can invoke itself using
+per module by default (configurable `1..65536` via `--max-specializations=N` or
+`--profile=large`). An opt-in recursive specialization can invoke itself using
 the same runtime recursion guard as a non-generic routine.
 
 `value.method(arg)` resolves `Type::method` in the receiver's type namespace

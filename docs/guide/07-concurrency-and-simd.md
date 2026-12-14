@@ -86,7 +86,7 @@ fn sum_squares(limit: U32) -> U32 {
 
 ## 2. 128-Bit SIMD and FP16
 
-Dew exposes portable 128-bit SIMD vector types that map cleanly to **x86-64 SSE2/AVX2** (plus AVX-512 FP16/VL), **AArch64 Advanced SIMD / NEON** (plus FP16), **RV64 RVV 1.0** (plus Zvfh; default `riscv64` targets scalar RV64GC with zero RVV instructions until `-Drvv=true` is passed for loop auto-vectorization), and **WebAssembly SIMD128** (plus the Wasm FP16 proposal).
+Dew exposes portable 128-bit SIMD vector types that map cleanly to **x86-64 SSE2/AVX2** (plus AVX-512 FP16/VL), **AArch64 Advanced SIMD / NEON** (plus FP16), **RV64 RVV 1.0** (plus Zvfh; default `riscv64` targets scalar RV64GC with zero RVV instructions until `--rvv` is passed for loop auto-vectorization), and **WebAssembly SIMD128** (plus the Wasm FP16 proposal).
 
 ### Vector types
 
@@ -162,8 +162,8 @@ Even when you write plain scalar Dew loops, the self-hosted compiler's target-in
 2. **Unified 4-ISA `VEC_PLAN` auto-vectorization (strictly backend-isolated thin emitters):**
    - **x86-64 (`x86_vec_emit.dew`, `native_map.dew`):** 256-bit AVX2/FMA/BMI (with 128-bit SSE2 fallback) `VEC_PLAN` lowering enabled by default (x86-64-v3).
    - **AArch64 (`aarch64_vec_emit.dew`):** 128-bit NEON+FMA `VEC_PLAN` lowering alongside the 4-phase backward AArch64 emitter (`aarch64_backward.dew`).
-   - **RV64 (`rv64_vec_emit.dew`):** Scalar RV64GC + Zba/Zbb by default so non-vector hardware (like StarFive VisionFive 2) executes cleanly; pass **`-Drvv=true`** to enable VLEN-agnostic RVV 1.0 `VEC_PLAN` lowering alongside the 4-phase backward RV64 emitter (`rv64_backward.dew`).
-   - **Wasm32 (`wasm_vec_emit.dew`):** 128-bit WebAssembly `v128` SIMD `VEC_PLAN` lowering over checked linear memory (disable with `-Dsimd=false` or `-Dno_simd=true`).
+   - **RV64 (`rv64_vec_emit.dew`):** Scalar RV64GC + Zba/Zbb by default so non-vector hardware (like StarFive VisionFive 2) executes cleanly; pass **`--rvv`** to enable VLEN-agnostic RVV 1.0 `VEC_PLAN` lowering alongside the 4-phase backward RV64 emitter (`rv64_backward.dew`).
+   - **Wasm32 (`wasm_vec_emit.dew`):** 128-bit WebAssembly `v128` SIMD `VEC_PLAN` lowering over checked linear memory (disable with `--no-simd` or `--no-simd`).
 3. **Automatic SIMD byte reductions & packed byte kernels:** Zero-based loops that accumulate a `U8` **sum**, **AND**, **OR**, or **XOR** over an immutable `String` lower to a vectorized 128-bit SIMD loop plus a checked scalar remainder on native and Wasm, and stdlib byte/UTF-8 operations run on freestanding SWAR/SIMD kernels backed by 64-byte-aligned packed `Array<U8>` buffers with 64 bytes of zeroed slack.
 
 ```dew

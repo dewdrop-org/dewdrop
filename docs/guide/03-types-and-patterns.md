@@ -165,7 +165,7 @@ type IntBox = Box<I32>
 
 ### Generic types and functions
 
-Structs, enums, aliases, and free functions accept up to **6 type parameters**. Generic functions are monomorphized on demand (default 256 specializations per module; configurable `1..65536` via `-Dmax_specializations=N` or `-Dprofile=large`):
+Structs, enums, aliases, and free functions accept up to **6 type parameters**. Generic functions are monomorphized on demand (default 256 specializations per module; configurable `1..65536` via `--max-specializations=N` or `--profile=large`):
 
 ```dew
 fn identity<t>(value: t) -> t {

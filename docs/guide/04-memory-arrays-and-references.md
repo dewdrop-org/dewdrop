@@ -174,7 +174,7 @@ test "element references survive array growth" {
 ### How can `&items[0]` survive reallocation without dangling?
 
 A `Ref<T>` (shorthand `&T`) is **not a raw memory address**. Internally, it is a 64-bit checked handle encoding:
-- **High 32 bits:** a 24-bit **generation serial** + 8-bit **scratch slot index** (widening automatically to a 20-bit generation + 12-bit slot index when `-Dmax_scratch_slots=N` exceeds 256).
+- **High 32 bits:** a 24-bit **generation serial** + 8-bit **scratch slot index** (widening automatically to a 20-bit generation + 12-bit slot index when `--max-scratch-slots=N` exceeds 256).
 - **Low 32 bits:** the logical element index (or `0xFFFFFFFF` for a whole-array `&Array<T>` / `Ref<Array<T>>`).
 
 Because the handle refers to the *slot and logical index* rather than a raw pointer:
@@ -227,7 +227,7 @@ Key properties:
 
 ## 6. Staying Well Within Bounds: Practical Memory Tips
 
-Because scratch slots (default 256 per context; configurable `1..4096` via `-Dmax_scratch_slots=N` or `-Dprofile=compact|large`), recursion depth (default 256; configurable `1..65536` via `-Dmax_recursion_depth=N` or `-Dprofile=compact|large`), and recursive arena nodes (256 per context) are deliberately bounded:
+Because scratch slots (default 256 per context; configurable `1..4096` via `--max-scratch-slots=N` or `--profile=compact|large`), recursion depth (default 256; configurable `1..65536` via `--max-recursion-depth=N` or `--profile=compact|large`), and recursive arena nodes (256 per context) are deliberately bounded:
 
 1. **Reuse buffers in loops:** Allocate `let buf: Array<U8> = []` *outside* a loop or inside a helper function that returns cleanly, rather than allocating a brand-new `Array<T>` on every iteration of a loop inside the same function (each new array in the same frame consumes another scratch slot until the function returns!).
    ```dew
