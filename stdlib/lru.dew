@@ -1,66 +1,356 @@
-// Fixed-capacity O(1) LRU Cache with SWAR hash index and intrusive doubly-linked
-// list inside a single flat Array<U64>. Performs zero allocations after init.
+// Generic fixed-capacity O(1) LRU Cache LruCache<K: hash + eq, V> over any
+// `#impl(hash + eq)` key K and any fixed-layout struct, enum, or scalar V
+// (no #impl(default) needed). Uses a flat open-addressed bucket index and
+// intrusive doubly-linked node list with zero allocations after warmup.
 
-pub opaque enum LruCache {
-    LruCache(Array<U64>)
+local const LRU_NONE: U32 = 4294967295u32
+local const LRU_CTRL_EMPTY: U8 = 0u8
+local const LRU_CTRL_TOMB: U8 = 128u8
+
+local struct LruNode {
+    mut prev: U32
+    mut next: U32
+    mut hash: U64
+    mut alive: U32
 }
 
-extern "rt" {
-    fn rt_lru_init(cache: &Array<U64>, capacity: U32, seed: U64) -> U32 = "ds_lru_init"
-    fn rt_lru_probe(cache: &Array<U64>, key: U64, promote: U32) -> U32 = "ds_lru_probe"
-    fn rt_lru_node_val(cache: &Array<U64>, node: U32) -> U64 = "ds_lru_node_val"
-    fn rt_lru_get(cache: &Array<U64>, key: U64, fallback: U64) -> U64 = "ds_lru_get"
-    fn rt_lru_get_or_put(cache: &Array<U64>, key: U64, value: U64, fallback: U64) -> U64 = "ds_lru_get_or_put"
-    fn rt_lru_put(cache: &Array<U64>, key: U64, value: U64) -> U32 = "ds_lru_put"
-    fn rt_lru_remove(cache: &Array<U64>, key: U64) -> Bool = "ds_lru_remove"
-    fn rt_lru_clear(cache: &Array<U64>) -> U32 = "ds_lru_clear"
-    fn rt_lru_len(cache: &Array<U64>) -> U32 = "ds_lru_len"
-    fn rt_lru_capacity(cache: &Array<U64>) -> U32 = "ds_lru_cap"
-    fn rt_lru_stats(cache: &Array<U64>) -> U64 = "ds_lru_stats"
+pub opaque struct LruCache<K: hash + eq, V> {
+    ctrl: Array<U8>
+    buckets: Array<U32>
+    nodes: Array<LruNode>
+    keys: Array<K>
+    vals: Array<V>
+    free_list: Array<U32>
+    mut head: U32
+    mut tail: U32
+    mut len: U32
+    cap: U32
+    bcap: U32
+    mut tombstones: U32
+    seed: U64
+    mut hits: U32
+    mut misses: U32
 }
 
-pub fn LruCache::new(capacity: U32) -> LruCache {
-    let storage: Array<U64> = [];
-    rt_lru_init(&storage, capacity, 11400714819323198485u64);
-    LruCache::LruCache(storage)
+local fn lru_mix64(raw: U64, seed: U64) -> U64 {
+    let x = raw ^ seed;
+    let m = (x ^ (x >> 30u64)) * 13787848793156543929u64;
+    let n = (m ^ (m >> 27u64)) * 10723151780598845931u64;
+    n ^ (n >> 31u64)
 }
 
-pub fn LruCache::new_seeded(capacity: U32, seed: U64) -> LruCache {
-    let storage: Array<U64> = [];
-    rt_lru_init(&storage, capacity, seed);
-    LruCache::LruCache(storage)
+local fn lru_h2_tag(h: U64) -> U8 {
+    let t = u8_from_u32_trunc(u32_low(h >> 57u64) & 127u32);
+    if t == 0u8 { 1u8 } else { t }
 }
 
-pub fn LruCache::get(self: &LruCache, key: U64, fallback: U64) -> U64 { match self { LruCache(c) => rt_lru_get(c, key, fallback) } }
+local fn lru_bucket_cap(cap: U32) -> U32 {
+    var b = 8u32;
+    let need = if cap < 4u32 { 8u32 } else { cap * 2u32 };
+    while b < need && b < 1073741824u32 {
+        b = b << 1u32;
+    }
+    b
+}
 
-pub fn LruCache::get_opt(self: &LruCache, key: U64) -> Option<U64> {
-    match self {
-        LruCache(c) => {
-            let node = rt_lru_probe(c, key, 1);
-            if node == 4294967295u32 { Option::None } else { Option::Some(rt_lru_node_val(c, node)) }
+local fn lru_rehash_buckets<K: hash + eq, V>(self: &LruCache<K, V>) -> Unit {
+    let bcap = self.bcap;
+    let mask = bcap - 1u32;
+    var i = 0u32;
+    while i < bcap {
+        self.ctrl[i] = LRU_CTRL_EMPTY;
+        i = i + 1u32;
+    }
+    self.tombstones = 0u32;
+    var ni = 0u32;
+    let n = self.nodes.length;
+    while ni < n {
+        let nd = self.nodes[ni];
+        if nd.alive != 0u32 {
+            let tag = lru_h2_tag(nd.hash);
+            var slot = u32_low(nd.hash) & mask;
+            while self.ctrl[slot] != LRU_CTRL_EMPTY {
+                slot = (slot + 1u32) & mask;
+            }
+            self.ctrl[slot] = tag;
+            self.buckets[slot] = ni;
         }
+        ni = ni + 1u32;
     }
 }
 
-pub fn LruCache::get_or_put(self: &LruCache, key: U64, value: U64, fallback: U64) -> U64 {
-    match self { LruCache(c) => rt_lru_get_or_put(c, key, value, fallback) }
+local fn lru_probe_bucket<K: hash + eq, V>(self: &LruCache<K, V>, key: K, h: U64) -> U32 {
+    let mask = self.bcap - 1u32;
+    let tag = lru_h2_tag(h);
+    var slot = u32_low(h) & mask;
+    var probes = 0u32;
+    while probes < self.bcap {
+        let c = self.ctrl[slot];
+        if c == LRU_CTRL_EMPTY { return LRU_NONE; }
+        if c == tag {
+            let ni = self.buckets[slot];
+            if self.nodes[ni].hash == h && Eq::eq(self.keys[ni], key) {
+                return slot;
+            }
+        }
+        slot = (slot + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+    LRU_NONE
 }
 
-pub fn LruCache::peek(self: &LruCache, key: U64) -> Option<U64> {
-    match self {
-        LruCache(c) => {
-            let node = rt_lru_probe(c, key, 0);
-            if node == 4294967295u32 { Option::None } else { Option::Some(rt_lru_node_val(c, node)) }
-        }
+local fn lru_unlink<K: hash + eq, V>(self: &LruCache<K, V>, ni: U32) -> Unit {
+    let nd = self.nodes[ni];
+    let p = nd.prev;
+    let nx = nd.next;
+    if p != LRU_NONE {
+        var pn = self.nodes[p];
+        pn.next = nx;
+        self.nodes[p] = pn;
+    } else {
+        self.head = nx;
+    }
+    if nx != LRU_NONE {
+        var nn = self.nodes[nx];
+        nn.prev = p;
+        self.nodes[nx] = nn;
+    } else {
+        self.tail = p;
     }
 }
 
-pub fn LruCache::put(self: &LruCache, key: U64, value: U64) -> U32 { match self { LruCache(c) => rt_lru_put(c, key, value) } }
-pub fn LruCache::contains(self: &LruCache, key: U64) -> Bool { match self { LruCache(c) => rt_lru_probe(c, key, 0) != 4294967295u32 } }
-pub fn LruCache::remove(self: &LruCache, key: U64) -> Bool { match self { LruCache(c) => rt_lru_remove(c, key) } }
-pub fn LruCache::clear(self: &LruCache) -> U32 { match self { LruCache(c) => rt_lru_clear(c) } }
-pub fn LruCache::len(self: &LruCache) -> U32 { match self { LruCache(c) => rt_lru_len(c) } }
-pub fn LruCache::is_empty(self: &LruCache) -> Bool { match self { LruCache(c) => rt_lru_len(c) == 0 } }
-pub fn LruCache::capacity(self: &LruCache) -> U32 { match self { LruCache(c) => rt_lru_capacity(c) } }
-pub fn LruCache::hits(self: &LruCache) -> U32 { match self { LruCache(c) => u32_low(rt_lru_stats(c)) } }
-pub fn LruCache::misses(self: &LruCache) -> U32 { match self { LruCache(c) => u32_high(rt_lru_stats(c)) } }
+local fn lru_link_front<K: hash + eq, V>(self: &LruCache<K, V>, ni: U32) -> Unit {
+    let old_head = self.head;
+    var nd = self.nodes[ni];
+    nd.prev = LRU_NONE;
+    nd.next = old_head;
+    self.nodes[ni] = nd;
+    if old_head != LRU_NONE {
+        var oh = self.nodes[old_head];
+        oh.prev = ni;
+        self.nodes[old_head] = oh;
+    } else {
+        self.tail = ni;
+    }
+    self.head = ni;
+}
+
+local fn lru_promote<K: hash + eq, V>(self: &LruCache<K, V>, ni: U32) -> Unit {
+    if self.head == ni { return; }
+    lru_unlink(self, ni);
+    lru_link_front(self, ni);
+}
+
+local fn lru_bucket_insert<K: hash + eq, V>(self: &LruCache<K, V>, ni: U32, h: U64) -> Unit {
+    if self.tombstones > (self.bcap >> 2u32) {
+        lru_rehash_buckets(self);
+    }
+    let mask = self.bcap - 1u32;
+    let tag = lru_h2_tag(h);
+    var slot = u32_low(h) & mask;
+    while true {
+        let c = self.ctrl[slot];
+        if c == LRU_CTRL_EMPTY || c == LRU_CTRL_TOMB {
+            if c == LRU_CTRL_TOMB { self.tombstones = self.tombstones - 1u32; }
+            self.ctrl[slot] = tag;
+            self.buckets[slot] = ni;
+            return;
+        }
+        slot = (slot + 1u32) & mask;
+    }
+}
+
+local fn lru_bucket_remove_node<K: hash + eq, V>(self: &LruCache<K, V>, ni: U32, h: U64) -> Unit {
+    let mask = self.bcap - 1u32;
+    let tag = lru_h2_tag(h);
+    var slot = u32_low(h) & mask;
+    var probes = 0u32;
+    while probes < self.bcap {
+        let c = self.ctrl[slot];
+        if c == LRU_CTRL_EMPTY { return; }
+        if c == tag && self.buckets[slot] == ni {
+            self.ctrl[slot] = LRU_CTRL_TOMB;
+            self.tombstones = self.tombstones + 1u32;
+            return;
+        }
+        slot = (slot + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+}
+
+// ============================================================================
+// LruCache<K: hash + eq, V> public methods
+// ============================================================================
+
+pub fn LruCache::new<K: hash + eq, V>(capacity: U32) -> LruCache<K, V> {
+    LruCache::<K, V>::new_seeded(capacity, 11400714819323198485u64)
+}
+
+pub fn LruCache::new_seeded<K: hash + eq, V>(capacity: U32, seed: U64) -> LruCache<K, V> {
+    let cap = if capacity == 0u32 { 1u32 } else { capacity };
+    let bcap = lru_bucket_cap(cap);
+    let ctrl: Array<U8> = [];
+    let buckets: Array<U32> = [];
+    let _ = ctrl.reserve(bcap);
+    let _ = buckets.reserve(bcap);
+    var i = 0u32;
+    while i < bcap {
+        ctrl.push(LRU_CTRL_EMPTY);
+        buckets.push(0u32);
+        i = i + 1u32;
+    }
+    let nodes: Array<LruNode> = [];
+    let keys: Array<K> = [];
+    let vals: Array<V> = [];
+    let free_list: Array<U32> = [];
+    let _ = nodes.reserve(cap);
+    let _ = keys.reserve(cap);
+    let _ = vals.reserve(cap);
+    LruCache::<K, V>::{
+        ctrl: ctrl
+        buckets: buckets
+        nodes: nodes
+        keys: keys
+        vals: vals
+        free_list: free_list
+        head: LRU_NONE
+        tail: LRU_NONE
+        len: 0u32
+        cap: cap
+        bcap: bcap
+        tombstones: 0u32
+        seed: seed
+        hits: 0u32
+        misses: 0u32
+    }
+}
+
+pub fn LruCache::get<K: hash + eq, V>(self: &LruCache<K, V>, key: K, fallback: V) -> V {
+    let h = lru_mix64(Hash::hash(key), self.seed);
+    let slot = lru_probe_bucket(self, key, h);
+    if slot == LRU_NONE {
+        self.misses = self.misses + 1u32;
+        return fallback;
+    }
+    self.hits = self.hits + 1u32;
+    let ni = self.buckets[slot];
+    lru_promote(self, ni);
+    self.vals[ni]
+}
+
+pub fn LruCache::get_opt<K: hash + eq, V>(self: &LruCache<K, V>, key: K) -> Option<V> {
+    let h = lru_mix64(Hash::hash(key), self.seed);
+    let slot = lru_probe_bucket(self, key, h);
+    if slot == LRU_NONE {
+        self.misses = self.misses + 1u32;
+        return Option::None;
+    }
+    self.hits = self.hits + 1u32;
+    let ni = self.buckets[slot];
+    lru_promote(self, ni);
+    Option::Some(self.vals[ni])
+}
+
+pub fn LruCache::get_or_put<K: hash + eq, V>(self: &LruCache<K, V>, key: K, value: V, fallback: V) -> V {
+    let h = lru_mix64(Hash::hash(key), self.seed);
+    let slot = lru_probe_bucket(self, key, h);
+    if slot != LRU_NONE {
+        self.hits = self.hits + 1u32;
+        let ni = self.buckets[slot];
+        lru_promote(self, ni);
+        return self.vals[ni];
+    }
+    self.misses = self.misses + 1u32;
+    let _ = self.put(key, value);
+    fallback
+}
+
+pub fn LruCache::peek<K: hash + eq, V>(self: &LruCache<K, V>, key: K) -> Option<V> {
+    let h = lru_mix64(Hash::hash(key), self.seed);
+    let slot = lru_probe_bucket(self, key, h);
+    if slot == LRU_NONE { Option::None } else { Option::Some(self.vals[self.buckets[slot]]) }
+}
+
+pub fn LruCache::put<K: hash + eq, V>(self: &LruCache<K, V>, key: K, value: V) -> U32 {
+    let h = lru_mix64(Hash::hash(key), self.seed);
+    let slot = lru_probe_bucket(self, key, h);
+    if slot != LRU_NONE {
+        let ni = self.buckets[slot];
+        self.vals[ni] = value;
+        lru_promote(self, ni);
+        return self.len;
+    }
+    var ni = 0u32;
+    if self.len < self.cap {
+        if self.free_list.length > 0u32 {
+            let last = self.free_list.length - 1u32;
+            ni = self.free_list[last];
+            let _ = self.free_list.truncate(last);
+            self.keys[ni] = key;
+            self.vals[ni] = value;
+            self.nodes[ni] = LruNode::{ prev: LRU_NONE; next: LRU_NONE; hash: h; alive: 1u32 };
+        } else {
+            ni = self.nodes.length;
+            self.nodes.push(LruNode::{ prev: LRU_NONE; next: LRU_NONE; hash: h; alive: 1u32 });
+            self.keys.push(key);
+            self.vals.push(value);
+        }
+        self.len = self.len + 1u32;
+    } else {
+        // Evict LRU tail node in-place.
+        ni = self.tail;
+        let old_h = self.nodes[ni].hash;
+        lru_bucket_remove_node(self, ni, old_h);
+        lru_unlink(self, ni);
+        self.keys[ni] = key;
+        self.vals[ni] = value;
+        self.nodes[ni] = LruNode::{ prev: LRU_NONE; next: LRU_NONE; hash: h; alive: 1u32 };
+    }
+    lru_link_front(self, ni);
+    lru_bucket_insert(self, ni, h);
+    self.len
+}
+
+pub fn LruCache::contains<K: hash + eq, V>(self: &LruCache<K, V>, key: K) -> Bool {
+    let h = lru_mix64(Hash::hash(key), self.seed);
+    lru_probe_bucket(self, key, h) != LRU_NONE
+}
+
+pub fn LruCache::remove<K: hash + eq, V>(self: &LruCache<K, V>, key: K) -> Bool {
+    let h = lru_mix64(Hash::hash(key), self.seed);
+    let slot = lru_probe_bucket(self, key, h);
+    if slot == LRU_NONE { return false; }
+    let ni = self.buckets[slot];
+    self.ctrl[slot] = LRU_CTRL_TOMB;
+    self.tombstones = self.tombstones + 1u32;
+    lru_unlink(self, ni);
+    var nd = self.nodes[ni];
+    nd.alive = 0u32;
+    self.nodes[ni] = nd;
+    self.free_list.push(ni);
+    self.len = self.len - 1u32;
+    true
+}
+
+pub fn LruCache::clear<K: hash + eq, V>(self: &LruCache<K, V>) -> U32 {
+    var i = 0u32;
+    while i < self.bcap {
+        self.ctrl[i] = LRU_CTRL_EMPTY;
+        i = i + 1u32;
+    }
+    self.nodes.clear();
+    self.keys.clear();
+    self.vals.clear();
+    self.free_list.clear();
+    self.head = LRU_NONE;
+    self.tail = LRU_NONE;
+    self.len = 0u32;
+    self.tombstones = 0u32;
+    0u32
+}
+
+pub fn LruCache::len<K: hash + eq, V>(self: &LruCache<K, V>) -> U32 { self.len }
+pub fn LruCache::is_empty<K: hash + eq, V>(self: &LruCache<K, V>) -> Bool { self.len == 0u32 }
+pub fn LruCache::capacity<K: hash + eq, V>(self: &LruCache<K, V>) -> U32 { self.cap }
+pub fn LruCache::hits<K: hash + eq, V>(self: &LruCache<K, V>) -> U32 { self.hits }
+pub fn LruCache::misses<K: hash + eq, V>(self: &LruCache<K, V>) -> U32 { self.misses }

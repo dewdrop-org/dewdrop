@@ -1,307 +1,832 @@
-// High-performance flat-pool B-Tree (order 16, min degree 8) for ordered U64
-// maps and sets. Supports O(log N) lookup, insert, delete, min/max, predecessor/
-// successor, and Bound<U64> range queries. Requires stdlib/types.dew.
+// Generic flat-pool B-Tree (order 16, min degree 8) for ordered maps and sets
+// over any `#impl(ord)` key K and any fixed-layout struct, enum, or scalar V
+// (no #impl(default) needed). Supports O(log N) lookup, insert, delete,
+// min/max, predecessor/successor, and Bound<K> range queries.
+// Requires stdlib/types.dew.
 
-pub opaque enum BTreeMap {
-    BTreeMap(Array<U64>)
+local const BT_T: U32 = 8u32
+local const BT_MAX_KEYS: U32 = 15u32
+local const BT_MIN_KEYS: U32 = 7u32
+local const BT_NODE_STRIDE: U32 = 34u32
+local const BT_OFF_COUNT: U32 = 0u32
+local const BT_OFF_LEAF: U32 = 1u32
+local const BT_OFF_ENTRIES: U32 = 2u32
+local const BT_OFF_CHILDREN: U32 = 17u32
+local const BT_NONE: U32 = 4294967295u32
+
+pub struct BTreeEntry<K, V> {
+    key: K
+    value: V
 }
 
-pub opaque enum BTreeSet {
-    BTreeSet(Array<U64>)
+pub opaque struct BTreeMap<K: ord, V> {
+    nodes: Array<U32>
+    free_nodes: Array<U32>
+    keys: Array<K>
+    vals: Array<V>
+    free_entries: Array<U32>
+    mut root: U32
+    mut len: U32
 }
 
-extern "rt" {
-    fn rt_btree_init(tree: &Array<U64>) -> U32 = "ds_btree_init"
-    fn rt_btree_len(tree: &Array<U64>) -> U32 = "ds_btree_len"
-    fn rt_btree_clear(tree: &Array<U64>) -> U32 = "ds_btree_clear"
-    fn rt_btree_put(tree: &Array<U64>, key: U64, value: U64) -> Bool = "ds_btree_put"
-    fn rt_btree_get(tree: &Array<U64>, key: U64, fallback: U64) -> U64 = "ds_btree_get"
-    fn rt_btree_contains(tree: &Array<U64>, key: U64) -> Bool = "ds_btree_contains"
-    fn rt_btree_remove(tree: &Array<U64>, key: U64) -> Bool = "ds_btree_remove"
-    fn rt_btree_seek(tree: &Array<U64>, key: U64, mode: U32) -> U64 = "ds_btree_seek"
-    fn rt_btree_handle_key(tree: &Array<U64>, handle: U64) -> U64 = "ds_btree_handle_key"
-    fn rt_btree_handle_val(tree: &Array<U64>, handle: U64) -> U64 = "ds_btree_handle_val"
-    fn rt_btree_range_keys(tree: &Array<U64>, bounds: U32, lo: U64, hi: U64, out_k: &Array<U64>) -> U32 = "ds_btree_range_keys"
-    fn rt_btree_range_entries(tree: &Array<U64>, bounds: U32, lo: U64, hi: U64, out_k: &Array<U64>, out_v: &Array<U64>) -> U32 = "ds_btree_range_entries"
+pub opaque struct BTreeSet<T: ord> {
+    map: BTreeMap<T, U8>
 }
 
-local fn btree_bound_kind(b: Bound<U64>) -> U32 {
-    match b {
+// ============================================================================
+// Internal flat-pool helpers
+// ============================================================================
+
+local fn bt_alloc_node(nodes: &Array<U32>, free_nodes: &Array<U32>, is_leaf: U32) -> U32 {
+    if free_nodes.length > 0u32 {
+        let last = free_nodes.length - 1u32;
+        let nid = free_nodes[last];
+        let _ = free_nodes.truncate(last);
+        let base = nid * BT_NODE_STRIDE;
+        nodes[base + BT_OFF_COUNT] = 0u32;
+        nodes[base + BT_OFF_LEAF] = is_leaf;
+        return nid;
+    }
+    let nid = nodes.length / BT_NODE_STRIDE;
+    nodes.push(0u32);
+    nodes.push(is_leaf);
+    var i = 2u32;
+    while i < BT_NODE_STRIDE {
+        nodes.push(0u32);
+        i = i + 1u32;
+    }
+    nid
+}
+
+local fn bt_alloc_entry<K: ord, V>(self: &BTreeMap<K, V>, key: K, value: V) -> U32 {
+    if self.free_entries.length > 0u32 {
+        let last = self.free_entries.length - 1u32;
+        let eid = self.free_entries[last];
+        let _ = self.free_entries.truncate(last);
+        self.keys[eid] = key;
+        self.vals[eid] = value;
+        return eid;
+    }
+    let eid = self.keys.length;
+    self.keys.push(key);
+    self.vals.push(value);
+    eid
+}
+
+// Binary search within a single node for the first index i with keys[entries[i]] >= key.
+local fn bt_node_lower<K: ord, V>(self: &BTreeMap<K, V>, nid: U32, key: K) -> U32 {
+    let base = nid * BT_NODE_STRIDE;
+    let cnt = self.nodes[base + BT_OFF_COUNT];
+    var lo = 0u32;
+    var hi = cnt;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u32);
+        let eid = self.nodes[base + BT_OFF_ENTRIES + mid];
+        if Ord::cmp(self.keys[eid], key) < 0 {
+            lo = mid + 1u32;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+// Split full child `child_idx` (count == 15) of non-full `parent`.
+local fn bt_split_child(nodes: &Array<U32>, free_nodes: &Array<U32>, parent: U32, child_idx: U32) -> Unit {
+    let pbase = parent * BT_NODE_STRIDE;
+    let left = nodes[pbase + BT_OFF_CHILDREN + child_idx];
+    let lbase = left * BT_NODE_STRIDE;
+    let is_leaf = nodes[lbase + BT_OFF_LEAF];
+    let right = bt_alloc_node(nodes, free_nodes, is_leaf);
+    let rbase = right * BT_NODE_STRIDE;
+    // Median key is at index 7 (BT_MIN_KEYS); right gets keys 8..14 (7 keys).
+    let median_eid = nodes[lbase + BT_OFF_ENTRIES + BT_MIN_KEYS];
+    var j = 0u32;
+    while j < BT_MIN_KEYS {
+        nodes[rbase + BT_OFF_ENTRIES + j] = nodes[lbase + BT_OFF_ENTRIES + BT_T + j];
+        j = j + 1u32;
+    }
+    if is_leaf == 0u32 {
+        var c = 0u32;
+        while c < BT_T {
+            nodes[rbase + BT_OFF_CHILDREN + c] = nodes[lbase + BT_OFF_CHILDREN + BT_T + c];
+            c = c + 1u32;
+        }
+    }
+    nodes[rbase + BT_OFF_COUNT] = BT_MIN_KEYS;
+    nodes[lbase + BT_OFF_COUNT] = BT_MIN_KEYS;
+
+    // Shift parent children and entries right by 1 to insert median + right.
+    let pcnt = nodes[pbase + BT_OFF_COUNT];
+    var ci = pcnt;
+    while ci > child_idx {
+        nodes[pbase + BT_OFF_CHILDREN + ci + 1u32] = nodes[pbase + BT_OFF_CHILDREN + ci];
+        ci = ci - 1u32;
+    }
+    nodes[pbase + BT_OFF_CHILDREN + child_idx + 1u32] = right;
+    var ki = pcnt;
+    while ki > child_idx {
+        nodes[pbase + BT_OFF_ENTRIES + ki] = nodes[pbase + BT_OFF_ENTRIES + ki - 1u32];
+        ki = ki - 1u32;
+    }
+    nodes[pbase + BT_OFF_ENTRIES + child_idx] = median_eid;
+    nodes[pbase + BT_OFF_COUNT] = pcnt + 1u32;
+}
+
+// Merge child[idx], parent's key[idx], and child[idx + 1] into child[idx].
+local fn bt_merge_children(nodes: &Array<U32>, free_nodes: &Array<U32>, parent: U32, idx: U32) -> U32 {
+    let pbase = parent * BT_NODE_STRIDE;
+    let left = nodes[pbase + BT_OFF_CHILDREN + idx];
+    let right = nodes[pbase + BT_OFF_CHILDREN + idx + 1u32];
+    let lbase = left * BT_NODE_STRIDE;
+    let rbase = right * BT_NODE_STRIDE;
+    let lcnt = nodes[lbase + BT_OFF_COUNT];
+    let rcnt = nodes[rbase + BT_OFF_COUNT];
+
+    nodes[lbase + BT_OFF_ENTRIES + lcnt] = nodes[pbase + BT_OFF_ENTRIES + idx];
+    var j = 0u32;
+    while j < rcnt {
+        nodes[lbase + BT_OFF_ENTRIES + lcnt + 1u32 + j] = nodes[rbase + BT_OFF_ENTRIES + j];
+        j = j + 1u32;
+    }
+    if nodes[lbase + BT_OFF_LEAF] == 0u32 {
+        var c = 0u32;
+        while c <= rcnt {
+            nodes[lbase + BT_OFF_CHILDREN + lcnt + 1u32 + c] = nodes[rbase + BT_OFF_CHILDREN + c];
+            c = c + 1u32;
+        }
+    }
+    nodes[lbase + BT_OFF_COUNT] = lcnt + 1u32 + rcnt;
+
+    let pcnt = nodes[pbase + BT_OFF_COUNT];
+    var ki = idx + 1u32;
+    while ki < pcnt {
+        nodes[pbase + BT_OFF_ENTRIES + ki - 1u32] = nodes[pbase + BT_OFF_ENTRIES + ki];
+        ki = ki + 1u32;
+    }
+    var ci = idx + 2u32;
+    while ci <= pcnt {
+        nodes[pbase + BT_OFF_CHILDREN + ci - 1u32] = nodes[pbase + BT_OFF_CHILDREN + ci];
+        ci = ci + 1u32;
+    }
+    nodes[pbase + BT_OFF_COUNT] = pcnt - 1u32;
+    free_nodes.push(right);
+    left
+}
+
+// Ensure child `idx` of `parent` has at least BT_T (8) keys before descending.
+// Returns the (possibly updated) child index to descend into.
+local fn bt_ensure_child_min(nodes: &Array<U32>, free_nodes: &Array<U32>, parent: U32, idx: U32) -> U32 {
+    let pbase = parent * BT_NODE_STRIDE;
+    let pcnt = nodes[pbase + BT_OFF_COUNT];
+    let child = nodes[pbase + BT_OFF_CHILDREN + idx];
+    let cbase = child * BT_NODE_STRIDE;
+    if nodes[cbase + BT_OFF_COUNT] >= BT_T { return idx; }
+
+    // Try borrowing from left sibling.
+    if idx > 0u32 {
+        let lsib = nodes[pbase + BT_OFF_CHILDREN + idx - 1u32];
+        let lbase = lsib * BT_NODE_STRIDE;
+        let lcnt = nodes[lbase + BT_OFF_COUNT];
+        if lcnt >= BT_T {
+            let ccnt = nodes[cbase + BT_OFF_COUNT];
+            var ki = ccnt;
+            while ki > 0u32 {
+                nodes[cbase + BT_OFF_ENTRIES + ki] = nodes[cbase + BT_OFF_ENTRIES + ki - 1u32];
+                ki = ki - 1u32;
+            }
+            nodes[cbase + BT_OFF_ENTRIES] = nodes[pbase + BT_OFF_ENTRIES + idx - 1u32];
+            if nodes[cbase + BT_OFF_LEAF] == 0u32 {
+                var ci = ccnt + 1u32;
+                while ci > 0u32 {
+                    nodes[cbase + BT_OFF_CHILDREN + ci] = nodes[cbase + BT_OFF_CHILDREN + ci - 1u32];
+                    ci = ci - 1u32;
+                }
+                nodes[cbase + BT_OFF_CHILDREN] = nodes[lbase + BT_OFF_CHILDREN + lcnt];
+            }
+            nodes[pbase + BT_OFF_ENTRIES + idx - 1u32] = nodes[lbase + BT_OFF_ENTRIES + lcnt - 1u32];
+            nodes[cbase + BT_OFF_COUNT] = ccnt + 1u32;
+            nodes[lbase + BT_OFF_COUNT] = lcnt - 1u32;
+            return idx;
+        }
+    }
+
+    // Try borrowing from right sibling.
+    if idx < pcnt {
+        let rsib = nodes[pbase + BT_OFF_CHILDREN + idx + 1u32];
+        let rbase = rsib * BT_NODE_STRIDE;
+        let rcnt = nodes[rbase + BT_OFF_COUNT];
+        if rcnt >= BT_T {
+            let ccnt = nodes[cbase + BT_OFF_COUNT];
+            nodes[cbase + BT_OFF_ENTRIES + ccnt] = nodes[pbase + BT_OFF_ENTRIES + idx];
+            if nodes[cbase + BT_OFF_LEAF] == 0u32 {
+                nodes[cbase + BT_OFF_CHILDREN + ccnt + 1u32] = nodes[rbase + BT_OFF_CHILDREN];
+            }
+            nodes[pbase + BT_OFF_ENTRIES + idx] = nodes[rbase + BT_OFF_ENTRIES];
+            var ki = 1u32;
+            while ki < rcnt {
+                nodes[rbase + BT_OFF_ENTRIES + ki - 1u32] = nodes[rbase + BT_OFF_ENTRIES + ki];
+                ki = ki + 1u32;
+            }
+            if nodes[rbase + BT_OFF_LEAF] == 0u32 {
+                var ci = 1u32;
+                while ci <= rcnt {
+                    nodes[rbase + BT_OFF_CHILDREN + ci - 1u32] = nodes[rbase + BT_OFF_CHILDREN + ci];
+                    ci = ci + 1u32;
+                }
+            }
+            nodes[cbase + BT_OFF_COUNT] = ccnt + 1u32;
+            nodes[rbase + BT_OFF_COUNT] = rcnt - 1u32;
+            return idx;
+        }
+    }
+
+    // Merge with a sibling.
+    if idx < pcnt {
+        let _ = bt_merge_children(nodes, free_nodes, parent, idx);
+        idx
+    } else {
+        let _ = bt_merge_children(nodes, free_nodes, parent, idx - 1u32);
+        idx - 1u32
+    }
+}
+
+// Find entry index of exact key, or BT_NONE if absent.
+local fn bt_find_entry<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> U32 {
+    if self.len == 0u32 { return BT_NONE; }
+    var cur = self.root;
+    while true {
+        let base = cur * BT_NODE_STRIDE;
+        let cnt = self.nodes[base + BT_OFF_COUNT];
+        let pos = bt_node_lower(self, cur, key);
+        if pos < cnt {
+            let eid = self.nodes[base + BT_OFF_ENTRIES + pos];
+            if Ord::cmp(self.keys[eid], key) == 0 { return eid; }
+        }
+        if self.nodes[base + BT_OFF_LEAF] != 0u32 { return BT_NONE; }
+        cur = self.nodes[base + BT_OFF_CHILDREN + pos];
+    }
+    BT_NONE
+}
+
+// Remove an entry by key from subtree rooted at `start_node`, returning its freed entry index
+// (or BT_NONE if not found). Uses iterative top-down CLRS rebalancing.
+local fn bt_remove_key_eid<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> U32 {
+    if self.len == 0u32 { return BT_NONE; }
+    var cur = self.root;
+    var target = key;
+    var saved_eid = BT_NONE;
+    var replace_node = BT_NONE;
+    var replace_pos = 0u32;
+    // mode: 0 = search by target key, 1 = descend rightmost (predecessor), 2 = descend leftmost (successor)
+    var mode = 0u32;
+
+    while true {
+        let base = cur * BT_NODE_STRIDE;
+        let cnt = self.nodes[base + BT_OFF_COUNT];
+        let is_leaf = self.nodes[base + BT_OFF_LEAF];
+
+        if mode == 1u32 {
+            // Descending to rightmost leaf for predecessor.
+            if is_leaf != 0u32 {
+                let pred_eid = self.nodes[base + BT_OFF_ENTRIES + cnt - 1u32];
+                self.nodes[base + BT_OFF_COUNT] = cnt - 1u32;
+                let rp_base = replace_node * BT_NODE_STRIDE;
+                self.nodes[rp_base + BT_OFF_ENTRIES + replace_pos] = pred_eid;
+                break;
+            }
+            let cidx = bt_ensure_child_min(&self.nodes, &self.free_nodes, cur, cnt);
+            cur = self.nodes[base + BT_OFF_CHILDREN + cidx];
+            continue;
+        }
+        if mode == 2u32 {
+            // Descending to leftmost leaf for successor.
+            if is_leaf != 0u32 {
+                let succ_eid = self.nodes[base + BT_OFF_ENTRIES];
+                var ki = 1u32;
+                while ki < cnt {
+                    self.nodes[base + BT_OFF_ENTRIES + ki - 1u32] = self.nodes[base + BT_OFF_ENTRIES + ki];
+                    ki = ki + 1u32;
+                }
+                self.nodes[base + BT_OFF_COUNT] = cnt - 1u32;
+                let rp_base = replace_node * BT_NODE_STRIDE;
+                self.nodes[rp_base + BT_OFF_ENTRIES + replace_pos] = succ_eid;
+                break;
+            }
+            let cidx = bt_ensure_child_min(&self.nodes, &self.free_nodes, cur, 0u32);
+            cur = self.nodes[base + BT_OFF_CHILDREN + cidx];
+            continue;
+        }
+
+        let pos = bt_node_lower(self, cur, target);
+        let hit = pos < cnt && Ord::cmp(self.keys[self.nodes[base + BT_OFF_ENTRIES + pos]], target) == 0;
+
+        if is_leaf != 0u32 {
+            if !hit { return BT_NONE; }
+            saved_eid = self.nodes[base + BT_OFF_ENTRIES + pos];
+            var ki = pos + 1u32;
+            while ki < cnt {
+                self.nodes[base + BT_OFF_ENTRIES + ki - 1u32] = self.nodes[base + BT_OFF_ENTRIES + ki];
+                ki = ki + 1u32;
+            }
+            self.nodes[base + BT_OFF_COUNT] = cnt - 1u32;
+            break;
+        }
+
+        if hit {
+            let lchild = self.nodes[base + BT_OFF_CHILDREN + pos];
+            let rchild = self.nodes[base + BT_OFF_CHILDREN + pos + 1u32];
+            if self.nodes[lchild * BT_NODE_STRIDE + BT_OFF_COUNT] >= BT_T {
+                saved_eid = self.nodes[base + BT_OFF_ENTRIES + pos];
+                replace_node = cur;
+                replace_pos = pos;
+                cur = lchild;
+                mode = 1u32;
+                continue;
+            }
+            if self.nodes[rchild * BT_NODE_STRIDE + BT_OFF_COUNT] >= BT_T {
+                saved_eid = self.nodes[base + BT_OFF_ENTRIES + pos];
+                replace_node = cur;
+                replace_pos = pos;
+                cur = rchild;
+                mode = 2u32;
+                continue;
+            }
+            // Both children have BT_MIN_KEYS; merge them so target descends into merged child.
+            let merged = bt_merge_children(&self.nodes, &self.free_nodes, cur, pos);
+            cur = merged;
+            continue;
+        }
+
+        let cidx = bt_ensure_child_min(&self.nodes, &self.free_nodes, cur, pos);
+        cur = self.nodes[base + BT_OFF_CHILDREN + cidx];
+    }
+
+    // Shrink root if it became empty and is internal.
+    let rbase = self.root * BT_NODE_STRIDE;
+    if self.nodes[rbase + BT_OFF_COUNT] == 0u32 && self.nodes[rbase + BT_OFF_LEAF] == 0u32 {
+        let old_root = self.root;
+        self.root = self.nodes[rbase + BT_OFF_CHILDREN];
+        self.free_nodes.push(old_root);
+    }
+    self.len = self.len - 1u32;
+    saved_eid
+}
+
+// ============================================================================
+// BTreeMap<K: ord, V> public methods
+// ============================================================================
+
+pub fn BTreeMap::new<K: ord, V>() -> BTreeMap<K, V> {
+    let nodes: Array<U32> = [];
+    let free_nodes: Array<U32> = [];
+    let root = bt_alloc_node(&nodes, &free_nodes, 1u32);
+    let keys: Array<K> = [];
+    let vals: Array<V> = [];
+    let free_entries: Array<U32> = [];
+    BTreeMap::<K, V>::{
+        nodes: nodes
+        free_nodes: free_nodes
+        keys: keys
+        vals: vals
+        free_entries: free_entries
+        root: root
+        len: 0u32
+    }
+}
+
+pub fn BTreeMap::len<K: ord, V>(self: &BTreeMap<K, V>) -> U32 { self.len }
+pub fn BTreeMap::is_empty<K: ord, V>(self: &BTreeMap<K, V>) -> Bool { self.len == 0u32 }
+
+pub fn BTreeMap::clear<K: ord, V>(self: &BTreeMap<K, V>) -> U32 {
+    self.nodes.clear();
+    self.free_nodes.clear();
+    self.keys.clear();
+    self.vals.clear();
+    self.free_entries.clear();
+    self.root = bt_alloc_node(&self.nodes, &self.free_nodes, 1u32);
+    self.len = 0u32;
+    0u32
+}
+
+pub fn BTreeMap::put<K: ord, V>(self: &BTreeMap<K, V>, key: K, value: V) -> Bool {
+    // Check for existing key first so we never split unnecessarily on update.
+    let existing = bt_find_entry(self, key);
+    if existing != BT_NONE {
+        self.vals[existing] = value;
+        return false;
+    }
+
+    let rbase = self.root * BT_NODE_STRIDE;
+    if self.nodes[rbase + BT_OFF_COUNT] == BT_MAX_KEYS {
+        let new_root = bt_alloc_node(&self.nodes, &self.free_nodes, 0u32);
+        let nrbase = new_root * BT_NODE_STRIDE;
+        self.nodes[nrbase + BT_OFF_CHILDREN] = self.root;
+        self.root = new_root;
+        bt_split_child(&self.nodes, &self.free_nodes, new_root, 0u32);
+    }
+
+    let eid = bt_alloc_entry(self, key, value);
+    var cur = self.root;
+    while true {
+        let base = cur * BT_NODE_STRIDE;
+        let cnt = self.nodes[base + BT_OFF_COUNT];
+        let pos = bt_node_lower(self, cur, key);
+        if self.nodes[base + BT_OFF_LEAF] != 0u32 {
+            var ki = cnt;
+            while ki > pos {
+                self.nodes[base + BT_OFF_ENTRIES + ki] = self.nodes[base + BT_OFF_ENTRIES + ki - 1u32];
+                ki = ki - 1u32;
+            }
+            self.nodes[base + BT_OFF_ENTRIES + pos] = eid;
+            self.nodes[base + BT_OFF_COUNT] = cnt + 1u32;
+            self.len = self.len + 1u32;
+            return true;
+        }
+        var cidx = pos;
+        let child = self.nodes[base + BT_OFF_CHILDREN + cidx];
+        if self.nodes[child * BT_NODE_STRIDE + BT_OFF_COUNT] == BT_MAX_KEYS {
+            bt_split_child(&self.nodes, &self.free_nodes, cur, cidx);
+            let med_eid = self.nodes[base + BT_OFF_ENTRIES + cidx];
+            if Ord::cmp(key, self.keys[med_eid]) > 0 {
+                cidx = cidx + 1u32;
+            }
+        }
+        cur = self.nodes[base + BT_OFF_CHILDREN + cidx];
+    }
+    true
+}
+
+pub fn BTreeMap::get<K: ord, V>(self: &BTreeMap<K, V>, key: K, fallback: V) -> V {
+    let eid = bt_find_entry(self, key);
+    if eid == BT_NONE { fallback } else { self.vals[eid] }
+}
+
+pub fn BTreeMap::get_opt<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> Option<V> {
+    let eid = bt_find_entry(self, key);
+    if eid == BT_NONE { Option::None } else { Option::Some(self.vals[eid]) }
+}
+
+pub fn BTreeMap::contains<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> Bool {
+    bt_find_entry(self, key) != BT_NONE
+}
+
+pub fn BTreeMap::remove_opt<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> Option<V> {
+    let eid = bt_remove_key_eid(self, key);
+    if eid == BT_NONE { return Option::None; }
+    let v = self.vals[eid];
+    self.free_entries.push(eid);
+    Option::Some(v)
+}
+
+pub fn BTreeMap::remove<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> Bool {
+    let eid = bt_remove_key_eid(self, key);
+    if eid == BT_NONE { return false; }
+    self.free_entries.push(eid);
+    true
+}
+
+local fn bt_min_eid<K: ord, V>(self: &BTreeMap<K, V>) -> U32 {
+    if self.len == 0u32 { return BT_NONE; }
+    var cur = self.root;
+    while self.nodes[cur * BT_NODE_STRIDE + BT_OFF_LEAF] == 0u32 {
+        cur = self.nodes[cur * BT_NODE_STRIDE + BT_OFF_CHILDREN];
+    }
+    self.nodes[cur * BT_NODE_STRIDE + BT_OFF_ENTRIES]
+}
+
+local fn bt_max_eid<K: ord, V>(self: &BTreeMap<K, V>) -> U32 {
+    if self.len == 0u32 { return BT_NONE; }
+    var cur = self.root;
+    while self.nodes[cur * BT_NODE_STRIDE + BT_OFF_LEAF] == 0u32 {
+        let cnt = self.nodes[cur * BT_NODE_STRIDE + BT_OFF_COUNT];
+        cur = self.nodes[cur * BT_NODE_STRIDE + BT_OFF_CHILDREN + cnt];
+    }
+    let cnt = self.nodes[cur * BT_NODE_STRIDE + BT_OFF_COUNT];
+    self.nodes[cur * BT_NODE_STRIDE + BT_OFF_ENTRIES + cnt - 1u32]
+}
+
+local fn bt_lower_bound_eid<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> U32 {
+    if self.len == 0u32 { return BT_NONE; }
+    var cur = self.root;
+    var best = BT_NONE;
+    while true {
+        let base = cur * BT_NODE_STRIDE;
+        let cnt = self.nodes[base + BT_OFF_COUNT];
+        let pos = bt_node_lower(self, cur, key);
+        if pos < cnt {
+            best = self.nodes[base + BT_OFF_ENTRIES + pos];
+            if Ord::cmp(self.keys[best], key) == 0 { return best; }
+        }
+        if self.nodes[base + BT_OFF_LEAF] != 0u32 { return best; }
+        cur = self.nodes[base + BT_OFF_CHILDREN + pos];
+    }
+    best
+}
+
+local fn bt_upper_bound_eid<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> U32 {
+    if self.len == 0u32 { return BT_NONE; }
+    var cur = self.root;
+    var best = BT_NONE;
+    while true {
+        let base = cur * BT_NODE_STRIDE;
+        let cnt = self.nodes[base + BT_OFF_COUNT];
+        var lo = 0u32;
+        var hi = cnt;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1u32);
+            let eid = self.nodes[base + BT_OFF_ENTRIES + mid];
+            if Ord::cmp(self.keys[eid], key) <= 0 {
+                lo = mid + 1u32;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < cnt { best = self.nodes[base + BT_OFF_ENTRIES + lo]; }
+        if self.nodes[base + BT_OFF_LEAF] != 0u32 { return best; }
+        cur = self.nodes[base + BT_OFF_CHILDREN + lo];
+    }
+    best
+}
+
+pub fn BTreeMap::min<K: ord, V>(self: &BTreeMap<K, V>) -> Option<BTreeEntry<K, V>> {
+    let eid = bt_min_eid(self);
+    if eid == BT_NONE { Option::None }
+    else { Option::Some(BTreeEntry::<K, V>::{ key: self.keys[eid]; value: self.vals[eid] }) }
+}
+
+pub fn BTreeMap::max<K: ord, V>(self: &BTreeMap<K, V>) -> Option<BTreeEntry<K, V>> {
+    let eid = bt_max_eid(self);
+    if eid == BT_NONE { Option::None }
+    else { Option::Some(BTreeEntry::<K, V>::{ key: self.keys[eid]; value: self.vals[eid] }) }
+}
+
+pub fn BTreeMap::pop_min<K: ord, V>(self: &BTreeMap<K, V>) -> Option<BTreeEntry<K, V>> {
+    let eid = bt_min_eid(self);
+    if eid == BT_NONE { return Option::None; }
+    let k = self.keys[eid];
+    let v = self.vals[eid];
+    let freed = bt_remove_key_eid(self, k);
+    if freed != BT_NONE { self.free_entries.push(freed); }
+    Option::Some(BTreeEntry::<K, V>::{ key: k; value: v })
+}
+
+pub fn BTreeMap::pop_max<K: ord, V>(self: &BTreeMap<K, V>) -> Option<BTreeEntry<K, V>> {
+    let eid = bt_max_eid(self);
+    if eid == BT_NONE { return Option::None; }
+    let k = self.keys[eid];
+    let v = self.vals[eid];
+    let freed = bt_remove_key_eid(self, k);
+    if freed != BT_NONE { self.free_entries.push(freed); }
+    Option::Some(BTreeEntry::<K, V>::{ key: k; value: v })
+}
+
+pub fn BTreeMap::min_key<K: ord, V>(self: &BTreeMap<K, V>, fallback: K) -> K {
+    let eid = bt_min_eid(self);
+    if eid == BT_NONE { fallback } else { self.keys[eid] }
+}
+
+pub fn BTreeMap::max_key<K: ord, V>(self: &BTreeMap<K, V>, fallback: K) -> K {
+    let eid = bt_max_eid(self);
+    if eid == BT_NONE { fallback } else { self.keys[eid] }
+}
+
+pub fn BTreeMap::pop_min_key<K: ord, V>(self: &BTreeMap<K, V>, fallback: K) -> K {
+    match self.pop_min() {
+        Some(e) => e.key
+        None => fallback
+    }
+}
+
+pub fn BTreeMap::pop_max_key<K: ord, V>(self: &BTreeMap<K, V>, fallback: K) -> K {
+    match self.pop_max() {
+        Some(e) => e.key
+        None => fallback
+    }
+}
+
+pub fn BTreeMap::lower_key<K: ord, V>(self: &BTreeMap<K, V>, key: K, fallback: K) -> K {
+    let eid = bt_lower_bound_eid(self, key);
+    if eid == BT_NONE { fallback } else { self.keys[eid] }
+}
+
+pub fn BTreeMap::upper_key<K: ord, V>(self: &BTreeMap<K, V>, key: K, fallback: K) -> K {
+    let eid = bt_upper_bound_eid(self, key);
+    if eid == BT_NONE { fallback } else { self.keys[eid] }
+}
+
+pub fn BTreeMap::lower_bound<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> Option<BTreeEntry<K, V>> {
+    let eid = bt_lower_bound_eid(self, key);
+    if eid == BT_NONE { Option::None }
+    else { Option::Some(BTreeEntry::<K, V>::{ key: self.keys[eid]; value: self.vals[eid] }) }
+}
+
+pub fn BTreeMap::upper_bound<K: ord, V>(self: &BTreeMap<K, V>, key: K) -> Option<BTreeEntry<K, V>> {
+    let eid = bt_upper_bound_eid(self, key);
+    if eid == BT_NONE { Option::None }
+    else { Option::Some(BTreeEntry::<K, V>::{ key: self.keys[eid]; value: self.vals[eid] }) }
+}
+
+local fn bt_ge_lo<K: ord>(key: K, lo: Bound<K>) -> Bool {
+    match lo {
+        Unbounded => true
+        Included(v) => Ord::cmp(key, v) >= 0
+        Excluded(v) => Ord::cmp(key, v) > 0
+    }
+}
+
+local fn bt_le_hi<K: ord>(key: K, hi: Bound<K>) -> Bool {
+    match hi {
+        Unbounded => true
+        Included(v) => Ord::cmp(key, v) <= 0
+        Excluded(v) => Ord::cmp(key, v) < 0
+    }
+}
+
+local fn bt_start_pos<K: ord, V>(self: &BTreeMap<K, V>, nid: U32, lo: Bound<K>) -> U32 {
+    match lo {
         Unbounded => 0u32
-        Included(_) => 1u32
-        Excluded(_) => 2u32
-    }
-}
-
-local fn btree_bound_val(b: Bound<U64>) -> U64 {
-    match b {
-        Unbounded => 0u64
-        Included(v) => v
-        Excluded(v) => v
-    }
-}
-
-// ============================================================================
-// BTreeMap methods
-// ============================================================================
-
-pub fn BTreeMap::new() -> BTreeMap {
-    let storage: Array<U64> = [];
-    rt_btree_init(&storage);
-    BTreeMap::BTreeMap(storage)
-}
-
-pub fn BTreeMap::len(self: &BTreeMap) -> U32 { match self { BTreeMap(t) => rt_btree_len(t) } }
-pub fn BTreeMap::is_empty(self: &BTreeMap) -> Bool { match self { BTreeMap(t) => rt_btree_len(t) == 0 } }
-pub fn BTreeMap::clear(self: &BTreeMap) -> U32 { match self { BTreeMap(t) => rt_btree_clear(t) } }
-pub fn BTreeMap::put(self: &BTreeMap, key: U64, value: U64) -> Bool { match self { BTreeMap(t) => rt_btree_put(t, key, value) } }
-pub fn BTreeMap::get(self: &BTreeMap, key: U64, fallback: U64) -> U64 { match self { BTreeMap(t) => rt_btree_get(t, key, fallback) } }
-pub fn BTreeMap::contains(self: &BTreeMap, key: U64) -> Bool { match self { BTreeMap(t) => rt_btree_contains(t, key) } }
-pub fn BTreeMap::remove(self: &BTreeMap, key: U64) -> Bool { match self { BTreeMap(t) => rt_btree_remove(t, key) } }
-
-pub fn BTreeMap::get_opt(self: &BTreeMap, key: U64) -> Option<U64> {
-    match self {
-        BTreeMap(tree) => {
-            let h = rt_btree_seek(tree, key, 2);
-            if h == 18446744073709551615u64 { return Option::None; }
-            if rt_btree_handle_key(tree, h) != key { return Option::None; }
-            Option::Some(rt_btree_handle_val(tree, h))
+        Included(v) => bt_node_lower(self, nid, v)
+        Excluded(v) => {
+            let base = nid * BT_NODE_STRIDE;
+            let cnt = self.nodes[base + BT_OFF_COUNT];
+            var l = 0u32;
+            var h = cnt;
+            while l < h {
+                let m = l + ((h - l) >> 1u32);
+                if Ord::cmp(self.keys[self.nodes[base + BT_OFF_ENTRIES + m]], v) <= 0 {
+                    l = m + 1u32;
+                } else {
+                    h = m;
+                }
+            }
+            l
         }
     }
 }
 
-pub fn BTreeMap::min(self: &BTreeMap) -> Option<(U64, U64)> {
-    match self {
-        BTreeMap(tree) => {
-            let h = rt_btree_seek(tree, 0, 0);
-            if h == 18446744073709551615u64 { return Option::None; }
-            Option::Some((rt_btree_handle_key(tree, h), rt_btree_handle_val(tree, h)))
-        }
-    }
-}
-
-pub fn BTreeMap::max(self: &BTreeMap) -> Option<(U64, U64)> {
-    match self {
-        BTreeMap(tree) => {
-            let h = rt_btree_seek(tree, 0, 1);
-            if h == 18446744073709551615u64 { return Option::None; }
-            Option::Some((rt_btree_handle_key(tree, h), rt_btree_handle_val(tree, h)))
-        }
-    }
-}
-
-pub fn BTreeMap::pop_min(self: &BTreeMap) -> Option<(U64, U64)> {
-    match self {
-        BTreeMap(tree) => {
-            let h = rt_btree_seek(tree, 0, 0);
-            if h == 18446744073709551615u64 { return Option::None; }
-            let k = rt_btree_handle_key(tree, h);
-            let v = rt_btree_handle_val(tree, h);
-            rt_btree_remove(tree, k);
-            Option::Some((k, v))
-        }
-    }
-}
-
-pub fn BTreeMap::pop_max(self: &BTreeMap) -> Option<(U64, U64)> {
-    match self {
-        BTreeMap(tree) => {
-            let h = rt_btree_seek(tree, 0, 1);
-            if h == 18446744073709551615u64 { return Option::None; }
-            let k = rt_btree_handle_key(tree, h);
-            let v = rt_btree_handle_val(tree, h);
-            rt_btree_remove(tree, k);
-            Option::Some((k, v))
-        }
-    }
-}
-
-pub fn BTreeMap::min_key(self: &BTreeMap, fallback: U64) -> U64 {
-    match self {
-        BTreeMap(tree) => {
-            let h = rt_btree_seek(tree, 0, 0);
-            if h == 18446744073709551615u64 { fallback } else { rt_btree_handle_key(tree, h) }
-        }
-    }
-}
-
-pub fn BTreeMap::max_key(self: &BTreeMap, fallback: U64) -> U64 {
-    match self {
-        BTreeMap(tree) => {
-            let h = rt_btree_seek(tree, 0, 1);
-            if h == 18446744073709551615u64 { fallback } else { rt_btree_handle_key(tree, h) }
-        }
-    }
-}
-
-pub fn BTreeMap::pop_min_key(self: &BTreeMap, fallback: U64) -> U64 {
-    match self {
-        BTreeMap(tree) => {
-            let h = rt_btree_seek(tree, 0, 0);
-            if h == 18446744073709551615u64 { return fallback; }
-            let k = rt_btree_handle_key(tree, h);
-            rt_btree_remove(tree, k);
-            k
-        }
-    }
-}
-
-pub fn BTreeMap::pop_max_key(self: &BTreeMap, fallback: U64) -> U64 {
-    match self {
-        BTreeMap(tree) => {
-            let h = rt_btree_seek(tree, 0, 1);
-            if h == 18446744073709551615u64 { return fallback; }
-            let k = rt_btree_handle_key(tree, h);
-            rt_btree_remove(tree, k);
-            k
-        }
-    }
-}
-
-pub fn BTreeMap::lower_key(self: &BTreeMap, key: U64, fallback: U64) -> U64 {
-    match self {
-        BTreeMap(tree) => {
-            let h = rt_btree_seek(tree, key, 2);
-            if h == 18446744073709551615u64 { fallback } else { rt_btree_handle_key(tree, h) }
-        }
-    }
-}
-
-pub fn BTreeMap::upper_key(self: &BTreeMap, key: U64, fallback: U64) -> U64 {
-    match self {
-        BTreeMap(tree) => {
-            let h = rt_btree_seek(tree, key, 3);
-            if h == 18446744073709551615u64 { fallback } else { rt_btree_handle_key(tree, h) }
-        }
-    }
-}
-
-pub fn BTreeMap::lower_bound(self: &BTreeMap, key: U64) -> Option<(U64, U64)> {
-    match self {
-        BTreeMap(tree) => {
-            let h = rt_btree_seek(tree, key, 2);
-            if h == 18446744073709551615u64 { return Option::None; }
-            Option::Some((rt_btree_handle_key(tree, h), rt_btree_handle_val(tree, h)))
-        }
-    }
-}
-
-pub fn BTreeMap::upper_bound(self: &BTreeMap, key: U64) -> Option<(U64, U64)> {
-    match self {
-        BTreeMap(tree) => {
-            let h = rt_btree_seek(tree, key, 3);
-            if h == 18446744073709551615u64 { return Option::None; }
-            Option::Some((rt_btree_handle_key(tree, h), rt_btree_handle_val(tree, h)))
-        }
-    }
-}
-
-pub fn BTreeMap::range_keys(self: &BTreeMap, lo: Bound<U64>, hi: Bound<U64>, out_keys: &Array<U64>) -> U32 {
-    match self {
-        BTreeMap(tree) => {
-            let mask = btree_bound_kind(lo) | (btree_bound_kind(hi) << 4);
-            rt_btree_range_keys(tree, mask, btree_bound_val(lo), btree_bound_val(hi), out_keys)
-        }
-    }
-}
-
-pub fn BTreeMap::range_entries(
-    self: &BTreeMap,
-    lo: Bound<U64>,
-    hi: Bound<U64>,
-    out_keys: &Array<U64>,
-    out_vals: &Array<U64>,
+pub fn BTreeMap::range_keys<K: ord, V>(
+    self: &BTreeMap<K, V>,
+    lo: Bound<K>,
+    hi: Bound<K>,
+    out_keys: &Array<K>,
 ) -> U32 {
-    match self {
-        BTreeMap(tree) => {
-            let mask = btree_bound_kind(lo) | (btree_bound_kind(hi) << 4);
-            rt_btree_range_entries(tree, mask, btree_bound_val(lo), btree_bound_val(hi), out_keys, out_vals)
+    if self.len == 0u32 { return 0u32; }
+    let s_node: Array<U32> = [];
+    let s_idx: Array<U32> = [];
+    // Descend to starting position along `lo`.
+    var cur = self.root;
+    while true {
+        let base = cur * BT_NODE_STRIDE;
+        let pos = bt_start_pos(self, cur, lo);
+        s_node.push(cur);
+        s_idx.push(pos);
+        if self.nodes[base + BT_OFF_LEAF] != 0u32 { break; }
+        cur = self.nodes[base + BT_OFF_CHILDREN + pos];
+    }
+    var count = 0u32;
+    while s_node.length > 0u32 {
+        let top = s_node.length - 1u32;
+        let nid = s_node[top];
+        let pos = s_idx[top];
+        let base = nid * BT_NODE_STRIDE;
+        let cnt = self.nodes[base + BT_OFF_COUNT];
+        if pos >= cnt {
+            let _ = s_node.truncate(top);
+            let _ = s_idx.truncate(top);
+            continue;
+        }
+        let eid = self.nodes[base + BT_OFF_ENTRIES + pos];
+        let k = self.keys[eid];
+        if !bt_le_hi(k, hi) { break; }
+        if bt_ge_lo(k, lo) {
+            out_keys.push(k);
+            count = count + 1u32;
+        }
+        s_idx[top] = pos + 1u32;
+        if self.nodes[base + BT_OFF_LEAF] == 0u32 {
+            var c = self.nodes[base + BT_OFF_CHILDREN + pos + 1u32];
+            while true {
+                s_node.push(c);
+                s_idx.push(0u32);
+                if self.nodes[c * BT_NODE_STRIDE + BT_OFF_LEAF] != 0u32 { break; }
+                c = self.nodes[c * BT_NODE_STRIDE + BT_OFF_CHILDREN];
+            }
         }
     }
+    count
+}
+
+pub fn BTreeMap::range_entries<K: ord, V>(
+    self: &BTreeMap<K, V>,
+    lo: Bound<K>,
+    hi: Bound<K>,
+    out_keys: &Array<K>,
+    out_vals: &Array<V>,
+) -> U32 {
+    if self.len == 0u32 { return 0u32; }
+    let s_node: Array<U32> = [];
+    let s_idx: Array<U32> = [];
+    var cur = self.root;
+    while true {
+        let base = cur * BT_NODE_STRIDE;
+        let pos = bt_start_pos(self, cur, lo);
+        s_node.push(cur);
+        s_idx.push(pos);
+        if self.nodes[base + BT_OFF_LEAF] != 0u32 { break; }
+        cur = self.nodes[base + BT_OFF_CHILDREN + pos];
+    }
+    var count = 0u32;
+    while s_node.length > 0u32 {
+        let top = s_node.length - 1u32;
+        let nid = s_node[top];
+        let pos = s_idx[top];
+        let base = nid * BT_NODE_STRIDE;
+        let cnt = self.nodes[base + BT_OFF_COUNT];
+        if pos >= cnt {
+            let _ = s_node.truncate(top);
+            let _ = s_idx.truncate(top);
+            continue;
+        }
+        let eid = self.nodes[base + BT_OFF_ENTRIES + pos];
+        let k = self.keys[eid];
+        if !bt_le_hi(k, hi) { break; }
+        if bt_ge_lo(k, lo) {
+            out_keys.push(k);
+            out_vals.push(self.vals[eid]);
+            count = count + 1u32;
+        }
+        s_idx[top] = pos + 1u32;
+        if self.nodes[base + BT_OFF_LEAF] == 0u32 {
+            var c = self.nodes[base + BT_OFF_CHILDREN + pos + 1u32];
+            while true {
+                s_node.push(c);
+                s_idx.push(0u32);
+                if self.nodes[c * BT_NODE_STRIDE + BT_OFF_LEAF] != 0u32 { break; }
+                c = self.nodes[c * BT_NODE_STRIDE + BT_OFF_CHILDREN];
+            }
+        }
+    }
+    count
 }
 
 // ============================================================================
-// BTreeSet methods
+// BTreeSet<T: ord> methods
 // ============================================================================
 
-pub fn BTreeSet::new() -> BTreeSet {
-    let storage: Array<U64> = [];
-    rt_btree_init(&storage);
-    BTreeSet::BTreeSet(storage)
+pub fn BTreeSet::new<T: ord>() -> BTreeSet<T> {
+    BTreeSet::<T>::{ map: BTreeMap::<T, U8>::new() }
 }
 
-pub fn BTreeSet::len(self: &BTreeSet) -> U32 { match self { BTreeSet(s) => rt_btree_len(s) } }
-pub fn BTreeSet::is_empty(self: &BTreeSet) -> Bool { match self { BTreeSet(s) => rt_btree_len(s) == 0 } }
-pub fn BTreeSet::clear(self: &BTreeSet) -> U32 { match self { BTreeSet(s) => rt_btree_clear(s) } }
-pub fn BTreeSet::add(self: &BTreeSet, key: U64) -> Bool { match self { BTreeSet(s) => rt_btree_put(s, key, 0) } }
-pub fn BTreeSet::contains(self: &BTreeSet, key: U64) -> Bool { match self { BTreeSet(s) => rt_btree_contains(s, key) } }
-pub fn BTreeSet::remove(self: &BTreeSet, key: U64) -> Bool { match self { BTreeSet(s) => rt_btree_remove(s, key) } }
+pub fn BTreeSet::len<T: ord>(self: &BTreeSet<T>) -> U32 { self.map.len() }
+pub fn BTreeSet::is_empty<T: ord>(self: &BTreeSet<T>) -> Bool { self.map.is_empty() }
+pub fn BTreeSet::clear<T: ord>(self: &BTreeSet<T>) -> U32 { self.map.clear() }
+pub fn BTreeSet::add<T: ord>(self: &BTreeSet<T>, key: T) -> Bool { self.map.put(key, 0u8) }
+pub fn BTreeSet::contains<T: ord>(self: &BTreeSet<T>, key: T) -> Bool { self.map.contains(key) }
+pub fn BTreeSet::remove<T: ord>(self: &BTreeSet<T>, key: T) -> Bool { self.map.remove(key) }
 
-pub fn BTreeSet::min(self: &BTreeSet) -> Option<U64> {
-    match self {
-        BTreeSet(set) => {
-            let h = rt_btree_seek(set, 0, 0);
-            if h == 18446744073709551615u64 { Option::None } else { Option::Some(rt_btree_handle_key(set, h)) }
-        }
+pub fn BTreeSet::min<T: ord>(self: &BTreeSet<T>) -> Option<T> {
+    match self.map.min() {
+        Some(e) => Option::Some(e.key)
+        None => Option::None
     }
 }
 
-pub fn BTreeSet::max(self: &BTreeSet) -> Option<U64> {
-    match self {
-        BTreeSet(set) => {
-            let h = rt_btree_seek(set, 0, 1);
-            if h == 18446744073709551615u64 { Option::None } else { Option::Some(rt_btree_handle_key(set, h)) }
-        }
+pub fn BTreeSet::max<T: ord>(self: &BTreeSet<T>) -> Option<T> {
+    match self.map.max() {
+        Some(e) => Option::Some(e.key)
+        None => Option::None
     }
 }
 
-pub fn BTreeSet::pop_min(self: &BTreeSet) -> Option<U64> {
-    match self {
-        BTreeSet(set) => {
-            let h = rt_btree_seek(set, 0, 0);
-            if h == 18446744073709551615u64 { return Option::None; }
-            let k = rt_btree_handle_key(set, h);
-            let _ = rt_btree_remove(set, k);
-            Option::Some(k)
-        }
+pub fn BTreeSet::pop_min<T: ord>(self: &BTreeSet<T>) -> Option<T> {
+    match self.map.pop_min() {
+        Some(e) => Option::Some(e.key)
+        None => Option::None
     }
 }
 
-pub fn BTreeSet::pop_max(self: &BTreeSet) -> Option<U64> {
-    match self {
-        BTreeSet(set) => {
-            let h = rt_btree_seek(set, 0, 1);
-            if h == 18446744073709551615u64 { return Option::None; }
-            let k = rt_btree_handle_key(set, h);
-            let _ = rt_btree_remove(set, k);
-            Option::Some(k)
-        }
+pub fn BTreeSet::pop_max<T: ord>(self: &BTreeSet<T>) -> Option<T> {
+    match self.map.pop_max() {
+        Some(e) => Option::Some(e.key)
+        None => Option::None
     }
 }
 
-pub fn BTreeSet::lower_bound(self: &BTreeSet, key: U64) -> Option<U64> {
-    match self {
-        BTreeSet(set) => {
-            let h = rt_btree_seek(set, key, 2);
-            if h == 18446744073709551615u64 { Option::None } else { Option::Some(rt_btree_handle_key(set, h)) }
-        }
+pub fn BTreeSet::lower_bound<T: ord>(self: &BTreeSet<T>, key: T) -> Option<T> {
+    match self.map.lower_bound(key) {
+        Some(e) => Option::Some(e.key)
+        None => Option::None
     }
 }
 
-pub fn BTreeSet::upper_bound(self: &BTreeSet, key: U64) -> Option<U64> {
-    match self {
-        BTreeSet(set) => {
-            let h = rt_btree_seek(set, key, 3);
-            if h == 18446744073709551615u64 { Option::None } else { Option::Some(rt_btree_handle_key(set, h)) }
-        }
+pub fn BTreeSet::upper_bound<T: ord>(self: &BTreeSet<T>, key: T) -> Option<T> {
+    match self.map.upper_bound(key) {
+        Some(e) => Option::Some(e.key)
+        None => Option::None
     }
 }
 
-pub fn BTreeSet::range(self: &BTreeSet, lo: Bound<U64>, hi: Bound<U64>, out_keys: &Array<U64>) -> U32 {
-    match self {
-        BTreeSet(set) => {
-            let mask = btree_bound_kind(lo) | (btree_bound_kind(hi) << 4);
-            rt_btree_range_keys(set, mask, btree_bound_val(lo), btree_bound_val(hi), out_keys)
-        }
-    }
+pub fn BTreeSet::range<T: ord>(self: &BTreeSet<T>, lo: Bound<T>, hi: Bound<T>, out: &Array<T>) -> U32 {
+    self.map.range_keys(lo, hi, out)
 }
