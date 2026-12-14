@@ -17,11 +17,11 @@ You can also declare stdlib modules explicitly in `dew.json` (transitive depende
 }
 ```
 
-Pass `--no-auto-stdlib` to opt out of symbol-based auto-resolution, or set `DEW_STDLIB_DIR` to override the stdlib directory. Target-specific raw Wasm ABI files (`wasi.dew`, `facet.dew`), `option.dew` (already in the compiler prelude), and low-level `unsafe`/opaque systems modules (`ptr.dew`, `addr.dew`, `slice.dew`, `atomic.dew`, `alloc_foundation.dew`) are never auto-included—list them explicitly in `dew.json` `"stdlib"` or on the CLI when needed. Modules that collide with a top-level declaration in your own sources (or `freestanding;` units) are skipped automatically. When invoking `dewdrop` directly (or passing explicit `stdlib/*.dew` paths alongside your sources), all declarations continue to share one flat package scope and explicit stdlib paths are deduplicated cleanly.
+Pass `--no-auto-stdlib` to opt out of symbol-based auto-resolution, or set `DEW_STDLIB_DIR` to override the stdlib directory. Target-specific raw Wasm ABI files (`wasi.dew`, `facet.dew`) and low-level `unsafe`/opaque systems modules (`ptr.dew`, `addr.dew`, `slice.dew`, `atomic.dew`, `alloc_foundation.dew`) are never auto-included—list them explicitly in `dew.json` `"stdlib"` or on the CLI when needed. Modules that collide with a top-level declaration in your own sources (or `freestanding;` units) are skipped automatically. When invoking `dewdrop` directly (or passing explicit `stdlib/*.dew` paths alongside your sources), all declarations continue to share one flat package scope and explicit stdlib paths are deduplicated cleanly.
 
 The machine-readable module and symbol table lives in `stdlib/manifest.json` (generated and checked with `python3 scripts/generate_stdlib_manifest.py --check` or `just check-stdlib-manifest`).
 
-Most stdlib modules (54 of 55 auto-resolved modules) provide type-namespaced functions and methods (e.g. `Array::reverse`, `String::starts_with`, `Option::unwrap_or`, `F64::sqrt`, `F32::parse`, `Duration::from_secs`, `Instant::now`, `OpenFlags::write`, `ProcFlags::none`, `ByteSpan::new`, `Crc32::new`, `Fnv1a64::new`, `Adler32::new`, `SplitMix64::new`, `ParsedUrl::parse`, `Command::new`, `BinBuf::new`, `BinReader::new`, `PathBuf::new`, `LineScanner::new`, `CsvReader::default`, `CsvWriter::default`, `Utf8Iter::new`, `HeaderIter::new`, `JsonDoc::parse`, `JsonState::new`, `Base64::encode`, `Hex::encode`, `Env::exe`, `Platform::os`, `Glob::matches`, `Uuid::parse`, `HashMap::new`, `Flags::new`, `YamlDoc::new`, `TomlDoc::new`, `Fmt::bytes`, `Logger::default`, `Regex::new`, `Diff::lines`, `Stats::mean`). Concrete `struct`/`enum`/`pub opaque` types—including **every array-backed type in the standard library**—support direct dot-call syntax (`m.put(k, v)`, `file.read(...)`, `uuid.format(&out)`, `d.as_secs()`, `flags.create().truncate()`, `w.write_u32_le(...)`, `p.push("src")`, `re.compile(...)`, `doc.parse(&src)`, `logger.format_into(...)`, `op.is_insert()`) with automatic `T` ↔ `&T` value/ref aliasing. Auto-resolution in `dew` and the LSP triggers on qualified `Type::method` calls and stdlib-declared type names; bare dot-calls on prelude/built-in types (such as `xs.reverse()` or `opt.unwrap_or(...)`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
+Most stdlib modules (55 of 56 auto-resolved modules) provide type-namespaced functions and methods (e.g. `Array::reverse`, `String::starts_with`, `Option::unwrap_or`, `F64::sqrt`, `F32::parse`, `Duration::from_secs`, `Instant::now`, `OpenFlags::write`, `ProcFlags::none`, `ByteSpan::new`, `Crc32::new`, `Fnv1a64::new`, `Adler32::new`, `SplitMix64::new`, `ParsedUrl::parse`, `Command::new`, `BinBuf::new`, `BinReader::new`, `PathBuf::new`, `LineScanner::new`, `CsvReader::default`, `CsvWriter::default`, `Utf8Iter::new`, `HeaderIter::new`, `JsonDoc::parse`, `JsonState::new`, `Base64::encode`, `Hex::encode`, `Env::exe`, `Platform::os`, `Glob::matches`, `Uuid::parse`, `HashMap::new`, `Flags::new`, `YamlDoc::new`, `TomlDoc::new`, `Fmt::bytes`, `Logger::default`, `Regex::new`, `Diff::lines`, `Stats::mean`). Concrete `struct`/`enum`/`pub opaque` types—including **every array-backed type in the standard library**—support direct dot-call syntax (`m.put(k, v)`, `file.read(...)`, `uuid.format(&out)`, `d.as_secs()`, `flags.create().truncate()`, `w.write_u32_le(...)`, `p.push("src")`, `re.compile(...)`, `doc.parse(&src)`, `logger.format_into(...)`, `op.is_insert()`) with automatic `T` ↔ `&T` value/ref aliasing. Auto-resolution in `dew` and the LSP triggers on qualified `Type::method` calls and stdlib-declared type names; bare dot-calls on prelude/built-in types (such as `xs.reverse()` or `opt.unwrap_or(...)`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
 
 **Nominal opaque newtypes vs. transparent lane aliases in `stdlib/`:**
 - **Every array-backed stdlib type is a zero-overhead `pub opaque enum` thin newtype** exposing only static constructors (`Type::new(...)`, `Type::with_capacity(...)`, `Type::from_*`) and dot-call methods (`self: &Type`):
@@ -40,7 +40,14 @@ Most stdlib modules (54 of 55 auto-resolved modules) provide type-namespaced fun
   2-digit LUT decimal/hex/binary/arbitrary-radix integer formatters
   (`U8`/`I8`/`U16`/`I16`/`U32`/`I32`/`U64`/`I64`), checked/saturating integer
   arithmetic, and `u64_mul_hi`.
-- `option.dew`: an optional explicit declaration of the prelude's `Option<T>`.
+- `option.dew`: standalone, zero-dependency combinators and `Option::*` /
+  dot-call methods for the compiler prelude's `Option<T>`: portable
+  `is_some`/`is_none`, `unwrap`/`unwrap_or`, `ok_or`, `and`/`or`/`xor`,
+  `from_bool`/`keep_if`, `flatten`, `zip`, and `transpose`, plus `#feature`-gated
+  native `fn_ptr` combinators (`map`, `map_or`, `map_or_else`, `filter`,
+  `unwrap_or_else`, `ok_or_else`, `is_some_and`, `is_none_or`, `zip_with`,
+  `inspect`). Prelude-only `Option::Some`/`Option::None` pulls zero stdlib
+  modules.
 - `arrays.dew`: by-reference (`&Array<t>`) extend, repeat, fill, copy,
   range-copy, reverse, scalar linear search, and `truncate`/`clear`/`pop`/
   `swap_remove`/`reserve` helpers for growable integer and native `F32`/`F64`
@@ -343,8 +350,8 @@ kernels (`runtime/checked/collections_*.dew`):
 - `types.dew`: Core algebraic enums (`Ordering`, `Either<l, r>`,
   `ControlFlow<b, c>`, `Bound<t>`, `EntryState<v>`, `SearchResult`,
   `CollectionError`, `IoError`, `Poll<t>`, `Range<t>`), numeric comparisons and
-  clamps, and zero-overhead generic combinators for `Option`, `Result`,
-  `Either`, and `ControlFlow`.
+  clamps, and zero-overhead generic combinators for `Result`, `Either`, and
+  `ControlFlow` (see `option.dew` for `Option<T>` combinators).
 - `swar.dew`: Pure register-parallel `Swar32` (4xU8 / 2xU16) and `Swar64`
   (8xU8 / 4xU16 / 2xU32) lane operations (`splat`, `extract`, `replace`, `add`,
   `sub`, `eq`, `bitmask`, `find_zero`, `find_byte`, `popcnt`, `ctz`) portable

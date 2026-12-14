@@ -1293,6 +1293,44 @@ async function testStdlibAutoResolutionLsp() {
       });
       assert.equal(ioCheck.files.length, 3, `Opening stdlib/io.dew should scope to 3 closure files (bytes, types, io), got ${JSON.stringify(ioCheck.files)}`);
 
+      // stdlib/option.dew opened directly has 0 diagnostics, and auto-resolved Option::* provides hover + completions
+      const optStdPath = path.join(REPO_ROOT, 'stdlib', 'option.dew');
+      const optStdUri = pathToFileURL(optStdPath).href;
+      client.clearNotifications();
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: optStdUri, languageId: 'dew', version: 1, text: fs.readFileSync(optStdPath, 'utf8') },
+      });
+      assert.deepEqual(await client.waitForDiagnostics(optStdUri), [], 'stdlib/option.dew opened directly should have 0 diagnostics');
+
+      const optUserPath = path.join(tmpDir, 'opt_user.dew');
+      const optUserUri = pathToFileURL(optUserPath).href;
+      const optUserSrc = [
+        'pub fn main() -> I32 {',
+        '    let nested: Option<Option<U32>> = Option::Some(Option::Some(42u32));',
+        '    let v = Option::flatten(nested).unwrap_or(0u32);',
+        '    let _ = Option::',
+        '    if v == 42u32 { 0 } else { 1 }',
+        '}',
+        '',
+      ].join('\n');
+      fs.writeFileSync(optUserPath, optUserSrc, 'utf8');
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: optUserUri, languageId: 'dew', version: 1, text: optUserSrc },
+      });
+      const optHover = await client.request('textDocument/hover', {
+        textDocument: { uri: optUserUri },
+        position: { line: 1, character: 18 },
+      });
+      assert.ok(optHover && /stdlib\/option\.dew/.test(optHover.contents.value), `Expected Option hover to reference stdlib/option.dew, got: ${JSON.stringify(optHover)}`);
+      const optComp = await client.request('textDocument/completion', {
+        textDocument: { uri: optUserUri },
+        position: { line: 3, character: 20 },
+      });
+      const optLabels = new Set((optComp.items || optComp).map((item) => item.label));
+      for (const expected of ['Some', 'None', 'flatten', 'unwrap_or', 'transpose']) {
+        assert.ok(optLabels.has(expected), `Expected Option:: completion to include ${expected}, got: ${[...optLabels].join(', ')}`);
+      }
+
       // dew.json "stdlib": ["btree"]
       client.clearNotifications();
       client.notify('textDocument/didOpen', {

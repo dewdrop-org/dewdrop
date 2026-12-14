@@ -122,6 +122,8 @@ fn safe_div(a: U32, b: U32) -> Option<U32> {
 
 *(If you declare your own top-level `Option` or `Result`, your declaration shadows the prelude throughout the package.)*
 
+For combinators and dot-call methods on `Option<T>` (`Option::unwrap_or`, `Option::ok_or`, `Option::and`, `Option::or`, `Option::xor`, `Option::from_bool`, `Option::keep_if`, `Option::flatten`, `Option::zip`, `Option::transpose`, plus native `fn_ptr` helpers like `Option::map` and `Option::filter`), see [`stdlib/option.dew`](05-stdlib-handbook.md#optiont-combinators-stdliboptiondew) (auto-resolved whenever you reference `Option::*` or `option_*`).
+
 ### Recursive Enums
 
 Enums can reference themselves—directly or mutually through a struct—to represent linked lists, trees, and ASTs:

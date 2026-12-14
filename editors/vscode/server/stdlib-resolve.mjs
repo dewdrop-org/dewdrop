@@ -265,12 +265,18 @@ function explicitStdlibStem(fsPath, stdlibDir, modules) {
   return null;
 }
 
+function symCollides(sym, occupiedDecls) {
+  if (occupiedDecls.has(sym)) return true;
+  const sep = sym.indexOf('::');
+  return sep > 0 && occupiedDecls.has(sym.slice(0, sep));
+}
+
 function tryAddStdlibModules(missing, stdlibDir, modules, selected, orderedToAdd, occupiedDecls) {
   for (const m of missing) {
     const minfo = modules[m];
     if (!minfo || !fs.existsSync(path.join(stdlibDir, `${m}.dew`))) return;
     for (const sym of [...minfo.exports, ...minfo.private_decls]) {
-      if (occupiedDecls.has(sym)) return;
+      if (symCollides(sym, occupiedDecls)) return;
     }
   }
   for (const m of missing) {

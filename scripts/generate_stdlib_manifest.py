@@ -19,19 +19,18 @@ ROOT = Path(__file__).resolve().parents[1]
 STDLIB_DIR = ROOT / "stdlib"
 MANIFEST_PATH = STDLIB_DIR / "manifest.json"
 
-# Target-specific raw ABI / prelude-duplicate modules whose top-level names conflict with
-# portable stdlib modules (`args_get`) or the compiler prelude (`Option`).
-CONFLICTING_ABI_MODULES = frozenset({"wasi", "facet", "option"})
+# Target-specific raw ABI modules whose top-level names conflict with
+# portable stdlib modules (`args_get`).
+CONFLICTING_ABI_MODULES = frozenset({"wasi", "facet"})
 
 # Modules that must NEVER be auto-included into flat root scope:
-# - wasi, facet, option: raw target ABI / prelude duplicates
+# - wasi, facet: raw target ABI modules
 # - addr, ptr, slice, atomic, alloc_foundation: low-level unsafe/opaque systems modules
 #   whose opaque boundaries and native-only atomics require explicit opt-in.
 # All remain valid when listed explicitly in dew.json `"stdlib"` or passed on the CLI.
 NON_AUTO_MODULES = frozenset({
     "wasi",
     "facet",
-    "option",
     "addr",
     "ptr",
     "slice",
@@ -55,6 +54,10 @@ _TOKEN_RE = re.compile(r"[0-9][0-9A-Za-z_]*(?:\.[0-9][0-9A-Za-z_]*)?|[A-Za-z_][A
 _DECL_MODIFIERS = frozenset({"pub", "local", "opaque", "recursive", "unsafe", "extern"})
 _DECL_KINDS = frozenset({"fn", "struct", "enum", "type", "const", "static"})
 _BINDING_PREV = frozenset({"let", "var", "fn", "struct", "enum", "type", "const", "static"})
+
+
+def _is_ident(tok: str) -> bool:
+    return bool(tok) and (tok[0].isalpha() or tok[0] == "_")
 
 
 def _is_internal_extern(name: str) -> bool:
@@ -145,8 +148,8 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], list[str], se
                     depth += 1
                     i = k + 1
                     continue
-                if k < n and tokens[k] in ("fn", "static") and k + 1 < n:
-                    if tokens[k] == "fn" and k + 3 < n and tokens[k + 2] == "::":
+                if k < n and tokens[k] in ("fn", "static") and k + 1 < n and _is_ident(tokens[k + 1]):
+                    if tokens[k] == "fn" and k + 3 < n and tokens[k + 2] == "::" and _is_ident(tokens[k + 3]):
                         name = f"{tokens[k + 1]}::{tokens[k + 3]}"
                         step = 4
                     else:
@@ -167,9 +170,9 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], list[str], se
                     elif tokens[j] == "local":
                         is_local = True
                     j += 1
-                if j < n and tokens[j] in _DECL_KINDS and j + 1 < n:
+                if j < n and tokens[j] in _DECL_KINDS and j + 1 < n and _is_ident(tokens[j + 1]):
                     kind = tokens[j]
-                    if kind == "fn" and j + 3 < n and tokens[j + 2] == "::":
+                    if kind == "fn" and j + 3 < n and tokens[j + 2] == "::" and _is_ident(tokens[j + 3]):
                         name = f"{tokens[j + 1]}::{tokens[j + 3]}"
                         step = 4
                     else:
@@ -183,8 +186,8 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], list[str], se
                             exports.add(name)
                     i = j + step
                     continue
-            elif tok in _DECL_KINDS and i + 1 < n:
-                if tok == "fn" and i + 3 < n and tokens[i + 2] == "::":
+            elif tok in _DECL_KINDS and i + 1 < n and _is_ident(tokens[i + 1]):
+                if tok == "fn" and i + 3 < n and tokens[i + 2] == "::" and _is_ident(tokens[i + 3]):
                     name = f"{tokens[i + 1]}::{tokens[i + 3]}"
                     step = 4
                 else:

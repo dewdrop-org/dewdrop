@@ -611,7 +611,7 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
                     "}\n"
                 ),
             },
-            ["arrays", "bytes", "math", "numbers", "types"],
+            ["arrays", "bytes", "math", "numbers", "option"],
             {},
         ),
         (
@@ -863,6 +863,35 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
                     "pub fn main() -> I32 {\n"
                     "    let x: Option<I32> = Option::Some(0);\n"
                     "    match x { Option::Some(v) => v; Option::None => 1; }\n"
+                    "}\n"
+                ),
+            },
+            [],
+            {},
+        ),
+        (
+            "option.dew auto-resolves standalone without pulling types.dew",
+            {
+                "main.dew": (
+                    "pub fn main() -> I32 {\n"
+                    "    let nested: Option<Option<U32>> = Option::Some(Option::Some(42u32));\n"
+                    "    let flat = Option::flatten(nested);\n"
+                    "    if option_unwrap_or(flat, 0u32) == 42u32 { 0 } else { 1 }\n"
+                    "}\n"
+                ),
+            },
+            ["option"],
+            {},
+        ),
+        (
+            "user-shadowed enum Option blocks option.dew auto-resolution",
+            {
+                "main.dew": (
+                    "enum Option<t> { Custom(t) }\n"
+                    "pub fn main() -> I32 {\n"
+                    "    let x: Option<I32> = Option::Custom(0);\n"
+                    "    let _ = Option::is_some;\n"
+                    "    match x { Option::Custom(v) => v }\n"
                     "}\n"
                 ),
             },
