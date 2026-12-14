@@ -51,7 +51,7 @@ def check(archive: Path, work: Path) -> None:
         result = subprocess.run([*installer, candidate], cwd=work, capture_output=True)
         if result.returncode == 0 or (install / compiler).read_bytes() != original:
             raise AssertionError(f"{name}: failed to retain the previous compiler")
-        if not subprocess.check_output([install / compiler, "-Dtarget=wasm32-wasi", source]).startswith(b"\0asm"):
+        if not subprocess.check_output([install / compiler, "--target=wasm32-wasi", source]).startswith(b"\0asm"):
             raise AssertionError(f"{name}: restored compiler did not compile")
     if not windows:
         check_unix_checksum_fail_closed(work)

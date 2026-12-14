@@ -40,7 +40,7 @@ def check_cases(compiler, work):
         "}\n",
         encoding="utf-8",
     )
-    res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", single)
+    res = run_compiler(compiler, "--target=x86_64", "--os=linux", single)
     want = expected_snippet(
         "dewdrop: `missing_ident` is not defined",
         f"{single}:3:13",
@@ -59,7 +59,7 @@ def check_cases(compiler, work):
     file_b = work / "part_b.dew"
     file_a.write_text("fn ok() -> U32 { 7 }\n", encoding="utf-8")
     file_b.write_text("pub fn main() -> U32 {\n    ok() + nope\n}\n", encoding="utf-8")
-    res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", file_a, file_b)
+    res = run_compiler(compiler, "--target=x86_64", "--os=linux", file_a, file_b)
     want = expected_snippet(
         "dewdrop: `nope` is not defined",
         f"{file_b}:2:12",
@@ -72,7 +72,7 @@ def check_cases(compiler, work):
         raise AssertionError(f"multi-file mismatch:\ngot:  {res.stderr!r}\nwant: {want!r}")
 
     # 3. Seekable stdin uses <stdin> as the location path.
-    res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", stdin_path=single)
+    res = run_compiler(compiler, "--target=x86_64", "--os=linux", stdin_path=single)
     want = expected_snippet(
         "dewdrop: `missing_ident` is not defined",
         "<stdin>:3:13",
@@ -87,7 +87,7 @@ def check_cases(compiler, work):
     # 4. CRLF line endings, leading tab, and multibyte UTF-8 scalar column alignment.
     tricky = work / "tricky.dew"
     tricky.write_bytes(b"pub fn main() -> U32 {\r\n\tlet s = \"h\xc3\xa9llo\"; bad_name\r\n}\r\n")
-    res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", tricky)
+    res = run_compiler(compiler, "--target=x86_64", "--os=linux", tricky)
     want = expected_snippet(
         "dewdrop: `bad_name` is not defined",
         f"{tricky}:2:19",
@@ -104,7 +104,7 @@ def check_cases(compiler, work):
     # 5. Bare CR line endings.
     bare_cr = work / "bare_cr.dew"
     bare_cr.write_bytes(b"fn a() -> U32 { 1 }\rpub fn main() -> U32 { nope }\r")
-    res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", bare_cr)
+    res = run_compiler(compiler, "--target=x86_64", "--os=linux", bare_cr)
     want = expected_snippet(
         "dewdrop: `nope` is not defined",
         f"{bare_cr}:2:24",
@@ -119,7 +119,7 @@ def check_cases(compiler, work):
     # 6. EOF without trailing newline (unclosed '{').
     eof_file = work / "eof.dew"
     eof_file.write_text("pub fn main() -> U32 {", encoding="utf-8")
-    res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", eof_file)
+    res = run_compiler(compiler, "--target=x86_64", "--os=linux", eof_file)
     want = expected_snippet(
         "dewdrop: unclosed '{'",
         f"{eof_file}:1:23",
@@ -140,7 +140,7 @@ def check_cases(compiler, work):
         + "}\n",
         encoding="utf-8",
     )
-    res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", large)
+    res = run_compiler(compiler, "--target=x86_64", "--os=linux", large)
     want = expected_snippet(
         "dewdrop: `unknown_large` is not defined",
         f"{large}:3202:17",
@@ -157,7 +157,7 @@ def check_cases(compiler, work):
     prefix = "pub fn main() -> U32 { /* " + ("a" * 2400) + " */ "
     long_line = prefix + "bad_long }"
     long_line_file.write_text(long_line + "\n", encoding="utf-8")
-    res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", long_line_file)
+    res = run_compiler(compiler, "--target=x86_64", "--os=linux", long_line_file)
     want = expected_snippet(
         "dewdrop: `bad_long` is not defined",
         f"{long_line_file}:1:{len(prefix) + 1}",
@@ -176,7 +176,7 @@ def check_cases(compiler, work):
         "export fn entry(n: U32, d: U32) -> U32 { n / d }\n",
         encoding="utf-8",
     )
-    res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", freestanding)
+    res = run_compiler(compiler, "--target=x86_64", "--os=linux", freestanding)
     want = expected_snippet(
         "dewdrop: implicit checked-runtime dependency: numeric_trap",
         f"{freestanding}:2:41",
@@ -195,7 +195,7 @@ def check_cases(compiler, work):
         "}\n",
         encoding="utf-8",
     )
-    res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", warn_file)
+    res = run_compiler(compiler, "--target=x86_64", "--os=linux", warn_file)
     want = expected_snippet(
         "dewdrop: warning: Too many arguments for your chosen target will cause function arguments to spill. "
         "Please consider using up to 6 parameters for this function",
@@ -278,7 +278,7 @@ def check_cases(compiler, work):
     for name, src, header, line_no, col_no, line_text, pad, carets in extra_cases:
         p = work / name
         p.write_text(src, encoding="utf-8")
-        res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", p)
+        res = run_compiler(compiler, "--target=x86_64", "--os=linux", p)
         want = expected_snippet(header, f"{p}:{line_no}:{col_no}", line_no, line_text, pad, carets)
         if res.returncode != 1 or res.stdout or res.stderr != want:
             raise AssertionError(f"{name} mismatch:\ngot:  {res.stderr!r}\nwant: {want!r}")
@@ -288,7 +288,7 @@ def check_cases(compiler, work):
     loc_b = work / "local_b.dew"
     loc_a.write_text("local fn hidden() -> U32 { 7 }\n", encoding="utf-8")
     loc_b.write_text("pub fn main() -> U32 {\n    hidden()\n}\n", encoding="utf-8")
-    res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", loc_a, loc_b)
+    res = run_compiler(compiler, "--target=x86_64", "--os=linux", loc_a, loc_b)
     want = expected_snippet(
         "dewdrop: `hidden` is local to another file",
         f"{loc_b}:2:5",
@@ -302,24 +302,24 @@ def check_cases(compiler, work):
 
     # 12. Unsupported SIMD operand/type combinations must be rejected rather than silently miscompiled.
     invalid_simd_cases = (
-        ("f16_cmpeq.dew", "-Dtarget=x86_64", "export fn f(a: F16x8, b: F16x8) -> F16x8 { simd_cmpeq(a, b) }\n"),
-        ("f16_lt.dew", "-Dtarget=x86_64", "export fn f(a: F16x8, b: F16x8) -> F16x8 { simd_lt(a, b) }\n"),
-        ("f16_le.dew", "-Dtarget=x86_64", "export fn f(a: F16x8, b: F16x8) -> F16x8 { simd_le(a, b) }\n"),
-        ("f16_cmpeq_fp16.dew", "-Dtarget=x86_64-fp16", "export fn f(a: F16x8, b: F16x8) -> F16x8 { simd_cmpeq(a, b) }\n"),
-        ("v128_cmpeq.dew", "-Dtarget=x86_64", "export fn f(a: V128, b: V128) -> V128 { simd_cmpeq(a, b) }\n"),
-        ("v128_lt.dew", "-Dtarget=x86_64", "export fn f(a: V128, b: V128) -> V128 { simd_lt(a, b) }\n"),
-        ("v128_le.dew", "-Dtarget=x86_64", "export fn f(a: V128, b: V128) -> V128 { simd_le(a, b) }\n"),
-        ("v128_movemask.dew", "-Dtarget=x86_64", "export fn f(a: V128) -> U32 { simd_movemask(a) }\n"),
-        ("f32x4_shl.dew", "-Dtarget=x86_64", "export fn f(a: F32x4) -> F32x4 { simd_shl(a, 1) }\n"),
-        ("f64x2_shr.dew", "-Dtarget=x86_64", "export fn f(a: F64x2) -> F64x2 { simd_shr(a, 1) }\n"),
-        ("f64x4_rotl.dew", "-Dtarget=x86_64", "export fn f(a: F64x4) -> F64x4 { simd_rotl(a, 1) }\n"),
-        ("tuple_unit_first.dew", "-Dtarget=x86_64", "fn f(x: U32) -> (U32, U32) { var y = x; (if x > 0u32 { y = 1u32; }, y) }\npub fn main() -> U32 { let (a, b) = f(1u32); a + b }\n"),
-        ("tuple_unit_second.dew", "-Dtarget=x86_64", "fn f(x: U32) -> (U32, U32) { var y = x; (y, if x > 0u32 { y = 1u32; }) }\npub fn main() -> U32 { let (a, b) = f(1u32); a + b }\n"),
+        ("f16_cmpeq.dew", "--target=x86_64", "export fn f(a: F16x8, b: F16x8) -> F16x8 { simd_cmpeq(a, b) }\n"),
+        ("f16_lt.dew", "--target=x86_64", "export fn f(a: F16x8, b: F16x8) -> F16x8 { simd_lt(a, b) }\n"),
+        ("f16_le.dew", "--target=x86_64", "export fn f(a: F16x8, b: F16x8) -> F16x8 { simd_le(a, b) }\n"),
+        ("f16_cmpeq_fp16.dew", "--target=x86_64-fp16", "export fn f(a: F16x8, b: F16x8) -> F16x8 { simd_cmpeq(a, b) }\n"),
+        ("v128_cmpeq.dew", "--target=x86_64", "export fn f(a: V128, b: V128) -> V128 { simd_cmpeq(a, b) }\n"),
+        ("v128_lt.dew", "--target=x86_64", "export fn f(a: V128, b: V128) -> V128 { simd_lt(a, b) }\n"),
+        ("v128_le.dew", "--target=x86_64", "export fn f(a: V128, b: V128) -> V128 { simd_le(a, b) }\n"),
+        ("v128_movemask.dew", "--target=x86_64", "export fn f(a: V128) -> U32 { simd_movemask(a) }\n"),
+        ("f32x4_shl.dew", "--target=x86_64", "export fn f(a: F32x4) -> F32x4 { simd_shl(a, 1) }\n"),
+        ("f64x2_shr.dew", "--target=x86_64", "export fn f(a: F64x2) -> F64x2 { simd_shr(a, 1) }\n"),
+        ("f64x4_rotl.dew", "--target=x86_64", "export fn f(a: F64x4) -> F64x4 { simd_rotl(a, 1) }\n"),
+        ("tuple_unit_first.dew", "--target=x86_64", "fn f(x: U32) -> (U32, U32) { var y = x; (if x > 0u32 { y = 1u32; }, y) }\npub fn main() -> U32 { let (a, b) = f(1u32); a + b }\n"),
+        ("tuple_unit_second.dew", "--target=x86_64", "fn f(x: U32) -> (U32, U32) { var y = x; (y, if x > 0u32 { y = 1u32; }) }\npub fn main() -> U32 { let (a, b) = f(1u32); a + b }\n"),
     )
     for name, target_flag, src in invalid_simd_cases:
         p = work / name
         p.write_text(src, encoding="utf-8")
-        res = run_compiler(compiler, target_flag, "-Dos=linux", p)
+        res = run_compiler(compiler, target_flag, "--os=linux", p)
         if res.returncode != 1 or res.stdout or not res.stderr:
             raise AssertionError(
                 f"{name} ({target_flag}) should fail cleanly, got rc={res.returncode}, "
@@ -339,7 +339,7 @@ def check_rss(compiler, work):
         encoding="utf-8",
     )
     proc = subprocess.run(
-        (measure, compiler, "-Dtarget=x86_64", "-Dos=linux", big),
+        (measure, compiler, "--target=x86_64", "--os=linux", big),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         cwd=ROOT,

@@ -137,13 +137,13 @@ pub fn main() -> U32 {
     )
 
     # 1. Same project (module 0): multi-file construction succeeds.
-    compile_self_host(compiler, ["-Dtarget=x86_64", str(lib_types), str(lib_helper), str(consumer_ok)])
+    compile_self_host(compiler, ["--target=x86_64", str(lib_types), str(lib_helper), str(consumer_ok)])
 
     # 2. Consumer in module 0 + external module with two files sharing `--module lib`: succeeds.
     compile_self_host(
         compiler,
         [
-            "-Dtarget=x86_64",
+            "--target=x86_64",
             str(consumer_ok),
             "--module",
             "lib",
@@ -175,7 +175,7 @@ pub fn main() -> U32 {
         bad_file.write_text(src, encoding="utf-8")
         compile_self_host(
             compiler,
-            ["-Dtarget=x86_64", str(bad_file), "--module", "lib", str(lib_types)],
+            ["--target=x86_64", str(bad_file), "--module", "lib", str(lib_types)],
             expect_ok=False,
         )
 
@@ -183,7 +183,7 @@ pub fn main() -> U32 {
     bad_cross = mod_dir / "bad_newtype_qualified.dew"
     compile_self_host(
         compiler,
-        ["-Dtarget=x86_64", "--module", "a", str(lib_types), "--module", "b", str(bad_cross)],
+        ["--target=x86_64", "--module", "a", str(lib_types), "--module", "b", str(bad_cross)],
         expect_ok=False,
     )
 
@@ -198,7 +198,7 @@ pub fn main() -> U32 {
     ]:
         bad_decl = mod_dir / f"bad_opaque_{kw}.dew"
         bad_decl.write_text(decl, encoding="utf-8")
-        compile_self_host(compiler, ["-Dtarget=x86_64", str(bad_decl)], expect_ok=False)
+        compile_self_host(compiler, ["--target=x86_64", str(bad_decl)], expect_ok=False)
 
     # 6. Automatic dew.json package boundary via `./dew build` and `./dew test`.
     pkg_a = mod_dir / "pkg_a"
@@ -275,7 +275,7 @@ def check_thin_newtype_enums(compiler: pathlib.Path, tmp: pathlib.Path) -> None:
     fixture = ROOT / "fixtures" / "opaque-newtypes.dew"
 
     # 1. Zero-overhead IR check on self-hosted compiler.
-    ir_proc = compile_self_host(compiler, ["--dump-ir", "-Dtarget=x86_64", str(fixture)])
+    ir_proc = compile_self_host(compiler, ["--dump-ir", "--target=x86_64", str(fixture)])
     ir = ir_proc.stdout.decode("utf-8", "replace")
     for fn_name in ("bounce_u64", "add_f64", "guard_nonzero", "nested_unwrap"):
         marker = f"func {fn_name}:"
@@ -289,7 +289,7 @@ def check_thin_newtype_enums(compiler: pathlib.Path, tmp: pathlib.Path) -> None:
 
     # 2. Wasm signature & zero-overhead check via wasm-validate and wasm2wat.
     wasm_out = tmp / "opaque-newtypes.wasm"
-    proc = compile_self_host(compiler, ["-Dtarget=wasm32-unknown", str(fixture)])
+    proc = compile_self_host(compiler, ["--target=wasm32-unknown", str(fixture)])
     wasm_out.write_bytes(proc.stdout)
     run(["wasm-validate", "--enable-all", str(wasm_out)])
     wat = run(["wasm2wat", str(wasm_out)]).stdout.decode("utf-8", "replace")
@@ -300,7 +300,7 @@ def check_thin_newtype_enums(compiler: pathlib.Path, tmp: pathlib.Path) -> None:
 
     # 3. Cross-target compilation + native execution.
     for target in ("x86_64", "aarch64", "riscv64", "wasm32-unknown", "wasm32-wasi", "wasm32-js"):
-        compile_self_host(compiler, [f"-Dtarget={target}", str(fixture)])
+        compile_self_host(compiler, [f"--target={target}", str(fixture)])
 
     native_bin = tmp / "opaque-newtypes-bin"
     run([sys.executable, str(ROOT / "dew"), "build", "--compiler", str(compiler), "-o", str(native_bin), str(fixture)])
@@ -364,9 +364,9 @@ pub fn main() -> U32 {
         encoding="utf-8",
     )
     for target in ("x86_64", "aarch64", "riscv64", "wasm32-unknown", "wasm32-wasi", "wasm32-js"):
-        compile_self_host(compiler, [f"-Dtarget={target}", str(matrix_src)])
+        compile_self_host(compiler, [f"--target={target}", str(matrix_src)])
     for target in ("x86_64", "aarch64", "riscv64"):
-        compile_self_host(compiler, ["--debug-info=full", f"-Dtarget={target}", str(matrix_src)])
+        compile_self_host(compiler, ["--debug-info=full", f"--target={target}", str(matrix_src)])
     matrix_bin = tmp / "matrix-bin"
     run([sys.executable, str(ROOT / "dew"), "build", "--compiler", str(compiler), "-o", str(matrix_bin), str(matrix_src)])
     res = run([str(matrix_bin)], check=False)
@@ -386,7 +386,7 @@ pub fn main() -> U32 {
     for name, src in reject_cases:
         f = tmp / f"reject_{name}.dew"
         f.write_text(src, encoding="utf-8")
-        compile_self_host(compiler, ["-Dtarget=x86_64", str(f)], expect_ok=False)
+        compile_self_host(compiler, ["--target=x86_64", str(f)], expect_ok=False)
 
     # 6. Freestanding thin scalar newtype enum.
     fs_src = tmp / "freestanding_newtype.dew"
@@ -407,9 +407,9 @@ export fn bump(p: Ptr<U64>) -> Ptr<U64> {
 """,
         encoding="utf-8",
     )
-    compile_self_host(compiler, ["-Dtarget=x86_64", str(fs_src)])
+    compile_self_host(compiler, ["--target=x86_64", str(fs_src)])
     fs_wasm = tmp / "fs_self_host.wasm"
-    fs_wasm.write_bytes(compile_self_host(compiler, ["-Dtarget=wasm32-unknown", str(fs_src)]).stdout)
+    fs_wasm.write_bytes(compile_self_host(compiler, ["--target=wasm32-unknown", str(fs_src)]).stdout)
     run(["wasm-validate", "--enable-all", str(fs_wasm)])
     fs_wat = run(["wasm2wat", str(fs_wasm)]).stdout.decode("utf-8", "replace")
     assert "(param i64) (result i64)" in fs_wat
@@ -430,9 +430,9 @@ pub fn complete() -> Done {
 """,
         encoding="utf-8",
     )
-    compile_self_host(compiler, ["-Dtarget=x86_64", str(done_src)])
+    compile_self_host(compiler, ["--target=x86_64", str(done_src)])
     done_wasm = tmp / "done_self_host.wasm"
-    done_wasm.write_bytes(compile_self_host(compiler, ["-Dtarget=wasm32-unknown", str(done_src)]).stdout)
+    done_wasm.write_bytes(compile_self_host(compiler, ["--target=wasm32-unknown", str(done_src)]).stdout)
     run(["wasm-validate", "--enable-all", str(done_wasm)])
     done_wat = run(["wasm2wat", str(done_wasm)]).stdout.decode("utf-8", "replace")
     assert '(import "host" "finish"' in done_wat

@@ -13,7 +13,7 @@ FIXTURE = ROOT / "fixtures/proofs/direct-calls.dew"
 
 
 def emit(compiler, source, output):
-    wasm = subprocess.check_output([compiler, "--no-optimize", "-Dtarget=wasm32-unknown", source])
+    wasm = subprocess.check_output([compiler, "--no-optimize", "--target=wasm32-unknown", source])
     output.write_bytes(wasm)
     return output
 

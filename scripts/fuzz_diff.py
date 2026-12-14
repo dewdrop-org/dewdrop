@@ -3,7 +3,7 @@
 
 Generates deterministic, well-typed, terminating Dew programs via `build/dewfuzz`,
 compiles each seed under `--opt=debug` and `--opt=release` with `--verify-ir`,
-`--verify-after-each-pass`, and `-Dclobber=true` (native targets), and asserts
+`--verify-after-each-pass`, and `--verify-clobber` (native targets), and asserts
 exact stdout, stderr, and exit-code parity across:
   - x86_64 (native)
   - aarch64 (qemu-aarch64)
@@ -46,12 +46,12 @@ class BuildConfig:
     clobber: bool
 
     def compiler_flags(self) -> tuple[str, ...]:
-        flags = [f"-Dtarget={self.target}"]
+        flags = [f"--target={self.target}"]
         if self.target != "wasm32-wasi":
-            flags.append("-Dos=linux")
+            flags.append("--os=linux")
         flags.extend((f"--opt={self.opt}", "--verify-ir", "--verify-after-each-pass"))
         if self.clobber:
-            flags.append("-Dclobber=true")
+            flags.append("--verify-clobber")
         return tuple(flags)
 
 
@@ -237,7 +237,7 @@ def build_configs(active_targets: list[str]) -> list[BuildConfig]:
             configs.append(BuildConfig("wasm32-wasi-debug", "wasm32-wasi", "debug", False))
             configs.append(BuildConfig("wasm32-wasi-release", "wasm32-wasi", "release", False))
         else:
-            # On aarch64 and riscv64, -Dclobber=true verifies register clobbers with byte-identical output.
+            # On aarch64 and riscv64, --verify-clobber verifies register clobbers with byte-identical output.
             configs.append(BuildConfig(f"{target}-debug", target, "debug", True))
             configs.append(BuildConfig(f"{target}-release", target, "release", True))
     return configs

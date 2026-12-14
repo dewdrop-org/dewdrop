@@ -4,7 +4,7 @@
 Generates deterministic, well-formed 7-word SSA tapes directly via `build/dewtapefuzz`,
 injects them into the real self-hosted compiler pipeline via `--tape-ir` (bypassing
 `parse_body` / Dew expression & statement parsing), compiles each seed under `--opt=debug`
-and `--opt=release` with `--verify-ir`, `--verify-after-each-pass`, and `-Dclobber=true`,
+and `--opt=release` with `--verify-ir`, `--verify-after-each-pass`, and `--verify-clobber`,
 and asserts exact stdout, stderr, and exit-code parity across:
   - x86_64 (native)
   - aarch64 (qemu-aarch64)
@@ -223,7 +223,7 @@ def check_tape_ir_contract(
         bad_path = cdir / f"bad_{name}.tape.dew"
         bad_path.write_text(text, encoding="utf-8")
         timed_out, rc, out, err = _run_bounded(
-            [str(args.compiler), "--tape-ir", "--verify-ir", "-Dtarget=x86_64", "-Dos=linux", str(bad_path)],
+            [str(args.compiler), "--tape-ir", "--verify-ir", "--target=x86_64", "--os=linux", str(bad_path)],
             timeout=args.timeout,
         )
         if timed_out or rc != 3 or out or b"IR verification failed" not in err or expected_msg not in err:

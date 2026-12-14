@@ -16,12 +16,12 @@ npx @dewlang/cli --help
 
 ```sh
 # Compile Dew source to WebAssembly or native object files
-dew compile -Dtarget=wasm32-wasi -o main.wasm main.dew
-dew compile -Dtarget=x86_64 -Dos=linux -o main.o main.dew
+dew compile --target=wasm32-wasi -o main.wasm main.dew
+dew compile --target=x86_64 --os=linux -o main.o main.dew
 
 # Direct compiler invocation (writes compiled artifact to stdout or -o)
-dewdrop -Dtarget=wasm32-wasi main.dew > main.wasm
-dewdrop -Dtarget=wasm32-wasi -o main.wasm main.dew
+dewdrop --target=wasm32-wasi main.dew > main.wasm
+dewdrop --target=wasm32-wasi -o main.wasm main.dew
 
 # Type-check and validate Dew source without writing output
 dew check main.dew
@@ -42,7 +42,7 @@ import { compile, formatSource, loadLanguageEngine, loadDebuggerEngine } from '@
 
 // Compile in-memory Dew source directly to WebAssembly or native object code
 const result = await compile({
-  args: ['-Dtarget=wasm32-wasi', 'main.dew'],
+  args: ['--target=wasm32-wasi', 'main.dew'],
   files: {
     'main.dew': 'pub fn main() -> U32 { 42 }\n',
   },

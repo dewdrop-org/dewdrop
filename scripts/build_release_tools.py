@@ -75,7 +75,7 @@ def build_linux_tools(
             obj = work / f"{name}.o"
             with obj.open("wb") as stream:
                 proc = subprocess.run(
-                    [str(compiler), f"-Dtarget={arch}", "-Dos=linux", *(str(s) for s in sources)],
+                    [str(compiler), f"--target={arch}", "--os=linux", *(str(s) for s in sources)],
                     cwd=ROOT,
                     stdout=stream,
                     stderr=subprocess.PIPE,
@@ -122,7 +122,7 @@ def build_linux_tools(
             pkg_obj = work / "dewpkg.o"
             with pkg_obj.open("wb") as stream:
                 proc = subprocess.run(
-                    [str(compiler), f"-Dtarget={arch}", "-Dos=linux", *(str(s) for s in pkg_sources)],
+                    [str(compiler), f"--target={arch}", "--os=linux", *(str(s) for s in pkg_sources)],
                     cwd=ROOT,
                     stdout=stream,
                     stderr=subprocess.PIPE,

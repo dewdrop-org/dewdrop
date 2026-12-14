@@ -410,9 +410,9 @@ def main():
         dyn_src = work / "dyn.dew"
         dyn_src.write_text(DYNAMIC_HOST_SOURCE, encoding="utf-8")
 
-        # 1. Build static-ESM wasm-js bundle via `./dew build -Dtarget=wasm-js`
+        # 1. Build static-ESM wasm-js bundle via `./dew build --target=wasm-js`
         subprocess.run(
-            [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm-js",
+            [sys.executable, str(ROOT / "dew"), "build", "--target=wasm-js",
              "--compiler", str(compiler), "-o", str(work / "app.mjs"), str(app_src)],
             cwd=ROOT, check=True,
         )
@@ -420,9 +420,9 @@ def main():
         assert (work / "app.mjs").is_file()
         assert (work / "app.d.ts").is_file()
 
-        # 2. Build dynamic-import wasm-js bundle via `./dew build -Dtarget=wasm32-js`
+        # 2. Build dynamic-import wasm-js bundle via `./dew build --target=wasm32-js`
         subprocess.run(
-            [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm32-js",
+            [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-js",
              "--compiler", str(compiler), "-o", str(work / "dyn.mjs"), str(dyn_src)],
             cwd=ROOT, check=True,
         )
@@ -437,10 +437,10 @@ def main():
         # 4. Verify wasm32-unknown remains raw (no dew.js.abi section, rejects non-scalar extern/export)
         raw_src = work / "raw.dew"
         raw_src.write_text('pub fn add(a: U32, b: U32) -> U32 { a + b }\n', encoding="utf-8")
-        raw_out = subprocess.check_output([str(compiler), "-Dtarget=wasm32-unknown", str(raw_src)])
+        raw_out = subprocess.check_output([str(compiler), "--target=wasm32-unknown", str(raw_src)])
         assert b"dew.js.abi" not in raw_out, "wasm32-unknown must remain raw with no dew.js.abi section"
         bad_raw = subprocess.run(
-            [str(compiler), "-Dtarget=wasm32-unknown", str(app_src)],
+            [str(compiler), "--target=wasm32-unknown", str(app_src)],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
         assert bad_raw.returncode != 0, "wasm32-unknown must still reject non-scalar extern/export ABI"
@@ -460,7 +460,7 @@ def main():
             encoding="utf-8",
         )
         bad_rec_res = subprocess.run(
-            [str(compiler), "-Dtarget=wasm32-js", str(bad_rec)],
+            [str(compiler), "--target=wasm32-js", str(bad_rec)],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
         assert bad_rec_res.returncode != 0, "wasm32-js must reject unsupported Ref<Array<...>> behind recursive back-edge"
@@ -471,7 +471,7 @@ def main():
             encoding="utf-8",
         )
         bad_tag_res = subprocess.run(
-            [str(compiler), "-Dtarget=wasm32-js", str(bad_tag)],
+            [str(compiler), "--target=wasm32-js", str(bad_tag)],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
         assert bad_tag_res.returncode != 0, "wasm32-js must reject named enum fields that collide with its tag discriminator"
@@ -484,7 +484,7 @@ def main():
             encoding="utf-8",
         )
         subprocess.run(
-            [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm32-js",
+            [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-js",
              "--compiler", str(compiler), "-o", str(work / "pub_rec.mjs"), str(pub_rec)],
             cwd=ROOT, check=True,
         )
@@ -498,7 +498,7 @@ def main():
         deep_src = work / "deep_struct.dew"
         deep_src.write_text("\n".join(deep_lines) + "\n", encoding="utf-8")
         subprocess.run(
-            [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm32-js",
+            [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-js",
              "--compiler", str(compiler), "-o", str(work / "deep.mjs"), str(deep_src)],
             cwd=ROOT, check=True,
         )
@@ -515,7 +515,7 @@ def main():
             encoding="utf-8",
         )
         subprocess.run(
-            [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm32-js",
+            [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-js",
              "--compiler", str(compiler), "-o", str(work / "reserved.mjs"), str(reserved_src)],
             cwd=ROOT, check=True,
         )
@@ -539,7 +539,7 @@ def main():
 
         # 9. Regression: link_wasm_js must reject js_out aliasing an input file
         alias_mod = work / "alias_input.mjs"
-        alias_mod.write_bytes(subprocess.check_output([str(compiler), "-Dtarget=wasm32-js", str(reserved_src)]))
+        alias_mod.write_bytes(subprocess.check_output([str(compiler), "--target=wasm32-js", str(reserved_src)]))
         alias_res = subprocess.run(
             [sys.executable, str(ROOT / "scripts/link_wasm_js.py"),
              "--runtime-dew", str(compiler), str(alias_mod), str(alias_mod)],
@@ -553,7 +553,7 @@ def main():
         then_src = work / "then_export.dew"
         then_src.write_text("pub fn then(value: U32) -> U32 { value + 1u32 }\n", encoding="utf-8")
         then_res = subprocess.run(
-            [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm32-js",
+            [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-js",
              "--compiler", str(compiler), "-o", str(work / "then.mjs"), str(then_src)],
             cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
@@ -568,7 +568,7 @@ def main():
             encoding="utf-8",
         )
         namespace_res = subprocess.run(
-            [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm32-js",
+            [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-js",
              "--compiler", str(compiler), "-o", str(work / "namespace.mjs"), str(namespace_src)],
             cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
@@ -584,7 +584,7 @@ def main():
             encoding="utf-8",
         )
         subprocess.run(
-            [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm32-js",
+            [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-js",
              "--compiler", str(compiler), "-o", str(work / "owned_arr.mjs"), str(owned_arr_src)],
             cwd=ROOT, check=True,
         )
@@ -598,7 +598,7 @@ def main():
             encoding="utf-8",
         )
         owned_export_res = subprocess.run(
-            [str(compiler), "-Dtarget=wasm32-js", str(owned_export_src)],
+            [str(compiler), "--target=wasm32-js", str(owned_export_src)],
             cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
         assert owned_export_res.returncode != 0, "wasm32-js must reject export fn taking a struct owning Array<T>"
@@ -628,7 +628,7 @@ def main():
             mjs_out = work / f"dbg_{label}.mjs"
             wasm_out = work / f"dbg_{label}.wasm"
             subprocess.run(
-                [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm32-js",
+                [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-js",
                  "--no-top-level-await", "--compiler", str(compiler), *opt_flags,
                  "-o", str(mjs_out), str(dbg_src)],
                 cwd=ROOT, check=True, timeout=60,
@@ -661,7 +661,7 @@ def main():
         # Also verify Python scripts/link_wasm_js.py reconstructs DWARF identically
         py_obj = work / "dbg_py.obj.wasm"
         py_obj.write_bytes(subprocess.check_output(
-            [str(compiler), "-Dtarget=wasm32-js", "--opt=debug", "--debug-info=full", str(dbg_src)],
+            [str(compiler), "--target=wasm32-js", "--opt=debug", "--debug-info=full", str(dbg_src)],
             cwd=ROOT, timeout=60,
         ))
         py_mjs = work / "dbg_py.mjs"

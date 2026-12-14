@@ -267,7 +267,7 @@ def package(args) -> None:
                     sources = (ROOT / "tooling/dewpkg/sources.txt").read_text().splitlines()
                     obj = work / "dewpkg.o"
                     with obj.open("wb") as stream:
-                        subprocess.run([compiler, f"-Dtarget={native_host_arch()}", "-Dos=linux", *sources],
+                        subprocess.run([compiler, f"--target={native_host_arch()}", "--os=linux", *sources],
                                        cwd=ROOT, stdout=stream, check=True)
                     from native_link import dewlink_command
                     tool = work / pkg_name
@@ -307,7 +307,7 @@ def package(args) -> None:
         if args.wasi:
             command = (args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", binary, source.name)
         else:
-            command = (*args.launcher, binary, "-Dtarget=wasm32-wasi", source)
+            command = (*args.launcher, binary, "--target=wasm32-wasi", source)
         if args.compiler_kind == "bootstrap":
             command = (*command, artifact.name)
         result = subprocess.run(command, cwd=extracted, capture_output=True, timeout=60)

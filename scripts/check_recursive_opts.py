@@ -232,17 +232,17 @@ def check_exact_trap_boundaries(compiler: Path, td: Path):
     # Test odd & even custom limits (1, 7, 8, 37) + default 256 + raised 300.
     # For x86_64 test all caps; for cross targets test odd (7), even (8), and raised (300) to keep runtime crisp.
     cases_x86 = [
-        ("cap1", ("-Dmax_recursion_depth=1",), 1),
-        ("cap7", ("-Dmax_recursion_depth=7",), 7),
-        ("cap8", ("-Dmax_recursion_depth=8",), 8),
-        ("cap37", ("-Dmax_recursion_depth=37",), 37),
+        ("cap1", ("--max-recursion-depth=1",), 1),
+        ("cap7", ("--max-recursion-depth=7",), 7),
+        ("cap8", ("--max-recursion-depth=8",), 8),
+        ("cap37", ("--max-recursion-depth=37",), 37),
         ("default256", (), 256),
-        ("cap300", ("-Dmax_recursion_depth=300",), 300),
+        ("cap300", ("--max-recursion-depth=300",), 300),
     ]
     cases_cross = [
-        ("cap1", ("-Dmax_recursion_depth=1",), 1),
-        ("cap7", ("-Dmax_recursion_depth=7",), 7),
-        ("cap8", ("-Dmax_recursion_depth=8",), 8),
+        ("cap1", ("--max-recursion-depth=1",), 1),
+        ("cap7", ("--max-recursion-depth=7",), 7),
+        ("cap8", ("--max-recursion-depth=8",), 8),
     ]
     for target in ("x86_64", "aarch64", "riscv64", "wasm32-wasi"):
         # Check runner availability once before building cross cases.
@@ -283,7 +283,7 @@ def check_exact_trap_boundaries(compiler: Path, td: Path):
         exe = td / f"scratch_live_{depth}"
         rr = build_and_run(
             compiler, "x86_64", src, exe,
-            ("--opt=release", "-Dmax_scratch_slots=8", "-Dmax_recursion_depth=32"),
+            ("--opt=release", "--max-scratch-slots=8", "--max-recursion-depth=32"),
         )
         if should_trap:
             assert rr.returncode == 70, (depth, rr.returncode, rr.stderr.decode(errors="replace"))

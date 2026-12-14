@@ -183,7 +183,7 @@ class Compiler:
     path: Path
 
     def compile(self, source, artifact, arch):
-        flags = (f"-Dtarget={arch}", "-Dos=linux")
+        flags = (f"--target={arch}", "--os=linux")
         result = invoke((self.path, *flags, source))
         artifact.write_bytes(result.stdout)
         if result.returncode != 0 or not artifact.is_file() or artifact.read_bytes()[:4] != b"\x7fELF":
@@ -191,7 +191,7 @@ class Compiler:
 
     def reject(self, source, arch, line, column, token=None, message=None):
         del token
-        flags = (f"-Dtarget={arch}", "-Dos=linux")
+        flags = (f"--target={arch}", "--os=linux")
         result = invoke((self.path, *flags, source))
         diagnostic = result.stderr
         location = f"{source.name}:{line}:{column}\n".encode()

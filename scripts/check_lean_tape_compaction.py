@@ -224,7 +224,7 @@ def main():
         source = compaction_fixture(directory)
         witnessed_masks = None
         for target in (arch, "wasm32-unknown"):
-            flags = [f"-Dtarget={target}", source]
+            flags = [f"--target={target}", source]
             plain = subprocess.run([compiler, *flags], capture_output=True, check=True, timeout=60)
             run = subprocess.run([traced, *flags], capture_output=True, check=True, timeout=60)
             if not plain.stdout or plain.stderr or plain.stdout != run.stdout:

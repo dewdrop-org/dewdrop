@@ -289,7 +289,7 @@ def main() -> int:
             ROOT / "stdlib/io.dew",
         ]
         with obj.open("wb") as f:
-            r = subprocess.run([str(COMPILER), "-Dtarget=x86_64", "-Dos=linux", *map(str, std), str(src)],
+            r = subprocess.run([str(COMPILER), "--target=x86_64", "--os=linux", *map(str, std), str(src)],
                                cwd=ROOT, stdout=f, stderr=subprocess.PIPE)
         if r.returncode != 0:
             sys.stderr.write(r.stderr.decode())

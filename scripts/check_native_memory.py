@@ -86,7 +86,7 @@ pub fn check_layouts() -> U32 {
     p.write_text(src)
     # 64-bit targets
     for tgt in ("x86_64", "aarch64", "riscv64"):
-        r = run([str(compiler), f"-Dtarget={tgt}", "-Dos=linux",
+        r = run([str(compiler), f"--target={tgt}", "--os=linux",
                  "--module", "ptr", str(ROOT / "stdlib/ptr.dew"),
                  "--module", "test", str(p)],
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -94,7 +94,7 @@ pub fn check_layouts() -> U32 {
     # 32-bit Wasm target
     wasm_out = td / "layouts.wasm"
     with wasm_out.open("wb") as f:
-        r = run([str(compiler), "-Dtarget=wasm32-unknown", "-Dos=unknown",
+        r = run([str(compiler), "--target=wasm32-unknown", "--os=unknown",
                  "--module", "ptr", str(ROOT / "stdlib/ptr.dew"),
                  "--module", "test", str(p)], stdout=f, stderr=subprocess.PIPE)
     assert r.returncode == 0, f"layouts failed on wasm32:\n{r.stderr.decode()}"
@@ -370,8 +370,8 @@ pub fn kmain(dtb: USize) -> U64 {
 }
 ''')
     kobj = td / "kernel.o"
-    build = [str(dew), "build", "--compiler", str(compiler), "-Dtarget=x86_64",
-             "-Dos=none", "-Dprofile=kernel", str(ksrc)]
+    build = [str(dew), "build", "--compiler", str(compiler), "--target=x86_64",
+             "--os=none", "--profile=kernel", str(ksrc)]
     r = run([*build, "-o", str(kobj)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     syms = run(["readelf", "-Ws", str(kobj)], capture_output=True, text=True).stdout
@@ -391,7 +391,7 @@ pub fn kmain(dtb: USize) -> U64 {
     r2 = run([*build, f"--link-arg=-T{ld}", "-o", str(kelf)], capture_output=True, text=True,
              env={**os.environ, "DEW_USE_PYTHON_CLI": "1"})
     assert r2.returncode == 0, r2.stderr
-    print("PASS: bare-metal -Dos=none -Dprofile=kernel higher-half ELF (0 dd_*, 0 UND, 0 XMM/YMM)")
+    print("PASS: bare-metal --os=none --profile=kernel higher-half ELF (0 dd_*, 0 UND, 0 XMM/YMM)")
 
 
 def check_rv64_bare_metal_kernel(dew, compiler, td):
@@ -469,7 +469,7 @@ export fn kmain(dtb: USize, asid: USize) -> U64 {
 }
 ''')
     kobj = td / "rv64_kernel.o"
-    r = run([str(compiler), "-Dtarget=riscv64", "-Dos=none", "-Dprofile=kernel", str(ksrc)],
+    r = run([str(compiler), "--target=riscv64", "--os=none", "--profile=kernel", str(ksrc)],
             capture_output=True)
     assert r.returncode == 0, f"RV64 kernel compile failed:\n{r.stderr.decode()}"
     kobj.write_bytes(r.stdout)
@@ -554,7 +554,7 @@ export fn kmain(dtb: USize, asid: USize) -> U64 {
         f"rv_op_sfence_expr_clobber wrote a1 after clobbering a0:\n{clobber_body}"
     )
 
-    print("PASS: RV64 bare-metal -Dos=none -Dprofile=kernel S-mode privileged encodings (25 exact word checks, 0 dd_*, 0 UND, 0 FP/SIMD)")
+    print("PASS: RV64 bare-metal --os=none --profile=kernel S-mode privileged encodings (25 exact word checks, 0 dd_*, 0 UND, 0 FP/SIMD)")
 
 
 def _lld_gnu_cmd():
@@ -603,8 +603,8 @@ def check_per_hart_freestanding_scratch(compiler, td):
         ("aarch64", "tpidr_el1", 0xd538d080, 0xd518d080),
     ):
         obj = td / f"per_hart_{tgt}_{mode}.o"
-        r = run([str(compiler), f"-Dtarget={tgt}", "-Dos=none", "-Dprofile=kernel",
-                 f"-Dper_hart={mode}", str(per_hart_mod)], capture_output=True)
+        r = run([str(compiler), f"--target={tgt}", "--os=none", "--profile=kernel",
+                 f"--per-hart={mode}", str(per_hart_mod)], capture_output=True)
         assert r.returncode == 0, f"per_hart {tgt}/{mode} failed:\n{r.stderr.decode()}"
         obj.write_bytes(r.stdout)
         syms = run(["readelf", "-Ws", str(obj)], capture_output=True, text=True).stdout
@@ -630,8 +630,8 @@ def check_per_hart_freestanding_scratch(compiler, td):
         ("fs", "64 48 8b 04 25 00 00 00 00", "64 48 89 3c 25 00 00 00 00", "%fs:0x0"),
     ):
         obj = td / f"per_hart_x86_{mode}.o"
-        r = run([str(compiler), "-Dtarget=x86_64", "-Dos=none", "-Dprofile=kernel",
-                 "-Dclobber=true", f"-Dper_hart={mode}", str(per_hart_mod)], capture_output=True)
+        r = run([str(compiler), "--target=x86_64", "--os=none", "--profile=kernel",
+                 "--verify-clobber", f"--per-hart={mode}", str(per_hart_mod)], capture_output=True)
         assert r.returncode == 0, f"per_hart x86_64/{mode} failed:\n{r.stderr.decode()}"
         obj.write_bytes(r.stdout)
         syms = run(["readelf", "-Ws", str(obj)], capture_output=True, text=True).stdout
@@ -645,11 +645,11 @@ def check_per_hart_freestanding_scratch(compiler, td):
         assert get_hex in cur_body and seg_tok in cur_body, f"missing {seg_tok} load in {mode}:\n{cur_body}"
         assert set_hex in bind_body and seg_tok in bind_body, f"missing {seg_tok} store in {mode}:\n{bind_body}"
 
-    # Verify -Dper_hart=hook leaves ONLY ddf_per_hart_context_{get,set} undefined (0 dd_*, 0 FP/SIMD).
+    # Verify --per-hart=hook leaves ONLY ddf_per_hart_context_{get,set} undefined (0 dd_*, 0 FP/SIMD).
     for tgt in ("riscv64", "x86_64", "aarch64"):
         obj = td / f"per_hart_{tgt}_hook.o"
-        r = run([str(compiler), f"-Dtarget={tgt}", "-Dos=none", "-Dprofile=kernel",
-                 "-Dper_hart=hook", str(per_hart_mod)], capture_output=True)
+        r = run([str(compiler), f"--target={tgt}", "--os=none", "--profile=kernel",
+                 "--per-hart=hook", str(per_hart_mod)], capture_output=True)
         assert r.returncode == 0, f"per_hart {tgt}/hook failed:\n{r.stderr.decode()}"
         obj.write_bytes(r.stdout)
         syms = run(["readelf", "-Ws", str(obj)], capture_output=True, text=True).stdout
@@ -793,9 +793,9 @@ export fn run_per_hart_isolation() -> U32 {
 
     def run_isolation_case(tgt, mode, stub_asm, emulator=None):
         obj = td / f"iso_{tgt}_{mode}.o"
-        extra = ["-Dclobber=true"] if tgt == "x86_64" else []
-        r = run([str(compiler), f"-Dtarget={tgt}", "-Dos=none", "-Dprofile=kernel",
-                 *extra, f"-Dper_hart={mode}", str(per_hart_mod), str(iso_src)], capture_output=True)
+        extra = ["--verify-clobber"] if tgt == "x86_64" else []
+        r = run([str(compiler), f"--target={tgt}", "--os=none", "--profile=kernel",
+                 *extra, f"--per-hart={mode}", str(per_hart_mod), str(iso_src)], capture_output=True)
         assert r.returncode == 0, f"iso {tgt}/{mode} compile failed:\n{r.stderr.decode()}"
         obj.write_bytes(r.stdout)
         stub_s = td / f"stub_{tgt}_{mode}.S"
@@ -887,7 +887,7 @@ _start:
 ''', emulator=qemu_arm)
         executed_modes.append("aarch64:tpidr_el0(QEMU)")
 
-    # 2b. Runtime trap-path probes on x86-64 (-Dper_hart=gs): verify every violation deterministically
+    # 2b. Runtime trap-path probes on x86-64 (--per-hart=gs): verify every violation deterministically
     #     executes hardware_trap (ud2 -> SIGILL, returncode == -4 / non-zero).
     trap_cases = (
         ("unbound_mark", "let _ = ddf_hart_mark(); 0u32"),
@@ -909,8 +909,8 @@ _start:
             f"export fn run_per_hart_isolation() -> U32 {{ {body} }}\n"
         )
         tobj = td / f"trap_{case_name}.o"
-        r = run([str(compiler), "-Dtarget=x86_64", "-Dos=none", "-Dprofile=kernel",
-                 "-Dper_hart=gs", str(per_hart_mod), str(tsrc)], capture_output=True)
+        r = run([str(compiler), "--target=x86_64", "--os=none", "--profile=kernel",
+                 "--per-hart=gs", str(per_hart_mod), str(tsrc)], capture_output=True)
         assert r.returncode == 0, f"trap case {case_name} compile failed:\n{r.stderr.decode()}"
         tobj.write_bytes(r.stdout)
         texe = td / f"trap_{case_name}"
@@ -920,7 +920,7 @@ _start:
         ex = run([str(texe)], capture_output=True, timeout=30)
         assert ex.returncode == -4, f"trap case {case_name} expected SIGILL (-4), got {ex.returncode}"
 
-    # 3. Opt-in checked runtime (`runtime/checked/`) with -Dper_hart=gs (x86-64) & -Dper_hart=tp (RV64):
+    # 3. Opt-in checked runtime (`runtime/checked/`) with --per-hart=gs (x86-64) & --per-hart=tp (RV64):
     #    Verify dd_recur_enter / dd_mark_impl read the per-hart anchor directly (no dd_checked_state)
     #    and run a live 2-hart isolation probe on x86-64 using real dd_array / dd_push / dd_recur_enter!
     checked_core = [
@@ -935,8 +935,8 @@ _start:
     ]
     for tgt, mode, tok in (("riscv64", "tp", ", tp"), ("x86_64", "gs", "%gs:0x0")):
         cobj = td / f"checked_per_hart_{tgt}.o"
-        extra = ["-Dclobber=true"] if tgt == "x86_64" else []
-        r = run([str(compiler), f"-Dtarget={tgt}", "-Dos=linux", *extra, f"-Dper_hart={mode}",
+        extra = ["--verify-clobber"] if tgt == "x86_64" else []
+        r = run([str(compiler), f"--target={tgt}", "--os=linux", *extra, f"--per-hart={mode}",
                  *[str(p) for p in checked_core]], capture_output=True)
         assert r.returncode == 0, f"checked runtime per_hart {tgt}/{mode} failed:\n{r.stderr.decode()}"
         cobj.write_bytes(r.stdout)
@@ -947,15 +947,15 @@ _start:
             assert tok in body, f"checked {tgt}/{mode} {fn} missing {tok}:\n{body}"
             assert "dd_checked_state" not in body, f"checked {tgt}/{mode} {fn} unexpectedly referenced dd_checked_state:\n{body}"
 
-    # Verify -Dtasks_enabled=true takes precedence over -Dper_hart=gs (including owner-only dd_callback).
+    # Verify -Ftasks_enabled=on takes precedence over --per-hart=gs (including owner-only dd_callback).
     tasks_checked_core = [
         *checked_core,
         ROOT / "runtime/checked/tasks.dew",
         ROOT / "runtime/checked/tasks_linux.dew",
     ]
     tobj_tasks = td / "checked_tasks_and_per_hart.o"
-    r_tk = run([str(compiler), "-Dtarget=x86_64", "-Dos=linux", "-Dtasks_enabled=true",
-                "-Dper_hart=gs", *[str(p) for p in tasks_checked_core]], capture_output=True)
+    r_tk = run([str(compiler), "--target=x86_64", "--os=linux", "-Ftasks_enabled=on",
+                "--per-hart=gs", *[str(p) for p in tasks_checked_core]], capture_output=True)
     assert r_tk.returncode == 0, f"tasks_enabled+per_hart compile failed:\n{r_tk.stderr.decode()}"
     tobj_tasks.write_bytes(r_tk.stdout)
     dis_tk = run(["llvm-objdump", "-d", "-r", str(tobj_tasks)], capture_output=True, text=True).stdout
@@ -1125,11 +1125,11 @@ def check_rv64_opensbi_hello_kernel(compiler, td):
     assert clang, "clang is required to assemble boot/rv64_sbi_entry.S"
     assert objcopy, "llvm-objcopy is required to emit flat TFTP .bin"
 
-    # 1. Compile freestanding RV64 S-mode kernel + per-hart scratch context (-Dper_hart=tp).
+    # 1. Compile freestanding RV64 S-mode kernel + per-hart scratch context (--per-hart=tp).
     kobj = td / "rv64_sbi_hello.o"
     r_cc = run([
-        str(compiler), "-Dtarget=riscv64", "-Dos=none", "-Dprofile=kernel",
-        "-Dper_hart=tp", str(hello_dew), str(per_hart_mod),
+        str(compiler), "--target=riscv64", "--os=none", "--profile=kernel",
+        "--per-hart=tp", str(hello_dew), str(per_hart_mod),
     ], capture_output=True)
     assert r_cc.returncode == 0, f"rv64_sbi_hello compile failed:\n{r_cc.stderr.decode()}"
     kobj.write_bytes(r_cc.stdout)
@@ -1433,7 +1433,7 @@ def check_negatives(compiler, td):
     for name, src, with_stdlib in cases:
         p = td / f"neg_{name}.dew"
         p.write_text(src)
-        cmd = [str(compiler), "-Dtarget=x86_64", "-Dos=linux"]
+        cmd = [str(compiler), "--target=x86_64", "--os=linux"]
         if with_stdlib:
             cmd.extend(["--module", "ptr", str(ROOT / "stdlib/ptr.dew"),
                         "--module", "addr", str(ROOT / "stdlib/addr.dew"),

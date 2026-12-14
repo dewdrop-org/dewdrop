@@ -258,7 +258,7 @@ def main():
     app = output / "scalar.o"
     metadata = output / "scalar-dwarf.o"
     program = output / "scalar"
-    run(args.compiler.resolve(), "-Dtarget=x86_64", "-Dos=linux", FIXTURE / "scalar.dew", app)
+    run(args.compiler.resolve(), "--target=x86_64", "--os=linux", FIXTURE / "scalar.dew", app)
     run(args.clang, "-c", FIXTURE / "scalar-dwarf.S", "-o", metadata)
     run(*dewlink_command("linux-x86_64", app, program,
         "--compiler", args.compiler.resolve(), "--link-object", metadata))

@@ -64,10 +64,10 @@ FAULT = """    var first_parameter = 0u32;
 """
 
 
-def compile_object(compiler, sources, flag=None):
-    options = ("-Dtarget=x86_64", "-Dos=linux")
-    if flag is not None:
-        options += (f"-Dclobber={flag}",)
+def compile_object(compiler, sources, verify_clobber=False):
+    options = ("--target=x86_64", "--os=linux")
+    if verify_clobber:
+        options += ("--verify-clobber",)
     return subprocess.run((compiler, *options, *sources), cwd=ROOT, capture_output=True)
 
 
@@ -85,10 +85,9 @@ def check_parity(compiler, sources):
     )
     for inputs in cases:
         expected = require_object(compile_object(compiler, inputs), inputs[0].name)
-        for flag in ("false", "true"):
-            actual = require_object(compile_object(compiler, inputs, flag), inputs[0].name)
-            if actual != expected:
-                raise AssertionError(f"{inputs[0].name}: -Dclobber={flag} changed object bytes")
+        actual = require_object(compile_object(compiler, inputs, True), inputs[0].name)
+        if actual != expected:
+            raise AssertionError(f"{inputs[0].name}: --verify-clobber changed object bytes")
 
 
 def build_fault_compiler(compiler, platform, sources, work):
@@ -109,7 +108,7 @@ def build_fault_compiler(compiler, platform, sources, work):
     obj = work / "injected.o"
     binary = work / ("injected.exe" if os == "windows" else "injected")
     with obj.open("wb") as output:
-        subprocess.run((compiler, f"-Dtarget={arch}", f"-Dos={os}", *inputs),
+        subprocess.run((compiler, f"--target={arch}", f"--os={os}", *inputs),
                        cwd=ROOT, stdout=output, check=True)
     from native_link import dewlink_command
     subprocess.run(dewlink_command(platform, obj, binary, "--compiler-host", "--compiler", compiler), cwd=ROOT, check=True)

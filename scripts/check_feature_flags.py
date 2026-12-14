@@ -109,12 +109,12 @@ def check_feature_fields(directory, compile_source):
     source = directory / "feature-fields.dew"
     artifact = directory / "feature-fields.wasm"
     source.write_text(FEATURE_FIELDS, encoding="utf-8")
-    for flags, expected in (((), 12), (("-Dmode=fast",), 12), (("-Dmode=fast", "-Dextra=on"), 42)):
+    for flags, expected in (((), 12), (("-Fmode=fast",), 12), (("-Fmode=fast", "-Fextra=on"), 42)):
         assert compile_source(source, artifact, flags) == 0, flags
         program = Host(artifact)
         assert program.instance.exports(program.store)["field_selection"](program.store) == expected, flags
 
-    assert compile_source(source, artifact, ("-Ddisabled=yes",)) == 1
+    assert compile_source(source, artifact, ("-Fdisabled=yes",)) == 1
     source.write_text('struct Empty { #feature(extra == "on") value: U32 }\n'
                       'pub fn field_selection() -> U32 { let empty = Empty::{}; 42 }\n', encoding="utf-8")
     assert compile_source(source, artifact, ()) == 0
@@ -143,14 +143,14 @@ def check_feature_flags(directory, compile_source):
     source.write_text(FEATURE_SOURCE, encoding="utf-8")
     for flags, expected in (
         ((), {"fallback": 1, "not_uppercase": 13}),
-        (("-Dmode=fast", "-Dextra=a=b", "-Dempty="),
+        (("-Fmode=fast", "-Fextra=a=b", "-Fempty="),
          {"fallback": 1, "selected": 42, "both": 7, "empty_flag": 9,
           "not_uppercase": 13, "with_extra": 14, "precedence": 15}),
-        (("-Dmode=fast",),
+        (("-Fmode=fast",),
          {"fallback": 1, "selected": 42, "not_uppercase": 13, "precedence": 15}),
-        (("-Dmode=safe", "-Dextra=a=b"),
+        (("-Fmode=safe", "-Fextra=a=b"),
          {"fallback": 1, "selected": 12, "not_uppercase": 13, "with_extra": 14}),
-        (("-Dmode=FAST",), {"fallback": 1}),
+        (("-Fmode=FAST",), {"fallback": 1}),
     ):
         assert compile_source(source, artifact, flags) == 0, flags
         program = Host(artifact)
@@ -158,11 +158,11 @@ def check_feature_flags(directory, compile_source):
         functions = {key: exports[key](program.store) for key in exports if not key.startswith("$")}
         assert functions == expected, (flags, functions)
 
-    for flags in (("-D",), ("-Dmode",), ("-D9mode=fast",), ("-Dmode=fast", "-Dmode=safe")):
+    for flags in (("-F",), ("-F=fast",), ("-F9mode=fast",), ("-Fmode=fast", "-Fmode=safe")):
         assert compile_source(source, artifact, flags) == 2, flags
         assert not artifact.exists() or not artifact.stat().st_size
 
-    assert compile_source(source, artifact, ("-Ddisabled=yes",)) == 1
+    assert compile_source(source, artifact, ("-Fdisabled=yes",)) == 1
     for invalid in (
         '#feature(mode = "fast") fn fail() -> U32 { 1 }',
         '#feature(mode == "fast" && mode = "safe") fn fail() -> U32 { 1 }',
@@ -184,13 +184,13 @@ def check_feature_flags(directory, compile_source):
     names = [f"flag{index}" for index in range(192)] + ["flag", "flagA", "flag_"]
     shuffled = names.copy()
     random.Random(687).shuffle(shuffled)
-    flags = tuple(f"-D{name}={name}" for name in shuffled)
+    flags = tuple(f"-F{name}={name}" for name in shuffled)
     comparisons = " &&\n    ".join(f'{name} == "{name}"' for name in names)
     source.write_text(f"#feature({comparisons})\npub fn all_flags() -> U32 {{ 42 }}\n", encoding="utf-8")
     assert compile_source(source, artifact, flags) == 0
     program = Host(artifact)
     assert program.instance.exports(program.store)["all_flags"](program.store) == 42
-    assert compile_source(source, artifact, (*flags, "-Dflag=duplicate")) == 2
+    assert compile_source(source, artifact, (*flags, "-Fflag=duplicate")) == 2
     check_feature_fields(directory, compile_source)
 
 
@@ -202,14 +202,14 @@ def check_target_flags(directory, compile_source, default_target, native_os):
         wasi = f"wasm32-wasi{suffix}"
         unknown = f"wasm32-unknown{suffix}"
         cases.extend((
-            (wasi, "wasi", (f"-Dtarget={wasi}",)),
-            (unknown, "unknown", (f"-Dtarget={unknown}",)),
-            (unknown, "facet", ("-Dos=facet", f"-Dtarget={unknown}")),
+            (wasi, "wasi", (f"--target={wasi}",)),
+            (unknown, "unknown", (f"--target={unknown}",)),
+            (unknown, "facet", ("--os=facet", f"--target={unknown}")),
         ))
-    cases.extend((target, native_os, (f"-Dtarget={target}",)) for target in ("x86_64", "aarch64"))
-    cases.extend(("aarch64", os_name, ("-Dtarget=aarch64", f"-Dos={os_name}"))
+    cases.extend((target, native_os, (f"--target={target}",)) for target in ("x86_64", "aarch64"))
+    cases.extend(("aarch64", os_name, ("--target=aarch64", f"--os={os_name}"))
                  for os_name in ("linux", "macos", "windows", "unknown"))
-    cases.append(("wasm32-wasi", "wasi", ("-Dtarget=wasm32-wasi", "-Dos=wasi")))
+    cases.append(("wasm32-wasi", "wasi", ("--target=wasm32-wasi", "--os=wasi")))
     elf_machines = {"x86_64": 62, "aarch64": 183, "riscv64": 243}
     for target, os_name, flags in cases:
         source.write_text(
@@ -227,12 +227,12 @@ def check_target_flags(directory, compile_source, default_target, native_os):
             assert data.startswith(b"\x7fELF") and int.from_bytes(data[18:20], "little") == elf_machines[target], flags
 
     for flags in (
-        ("-Dtarget=",), ("-Dtarget=invalid",), ("-Dtarget=wasm32",), ("-Dtarget=wasm32-fp16",),
-        ("-Dtarget=wasm32-unknown", "-Dtarget=wasm32-wasi"), ("--unknown-option=wasm32-wasi",),
-        ("-Dos=",), ("-Dos=darwin",), ("-Dos=facet", "-Dos=unknown", "-Dtarget=wasm32-unknown"),
-        ("-Dos=facet", "-Dtarget=wasm32-wasi"), ("-Dos=unknown", "-Dtarget=wasm32-wasi-fp16"),
-        ("-Dos=wasi", "-Dtarget=wasm32-unknown"), ("-Dos=linux", "-Dtarget=wasm32-unknown"),
-        ("-Dos=facet", "-Dtarget=x86_64"), ("-Dos=wasi", "-Dtarget=x86_64"),
+        ("--target=",), ("--target=invalid",), ("--target=wasm32",), ("--target=wasm32-fp16",),
+        ("--target=wasm32-unknown", "--target=wasm32-wasi"), ("--unknown-option=wasm32-wasi",),
+        ("--os=",), ("--os=darwin",), ("--os=facet", "--os=unknown", "--target=wasm32-unknown"),
+        ("--os=facet", "--target=wasm32-wasi"), ("--os=unknown", "--target=wasm32-wasi-fp16"),
+        ("--os=wasi", "--target=wasm32-unknown"), ("--os=linux", "--target=wasm32-unknown"),
+        ("--os=facet", "--target=x86_64"), ("--os=wasi", "--target=x86_64"),
     ):
         assert compile_source(source, artifact, flags) == 2, flags
         assert not artifact.exists() or not artifact.stat().st_size
@@ -253,7 +253,7 @@ def main():
         return result.returncode
 
     def compile_wasm(source, artifact, flags):
-        return compile_native(source, artifact, ("-Dtarget=wasm32-unknown", *flags))
+        return compile_native(source, artifact, ("--target=wasm32-unknown", *flags))
 
     with tempfile.TemporaryDirectory(prefix="dewdrop-features-") as temporary:
         directory = Path(temporary)

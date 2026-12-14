@@ -124,7 +124,7 @@ def main():
             probe = work / case.filename
             probe.write_bytes(source)
             optimized = subprocess.run(
-                [compiler, "--dump-ir", "-Dtarget=wasm32-unknown", probe], check=True, stdout=subprocess.PIPE,
+                [compiler, "--dump-ir", "--target=wasm32-unknown", probe], check=True, stdout=subprocess.PIPE,
             ).stdout
             lean = work / "IfConversionWitness.lean"
             lean.write_text(witness(case, source, optimized), encoding="utf-8")

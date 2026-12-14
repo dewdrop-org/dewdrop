@@ -281,7 +281,7 @@ def main : List String → IO Unit
 
 
 def dump_ir(compiler: Path, source: Path, stage: str) -> bytes:
-    command = [compiler, "--dump-ir", "-Dtarget=wasm32-wasi"]
+    command = [compiler, "--dump-ir", "--target=wasm32-wasi"]
     if stage == "as-lifted":
         command.append("--no-optimize")
     return subprocess.check_output([*command, source], cwd=ROOT)

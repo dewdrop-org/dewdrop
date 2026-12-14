@@ -49,7 +49,7 @@ def build_monitor(output, cc):
 
 
 def run_compiler(monitor, compiler, source, artifact, target, cpu):
-    command = [str(monitor), str(compiler), f"-Dtarget={target}", str(source)]
+    command = [str(monitor), str(compiler), f"--target={target}", str(source)]
     if cpu is not None:
         command = ["taskset", "--cpu-list", str(cpu), *command]
     with artifact.open("wb") as stdout:

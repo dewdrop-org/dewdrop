@@ -59,7 +59,7 @@ def build_fmt(output: Path, compiler: Path, arch: str) -> None:
         fmt_obj = work / "dew_fmt.o"
         with fmt_obj.open("wb") as out_fp:
             proc = subprocess.run(
-                [str(compiler), f"-Dtarget={arch}", *(str(s) for s in sources)],
+                [str(compiler), f"--target={arch}", *(str(s) for s in sources)],
                 cwd=ROOT,
                 stdout=out_fp,
                 stderr=subprocess.PIPE,

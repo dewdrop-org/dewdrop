@@ -451,7 +451,7 @@ def replace_once(source, before, after):
 
 
 def compilation_command(compiler, arch, sources):
-    return [compiler, f"-Dtarget={arch}", "-Dos=linux", *sources]
+    return [compiler, f"--target={arch}", "--os=linux", *sources]
 
 
 def link(platform, artifact, destination, runtime_compiler, *, compiler_host=False):

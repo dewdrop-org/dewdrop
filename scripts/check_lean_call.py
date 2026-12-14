@@ -13,7 +13,7 @@ def check(compiler, directory):
     staged = directory / "scalar-call.dew"
     staged.write_bytes(source)
     original = subprocess.run(
-        [compiler, "--no-optimize", "-Dtarget=wasm32-unknown", staged],
+        [compiler, "--no-optimize", "--target=wasm32-unknown", staged],
         check=True,
         stdout=subprocess.PIPE,
     ).stdout

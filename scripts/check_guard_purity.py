@@ -69,7 +69,7 @@ pub fn main() -> U32 {
 
 
 def compile_source(compiler, arch, path, options):
-    return subprocess.run([compiler, f"-Dtarget={arch}", "-Dos=linux", *options, path],
+    return subprocess.run([compiler, f"--target={arch}", "--os=linux", *options, path],
                           cwd=ROOT, capture_output=True, timeout=30)
 
 

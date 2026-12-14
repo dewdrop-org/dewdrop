@@ -160,7 +160,7 @@ def check_runtime_probes(compiler: Path, runner: tuple[str, ...]) -> None:
         for case, (expected_code, expected_stderr) in CASES.items():
             exe = work / case
             compiled = subprocess.run(
-                [*build, f"-Dprobe={case}", *mod_args, "-o", str(exe), str(source)],
+                [*build, f"-Fprobe={case}", *mod_args, "-o", str(exe), str(source)],
                 cwd=ROOT,
                 capture_output=True,
                 text=True,

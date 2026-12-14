@@ -68,7 +68,7 @@ def measure_compile(
     rss_mib: list[float] = []
     last_out = b""
 
-    base_cmd = [str(compiler), f"-Dtarget={target}", f"-Dos={os_name}", "--time-passes", *sources]
+    base_cmd = [str(compiler), f"--target={target}", f"--os={os_name}", "--time-passes", *sources]
     cmd = [time_bin, "-f", "RSS=%M", *base_cmd] if use_gnu_time else base_cmd
 
     for idx in range(samples):

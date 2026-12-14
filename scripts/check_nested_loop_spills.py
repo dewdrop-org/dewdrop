@@ -4,7 +4,7 @@
 Verifies that under heavy nested-loop register pressure:
 1. Inner-loop accumulators stay in registers (zero stack-slot spills in the innermost loop)
    while outer-loop values absorb the stack spills (identified via address containment).
-2. -Dspills=true preserves byte-identical object output under both default and -Dclobber=true modes.
+2. --warn-spills preserves byte-identical object output under both default and --verify-clobber modes.
 3. --opt=release --debug-info=full emits byte-identical .text to --opt=release --debug-info=none
    across x86_64, aarch64, and riscv64.
 4. Linked x86-64 code executes with exact reference outputs for both nested-loop functions.
@@ -26,7 +26,7 @@ FIXTURE = ROOT / "fixtures" / "x86-nested-loop-spills.dew"
 
 def compile_obj(compiler: Path, source: Path, *flags: str) -> tuple[bytes, bytes]:
     proc = subprocess.run(
-        [str(compiler), "-Dtarget=x86_64", "-Dos=linux", *flags, str(source)],
+        [str(compiler), "--target=x86_64", "--os=linux", *flags, str(source)],
         cwd=ROOT,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -251,31 +251,31 @@ def main() -> None:
 
     obj_none, err_none = compile_obj(compiler, FIXTURE, "--opt=release", "--debug-info=none")
     if err_none:
-        raise AssertionError(f"Unexpected stderr without -Dspills=true: {err_none!r}")
+        raise AssertionError(f"Unexpected stderr without --warn-spills: {err_none!r}")
 
     obj_spills, err_spills = compile_obj(
-        compiler, FIXTURE, "--opt=release", "--debug-info=none", "-Dspills=true"
+        compiler, FIXTURE, "--opt=release", "--debug-info=none", "--warn-spills"
     )
     if obj_spills != obj_none:
-        raise AssertionError("-Dspills=true changed object bytes on nested-loop fixture")
+        raise AssertionError("--warn-spills changed object bytes on nested-loop fixture")
     if b"excessive register spilling in nested_loop_pressure" not in err_spills:
         raise AssertionError(
             f"Expected outer-loop spill diagnostic in nested_loop_pressure, got: {err_spills!r}"
         )
 
     obj_clob, err_clob = compile_obj(
-        compiler, FIXTURE, "--opt=release", "--debug-info=none", "-Dclobber=true"
+        compiler, FIXTURE, "--opt=release", "--debug-info=none", "--verify-clobber"
     )
     if err_clob:
-        raise AssertionError(f"Unexpected stderr with -Dclobber=true alone: {err_clob!r}")
+        raise AssertionError(f"Unexpected stderr with --verify-clobber alone: {err_clob!r}")
     obj_clob_spills, err_clob_spills = compile_obj(
-        compiler, FIXTURE, "--opt=release", "--debug-info=none", "-Dclobber=true", "-Dspills=true"
+        compiler, FIXTURE, "--opt=release", "--debug-info=none", "--verify-clobber", "--warn-spills"
     )
     if obj_clob_spills != obj_clob:
-        raise AssertionError("-Dspills=true changed object bytes under -Dclobber=true")
+        raise AssertionError("--warn-spills changed object bytes under --verify-clobber")
     if b"excessive register spilling in nested_loop_pressure" not in err_clob_spills:
         raise AssertionError(
-            f"Expected spill diagnostic under -Dclobber=true -Dspills=true, got: {err_clob_spills!r}"
+            f"Expected spill diagnostic under --verify-clobber --warn-spills, got: {err_clob_spills!r}"
         )
 
     obj_full, _ = compile_obj(compiler, FIXTURE, "--opt=release", "--debug-info=full")
@@ -319,20 +319,20 @@ def main() -> None:
                 f"dw_nested_loop_pure_pressure outer loop did not exercise spill pressure ({p_outer_insns} insns)"
             )
 
-        # 3. Verify -Dspills=true parity and --debug-info=full .text parity on aarch64 and riscv64.
+        # 3. Verify --warn-spills parity and --debug-info=full .text parity on aarch64 and riscv64.
         for tgt in ("aarch64", "riscv64"):
             proc_n = subprocess.run(
-                [str(compiler), f"-Dtarget={tgt}", "-Dos=linux", "--opt=release", "--debug-info=none", str(FIXTURE)],
+                [str(compiler), f"--target={tgt}", "--os=linux", "--opt=release", "--debug-info=none", str(FIXTURE)],
                 cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
             )
             proc_s = subprocess.run(
-                [str(compiler), f"-Dtarget={tgt}", "-Dos=linux", "--opt=release", "--debug-info=none", "-Dspills=true", str(FIXTURE)],
+                [str(compiler), f"--target={tgt}", "--os=linux", "--opt=release", "--debug-info=none", "--warn-spills", str(FIXTURE)],
                 cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
             )
             if proc_s.stdout != proc_n.stdout:
-                raise AssertionError(f"{tgt}: -Dspills=true changed object bytes on nested-loop fixture")
+                raise AssertionError(f"{tgt}: --warn-spills changed object bytes on nested-loop fixture")
             proc_f = subprocess.run(
-                [str(compiler), f"-Dtarget={tgt}", "-Dos=linux", "--opt=release", "--debug-info=full", str(FIXTURE)],
+                [str(compiler), f"--target={tgt}", "--os=linux", "--opt=release", "--debug-info=full", str(FIXTURE)],
                 cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
             )
             if extract_text_section(proc_n.stdout) != extract_text_section(proc_f.stdout):

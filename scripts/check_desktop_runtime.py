@@ -89,14 +89,14 @@ def archive(args, directory, platform):
         output.parent.mkdir(parents=True, exist_ok=True)
         obj = output.with_suffix(".o")
         with obj.open("wb") as stream:
-            subprocess.run((args.compiler, f"-Dtarget={arch}", f"-Dos={host}", *source_paths),
+            subprocess.run((args.compiler, f"--target={arch}", f"--os={host}", *source_paths),
                            cwd=ROOT, stdout=stream, check=True, timeout=90)
         extra = [
             "--compiler", args.runtime_dew or args.compiler,
             "--clang", args.clang,
             "--lld", args.lld,
             "--llvm-dlltool", args.llvm_dlltool,
-            f"-Dvectors_enabled={args.vectors_enabled}",
+            *(("--no-vectors",) if getattr(args, "no_vectors", False) else ()),
         ]
         if args.macos_sdk is not None and host == "macos":
             extra.extend(("--macos-sdk", args.macos_sdk))

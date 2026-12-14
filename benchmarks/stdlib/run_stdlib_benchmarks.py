@@ -122,7 +122,7 @@ def build_dew(src_files: list[Path], out_bin: Path, *, bench_stats: bool = False
     t0 = time.perf_counter()
     with obj.open("wb") as f:
         r = subprocess.run(
-            [str(COMPILER), "-Dtarget=x86_64", "-Dos=linux", *[str(p) for p in src_files]],
+            [str(COMPILER), "--target=x86_64", "--os=linux", *[str(p) for p in src_files]],
             cwd=ROOT,
             stdout=f,
             stderr=subprocess.PIPE,

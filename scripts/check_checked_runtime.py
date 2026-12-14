@@ -55,7 +55,7 @@ def execute(*args, capture=False):
 def compile_application(args, fixture, target, output):
     source = fixture if isinstance(fixture, Path) else FIXTURES / fixture
     with output.open("wb") as stream:
-        subprocess.run((args.dew, f"-Dtarget={target}", source),
+        subprocess.run((args.dew, f"--target={target}", source),
                        check=True, cwd=ROOT, stdout=stream, timeout=120)
 
 
@@ -103,10 +103,10 @@ def verify_ref_hoist_and_cold_traps(args, target, obj, subdir):
         rel_o = subdir / "ref_hoist_rel.o"
         dbg_o = subdir / "ref_hoist_dbg.o"
         with rel_o.open("wb") as stream:
-            subprocess.run((args.dew, f"-Dtarget={target}", "--opt=release", FIXTURES / REF_HOIST_PROBE),
+            subprocess.run((args.dew, f"--target={target}", "--opt=release", FIXTURES / REF_HOIST_PROBE),
                            check=True, cwd=ROOT, stdout=stream, timeout=120)
         with dbg_o.open("wb") as stream:
-            subprocess.run((args.dew, f"-Dtarget={target}", "--opt=release", "--debug-info=full", FIXTURES / REF_HOIST_PROBE),
+            subprocess.run((args.dew, f"--target={target}", "--opt=release", "--debug-info=full", FIXTURES / REF_HOIST_PROBE),
                            check=True, cwd=ROOT, stdout=stream, timeout=120)
         rel_txt = subdir / "ref_hoist_rel.text"
         dbg_txt = subdir / "ref_hoist_dbg.text"
@@ -144,7 +144,7 @@ def verify_copy_elision(args, target, obj, subdir):
         "keep_refresh_late_caller",
     )
 
-    ir = execute(args.dew, f"-Dtarget={target}", "--dump-ir", FIXTURES / COPY_ELISION_PROBE, capture=True).decode("utf-8", errors="replace")
+    ir = execute(args.dew, f"--target={target}", "--dump-ir", FIXTURES / COPY_ELISION_PROBE, capture=True).decode("utf-8", errors="replace")
 
     def ir_section(name):
         marker = f"func {name}:"
@@ -187,10 +187,10 @@ def verify_copy_elision(args, target, obj, subdir):
         rel_o = subdir / "copy_elision_rel.o"
         dbg_o = subdir / "copy_elision_dbg.o"
         with rel_o.open("wb") as stream:
-            subprocess.run((args.dew, f"-Dtarget={target}", "--opt=release", "--verify-after-each-pass", FIXTURES / COPY_ELISION_PROBE),
+            subprocess.run((args.dew, f"--target={target}", "--opt=release", "--verify-after-each-pass", FIXTURES / COPY_ELISION_PROBE),
                            check=True, cwd=ROOT, stdout=stream, timeout=120)
         with dbg_o.open("wb") as stream:
-            subprocess.run((args.dew, f"-Dtarget={target}", "--opt=release", "--debug-info=full", "--verify-after-each-pass", FIXTURES / COPY_ELISION_PROBE),
+            subprocess.run((args.dew, f"--target={target}", "--opt=release", "--debug-info=full", "--verify-after-each-pass", FIXTURES / COPY_ELISION_PROBE),
                            check=True, cwd=ROOT, stdout=stream, timeout=120)
         rel_txt = subdir / "copy_elision_rel.text"
         dbg_txt = subdir / "copy_elision_dbg.text"
@@ -202,7 +202,7 @@ def verify_copy_elision(args, target, obj, subdir):
 def verify_ro_agg_copy_elision(args, target, subdir):
     ro_fns = ("ro_topdown_caller", "ro_topdown_callee", "ro_self_rec", "ro_mutual_a", "ro_mutual_b")
     kept_fns = ("mut_arr_caller", "mut_mutual_caller", "alias_arr_and_holder_caller")
-    ir = execute(args.dew, f"-Dtarget={target}", "--dump-ir", FIXTURES / RO_AGG_COPY_ELISION_PROBE, capture=True).decode("utf-8", errors="replace")
+    ir = execute(args.dew, f"--target={target}", "--dump-ir", FIXTURES / RO_AGG_COPY_ELISION_PROBE, capture=True).decode("utf-8", errors="replace")
 
     def ir_section(name):
         marker = f"func {name}:"
@@ -223,10 +223,10 @@ def verify_ro_agg_copy_elision(args, target, subdir):
         rel_o = subdir / "ro_agg_rel.o"
         dbg_o = subdir / "ro_agg_dbg.o"
         with rel_o.open("wb") as stream:
-            subprocess.run((args.dew, f"-Dtarget={target}", "--opt=release", "--verify-after-each-pass", FIXTURES / RO_AGG_COPY_ELISION_PROBE),
+            subprocess.run((args.dew, f"--target={target}", "--opt=release", "--verify-after-each-pass", FIXTURES / RO_AGG_COPY_ELISION_PROBE),
                            check=True, cwd=ROOT, stdout=stream, timeout=120)
         with dbg_o.open("wb") as stream:
-            subprocess.run((args.dew, f"-Dtarget={target}", "--opt=release", "--debug-info=full", "--verify-after-each-pass", FIXTURES / RO_AGG_COPY_ELISION_PROBE),
+            subprocess.run((args.dew, f"--target={target}", "--opt=release", "--debug-info=full", "--verify-after-each-pass", FIXTURES / RO_AGG_COPY_ELISION_PROBE),
                            check=True, cwd=ROOT, stdout=stream, timeout=120)
         rel_text = execute(objcopy, "--dump-section", ".text=/dev/stdout", rel_o, capture=True)
         dbg_text = execute(objcopy, "--dump-section", ".text=/dev/stdout", dbg_o, capture=True)
@@ -253,7 +253,7 @@ def check_native_target(args, work, runtime, target):
         if fixture == RO_AGG_COPY_ELISION_PROBE:
             verify_ro_agg_copy_elision(args, target, subdir)
         is_native_probe = fixture == "self-host-native.dew"
-        variants = ((), ("-Dvectors_enabled=false",)) if name == "utf8" else ((),)
+        variants = ((), ("--no-vectors",)) if name == "utf8" else ((),)
         for number, variant in enumerate(variants):
             executable = subdir / f"program-{number}"
             options = ()
@@ -348,7 +348,7 @@ def check_wasm(args, work, runtime):
         expected_status = 0 if fixture in (GENERAL_ARRAYS_PROBE, REF_HOIST_PROBE, COPY_ELISION_PROBE) else 42
         assert run_wasi(engine, mod, work) == (expected_status, b"", b"")
         if fixture == COPY_ELISION_PROBE:
-            wasm_ir = execute(args.dew, "-Dtarget=wasm32-wasi", "--dump-ir", FIXTURES / COPY_ELISION_PROBE, capture=True).decode("utf-8", errors="replace")
+            wasm_ir = execute(args.dew, "--target=wasm32-wasi", "--dump-ir", FIXTURES / COPY_ELISION_PROBE, capture=True).decode("utf-8", errors="replace")
             for fn in ("elide_last_use_u32", "elide_last_use_u8", "elide_param_forward", "elide_recursive_param",
                        "elide_mutually_exclusive_branches", "elide_loop_local_alloc", "elide_dead_borrow_before_move",
                        "elide_callee_returns_param", "elide_struct_field_init", "elide_from_callee_return"):
@@ -373,7 +373,7 @@ def check_wasm(args, work, runtime):
     scalar_config.wasm_relaxed_simd = False
     scalar_config.wasm_simd = False
     scalar_engine = wasmtime.Engine(scalar_config)
-    scalar_fixture = build("checked/utf8.dew", "-Dvectors_enabled=false", engine=scalar_engine)
+    scalar_fixture = build("checked/utf8.dew", "--no-vectors", engine=scalar_engine)
     assert run_wasi(scalar_engine, scalar_fixture, work) == (42, b"", b"")
     try:
         build("checked/utf8.dew", engine=scalar_engine)

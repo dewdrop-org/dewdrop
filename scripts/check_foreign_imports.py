@@ -107,7 +107,7 @@ uint32_t increment(uint32_t value) { return value + delta; }
 
     def compile_source(source, target, output, status=0, declarations=(), flags=()):
         with output.open("wb") as artifact:
-            run(compiler, f"-Dtarget={target}", *flags, source, *declarations, stdout=artifact, status=status)
+            run(compiler, f"--target={target}", *flags, source, *declarations, stdout=artifact, status=status)
 
     raw = work / "app.wasm"
     native = work / "app.o"
@@ -166,7 +166,7 @@ uint32_t increment(uint32_t value) { return value + delta; }
         wasi = namespace == "wasi_snapshot_preview1"
         target = "wasm32-wasi" if wasi else "wasm32-unknown"
         host = "wasi" if wasi else "facet"
-        flags = () if wasi else ("-Dos=facet",)
+        flags = () if wasi else ("--os=facet",)
         declaration_file = ROOT / "stdlib" / f"{host}.dew"
         check_fn = "sched_yield" if wasi else "abi_version"
         expected = 0 if wasi else 1

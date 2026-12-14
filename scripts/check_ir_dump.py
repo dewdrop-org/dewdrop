@@ -239,7 +239,7 @@ pub fn const_leaf() -> I32 {
 
     # Wasm target IR dump exercises OP_MATCH_TABLE (match.table) as well.
     wasm_ir = run_cmd(
-        [sys.executable, str(DEW), "dump", "ir", "--compiler", str(compiler), "-Dtarget=wasm32-unknown", str(src)]
+        [sys.executable, str(DEW), "dump", "ir", "--compiler", str(compiler), "--target=wasm32-unknown", str(src)]
     ).stdout
     check_ir_invariants(wasm_ir, expected_hash=expected_hash, expected_stage="pre-lowering", expect_guards=False)
     assert b" = match.table " in wasm_ir
@@ -386,7 +386,7 @@ pub fn rebrand_id(x: U32) -> U32 {
 """.lstrip(),
         encoding="utf-8",
     )
-    ir = run_cmd([str(compiler), "-Dtarget=x86_64", "--dump-ir", str(src)]).stdout
+    ir = run_cmd([str(compiler), "--target=x86_64", "--dump-ir", str(src)]).stdout
     check_ir_invariants(ir, expected_hash=fnv1a64(src.read_bytes()), expected_stage="pre-lowering")
     assert b"f16x8.extract_lane 16" not in ir and b"f16x8.extract_lane 17" not in ir and b"f16x8.extract_lane 18" not in ir, ir.decode()
     assert b" = u32x4.shl " in ir and b" = u32x4.shr " in ir and b" = u32x4.rotl " in ir, ir.decode()
@@ -775,7 +775,7 @@ def check_simd_first_class_ops(compiler: Path, work: Path):
     assert fn_text.count("[1, 0]") == 1, f"expected CSE on f64x2.shuffle [1, 0]:\n{fn_text}"
     assert "[0, 1]" not in fn_text, f"expected identity f64x2.shuffle [0, 1] folded away:\n{fn_text}"
 
-    # Verify x86-64-v3 lane-uniform blend (vblendvps/vblendvpd) and baseline SSE2 (-Dno_simd=true) execution.
+    # Verify x86-64-v3 lane-uniform blend (vblendvps/vblendvpd) and baseline SSE2 (--no-simd) execution.
     if platform.system().lower() == "linux" and platform.machine().lower() in ("x86_64", "amd64"):
         v3_src = work / "simd_v3_blend.dew"
         v3_src.write_text(
@@ -793,7 +793,7 @@ def check_simd_first_class_ops(compiler: Path, work: Path):
             encoding="utf-8",
         )
         v3_obj = work / "simd_v3_blend.o"
-        v3_obj.write_bytes(run_cmd([str(compiler), "-Dtarget=x86_64", "-Dos=linux", str(v3_src)]).stdout)
+        v3_obj.write_bytes(run_cmd([str(compiler), "--target=x86_64", "--os=linux", str(v3_src)]).stdout)
         v3_bin = work / "simd_v3_blend"
         run_cmd([sys.executable, str(DEW), "build", "--compiler", str(compiler), "-o", str(v3_bin), str(v3_src)])
         assert subprocess.run([str(v3_bin)], capture_output=True, timeout=15).returncode == 42
@@ -803,7 +803,7 @@ def check_simd_first_class_ops(compiler: Path, work: Path):
             assert "vblendvps" in asm and "vblendvpd" in asm, asm
 
         sse2_bin = work / "simd_sse2"
-        run_cmd([sys.executable, str(DEW), "build", "--compiler", str(compiler), "-Dno_simd=true", "-o", str(sse2_bin), str(fixture)])
+        run_cmd([sys.executable, str(DEW), "build", "--compiler", str(compiler), "--no-simd", "-o", str(sse2_bin), str(fixture)])
         assert subprocess.run([str(sse2_bin)], capture_output=True, timeout=15).returncode == 42
 
 

@@ -85,12 +85,12 @@ def assert_compile_parity(
 def check_positive_self_host(compiler: Path):
     sh = self_host_sources()
     configs = [
-        ("self_host x86_64 release", ["-Dtarget=x86_64", "-Dos=linux"]),
-        ("self_host x86_64 debug", ["-Dtarget=x86_64", "-Dos=linux", "--opt=debug"]),
-        ("self_host x86_64 release+debug-full", ["-Dtarget=x86_64", "-Dos=linux", "--opt=release", "--debug-info=full"]),
-        ("self_host aarch64 release", ["-Dtarget=aarch64", "-Dos=linux"]),
-        ("self_host riscv64 release", ["-Dtarget=riscv64", "-Dos=linux"]),
-        ("self_host wasm32-wasi release", ["-Dtarget=wasm32-wasi"]),
+        ("self_host x86_64 release", ["--target=x86_64", "--os=linux"]),
+        ("self_host x86_64 debug", ["--target=x86_64", "--os=linux", "--opt=debug"]),
+        ("self_host x86_64 release+debug-full", ["--target=x86_64", "--os=linux", "--opt=release", "--debug-info=full"]),
+        ("self_host aarch64 release", ["--target=aarch64", "--os=linux"]),
+        ("self_host riscv64 release", ["--target=riscv64", "--os=linux"]),
+        ("self_host wasm32-wasi release", ["--target=wasm32-wasi"]),
     ]
     for label, args in configs:
         assert_compile_parity(compiler, label, args, sh, verify_flag="--verify-ir")
@@ -108,34 +108,34 @@ def check_positive_fixtures(compiler: Path):
         ROOT / "fixtures/stdlib.dew",
     ]
     fixture_cases = [
-        ("type-namespaced-functions x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/type-namespaced-functions.dew"]),
-        ("type-namespaced-functions wasm32-wasi", ["-Dtarget=wasm32-wasi"], [ROOT / "fixtures/type-namespaced-functions.dew"]),
-        ("type-namespaced-functions debug-full", ["-Dtarget=x86_64", "-Dos=linux", "--opt=release", "--debug-info=full"], [ROOT / "fixtures/type-namespaced-functions.dew"]),
-        ("auto-vec-loops x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/auto-vec-loops.dew"]),
-        ("simd-loops x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/simd-loops.dew"]),
-        ("simd-first-class-ops x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/simd-first-class-ops.dew"]),
-        ("simd-first-class-ops x86_64 debug-full", ["-Dtarget=x86_64", "-Dos=linux", "--opt=release", "--debug-info=full"], [ROOT / "fixtures/simd-first-class-ops.dew"]),
-        ("simd-first-class-ops aarch64", ["-Dtarget=aarch64", "-Dos=linux"], [ROOT / "fixtures/simd-first-class-ops.dew"]),
-        ("simd-first-class-ops riscv64", ["-Dtarget=riscv64", "-Dos=linux"], [ROOT / "fixtures/simd-first-class-ops.dew"]),
-        ("simd-first-class-ops wasm32-wasi", ["-Dtarget=wasm32-wasi"], [ROOT / "fixtures/simd-first-class-ops.dew"]),
-        ("stdlib x86_64", ["-Dtarget=x86_64", "-Dos=linux"], stdlib_bundle),
-        ("stdlib wasm32-wasi", ["-Dtarget=wasm32-wasi"], stdlib_bundle),
-        ("guards x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/guards.dew"]),
-        ("loop-carried-branches x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/loop-carried-branches.dew"]),
-        ("ir-pruning x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/ir-pruning.dew"]),
-        ("return-facts x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/return-facts.dew"]),
-        ("match-byte-table x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/match-byte-table.dew"]),
-        ("guarded-patterns x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/guarded-patterns.dew"]),
-        ("recursive-aggregates x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/recursive-aggregates.dew"]),
-        ("shared-mid-end-opts x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/shared-mid-end-opts.dew"]),
-        ("shared-mid-end-opts x86_64 debug-full", ["-Dtarget=x86_64", "-Dos=linux", "--opt=release", "--debug-info=full"], [ROOT / "fixtures/shared-mid-end-opts.dew"]),
-        ("shared-mid-end-opts aarch64", ["-Dtarget=aarch64", "-Dos=linux"], [ROOT / "fixtures/shared-mid-end-opts.dew"]),
-        ("shared-mid-end-opts riscv64", ["-Dtarget=riscv64", "-Dos=linux"], [ROOT / "fixtures/shared-mid-end-opts.dew"]),
-        ("shared-mid-end-opts wasm32-wasi", ["-Dtarget=wasm32-wasi"], [ROOT / "fixtures/shared-mid-end-opts.dew"]),
-        ("shared-mid-end-simd x86_64", ["-Dtarget=x86_64", "-Dos=linux"], [ROOT / "fixtures/shared-mid-end-simd.dew"]),
-        ("shared-mid-end-simd aarch64", ["-Dtarget=aarch64", "-Dos=linux"], [ROOT / "fixtures/shared-mid-end-simd.dew"]),
-        ("shared-mid-end-simd riscv64", ["-Dtarget=riscv64", "-Dos=linux"], [ROOT / "fixtures/shared-mid-end-simd.dew"]),
-        ("shared-mid-end-simd wasm32-wasi", ["-Dtarget=wasm32-wasi"], [ROOT / "fixtures/shared-mid-end-simd.dew"]),
+        ("type-namespaced-functions x86_64", ["--target=x86_64", "--os=linux"], [ROOT / "fixtures/type-namespaced-functions.dew"]),
+        ("type-namespaced-functions wasm32-wasi", ["--target=wasm32-wasi"], [ROOT / "fixtures/type-namespaced-functions.dew"]),
+        ("type-namespaced-functions debug-full", ["--target=x86_64", "--os=linux", "--opt=release", "--debug-info=full"], [ROOT / "fixtures/type-namespaced-functions.dew"]),
+        ("auto-vec-loops x86_64", ["--target=x86_64", "--os=linux"], [ROOT / "fixtures/auto-vec-loops.dew"]),
+        ("simd-loops x86_64", ["--target=x86_64", "--os=linux"], [ROOT / "fixtures/simd-loops.dew"]),
+        ("simd-first-class-ops x86_64", ["--target=x86_64", "--os=linux"], [ROOT / "fixtures/simd-first-class-ops.dew"]),
+        ("simd-first-class-ops x86_64 debug-full", ["--target=x86_64", "--os=linux", "--opt=release", "--debug-info=full"], [ROOT / "fixtures/simd-first-class-ops.dew"]),
+        ("simd-first-class-ops aarch64", ["--target=aarch64", "--os=linux"], [ROOT / "fixtures/simd-first-class-ops.dew"]),
+        ("simd-first-class-ops riscv64", ["--target=riscv64", "--os=linux"], [ROOT / "fixtures/simd-first-class-ops.dew"]),
+        ("simd-first-class-ops wasm32-wasi", ["--target=wasm32-wasi"], [ROOT / "fixtures/simd-first-class-ops.dew"]),
+        ("stdlib x86_64", ["--target=x86_64", "--os=linux"], stdlib_bundle),
+        ("stdlib wasm32-wasi", ["--target=wasm32-wasi"], stdlib_bundle),
+        ("guards x86_64", ["--target=x86_64", "--os=linux"], [ROOT / "fixtures/guards.dew"]),
+        ("loop-carried-branches x86_64", ["--target=x86_64", "--os=linux"], [ROOT / "fixtures/loop-carried-branches.dew"]),
+        ("ir-pruning x86_64", ["--target=x86_64", "--os=linux"], [ROOT / "fixtures/ir-pruning.dew"]),
+        ("return-facts x86_64", ["--target=x86_64", "--os=linux"], [ROOT / "fixtures/return-facts.dew"]),
+        ("match-byte-table x86_64", ["--target=x86_64", "--os=linux"], [ROOT / "fixtures/match-byte-table.dew"]),
+        ("guarded-patterns x86_64", ["--target=x86_64", "--os=linux"], [ROOT / "fixtures/guarded-patterns.dew"]),
+        ("recursive-aggregates x86_64", ["--target=x86_64", "--os=linux"], [ROOT / "fixtures/recursive-aggregates.dew"]),
+        ("shared-mid-end-opts x86_64", ["--target=x86_64", "--os=linux"], [ROOT / "fixtures/shared-mid-end-opts.dew"]),
+        ("shared-mid-end-opts x86_64 debug-full", ["--target=x86_64", "--os=linux", "--opt=release", "--debug-info=full"], [ROOT / "fixtures/shared-mid-end-opts.dew"]),
+        ("shared-mid-end-opts aarch64", ["--target=aarch64", "--os=linux"], [ROOT / "fixtures/shared-mid-end-opts.dew"]),
+        ("shared-mid-end-opts riscv64", ["--target=riscv64", "--os=linux"], [ROOT / "fixtures/shared-mid-end-opts.dew"]),
+        ("shared-mid-end-opts wasm32-wasi", ["--target=wasm32-wasi"], [ROOT / "fixtures/shared-mid-end-opts.dew"]),
+        ("shared-mid-end-simd x86_64", ["--target=x86_64", "--os=linux"], [ROOT / "fixtures/shared-mid-end-simd.dew"]),
+        ("shared-mid-end-simd aarch64", ["--target=aarch64", "--os=linux"], [ROOT / "fixtures/shared-mid-end-simd.dew"]),
+        ("shared-mid-end-simd riscv64", ["--target=riscv64", "--os=linux"], [ROOT / "fixtures/shared-mid-end-simd.dew"]),
+        ("shared-mid-end-simd wasm32-wasi", ["--target=wasm32-wasi"], [ROOT / "fixtures/shared-mid-end-simd.dew"]),
     ]
     for label, args, srcs in fixture_cases:
         assert_compile_parity(compiler, label, args, srcs, verify_flag="--verify-ir")
@@ -1242,8 +1242,8 @@ def check_synthetic_unit_tests(compiler: Path, work: Path):
 
     res = run_cmd([
         str(compiler),
-        f"-Dtarget={arch}",
-        f"-Dos={os_name}",
+        f"--target={arch}",
+        f"--os={os_name}",
         str(SELF_HOST_DIR / "00_schema" / "ir_opcodes.dew"),
         str(SELF_HOST_DIR / "00_schema" / "tape_normalize.dew"),
         str(SELF_HOST_DIR / "00_schema" / "verify_ir.dew"),
@@ -1289,7 +1289,7 @@ def check_e2e_pr95_fault_injection(compiler: Path, work: Path):
     faulty_obj = work / "faulty_compiler.o"
     faulty_bin = work / "faulty_compiler"
 
-    comp = run_cmd([str(compiler), f"-Dtarget={arch}", f"-Dos={os_name}", *[str(s) for s in sources]])
+    comp = run_cmd([str(compiler), f"--target={arch}", f"--os={os_name}", *[str(s) for s in sources]])
     if comp.returncode != 0:
         raise AssertionError(f"failed to compile faulty compiler: {comp.stderr.decode('utf-8', 'replace')}")
     faulty_obj.write_bytes(comp.stdout)
@@ -1319,7 +1319,7 @@ pub fn trigger(x: U32) -> U32 {
         encoding="utf-8",
     )
 
-    caught = run_cmd([str(faulty_bin), "--verify-ir", f"-Dtarget={arch}", f"-Dos={os_name}", str(repro)])
+    caught = run_cmd([str(faulty_bin), "--verify-ir", f"--target={arch}", f"--os={os_name}", str(repro)])
     stderr_txt = caught.stderr.decode("utf-8", "replace")
     if caught.returncode != 3 or caught.stdout:
         raise AssertionError(
@@ -1331,7 +1331,7 @@ pub fn trigger(x: U32) -> U32 {
             raise AssertionError(f"PR #95 fault injection stderr missing {expected!r}:\n{stderr_txt}")
 
     # With --verify-after-each-pass, the fault must be pinpointed immediately at `simplify-control`.
-    caught_each = run_cmd([str(faulty_bin), "--verify-after-each-pass", f"-Dtarget={arch}", f"-Dos={os_name}", str(repro)])
+    caught_each = run_cmd([str(faulty_bin), "--verify-after-each-pass", f"--target={arch}", f"--os={os_name}", str(repro)])
     stderr_each = caught_each.stderr.decode("utf-8", "replace")
     if caught_each.returncode != 3 or caught_each.stdout:
         raise AssertionError(
@@ -1343,10 +1343,10 @@ pub fn trigger(x: U32) -> U32 {
             raise AssertionError(f"PR #95 --verify-after-each-pass stderr missing {expected!r}:\n{stderr_each}")
 
     # Confirm the clean compiler passes the exact same reproducer with both flags.
-    clean = run_cmd([str(compiler), "--verify-ir", f"-Dtarget={arch}", f"-Dos={os_name}", str(repro)])
+    clean = run_cmd([str(compiler), "--verify-ir", f"--target={arch}", f"--os={os_name}", str(repro)])
     if clean.returncode != 0 or clean.stderr:
         raise AssertionError(f"clean compiler rejected PR #95 reproducer (--verify-ir): rc={clean.returncode}\n{clean.stderr!r}")
-    clean_each = run_cmd([str(compiler), "--verify-after-each-pass", f"-Dtarget={arch}", f"-Dos={os_name}", str(repro)])
+    clean_each = run_cmd([str(compiler), "--verify-after-each-pass", f"--target={arch}", f"--os={os_name}", str(repro)])
     if clean_each.returncode != 0 or clean_each.stderr:
         raise AssertionError(f"clean compiler rejected PR #95 reproducer (--verify-after-each-pass): rc={clean_each.returncode}\n{clean_each.stderr!r}")
 
@@ -1631,7 +1631,7 @@ def check_outer_const_no_orphan_scratch_mark(compiler: Path, work: Path) -> None
         "}\n",
         encoding="utf-8",
     )
-    res = run_cmd([str(compiler), "-Dtarget=x86_64", "--dump-ir", str(src)], timeout=30)
+    res = run_cmd([str(compiler), "--target=x86_64", "--dump-ir", str(src)], timeout=30)
     if res.returncode != 0:
         raise AssertionError(f"outer_const_mark --dump-ir failed: rc={res.returncode}\n{res.stderr.decode('utf-8', 'replace')}")
     ir = res.stdout.decode("utf-8", "replace")
@@ -1733,7 +1733,7 @@ def check_wide_string_struct_verify_ir(compiler: Path, work: Path) -> None:
     )
     for target in ("x86_64", "aarch64", "riscv64"):
         res = run_cmd(
-            [str(compiler), f"-Dtarget={target}", "-Dos=linux", "--verify-after-each-pass", str(src)],
+            [str(compiler), f"--target={target}", "--os=linux", "--verify-after-each-pass", str(src)],
             timeout=30,
         )
         if res.returncode != 0:

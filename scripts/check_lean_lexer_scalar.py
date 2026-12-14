@@ -231,7 +231,7 @@ def check(compiler, lake, directory):
     for name, (_, source) in outer_splits.items():
         probe = directory / f"{name}.dew"
         probe.write_bytes(source)
-        run = subprocess.run([compiler, "-Dtarget=wasm32-wasi", probe], capture_output=True, timeout=60)
+        run = subprocess.run([compiler, "--target=wasm32-wasi", probe], capture_output=True, timeout=60)
         if run.returncode != 1 or run.stdout or not run.stderr:
             raise ValueError(f"{name}: compiler accepted an outer expression line break")
     bad_sources.update(outer_splits)
@@ -247,7 +247,7 @@ def check(compiler, lake, directory):
     def fresh_pipeline(name, source):
         probe = directory / f"{name}.dew"
         probe.write_bytes(source)
-        report = subprocess.run([compiler, "--dump-ir", "--no-optimize", "-Dtarget=wasm32-wasi", probe],
+        report = subprocess.run([compiler, "--dump-ir", "--no-optimize", "--target=wasm32-wasi", probe],
                                 stdout=subprocess.PIPE, check=True, timeout=60).stdout
         return report, compile_source(compiler, probe)
 

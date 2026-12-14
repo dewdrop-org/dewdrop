@@ -105,8 +105,8 @@ CALL_REPORT = """
 
 
 def compile_source(compiler, target, source, *flags, expected=0, diagnostic=None):
-    os_args = ["-Dos=linux"] if target in SELF_HOST_NATIVE_TARGETS else []
-    return run([compiler, "--no-optimize", f"-Dtarget={target}", *os_args, *flags, source],
+    os_args = ["--os=linux"] if target in SELF_HOST_NATIVE_TARGETS else []
+    return run([compiler, "--no-optimize", f"--target={target}", *os_args, *flags, source],
                expected, diagnostic)
 
 
@@ -141,7 +141,7 @@ def check_wasm(directory, compiler, wasmtime):
                 if compile_source(compiler, target, source, *flags, expected=1, diagnostic=WASM_DIAGNOSTIC):
                     raise AssertionError(f"{target} rejected case {name} emitted an artifact")
         artifact = directory / f"wasip2-{name}.wasm"
-        run([ROOT / "dew", "build", "--compiler", compiler, "-Dtarget=wasm32-wasip2",
+        run([ROOT / "dew", "build", "--compiler", compiler, "--target=wasm32-wasip2",
              "-o", artifact, source], 1, WASM_DIAGNOSTIC)
         if artifact.exists() and artifact.read_bytes():
             raise AssertionError(f"wasm32-wasip2 rejected case {name} emitted an artifact")

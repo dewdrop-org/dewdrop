@@ -50,17 +50,17 @@ def check_native(args, runner, work):
             link = ["--allow-extern", "recursion_probe"]
         elif case == "no-context":
             link = ["--link-provider", "recursion_probe", ctx_provider(args.clang, work)]
-        subprocess.run([*build, f"-Drecursion_probe={case}", *link, "-o", executable, SOURCE], check=True)
+        subprocess.run([*build, f"-Frecursion_probe={case}", *link, "-o", executable, SOURCE], check=True)
         expect([*runner, executable], status, stderr)
 
     for case in ("bounded", "overflow"):
         executable = work / f"task-{case}"
-        subprocess.run([*build, f"-Drecursion_probe=task-{case}", "-o", executable, SOURCE], check=True)
+        subprocess.run([*build, f"-Frecursion_probe=task-{case}", "-o", executable, SOURCE], check=True)
         for workers in ("0", "1"):
             expect([*runner, executable], *CASES[case],
                    env={**os.environ, "DEW_TASK_WORKERS": workers, "DEW_TASK_QUEUE": "1"})
 
-    dump = [args.compiler, "--target", "x86_64", "--os", "linux", "-Drecursion_probe=bounded"]
+    dump = [args.compiler, "--target", "x86_64", "--os", "linux", "-Frecursion_probe=bounded"]
     ir = subprocess.run([*dump, "--dump-ir", "--guards", SOURCE],
                         check=True, capture_output=True, text=True).stdout
     descend, main = ir.split("\nfunc descend:\n", 1)[1].split("\nfunc main:\n", 1)
@@ -78,7 +78,7 @@ def check_wasi(args, work):
     for case in ("bounded", "overflow"):
         output = work / f"{case}.wasm"
         subprocess.run([ROOT / "dew", "build", "--compiler", args.compiler, "--target", "wasm32-wasi",
-                        f"-Drecursion_probe={case}", "-o", output, SOURCE], check=True)
+                        f"-Frecursion_probe={case}", "-o", output, SOURCE], check=True)
         expect([args.wasmtime, output], *CASES[case])
 
 

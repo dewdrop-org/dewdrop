@@ -49,7 +49,7 @@ def select_alignment(baseline, candidate, arguments):
 def build_tuned_executable(raw_obj, compiler, sources, link_object, output, arguments, env):
     variant = raw_obj.with_name("aligned.o")
     with variant.open("wb") as stream:
-        subprocess.run([*compiler, "-Dalign_loops=auto", *sources], stdout=stream, env=env, check=True)
+        subprocess.run([*compiler, "--align-loops=auto", *sources], stdout=stream, env=env, check=True)
     same = filecmp.cmp(raw_obj, variant, shallow=False)
 
     output.parent.mkdir(parents=True, exist_ok=True)

@@ -83,17 +83,17 @@ def run_tests(args):
     if runtime in ("wasmtime", "slipstream"):
         platform = None
         if target != "wasm32-wasi":
-            raise ValueError(f"-Druntime={runtime} requires a wasm32-wasi target")
+            raise ValueError(f"--runner={runtime} requires a wasm32-wasi target")
     elif runtime == "native":
         platform = f"{native_host_os()}-{arch}"
         if platform not in FORMATS or target != arch:
-            raise ValueError("-Druntime=native requires a supported native target for this host")
+            raise ValueError("--runner=native requires a supported native target for this host")
     else:
         raise ValueError(f"unknown test runtime {runtime!r}, expected wasmtime, slipstream or native")
 
     compiler = (args.compiler or default_compiler()).resolve(strict=True)
     if platform is None and has_native_link_flags(args):
-        raise ValueError("native linking flags require -Druntime=native")
+        raise ValueError("native linking flags require --runner=native")
     raw_sources = expand_sources(args.sources) if args.sources else []
     discovered = not raw_sources
     project, sources = (Path.cwd(), raw_sources) if raw_sources else project_sources(Path.cwd())

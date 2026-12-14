@@ -15,7 +15,7 @@ from lean_control_dump import export_terms, parse_report
 
 def compile_report(compiler: Path, source: Path) -> bytes:
     return subprocess.run(
-        [compiler, "--dump-ir", "--no-optimize", "-Dtarget=wasm32-unknown", source],
+        [compiler, "--dump-ir", "--no-optimize", "--target=wasm32-unknown", source],
         check=True,
         stdout=subprocess.PIPE,
     ).stdout

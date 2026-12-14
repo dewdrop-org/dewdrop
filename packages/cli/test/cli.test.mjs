@@ -23,7 +23,7 @@ test('ESM compile() compiles Dew to wasm32-wasi and native x86_64 ELF', async ()
   const source = 'pub fn main() -> U32 { 42 }\n';
 
   const wasmRes = await compile({
-    args: ['-Dtarget=wasm32-wasi', 'main.dew'],
+    args: ['--target=wasm32-wasi', 'main.dew'],
     files: { 'main.dew': source },
   });
   assert.equal(wasmRes.exitCode, 0, wasmRes.stderr);
@@ -31,7 +31,7 @@ test('ESM compile() compiles Dew to wasm32-wasi and native x86_64 ELF', async ()
   assert.deepEqual([...wasmRes.artifact.subarray(0, 4)], [0x00, 0x61, 0x73, 0x6d]);
 
   const elfRes = await compile({
-    args: ['-Dtarget=x86_64', '-Dos=linux', 'main.dew'],
+    args: ['--target=x86_64', '--os=linux', 'main.dew'],
     files: { 'main.dew': source },
   });
   assert.equal(elfRes.exitCode, 0, elfRes.stderr);
@@ -40,14 +40,14 @@ test('ESM compile() compiles Dew to wasm32-wasi and native x86_64 ELF', async ()
 
 test('ESM compile() supports stdin and reports structured diagnostics on error', async () => {
   const ok = await compile({
-    args: ['-Dtarget=wasm32-wasi'],
+    args: ['--target=wasm32-wasi'],
     stdin: 'pub fn main() -> U32 { 7 }\n',
   });
   assert.equal(ok.exitCode, 0, ok.stderr);
   assert.deepEqual([...ok.artifact.subarray(0, 4)], [0x00, 0x61, 0x73, 0x6d]);
 
   const bad = await compile({
-    args: ['-Dtarget=wasm32-wasi', 'broken.dew'],
+    args: ['--target=wasm32-wasi', 'broken.dew'],
     files: { 'broken.dew': 'pub fn main() -> U32 { true }\n' },
   });
   assert.notEqual(bad.exitCode, 0);

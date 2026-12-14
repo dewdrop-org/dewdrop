@@ -162,7 +162,7 @@ def main():
         str(ROOT / "stdlib/io.dew"),
         str(ROOT / "stdlib/fs.dew"),
     )
-    for flags in ((), ("-Dtarget=wasm32-wasi",), ("-Dtarget=wasm32-wasip2",)):
+    for flags in ((), ("--target=wasm32-wasi",), ("--target=wasm32-wasip2",)):
         run((sys.executable, str(ROOT / "dew"), "test", *flags, *io_fs), cwd=ROOT)
     print("io + fs tests passed on Linux x86-64, WASI Preview 1, and WASI 0.2", flush=True)
 
@@ -174,7 +174,7 @@ def main():
         str(ROOT / "stdlib/io.dew"),
         str(ROOT / "stdlib/sockets.dew"),
     )
-    for flags in ((), ("-Dtarget=wasm32-wasip2",)):
+    for flags in ((), ("--target=wasm32-wasip2",)):
         run((sys.executable, str(ROOT / "dew"), "test", *flags, *sockets_suite), cwd=ROOT)
     print("IPv4/IPv6 TCP + UDP socket tests passed on Linux x86-64 and WASI 0.2", flush=True)
 
@@ -186,7 +186,7 @@ def main():
         probe_obj = work / "static_probe.o"
         probe_bin = work / "static_probe"
         with probe_obj.open("wb") as out:
-            run((str(COMPILER), "-Dtarget=x86_64", str(probe_src)), stdout=out)
+            run((str(COMPILER), "--target=x86_64", str(probe_src)), stdout=out)
         from native_link import dewlink_command
         run(dewlink_command("linux-x86_64", probe_obj, probe_bin))
         elf_headers = run(("readelf", "-lW", str(probe_bin)), capture_output=True).stdout
@@ -213,7 +213,7 @@ def main():
         mtime_bin = work / "mtime-probe"
         with mtime_obj.open("wb") as out:
             run((
-                str(COMPILER), "-Dtarget=x86_64", str(mtime_src),
+                str(COMPILER), "--target=x86_64", str(mtime_src),
                 str(ROOT / "stdlib/types.dew"),
                 str(ROOT / "stdlib/bytes.dew"),
                 str(ROOT / "stdlib/io.dew"),
@@ -244,7 +244,7 @@ def main():
         sym_bin = work / "symlink-remove"
         with sym_obj.open("wb") as out:
             run((
-                str(COMPILER), "-Dtarget=x86_64", str(sym_src),
+                str(COMPILER), "--target=x86_64", str(sym_src),
                 str(ROOT / "stdlib/types.dew"),
                 str(ROOT / "stdlib/bytes.dew"),
                 str(ROOT / "stdlib/io.dew"),
@@ -270,7 +270,7 @@ def main():
             tls_bin = work / "tls_https"
             with tls_obj.open("wb") as out:
                 run((
-                    str(COMPILER), "-Dtarget=x86_64", str(tls_src),
+                    str(COMPILER), "--target=x86_64", str(tls_src),
                     str(ROOT / "stdlib/types.dew"),
                     str(ROOT / "stdlib/bytes.dew"),
                     str(ROOT / "stdlib/io.dew"),

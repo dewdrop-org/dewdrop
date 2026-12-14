@@ -343,7 +343,7 @@ _build-cli-tool name manifest bootstrap_link="false":
     fi
     tmp_obj=$(mktemp "build/.{{ name }}.XXXXXX.o")
     trap 'rm -f -- "$tmp_obj" "$output.tmp" "$output.boot"' EXIT
-    {{ quote(SELF_HOST_EXE) }} -Dtarget={{ quote(SELF_HOST_ARCH) }} -Dos=linux "${srcs[@]}" > "$tmp_obj"
+    {{ quote(SELF_HOST_EXE) }} --target={{ quote(SELF_HOST_ARCH) }} --os=linux "${srcs[@]}" > "$tmp_obj"
     if [[ -x build/dewlink ]]; then
         build/dewlink "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
     elif [[ {{ quote(bootstrap_link) }} == true ]]; then
@@ -401,7 +401,7 @@ dewpkg: dewlink
     fi
     tmp=$(mktemp -d build/.dewpkg.XXXXXX)
     trap 'rm -rf "$tmp"' EXIT
-    {{ quote(SELF_HOST_EXE) }} -Dtarget={{ quote(SELF_HOST_ARCH) }} -Dos=linux "${sources[@]}" > "$tmp/pkg.o"
+    {{ quote(SELF_HOST_EXE) }} --target={{ quote(SELF_HOST_ARCH) }} --os=linux "${sources[@]}" > "$tmp/pkg.o"
     build/dewlink "$tmp/pkg.o" -o "$tmp/dewpkg" --target {{ quote(SELF_HOST_ARCH) }} --os linux --allow-extern libc --host-tls --compiler {{ quote(SELF_HOST_EXE) }} --strip
     mv "$tmp/dewpkg" "$output"
 
@@ -416,7 +416,7 @@ check-cli: tools check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_run_cache.py
     build/dewtest fixtures/checked/stdlib_binbuf_test.dew stdlib/bytes.dew stdlib/binbuf.dew
     build/dewtest fixtures/checked/stdlib_flags_test.dew stdlib/bytes.dew stdlib/args.dew stdlib/flags.dew
-    build/dewtest -Dtarget=wasm32-wasi fixtures/checked/stdlib_flags_test.dew stdlib/bytes.dew stdlib/args.dew stdlib/flags.dew
+    build/dewtest --target=wasm32-wasi fixtures/checked/stdlib_flags_test.dew stdlib/bytes.dew stdlib/args.dew stdlib/flags.dew
     build/dewtest fixtures/checked/stdlib_proc_test.dew stdlib/types.dew stdlib/bytes.dew stdlib/io.dew stdlib/fs.dew stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew
     build/dewtest tooling/cli/tests_bench.dew tooling/cli/bench_stats.dew @scripts/dew/std_deps.rsp
     build/dewtest tooling/cli/tests_package.dew tooling/cli/source_args.dew tooling/cli/package_link.dew tooling/cli/tune_align.dew @scripts/dew/std_deps.rsp stdlib/json.dew
@@ -452,8 +452,8 @@ release-linux: self-host
     cp --preserve=mode -- "$input" "$temporary"
     {{ quote(STRIP) }} {{ STRIP_FLAGS }} "$temporary"
     mapfile -t sources < <(sed 's|^|self_host/|' self_host/sources.txt)
-    "$input" -Dtarget=wasm32-wasi "${sources[@]}" > "$expected"
-    "$temporary" -Dtarget=wasm32-wasi "${sources[@]}" > "$actual"
+    "$input" --target=wasm32-wasi "${sources[@]}" > "$expected"
+    "$temporary" --target=wasm32-wasi "${sources[@]}" > "$actual"
     cmp "$expected" "$actual"
     mv "$temporary" "$output"
     printf 'built %s: %s -> %s bytes\n' "$output" "$(wc -c < "$input")" "$(wc -c < "$output")"
@@ -509,7 +509,7 @@ _link-self-host-rebuild: dewlink dewtest
     fi
     build/dewlink --compiler-host --target "$arch" --os "$os_name" --compiler {{ quote(SELF_HOST_EXE) }} \
         "$rebuild/fixtures/complete-compiler.$arch.o" -o "$rebuild/dewdrop-native$suffix"
-    {{ quote(SELF_HOST_EXE) }} -Dtarget="$arch" < fixtures/self-host-native.dew > "$rebuild/probe.o"
+    {{ quote(SELF_HOST_EXE) }} --target="$arch" < fixtures/self-host-native.dew > "$rebuild/probe.o"
     build/dewlink --target "$arch" --os "$os_name" --compiler {{ quote(SELF_HOST_EXE) }} \
         "$rebuild/probe.o" -o "$rebuild/probe$suffix"
     probes=$(build/dewtest self-host-matrix execution-probes)
@@ -763,7 +763,7 @@ check-tape-fuzz *args: dewtapefuzz
 tape-fuzz-smoke *args: dewtapefuzz
     {{ quote(PYTHON) }} scripts/tape_fuzz_diff.py --compiler {{ quote(SELF_HOST_EXE) }} --generator build/dewtapefuzz --default-seeds 50 {{ args }}
 
-# Compile all positive fixtures/proofs/*.dew with --verify-ir -Dclobber=true across all native ISAs
+# Compile all positive fixtures/proofs/*.dew with --verify-ir --verify-clobber across all native ISAs
 # and wasm32-unknown, plus run fast indirect-recursion and guard-purity proof checks.
 check-proofs-fast: dewlink
     #!/usr/bin/env bash
@@ -785,14 +785,14 @@ check-proofs-fast: dewlink
         if src in negative_cycle:
             continue
         for target in ("x86_64", "aarch64", "riscv64"):
-            flags = [f"-Dtarget={target}", "-Dos=linux", "--verify-ir", "-Dclobber=true"]
+            flags = [f"--target={target}", "--os=linux", "--verify-ir", "--verify-clobber"]
             res = subprocess.run([compiler, *flags, src], capture_output=True)
             if res.returncode != 0:
                 raise SystemExit(
                     f"proof fixture {src} failed under {' '.join(flags)} (rc={res.returncode}):\n"
                     + res.stderr.decode("utf-8", "replace")
                 )
-        wres = subprocess.run([compiler, "-Dtarget=wasm32-unknown", "--verify-ir", src], capture_output=True)
+        wres = subprocess.run([compiler, "--target=wasm32-unknown", "--verify-ir", src], capture_output=True)
         if wres.returncode == 0:
             wasm_ok += 1
         elif b"function pointer operations require a native target" not in wres.stderr:

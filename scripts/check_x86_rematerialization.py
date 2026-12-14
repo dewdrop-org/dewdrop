@@ -8,7 +8,7 @@ Verifies:
 2. Scalar constants, simple `lea` addresses (`base +/- disp`, `base + idx*scale`, `idx*{5,8}`),
    and frame-base `OP_STACK_ALLOCA` addresses are rematerialized without spilling across calls
    and preserve live EFLAGS (`mov r32, 0` / `lea`, never flag-clobbering `xor`).
-3. `-Dclobber=true` and `-Dspills=true` preserve byte-identical object output.
+3. `--verify-clobber` and `--warn-spills` preserve byte-identical object output.
 4. `--opt=release --debug-info=full` emits byte-identical `.text` to `--debug-info=none`.
 5. Native linked x86-64 execution matches exact Python reference outputs on all test cases.
 """
@@ -29,7 +29,7 @@ FIXTURE = ROOT / "fixtures" / "x86-rematerialization.dew"
 
 def compile_obj(compiler: Path, source: Path, *flags: str) -> tuple[bytes, bytes]:
     proc = subprocess.run(
-        [str(compiler), "-Dtarget=x86_64", "-Dos=linux", *flags, str(source)],
+        [str(compiler), "--target=x86_64", "--os=linux", *flags, str(source)],
         cwd=ROOT,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -194,15 +194,15 @@ def main() -> None:
         compiler = (ROOT / compiler).resolve()
 
     obj_base, _ = compile_obj(compiler, FIXTURE)
-    obj_spills, _ = compile_obj(compiler, FIXTURE, "-Dspills=true")
-    obj_clobber, _ = compile_obj(compiler, FIXTURE, "-Dclobber=true")
-    obj_both, _ = compile_obj(compiler, FIXTURE, "-Dclobber=true", "-Dspills=true")
+    obj_spills, _ = compile_obj(compiler, FIXTURE, "--warn-spills")
+    obj_clobber, _ = compile_obj(compiler, FIXTURE, "--verify-clobber")
+    obj_both, _ = compile_obj(compiler, FIXTURE, "--verify-clobber", "--warn-spills")
     obj_dbg, _ = compile_obj(compiler, FIXTURE, "--opt=release", "--debug-info=full")
 
     if obj_base != obj_spills:
-        raise AssertionError("-Dspills=true changed object output on x86-rematerialization.dew")
+        raise AssertionError("--warn-spills changed object output on x86-rematerialization.dew")
     if obj_clobber != obj_both:
-        raise AssertionError("-Dspills=true changed -Dclobber=true object output on x86-rematerialization.dew")
+        raise AssertionError("--warn-spills changed --verify-clobber object output on x86-rematerialization.dew")
     if extract_text_section(obj_base) != extract_text_section(obj_dbg):
         raise AssertionError("--opt=release --debug-info=full .text differs from --debug-info=none")
 

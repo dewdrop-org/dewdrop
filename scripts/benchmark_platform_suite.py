@@ -86,7 +86,7 @@ def run_checked(cmd: list[str], *, cwd: Path = ROOT, stdout_path: Path | None = 
 
 def build_dew_tool(target_arch: str, sources: list[str], out_bin: Path) -> Path:
     obj = out_bin.with_suffix(".o")
-    run_checked([str(COMPILER), f"-Dtarget={target_arch}", "-Dos=linux", *sources], stdout_path=obj)
+    run_checked([str(COMPILER), f"--target={target_arch}", "--os=linux", *sources], stdout_path=obj)
     from native_link import dewlink_command
     cmd = dewlink_command(f"linux-{target_arch}", obj, out_bin, "--compiler", COMPILER)
     run_checked(cmd)
@@ -218,7 +218,7 @@ def build_artifacts(work: Path, target_arch: str) -> dict[str, Path]:
     # 4. opt_passes object for instruction-mix telemetry
     opt_obj = work / f"opt_passes_{target_arch}.o"
     run_checked([
-        str(COMPILER), f"-Dtarget={target_arch}", "-Dos=linux", "--bench",
+        str(COMPILER), f"--target={target_arch}", "--os=linux", "--bench",
         str(ROOT / "fixtures/benches/opt_passes_bench.dew"),
     ], stdout_path=opt_obj)
     arts["opt_passes_obj"] = opt_obj

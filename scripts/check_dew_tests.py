@@ -50,7 +50,7 @@ test "inactive" { missing_function() }
     malformed.write_bytes(br'test "bad \q" {}')
 
     for target in ("x86_64", "wasm32-wasi"):
-        flag = f"-Dtarget={target}"
+        flag = f"--target={target}"
         regular = subprocess.check_output((COMPILER, flag, app))
         assert subprocess.check_output((COMPILER, flag, first, second, bad)) == regular
         result = subprocess.run((COMPILER, "--test", flag, first, bad), capture_output=True)
@@ -58,17 +58,17 @@ test "inactive" { missing_function() }
 
     configurations = [
         ("native", ()),
-        ("wasmtime", ("-Dtarget=wasm32-wasi",)),
-        ("wasmtime", ("-Druntime=wasmtime",)),
-        ("wasmtime", ("-Druntime=wasmtime", "-Dtarget=wasm-wasi")),
-        ("native", ("-Druntime=native",)),
-        ("native", ("-Dtarget=x86_64",)),
+        ("wasmtime", ("--target=wasm32-wasi",)),
+        ("wasmtime", ("--runner=wasmtime",)),
+        ("wasmtime", ("--runner=wasmtime", "--target=wasm-wasi")),
+        ("native", ("--runner=native",)),
+        ("native", ("--target=x86_64",)),
     ]
     if shutil.which(os.environ.get("DEW_SLIPSTREAM", "slip")):
-        configurations.append(("slipstream", ("-Druntime=slipstream", "-Dtarget=wasm-wasi")))
+        configurations.append(("slipstream", ("--runner=slipstream", "--target=wasm-wasi")))
     def check_configuration(config):
         runtime, flags = config
-        command = (COMPILER, "test", *flags, "-Dextra=yes")
+        command = (COMPILER, "test", *flags, "-Fextra=yes")
         result = subprocess.run((*command, first, second), capture_output=True)
         assert result.returncode == 1, result
         assert result.stdout.decode().splitlines() == [
@@ -85,10 +85,10 @@ test "inactive" { missing_function() }
         assert (result.returncode, result.stdout.decode().splitlines()[-1]) == (0, "2 passed, 0 failed"), result
 
     negative_cases = (
-        (("-Druntime=unknown",), b"unknown test runtime"),
-        (("-Druntime=wasmtime", "-Druntime=native"), b"duplicate feature: runtime"),
-        (("-Druntime=wasmtime", "-Dtarget=x86_64"), b"requires a wasm32-wasi target"),
-        (("-Druntime=native", "-Dtarget=wasm32-wasi"), b"requires a supported native target"),
+        (("--runner=unknown",), b"unknown test runtime"),
+        (("--runner=wasmtime", "--runner=native"), b"duplicate feature: runtime"),
+        (("--runner=wasmtime", "--target=x86_64"), b"requires a wasm32-wasi target"),
+        (("--runner=native", "--target=wasm32-wasi"), b"requires a supported native target"),
     )
 
     def check_negative(case):

@@ -162,7 +162,7 @@ function Test-CompilerInstallation([string]$Directory) {
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = Join-Path $Directory "dewdrop.exe"
-    $psi.Arguments = "-Dtarget=wasm32-wasi `"$smokeSrc`""
+    $psi.Arguments = "--target=wasm32-wasi `"$smokeSrc`""
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true

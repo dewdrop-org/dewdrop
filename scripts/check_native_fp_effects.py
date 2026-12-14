@@ -77,7 +77,7 @@ def main():
         artifact = root / "Dew.o"
         executable = root / "Dew"
         with artifact.open("wb") as output:
-            subprocess.run((args.compiler.resolve(), "-Dtarget=x86_64", source),
+            subprocess.run((args.compiler.resolve(), "--target=x86_64", source),
                            stdout=output, check=True)
         subprocess.run((args.cc, "-O2", host, artifact, "-o", executable), check=True)
         print("Dew", flush=True)

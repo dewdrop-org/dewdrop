@@ -51,7 +51,7 @@ NATIVE_START = {
 
 def compile_target(compiler, target, source, output, extra=()):
     emitted = subprocess.run(
-        [compiler, f"-Dtarget={target}", *extra, source],
+        [compiler, f"--target={target}", *extra, source],
         check=True, capture_output=True, timeout=60,
     ).stdout
     output.write_bytes(emitted)
@@ -253,7 +253,7 @@ def check(compiler, baseline, wasmtime, run_native, clang, lld, work):
         natives = {}
         for target, _, _ in NATIVE_TARGETS:
             obj = work / f"{name}-{target}.o"
-            natives[target] = compile_target(compiler, target, path, obj, ("-Dos=linux",))
+            natives[target] = compile_target(compiler, target, path, obj, ("--os=linux",))
             if run_native:
                 expect_native_runtime(target, obj, expected, True, work, name, clang, lld)
         lines += witness_case(name, source, wasm, natives, expected, split)
@@ -284,7 +284,7 @@ def check(compiler, baseline, wasmtime, run_native, clang, lld, work):
             expect_runtime(wasmtime, prior, 42)
         for target, suffix, module in NATIVE_TARGETS:
             old_obj = work / f"old-split-{target}.o"
-            old_elf = compile_target(baseline, target, work / "split.dew", old_obj, ("-Dos=linux",))
+            old_elf = compile_target(baseline, target, work / "split.dew", old_obj, ("--os=linux",))
             lines += [
                 f"private def oldSplit{suffix} : ByteArray := {byte_array(old_elf)}",
                 f"theorem old{suffix}Result : {module}.observed oldSplit{suffix} = some (42 : Int) := by decide +kernel",

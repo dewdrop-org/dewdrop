@@ -9,7 +9,7 @@ from check_lean_wasm import FIXTURES, ROOT, byte_array, change_export_index, rep
 
 def compile_source(compiler, source):
     return subprocess.run(
-        [compiler, "--no-optimize", "-Dtarget=wasm32-unknown", source],
+        [compiler, "--no-optimize", "--target=wasm32-unknown", source],
         check=True, stdout=subprocess.PIPE,
     ).stdout
 

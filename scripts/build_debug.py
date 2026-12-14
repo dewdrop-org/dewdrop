@@ -112,7 +112,7 @@ def build_wasm(args):
     protect_wasm_output(output, (compiler, *sources, args.lockfile,
                                  *(module for _, module in args.link_module)))
     output.parent.mkdir(parents=True, exist_ok=True)
-    flags = ["-Dtarget=wasm32-wasi", "--opt=debug", f"--debug-info={args.debug_info}",
+    flags = ["--target=wasm32-wasi", "--opt=debug", f"--debug-info={args.debug_info}",
              *(f"--debug-prefix-map={mapping}" for mapping in args.debug_prefix_map)]
     with tempfile.TemporaryDirectory(prefix=".dewdrop-debug-", dir=output.parent) as directory:
         work = Path(directory)
@@ -153,7 +153,7 @@ def build(args):
         raise ValueError("a debug output directory must be new")
     output.parent.mkdir(parents=True, exist_ok=True)
     flags = [
-        f"-Dtarget={arch}", f"-Dos={host}", f"--opt={args.opt}",
+        f"--target={arch}", f"--os={host}", f"--opt={args.opt}",
         f"--debug-info={args.debug_info}", f"--debug-runtime={args.debug_runtime}",
         *(f"--debug-prefix-map={mapping}" for mapping in args.debug_prefix_map),
     ]

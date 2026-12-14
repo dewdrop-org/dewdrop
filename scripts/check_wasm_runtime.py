@@ -132,7 +132,7 @@ def check(args, directory):
         final = directory / f"{stem}.command.wasm"
         target = "wasm32-unknown" if facet else "wasm32-wasi"
         with raw.open("wb") as stream:
-            subprocess.run((compiler, f"-Dtarget={target}", source), check=True, stdout=stream)
+            subprocess.run((compiler, f"--target={target}", source), check=True, stdout=stream)
         command = [sys.executable, ROOT / "scripts" / "link_wasm.py", raw, final, "--runtime-dew", compiler]
         if facet:
             command.append("--facet")
@@ -212,7 +212,7 @@ def check(args, directory):
     )
     nt_dbg_raw = directory / "sweep3-newtype-debug.raw.wasm"
     nt_dbg_raw.write_bytes(subprocess.run(
-        [str(args.compiler), "-Dtarget=wasm32-wasi", "--opt=debug", "--debug-info=full", str(nt_dbg_src)],
+        [str(args.compiler), "--target=wasm32-wasi", "--opt=debug", "--debug-info=full", str(nt_dbg_src)],
         check=True, capture_output=True,
     ).stdout)
     nt_dbg_linked = directory / "sweep3-newtype-debug.wasm"

@@ -307,7 +307,7 @@ def main() -> None:
             else:
                 staged = directory / args.source.name
                 staged.write_bytes(source)
-                command = [args.compiler.resolve(), "--dump-ir", "-Dtarget=wasm32-unknown"]
+                command = [args.compiler.resolve(), "--dump-ir", "--target=wasm32-unknown"]
                 if args.stage == "as-lifted":
                     command.append("--no-optimize")
                 report = subprocess.check_output([*command, staged])

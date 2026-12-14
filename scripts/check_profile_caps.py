@@ -44,25 +44,25 @@ def check_invalid_overrides(compiler, td):
     out = td / "trivial.o"
 
     bad_cases = (
-        ("-Dmax_specializations=0", "invalid max_specializations"),
-        ("-Dmax_specializations=-1", "invalid max_specializations"),
-        ("-Dmax_specializations=+4", "invalid max_specializations"),
-        ("-Dmax_specializations=abc", "invalid max_specializations"),
-        ("-Dmax_specializations=", "invalid max_specializations"),
-        ("-Dmax_specializations=65537", "invalid max_specializations"),
-        ("-Dmax_specializations=99999999999", "invalid max_specializations"),
-        ("-Dmax_scratch_slots=0", "invalid max_scratch_slots"),
-        ("-Dmax_scratch_slots=-4", "invalid max_scratch_slots"),
-        ("-Dmax_scratch_slots=abc", "invalid max_scratch_slots"),
-        ("-Dmax_scratch_slots=", "invalid max_scratch_slots"),
-        ("-Dmax_scratch_slots=4097", "invalid max_scratch_slots"),
-        ("-Dmax_recursion_depth=0", "invalid max_recursion_depth"),
-        ("-Dmax_recursion_depth=-8", "invalid max_recursion_depth"),
-        ("-Dmax_recursion_depth=xyz", "invalid max_recursion_depth"),
-        ("-Dmax_recursion_depth=", "invalid max_recursion_depth"),
-        ("-Dmax_recursion_depth=65537", "invalid max_recursion_depth"),
-        ("-Dprofile=bogus", "unknown profile"),
-        ("-Dprofile=", "unknown profile"),
+        ("--max-specializations=0", "invalid max_specializations"),
+        ("--max-specializations=-1", "invalid max_specializations"),
+        ("--max-specializations=+4", "invalid max_specializations"),
+        ("--max-specializations=abc", "invalid max_specializations"),
+        ("--max-specializations=", "invalid max_specializations"),
+        ("--max-specializations=65537", "invalid max_specializations"),
+        ("--max-specializations=99999999999", "invalid max_specializations"),
+        ("--max-scratch-slots=0", "invalid max_scratch_slots"),
+        ("--max-scratch-slots=-4", "invalid max_scratch_slots"),
+        ("--max-scratch-slots=abc", "invalid max_scratch_slots"),
+        ("--max-scratch-slots=", "invalid max_scratch_slots"),
+        ("--max-scratch-slots=4097", "invalid max_scratch_slots"),
+        ("--max-recursion-depth=0", "invalid max_recursion_depth"),
+        ("--max-recursion-depth=-8", "invalid max_recursion_depth"),
+        ("--max-recursion-depth=xyz", "invalid max_recursion_depth"),
+        ("--max-recursion-depth=", "invalid max_recursion_depth"),
+        ("--max-recursion-depth=65537", "invalid max_recursion_depth"),
+        ("--profile=bogus", "unknown profile"),
+        ("--profile=", "unknown profile"),
     )
     for flag, expected_msg in bad_cases:
         res = compile_to(compiler, src, out, (flag,))
@@ -73,9 +73,9 @@ def check_invalid_overrides(compiler, td):
 
     # Duplicate cap flags fail with exit 2
     for dup in (
-        ("-Dmax_specializations=16", "-Dmax_specializations=16"),
-        ("-Dmax_scratch_slots=64", "-Dmax_scratch_slots=128"),
-        ("-Dmax_recursion_depth=32", "-Dmax_recursion_depth=32"),
+        ("--max-specializations=16", "--max-specializations=16"),
+        ("--max-scratch-slots=64", "--max-scratch-slots=128"),
+        ("--max-recursion-depth=32", "--max-recursion-depth=32"),
     ):
         res = compile_to(compiler, src, out, dup)
         assert res.returncode == 2, (dup, res.returncode, res.stderr.decode())
@@ -106,36 +106,36 @@ def check_max_specializations(compiler, td):
 
     out = td / "spec.wasm"
     # Lowered to 4: 4 passes, 5 fails with exact limit diagnostic
-    r4 = compile_to(compiler, src4, out, ("-Dtarget=wasm32-unknown", "-Dmax_specializations=4"))
+    r4 = compile_to(compiler, src4, out, ("--target=wasm32-unknown", "--max-specializations=4"))
     assert r4.returncode == 0, r4.stderr.decode()
     h4 = Host(out)
     assert h4.instance.exports(h4.store)["main"](h4.store) == 4
 
-    r5 = compile_to(compiler, src5, out, ("-Dtarget=wasm32-unknown", "-Dmax_specializations=4"))
+    r5 = compile_to(compiler, src5, out, ("--target=wasm32-unknown", "--max-specializations=4"))
     err5 = r5.stderr.decode("utf-8", errors="replace")
     assert r5.returncode == 1, (r5.returncode, err5)
     assert "generic routine specializations limit (4) reached" in err5, err5
 
     # Default 256 rejects 270
-    r270_def = compile_to(compiler, src270, out, ("-Dtarget=wasm32-unknown",))
+    r270_def = compile_to(compiler, src270, out, ("--target=wasm32-unknown",))
     err270 = r270_def.stderr.decode("utf-8", errors="replace")
     assert r270_def.returncode == 1, (r270_def.returncode, err270)
     assert "generic routine specializations limit (256) reached" in err270, err270
 
     # Raised to 300 compiles and runs cleanly on Wasm and native x86-64
-    r270_hi = compile_to(compiler, src270, out, ("-Dtarget=wasm32-unknown", "-Dmax_specializations=300"))
+    r270_hi = compile_to(compiler, src270, out, ("--target=wasm32-unknown", "--max-specializations=300"))
     assert r270_hi.returncode == 0, r270_hi.stderr.decode()
     h270 = Host(out)
     assert h270.instance.exports(h270.store)["main"](h270.store) == 270
 
-    # Raised via -Dprofile=large (1024 specializations) on native x86-64
+    # Raised via --profile=large (1024 specializations) on native x86-64
     exe270 = td / "spec270_native"
-    r_build = run([str(dew_bin()), "build", "--compiler", str(compiler), "-Dprofile=large",
+    r_build = run([str(dew_bin()), "build", "--compiler", str(compiler), "--profile=large",
                    "-o", str(exe270), str(src270)], timeout=60)
     assert r_build.returncode == 0, r_build.stderr.decode()
     r_run = run([str(exe270)], timeout=30)
     assert r_run.returncode == (270 & 255), r_run.returncode
-    print("PASS: max_specializations lower (4) & raise (270 via -Dmax_specializations=300 and -Dprofile=large)")
+    print("PASS: max_specializations lower (4) & raise (270 via --max-specializations=300 and --profile=large)")
 
 
 def check_default_byte_identical(compiler, td):
@@ -148,20 +148,20 @@ def check_default_byte_identical(compiler, td):
     o_def = td / "def.o"
     o_exp = td / "exp256.o"
     o_prof = td / "prof_checked.o"
-    assert compile_to(compiler, src, o_def, ("-Dtarget=x86_64",)).returncode == 0
-    assert compile_to(compiler, src, o_exp, ("-Dtarget=x86_64", "-Dmax_specializations=256",
-                                             "-Dmax_scratch_slots=256", "-Dmax_recursion_depth=256")).returncode == 0
-    assert compile_to(compiler, src, o_prof, ("-Dtarget=x86_64", "-Dprofile=checked")).returncode == 0
+    assert compile_to(compiler, src, o_def, ("--target=x86_64",)).returncode == 0
+    assert compile_to(compiler, src, o_exp, ("--target=x86_64", "--max-specializations=256",
+                                             "--max-scratch-slots=256", "--max-recursion-depth=256")).returncode == 0
+    assert compile_to(compiler, src, o_prof, ("--target=x86_64", "--profile=checked")).returncode == 0
     b_def = o_def.read_bytes()
     assert b_def == o_exp.read_bytes(), "explicit 256 differed from default ELF"
-    assert b_def == o_prof.read_bytes(), "-Dprofile=checked differed from default ELF"
+    assert b_def == o_prof.read_bytes(), "--profile=checked differed from default ELF"
     assert b".dew.caps" not in b_def, "default ELF unexpectedly emitted .dew.caps"
 
     w_def = td / "def.wasm"
     w_exp = td / "exp256.wasm"
-    assert compile_to(compiler, src, w_def, ("-Dtarget=wasm32-wasi",)).returncode == 0
-    assert compile_to(compiler, src, w_exp, ("-Dtarget=wasm32-wasi", "-Dmax_scratch_slots=256",
-                                             "-Dmax_recursion_depth=256")).returncode == 0
+    assert compile_to(compiler, src, w_def, ("--target=wasm32-wasi",)).returncode == 0
+    assert compile_to(compiler, src, w_exp, ("--target=wasm32-wasi", "--max-scratch-slots=256",
+                                             "--max-recursion-depth=256")).returncode == 0
     assert w_def.read_bytes() == w_exp.read_bytes(), "explicit 256 differed from default Wasm"
     assert b"dew.caps" not in w_def.read_bytes(), "default Wasm unexpectedly emitted dew.caps"
     print("PASS: default 256 byte-identical with zero .dew.caps/dew.caps overhead")
@@ -179,10 +179,10 @@ def make_recur_source(depth):
 def check_max_recursion_depth(compiler, td):
     # 1. Native x86-64: lowered (8), compact (64), raised (300), and >4095 (5000)
     for label, flags, ok_depth, trap_depth in (
-        ("x86_low8", ("-Dmax_recursion_depth=8",), 8, 9),
-        ("x86_compact", ("-Dprofile=compact",), 64, 65),
-        ("x86_high300", ("-Dmax_recursion_depth=300",), 300, 301),
-        ("x86_high5000", ("-Dmax_recursion_depth=5000",), 4500, 5001),
+        ("x86_low8", ("--max-recursion-depth=8",), 8, 9),
+        ("x86_compact", ("--profile=compact",), 64, 65),
+        ("x86_high300", ("--max-recursion-depth=300",), 300, 301),
+        ("x86_high5000", ("--max-recursion-depth=5000",), 4500, 5001),
     ):
         for depth, should_trap in ((ok_depth, False), (trap_depth, True)):
             src = td / f"rec_{label}_{depth}.dew"
@@ -205,8 +205,8 @@ def check_max_recursion_depth(compiler, td):
         if not qemu:
             continue
         for label, flags, ok_depth, trap_depth in (
-            (f"{arch}_low8", ("-Dmax_recursion_depth=8",), 8, 9),
-            (f"{arch}_high5000", ("-Dmax_recursion_depth=5000",), 2500, 5001),
+            (f"{arch}_low8", ("--max-recursion-depth=8",), 8, 9),
+            (f"{arch}_high5000", ("--max-recursion-depth=5000",), 2500, 5001),
         ):
             for depth, should_trap in ((ok_depth, False), (trap_depth, True)):
                 src = td / f"rec_{label}_{depth}.dew"
@@ -225,15 +225,15 @@ def check_max_recursion_depth(compiler, td):
     # 3. Wasm32-WASI (via dewlink AND scripts/link_wasm.py) + bare wasm32-unknown (via wasm_host.py)
     wt = shutil.which("wasmtime")
     for label, flags, ok_depth, trap_depth in (
-        ("wasm_low8", ("-Dmax_recursion_depth=8",), 8, 9),
-        ("wasm_high300", ("-Dmax_recursion_depth=300",), 300, 301),
+        ("wasm_low8", ("--max-recursion-depth=8",), 8, 9),
+        ("wasm_high300", ("--max-recursion-depth=300",), 300, 301),
     ):
         for depth, should_trap in ((ok_depth, False), (trap_depth, True)):
             src = td / f"rec_{label}_{depth}.dew"
             src.write_text(make_recur_source(depth), encoding="utf-8")
             # Bare wasm32-unknown via Host
             raw_unk = td / f"rec_{label}_{depth}_unk.wasm"
-            assert compile_to(compiler, src, raw_unk, ("-Dtarget=wasm32-unknown", *flags)).returncode == 0
+            assert compile_to(compiler, src, raw_unk, ("--target=wasm32-unknown", *flags)).returncode == 0
             h = Host(raw_unk)
             if should_trap:
                 try:
@@ -261,7 +261,7 @@ def check_max_recursion_depth(compiler, td):
                 # Also verify scripts/link_wasm.py auto-adopts dew.caps!
                 raw_wasi = td / f"rec_{label}_{depth}_raw.wasm"
                 py_wasi = td / f"rec_{label}_{depth}_py.wasm"
-                assert compile_to(compiler, src, raw_wasi, ("-Dtarget=wasm32-wasi", *flags)).returncode == 0
+                assert compile_to(compiler, src, raw_wasi, ("--target=wasm32-wasi", *flags)).returncode == 0
                 rpl = run([sys.executable, str(ROOT / "scripts/link_wasm.py"),
                            "--runtime-dew", str(compiler), str(raw_wasi), str(py_wasi)], timeout=60)
                 assert rpl.returncode == 0, rpl.stderr.decode()
@@ -344,10 +344,10 @@ def check_max_scratch_slots(compiler, td):
     wt = shutil.which("wasmtime")
     # Test lowered (16), odd lowered (17), compact (64), raised >256 (300 -> 12-bit handle!), and large (1024)
     cases = (
-        ("low16", ("-Dmax_scratch_slots=16", "-Dmax_recursion_depth=64"), 16, 16, 17),
-        ("odd17", ("-Dmax_scratch_slots=17", "-Dmax_recursion_depth=64"), 17, 17, 18),
-        ("compact64", ("-Dprofile=compact",), 64, 64, 65),
-        ("high300", ("-Dmax_scratch_slots=300", "-Dmax_recursion_depth=400"), 300, 300, 301),
+        ("low16", ("--max-scratch-slots=16", "--max-recursion-depth=64"), 16, 16, 17),
+        ("odd17", ("--max-scratch-slots=17", "--max-recursion-depth=64"), 17, 17, 18),
+        ("compact64", ("--profile=compact",), 64, 64, 65),
+        ("high300", ("--max-scratch-slots=300", "--max-recursion-depth=400"), 300, 300, 301),
     )
     for label, flags, cap_slots, ok_slots, trap_slots in cases:
         for count, should_trap in ((ok_slots, False), (trap_slots, True)):
@@ -373,7 +373,7 @@ def check_max_scratch_slots(compiler, td):
 
             # Bare wasm32-unknown via Host
             raw_unk = td / f"scr_{label}_{count}_unk.wasm"
-            assert compile_to(compiler, src, raw_unk, ("-Dtarget=wasm32-unknown", *flags)).returncode == 0
+            assert compile_to(compiler, src, raw_unk, ("--target=wasm32-unknown", *flags)).returncode == 0
             h = Host(raw_unk)
             if should_trap:
                 try:
@@ -423,13 +423,13 @@ pub fn main() -> U32 {
         encoding="utf-8",
     )
     rbt = run([str(dew_bin()), "build", "--compiler", str(compiler),
-               "-Dmax_scratch_slots=300", "-Dmax_recursion_depth=400",
+               "--max-scratch-slots=300", "--max-recursion-depth=400",
                "-o", str(task_exe), str(task_src)], timeout=60)
     assert rbt.returncode == 0, rbt.stderr.decode()
     rrt = run([str(task_exe)], timeout=30)
     assert rrt.returncode == 0, (rrt.returncode, rrt.stderr.decode())
 
-    # Regression: under -Dprofile=large (1024), checked_task_alloc_bytes() == 524288 (512 KiB slab class).
+    # Regression: under --profile=large (1024), checked_task_alloc_bytes() == 524288 (512 KiB slab class).
     # Grow & drop a non-zero 512 KiB Array<U32> slab on owner thread before spawn/join (incl. DEW_WORKERS=0).
     dirty_src = td / "task_large_dirty_slab.dew"
     dirty_exe = td / "task_large_dirty_slab"
@@ -460,7 +460,7 @@ pub fn main() -> U32 {
         encoding="utf-8",
     )
     rbd = run([str(dew_bin()), "build", "--compiler", str(compiler),
-               "-Dprofile=large", "-o", str(dirty_exe), str(dirty_src)], timeout=60)
+               "--profile=large", "-o", str(dirty_exe), str(dirty_src)], timeout=60)
     assert rbd.returncode == 0, rbd.stderr.decode()
     rrd1 = run([str(dirty_exe)], timeout=30)
     assert rrd1.returncode == 0, (rrd1.returncode, rrd1.stderr.decode())
@@ -476,8 +476,8 @@ def check_linker_sync_and_mismatch(compiler, td):
     obj = td / "sync_rec.o"
     exe = td / "sync_rec"
 
-    # Compile with -Dmax_recursion_depth=8, link WITHOUT repeating -D flag -> dewlink adopts .dew.caps!
-    assert compile_to(compiler, src, obj, ("-Dtarget=x86_64", "-Dmax_recursion_depth=8")).returncode == 0
+    # Compile with --max-recursion-depth=8, link WITHOUT repeating -D flag -> dewlink adopts .dew.caps!
+    assert compile_to(compiler, src, obj, ("--target=x86_64", "--max-recursion-depth=8")).returncode == 0
     rl = run([str(dewlink_bin()), "--compiler", str(compiler), str(obj), "-o", str(exe)], timeout=60)
     assert rl.returncode == 0, rl.stderr.decode()
     rr = run([str(exe)], timeout=30)
@@ -485,7 +485,7 @@ def check_linker_sync_and_mismatch(compiler, td):
 
     # Mismatch between object .dew.caps (8) and explicit dewlink flag (16) -> MUST FAIL at link time!
     exe_bad = td / "sync_rec_bad"
-    rl_bad = run([str(dewlink_bin()), "--compiler", str(compiler), "-Dmax_recursion_depth=16",
+    rl_bad = run([str(dewlink_bin()), "--compiler", str(compiler), "--max-recursion-depth=16",
                   str(obj), "-o", str(exe_bad)], timeout=60)
     assert rl_bad.returncode == 2, (rl_bad.returncode, rl_bad.stderr.decode())
     assert b"mismatch" in rl_bad.stderr, rl_bad.stderr
@@ -493,33 +493,33 @@ def check_linker_sync_and_mismatch(compiler, td):
     # Same mismatch rejection on Wasm (dewlink AND scripts/link_wasm.py)
     wobj = td / "sync_rec.wasm"
     wout = td / "sync_rec_linked.wasm"
-    assert compile_to(compiler, src, wobj, ("-Dtarget=wasm32-wasi", "-Dmax_scratch_slots=32")).returncode == 0
+    assert compile_to(compiler, src, wobj, ("--target=wasm32-wasi", "--max-scratch-slots=32")).returncode == 0
     rw_bad = run([str(dewlink_bin()), "--compiler", str(compiler), "--target", "wasm32-wasi",
-                  "-Dmax_scratch_slots=64", str(wobj), "-o", str(wout)], timeout=60)
+                  "--max-scratch-slots=64", str(wobj), "-o", str(wout)], timeout=60)
     assert rw_bad.returncode == 2 and b"mismatch" in rw_bad.stderr, (rw_bad.returncode, rw_bad.stderr)
 
     rpy_bad = run([sys.executable, str(ROOT / "scripts/link_wasm.py"),
-                   "--runtime-dew", str(compiler), "-Dmax_scratch_slots=64",
+                   "--runtime-dew", str(compiler), "--max-scratch-slots=64",
                    str(wobj), str(wout)], timeout=60)
     assert rpy_bad.returncode != 0 and b"mismatch" in rpy_bad.stderr, (rpy_bad.returncode, rpy_bad.stderr)
 
     # Default-256 primary object (no .dew.caps / dew.caps) MUST reject conflicting linker -D flags,
-    # while accepting matching -Dprofile=checked / -Dmax_recursion_depth=256.
+    # while accepting matching --profile=checked / --max-recursion-depth=256.
     def_obj = td / "sync_def.o"
     def_exe = td / "sync_def"
-    assert compile_to(compiler, src, def_obj, ("-Dtarget=x86_64",)).returncode == 0
-    rdef_bad = run([str(dewlink_bin()), "--compiler", str(compiler), "-Dmax_recursion_depth=64",
+    assert compile_to(compiler, src, def_obj, ("--target=x86_64",)).returncode == 0
+    rdef_bad = run([str(dewlink_bin()), "--compiler", str(compiler), "--max-recursion-depth=64",
                     str(def_obj), "-o", str(def_exe)], timeout=60)
     assert rdef_bad.returncode == 2 and b"mismatch" in rdef_bad.stderr, (rdef_bad.returncode, rdef_bad.stderr)
-    rdef_ok = run([str(dewlink_bin()), "--compiler", str(compiler), "-Dprofile=checked",
+    rdef_ok = run([str(dewlink_bin()), "--compiler", str(compiler), "--profile=checked",
                    str(def_obj), "-o", str(def_exe)], timeout=60)
     assert rdef_ok.returncode == 0, (rdef_ok.returncode, rdef_ok.stderr.decode())
 
     def_wobj = td / "sync_def.wasm"
     def_wout = td / "sync_def_linked.wasm"
-    assert compile_to(compiler, src, def_wobj, ("-Dtarget=wasm32-wasi",)).returncode == 0
+    assert compile_to(compiler, src, def_wobj, ("--target=wasm32-wasi",)).returncode == 0
     rwdef_bad = run([str(dewlink_bin()), "--compiler", str(compiler), "--target", "wasm32-wasi",
-                     "-Dprofile=compact", str(def_wobj), "-o", str(def_wout)], timeout=60)
+                     "--profile=compact", str(def_wobj), "-o", str(def_wout)], timeout=60)
     assert rwdef_bad.returncode == 2 and b"mismatch" in rwdef_bad.stderr, (rwdef_bad.returncode, rwdef_bad.stderr)
     print("PASS: .dew.caps / dew.caps auto-adoption & strict mismatch rejection")
 
@@ -567,8 +567,8 @@ _start:
             f"export fn run_probe() -> U32 {{\n{body}\n}}\n",
             encoding="utf-8",
         )
-        rc = run([str(compiler), "-Dtarget=x86_64", "-Dos=none", "-Dprofile=kernel",
-                  "-Dper_hart=gs", *flags, str(per_hart_mod), str(psrc)],
+        rc = run([str(compiler), "--target=x86_64", "--os=none", "--profile=kernel",
+                  "--per-hart=gs", *flags, str(per_hart_mod), str(psrc)],
                  stdout=open(pobj, "wb"), stderr=subprocess.PIPE, timeout=60)
         assert rc.returncode == 0, (name, rc.stderr.decode())
         rl = run([*lld_cmd, "-static", "-o", str(pexe), str(stub_o), str(pobj)], timeout=30)
@@ -577,7 +577,7 @@ _start:
 
     # 1. Lowered recursion depth = 8: 8 enters ok, 9th traps with SIGILL (ud2 -> negative signal)
     r_ok = build_and_run_hart(
-        "hart_rec8_ok", ("-Dmax_recursion_depth=8",),
+        "hart_rec8_ok", ("--max-recursion-depth=8",),
         "let h = u64_from_usize(addr_of_mut(HART_BUF));\n"
         "if !ddf_hart_context_init(h, 4096u64, 1u64) { return 1u32; }\n"
         "let _ = ddf_hart_context_bind(h);\n"
@@ -590,7 +590,7 @@ _start:
     assert r_ok.returncode == 0, r_ok.returncode
 
     r_trap = build_and_run_hart(
-        "hart_rec8_trap", ("-Dmax_recursion_depth=8",),
+        "hart_rec8_trap", ("--max-recursion-depth=8",),
         "let h = u64_from_usize(addr_of_mut(HART_BUF));\n"
         "let _ = ddf_hart_context_init(h, 4096u64, 1u64); let _ = ddf_hart_context_bind(h);\n"
         "var i = 0u32; while i < 9u32 { let _ = ddf_hart_recur_enter(); i = i + 1u32; }\n"
@@ -600,7 +600,7 @@ _start:
 
     # 2. Raised recursion depth = 300: 300 enters ok, 301st traps
     r300_ok = build_and_run_hart(
-        "hart_rec300_ok", ("-Dmax_recursion_depth=300",),
+        "hart_rec300_ok", ("--max-recursion-depth=300",),
         "let h = u64_from_usize(addr_of_mut(HART_BUF));\n"
         "let _ = ddf_hart_context_init(h, 4096u64, 1u64); let _ = ddf_hart_context_bind(h);\n"
         "if ddf_hart_recur_limit() != 300u32 { return 2u32; }\n"
@@ -611,7 +611,7 @@ _start:
     assert r300_ok.returncode == 0, r300_ok.returncode
 
     r300_trap = build_and_run_hart(
-        "hart_rec300_trap", ("-Dmax_recursion_depth=300",),
+        "hart_rec300_trap", ("--max-recursion-depth=300",),
         "let h = u64_from_usize(addr_of_mut(HART_BUF));\n"
         "let _ = ddf_hart_context_init(h, 4096u64, 1u64); let _ = ddf_hart_context_bind(h);\n"
         "var i = 0u32; while i < 301u32 { let _ = ddf_hart_recur_enter(); i = i + 1u32; }\n"
@@ -621,7 +621,7 @@ _start:
 
     # 3. Lowered max_scratch_slots = 16 (compact 4096B -> capped at 16!)
     r_s16_ok = build_and_run_hart(
-        "hart_s16_ok", ("-Dmax_scratch_slots=16",),
+        "hart_s16_ok", ("--max-scratch-slots=16",),
         "let h = u64_from_usize(addr_of_mut(HART_BUF));\n"
         "if !ddf_hart_context_init(h, 4096u64, 1u64) { return 1u32; }\n"
         "let _ = ddf_hart_context_bind(h);\n"
@@ -633,7 +633,7 @@ _start:
     assert r_s16_ok.returncode == 0, r_s16_ok.returncode
 
     r_s16_trap = build_and_run_hart(
-        "hart_s16_trap", ("-Dmax_scratch_slots=16",),
+        "hart_s16_trap", ("--max-scratch-slots=16",),
         "let h = u64_from_usize(addr_of_mut(HART_BUF));\n"
         "let _ = ddf_hart_context_init(h, 4096u64, 1u64); let _ = ddf_hart_context_bind(h);\n"
         "var i = 0u32; while i < 17u32 { let _ = ddf_hart_scratch_alloc(); i = i + 1u32; }\n"
@@ -644,7 +644,7 @@ _start:
     # 4. Raised max_scratch_slots = 300 (full tier: 512 + 300*32 + 8192 = 18304, + 64*1024 + 236*128 = 114048 bytes!)
     full300 = 114048
     r_s300_ok = build_and_run_hart(
-        "hart_s300_ok", ("-Dmax_scratch_slots=300",),
+        "hart_s300_ok", ("--max-scratch-slots=300",),
         f"let h = u64_from_usize(addr_of_mut(HART_BUF));\n"
         f"if ddf_hart_full_context_bytes() != {full300}u64 {{ return 1u32; }}\n"
         f"if !ddf_hart_context_init(h, {full300}u64, 2u64) {{ return 2u32; }}\n"
@@ -658,7 +658,7 @@ _start:
     assert r_s300_ok.returncode == 0, r_s300_ok.returncode
 
     r_s300_trap = build_and_run_hart(
-        "hart_s300_trap", ("-Dmax_scratch_slots=300",),
+        "hart_s300_trap", ("--max-scratch-slots=300",),
         f"let h = u64_from_usize(addr_of_mut(HART_BUF));\n"
         f"let _ = ddf_hart_context_init(h, {full300}u64, 2u64); let _ = ddf_hart_context_bind(h);\n"
         f"var i = 0u32; while i < 301u32 {{ let _ = ddf_hart_scratch_alloc(); i = i + 1u32; }}\n"

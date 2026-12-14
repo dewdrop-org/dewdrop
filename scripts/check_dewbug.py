@@ -281,7 +281,7 @@ def check_target_backend_isolation():
 
 
 def compile_dew(compiler, target, extra_flags, sources, output):
-    cmd = [str(compiler), f"-Dtarget={target}", *extra_flags, *(str(s) for s in sources)]
+    cmd = [str(compiler), f"--target={target}", *extra_flags, *(str(s) for s in sources)]
     with output.open("wb") as out:
         res = subprocess.run(cmd, cwd=ROOT, stdout=out, stderr=subprocess.PIPE, timeout=60)
     if res.returncode != 0 or res.stderr:
@@ -968,7 +968,7 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
     )
     sigkill_o = work / "audit29_sigkill.o"
     sigkill_bin = work / "audit29-sigkill"
-    compile_dew(ROOT / "build/dewdrop-dew", "x86_64", ["-Dos=linux", "--opt=debug", "--debug-info=full"], [str(sigkill_src)], sigkill_o)
+    compile_dew(ROOT / "build/dewdrop-dew", "x86_64", ["--os=linux", "--opt=debug", "--debug-info=full"], [str(sigkill_src)], sigkill_o)
     from native_link import dewlink_command
     subprocess.run(
         dewlink_command("linux-x86_64", sigkill_o, sigkill_bin, "--debugger-host"),
@@ -1363,7 +1363,7 @@ def run_wasm_fixture_checks(compiler: Path, wasmtime: str, work: Path):
     dewbug_mjs = work / "dewbug.mjs"
     subprocess.run(
         (sys.executable, str(ROOT / "dew"), "build", "--compiler", str(compiler),
-         "-Dtarget=wasm-js", "--no-top-level-await", "-o", str(dewbug_mjs),
+         "--target=wasm-js", "--no-top-level-await", "-o", str(dewbug_mjs),
          *(str(p) for p in dewbug_wasm_sources())),
         cwd=ROOT, check=True, capture_output=True, timeout=120,
     )
@@ -1656,7 +1656,7 @@ def main():
         # 1. Native Linux x86-64 test binary (static zero-libc ELF)
         test_o = work / "dewbug-test.o"
         test_bin = work / "dewbug-test"
-        compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=test"], test_sources, test_o)
+        compile_dew(args.compiler, "x86_64", ["--os=linux", "-Fmode=test"], test_sources, test_o)
         subprocess.run(dewlink_command("linux-x86_64", test_o, test_bin, "--compiler", args.compiler),
                        cwd=ROOT, check=True, timeout=60)
         res = subprocess.run([str(test_bin)], capture_output=True, timeout=30)
@@ -1664,10 +1664,10 @@ def main():
             raise AssertionError(f"native dewbug self-test exited {res.returncode} (expected 42): {res.stderr!r}")
         print(f"  [ok] Linux x86-64 native self-test passed (exit=42, {test_bin.stat().st_size} B static zero-libc ELF)")
 
-        # 2. Native Linux x86-64 CLI binary (-Dmode=cli)
+        # 2. Native Linux x86-64 CLI binary (-Fmode=cli)
         cli_o = work / "dewbug-cli.o"
         cli_bin = work / "dewbug-cli"
-        compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=cli"], sources, cli_o)
+        compile_dew(args.compiler, "x86_64", ["--os=linux", "-Fmode=cli"], sources, cli_o)
         subprocess.run(dewlink_command("linux-x86_64", cli_o, cli_bin, "--compiler", args.compiler),
                        cwd=ROOT, check=True, timeout=60)
         res = subprocess.run([str(cli_bin)], capture_output=True, timeout=30)
@@ -1677,10 +1677,10 @@ def main():
 
         # 3. Linux AArch64 cross-compile + full zero-libc --debugger-host ELF link & audit
         arm64_o = work / "dewbug-test-arm64.o"
-        compile_dew(args.compiler, "aarch64", ["-Dos=linux", "-Dmode=test"], test_sources, arm64_o)
+        compile_dew(args.compiler, "aarch64", ["--os=linux", "-Fmode=test"], test_sources, arm64_o)
         arm64_live_o = work / "dewbug-live-arm64.o"
         arm64_live_bin = work / "dewbug-live-arm64"
-        compile_dew(args.compiler, "aarch64", ["-Dos=linux", "-Dmode=live_debug", "-Ddebugger_host=true"], sources, arm64_live_o)
+        compile_dew(args.compiler, "aarch64", ["--os=linux", "-Fmode=live_debug", "-Fdebugger_host"], sources, arm64_live_o)
         subprocess.run(dewlink_command("linux-aarch64", arm64_live_o, arm64_live_bin,
                                        "--debugger-host", "--compiler", args.compiler),
                        cwd=ROOT, check=True, timeout=60)
@@ -1695,7 +1695,7 @@ def main():
         # 4. Wasm32-WASI compilation, validation, and Wasmtime execution
         wasm_obj = work / "dewbug-test.wasm"
         wasm_cmd = work / "dewbug-test-cmd.wasm"
-        compile_dew(args.compiler, "wasm32-wasi", ["-Dmode=test"], test_sources, wasm_obj)
+        compile_dew(args.compiler, "wasm32-wasi", ["-Fmode=test"], test_sources, wasm_obj)
         subprocess.run((sys.executable, str(ROOT / "scripts/link_wasm.py"), str(wasm_obj), str(wasm_cmd)),
                        cwd=ROOT, check=True, timeout=60)
         res = subprocess.run([args.wasmtime, "run", "-W", "multi-memory=y", str(wasm_cmd)],
@@ -1779,7 +1779,7 @@ def main():
             )
             insp_o = work / "dewbug-inspect.o"
             insp_bin = work / "dewbug-inspect"
-            compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=inspect_elf"], sources, insp_o)
+            compile_dew(args.compiler, "x86_64", ["--os=linux", "-Fmode=inspect_elf"], sources, insp_o)
             subprocess.run(dewlink_command("linux-x86_64", insp_o, insp_bin, "--compiler", args.compiler),
                            cwd=ROOT, check=True, timeout=60)
             res = subprocess.run([str(insp_bin)], cwd=ROOT, capture_output=True, timeout=30)
@@ -1792,7 +1792,7 @@ def main():
             # Live zero-LLDB, zero-Python ptrace debugging of real compiled Dew executables!
             live_o = work / "dewbug-live.o"
             live_bin = work / "dewbug-live"
-            compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=live_debug", "-Ddebugger_host=true"], sources, live_o)
+            compile_dew(args.compiler, "x86_64", ["--os=linux", "-Fmode=live_debug", "-Fdebugger_host"], sources, live_o)
             subprocess.run(dewlink_command("linux-x86_64", live_o, live_bin,
                                            "--debugger-host", "--compiler", args.compiler),
                            cwd=ROOT, check=True, timeout=60)
@@ -1808,10 +1808,10 @@ def main():
                 )
             print(f"  [ok] dewbug live zero-LLDB ptrace debugging of real Dew binaries passed (exit=42, {live_bin.stat().st_size} B static zero-libc ELF)")
 
-            # Live end-to-end stdio DAP server (-Dmode=dap -Ddebugger_host=true) on x86-64 (+ AArch64 link check!)
+            # Live end-to-end stdio DAP server (-Fmode=dap -Fdebugger_host) on x86-64 (+ AArch64 link check!)
             dap_o = work / "dewbug-dap.o"
             dap_bin = work / "dewbug-dap"
-            compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=dap", "-Ddebugger_host=true"], sources, dap_o)
+            compile_dew(args.compiler, "x86_64", ["--os=linux", "-Fmode=dap", "-Fdebugger_host"], sources, dap_o)
             subprocess.run(dewlink_command("linux-x86_64", dap_o, dap_bin,
                                            "--debugger-host", "--compiler", args.compiler),
                            cwd=ROOT, check=True, timeout=60)
@@ -1828,7 +1828,7 @@ def main():
 
             arm64_dap_o = work / "dewbug-dap-arm64.o"
             arm64_dap_bin = work / "dewbug-dap-arm64"
-            compile_dew(args.compiler, "aarch64", ["-Dos=linux", "-Dmode=dap", "-Ddebugger_host=true"], sources, arm64_dap_o)
+            compile_dew(args.compiler, "aarch64", ["--os=linux", "-Fmode=dap", "-Fdebugger_host"], sources, arm64_dap_o)
             subprocess.run(dewlink_command("linux-aarch64", arm64_dap_o, arm64_dap_bin,
                                            "--debugger-host", "--compiler", args.compiler),
                            cwd=ROOT, check=True, timeout=60)
@@ -1902,8 +1902,8 @@ def main():
                     encoding="utf-8",
                 )
                 for mode_name, extra_flags in (
-                    ("line", ["-Dos=windows", "--debug-info=line"]),
-                    ("release-full", ["-Dos=windows", "--opt=release", "--debug-info=full"]),
+                    ("line", ["--os=windows", "--debug-info=line"]),
+                    ("release-full", ["--os=windows", "--opt=release", "--debug-info=full"]),
                 ):
                     win_leaf_o = work / f"win_debug_leaf_{mode_name}.o"
                     compile_dew(args.compiler, "x86_64", extra_flags, [win_leaf_src], win_leaf_o)
@@ -1955,8 +1955,8 @@ def main():
         # 6. Optimized debug metadata check on dewbug itself (release code identity BUILD-04 + DWARF verify)
         opt_none = work / "dewbug-rel-none.o"
         opt_full = work / "dewbug-rel-full.o"
-        compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=test", "--opt=release", "--debug-info=none"], test_sources, opt_none)
-        compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=test", "--opt=release", "--debug-info=full"], test_sources, opt_full)
+        compile_dew(args.compiler, "x86_64", ["--os=linux", "-Fmode=test", "--opt=release", "--debug-info=none"], test_sources, opt_none)
+        compile_dew(args.compiler, "x86_64", ["--os=linux", "-Fmode=test", "--opt=release", "--debug-info=full"], test_sources, opt_full)
         from dwarf_elf import DebugElf, materialize_dwarf
         e_none = DebugElf(opt_none.read_bytes())
         e_full = DebugElf(opt_full.read_bytes())
@@ -1994,7 +1994,7 @@ def main():
             opt_win_o = work / f"opt_win_{arch}.o"
             compile_dew(
                 args.compiler, arch,
-                ["-Dos=windows", "--opt=release", "--debug-info=full"],
+                ["--os=windows", "--opt=release", "--debug-info=full"],
                 [str(ROOT / "fixtures/debug/native/optimized.dew")],
                 opt_win_o,
             )
@@ -2035,7 +2035,7 @@ def main():
         rt_src = work / "custom_rt.dew"
         rt_src.write_text('extern "rt" { fn custom_rt_sym() -> U32 = "custom_rt_sym" }\npub fn main() -> U32 { custom_rt_sym() }\n', encoding="utf-8")
         rt_obj = work / "custom_rt.o"
-        compile_dew(args.compiler, "x86_64", ["-Dos=linux"], [str(rt_src)], rt_obj)
+        compile_dew(args.compiler, "x86_64", ["--os=linux"], [str(rt_src)], rt_obj)
         rt_res = subprocess.run(dewlink_command("linux-x86_64", rt_obj, work / "custom_rt", "--compiler", str(Path(args.compiler).resolve())),
                                 cwd=work, capture_output=True, text=True, timeout=30)
         assert rt_res.returncode != 0 and "unresolved native extern namespace" in rt_res.stderr, (rt_res.returncode, rt_res.stderr)

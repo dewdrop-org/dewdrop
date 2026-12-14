@@ -1482,7 +1482,7 @@ export function createLanguageService(dew, notify = () => {}) {
           };
         }
         return compileWithWasm({
-          args: [`-Dtarget=${target}`, ...extraArgs, ...fileArgs],
+          args: [`--target=${target}`, ...extraArgs, ...fileArgs],
           files: virtualFiles,
           preopenDir: projectRoot || workspaceDir || undefined,
         }).then((res) => ({

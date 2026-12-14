@@ -43,7 +43,7 @@ CONST = re.compile(r"^  \$\d+ = ([a-z0-9]+)\.const (0x[0-9a-f]+|-?[0-9]+)$", re.
 
 def compile_ir(compiler, target, source):
     return subprocess.run(
-        [compiler, "--dump-ir", "--no-optimize", f"-Dtarget={target}", source],
+        [compiler, "--dump-ir", "--no-optimize", f"--target={target}", source],
         capture_output=True,
         text=True,
     )
