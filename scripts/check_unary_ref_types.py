@@ -217,7 +217,7 @@ def check_negative_cases(compiler: pathlib.Path, tmp: pathlib.Path) -> None:
         ("nested_amp_space_amp", "fn f(x: & &U32) -> U32 { 0u32 }\npub fn main() -> U32 { 0u32 }\n", None),
         ("nested_amp_ref", "fn f(x: &Ref<U32>) -> U32 { 0u32 }\npub fn main() -> U32 { 0u32 }\n", None),
         ("nested_ref_amp", "fn f(x: Ref<&U32>) -> U32 { 0u32 }\npub fn main() -> U32 { 0u32 }\n", None),
-        ("struct_ref", "struct Point { x: U32 }\nfn f(p: &Point) -> U32 { 0u32 }\npub fn main() -> U32 { 0u32 }\n", None),
+        ("multi_enum_ref", "enum Color { Red; Blue }\nfn f(c: &Color) -> U32 { 0u32 }\npub fn main() -> U32 { 0u32 }\n", None),
         ("fixed_array_ref", "fn f(b: &[U8; 16]) -> U32 { 0u32 }\npub fn main() -> U32 { 0u32 }\n", None),
         ("unit_ref", "fn f(u: &Unit) -> U32 { 0u32 }\npub fn main() -> U32 { 0u32 }\n", None),
         ("empty_tuple_ref", "fn f(u: &()) -> U32 { 0u32 }\npub fn main() -> U32 { 0u32 }\n", None),

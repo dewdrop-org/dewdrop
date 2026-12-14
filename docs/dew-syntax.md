@@ -820,15 +820,26 @@ beyond that position traps. `array_push(array, value)` returns the zero-based
 index written, while `.push(value)` returns the new length. `for` and indexed
 operations observe logical elements rather than backing words.
 
-`Ref<T>` (or its unary shorthand `&T`, such as `&U32`, `&String`, or `&Array<T>`)
-is either an element reference for a supported scalar/`String` `T` or a borrow
-of an `Array<T>`. `&T` lowers identically to `Ref<T>` in every type position
-(parameters, return types, `let`/`var` annotations, generic arguments, struct/enum
-fields, `type` aliases, and type-namespaced methods), so `&T` and `Ref<T>` are
-interchangeable and represent the exact same type. `&array[index]` and `array_ref`
-create an element reference. `&array` creates a borrowed array view. `ref_get` and
-`ref_set` access an element reference; ordinary indexing, `.len`, and `.push` work
-through a borrowed array view.
+`Ref<T>` (or its unary shorthand `&T`, such as `&U32`, `&String`, `&Array<T>`,
+`&MyStruct`, or `&MyNewtype`) is a generational checked reference:
+- an element reference for a supported scalar/`String` `T` (`&array[index]`,
+  `array_ref`), accessed via `ref_get` and `ref_set`,
+- a borrowed array view `&Array<T>` (`&array`), supporting indexing, `.len`,
+  and `.push`,
+- a checked struct borrow `&MyStruct` (`&s`, `&s.inner`, `&r.inner`, or
+  `&array[index]` on `Array<MyStruct>`), supporting direct zero-copy field
+  reads (`r.x`), `mut` field writes (`r.x = v`), nested struct borrows
+  (`&r.inner`), and zero-copy access or borrowing of owned `Array<T>` fields
+  (`&r.items`, `r.items.push(...)`, `r.items[i]`), or
+- a checked thin-newtype borrow `&MyNewtype` for a single-value newtype enum
+  wrapping `Array<T>` or a checked `struct`, unwrapped with zero overhead via
+  `match r { MyNewtype(inner) => ... }`.
+
+`&T` lowers identically to `Ref<T>` in every type position (parameters, return
+types, `let`/`var` annotations, generic arguments, struct/enum fields, `type`
+aliases, and type-namespaced methods), so `&T` and `Ref<T>` are
+interchangeable and represent the exact same type. `#repr(C)` / `#repr(packed)`
+native-layout structs use raw pointers (`Ptr<T>`) rather than checked `Ref<T>`.
 
 A reference contains checked identity, not a raw address. It follows an array
 element when the backing allocation grows. Copying a reference preserves its
@@ -1016,9 +1027,10 @@ When calling `receiver.method(args...)` (or `receiver.method::<T>(args...)`):
 2. Exact receiver type matches take precedence (so `view.identity()` binds
    `t = Ref<Array<T>>`). If the receiver and first parameter differ only by
    `T` versus `Ref<T>`, the compiler aliases them automatically:
-   - An owned `Array<T>` receiver auto-borrows to `Ref<Array<T>>`.
-   - A borrowed `Ref<Array<T>>` receiver opens to `Array<T>` (retaining
-     by-value copy semantics).
+   - An owned `Array<T>`, checked `struct`, or borrowable thin newtype receiver
+     auto-borrows to `Ref<T>` (`&T`) with zero copy.
+   - A borrowed `Ref<Array<T>>`, `Ref<Struct>`, or `Ref<Newtype>` receiver opens
+     to `T` (retaining by-value copy semantics).
    - An element reference `Ref<T>` receiver dereferences to `T`.
 3. On growable arrays and array views, built-in `items.push(value)` is used
    unless a user-defined `fn Array::push` is declared in scope.

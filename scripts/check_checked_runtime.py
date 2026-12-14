@@ -40,7 +40,7 @@ NEGATIVE_ARRAY_STRUCT_CASES = (
     ("native-struct-with-array", "#repr(C)\nstruct BadNative { xs: Array<U32>; }\nfn f() -> U32 { 0u32 }\n"),
     ("enum-with-array", "enum BadEnum { A(Array<U32>); B; }\nfn f() -> U32 { 0u32 }\n"),
     ("tuple-with-array", "fn f(t: (Array<U32>, U32)) -> U32 { 0u32 }\n"),
-    ("borrow-agg-array-elem", "struct P { x: U32; }\nfn f() -> U32 { let pts: Array<P> = [P::{ x: 1u32 }]; let _ = &pts[0u32]; 0u32 }\n"),
+    ("borrow-tuple-array-elem", "fn f() -> U32 { let pts: Array<(U32, U32)> = [(1u32, 2u32)]; let _ = &pts[0u32]; 0u32 }\n"),
     ("assign-immut-array-field", "struct G { edges: Array<U32>; }\nfn f() -> U32 { let g = G::{ edges: [1u32] }; g.edges = [2u32]; 0u32 }\n"),
     ("array-of-newtype-array-struct", "struct Bag { xs: Array<U32>; }\nenum BagWrap { Wrap(Bag); }\nstruct Outer { w: BagWrap; }\nfn f(xs: Array<Outer>) -> U32 { xs.length }\n"),
     ("enum-of-newtype-array-struct", "struct Bag { xs: Array<U32>; }\nenum BagWrap { Wrap(Bag); }\nenum BadE { A(BagWrap); B; }\nfn f() -> U32 { 0u32 }\n"),
