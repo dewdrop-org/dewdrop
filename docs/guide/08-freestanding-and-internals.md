@@ -136,8 +136,8 @@ The legacy Goose Stage-0 bootstrap (`compiler/*.goose`) was retired after `v0.1.
 | **CLI style** | `./dew [SUBCOMMAND] [OPTS] [SRC ...]` (auto-discovers `dew.json` + stdlib modules; bare invocation compiles to stdout) |
 | **Targets** | `x86_64` (AVX2/FMA/BMI), `aarch64` (128-bit NEON), `riscv64` (RV64GC + Zba/Zbb default; `--rvv` for RVV 1.0; OpenSBI S-mode kernels), `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (`wasm-js`) (+ `-fp16`), all with 4-ISA `VEC_PLAN` auto-vectorization |
 | **Function parameters** | Up to 32 parameters (stack spill + target-aware warning >6 x86-64 / >8 AArch64 & RV64) |
-| **Methods & namespaces** | Type-namespaced functions (`fn Type::name<t>(...) -> Ret`), first-parameter dot calls, and automatic `T` ↔ `Ref<T>` value/ref aliasing |
-| **Arrays & iteration** | General `Array<T>` element types (scalars, `String`, `Ref<T>`, inline structs/enums/tuples), struct-owned growable arrays, packed 64B-aligned `Array<U8>`, `for item in array` / `for (a, b) in pairs`, and `.push(...)` |
+| **Methods & namespaces** | Type-namespaced functions (`fn Type::name<t>(...) -> Ret`), first-parameter dot calls, and automatic `T` ↔ `&T` value/ref aliasing |
+| **Arrays & iteration** | General `Array<T>` element types (scalars, `String`, `&T`, inline structs/enums/tuples), struct-owned growable arrays, packed 64B-aligned `Array<U8>`, `for item in array` / `for (a, b) in pairs`, and `.push(...)` |
 | **Scoped tasks (`spawn`/`join`)** | Parallel native worker pool on x86-64/AArch64/RV64 (Linux, macOS, Windows); deterministic serial execution on Wasm |
 | **First-class `test` & `bench`** | Full `--test` and `--bench` (`black_box`) emission + `dew test` / `dew bench` |
 | **Source debugging (`--debug-info`)** | Full native & Wasm debug info (`DEWDBG02`, `DEWTYP01`, `DEWSRC01`) |

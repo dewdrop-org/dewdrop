@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify checked `&Struct` / `Ref<Struct>` and `&Newtype` borrows across all 4 targets,
+"""Verify checked `&Struct` / `&Struct` and `&Newtype` borrows across all 4 targets,
 IR zero-copy guarantees, debug-info `.text` invariance, and negative safety traps."""
 
 from __future__ import annotations

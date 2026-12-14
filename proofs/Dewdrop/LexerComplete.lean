@@ -10,13 +10,15 @@ namespace Dewdrop.LexerComplete
 open Lexer (ByteSource Span)
 
 /-- Branches delegated by the ordinary extent model. In the final branch
-the rejected head is b or w followed by a double quote. -/
+the rejected head is b or w followed by a double quote, or b followed by a single quote. -/
 private def specialEnd (source : ByteSource) (first limit : Nat) : Nat :=
   if first = limit then first
   else if source first = 39 then (LexerQuotes.charEnd source first limit).1
   else if source first = 34 then (LexerQuotes.quoteEnd source first limit).1
   else if source first = 35 then LexerDirectives.directiveEnd source first limit
-  else if first + 1 < limit then (LexerQuotes.quoteEnd source (first + 1) limit).1
+  else if first + 1 < limit then
+    if source (first + 1) = 39 then (LexerQuotes.charEnd source (first + 1) limit).1
+    else (LexerQuotes.quoteEnd source (first + 1) limit).1
   else first + 1
 
 def lexemeEnd (source : ByteSource) (first limit : Nat) : Nat :=
@@ -48,8 +50,11 @@ theorem lexeme_bounds (source : ByteSource) (first limit : Nat) (valid : first �
             omega
           · split
             · next fits =>
-                have := LexerQuotes.quoteEnd_bounds source (first+1) limit fits
-                omega
+                split
+                · have := LexerQuotes.charEnd_bounds source (first+1) limit fits
+                  omega
+                · have := LexerQuotes.quoteEnd_bounds source (first+1) limit fits
+                  omega
             · omega
 
 theorem scan_bounds (source : ByteSource) (start limit : Nat) (valid : start ≤ limit) :
@@ -77,11 +82,20 @@ theorem lexeme_congr_slice (left right : ByteSource) (first limit : Nat) (valid 
   · rfl
   · by_cases eof : first = limit
     · simp [specialEnd, eof]
-    · simp only [specialEnd, eof, ↓reduceIte, agree first (Nat.le_refl _) (by omega),
-        LexerQuotes.charEnd_congr left right first limit (fun i lo hi => agree i (by omega) hi),
-        LexerQuotes.quoteEnd_congr left right first limit (fun i lo hi => agree i (by omega) hi),
-        LexerDirectives.directiveEnd_congr left right first limit (fun i lo hi => agree i (by omega) hi),
-        LexerQuotes.quoteEnd_congr left right (first+1) limit (fun i lo hi => agree i (by omega) hi)]
+    · by_cases fits : first + 1 < limit
+      · simp only [specialEnd, eof, fits, ↓reduceIte,
+          agree first (Nat.le_refl _) (by omega),
+          agree (first + 1) (by omega) fits,
+          LexerQuotes.charEnd_congr left right first limit (fun i lo hi => agree i (by omega) hi),
+          LexerQuotes.quoteEnd_congr left right first limit (fun i lo hi => agree i (by omega) hi),
+          LexerDirectives.directiveEnd_congr left right first limit (fun i lo hi => agree i (by omega) hi),
+          LexerQuotes.charEnd_congr left right (first+1) limit (fun i lo hi => agree i (by omega) hi),
+          LexerQuotes.quoteEnd_congr left right (first+1) limit (fun i lo hi => agree i (by omega) hi)]
+      · simp only [specialEnd, eof, fits, ↓reduceIte,
+          agree first (Nat.le_refl _) (by omega),
+          LexerQuotes.charEnd_congr left right first limit (fun i lo hi => agree i (by omega) hi),
+          LexerQuotes.quoteEnd_congr left right first limit (fun i lo hi => agree i (by omega) hi),
+          LexerDirectives.directiveEnd_congr left right first limit (fun i lo hi => agree i (by omega) hi)]
 
 theorem scanRange_congr_slice (left right : ByteSource) (start limit : Nat) (valid : start ≤ limit)
     (agree : ∀ i, start ≤ i → i < limit → left i = right i) :

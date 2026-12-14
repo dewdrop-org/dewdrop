@@ -138,7 +138,9 @@ theorem identifier_lexeme (index : Fin (2 ^ 65)) (source : Lexer.ByteSource) (st
   have word := (Lexer.lexeme_word source start limit (by omega) (ordinary := by
     change ((source start == 39 || source start == 34 ||
       ((source start == 98 || source start == 119) && decide (start + 1 < limit) &&
-        source (start + 1) == 34)) ||
+        source (start + 1) == 34) ||
+      (source start == 98 && decide (start + 1 < limit) &&
+        source (start + 1) == 39)) ||
       (source start == 35 && decide (start + 8 ≤ limit))) = false
     simp [head]) (by rw [head]; decide)).1
   rw [word, endpoint]

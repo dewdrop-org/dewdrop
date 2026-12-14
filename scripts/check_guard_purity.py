@@ -53,8 +53,8 @@ fn checked(value: U32) -> U32 {
     guard pure_predicate(value) return 11u32
     31u32
 }
-fn is_empty(values: Ref<Array<U32>>) -> Bool { values.length == 0u32 }
-fn length_checked(values: Ref<Array<U32>>) -> U32 {
+fn is_empty(values: &Array<U32>) -> Bool { values.length == 0u32 }
+fn length_checked(values: &Array<U32>) -> U32 {
     guard is_empty(values) return 11u32
     31u32
 }

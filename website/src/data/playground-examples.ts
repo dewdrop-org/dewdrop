@@ -22,12 +22,12 @@ export const PLAYGROUND_EXAMPLES: PlaygroundExample[] = [
     id: 'borrows',
     label: '&T Borrows, Arrays & for',
     filename: 'borrows.dew',
-    description: 'Unary &T shorthand for Ref<T>, zero-copy dot-call auto-borrowing, and top-of-function guards.',
+    description: 'Checked &T references, zero-copy dot-call auto-borrowing, and top-of-function guards.',
     code: `fn push_copy(items: Array<U32>, value: U32) -> U32 {
     items.push(value)
 }
 
-// &Array<U32> is shorthand for Ref<Array<U32>>
+// &Array<U32> borrows the caller's array with zero copy
 fn fill_squares(dst: &Array<U32>, count: U32) -> U32 {
     guard count == 0 return 0
     var i: U32 = 1

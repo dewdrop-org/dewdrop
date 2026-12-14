@@ -123,47 +123,24 @@ def check_positive_fixture(compiler: pathlib.Path, tmp: pathlib.Path) -> None:
                 )
 
 
-def check_byte_identical_lowering(compiler: pathlib.Path, tmp: pathlib.Path) -> None:
-    """Verify `&T` emits byte-identical native ELF and Wasm binaries to `Ref<T>`."""
-    ref_src = """
-type Buf = Ref<Array<U32>>
-struct Pair { a: Ref<U32>; b: Ref<Array<U32>> }
-fn bump<t>(xs: Ref<Array<t>>, v: t) -> U32 { xs.push(v) }
-fn read_it(r: Ref<U32>) -> U32 { ref_get(r) }
-pub fn main() -> U32 {
-    let xs: Array<U32> = [10u32, 20u32];
-    let b: Buf = &xs;
-    let p = Pair::{ a: &xs[0u32]; b: b };
-    let n = bump(&xs, 30u32);
-    read_it(p.a) + n + p.b[2u32]
-}
-"""
-    amp_src = """
-type Buf = &Array<U32>
-struct Pair { a: &U32; b: &Array<U32> }
-fn bump<t>(xs: &Array<t>, v: t) -> U32 { xs.push(v) }
-fn read_it(r: &U32) -> U32 { ref_get(r) }
-pub fn main() -> U32 {
-    let xs: Array<U32> = [10u32, 20u32];
-    let b: Buf = &xs;
-    let p = Pair::{ a: &xs[0u32]; b: b };
-    let n = bump(&xs, 30u32);
-    read_it(p.a) + n + p.b[2u32]
-}
-"""
-    p_ref = tmp / "parity_ref.dew"
-    p_amp = tmp / "parity_amp.dew"
-    p_ref.write_text(ref_src, encoding="utf-8")
-    p_amp.write_text(amp_src, encoding="utf-8")
-
-    for target, os_name in [("x86_64", "linux"), ("aarch64", "linux"), ("riscv64", "linux"), ("wasm32-wasi", None)]:
-        out_ref = compile_source(compiler, p_ref, target=target, os_name=os_name).stdout
-        out_amp = compile_source(compiler, p_amp, target=target, os_name=os_name).stdout
-        if out_ref != out_amp:
-            raise AssertionError(
-                f"&T vs Ref<T> lowering differed for {target} "
-                f"(Ref<T>={len(out_ref)} bytes, &T={len(out_amp)} bytes)"
-            )
+def check_ref_syntax_removed(compiler: pathlib.Path, tmp: pathlib.Path) -> None:
+    """Verify legacy `Ref<T>` syntax and `Ref::` namespace are rejected."""
+    removed_cases = [
+        ("legacy_ref_scalar", "fn f(r: Ref<U32>) -> U32 { ref_get(r) }\npub fn main() -> U32 { 0u32 }\n", "unknown type"),
+        ("legacy_ref_array", "fn f(xs: Ref<Array<U32>>) -> U32 { xs.len }\npub fn main() -> U32 { 0u32 }\n", "unknown type"),
+        ("legacy_ref_struct", "struct Point { x: U32 }\nfn f(p: Ref<Point>) -> U32 { p.x }\npub fn main() -> U32 { 0u32 }\n", "unknown type"),
+        ("legacy_ref_alias", "type Words = Ref<Array<U32>>\npub fn main() -> U32 { 0u32 }\n", "unknown type"),
+        ("legacy_ref_namespace", "fn Ref::foo(xs: &Array<U32>) -> U32 { xs.len }\npub fn main() -> U32 { 0u32 }\n", None),
+    ]
+    for name, source, expect_substr in removed_cases:
+        path = tmp / f"removed_{name}.dew"
+        path.write_text(source, encoding="utf-8")
+        proc = compile_source(compiler, path, expect_ok=False)
+        stderr = proc.stderr.decode("utf-8", "replace")
+        if "dewdrop:" not in stderr or "-->" not in stderr or "^" not in stderr:
+            raise AssertionError(f"{name}: expected formatted dewdrop diagnostic, got:\n{stderr}")
+        if expect_substr and expect_substr not in stderr.lower():
+            raise AssertionError(f"{name}: expected {expect_substr!r} in stderr, got:\n{stderr}")
 
 
 def check_stale_ref_traps(compiler: pathlib.Path, tmp: pathlib.Path) -> None:
@@ -211,12 +188,10 @@ pub fn main() -> U32 {
 
 
 def check_negative_cases(compiler: pathlib.Path, tmp: pathlib.Path) -> None:
-    """Verify invalid `&T` forms are rejected cleanly, matching `Ref<T>` semantics."""
+    """Verify invalid `&T` forms are rejected cleanly."""
     negatives = [
         ("nested_and_and", "fn f(x: &&U32) -> U32 { 0u32 }\npub fn main() -> U32 { 0u32 }\n", None),
         ("nested_amp_space_amp", "fn f(x: & &U32) -> U32 { 0u32 }\npub fn main() -> U32 { 0u32 }\n", None),
-        ("nested_amp_ref", "fn f(x: &Ref<U32>) -> U32 { 0u32 }\npub fn main() -> U32 { 0u32 }\n", None),
-        ("nested_ref_amp", "fn f(x: Ref<&U32>) -> U32 { 0u32 }\npub fn main() -> U32 { 0u32 }\n", None),
         ("multi_enum_ref", "enum Color { Red; Blue }\nfn f(c: &Color) -> U32 { 0u32 }\npub fn main() -> U32 { 0u32 }\n", None),
         ("fixed_array_ref", "fn f(b: &[U8; 16]) -> U32 { 0u32 }\npub fn main() -> U32 { 0u32 }\n", None),
         ("unit_ref", "fn f(u: &Unit) -> U32 { 0u32 }\npub fn main() -> U32 { 0u32 }\n", None),
@@ -250,7 +225,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="dew-unary-ref-") as raw_tmp:
         tmp = pathlib.Path(raw_tmp)
         check_positive_fixture(compiler, tmp)
-        check_byte_identical_lowering(compiler, tmp)
+        check_ref_syntax_removed(compiler, tmp)
         check_stale_ref_traps(compiler, tmp)
         check_negative_cases(compiler, tmp)
 

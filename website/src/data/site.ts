@@ -124,7 +124,7 @@ export const PIPELINE_STAGES: PipelineStage[] = [
     summary:
       'Reads multi-file packages through two bounded sliding windows with (start, end) byte-offset tokens—no token heap, no preprocessor, and no hidden imports.',
     highlights: [
-      'Unary &T reference shorthand alongside Ref<T> and file-private local visibility',
+      'Unary &T checked reference types, b\'x\' byte character literals, and file-private local visibility',
       'Top-of-function guard preconditions, #feature/#repr/#align/#locality decorators',
       'Char literals, b"..." byte arrays, w"..." UTF-16LE literals, and native Array<F64>/Array<F32>',
     ],

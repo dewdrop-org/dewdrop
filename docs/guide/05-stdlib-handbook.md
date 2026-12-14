@@ -66,21 +66,21 @@ Across all **63** stdlib modules, the shared dependency modules are **`stdlib/by
 
 The entire standard library follows a consistent, zero-surprise style:
 
-1. **Append to caller-owned buffers:** Formatting, encoding, decoding, and reading functions take `output: Ref<Array<U8>>` (or `Ref<Array<U32>>`) and **append** to it. That lets you assemble large outputs into one buffer with zero extra allocations.
+1. **Append to caller-owned buffers:** Formatting, encoding, decoding, and reading functions take `output: &Array<U8>` (or `&Array<U32>`) and **append** to it. That lets you assemble large outputs into one buffer with zero extra allocations.
 2. **Atomic rollback on error:** Fallible appending functions (`base64_decode`, `hex_decode`, `read_file`, `builder_finish`, `json_parse`, `json_print`, `url_parse`, `http_request`, `time_iso_utc`) leave your output array **completely intact** when they fail.
 3. **Mutating helpers return the new length:** Functions like `array_extend`, `bytes_append_string`, `append_u32_decimal`, `sort_u32`, `deque_push_back`, and `heap_push` return the resulting `U32` length.
 4. **Fallback-based containers:** `hash`, `deque`, and `heap` lookups/pops take a caller-chosen `fallback: U64` so they stay lightweight and non-allocating; use `*_contains` or `*_len` when you need to distinguish an empty/missing entry from a stored fallback value.
 5. **Type-namespaced methods (54 of 55 auto-resolved modules) & transparent aliases vs. thin newtypes:**
-   - **Nominal `struct`, `pub opaque`, and thin single-value newtype `enum` types** (such as `Duration`, `Instant`, `OpenFlags`, `ProcFlags`, `ByteSpan`, `DiffOp`, `Crc32`, `Fnv1a64`, `Adler32`, `BinBuf`, `BinReader`, `PathBuf`, `LineScanner`, `CsvReader`, `CsvWriter`, `Utf8Iter`, `HeaderIter`, `ParsedUrl`, `Command`, `JsonError`, `JsonDoc`, `JsonVal`, `Logger`, `LogLevel`, `LogFormat`, `RegexError`, `Dir`, `File`, `TcpStream`, `TcpListener`, `UdpSocket`, `TlsStream`, `Uuid`, `SemVer`, `DateTimeUtc`, `SlotKey`, `MiniBloom`, `Ordering`, `IpAddr`, `SocketAddr`, `PhysAddr`, `Ptr<t>`, `Atomic*`, `SpinLock`, `Option<t>`, `Result<t, e>`) support both qualified `Type::method(...)` calls and `value.method(...)` dot-call syntax with automatic `T` ↔ `Ref<T>` value/ref aliasing (thin newtypes over `&Array<T>` or scalars compile with zero runtime overhead and zero `OP_OBJECT_COPY`).
+   - **Nominal `struct`, `pub opaque`, and thin single-value newtype `enum` types** (such as `Duration`, `Instant`, `OpenFlags`, `ProcFlags`, `ByteSpan`, `DiffOp`, `Crc32`, `Fnv1a64`, `Adler32`, `BinBuf`, `BinReader`, `PathBuf`, `LineScanner`, `CsvReader`, `CsvWriter`, `Utf8Iter`, `HeaderIter`, `ParsedUrl`, `Command`, `JsonError`, `JsonDoc`, `JsonVal`, `Logger`, `LogLevel`, `LogFormat`, `RegexError`, `Dir`, `File`, `TcpStream`, `TcpListener`, `UdpSocket`, `TlsStream`, `Uuid`, `SemVer`, `DateTimeUtc`, `SlotKey`, `MiniBloom`, `Ordering`, `IpAddr`, `SocketAddr`, `PhysAddr`, `Ptr<t>`, `Atomic*`, `SpinLock`, `Option<t>`, `Result<t, e>`) support both qualified `Type::method(...)` calls and `value.method(...)` dot-call syntax with automatic `T` ↔ `&T` value/ref aliasing (thin newtypes over `&Array<T>` or scalars compile with zero runtime overhead and zero `OP_OBJECT_COPY`).
    - **Nominal zero-copy `<Type>Handle` thin newtypes (Wave E3):** All 28 flat backing-array aliases across 20 modules (`HashMap`, `HashSet`, `StringMap`, `StringSet`, `Deque`, `BinaryHeap`, `MaxHeap`, `BitSet`, `BTreeMap`, `BTreeSet`, `BloomFilter`, `DisjointSet`, `FenwickTree`, `LruCache`, `SlotMap`, `Interner`, `ByteTrie`, `Reader`, `Writer`, `ByteBuffer`, `StringBuilder`, `StringList`, `Flags`, `YamlDoc`, `TomlDoc`, `JsonState`, `Sha256State`, `SplitMix64`) now also provide paired `pub opaque enum <Type>Handle` zero-copy borrowed handles (`HashMapHandle`, `DequeHandle`, `ReaderHandle`, `WriterHandle`, `FlagsHandle`, `YamlDocHandle`, `TomlDocHandle`, etc.) constructed via `<Type>::handle(&backing)` or `<Type>Handle::from_raw(&backing)`, with full dot-call method syntax (`m.put(k, v)`, `r.stream_all(w)`, `ydoc.parse(&src)`) and `h.as_raw()` escape hatch back to `&Array<T>` with zero `object.copy`.
-   - **Intentionally transparent `type` aliases** — integer lane aliases (`Swar32 = U32`, `Swar64 = U64`) and the owned flat backing-array storage aliases (`HashMap = Array<U64>`, `Flags = Array<U8>`, `YamlDoc = Array<U32>`, etc., plus their `Ref<Array<...>>` view aliases) — remain transparent so existing callers keep direct operator and checked-array compatibility (`Flags::parse(&cli)`, `HashMap::put(&m, k, v)`, `Swar64::has_zero_u8(w)`). Wrap `&backing` in `<Type>::handle(&backing)` whenever you want compile-time nominal type safety and dot-call ergonomics.
+   - **Intentionally transparent `type` aliases** — integer lane aliases (`Swar32 = U32`, `Swar64 = U64`) and the owned flat backing-array storage aliases (`HashMap = Array<U64>`, `Flags = Array<U8>`, `YamlDoc = Array<U32>`, etc., plus their `&Array<...>` view aliases) — remain transparent so existing callers keep direct operator and checked-array compatibility (`Flags::parse(&cli)`, `HashMap::put(&m, k, v)`, `Swar64::has_zero_u8(w)`). Wrap `&backing` in `<Type>::handle(&backing)` whenever you want compile-time nominal type safety and dot-call ergonomics.
    - **Built-in/prelude namespaces** (`Array::`, `String::`, `U8::`, `U32::`, `I32::`, `U64::`, `I64::`, `F32::`, `F64::`, `Option::`, `Result::`): `dew` auto-resolves on qualified `Type::method` calls and stdlib-declared types; bare dot-calls on built-ins (`xs.reverse()`, `s.starts_with(...)`, `x.sqrt()`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
 
 ---
 
 ## 3. Numbers, Math & Formatting (`stdlib/numbers.dew`, `stdlib/math.dew`)
 
-`stdlib/numbers.dew` provides checked whole-string and `Ref<Array<U8>>`/slice parsers (rejecting `null`, empty input, non-digits, and overflow), 0-ULP exact Eisel-Lemire + BigInt float parsing (`F64` and `F32`), Ryu shortest-round-trip float formatting, and zero-temp-alloc 2-digit LUT integer formatters for decimal, hex, binary, arbitrary radix (`2..36`), and narrow integers (`U8`/`I8`/`U16`/`I16`):
+`stdlib/numbers.dew` provides checked whole-string and `&Array<U8>`/slice parsers (rejecting `null`, empty input, non-digits, and overflow), 0-ULP exact Eisel-Lemire + BigInt float parsing (`F64` and `F32`), Ryu shortest-round-trip float formatting, and zero-temp-alloc 2-digit LUT integer formatters for decimal, hex, binary, arbitrary radix (`2..36`), and narrow integers (`U8`/`I8`/`U16`/`I16`):
 
 | Function | Signature | Notes |
 | --- | --- | --- |
@@ -115,23 +115,23 @@ test "parse and format integers" {
 
 | Function | Signature | Notes |
 | --- | --- | --- |
-| `array_extend<t>` | `(output: Ref<Array<t>>, input: Ref<Array<t>>) -> U32` | Appends all items from `input` (self-extend safe) |
-| `array_repeat<t>` / `array_fill<t>` | `(items: Ref<Array<t>>, value: t[, count]) -> U32` | Pushes `count` copies or overwrites every element |
-| `array_copy<t>` | `(input: Ref<Array<t>>) -> Array<t>` | Returns an independent copy |
-| `array_copy_range<t>` | `(input: Ref<Array<t>>, first: U32, stop: U32) -> Array<t>` | Copies `[first, stop)`; asserts valid bounds |
-| `array_reverse<t>` | `(items: Ref<Array<t>>) -> U32` | Reverses in place |
-| `array_index_{u8,u32,i32,u64,i64,f32,f64}` / `array_contains_*` | `(items: Ref<Array<T>>, sought: T)` | First matching index or membership test |
-| `array_{truncate,clear,pop,swap_remove,reserve}_{u8,u32,i32,u64,i64,f32,f64}` | `(items: Ref<Array<T>>, ...)` | In-place length, pop, O(1) swap-remove, and reserve helpers (including `Array::*` methods and native `F32`/`F64` arrays) |
+| `array_extend<t>` | `(output: &Array<t>, input: &Array<t>) -> U32` | Appends all items from `input` (self-extend safe) |
+| `array_repeat<t>` / `array_fill<t>` | `(items: &Array<t>, value: t[, count]) -> U32` | Pushes `count` copies or overwrites every element |
+| `array_copy<t>` | `(input: &Array<t>) -> Array<t>` | Returns an independent copy |
+| `array_copy_range<t>` | `(input: &Array<t>, first: U32, stop: U32) -> Array<t>` | Copies `[first, stop)`; asserts valid bounds |
+| `array_reverse<t>` | `(items: &Array<t>) -> U32` | Reverses in place |
+| `array_index_{u8,u32,i32,u64,i64,f32,f64}` / `array_contains_*` | `(items: &Array<T>, sought: T)` | First matching index or membership test |
+| `array_{truncate,clear,pop,swap_remove,reserve}_{u8,u32,i32,u64,i64,f32,f64}` | `(items: &Array<T>, ...)` | In-place length, pop, O(1) swap-remove, and reserve helpers (including `Array::*` methods and native `F32`/`F64` arrays) |
 
 ### `stdlib/sort.dew`
 
 These functions sort integer arrays in ascending order using in-place introsort.
 
-- `sort_u8(items: Ref<Array<U8>>) -> U32`
-- `sort_u32(items: Ref<Array<U32>>) -> U32`
-- `sort_i32(items: Ref<Array<I32>>) -> U32`
-- `sort_u64(items: Ref<Array<U64>>) -> U32`
-- `sort_i64(items: Ref<Array<I64>>) -> U32`
+- `sort_u8(items: &Array<U8>) -> U32`
+- `sort_u32(items: &Array<U32>) -> U32`
+- `sort_i32(items: &Array<I32>) -> U32`
+- `sort_u64(items: &Array<U64>) -> U32`
+- `sort_i64(items: &Array<I64>) -> U32`
 
 ```dew
 test "sorting and reversing arrays" {
@@ -158,11 +158,11 @@ Backed by packed 1-byte `Array<U8>` storage (64-byte aligned base + 64-byte zero
 | `bytes_starts_with` / `bytes_ends_with` | `(value: String, affix: String) -> Bool` | Returns `false` if either is `null` |
 | `bytes_find` / `bytes_find_from` | `(value: String, needle: String[, first: U32]) -> Option<U32>` | Linear-time KMP substring search |
 | `bytes_contains` | `(value: String, needle: String) -> Bool` | Substring test |
-| `bytes_append_string` | `(output: Ref<Array<U8>>, value: String) -> U32` | Asserts `value != null`; copies bytes into `output` |
-| `bytes_append` | `(output: Ref<Array<U8>>, value: Array<U8>) -> U32` | Appends an `Array<U8>` |
+| `bytes_append_string` | `(output: &Array<U8>, value: String) -> U32` | Asserts `value != null`; copies bytes into `output` |
+| `bytes_append` | `(output: &Array<U8>, value: Array<U8>) -> U32` | Appends an `Array<U8>` |
 | `ascii_lower` / `ascii_upper` / `ascii_is_*` | `(byte: U8) -> U8 \| Bool` | ASCII letter case folding and classification (`digit`, `hex`, `alpha`, `alnum`, `space`, `upper`, `lower`) |
-| `bytes_append_ascii_lower` / `bytes_append_ascii_upper` | `(output: Ref<Array<U8>>, value: String) -> U32` | Asserts non-null; appends ASCII-folded bytes |
-| `bytes_buf_*` / `bytes_slice_*` | `(buf: Ref<Array<U8>>, ...)` | Zero-copy SWAR-accelerated `Array<U8>` and `[start, end)` slice parity: `clear`, `truncate`, `reserve`, self-append-safe `bytes_append_buf`, `equal`/`eq_str`/`eq_ci`/`compare`, `starts_with`/`ends_with`, `find_byte`/`rfind_byte`/`bytes_buf_find`/`find`/`contains`, `trim*`, `split_once`, `replace`, `to_ascii_lower`/`upper` |
+| `bytes_append_ascii_lower` / `bytes_append_ascii_upper` | `(output: &Array<U8>, value: String) -> U32` | Asserts non-null; appends ASCII-folded bytes |
+| `bytes_buf_*` / `bytes_slice_*` | `(buf: &Array<U8>, ...)` | Zero-copy SWAR-accelerated `Array<U8>` and `[start, end)` slice parity: `clear`, `truncate`, `reserve`, self-append-safe `bytes_append_buf`, `equal`/`eq_str`/`eq_ci`/`compare`, `starts_with`/`ends_with`, `find_byte`/`rfind_byte`/`bytes_buf_find`/`find`/`contains`, `trim*`, `split_once`, `replace`, `to_ascii_lower`/`upper` |
 
 ### `stdlib/buffers.dew` *(requires `bytes.dew`)*
 
@@ -171,15 +171,15 @@ Types: `type ByteBuffer = Array<U8>`, `type StringBuilder = Array<U8>`.
 | Function | Signature | Notes |
 | --- | --- | --- |
 | `buffer_new` | `() -> ByteBuffer` | Empty byte buffer |
-| `buffer_len` | `(buffer: Ref<Array<U8>>) -> U32` | Current byte length |
-| `buffer_reserve` | `(buffer: Ref<Array<U8>>, capacity: U32) -> Bool` | Pre-reserves capacity in runtime storage |
-| `buffer_push` | `(buffer: Ref<Array<U8>>, byte: U8) -> U32` | Appends one byte |
-| `buffer_append_zeros` | `(buffer: Ref<Array<U8>>, count: U32) -> U32` | Appends `count` zero-filled bytes and returns the new length |
-| `buffer_append_zero_words` | `(output: Ref<Array<U32>>, count: U32) -> U32` | Appends `count` zero-valued U32 elements and returns the new length |
-| `buffer_append` | `(buffer: Ref<Array<U8>>, input: Ref<Array<U8>>) -> U32` | Safe even for self-append (`buffer_append(&b, &b)`) |
+| `buffer_len` | `(buffer: &Array<U8>) -> U32` | Current byte length |
+| `buffer_reserve` | `(buffer: &Array<U8>, capacity: U32) -> Bool` | Pre-reserves capacity in runtime storage |
+| `buffer_push` | `(buffer: &Array<U8>, byte: U8) -> U32` | Appends one byte |
+| `buffer_append_zeros` | `(buffer: &Array<U8>, count: U32) -> U32` | Appends `count` zero-filled bytes and returns the new length |
+| `buffer_append_zero_words` | `(output: &Array<U32>, count: U32) -> U32` | Appends `count` zero-valued U32 elements and returns the new length |
+| `buffer_append` | `(buffer: &Array<U8>, input: &Array<U8>) -> U32` | Safe even for self-append (`buffer_append(&b, &b)`) |
 | `builder_new` | `() -> StringBuilder` | Empty UTF-8 string builder |
-| `builder_append` | `(builder: Ref<Array<U8>>, text: String) -> U32` | Appends a `String` |
-| `builder_finish` | `(builder: Ref<Array<U8>>, utf8: Ref<Array<U8>>) -> Bool` | Validates UTF-8 (SIMD-accelerated); appends copy to `utf8` or returns `false` leaving `utf8` untouched |
+| `builder_append` | `(builder: &Array<U8>, text: String) -> U32` | Appends a `String` |
+| `builder_finish` | `(builder: &Array<U8>, utf8: &Array<U8>) -> Bool` | Validates UTF-8 (SIMD-accelerated); appends copy to `utf8` or returns `false` leaving `utf8` untouched |
 
 ```dew
 test "building validated UTF-8 text" {
@@ -198,7 +198,7 @@ Portable typed binary buffer builder and reader backed by `Array<U8>` (`pub enum
 
 - **Construction & layout:** `binbuf_new`, `binbuf_with_cap`, `binbuf_len`, `binbuf_reserve`, `binbuf_clear`, `binbuf_truncate`, `binbuf_write_zeros`, `binbuf_write_fill`, `binbuf_align`.
 - **Typed writes & LEB128:** `binbuf_write_{u8,i8,bool}`, endian-specific `binbuf_write_{u16,i16,u32,i32,f32,u64,i64,f64,usize,isize}_{le,be}` (and `Endian`-parameterized overloads), `binbuf_write_{uleb32,uleb64,sleb64}`, fixed byte arrays (`binbuf_write_fixed16/32/64`), and bulk typed arrays (`binbuf_write_*_array_{le,be}`).
-- **In-place patching, LEB128 & checked/cursor reads:** `binbuf_patch_*` helpers for backpatching lengths/offsets, `Endian`-parameterized `binbuf_read_*` decoders, non-trapping `binbuf_try_read_*` (`Option`), advancing `Ref<U32>` cursor `binbuf_take_*`, and checked `binbuf_read_{uleb32,uleb64,sleb64}` decoders.
+- **In-place patching, LEB128 & checked/cursor reads:** `binbuf_patch_*` helpers for backpatching lengths/offsets, `Endian`-parameterized `binbuf_read_*` decoders, non-trapping `binbuf_try_read_*` (`Option`), advancing `&U32` cursor `binbuf_take_*`, and checked `binbuf_read_{uleb32,uleb64,sleb64}` decoders.
 
 ### `stdlib/utf8.dew` & `stdlib/strlist.dew`
 
@@ -213,7 +213,7 @@ Portable typed binary buffer builder and reader backed by `Array<U8>` (`pub enum
 
 Swiss-SWAR 8-way parallel control-byte hash tables (87.5% load factor, in-place rehashing, packed 1B/byte string pool, register fast-path for <=16-byte string keys) backed by freestanding runtime kernels. String keys must be non-null (`assert(key != null)`) and are copied into the map's backing `Array<U64>` storage.
 
-Types: `HashMap`, `HashSet`, `StringMap`, `StringSet` (all aliases for `Array<U64>`; borrow parameter alias `Table = Ref<Array<U64>>`).
+Types: `HashMap`, `HashSet`, `StringMap`, `StringSet` (all aliases for `Array<U64>`; borrow parameter alias `Table = &Array<U64>`).
 
 | Family | Operations |
 | --- | --- |
@@ -236,7 +236,7 @@ test "string hash map" {
 
 ### Circular Deque (`stdlib/deque.dew`)
 
-In-place growing circular ring buffer of `U64` values (`type Deque = Array<U64>`, `type Ring = Ref<Array<U64>>`):
+In-place growing circular ring buffer of `U64` values (`type Deque = Array<U64>`, `type Ring = &Array<U64>`):
 
 - `deque_new() -> Deque`, `deque_len(queue: Ring) -> U32`, `deque_clear(queue: Ring)`
 - `deque_push_front` / `deque_push_back`, `deque_get` / `deque_set`, `deque_rotate_left` / `deque_rotate_right`
@@ -246,7 +246,7 @@ In-place growing circular ring buffer of `U64` values (`type Deque = Array<U64>`
 
 ### Binary Min-Heap & Max-Heap (`stdlib/heap.dew`)
 
-Cache-friendly **4-ary** heap ordered by `U64` (`type BinaryHeap = Array<U64>`, `type MaxHeap = Array<U64>`, `type Heap = Ref<Array<U64>>`):
+Cache-friendly **4-ary** heap ordered by `U64` (`type BinaryHeap = Array<U64>`, `type MaxHeap = Array<U64>`, `type Heap = &Array<U64>`):
 
 - Min-heap: `heap_new()`, `heap_with_capacity(cap)`, `heap_from_array(&vals)` ($O(N)$ Floyd heapify), `heap_len`, `heap_is_empty`, `heap_clear`, `heap_push`, `heap_peek`, `heap_pop`, `heap_push_pop`, `heap_replace`, `heap_peek_opt`, `heap_pop_opt`
 - Max-heap: `max_heap_new()`, `max_heap_with_capacity(cap)`, `max_heap_from_array(&vals)`, `max_heap_len`, `max_heap_is_empty`, `max_heap_clear`, `max_heap_push`, `max_heap_peek`, `max_heap_pop`, `max_heap_push_pop`, `max_heap_replace`, `max_heap_peek_opt`, `max_heap_pop_opt`
@@ -316,13 +316,13 @@ Instead of building a heap-allocated DOM, `json.dew` parses UTF-8 JSON into a fl
 | --- | --- | --- |
 | `json_parse` / `json_parse_checked` | `(&src, &tokens) -> U32 \| Result<U32, JsonError>` | `json_parse` returns `0` = OK, `offset + 1` = syntax error, `U32::MAX` = overflow; `json_parse_checked` & `JsonDoc::parse` return structured `JsonError { code; offset }` |
 | `JsonDoc` / `JsonVal` | `doc.root().get("k") -> Option<JsonVal>` | Zero-copy handle navigation over `(src, tokens)` with `.get`/`.get_bytes`/`.len`/`.at`/`.as_bool`/`.as_u64`/`.as_i64`/`.as_f64`/`.decode_string`/`.is_*` |
-| `json_print` / `json_pretty` | `(input: Ref<Array<U8>>, output: Ref<Array<U8>>[, indent: U32]) -> U32` | Validates & appends compact or pretty-printed JSON; same return codes |
+| `json_print` / `json_pretty` | `(input: &Array<U8>, output: &Array<U8>[, indent: U32]) -> U32` | Validates & appends compact or pretty-printed JSON; same return codes |
 | `json_string_value` / `json_decode_string` | `(...) -> Bool` | Unescapes a string token range (or token index) into UTF-8 bytes |
-| `json_quote` | `(input: Ref<Array<U8>>, output: Ref<Array<U8>>) -> Bool` | Appends a quoted JSON string literal from UTF-8 bytes |
-| `json_token_count` / `kind` / `start` / `end` / `json_skip` | `(tokens: Ref<Array<U32>>, idx: U32) -> U32` | Tape metadata access and subtree skipping (`JSON_NOT_FOUND` on bounds miss) |
+| `json_quote` | `(input: &Array<U8>, output: &Array<U8>) -> Bool` | Appends a quoted JSON string literal from UTF-8 bytes |
+| `json_token_count` / `kind` / `start` / `end` / `json_skip` | `(tokens: &Array<U32>, idx: U32) -> U32` | Tape metadata access and subtree skipping (`JSON_NOT_FOUND` on bounds miss) |
 | `json_object_get[_bytes][_pos]` / `json_array_len` / `json_array_get[_pos]` | `(...) -> Option<U32> \| U32` | Direct object key lookup and array element indexing on the token tape |
 | `json_token_is_null` / `as_bool` / `as_u64` / `as_i64` / `as_f64` | `(...) -> Bool \| Option<T>` | Typed scalar extraction from token indices |
-| `json_writer_new`, `json_write_*` | `(st: Ref<Array<U64>>, out: Ref<Array<U8>>, ...)` | Zero-DOM streaming JSON writer (`JsonState::*`), including shortest round-trip `json_write_f64` / `json_write_f64_field` (emitting `null` for `NaN`/`±Inf`) |
+| `json_writer_new`, `json_write_*` | `(st: &Array<U64>, out: &Array<U8>, ...)` | Zero-DOM streaming JSON writer (`JsonState::*`), including shortest round-trip `json_write_f64` / `json_write_f64_field` (emitting `null` for `NaN`/`±Inf`) |
 
 Named token `kind` constants: `JSON_OBJ_BEGIN` (`1`), `JSON_OBJ_END` (`2`), `JSON_ARR_BEGIN` (`3`), `JSON_ARR_END` (`4`), `JSON_STRING` (`5`, range includes quotes), `JSON_NUMBER` (`6`), `JSON_TRUE` (`7`), `JSON_FALSE` (`8`), `JSON_NULL` (`9`), and `JSON_NOT_FOUND` (`4294967295u32`).
 
@@ -344,7 +344,7 @@ test "tokenize and decode JSON string" {
 
 ### YAML 1.2 & TOML 1.0 Parsers & Writers (`stdlib/yaml.dew`, `stdlib/toml.dew` — standalone)
 
-Both modules parse UTF-8 source buffers (`src: Ref<Array<U8>>`) into a compact flat node table (`4-word header + 6 U32 words/node`, zero AST/DOM allocations) working identically on native and Wasm, with both free functions and qualified `YamlDoc::*` / `TomlDoc::*` type-namespaced methods:
+Both modules parse UTF-8 source buffers (`src: &Array<U8>`) into a compact flat node table (`4-word header + 6 U32 words/node`, zero AST/DOM allocations) working identically on native and Wasm, with both free functions and qualified `YamlDoc::*` / `TomlDoc::*` type-namespaced methods:
 
 - **`stdlib/yaml.dew` (`type YamlDoc = Array<U32>`):** YAML 1.2 Core Schema parser, zero-rescan navigator, and writer.
   - Node kinds: `YAML_NONE`, `YAML_NULL`, `YAML_BOOL`, `YAML_INT`, `YAML_FLOAT`, `YAML_STR`, `YAML_SEQ`, `YAML_MAP`; error codes `YAML_OK` / `YAML_ERR_*`.
@@ -363,10 +363,10 @@ Both modules parse UTF-8 source buffers (`src: Ref<Array<U8>>`) into a compact f
 
 Works on native Linux, macOS, and Windows paths, as well as paths relative to WASI Preview 1's first preopened directory (`--dir=.`):
 
-- `read_file(path: String, output: Ref<Array<U8>>, limit: U32) -> Bool` (and `Files::read`/`read_path`) — appends up to `limit` bytes; returns `false` (rolling back `output`) on error or if file exceeds `limit`.
-- `write_file(path: String, input: Ref<Array<U8>>) -> Bool` (and `Files::write`/`write_path`) — creates or truncates and writes the entire array.
+- `read_file(path: String, output: &Array<U8>, limit: U32) -> Bool` (and `Files::read`/`read_path`) — appends up to `limit` bytes; returns `false` (rolling back `output`) on error or if file exceeds `limit`.
+- `write_file(path: String, input: &Array<U8>) -> Bool` (and `Files::write`/`write_path`) — creates or truncates and writes the entire array.
 - `LineScanner` (`LineScanner::new(&st, len)`, `.next(&content) -> Option<ByteSpan>`, `.pos()`, `.is_eof()`) — zero-copy LF/CRLF line cursor returning `ByteSpan` slices without sentinel bit unpacking.
-- `file_line(input: Ref<Array<U8>>, first: U32) -> U64` (and `Files::line`) — classic packed-word scanner returning `18446744073709551615u64` (`U64::MAX`) at EOF.
+- `file_line(input: &Array<U8>, first: U32) -> U64` (and `Files::line`) — classic packed-word scanner returning `18446744073709551615u64` (`U64::MAX`) at EOF.
 
 ```dew
 // Iterate every line in a byte buffer without copying lines
@@ -389,7 +389,7 @@ Supported on native Linux, macOS, Windows, and WASI:
 - `duration_between(start: U64, end: U64) -> U64` — elapsed nanoseconds (`U64::MAX` if reversed or invalid).
 - `duration_add(left: U64, right: U64) -> U64` — adds durations (`U64::MAX` on overflow).
 - `duration_from_secs`, `duration_from_millis`, `duration_from_micros`, `duration_seconds`, `duration_millis`, `duration_micros`, and `duration_subsecond_nanos`.
-- `time_iso_utc(seconds: I64, nanos: U32, output: Ref<Array<U8>>) -> Bool` — appends ISO-8601 UTC timestamp for years `0000`–`9999` (adds 9 fractional digits iff `nanos != 0`).
+- `time_iso_utc(seconds: I64, nanos: U32, output: &Array<U8>) -> Bool` — appends ISO-8601 UTC timestamp for years `0000`–`9999` (adds 9 fractional digits iff `nanos != 0`).
 - `Duration` and `Instant` thin newtypes (`Duration::from_nanos`/`micros`/`millis`/`secs`, `as_nanos`/`micros`/`millis`/`secs`, `saturating_add`/`sub`, `is_zero`; `Instant::now()`, `t.elapsed()`, `t2.duration_since(t1)`).
 - `DateTimeUtc`, `time_from_epoch`, `time_to_epoch`, `time_is_leap_year`, `time_days_in_month`, and `time_parse_iso_utc` — civil UTC date/time decomposition, reconstruction, and RFC 3339 / ISO-8601 parsing (including `Z`/`z`, fractional seconds `.fff...`, and `±HH:MM` UTC offsets).
 
@@ -404,13 +404,13 @@ Works on native Linux (direct syscalls, `/etc/hosts`, and UDP DNS from `/etc/res
 | Function | Signature | Notes |
 | --- | --- | --- |
 | `tcp_resolve` | `(name: String) -> U64` | `u32_low` = IPv4 `U32` (`127.0.0.1` is `2130706433u32`); `u32_high` = `1` on success |
-| `tcp_resolve_bytes` | `(name: Ref<Array<U8>>) -> U64` | Byte-array variant of `tcp_resolve` |
+| `tcp_resolve_bytes` | `(name: &Array<U8>) -> U64` | Byte-array variant of `tcp_resolve` |
 | `tcp_connect` | `(address: U32, port: U32) -> U32` | Returns socket handle (`0` on failure) |
 | `tcp_listen` | `(address: U32, port: U32, backlog: U32) -> U32` | `port == 0` binds an ephemeral port; `0` on failure |
 | `tcp_accept` | `(listener: U32) -> U32` | Accepts one connection (`0` on failure) |
 | `tcp_port` | `(socket: U32) -> U32` | Reads bound port (`0` on failure) |
-| `tcp_read` | `(socket: U32, output: Ref<Array<U8>>, limit: U32) -> I32` | Appends up to `limit`; returns bytes read, `0` at EOF, `-1` on error |
-| `tcp_write` | `(socket: U32, input: Ref<Array<U8>>) -> Bool` | Sends entire array |
+| `tcp_read` | `(socket: U32, output: &Array<U8>, limit: U32) -> I32` | Appends up to `limit`; returns bytes read, `0` at EOF, `-1` on error |
+| `tcp_write` | `(socket: U32, input: &Array<U8>) -> Bool` | Sends entire array |
 | `tcp_close` | `(socket: U32) -> Bool` | Always close every socket & listener handle |
 
 ### Blocking Cleartext HTTP/1.1 (`stdlib/http.dew`, requires `bytes.dew`)
@@ -419,9 +419,9 @@ Works on native Linux (direct syscalls, `/etc/hosts`, and UDP DNS from `/etc/res
 pub fn http_request(
     address: String,
     method: String,
-    input: Ref<Array<U8>>,
-    headers: Ref<Array<U8>>,
-    output: Ref<Array<U8>>,
+    input: &Array<U8>,
+    headers: &Array<U8>,
+    output: &Array<U8>,
     limit: U32,
 ) -> U32
 ```
@@ -535,15 +535,15 @@ Run `just check-native-memory` to verify the full native systems, opacity, alloc
 
 ### Deterministic PRNG (`stdlib/random.dew`)
 
-SplitMix64 generator via stateful `SplitMix64` handle (`SplitMix64::new(seed)`, `next_u64`, `next_u32`, `bounded`, `bounded_u64`, `next_bool`, `next_f64`, `fill_bytes`, `shuffle_u32`, `shuffle_u64`) or caller-owned `Ref<U64>` free functions:
+SplitMix64 generator via stateful `SplitMix64` handle (`SplitMix64::new(seed)`, `next_u64`, `next_u32`, `bounded`, `bounded_u64`, `next_bool`, `next_f64`, `fill_bytes`, `shuffle_u32`, `shuffle_u64`) or caller-owned `&U64` free functions:
 
 - `random_seed(seed: U64) -> U64`
-- `random_next_u64(state: Ref<U64>) -> U64`
-- `random_next_u32(state: Ref<U64>) -> U32`
-- `random_bounded(state: Ref<U64>, bound: U32) -> U32` / `random_u64_bounded(state: Ref<U64>, bound: U64) -> U64` — unbiased draws in `[0, bound)` (asserts `bound != 0`)
-- `random_bool(state: Ref<U64>) -> Bool` / `random_f64(state: Ref<U64>) -> F64` — uniform coin flip and `[0.0, 1.0)` float draw
-- `random_fill_bytes(state: Ref<U64>, out: Ref<Array<U8>>, count: U32) -> U32` — appends `count` pseudorandom bytes
-- `random_shuffle_u32(state: Ref<U64>, items: Ref<Array<U32>>)` / `random_shuffle_u64(state: Ref<U64>, items: Ref<Array<U64>>)` — in-place Fisher–Yates shuffle
+- `random_next_u64(state: &U64) -> U64`
+- `random_next_u32(state: &U64) -> U32`
+- `random_bounded(state: &U64, bound: U32) -> U32` / `random_u64_bounded(state: &U64, bound: U64) -> U64` — unbiased draws in `[0, bound)` (asserts `bound != 0`)
+- `random_bool(state: &U64) -> Bool` / `random_f64(state: &U64) -> F64` — uniform coin flip and `[0.0, 1.0)` float draw
+- `random_fill_bytes(state: &U64, out: &Array<U8>, count: U32) -> U32` — appends `count` pseudorandom bytes
+- `random_shuffle_u32(state: &U64, items: &Array<U32>)` / `random_shuffle_u64(state: &U64, items: &Array<U64>)` — in-place Fisher–Yates shuffle
 
 ```dew
 test "deterministic PRNG" {

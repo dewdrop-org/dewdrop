@@ -187,11 +187,11 @@ let total = Vec2::new(10, 12)
 ```
 
 Method resolution and **value/ref aliasing** rules:
-- **Type namespace first:** `receiver.method(args...)` checks `Type::method` on the receiver's type namespace first (unwrapping `Ref<T>` and `Ref<Array<T>>` to `T`/`Array`), then falls back to a free function `method`. Type-namespaced methods never collide with free functions or identically named methods on other types.
-- **Automatic `T` ↔ `Ref<T>` receiver aliasing:** Exact receiver matches win first; otherwise:
-  - An owned `Array<T>` receiver auto-borrows to `Ref<Array<T>>` (so `items.append_in_place(3)` works without `&items`).
-  - A borrowed `Ref<Array<T>>` receiver opens to `Array<T>` (keeping by-value copy semantics).
-  - An element reference `Ref<T>` receiver dereferences to `T`.
+- **Type namespace first:** `receiver.method(args...)` checks `Type::method` on the receiver's type namespace first (unwrapping `&T` and `&Array<T>` to `T`/`Array`), then falls back to a free function `method`. Type-namespaced methods never collide with free functions or identically named methods on other types.
+- **Automatic `T` ↔ `&T` receiver aliasing:** Exact receiver matches win first; otherwise:
+  - An owned `Array<T>` receiver auto-borrows to `&Array<T>` (so `items.append_in_place(3)` works without `&items`).
+  - A borrowed `&Array<T>` receiver opens to `Array<T>` (keeping by-value copy semantics).
+  - An element reference `&T` receiver dereferences to `T`.
 - **Transparent `type` aliases:** Aliases such as `type HashMap = Array<U64>` or `type Flags = Array<U8>` erase to their underlying type during type resolution—call their namespaced functions with explicit qualification (`Flags::new(...)`, `Flags::parse(&cli)`, `HashMap::put(&m, k, v)`), while dot-calls dispatch on the underlying type (`Array`).
 - **Built-in `.push`:** On growable arrays and views, built-in `items.push(item)` is used unless a user-defined `fn Array::push` is declared in scope.
 - **Multi-line chains:** Member and method chains starting with `.` may continue across lines without extra parentheses. The receiver always evaluates before the remaining arguments.
@@ -262,10 +262,10 @@ fn sum_up_to(limit: U32) -> U32 {
 
 ### Iterating over arrays (`for` and `while`)
 
-Use `for` loops to iterate directly over any growable `Array<T>` or borrowed `Ref<Array<T>>` (including tuple destructuring on `Array<(A, B)>`), or use an indexed `while` loop when you need the element index:
+Use `for` loops to iterate directly over any growable `Array<T>` or borrowed `&Array<T>` (including tuple destructuring on `Array<(A, B)>`), or use an indexed `while` loop when you need the element index:
 
 ```dew
-fn sum_array(items: Ref<Array<I32>>) -> I32 {
+fn sum_array(items: &Array<I32>) -> I32 {
     var total = 0
     for value in items {
         total = total + value
@@ -273,7 +273,7 @@ fn sum_array(items: Ref<Array<I32>>) -> I32 {
     total
 }
 
-fn sum_pairs(pairs: Ref<Array<(U32, U32)>>) -> U32 {
+fn sum_pairs(pairs: &Array<(U32, U32)>) -> U32 {
     var total = 0u32
     for (a, b) in pairs {
         total = total + a + b
@@ -345,7 +345,7 @@ Expressions support `==`, `!=`, `&&` (higher precedence), `||`, and parentheses.
 
 1. **Strings don't support `==` on content:** `a == b` on `String` is only valid when comparing against `null` (`s != null`). Use `String::eq(a, b)` or `bytes_equal(a, b)` from [`stdlib/bytes.dew`](05-stdlib-handbook.md#5-bytes-strings-builders--binary-buffers-bytesdew-buffersdew-binbufdew) to compare string contents.
 2. **Named fields use newlines or `;`, not commas:** Write `Point::{ x: 1; y: 2 }` (or put each field on its own line), never `Point::{ x: 1, y: 2 }`. The same rule applies to struct definitions, named enum variants, and named patterns.
-3. **Arrays are copied on by-value calls:** Passing `items: Array<U32>` gives the callee an independent copy! To mutate an array—or avoid copying it—pass `&items` to a parameter of type `&Array<U32>` / `Ref<Array<U32>>` (or dot-call a `&Array<U32>` method, which auto-borrows `&items`).
+3. **Arrays are copied on by-value calls:** Passing `items: Array<U32>` gives the callee an independent copy! To mutate an array—or avoid copying it—pass `&items` to a parameter of type `&Array<U32>` (or dot-call an `&Array<U32>` method, which auto-borrows `&items`).
 4. **No implicit integer widening:** `1u8 + 1u32` is a compile error. Write `u32_from_u8(1u8) + 1u32`.
 5. **Unsuffixed integers default to `I32`, not `U32`:** When writing a `U32` loop counter without a type annotation, write `var i = 0u32` (or `var i: U32 = 0`).
 6. **No `import` statements:** Project `.dew` files share one flat scope (`dew` auto-discovers `src/**/*.dew` next to `dew.json` and auto-resolves `stdlib/*.dew` modules from referenced symbols or `dew.json` `"stdlib"`; pass `--no-auto-stdlib` or invoke `dewdrop-dew` directly if you want manual stdlib file lists).

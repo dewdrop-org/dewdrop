@@ -10,7 +10,7 @@ Dewdrop is a fast, 100% self-hosted direct-to-SSA systems programming language a
 
 - **Direct-to-SSA, no AST:** Parses source directly into a packed 7-word SSA tape with shared `TargetProfile`-gated mid-end optimizations, unified 4-ISA `VEC_PLAN` auto-vectorization, and 4-phase backward native emitters across x86-64, AArch64, and RV64.
 - **Four target ISAs, zero libc on Linux:** Static libc-free Linux executables (`x86_64` AVX2/FMA/BMI, `aarch64` 128-bit NEON, `riscv64` RV64GC + Zba/Zbb + optional `--rvv` RVV 1.0 + S-mode/OpenSBI bare-metal kernel support), native macOS/Windows binaries, and multi-memory WebAssembly (WASI Preview 1, adapter-free WASI 0.2, Facet 0.1, and `wasm32-js` ESM + `.d.ts`) with 128-bit Wasm SIMD.
-- **Checked memory without a GC:** Profile-configurable bounded activation scratch slots, generational handles (`&T` / `Ref<T>`, `&Array<T>` / `Ref<Array<T>>`), general `Array<T>` (including `Array<F64>`/`Array<F32>`, structs, enums, tuples, and struct-owned growable arrays), `local` file-private visibility, type-namespaced methods, and lexically scoped `spawn`/`join` tasks.
+- **Checked memory without a GC:** Profile-configurable bounded activation scratch slots, generational handles (`&T`, `&Array<T>`), general `Array<T>` (including `Array<F64>`/`Array<F32>`, structs, enums, tuples, and struct-owned growable arrays), `local` file-private visibility, type-namespaced methods, and lexically scoped `spawn`/`join` tasks.
 - **Self-hosted toolchain:** Includes `dew`, `dewlink`, `dewtest`, `dewbench`, `dewfmt`, `dewbug`, `dewdis`, Linux `dewpkg`, and a Wasm-backed VS Code LSP (`editors/vscode/`).
 
 ## Quickstart

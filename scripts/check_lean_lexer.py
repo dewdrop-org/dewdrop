@@ -173,7 +173,7 @@ def diagnostic_fixtures(work):
 
 
 def fixtures(work):
-    stress = b" \t" + rb""" /* block **/ #feature #locality #featurex #repr "q\"z" b"b\n" w"w\\" '\'' '\x41' 17u32 0x2Au32 0b10 3.5e-2f64 1e+ 1_000 -> => == != <= >= << >> :: && || ** ... .. / _ident9"""
+    stress = b" \t" + rb""" /* block **/ #feature #locality #featurex #repr "q\"z" b"b\n" w"w\\" '\'' '\x41' b'x' b'\'' b'\x41' b 17u32 0x2Au32 0b10 3.5e-2f64 1e+ 1_000 -> => == != <= >= << >> :: && || ** ... .. / _ident9"""
     prefix = b"// " + stress + b"\r\n"
     directive = b'#feature(target == "wasm32-unknown")\n'
     declaration = b"\nexport fn "

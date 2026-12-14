@@ -387,7 +387,8 @@ async function testLspStdioServer() {
         position: { line: 1, character: 18 }, // after `p: `
       });
       const typeLabels = new Set(compType.map((c) => c.label));
-      assert.ok(typeLabels.has('Point') && typeLabels.has('I32') && typeLabels.has('U32') && typeLabels.has('Ref'));
+      assert.ok(typeLabels.has('Point') && typeLabels.has('I32') && typeLabels.has('U32') && typeLabels.has('Array'));
+      assert.ok(!typeLabels.has('Ref'));
       assert.ok(typeLabels.has('I8') && typeLabels.has('U16') && typeLabels.has('I16') && typeLabels.has('USize') && typeLabels.has('ISize'));
       assert.ok(!typeLabels.has('F16') && !typeLabels.has('I128') && !typeLabels.has('U128') && !typeLabels.has('import'));
 
@@ -563,11 +564,11 @@ async function testAuditRegressions() {
     'fn translate(v: Vec2, dx: U32, dy: U32) -> Vec2 { Vec2::{ x: v.x + dx; y: v.y + dy } }',
     'fn manhattan(v: Vec2) -> U32 { v.x + v.y }',
     'fn identity<t>(x: t) -> t { x }',
-    'fn mutate(items: Ref<Array<U32>>, v: U32) -> Bool { items.push(v) > 0 }',
+    'fn mutate(items: &Array<U32>, v: U32) -> Bool { items.push(v) > 0 }',
     'pub fn ok_dots(v: Vec2) -> U32 {',
     '    v.translate(1, 2).manhattan().identity::<U32>()',
     '}',
-    'fn bad_guard(items: Ref<Array<U32>>) -> U32 {',
+    'fn bad_guard(items: &Array<U32>) -> U32 {',
     '    guard items.mutate(1) return 0',
     '    1',
     '}',
@@ -717,11 +718,11 @@ async function testAuditRegressions() {
       assert.deepEqual(guardOkDiags, [], `expected 0 diags for pure guards, got ${JSON.stringify(guardOkDiags)}`);
 
       const guardBadSrc = [
-        'fn mutate(arr: Ref<Array<U32>>) -> Bool {',
+        'fn mutate(arr: &Array<U32>) -> Bool {',
         '    arr.push(1u32);',
         '    true',
         '}',
-        'fn bad_guards(arr: Ref<Array<U32>>, x: U32) -> U32 {',
+        'fn bad_guards(arr: &Array<U32>, x: U32) -> U32 {',
         '    guard mutate(arr) panic',
         '    guard arr.push(2u32) return 0',
         '    let y = x + 1;',
@@ -1331,7 +1332,7 @@ async function testGeneralArraysAndMultiArrayStructs() {
     '    weights: Array<F64>;',
     '    mut count: U32;',
     '}',
-    'pub fn inspect(g: Graph, view: Ref<Array<Edge>>, pairs: Array<(U32, U64)>) -> F64 {',
+    'pub fn inspect(g: Graph, view: &Array<Edge>, pairs: Array<(U32, U64)>) -> F64 {',
     '    g.nodes.push(g.after);',
     '    let mut total: F64 = 0.0;',
     '    for e in g.edges {',
@@ -1380,13 +1381,13 @@ async function testGeneralArraysAndMultiArrayStructs() {
     });
     assert.ok(eHover && eHover.contents.value.includes('Edge'), `Expected Edge hover on for-loop var e, got ${JSON.stringify(eHover)}`);
 
-    // Hover on `ev` inside `for ev in view` (Ref<Array<Edge>>) should report `Edge` without trailing `>`
+    // Hover on `ev` inside `for ev in view` (&Array<Edge>) should report `Edge` without trailing `>`
     const evHover = await client.request('textDocument/hover', {
       textDocument: { uri: fileUri },
       position: { line: 18, character: 24 }, // `ev` in `ev.weight`
     });
     assert.ok(evHover && evHover.contents.value.includes('Edge') && !evHover.contents.value.includes('Edge>'),
-      `Expected clean Edge hover on Ref<Array<Edge>> loop var ev, got ${JSON.stringify(evHover)}`);
+      `Expected clean Edge hover on &Array<Edge> loop var ev, got ${JSON.stringify(evHover)}`);
 
     // Dot-completion on `ev.` inside `for ev in view` should offer `from`, `to`, `weight`
     const evComp = await client.request('textDocument/completion', {
@@ -1469,7 +1470,7 @@ async function testTypeNamespacedFunctionsLsp() {
     '',
   ].join('\n');
   const src = [
-    'fn Array::add<t>(val: Ref<Array<t>>, a: t) -> U32 {',
+    'fn Array::add<t>(val: &Array<t>, a: t) -> U32 {',
     '    val.push(a)',
     '}',
     '',

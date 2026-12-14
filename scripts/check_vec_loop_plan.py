@@ -94,7 +94,7 @@ def extract_tape_index_core() -> str:
 
 
 UNIT_HARNESS = r"""
-type Words = Ref<Array<U32>>
+type Words = &Array<U32>
 const VEC_TAPE_STRIDE: U32 = 7
 
 fn module_info(module: Words) -> U32 { module[0] + module[1] }
@@ -1597,7 +1597,7 @@ def run_wasm32_simd_emit_parity(compiler: Path) -> None:
             # OOB bounds trap test: vector loop must bail to scalar and fire exact checked trap rc=70!
             oob_src = td_path / "oob_trap.dew"
             oob_src.write_text(
-                "fn add_oob(dst: Ref<Array<U32>>, src: Ref<Array<U32>>, n: U32) -> Unit {\n"
+                "fn add_oob(dst: &Array<U32>, src: &Array<U32>, n: U32) -> Unit {\n"
                 "    var i = 0u32;\n"
                 "    while i < n { dst[i] = src[i] + 1u32; i = i + 1u32; }\n"
                 "}\n"
@@ -1626,7 +1626,7 @@ def run_wasm32_simd_emit_parity(compiler: Path) -> None:
             # Checked signed division-overflow trap test (`I32_MIN / -1` -> exact trap rc=70)
             ovf_src = td_path / "div_ovf_trap.dew"
             ovf_src.write_text(
-                "fn div_loop(dst: Ref<Array<I32>>, a: Ref<Array<I32>>, b: Ref<Array<I32>>, n: U32) -> Unit {\n"
+                "fn div_loop(dst: &Array<I32>, a: &Array<I32>, b: &Array<I32>, n: U32) -> Unit {\n"
                 "    var i = 0u32;\n"
                 "    while i < n { dst[i] = a[i] / b[i]; i = i + 1u32; }\n"
                 "}\n"

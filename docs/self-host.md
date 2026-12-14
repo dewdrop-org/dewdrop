@@ -374,8 +374,8 @@ per module by default (configurable `1..65536` via `--max-specializations=N` or
 the same runtime recursion guard as a non-generic routine.
 
 `value.method(arg)` resolves `Type::method` in the receiver's type namespace
-first (unwrapping `&T` / `Ref<T>` and `&Array<T>` / `Ref<Array<T>>`, with
-automatic `T` ↔ `Ref<T>` receiver aliasing) before falling back to the free
+first (unwrapping `&T` and `&Array<T>`, with
+automatic `T` ↔ `&T` receiver aliasing) before falling back to the free
 function `method(value, arg)`. The receiver is evaluated before the remaining
 arguments. Dot calls support generic inference and explicit type arguments, such
 as `value.method::<U32>(arg)`, and use the same ownership rules as other calls.

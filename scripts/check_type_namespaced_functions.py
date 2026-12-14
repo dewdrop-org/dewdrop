@@ -64,18 +64,18 @@ def check_core_fixture(compiler: pathlib.Path, tmp: pathlib.Path) -> None:
     fixture = ROOT / "fixtures" / "type-namespaced-functions.dew"
     compile_and_run_both(compiler, [fixture], tmp, "core", expected_exit=0)
 
-    # Verify exact flagship syntax: fn Array::push<t>(val: Ref<Array<t>>, a: t) -> U32 {}
+    # Verify exact flagship syntax: fn Array::push<t>(val: &Array<t>, a: t) -> U32 {}
     flagship = tmp / "flagship_array_push.dew"
     flagship.write_text(
         """
-fn Array::push<t>(val: Ref<Array<t>>, a: t) -> U32 {
+fn Array::push<t>(val: &Array<t>, a: t) -> U32 {
     let _ = a;
     val.length + 10u32
 }
 
 fn run() -> U32 {
     let arry: Array<U32> = [1u32, 2u32];
-    let v: Ref<Array<U32>> = &arry;
+    let v: &Array<U32> = &arry;
     let r1 = arry.push(9u32);
     let r2 = (&arry).push(9u32);
     let r3 = v.push(9u32);
@@ -106,19 +106,19 @@ pub fn main() -> I32 {
     if dbg_obj.stat().st_size == 0:
         raise AssertionError("expected non-empty --debug-info=full object")
 
-    # Verify review regressions: ro_params aliasing safety, Ref::push vs Array::push,
-    # 256-bit SIMD namespaces, Ref<narrow/bool/string> auto-deref, Array<Struct>, and turbofish dot-calls.
+    # Verify review regressions: ro_params aliasing safety, Array::push vs built-in .push,
+    # 256-bit SIMD namespaces, &narrow/bool/string auto-deref, Array<Struct>, and turbofish dot-calls.
     edge_src = tmp / "ns_edges.dew"
     edge_src.write_text(
         """
 struct Item { v: U32 }
 
-fn Array::alias_check(a: Array<U32>, b: Ref<Array<U32>>) -> U32 {
+fn Array::alias_check(a: Array<U32>, b: &Array<U32>) -> U32 {
     let _ = b.push(99u32);
     a.length
 }
 
-fn Array::push_item(xs: Ref<Array<Item>>, x: Item) -> U32 {
+fn Array::push_item(xs: &Array<Item>, x: Item) -> U32 {
     xs.push(x)
 }
 
@@ -126,13 +126,7 @@ fn Array::count_copy<t>(xs: Array<t>) -> U32 {
     xs.length
 }
 
-fn Ref::push<t>(v: Ref<Array<t>>, x: t) -> U32 {
-    let _ = v;
-    let _ = x;
-    999u32
-}
-
-fn Ref::only_on_ref<t>(v: Ref<Array<t>>) -> U32 {
+fn Array::plus_seven<t>(v: &Array<t>) -> U32 {
     v.length + 7u32
 }
 
@@ -145,33 +139,33 @@ fn String::is_nonempty(s: String) -> Bool { s.len > 0u32 }
 fn run() -> U32 {
     // ro_params aliasing safety: view.alias_check(view) must copy `a` before `b.push(99u32)`
     let nums: Array<U32> = [10u32];
-    let nv: Ref<Array<U32>> = &nums;
+    let nv: &Array<U32> = &nums;
     let saw_len = nv.alias_check(nv);
     if saw_len != 1u32 || nums.length != 2u32 { return 1u32; }
 
-    // Ref::push must NOT override built-in .push on Ref<Array<T>>, while Ref::only_on_ref resolves
+    // Built-in .push and Array::plus_seven resolve on &Array<T>
     let new_len = nv.push(30u32);
     if new_len != 3u32 || nums.length != 3u32 { return 2u32; }
-    if nv.only_on_ref() != 10u32 { return 3u32; }
+    if nv.plus_seven() != 10u32 { return 3u32; }
 
     // Array<Struct> auto-borrow + turbofish dot-call auto-deref
     let items: Array<Item> = [Item::{ v: 1u32 }];
     if items.push_item(Item::{ v: 2u32 }) != 2u32 { return 4u32; }
-    let iv: Ref<Array<Item>> = &items;
+    let iv: &Array<Item> = &items;
     if iv.count_copy::<Item>() != 2u32 { return 5u32; }
 
     // 256-bit SIMD namespaces
     if U8x32::tag() + F64x4::tag() != 36u32 { return 6u32; }
 
-    // Ref<I8>, Ref<Bool>, Ref<String> auto-deref
+    // &I8, &Bool, &String auto-deref
     let i8s: Array<I8> = [-5i8];
-    let ri8: Ref<I8> = &i8s[0u32];
+    let ri8: &I8 = &i8s[0u32];
     if ri8.neg_abs() != 5i8 { return 7u32; }
     let bs: Array<Bool> = [true];
-    let rb: Ref<Bool> = &bs[0u32];
+    let rb: &Bool = &bs[0u32];
     if rb.as_u32() != 1u32 { return 8u32; }
     let ss: Array<String> = ["ok"];
-    let rs: Ref<String> = &ss[0u32];
+    let rs: &String = &ss[0u32];
     if !rs.is_nonempty() { return 9u32; }
 
     42u32
@@ -590,7 +584,7 @@ pub fn main() -> I32 {
             "dot_array_alias_method_exists",
             """type Bag = Array<U64>
 fn Bag::new() -> Bag { [] }
-fn Bag::insert(b: Ref<Bag>, v: U64) -> U32 { b.push(v) }
+fn Bag::insert(b: &Bag, v: U64) -> U32 { b.push(v) }
 pub fn main() -> I32 {
     let b = Bag::new();
     let _ = b.insert(42u64);

@@ -181,6 +181,14 @@ character or escape sequence (`\n`, `\r`, `\t`, `\0`, `\\`, `\'`, `\"`, `\xHH`,
 character literals are rejected. Character literals may also appear as constant
 patterns in `match` arms.
 
+A byte character literal `b'<byte>'` has type `U8` and evaluates to a single
+byte (`0x00..=0xFF`): either an unescaped ASCII byte (`0x00..=0x7F`, excluding
+newlines, `'`, and `\`) or a byte escape sequence (`\n`, `\r`, `\t`, `\0`, `\\`,
+`\'`, `\"`, `\xHH`). Empty (`b''`), multi-byte (`b'ab'`), unescaped non-ASCII,
+Unicode escapes (`\u{...}`), and multiline byte character literals are rejected.
+Byte character literals may appear in expressions, `const` declarations, `[U8; N]`
+array literals, and `match` patterns on `U8`.
+
 ## 2. Module grammar and declarations
 
 Trusted runtime units can start with `freestanding;`. The [foundation contract](runtime.md#compilation-and-effect-contract) specifies its scalar ABI, permitted raw bindings, and rejection of implicit runtime dependencies.
@@ -235,11 +243,11 @@ type-decl       = "type" identifier type-params? "=" type line-end
 const-decl      = "const" const-identifier (":" type)? "=" const-literal line-end
 const-identifier = "A".."Z" ("A".."Z" | "a".."z" | "0".."9" | "_")*
 const-literal   = "-"? numeric-literal
-                | char-literal
+                | char-literal | byte-char-literal
                 | "true" | "false"
                 | string-literal | byte-string-literal | wide-string-literal
                 | "[" (const-elem ("," const-elem)* ","?)? "]"
-const-elem      = "-"? numeric-literal | char-literal | "true" | "false" | string-literal
+const-elem      = "-"? numeric-literal | char-literal | byte-char-literal | "true" | "false" | string-literal
 
 impl-decl       = "impl" type "{" method* "}"
 method          = "pub"? "recursive"? "fn" identifier
@@ -832,14 +840,14 @@ no type arguments.
   `I8`, `U16`, `I16`, `I32`, `U32`, `I64`, `U64`, `USize`, `ISize`, `F32`,
   `F64` (and thin newtypes over them)
 - `String` (immutable byte-sequence descriptor)
-- Checked scalar/`String` element references (`Ref<T>`)
+- Checked scalar/`String` element references (`&T`)
 - Fixed-layout inline aggregates (1..256 scalar words): non-native structs
   (without owned `Array<T>` fields), enums, and tuples `(A, B, ...)` stored
   contiguously inline in the backing buffer
 
 The historical bare `Array` spelling is an `Array<U32>` compatibility type.
 Nested growable arrays (`Array<Array<T>>`), arrays of borrowed array views
-(`Array<Ref<Array<T>>>`), SIMD vectors, fixed `[T; N]` arrays, `#repr(C)` /
+(`Array<&Array<T>>`), SIMD vectors, fixed `[T; N]` arrays, `#repr(C)` /
 `#repr(packed)` native structs, zero-word or >256-word aggregates, and structs
 owning growable arrays are not supported as `Array<T>` elements. At the
 `wasm32-js` export ABI boundary, direct array exports remain limited to the core
@@ -860,8 +868,8 @@ beyond that position traps. `array_push(array, value)` returns the zero-based
 index written, while `.push(value)` returns the new length. `for` and indexed
 operations observe logical elements rather than backing words.
 
-`Ref<T>` (or its unary shorthand `&T`, such as `&U32`, `&String`, `&Array<T>`,
-`&MyStruct`, or `&MyNewtype`) is a generational checked reference:
+`&T` (such as `&U32`, `&String`, `&Array<T>`, `&MyStruct`, or `&MyNewtype`) is a
+generational checked reference:
 - an element reference for a supported scalar/`String` `T` (`&array[index]`,
   `array_ref`), accessed via `ref_get` and `ref_set`,
 - a borrowed array view `&Array<T>` (`&array`), supporting indexing, `.len`,
@@ -875,11 +883,10 @@ operations observe logical elements rather than backing words.
   wrapping `Array<T>` or a checked `struct`, unwrapped with zero overhead via
   `match r { MyNewtype(inner) => ... }`.
 
-`&T` lowers identically to `Ref<T>` in every type position (parameters, return
-types, `let`/`var` annotations, generic arguments, struct/enum fields, `type`
-aliases, and type-namespaced methods), so `&T` and `Ref<T>` are
-interchangeable and represent the exact same type. `#repr(C)` / `#repr(packed)`
-native-layout structs use raw pointers (`Ptr<T>`) rather than checked `Ref<T>`.
+`&T` works in every type position (parameters, return types, `let`/`var`
+annotations, generic arguments, struct/enum fields, `type` aliases, and
+type-namespaced methods). `#repr(C)` / `#repr(packed)` native-layout structs
+use raw pointers (`Ptr<T>`) rather than checked `&T`.
 
 A reference contains checked identity, not a raw address. It follows an array
 element when the backing allocation grows. Copying a reference preserves its
@@ -1031,7 +1038,7 @@ can be called with ordinary positional arguments (`f(value, arg)`,
 ```dew
 fn add(a: U32, b: U32) -> U32 { a + b }
 fn identity<t>(x: t) -> t { x }
-fn Array::push<t>(val: Ref<Array<t>>, a: t) -> U32 {
+fn Array::push<t>(val: &Array<t>, a: t) -> U32 {
     let n = val.len
     val[n] = a
     val.len
@@ -1062,16 +1069,16 @@ type in a thin single-value newtype enum (`enum Handle { Handle(U64) }`).
 
 When calling `receiver.method(args...)` (or `receiver.method::<T>(args...)`):
 1. The compiler looks up `Type::method` on the receiver's type namespace first
-   (unwrapping `Ref<T>` and `Ref<Array<T>>` to `T` / `Array`), falling back to
+   (unwrapping `&T` and `&Array<T>` to `T` / `Array`), falling back to
    a free function `method`.
 2. Exact receiver type matches take precedence (so `view.identity()` binds
-   `t = Ref<Array<T>>`). If the receiver and first parameter differ only by
-   `T` versus `Ref<T>`, the compiler aliases them automatically:
+   `t = &Array<T>`). If the receiver and first parameter differ only by
+   `T` versus `&T`, the compiler aliases them automatically:
    - An owned `Array<T>`, checked `struct`, or borrowable thin newtype receiver
-     auto-borrows to `Ref<T>` (`&T`) with zero copy.
-   - A borrowed `Ref<Array<T>>`, `Ref<Struct>`, or `Ref<Newtype>` receiver opens
+     auto-borrows to `&T` with zero copy.
+   - A borrowed `&Array<T>`, `&Struct`, or `&Newtype` receiver opens
      to `T` (retaining by-value copy semantics).
-   - An element reference `Ref<T>` receiver dereferences to `T`.
+   - An element reference `&T` receiver dereferences to `T`.
 3. On growable arrays and array views, built-in `items.push(value)` is used
    unless a user-defined `fn Array::push` is declared in scope.
 4. Automatic standard-library resolution in `dew` and the LSP triggers on
@@ -1199,7 +1206,7 @@ type-checked.
 
 `while condition { ... }` requires a Boolean condition. `for name in array {
 ... }` (or `for (a, b) in tuple_array { ... }`) iterates any supported
-`Array<T>` or borrowed `Ref<Array<T>>` view from index zero to the length
+`Array<T>` or borrowed `&Array<T>` view from index zero to the length
 captured before the loop. The loop variable is an immutable pattern binding.
 General ranges and iterator protocols are not supported.
 
@@ -1359,7 +1366,7 @@ array accidentally.
 There is no individual array deallocation or shrink operation. Normal function
 return releases every scratch slot above the function's mark at once. A by-
 value dynamic argument is copied into call-scoped scratch storage. A borrowed
-`Ref<Array<T>>` shares the caller's storage instead.
+`&Array<T>` shares the caller's storage instead.
 
 ### 9.3 Roots, literal bytes, and output
 
@@ -1613,18 +1620,18 @@ the module.
 | `wasm32-js` (`wasm-js`) ESM target | Not emitted | Accepted (`dew build --target=wasm-js`) |
 | Function parameters | Up to 6 | Up to 32 (stack spill + target-aware warnings) |
 | RV64 ELF emission (`riscv64`, `riscv64-fp16`) | Accepted | Accepted (RV64GC + Zba/Zbb + S-mode + opt-in `--rvv` RVV 1.0 + Zvfh) |
-| `&T` shorthand, `local` visibility, profile-configurable caps (`--profile`, `--max-*`) | Outside bootstrap grammar | Accepted |
+| `&T` references, `b'x'` byte literals, `local` visibility, profile-configurable caps (`--profile`, `--max-*`) | Outside bootstrap grammar | Accepted |
 | Native memory foundation (`USize`/`ISize`, `I8`/`U16`/`I16`, `#repr`/`#align`/`#non_zero`/`#section`, `unsafe`, raw memory, fn pointers, zero-niche `Option`, atomics, `static`, `--os=none --profile=kernel`) | Outside bootstrap grammar | Accepted |
 
 The self-hosted compiler supports positional calls, type-namespaced methods
 (`fn Type::name(...)`), and first-parameter method calls (`value.f(arg)`,
-including generic `value.f::<T>(arg)` and automatic `T` ↔ `Ref<T>` value/ref
+including generic `value.f::<T>(arg)` and automatic `T` ↔ `&T` value/ref
 aliasing). Array member operations such as `values.push(value)` are built in.
 
 ## 14. Native memory, `unsafe`, atomics, and bare-metal kernel profile
 
 The self-hosted compiler extends Dew with explicit, auditable systems
-programming primitives while preserving Dew's checked `Ref<T>` memory model
+programming primitives while preserving Dew's checked `&T` memory model
 and zero-AST SSA architecture. See [`docs/native-abi.md`](native-abi.md) and
 [`docs/memory-model.md`](memory-model.md) for the full ABI and memory model
 specifications.

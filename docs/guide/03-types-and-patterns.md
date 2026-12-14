@@ -275,9 +275,9 @@ Dew keeps its type system small, fast to compile, and transparent at the machine
 | Absent Feature | Idiomatic Dew Alternative |
 | --- | --- |
 | **Traits / Interfaces / Vtables** | Use algebraic `enum`s with exhaustive `match`, or monomorphized generic free functions. |
-| **Closures / Lambdas** | Write named free functions and pass explicit state (or a `Ref<Array<T>>` buffer) as arguments. |
+| **Closures / Lambdas** | Write named free functions and pass explicit state (or a `&Array<T>` buffer) as arguments. |
 | **Derives (`#[derive(...)]`)** | Write small explicit helper functions (e.g., `point_equal(a, b)`). |
-| **Inherent `impl Type { ... }` blocks** | Declare **type-namespaced functions** directly with `fn Point::sum(p: Point) -> I32` and call them positionally (`Point::sum(p)`) or with dot-call syntax (`p.sum()`), with automatic `T` ↔ `Ref<T>` value/ref aliasing. |
+| **Inherent `impl Type { ... }` blocks** | Declare **type-namespaced functions** directly with `fn Point::sum(p: Point) -> I32` and call them positionally (`Point::sum(p)`) or with dot-call syntax (`p.sum()`), with automatic `T` ↔ `&T` value/ref aliasing. |
 | **Module paths / `import` trees** | Package files share one flat scope, file-private helpers use `local` (`local fn`, `local struct`, `local const`, etc.), and per-type namespaces (`fn Type::method(...)`, used across 39 stdlib modules like `Flags::new`, `HashMap::put`, `YamlDoc::parse`, `TomlDoc::parse`) keep method names scoped to their types without collisions. |
 
 **Next:** [Memory, Ownership, Arrays & Checked References →](04-memory-arrays-and-references.md)

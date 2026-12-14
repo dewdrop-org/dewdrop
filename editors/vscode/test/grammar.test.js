@@ -293,9 +293,10 @@ function scanLineWithDewLexer(line, state = { inBlockComment: false }) {
     let end = start + 1;
     let kind = 'punct';
     const isPrefixedString = (ch === 98 || ch === 119) && end < limit && bytes[end] === 34;
-    if (ch === 39) {
+    const isByteChar = ch === 98 && end < limit && bytes[end] === 39;
+    if (ch === 39 || isByteChar) {
       kind = 'char';
-      end = charEnd(start);
+      end = charEnd(isByteChar ? end : start);
     } else if (ch === 34 || isPrefixedString) {
       kind = 'string';
       end = quoteEnd(isPrefixedString ? end : start);
@@ -398,6 +399,7 @@ async function runTests() {
     const lines = tokenizeLines(dewGrammar, [
       'let a = "hello\\n\\r\\t\\0\\\\\\"\\x2e\\xFF"',
       'let b = b"bytes\\x00"',
+      "let bc = b'x' + b'\\xFF' + b'\\''",
       'let bad = "bad\\z\\x1\\xGG"',
       'let unclosed = "missing end',
       'pub fn still_readable() -> U32 { 42 }',
@@ -412,19 +414,23 @@ async function runTests() {
     assertHasScope(lines[1], 'b', 'storage.type.string.dew', 1);
     assertHasScope(lines[1], '\\x00', 'constant.character.escape.dew');
     assertHasScope(lines[1], 'bytes', 'string.quoted.double.bytes.dew');
-    assertHasScope(lines[2], '\\z', 'invalid.illegal.escape.dew');
-    assertHasScope(lines[2], '\\x1', 'invalid.illegal.escape.dew');
-    assertHasScope(lines[2], '\\x', 'invalid.illegal.escape.dew');
-    assertHasScope(lines[3], 'missing end', 'string.quoted.double.dew');
+    assertHasScope(lines[2], 'b', 'storage.type.string.dew', 0);
+    assertHasScope(lines[2], 'x', 'string.quoted.single.byte.dew');
+    assertHasScope(lines[2], '\\xFF', 'constant.character.escape.dew');
+    assertHasScope(lines[2], "\\'", 'constant.character.escape.dew');
+    assertHasScope(lines[3], '\\z', 'invalid.illegal.escape.dew');
+    assertHasScope(lines[3], '\\x1', 'invalid.illegal.escape.dew');
+    assertHasScope(lines[3], '\\x', 'invalid.illegal.escape.dew');
+    assertHasScope(lines[4], 'missing end', 'string.quoted.double.dew');
     // Line after unclosed string MUST NOT be colored as a string!
-    assertHasScope(lines[4], 'pub', 'storage.modifier.dew');
-    assertHasScope(lines[4], 'fn', 'keyword.declaration.function.dew');
-    assertHasScope(lines[4], 'still_readable', 'entity.name.function.dew');
-    assertLacksScope(lines[4], 'pub', 'string.quoted.double.dew');
-    assertHasScope(lines[6], 'let', 'storage.type.binding.dew');
-    assertLacksScope(lines[6], 'let', 'string.quoted.double.dew');
-    assertHasScope(lines[7], '"', 'punctuation.definition.string.begin.dew', 0);
-    assertHasScope(lines[7], '"', 'punctuation.definition.string.end.dew', 1);
+    assertHasScope(lines[5], 'pub', 'storage.modifier.dew');
+    assertHasScope(lines[5], 'fn', 'keyword.declaration.function.dew');
+    assertHasScope(lines[5], 'still_readable', 'entity.name.function.dew');
+    assertLacksScope(lines[5], 'pub', 'string.quoted.double.dew');
+    assertHasScope(lines[7], 'let', 'storage.type.binding.dew');
+    assertLacksScope(lines[7], 'let', 'string.quoted.double.dew');
+    assertHasScope(lines[8], '"', 'punctuation.definition.string.begin.dew', 0);
+    assertHasScope(lines[8], '"', 'punctuation.definition.string.end.dew', 1);
   }
 
   // 4. Numbers (decimal/hex/binary integers, floats, valid suffixes, underscore rules, reject octal/u128)
@@ -479,7 +485,7 @@ async function runTests() {
       'pub recursive fn walk<t>(x: t) -> t { x }',
       'pub struct Point<t> { mut x: t; y: t }',
       'enum Answer<t> { Missing; Found(t) }',
-      'type Words = Ref<Array<U32>>',
+      'type Words = &Array<U32>',
       'extern "std:wasi" { fn proc_exit(code: U32) -> Unit = "proc_exit" }',
       'record Node(16, 4) { tag: u16 @ 4; }',
       'root nodes: Node[8200];',
@@ -514,7 +520,7 @@ async function runTests() {
   // 6. Generics, nested >> closing, explicit :: forms, AND shifts/comparisons
   {
     const lines = tokenizeLines(dewGrammar, [
-      'let nested: Array<Ref<U32>> = []',
+      'let nested: Array<Option<U32>> = []',
       'let wrapped: Choice<Pair<I32>> = Choice::Value(p)',
       'let id = identity::<Pair<I32>>(named)',
       'let v = reinterpret::<F64x2>(simd_splat<F64x2>(0.5f64))',
@@ -522,7 +528,7 @@ async function runTests() {
       'let cmp = a < b && c > d && MAX < value && value > MIN && a<=b && c>=d',
       'let pt = Point::{ x: 1; y: 2 }',
     ], vsctm);
-    // Nested >> in Array<Ref<U32>> are TWO closing angle brackets, NOT shift!
+    // Nested >> in Array<Option<U32>> are TWO closing angle brackets, NOT shift!
     assertHasScope(lines[0], '<', 'punctuation.brackets.angle.dew', 0);
     assertHasScope(lines[0], '<', 'punctuation.brackets.angle.dew', 1);
     assertHasScope(lines[0], '>', 'punctuation.brackets.angle.dew', 0);
@@ -556,7 +562,7 @@ async function runTests() {
   {
     const lines = tokenizeLines(dewGrammar, [
       'pub fn Point::new(x: U32, y: U32) -> Point {',
-      'pub fn Array::push<t>(val: Ref<Array<t>>, a: t) -> U32 {',
+      'pub fn Array::push<t>(val: &Array<t>, a: t) -> U32 {',
       'fn f64::sqrt(x: f64) -> f64 { x }',
       'let t1 = spawn Math::work(3u32)',
       'let t2 = spawn Math :: work::<U32>(4u32)',
@@ -817,7 +823,7 @@ async function runTests() {
           assert.ok(startScopes.some((s) => s.startsWith('string.quoted.double')),
             `${relPath}:${i + 1} string not scoped: ${lexTok.text}`);
         } else if (lexTok.kind === 'char') {
-          assert.ok(startScopes.some((s) => s.startsWith('string.quoted.single.char')),
+          assert.ok(startScopes.some((s) => s.startsWith('string.quoted.single.')),
             `${relPath}:${i + 1} char not scoped: ${lexTok.text}`);
         } else if (lexTok.kind === 'feature') {
           assert.ok(startScopes.includes('keyword.control.directive.feature.dew'),

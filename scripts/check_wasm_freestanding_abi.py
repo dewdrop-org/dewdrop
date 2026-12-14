@@ -93,7 +93,7 @@ export fn concat_greeting(name: String) -> String {
         raw_write::<U32>(base, u32_from_usize_trunc(total))
         raw_mem_copy(out, str_ptr(PREFIX), p_len)
         raw_mem_copy(out + p_len, str_ptr(name), n_len)
-        raw_write::<U8>(out + p_len + n_len, u8_from_u32_trunc('!'))
+        raw_write::<U8>(out + p_len + n_len, b'!')
         raw_write::<U8>(out + total, 0u8)
         str_from_ptr(out)
     }

@@ -653,7 +653,7 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
                 "main.dew": (
                     "pub fn main() -> I32 {\n"
                     "    let xs: Array<U32> = [1u32];\n"
-                    "    Array::<Ref<HashMap>>::reverse(&xs);\n"
+                    "    Array::<&HashMap>::reverse(&xs);\n"
                     "    0\n"
                     "}\n"
                 ),
@@ -662,10 +662,10 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
             {},
         ),
         (
-            "dot-calls: chained calls and Ref<T> stdlib receiver",
+            "dot-calls: chained calls and &T stdlib receiver",
             {
                 "main.dew": (
-                    "fn read_buf(d: Ref<Dir>) -> U32 {\n"
+                    "fn read_buf(d: &Dir) -> U32 {\n"
                     "    d.handle\n"
                     "}\n"
                     "pub fn main() -> I32 {\n"

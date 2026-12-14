@@ -148,7 +148,7 @@ The official VS Code extension (`dewdrop.dewdrop-lang`) invokes native `dew buil
 5. Step Over (`F10`) to `bump.dew:3`: `doubled = 16`; watch expression `doubled + 1u32` evaluates to `17` without running target code.
 6. Step Out (`Shift+F11`) returns to `main.dew`; continuing exits with status `75`.
 
-### 4.2 Checked Arrays, `Ref<T>`, and Aggregates
+### 4.2 Checked Arrays, `&T`, and Aggregates
 
 ```sh
 ./dew build --opt=debug --debug-info=full --debug-runtime=inspect \
@@ -157,9 +157,9 @@ The official VS Code extension (`dewdrop.dewdrop-lang`) invokes native `dew buil
 ```
 
 - Break at `runtime_values.dew:2` (or after the loop pushes 140 elements):
-  - `data` (`Ref<Array<U64>>`) reports exact length and pages lazily (at most 256 elements per page) without copying the whole array.
+  - `data` (`&Array<U64>`) reports exact length and pages lazily (at most 256 elements per page) without copying the whole array.
   - Watch expression `data[1] + first` evaluates to `9223372036854775851` using exact 64-bit unsigned arithmetic in `dewbug`'s read-only evaluator (`in_tape_reter`).
-  - Even after `data.push(...)` relocates backing storage, generational handles (`first: Ref<U64>`) resolve cleanly through `DEWRT001` without executing target code.
+  - Even after `data.push(...)` relocates backing storage, generational handles (`first: &U64`) resolve cleanly through `DEWRT001` without executing target code.
 - For `fixtures/debug/native/aggregates.dew` (breakpoint at line 19):
   - `DEWTYP01` layouts expand `Point { ... }`, active enum variants (`Choice::Found(...)`, `Choice::Missing`), nested structs (`payload.choice.point.position`), and tuples (`product.0`, `product.1`).
 

@@ -70,7 +70,6 @@ const TYPES = new Set([
   'Unit',
   'String',
   'Array',
-  'Ref',
   'Ptr',
   'MutPtr',
   'Option',
@@ -144,10 +143,21 @@ export function highlightDew(source: string): string {
       continue;
     }
 
-    // Byte / UTF-16 string prefix (b"..." / w"...") or plain string "..."
+    // Byte / UTF-16 string prefix (b"..." / w"...") or byte char literal (b'...')
     if ((ch === 'b' || ch === 'w') && next === '"') {
       let j = i + 2;
       while (j < n && source[j] !== '"') {
+        if (source[j] === '\\' && j + 1 < n) j += 2;
+        else j += 1;
+      }
+      if (j < n) j += 1;
+      out += `<span class="dew-str">${escapeHtml(source.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+    if (ch === 'b' && next === "'") {
+      let j = i + 2;
+      while (j < n && source[j] !== "'") {
         if (source[j] === '\\' && j + 1 < n) j += 2;
         else j += 1;
       }

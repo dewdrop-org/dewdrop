@@ -34,7 +34,7 @@ EXPIRED = b"trap: expired array reference\n"
 NEGATIVE_ARRAY_STRUCT_CASES = (
     ("nested-array", "fn f(xs: Array<Array<U32>>) -> U32 { xs.length }\n"),
     ("array-of-array-struct", "struct G { a: Array<U32>; } fn f(xs: Array<G>) -> U32 { xs.length }\n"),
-    ("array-of-array-view", "fn f(xs: Array<Ref<Array<U32>>>) -> U32 { xs.length }\n"),
+    ("array-of-array-view", "fn f(xs: Array<&Array<U32>>) -> U32 { xs.length }\n"),
     ("array-of-native-struct", "#repr(C)\nstruct N { x: U32; }\nfn f(xs: Array<N>) -> U32 { xs.length }\n"),
     ("array-of-v128", "fn f(xs: Array<V128>) -> U32 { xs.length }\n"),
     ("native-struct-with-array", "#repr(C)\nstruct BadNative { xs: Array<U32>; }\nfn f() -> U32 { 0u32 }\n"),
@@ -287,13 +287,13 @@ def check_native_target(args, work, runtime, target):
             if fixture == REF_HOIST_PROBE:
                 for mode in ("trap", "callback-trap"):
                     verify_process((*command, mode), 70, stderr=EXPIRED)
-                # Also verify native straight-line stale Ref<U64> and Ref<U8> deterministic traps.
+                # Also verify native straight-line stale &U64 and &U8 deterministic traps.
                 straight_src = subdir / "stale_straight.dew"
                 straight_src.write_text(
-                    "fn stale64() -> Ref<U64> { let a: Array<U64> = [1u64, 2u64]; &a[0u32] }\n"
-                    "fn stale8() -> Ref<U8> { let a: Array<U8> = [1u8, 2u8]; &a[0u32] }\n"
-                    "fn use64(r: Ref<U64>) -> U64 { let a = ref_get(r); let b = ref_get(r); let _ = ref_set(r, a + b); ref_get(r) }\n"
-                    "fn use8(r: Ref<U8>) -> U8 { let a = ref_get(r); let b = ref_get(r); let _ = ref_set(r, a + b); ref_get(r) }\n"
+                    "fn stale64() -> &U64 { let a: Array<U64> = [1u64, 2u64]; &a[0u32] }\n"
+                    "fn stale8() -> &U8 { let a: Array<U8> = [1u8, 2u8]; &a[0u32] }\n"
+                    "fn use64(r: &U64) -> U64 { let a = ref_get(r); let b = ref_get(r); let _ = ref_set(r, a + b); ref_get(r) }\n"
+                    "fn use8(r: &U8) -> U8 { let a = ref_get(r); let b = ref_get(r); let _ = ref_set(r, a + b); ref_get(r) }\n"
                     "pub fn run(mode: U32) -> U32 {\n"
                     "    if mode == 1u32 { let r = stale64(); let _ = use64(r); return 0u32; }\n"
                     "    if mode == 2u32 { let r = stale8(); let _ = use8(r); return 0u32; }\n"

@@ -450,11 +450,11 @@ def main():
         verify_mjs.write_text(NODE_VERIFY_MJS, encoding="utf-8")
         subprocess.run(["node", str(verify_mjs)], cwd=work, check=True)
 
-        # 6. Regression: mutually recursive enum with unsupported Ref<Array<U32>> behind back-edge
+        # 6. Regression: mutually recursive enum with unsupported &Array<U32> behind back-edge
         #    must be rejected on `export fn` and omitted cleanly (no dangling type ID) on `pub fn`
         bad_rec = work / "bad_recursive_abi.dew"
         bad_rec.write_text(
-            "enum A { Bad(Ref<Array<U32>>); Next(B) }\n"
+            "enum A { Bad(&Array<U32>); Next(B) }\n"
             "enum B { End; Next(A) }\n"
             "export fn echo(value: B) -> B { value }\n",
             encoding="utf-8",
@@ -463,7 +463,7 @@ def main():
             [str(compiler), "--target=wasm32-js", str(bad_rec)],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
-        assert bad_rec_res.returncode != 0, "wasm32-js must reject unsupported Ref<Array<...>> behind recursive back-edge"
+        assert bad_rec_res.returncode != 0, "wasm32-js must reject unsupported &Array<...> behind recursive back-edge"
         bad_tag = work / "bad_enum_tag.dew"
         bad_tag.write_text(
             "enum Tagged { Item { tag: U32 } }\n"
@@ -477,7 +477,7 @@ def main():
         assert bad_tag_res.returncode != 0, "wasm32-js must reject named enum fields that collide with its tag discriminator"
         pub_rec = work / "pub_recursive_abi.dew"
         pub_rec.write_text(
-            "enum A { Bad(Ref<Array<U32>>); Next(B) }\n"
+            "enum A { Bad(&Array<U32>); Next(B) }\n"
             "enum B { End; Next(A) }\n"
             "pub fn echo(value: B) -> B { value }\n"
             "pub fn ok() -> U32 { 7 }\n",

@@ -76,8 +76,12 @@ private def rejectHead (byte : Byte) : Bool :=
 private def finishRun (stop edge limit : Nat) : Option Nat :=
   if stop < edge ∨ edge = limit then some stop else none
 
+private def prefixedLit (source : ByteSource) (first edge : Nat) : Bool :=
+  (bw (source first) && decide (first + 1 < edge) && source (first + 1) == 34) ||
+    (source first == 98 && decide (first + 1 < edge) && source (first + 1) == 39)
+
 private def fastName (source : ByteSource) (first edge limit : Nat) : Option Nat :=
-  if bw (source first) && decide (first + 1 < edge) && source (first + 1) == 34 then none else
+  if prefixedLit source first edge then none else
   finishRun (runEnd source wordByte (first + 1) edge) edge limit
 
 private def numericSuffix (byte : Byte) : Bool := byte == 117 || byte == 105
@@ -292,11 +296,12 @@ theorem fastNumber_correct (source : ByteSource) (first edge limit stop : Nat)
 private def slowUnsupported (source : ByteSource) (first limit : Nat) : Bool :=
   source first == 39 || source first == 34 ||
     ((source first == 98 || source first == 119) && decide (first + 1 < limit) && source (first + 1) == 34) ||
+    (source first == 98 && decide (first + 1 < limit) && source (first + 1) == 39) ||
     (source first == 35 && decide (first + 8 ≤ limit))
 
 private theorem allowedBytes (source : ByteSource) (first edge limit : Nat)
     (notRejected : rejectHead (source first) = false)
-    (noQuote : (bw (source first) && decide (first + 1 < edge) && source (first + 1) == 34) = false)
+    (noQuote : prefixedLit source first edge = false)
     (look : first + 1 < limit → bw (source first) = true → first + 1 < edge) :
     slowUnsupported source first limit = false := by
   have head : source first ≠ 39 ∧ source first ≠ 34 ∧ source first ≠ 35 := by
@@ -305,8 +310,14 @@ private theorem allowedBytes (source : ByteSource) (first edge limit : Nat)
   by_cases room : first + 1 < limit
   · by_cases bwHead : bw (source first) = true
     · have edgeRoom := look room bwHead
-      have notQuote : source (first + 1) ≠ 34 := by simpa [bwHead, edgeRoom] using noQuote
-      simp [slowUnsupported, head, notQuote]
+      simp only [prefixedLit, bwHead, edgeRoom, decide_true, Bool.true_and,
+        Bool.or_eq_false_iff, Bool.and_eq_false_iff, beq_eq_false_iff_ne] at noQuote
+      have notQuote : source (first + 1) ≠ 34 := noQuote.1
+      by_cases isB : source first = 98
+      · have notChar : source (first + 1) ≠ 39 := by
+          simpa [isB] using noQuote.2
+        simp [slowUnsupported, head, notQuote, notChar]
+      · simp [slowUnsupported, head, notQuote, isB]
     · simp [bw] at bwHead
       simp [slowUnsupported, head, bwHead]
   · simp [slowUnsupported, head, room]
@@ -321,7 +332,7 @@ private theorem fastName_correct (source : ByteSource) (first edge limit stop : 
   split at found
   · contradiction
   · rename_i notQuote
-    have noQuote : (bw (source first) && decide (first + 1 < edge) && source (first + 1) == 34) = false :=
+    have noQuote : prefixedLit source first edge = false :=
       Bool.eq_false_iff.mpr notQuote
     have admitted : first + 1 < edge ∨ edge = limit := by
       unfold finishRun at found
@@ -342,8 +353,12 @@ private theorem fastNumericLexeme_correct (source : ByteSource) (first edge limi
     (found : fastNumber source first edge limit = some stop) :
     Lexer.lexemeEnd source first limit = some stop := by
   have facts := digit_head _ head
-  have noQuote : (bw (source first) && decide (first + 1 < edge) &&
-      source (first + 1) == 34) = false := by simp [facts.2.2]
+  have notB : source first ≠ 98 := by
+    have h := facts.2.2
+    simp [bw] at h
+    exact h.1
+  have noQuote : prefixedLit source first edge = false := by
+    simp [prefixedLit, facts.2.2, notB]
   have supported := allowedBytes source first edge limit facts.2.1 noQuote
     (by simp [facts.2.2])
   unfold Lexer.lexemeEnd
@@ -405,8 +420,12 @@ private theorem fastPunctuation_correct (source : ByteSource) (first edge limit 
     intro head
     simp [bw] at head
     rcases head with eq | eq <;> simp [eq, letter] at notLetter
+  have notB : source first ≠ 98 := by
+    have h := noBW
+    simp [bw] at h
+    exact h.1
   have ordinary := allowedBytes source first edge limit notRejected
-    (by simp [noBW]) (by intro _ bound; simp [noBW] at bound)
+    (by simp [prefixedLit, noBW, notB]) (by intro _ bound; simp [noBW] at bound)
   have endpoint := fastPunctuation_end source first edge limit stop nonempty clipped found
   unfold Lexer.lexemeEnd
   change (if first = limit then some first else if slowUnsupported source first limit then none else
@@ -599,7 +618,16 @@ theorem prefixed_quote_fallback (source : ByteSource) (start edge limit : Nat)
   have notEdge : runEnd source whitespace start edge ≠ edge := by omega
   simp [bw] at prefixByte
   rcases prefixByte with head | head <;>
-    simp [scanInside, notEdge, head, room, quote, rejectHead, letter, bw, fastName, encodeResult]
+    simp [scanInside, notEdge, head, room, quote, rejectHead, letter, bw, prefixedLit, fastName, encodeResult]
+
+/-- The visible `b'` case goes to the fallback byte-char scanner. -/
+theorem prefixed_byte_char_fallback (source : ByteSource) (start edge limit : Nat)
+    (head : source (runEnd source whitespace start edge) = 98)
+    (room : runEnd source whitespace start edge + 1 < edge)
+    (quote : source (runEnd source whitespace start edge + 1) = 39) :
+    encodeResult (scanInside source start edge limit) = slowSentinel := by
+  have notEdge : runEnd source whitespace start edge ≠ edge := by omega
+  simp [scanInside, notEdge, head, room, quote, rejectHead, letter, bw, prefixedLit, fastName, encodeResult]
 
 /-- A digit run that still reaches the edge of a partial window is not
 committed, even if the next window starts with a delimiter. -/
