@@ -194,6 +194,62 @@ test "generics infer and accept explicit arguments" {
 
 Inference flows from argument types, nested applied types, aliases, products, arrays, references, constructor payloads, and the expected return type. Nested closing angle brackets like `Box<Box<U64>>` work naturally without spaces.
 
+### Capability decorators (`#impl`) & type-variable constraints
+
+Dew provides lightweight, zero-vtable static polymorphism via `#impl(<class>)` decorators on **type-namespaced methods** (`fn Type::name`) and constrained generic parameters (`<T: ord>`, `<K: eq + hash>`).
+
+Supported `#impl` classes:
+
+| Decorator | Method signature (`T` or `&T` params) | Operators / static call | Built-in for |
+| --- | --- | --- | --- |
+| `#impl(eq)` | `fn T::name(a, b) -> Bool` | `==`, `!=`, `Eq::eq(a, b)` | Ints, floats, `Bool` (`String`/`StrView` in `stdlib/bytes.dew`) |
+| `#impl(ord)` | `fn T::name(a, b) -> I32` (`<0`, `0`, `>0`) | `<`, `<=`, `>`, `>=`, `Ord::cmp(a, b)` | Ints, floats (`String`/`StrView` in `stdlib/bytes.dew`) |
+| `#impl(hash)` | `fn T::name(v) -> U64` | `Hash::hash(v)` | Ints, `Bool` (`String`/`StrView` in `stdlib/bytes.dew`) |
+| `#impl(default)` | `fn T::name() -> T` | `Default::default::<T>()` | Ints, floats, `Bool` (`String`/`StrView` in `stdlib/bytes.dew`) |
+| `#impl(and)` | `fn T::name(a, b) -> T` | `&`, `And::and(a, b)` | Ints |
+| `#impl(or)` | `fn T::name(a, b) -> T` | `\|`, `Or::or(a, b)` | Ints |
+| `#impl(logical_and)` | `fn T::name(a, b) -> Bool \| T` | `&&`, `LogicalAnd::logical_and(a, b)` | `Bool` |
+| `#impl(logical_or)` | `fn T::name(a, b) -> Bool \| T` | `\|\|`, `LogicalOr::logical_or(a, b)` | `Bool` |
+
+```dew
+struct Task {
+    priority: I32
+    id: I32
+}
+
+#impl(ord)
+pub fn Task::cmp(a: &Task, b: &Task) -> I32 {
+    if a.priority < b.priority { return -1 }
+    if a.priority > b.priority { return 1 }
+    if a.id < b.id { -1 } else if a.id > b.id { 1 } else { 0 }
+}
+
+#impl(eq)
+pub fn Task::eq(a: &Task, b: &Task) -> Bool {
+    a.priority == b.priority && a.id == b.id
+}
+
+struct Perms { bits: U32 }
+
+#impl(and)
+pub fn Perms::and(a: &Perms, b: &Perms) -> Perms {
+    Perms::{ bits: a.bits & b.bits }
+}
+
+#impl(or)
+pub fn Perms::or(a: &Perms, b: &Perms) -> Perms {
+    Perms::{ bits: a.bits | b.bits }
+}
+
+fn mask_both<T: and + or>(a: T, b: T, mask: T) -> T {
+    (a | b) & mask
+}
+```
+
+- Every `#impl(...)` method must be a concrete, non-`extern`, non-`local` type method (`fn Type::name`) whose namespace matches the target type.
+- Checked references `&T` inherit all capabilities of `T` except `default`, so `&a < &b`, `Ord::cmp(&a, &b)`, and `Array<&Task>.sort()` work directly.
+- On native targets, small `#impl` methods (both by-value and `&T`) inline directly into callers and SROA folds local borrows away into register operations.
+
 ---
 
 ## 6. Exhaustive Pattern Matching (`match`)
@@ -276,7 +332,7 @@ Dew keeps its type system small, fast to compile, and transparent at the machine
 
 | Absent Feature | Idiomatic Dew Alternative |
 | --- | --- |
-| **Traits / Interfaces / Vtables** | Use algebraic `enum`s with exhaustive `match`, or monomorphized generic free functions. |
+| **Traits / Interfaces / Vtables** | Use algebraic `enum`s with exhaustive `match`, or `#impl(eq\|ord\|hash\|default\|and\|or\|logical_and\|logical_or)` type methods with monomorphized `<T: ord>` generic constraints (zero vtables). |
 | **Closures / Lambdas** | Write named free functions and pass explicit state (or a `&Array<T>` buffer) as arguments. |
 | **Derives (`#[derive(...)]`)** | Write small explicit helper functions (e.g., `point_equal(a, b)`). |
 | **Inherent `impl Type { ... }` blocks** | Declare **type-namespaced functions** directly with `fn Point::sum(p: Point) -> I32` and call them positionally (`Point::sum(p)`) or with dot-call syntax (`p.sum()`), with automatic `T` ↔ `&T` value/ref aliasing. |

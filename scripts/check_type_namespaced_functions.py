@@ -94,11 +94,11 @@ pub fn main() -> I32 {
 
     # Verify IR dump emits Type::method names cleanly, including guard-cloned unchecked routines
     ir = run([str(compiler), "--dump-ir", str(fixture)]).stdout.decode("utf-8", "replace")
-    if "Point::countdown" not in ir or "Point::new" not in ir:
-        raise AssertionError("expected Point::countdown and Point::new in --dump-ir output")
+    if "Point::countdown" not in ir:
+        raise AssertionError("expected Point::countdown in --dump-ir output")
     ir_dbg = run([str(compiler), "--opt=debug", "--dump-ir", str(fixture)]).stdout.decode("utf-8", "replace")
-    if "func Point::checked_div__" not in ir_dbg:
-        raise AssertionError("expected guard-cloned Point::checked_div__<id> in --opt=debug --dump-ir output")
+    if "func Point::new:" not in ir_dbg or "func Point::checked_div__" not in ir_dbg:
+        raise AssertionError("expected Point::new and guard-cloned Point::checked_div__<id> in --opt=debug --dump-ir output")
 
     # Verify --debug-info=full compiles cleanly on x86-64 (DWARF subprograms + inlined Type::method)
     dbg_obj = tmp / "core_dbg.o"

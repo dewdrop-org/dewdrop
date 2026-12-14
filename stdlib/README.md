@@ -49,11 +49,13 @@ Most stdlib modules (55 of 56 auto-resolved modules) provide type-namespaced fun
   `inspect`). Prelude-only `Option::Some`/`Option::None` pulls zero stdlib
   modules.
 - `arrays.dew`: by-reference (`&Array<t>`) extend, repeat, fill, copy,
-  range-copy, reverse, scalar linear search, and `truncate`/`clear`/`pop`/
+  range-copy, reverse, generic `#impl(eq)` `Array::index_of`/`Array::contains`,
+  scalar linear search, and `truncate`/`clear`/`pop`/
   `swap_remove`/`reserve` helpers for growable integer and native `F32`/`F64`
   arrays (with `Array::*` methods).
 - `bytes.dew`: immutable `String` and zero-copy `&Array<U8>`/slice equality,
-  ordering, case-insensitive comparison, prefix/suffix/search (`bytes_buf_find`,
+  ordering, `#impl(eq|ord|hash|default)` on `String` and `StrView`,
+  case-insensitive comparison, prefix/suffix/search (`bytes_buf_find`,
   `bytes_rfind_byte`, `bytes_strip_prefix`, `bytes_strip_suffix`), thin newtype
   `ByteSpan` packing `(start, end)`, ASCII classification and case folding,
   trim, `split_once`, `replace`, and buffer lifecycle helpers backed by packed
@@ -108,8 +110,10 @@ Most stdlib modules (55 of 56 auto-resolved modules) provide type-namespaced fun
   RFC 1950 `Zlib::*` / `zlib_compress`/`zlib_decompress`, RFC 1952 `Gzip::*` /
   `gzip_compress`/`gzip_decompress`, and thin newtype `Adler32` /
   `adler32`/`adler32_update`.
-- `sort.dew`: ascending in-place introsort for every ordered integer
-  array type currently supported by Dew's growable arrays (see also
+- `sort.dew`: generic `#impl(ord)` `Array::sort<T: ord>`, `Array::is_sorted<T: ord>`,
+  and `Array::binary_search<T: ord>` for any ordered `Array<T>` (structs, enums,
+  newtypes, `String`, `StrView`, `&T` refs, floats, integers), plus ascending
+  in-place introsort for integer array types (see also
   `fast_sort.dew` for linear-time radix/counting sorts, total-order float
   bit-array sorts, and native `fn_ptr` comparator sorts).
 - `fmt.dew` *(standalone)*: human-readable byte and duration formatting

@@ -468,7 +468,7 @@ fn total_area(shapes: &Array<Shape>) -> U32 {
         id: 'decorators-table',
         heading: 'Data layouts, opaque newtypes & `#` decorators',
         paragraphs: [
-          'Structs can own growable `Array<T>` fields with deterministic deep-copy semantics. Decorators always use `#` (`#repr`, `#align`, `#non_zero`, `#section`, `#locality`, `#feature`), never `@`, and precede visibility modifiers like `pub` or `local`.',
+          'Structs can own growable `Array<T>` fields with deterministic deep-copy semantics. Decorators always use `#` (`#repr`, `#align`, `#non_zero`, `#section`, `#locality`, `#feature`, `#impl`), never `@`, and precede visibility modifiers like `pub` or `local`.',
         ],
         table: {
           headers: ['Construct', 'Syntax', 'How it behaves'],
@@ -489,6 +489,11 @@ fn total_area(shapes: &Array<Shape>) -> U32 {
               col3: 'Single-variant tuple enum erases completely to its inner scalar with zero tag word or runtime overhead.',
             },
             {
+              col1: 'Capability Decorators',
+              col2: '#impl(eq | ord | hash | default | and | or | logical_and | logical_or)',
+              col3: 'Attaches zero-vtable static capabilities to concrete `fn Type::name` methods; enforces `<T: ord>` and `<K: eq + hash>` generic bounds and enables `<`, `==`, `&`, `|`, `&&`, `||`, and `&T` comparisons.',
+            },
+            {
               col1: 'Memory Layout',
               col2: '#repr(C) · #align(64) · #non_zero',
               col3: 'Controls C ABI struct layout, cache-line alignment, and niche optimization for `Option<T>`.',
@@ -499,6 +504,42 @@ fn total_area(shapes: &Array<Shape>) -> U32 {
               col3: 'Conditionally includes declarations by target/OS/flag, clusters hot functions for `dewlink`, or places bare-metal symbols in custom ELF sections.',
             },
           ],
+        },
+      },
+      {
+        id: 'impl-decorators',
+        heading: 'Zero-vtable `#impl(...)` methods & generic constraints',
+        paragraphs: [
+          'Instead of trait objects or vtables, Dew uses `#impl(<class>)` decorators on concrete type-namespaced methods (`fn Type::name`) paired with monomorphized type-variable constraints like `<T: ord>` and `<K: eq + hash>`. Every class accepts value (`T`) or borrowed (`&T`) parameters (except `default`), automatically coerces `T` ↔ `&T`, and inlines + SROAs away on native targets.',
+          'Built-in integers, floats, and `Bool` satisfy their natural capabilities out of the box (with `String` and `StrView` implemented in `stdlib/bytes.dew`), and `stdlib/sort.dew` provides `Array::sort<T: ord>`, `Array::is_sorted<T: ord>`, and `Array::binary_search<T: ord>`.',
+        ],
+        code: {
+          filename: 'impl_sort.dew',
+          playgroundExample: 'impl-sort',
+          source: `struct Task { priority: I32; id: I32 }
+
+#impl(ord)
+pub fn Task::cmp(a: &Task, b: &Task) -> I32 {
+    if a.priority < b.priority { return -1 }
+    if a.priority > b.priority { return 1 }
+    if a.id < b.id { -1 } else if a.id > b.id { 1 } else { 0 }
+}
+
+struct Perms { bits: U32 }
+
+#impl(and)
+pub fn Perms::and(a: &Perms, b: &Perms) -> Perms {
+    Perms::{ bits: a.bits & b.bits }
+}
+
+#impl(or)
+pub fn Perms::or(a: &Perms, b: &Perms) -> Perms {
+    Perms::{ bits: a.bits | b.bits }
+}
+
+fn mask_both<T: and + or>(a: T, b: T, mask: T) -> T {
+    (a | b) & mask
+}`,
         },
       },
     ],

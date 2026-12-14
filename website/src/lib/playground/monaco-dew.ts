@@ -407,7 +407,7 @@ function registerDewLanguageOnce() {
           label = entry.label;
           monacoKind = lspKindToMonacoCompletion(entry.kind);
           detail = entry.detail;
-          sortTier = bid >= 101 && bid <= 125 ? '0_' : '2_';
+          sortTier = bid >= 101 && bid <= 126 ? '0_' : '2_';
           docText = entry.doc || undefined;
         } else {
           label = sliceBytes(sourceBytes, raw[i + 1], raw[i + 2]);

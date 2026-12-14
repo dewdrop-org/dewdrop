@@ -70,6 +70,9 @@ type Pair<t> = (t, t)                              // Transparent alias
 local fn helper(x: U32) -> U32 { x + 1u32 }        // File-private (`local` fn/const/static/struct/enum/type)
 fn add(a: I32, b: I32) -> I32 { a + b }            // Free function (`a.add(b)` == `add(a, b)`)
 fn Vec2::scale(v: Vec2, k: U32) -> Vec2 { ... }    // Type-namespaced method (`v.scale(k)` / `Vec2::scale(v, k)`)
+#impl(ord)
+pub fn Vec2::cmp(a: &Vec2, b: &Vec2) -> I32 { ... } // Capability method (`eq|ord|hash|default|and|or|logical_and|logical_or`)
+fn sort<T: ord>(items: &Array<T>) -> U32 { ... }   // Constrained generic (`<K: eq + hash, V: default>`)
 fn safe_div(a: U32, b: U32) -> U32 {               // Top-of-body pure guards (trigger on true)
     guard b == 0 return 0                          // Or `guard b == 0 panic` (disallowed in freestanding;)
     a / b                                          // Direct callers inline/eliminate guards -> unchecked body
