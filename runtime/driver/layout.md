@@ -35,8 +35,11 @@ and mutation of this record belong to the compiler host.
 | 408, 416, 424 | Temporary module-name table address, extent, and count (released after option parsing) |
 | 428 | U32 resolved `max_recursion_depth` cap (`1..65536`, default `256`) |
 | 432, 440, 448 | `--time-passes` start timestamp (U64 ns), previous phase timestamp (U64 ns), and 16-byte clock/formatting scratch |
-| 464 | U64 pointer to lazily allocated 4 KiB `--time-passes` detail/folded accumulator buffer (`0` when disabled or summary-only; `dh_options` is 512 bytes total; `runtime/driver/text.json` packs into a compact `U32[N]` offset table followed by contiguous NUL-terminated ASCII strings) |
+| 464 | U64 pointer to lazily allocated 4 KiB `--time-passes` detail/folded accumulator buffer (`0` when disabled or summary-only; `dh_options` is 576 bytes total; `runtime/driver/text.json` packs into a compact `U32[N]` offset table followed by contiguous NUL-terminated ASCII strings) |
 | 496..511 | U32[4] diagnostic detail slots 4..7 (`dh_compile_error_detail`; slots 8..9 reuse `448..455` on fatal error exit) |
+| 512, 516, 520 | U32 first-class compiler flag bits (`--verify-clobber`, `--warn-spills`, `--no-lifetime-window`, `--align-loops`, `--no-simd`, `--rvv`, `--no-zba`, `--no-zbb`), `--profile` enum (`0..4`), and `--per-hart` enum (`0..8`) |
+| 524, 528, 536 | U32 `-D` define count, U64 `-D` define table mapping and extent (24-byte entries `{name_ptr, name_len, val_len_and_eq_bit, val_ptr}`, reusable by future C contexts) |
+| 544, 552, 560 | U64 synthesized `<defines>` Dew `const` source buffer, its scratch extent, and U32 byte length |
 
 Each source record is 32 bytes. It stores the U64 descriptor at 0, U32 start
 and end at 8 and 12, U64 path address at 16, U32 path size at 24, and a U32
@@ -53,7 +56,8 @@ window positions are retained across files.
 A feature node occupies 128 bytes. It stores its U32 key count at 0 and four
 U32 child indexes at offsets 4 through 16. Its three keys begin at 32 and
 have 32-byte strides. Each key has a U64 name address at 0, U32 name and value
-lengths at 8 and 12, and a U64 value address at 16. Missing children use
+lengths at 8 and 12, a U64 value address or scalar payload at 16, and a U32
+value kind (`0 = String`, `1 = Bool`, `2 = I64`) at 24. Missing children use
 U32.max. The root index plus one is at offset 188 in the state record.
 
 Native storage uses loader zero-fill. On WASI, this record begins in the

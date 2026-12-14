@@ -245,14 +245,14 @@ self-host:
     if [[ "$mode" == fixed-point ]]; then
         linker=$({{ quote(just_executable()) }} --quiet _fresh-compiler-host-dewlink)
         if [[ -n "$linker" ]]; then
-            "$stages/seed$suffix" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage1.o"
+            "$stages/seed$suffix" --target x86_64 --os linux "${sh_sources[@]}" > "$stages/stage1.o"
             DEW_ROOT="$PWD" "$linker" --compiler-host --target x86_64 --os linux --compiler "$stages/seed$suffix" "$stages/stage1.o" -o "$stages/stage1"
-            "$stages/stage1" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage2.o"
+            "$stages/stage1" --target x86_64 --os linux "${sh_sources[@]}" > "$stages/stage2.o"
             DEW_ROOT="$PWD" "$linker" --compiler-host --target x86_64 --os linux --compiler "$stages/stage1" "$stages/stage2.o" -o "$stages/stage2"
-            "$stages/stage2" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage3.o"
+            "$stages/stage2" --target x86_64 --os linux "${sh_sources[@]}" > "$stages/stage3.o"
             DEW_ROOT="$PWD" "$linker" --compiler-host --target x86_64 --os linux --compiler "$stages/stage2" "$stages/stage3.o" -o "$stages/stage3"
         else
-            "$stages/seed$suffix" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage1.o"
+            "$stages/seed$suffix" --target x86_64 --os linux "${sh_sources[@]}" > "$stages/stage1.o"
             {{ quote(PYTHON) }} scripts/native_link.py --bootstrap-linux x86_64 "$stages/stage1.o" "$stages/stage1" --compiler "$stages/seed$suffix" --compiler-host
             link_srcs=()
             while IFS= read -r src || [[ -n "$src" ]]; do
@@ -260,11 +260,11 @@ self-host:
                 [[ -z "$src" || "$src" == \#* ]] && continue
                 link_srcs+=("$src")
             done < tooling/cli/sources_link.txt
-            "$stages/stage1" -Dtarget=x86_64 -Dos=linux "${link_srcs[@]}" > "$stages/dewlink.o"
+            "$stages/stage1" --target x86_64 --os linux "${link_srcs[@]}" > "$stages/dewlink.o"
             {{ quote(PYTHON) }} scripts/native_link.py --bootstrap-linux x86_64 "$stages/dewlink.o" "$stages/dewlink" --compiler "$stages/stage1"
-            "$stages/stage1" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage2.o"
+            "$stages/stage1" --target x86_64 --os linux "${sh_sources[@]}" > "$stages/stage2.o"
             DEW_ROOT="$PWD" "$stages/dewlink" --compiler-host --target x86_64 --os linux --compiler "$stages/stage1" "$stages/stage2.o" -o "$stages/stage2"
-            "$stages/stage2" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage3.o"
+            "$stages/stage2" --target x86_64 --os linux "${sh_sources[@]}" > "$stages/stage3.o"
             DEW_ROOT="$PWD" "$stages/dewlink" --compiler-host --target x86_64 --os linux --compiler "$stages/stage2" "$stages/stage3.o" -o "$stages/stage3"
         fi
         cmp -- "$stages/stage2" "$stages/stage3"
@@ -280,7 +280,7 @@ self-host:
         else
             os_name="${platform%%-*}"
             arch="${platform#*-}"
-            "$stages/seed$suffix" -Dtarget="$arch" -Dos="$os_name" "${sh_sources[@]}" > "$stages/out.o"
+            "$stages/seed$suffix" --target "$arch" --os "$os_name" "${sh_sources[@]}" > "$stages/out.o"
             if [[ "$os_name" == linux && -z "$fresh_linker" && -z "${DEWLINK:-}" ]]; then
                 {{ quote(PYTHON) }} scripts/native_link.py --bootstrap-linux "$arch" "$stages/out.o" "$output" --compiler "$stages/seed$suffix" --compiler-host
             else

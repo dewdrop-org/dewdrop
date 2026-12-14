@@ -143,18 +143,35 @@ def reconcile_caps(args, obj_caps):
 def add_runtime_selection(parser):
     parser.add_argument("--runtime-dew", type=Path, metavar="COMPILER",
                         help="use the Dew serial runtime compiled by this Dew compiler")
-    parser.add_argument("-Dvectors_enabled", dest="vectors_enabled", default="true",
-                        choices=("true", "false"), help="select SIMD in the Dew runtime byte scanner (default: true)")
-    parser.add_argument("-Dprofile", dest="profile", default=None,
+    parser.add_argument("--no-vectors", dest="no_vectors", action="store_true",
+                        help="disable SIMD in the Dew runtime byte scanner")
+    parser.add_argument("--profile", dest="profile", default=None,
                         help="bounded-capacity profile (checked, kernel, compact, large)")
-    parser.add_argument("-Dmax_scratch_slots", dest="max_scratch_slots", type=int, default=None,
+    parser.add_argument("--max-scratch-slots", dest="max_scratch_slots", type=int, default=None,
                         help="override checked activation scratch slot cap (1..4096, default: 256)")
-    parser.add_argument("-Dmax_recursion_depth", dest="max_recursion_depth", type=int, default=None,
+    parser.add_argument("--max-recursion-depth", dest="max_recursion_depth", type=int, default=None,
                         help="override checked recursion depth cap (1..65536, default: 256)")
     parser.add_argument("--bench-stats", dest="bench_stats", action="store_true",
                         help="enable opt-in runtime allocation/mmap counters for benchmark probing")
     parser.add_argument("--runtime-target", default=None,
                         help="override target passed when compiling the Dew checked runtime (e.g. x86_64-fp16)")
+
+
+_COMPILER_SUPPORTS_F_CACHE: dict[str, bool] = {}
+
+
+def compiler_supports_feature_flag(compiler: Path) -> bool:
+    key = str(compiler)
+    cached = _COMPILER_SUPPORTS_F_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        res = subprocess.run([key, "--help"], capture_output=True, text=True, check=False)
+        supported = "-F " in (res.stdout or "")
+    except OSError:
+        supported = True
+    _COMPILER_SUPPORTS_F_CACHE[key] = supported
+    return supported
 
 
 def runtime_compiler(args):
@@ -257,24 +274,34 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
             files.extend((CHECKED / "debug_tasks.dew", CHECKED / "tasks_inspect.dew", dew_layout(cache)))
     if wasm_debug:
         files.append(CHECKED / "debug_wasm.dew")
+    compiler = runtime_compiler(args)
+    use_new_flags = compiler_supports_feature_flag(compiler)
+    feat_prefix = "-F" if use_new_flags else "-D"
+    vec_val = "off" if getattr(args, "no_vectors", False) else "on"
     suffix = ".wasm" if host == "wasm" else ".o"
-    options = [f"-Dtarget={target}", f"-Dvectors_enabled={args.vectors_enabled}"]
+    options = ["--target", target, f"{feat_prefix}vectors_enabled={vec_val}"]
     if host != "wasm" and getattr(args, "compiler_host", False):
-        options.append("-Dcompiler_host=true")
+        options.append(f"{feat_prefix}compiler_host=on")
     if getattr(args, "bench_stats", False):
-        options.append("-Dbench_stats=true")
+        options.append(f"{feat_prefix}bench_stats=on")
     if host != "wasm":
-        options.append(f"-Dos={host}")
+        options.extend(("--os", host))
     if host == "linux" and (host_libc or host_tls):
-        options.append("-Dhost_libc=true")
+        options.append(f"{feat_prefix}host_libc=on")
     if tasks:
-        options.append("-Dtasks_enabled=true")
+        options.append(f"{feat_prefix}tasks_enabled=on")
     if inspect or wasm_debug:
-        options.append("-Ddebug_inspection=true")
+        options.append(f"{feat_prefix}debug_inspection=on")
     if max_scratch_slots != CAP_DEFAULT_SCRATCH:
-        options.append(f"-Dmax_scratch_slots={max_scratch_slots}")
+        if use_new_flags:
+            options.extend(("--max-scratch-slots", str(max_scratch_slots)))
+        else:
+            options.append(f"-Dmax_scratch_slots={max_scratch_slots}")
     if max_recursion_depth != CAP_DEFAULT_RECUR:
-        options.append(f"-Dmax_recursion_depth={max_recursion_depth}")
+        if use_new_flags:
+            options.extend(("--max-recursion-depth", str(max_recursion_depth)))
+        else:
+            options.append(f"-Dmax_recursion_depth={max_recursion_depth}")
     debug_info = getattr(args, "native_debug_info", "none")
     if debug_info != "none":
         optimization = getattr(args, "native_debug_optimization", "debug")
@@ -282,7 +309,6 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
         options.extend(f"--debug-prefix-map={mapping}" for mapping in args.debug_prefix_map)
         if inspect and tasks:
             options.append(f"--debug-prefix-map={files[-1].parent}=<dew-generated>")
-    compiler = runtime_compiler(args)
     source_text = [path.read_bytes() for path in files]
     digest = hashlib.sha256(Path(__file__).read_bytes())
     digest.update(MANIFEST_PATH.read_bytes())
