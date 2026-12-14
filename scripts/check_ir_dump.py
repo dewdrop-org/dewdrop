@@ -110,7 +110,7 @@ fn sum_pair(p: Pair) -> I32 {
     p.x + p.y
 }
 
-fn array_total(xs: Ref<Array<U32>>) -> U32 {
+fn array_total(xs: &Array<U32>) -> U32 {
     var i = 0u32
     var acc = 0u32
     while i < xs.len {
@@ -369,7 +369,7 @@ pub fn simd_shifts(a: U32, b: U32) -> U32 {
     simd_extract(m, 0)
 }
 
-fn packed_rw(buf: Ref<Array<U64>>, idx: U32, v: U32) -> U32 {
+fn packed_rw(buf: &Array<U64>, idx: U32, v: U32) -> U32 {
     packed_set_u32(buf, idx, v);
     packed_get_u32(buf, idx)
 }
@@ -399,7 +399,7 @@ def check_ref_hoist_guards(compiler: Path, work: Path):
     src = work / "ref_hoist_guards.dew"
     src.write_text(
         """
-fn ref_loop(r: Ref<U32>, n: U32) -> U32 {
+fn ref_loop(r: &U32, n: U32) -> U32 {
     var acc = 0u32;
     var i = 0u32;
     while i < n {
@@ -410,14 +410,14 @@ fn ref_loop(r: Ref<U32>, n: U32) -> U32 {
     acc
 }
 
-fn ref_straight(r: Ref<U32>) -> U32 {
+fn ref_straight(r: &U32) -> U32 {
     let a = ref_get(r);
     let b = ref_get(r);
     let _ = ref_set(r, a + b + 1u32);
     ref_get(r)
 }
 
-fn ref_aliasing_push(r: Ref<U32>, xs: Ref<Array<U32>>) -> U32 {
+fn ref_aliasing_push(r: &U32, xs: &Array<U32>) -> U32 {
     let a = ref_get(r);
     xs.push(a);
     let _ = ref_set(r, a + 1u32);
@@ -426,20 +426,20 @@ fn ref_aliasing_push(r: Ref<U32>, xs: Ref<Array<U32>>) -> U32 {
 
 fn id_u32(x: U32) -> U32 { x + 1u32 }
 
-fn ref_indirect_call(r: Ref<U32>, cb: fn(U32) -> U32) -> U32 {
+fn ref_indirect_call(r: &U32, cb: fn(U32) -> U32) -> U32 {
     let a = ref_get(r);
     let b = cb(a);
     let _ = ref_set(r, b);
     ref_get(r)
 }
 
-fn view_open_elem(xs: Ref<Array<U32>>) -> U32 {
+fn view_open_elem(xs: &Array<U32>) -> U32 {
     let r = &xs[0u32];
     let n = xs.length;
     ref_get(r) + n
 }
 
-fn view_two_loops(xs: Ref<Array<U32>>, ys: Ref<Array<U32>>) -> U32 {
+fn view_two_loops(xs: &Array<U32>, ys: &Array<U32>) -> U32 {
     let n = xs.length;
     var s = 0u32;
     var i = 0u32;
@@ -584,7 +584,7 @@ pub fn make_pushed_then_replaced() -> Array<U32> {
 pub fn make_lit_neg() -> Array<U32> {
     [11u32, 22u32, 33u32]
 }
-pub recursive fn find_in_arr_neg(a: Ref<Array<U32>>, target: U32, i: U32) -> U32 {
+pub recursive fn find_in_arr_neg(a: &Array<U32>, target: U32, i: U32) -> U32 {
     guard a.length == 0u32 panic;
     if i >= a.length { return 0u32; }
     if a[i] == target { return i; }

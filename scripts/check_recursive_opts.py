@@ -213,7 +213,7 @@ pub fn main() -> U32 {{
         # Tail-position self-call that allocates a local scratch Array<U32>:
         # TCO MUST NOT run (each frame's scratch slot must stay live until unwind).
         return f"""
-fn peek(r: Ref<Array<U32>>) -> U32 {{ r[0u32] }}
+fn peek(r: &Array<U32>) -> U32 {{ r[0u32] }}
 recursive fn scratch_tail(n: U32, acc: U32) -> U32 {{
     let a: Array<U32> = [n];
     let v = peek(&a);

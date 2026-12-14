@@ -81,21 +81,21 @@ export fn ds_probe_verify_u32_tail_zero(r: U64, check_words: U32) -> U32 {
 """
 
 TEST_DEW = """extern "rt" {
-    fn probe_verify_u8_slot(r: Ref<Array<U8>>, expected_cap: U32) -> U32 = "ds_probe_verify_u8_slot"
-    fn probe_verify_u64_tail_zero(r: Ref<Array<U64>>, check_words: U32) -> U32 = "ds_probe_verify_u64_tail_zero"
-    fn probe_verify_u32_tail_zero(r: Ref<Array<U32>>, check_words: U32) -> U32 = "ds_probe_verify_u32_tail_zero"
-    fn ds_bytes_truncate(r: Ref<Array<U8>>, new_len: U32) -> U32 = "ds_bytes_truncate"
-    fn ds_base64_decode(input: Ref<Array<U8>>, output: Ref<Array<U8>>) -> Bool = "ds_base64_decode"
-    fn ds_reader_init_bytes(r: Ref<Array<U64>>, src: Ref<Array<U8>>) -> U32 = "ds_reader_init_bytes"
-    fn ds_reader_take_delimiter(r: Ref<Array<U64>>, delim: U32, out: Ref<Array<U8>>, max_bytes: U32, inclusive: Bool) -> I32 = "ds_reader_take_delimiter"
-    fn ds_reader_read_exact(r: Ref<Array<U64>>, out: Ref<Array<U8>>, count: U32) -> I32 = "ds_reader_read_exact"
-    fn ds_dedup_u64(a: Ref<Array<U64>>) -> U32 = "ds_dedup_u64"
-    fn ds_dedup_u32(a: Ref<Array<U32>>) -> U32 = "ds_dedup_u32"
-    fn ds_file_read(path: Ref<Array<U8>>, output: Ref<Array<U8>>, limit: U32) -> Bool = "ds_file_read"
-    fn ds_json_scan(input: Ref<Array<U8>>, tokens: Ref<Array<U32>>) -> U32 = "ds_json_scan"
+    fn probe_verify_u8_slot(r: &Array<U8>, expected_cap: U32) -> U32 = "ds_probe_verify_u8_slot"
+    fn probe_verify_u64_tail_zero(r: &Array<U64>, check_words: U32) -> U32 = "ds_probe_verify_u64_tail_zero"
+    fn probe_verify_u32_tail_zero(r: &Array<U32>, check_words: U32) -> U32 = "ds_probe_verify_u32_tail_zero"
+    fn ds_bytes_truncate(r: &Array<U8>, new_len: U32) -> U32 = "ds_bytes_truncate"
+    fn ds_base64_decode(input: &Array<U8>, output: &Array<U8>) -> Bool = "ds_base64_decode"
+    fn ds_reader_init_bytes(r: &Array<U64>, src: &Array<U8>) -> U32 = "ds_reader_init_bytes"
+    fn ds_reader_take_delimiter(r: &Array<U64>, delim: U32, out: &Array<U8>, max_bytes: U32, inclusive: Bool) -> I32 = "ds_reader_take_delimiter"
+    fn ds_reader_read_exact(r: &Array<U64>, out: &Array<U8>, count: U32) -> I32 = "ds_reader_read_exact"
+    fn ds_dedup_u64(a: &Array<U64>) -> U32 = "ds_dedup_u64"
+    fn ds_dedup_u32(a: &Array<U32>) -> U32 = "ds_dedup_u32"
+    fn ds_file_read(path: &Array<U8>, output: &Array<U8>, limit: U32) -> Bool = "ds_file_read"
+    fn ds_json_scan(input: &Array<U8>, tokens: &Array<U32>) -> U32 = "ds_json_scan"
 }
 
-fn check(r: Ref<Array<U8>>, expected_cap: U32, code_base: U32) -> U32 {
+fn check(r: &Array<U8>, expected_cap: U32, code_base: U32) -> U32 {
     let rc = probe_verify_u8_slot(r, expected_cap);
     if rc != 0u32 { return code_base + rc; }
     0u32
@@ -370,7 +370,7 @@ fn check_dedup_u32_inline() -> U32 {
     0u32
 }
 
-fn append_str(dst: Ref<Array<U8>>, s: String) -> Unit {
+fn append_str(dst: &Array<U8>, s: String) -> Unit {
     var i = 0u32;
     while i < s.len {
         dst.push(s[i]);

@@ -169,7 +169,7 @@ def check_positive_fixtures(compiler: Path):
 
 
 SYNTHETIC_UNIT_HARNESS = r"""
-type Words = Ref<Array<U32>>
+type Words = &Array<U32>
 
 fn module_info(module: Words) -> U32 { module[0] + module[1] }
 fn compiler_phase(tag: U32) -> U32 { let _ = tag; 0 }
@@ -1443,11 +1443,11 @@ def check_indirect_call_no_hoist(compiler: Path, work: Path):
     src = work / "indirect_no_hoist.dew"
     src.write_text(
         "fn noop_cb(x: U32) -> U32 { x + 1u32 }\n"
-        "fn invoke_cb(a: Ref<Array<U32>>, cb: fn(U32) -> U32, x: U32) -> U32 {\n"
+        "fn invoke_cb(a: &Array<U32>, cb: fn(U32) -> U32, x: U32) -> U32 {\n"
         "    let _ = a;\n"
         "    cb(x)\n"
         "}\n"
-        "fn sum_across_indirect(a: Ref<Array<U32>>, cb: fn(U32) -> U32, n: U32) -> U32 {\n"
+        "fn sum_across_indirect(a: &Array<U32>, cb: fn(U32) -> U32, n: U32) -> U32 {\n"
         "    var i = 0u32;\n"
         "    var s = 0u32;\n"
         "    while i < n {\n"
@@ -1491,7 +1491,7 @@ def check_loop_version_soundness(compiler: Path, work: Path):
     src = work / "loop_ver_sound.dew"
     src.write_text(
         "fn noop_cb(x: U32) -> U32 { x + 1u32 }\n"
-        "fn sum_with_indirect(a: Ref<Array<U32>>, n: U32, cb: fn(U32) -> U32) -> U32 {\n"
+        "fn sum_with_indirect(a: &Array<U32>, n: U32, cb: fn(U32) -> U32) -> U32 {\n"
         "    var acc = 0u32;\n"
         "    var i = 0u32;\n"
         "    while i < n {\n"
@@ -1501,7 +1501,7 @@ def check_loop_version_soundness(compiler: Path, work: Path):
         "    }\n"
         "    acc\n"
         "}\n"
-        "fn outer_const_with_assert(a: Ref<Array<U32>>, n: U32, ok: Bool) -> U32 {\n"
+        "fn outer_const_with_assert(a: &Array<U32>, n: U32, ok: Bool) -> U32 {\n"
         "    var acc = 0u32;\n"
         "    var i = 0u32;\n"
         "    while i < n {\n"
@@ -1511,7 +1511,7 @@ def check_loop_version_soundness(compiler: Path, work: Path):
         "    }\n"
         "    acc\n"
         "}\n"
-        "fn outer_const_clean(a: Ref<Array<U32>>, n: U32) -> U32 {\n"
+        "fn outer_const_clean(a: &Array<U32>, n: U32) -> U32 {\n"
         "    var acc = 0u32;\n"
         "    var i = 0u32;\n"
         "    while i < n {\n"
@@ -1614,7 +1614,7 @@ def check_outer_const_no_orphan_scratch_mark(compiler: Path, work: Path) -> None
     """Audit #32: outer-const loop versioning must tombstone loop_mark (OP_SCRATCH_MARK)."""
     src = work / "outer_const_mark.dew"
     src.write_text(
-        "pub fn sum_const_idx(a: Ref<Array<U32>>, n: U32) -> U32 {\n"
+        "pub fn sum_const_idx(a: &Array<U32>, n: U32) -> U32 {\n"
         "    var i = 0u32;\n"
         "    var s = 0u32;\n"
         "    while i < n {\n"
@@ -1691,7 +1691,7 @@ def check_release_debug_text_identity(compiler: Path, work: Path) -> None:
         "    let sum = x + y;\n"
         "    if sum > 10u32 { sum * 3u32 - 1u32 } else { sum + 7u32 }\n"
         "}\n"
-        "fn loop_work(a: Ref<Array<U32>>, n: U32) -> U32 {\n"
+        "fn loop_work(a: &Array<U32>, n: U32) -> U32 {\n"
         "    var acc = 0u32;\n"
         "    var i = 0u32;\n"
         "    while i < n {\n"

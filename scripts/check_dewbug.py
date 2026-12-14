@@ -122,7 +122,7 @@ def _parse_dew_param_types(params_raw: str, *, normalize_ref_to_u64: bool = Fals
             types.append(part)
             continue
         ty = re.sub(r"\s+", "", part.split(":", 1)[1])
-        if normalize_ref_to_u64 and ty.startswith("Ref<"):
+        if normalize_ref_to_u64 and ty.startswith("&"):
             ty = "U64"
         types.append(ty)
     return tuple(types)
@@ -450,7 +450,7 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
         rc, stderr = c1.close()
     assert rc == 0, f"DAP session 1 exited {rc}: {stderr!r}"
 
-    # Session 2: checked-runtime inspection (runtime_values.dew: Ref<Array<U64>> paging + Ref<U64>)
+    # Session 2: checked-runtime inspection (runtime_values.dew: &Array<U64> paging + &U64)
     c2 = DapClient(dap_bin)
     try:
         assert c2.request("initialize")["success"]
@@ -1309,9 +1309,9 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
     out_src = work / "binary_output.dew"
     out_src.write_text(
         'extern "rt" {\n'
-        '    fn rt_writer_init(w: Ref<Array<U64>>, kind: U32, handle: U32, cap: U32) -> U32 = "ds_writer_init"\n'
-        '    fn rt_writer_write_byte(w: Ref<Array<U64>>, byte: U32) -> I32 = "ds_writer_write_byte"\n'
-        '    fn rt_writer_flush(w: Ref<Array<U64>>) -> I32 = "ds_writer_flush"\n'
+        '    fn rt_writer_init(w: &Array<U64>, kind: U32, handle: U32, cap: U32) -> U32 = "ds_writer_init"\n'
+        '    fn rt_writer_write_byte(w: &Array<U64>, byte: U32) -> I32 = "ds_writer_write_byte"\n'
+        '    fn rt_writer_flush(w: &Array<U64>) -> I32 = "ds_writer_flush"\n'
         '}\n'
         'pub fn main() -> U32 {\n'
         '    let w: Array<U64> = []\n'

@@ -240,7 +240,7 @@ uint32_t increment(uint32_t value) { return value + delta; }
                         'extern "host" { fn f() -> U32 = "\\x00" }',
                         'extern "host" { fn f() -> U32 = f }',
                         'extern "host" { fn f() -> U32 = "f"',
-                        'extern "host" { fn f(x: Ref<Array<U8>>) -> U32 = "ds_f" }',
+                        'extern "host" { fn f(x: &Array<U8>) -> U32 = "ds_f" }',
                         'import "file.dew"\npub fn main() -> U32 { 42 }',
                         'import { f } from "file.dew"\npub fn main() -> U32 { 42 }',
                         'pub fn import() -> U32 { 42 }',

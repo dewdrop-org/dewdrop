@@ -276,9 +276,9 @@ def check_max_recursion_depth(compiler, td):
 
 def make_scratch_source(count, *, use_borrows=True):
     # Allocate `count` simultaneous live scratch slots via recursion so each frame holds one live Array<U32>
-    # (and optionally borrows it via Ref<Array<U32>> to exercise handle/generation packing >256!).
+    # (and optionally borrows it via &Array<U32> to exercise handle/generation packing >256!).
     return f"""
-fn touch(r: Ref<Array<U32>>, v: U32) -> U32 {{
+fn touch(r: &Array<U32>, v: U32) -> U32 {{
     r.push(v);
     r[0u32] + r[r.length - 1u32]
 }}
@@ -304,7 +304,7 @@ def make_scratch_exact_source(count):
     # Each recursive frame holds 2 live arrays when rem >= 2 (1 when rem == 1),
     # keeping recursion depth at ceil(count / 2) so compact (64/64) hits scratch cap first.
     return f"""
-fn touch(r: Ref<Array<U32>>, v: U32) -> U32 {{
+fn touch(r: &Array<U32>, v: U32) -> U32 {{
     r.push(v);
     r[r.length - 1u32]
 }}
@@ -403,7 +403,7 @@ def check_max_scratch_slots(compiler, td):
     task_exe = td / "task_scratch300"
     task_src.write_text(
         """
-fn touch(r: Ref<Array<U32>>, v: U32) -> U32 { r.push(v); r[r.length - 1u32] }
+fn touch(r: &Array<U32>, v: U32) -> U32 { r.push(v); r[r.length - 1u32] }
 recursive fn alloc_one(rem: U32, acc: U32) -> U32 {
     if rem == 0u32 { return acc; }
     let a: Array<U32> = [rem];

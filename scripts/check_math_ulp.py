@@ -239,7 +239,7 @@ def main() -> int:
 
     # Generate Dew harness that reads binary U64 inputs from a file and writes binary U64 outputs.
     lines = [
-        "fn emit_u64_hex(out: Ref<Array<U8>>, v: U64) -> Unit {",
+        "fn emit_u64_hex(out: &Array<U8>, v: U64) -> Unit {",
         "    let _ = append_u64_hex_padded(out, v, false);",
         "    out.push(10u8);",
         "}",

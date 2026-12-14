@@ -342,9 +342,9 @@ pub fn main() -> U32 {
     arr.push(11u32)
     let warr: Wrap<Array<U32>> = Wrap(arr)
     let a2 = id(warr)
-    let r: Ref<U32> = &a2[0]
+    let r: &U32 = &a2[0]
     let r2 = id(Wrap::Wrap(r))
-    let ra: Ref<Array<U32>> = &a2
+    let ra: &Array<U32> = &a2
     let ra2 = id(Wrap::Wrap(ra))
     let p = id(Wrap::Wrap(Point::{ x: 1u32; y: 2u32 }))
     let nested = match Wrap::Wrap(Wrap::Wrap(5u32)) {

@@ -395,7 +395,7 @@ def check_rv64_backward(args, work, shared, qemu, extra_objdump):
     # 1. Exact Phase-3 >4 KiB B-type relaxation (forward branch, loop backedge, and array bounds stub)
     #    plus --opt=release --debug-info=full .text byte-identity and --no-zba --no-zbb zero-leak.
     lines = [
-        "fn long_relaxed(flag: Bool, arr: Ref<Array<U64>>, idx: U32, trips: U32) -> U64 {",
+        "fn long_relaxed(flag: Bool, arr: &Array<U64>, idx: U32, trips: U32) -> U64 {",
         "    var acc: U64 = arr[idx];",
         "    var i: U32 = 0u32;",
         "    while i < trips {",
