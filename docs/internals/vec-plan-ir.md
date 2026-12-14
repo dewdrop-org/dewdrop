@@ -108,7 +108,7 @@ The mid-end queries `TargetProfile` to gate every candidate plan before committi
 
 ## 3. Canonical `VEC_PLAN` DAG Node Kinds & Encoding
 
-Every recognized vector loop plan is stored in a flat, packed `Words` (`Ref<Array<U32>>`) table—zero AST, zero heap objects, linear memory footprint.
+Every recognized vector loop plan is stored in a flat, packed `Words` (`&Array<U32>`) table—zero AST, zero heap objects, linear memory footprint.
 
 ### Canonical `VEC_PLAN_*` Node Kinds
 
@@ -192,7 +192,7 @@ Per-Plan Record at `plan_off` (24-word fixed header + 5 flat sub-tables):
 ### Sub-Table Layouts
 
 1. **Streams** (`stride = 8` words per stream `sid`):
-   - `+0`: `owner_row` (SSA row of the backing `Array<T>` / `Ref<Array<T>>` / view handle)
+   - `+0`: `owner_row` (SSA row of the backing `Array<T>` / `&Array<T>` / view handle)
    - `+1`: `base_row` (loop-invariant base index SSA row, or `0` if direct `a[i + disp]`)
    - `+2`: `disp_min` (minimum biased displacement across all accesses on this stream; `bias = 65536`)
    - `+3`: `disp_max` (maximum biased displacement across all accesses on this stream)

@@ -1,15 +1,15 @@
 # Dewdrop Memory Model Specification
 
-This document defines the memory, safety, provenance, aliasing, initialization, and concurrency semantics of Dewdrop's **dual-layer memory architecture**: Dew's existing checked memory model (`Ref<T>`, bounded regions) and the explicit native systems memory layer (`Ptr<T>`, `MutPtr<T>`, `NonNull<T>`, `Slice<T>`, `MutSlice<T>`, `static`, and hardware atomics).
+This document defines the memory, safety, provenance, aliasing, initialization, and concurrency semantics of Dewdrop's **dual-layer memory architecture**: Dew's existing checked memory model (`&T`, bounded regions) and the explicit native systems memory layer (`Ptr<T>`, `MutPtr<T>`, `NonNull<T>`, `Slice<T>`, `MutSlice<T>`, `static`, and hardware atomics).
 
 ---
 
 ## 1. Coexistence of Checked and Native Memory
 
 Dewdrop preserves its checked memory model without compromise:
-- **Checked layer (default safe Dew):** `&T` / `Ref<T>`, general `Array<T>` (scalars, `F32`/`F64`, `String`, `Ref<T>`, and fixed-layout structs/enums/tuples), struct-owned growable arrays with deep copy/replace semantics, compact 1-byte packed `Array<U8>` (64-byte aligned base + 64-byte zeroed slack), `&Array<T>` / `Ref<Array<T>>`, bounded activation scratch slots (default 256, configurable `1..4096` via `--max-scratch-slots=N` or `--profile=compact|large`, LIFO reclaim), immutable recursive arena, generational handle checks, and lexically scoped `spawn`/`join` tasks. No garbage collector, no implicit heap allocator, no raw pointers in safe code; violations deterministically trap (exit code `70`).
+- **Checked layer (default safe Dew):** `&T`, general `Array<T>` (scalars, `F32`/`F64`, `String`, `&T`, and fixed-layout structs/enums/tuples), struct-owned growable arrays with deep copy/replace semantics, compact 1-byte packed `Array<U8>` (64-byte aligned base + 64-byte zeroed slack), `&Array<T>`, bounded activation scratch slots (default 256, configurable `1..4096` via `--max-scratch-slots=N` or `--profile=compact|large`, LIFO reclaim), immutable recursive arena, generational handle checks, and lexically scoped `spawn`/`join` tasks. No garbage collector, no implicit heap allocator, no raw pointers in safe code; violations deterministically trap (exit code `70`).
 - **Native layer (explicit `unsafe` systems code):** Caller-managed physical/virtual memory accessed through opaque transparent pointer wrappers (`Ptr<T>`, `MutPtr<T>`, `NonNull<T>`) and typed slices (`Slice<T>`, `MutSlice<T>`), backed by caller-provided arenas, stack allocations (`uninit`/`zeroed`), `static` buffers, or hardware MMIO mappings.
-- **No replacement of `Ref<T>`:** `Ref<T>` handles remain checked generational references and are never silently converted to or from `Ptr<T>`/`MutPtr<T>`.
+- **No replacement of `&T`:** `&T` handles remain checked generational references and are never silently converted to or from `Ptr<T>`/`MutPtr<T>`.
 - **Auditability invariant:** Every operation capable of violating memory safety (raw load/store, volatile MMIO, unaligned access, bulk copy/move/set, pointer-offset dereference, `#non_zero` unchecked construction, atomic raw access, privileged CPU instruction) is gated behind explicit `unsafe { ... }` or `unsafe fn` — including in `freestanding;` and `--profile=kernel` builds.
 
 ---
@@ -97,7 +97,7 @@ Data races (unsynchronized concurrent accesses to the same memory location where
 
 ## 6. Future Ownership, Borrowing, and Effect Extension Points
 
-Opacity (`pub opaque`), nominal address types (`PhysAddr`, `UserPtr<T>`), and explicit `unsafe` establish **type-level domain separation and auditability**, not exclusive ownership or lifetime checking. Dewdrop's native memory layer is intentionally structured so future compiler milestones can layer compile-time guarantees on top without breaking ABI or existing checked `Ref<T>` code:
+Opacity (`pub opaque`), nominal address types (`PhysAddr`, `UserPtr<T>`), and explicit `unsafe` establish **type-level domain separation and auditability**, not exclusive ownership or lifetime checking. Dewdrop's native memory layer is intentionally structured so future compiler milestones can layer compile-time guarantees on top without breaking ABI or existing checked `&T` code:
 - **Linear / affine ownership wrappers:** `Owned<T>`, `Borrow<T>`, `MutBorrow<T>`, and `Pinned<T>` (transparent at ABI level, enforcing unique ownership, non-escaping scoped borrows, and non-relocatable intrusive-list/DMA nodes statically).
 - **Execution-context effect checking:** Static tracking of `no_alloc`, `no_sleep`, `irq_safe`, and `may_fault` effects to prevent sleeping in spinlock/IRQ contexts or unbounded stack recursion in kernel trap handlers.
 - **Kernel fault tables:** Compiler-assisted fixup sections (`.dew_extable`) for `UserPtr<T>` `copy_from_user`/`copy_to_user` page-fault recovery without dynamic exception unwinding.

@@ -56,7 +56,7 @@ for supported targets, warning counts, and a combined example.
 | **Floats** | `F32`, `F64` (or lowercase) | Suffixes: `f32`, `f64`. Unsuffixed defaults to `F64`. |
 | **Bool / Unit** | `Bool` (`true`, `false`), `Unit` / `()` | `if` and `while` require `Bool`. |
 | **Strings, bytes & chars** | `String` (`"hi\n"`), `[U8; N]` (`b"hi"`, `w"hi"`), char `'a'` (`U32`) | Immutable, byte-indexed (`s.len`, `s[i]`), nullable (`null`). `w"..."` encodes UTF-16LE bytes; `'a'`/`'\u{...}'` yields Unicode scalar `U32`. Use `bytes_equal` for content equality. |
-| **Arrays & Refs** | `Array<T>`, `&Array<T>` / `Ref<Array<T>>`, `&T` / `Ref<T>` | `&T` is shorthand for `Ref<T>` (exact same type). `T` in `Array<T>` can be any scalar/float/narrow/target int, `String`, scalar/`String` `&T`, or fixed-layout inline struct/enum/tuple. Structs may own `Array<T>` fields (deep copy/replace). `Array<U8>` is packed 1B/elem (64B aligned + 64B zeroed slack). Arrays copy on call; pass `&arr` to borrow (dot-calls auto-borrow `Array<T>` → `&Array<T>`). |
+| **Arrays & Refs** | `Array<T>`, `&Array<T>`, `&T` | `&T` is a generational checked reference. `T` in `Array<T>` can be any scalar/float/narrow/target int, `String`, scalar/`String` `&T`, or fixed-layout inline struct/enum/tuple. Structs may own `Array<T>` fields (deep copy/replace). `Array<U8>` is packed 1B/elem (64B aligned + 64B zeroed slack). Arrays copy on call; pass `&arr` to borrow (dot-calls auto-borrow `Array<T>` → `&Array<T>`). |
 | **Products** | `(T, U, ...)` | 2–4 scalar fields; destructure with `let (a, b) = pair`. Use `struct` for larger/nested aggregates. |
 | **Structs / Enums** | `struct S<t> { mut a: t; b: U32 }` / `enum E<t> { A; B(t); C { x: t } }` | Separate named fields with newlines or `;` (never commas). Construct with `S::{ a: 1; b: 2 }` or `{ a: 1; b: 2 }` (contextual). `Option<T>` & `Result<T, E>` are in the prelude. |
 | **SIMD** | `V128`, `I8x16`..`U64x2`, `F16x8`, `F32x4`, `F64x2` | Append `-fp16` to `-Dtarget` for packed FP16 arithmetic. |
@@ -86,7 +86,7 @@ let x = 10                                         // Immutable binding
 let mut y = 20                                     // Mutable binding (`var y = 20` is identical)
 let v = if cond { 1 } else { 2 }                   // Expression `if`
 while cond { ... }                                 // Loop (`break`, `continue`)
-for item in items { ... }                          // Iterate over `Array<T>` or `Ref<Array<T>>` (`for (a, b) in pairs`)
+for item in items { ... }                          // Iterate over `Array<T>` or `&Array<T>` (`for (a, b) in pairs`)
 let h = spawn worker(arg); let r = join h          // Scoped concurrency (`(U32) -> U32`, no externs)
 ```
 

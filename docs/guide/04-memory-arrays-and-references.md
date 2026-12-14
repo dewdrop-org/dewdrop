@@ -40,10 +40,10 @@ Why separate regions?
 Growable arrays support:
 - All scalar integers, target integers, booleans, and IEEE-754 floats: `Bool`, `U8`, `I8`, `U16`, `I16`, `I32`, `U32`, `I64`, `U64`, `USize`, `ISize`, `F32`, `F64` (and thin newtypes over them) — including first-class `Array<F64>` and `Array<F32>` with full stdlib array/sort/search helpers (`stdlib/arrays.dew`, `stdlib/fast_sort.dew`) and mid-end SIMD loop auto-vectorization
 - `String` (checked indexing, `.push`, `.len`/`.length`, `for`, `&arr` borrows, `null`)
-- Checked scalar/`String` element references (`Ref<T>`)
+- Checked scalar/`String` element references (`&T`)
 - Fixed-layout inline aggregates (1..256 scalar words): `Array<Struct>`, `Array<Enum>`, and `Array<(A, B, ...)>` stored contiguously inline in the backing buffer
 
-*(Nested `Array<Array<T>>`, `Array<Ref<Array<T>>>`, SIMD vectors, fixed `[T; N]` arrays, `#repr(C)`/`#repr(packed)` native structs, 0-word/>256-word aggregates, and structs that own `Array<T>` fields are not supported directly as `Array<T>` elements.)*
+*(Nested `Array<Array<T>>`, `Array<&Array<T>>`, SIMD vectors, fixed `[T; N]` arrays, `#repr(C)`/`#repr(packed)` native structs, 0-word/>256-word aggregates, and structs that own `Array<T>` fields are not supported directly as `Array<T>` elements.)*
 
 ### Struct-owned growable arrays
 
@@ -102,14 +102,14 @@ When an array grows past its inline buffer, the runtime transparently promotes i
 
 ---
 
-## 3. Copy-by-Value vs. Borrowing (`Ref<Array<T>>` / `&Array<T>`)
+## 3. Copy-by-Value vs. Borrowing (`&Array<T>`)
 
 This is the single most important rule for working with arrays and structs in Dew:
 
 > **Passing an `Array<T>` by value copies it.**  
-> **Passing `&array` to a `Ref<Array<T>>` (shorthand: `&Array<T>`) borrows the caller's storage with zero copy.**
+> **Passing `&array` to an `&Array<T>` parameter borrows the caller's storage with zero copy.**
 
-`&T` is a first-class shorthand for `Ref<T>` in every type position—`&Array<U32>` and `Ref<Array<U32>>` (and `&U32` and `Ref<U32>`) are the exact same type and can be used interchangeably.
+`&T` is Dew's checked reference type syntax in every type position—parameters, return types, `let`/`var` annotations, generic arguments, struct/enum fields, and `type` aliases.
 
 Watch the difference in action:
 
@@ -118,7 +118,7 @@ fn append_to_copy(items: Array<U32>, value: U32) -> U32 {
     items.push(value)     // mutates the callee's private copy only
 }
 
-fn append_in_place(items: Ref<Array<U32>>, value: U32) -> U32 {
+fn append_in_place(items: &Array<U32>, value: U32) -> U32 {
     items.push(value)     // mutates the caller's array directly
 }
 
@@ -136,19 +136,19 @@ test "by-value copies while Ref borrows" {
 ```
 
 Notice how convenient borrowed array views are:
-- Indexing (`view[i]`, `view[i] = v`), `.len`/`.length`, `.push(v)`, `for x in view`, and taking an element reference (`&view[i]`) all work identically on `Ref<Array<T>>` and `Array<T>`.
-- **Value/ref method aliasing:** Calling a method or function taking `Ref<Array<T>>` with dot syntax on an owned `Array<T>` (e.g., `data.append_in_place(3)`) automatically borrows `&data` with zero copy! Conversely, dot-calling a by-value `Array<T>` function on a `Ref<Array<T>>` preserves by-value copy semantics.
+- Indexing (`view[i]`, `view[i] = v`), `.len`/`.length`, `.push(v)`, `for x in view`, and taking an element reference (`&view[i]`) all work identically on `&Array<T>` and `Array<T>`.
+- **Value/ref method aliasing:** Calling a method or function taking `&Array<T>` with dot syntax on an owned `Array<T>` (e.g., `data.append_in_place(3)`) automatically borrows `&data` with zero copy! Conversely, dot-calling a by-value `Array<T>` function on a `&Array<T>` preserves by-value copy semantics.
 - Returning a newly created `Array<T>` from a function is completely safe: the caller pre-allocates a destination slot *below* the callee's scratch mark so the returned array survives the callee's frame cleanup!
-- Even for read-only helpers, prefer `Ref<Array<T>>` when the array might be large so you avoid unnecessary copying.
+- Even for read-only helpers, prefer `&Array<T>` when the array might be large so you avoid unnecessary copying.
 
 ---
 
-## 4. Element References (`Ref<T>` / `&T`) & Generational Safety
+## 4. Element References (`&T`) & Generational Safety
 
 You can also borrow a single scalar element inside an array using `&array[index]` (or `array_ref(array, index)`), then read or update it with `ref_get` and `ref_set`:
 
 ```dew
-fn bump(counter: Ref<U32>, delta: U32) -> U32 {
+fn bump(counter: &U32, delta: U32) -> U32 {
     let next = ref_get(counter) + delta
     ref_set(counter, next)
     next
@@ -156,7 +156,7 @@ fn bump(counter: Ref<U32>, delta: U32) -> U32 {
 
 test "element references survive array growth" {
     let items: Array<U32> = [10]
-    let first: Ref<U32> = &items[0]
+    let first: &U32 = &items[0]
 
     // Grow the array far past its inline buffer, forcing backing reallocation!
     var i = 0u32
@@ -173,9 +173,9 @@ test "element references survive array growth" {
 
 ### How can `&items[0]` survive reallocation without dangling?
 
-A `Ref<T>` (shorthand `&T`) is **not a raw memory address**. Internally, it is a 64-bit checked handle encoding:
+A checked reference `&T` is **not a raw memory address**. Internally, it is a 64-bit checked handle encoding:
 - **High 32 bits:** a 24-bit **generation serial** + 8-bit **scratch slot index** (widening automatically to a 20-bit generation + 12-bit slot index when `--max-scratch-slots=N` exceeds 256).
-- **Low 32 bits:** the logical element index (or `0xFFFFFFFF` for a whole-array `&Array<T>` / `Ref<Array<T>>`).
+- **Low 32 bits:** the logical element index (or `0xFFFFFFFF` for a whole-array `&Array<T>`).
 
 Because the handle refers to the *slot and logical index* rather than a raw pointer:
 1. **Growth preserves validity:** Reallocating the backing buffer updates the slot's internal storage pointer while keeping its generation and slot index unchanged.
@@ -189,7 +189,7 @@ Because the handle refers to the *slot and logical index* rather than a raw poin
    assert(items[0] == 9)
    assert(ref_get(old_first) == 7) // old slot stays alive until this function returns!
    ```
-5. **Storable in Dew, blocked at FFI:** You can store `Ref<T>` inside structs, enums, and `Array<Ref<T>>`, and return references into *caller-owned* storage. Foreign (`extern`) and exported ABI signatures reject references so handles never leak outside the checked runtime.
+5. **Storable in Dew, blocked at FFI:** You can store `&T` inside structs, enums, and `Array<&T>`, and return references into *caller-owned* storage. Foreign (`extern`) and exported ABI signatures reject references so handles never leak outside the checked runtime.
 
 ### Idiom: Mutable Scalar State Across Calls
 
@@ -238,7 +238,7 @@ Because scratch slots (default 256 per context; configurable `1..4096` via `--ma
        temp[0] + temp[1]
    }
    ```
-2. **Pass `&arr` to avoid copies:** Passing an `Array<T>` by value allocates a temporary copy slot for the duration of the call; passing `Ref<Array<T>>` uses zero extra slots.
+2. **Pass `&arr` to avoid copies:** Passing an `Array<T>` by value allocates a temporary copy slot for the duration of the call; passing `&Array<T>` uses zero extra slots.
 3. **Prefer flat arrays for large graphs/trees:** The 256-node recursive arena is ideal for small ASTs, config trees, and recursive enums. For thousands of nodes, store nodes as integer indices in `Array<U32>` or `Array<U64>` (which grow into OS-backed extents).
 
 **Next:** [Standard Library Handbook →](05-stdlib-handbook.md)

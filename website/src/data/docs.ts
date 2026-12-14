@@ -232,7 +232,7 @@ bench "gcd throughput" {
         id: 'copy-vs-borrow',
         heading: 'Copy a value or borrow with `&T`',
         paragraphs: [
-          'Passing an `Array<T>` by value gives the callee its own copy (with CFG last-use copy elision avoiding redundant copies when the caller never reads it again). To mutate in place with zero copy, pass `&items` using the unary **`&T`** shorthand (`&Array<U32>`, identical to `Ref<Array<U32>>`)—or dot-call directly on an owned `Array<T>` to auto-borrow.',
+          'Passing an `Array<T>` by value gives the callee its own copy (with CFG last-use copy elision avoiding redundant copies when the caller never reads it again). To mutate in place with zero copy, pass `&items` to an **`&Array<U32>`** reference parameter—or dot-call directly on an owned `Array<T>` to auto-borrow.',
         ],
         code: {
           filename: 'borrows.dew',
@@ -241,7 +241,7 @@ bench "gcd throughput" {
     items.push(value)     // mutates the callee's private copy only
 }
 
-// &Array<U32> is exact shorthand for Ref<Array<U32>>
+// &Array<U32> borrows the caller's array without copying
 fn append_in_place(items: &Array<U32>, value: U32) -> U32 {
     items.push(value)     // mutates the caller's array directly (zero copy)
 }
@@ -296,12 +296,12 @@ pub fn main() -> U32 {
               col3: 'Out-of-bounds access traps with exit code 70.',
             },
             {
-              col1: '&Array<T> / Ref<Array<T>>',
-              col2: 'Checked borrow created with `&arr` (or auto-borrowed via dot-call). `&T` lowers identically to `Ref<T>` in every type position.',
+              col1: '&Array<T>',
+              col2: 'Checked borrow created with `&arr` (or auto-borrowed via dot-call). `&T` lowers identically to `&T` in every type position.',
               col3: 'Using a borrow after its frame returns traps with exit code 70.',
             },
             {
-              col1: '&T / Ref<T>',
+              col1: '&T / &T',
               col2: 'Generational handle to one element via `&arr[i]` (`ref_get` / `ref_set`).',
               col3: 'Survives array growth; traps with exit code 70 if used after its frame returns.',
             },
@@ -355,7 +355,7 @@ fn pack_pair(lo: U32, hi: U32) -> U64 {
         id: 'method-calls',
         heading: 'Type-namespaced methods and dot chains',
         paragraphs: [
-          'Declare functions inside a type namespace (`fn Vec2::translate(...)`) or as free functions, and call them positionally or with dot syntax (`v.translate(...)`). Method lookup checks `Type::method` first, automatically aliases `T` ↔ `&T` (`Ref<T>`) receivers on arrays and element refs, and lets chains span multiple lines without parentheses. Transparent `type` aliases (such as `HashMap` or `Flags`) use explicit `Alias::method(...)` qualification.',
+          'Declare functions inside a type namespace (`fn Vec2::translate(...)`) or as free functions, and call them positionally or with dot syntax (`v.translate(...)`). Method lookup checks `Type::method` first, automatically aliases `T` ↔ `&T` (`&T`) receivers on arrays and element refs, and lets chains span multiple lines without parentheses. Transparent `type` aliases (such as `HashMap` or `Flags`) use explicit `Alias::method(...)` qualification.',
         ],
         code: {
           filename: 'dot_calls.dew',
@@ -827,7 +827,7 @@ export fn concat_greeting(name: String) -> String {
         raw_write::<U32>(base, u32_from_usize_trunc(total))
         raw_mem_copy(out, str_ptr(PREFIX), p_len)
         raw_mem_copy(out + p_len, str_ptr(name), n_len)
-        raw_write::<U8>(out + p_len + n_len, u8_from_u32_trunc('!'))
+        raw_write::<U8>(out + p_len + n_len, b'!')
         raw_write::<U8>(out + total, 0u8)
         str_from_ptr(out)
     }

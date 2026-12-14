@@ -21,18 +21,18 @@ Pass `--no-auto-stdlib` to opt out of symbol-based auto-resolution, or set `DEW_
 
 The machine-readable module and symbol table lives in `stdlib/manifest.json` (generated and checked with `python3 scripts/generate_stdlib_manifest.py --check` or `just check-stdlib-manifest`).
 
-Most stdlib modules (54 of 55 auto-resolved modules) also provide type-namespaced functions and methods (e.g. `Array::reverse`, `String::starts_with`, `Option::unwrap_or`, `F64::sqrt`, `F32::parse`, `Duration::from_secs`, `Instant::now`, `OpenFlags::write`, `ProcFlags::none`, `ByteSpan::new`, `Crc32::new`, `Fnv1a64::new`, `Adler32::new`, `SplitMix64::new`, `ParsedUrl::parse`, `Command::new`, `BinBuf::new`, `BinReader::new`, `PathBuf::new`, `LineScanner::new`, `CsvReader::default`, `CsvWriter::default`, `Utf8Iter::new`, `HeaderIter::new`, `JsonDoc::parse`, `Base64::encode`, `Hex::encode`, `Env::exe`, `Platform::os`, `Glob::matches`, `Uuid::parse`, `HashMap::new`, `Flags::new`, `YamlDoc::parse`, `TomlDoc::parse`, `Fmt::bytes`, `Logger::default`, `Regex::compile`, `Diff::lines`, `Stats::mean`) alongside the classic free-function APIs. Concrete `struct`/`enum`/`pub opaque` types support dot-call syntax (`file.read(...)`, `uuid.format(&out)`, `d.as_secs()`, `flags.create().truncate()`, `w.write_u32_le(...)`, `p.push("src")`, `logger.format_into(...)`, `op.is_insert()`) with automatic `T` ↔ `Ref<T>` value/ref aliasing, while transparent `type` aliases (`HashMap`, `Flags`, `Reader`, `SplitMix64`, `YamlDoc`, `TomlDoc`) require explicit `Type::method(...)` qualification. Auto-resolution in `dew` and the LSP triggers on qualified `Type::method` calls and stdlib-declared type names; bare dot-calls on prelude/built-in types (such as `xs.reverse()` or `opt.unwrap_or(...)`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
+Most stdlib modules (54 of 55 auto-resolved modules) also provide type-namespaced functions and methods (e.g. `Array::reverse`, `String::starts_with`, `Option::unwrap_or`, `F64::sqrt`, `F32::parse`, `Duration::from_secs`, `Instant::now`, `OpenFlags::write`, `ProcFlags::none`, `ByteSpan::new`, `Crc32::new`, `Fnv1a64::new`, `Adler32::new`, `SplitMix64::new`, `ParsedUrl::parse`, `Command::new`, `BinBuf::new`, `BinReader::new`, `PathBuf::new`, `LineScanner::new`, `CsvReader::default`, `CsvWriter::default`, `Utf8Iter::new`, `HeaderIter::new`, `JsonDoc::parse`, `Base64::encode`, `Hex::encode`, `Env::exe`, `Platform::os`, `Glob::matches`, `Uuid::parse`, `HashMap::new`, `Flags::new`, `YamlDoc::parse`, `TomlDoc::parse`, `Fmt::bytes`, `Logger::default`, `Regex::compile`, `Diff::lines`, `Stats::mean`) alongside the classic free-function APIs. Concrete `struct`/`enum`/`pub opaque` types support dot-call syntax (`file.read(...)`, `uuid.format(&out)`, `d.as_secs()`, `flags.create().truncate()`, `w.write_u32_le(...)`, `p.push("src")`, `logger.format_into(...)`, `op.is_insert()`) with automatic `T` ↔ `&T` value/ref aliasing, while transparent `type` aliases (`HashMap`, `Flags`, `Reader`, `SplitMix64`, `YamlDoc`, `TomlDoc`) require explicit `Type::method(...)` qualification. Auto-resolution in `dew` and the LSP triggers on qualified `Type::method` calls and stdlib-declared type names; bare dot-calls on prelude/built-in types (such as `xs.reverse()` or `opt.unwrap_or(...)`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
 
 **Nominal types vs. transparent handle aliases in `stdlib/`:**
 - **Nominal structs & thin single-value newtype enums** (`Duration`, `Instant`, `OpenFlags`, `ProcFlags`, `ByteSpan`, `DiffOp`, `Crc32`, `Fnv1a64`, `Adler32`, `BinBuf`, `BinReader`, `PathBuf`, `LineScanner`, `CsvReader`, `CsvWriter`, `Utf8Iter`, `HeaderIter`, `ParsedUrl`, `Command`, `JsonError`, `JsonDoc`, `JsonVal`, `Logger`, `LogLevel`, `LogFormat`, `RegexError`, `Uuid`, `SemVer`, `DateTimeUtc`, `Range`, `Option`, `Result`, `Ordering`, `SlotKey`, `MiniBloom`, `PhysAddr`, `VirtAddr`, `PageAddr`, `FrameId`, `DmaAddr`, `UserPtr`, `MmioPtr`, `PerCpuPtr`, `Handle`, `Ptr<t>`, `MutPtr<t>`, `NonNull<t>`, plus the 28 Wave E3 zero-copy collection/buffer/document handles below) are distinct compile-time types (thin newtypes have zero runtime overhead and zero copies) and support both `Type::method(...)` and `value.method(...)` dot-call syntax.
 - **Wave E3 zero-copy nominal handles (`pub opaque enum <Type>Handle`):** Every flat backing-array container, buffer, stream, parser, and state alias now ships a paired zero-copy thin newtype handle wrapping `&Array<T>` (`HashMapHandle`, `HashSetHandle`, `StringMapHandle`, `StringSetHandle`, `DequeHandle`, `BinaryHeapHandle`, `MaxHeapHandle`, `BitSetHandle`, `BTreeMapHandle`, `BTreeSetHandle`, `BloomFilterHandle`, `DisjointSetHandle`, `FenwickTreeHandle`, `LruCacheHandle`, `SlotMapHandle`, `InternerHandle`, `ByteTrieHandle`, `ReaderHandle`, `WriterHandle`, `ByteBufferHandle`, `StringBuilderHandle`, `StringListHandle`, `FlagsHandle`, `YamlDocHandle`, `TomlDocHandle`, `JsonStateHandle`, `Sha256StateHandle`, `SplitMix64Handle`). Obtain a handle with `<Type>::handle(&backing)` or `<Type>Handle::from_raw(&backing)`, call methods with dot syntax (`m.put(k, v)`, `r.stream_all(w)`, `ydoc.parse(&src)`), and drop back to `&Array<T>` via `h.as_raw()` with zero `object.copy`.
 - **Intentionally transparent `type` aliases** erase to their underlying type so callers retain direct operator or flat checked-array compatibility:
   - Integer lane aliases: `Swar32 = U32` and `Swar64 = U64` (`swar.dew`), kept transparent so bitwise/arithmetic operators work directly without unwrapping.
-  - Owned backing-array aliases (`HashMap`, `HashSet`, `StringMap`, `StringSet`, `Deque`, `BinaryHeap`, `MaxHeap`, `BitSet`, `BTreeMap`, `BTreeSet`, `BloomFilter`, `DisjointSet`, `FenwickTree`, `LruCache`, `SlotMap`, `Interner`, `ByteTrie`, `JsonState`, `Sha256State`, `SplitMix64`, `Reader`, `Writer`, `ByteBuffer`, `StringBuilder`, `StringList`, `Flags`, `YamlDoc`, `TomlDoc`) and their `Ref<Array<...>>` view aliases (`Arena`, `BTree`, `Bits`, `Bloom`, `Dsu`, `Fenwick`, `Heap`, `Lru`, `Ring`, `SymbolTable`, `Table`, `Trie`). Keep using explicit `HashMap::put(&m, k, v)` or free functions on raw storage, or wrap `&m` in `<Type>::handle(&m)` for compile-time nominal type safety and dot-call syntax.
+  - Owned backing-array aliases (`HashMap`, `HashSet`, `StringMap`, `StringSet`, `Deque`, `BinaryHeap`, `MaxHeap`, `BitSet`, `BTreeMap`, `BTreeSet`, `BloomFilter`, `DisjointSet`, `FenwickTree`, `LruCache`, `SlotMap`, `Interner`, `ByteTrie`, `JsonState`, `Sha256State`, `SplitMix64`, `Reader`, `Writer`, `ByteBuffer`, `StringBuilder`, `StringList`, `Flags`, `YamlDoc`, `TomlDoc`) and their `&Array<...>` view aliases (`Arena`, `BTree`, `Bits`, `Bloom`, `Dsu`, `Fenwick`, `Heap`, `Lru`, `Ring`, `SymbolTable`, `Table`, `Trie`). Keep using explicit `HashMap::put(&m, k, v)` or free functions on raw storage, or wrap `&m` in `<Type>::handle(&m)` for compile-time nominal type safety and dot-call syntax.
 
 ## First shelf
 
-- `numbers.dew`: checked whole-string and `Ref<Array<U8>>`/slice parsers,
+- `numbers.dew`: checked whole-string and `&Array<U8>`/slice parsers,
   0-ULP exact Eisel-Lemire + BigInt `F64`/`F32` parsers (`parse_f64*`,
   `parse_f32*`), Ryu shortest-round-trip float formatters
   (`append_f64_decimal`, `append_f32_decimal`, `append_f64_fixed`), zero-temp-alloc
@@ -40,11 +40,11 @@ Most stdlib modules (54 of 55 auto-resolved modules) also provide type-namespace
   (`U8`/`I8`/`U16`/`I16`/`U32`/`I32`/`U64`/`I64`), checked/saturating integer
   arithmetic, and `u64_mul_hi`.
 - `option.dew`: an optional explicit declaration of the prelude's `Option<T>`.
-- `arrays.dew`: by-reference (`&Array<t>` / `Ref<Array<t>>`) extend, repeat, fill, copy,
+- `arrays.dew`: by-reference (`&Array<t>`) extend, repeat, fill, copy,
   range-copy, reverse, scalar linear search, and `truncate`/`clear`/`pop`/
   `swap_remove`/`reserve` helpers for growable integer and native `F32`/`F64`
   arrays (with `Array::*` methods).
-- `bytes.dew`: immutable `String` and zero-copy `Ref<Array<U8>>`/slice equality,
+- `bytes.dew`: immutable `String` and zero-copy `&Array<U8>`/slice equality,
   ordering, case-insensitive comparison, prefix/suffix/search (`bytes_buf_find`,
   `bytes_rfind_byte`, `bytes_strip_prefix`, `bytes_strip_suffix`), thin newtype
   `ByteSpan` packing `(start, end)`, ASCII classification and case folding,
@@ -128,7 +128,7 @@ Most stdlib modules (54 of 55 auto-resolved modules) also provide type-namespace
 
 Parsers return `Option<T>` and reject empty strings, signs without digits,
 non-decimal bytes, and overflow. Formatting, mutation, and append helpers return
-the resulting array length. They take `Ref<Array<T>>` when mutation must be
+the resulting array length. They take `&Array<T>` when mutation must be
 visible because ordinary array arguments are copied by value.
 
 Run `just check-stdlib` to compile the joined fixture for Linux x86-64 and Wasm,
@@ -283,7 +283,7 @@ and `http_resolve_location`.
 `random.dew` supplies the deterministic SplitMix64 sequence via either the
 stateful `SplitMix64` handle (`SplitMix64::new`, `next_u64`, `next_u32`,
 `bounded`, `bounded_u64`, `next_bool`, `next_f64`, `fill_bytes`,
-`shuffle_u32`, `shuffle_u64`) or the classic `Ref<U64>` free functions
+`shuffle_u32`, `shuffle_u64`) or the classic `&U64` free functions
 (`random_seed`, `random_next_u64`, `random_next_u32`, `random_bounded`,
 `random_u64_bounded`, `random_bool`, `random_f64`, `random_fill_bytes`,
 `random_shuffle_u32`/`random_shuffle_u64`).

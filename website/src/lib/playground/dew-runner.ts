@@ -133,7 +133,7 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
     if (!rec) throw new DewRuntimeTrap('invalid array borrow handle');
     const slot = slots[rec.slot];
     if (!slot || !slot.live || slot.gen !== rec.gen) {
-      throw new DewRuntimeTrap('dangling Ref<Array<T>> borrow (slot reclaimed)');
+      throw new DewRuntimeTrap('dangling &Array<T> borrow (slot reclaimed)');
     }
     return slot;
   }
@@ -143,7 +143,7 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
     if (!rec) throw new DewRuntimeTrap('invalid element reference handle');
     const slot = slots[rec.slot];
     if (!slot || !slot.live || slot.gen !== rec.gen) {
-      throw new DewRuntimeTrap('dangling Ref<T> handle (generation mismatch)');
+      throw new DewRuntimeTrap('dangling &T handle (generation mismatch)');
     }
     return { slot, index: rec.index };
   }
