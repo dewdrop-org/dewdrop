@@ -747,6 +747,9 @@ recursive fn expression(bounds: U64, mode: U32, nesting_mode: U32, module: Words
             if byte_sequence(tape[u32_low(lhs) + 6]) {
                 if borrowing { return expression_error(at); }
                 lhs = byte_index(u32_pair(end, limit), nesting + 1, module, owners, tape);
+            } else if tape[u32_low(lhs) + 6] == TY_STR_VIEW {
+                if borrowing { return expression_error(at); }
+                lhs = span_index(u32_pair(end, limit), nesting + 1, module, owners, tape);
             } else if fixed_array(tape[u32_low(lhs) + 6]) {
                 if borrowing { return expression_error(at); }
                 lhs = fixed_array_index(u32_pair(end, limit), nesting + 1, module, owners, tape);
@@ -774,6 +777,17 @@ recursive fn expression(bounds: U64, mode: U32, nesting_mode: U32, module: Words
                 (after_tag == 40 || (after_tag == 58 && u32_high(following) - u32_low(following) == 2 &&
                  source_byte(u32_high(following) - 1) == 58));
             let owner_ty = tape[u32_low(lhs) + 6];
+            if can_coerce_to_str_view(owner_ty) && call_next && after_tag == 40 &&
+                is_slice_spelling(u32_low(field), u32_high(field)) {
+                lhs = parse_slice_call(u32_pair(u32_high(following), limit), nesting + 1, module, owners, tape);
+                if u32_high(lhs) == 4294967295u32 { return lhs; }
+                continue;
+            }
+            if owner_ty == TY_STR_VIEW && !call_next {
+                lhs = span_member(field, limit, nesting + 1, module, owners, tape);
+                if u32_high(lhs) == 4294967295u32 { return lhs; }
+                continue;
+            }
             let arr_builtin_member = (owned_array(owner_ty) || array_view(owner_ty)) &&
                 (!call_next || (after_tag == 40 && is_push_spelling(u32_low(field), u32_high(field)) &&
                     find_ns_fn_str(module, "Array", u32_low(field), u32_high(field)) == 0));
@@ -811,9 +825,17 @@ recursive fn expression(bounds: U64, mode: U32, nesting_mode: U32, module: Words
                 let ty = module[member + 2];
                 let rhs = expression(u32_pair(u32_high(following), limit), pack_expression_mode(module, 1, ty), nesting + 1, module, caller, tape);
                 if u32_high(rhs) == 4294967295u32 { return rhs; }
-                let value = u32_low(rhs);
+                let value_raw = u32_low(rhs);
+                var value = value_raw;
+                if value > 1 && repr_type(module, ty) == TY_STR_VIEW && tape[value + 6] != ty && can_coerce_to_str_view(tape[value + 6]) {
+                    value = coerce_to_str_view(tape, module, caller, value);
+                    if ty != TY_STR_VIEW { value = rebrand_value(tape, value, ty); }
+                }
                 if value <= 1 || tape[value + 6] != ty {
                     return expression_diagnostic(module, u32_high(following), 0, 214);
+                }
+                if nominal_ref(raw_owner_ty) && !ref_is_local(tape, owner) && value_has_local_span(tape, value) {
+                    return expression_diagnostic(module, u32_low(field), u32_high(field), DIAG_STR_VIEW_ESCAPE);
                 }
                 write_record_field(module, tape, owner, member, value, caller);
                 return u32_pair(1, u32_high(rhs));
@@ -948,6 +970,9 @@ fn is_push_spelling(first: U32, stop: U32) -> Bool {
 fn coerce_method_receiver(tape: Words, module: Words, caller: U32, receiver: U32, expected: U32) -> U32 {
     let actual = tape[receiver + 6];
     if actual == expected { return receiver; }
+    if expected == TY_STR_VIEW && can_coerce_to_str_view(actual) {
+        return coerce_to_str_view(tape, module, caller, receiver);
+    }
     if owned_array(actual) && array_view(expected) && open_view_type(expected) == actual {
         return runtime_one(tape, SVC_ARRAY_BORROW, receiver, expected);
     }
@@ -970,6 +995,7 @@ fn coerce_method_receiver(tape: Words, module: Words, caller: U32, receiver: U32
 
 fn can_coerce_method_receiver(actual: U32, expected: U32) -> Bool {
     if actual == expected { return true; }
+    if expected == TY_STR_VIEW && can_coerce_to_str_view(actual) { return true; }
     if owned_array(actual) && array_view(expected) && open_view_type(expected) == actual { return true; }
     if array_view(actual) && owned_array(expected) && open_view_type(actual) == expected { return true; }
     if nominal_type(actual) && nominal_ref(expected) && nominal_ref_target(expected) == actual { return true; }
@@ -1006,7 +1032,8 @@ fn dot_invocation(name: Token, mode: U64, nesting: U32, module: Words, owners: U
         if module[callee + MOD_FN_ARITY] == 0 {
             return diagnose_dot_zero_arity(module, callee, u32_low(name), u32_high(name));
         }
-        let expected0 = parameter_type(module, callee, 0);
+        let span_mask0 = fn_span_param_mask(module, callee);
+        let expected0 = if (span_mask0 & 1u32) != 0 { TY_STR_VIEW } else { parameter_type(module, callee, 0) };
         if !can_coerce_method_receiver(tape[receiver + 6], expected0) {
             return diagnose_dot_receiver_mismatch(module, callee, tape[receiver + 6], expected0, u32_low(name), u32_high(name));
         }
@@ -1020,34 +1047,67 @@ fn invocation(bounds: U64, nesting: U32, module: Words, routines: U64, tape: Wor
     let callee = u32_high(routines);
     let limit = u32_high(bounds);
     let arity = module[callee + MOD_FN_ARITY];
+    let span_mask = fn_span_param_mask(module, callee);
     var cursor = u32_low(bounds);
     var first = 0u32;
     var last = 0u32;
     var count = 0u32;
+    var any_local_arg = false;
     if receiver != 0 {
         if arity == 0 {
             return expression_diagnostic(module, cursor, 0, 220);
         }
-        let coerced = coerce_method_receiver(tape, module, caller, receiver, parameter_type(module, callee, 0));
-        if coerced == 0 {
-            return expression_diagnostic(module, cursor, 0, 215);
+        if (span_mask & 1u32) != 0 {
+            let coerced = coerce_method_receiver(tape, module, caller, receiver, TY_STR_VIEW);
+            if coerced == 0 { return expression_diagnostic(module, cursor, 0, 215); }
+            if span_is_local(tape, coerced) { any_local_arg = true; }
+            let p_link = value_node(tape, OP_ARG_LINK, span_ptr(tape, coerced), 0, 0);
+            let l_link = value_node(tape, OP_ARG_LINK, span_len(tape, coerced), 0, 0);
+            tape[p_link + 2] = l_link;
+            first = p_link;
+            last = l_link;
+            count = 2;
+        } else {
+            let coerced = coerce_method_receiver(tape, module, caller, receiver, parameter_type(module, callee, 0));
+            if coerced == 0 {
+                return expression_diagnostic(module, cursor, 0, 215);
+            }
+            if str_view_borrow_is_local(tape, coerced) { any_local_arg = true; }
+            first = value_node(tape, OP_ARG_LINK, coerced, 0, 0);
+            last = first;
+            count = 1;
         }
-        first = value_node(tape, OP_ARG_LINK, coerced, 0, 0);
-        last = first;
-        count = 1;
     }
     while count < arity {
-        let expected = parameter_type(module, callee, count);
+        let is_span_arg = (span_mask & (1u32 << count)) != 0;
+        let expected = if is_span_arg { TY_STR_VIEW } else { parameter_type(module, callee, count) };
         let argument = expression(u32_pair(cursor, limit), pack_expression_mode(module, 1, expected), (nesting + 1) | EXPR_SOFT, module, caller, tape);
         if u32_high(argument) == U32_MAX { return argument; }
-        if u32_low(argument) <= 1 || tape[u32_low(argument) + 6] != expected {
-            return expression_diagnostic(module, cursor, 0, 215);
+        var arg_node = u32_low(argument);
+        if is_span_arg {
+            if arg_node <= 1 || !can_coerce_to_str_view(tape[arg_node + 6]) {
+                return expression_diagnostic(module, cursor, 0, 215);
+            }
+            arg_node = coerce_to_str_view(tape, module, caller, arg_node);
+            if span_is_local(tape, arg_node) { any_local_arg = true; }
+            let p_link = value_node(tape, OP_ARG_LINK, span_ptr(tape, arg_node), 0, 0);
+            let l_link = value_node(tape, OP_ARG_LINK, span_len(tape, arg_node), 0, 0);
+            tape[p_link + 2] = l_link;
+            if first == 0 { first = p_link; }
+            else { tape[last + 2] = p_link; }
+            last = l_link;
+            count = count + 2;
+        } else {
+            if arg_node <= 1 || tape[arg_node + 6] != expected {
+                return expression_diagnostic(module, cursor, 0, 215);
+            }
+            if str_view_borrow_is_local(tape, arg_node) { any_local_arg = true; }
+            let item = value_node(tape, OP_ARG_LINK, arg_node, 0, 0);
+            if first == 0 { first = item; }
+            else { tape[last + 2] = item; }
+            last = item;
+            count = count + 1;
         }
-        let item = value_node(tape, OP_ARG_LINK, u32_low(argument), 0, 0);
-        if first == 0 { first = item; }
-        else { tape[last + 2] = item; }
-        last = item;
-        count = count + 1;
         cursor = u32_high(argument);
         if count < arity {
             let separator = scan_range(cursor, limit);
@@ -1058,14 +1118,17 @@ fn invocation(bounds: U64, nesting: U32, module: Words, routines: U64, tape: Wor
             cursor = u32_high(separator);
         }
     }
+    let packed_last = last | (if any_local_arg { U32_SIGN_BIT } else { 0u32 });
     let close = scan_range(cursor, limit);
     let closing_tag = range_tag(u32_low(close), u32_high(close));
-    if closing_tag == 41 { return lower_call(tape, module, routines, u32_pair(first, last), close); }
-    let explicit_args = if receiver != 0 { arity - 1 } else { arity };
+    if closing_tag == 41 { return lower_call(tape, module, routines, u32_pair(first, packed_last), close); }
+    let explicit_args = if receiver != 0 {
+        arity - (if (span_mask & 1u32) != 0 { 2u32 } else { 1u32 })
+    } else { arity };
     if explicit_args != 0 && closing_tag == 44 {
         let after_comma = scan_range(u32_high(close), limit);
         if range_tag(u32_low(after_comma), u32_high(after_comma)) == 41 {
-            return lower_call(tape, module, routines, u32_pair(first, last), after_comma);
+            return lower_call(tape, module, routines, u32_pair(first, packed_last), after_comma);
         }
     }
     expression_diagnostic(module, u32_low(close), u32_high(close), 220)
@@ -2350,8 +2413,11 @@ fn lower_call(tape: Words, module: Words, routines: U64, arguments: U64, close: 
         }
     }
     let aggregate = is_aggregate_repr(module, ty);
+    let is_span_ret = repr_type(module, ty) == TY_STR_VIEW;
     let copy_args = module[callee + MOD_FN_FULL_PARAMS] != 0;
     var first = u32_low(arguments);
+    let last_arg = u32_high(arguments) & U32_LOW31_MASK;
+    let has_local_arg = (u32_high(arguments) & U32_SIGN_BIT) != 0;
     // Eager evaluation exposes useful summaries for nearby callees. At a deep
     // forward chain, defer the unseen tail to the module worklist instead of
     // rejecting otherwise valid source based on declaration order.
@@ -2400,14 +2466,14 @@ fn lower_call(tape: Words, module: Words, routines: U64, arguments: U64, close: 
             if track_inline { debug_row(tape, 14, u32_low(close), u32_high(close), callee, 0); }
             return u32_pair(inlined, u32_high(close));
         }
-        if (summary & MOD_EFFECT_INLINE_CANDIDATE) != 0 && module[callee + MOD_FN_BODY_STORE] != 0 && inline_can_accept_args(tape, first) && !callee_has_owned_array(module, callee) {
+        if !is_span_ret && (summary & MOD_EFFECT_INLINE_CANDIDATE) != 0 && module[callee + MOD_FN_BODY_STORE] != 0 && inline_can_accept_args(tape, first) && !callee_has_owned_array(module, callee) {
             let track_inline = debug_tape_enabled(tape) && !debug_tape_preserved(tape);
             let mark = tape.length;
             if aggregate {
                 let agg_dest = allocate_aggregate(tape, module, caller, ty);
                 let arg_link = value_node(tape, OP_ARG_LINK, agg_dest, 0, 0);
                 if first == 0 { first = arg_link; }
-                else { tape[u32_high(arguments) + 2] = arg_link; }
+                else { tape[last_arg + 2] = arg_link; }
             }
             let dbg_mark = tape.length;
             if track_inline { debug_row(tape, 13, u32_low(close), u32_high(close), callee, 0); }
@@ -2425,6 +2491,7 @@ fn lower_call(tape: Words, module: Words, routines: U64, arguments: U64, close: 
     let omitted = omitted_parameters(module, callee);
     if omitted != 0 { first = retain_call_arguments(tape, first, omitted); }
     var result = 0u32;
+    var span_mark = 0u32;
     let fs_sret_call = wasm_freestanding_sret_type(module, ty);
     if fs_sret_call {
         let lay = native_type_layout(module, ty, 0);
@@ -2432,11 +2499,18 @@ fn lower_call(tape: Words, module: Words, routines: U64, arguments: U64, close: 
         result = rebrand_value(tape, make_stack_alloca(tape, module, lay, false), ty);
         let argument = value_node(tape, OP_ARG_LINK, result, first, 0);
         first = argument;
+    } else if is_span_ret {
+        span_mark = value_node(tape, OP_SCRATCH_MARK, 0, 0, TY_U32);
+        use_runtime(module, caller, 64 | 512);
+        result = value_node(tape, OP_OBJECT_ALLOC, span_words(module), 0, ty);
+        let argument = value_node(tape, OP_ARG_LINK, result, 0, 0);
+        if first == 0 { first = argument; }
+        else { tape[last_arg + 2] = argument; }
     } else if aggregate {
         result = allocate_aggregate(tape, module, caller, ty);
         let argument = value_node(tape, OP_ARG_LINK, result, 0, 0);
         if first == 0 { first = argument; }
-        else { tape[u32_high(arguments) + 2] = argument; }
+        else { tape[last_arg + 2] = argument; }
     }
     // A trimmed signature contains only scalar parameters. Its argument
     // links already describe the compact ABI, with no aggregate copies.
@@ -2449,6 +2523,12 @@ fn lower_call(tape: Words, module: Words, routines: U64, arguments: U64, close: 
     if vector_type(repr_type(module, ty)) { tape[6] = tape[6] | TAPE_FLAG_VECTOR; }
     if mark != 0 { value_node(tape, OP_SCRATCH_RESTORE, mark, 0, 0); }
     tape[2] = call; // last call in the scope anchor
+    if is_span_ret {
+        let loaded = load_inline_words(module, tape, result, 0, TY_STR_VIEW, OP_OBJECT_LOAD);
+        if has_local_arg { tape[loaded + 3] = 1; }
+        value_node(tape, OP_SCRATCH_RESTORE, span_mark, 0, 0);
+        return u32_pair(rebrand_value(tape, loaded, ty), u32_high(close));
+    }
     if aggregate { return u32_pair(result, u32_high(close)); }
     if void_call { return u32_pair(rebrand_value(tape, constant_node(tape, TY_UNIT, 0u64), ty), u32_high(close)); }
     let state = module[callee + MOD_FN_STATE];
