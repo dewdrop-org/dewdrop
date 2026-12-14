@@ -189,10 +189,10 @@ let total = Vec2::new(10, 12)
 Method resolution and **value/ref aliasing** rules:
 - **Type namespace first:** `receiver.method(args...)` checks `Type::method` on the receiver's type namespace first (unwrapping `&T` and `&Array<T>` to `T`/`Array`), then falls back to a free function `method`. Type-namespaced methods never collide with free functions or identically named methods on other types.
 - **Automatic `T` ↔ `&T` receiver aliasing:** Exact receiver matches win first; otherwise:
-  - An owned `Array<T>` receiver auto-borrows to `&Array<T>` (so `items.append_in_place(3)` works without `&items`).
-  - A borrowed `&Array<T>` receiver opens to `Array<T>` (keeping by-value copy semantics).
+  - An owned `Array<T>`, checked `struct`, or borrowable thin newtype receiver (such as `HashMap`, `BitSet`, `Flags`, or `BinBuf`) auto-borrows to `&T` with zero copy (so `m.put(k, v)` and `items.append_in_place(3)` work without `&m` / `&items`).
+  - A borrowed `&Array<T>`, `&Struct`, or `&Newtype` receiver opens to `T` (keeping by-value copy semantics).
   - An element reference `&T` receiver dereferences to `T`.
-- **Transparent `type` aliases:** Aliases such as `type HashMap = Array<U64>` or `type Flags = Array<U8>` erase to their underlying type during type resolution—call their namespaced functions with explicit qualification (`Flags::new(...)`, `Flags::parse(&cli)`, `HashMap::put(&m, k, v)`), while dot-calls dispatch on the underlying type (`Array`).
+- **Transparent `type` aliases:** User-defined transparent aliases such as `type Scores = Array<U64>` erase to their underlying type during type resolution—call their namespaced functions with explicit qualification (`Scores::total(&s)`), while dot-calls dispatch on the underlying type (`Array`). When you want nominal type safety and dot-method dispatch with zero runtime overhead, wrap the representation in a `pub opaque enum` thin newtype (as the standard library does for every array-backed type).
 - **Built-in `.push`:** On growable arrays and views, built-in `items.push(item)` is used unless a user-defined `fn Array::push` is declared in scope.
 - **Multi-line chains:** Member and method chains starting with `.` may continue across lines without extra parentheses. The receiver always evaluates before the remaining arguments.
 

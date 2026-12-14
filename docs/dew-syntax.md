@@ -1090,13 +1090,16 @@ methods on other types, but they may not share a name with a variant on the
 same `enum` or collide with a free function sharing the mangled ABI name
 `Type__name`.
 
-Transparent `type` aliases (such as `type Handle = U64` or `type HashMap = Array<U64>`)
+Transparent `type` aliases (such as `type Handle = U64` or `type Scores = Array<U64>`)
 erase to their underlying type during type resolution: their namespaced
 functions are called with explicit qualification (`Handle::foo(h)`,
-`HashMap::put(&m, k, v)`), while dot-call syntax (`h.foo()`, `m.put(...)`)
+`Scores::total(&s)`), while dot-call syntax (`h.foo()`, `s.push(...)`)
 dispatches on the underlying resolved type (`U64` or `Array`). When nominal
-dot-method dispatch is desired without runtime overhead, wrap the underlying
-type in a thin single-value newtype enum (`enum Handle { Handle(U64) }`).
+dot-method dispatch is desired without runtime overhead—as used across Dew's
+standard library for array-backed containers (`HashMap`, `BitSet`, `Flags`,
+`BinBuf`, `Reader`, `Writer`, etc.)—wrap the underlying type in a thin
+single-value newtype enum (`pub opaque enum Handle { Handle(U64) }` or
+`pub opaque enum HashMap { HashMap(Array<U64>) }`).
 
 When calling `receiver.method(args...)` (or `receiver.method::<T>(args...)`):
 1. The compiler looks up `Type::method` on the receiver's type namespace first

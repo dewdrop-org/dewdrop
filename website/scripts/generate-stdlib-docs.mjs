@@ -107,23 +107,23 @@ const MODULE_META = {
   },
   buffers: {
     category: 'Bytes, Strings & Text',
-    summary: 'Growable `ByteBuffer` and UTF-8 `StringBuilder` helpers with zero-copy `ByteBufferHandle` and `StringBuilderHandle`.',
-    details: 'Ergonomic byte and string assembly over `Array<U8>` backing storage. Supports capacity reservation, byte/slice appends, ASCII prefix scanning, and UTF-8 validated finishing into destination buffers.',
+    summary: 'Opaque growable `ByteBuffer` and UTF-8 `StringBuilder` newtypes with dot-call methods and `.as_bytes()` / `.as_view()` views.',
+    details: 'Ergonomic byte and string assembly via opaque thin newtypes wrapping `Array<U8>`. Supports capacity reservation, byte/slice appends, ASCII prefix scanning, `.as_bytes()` / `.as_view()` zero-copy access, and UTF-8 validated finishing.',
   },
   binbuf: {
     category: 'Bytes, Strings & Text',
-    summary: 'Typed little/big-endian binary buffer writer (`BinBuf`), backpatcher, cursor reader (`BinReader`), and LEB128 varints.',
-    details: 'Portable binary serialization and deserialization over `Array<U8>`. Provides thin newtypes `BinBuf` and `BinReader` for aligned writes, LE/BE integer and IEEE-754 float codecs, in-place backpatching, ULEB128/SLEB128 varints, and bulk numeric array encoding.',
+    summary: 'Opaque typed little/big-endian binary writer (`BinBuf`), backpatcher, cursor reader (`BinReader`), and LEB128 varints.',
+    details: 'Portable binary serialization and deserialization via owned opaque thin newtypes `BinBuf` and `BinReader`. Supports aligned writes, LE/BE integer and IEEE-754 float codecs, in-place backpatching, ULEB128/SLEB128 varints, bulk numeric array encoding, and `.as_bytes()` access.',
   },
   strlist: {
     category: 'Bytes, Strings & Text',
-    summary: 'Single-slot NUL-separated `StringList` container with zero-copy `StringListHandle`, search, and sorting.',
-    details: 'Packs arbitrary numbers of strings into a single `Array<U8>` scratch slot separated by NUL bytes, avoiding per-string array allocations while supporting indexed lookup, containment checks, and lexicographic sorting.',
+    summary: 'Single-slot NUL-separated opaque `StringList` container with dot-call methods, search, and sorting.',
+    details: 'Packs arbitrary numbers of strings into a single opaque `Array<U8>` scratch slot separated by NUL bytes, avoiding per-string array allocations while supporting indexed lookup, containment checks, and lexicographic sorting via `StringList` methods.',
   },
   regex: {
     category: 'Bytes, Strings & Text',
-    summary: 'Linear-time Thompson NFA / PikeVM regular expression compiler, matcher, finder, and replacer (zero backtracking / ReDoS-safe).',
-    details: 'Compiles regular expressions into a bounded flat `Array<U32>` bytecode program and executes in guaranteed linear time with zero recursion. Supports literals, `.`, `^`/`$`, escapes, character classes, groups, alternation, greedy/lazy `*`/`+`/`?`, and bounded `{m,n}` quantifiers.',
+    summary: 'Linear-time Thompson NFA / PikeVM opaque `Regex` compiler, matcher, finder, and replacer (zero backtracking / ReDoS-safe).',
+    details: 'Compiles regular expressions into an opaque `Regex` wrapping a bounded flat `Array<U32>` bytecode program (`Regex::new()`, `re.compile(...)`) and executes in guaranteed linear time with zero recursion. Supports literals, `.`, `^`/`$`, escapes, character classes, groups, alternation, greedy/lazy `*`/`+`/`?`, and bounded `{m,n}` quantifiers.',
   },
   diff: {
     category: 'Bytes, Strings & Text',
@@ -149,58 +149,58 @@ const MODULE_META = {
   },
   hash: {
     category: 'Collections & Data Structures',
-    summary: 'Swiss-SWAR 8-way parallel open-addressed `HashMap`, `HashSet`, `StringMap`, and `StringSet` with nominal `*Handle` wrappers.',
-    details: 'Single-slot `Array<U64>` hash tables backed by freestanding SWAR runtime kernels (87.5% max load factor, in-place rehashing, packed 1B/byte string pool, register fast path for ≤16-byte string keys). Use `HashMap::handle(&m)` for zero-copy dot-call syntax.',
+    summary: 'Swiss-SWAR 8-way parallel open-addressed opaque `HashMap`, `HashSet`, `StringMap`, and `StringSet` newtypes.',
+    details: 'Single-slot opaque `Array<U64>` hash tables backed by freestanding SWAR runtime kernels (87.5% max load factor, in-place rehashing, packed 1B/byte string pool, register fast path for ≤16-byte string keys) with static constructors (`HashMap::new()`) and dot-call methods.',
   },
   deque: {
     category: 'Collections & Data Structures',
-    summary: 'Growable circular ring-buffer `Deque` for `U64` values with `O(1)` front/back push/pop, rotation, and `DequeHandle`.',
-    details: 'Stores an entire circular deque in one `Array<U64>` scratch slot with in-place power-of-two growth, indexed access (`deque_get`/`deque_set`), `Option`-returning pop/peek operations, and left/right rotation.',
+    summary: 'Growable circular ring-buffer opaque `Deque` for `U64` values with `O(1)` front/back push/pop and rotation.',
+    details: 'Stores an entire circular deque in one opaque `Array<U64>` scratch slot with in-place power-of-two growth, indexed access (`dq.get`/`dq.set`), `Option`-returning pop/peek operations, and left/right rotation.',
   },
   heap: {
     category: 'Collections & Data Structures',
-    summary: 'Cache-friendly 4-ary `BinaryHeap` (min-heap) and `MaxHeap` over `U64` with `O(N)` Floyd heapify and nominal handles.',
-    details: 'Four-ary priority queues backed by freestanding runtime kernels supporting `O(N)` bottom-up construction (`from_array`), `push_pop`, `replace`, and both fallback and `Option<U64>` pop/peek APIs.',
+    summary: 'Cache-friendly 4-ary opaque `BinaryHeap` (min-heap) and `MaxHeap` over `U64` with `O(N)` Floyd heapify.',
+    details: 'Four-ary priority queues backed by freestanding runtime kernels supporting `O(N)` bottom-up construction (`BinaryHeap::from_array` / `MaxHeap::from_array`), `push_pop`, `replace`, and both fallback and `Option<U64>` pop/peek methods.',
   },
   btree: {
     category: 'Collections & Data Structures',
-    summary: 'Flat-pool order-16 `BTreeMap` and `BTreeSet` supporting ordered min/max, lower/upper bounds, and `Bound<U64>` range scans.',
-    details: 'Iterative, recursion-free B-tree (15 keys per node) stored inside a single `Array<U64>` slot with top-down splits, borrows/merges, node recycling, ordered iteration, and `BTreeMapHandle`/`BTreeSetHandle` wrappers.',
+    summary: 'Flat-pool order-16 opaque `BTreeMap` and `BTreeSet` supporting ordered min/max, lower/upper bounds, and `Bound<U64>` range scans.',
+    details: 'Iterative, recursion-free B-tree (15 keys per node) stored inside a single opaque `Array<U64>` slot with top-down splits, borrows/merges, node recycling, ordered iteration, and dot-call methods.',
   },
   bitset: {
     category: 'Collections & Data Structures',
-    summary: '64-bit word-packed `BitSet` with 128-bit SIMD bulk set algebra (`and`/`or`/`xor`/`and_not`), SWAR popcount, and sparse iteration.',
+    summary: '64-bit word-packed opaque `BitSet` with 128-bit SIMD bulk set algebra (`and`/`or`/`xor`/`and_not`), SWAR popcount, and sparse iteration.',
     details: 'Dense bit vector backed by runtime SIMD/SWAR kernels offering `O(1)` bit test/set/clear/toggle, bulk bitwise set operations, and `O(popcount)` set-bit iteration (`next_set`, `first_set`, `last_set`).',
   },
   arena: {
     category: 'Collections & Data Structures',
-    summary: 'Generational dense `SlotMap` returning ABA-safe opaque `SlotKey` handles with `O(1)` insert, lookup, and swap-remove.',
+    summary: 'Generational dense opaque `SlotMap` returning ABA-safe opaque `SlotKey` handles with `O(1)` insert, lookup, and swap-remove.',
     details: 'Combines dense packed storage for fast linear iteration with generation-checked `pub opaque` `SlotKey` handles that detect stale references deterministically without a garbage collector.',
   },
   lru: {
     category: 'Collections & Data Structures',
-    summary: 'Fixed-capacity `O(1)` `LruCache` (SWAR hash index + intrusive doubly-linked list) with zero post-init allocations.',
-    details: 'Predictable bounded-memory least-recently-used cache tracking `U64 -> U64` entries with `O(1)` get/put/remove, non-promoting `lru_peek`, and built-in hit/miss statistics.',
+    summary: 'Fixed-capacity `O(1)` opaque `LruCache` (SWAR hash index + intrusive doubly-linked list) with zero post-init allocations.',
+    details: 'Predictable bounded-memory least-recently-used cache tracking `U64 -> U64` entries with `O(1)` `get`/`put`/`remove`, non-promoting `.peek()`, and built-in hit/miss statistics.',
   },
   disjoint_set: {
     category: 'Collections & Data Structures',
-    summary: '`DisjointSet` (Union-Find) with iterative path-halving, union-by-size, and live component count tracking.',
-    details: 'Single-slot `Array<U64>` Union-Find structure supporting near-`O(1)` amortized `find`, `union`, `connected`, dynamic `add`, component size queries, and `reset`.',
+    summary: 'Opaque `DisjointSet` (Union-Find) with iterative path-halving, union-by-size, and live component count tracking.',
+    details: 'Single-slot opaque `Array<U64>` Union-Find structure supporting near-`O(1)` amortized `find`, `union`, `connected`, dynamic `add`, component size queries, and `reset`.',
   },
   fenwick: {
     category: 'Collections & Data Structures',
-    summary: '`FenwickTree` (Binary Indexed Tree) for `I64` with `O(N)` construction, `O(log N)` prefix/range sums, and binary-lifted lower bound.',
-    details: 'Compact prefix-sum structure supporting point updates (`add`, `set`), prefix and inclusive range queries, `O(N)` build from an array, and `O(log N)` binary-lifted `lower_bound`.',
+    summary: 'Opaque `FenwickTree` (Binary Indexed Tree) for `I64` with `O(N)` construction, `O(log N)` prefix/range sums, and binary-lifted lower bound.',
+    details: 'Compact prefix-sum structure supporting point updates (`add`, `set`), prefix and inclusive range queries, `O(N)` build from an array (`FenwickTree::from_array`), and `O(log N)` binary-lifted `lower_bound`.',
   },
   trie: {
     category: 'Collections & Data Structures',
-    summary: '`O(1)` UTF-8 string `Interner` (dense `U32` symbol IDs) and compact 24B/node `ByteTrie` with prefix and longest-prefix search.',
-    details: 'Provides two complementary text structures: `Interner` for deduplicating strings into dense integer IDs, and `ByteTrie` for exact byte-key lookup, prefix counting, and longest-prefix matching.',
+    summary: '`O(1)` opaque UTF-8 string `Interner` (dense `U32` symbol IDs) and compact 24B/node opaque `ByteTrie` with prefix and longest-prefix search.',
+    details: 'Provides two complementary opaque text structures: `Interner` for deduplicating strings into dense integer IDs, and `ByteTrie` for exact byte-key lookup, prefix counting, and longest-prefix matching.',
   },
   bloom: {
     category: 'Collections & Data Structures',
-    summary: '512-bit cache-line blocked `BloomFilter` (SIMD union) and zero-allocation 64-bit register `MiniBloom`.',
-    details: 'Probabilistic set membership testing with single-cache-line query locality (`BloomFilter`, supporting bulk SIMD `bloom_union` and false-positive tuning) alongside a register-sized `pub opaque` `MiniBloom` filter.',
+    summary: '512-bit cache-line blocked opaque `BloomFilter` (SIMD union) and zero-allocation 64-bit register `MiniBloom`.',
+    details: 'Probabilistic set membership testing with single-cache-line query locality (`BloomFilter`, supporting bulk SIMD `.union()` and false-positive tuning) alongside a register-sized `pub opaque` `MiniBloom` filter.',
   },
   sort: {
     category: 'Collections & Data Structures',
@@ -216,8 +216,8 @@ const MODULE_META = {
   // I/O, Files & OS
   io: {
     category: 'I/O, Files & OS',
-    summary: 'Zig-style buffered `Reader` and `Writer` streams, endian integer codecs, SWAR delimiter scanning, and console I/O (`write`, `write_ln`, `read_in`).',
-    details: 'Concrete zero-vtable buffered streams packed 1 byte/byte inside `Array<U64>` slots with closed-tag runtime dispatch, streaming copies (`reader_stream_to`/`all`), SWAR-accelerated delimiter reads, plus portable stdout/stderr/stdin convenience helpers across Linux, macOS, Windows, and WASI.',
+    summary: 'Opaque Zig-style buffered `Reader` and `Writer` streams, endian integer codecs, SWAR delimiter scanning, and console I/O (`write`, `write_ln`, `read_in`).',
+    details: 'Concrete zero-vtable opaque buffered streams packed 1 byte/byte inside `Array<U64>` slots with closed-tag runtime dispatch, streaming copies (`r.stream_to(&w)`/`r.stream_all(&w)`), SWAR-accelerated delimiter reads, plus portable stdout/stderr/stdin convenience helpers across Linux, macOS, Windows, and WASI.',
   },
   fs: {
     category: 'I/O, Files & OS',
@@ -231,8 +231,8 @@ const MODULE_META = {
   },
   path: {
     category: 'I/O, Files & OS',
-    summary: 'Pure byte-level portable filesystem path manipulation (`Path::*`, `PathBuf`, join, dirname, basename, extension, normalize).',
-    details: 'Standalone path utilities supporting POSIX `/` separators on Unix/Wasm and Windows `\\` + drive prefixes on Windows. Provides zero-copy `PathBuf` builder methods alongside free functions over `StrView` and `&Array<U8>`.',
+    summary: 'Pure byte-level portable filesystem path manipulation (`Path::*`, opaque `PathBuf`, join, dirname, basename, extension, normalize).',
+    details: 'Standalone path utilities supporting POSIX `/` separators on Unix/Wasm and Windows `\\` + drive prefixes on Windows. Provides owned opaque `PathBuf` builder methods (`.push`, `.pop`, `.set_ext`, `.as_bytes`, `.as_view`) alongside `Path::*` utilities over `StrView` and `&Array<U8>`.',
   },
   args: {
     category: 'I/O, Files & OS',
@@ -241,8 +241,8 @@ const MODULE_META = {
   },
   flags: {
     category: 'I/O, Files & OS',
-    summary: 'Single-slot declarative CLI flag parser (`Flags::*`, `FlagsHandle`) supporting bool/string/U32/I64 options, aliases, positionals, and usage formatting.',
-    details: 'Declarative argument parser stored inside a single `Array<U8>` slot. Supports short (`-v`) and long (`--output=path`) flags, aliases, typed integer parsing, positional collection, error reporting, and automatic usage text generation.',
+    summary: 'Single-slot declarative opaque CLI flag parser (`Flags`) supporting bool/string/U32/I64 options, aliases, positionals, and usage formatting.',
+    details: 'Declarative argument parser stored inside a single opaque `Array<U8>` slot. Supports short (`-v`) and long (`--output=path`) flags, aliases, typed integer parsing, positional collection, error reporting, and automatic usage text generation via `Flags` methods.',
   },
   env: {
     category: 'I/O, Files & OS',
@@ -295,18 +295,18 @@ const MODULE_META = {
   },
   yaml: {
     category: 'Data Formats & Parsing',
-    summary: 'Standalone YAML 1.2 Core Schema zero-DOM flat node-table parser, navigator, and emitter (`YamlDoc`, `YamlDocHandle`).',
-    details: 'Parses YAML 1.2 documents into a flat node table without allocating a pointer tree. Supports mappings, sequences, scalars, typed value extraction (`as_bool`/`as_i64`/`as_f64`/`as_str`), path navigation, and YAML serialization.',
+    summary: 'Standalone YAML 1.2 Core Schema zero-DOM opaque flat node-table parser, navigator, and emitter (`YamlDoc`).',
+    details: 'Parses YAML 1.2 documents into an opaque flat node table (`YamlDoc::new()` + `doc.parse(&src)`) without allocating a pointer tree. Supports mappings, sequences, scalars, typed value extraction (`as_bool`/`as_i64`/`as_f64`/`as_str`), path navigation, and YAML serialization.',
   },
   toml: {
     category: 'Data Formats & Parsing',
-    summary: 'Standalone TOML 1.0 zero-DOM flat node-table parser, dotted-path navigator, and writer (`TomlDoc`, `TomlDocHandle`).',
-    details: 'Parses TOML 1.0 configuration files into a flat node table with table/array/dotted-path lookup (`table_get`, `path_get`), typed scalar accessors, and TOML output generation.',
+    summary: 'Standalone TOML 1.0 zero-DOM opaque flat node-table parser, dotted-path navigator, and writer (`TomlDoc`).',
+    details: 'Parses TOML 1.0 configuration files into an opaque flat node table (`TomlDoc::new()` + `doc.parse(&src)`) with table/array/dotted-path lookup (`table_get`, `path_get`), typed scalar accessors, and TOML output generation.',
   },
   csv: {
     category: 'Data Formats & Parsing',
-    summary: 'RFC 4180 zero-DOM tape row parser, field unescaper, auto-quoting writer, and zero-copy `CsvReader` / `CsvWriter`.',
-    details: 'Streams RFC 4180 CSV rows without per-cell allocations using `CsvReader` cursors, `csv_parse_row` tapes, `csv_decode_field` unescaping, and `CsvWriter` auto-quoting serialization.',
+    summary: 'RFC 4180 zero-DOM tape row parser, field unescaper, auto-quoting writer, and opaque `CsvReader` / `CsvWriter`.',
+    details: 'Streams RFC 4180 CSV rows without per-cell allocations using opaque `CsvReader` cursors (`CsvReader::new`/`default`, `.next_row`, `.decode_field`) and `CsvWriter` auto-quoting serialization.',
   },
   semver: {
     category: 'Data Formats & Parsing',
@@ -359,8 +359,8 @@ const MODULE_META = {
   },
   random: {
     category: 'Math, Numbers & Random',
-    summary: 'Deterministic SplitMix64 PRNG (`SplitMix64`, `SplitMix64Handle`, and `&U64` free functions) with bounded ints, floats, bytes, and Fisher-Yates shuffle.',
-    details: 'Fast, deterministic 64-bit pseudorandom generator offering both a stateful `SplitMix64` handle and classic `&U64` state free functions for `U64`/`U32`/bounded integers, booleans, `[0, 1)` `F64` values, byte filling, and in-place array shuffling.',
+    summary: 'Deterministic opaque SplitMix64 PRNG (`SplitMix64`) with bounded ints, floats, bytes, and Fisher-Yates shuffle.',
+    details: 'Fast, deterministic 64-bit pseudorandom generator (`SplitMix64::new(seed)`) with dot-call methods for `U64`/`U32`/bounded integers, booleans, `[0, 1)` `F64` values, byte filling, and in-place array shuffling.',
   },
 
   // Systems, Memory & Kernel
@@ -1156,65 +1156,37 @@ const MATH_DESCRIPTIONS = {
 
 const HANDLE_NOUNS = {
   HashMap: 'hash map',
-  HashMapHandle: 'hash map handle',
   HashSet: 'hash set',
-  HashSetHandle: 'hash set handle',
   StringMap: 'string-keyed hash map',
-  StringMapHandle: 'string-keyed hash map handle',
   StringSet: 'string-keyed hash set',
-  StringSetHandle: 'string-keyed hash set handle',
   Deque: 'circular deque',
-  DequeHandle: 'circular deque handle',
   BinaryHeap: '4-ary min-heap',
-  BinaryHeapHandle: '4-ary min-heap handle',
   MaxHeap: '4-ary max-heap',
-  MaxHeapHandle: '4-ary max-heap handle',
   BitSet: 'bitset',
-  BitSetHandle: 'bitset handle',
   BTreeMap: 'ordered B-tree map',
-  BTreeMapHandle: 'ordered B-tree map handle',
   BTreeSet: 'ordered B-tree set',
-  BTreeSetHandle: 'ordered B-tree set handle',
   BloomFilter: 'blocked Bloom filter',
-  BloomFilterHandle: 'blocked Bloom filter handle',
   MiniBloom: '64-bit register `MiniBloom` filter',
   DisjointSet: 'disjoint-set (Union-Find) structure',
-  DisjointSetHandle: 'disjoint-set handle',
   FenwickTree: 'Fenwick tree (Binary Indexed Tree)',
-  FenwickTreeHandle: 'Fenwick tree handle',
   LruCache: 'fixed-capacity LRU cache',
-  LruCacheHandle: 'LRU cache handle',
   SlotMap: 'generational `SlotMap` arena',
-  SlotMapHandle: 'generational `SlotMap` handle',
   SlotKey: 'generational `SlotKey`',
   Interner: 'string interner',
-  InternerHandle: 'string interner handle',
   ByteTrie: 'byte trie',
-  ByteTrieHandle: 'byte trie handle',
   Reader: 'buffered `Reader`',
-  ReaderHandle: 'buffered `Reader` handle',
   Writer: 'buffered `Writer`',
-  WriterHandle: 'buffered `Writer` handle',
   ByteBuffer: 'byte buffer',
-  ByteBufferHandle: 'byte buffer handle',
   StringBuilder: 'UTF-8 string builder',
-  StringBuilderHandle: 'UTF-8 string builder handle',
   StringList: 'NUL-separated `StringList`',
-  StringListHandle: 'NUL-separated `StringList` handle',
   Flags: 'CLI `Flags` parser',
-  FlagsHandle: 'CLI `Flags` parser handle',
   YamlDoc: 'YAML document node table',
-  YamlDocHandle: 'YAML document handle',
   TomlDoc: 'TOML document node table',
-  TomlDocHandle: 'TOML document handle',
   JsonDoc: 'parsed JSON tape document',
   JsonVal: 'zero-copy JSON value handle',
   JsonState: 'streaming JSON writer state',
-  JsonStateHandle: 'streaming JSON writer handle',
   Sha256State: 'streaming SHA-256 hasher state',
-  Sha256StateHandle: 'streaming SHA-256 hasher handle',
   SplitMix64: 'SplitMix64 PRNG state',
-  SplitMix64Handle: 'SplitMix64 PRNG handle',
   BinBuf: 'binary buffer writer',
   BinReader: 'binary buffer cursor reader',
   PathBuf: 'mutable `PathBuf`',
@@ -1720,9 +1692,12 @@ function describeFunction(modName, fn) {
     if (ptrOps[action]) return `${fn.isUnsafe ? 'Unsafe: ' : ''}${ptrOps[action]}`;
   }
 
-  // 10. Common handle bridge methods
-  if (action === 'handle' && ns) {
-    return `Wrap a borrowed backing array in a zero-copy nominal \`${ns}Handle\` for dot-call method syntax without copying.`;
+  // 10. Common newtype view/raw bridge methods
+  if (action === 'as_bytes' && ns) {
+    return `Borrow the underlying \`&Array<U8>\` byte buffer of this ${subject} with zero copies.`;
+  }
+  if (action === 'as_view' && ns) {
+    return `Borrow the contents of this ${subject} as a zero-copy \`StrView\`.`;
   }
   if (action === 'from_raw' && ns) {
     return `Construct a \`${ns}\` directly from its underlying raw storage or scalar value.`;
@@ -2175,14 +2150,13 @@ function describeType(t, modName) {
     return /[.!?]$/.test(t.docComment) ? t.docComment : `${t.docComment}.`;
   }
   if (t.kind === 'opaque-enum') {
-    if (t.name.endsWith('Handle')) {
-      const base = t.name.slice(0, -6);
-      return `Zero-copy nominal thin newtype handle wrapping a borrowed \`${base}\` backing array for dot-call method syntax with zero copies.`;
+    if (t.definition && /Array<[^>]+>/.test(t.definition)) {
+      return `Opaque thin newtype enum in \`stdlib/${modName}.dew\` wrapping owned array storage with zero runtime tag overhead and dot-call methods.`;
     }
     return `Opaque thin newtype enum in \`stdlib/${modName}.dew\` with zero runtime tag overhead.`;
   }
   if (t.kind === 'type') {
-    return `Transparent type alias for \`${t.aliasTarget || 'underlying storage'}\` (use \`${t.name}::method(...)\` qualification or \`${t.name}::handle(...)\` where available).`;
+    return `Transparent type alias for \`${t.aliasTarget || 'underlying storage'}\` (use \`${t.name}::method(...)\` qualification where available).`;
   }
   if (t.kind === 'struct') {
     return `Value struct with ${t.members.length} field${t.members.length === 1 ? '' : 's'} defined in \`stdlib/${modName}.dew\`.`;
@@ -2244,7 +2218,7 @@ export function buildStdlibDocs() {
       baseDesc.set(f.name, describeFunction(modName, f));
     }
 
-    // Second pass: let thin Handle / Type:: wrappers inherit rich descriptions from target
+    // Second pass: let thin Type:: wrappers inherit rich descriptions from target
     const usedIds = new Set();
     const finalFunctions = dedupedFns.map((f) => {
       let description = baseDesc.get(f.name);
@@ -2254,11 +2228,6 @@ export function buildStdlibDocs() {
           const targetFn = fnByName.get(target);
           if (targetFn.docComment && targetFn.docComment.length >= 12) {
             description = targetFn.docComment.endsWith('.') ? targetFn.docComment : `${targetFn.docComment}.`;
-          } else if (f.namespace && f.namespace.endsWith('Handle')) {
-            const targetDesc = baseDesc.get(target);
-            if (targetDesc && !targetDesc.startsWith('Perform `')) {
-              description = targetDesc;
-            }
           }
         }
       }

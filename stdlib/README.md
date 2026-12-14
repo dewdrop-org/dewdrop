@@ -21,14 +21,15 @@ Pass `--no-auto-stdlib` to opt out of symbol-based auto-resolution, or set `DEW_
 
 The machine-readable module and symbol table lives in `stdlib/manifest.json` (generated and checked with `python3 scripts/generate_stdlib_manifest.py --check` or `just check-stdlib-manifest`).
 
-Most stdlib modules (54 of 55 auto-resolved modules) also provide type-namespaced functions and methods (e.g. `Array::reverse`, `String::starts_with`, `Option::unwrap_or`, `F64::sqrt`, `F32::parse`, `Duration::from_secs`, `Instant::now`, `OpenFlags::write`, `ProcFlags::none`, `ByteSpan::new`, `Crc32::new`, `Fnv1a64::new`, `Adler32::new`, `SplitMix64::new`, `ParsedUrl::parse`, `Command::new`, `BinBuf::new`, `BinReader::new`, `PathBuf::new`, `LineScanner::new`, `CsvReader::default`, `CsvWriter::default`, `Utf8Iter::new`, `HeaderIter::new`, `JsonDoc::parse`, `Base64::encode`, `Hex::encode`, `Env::exe`, `Platform::os`, `Glob::matches`, `Uuid::parse`, `HashMap::new`, `Flags::new`, `YamlDoc::parse`, `TomlDoc::parse`, `Fmt::bytes`, `Logger::default`, `Regex::compile`, `Diff::lines`, `Stats::mean`) alongside the classic free-function APIs. Concrete `struct`/`enum`/`pub opaque` types support dot-call syntax (`file.read(...)`, `uuid.format(&out)`, `d.as_secs()`, `flags.create().truncate()`, `w.write_u32_le(...)`, `p.push("src")`, `logger.format_into(...)`, `op.is_insert()`) with automatic `T` ↔ `&T` value/ref aliasing, while transparent `type` aliases (`HashMap`, `Flags`, `Reader`, `SplitMix64`, `YamlDoc`, `TomlDoc`) require explicit `Type::method(...)` qualification. Auto-resolution in `dew` and the LSP triggers on qualified `Type::method` calls and stdlib-declared type names; bare dot-calls on prelude/built-in types (such as `xs.reverse()` or `opt.unwrap_or(...)`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
+Most stdlib modules (54 of 55 auto-resolved modules) provide type-namespaced functions and methods (e.g. `Array::reverse`, `String::starts_with`, `Option::unwrap_or`, `F64::sqrt`, `F32::parse`, `Duration::from_secs`, `Instant::now`, `OpenFlags::write`, `ProcFlags::none`, `ByteSpan::new`, `Crc32::new`, `Fnv1a64::new`, `Adler32::new`, `SplitMix64::new`, `ParsedUrl::parse`, `Command::new`, `BinBuf::new`, `BinReader::new`, `PathBuf::new`, `LineScanner::new`, `CsvReader::default`, `CsvWriter::default`, `Utf8Iter::new`, `HeaderIter::new`, `JsonDoc::parse`, `JsonState::new`, `Base64::encode`, `Hex::encode`, `Env::exe`, `Platform::os`, `Glob::matches`, `Uuid::parse`, `HashMap::new`, `Flags::new`, `YamlDoc::new`, `TomlDoc::new`, `Fmt::bytes`, `Logger::default`, `Regex::new`, `Diff::lines`, `Stats::mean`). Concrete `struct`/`enum`/`pub opaque` types—including **every array-backed type in the standard library**—support direct dot-call syntax (`m.put(k, v)`, `file.read(...)`, `uuid.format(&out)`, `d.as_secs()`, `flags.create().truncate()`, `w.write_u32_le(...)`, `p.push("src")`, `re.compile(...)`, `doc.parse(&src)`, `logger.format_into(...)`, `op.is_insert()`) with automatic `T` ↔ `&T` value/ref aliasing. Auto-resolution in `dew` and the LSP triggers on qualified `Type::method` calls and stdlib-declared type names; bare dot-calls on prelude/built-in types (such as `xs.reverse()` or `opt.unwrap_or(...)`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
 
-**Nominal types vs. transparent handle aliases in `stdlib/`:**
-- **Nominal structs & thin single-value newtype enums** (`Duration`, `Instant`, `OpenFlags`, `ProcFlags`, `ByteSpan`, `DiffOp`, `Crc32`, `Fnv1a64`, `Adler32`, `BinBuf`, `BinReader`, `PathBuf`, `LineScanner`, `CsvReader`, `CsvWriter`, `Utf8Iter`, `HeaderIter`, `ParsedUrl`, `Command`, `JsonError`, `JsonDoc`, `JsonVal`, `Logger`, `LogLevel`, `LogFormat`, `RegexError`, `Uuid`, `SemVer`, `DateTimeUtc`, `Range`, `Option`, `Result`, `Ordering`, `SlotKey`, `MiniBloom`, `PhysAddr`, `VirtAddr`, `PageAddr`, `FrameId`, `DmaAddr`, `UserPtr`, `MmioPtr`, `PerCpuPtr`, `Handle`, `Ptr<t>`, `MutPtr<t>`, `NonNull<t>`, plus the 28 Wave E3 zero-copy collection/buffer/document handles below) are distinct compile-time types (thin newtypes have zero runtime overhead and zero copies) and support both `Type::method(...)` and `value.method(...)` dot-call syntax.
-- **Wave E3 zero-copy nominal handles (`pub opaque enum <Type>Handle`):** Every flat backing-array container, buffer, stream, parser, and state alias now ships a paired zero-copy thin newtype handle wrapping `&Array<T>` (`HashMapHandle`, `HashSetHandle`, `StringMapHandle`, `StringSetHandle`, `DequeHandle`, `BinaryHeapHandle`, `MaxHeapHandle`, `BitSetHandle`, `BTreeMapHandle`, `BTreeSetHandle`, `BloomFilterHandle`, `DisjointSetHandle`, `FenwickTreeHandle`, `LruCacheHandle`, `SlotMapHandle`, `InternerHandle`, `ByteTrieHandle`, `ReaderHandle`, `WriterHandle`, `ByteBufferHandle`, `StringBuilderHandle`, `StringListHandle`, `FlagsHandle`, `YamlDocHandle`, `TomlDocHandle`, `JsonStateHandle`, `Sha256StateHandle`, `SplitMix64Handle`). Obtain a handle with `<Type>::handle(&backing)` or `<Type>Handle::from_raw(&backing)`, call methods with dot syntax (`m.put(k, v)`, `r.stream_all(w)`, `ydoc.parse(&src)`), and drop back to `&Array<T>` via `h.as_raw()` with zero `object.copy`.
-- **Intentionally transparent `type` aliases** erase to their underlying type so callers retain direct operator or flat checked-array compatibility:
-  - Integer lane aliases: `Swar32 = U32` and `Swar64 = U64` (`swar.dew`), kept transparent so bitwise/arithmetic operators work directly without unwrapping.
-  - Owned backing-array aliases (`HashMap`, `HashSet`, `StringMap`, `StringSet`, `Deque`, `BinaryHeap`, `MaxHeap`, `BitSet`, `BTreeMap`, `BTreeSet`, `BloomFilter`, `DisjointSet`, `FenwickTree`, `LruCache`, `SlotMap`, `Interner`, `ByteTrie`, `JsonState`, `Sha256State`, `SplitMix64`, `Reader`, `Writer`, `ByteBuffer`, `StringBuilder`, `StringList`, `Flags`, `YamlDoc`, `TomlDoc`) and their `&Array<...>` view aliases (`Arena`, `BTree`, `Bits`, `Bloom`, `Dsu`, `Fenwick`, `Heap`, `Lru`, `Ring`, `SymbolTable`, `Table`, `Trie`). Keep using explicit `HashMap::put(&m, k, v)` or free functions on raw storage, or wrap `&m` in `<Type>::handle(&m)` for compile-time nominal type safety and dot-call syntax.
+**Nominal opaque newtypes vs. transparent lane aliases in `stdlib/`:**
+- **Every array-backed stdlib type is a zero-overhead `pub opaque enum` thin newtype** exposing only static constructors (`Type::new(...)`, `Type::with_capacity(...)`, `Type::from_*`) and dot-call methods (`self: &Type`):
+  - **Collections (17 types):** `HashMap`, `HashSet`, `StringMap`, `StringSet`, `Deque`, `BinaryHeap`, `MaxHeap`, `BitSet`, `BTreeMap`, `BTreeSet`, `BloomFilter`, `DisjointSet`, `FenwickTree`, `LruCache`, `SlotMap`, `Interner`, `ByteTrie`.
+  - **Streams, buffers, builders & lists (7 types):** `Reader`, `Writer`, `ByteBuffer`, `StringBuilder`, `StringList`, `BinBuf`, `PathBuf` (byte-buffer types also provide `.as_bytes() -> &Array<U8>` and `.as_view() -> StrView` escape hatches).
+  - **Cursors, parsers, regex, CLI & stateful writers/PRNG/hashers (12 types):** `BinReader`, `LineScanner`, `CsvReader`, `Utf8Iter`, `HeaderIter`, `Flags`, `YamlDoc`, `TomlDoc`, `JsonState`, `Sha256State`, `SplitMix64`, `Regex`.
+- **Scalar & struct nominal types:** `Duration`, `Instant`, `OpenFlags`, `ProcFlags`, `ByteSpan`, `DiffOp`, `Crc32`, `Fnv1a64`, `Adler32`, `CsvWriter`, `ParsedUrl`, `Command`, `JsonError`, `JsonDoc`, `JsonVal`, `Logger`, `LogLevel`, `LogFormat`, `RegexError`, `Uuid`, `SemVer`, `DateTimeUtc`, `Range`, `Option`, `Result`, `Ordering`, `SlotKey`, `MiniBloom`, `PhysAddr`, `VirtAddr`, `PageAddr`, `FrameId`, `DmaAddr`, `UserPtr`, `MmioPtr`, `PerCpuPtr`, `Handle`, `Ptr<t>`, `MutPtr<t>`, `NonNull<t>`.
+- **Intentionally transparent `type` aliases:** Only integer lane aliases `Swar32 = U32` and `Swar64 = U64` (`swar.dew`) remain transparent so bitwise and arithmetic operators work directly without unwrapping.
 
 ## First shelf
 
@@ -56,13 +57,15 @@ Most stdlib modules (54 of 55 auto-resolved modules) also provide type-namespace
   codepoint decoding/encoding (`utf8_decode_next`, `utf8_encode_char`,
   `utf8_char_count`, `utf8_is_char_boundary`), and UTF-8 ↔ UTF-16LE (`w"..."`)
   conversion.
-- `strlist.dew` *(requires `bytes.dew`)*: single-slot NUL-separated `StringList`
-  (`StringList::new`, `strlist_new`, `strlist_push_*`, `strlist_count`, `strlist_get`,
-  `strlist_contains*`, `strlist_sort`).
+- `strlist.dew` *(requires `bytes.dew`)*: single-slot NUL-separated opaque
+  `StringList` (`StringList::new()`, `.push`/`.push_str`/`.push_bytes`/
+  `.push_slice`, `.count`, `.get`, `.view`, `.views`, `.index_of`,
+  `.contains`/`.contains_str`, `.sort`, `.clear`, `.as_bytes`/`.as_view`).
 - `crypto.dew`: pure-Dew zero-libc digests and KDFs (`Crypto::*`, `sha256`,
-  `sha256_hex`, streaming `Sha256State` / `sha256_init`/`update`/`final`,
-  `sha512`, `hmac_sha256`, `hmac_sha512`/`hmac_sha512_hex`, AVX2 8-way/4-way
-  SIMD `blake3`/`blake3_keyed`/`blake3_derive_key`, `hkdf_sha256`/
+  `sha256_hex`, opaque streaming `Sha256State` with `Sha256State::new()` /
+  `.update`/`.update_slice`/`.finalize`/`.finalize_hex`, `sha512`,
+  `hmac_sha256`, `hmac_sha512`/`hmac_sha512_hex`, AVX2 8-way/4-way SIMD
+  `blake3`/`blake3_keyed`/`blake3_derive_key`, `hkdf_sha256`/
   `hkdf_sha256_expand`, `pbkdf2_hmac_sha256`, `sha1`, thin newtype hashers
   `Crc32`/`Fnv1a64`, `crc32`, `fnv1a64`, `ct_bytes_equal`).
 - `math.dew`: pure-Dew zero-libc table-driven IEEE-754 math (`MATH_PI`, `MATH_E`,
@@ -80,19 +83,19 @@ Most stdlib modules (54 of 55 auto-resolved modules) also provide type-namespace
   `\`) and raw wildcard matching (`Glob::matches*`, `glob_match*`, `glob_match_raw*`).
 - `semver.dew`: SemVer 2.0.0 parsing, comparison, formatting, and range matching
   (`SemVer::*`, `^`, `~`, `=`, `>`, `>=`, `<`, `<=`, `*`, `,`, `||`).
-- `csv.dew`: RFC 4180 zero-DOM tape row parser, field unescaper, auto-quoting
-  writer (`csv_parse_row`, `csv_decode_field`, `csv_write_field`,
-  `csv_write_field_str`), plus zero-copy `CsvReader` cursor and `CsvWriter`
-  builder.
+- `csv.dew`: RFC 4180 opaque `CsvReader` cursor (`CsvReader::default()`/
+  `CsvReader::new(delim)`, `.next_row`, `.decode_field`, `.has_error`),
+  `CsvWriter` builder, and stateless auto-quoting field writers
+  (`csv_write_field`, `csv_write_field_str`).
 - `uuid.dew`: RFC 9562 16-byte `Uuid` value type, parser, formatter, and v4/v7
   constructors (`Uuid::*`, `uuid_parse*`, `uuid_format*`, `uuid_v4_from_bytes`,
   `uuid_v7_from_parts`).
-- `yaml.dew`: standalone YAML 1.2 Core Schema zero-DOM flat node-table parser,
-  navigator, and writer (`YamlDoc::new`/`parse`/`map_get`/`seq_get`/`as_*` and
-  `yaml_*` free functions).
-- `toml.dew`: standalone TOML 1.0 zero-DOM flat node-table parser, dotted-path
-  navigator, and writer (`TomlDoc::new`/`parse`/`table_get`/`path_get`/`as_*`
-  and `toml_*` free functions).
+- `yaml.dew`: standalone YAML 1.2 Core Schema zero-DOM opaque `YamlDoc` parser
+  and navigator (`YamlDoc::new()`, `doc.parse(&src)`, `doc.map_get`/`seq_get`/
+  `as_*`, `YamlDoc::root()`) plus `yaml_write_*` formatting helpers.
+- `toml.dew`: standalone TOML 1.0 zero-DOM opaque `TomlDoc` parser and
+  dotted-path navigator (`TomlDoc::new()`, `doc.parse(&src)`, `doc.table_get`/
+  `path_get`/`as_*`, `TomlDoc::root()`) plus `toml_write_*` formatting helpers.
 - `compress.dew`: pure-Dew zero-libc precomputed-table RFC 1951 DEFLATE
   (`Deflate::*`, stored, fixed, and dynamic Huffman inflate + LZ77 deflate),
   RFC 1950 `Zlib::*` / `zlib_compress`/`zlib_decompress`, RFC 1952 `Gzip::*` /
@@ -112,11 +115,11 @@ Most stdlib modules (54 of 55 auto-resolved modules) also provide type-namespace
   `format_into`/`format_kv_into`/`emit`/`emit_kv`, plus `log_debug`/
   `log_info`/`log_warn`/`log_error`) with full JSON string escaping.
 - `regex.dew` *(requires `bytes.dew`)*: linear-time Thompson NFA / PikeVM
-  regular expression engine (`Regex::compile*`, `Regex::is_match*`,
-  `Regex::find`, `Regex::find_all`, `Regex::replace_all`, `RegexError`) —
-  zero recursion, zero backtracking / ReDoS, bounded flat `Array<U32>`
-  bytecode supporting literals, `.`, `^`/`$`, escapes, character classes,
-  groups, alternation, greedy/lazy `*`/`+`/`?`, and bounded `{m,n}`.
+  regular expression engine as an opaque `Regex` (`Regex::new()`,
+  `re.compile*`, `re.is_match*`, `re.find`, `re.find_all`, `re.replace_all`,
+  `RegexError`) — zero recursion, zero backtracking / ReDoS, bounded flat
+  `Array<U32>` bytecode supporting literals, `.`, `^`/`$`, escapes, character
+  classes, groups, alternation, greedy/lazy `*`/`+`/`?`, and bounded `{m,n}`.
 - `diff.dew` *(requires `bytes.dew`)*: two-row `O(min(N,M))`-space byte
   Levenshtein distance (`Diff::levenshtein*`) and Myers `O((N+M)D)` line
   diff (`Diff::lines`, thin newtype `DiffOp`, `Diff::format_unified`).
@@ -179,8 +182,8 @@ resolves `stdlib/hash.dew`:
 ```dew
 pub fn main() -> I32 {
     let map = HashMap::new();
-    HashMap::put(&map, 7u64, 42u64);
-    if HashMap::get(&map, 7u64, 0u64) == 42u64 { 42 } else { 1 }
+    let _ = map.put(7u64, 42u64);
+    if map.get(7u64, 0u64) == 42u64 { 42 } else { 1 }
 }
 ```
 
@@ -196,12 +199,13 @@ When invoking `build/dewdrop-dew` directly (or using `--no-auto-stdlib`), includ
 `flags.dew`, and `types.dew`, `io.dew`, `env.dew`, `path.dew`, `fs.dew` with
 `process.dew`). `dew` expands all of these automatically.
 
-`hash.dew` supplies open-addressed maps and sets for `U64` or non-null
-`String` keys. Map values are `U64`. Mutation uses a borrow of the caller's
-array. A put returns whether the key was newly inserted. Lookup accepts a
-fallback and `*_contains` can distinguish a missing key from a stored fallback
-value. String keys are compared by their bytes and copied into the map's
-storage. Those bytes live until the owning array is released.
+`hash.dew` supplies open-addressed opaque maps and sets (`HashMap`, `HashSet`,
+`StringMap`, `StringSet`) for `U64` or non-null `String` keys. Map values are
+`U64`. Dot-call methods auto-borrow `&HashMap`/`&StringMap` with zero copy. A
+`put` returns whether the key was newly inserted. Lookup accepts a fallback and
+`.contains` / `.get_opt` distinguish a missing key from a stored fallback value.
+String keys are compared by their bytes and copied into the map's backing
+storage, which lives until the owning map is released.
 
 Run `just check-stdlib-modules hash json bytes fs deque random codecs heap time`
 with Wasmtime on PATH to exercise the core modules on Linux and WASI. Set
@@ -221,34 +225,41 @@ keys precede their values). Tape navigation helpers (`json_token_count`,
 `json_object_get[_bytes][_pos]`, `json_array_len`/`get[_pos]`,
 `json_token_is_null`/`as_bool`/`as_u64`/`as_i64`/`as_f64`) and zero-copy
 `JsonDoc`/`JsonVal` handles traverse parsed tokens directly without allocating
-a DOM, and streaming `JsonState` (`json_writer_new`, `json_write_obj_begin`/
-`end`, `json_write_arr_begin`/`end`, `json_write_key*`, `json_write_str`/
-`bytes`/`u64`/`i64`/`f64`/`f64_field`/`bool`/`null`/`raw_bytes`, emitting `null`
-for `NaN`/`±Inf`) builds compact JSON safely without manual comma tracking.
+a DOM, and opaque streaming `JsonState` (`JsonState::new()`,
+`st.write_obj_begin`/`end`, `st.write_arr_begin`/`end`, `st.write_key*`,
+`st.write_str`/`bytes`/`u64`/`i64`/`f64`/`f64_field`/`bool`/`null`/`raw_bytes`,
+emitting `null` for `NaN`/`±Inf`) builds compact JSON safely without manual
+comma tracking.
 `json_print` and `json_pretty` validate and append compact or indented JSON,
 preserving object order, duplicate keys, string escapes, and number spelling.
 Validation errors return the error byte offset plus one (or `4294967295u32` on
 temp buffer overflow) and leave the caller's output intact. Use
 `json_string_value` and `json_quote` for raw string decoding and quoting.
 
-`buffers.dew` supplies `ByteBuffer` and `StringBuilder`. Create a buffer with `buffer_new`, then borrow it to
-reserve capacity, append, or push bytes. `builder_append` adds a `String`.
-`builder_finish` validates UTF-8 and appends a copy to the destination
-`Array<U8>`. The resulting bytes have the destination's lifetime. Dew's
-immutable `String` remains the type of string literals. `buffer_ascii_prefix` counts consecutive ASCII bytes from a given byte index.
+`buffers.dew` supplies opaque `ByteBuffer` and `StringBuilder`. Create a buffer
+with `ByteBuffer::new()`, then call `.reserve`, `.append`, `.push`, `.len`,
+`.is_empty`, or `.as_bytes()`/`.as_view()`. `StringBuilder::new()` creates a
+builder whose `.append` adds a `String` and `.finish(&utf8)` validates UTF-8
+and appends a copy to the destination `Array<U8>`. The resulting bytes have the
+destination's lifetime. Dew's immutable `String` remains the type of string
+literals. Low-level raw-array helpers (`buffer_append_zeros`,
+`buffer_append_zero_words`, `buffer_append_zero_u64s`, `buffer_reserve_u64s`,
+`buffer_ascii_prefix`) remain available for plain `Array<U8>`/`Array<U32>`/`Array<U64>`.
 
 `files.dew` supports Linux paths and paths relative to WASI Preview 1's first
 preopened directory (`Files::*`, `read_file`, `write_file`, `file_line`, and
-zero-copy `LineScanner` returning `Option<ByteSpan>`). `read_file(path, &output, limit)` appends up to the
+opaque `LineScanner::new(len)` returning `Option<ByteSpan>`). `read_file(path, &output, limit)` appends up to the
 specified byte count and rolls back the append on failure. `write_file`
 creates or truncates the file and writes the entire byte array. Both return
 a success flag. `file_line(&input, first)` returns the exclusive line end
 in the low word and the next cursor in the high word. It recognizes LF and
 CRLF and returns all ones at EOF. Line ranges refer to the original bytes.
 
-`deque.dew` supplies a growable circular deque for `U64` values. Pushes
-return the new length. Pops and peeks take a fallback for an empty deque.
-Use `deque_len` to distinguish an empty deque from a stored fallback value.
+`deque.dew` supplies an opaque growable circular `Deque` for `U64` values
+(`Deque::new()`, `Deque::with_capacity(cap)`). Pushes return the new length.
+Pops and peeks take a fallback for an empty deque (or use `_opt` methods). Use
+`q.len()` / `q.is_empty()` to distinguish an empty deque from a stored fallback
+value.
 
 `net.dew` provides blocking IPv4 TCP on Linux and WASI 0.2. Resolve a host
 with `tcp_resolve`, which returns the address in the low word and a success
@@ -272,21 +283,19 @@ Run the networking fixtures with
 `python3 scripts/check_stdlib_modules.py --wasi-sockets-adapter path/to/adapter.wasm net`.
 
 `http.dew` provides a blocking, cleartext HTTP/1.1 client plus pure-Dew HTTP/1.1
-wire helpers (`Http::*` static namespace and zero-copy `HeaderIter` cursor). `http_request`, `http_request_bytes`, and `http_request_follow`
+wire helpers (`Http::*` static namespace and opaque `HeaderIter::new()` cursor). `http_request`, `http_request_bytes`, and `http_request_follow`
 return the final status code, append CRLF-terminated response header lines and
 the decoded body to separate arrays, and handle content-length, chunked, and
 close-delimited responses plus redirects. Also provides `http_header_get`,
-`http_header_iter`, `http_parse_request_head`, `http_parse_response_head`,
+`http_parse_request_head`, `http_parse_response_head`,
 `http_write_response_head`, `http_status_reason`, `http_chunked_encode`/`decode`,
 and `http_resolve_location`.
 
-`random.dew` supplies the deterministic SplitMix64 sequence via either the
-stateful `SplitMix64` handle (`SplitMix64::new`, `next_u64`, `next_u32`,
-`bounded`, `bounded_u64`, `next_bool`, `next_f64`, `fill_bytes`,
-`shuffle_u32`, `shuffle_u64`) or the classic `&U64` free functions
-(`random_seed`, `random_next_u64`, `random_next_u32`, `random_bounded`,
-`random_u64_bounded`, `random_bool`, `random_f64`, `random_fill_bytes`,
-`random_shuffle_u32`/`random_shuffle_u64`).
+`random.dew` supplies the deterministic SplitMix64 generator as an opaque
+`SplitMix64` newtype (`SplitMix64::new(seed)`, `.state()`, `.next_u64()`,
+`.next_u32()`, `.bounded(bound)`, `.bounded_u64(bound)`, `.next_bool()`,
+`.next_f64()`, `.fill_bytes(&out, count)`, `.shuffle_u32(&items)`,
+`.shuffle_u64(&items)`).
 
 `url.dew` parses absolute ASCII URLs with an authority, including bracketed
 IPv6 hosts and optional ports. `ParsedUrl` (`ParsedUrl::parse`/`parse_bytes`
@@ -304,12 +313,12 @@ unpadded (`base64_*_nopad`) and URL-safe (`base64url_*`, `base64url_*_nopad`)
 variants. Hex emits lowercase and accepts either case. Decoders return false
 for malformed input and leave the output unchanged.
 
-`heap.dew` supplies a cache-friendly 4-ary min-heap (`BinaryHeap`) and max-heap
-(`MaxHeap`) ordered by `U64`, backed by freestanding runtime kernels with `O(N)`
-Floyd bottom-up construction (`heap_from_array`, `max_heap_from_array`),
-`heap_push_pop`, `heap_replace`, and `Option<U64>` variants. For paired priority
-and payload values, pack the priority into the high word and the payload into
-the low word.
+`heap.dew` supplies opaque cache-friendly 4-ary min-heap (`BinaryHeap`) and
+max-heap (`MaxHeap`) types ordered by `U64`, backed by freestanding runtime
+kernels with `O(N)` Floyd bottom-up construction (`BinaryHeap::from_array`,
+`MaxHeap::from_array`), `.push_pop`, `.replace`, and `Option<U64>` variants
+(`.peek_opt`, `.pop_opt`). For paired priority and payload values, pack the
+priority into the high word and the payload into the low word.
 
 `time.dew` exposes signed Unix seconds and monotonic nanoseconds on Linux
 and WASI, zero-overhead thin newtypes `Duration` and `Instant`
@@ -340,35 +349,36 @@ kernels (`runtime/checked/collections_*.dew`):
   (8xU8 / 4xU16 / 2xU32) lane operations (`splat`, `extract`, `replace`, `add`,
   `sub`, `eq`, `bitmask`, `find_zero`, `find_byte`, `popcnt`, `ctz`) portable
   across all native and Wasm targets.
-- `hash.dew`: Swiss-SWAR 8-way parallel control-byte `HashMap`, `HashSet`,
-  `StringMap`, and `StringSet` (87.5% load factor, in-place rehashing, packed
-  1B/byte string pool, register fast-path for <=16-byte string keys, plus
-  zero-copy `*_slice` APIs and `map_get_opt`, `map_get_or_insert`, `map_keys`,
-  `map_values`, `map_reserve`, `map_clear`).
-- `deque.dew`: In-place growing circular ring buffer with `deque_get`,
-  `deque_set`, `deque_rotate_left`, `deque_rotate_right`, `deque_clear`, and
-  `Option`-returning pop/peek helpers.
-- `btree.dew` *(requires `types.dew`)*: Flat-pool order-16 `BTreeMap` and
-  `BTreeSet` (15 keys/node, iterative top-down splits and borrows/merges with
-  node recycling) supporting `min`/`max`, `pop_min`/`pop_max`, `lower_bound`,
-  `upper_bound`, and `Bound<U64>` range scans.
-- `bitset.dew`: 64-bit word-packed `BitSet` with 128-bit SIMD bulk
-  `and`/`or`/`xor`/`and_not`, SWAR popcount, and `O(popcount)` sparse iteration
-  (`bitset_next_set`, `bitset_next_set_or`, `bitset_first_set`, `bitset_last_set`).
-- `arena.dew`: Generational dense `SlotMap` returning ABA-safe `pub opaque`
-  `SlotKey` handles with `O(1)` insert, checked lookup, swap-remove, and dense
-  iteration.
-- `lru.dew`: Fixed-capacity `O(1)` `LruCache` (SWAR hash index + intrusive
-  doubly-linked list) with zero post-init allocations, `lru_peek`, and hit/miss
-  counters.
-- `disjoint_set.dew`: `DisjointSet` (Union-Find) with iterative path-halving,
-  union-by-size, live component count, `dsu_add`, and `dsu_reset`.
-- `fenwick.dew`: `FenwickTree` (Binary Indexed Tree) for `I64` with `O(N)`
-  construction, `O(log N)` add/prefix/range queries, and binary-lifted
-  `fenwick_lower_bound`.
-- `trie.dew`: `O(1)` `Interner` (packed UTF-8 pool + dense `U32` symbol IDs)
-  and compact 24B/node `ByteTrie` supporting exact lookup, prefix counting, and
-  longest-prefix matching (`trie_longest_prefix`).
+- `hash.dew`: Swiss-SWAR 8-way parallel control-byte opaque `HashMap`,
+  `HashSet`, `StringMap`, and `StringSet` (87.5% load factor, in-place
+  rehashing, packed 1B/byte string pool, register fast-path for <=16-byte string
+  keys, plus zero-copy `*_slice` methods and `.get_opt`, `.get_or_insert`,
+  `.keys`, `.values`, `.reserve`, `.clear`, `.compact`).
+- `deque.dew`: In-place growing opaque circular `Deque` with `.get`, `.set`,
+  `.rotate_left`, `.rotate_right`, `.clear`, `.drain_front`, and
+  `Option`-returning pop/peek methods.
+- `btree.dew` *(requires `types.dew`)*: Flat-pool order-16 opaque `BTreeMap`
+  and `BTreeSet` (15 keys/node, iterative top-down splits and borrows/merges
+  with node recycling) supporting `.min`/`.max`, `.pop_min`/`.pop_max`,
+  `.lower_bound`/`.upper_bound`, and `Bound<U64>` range scans.
+- `bitset.dew`: 64-bit word-packed opaque `BitSet` with 128-bit SIMD bulk
+  `.and`/`.or`/`.xor`/`.and_not`, SWAR `.count`, and `O(popcount)` sparse
+  iteration (`.next_set`, `.next_set_or`, `.first_set`, `.last_set`).
+- `arena.dew`: Generational dense opaque `SlotMap` returning ABA-safe
+  `pub opaque` `SlotKey` handles with `O(1)` `.insert`, checked `.get`/`.set`,
+  `.remove`/`.delete`, and dense iteration.
+- `lru.dew`: Fixed-capacity `O(1)` opaque `LruCache` (SWAR hash index +
+  intrusive doubly-linked list) with zero post-init allocations, `.peek`, and
+  `.hits()`/`.misses()` counters.
+- `disjoint_set.dew`: Opaque `DisjointSet` (Union-Find) with iterative
+  path-halving, union-by-size, live `.components()` count, `.add()`, and
+  `.reset()`.
+- `fenwick.dew`: Opaque `FenwickTree` (Binary Indexed Tree) for `I64` with
+  `O(N)` `FenwickTree::from_array`, `O(log N)` `.add`/`.prefix_sum`/`.range_sum`,
+  and binary-lifted `.lower_bound`.
+- `trie.dew`: `O(1)` opaque `Interner` (packed UTF-8 pool + dense `U32` symbol
+  IDs) and compact 24B/node opaque `ByteTrie` supporting exact lookup,
+  `.prefix_count`, and `.longest_prefix`.
 - `fast_sort.dew` *(requires `types.dew`)*: Linear-time 8-bit LSD Radix Sort
   with skip-pass and small-N insertion fast-paths (`fast_sort_u32/i32/u64/i64`),
   `O(N)` counting sort (`fast_sort_u8`), direct IEEE-754 total-order float sorting
@@ -376,8 +386,9 @@ kernels (`runtime/checked/collections_*.dew`):
   `binary_search_f64`/`f32` plus `sort_f64_bits`/`sort_f32_bits`/`sort_f64_bits_paired`),
   branchless binary search returning `SearchResult`, `O(N)` Quickselect
   `nth_element_u64`/`i64`, `is_sorted`, and in-place `dedup`.
-- `bloom.dew`: 512-bit cache-line blocked `BloomFilter` (1 cache line per query
-  + SIMD `bloom_union`) and zero-allocation 64-bit register `pub opaque` `MiniBloom`.
+- `bloom.dew`: 512-bit cache-line blocked opaque `BloomFilter` (1 cache line
+  per query + SIMD `.union(&other)`) and zero-allocation 64-bit register
+  `pub opaque` `MiniBloom`.
 
 Run `just check-stdlib-modules hash json bytes fs deque random codecs heap time collections`
 to verify every stdlib module on Linux x86-64 and WASI,
@@ -392,38 +403,44 @@ for full collection unit/stress coverage (`dew` auto-resolves the collection mod
 
 `dew` resolves `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` automatically alongside these modules (pass them explicitly only with direct `build/dewdrop-dew` or `--no-auto-stdlib`):
 
-- `io.dew`: Concrete Zig-style buffered `Reader` and `Writer` (`Array<U64>` packed
-  1 byte/byte with inline buffer + closed-tag runtime dispatch, zero vtables):
-  `peek_byte`, `take_byte`, `toss`, `discard`, `peek_bytes`, `read_some`,
-  `read_exact`, `read_all`, SWAR-accelerated `take_delimiter_exclusive/inclusive`,
-  fixed-width endian integer reads/writes (`u16`/`u32`/`u64` LE/BE), `splat_byte`,
-  `write_dec_u64/i64`, `write_hex_u64`, `reader_set_limit`, direct packed-buffer
-  `reader_stream_to` / `reader_stream_all`, plus convenience console helpers
-  `write`, `write_ln`, `write_bytes`, `write_ln_bytes`, `write_err`,
-  `write_err_ln`, `write_err_bytes`, `write_err_ln_bytes`, `read_in`, and
-  `read_in_all`.
+- `io.dew`: Concrete Zig-style opaque buffered `Reader` and `Writer` (backed by
+  a packed `Array<U64>` inline buffer + closed-tag runtime dispatch, zero
+  vtables): static constructors (`Reader::from_bytes`/`from_str`/`from_writer`/
+  `empty`/`stdin`, `Writer::to_memory`/`stdout`/`stderr`/`discard`) and dot-call
+  methods (`.peek_byte`, `.take_byte`, `.toss`, `.discard`, `.peek_bytes`,
+  `.read_some`, `.read_exact`, `.read_all`, SWAR-accelerated
+  `.take_delimiter_exclusive`/`inclusive`, fixed-width endian integer
+  reads/writes, `.splat_byte`, `.write_dec_u64`/`i64`, `.write_hex_u64`,
+  `.set_limit`, direct packed-buffer `.stream_to(&writer, max)` /
+  `.stream_all(&writer)`), plus convenience console helpers `write`, `write_ln`,
+  `write_bytes`, `write_ln_bytes`, `write_err`, `write_err_ln`,
+  `write_err_bytes`, `write_err_ln_bytes`, `read_in`, and `read_in_all`.
 - `args.dew` & `flags.dew` *(requires `bytes.dew`)*: Cross-target command-line
   argument access (`Args::count`/`get`, `args_count`, `args_get` on Linux and
-  WASI Preview 1) and a single-slot declarative CLI flag parser (`Flags::*`,
-  `flags_new`, `flag_bool`, `flag_str`, `flag_u32`, `flag_i64`, `flag_alias`,
-  `flags_parse`, `flag_has`, `flag_get`, `flag_get_u32`, `flag_get_i64`,
-  `flag_pos_count`, `flag_pos_get`, `flags_error`, `flags_format_usage`),
-  dogfooded by `dewdis`.
+  WASI Preview 1) and a single-slot opaque declarative CLI flag parser
+  (`Flags::new`, `.bool_flag`, `.str_flag`, `.u32_flag`, `.i64_flag`, `.alias`,
+  `.parse`, `.parse_range`, `.parse_packed`, `.has`, `.count`, `.get`,
+  `.get_at`, `.get_u32`, `.get_i64`, `.pos_count`, `.pos_get`, `.error`,
+  `.format_usage`, plus static `Flags::pack_arg`), dogfooded by `dewdis`.
 - `binbuf.dew` *(requires `bytes.dew`)*: Portable typed binary buffer builder,
-  backpatcher, and reader over `Array<U8>` (`Endian`, zero-overhead thin newtypes
-  `BinBuf` writer and `BinReader` cursor, `binbuf_new`, `binbuf_align`, LE/BE
-  integer and float writes/reads/patches, LEB128 varints, fixed byte arrays,
-  and numeric array codecs).
+  backpatcher, and reader as zero-overhead opaque thin newtypes `BinBuf`
+  (`BinBuf::new()`, `with_cap(cap)`, `from_bytes(&src)`, `.as_bytes()`,
+  `.as_view()`, `.align`, LE/BE integer and float writes/reads/patches, LEB128
+  varints, fixed byte arrays, and numeric array codecs) and `BinReader`
+  (`BinReader::new(len)`, `from_pos(start, len)`, `.read_*`, `.match_magic`),
+  plus `pub enum Endian`.
 - `env.dew` *(requires `bytes.dew`)*: Process environment variable, working
   directory, executable path, home directory, and temp directory helpers
   (`Env::*`, `env_get`, `env_get_bytes`, `env_has`, `env_cwd`, `env_exe`,
   `env_home_dir`, `env_temp_dir`).
 - `path.dew` *(standalone)*: Pure byte-level portable filesystem path
-  manipulation (`PathBuf` zero-copy builder, `Path::*` static namespace,
-  `path_is_abs`, `path_is_relative`, `path_join`, `path_join_str`,
-  `path_dirname`, `path_basename`, `path_extension`, `path_stem`,
-  `path_normalize`, `path_has_suffix`, `path_with_suffix`), POSIX `/` on
-  Unix/Wasm and Windows `\` + drive-prefix aware on Windows.
+  manipulation: opaque `PathBuf` builder (`PathBuf::new()`, `from_str(s)`,
+  `from_bytes(&b)`, `.push`, `.push_bytes`, `.normalize`, `.with_extension`,
+  `.basename`, `.dirname`, `.extension`, `.stem`, `.as_bytes()`, `.as_view()`)
+  and stateless `Path::*` static namespace (`Path::is_abs`, `is_relative`,
+  `join`, `join_str`, `dirname`, `basename`, `extension`, `stem`, `normalize`,
+  `has_suffix`, `with_suffix`), POSIX `/` on Unix/Wasm and Windows `\` +
+  drive-prefix aware on Windows.
 - `process.dew` *(requires `bytes.dew`, `types.dew`, `io.dew`, `env.dew`,
   `path.dew`, `fs.dew`)*: Native child process spawning, capture, `exec`,
   `PATH` lookup, and filesystem helpers (zero-copy `Command` builder with
