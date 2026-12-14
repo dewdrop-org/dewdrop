@@ -89,7 +89,7 @@ test 'answer adds two numbers' ... ok
 Run the exact same tests in WebAssembly (Wasmtime):
 
 ```sh
-dew test -Dtarget=wasm32-wasi hello.dew
+dew test --target=wasm32-wasi hello.dew
 ```
 
 ---
@@ -110,7 +110,7 @@ For a one-step build, use `dew build -o hello hello.dew` (`-o hello.exe` on Wind
 ### WebAssembly (WASI Preview 1 or WASI 0.2)
 
 ```sh
-dew -Dtarget=wasm32-wasi hello.dew > hello.wasm
+dew --target=wasm32-wasi hello.dew > hello.wasm
 dew link --target wasm32-wasi hello.wasm -o hello-wasi.wasm
 wasmtime run -W multi-memory=y hello-wasi.wasm
 echo $?   # 42
@@ -121,7 +121,7 @@ Use `--target wasm32-wasip2` for a WASI 0.2 component.
 ### JavaScript / TypeScript ESM bundle (`wasm-js`)
 
 ```sh
-dew build -Dtarget=wasm-js -o dist/hello hello.dew
+dew build --target=wasm-js -o dist/hello hello.dew
 ```
 
 This emits `dist/hello.wasm`, `dist/hello.mjs`, and `dist/hello.d.ts` ready to import from Node.js, Deno, Bun, or the browser.
@@ -170,7 +170,7 @@ pub fn main() -> I32 {
 }
 ```
 
-Run it natively on Linux, macOS, or Windows (or with `-Dtarget=wasm32-wasi`)—`dew` automatically resolves the required standard library modules (`io`, `flags`, `args`, `bytes`, `types`) with no manual stdlib paths:
+Run it natively on Linux, macOS, or Windows (or with `--target=wasm32-wasi`)—`dew` automatically resolves the required standard library modules (`io`, `flags`, `args`, `bytes`, `types`) with no manual stdlib paths:
 
 ```sh
 echo "Dew" | dew run greet.dew -- --prefix="Hi, "
@@ -189,7 +189,7 @@ offline example.
 | Task | Command |
 | --- | --- |
 | **Build & run (cached)** | `dew run hello.dew` *(auto-resolves stdlib modules; pass `--` to forward program args)* |
-| **Build native / WASI / JS** | `dew build -o hello hello.dew` / `dew build -Dtarget=wasm-js -o dist/app app.dew` |
+| **Build native / WASI / JS** | `dew build -o hello hello.dew` / `dew build --target=wasm-js -o dist/app app.dew` |
 | **Type-check only** | `dew check hello.dew` |
 | **Format code** | `dew fmt hello.dew` *(add `--check` for CI; macOS and Windows archives use Node.js for the bundled Wasm formatter)* |
 | **Run tests** | `dew test` *(auto-discovers `src/**/*.dew` and `tests/**/*.dew`)* |

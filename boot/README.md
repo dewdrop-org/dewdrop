@@ -1,6 +1,6 @@
 # Bare-Metal Boot Shims
 
-Canonical minimal boot and trap-entry assembly shims for Dewdrop `-Dos=none -Dprofile=kernel` builds linked with `dewlink --os none`.
+Canonical minimal boot and trap-entry assembly shims for Dewdrop `--os=none --profile=kernel` builds linked with `dewlink --os none`.
 
 ## RV64 OpenSBI Boot Shim (`boot/rv64_sbi_entry.S`)
 
@@ -23,8 +23,8 @@ Canonical minimal boot and trap-entry assembly shims for Dewdrop `-Dos=none -Dpr
 # 1. Build the compiler and dewlink
 just self-host && just dewlink
 
-# 2. Compile the freestanding RV64 kernel + per-hart scratch runtime (-Dper_hart=tp)
-build/dewdrop-dew -Dtarget=riscv64 -Dos=none -Dprofile=kernel -Dper_hart=tp \
+# 2. Compile the freestanding RV64 kernel + per-hart scratch runtime (--per-hart=tp)
+build/dewdrop-dew --target=riscv64 --os=none --profile=kernel --per-hart=tp \
     fixtures/kernel/rv64_sbi_hello.dew \
     runtime/foundation/per_hart_scratch.dew \
     > build/rv64_sbi_hello.o

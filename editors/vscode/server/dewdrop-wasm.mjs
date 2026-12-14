@@ -420,7 +420,7 @@ export async function compileWithWasm(options = {}) {
   return { exitCode, artifact, stderr, diagnostics, elapsedMs };
 }
 
-// Standalone CLI entry point: `node dewdrop-wasm.mjs [-Dtarget=...] file.dew ...`
+// Standalone CLI entry point: `node dewdrop-wasm.mjs [--target=...] file.dew ...`
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === __filename;
 if (isMain) {
   const cliArgs = process.argv.slice(2);

@@ -38,9 +38,9 @@ def compile_source(
     extra_flags: list[str] | None = None,
     expect_ok: bool = True,
 ) -> subprocess.CompletedProcess:
-    args = [str(compiler), f"-Dtarget={target}"]
+    args = [str(compiler), f"--target={target}"]
     if os_name is not None:
-        args.append(f"-Dos={os_name}")
+        args.append(f"--os={os_name}")
     if extra_flags:
         args.extend(extra_flags)
     args.extend(str(p) for p in src_paths)
@@ -133,8 +133,8 @@ def check_positive_all_targets(compiler: pathlib.Path, tmp: pathlib.Path) -> Non
     res = build_and_run_native(compiler, tmp, "pos_verify", FIXTURE, arch="x86_64", extra_flags=["--verify-ir"])
     assert res is not None and res.returncode == 0, f"x86_64 --verify-ir failed: {res}"
 
-    # 2. Native x86-64 with -Dclobber=true
-    res_clob = build_and_run_native(compiler, tmp, "pos_clobber", FIXTURE, arch="x86_64", extra_flags=["-Dclobber=true"])
+    # 2. Native x86-64 with --verify-clobber
+    res_clob = build_and_run_native(compiler, tmp, "pos_clobber", FIXTURE, arch="x86_64", extra_flags=["--verify-clobber"])
     assert res_clob is not None and res_clob.returncode == 0, f"x86_64 clobber failed: {res_clob}"
 
     # 3. --opt=release vs --opt=release --debug-info=full .text byte-identity

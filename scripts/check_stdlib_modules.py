@@ -145,7 +145,7 @@ def main():
                 command = mod_work / f"{name}-wasi.wasm"
                 for target, output in (("x86_64", obj), ("wasm32-wasi", wasm_obj)):
                     with output.open("wb") as artifact:
-                        run((compiler, f"-Dtarget={target}", source, *library_sources(name)), stdout=artifact)
+                        run((compiler, f"--target={target}", source, *library_sources(name)), stdout=artifact)
                 from native_link import dewlink_command
                 run(dewlink_command("linux-x86_64", obj, native, "--compiler", compiler))
                 run((sys.executable, ROOT / "scripts/link_wasm.py", wasm_obj, command, *link_flags))
@@ -178,7 +178,7 @@ def main():
                             raise RuntimeError(f"collections trap suite did not emit bounds trap: {res.stderr!r}")
 
                     with ThreadPoolExecutor(max_workers=2) as trap_pool:
-                        trap_futures = [trap_pool.submit(run_trap_suite, tf) for tf in ((), ("-Dtarget=wasm32-wasi",))]
+                        trap_futures = [trap_pool.submit(run_trap_suite, tf) for tf in ((), ("--target=wasm32-wasi",))]
                         for fut in trap_futures:
                             fut.result()
                     messages.append("collections: 19/19 collection bounds trap tests verified on Linux x86-64 and WASI")
@@ -195,10 +195,10 @@ def main():
             artifact = work / "compiler.wasm"
             linked = work / "compiler-command.wasm"
             with artifact.open("wb") as output:
-                run((compiler, "-Dtarget=wasm32-wasi", *source_files(executable=True)), stdout=output)
+                run((compiler, "--target=wasm32-wasi", *source_files(executable=True)), stdout=output)
             run((sys.executable, ROOT / "scripts/link_wasm.py", artifact, linked, "--compiler-host"))
             paths = (FIXTURES / "hash.dew", *library_sources("hash"))
-            expected = run((compiler, "-Dtarget=wasm32-wasi", *paths), capture_output=True).stdout
+            expected = run((compiler, "--target=wasm32-wasi", *paths), capture_output=True).stdout
             relative = tuple(path.relative_to(ROOT) for path in paths)
             actual = run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", linked, *relative),
                          cwd=ROOT, capture_output=True, timeout=15).stdout

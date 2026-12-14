@@ -132,7 +132,7 @@ def main():
         sources = (ROOT / "fixtures/checked/net_dns.dew", ROOT / "stdlib/net.dew", ROOT / "stdlib/bytes.dew")
         compiler = args.compiler.resolve()
         with obj.open("wb") as output:
-            subprocess.run((compiler, f"-Dtarget={arch}", "-Dos=linux", *sources), stdout=output, check=True)
+            subprocess.run((compiler, f"--target={arch}", "--os=linux", *sources), stdout=output, check=True)
         from native_link import dewlink_command
         subprocess.run(dewlink_command(f"linux-{arch}", obj, executable,
                                        "--clang", args.clang, "--lld", args.lld, "--compiler", compiler), check=True)

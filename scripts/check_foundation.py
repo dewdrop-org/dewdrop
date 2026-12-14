@@ -81,20 +81,20 @@ def check_rejections(compiler, self_hosted, work):
         ('freestanding;\nextern "dew.raw" { fn s(v: U64) -> U64 = "per_hart_gs_set"; }\n', b"invalid raw"),
         ('freestanding;\nextern "dew.raw" { fn s() -> Unit = "per_hart_fs_set"; }\n', b"invalid raw"),
     ]
-    linux_options = ("-Dtarget=x86_64", "-Dos=linux")
+    linux_options = ("--target=x86_64", "--os=linux")
     cases = [(example, reason, linux_options) for example, reason in examples]
     thread_key = 'freestanding;\nextern "dew.raw" { fn key() -> U64 = "linux_thread_key"; }\n'
     cases.extend((thread_key, b"unsupported", options) for options in (
-        ("-Dtarget=x86_64", "-Dos=windows"), ("-Dtarget=wasm32-wasi",),
+        ("--target=x86_64", "--os=windows"), ("--target=wasm32-wasi",),
     ))
     cases.extend((
-        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_tp_get"; }\n', b"unsupported", ("-Dtarget=x86_64", "-Dos=none")),
-        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_sscratch_get"; }\n', b"unsupported", ("-Dtarget=x86_64", "-Dos=none")),
-        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_gs_get"; }\n', b"unsupported", ("-Dtarget=riscv64", "-Dos=none")),
-        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_fs_get"; }\n', b"unsupported", ("-Dtarget=aarch64", "-Dos=none")),
-        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_tpidr_el0_get"; }\n', b"unsupported", ("-Dtarget=x86_64", "-Dos=none")),
-        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_tp_get"; }\n', b"unsupported", ("-Dtarget=wasm32-wasi",)),
-        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_gs_get"; }\n', b"unsupported", ("-Dtarget=wasm32-wasi",)),
+        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_tp_get"; }\n', b"unsupported", ("--target=x86_64", "--os=none")),
+        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_sscratch_get"; }\n', b"unsupported", ("--target=x86_64", "--os=none")),
+        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_gs_get"; }\n', b"unsupported", ("--target=riscv64", "--os=none")),
+        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_fs_get"; }\n', b"unsupported", ("--target=aarch64", "--os=none")),
+        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_tpidr_el0_get"; }\n', b"unsupported", ("--target=x86_64", "--os=none")),
+        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_tp_get"; }\n', b"unsupported", ("--target=wasm32-wasi",)),
+        ('freestanding;\nextern "dew.raw" { fn g() -> U64 = "per_hart_gs_get"; }\n', b"unsupported", ("--target=wasm32-wasi",)),
     ))
     for index, (example, reason, options) in enumerate(cases):
         source = work / f"reject-{index}.input.dew"
@@ -128,7 +128,7 @@ def check_linux(args, compiler, self_hosted, work, arch):
         sources.append(FOUNDATION / "linux_worker.dew")
     sources.extend((FIXTURES / "scalar_bits.dew", FIXTURES / "native_indirect.dew", FIXTURES / "linux.dew"))
     obj = work / f"linux-{arch}.o"
-    compile_unit(compiler, self_hosted, (f"-Dtarget={arch}", "-Dos=linux"), sources, obj)
+    compile_unit(compiler, self_hosted, (f"--target={arch}", "--os=linux"), sources, obj)
     parts = object_sections(obj.read_bytes(), MACHINES[arch])
     expected = LINUX_IMPORTS | (WORKER_IMPORTS if has_worker else set())
     actual = undefined_symbols(parts)
@@ -225,7 +225,7 @@ def check_desktop(args, compiler, self_hosted, work, platform):
         sources.append(FOUNDATION / "windows_arguments.dew")
     sources.extend((FIXTURES / "scalar_bits.dew", FIXTURES / "native_indirect.dew", FIXTURES / "desktop.dew"))
     elf = work / f"{platform}.o"
-    compile_unit(compiler, self_hosted, (f"-Dtarget={arch}", f"-Dos={host}"), sources, elf)
+    compile_unit(compiler, self_hosted, (f"--target={arch}", f"--os={host}"), sources, elf)
     data = elf.read_bytes()
     parts = object_sections(data, MACHINES[arch])
     if ".dew.extern" in parts or undefined_symbols(parts) & {"dd_mark", "dd_restore", "dd_enter", "dd_leave"}:
@@ -279,7 +279,7 @@ def check_wasm(args, compiler, self_hosted, work, facet):
     if not facet:
         sources.append(FOUNDATION / "wasi.dew")
     sources.extend((FIXTURES / "scalar_bits.dew", FIXTURES / "wasm.dew"))
-    compile_unit(compiler, self_hosted, (f"-Dtarget={target}", f"-Dos={profile}"), sources, core)
+    compile_unit(compiler, self_hosted, (f"--target={target}", f"--os={profile}"), sources, core)
     raw_imports = set(imports(core.read_bytes()))
     expected = {("os", "write_chunk", 0)}
     if not facet:
@@ -382,7 +382,7 @@ def check_component(args, compiler, self_hosted, work):
         source.write_text((FIXTURES / "socket.dew").read_text().replace("FOUNDATION_TEST_PORT", str(port)))
         sources = [FOUNDATION / name for name in ("unit.dew", "wasm.dew", "wasm_socket.dew")] + [source]
         raw = work / "socket-core.wasm"
-        compile_unit(compiler, self_hosted, ("-Dtarget=wasm32-wasi",), sources, raw)
+        compile_unit(compiler, self_hosted, ("--target=wasm32-wasi",), sources, raw)
         wiring = [(ROOT / "runtime" / "wasm" / "wasi.wat", "os"),
                   (FOUNDATION / "wasm_command.wat", "command"),
                   (FOUNDATION / "socket_abi.wat", "socket_abi")]
@@ -447,7 +447,7 @@ def verify(args, work):
         print("windows-x86_64: stack arguments and callback preservation passed with a local ABI probe")
         arguments = work / "windows-argv.o"
         sources = [FOUNDATION / name for name in ("unit.dew", "native_memory.dew", "windows_arguments.dew")]
-        compile_unit(compiler, True, ("-Dtarget=x86_64", "-Dos=windows"), sources, arguments)
+        compile_unit(compiler, True, ("--target=x86_64", "--os=windows"), sources, arguments)
         parser = work / "windows-argv"
         run(args.clang, "-O2", "-Wall", "-Wextra", "-Werror", "-o", parser,
             FIXTURES / "windows_arguments_probe.c", arguments)

@@ -34,9 +34,9 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="dewbug-build-") as directory:
         obj = Path(directory) / "dewbug.o"
-        flags = [f"-Dtarget={arch}", f"-Dos={host}", f"-Dmode={args.mode}"]
+        flags = [f"--target={arch}", f"--os={host}", f"-Fmode={args.mode}"]
         if use_host:
-            flags.append("-Ddebugger_host=true")
+            flags.append("-Fdebugger_host")
         with obj.open("wb") as out:
             res = subprocess.run([str(args.compiler), *flags, *(str(s) for s in sources)],
                                  cwd=ROOT, stdout=out, stderr=subprocess.PIPE, timeout=60)

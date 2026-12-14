@@ -495,32 +495,27 @@ export function parseCompilerCliArgs(rawArgs, options = {}) {
         continue;
       }
       if (arg === '--target' && i + 1 < rawArgs.length) {
-        compilerArgs.push(`-Dtarget=${normalizeTarget(rawArgs[++i])}`);
+        compilerArgs.push(`--target=${normalizeTarget(rawArgs[++i])}`);
         continue;
       }
       if (arg.startsWith('--target=')) {
-        compilerArgs.push(`-Dtarget=${normalizeTarget(arg.slice('--target='.length))}`);
+        compilerArgs.push(`--target=${normalizeTarget(arg.slice('--target='.length))}`);
         continue;
       }
       if (arg === '--os' && i + 1 < rawArgs.length) {
-        compilerArgs.push(`-Dos=${rawArgs[++i]}`);
+        compilerArgs.push(`--os=${rawArgs[++i]}`);
         continue;
       }
       if (arg.startsWith('--os=')) {
-        compilerArgs.push(`-Dos=${arg.slice('--os='.length)}`);
+        compilerArgs.push(`--os=${arg.slice('--os='.length)}`);
+        continue;
+      }
+      if (arg === '-F' && i + 1 < rawArgs.length) {
+        compilerArgs.push(`-F${rawArgs[++i]}`);
         continue;
       }
       if (arg === '-D' && i + 1 < rawArgs.length) {
-        const val = rawArgs[++i];
-        if (val.startsWith('target=')) {
-          compilerArgs.push(`-Dtarget=${normalizeTarget(val.slice('target='.length))}`);
-        } else {
-          compilerArgs.push(`-D${val}`);
-        }
-        continue;
-      }
-      if (arg.startsWith('-Dtarget=')) {
-        compilerArgs.push(`-Dtarget=${normalizeTarget(arg.slice('-Dtarget='.length))}`);
+        compilerArgs.push(`-D${rawArgs[++i]}`);
         continue;
       }
       if (VALUE_TAKING_OPTIONS.has(arg) && i + 1 < rawArgs.length) {

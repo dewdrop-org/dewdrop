@@ -31,7 +31,7 @@ def run(command, expected=0, quiet=False):
 def compile_dew(compiler, target, sources, output):
     with output.open("wb") as output_file:
         completed = subprocess.run(
-            (compiler, f"-Dtarget={target}", *sources),
+            (compiler, f"--target={target}", *sources),
             cwd=ROOT,
             stdout=output_file,
             stderr=subprocess.PIPE,

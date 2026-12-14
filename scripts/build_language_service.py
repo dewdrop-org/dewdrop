@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the Dew language service Wasm + ESM + .d.ts bundle via `./dew build -Dtarget=wasm-js`."""
+"""Build the Dew language service Wasm + ESM + .d.ts bundle via `./dew build --target=wasm-js`."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def _build_wasm_js(out_mjs: Path, sources: list[Path], dew_bin: Path, validate: 
         sys.executable, str(ROOT / "dew"),
         "build",
         "--compiler", str(dew_bin),
-        "-Dtarget=wasm-js",
+        "--target=wasm-js",
         "--no-top-level-await",
         "-o",
         str(out_mjs),
@@ -85,7 +85,7 @@ def _build_compiler_wasm(out_dir: Path, dew_bin: Path) -> None:
     out_wasm = out_dir / "dewdrop.wasm"
     try:
         comp = subprocess.run(
-            [str(dew_bin), "-Dtarget=wasm32-wasi", *[str(p) for p in self_sources]],
+            [str(dew_bin), "--target=wasm32-wasi", *[str(p) for p in self_sources]],
             cwd=ROOT,
             capture_output=True,
         )

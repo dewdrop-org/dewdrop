@@ -152,7 +152,7 @@ def run(*args, stdin=None, require_empty_stderr=False):
 def build_dew_runner(compiler, directory, name, sources):
     obj = directory / f"{name}.o"
     exe = directory / name
-    data = run(str(compiler), "-Dtarget=x86_64", "-Dos=linux", *sources)
+    data = run(str(compiler), "--target=x86_64", "--os=linux", *sources)
     obj.write_bytes(data)
     from native_link import dewlink_command
     run(*dewlink_command("linux-x86_64", obj, exe, "--compiler", compiler))

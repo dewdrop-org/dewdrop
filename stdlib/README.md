@@ -153,12 +153,12 @@ pub fn main() -> U32 {
 ```
 
 ```sh
-build/dewdrop-dew -Dtarget=wasm32-wasi app.dew > build/app.wasm
+build/dewdrop-dew --target=wasm32-wasi app.dew > build/app.wasm
 python3 scripts/link_wasm.py build/app.wasm build/app-command.wasm
 ```
 
 For Facet, change the namespace to `std:facet` and compile with
-`-Dtarget=wasm32-unknown -Dos=facet`. A shared source file can use
+`--target=wasm32-unknown --os=facet`. A shared source file can use
 `#feature(os == "facet")` or `#feature(os == "wasi")` on the corresponding
 extern declarations. The linker selects the command adapter from the host
 imports.
@@ -187,7 +187,7 @@ pub fn main() -> I32 {
 ```sh
 ./dew run app.dew
 # Or when invoking build/dewdrop-dew directly (or passing --no-auto-stdlib):
-build/dewdrop-dew -Dtarget=wasm32-unknown app.dew stdlib/hash.dew > build/app.wasm
+build/dewdrop-dew --target=wasm32-unknown app.dew stdlib/hash.dew > build/app.wasm
 ```
 
 When invoking `build/dewdrop-dew` directly (or using `--no-auto-stdlib`), include
@@ -469,7 +469,7 @@ end-to-end host TLS 1.3 + HTTPS.
 
 ## Native systems and kernel foundation modules
 
-Zero-allocation, freestanding- and kernel-profile-safe (`-Dos=none -Dprofile=kernel`)
+Zero-allocation, freestanding- and kernel-profile-safe (`--os=none --profile=kernel`)
 modules built on transparent opaque single-variant ADTs, `#repr(C)`/`#align(N)`
 layouts, `Option<NonNull<T>>` zero-niche optimization, and explicit `unsafe` blocks:
 
@@ -497,4 +497,4 @@ layouts, `Option<NonNull<T>>` zero-niche optimization, and explicit `unsafe` blo
 
 Run `just check-native-memory` to run the full positive, negative, cross-module
 opacity, native allocator execution, `llvm-objdump` codegen inspection, and
-bare-metal `-Dos=none -Dprofile=kernel` ELF verification suite.
+bare-metal `--os=none --profile=kernel` ELF verification suite.

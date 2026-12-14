@@ -46,33 +46,53 @@ def normalize_target(raw: str | None) -> str | None:
     return TARGET_ALIASES.get(raw, raw)
 
 
-def parse_defines(defines, *, target: str | None = None, os_name: str | None = None,
-                  runner: str | None = None) -> tuple[dict[str, str], bool]:
-    """Parse -D flags merged with --target / --os / --runner.
+RESERVED_DEFINE_NAMES = frozenset({
+    "target", "os", "runtime", "profile",
+    "max_specializations", "max_scratch_slots", "max_recursion_depth",
+    "per_hart", "no_simd", "simd", "rvv", "zba", "zbb",
+    "clobber", "spills", "lifetime_window", "align_loops", "custom_caps",
+})
 
-    Returns (defines_dict, wasi2_flag).
+
+def _single_option(flag: str, value) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return None
+        if len(value) > 1:
+            raise ValueError(f"duplicate option: {flag}")
+        return str(value[0])
+    return str(value)
+
+
+def parse_defines(defines, *, target=None, os_name=None,
+                  runner=None) -> tuple[dict[str, str], bool]:
+    """Parse -D compile-time constants plus first-class --target / --os / --runner.
+
+    Returns (meta_dict, wasi2_flag) where meta_dict holds 'target', 'os', 'runtime'
+    (if given) and parsed '-D' entries are validated against reserved compiler names.
     """
     parsed: dict[str, str] = {}
     for define in defines:
         name, sep, value = define.partition("=")
-        if not sep or not name:
-            raise ValueError(f"expected -Dname=value, got -D{define}")
+        if not name:
+            raise ValueError(f"expected -Dname or -Dname=value, got -D{define}")
+        if name in RESERVED_DEFINE_NAMES:
+            raise ValueError(f"-D is for compile-time constants; use a first-class compiler flag instead of -D{name}")
         if name in parsed:
-            raise ValueError(f"duplicate feature: {name}")
-        parsed[name] = value
+            raise ValueError(f"duplicate constant define: {name}")
+        parsed[name] = value if sep else None
 
-    if target is not None:
-        if "target" in parsed:
-            raise ValueError("duplicate target selection (--target and -Dtarget)")
-        parsed["target"] = target
-    if os_name is not None:
-        if "os" in parsed:
-            raise ValueError("duplicate OS selection (--os and -Dos)")
-        parsed["os"] = os_name
-    if runner is not None:
-        if "runtime" in parsed:
-            raise ValueError("duplicate runner selection (--runner and -Druntime)")
-        parsed["runtime"] = runner
+    target_val = _single_option("--target", target)
+    os_val = _single_option("--os", os_name)
+    runner_val = _single_option("--runner", runner)
+    if target_val is not None:
+        parsed["target"] = target_val
+    if os_val is not None:
+        parsed["os"] = os_val
+    if runner_val is not None:
+        parsed["runtime"] = runner_val
 
     wasi2 = False
     if "target" in parsed:
@@ -169,12 +189,38 @@ def parse_module_specs(raw_specs) -> list[tuple[str, str]]:
 
 
 def add_target_options(parser, *, with_runner: bool = False) -> None:
-    parser.add_argument("--target", help="compilation target (e.g. x86_64, aarch64, riscv64, wasm32-wasi, wasm32-wasip2, wasm32-js)")
-    parser.add_argument("--os", dest="os_name", help="target operating system (e.g. linux, macos, windows, wasi, facet, js, none)")
+    parser.add_argument("--target", action="append", default=[],
+                        help="compilation target (e.g. x86_64, aarch64, riscv64, wasm32-wasi, wasm32-wasip2, wasm32-js)")
+    parser.add_argument("--os", dest="os_name", action="append", default=[],
+                        help="target operating system (e.g. linux, macos, windows, wasi, facet, js, none)")
     if with_runner:
-        parser.add_argument("--runner", help="execution runner (native, wasmtime, slipstream, or qemu)")
-    parser.add_argument("-D", dest="defines", action="append", default=[], metavar="NAME=VALUE",
-                        help="define a compile-time #feature flag (also accepts -Dtarget=..., -Dos=..., -Druntime=...)")
+        parser.add_argument("--runner", action="append", default=[],
+                            help="execution runner (native, wasmtime, slipstream, or qemu)")
+    parser.add_argument("--profile", choices=("checked", "compact", "large", "kernel"),
+                        help="runtime capacity/compilation profile")
+    parser.add_argument("--max-specializations", dest="max_specializations", type=int,
+                        help="override generic specialization cap (1..65536)")
+    parser.add_argument("--max-scratch-slots", dest="max_scratch_slots", type=int,
+                        help="override activation scratch slot cap (1..4096)")
+    parser.add_argument("--max-recursion-depth", dest="max_recursion_depth", type=int,
+                        help="override recursive fn depth cap (1..65536)")
+    parser.add_argument("--per-hart", dest="per_hart",
+                        choices=("none", "tp", "sscratch", "gs", "fs", "tpidr_el0", "tpidr_el1", "hook"),
+                        help="select freestanding per-hart scratch anchor register")
+    parser.add_argument("--no-simd", dest="no_simd", action="store_true", help="disable SIMD auto-vectorization")
+    parser.add_argument("--rvv", dest="rvv", action="store_true", help="enable VLEN-agnostic RVV 1.0 auto-vectorization on riscv64")
+    parser.add_argument("--no-zba", dest="no_zba", action="store_true", help="disable RV64 Zba instructions")
+    parser.add_argument("--no-zbb", dest="no_zbb", action="store_true", help="disable RV64 Zbb instructions")
+    parser.add_argument("--verify-clobber", dest="verify_clobber", action="store_true", help="enable native register-clobber verifier")
+    parser.add_argument("--warn-spills", dest="warn_spills", action="store_true", help="emit register-spill diagnostics")
+    parser.add_argument("--no-lifetime-window", dest="no_lifetime_window", action="store_true", help="disable lifetime-window block scheduling")
+    parser.add_argument("--align-loops", dest="align_loops", nargs="?", const="auto", choices=("auto", "off"),
+                        help="configure automatic loop alignment (auto or off)")
+    parser.add_argument("--no-vectors", dest="no_vectors", action="store_true", help="disable SIMD in the Dew runtime byte scanner")
+    parser.add_argument("-F", dest="features", action="append", default=[], metavar="NAME[=VALUE]",
+                        help="define a compile-time #feature flag (bare -Fname sets Bool true)")
+    parser.add_argument("-D", dest="defines", action="append", default=[], metavar="NAME[=VALUE]",
+                        help="define a developer-visible compile-time const binding")
 
 
 def add_compiler_options(parser, *, default_compiler=None) -> None:
@@ -225,10 +271,47 @@ def add_native_link_options(parser, *, include_macos_sdk: bool = True) -> None:
 
 def build_compiler_flags(args, defines: dict[str, str], *, skip_runtime_define: bool = False) -> list[str]:
     flags: list[str] = []
+    if "target" in defines and defines["target"] is not None:
+        flags.extend(("--target", str(defines["target"])))
+    if "os" in defines and defines["os"] is not None:
+        flags.extend(("--os", str(defines["os"])))
+    if not skip_runtime_define and "runtime" in defines and defines["runtime"] is not None:
+        flags.append(f"-Fruntime={defines['runtime']}")
+    if getattr(args, "profile", None):
+        flags.extend(("--profile", str(args.profile)))
+    if getattr(args, "max_specializations", None) is not None:
+        flags.extend(("--max-specializations", str(args.max_specializations)))
+    if getattr(args, "max_scratch_slots", None) is not None:
+        flags.extend(("--max-scratch-slots", str(args.max_scratch_slots)))
+    if getattr(args, "max_recursion_depth", None) is not None:
+        flags.extend(("--max-recursion-depth", str(args.max_recursion_depth)))
+    if getattr(args, "per_hart", None):
+        flags.extend(("--per-hart", str(args.per_hart)))
+    if getattr(args, "no_simd", False):
+        flags.append("--no-simd")
+    if getattr(args, "rvv", False):
+        flags.append("--rvv")
+    if getattr(args, "no_zba", False):
+        flags.append("--no-zba")
+    if getattr(args, "no_zbb", False):
+        flags.append("--no-zbb")
+    if getattr(args, "verify_clobber", False):
+        flags.append("--verify-clobber")
+    if getattr(args, "warn_spills", False):
+        flags.append("--warn-spills")
+    if getattr(args, "no_lifetime_window", False):
+        flags.append("--no-lifetime-window")
+    if getattr(args, "align_loops", None):
+        flags.append(f"--align-loops={args.align_loops}")
+    for feat in getattr(args, "features", ()):
+        flags.append(f"-F{feat}")
     for name, value in defines.items():
-        if skip_runtime_define and name == "runtime":
+        if name in ("target", "os", "runtime"):
             continue
-        flags.append(f"-D{name}={value}")
+        if value is None:
+            flags.append(f"-D{name}")
+        else:
+            flags.append(f"-D{name}={value}")
     if getattr(args, "no_optimize", False):
         flags.append("--no-optimize")
     if getattr(args, "verify_ir", False):

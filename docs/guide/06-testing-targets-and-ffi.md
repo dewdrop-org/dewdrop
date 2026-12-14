@@ -45,10 +45,10 @@ test "only runs under Wasmtime" {
 | Command | Target | Runner |
 | --- | --- | --- |
 | `./dew test` | Host native (`x86_64`, `aarch64`, or `riscv64`) | Native executable |
-| `./dew test -Dtarget=wasm32-wasi` | `wasm32-wasi` (`wasm-wasi` alias accepted) | `wasmtime` (Preview 1) |
-| `./dew test -Dtarget=wasm32-wasip2` | `wasm32-wasi` linked with `--wasi2` (`wasm-wasip2`, `wasi2` aliases accepted) | `wasmtime` (pure adapter-free WASI 0.2) |
-| `./dew test -Druntime=wasmtime` | Automatically selects `wasm32-wasi` | `wasmtime` |
-| `./dew test -Druntime=slipstream` | Automatically selects `wasm32-wasi` | `slip` (or `$DEW_SLIPSTREAM`) |
+| `./dew test --target=wasm32-wasi` | `wasm32-wasi` (`wasm-wasi` alias accepted) | `wasmtime` (Preview 1) |
+| `./dew test --target=wasm32-wasip2` | `wasm32-wasi` linked with `--wasi2` (`wasm-wasip2`, `wasi2` aliases accepted) | `wasmtime` (pure adapter-free WASI 0.2) |
+| `./dew test --runner=wasmtime` | Automatically selects `wasm32-wasi` | `wasmtime` |
+| `./dew test --runner=slipstream` | Automatically selects `wasm32-wasi` | `slip` (or `$DEW_SLIPSTREAM`) |
 | `./dew test --lockfile path/to/dew.lock` | Any | Resolves locked foreign packages |
 
 Test code can branch on the active runner with `#feature(runtime == "native")`, `#feature(runtime == "wasmtime")`, or `#feature(runtime == "slipstream")`.
@@ -82,8 +82,8 @@ Run benchmarks with statistical summaries, Mann-Whitney U significance tests, an
 ./dew bench --list benches/hash.dew          # List discovered benchmarks without running
 ./dew bench --save baseline.json             # Record raw samples as JSON (dew-bench-v1)
 ./dew bench --compare baseline.json          # Compare against a saved baseline (95% bootstrap CI)
-./dew bench -Dtarget=wasm32-wasi             # Run benchmarks under Wasmtime
-./dew bench -Dtarget=riscv64                 # Cross-run on RV64 (native or QEMU)
+./dew bench --target=wasm32-wasi             # Run benchmarks under Wasmtime
+./dew bench --target=riscv64                 # Cross-run on RV64 (native or QEMU)
 ```
 
 Normal builds and `--test` builds skip `bench` blocks completely.
@@ -108,15 +108,15 @@ Format Dew source files with the zero-AST, zero-libc streaming formatter (`tooli
 
 ## 3. Targets, OS Profiles & Support Matrix
 
-Select output targets with `-Dtarget=TARGET` and override the OS seen by `#feature(os == ...)` with `-Dos=OS`.
+Select output targets with `--target=TARGET` and override the OS seen by `#feature(os == ...)` with `--os=OS`.
 
 ### Valid `-Dtarget` and `-Dos` combinations
 
 | `-Dtarget` value | Output Format | Default `-Dos` | Other Allowed `-Dos` |
 | --- | --- | --- | --- |
-| `x86_64`, `x86_64-fp16` | Relocatable ELF64 object (x86-64-v3 AVX2/FMA/BMI by default; scalar-only under `-Dno_simd=true` / `-Dprofile=kernel`) | Host OS (`linux`, `macos`, `windows`) | `linux`, `macos`, `windows`, `unknown`, `none` |
+| `x86_64`, `x86_64-fp16` | Relocatable ELF64 object (x86-64-v3 AVX2/FMA/BMI by default; scalar-only under `--no-simd` / `--profile=kernel`) | Host OS (`linux`, `macos`, `windows`) | `linux`, `macos`, `windows`, `unknown`, `none` |
 | `aarch64`, `aarch64-fp16` | Relocatable ELF64 object (128-bit NEON auto-vectorization) | Host OS | `linux`, `macos`, `windows`, `unknown`, `none` |
-| `riscv64`, `riscv64-fp16` | Relocatable ELF64 object (scalar RV64GC + Zba/Zbb default; `-Dzba=false`/`-Dzbb=false` opt-out; `-Drvv=true` enables VLEN-agnostic RVV 1.0 auto-vectorization) | Host OS | `linux`, `macos`, `windows`, `unknown`, `none` |
+| `riscv64`, `riscv64-fp16` | Relocatable ELF64 object (scalar RV64GC + Zba/Zbb default; `--no-zba`/`--no-zbb` opt-out; `--rvv` enables VLEN-agnostic RVV 1.0 auto-vectorization) | Host OS | `linux`, `macos`, `windows`, `unknown`, `none` |
 | `wasm32-wasi`, `wasm32-wasi-fp16` | Multi-memory core Wasm module | `wasi` | *(only `wasi`)* |
 | `wasm32-unknown`, `wasm32-unknown-fp16` | Multi-memory core Wasm module | `unknown` | `facet` |
 | `wasm32-js` (`wasm-js`), `wasm32-js-fp16` *(self-hosted)* | Multi-memory Wasm + `DEWJS01` ESM metadata | `js` | *(only `js`)* |
@@ -127,14 +127,14 @@ Select output targets with `-Dtarget=TARGET` and override the OS seen by `#featu
 
 | Platform | Linking Model | Runtime Characteristics |
 | --- | --- | --- |
-| **Linux x86-64 / AArch64 / RV64** | Static ELF, **zero libc** (`dewlink` / `lld -flavor gnu -static`; on-demand runtime linking, executable DCE, auto-links OpenSSL only if `stdlib/tls.dew` is used; bare-metal `--os none --text-base` supported for S-mode/OpenSBI kernels) | Full checked runtime, parallel scoped tasks, streams/sync FS, IPv4/IPv6 TCP+UDP, DNS, HTTP/TLS, AVX2 / 128-bit NEON / RV64 Zba+Zbb & opt-in `-Drvv=true` RVV 1.0 auto-vectorization, self-hosted compiler host |
+| **Linux x86-64 / AArch64 / RV64** | Static ELF, **zero libc** (`dewlink` / `lld -flavor gnu -static`; on-demand runtime linking, executable DCE, auto-links OpenSSL only if `stdlib/tls.dew` is used; bare-metal `--os none --text-base` supported for S-mode/OpenSBI kernels) | Full checked runtime, parallel scoped tasks, streams/sync FS, IPv4/IPv6 TCP+UDP, DNS, HTTP/TLS, AVX2 / 128-bit NEON / RV64 Zba+Zbb & opt-in `--rvv` RVV 1.0 auto-vectorization, self-hosted compiler host |
 | **macOS x86-64 / AArch64** | ELF translated to Mach-O, links `libSystem` | Full native checked runtime & stdlib parity (streams, sync FS, clocks, args/env, processes, IPv4/IPv6 TCP+UDP/DNS), `MAP_JIT` code publication, parallel scoped tasks (pthreads), self-hosted compiler host *(host TLS remains Linux-only; desktop archives ship native `dewdrop`/`dewbug`/`dewdis` + Python `dew` wrapper + Wasm fmt/LSP)* |
 | **Windows x86-64 / AArch64** | ELF translated to COFF, imports `kernel32` (and `ws2_32.dll` on demand when networking is used) | Full native checked runtime & stdlib parity (streams, sync FS, clocks, args/env, processes, IPv4/IPv6 TCP+UDP/DNS via Winsock2 thunks), parallel scoped tasks (Win32), SysV-to-Win64 thunks; x86-64 supports compiler host *(host TLS remains Linux-only)* |
 | **Wasm WASI Preview 1** | Core Wasm merged with checked runtime + `wasi.wat` | Multi-memory command (`_start` + `memory`), files (preopen), clocks, serial tasks, WASI self-hosted compiler |
 | **Wasm WASI 0.2 (pure `--wasi2`)** | Adapter-free WASI 0.2 component (`link_wasm.py --wasi2`) | Native WASI 0.2 FS, streams, clocks, and IPv4/IPv6 TCP + UDP with zero Preview 1 adapter |
 | **Wasm WASI 0.2 Sockets (legacy)** | Component wrapped via `wasm-tools` + `--wasi-sockets-adapter` | Preview 1 command + WASI 0.2 IPv4 TCP (`net.dew`, `http.dew`) |
 | **Wasm Facet 0.1** | Core Wasm merged with checked runtime + `facet.wat` | Exact `std:facet` host imports, multi-result host adapter |
-| **Wasm JS / TypeScript (`wasm-js`)** | `dew build -Dtarget=wasm-js` (`scripts/link_wasm_js.py`) | Reusable `.wasm` + ESM `.mjs` + `.d.ts` with bidirectional JS object/string/array hoisting & static ESM `extern` linking |
+| **Wasm JS / TypeScript (`wasm-js`)** | `dew build --target=wasm-js` (`scripts/link_wasm_js.py`) | Reusable `.wasm` + ESM `.mjs` + `.d.ts` with bidirectional JS object/string/array hoisting & static ESM `extern` linking |
 
 ---
 
@@ -149,14 +149,14 @@ The compiler always emits an unlinked object (`.o`) or core module (`.wasm`). De
 ./dew build -o build/app app.dew
 
 # Or compile and link in two explicit steps
-./dew -Dtarget=x86_64 app.dew > build/app.o
+./dew --target=x86_64 app.dew > build/app.o
 build/dewlink build/app.o -o build/app --os linux --target x86_64 --compiler build/dewdrop-dew
 
 # Cross-link for macOS ARM64 (with an SDK) or Windows x86-64
-./dew -Dtarget=aarch64 -Dos=macos app.dew > build/app-arm.o
+./dew --target=aarch64 --os=macos app.dew > build/app-arm.o
 build/dewlink build/app-arm.o -o build/app-mac --os macos --target aarch64 --macos-sdk /path/to/MacOSX.sdk
 
-./dew -Dtarget=x86_64 -Dos=windows app.dew > build/app-win.o
+./dew --target=x86_64 --os=windows app.dew > build/app-win.o
 build/dewlink build/app-win.o -o build/app.exe --os windows --target x86_64
 ```
 
@@ -179,7 +179,7 @@ Useful native linking flags (accepted by `dewlink`, `dew build`, and `dew test` 
 
 ```sh
 # WASI Preview 1 command (default)
-./dew -Dtarget=wasm32-wasi app.dew > build/app.wasm
+./dew --target=wasm32-wasi app.dew > build/app.wasm
 python3 scripts/link_wasm.py build/app.wasm build/app-wasi.wasm
 wasmtime run -W multi-memory=y build/app-wasi.wasm
 
@@ -188,7 +188,7 @@ python3 scripts/link_wasm.py --wasi2 build/app.wasm build/app-wasi2.wasm
 wasmtime run -W multi-memory=y --dir=. -S inherit-network=y -S allow-ip-name-lookup=y build/app-wasi2.wasm
 
 # Facet 0.1 command (auto-detected if importing std:facet, or pass --facet)
-./dew -Dtarget=wasm32-unknown -Dos=facet app.dew > build/app-facet.wasm
+./dew --target=wasm32-unknown --os=facet app.dew > build/app-facet.wasm
 python3 scripts/link_wasm.py --facet build/app-facet.wasm build/app-facet-cmd.wasm
 
 # Legacy WASI 0.2 sockets component (for stdlib/net.dew and stdlib/http.dew)
@@ -196,10 +196,10 @@ python3 scripts/link_wasm.py build/app.wasm build/app-net.wasm \
   --wasi-sockets-adapter path/to/wasi_snapshot_preview1.command.wasm
 ```
 
-### JavaScript / TypeScript ESM bundling (`dew build -Dtarget=wasm-js`)
+### JavaScript / TypeScript ESM bundling (`dew build --target=wasm-js`)
 
 ```sh
-./dew build -Dtarget=wasm-js -o dist/app app.dew
+./dew build --target=wasm-js -o dist/app app.dew
 # Emits dist/app.wasm, dist/app.mjs, and dist/app.d.ts
 ```
 

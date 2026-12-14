@@ -45,7 +45,7 @@ def check_emitter(compiler, directory):
             source.write_text("".join(f"export fn pad{i}() -> U32 {{ {i + 1}u32 }}\n"
                                       for i in range(prefix)) + body)
             base, _ = compile_object(compiler, source, "x86_64")
-            trial, _ = compile_object(compiler, source, "x86_64", "-Dalign_loops=auto")
+            trial, _ = compile_object(compiler, source, "x86_64", "--align-loops=auto")
             before = sections(base)[".text"]
             after = sections(trial)[".text"]
             if after != before:
@@ -58,7 +58,7 @@ def check_emitter(compiler, directory):
                     selected_source = source.read_text()
             if prefix == 0:
                 for level in ("line", "full"):
-                    dbg, _ = compile_object(compiler, source, "x86_64", "-Dalign_loops=auto",
+                    dbg, _ = compile_object(compiler, source, "x86_64", "--align-loops=auto",
                                             "--opt=release", "--debug-info=" + level)
                     assert sections(trial) == sections(dbg)
         assert (changed > 0) == positive, (bound, changed)
@@ -66,7 +66,7 @@ def check_emitter(compiler, directory):
     for target, flags in (("aarch64", ()), ("riscv64", ()), ("wasm32-wasi", ()),
                           ("x86_64", ("--opt=debug", "--debug-info=full"))):
         assert compile_object(compiler, source, target, *flags) == compile_object(
-            compiler, source, target, *flags, "-Dalign_loops=auto")
+            compiler, source, target, *flags, "--align-loops=auto")
 
     if (native_host_arch(), native_host_os()) == ("x86_64", "linux"):
         executable = directory / "program"

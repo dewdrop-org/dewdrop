@@ -36,7 +36,7 @@ def compile_and_run_both(
     wasm_obj = tmp / f"{name}.wasm"
     wasi_cmd = tmp / f"{name}-wasi.wasm"
 
-    proc_nat = run([str(compiler), "-Dtarget=x86_64", *(str(s) for s in sources)])
+    proc_nat = run([str(compiler), "--target=x86_64", *(str(s) for s in sources)])
     obj.write_bytes(proc_nat.stdout)
     from native_link import dewlink_command
     run(dewlink_command("linux-x86_64", obj, exe, "--compiler", compiler))
@@ -48,7 +48,7 @@ def compile_and_run_both(
             f"stderr: {res_nat.stderr.decode('utf-8', 'replace')}"
         )
 
-    proc_wasm = run([str(compiler), "-Dtarget=wasm32-wasi", *(str(s) for s in sources)])
+    proc_wasm = run([str(compiler), "--target=wasm32-wasi", *(str(s) for s in sources)])
     wasm_obj.write_bytes(proc_wasm.stdout)
     run([sys.executable, str(ROOT / "scripts" / "link_wasm.py"), str(wasm_obj), str(wasi_cmd)])
     res_wasi = run(["wasmtime", "run", "-W", "multi-memory=y", str(wasi_cmd)], check=False)
@@ -102,7 +102,7 @@ pub fn main() -> I32 {
 
     # Verify --debug-info=full compiles cleanly on x86-64 (DWARF subprograms + inlined Type::method)
     dbg_obj = tmp / "core_dbg.o"
-    dbg_obj.write_bytes(run([str(compiler), "-Dtarget=x86_64", "--debug-info=full", str(fixture)]).stdout)
+    dbg_obj.write_bytes(run([str(compiler), "--target=x86_64", "--debug-info=full", str(fixture)]).stdout)
     if dbg_obj.stat().st_size == 0:
         raise AssertionError("expected non-empty --debug-info=full object")
 
@@ -202,7 +202,7 @@ pub fn main() -> I32 {
     )
     obj = tmp / "fnptr_ns.o"
     exe = tmp / "fnptr_ns.bin"
-    obj.write_bytes(run([str(compiler), "-Dtarget=x86_64", str(fnptr_src)]).stdout)
+    obj.write_bytes(run([str(compiler), "--target=x86_64", str(fnptr_src)]).stdout)
     from native_link import dewlink_command
     run(dewlink_command("linux-x86_64", obj, exe, "--compiler", compiler))
     run([str(exe)])
@@ -442,7 +442,7 @@ pub fn main() -> I32 {
     for label, code in cases:
         f = tmp / f"neg_{label}.dew"
         f.write_text(code, encoding="utf-8")
-        proc = run([str(compiler), "-Dtarget=x86_64", str(f)], check=False)
+        proc = run([str(compiler), "--target=x86_64", str(f)], check=False)
         if proc.returncode == 0:
             raise AssertionError(f"negative case {label} unexpectedly compiled cleanly")
 
@@ -641,7 +641,7 @@ pub fn main() -> I32 {
     for label, code, expected_snippets in diag_cases:
         f = tmp / f"diag_{label}.dew"
         f.write_text(code, encoding="utf-8")
-        proc = run([str(compiler), "-Dtarget=x86_64", str(f)], check=False)
+        proc = run([str(compiler), "--target=x86_64", str(f)], check=False)
         if proc.returncode == 0:
             raise AssertionError(f"diagnostic case {label} unexpectedly compiled cleanly")
         stderr = proc.stderr.decode("utf-8", "replace")
@@ -675,7 +675,7 @@ pub fn main() -> I32 {
 """,
         encoding="utf-8",
     )
-    run([str(compiler), "-Dtarget=x86_64", str(opaque_ok), "--module", "lib", str(opaque_def)])
+    run([str(compiler), "--target=x86_64", str(opaque_ok), "--module", "lib", str(opaque_def)])
 
     opaque_bad = opaque_app_dir / "opaque_bad.dew"
     opaque_bad.write_text(
@@ -689,7 +689,7 @@ pub fn main() -> I32 {
 """,
         encoding="utf-8",
     )
-    proc = run([str(compiler), "-Dtarget=x86_64", str(opaque_bad), "--module", "lib", str(opaque_def)], check=False)
+    proc = run([str(compiler), "--target=x86_64", str(opaque_bad), "--module", "lib", str(opaque_def)], check=False)
     if proc.returncode == 0:
         raise AssertionError("negative case opaque cross-module field access unexpectedly compiled cleanly")
 

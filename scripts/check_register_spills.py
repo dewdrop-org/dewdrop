@@ -23,8 +23,8 @@ WARNING = re.compile(
 
 
 def compile_object(compiler, source, target, *flags):
-    os_flag = ("-Dos=linux",) if target in NATIVE_TARGETS else ()
-    result = subprocess.run((compiler, f"-Dtarget={target}", *os_flag, *flags, source),
+    os_flag = ("--os=linux",) if target in NATIVE_TARGETS else ()
+    result = subprocess.run((compiler, f"--target={target}", *os_flag, *flags, source),
                             capture_output=True, cwd=ROOT, check=True)
     if not result.stdout.startswith(b"\x7fELF" if target in NATIVE_TARGETS else b"\x00asm"):
         raise AssertionError(f"{target}: expected an object")
@@ -42,10 +42,9 @@ def check_spills(compiler, source):
         "}\n", encoding="utf-8")
     for target in (*NATIVE_TARGETS, "wasm32-wasi"):
         expected, default_stderr = compile_object(compiler, source, target)
-        disabled = compile_object(compiler, source, target, "-Dspills=false")
-        if default_stderr or disabled != (expected, b""):
+        if default_stderr:
             raise AssertionError(f"{target}: unexpected output with checking disabled")
-        for flags in (("-Dspills=true",), ("-Dspills=true", "-Dclobber=true")):
+        for flags in (("--warn-spills",), ("--warn-spills", "--verify-clobber")):
             artifact, stderr = compile_object(compiler, source, target, *flags)
             if artifact != expected:
                 raise AssertionError(f"{target}: {flags} changed the object bytes")
@@ -75,13 +74,13 @@ def window_accesses(stderr):
 def check_native_windows(compiler, work):
     source = ROOT / "fixtures" / "x86-spill-window.dew"
     for target, limit in (("x86_64", 16), ("aarch64", 24), ("riscv64", 24)):
-        flags = ("-Dspills=true", "-Dclobber=true") if target == "x86_64" else ("-Dspills=true",)
+        flags = ("--warn-spills", "--verify-clobber") if target == "x86_64" else ("--warn-spills",)
         default = compile_object(compiler, source, target, *flags)
-        disabled = compile_object(compiler, source, target, *flags, "-Dlifetime_window=false")
+        disabled = compile_object(compiler, source, target, *flags, "--no-lifetime-window")
         if window_accesses(default[1]) > limit or window_accesses(disabled[1]) <= window_accesses(default[1]):
             raise AssertionError(f"{target}: spill window regression: {default[1]!r}, {disabled[1]!r}")
     if compile_object(compiler, source, "wasm32-wasi") != compile_object(
-            compiler, source, "wasm32-wasi", "-Dlifetime_window=false"):
+            compiler, source, "wasm32-wasi", "--no-lifetime-window"):
         raise AssertionError("wasm32-wasi: unexpected scheduling drift")
 
     # Each sum can move past a foreign call because its input parameters
@@ -95,15 +94,13 @@ def check_native_windows(compiler, work):
     body.extend((" + ".join([f"t{i}" for i in range(4)] + [f"a{i}" for i in range(12)]), "}"))
     source.write_text("\n".join(body) + "\n", encoding="utf-8")
     for target in NATIVE_TARGETS:
-        flags = ("-Dspills=true", "-Dclobber=true") if target == "x86_64" else ("-Dspills=true",)
+        flags = ("--warn-spills", "--verify-clobber") if target == "x86_64" else ("--warn-spills",)
         default = compile_object(compiler, source, target, *flags)
-        if compile_object(compiler, source, target, *flags, "-Dlifetime_window=true") != default:
-            raise AssertionError(f"{target}: default scheduling differed from explicitly enabled scheduling")
-        disabled = compile_object(compiler, source, target, *flags, "-Dlifetime_window=false")
+        disabled = compile_object(compiler, source, target, *flags, "--no-lifetime-window")
         if window_accesses(default[1]) > 35 or window_accesses(disabled[1]) <= window_accesses(default[1]):
             raise AssertionError(f"{target}: expected fewer accesses across calls: {default[1]!r}, {disabled[1]!r}")
     if compile_object(compiler, source, "wasm32-wasi") != compile_object(
-            compiler, source, "wasm32-wasi", "-Dlifetime_window=false"):
+            compiler, source, "wasm32-wasi", "--no-lifetime-window"):
         raise AssertionError("wasm32-wasi: unexpected late-scheduling drift")
 
 
@@ -114,7 +111,7 @@ def check_field_schedule(compiler, work):
                           ("riscv64", ("--opt=debug", "--debug-info=full")),
                           ("wasm32-wasi", ())):
         if compile_object(compiler, source, target, *flags) != compile_object(
-                compiler, source, target, *flags, "-Dlifetime_window=false"):
+                compiler, source, target, *flags, "--no-lifetime-window"):
             raise AssertionError(f"{target} {flags}: unexpected scheduling drift")
     for target in NATIVE_TARGETS:
         sections = []
@@ -130,9 +127,8 @@ def check_field_schedule(compiler, work):
         exported = work / "fields-callable.o"
         exe = work / "field-growth"
         harness = ROOT / "fixtures" / "checked" / "x86_field_growth.c"
-        for mode in ("false", "true"):
-            artifact, _ = compile_object(compiler, source, "x86_64", "-Dclobber=true",
-                                         f"-Dlifetime_window={mode}")
+        for extra in (("--no-lifetime-window",), ()):
+            artifact, _ = compile_object(compiler, source, "x86_64", "--verify-clobber", *extra)
             obj.write_bytes(artifact)
             subprocess.run(("objcopy", "--globalize-symbol=dw_disjoint_fields", obj, exported), check=True)
             subprocess.run(("cc", "-O2", "-no-pie", harness, exported, "-o", exe), check=True)

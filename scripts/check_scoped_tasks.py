@@ -85,12 +85,12 @@ def run(command, expected=0, *, output=None, workers=None, capacity=1):
 
 
 def compile_source(args, source, output, target="x86_64", *, system=None):
-    os_option = (f"-Dos={system}",) if system else ()
-    run((args.compiler, f"-Dtarget={target}", *os_option, source), output=output)
+    os_option = (f"--os={system}",) if system else ()
+    run((args.compiler, f"--target={target}", *os_option, source), output=output)
 
 
 def task_runtime_options(args):
-    options = [f"-Dvectors_enabled={args.vectors_enabled}"]
+    options = ["--no-vectors"] if getattr(args, "no_vectors", False) else []
     if args.runtime_dew is not None:
         options.extend(("--runtime-dew", args.runtime_dew.resolve()))
     return options
@@ -206,7 +206,7 @@ def check(args, directory):
         source = directory / f"{name}.dew"
         source.write_text(DECLARATIONS + f"pub fn invalid(seed: U32) -> U32 {{\n{body}\n}}\n")
         for target in ("x86_64", "wasm32-wasi"):
-            result = run((args.compiler, f"-Dtarget={target}", source), 1)
+            result = run((args.compiler, f"--target={target}", source), 1)
             if (result.stdout or b"dewdrop: " not in result.stderr
                     or b"--> " not in result.stderr or b"^\n" not in result.stderr):
                 raise AssertionError(f"missing source diagnostic for {name} on {target}")

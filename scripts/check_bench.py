@@ -96,7 +96,7 @@ def main() -> int:
         src.write_text(SAMPLE_SOURCE, encoding="utf-8")
 
         # 1. Isolation: normal build skips test & bench; --test runs only test; --bench runs only bench.
-        normal = subprocess.run([str(COMPILER), "-Dtarget=x86_64", str(src)], capture_output=True, check=True)
+        normal = subprocess.run([str(COMPILER), "--target=x86_64", str(src)], capture_output=True, check=True)
         assert b".bench." not in normal.stdout and b".test." not in normal.stdout
 
         test_run = subprocess.run([str(DEW), "test", str(src)], cwd=ROOT, capture_output=True, text=True, check=True)
@@ -107,7 +107,7 @@ def main() -> int:
         assert listed == ["hash u32", "fib 20", "fib 40", "struct and float"], f"Unexpected list: {listed}"
 
         listed_rv = subprocess.check_output(
-            [str(DEW), "bench", "-Dtarget=riscv64", "--list", str(src)], cwd=ROOT, text=True
+            [str(DEW), "bench", "--target=riscv64", "--list", str(src)], cwd=ROOT, text=True
         ).splitlines()
         assert "rv64 only" in listed_rv, f"Expected #feature(target == \"riscv64\") bench in list: {listed_rv}"
 
@@ -116,7 +116,7 @@ def main() -> int:
         no_tools.mkdir()
         listed_without_qemu = subprocess.check_output(
             [sys.executable, str(DEW), "bench", "--compiler", str(COMPILER),
-             "-Dtarget=riscv64", "--list", str(src)],
+             "--target=riscv64", "--list", str(src)],
             cwd=ROOT,
             env={**os.environ, "PATH": str(no_tools)},
             text=True,
@@ -173,7 +173,7 @@ def main() -> int:
             qemu = shutil.which(f"qemu-{arch}") or shutil.which(f"qemu-{arch}-static")
             if qemu:
                 q_out = json.loads(subprocess.check_output(
-                    [str(DEW), "bench", f"-Dtarget={arch}", "-k", "fib 20",
+                    [str(DEW), "bench", f"--target={arch}", "-k", "fib 20",
                      "--samples", "5", "--sample-ms", "8", "--warmup-ms", "8", "--json", str(src)],
                     cwd=ROOT,
                     text=True,
@@ -185,7 +185,7 @@ def main() -> int:
         # 6. WASI benchmark linking & validation (+ execution if wasmtime CLI is installed)
         raw_wasm = work / "bench.wasm"
         with raw_wasm.open("wb") as fp:
-            subprocess.run([str(COMPILER), "--bench", "-Dtarget=wasm32-wasi", str(src)], stdout=fp, check=True)
+            subprocess.run([str(COMPILER), "--bench", "--target=wasm32-wasi", str(src)], stdout=fp, check=True)
         exp_sec = next(p for t, p in sections(raw_wasm.read_bytes()) if t == 7)
         w_sym = next(n for n, k, _ in exports(exp_sec) if k == 0 and n.startswith(".bench."))
         linked_wasm = work / "bench_linked.wasm"
@@ -246,7 +246,7 @@ def _check_locality_end_to_end(work: Path) -> None:
     for idx, (code, label) in enumerate(bad_cases):
         p = loc_dir / f"bad_{idx}.dew"
         p.write_text(code, encoding="utf-8")
-        res = subprocess.run([str(COMPILER), "--bench" if label == "on bench" else "-Dtarget=x86_64", str(p)],
+        res = subprocess.run([str(COMPILER), "--bench" if label == "on bench" else "--target=x86_64", str(p)],
                              capture_output=True)
         assert res.returncode != 0, f"Expected #locality rejection for {label}"
 
@@ -285,7 +285,7 @@ def _check_locality_end_to_end(work: Path) -> None:
     for arch in ("x86_64", "aarch64", "riscv64"):
         pkg_o = loc_dir / f"pkg_{arch}.o"
         with pkg_o.open("wb") as fp:
-            subprocess.run([str(COMPILER), f"-Dtarget={arch}", "-Dos=linux", str(pkg_src)], stdout=fp, check=True)
+            subprocess.run([str(COMPILER), f"--target={arch}", "--os=linux", str(pkg_src)], stdout=fp, check=True)
         pdir = loc_dir / f"pkg_{arch}"
         (pdir / "lib").mkdir(parents=True)
         (pdir / "dew.json").write_text('{"name": "@test/locpkg", "version": "1.0.0"}', encoding="utf-8")
@@ -299,7 +299,7 @@ def _check_locality_end_to_end(work: Path) -> None:
         app_src.write_text(app_template, encoding="utf-8")
         app_o = loc_dir / f"app_{arch}.o"
         with app_o.open("wb") as fp:
-            subprocess.run([str(COMPILER), f"-Dtarget={arch}", "-Dos=linux", str(app_src)], stdout=fp, check=True)
+            subprocess.run([str(COMPILER), f"--target={arch}", "--os=linux", str(app_src)], stdout=fp, check=True)
         exe = loc_dir / f"exe_{arch}"
         from native_link import dewlink_command
         subprocess.run(
@@ -322,7 +322,7 @@ def _check_locality_end_to_end(work: Path) -> None:
     # 9c. --debug-info=full compatibility with #locality
     dbg_o = loc_dir / "app_dbg.o"
     with dbg_o.open("wb") as fp:
-        subprocess.run([str(COMPILER), "-Dtarget=x86_64", "-Dos=linux", "--debug-info=full", str(loc_dir / "app_x86_64.dew")],
+        subprocess.run([str(COMPILER), "--target=x86_64", "--os=linux", "--debug-info=full", str(loc_dir / "app_x86_64.dew")],
                        stdout=fp, check=True)
     dbg_exe = loc_dir / "exe_dbg"
     subprocess.run(

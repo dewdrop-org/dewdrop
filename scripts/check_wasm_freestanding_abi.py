@@ -294,7 +294,7 @@ def main():
         # Compile with --verify-ir + stdlib/ptr.dew
         with wasm.open("wb") as out:
             r = subprocess.run(
-                [str(compiler), "--verify-ir", "-Dtarget=wasm32-unknown", str(src), str(ROOT / "stdlib" / "ptr.dew")],
+                [str(compiler), "--verify-ir", "--target=wasm32-unknown", str(src), str(ROOT / "stdlib" / "ptr.dew")],
                 stdout=out, stderr=subprocess.PIPE, timeout=60,
             )
         if r.returncode != 0:
@@ -320,7 +320,7 @@ def main():
         bad_src = work / "bad_static_addr.dew"
         bad_src.write_text("freestanding;\nstatic mut BUF: [U8; 16] = zeroed\nexport fn f() -> USize { unsafe { addr_of_mut(BUF) } }\n", encoding="utf-8")
         bad_r = subprocess.run(
-            [str(compiler), "-Dtarget=wasm32-unknown", str(bad_src)],
+            [str(compiler), "--target=wasm32-unknown", str(bad_src)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
         )
         assert bad_r.returncode != 0, "addr_of_mut(static) on Wasm should be rejected"

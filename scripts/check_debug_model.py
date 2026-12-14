@@ -71,7 +71,7 @@ def check_options(compiler, bootstrap, source, work):
     cases = (
         (("--debug-info=incorrect",), b"invalid debug-profile option value"),
         (("--debug-info=none", "-g"), b"duplicate compiler option"),
-        (("-Dtarget=wasm32-wasi", "--debug-runtime=inspect"), UNAVAILABLE),
+        (("--target=wasm32-wasi", "--debug-runtime=inspect"), UNAVAILABLE),
         (("--debug-prefix-map=without-equals",), b"expected --debug-prefix-map OLD=NEW"),
         (("--opt",), b"missing debug-profile option value"),
     )
@@ -86,7 +86,7 @@ def check_debug_optimization(compiler, bootstrap, sources, work):
     executable = work / "debug-optimization"
     for source, expected in zip(sources, (22, 42, 42), strict=True):
         object_path.write_bytes(artifact(
-            compiler, bootstrap, source, object_path, ("-Dtarget=x86_64", "-Dos=linux", "--opt=debug"),
+            compiler, bootstrap, source, object_path, ("--target=x86_64", "--os=linux", "--opt=debug"),
         ))
         from native_link import dewlink_command
         success(invoke(*dewlink_command("linux-x86_64", object_path, executable)))
@@ -103,7 +103,7 @@ def check_windows_source_prefix(compiler, bootstrap, work):
         raise ValueError("the Windows-spelling source fixture requires a POSIX host")
     source.write_text("pub fn main() -> U32 { 42 }\n", encoding="ascii")
     flags = (
-        "-Dtarget=x86_64", "-Dos=windows", "--opt=debug", "-g",
+        "--target=x86_64", "--os=windows", "--opt=debug", "-g",
         "--debug-prefix-map=C:/dew=/project", r"--debug-prefix-map=C:\dew/src=/sources",
         "--debug-prefix-map=C:/dew/src/uni=/incorrect",
     )
@@ -120,10 +120,10 @@ def check_self_sources(bootstrap, dew, work):
     combined, mapping = work / "self-host.dew", work / "self-host.map"
     write_debug_source_package(sources, combined, mapping)
     success(invoke(bootstrap, "--check", "-g", "--opt=debug", "--debug-source-map", mapping, combined))
-    result = invoke(dew, "-Dtarget=wasm32-wasi", "-g", "--opt=release", *sources)
+    result = invoke(dew, "--target=wasm32-wasi", "-g", "--opt=release", *sources)
     if (result.returncode, result.stdout, result.stderr) != (2, b"", UNAVAILABLE):
         raise AssertionError(f"unexpected optimized Wasm debug model ({result.returncode}): {result.stderr!r}")
-    result = invoke(dew, "-Dtarget=wasm32-wasi", "-g", "--opt=debug", *sources)
+    result = invoke(dew, "--target=wasm32-wasi", "-g", "--opt=debug", *sources)
     if result.returncode or result.stderr:
         raise AssertionError(f"self-hosted compiler Wasm debug compilation ({result.returncode}): {result.stderr!r}")
     files, routines, _ = source_model(result.stdout)
@@ -143,7 +143,7 @@ def check(bootstrap, dew, baseline, work):
         cases = [*solo, (combined,) if is_bootstrap else files]
         for sources in cases:
             for target in TARGETS:
-                target_flag = (f"-Dtarget={target}",)
+                target_flag = (f"--target={target}",)
                 default = artifact(compiler, is_bootstrap, sources, output, target_flag)
                 explicit = artifact(compiler, is_bootstrap, sources, output, (*target_flag, *DEFAULT_PROFILE))
                 reference = (artifact(baseline / baseline_name, is_bootstrap, sources, output, target_flag)
@@ -178,7 +178,7 @@ def check(bootstrap, dew, baseline, work):
     # Regression: RV64 prologue CFI rules must align with the 4-instruction RV64 prologue (PCs 4, 8, 12, 16)
     rv_src = work / "rv_cfi.dew"
     rv_src.write_text("pub fn add(a: U32, b: U32) -> U32 { a + b }\n", encoding="utf-8")
-    rv_res = invoke(dew, "-Dtarget=riscv64", "--debug-info=full", rv_src)
+    rv_res = invoke(dew, "--target=riscv64", "--debug-info=full", rv_src)
     success(rv_res)
     rv_elf = DebugElf(rv_res.stdout)
     _, rv_funcs, _ = object_debug_model(rv_elf, DebugRecords(rv_elf.contents(rv_elf.by_name[".dew.debug"])))

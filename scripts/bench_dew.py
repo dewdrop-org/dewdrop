@@ -635,7 +635,7 @@ def resolve_runner(defines: dict[str, str], *, require_execution: bool = True):
 
     if runtime in ("wasmtime", "slipstream"):
         if target != "wasm32-wasi":
-            raise ValueError(f"-Druntime={runtime} requires a wasm32-wasi target")
+            raise ValueError(f"--runner={runtime} requires a wasm32-wasi target")
         return None, runtime, target, ()
     if runtime in ("native", "qemu"):
         target_platform = f"{host_os}-{target}"

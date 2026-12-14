@@ -71,7 +71,7 @@ def check_target(
     nolit_path: Path,
 ) -> Path:
     multi_obj = work / f"multi_{arch}.o"
-    run([str(compiler), f"-Dtarget={arch}", "-Dos=linux", "--opt=release", str(multi_path)], stdout_path=multi_obj)
+    run([str(compiler), f"--target={arch}", "--os=linux", "--opt=release", str(multi_path)], stdout_path=multi_obj)
     dis = run([str(dewdis), str(multi_obj)]).stdout.decode("utf-8")
 
     cmt = "//" if arch == "aarch64" else "#"
@@ -99,7 +99,7 @@ def check_target(
 
     # Literal-free object must not emit a spurious literal pool section.
     nolit_obj = work / f"nolit_{arch}.o"
-    run([str(compiler), f"-Dtarget={arch}", "-Dos=linux", "--opt=release", str(nolit_path)], stdout_path=nolit_obj)
+    run([str(compiler), f"--target={arch}", "--os=linux", "--opt=release", str(nolit_path)], stdout_path=nolit_obj)
     nolit_dis = run([str(dewdis), str(nolit_obj)]).stdout.decode("utf-8")
     if ".rodata (literal pool)" in nolit_dis:
         raise AssertionError(f"[{arch}] unexpected literal pool in literal-free object:\n{nolit_dis}")
@@ -111,7 +111,7 @@ def check_rodata_static(compiler: Path, dewdis: Path, work: Path) -> None:
     src = work / "rodata_static.dew"
     src.write_text(RODATA_STATIC_SRC, encoding="utf-8")
     obj = work / "rodata_static.o"
-    run([str(compiler), "-Dtarget=x86_64", "-Dos=linux", "--opt=release", str(src)], stdout_path=obj)
+    run([str(compiler), "--target=x86_64", "--os=linux", "--opt=release", str(src)], stdout_path=obj)
     dis = run([str(dewdis), str(obj)]).stdout.decode("utf-8")
     for snippet in ("-> dw_MAGIC", ".section .rodata", "dw_MAGIC:", ".byte 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11"):
         if snippet not in dis:

@@ -315,9 +315,9 @@ def build_dew(suite_id: str, extra_stdlib: list[str], target: str = "x86_64") ->
     out = base / suite_id
     out.parent.mkdir(parents=True, exist_ok=True)
     sources = [str(ROOT / s) for s in BASE_DEW_STDLIB] + [str(ROOT / s) for s in extra_stdlib] + [str(src)]
-    cmd_compile = [str(DEW_COMPILER), f"-Dtarget={target}", "-Dos=linux"]
+    cmd_compile = [str(DEW_COMPILER), f"--target={target}", "--os=linux"]
     if target == "riscv64":
-        cmd_compile.extend(["-Dvectors_enabled=false", "-Dno_simd=true"])
+        cmd_compile.extend(["--no-vectors", "--no-simd"])
     cmd_compile.extend(sources)
     rc, _, err, ms_compile = run_cmd(cmd_compile, stdout_path=obj)
     if rc != 0:
@@ -335,7 +335,7 @@ def build_dew(suite_id: str, extra_stdlib: list[str], target: str = "x86_64") ->
         str(DEW_COMPILER),
     ]
     if target == "riscv64":
-        cmd_link.append("-Dvectors_enabled=false")
+        cmd_link.append("--no-vectors")
     rc, _, err, ms_link = run_cmd(cmd_link)
     if rc != 0:
         raise RuntimeError(f"Dew link failed for {suite_id} ({target}):\n{err}")
@@ -429,7 +429,7 @@ def generate_markdown(data: dict) -> str:
             "rust": f"**Rust**: `{data['meta']['rust_version']}` (`--target aarch64-unknown-linux-musl -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-feature=+crt-static`)",
             "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -target aarch64-linux-musl -OReleaseFast`)",
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2` via `zig cc -target aarch64-linux-musl`, upstream release)",
-            "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew -Dtarget=aarch64 -Dos=linux` (128-bit NEON, static zero-libc Linux binary)",
+            "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=linux` (128-bit NEON, static zero-libc Linux binary)",
         }
     elif target == "riscv64":
         configs = {
@@ -437,7 +437,7 @@ def generate_markdown(data: dict) -> str:
             "rust": f"**Rust**: `{data['meta']['rust_version']}` (`--target riscv64gc-unknown-linux-musl -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-feature=+crt-static`)",
             "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -target riscv64-linux-musl -OReleaseFast`)",
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2` via `zig cc -target riscv64-linux-musl`, upstream release)",
-            "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew -Dtarget=riscv64 -Dos=linux` (RV64GC, static zero-libc Linux binary)",
+            "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=riscv64 --os=linux` (RV64GC, static zero-libc Linux binary)",
         }
     else:
         configs = {
@@ -445,7 +445,7 @@ def generate_markdown(data: dict) -> str:
             "rust": f"**Rust**: `{data['meta']['rust_version']}` (`-C opt-level=3 -C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1`)",
             "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -OReleaseFast -mcpu=x86_64_v3`)",
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2`, upstream release)",
-            "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew -Dtarget=x86_64` (x86-64-v3, static zero-libc Linux binary)",
+            "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=x86_64` (x86-64-v3, static zero-libc Linux binary)",
         }
     lines.extend("- " + configs[lang] for lang in langs)
     lines.append("")

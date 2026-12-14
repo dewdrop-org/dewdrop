@@ -85,14 +85,14 @@ echo $?   # prints 42
 
 Notice what `dewlink` produced on Linux: a **static, libc-free executable** backed by Dew's own checked runtime (which is itself compiled from freestanding Dew).
 
-For other native hosts, replace `linux-x86_64` with `linux-aarch64`, `linux-riscv64`, `macos-aarch64`, `macos-x86_64`, or `windows-x86_64`, and pass `-Dtarget=aarch64` or `-Dtarget=riscv64` if cross-compiling from x86-64. Native macOS and Windows builds have full stdlib runtime parity for console I/O, files/FS, clocks, args/env, processes, and IPv4/IPv6 TCP/UDP networking (with `ws2_32.dll` linked on demand on Windows).
+For other native hosts, replace `linux-x86_64` with `linux-aarch64`, `linux-riscv64`, `macos-aarch64`, `macos-x86_64`, or `windows-x86_64`, and pass `--target=aarch64` or `--target=riscv64` if cross-compiling from x86-64. Native macOS and Windows builds have full stdlib runtime parity for console I/O, files/FS, clocks, args/env, processes, and IPv4/IPv6 TCP/UDP networking (with `ws2_32.dll` linked on demand on Windows).
 
 ### Compile and run as WebAssembly (WASI or JavaScript ESM)
 
 Compile the exact same source file to WASI Preview 1 and link it into a runnable command:
 
 ```sh
-./dew -Dtarget=wasm32-wasi hello.dew > build/hello.wasm
+./dew --target=wasm32-wasi hello.dew > build/hello.wasm
 python3 scripts/link_wasm.py build/hello.wasm build/hello-wasi.wasm
 wasmtime run -W multi-memory=y build/hello-wasi.wasm
 echo $?   # prints 42
@@ -103,7 +103,7 @@ echo $?   # prints 42
 Or build a ready-to-import **JavaScript / TypeScript ESM bundle** (`.wasm` + `.mjs` + `.d.ts`) in one command:
 
 ```sh
-./dew build -Dtarget=wasm-js -o build/hello-js hello.dew
+./dew build --target=wasm-js -o build/hello-js hello.dew
 ```
 
 > **Note:** Dew's WebAssembly output uses the Wasm multi-memory proposal (`-W multi-memory=y` in Wasmtime) to keep application memories, scratch storage, and runtime metadata isolated.
@@ -140,7 +140,7 @@ cat greeting.txt
 To run the same program under WASI, preopen the current directory with `--dir=.`:
 
 ```sh
-./dew build -Dtarget=wasm32-wasi -o build/greet-wasi.wasm greet.dew
+./dew build --target=wasm32-wasi -o build/greet-wasi.wasm greet.dew
 wasmtime run -W multi-memory=y --dir=. build/greet-wasi.wasm
 ```
 
@@ -202,7 +202,7 @@ test 'clamp keeps values in range' ... ok
 
 Key testing workflows:
 - **Zero-config project discovery:** Running `dew test` with no file arguments walks up to the nearest `dew.json` (or uses the current directory) and automatically loads `src/**/*.dew` (or `*.dew` if there is no `src/`) plus `tests/**/*.dew`.
-- **Run tests in WebAssembly:** `./dew test -Dtarget=wasm32-wasi clamp.dew` (WASI Preview 1 via Wasmtime), `./dew test -Dtarget=wasm32-wasip2 clamp.dew` (adapter-free WASI 0.2), or `-Druntime=slipstream` for Slipstream.
+- **Run tests in WebAssembly:** `./dew test --target=wasm32-wasi clamp.dew` (WASI Preview 1 via Wasmtime), `./dew test --target=wasm32-wasip2 clamp.dew` (adapter-free WASI 0.2), or `--runner=slipstream` for Slipstream.
 - **Direct compiler invocation:** On Linux and macOS, `build/dewdrop-dew test ...` also invokes the test runner directly.
 - **How failures work:** `assert(false)`—or any runtime trap such as division by zero or out-of-bounds indexing—terminates that test process with exit code `70`. Each test runs in its own fresh process, so one failing test never poisons the rest of the suite.
 - **Zero cost in normal builds:** Regular builds recognize `test "..." { ... }` and `bench "..." { ... }` blocks and skip their bodies completely.
@@ -250,28 +250,28 @@ See [Freestanding Dew & Compiler Internals](08-freestanding-and-internals.md) fo
 ./dew < main.dew > app.o
 
 # Select an explicit target
-./dew -Dtarget=x86_64 main.dew > app.o
-./dew -Dtarget=aarch64 main.dew > app.o
-./dew -Dtarget=riscv64 main.dew > app.o            # scalar RV64GC + Zba/Zbb default
-./dew -Dtarget=riscv64 -Drvv=true main.dew > app.o # opt-in RVV 1.0 auto-vectorization
-./dew -Dtarget=wasm32-wasi main.dew > app.wasm
-./dew -Dtarget=wasm32-unknown main.dew > app.wasm
+./dew --target=x86_64 main.dew > app.o
+./dew --target=aarch64 main.dew > app.o
+./dew --target=riscv64 main.dew > app.o            # scalar RV64GC + Zba/Zbb default
+./dew --target=riscv64 --rvv main.dew > app.o # opt-in RVV 1.0 auto-vectorization
+./dew --target=wasm32-wasi main.dew > app.wasm
+./dew --target=wasm32-unknown main.dew > app.wasm
 
 # Build a JavaScript / TypeScript ESM bundle (.wasm + .mjs + .d.ts)
-./dew build -Dtarget=wasm-js -o dist/app main.dew
+./dew build --target=wasm-js -o dist/app main.dew
 
 # Enable FP16 SIMD profiles (append -fp16)
-./dew -Dtarget=x86_64-fp16 main.dew > app.o
+./dew --target=x86_64-fp16 main.dew > app.o
 
 # Pass custom feature flags, OS overrides, or profile capacity caps
-./dew -Dtarget=aarch64 -Dos=macos -Dmode=fast main.dew > app.o
-./dew build -Dprofile=large -o build/app main.dew
+./dew --target=aarch64 --os=macos -Dmode=fast main.dew > app.o
+./dew build --profile=large -o build/app main.dew
 
 # Format, test, benchmark, debug, and inspect SSA IR
 ./dew fmt main.dew
 ./dew test
-./dew test -Dtarget=wasm32-wasi app.dew
-./dew test -Dtarget=wasm32-wasip2 app.dew
+./dew test --target=wasm32-wasi app.dew
+./dew test --target=wasm32-wasip2 app.dew
 ./dew bench
 ./dew debug
 ./dew dump ir main.dew

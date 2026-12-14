@@ -1147,7 +1147,7 @@ def run_unit_tests(compiler: Path) -> None:
             SELF_HOST_DIR / "20_midend" / "vec_idioms.dew",
             harness_file,
         ]
-        comp = run_cmd([str(compiler), f"-Dtarget={arch}", f"-Dos={os_name}", *[str(s) for s in sources]])
+        comp = run_cmd([str(compiler), f"--target={arch}", f"--os={os_name}", *[str(s) for s in sources]])
         if comp.returncode != 0:
             raise AssertionError(
                 f"vec_plan unit harness compile failed rc={comp.returncode}:\n"
@@ -1195,11 +1195,11 @@ def run_real_program_parity(compiler: Path) -> None:
         ),
     ]
     target_configs = [
-        ("x86_64-avx2", ["-Dtarget=x86_64", "-Dos=linux"]),
-        ("aarch64-neon", ["-Dtarget=aarch64", "-Dos=linux"]),
-        ("rv64-scalar", ["-Dtarget=riscv64", "-Dos=linux"]),
-        ("rv64-rvv", ["-Dtarget=riscv64", "-Dos=linux", "-Drvv=true"]),
-        ("wasm32-wasi", ["-Dtarget=wasm32-wasi"]),
+        ("x86_64-avx2", ["--target=x86_64", "--os=linux"]),
+        ("aarch64-neon", ["--target=aarch64", "--os=linux"]),
+        ("rv64-scalar", ["--target=riscv64", "--os=linux"]),
+        ("rv64-rvv", ["--target=riscv64", "--os=linux", "--rvv"]),
+        ("wasm32-wasi", ["--target=wasm32-wasi"]),
     ]
 
     checked = 0
@@ -1235,8 +1235,8 @@ def run_real_program_parity(compiler: Path) -> None:
         ):
             rel_o = td_path / f"{dbg_target}-{dbg_src.stem}-rel.o"
             dbg_o = td_path / f"{dbg_target}-{dbg_src.stem}-dbg.o"
-            r1 = run_cmd([str(compiler), f"-Dtarget={dbg_target}", "-Dos=linux", "--opt=release", str(dbg_src)])
-            r2 = run_cmd([str(compiler), f"-Dtarget={dbg_target}", "-Dos=linux", "--opt=release", "--debug-info=full", "--verify-ir", str(dbg_src)])
+            r1 = run_cmd([str(compiler), f"--target={dbg_target}", "--os=linux", "--opt=release", str(dbg_src)])
+            r2 = run_cmd([str(compiler), f"--target={dbg_target}", "--os=linux", "--opt=release", "--debug-info=full", "--verify-ir", str(dbg_src)])
             if r1.returncode != 0 or r2.returncode != 0:
                 raise AssertionError(f"OP_DEBUG invariance compile failed ({dbg_target} {dbg_src.name}): r1={r1.returncode} r2={r2.returncode}")
             rel_o.write_bytes(r1.stdout)
@@ -1318,9 +1318,9 @@ def run_real_program_parity(compiler: Path) -> None:
 
 def run_rv64_rvv_emit_parity(compiler: Path) -> None:
     """Verify thin RV64 RVV 1.0 emitter (`self_host/30_backends/rv64_vec_emit.dew`):
-    - Default RV64GC (no `-Drvv=true`) emits ZERO RVV instructions and has byte-identical
+    - Default RV64GC (no `--rvv`) emits ZERO RVV instructions and has byte-identical
       `.text` under `--opt=release --debug-info=full`.
-    - `-Drvv=true` emits real RVV instructions across VPK_MAP_DAG (iota/cast/blend/4-stream/stencil),
+    - `--rvv` emits real RVV instructions across VPK_MAP_DAG (iota/cast/blend/4-stream/stencil),
       VPK_REDUCE_DAG (f64 abs sum, min/max/and/or, indexed gather), VPK_PRED_REDUCE, VPK_PRED_MAP,
       VPK_SKIP_SCAN, and VPK_OUTER_GEMM, never touches v24..v31, never emits `vsetvli zero, zero`,
       and has byte-identical `.text` under `--opt=release --debug-info=full`.
@@ -1336,17 +1336,17 @@ def run_rv64_rvv_emit_parity(compiler: Path) -> None:
         rvv_dbg_o = td_path / "rvv_dbg.o"
 
         for out_p, flags in (
-            (sc_o, ["-Dtarget=riscv64", "-Dos=linux", "--opt=release"]),
-            (sc_dbg_o, ["-Dtarget=riscv64", "-Dos=linux", "--opt=release", "--debug-info=full"]),
-            (rvv_o, ["-Dtarget=riscv64", "-Dos=linux", "--opt=release", "-Drvv=true"]),
-            (rvv_dbg_o, ["-Dtarget=riscv64", "-Dos=linux", "--opt=release", "-Drvv=true", "--debug-info=full", "--verify-ir"]),
+            (sc_o, ["--target=riscv64", "--os=linux", "--opt=release"]),
+            (sc_dbg_o, ["--target=riscv64", "--os=linux", "--opt=release", "--debug-info=full"]),
+            (rvv_o, ["--target=riscv64", "--os=linux", "--opt=release", "--rvv"]),
+            (rvv_dbg_o, ["--target=riscv64", "--os=linux", "--opt=release", "--rvv", "--debug-info=full", "--verify-ir"]),
         ):
             r = run_cmd([str(compiler), *flags, str(fixture)])
             if r.returncode != 0:
                 raise AssertionError(f"rv64 parity compile failed ({flags}):\n{r.stderr.decode('utf-8', 'replace')}")
             out_p.write_bytes(r.stdout)
 
-        # 1. Verify --opt=release --debug-info=full .text byte-identity for BOTH RV64GC and -Drvv=true
+        # 1. Verify --opt=release --debug-info=full .text byte-identity for BOTH RV64GC and --rvv
         for label, a_o, b_o in (("rv64-scalar", sc_o, sc_dbg_o), ("rv64-rvv", rvv_o, rvv_dbg_o)):
             t1 = run_cmd(["llvm-objcopy", "--dump-section", f".text={td_path / (label + '_a.text')}", str(a_o)])
             t2 = run_cmd(["llvm-objcopy", "--dump-section", f".text={td_path / (label + '_b.text')}", str(b_o)])
@@ -1365,9 +1365,9 @@ def run_rv64_rvv_emit_parity(compiler: Path) -> None:
 
         rvv_asm = run_cmd([*objdump_args, str(rvv_o)]).stdout.decode("utf-8", "replace")
         if re.search(r"\bv(?:2[4-9]|3[01])\b", rvv_asm):
-            raise AssertionError("RV64 -Drvv=true rvv-vec-plan-parity.dew clobbers v24-v31")
+            raise AssertionError("RV64 --rvv rvv-vec-plan-parity.dew clobbers v24-v31")
         if "vsetvli\tzero, zero," in rvv_asm:
-            raise AssertionError("RV64 -Drvv=true rvv-vec-plan-parity.dew emitted illegal vsetvli zero, zero")
+            raise AssertionError("RV64 --rvv rvv-vec-plan-parity.dew emitted illegal vsetvli zero, zero")
 
         # Slice per-function assembly and verify each VEC_PLAN family emits real RVV instructions
         fn_asms: dict[str, str] = {}
@@ -1445,10 +1445,10 @@ def run_wasm32_simd_emit_parity(compiler: Path) -> None:
       abs/sqrt/blend/shift/u64-mul/stencil/daxpy), VPK_REDUCE_DAG (ordered f64 sum/abs-sum/dot,
       fmax, u32/u64 min/max/and/or/xor, widening u8->u32 sum), VPK_PRED_REDUCE, VPK_PRED_MAP,
       VPK_SKIP_SCAN, VPK_OUTER_GEMM, and VPK_IDIOM (strided u8 store).
-    - `-Dsimd=false` and `-Dno_simd=true` emit ZERO `v128` instructions and ZERO `rt.memory` /
+    - `--no-simd` and `--no-simd` emit ZERO `v128` instructions and ZERO `rt.memory` /
       `slot_probe` / `view_probe` imports.
     - Exact execution parity between native x86-64, Wasm32 SIMD (`wasmtime`), Wasm32 scalar
-      (`-Dsimd=false`), and Wasm32 `--debug-info=line` + `--debug-dwarf`, including edge lengths
+      (`--no-simd`), and Wasm32 `--debug-info=line` + `--debug-dwarf`, including edge lengths
       (0, 1, 2, 3, 4, 7, 15, 16, 17, 33), aliasing, IEEE-754 special floats, and OOB trap rc=70.
     - `wasm32-js` compiles and validates cleanly with `v128` SIMD instructions.
     """
@@ -1465,12 +1465,12 @@ def run_wasm32_simd_emit_parity(compiler: Path) -> None:
         nosimd2_obj = td_path / "nosimd2.obj.wasm"
 
         for out_p, flags in (
-            (simd_obj, ["-Dtarget=wasm32-wasi"]),
-            (simd_ver_obj, ["-Dtarget=wasm32-wasi", "--verify-ir"]),
-            (dbg_obj, ["-Dtarget=wasm32-wasi", "--debug-info=line"]),
-            (js_obj, ["-Dtarget=wasm32-js"]),
-            (nosimd_obj, ["-Dtarget=wasm32-wasi", "-Dsimd=false"]),
-            (nosimd2_obj, ["-Dtarget=wasm32-wasi", "-Dno_simd=true"]),
+            (simd_obj, ["--target=wasm32-wasi"]),
+            (simd_ver_obj, ["--target=wasm32-wasi", "--verify-ir"]),
+            (dbg_obj, ["--target=wasm32-wasi", "--debug-info=line"]),
+            (js_obj, ["--target=wasm32-js"]),
+            (nosimd_obj, ["--target=wasm32-wasi", "--no-simd"]),
+            (nosimd2_obj, ["--target=wasm32-wasi", "--no-simd"]),
         ):
             r = run_cmd([str(compiler), *flags, str(fixture)])
             if r.returncode != 0:
@@ -1482,7 +1482,7 @@ def run_wasm32_simd_emit_parity(compiler: Path) -> None:
         if simd_obj.read_bytes() != simd_ver_obj.read_bytes():
             raise AssertionError("wasm32-wasi --verify-ir drifted emitted bytes on wasm-vec-plan-simd.dew")
         if nosimd_obj.read_bytes() != nosimd2_obj.read_bytes():
-            raise AssertionError("-Dsimd=false and -Dno_simd=true diverged on wasm-vec-plan-simd.dew")
+            raise AssertionError("--no-simd and --no-simd diverged on wasm-vec-plan-simd.dew")
 
         if wasm_tools is not None:
             for obj_p in (simd_obj, dbg_obj, js_obj, nosimd_obj):
@@ -1498,10 +1498,10 @@ def run_wasm32_simd_emit_parity(compiler: Path) -> None:
 
             v128_pat = re.compile(r"\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z0-9_]+\b")
             if v128_pat.search(nosimd_wat):
-                raise AssertionError("-Dsimd=false emitted unexpected v128 SIMD instructions")
+                raise AssertionError("--no-simd emitted unexpected v128 SIMD instructions")
             for forbidden_imp in ('(import "rt" "memory"', '"slot_probe"', '"view_probe"'):
                 if forbidden_imp in nosimd_wat:
-                    raise AssertionError(f"-Dsimd=false unexpectedly imported {forbidden_imp}")
+                    raise AssertionError(f"--no-simd unexpectedly imported {forbidden_imp}")
             if not v128_pat.search(js_wat):
                 raise AssertionError("wasm32-js emitted zero v128 instructions on wasm-vec-plan-simd.dew")
 
@@ -1558,7 +1558,7 @@ def run_wasm32_simd_emit_parity(compiler: Path) -> None:
             if v128_pat.search(ov_body):
                 raise AssertionError(f"wv_overlap_copy_u32 must stay scalar, got v128:\n{ov_body}")
 
-        # Execution parity: native host vs Wasmtime SIMD vs Wasmtime -Dsimd=false vs Wasmtime --debug-info=line
+        # Execution parity: native host vs Wasmtime SIMD vs Wasmtime --no-simd vs Wasmtime --debug-info=line
         if wasmtime is not None:
             link_wasm = [sys.executable, str(ROOT / "scripts/link_wasm.py")]
             for label, obj_p, extra_link in (
@@ -1583,7 +1583,7 @@ def run_wasm32_simd_emit_parity(compiler: Path) -> None:
             os_name = plat.split("-", 1)[0]
             nat_o = td_path / "native.o"
             nat_exe = td_path / "native_exe"
-            rn = run_cmd([str(compiler), f"-Dtarget={arch}", f"-Dos={os_name}", str(fixture)])
+            rn = run_cmd([str(compiler), f"--target={arch}", f"--os={os_name}", str(fixture)])
             if rn.returncode != 0:
                 raise AssertionError(f"native compile of wasm-vec-plan-simd.dew failed:\n{rn.stderr.decode('utf-8', 'replace')}")
             nat_o.write_bytes(rn.stdout)
@@ -1609,10 +1609,10 @@ def run_wasm32_simd_emit_parity(compiler: Path) -> None:
                 "}\n",
                 encoding="utf-8",
             )
-            for label, cflags in (("oob-simd", []), ("oob-scalar", ["-Dsimd=false"])):
+            for label, cflags in (("oob-simd", []), ("oob-scalar", ["--no-simd"])):
                 oo = td_path / f"{label}.obj.wasm"
                 oe = td_path / f"{label}.wasm"
-                ro = run_cmd([str(compiler), "-Dtarget=wasm32-wasi", *cflags, str(oob_src)])
+                ro = run_cmd([str(compiler), "--target=wasm32-wasi", *cflags, str(oob_src)])
                 if ro.returncode != 0:
                     raise AssertionError(f"{label} compile failed")
                 oo.write_bytes(ro.stdout)
@@ -1639,10 +1639,10 @@ def run_wasm32_simd_emit_parity(compiler: Path) -> None:
                 "}\n",
                 encoding="utf-8",
             )
-            for label, cflags in (("ovf-simd", []), ("ovf-scalar", ["-Dsimd=false"])):
+            for label, cflags in (("ovf-simd", []), ("ovf-scalar", ["--no-simd"])):
                 oo = td_path / f"{label}.obj.wasm"
                 oe = td_path / f"{label}.wasm"
-                ro = run_cmd([str(compiler), "-Dtarget=wasm32-wasi", *cflags, str(ovf_src)])
+                ro = run_cmd([str(compiler), "--target=wasm32-wasi", *cflags, str(ovf_src)])
                 if ro.returncode != 0:
                     raise AssertionError(f"{label} compile failed:\n{ro.stderr.decode('utf-8', 'replace')}")
                 oo.write_bytes(ro.stdout)
@@ -1654,7 +1654,7 @@ def run_wasm32_simd_emit_parity(compiler: Path) -> None:
                     raise AssertionError(f"{label} div-overflow trap expected rc=70, got rc={ex.returncode}")
 
     print(
-        "  [ok] Wasm32 SIMD128 VEC_PLAN emitter parity (21 kernels, zero-v128 -Dsimd=false, "
+        "  [ok] Wasm32 SIMD128 VEC_PLAN emitter parity (21 kernels, zero-v128 --no-simd, "
         "native/Wasmtime/debug-line/wasm32-js + OOB/div-overflow traps rc=70)",
         flush=True,
     )
@@ -1667,8 +1667,8 @@ def run_x86_64_vec_emit_parity(compiler: Path) -> None:
       VPK_PRED_REDUCE, VPK_PRED_MAP, VPK_SKIP_SCAN, VPK_OUTER_GEMM, and VPK_IDIOM, while keeping
       loop-carried overlap copies scalar.
     - `--opt=release --debug-info=full --verify-ir` emits byte-identical `.text` to `--opt=release`.
-    - `-Dno_simd=true` and `-Dsimd=false` emit identical objects with ZERO `ymm` vector loops.
-    - On x86-64 Linux hosts, executes AVX2 and `-Dno_simd=true` binaries verifying exact parity on
+    - `--no-simd` and `--no-simd` emit identical objects with ZERO `ymm` vector loops.
+    - On x86-64 Linux hosts, executes AVX2 and `--no-simd` binaries verifying exact parity on
       both `fixtures/rvv-vec-plan-parity.dew` and `fixtures/wasm-vec-plan-simd.dew`, plus exact
       OOB gather trap exit code 70.
     """
@@ -1683,10 +1683,10 @@ def run_x86_64_vec_emit_parity(compiler: Path) -> None:
             nos2_o = td_path / f"{stem}_nosimd2.o"
 
             for out_p, flags in (
-                (avx_o, ["-Dtarget=x86_64", "-Dos=linux", "--opt=release"]),
-                (dbg_o, ["-Dtarget=x86_64", "-Dos=linux", "--opt=release", "--debug-info=full", "--verify-ir"]),
-                (nos_o, ["-Dtarget=x86_64", "-Dos=linux", "--opt=release", "-Dno_simd=true"]),
-                (nos2_o, ["-Dtarget=x86_64", "-Dos=linux", "--opt=release", "-Dsimd=false"]),
+                (avx_o, ["--target=x86_64", "--os=linux", "--opt=release"]),
+                (dbg_o, ["--target=x86_64", "--os=linux", "--opt=release", "--debug-info=full", "--verify-ir"]),
+                (nos_o, ["--target=x86_64", "--os=linux", "--opt=release", "--no-simd"]),
+                (nos2_o, ["--target=x86_64", "--os=linux", "--opt=release", "--no-simd"]),
             ):
                 r = run_cmd([str(compiler), *flags, str(fix)])
                 if r.returncode != 0:
@@ -1696,7 +1696,7 @@ def run_x86_64_vec_emit_parity(compiler: Path) -> None:
                 out_p.write_bytes(r.stdout)
 
             if nos_o.read_bytes() != nos2_o.read_bytes():
-                raise AssertionError(f"x86_64 -Dno_simd=true and -Dsimd=false diverged on {fix.name}")
+                raise AssertionError(f"x86_64 --no-simd and --no-simd diverged on {fix.name}")
 
             # 1. Verify --opt=release --debug-info=full .text byte-identity
             t1_p = td_path / f"{stem}_avx.text"
@@ -1715,7 +1715,7 @@ def run_x86_64_vec_emit_parity(compiler: Path) -> None:
             avx_asm = run_cmd(["llvm-objdump", "-d", str(avx_o)]).stdout.decode("utf-8", "replace")
             nos_asm = run_cmd(["llvm-objdump", "-d", str(nos_o)]).stdout.decode("utf-8", "replace")
             if re.search(r"\bymm\d+\b", nos_asm):
-                raise AssertionError(f"x86_64 -Dno_simd=true emitted unexpected ymm instructions on {fix.name}")
+                raise AssertionError(f"x86_64 --no-simd emitted unexpected ymm instructions on {fix.name}")
 
             fn_asms: dict[str, str] = {}
             cur_fn: str | None = None
@@ -1761,7 +1761,7 @@ def run_x86_64_vec_emit_parity(compiler: Path) -> None:
                 if stem == "rvv_par":
                     sc_mode = "opt-debug"
                     sc_obj = td_path / f"{stem}_optdbg.o"
-                    r_od = run_cmd([str(compiler), "-Dtarget=x86_64", "-Dos=linux", "--opt=debug", str(fix)])
+                    r_od = run_cmd([str(compiler), "--target=x86_64", "--os=linux", "--opt=debug", str(fix)])
                     if r_od.returncode != 0:
                         raise AssertionError(f"x86_64 --opt=debug compile failed on {fix.name}")
                     sc_obj.write_bytes(r_od.stdout)
@@ -1785,7 +1785,7 @@ def run_x86_64_vec_emit_parity(compiler: Path) -> None:
 
     print(
         "  [ok] x86-64 AVX2/FMA VEC_PLAN emitter parity (11 families + 21 Wasm-fixture kernels, "
-        "zero-ymm -Dno_simd=true, native execution + OOB gather trap rc=70, --debug-info=full .text)",
+        "zero-ymm --no-simd, native execution + OOB gather trap rc=70, --debug-info=full .text)",
         flush=True,
     )
 

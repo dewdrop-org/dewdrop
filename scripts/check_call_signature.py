@@ -65,8 +65,8 @@ REJECT = [
 
 
 def compile_source(compiler, target, source, expected=0, diagnostic=None):
-    options = [] if target == "wasm32-unknown" else ["-Dos=linux"]
-    return run([compiler, "--no-optimize", f"-Dtarget={target}", *options, source],
+    options = [] if target == "wasm32-unknown" else ["--os=linux"]
+    return run([compiler, "--no-optimize", f"--target={target}", *options, source],
                expected, diagnostic)
 
 

@@ -204,7 +204,7 @@ def main():
         for vectors in ("true", "false"):
             raw = work / f"abi-{vectors}.wasm"
             compile_unit(compiler, True,
-                         ("-Dtarget=wasm32-wasi", f"-Dvectors_enabled={vectors}"), sources, raw)
+                         ("--target=wasm32-wasi", f"-Fvectors_enabled={'on' if vectors == 'true' else 'off'}"), sources, raw)
             check(raw)
     print("WASI socket retries, allocation loans, EOF, and resource drops passed")
 

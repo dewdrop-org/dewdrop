@@ -34,7 +34,7 @@ An enum with **exactly one tuple variant containing exactly one payload field** 
 - **No discriminant tag word.**
 - **Size and alignment** equal `sizeof(T)` and `alignof(T)`.
 - **Nested transparent ADTs** (`enum A { A(B) }`, `enum B { B(U64) }`) collapse recursively to the innermost payload type with zero cumulative overhead.
-- **Calling convention:** Passed and returned in the exact register class (GP, FP, or memory) of the underlying payload type, making transparent scalar wrappers legal across `pub fn`, `export fn`, `extern fn`, and `freestanding;` / `-Dprofile=kernel` boundaries.
+- **Calling convention:** Passed and returned in the exact register class (GP, FP, or memory) of the underlying payload type, making transparent scalar wrappers legal across `pub fn`, `export fn`, `extern fn`, and `freestanding;` / `--profile=kernel` boundaries.
 - **Phantom type parameters** (`Ptr<t>`, `UserPtr<t>`, `Handle<t>`) are erased after type checking and carry zero storage or ABI cost.
 
 ### Compatibility Impact on Existing Single-Variant Enums
@@ -103,12 +103,12 @@ Module-level `[pub] static [mut] NAME: Type = zeroed | uninit | const_expr` decl
 
 ---
 
-## 6. Bare-Metal Kernel Profile (`-Dos=none -Dprofile=kernel`)
+## 6. Bare-Metal Kernel Profile (`--os=none --profile=kernel`)
 
-Compiling with `-Dos=none -Dprofile=kernel`:
+Compiling with `--os=none --profile=kernel`:
 1. **Freestanding purity:** Implies `freestanding;` across the unit. Generated object files have **zero** references to `dd_*` checked-runtime symbols and **zero** undefined libc symbols.
-2. **No SIMD / FP register pollution (`-Dno_simd=true`):** Auto-vectorization and XMM/YMM/FP scratch register allocation are disabled so kernel code executing before FPU/SSE context save never touches XMM/YMM registers.
+2. **No SIMD / FP register pollution (`--no-simd`):** Auto-vectorization and XMM/YMM/FP scratch register allocation are disabled so kernel code executing before FPU/SSE context save never touches XMM/YMM registers.
 3. **Exact symbol export names:** `export fn` and `pub static` symbols are emitted with their declared link names (no `dw_` prefix on `export fn` entry points), allowing linker scripts (`ENTRY(kmain)`) and assembly stubs to bind directly.
-4. **Object & bare-metal linking:** `dew build --emit-obj` emits a raw relocatable `.o`; `dewlink --os none --text-base 0x80200000 [--stack-size BYTES]` links bare-metal ELF64 kernel images directly (placing `.text.boot` at `--text-base` and synthesizing `__bss_start`/`__bss_end`/`__stack_top`; see [`boot/README.md`](../boot/README.md) for the canonical RV64 OpenSBI boot shim `boot/rv64_sbi_entry.S`), or `dew build -Dos=none -Dprofile=kernel --link-arg=-Tlinker.ld ... -o kernel.elf` invokes `--nostdlib` linking with custom linker scripts for higher-half (`0xFFFFFFFF80000000`) or identity-mapped images.
-5. **Per-hart freestanding scratch context (`-Dper_hart=...`):** Bare-metal kernels that opt into `runtime/foundation/per_hart_scratch.dew` can select a hardware per-hart anchor (`-Dper_hart=tp|sscratch|gs|fs|tpidr_el0|tpidr_el1`) for lock-free per-CPU scratch storage.
-6. **Explicit `unsafe` still enforced:** Even under `-Dos=none -Dprofile=kernel`, all raw pointer dereferences, unaligned/volatile accesses, `#non_zero` construction, and privileged CPU intrinsics — x86-64 (`cpu_pause`, `cpu_halt`, `irq_disable`, `irq_enable`, `port_in*`/`port_out*`, `read_cr2`, `read_cr3`, `write_cr3`, `invlpg`, `rdmsr`, `wrmsr`) and RV64 S-mode / Zicsr / Zifencei (`csrrw`, `csrrs`, `csrrc`, `csrrwi`, `csrrsi`, `csrrci`, `sfence_vma`, `fence_i`, `wfi`, `sret`, `ecall`, `ebreak`) — require explicit `unsafe { ... }` or `unsafe fn`.
+4. **Object & bare-metal linking:** `dew build --emit-obj` emits a raw relocatable `.o`; `dewlink --os none --text-base 0x80200000 [--stack-size BYTES]` links bare-metal ELF64 kernel images directly (placing `.text.boot` at `--text-base` and synthesizing `__bss_start`/`__bss_end`/`__stack_top`; see [`boot/README.md`](../boot/README.md) for the canonical RV64 OpenSBI boot shim `boot/rv64_sbi_entry.S`), or `dew build --os=none --profile=kernel --link-arg=-Tlinker.ld ... -o kernel.elf` invokes `--nostdlib` linking with custom linker scripts for higher-half (`0xFFFFFFFF80000000`) or identity-mapped images.
+5. **Per-hart freestanding scratch context (`--per-hart=...`):** Bare-metal kernels that opt into `runtime/foundation/per_hart_scratch.dew` can select a hardware per-hart anchor (`--per-hart=tp|sscratch|gs|fs|tpidr_el0|tpidr_el1`) for lock-free per-CPU scratch storage.
+6. **Explicit `unsafe` still enforced:** Even under `--os=none --profile=kernel`, all raw pointer dereferences, unaligned/volatile accesses, `#non_zero` construction, and privileged CPU intrinsics — x86-64 (`cpu_pause`, `cpu_halt`, `irq_disable`, `irq_enable`, `port_in*`/`port_out*`, `read_cr2`, `read_cr3`, `write_cr3`, `invlpg`, `rdmsr`, `wrmsr`) and RV64 S-mode / Zicsr / Zifencei (`csrrw`, `csrrs`, `csrrc`, `csrrwi`, `csrrsi`, `csrrci`, `sfence_vma`, `fence_i`, `wfi`, `sret`, `ecall`, `ebreak`) — require explicit `unsafe { ... }` or `unsafe fn`.

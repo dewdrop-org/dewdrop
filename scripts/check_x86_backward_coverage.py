@@ -7,19 +7,19 @@ Verifies:
    (`encode_native.bw_phase1_forward`, `bw_phase2_backward`, `bw_phase3_finalize` all match
    the function count, with ZERO `encode_native.rv_arm_emit` fallback) across:
    - `--opt=release` (default AVX2/v3, `--debug-info=line`, `--debug-info=full`,
-     `-Dno_simd=true`, `-Dclobber=true`)
+     `--no-simd`, `--verify-clobber`)
    - `--opt=debug` (`--debug-info=none`, `--debug-info=line`, `--debug-info=full`,
-     `-Dno_simd=true`, `-Dclobber=true`)
+     `--no-simd`, `--verify-clobber`)
    - `freestanding;` x86-64 modules (`--opt=release`, `--opt=debug`, `--opt=debug --debug-info=full`,
-     `-Dno_simd=true`)
-   - Cross-OS x86-64 ABI lowering (`-Dos=windows` Win64 ABI, `-Dos=macos` macOS ABI; relocatable
+     `--no-simd`)
+   - Cross-OS x86-64 ABI lowering (`--os=windows` Win64 ABI, `--os=macos` macOS ABI; relocatable
      ELF64 objects before `dewlink` PE32+/Mach-O packaging) in both `--opt=release` and
      `--opt=debug --debug-info=full`.
 3. `--opt=release --debug-info=full` and `--opt=release --debug-info=line` emit byte-identical
    `.text` to `--opt=release --debug-info=none`.
 4. Linked native Linux x86-64 executables produce identical runtime results across
-   `--opt=release`, `--opt=release -Dno_simd=true`, `--opt=debug --debug-info=full`, and
-   `--opt=debug -Dno_simd=true`.
+   `--opt=release`, `--opt=release --no-simd`, `--opt=debug --debug-info=full`, and
+   `--opt=debug --no-simd`.
 """
 
 from __future__ import annotations
@@ -162,8 +162,8 @@ def compile_and_check_backward(
 ) -> bytes:
     cmd = [
         str(compiler),
-        "-Dtarget=x86_64",
-        f"-Dos={os_name}",
+        "--target=x86_64",
+        f"--os={os_name}",
         "--time-passes=detail",
         *flags,
         str(source),
@@ -243,13 +243,13 @@ def main() -> int:
             raise AssertionError("checked release --debug-info=full .text diverged from release")
 
         for label, os_name, magic, flags in [
-            ("checked release no_simd", "linux", elf_magic, ["--opt=release", "-Dno_simd=true"]),
-            ("checked release clobber", "linux", elf_magic, ["--opt=release", "-Dclobber=true"]),
+            ("checked release no_simd", "linux", elf_magic, ["--opt=release", "--no-simd"]),
+            ("checked release clobber", "linux", elf_magic, ["--opt=release", "--verify-clobber"]),
             ("checked debug", "linux", elf_magic, ["--opt=debug"]),
             ("checked debug line", "linux", elf_magic, ["--opt=debug", "--debug-info=line"]),
             ("checked debug full", "linux", elf_magic, ["--opt=debug", "--debug-info=full"]),
-            ("checked debug no_simd", "linux", elf_magic, ["--opt=debug", "-Dno_simd=true"]),
-            ("checked debug clobber", "linux", elf_magic, ["--opt=debug", "-Dclobber=true"]),
+            ("checked debug no_simd", "linux", elf_magic, ["--opt=debug", "--no-simd"]),
+            ("checked debug clobber", "linux", elf_magic, ["--opt=debug", "--verify-clobber"]),
             ("checked win64 release", "windows", elf_magic, ["--opt=release"]),
             ("checked win64 debug full", "windows", elf_magic, ["--opt=debug", "--debug-info=full"]),
             ("checked macos release", "macos", elf_magic, ["--opt=release"]),
@@ -262,20 +262,20 @@ def main() -> int:
         # 2. Verify 100% backward coverage on freestanding x86-64 modules.
         for label, flags in [
             ("freestanding release", ["--opt=release"]),
-            ("freestanding release no_simd", ["--opt=release", "-Dno_simd=true"]),
+            ("freestanding release no_simd", ["--opt=release", "--no-simd"]),
             ("freestanding debug", ["--opt=debug"]),
             ("freestanding debug full", ["--opt=debug", "--debug-info=full"]),
-            ("freestanding debug no_simd", ["--opt=debug", "-Dno_simd=true"]),
+            ("freestanding debug no_simd", ["--opt=debug", "--no-simd"]),
         ]:
             compile_and_check_backward(compiler, fs_src, "linux", flags, elf_magic, label)
 
-        # 3. Verify linked native execution parity across release, debug+full, and -Dno_simd=true.
+        # 3. Verify linked native execution parity across release, debug+full, and --no-simd.
         dew_cli = ROOT / "dew"
         for label, extra in [
             ("exec release", ["--opt=release"]),
-            ("exec release no_simd", ["--opt=release", "-Dno_simd=true"]),
+            ("exec release no_simd", ["--opt=release", "--no-simd"]),
             ("exec debug full", ["--opt=debug", "--debug-info=full"]),
-            ("exec debug no_simd", ["--opt=debug", "-Dno_simd=true"]),
+            ("exec debug no_simd", ["--opt=debug", "--no-simd"]),
         ]:
             exe = tmp_path / label.replace(" ", "_")
             subprocess.run(

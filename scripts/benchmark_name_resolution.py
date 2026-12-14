@@ -81,7 +81,7 @@ def blocks(labels, count, rng):
 
 def run_compiler(monitor, compiler, sources, target, root, cpu, output):
     command = [
-        "taskset", "--cpu-list", str(cpu), str(monitor), str(compiler), f"-Dtarget={target}", *sources,
+        "taskset", "--cpu-list", str(cpu), str(monitor), str(compiler), f"--target={target}", *sources,
     ]
     with output.open("wb") as stdout:
         result = subprocess.run(command, cwd=root, stdout=stdout, stderr=subprocess.PIPE)

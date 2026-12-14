@@ -45,7 +45,7 @@ def compile_files(
 def build_and_run_native(compiler: pathlib.Path, tmp: pathlib.Path, name: str, files: list[pathlib.Path], *, extra_args: list[str] | None = None) -> int:
     obj = tmp / f"{name}.o"
     exe = tmp / f"{name}.exe"
-    cmd_args = ["-Dtarget=x86_64", "-Dos=linux", *(extra_args or []), *(str(f) for f in files)]
+    cmd_args = ["--target=x86_64", "--os=linux", *(extra_args or []), *(str(f) for f in files)]
     proc = compile_files(compiler, cmd_args, expect_ok=True)
     obj.write_bytes(proc.stdout)
     run(dewlink_command("linux-x86_64", obj, exe, "--compiler", compiler))
@@ -265,20 +265,20 @@ pub fn main() -> U32 {
     rc = build_and_run_native(compiler, case, "pos_default", files)
     assert rc == 42, f"expected exit 42 for default multi-file local test, got {rc}"
 
-    # 2. Native x86_64 execution with -Dmode=alt (expected sum = 82 + 5 + 73 + 8 + 100 = 268)
+    # 2. Native x86_64 execution with -Fmode=alt (expected sum = 82 + 5 + 73 + 8 + 100 = 268)
     entry_alt = case / "main_alt.dew"
     entry_alt.write_text(
         "pub fn main() -> U32 { if from_a() + from_b() + shadowed() == 268u32 { 42u32 } else { 1u32 } }\n",
         encoding="utf-8",
     )
-    rc_alt = build_and_run_native(compiler, case, "pos_alt", [file_a, file_b, shared, entry_alt], extra_args=["-Dmode=alt"])
-    assert rc_alt == 42, f"expected exit 42 for -Dmode=alt local test, got {rc_alt}"
+    rc_alt = build_and_run_native(compiler, case, "pos_alt", [file_a, file_b, shared, entry_alt], extra_args=["-Fmode=alt"])
+    assert rc_alt == 42, f"expected exit 42 for -Fmode=alt local test, got {rc_alt}"
 
     # 3. Verify ELF .symtab disambiguation on x86_64, aarch64, and riscv64
     readelf = shutil.which("readelf")
     for arch in ("x86_64", "aarch64", "riscv64"):
         obj = case / f"pos_{arch}.o"
-        proc = compile_files(compiler, [f"-Dtarget={arch}", "-Dos=linux", *(str(f) for f in files)])
+        proc = compile_files(compiler, [f"--target={arch}", "--os=linux", *(str(f) for f in files)])
         obj.write_bytes(proc.stdout)
         if readelf:
             sym_out = run([readelf, "-Ws", str(obj)]).stdout.decode("utf-8", "replace")
@@ -305,7 +305,7 @@ pub fn main() -> U32 {
     wasm_b = case / "wasm_b.dew"
     wasm_a.write_text(file_a.read_text(encoding="utf-8").replace("    let f: fn(U32) -> U32 = helper\n", "").replace("f(2u32)", "helper(2u32)"), encoding="utf-8")
     wasm_b.write_text(file_b.read_text(encoding="utf-8").replace("    let f: fn(U32) -> U32 = helper\n", "").replace("f(0x10u32)", "helper(0x10u32)"), encoding="utf-8")
-    wasm_proc = compile_files(compiler, ["-Dtarget=wasm32-wasi", str(wasm_a), str(wasm_b), str(shared), str(entry)])
+    wasm_proc = compile_files(compiler, ["--target=wasm32-wasi", str(wasm_a), str(wasm_b), str(shared), str(entry)])
     wasm_path = case / "pos.wasm"
     wasm_path.write_bytes(wasm_proc.stdout)
     wasm_validate = shutil.which("wasm-validate")
@@ -313,7 +313,7 @@ pub fn main() -> U32 {
         run([wasm_validate, str(wasm_path)])
 
     # 5. Verify --dump-ir disambiguates local functions
-    ir_proc = compile_files(compiler, ["--dump-ir", "-Dtarget=x86_64", "-Dos=linux", *(str(f) for f in files)])
+    ir_proc = compile_files(compiler, ["--dump-ir", "--target=x86_64", "--os=linux", *(str(f) for f in files)])
     ir_text = ir_proc.stdout.decode("utf-8", "replace")
     assert "helper.local.0" in ir_text and "helper.local.1" in ir_text, f"missing .local.0/.local.1 in IR dump:\n{ir_text[:800]}"
 
@@ -338,7 +338,7 @@ pub fn main() -> U32 {
         'test "local visible in same file test" { assert(mul(6u32) == 42u32) }\n',
         encoding="utf-8",
     )
-    compile_files(compiler, ["--test", "-Dtarget=x86_64", "-Dos=linux", str(tst)])
+    compile_files(compiler, ["--test", "--target=x86_64", "--os=linux", str(tst)])
 
     # 8. Package-wide struct `Widget` with `fn Widget::val` shadowed in another file by
     # `local struct Widget` + `local fn Widget::val`: dot-calls on BOTH types dispatch accurately!
@@ -401,7 +401,7 @@ def check_negative_cases(compiler: pathlib.Path, tmp: pathlib.Path) -> None:
             paths.append(p)
         proc = compile_files(
             compiler,
-            ["-Dtarget=x86_64", "-Dos=linux", *(extra_args or []), *(str(p) for p in paths)],
+            ["--target=x86_64", "--os=linux", *(extra_args or []), *(str(p) for p in paths)],
             expect_ok=False,
         )
         err = proc.stderr.decode("utf-8", "replace")

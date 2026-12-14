@@ -17,9 +17,11 @@ function printHelp() {
       'Usage:\n' +
       '  dewdrop [OPTIONS...] [-o OUTPUT] [FILES...]\n\n' +
       'Options:\n' +
-      '  -Dname=value          Define a compiler feature (e.g. -Dtarget=wasm32-wasi, -Dos=linux)\n' +
-      '  --target TARGET       Shorthand for -Dtarget=TARGET (wasm32-wasi, wasm32-js, x86_64, aarch64, riscv64)\n' +
-      '  --os OS               Shorthand for -Dos=OS (linux, macos, windows)\n' +
+      '  --target TARGET       Select compilation target (wasm32-wasi, wasm32-js, x86_64, aarch64, riscv64)\n' +
+      '  --os OS               Select target operating system (linux, macos, windows, wasi, facet, js, none)\n' +
+      '  --profile PROFILE     Runtime capacity/compilation profile (checked, compact, large, kernel)\n' +
+      '  -Fname[=value]        Define a compile-time #feature flag (bare -Fname sets true)\n' +
+      '  -Dname[=value]        Define a compile-time global const binding\n' +
       '  --opt MODE            Optimization level: release | debug\n' +
       '  --debug-info MODE     Debug info level: none | line | full\n' +
       '  --dump-ir             Disassemble the SSA IR tape instead of emitting code\n' +

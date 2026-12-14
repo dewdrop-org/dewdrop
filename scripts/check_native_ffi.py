@@ -238,7 +238,7 @@ pub fn main() -> U32 { legacy_only(41) }
 """, encoding="utf-8")
     legacy_o = c_dir / "legacy_so.o"
     with legacy_o.open("wb") as out:
-        run(args.compiler, f"-Dtarget={arch}", legacy_dew, stdout=out)
+        run(args.compiler, f"--target={arch}", legacy_dew, stdout=out)
     legacy_res = link_native(legacy_o, c_dir / "legacy_out", "--compiler", args.compiler,
                              "--link-provider", "cshared", so_path, status=1, capture_output=True)
     assert b"does not define required symbols: legacy_only" in legacy_res.stderr, legacy_res.stderr
@@ -293,7 +293,7 @@ pub fn main() -> U32 { missing_sym() }
 """, encoding="utf-8")
     bad_o = c_dir / "bad.o"
     with bad_o.open("wb") as out:
-        run(args.compiler, f"-Dtarget={arch}", bad_dew, stdout=out)
+        run(args.compiler, f"--target={arch}", bad_dew, stdout=out)
     missing = link_native(bad_o, c_dir / "bad_out", "--compiler", args.compiler,
                           "--link-provider", "cfree", free_a, status=1, capture_output=True)
     assert b"does not define required symbols: does_not_exist" in missing.stderr, missing.stderr

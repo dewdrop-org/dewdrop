@@ -77,7 +77,7 @@ def build_native(output: Path, compiler: Path, target: str, force: bool = False)
         obj = work / "dewdis.o"
         with obj.open("wb") as fp:
             proc = subprocess.run(
-                [str(compiler), f"-Dtarget={arch}", f"-Dos={os_name}", "--opt=release", *(str(s) for s in sources)],
+                [str(compiler), f"--target={arch}", f"--os={os_name}", "--opt=release", *(str(s) for s in sources)],
                 cwd=ROOT,
                 stdout=fp,
                 stderr=subprocess.PIPE,

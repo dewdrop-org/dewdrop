@@ -35,9 +35,9 @@ def compile_source(
     os_name: str | None = "linux",
     expect_ok: bool = True,
 ) -> subprocess.CompletedProcess:
-    args = [str(compiler), f"-Dtarget={target}"]
+    args = [str(compiler), f"--target={target}"]
     if os_name is not None:
-        args.append(f"-Dos={os_name}")
+        args.append(f"--os={os_name}")
     args.append(str(src_path))
     proc = run(args, check=False)
     if expect_ok and proc.returncode != 0:

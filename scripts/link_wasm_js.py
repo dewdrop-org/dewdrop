@@ -100,7 +100,7 @@ def parse_js_abi(wasm_bytes):
             payload = sec_data[pos:]
             break
     if payload is None:
-        raise ValueError("input module does not contain a 'dew.js.abi' section (compile with -Dtarget=wasm32-js)")
+        raise ValueError("input module does not contain a 'dew.js.abi' section (compile with --target=wasm32-js)")
     if not payload.startswith(JS_ABI_MAGIC):
         raise ValueError("unsupported dew.js.abi metadata version")
     pos = len(JS_ABI_MAGIC)

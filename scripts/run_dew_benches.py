@@ -168,7 +168,7 @@ def build_dew_bench_cmd(
     spec = SUITES[suite_name]
     cmd = [str(DEW), "bench"]
     if target:
-        cmd.append(f"-Dtarget={target}")
+        cmd.append(f"--target={target}")
     cmd.append(f"--opt={opt}")
     if list_only:
         cmd.append("--list")

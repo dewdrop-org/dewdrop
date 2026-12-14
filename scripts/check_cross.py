@@ -48,7 +48,7 @@ def run(*args, status=0):
 
 
 def compile_dew(compiler, profile, source, output, extra_flags=()):
-    data, _ = run(compiler, f"-Dtarget={profile}", "-Dos=linux", *extra_flags, source)
+    data, _ = run(compiler, f"--target={profile}", "--os=linux", *extra_flags, source)
     output.write_bytes(data)
 
 
@@ -94,7 +94,7 @@ def check_target(args, work, target, qemu):
         exe = work / f"{target}-{tag}"
         half = fixture == "simd-fp16.dew"
         profile = target + "-fp16" if half else target
-        extra_compile = ("-Drvv=true",) if (not arm and fixture == "simd-loops.dew") else ()
+        extra_compile = ("--rvv",) if (not arm and fixture == "simd-loops.dew") else ()
         compile_dew(args.compiler, profile, ROOT / "fixtures" / fixture, obj, extra_compile)
         if not arm and fixture == "simd-loops.dew":
             # Verify default RV64GC (-Drvv=false) does NOT leak RVV instructions into byte reductions.
@@ -230,10 +230,10 @@ def check_target(args, work, target, qemu):
         if not arm and fixture == "auto-vec-loops.dew":
             rvv_obj = work / f"{target}-rvv-{tag}.o"
             rvv_exe = work / f"{target}-rvv-{tag}"
-            compile_dew(args.compiler, profile, ROOT / "fixtures" / fixture, rvv_obj, ("-Drvv=true",))
+            compile_dew(args.compiler, profile, ROOT / "fixtures" / fixture, rvv_obj, ("--rvv",))
             rvv_asm, _ = run(args.objdump, "-d", *extra_objdump, rvv_obj)
             if re.search(rb"\bv(?:2[4-9]|3[01])\b", rvv_asm):
-                raise AssertionError(f"RV64 -Drvv=true auto-vec-loops.dew clobbers v24-v31")
+                raise AssertionError(f"RV64 --rvv auto-vec-loops.dew clobbers v24-v31")
             for sym, pat in (
                 ("daxpy_add_f64", b"vfmacc.vf"),
                 ("daxpy_sub_f64", b"vfnmsac.vf"),
@@ -245,23 +245,23 @@ def check_target(args, work, target, qemu):
             ):
                 fn_asm = body(args, rvv_obj, sym, extra_objdump)
                 if pat not in fn_asm:
-                    raise AssertionError(f"missing RVV {pat.decode()} in -Drvv=true {sym}:\n{fn_asm.decode()}")
+                    raise AssertionError(f"missing RVV {pat.decode()} in --rvv {sym}:\n{fn_asm.decode()}")
                 if b"vsetvli\tzero, zero," in fn_asm:
-                    raise AssertionError(f"illegal vsetvli zero, zero in -Drvv=true {sym}:\n{fn_asm.decode()}")
+                    raise AssertionError(f"illegal vsetvli zero, zero in --rvv {sym}:\n{fn_asm.decode()}")
             link_program(args, work, target, shared, rvv_obj, rvv_exe)
             for vlen in (128, 256):
                 out, err = run(qemu, "-cpu", f"{RVV_CPU},vlen={vlen}", rvv_exe, status=42)
                 if out or err:
-                    raise AssertionError(f"auto-vec-loops.dew -Drvv=true at VLEN={vlen} produced {out!r} {err!r}")
+                    raise AssertionError(f"auto-vec-loops.dew --rvv at VLEN={vlen} produced {out!r} {err!r}")
             # Verify guard traps inside counted loops are NOT bypassed by RV64 RVV vectorization.
             gt_obj = work / f"{target}-rvv-auto-vec-guard-trap.o"
             gt_exe = work / f"{target}-rvv-auto-vec-guard-trap"
-            compile_dew(args.compiler, profile, ROOT / "fixtures/auto-vec-guard-trap.dew", gt_obj, ("-Drvv=true",))
+            compile_dew(args.compiler, profile, ROOT / "fixtures/auto-vec-guard-trap.dew", gt_obj, ("--rvv",))
             link_program(args, work, target, shared, gt_obj, gt_exe)
             for vlen in (128, 256):
                 gt_out, gt_err = run(qemu, "-cpu", f"{RVV_CPU},vlen={vlen}", gt_exe, status=70)
                 if gt_out or b"assertion failed" not in gt_err:
-                    raise AssertionError(f"rv64 -Drvv=true VLEN={vlen} auto-vec-guard-trap.dew expected assertion trap, got {gt_out!r} {gt_err!r}")
+                    raise AssertionError(f"rv64 --rvv VLEN={vlen} auto-vec-guard-trap.dew expected assertion trap, got {gt_out!r} {gt_err!r}")
     if not arm:
         bm_fixture = ROOT / "fixtures/rv64-zba-zbb.dew"
         bm_obj = work / "riscv64-rv64-zba-zbb.o"
@@ -319,15 +319,15 @@ def check_target(args, work, target, qemu):
         bm_out, bm_err = run(qemu, "-cpu", "rv64,v=false", bm_exe, status=42)
         if bm_out or bm_err:
             raise AssertionError(f"rv64 rv64-zba-zbb.dew produced {bm_out!r} {bm_err!r}")
-        # Pure RV64GC (-Dzba=false -Dzbb=false): zero Zba/Zbb insns, debug-info .text identity, and runtime parity
+        # Pure RV64GC (--no-zba --no-zbb): zero Zba/Zbb insns, debug-info .text identity, and runtime parity
         gc_obj = work / "riscv64-rv64gc-zba-zbb.o"
         gc_dbg_obj = work / "riscv64-rv64gc-zba-zbb-dbg.o"
         gc_exe = work / "riscv64-rv64gc-zba-zbb"
-        compile_dew(args.compiler, target, bm_fixture, gc_obj, ("-Dzba=false", "-Dzbb=false"))
-        compile_dew(args.compiler, target, bm_fixture, gc_dbg_obj, ("-Dzba=false", "-Dzbb=false", "--opt=release", "--debug-info=full"))
+        compile_dew(args.compiler, target, bm_fixture, gc_obj, ("--no-zba", "--no-zbb"))
+        compile_dew(args.compiler, target, bm_fixture, gc_dbg_obj, ("--no-zba", "--no-zbb", "--opt=release", "--debug-info=full"))
         gc_asm, _ = run(args.objdump, "-d", *extra_objdump, gc_obj)
         if RV64_ZBA_RE.search(gc_asm) or RV64_ZBB_RE.search(gc_asm):
-            raise AssertionError("pure RV64GC (-Dzba=false -Dzbb=false) leaked Zba/Zbb instructions")
+            raise AssertionError("pure RV64GC (--no-zba --no-zbb) leaked Zba/Zbb instructions")
         gc_rel_bin = work / "riscv64-gc-rel.bin"
         gc_dbg_bin = work / "riscv64-gc-dbg.bin"
         run(args.objcopy, "--only-section=.text", "-O", "binary", gc_obj, gc_rel_bin)
@@ -338,50 +338,50 @@ def check_target(args, work, target, qemu):
         gc_out, gc_err = run(qemu, "-cpu", "rv64,v=false", gc_exe, status=42)
         if gc_out or gc_err:
             raise AssertionError(f"pure RV64GC rv64-zba-zbb.dew produced {gc_out!r} {gc_err!r}")
-        # Independent -Dzba=false and -Dzbb=false toggles
+        # Independent --no-zba and --no-zbb toggles
         nozba_obj = work / "riscv64-nozba-zba-zbb.o"
         nozba_exe = work / "riscv64-nozba-zba-zbb"
-        compile_dew(args.compiler, target, bm_fixture, nozba_obj, ("-Dzba=false",))
+        compile_dew(args.compiler, target, bm_fixture, nozba_obj, ("--no-zba",))
         nozba_asm, _ = run(args.objdump, "-d", *extra_objdump, nozba_obj)
         if RV64_ZBA_RE.search(nozba_asm):
-            raise AssertionError("RV64 -Dzba=false leaked Zba instructions")
+            raise AssertionError("RV64 --no-zba leaked Zba instructions")
         link_program(args, work, target, shared, nozba_obj, nozba_exe)
         run(qemu, "-cpu", "rv64,v=false", nozba_exe, status=42)
         nozbb_obj = work / "riscv64-nozbb-zba-zbb.o"
         nozbb_exe = work / "riscv64-nozbb-zba-zbb"
-        compile_dew(args.compiler, target, bm_fixture, nozbb_obj, ("-Dzbb=false",))
+        compile_dew(args.compiler, target, bm_fixture, nozbb_obj, ("--no-zbb",))
         nozbb_asm, _ = run(args.objdump, "-d", *extra_objdump, nozbb_obj)
         if RV64_ZBB_RE.search(nozbb_asm):
-            raise AssertionError("RV64 -Dzbb=false leaked Zbb instructions")
+            raise AssertionError("RV64 --no-zbb leaked Zbb instructions")
         link_program(args, work, target, shared, nozbb_obj, nozbb_exe)
         run(qemu, "-cpu", "rv64,v=false", nozbb_exe, status=42)
-        # Verify -Dzbb=false does not corrupt RV64 SIMD functions (no x86_v3 bit-31 collision)
+        # Verify --no-zbb does not corrupt RV64 SIMD functions (no x86_v3 bit-31 collision)
         simd_nozbb_obj = work / "riscv64-nozbb-simd-lanes.o"
         simd_nozbb_exe = work / "riscv64-nozbb-simd-lanes"
-        compile_dew(args.compiler, target, ROOT / "fixtures/simd-lanes.dew", simd_nozbb_obj, ("-Dzbb=false",))
+        compile_dew(args.compiler, target, ROOT / "fixtures/simd-lanes.dew", simd_nozbb_obj, ("--no-zbb",))
         simd_nozbb_asm, _ = run(args.objdump, "-d", *extra_objdump, simd_nozbb_obj)
         if b"<unknown>" in simd_nozbb_asm or RV64_ZBB_RE.search(simd_nozbb_asm):
-            raise AssertionError("RV64 -Dzbb=false corrupted or leaked Zbb in simd-lanes.dew")
+            raise AssertionError("RV64 --no-zbb corrupted or leaked Zbb in simd-lanes.dew")
         link_program(args, work, target, shared, simd_nozbb_obj, simd_nozbb_exe)
         run(qemu, "-cpu", f"{RVV_CPU},vlen=128", simd_nozbb_exe, status=42)
-        # Verify -Drvv=true -Dzba=false preserves RVV byte reductions in simd-loops.dew (no RV_FLAG_NO_SIMD collision)
+        # Verify --rvv --no-zba preserves RVV byte reductions in simd-loops.dew (no RV_FLAG_NO_SIMD collision)
         sl_nozba_obj = work / "riscv64-nozba-simd-loops.o"
         sl_nozba_exe = work / "riscv64-nozba-simd-loops"
-        compile_dew(args.compiler, target, ROOT / "fixtures/simd-loops.dew", sl_nozba_obj, ("-Drvv=true", "-Dzba=false"))
+        compile_dew(args.compiler, target, ROOT / "fixtures/simd-loops.dew", sl_nozba_obj, ("--rvv", "--no-zba"))
         sl_nozba_asm, _ = run(args.objdump, "-d", *extra_objdump, sl_nozba_obj)
         if RV64_ZBA_RE.search(sl_nozba_asm):
-            raise AssertionError("RV64 -Dzba=false leaked Zba in simd-loops.dew")
+            raise AssertionError("RV64 --no-zba leaked Zba in simd-loops.dew")
         if b"vwredsumu.vs" not in body(args, sl_nozba_obj, "sum_bytes", extra_objdump):
-            raise AssertionError("RV64 -Dzba=false accidentally disabled RVV byte reduction in simd-loops.dew")
+            raise AssertionError("RV64 --no-zba accidentally disabled RVV byte reduction in simd-loops.dew")
         link_program(args, work, target, shared, sl_nozba_obj, sl_nozba_exe)
         run(qemu, "-cpu", f"{RVV_CPU},vlen=128", sl_nozba_exe, status=42)
-        # Verify -Drvv=true -Dzba=false emits zero Zba instructions in auto-vec-loops.dew
+        # Verify --rvv --no-zba emits zero Zba instructions in auto-vec-loops.dew
         rvv_nozba_obj = work / "riscv64-rvv-nozba-auto-vec.o"
         rvv_nozba_exe = work / "riscv64-rvv-nozba-auto-vec"
-        compile_dew(args.compiler, target, ROOT / "fixtures/auto-vec-loops.dew", rvv_nozba_obj, ("-Drvv=true", "-Dzba=false"))
+        compile_dew(args.compiler, target, ROOT / "fixtures/auto-vec-loops.dew", rvv_nozba_obj, ("--rvv", "--no-zba"))
         rvv_nozba_asm, _ = run(args.objdump, "-d", *extra_objdump, rvv_nozba_obj)
         if RV64_ZBA_RE.search(rvv_nozba_asm):
-            raise AssertionError("RV64 -Drvv=true -Dzba=false leaked Zba in auto-vec-loops.dew")
+            raise AssertionError("RV64 --rvv --no-zba leaked Zba in auto-vec-loops.dew")
         link_program(args, work, target, shared, rvv_nozba_obj, rvv_nozba_exe)
         run(qemu, "-cpu", f"{RVV_CPU},vlen=128", rvv_nozba_exe, status=42)
         check_rv64_backward(args, work, shared, qemu, extra_objdump)
@@ -393,7 +393,7 @@ def check_target(args, work, target, qemu):
 
 def check_rv64_backward(args, work, shared, qemu, extra_objdump):
     # 1. Exact Phase-3 >4 KiB B-type relaxation (forward branch, loop backedge, and array bounds stub)
-    #    plus --opt=release --debug-info=full .text byte-identity and -Dzba=false -Dzbb=false zero-leak.
+    #    plus --opt=release --debug-info=full .text byte-identity and --no-zba --no-zbb zero-leak.
     lines = [
         "fn long_relaxed(flag: Bool, arr: Ref<Array<U64>>, idx: U32, trips: U32) -> U64 {",
         "    var acc: U64 = arr[idx];",
@@ -455,7 +455,7 @@ def check_rv64_backward(args, work, shared, qemu, extra_objdump):
     lb_oob_exe = work / "rv64-bw-long-branch-oob"
     compile_dew(args.compiler, "riscv64", lb_src, lb_obj)
     compile_dew(args.compiler, "riscv64", lb_src, lb_dbg, ("--opt=release", "--debug-info=full"))
-    compile_dew(args.compiler, "riscv64", lb_src, lb_gc, ("-Dzba=false", "-Dzbb=false"))
+    compile_dew(args.compiler, "riscv64", lb_src, lb_gc, ("--no-zba", "--no-zbb"))
     compile_dew(args.compiler, "riscv64", lb_oob_src, lb_oob_obj)
     # Confirm long_relaxed exceeds RV64 +/-4 KiB B-type range so Phase-3 relaxation actually ran.
     syms, _ = run(args.readelf, "-Ws", lb_obj)
@@ -475,7 +475,7 @@ def check_rv64_backward(args, work, shared, qemu, extra_objdump):
         raise AssertionError("RV64 long-branch .text mismatch under --opt=release --debug-info=full")
     gc_asm, _ = run(args.objdump, "-d", *extra_objdump, lb_gc)
     if b"<unknown>" in gc_asm or RV64_ZBA_RE.search(gc_asm) or RV64_ZBB_RE.search(gc_asm):
-        raise AssertionError("RV64 long-branch -Dzba=false -Dzbb=false leaked Zba/Zbb or bad encoding")
+        raise AssertionError("RV64 long-branch --no-zba --no-zbb leaked Zba/Zbb or bad encoding")
     link_program(args, work, "riscv64", shared, lb_obj, lb_exe)
     out, err = run(qemu, "-cpu", "rv64,v=false", lb_exe, status=42)
     if out or err:
@@ -498,7 +498,7 @@ def check_rv64_backward(args, work, shared, qemu, extra_objdump):
     for p in sci_srcs:
         if not p.exists():
             raise AssertionError(f"missing RV64 spill benchmark source: {p}")
-    _, spill_err = run(args.compiler, "-Dtarget=riscv64", "-Dos=linux", "-Dspills=true", *sci_srcs)
+    _, spill_err = run(args.compiler, "--target=riscv64", "--os=linux", "--warn-spills", *sci_srcs)
     total_spills = 0
     for m in re.finditer(rb"(\d+) stack-home loads, (\d+) stack-home stores", spill_err):
         total_spills += int(m.group(1)) + int(m.group(2))
@@ -544,7 +544,7 @@ def check_aarch64_backward_emitter(args, work, shared, qemu):
     hp_obj = work / "aarch64-bw-hp.o"
     hp_dbg = work / "aarch64-bw-hp-dbg.o"
     hp_exe = work / "aarch64-bw-hp"
-    hp_bytes, hp_spills = run(args.compiler, "-Dtarget=aarch64", "-Dos=linux", "--opt=release", "-Dspills=true", hp_src)
+    hp_bytes, hp_spills = run(args.compiler, "--target=aarch64", "--os=linux", "--opt=release", "--warn-spills", hp_src)
     hp_obj.write_bytes(hp_bytes)
     if b"excessive register spilling" in hp_spills:
         raise AssertionError(f"aarch64 backward emitter triggered excessive spilling on mix_gp_fp:\n{hp_spills.decode()}")
@@ -575,7 +575,7 @@ def check_aarch64_backward_emitter(args, work, shared, qemu):
     x18_re = re.compile(rb"\b[xw]18\b")
     for os_name in ("macos", "windows"):
         os_obj = work / f"aarch64-bw-{os_name}.o"
-        out_bytes, _ = run(args.compiler, "-Dtarget=aarch64", f"-Dos={os_name}", str(hp_src))
+        out_bytes, _ = run(args.compiler, "--target=aarch64", f"--os={os_name}", str(hp_src))
         os_obj.write_bytes(out_bytes)
         os_asm, _ = run(args.objdump, "-d", os_obj)
         if x18_re.search(os_asm):
@@ -719,7 +719,7 @@ def check_aarch64_backward_emitter(args, work, shared, qemu):
     ]
     for os_name, src_path, check_dead_raw in audit_cases:
         aobj = work / f"aarch64-bw-audit-{os_name}-{src_path.stem}.o"
-        adata, _ = run(args.compiler, "-Dtarget=aarch64", f"-Dos={os_name}", "--opt=release", src_path)
+        adata, _ = run(args.compiler, "--target=aarch64", f"--os={os_name}", "--opt=release", src_path)
         aobj.write_bytes(adata)
         aasm, _ = run(args.objdump, "-d", "-r", aobj)
         if x18_re.search(aasm):
@@ -807,7 +807,7 @@ def check_sweep3_cross_parity(args, work, target, qemu, shared):
     src = ROOT / "fixtures/sweep3-cross-parity.dew"
     obj = work / f"{target}-sweep3-cross-parity.o"
     exe = work / f"{target}-sweep3-cross-parity"
-    compile_dew(args.compiler, target, src, obj, ("--opt=release", "-Dclobber=true"))
+    compile_dew(args.compiler, target, src, obj, ("--opt=release", "--verify-clobber"))
     link_program(args, work, target, shared, obj, exe)
     out, err = run(qemu, exe, status=42)
     if out or err:

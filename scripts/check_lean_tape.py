@@ -196,7 +196,7 @@ def main() -> None:
         compiler = args.compiler.resolve()
         reports = {
             target: subprocess.run(
-                [compiler, "--dump-ir", "--no-optimize", f"-Dtarget={target}", probe],
+                [compiler, "--dump-ir", "--no-optimize", f"--target={target}", probe],
                 stdout=subprocess.PIPE,
                 check=True,
             ).stdout

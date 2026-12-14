@@ -39,7 +39,7 @@ def build_word_trace_compiler(work, compiler, arch, clang, replacement, symbol):
     artifact = work / "traced-compiler.o"
     with artifact.open("wb") as output:
         subprocess.run(
-            [compiler, f"-Dtarget={arch}", "-Dos=linux", *sources],
+            [compiler, f"--target={arch}", "--os=linux", *sources],
             cwd=ROOT, stdout=output, check=True, timeout=120,
         )
     executable = work / "traced-compiler"

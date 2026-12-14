@@ -34,7 +34,7 @@ def run(cmd: list[str], *, expected: int = 0, timeout: int = 90) -> subprocess.C
 
 
 def check_ir_dump(compiler: str) -> None:
-    ir = run([compiler, "--dump-ir", "-Dtarget=x86_64", "-Dos=linux", str(FIXTURE)]).stdout.decode("utf-8")
+    ir = run([compiler, "--dump-ir", "--target=x86_64", "--os=linux", str(FIXTURE)]).stdout.decode("utf-8")
     assert "raw." not in ir, f"Unexpected opaque raw.* call in IR dump:\n{ir}"
     expected_snippets = {
         "ir_popcnt32": "u32.popcnt $1",
@@ -131,10 +131,10 @@ def main() -> int:
             dbg_obj = work / f"{name}-dbg.o"
             exe = work / f"{name}.exe"
             obj.write_bytes(
-                run([args.compiler, "--verify-after-each-pass", f"-Dtarget={target}", "-Dos=linux", *extra, str(FIXTURE)]).stdout
+                run([args.compiler, "--verify-after-each-pass", f"--target={target}", "--os=linux", *extra, str(FIXTURE)]).stdout
             )
             dbg_obj.write_bytes(
-                run([args.compiler, f"-Dtarget={target}", "-Dos=linux", "--opt=release", "--debug-info=full", *extra, str(FIXTURE)]).stdout
+                run([args.compiler, f"--target={target}", "--os=linux", "--opt=release", "--debug-info=full", *extra, str(FIXTURE)]).stdout
             )
             check_text_identity(args.objcopy, work, name, obj, dbg_obj)
             rt_dir = work / f"rt-{target}"
@@ -149,10 +149,10 @@ def main() -> int:
             return obj
 
         x86_v3_obj = run_native("x86_64-v3", "x86_64", [], [])
-        x86_nov3_obj = run_native("x86_64-nov3", "x86_64", ["-Dno_simd=true"], [])
+        x86_nov3_obj = run_native("x86_64-nov3", "x86_64", ["--no-simd"], [])
         arm_obj = run_native("aarch64", "aarch64", [], [args.qemu_aarch64])
         rv_zbb_obj = run_native("rv64-zbb", "riscv64", [], [args.qemu_riscv64, "-cpu", "rv64,v=false"])
-        rv_gc_obj = run_native("rv64-nozbb", "riscv64", ["-Dzbb=false"], [args.qemu_riscv64, "-cpu", "rv64,v=false,zbb=false"])
+        rv_gc_obj = run_native("rv64-nozbb", "riscv64", ["--no-zbb"], [args.qemu_riscv64, "-cpu", "rv64,v=false,zbb=false"])
 
         # x86-64 disassembly check
         x86_dis = run([args.objdump, "-d", str(x86_v3_obj)]).stdout.decode("utf-8")
@@ -160,8 +160,8 @@ def main() -> int:
             assert re.search(rf"\b{mn}", x86_dis), f"x86_64-v3 missing `{mn}`"
         x86_nov3_dis = run([args.objdump, "-d", str(x86_nov3_obj)]).stdout.decode("utf-8")
         for v3_mn in ("lzcnt", "tzcnt", "popcnt"):
-            assert not re.search(rf"\t{v3_mn}", x86_nov3_dis), f"x86_64 -Dno_simd=true leaked `{v3_mn}`"
-        print("  [ok] x86-64 v3 emits lzcnt/tzcnt/popcnt/bswap/cmov/mulq/imulq/adc and -Dno_simd=true leaks zero v3 bitmanip ops")
+            assert not re.search(rf"\t{v3_mn}", x86_nov3_dis), f"x86_64 --no-simd leaked `{v3_mn}`"
+        print("  [ok] x86-64 v3 emits lzcnt/tzcnt/popcnt/bswap/cmov/mulq/imulq/adc and --no-simd leaks zero v3 bitmanip ops")
 
         # AArch64 disassembly check (regression check for arm_popcnt64_reg sabal -> cnt bug!)
         arm_dis = run([args.objdump, "-d", str(arm_obj)]).stdout.decode("utf-8")
@@ -176,14 +176,14 @@ def main() -> int:
         for mn in ("clz", "clzw", "ctz", "ctzw", "cpop", "cpopw", "rev8", "min", "minu", "max", "maxu", "mulhu", "mulh", "fabs.s", "fabs.d"):
             assert re.search(rf"\b{re.escape(mn)}\b", zbb_dis), f"rv64 Zbb missing `{mn}`"
         m = RV64_ZBB_RE.search(gc_dis)
-        assert m is None, f"rv64 -Dzbb=false leaked Zbb instruction `{m.group(0)}`"
-        print("  [ok] RV64 Zbb emits clz/ctz/cpop/rev8/min/max/mulhu/mulh/fabs and -Dzbb=false leaks zero Zbb ops")
+        assert m is None, f"rv64 --no-zbb leaked Zbb instruction `{m.group(0)}`"
+        print("  [ok] RV64 Zbb emits clz/ctz/cpop/rev8/min/max/mulhu/mulh/fabs and --no-zbb leaks zero Zbb ops")
 
         # Wasm32 (wasm32-wasi) + wasmtime
         wasm_raw = work / "scalar.raw.wasm"
         wasm_linked = work / "scalar.wasm"
         wasm_raw.write_bytes(
-            run([args.compiler, "--verify-after-each-pass", "-Dtarget=wasm32-wasi", str(FIXTURE)]).stdout
+            run([args.compiler, "--verify-after-each-pass", "--target=wasm32-wasi", str(FIXTURE)]).stdout
         )
         wasm_objdump = shutil.which("wasm-objdump")
         if wasm_objdump:

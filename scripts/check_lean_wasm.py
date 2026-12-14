@@ -23,7 +23,7 @@ def byte_array(data):
 
 def compile_source(compiler, path):
     return subprocess.run(
-        [compiler, "-Dtarget=wasm32-wasi", path], check=True, stdout=subprocess.PIPE,
+        [compiler, "--target=wasm32-wasi", path], check=True, stdout=subprocess.PIPE,
     ).stdout
 
 

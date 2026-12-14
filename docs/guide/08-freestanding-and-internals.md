@@ -37,7 +37,7 @@ Three trusted `extern` namespaces become available (and are rejected in ordinary
 
 | Namespace | Availability | Capabilities |
 | --- | --- | --- |
-| **`extern "dew.raw"`** | Native & Wasm | Compiler-lowered machine intrinsics (never emitted as imports):<br>• Little-endian memory: `load8/16/32/64`, `store8/16/32/64`<br>• Bitcasts: `i32_from_bits`, `i64_from_bits`, `f32_from_bits`, `f64_from_bits`, and `*_bits`<br>• Unchecked math: `u32_div_nonzero`, `u32_rem_nonzero`<br>• Bulk memory: `memcpy`, `memmove`, `memset` (native); `move`, `fill`, `copy_from_application`, `copy_to_application`, `application_load8/store8`, `memory_size/grow`, `application_size/grow` (Wasm)<br>• Native atomics: `atomic_load_{relaxed,acquire}_{u32,u64}`, `atomic_store_{relaxed,release}_{u32,u64}`, `atomic_exchange_acqrel_u32`, `atomic_compare_exchange_acqrel_u32`<br>• Per-hart anchors & compile-time caps: `per_hart_{tp,sscratch,gs,fs,tpidr_el0,tpidr_el1}_{get,set}` (for `-Dper_hart=...`), `config_max_{specializations,scratch_slots,recursion_depth}`<br>• Indirect call & traps: `call_u32(fn_addr, arg)` (native), `linux_thread_key()` (Linux: `fs:0`/`tpidr_el0`/`tp`), `hardware_trap()` |
+| **`extern "dew.raw"`** | Native & Wasm | Compiler-lowered machine intrinsics (never emitted as imports):<br>• Little-endian memory: `load8/16/32/64`, `store8/16/32/64`<br>• Bitcasts: `i32_from_bits`, `i64_from_bits`, `f32_from_bits`, `f64_from_bits`, and `*_bits`<br>• Unchecked math: `u32_div_nonzero`, `u32_rem_nonzero`<br>• Bulk memory: `memcpy`, `memmove`, `memset` (native); `move`, `fill`, `copy_from_application`, `copy_to_application`, `application_load8/store8`, `memory_size/grow`, `application_size/grow` (Wasm)<br>• Native atomics: `atomic_load_{relaxed,acquire}_{u32,u64}`, `atomic_store_{relaxed,release}_{u32,u64}`, `atomic_exchange_acqrel_u32`, `atomic_compare_exchange_acqrel_u32`<br>• Per-hart anchors & compile-time caps: `per_hart_{tp,sscratch,gs,fs,tpidr_el0,tpidr_el1}_{get,set}` (for `--per-hart=...`), `config_max_{specializations,scratch_slots,recursion_depth}`<br>• Indirect call & traps: `call_u32(fn_addr, arg)` (native), `linux_thread_key()` (Linux: `fs:0`/`tpidr_el0`/`tp`), `hardware_trap()` |
 | **`extern "dew.platform"`** | Native only | Direct, unguarded calls to OS or fixed-assembly platform leaf symbols (`dd_os_reserve`, syscall wrappers, etc.). Cannot call back into symbols exported by the same freestanding unit. |
 | **`extern "dew.address"`** | Native only | Zero-argument `() -> U64` bindings returning the PC-relative address (`lea sym(%rip)` / `adrp+add`) of a data or function symbol in the linked image. |
 
@@ -134,7 +134,7 @@ The legacy Goose Stage-0 bootstrap (`compiler/*.goose`) was retired after `v0.1.
 | Capability | Self-Hosted (`build/dewdrop-dew` via `./dew`) |
 | --- | --- |
 | **CLI style** | `./dew [SUBCOMMAND] [OPTS] [SRC ...]` (auto-discovers `dew.json` + stdlib modules; bare invocation compiles to stdout) |
-| **Targets** | `x86_64` (AVX2/FMA/BMI), `aarch64` (128-bit NEON), `riscv64` (RV64GC + Zba/Zbb default; `-Drvv=true` for RVV 1.0; OpenSBI S-mode kernels), `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (`wasm-js`) (+ `-fp16`), all with 4-ISA `VEC_PLAN` auto-vectorization |
+| **Targets** | `x86_64` (AVX2/FMA/BMI), `aarch64` (128-bit NEON), `riscv64` (RV64GC + Zba/Zbb default; `--rvv` for RVV 1.0; OpenSBI S-mode kernels), `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (`wasm-js`) (+ `-fp16`), all with 4-ISA `VEC_PLAN` auto-vectorization |
 | **Function parameters** | Up to 32 parameters (stack spill + target-aware warning >6 x86-64 / >8 AArch64 & RV64) |
 | **Methods & namespaces** | Type-namespaced functions (`fn Type::name<t>(...) -> Ret`), first-parameter dot calls, and automatic `T` ↔ `Ref<T>` value/ref aliasing |
 | **Arrays & iteration** | General `Array<T>` element types (scalars, `String`, `Ref<T>`, inline structs/enums/tuples), struct-owned growable arrays, packed 64B-aligned `Array<U8>`, `for item in array` / `for (a, b) in pairs`, and `.push(...)` |
@@ -158,7 +158,7 @@ just check-verify-ir                # Opt-in SSA IR verifier (--verify-ir) & cap
 just check-vec-loop-plan            # Mid-end VEC_PLAN IR, TargetProfile gating & 4-ISA parity
 just check-backend-isolation        # Cross-backend isolation boundaries in self_host/
 just check-ir-schema                # Single-source-of-truth IR schema & raw-opcode ratchet
-just check-cross                    # Cross-target x86-64, AArch64, and RV64 (scalar + explicit -Drvv=true RVV) QEMU checks
+just check-cross                    # Cross-target x86-64, AArch64, and RV64 (scalar + explicit --rvv RVV) QEMU checks
 just check-encoders                 # Self-hosted x86-64, RV64 privileged, and RV64 Zba/Zbb encoder checks
 just check-wasm-runtime             # Linked WASI Preview 1 and Facet 0.1 checks under Wasmtime
 just check-wasm-js                  # wasm32-js ESM + TypeScript bundle verification

@@ -66,8 +66,8 @@ export fn dd_first_byte(address: U64) -> U32 { raw_load8(address) }
 - **Bit reinterpretation:** Signed and floating interpretations use equal-width `i32_from_bits`, `i64_from_bits`, `f32_from_bits`, `f64_from_bits`, and their inverse `*_bits` intrinsics. Narrow signed loads sign-extend in Dew before reinterpreting; floating loads and stores compose raw integer access with bit casts and preserve payload bits.
 - **Unchecked unsigned division:** `u32_div_nonzero` and `u32_rem_nonzero` take two `U32` operands and emit native/Wasm unsigned division or remainder instructions without inserting a managed numeric trap. Trusted callers (such as the checked runtime after validating zero/overflow) must establish that the divisor is nonzero; a zero divisor has no portable result or diagnostic under the raw contract.
 - **Linux thread identity:** `linux_thread_key` (`() -> U64`, freestanding Linux units) reads the per-thread key installed by Linux entry and worker adapters: `fs:0` on x86-64, `TPIDR_EL0` on AArch64, and `tp` on RV64. The checked runtime compares this key against the recorded owner before accessing state.
-- **Per-hart anchor intrinsics (`dew.raw`):** Freestanding native units (including `-Dos=none -Dprofile=kernel`) may declare architecture-specific per-hart pointer accessors (`() -> U64` for `*_get` and `(U64) -> Unit` for `*_set`): `per_hart_tp_get`/`per_hart_tp_set` (`mv a0, tp` / `mv tp, a0`) and `per_hart_sscratch_get`/`per_hart_sscratch_set` (`csrrs a0, sscratch, zero` / `csrrw zero, sscratch, a0`) on RV64; `per_hart_gs_get`/`per_hart_gs_set` (`movq %gs:0, %rax` / `movq %rdi, %gs:0`) and `per_hart_fs_get`/`per_hart_fs_set` (`movq %fs:0, %rax` / `movq %rdi, %fs:0`) on x86-64; and `per_hart_tpidr_el0_get`/`per_hart_tpidr_el0_set` and `per_hart_tpidr_el1_get`/`per_hart_tpidr_el1_set` (`mrs`/`msr`) on AArch64. Declarations for a mismatched architecture or Wasm fail compile-time validation.
-- **Profile capacity intrinsics (`dew.raw`):** Freestanding units on any target (native or Wasm) may declare zero-argument `() -> U32` intrinsics `config_max_specializations`, `config_max_scratch_slots`, and `config_max_recursion_depth`, which fold directly into compile-time `U32` constants reflecting the resolved profile defaults and `-Dmax_*` overrides. The virtual read-only `#feature(custom_caps == "true")` predicate is `"true"` whenever `max_scratch_slots != 256` or `max_recursion_depth != 256`.
+- **Per-hart anchor intrinsics (`dew.raw`):** Freestanding native units (including `--os=none --profile=kernel`) may declare architecture-specific per-hart pointer accessors (`() -> U64` for `*_get` and `(U64) -> Unit` for `*_set`): `per_hart_tp_get`/`per_hart_tp_set` (`mv a0, tp` / `mv tp, a0`) and `per_hart_sscratch_get`/`per_hart_sscratch_set` (`csrrs a0, sscratch, zero` / `csrrw zero, sscratch, a0`) on RV64; `per_hart_gs_get`/`per_hart_gs_set` (`movq %gs:0, %rax` / `movq %rdi, %gs:0`) and `per_hart_fs_get`/`per_hart_fs_set` (`movq %fs:0, %rax` / `movq %rdi, %fs:0`) on x86-64; and `per_hart_tpidr_el0_get`/`per_hart_tpidr_el0_set` and `per_hart_tpidr_el1_get`/`per_hart_tpidr_el1_set` (`mrs`/`msr`) on AArch64. Declarations for a mismatched architecture or Wasm fail compile-time validation.
+- **Profile capacity intrinsics (`dew.raw`):** Freestanding units on any target (native or Wasm) may declare zero-argument `() -> U32` intrinsics `config_max_specializations`, `config_max_scratch_slots`, and `config_max_recursion_depth`, which fold directly into compile-time `U32` constants reflecting the resolved profile defaults and `--max-*` overrides. The virtual read-only `#feature(custom_caps == "true")` predicate is `"true"` whenever `max_scratch_slots != 256` or `max_recursion_depth != 256`.
 - **Bulk memory:**
   - *Native:* `memcpy` requires non-overlapping spans; `memmove` handles either direction of overlap; `memset` truncates the fill byte and supports zeroing. A zero count performs no memory access.
   - *Wasm:* Uses bulk-memory range checks (including zero-length offsets at the end of memory). `move` handles overlap within runtime memory (memory 0); `fill` writes runtime memory; `copy_from_application` and `copy_to_application` encode distinct memory indices in `memory.copy` destination/source order; `application_load8` and `application_store8` explicitly select memory 1. Both memories start at 1 page; `*_size` and `*_grow` return page counts (`*_grow` returns all-ones on failure and leaves memory unchanged). Releasing a scratch allocation makes its page reusable.
@@ -99,23 +99,23 @@ Exchange and CAS return the observed value. CAS retries an unsuccessful store-co
 
 ## Per-Hart Freestanding Scratch Context
 
-Multi-hart / SMP freestanding kernels (`-Dos=none -Dprofile=kernel`) have no OS TLS, `mmap`, or worker pool, so sharing a single global `dd_checked_state` across CPUs is unsound. Dewdrop provides a configurable per-hart context anchor selected at compile time via `-Dper_hart=<mode>` that binds each hart's activation scratch slots and bounded recursion-depth counter to its own caller-owned context buffer with zero global mutable state.
+Multi-hart / SMP freestanding kernels (`--os=none --profile=kernel`) have no OS TLS, `mmap`, or worker pool, so sharing a single global `dd_checked_state` across CPUs is unsound. Dewdrop provides a configurable per-hart context anchor selected at compile time via `--per-hart=<mode>` that binds each hart's activation scratch slots and bounded recursion-depth counter to its own caller-owned context buffer with zero global mutable state.
 
-### Anchor Modes (`-Dper_hart=<mode>`)
+### Anchor Modes (`--per-hart=<mode>`)
 
 | Mode | Target | Read lowering | Write lowering | Notes |
 | --- | --- | --- | --- | --- |
-| `-Dper_hart=tp` | RV64 | `mv a0, tp` (`0x00020513`) | `mv tp, a0` (`0x00050213`) | Default RV64 kernel per-hart register; `tp` (`x4`) is never allocated by RV64 codegen. |
-| `-Dper_hart=sscratch` | RV64 | `csrrs a0, sscratch, zero` (`0x14002573`) | `csrrw zero, sscratch, a0` (`0x14051073`) | S-mode supervisor scratch CSR (`0x140`); requires S-mode privilege at runtime. |
-| `-Dper_hart=gs` | x86-64 | `movq %gs:0, %rax` | `movq %rdi, %gs:0` | Kernel per-CPU GS segment slot at offset `0`; boot code initializes `IA32_GS_BASE` (`0xC0000101`) or `arch_prctl(ARCH_SET_GS)` to a writable per-CPU area. (Not for Windows userspace where `%gs:0` is OS-owned TEB/NT_TIB.) |
-| `-Dper_hart=fs` | x86-64 | `movq %fs:0, %rax` | `movq %rdi, %fs:0` | FS segment slot at offset `0`; boot code initializes `IA32_FS_BASE` (`0xC0000100`) or `arch_prctl(ARCH_SET_FS)`. |
-| `-Dper_hart=tpidr_el0` | AArch64 | `mrs x0, tpidr_el0` (`0xd53bd040`) | `msr tpidr_el0, x0` (`0xd51bd040`) | EL0/EL1 thread ID register. |
-| `-Dper_hart=tpidr_el1` | AArch64 | `mrs x0, tpidr_el1` (`0xd538d080`) | `msr tpidr_el1, x0` (`0xd518d080`) | EL1 privileged thread ID register. |
-| `-Dper_hart=hook` | Any native | `extern "dew.platform"` `ddf_per_hart_context_get() -> U64` | `extern "dew.platform"` `ddf_per_hart_context_set(U64) -> Unit` | Custom BSP / hypervisor platform hook; only these two platform symbols remain undefined in the object. |
+| `--per-hart=tp` | RV64 | `mv a0, tp` (`0x00020513`) | `mv tp, a0` (`0x00050213`) | Default RV64 kernel per-hart register; `tp` (`x4`) is never allocated by RV64 codegen. |
+| `--per-hart=sscratch` | RV64 | `csrrs a0, sscratch, zero` (`0x14002573`) | `csrrw zero, sscratch, a0` (`0x14051073`) | S-mode supervisor scratch CSR (`0x140`); requires S-mode privilege at runtime. |
+| `--per-hart=gs` | x86-64 | `movq %gs:0, %rax` | `movq %rdi, %gs:0` | Kernel per-CPU GS segment slot at offset `0`; boot code initializes `IA32_GS_BASE` (`0xC0000101`) or `arch_prctl(ARCH_SET_GS)` to a writable per-CPU area. (Not for Windows userspace where `%gs:0` is OS-owned TEB/NT_TIB.) |
+| `--per-hart=fs` | x86-64 | `movq %fs:0, %rax` | `movq %rdi, %fs:0` | FS segment slot at offset `0`; boot code initializes `IA32_FS_BASE` (`0xC0000100`) or `arch_prctl(ARCH_SET_FS)`. |
+| `--per-hart=tpidr_el0` | AArch64 | `mrs x0, tpidr_el0` (`0xd53bd040`) | `msr tpidr_el0, x0` (`0xd51bd040`) | EL0/EL1 thread ID register. |
+| `--per-hart=tpidr_el1` | AArch64 | `mrs x0, tpidr_el1` (`0xd538d080`) | `msr tpidr_el1, x0` (`0xd518d080`) | EL1 privileged thread ID register. |
+| `--per-hart=hook` | Any native | `extern "dew.platform"` `ddf_per_hart_context_get() -> U64` | `extern "dew.platform"` `ddf_per_hart_context_set(U64) -> Unit` | Custom BSP / hypervisor platform hook; only these two platform symbols remain undefined in the object. |
 
 ### Freestanding Kernel Module (`runtime/foundation/per_hart_scratch.dew`)
 
-Compile `runtime/foundation/per_hart_scratch.dew` directly into a `-Dos=none -Dprofile=kernel -Dper_hart=<mode>` build (zero `dd_*` symbols, zero `UND` symbols outside `hook` mode, zero FP/SIMD instructions, zero dynamic allocation):
+Compile `runtime/foundation/per_hart_scratch.dew` directly into a `--os=none --profile=kernel --per-hart=<mode>` build (zero `dd_*` symbols, zero `UND` symbols outside `hook` mode, zero FP/SIMD instructions, zero dynamic allocation):
 
 - **Binary-compatible context layout:** Uses the same header and 32-byte slot offsets as [`runtime/checked/layout.md`](../runtime/checked/layout.md):
   - `+0`: `U32` `scratch_top` (LIFO activation scratch watermark)
@@ -133,15 +133,15 @@ Compile `runtime/foundation/per_hart_scratch.dew` directly into a `-Dos=none -Dp
 
 ### Opt-In Checked Runtime Integration (`runtime/checked/`)
 
-When `-Dper_hart=<mode>` is omitted, all default Linux, macOS, Windows, and Wasm checked-runtime builds remain byte-for-byte unchanged with zero overhead. When `-Dper_hart=<mode>` is explicitly supplied (with `tasks_enabled != "true"`):
+When `--per-hart=<mode>` is omitted, all default Linux, macOS, Windows, and Wasm checked-runtime builds remain byte-for-byte unchanged with zero overhead. When `--per-hart=<mode>` is explicitly supplied (with `tasks_enabled != "true"`):
 
 - `runtime/checked/lifecycle.dew` resolves `checked_context()` and `checked_context_or_zero()` directly from the per-hart anchor instead of `dd_checked_state`, trapping with reason `19` if unbound or misaligned, and exports `dd_per_hart_bind(context) -> Address` (enforcing 64-byte alignment) and `dd_per_hart_current() -> Address`. If `-Dtasks_enabled=true` is also set, the task executor takes precedence (including owner-thread-only `dd_callback` permits).
 - `runtime/checked/linux.dew` disables the single-owner global slab cache (`use_owner_scratch() == false`, `checked_finish_scratch` no-op) so concurrent harts never race on `dd_checked_state + LINUX_CONTEXT_BYTES`.
-- **Host ownership contract:** Opt-in `-Dper_hart=<mode>` in `runtime/checked/` is intended for custom multi-hart hosts that own `_start` and bind 64-byte-aligned 369,152-byte zeroed contexts via `dd_per_hart_bind` (not standard Linux `entries.S`/`dd_main` binaries where `%fs:0`/`tp`/`tpidr_el0` holds the Linux TLS TCB). Do not combine `-Dper_hart=<mode>` with single-hart `-Dbench_stats=true`, and pass one of the exact mode strings above (`tp`, `sscratch`, `gs`, `fs`, `tpidr_el0`, `tpidr_el1`, `hook`).
+- **Host ownership contract:** Opt-in `--per-hart=<mode>` in `runtime/checked/` is intended for custom multi-hart hosts that own `_start` and bind 64-byte-aligned 369,152-byte zeroed contexts via `dd_per_hart_bind` (not standard Linux `entries.S`/`dd_main` binaries where `%fs:0`/`tp`/`tpidr_el0` holds the Linux TLS TCB). Do not combine `--per-hart=<mode>` with single-hart `-Dbench_stats=true`, and pass one of the exact mode strings above (`tp`, `sscratch`, `gs`, `fs`, `tpidr_el0`, `tpidr_el1`, `hook`).
 
 ### RV64 OpenSBI Boot Shim & Sv39 "Hello Kernel" Reference
 
-For end-to-end bare-metal RV64 S-mode kernels combining `-Dos=none -Dprofile=kernel`, `-Dper_hart=tp`, S-mode CSR/Sv39 intrinsics, and `dewlink --os none --text-base 0x80200000`:
+For end-to-end bare-metal RV64 S-mode kernels combining `--os=none --profile=kernel`, `--per-hart=tp`, S-mode CSR/Sv39 intrinsics, and `dewlink --os none --text-base 0x80200000`:
 
 - **Boot & trap-entry shim:** [`boot/rv64_sbi_entry.S`](../boot/rv64_sbi_entry.S) places `_start` in `.text.boot` (strictly `0x80200000`), preserves OpenSBI `a0`/`a1`, zeroes `[__bss_start, __bss_end)`, aligns `sp` to 16 bytes from `__stack_top`, installs a 4-byte-aligned direct-mode `stvec` trap vector (`_rv64_trap_entry`) saving all 16 caller-saved GPRs + `sstatus` before calling `k_trap_handler(scause, sepc, stval) -> U64` and returning via `sret`, and exposes `sbi_ecall(arg0, arg1, arg2, fid, eid) -> I64`.
 - **Sv39/OpenSBI reference fixture:** [`fixtures/kernel/rv64_sbi_hello.dew`](../fixtures/kernel/rv64_sbi_hello.dew) boots under OpenSBI, prints its banner via DBCN (`EID=0x4442434E`) with legacy console fallback (`EID=0x01`), initializes and binds compact per-hart + ISR scratch contexts via `runtime/foundation/per_hart_scratch.dew`, activates Sv39 (`satp` `MODE=8`) with 1 GiB identity-mapped gigapages (`V|R|W|X|A|D`), self-tests `stvec` via `ebreak`, and shuts down cleanly via SBI SRST (`EID=0x53525354`, `FID=0`).
@@ -155,13 +155,13 @@ Checked userspace keeps **256** as the exact default for generic routine special
 
 | Flag / Profile | `max_specializations` (`1..65536`) | `max_scratch_slots` (`1..4096`) | `max_recursion_depth` (`1..65536`) | Notes |
 | --- | ---: | ---: | ---: | --- |
-| Default / `-Dprofile=checked` | `256` | `256` | `256` | Standard checked userspace ABI (`369152`-byte context, 8-bit handle + 24-bit generation). |
-| `-Dprofile=kernel` | `256` | `256` | `256` | Bare-metal freestanding + no-SIMD profile; combine with `-Dmax_*` to tighten or expand per-hart caps. |
-| `-Dprofile=compact` | `256` | `64` | `64` | Reduced-footprint profile (`338432`-byte checked context; all 64 scratch slots in the 1024 B inline tier). |
-| `-Dprofile=large` | `1024` | `1024` | `1024` | Expanded-capacity profile (`492032`-byte checked context; 12-bit handle + 20-bit generation). |
-| `-Dmax_specializations=N` | `N` | *(profile)* | *(profile)* | Compile-time cap on concrete generic routine specializations per module. |
-| `-Dmax_scratch_slots=N` | *(profile)* | `N` | *(profile)* | Synchronizes runtime slot limit, reference handle mask (`8` bits for `<=256`, `12` bits for `257..4096`), inline tiers, `dd_checked_state` BSS size, task activation size, and Wasm context pages. |
-| `-Dmax_recursion_depth=N` | *(profile)* | *(profile)* | `N` | Synchronizes native inline recursion fast paths (`x86_64`, `aarch64`, `riscv64`), `dd_recur_enter`, and `ddf_hart_recur_enter`. |
+| Default / `--profile=checked` | `256` | `256` | `256` | Standard checked userspace ABI (`369152`-byte context, 8-bit handle + 24-bit generation). |
+| `--profile=kernel` | `256` | `256` | `256` | Bare-metal freestanding + no-SIMD profile; combine with `--max-*` to tighten or expand per-hart caps. |
+| `--profile=compact` | `256` | `64` | `64` | Reduced-footprint profile (`338432`-byte checked context; all 64 scratch slots in the 1024 B inline tier). |
+| `--profile=large` | `1024` | `1024` | `1024` | Expanded-capacity profile (`492032`-byte checked context; 12-bit handle + 20-bit generation). |
+| `--max-specializations=N` | `N` | *(profile)* | *(profile)* | Compile-time cap on concrete generic routine specializations per module. |
+| `--max-scratch-slots=N` | *(profile)* | `N` | *(profile)* | Synchronizes runtime slot limit, reference handle mask (`8` bits for `<=256`, `12` bits for `257..4096`), inline tiers, `dd_checked_state` BSS size, task activation size, and Wasm context pages. |
+| `--max-recursion-depth=N` | *(profile)* | *(profile)* | `N` | Synchronizes native inline recursion fast paths (`x86_64`, `aarch64`, `riscv64`), `dd_recur_enter`, and `ddf_hart_recur_enter`. |
 
 ### Compiler, Runtime, and Linker Synchronization
 
@@ -250,21 +250,21 @@ References: [Wasm multi-memory encoding](https://webassembly.github.io/multi-mem
 ```sh
 mise install
 just self-host
-build/dewdrop-dew -Dtarget=x86_64 fixtures/scalars.dew > build/scalars.o
+build/dewdrop-dew --target=x86_64 fixtures/scalars.dew > build/scalars.o
 build/dewlink build/scalars.o -o build/scalars --os linux --target x86_64
-build/dewdrop-dew -Dtarget=wasm32-wasi fixtures/scalars.dew > build/scalars.wasm
+build/dewdrop-dew --target=wasm32-wasi fixtures/scalars.dew > build/scalars.wasm
 python3 scripts/link_wasm.py build/scalars.wasm build/scalars-wasi.wasm
 wasmtime build/scalars-wasi.wasm
 ```
 
 - **Native targets (`dewlink`):** Supports `linux-x86_64`, `linux-aarch64`, `linux-riscv64`, `macos-x86_64`, `macos-aarch64`, `windows-x86_64`, and `windows-aarch64`.
   - *Linux static & host TLS:* Executables link statically with zero libc and no dynamic interpreter unless `stdlib/tls.dew` (`ds_tls_*`) is referenced or `--host-tls` is passed, which links the host OpenSSL provider automatically.
-  - *RISC-V RV64:* Default builds target scalar **RV64GC + Zba + Zbb** (StarFive VisionFive 2 / JH7110 / RVA22) with zero RVV 1.0 instructions; pass `-Dzba=false` and/or `-Dzbb=false` for pure RV64GC without bitmanip instructions, or `-Drvv=true` for VLEN-agnostic RVV 1.0 auto-vectorization of counted scalar loops.
+  - *RISC-V RV64:* Default builds target scalar **RV64GC + Zba + Zbb** (StarFive VisionFive 2 / JH7110 / RVA22) with zero RVV 1.0 instructions; pass `--no-zba` and/or `--no-zbb` for pure RV64GC without bitmanip instructions, or `--rvv` for VLEN-agnostic RVV 1.0 auto-vectorization of counted scalar loops.
   - *Desktop stdlib parity & on-demand Winsock2:* Native macOS and Windows checked runtimes provide full stdlib parity for console streams, files/FS (`stdlib/files.dew`, `stdlib/fs.dew`), clocks (`stdlib/time.dew`), CLI args/env/cwd (`stdlib/args.dew`, `stdlib/env.dew`), child processes (`stdlib/process.dew`), and IPv4/IPv6 TCP/UDP/DNS networking (`stdlib/net.dew`, `stdlib/sockets.dew`, `stdlib/http.dew`). On Windows, `ws2_32.dll` (`runtime/checked/net_windows.dew`, `windows_net_abi.S`) is linked **on demand** only when `ds_tcp_*`, `ds_net_*`, or `ds_http_*` symbols are referenced, keeping non-network binaries strictly `kernel32.dll`-only. Host TLS (`stdlib/tls.dew`) is Linux-only; macOS and Windows link `tls_unsupported.dew` (`tls_supported() == false`).
   - *Desktop release archives:* macOS and Windows release archives ship native `dewdrop`, `dewlink`, `dewbug`, and `dewdis` binaries alongside the portable Python `dew` CLI wrapper and Wasm formatter/LSP bundle (native `dew`/`dewtest`/`dewbench`/`dewfmt` and `dewpkg` currently ship on Linux).
 - **WebAssembly targets (`scripts/link_wasm.py`, `scripts/link_wasm_js.py`):**
   - `link_wasm.py` composes application and runtime via WABT and Binaryen: defaults to WASI Preview 1, auto-selects Facet 0.1 for Facet-only imports (`--facet` explicit), or emits a pure adapter-free WASI 0.2 command component with `--wasi2`.
-  - `dew build -Dtarget=wasm-js` (`scripts/link_wasm_js.py`) emits JavaScript/TypeScript ESM bundles (`.wasm` + `.mjs` + `.d.ts`).
+  - `dew build --target=wasm-js` (`scripts/link_wasm_js.py`) emits JavaScript/TypeScript ESM bundles (`.wasm` + `.mjs` + `.d.ts`).
 - **Compiler driver:** The self-hosted Dew compiler (`self_host/`) uses the freestanding Dew driver in `runtime/driver/` and reproduces its own Wasm and native artifacts byte for byte across self-rebuilds.
 - **Link audit gates:** `just check` and `just check-cross` verify Linux ELFs have no program interpreter or dynamic dependencies; `just check-wasm-runtime` runs golden output and trap paths under Wasmtime; `just check-desktop` audits macOS/Windows imports and runs fixtures natively or under `WINE`.
 
@@ -310,13 +310,13 @@ All 12 runtime subsystems completed migration from the historical Zig reference 
 
 ### Current Target Support Matrix
 
-Since the original Zig-to-Dew migration checkpoint (`90ead0f9`–`b8fc8235`), Dewdrop has added first-class self-hosted **Linux RV64** (`riscv64` / `riscv64-fp16` with scalar RV64GC default, opt-in `-Drvv=true` RVV 1.0, and scoped tasks), **`wasm32-js`** ESM bundles, pure adapter-free **WASI 0.2** (`--wasi2`), **host TLS 1.3** (`stdlib/tls.dew` on Linux), full desktop stdlib I/O/FS/process/networking parity on macOS and Windows, and up to **32 function parameters**.
+Since the original Zig-to-Dew migration checkpoint (`90ead0f9`–`b8fc8235`), Dewdrop has added first-class self-hosted **Linux RV64** (`riscv64` / `riscv64-fp16` with scalar RV64GC default, opt-in `--rvv` RVV 1.0, and scoped tasks), **`wasm32-js`** ESM bundles, pure adapter-free **WASI 0.2** (`--wasi2`), **host TLS 1.3** (`stdlib/tls.dew` on Linux), full desktop stdlib I/O/FS/process/networking parity on macOS and Windows, and up to **32 function parameters**.
 
 | Target | Emission | Link format | Execution | Production runtime & stdlib | Compiler driver & packaging |
 | --- | --- | --- | --- | --- | --- |
 | Linux x86-64 | ELF64 | Static ELF (no libc; OpenSSL optional for TLS) | Native | Checked, stdlib, sockets, TLS, callbacks/code leases, native tasks | Self-hosted driver, rebuild & fixed point, native package |
 | Linux AArch64 | ELF64 | Static ELF (no libc; OpenSSL optional for TLS) | Native CI & QEMU | Checked, stdlib, sockets, TLS, callbacks/code leases, native tasks | Self-hosted driver, parity, native package |
-| Linux RV64 | ELF64 | Static ELF (no libc; RV64GC default / `-Drvv=true`) | Native & QEMU | Checked, foundation, stdlib, scoped tasks, cross-target probes | Self-hosted driver & native build support |
+| Linux RV64 | ELF64 | Static ELF (no libc; RV64GC default / `--rvv`) | Native & QEMU | Checked, foundation, stdlib, scoped tasks, cross-target probes | Self-hosted driver & native build support |
 | macOS x86-64 | ELF64 -> Mach-O | Native SDK (`libSystem`) | Native CI | Foundation, checked, full non-TLS stdlib, native tasks | Native compiler, `dewbug`/`dewdis`, parity, package |
 | macOS AArch64 | ELF64 -> Mach-O | Native SDK (`libSystem`) | Native CI | Foundation, checked, full non-TLS stdlib, native tasks | Native compiler, `dewbug`/`dewdis`, parity, package |
 | Windows x86-64 | ELF64 -> COFF | `kernel32.dll` (+ on-demand `ws2_32.dll`) | Native CI | Foundation, checked, full non-TLS stdlib, native tasks | Native compiler, `dewbug`/`dewdis`, parity, package |
@@ -324,7 +324,7 @@ Since the original Zig-to-Dew migration checkpoint (`90ead0f9`–`b8fc8235`), De
 | Wasm WASI Preview 1 | Core Wasm | Command module | Wasmtime | Checked, SIMD/SWAR UTF-8, stdlib, serial tasks | WASI compiler, positional I/O, rebuild, parity, package |
 | Wasm WASI 0.2 (`--wasi2`) | Core Wasm | Pure WASI 0.2 component (or P1 socket adapter) | Wasmtime | Native FS, streams, clocks, IPv4/IPv6 TCP + UDP, resource drops | Component build & loopback verification |
 | Wasm Facet 0.1 | Core Wasm | Linked module + Facet WAT adapter | Facet host / Wasmtime | Exact imports, multi-result host adapter, distinct memories, checked command | Linked module tested |
-| Wasm JS (`wasm32-js`) | Core Wasm + `DEWJS01` | `.wasm` + `.mjs` + `.d.ts` ESM bundle | Node.js / Browser | Typed ESM exports and runtime shim | `dew build -Dtarget=wasm-js` & `just check-wasm-js` |
+| Wasm JS (`wasm32-js`) | Core Wasm + `DEWJS01` | `.wasm` + `.mjs` + `.d.ts` ESM bundle | Node.js / Browser | Typed ESM exports and runtime shim | `dew build --target=wasm-js` & `just check-wasm-js` |
 
 ### Foundation and Production Runtime Verification Commands
 
@@ -392,7 +392,7 @@ To measure the current source on a pinned core after `just release-linux` (print
 cc -O2 scripts/measure_process.c -o build/measure-process
 mapfile -t dewdrop_sources < <(sed 's|^|self_host/|' self_host/sources.txt)
 taskset -c 8 build/measure-process build/dewdrop-dew-stripped \
-    -Dtarget=wasm32-wasi "${dewdrop_sources[@]}" > build/timed.wasm
+    --target=wasm32-wasi "${dewdrop_sources[@]}" > build/timed.wasm
 ```
 
 ### Module Port Microbenchmarks (Paired Release Configurations)

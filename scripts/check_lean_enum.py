@@ -13,7 +13,7 @@ def check(compiler, work):
     staged = work / "enum-match.dew"
     staged.write_bytes(source)
     wasm = subprocess.run(
-        [compiler, "-Dtarget=wasm32-unknown", staged],
+        [compiler, "--target=wasm32-unknown", staged],
         check=True,
         stdout=subprocess.PIPE,
     ).stdout

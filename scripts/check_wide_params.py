@@ -23,7 +23,7 @@ def check_x86_bool_abi(work: Path):
     obj = work / "x86-bool-abi.o"
     executable = work / "x86-bool-abi"
     with obj.open("wb") as output:
-        subprocess.run((COMPILER, "-Dtarget=x86_64", source), cwd=ROOT, stdout=output, check=True)
+        subprocess.run((COMPILER, "--target=x86_64", source), cwd=ROOT, stdout=output, check=True)
 
     clang = shutil.which("clang")
     cc = shutil.which("cc")
@@ -61,7 +61,7 @@ def build_and_run_native(work: Path, name: str, source: str, arch: str = "x86_64
     src.write_text(source, encoding="utf-8")
     with obj.open("wb") as out_fp:
         proc = subprocess.run(
-            [str(COMPILER), f"-Dtarget={arch}", str(src)],
+            [str(COMPILER), f"--target={arch}", str(src)],
             cwd=ROOT,
             stdout=out_fp,
             stderr=subprocess.PIPE,
@@ -236,7 +236,7 @@ pub fn main() -> U32 {
         wasm_mjs = work / "wide_wasm.mjs"
         wasm_dew.write_text(wasm_src, encoding="utf-8")
         proc = subprocess.run(
-            [str(DEW_CLI), "build", "-Dtarget=wasm-js", "-o", str(wasm_mjs), str(wasm_dew)],
+            [str(DEW_CLI), "build", "--target=wasm-js", "-o", str(wasm_mjs), str(wasm_dew)],
             cwd=ROOT,
             capture_output=True,
             text=True,

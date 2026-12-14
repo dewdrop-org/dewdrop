@@ -316,7 +316,7 @@ def compile_numeric_wasm(compiler: Path, stage: Path) -> Path:
     result = subprocess.run(
         [
             str(compiler),
-            "-Dtarget=wasm32-unknown",
+            "--target=wasm32-unknown",
             str(UNIT_DEW),
             str(NUMERIC_DEW),
             str(harness),

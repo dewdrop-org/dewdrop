@@ -386,7 +386,7 @@ verify_installation() {
     smoke_out="$TMP_DIR/smoke.wasm"
     printf 'pub fn main() -> U32 { 42 }\n' > "$smoke_src"
 
-    "$1/dewdrop" -Dtarget=wasm32-wasi "$smoke_src" > "$smoke_out" \
+    "$1/dewdrop" --target=wasm32-wasi "$smoke_src" > "$smoke_out" \
         || fail "Smoke compilation with dewdrop failed."
     [ -s "$smoke_out" ] || fail "Smoke compilation produced an empty output."
     ok "dewdrop compiled smoke test cleanly"

@@ -192,7 +192,7 @@ def link_probe(args, work):
     artifact = work / "probe.o"
     source = ROOT / "fixtures/tape-cache-interop.dew"
     with artifact.open("wb") as output:
-        subprocess.run([args.runtime_dew, "-Dtarget=x86_64", "-Dos=linux", source],
+        subprocess.run([args.runtime_dew, "--target=x86_64", "--os=linux", source],
                        cwd=ROOT, stdout=output, check=True, timeout=30)
     objects = linux_objects(args, work, "x86_64")
     hot = next(obj for obj in objects if obj.name == "x86_64-compiler_hot_paths.o")
