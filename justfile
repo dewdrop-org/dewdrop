@@ -152,6 +152,7 @@ check: dew dewtest check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_type_namespaced_functions.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_local_visibility.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_unary_ref_types.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_str_view.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_byte_char_literals.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_struct_borrows.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_profile_caps.py --compiler {{ quote(SELF_HOST_EXE) }}
@@ -703,6 +704,9 @@ check-type-namespaced-functions: dewlink check-stdlib-manifest
 # Verify unary `&T` reference type syntax across native, Wasm, cross-targets, and diagnostics.
 check-unary-ref-types: dewlink
     {{ quote(PYTHON) }} scripts/check_unary_ref_types.py --compiler {{ quote(SELF_HOST_EXE) }}
+
+check-str-view: dewlink
+    {{ quote(PYTHON) }} scripts/check_str_view.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify `b'x'` byte character literals across native, Wasm, cross-targets, and diagnostics.
 check-byte-char-literals: dewlink
