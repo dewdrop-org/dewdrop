@@ -130,8 +130,53 @@ fn x86_clobber_last_use(tape: Words, loops: Words, value: U32, definition: U32) 
     last
 }
 
+fn x86_clobber_record_mask(events: Words, start_row: U32, end_row: U32, mask: U32) -> Unit {
+    if mask == 0 { return; }
+    events.push(start_row);
+    events.push(end_row);
+    events.push(mask);
+}
+
+fn x86_clobber_record_licm(spans: Words, hdr: U32, lb: U32, reg: U32) -> Unit {
+    spans.push(hdr);
+    spans.push(lb);
+    spans.push(reg);
+}
+
 fn x86_clobber_raw_op_mask(tape: Words, module: Words, row: U32) -> U32 {
-    if tape[row] != OP_CALL { return 0; }
+    let op = tape[row];
+    if byte_reduce_opcode(op) {
+        let gp_m = (1u32 << X86_REG_RAX) | (1u32 << X86_REG_RCX) | (1u32 << X86_REG_RDX) | (1u32 << X86_REG_R8);
+        let xmm_m = if op == OP_BYTES_COUNT { 31u32 << 16 }
+            else if op == OP_BYTES_REDUCE_SUM_U64 { 7u32 << 16 }
+            else { 3u32 << 16 };
+        return gp_m | xmm_m;
+    }
+    if op == OP_VEC_REPLACE {
+        let vty = tape[row + 6];
+        if vty == TY_U64X4 { return 7u32 << 16; }
+        if !wide_vector_type(vty) || vty == TY_F64X4 { return 3u32 << 16; }
+        return 1u32 << 16;
+    }
+    if op == OP_VEC_F16_EXTRACT {
+        return (1u32 << X86_REG_RAX) | (1u32 << X86_REG_RCX) | (1u32 << X86_REG_RDX) | (3u32 << 16);
+    }
+    if op >= OP_VEC_FIRST && op <= OP_VEC_LAST {
+        let rty = tape[row + 6];
+        let vsrc = unalias(tape, tape[row + 1]);
+        let sty = if vsrc >= 7 && vsrc < tape.length { tape[vsrc + 6] } else { 0u32 };
+        if rty == TY_F16X8 || sty == TY_F16X8 {
+            return (1u32 << X86_REG_RAX) | (1u32 << X86_REG_RCX) | (1u32 << 16);
+        }
+    }
+    if op == OP_SELECT {
+        let sphi = tape[row + 3];
+        if sphi >= 7 && sphi < tape.length && vector_type(tape[sphi + 6]) {
+            return 1u32 << 16;
+        }
+        return 0;
+    }
+    if op != OP_CALL { return 0; }
     let callee = tape[row + 1];
     if module[callee + 3] != 2 { return 0; }
     let raw = module[callee + 11];
@@ -175,14 +220,21 @@ fn x86_clobber_raw_op_mask(tape: Words, module: Words, row: U32) -> U32 {
 fn x86_clobber_mask_conflict(tape: Words, owners: Words, live_until: Words, call_res: U64, clobber_mask: U32) -> U32 {
     let call = u32_low(call_res);
     let result_node = u32_high(call_res);
-    let is_plain_call = call >= 7 && call < tape.length && (call % 7) == 0 && tape[call] == OP_CALL;
+    let valid_row = call >= 7 && call < tape.length && (call % 7) == 0;
+    let is_plain_call = valid_row && tape[call] == OP_CALL;
+    let is_ret_epilogue = call + 1 < tape.length && ((call + 1) % 7) == 0 && tape[call + 1] == OP_RETURN;
+    let ret_val = if is_ret_epilogue { unalias(tape, tape[call + 2]) } else { 0u32 };
     var reg = 0u32;
     while reg < 32 {
         if ((clobber_mask >> reg) & 1) != 0 && live_until[reg] > call {
             let own = owners[reg];
-            if reg < 16 && is_plain_call && own >= 7 && own < tape.length &&
+            if is_ret_epilogue && own != ret_val {
+                reg = reg + 1;
+                continue;
+            }
+            if valid_row && own >= 7 && own < tape.length &&
                 (clobber_dead_after_exact(tape, own, call, result_node) ||
-                    (tape[own + 5] == (HOME_GP_TAG | reg) && !x86_vgp_call_reaches_val(tape, call, own, result_node))) {
+                    (reg < 16 && is_plain_call && tape[own + 5] == (HOME_GP_TAG | reg) && !x86_vgp_call_reaches_val(tape, call, own, result_node))) {
                 reg = reg + 1;
                 continue;
             }
@@ -290,7 +342,24 @@ fn clobber_dead_after_exact(tape: Words, prev: U32, at: U32, result_node: U32) -
     true
 }
 
+fn x86_clobber_vec_reinterpret_alias(tape: Words, prev: U32, value: U32) -> Bool {
+    if prev < 7 || prev >= tape.length || value < 7 || value >= tape.length { return false; }
+    let ph = tape[prev + 5];
+    if ph < HOME_XMM_TAG || tape[value + 5] != ph { return false; }
+    var cur = value;
+    var hops = 0u32;
+    while hops < 8 && cur >= 7 && cur < tape.length && tape[cur] == OP_VEC_REINTERPRET {
+        let src = unalias(tape, tape[cur + 1]);
+        if src == prev { return true; }
+        if src < 7 || src >= tape.length || tape[src + 5] != ph { return false; }
+        cur = src;
+        hops = hops + 1;
+    }
+    false
+}
+
 fn x86_clobber_owner_ok(tape: Words, prev: U32, value: U32, at: U32, result_node: U32) -> Bool {
+    if x86_clobber_vec_reinterpret_alias(tape, prev, value) { return true; }
     if x86_clobber_phi_input(tape, value, prev) { return true; }
     let p_own = x86_clobber_edge_phi(tape, prev);
     if p_own != 0 && (p_own == value || x86_clobber_edge_phi(tape, value) == p_own) { return true; }
@@ -306,6 +375,10 @@ fn x86_clobber_claim(code: Words, tape: Words, owners: Words, live_until: Words,
     if live_until[reg] > at {
         let res_node = if owners.length > 32 { owners[32] } else { 0u32 };
         let prev = owners[reg];
+        if prev == value {
+            if lu > live_until[reg] { live_until[reg] = lu; }
+            return 0;
+        }
         if !x86_clobber_owner_ok(tape, prev, value, at, res_node) {
             return 128 + reg;
         }
@@ -347,7 +420,73 @@ struct X86ClobberCtx {
     constants: Words
     calls: Words
     gp_saves: Words
+    clobber_events: Words
+    licm_spans: Words
     result_node: U32
+}
+
+fn x86_clobber_check_licm_mask(licm_spans: Words, row: U32, mask: U32) -> U32 {
+    if licm_spans.length == 0 || mask == 0 { return 0; }
+    var li = 0u32;
+    while li + 2 < licm_spans.length {
+        let hdr = licm_spans[li];
+        let lb = licm_spans[li + 1];
+        let lreg = licm_spans[li + 2];
+        if lreg < 32 && row > hdr && row < lb && ((mask >> lreg) & 1) != 0 {
+            return 160 + lreg;
+        }
+        li = li + 3;
+    }
+    0
+}
+
+fn x86_clobber_check_licm_claim(licm_spans: Words, row: U32, reg: U32) -> U32 {
+    if licm_spans.length == 0 || reg >= 32 { return 0; }
+    var li = 0u32;
+    while li + 2 < licm_spans.length {
+        let hdr = licm_spans[li];
+        let lb = licm_spans[li + 1];
+        if licm_spans[li + 2] == reg && row >= hdr && row < lb {
+            return 128 + reg;
+        }
+        li = li + 3;
+    }
+    0
+}
+
+fn x86_clobber_check_range_events(tape: Words, owners: Words, live_until: Words, events: Words, row_res: U64) -> U32 {
+    if events.length == 0 { return 0; }
+    let row = u32_low(row_res);
+    let result_node = u32_high(row_res);
+    var ei = 0u32;
+    while ei + 2 < events.length {
+        let ev_s = events[ei];
+        let ev_e_raw = events[ei + 1];
+        let is_prefix = (ev_e_raw & U32_SIGN_BIT) != 0;
+        let ev_e = ev_e_raw & U32_LOW31_MASK;
+        let ev_m = events[ei + 2];
+        if ev_e > ev_s && row >= ev_s && row <= ev_e && ev_m != 0 {
+            var reg = 0u32;
+            while reg < 32 {
+                if ((ev_m >> reg) & 1) != 0 && live_until[reg] > row {
+                    let own = owners[reg];
+                    if own >= 7 && own < tape.length {
+                        let bad = if is_prefix {
+                            row == ev_s || tape[own] == OP_PHI || live_until[reg] > ev_e || own < ev_s
+                        } else { true };
+                        if bad && !clobber_dead_after_exact(tape, own, row, result_node) {
+                            return 160 + reg;
+                        }
+                    } else {
+                        return 160 + reg;
+                    }
+                }
+                reg = reg + 1;
+            }
+        }
+        ei = ei + 3;
+    }
+    0
 }
 
 // Diagnostic IDs 128..159 identify overlapping owners and 160..191
@@ -359,6 +498,8 @@ fn x86_check_register_clobbers(ctx: X86ClobberCtx) -> U32 {
     let constants = ctx.constants;
     let calls = ctx.calls;
     let gp_saves = ctx.gp_saves;
+    let clobber_events = ctx.clobber_events;
+    let licm_spans = ctx.licm_spans;
     let result_node = ctx.result_node;
     let owner_buf: Array<U32> = [];
     let live_until_buf: Array<U32> = [];
@@ -376,6 +517,25 @@ fn x86_check_register_clobbers(ctx: X86ClobberCtx) -> U32 {
     let end = tape.length;
     let const_at = if tape[5] >= 7 && tape[5] < end { tape[5] } else { 7u32 };
     let control = (tape[6] & 1) != 0;
+    if licm_spans.length != 0 && clobber_events.length != 0 {
+        var li_ev = 0u32;
+        while li_ev + 2 < licm_spans.length {
+            let hdr_l = licm_spans[li_ev];
+            let lb_l = licm_spans[li_ev + 1];
+            let lreg_l = licm_spans[li_ev + 2];
+            var ei_l = 0u32;
+            while ei_l + 2 < clobber_events.length {
+                let ev_s_l = clobber_events[ei_l];
+                let ev_e_l = clobber_events[ei_l + 1] & U32_LOW31_MASK;
+                let ev_m_l = clobber_events[ei_l + 2];
+                if lreg_l < 32 && ((ev_m_l >> lreg_l) & 1) != 0 && ev_e_l > hdr_l && ev_s_l < lb_l {
+                    return 160 + lreg_l;
+                }
+                ei_l = ei_l + 3;
+            }
+            li_ev = li_ev + 3;
+        }
+    }
     var row = 7u32;
     if control {
         append_zero_words(phi_heads, end / 7);
@@ -400,6 +560,11 @@ fn x86_check_register_clobbers(ctx: X86ClobberCtx) -> U32 {
             let saved_m = x86_gp_call_save_mask(gp_saves, calls[next_call]);
             let conflict = x86_clobber_call_conflict(tape, owners, live_until, u32_pair(calls[next_call], result_node), saved_m);
             if conflict != 0 { return conflict; }
+            if licm_spans.length != 0 {
+                let vol_l = ((65535u32 << 16) | 4039u32) & (U32_MAX ^ saved_m);
+                let l_conf = x86_clobber_check_licm_mask(licm_spans, calls[next_call], vol_l);
+                if l_conf != 0 { return l_conf; }
+            }
             next_call = next_call + 1;
         }
         if row == const_at {
@@ -418,13 +583,45 @@ fn x86_check_register_clobbers(ctx: X86ClobberCtx) -> U32 {
             let saved_m2 = x86_gp_call_save_mask(gp_saves, calls[next_call]);
             let conflict = x86_clobber_call_conflict(tape, owners, live_until, u32_pair(calls[next_call], result_node), saved_m2);
             if conflict != 0 { return conflict; }
+            if licm_spans.length != 0 {
+                let vol_l2 = ((65535u32 << 16) | 4039u32) & (U32_MAX ^ saved_m2);
+                let l_conf2 = x86_clobber_check_licm_mask(licm_spans, calls[next_call], vol_l2);
+                if l_conf2 != 0 { return l_conf2; }
+            }
             next_call = next_call + 1;
         }
         if row == end { break; }
+        if licm_spans.length != 0 {
+            var li_h = 0u32;
+            while li_h + 2 < licm_spans.length {
+                let lreg_h = licm_spans[li_h + 2];
+                if licm_spans[li_h] == row && lreg_h < 32 && live_until[lreg_h] > row {
+                    let own_h = owners[lreg_h];
+                    if !(own_h >= 7 && own_h < end && clobber_dead_after_exact(tape, own_h, row, result_node)) {
+                        return 128 + lreg_h;
+                    }
+                }
+                li_h = li_h + 3;
+            }
+        }
         let raw_mask = x86_clobber_raw_op_mask(tape, module, row);
         if raw_mask != 0 {
             let raw_conflict = x86_clobber_mask_conflict(tape, owners, live_until, u32_pair(row, result_node), raw_mask);
             if raw_conflict != 0 { return raw_conflict; }
+            if licm_spans.length != 0 {
+                let l_raw = x86_clobber_check_licm_mask(licm_spans, row, raw_mask);
+                if l_raw != 0 { return l_raw; }
+            }
+        }
+        if clobber_events.length != 0 {
+            var ei_r = 0u32;
+            while ei_r + 2 < clobber_events.length {
+                if clobber_events[ei_r] == row {
+                    let ev_conf = x86_clobber_mask_conflict(tape, owners, live_until, u32_pair(row, result_node), clobber_events[ei_r + 2]);
+                    if ev_conf != 0 { return ev_conf; }
+                }
+                ei_r = ei_r + 3;
+            }
         }
         let op = tape[row];
         if control && op == 21 {
@@ -432,11 +629,33 @@ fn x86_check_register_clobbers(ctx: X86ClobberCtx) -> U32 {
             while phi != 0 {
                 let conflict = x86_clobber_claim(code, tape, owners, live_until, loops, u32_pair(phi, row));
                 if conflict != 0 { return conflict; }
+                if licm_spans.length != 0 {
+                    let lc_p = x86_clobber_check_licm_claim(licm_spans, row, x86_clobber_home(code, tape, phi));
+                    if lc_p != 0 { return lc_p; }
+                }
                 phi = phi_next[phi / 7];
+            }
+        } else if op == OP_SELECT {
+            let sphi = tape[row + 3];
+            if sphi >= 7 && sphi < end && tape[sphi] == OP_PHI && tape[sphi + 3] != 0 {
+                let conflict = x86_clobber_claim(code, tape, owners, live_until, loops, u32_pair(sphi, row));
+                if conflict != 0 { return conflict; }
+                if licm_spans.length != 0 {
+                    let lc_s = x86_clobber_check_licm_claim(licm_spans, row, x86_clobber_home(code, tape, sphi));
+                    if lc_s != 0 { return lc_s; }
+                }
             }
         } else if !control || op != 38 || tape[row + 2] == 0 || tape[tape[row + 2]] != 21 {
             let conflict = x86_clobber_claim(code, tape, owners, live_until, loops, u32_pair(row, row));
             if conflict != 0 { return conflict; }
+            if licm_spans.length != 0 {
+                let lc_r = x86_clobber_check_licm_claim(licm_spans, row, x86_clobber_home(code, tape, row));
+                if lc_r != 0 { return lc_r; }
+            }
+        }
+        if clobber_events.length != 0 {
+            let rng_conf = x86_clobber_check_range_events(tape, owners, live_until, clobber_events, u32_pair(row, result_node));
+            if rng_conf != 0 { return rng_conf; }
         }
         row = row + 7;
     }
@@ -621,6 +840,10 @@ fn rv_clobber_claim(code: Words, tape: Words, owners: Words, live_until: Words, 
     let res_mask = rv_clobber_reserved_mask(code);
     if reg < 32 && ((res_mask >> reg) & 1) != 0 { return 1024 + reg; }
     if live_until[reg] > at {
+        if owners[reg] < tape.length && x86_clobber_vec_reinterpret_alias(tape, owners[reg], value) {
+            if lu > live_until[reg] { live_until[reg] = lu; }
+            return 0;
+        }
         if owners[reg] < tape.length && x86_clobber_phi_input(tape, value, owners[reg]) { return 0; }
         let p_own = if owners[reg] < tape.length { x86_clobber_edge_phi(tape, owners[reg]) } else { 0u32 };
         if p_own != 0 && (p_own == value || x86_clobber_edge_phi(tape, value) == p_own || x86_clobber_phi_input(tape, value, p_own)) {
