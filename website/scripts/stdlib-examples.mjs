@@ -1,9 +1,9 @@
 /**
- * Generates realistic, type-exact, idiomatic Dew 0.3.2 usage snippets for
+ * Generates realistic, type-exact, idiomatic Dew 0.4.0 usage snippets for
  * every public function and method across all 63 standard library modules.
  *
  * Guidelines enforced across all generated snippets:
- *   - Uses real Dew 0.3.2 syntax: unary `&T`, `b'x'` byte char literals,
+ *   - Uses real Dew 0.4.0 syntax: unary `&T`, `b'x'` byte char literals,
  *     `StrView`, dot-call methods on concrete structs/enums/opaque newtypes,
  *     qualified `Type::method(...)` for static namespaces & transparent aliases,
  *     method-position turbofish (`Ptr::from_addr::<U32>(...)`), `match` for
