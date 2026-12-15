@@ -1,0 +1,45 @@
+#ifndef _DEWDROP_TIME_H
+#define _DEWDROP_TIME_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef int64_t time_t;
+typedef long clock_t;
+typedef int clockid_t;
+
+#define CLOCKS_PER_SEC 1000000L
+#define CLOCK_REALTIME 0
+#define CLOCK_MONOTONIC 1
+#define CLOCK_MONOTONIC_RAW 4
+#define CLOCK_MONOTONIC_COARSE 6
+
+struct timespec {
+    time_t tv_sec;
+    int64_t tv_nsec;
+};
+
+struct tm {
+    int tm_sec;
+    int tm_min;
+    int tm_hour;
+    int tm_mday;
+    int tm_mon;
+    int tm_year;
+    int tm_wday;
+    int tm_yday;
+    int tm_isdst;
+};
+
+time_t time(time_t *tloc);
+clock_t clock(void);
+double difftime(time_t t1, time_t t0);
+int clock_gettime(clockid_t clk_id, struct timespec *tp);
+int nanosleep(const struct timespec *req, struct timespec *rem);
+struct tm *gmtime_r(const time_t *timep, struct tm *result);
+struct tm *gmtime(const time_t *timep);
+struct tm *localtime_r(const time_t *timep, struct tm *result);
+struct tm *localtime(const time_t *timep);
+time_t mktime(struct tm *tm);
+
+#endif /* _DEWDROP_TIME_H */

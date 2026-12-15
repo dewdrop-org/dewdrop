@@ -1,0 +1,233 @@
+// Pure-Dew C99 Standard Library — Deterministic Segregated-Slab Memory Allocator.
+// Zero GC, zero host libc dependency on Linux (`dd_os_reserve`/`dd_os_release`).
+// Requires: stdlib/libc_errno.dew.
+//
+// Design:
+// - 8 segregated size classes for small allocations (16, 32, 64, 128, 256, 512, 1024, 2048 B),
+//   carved from 64 KiB OS slabs with 16-byte alignment guaranteed on every returned pointer.
+// - Each allocation carries a 16-byte header immediately before the user pointer:
+//     offset -16 (U32): magic (LIBC_MALLOC_MAGIC_SLAB or LIBC_MALLOC_MAGIC_LARGE or LIBC_MALLOC_MAGIC_ALIGNED)
+//     offset -12 (U32): class_idx (0..7) for slab, or raw_offset for aligned wrapper
+//     offset  -8 (U64): user_size (for slab/large) or raw_ptr (for aligned wrapper)
+//   For large spans (> 2048 B), the 16-byte header sits at base + 16, and base + 0 holds span_bytes (U64),
+//   so `user_ptr - 32` is the OS page-aligned span base (also 16-byte aligned!).
+
+const LIBC_MALLOC_MAGIC_SLAB: U32 = 0xD3A1_51ABu32
+const LIBC_MALLOC_MAGIC_LARGE: U32 = 0xD3A1_1A9Eu32
+const LIBC_MALLOC_MAGIC_ALIGN: U32 = 0xD3A1_A116u32
+const LIBC_SLAB_BYTES: USize = 65536usize
+const LIBC_PAGE_BYTES: USize = 4096usize
+
+// Free-list heads for the 8 size classes (each node stores next_ptr: USize at user_ptr + 0).
+static mut LIBC_SLAB_FREE: [USize; 8] = zeroed
+
+fn libc_class_for_size(sz: USize) -> U32 {
+    if sz <= 16usize { return 0u32; }
+    if sz <= 32usize { return 1u32; }
+    if sz <= 64usize { return 2u32; }
+    if sz <= 128usize { return 3u32; }
+    if sz <= 256usize { return 4u32; }
+    if sz <= 512usize { return 5u32; }
+    if sz <= 1024usize { return 6u32; }
+    if sz <= 2048usize { return 7u32; }
+    8u32
+}
+
+fn libc_class_payload(cls: U32) -> USize {
+    if cls == 0u32 { 16usize }
+    else if cls == 1u32 { 32usize }
+    else if cls == 2u32 { 64usize }
+    else if cls == 3u32 { 128usize }
+    else if cls == 4u32 { 256usize }
+    else if cls == 5u32 { 512usize }
+    else if cls == 6u32 { 1024usize }
+    else { 2048usize }
+}
+
+fn libc_slab_refill(cls: U32) -> USize {
+    let page = libc_os_alloc_pages(LIBC_SLAB_BYTES);
+    if page == 0usize { return 0usize; }
+    let payload = libc_class_payload(cls);
+    let stride = 16usize + payload;
+    let count = LIBC_SLAB_BYTES / stride;
+    if count == 0usize { return 0usize; }
+    var head: USize = 0usize;
+    var i: USize = count;
+    while i > 0usize {
+        i = i - 1usize;
+        let hdr = page + i * stride;
+        let user = hdr + 16usize;
+        unsafe {
+            raw_write::<U32>(hdr, LIBC_MALLOC_MAGIC_SLAB);
+            raw_write::<U32>(hdr + 4usize, cls);
+            raw_write::<U64>(hdr + 8usize, 0u64);
+            raw_write::<USize>(user, head);
+        }
+        head = user;
+    }
+    head
+}
+
+pub fn malloc(size: USize) -> USize {
+    let req = if size == 0usize { 1usize } else { size };
+    let cls = libc_class_for_size(req);
+    if cls < 8u32 {
+        let head_addr = addr_of_mut(LIBC_SLAB_FREE) + usize_from_u32(cls) * sizeof::<USize>();
+        var node = unsafe { raw_read::<USize>(head_addr) };
+        if node == 0usize {
+            node = libc_slab_refill(cls);
+            if node == 0usize {
+                libc_set_errno(LIBC_ENOMEM);
+                return 0usize;
+            }
+        }
+        let next = unsafe { raw_read::<USize>(node) };
+        unsafe {
+            raw_write::<USize>(head_addr, next);
+            raw_write::<U64>(node - 8usize, u64_from_usize(req));
+        }
+        return node;
+    }
+    // Large allocation (> 2048 B): direct page-aligned OS span with 32-byte prefix
+    // [0..7: span_bytes, 8..15: reserved, 16..19: MAGIC_LARGE, 20..23: 0, 24..31: user_size]
+    if req > (0usize - 1usize) - (LIBC_PAGE_BYTES + 32usize) {
+        libc_set_errno(LIBC_ENOMEM);
+        return 0usize;
+    }
+    let total = (req + 32usize + LIBC_PAGE_BYTES - 1usize) & (0usize - LIBC_PAGE_BYTES);
+    let base = libc_os_alloc_pages(total);
+    if base == 0usize {
+        libc_set_errno(LIBC_ENOMEM);
+        return 0usize;
+    }
+    unsafe {
+        raw_write::<U64>(base, u64_from_usize(total));
+        raw_write::<U64>(base + 8usize, 0u64);
+        raw_write::<U32>(base + 16usize, LIBC_MALLOC_MAGIC_LARGE);
+        raw_write::<U32>(base + 20usize, 0u32);
+        raw_write::<U64>(base + 24usize, u64_from_usize(req));
+    }
+    base + 32usize
+}
+
+pub fn free(ptr_in: USize) -> Unit {
+    if ptr_in == 0usize { return; }
+    var ptr = ptr_in;
+    var magic = unsafe { raw_read::<U32>(ptr - 16usize) };
+    if magic == LIBC_MALLOC_MAGIC_ALIGN {
+        ptr = unsafe { raw_read::<USize>(ptr - 8usize) };
+        if ptr == 0usize { return; }
+        magic = unsafe { raw_read::<U32>(ptr - 16usize) };
+    }
+    if magic == LIBC_MALLOC_MAGIC_SLAB {
+        let cls = unsafe { raw_read::<U32>(ptr - 12usize) };
+        if cls < 8u32 {
+            let head_addr = addr_of_mut(LIBC_SLAB_FREE) + usize_from_u32(cls) * sizeof::<USize>();
+            let old_head = unsafe { raw_read::<USize>(head_addr) };
+            unsafe {
+                raw_write::<USize>(ptr, old_head);
+                raw_write::<USize>(head_addr, ptr);
+            }
+        }
+        return;
+    }
+    if magic == LIBC_MALLOC_MAGIC_LARGE {
+        let base = ptr - 32usize;
+        let total = usize_from_u64_trunc(unsafe { raw_read::<U64>(base) });
+        libc_os_free_pages(base, total);
+    }
+}
+
+pub fn calloc(nmemb: USize, size: USize) -> USize {
+    if nmemb != 0usize && size > (0usize - 1usize) / nmemb {
+        libc_set_errno(LIBC_ENOMEM);
+        return 0usize;
+    }
+    let total = nmemb * size;
+    let p = malloc(total);
+    if p != 0usize && total != 0usize {
+        unsafe { raw_mem_set(p, 0u8, total); }
+    }
+    p
+}
+
+fn libc_usable_size(ptr_in: USize) -> USize {
+    if ptr_in == 0usize { return 0usize; }
+    var ptr = ptr_in;
+    var extra_off: USize = 0usize;
+    var magic = unsafe { raw_read::<U32>(ptr - 16usize) };
+    if magic == LIBC_MALLOC_MAGIC_ALIGN {
+        let raw_ptr = unsafe { raw_read::<USize>(ptr - 8usize) };
+        extra_off = ptr - raw_ptr;
+        ptr = raw_ptr;
+        if ptr == 0usize { return 0usize; }
+        magic = unsafe { raw_read::<U32>(ptr - 16usize) };
+    }
+    var raw_cap: USize = 0usize;
+    if magic == LIBC_MALLOC_MAGIC_SLAB {
+        let cls = unsafe { raw_read::<U32>(ptr - 12usize) };
+        raw_cap = if cls < 8u32 { libc_class_payload(cls) } else { 0usize };
+    } else if magic == LIBC_MALLOC_MAGIC_LARGE {
+        let total = usize_from_u64_trunc(unsafe { raw_read::<U64>(ptr - 32usize) });
+        raw_cap = if total > 32usize { total - 32usize } else { 0usize };
+    }
+    if raw_cap > extra_off { raw_cap - extra_off } else { 0usize }
+}
+
+pub fn realloc(ptr: USize, size: USize) -> USize {
+    if ptr == 0usize { return malloc(size); }
+    if size == 0usize {
+        free(ptr);
+        return 0usize;
+    }
+    let magic = unsafe { raw_read::<U32>(ptr - 16usize) };
+    let old_cap = libc_usable_size(ptr);
+    if magic != LIBC_MALLOC_MAGIC_ALIGN && size <= old_cap {
+        unsafe { raw_write::<U64>(ptr - 8usize, u64_from_usize(size)); }
+        return ptr;
+    }
+    let np = malloc(size);
+    if np == 0usize { return 0usize; }
+    let copy_n = if old_cap < size { old_cap } else { size };
+    if copy_n != 0usize {
+        unsafe { raw_mem_copy(np, ptr, copy_n); }
+    }
+    free(ptr);
+    np
+}
+
+pub fn aligned_alloc(alignment: USize, size: USize) -> USize {
+    if alignment == 0usize || (alignment & (alignment - 1usize)) != 0usize {
+        libc_set_errno(LIBC_EINVAL);
+        return 0usize;
+    }
+    if alignment <= 16usize {
+        return malloc(size);
+    }
+    let req = if size == 0usize { 1usize } else { size };
+    let extra = alignment + 16usize;
+    if req > (0usize - 1usize) - extra {
+        libc_set_errno(LIBC_ENOMEM);
+        return 0usize;
+    }
+    let raw = malloc(req + extra);
+    if raw == 0usize { return 0usize; }
+    let aligned = (raw + 16usize + alignment - 1usize) & (0usize - alignment);
+    unsafe {
+        raw_write::<U32>(aligned - 16usize, LIBC_MALLOC_MAGIC_ALIGN);
+        raw_write::<U32>(aligned - 12usize, u32_from_usize_trunc(aligned - raw));
+        raw_write::<USize>(aligned - 8usize, raw);
+    }
+    aligned
+}
+
+pub fn posix_memalign(memptr: USize, alignment: USize, size: USize) -> I32 {
+    let ptr_sz = sizeof::<USize>();
+    if alignment < ptr_sz || (alignment & (alignment - 1usize)) != 0usize {
+        return LIBC_EINVAL;
+    }
+    let p = aligned_alloc(alignment, size);
+    if p == 0usize { return LIBC_ENOMEM; }
+    unsafe { raw_write::<USize>(memptr, p); }
+    0i32
+}
