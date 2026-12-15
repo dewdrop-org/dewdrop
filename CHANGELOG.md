@@ -6,6 +6,31 @@ Dewdrop follows `0.x` pre-1.0 versioning: minor releases (`0.x.0`) may refine sy
 
 ---
 
+## [0.4.0] — 2026-12-15
+
+Major language, standard library, compiler performance, and reliability release: `#impl(...)` capability decorators & generic stdlib collections, first-class `StrView`, `b'x'` byte character literals, unary `&T` borrow cutover, opaque methods-only stdlib newtypes, unified CLI flags (`-F` / `-D`), quadratic pass elimination, and 139+ verified audit fixes.
+
+### Highlights
+
+- **Capability decorators (`#impl(...)`), type-variable constraints & turbofish**:
+  - Added `#impl(eq|ord|hash|default|and|or|logical_and|logical_or)` and arithmetic `#impl(add|sub|mul|div|rem|neg)` capability decorators on concrete type-namespaced methods (`fn Type::name`), with `<T: ord>` / `<K: eq + hash>` type-variable constraints, reference comparisons, generic `Array::sort`, and turbofish `Type::<T>::method()` calls.
+  - Added built-in `Array<T>::truncate`, `Array<T>::clear`, and `Array<T>::reserve`, plus `&T` `#impl` inlining, local-borrow SROA folding, empty scratch bracket stripping, and cached sort loads.
+  - Updated TextMate grammar, LSP (`dew-language.wasm`), docs, and browser playground examples.
+- **First-class `StrView`, `b'x'` byte literals & `&T` borrow cutover**:
+  - Added first-class `StrView` across all 4 targets (`x86-64`, `AArch64`, `RISC-V 64`, `Wasm32`) accepting both `String` and `&Array<U8>`, unifying `.len`/`.length` and doubled byte/string APIs across the standard library and tooling.
+  - Added `b'x'` byte character literals (`U8`) and removed legacy `Ref<T>` syntax in favor of unary `&T` checked borrows across the compiler, runtime, stdlib (`2,737` call sites modernized), formatter, TextMate grammar, and LSP.
+- **Genericized standard library collections & opaque methods-only newtypes**:
+  - Converted all 36 array-backed standard library containers, buffers, streams, and parsers (`HashMap`, `Flags`, `Reader`, `Writer`, `ByteBuffer`, `BinBuf`, `YamlDoc`, `TomlDoc`, `Regex`, etc.) to zero-copy opaque newtypes with methods-only APIs.
+  - Genericized standard library collections (replacing `U64`/`I64`-only collections plus kernel ring/AVL) with stdlib `#impl`s and optimized layouts/fast paths, and expanded `stdlib/option.dew` with auto-resolved generic `Option<T>` methods and `#feature`-gated `fn_ptr` combinators.
+- **Unified first-class compiler CLI flags, typed `-F` features & `-D` constants**:
+  - Unified `--target`, `--os`, `--runner`, `--profile`, `--rvv`, `--no-zba`, `--no-zbb`, `--max-scratch-slots`, and `--max-recursion-depth` across `dew` and `dewdrop`, cleanly separating typed `#feature(...)` flags (`-F`) from developer-visible compile-time global `const` definitions (`-D`).
+- **Compiler performance, codegen, reliability & website docs**:
+  - Eliminated quadratic and cubic passes across frontend, mid-end, backends, stdlib, and tooling (`12.5×` faster `plan_loadcombine`, `~9,477 → ~139` `stat` calls in `stdlib_resolve`, O(N)/O(log B) liveness & dominance passes), plus x86-64 codegen, bounds-elision, and 64-byte alignment improvements.
+  - Landed **139+ verified reliability fixes** across three full-codebase 8-agent audit sweeps (`#187` 66 fixes + expanded `CLOBBER-1..11` register clobber detection, `#190` 73 fixes, `#193` P0/P1 audit + dead-code cleanup deleting ~114 unused functions and ratcheting the IR schema raw-opcode baseline `532 → 140`).
+  - Expanded the documentation portal (`docs.dewdrop.sh`) with dedicated API reference pages and realistic Dew `0.4.0` usage snippets for all 63 standard library modules.
+
+---
+
 ## [0.3.1] — 2026-12-13
 
 Checked struct & thin-newtype borrows across all 4 targets, SSA IR `structs` definitions, standard library zero-copy refactors, and CLI performance & packaging fixes.
