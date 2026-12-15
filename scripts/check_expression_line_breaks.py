@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Dew and the Goose oracle on hard and soft expression line breaks."""
+"""Verify the self-hosted Dew compiler on hard and soft expression line breaks."""
 
 import argparse
 from dataclasses import dataclass
