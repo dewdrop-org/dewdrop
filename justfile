@@ -170,6 +170,11 @@ check-encoders: self-host
 check-cross: dewlink
     {{ quote(PYTHON) }} scripts/check_cross.py --compiler {{ quote(SELF_HOST_EXE) }} --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }}
 
+check-c: dew dewlink dewtest
+    {{ quote(PYTHON) }} scripts/check_c.py --dew "build/dew{{ SELF_HOST_SUFFIX }}"
+    {{ quote(PYTHON) }} scripts/check_wave4_libc.py
+    "build/dew{{ SELF_HOST_SUFFIX }}" test tooling/common/c_pp.dew tooling/cli/tests_c_pp.dew
+
 check-scalar-bitmanip-wide-ops: dewlink
     {{ quote(PYTHON) }} scripts/check_scalar_bitmanip_wide_ops.py --compiler {{ quote(SELF_HOST_EXE) }} --objdump {{ quote(OBJDUMP) }}
 
