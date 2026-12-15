@@ -44,7 +44,9 @@ NON_AUTO_MODULES = frozenset({
     "libc_math",
     "libc_time",
     "libc_posix",
+    "libc_printf",
     "libc_stdio",
+    "libc_scanf",
 })
 
 # Internal extern "rt" helpers in stdlib that are implementation details, not public API.

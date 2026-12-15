@@ -44,7 +44,7 @@ def main():
         "stdlib/time.dew", "stdlib/math.dew", "stdlib/libc_errno.dew",
         "stdlib/libc_malloc.dew", "stdlib/libc_string.dew", "stdlib/libc_ctype.dew",
         "stdlib/libc_stdlib.dew", "stdlib/libc_math.dew", "stdlib/libc_time.dew",
-        "stdlib/libc_posix.dew", "stdlib/libc_stdio.dew",
+        "stdlib/libc_posix.dew", "stdlib/libc_printf.dew", "stdlib/libc_stdio.dew", "stdlib/libc_scanf.dew",
         "fixtures/stdlib/libc_pure_dew_test.dew",
     ]
     run_cmd([dewtest, "--no-auto-stdlib", *[str(ROOT / f) for f in libc_deps]])
