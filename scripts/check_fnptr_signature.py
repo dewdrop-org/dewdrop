@@ -62,7 +62,7 @@ u32_from_u64_trunc(p(1u64, 41u32))
         "", "let p = unsafe { fn_ptr_from_addr::<USize>(0usize) }; 42u32"
     ),
     "too-many-parameters": (
-        "", "u32_from_usize(sizeof::<fn(U32, U32, U32, U32, U32, U32, U32) -> U32>())"
+        "", "u32_from_usize(sizeof::<fn(" + ", ".join(["U32"] * 33) + ") -> U32>())"
     ),
 }
 
@@ -135,16 +135,14 @@ def check_wasm(directory, compiler, wasmtime):
     for name, source_text in WASM_CASES.items():
         source = directory / f"wasm-{name}.dew"
         source.write_text(f"freestanding;\n{source_text}\n", encoding="ascii")
-        targets = ("wasm32-unknown", "wasm32-wasi", "wasm32-js")
-        for target in (*targets, *(f"{target}-fp16" for target in targets)):
-            for flags in ((), ("--dump-ir",)):
-                if compile_source(compiler, target, source, *flags, expected=1, diagnostic=WASM_DIAGNOSTIC):
-                    raise AssertionError(f"{target} rejected case {name} emitted an artifact")
-        artifact = directory / f"wasip2-{name}.wasm"
-        run([ROOT / "dew", "build", "--compiler", compiler, "--target=wasm32-wasip2",
-             "-o", artifact, source], 1, WASM_DIAGNOSTIC)
-        if artifact.exists() and artifact.read_bytes():
-            raise AssertionError(f"wasm32-wasip2 rejected case {name} emitted an artifact")
+        artifact = directory / f"wasm-{name}.wasm"
+        artifact.write_bytes(compile_source(compiler, "wasm32-unknown", source))
+        if not artifact.read_bytes().startswith(b"\x00asm"):
+            raise AssertionError(f"wasm32-unknown case {name} did not emit a Wasm module")
+        if wasmtime and name in ("explicit-address", "contextual-address"):
+            out = run([wasmtime, "run", "--invoke", "main", artifact]).strip()
+            if out != b"42":
+                raise AssertionError(f"Wasm case {name} returned {out!r}, expected b'42'")
     layout = directory / "wasm-layout.dew"
     layout.write_text(WASM_LAYOUT, encoding="ascii")
     artifact = layout.with_suffix(".wasm")
@@ -153,7 +151,7 @@ def check_wasm(directory, compiler, wasmtime):
         raise AssertionError("pointer layout query did not emit a Wasm module")
     if wasmtime and run([wasmtime, "run", "--invoke", "layout", artifact]).strip() != b"42":
         raise AssertionError("Wasm function pointer size and alignment differ from 4")
-    print("Wasm: all five operation paths rejected for unknown/WASI/JS/Preview 2; layout emitted")
+    print("Wasm: all five operation paths compiled (explicit/contextual call_indirect returned 42); layout emitted")
 
 
 def instrumented_compiler(directory, compiler, arch):

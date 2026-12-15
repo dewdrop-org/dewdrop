@@ -736,6 +736,7 @@ check-recursive-opts: dew dewlink
 # Verify native memory primitives, layouts, atomics, kernel profile, and allocators.
 check-native-memory: self-host dewlink
     {{ quote(PYTHON) }} scripts/check_native_memory.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_wave1_prereqs.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify the self-hosted IR tape disassembler, --guards, and dew dump ir CLI.
 check-ir-dump *args: dew

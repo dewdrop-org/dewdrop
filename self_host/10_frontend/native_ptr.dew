@@ -18,7 +18,77 @@
 //   612: OP_CPU_PRIV      (a = priv op id, args = [...])
 
 fn native_call_like_op(op: U32) -> Bool {
-    op == 607 || op == 609 || op == 611 || op == 612 || op == 615
+    op == OP_STACK_ALLOCA || op == OP_CALL_INDIRECT || op == OP_MEM_BULK || op == OP_CPU_PRIV ||
+        op == OP_HOST_STACK_OP || (op >= OP_VA_FIRST && op <= OP_VA_LAST)
+}
+
+fn record_decl_extra_flag(module: Words, row: U32, flag: U32) -> Unit {
+    let info = module_info(module);
+    var entry = module[info + MOD_INFO_EXTRA_DECL_FLAGS];
+    while entry != 0 {
+        if module[entry] == row {
+            module[entry + 1] = module[entry + 1] | flag;
+            return;
+        }
+        entry = module[entry + 2];
+    }
+    let node = module.length;
+    module.push(row);
+    module.push(flag);
+    module.push(module[info + MOD_INFO_EXTRA_DECL_FLAGS]);
+    module[info + MOD_INFO_EXTRA_DECL_FLAGS] = node;
+}
+
+fn decl_has_extra_flag(module: Words, row: U32, flag: U32) -> Bool {
+    var entry = module[module_info(module) + MOD_INFO_EXTRA_DECL_FLAGS];
+    if entry == 0 { return false; }
+    let target = if specialized_routine(module, row) { module[row + 24] } else { row };
+    while entry != 0 {
+        if module[entry] == target { return (module[entry + 1] & flag) != 0; }
+        entry = module[entry + 2];
+    }
+    false
+}
+
+fn is_variadic_fn(module: Words, row: U32) -> Bool {
+    decl_has_extra_flag(module, row, DECL_EXTRA_VARIADIC)
+}
+
+fn is_c_abi_fn(module: Words, row: U32) -> Bool {
+    decl_has_extra_flag(module, row, DECL_EXTRA_C_ABI)
+}
+
+fn pack_variadic_fixed_counts(module: Words, caller: U32) -> U32 {
+    let arity = module[caller + MOD_FN_ARITY];
+    let arch = module[module_info(module) + MOD_INFO_TARGET] & TARGET_ARCH_MASK;
+    let win64 = arch == TARGET_ARCH_X86_64 &&
+        (module[module_info(module) + MOD_INFO_DEBUG_PROFILE] & PLATFORM_FLAG_WIN_ABI) != 0;
+    let int_lim = if arch == TARGET_ARCH_AARCH64 || arch == TARGET_ARCH_RISCV64 { 8u32 }
+        else if win64 { 4u32 } else { 6u32 };
+    let fp_lim = if win64 { 4u32 } else { 8u32 };
+    var ints = 0u32;
+    var fps = 0u32;
+    var stack = 0u32;
+    var i = 0u32;
+    while i < arity {
+        let ty = repr_type(module, parameter_type(module, caller, i));
+        if win64 {
+            if i < 4 {
+                if float_type(ty) { fps = fps + 1; } else { ints = ints + 1; }
+            } else {
+                stack = stack + 1;
+            }
+        } else if float_type(ty) {
+            if fps < fp_lim { fps = fps + 1; }
+            else if arch == TARGET_ARCH_RISCV64 && ints < int_lim { ints = ints + 1; }
+            else { stack = stack + 1; }
+        } else {
+            if ints < int_lim { ints = ints + 1; }
+            else { stack = stack + 1; }
+        }
+        i = i + 1;
+    }
+    (ints & 255u32) | ((fps & 255u32) << 8) | ((stack & 255u32) << 16)
 }
 
 fn is_wasm_global_scalar(module: Words, ty: U32) -> Bool {
@@ -68,16 +138,33 @@ fn make_stack_alloca(tape: Words, module: Words, lay: U64, zero_init: Bool) -> U
     let sz = u32_low(lay);
     let al = u32_high(lay);
     let alloc_sz = if sz == 0 { 1u32 } else { sz };
+    let defer_zero = zero_init && tape[3] != 0;
     let desc = module.length;
     module.push(alloc_sz);
     module.push(if al == 0 { 1u32 } else { al });
-    module.push(if zero_init { 1u32 } else { 0u32 });
+    module.push(if zero_init && !defer_zero { 1u32 } else { 0u32 });
     module.push(0); // optional promoted var type (ALLOCA_PROMOTED_TY)
     tape[6] = tape[6] | 16384u32;
     if !target_is_64bit(module) {
         wasm_mark_host_stack(module);
     }
-    value_node(tape, 607, desc, 0, target_usize_type(module))
+    let addr = value_node(tape, OP_STACK_ALLOCA, desc, 0, target_usize_type(module));
+    if defer_zero && sz != 0 {
+        let usize_ty = target_usize_type(module);
+        value_node(tape, OP_MEM_BULK, 2, effect_args3(tape, addr, constant_node(tape, TY_U8, 0u64), constant_node(tape, usize_ty, u32_pair(sz, 0))), TY_UNIT);
+    }
+    addr
+}
+
+fn scalar_mem_flags_raw_ty(eff: U32) -> U32 {
+    if eff == TY_UNIT { return 0; }
+    if eff == TY_BOOL || eff == TY_U8 { return 1u32; }
+    if eff == TY_I8 { return 1u32 | 16u32; }
+    if eff == TY_U16 { return 2u32; }
+    if eff == TY_I16 { return 2u32 | 16u32; }
+    if eff == TY_U32 || eff == TY_I32 || eff == TY_F32 || eff == TY_USIZE32 || eff == TY_ISIZE32 { return 4u32; }
+    if eff == TY_U64 || eff == TY_I64 || eff == TY_F64 || eff == TY_USIZE64 || eff == TY_ISIZE64 { return 8u32; }
+    U32_MAX
 }
 
 // --- Typed function pointers: fn(T1, T2, ...) -> R ---
@@ -152,7 +239,7 @@ fn fnptr_type_range(bounds: U64, flags: U32, module: Words, context: U64, nestin
     var cursor = u32_high(open);
     var tok = scan_range(cursor, limit);
     while token_tag(tok) != 41 {
-        if params_buf.length == 6 { return expression_error(u32_low(tok)); }
+        if params_buf.length == 32 { return expression_error(u32_low(tok)); }
         let pt = resolve_type_range(u32_low(tok), limit, module, context, nesting + 1, bindings);
         if u32_high(pt) == U32_MAX { return pt; }
         if !syntax_only {
@@ -182,7 +269,7 @@ fn fnptr_type_range(bounds: U64, flags: U32, module: Words, context: U64, nestin
 fn fnptr_type_of_decl(module: Words, decl: U32) -> U32 {
     if fn_span_param_mask(module, decl) != 0 { return 0; }
     let arity = module[decl + 2];
-    if arity > 6 { return 0; }
+    if arity > 32 { return 0; }
     let ret_ty = module[decl + 18];
     if !exposed_type(repr_type(module, ret_ty)) { return 0; }
     let params_buf: Array<U32> = [];
@@ -259,17 +346,51 @@ recursive fn emit_typed_mem_read(module: Words, tape: Words, caller: U32, addr: 
         return rebrand_value(tape, dst, ty);
     }
     if nominal_type(eff) && module[eff - 16384 + 3] == 3 {
-        let shape = eff - 16384;
+        let shape = eff - TY_NOMINAL_BASE;
         let entry = ensure_native_shape_layout(module, shape, 0);
         if entry == 0 || aggregate_words(module, eff) == 0 { return 0; }
         let field_extra = if shape_repr_mode(module, shape) == 2 { extra | 64u32 } else { extra };
         use_runtime(module, caller, 64);
         let owner = constructor_owner(tape, module, shape);
+        let usize_ty = target_usize_type(module);
+        if shape_is_union(module, shape) {
+            let total_sz = module[entry + 1];
+            let words = aggregate_words(module, eff);
+            tape[owner] = OP_OBJECT_ALLOC;
+            tape[owner + 1] = aggregate_layout(module, eff);
+            tape[owner + 2] = 0;
+            tape[owner + 4] = 0;
+            use_runtime(module, caller, 1024);
+            var wi = 0u32;
+            while wi < words {
+                let boff = wi * 4;
+                if boff + 4 <= total_sz {
+                    let waddr = if boff == 0 { addr } else { lower_operation(tape, 43, addr, constant_node(tape, usize_ty, u32_pair(boff, 0))) };
+                    let wval = value_node(tape, OP_MEM_LOAD, 4u32 | field_extra, effect_args1(tape, waddr), TY_U32);
+                    value_node(tape, OP_OBJECT_STORE, owner, wval, wi);
+                } else if boff < total_sz {
+                    var acc = constant_node(tape, TY_U32, 0u64);
+                    var bi = 0u32;
+                    while boff + bi < total_sz {
+                        let baddr = if boff + bi == 0 { addr } else { lower_operation(tape, 43, addr, constant_node(tape, usize_ty, u32_pair(boff + bi, 0))) };
+                        let bval = value_node(tape, OP_MEM_LOAD, 1u32 | field_extra, effect_args1(tape, baddr), TY_U8);
+                        let ext = value_node(tape, OP_U32_FROM_U8, bval, 0, TY_U32);
+                        let sh = if bi == 0 { ext } else { value_node(tape, OP_I32_SHL, ext, constant_node(tape, TY_U32, u32_pair(bi * 8, 0)), TY_U32) };
+                        acc = value_node(tape, OP_I32_OR, acc, sh, TY_U32);
+                        bi = bi + 1;
+                    }
+                    value_node(tape, OP_OBJECT_STORE, owner, acc, wi);
+                } else {
+                    value_node(tape, OP_OBJECT_STORE, owner, constant_node(tape, TY_U32, 0u64), wi);
+                }
+                wi = wi + 1;
+            }
+            return rebrand_value(tape, owner, ty);
+        }
         let count = module[shape + 2];
         let fields = module[shape + 8];
         let offsets = module[entry + 4];
         reserve_payload(tape, owner, count);
-        let usize_ty = target_usize_type(module);
         var i = 0u32;
         while i < count {
             let fty = module[fields + i * 4 + 2];
@@ -308,14 +429,42 @@ recursive fn emit_typed_mem_write(module: Words, tape: Words, caller: U32, addr:
         return true;
     }
     if nominal_type(eff) && module[eff - 16384 + 3] == 3 {
-        let shape = eff - 16384;
+        let shape = eff - TY_NOMINAL_BASE;
         let entry = ensure_native_shape_layout(module, shape, 0);
         if entry == 0 { return false; }
         let field_extra = if shape_repr_mode(module, shape) == 2 { extra | 64u32 } else { extra };
+        let usize_ty = target_usize_type(module);
+        if shape_is_union(module, shape) {
+            let total_sz = module[entry + 1];
+            let words = aggregate_words(module, eff);
+            let src = rebrand_value(tape, val, eff);
+            use_runtime(module, caller, 512);
+            var wi = 0u32;
+            while wi < words {
+                let boff = wi * 4;
+                if boff < total_sz {
+                    let wval = value_node(tape, OP_OBJECT_LOAD, src, wi, TY_U32);
+                    if boff + 4 <= total_sz {
+                        let waddr = if boff == 0 { addr } else { lower_operation(tape, 43, addr, constant_node(tape, usize_ty, u32_pair(boff, 0))) };
+                        value_node(tape, OP_MEM_STORE, 4u32 | field_extra, effect_args2(tape, waddr, wval), TY_UNIT);
+                    } else {
+                        var bi = 0u32;
+                        while boff + bi < total_sz {
+                            let baddr = if boff + bi == 0 { addr } else { lower_operation(tape, 43, addr, constant_node(tape, usize_ty, u32_pair(boff + bi, 0))) };
+                            let shifted = if bi == 0 { wval } else { value_node(tape, OP_I32_SHR_U, wval, constant_node(tape, TY_U32, u32_pair(bi * 8, 0)), TY_U32) };
+                            let bval = rebrand_value(tape, value_node(tape, OP_I32_AND, shifted, constant_node(tape, TY_U32, 255u64), TY_U32), TY_U8);
+                            value_node(tape, OP_MEM_STORE, 1u32 | field_extra, effect_args2(tape, baddr, bval), TY_UNIT);
+                            bi = bi + 1;
+                        }
+                    }
+                }
+                wi = wi + 1;
+            }
+            return true;
+        }
         let count = module[shape + 2];
         let fields = module[shape + 8];
         let offsets = module[entry + 4];
-        let usize_ty = target_usize_type(module);
         var i = 0u32;
         while i < count {
             let f = fields + i * 4;
@@ -454,6 +603,12 @@ fn ptr_intrinsic_kind(first: U32, stop: U32) -> U32 {
         if count == 10 && feature_word(tok, "sfence_vma") { return 58; }
         if count == 4 && feature_word(tok, "sret") { return 61; }
     }
+    if ch == 'v' {
+        if count == 8 && feature_word(tok, "va_start") { return 64; }
+        if count == 6 && feature_word(tok, "va_arg") { return 65; }
+        if count == 6 && feature_word(tok, "va_end") { return 66; }
+        if count == 7 && feature_word(tok, "va_copy") { return 67; }
+    }
     0
 }
 
@@ -492,7 +647,6 @@ fn valid_cas_orderings(succ: U32, fail: U32) -> Bool {
 fn ptr_generic_call(bounds: U64, kind: U32, nesting: U32, module: Words, caller: U32, tape: Words) -> U64 {
     let start = u32_low(bounds);
     let limit = u32_high(bounds);
-    if kind == 14 && !target_is_64bit(module) { return expression_diagnostic(module, start, start + 2, 226); }
     if !in_unsafe_context(module) { return expression_error(start); }
     let sep = scan_range(start, limit);
     if token_tag(sep) != 58 || u32_high(sep) - u32_low(sep) != 2 || source_byte(u32_high(sep) - 1) != 58 {
@@ -518,6 +672,21 @@ fn ptr_generic_call(bounds: U64, kind: U32, nesting: U32, module: Words, caller:
         if token_tag(close) != 41 { return expression_error(u32_low(close)); }
         if !fnptr_type(target_ty) { return expression_error(u32_high(lt)); }
         return u32_pair(rebrand_value(tape, addr, target_ty), u32_high(close));
+    }
+    if kind == 65 {
+        // va_arg::<T>(ap_ptr)
+        let close = scan_range(u32_high(addr_res), limit);
+        if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+        let mflags = scalar_mem_flags(module, target_ty, 0);
+        if mflags == 0 || mflags == U32_MAX { return expression_error(u32_high(lt)); }
+        let raw_ty = repr_type(module, target_ty);
+        let op_ty = if nominal_type(raw_ty) && shape_is_niche_zero(module, raw_ty - TY_NOMINAL_BASE) { usize_ty } else { raw_ty };
+        let w = mflags & 15u32;
+        let is_fp = float_type(op_ty);
+        let is_sg = (mflags & 16u32) != 0;
+        let va_meta = w | (if is_fp { 16u32 } else { 0u32 }) | (if is_sg { 32u32 } else { 0u32 });
+        let loaded = value_node(tape, OP_VA_ARG, va_meta, effect_args1(tape, addr), op_ty);
+        return u32_pair(rebrand_value(tape, loaded, target_ty), u32_high(close));
     }
     if kind >= 15 && kind <= 23 {
         let mflags = scalar_mem_flags(module, target_ty, 0);
@@ -654,14 +823,16 @@ fn ptr_plain_call(bounds: U64, kind: U32, nesting: U32, module: Words, caller: U
             let lay = native_type_layout(module, vty, 0);
             if lay == U64_MAX { return expression_error(u32_low(name)); }
             if kind == 11 {
-                // Promoting an SSA `var` to a stack slot is only sound when `addr_of_mut`
-                // occurs in the declaring basic block so the OP_ALLOCA dominates all later uses.
-                if binding <= tape[3] { return expression_error(u32_low(name)); }
+                let is_scalar_mem = scalar_mem_flags(module, vty, 0) != U32_MAX;
+                if binding <= tape[3] && !is_scalar_mem { return expression_error(u32_low(name)); }
                 let slot_addr = make_stack_alloca(tape, module, lay, false);
                 if !emit_typed_mem_write(module, tape, caller, slot_addr, val, 0) { return expression_error(u32_low(name)); }
-                let is_scalar_mem = scalar_mem_flags(module, vty, 0) != U32_MAX;
                 module[tape[slot_addr + 1] + ALLOCA_PROMOTED_TY] = vty;
-                tape[binding + 3] = slot_addr;
+                if binding <= tape[3] {
+                    write_mutable(tape, module, binding, slot_addr);
+                } else {
+                    tape[binding + 3] = slot_addr;
+                }
                 tape[binding + 6] = 1u32 | 1073741824u32 | (if is_scalar_mem { 268435456u32 } else { 0u32 });
                 return u32_pair(slot_addr, u32_high(close));
             }
@@ -675,17 +846,19 @@ fn ptr_plain_call(bounds: U64, kind: U32, nesting: U32, module: Words, caller: U
             return expression_diagnostic(module, u32_low(name), u32_high(name), DIAG_LOCAL_OTHER_FILE);
         }
         if decl != 0 && module[decl + MOD_FN_KIND] == MOD_KIND_STATIC {
-            // Static variable (Stage 5). Wasm has no linear-memory address for statics.
-            if !target_is_64bit(module) { return expression_error(u32_low(name)); }
             if kind == 11 && (module[decl + 15] & 1) == 0 { return expression_error(u32_low(name)); }
-            module[decl + 14] = 1; // mark static reachable
-            return u32_pair(value_node(tape, 608, decl, 0, usize_ty), u32_high(close));
+            if !target_is_64bit(module) {
+                wasm_mark_host_stack(module);
+                module[decl + 14] = module[decl + 14] | 3u32; // bit 0=reachable, bit 1=address-taken in linear memory
+            } else {
+                module[decl + 14] = module[decl + 14] | 1u32; // mark static reachable
+            }
+            return u32_pair(value_node(tape, OP_ADDR_STATIC, decl, 0, usize_ty), u32_high(close));
         }
         return expression_error(u32_low(name));
     }
     if kind == 12 {
         let name = scan_range(start, limit);
-        if !target_is_64bit(module) { return expression_diagnostic(module, u32_low(name), u32_high(name), 226); }
         if !name_token(name) { return expression_error(u32_low(name)); }
         var next = scan_range(u32_high(name), limit);
         var decl = 0u32;
@@ -907,8 +1080,34 @@ fn ptr_plain_call(bounds: U64, kind: U32, nesting: U32, module: Words, caller: U
         if token_tag(close) != 41 { return expression_error(u32_low(close)); }
         return u32_pair(rebrand_value(tape, aval, res_ty), u32_high(close));
     }
+    if kind == 64 || kind == 66 || kind == 67 {
+        if !in_unsafe_context(module) { return expression_error(start); }
+        let a0 = expression(u32_pair(start, limit), pack_expression_mode(module, 1, usize_ty), nesting | EXPR_SOFT, module, caller, tape);
+        if u32_high(a0) == U32_MAX { return a0; }
+        if u32_low(a0) <= 1 || tape[u32_low(a0) + 6] != usize_ty { return expression_error(start); }
+        if kind == 67 {
+            let c1 = scan_range(u32_high(a0), limit);
+            if token_tag(c1) != 44 { return expression_error(u32_low(c1)); }
+            let a1 = expression(u32_pair(u32_high(c1), limit), pack_expression_mode(module, 1, usize_ty), nesting | EXPR_SOFT, module, caller, tape);
+            if u32_high(a1) == U32_MAX { return a1; }
+            if u32_low(a1) <= 1 || tape[u32_low(a1) + 6] != usize_ty { return expression_error(u32_high(c1)); }
+            let close = scan_range(u32_high(a1), limit);
+            if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+            value_node(tape, OP_VA_COPY, 0, effect_args2(tape, u32_low(a0), u32_low(a1)), TY_UNIT);
+            return u32_pair(constant_node(tape, TY_UNIT, 0u64), u32_high(close));
+        }
+        let close = scan_range(u32_high(a0), limit);
+        if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+        if kind == 64 {
+            if !is_variadic_fn(module, caller) { return expression_error(start); }
+            let fixed_meta = pack_variadic_fixed_counts(module, caller);
+            value_node(tape, OP_VA_START, fixed_meta, effect_args1(tape, u32_low(a0)), TY_UNIT);
+        } else {
+            value_node(tape, OP_VA_END, 0, effect_args1(tape, u32_low(a0)), TY_UNIT);
+        }
+        return u32_pair(constant_node(tape, TY_UNIT, 0u64), u32_high(close));
+    }
     // kind == 13: fn_ptr_address(f) -> USize
-    if !target_is_64bit(module) { return expression_diagnostic(module, start, start, 226); }
     let arg = expression(u32_pair(start, limit), pack_expression_mode(module, 1, 0), nesting | EXPR_SOFT, module, caller, tape);
     if u32_high(arg) == U32_MAX { return arg; }
     let fval = u32_low(arg);
@@ -975,10 +1174,6 @@ fn record_recursion_indirect(tape: Words, module: Words, callee: U32, fty: U32) 
 }
 
 fn indirect_call(bounds: U64, callee_val: U32, nesting: U32, module: Words, caller: U32, tape: Words) -> U64 {
-    if !target_is_64bit(module) {
-        let first = u32_low(bounds);
-        return expression_diagnostic(module, first, first, 226);
-    }
     let fty = tape[callee_val + 6];
     let arity = fnptr_arity(module, fty);
     let ret_ty = fnptr_ret(module, fty);

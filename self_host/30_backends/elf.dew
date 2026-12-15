@@ -344,7 +344,10 @@ fn elf_emit_static_section_data(module: Words, static_rows: Words, range: U64, t
         let off = module[row + 11];
         if off > cursor { zero_bytes(off - cursor); cursor = off; }
         let sz = module[row + 9];
-        if module[row + MOD_FN_STATE] != 0 && sz != 0 {
+        if module[row + MOD_FN_STATE] == STATIC_STATE_BLOB && sz != 0 {
+            let desc = module[row + MOD_FN_FOLD_LO];
+            emit_packed_words(module, module[desc + 1], sz);
+        } else if module[row + MOD_FN_STATE] != 0 && sz != 0 {
             if sz <= 4 {
                 emit_little(module[row + 7], sz);
             } else {
@@ -593,6 +596,83 @@ fn emit_native_relocations(module: Words, routines: Words, fixups: Words, indice
     0
 }
 
+fn elf_static_rela_names(sec_meta: Words, rela_counts: Words, rela_name_offs: Words, start_off: U32, write_out: Bool) -> U32 {
+    var cursor = start_off;
+    var bi = 0u32;
+    while bi < sec_meta.length {
+        let si = bi >> 3;
+        if rela_counts[si] != 0 {
+            rela_name_offs[si] = cursor;
+            let key = sec_meta[bi];
+            if write_out { bytes(".rela"); }
+            cursor = cursor + 5;
+            if key == 1 {
+                if write_out { bytes(".bss"); artifact_word(0); }
+                cursor = cursor + 5;
+            } else if key == 2 {
+                if write_out { bytes(".data"); artifact_word(0); }
+                cursor = cursor + 6;
+            } else if key == 3 {
+                if write_out { bytes(".rodata"); artifact_word(0); }
+                cursor = cursor + 8;
+            } else {
+                let first = key - 4;
+                let stop = sec_meta[bi + 1];
+                let len = host_name_extent(first, stop);
+                if write_out { emit_host_name_bytes(first, stop); artifact_word(0); }
+                cursor = cursor + len + 1;
+            }
+        }
+        bi = bi + 8;
+    }
+    cursor - start_off
+}
+
+fn elf_emit_static_section_relocs(
+    module: Words,
+    static_rows: Words,
+    range: U64,
+    indices: Words,
+    arch_data: U64,
+    text_sec_sym: U32
+) -> Unit {
+    let arch = u32_low(arch_data);
+    let data_base = u32_high(arch_data);
+    let r_type = if arch == 3 { 2u32 } else if arch == 2 { 257u32 } else { 1u32 }; // R_RISCV_64 / R_AARCH64_ABS64 / R_X86_64_64
+    var i = u32_low(range);
+    let stop = u32_high(range);
+    while i < stop {
+        let row = static_rows[i];
+        if module[row + MOD_FN_STATE] == STATIC_STATE_BLOB {
+            let sec_off = module[row + 11];
+            let desc = module[row + MOD_FN_FOLD_LO];
+            let rcnt = module[desc + 2];
+            let roff = module[desc + 3];
+            var ri = 0u32;
+            while ri < rcnt {
+                let rb = roff + ri * STATIC_RELOC_STRIDE;
+                let boff = module[rb];
+                let rkind = module[rb + 1];
+                let target = module[rb + 2];
+                let addend = u32_pair(module[rb + 3], module[rb + 4]);
+                emit_little(sec_off + boff, 8);
+                if rkind == STATIC_RELOC_LITERAL {
+                    artifact_chunk(u32_pair(r_type, text_sec_sym), 8);
+                    let lit_off = data_base + module[target + 4] - 4u32;
+                    artifact_chunk(u32_pair(lit_off, 0) + addend, 8);
+                } else {
+                    let sym = indices[module[target + MOD_FN_INDEX]];
+                    assert(sym != 0);
+                    artifact_chunk(u32_pair(r_type, sym), 8);
+                    artifact_chunk(addend, 8);
+                }
+                ri = ri + 1;
+            }
+        }
+        i = i + 1;
+    }
+}
+
 fn emit_elf(overflow: Words, fixups: Words, module: Words, routines: Words, text: U64) -> U32 {
     let info = module_info(module);
     let arch = u32_high(text) & 3;
@@ -601,9 +681,7 @@ fn emit_elf(overflow: Words, fixups: Words, module: Words, routines: Words, text
     if data > 2147483647u32 { return 1; }
     let layout = patch_native_text(module, routines, overflow, fixups, u32_pair(data, arch));
     let relocations = u32_low(layout);
-    let payload = u32_high(layout);
-    if payload > 2147483647u32 - data { return 1; }
-    let text_size = if payload == 0 { code_extent } else { data + payload };
+    var payload = u32_high(layout);
     let sections = "\0.text\0.rela.text\0.symtab\0.strtab\0.shstrtab\0.note.GNU-stack\0";
     let import_section = ".dew.extern\0";
     let debug_section = ".dew.debug\0";
@@ -630,27 +708,65 @@ fn emit_elf(overflow: Words, fixups: Words, module: Words, routines: Words, text
     let statics = &statics_buf;
     let sec_meta = &sec_meta_buf;
     elf_collect_statics(module, first_static_shndx, statics, sec_meta);
+    let num_static_sec = sec_meta.length >> 3;
+    let sec_rela_cnt_buf: Array<U32> = [];
+    let sec_rela_cnt = &sec_rela_cnt_buf;
+    let sec_rela_off_buf: Array<U32> = [];
+    let sec_rela_off = &sec_rela_off_buf;
+    let sec_rela_name_buf: Array<U32> = [];
+    let sec_rela_name = &sec_rela_name_buf;
+    append_zero_words(sec_rela_cnt, num_static_sec);
+    append_zero_words(sec_rela_off, num_static_sec);
+    append_zero_words(sec_rela_name, num_static_sec);
+    var any_lit_reloc = false;
+    var static_rela_secs = 0u32;
+    var si_scan = 0u32;
+    while si_scan < statics.length {
+        let srow = statics[si_scan];
+        if module[srow + MOD_FN_STATE] == STATIC_STATE_BLOB {
+            let desc = module[srow + MOD_FN_FOLD_LO];
+            let rcnt = module[desc + 2];
+            if rcnt != 0 {
+                let sec_i = module[srow + 12] - first_static_shndx;
+                if sec_rela_cnt[sec_i] == 0 { static_rela_secs = static_rela_secs + 1; }
+                sec_rela_cnt[sec_i] = sec_rela_cnt[sec_i] + rcnt;
+                let roff = module[desc + 3];
+                var ri = 0u32;
+                while ri < rcnt {
+                    if module[roff + ri * STATIC_RELOC_STRIDE + 1] == STATIC_RELOC_LITERAL { any_lit_reloc = true; }
+                    ri = ri + 1;
+                }
+            }
+        }
+        si_scan = si_scan + 1;
+    }
+    if any_lit_reloc && payload == 0 { payload = module[info + MOD_INFO_LITERAL_PAYLOAD]; }
+    if payload > 2147483647u32 - data { return 1; }
+    let text_size = if payload == 0 { code_extent } else { data + payload };
     let symbols: Array<U32> = [0, 0];
     let names: Array<U32> = [1, 0];
     let mapping: Array<U32> = [];
     let indices = &mapping;
     let mapping_info = u32_pair(arch, if payload != 0 { data } else { 0u32 });
-    // Count RV64 local anchor symbols (kind == 4) placed right before globals in .symtab
+    // Count RV64 local anchor symbols (kind == 4) + optional .text section symbol placed right before globals in .symtab
     var rv_anchor_count = 0u32;
     if arch == 3 {
         let count_tbl: Array<U32> = [0, 0];
         elf_rv_anchors(module, routines, fixups, &count_tbl);
         rv_anchor_count = count_tbl[0];
     }
+    let lit_sym_count = if any_lit_reloc { 1u32 } else { 0u32 };
+    let extra_locals = rv_anchor_count + lit_sym_count;
     let base_globals = elf_symbols(module, &symbols, &names, indices, mapping_info, routines);
     let first_anchor = base_globals;
-    let globals = base_globals + rv_anchor_count;
-    let total_symbols = symbols[0] + rv_anchor_count;
-    // Shift global symbol indices up by rv_anchor_count so they match final .symtab positions
-    if rv_anchor_count != 0 {
+    let text_sec_sym = base_globals + rv_anchor_count;
+    let globals = base_globals + extra_locals;
+    let total_symbols = symbols[0] + extra_locals;
+    // Shift global symbol indices up by extra_locals so they match final .symtab positions
+    if extra_locals != 0 {
         var idx = 0u32;
         while idx < indices.length {
-            if indices[idx] >= base_globals { indices[idx] = indices[idx] + rv_anchor_count; }
+            if indices[idx] >= base_globals { indices[idx] = indices[idx] + extra_locals; }
             idx = idx + 1;
         }
     }
@@ -658,7 +774,11 @@ fn emit_elf(overflow: Words, fixups: Words, module: Words, routines: Words, text
     let caps_name = debug_name + (if debug_size != 0 { debug_section.len } else { 0u32 });
     let static_names_start = caps_name + (if caps_size != 0 { caps_section.len } else { 0u32 });
     let static_names_len = elf_static_section_names(sec_meta, static_names_start, false);
-    let section_names_size = static_names_start + static_names_len;
+    let static_rela_names_start = static_names_start + static_names_len;
+    let static_rela_names_len = if static_rela_secs != 0 {
+        elf_static_rela_names(sec_meta, sec_rela_cnt, sec_rela_name, static_rela_names_start, false)
+    } else { 0u32 };
+    let section_names_size = static_rela_names_start + static_rela_names_len;
     let rela_size64 = u32_pair(relocations, 0) * 24u64;
     let sym_size64 = u32_pair(total_symbols, 0) * 24u64;
     let rela_at64 = (64u64 + u32_pair(text_size, 0) + 7u64) & 18446744073709551608u64;
@@ -682,6 +802,17 @@ fn emit_elf(overflow: Words, fixups: Words, module: Words, routines: Words, text
         }
         sbi = sbi + 8;
     }
+    if static_rela_secs != 0 {
+        var rsec = 0u32;
+        while rsec < num_static_sec {
+            if sec_rela_cnt[rsec] != 0 {
+                cur_data64 = (cur_data64 + 7u64) & 18446744073709551608u64;
+                sec_rela_off[rsec] = u32_low(cur_data64);
+                cur_data64 = cur_data64 + u32_pair(sec_rela_cnt[rsec], 0) * 24u64;
+            }
+            rsec = rsec + 1;
+        }
+    }
     let table_at64 = (cur_data64 + 7u64) & 18446744073709551608u64;
     if table_at64 > 4294967295u64 { return 1; }
     let rela_at = u32_low(rela_at64);
@@ -700,7 +831,7 @@ fn emit_elf(overflow: Words, fixups: Words, module: Words, routines: Words, text
     emit_little(1, 2); emit_little(e_machine, 2); emit_little(1, 4);
     zero_bytes(16); emit_little(table_at, 8); emit_little(e_flags, 4);
     emit_little(64, 2); zero_bytes(4);
-    let section_count = first_static_shndx + (sec_meta.length >> 3);
+    let section_count = first_static_shndx + num_static_sec + static_rela_secs;
     emit_little(64, 2); emit_little(section_count, 2); emit_little(5, 2);
     emit_native_text(module, routines, overflow);
     if payload != 0 { zero_bytes(data - code_extent); emit_literal_payload(module, info); }
@@ -708,11 +839,15 @@ fn emit_elf(overflow: Words, fixups: Words, module: Words, routines: Words, text
 
     emit_native_relocations(module, routines, fixups, indices, u32_pair(arch, first_anchor));
     symbols[0] = 0; symbols[1] = 1; names[0] = 1;
-    if rv_anchor_count == 0 {
+    if extra_locals == 0 {
         elf_symbols(module, &symbols, &names, indices, mapping_info, routines);
     } else {
-        // Emit locals + RV64 anchors + globals in exact .symtab order
+        // Emit locals + RV64 anchors + optional .text section symbol + globals in exact .symtab order
         elf_symbol(&symbols, 0, 0, 0, 0);
+        if arch == 2 {
+            elf_mapping(&symbols, &names, 0, 0);
+            if u32_high(mapping_info) != 0 { elf_mapping(&symbols, &names, 1, u32_high(mapping_info)); }
+        }
         ordinal = 0;
         while ordinal < routines.length {
             let row = routines[ordinal];
@@ -724,7 +859,8 @@ fn emit_elf(overflow: Words, fixups: Words, module: Words, routines: Words, text
             ordinal = ordinal + 1;
         }
         elf_emit_static_symbols(module, &symbols, &names, indices, false);
-        elf_rv_anchors(module, routines, fixups, &symbols);
+        if rv_anchor_count != 0 { elf_rv_anchors(module, routines, fixups, &symbols); }
+        if any_lit_reloc { elf_symbol(&symbols, 0, 65539u32, 0, 0); } // STT_SECTION (3), shndx = 1 (.text)
         let flags = runtime_flags(module);
         var service = 0u32;
         while service <= 46 {
@@ -769,6 +905,7 @@ fn emit_elf(overflow: Words, fixups: Words, module: Words, routines: Words, text
     if debug_size != 0 { bytes(debug_section); }
     if caps_size != 0 { bytes(caps_section); }
     if sec_meta.length != 0 { elf_static_section_names(sec_meta, static_names_start, true); }
+    if static_rela_secs != 0 { elf_static_rela_names(sec_meta, sec_rela_cnt, sec_rela_name, static_rela_names_start, true); }
     if import_size != 0 {
         ordinal = 0;
         while ordinal < routines.length {
@@ -789,11 +926,10 @@ fn emit_elf(overflow: Words, fixups: Words, module: Words, routines: Words, text
         emit_little(cap_recur, 4);
     }
     var emitted_at = caps_at + caps_size;
+    let static_offsets_buf: Array<U32> = [];
+    let static_rows_buf: Array<U32> = [];
     if sec_meta.length != 0 {
-        let static_offsets_buf: Array<U32> = [];
-        let static_rows_buf: Array<U32> = [];
-        let num_sec = sec_meta.length >> 3;
-        elf_bucket_statics(module, statics, u32_pair(first_static_shndx, num_sec), &static_offsets_buf, &static_rows_buf);
+        elf_bucket_statics(module, statics, u32_pair(first_static_shndx, num_static_sec), &static_offsets_buf, &static_rows_buf);
         sbi = 0;
         while sbi < sec_meta.length {
             if sec_meta[sbi + 2] != 8 {
@@ -804,6 +940,20 @@ fn emit_elf(overflow: Words, fixups: Words, module: Words, routines: Words, text
                 emitted_at = emitted_at + sec_meta[sbi + 4];
             }
             sbi = sbi + 8;
+        }
+    }
+    if static_rela_secs != 0 {
+        var rsec = 0u32;
+        while rsec < num_static_sec {
+            if sec_rela_cnt[rsec] != 0 {
+                let roff = sec_rela_off[rsec];
+                if roff > emitted_at { zero_bytes(roff - emitted_at); emitted_at = roff; }
+                elf_emit_static_section_relocs(module, &static_rows_buf,
+                    u32_pair(static_offsets_buf[rsec], static_offsets_buf[rsec + 1]),
+                    indices, u32_pair(arch, data), text_sec_sym);
+                emitted_at = emitted_at + sec_rela_cnt[rsec] * 24u32;
+            }
+            rsec = rsec + 1;
         }
     }
     zero_bytes(table_at - emitted_at);
@@ -822,6 +972,17 @@ fn emit_elf(overflow: Words, fixups: Words, module: Words, routines: Words, text
         emit_section(sec_meta[sbi + 7], sec_meta[sbi + 2], sec_meta[sbi + 3],
             u32_pair(sec_meta[sbi + 6], sec_meta[sbi + 4]), 0u64, u32_pair(sec_meta[sbi + 5], 0));
         sbi = sbi + 8;
+    }
+    if static_rela_secs != 0 {
+        var rsec = 0u32;
+        while rsec < num_static_sec {
+            if sec_rela_cnt[rsec] != 0 {
+                emit_section(sec_rela_name[rsec], 4, 64,
+                    u32_pair(sec_rela_off[rsec], sec_rela_cnt[rsec] * 24u32),
+                    u32_pair(3, first_static_shndx + rsec), u32_pair(8, 24));
+            }
+            rsec = rsec + 1;
+        }
     }
     0
 }
