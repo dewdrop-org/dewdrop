@@ -160,6 +160,7 @@ const VPLAN_ERR_MISSING_GATHER: U32 = 14
 const VPLAN_ERR_UNPROFITABLE: U32 = 15
 const VPLAN_ERR_SAME_OWNER_DEP: U32 = 16
 const VPLAN_ERR_BAD_FAMILY: U32 = 17
+const VPLAN_ERR_BAD_SCALE: U32 = 18
 
 // Packed per-loop builder context (keeps all internal helpers <= 6 parameters).
 struct VecPlanCtx {
@@ -1110,7 +1111,12 @@ recursive fn vp_lower_expr(ctx: VecPlanCtx, prof: TargetProfile, row_in: U32, ct
     }
     if op == OP_F64_REINTERPRET_I64 || op == OP_I64_REINTERPRET_F64 ||
         op == OP_F32_REINTERPRET_I32 || op == OP_I32_REINTERPRET_F32 || op == OP_REBRAND {
-        return vp_lower_expr(ctx, prof, tape[row + 1], u32_pair(ctx_flags, next_d));
+        let src_r = unalias(tape, tape[row + 1]);
+        if op == OP_REBRAND && scale != U32_MAX &&
+            vp_elem_scale_from_ty(tape[src_r + 6]) != scale {
+            return U32_MAX;
+        }
+        return vp_lower_expr(ctx, prof, src_r, u32_pair(ctx_flags, next_d));
     }
 
     // 3. Bit-trick `u32_to_f64` (generalizes Pass 11 `fft_fill_input`)
@@ -1223,10 +1229,15 @@ recursive fn vp_lower_expr(ctx: VecPlanCtx, prof: TargetProfile, row_in: U32, ct
         op == OP_F64_CONVERT_I32_U || op == OP_F64_CONVERT_I32_S ||
         op == OP_F64_PROMOTE_F32 || op == OP_F32_DEMOTE_F64 || op == OP_I32_WRAP_I64 {
         let src_r = unalias(tape, tape[row + 1]);
+        let exp_src_sc = if op == OP_F32_DEMOTE_F64 || op == OP_I32_WRAP_I64 { 3u32 } else { 2u32 };
         let src_sc = vp_elem_scale_from_ty(tape[src_r + 6]);
         let src_fp = float_type(tape[src_r + 6]);
+        if src_sc != U32_MAX && src_sc != exp_src_sc &&
+            !(src_sc == 0u32 && exp_src_sc == 2u32 && !src_fp && tape[src_r] == OP_RUNTIME_CALL) {
+            return U32_MAX;
+        }
         let sv = vp_lower_expr(ctx, prof, src_r,
-            u32_pair((if src_sc != U32_MAX { src_sc } else { 2u32 }) | (if src_fp { 4u32 } else { 0u32 }), next_d));
+            u32_pair(exp_src_sc | (if src_fp { 4u32 } else { 0u32 }), next_d));
         if sv == U32_MAX || ctx.vreg_rows.length >= max_vregs || ctx.nodes.length >= VPLAN_MAX_NODES * VPLAN_NODE_STRIDE {
             return U32_MAX;
         }
@@ -1320,9 +1331,15 @@ recursive fn vp_lower_expr(ctx: VecPlanCtx, prof: TargetProfile, row_in: U32, ct
     // 9. Shifts by constant immediate
     if op == OP_I32_SHL || op == OP_I32_SHR_U || op == OP_I32_SHR_S || op == OP_I32_ROTL ||
         op == OP_I64_SHL || op == OP_I64_SHR_U || op == OP_I64_SHR_S || op == OP_I64_ROTL {
+        let is_64 = op >= OP_I64_SHL;
+        if is_64 {
+            if ty != TY_U64 && ty != TY_I64 { return U32_MAX; }
+        } else {
+            if ty != TY_U32 && ty != TY_I32 { return U32_MAX; }
+        }
         let amt_r = unalias(tape, tape[row + 2]);
         if tape[amt_r] != OP_CONST { return U32_MAX; }
-        let sscale = if op >= OP_I64_SHL { 3u32 } else { 2u32 };
+        let sscale = if is_64 { 3u32 } else { 2u32 };
         let max_sh = if sscale == 3u32 { 64u64 } else { 32u64 };
         let sh = constant_bits_at(tape, amt_r);
         if sh >= max_sh { return U32_MAX; }
@@ -1346,6 +1363,14 @@ recursive fn vp_lower_expr(ctx: VecPlanCtx, prof: TargetProfile, row_in: U32, ct
     // 10. Binary arithmetic / bitwise ops
     let vbin = vp_map_bin_op(op);
     if vbin != 0u32 && scale != U32_MAX {
+        if scale < 2u32 {
+            let l_in = unalias(tape, tape[row + 1]);
+            let r_in = unalias(tape, tape[row + 2]);
+            if vp_elem_scale_from_ty(tape[l_in + 6]) != scale ||
+                vp_elem_scale_from_ty(tape[r_in + 6]) != scale {
+                return U32_MAX;
+            }
+        }
         let sub_ctx = scale | (if is_fp { 4u32 } else { 0u32 });
         let lv = vp_lower_expr(ctx, prof, tape[row + 1], u32_pair(sub_ctx, next_d));
         let rv = vp_lower_expr(ctx, prof, tape[row + 2], u32_pair(sub_ctx, next_d));
@@ -1418,6 +1443,11 @@ recursive fn vp_lower_expr(ctx: VecPlanCtx, prof: TargetProfile, row_in: U32, ct
     // 11c. First-class integer abs (`OP_I32_ABS`, `OP_I64_ABS`) -> `(x ^ (x >>s W-1)) - (x >>s W-1)`
     if (op == OP_I32_ABS || op == OP_I64_ABS) && scale != U32_MAX && !is_fp {
         let ascale = if op == OP_I64_ABS { 3u32 } else { 2u32 };
+        if ascale == 3u32 {
+            if ty != TY_U64 && ty != TY_I64 { return U32_MAX; }
+        } else {
+            if ty != TY_U32 && ty != TY_I32 { return U32_MAX; }
+        }
         let sv = vp_lower_expr(ctx, prof, tape[row + 1], u32_pair(ascale, next_d));
         if sv == U32_MAX || ctx.vreg_rows.length + 3u32 > max_vregs ||
             ctx.nodes.length + 3u32 * VPLAN_NODE_STRIDE > VPLAN_MAX_NODES * VPLAN_NODE_STRIDE {
@@ -2394,7 +2424,7 @@ fn vp_skip_arm_classify(tape: Words, start_blk: U32, hinfo: Words, cand_accs: Wo
             if op == OP_EDGE { edge = r; break; }
             return 0u32;
         }
-        if edge == 0u32 { return 0u32; }
+        if edge == 0u32 || tape[edge + 6] != 0u32 { return 0u32; }
         let tgt = tape[edge + 2];
         if tgt == hdr {
             var idx_ok = false;
@@ -2751,7 +2781,7 @@ fn vp_try_skip_scan_raw(
                 if !ok_arm || edge == 0u32 { ok_arm = false; break; }
                 let tgt = tape[edge + 2];
                 if tgt == hdr {
-                    if got_idx == 0u32 { ok_arm = false; break; }
+                    if got_idx == 0u32 || tape[edge + 6] != 0u32 { ok_arm = false; break; }
                     var mv = tape[edge + 3];
                     var seen_idx = false;
                     var seen_ls = false;
@@ -3562,6 +3592,15 @@ fn vec_plan_find(vplans: Words, hdr_row: U32) -> U32 {
 // Mid-End VEC_PLAN Self-Validator (Active under `--verify-ir` & Unit Tests)
 // ============================================================================
 
+fn vp_vscale_get(vscales: U64, v: U32) -> U32 {
+    u32_low((vscales >> u32_pair(v << 1, 0u32)) & 3u64)
+}
+
+fn vp_vscale_set(vscales: U64, v: U32, sc: U32) -> U64 {
+    let sh = u32_pair(v << 1, 0u32);
+    (vscales & (U64_MAX ^ (3u64 << sh))) | (u32_pair(sc & 3u32, 0u32) << sh)
+}
+
 fn vec_plan_validate(tape: Words, vplans: Words, plan_off: U32, prof: TargetProfile) -> U32 {
     if plan_off < VPLAN_TBL_HDR_WORDS || plan_off + VPLAN_REC_HDR_WORDS > vplans.length {
         return VPLAN_ERR_BAD_HEADER;
@@ -3654,6 +3693,7 @@ fn vec_plan_validate(tape: Words, vplans: Words, plan_off: U32, prof: TargetProf
     }
 
     var def_mask = 0u32;
+    var vscales = 0u64;
     var ni = 0u32;
     while ni < n_cnt {
         let no = n_off + ni * VPLAN_NODE_STRIDE;
@@ -3664,27 +3704,49 @@ fn vec_plan_validate(tape: Words, vplans: Words, plan_off: U32, prof: TargetProf
         if kind < VEC_PLAN_LOAD || kind > VEC_PLAN_LAST { return VPLAN_ERR_BAD_NODE_KIND; }
 
         if kind == VEC_PLAN_LOAD || kind == VEC_PLAN_LOAD_ZEXT32 {
-            if (a1 & 255u32) >= s_cnt { return VPLAN_ERR_OOB_STREAM; }
-            if dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
+            let sid = a1 & 255u32;
+            if sid >= s_cnt { return VPLAN_ERR_OOB_STREAM; }
+            if dst >= 32u32 || dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
+            let lsc = if kind == VEC_PLAN_LOAD_ZEXT32 { 2u32 } else { (a1 >> 8) & 3u32 };
+            if kind == VEC_PLAN_LOAD && lsc != vplans[s_off + sid * VPLAN_STREAM_STRIDE + 4] {
+                return VPLAN_ERR_BAD_SCALE;
+            }
             def_mask = def_mask | (1u32 << dst);
+            vscales = vp_vscale_set(vscales, dst, lsc);
         } else if kind == VEC_PLAN_STORE {
-            if (a1 & 255u32) >= s_cnt { return VPLAN_ERR_OOB_STREAM; }
+            let sid = a1 & 255u32;
+            if sid >= s_cnt { return VPLAN_ERR_OOB_STREAM; }
             if dst >= 32u32 || (def_mask & (1u32 << dst)) == 0u32 { return VPLAN_ERR_UNDEF_VREG; }
+            let st_sc = (a1 >> 8) & 3u32;
+            if st_sc != vplans[s_off + sid * VPLAN_STREAM_STRIDE + 4] || vp_vscale_get(vscales, dst) != st_sc {
+                return VPLAN_ERR_BAD_SCALE;
+            }
         } else if kind == VEC_PLAN_SPLAT {
             if (a1 & 65535u32) >= inv_cnt { return VPLAN_ERR_OOB_INV; }
-            if dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
+            if dst >= 32u32 || dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
+            let ssc = (a1 >> 16) & 3u32;
             def_mask = def_mask | (1u32 << dst);
+            vscales = vp_vscale_set(vscales, dst, ssc);
         } else if kind == VEC_PLAN_IOTA {
             if (a1 & 65535u32) >= ind_cnt { return VPLAN_ERR_OOB_IND; }
-            if dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
+            if dst >= 32u32 || dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
+            let isc = (a1 >> 16) & 3u32;
             def_mask = def_mask | (1u32 << dst);
+            vscales = vp_vscale_set(vscales, dst, isc);
         } else if kind == VEC_PLAN_GATHER {
             if !target_profile_has_gather(prof) { return VPLAN_ERR_MISSING_GATHER; }
-            if (a1 & 255u32) >= s_cnt { return VPLAN_ERR_OOB_STREAM; }
+            let sid = a1 & 255u32;
+            if sid >= s_cnt { return VPLAN_ERR_OOB_STREAM; }
             let iv = a2 & 255u32;
             if iv >= 32u32 || (def_mask & (1u32 << iv)) == 0u32 { return VPLAN_ERR_UNDEF_VREG; }
-            if dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
+            let gsc = (a1 >> 8) & 3u32;
+            let isc = (a2 >> 8) & 3u32;
+            if gsc != vplans[s_off + sid * VPLAN_STREAM_STRIDE + 4] || vp_vscale_get(vscales, iv) != isc {
+                return VPLAN_ERR_BAD_SCALE;
+            }
+            if dst >= 32u32 || dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
             def_mask = def_mask | (1u32 << dst);
+            vscales = vp_vscale_set(vscales, dst, gsc);
         } else if kind == VEC_PLAN_FMA {
             if !target_profile_has_fma(prof) { return VPLAN_ERR_MISSING_FMA; }
             let r0 = a2 & 255u32;
@@ -3694,8 +3756,14 @@ fn vec_plan_validate(tape: Words, vplans: Words, plan_off: U32, prof: TargetProf
                 (def_mask & (1u32 << r0)) == 0u32 || (def_mask & (1u32 << r1)) == 0u32 || (def_mask & (1u32 << r2)) == 0u32 {
                 return VPLAN_ERR_UNDEF_VREG;
             }
-            if dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
+            let fsc = (a1 >> 8) & 3u32;
+            if (fsc != 2u32 && fsc != 3u32) ||
+                vp_vscale_get(vscales, r0) != fsc || vp_vscale_get(vscales, r1) != fsc || vp_vscale_get(vscales, r2) != fsc {
+                return VPLAN_ERR_BAD_SCALE;
+            }
+            if dst >= 32u32 || dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
             def_mask = def_mask | (1u32 << dst);
+            vscales = vp_vscale_set(vscales, dst, fsc);
         } else if kind == VEC_PLAN_BIN || kind == VEC_PLAN_MULUDQ || kind == VEC_PLAN_CMP ||
             kind == VEC_PLAN_CMP_PD || kind == VEC_PLAN_BITWISE_PD || kind == VEC_PLAN_SHUFFLE {
             let l = a2 & 255u32;
@@ -3703,22 +3771,70 @@ fn vec_plan_validate(tape: Words, vplans: Words, plan_off: U32, prof: TargetProf
             if l >= 32u32 || r >= 32u32 || (def_mask & (1u32 << l)) == 0u32 || (def_mask & (1u32 << r)) == 0u32 {
                 return VPLAN_ERR_UNDEF_VREG;
             }
-            if dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
+            let lsc = vp_vscale_get(vscales, l);
+            let rsc = vp_vscale_get(vscales, r);
+            var osc = 3u32;
+            if kind == VEC_PLAN_BIN {
+                osc = (a1 >> 16) & 3u32;
+                if lsc != osc || rsc != osc { return VPLAN_ERR_BAD_SCALE; }
+            } else if kind == VEC_PLAN_CMP {
+                osc = (a1 >> 8) & 3u32;
+                if lsc != osc || rsc != osc { return VPLAN_ERR_BAD_SCALE; }
+            } else if kind == VEC_PLAN_CMP_PD || kind == VEC_PLAN_BITWISE_PD {
+                if lsc != 3u32 || rsc != 3u32 { return VPLAN_ERR_BAD_SCALE; }
+                osc = 3u32;
+            } else if kind == VEC_PLAN_SHUFFLE {
+                if lsc != rsc { return VPLAN_ERR_BAD_SCALE; }
+                osc = lsc;
+            }
+            if dst >= 32u32 || dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
             def_mask = def_mask | (1u32 << dst);
-        } else if kind == VEC_PLAN_UNARY || kind == VEC_PLAN_CAST {
+            vscales = vp_vscale_set(vscales, dst, osc);
+        } else if kind == VEC_PLAN_UNARY {
             let s = a2 & 255u32;
             if s >= 32u32 || (def_mask & (1u32 << s)) == 0u32 { return VPLAN_ERR_UNDEF_VREG; }
-            if dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
+            let usc = (a1 >> 16) & 3u32;
+            if vp_vscale_get(vscales, s) != usc { return VPLAN_ERR_BAD_SCALE; }
+            if dst >= 32u32 || dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
             def_mask = def_mask | (1u32 << dst);
+            vscales = vp_vscale_set(vscales, dst, usc);
+        } else if kind == VEC_PLAN_CAST {
+            let s = a2 & 255u32;
+            if s >= 32u32 || (def_mask & (1u32 << s)) == 0u32 { return VPLAN_ERR_UNDEF_VREG; }
+            let ck = a1 & 255u32;
+            let in_sc = vp_vscale_get(vscales, s);
+            var exp_in = 0u32;
+            var out_sc = 0u32;
+            if ck == VEC_CAST_U32_TO_F64 || ck == VEC_CAST_I32_TO_F64 || ck == VEC_CAST_F32_TO_F64 ||
+                ck == VEC_CAST_ZEXT_U32_U64 || ck == VEC_CAST_SEXT_I32_I64 {
+                exp_in = 2u32; out_sc = 3u32;
+            } else if ck == VEC_CAST_F64_TO_F32 || ck == VEC_CAST_TRUNC_64_32 {
+                exp_in = 3u32; out_sc = 2u32;
+            } else if ck == VEC_CAST_ZEXT_U8_U32 {
+                exp_in = 0u32; out_sc = 2u32;
+            } else if ck == VEC_CAST_BITCAST {
+                exp_in = in_sc; out_sc = in_sc;
+            } else {
+                return VPLAN_ERR_BAD_NODE_KIND;
+            }
+            if in_sc != exp_in { return VPLAN_ERR_BAD_SCALE; }
+            if dst >= 32u32 || dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
+            def_mask = def_mask | (1u32 << dst);
+            vscales = vp_vscale_set(vscales, dst, out_sc);
         } else if kind == VEC_PLAN_SHIFT {
             let s = a1 & 255u32;
             if s >= 32u32 || (def_mask & (1u32 << s)) == 0u32 { return VPLAN_ERR_UNDEF_VREG; }
+            let ssc = (a1 >> 12) & 3u32;
             if ((a1 >> 16) & 1u32) == 0u32 {
                 let av = a2 & 255u32;
                 if av >= 32u32 || (def_mask & (1u32 << av)) == 0u32 { return VPLAN_ERR_UNDEF_VREG; }
+                if vp_vscale_get(vscales, s) != ssc || vp_vscale_get(vscales, av) != ssc { return VPLAN_ERR_BAD_SCALE; }
+            } else if vp_vscale_get(vscales, s) != ssc {
+                return VPLAN_ERR_BAD_SCALE;
             }
-            if dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
+            if dst >= 32u32 || dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
             def_mask = def_mask | (1u32 << dst);
+            vscales = vp_vscale_set(vscales, dst, ssc);
         } else if kind == VEC_PLAN_BLEND || kind == VEC_PLAN_BLEND_PD {
             let m = a1 & 255u32;
             let f = a2 & 255u32;
@@ -3727,16 +3843,30 @@ fn vec_plan_validate(tape: Words, vplans: Words, plan_off: U32, prof: TargetProf
                 (def_mask & (1u32 << m)) == 0u32 || (def_mask & (1u32 << f)) == 0u32 || (def_mask & (1u32 << t)) == 0u32 {
                 return VPLAN_ERR_UNDEF_VREG;
             }
-            if dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
+            let bsc = if kind == VEC_PLAN_BLEND_PD { 3u32 } else { (a1 >> 16) & 3u32 };
+            if vp_vscale_get(vscales, m) != bsc || vp_vscale_get(vscales, f) != bsc || vp_vscale_get(vscales, t) != bsc {
+                return VPLAN_ERR_BAD_SCALE;
+            }
+            if dst >= 32u32 || dst >= vreg_cnt { return VPLAN_ERR_VREG_BUDGET; }
             def_mask = def_mask | (1u32 << dst);
+            vscales = vp_vscale_set(vscales, dst, bsc);
         } else if kind == VEC_PLAN_REDUCE || kind == VEC_PLAN_PRED_COUNT {
             if dst >= acc_cnt { return VPLAN_ERR_OOB_ACC; }
             let sv = a2 & 255u32;
             if sv >= 32u32 || (def_mask & (1u32 << sv)) == 0u32 { return VPLAN_ERR_UNDEF_VREG; }
-            if kind == VEC_PLAN_REDUCE && ((a1 & 255u32) == VEC_RED_DOT || (a1 & 255u32) == VEC_RED_DOT_SUB) {
-                if !target_profile_has_fma(prof) { return VPLAN_ERR_MISSING_FMA; }
-                let yv = (a2 >> 8) & 255u32;
-                if yv >= 32u32 || (def_mask & (1u32 << yv)) == 0u32 { return VPLAN_ERR_UNDEF_VREG; }
+            if kind == VEC_PLAN_PRED_COUNT {
+                let psc = (a1 >> 8) & 3u32;
+                if vp_vscale_get(vscales, sv) != psc { return VPLAN_ERR_BAD_SCALE; }
+            } else {
+                let rsc = (a1 >> 16) & 3u32;
+                if (a1 & 255u32) == VEC_RED_DOT || (a1 & 255u32) == VEC_RED_DOT_SUB {
+                    if !target_profile_has_fma(prof) { return VPLAN_ERR_MISSING_FMA; }
+                    let yv = (a2 >> 8) & 255u32;
+                    if yv >= 32u32 || (def_mask & (1u32 << yv)) == 0u32 { return VPLAN_ERR_UNDEF_VREG; }
+                    if vp_vscale_get(vscales, sv) != rsc || vp_vscale_get(vscales, yv) != rsc { return VPLAN_ERR_BAD_SCALE; }
+                } else if vp_vscale_get(vscales, sv) != rsc {
+                    return VPLAN_ERR_BAD_SCALE;
+                }
             }
         } else if kind == VEC_PLAN_IDIOM {
             if family != VPK_IDIOM { return VPLAN_ERR_BAD_FAMILY; }

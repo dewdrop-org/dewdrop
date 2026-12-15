@@ -186,19 +186,16 @@ fn tcp_listen(socket: Address, ip: U32, port: U32, backlog: U32) -> Bool {
 fn tcp_accept(listener: Address, peer: Address) -> Bool {
     if linux_net_load_u32(listener + 4) != 0 { return false; }
     let fd = raw_load32(listener);
-    let scratch = linux_net_scratch();
     while true {
+        if net_is_closing(listener) { return false; }
         // SOCK_CLOEXEC | SOCK_NONBLOCK
         let result = linux_net_accept(fd, 0, 0, 526336);
         if result == 18446744073709551612u64 { continue; } // -EINTR
         if result == 18446744073709551605u64 {
-            // -EAGAIN / -EWOULDBLOCK: wait until a pending connection is ready.
-            linux_net_pollfd(scratch, fd, 1);
-            var ready = linux_net_ppoll(scratch, 1, 0, 0, 0);
-            while ready == 18446744073709551612u64 {
-                ready = linux_net_ppoll(scratch, 1, 0, 0, 0);
+            // -EAGAIN / -EWOULDBLOCK: wait in bounded slices so ds_tcp_close wakes promptly.
+            if linux_net_wait_closing(listener, 1, 0, 18446744073709551615u64, true) < 0 {
+                return false;
             }
-            if ready != 1 { return false; }
             continue;
         }
         if result > 2147483647 { return false; }
@@ -227,7 +224,7 @@ fn linux_timeout_ns(timeout_ms: U32) -> U64 {
 }
 
 fn linux_tcp_read_deadline(socket: Address, out: Address, count: U32, deadline_ns: U64) -> U32 {
-    if linux_net_load_u32(socket + 4) == 0 { return 4294967295u32; }
+    if (linux_net_load_u32(socket + 4) & 3u32) != 1u32 { return 4294967295u32; }
     let fd = raw_load32(socket);
     let scratch = linux_net_scratch();
     let extent = u32_pair(count, 0);
@@ -241,8 +238,10 @@ fn linux_tcp_read_deadline(socket: Address, out: Address, count: U32, deadline_n
     var spins = 0u32;
     while true {
         if !linux_net_wait_deadline(scratch, fd, 1, limit_ns) { return 4294967295u32; }
-        var result = linux_net_read(fd, out, extent);
-        while result == 18446744073709551612u64 { result = linux_net_read(fd, out, extent); }
+        var result = linux_net_recvfrom(fd, out, extent, 64, 0, 0); // MSG_DONTWAIT
+        while result == 18446744073709551612u64 {
+            result = linux_net_recvfrom(fd, out, extent, 64, 0, 0);
+        }
         if result == 18446744073709551605u64 {
             spins = spins + 1;
             if limit_ns == 18446744073709551615u64 && spins >= 16 { return 4294967295u32; }
@@ -259,7 +258,7 @@ fn tcp_read(socket: Address, out: Address, count: U32) -> U32 {
 }
 
 fn linux_tcp_write_deadline(socket: Address, input: Address, count: U32, deadline_ns: U64) -> U32 {
-    if linux_net_load_u32(socket + 4) == 0 { return 4294967295u32; }
+    if (linux_net_load_u32(socket + 4) & 3u32) != 1u32 { return 4294967295u32; }
     let fd = raw_load32(socket);
     let scratch = linux_net_scratch();
     let extent = u32_pair(count, 0);
@@ -273,9 +272,9 @@ fn linux_tcp_write_deadline(socket: Address, input: Address, count: U32, deadlin
     var spins = 0u32;
     while true {
         if !linux_net_wait_deadline(scratch, fd, 4, limit_ns) { return 4294967295u32; }
-        var result = linux_net_send(fd, input, extent, 16384, 0, 0); // MSG_NOSIGNAL
+        var result = linux_net_send(fd, input, extent, 16448, 0, 0); // MSG_NOSIGNAL | MSG_DONTWAIT
         while result == 18446744073709551612u64 {
-            result = linux_net_send(fd, input, extent, 16384, 0, 0);
+            result = linux_net_send(fd, input, extent, 16448, 0, 0);
         }
         if result == 18446744073709551605u64 {
             spins = spins + 1;
@@ -757,6 +756,42 @@ fn linux_net_wait_budget(scratch: Address, fd: U32, events: U32, timeout_ms: U32
     linux_net_wait(scratch, fd, events, linux_timeout_sec(timeout_ms), linux_timeout_ns(timeout_ms))
 }
 
+// Wait on `row`'s descriptor for `events` in bounded <=50ms slices, aborting promptly
+// with -6 if `row` enters closing state (`(net_load_meta(row) & 3) == 3`).
+// Returns 1 when ready, -4 on timeout, -6 when closing, or mapped Linux error (< 0).
+fn linux_net_wait_closing(row: Address, events: U32, timeout_ms: U32, deadline_ns: U64, infinite: Bool) -> I32 {
+    let fd = raw_load32(row);
+    let scratch = linux_net_scratch();
+    let ts = scratch + 8;
+    var fallback_rem_ms = if infinite { 0u32 } else if timeout_ms == 0 { 30000u32 } else { timeout_ms };
+    while true {
+        if net_is_closing(row) { return -6; }
+        var slice_ns = 50000000u64; // 50 ms
+        if !infinite {
+            if deadline_ns != 18446744073709551615u64 {
+                let now = ds_monotonic_nanos();
+                if now == 18446744073709551615u64 || now >= deadline_ns { return -4; }
+                let rem = deadline_ns - now;
+                if rem < slice_ns { slice_ns = rem; }
+            } else {
+                if fallback_rem_ms == 0 { return -4; }
+                let step_ms = if fallback_rem_ms < 50u32 { fallback_rem_ms } else { 50u32 };
+                slice_ns = u32_pair(step_ms, 0) * 1000000u64;
+                fallback_rem_ms = fallback_rem_ms - step_ms;
+            }
+        }
+        linux_net_pollfd(scratch, fd, events);
+        raw_store64(ts, 0);
+        raw_store64(ts + 8, slice_ns);
+        let ready = linux_net_ppoll(scratch, 1, ts, 0, 0);
+        if ready == 1 { return if net_is_closing(row) { -6 } else { 1 }; }
+        if ready == 0 || ready == 18446744073709551612u64 { continue; }
+        if linux_is_err(ready) { return linux_errno_to_io(ready); }
+        return -6;
+    }
+    -4
+}
+
 fn net_plat_tcp_listen(row: Address, addr: Address, backlog: U32) -> I32 {
     let family = raw_load32(addr);
     let res = linux_open_sock_family(family, 2049); // SOCK_STREAM | SOCK_NONBLOCK
@@ -792,12 +827,15 @@ fn net_plat_tcp_accept(listener: Address, peer: Address, peer_out: Address) -> I
     let deadline_ns = if read_ms > 0 { linux_net_deadline_from_ms(read_ms) } else { 18446744073709551615u64 };
     var spins = 0u32;
     while true {
+        if net_is_closing(listener) { return -6; }
         if read_ms > 0 {
-            if !linux_net_wait_budget(scratch, fd, 1, read_ms, deadline_ns) { return -4; } // TimedOut
+            let w = linux_net_wait_closing(listener, 1, read_ms, deadline_ns, false);
+            if w < 0 { return w; }
         }
         raw_store32(len_ptr, 28);
         var res = linux_net_accept(fd, scratch, len_ptr, 524288);
         while res == 18446744073709551612u64 {
+            if net_is_closing(listener) { return -6; }
             raw_store32(len_ptr, 28);
             res = linux_net_accept(fd, scratch, len_ptr, 524288);
         }
@@ -808,13 +846,8 @@ fn net_plat_tcp_accept(listener: Address, peer: Address, peer_out: Address) -> I
                 if deadline_ns == 18446744073709551615u64 && spins >= 16 { return -4; }
                 continue;
             }
-            linux_net_pollfd(scratch, fd, 1);
-            var ready = linux_net_ppoll(scratch, 1, 0, 0, 0);
-            while ready == 18446744073709551612u64 {
-                ready = linux_net_ppoll(scratch, 1, 0, 0, 0);
-            }
-            if linux_is_err(ready) { return linux_errno_to_io(ready); }
-            if ready != 1 { return -6; }
+            let w = linux_net_wait_closing(listener, 1, 0, 18446744073709551615u64, true);
+            if w < 0 { return w; }
             continue;
         }
         if linux_is_err(res) { return linux_errno_to_io(res); }
@@ -827,10 +860,12 @@ fn net_plat_tcp_accept(listener: Address, peer: Address, peer_out: Address) -> I
 }
 
 fn net_plat_tcp_shutdown(row: Address, how: U32) -> I32 {
+    if (linux_net_load_u32(row + 4) & 3u32) != 1u32 { return -12; }
     linux_errno_to_io(linux_net_shutdown(raw_load32(row), how))
 }
 
 fn net_plat_tcp_set_nodelay(row: Address, enabled: Bool) -> I32 {
+    if (linux_net_load_u32(row + 4) & 3u32) != 1u32 { return -12; }
     let opt = linux_net_scratch();
     raw_store32(opt, if enabled { 1u32 } else { 0u32 });
     linux_errno_to_io(linux_net_setsockopt(raw_load32(row), 6, 1, opt, 4)) // IPPROTO_TCP, TCP_NODELAY
@@ -843,7 +878,7 @@ fn net_plat_set_timeout(row: Address, read_ms: U32, write_ms: U32) -> I32 {
 }
 
 fn net_plat_tcp_read(row: Address, out: Address, count: U32) -> I32 {
-    if (linux_net_load_u32(row + 4) & 1) == 0 { return -12; }
+    if (linux_net_load_u32(row + 4) & 3u32) != 1u32 { return -12; }
     let fd = raw_load32(row);
     let timeout_ms = linux_net_load_u32(row + 48);
     let scratch = linux_net_scratch();
@@ -871,7 +906,7 @@ fn net_plat_tcp_read(row: Address, out: Address, count: U32) -> I32 {
 }
 
 fn net_plat_tcp_write(row: Address, input: Address, count: U32) -> I32 {
-    if (linux_net_load_u32(row + 4) & 1) == 0 { return -12; }
+    if (linux_net_load_u32(row + 4) & 3u32) != 1u32 { return -12; }
     let fd = raw_load32(row);
     let timeout_ms = linux_net_load_u32(row + 52);
     let scratch = linux_net_scratch();
@@ -958,7 +993,8 @@ fn net_plat_udp_send_to(row: Address, data: Address, count: U32, addr: Address) 
     let deadline_ns = linux_net_deadline_from_ms(timeout_ms);
     var spins = 0u32;
     while true {
-        if !linux_net_wait_budget(scratch, fd, 4, timeout_ms, deadline_ns) { return -4; }
+        let w = linux_net_wait_closing(row, 4, timeout_ms, deadline_ns, false);
+        if w < 0 { return w; }
         var sa = 0u64;
         var sa_len = 0u32;
         if addr != 0 {
@@ -967,6 +1003,7 @@ fn net_plat_udp_send_to(row: Address, data: Address, count: U32, addr: Address) 
         }
         var res = linux_net_send(fd, data, extent, 16448, sa, sa_len); // MSG_NOSIGNAL | MSG_DONTWAIT
         while res == 18446744073709551612u64 {
+            if net_is_closing(row) { return -6; }
             res = linux_net_send(fd, data, extent, 16448, sa, sa_len);
         }
         if res == 18446744073709551605u64 {
@@ -992,10 +1029,12 @@ fn net_plat_udp_recv_from(row: Address, out: Address, max_bytes: U32, addr_out: 
     let deadline_ns = linux_net_deadline_from_ms(timeout_ms);
     var spins = 0u32;
     while true {
-        if !linux_net_wait_budget(scratch, fd, 1, timeout_ms, deadline_ns) { return -4; }
+        let w = linux_net_wait_closing(row, 1, timeout_ms, deadline_ns, false);
+        if w < 0 { return w; }
         if len_ptr != 0 { raw_store32(len_ptr, 28); }
         var res = linux_net_recvfrom(fd, out, extent, 64, sa, len_ptr); // MSG_DONTWAIT
         while res == 18446744073709551612u64 {
+            if net_is_closing(row) { return -6; }
             if len_ptr != 0 { raw_store32(len_ptr, 28); }
             res = linux_net_recvfrom(fd, out, extent, 64, sa, len_ptr);
         }

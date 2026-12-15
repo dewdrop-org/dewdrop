@@ -323,6 +323,18 @@ fn scalar_mem_flags(module: Words, ty: U32, extra: U32) -> U32 {
     U32_MAX
 }
 
+fn promoted_scalar_flags(module: Words, vty: U32) -> U32 {
+    let mflags = scalar_mem_flags(module, vty, 0);
+    if mflags == U32_MAX { return 1u32 | 1073741824u32; }
+    let raw_ty = repr_type(module, vty);
+    let load_ty = if fnptr_type(raw_ty) || (nominal_type(raw_ty) && shape_is_niche_zero(module, raw_ty - 16384)) {
+        target_usize_type(module)
+    } else {
+        raw_ty
+    };
+    1u32 | 1073741824u32 | 268435456u32 | ((mflags & 31u32) << 1) | ((load_ty & 32767u32) << 6)
+}
+
 // Lower a typed read of `ty` from `addr` (USize). Supports scalars, transparent
 // newtypes, niche Option<NonNull<T>>, fnptrs, and @repr(C)/packed inline structs.
 recursive fn emit_typed_mem_read(module: Words, tape: Words, caller: U32, addr: U32, ty: U32, extra: U32) -> U32 {
@@ -349,13 +361,15 @@ recursive fn emit_typed_mem_read(module: Words, tape: Words, caller: U32, addr: 
         let shape = eff - TY_NOMINAL_BASE;
         let entry = ensure_native_shape_layout(module, shape, 0);
         if entry == 0 || aggregate_words(module, eff) == 0 { return 0; }
-        let field_extra = if shape_repr_mode(module, shape) == 2 { extra | 64u32 } else { extra };
+        let lay_align = module[entry + 2];
+        let field_extra = if shape_repr_mode(module, shape) == 2 || lay_align < 4 { extra | 64u32 } else { extra };
         use_runtime(module, caller, 64);
         let owner = constructor_owner(tape, module, shape);
         let usize_ty = target_usize_type(module);
         if shape_is_union(module, shape) {
             let total_sz = module[entry + 1];
             let words = aggregate_words(module, eff);
+            if words * 4 < total_sz { return 0; }
             tape[owner] = OP_OBJECT_ALLOC;
             tape[owner + 1] = aggregate_layout(module, eff);
             tape[owner + 2] = 0;
@@ -432,11 +446,13 @@ recursive fn emit_typed_mem_write(module: Words, tape: Words, caller: U32, addr:
         let shape = eff - TY_NOMINAL_BASE;
         let entry = ensure_native_shape_layout(module, shape, 0);
         if entry == 0 { return false; }
-        let field_extra = if shape_repr_mode(module, shape) == 2 { extra | 64u32 } else { extra };
+        let lay_align = module[entry + 2];
+        let field_extra = if shape_repr_mode(module, shape) == 2 || lay_align < 4 { extra | 64u32 } else { extra };
         let usize_ty = target_usize_type(module);
         if shape_is_union(module, shape) {
             let total_sz = module[entry + 1];
             let words = aggregate_words(module, eff);
+            if words * 4 < total_sz { return false; }
             let src = rebrand_value(tape, val, eff);
             use_runtime(module, caller, 512);
             var wi = 0u32;
@@ -833,7 +849,7 @@ fn ptr_plain_call(bounds: U64, kind: U32, nesting: U32, module: Words, caller: U
                 } else {
                     tape[binding + 3] = slot_addr;
                 }
-                tape[binding + 6] = 1u32 | 1073741824u32 | (if is_scalar_mem { 268435456u32 } else { 0u32 });
+                tape[binding + 6] = promoted_scalar_flags(module, vty);
                 return u32_pair(slot_addr, u32_high(close));
             }
             // Read-only `addr_of`: materialize a stack copy and store current value.
@@ -848,6 +864,7 @@ fn ptr_plain_call(bounds: U64, kind: U32, nesting: U32, module: Words, caller: U
         if decl != 0 && module[decl + MOD_FN_KIND] == MOD_KIND_STATIC {
             if kind == 11 && (module[decl + 15] & 1) == 0 { return expression_error(u32_low(name)); }
             if !target_is_64bit(module) {
+                if (module[decl + 14] & 4u32) != 0 { return expression_error(u32_low(name)); }
                 wasm_mark_host_stack(module);
                 module[decl + 14] = module[decl + 14] | 3u32; // bit 0=reachable, bit 1=address-taken in linear memory
             } else {
@@ -1046,12 +1063,16 @@ fn ptr_plain_call(bounds: U64, kind: U32, nesting: U32, module: Words, caller: U
             if decl == 0 || module[decl + MOD_FN_KIND] != MOD_KIND_STATIC { return expression_error(u32_low(name)); }
             let sty = module[decl + 18];
             if !is_wasm_global_scalar(module, sty) { return expression_error(u32_low(name)); }
+            if !target_is_64bit(module) && ((module[decl + 14] & 2u32) != 0 || module[decl + MOD_FN_STATE] == STATIC_STATE_BLOB) {
+                return expression_error(u32_low(name));
+            }
+            let gflag = if target_is_64bit(module) { 1u32 } else { 5u32 };
             let sflags = module[decl + 15];
             if kind == 48 {
                 if (sflags & 8) != 0 || ((sflags & 1) != 0 && !in_unsafe_context(module)) { return expression_error(u32_low(name)); }
                 let close = scan_range(u32_high(name), limit);
                 if token_tag(close) != 41 { return expression_error(u32_low(close)); }
-                module[decl + 14] = 1;
+                module[decl + 14] = module[decl + 14] | gflag;
                 tape[6] = tape[6] | 16384u32;
                 return u32_pair(value_node(tape, OP_WASM_GLOBAL_GET, decl, 0, sty), u32_high(close));
             }
@@ -1063,7 +1084,7 @@ fn ptr_plain_call(bounds: U64, kind: U32, nesting: U32, module: Words, caller: U
             if u32_low(val) <= 1 || tape[u32_low(val) + 6] != sty { return expression_error(u32_high(c1)); }
             let close = scan_range(u32_high(val), limit);
             if token_tag(close) != 41 { return expression_error(u32_low(close)); }
-            module[decl + 14] = 1;
+            module[decl + 14] = module[decl + 14] | gflag;
             tape[6] = tape[6] | 16384u32;
             value_node(tape, OP_WASM_GLOBAL_SET, decl, effect_args1(tape, u32_low(val)), 10);
             return u32_pair(constant_node(tape, 10, 0u64), u32_high(close));

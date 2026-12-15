@@ -9,9 +9,10 @@
 #define M_PI_4     0.78539816339744830962
 #define M_SQRT2    1.41421356237309504880
 
-#define HUGE_VAL   (1e308 * 1e308)
-#define INFINITY   ((float)(1e308 * 1e308))
-#define NAN        ((float)(0.0 / 0.0))
+#define HUGE_VAL   __builtin_huge_val()
+#define HUGE_VALF  __builtin_huge_valf()
+#define INFINITY   __builtin_inff()
+#define NAN        __builtin_nanf("")
 
 double fabs(double x);
 double sqrt(double x);

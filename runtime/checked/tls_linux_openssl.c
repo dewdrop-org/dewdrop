@@ -308,9 +308,20 @@ int32_t dd_tls_prov_write(uint64_t handle, uint64_t in_addr, uint32_t count) {
 int32_t dd_tls_prov_shutdown(uint64_t handle) {
     DewTlsConn *conn = (DewTlsConn *)(uintptr_t)handle;
     if (!conn || !conn->ssl) return -12;
+    int rc, err;
+    for (;;) {
+        ERR_clear_error();
+        errno = 0;
+        rc = SSL_shutdown(conn->ssl);
+        if (rc >= 0) return 0;
+        err = SSL_get_error(conn->ssl, rc);
+        if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
+        break;
+    }
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) return -4;
+    if (err == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK)) return -4;
     ERR_clear_error();
-    int rc = SSL_shutdown(conn->ssl);
-    return rc >= 0 ? 0 : -17;
+    return -17;
 }
 
 int32_t dd_tls_prov_alpn(uint64_t handle, uint64_t out_addr, uint32_t max_len) {

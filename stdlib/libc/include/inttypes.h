@@ -112,8 +112,15 @@ typedef struct {
 #define SCNxMAX __PRI64_PREFIX "x"
 #define SCNxPTR __PRIPTR_PREFIX "x"
 
-intmax_t imaxabs(intmax_t j);
-imaxdiv_t imaxdiv(intmax_t numer, intmax_t denom);
+static inline intmax_t imaxabs(intmax_t j) {
+    return j < 0 ? -j : j;
+}
+static inline imaxdiv_t imaxdiv(intmax_t numer, intmax_t denom) {
+    imaxdiv_t r;
+    r.quot = numer / denom;
+    r.rem = numer % denom;
+    return r;
+}
 intmax_t strtoimax(const char *nptr, char **endptr, int base);
 uintmax_t strtoumax(const char *nptr, char **endptr, int base);
 

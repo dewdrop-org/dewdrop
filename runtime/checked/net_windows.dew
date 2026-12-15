@@ -152,6 +152,51 @@ fn win_net_wait_ms(scratch: Address, s: U64, events: U32, timeout_ms: U32) -> I3
     if rc > 0 { 0 } else if rc == 0 { -4 } else { wsa_last_io_err() }
 }
 
+fn win_net_deadline_from_ms(timeout_ms: U32) -> U64 {
+    let ms = if timeout_ms == 0 { 30000u32 } else if timeout_ms > 2147483647u32 { 2147483647u32 } else { timeout_ms };
+    let dur = u32_pair(ms, 0) * 1000000u64;
+    let now = ds_monotonic_nanos();
+    if now == 18446744073709551615u64 { return 18446744073709551615u64; }
+    if now > 18446744073709551615u64 - dur { 18446744073709551615u64 } else { now + dur }
+}
+
+// Wait on `row`'s socket for `events` in bounded <=50ms slices, aborting promptly
+// with -6 if `row` enters closing state (`(net_load_meta(row) & 3) == 3`).
+// Returns 0 when ready, -4 on timeout, -6 when closing, or mapped WSA error (< 0).
+fn win_net_wait_closing(row: Address, events: U32, timeout_ms: U32, deadline_ns: U64, infinite: Bool) -> I32 {
+    let s = raw_load64(row);
+    let scratch = win_net_scratch();
+    var fallback_rem_ms = if infinite { 0u32 } else if timeout_ms == 0 { 30000u32 } else { timeout_ms };
+    while true {
+        if net_is_closing(row) { return -6; }
+        var step_ms = 50u32;
+        if !infinite {
+            if deadline_ns != 18446744073709551615u64 {
+                let now = ds_monotonic_nanos();
+                if now == 18446744073709551615u64 || now >= deadline_ns { return -4; }
+                let rem_ns = deadline_ns - now;
+                if rem_ns < 50000000u64 {
+                    step_ms = divide_nonzero(u32_low(rem_ns), 1000000);
+                    if step_ms == 0 { step_ms = 1; }
+                }
+            } else {
+                if fallback_rem_ms == 0 { return -4; }
+                step_ms = if fallback_rem_ms < 50u32 { fallback_rem_ms } else { 50u32 };
+                fallback_rem_ms = fallback_rem_ms - step_ms;
+            }
+        }
+        raw_store64(scratch, s);
+        raw_store16(scratch + 8, events);
+        raw_store16(scratch + 10, 0);
+        raw_store32(scratch + 12, 0);
+        let rc = wsa_poll(scratch, 1u32, net_i32_from_bits(step_ms));
+        if rc > 0 { return if net_is_closing(row) { -6 } else { 0 }; }
+        if rc == 0 { continue; }
+        return wsa_last_io_err();
+    }
+    -4
+}
+
 fn win_net_complete_connect(s: U64) -> Bool {
     let scratch = win_net_scratch();
     if win_net_wait_ms(scratch, s, 16u32, 30000u32) != 0 { return false; }
@@ -197,6 +242,7 @@ fn tcp_listen(socket: Address, ip: U32, port: U32, backlog: U32) -> Bool {
     if !win_net_ensure_wsa() { return false; }
     let s = wsa_socket(2u32, 1u32, 6u32);
     if s == 18446744073709551615u64 { return false; }
+    win_net_set_nonblock(s, true);
     let scratch = win_net_scratch();
     raw_store32(scratch + 32, 1);
     let _ = wsa_setsockopt(s, 65535u32, 4u32, scratch + 32, 4u32); // SO_REUSEADDR
@@ -213,12 +259,24 @@ fn tcp_listen(socket: Address, ip: U32, port: U32, backlog: U32) -> Bool {
 fn tcp_accept(listener: Address, peer: Address) -> Bool {
     if win_net_load_u32(listener + 8) != 0 { return false; }
     let s = raw_load64(listener);
-    let accepted = wsa_accept(s, 0, 0);
-    if accepted == 18446744073709551615u64 { return false; }
-    win_net_set_nonblock(accepted, true);
-    raw_store64(peer, accepted);
-    raw_store32(peer + 8, 1);
-    true
+    while true {
+        if net_is_closing(listener) { return false; }
+        let accepted = wsa_accept(s, 0, 0);
+        if accepted == 18446744073709551615u64 {
+            if wsa_last_error() == 10035 {
+                if win_net_wait_closing(listener, 256u32, 0u32, 18446744073709551615u64, true) != 0 {
+                    return false;
+                }
+                continue;
+            }
+            return false;
+        }
+        win_net_set_nonblock(accepted, true);
+        raw_store64(peer, accepted);
+        raw_store32(peer + 8, 1);
+        return true;
+    }
+    false
 }
 
 fn tcp_port(socket: Address) -> U32 {
@@ -229,7 +287,7 @@ fn tcp_port(socket: Address) -> U32 {
 }
 
 fn tcp_read(socket: Address, out: Address, count: U32) -> U32 {
-    if win_net_load_u32(socket + 8) == 0 { return 4294967295u32; }
+    if (win_net_load_u32(socket + 8) & 3u32) != 1u32 { return 4294967295u32; }
     let s = raw_load64(socket);
     let scratch = win_net_scratch();
     let req = if count > 2147483647u32 { 2147483647u32 } else { count };
@@ -251,7 +309,7 @@ fn tcp_read(socket: Address, out: Address, count: U32) -> U32 {
 }
 
 fn tcp_write(socket: Address, input: Address, count: U32) -> U32 {
-    if win_net_load_u32(socket + 8) == 0 { return 4294967295u32; }
+    if (win_net_load_u32(socket + 8) & 3u32) != 1u32 { return 4294967295u32; }
     let s = raw_load64(socket);
     let scratch = win_net_scratch();
     let req = if count > 2147483647u32 { 2147483647u32 } else { count };
@@ -344,6 +402,7 @@ fn net_plat_tcp_listen(row: Address, addr: Address, backlog: U32) -> I32 {
     let family = raw_load32(addr);
     let s = win_open_sock_family(family, 1u32, 6u32);
     if s == 18446744073709551615u64 { return wsa_last_io_err(); }
+    win_net_set_nonblock(s, true);
     let scratch = win_net_scratch();
     raw_store32(scratch + 32, 1);
     let _ = wsa_setsockopt(s, 65535u32, 4u32, scratch + 32, 4u32); // SO_REUSEADDR
@@ -369,25 +428,46 @@ fn net_plat_tcp_accept(listener: Address, peer: Address, peer_out: Address) -> I
     let s = raw_load64(listener);
     let read_ms = win_net_load_u32(listener + 48);
     let scratch = win_net_scratch();
-    if read_ms > 0 {
-        let w = win_net_wait_ms(scratch, s, 256u32, read_ms);
-        if w != 0 { return w; }
-    }
     let len_ptr = scratch + 32;
-    raw_store32(len_ptr, 28);
-    let accepted = wsa_accept(s, scratch, len_ptr);
-    if accepted == 18446744073709551615u64 { return wsa_last_io_err(); }
-    let _ = win_decode_sockaddr(scratch, raw_load32(len_ptr), peer_out);
-    raw_store64(peer, accepted);
-    raw_store32(peer + 8, 1 | (listener_flags & 4));
-    0
+    let deadline_ns = if read_ms > 0 { win_net_deadline_from_ms(read_ms) } else { 18446744073709551615u64 };
+    var spins = 0u32;
+    while true {
+        if net_is_closing(listener) { return -6; }
+        if read_ms > 0 {
+            let w = win_net_wait_closing(listener, 256u32, read_ms, deadline_ns, false);
+            if w != 0 { return w; }
+        }
+        raw_store32(len_ptr, 28);
+        let accepted = wsa_accept(s, scratch, len_ptr);
+        if accepted == 18446744073709551615u64 {
+            if wsa_last_error() == 10035 { // WSAEWOULDBLOCK
+                if read_ms > 0 {
+                    spins = spins + 1;
+                    if deadline_ns == 18446744073709551615u64 && spins >= 16 { return -4; }
+                    continue;
+                }
+                let w = win_net_wait_closing(listener, 256u32, 0u32, 18446744073709551615u64, true);
+                if w != 0 { return w; }
+                continue;
+            }
+            return wsa_last_io_err();
+        }
+        let _ = win_decode_sockaddr(scratch, raw_load32(len_ptr), peer_out);
+        win_net_set_nonblock(accepted, false);
+        raw_store64(peer, accepted);
+        raw_store32(peer + 8, 1 | (listener_flags & 4));
+        return 0;
+    }
+    -6
 }
 
 fn net_plat_tcp_shutdown(row: Address, how: U32) -> I32 {
+    if (win_net_load_u32(row + 8) & 3u32) != 1u32 { return -12; }
     if wsa_shutdown(raw_load64(row), how) != 0 { wsa_last_io_err() } else { 0 }
 }
 
 fn net_plat_tcp_set_nodelay(row: Address, enabled: Bool) -> I32 {
+    if (win_net_load_u32(row + 8) & 3u32) != 1u32 { return -12; }
     let opt = win_net_scratch();
     raw_store32(opt, if enabled { 1u32 } else { 0u32 });
     if wsa_setsockopt(raw_load64(row), 6u32, 1u32, opt, 4u32) != 0 { wsa_last_io_err() } else { 0 }
@@ -410,7 +490,7 @@ fn net_plat_set_timeout(row: Address, read_ms: U32, write_ms: U32) -> I32 {
 }
 
 fn net_plat_tcp_read(row: Address, out: Address, count: U32) -> I32 {
-    if (win_net_load_u32(row + 8) & 1) == 0 { return -12; }
+    if (win_net_load_u32(row + 8) & 3u32) != 1u32 { return -12; }
     let s = raw_load64(row);
     let timeout_ms = win_net_load_u32(row + 48);
     let scratch = win_net_scratch();
@@ -423,7 +503,7 @@ fn net_plat_tcp_read(row: Address, out: Address, count: U32) -> I32 {
 }
 
 fn net_plat_tcp_write(row: Address, input: Address, count: U32) -> I32 {
-    if (win_net_load_u32(row + 8) & 1) == 0 { return -12; }
+    if (win_net_load_u32(row + 8) & 3u32) != 1u32 { return -12; }
     let s = raw_load64(row);
     let timeout_ms = win_net_load_u32(row + 52);
     let scratch = win_net_scratch();
@@ -457,6 +537,7 @@ fn net_plat_udp_bind(row: Address, addr: Address) -> I32 {
     let family = raw_load32(addr);
     let s = win_open_sock_family(family, 2u32, 17u32); // SOCK_DGRAM, IPPROTO_UDP
     if s == 18446744073709551615u64 { return wsa_last_io_err(); }
+    win_net_set_nonblock(s, true);
     let sa = win_net_scratch();
     let sa_len = win_encode_sockaddr(addr, sa);
     if wsa_bind(s, sa, sa_len) != 0 {
@@ -486,21 +567,33 @@ fn net_plat_udp_send_to(row: Address, data: Address, count: U32, addr: Address) 
     let s = raw_load64(row);
     let timeout_ms = win_net_load_u32(row + 52);
     let scratch = win_net_scratch();
-    let w = win_net_wait_ms(scratch, s, 16u32, timeout_ms);
-    if w != 0 { return w; }
-    var sa = 0u64;
-    var sa_len = 0u32;
-    if addr != 0 {
-        sa = scratch;
-        sa_len = win_encode_sockaddr(addr, sa);
+    let deadline_ns = win_net_deadline_from_ms(timeout_ms);
+    var spins = 0u32;
+    while true {
+        let w = win_net_wait_closing(row, 16u32, timeout_ms, deadline_ns, false);
+        if w != 0 { return w; }
+        var sa = 0u64;
+        var sa_len = 0u32;
+        if addr != 0 {
+            sa = scratch;
+            sa_len = win_encode_sockaddr(addr, sa);
+        }
+        let res = if addr != 0 {
+            wsa_sendto(s, data, count, 0u32, sa, sa_len)
+        } else {
+            wsa_send(s, data, count, 0u32)
+        };
+        if res < 0 {
+            if wsa_last_error() == 10035 {
+                spins = spins + 1;
+                if deadline_ns == 18446744073709551615u64 && spins >= 16 { return -4; }
+                continue;
+            }
+            return wsa_last_io_err();
+        }
+        return res;
     }
-    let res = if addr != 0 {
-        wsa_sendto(s, data, count, 0u32, sa, sa_len)
-    } else {
-        wsa_send(s, data, count, 0u32)
-    };
-    if res < 0 { return wsa_last_io_err(); }
-    res
+    -4
 }
 
 fn net_plat_udp_recv_from(row: Address, out: Address, max_bytes: U32, addr_out: Address) -> I32 {
@@ -508,19 +601,31 @@ fn net_plat_udp_recv_from(row: Address, out: Address, max_bytes: U32, addr_out: 
     let s = raw_load64(row);
     let timeout_ms = win_net_load_u32(row + 48);
     let scratch = win_net_scratch();
-    let w = win_net_wait_ms(scratch, s, 256u32, timeout_ms);
-    if w != 0 { return w; }
     let sa = if addr_out != 0 { scratch } else { 0u64 };
     let len_ptr = if addr_out != 0 { scratch + 32 } else { 0u64 };
-    if len_ptr != 0 { raw_store32(len_ptr, 28); }
-    let res = if addr_out != 0 {
-        wsa_recvfrom(s, out, max_bytes, 0u32, sa, len_ptr)
-    } else {
-        wsa_recv(s, out, max_bytes, 0u32)
-    };
-    if res < 0 { return wsa_last_io_err(); }
-    if addr_out != 0 {
-        let _ = win_decode_sockaddr(sa, raw_load32(len_ptr), addr_out);
+    let deadline_ns = win_net_deadline_from_ms(timeout_ms);
+    var spins = 0u32;
+    while true {
+        let w = win_net_wait_closing(row, 256u32, timeout_ms, deadline_ns, false);
+        if w != 0 { return w; }
+        if len_ptr != 0 { raw_store32(len_ptr, 28); }
+        let res = if addr_out != 0 {
+            wsa_recvfrom(s, out, max_bytes, 0u32, sa, len_ptr)
+        } else {
+            wsa_recv(s, out, max_bytes, 0u32)
+        };
+        if res < 0 {
+            if wsa_last_error() == 10035 {
+                spins = spins + 1;
+                if deadline_ns == 18446744073709551615u64 && spins >= 16 { return -4; }
+                continue;
+            }
+            return wsa_last_io_err();
+        }
+        if addr_out != 0 {
+            let _ = win_decode_sockaddr(sa, raw_load32(len_ptr), addr_out);
+        }
+        return res;
     }
-    res
+    -4
 }

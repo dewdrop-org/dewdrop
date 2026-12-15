@@ -27,6 +27,24 @@ extern "rt" {
 //   fd >= 3 = index `fd - 3` in LIBC_FD_HANDLES[0..63] storing Dew `ds_fs_*` handle (0 = unused).
 static mut LIBC_FD_HANDLES: [U32; 64] = zeroed
 static mut LIBC_FD_FLAGS: [U32; 64] = zeroed
+// Persistent stdin spill buffer so short `read(0, ...)` calls never discard buffered bytes.
+local static mut LIBC_STDIN_RAW_BUF: [U8; 4096] = zeroed
+local static mut LIBC_STDIN_RAW_POS: U32 = 0u32
+local static mut LIBC_STDIN_RAW_LEN: U32 = 0u32
+
+local fn libc_io_err_to_errno(code: I64) -> I32 {
+    if code == -1i64 { return LIBC_ENOENT; }
+    if code == -2i64 { return LIBC_EACCES; }
+    if code == -3i64 { return LIBC_EAGAIN; }
+    if code == -6i64 { return LIBC_EINVAL; }
+    if code == -8i64 { return LIBC_EMFILE; }
+    if code == -13i64 { return LIBC_EEXIST; }
+    if code == -14i64 { return LIBC_EISDIR; }
+    if code == -15i64 { return LIBC_ENOTDIR; }
+    if code == -16i64 { return LIBC_ENOTEMPTY; }
+    if code == -18i64 { return LIBC_ENOSYS; }
+    LIBC_EIO
+}
 
 pub fn libc_fd_get_handle(fd: I32) -> U32 {
     if fd < 3i32 || fd >= 67i32 { return 0u32; }
@@ -85,7 +103,7 @@ pub fn open(pathname: USize, flags: I32, ...) -> I32 {
 
     let res = libc_rt_fs_open_file(0u32, &path, dew_flags);
     if res < 0i64 {
-        libc_set_errno(LIBC_ENOENT);
+        libc_set_errno(libc_io_err_to_errno(res));
         return -1i32;
     }
     let handle = u32_low(libc_u64_i64(res));
@@ -117,20 +135,67 @@ pub fn read(fd: I32, buf: USize, count: USize) -> ISize {
         return -1isize;
     }
     let cap: U32 = if count > 65536usize { 65536u32 } else { u32_from_usize_trunc(count) };
-    let tmp: Array<U8> = [];
-    var rc: I32 = 0i32;
     if fd == 0i32 {
+        let sbuf = addr_of_mut(LIBC_STDIN_RAW_BUF);
+        let pos = unsafe { raw_read::<U32>(addr_of_mut(LIBC_STDIN_RAW_POS)) };
+        let len = unsafe { raw_read::<U32>(addr_of_mut(LIBC_STDIN_RAW_LEN)) };
+        if pos < len {
+            let avail = len - pos;
+            let take = if cap < avail { cap } else { avail };
+            var i: U32 = 0u32;
+            while i < take {
+                let b = unsafe { raw_read::<U8>(sbuf + usize_from_u32(pos + i)) };
+                unsafe { raw_write::<U8>(buf + usize_from_u32(i), b); }
+                i = i + 1u32;
+            }
+            let npos = pos + take;
+            unsafe {
+                if npos >= len {
+                    raw_write::<U32>(addr_of_mut(LIBC_STDIN_RAW_POS), 0u32);
+                    raw_write::<U32>(addr_of_mut(LIBC_STDIN_RAW_LEN), 0u32);
+                } else {
+                    raw_write::<U32>(addr_of_mut(LIBC_STDIN_RAW_POS), npos);
+                }
+            }
+            return libc_isize_u32(take);
+        }
+        let tmp: Array<U8> = [];
         let r: Array<U64> = [];
         let _ = libc_rt_reader_init(&r, 2u32, 0u32, 4096u32);
-        rc = libc_rt_reader_read_some(&r, &tmp, cap);
-    } else {
-        let h = libc_fd_get_handle(fd);
-        if h == 0u32 {
-            libc_set_errno(LIBC_EBADF);
+        let rc = libc_rt_reader_read_some(&r, &tmp, 4096u32);
+        if rc < 0i32 {
+            libc_set_errno(LIBC_EIO);
             return -1isize;
         }
-        rc = libc_rt_fs_read(h, &tmp, cap);
+        let got = tmp.length;
+        if got == 0u32 { return 0isize; }
+        let take = if cap < got { cap } else { got };
+        var i: U32 = 0u32;
+        while i < take {
+            unsafe { raw_write::<U8>(buf + usize_from_u32(i), tmp[i]); }
+            i = i + 1u32;
+        }
+        if got > take {
+            let rem = got - take;
+            var j: U32 = 0u32;
+            while j < rem {
+                unsafe { raw_write::<U8>(sbuf + usize_from_u32(j), tmp[take + j]); }
+                j = j + 1u32;
+            }
+            unsafe {
+                raw_write::<U32>(addr_of_mut(LIBC_STDIN_RAW_POS), 0u32);
+                raw_write::<U32>(addr_of_mut(LIBC_STDIN_RAW_LEN), rem);
+            }
+        }
+        return libc_isize_u32(take);
     }
+    let h = libc_fd_get_handle(fd);
+    if h == 0u32 {
+        libc_set_errno(LIBC_EBADF);
+        return -1isize;
+    }
+    let tmp: Array<U8> = [];
+    let rc = libc_rt_fs_read(h, &tmp, cap);
     if rc < 0i32 {
         libc_set_errno(LIBC_EIO);
         return -1isize;
@@ -145,34 +210,41 @@ pub fn read(fd: I32, buf: USize, count: USize) -> ISize {
 }
 
 pub fn __libc_write(fd: I32, buf: USize, count: USize) -> ISize {
+    let is_std = fd == 1i32 || fd == 2i32;
+    let h = if is_std { 0u32 } else { libc_fd_get_handle(fd) };
+    if !is_std && h == 0u32 {
+        libc_set_errno(LIBC_EBADF);
+        return -1isize;
+    }
     if count == 0usize { return 0isize; }
     if buf == 0usize {
         libc_set_errno(LIBC_EFAULT);
         return -1isize;
     }
     let tmp: Array<U8> = [];
-    var i: USize = 0usize;
-    while i < count {
-        tmp.push(unsafe { raw_read::<U8>(buf + i) });
-        i = i + 1usize;
-    }
-    if fd == 1i32 || fd == 2i32 {
-        if libc_write_stream_bytes(libc_u32_i32(fd), &tmp) < 0i32 {
+    var done: USize = 0usize;
+    while done < count {
+        let rem = count - done;
+        let chunk: USize = if rem > 65536usize { 65536usize } else { rem };
+        libc_bytes_trunc(&tmp, 0u32);
+        var i: USize = 0usize;
+        while i < chunk {
+            tmp.push(unsafe { raw_read::<U8>(buf + done + i) });
+            i = i + 1usize;
+        }
+        let rc = if is_std {
+            libc_write_stream_bytes(libc_u32_i32(fd), &tmp)
+        } else {
+            libc_rt_fs_write_all(h, &tmp)
+        };
+        if rc < 0i32 {
+            if done > 0usize { return isize_from_usize_bits(done); }
             libc_set_errno(LIBC_EIO);
             return -1isize;
         }
-        return isize_from_usize_bits(count);
+        done = done + chunk;
     }
-    let h = libc_fd_get_handle(fd);
-    if h == 0u32 {
-        libc_set_errno(LIBC_EBADF);
-        return -1isize;
-    }
-    if libc_rt_fs_write_all(h, &tmp) < 0i32 {
-        libc_set_errno(LIBC_EIO);
-        return -1isize;
-    }
-    isize_from_usize_bits(count)
+    isize_from_usize_bits(done)
 }
 
 pub fn lseek(fd: I32, offset: I64, whence: I32) -> I64 {

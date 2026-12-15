@@ -951,7 +951,7 @@ fn native_elide_redundant_masks(tape: Words, result: U32) -> Unit {
                                 else if cop == 75 { idx = unalias(tape, tape[cond + 1]); bnd = unalias(tape, tape[cond + 2]); incl = true; }
                                 else if cop == 73 { idx = unalias(tape, tape[cond + 2]); bnd = unalias(tape, tape[cond + 1]); incl = true; }
                             }
-                            if idx != 0 && bnd != 0 && tape[idx] != 0 {
+                            if idx != 0 && bnd != 0 && tape[idx] != 0 && br < 1048576u32 {
                                 lguards.push(if incl { br | U32_SIGN_BIT } else { br });
                                 lguards.push(lb); lguards.push(idx); lguards.push(bnd);
                             }
@@ -4375,6 +4375,8 @@ fn native_hoist_struct_fields(tape: Words, module: Words, result: U32, dbg: Word
     var has_call = false;
     var has_ref_get = false;
     var has_unknown_write = false;
+    var has_scalar_arr_write = false;
+    var has_agg_arr_write = false;
     let anchor: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     let wlo: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     let whi: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -4394,13 +4396,18 @@ fn native_hoist_struct_fields(tape: Words, module: Words, result: U32, dbg: Word
         (1u64 << u32_pair(OP_MATCH_TABLE, 0));
     var batch = TAPE_FIRST_ROW;
     while batch < end {
-        var mask = tape_row_mask(tape, batch, scan_low, 0u64, OP_MEM_LOAD);
+        var mask = tape_row_mask(tape, batch, scan_low, 0u64, OP_PACKED_STORE_F64X4);
         var row = batch;
         while mask != 0 {
             if (mask & 1u32) != 0u32 {
                 let op = tape[row];
-                if op == OP_OBJECT_REPLACE || op == OP_OBJECT_COPY || op == OP_OBJECT_REGION || op == OP_MEM_STORE || op == OP_MEM_BULK { return result; }
-                if op == OP_CALL || op == OP_CALL_INDIRECT {
+                if op == OP_OBJECT_REPLACE || op == OP_OBJECT_COPY || op == OP_OBJECT_REGION ||
+                    op == OP_ATOMIC_LOAD || native_mut_effect_op(op) { return result; }
+                if (op >= OP_PACKED_STORE_F64X4 && op <= OP_PACKED_STORE_U64X4) ||
+                    (op >= OP_PACKED_STORE_U8 && op <= OP_PACKED_STORE_U64) ||
+                    (op >= OP_PACKED_128_STORE_FIRST && op <= OP_PACKED_128_LAST) {
+                    has_scalar_arr_write = true;
+                } else if op == OP_CALL {
                     has_call = true;
                     if row < first_ctl { first_ctl = row; }
                 } else if op == OP_BLOCK {
@@ -4458,6 +4465,26 @@ fn native_hoist_struct_fields(tape: Words, module: Words, result: U32, dbg: Word
                         if !known_w { has_unknown_write = true; }
                     } else if svc == SVC_ARRAY_GET_WORDS {
                         return result;
+                    } else if svc == SVC_ARRAY_SET_WORDS || svc == SVC_ARRAY_PUSH_WORDS {
+                        has_agg_arr_write = true;
+                    } else if svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+                        svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 ||
+                        svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+                        svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64 {
+                        has_scalar_arr_write = true;
+                    } else if svc == SVC_ARRAY_TRUNCATE || svc == SVC_ARRAY_RESERVE {
+                        var agg_elem = true;
+                        if args >= TAPE_FIRST_ROW && args < end {
+                            let arr_node = unalias(tape, tape[args + 1]);
+                            if arr_node >= TAPE_FIRST_ROW && arr_node < end {
+                                let aty = repr_type(module, tape[arr_node + 6]);
+                                if owned_array(aty) || array_view(aty) {
+                                    let ety = repr_type(module, array_element_in(module, aty));
+                                    if !aggregate_type(ety) && ety != TY_STR_VIEW { agg_elem = false; }
+                                }
+                            }
+                        }
+                        if agg_elem { has_agg_arr_write = true; } else { has_scalar_arr_write = true; }
                     }
                 }
             }
@@ -4485,7 +4512,9 @@ fn native_hoist_struct_fields(tape: Words, module: Words, result: U32, dbg: Word
         let rty = tape[lrow + 6];
         let is_arr = owned_array(rty);
         let pty = repr_type(module, tape[lbase + 6]);
-        let immut = nominal_ref(pty) && native_struct_word_immutable(module, nominal_ref_target(pty), loff);
+        let is_nom_ref = nominal_ref(pty);
+        let immut = is_nom_ref && native_struct_word_immutable(module, nominal_ref_target(pty), loff);
+        let arr_alias = !distinct_params && (if is_nom_ref { has_agg_arr_write } else { has_scalar_arr_write || has_agg_arr_write });
         var written = if loff < 32u32 { (wlo[lord] & (1u32 << loff)) != 0u32 } else { (whi[lord] & (1u32 << (loff - 32u32))) != 0u32 };
         if !written && !distinct_params {
             var ord2 = 0u32;
@@ -4497,7 +4526,7 @@ fn native_hoist_struct_fields(tape: Words, module: Words, result: U32, dbg: Word
                 ord2 = ord2 + 1u32;
             }
         }
-        if anchor[lord] != 0u32 && !written && (!has_call || (is_arr && immut)) {
+        if anchor[lord] != 0u32 && !written && !arr_alias && (!has_call || (is_arr && immut)) {
             var in_lp = false;
             var k = 0u32;
             while k < loops.length {
@@ -4830,15 +4859,19 @@ fn native_hoist_object_loads(tape: Words, module: Words, result: U32, dbg: Words
                 let op = tape[r];
                 if op == OP_EDGE {
                     let tgt = tape[r + 2];
-                    if tgt > r && tgt < end && tape[tgt] == OP_BLOCK && tape[tgt + 2] > tgt {
+                    if tgt >= TAPE_FIRST_ROW && tgt < end && tape[tgt] == OP_BLOCK && tape[tgt + 2] > tgt {
                         let tri = row_index(tgt);
-                        hdr_pre[tri] = if hdr_pre[tri] == 0 { r } else { U32_MAX };
+                        if tgt > r {
+                            hdr_pre[tri] = if hdr_pre[tri] == 0 { r } else { U32_MAX };
+                        } else if r > tape[tgt + 2] {
+                            hdr_pre[tri] = U32_MAX;
+                        }
                     }
                 } else if op == OP_BRANCH {
                     let y = tape[r + 2];
                     let n = tape[r + 6];
-                    if y < end && tape[y] == OP_BLOCK && tape[y + 2] > y { hdr_pre[row_index(y)] = U32_MAX; }
-                    if n < end && tape[n] == OP_BLOCK && tape[n + 2] > n { hdr_pre[row_index(n)] = U32_MAX; }
+                    if y >= TAPE_FIRST_ROW && y < end && tape[y] == OP_BLOCK && tape[y + 2] > y { hdr_pre[row_index(y)] = U32_MAX; }
+                    if n >= TAPE_FIRST_ROW && n < end && tape[n] == OP_BLOCK && tape[n + 2] > n { hdr_pre[row_index(n)] = U32_MAX; }
                 }
             }
             mask = mask >> 1;
@@ -4887,9 +4920,9 @@ fn native_hoist_object_loads(tape: Words, module: Words, result: U32, dbg: Words
                 while sm != 0 && sr < lb {
                     if (sm & 1u32) != 0u32 {
                         let sop = tape[sr];
-                        if sop == OP_CALL || sop == OP_CALL_INDIRECT { lp_call = true; }
+                        if sop == OP_CALL { lp_call = true; }
                         else if sop == OP_OBJECT_REPLACE || sop == OP_OBJECT_COPY || sop == OP_OBJECT_REGION ||
-                            sop == OP_MEM_STORE || sop == OP_MEM_BULK { lp_replace = true; }
+                            sop == OP_ATOMIC_LOAD || native_mut_effect_op(sop) { lp_replace = true; }
                         else if sop == OP_OBJECT_STORE {
                             lp_stores.push(unalias(tape, tape[sr + 1]));
                             lp_stores.push(tape[sr + 6]);
@@ -5099,12 +5132,15 @@ fn native_hoist_object_loads(tape: Words, module: Words, result: U32, dbg: Words
     while h < 7 { out.push(tape[h]); h = h + 1; }
     is_orig.push(0);
 
+    var first_pre_ins_entry = 0u32;
     var r = TAPE_FIRST_ROW;
     var ri = 1u32;
     while r < end {
         if track_dbg { anchor_remap[ri] = out.length; }
         // Emit any loads/refs/borrows hoisted to this pre_edge BEFORE the OP_EDGE row.
         if tape[r] == OP_EDGE && pre_edge_head[ri] != 0u32 {
+            let fpi = out.length;
+            if tape[5] == r { first_pre_ins_entry = fpi; }
             var pass = 0u32;
             while pass < 2u32 {
                 var pcur = pre_edge_head[ri];
@@ -5195,6 +5231,9 @@ fn native_hoist_object_loads(tape: Words, module: Words, result: U32, dbg: Words
             if hrm != 0 { out[hf] = hrm; }
         }
         hf = hf + 1;
+    }
+    if first_pre_ins_entry != 0u32 {
+        out[5] = first_pre_ins_entry;
     }
     let out_end = out.length;
     var orow = 7u32;
