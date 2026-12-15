@@ -488,6 +488,27 @@ class Host:
             return 0
         trap("array index out of bounds")
 
+    def rt_array_truncate(self, _caller, handle, new_len, stride):
+        slot = self.slot(handle)
+        if not slot.growable:
+            trap("array storage exhausted")
+        s = 1 if stride == 0 else stride
+        old_units = len(slot.words)
+        target = new_len * s
+        if target < old_units:
+            del slot.words[target:]
+        return len(slot.words)
+
+    def rt_array_reserve(self, _caller, handle, capacity, stride):
+        slot = self.slot(handle)
+        if not slot.growable:
+            trap("array storage exhausted")
+        s = 1 if stride == 0 else stride
+        need = capacity * s
+        if need > 1073741823:
+            return 0
+        return 1
+
     def rt_borrow_array(self, _caller, handle):
         slot = self.slot(handle)
         if not slot.growable:

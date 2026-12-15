@@ -122,7 +122,7 @@ test "parse and format integers" {
 | `array_reverse<t>` | `(items: &Array<t>) -> U32` | Reverses in place |
 | `array_index_of<T: eq>` / `array_contains<T: eq>` | `(items: &Array<T>, sought: T) -> Option<U32> \| Bool` | Generic `#impl(eq)` linear search and membership test (`Array::index_of`, `Array::contains`) |
 | `array_index_{u8,u32,i32,u64,i64,f32,f64}` / `array_contains_*` | `(items: &Array<T>, sought: T)` | Type-specific scalar linear search or membership test |
-| `array_{truncate,clear,pop,swap_remove,reserve}_{u8,u32,i32,u64,i64,f32,f64}` | `(items: &Array<T>, ...)` | In-place length, pop, O(1) swap-remove, and reserve helpers (including `Array::*` methods and native `F32`/`F64` arrays) |
+| `array_{truncate,clear,pop,swap_remove,reserve}<t>` | `(items: &Array<t>, ...)` | Generic in-place length, pop, O(1) swap-remove, and reserve helpers for any element type `t` (structs, enums, scalars); `Array<T>` also supports built-in `.truncate(n)`, `.clear()`, `.reserve(cap)` and `Array::pop`/`Array::swap_remove` |
 
 ### `stdlib/sort.dew`
 
@@ -229,18 +229,18 @@ Portable typed binary buffer builder, backpatcher, and cursor reader (`pub enum 
 
 Swiss-SWAR 8-way parallel control-byte hash tables (87.5% load factor, in-place rehashing, packed 1B/byte string pool, register fast-path for <=16-byte string keys) backed by freestanding runtime kernels. String keys must be non-null (`assert(key != null)`) and are copied into the map's backing `Array<U64>` storage.
 
-Opaque newtypes: `HashMap`, `HashSet`, `StringMap`, `StringSet` (all `pub opaque enum` wrapping `Array<U64>`).
+Opaque generic collections: `HashMap<K: hash + eq, V>`, `HashSet<T: hash + eq>`, `StringMap<V>`, and `StringSet` (all supporting arbitrary struct, enum, and scalar keys/values without requiring `#impl(default)`).
 
 | Type | Constructors & Methods |
 | --- | --- |
-| **`HashMap` (`U64` → `U64`)** | `HashMap::new()`, `with_capacity(cap)`, `new_seeded(seed)`, `with_capacity_seeded(cap, seed)`, `.put(k, v) -> Bool`, `.get(k, fallback) -> U64`, `.get_opt(k) -> Option<U64>`, `.get_or_insert(k, def)`, `.contains(k) -> Bool`, `.remove(k) -> Bool`, `.len() -> U32`, `.is_empty()`, `.reserve(n)`, `.clear()`, `.keys(&out)`, `.values(&out)` |
-| **`HashSet` (`U64`)** | `HashSet::new()`, `with_capacity(cap)`, `new_seeded(seed)`, `.add(k) -> Bool`, `.contains(k) -> Bool`, `.remove(k) -> Bool`, `.len() -> U32`, `.is_empty()`, `.reserve(n)`, `.clear()`, `.to_array(&out)` |
-| **`StringMap` (`String` → `U64`)** | `StringMap::new()`, `with_capacity(cap)`, `new_seeded(seed)`, `.put(k, v)`, `.get(k, fallback)`, `.get_opt(k)` / `.get_slice_opt(&b, s, n)`, `.get_or_insert(k, def)`, `.inc(k, delta)`, `.contains(k)`, `.remove(k)`, `.len()` / `.is_empty()` / `.reserve(n)` / `.clear()` / `.compact() -> StringMap`, plus zero-copy `*_slice` methods |
+| **`HashMap<K: hash + eq, V>`** | `HashMap::new()`, `with_capacity(cap)`, `new_seeded(seed)`, `with_capacity_seeded(cap, seed)`, `.put(k, v) -> Bool`, `.get(k, fallback) -> V`, `.get_opt(k) -> Option<V>`, `.get_or_insert(k, def) -> V`, `.contains(k) -> Bool`, `.remove(k) -> Bool`, `.len() -> U32`, `.is_empty()`, `.reserve(n)`, `.clear()`, `.keys(&out)`, `.values(&out)` |
+| **`HashSet<T: hash + eq>`** | `HashSet::new()`, `with_capacity(cap)`, `new_seeded(seed)`, `.add(k) -> Bool`, `.contains(k) -> Bool`, `.remove(k) -> Bool`, `.len() -> U32`, `.is_empty()`, `.reserve(n)`, `.clear()`, `.to_array(&out)` |
+| **`StringMap<V>`** | `StringMap::new()`, `with_capacity(cap)`, `new_seeded(seed)`, `.put(k, v)`, `.get(k, fallback) -> V`, `.get_opt(k)` / `.get_slice_opt(&b, s, n) -> Option<V>`, `.get_or_insert(k, def)`, `.inc(k, delta)` *(for `V: add + default`)*, `.contains(k)`, `.remove(k)`, `.len()` / `.is_empty()` / `.reserve(n)` / `.clear()` / `.compact() -> StringMap<V>`, plus zero-copy `*_slice` methods |
 | **`StringSet` (`String`)** | `StringSet::new()`, `with_capacity(cap)`, `new_seeded(seed)`, `.add(k)`, `.contains(k)`, `.remove(k)`, `.len()` / `.is_empty()` / `.reserve(n)` / `.clear()` / `.compact() -> StringSet`, plus zero-copy `*_slice` methods |
 
 ```dew
 test "string hash map" {
-    let scores = StringMap::new()
+    let scores: StringMap<U64> = StringMap::new()
     assert(scores.put("alice", 42u64))
     assert(!scores.put("alice", 100u64)) // updated existing key
     assert(scores.get("alice", 0u64) == 100u64)
@@ -250,22 +250,22 @@ test "string hash map" {
 }
 ```
 
-### Circular Deque (`stdlib/deque.dew`)
+### Generic Deque (`stdlib/deque.dew`)
 
-In-place growing opaque circular ring buffer of `U64` values (`pub opaque enum Deque { Deque(Array<U64>) }`):
+In-place growing opaque double-ended queue `Deque<T>` storing arbitrary struct, enum, or scalar elements with zero `#impl(default)` requirement:
 
-- `Deque::new() -> Deque`, `Deque::with_capacity(cap) -> Deque`, `.len() -> U32`, `.is_empty() -> Bool`, `.clear()`
-- `.push_front(v)` / `.push_back(v)`, `.get(idx)` / `.set(idx, v)`, `.rotate_left(k)` / `.rotate_right(k)`
-- `.peek_front(fallback)` / `.peek_back(fallback)`, `.pop_front(fallback)` / `.pop_back(fallback)` (plus `Option<U64>` variants `.peek_front_opt`, `.peek_back_opt`, `.pop_front_opt`, `.pop_back_opt`)
+- `Deque::new() -> Deque<T>`, `Deque::with_capacity(cap) -> Deque<T>`, `.len() -> U32`, `.is_empty() -> Bool`, `.clear()`
+- `.push_front(v)` / `.push_back(v)`, `.get(idx) -> T` / `.set(idx, v)`, `.rotate_left(k)` / `.rotate_right(k)`
+- `.peek_front(fallback)` / `.peek_back(fallback)`, `.pop_front(fallback)` / `.pop_back(fallback)` (plus `Option<T>` variants `.peek_front_opt`, `.peek_back_opt`, `.pop_front_opt`, `.pop_back_opt`)
 
-`q.drain_front(&output, limit)` appends up to `limit` front entries to a caller-owned `Array<U64>` in FIFO order and returns the number transferred.
+`q.drain_front(&output, limit)` appends up to `limit` front entries to a caller-owned `Array<T>` in FIFO order and returns the number transferred.
 
-### Binary Min-Heap & Max-Heap (`stdlib/heap.dew`)
+### Generic 4-ary Min-Heap & Max-Heap (`stdlib/heap.dew`)
 
-Cache-friendly **4-ary** opaque heaps ordered by `U64` (`pub opaque enum BinaryHeap { BinaryHeap(Array<U64>) }`, `pub opaque enum MaxHeap { MaxHeap(Array<U64>) }`):
+Cache-friendly **4-ary** opaque heaps `BinaryHeap<T: ord>` and `MaxHeap<T: ord>` ordered by `#impl(ord)` (working over any ordered struct, enum, or scalar):
 
-- Min-heap (`BinaryHeap`): `BinaryHeap::new()`, `with_capacity(cap)`, `from_array(&vals)` ($O(N)$ Floyd heapify), `.len()`, `.is_empty()`, `.clear()`, `.push(v)`, `.peek(fallback)`, `.pop(fallback)`, `.push_pop(v)`, `.replace(v, fallback)`, `.peek_opt()`, `.pop_opt()`
-- Max-heap (`MaxHeap`): `MaxHeap::new()`, `with_capacity(cap)`, `from_array(&vals)`, `.len()`, `.is_empty()`, `.clear()`, `.push(v)`, `.peek(fallback)`, `.pop(fallback)`, `.push_pop(v)`, `.replace(v, fallback)`, `.peek_opt()`, `.pop_opt()`
+- Min-heap (`BinaryHeap<T: ord>`): `BinaryHeap::new()`, `with_capacity(cap)`, `from_array(&vals)` ($O(N)$ Floyd heapify), `.len()`, `.is_empty()`, `.clear()`, `.push(v)`, `.peek(fallback)`, `.pop(fallback)`, `.push_pop(v)`, `.replace(v, fallback)`, `.peek_opt()`, `.pop_opt()`
+- Max-heap (`MaxHeap<T: ord>`): `MaxHeap::new()`, `with_capacity(cap)`, `from_array(&vals)`, `.len()`, `.is_empty()`, `.clear()`, `.push(v)`, `.peek(fallback)`, `.pop(fallback)`, `.push_pop(v)`, `.replace(v, fallback)`, `.peek_opt()`, `.pop_opt()`
 
 > **Priority queue tip:** Pack `(payload, priority)` with `u32_pair(payload, priority)` so priority occupies the high 32 bits! Smaller priorities pop first, and `u32_low(item)` recovers your payload.
 
@@ -319,15 +319,15 @@ All extended collections are opaque thin newtypes occupying a **single** checked
 
 | Module | Opaque Types | Highlights |
 | --- | --- | --- |
-| `stdlib/btree.dew` *(needs `types.dew`)* | `BTreeMap`, `BTreeSet` | Order-16 flat-pool B-Tree (15 keys/node): `BTreeMap::new()`, `.put`/`.get`/`.remove`, `.min`/`.max`/`.pop_min`/`.pop_max`, `.lower_bound`/`.upper_bound`, `Bound<U64>` `.range_keys`/`.range_entries` |
+| `stdlib/btree.dew` *(needs `types.dew`)* | `BTreeMap<K: ord, V>`, `BTreeSet<T: ord>`, `BTreeEntry<K, V>` | Order-16 flat-pool B-Tree (15 keys/node): `BTreeMap::new()`, `.put`/`.get`/`.remove`, `.min`/`.max`/`.pop_min`/`.pop_max` (`Option<BTreeEntry<K, V>>`), `.lower_bound`/`.upper_bound`, `Bound<K>` `.range_keys`/`.range_entries` |
 | `stdlib/bitset.dew` | `BitSet` | 64 bits/word: `BitSet::new(bits)`, 128-bit SIMD `.and`/`.or`/`.xor`/`.and_not(&other)`, SWAR `.count()`, $O(\text{popcount})$ `.next_set` / `.next_set_or` |
-| `stdlib/arena.dew` | `SlotMap`, `SlotKey` | Generational sparse-to-dense arena with ABA protection: `SlotMap::new()` / `with_capacity(cap)`, $O(1)$ `.insert`/`.get`/`.get_or`/`.set`/`.remove`/`.delete`, contiguous dense iteration |
-| `stdlib/lru.dew` | `LruCache` | Fixed-capacity $O(1)$ LRU cache: `LruCache::new(cap)` / `new_seeded(cap, seed)`, zero post-init allocations, `.get`/`.get_or_put`/`.put`/`.peek`, `.hits()`/`.misses()` stats |
+| `stdlib/arena.dew` | `SlotMap<V>`, `SlotKey<V>` | Generic generational sparse-to-dense arena with phantom-typed ABA protection: `SlotMap::new()` / `with_capacity(cap)`, $O(1)$ `.insert`/`.get`/`.get_or`/`.set`/`.remove`/`.delete`, contiguous dense iteration |
+| `stdlib/lru.dew` | `LruCache<K: hash + eq, V>` | Generic fixed-capacity $O(1)$ LRU cache: `LruCache::new(cap)` / `new_seeded(cap, seed)`, `.get`/`.get_or_put`/`.put`/`.peek`, `.hits()`/`.misses()` stats |
 | `stdlib/disjoint_set.dew` | `DisjointSet` | Union-Find with iterative path-halving + union-by-size: `DisjointSet::new(n)`, `.find`, `.union`, `.connected`, `.component_size`, `.components`, `.add`, `.reset` |
-| `stdlib/fenwick.dew` | `FenwickTree` | Binary Indexed Tree (`I64`): `FenwickTree::new(n)` / `from_array(&vals)`, $O(\log N)$ `.add`/`.prefix_sum`/`.range_sum`/`.get`/`.set`, binary-lifted `.lower_bound` |
-| `stdlib/trie.dew` | `Interner`, `ByteTrie` | $O(1)$ packed UTF-8 `Interner::new()` (`U32` symbol IDs, `.intern`/`.lookup`/`.resolve`) + compact 24B/node `ByteTrie::new()` with `.prefix_count` and `.longest_prefix` |
-| `stdlib/fast_sort.dew` *(needs `types.dew`)* | uses `SearchResult` | Linear-time 8-bit LSD Radix Sort (`fast_sort_u32/i32/u64/i64`), $O(N)$ `fast_sort_u8` counting sort, direct IEEE-754 total-order float sorting & search (`sort_f64`/`sort_f32`/`sort_f64_paired`, `is_sorted_f64`/`f32`, `binary_search_f64`/`f32` plus `sort_f64_bits`/`sort_f32_bits`/`sort_f64_bits_paired`), native `fn`-pointer `sort_{u32,i32,u64,i64}_by`, branchless `binary_search_*`, $O(N)$ `nth_element_*`, `is_sorted_*`, `dedup_*` |
-| `stdlib/bloom.dew` | `BloomFilter`, `MiniBloom` | 512-bit cache-line blocked `BloomFilter::new(items, bpi)` (1 cache line/query + SIMD `.union(&other)`) and 64-bit register `pub opaque` `MiniBloom` |
+| `stdlib/fenwick.dew` | `FenwickTree<T: add + sub + default>` | Generic Binary Indexed Tree: `FenwickTree::new(n)` / `from_array(&vals)`, $O(\log N)$ `.add`/`.prefix_sum`/`.range_sum`/`.get`/`.set`, binary-lifted `.lower_bound` and signed-safe `.lower_bound_scan` |
+| `stdlib/trie.dew` | `Interner`, `ByteTrie<V>`, `TrieMatch<V>` | $O(1)$ packed UTF-8 `Interner::new()` (`U32` symbol IDs, `.intern`/`.lookup`/`.resolve`) + generic `ByteTrie<V>::new()` with `.prefix_count` and `.longest_prefix -> Option<TrieMatch<V>>` |
+| `stdlib/fast_sort.dew` *(needs `types.dew`)* | uses `SearchResult` | Linear-time 8-bit LSD Radix Sort (`fast_sort_u32/i32/u64/i64`), $O(N)$ `fast_sort_u8` counting sort, direct IEEE-754 total-order float sorting & search (`sort_f64`/`sort_f32`/`sort_f64_paired`, `is_sorted_f64`/`f32`, `binary_search_f64`/`f32` plus `sort_f64_bits`/`sort_f32_bits`/`sort_f64_bits_paired`), native `fn`-pointer `sort_{u32,i32,u64,i64}_by`, branchless `binary_search_*`, generic `nth_element<T: ord>` / `dedup<T: eq>` + scalar `nth_element_*` / `dedup_*` |
+| `stdlib/bloom.dew` | `BloomFilter<T: hash>`, `MiniBloom<T: hash>` | Generic 512-bit cache-line blocked `BloomFilter::new(items, bpi)` (1 cache line/query + SIMD `.union(&other)`) and 64-bit register `pub opaque` `MiniBloom<T: hash>` |
 
 > **Tight-loop tip:** In Dew, aggregate returns such as `Option<T>` allocate a caller-scoped scratch slot (256 slots per activation; non-escaping loop temporaries are reclaimed per iteration). Inside long loops within one function, prefer the zero-scratch scalar methods (`m.get(k, 0u64)`, `bt.pop_min_key(0u64)`, `bs.next_set_or(i, U32_MAX)`, `sm.get_or(k, 0u64)`, `sm.delete(k)`, `lru.get(k, 0u64)`, `binary_search_u64_pos`).
 

@@ -276,16 +276,16 @@ fn run() -> U32 {
     if dt.to_epoch() != 1700000000i64 { return 28u32; }
 
     // collections (HashMap, Deque, BinaryHeap, BitSet, StringBuilder, SlotMap, MiniBloom)
-    let hm = HashMap::new();
+    let hm = HashMap::<U64, U64>::new();
     HashMap::put(&hm, 42u64, 9001u64);
     if HashMap::get(&hm, 42u64, 0u64) != 9001u64 { return 29u32; }
 
-    let dq = Deque::new();
+    let dq = Deque::<U64>::new();
     Deque::push_back(&dq, 11u64);
     Deque::push_front(&dq, 22u64);
     if Deque::pop_front(&dq, 0u64) != 22u64 { return 30u32; }
 
-    let hp = BinaryHeap::new();
+    let hp = BinaryHeap::<U64>::new();
     BinaryHeap::push(&hp, 30u64);
     BinaryHeap::push(&hp, 10u64);
     if BinaryHeap::pop(&hp, 0u64) != 10u64 { return 31u32; }
@@ -298,11 +298,11 @@ fn run() -> U32 {
     let sb_len = StringBuilder::append(&sb, "ok");
     if sb_len != 2u32 { return 33u32; }
 
-    let sm = SlotMap::new();
+    let sm = SlotMap::<U64>::new();
     let sk = SlotMap::insert(&sm, 777u64);
     if !SlotMap::contains(&sm, sk) || SlotMap::get(&sm, sk).unwrap_or(0u64) != 777u64 { return 34u32; }
 
-    let mb = MiniBloom::empty().insert(12345u64);
+    let mb = MiniBloom::<U64>::empty().insert(12345u64);
     if !mb.may_contain(12345u64) { return 35u32; }
 
     // io Reader / Writer

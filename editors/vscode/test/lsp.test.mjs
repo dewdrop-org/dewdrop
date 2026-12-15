@@ -1176,7 +1176,7 @@ async function testStdlibAutoResolutionLsp() {
     const appUri = pathToFileURL(appPath).href;
     const appSrc = [
       'pub fn main() -> I32 {',
-      '    let m = HashMap::new();',
+      '    let m = HashMap::<U64, U64>::new();',
       '    let _ = m.put(7u64, 42u64);',
       '    write_ln("Hello from LSP!");',
       '    if m.get(7u64, 0u64) == 42u64 { 0 } else { 1 }',
@@ -1193,7 +1193,7 @@ async function testStdlibAutoResolutionLsp() {
     const mfAppUri = pathToFileURL(mfAppPath).href;
     const mfAppSrc = [
       'pub fn main() -> I32 {',
-      '    let b = BTreeMap::new();',
+      '    let b = BTreeMap::<U64, U64>::new();',
       '    let _ = b.put(1u64, 2u64);',
       '    if b.get(1u64, 0u64) == 2u64 { 0 } else { 1 }',
       '}',
@@ -1699,7 +1699,7 @@ async function testTypeNamespacedFunctionsLsp() {
       '    let mut request = 1;',
       '    let t = spawn u32::popcount(7u32);',
       '    let _ = Array::<U32>::reverse(&xs);',
-      '    let _ = HashMap::new().len();',
+      '    let _ = HashMap::<U64, U64>::new().len();',
       '    0',
       '}',
     ].join('\n');

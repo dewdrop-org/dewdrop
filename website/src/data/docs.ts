@@ -490,8 +490,8 @@ fn total_area(shapes: &Array<Shape>) -> U32 {
             },
             {
               col1: 'Capability Decorators',
-              col2: '#impl(eq | ord | hash | default | and | or | logical_and | logical_or)',
-              col3: 'Attaches zero-vtable static capabilities to concrete `fn Type::name` methods; enforces `<T: ord>` and `<K: eq + hash>` generic bounds and enables `<`, `==`, `&`, `|`, `&&`, `||`, and `&T` comparisons.',
+              col2: '#impl(eq | ord | hash | default | and | or | logical_and | logical_or | add | sub | mul | div | rem | neg)',
+              col3: 'Attaches zero-vtable static capabilities to concrete `fn Type::name` methods; enforces `<T: ord>`, `<K: eq + hash>`, and `<T: add + sub + default>` generic bounds and enables `<`, `==`, `&`, `|`, `&&`, `||`, `+`, `-`, `*`, `/`, `%`, unary `-`, and `&T` operations.',
             },
             {
               col1: 'Memory Layout',

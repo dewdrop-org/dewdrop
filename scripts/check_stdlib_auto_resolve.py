@@ -56,7 +56,7 @@ def check_cli_mode(mode_name: str, dew_cmd: list[str], base_env: dict[str, str])
         hello = work / "hello.dew"
         hello.write_text(
             'pub fn main() -> I32 {\n'
-            '    let m = HashMap::new();\n'
+            '    let m = HashMap::<U64, U64>::new();\n'
             '    m.put(7u64, 42u64);\n'
             '    write_ln("Hello, world!");\n'
             '    if m.get(7u64, 0u64) == 42u64 { 0 } else { 1 }\n'
@@ -88,7 +88,7 @@ def check_cli_mode(mode_name: str, dew_cmd: list[str], base_env: dict[str, str])
         multi.write_text(
             'test "hash + json + fs + flags + process auto-resolve" {\n'
             '    // hash\n'
-            '    let m = HashMap::new();\n'
+            '    let m = HashMap::<U64, U64>::new();\n'
             '    m.put(1u64, 99u64);\n'
             '    assert(m.get(1u64, 0u64) == 99u64);\n'
             '    // json\n'
@@ -107,7 +107,7 @@ def check_cli_mode(mode_name: str, dew_cmd: list[str], base_env: dict[str, str])
             '    assert(process_pid() > 0u32);\n'
             '}\n'
             'bench "auto stdlib hash lookup" {\n'
-            '    let m = HashMap::new();\n'
+            '    let m = HashMap::<U64, U64>::new();\n'
             '    m.put(7u64, 123u64);\n'
             '    let _ = black_box(m.get(black_box(7u64), 0u64));\n'
             '}\n',
@@ -134,7 +134,7 @@ def check_cli_mode(mode_name: str, dew_cmd: list[str], base_env: dict[str, str])
         )
         (mf_proj / "src" / "main.dew").write_text(
             'pub fn main() -> I32 {\n'
-            '    let bt = BTreeMap::new();\n'
+            '    let bt = BTreeMap::<U64, U64>::new();\n'
             '    bt.put(10u64, 42u64);\n'
             '    write_ln("from-manifest");\n'
             '    if bt.get(10u64, 0u64) == 42u64 { 0 } else { 1 }\n'
@@ -196,7 +196,7 @@ def check_cli_mode(mode_name: str, dew_cmd: list[str], base_env: dict[str, str])
         mixed = work / "mixed.dew"
         mixed.write_text(
             'pub fn main() -> I32 {\n'
-            '    let m = HashMap::new();\n'
+            '    let m = HashMap::<U64, U64>::new();\n'
             '    m.put(1u64, 5u64);\n'
             '    write_ln("mixed-ok");\n'
             '    if m.get(1u64, 0u64) == 5u64 { 0 } else { 1 }\n'
@@ -275,7 +275,7 @@ def check_cli_mode(mode_name: str, dew_cmd: list[str], base_env: dict[str, str])
             'pub fn main() -> I32 {\n'
             '    let xs: Array<U32> = [3u32, 1u32, 2u32];\n'
             '    Array::reverse(&xs);\n'
-            '    let m = HashMap::new();\n'
+            '    let m = HashMap::<U64, U64>::new();\n'
             '    HashMap::put(&m, 1u64, 42u64);\n'
             '    let sq = f64::sqrt(16.0);\n'
             '    let ok_s = string::starts_with("dewdrop", "dew");\n'
@@ -636,7 +636,7 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
             {
                 "main.dew": (
                     "pub fn main() -> I32 {\n"
-                    "    let m = HashMap::new();\n"
+                    "    let m = HashMap::<U64, U64>::new();\n"
                     "    let xs: Array<U32> = [3u32, 1u32];\n"
                     "    Array::reverse::<U32>(&xs);\n"
                     "    let _ = U32::clamp::<U32>(1u32, 0u32, 2u32);\n"
@@ -669,7 +669,7 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
                     "    d.handle\n"
                     "}\n"
                     "pub fn main() -> I32 {\n"
-                    "    let n = HashMap::new().len();\n"
+                    "    let n = HashMap::<U64, U64>::new().len();\n"
                     "    if n == 0u32 { 0 } else { 1 }\n"
                     "}\n"
                 ),
@@ -793,7 +793,7 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
                 "main.dew": (
                     "freestanding;\n"
                     "pub fn main() -> I32 {\n"
-                    "    let _ = HashMap::new();\n"
+                    "    let _ = HashMap::<U64, U64>::new();\n"
                     "    let _ = f64::sqrt(4.0);\n"
                     "    0\n"
                     "}\n"
@@ -819,7 +819,7 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
             {
                 "main.dew": (
                     "pub fn main() -> I32 {\n"
-                    "    let _ = BTreeMap::new();\n"
+                    "    let _ = BTreeMap::<U64, U64>::new();\n"
                     "    0\n"
                     "}\n"
                 ),
