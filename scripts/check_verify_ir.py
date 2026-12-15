@@ -1744,6 +1744,219 @@ def check_wide_string_struct_verify_ir(compiler: Path, work: Path) -> None:
     print("  [ok] 64-bit String struct field --verify-after-each-pass check passed (x86_64, aarch64, riscv64)", flush=True)
 
 
+def check_thread_bool_no_orphan_block(compiler: Path, work: Path) -> None:
+    """Regression (seed 120): native_thread_bool_branches must not orphan a branch target block."""
+    src = work / "thread_bool_no_orphan.dew"
+    src.write_text(
+        "fn sdiv_i64(a: I64, b: I64) -> I64 {\n"
+        "    if b == 0i64 || (a == (-9223372036854775808i64) && b == (-1i64)) { a ^ b } else { a / b }\n"
+        "}\n"
+        "fn work_fn(p: I64, flag: Bool) -> I64 {\n"
+        "    let c = 5845660186323434159i64;\n"
+        "    let x = sdiv_i64(p, c);\n"
+        "    if flag { sdiv_i64(x, c) } else { x ^ 1i64 }\n"
+        "}\n"
+        "pub fn main() -> I32 {\n"
+        "    let v = work_fn(black_box(10383i64), black_box(true));\n"
+        "    if v == 0i64 { 0 } else { 1 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    for target in ("x86_64", "aarch64", "riscv64"):
+        res = run_cmd(
+            [str(compiler), f"--target={target}", "--os=linux", "--opt=release", "--verify-after-each-pass", str(src)],
+            timeout=30,
+        )
+        if res.returncode != 0:
+            raise AssertionError(
+                f"thread_bool_no_orphan --verify-after-each-pass failed on {target}: rc={res.returncode}\n"
+                f"{res.stderr.decode('utf-8', 'replace')}"
+            )
+    print("  [ok] thread-branches orphan-block guard --verify-after-each-pass check passed (x86_64, aarch64, riscv64)", flush=True)
+
+
+def check_wasm_dead_tee_consumer(compiler: Path, work: Path) -> None:
+    """Regression (seed 139): immediate_tee_consumer must ignore dead rows (used == 0) in Wasm32."""
+    wasmtime = shutil.which("wasmtime")
+    if not wasmtime:
+        return
+    src = work / "wasm_dead_tee_consumer.dew"
+    src.write_text(
+        "freestanding;\n"
+        "fn id_i32(x: I32) -> I32 { black_box(x) }\n"
+        "export fn main() -> I32 {\n"
+        "    let i0 = -id_i32(0i32);\n"
+        "    let i1 = 1943152388i32 >> (i0 & 31i32);\n"
+        "    if (i1 ^ i0) == 1943152388i32 { 0 } else { 1 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    for opt in ("debug", "release"):
+        out_wasm = work / f"wasm_dead_tee_{opt}.wasm"
+        res = run_cmd(
+            [str(compiler), "--target=wasm32-unknown", f"--opt={opt}", str(src)],
+            timeout=30,
+        )
+        if res.returncode != 0 or not res.stdout.startswith(b"\x00asm"):
+            raise AssertionError(
+                f"wasm_dead_tee_consumer ({opt}) compile failed: rc={res.returncode}\n"
+                f"{res.stderr.decode('utf-8', 'replace')}"
+            )
+        out_wasm.write_bytes(res.stdout)
+        run = run_cmd([wasmtime, "--invoke", "main", str(out_wasm)], timeout=15)
+        out = run.stdout.decode("utf-8", "replace").strip()
+        if run.returncode != 0 or out != "0":
+            raise AssertionError(
+                f"wasm_dead_tee_consumer ({opt}) wrong result under wasmtime: rc={run.returncode} out={out!r} "
+                f"err={run.stderr.decode('utf-8', 'replace')!r}"
+            )
+    print("  [ok] Wasm32 immediate_tee_consumer dead-row regression check passed (debug, release)", flush=True)
+
+
+def check_aarch64_bitnot_shifted_fusion(compiler: Path, work: Path) -> None:
+    """Regression (seed 621): AArch64 shifted-ALU fusion must not override rv_bitnot_info (eon/bic/orn)."""
+    src = work / "aarch64_bitnot_shift.dew"
+    src.write_text(
+        "export fn compute(i0: I32, i1: I32) -> I32 {\n"
+        "    (((-1i32) ^ i1) ^ (i0 << 9i32))\n"
+        "}\n"
+        "pub fn main() -> I32 {\n"
+        "    let got = compute(black_box(1i32), black_box(0x7fff0001i32));\n"
+        "    let want = ((-1i32) ^ 0x7fff0001i32) ^ (1i32 << 9i32);\n"
+        "    if got == want { 0 } else { 1 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    obj = work / "aarch64_bitnot_shift.o"
+    res = run_cmd(
+        [str(compiler), "--target=aarch64", "--os=linux", "--opt=release", "--verify-after-each-pass", str(src)],
+        timeout=30,
+    )
+    if res.returncode != 0 or not res.stdout.startswith(b"\x7fELF"):
+        raise AssertionError(
+            f"aarch64_bitnot_shift compile failed: rc={res.returncode}\n"
+            f"{res.stderr.decode('utf-8', 'replace')}"
+        )
+    obj.write_bytes(res.stdout)
+    objdump = shutil.which("llvm-objdump")
+    if objdump:
+        dis = subprocess.check_output((objdump, "-d", str(obj)), text=True, timeout=30)
+        marker = "<dw_compute>:"
+        start = dis.find(marker)
+        if start < 0:
+            raise AssertionError(f"missing {marker} in aarch64 disassembly")
+        end = dis.find("\n\n", start)
+        fn_dis = dis[start:] if end < 0 else dis[start:end]
+        if "\teon\t" not in fn_dis:
+            raise AssertionError(f"expected `eon` in AArch64 dw_compute disassembly:\n{fn_dis}")
+    qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+    if qemu:
+        from native_link import dewlink_command
+        exe = work / "aarch64_bitnot_shift"
+        link = run_cmd(dewlink_command("linux-aarch64", obj, exe, "--compiler", compiler), timeout=30)
+        if link.returncode != 0:
+            raise AssertionError(f"linking aarch64_bitnot_shift failed:\n{link.stderr.decode('utf-8', 'replace')}")
+        run = run_cmd([qemu, str(exe)], timeout=15)
+        if run.returncode != 0:
+            raise AssertionError(f"aarch64_bitnot_shift wrong runtime result under QEMU: rc={run.returncode}")
+    print("  [ok] AArch64 bitnot vs shifted-ALU fusion regression check passed", flush=True)
+
+
+def check_aarch64_2phi_cmov_forwarded_pred(compiler: Path, work: Path) -> None:
+    """Regression (seed 865): arm_try_cmov_two_phi_diamond must not clobber a forwarded pred in w0."""
+    src = work / "aarch64_2phi_fwd_pred.dew"
+    src.write_text(
+        "export fn f_wide(a0: I32, a1: I64, a2: U32, a3: U64, a4: F64, a5: Bool, a6: I32, a7: U64, a8: I64, a9: U32) -> U64 {\n"
+        "    var i0 = a0 + a6;\n"
+        "    let u0 = a2 + a9;\n"
+        "    var u1 = a2 ^ a9;\n"
+        "    let b1 = (a9 & 1u32) == 0u32;\n"
+        "    if (b1 || false) {\n"
+        "        let _ = a5;\n"
+        "    } else {\n"
+        "        u1 = 730u32 ^ u0;\n"
+        "        i0 = i32_from_i64_trunc(-7164225153033700219i64);\n"
+        "    }\n"
+        "    u64_from_u32(u32_from_i32_bits(i0)) ^ (u64_from_u32(u1) << 32u64) ^ a3 ^ a7 ^ u64_from_i64_bits(a1 ^ a8) ^ u64_from_u32(if a4 > 0.0 { 1u32 } else { 0u32 })\n"
+        "}\n"
+        "pub fn main() -> I32 {\n"
+        "    let got = f_wide(black_box(10i32), 0i64, black_box(5u32), 0u64, 0.0, false, black_box(20i32), 0u64, 0i64, black_box(3u32));\n"
+        "    let want_i0 = u32_from_i32_bits(i32_from_i64_trunc(-7164225153033700219i64));\n"
+        "    let want_u1 = 730u32 ^ (5u32 + 3u32);\n"
+        "    let want = u64_from_u32(want_i0) ^ (u64_from_u32(want_u1) << 32u64);\n"
+        "    if got == want { 0 } else { 1 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    obj = work / "aarch64_2phi_fwd_pred.o"
+    res = run_cmd(
+        [str(compiler), "--target=aarch64", "--os=linux", "--opt=release", "--verify-after-each-pass", str(src)],
+        timeout=30,
+    )
+    if res.returncode != 0 or not res.stdout.startswith(b"\x7fELF"):
+        raise AssertionError(
+            f"aarch64_2phi_fwd_pred compile failed: rc={res.returncode}\n"
+            f"{res.stderr.decode('utf-8', 'replace')}"
+        )
+    obj.write_bytes(res.stdout)
+    qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+    if qemu:
+        from native_link import dewlink_command
+        exe = work / "aarch64_2phi_fwd_pred"
+        link = run_cmd(dewlink_command("linux-aarch64", obj, exe, "--compiler", compiler), timeout=30)
+        if link.returncode != 0:
+            raise AssertionError(f"linking aarch64_2phi_fwd_pred failed:\n{link.stderr.decode('utf-8', 'replace')}")
+        run = run_cmd([qemu, str(exe)], timeout=15)
+        if run.returncode != 0:
+            raise AssertionError(f"aarch64_2phi_fwd_pred wrong runtime result under QEMU: rc={run.returncode}")
+    print("  [ok] AArch64 2-phi CSEL diamond forwarded-predicate regression check passed", flush=True)
+
+
+def check_rv64_select_same_arm(compiler: Path, work: Path) -> None:
+    """Regression (seed 1011): RV64 FP/GP OP_SELECT must not emit a +8 branch over an elided self-copy."""
+    src = work / "rv64_select_same_arm.dew"
+    src.write_text(
+        "fn pick<t>(c: Bool, a: t, b: t) -> t { if c { a } else { b } }\n"
+        "export fn check_sel(b0: Bool, b1: Bool, x: F64) -> U32 {\n"
+        "    var f = x;\n"
+        "    var out = 0u32;\n"
+        "    var i = 0u32;\n"
+        "    while i < 2u32 {\n"
+        "        i = i + 1u32;\n"
+        "        f = pick(b0 && true, if false { -1.0 } else { f }, f);\n"
+        "        if b1 { out = out + 10u32; } else { out = out + 1u32; }\n"
+        "    }\n"
+        "    if f == x { out } else { 999u32 }\n"
+        "}\n"
+        "pub fn main() -> I32 {\n"
+        "    if check_sel(black_box(true), black_box(false), black_box(1.5)) == 2u32 { 0 } else { 1 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    obj = work / "rv64_select_same_arm.o"
+    res = run_cmd(
+        [str(compiler), "--target=riscv64", "--os=linux", "--opt=release", "--verify-after-each-pass", str(src)],
+        timeout=30,
+    )
+    if res.returncode != 0 or not res.stdout.startswith(b"\x7fELF"):
+        raise AssertionError(
+            f"rv64_select_same_arm compile failed: rc={res.returncode}\n"
+            f"{res.stderr.decode('utf-8', 'replace')}"
+        )
+    obj.write_bytes(res.stdout)
+    qemu = shutil.which("qemu-riscv64-static") or shutil.which("qemu-riscv64")
+    if qemu:
+        from native_link import dewlink_command
+        exe = work / "rv64_select_same_arm"
+        link = run_cmd(dewlink_command("linux-riscv64", obj, exe, "--compiler", compiler), timeout=30)
+        if link.returncode != 0:
+            raise AssertionError(f"linking rv64_select_same_arm failed:\n{link.stderr.decode('utf-8', 'replace')}")
+        run = run_cmd([qemu, str(exe)], timeout=15)
+        if run.returncode != 0:
+            raise AssertionError(f"rv64_select_same_arm wrong runtime result under QEMU: rc={run.returncode}")
+    print("  [ok] RV64 identical-arm OP_SELECT regression check passed", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify --verify-ir SSA verifier and capacity guards.")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
@@ -1766,6 +1979,11 @@ def main() -> int:
         check_outer_const_no_orphan_scratch_mark(compiler, work)
         check_release_debug_text_identity(compiler, work)
         check_wide_string_struct_verify_ir(compiler, work)
+        check_thread_bool_no_orphan_block(compiler, work)
+        check_wasm_dead_tee_consumer(compiler, work)
+        check_aarch64_bitnot_shifted_fusion(compiler, work)
+        check_aarch64_2phi_cmov_forwarded_pred(compiler, work)
+        check_rv64_select_same_arm(compiler, work)
 
     print("All --verify-ir & capacity-guard checks passed.")
     return 0

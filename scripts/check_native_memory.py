@@ -543,6 +543,11 @@ export fn kmain(dtb: USize, asid: USize) -> U64 {
                     words.append(int(rest[0], 16))
                 except ValueError:
                     pass
+            elif len(rest) >= 4 and all(len(b) == 2 for b in rest[:4]):
+                try:
+                    words.append(int.from_bytes(bytes(int(b, 16) for b in rest[:4]), "little"))
+                except ValueError:
+                    pass
         return words, body
 
     # Verify exact expected 32-bit machine words for every single wired RV64 cpu.priv op
@@ -633,6 +638,11 @@ def check_per_hart_freestanding_scratch(compiler, td):
             if rest and len(rest[0]) == 8:
                 try:
                     words.append(int(rest[0], 16))
+                except ValueError:
+                    pass
+            elif len(rest) >= 4 and all(len(b) == 2 for b in rest[:4]):
+                try:
+                    words.append(int.from_bytes(bytes(int(b, 16) for b in rest[:4]), "little"))
                 except ValueError:
                     pass
         return words, body
