@@ -427,6 +427,46 @@ fn copy_shape_fields(module: Words, shape: U32, template: U32) -> U32 {
     0
 }
 
+recursive fn type_allows_union_field(module: Words, ty: U32, location: U32, nesting: U32) -> Bool {
+    if nesting >= 128 { return false; }
+    if integer_type(ty) || float_type(ty) || ty == TY_UNIT || vector_type(ty) { return true; }
+    if fixed_bytes(ty) { return true; }
+    if fixed_array(ty) { return type_allows_union_field(module, fixed_array_element(ty), location, nesting + 1); }
+    if inline_array_type(ty) { return type_allows_union_field(module, inline_array_elem(module, ty), location, nesting + 1); }
+    if tuple_type(ty) {
+        let count = tuple_count(module, ty);
+        var i = 0u32;
+        while i < count {
+            if !type_allows_union_field(module, tuple_element(module, ty, i), location, nesting + 1) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+    if nominal_type(ty) {
+        let shape = ty - TY_NOMINAL_BASE;
+        if module[shape + MOD_FN_STATE] != MOD_FN_STATE_CONST { return false; }
+        let family = type_family(module, shape);
+        if shape_is_non_zero(module, family) || shape_is_niche_zero(module, shape) { return false; }
+        if !opaque_constructible(module, shape, location) { return false; }
+        if is_newtype(module, ty) {
+            return type_allows_union_field(module, newtype_inner(module, ty), location, nesting + 1);
+        }
+        if module[shape + MOD_FN_KIND] == MOD_KIND_STRUCT {
+            if module[shape + MOD_FN_FOLD_HI] != 0 || (module[shape + 15] & SHAPE_HAS_OWNED_ARRAY) != 0 { return false; }
+            let fields = module[shape + 8];
+            let count = module[shape + 2];
+            var i = 0u32;
+            while i < count {
+                if !type_allows_union_field(module, module[fields + i * 4 + 2], location, nesting + 1) { return false; }
+                i = i + 1;
+            }
+            return true;
+        }
+        return false;
+    }
+    false
+}
+
 fn field_layout(module: Words, fields: U32, count: U32, start: U32, nesting: U32, shape: U32) -> U64 {
     var words = start;
     var field = fields;
@@ -497,6 +537,9 @@ fn field_layout(module: Words, fields: U32, count: U32, start: U32, nesting: U32
             module[shape + 15] = module[shape + 15] | 131072u32;
             width = 0;
         } else { return expression_error(location); }
+        if is_union && !type_allows_union_field(module, ty, location, 0) {
+            return expression_error(location);
+        }
         let native_now = is_native || (module[shape + 15] & 131072u32) != 0;
         if native_now && (module[shape + 15] & SHAPE_HAS_OWNED_ARRAY) != 0 { return expression_error(location); }
         let next_words = if is_union {
@@ -604,8 +647,15 @@ recursive fn layout_shape(module: Words, shape: U32, nesting: U32) -> U32 {
     module[shape + 11] = 0;
     module[shape + 6] = 2;
     if shape_has_native_attr(module, shape) {
-        if ensure_native_shape_layout(module, shape, 0) == 0 {
+        let nentry = ensure_native_shape_layout(module, shape, 0);
+        if nentry == 0 {
             return module[shape] + 1;
+        }
+        if structure && shape_is_union(module, shape) {
+            let u_words = (module[nentry + 1] + 3) / 4;
+            if u_words > module[shape + 9] && u_words <= 256 {
+                module[shape + 9] = u_words;
+            }
         }
     }
     0
@@ -1475,6 +1525,8 @@ fn record_literal(bounds: U64, nesting: U32, module: Words, targets: U64, tape: 
         if token_tag(tail) == 59 { tail = scan_range(u32_high(tail), limit); }
         if range_tag(u32_low(tail), u32_high(tail)) != 125 { return expression_error(u32_low(tail)); }
         let words = aggregate_words(module, shape + TY_NOMINAL_BASE);
+        let entry_u = ensure_native_shape_layout(module, shape, 0);
+        if entry_u == 0 || words == 0 || words * 4 < module[entry_u + 1] { return expression_error(u32_low(bounds)); }
         tape[owner] = OP_OBJECT_ALLOC;
         tape[owner + 1] = aggregate_layout(module, shape + TY_NOMINAL_BASE);
         tape[owner + 2] = 0;
@@ -1486,7 +1538,14 @@ fn record_literal(bounds: U64, nesting: U32, module: Words, targets: U64, tape: 
             value_node(tape, OP_OBJECT_STORE, owner, zero, wi);
             wi = wi + 1;
         }
-        write_record_field(module, tape, owner, field, val, caller);
+        let eff_init = repr_type(module, fty);
+        if narrow_int_type(eff_init) {
+            let val_mask = if eff_init == TY_U8 || eff_init == TY_I8 { 255u64 } else { 65535u64 };
+            let masked = value_node(tape, OP_I32_AND, rebrand_value(tape, val, TY_U32), constant_node(tape, TY_U32, val_mask), TY_U32);
+            value_node(tape, OP_OBJECT_STORE, owner, masked, 0);
+        } else {
+            write_record_field(module, tape, owner, field, val, caller);
+        }
         return u32_pair(owner, u32_high(tail));
     }
     if wasm_freestanding_sret_type(module, shape + 16384) {
@@ -1562,10 +1621,35 @@ fn prepare_field_write(module: Words, tape: Words, record_id: U32, caller: U32) 
     true
 }
 
+fn normalize_union_narrow_read(tape: Words, raw: U32, eff: U32, field_type: U32) -> U32 {
+    if eff == TY_U8 {
+        let masked = value_node(tape, OP_I32_AND, rebrand_value(tape, raw, TY_U32), constant_node(tape, TY_U32, 255u64), TY_U32);
+        return rebrand_value(tape, masked, field_type);
+    }
+    if eff == TY_I8 {
+        let s1 = value_node(tape, OP_I32_SHL, rebrand_value(tape, raw, TY_I32), constant_node(tape, TY_I32, 24u64), TY_I32);
+        let s2 = value_node(tape, OP_I32_SHR_S, s1, constant_node(tape, TY_I32, 24u64), TY_I32);
+        return rebrand_value(tape, s2, field_type);
+    }
+    if eff == TY_U16 {
+        let masked = value_node(tape, OP_I32_AND, rebrand_value(tape, raw, TY_U32), constant_node(tape, TY_U32, 65535u64), TY_U32);
+        return rebrand_value(tape, masked, field_type);
+    }
+    if eff == TY_I16 {
+        let s1 = value_node(tape, OP_I32_SHL, rebrand_value(tape, raw, TY_I32), constant_node(tape, TY_I32, 16u64), TY_I32);
+        let s2 = value_node(tape, OP_I32_SHR_S, s1, constant_node(tape, TY_I32, 16u64), TY_I32);
+        return rebrand_value(tape, s2, field_type);
+    }
+    raw
+}
+
 fn write_record_field(module: Words, tape: Words, record_id: U32, field: U32, value: U32, caller: U32) -> U32 {
     let storage = aggregate_storage(tape, record_id);
     let owner = u32_low(storage);
     let owner_is_ref = nominal_ref(tape[owner + 6]);
+    let raw_rec_ty = tape[record_id + 6];
+    let rec_ty = if nominal_ref(raw_rec_ty) { nominal_ref_target(raw_rec_ty) } else { raw_rec_ty };
+    let rec_union = nominal_type(rec_ty) && shape_is_union(module, rec_ty - TY_NOMINAL_BASE);
     let field_type = module[field + 2];
     let eff = repr_type(module, field_type);
     let slot = module[field + 3];
@@ -1576,6 +1660,20 @@ fn write_record_field(module: Words, tape: Words, record_id: U32, field: U32, va
         append_region(tape, u32_pair(box, 0), aggregate_storage(tape, value), words);
         if owner_is_ref { ref_store_inline_field(module, tape, owner, box, slot_offset); }
         else { store_inline_field(module, tape, owner, box, slot_offset); }
+    } else if rec_union && narrow_int_type(eff) {
+        let keep_mask = if eff == TY_U8 || eff == TY_I8 { 0xFFFF_FF00u64 } else { 0xFFFF_0000u64 };
+        let val_mask = if eff == TY_U8 || eff == TY_I8 { 255u64 } else { 65535u64 };
+        use_runtime(module, caller, 512);
+        let old_word = if owner_is_ref {
+            ref_load_inline_words(module, tape, owner, slot_offset, TY_U32)
+        } else {
+            load_inline_words(module, tape, owner, slot_offset, TY_U32, OP_OBJECT_LOAD)
+        };
+        let cleared = value_node(tape, OP_I32_AND, old_word, constant_node(tape, TY_U32, keep_mask), TY_U32);
+        let masked = value_node(tape, OP_I32_AND, rebrand_value(tape, value, TY_U32), constant_node(tape, TY_U32, val_mask), TY_U32);
+        let merged = value_node(tape, OP_I32_OR, cleared, masked, TY_U32);
+        if owner_is_ref { ref_store_inline_field(module, tape, owner, merged, slot_offset); }
+        else { store_inline_field(module, tape, owner, merged, slot_offset); }
     } else if owned_array(eff) {
         use_runtime(module, caller, 512 | 256);
         let existing = if owner_is_ref {
@@ -1623,7 +1721,12 @@ fn select_field(module: Words, tape: Words, record_id: U32, name: U64, caller: U
         if inline_aggregate(eff) {
             return value_node(tape, 48, root_ref, base_off + slot, field_type);
         }
-        return rebrand_value(tape, ref_load_inline_words(module, tape, root_ref, base_off + slot, eff), field_type);
+        if fixed_bytes(eff) || fixed_array(eff) || inline_array_type(eff) { return 0; }
+        let loaded_ref = rebrand_value(tape, ref_load_inline_words(module, tape, root_ref, base_off + slot, eff), field_type);
+        if shape_is_union(module, shape) && narrow_int_type(eff) {
+            return normalize_union_narrow_read(tape, loaded_ref, eff, field_type);
+        }
+        return loaded_ref;
     }
     if wasm_freestanding_sret_type(module, tape[record_id + 6]) {
         if writing { return 0; }
@@ -1671,13 +1774,18 @@ fn select_field(module: Words, tape: Words, record_id: U32, name: U64, caller: U
             return value_node(tape, 48, box, 0, field_type);
         }
         if !inline_aggregate(eff) {
-            if scalar && (tape[6] & 128) != 0 {
+            if fixed_bytes(eff) || fixed_array(eff) || inline_array_type(eff) { return 0; }
+            if scalar && !shape_is_union(module, shape) && (tape[6] & 128) != 0 {
                 let copied = copied_field(module, tape, record_id, slot, eff);
                 if copied != 0 { return rebrand_value(tape, copied, field_type); }
             }
             use_runtime(module, caller, 512);
         }
-        return read_inline_field_typed(module, tape, record_id, slot, field_type);
+        let loaded_val = read_inline_field_typed(module, tape, record_id, slot, field_type);
+        if shape_is_union(module, shape) && narrow_int_type(eff) {
+            return normalize_union_narrow_read(tape, loaded_val, eff, field_type);
+        }
+        return loaded_val;
     }
     let slot = tape[record_id + 2] + ((field - module[shape + 8]) / 4) * 7;
     let low = tape[slot + 2];

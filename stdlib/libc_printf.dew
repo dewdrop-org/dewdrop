@@ -20,13 +20,14 @@ pub struct LibcFile {
     fd: I32;
     flags: U32;
     buf_mode: I32;
-    unget_ch: I32;
+    unget_len: U32;
     buf: USize;
     buf_cap: U32;
     buf_pos: U32;
     buf_len: U32;
     is_writing: U32;
     _pad: U32;
+    unget_buf: [U8; 16];
 }
 
 #repr(C)
@@ -60,12 +61,16 @@ pub fn libc_register_stdio_hooks(write_fn: fn(I32, USize, USize) -> ISize, flush
     }
 }
 
+local fn libc_flush_all_on_exit() -> Unit {
+    let _ = fflush(0usize);
+}
+
 pub fn libc_file_init_slot(fp: USize, fd: I32, flags: U32, mode: I32, buf: USize, cap: U32) -> Unit {
     unsafe {
         raw_write::<I32>(fp + offsetof::<LibcFile>("fd"), fd);
         raw_write::<U32>(fp + offsetof::<LibcFile>("flags"), flags);
         raw_write::<I32>(fp + offsetof::<LibcFile>("buf_mode"), mode);
-        raw_write::<I32>(fp + offsetof::<LibcFile>("unget_ch"), -1i32);
+        raw_write::<U32>(fp + offsetof::<LibcFile>("unget_len"), 0u32);
         raw_write::<USize>(fp + offsetof::<LibcFile>("buf"), buf);
         raw_write::<U32>(fp + offsetof::<LibcFile>("buf_cap"), cap);
         raw_write::<U32>(fp + offsetof::<LibcFile>("buf_pos"), 0u32);
@@ -82,6 +87,7 @@ pub fn libc_ensure_std_files() -> Unit {
     libc_file_init_slot(base, 0i32, LIBC_F_READ | LIBC_F_USED, LIBC_IOFBF, addr_of_mut(LIBC_STDIN_BUF), LIBC_BUFSIZ);
     libc_file_init_slot(base + stride, 1i32, LIBC_F_WRITE | LIBC_F_USED, LIBC_IOLBF, addr_of_mut(LIBC_STDOUT_BUF), LIBC_BUFSIZ);
     libc_file_init_slot(base + stride * 2usize, 2i32, LIBC_F_WRITE | LIBC_F_USED, LIBC_IONBF, 0usize, 0u32);
+    libc_register_exit_flush(libc_flush_all_on_exit);
 }
 
 pub fn __libc_stdin() -> USize {
@@ -172,6 +178,7 @@ pub fn fputc(c: I32, fp: USize) -> I32 {
         unsafe {
             raw_write::<U32>(fp + offsetof::<LibcFile>("buf_pos"), 0u32);
             raw_write::<U32>(fp + offsetof::<LibcFile>("buf_len"), 0u32);
+            raw_write::<U32>(fp + offsetof::<LibcFile>("unget_len"), 0u32);
             raw_write::<U32>(fp + offsetof::<LibcFile>("is_writing"), 1u32);
         }
     }
@@ -220,7 +227,7 @@ pub fn puts(s: USize) -> I32 {
 #repr(C)
 struct LibcFmtSink {
     is_file: U32;
-    _pad: U32;
+    had_err: U32;
     fp: USize;
     buf: USize;
     cap: USize;
@@ -230,6 +237,7 @@ struct LibcFmtSink {
 fn libc_sink_init(s: USize, is_file: U32, fp: USize, buf: USize, cap: USize) -> Unit {
     unsafe {
         raw_write::<U32>(s + offsetof::<LibcFmtSink>("is_file"), is_file);
+        raw_write::<U32>(s + offsetof::<LibcFmtSink>("had_err"), 0u32);
         raw_write::<USize>(s + offsetof::<LibcFmtSink>("fp"), fp);
         raw_write::<USize>(s + offsetof::<LibcFmtSink>("buf"), buf);
         raw_write::<USize>(s + offsetof::<LibcFmtSink>("cap"), cap);
@@ -241,7 +249,9 @@ fn libc_sink_put(s: USize, ch: U8) -> Unit {
     let cur = unsafe { raw_read::<USize>(s + offsetof::<LibcFmtSink>("count")) };
     unsafe { raw_write::<USize>(s + offsetof::<LibcFmtSink>("count"), cur + 1usize); }
     if unsafe { raw_read::<U32>(s + offsetof::<LibcFmtSink>("is_file")) } != 0u32 {
-        let _ = fputc(libc_i32_u8(ch), unsafe { raw_read::<USize>(s + offsetof::<LibcFmtSink>("fp")) });
+        if fputc(libc_i32_u8(ch), unsafe { raw_read::<USize>(s + offsetof::<LibcFmtSink>("fp")) }) == LIBC_EOF {
+            unsafe { raw_write::<U32>(s + offsetof::<LibcFmtSink>("had_err"), 1u32); }
+        }
     } else {
         let buf = unsafe { raw_read::<USize>(s + offsetof::<LibcFmtSink>("buf")) };
         let cap = unsafe { raw_read::<USize>(s + offsetof::<LibcFmtSink>("cap")) };
@@ -308,124 +318,439 @@ fn libc_fmt_u64_rev(val_in: U64, base: U64, upper: Bool, out_ptr: USize) -> I32 
     n
 }
 
-fn libc_fmt_float_buf(val_in: F64, spec: U8, prec_in: I32, flags: I32, out_ptr: USize) -> I32 {
-    // Writes formatted unsigned float body (up to 72 bytes) into `out_ptr`, returning length.
-    let upper = spec == b'F' || spec == b'E' || spec == b'G';
-    if libc_f64_is_nan(val_in) {
-        unsafe {
-            raw_write::<U8>(out_ptr, if upper { b'N' } else { b'n' });
-            raw_write::<U8>(out_ptr + 1usize, if upper { b'A' } else { b'a' });
-            raw_write::<U8>(out_ptr + 2usize, if upper { b'N' } else { b'n' });
-        }
-        return 3i32;
+local fn libc_fmt_large_int_f64(m: U64, e2: U32, out_ptr: USize) -> I32 {
+    // Exact decimal representation of m * 2^e2 (for e2 >= 0, |x| >= 2^52 up to DBL_MAX ~1.8e308)
+    // using stack-allocated base-10^9 limbs (zero heap/managed allocations).
+    let base = 1000000000u64;
+    var limbs: [U32; 40] = zeroed;
+    let lptr = addr_of_mut(limbs);
+    let hi0 = m / base;
+    let lo0 = m - hi0 * base;
+    unsafe { raw_write::<U32>(lptr, u32_low(lo0)); }
+    var nlimbs: U32 = 1u32;
+    if hi0 > 0u64 {
+        unsafe { raw_write::<U32>(lptr + 4usize, u32_low(hi0)); }
+        nlimbs = 2u32;
     }
-    if libc_f64_is_inf(val_in) {
-        unsafe {
-            raw_write::<U8>(out_ptr, if upper { b'I' } else { b'i' });
-            raw_write::<U8>(out_ptr + 1usize, if upper { b'N' } else { b'n' });
-            raw_write::<U8>(out_ptr + 2usize, if upper { b'F' } else { b'f' });
+    var rem_bits = e2;
+    while rem_bits > 0u32 {
+        let step = if rem_bits >= 29u32 { 29u32 } else { rem_bits };
+        let mul = 1u64 << u64_from_u32(step);
+        var carry: U64 = 0u64;
+        var i: U32 = 0u32;
+        while i < nlimbs {
+            let cur = u64_from_u32(unsafe { raw_read::<U32>(lptr + usize_from_u32(i) * 4usize) }) * mul + carry;
+            let q = cur / base;
+            unsafe { raw_write::<U32>(lptr + usize_from_u32(i) * 4usize, u32_low(cur - q * base)); }
+            carry = q;
+            i = i + 1u32;
         }
-        return 3i32;
-    }
-    var v = libc_f64_abs(val_in);
-    var prec = if prec_in < 0i32 { 6i32 } else { prec_in };
-    let alt = (flags & 8i32) != 0i32;
-    var use_exp = spec == b'e' || spec == b'E';
-    var strip_zeros = false;
-    var exp10: I32 = 0i32;
-    if spec == b'g' || spec == b'G' || use_exp {
-        var tmp = v;
-        if tmp != 0.0f64 {
-            while tmp >= 10.0f64 { tmp = tmp / 10.0f64; exp10 = exp10 + 1i32; }
-            while tmp < 1.0f64 { tmp = tmp * 10.0f64; exp10 = exp10 - 1i32; }
+        while carry > 0u64 && nlimbs < 40u32 {
+            let q = carry / base;
+            unsafe { raw_write::<U32>(lptr + usize_from_u32(nlimbs) * 4usize, u32_low(carry - q * base)); }
+            nlimbs = nlimbs + 1u32;
+            carry = q;
         }
-        if spec == b'g' || spec == b'G' {
-            if prec == 0i32 { prec = 1i32; }
-            strip_zeros = !alt;
-            if exp10 < -4i32 || exp10 >= prec {
-                use_exp = true;
-                prec = prec - 1i32;
-            } else {
-                use_exp = false;
-                prec = prec - 1i32 - exp10;
-                if prec < 0i32 { prec = 0i32; }
-            }
-        }
-        if use_exp { v = tmp; }
+        rem_bits = rem_bits - step;
     }
-    if prec > 40i32 { prec = 40i32; }
-    let eff_prec = if prec > 18i32 { 18i32 } else { prec };
-    var p10 = 1.0f64;
-    var pi: I32 = 0i32;
-    while pi < eff_prec { p10 = p10 * 10.0f64; pi = pi + 1i32; }
-    var work = v + 0.5f64 / p10;
-    if use_exp && work >= 10.0f64 {
-        work = work / 10.0f64;
-        exp10 = exp10 + 1i32;
-    }
-    let ipart = libc_f64_trunc_u64(work);
-    var frac = work - libc_f64_from_u64(ipart);
-    if frac < 0.0f64 { frac = 0.0f64; }
-
     var out_n: I32 = 0i32;
-    var rev: [U8; 24] = zeroed;
-    var k = libc_fmt_u64_rev(ipart, 10u64, false, addr_of_mut(rev));
+    var rev: [U8; 16] = zeroed;
+    var idx = nlimbs - 1u32;
+    let top_v = unsafe { raw_read::<U32>(lptr + usize_from_u32(idx) * 4usize) };
+    var k = libc_fmt_u64_rev(u64_from_u32(top_v), 10u64, false, addr_of_mut(rev));
     while k > 0i32 {
         k = k - 1i32;
         unsafe { raw_write::<U8>(out_ptr + libc_usize_i32(out_n), raw_read::<U8>(addr_of_mut(rev) + libc_usize_i32(k))); }
         out_n = out_n + 1i32;
     }
-    if prec > 0i32 || alt {
-        let dot_pos = out_n;
-        unsafe { raw_write::<U8>(out_ptr + libc_usize_i32(out_n), b'.'); }
-        out_n = out_n + 1i32;
-        var fi: I32 = 0i32;
-        while fi < eff_prec {
-            frac = frac * 10.0f64;
-            var d: U32 = 0u32;
-            while d < 9u32 && frac >= 1.0f64 {
-                frac = frac - 1.0f64;
-                d = d + 1u32;
-            }
-            unsafe { raw_write::<U8>(out_ptr + libc_usize_i32(out_n), u8_from_u32_trunc(48u32 + d)); }
+    var d9: [U8; 9] = zeroed;
+    while idx > 0u32 {
+        idx = idx - 1u32;
+        var lv = unsafe { raw_read::<U32>(lptr + usize_from_u32(idx) * 4usize) };
+        var di: I32 = 8i32;
+        while di >= 0i32 {
+            let q = lv / 10u32;
+            unsafe { raw_write::<U8>(addr_of_mut(d9) + libc_usize_i32(di), u8_from_u32_trunc(48u32 + (lv - q * 10u32))); }
+            lv = q;
+            di = di - 1i32;
+        }
+        var ci: I32 = 0i32;
+        while ci < 9i32 {
+            unsafe { raw_write::<U8>(out_ptr + libc_usize_i32(out_n), raw_read::<U8>(addr_of_mut(d9) + libc_usize_i32(ci))); }
             out_n = out_n + 1i32;
-            fi = fi + 1i32;
-        }
-        while fi < prec {
-            unsafe { raw_write::<U8>(out_ptr + libc_usize_i32(out_n), b'0'); }
-            out_n = out_n + 1i32;
-            fi = fi + 1i32;
-        }
-        if strip_zeros {
-            while out_n > dot_pos + 1i32 && unsafe { raw_read::<U8>(out_ptr + libc_usize_i32(out_n - 1i32)) } == b'0' {
-                out_n = out_n - 1i32;
-            }
-            if out_n == dot_pos + 1i32 && !alt { out_n = dot_pos; }
-        }
-    }
-    if use_exp {
-        unsafe { raw_write::<U8>(out_ptr + libc_usize_i32(out_n), if upper { b'E' } else { b'e' }); }
-        out_n = out_n + 1i32;
-        var ae = exp10;
-        if ae < 0i32 {
-            unsafe { raw_write::<U8>(out_ptr + libc_usize_i32(out_n), b'-'); }
-            ae = 0i32 - ae;
-        } else {
-            unsafe { raw_write::<U8>(out_ptr + libc_usize_i32(out_n), b'+'); }
-        }
-        out_n = out_n + 1i32;
-        if ae < 10i32 {
-            unsafe { raw_write::<U8>(out_ptr + libc_usize_i32(out_n), b'0'); }
-            out_n = out_n + 1i32;
-        }
-        var ek = libc_fmt_u64_rev(libc_u64_i32(ae), 10u64, false, addr_of_mut(rev));
-        while ek > 0i32 {
-            ek = ek - 1i32;
-            unsafe { raw_write::<U8>(out_ptr + libc_usize_i32(out_n), raw_read::<U8>(addr_of_mut(rev) + libc_usize_i32(ek))); }
-            out_n = out_n + 1i32;
+            ci = ci + 1i32;
         }
     }
     out_n
+}
+
+local fn libc_fmt_norm10(v_in: F64, out_exp: USize) -> F64 {
+    var tmp = v_in;
+    var exp10: I32 = 0i32;
+    while tmp >= 1e100f64 { tmp = tmp / 1e100f64; exp10 = exp10 + 100i32; }
+    while tmp >= 1e10f64 { tmp = tmp / 1e10f64; exp10 = exp10 + 10i32; }
+    while tmp >= 10.0f64 { tmp = tmp / 10.0f64; exp10 = exp10 + 1i32; }
+    while tmp < 1e-100f64 { tmp = tmp * 1e100f64; exp10 = exp10 - 100i32; }
+    while tmp < 1e-10f64 { tmp = tmp * 1e10f64; exp10 = exp10 - 10i32; }
+    while tmp < 1.0f64 { tmp = tmp * 10.0f64; exp10 = exp10 - 1i32; }
+    unsafe { raw_write::<I32>(out_exp, exp10); }
+    tmp
+}
+
+local fn libc_fmt_exp_buf(exp10: I32, upper: Bool, out_ptr: USize) -> I32 {
+    var out_n: I32 = 0i32;
+    unsafe { raw_write::<U8>(out_ptr, if upper { b'E' } else { b'e' }); }
+    out_n = 1i32;
+    var ae = exp10;
+    if ae < 0i32 {
+        unsafe { raw_write::<U8>(out_ptr + 1usize, b'-'); }
+        ae = 0i32 - ae;
+    } else {
+        unsafe { raw_write::<U8>(out_ptr + 1usize, b'+'); }
+    }
+    out_n = 2i32;
+    if ae < 10i32 {
+        unsafe { raw_write::<U8>(out_ptr + 2usize, b'0'); }
+        out_n = 3i32;
+    }
+    var rev: [U8; 16] = zeroed;
+    var ek = libc_fmt_u64_rev(libc_u64_i32(ae), 10u64, false, addr_of_mut(rev));
+    while ek > 0i32 {
+        ek = ek - 1i32;
+        unsafe { raw_write::<U8>(out_ptr + libc_usize_i32(out_n), raw_read::<U8>(addr_of_mut(rev) + libc_usize_i32(ek))); }
+        out_n = out_n + 1i32;
+    }
+    out_n
+}
+
+local fn libc_fmt_extract_frac(frac_in: F64, count: I32, out_ptr: USize) -> Unit {
+    var frac = if frac_in < 0.0f64 { 0.0f64 } else { frac_in };
+    var fi: I32 = 0i32;
+    while fi < count {
+        frac = frac * 10.0f64;
+        var d: U32 = 0u32;
+        while d < 9u32 && frac >= 1.0f64 {
+            frac = frac - 1.0f64;
+            d = d + 1u32;
+        }
+        unsafe { raw_write::<U8>(out_ptr + libc_usize_i32(fi), u8_from_u32_trunc(48u32 + d)); }
+        fi = fi + 1i32;
+    }
+}
+
+local struct LibcFloatParts {
+    s: USize;
+    pfx: U32;
+    flags: I32;
+    width: I32;
+    ibuf: USize;
+    ilen: I32;
+    int_tz: I32;
+    has_dot: Bool;
+    frac_lz: I32;
+    fbuf: USize;
+    flen: I32;
+    frac_tz: I32;
+    ebuf: USize;
+    elen: I32;
+}
+
+local fn libc_fmt_emit_float_parts(p: &LibcFloatParts) -> Unit {
+    let left = (p.flags & 1i32) != 0i32;
+    let zpad = (p.flags & 16i32) != 0i32 && !left;
+    let plen = libc_i32_u32(p.pfx & 255u32);
+    let frac_total = if p.has_dot { 1i32 + p.frac_lz + p.flen + p.frac_tz } else { 0i32 };
+    let body_len = p.ilen + p.int_tz + frac_total + p.elen;
+    let pad = if p.width > plen + body_len { p.width - plen - body_len } else { 0i32 };
+    if !left && !zpad { libc_sink_repeat(p.s, b' ', pad); }
+    libc_sink_emit_prefix(p.s, p.pfx);
+    if !left && zpad { libc_sink_repeat(p.s, b'0', pad); }
+    var i: I32 = 0i32;
+    while i < p.ilen {
+        libc_sink_put(p.s, unsafe { raw_read::<U8>(p.ibuf + libc_usize_i32(i)) });
+        i = i + 1i32;
+    }
+    libc_sink_repeat(p.s, b'0', p.int_tz);
+    if p.has_dot {
+        libc_sink_put(p.s, b'.');
+        libc_sink_repeat(p.s, b'0', p.frac_lz);
+        var j: I32 = 0i32;
+        while j < p.flen {
+            libc_sink_put(p.s, unsafe { raw_read::<U8>(p.fbuf + libc_usize_i32(j)) });
+            j = j + 1i32;
+        }
+        libc_sink_repeat(p.s, b'0', p.frac_tz);
+    }
+    var k: I32 = 0i32;
+    while k < p.elen {
+        libc_sink_put(p.s, unsafe { raw_read::<U8>(p.ebuf + libc_usize_i32(k)) });
+        k = k + 1i32;
+    }
+    if left { libc_sink_repeat(p.s, b' ', pad); }
+}
+
+fn libc_fmt_float_buf(s: USize, val_in: F64, spec: U8, prec_in: I32, flags: I32, width: I32) -> Unit {
+    // Direct-to-sink IEEE-754 float formatter supporting arbitrary precision, |x| >= 2^64 up to 1e308,
+    // and post-rounding exponent selection for %g/%G (zero heap/managed allocations).
+    let upper = spec == b'F' || spec == b'E' || spec == b'G';
+    var pfx: U32 = 0u32;
+    let neg = (reinterpret::<U64>(val_in) & 0x8000_0000_0000_0000u64) != 0u64;
+    if neg { pfx = 1u32 | (u32_from_u8(b'-') << 8u32); }
+    else if (flags & 2i32) != 0i32 { pfx = 1u32 | (u32_from_u8(b'+') << 8u32); }
+    else if (flags & 4i32) != 0i32 { pfx = 1u32 | (u32_from_u8(b' ') << 8u32); }
+    var ibuf: [U8; 320] = zeroed;
+    var fdigs: [U8; 24] = zeroed;
+    var ebuf: [U8; 16] = zeroed;
+    let iptr = addr_of_mut(ibuf);
+    let fptr = addr_of_mut(fdigs);
+    let eptr = addr_of_mut(ebuf);
+
+    if libc_f64_is_nan(val_in) {
+        unsafe {
+            raw_write::<U8>(iptr, if upper { b'N' } else { b'n' });
+            raw_write::<U8>(iptr + 1usize, if upper { b'A' } else { b'a' });
+            raw_write::<U8>(iptr + 2usize, if upper { b'N' } else { b'n' });
+        }
+        let fp = LibcFloatParts::{ s: s; pfx: pfx; flags: flags & (0x7FFF_FFFFi32 ^ 16i32); width: width; ibuf: iptr; ilen: 3i32; int_tz: 0i32; has_dot: false; frac_lz: 0i32; fbuf: fptr; flen: 0i32; frac_tz: 0i32; ebuf: eptr; elen: 0i32 };
+        libc_fmt_emit_float_parts(&fp);
+        return;
+    }
+    if libc_f64_is_inf(val_in) {
+        unsafe {
+            raw_write::<U8>(iptr, if upper { b'I' } else { b'i' });
+            raw_write::<U8>(iptr + 1usize, if upper { b'N' } else { b'n' });
+            raw_write::<U8>(iptr + 2usize, if upper { b'F' } else { b'f' });
+        }
+        let fp = LibcFloatParts::{ s: s; pfx: pfx; flags: flags & (0x7FFF_FFFFi32 ^ 16i32); width: width; ibuf: iptr; ilen: 3i32; int_tz: 0i32; has_dot: false; frac_lz: 0i32; fbuf: fptr; flen: 0i32; frac_tz: 0i32; ebuf: eptr; elen: 0i32 };
+        libc_fmt_emit_float_parts(&fp);
+        return;
+    }
+
+    let v = libc_f64_abs(val_in);
+    var prec = if prec_in < 0i32 { 6i32 } else { prec_in };
+    let alt = (flags & 8i32) != 0i32;
+    let is_g = spec == b'g' || spec == b'G';
+    var use_exp = spec == b'e' || spec == b'E';
+    var strip_zeros = false;
+    var tmp = v;
+    var exp10: I32 = 0i32;
+
+    if is_g || use_exp {
+        if v != 0.0f64 {
+            tmp = libc_fmt_norm10(v, addr_of_mut(exp10));
+        }
+        if is_g {
+            if prec == 0i32 { prec = 1i32; }
+            strip_zeros = !alt;
+            let g_prec = prec;
+            // Recompute exp10 after rounding to g_prec significant digits (C99 7.19.6.1).
+            var carried = false;
+            if v != 0.0f64 && g_prec <= 16i32 {
+                var rp10 = 1.0f64;
+                var ri: I32 = 0i32;
+                while ri < g_prec - 1i32 { rp10 = rp10 * 10.0f64; ri = ri + 1i32; }
+                if tmp + 0.5f64 / rp10 >= 10.0f64 {
+                    carried = true;
+                    exp10 = exp10 + 1i32;
+                }
+            }
+            if exp10 < -4i32 || exp10 >= g_prec {
+                use_exp = true;
+                prec = g_prec - 1i32;
+            } else {
+                use_exp = false;
+                prec = g_prec - 1i32 - exp10;
+                if prec < 0i32 { prec = 0i32; }
+            }
+            if carried {
+                if use_exp {
+                    unsafe { raw_write::<U8>(iptr, b'1'); }
+                    let frac_tz = if strip_zeros { 0i32 } else { prec };
+                    let has_dot = alt || frac_tz > 0i32;
+                    let elen = libc_fmt_exp_buf(exp10, upper, eptr);
+                    let fp = LibcFloatParts::{ s: s; pfx: pfx; flags: flags; width: width; ibuf: iptr; ilen: 1i32; int_tz: 0i32; has_dot: has_dot; frac_lz: 0i32; fbuf: fptr; flen: 0i32; frac_tz: frac_tz; ebuf: eptr; elen: elen };
+                    libc_fmt_emit_float_parts(&fp);
+                    return;
+                }
+                if exp10 >= 0i32 {
+                    unsafe { raw_write::<U8>(iptr, b'1'); }
+                    let frac_tz = if strip_zeros { 0i32 } else { prec };
+                    let has_dot = alt || frac_tz > 0i32;
+                    let fp = LibcFloatParts::{ s: s; pfx: pfx; flags: flags; width: width; ibuf: iptr; ilen: 1i32; int_tz: exp10; has_dot: has_dot; frac_lz: 0i32; fbuf: fptr; flen: 0i32; frac_tz: frac_tz; ebuf: eptr; elen: 0i32 };
+                    libc_fmt_emit_float_parts(&fp);
+                    return;
+                }
+                // -4 <= exp10 <= -1: rounded value is exactly 10^exp10 (0.1, 0.01, 0.001, 0.0001)
+                unsafe {
+                    raw_write::<U8>(iptr, b'0');
+                    raw_write::<U8>(fptr, b'1');
+                }
+                let lz = (0i32 - exp10) - 1i32;
+                let rem_z = prec - (0i32 - exp10);
+                let frac_tz = if strip_zeros || rem_z <= 0i32 { 0i32 } else { rem_z };
+                let fp = LibcFloatParts::{ s: s; pfx: pfx; flags: flags; width: width; ibuf: iptr; ilen: 1i32; int_tz: 0i32; has_dot: true; frac_lz: lz; fbuf: fptr; flen: 1i32; frac_tz: frac_tz; ebuf: eptr; elen: 0i32 };
+                libc_fmt_emit_float_parts(&fp);
+                return;
+            }
+        }
+    }
+
+    if use_exp {
+        if v == 0.0f64 {
+            unsafe { raw_write::<U8>(iptr, b'0'); }
+            let frac_tz = if strip_zeros { 0i32 } else { prec };
+            let has_dot = alt || frac_tz > 0i32;
+            let elen = libc_fmt_exp_buf(0i32, upper, eptr);
+            let fp = LibcFloatParts::{ s: s; pfx: pfx; flags: flags; width: width; ibuf: iptr; ilen: 1i32; int_tz: 0i32; has_dot: has_dot; frac_lz: 0i32; fbuf: fptr; flen: 0i32; frac_tz: frac_tz; ebuf: eptr; elen: elen };
+            libc_fmt_emit_float_parts(&fp);
+            return;
+        }
+        let eff_prec = if prec > 17i32 { 17i32 } else { prec };
+        var p10 = 1.0f64;
+        var pi: I32 = 0i32;
+        while pi < eff_prec { p10 = p10 * 10.0f64; pi = pi + 1i32; }
+        var work = tmp + 0.5f64 / p10;
+        if work >= 10.0f64 {
+            work = work / 10.0f64;
+            exp10 = exp10 + 1i32;
+        }
+        let d0 = libc_f64_trunc_u64(work);
+        unsafe { raw_write::<U8>(iptr, u8_from_u32_trunc(48u32 + u32_low(d0))); }
+        libc_fmt_extract_frac(work - libc_f64_from_u64(d0), eff_prec, fptr);
+        var flen = eff_prec;
+        var frac_tz = prec - eff_prec;
+        if strip_zeros {
+            frac_tz = 0i32;
+            while flen > 0i32 && unsafe { raw_read::<U8>(fptr + libc_usize_i32(flen - 1i32)) } == b'0' {
+                flen = flen - 1i32;
+            }
+        }
+        let has_dot = alt || flen > 0i32 || frac_tz > 0i32;
+        let elen = libc_fmt_exp_buf(exp10, upper, eptr);
+        let fp = LibcFloatParts::{ s: s; pfx: pfx; flags: flags; width: width; ibuf: iptr; ilen: 1i32; int_tz: 0i32; has_dot: has_dot; frac_lz: 0i32; fbuf: fptr; flen: flen; frac_tz: frac_tz; ebuf: eptr; elen: elen };
+        libc_fmt_emit_float_parts(&fp);
+        return;
+    }
+
+    // Fixed-point (%f/%F, or %g/%G in fixed mode)
+    if v == 0.0f64 {
+        unsafe { raw_write::<U8>(iptr, b'0'); }
+        let frac_tz = if strip_zeros { 0i32 } else { prec };
+        let has_dot = alt || frac_tz > 0i32;
+        let fp = LibcFloatParts::{ s: s; pfx: pfx; flags: flags; width: width; ibuf: iptr; ilen: 1i32; int_tz: 0i32; has_dot: has_dot; frac_lz: 0i32; fbuf: fptr; flen: 0i32; frac_tz: frac_tz; ebuf: eptr; elen: 0i32 };
+        libc_fmt_emit_float_parts(&fp);
+        return;
+    }
+
+    let bits = reinterpret::<U64>(v);
+    let exp_biased = u32_low((bits >> 52u64) & 0x7FFu64);
+    let e2 = libc_i32_u32(exp_biased) - 1075i32;
+    if exp_biased > 0u32 && e2 >= 0i32 {
+        // Exact integer (|v| >= 2^52, including all |v| >= 2^64 up to DBL_MAX): zero fractional bits.
+        let m = 0x0010_0000_0000_0000u64 | (bits & 0x000F_FFFF_FFFF_FFFFu64);
+        let ilen = libc_fmt_large_int_f64(m, libc_u32_i32(e2), iptr);
+        let frac_tz = if strip_zeros { 0i32 } else { prec };
+        let has_dot = alt || frac_tz > 0i32;
+        let fp = LibcFloatParts::{ s: s; pfx: pfx; flags: flags; width: width; ibuf: iptr; ilen: ilen; int_tz: 0i32; has_dot: has_dot; frac_lz: 0i32; fbuf: fptr; flen: 0i32; frac_tz: frac_tz; ebuf: eptr; elen: 0i32 };
+        libc_fmt_emit_float_parts(&fp);
+        return;
+    }
+
+    if v < 1.0f64 && prec > 18i32 {
+        // Small number with high precision: normalize to preserve significant digits beyond 18 decimals.
+        var sexp: I32 = 0i32;
+        let stmp = libc_fmt_norm10(v, addr_of_mut(sexp));
+        var lead_z = (0i32 - sexp) - 1i32;
+        if lead_z > prec {
+            unsafe { raw_write::<U8>(iptr, b'0'); }
+            let frac_tz = if strip_zeros { 0i32 } else { prec };
+            let has_dot = alt || frac_tz > 0i32;
+            let fp = LibcFloatParts::{ s: s; pfx: pfx; flags: flags; width: width; ibuf: iptr; ilen: 1i32; int_tz: 0i32; has_dot: has_dot; frac_lz: 0i32; fbuf: fptr; flen: 0i32; frac_tz: frac_tz; ebuf: eptr; elen: 0i32 };
+            libc_fmt_emit_float_parts(&fp);
+            return;
+        }
+        if lead_z == prec {
+            unsafe { raw_write::<U8>(iptr, b'0'); }
+            if stmp >= 5.0f64 {
+                unsafe { raw_write::<U8>(fptr, b'1'); }
+                let fp = LibcFloatParts::{ s: s; pfx: pfx; flags: flags; width: width; ibuf: iptr; ilen: 1i32; int_tz: 0i32; has_dot: true; frac_lz: prec - 1i32; fbuf: fptr; flen: 1i32; frac_tz: 0i32; ebuf: eptr; elen: 0i32 };
+                libc_fmt_emit_float_parts(&fp);
+            } else {
+                let frac_tz = if strip_zeros { 0i32 } else { prec };
+                let has_dot = alt || frac_tz > 0i32;
+                let fp = LibcFloatParts::{ s: s; pfx: pfx; flags: flags; width: width; ibuf: iptr; ilen: 1i32; int_tz: 0i32; has_dot: has_dot; frac_lz: 0i32; fbuf: fptr; flen: 0i32; frac_tz: frac_tz; ebuf: eptr; elen: 0i32 };
+                libc_fmt_emit_float_parts(&fp);
+            }
+            return;
+        }
+        let sig = prec - lead_z;
+        let eff_sig = if sig > 17i32 { 17i32 } else { sig };
+        var p10 = 1.0f64;
+        var pi: I32 = 0i32;
+        while pi < eff_sig - 1i32 { p10 = p10 * 10.0f64; pi = pi + 1i32; }
+        var work = stmp + 0.5f64 / p10;
+        if work >= 10.0f64 {
+            work = work / 10.0f64;
+            lead_z = lead_z - 1i32;
+        }
+        if lead_z < 0i32 {
+            unsafe { raw_write::<U8>(iptr, b'1'); }
+            let frac_tz = if strip_zeros { 0i32 } else { prec };
+            let has_dot = alt || frac_tz > 0i32;
+            let fp = LibcFloatParts::{ s: s; pfx: pfx; flags: flags; width: width; ibuf: iptr; ilen: 1i32; int_tz: 0i32; has_dot: has_dot; frac_lz: 0i32; fbuf: fptr; flen: 0i32; frac_tz: frac_tz; ebuf: eptr; elen: 0i32 };
+            libc_fmt_emit_float_parts(&fp);
+            return;
+        }
+        unsafe { raw_write::<U8>(iptr, b'0'); }
+        let rem_slots = prec - lead_z;
+        let emit_d = if rem_slots > 17i32 { 17i32 } else { rem_slots };
+        let d0 = libc_f64_trunc_u64(work);
+        unsafe { raw_write::<U8>(fptr, u8_from_u32_trunc(48u32 + u32_low(d0))); }
+        if emit_d > 1i32 {
+            libc_fmt_extract_frac(work - libc_f64_from_u64(d0), emit_d - 1i32, fptr + 1usize);
+        }
+        var flen = emit_d;
+        var frac_tz = rem_slots - emit_d;
+        var frac_lz = lead_z;
+        if strip_zeros {
+            frac_tz = 0i32;
+            while flen > 0i32 && unsafe { raw_read::<U8>(fptr + libc_usize_i32(flen - 1i32)) } == b'0' {
+                flen = flen - 1i32;
+            }
+            if flen == 0i32 { frac_lz = 0i32; }
+        }
+        let has_dot = alt || flen > 0i32 || frac_tz > 0i32;
+        let fp = LibcFloatParts::{ s: s; pfx: pfx; flags: flags; width: width; ibuf: iptr; ilen: 1i32; int_tz: 0i32; has_dot: has_dot; frac_lz: frac_lz; fbuf: fptr; flen: flen; frac_tz: frac_tz; ebuf: eptr; elen: 0i32 };
+        libc_fmt_emit_float_parts(&fp);
+        return;
+    }
+
+    let eff_prec = if prec > 18i32 { 18i32 } else { prec };
+    var p10 = 1.0f64;
+    var pi: I32 = 0i32;
+    while pi < eff_prec { p10 = p10 * 10.0f64; pi = pi + 1i32; }
+    let work = v + 0.5f64 / p10;
+    let ipart = libc_f64_trunc_u64(work);
+    var rev: [U8; 24] = zeroed;
+    var k = libc_fmt_u64_rev(ipart, 10u64, false, addr_of_mut(rev));
+    var ilen: I32 = 0i32;
+    while k > 0i32 {
+        k = k - 1i32;
+        unsafe { raw_write::<U8>(iptr + libc_usize_i32(ilen), raw_read::<U8>(addr_of_mut(rev) + libc_usize_i32(k))); }
+        ilen = ilen + 1i32;
+    }
+    libc_fmt_extract_frac(work - libc_f64_from_u64(ipart), eff_prec, fptr);
+    var flen = eff_prec;
+    var frac_tz = prec - eff_prec;
+    if strip_zeros {
+        frac_tz = 0i32;
+        while flen > 0i32 && unsafe { raw_read::<U8>(fptr + libc_usize_i32(flen - 1i32)) } == b'0' {
+            flen = flen - 1i32;
+        }
+    }
+    let has_dot = alt || flen > 0i32 || frac_tz > 0i32;
+    let fp = LibcFloatParts::{ s: s; pfx: pfx; flags: flags; width: width; ibuf: iptr; ilen: ilen; int_tz: 0i32; has_dot: has_dot; frac_lz: 0i32; fbuf: fptr; flen: flen; frac_tz: frac_tz; ebuf: eptr; elen: 0i32 };
+    libc_fmt_emit_float_parts(&fp);
 }
 
 fn libc_va_read_signed(ap_ptr: USize, len_mod: I32) -> I64 {
@@ -451,7 +776,6 @@ fn libc_format_core(s: USize, fmt: USize, ap_ptr: USize) -> I32 {
     if fmt == 0usize { return 0i32; }
     var p = fmt;
     var rev: [U8; 24] = zeroed;
-    var fbuf: [U8; 80] = zeroed;
     while true {
         let ch = unsafe { raw_read::<U8>(p) };
         if ch == 0u8 { break; }
@@ -556,9 +880,8 @@ fn libc_format_core(s: USize, fmt: USize, ap_ptr: USize) -> I32 {
                 upper = spec == b'X';
                 if spec == b'p' || ((flags & 8i32) != 0i32 && mag != 0u64 && spec == b'x') {
                     pfx = 2u32 | (u32_from_u8(b'0') << 8u32) | (u32_from_u8(b'x') << 16u32);
-                } else if (flags & 8i32) != 0i32 && mag != 0u64 {
-                    if spec == b'X' { pfx = 2u32 | (u32_from_u8(b'0') << 8u32) | (u32_from_u8(b'X') << 16u32); }
-                    else if spec == b'o' { pfx = 1u32 | (u32_from_u8(b'0') << 8u32); }
+                } else if (flags & 8i32) != 0i32 && mag != 0u64 && spec == b'X' {
+                    pfx = 2u32 | (u32_from_u8(b'0') << 8u32) | (u32_from_u8(b'X') << 16u32);
                 }
             }
             let eflags = if prec >= 0i32 { flags & (0x7FFF_FFFFi32 ^ 16i32) } else { flags };
@@ -567,6 +890,9 @@ fn libc_format_core(s: USize, fmt: USize, ap_ptr: USize) -> I32 {
             if !(mag == 0u64 && prec == 0i32 && spec != b'p') {
                 dlen = libc_fmt_u64_rev(mag, base, upper, addr_of_mut(rev));
                 if prec > dlen { zpad = prec - dlen; }
+            }
+            if spec == b'o' && (flags & 8i32) != 0i32 && zpad == 0i32 && (dlen == 0i32 || mag != 0u64) {
+                zpad = 1i32;
             }
             let plen = libc_i32_u32(pfx & 255u32);
             let total = plen + zpad + dlen;
@@ -613,19 +939,17 @@ fn libc_format_core(s: USize, fmt: USize, ap_ptr: USize) -> I32 {
             libc_sink_emit_pad_buf(s, 0u32, addr_of_mut(cb), 1i32, flags & (0x7FFF_FFFFi32 ^ 16i32), width);
         } else if spec == b'f' || spec == b'F' || spec == b'e' || spec == b'E' || spec == b'g' || spec == b'G' {
             let fv = unsafe { va_arg::<F64>(ap_ptr) };
-            var pfx: U32 = 0u32;
-            let neg = (reinterpret::<U64>(fv) & 0x8000_0000_0000_0000u64) != 0u64;
-            if neg { pfx = 1u32 | (u32_from_u8(b'-') << 8u32); }
-            else if (flags & 2i32) != 0i32 { pfx = 1u32 | (u32_from_u8(b'+') << 8u32); }
-            else if (flags & 4i32) != 0i32 { pfx = 1u32 | (u32_from_u8(b' ') << 8u32); }
-            let flen = libc_fmt_float_buf(fv, spec, prec, flags, addr_of_mut(fbuf));
-            let eflags = if libc_f64_is_nan(fv) || libc_f64_is_inf(fv) { flags & (0x7FFF_FFFFi32 ^ 16i32) } else { flags };
-            libc_sink_emit_pad_buf(s, pfx, addr_of_mut(fbuf), flen, eflags, width);
+            libc_fmt_float_buf(s, fv, spec, prec, flags, width);
         } else if spec == b'n' {
             let nptr = unsafe { va_arg::<USize>(ap_ptr) };
             if nptr != 0usize {
-                let cnt = libc_i32_usize(unsafe { raw_read::<USize>(s + offsetof::<LibcFmtSink>("count")) });
-                unsafe { raw_write::<I32>(nptr, cnt); }
+                let cnt = unsafe { raw_read::<USize>(s + offsetof::<LibcFmtSink>("count")) };
+                if len_mod == 1i32 { unsafe { raw_write::<U8>(nptr, u8_from_u32_trunc(u32_from_usize_trunc(cnt))); } }
+                else if len_mod == 2i32 { unsafe { raw_write::<U16>(nptr, u16_from_u32_trunc(u32_from_usize_trunc(cnt))); } }
+                else if len_mod == 3i32 { unsafe { raw_write::<CLong>(nptr, clong_from_i64(libc_i64_u64(u64_from_usize(cnt)))); } }
+                else if len_mod == 4i32 || len_mod == 6i32 { unsafe { raw_write::<I64>(nptr, libc_i64_u64(u64_from_usize(cnt))); } }
+                else if len_mod == 5i32 { unsafe { raw_write::<ISize>(nptr, isize_from_usize_bits(cnt)); } }
+                else { unsafe { raw_write::<I32>(nptr, libc_i32_usize(cnt)); } }
             }
         } else {
             libc_sink_put(s, b'%');
@@ -639,6 +963,9 @@ fn libc_format_core(s: USize, fmt: USize, ap_ptr: USize) -> I32 {
     if is_file == 0u32 && buf != 0usize && cap > 0usize {
         let zpos = if cur < cap - 1usize { cur } else { cap - 1usize };
         unsafe { raw_write::<U8>(buf + zpos, 0u8); }
+    }
+    if is_file != 0u32 && unsafe { raw_read::<U32>(s + offsetof::<LibcFmtSink>("had_err")) } != 0u32 {
+        return -1i32;
     }
     libc_i32_usize(cur)
 }
