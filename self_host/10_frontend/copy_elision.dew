@@ -206,11 +206,9 @@ fn ce_is_live_after(
     false
 }
 
-fn ce_cleanup_empty_call_marks(tape: Words, module: Words, sl_ctx: SegLiveCtx) -> U32 {
+fn ce_cleanup_empty_call_marks_core(tape: Words, module: Words, use_blk: Bool, rblk_off: U32, ctx: Words) -> U32 {
     let end = tape.length;
     let n_rows = row_index(end);
-    let rblk_off = sl_ctx.row_blk_off;
-    let ctx = sl_ctx.data;
 
     let mark_uses_buf: Array<U32> = [];
     let mark_uses = &mark_uses_buf;
@@ -228,36 +226,35 @@ fn ce_cleanup_empty_call_marks(tape: Words, module: Words, sl_ctx: SegLiveCtx) -
         r = r + TAPE_STRIDE;
     }
 
+    let stk_buf: Array<U32> = [];
+    let stk = &stk_buf; // stride 3: [row, alias_cnt, bad_cnt]
+    var sp = 0u32;
+    var alias_cnt = 0u32;
+    var bad_cnt = 0u32;
     var removed = 0u32;
     r = TAPE_FIRST_ROW;
     while r < end {
-        if tape[r] == OP_SCRATCH_RESTORE {
+        let op = tape[r];
+        if op == OP_SCRATCH_MARK {
+            let base = sp * 3;
+            if base == stk.length {
+                stk.push(r);
+                stk.push(alias_cnt);
+                stk.push(bad_cnt);
+            } else {
+                stk[base] = r;
+                stk[base + 1] = alias_cnt;
+                stk[base + 2] = bad_cnt;
+            }
+            sp = sp + 1;
+        } else if op == OP_SCRATCH_RESTORE {
             let m = tape[r + 1];
-            if ce_valid_row(m, end) && m < r && tape[m] == OP_SCRATCH_MARK &&
+            var matched = false;
+            if sp != 0 && ce_valid_row(m, end) && m < r && tape[m] == OP_SCRATCH_MARK &&
                 mark_uses[row_index(m)] == 1u32 &&
-                ctx[rblk_off + row_index(m)] == ctx[rblk_off + row_index(r)] {
-                var ok = true;
-                var saw_elided_copy = false;
-                var scan = m + TAPE_STRIDE;
-                while scan < r {
-                    let sop = tape[scan];
-                    if sop == OP_ALIAS {
-                        saw_elided_copy = true;
-                    } else if sop == OP_ARG_LINK || sop == OP_TOMBSTONE || sop == OP_REBRAND || sop == OP_PLANNER_BARRIER {
-                        // Safe inert/metadata row between mark and restore.
-                    } else if sop == OP_CALL {
-                        let callee = tape[scan + 1];
-                        if module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN {
-                            ok = false;
-                            break;
-                        }
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                    scan = scan + TAPE_STRIDE;
-                }
-                if ok && saw_elided_copy {
+                (!use_blk || ctx[rblk_off + row_index(m)] == ctx[rblk_off + row_index(r)]) {
+                let top = (sp - 1) * 3;
+                if stk[top] == m && stk[top + 2] == bad_cnt && alias_cnt > stk[top + 1] {
                     var k = 0u32;
                     while k < TAPE_STRIDE {
                         tape[m + k] = 0u32;
@@ -267,12 +264,42 @@ fn ce_cleanup_empty_call_marks(tape: Words, module: Words, sl_ctx: SegLiveCtx) -
                     tape[m] = OP_TOMBSTONE;
                     tape[r] = OP_TOMBSTONE;
                     removed = removed + 1;
+                    sp = sp - 1;
+                    matched = true;
                 }
             }
+            if !matched {
+                let base = sp * 3;
+                if base == stk.length {
+                    stk.push(r);
+                    stk.push(0);
+                    stk.push(0);
+                } else {
+                    stk[base] = r;
+                    stk[base + 1] = 0;
+                    stk[base + 2] = 0;
+                }
+                sp = sp + 1;
+            }
+        } else if op == OP_ALIAS {
+            alias_cnt = alias_cnt + 1;
+        } else if op == OP_ARG_LINK || op == OP_TOMBSTONE || op == OP_REBRAND || op == OP_PLANNER_BARRIER {
+            // Safe inert/metadata row between mark and restore.
+        } else if op == OP_CALL {
+            let callee = tape[r + 1];
+            if module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN {
+                bad_cnt = bad_cnt + 1;
+            }
+        } else {
+            bad_cnt = bad_cnt + 1;
         }
         r = r + TAPE_STRIDE;
     }
     removed
+}
+
+fn ce_cleanup_empty_call_marks(tape: Words, module: Words, sl_ctx: SegLiveCtx) -> U32 {
+    ce_cleanup_empty_call_marks_core(tape, module, true, sl_ctx.row_blk_off, sl_ctx.data)
 }
 
 fn ce_scan_remaining_flags(tape: Words) -> U32 {
@@ -685,8 +712,7 @@ fn elide_last_use_copies(tape: Words, module: Words, result_in: U32, dbg: Words)
     u32_pair(new_result, CE_FLAG_CHANGED | rem_flags)
 }
 
-fn ce_ro_safe_between(tape: Words, row: U32, src: U32, crow: U32) -> Bool {
-    let op = tape[row];
+fn ce_ro_op_always_safe(op: U32) -> Bool {
     if op == OP_OBJECT_COPY || op == OP_ARG_LINK || op == OP_SCRATCH_MARK ||
         op == OP_CONST || op == OP_PARAM || op == OP_PARAM_U8 ||
         op == OP_OBJECT_LOAD || op == OP_OBJECT_ALLOC || op == OP_OBJECT_ELIDED ||
@@ -697,76 +723,22 @@ fn ce_ro_safe_between(tape: Words, row: U32, src: U32, crow: U32) -> Bool {
         op == OP_BYTES_LEN || op == OP_BYTES_IS_NULL {
         return true;
     }
+    op >= OP_SCALAR_BIN_FIRST && !native_effect_op(op) && !packed_mem_op(op) &&
+        op != OP_TASK_JOIN_CHECK && op != OP_SPAN_MAKE
+}
+
+fn ce_ro_safe_between(tape: Words, row: U32, src: U32, crow: U32) -> Bool {
+    let op = tape[row];
+    if ce_ro_op_always_safe(op) { return true; }
     if op == OP_OBJECT_STORE {
         let dst = tape[row + 1];
         return dst > crow && dst != src && ce_valid_row(dst, tape.length) && tape[dst] == OP_OBJECT_ALLOC;
     }
-    op >= OP_SCALAR_BIN_FIRST && !native_effect_op(op) && !packed_mem_op(op)
+    false
 }
 
 fn ce_cleanup_empty_call_marks_linear(tape: Words, module: Words) -> U32 {
-    let end = tape.length;
-    let n_rows = row_index(end);
-    let mark_uses_buf: Array<U32> = [];
-    let mark_uses = &mark_uses_buf;
-    append_zero_words(mark_uses, n_rows);
-
-    var r = TAPE_FIRST_ROW;
-    while r < end {
-        if tape[r] == OP_SCRATCH_RESTORE {
-            let m = tape[r + 1];
-            if ce_valid_row(m, end) && tape[m] == OP_SCRATCH_MARK {
-                let mi = row_index(m);
-                mark_uses[mi] = mark_uses[mi] + 1;
-            }
-        }
-        r = r + TAPE_STRIDE;
-    }
-
-    var removed = 0u32;
-    r = TAPE_FIRST_ROW;
-    while r < end {
-        if tape[r] == OP_SCRATCH_RESTORE {
-            let m = tape[r + 1];
-            if ce_valid_row(m, end) && m < r && tape[m] == OP_SCRATCH_MARK &&
-                mark_uses[row_index(m)] == 1u32 {
-                var ok = true;
-                var saw_elided_copy = false;
-                var scan = m + TAPE_STRIDE;
-                while scan < r {
-                    let sop = tape[scan];
-                    if sop == OP_ALIAS {
-                        saw_elided_copy = true;
-                    } else if sop == OP_ARG_LINK || sop == OP_TOMBSTONE || sop == OP_REBRAND || sop == OP_PLANNER_BARRIER {
-                        // Safe inert/metadata row between mark and restore (no control ops allowed).
-                    } else if sop == OP_CALL {
-                        let callee = tape[scan + 1];
-                        if module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN {
-                            ok = false;
-                            break;
-                        }
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                    scan = scan + TAPE_STRIDE;
-                }
-                if ok && saw_elided_copy {
-                    var k = 0u32;
-                    while k < TAPE_STRIDE {
-                        tape[m + k] = 0u32;
-                        tape[r + k] = 0u32;
-                        k = k + 1;
-                    }
-                    tape[m] = OP_TOMBSTONE;
-                    tape[r] = OP_TOMBSTONE;
-                    removed = removed + 1;
-                }
-            }
-        }
-        r = r + TAPE_STRIDE;
-    }
-    removed
+    ce_cleanup_empty_call_marks_core(tape, module, false, 0u32, tape)
 }
 
 // Post-finish pass: strip redundant OP_OBJECT_COPY rows whose sole use is as a non-sret
@@ -857,7 +829,8 @@ fn elide_ro_agg_copies(tape: Words, module: Words, result_in: U32, dbg: Words) -
                         let cid = id1 - 1;
                         use_cnt[cid] = use_cnt[cid] + 1;
                         let src = tape[av + 1];
-                        if callee_ro && ord < callee_arity && use_cnt[cid] == 1u32 && src != sret_dst {
+                        if callee_ro && ord < callee_arity && use_cnt[cid] == 1u32 &&
+                            unalias_rebrand(tape, src) != unalias_rebrand(tape, sret_dst) {
                             use_call[cid] = r;
                         } else {
                             bad[cid] = 1u32;
@@ -902,6 +875,12 @@ fn elide_ro_agg_copies(tape: Words, module: Words, result_in: U32, dbg: Words) -
         r = r + TAPE_STRIDE;
     }
 
+    let next_unsafe_buf: Array<U32> = [];
+    let min_dst_buf: Array<U32> = [];
+    let next_unsafe = &next_unsafe_buf;
+    let min_dst = &min_dst_buf;
+    var barrier_ready = false;
+
     var elided_count = 0u32;
     var ci = 0u32;
     while ci < n_copies {
@@ -911,13 +890,51 @@ fn elide_ro_agg_copies(tape: Words, module: Words, result_in: U32, dbg: Words) -
             if call_row > crow {
                 let src = tape[crow + 1];
                 var ok = true;
-                var scan = crow + TAPE_STRIDE;
-                while scan < call_row {
-                    if !ce_ro_safe_between(tape, scan, src, crow) {
-                        ok = false;
-                        break;
+                if crow + TAPE_STRIDE < call_row {
+                    if !barrier_ready {
+                        append_zero_words(next_unsafe, n_rows);
+                        append_zero_words(min_dst, n_rows);
+                        var nu = end;
+                        var md = U32_MAX;
+                        var bri = n_rows;
+                        while bri > 1u32 {
+                            bri = bri - 1u32;
+                            let br = bri * TAPE_STRIDE;
+                            let bop = tape[br];
+                            if ce_ro_op_always_safe(bop) {
+                                // Preserves segment next_unsafe and min_dst.
+                            } else if bop == OP_OBJECT_STORE {
+                                let dst = tape[br + 1];
+                                if ce_valid_row(dst, end) && tape[dst] == OP_OBJECT_ALLOC {
+                                    if dst < md { md = dst; }
+                                } else {
+                                    nu = br;
+                                    md = U32_MAX;
+                                }
+                            } else {
+                                nu = br;
+                                md = U32_MAX;
+                            }
+                            next_unsafe[bri] = nu;
+                            min_dst[bri] = md;
+                        }
+                        barrier_ready = true;
                     }
-                    scan = scan + TAPE_STRIDE;
+                    let start_ri = row_index(crow) + 1u32;
+                    if next_unsafe[start_ri] < call_row {
+                        ok = false;
+                    } else if min_dst[start_ri] <= crow {
+                        ok = false;
+                    } else if src > crow && min_dst[start_ri] != U32_MAX {
+                        var scan = crow + TAPE_STRIDE;
+                        while scan < call_row {
+                            if !ce_ro_safe_between(tape, scan, src, crow) {
+                                ok = false;
+                                break;
+                            }
+                            scan = scan + TAPE_STRIDE;
+                        }
+                    }
                 }
                 if ok {
                     tape[crow] = OP_ALIAS;

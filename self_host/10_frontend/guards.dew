@@ -984,7 +984,9 @@ fn guard_caller_len_stability_before(tape: Words, module: Words, limit: U32) -> 
         if op == OP_CALL {
             let callee = tape[r + 1];
             if module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN { return 0; }
-            if !total_leaf(module, callee) && (module[callee + MOD_FN_EFFECTS] & CALLEE_SAFE_FLAGS_MASK) == 0 &&
+            if !total_leaf(module, callee) &&
+                ((module[callee + MOD_FN_EFFECTS] & CALLEE_SAFE_FLAGS_MASK) == 0 ||
+                    (module[callee + MOD_FN_EFFECTS] & CALLEE_MUT_FLAGS_MASK) != 0) &&
                 !native_callee_svc_mask_ok(module, callee, X86_NON_RESIZE_SVC_ALLOW_MASK, true) {
                 if guard_callee_non_shrinking(module, callee) {
                     no_grow = false;
@@ -1116,7 +1118,9 @@ fn guard_body_len_stability(tape: Words, module: Words, caller: U32) -> U32 {
             let callee = tape[r + 1];
             if callee != caller {
                 if module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN { return 0; }
-                if !total_leaf(module, callee) && (module[callee + MOD_FN_EFFECTS] & CALLEE_SAFE_FLAGS_MASK) == 0 &&
+                if !total_leaf(module, callee) &&
+                    ((module[callee + MOD_FN_EFFECTS] & CALLEE_SAFE_FLAGS_MASK) == 0 ||
+                        (module[callee + MOD_FN_EFFECTS] & CALLEE_MUT_FLAGS_MASK) != 0) &&
                     !native_callee_svc_mask_ok(module, callee, X86_NON_RESIZE_SVC_ALLOW_MASK, true) {
                     if guard_callee_non_shrinking(module, callee) {
                         no_grow = false;
@@ -1298,7 +1302,7 @@ fn elide_proven_guard_panics(tape: Words, module: Words, caller: U32, caller_ent
 }
 
 fn guard_cond_proven_false(tape: Words, module: Words, caller: U32, expr_start: U32, cond: U32) -> Bool {
-    if tape[0] > 2 || (tape[6] & TAPE_IN_LOOP_COND_BIT) != 0 { return false; }
+    if tape[0] > 2 || (tape[6] & TAPE_FLAG_IN_LOOP_COND) != 0 { return false; }
     let caller_entry = guard_entry_for_unchecked(module, caller);
     if caller_entry == 0 || module[caller_entry + GUARD_ENTRY_FACTS] == 0 { return false; }
     let stab = guard_caller_len_stability_before(tape, module, expr_start);
@@ -1612,79 +1616,200 @@ fn infer_guard_op_may_shrink(tape: Words, module: Words, row: U32) -> Bool {
     false
 }
 
-fn infer_guard_range_shrink_free(tape: Words, module: Words, lo: U32, call_row: U32) -> Bool {
+fn infer_guard_build_ctx(tape: Words, module: Words, ctx: Words) -> Unit {
     let end = tape.length;
+    let n_rows = row_index(end);
+    // Header: [0]=pfx_off, [1]=oid_off, [2]=loops_off, [3]=loops_end, [4]=meta_off, [5]=end
+    ctx.push(0);
+    ctx.push(0);
+    ctx.push(0);
+    ctx.push(0);
+    ctx.push(0);
+    ctx.push(0);
+    let pfx_off = 6u32;
+    append_zero_words(ctx, (n_rows + 1) * 3);
+    let oid_off = ctx.length;
+    append_zero_words(ctx, n_rows);
+    let loops_off = ctx.length;
+
+    let tmp_pushes_buf: Array<U32> = [];
+    let tmp_pushes = &tmp_pushes_buf;
+    var s_sum = 0u32;
+    var c_sum = 0u32;
+    var b_sum = 0u32;
+    var r = TAPE_FIRST_ROW;
+    while r < end {
+        let ri = row_index(r);
+        let op = tape[r];
+        if infer_guard_op_may_shrink(tape, module, r) { s_sum = s_sum + 1; }
+        if op == OP_BRANCH {
+            c_sum = c_sum + 1;
+            if tape[r + 2] == 0 || tape[r + 6] == 0 { b_sum = b_sum + 1; }
+        } else if op == OP_EDGE {
+            c_sum = c_sum + 1;
+            let hdr = tape[r + 2];
+            if hdr == 0 {
+                b_sum = b_sum + 1;
+            } else if hdr >= TAPE_FIRST_ROW && hdr < r {
+                ctx.push(hdr);
+                ctx.push(r);
+            }
+        } else if op == OP_MATCH_TABLE {
+            c_sum = c_sum + 1;
+            b_sum = b_sum + 1;
+        } else if op == OP_RUNTIME_CALL {
+            let svc = tape[r + 1] & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+                svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64 {
+                let args_row = tape[r + 2];
+                if args_row >= TAPE_FIRST_ROW {
+                    let ow = infer_guard_unwrap_owner(tape, tape[args_row + 1]);
+                    if ow >= TAPE_FIRST_ROW && ow < r && tape[ow] == OP_RUNTIME_CALL {
+                        let osvc = tape[ow + 1] & RUNTIME_SVC_MASK;
+                        if osvc == SVC_ARRAY_NEW || osvc == SVC_ARRAY_NEW_U8 {
+                            tmp_pushes.push(ow);
+                            tmp_pushes.push(r);
+                        }
+                    }
+                }
+            }
+        }
+        let next_p = pfx_off + (ri + 1) * 3;
+        ctx[next_p] = s_sum;
+        ctx[next_p + 1] = c_sum;
+        ctx[next_p + 2] = b_sum;
+        r = r + TAPE_STRIDE;
+    }
+
+    let loops_end = ctx.length;
+    let meta_off = ctx.length;
+    var pi = 0u32;
+    while pi < tmp_pushes.length {
+        let ow = tmp_pushes[pi];
+        let oi = row_index(ow);
+        if ctx[oid_off + oi] == 0 {
+            let id = (ctx.length - meta_off) / 6;
+            ctx[oid_off + oi] = id + 1;
+            ctx.push(0);               // +0: head
+            ctx.push(0);               // +1: tail
+            ctx.push(0);               // +2: cur_e
+            ctx.push(0);               // +3: count
+            ctx.push(ow + TAPE_STRIDE);// +4: scan_r (U32_MAX = permanently blocked)
+            ctx.push(0);               // +5: max_tgt
+        }
+        pi = pi + 2;
+    }
+    pi = 0;
+    while pi < tmp_pushes.length {
+        let ow = tmp_pushes[pi];
+        let pr = tmp_pushes[pi + 1];
+        let mbase = meta_off + (ctx[oid_off + row_index(ow)] - 1) * 6;
+        let ent = ctx.length;
+        ctx.push(pr);
+        ctx.push(0);
+        if ctx[mbase] == 0 {
+            ctx[mbase] = ent;
+            ctx[mbase + 2] = ent;
+        } else {
+            ctx[ctx[mbase + 1] + 1] = ent;
+        }
+        ctx[mbase + 1] = ent;
+        pi = pi + 2;
+    }
+
+    ctx[0] = pfx_off;
+    ctx[1] = oid_off;
+    ctx[2] = loops_off;
+    ctx[3] = loops_end;
+    ctx[4] = meta_off;
+    ctx[5] = end;
+}
+
+fn infer_guard_range_shrink_free(ctx: Words, lo: U32, call_row: U32) -> Bool {
     var scan_start = if lo == 0 { TAPE_FIRST_ROW } else { lo + TAPE_STRIDE };
     var scan_end = call_row;
     // Extend the checked window over any loop enclosing `call_row` or `lo`
     // so a shrink on an earlier iteration cannot escape detection.
-    var r = TAPE_FIRST_ROW;
-    while r < end {
-        if tape[r] == OP_EDGE {
-            let hdr = tape[r + 2];
-            if hdr >= TAPE_FIRST_ROW && hdr < r {
-                if r > call_row && hdr <= call_row {
-                    if hdr < scan_start { scan_start = hdr; }
-                    if r > scan_end { scan_end = r; }
-                }
-                if lo != 0 && r > lo && hdr <= lo {
-                    if hdr < scan_start { scan_start = hdr; }
-                }
-            }
+    var li = ctx[2];
+    let loops_end = ctx[3];
+    while li < loops_end {
+        let hdr = ctx[li];
+        let edge = ctx[li + 1];
+        if edge > call_row && hdr <= call_row {
+            if hdr < scan_start { scan_start = hdr; }
+            if edge > scan_end { scan_end = edge; }
         }
-        r = r + TAPE_STRIDE;
+        if lo != 0 && edge > lo && hdr <= lo {
+            if hdr < scan_start { scan_start = hdr; }
+        }
+        li = li + 2;
     }
-    r = scan_start;
-    while r < scan_end {
-        if infer_guard_op_may_shrink(tape, module, r) { return false; }
-        r = r + TAPE_STRIDE;
-    }
-    true
+    if scan_start >= scan_end { return true; }
+    let pfx_off = ctx[0];
+    ctx[pfx_off + row_index(scan_end) * 3] == ctx[pfx_off + row_index(scan_start) * 3]
 }
 
-fn infer_guard_push_uncond(tape: Words, start: U32, push_row: U32) -> Bool {
-    var r = start + TAPE_STRIDE;
-    while r < push_row {
-        let op = tape[r];
-        if op == OP_BRANCH {
-            let yes = tape[r + 2];
-            let no = tape[r + 6];
-            if yes == 0 || yes > push_row || no == 0 || no > push_row { return false; }
-        } else if op == OP_EDGE {
-            let tgt = tape[r + 2];
-            if tgt == 0 || tgt > push_row || tgt < start { return false; }
-        } else if op == OP_MATCH_TABLE {
-            return false;
-        }
-        r = r + TAPE_STRIDE;
-    }
-    true
-}
-
-fn infer_guard_local_min_len(tape: Words, module: Words, owner: U32, call_row: U32) -> U32 {
+fn infer_guard_local_min_len(tape: Words, ctx: Words, owner: U32, call_row: U32) -> U32 {
     if owner < TAPE_FIRST_ROW || owner >= call_row || tape[owner] != OP_RUNTIME_CALL { return 0; }
     let owner_svc = tape[owner + 1] & RUNTIME_SVC_MASK;
     if owner_svc != SVC_ARRAY_NEW && owner_svc != SVC_ARRAY_NEW_U8 { return 0; }
-    if !infer_guard_range_shrink_free(tape, module, owner, call_row) { return 0; }
-    var count = 0u32;
-    var r = owner + TAPE_STRIDE;
-    while r < call_row {
-        if tape[r] == OP_RUNTIME_CALL {
-            let svc = tape[r + 1] & RUNTIME_SVC_MASK;
-            if svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
-                svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64 {
-                if infer_guard_unwrap_owner(tape, tape[tape[r + 2] + 1]) == owner &&
-                    infer_guard_push_uncond(tape, owner, r) {
-                    if count < U32_MAX - 1 { count = count + 1; }
-                }
-            }
+    let oi = row_index(owner);
+    let id1 = ctx[ctx[1] + oi];
+    if id1 == 0 { return 0; }
+    if !infer_guard_range_shrink_free(ctx, owner, call_row) { return 0; }
+    let pfx_off = ctx[0];
+    let mbase = ctx[4] + (id1 - 1) * 6;
+    var cur_e = ctx[mbase + 2];
+    var count = ctx[mbase + 3];
+    var scan_r = ctx[mbase + 4];
+    var max_tgt = ctx[mbase + 5];
+    let owner_bad = ctx[pfx_off + (oi + 1) * 3 + 2];
+    while cur_e != 0 {
+        let pr = ctx[cur_e];
+        if pr >= call_row { break; }
+        let pri = row_index(pr);
+        if scan_r == U32_MAX || ctx[pfx_off + pri * 3 + 2] != owner_bad {
+            scan_r = U32_MAX;
+            cur_e = 0;
+            break;
         }
-        r = r + TAPE_STRIDE;
+        if ctx[pfx_off + pri * 3 + 1] != ctx[pfx_off + row_index(scan_r) * 3 + 1] {
+            while scan_r < pr {
+                let sop = tape[scan_r];
+                if sop == OP_BRANCH {
+                    let yes = tape[scan_r + 2];
+                    let no = tape[scan_r + 6];
+                    if yes == 0 || no == 0 { scan_r = U32_MAX; break; }
+                    if yes > max_tgt { max_tgt = yes; }
+                    if no > max_tgt { max_tgt = no; }
+                } else if sop == OP_EDGE {
+                    let tgt = tape[scan_r + 2];
+                    if tgt == 0 || tgt < owner { scan_r = U32_MAX; break; }
+                    if tgt > max_tgt { max_tgt = tgt; }
+                } else if sop == OP_MATCH_TABLE {
+                    scan_r = U32_MAX;
+                    break;
+                }
+                scan_r = scan_r + TAPE_STRIDE;
+            }
+        } else {
+            scan_r = pr;
+        }
+        if scan_r == U32_MAX {
+            cur_e = 0;
+            break;
+        }
+        if max_tgt <= pr && count < U32_MAX - 1 { count = count + 1; }
+        cur_e = ctx[cur_e + 1];
     }
+    ctx[mbase + 2] = cur_e;
+    ctx[mbase + 3] = count;
+    ctx[mbase + 4] = scan_r;
+    ctx[mbase + 5] = max_tgt;
     count
 }
 
-fn infer_guard_callee_ret_min_len(tape: Words, module: Words, owner: U32, call_row: U32) -> U32 {
+fn infer_guard_callee_ret_min_len(tape: Words, module: Words, ctx: Words, owner: U32, call_row: U32) -> U32 {
     if owner < TAPE_FIRST_ROW || owner >= call_row || tape[owner] != OP_RUNTIME_CALL { return 0; }
     let owner_svc = tape[owner + 1] & RUNTIME_SVC_MASK;
     if owner_svc != SVC_ARRAY_NEW && owner_svc != SVC_ARRAY_NEW_U8 { return 0; }
@@ -1700,7 +1825,7 @@ fn infer_guard_callee_ret_min_len(tape: Words, module: Words, owner: U32, call_r
             let rec = ret_fact_lookup(module, callee);
             if rec != 0 && (module[rec + RF_REC_FLAGS] & RF_FLAG_ARR_MIN_LEN) != 0 &&
                 rf_call_sret_distinct(tape, r, owner) &&
-                infer_guard_range_shrink_free(tape, module, r, call_row) {
+                infer_guard_range_shrink_free(ctx, r, call_row) {
                 return module[rec + RF_REC_EXTRA];
             }
             return 0;
@@ -1710,14 +1835,16 @@ fn infer_guard_callee_ret_min_len(tape: Words, module: Words, owner: U32, call_r
     0
 }
 
-fn infer_guard_arg_const_len(tape: Words, module: Words, caller_entry: U32, owner: U32, call_row: U32) -> U32 {
+fn infer_guard_arg_const_len(tape: Words, module: Words, ctx: Words, caller_entry: U32, owner_and_call: U64) -> U32 {
+    let owner = u32_low(owner_and_call);
+    let call_row = u32_high(owner_and_call);
     if owner < TAPE_FIRST_ROW { return 0; }
-    let local_len = infer_guard_local_min_len(tape, module, owner, call_row);
-    let callee_len = infer_guard_callee_ret_min_len(tape, module, owner, call_row);
+    let local_len = infer_guard_local_min_len(tape, ctx, owner, call_row);
+    let callee_len = infer_guard_callee_ret_min_len(tape, module, ctx, owner, call_row);
     let best_local = if callee_len > local_len { callee_len } else { local_len };
     if best_local != 0 { return best_local; }
     if caller_entry != 0 && tape[owner] == OP_PARAM && array_view(tape[owner + 6]) &&
-        infer_guard_range_shrink_free(tape, module, 0, call_row) {
+        infer_guard_range_shrink_free(ctx, 0, call_row) {
         let ord = tape[owner + 1];
         var best = 0u32;
         var fact = module[caller_entry + GUARD_ENTRY_FACTS];
@@ -1735,6 +1862,7 @@ fn infer_guard_arg_const_len(tape: Words, module: Words, caller_entry: U32, owne
 fn infer_guard_arg_le_owner(
     tape: Words,
     module: Words,
+    ctx: Words,
     caller_entry: U32,
     owner_and_val: U64,
     call_and_clen: U64,
@@ -1750,13 +1878,13 @@ fn infer_guard_arg_le_owner(
         if svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 ||
             svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64 {
             let len_owner = infer_guard_unwrap_owner(tape, tape[tape[val + 2] + 1]);
-            if len_owner == owner && infer_guard_range_shrink_free(tape, module, val, call_row) {
+            if len_owner == owner && infer_guard_range_shrink_free(ctx, val, call_row) {
                 return true;
             }
         }
     }
     if caller_entry != 0 && tape[owner] == OP_PARAM && vop == OP_PARAM &&
-        array_view(tape[owner + 6]) && infer_guard_range_shrink_free(tape, module, 0, call_row) {
+        array_view(tape[owner + 6]) && infer_guard_range_shrink_free(ctx, 0, call_row) {
         let owner_key = tape[owner + 1] | U32_SIGN_BIT;
         let val_ord = tape[val + 1];
         var fact = module[caller_entry + GUARD_ENTRY_FACTS];
@@ -1834,6 +1962,9 @@ fn infer_guard_scan_caller(
         guard_entry_for_unchecked(module, caller)
     } else { 0u32 };
 
+    let gctx_buf: Array<U32> = [];
+    let gctx = &gctx_buf;
+
     var batch = TAPE_FIRST_ROW;
     while batch < end {
         var mask = tape_row_mask(tape, batch, MASK_OP_CALL, 0u64, U32_MAX);
@@ -1896,8 +2027,9 @@ fn infer_guard_scan_caller(
                                 let cur_min = cand_facts[foff];
                                 var ge_mask = cand_facts[foff + 1];
                                 if cur_min != 0 || ge_mask != 0 {
+                                    if gctx.length == 0 { infer_guard_build_ctx(tape, module, gctx); }
                                     let owner = infer_guard_unwrap_owner(tape, args[p]);
-                                    let c_len = infer_guard_arg_const_len(tape, module, caller_entry, owner, row);
+                                    let c_len = infer_guard_arg_const_len(tape, module, gctx, caller_entry, u32_pair(owner, row));
                                     if c_len < cur_min { cand_facts[foff] = c_len; }
                                     if ge_mask != 0 {
                                         var q = 0u32;
@@ -1905,7 +2037,7 @@ fn infer_guard_scan_caller(
                                             let bit = 1u32 << q;
                                             if (ge_mask & bit) != 0 {
                                                 let val_q = unalias(tape, args[q]);
-                                                if !infer_guard_arg_le_owner(tape, module, caller_entry,
+                                                if !infer_guard_arg_le_owner(tape, module, gctx, caller_entry,
                                                     u32_pair(owner, val_q), u32_pair(row, c_len)) {
                                                     ge_mask = ge_mask & (U32_MAX ^ bit);
                                                 }

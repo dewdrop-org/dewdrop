@@ -38,6 +38,7 @@ class Slot:
     serial: int = 0
     has_references: bool = False
     growable: bool = False
+    is_bytes: bool = False
 
     def identity(self, handle, scratch_bits=SCRATCH_BITS):
         if self.serial == 0:
@@ -294,11 +295,14 @@ class Host:
         slot = self.scratch[handle]
         slot.invalidate_references(self.max_serial)
         slot.growable = True
+        slot.is_bytes = False
         self.top += 1
         return handle
 
     def rt_array_u8(self, caller):
-        return self.rt_array(caller)
+        handle = self.rt_array(caller)
+        self.scratch[handle].is_bytes = True
+        return handle
 
     def slot(self, handle):
         arena = bool(handle & ARENA_HANDLE)
@@ -319,6 +323,7 @@ class Host:
             handle = self.rt_array(caller)
         slot = self.slot(handle)
         slot.growable = False
+        slot.is_bytes = False
         slot.words = array("I", [0]) * words
         return handle
 
@@ -373,7 +378,10 @@ class Host:
 
     def rt_copy(self, caller, src):
         source = self.slot(src)
-        dest = self.rt_array(caller) if source.growable else self.rt_object(caller, len(source.words), src & ARENA_HANDLE)
+        if source.growable:
+            dest = self.rt_array_u8(caller) if source.is_bytes else self.rt_array(caller)
+        else:
+            dest = self.rt_object(caller, len(source.words), src & ARENA_HANDLE)
         return self.rt_replace(caller, dest, src)
 
     @staticmethod
@@ -505,7 +513,8 @@ class Host:
             trap("array storage exhausted")
         s = 1 if stride == 0 else stride
         need = capacity * s
-        if need > 1073741823:
+        max_units = 4294967231 if slot.is_bytes else 1073741823
+        if need > max_units:
             return 0
         return 1
 
@@ -518,7 +527,10 @@ class Host:
     def rt_open_array(self, _caller, reference):
         if reference & U32_MAX != U32_MAX:
             trap("expected an array borrow")
-        return self.reference_slot(reference)[1]
+        slot, handle = self.reference_slot(reference)
+        if not slot.growable:
+            trap("expired array reference")
+        return handle
 
     def rt_view_len(self, caller, reference):
         return self.rt_array_length(caller, self.rt_open_array(caller, reference))
@@ -801,35 +813,91 @@ class Host:
         return self.rt_push64(caller, self.rt_open_array(caller, reference), value)
 
     def rt_array_ref(self, _caller, handle, index, width):
+        if width == 0:
+            if handle & ARENA_HANDLE:
+                slot = self.slot(handle)
+                if index > len(slot.words) or index >= ARENA_HANDLE:
+                    trap("array index out of bounds")
+                aidx = handle & (ARENA_HANDLE - 1)
+                return slot.identity(aidx, self.scratch_bits) | (index | ARENA_HANDLE)
+            slot = self.slot(handle)
+            if slot.is_bytes:
+                trap("invalid array reference")
+            if index > len(slot.words) or index >= ARENA_HANDLE:
+                trap("array index out of bounds")
+            return slot.identity(handle, self.scratch_bits) | index
+        if width & ARENA_HANDLE:
+            words = width & (ARENA_HANDLE - 1)
+            if handle & ARENA_HANDLE:
+                trap("expired array handle")
+            slot = self.slot(handle)
+            if not slot.growable or slot.is_bytes or words == 0:
+                trap("invalid array reference")
+            total = len(slot.words)
+            off = index * words
+            if off >= total or words > total - off or off >= ARENA_HANDLE:
+                trap("array index out of bounds")
+            return slot.identity(handle, self.scratch_bits) | off
+        if handle & ARENA_HANDLE:
+            trap("expired array handle")
         slot = self.slot(handle)
         if not slot.growable or width not in (1, 2):
             trap("invalid array reference")
+        if width == 2 and slot.is_bytes:
+            trap("array index out of bounds")
         self.word_offset(slot, index, width)
+        if index >= ARENA_HANDLE:
+            trap("array index out of bounds")
         return slot.identity(handle, self.scratch_bits) | index
 
     def reference_slot(self, reference):
         identity = reference >> 32
         if identity == U32_MAX:
             trap("expired array reference")
+        idx = reference & U32_MAX
+        if idx != U32_MAX and (idx & ARENA_HANDLE):
+            aidx = identity & self.scratch_mask
+            if aidx >= len(self.arena):
+                trap("expired array reference")
+            slot = self.arena[aidx]
+            if not slot.has_references or slot.serial != identity >> self.scratch_bits:
+                trap("expired array reference")
+            return slot, ARENA_HANDLE | aidx
         handle = identity & self.scratch_mask
         if handle >= self.top:
             trap("expired array reference")
         slot = self.scratch[handle]
-        if not slot.growable or not slot.has_references or slot.serial != identity >> self.scratch_bits:
+        if not slot.has_references or slot.serial != identity >> self.scratch_bits:
             trap("expired array reference")
         return slot, handle
 
     def reference(self, reference, width):
+        idx = reference & U32_MAX
+        if idx & ARENA_HANDLE:
+            trap("expired array reference")
         slot, _ = self.reference_slot(reference)
-        return slot, self.word_offset(slot, reference & U32_MAX, width)
+        if width == 2 and slot.is_bytes:
+            trap("array index out of bounds")
+        return slot, self.word_offset(slot, idx, width)
 
     def rt_ref_get(self, _caller, reference):
-        slot, offset = self.reference(reference, 1)
-        return self.read_element(slot, offset, 1)
+        idx = reference & U32_MAX
+        if idx == U32_MAX:
+            trap("expired array reference")
+        slot, _ = self.reference_slot(reference)
+        off = idx & (ARENA_HANDLE - 1) if (idx & ARENA_HANDLE) else idx
+        val = self.read_element(slot, self.word_offset(slot, off, 1), 1)
+        return val & 0xFF if slot.is_bytes else val
 
     def rt_ref_set(self, _caller, reference, value):
-        slot, offset = self.reference(reference, 1)
-        return self.write_element(slot, offset, value, 1)
+        idx = reference & U32_MAX
+        if idx == U32_MAX:
+            trap("expired array reference")
+        slot, _ = self.reference_slot(reference)
+        off = idx & (ARENA_HANDLE - 1) if (idx & ARENA_HANDLE) else idx
+        stored = value & 0xFF if slot.is_bytes else value
+        self.write_element(slot, self.word_offset(slot, off, 1), stored, 1)
+        return value & U32_MAX
 
     def rt_ref_get64(self, _caller, reference):
         slot, offset = self.reference(reference, 2)
