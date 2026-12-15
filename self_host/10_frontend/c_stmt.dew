@@ -1,0 +1,1325 @@
+// Direct-to-SSA C99 Frontend — Layer 10: Local initializers, statements, CFG, and function lowering.
+
+fn c_ptr_add_bytes(ctx: &CFnCtx, addr: U32, byte_off: U32) -> U32 {
+    if byte_off == 0 { return addr; }
+    let uty = c_usize(ctx);
+    let k = constant_node(ctx.tape, uty, u32_pair(byte_off, 0u32));
+    value_node(ctx.tape, if c_is64(ctx) { OP_I64_ADD } else { OP_I32_ADD }, addr, k, uty)
+}
+
+// ============================================================================
+// Runtime Local / Compound-Literal Initializers (Brace, Designated, String)
+// ============================================================================
+
+// Parse a chain of designators (`.field` / `[idx]`) starting at `ctx.meta[CFN_POS]`
+// relative to `(base_addr, base_cty)`, then consume optional `=` and initialize target.
+// Returns `u32_pair(next_arr_idx_or_0, next_field_off_or_0)` so caller can resume sequentially.
+recursive fn c_init_designated(ctx: &CFnCtx, base_addr: U32, base_cty: U32, is_arr: Bool) -> U64 {
+    let module = ctx.module;
+    let c_base = ctx.meta[CFN_CBASE];
+    var cur_addr = base_addr;
+    var cur_cty = base_cty;
+    var cur_boff = 0u32;
+    var cur_bwid = 0u32;
+    var first_idx = 0u32;
+    var first_next_field = 0u32;
+    var first_step = true;
+    let off_buf: Array<U32> = [0u32];
+    let vbuf: Array<U32> = [0u32, 0u32];
+
+    while !c_has_err(ctx) {
+        let tok = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+        if c_tok_is1(tok, 46) { // '.' field designator
+            let fname = c_scan(u32_high(tok), ctx.meta[CFN_LIMIT]);
+            if !c_tok_is_ident(fname) { let _ = c_fail(ctx, u32_low(fname)); return 0u64; }
+            ctx.meta[CFN_POS] = u32_high(fname);
+            if !c_ty_is_record(module, c_base, cur_cty) { let _ = c_fail(ctx, u32_low(fname)); return 0u64; }
+            off_buf[0] = 0u32;
+            let fnode = c_find_field(module, c_base, cur_cty, fname, &off_buf);
+            if fnode == 0 { let _ = c_fail(ctx, u32_low(fname)); return 0u64; }
+            if first_step {
+                let rk = c_ty_kind(module, c_base, cur_cty);
+                first_next_field = if rk == CTY_KIND_UNION { 0u32 } else { module[c_base + fnode + 6] };
+                first_step = false;
+            }
+            cur_addr = c_ptr_add_bytes(ctx, cur_addr, off_buf[0]);
+            cur_cty = module[c_base + fnode + 2];
+            cur_boff = module[c_base + fnode + 4];
+            cur_bwid = module[c_base + fnode + 5];
+            continue;
+        }
+        if c_tok_is1(tok, 91) { // '[' array index designator
+            if !c_ty_is_array(module, c_base, cur_cty) { let _ = c_fail(ctx, u32_low(tok)); return 0u64; }
+            vbuf[0] = 0u32; vbuf[1] = 0u32;
+            let after_idx = c_eval_const_expr(module, c_base, u32_high(tok), ctx.meta[CFN_LIMIT], &vbuf);
+            if after_idx == U32_MAX { let _ = c_fail(ctx, u32_low(tok)); return 0u64; }
+            let cl = c_scan(after_idx, ctx.meta[CFN_LIMIT]);
+            if !c_tok_is1(cl, 93) { let _ = c_fail(ctx, u32_low(cl)); return 0u64; }
+            ctx.meta[CFN_POS] = u32_high(cl);
+            let idx = vbuf[0];
+            if first_step {
+                first_idx = idx + 1u32;
+                first_step = false;
+            }
+            let ety = c_ty_sub(module, c_base, cur_cty);
+            let esz = c_ty_size(module, c_base, ety);
+            cur_addr = c_ptr_add_bytes(ctx, cur_addr, idx * esz);
+            cur_cty = ety;
+            cur_boff = 0u32;
+            cur_bwid = 0u32;
+            continue;
+        }
+        break;
+    }
+
+    let eq = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+    if c_tok_is1(eq, 61) { ctx.meta[CFN_POS] = u32_high(eq); }
+    if cur_bwid != 0 {
+        let rhs = c_expr_assign(ctx);
+        if !c_has_err(ctx) {
+            let _ = c_store_lval(ctx, cval_lval(cur_addr, cur_cty, cur_boff, cur_bwid), rhs);
+        }
+    } else {
+        c_init_from_current(ctx, cur_addr, cur_cty);
+    }
+    if is_arr { u32_pair(first_idx, 0u32) } else { u32_pair(0u32, first_next_field) }
+}
+
+// Lower a C99 initializer (expression, string literal, or `{ ... }` with optional designators)
+// into pre-zeroed stack memory at `dst_addr` of type `cty`.
+recursive fn c_init_from_current(ctx: &CFnCtx, dst_addr: U32, cty: U32) -> Unit {
+    if c_has_err(ctx) { return; }
+    let module = ctx.module;
+    let c_base = ctx.meta[CFN_CBASE];
+    let tok = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+    if c_tok_empty(tok) { let _ = c_fail(ctx, ctx.meta[CFN_POS]); return; }
+
+    // 1. String literal initializing a char/uchar array: `char s[16] = "hi";` or `char s[] = {"hi"};`
+    if c_ty_is_array(module, c_base, cty) {
+        let ety = c_ty_sub(module, c_base, cty);
+        if ety == CTY_CHAR || ety == CTY_UCHAR {
+            var str_tok = tok;
+            var brace_wrap = false;
+            if c_tok_is1(tok, 123) {
+                let inner = c_scan(u32_high(tok), ctx.meta[CFN_LIMIT]);
+                if !c_tok_empty(inner) && source_byte(u32_low(inner)) == 34 {
+                    str_tok = inner;
+                    brace_wrap = true;
+                }
+            }
+            if !c_tok_empty(str_tok) && source_byte(u32_low(str_tok)) == 34 {
+                let res = c_parse_string_lit(module, str_tok, ctx.meta[CFN_LIMIT]);
+                if u32_high(res) == U32_MAX { let _ = c_fail(ctx, u32_low(str_tok)); return; }
+                let lit_entry = u32_low(res);
+                var next_pos = u32_high(res);
+                if brace_wrap {
+                    let cb = c_scan(next_pos, ctx.meta[CFN_LIMIT]);
+                    if c_tok_is1(cb, 44) { next_pos = u32_high(cb); }
+                    let cb2 = c_scan(next_pos, ctx.meta[CFN_LIMIT]);
+                    if !c_tok_is1(cb2, 125) { let _ = c_fail(ctx, u32_low(cb2)); return; }
+                    next_pos = u32_high(cb2);
+                }
+                ctx.meta[CFN_POS] = next_pos;
+                let arr_sz = c_ty_size(module, c_base, cty);
+                let lit_len = module[lit_entry + 2];
+                let copy_len = if lit_len < arr_sz { lit_len } else { arr_sz };
+                let sptr = c_emit_string_ptr(ctx, lit_entry);
+                c_emit_memcpy(ctx, dst_addr, cv_row(sptr), copy_len);
+                return;
+            }
+        }
+    }
+
+    // 2. Brace-enclosed initializer `{ ... }`
+    if c_tok_is1(tok, 123) {
+        ctx.meta[CFN_POS] = u32_high(tok);
+        let p0 = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+        if c_tok_is1(p0, 125) {
+            // Empty `{}` (already zeroed by caller)
+            ctx.meta[CFN_POS] = u32_high(p0);
+            return;
+        }
+
+        // Scalar / pointer `{ expr }`
+        if !c_ty_is_array(module, c_base, cty) && !c_ty_is_record(module, c_base, cty) {
+            let rhs = c_expr_assign(ctx);
+            if c_has_err(ctx) { return; }
+            let _ = c_store_lval(ctx, cval_lval(dst_addr, cty, 0u32, 0u32), rhs);
+            let sep = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+            if c_tok_is1(sep, 44) { ctx.meta[CFN_POS] = u32_high(sep); }
+            let cl = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+            if !c_tok_is1(cl, 125) { let _ = c_fail(ctx, u32_low(cl)); return; }
+            ctx.meta[CFN_POS] = u32_high(cl);
+            return;
+        }
+
+        // Array `{ ... }`
+        if c_ty_is_array(module, c_base, cty) {
+            let ety = c_ty_sub(module, c_base, cty);
+            let esz = c_ty_size(module, c_base, ety);
+            let alen = module[c_base + cty + 2];
+            var idx = 0u32;
+            while !c_has_err(ctx) {
+                let itok = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+                if c_tok_is1(itok, 125) { ctx.meta[CFN_POS] = u32_high(itok); break; }
+                if c_tok_is1(itok, 91) {
+                    let dp = c_init_designated(ctx, dst_addr, cty, true);
+                    idx = u32_low(dp);
+                } else {
+                    if idx < alen || alen == U32_MAX {
+                        let eaddr = c_ptr_add_bytes(ctx, dst_addr, idx * esz);
+                        c_init_from_current(ctx, eaddr, ety);
+                    } else {
+                        let _ = c_expr_assign(ctx);
+                    }
+                    idx = idx + 1u32;
+                }
+                if c_has_err(ctx) { return; }
+                let sep = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+                if c_tok_is1(sep, 44) { ctx.meta[CFN_POS] = u32_high(sep); continue; }
+                if c_tok_is1(sep, 125) { ctx.meta[CFN_POS] = u32_high(sep); break; }
+                let _ = c_fail(ctx, u32_low(sep));
+                return;
+            }
+            return;
+        }
+
+        // Struct / union `{ ... }`
+        let is_union = c_ty_kind(module, c_base, cty) == CTY_KIND_UNION;
+        var fcur = module[c_base + cty + 1];
+        while !c_has_err(ctx) {
+            let itok = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+            if c_tok_is1(itok, 125) { ctx.meta[CFN_POS] = u32_high(itok); break; }
+            if c_tok_is1(itok, 46) {
+                let dp = c_init_designated(ctx, dst_addr, cty, false);
+                fcur = u32_high(dp);
+            } else {
+                // Skip unnamed bitfields (padding)
+                while fcur != 0 {
+                    let fns = module[c_base + fcur];
+                    let fne = module[c_base + fcur + 1u32];
+                    let fbw_chk = module[c_base + fcur + 5u32];
+                    if fns == fne && fbw_chk != 0 { fcur = module[c_base + fcur + 6u32]; }
+                    else { break; }
+                }
+                if fcur != 0 {
+                    let fty = module[c_base + fcur + 2];
+                    let foff = module[c_base + fcur + 3];
+                    let fbo = module[c_base + fcur + 4];
+                    let fbw = module[c_base + fcur + 5];
+                    let faddr = c_ptr_add_bytes(ctx, dst_addr, foff);
+                    if fbw != 0 {
+                        let rhs = c_expr_assign(ctx);
+                        if !c_has_err(ctx) {
+                            let _ = c_store_lval(ctx, cval_lval(faddr, fty, fbo, fbw), rhs);
+                        }
+                    } else {
+                        c_init_from_current(ctx, faddr, fty);
+                    }
+                    fcur = if is_union { 0u32 } else { module[c_base + fcur + 6] };
+                } else {
+                    let _ = c_expr_assign(ctx);
+                }
+            }
+            if c_has_err(ctx) { return; }
+            let sep = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+            if c_tok_is1(sep, 44) { ctx.meta[CFN_POS] = u32_high(sep); continue; }
+            if c_tok_is1(sep, 125) { ctx.meta[CFN_POS] = u32_high(sep); break; }
+            let _ = c_fail(ctx, u32_low(sep));
+            return;
+        }
+        return;
+    }
+
+    // 3. Plain non-brace expression initializer
+    let rhs = c_expr_assign(ctx);
+    if c_has_err(ctx) { return; }
+    let _ = c_store_lval(ctx, cval_lval(dst_addr, cty, 0u32, 0u32), rhs);
+}
+
+fn c_record_flat_no_pad(pool: Words, c_base: U32, cty: U32) -> Bool {
+    if c_ty_kind(pool, c_base, cty) != CTY_KIND_STRUCT { return false; }
+    let total = c_ty_size(pool, c_base, cty);
+    var sum = 0u32;
+    var f = pool[c_base + cty + 1];
+    while f != 0 {
+        if pool[c_base + f + 5] != 0 { return false; } // bitfield
+        let fty = pool[c_base + f + 2];
+        if c_ty_is_array(pool, c_base, fty) || c_ty_is_record(pool, c_base, fty) { return false; }
+        if pool[c_base + f + 3] != sum { return false; } // padding gap
+        sum = sum + c_ty_size(pool, c_base, fty);
+        f = pool[c_base + f + 6];
+    }
+    sum == total
+}
+
+// Fast path for `{ e0, e1, ... }` on a flat zero-padding struct without upfront memset.
+// Returns true if handled; returns false (without mutating pos/tape) if designator or `{}` requires fallback.
+fn c_try_init_flat_struct(ctx: &CFnCtx, dst_addr: U32, cty: U32) -> Bool {
+    let module = ctx.module;
+    let c_base = ctx.meta[CFN_CBASE];
+    if !c_record_flat_no_pad(module, c_base, cty) { return false; }
+    let open = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+    if !c_tok_is1(open, 123) { return false; }
+    let p0 = c_scan(u32_high(open), ctx.meta[CFN_LIMIT]);
+    if c_tok_is1(p0, 125) || c_tok_is1(p0, 46) { return false; }
+    // Peek ahead at top-level comma items to make sure no `.field` designator appears later.
+    var scan_p = u32_high(open);
+    var depth = 0u32;
+    while scan_p < ctx.meta[CFN_LIMIT] {
+        let t = c_scan(scan_p, ctx.meta[CFN_LIMIT]);
+        if c_tok_empty(t) { return false; }
+        if c_tok_is1(t, 123) || c_tok_is1(t, 40) || c_tok_is1(t, 91) { depth = depth + 1u32; }
+        else if c_tok_is1(t, 125) || c_tok_is1(t, 41) || c_tok_is1(t, 93) {
+            if depth == 0u32 { break; }
+            depth = depth - 1u32;
+        } else if depth == 0u32 && c_tok_is1(t, 44) {
+            let nxt = c_scan(u32_high(t), ctx.meta[CFN_LIMIT]);
+            if c_tok_is1(nxt, 46) { return false; }
+        }
+        scan_p = u32_high(t);
+    }
+    ctx.meta[CFN_POS] = u32_high(open);
+    var fcur = module[c_base + cty + 1];
+    while !c_has_err(ctx) {
+        let itok = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+        if c_tok_is1(itok, 125) { ctx.meta[CFN_POS] = u32_high(itok); break; }
+        if fcur != 0 {
+            let fty = module[c_base + fcur + 2];
+            let foff = module[c_base + fcur + 3];
+            let faddr = c_ptr_add_bytes(ctx, dst_addr, foff);
+            c_init_from_current(ctx, faddr, fty);
+            fcur = module[c_base + fcur + 6];
+        } else {
+            let _ = c_expr_assign(ctx);
+        }
+        if c_has_err(ctx) { return true; }
+        let sep = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+        if c_tok_is1(sep, 44) { ctx.meta[CFN_POS] = u32_high(sep); continue; }
+        if c_tok_is1(sep, 125) { ctx.meta[CFN_POS] = u32_high(sep); break; }
+        let _ = c_fail(ctx, u32_low(sep));
+        return true;
+    }
+    // Zero-fill any trailing omitted fields only!
+    while fcur != 0 {
+        let fty = module[c_base + fcur + 2];
+        let foff = module[c_base + fcur + 3];
+        c_emit_memset_zero(ctx, c_ptr_add_bytes(ctx, dst_addr, foff), c_ty_size(module, c_base, fty));
+        fcur = module[c_base + fcur + 6];
+    }
+    true
+}
+
+// ============================================================================
+// Labels, Goto, Loops, Switch Pre-Scan
+// ============================================================================
+
+fn c_get_or_add_label(ctx: &CFnCtx, tok: U64) -> U32 {
+    let ns = u32_low(tok);
+    let ne = u32_high(tok);
+    var i = 0u32;
+    while i < ctx.labels.length {
+        if same_name(ctx.labels[i], ctx.labels[i + 1], ns, ne) { return i / 4u32; }
+        i = i + 4u32;
+    }
+    let idx = ctx.labels.length / 4u32;
+    ctx.labels.push(ns);
+    ctx.labels.push(ne);
+    ctx.labels.push(0u32);
+    ctx.labels.push(0u32);
+    idx
+}
+
+fn c_push_loop(ctx: &CFnCtx, kind: U32, cont_blk: U32, sw_idx: U32, def_edge: U32) -> U32 {
+    let idx = ctx.loops.length / 4u32;
+    ctx.loops.push(kind);
+    ctx.loops.push(cont_blk);
+    ctx.loops.push(sw_idx);
+    ctx.loops.push(def_edge);
+    idx
+}
+
+fn c_patch_loop_edges(ctx: &CFnCtx, loop_idx: U32, edge_kind: U32, target_blk: U32) -> Unit {
+    var i = 0u32;
+    while i < ctx.loop_fix.length {
+        if ctx.loop_fix[i] == loop_idx && ctx.loop_fix[i + 1] == edge_kind {
+            let erow = ctx.loop_fix[i + 2];
+            ctx.tape[erow + 2] = target_blk;
+            ctx.loop_fix[i] = U32_MAX;
+        }
+        i = i + 3u32;
+    }
+}
+
+fn c_pop_loop(ctx: &CFnCtx) -> Unit {
+    if ctx.loops.length >= 4 {
+        ctx.loops.truncate(ctx.loops.length - 4u32);
+    }
+}
+
+// Find innermost enclosing loop (for `continue`: `want_loop == true`) or loop/switch (for `break`).
+fn c_find_loop_target(ctx: &CFnCtx, want_loop: Bool) -> U32 {
+    var i = ctx.loops.length;
+    while i >= 4 {
+        i = i - 4u32;
+        if !want_loop || ctx.loops[i] == 1u32 { return i / 4u32; }
+    }
+    U32_MAX
+}
+
+// Pre-scan a `switch` body span to collect all `case <const>:` values belonging to THIS switch
+// (skipping any nested `switch` bodies). Pushes `[val_lo, val_hi]` pairs into `out_vals`.
+// Returns 1 if any `case:` lies inside a `do` loop (Duff's device -> irreducible CFG), else 0.
+fn c_prescan_switch_cases(ctx: &CFnCtx, body_s: U32, body_e: U32, out_vals: Words) -> U32 {
+    let module = ctx.module;
+    let c_base = ctx.meta[CFN_CBASE];
+    var cur = body_s;
+    var saw_do = false;
+    var duff = 0u32;
+    let vbuf: Array<U32> = [0u32, 0u32];
+    while cur < body_e {
+        let tok = c_scan(cur, body_e);
+        if c_tok_empty(tok) { break; }
+        cur = u32_high(tok);
+        if feature_word(tok, "switch") {
+            let lp = c_scan(cur, body_e);
+            if c_tok_is1(lp, 40) { cur = c_skip_balanced(lp, body_e, 40, 41); }
+            let sb = c_scan(cur, body_e);
+            if c_tok_is1(sb, 123) { cur = c_skip_balanced(sb, body_e, 123, 125); }
+            continue;
+        }
+        if feature_word(tok, "do") {
+            saw_do = true;
+            continue;
+        }
+        if feature_word(tok, "case") {
+            if saw_do { duff = 1u32; }
+            vbuf[0] = 0u32; vbuf[1] = 0u32;
+            let after_e = c_eval_const_expr(module, c_base, cur, body_e, &vbuf);
+            if after_e != U32_MAX {
+                out_vals.push(vbuf[0]);
+                out_vals.push(vbuf[1]);
+                let col = c_scan(after_e, body_e);
+                cur = if c_tok_is1(col, 58) { u32_high(col) } else { after_e };
+            }
+        }
+    }
+    duff
+}
+
+// Emit switch case-dispatch comparison chain for `sw_val_row` (`sw_dty`), recording
+// `[sw_idx, vlo, vhi, br_row]` into `ctx.sw_cases` and returning `def_edge`.
+fn c_emit_switch_dispatch(
+    ctx: &CFnCtx,
+    sw_idx: U32,
+    sw_val_row: U32,
+    sw_dty: U32,
+    case_vals: Words
+) -> U32 {
+    let sw_wide = is_wide(sw_dty);
+    var ci = 0u32;
+    while ci < case_vals.length {
+        let vlo = case_vals[ci];
+        let vhi = case_vals[ci + 1];
+        let k = constant_node(ctx.tape, sw_dty, u32_pair(vlo, vhi));
+        let cmp_op = if sw_wide { OP_I64_EQ } else { OP_I32_EQ };
+        let eq = value_node(ctx.tape, cmp_op, sw_val_row, k, TY_BOOL);
+        let br = c_emit_branch(ctx, eq, 0, 0);
+        ctx.sw_cases.push(sw_idx);
+        ctx.sw_cases.push(vlo);
+        ctx.sw_cases.push(vhi);
+        ctx.sw_cases.push(br);
+        let next_cmp = c_emit_block(ctx);
+        ctx.tape[br + 6] = next_cmp;
+        ci = ci + 2u32;
+    }
+    c_emit_jump(ctx, 0)
+}
+
+// ============================================================================
+// Local Declarations
+// ============================================================================
+
+fn c_lower_local_decl(ctx: &CFnCtx) -> Unit {
+    let module = ctx.module;
+    let c_base = ctx.meta[CFN_CBASE];
+    let limit = ctx.meta[CFN_LIMIT];
+    let spec: Array<U32> = [0u32, 0u32, 0u32];
+    let after_spec = c_parse_decl_spec(module, c_base, ctx.meta[CFN_POS], limit, &spec);
+    if after_spec == U32_MAX { let _ = c_fail(ctx, ctx.meta[CFN_POS]); return; }
+    let base_cty = spec[0];
+    let sflags = spec[1];
+    let explicit_al = spec[2];
+    ctx.meta[CFN_POS] = after_spec;
+
+    let p0 = c_scan(ctx.meta[CFN_POS], limit);
+    if c_tok_is1(p0, 59) {
+        // Standalone local `struct Foo { ... };` or `enum E { ... };`
+        ctx.meta[CFN_POS] = u32_high(p0);
+        return;
+    }
+
+    let decl: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    while !c_has_err(ctx) {
+        let dpos = u32_low(c_scan(ctx.meta[CFN_POS], limit));
+        decl[0] = 0u32; decl[1] = 0u32; decl[2] = 0u32; decl[3] = 0u32;
+        let after_d = c_parse_declarator(module, c_base, base_cty, ctx.meta[CFN_POS], limit, &decl);
+        if after_d == U32_MAX { let _ = c_fail(ctx, ctx.meta[CFN_POS]); return; }
+        var d_cty = decl[0];
+        let ns = decl[1];
+        let ne = decl[2];
+        ctx.meta[CFN_POS] = after_d;
+
+        if (sflags & CDECL_TYPEDEF) != 0 {
+            if ns < ne { c_add_typedef(module, c_base, u32_pair(ns, ne), d_cty); }
+        } else if (sflags & CDECL_STATIC) != 0 && ns < ne && !c_ty_is_func(module, c_base, d_cty) {
+            // Look up pre-scanned anonymous `MOD_KIND_STATIC` slot for this `static` local!
+            let sl = c_find_static_local(module, c_base, ctx.meta[CFN_ROW], dpos);
+            let eq = c_scan(ctx.meta[CFN_POS], limit);
+            if c_tok_is1(eq, 61) {
+                let ie = c_skip_initializer_span(u32_high(eq), limit);
+                ctx.meta[CFN_POS] = ie;
+            }
+            if sl != 0 {
+                let srow = module[c_base + sl + 2];
+                let scty = module[c_base + sl + 3];
+                if !c_is64(ctx) { wasm_mark_host_stack(module); }
+                module[srow + MOD_FN_BODY_FLAGS] = module[srow + MOD_FN_BODY_FLAGS] | 3u32;
+                let addr = value_node(ctx.tape, OP_ADDR_STATIC, srow, 0, c_usize(ctx));
+                c_push_local(ctx, u32_pair(ns, ne), scty, addr, module[c_base + CS_SCOPE_DEPTH]);
+            }
+        } else if (sflags & CDECL_EXTERN) != 0 || c_ty_is_func(module, c_base, d_cty) {
+            // Local `extern` or local function prototype: skip optional initializer if any
+            let eq = c_scan(ctx.meta[CFN_POS], limit);
+            if c_tok_is1(eq, 61) {
+                ctx.meta[CFN_POS] = c_skip_initializer_span(u32_high(eq), limit);
+            }
+        } else if ns < ne {
+            let eq = c_scan(ctx.meta[CFN_POS], limit);
+            let has_init = c_tok_is1(eq, 61);
+            if has_init {
+                let init_s = u32_high(eq);
+                if c_ty_is_array(module, c_base, d_cty) && module[c_base + d_cty + 2] == U32_MAX {
+                    let init_e = c_skip_initializer_span(init_s, limit);
+                    d_cty = c_infer_array_len(module, c_base, d_cty, init_s, init_e);
+                }
+            }
+            let sz = c_ty_size(module, c_base, d_cty);
+            var al = c_ty_align(module, c_base, d_cty);
+            if explicit_al > al { al = explicit_al; }
+            let slot = c_alloca(ctx, sz, al, false);
+            c_push_local(ctx, u32_pair(ns, ne), d_cty, slot, module[c_base + CS_SCOPE_DEPTH]);
+            if has_init {
+                ctx.meta[CFN_POS] = u32_high(eq);
+                if c_ty_is_record(module, c_base, d_cty) && !c_tok_is1(c_scan(u32_high(eq), limit), 123) {
+                    // Direct struct copy/call init overwrites all `sz` bytes — no pre-zero needed!
+                    c_init_from_current(ctx, slot, d_cty);
+                } else if c_ty_is_record(module, c_base, d_cty) && c_try_init_flat_struct(ctx, slot, d_cty) {
+                    // Flat zero-padding struct initialized directly without redundant memset!
+                } else {
+                    if c_ty_is_array(module, c_base, d_cty) || c_ty_is_record(module, c_base, d_cty) {
+                        // C99 guarantees omitted aggregate initializer elements are zero-initialized!
+                        c_emit_memset_zero(ctx, slot, sz);
+                    }
+                    c_init_from_current(ctx, slot, d_cty);
+                }
+            }
+        }
+
+        if c_has_err(ctx) { return; }
+        let sep = c_scan(ctx.meta[CFN_POS], limit);
+        if c_tok_is1(sep, 44) { ctx.meta[CFN_POS] = u32_high(sep); continue; }
+        if c_tok_is1(sep, 59) { ctx.meta[CFN_POS] = u32_high(sep); return; }
+        let _ = c_fail(ctx, u32_low(sep));
+        return;
+    }
+}
+
+// ============================================================================
+// Return Lowering & Statement Dispatch
+// ============================================================================
+
+fn c_find_named_fn(module: Words, name: String) -> U32 {
+    let end = module[0];
+    var r = 2u32;
+    while r < end {
+        let k = module[r + MOD_FN_KIND];
+        if k <= MOD_KIND_PUB && feature_word(u32_pair(module[r], module[r + MOD_FN_NAME_END]), name) {
+            return r;
+        }
+        r = r + MOD_FN_STRIDE;
+    }
+    0u32
+}
+
+fn c_is_main_fn(module: Words, row: U32) -> Bool {
+    module[row + MOD_FN_KIND] == MOD_KIND_PUB &&
+        feature_word(u32_pair(module[row], module[row + MOD_FN_NAME_END]), "main")
+}
+
+fn c_emit_return_val(ctx: &CFnCtx, val_row: U32) -> Unit {
+    let tape = ctx.tape;
+    let module = ctx.module;
+    if c_is_main_fn(module, ctx.meta[CFN_ROW]) {
+        let flush_fn = c_find_named_fn(module, "fflush");
+        if flush_fn != 0 && module[flush_fn + MOD_FN_ARITY] == 1 {
+            let zptr = constant_node(tape, c_usize(ctx), 0u64);
+            let arg = value_node(tape, OP_ARG_LINK, zptr, 0, 0);
+            record_invoke(module, ctx.meta[CFN_ROW], flush_fn);
+            record_recursion_call(module, flush_fn);
+            let fcall = value_node(tape, OP_CALL, flush_fn, arg, module[flush_fn + MOD_FN_RETURN_TYPE]);
+            tape[2] = fcall;
+        }
+    }
+    let ret_node = if val_row <= 1u32 { constant_node(tape, TY_UNIT, 0u64) } else { val_row };
+    tape[6] = tape[6] | TAPE_FLAG_CONTROL;
+    let _ = value_node(tape, OP_RETURN, ret_node, 0, 0);
+    ctx.meta[CFN_DEAD] = 1u32;
+}
+
+fn c_lower_return(ctx: &CFnCtx) -> Unit {
+    let module = ctx.module;
+    let c_base = ctx.meta[CFN_CBASE];
+    let ret_cty = ctx.meta[CFN_RET_CTY];
+    let sret_param = ctx.meta[CFN_SRET_PARAM];
+    let tok = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+
+    if c_tok_is1(tok, 59) {
+        ctx.meta[CFN_POS] = u32_high(tok);
+        if ctx.meta[CFN_DEAD] != 0 { return; }
+        if ret_cty == CTY_VOID || sret_param != 0 {
+            c_emit_return_val(ctx, 1u32);
+        } else {
+            let dty = c_ty_to_dew_ty(module, c_base, ret_cty);
+            c_emit_return_val(ctx, constant_node(ctx.tape, dty, 0u64));
+        }
+        return;
+    }
+
+    let expr_v = c_expr_comma(ctx);
+    if c_has_err(ctx) { return; }
+    let sc = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+    if !c_tok_is1(sc, 59) { let _ = c_fail(ctx, u32_low(sc)); return; }
+    ctx.meta[CFN_POS] = u32_high(sc);
+    if ctx.meta[CFN_DEAD] != 0 { return; }
+
+    if ret_cty == CTY_VOID {
+        c_emit_return_val(ctx, 1u32);
+        return;
+    }
+    if sret_param != 0 {
+        let rsz = c_ty_size(module, c_base, ret_cty);
+        c_emit_memcpy(ctx, sret_param, cv_row(expr_v), rsz);
+        c_emit_return_val(ctx, 1u32);
+        return;
+    }
+    if c_ty_is_record(module, c_base, ret_cty) {
+        // <= 8B struct/union returned packed in a U64 register
+        let rsz = c_ty_size(module, c_base, ret_cty);
+        if rsz == 8u32 {
+            let packed = c_emit_mem_load(ctx, cv_row(expr_v), 8u32, false, TY_U64);
+            c_emit_return_val(ctx, packed);
+            return;
+        }
+        let tmp = c_alloca(ctx, 8u32, 8u32, false);
+        c_emit_memset_zero(ctx, tmp, 8u32);
+        c_emit_memcpy(ctx, tmp, cv_row(expr_v), rsz);
+        let packed = c_emit_mem_load(ctx, tmp, 8u32, false, TY_U64);
+        c_emit_return_val(ctx, packed);
+        return;
+    }
+    let cast_v = c_cast(ctx, expr_v, ret_cty);
+    c_emit_return_val(ctx, cv_row(cast_v));
+}
+
+recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
+    if c_has_err(ctx) { return; }
+    let module = ctx.module;
+    let c_base = ctx.meta[CFN_CBASE];
+    let limit = ctx.meta[CFN_LIMIT];
+    let tok = c_scan(ctx.meta[CFN_POS], limit);
+    if c_tok_empty(tok) { let _ = c_fail(ctx, ctx.meta[CFN_POS]); return; }
+
+    // Empty statement `;`
+    if c_tok_is1(tok, 59) {
+        ctx.meta[CFN_POS] = u32_high(tok);
+        return;
+    }
+
+    // Compound block `{ ... }`
+    if c_tok_is1(tok, 123) {
+        ctx.meta[CFN_POS] = u32_high(tok);
+        let saved_depth = c_scope_push(module, c_base);
+        let saved_locals = ctx.locals.length;
+        let savbuf: Array<U32> = [0u32, 0u32];
+        while !c_has_err(ctx) {
+            let itok = c_scan(ctx.meta[CFN_POS], limit);
+            if c_tok_empty(itok) { let _ = c_fail(ctx, ctx.meta[CFN_POS]); break; }
+            if c_tok_is1(itok, 125) {
+                ctx.meta[CFN_POS] = u32_high(itok);
+                break;
+            }
+            if feature_word(itok, "_Static_assert") {
+                let p1 = c_scan(u32_high(itok), limit);
+                if !c_tok_is1(p1, 40) { let _ = c_fail(ctx, u32_low(p1)); break; }
+                savbuf[0] = 0u32; savbuf[1] = 0u32;
+                let ae = c_eval_const_expr(module, c_base, u32_high(p1), limit, &savbuf);
+                if ae == U32_MAX || (savbuf[0] == 0 && savbuf[1] == 0) { let _ = c_fail(ctx, u32_low(itok)); break; }
+                ctx.meta[CFN_POS] = c_skip_balanced(p1, limit, 40, 41);
+                let sc = c_scan(ctx.meta[CFN_POS], limit);
+                if c_tok_is1(sc, 59) { ctx.meta[CFN_POS] = u32_high(sc); }
+                continue;
+            }
+            // Check for label `ident:` BEFORE checking decl-spec (a typedef name could also be a label!)
+            if c_tok_is_ident(itok) && !c_tok_is_keyword(itok) {
+                let colon = c_scan(u32_high(itok), limit);
+                if c_tok_is1(colon, 58) {
+                    c_lower_stmt(ctx);
+                    continue;
+                }
+            }
+            if c_starts_decl_spec(module, c_base, itok) {
+                c_lower_local_decl(ctx);
+            } else {
+                c_lower_stmt(ctx);
+            }
+        }
+        c_pop_locals(ctx, saved_locals);
+        c_scope_pop(module, c_base, saved_depth);
+        return;
+    }
+
+    // `return [expr];`
+    if feature_word(tok, "return") {
+        ctx.meta[CFN_POS] = u32_high(tok);
+        c_lower_return(ctx);
+        return;
+    }
+
+    // `if (cond) then_stmt [else else_stmt]`
+    if feature_word(tok, "if") {
+        let lp = c_scan(u32_high(tok), limit);
+        if !c_tok_is1(lp, 40) { let _ = c_fail(ctx, u32_low(lp)); return; }
+        ctx.meta[CFN_POS] = u32_high(lp);
+        let cond_v = c_expr_comma(ctx);
+        if c_has_err(ctx) { return; }
+        let rp = c_scan(ctx.meta[CFN_POS], limit);
+        if !c_tok_is1(rp, 41) { let _ = c_fail(ctx, u32_low(rp)); return; }
+        ctx.meta[CFN_POS] = u32_high(rp);
+
+        let cb = c_to_bool(ctx, cond_v);
+        let br = c_emit_branch(ctx, cb, 0, 0);
+        let then_blk = c_emit_block(ctx);
+        ctx.tape[br + 2] = then_blk;
+        c_lower_stmt(ctx);
+        if c_has_err(ctx) { return; }
+        let then_jump = if ctx.meta[CFN_DEAD] == 0 { c_emit_jump(ctx, 0) } else { 0u32 };
+
+        let maybe_else = c_scan(ctx.meta[CFN_POS], limit);
+        if feature_word(maybe_else, "else") {
+            ctx.meta[CFN_POS] = u32_high(maybe_else);
+            let else_blk = c_emit_block(ctx);
+            ctx.tape[br + 6] = else_blk;
+            c_lower_stmt(ctx);
+            if c_has_err(ctx) { return; }
+            let else_jump = if ctx.meta[CFN_DEAD] == 0 { c_emit_jump(ctx, 0) } else { 0u32 };
+            if then_jump != 0 || else_jump != 0 {
+                let join_blk = c_emit_block(ctx);
+                if then_jump != 0 { ctx.tape[then_jump + 2] = join_blk; }
+                if else_jump != 0 { ctx.tape[else_jump + 2] = join_blk; }
+            } else {
+                // Both arms terminated; keep CFN_DEAD = 1
+                ctx.meta[CFN_DEAD] = 1u32;
+            }
+        } else {
+            let join_blk = c_emit_block(ctx);
+            ctx.tape[br + 6] = join_blk;
+            if then_jump != 0 { ctx.tape[then_jump + 2] = join_blk; }
+        }
+        return;
+    }
+
+    // `while (cond) body`
+    if feature_word(tok, "while") {
+        let lp = c_scan(u32_high(tok), limit);
+        if !c_tok_is1(lp, 40) { let _ = c_fail(ctx, u32_low(lp)); return; }
+        ctx.meta[CFN_POS] = u32_high(lp);
+        let cond_blk = c_emit_block(ctx);
+        let cond_v = c_expr_comma(ctx);
+        if c_has_err(ctx) { return; }
+        let rp = c_scan(ctx.meta[CFN_POS], limit);
+        if !c_tok_is1(rp, 41) { let _ = c_fail(ctx, u32_low(rp)); return; }
+        ctx.meta[CFN_POS] = u32_high(rp);
+
+        let cb = c_to_bool(ctx, cond_v);
+        let br = c_emit_branch(ctx, cb, 0, 0);
+        let body_blk = c_emit_block(ctx);
+        ctx.tape[br + 2] = body_blk;
+
+        let lidx = c_push_loop(ctx, 1u32, cond_blk, 0u32, 0u32);
+        c_lower_stmt(ctx);
+        if c_has_err(ctx) { c_pop_loop(ctx); return; }
+        if ctx.meta[CFN_DEAD] == 0 {
+            let _ = c_emit_jump(ctx, cond_blk);
+        }
+        let exit_blk = c_emit_block(ctx);
+        ctx.tape[br + 6] = exit_blk;
+        c_patch_loop_edges(ctx, lidx, 0u32, exit_blk);
+        c_patch_loop_edges(ctx, lidx, 1u32, cond_blk);
+        c_pop_loop(ctx);
+        return;
+    }
+
+    // `do body while (cond);`
+    if feature_word(tok, "do") {
+        ctx.meta[CFN_POS] = u32_high(tok);
+        // Check if we are immediately inside a Duff's-device switch whose pending dispatch belongs at this loop header!
+        var duff_sw_li = U32_MAX;
+        if ctx.loops.length >= 4 {
+            let top = ctx.loops.length - 4u32;
+            if ctx.loops[top] == 3u32 { duff_sw_li = top; }
+        }
+        let body_blk = c_emit_block(ctx);
+        if duff_sw_li != U32_MAX {
+            // Reducible Duff's-device entry dispatch at the `do` loop header (`body_blk` dominates entire loop!)
+            let sw_idx = ctx.loops[duff_sw_li + 2];
+            let pend_slot = ctx.loops[duff_sw_li + 1];
+            let sw_val_row = ctx.loops[duff_sw_li + 3];
+            // Mark consumed so nested `do` loops don't re-emit dispatch
+            ctx.loops[duff_sw_li] = 2u32;
+            let pv = c_emit_mem_load(ctx, pend_slot, 4u32, false, TY_I32);
+            let is_pend = value_node(ctx.tape, OP_I32_NE, pv, constant_node(ctx.tape, TY_I32, 0u64), TY_BOOL);
+            let dbr = c_emit_branch(ctx, is_pend, 0, 0);
+            let disp_blk = c_emit_block(ctx);
+            ctx.tape[dbr + 2] = disp_blk;
+            c_emit_mem_store(ctx, pend_slot, constant_node(ctx.tape, TY_I32, 0u64), 4u32);
+            // Collect this switch's case values from `ctx.sw_cases` (stored with br=0 during pre-scan)
+            let sw_dty = ctx.tape[sw_val_row + 6];
+            let sw_wide = is_wide(sw_dty);
+            var si = 0u32;
+            var first_case_br = 0u32;
+            while si < ctx.sw_cases.length {
+                if ctx.sw_cases[si] == sw_idx && ctx.sw_cases[si + 3] == 0 {
+                    let vlo = ctx.sw_cases[si + 1];
+                    let vhi = ctx.sw_cases[si + 2];
+                    let k = constant_node(ctx.tape, sw_dty, u32_pair(vlo, vhi));
+                    let cmp_op = if sw_wide { OP_I64_EQ } else { OP_I32_EQ };
+                    let eq = value_node(ctx.tape, cmp_op, sw_val_row, k, TY_BOOL);
+                    let cbr = c_emit_branch(ctx, eq, 0, 0);
+                    ctx.sw_cases[si + 3] = cbr;
+                    if first_case_br == 0 { first_case_br = cbr; }
+                    let nblk = c_emit_block(ctx);
+                    ctx.tape[cbr + 6] = nblk;
+                }
+                si = si + 4u32;
+            }
+            let def_edge = c_emit_jump(ctx, 0);
+            ctx.loops[duff_sw_li + 3] = def_edge;
+            let iter_blk = c_emit_block(ctx);
+            ctx.tape[dbr + 6] = iter_blk;
+            // First case (e.g. `case 0:` right before `do {`) targets `iter_blk`!
+            if first_case_br != 0 { ctx.tape[first_case_br + 2] = iter_blk; }
+        }
+        let lidx = c_push_loop(ctx, 1u32, 0u32, 0u32, 0u32);
+        c_lower_stmt(ctx);
+        if c_has_err(ctx) { c_pop_loop(ctx); return; }
+
+        let wtok = c_scan(ctx.meta[CFN_POS], limit);
+        if !feature_word(wtok, "while") { c_pop_loop(ctx); let _ = c_fail(ctx, u32_low(wtok)); return; }
+        let lp = c_scan(u32_high(wtok), limit);
+        if !c_tok_is1(lp, 40) { c_pop_loop(ctx); let _ = c_fail(ctx, u32_low(lp)); return; }
+        ctx.meta[CFN_POS] = u32_high(lp);
+
+        let cond_blk = c_emit_block(ctx);
+        c_patch_loop_edges(ctx, lidx, 1u32, cond_blk);
+        let cond_v = c_expr_comma(ctx);
+        if c_has_err(ctx) { c_pop_loop(ctx); return; }
+        let rp = c_scan(ctx.meta[CFN_POS], limit);
+        if !c_tok_is1(rp, 41) { c_pop_loop(ctx); let _ = c_fail(ctx, u32_low(rp)); return; }
+        let sc = c_scan(u32_high(rp), limit);
+        if !c_tok_is1(sc, 59) { c_pop_loop(ctx); let _ = c_fail(ctx, u32_low(sc)); return; }
+        ctx.meta[CFN_POS] = u32_high(sc);
+
+        let cb = c_to_bool(ctx, cond_v);
+        let br = c_emit_branch(ctx, cb, body_blk, 0);
+        let exit_blk = c_emit_block(ctx);
+        ctx.tape[br + 6] = exit_blk;
+        c_patch_loop_edges(ctx, lidx, 0u32, exit_blk);
+        c_pop_loop(ctx);
+        return;
+    }
+
+    // `for (init; cond; step) body`
+    if feature_word(tok, "for") {
+        let lp = c_scan(u32_high(tok), limit);
+        if !c_tok_is1(lp, 40) { let _ = c_fail(ctx, u32_low(lp)); return; }
+        ctx.meta[CFN_POS] = u32_high(lp);
+        let saved_depth = c_scope_push(module, c_base);
+        let saved_locals = ctx.locals.length;
+
+        // 1. Init clause (decl, expr, or empty `;`)
+        let itok = c_scan(ctx.meta[CFN_POS], limit);
+        if c_tok_is1(itok, 59) {
+            ctx.meta[CFN_POS] = u32_high(itok);
+        } else if c_starts_decl_spec(module, c_base, itok) {
+            c_lower_local_decl(ctx);
+        } else {
+            let _ = c_expr_comma(ctx);
+            let sc = c_scan(ctx.meta[CFN_POS], limit);
+            if !c_tok_is1(sc, 59) { c_pop_locals(ctx, saved_locals); c_scope_pop(module, c_base, saved_depth); let _ = c_fail(ctx, u32_low(sc)); return; }
+            ctx.meta[CFN_POS] = u32_high(sc);
+        }
+        if c_has_err(ctx) { c_pop_locals(ctx, saved_locals); c_scope_pop(module, c_base, saved_depth); return; }
+
+        // 2. Cond clause
+        let cond_blk = c_emit_block(ctx);
+        var br = 0u32;
+        let ctok = c_scan(ctx.meta[CFN_POS], limit);
+        if c_tok_is1(ctok, 59) {
+            ctx.meta[CFN_POS] = u32_high(ctok);
+        } else {
+            let cond_v = c_expr_comma(ctx);
+            if c_has_err(ctx) { c_pop_locals(ctx, saved_locals); c_scope_pop(module, c_base, saved_depth); return; }
+            let sc2 = c_scan(ctx.meta[CFN_POS], limit);
+            if !c_tok_is1(sc2, 59) { c_pop_locals(ctx, saved_locals); c_scope_pop(module, c_base, saved_depth); let _ = c_fail(ctx, u32_low(sc2)); return; }
+            ctx.meta[CFN_POS] = u32_high(sc2);
+            let cb = c_to_bool(ctx, cond_v);
+            br = c_emit_branch(ctx, cb, 0, 0);
+        }
+
+        // 3. Save step span (skip to matching `)`) so we lower `body` before `step`!
+        let step_s = ctx.meta[CFN_POS];
+        let after_header = c_skip_balanced(lp, limit, 40, 41);
+        // `after_header` points right after `)` — locate `)` backwards by scanning from `step_s`
+        var step_e = step_s;
+        var pd = 0u32;
+        var sc_cur = step_s;
+        while sc_cur < after_header {
+            let st = c_scan(sc_cur, after_header);
+            if c_tok_empty(st) { break; }
+            if c_tok_is1(st, 40) { pd = pd + 1; }
+            else if c_tok_is1(st, 41) {
+                if pd == 0 { step_e = u32_low(st); break; }
+                pd = pd - 1;
+            }
+            sc_cur = u32_high(st);
+        }
+        ctx.meta[CFN_POS] = after_header;
+
+        let body_blk = c_emit_block(ctx);
+        if br != 0 { ctx.tape[br + 2] = body_blk; }
+        let lidx = c_push_loop(ctx, 1u32, 0u32, 0u32, 0u32);
+        c_lower_stmt(ctx);
+        let body_after = ctx.meta[CFN_POS];
+        if c_has_err(ctx) {
+            c_pop_loop(ctx);
+            c_pop_locals(ctx, saved_locals);
+            c_scope_pop(module, c_base, saved_depth);
+            return;
+        }
+
+        // 4. Step block
+        let step_blk = c_emit_block(ctx);
+        c_patch_loop_edges(ctx, lidx, 1u32, step_blk);
+        let first_step_tok = c_scan(step_s, step_e);
+        if !c_tok_empty(first_step_tok) {
+            let saved_lim = ctx.meta[CFN_LIMIT];
+            ctx.meta[CFN_POS] = step_s;
+            ctx.meta[CFN_LIMIT] = step_e;
+            let _ = c_expr_comma(ctx);
+            ctx.meta[CFN_LIMIT] = saved_lim;
+        }
+        ctx.meta[CFN_POS] = body_after;
+        if ctx.meta[CFN_DEAD] == 0 {
+            let _ = c_emit_jump(ctx, cond_blk);
+        }
+
+        let exit_blk = c_emit_block(ctx);
+        if br != 0 { ctx.tape[br + 6] = exit_blk; }
+        c_patch_loop_edges(ctx, lidx, 0u32, exit_blk);
+        c_pop_loop(ctx);
+        c_pop_locals(ctx, saved_locals);
+        c_scope_pop(module, c_base, saved_depth);
+        return;
+    }
+
+    // `switch (expr) body`
+    if feature_word(tok, "switch") {
+        let lp = c_scan(u32_high(tok), limit);
+        if !c_tok_is1(lp, 40) { let _ = c_fail(ctx, u32_low(lp)); return; }
+        ctx.meta[CFN_POS] = u32_high(lp);
+        let raw_v = c_expr_comma(ctx);
+        if c_has_err(ctx) { return; }
+        let rp = c_scan(ctx.meta[CFN_POS], limit);
+        if !c_tok_is1(rp, 41) { let _ = c_fail(ctx, u32_low(rp)); return; }
+        ctx.meta[CFN_POS] = u32_high(rp);
+
+        // Promote switch controlling expression to at least `int` (or `i64`/`u64`)
+        let sw_cty = c_ty_int_promote(cv_cty(raw_v));
+        let sw_v = c_cast(ctx, raw_v, sw_cty);
+        let sw_dty = c_ty_to_dew_ty(module, c_base, sw_cty);
+        let sw_wide = is_wide(sw_dty);
+
+        // Locate body span to pre-scan case constants
+        let body_tok = c_scan(ctx.meta[CFN_POS], limit);
+        let body_s = u32_low(body_tok);
+        let body_e = if c_tok_is1(body_tok, 123) { c_skip_balanced(body_tok, limit, 123, 125) } else { limit };
+        let case_vals: Array<U32> = [];
+        let is_duff = c_prescan_switch_cases(ctx, body_s, body_e, &case_vals);
+
+        let sw_idx = ctx.loops.length / 4u32;
+        var lidx = 0u32;
+        if is_duff != 0 {
+            // Duff's device: defer dispatch into the `do` loop header so the CFG stays 100% reducible!
+            let pend_slot = c_alloca(ctx, 4u32, 4u32, false);
+            c_emit_mem_store(ctx, pend_slot, constant_node(ctx.tape, TY_I32, 1u64), 4u32);
+            var ci = 0u32;
+            while ci < case_vals.length {
+                ctx.sw_cases.push(sw_idx);
+                ctx.sw_cases.push(case_vals[ci]);
+                ctx.sw_cases.push(case_vals[ci + 1]);
+                ctx.sw_cases.push(0u32); // filled at `do` header
+                ci = ci + 2u32;
+            }
+            lidx = c_push_loop(ctx, 3u32, pend_slot, sw_idx, cv_row(sw_v));
+        } else {
+            let def_edge = c_emit_switch_dispatch(ctx, sw_idx, cv_row(sw_v), sw_dty, &case_vals);
+            lidx = c_push_loop(ctx, 2u32, 0u32, sw_idx, def_edge);
+            // Body starts dead until the first `case:` or `default:` label!
+            ctx.meta[CFN_DEAD] = 1u32;
+        }
+        c_lower_stmt(ctx);
+        if c_has_err(ctx) { c_pop_loop(ctx); return; }
+
+        let exit_blk = c_emit_block(ctx);
+        let def_edge_final = ctx.loops[lidx * 4u32 + 3u32];
+        // If `default:` was never hit, patch `def_edge_final` to `exit_blk`
+        if ctx.loops[lidx * 4u32] == 2u32 && def_edge_final != 0 && ctx.tape[def_edge_final + 2] == 0 {
+            ctx.tape[def_edge_final + 2] = exit_blk;
+        }
+        // Safety: any unmatched pre-scanned case branches also target `exit_blk`
+        var si = 0u32;
+        while si < ctx.sw_cases.length {
+            if ctx.sw_cases[si] == sw_idx {
+                let br_row = ctx.sw_cases[si + 3];
+                if br_row != 0 && ctx.tape[br_row + 2] == 0 { ctx.tape[br_row + 2] = exit_blk; }
+                ctx.sw_cases[si] = U32_MAX;
+            }
+            si = si + 4u32;
+        }
+        c_patch_loop_edges(ctx, lidx, 0u32, exit_blk);
+        c_pop_loop(ctx);
+        return;
+    }
+
+    // `case <const_expr>:`
+    if feature_word(tok, "case") {
+        let vbuf: Array<U32> = [0u32, 0u32];
+        let after_e = c_eval_const_expr(module, c_base, u32_high(tok), limit, &vbuf);
+        if after_e == U32_MAX { let _ = c_fail(ctx, u32_low(tok)); return; }
+        let col = c_scan(after_e, limit);
+        if !c_tok_is1(col, 58) { let _ = c_fail(ctx, u32_low(col)); return; }
+        ctx.meta[CFN_POS] = u32_high(col);
+        // Find innermost enclosing switch
+        var sw_idx = U32_MAX;
+        var is_duff_pre = false;
+        var li = ctx.loops.length;
+        while li >= 4 {
+            li = li - 4u32;
+            if ctx.loops[li] == 2u32 || ctx.loops[li] == 3u32 {
+                sw_idx = ctx.loops[li + 2];
+                is_duff_pre = ctx.loops[li] == 3u32;
+                break;
+            }
+        }
+        if sw_idx == U32_MAX { let _ = c_fail(ctx, u32_low(tok)); return; }
+        if !is_duff_pre {
+            let cblk = c_emit_block(ctx);
+            var si = 0u32;
+            while si < ctx.sw_cases.length {
+                if ctx.sw_cases[si] == sw_idx && ctx.sw_cases[si + 1] == vbuf[0] && ctx.sw_cases[si + 2] == vbuf[1] {
+                    let br_row = ctx.sw_cases[si + 3];
+                    if br_row != 0 && ctx.tape[br_row + 2] == 0 { ctx.tape[br_row + 2] = cblk; break; }
+                }
+                si = si + 4u32;
+            }
+        }
+        // Handle `case X: }` cleanly
+        let after_c = c_scan(ctx.meta[CFN_POS], limit);
+        if !c_tok_is1(after_c, 125) {
+            c_lower_stmt(ctx);
+        }
+        return;
+    }
+
+    // `default:`
+    if feature_word(tok, "default") {
+        let col = c_scan(u32_high(tok), limit);
+        if !c_tok_is1(col, 58) { let _ = c_fail(ctx, u32_low(col)); return; }
+        ctx.meta[CFN_POS] = u32_high(col);
+        var def_edge = 0u32;
+        var li = ctx.loops.length;
+        while li >= 4 {
+            li = li - 4u32;
+            if ctx.loops[li] == 2u32 { def_edge = ctx.loops[li + 3]; break; }
+        }
+        if def_edge == 0 { let _ = c_fail(ctx, u32_low(tok)); return; }
+        let dblk = c_emit_block(ctx);
+        ctx.tape[def_edge + 2] = dblk;
+        let after_d = c_scan(ctx.meta[CFN_POS], limit);
+        if !c_tok_is1(after_d, 125) {
+            c_lower_stmt(ctx);
+        }
+        return;
+    }
+
+    // `break;`
+    if feature_word(tok, "break") {
+        let sc = c_scan(u32_high(tok), limit);
+        if !c_tok_is1(sc, 59) { let _ = c_fail(ctx, u32_low(sc)); return; }
+        ctx.meta[CFN_POS] = u32_high(sc);
+        if ctx.meta[CFN_DEAD] != 0 { return; }
+        let lidx = c_find_loop_target(ctx, false);
+        if lidx == U32_MAX { let _ = c_fail(ctx, u32_low(tok)); return; }
+        let edge = c_emit_jump(ctx, 0);
+        ctx.loop_fix.push(lidx);
+        ctx.loop_fix.push(0u32);
+        ctx.loop_fix.push(edge);
+        return;
+    }
+
+    // `continue;`
+    if feature_word(tok, "continue") {
+        let sc = c_scan(u32_high(tok), limit);
+        if !c_tok_is1(sc, 59) { let _ = c_fail(ctx, u32_low(sc)); return; }
+        ctx.meta[CFN_POS] = u32_high(sc);
+        if ctx.meta[CFN_DEAD] != 0 { return; }
+        let lidx = c_find_loop_target(ctx, true);
+        if lidx == U32_MAX { let _ = c_fail(ctx, u32_low(tok)); return; }
+        let edge = c_emit_jump(ctx, 0);
+        ctx.loop_fix.push(lidx);
+        ctx.loop_fix.push(1u32);
+        ctx.loop_fix.push(edge);
+        return;
+    }
+
+    // `goto label;`
+    if feature_word(tok, "goto") {
+        let ltok = c_scan(u32_high(tok), limit);
+        if !c_tok_is_ident(ltok) { let _ = c_fail(ctx, u32_low(ltok)); return; }
+        let sc = c_scan(u32_high(ltok), limit);
+        if !c_tok_is1(sc, 59) { let _ = c_fail(ctx, u32_low(sc)); return; }
+        ctx.meta[CFN_POS] = u32_high(sc);
+        if ctx.meta[CFN_DEAD] != 0 { return; }
+        let lidx = c_get_or_add_label(ctx, ltok);
+        if ctx.labels[lidx * 4u32 + 3u32] != 0 {
+            let _ = c_emit_jump(ctx, ctx.labels[lidx * 4u32 + 2u32]);
+        } else {
+            let edge = c_emit_jump(ctx, 0);
+            ctx.goto_fix.push(lidx);
+            ctx.goto_fix.push(edge);
+        }
+        return;
+    }
+
+    // Labelled statement `ident: stmt`
+    if c_tok_is_ident(tok) && !c_tok_is_keyword(tok) {
+        let col = c_scan(u32_high(tok), limit);
+        if c_tok_is1(col, 58) {
+            ctx.meta[CFN_POS] = u32_high(col);
+            let lidx = c_get_or_add_label(ctx, tok);
+            let lblk = c_emit_block(ctx);
+            ctx.labels[lidx * 4u32 + 2u32] = lblk;
+            ctx.labels[lidx * 4u32 + 3u32] = 1u32;
+            var gi = 0u32;
+            while gi < ctx.goto_fix.length {
+                if ctx.goto_fix[gi] == lidx {
+                    ctx.tape[ctx.goto_fix[gi + 1u32] + 2u32] = lblk;
+                }
+                gi = gi + 2u32;
+            }
+            let after_l = c_scan(ctx.meta[CFN_POS], limit);
+            if !c_tok_is1(after_l, 125) {
+                c_lower_stmt(ctx);
+            }
+            return;
+        }
+    }
+
+    // Expression statement `expr;`
+    let _ = c_expr_comma(ctx);
+    if c_has_err(ctx) { return; }
+    let sc = c_scan(ctx.meta[CFN_POS], limit);
+    if !c_tok_is1(sc, 59) { let _ = c_fail(ctx, u32_low(sc)); return; }
+    ctx.meta[CFN_POS] = u32_high(sc);
+}
+
+// ============================================================================
+// Function Lowering Entrypoint (called from `evaluate_function_with_arguments`)
+// ============================================================================
+
+fn c_lower_function(row: U32, module: Words, tape: Words) -> U64 {
+    let c_base = c_base_of(module);
+    if c_base == 0 { return expression_error(module[row]); }
+    let fmeta = c_find_fn_meta(module, c_base, row);
+    if fmeta == 0 { return expression_error(module[row]); }
+
+    let fn_cty = module[c_base + fmeta + 1];
+    let pnames_off = module[c_base + fmeta + 2];
+    let body_s = module[c_base + fmeta + 3];
+    let body_e = module[c_base + fmeta + 4];
+    let ret_cty = c_func_ret(module, c_base, fn_cty);
+    let sret = c_func_uses_sret(module, c_base, fn_cty);
+    let pcount = c_func_param_count(module, c_base, fn_cty);
+
+    let locals_buf: Array<U32> = [];
+    let local_hash_buf: Array<U32> = [];
+    let labels_buf: Array<U32> = [];
+    let goto_buf: Array<U32> = [];
+    let loops_buf: Array<U32> = [];
+    let loop_fix_buf: Array<U32> = [];
+    let sw_cases_buf: Array<U32> = [];
+    let meta_buf: Array<U32> = [
+        c_base, row, fn_cty, ret_cty, 0u32,
+        body_e, body_s, 0u32, 0u32, 0u32, 0u32
+    ];
+    let ctx = CFnCtx::{
+        module: module;
+        tape: tape;
+        locals: &locals_buf;
+        local_hash: &local_hash_buf;
+        labels: &labels_buf;
+        goto_fix: &goto_buf;
+        loops: &loops_buf;
+        loop_fix: &loop_fix_buf;
+        sw_cases: &sw_cases_buf;
+        meta: &meta_buf
+    };
+
+    // 1. Emit `OP_PARAM` nodes (leading hidden sret pointer if `sret == true`).
+    // For C `main(int argc, char **argv)`, Dewdrop's startup invokes `dw_main()` with 0 params,
+    // so we populate `argc`/`argv` via `__libc_argc()` / `__libc_argv()` (or 0 in freestanding)!
+    let is_c_main = c_is_main_fn(module, row);
+    var pidx = 0u32;
+    if sret && !is_c_main {
+        let sp = value_node(tape, OP_PARAM, 0u32, 0, c_usize(&ctx));
+        ctx.meta[CFN_SRET_PARAM] = sp;
+        pidx = 1u32;
+    }
+    let param_rows: Array<U32> = [];
+    var pi = 0u32;
+    if is_c_main {
+        tape[5] = tape.length; // 0 OP_PARAMs for dw_main
+        while pi < pcount {
+            let pty = c_func_param(module, c_base, fn_cty, pi);
+            let dty = c_ty_to_dew_ty(module, c_base, pty);
+            var pr = constant_node(tape, dty, 0u64);
+            if pi == 0u32 {
+                let fn_argc = c_find_named_fn(module, "__libc_argc");
+                if fn_argc != 0 && module[fn_argc + MOD_FN_ARITY] == 0 {
+                    record_invoke(module, row, fn_argc);
+                    record_recursion_call(module, fn_argc);
+                    let cr = value_node(tape, OP_CALL, fn_argc, 0, module[fn_argc + MOD_FN_RETURN_TYPE]);
+                    tape[2] = cr;
+                    pr = cv_row(c_cast(&ctx, cval_rval(cr, CTY_INT), pty));
+                }
+            } else if pi == 1u32 {
+                let fn_argv = c_find_named_fn(module, "__libc_argv");
+                if fn_argv != 0 && module[fn_argv + MOD_FN_ARITY] == 0 {
+                    record_invoke(module, row, fn_argv);
+                    record_recursion_call(module, fn_argv);
+                    let cr = value_node(tape, OP_CALL, fn_argv, 0, module[fn_argv + MOD_FN_RETURN_TYPE]);
+                    tape[2] = cr;
+                    pr = cr;
+                }
+            }
+            param_rows.push(pr);
+            pi = pi + 1u32;
+        }
+    } else {
+        while pi < pcount {
+            let pty = c_func_param(module, c_base, fn_cty, pi);
+            let dty = c_ty_to_dew_ty(module, c_base, pty);
+            let pr = value_node(tape, OP_PARAM, pidx, 0, dty);
+            param_rows.push(pr);
+            pidx = pidx + 1u32;
+            pi = pi + 1u32;
+        }
+        tape[5] = tape.length; // mark_at right after parameters!
+    }
+
+    // 2. Home named parameters into entry-block `OP_STACK_ALLOCA` slots
+    let saved_depth = c_scope_push(module, c_base);
+    pi = 0u32;
+    while pi < pcount {
+        var ns = 0u32;
+        var ne = 0u32;
+        if pnames_off != 0 {
+            ns = module[c_base + pnames_off + pi * 2u32];
+            ne = module[c_base + pnames_off + pi * 2u32 + 1u32];
+        }
+        if ns < ne {
+            let pty = c_func_param(module, c_base, fn_cty, pi);
+            let prow = param_rows[pi];
+            let rsz = c_ty_size(module, c_base, pty);
+            let ral = c_ty_align(module, c_base, pty);
+            var slot = 0u32;
+            if c_ty_is_record(module, c_base, pty) {
+                if rsz <= 8 {
+                    // Passed packed in U64 -> store into 8B temp, then copy `rsz` bytes into local slot
+                    let tmp8 = c_alloca(&ctx, 8u32, 8u32, false);
+                    c_emit_mem_store(&ctx, tmp8, prow, 8u32);
+                    slot = c_alloca(&ctx, rsz, ral, false);
+                    c_emit_memcpy(&ctx, slot, tmp8, rsz);
+                } else {
+                    // > 8B struct passed by pointer to caller stack copy -> copy into local mutable slot!
+                    slot = c_alloca(&ctx, rsz, ral, false);
+                    c_emit_memcpy(&ctx, slot, prow, rsz);
+                }
+            } else {
+                slot = c_alloca(&ctx, rsz, ral, false);
+                c_emit_mem_store(&ctx, slot, prow, rsz);
+            }
+            c_push_local(&ctx, u32_pair(ns, ne), pty, slot, module[c_base + CS_SCOPE_DEPTH]);
+        }
+        pi = pi + 1u32;
+    }
+
+    // 3. Lower function body `{ ... }`
+    c_lower_stmt(&ctx);
+    c_scope_pop(module, c_base, saved_depth);
+    if c_has_err(&ctx) {
+        return expression_error(ctx.meta[CFN_ERR] - 1u32);
+    }
+
+    // Verify all goto labels were defined
+    var li = 0u32;
+    while li < ctx.labels.length {
+        if ctx.labels[li + 3u32] == 0 {
+            return expression_error(ctx.labels[li]);
+        }
+        li = li + 4u32;
+    }
+
+    // 4. Implicit fallthrough return (C99 5.1.2.2.3: `main` returns 0; void returns unit)
+    if ctx.meta[CFN_DEAD] == 0 {
+        if ret_cty == CTY_VOID || sret {
+            c_emit_return_val(&ctx, 1u32);
+        } else {
+            let dty = c_ty_to_dew_ty(module, c_base, ret_cty);
+            c_emit_return_val(&ctx, constant_node(tape, dty, 0u64));
+        }
+    }
+
+    // Mark TAPE_FLAG_NATIVE_FLOAT if any row produces/consumes a float type
+    var fr = TAPE_FIRST_ROW;
+    while fr < tape.length {
+        if float_type(tape[fr + 6]) {
+            tape[6] = tape[6] | TAPE_FLAG_NATIVE_FLOAT;
+            break;
+        }
+        fr = fr + TAPE_STRIDE;
+    }
+
+    u32_pair(0u32, 0u32)
+}

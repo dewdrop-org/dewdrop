@@ -36,6 +36,17 @@ NON_AUTO_MODULES = frozenset({
     "slice",
     "atomic",
     "alloc_foundation",
+    "libc_errno",
+    "libc_malloc",
+    "libc_string",
+    "libc_ctype",
+    "libc_stdlib",
+    "libc_math",
+    "libc_time",
+    "libc_posix",
+    "libc_printf",
+    "libc_stdio",
+    "libc_scanf",
 })
 
 # Internal extern "rt" helpers in stdlib that are implementation details, not public API.
@@ -257,7 +268,7 @@ def build_manifest(stdlib_dir: Path = STDLIB_DIR) -> dict:
             if ident in own:
                 continue
             owner = sym_owner.get(ident)
-            if owner is not None and owner != stem:
+            if owner is not None and owner != stem and (stem.startswith("libc_") or not owner.startswith("libc_")):
                 deps.add(owner)
         direct_deps[stem] = sorted(deps)
 

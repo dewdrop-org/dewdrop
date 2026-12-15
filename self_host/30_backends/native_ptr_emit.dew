@@ -480,12 +480,51 @@ fn indirect_slot(code: Words, reg: U32, slot: U32, reading: Bool) -> U32 {
     x86_mem_base(code, if reading { 139u32 } else { 137u32 }, reg, 4, slot << 3, true)
 }
 
+fn win64_arg_reg(index: U32) -> U32 {
+    if index == 0 { return 1; } // rcx
+    if index == 1 { return 2; } // rdx
+    if index == 2 { return 8; } // r8
+    9 // r9
+}
+
 fn emit_native_indirect_args(code: Words, tape: Words, first: U32, module: Words, fty: U32, target: U32) -> U32 {
     // FP staging in the target register leaves every installed GP argument alone.
     // Large frame reads may also write x16 on ARM or t4 on RV. Neither is an ABI argument.
-    let address_scratch = if rv_target(code) { 29u32 } else { 16u32 };
-    let has_address_scratch = rv_target(code) || arm_target(code);
+    let is_rv = rv_target(code);
+    let is_arm = arm_target(code);
+    let is_x86 = !is_rv && !is_arm;
+    let is_variadic = (fnptr_flags(module, fty) & 2u32) != 0;
+    let win64 = is_x86 && is_variadic && (module[module_info(module) + MOD_INFO_DEBUG_PROFILE] & PLATFORM_FLAG_WIN_ABI) != 0;
+    let int_regs = if is_rv || is_arm { 8u32 } else if win64 { 4u32 } else { 6u32 };
+    let fp_regs = if win64 { 4u32 } else { 8u32 };
+    let address_scratch = if is_rv { 29u32 } else { 16u32 };
+    let has_address_scratch = is_rv || is_arm;
     let address_mask = if has_address_scratch { u32_pair(1u32 << address_scratch, 0) } else { 0u64 };
+
+    let arity = fnptr_arity(module, fty);
+    var outgoing_slots = 0u32;
+    if win64 {
+        outgoing_slots = if arity > 4u32 { arity } else { 4u32 };
+    } else {
+        var si = 0u32;
+        var sf = 0u32;
+        var ord = 0u32;
+        var scan = tape[first + 2];
+        while scan != 0 {
+            let sty = repr_type(module, fnptr_param(module, fty, ord));
+            if float_type(sty) && !(is_rv && is_variadic) {
+                if sf < fp_regs { sf = sf + 1; }
+                else if is_rv && si < int_regs { si = si + 1; }
+                else { outgoing_slots = outgoing_slots + 1; }
+            } else {
+                if si < int_regs { si = si + 1; }
+                else { outgoing_slots = outgoing_slots + 1; }
+            }
+            ord = ord + 1;
+            scan = tape[scan + 2];
+        }
+    }
+
     var writes = 0u64;
     var link = tape[first + 2];
     var ordinal = 0u32;
@@ -495,12 +534,33 @@ fn emit_native_indirect_args(code: Words, tape: Words, first: U32, module: Words
     while link != 0 {
         if (indirect_source_mask(code, tape, tape[link + 1]) & writes) != 0u64 { snapshot = true; break; }
         let ty = repr_type(module, fnptr_param(module, fty, ordinal));
-        if float_type(ty) {
-            writes = writes | u32_pair(1u32 << target, 1u32 << native_fp_reg(code, fps));
-            fps = fps + 1;
-        } else {
+        let fp = float_type(ty);
+        if win64 {
+            if ordinal < 4u32 {
+                if fp {
+                    writes = writes | u32_pair(1u32 << target, 1u32 << ordinal);
+                    if is_variadic { writes = writes | u32_pair(1u32 << win64_arg_reg(ordinal), 0); }
+                } else {
+                    writes = writes | u32_pair(1u32 << win64_arg_reg(ordinal), 0);
+                }
+            } else {
+                writes = writes | u32_pair(1u32 << target, 0);
+            }
+        } else if fp && !(is_rv && is_variadic) {
+            if fps < fp_regs {
+                writes = writes | u32_pair(1u32 << target, 1u32 << native_fp_reg(code, fps));
+                fps = fps + 1;
+            } else if is_rv && ints < int_regs {
+                writes = writes | u32_pair(1u32 << native_argument(code, ints), 0);
+                ints = ints + 1;
+            } else {
+                writes = writes | u32_pair(1u32 << target, 0);
+            }
+        } else if ints < int_regs {
             writes = writes | u32_pair(1u32 << native_argument(code, ints), 0);
             ints = ints + 1;
+        } else {
+            writes = writes | u32_pair(1u32 << target, 0);
         }
         writes = writes | address_mask;
         ordinal = ordinal + 1;
@@ -509,11 +569,11 @@ fn emit_native_indirect_args(code: Words, tape: Words, first: U32, module: Words
     if (indirect_source_mask(code, tape, tape[first + 1]) & writes) != 0u64 { snapshot = true; }
 
     var extent = 0u32;
+    let snap_base = outgoing_slots;
     if snapshot {
-        // Capture the target (slot zero) and every argument before ABI placement.
-        // Keep the return register distinct from staging so forwarded narrow reads
-        // go through their usual width-converting move.
-        let save_target = fnptr_arity(module, fty) + 1;
+        // Outgoing stack arguments sit at slots 0..outgoing_slots-1; temporary snapshots
+        // sit above them at snap_base.. so callee sees outgoing args directly at [sp + 0].
+        let save_target = snap_base + arity + 1;
         let save_address = save_target + 1;
         extent = ((save_address + 1) * 8 + 15) & 4294967280u32;
         native_stack_adjust(code, extent, false);
@@ -523,14 +583,51 @@ fn emit_native_indirect_args(code: Words, tape: Words, first: U32, module: Words
         var slot = 0u32;
         while link != 0 {
             native_read(code, tape, tape[link + 1], target);
-            indirect_slot(code, target, slot, false);
+            indirect_slot(code, target, snap_base + slot, false);
             indirect_slot(code, target, save_target, true);
             if has_address_scratch { indirect_slot(code, address_scratch, save_address, true); }
             slot = slot + 1;
             link = tape[link + 2];
         }
+    } else if outgoing_slots != 0u32 {
+        extent = (outgoing_slots * 8 + 15) & 4294967280u32;
+        native_stack_adjust(code, extent, false);
     }
 
+    // Pass 1: store any stack-passed arguments into outgoing slots [sp + out_slot * 8].
+    if outgoing_slots != 0u32 {
+        link = tape[first + 2];
+        ordinal = 0;
+        ints = 0;
+        fps = 0;
+        var out_slot = if win64 { 4u32 } else { 0u32 };
+        while link != 0 {
+            let ty = repr_type(module, fnptr_param(module, fty, ordinal));
+            let fp = float_type(ty);
+            var on_stack = false;
+            if win64 {
+                if ordinal >= 4u32 { on_stack = true; }
+            } else if fp && !(is_rv && is_variadic) {
+                if fps < fp_regs { fps = fps + 1; }
+                else if is_rv && ints < int_regs { ints = ints + 1; }
+                else { on_stack = true; }
+            } else if ints < int_regs {
+                ints = ints + 1;
+            } else {
+                on_stack = true;
+            }
+            if on_stack {
+                if snapshot { indirect_slot(code, target, snap_base + ordinal + 1, true); }
+                else { native_read(code, tape, tape[link + 1], target); }
+                indirect_slot(code, target, out_slot, false);
+                out_slot = out_slot + 1;
+            }
+            ordinal = ordinal + 1;
+            link = tape[link + 2];
+        }
+    }
+
+    // Pass 2: load register-passed arguments into ABI GP/FP registers.
     link = tape[first + 2];
     ordinal = 0;
     ints = 0;
@@ -538,18 +635,43 @@ fn emit_native_indirect_args(code: Words, tape: Words, first: U32, module: Words
     while link != 0 {
         let ty = repr_type(module, fnptr_param(module, fty, ordinal));
         let fp = float_type(ty);
-        let reg = if fp { target } else { native_argument(code, ints) };
-        if snapshot { indirect_slot(code, reg, ordinal + 1, true); }
-        else { native_read(code, tape, tape[link + 1], reg); }
-        if fp {
-            native_fp_move(code, native_fp_reg(code, fps), reg, true, is_wide(ty));
-            fps = fps + 1;
-        } else { ints = ints + 1; }
+        if win64 {
+            if ordinal < 4u32 {
+                let gpreg = win64_arg_reg(ordinal);
+                let dst_reg = if fp && !is_variadic { target } else { gpreg };
+                if snapshot { indirect_slot(code, dst_reg, snap_base + ordinal + 1, true); }
+                else { native_read(code, tape, tape[link + 1], dst_reg); }
+                if fp {
+                    native_fp_move(code, native_fp_reg(code, ordinal), dst_reg, true, is_wide(ty));
+                    fps = fps + 1;
+                }
+            }
+        } else if fp && !(is_rv && is_variadic) {
+            if fps < fp_regs {
+                if snapshot { indirect_slot(code, target, snap_base + ordinal + 1, true); }
+                else { native_read(code, tape, tape[link + 1], target); }
+                native_fp_move(code, native_fp_reg(code, fps), target, true, is_wide(ty));
+                fps = fps + 1;
+            } else if is_rv && ints < int_regs {
+                let reg = native_argument(code, ints);
+                if snapshot { indirect_slot(code, reg, snap_base + ordinal + 1, true); }
+                else { native_read(code, tape, tape[link + 1], reg); }
+                ints = ints + 1;
+            }
+        } else if ints < int_regs {
+            let reg = native_argument(code, ints);
+            if snapshot { indirect_slot(code, reg, snap_base + ordinal + 1, true); }
+            else { native_read(code, tape, tape[link + 1], reg); }
+            ints = ints + 1;
+        }
         ordinal = ordinal + 1;
         link = tape[link + 2];
     }
-    if snapshot { indirect_slot(code, target, 0, true); }
+    if snapshot { indirect_slot(code, target, snap_base, true); }
     else { native_read(code, tape, tape[first + 1], target); }
+    if is_x86 && !win64 && is_variadic {
+        x86_immediate(code, 0, u32_pair(fps, 0), false); // mov eax, fps (SysV ABI %al)
+    }
     extent
 }
 
@@ -715,6 +837,176 @@ fn emit_native_effect_op(code: Words, tape: Words, row: U32, fixups: Words, modu
             }
         }
         return native_emit_mem_bulk(code, tape[row + 1]);
+    }
+    if op == OP_VA_END {
+        return 0;
+    }
+    if op == OP_VA_START {
+        let ap_row = tape[tape[row + 2] + 1];
+        native_read(code, tape, ap_row, ret);
+        let meta = tape[row + 1];
+        let fixed_ints = meta & 255u32;
+        let fixed_fps = (meta >> 8) & 255u32;
+        let fixed_stack = (meta >> 16) & 255u32;
+        if rv_target(code) {
+            rv_immediate(code, 5, u32_pair(16u32 + fixed_ints * 8u32, 0), false);
+            rv_r(code, 0, 5, 8, 0, (5u32 << 7) | 51u32); // add t0, s0, t0
+            rv_s(code, 0, 5, 10, 3); // sd t0, 0(a0)
+            return 0;
+        }
+        if arm_target(code) {
+            if arm_win(code) {
+                arm_immediate(code, 16, u32_pair(16u32 + (fixed_ints + fixed_fps + fixed_stack) * 8u32, 0), false);
+                arm_word(code, 2333082544u32); // add x16, x29, x16
+                arm_word(code, 4177526800u32); // str x16, [x0, #0]
+                return 0;
+            }
+            let va_disp = alloca_homes[0] << 3;
+            // [x0+0] = __stack = x29 + 16 + fixed_stack*8
+            arm_immediate(code, 16, u32_pair(16u32 + fixed_stack * 8u32, 0), false);
+            arm_word(code, 2333082544u32); // add x16, x29, x16
+            arm_word(code, 4177526800u32); // str x16, [x0, #0]
+            // [x0+8] = __gr_top = x29 - (va_disp - 64)
+            arm_immediate(code, 16, u32_pair(va_disp - 64u32, 0), false);
+            arm_word(code, 3406824368u32); // sub x16, x29, x16
+            arm_word(code, 4177527824u32); // str x16, [x0, #8]
+            // [x0+16] = __vr_top = x29 - (va_disp - 192)
+            arm_immediate(code, 16, u32_pair(va_disp - 192u32, 0), false);
+            arm_word(code, 3406824368u32); // sub x16, x29, x16
+            arm_word(code, 4177528848u32); // str x16, [x0, #16]
+            // [x0+24] = __gr_offs = -(64 - fixed_ints*8)
+            let gr_offs = if fixed_ints >= 8u32 { 0u32 } else { 0u32 - (64u32 - fixed_ints * 8u32) };
+            arm_immediate(code, 16, u32_pair(gr_offs, 0), false);
+            arm_word(code, 3103791120u32); // str w16, [x0, #24]
+            // [x0+28] = __vr_offs = -(128 - fixed_fps*16)
+            let vr_offs = if fixed_fps >= 8u32 { 0u32 } else { 0u32 - (128u32 - fixed_fps * 16u32) };
+            arm_immediate(code, 16, u32_pair(vr_offs, 0), false);
+            arm_word(code, 3103792144u32); // str w16, [x0, #28]
+            return 0;
+        }
+        let win64 = (module[module_info(module) + MOD_INFO_DEBUG_PROFILE] & PLATFORM_FLAG_WIN_ABI) != 0;
+        if win64 {
+            x86_mem_base(code, 141, 1, 5, 16u32 + (fixed_ints + fixed_fps + fixed_stack) * 8u32, true); // lea rcx, [rbp + 16 + fixed*8]
+            x86_mem_base(code, 137, 1, 0, 0, true); // mov [rax], rcx
+            return 0;
+        }
+        let va_disp = alloca_homes[0] << 3;
+        x86_immediate(code, 1, u32_pair(fixed_ints * 8u32, 0), false);
+        x86_mem_base(code, 137, 1, 0, 0, false); // mov dword [rax+0], gp_offset
+        x86_immediate(code, 1, u32_pair(48u32 + fixed_fps * 16u32, 0), false);
+        x86_mem_base(code, 137, 1, 0, 4, false); // mov dword [rax+4], fp_offset
+        x86_mem_base(code, 141, 1, 5, 16u32 + fixed_stack * 8u32, true); // lea rcx, [rbp + 16 + fixed_stack*8]
+        x86_mem_base(code, 137, 1, 0, 8, true); // mov [rax+8], rcx
+        x86_mem_base(code, 141, 1, 5, 0u32 - va_disp, true); // lea rcx, [rbp - va_disp]
+        x86_mem_base(code, 137, 1, 0, 16, true); // mov [rax+16], rcx
+        return 0;
+    }
+    if op == OP_VA_COPY {
+        let l0 = tape[row + 2];
+        let l1 = tape[l0 + 2];
+        native_read(code, tape, tape[l0 + 1], ret);
+        native_read(code, tape, tape[l1 + 1], rhs);
+        if rv_target(code) {
+            rv_i(code, 0, 11, 3, 5, 3); // ld t0, 0(a1)
+            rv_s(code, 0, 5, 10, 3); // sd t0, 0(a0)
+            return 0;
+        }
+        if arm_target(code) {
+            let nq = if arm_win(code) { 1u32 } else { 4u32 };
+            var qi = 0u32;
+            while qi < nq {
+                arm_word(code, 4181721136u32 | (qi << 10)); // ldr x16, [x1, #qi*8]
+                arm_word(code, 4177526800u32 | (qi << 10)); // str x16, [x0, #qi*8]
+                qi = qi + 1;
+            }
+            return 0;
+        }
+        let win64 = (module[module_info(module) + MOD_INFO_DEBUG_PROFILE] & PLATFORM_FLAG_WIN_ABI) != 0;
+        let nq = if win64 { 1u32 } else { 3u32 };
+        var qi = 0u32;
+        while qi < nq {
+            x86_mem_base(code, 139, 2, 1, qi * 8u32, true); // mov rdx, [rcx + qi*8]
+            x86_mem_base(code, 137, 2, 0, qi * 8u32, true); // mov [rax + qi*8], rdx
+            qi = qi + 1;
+        }
+        return 0;
+    }
+    if op == OP_VA_ARG {
+        let ap_row = tape[tape[row + 2] + 1];
+        native_read(code, tape, ap_row, ret);
+        let meta = tape[row + 1];
+        let w = meta & 15u32;
+        let is_fp = (meta & 16u32) != 0;
+        let is_sg = (meta & 32u32) != 0;
+        let load_flags = w | (if is_sg { 16u32 } else { 0u32 });
+        if rv_target(code) {
+            rv_i(code, 0, 10, 3, 5, 3); // ld t0, 0(a0)
+            rv_i(code, 8, 5, 0, 6, 19); // addi t1, t0, 8
+            rv_s(code, 0, 6, 10, 3); // sd t1, 0(a0)
+            rv_i(code, 0, 5, 0, 10, 19); // mv a0, t0
+            return native_emit_mem_load(code, load_flags);
+        }
+        if arm_target(code) {
+            if arm_win(code) {
+                arm_word(code, 4181721104u32); // ldr x16, [x0, #0]
+                arm_word(code, 2432704785u32); // add x17, x16, #8
+                arm_word(code, 4177526801u32); // str x17, [x0, #0]
+                arm_word(code, 2853176288u32); // mov x0, x16
+                return native_emit_mem_load(code, load_flags);
+            }
+            arm_word(code, 2852127721u32); // mov x9, x0
+            let offs_ld = if is_fp { 3107986736u32 } else { 3107985712u32 }; // ldr w16, [x9, #28/24]
+            let offs_st = if is_fp { 3103792433u32 } else { 3103791409u32 }; // str w17, [x9, #28/24]
+            let top_ld = if is_fp { 4181723424u32 } else { 4181722400u32 }; // ldr x0, [x9, #16/8]
+            let step_enc = if is_fp { 285229585u32 } else { 285221393u32 }; // add w17, w16, #16/8
+            arm_word(code, offs_ld);
+            arm_word(code, 1895825951u32); // cmp w16, #0
+            let go_stack1 = arm_jump(code, 157); // b.ge stack
+            arm_word(code, step_enc);
+            arm_word(code, offs_st);
+            arm_word(code, 1895825983u32); // cmp w17, #0
+            let go_stack2 = arm_jump(code, 159); // b.gt stack
+            arm_word(code, top_ld);
+            arm_word(code, 2335227904u32); // add x0, x0, w16, sxtw
+            let go_load = arm_jump(code, 0);
+            arm_patch_jump(code, go_stack1, code[0]);
+            arm_patch_jump(code, go_stack2, code[0]);
+            arm_word(code, 4181721376u32); // ldr x0, [x9, #0]
+            arm_word(code, 2432704529u32); // add x17, x0, #8
+            arm_word(code, 4177527089u32); // str x17, [x9, #0]
+            arm_patch_jump(code, go_load, code[0]);
+            return native_emit_mem_load(code, load_flags);
+        }
+        let win64 = (module[module_info(module) + MOD_INFO_DEBUG_PROFILE] & PLATFORM_FLAG_WIN_ABI) != 0;
+        if win64 {
+            x86_move(code, 10, 0, true); // mov r10, rax
+            x86_mem_base(code, 139, 0, 10, 0, true); // mov rax, [r10]
+            x86_mem_base(code, 141, 1, 0, 8, true); // lea rcx, [rax+8]
+            x86_mem_base(code, 137, 1, 10, 0, true); // mov [r10], rcx
+            return native_emit_mem_load(code, load_flags);
+        }
+        // SysV x86-64: r10 = ap
+        x86_move(code, 10, 0, true);
+        let off_field = if is_fp { 4u32 } else { 0u32 };
+        let lim_val = if is_fp { 160u32 } else { 40u32 };
+        let step_val = if is_fp { 16u32 } else { 8u32 };
+        x86_mem_base(code, 139, 0, 10, off_field, false); // mov eax, [r10 + off_field]
+        x86_immediate(code, 1, u32_pair(lim_val, 0), false); // mov ecx, lim_val
+        x86_compare(code, false); // cmp eax, ecx
+        let go_ovf = x86_jump(code, 135); // ja overflow
+        // Reg path: edx = eax + step; [r10 + off_field] = edx; rax = [r10 + 16] + rax
+        x86_mem_base(code, 141, 2, 0, step_val, false); // lea edx, [rax + step]
+        x86_mem_base(code, 137, 2, 10, off_field, false); // mov [r10 + off_field], edx
+        x86_mem_base(code, 139, 1, 10, 16, true); // mov rcx, [r10 + 16]
+        x86_binary(code, 106, true, false); // add rax, rcx
+        let go_ld = x86_jump(code, 0);
+        // Overflow path: rax = [r10 + 8]; rcx = rax + 8; [r10 + 8] = rcx
+        x86_patch_jump(code, go_ovf, code[0]);
+        x86_mem_base(code, 139, 0, 10, 8, true); // mov rax, [r10 + 8]
+        x86_mem_base(code, 141, 1, 0, 8, true); // lea rcx, [rax + 8]
+        x86_mem_base(code, 137, 1, 10, 8, true); // mov [r10 + 8], rcx
+        x86_patch_jump(code, go_ld, code[0]);
+        return native_emit_mem_load(code, load_flags);
     }
     if op == 612 {
         if rv_target(code) { return rv_emit_cpu_priv(code, tape, row); }

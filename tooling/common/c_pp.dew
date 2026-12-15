@@ -1,0 +1,1824 @@
+// Zero-AST streaming C99 preprocessor shared by `dew` CLI (`dew cc -E`, `dew build`, `dew run`).
+// Requires: stdlib/types.dew, stdlib/bytes.dew, stdlib/numbers.dew, stdlib/fs.dew,
+//           stdlib/files.dew, stdlib/path.dew.
+
+const CPP_MACRO_STRIDE: U32 = 8u32
+// Macro table row layout (8 U32 words):
+//   +0: name_off (in st.pool)
+//   +1: name_len
+//   +2: flags (bit 0 = func-like, bit 1 = variadic, bit 2 = undef/inactive, bit 3 = builtin)
+//   +3: param_start (index in st.params, pairs of [off, len])
+//   +4: param_count
+//   +5: body_off (in st.pool)
+//   +6: body_len
+//   +7: hash (FNV-1a 32-bit of name)
+const CPP_MFLAG_FUNC: U32 = 1u32
+const CPP_MFLAG_VARIADIC: U32 = 2u32
+const CPP_MFLAG_INACTIVE: U32 = 4u32
+const CPP_MFLAG_BUILTIN: U32 = 8u32
+
+const CPP_BUILTIN_LINE: U32 = 1u32
+const CPP_BUILTIN_FILE: U32 = 2u32
+const CPP_BUILTIN_COUNTER: U32 = 3u32
+
+const CPP_COND_PARENT_ACT: U32 = 1u32
+const CPP_COND_CUR_ACT: U32 = 2u32
+const CPP_COND_TAKEN: U32 = 4u32
+const CPP_COND_ELSE_SEEN: U32 = 8u32
+
+const CPP_NONE: U32 = 4294967295u32
+const CPP_MAX_INCLUDE_DEPTH: U32 = 64u32
+const CPP_MAX_EXPAND_DEPTH: U32 = 96u32
+const CPP_MAX_FILE_BYTES: U32 = 16777216u32
+
+pub struct CppState {
+    pool: Array<U8>;
+    macros: Array<U32>;
+    macro_hash: Array<U32>;
+    params: Array<U32>;
+    inc_dirs: Array<U32>;
+    sys_dirs: Array<U32>;
+    pragma_once: Array<U32>;
+    hide_set: Array<U32>;
+    cond_stack: Array<U32>;
+    err_buf: Array<U8>;
+    warn_buf: Array<U8>;
+    mut cur_file_off: U32;
+    mut cur_file_len: U32;
+    mut cur_line: U32;
+    mut counter: U32;
+    mut include_depth: U32;
+    mut had_error: Bool;
+    mut emit_line_markers: Bool;
+}
+
+pub fn CppState::new() -> CppState {
+    let hash_init: Array<U32> = [];
+    var i = 0u32;
+    while i < 256u32 {
+        hash_init.push(0u32);
+        i = i + 1u32;
+    }
+    let st = CppState::{
+        pool: [];
+        macros: [];
+        macro_hash: hash_init;
+        params: [];
+        inc_dirs: [];
+        sys_dirs: [];
+        pragma_once: [];
+        hide_set: [];
+        cond_stack: [];
+        err_buf: [];
+        warn_buf: [];
+        cur_file_off: 0u32;
+        cur_file_len: 0u32;
+        cur_line: 1u32;
+        counter: 0u32;
+        include_depth: 0u32;
+        had_error: false;
+        emit_line_markers: true;
+    };
+    st
+}
+
+local fn cpp_is_ident_start(b: U8) -> Bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_' || b == b'$'
+}
+
+local fn cpp_is_ident_cont(b: U8) -> Bool {
+    cpp_is_ident_start(b) || (b >= b'0' && b <= b'9')
+}
+
+local fn cpp_is_digit(b: U8) -> Bool {
+    b >= b'0' && b <= b'9'
+}
+
+local fn cpp_is_hspace(b: U8) -> Bool {
+    b == b' ' || b == b'\t' || b == 11u8 || b == 12u8 || b == b'\r'
+}
+
+local fn cpp_is_space(b: U8) -> Bool {
+    cpp_is_hspace(b) || b == b'\n'
+}
+
+local fn cpp_hash_bytes(buf: &Array<U8>, start: U32, len: U32) -> U32 {
+    var h = 2166136261u32;
+    var i = 0u32;
+    while i < len {
+        h = (h ^ u32_from_u8(buf[start + i])) * 16777619u32;
+        i = i + 1u32;
+    }
+    if h == 0u32 { 1u32 } else { h }
+}
+
+local fn cpp_slice_eq(a: &Array<U8>, a_off: U32, a_len: U32, b: &Array<U8>, b_off: U32, b_len: U32) -> Bool {
+    if a_len != b_len { return false; }
+    var i = 0u32;
+    while i < a_len {
+        if a[a_off + i] != b[b_off + i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn cpp_slice_eq_str(buf: &Array<U8>, off: U32, len: U32, s: String) -> Bool {
+    if len != s.len { return false; }
+    var i = 0u32;
+    while i < len {
+        if buf[off + i] != s[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn cpp_str_eq(a: String, b: String) -> Bool {
+    if a.len != b.len { return false; }
+    var i = 0u32;
+    while i < a.len {
+        if a[i] != b[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn cpp_pool_add_slice(st: &CppState, src: &Array<U8>, off: U32, len: U32) -> U32 {
+    let base = st.pool.length;
+    var i = 0u32;
+    while i < len {
+        st.pool.push(src[off + i]);
+        i = i + 1u32;
+    }
+    base
+}
+
+local fn cpp_pool_add_str(st: &CppState, s: String) -> U32 {
+    let base = st.pool.length;
+    var i = 0u32;
+    while i < s.len {
+        st.pool.push(s[i]);
+        i = i + 1u32;
+    }
+    base
+}
+
+local fn cpp_append_str(out: &Array<U8>, s: String) -> Unit {
+    var i = 0u32;
+    while i < s.len {
+        out.push(s[i]);
+        i = i + 1u32;
+    }
+}
+
+local fn cpp_append_slice(out: &Array<U8>, src: &Array<U8>, off: U32, len: U32) -> Unit {
+    var i = 0u32;
+    while i < len {
+        out.push(src[off + i]);
+        i = i + 1u32;
+    }
+}
+
+local fn cpp_append_u32(out: &Array<U8>, val: U32) -> Unit {
+    if val == 0u32 {
+        out.push(b'0');
+        return;
+    }
+    let digits: Array<U8> = [];
+    var n = val;
+    while n > 0u32 {
+        digits.push(u8_from_u32_trunc((n % 10u32) + 48u32));
+        n = n / 10u32;
+    }
+    var i = digits.length;
+    while i > 0u32 {
+        i = i - 1u32;
+        out.push(digits[i]);
+    }
+}
+
+local fn cpp_record_error(st: &CppState, msg: String) -> Unit {
+    st.had_error = true;
+    cpp_append_slice(&st.err_buf, &st.pool, st.cur_file_off, st.cur_file_len);
+    st.err_buf.push(b':');
+    cpp_append_u32(&st.err_buf, st.cur_line);
+    cpp_append_str(&st.err_buf, ": error: ");
+    cpp_append_str(&st.err_buf, msg);
+    st.err_buf.push(b'\n');
+}
+
+local fn cpp_record_error_slice(st: &CppState, prefix: String, src: &Array<U8>, off: U32, len: U32) -> Unit {
+    st.had_error = true;
+    cpp_append_slice(&st.err_buf, &st.pool, st.cur_file_off, st.cur_file_len);
+    st.err_buf.push(b':');
+    cpp_append_u32(&st.err_buf, st.cur_line);
+    cpp_append_str(&st.err_buf, ": error: ");
+    cpp_append_str(&st.err_buf, prefix);
+    cpp_append_slice(&st.err_buf, src, off, len);
+    st.err_buf.push(b'\n');
+}
+
+local fn cpp_record_warning_slice(st: &CppState, src: &Array<U8>, off: U32, len: U32) -> Unit {
+    cpp_append_slice(&st.warn_buf, &st.pool, st.cur_file_off, st.cur_file_len);
+    st.warn_buf.push(b':');
+    cpp_append_u32(&st.warn_buf, st.cur_line);
+    cpp_append_str(&st.warn_buf, ": warning: ");
+    cpp_append_slice(&st.warn_buf, src, off, len);
+    st.warn_buf.push(b'\n');
+}
+
+// ============================================================================
+// Macro Table (O(1) open-addressed hash table)
+// ============================================================================
+
+local fn cpp_macro_hash_grow(st: &CppState) -> Unit {
+    let old_cap = st.macro_hash.length;
+    let new_cap = if old_cap == 0u32 { 256u32 } else { old_cap * 2u32 };
+    var i = 0u32;
+    while i < old_cap {
+        st.macro_hash[i] = 0u32;
+        i = i + 1u32;
+    }
+    while st.macro_hash.length < new_cap {
+        st.macro_hash.push(0u32);
+    }
+    let mask = new_cap - 1u32;
+    let count = st.macros.length / CPP_MACRO_STRIDE;
+    var m = 0u32;
+    while m < count {
+        let base = m * CPP_MACRO_STRIDE;
+        let h = st.macros[base + 7u32];
+        var slot = h & mask;
+        while st.macro_hash[slot] != 0u32 {
+            slot = (slot + 1u32) & mask;
+        }
+        st.macro_hash[slot] = m + 1u32;
+        m = m + 1u32;
+    }
+}
+
+local fn cpp_find_macro_raw(st: &CppState, src: &Array<U8>, off: U32, len: U32) -> U32 {
+    if st.macro_hash.length == 0u32 { return 0u32; }
+    let mask = st.macro_hash.length - 1u32;
+    let h = cpp_hash_bytes(src, off, len);
+    var slot = h & mask;
+    while true {
+        let ent = st.macro_hash[slot];
+        if ent == 0u32 { return 0u32; }
+        let m = ent - 1u32;
+        let base = m * CPP_MACRO_STRIDE;
+        if st.macros[base + 7u32] == h &&
+            cpp_slice_eq(&st.pool, st.macros[base], st.macros[base + 1u32], src, off, len) {
+            return ent;
+        }
+        slot = (slot + 1u32) & mask;
+    }
+    0u32
+}
+
+local fn cpp_find_active_macro(st: &CppState, src: &Array<U8>, off: U32, len: U32) -> U32 {
+    let ent = cpp_find_macro_raw(st, src, off, len);
+    if ent == 0u32 { return 0u32; }
+    let base = (ent - 1u32) * CPP_MACRO_STRIDE;
+    if (st.macros[base + 2u32] & CPP_MFLAG_INACTIVE) != 0u32 { return 0u32; }
+    ent
+}
+
+local fn cpp_insert_macro(
+    st: &CppState,
+    name_off: U32,
+    name_len: U32,
+    flags: U32,
+    p_start_cnt: U64,
+    body_off_len: U64
+) -> U32 {
+    let h = cpp_hash_bytes(&st.pool, name_off, name_len);
+    let existing = cpp_find_macro_raw(st, &st.pool, name_off, name_len);
+    if existing != 0u32 {
+        let base = (existing - 1u32) * CPP_MACRO_STRIDE;
+        st.macros[base + 2u32] = flags;
+        st.macros[base + 3u32] = u32_low(p_start_cnt);
+        st.macros[base + 4u32] = u32_high(p_start_cnt);
+        st.macros[base + 5u32] = u32_low(body_off_len);
+        st.macros[base + 6u32] = u32_high(body_off_len);
+        return existing;
+    }
+    let count = st.macros.length / CPP_MACRO_STRIDE;
+    if (count + 1u32) * 2u32 >= st.macro_hash.length {
+        cpp_macro_hash_grow(st);
+    }
+    st.macros.push(name_off);
+    st.macros.push(name_len);
+    st.macros.push(flags);
+    st.macros.push(u32_low(p_start_cnt));
+    st.macros.push(u32_high(p_start_cnt));
+    st.macros.push(u32_low(body_off_len));
+    st.macros.push(u32_high(body_off_len));
+    st.macros.push(h);
+    let mask = st.macro_hash.length - 1u32;
+    var slot = h & mask;
+    while st.macro_hash[slot] != 0u32 {
+        slot = (slot + 1u32) & mask;
+    }
+    st.macro_hash[slot] = count + 1u32;
+    count + 1u32
+}
+
+pub fn cpp_define_str(st: &CppState, name: String, value: String) -> Unit {
+    let noff = cpp_pool_add_str(st, name);
+    let boff = cpp_pool_add_str(st, value);
+    let _ = cpp_insert_macro(st, noff, name.len, 0u32, 0u64, u32_pair(boff, value.len));
+}
+
+pub fn cpp_define_cli_arg(st: &CppState, spec: &Array<U8>) -> Unit {
+    var eq = spec.length;
+    var i = 0u32;
+    while i < spec.length {
+        if spec[i] == b'=' { eq = i; break; }
+        i = i + 1u32;
+    }
+    if eq == 0u32 { return; }
+    let noff = cpp_pool_add_slice(st, spec, 0u32, eq);
+    if eq < spec.length {
+        let vlen = spec.length - eq - 1u32;
+        let boff = cpp_pool_add_slice(st, spec, eq + 1u32, vlen);
+        let _ = cpp_insert_macro(st, noff, eq, 0u32, 0u64, u32_pair(boff, vlen));
+    } else {
+        let boff = cpp_pool_add_str(st, "1");
+        let _ = cpp_insert_macro(st, noff, eq, 0u32, 0u64, u32_pair(boff, 1u32));
+    }
+}
+
+pub fn cpp_undef_cli_arg(st: &CppState, name: &Array<U8>) -> Unit {
+    let ent = cpp_find_macro_raw(st, name, 0u32, name.length);
+    if ent != 0u32 {
+        let base = (ent - 1u32) * CPP_MACRO_STRIDE;
+        st.macros[base + 2u32] = st.macros[base + 2u32] | CPP_MFLAG_INACTIVE;
+    }
+}
+
+pub fn cpp_add_include_dir(st: &CppState, dir: &Array<U8>) -> Unit {
+    let off = cpp_pool_add_slice(st, dir, 0u32, dir.length);
+    st.inc_dirs.push(off);
+    st.inc_dirs.push(dir.length);
+}
+
+pub fn cpp_add_system_dir(st: &CppState, dir: &Array<U8>) -> Unit {
+    let off = cpp_pool_add_slice(st, dir, 0u32, dir.length);
+    st.sys_dirs.push(off);
+    st.sys_dirs.push(dir.length);
+}
+
+pub fn cpp_add_system_dir_str(st: &CppState, dir: String) -> Unit {
+    let off = cpp_pool_add_str(st, dir);
+    st.sys_dirs.push(off);
+    st.sys_dirs.push(dir.len);
+}
+
+local fn cpp_register_builtin(st: &CppState, name: String, kind: U32) -> Unit {
+    let noff = cpp_pool_add_str(st, name);
+    let _ = cpp_insert_macro(st, noff, name.len, CPP_MFLAG_BUILTIN, 0u64, u32_pair(kind, 0u32));
+}
+
+pub fn cpp_init_predefined(st: &CppState, arch: String, os: String, freestanding: Bool) -> Unit {
+    cpp_register_builtin(st, "__LINE__", CPP_BUILTIN_LINE);
+    cpp_register_builtin(st, "__FILE__", CPP_BUILTIN_FILE);
+    cpp_register_builtin(st, "__COUNTER__", CPP_BUILTIN_COUNTER);
+
+    cpp_define_str(st, "__STDC__", "1");
+    cpp_define_str(st, "__STDC_VERSION__", "199901L");
+    cpp_define_str(st, "__STDC_HOSTED__", if freestanding { "0" } else { "1" });
+    cpp_define_str(st, "__DEWDROP__", "1");
+    cpp_define_str(st, "__CHAR_BIT__", "8");
+    cpp_define_str(st, "__ORDER_LITTLE_ENDIAN__", "1234");
+    cpp_define_str(st, "__ORDER_BIG_ENDIAN__", "4321");
+    cpp_define_str(st, "__BYTE_ORDER__", "1234");
+
+    var is_wasm = false;
+    if cpp_str_eq(arch, "x86_64") {
+        cpp_define_str(st, "__x86_64__", "1");
+        cpp_define_str(st, "__amd64__", "1");
+    } else if cpp_str_eq(arch, "aarch64") {
+        cpp_define_str(st, "__aarch64__", "1");
+    } else if cpp_str_eq(arch, "riscv64") {
+        cpp_define_str(st, "__riscv", "1");
+        cpp_define_str(st, "__riscv_xlen", "64");
+    } else {
+        is_wasm = true;
+        cpp_define_str(st, "__wasm__", "1");
+        cpp_define_str(st, "__wasm32__", "1");
+        cpp_define_str(st, "__ILP32__", "1");
+        cpp_define_str(st, "__SIZEOF_LONG__", "4");
+        cpp_define_str(st, "__SIZEOF_POINTER__", "4");
+        cpp_define_str(st, "__SIZE_TYPE__", "unsigned long");
+        cpp_define_str(st, "__PTRDIFF_TYPE__", "long");
+    }
+
+    if !is_wasm {
+        if cpp_str_eq(os, "windows") {
+            cpp_define_str(st, "_WIN32", "1");
+            cpp_define_str(st, "_WIN64", "1");
+            cpp_define_str(st, "__LLP64__", "1");
+            cpp_define_str(st, "__SIZEOF_LONG__", "4");
+            cpp_define_str(st, "__SIZEOF_POINTER__", "8");
+            cpp_define_str(st, "__SIZE_TYPE__", "unsigned long long");
+            cpp_define_str(st, "__PTRDIFF_TYPE__", "long long");
+        } else if cpp_str_eq(os, "macos") || cpp_str_eq(os, "darwin") {
+            cpp_define_str(st, "__APPLE__", "1");
+            cpp_define_str(st, "__MACH__", "1");
+            cpp_define_str(st, "__LP64__", "1");
+            cpp_define_str(st, "__SIZEOF_LONG__", "8");
+            cpp_define_str(st, "__SIZEOF_POINTER__", "8");
+            cpp_define_str(st, "__SIZE_TYPE__", "unsigned long");
+            cpp_define_str(st, "__PTRDIFF_TYPE__", "long");
+        } else {
+            cpp_define_str(st, "__linux__", "1");
+            cpp_define_str(st, "__unix__", "1");
+            cpp_define_str(st, "__LP64__", "1");
+            cpp_define_str(st, "__SIZEOF_LONG__", "8");
+            cpp_define_str(st, "__SIZEOF_POINTER__", "8");
+            cpp_define_str(st, "__SIZE_TYPE__", "unsigned long");
+            cpp_define_str(st, "__PTRDIFF_TYPE__", "long");
+        }
+    }
+}
+
+// ============================================================================
+// Phase 1/2: Line Splicing + Comment Stripping
+// ============================================================================
+
+local fn cpp_strip_and_splice(src: &Array<U8>, out: &Array<U8>) -> Unit {
+    let n = src.length;
+    var i = 0u32;
+    var pending_nl = 0u32;
+    while i < n {
+        let c = src[i];
+        // Line splice: \ + \n or \ + \r\n
+        if c == b'\\' {
+            if i + 1u32 < n && src[i + 1u32] == b'\n' {
+                pending_nl = pending_nl + 1u32;
+                i = i + 2u32;
+                continue;
+            }
+            if i + 2u32 < n && src[i + 1u32] == b'\r' && src[i + 2u32] == b'\n' {
+                pending_nl = pending_nl + 1u32;
+                i = i + 3u32;
+                continue;
+            }
+        }
+        // String or char literal (preserve verbatim except line splices inside)
+        if c == b'"' || c == b'\'' {
+            let quote = c;
+            out.push(c);
+            i = i + 1u32;
+            while i < n {
+                let sc = src[i];
+                if sc == b'\\' {
+                    if i + 1u32 < n && src[i + 1u32] == b'\n' {
+                        pending_nl = pending_nl + 1u32;
+                        i = i + 2u32;
+                        continue;
+                    }
+                    if i + 2u32 < n && src[i + 1u32] == b'\r' && src[i + 2u32] == b'\n' {
+                        pending_nl = pending_nl + 1u32;
+                        i = i + 3u32;
+                        continue;
+                    }
+                    out.push(sc);
+                    i = i + 1u32;
+                    if i < n {
+                        out.push(src[i]);
+                        i = i + 1u32;
+                    }
+                    continue;
+                }
+                out.push(sc);
+                i = i + 1u32;
+                if sc == quote || sc == b'\n' { break; }
+            }
+            continue;
+        }
+        // Line comment //
+        if c == b'/' && i + 1u32 < n && src[i + 1u32] == b'/' {
+            out.push(b' ');
+            i = i + 2u32;
+            while i < n {
+                if src[i] == b'\\' && i + 1u32 < n && src[i + 1u32] == b'\n' {
+                    pending_nl = pending_nl + 1u32;
+                    i = i + 2u32;
+                    continue;
+                }
+                if src[i] == b'\\' && i + 2u32 < n && src[i + 1u32] == b'\r' && src[i + 2u32] == b'\n' {
+                    pending_nl = pending_nl + 1u32;
+                    i = i + 3u32;
+                    continue;
+                }
+                if src[i] == b'\n' { break; }
+                i = i + 1u32;
+            }
+            continue;
+        }
+        // Block comment /* ... */
+        if c == b'/' && i + 1u32 < n && src[i + 1u32] == b'*' {
+            out.push(b' ');
+            i = i + 2u32;
+            while i < n {
+                if src[i] == b'\n' {
+                    pending_nl = pending_nl + 1u32;
+                    i = i + 1u32;
+                } else if src[i] == b'*' && i + 1u32 < n && src[i + 1u32] == b'/' {
+                    i = i + 2u32;
+                    break;
+                } else {
+                    i = i + 1u32;
+                }
+            }
+            continue;
+        }
+        if c == b'\r' {
+            i = i + 1u32;
+            continue;
+        }
+        if c == b'\n' {
+            out.push(b'\n');
+            while pending_nl > 0u32 {
+                out.push(b'\n');
+                pending_nl = pending_nl - 1u32;
+            }
+            i = i + 1u32;
+            continue;
+        }
+        out.push(c);
+        i = i + 1u32;
+    }
+    while pending_nl > 0u32 {
+        out.push(b'\n');
+        pending_nl = pending_nl - 1u32;
+    }
+}
+
+// ============================================================================
+// Macro Expansion (Blue-paint, #, ##, Variadic __VA_ARGS__)
+// ============================================================================
+
+local fn cpp_is_hidden(st: &CppState, macro_ent: U32) -> Bool {
+    var i = 0u32;
+    while i < st.hide_set.length {
+        if st.hide_set[i] == macro_ent { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+local fn cpp_skip_literal(src: &Array<U8>, pos: U32, limit: U32) -> U32 {
+    let quote = src[pos];
+    var i = pos + 1u32;
+    while i < limit {
+        let c = src[i];
+        if c == b'\\' && i + 1u32 < limit {
+            i = i + 2u32;
+            continue;
+        }
+        i = i + 1u32;
+        if c == quote { break; }
+    }
+    i
+}
+
+local fn cpp_next_pp_token(src: &Array<U8>, pos: U32, limit: U32) -> U64 {
+    var i = pos;
+    while i < limit && cpp_is_space(src[i]) { i = i + 1u32; }
+    if i >= limit { return u32_pair(limit, limit); }
+    let start = i;
+    let c = src[i];
+    if cpp_is_ident_start(c) {
+        i = i + 1u32;
+        while i < limit && cpp_is_ident_cont(src[i]) { i = i + 1u32; }
+        return u32_pair(start, i);
+    }
+    if cpp_is_digit(c) || (c == b'.' && i + 1u32 < limit && cpp_is_digit(src[i + 1u32])) {
+        i = i + 1u32;
+        while i < limit {
+            let nc = src[i];
+            if (nc == b'e' || nc == b'E' || nc == b'p' || nc == b'P') &&
+                i + 1u32 < limit && (src[i + 1u32] == b'+' || src[i + 1u32] == b'-') {
+                i = i + 2u32;
+            } else if cpp_is_ident_cont(nc) || nc == b'.' {
+                i = i + 1u32;
+            } else {
+                break;
+            }
+        }
+        return u32_pair(start, i);
+    }
+    if c == b'"' || c == b'\'' {
+        return u32_pair(start, cpp_skip_literal(src, start, limit));
+    }
+    if c == b'#' && i + 1u32 < limit && src[i + 1u32] == b'#' {
+        return u32_pair(start, i + 2u32);
+    }
+    if c == b'.' && i + 2u32 < limit && src[i + 1u32] == b'.' && src[i + 2u32] == b'.' {
+        return u32_pair(start, i + 3u32);
+    }
+    u32_pair(start, i + 1u32)
+}
+
+local fn cpp_stringify(src: &Array<U8>, off: U32, len: U32, out: &Array<U8>) -> Unit {
+    var start = off;
+    var stop = off + len;
+    while start < stop && cpp_is_space(src[start]) { start = start + 1u32; }
+    while stop > start && cpp_is_space(src[stop - 1u32]) { stop = stop - 1u32; }
+    out.push(b'"');
+    var i = start;
+    var in_space = false;
+    while i < stop {
+        let c = src[i];
+        if c == 1u8 {
+            i = i + 1u32;
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            if in_space { out.push(b' '); in_space = false; }
+            let lit_end = cpp_skip_literal(src, i, stop);
+            while i < lit_end {
+                let lc = src[i];
+                if lc == b'"' || lc == b'\\' { out.push(b'\\'); }
+                out.push(lc);
+                i = i + 1u32;
+            }
+            continue;
+        }
+        if cpp_is_space(c) {
+            in_space = true;
+            i = i + 1u32;
+            continue;
+        }
+        if in_space { out.push(b' '); in_space = false; }
+        out.push(c);
+        i = i + 1u32;
+    }
+    out.push(b'"');
+}
+
+local fn cpp_find_param_index(
+    st: &CppState,
+    p_start: U32,
+    p_count: U32,
+    src: &Array<U8>,
+    off: U32,
+    len: U32
+) -> U32 {
+    var i = 0u32;
+    while i < p_count {
+        let po = st.params[(p_start + i) * 2u32];
+        let pl = st.params[(p_start + i) * 2u32 + 1u32];
+        if cpp_slice_eq(&st.pool, po, pl, src, off, len) { return i; }
+        i = i + 1u32;
+    }
+    CPP_NONE
+}
+
+local fn cpp_trim_bounds(src: &Array<U8>, start: U32, stop: U32) -> U64 {
+    var s = start;
+    var e = stop;
+    while s < e && cpp_is_space(src[s]) { s = s + 1u32; }
+    while e > s && cpp_is_space(src[e - 1u32]) { e = e - 1u32; }
+    u32_pair(s, e)
+}
+
+local fn cpp_emit_escaped_file(st: &CppState, out: &Array<U8>) -> Unit {
+    out.push(b'"');
+    var i = 0u32;
+    while i < st.cur_file_len {
+        let c = st.pool[st.cur_file_off + i];
+        if c == b'"' || c == b'\\' { out.push(b'\\'); }
+        out.push(c);
+        i = i + 1u32;
+    }
+    out.push(b'"');
+}
+
+local fn cpp_is_paste_op(src: &Array<U8>, s: U32, e: U32) -> Bool {
+    e - s == 2u32 && src[s] == b'#' && src[s + 1u32] == b'#'
+}
+
+local fn cpp_trim_trailing_spaces(out: &Array<U8>) -> Unit {
+    while out.length > 0u32 && cpp_is_hspace(out[out.length - 1u32]) {
+        let _ = out.truncate(out.length - 1u32);
+    }
+}
+
+recursive fn cpp_expand_range(
+    st: &CppState,
+    src: &Array<U8>,
+    range_bounds: U64,
+    out: &Array<U8>,
+    mode_depth: U32
+) -> Unit {
+    // mode_depth: low 16 bits = depth, bit 16 = in_if_expr (handle `defined`)
+    let depth = mode_depth & 65535u32;
+    let in_if = (mode_depth & 65536u32) != 0u32;
+    let start = u32_low(range_bounds);
+    let limit = u32_high(range_bounds);
+    if depth >= CPP_MAX_EXPAND_DEPTH {
+        cpp_append_slice(out, src, start, limit - start);
+        return;
+    }
+    let out_start = out.length;
+    var i = start;
+    while i < limit {
+        let c = src[i];
+        if c == 1u8 {
+            i = i + 1u32;
+            let bstart = i;
+            while i < limit && cpp_is_ident_cont(src[i]) { i = i + 1u32; }
+            if depth > 0u32 { out.push(1u8); }
+            cpp_append_slice(out, src, bstart, i - bstart);
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            let end_lit = cpp_skip_literal(src, i, limit);
+            cpp_append_slice(out, src, i, end_lit - i);
+            i = end_lit;
+            continue;
+        }
+        if !cpp_is_ident_start(c) {
+            out.push(c);
+            i = i + 1u32;
+            continue;
+        }
+        let id_start = i;
+        i = i + 1u32;
+        while i < limit && cpp_is_ident_cont(src[i]) { i = i + 1u32; }
+        let id_len = i - id_start;
+
+        // Special handling for `defined X` and `defined(X)` inside #if / #elif
+        if in_if && cpp_slice_eq_str(src, id_start, id_len, "defined") {
+            var j = i;
+            while j < limit && cpp_is_hspace(src[j]) { j = j + 1u32; }
+            var has_paren = false;
+            if j < limit && src[j] == b'(' {
+                has_paren = true;
+                j = j + 1u32;
+                while j < limit && cpp_is_hspace(src[j]) { j = j + 1u32; }
+            }
+            let mstart = j;
+            if j < limit && cpp_is_ident_start(src[j]) {
+                j = j + 1u32;
+                while j < limit && cpp_is_ident_cont(src[j]) { j = j + 1u32; }
+            }
+            let mlen = j - mstart;
+            if has_paren {
+                while j < limit && cpp_is_hspace(src[j]) { j = j + 1u32; }
+                if j < limit && src[j] == b')' { j = j + 1u32; }
+            }
+            let is_def = mlen > 0u32 && cpp_find_active_macro(st, src, mstart, mlen) != 0u32;
+            out.push(if is_def { b'1' } else { b'0' });
+            i = j;
+            continue;
+        }
+
+        let ent = cpp_find_active_macro(st, src, id_start, id_len);
+        if ent == 0u32 || cpp_is_hidden(st, ent) {
+            if ent != 0u32 && depth > 0u32 { out.push(1u8); }
+            cpp_append_slice(out, src, id_start, id_len);
+            continue;
+        }
+        let base = (ent - 1u32) * CPP_MACRO_STRIDE;
+        let flags = st.macros[base + 2u32];
+
+        // Dynamic builtins (__LINE__, __FILE__, __COUNTER__)
+        if (flags & CPP_MFLAG_BUILTIN) != 0u32 {
+            let bkind = st.macros[base + 5u32];
+            if bkind == CPP_BUILTIN_LINE {
+                cpp_append_u32(out, st.cur_line);
+            } else if bkind == CPP_BUILTIN_FILE {
+                cpp_emit_escaped_file(st, out);
+            } else {
+                cpp_append_u32(out, st.counter);
+                st.counter = st.counter + 1u32;
+            }
+            continue;
+        }
+
+        // Object-like macro
+        if (flags & CPP_MFLAG_FUNC) == 0u32 {
+            let boff = st.macros[base + 5u32];
+            let blen = st.macros[base + 6u32];
+            var has_hash = false;
+            var hi = 0u32;
+            while hi < blen {
+                if st.pool[boff + hi] == b'#' { has_hash = true; break; }
+                hi = hi + 1u32;
+            }
+            if !has_hash {
+                st.hide_set.push(ent);
+                cpp_expand_range(st, &st.pool, u32_pair(boff, boff + blen), out, (depth + 1u32) | (mode_depth & 65536u32));
+                let _ = st.hide_set.truncate(st.hide_set.length - 1u32);
+                continue;
+            }
+            let pasted: Array<U8> = [];
+            var pi = boff;
+            let pend = boff + blen;
+            while pi < pend {
+                let t = cpp_next_pp_token(&st.pool, pi, pend);
+                let ts = u32_low(t);
+                let te = u32_high(t);
+                if ts == te { break; }
+                if cpp_is_paste_op(&st.pool, ts, te) {
+                    cpp_trim_trailing_spaces(&pasted);
+                    let nt = cpp_next_pp_token(&st.pool, te, pend);
+                    let ns = u32_low(nt);
+                    let ne = u32_high(nt);
+                    if ns < ne { cpp_append_slice(&pasted, &st.pool, ns, ne - ns); }
+                    pi = ne;
+                } else {
+                    cpp_append_slice(&pasted, &st.pool, pi, te - pi);
+                    pi = te;
+                }
+            }
+            st.hide_set.push(ent);
+            cpp_expand_range(st, &pasted, u32_pair(0u32, pasted.length), out, (depth + 1u32) | (mode_depth & 65536u32));
+            let _ = st.hide_set.truncate(st.hide_set.length - 1u32);
+            continue;
+        }
+
+        // Function-like macro: must be followed by '(' (skipping whitespace)
+        var j = i;
+        while j < limit && cpp_is_space(src[j]) { j = j + 1u32; }
+        if j >= limit || src[j] != b'(' {
+            cpp_append_slice(out, src, id_start, id_len);
+            continue;
+        }
+        j = j + 1u32; // consume '('
+
+        // Collect raw arguments as [off, len] pairs
+        let args: Array<U32> = [];
+        let p_start = st.macros[base + 3u32];
+        let p_count = st.macros[base + 4u32];
+        let is_var = (flags & CPP_MFLAG_VARIADIC) != 0u32;
+        var arg_start = j;
+        var paren_depth = 0u32;
+        var closed = false;
+        while j < limit {
+            let ac = src[j];
+            if ac == b'"' || ac == b'\'' {
+                j = cpp_skip_literal(src, j, limit);
+                continue;
+            }
+            if ac == b'(' {
+                paren_depth = paren_depth + 1u32;
+                j = j + 1u32;
+                continue;
+            }
+            if ac == b')' {
+                if paren_depth == 0u32 {
+                    let tb = cpp_trim_bounds(src, arg_start, j);
+                    let as0 = u32_low(tb);
+                    let ae0 = u32_high(tb);
+                    if args.length > 0u32 || ae0 > as0 || p_count > 0u32 || is_var {
+                        if !(args.length == 0u32 && ae0 == as0 && p_count == 0u32 && !is_var) {
+                            args.push(as0);
+                            args.push(ae0 - as0);
+                        }
+                    }
+                    j = j + 1u32;
+                    closed = true;
+                    break;
+                }
+                paren_depth = paren_depth - 1u32;
+                j = j + 1u32;
+                continue;
+            }
+            if ac == b',' && paren_depth == 0u32 {
+                // If variadic and we already collected all fixed params, comma stays inside __VA_ARGS__!
+                let cur_arg_idx = args.length / 2u32;
+                if is_var && cur_arg_idx >= p_count {
+                    j = j + 1u32;
+                    continue;
+                }
+                let tb = cpp_trim_bounds(src, arg_start, j);
+                args.push(u32_low(tb));
+                args.push(u32_high(tb) - u32_low(tb));
+                j = j + 1u32;
+                arg_start = j;
+                continue;
+            }
+            j = j + 1u32;
+        }
+        if !closed {
+            cpp_record_error(st, "unterminated function-like macro invocation");
+            cpp_append_slice(out, src, id_start, i - id_start);
+            continue;
+        }
+        i = j;
+
+        // Substitute parameters into macro body (handling #, ##, prescan, __VA_ARGS__)
+        let boff = st.macros[base + 5u32];
+        let blen = st.macros[base + 6u32];
+        let body: Array<U8> = [];
+        cpp_append_slice(&body, &st.pool, boff, blen);
+        let subst: Array<U8> = [];
+        var bi = 0u32;
+        var prev_was_paste = false;
+        while bi < body.length {
+            let t = cpp_next_pp_token(&body, bi, body.length);
+            let ts = u32_low(t);
+            let te = u32_high(t);
+            if ts == te { break; }
+            // Preserve whitespace unless we are pasting
+            if !prev_was_paste && ts > bi {
+                cpp_append_slice(&subst, &body, bi, ts - bi);
+            }
+            let tlen = te - ts;
+
+            // Check GNU `, ## __VA_ARGS__` elision
+            if is_var && tlen == 1u32 && body[ts] == b',' {
+                let t1 = cpp_next_pp_token(&body, te, body.length);
+                let s1 = u32_low(t1);
+                let e1 = u32_high(t1);
+                if s1 < e1 && cpp_is_paste_op(&body, s1, e1) {
+                    let t2 = cpp_next_pp_token(&body, e1, body.length);
+                    let s2 = u32_low(t2);
+                    let e2 = u32_high(t2);
+                    if s2 < e2 && cpp_slice_eq_str(&body, s2, e2 - s2, "__VA_ARGS__") {
+                        let va_idx = p_count;
+                        let va_nonempty = va_idx * 2u32 < args.length && args[va_idx * 2u32 + 1u32] > 0u32;
+                        if va_nonempty {
+                            subst.push(b',');
+                            subst.push(b' ');
+                            let va_off = args[va_idx * 2u32];
+                            let va_len = args[va_idx * 2u32 + 1u32];
+                            cpp_expand_range(st, src, u32_pair(va_off, va_off + va_len), &subst, (depth + 1u32) | (mode_depth & 65536u32));
+                        }
+                        bi = e2;
+                        prev_was_paste = false;
+                        continue;
+                    }
+                }
+            }
+
+            // Token paste operator ##
+            if cpp_is_paste_op(&body, ts, te) {
+                cpp_trim_trailing_spaces(&subst);
+                prev_was_paste = true;
+                bi = te;
+                continue;
+            }
+
+            // Stringification operator #param
+            if tlen == 1u32 && body[ts] == b'#' {
+                let nt = cpp_next_pp_token(&body, te, body.length);
+                let ns = u32_low(nt);
+                let ne = u32_high(nt);
+                if ns < ne && cpp_is_ident_start(body[ns]) {
+                    var pidx = cpp_find_param_index(st, p_start, p_count, &body, ns, ne - ns);
+                    if pidx == CPP_NONE && is_var && cpp_slice_eq_str(&body, ns, ne - ns, "__VA_ARGS__") {
+                        pidx = p_count;
+                    }
+                    if pidx != CPP_NONE {
+                        if pidx * 2u32 < args.length {
+                            cpp_stringify(src, args[pidx * 2u32], args[pidx * 2u32 + 1u32], &subst);
+                        } else {
+                            cpp_append_str(&subst, "\"\"");
+                        }
+                        bi = ne;
+                        prev_was_paste = false;
+                        continue;
+                    }
+                }
+                subst.push(b'#');
+                bi = te;
+                prev_was_paste = false;
+                continue;
+            }
+
+            // Check if next token is ## (suppresses argument prescan per C99 6.10.3.1!)
+            let peek = cpp_next_pp_token(&body, te, body.length);
+            let next_is_paste = u32_low(peek) < u32_high(peek) && cpp_is_paste_op(&body, u32_low(peek), u32_high(peek));
+
+            if cpp_is_ident_start(body[ts]) {
+                var pidx = cpp_find_param_index(st, p_start, p_count, &body, ts, tlen);
+                if pidx == CPP_NONE && is_var && cpp_slice_eq_str(&body, ts, tlen, "__VA_ARGS__") {
+                    pidx = p_count;
+                }
+                if pidx != CPP_NONE {
+                    if pidx * 2u32 < args.length {
+                        let aoff = args[pidx * 2u32];
+                        let alen = args[pidx * 2u32 + 1u32];
+                        if prev_was_paste || next_is_paste {
+                            cpp_append_slice(&subst, src, aoff, alen);
+                        } else {
+                            cpp_expand_range(st, src, u32_pair(aoff, aoff + alen), &subst, (depth + 1u32) | (mode_depth & 65536u32));
+                        }
+                    }
+                    bi = te;
+                    prev_was_paste = false;
+                    continue;
+                }
+            }
+
+            cpp_append_slice(&subst, &body, ts, tlen);
+            bi = te;
+            prev_was_paste = false;
+        }
+
+        // Rescan substituted body with macro hidden (blue paint)
+        st.hide_set.push(ent);
+        cpp_expand_range(st, &subst, u32_pair(0u32, subst.length), out, (depth + 1u32) | (mode_depth & 65536u32));
+        let _ = st.hide_set.truncate(st.hide_set.length - 1u32);
+    }
+    if depth == 0u32 {
+        var r = out_start;
+        var w = out_start;
+        while r < out.length {
+            let b = out[r];
+            if b != 1u8 {
+                if w != r { out[w] = b; }
+                w = w + 1u32;
+            }
+            r = r + 1u32;
+        }
+        if w < out.length { let _ = out.truncate(w); }
+    }
+}
+
+// ============================================================================
+// 64-bit Constant Expression Evaluator for #if / #elif
+// ============================================================================
+
+struct CppExpr {
+    buf: &Array<U8>;
+    mut pos: U32;
+    mut had_err: Bool;
+}
+
+local fn ce_skip_ws(ex: &CppExpr) -> Unit {
+    while ex.pos < ex.buf.length && cpp_is_space(ex.buf[ex.pos]) {
+        ex.pos = ex.pos + 1u32;
+    }
+}
+
+local fn ce_peek(ex: &CppExpr) -> U8 {
+    ce_skip_ws(ex);
+    if ex.pos < ex.buf.length { ex.buf[ex.pos] } else { 0u8 }
+}
+
+local fn ce_match2(ex: &CppExpr, a: U8, b: U8) -> Bool {
+    ce_skip_ws(ex);
+    if ex.pos + 1u32 < ex.buf.length && ex.buf[ex.pos] == a && ex.buf[ex.pos + 1u32] == b {
+        ex.pos = ex.pos + 2u32;
+        return true;
+    }
+    false
+}
+
+local fn ce_hex_val(b: U8) -> U32 {
+    if b >= b'0' && b <= b'9' { return u32_from_u8(b - b'0'); }
+    if b >= b'a' && b <= b'f' { return u32_from_u8(b - b'a') + 10u32; }
+    if b >= b'A' && b <= b'F' { return u32_from_u8(b - b'A') + 10u32; }
+    255u32
+}
+
+local fn ce_parse_char(ex: &CppExpr) -> I64 {
+    ex.pos = ex.pos + 1u32; // skip opening '
+    var val = 0u64;
+    if ex.pos < ex.buf.length && ex.buf[ex.pos] == b'\\' {
+        ex.pos = ex.pos + 1u32;
+        if ex.pos < ex.buf.length {
+            let e = ex.buf[ex.pos];
+            ex.pos = ex.pos + 1u32;
+            if e == b'n' { val = 10u64; }
+            else if e == b'r' { val = 13u64; }
+            else if e == b't' { val = 9u64; }
+            else if e == b'\\' { val = 92u64; }
+            else if e == b'\'' { val = 39u64; }
+            else if e == b'"' { val = 34u64; }
+            else if e == b'0' {
+                while ex.pos < ex.buf.length && ex.buf[ex.pos] >= b'0' && ex.buf[ex.pos] <= b'7' {
+                    val = val * 8u64 + u64_from_u32(u32_from_u8(ex.buf[ex.pos] - b'0'));
+                    ex.pos = ex.pos + 1u32;
+                }
+            } else if e == b'x' {
+                while ex.pos < ex.buf.length {
+                    let hv = ce_hex_val(ex.buf[ex.pos]);
+                    if hv >= 16u32 { break; }
+                    val = val * 16u64 + u64_from_u32(hv);
+                    ex.pos = ex.pos + 1u32;
+                }
+            } else {
+                val = u64_from_u32(u32_from_u8(e));
+            }
+        }
+    } else if ex.pos < ex.buf.length {
+        val = u64_from_u32(u32_from_u8(ex.buf[ex.pos]));
+        ex.pos = ex.pos + 1u32;
+    }
+    while ex.pos < ex.buf.length && ex.buf[ex.pos] != b'\'' { ex.pos = ex.pos + 1u32; }
+    if ex.pos < ex.buf.length { ex.pos = ex.pos + 1u32; }
+    i64_from_u64_bits(val)
+}
+
+local fn ce_parse_int(ex: &CppExpr) -> I64 {
+    var val = 0u64;
+    if ex.buf[ex.pos] == b'0' && ex.pos + 1u32 < ex.buf.length {
+        let nx = ex.buf[ex.pos + 1u32];
+        if nx == b'x' || nx == b'X' {
+            ex.pos = ex.pos + 2u32;
+            while ex.pos < ex.buf.length {
+                let hv = ce_hex_val(ex.buf[ex.pos]);
+                if hv >= 16u32 { break; }
+                val = val * 16u64 + u64_from_u32(hv);
+                ex.pos = ex.pos + 1u32;
+            }
+        } else if nx == b'b' || nx == b'B' {
+            ex.pos = ex.pos + 2u32;
+            while ex.pos < ex.buf.length && (ex.buf[ex.pos] == b'0' || ex.buf[ex.pos] == b'1') {
+                val = val * 2u64 + u64_from_u32(u32_from_u8(ex.buf[ex.pos] - b'0'));
+                ex.pos = ex.pos + 1u32;
+            }
+        } else if nx >= b'0' && nx <= b'7' {
+            ex.pos = ex.pos + 1u32;
+            while ex.pos < ex.buf.length && ex.buf[ex.pos] >= b'0' && ex.buf[ex.pos] <= b'7' {
+                val = val * 8u64 + u64_from_u32(u32_from_u8(ex.buf[ex.pos] - b'0'));
+                ex.pos = ex.pos + 1u32;
+            }
+        } else {
+            ex.pos = ex.pos + 1u32;
+        }
+    } else {
+        while ex.pos < ex.buf.length && cpp_is_digit(ex.buf[ex.pos]) {
+            val = val * 10u64 + u64_from_u32(u32_from_u8(ex.buf[ex.pos] - b'0'));
+            ex.pos = ex.pos + 1u32;
+        }
+    }
+    // Skip u/U/l/L suffixes
+    while ex.pos < ex.buf.length {
+        let sc = ex.buf[ex.pos];
+        if sc == b'u' || sc == b'U' || sc == b'l' || sc == b'L' {
+            ex.pos = ex.pos + 1u32;
+        } else {
+            break;
+        }
+    }
+    i64_from_u64_bits(val)
+}
+
+recursive fn ce_parse_ternary(ex: &CppExpr) -> I64 {
+    let cond = ce_parse_lor(ex);
+    if ce_peek(ex) == b'?' {
+        ex.pos = ex.pos + 1u32;
+        let yes = ce_parse_ternary(ex);
+        if ce_peek(ex) == b':' { ex.pos = ex.pos + 1u32; }
+        else { ex.had_err = true; }
+        let no = ce_parse_ternary(ex);
+        return if cond != 0i64 { yes } else { no };
+    }
+    cond
+}
+
+recursive fn ce_parse_lor(ex: &CppExpr) -> I64 {
+    var lhs = ce_parse_land(ex);
+    while ce_match2(ex, b'|', b'|') {
+        let rhs = ce_parse_land(ex);
+        lhs = if lhs != 0i64 || rhs != 0i64 { 1i64 } else { 0i64 };
+    }
+    lhs
+}
+
+recursive fn ce_parse_land(ex: &CppExpr) -> I64 {
+    var lhs = ce_parse_bor(ex);
+    while ce_match2(ex, b'&', b'&') {
+        let rhs = ce_parse_bor(ex);
+        lhs = if lhs != 0i64 && rhs != 0i64 { 1i64 } else { 0i64 };
+    }
+    lhs
+}
+
+recursive fn ce_parse_bor(ex: &CppExpr) -> I64 {
+    var lhs = ce_parse_bxor(ex);
+    while true {
+        ce_skip_ws(ex);
+        if ex.pos < ex.buf.length && ex.buf[ex.pos] == b'|' &&
+            !(ex.pos + 1u32 < ex.buf.length && ex.buf[ex.pos + 1u32] == b'|') {
+            ex.pos = ex.pos + 1u32;
+            let rhs = ce_parse_bxor(ex);
+            lhs = lhs | rhs;
+        } else { break; }
+    }
+    lhs
+}
+
+recursive fn ce_parse_bxor(ex: &CppExpr) -> I64 {
+    var lhs = ce_parse_band(ex);
+    while ce_peek(ex) == b'^' {
+        ex.pos = ex.pos + 1u32;
+        let rhs = ce_parse_band(ex);
+        lhs = lhs ^ rhs;
+    }
+    lhs
+}
+
+recursive fn ce_parse_band(ex: &CppExpr) -> I64 {
+    var lhs = ce_parse_eq(ex);
+    while true {
+        ce_skip_ws(ex);
+        if ex.pos < ex.buf.length && ex.buf[ex.pos] == b'&' &&
+            !(ex.pos + 1u32 < ex.buf.length && ex.buf[ex.pos + 1u32] == b'&') {
+            ex.pos = ex.pos + 1u32;
+            let rhs = ce_parse_eq(ex);
+            lhs = lhs & rhs;
+        } else { break; }
+    }
+    lhs
+}
+
+recursive fn ce_parse_eq(ex: &CppExpr) -> I64 {
+    var lhs = ce_parse_rel(ex);
+    while true {
+        if ce_match2(ex, b'=', b'=') {
+            let rhs = ce_parse_rel(ex);
+            lhs = if lhs == rhs { 1i64 } else { 0i64 };
+        } else if ce_match2(ex, b'!', b'=') {
+            let rhs = ce_parse_rel(ex);
+            lhs = if lhs != rhs { 1i64 } else { 0i64 };
+        } else { break; }
+    }
+    lhs
+}
+
+recursive fn ce_parse_rel(ex: &CppExpr) -> I64 {
+    var lhs = ce_parse_shift(ex);
+    while true {
+        if ce_match2(ex, b'<', b'=') {
+            let rhs = ce_parse_shift(ex);
+            lhs = if lhs <= rhs { 1i64 } else { 0i64 };
+        } else if ce_match2(ex, b'>', b'=') {
+            let rhs = ce_parse_shift(ex);
+            lhs = if lhs >= rhs { 1i64 } else { 0i64 };
+        } else {
+            ce_skip_ws(ex);
+            if ex.pos < ex.buf.length && ex.buf[ex.pos] == b'<' &&
+                !(ex.pos + 1u32 < ex.buf.length && ex.buf[ex.pos + 1u32] == b'<') {
+                ex.pos = ex.pos + 1u32;
+                let rhs = ce_parse_shift(ex);
+                lhs = if lhs < rhs { 1i64 } else { 0i64 };
+            } else if ex.pos < ex.buf.length && ex.buf[ex.pos] == b'>' &&
+                !(ex.pos + 1u32 < ex.buf.length && ex.buf[ex.pos + 1u32] == b'>') {
+                ex.pos = ex.pos + 1u32;
+                let rhs = ce_parse_shift(ex);
+                lhs = if lhs > rhs { 1i64 } else { 0i64 };
+            } else { break; }
+        }
+    }
+    lhs
+}
+
+recursive fn ce_parse_shift(ex: &CppExpr) -> I64 {
+    var lhs = ce_parse_add(ex);
+    while true {
+        if ce_match2(ex, b'<', b'<') {
+            let rhs = ce_parse_add(ex);
+            let sh = u64_from_i64_bits(rhs) & 63u64;
+            lhs = i64_from_u64_bits(u64_from_i64_bits(lhs) << sh);
+        } else if ce_match2(ex, b'>', b'>') {
+            let rhs = ce_parse_add(ex);
+            let sh = u64_from_i64_bits(rhs) & 63u64;
+            lhs = lhs >> i64_from_u64_bits(sh);
+        } else { break; }
+    }
+    lhs
+}
+
+recursive fn ce_parse_add(ex: &CppExpr) -> I64 {
+    var lhs = ce_parse_mul(ex);
+    while true {
+        let c = ce_peek(ex);
+        if c == b'+' {
+            ex.pos = ex.pos + 1u32;
+            let rhs = ce_parse_mul(ex);
+            lhs = i64_from_u64_bits(u64_from_i64_bits(lhs) + u64_from_i64_bits(rhs));
+        } else if c == b'-' {
+            ex.pos = ex.pos + 1u32;
+            let rhs = ce_parse_mul(ex);
+            lhs = i64_from_u64_bits(u64_from_i64_bits(lhs) - u64_from_i64_bits(rhs));
+        } else { break; }
+    }
+    lhs
+}
+
+recursive fn ce_parse_mul(ex: &CppExpr) -> I64 {
+    var lhs = ce_parse_unary(ex);
+    while true {
+        let c = ce_peek(ex);
+        if c == b'*' {
+            ex.pos = ex.pos + 1u32;
+            let rhs = ce_parse_unary(ex);
+            lhs = i64_from_u64_bits(u64_from_i64_bits(lhs) * u64_from_i64_bits(rhs));
+        } else if c == b'/' {
+            ex.pos = ex.pos + 1u32;
+            let rhs = ce_parse_unary(ex);
+            if rhs == 0i64 { lhs = 0i64; } else { lhs = lhs / rhs; }
+        } else if c == b'%' {
+            ex.pos = ex.pos + 1u32;
+            let rhs = ce_parse_unary(ex);
+            if rhs == 0i64 { lhs = 0i64; } else { lhs = lhs % rhs; }
+        } else { break; }
+    }
+    lhs
+}
+
+recursive fn ce_parse_unary(ex: &CppExpr) -> I64 {
+    let c = ce_peek(ex);
+    if c == b'+' { ex.pos = ex.pos + 1u32; return ce_parse_unary(ex); }
+    if c == b'-' { ex.pos = ex.pos + 1u32; return i64_from_u64_bits(0u64 - u64_from_i64_bits(ce_parse_unary(ex))); }
+    if c == b'!' { ex.pos = ex.pos + 1u32; return if ce_parse_unary(ex) == 0i64 { 1i64 } else { 0i64 }; }
+    if c == b'~' { ex.pos = ex.pos + 1u32; return ce_parse_unary(ex) ^ -1i64; }
+    if c == b'(' {
+        ex.pos = ex.pos + 1u32;
+        let v = ce_parse_ternary(ex);
+        if ce_peek(ex) == b')' { ex.pos = ex.pos + 1u32; }
+        else { ex.had_err = true; }
+        return v;
+    }
+    if cpp_is_digit(c) { return ce_parse_int(ex); }
+    if c == b'\'' { return ce_parse_char(ex); }
+    if cpp_is_ident_start(c) {
+        // C99 6.10.1: any remaining identifier in #if evaluates to 0 (except `true` -> 1 if unexpanded, though `true` is macro)
+        let s = ex.pos;
+        ex.pos = ex.pos + 1u32;
+        while ex.pos < ex.buf.length && cpp_is_ident_cont(ex.buf[ex.pos]) { ex.pos = ex.pos + 1u32; }
+        if cpp_slice_eq_str(ex.buf, s, ex.pos - s, "true") { return 1i64; }
+        return 0i64;
+    }
+    ex.had_err = true;
+    0i64
+}
+
+local fn cpp_eval_if_expr(st: &CppState, src: &Array<U8>, start: U32, stop: U32) -> Bool {
+    let expanded: Array<U8> = [];
+    cpp_expand_range(st, src, u32_pair(start, stop), &expanded, 65536u32);
+    var ex = CppExpr::{ buf: &expanded; pos: 0u32; had_err: false };
+    let val = ce_parse_ternary(&ex);
+    if ex.had_err {
+        cpp_record_error(st, "invalid #if constant expression");
+    }
+    val != 0i64
+}
+
+// ============================================================================
+// #pragma once, #include Resolution, Directives & Main Driver
+// ============================================================================
+
+local fn cpp_is_active(st: &CppState) -> Bool {
+    if st.cond_stack.length == 0u32 { return true; }
+    let top = st.cond_stack[st.cond_stack.length - 1u32];
+    (top & CPP_COND_CUR_ACT) != 0u32
+}
+
+local fn cpp_is_pragma_once(st: &CppState, path: &Array<U8>) -> Bool {
+    var i = 0u32;
+    while i < st.pragma_once.length {
+        let po = st.pragma_once[i];
+        let pl = st.pragma_once[i + 1u32];
+        if cpp_slice_eq(&st.pool, po, pl, path, 0u32, path.length) { return true; }
+        i = i + 2u32;
+    }
+    false
+}
+
+local fn cpp_mark_pragma_once(st: &CppState) -> Unit {
+    let cur: Array<U8> = [];
+    cpp_append_slice(&cur, &st.pool, st.cur_file_off, st.cur_file_len);
+    if !cpp_is_pragma_once(st, &cur) {
+        st.pragma_once.push(st.cur_file_off);
+        st.pragma_once.push(st.cur_file_len);
+    }
+}
+
+local fn cpp_try_include_in_dir(dir: &Array<U8>, inc: &Array<U8>, out_path: &Array<U8>) -> Bool {
+    let joined: Array<U8> = [];
+    let _ = Path::join(dir, inc, &joined);
+    let norm: Array<U8> = [];
+    let _ = Path::normalize(&joined, &norm);
+    if dir_exists_bytes(fs_cwd(), &norm) {
+        bytes_buf_clear(out_path);
+        cpp_append_slice(out_path, &norm, 0u32, norm.length);
+        return true;
+    }
+    false
+}
+
+local fn cpp_resolve_include(
+    st: &CppState,
+    inc: &Array<U8>,
+    quoted: Bool,
+    out_path: &Array<U8>
+) -> Bool {
+    if Path::is_abs(inc) {
+        let norm: Array<U8> = [];
+        let _ = Path::normalize(inc, &norm);
+        if dir_exists_bytes(fs_cwd(), &norm) {
+            bytes_buf_clear(out_path);
+            cpp_append_slice(out_path, &norm, 0u32, norm.length);
+            return true;
+        }
+        return false;
+    }
+    if quoted && st.cur_file_len > 0u32 {
+        let cur_file: Array<U8> = [];
+        cpp_append_slice(&cur_file, &st.pool, st.cur_file_off, st.cur_file_len);
+        let cur_dir: Array<U8> = [];
+        let _ = Path::dirname(&cur_file, &cur_dir);
+        if cur_dir.length == 0u32 { cur_dir.push(b'.'); }
+        if cpp_try_include_in_dir(&cur_dir, inc, out_path) { return true; }
+    }
+    var i = 0u32;
+    while i < st.inc_dirs.length {
+        let d: Array<U8> = [];
+        cpp_append_slice(&d, &st.pool, st.inc_dirs[i], st.inc_dirs[i + 1u32]);
+        if cpp_try_include_in_dir(&d, inc, out_path) { return true; }
+        i = i + 2u32;
+    }
+    i = 0u32;
+    while i < st.sys_dirs.length {
+        let d: Array<U8> = [];
+        cpp_append_slice(&d, &st.pool, st.sys_dirs[i], st.sys_dirs[i + 1u32]);
+        if cpp_try_include_in_dir(&d, inc, out_path) { return true; }
+        i = i + 2u32;
+    }
+    false
+}
+
+local fn cpp_emit_line_marker(st: &CppState, line: U32, out: &Array<U8>) -> Unit {
+    if !st.emit_line_markers { return; }
+    cpp_append_str(out, "#line ");
+    cpp_append_u32(out, line);
+    out.push(b' ');
+    cpp_emit_escaped_file(st, out);
+    out.push(b'\n');
+}
+
+local fn cpp_handle_define(st: &CppState, src: &Array<U8>, start: U32, stop: U32) -> Unit {
+    var i = start;
+    while i < stop && cpp_is_hspace(src[i]) { i = i + 1u32; }
+    if i >= stop || !cpp_is_ident_start(src[i]) {
+        cpp_record_error(st, "expected macro name after #define");
+        return;
+    }
+    let name_start = i;
+    i = i + 1u32;
+    while i < stop && cpp_is_ident_cont(src[i]) { i = i + 1u32; }
+    let name_len = i - name_start;
+
+    var flags = 0u32;
+    let p_start = st.params.length / 2u32;
+    var p_count = 0u32;
+
+    // Function-like macro ONLY if '(' immediately follows macro name (no whitespace!)
+    if i < stop && src[i] == b'(' {
+        flags = flags | CPP_MFLAG_FUNC;
+        i = i + 1u32;
+        while i < stop {
+            while i < stop && cpp_is_hspace(src[i]) { i = i + 1u32; }
+            if i < stop && src[i] == b')' {
+                i = i + 1u32;
+                break;
+            }
+            if i + 2u32 < stop && src[i] == b'.' && src[i + 1u32] == b'.' && src[i + 2u32] == b'.' {
+                flags = flags | CPP_MFLAG_VARIADIC;
+                i = i + 3u32;
+                while i < stop && cpp_is_hspace(src[i]) { i = i + 1u32; }
+                if i < stop && src[i] == b')' { i = i + 1u32; }
+                break;
+            }
+            if i >= stop || !cpp_is_ident_start(src[i]) {
+                cpp_record_error(st, "invalid macro parameter list");
+                return;
+            }
+            let ps = i;
+            i = i + 1u32;
+            while i < stop && cpp_is_ident_cont(src[i]) { i = i + 1u32; }
+            let poff = cpp_pool_add_slice(st, src, ps, i - ps);
+            st.params.push(poff);
+            st.params.push(i - ps);
+            p_count = p_count + 1u32;
+            while i < stop && cpp_is_hspace(src[i]) { i = i + 1u32; }
+            if i < stop && src[i] == b',' {
+                i = i + 1u32;
+                continue;
+            }
+            if i < stop && src[i] == b')' {
+                i = i + 1u32;
+                break;
+            }
+            cpp_record_error(st, "expected ',' or ')' in macro parameter list");
+            return;
+        }
+    }
+
+    // Trim leading & trailing horizontal whitespace from replacement list
+    while i < stop && cpp_is_hspace(src[i]) { i = i + 1u32; }
+    var bend = stop;
+    while bend > i && cpp_is_hspace(src[bend - 1u32]) { bend = bend - 1u32; }
+
+    let noff = cpp_pool_add_slice(st, src, name_start, name_len);
+    let boff = cpp_pool_add_slice(st, src, i, bend - i);
+    let _ = cpp_insert_macro(st, noff, name_len, flags, u32_pair(p_start, p_count), u32_pair(boff, bend - i));
+}
+
+recursive fn cpp_process_buffer(
+    st: &CppState,
+    raw_src: &Array<U8>,
+    file_path: &Array<U8>,
+    out: &Array<U8>
+) -> Unit {
+    let saved_file_off = st.cur_file_off;
+    let saved_file_len = st.cur_file_len;
+    let saved_line = st.cur_line;
+    let cond_base = st.cond_stack.length;
+
+    let foff = cpp_pool_add_slice(st, file_path, 0u32, file_path.length);
+    st.cur_file_off = foff;
+    st.cur_file_len = file_path.length;
+    st.cur_line = 1u32;
+
+    cpp_emit_line_marker(st, 1u32, out);
+
+    let clean: Array<U8> = [];
+    cpp_strip_and_splice(raw_src, &clean);
+
+    let n = clean.length;
+    var pos = 0u32;
+    var line_no = 1u32;
+    while pos < n {
+        // Find end of logical line
+        var line_end = pos;
+        while line_end < n && clean[line_end] != b'\n' {
+            line_end = line_end + 1u32;
+        }
+        let next_pos = if line_end < n { line_end + 1u32 } else { n };
+        st.cur_line = line_no;
+
+        var p = pos;
+        while p < line_end && cpp_is_hspace(clean[p]) { p = p + 1u32; }
+
+        if p < line_end && clean[p] == b'#' {
+            p = p + 1u32;
+            while p < line_end && cpp_is_hspace(clean[p]) { p = p + 1u32; }
+            let dstart = p;
+            while p < line_end && cpp_is_ident_cont(clean[p]) { p = p + 1u32; }
+            let dlen = p - dstart;
+            let active = cpp_is_active(st);
+
+            if cpp_slice_eq_str(&clean, dstart, dlen, "ifdef") ||
+               cpp_slice_eq_str(&clean, dstart, dlen, "ifndef") {
+                let is_ndef = dlen == 6u32;
+                var cond_val = false;
+                if active {
+                    var q = p;
+                    while q < line_end && cpp_is_hspace(clean[q]) { q = q + 1u32; }
+                    let ms = q;
+                    while q < line_end && cpp_is_ident_cont(clean[q]) { q = q + 1u32; }
+                    let is_def = q > ms && cpp_find_active_macro(st, &clean, ms, q - ms) != 0u32;
+                    cond_val = if is_ndef { !is_def } else { is_def };
+                }
+                let entry = (if active { CPP_COND_PARENT_ACT } else { 0u32 }) |
+                    (if active && cond_val { CPP_COND_CUR_ACT | CPP_COND_TAKEN } else { 0u32 });
+                st.cond_stack.push(entry);
+            } else if cpp_slice_eq_str(&clean, dstart, dlen, "if") {
+                var cond_val = false;
+                if active {
+                    cond_val = cpp_eval_if_expr(st, &clean, p, line_end);
+                }
+                let entry = (if active { CPP_COND_PARENT_ACT } else { 0u32 }) |
+                    (if active && cond_val { CPP_COND_CUR_ACT | CPP_COND_TAKEN } else { 0u32 });
+                st.cond_stack.push(entry);
+            } else if cpp_slice_eq_str(&clean, dstart, dlen, "elif") {
+                if st.cond_stack.length <= cond_base {
+                    cpp_record_error(st, "#elif without matching #if");
+                } else {
+                    let top_idx = st.cond_stack.length - 1u32;
+                    let top = st.cond_stack[top_idx];
+                    if (top & CPP_COND_ELSE_SEEN) != 0u32 {
+                        cpp_record_error(st, "#elif after #else");
+                    } else if (top & CPP_COND_PARENT_ACT) != 0u32 && (top & CPP_COND_TAKEN) == 0u32 {
+                        let cond_val = cpp_eval_if_expr(st, &clean, p, line_end);
+                        if cond_val {
+                            st.cond_stack[top_idx] = top | CPP_COND_CUR_ACT | CPP_COND_TAKEN;
+                        } else {
+                            st.cond_stack[top_idx] = top & (CPP_NONE ^ CPP_COND_CUR_ACT);
+                        }
+                    } else {
+                        st.cond_stack[top_idx] = top & (CPP_NONE ^ CPP_COND_CUR_ACT);
+                    }
+                }
+            } else if cpp_slice_eq_str(&clean, dstart, dlen, "else") {
+                if st.cond_stack.length <= cond_base {
+                    cpp_record_error(st, "#else without matching #if");
+                } else {
+                    let top_idx = st.cond_stack.length - 1u32;
+                    let top = st.cond_stack[top_idx];
+                    if (top & CPP_COND_ELSE_SEEN) != 0u32 {
+                        cpp_record_error(st, "duplicate #else");
+                    } else {
+                        let take = (top & CPP_COND_PARENT_ACT) != 0u32 && (top & CPP_COND_TAKEN) == 0u32;
+                        st.cond_stack[top_idx] = (top & (CPP_NONE ^ CPP_COND_CUR_ACT)) | CPP_COND_ELSE_SEEN |
+                            (if take { CPP_COND_CUR_ACT | CPP_COND_TAKEN } else { 0u32 });
+                    }
+                }
+            } else if cpp_slice_eq_str(&clean, dstart, dlen, "endif") {
+                if st.cond_stack.length <= cond_base {
+                    cpp_record_error(st, "#endif without matching #if");
+                } else {
+                    let _ = st.cond_stack.truncate(st.cond_stack.length - 1u32);
+                }
+            } else if active {
+                if cpp_slice_eq_str(&clean, dstart, dlen, "define") {
+                    cpp_handle_define(st, &clean, p, line_end);
+                } else if cpp_slice_eq_str(&clean, dstart, dlen, "undef") {
+                    var q = p;
+                    while q < line_end && cpp_is_hspace(clean[q]) { q = q + 1u32; }
+                    let ms = q;
+                    while q < line_end && cpp_is_ident_cont(clean[q]) { q = q + 1u32; }
+                    if q > ms {
+                        let ent = cpp_find_macro_raw(st, &clean, ms, q - ms);
+                        if ent != 0u32 {
+                            let base = (ent - 1u32) * CPP_MACRO_STRIDE;
+                            st.macros[base + 2u32] = st.macros[base + 2u32] | CPP_MFLAG_INACTIVE;
+                        }
+                    }
+                } else if cpp_slice_eq_str(&clean, dstart, dlen, "include") {
+                    let inc_line: Array<U8> = [];
+                    var q = p;
+                    while q < line_end && cpp_is_hspace(clean[q]) { q = q + 1u32; }
+                    if q < line_end && (clean[q] == b'"' || clean[q] == b'<') {
+                        cpp_append_slice(&inc_line, &clean, q, line_end - q);
+                    } else {
+                        // Computed #include MACRO
+                        cpp_expand_range(st, &clean, u32_pair(q, line_end), &inc_line, 0u32);
+                    }
+                    var k = 0u32;
+                    while k < inc_line.length && cpp_is_hspace(inc_line[k]) { k = k + 1u32; }
+                    if k < inc_line.length && (inc_line[k] == b'"' || inc_line[k] == b'<') {
+                        let quoted = inc_line[k] == b'"';
+                        let close_ch = if quoted { b'"' } else { b'>' };
+                        k = k + 1u32;
+                        let ns = k;
+                        while k < inc_line.length && inc_line[k] != close_ch { k = k + 1u32; }
+                        let inc_name: Array<U8> = [];
+                        cpp_append_slice(&inc_name, &inc_line, ns, k - ns);
+                        if st.include_depth >= CPP_MAX_INCLUDE_DEPTH {
+                            cpp_record_error(st, "#include nested too deeply");
+                        } else {
+                            let resolved: Array<U8> = [];
+                            if !cpp_resolve_include(st, &inc_name, quoted, &resolved) {
+                                cpp_record_error_slice(st, "file not found: ", &inc_name, 0u32, inc_name.length);
+                            } else if !cpp_is_pragma_once(st, &resolved) {
+                                let inc_src: Array<U8> = [];
+                                if !Files::read_path(&resolved, &inc_src, CPP_MAX_FILE_BYTES) {
+                                    cpp_record_error_slice(st, "failed to read include: ", &resolved, 0u32, resolved.length);
+                                } else {
+                                    st.include_depth = st.include_depth + 1u32;
+                                    cpp_process_buffer(st, &inc_src, &resolved, out);
+                                    st.include_depth = st.include_depth - 1u32;
+                                    cpp_emit_line_marker(st, line_no + 1u32, out);
+                                }
+                            }
+                        }
+                    } else {
+                        cpp_record_error(st, "expected \"FILENAME\" or <FILENAME> after #include");
+                    }
+                } else if cpp_slice_eq_str(&clean, dstart, dlen, "pragma") {
+                    var q = p;
+                    while q < line_end && cpp_is_hspace(clean[q]) { q = q + 1u32; }
+                    let ps = q;
+                    while q < line_end && cpp_is_ident_cont(clean[q]) { q = q + 1u32; }
+                    if cpp_slice_eq_str(&clean, ps, q - ps, "once") {
+                        cpp_mark_pragma_once(st);
+                    }
+                } else if cpp_slice_eq_str(&clean, dstart, dlen, "error") {
+                    var q = p;
+                    while q < line_end && cpp_is_hspace(clean[q]) { q = q + 1u32; }
+                    cpp_record_error_slice(st, "#error ", &clean, q, line_end - q);
+                } else if cpp_slice_eq_str(&clean, dstart, dlen, "warning") {
+                    var q = p;
+                    while q < line_end && cpp_is_hspace(clean[q]) { q = q + 1u32; }
+                    cpp_record_warning_slice(st, &clean, q, line_end - q);
+                } else if cpp_slice_eq_str(&clean, dstart, dlen, "line") {
+                    let line_exp: Array<U8> = [];
+                    cpp_expand_range(st, &clean, u32_pair(p, line_end), &line_exp, 0u32);
+                    var k = 0u32;
+                    while k < line_exp.length && cpp_is_hspace(line_exp[k]) { k = k + 1u32; }
+                    var new_line = 0u32;
+                    var saw_d = false;
+                    while k < line_exp.length && cpp_is_digit(line_exp[k]) {
+                        new_line = new_line * 10u32 + u32_from_u8(line_exp[k] - b'0');
+                        saw_d = true;
+                        k = k + 1u32;
+                    }
+                    if saw_d && new_line > 0u32 {
+                        line_no = new_line - 1u32;
+                        while k < line_exp.length && cpp_is_hspace(line_exp[k]) { k = k + 1u32; }
+                        if k < line_exp.length && line_exp[k] == b'"' {
+                            let fs = k + 1u32;
+                            var fe = fs;
+                            while fe < line_exp.length && line_exp[fe] != b'"' { fe = fe + 1u32; }
+                            st.cur_file_off = cpp_pool_add_slice(st, &line_exp, fs, fe - fs);
+                            st.cur_file_len = fe - fs;
+                        }
+                        cpp_emit_line_marker(st, new_line, out);
+                    }
+                } else if dlen > 0u32 {
+                    cpp_record_error_slice(st, "unknown preprocessor directive #", &clean, dstart, dlen);
+                }
+            }
+            out.push(b'\n');
+            pos = next_pos;
+            line_no = line_no + 1u32;
+            continue;
+        }
+
+        if !cpp_is_active(st) {
+            out.push(b'\n');
+            pos = next_pos;
+            line_no = line_no + 1u32;
+            continue;
+        }
+
+        // Ordinary code line: if a function-like macro call spans multiple lines, extend `span_end`
+        // across balanced parentheses on subsequent lines (stopping before directives).
+        var span_end = line_end;
+        var span_next = next_pos;
+        var extra_lines = 0u32;
+        var paren_bal = 0u32;
+        var scan = pos;
+        var in_call_check = false;
+        while true {
+            while scan < span_end {
+                let ch = clean[scan];
+                if ch == b'"' || ch == b'\'' {
+                    scan = cpp_skip_literal(&clean, scan, span_end);
+                    continue;
+                }
+                if ch == b'(' {
+                    paren_bal = paren_bal + 1u32;
+                    in_call_check = true;
+                } else if ch == b')' && paren_bal > 0u32 {
+                    paren_bal = paren_bal - 1u32;
+                }
+                scan = scan + 1u32;
+            }
+            if paren_bal == 0u32 || !in_call_check || span_next >= n { break; }
+            // Check if next line starts with a directive; if so stop extending
+            var np = span_next;
+            while np < n && clean[np] != b'\n' && cpp_is_hspace(clean[np]) { np = np + 1u32; }
+            if np < n && clean[np] == b'#' { break; }
+            var nl_end = span_next;
+            while nl_end < n && clean[nl_end] != b'\n' { nl_end = nl_end + 1u32; }
+            span_end = nl_end;
+            span_next = if nl_end < n { nl_end + 1u32 } else { n };
+            extra_lines = extra_lines + 1u32;
+        }
+
+        cpp_expand_range(st, &clean, u32_pair(pos, span_end), out, 0u32);
+        out.push(b'\n');
+        pos = span_next;
+        line_no = line_no + 1u32 + extra_lines;
+    }
+
+    if st.cond_stack.length > cond_base {
+        cpp_record_error(st, "unterminated #if / #ifdef / #ifndef directive");
+        while st.cond_stack.length > cond_base { let _ = st.cond_stack.truncate(st.cond_stack.length - 1u32); }
+    }
+
+    st.cur_file_off = saved_file_off;
+    st.cur_file_len = saved_file_len;
+    st.cur_line = saved_line;
+}
+
+pub fn cpp_preprocess_buffer(
+    st: &CppState,
+    raw_src: &Array<U8>,
+    file_path: &Array<U8>,
+    out: &Array<U8>
+) -> Bool {
+    cpp_process_buffer(st, raw_src, file_path, out);
+    !st.had_error
+}
+
+pub fn cpp_preprocess_file(
+    st: &CppState,
+    file_path: &Array<U8>,
+    out: &Array<U8>
+) -> Bool {
+    let raw: Array<U8> = [];
+    if !Files::read_path(file_path, &raw, CPP_MAX_FILE_BYTES) {
+        cpp_append_str(&st.err_buf, "dew cc: failed to read input file: ");
+        cpp_append_slice(&st.err_buf, file_path, 0u32, file_path.length);
+        st.err_buf.push(b'\n');
+        st.had_error = true;
+        return false;
+    }
+    cpp_process_buffer(st, &raw, file_path, out);
+    !st.had_error
+}

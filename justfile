@@ -170,6 +170,11 @@ check-encoders: self-host
 check-cross: dewlink
     {{ quote(PYTHON) }} scripts/check_cross.py --compiler {{ quote(SELF_HOST_EXE) }} --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }}
 
+check-c: dew dewlink dewtest
+    {{ quote(PYTHON) }} scripts/check_c.py --dew "build/dew{{ SELF_HOST_SUFFIX }}"
+    {{ quote(PYTHON) }} scripts/check_wave4_libc.py
+    "build/dew{{ SELF_HOST_SUFFIX }}" test tooling/common/c_pp.dew tooling/cli/tests_c_pp.dew
+
 check-scalar-bitmanip-wide-ops: dewlink
     {{ quote(PYTHON) }} scripts/check_scalar_bitmanip_wide_ops.py --compiler {{ quote(SELF_HOST_EXE) }} --objdump {{ quote(OBJDUMP) }}
 
@@ -426,6 +431,7 @@ check-cli: tools check-stdlib-manifest
     build/dewtest tooling/cli/tests_elf_wasm.dew tooling/common/byte_pack.dew tooling/cli/elf_wasm.dew tooling/cli/checked_runtime.dew tooling/cli/wasm_debug.dew tooling/cli/link_wasm.dew tooling/cli/link_wasm_js.dew @scripts/dew/std_deps.rsp stdlib/json.dew
     build/dewtest tooling/cli/tests_elf_linker.dew tooling/common/byte_pack.dew tooling/cli/dwarf_crypto.dew tooling/cli/elf_wasm.dew tooling/cli/elf_linker.dew stdlib/binbuf.dew @scripts/dew/std_deps.rsp
     build/dewtest tooling/cli/tests_dwarf_elf.dew tooling/common/byte_pack.dew tooling/cli/dwarf_crypto.dew tooling/cli/dwarf_elf.dew tooling/cli/dwarf_obj.dew tooling/cli/elf_wasm.dew tooling/cli/elf_linker.dew stdlib/binbuf.dew @scripts/dew/std_deps.rsp
+    build/dewtest tooling/cli/tests_c_pp.dew tooling/common/c_pp.dew @scripts/dew/std_deps.rsp
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_cli_consistency.dew
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_dew_tests.dew
     {{ quote(PYTHON) }} scripts/check_stdlib_auto_resolve.py
@@ -736,6 +742,7 @@ check-recursive-opts: dew dewlink
 # Verify native memory primitives, layouts, atomics, kernel profile, and allocators.
 check-native-memory: self-host dewlink
     {{ quote(PYTHON) }} scripts/check_native_memory.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_wave1_prereqs.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify the self-hosted IR tape disassembler, --guards, and dew dump ir CLI.
 check-ir-dump *args: dew
