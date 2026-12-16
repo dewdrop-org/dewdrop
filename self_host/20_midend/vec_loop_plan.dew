@@ -70,6 +70,7 @@ const VSTREAM_FLAG_WRITE: U32 = 2
 const VSTREAM_FLAG_VIEW: U32 = 4
 const VSTREAM_FLAG_PROVEN_DISJOINT: U32 = 8
 const VSTREAM_FLAG_GATHER: U32 = 16
+const VSTREAM_FLAG_RAW_PTR: U32 = 32
 
 // Canonical sub-op encodings inside VEC_PLAN_* DAG steps
 const VEC_UNARY_ABS: U32 = 1
@@ -401,6 +402,189 @@ fn vp_classify_mem_call(tape: Words, row: U32) -> U32 {
     U32_MAX
 }
 
+fn vp_classify_raw_mem_op(tape: Words, row: U32) -> U32 {
+    if row < TAPE_FIRST_ROW || row >= tape.length { return U32_MAX; }
+    let op = tape[row];
+    let flags = tape[row + 1];
+    if (flags & 448u32) != 0u32 { return U32_MAX; } // reject volatile/span/rt_mem
+    let w = flags & 15u32;
+    if op == OP_MEM_LOAD {
+        let ty = tape[row + 6];
+        if ty == TY_I8 || (w == 1u32 && (flags & 16u32) != 0u32) { return U32_MAX; }
+        let sc = vp_elem_scale_from_ty(ty);
+        if sc == U32_MAX || sc == 1u32 || w != (1u32 << sc) { return U32_MAX; }
+        let args = tape[row + 2];
+        if args < TAPE_FIRST_ROW || args >= tape.length || tape[args] != OP_ARG_LINK { return U32_MAX; }
+        return sc | 32u32;
+    }
+    if op == OP_MEM_STORE {
+        let args = tape[row + 2];
+        if args < TAPE_FIRST_ROW || args >= tape.length || tape[args] != OP_ARG_LINK { return U32_MAX; }
+        let val_a = tape[args + 2];
+        if val_a < TAPE_FIRST_ROW || val_a >= tape.length || tape[val_a] != OP_ARG_LINK { return U32_MAX; }
+        let sv = unalias(tape, tape[val_a + 1]);
+        if sv < TAPE_FIRST_ROW || sv >= tape.length { return U32_MAX; }
+        let sc = vp_elem_scale_from_ty(tape[sv + 6]);
+        if sc == U32_MAX || sc == 1u32 || w != (1u32 << sc) { return U32_MAX; }
+        return sc | 4u32 | 32u32;
+    }
+    U32_MAX
+}
+
+fn vp_peel_scaled_idx(tape: Words, off_in: U32, scale: U32) -> U32 {
+    var off = unalias(tape, off_in);
+    if off < TAPE_FIRST_ROW || off >= tape.length { return 0u32; }
+    if tape[off] == OP_REBRAND { off = unalias(tape, tape[off + 1]); }
+    if scale == 0u32 {
+        if tape[off] == OP_I64_EXTEND_I32_S || tape[off] == OP_I64_EXTEND_I32_U {
+            off = unalias(tape, tape[off + 1]);
+        }
+        if off >= TAPE_FIRST_ROW && (tape[off + 6] == TY_I32 || tape[off + 6] == TY_U32) { return off; }
+        return 0u32;
+    }
+    let eop = tape[off];
+    var unscaled = 0u32;
+    if eop == OP_I64_SHL || eop == OP_I32_SHL {
+        let sr = unalias(tape, tape[off + 2]);
+        if sr >= TAPE_FIRST_ROW && tape[sr] == OP_CONST && constant_bits_at(tape, sr) == u32_pair(scale, 0u32) {
+            unscaled = unalias(tape, tape[off + 1]);
+        }
+    } else if eop == OP_I64_MUL || eop == OP_I32_MUL {
+        let ml = unalias(tape, tape[off + 1]);
+        let mr = unalias(tape, tape[off + 2]);
+        let want = u32_pair(1u32 << scale, 0u32);
+        if mr >= TAPE_FIRST_ROW && tape[mr] == OP_CONST && constant_bits_at(tape, mr) == want {
+            unscaled = ml;
+        } else if ml >= TAPE_FIRST_ROW && tape[ml] == OP_CONST && constant_bits_at(tape, ml) == want {
+            unscaled = mr;
+        }
+    }
+    if unscaled < TAPE_FIRST_ROW || unscaled >= tape.length { return 0u32; }
+    if tape[unscaled] == OP_REBRAND { unscaled = unalias(tape, tape[unscaled + 1]); }
+    if tape[unscaled] == OP_I64_EXTEND_I32_S || tape[unscaled] == OP_I64_EXTEND_I32_U {
+        unscaled = unalias(tape, tape[unscaled + 1]);
+    }
+    if unscaled >= TAPE_FIRST_ROW && (tape[unscaled + 6] == TY_I32 || tape[unscaled + 6] == TY_U32) {
+        return unscaled;
+    }
+    0u32
+}
+
+// Extract unified mem-op descriptor into `out`: [mcls, owner, idx_expr, val_row, extra_disp_biased].
+// Works for both checked OP_RUNTIME_CALL array/view ops and raw-pointer OP_MEM_LOAD/OP_MEM_STORE.
+fn vp_extract_mem_op(tape: Words, row: U32, hdr: U32, inv_phis: Words, out: Words) -> Bool {
+    let op = tape[row];
+    if op == OP_RUNTIME_CALL {
+        let mcls = vp_classify_mem_call(tape, row);
+        if mcls == U32_MAX { return false; }
+        let args = tape[row + 2];
+        if args == 0u32 { return false; }
+        let idx_a = tape[args + 2];
+        if idx_a == 0u32 { return false; }
+        let owner = unalias(tape, tape[args + 1]);
+        if !vp_is_inv(tape, owner, hdr, inv_phis) { return false; }
+        var val_r = 0u32;
+        if (mcls & 4u32) != 0u32 {
+            let val_a = tape[idx_a + 2];
+            if val_a == 0u32 { return false; }
+            val_r = unalias(tape, tape[val_a + 1]);
+        }
+        out.push(mcls);
+        out.push(owner);
+        out.push(unalias(tape, tape[idx_a + 1]));
+        out.push(val_r);
+        out.push(VPLAN_DISP_BIAS);
+        return true;
+    }
+    let rmcls = vp_classify_raw_mem_op(tape, row);
+    if rmcls == U32_MAX { return false; }
+    let sc = rmcls & 3u32;
+    let esz = 1u32 << sc;
+    let emask = esz - 1u32;
+    let margs = tape[row + 2];
+    var cur = unalias(tape, tape[margs + 1]);
+    var disp_b = VPLAN_DISP_BIAS;
+    var peel = 0u32;
+    while peel < 2u32 && cur >= TAPE_FIRST_ROW && cur < tape.length {
+        let cop = tape[cur];
+        if cop == OP_I64_ADD || cop == OP_I64_SUB || cop == OP_I32_ADD || cop == OP_I32_SUB {
+            let cl = unalias(tape, tape[cur + 1]);
+            let cr = unalias(tape, tape[cur + 2]);
+            let is_sub = cop == OP_I64_SUB || cop == OP_I32_SUB;
+            var base_c = 0u32;
+            var c_row = 0u32;
+            if tape[cr] == OP_CONST { base_c = cl; c_row = cr; }
+            else if !is_sub && tape[cl] == OP_CONST { base_c = cr; c_row = cl; }
+            if c_row != 0u32 {
+                let cv = constant_bits_at(tape, c_row);
+                let lo = u32_low(cv);
+                let hi = u32_high(cv);
+                if hi == 0u32 && lo <= (64u32 << sc) && (lo & emask) == 0u32 {
+                    let elems = lo >> sc;
+                    if is_sub {
+                        if disp_b < elems { return false; }
+                        disp_b = disp_b - elems;
+                    } else {
+                        if disp_b + elems > 65535u32 { return false; }
+                        disp_b = disp_b + elems;
+                    }
+                    cur = base_c;
+                    peel = peel + 1;
+                    continue;
+                }
+                if !is_sub && (cop == OP_I64_ADD || cop == OP_I32_ADD) &&
+                    (hi == U32_MAX || cop == OP_I32_ADD) {
+                    let neg = 0u32 - lo;
+                    if neg <= (64u32 << sc) && (neg & emask) == 0u32 {
+                        let elems = neg >> sc;
+                        if disp_b < elems { return false; }
+                        disp_b = disp_b - elems;
+                        cur = base_c;
+                        peel = peel + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        break;
+    }
+    if cur < TAPE_FIRST_ROW || cur >= tape.length { return false; }
+    let aop = tape[cur];
+    if aop != OP_I64_ADD && aop != OP_I32_ADD { return false; }
+    let al = unalias(tape, tape[cur + 1]);
+    let ar = unalias(tape, tape[cur + 2]);
+    var owner = 0u32;
+    var idx_e = 0u32;
+    if vp_is_inv(tape, al, hdr, inv_phis) {
+        let pe = vp_peel_scaled_idx(tape, ar, sc);
+        if pe != 0u32 { owner = al; idx_e = pe; }
+    }
+    if owner == 0u32 && vp_is_inv(tape, ar, hdr, inv_phis) {
+        let pe = vp_peel_scaled_idx(tape, al, sc);
+        if pe != 0u32 { owner = ar; idx_e = pe; }
+    }
+    if owner == 0u32 { return false; }
+    let val_r = if (rmcls & 4u32) != 0u32 { unalias(tape, tape[tape[margs + 2] + 1]) } else { 0u32 };
+    out.push(rmcls);
+    out.push(owner);
+    out.push(idx_e);
+    out.push(val_r);
+    out.push(disp_b);
+    true
+}
+
+fn vp_combine_disp(disp_a: U32, disp_b: U32) -> U32 {
+    if disp_b == VPLAN_DISP_BIAS { return disp_a; }
+    if disp_b > VPLAN_DISP_BIAS {
+        let d = disp_b - VPLAN_DISP_BIAS;
+        if disp_a + d > 65535u32 { return U32_MAX; }
+        return disp_a + d;
+    }
+    let d = VPLAN_DISP_BIAS - disp_b;
+    if disp_a < d { return U32_MAX; }
+    disp_a - d
+}
+
 fn vp_elem_scale_from_ty(ty: U32) -> U32 {
     if ty == TY_U8 || ty == TY_I8 { return 0u32; }
     if ty == TY_U16 || ty == TY_I16 { return 1u32; }
@@ -427,12 +611,25 @@ fn vp_owner_is_local(tape: Words, owner: U32) -> Bool {
 // Views/borrows/phis derived from a local array are NOT treated as disjoint!
 fn vp_owners_proven_disjoint(tape: Words, owner_a: U32, owner_b: U32) -> Bool {
     if owner_a == owner_b { return false; }
+    let oa = tape[owner_a];
+    let ob = tape[owner_b];
+    // Raw C pointers: distinct static symbols, distinct stack allocas, or stack alloca vs param/static.
+    if oa == OP_ADDR_STATIC && ob == OP_ADDR_STATIC && tape[owner_a + 1] != tape[owner_b + 1] {
+        return true;
+    }
+    if oa == OP_STACK_ALLOCA && ob == OP_STACK_ALLOCA {
+        return true;
+    }
+    if (oa == OP_STACK_ALLOCA && (ob == OP_ADDR_STATIC || ob == OP_PARAM)) ||
+        (ob == OP_STACK_ALLOCA && (oa == OP_ADDR_STATIC || oa == OP_PARAM)) {
+        return true;
+    }
     let la = vp_owner_is_local(tape, owner_a);
     let lb = vp_owner_is_local(tape, owner_b);
     if la && lb { return true; }
-    if (la && tape[owner_b] == OP_PARAM) || (lb && tape[owner_a] == OP_PARAM) { return true; }
+    if (la && ob == OP_PARAM) || (lb && oa == OP_PARAM) { return true; }
     if (tape[6] & TAPE_FLAG_DISTINCT_REF_PARAMS) != 0u32 &&
-        tape[owner_a] == OP_PARAM && tape[owner_b] == OP_PARAM {
+        oa == OP_PARAM && ob == OP_PARAM {
         return true;
     }
     false
@@ -565,14 +762,17 @@ fn vp_add_stream(
     let is_write = (meta_pack & 4u32) != 0u32;
     let is_view = (meta_pack & 8u32) != 0u32;
     let is_gather = (meta_pack & 16u32) != 0u32;
+    let is_raw = (meta_pack & 32u32) != 0u32;
     let sflag = (if is_write { VSTREAM_FLAG_WRITE } else { VSTREAM_FLAG_READ }) |
         (if is_view { VSTREAM_FLAG_VIEW } else { 0u32 }) |
-        (if is_gather { VSTREAM_FLAG_GATHER } else { 0u32 });
+        (if is_gather { VSTREAM_FLAG_GATHER } else { 0u32 }) |
+        (if is_raw { VSTREAM_FLAG_RAW_PTR } else { 0u32 });
     var i = 0u32;
     while i * VPLAN_STREAM_STRIDE < streams.length {
         let off = i * VPLAN_STREAM_STRIDE;
         if streams[off] == owner && streams[off + 1] == base_row && streams[off + 4] == scale &&
-            ((streams[off + 5] & VSTREAM_FLAG_GATHER) != 0u32) == is_gather {
+            ((streams[off + 5] & (VSTREAM_FLAG_GATHER | VSTREAM_FLAG_RAW_PTR)) ==
+                (sflag & (VSTREAM_FLAG_GATHER | VSTREAM_FLAG_RAW_PTR))) {
             if disp < streams[off + 2] { streams[off + 2] = disp; }
             if disp > streams[off + 3] { streams[off + 3] = disp; }
             streams[off + 5] = streams[off + 5] | sflag;
@@ -1338,8 +1538,9 @@ recursive fn vp_lower_expr(ctx: VecPlanCtx, prof: TargetProfile, row_in: U32, ct
     let existing = vp_find_vreg(ctx.vreg_rows, row);
     if existing != U32_MAX {
         // Cached U8 loads hold raw 8-bit lanes; widen to U32 on demand for 32-bit integer consumers.
-        if tape[row] == OP_RUNTIME_CALL && (vp_classify_mem_call(tape, row) & 3u32) == 0u32 &&
-            def_scale == 2u32 && !def_fp {
+        let cached_u8 = (tape[row] == OP_RUNTIME_CALL && (vp_classify_mem_call(tape, row) & 3u32) == 0u32) ||
+            (tape[row] == OP_MEM_LOAD && tape[row + 6] == TY_U8);
+        if cached_u8 && def_scale == 2u32 && !def_fp {
             if ctx.vreg_rows.length >= max_vregs || ctx.nodes.length >= VPLAN_MAX_NODES * VPLAN_NODE_STRIDE {
                 return U32_MAX;
             }
@@ -1473,6 +1674,48 @@ recursive fn vp_lower_expr(ctx: VecPlanCtx, prof: TargetProfile, row_in: U32, ct
         return U32_MAX;
     }
 
+    // 4b. Raw-pointer affine load (`OP_MEM_LOAD`)
+    if op == OP_MEM_LOAD {
+        let mo: Array<U32> = [];
+        if !vp_extract_mem_op(tape, row, hdr, ctx.inv_phis, &mo) { return U32_MAX; }
+        let mcls = mo[0];
+        let lscale = mcls & 3u32;
+        let owner = mo[1];
+        let aff = vp_parse_affine_addr(tape, mo[2], idx_phi, hdr, ctx.inv_phis);
+        if aff == U64_MAX { return U32_MAX; }
+        let disp = vp_combine_disp(u32_high(aff), mo[4]);
+        if disp == U32_MAX { return U32_MAX; }
+        let sid = vp_add_stream(ctx.streams, owner, u32_low(aff), disp, mcls, row);
+        if sid == U32_MAX || ctx.vreg_rows.length >= max_vregs || ctx.nodes.length >= VPLAN_MAX_NODES * VPLAN_NODE_STRIDE {
+            return U32_MAX;
+        }
+        if lscale == 0u32 && def_scale == 2u32 && !def_fp {
+            if ctx.vreg_rows.length + 2u32 > max_vregs || ctx.nodes.length + 2u32 * VPLAN_NODE_STRIDE > VPLAN_MAX_NODES * VPLAN_NODE_STRIDE {
+                return U32_MAX;
+            }
+            let vr_raw = ctx.vreg_rows.length;
+            ctx.vreg_rows.push(row);
+            ctx.nodes.push(VEC_PLAN_LOAD);
+            ctx.nodes.push(vr_raw);
+            ctx.nodes.push(sid | (lscale << 8));
+            ctx.nodes.push(disp);
+            let vr = ctx.vreg_rows.length;
+            ctx.vreg_rows.push(0u32);
+            ctx.nodes.push(VEC_PLAN_CAST);
+            ctx.nodes.push(vr);
+            ctx.nodes.push(VEC_CAST_ZEXT_U8_U32);
+            ctx.nodes.push(vr_raw);
+            return vr;
+        }
+        let vr = ctx.vreg_rows.length;
+        ctx.vreg_rows.push(row);
+        ctx.nodes.push(VEC_PLAN_LOAD);
+        ctx.nodes.push(vr);
+        ctx.nodes.push(sid | (lscale << 8));
+        ctx.nodes.push(disp);
+        return vr;
+    }
+
     // 5. Explicit casts / extensions
     if op == OP_U32_FROM_U8 {
         let src_r = unalias(tape, tape[row + 1]);
@@ -1508,7 +1751,7 @@ recursive fn vp_lower_expr(ctx: VecPlanCtx, prof: TargetProfile, row_in: U32, ct
         let src_sc = vp_elem_scale_from_ty(tape[src_r + 6]);
         let src_fp = float_type(tape[src_r + 6]);
         if src_sc != U32_MAX && src_sc != exp_src_sc &&
-            !(src_sc == 0u32 && exp_src_sc == 2u32 && !src_fp && tape[src_r] == OP_RUNTIME_CALL) {
+            !(src_sc == 0u32 && exp_src_sc == 2u32 && !src_fp && (tape[src_r] == OP_RUNTIME_CALL || tape[src_r] == OP_MEM_LOAD)) {
             return U32_MAX;
         }
         let sv = vp_lower_expr(ctx, prof, src_r,
@@ -1826,7 +2069,7 @@ fn vp_try_map_dag_into(
     while r < lb {
         let op = tape[r];
         if vp_is_meta_op(op) { r = r + TAPE_STRIDE; continue; }
-        if vp_is_forbidden_body_op(op) { return false; }
+        if op != OP_MEM_LOAD && op != OP_MEM_STORE && vp_is_forbidden_body_op(op) { return false; }
         if op == OP_SELECT && tape[r + 3] >= TAPE_FIRST_ROW && tape[tape[r + 3]] == OP_PHI && tape[tape[r + 3] + 2] != 0u32 { return false; }
         if op == OP_BRANCH {
             let dm: Array<U32> = [];
@@ -1847,26 +2090,22 @@ fn vp_try_map_dag_into(
             }
             if !is_sec_upd { return false; }
         }
-        if op == OP_RUNTIME_CALL {
-            let mcls = vp_classify_mem_call(tape, r);
-            if mcls == U32_MAX { return false; }
-            let args = tape[r + 2];
-            if args == 0u32 { return false; }
-            let idx_a = tape[args + 2];
-            if idx_a == 0u32 { return false; }
-            let owner = unalias(tape, tape[args + 1]);
-            if !vp_is_inv(tape, owner, hdr, ctx.inv_phis) { return false; }
+        if op == OP_RUNTIME_CALL || op == OP_MEM_LOAD || op == OP_MEM_STORE {
+            let mo: Array<U32> = [];
+            if !vp_extract_mem_op(tape, r, hdr, ctx.inv_phis, &mo) { return false; }
+            let mcls = mo[0];
+            let owner = mo[1];
             if (mcls & 4u32) != 0u32 {
-                let val_a = tape[idx_a + 2];
-                if val_a == 0u32 { return false; }
-                let aff = vp_parse_affine_addr(tape, tape[idx_a + 1], idx_phi, hdr, ctx.inv_phis);
+                let aff = vp_parse_affine_addr(tape, mo[2], idx_phi, hdr, ctx.inv_phis);
                 if aff == U64_MAX { return false; }
+                let disp = vp_combine_disp(u32_high(aff), mo[4]);
+                if disp == U32_MAX { return false; }
                 store_rows.push(r);
                 store_rows.push(mcls);
                 store_rows.push(owner);
                 store_rows.push(u32_low(aff));
-                store_rows.push(u32_high(aff));
-                store_rows.push(unalias(tape, tape[val_a + 1]));
+                store_rows.push(disp);
+                store_rows.push(mo[3]);
                 written_owners.push(owner);
             } else {
                 var wi = 0u32;
@@ -2089,7 +2328,7 @@ fn vp_try_reduce_dag_into(
     while r < lb {
         let op = tape[r];
         if vp_is_meta_op(op) { r = r + TAPE_STRIDE; continue; }
-        if vp_is_forbidden_body_op(op) { return false; }
+        if op != OP_MEM_LOAD && vp_is_forbidden_body_op(op) { return false; }
         if op == OP_SELECT && tape[r + 3] >= TAPE_FIRST_ROW && tape[tape[r + 3]] == OP_PHI && tape[tape[r + 3] + 2] != 0u32 { return false; }
         if op == OP_BRANCH {
             let dm: Array<U32> = [];
@@ -2116,6 +2355,10 @@ fn vp_try_reduce_dag_into(
         if op == OP_RUNTIME_CALL {
             let mcls = vp_classify_mem_call(tape, r);
             if mcls == U32_MAX || (mcls & 4u32) != 0u32 { return false; }
+            body_loads.push(r);
+        } else if op == OP_MEM_LOAD {
+            let rmcls = vp_classify_raw_mem_op(tape, r);
+            if rmcls == U32_MAX { return false; }
             body_loads.push(r);
         }
         r = r + TAPE_STRIDE;
@@ -2190,7 +2433,9 @@ fn vp_try_reduce_dag_into(
     while ni_c < ctx.nodes.length {
         let nk = ctx.nodes[ni_c];
         if nk == VEC_PLAN_IOTA { has_iota_node = true; }
-        else if nk == VEC_PLAN_CAST && (ctx.nodes[ni_c + 2] & 255u32) == VEC_CAST_U32_TO_F64 { has_div_or_cast = true; }
+        else if nk == VEC_PLAN_CAST &&
+            ((ctx.nodes[ni_c + 2] & 255u32) == VEC_CAST_U32_TO_F64 ||
+             (ctx.nodes[ni_c + 2] & 255u32) == VEC_CAST_I32_TO_F64) { has_div_or_cast = true; }
         else if nk == VEC_PLAN_BIN && (ctx.nodes[ni_c + 2] & 255u32) == OP_VEC_DIV { has_div_or_cast = true; }
         else if nk == VEC_PLAN_UNARY && (ctx.nodes[ni_c + 2] & 255u32) == VEC_UNARY_SQRT { has_div_or_cast = true; }
         ni_c = ni_c + VPLAN_NODE_STRIDE;
@@ -2265,7 +2510,7 @@ fn vp_try_pred_reduce_into(
     while r < lb {
         let op = tape[r];
         if vp_is_meta_op(op) { r = r + TAPE_STRIDE; continue; }
-        if vp_is_forbidden_body_op(op) { return false; }
+        if op != OP_MEM_LOAD && vp_is_forbidden_body_op(op) { return false; }
         if op == OP_SELECT && tape[r + 3] >= TAPE_FIRST_ROW && tape[tape[r + 3]] == OP_PHI && tape[tape[r + 3] + 2] != 0u32 { return false; }
         if r != hinfo[6] && r != acc_upd && tape[r + 4] > lb { return false; }
         if op == OP_BLOCK { n_blocks = n_blocks + 1; }
@@ -2276,23 +2521,27 @@ fn vp_try_pred_reduce_into(
             let mcls = vp_classify_mem_call(tape, r);
             if mcls == U32_MAX || (mcls & 4u32) != 0u32 || load_row != 0u32 { return false; }
             load_row = r;
+        } else if op == OP_MEM_LOAD {
+            let rmcls = vp_classify_raw_mem_op(tape, r);
+            if rmcls == U32_MAX || load_row != 0u32 { return false; }
+            load_row = r;
         }
         r = r + TAPE_STRIDE;
     }
     if load_row == 0u32 || n_blocks > 3u32 { return false; }
     if inner_br == 0u32 && n_blocks != 0u32 { return false; }
 
-    let mcls = vp_classify_mem_call(tape, load_row);
+    let mo_pr: Array<U32> = [];
+    if !vp_extract_mem_op(tape, load_row, hdr, ctx.inv_phis, &mo_pr) { return false; }
+    let mcls = mo_pr[0];
     let lscale = mcls & 3u32;
     if lscale != 0u32 && lscale != 2u32 && lscale != 3u32 { return false; }
-    let args = tape[load_row + 2];
-    if args == 0u32 { return false; }
-    let idx_a = tape[args + 2];
-    if idx_a == 0u32 { return false; }
-    let owner = unalias(tape, tape[args + 1]);
-    if !vp_is_inv(tape, owner, hdr, ctx.inv_phis) { return false; }
-    let aff = vp_parse_affine_addr(tape, tape[idx_a + 1], idx_phi, hdr, ctx.inv_phis);
-    if aff == U64_MAX { return false; }
+    let owner = mo_pr[1];
+    let aff_raw = vp_parse_affine_addr(tape, mo_pr[2], idx_phi, hdr, ctx.inv_phis);
+    if aff_raw == U64_MAX { return false; }
+    let disp_pr = vp_combine_disp(u32_high(aff_raw), mo_pr[4]);
+    if disp_pr == U32_MAX { return false; }
+    let aff = u32_pair(u32_low(aff_raw), disp_pr);
 
     var cmp = 0u32;
     var invert_cmp = false;
@@ -2504,7 +2753,7 @@ fn vp_try_pred_map_into(
     while r < lb {
         let op = tape[r];
         if vp_is_meta_op(op) { r = r + TAPE_STRIDE; continue; }
-        if vp_is_forbidden_body_op(op) { return false; }
+        if op != OP_MEM_LOAD && vp_is_forbidden_body_op(op) { return false; }
         if op == OP_SELECT && tape[r + 3] >= TAPE_FIRST_ROW && tape[tape[r + 3]] == OP_PHI && tape[tape[r + 3] + 2] != 0u32 { return false; }
         if r != hinfo[6] && tape[r + 4] > lb { return false; }
         if op == OP_BRANCH {
@@ -2516,6 +2765,10 @@ fn vp_try_pred_map_into(
         if op == OP_RUNTIME_CALL {
             let mcls = vp_classify_mem_call(tape, r);
             if mcls == U32_MAX || (mcls & 4u32) != 0u32 { return false; }
+            body_loads.push(r);
+        } else if op == OP_MEM_LOAD {
+            let rmcls = vp_classify_raw_mem_op(tape, r);
+            if rmcls == U32_MAX { return false; }
             body_loads.push(r);
         }
         r = r + TAPE_STRIDE;
@@ -2544,7 +2797,7 @@ fn vp_try_pred_map_into(
     while tr < f_blk {
         let top = tape[tr];
         if vp_is_meta_op(top) { tr = tr + TAPE_STRIDE; continue; }
-        if vp_is_forbidden_body_op(top) || top == OP_BRANCH || top == OP_BLOCK { return false; }
+        if (top != OP_MEM_LOAD && top != OP_MEM_STORE && vp_is_forbidden_body_op(top)) || top == OP_BRANCH || top == OP_BLOCK { return false; }
         if top == OP_SELECT && tape[tr + 3] >= TAPE_FIRST_ROW && tape[tape[tr + 3]] == OP_PHI && tape[tape[tr + 3] + 2] != 0u32 { return false; }
         if tr != hinfo[6] && tape[tr + 4] > lb { return false; }
         if top == OP_EDGE {
@@ -2552,8 +2805,8 @@ fn vp_try_pred_map_into(
             seen_t_edge = true;
             break;
         }
-        if top == OP_RUNTIME_CALL {
-            let mcls = vp_classify_mem_call(tape, tr);
+        if top == OP_RUNTIME_CALL || top == OP_MEM_LOAD || top == OP_MEM_STORE {
+            let mcls = if top == OP_RUNTIME_CALL { vp_classify_mem_call(tape, tr) } else { vp_classify_raw_mem_op(tape, tr) };
             if mcls == U32_MAX { return false; }
             if (mcls & 4u32) != 0u32 {
                 if store_row != 0u32 { return false; }
@@ -2574,27 +2827,24 @@ fn vp_try_pred_map_into(
         jr = jr + TAPE_STRIDE;
     }
 
-    let st_mcls = vp_classify_mem_call(tape, store_row);
+    let mo_pm: Array<U32> = [];
+    if !vp_extract_mem_op(tape, store_row, hdr, ctx.inv_phis, &mo_pm) { return false; }
+    let st_mcls = mo_pm[0];
     let st_scale = st_mcls & 3u32;
     if st_scale != 2u32 && st_scale != 3u32 { return false; }
-
-    let args = tape[store_row + 2];
-    if args == 0u32 { return false; }
-    let idx_a = tape[args + 2];
-    if idx_a == 0u32 { return false; }
-    let val_a = tape[idx_a + 2];
-    if val_a == 0u32 { return false; }
-    let owner = unalias(tape, tape[args + 1]);
-    if !vp_is_inv(tape, owner, hdr, ctx.inv_phis) { return false; }
-    let aff = vp_parse_affine_addr(tape, tape[idx_a + 1], idx_phi, hdr, ctx.inv_phis);
-    if aff == U64_MAX { return false; }
+    let owner = mo_pm[1];
+    let aff_pm = vp_parse_affine_addr(tape, mo_pm[2], idx_phi, hdr, ctx.inv_phis);
+    if aff_pm == U64_MAX { return false; }
+    let disp_pm = vp_combine_disp(u32_high(aff_pm), mo_pm[4]);
+    if disp_pm == U32_MAX { return false; }
+    let aff = u32_pair(u32_low(aff_pm), disp_pm);
 
     ctx.inds.push(idx_phi); ctx.inds.push(hinfo[6]); ctx.inds.push(step); ctx.inds.push(1u32 | (2u32 << 8));
     let sid = vp_add_stream(ctx.streams, owner, u32_low(aff), u32_high(aff), st_mcls, store_row);
     if sid == U32_MAX { return false; }
 
     let cond_r = unalias(tape, tape[br + 1]);
-    let val_r = unalias(tape, tape[val_a + 1]);
+    let val_r = mo_pm[3];
     let is_fp = float_type(tape[vp_unwrap_fp_reint(tape, val_r) + 6]);
     let sub_c = st_scale | (if is_fp { 4u32 } else { 0u32 });
 
@@ -3419,18 +3669,21 @@ fn vp_try_outer_gemm(
             continue;
         }
         if vp_is_meta_op(op) { r = r + TAPE_STRIDE; continue; }
-        if vp_is_forbidden_body_op(op) { return false; }
+        if op != OP_MEM_STORE && vp_is_forbidden_body_op(op) { return false; }
         if op == OP_SELECT && tape[r + 3] >= TAPE_FIRST_ROW && tape[tape[r + 3]] == OP_PHI && tape[tape[r + 3] + 2] != 0u32 { return false; }
         if r != hinfo[6] && tape[r + 4] > lb { return false; }
-        if op == OP_RUNTIME_CALL {
-            let mcls = vp_classify_mem_call(tape, r);
+        if op == OP_RUNTIME_CALL || op == OP_MEM_STORE {
+            let mcls = if op == OP_RUNTIME_CALL { vp_classify_mem_call(tape, r) } else { vp_classify_raw_mem_op(tape, r) };
             if mcls == U32_MAX || (mcls & 4u32) == 0u32 || (mcls & 3u32) != 3u32 ||
                 store_row != 0u32 || inner_hdr == 0u32 {
                 return false;
             }
             store_row = r;
         } else if r != hinfo[6] && op != OP_I64_REINTERPRET_F64 &&
-            op != OP_BLOCK && op != OP_EDGE && op != OP_I32_ADD && op != OP_I32_SUB {
+            op != OP_BLOCK && op != OP_EDGE && op != OP_I32_ADD && op != OP_I32_SUB &&
+            op != OP_I64_EXTEND_I32_S && op != OP_I64_EXTEND_I32_U &&
+            op != OP_I64_SHL && op != OP_I64_MUL && op != OP_I64_ADD && op != OP_I64_SUB &&
+            op != OP_REBRAND {
             return false;
         }
         r = r + TAPE_STRIDE;
@@ -3473,39 +3726,37 @@ fn vp_try_outer_gemm(
         return false;
     }
 
-    let st_args = tape[store_row + 2];
-    if st_args == 0u32 { return false; }
-    let st_idx_a = tape[st_args + 2];
-    if st_idx_a == 0u32 { return false; }
-    let st_val_a = tape[st_idx_a + 2];
-    if st_val_a == 0u32 { return false; }
-    if vp_unwrap_fp_reint(tape, tape[st_val_a + 1]) != sum_phi { return false; }
-    let c_owner = unalias(tape, tape[st_args + 1]);
-    if !vp_is_inv(tape, c_owner, hdr, &inv_phis) { return false; }
-    let c_aff = vp_parse_affine_addr(tape, tape[st_idx_a + 1], j_phi, hdr, &inv_phis);
-    if c_aff == U64_MAX { return false; }
+    let mo_c: Array<U32> = [];
+    if !vp_extract_mem_op(tape, store_row, hdr, &inv_phis, &mo_c) { return false; }
+    let c_mcls = mo_c[0];
+    if vp_unwrap_fp_reint(tape, mo_c[3]) != sum_phi { return false; }
+    let c_owner = mo_c[1];
+    let c_aff_raw = vp_parse_affine_addr(tape, mo_c[2], j_phi, hdr, &inv_phis);
+    if c_aff_raw == U64_MAX { return false; }
+    let c_disp = vp_combine_disp(u32_high(c_aff_raw), mo_c[4]);
+    if c_disp == U32_MAX { return false; }
+    let c_aff = u32_pair(u32_low(c_aff_raw), c_disp);
 
     let ml = vp_unwrap_fp_reint(tape, ml_raw);
     let mr = vp_unwrap_fp_reint(tape, mr_raw);
-    if tape[ml] != OP_RUNTIME_CALL || tape[mr] != OP_RUNTIME_CALL { return false; }
-    let mcls_l = vp_classify_mem_call(tape, ml);
-    let mcls_r = vp_classify_mem_call(tape, mr);
-    if mcls_l == U32_MAX || mcls_r == U32_MAX || (mcls_l & 7u32) != 3u32 || (mcls_r & 7u32) != 3u32 {
+    let mo_l: Array<U32> = [];
+    let mo_r: Array<U32> = [];
+    if !vp_extract_mem_op(tape, ml, hdr, &inv_phis, &mo_l) ||
+        !vp_extract_mem_op(tape, mr, hdr, &inv_phis, &mo_r) {
         return false;
     }
-    let ml_args = tape[ml + 2];
-    let mr_args = tape[mr + 2];
-    if ml_args == 0u32 || mr_args == 0u32 { return false; }
-    let ml_idx_a = tape[ml_args + 2];
-    let mr_idx_a = tape[mr_args + 2];
-    if ml_idx_a == 0u32 || mr_idx_a == 0u32 { return false; }
+    let mcls_l = mo_l[0];
+    let mcls_r = mo_r[0];
+    if (mcls_l & 7u32) != 3u32 || (mcls_r & 7u32) != 3u32 {
+        return false;
+    }
 
     // Strict scan of inner loop body: reject extra calls, stores, branches, forbidden ops, and escaping rows.
     var ir = ihinfo[3] + TAPE_STRIDE;
     while ir < inner_lb {
         let iop = tape[ir];
         if vp_is_meta_op(iop) { ir = ir + TAPE_STRIDE; continue; }
-        if vp_is_forbidden_body_op(iop) || iop == OP_BRANCH || iop == OP_BLOCK || iop == OP_EDGE {
+        if (iop != OP_MEM_LOAD && vp_is_forbidden_body_op(iop)) || iop == OP_BRANCH || iop == OP_BLOCK || iop == OP_EDGE {
             return false;
         }
         if iop == OP_SELECT && tape[ir + 3] >= TAPE_FIRST_ROW && tape[tape[ir + 3]] == OP_PHI && tape[tape[ir + 3] + 2] != 0u32 {
@@ -3514,35 +3765,40 @@ fn vp_try_outer_gemm(
         if ir != ihinfo[6] && ir != sum_upd && tape[ir + 4] > inner_lb {
             if !(isec.length == VPLAN_IND_STRIDE && isec[1] == ir) { return false; }
         }
-        if iop == OP_RUNTIME_CALL && ir != ml && ir != mr { return false; }
+        if (iop == OP_RUNTIME_CALL || iop == OP_MEM_LOAD) && ir != ml && ir != mr { return false; }
         ir = ir + TAPE_STRIDE;
     }
 
-    let l_idx = unalias(tape, tape[ml_idx_a + 1]);
-    let r_idx = unalias(tape, tape[mr_idx_a + 1]);
-    let l_aff_k = vp_parse_affine_addr(tape, l_idx, k_phi, inner_hdr, &iinv);
-    let r_aff_k = vp_parse_affine_addr(tape, r_idx, k_phi, inner_hdr, &iinv);
+    let l_aff_k = vp_parse_affine_addr(tape, mo_l[2], k_phi, inner_hdr, &iinv);
+    let r_aff_k = vp_parse_affine_addr(tape, mo_r[2], k_phi, inner_hdr, &iinv);
     var a_row = 0u32;
     var b_row = 0u32;
     var a_mcls = 0u32;
     var b_mcls = 0u32;
+    var a_owner = 0u32;
+    var b_owner = 0u32;
+    var b_idx_expr = 0u32;
+    var b_extra_disp = VPLAN_DISP_BIAS;
     var a_aff = U64_MAX;
     if l_aff_k != U64_MAX && r_aff_k == U64_MAX {
-        a_row = ml; a_mcls = mcls_l; a_aff = l_aff_k;
-        b_row = mr; b_mcls = mcls_r;
+        let a_d = vp_combine_disp(u32_high(l_aff_k), mo_l[4]);
+        if a_d == U32_MAX { return false; }
+        a_row = ml; a_mcls = mcls_l; a_owner = mo_l[1]; a_aff = u32_pair(u32_low(l_aff_k), a_d);
+        b_row = mr; b_mcls = mcls_r; b_owner = mo_r[1]; b_idx_expr = mo_r[2]; b_extra_disp = mo_r[4];
     } else if r_aff_k != U64_MAX && l_aff_k == U64_MAX {
-        a_row = mr; a_mcls = mcls_r; a_aff = r_aff_k;
-        b_row = ml; b_mcls = mcls_l;
+        let a_d = vp_combine_disp(u32_high(r_aff_k), mo_r[4]);
+        if a_d == U32_MAX { return false; }
+        a_row = mr; a_mcls = mcls_r; a_owner = mo_r[1]; a_aff = u32_pair(u32_low(r_aff_k), a_d);
+        b_row = ml; b_mcls = mcls_l; b_owner = mo_l[1]; b_idx_expr = mo_l[2]; b_extra_disp = mo_l[4];
     } else {
         return false;
     }
     if u32_low(a_aff) != 0u32 && !vp_is_inv(tape, u32_low(a_aff), hdr, &inv_phis) { return false; }
-    let b_args = tape[b_row + 2];
-    let a_args = tape[a_row + 2];
-    if b_args == 0u32 || a_args == 0u32 || tape[b_args + 2] == 0u32 { return false; }
-    let b_idx_expr = unalias(tape, tape[tape[b_args + 2] + 1]);
-    let b_aff_j = vp_parse_gemm_b_idx(tape, b_idx_expr, u32_pair(k_phi, j_phi), u32_pair(hdr, inner_hdr), &inv_phis);
-    if b_aff_j == U64_MAX || u32_low(b_aff_j) == 0u32 { return false; }
+    let b_aff_raw = vp_parse_gemm_b_idx(tape, b_idx_expr, u32_pair(k_phi, j_phi), u32_pair(hdr, inner_hdr), &inv_phis);
+    if b_aff_raw == U64_MAX || u32_low(b_aff_raw) == 0u32 { return false; }
+    let b_disp_c = vp_combine_disp(u32_high(b_aff_raw), b_extra_disp);
+    if b_disp_c == U32_MAX { return false; }
+    let b_aff_j = u32_pair(u32_low(b_aff_raw), b_disp_c);
     let b_row_k = u32_low(b_aff_j);
     if tape[b_row_k] == OP_PHI && tape[b_row_k + 2] != 0u32 {
         if isec.length != VPLAN_IND_STRIDE || isec[0] != b_row_k { return false; }
@@ -3552,13 +3808,10 @@ fn vp_try_outer_gemm(
         return false;
     }
 
-    let a_owner = unalias(tape, tape[a_args + 1]);
-    let b_owner = unalias(tape, tape[b_args + 1]);
-    if !vp_is_inv(tape, a_owner, hdr, &inv_phis) || !vp_is_inv(tape, b_owner, hdr, &inv_phis) { return false; }
     if c_owner == a_owner && u32_low(c_aff) == u32_low(a_aff) { return false; }
 
     let streams: Array<U32> = [];
-    let s_c = vp_add_stream(&streams, c_owner, u32_low(c_aff), u32_high(c_aff), vp_classify_mem_call(tape, store_row), store_row);
+    let s_c = vp_add_stream(&streams, c_owner, u32_low(c_aff), u32_high(c_aff), c_mcls, store_row);
     let s_a = vp_add_stream(&streams, a_owner, u32_low(a_aff), u32_high(a_aff), a_mcls, a_row);
     let s_b = vp_add_stream(&streams, b_owner, b_row_k, u32_high(b_aff_j), b_mcls, b_row);
     if s_c == U32_MAX || s_a == U32_MAX || s_b == U32_MAX || s_a == s_c || s_b == s_c || s_a == s_b { return false; }
@@ -3649,8 +3902,16 @@ fn vp_scan_body_summary(tape: Words, body: U32, lb: U32) -> U32 {
             r = r + TAPE_STRIDE;
             continue;
         }
-        if vp_is_forbidden_body_op(op) { return 8u32; }
-        if op == OP_BRANCH {
+        if op == OP_MEM_LOAD {
+            let rmcls = vp_classify_raw_mem_op(tape, r);
+            if rmcls == U32_MAX { return 8u32; }
+            mask = mask | 1u32;
+        } else if op == OP_MEM_STORE {
+            let rmcls = vp_classify_raw_mem_op(tape, r);
+            if rmcls == U32_MAX { return 8u32; }
+            mask = mask | 2u32;
+        } else if vp_is_forbidden_body_op(op) { return 8u32; }
+        else if op == OP_BRANCH {
             mask = mask | 4u32;
             dead = true;
         } else if op == OP_EDGE {
