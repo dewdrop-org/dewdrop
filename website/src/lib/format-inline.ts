@@ -11,7 +11,7 @@ export function formatInlineMarkdown(text: string): string {
   const withPlaceholders = escaped.replace(/`([^`]+)`/g, (_match, inner: string) => {
     const idx = codeSpans.length;
     codeSpans.push(
-      `<code class="font-mono text-mono-sm px-1 py-0.5 rounded-sm bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface dark:text-dark-on-surface">${inner}</code>`,
+      `<code class="font-mono text-mono-sm px-1.5 py-0.5 rounded-sm bg-light-surface-container dark:bg-dark-surface-container-high border border-light-outline-hairline dark:border-dark-outline-hairline text-light-on-surface dark:text-dark-on-surface">${inner}</code>`,
     );
     return `\u0000CODE${idx}\u0000`;
   });
