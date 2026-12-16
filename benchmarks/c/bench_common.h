@@ -16,6 +16,69 @@ static inline uint64_t bench_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+#ifdef __DEWDROP__
+static volatile uint64_t dew_bench_bb_u64_sink = 0;
+static volatile double dew_bench_bb_f64_sink = 0.0;
+
+static inline uint64_t bench_black_box_u64(uint64_t x) {
+    dew_bench_bb_u64_sink = x;
+    return dew_bench_bb_u64_sink;
+}
+
+static inline double bench_black_box_f64(double x) {
+    dew_bench_bb_f64_sink = x;
+    return dew_bench_bb_f64_sink;
+}
+
+#define __builtin_expect(x, v) (x)
+
+static inline long long llround(double x) {
+    return (long long)(x >= 0.0 ? x + 0.5 : x - 0.5);
+}
+
+static inline uint32_t __builtin_bswap32(uint32_t x) {
+    return ((x & 0x000000FFu) << 24) |
+           ((x & 0x0000FF00u) << 8)  |
+           ((x & 0x00FF0000u) >> 8)  |
+           ((x & 0xFF000000u) >> 24);
+}
+
+static inline int __builtin_ctzll(unsigned long long x) {
+    static const int debruijn64[64] = {
+         0,  1, 48,  2, 57, 49, 28,  3,
+        61, 58, 50, 42, 38, 29, 17,  4,
+        62, 55, 59, 36, 53, 51, 43, 22,
+        45, 39, 33, 30, 24, 18, 12,  5,
+        63, 47, 56, 27, 60, 41, 37, 16,
+        54, 35, 52, 21, 44, 32, 23, 11,
+        46, 26, 40, 15, 34, 20, 31, 10,
+        25, 14, 19,  9, 13,  8,  7,  6
+    };
+    return debruijn64[((uint64_t)(x & (0ULL - x)) * 0x03F79D71B4CB0A89ULL) >> 58];
+}
+
+static inline int __builtin_ctz(unsigned int x) {
+    return __builtin_ctzll((unsigned long long)x);
+}
+
+static inline int __builtin_clzll(unsigned long long x) {
+    int n = 0;
+    if ((x >> 32) == 0) { n += 32; x <<= 32; }
+    if ((x >> 48) == 0) { n += 16; x <<= 16; }
+    if ((x >> 56) == 0) { n += 8;  x <<= 8;  }
+    if ((x >> 60) == 0) { n += 4;  x <<= 4;  }
+    if ((x >> 62) == 0) { n += 2;  x <<= 2;  }
+    if ((x >> 63) == 0) { n += 1; }
+    return n;
+}
+
+static inline int __builtin_popcount(unsigned int x) {
+    x = x - ((x >> 1) & 0x55555555u);
+    x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
+    x = (x + (x >> 4)) & 0x0F0F0F0Fu;
+    return (int)((x * 0x01010101u) >> 24);
+}
+#else
 static inline uint64_t bench_black_box_u64(uint64_t x) {
     __asm__ volatile("" : "+r"(x) : : "memory");
     return x;
@@ -33,6 +96,7 @@ static inline double bench_black_box_f64(double x) {
 #endif
     return x;
 }
+#endif
 
 static inline uint64_t splitmix64_next(uint64_t *state) {
     uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);

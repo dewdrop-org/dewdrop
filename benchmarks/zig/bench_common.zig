@@ -1,13 +1,19 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const linux = std.os.linux;
 
 pub const allocator: std.mem.Allocator = std.heap.smp_allocator;
 
 pub inline fn nowNs() u64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var ts: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+    } else {
+        var ts: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+        return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+    }
 }
 
 pub inline fn blackBoxU64(x: u64) u64 {
@@ -91,10 +97,17 @@ fn sortSamples(a: []u64) void {
 fn writeStdoutAll(bytes: []const u8) void {
     var off: usize = 0;
     while (off < bytes.len) {
-        const rc = linux.write(1, bytes.ptr + off, bytes.len - off);
-        const signed: isize = @bitCast(rc);
-        if (signed <= 0) break;
-        off += rc;
+        if (comptime builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            const rc = linux.write(1, bytes.ptr + off, bytes.len - off);
+            const signed: isize = @bitCast(rc);
+            if (signed <= 0) break;
+            off += rc;
+        } else {
+            const rc = std.c.write(1, bytes.ptr + off, bytes.len - off);
+            if (rc <= 0) break;
+            off += @intCast(rc);
+        }
     }
 }
 
