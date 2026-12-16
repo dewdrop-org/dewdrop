@@ -127,9 +127,15 @@ test "inactive" { missing_function() }
         ), result
 
     archive = work / "dewdrop.zip"
-    subprocess.run((sys.executable, ROOT / "scripts" / "package_release.py", COMPILER, archive,
-                    "--native-cli", CLI, "--allow-missing-dewpkg"),
-                   check=True, capture_output=True)
+    pkg_res = subprocess.run((sys.executable, ROOT / "scripts" / "package_release.py", COMPILER, archive,
+                              "--native-cli", CLI, "--allow-missing-dewpkg"),
+                             capture_output=True)
+    if pkg_res.returncode != 0:
+        raise RuntimeError(
+            f"package_release.py failed ({pkg_res.returncode}):\n"
+            f"stdout: {pkg_res.stdout.decode(errors='replace')}\n"
+            f"stderr: {pkg_res.stderr.decode(errors='replace')}"
+        )
     release = work / "release"
     with zipfile.ZipFile(archive) as packaged:
         packaged.extractall(release)

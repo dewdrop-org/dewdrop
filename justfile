@@ -993,8 +993,8 @@ ci-stage-artifacts mode="pr":
 # CI Tier 1: Core compiler, CLI, and test checks (paired with check-tier0 in PR CI).
 ci-core:
     {{ quote(just_executable()) }} check
-    {{ quote(PYTHON) }} scripts/check_dew_tests.py
     {{ quote(just_executable()) }} check-cli
+    {{ quote(PYTHON) }} scripts/check_dew_tests.py
     {{ quote(just_executable()) }} check-c
     {{ quote(just_executable()) }} check-npm-cli
     {{ quote(just_executable()) }} check-vsix
@@ -1002,8 +1002,8 @@ ci-core:
 # CI Release Gate 1: Core, CLI, dewpkg, language service, npm CLI, and VSIX checks.
 ci-release-core:
     {{ quote(just_executable()) }} check
-    {{ quote(PYTHON) }} scripts/check_dew_tests.py
     {{ quote(just_executable()) }} check-cli
+    {{ quote(PYTHON) }} scripts/check_dew_tests.py
     {{ quote(just_executable()) }} check-c
     {{ quote(just_executable()) }} check-dewpkg
     {{ quote(just_executable()) }} check-language-service
