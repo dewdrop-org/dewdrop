@@ -205,9 +205,9 @@ def fixtures(work):
         ("quote", b'export fn f() -> U32 { let x = "unterminated\r\n 42u32 }', b'"',
          b"dewdrop: unterminated string literal"),
         ("character", b"export fn f() -> U32 { let x = '\\q\n 42u32 }", b"'",
-         b"dewdrop: unsupported or invalid source"),
+         b"dewdrop: invalid character literal"),
         ("comment", b"export fn f() -> U32 { /* unfinished comment", b"/*",
-         b"dewdrop: unsupported or invalid source"),
+         b"dewdrop: unterminated block comment"),
     )
     for name, data, marker, diagnostic in malformed:
         path = work / f"lexer-bad-{name}.dew"
