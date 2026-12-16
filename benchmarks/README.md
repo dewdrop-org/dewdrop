@@ -1,8 +1,8 @@
-# Dewdrop vs C vs Rust vs Zig vs Goose — Algorithmic Benchmark Suite
+# Dewdrop vs C vs Rust vs Zig vs Goose vs Dewdrop C — Algorithmic Benchmark Suite
 
-A comprehensive, checksum-verified 5-language benchmark suite comparing **Dewdrop** (self-hosted `build/dewdrop-dew --target=x86_64`, x86-64-v3 direct-to-SSA ELF64, static zero-libc Linux binaries) against **C** (`clang -O3 -march=x86-64-v3 -fno-math-errno -lm`), **Rust** (`rustc -C opt-level=3 -C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1`), **Zig** (`zig build-exe -OReleaseFast -mcpu=x86_64_v3`, static zero-libc Linux binaries), and **upstream Goose** (the release pinned in `.mise.toml`, built with `goose build -O2` with multi-version `simd fn` and `checkfree fn` bounds-check elimination).
+A comprehensive, checksum-verified 6-column benchmark suite comparing **Dewdrop** (self-hosted `build/dewdrop-dew`, direct-to-SSA static zero-libc native binaries) and **Dewdrop C (`dew_cc`)** (self-hosted `build/dew cc -O3` compiling the `benchmarks/c/*.c` C99 corpus direct-to-SSA with pure-Dew libc) against **C** (`clang -O3 -march=x86-64-v3 -fno-math-errno -lm` on x86-64; `zig cc -O3` cross-compiled on ARM64/RISC-V), **Rust** (`rustc -C opt-level=3 -C lto=fat -C codegen-units=1`), **Zig** (`zig build-exe -OReleaseFast`), and **upstream Goose** (the release pinned in `.mise.toml`, built with `goose build -O2`).
 
-Across **12 suites**, the benchmark covers **51 algorithms** and **99 distinct cases** (both **idiomatic** and **best-case optimized** implementations, plus 3 **stdlib** collection benchmarks) × 5 languages = **495 native benchmark results per full run**.
+Across **12 suites**, the benchmark covers **51 algorithms** and **99 distinct cases** (both **idiomatic** and **best-case optimized** implementations, plus 3 **stdlib** collection benchmarks) × 6 columns = **594 native benchmark results per full run**.
 
 ## Suites & Benchmark Catalog
 
@@ -37,20 +37,33 @@ Benchmark-only compilers (`zig`, `clang`, `rust`) are pinned in [`benchmarks/.mi
 # Install pinned benchmark compilers (zig, clang, rust)
 mise trust benchmarks/.mise.toml && mise -C benchmarks install
 
-# Run all 12 suites across all 5 languages and regenerate benchmarks/RESULTS.md + build/benchmarks/report.html
-python3 benchmarks/run_benchmarks.py
-
-# Pin timed processes to logical CPU 4 and rotate language order between suites.
+# Run all 12 suites across all 6 columns locally and regenerate benchmarks/RESULTS.md + build/benchmarks/report.html
 python3 benchmarks/run_benchmarks.py --cpu 4
 
-# Filter by suite or language
+# Orchestrate multi-machine collection (local x86-64 Linux + remote RISC-V + remote Apple Silicon macOS)
+python3 benchmarks/collect_all.py \
+  --riscv-ssh root@visionfive2 \
+  --mac-ssh jtenner@Joshuas-MacBook-Air.local \
+  --ssh-key ~/.ssh/id_ed25519_box
+
+# Optional: also include a Linux AArch64 device (e.g., Android Termux over SSH port 8022)
+python3 benchmarks/collect_all.py \
+  --riscv-ssh root@visionfive2 \
+  --mac-ssh jtenner@Joshuas-MacBook-Air.local \
+  --aarch64-ssh u0_a123@oneplus-8-5g --aarch64-ssh-port 8022 \
+  --ssh-key ~/.ssh/id_ed25519_box
+
+# Preview the orchestration plan without running anything
+python3 benchmarks/collect_all.py --dry-run --riscv-ssh root@visionfive2 --mac-ssh jtenner@Joshuas-MacBook-Air.local
+
+# Filter by suite or language (e.g. compare Clang C, Dewdrop, and Dewdrop C)
 python3 benchmarks/run_benchmarks.py --suite 01_float_sci --suite 10_text_encoding
-python3 benchmarks/run_benchmarks.py --suite 04_sorting_search --lang c --lang zig --lang dew
+python3 benchmarks/run_benchmarks.py --suite 04_sorting_search --lang c --lang dew --lang dew_cc
 
 # Compile everything without executing
 python3 benchmarks/run_benchmarks.py --build-only
 ```
 
-Only a successful, unfiltered x86-64 run updates [`RESULTS.md`](RESULTS.md).
+`benchmarks/collect_all.py` rebuilds `build/dewdrop-dew`, `build/dewlink`, and `build/dew` (unless `--skip-build` is passed), runs local x86-64 benchmarks isolated first so remote cross-builds cannot perturb local timings, then builds and executes remote targets in parallel (unless `--sequential` is passed). Unfiltered runs update [`RESULTS.md`](RESULTS.md), [`RESULTS_MACOS_AARCH64.md`](RESULTS_MACOS_AARCH64.md), [`RESULTS_RISCV64.md`](RESULTS_RISCV64.md), and [`RESULTS_AARCH64.md`](RESULTS_AARCH64.md), plus a combined dashboard at `build/benchmarks/report_all.html`.
 Filtered runs keep their output under `build/benchmarks/filtered/<target>/<languages>/<suite numbers>/`.
-Use `--no-report` to write only JSON.
+Use `--no-report` with `run_benchmarks.py` to write only JSON.

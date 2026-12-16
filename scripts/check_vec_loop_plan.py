@@ -245,7 +245,7 @@ fn test_target_profiles() -> U32 {
     if target_profile_vec_width_bits(p_neon) != 128u32 || !target_profile_has_neon(p_neon) ||
         !target_profile_has_fma(p_neon) || target_profile_has_gather(p_neon) ||
         target_profile_lanes(p_neon, 0u32) != 16u32 || target_profile_lanes(p_neon, 2u32) != 4u32 ||
-        target_profile_lanes(p_neon, 3u32) != 2u32 || target_profile_vec_reg_budget(p_neon) != 8u32 {
+        target_profile_lanes(p_neon, 3u32) != 2u32 || target_profile_vec_reg_budget(p_neon) != 14u32 {
         return 104u32;
     }
     if target_profile_vec_enabled(p_rv_scalar) || target_profile_vec_width_bits(p_rv_scalar) != 0u32 ||

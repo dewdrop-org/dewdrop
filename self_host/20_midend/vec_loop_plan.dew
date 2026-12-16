@@ -1046,6 +1046,281 @@ fn vp_match_pure_diamond(tape: Words, br: U32, lb: U32, out_dm: Words) -> Bool {
 
 // Lower a value expression DAG (bounded depth <= 12) in `[body, lb)` into VEC_PLAN_* steps.
 // `ctx_depth = u32_pair(ctx_flags, depth)` where `ctx_flags = scale | (is_fp << 2)`.
+recursive // Compact SSA virtual vector registers in `nodes` via linear-scan liveness recycling when
+// `vreg_cnt > budget`. Preserves hoisted SPLAT/IOTA lifetimes, avoids dst==src aliasing on
+// every node, and only reuses slots with matching `(scale, is_cmp)` signatures.
+// Returns compacted `vreg_cnt <= budget`, or `U32_MAX` if live demand exceeds `budget`.
+fn vp_compact_dag_vregs(nodes: Words, vreg_cnt: U32, budget: U32) -> U32 {
+    if vreg_cnt <= budget { return vreg_cnt; }
+    if vreg_cnt > VPLAN_MAX_NODES || budget == 0u32 { return U32_MAX; }
+    let n_cnt = nodes.length / VPLAN_NODE_STRIDE;
+    let last_use: Array<U32> = [];
+    let v_sig: Array<U32> = [];
+    let phys: Array<U32> = [];
+    var i = 0u32;
+    while i < vreg_cnt {
+        last_use.push(0u32);
+        v_sig.push(0u32);
+        phys.push(U32_MAX);
+        i = i + 1;
+    }
+
+    // Pass 1: Compute per-vreg signature `(scale << 1) | is_cmp` and last-use node index.
+    var ni = 0u32;
+    while ni < n_cnt {
+        let no = ni * VPLAN_NODE_STRIDE;
+        let k = nodes[no];
+        let dst = nodes[no + 1];
+        let a1 = nodes[no + 2];
+        let a2 = nodes[no + 3];
+        if k == VEC_PLAN_LOAD {
+            v_sig[dst] = ((a1 >> 8) & 3u32) << 1;
+        } else if k == VEC_PLAN_LOAD_ZEXT32 {
+            v_sig[dst] = 2u32 << 1;
+        } else if k == VEC_PLAN_SPLAT || k == VEC_PLAN_IOTA {
+            v_sig[dst] = ((a1 >> 16) & 3u32) << 1;
+            last_use[dst] = n_cnt; // Hoisted across entire loop
+        } else if k == VEC_PLAN_STORE {
+            if dst < vreg_cnt && last_use[dst] < ni { last_use[dst] = ni; }
+        } else if k == VEC_PLAN_GATHER {
+            let iv = a2 & 255u32;
+            if iv < vreg_cnt && last_use[iv] < ni { last_use[iv] = ni; }
+            v_sig[dst] = ((a1 >> 8) & 3u32) << 1;
+        } else if k == VEC_PLAN_FMA {
+            let r0 = a2 & 255u32;
+            let r1 = (a2 >> 8) & 255u32;
+            let r2 = (a2 >> 16) & 255u32;
+            if r0 < vreg_cnt && last_use[r0] < ni { last_use[r0] = ni; }
+            if r1 < vreg_cnt && last_use[r1] < ni { last_use[r1] = ni; }
+            if r2 < vreg_cnt && last_use[r2] < ni { last_use[r2] = ni; }
+            v_sig[dst] = ((a1 >> 8) & 3u32) << 1;
+        } else if k == VEC_PLAN_BIN {
+            let l = a2 & 255u32;
+            let r = (a2 >> 8) & 255u32;
+            if l < vreg_cnt && last_use[l] < ni { last_use[l] = ni; }
+            if r < vreg_cnt && last_use[r] < ni { last_use[r] = ni; }
+            let sc = (a1 >> 16) & 3u32;
+            let is_fp = ((a1 >> 20) & 1u32) != 0u32;
+            let op = a1 & 65535u32;
+            let both_cmp = !is_fp && l < vreg_cnt && r < vreg_cnt &&
+                (v_sig[l] & 1u32) != 0u32 && (v_sig[r] & 1u32) != 0u32 &&
+                (op == OP_VEC_AND || op == OP_VEC_OR || op == OP_VEC_XOR);
+            v_sig[dst] = (sc << 1) | (if both_cmp { 1u32 } else { 0u32 });
+        } else if k == VEC_PLAN_UNARY {
+            let s = a2 & 255u32;
+            if s < vreg_cnt && last_use[s] < ni { last_use[s] = ni; }
+            v_sig[dst] = ((a1 >> 16) & 3u32) << 1;
+        } else if k == VEC_PLAN_CAST {
+            let s = a2 & 255u32;
+            if s < vreg_cnt && last_use[s] < ni { last_use[s] = ni; }
+            let csc: U32 = if a1 == VEC_CAST_U32_TO_F64 || a1 == VEC_CAST_I32_TO_F64 ||
+                a1 == VEC_CAST_F32_TO_F64 || a1 == VEC_CAST_ZEXT_U32_U64 || a1 == VEC_CAST_SEXT_I32_I64 { 3u32 }
+                else if a1 == VEC_CAST_ZEXT_U8_U32 || a1 == VEC_CAST_F64_TO_F32 || a1 == VEC_CAST_TRUNC_64_32 { 2u32 }
+                else if s < vreg_cnt { v_sig[s] >> 1 } else { 2u32 };
+            v_sig[dst] = csc << 1;
+        } else if k == VEC_PLAN_SHIFT {
+            let s = a1 & 255u32;
+            if s < vreg_cnt && last_use[s] < ni { last_use[s] = ni; }
+            if ((a1 >> 16) & 1u32) == 0u32 {
+                let sv = a2 & 255u32;
+                if sv < vreg_cnt && last_use[sv] < ni { last_use[sv] = ni; }
+            }
+            v_sig[dst] = ((a1 >> 12) & 3u32) << 1;
+        } else if k == VEC_PLAN_CMP || k == VEC_PLAN_CMP_PD {
+            let l = a2 & 255u32;
+            let r = (a2 >> 8) & 255u32;
+            if l < vreg_cnt && last_use[l] < ni { last_use[l] = ni; }
+            if r < vreg_cnt && last_use[r] < ni { last_use[r] = ni; }
+            let sc = if k == VEC_PLAN_CMP_PD { 3u32 } else { (a1 >> 8) & 3u32 };
+            v_sig[dst] = (sc << 1) | 1u32;
+        } else if k == VEC_PLAN_BLEND || k == VEC_PLAN_BLEND_PD {
+            let vm = a1 & 255u32;
+            let vf = a2 & 255u32;
+            let vt = (a2 >> 8) & 255u32;
+            if vm < vreg_cnt && last_use[vm] < ni { last_use[vm] = ni; }
+            if vf < vreg_cnt && last_use[vf] < ni { last_use[vf] = ni; }
+            if vt < vreg_cnt && last_use[vt] < ni { last_use[vt] = ni; }
+            let sc = if k == VEC_PLAN_BLEND_PD { 3u32 } else { (a1 >> 16) & 3u32 };
+            v_sig[dst] = sc << 1;
+        } else if k == VEC_PLAN_BITWISE_PD || k == VEC_PLAN_MULUDQ {
+            let l = a2 & 255u32;
+            let r = (a2 >> 8) & 255u32;
+            if l < vreg_cnt && last_use[l] < ni { last_use[l] = ni; }
+            if r < vreg_cnt && last_use[r] < ni { last_use[r] = ni; }
+            v_sig[dst] = 3u32 << 1;
+        } else if k == VEC_PLAN_SHUFFLE {
+            let s = a2 & 255u32;
+            if s < vreg_cnt && last_use[s] < ni { last_use[s] = ni; }
+            v_sig[dst] = if s < vreg_cnt { v_sig[s] & 6u32 } else { 2u32 << 1 };
+        } else if k == VEC_PLAN_REDUCE {
+            let sv = a2 & 255u32;
+            if sv < vreg_cnt && last_use[sv] < ni { last_use[sv] = ni; }
+            let rk = a1 & 255u32;
+            if rk == VEC_RED_DOT || rk == VEC_RED_DOT_SUB {
+                let yv = (a2 >> 8) & 255u32;
+                if yv < vreg_cnt && last_use[yv] < ni { last_use[yv] = ni; }
+            }
+        } else if k == VEC_PLAN_PRED_COUNT {
+            let sv = a2 & 255u32;
+            if sv < vreg_cnt && last_use[sv] < ni { last_use[sv] = ni; }
+        } else {
+            return U32_MAX;
+        }
+        ni = ni + 1;
+    }
+
+    // Pass 2: Pre-allocate dedicated permanent slots for preheader-hoisted SPLAT/IOTA nodes
+    // so earlier loop-body nodes can never clobber a hoisted vector before its first in-body use.
+    let slot_live: Array<U32> = [];
+    let slot_sig: Array<U32> = [];
+    var phys_cnt = 0u32;
+    ni = 0u32;
+    while ni < n_cnt {
+        let no = ni * VPLAN_NODE_STRIDE;
+        let k = nodes[no];
+        if k == VEC_PLAN_SPLAT || k == VEC_PLAN_IOTA {
+            let dst = nodes[no + 1];
+            if dst >= vreg_cnt || phys[dst] != U32_MAX || phys_cnt >= budget { return U32_MAX; }
+            phys[dst] = phys_cnt;
+            slot_live.push(1u32);
+            slot_sig.push(v_sig[dst]);
+            phys_cnt = phys_cnt + 1;
+        }
+        ni = ni + 1;
+    }
+
+    // Linear-scan slot allocation for non-hoisted body nodes (allocate dst BEFORE freeing dead inputs).
+    ni = 0u32;
+    while ni < n_cnt {
+        let no = ni * VPLAN_NODE_STRIDE;
+        let k = nodes[no];
+        if k == VEC_PLAN_SPLAT || k == VEC_PLAN_IOTA {
+            ni = ni + 1;
+            continue;
+        }
+        let dst = nodes[no + 1];
+        let a1 = nodes[no + 2];
+        let a2 = nodes[no + 3];
+        let defines = k != VEC_PLAN_STORE && k != VEC_PLAN_REDUCE && k != VEC_PLAN_PRED_COUNT;
+        if defines {
+            if dst >= vreg_cnt || phys[dst] != U32_MAX { return U32_MAX; }
+            let sig = v_sig[dst];
+            var found = U32_MAX;
+            var p = 0u32;
+            while p < phys_cnt {
+                if slot_live[p] == 0u32 && slot_sig[p] == sig {
+                    found = p;
+                    break;
+                }
+                p = p + 1;
+            }
+            if found == U32_MAX {
+                if phys_cnt >= budget { return U32_MAX; }
+                found = phys_cnt;
+                slot_live.push(1u32);
+                slot_sig.push(sig);
+                phys_cnt = phys_cnt + 1;
+            } else {
+                slot_live[found] = 1u32;
+            }
+            phys[dst] = found;
+            if last_use[dst] <= ni { slot_live[found] = 0u32; }
+        }
+        // Free dead source inputs now that dst has a distinct physical slot.
+        if k == VEC_PLAN_STORE {
+            if last_use[dst] == ni { slot_live[phys[dst]] = 0u32; }
+        } else if k == VEC_PLAN_GATHER || k == VEC_PLAN_UNARY || k == VEC_PLAN_CAST ||
+            k == VEC_PLAN_SHUFFLE || k == VEC_PLAN_PRED_COUNT {
+            let s = a2 & 255u32;
+            if last_use[s] == ni { slot_live[phys[s]] = 0u32; }
+        } else if k == VEC_PLAN_BIN || k == VEC_PLAN_CMP || k == VEC_PLAN_CMP_PD ||
+            k == VEC_PLAN_BITWISE_PD || k == VEC_PLAN_MULUDQ {
+            let l = a2 & 255u32;
+            let r = (a2 >> 8) & 255u32;
+            if last_use[l] == ni { slot_live[phys[l]] = 0u32; }
+            if last_use[r] == ni { slot_live[phys[r]] = 0u32; }
+        } else if k == VEC_PLAN_FMA {
+            let r0 = a2 & 255u32;
+            let r1 = (a2 >> 8) & 255u32;
+            let r2 = (a2 >> 16) & 255u32;
+            if last_use[r0] == ni { slot_live[phys[r0]] = 0u32; }
+            if last_use[r1] == ni { slot_live[phys[r1]] = 0u32; }
+            if last_use[r2] == ni { slot_live[phys[r2]] = 0u32; }
+        } else if k == VEC_PLAN_SHIFT {
+            let s = a1 & 255u32;
+            if last_use[s] == ni { slot_live[phys[s]] = 0u32; }
+            if ((a1 >> 16) & 1u32) == 0u32 {
+                let sv = a2 & 255u32;
+                if last_use[sv] == ni { slot_live[phys[sv]] = 0u32; }
+            }
+        } else if k == VEC_PLAN_BLEND || k == VEC_PLAN_BLEND_PD {
+            let vm = a1 & 255u32;
+            let vf = a2 & 255u32;
+            let vt = (a2 >> 8) & 255u32;
+            if last_use[vm] == ni { slot_live[phys[vm]] = 0u32; }
+            if last_use[vf] == ni { slot_live[phys[vf]] = 0u32; }
+            if last_use[vt] == ni { slot_live[phys[vt]] = 0u32; }
+        } else if k == VEC_PLAN_REDUCE {
+            let sv = a2 & 255u32;
+            if last_use[sv] == ni { slot_live[phys[sv]] = 0u32; }
+            let rk = a1 & 255u32;
+            if rk == VEC_RED_DOT || rk == VEC_RED_DOT_SUB {
+                let yv = (a2 >> 8) & 255u32;
+                if last_use[yv] == ni { slot_live[phys[yv]] = 0u32; }
+            }
+        }
+        ni = ni + 1;
+    }
+
+    // Pass 3: Rewrite all node operands with compacted physical vreg IDs.
+    ni = 0u32;
+    while ni < n_cnt {
+        let no = ni * VPLAN_NODE_STRIDE;
+        let k = nodes[no];
+        let dst = nodes[no + 1];
+        let a1 = nodes[no + 2];
+        let a2 = nodes[no + 3];
+        if k != VEC_PLAN_REDUCE && k != VEC_PLAN_PRED_COUNT {
+            nodes[no + 1] = phys[dst];
+        }
+        if k == VEC_PLAN_GATHER || k == VEC_PLAN_UNARY || k == VEC_PLAN_CAST ||
+            k == VEC_PLAN_SHUFFLE || k == VEC_PLAN_PRED_COUNT {
+            nodes[no + 3] = (a2 & 0xFFFF_FF00u32) | phys[a2 & 255u32];
+        } else if k == VEC_PLAN_BIN || k == VEC_PLAN_CMP || k == VEC_PLAN_CMP_PD ||
+            k == VEC_PLAN_BITWISE_PD || k == VEC_PLAN_MULUDQ {
+            let pl = phys[a2 & 255u32];
+            let pr = phys[(a2 >> 8) & 255u32];
+            nodes[no + 3] = (a2 & 0xFFFF_0000u32) | pl | (pr << 8);
+        } else if k == VEC_PLAN_FMA {
+            let p0 = phys[a2 & 255u32];
+            let p1 = phys[(a2 >> 8) & 255u32];
+            let p2 = phys[(a2 >> 16) & 255u32];
+            nodes[no + 3] = (a2 & 0xFF00_0000u32) | p0 | (p1 << 8) | (p2 << 16);
+        } else if k == VEC_PLAN_SHIFT {
+            nodes[no + 2] = (a1 & 0xFFFF_FF00u32) | phys[a1 & 255u32];
+            if ((a1 >> 16) & 1u32) == 0u32 {
+                nodes[no + 3] = (a2 & 0xFFFF_FF00u32) | phys[a2 & 255u32];
+            }
+        } else if k == VEC_PLAN_BLEND || k == VEC_PLAN_BLEND_PD {
+            nodes[no + 2] = (a1 & 0xFFFF_FF00u32) | phys[a1 & 255u32];
+            let pf = phys[a2 & 255u32];
+            let pt = phys[(a2 >> 8) & 255u32];
+            nodes[no + 3] = (a2 & 0xFFFF_0000u32) | pf | (pt << 8);
+        } else if k == VEC_PLAN_REDUCE {
+            let ps = phys[a2 & 255u32];
+            let rk = a1 & 255u32;
+            if rk == VEC_RED_DOT || rk == VEC_RED_DOT_SUB {
+                let py = phys[(a2 >> 8) & 255u32];
+                nodes[no + 3] = (a2 & 0xFFFF_0000u32) | ps | (py << 8);
+            } else {
+                nodes[no + 3] = (a2 & 0xFFFF_FF00u32) | ps;
+            }
+        }
+        ni = ni + 1;
+    }
+    phys_cnt
+}
+
 recursive fn vp_lower_expr(ctx: VecPlanCtx, prof: TargetProfile, row_in: U32, ctx_depth: U64) -> U32 {
     let ctx_flags = u32_low(ctx_depth);
     let depth = u32_high(ctx_depth);
@@ -1056,7 +1331,7 @@ recursive fn vp_lower_expr(ctx: VecPlanCtx, prof: TargetProfile, row_in: U32, ct
     let body = ctx.hinfo[3];
     let idx_phi = ctx.hinfo[5];
     let row = unalias(tape, row_in);
-    let max_vregs = target_profile_vec_reg_budget(prof);
+    let max_vregs = VPLAN_MAX_NODES;
     let def_scale = ctx_flags & 3u32;
     let def_fp = (ctx_flags & 4u32) != 0u32;
 
@@ -1653,6 +1928,9 @@ fn vp_try_map_dag_into(
     let costs = vp_cost_nodes(prof, ctx.nodes, max_scale, overhead);
     if costs == U64_MAX { return false; }
 
+    let compact_vregs = vp_compact_dag_vregs(ctx.nodes, ctx.vreg_rows.length, target_profile_vec_reg_budget(prof));
+    if compact_vregs == U32_MAX { return false; }
+
     let pflags = hinfo[9] |
         (if any_fp { VPLAN_FLAG_IS_FP } else { 0u32 }) |
         (if sec_inds.length != 0u32 { VPLAN_FLAG_SEC_IND } else { 0u32 }) |
@@ -1660,7 +1938,7 @@ fn vp_try_map_dag_into(
         (if alias_res == 2u32 { VPLAN_FLAG_NEEDS_ALIAS_CHECK } else { 0u32 }) |
         (if target_profile_is_vla(prof) { VPLAN_FLAG_VLA } else { 0u32 });
     let meta: Array<U32> = [
-        VPK_MAP_DAG, pflags, max_scale, lanes, ctx.vreg_rows.length,
+        VPK_MAP_DAG, pflags, max_scale, lanes, compact_vregs,
         u32_low(costs), u32_high(costs), target_profile_flags(prof)
     ];
     let _ = vp_emit_plan_ctx(vplans, plan_idx_buf, ctx, &meta);
@@ -1919,6 +2197,9 @@ fn vp_try_reduce_dag_into(
     }
     let fp_par = any_fp && has_iota_node && has_div_or_cast && ctx.accs.length == VPLAN_ACC_STRIDE;
 
+    let compact_vregs = vp_compact_dag_vregs(ctx.nodes, ctx.vreg_rows.length, target_profile_vec_reg_budget(prof));
+    if compact_vregs == U32_MAX { return false; }
+
     let pflags = hinfo[9] |
         (if any_fp { VPLAN_FLAG_IS_FP } else { 0u32 }) |
         (if sec_inds.length != 0u32 { VPLAN_FLAG_SEC_IND } else { 0u32 }) |
@@ -1926,7 +2207,7 @@ fn vp_try_reduce_dag_into(
         (if fp_par { VPLAN_FLAG_FP_PARALLEL_DAG } else { 0u32 }) |
         (if target_profile_is_vla(prof) { VPLAN_FLAG_VLA } else { 0u32 });
     let meta: Array<U32> = [
-        VPK_REDUCE_DAG, pflags, max_scale, lanes, ctx.vreg_rows.length,
+        VPK_REDUCE_DAG, pflags, max_scale, lanes, compact_vregs,
         u32_low(costs), u32_high(costs), target_profile_flags(prof)
     ];
     let _ = vp_emit_plan_ctx(vplans, plan_idx_buf, ctx, &meta);
@@ -2323,7 +2604,7 @@ fn vp_try_pred_map_into(
     let v_new = vp_lower_expr(ctx, prof, val_r, u32_pair(sub_c, 0u32));
     if v_new == U32_MAX { return false; }
     if !vp_all_loads_lowered(&body_loads, ctx.vreg_rows) { return false; }
-    let max_vregs = target_profile_vec_reg_budget(prof);
+    let max_vregs = VPLAN_MAX_NODES;
     if ctx.vreg_rows.length + 2u32 > max_vregs || ctx.nodes.length + 3u32 * VPLAN_NODE_STRIDE > VPLAN_MAX_NODES * VPLAN_NODE_STRIDE {
         return false;
     }
@@ -2349,12 +2630,15 @@ fn vp_try_pred_map_into(
     let costs = vp_cost_nodes(prof, ctx.nodes, max_scale, 30u32);
     if costs == U64_MAX { return false; }
 
+    let compact_vregs = vp_compact_dag_vregs(ctx.nodes, ctx.vreg_rows.length, target_profile_vec_reg_budget(prof));
+    if compact_vregs == U32_MAX { return false; }
+
     let pflags = hinfo[9] | VPLAN_FLAG_PRED_DIAMOND |
         (if is_fp { VPLAN_FLAG_IS_FP } else { 0u32 }) |
         (if alias_res == 2u32 { VPLAN_FLAG_NEEDS_ALIAS_CHECK } else { 0u32 }) |
         (if target_profile_is_vla(prof) { VPLAN_FLAG_VLA } else { 0u32 });
     let meta: Array<U32> = [
-        VPK_PRED_MAP, pflags, max_scale, lanes, ctx.vreg_rows.length,
+        VPK_PRED_MAP, pflags, max_scale, lanes, compact_vregs,
         u32_low(costs), u32_high(costs), target_profile_flags(prof)
     ];
     let _ = vp_emit_plan_ctx(vplans, plan_idx_buf, ctx, &meta);

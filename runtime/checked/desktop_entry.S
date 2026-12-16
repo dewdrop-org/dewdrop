@@ -25,6 +25,16 @@ _main:
     mov w0, w0
     b _dd_main
 #endif
+
+.globl _ddf_macos_thread_key
+_ddf_macos_thread_key:
+#if defined(__aarch64__)
+    mrs x0, tpidrro_el0
+    bic x0, x0, #7
+    ret
+#elif defined(__x86_64__)
+    jmp _pthread_self
+#endif
 #include "../foundation/macos_open.inc"
 #endif
 

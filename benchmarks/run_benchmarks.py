@@ -60,7 +60,22 @@ ZIG = _find_tool("ZIG", "zig")
 GOOSE = _find_tool("GOOSE", "goose")
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 DEWLINK = ROOT / "build" / "dewlink"
-ALL_LANGS = ["c", "rust", "zig", "goose", "dew"]
+DEW_CLI = ROOT / "build" / "dew"
+ALL_LANGS = ["c", "rust", "zig", "goose", "dew", "dew_cc"]
+LANG_LABELS = {
+    "c": "C",
+    "rust": "Rust",
+    "zig": "Zig",
+    "goose": "Goose",
+    "dew": "Dewdrop",
+    "dew_cc": "Dewdrop C",
+}
+REPORT_MD_BY_TARGET = {
+    "x86_64": "RESULTS.md",
+    "aarch64": "RESULTS_AARCH64.md",
+    "macos-aarch64": "RESULTS_MACOS_AARCH64.md",
+    "riscv64": "RESULTS_RISCV64.md",
+}
 
 BASE_DEW_STDLIB = [
     "stdlib/time.dew",
@@ -208,6 +223,8 @@ def build_c(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
     if target in ("riscv64", "aarch64"):
         zig_target = f"{target}-linux-musl"
         cmd = [ZIG, "cc", "-target", zig_target, "-O3", "-fno-math-errno", "-I", str(BENCH_DIR / "c"), str(src), "-o", str(out), "-lm"]
+    elif target == "macos-aarch64":
+        cmd = [ZIG, "cc", "-target", "aarch64-macos", "-O3", "-fno-math-errno", "-I", str(BENCH_DIR / "c"), str(src), "-o", str(out), "-lm"]
     else:
         cmd = [CLANG, "-O3", "-march=x86-64-v3", "-fno-math-errno", "-I", str(BENCH_DIR / "c"), str(src), "-o", str(out), "-lm"]
     rc, _, err, ms = run_cmd(cmd)
@@ -220,7 +237,17 @@ def build_rust(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]
     src = BENCH_DIR / "rust" / f"{suite_id}.rs"
     out = (BUILD_DIR / target / "rust" / suite_id) if target != "x86_64" else (BUILD_DIR / "rust" / suite_id)
     out.parent.mkdir(parents=True, exist_ok=True)
-    if target in ("riscv64", "aarch64"):
+    if target == "macos-aarch64":
+        cmd = [
+            RUSTC,
+            "--edition=2021",
+            "-C", "opt-level=3",
+            "-C", "lto=fat",
+            "-C", "codegen-units=1",
+            str(src),
+            "-o", str(out),
+        ]
+    elif target in ("riscv64", "aarch64"):
         rust_target = "riscv64gc-unknown-linux-musl" if target == "riscv64" else "aarch64-unknown-linux-musl"
         cmd = [
             RUSTC,
@@ -259,7 +286,18 @@ def build_zig(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
     cache_dir = (BUILD_DIR / target / "zig" / ".zig-cache" / suite_id) if target != "x86_64" else (BUILD_DIR / "zig" / ".zig-cache" / suite_id)
     out.parent.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    if target in ("riscv64", "aarch64"):
+    if target == "macos-aarch64":
+        cmd = [
+            ZIG,
+            "build-exe",
+            "-OReleaseFast",
+            "-target", "aarch64-macos",
+            "-lc",
+            "--cache-dir", str(cache_dir),
+            f"-femit-bin={out}",
+            str(src),
+        ]
+    elif target in ("riscv64", "aarch64"):
         cmd = [
             ZIG,
             "build-exe",
@@ -290,9 +328,10 @@ def build_goose(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int
     out = (BUILD_DIR / target / "goose" / suite_id) if target != "x86_64" else (BUILD_DIR / "goose" / suite_id)
     out.parent.mkdir(parents=True, exist_ok=True)
     cmd = [GOOSE, "build", str(src), "-O2", "-o", str(out)]
-    if target in ("riscv64", "aarch64"):
+    if target in ("riscv64", "aarch64", "macos-aarch64"):
         env = os.environ.copy()
-        bin_dir = _cross_cc_wrapper_dir(BUILD_DIR / target, f"{target}-linux-musl")
+        zig_target = "aarch64-macos" if target == "macos-aarch64" else f"{target}-linux-musl"
+        bin_dir = _cross_cc_wrapper_dir(BUILD_DIR / target, zig_target)
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
         env["GOOSE_HOME"] = str(BUILD_DIR / target / ".goose-home")
         t0 = time.perf_counter()
@@ -312,12 +351,29 @@ def build_dew(suite_id: str, extra_stdlib: list[str], target: str = "x86_64") ->
     src = BENCH_DIR / "dew" / f"{suite_id}.dew"
     base = (BUILD_DIR / target / "dew") if target != "x86_64" else (BUILD_DIR / "dew")
     obj = base / f"{suite_id}.o"
-    out = base / suite_id
-    out.parent.mkdir(parents=True, exist_ok=True)
+    base.mkdir(parents=True, exist_ok=True)
     sources = [str(ROOT / s) for s in BASE_DEW_STDLIB] + [str(ROOT / s) for s in extra_stdlib] + [str(src)]
+    if target == "macos-aarch64":
+        bundle = base / f"{suite_id}.objects"
+        if bundle.exists():
+            shutil.rmtree(bundle)
+        cmd_compile = [str(DEW_COMPILER), "--target=aarch64", "--os=macos", *sources]
+        rc, _, err, ms_compile = run_cmd(cmd_compile, stdout_path=obj)
+        if rc != 0:
+            raise RuntimeError(f"Dew compile failed for {suite_id} ({target}):\n{err}")
+        cmd_link = [
+            str(DEWLINK), str(obj), "-o", str(bundle),
+            "--target", "aarch64", "--os", "macos", "--emit-macos-objects",
+            "--compiler", str(DEW_COMPILER),
+        ]
+        rc, _, err, ms_link = run_cmd(cmd_link)
+        if rc != 0:
+            raise RuntimeError(f"Dew macOS object-emit failed for {suite_id} ({target}):\n{err}")
+        return bundle, ms_compile + ms_link, 0
+    out = base / suite_id
     cmd_compile = [str(DEW_COMPILER), f"--target={target}", "--os=linux"]
     if target == "riscv64":
-        cmd_compile.extend(["--no-vectors", "--no-simd"])
+        cmd_compile.append("--no-simd")
     cmd_compile.extend(sources)
     rc, _, err, ms_compile = run_cmd(cmd_compile, stdout_path=obj)
     if rc != 0:
@@ -340,6 +396,46 @@ def build_dew(suite_id: str, extra_stdlib: list[str], target: str = "x86_64") ->
     if rc != 0:
         raise RuntimeError(f"Dew link failed for {suite_id} ({target}):\n{err}")
     return out, ms_compile + ms_link, out.stat().st_size
+
+
+def build_dew_cc(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
+    src = BENCH_DIR / "c" / f"{suite_id}.c"
+    base = (BUILD_DIR / target / "dew_cc") if target != "x86_64" else (BUILD_DIR / "dew_cc")
+    base.mkdir(parents=True, exist_ok=True)
+    if target == "macos-aarch64":
+        obj = base / f"{suite_id}.o"
+        bundle = base / f"{suite_id}.objects"
+        if bundle.exists():
+            shutil.rmtree(bundle)
+        cmd_c = [
+            str(DEW_CLI), "cc", "-O3", "-c", "--target=aarch64", "--os=macos",
+            "-I", str(BENCH_DIR / "c"), str(src), "-o", str(obj),
+        ]
+        rc, out_txt, err, ms_c = run_cmd(cmd_c)
+        if rc != 0:
+            raise RuntimeError(f"Dew C compile failed for {suite_id} ({target}):\n{out_txt}\n{err}")
+        cmd_l = [
+            str(DEWLINK), str(obj), "-o", str(bundle),
+            "--target", "aarch64", "--os", "macos", "--emit-macos-objects",
+            "--allow-extern", "C",
+            "--compiler", str(DEW_COMPILER),
+        ]
+        rc, out_txt, err, ms_l = run_cmd(cmd_l)
+        if rc != 0:
+            raise RuntimeError(f"Dew C macOS object-emit failed for {suite_id} ({target}):\n{out_txt}\n{err}")
+        return bundle, ms_c + ms_l, 0
+    out = base / suite_id
+    cmd = [
+        str(DEW_CLI), "cc", "-O3", f"--target={target}", "--os=linux",
+        "-I", str(BENCH_DIR / "c"),
+    ]
+    if target == "x86_64":
+        cmd.append("-U__x86_64__")
+    cmd.extend([str(src), "-o", str(out)])
+    rc, out_txt, err, ms = run_cmd(cmd)
+    if rc != 0:
+        raise RuntimeError(f"Dew C build failed for {suite_id} ({target}):\n{out_txt}\n{err}")
+    return out, ms, out.stat().st_size
 
 
 def parse_results(stdout: str) -> list[dict]:
@@ -423,13 +519,23 @@ def generate_markdown(data: dict) -> str:
         f"- **CPU**: `{data['meta']['cpu']}`",
     ]
     target = data["meta"].get("target", "x86_64")
-    if target == "aarch64":
+    if target == "macos-aarch64":
+        configs = {
+            "c": f"**C**: `{data['meta']['c_version']}` (`zig cc -target aarch64-macos -O3 -fno-math-errno -lm`)",
+            "rust": f"**Rust**: `{data['meta']['rust_version']}` (`--edition=2021 -C opt-level=3 -C lto=fat -C codegen-units=1`, native aarch64-apple-darwin)",
+            "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -target aarch64-macos -OReleaseFast -lc`)",
+            "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2` via `zig cc -target aarch64-macos`, upstream release)",
+            "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=macos` (128-bit NEON, Mach-O arm64 `-nostdlib -lSystem`)",
+            "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=macos` (direct-to-SSA C99 + pure-Dew libc, Mach-O arm64 `-nostdlib -lSystem`)",
+        }
+    elif target == "aarch64":
         configs = {
             "c": f"**C**: `{data['meta']['c_version']}` (`zig cc -target aarch64-linux-musl -O3 -fno-math-errno -lm`)",
             "rust": f"**Rust**: `{data['meta']['rust_version']}` (`--target aarch64-unknown-linux-musl -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-feature=+crt-static`)",
             "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -target aarch64-linux-musl -OReleaseFast`)",
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2` via `zig cc -target aarch64-linux-musl`, upstream release)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=linux` (128-bit NEON, static zero-libc Linux binary)",
+            "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
         }
     elif target == "riscv64":
         configs = {
@@ -438,6 +544,7 @@ def generate_markdown(data: dict) -> str:
             "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -target riscv64-linux-musl -OReleaseFast`)",
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2` via `zig cc -target riscv64-linux-musl`, upstream release)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=riscv64 --os=linux` (RV64GC, static zero-libc Linux binary)",
+            "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=riscv64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
         }
     else:
         configs = {
@@ -446,6 +553,7 @@ def generate_markdown(data: dict) -> str:
             "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -OReleaseFast -mcpu=x86_64_v3`)",
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2`, upstream release)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=x86_64` (x86-64-v3, static zero-libc Linux binary)",
+            "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=x86_64 --os=linux -U__x86_64__` (portable C99 direct-to-SSA + pure-Dew libc, static zero-libc Linux binary)",
         }
     lines.extend("- " + configs[lang] for lang in langs)
     lines.append("")
@@ -471,43 +579,55 @@ def generate_markdown(data: dict) -> str:
                 table[key][lang] = row
         order.extend(seen)
 
-    if "dew" in langs and len(langs) > 1 and not data["checksum_warnings"]:
+    if "dew" in langs and len(langs) > 1:
         lines.extend(["## Dew runtime against each competitor", "",
-                      "Ratios use per-call medians. A ratio below 1 means Dew was faster. "
-                      "Each case has equal weight in the geometric mean.", "",
+                      "Ratios use per-call medians over cases where both languages produced matching checksums and nonzero medians. "
+                      "A ratio below 1 means Dew was faster. Each case has equal weight in the geometric mean.", "",
                       "| Competitor | Cases | Dew / competitor | Dew wins |",
                       "| --- | ---: | ---: | ---: |"])
-        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose")):
+        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("dew_cc", "Dewdrop C (`dew cc`)")):
             if lang in langs and order:
-                if any(table[key][l]["median_ns"] <= 0 for key in order for l in ("dew", lang)):
-                    lines.append(f"| {name} | {len(order)} | unavailable | — |")
-                    continue
-                ratios = [table[key]["dew"]["median_ns"] / table[key][lang]["median_ns"] for key in order]
-                lines.append(f"| {name} | {len(ratios)} | {geomean(ratios):.4f}× | {sum(r < 1 for r in ratios)} |")
+                ratios = []
+                for key in order:
+                    row = table[key]
+                    if "dew" not in row or lang not in row:
+                        continue
+                    d_med = row["dew"]["median_ns"]
+                    l_med = row[lang]["median_ns"]
+                    if d_med <= 0 or l_med <= 0:
+                        continue
+                    if row["dew"]["checksum"] != row[lang]["checksum"]:
+                        continue
+                    ratios.append(d_med / l_med)
+                if not ratios:
+                    lines.append(f"| {name} | 0 | unavailable | — |")
+                else:
+                    lines.append(f"| {name} | {len(ratios)} | {geomean(ratios):.4f}× | {sum(r < 1 for r in ratios)} |")
         lines.append("")
 
     # Summary geomeans relative to C
     lines.append("## Executive Summary (Geometric Mean Relative to C = 1.00x, lower is faster)")
     lines.append("")
-    lines.append("| Scope | Cases | C | Rust | Zig | Goose | Dewdrop |")
-    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| Scope | Cases | " + " | ".join(LANG_LABELS[l] for l in ALL_LANGS) + " |")
+    lines.append("| --- | ---: | " + " | ".join("---:" for _ in ALL_LANGS) + " |")
 
     def add_geomean_row(label: str, keys: list[tuple[str, str, str]]):
         ratios = {l: [] for l in langs}
-        valid = 0
+        c_valid = 0
         for k in keys:
             row = table[k]
             if "c" not in row or row["c"]["median_ns"] <= 0:
                 continue
+            c_valid += 1
             c_ns = row["c"]["median_ns"]
-            if all(l in row and row[l]["median_ns"] > 0 for l in langs):
-                valid += 1
-                for l in langs:
+            c_chk = row["c"]["checksum"]
+            for l in langs:
+                if l in row and row[l]["median_ns"] > 0 and row[l]["checksum"] == c_chk:
                     ratios[l].append(row[l]["median_ns"] / c_ns)
-        if valid == 0:
+        if c_valid == 0:
             return
         cols = [f"{geomean(ratios[l]):.2f}x" if l in ratios and ratios[l] else "—" for l in ALL_LANGS]
-        lines.append(f"| {label} | {valid} | {cols[0]} | {cols[1]} | {cols[2]} | {cols[3]} | {cols[4]} |")
+        lines.append(f"| {label} | {c_valid} | " + " | ".join(cols) + " |")
 
     add_geomean_row("**All benchmarks**", order)
     add_geomean_row("Idiomatic / Stdlib", [k for k in order if k[2] in ("idiomatic", "stdlib")])
@@ -516,7 +636,13 @@ def generate_markdown(data: dict) -> str:
         add_geomean_row(suite["title"], [k for k in order if k[0] == suite["id"]])
 
     # Compile time & binary size summary
-    lines.extend(["", "## Build Speed & Static Binary Size", "", "| Suite | C Build / Size | Rust Build / Size | Zig Build / Size | Goose Build / Size | Dewdrop Build / Size |", "| --- | --- | --- | --- | --- | --- |"])
+    lines.extend([
+        "",
+        "## Build Speed & Static Binary Size",
+        "",
+        "| Suite | " + " | ".join(f"{LANG_LABELS[l]} Build / Size" for l in ALL_LANGS) + " |",
+        "| --- | " + " | ".join("---" for _ in ALL_LANGS) + " |",
+    ])
     for suite in suites:
         sid = suite["id"]
         cells = []
@@ -538,8 +664,8 @@ def generate_markdown(data: dict) -> str:
             "",
             f"## {suite['title']} (`{sid}`)",
             "",
-            "| Benchmark | Variant | C | Rust | Zig | Goose | Dewdrop | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Benchmark | Variant | C | Rust | Zig | Goose | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Dew C |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
         for _, name, variant in suite_keys:
             row = table[(sid, name, variant)]
@@ -548,17 +674,20 @@ def generate_markdown(data: dict) -> str:
             z_ns = row.get("zig", {}).get("median_ns", 0)
             g_ns = row.get("goose", {}).get("median_ns", 0)
             d_ns = row.get("dew", {}).get("median_ns", 0)
+            dc_ns = row.get("dew_cc", {}).get("median_ns", 0)
             dc = f"{d_ns / c_ns:.2f}x" if c_ns and d_ns else "—"
             dr = f"{d_ns / r_ns:.2f}x" if r_ns and d_ns else "—"
             dz = f"{d_ns / z_ns:.2f}x" if z_ns and d_ns else "—"
             dg = f"{d_ns / g_ns:.2f}x" if g_ns and d_ns else "—"
+            ddc = f"{d_ns / dc_ns:.2f}x" if dc_ns and d_ns else "—"
             lines.append(
                 f"| `{name}` | `{variant}` | "
                 f"{fmt_time(c_ns) if c_ns else '—'} | "
                 f"{fmt_time(r_ns) if r_ns else '—'} | "
                 f"{fmt_time(z_ns) if z_ns else '—'} | "
                 f"{fmt_time(g_ns) if g_ns else '—'} | "
-                f"{fmt_time(d_ns) if d_ns else '—'} | {dc} | {dr} | {dz} | {dg} |"
+                f"{fmt_time(d_ns) if d_ns else '—'} | "
+                f"{fmt_time(dc_ns) if dc_ns else '—'} | {dc} | {dr} | {dz} | {dg} | {ddc} |"
             )
 
     # Checksum status
@@ -586,7 +715,7 @@ def generate_html_report(data: dict) -> str:
   .meta-line {{ font-size: 12px; color: var(--muted-foreground); display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }}
   .legend {{ display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; align-items: center; }}
   .dot {{ width: 10px; height: 10px; border-radius: 2px; display: inline-block; margin-right: 5px; vertical-align: middle; }}
-  .kpis {{ display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }}
+  .kpis {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }}
   .kpi {{ background: var(--card); border: 1px solid var(--border); border-radius: var(--radius, 8px); padding: 12px 14px; }}
   .kpi .lbl {{ font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }}
   .kpi .val {{ font-size: 22px; font-weight: 700; margin-top: 2px; font-family: var(--font-mono, ui-monospace, monospace); }}
@@ -637,8 +766,8 @@ def generate_html_report(data: dict) -> str:
 </div>
 <script>
 const DATA = {payload};
-const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', dew: 'var(--chart-2)' }};
-const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', dew: 'Dew' }};
+const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
+const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', dew: 'Dew', dew_cc: 'Dew C' }};
 const LANGS = DATA.meta.languages;
 
 function geomean(arr) {{
@@ -674,8 +803,11 @@ function ratiosFor(keys) {{
   for (const k of keys) {{
     const row = table[k].langs;
     if (!row.c || !row.c.median_ns) continue;
-    if (!LANGS.every(l => row[l] && row[l].median_ns > 0)) continue;
-    for (const l of LANGS) out[l].push(row[l].median_ns / row.c.median_ns);
+    for (const l of LANGS) {{
+      if (row[l] && row[l].median_ns > 0 && row[l].checksum === row.c.checksum) {{
+        out[l].push(row[l].median_ns / row.c.median_ns);
+      }}
+    }}
   }}
   return Object.fromEntries(LANGS.map(l => [l, geomean(out[l])]));
 }}
@@ -797,6 +929,7 @@ def run_remote_suites(
     selected_suites: list[dict],
     selected_langs: list[str],
     binaries: dict[tuple[str, str], Path],
+    allow_failures: bool = False,
 ) -> tuple[dict[str, dict[str, list[dict]]], str]:
     tar_cmd = ["tar", "-czf", "-"]
     run_entries = []
@@ -813,29 +946,27 @@ def run_remote_suites(
     run_lines = []
     for lang, sid, rel in run_entries:
         run_lines.append(f'echo "BEGIN {lang} {sid}"')
-        if cpu is not None:
-            run_lines.append(f'run_pinned ./{rel}')
+        inv = f'run_pinned ./{rel}' if cpu is not None else f'./{rel}'
+        if allow_failures:
+            run_lines.append(f'{inv} || echo "RUN_ERR {lang} {sid} $?"')
         else:
-            run_lines.append(f'./{rel}')
+            run_lines.append(inv)
         run_lines.append(f'echo "END {lang} {sid}"')
 
     cpu_idx = cpu if cpu is not None else 0
     pin_candidates = " ".join(str(c) for c in dict.fromkeys([cpu_idx, 7, 6, 5, 4]))
-    remote_script = f"""
-set -e
+    set_flag = "set -u" if allow_failures else "set -e"
+    remote_script = f"""{set_flag}
 run_pinned() {{
     for _c in {pin_candidates}; do
         if taskset -c "$_c" true 2>/dev/null; then
             taskset -c "$_c" "$@" && return 0
+            return $?
         fi
     done
     "$@"
 }}
 WORK="${{TMPDIR:-/tmp}}/dewdrop-corpus"
-rm -rf "$WORK"
-mkdir -p "$WORK"
-cd "$WORK"
-tar -xzf -
 OLD_GOV=$(cat /sys/devices/system/cpu/cpu{cpu_idx}/cpufreq/scaling_governor 2>/dev/null || echo schedutil)
 cleanup() {{
     for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do [ -w "$g" ] && echo "$OLD_GOV" > "$g" 2>/dev/null || true; done
@@ -848,12 +979,18 @@ FREQ=$(cat /sys/devices/system/cpu/cpu{cpu_idx}/cpufreq/scaling_cur_freq 2>/dev/
 echo "REMOTE_CPU $MODEL (${{FREQ}} kHz)"
 {chr(10).join(run_lines)}
 """
+    stage_root = next(iter(binaries.values())).parent.parent
+    run_sh = stage_root / "_remote_run.sh"
+    run_sh.write_text(remote_script, encoding="utf-8")
+    tar_cmd.extend(["-C", str(stage_root), "_remote_run.sh"])
+
+    bootstrap_cmd = 'WORK="${TMPDIR:-/tmp}/dewdrop-corpus"; rm -rf "$WORK" && mkdir -p "$WORK" && cd "$WORK" && tar -xzf - && sh ./_remote_run.sh'
     ssh_cmd = ["ssh", "-o", "ServerAliveInterval=15", "-o", "BatchMode=yes"]
     if ssh_port is not None:
         ssh_cmd.extend(["-p", str(ssh_port)])
     if ssh_key:
         ssh_cmd.extend(["-i", ssh_key, "-o", "IdentitiesOnly=yes"])
-    ssh_cmd.extend([ssh_host, remote_script])
+    ssh_cmd.extend([ssh_host, bootstrap_cmd])
 
     p1 = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE)
     p2 = subprocess.Popen(ssh_cmd, stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
@@ -874,6 +1011,9 @@ echo "REMOTE_CPU $MODEL (${{FREQ}} kHz)"
         if line.startswith("REMOTE_CPU "):
             remote_cpu = line[len("REMOTE_CPU "):].strip()
             print(f"  [{ssh_host}] {remote_cpu}", flush=True)
+        elif line.startswith("RUN_ERR "):
+            _, elang, esid, erc = line.split()
+            print(f"  [{ssh_host}] [RUN ERR] {elang:6s} {esid}: rc={erc}", file=sys.stderr, flush=True)
         elif line.startswith("BEGIN "):
             _, cur_lang, cur_sid = line.split()
             cur_buf = []
@@ -881,7 +1021,7 @@ echo "REMOTE_CPU $MODEL (${{FREQ}} kHz)"
             assert cur_lang is not None and cur_sid is not None
             rows = parse_results("\n".join(cur_buf))
             runs[cur_lang][cur_sid] = rows
-            print(f"  [{ssh_host}] {cur_lang:5s} {cur_sid}: {len(rows)} cases", flush=True)
+            print(f"  [{ssh_host}] {cur_lang:6s} {cur_sid}: {len(rows)} cases", flush=True)
             cur_lang = None
             cur_sid = None
         elif cur_lang is not None:
@@ -894,16 +1034,168 @@ echo "REMOTE_CPU $MODEL (${{FREQ}} kHz)"
     return runs, remote_cpu
 
 
+def run_remote_macos_suites(
+    ssh_host: str,
+    ssh_key: str | None,
+    ssh_port: int | None,
+    selected_suites: list[dict],
+    selected_langs: list[str],
+    binaries: dict[tuple[str, str], Path],
+    host_compile_ms: dict[tuple[str, str], float],
+    allow_failures: bool = False,
+) -> tuple[dict[str, dict[str, list[dict]]], str, str, dict[str, dict[str, dict]]]:
+    stage = BUILD_DIR / "macos-aarch64"
+    tar_cmd = ["tar", "-czf", "-"]
+    suite_ids = [s["id"] for s in selected_suites]
+
+    if "rust" in selected_langs:
+        rust_src_dir = stage / "rust_src"
+        if rust_src_dir.exists():
+            shutil.rmtree(rust_src_dir)
+        shutil.copytree(BENCH_DIR / "rust", rust_src_dir)
+        tar_cmd.extend(["-C", str(stage), "rust_src"])
+
+    for lang in selected_langs:
+        if lang == "rust":
+            continue
+        for sid in suite_ids:
+            art = binaries[(lang, sid)]
+            rel = f"{lang}/{art.name}"
+            tar_cmd.extend(["-C", str(art.parent.parent), rel])
+
+    build_lines = [
+        'CPU_BRAND=$(sysctl -n machdep.cpu.brand_string)',
+        'OS_VER=$(sw_vers -productVersion)',
+        'echo "REMOTE_CPU $CPU_BRAND (macOS $OS_VER arm64)"',
+        'SDK=$(xcrun --sdk macosx --show-sdk-path)',
+        'RUSTC_BIN=$(command -v rustc || echo "$HOME/.cargo/bin/rustc")',
+        'if [ -x "$RUSTC_BIN" ]; then echo "REMOTE_RUST $("$RUSTC_BIN" --version | head -n 1)"; fi',
+        'mkdir -p rust',
+    ]
+    for lang in ("c", "zig", "goose"):
+        if lang in selected_langs:
+            build_lines.append(f'chmod +x {lang}/*')
+
+    for sid in suite_ids:
+        for obj_lang in ("dew", "dew_cc"):
+            if obj_lang in selected_langs:
+                build_lines.append(
+                    f'python3 -c \'import subprocess, time, os, sys; '
+                    f't0=time.perf_counter(); '
+                    f'objs=sorted(os.listdir("{obj_lang}/{sid}.objects")); '
+                    f'cmd=["clang","--target=arm64-apple-macos12","-isysroot",sys.argv[1],"-nostdlib",*[f"{obj_lang}/{sid}.objects/{{o}}" for o in objs if o.endswith(".obj")],"-lSystem","-o","{obj_lang}/{sid}"]; '
+                    f'subprocess.run(cmd, check=True); '
+                    f'ms=(time.perf_counter()-t0)*1000.0; '
+                    f'sz=os.path.getsize("{obj_lang}/{sid}"); '
+                    f'print(f"BUILD {obj_lang} {sid} {{ms:.2f}} {{sz}}", flush=True)\' "$SDK"'
+                )
+        if "rust" in selected_langs:
+            build_lines.append(
+                f'python3 -c \'import subprocess, time, os, sys; '
+                f't0=time.perf_counter(); '
+                f'cmd=[sys.argv[1],"--edition=2021","-C","opt-level=3","-C","lto=fat","-C","codegen-units=1","rust_src/{sid}.rs","-o","rust/{sid}"]; '
+                f'subprocess.run(cmd, check=True); '
+                f'ms=(time.perf_counter()-t0)*1000.0; '
+                f'sz=os.path.getsize("rust/{sid}"); '
+                f'print(f"BUILD rust {sid} {{ms:.2f}} {{sz}}", flush=True)\' "$RUSTC_BIN"'
+            )
+
+    run_lines = []
+    for index, sid in enumerate(suite_ids):
+        offset = index % len(selected_langs)
+        ordered = selected_langs[offset:] + selected_langs[:offset]
+        for lang in ordered:
+            run_lines.append(f'echo "BEGIN {lang} {sid}"')
+            if allow_failures:
+                run_lines.append(f'./{lang}/{sid} || echo "RUN_ERR {lang} {sid} $?"')
+            else:
+                run_lines.append(f'./{lang}/{sid}')
+            run_lines.append(f'echo "END {lang} {sid}"')
+
+    set_flag = "set -u" if allow_failures else "set -euo pipefail"
+    remote_script = f"""
+{set_flag}
+WORK=$(mktemp -d /tmp/dewdrop-macos-bench.XXXXXX)
+cleanup() {{ rm -rf "$WORK"; }}
+trap cleanup EXIT
+cd "$WORK"
+tar -xzf -
+{chr(10).join(build_lines)}
+{chr(10).join(run_lines)}
+"""
+    ssh_cmd = ["ssh", "-o", "ServerAliveInterval=15", "-o", "BatchMode=yes"]
+    if ssh_port is not None:
+        ssh_cmd.extend(["-p", str(ssh_port)])
+    if ssh_key:
+        ssh_cmd.extend(["-i", ssh_key, "-o", "IdentitiesOnly=yes"])
+    ssh_cmd.extend([ssh_host, remote_script])
+
+    p1 = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE)
+    p2 = subprocess.Popen(ssh_cmd, stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    assert p1.stdout is not None and p2.stdout is not None
+    p1.stdout.close()
+
+    runs: dict[str, dict[str, list[dict]]] = {l: {} for l in selected_langs}
+    remote_builds: dict[str, dict[str, dict]] = {l: {} for l in selected_langs}
+    remote_cpu = ssh_host
+    remote_rust = "unknown"
+    cur_lang = None
+    cur_sid = None
+    cur_buf: list[str] = []
+    tail_lines: list[str] = []
+    for raw_line in p2.stdout:
+        line = raw_line.rstrip("\r\n")
+        tail_lines.append(line)
+        if len(tail_lines) > 40:
+            tail_lines.pop(0)
+        if line.startswith("REMOTE_CPU "):
+            remote_cpu = line[len("REMOTE_CPU "):].strip()
+            print(f"  [{ssh_host}] {remote_cpu}", flush=True)
+        elif line.startswith("REMOTE_RUST "):
+            remote_rust = line[len("REMOTE_RUST "):].strip()
+            print(f"  [{ssh_host}] {remote_rust}", flush=True)
+        elif line.startswith("BUILD "):
+            _, blang, bsid, bms, bsz = line.split()
+            tot_ms = float(bms) + host_compile_ms.get((blang, bsid), 0.0)
+            sz_val = int(bsz)
+            remote_builds[blang][bsid] = {"compile_ms": round(tot_ms, 2), "binary_bytes": sz_val}
+            print(f"  [{ssh_host}] [BUILD] {blang:6s} {bsid}: {tot_ms:7.1f} ms | {sz_val / 1024:7.1f} KiB", flush=True)
+        elif line.startswith("RUN_ERR "):
+            _, elang, esid, erc = line.split()
+            print(f"  [{ssh_host}] [RUN ERR] {elang:6s} {esid}: rc={erc}", file=sys.stderr, flush=True)
+        elif line.startswith("BEGIN "):
+            _, cur_lang, cur_sid = line.split()
+            cur_buf = []
+        elif line.startswith("END "):
+            assert cur_lang is not None and cur_sid is not None
+            rows = parse_results("\n".join(cur_buf))
+            runs[cur_lang][cur_sid] = rows
+            print(f"  [{ssh_host}] {cur_lang:6s} {cur_sid}: {len(rows)} cases", flush=True)
+            cur_lang = None
+            cur_sid = None
+        elif cur_lang is not None:
+            cur_buf.append(line)
+    err = p2.stderr.read() if p2.stderr else ""
+    p2.wait()
+    p1.wait()
+    if p2.returncode != 0:
+        raise RuntimeError(f"Remote macOS execution on {ssh_host} failed ({p2.returncode}):\n{err}\n" + "\n".join(tail_lines))
+    return runs, remote_cpu, remote_rust, remote_builds
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Build, verify, and run Dewdrop vs C vs Rust vs Zig vs Goose benchmarks.")
+    parser = argparse.ArgumentParser(description="Build, verify, and run Dewdrop vs C vs Rust vs Zig vs Goose vs Dewdrop C benchmarks.")
     parser.add_argument("--suite", action="append", choices=[s["id"] for s in SUITES], help="Filter suite IDs (e.g. 01_float_sci)")
     parser.add_argument("--lang", action="append", choices=ALL_LANGS, help="Filter languages")
-    parser.add_argument("--target", choices=["x86_64", "aarch64", "riscv64"], default="x86_64", help="Target architecture (default: x86_64)")
+    parser.add_argument("--target", choices=["x86_64", "aarch64", "macos-aarch64", "riscv64"], default="x86_64", help="Target architecture/platform (default: x86_64)")
     parser.add_argument("--remote", default=None, help="Run compiled binaries over SSH on this remote host (e.g. root@visionfive2)")
     parser.add_argument("--ssh-key", default=None, help="SSH identity file for --remote")
     parser.add_argument("--ssh-port", type=int, default=None, help="SSH port for --remote (e.g. 8022 for Termux)")
+    parser.add_argument("--cpu-label", default=None, help="Optional human-readable CPU label override for reports")
     parser.add_argument("--build-only", action="store_true", help="Only compile suites without running")
-    parser.add_argument("--no-report", action="store_true", help="Skip writing RESULTS.md and report.html")
+    parser.add_argument("--no-report", action="store_true", help="Skip writing RESULTS*.md and report*.html")
+    parser.add_argument("--write-report", action="store_true", help="Write target RESULTS*.md and report*.html even for non-x86_64 targets")
+    parser.add_argument("--allow-checksum-warnings", action="store_true", help="Record warnings and write reports instead of exiting before report generation")
     parser.add_argument("--cpu", type=int, help="Pin timed runs to this Linux logical CPU and rotate language order per suite")
     args = parser.parse_args()
     run_prefix = []
@@ -932,7 +1224,7 @@ def main():
             "target": args.target,
             "cpu": get_cpu_model(),
             "timing_cpu": args.cpu,
-            "c_version": get_tool_version([ZIG, "cc", "--version"]) if args.target in ("riscv64", "aarch64") else get_tool_version([CLANG, "--version"]),
+            "c_version": get_tool_version([ZIG, "cc", "--version"]) if args.target in ("riscv64", "aarch64", "macos-aarch64") else get_tool_version([CLANG, "--version"]),
             "rust_version": get_tool_version([RUSTC, "--version"]),
             "zig_version": get_tool_version([ZIG, "version"]),
             "goose_version": goose_version,
@@ -945,11 +1237,16 @@ def main():
     }
 
     binaries: dict[tuple[str, str], Path] = {}
+    host_compile_ms: dict[tuple[str, str], float] = {}
+    is_remote_macos = args.target == "macos-aarch64" and bool(args.remote)
 
     for suite in selected_suites:
         sid = suite["id"]
         print(f"\n=== Building suite: {sid} ({suite['title']}) [target={args.target}] ===", flush=True)
         for lang in selected_langs:
+            if is_remote_macos and lang == "rust":
+                print(f"  [DEFER] {lang:6s}: will compile natively on {args.remote}", flush=True)
+                continue
             try:
                 if lang == "c":
                     exe, ms, sz = build_c(sid, args.target)
@@ -959,27 +1256,47 @@ def main():
                     exe, ms, sz = build_zig(sid, args.target)
                 elif lang == "goose":
                     exe, ms, sz = build_goose(sid, args.target)
+                elif lang == "dew_cc":
+                    exe, ms, sz = build_dew_cc(sid, args.target)
                 else:
                     exe, ms, sz = build_dew(sid, suite["dew_stdlib"], args.target)
                 binaries[(lang, sid)] = exe
+                host_compile_ms[(lang, sid)] = ms
                 results["builds"][lang][sid] = {"compile_ms": round(ms, 2), "binary_bytes": sz}
-                print(f"  [OK] {lang:5s}: {ms:7.1f} ms | {sz / 1024:7.1f} KiB -> {exe.relative_to(ROOT)}", flush=True)
+                sz_str = f"{sz / 1024:7.1f} KiB" if sz > 0 else "  (objects)"
+                print(f"  [OK] {lang:6s}: {ms:7.1f} ms | {sz_str} -> {exe.relative_to(ROOT)}", flush=True)
             except Exception as exc:
-                print(f"  [FAIL] {lang:5s}: {exc}", file=sys.stderr, flush=True)
+                print(f"  [FAIL] {lang:6s}: {exc}", file=sys.stderr, flush=True)
                 sys.exit(1)
 
     if args.build_only:
         print("\nBuild-only succeeded.")
         return
 
-    if args.remote:
-        print(f"\n=== Running {len(selected_suites)} suites x {len(selected_langs)} langs on {args.remote} ===", flush=True)
-        remote_runs, remote_cpu = run_remote_suites(
-            args.remote, args.ssh_key, args.ssh_port, args.cpu, selected_suites, selected_langs, binaries
+    if is_remote_macos:
+        print(f"\n=== Linking & running {len(selected_suites)} suites x {len(selected_langs)} langs on {args.remote} ===", flush=True)
+        remote_runs, remote_cpu, remote_rust, remote_builds = run_remote_macos_suites(
+            args.remote, args.ssh_key, args.ssh_port, selected_suites, selected_langs,
+            binaries, host_compile_ms, allow_failures=args.allow_checksum_warnings,
         )
         results["runs"] = remote_runs
-        results["meta"]["cpu"] = remote_cpu
+        results["meta"]["cpu"] = args.cpu_label or remote_cpu
+        if remote_rust != "unknown":
+            results["meta"]["rust_version"] = remote_rust
+        for blang, bmap in remote_builds.items():
+            for bsid, binfo in bmap.items():
+                results["builds"][blang][bsid] = binfo
+    elif args.remote:
+        print(f"\n=== Running {len(selected_suites)} suites x {len(selected_langs)} langs on {args.remote} ===", flush=True)
+        remote_runs, remote_cpu = run_remote_suites(
+            args.remote, args.ssh_key, args.ssh_port, args.cpu, selected_suites, selected_langs,
+            binaries, allow_failures=args.allow_checksum_warnings,
+        )
+        results["runs"] = remote_runs
+        results["meta"]["cpu"] = args.cpu_label or remote_cpu
     else:
+        if args.cpu_label:
+            results["meta"]["cpu"] = args.cpu_label
         for index, suite in enumerate(selected_suites):
             sid = suite["id"]
             print(f"\n=== Running suite: {sid} ===", flush=True)
@@ -989,10 +1306,11 @@ def main():
                 rc, out, err, wall_ms = run_cmd([*run_prefix, str(exe)])
                 if rc != 0:
                     print(f"  [RUN FAIL] {lang} {sid} (rc={rc}):\n{out}\n{err}", file=sys.stderr)
-                    sys.exit(1)
+                    if not args.allow_checksum_warnings:
+                        sys.exit(1)
                 rows = parse_results(out)
                 results["runs"][lang][sid] = rows
-                print(f"  {lang:5s} ({wall_ms/1000:.2f}s wall): {len(rows)} cases", flush=True)
+                print(f"  {lang:6s} ({wall_ms/1000:.2f}s wall): {len(rows)} cases", flush=True)
                 for r in rows:
                     print(
                         f"    {r['name']:20s} [{r['variant']:9s}] chk={r['checksum']:<20d} "
@@ -1018,20 +1336,24 @@ def main():
         suite_ids = "+".join(s["id"].split("_", 1)[0] for s in selected_suites)
         report_dir = BUILD_DIR / "filtered" / args.target / "+".join(selected_langs) / suite_ids
         report_dir.mkdir(parents=True, exist_ok=True)
-    json_path = report_dir / (f"results_{args.target}.json" if args.target != "x86_64" else "results.json")
+    target_slug = args.target.replace("-", "_")
+    json_path = report_dir / (f"results_{target_slug}.json" if args.target != "x86_64" else "results.json")
     json_path.write_text(json.dumps(results, indent=2))
     print(f"\nSaved JSON results to {json_path.relative_to(ROOT)}", flush=True)
 
-    if warnings:
-        sys.exit(1)
-
-    if not args.no_report and args.target == "x86_64":
-        md_path = (report_dir if filtered else BENCH_DIR) / "RESULTS.md"
+    should_report = not args.no_report and (args.target == "x86_64" or args.write_report)
+    if should_report and (not warnings or args.allow_checksum_warnings):
+        md_name = REPORT_MD_BY_TARGET.get(args.target, f"RESULTS_{target_slug.upper()}.md")
+        md_path = (report_dir if filtered else BENCH_DIR) / md_name
         md_path.write_text(generate_markdown(results))
-        html_path = report_dir / "report.html"
+        html_name = "report.html" if args.target == "x86_64" else f"report_{target_slug}.html"
+        html_path = report_dir / html_name
         html_path.write_text(generate_html_report(results))
         print(f"Saved Markdown report to {md_path.relative_to(ROOT)}", flush=True)
         print(f"Saved HTML report to {html_path.relative_to(ROOT)}", flush=True)
+
+    if warnings and not args.allow_checksum_warnings:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

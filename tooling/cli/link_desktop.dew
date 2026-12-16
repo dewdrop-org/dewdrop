@@ -53,6 +53,11 @@ fn ld_quote_asm_sym(name: &Array<U8>, off: U32, len: U32, is_macos: Bool, out: &
     true
 }
 
+fn ld_write_arm_xreg(out: &Array<U8>, reg: U32) -> Unit {
+    let _ = bp_write_u8(out, b'x');
+    let _ = append_u32_decimal(out, reg);
+}
+
 fn ld_x64_reg_by_idx(idx: U32) -> String {
     if idx == 0u32 { return "%rax"; }
     if idx == 1u32 { return "%rcx"; }
@@ -224,14 +229,23 @@ fn ld_emit_one_code_section(
                 let _ = bp_write_bytes(&inst_buf, &sym_name);
                 p_point = offset;
                 p_width = 4u32;
-            } else if kind == 275u32 && (i0 == 0u8 || i0 == 1u8) && i1 == 0u8 && i2 == 0u8 && i3 == 144u8 {
-                let _ = bp_write_str(&inst_buf, if i0 == 0u8 { "adrp x0, " } else { "adrp x1, " });
+            } else if kind == 275u32 && i0 < 31u8 && i1 == 0u8 && i2 == 0u8 && i3 == 144u8 {
+                let _ = bp_write_str(&inst_buf, "adrp ");
+                ld_write_arm_xreg(&inst_buf, u32_from_u8(i0));
+                let _ = bp_write_str(&inst_buf, ", ");
                 let _ = bp_write_bytes(&inst_buf, &expr_buf);
                 if is_macos { let _ = bp_write_str(&inst_buf, "@PAGE"); }
                 p_point = offset;
                 p_width = 4u32;
-            } else if kind == 277u32 && (i0 == 0u8 || i0 == 33u8) && i1 == 0u8 && i2 == 0u8 && i3 == 145u8 {
-                let _ = bp_write_str(&inst_buf, if i0 == 0u8 { "add x0, x0, " } else { "add x1, x1, " });
+            } else if kind == 277u32 && (i1 & 252u8) == 0u8 && i2 == 0u8 && i3 == 145u8 {
+                let rd = u32_from_u8(i0 & 31u8);
+                let rn = u32_from_u8(i0 >> 5u8) | (u32_from_u8(i1 & 3u8) << 3u32);
+                if rd >= 31u32 || rn >= 31u32 { return false; }
+                let _ = bp_write_str(&inst_buf, "add ");
+                ld_write_arm_xreg(&inst_buf, rd);
+                let _ = bp_write_str(&inst_buf, ", ");
+                ld_write_arm_xreg(&inst_buf, rn);
+                let _ = bp_write_str(&inst_buf, ", ");
                 if is_macos {
                     let _ = bp_write_bytes(&inst_buf, &expr_buf);
                     let _ = bp_write_str(&inst_buf, "@PAGEOFF");
@@ -954,10 +968,17 @@ pub fn ld_translate_elf_to_asm(
     // Emit static data/rodata/bss sections (SHF_ALLOC && !SHF_EXECINSTR)
     let d_pcs: Array<U32> = [];
     let d_meta: Array<U32> = [];
+    let dr_off: Array<U32> = [];
+    let dr_sym: Array<U32> = [];
+    let dr_add: Array<I64> = [];
+    let dr_sym_buf: Array<U8> = [];
+    let dr_expr_buf: Array<U8> = [];
     var di_emit = 0u32;
     while di_emit < ndata {
         let dshndx = data_secs[di_emit];
         let de = shoff + dshndx * 64u32;
+        let d_nm_off = bp_read_u32_le(elf, de);
+        let d_nm_len = ld_cstr_len(&shstr, d_nm_off);
         let d_type = bp_read_u32_le(elf, de + 4u32);
         let d_flags = bp_read_u64_le(elf, de + 8u32);
         let doff64 = bp_read_u64_le(elf, de + 24u32);
@@ -968,6 +989,74 @@ pub fn ld_translate_elf_to_asm(
         let dsz = u32_low(dsz64);
         let is_nobits = d_type == 8u32;
         if !is_nobits && (doff > elf.length || dsz > elf.length - doff) { return false; }
+
+        // Gather and sort any 64-bit relocations targeting this data section (.rela.<name>)
+        dr_off.clear();
+        dr_sym.clear();
+        dr_add.clear();
+        if !is_nobits {
+            bp_clear(&rela_name);
+            let _ = bp_write_str(&rela_name, ".rela");
+            let _ = bp_write_slice(&rela_name, &shstr, d_nm_off, d_nm_len);
+            var drsi = 0u32;
+            while drsi < e_shnum {
+                let dre = shoff + drsi * 64u32;
+                let drnm = bp_read_u32_le(elf, dre);
+                let drnl = ld_cstr_len(&shstr, drnm);
+                if drnl == rela_name.length {
+                    var deq = true;
+                    var drk = 0u32;
+                    while drk < drnl {
+                        if shstr[drnm + drk] != rela_name[drk] { deq = false; break; }
+                        drk = drk + 1u32;
+                    }
+                    if deq {
+                        let dro64 = bp_read_u64_le(elf, dre + 24u32);
+                        let drs64 = bp_read_u64_le(elf, dre + 32u32);
+                        if u32_high(dro64) != 0u32 || u32_high(drs64) != 0u32 { return false; }
+                        let dro = u32_low(dro64);
+                        let drs = u32_low(drs64);
+                        if dro > elf.length || drs > elf.length - dro { return false; }
+                        let abs64_kind = if machine == 183u32 { 257u32 } else { 1u32 };
+                        var rpos = 0u32;
+                        while rpos + 24u32 <= drs {
+                            let roff64 = bp_read_u64_le(elf, dro + rpos);
+                            let rinfo64 = bp_read_u64_le(elf, dro + rpos + 8u32);
+                            let radd = reinterpret::<I64>(bp_read_u64_le(elf, dro + rpos + 16u32));
+                            let rkind = u32_low(rinfo64);
+                            let rsym = u32_high(rinfo64);
+                            if rkind != abs64_kind || u32_high(roff64) != 0u32 { return false; }
+                            let ro32 = u32_low(roff64);
+                            if ro32 + 8u32 > dsz { return false; }
+                            dr_off.push(ro32);
+                            dr_sym.push(rsym);
+                            dr_add.push(radd);
+                            rpos = rpos + 24u32;
+                        }
+                        break;
+                    }
+                }
+                drsi = drsi + 1u32;
+            }
+            var rsort_i = 1u32;
+            while rsort_i < dr_off.length {
+                let ko = dr_off[rsort_i];
+                let ks = dr_sym[rsort_i];
+                let ka = dr_add[rsort_i];
+                var rsort_j = rsort_i;
+                while rsort_j > 0u32 && dr_off[rsort_j - 1u32] > ko {
+                    dr_off[rsort_j] = dr_off[rsort_j - 1u32];
+                    dr_sym[rsort_j] = dr_sym[rsort_j - 1u32];
+                    dr_add[rsort_j] = dr_add[rsort_j - 1u32];
+                    rsort_j = rsort_j - 1u32;
+                }
+                dr_off[rsort_j] = ko;
+                dr_sym[rsort_j] = ks;
+                dr_add[rsort_j] = ka;
+                rsort_i = rsort_i + 1u32;
+            }
+        }
+
         if is_nobits {
             let _ = bp_write_str(out_asm, if is_macos { ".section __DATA,__bss\n" } else { ".section .bss,\"bw\"\n" });
         } else if (d_flags & 1u64) == 0u64 {
@@ -1021,6 +1110,7 @@ pub fn ld_translate_elf_to_asm(
         }
         var dpos = 0u32;
         var dli = 0u32;
+        var dri = 0u32;
         while dpos <= dsz {
             while dli < d_pcs.length && d_pcs[dli] == dpos {
                 let _ = bp_write_slice(out_asm, &data_lbl_pool, d_meta[dli * 2u32], d_meta[dli * 2u32 + 1u32]);
@@ -1028,8 +1118,29 @@ pub fn ld_translate_elf_to_asm(
                 dli = dli + 1u32;
             }
             if dpos == dsz { break; }
+            if !is_nobits && dri < dr_off.length && dr_off[dri] == dpos {
+                let sym_idx = dr_sym[dri];
+                bp_clear(&dr_sym_buf);
+                if sym_idx * 2u32 + 1u32 < def_meta.length && def_meta[sym_idx * 2u32 + 1u32] > 0u32 {
+                    let _ = bp_write_slice(&dr_sym_buf, &def_pool, def_meta[sym_idx * 2u32], def_meta[sym_idx * 2u32 + 1u32]);
+                } else {
+                    if sym_idx * 24u32 + 24u32 > symtab.length { return false; }
+                    let st_name = bp_read_u32_le(&symtab, sym_idx * 24u32);
+                    let slen = ld_cstr_len(&strtab, st_name);
+                    if !ld_quote_asm_sym(&strtab, st_name, slen, is_macos, &dr_sym_buf) { return false; }
+                }
+                bp_clear(&dr_expr_buf);
+                ld_append_sym_plus_i64(&dr_expr_buf, &dr_sym_buf, dr_add[dri]);
+                let _ = bp_write_str(out_asm, ".quad ");
+                let _ = bp_write_bytes(out_asm, &dr_expr_buf);
+                let _ = bp_write_u8(out_asm, 10u8);
+                dpos = dpos + 8u32;
+                dri = dri + 1u32;
+                continue;
+            }
             var dnext = dsz;
             if dli < d_pcs.length && d_pcs[dli] < dnext { dnext = d_pcs[dli]; }
+            if !is_nobits && dri < dr_off.length && dr_off[dri] < dnext { dnext = dr_off[dri]; }
             if is_nobits {
                 let _ = bp_write_str(out_asm, ".zero ");
                 let _ = append_u32_decimal(out_asm, dnext - dpos);
