@@ -1,10 +1,12 @@
-// Shared Tape IR Scalar Alloca Promotion (mem2reg) — Layer 20.
-// Promotes non-escaping uniform-type scalar OP_STACK_ALLOCA slots (1/2/4/8 bytes)
+// Shared Tape IR Scalar Alloca Promotion (mem2reg + Constant-Offset SROA)
+// and Layer-20 C-ABI Small-Function Tape IR Inliner.
+// Promotes non-escaping scalar OP_STACK_ALLOCA slots (1/2/4/8 bytes) AND
+// constant-offset aggregate/small-array allocas (<= 64 bytes, e.g. Vec3 or uint32_t x[16])
 // to pure SSA OP_PHI / OP_EDGE_MOVE form across all targets (x86-64, AArch64, RV64, Wasm32),
-// and merges single-predecessor fallthrough OP_EDGE latches (e.g. C99 `for` step blocks).
+// merges single-predecessor fallthrough OP_EDGE latches, and inlines small single-block C helpers.
 
 const M2R_MAX_PROM: U32 = 256
-const M2R_BIT_WORDS: U32 = 8
+const M2R_MAX_SROA_SZ: U32 = 64
 const M2R_TOK_PHI: U32 = 0x8000_0000
 const M2R_TOK_ZERO: U32 = 0xC000_0000
 const M2R_TOK_MASK: U32 = 0x3FFF_FFFF
@@ -18,23 +20,25 @@ fn mem2reg_type_bytes(ty: U32, is64: Bool) -> U32 {
     0u32
 }
 
-fn mem2reg_load_ok(flags: U32, ty: U32, sz: U32, is64: Bool) -> Bool {
-    if (flags & 0xFFFF_FFE0u32) != 0u32 { return false; }
+fn mem2reg_load_ok(flags: U32, ty: U32, is64: Bool) -> U32 {
+    if (flags & 0xFFFF_FFE0u32) != 0u32 { return 0u32; }
     let w = flags & 15u32;
     let sgn = (flags & 16u32) != 0u32;
-    if w != sz || mem2reg_type_bytes(ty, is64) != w { return false; }
-    if w == 1u32 { return if ty == TY_I8 { sgn } else { !sgn }; }
-    if w == 2u32 { return if ty == TY_I16 { sgn } else { !sgn }; }
-    true
+    if !(w == 1u32 || w == 2u32 || w == 4u32 || w == 8u32) { return 0u32; }
+    if mem2reg_type_bytes(ty, is64) != w { return 0u32; }
+    if w == 1u32 && (if ty == TY_I8 { !sgn } else { sgn }) { return 0u32; }
+    if w == 2u32 && (if ty == TY_I16 { !sgn } else { sgn }) { return 0u32; }
+    w
 }
 
-fn mem2reg_store_ok(flags: U32, val_row: U32, tape: Words, sz: U32, is64: Bool) -> Bool {
-    if flags != sz { return false; }
-    if val_row < TAPE_FIRST_ROW || val_row >= tape.length { return false; }
+fn mem2reg_store_ok(flags: U32, val_row: U32, tape: Words, is64: Bool) -> U32 {
+    let w = flags;
+    if !(w == 1u32 || w == 2u32 || w == 4u32 || w == 8u32) { return 0u32; }
+    if val_row < TAPE_FIRST_ROW || val_row >= tape.length { return 0u32; }
     let vty = tape[val_row + 6];
-    if mem2reg_type_bytes(vty, is64) != sz { return false; }
-    if sz < 4u32 && (tape[val_row] == OP_PARAM || tape[val_row] == OP_PARAM_U8) { return false; }
-    true
+    if mem2reg_type_bytes(vty, is64) != w { return 0u32; }
+    if w < 4u32 && (tape[val_row] == OP_PARAM || tape[val_row] == OP_PARAM_U8) { return 0u32; }
+    w
 }
 
 fn mem2reg_is_term(op: U32) -> Bool {
@@ -103,6 +107,51 @@ fn mem2reg_push_row(out: Words, is_orig: Words, op: U32, a: U32, b: U32, ty: U32
     nr
 }
 
+struct M2RSlots {
+    cand_bad: Words;
+    cand_slot_head: Words;
+    slot_off: Words;
+    slot_w: Words;
+    slot_ty: Words;
+    slot_next: Words;
+}
+
+// Find or register a scalar SROA slot `(id, off, w, ty)` on candidate alloca `id`.
+// Returns 1-based slot index on success, or 0 if incompatible/overlapping.
+fn mem2reg_touch_slot(slots: M2RSlots, id_off: U64, w_ty: U64) -> U32 {
+    let id = u32_low(id_off);
+    let off = u32_high(id_off);
+    let w = u32_low(w_ty);
+    let ty = u32_high(w_ty);
+    if slots.cand_bad[id] != 0u32 { return 0u32; }
+    var si = slots.cand_slot_head[id];
+    while si != 0u32 {
+        let s = si - 1u32;
+        let so = slots.slot_off[s];
+        let sw = slots.slot_w[s];
+        if so == off {
+            if sw != w || slots.slot_ty[s] != ty {
+                slots.cand_bad[id] = 1u32;
+                return 0u32;
+            }
+            return si;
+        }
+        // Check byte-range overlap: [off, off+w) vs [so, so+sw)
+        if off < so + sw && so < off + w {
+            slots.cand_bad[id] = 1u32;
+            return 0u32;
+        }
+        si = slots.slot_next[s];
+    }
+    let ns = slots.slot_off.length;
+    slots.slot_off.push(off);
+    slots.slot_w.push(w);
+    slots.slot_ty.push(ty);
+    slots.slot_next.push(slots.cand_slot_head[id]);
+    slots.cand_slot_head[id] = ns + 1u32;
+    ns + 1u32
+}
+
 fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words) -> U32 {
     if (tape[6] & TAPE_FLAG_MEMORY_EFFECT) == 0u32 { return result_in; }
     let end = tape.length;
@@ -110,16 +159,23 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
 
     let n_rows = row_index(end);
     let is64 = target_is_64bit(module);
+    let ptr_add_op = if is64 { OP_I64_ADD } else { OP_I32_ADD };
 
-    // Pass 1: Locate candidate OP_STACK_ALLOCA rows and bail if none (or OP_MATCH_TABLE present).
+    // Pass 1: Locate candidate OP_STACK_ALLOCA rows (size 1..64 bytes) and constant-offset
+    // pointer derivations `ptr_add(alloca_or_ptr, const_off)` for SROA.
     let cand_row: Array<U32> = [];
     let cand_sz: Array<U32> = [];
-    let cand_ty: Array<U32> = [];
-    let cand_bad: Array<U32> = [];
-    let cand_nloads: Array<U32> = [];
-    let cand_nstores: Array<U32> = [];
-    let alloca_id_buf: Array<U32> = [];
+    let cand_bad_buf: Array<U32> = [];
+    let cand_bad = &cand_bad_buf;
+    let cand_slot_head_buf: Array<U32> = [];
+    let cand_slot_head = &cand_slot_head_buf;
+    let cand_nacc: Array<U32> = [];
+    let alloca_id_buf: Array<U32> = []; // 1-based candidate alloca id for alloca OR derived ptr_add row
     let alloca_id = &alloca_id_buf;
+    let ptr_off_buf: Array<U32> = [];   // byte offset from base alloca (0 for alloca row itself)
+    let ptr_off = &ptr_off_buf;
+    let is_ptr_add_buf: Array<U32> = []; // 1 if row is a derived ptr_add(base, const_off)
+    let is_ptr_add = &is_ptr_add_buf;
     var has_any_alloca = false;
     var r = TAPE_FIRST_ROW;
     while r < end {
@@ -128,28 +184,79 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         if op == OP_STACK_ALLOCA {
             if !has_any_alloca {
                 append_zero_words(alloca_id, n_rows);
+                append_zero_words(ptr_off, n_rows);
+                append_zero_words(is_ptr_add, n_rows);
                 has_any_alloca = true;
             }
             let desc = tape[r + 1];
             let sz = module[desc + MOD_ALLOCA_SIZE];
+            let zinit = module[desc + MOD_ALLOCA_ZERO];
             let id = cand_row.length;
             cand_row.push(r);
             cand_sz.push(sz);
-            cand_ty.push(0u32);
-            cand_bad.push(if sz == 1u32 || sz == 2u32 || sz == 4u32 || sz == 8u32 { 0u32 } else { 1u32 });
-            cand_nloads.push(0u32);
-            cand_nstores.push(0u32);
+            cand_bad.push(if sz >= 1u32 && sz <= M2R_MAX_SROA_SZ && !(sz > 8u32 && zinit != 0u32) { 0u32 } else { 1u32 });
+            cand_slot_head.push(0u32);
+            cand_nacc.push(0u32);
             alloca_id[row_index(r)] = id + 1u32;
+        } else if has_any_alloca && op == ptr_add_op {
+            let l = unalias(tape, tape[r + 1]);
+            let rr = unalias(tape, tape[r + 2]);
+            var base = 0u32;
+            var kon = 0u32;
+            if l >= TAPE_FIRST_ROW && l < end && alloca_id[row_index(l)] != 0u32 &&
+                rr >= TAPE_FIRST_ROW && rr < end && tape[rr] == OP_CONST {
+                base = l;
+                kon = rr;
+            } else if rr >= TAPE_FIRST_ROW && rr < end && alloca_id[row_index(rr)] != 0u32 &&
+                l >= TAPE_FIRST_ROW && l < end && tape[l] == OP_CONST {
+                base = rr;
+                kon = l;
+            }
+            if base != 0u32 {
+                let aid = alloca_id[row_index(base)];
+                let id = aid - 1u32;
+                let kbits = constant_bits_at(tape, kon);
+                if u32_high(kbits) == 0u32 {
+                    let off = ptr_off[row_index(base)] + u32_low(kbits);
+                    if off < cand_sz[id] {
+                        let ri = row_index(r);
+                        alloca_id[ri] = aid;
+                        ptr_off[ri] = off;
+                        is_ptr_add[ri] = 1u32;
+                    }
+                }
+            }
         }
         r = r + TAPE_STRIDE;
     }
     if !has_any_alloca { return result_in; }
 
-    // Pass 2a: Validate OP_MEM_LOAD / OP_MEM_STORE accesses on candidate allocas,
-    // and mark their address OP_ARG_LINK rows as inspected.
+    // Pass 2a: Validate OP_MEM_LOAD / OP_MEM_STORE accesses on candidate allocas & derived ptr_adds.
+    let slot_off_buf: Array<U32> = [];
+    let slot_w_buf: Array<U32> = [];
+    let slot_ty_buf: Array<U32> = [];
+    let slot_next_buf: Array<U32> = [];
+    let slot_off = &slot_off_buf;
+    let slot_w = &slot_w_buf;
+    let slot_ty = &slot_ty_buf;
+    let slot_next = &slot_next_buf;
+
+    let slots_ctx = M2RSlots::{
+        cand_bad: cand_bad;
+        cand_slot_head: cand_slot_head;
+        slot_off: slot_off;
+        slot_w: slot_w;
+        slot_ty: slot_ty;
+        slot_next: slot_next;
+    };
+
     let safe_arg_buf: Array<U32> = [];
     let safe_arg = &safe_arg_buf;
+    let row_slot_buf: Array<U32> = []; // 1-based slot index for OP_MEM_LOAD / OP_MEM_STORE
+    let row_slot = &row_slot_buf;
     append_zero_words(safe_arg, n_rows);
+    append_zero_words(row_slot, n_rows);
+
     r = TAPE_FIRST_ROW;
     while r < end {
         let op = tape[r];
@@ -161,16 +268,17 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
                     let aid = alloca_id[row_index(addr)];
                     if aid != 0u32 {
                         let id = aid - 1u32;
+                        let off = ptr_off[row_index(addr)];
                         safe_arg[row_index(arg)] = 1u32;
                         let lty = tape[r + 6];
-                        if tape[arg + 2] != 0u32 || !mem2reg_load_ok(tape[r + 1], lty, cand_sz[id], is64) {
+                        let w = mem2reg_load_ok(tape[r + 1], lty, is64);
+                        if tape[arg + 2] != 0u32 || w == 0u32 || off + w > cand_sz[id] {
                             cand_bad[id] = 1u32;
-                        } else if cand_ty[id] == 0u32 {
-                            cand_ty[id] = lty;
-                        } else if cand_ty[id] != lty {
-                            cand_bad[id] = 1u32;
+                        } else {
+                            let si = mem2reg_touch_slot(slots_ctx, u32_pair(id, off), u32_pair(w, lty));
+                            row_slot[row_index(r)] = si;
                         }
-                        cand_nloads[id] = cand_nloads[id] + 1u32;
+                        cand_nacc[id] = cand_nacc[id] + 1u32;
                     }
                 }
             }
@@ -183,23 +291,21 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
                     let aid = alloca_id[row_index(addr)];
                     if aid != 0u32 {
                         let id = aid - 1u32;
+                        let off = ptr_off[row_index(addr)];
                         safe_arg[row_index(arg1)] = 1u32;
                         if arg2 < TAPE_FIRST_ROW || arg2 >= end || tape[arg2] != OP_ARG_LINK {
                             cand_bad[id] = 1u32;
                         } else {
                             let val = unalias(tape, tape[arg2 + 1]);
-                            if val == addr || !mem2reg_store_ok(tape[r + 1], val, tape, cand_sz[id], is64) {
+                            let w = mem2reg_store_ok(tape[r + 1], val, tape, is64);
+                            if val == addr || w == 0u32 || off + w > cand_sz[id] {
                                 cand_bad[id] = 1u32;
                             } else {
-                                let vty = tape[val + 6];
-                                if cand_ty[id] == 0u32 {
-                                    cand_ty[id] = vty;
-                                } else if cand_ty[id] != vty {
-                                    cand_bad[id] = 1u32;
-                                }
+                                let si = mem2reg_touch_slot(slots_ctx, u32_pair(id, off), u32_pair(w, tape[val + 6]));
+                                row_slot[row_index(r)] = si;
                             }
                         }
-                        cand_nstores[id] = cand_nstores[id] + 1u32;
+                        cand_nacc[id] = cand_nacc[id] + 1u32;
                     }
                 }
             }
@@ -207,7 +313,7 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         r = r + TAPE_STRIDE;
     }
 
-    // Pass 2b: Escape analysis — ANY other use of a candidate alloca address marks it bad.
+    // Pass 2b: Escape analysis — ANY other use of a candidate alloca or derived ptr_add marks it bad.
     if result_in >= TAPE_FIRST_ROW && result_in < end && row_index(result_in) * TAPE_STRIDE == result_in {
         let ur = unalias(tape, result_in);
         if ur >= TAPE_FIRST_ROW && ur < end {
@@ -218,8 +324,9 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
     r = TAPE_FIRST_ROW;
     while r < end {
         let op = tape[r];
+        let ri = row_index(r);
         if op == OP_ARG_LINK {
-            if safe_arg[row_index(r)] == 0u32 {
+            if safe_arg[ri] == 0u32 {
                 let av = tape[r + 1];
                 if av >= TAPE_FIRST_ROW && av < end && row_index(av) * TAPE_STRIDE == av {
                     let uav = unalias(tape, av);
@@ -229,6 +336,8 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
                     }
                 }
             }
+        } else if is_ptr_add[ri] != 0u32 {
+            // Valid derived constant-offset pointer: operand is base alloca/ptr + const.
         } else if op != OP_CONST && op != OP_PARAM && op != OP_PARAM_U8 && op != OP_BLOCK &&
             op != OP_TOMBSTONE && op != OP_STACK_ALLOCA && op != OP_ADDR_STATIC && op != OP_ADDR_FUNC &&
             op != OP_MEM_LOAD && op != OP_MEM_STORE {
@@ -251,23 +360,42 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         r = r + TAPE_STRIDE;
     }
 
-    // Compact promotable allocas (up to M2R_MAX_PROM = 256).
-    let prom_row: Array<U32> = [];
+    // Compact promotable slots (up to M2R_MAX_PROM = 256), accepting each alloca atomically.
     let prom_ty: Array<U32> = [];
-    let prom_of_buf: Array<U32> = []; // 1-based prom id for OP_STACK_ALLOCA row
-    let prom_of = &prom_of_buf;
-    append_zero_words(prom_of, n_rows);
+    let cand_prom_start: Array<U32> = [];
+    let cand_prom_cnt: Array<U32> = [];
+    let slot_to_pid_buf: Array<U32> = []; // 1-based pid for each SROA slot
+    let slot_to_pid = &slot_to_pid_buf;
+    append_zero_words(slot_to_pid, slot_off.length);
     var ci = 0u32;
-    while ci < cand_row.length && prom_row.length < M2R_MAX_PROM {
-        if cand_bad[ci] == 0u32 && cand_ty[ci] != 0u32 && (cand_nloads[ci] != 0u32 || cand_nstores[ci] != 0u32) {
-            let pid = prom_row.length;
-            prom_row.push(cand_row[ci]);
-            prom_ty.push(cand_ty[ci]);
-            prom_of[row_index(cand_row[ci])] = pid + 1u32;
+    while ci < cand_row.length {
+        var scnt = 0u32;
+        if cand_bad[ci] == 0u32 && cand_nacc[ci] != 0u32 {
+            var si = cand_slot_head[ci];
+            while si != 0u32 {
+                scnt = scnt + 1u32;
+                si = slot_next[si - 1u32];
+            }
+        }
+        if scnt != 0u32 && prom_ty.length + scnt <= M2R_MAX_PROM {
+            let pstart = prom_ty.length;
+            cand_prom_start.push(pstart);
+            cand_prom_cnt.push(scnt);
+            var si = cand_slot_head[ci];
+            while si != 0u32 {
+                let s = si - 1u32;
+                let pid = prom_ty.length;
+                prom_ty.push(slot_ty[s]);
+                slot_to_pid[s] = pid + 1u32;
+                si = slot_next[s];
+            }
+        } else {
+            cand_prom_start.push(0u32);
+            cand_prom_cnt.push(0u32);
         }
         ci = ci + 1u32;
     }
-    let n_prom = prom_row.length;
+    let n_prom = prom_ty.length;
     if n_prom == 0u32 { return result_in; }
 
     // Pass 3: Build Basic Block table and CFG.
@@ -303,8 +431,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
     blk_term[cur_b] = cur_term;
     let n_blks = blk_start.length;
 
-    // Fast path for single-block functions (no control flow, no phis, no trampolines!).
-    // Otherwise build full CFG + dominators + dominance frontier.
     let reach_buf: Array<U32> = [];
     let reach = &reach_buf;
     append_zero_words(reach, n_blks);
@@ -317,7 +443,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         bi = bi + 1u32;
         let tr = blk_term[b];
         if tr == 0u32 {
-            // Fallthrough block: bail safely if multi-block fallthrough exists.
             if b + 1u32 < n_blks { return result_in; }
         } else {
             let top = tape[tr];
@@ -339,8 +464,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         }
     }
 
-    // Build predecessor lists (only from reachable blocks) and edge-slot successor map.
-    // Edge slot = b * 2 (OP_EDGE or OP_BRANCH.yes), b * 2 + 1 (OP_BRANCH.no).
     let pred_head_buf: Array<U32> = [];
     let pred_head = &pred_head_buf;
     let pred_cnt_buf: Array<U32> = [];
@@ -396,7 +519,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         b = b + 1u32;
     }
 
-    // Compute immediate dominators (Cooper-Harvey-Kennedy iterative fixed point).
     let idom_buf: Array<U32> = [];
     let idom = &idom_buf;
     b = 0u32;
@@ -431,7 +553,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         }
     }
 
-    // Verify reducibility on backedges (and all reachable blocks have valid idom).
     b = 0u32;
     while b < n_blks {
         if reach[b] != 0u32 {
@@ -444,7 +565,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         b = b + 1u32;
     }
 
-    // Build dominator-tree child lists (in reverse block order so children iterate in ascending order).
     let dom_child_head_buf: Array<U32> = [];
     let dom_child_next_buf: Array<U32> = [];
     let dom_child_head = &dom_child_head_buf;
@@ -461,7 +581,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         }
     }
 
-    // Build Dominance Frontiers DF[runner].
     let df_head_buf: Array<U32> = [];
     let df_head = &df_head_buf;
     append_zero_words(df_head, n_blks);
@@ -497,8 +616,12 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         b = b + 1u32;
     }
 
-    // Pass 4: Compute per-block use/def bitsets and backward liveness (pruned SSA!)
-    // + collect per-var def blocks for IDF phi placement.
+    // Pass 4: Compute per-block use/def bitsets and row_role tags:
+    //   row_role[ri] = 0 (normal) |
+    //                  (1 + cand_id) if promoted OP_STACK_ALLOCA |
+    //                  (0x1000_0000 | pid) if promoted OP_MEM_LOAD |
+    //                  (0x2000_0000 | pid) if promoted OP_MEM_STORE |
+    //                  0x4000_0000 if dead OP_ARG_LINK or dead ptr_add of promoted alloca
     let n_bwords = (n_prom + 31u32) >> 5u32;
     let use_bits_buf: Array<U32> = [];
     let def_bits_buf: Array<U32> = [];
@@ -510,11 +633,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
     append_zero_words(def_bits, n_blks * n_bwords);
     append_zero_words(live_in, n_blks * n_bwords);
 
-    // Track per-row promoted role for fast O(1) lookup during rename & rebuild:
-    //   row_role[ri] = 0 (normal) | (1 + pid) if OP_STACK_ALLOCA |
-    //                  (0x1000_0000 | pid) if OP_MEM_LOAD |
-    //                  (0x2000_0000 | pid) if OP_MEM_STORE |
-    //                  0x4000_0000 if dead OP_ARG_LINK of promoted load/store
     let row_role_buf: Array<U32> = [];
     let row_role = &row_role_buf;
     append_zero_words(row_role, n_rows);
@@ -524,78 +642,67 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         let stop_r = if blk_term[b] != 0u32 { blk_term[b] } else { blk_end[b] };
         let b_base = b * n_bwords;
         r = blk_start[b];
-        while r < stop_r {
+        while r < blk_end[b] {
             let op = tape[r];
             let ri = row_index(r);
+            let live_here = reach[b] != 0u32 && r < stop_r;
             if op == OP_STACK_ALLOCA {
-                let p1 = prom_of[ri];
-                if p1 != 0u32 {
-                    let pid = p1 - 1u32;
-                    row_role[ri] = p1;
-                    if reach[b] != 0u32 && b != 0u32 {
-                        let widx = b_base + (pid >> 5u32);
-                        let bit = 1u32 << (pid & 31u32);
-                        def_bits[widx] = def_bits[widx] | bit;
+                let aid = alloca_id[ri];
+                if aid != 0u32 && cand_prom_cnt[aid - 1u32] != 0u32 {
+                    let id = aid - 1u32;
+                    row_role[ri] = aid;
+                    if live_here && b != 0u32 {
+                        let ps = cand_prom_start[id];
+                        let pc = cand_prom_cnt[id];
+                        var k = 0u32;
+                        while k < pc {
+                            let pid = ps + k;
+                            let widx = b_base + (pid >> 5u32);
+                            def_bits[widx] = def_bits[widx] | (1u32 << (pid & 31u32));
+                            k = k + 1u32;
+                        }
                     }
                 }
+            } else if is_ptr_add[ri] != 0u32 {
+                let aid = alloca_id[ri];
+                if aid != 0u32 && cand_prom_cnt[aid - 1u32] != 0u32 {
+                    row_role[ri] = 0x4000_0000u32;
+                }
             } else if op == OP_MEM_LOAD {
-                let arg = tape[r + 2];
-                let addr = unalias(tape, tape[arg + 1]);
-                let p1 = if addr >= TAPE_FIRST_ROW && addr < end { prom_of[row_index(addr)] } else { 0u32 };
-                if p1 != 0u32 {
-                    let pid = p1 - 1u32;
-                    row_role[ri] = 0x1000_0000u32 | pid;
-                    row_role[row_index(arg)] = 0x4000_0000u32;
-                    if reach[b] != 0u32 {
-                        let widx = b_base + (pid >> 5u32);
-                        let bit = 1u32 << (pid & 31u32);
-                        if (def_bits[widx] & bit) == 0u32 {
-                            use_bits[widx] = use_bits[widx] | bit;
+                let si = row_slot[ri];
+                if si != 0u32 {
+                    let p1 = slot_to_pid[si - 1u32];
+                    if p1 != 0u32 {
+                        let pid = p1 - 1u32;
+                        let arg = tape[r + 2];
+                        row_role[ri] = 0x1000_0000u32 | pid;
+                        row_role[row_index(arg)] = 0x4000_0000u32;
+                        if live_here {
+                            let widx = b_base + (pid >> 5u32);
+                            let bit = 1u32 << (pid & 31u32);
+                            if (def_bits[widx] & bit) == 0u32 {
+                                use_bits[widx] = use_bits[widx] | bit;
+                            }
                         }
                     }
                 }
             } else if op == OP_MEM_STORE {
-                let arg1 = tape[r + 2];
-                let addr = unalias(tape, tape[arg1 + 1]);
-                let p1 = if addr >= TAPE_FIRST_ROW && addr < end { prom_of[row_index(addr)] } else { 0u32 };
-                if p1 != 0u32 {
-                    let pid = p1 - 1u32;
-                    let arg2 = tape[arg1 + 2];
-                    row_role[ri] = 0x2000_0000u32 | pid;
-                    row_role[row_index(arg1)] = 0x4000_0000u32;
-                    row_role[row_index(arg2)] = 0x4000_0000u32;
-                    if reach[b] != 0u32 {
-                        let widx = b_base + (pid >> 5u32);
-                        let bit = 1u32 << (pid & 31u32);
-                        def_bits[widx] = def_bits[widx] | bit;
+                let si = row_slot[ri];
+                if si != 0u32 {
+                    let p1 = slot_to_pid[si - 1u32];
+                    if p1 != 0u32 {
+                        let pid = p1 - 1u32;
+                        let arg1 = tape[r + 2];
+                        let arg2 = tape[arg1 + 2];
+                        row_role[ri] = 0x2000_0000u32 | pid;
+                        row_role[row_index(arg1)] = 0x4000_0000u32;
+                        row_role[row_index(arg2)] = 0x4000_0000u32;
+                        if live_here {
+                            let widx = b_base + (pid >> 5u32);
+                            let bit = 1u32 << (pid & 31u32);
+                            def_bits[widx] = def_bits[widx] | bit;
+                        }
                     }
-                }
-            }
-            r = r + TAPE_STRIDE;
-        }
-        // Also mark any promoted load/store in dead tail after blk_term[b] so they don't reference deleted allocas.
-        while r < blk_end[b] {
-            let op = tape[r];
-            let ri = row_index(r);
-            if op == OP_STACK_ALLOCA {
-                if prom_of[ri] != 0u32 { row_role[ri] = prom_of[ri]; }
-            } else if op == OP_MEM_LOAD {
-                let arg = tape[r + 2];
-                let addr = unalias(tape, tape[arg + 1]);
-                let p1 = if addr >= TAPE_FIRST_ROW && addr < end { prom_of[row_index(addr)] } else { 0u32 };
-                if p1 != 0u32 {
-                    row_role[ri] = 0x1000_0000u32 | (p1 - 1u32);
-                    row_role[row_index(arg)] = 0x4000_0000u32;
-                }
-            } else if op == OP_MEM_STORE {
-                let arg1 = tape[r + 2];
-                let addr = unalias(tape, tape[arg1 + 1]);
-                let p1 = if addr >= TAPE_FIRST_ROW && addr < end { prom_of[row_index(addr)] } else { 0u32 };
-                if p1 != 0u32 {
-                    let arg2 = tape[arg1 + 2];
-                    row_role[ri] = 0x2000_0000u32 | (p1 - 1u32);
-                    row_role[row_index(arg1)] = 0x4000_0000u32;
-                    row_role[row_index(arg2)] = 0x4000_0000u32;
                 }
             }
             r = r + TAPE_STRIDE;
@@ -630,7 +737,7 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         }
     }
 
-    // Pass 5: Iterated Dominance Frontier (pruned by live_in) Phi Placement!
+    // Pass 5: Iterated Dominance Frontier (pruned by live_in) Phi Placement.
     let blk_phi_head_buf: Array<U32> = [];
     let blk_phi_head = &blk_phi_head_buf;
     append_zero_words(blk_phi_head, n_blks);
@@ -718,7 +825,7 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
     var undo_len = 0u32;
 
     dfs_blk.push(0u32);
-    dfs_next_child.push(U32_MAX); // U32_MAX = not yet entered
+    dfs_next_child.push(U32_MAX);
     dfs_undo_mark.push(0u32);
     var sp = 1u32;
 
@@ -727,7 +834,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         let cb = dfs_blk[top];
         if dfs_next_child[top] == U32_MAX {
             dfs_undo_mark[top] = undo_len;
-            // 1. Define phis placed at cb.
             var pe = blk_phi_head[cb];
             while pe != 0u32 {
                 let pid = pe - 1u32;
@@ -738,7 +844,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
                 cur_val[pv] = M2R_TOK_PHI | pid;
                 pe = phi_next_in_blk[pid];
             }
-            // 2. Rename loads & stores inside cb up to blk_term[cb].
             let stop_r = if blk_term[cb] != 0u32 { blk_term[cb] } else { blk_end[cb] };
             r = blk_start[cb];
             while r < stop_r {
@@ -747,12 +852,18 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
                 if role != 0u32 && role != 0x4000_0000u32 {
                     let kind = role & 0xF000_0000u32;
                     if kind == 0u32 {
-                        // OP_STACK_ALLOCA inside cb resets var to zero.
-                        let pv = role - 1u32;
-                        if undo_len < undo_v.length { undo_v[undo_len] = pv; undo_prev[undo_len] = cur_val[pv]; }
-                        else { undo_v.push(pv); undo_prev.push(cur_val[pv]); }
-                        undo_len = undo_len + 1u32;
-                        cur_val[pv] = M2R_TOK_ZERO | pv;
+                        let id = role - 1u32;
+                        let ps = cand_prom_start[id];
+                        let pc = cand_prom_cnt[id];
+                        var k = 0u32;
+                        while k < pc {
+                            let pv = ps + k;
+                            if undo_len < undo_v.length { undo_v[undo_len] = pv; undo_prev[undo_len] = cur_val[pv]; }
+                            else { undo_v.push(pv); undo_prev.push(cur_val[pv]); }
+                            undo_len = undo_len + 1u32;
+                            cur_val[pv] = M2R_TOK_ZERO | pv;
+                            k = k + 1u32;
+                        }
                     } else if kind == 0x1000_0000u32 {
                         let pv = role & 0x0FFF_FFFFu32;
                         let cv = cur_val[pv];
@@ -773,7 +884,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
                 }
                 r = r + TAPE_STRIDE;
             }
-            // 3. Populate incoming phi moves on outgoing edges of cb.
             let s0 = succ0[cb];
             if s0 != U32_MAX && blk_phi_head[s0] != 0u32 {
                 let es = cb * 2u32;
@@ -831,7 +941,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         }
     }
 
-    // Any promoted OP_MEM_LOAD in an unreachable block or dead tail resolves to zero_const(v).
     r = TAPE_FIRST_ROW;
     while r < end {
         let ri = row_index(r);
@@ -844,7 +953,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         r = r + TAPE_STRIDE;
     }
 
-    // Identify single-predecessor fallthrough OP_EDGE merges (collapses C `for` body + step!).
     let merge_next_buf: Array<U32> = [];
     let merge_next = &merge_next_buf;
     append_zero_words(merge_next, n_blks);
@@ -861,7 +969,7 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         b = b + 1u32;
     }
 
-    // Pass 7: Rebuild Tape in a Single Forward Pass!
+    // Pass 7: Rebuild Tape in a Single Forward Pass.
     let out_buf: Array<U32> = [];
     let out = &out_buf;
     let is_orig_buf: Array<U32> = [];
@@ -889,9 +997,8 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
     let edge_new_row = &edge_new_row_buf;
     append_zero_words(edge_new_row, n_blks * 2u32);
 
-    // Track trampoline OP_EDGEs and redirected OP_BRANCHes for clean post-pass patching.
-    let tramp_edges: Array<U32> = []; // pairs: [edge_row_in_out, target_blk_id]
-    let br_patch: Array<U32> = [];    // triples: [br_row_in_out, field_off (2 or 6), tramp_blk_row_in_out]
+    let tramp_edges: Array<U32> = [];
+    let br_patch: Array<U32> = [];
 
     var zeros_emitted = false;
     b = 0u32;
@@ -908,7 +1015,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
                 blk_new_row[b] = nb;
                 remap[row_index(r)] = nb;
                 r = r + TAPE_STRIDE;
-                // Emit OP_PHI rows owned by this block.
                 var pe = blk_phi_head[b];
                 while pe != 0u32 {
                     let pid = pe - 1u32;
@@ -922,7 +1028,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         while r < blk_end[b] {
             let op = tape[r];
             let ri = row_index(r);
-            // Emit zero constants right after the OP_PARAM prefix in block 0.
             if b == 0u32 && !zeros_emitted && op != OP_PARAM && op != OP_PARAM_U8 {
                 zeros_emitted = true;
                 v = 0u32;
@@ -933,14 +1038,12 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
                     v = v + 1u32;
                 }
             }
-            // Skip merged fallthrough OP_EDGE.
             if merge_next[b] != 0u32 && r == blk_term[b] {
                 r = r + TAPE_STRIDE;
                 continue;
             }
             let role = row_role[ri];
             if role != 0u32 {
-                // Promoted alloca, load, store, or dead arg_link: omit from out!
                 r = r + TAPE_STRIDE;
                 continue;
             }
@@ -973,7 +1076,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
                 v = v + 1u32;
             }
         }
-        // Emit critical-edge trampolines for OP_BRANCH at end of block b (before block b+1).
         if br_row_out != 0u32 {
             let s0 = succ0[b];
             let s1 = succ1[b];
@@ -1008,7 +1110,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         b = b + 1u32;
     }
 
-    // Fill remap for every promoted OP_MEM_LOAD (iteratively chasing load->load chains if any).
     r = TAPE_FIRST_ROW;
     while r < end {
         let ri = row_index(r);
@@ -1025,7 +1126,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         r = r + TAPE_STRIDE;
     }
 
-    // Remap all operand & control-target fields of copied original rows in out.
     let out_core_end = out.length;
     var nr = TAPE_FIRST_ROW;
     var nri = 1u32;
@@ -1062,7 +1162,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         nri = nri + 1u32;
     }
 
-    // Patch trampoline OP_EDGE targets and redirected OP_BRANCH targets.
     var ti = 0u32;
     while ti < tramp_edges.length {
         out[tramp_edges[ti] + 2] = blk_new_row[tramp_edges[ti + 1u32]];
@@ -1074,7 +1173,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         pi = pi + 3u32;
     }
 
-    // Append new OP_EDGE_MOVE rows linked onto both edge and phi lists.
     var mi = 0u32;
     while mi < mv_edge_slot.length {
         let te = edge_new_row[mv_edge_slot[mi]];
@@ -1091,7 +1189,6 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         mi = mi + 1u32;
     }
 
-    // Update tape header row pointers (out[1..5]) and copy out back into tape.
     remap[n_rows] = out_core_end;
     var hf = 1u32;
     while hf <= 5u32 {
@@ -1124,4 +1221,390 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
         if nr_res != 0u32 { return nr_res; }
     }
     result_in
+}
+
+// ============================================================================
+// Layer-20 C-ABI Small-Function Tape IR Inliner (2 rounds)
+// ============================================================================
+
+fn c_inline_callee_ok(ctape: Words, module: Words, callee: U32, call_ret_ty: U32) -> U32 {
+    let cend = ctape.length;
+    if cend < 14u32 || cend > 770u32 { return U32_MAX; }
+    let arity = module[callee + MOD_FN_ARITY];
+    var ret_row = 0u32;
+    var cr = TAPE_FIRST_ROW;
+    while cr < cend {
+        let op = ctape[cr];
+        if op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE || op == OP_PHI || op == OP_EDGE_MOVE ||
+            op == OP_SELECT || op == OP_MATCH_TABLE || op == OP_TRAP || op == OP_UNREACHABLE ||
+            op == OP_CALL_INDIRECT || op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE ||
+            op == OP_OBJECT_ALLOC || op == OP_RUNTIME_CALL || op == OP_OBJECT_COPY ||
+            op == OP_OBJECT_REPLACE || (op >= OP_VA_FIRST && op <= OP_VA_LAST) {
+            return U32_MAX;
+        }
+        if op == OP_STACK_ALLOCA {
+            let desc = ctape[cr + 1];
+            if module[desc + MOD_ALLOCA_ZERO] != 0u32 { return U32_MAX; }
+        }
+        if op == OP_PARAM || op == OP_PARAM_U8 {
+            if ctape[cr + 1] >= arity { return U32_MAX; }
+        }
+        if op == OP_RETURN {
+            if ret_row != 0u32 { return U32_MAX; }
+            ret_row = cr;
+        } else if ret_row != 0u32 && op != OP_TOMBSTONE && op != OP_DEBUG {
+            return U32_MAX;
+        }
+        cr = cr + TAPE_STRIDE;
+    }
+    if ret_row == 0u32 { return U32_MAX; }
+    let rval = ctape[ret_row + 1];
+    if rval == 1u32 {
+        if call_ret_ty != TY_UNIT && call_ret_ty != 0u32 { return U32_MAX; }
+    } else {
+        if rval < TAPE_FIRST_ROW || rval >= cend { return U32_MAX; }
+        let urv = unalias(ctape, rval);
+        if ctape[urv + 6] != call_ret_ty { return U32_MAX; }
+    }
+    ret_row
+}
+
+fn native_inline_small_c_calls_once(tape: Words, module: Words, fn_row: U32, result_in: U32, dbg: Words) -> U64 {
+    let end = tape.length;
+    if end < 21u32 || end > 16800u32 { return u32_pair(result_in, 0u32); }
+    let n_rows = row_index(end);
+
+    // Quick scan: bail on OP_MATCH_TABLE or if no eligible OP_CALL exists.
+    let call_rows: Array<U32> = [];
+    let skip_arg_buf: Array<U32> = [];
+    let skip_arg = &skip_arg_buf;
+    var has_calls = false;
+    var r = TAPE_FIRST_ROW;
+    while r < end {
+        let op = tape[r];
+        if op == OP_MATCH_TABLE { return u32_pair(result_in, 0u32); }
+        if op == OP_CALL && tape[r + 5] < U32_SIGN_BIT {
+            let callee = tape[r + 1];
+            if callee != fn_row && module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN &&
+                is_c_abi_fn(module, callee) &&
+                !recursive_function(module, callee) && !is_variadic_fn(module, callee) &&
+                (module[callee + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) != 0u32 &&
+                module[callee + MOD_FN_BODY_STORE] != 0u32 {
+                let packed_off = module[callee + MOD_FN_BODY_STORE];
+                let pwords = module[packed_off + PACKED_BODY_WORDS_OFF];
+                if pwords != 0u32 && pwords <= 2400u32 {
+                    call_rows.push(r);
+                    has_calls = true;
+                }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if !has_calls { return u32_pair(result_in, 0u32); }
+
+    // Validate candidate call sites and prepare promoted callee tapes in a flat pool.
+    let edbg_buf: Array<U32> = [];
+    let edbg = &edbg_buf;
+    let pool_tape: Array<U32> = [];
+    let site_row: Array<U32> = [];
+    let site_pstart: Array<U32> = [];
+    let site_plen: Array<U32> = [];
+    let site_ret: Array<U32> = [];
+    let site_flags: Array<U32> = [];
+    let site_arg_start: Array<U32> = [];
+    let site_arg_cnt: Array<U32> = [];
+    let all_args: Array<U32> = [];
+    append_zero_words(skip_arg, n_rows);
+
+    var est_words = end;
+    var ci = 0u32;
+    while ci < call_rows.length && est_words < 16800u32 {
+        let cr_call = call_rows[ci];
+        let callee = tape[cr_call + 1];
+        let arity = module[callee + MOD_FN_ARITY];
+        let arg_s = all_args.length;
+        var al = tape[cr_call + 2];
+        var acnt = 0u32;
+        var args_ok = true;
+        while al != 0u32 {
+            if al < TAPE_FIRST_ROW || al >= end || tape[al] != OP_ARG_LINK || acnt >= arity {
+                args_ok = false;
+                break;
+            }
+            all_args.push(unalias(tape, tape[al + 1]));
+            acnt = acnt + 1u32;
+            al = tape[al + 2];
+        }
+        if args_ok && acnt == arity {
+            let ctape_buf: Array<U32> = [];
+            let ctape = &ctape_buf;
+            let cres = load_body(module, module[callee + MOD_FN_BODY_STORE], ctape);
+            let _ = native_promote_allocas(ctape, module, cres, edbg);
+            let ret_r = c_inline_callee_ok(ctape, module, callee, tape[cr_call + 6]);
+            if ret_r != U32_MAX && est_words + ctape.length <= 16800u32 {
+                // Verify parameter types match caller argument types exactly.
+                var pt_ok = true;
+                var scan_c = TAPE_FIRST_ROW;
+                while scan_c < ctape.length {
+                    let sop = ctape[scan_c];
+                    if sop == OP_PARAM || sop == OP_PARAM_U8 {
+                        let pidx = ctape[scan_c + 1];
+                        let arow = all_args[arg_s + pidx];
+                        if arow < TAPE_FIRST_ROW || arow >= end || tape[arow + 6] != ctape[scan_c + 6] {
+                            pt_ok = false;
+                            break;
+                        }
+                    }
+                    scan_c = scan_c + TAPE_STRIDE;
+                }
+                if pt_ok {
+                    // Mark caller OP_ARG_LINK rows for this call as dead.
+                    al = tape[cr_call + 2];
+                    while al != 0u32 {
+                        skip_arg[row_index(al)] = 1u32;
+                        al = tape[al + 2];
+                    }
+                    let ps = pool_tape.length;
+                    var wi = 0u32;
+                    while wi < ctape.length { pool_tape.push(ctape[wi]); wi = wi + 1u32; }
+                    site_row.push(cr_call);
+                    site_pstart.push(ps);
+                    site_plen.push(ctape.length);
+                    site_ret.push(ret_r);
+                    site_flags.push(ctape[6]);
+                    site_arg_start.push(arg_s);
+                    site_arg_cnt.push(acnt);
+                    est_words = est_words + ctape.length;
+                } else {
+                    all_args.truncate(arg_s);
+                }
+            } else {
+                all_args.truncate(arg_s);
+            }
+        } else {
+            all_args.truncate(arg_s);
+        }
+        ci = ci + 1u32;
+    }
+    if site_row.length == 0u32 { return u32_pair(result_in, 0u32); }
+
+    // Rebuild caller tape splicing each selected callee body in place!
+    let out_buf: Array<U32> = [];
+    let out = &out_buf;
+    let is_orig_buf: Array<U32> = [];
+    let is_orig = &is_orig_buf;
+    let remap_buf: Array<U32> = [];
+    let remap = &remap_buf;
+    append_zero_words(remap, n_rows + 1u32);
+    var hi = 0u32;
+    while hi < TAPE_STRIDE { out.push(tape[hi]); hi = hi + 1u32; }
+    is_orig.push(0u32);
+
+    let cremap_buf: Array<U32> = [];
+    let cremap = &cremap_buf;
+    var sptr = 0u32;
+    r = TAPE_FIRST_ROW;
+    while r < end {
+        let ri = row_index(r);
+        if skip_arg[ri] != 0u32 {
+            r = r + TAPE_STRIDE;
+            continue;
+        }
+        if sptr < site_row.length && site_row[sptr] == r {
+            let ps = site_pstart[sptr];
+            let plen = site_plen[sptr];
+            let ret_r = site_ret[sptr];
+            let arg_s = site_arg_start[sptr];
+            let cn_rows = row_index(plen);
+            cremap.truncate(0u32);
+            append_zero_words(cremap, cn_rows + 1u32);
+            // Propagate memory/float flags from callee into caller.
+            out[6] = out[6] | (site_flags[sptr] & (TAPE_FLAG_MEMORY_EFFECT | TAPE_FLAG_NATIVE_FLOAT | TAPE_FLAG_HAS_FLOAT));
+
+            let splice_start = out.length;
+            var cr = TAPE_FIRST_ROW;
+            while cr < plen {
+                let cop = pool_tape[ps + cr];
+                let cri = row_index(cr);
+                if cop == OP_PARAM || cop == OP_PARAM_U8 {
+                    let pidx = pool_tape[ps + cr + 1];
+                    let arow = all_args[arg_s + pidx];
+                    cremap[cri] = remap[row_index(arow)];
+                } else if cr == ret_r {
+                    let rv = pool_tape[ps + cr + 1];
+                    if rv != 1u32 && rv >= TAPE_FIRST_ROW && rv < plen {
+                        var urv = rv;
+                        var guard_a = 0u32;
+                        while pool_tape[ps + urv] == OP_ALIAS && guard_a < 32u32 {
+                            urv = pool_tape[ps + urv + 1];
+                            guard_a = guard_a + 1u32;
+                        }
+                        remap[ri] = cremap[row_index(urv)];
+                    }
+                } else if cop != OP_TOMBSTONE && cop != OP_DEBUG {
+                    let nr = out.length;
+                    out.push(cop);
+                    out.push(pool_tape[ps + cr + 1]);
+                    out.push(pool_tape[ps + cr + 2]);
+                    out.push(pool_tape[ps + cr + 3]);
+                    out.push(pool_tape[ps + cr + 4]);
+                    out.push(pool_tape[ps + cr + 5]);
+                    out.push(pool_tape[ps + cr + 6]);
+                    is_orig.push(0u32);
+                    cremap[cri] = nr;
+                }
+                cr = cr + TAPE_STRIDE;
+            }
+            // Remap all callee-internal operands (including forward OP_ARG_LINK chains) now that cremap is complete.
+            var sr = splice_start;
+            while sr < out.length {
+                let cop = out[sr];
+                let lmask = native_licm_reloc_mask(out, sr);
+                var lf = 1u32;
+                while (lmask >> lf) != 0u32 {
+                    if (lmask & (1u32 << lf)) != 0u32 {
+                        let ov = out[sr + lf];
+                        if ov >= TAPE_FIRST_ROW && ov < plen && row_index(ov) * TAPE_STRIDE == ov {
+                            var uov = ov;
+                            var ga = 0u32;
+                            while pool_tape[ps + uov] == OP_ALIAS && ga < 32u32 {
+                                uov = pool_tape[ps + uov + 1];
+                                ga = ga + 1u32;
+                            }
+                            let nv = cremap[row_index(uov)];
+                            if nv != 0u32 { out[sr + lf] = nv; }
+                        }
+                    }
+                    lf = lf + 1u32;
+                }
+                if cop == OP_CALL && out[sr + 5] >= U32_SIGN_BIT {
+                    let fa = out[sr + 5] & U32_LOW31_MASK;
+                    if fa >= TAPE_FIRST_ROW && fa < plen && row_index(fa) * TAPE_STRIDE == fa {
+                        let nv = cremap[row_index(fa)];
+                        if nv != 0u32 { out[sr + 5] = U32_SIGN_BIT | nv; }
+                    }
+                }
+                sr = sr + TAPE_STRIDE;
+            }
+            sptr = sptr + 1u32;
+            r = r + TAPE_STRIDE;
+            continue;
+        }
+        let nr = out.length;
+        out.push(tape[r]);
+        out.push(tape[r + 1]);
+        out.push(tape[r + 2]);
+        out.push(tape[r + 3]);
+        out.push(tape[r + 4]);
+        out.push(tape[r + 5]);
+        out.push(tape[r + 6]);
+        is_orig.push(1u32);
+        remap[ri] = nr;
+        r = r + TAPE_STRIDE;
+    }
+
+    // Remap all caller original rows.
+    var nr = TAPE_FIRST_ROW;
+    var nri = 1u32;
+    while nr < out.length {
+        if is_orig[nri] != 0u32 {
+            let op = out[nr];
+            let lmask = native_licm_reloc_mask(out, nr);
+            var lf = 1u32;
+            while (lmask >> lf) != 0u32 {
+                if (lmask & (1u32 << lf)) != 0u32 {
+                    let old_v = out[nr + lf];
+                    if old_v >= TAPE_FIRST_ROW && old_v < end && row_index(old_v) * TAPE_STRIDE == old_v {
+                        let uold = unalias(tape, old_v);
+                        if uold >= TAPE_FIRST_ROW && uold < end {
+                            let nv = remap[row_index(uold)];
+                            if nv != 0u32 { out[nr + lf] = nv; }
+                        }
+                    }
+                }
+                lf = lf + 1u32;
+            }
+            if op == OP_CALL && out[nr + 5] >= U32_SIGN_BIT {
+                let fa = out[nr + 5] & U32_LOW31_MASK;
+                if fa >= TAPE_FIRST_ROW && fa < end && row_index(fa) * TAPE_STRIDE == fa {
+                    let nv = remap[row_index(unalias(tape, fa))];
+                    if nv != 0u32 { out[nr + 5] = U32_SIGN_BIT | nv; }
+                }
+            }
+        }
+        nr = nr + TAPE_STRIDE;
+        nri = nri + 1u32;
+    }
+
+    remap[n_rows] = out.length;
+    out[2] = 0u32;
+    var hf = 1u32;
+    while hf <= 5u32 {
+        let hv = out[hf];
+        if hv >= TAPE_FIRST_ROW && hv <= end && row_index(hv) * TAPE_STRIDE == hv {
+            let hrm = remap[row_index(hv)];
+            if hrm != 0u32 { out[hf] = hrm; }
+        }
+        hf = hf + 1u32;
+    }
+    let ures_old = if result_in >= TAPE_FIRST_ROW && result_in < end && row_index(result_in) * TAPE_STRIDE == result_in {
+        unalias(tape, result_in)
+    } else { 0u32 };
+    tape.truncate(0u32);
+    var oi = 0u32;
+    while oi < out.length { tape.push(out[oi]); oi = oi + 1u32; }
+    if dbg.length >= DBG_HDR_WORDS {
+        debug_side_remap(dbg, remap, remap, end, false);
+    }
+    let _ = native_relabel_control(tape);
+    let new_res = if ures_old >= TAPE_FIRST_ROW && ures_old < end && remap[row_index(ures_old)] != 0u32 {
+        remap[row_index(ures_old)]
+    } else { result_in };
+    u32_pair(new_res, 1u32)
+}
+
+fn native_inline_small_c_calls(tape: Words, module: Words, fn_row: U32, result_in: U32, dbg: Words) -> U64 {
+    if !is_c_abi_fn(module, fn_row) { return u32_pair(result_in, 0u32); }
+    var res = result_in;
+    var any = false;
+    var round = 0u32;
+    while round < 2u32 {
+        let r1 = native_inline_small_c_calls_once(tape, module, fn_row, res, dbg);
+        res = u32_low(r1);
+        if u32_high(r1) == 0u32 { break; }
+        any = true;
+        round = round + 1u32;
+    }
+    if any {
+        res = native_promote_allocas(tape, module, res, dbg);
+    }
+    u32_pair(res, if any { 1u32 } else { 0u32 })
+}
+
+fn c_midend_inline_module(module: Words, routines: Words) -> Unit {
+    if module[module_info(module) + MOD_INFO_C_STATE] == 0u32 { return; }
+    let tape_buf: Array<U32> = [];
+    let dbg_buf: Array<U32> = [];
+    let tape = &tape_buf;
+    let dbg = &dbg_buf;
+    var ri = 0u32;
+    while ri < routines.length {
+        let f = routines[ri];
+        if module[f + MOD_FN_KIND] < MOD_KIND_EXTERN && is_c_abi_fn(module, f) &&
+            (module[f + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) != 0u32 &&
+            module[f + MOD_FN_BODY_STORE] != 0u32 {
+            let _ = reset_words(tape, 0);
+            let _ = reset_words(dbg, 0);
+            let tail = load_body(module, module[f + MOD_FN_BODY_STORE], tape);
+            if !debug_tape_preserved(tape) {
+                if debug_tape_enabled(tape) { let _ = debug_side_load(module, f, dbg); }
+                let inl = native_inline_small_c_calls(tape, module, f, tail, dbg);
+                if u32_high(inl) != 0u32 {
+                    module[f + MOD_FN_BODY_STORE] = save_final_body_with_debug(module, f, tape, u32_low(inl), dbg);
+                    module[f + MOD_FN_BODY_FLAGS] = module[f + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
+                }
+            }
+        }
+        ri = ri + 1u32;
+    }
 }
