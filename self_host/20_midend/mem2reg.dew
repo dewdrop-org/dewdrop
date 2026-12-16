@@ -1936,6 +1936,228 @@ fn native_mem_local_opt(tape: Words, result_in: U32) -> U32 {
     result_in
 }
 
+// Fuse contiguous little-endian byte-load OR-shift trees:
+//   p[0] | (p[1] << 8) | ... | (p[N-1] << 8*(N-1))  (N = 4 for 32-bit, N = 8 for 64-bit)
+// into a single unaligned 4-byte or 8-byte OP_MEM_LOAD (gated by TPROF_FAST_UNALIGNED).
+fn native_fuse_le_loads(tape: Words, result_in: U32) -> U32 {
+    let end = tape.length;
+    if end < TAPE_FIRST_ROW + 70u32 { return result_in; }
+    var has_byte_load = false;
+    var has_or = false;
+    var scan = TAPE_FIRST_ROW;
+    while scan < end {
+        let sop = tape[scan];
+        if sop == OP_MEM_LOAD && (tape[scan + 1] & 47u32) == 1u32 { has_byte_load = true; }
+        else if sop == OP_I64_OR || sop == OP_I32_OR { has_or = true; }
+        if has_byte_load && has_or { break; }
+        scan = scan + TAPE_STRIDE;
+    }
+    if !has_byte_load || !has_or { return result_in; }
+
+    let n_rows = row_index(end);
+    let uses_buf: Array<U32> = [];
+    let epoch_buf: Array<U32> = [];
+    let uses = &uses_buf;
+    let epoch = &epoch_buf;
+    append_zero_words(uses, n_rows);
+    append_zero_words(epoch, n_rows);
+
+    var cur_ep = 1u32;
+    var r = TAPE_FIRST_ROW;
+    while r < end {
+        let op = tape[r];
+        if op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE || op == OP_RETURN ||
+            op == OP_TRAP || op == OP_UNREACHABLE || op == OP_MATCH_TABLE ||
+            op == OP_CALL || op == OP_CALL_INDIRECT || op == OP_RUNTIME_CALL ||
+            op == OP_MEM_STORE || op == OP_BLACK_BOX || op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS ||
+            (op >= OP_GUARD_ZERO && op <= OP_GUARD_TRUE) ||
+            op == OP_OBJECT_STORE || op == OP_OBJECT_REPLACE ||
+            (op >= OP_SCRATCH_MARK && op <= OP_SCRATCH_RESTORE) ||
+            packed_mem_op(op) || (native_effect_op(op) && op != OP_MEM_LOAD && op != OP_STACK_ALLOCA && op != OP_ADDR_STATIC && op != OP_ADDR_FUNC) {
+            cur_ep = cur_ep + 1u32;
+        }
+        epoch[row_index(r)] = cur_ep;
+        if op == OP_EDGE_MOVE {
+            if live_move(tape, r) {
+                let ua = unalias(tape, tape[r + 1]);
+                if ua >= TAPE_FIRST_ROW && ua < end {
+                    let ui = row_index(ua);
+                    uses[ui] = uses[ui] + 1u32;
+                }
+            }
+        } else if op == OP_ARG_LINK {
+            let ua = unalias(tape, tape[r + 1]);
+            if ua >= TAPE_FIRST_ROW && ua < end {
+                let ui = row_index(ua);
+                uses[ui] = uses[ui] + 1u32;
+            }
+        } else if op != OP_TOMBSTONE && op != OP_DEBUG && op != OP_CONST && op != OP_PARAM &&
+            op != OP_BLOCK && op != OP_EDGE && op != OP_PHI {
+            let lmask = if op == OP_BRANCH { 2u32 } else { native_licm_reloc_mask(tape, r) };
+            var lf = 1u32;
+            while (lmask >> lf) != 0u32 {
+                if (lmask & (1u32 << lf)) != 0u32 {
+                    let a = tape[r + lf];
+                    if a >= TAPE_FIRST_ROW && a < end && row_index(a) * TAPE_STRIDE == a {
+                        let ua = unalias(tape, a);
+                        if ua >= TAPE_FIRST_ROW && ua < end {
+                            let ui = row_index(ua);
+                            uses[ui] = uses[ui] + 1u32;
+                        }
+                    }
+                }
+                lf = lf + 1u32;
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if result_in >= TAPE_FIRST_ROW && result_in < end {
+        let rui = row_index(unalias(tape, result_in));
+        uses[rui] = uses[rui] + 1u32;
+    }
+
+    let work: Array<U32> = [];
+    let kills: Array<U32> = [];
+    let leaf_row: Array<U32> = [];
+    let leaf_base: Array<U32> = [];
+    let leaf_off: Array<U32> = [];
+    append_zero_words(&leaf_row, 8u32);
+    append_zero_words(&leaf_base, 8u32);
+    append_zero_words(&leaf_off, 8u32);
+
+    var changed = false;
+    var root = TAPE_FIRST_ROW;
+    while root < end {
+        let rop = tape[root];
+        if rop == OP_I64_OR || rop == OP_I32_OR {
+            let rty = tape[root + 6];
+            let want_n = if rop == OP_I64_OR && (rty == TY_U64 || rty == TY_I64) { 8u32 }
+                else if rop == OP_I32_OR && (rty == TY_U32 || rty == TY_I32) { 4u32 }
+                else { 0u32 };
+            if want_n != 0u32 {
+                let sh_op = if want_n == 8u32 { OP_I64_SHL } else { OP_I32_SHL };
+                let root_ep = epoch[row_index(root)];
+                let _ = reset_words(&work, 0u32);
+                let _ = reset_words(&kills, 0u32);
+                work.push(root);
+                var seen_mask = 0u32;
+                var ok = true;
+                while work.length > 0u32 && ok {
+                    let n = work[work.length - 1u32];
+                    work.truncate(work.length - 1u32);
+                    if n < TAPE_FIRST_ROW || n >= end { ok = false; break; }
+                    if n != root && uses[row_index(n)] != 1u32 { ok = false; break; }
+                    if epoch[row_index(n)] != root_ep { ok = false; break; }
+                    let nop = tape[n];
+                    if nop == rop {
+                        if n != root { kills.push(n); }
+                        if work.length >= 16u32 { ok = false; break; }
+                        work.push(unalias(tape, tape[n + 1]));
+                        work.push(unalias(tape, tape[n + 2]));
+                    } else {
+                        var cur = n;
+                        var bpos = 0u32;
+                        if tape[cur] == sh_op {
+                            let sa = unalias(tape, tape[cur + 2]);
+                            if sa < TAPE_FIRST_ROW || sa >= end || tape[sa] != OP_CONST { ok = false; break; }
+                            let sb = constant_bits_at(tape, sa);
+                            let shv = u32_low(sb);
+                            if u32_high(sb) != 0u32 || (shv & 7u32) != 0u32 || shv == 0u32 || (shv >> 3) >= want_n {
+                                ok = false; break;
+                            }
+                            bpos = shv >> 3;
+                            kills.push(cur);
+                            cur = unalias(tape, tape[cur + 1]);
+                        }
+                        var steps = 0u32;
+                        while cur >= TAPE_FIRST_ROW && cur < end && steps < 4u32 {
+                            let cop = tape[cur];
+                            if cop == OP_I64_EXTEND_I32_U || cop == OP_I64_EXTEND_I32_S || cop == OP_REBRAND {
+                                if uses[row_index(cur)] != 1u32 || epoch[row_index(cur)] != root_ep { ok = false; break; }
+                                kills.push(cur);
+                                cur = unalias(tape, tape[cur + 1]);
+                                steps = steps + 1u32;
+                            } else {
+                                break;
+                            }
+                        }
+                        if !ok || cur < TAPE_FIRST_ROW || cur >= end ||
+                            tape[cur] != OP_MEM_LOAD || (tape[cur + 1] & 47u32) != 1u32 ||
+                            uses[row_index(cur)] != 1u32 || epoch[row_index(cur)] != root_ep {
+                            ok = false; break;
+                        }
+                        let bit = 1u32 << bpos;
+                        if (seen_mask & bit) != 0u32 { ok = false; break; }
+                        let a0 = tape[cur + 2];
+                        if a0 < TAPE_FIRST_ROW || a0 >= end || tape[a0] != OP_ARG_LINK { ok = false; break; }
+                        let dc = m2r_decomp_addr(tape, unalias(tape, tape[a0 + 1]));
+                        seen_mask = seen_mask | bit;
+                        leaf_row[bpos] = cur;
+                        leaf_base[bpos] = u32_low(dc);
+                        leaf_off[bpos] = u32_high(dc);
+                    }
+                }
+                let full_mask = if want_n == 8u32 { 255u32 } else { 15u32 };
+                if ok && seen_mask == full_mask {
+                    let b0_base = leaf_base[0];
+                    let b0_off = leaf_off[0];
+                    if b0_off <= U32_MAX - want_n {
+                        var k = 1u32;
+                        while k < want_n {
+                            if leaf_base[k] != b0_base || leaf_off[k] != b0_off + k {
+                                ok = false;
+                                break;
+                            }
+                            k = k + 1u32;
+                        }
+                    } else {
+                        ok = false;
+                    }
+                    if ok {
+                        let b0 = leaf_row[0];
+                        tape[b0 + 1] = want_n | 64u32;
+                        tape[b0 + 6] = rty;
+                        var kk = 1u32;
+                        while kk < want_n {
+                            let lr = leaf_row[kk];
+                            let la = tape[lr + 2];
+                            m2r_tombstone_row(tape, lr);
+                            if la >= TAPE_FIRST_ROW && la < end && tape[la] == OP_ARG_LINK {
+                                m2r_tombstone_row(tape, la);
+                            }
+                            kk = kk + 1u32;
+                        }
+                        var ki = 0u32;
+                        while ki < kills.length {
+                            m2r_tombstone_row(tape, kills[ki]);
+                            ki = ki + 1u32;
+                        }
+                        tape[root] = OP_ALIAS;
+                        tape[root + 1] = b0;
+                        tape[root + 2] = 0u32;
+                        tape[root + 3] = 0u32;
+                        tape[root + 4] = 0u32;
+                        tape[root + 5] = 0u32;
+                        tape[6] = tape[6] | 131072u32;
+                        uses[row_index(b0)] = 0u32;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        root = root + TAPE_STRIDE;
+    }
+    if changed {
+        var ar = TAPE_FIRST_ROW;
+        while ar < end {
+            canonicalize_operand_aliases(tape, ar, tape[ar]);
+            ar = ar + TAPE_STRIDE;
+        }
+        return unalias(tape, result_in);
+    }
+    result_in
+}
+
 fn c_midend_inline_module(module: Words, routines: Words) -> Unit {
     if module[module_info(module) + MOD_INFO_C_STATE] == 0u32 { return; }
     let tape_buf: Array<U32> = [];
