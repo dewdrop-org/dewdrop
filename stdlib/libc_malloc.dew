@@ -17,9 +17,74 @@ const LIBC_MALLOC_MAGIC_LARGE: U32 = 0xD3A1_1A9Eu32
 const LIBC_MALLOC_MAGIC_ALIGN: U32 = 0xD3A1_A116u32
 const LIBC_SLAB_BYTES: USize = 65536usize
 const LIBC_PAGE_BYTES: USize = 4096usize
+const LIBC_LARGE_CACHE_SLOTS: USize = 16usize
+const LIBC_LARGE_CACHE_MAX_SPAN: USize = 4194304usize
+const LIBC_LARGE_CACHE_MAX_TOTAL: USize = 16777216usize
 
 // Free-list heads for the 8 size classes (each node stores next_ptr: USize at user_ptr + 0).
 static mut LIBC_SLAB_FREE: [USize; 8] = zeroed
+// Fixed-size cache for recently freed large spans (> 2048 B, <= 4 MiB) to avoid mmap/munmap churn.
+static mut LIBC_LARGE_CACHE_BASE: [USize; 16] = zeroed
+static mut LIBC_LARGE_CACHE_SPAN: [USize; 16] = zeroed
+static mut LIBC_LARGE_CACHE_BYTES: USize = 0usize
+
+fn libc_large_cache_pop(total: USize) -> USize {
+    let base_arr = addr_of_mut(LIBC_LARGE_CACHE_BASE);
+    let span_arr = addr_of_mut(LIBC_LARGE_CACHE_SPAN);
+    let stride = sizeof::<USize>();
+    var best_idx: USize = LIBC_LARGE_CACHE_SLOTS;
+    var best_span: USize = 0usize;
+    var i: USize = 0usize;
+    while i < LIBC_LARGE_CACHE_SLOTS {
+        let b = unsafe { raw_read::<USize>(base_arr + i * stride) };
+        if b != 0usize {
+            let sp = unsafe { raw_read::<USize>(span_arr + i * stride) };
+            if sp >= total && (sp - total) <= total {
+                if best_idx == LIBC_LARGE_CACHE_SLOTS || sp < best_span {
+                    best_idx = i;
+                    best_span = sp;
+                    if sp == total { break; }
+                }
+            }
+        }
+        i = i + 1usize;
+    }
+    if best_idx == LIBC_LARGE_CACHE_SLOTS { return 0usize; }
+    let off = best_idx * stride;
+    let res = unsafe { raw_read::<USize>(base_arr + off) };
+    let cur_bytes = unsafe { raw_read::<USize>(addr_of_mut(LIBC_LARGE_CACHE_BYTES)) };
+    unsafe {
+        raw_write::<USize>(base_arr + off, 0usize);
+        raw_write::<USize>(span_arr + off, 0usize);
+        raw_write::<USize>(addr_of_mut(LIBC_LARGE_CACHE_BYTES), if cur_bytes >= best_span { cur_bytes - best_span } else { 0usize });
+    }
+    res
+}
+
+fn libc_large_cache_push(base: USize, span: USize) -> Bool {
+    if span > LIBC_LARGE_CACHE_MAX_SPAN { return false; }
+    let cur_bytes = unsafe { raw_read::<USize>(addr_of_mut(LIBC_LARGE_CACHE_BYTES)) };
+    if span > LIBC_LARGE_CACHE_MAX_TOTAL || cur_bytes > LIBC_LARGE_CACHE_MAX_TOTAL - span {
+        return false;
+    }
+    let base_arr = addr_of_mut(LIBC_LARGE_CACHE_BASE);
+    let span_arr = addr_of_mut(LIBC_LARGE_CACHE_SPAN);
+    let stride = sizeof::<USize>();
+    var i: USize = 0usize;
+    while i < LIBC_LARGE_CACHE_SLOTS {
+        let off = i * stride;
+        if unsafe { raw_read::<USize>(base_arr + off) } == 0usize {
+            unsafe {
+                raw_write::<USize>(base_arr + off, base);
+                raw_write::<USize>(span_arr + off, span);
+                raw_write::<USize>(addr_of_mut(LIBC_LARGE_CACHE_BYTES), cur_bytes + span);
+            }
+            return true;
+        }
+        i = i + 1usize;
+    }
+    false
+}
 
 fn libc_class_for_size(sz: USize) -> U32 {
     if sz <= 16usize { return 0u32; }
@@ -68,7 +133,7 @@ fn libc_slab_refill(cls: U32) -> USize {
     head
 }
 
-pub fn malloc(size: USize) -> USize {
+fn libc_malloc_impl(size: USize, zero: Bool) -> USize {
     let req = if size == 0usize { 1usize } else { size };
     let cls = libc_class_for_size(req);
     if cls < 8u32 {
@@ -86,6 +151,9 @@ pub fn malloc(size: USize) -> USize {
             raw_write::<USize>(head_addr, next);
             raw_write::<U64>(node - 8usize, u64_from_usize(req));
         }
+        if zero && size != 0usize {
+            unsafe { raw_mem_set(node, 0u8, size); }
+        }
         return node;
     }
     // Large allocation (> 2048 B): direct page-aligned OS span with 32-byte prefix
@@ -95,6 +163,18 @@ pub fn malloc(size: USize) -> USize {
         return 0usize;
     }
     let total = (req + 32usize + LIBC_PAGE_BYTES - 1usize) & (0usize - LIBC_PAGE_BYTES);
+    let cached = libc_large_cache_pop(total);
+    if cached != 0usize {
+        unsafe {
+            raw_write::<U32>(cached + 16usize, LIBC_MALLOC_MAGIC_LARGE);
+            raw_write::<U32>(cached + 20usize, 0u32);
+            raw_write::<U64>(cached + 24usize, u64_from_usize(req));
+        }
+        if zero && size != 0usize {
+            unsafe { raw_mem_set(cached + 32usize, 0u8, size); }
+        }
+        return cached + 32usize;
+    }
     let base = libc_os_alloc_pages(total);
     if base == 0usize {
         libc_set_errno(LIBC_ENOMEM);
@@ -107,7 +187,12 @@ pub fn malloc(size: USize) -> USize {
         raw_write::<U32>(base + 20usize, 0u32);
         raw_write::<U64>(base + 24usize, u64_from_usize(req));
     }
+    // Fresh OS pages from libc_os_alloc_pages are already zero-initialized.
     base + 32usize
+}
+
+pub fn malloc(size: USize) -> USize {
+    libc_malloc_impl(size, false)
 }
 
 pub fn free(ptr_in: USize) -> Unit {
@@ -134,7 +219,10 @@ pub fn free(ptr_in: USize) -> Unit {
     if magic == LIBC_MALLOC_MAGIC_LARGE {
         let base = ptr - 32usize;
         let total = usize_from_u64_trunc(unsafe { raw_read::<U64>(base) });
-        libc_os_free_pages(base, total);
+        unsafe { raw_write::<U32>(ptr - 16usize, 0u32); }
+        if !libc_large_cache_push(base, total) {
+            libc_os_free_pages(base, total);
+        }
     }
 }
 
@@ -144,11 +232,7 @@ pub fn calloc(nmemb: USize, size: USize) -> USize {
         return 0usize;
     }
     let total = nmemb * size;
-    let p = malloc(total);
-    if p != 0usize && total != 0usize {
-        unsafe { raw_mem_set(p, 0u8, total); }
-    }
-    p
+    libc_malloc_impl(total, true)
 }
 
 fn libc_usable_size(ptr_in: USize) -> USize {

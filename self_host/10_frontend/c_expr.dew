@@ -185,6 +185,98 @@ fn c_emit_memcpy(ctx: &CFnCtx, dst: U32, src: U32, nbytes: U32) -> Unit {
     let _ = value_node(ctx.tape, OP_MEM_BULK, 0u32, effect_args3(ctx.tape, dst, src, len_node), TY_UNIT);
 }
 
+fn c_unwrap_ptr(tape: Words, row_in: U32) -> U32 {
+    var r = unalias(tape, row_in);
+    var steps = 0u32;
+    while r >= TAPE_FIRST_ROW && r < tape.length && steps < 4u32 {
+        let op = tape[r];
+        if op == OP_REBRAND {
+            r = unalias(tape, tape[r + 1]);
+            steps = steps + 1u32;
+        } else {
+            break;
+        }
+    }
+    r
+}
+
+fn c_const_u32_of(tape: Words, row_in: U32) -> U64 {
+    var r = unalias(tape, row_in);
+    var steps = 0u32;
+    while r >= TAPE_FIRST_ROW && r < tape.length && steps < 6u32 {
+        let op = tape[r];
+        if op == OP_CONST {
+            let v = constant_bits_at(tape, r);
+            if u32_high(v) == 0u32 { return u32_pair(1u32, u32_low(v)); }
+            return 0u64;
+        }
+        if op == OP_REBRAND || op == OP_I64_EXTEND_I32_U || op == OP_U32_LOW {
+            r = unalias(tape, tape[r + 1]);
+            steps = steps + 1u32;
+        } else if op == OP_I64_EXTEND_I32_S {
+            let inner = unalias(tape, tape[r + 1]);
+            if inner >= TAPE_FIRST_ROW && inner < tape.length && tape[inner] == OP_CONST {
+                let iv = constant_bits_at(tape, inner);
+                if u32_high(iv) == 0u32 && (u32_low(iv) & U32_SIGN_BIT) == 0u32 {
+                    return u32_pair(1u32, u32_low(iv));
+                }
+                return 0u64;
+            }
+            r = inner;
+            steps = steps + 1u32;
+        } else if op == OP_U32_PAIR {
+            let hi = unalias(tape, tape[r + 2]);
+            if hi >= TAPE_FIRST_ROW && hi < tape.length && tape[hi] == OP_CONST && constant_bits_at(tape, hi) == 0u64 {
+                r = unalias(tape, tape[r + 1]);
+                steps = steps + 1u32;
+            } else {
+                return 0u64;
+            }
+        } else {
+            return 0u64;
+        }
+    }
+    0u64
+}
+
+fn c_emit_memcpy_call(ctx: &CFnCtx, dst: U32, src: U32, nbytes: U32) -> Unit {
+    if nbytes == 0u32 { return; }
+    let tape = ctx.tape;
+    tape[6] = tape[6] | TAPE_FLAG_MEMORY_EFFECT;
+    let src_ua = if tape[c_unwrap_ptr(tape, src)] == OP_STACK_ALLOCA { 0u32 } else { 64u32 };
+    let dst_ua = if tape[c_unwrap_ptr(tape, dst)] == OP_STACK_ALLOCA { 0u32 } else { 64u32 };
+    var off = 0u32;
+    while off < nbytes {
+        let rem = nbytes - off;
+        let w = if rem >= 8u32 { 8u32 } else if rem >= 4u32 { 4u32 } else if rem >= 2u32 { 2u32 } else { 1u32 };
+        let ty = if w == 8u32 { TY_U64 } else if w == 4u32 { TY_U32 } else if w == 2u32 { TY_U16 } else { TY_U8 };
+        let s_addr = c_emit_ptr_add_const(ctx, src, off);
+        let d_addr = c_emit_ptr_add_const(ctx, dst, off);
+        let lfl = w | (if w > 1u32 { src_ua } else { 0u32 });
+        let sfl = w | (if w > 1u32 { dst_ua } else { 0u32 });
+        let v = value_node(tape, OP_MEM_LOAD, lfl, effect_args1(tape, s_addr), ty);
+        let _ = value_node(tape, OP_MEM_STORE, sfl, effect_args2(tape, d_addr, v), TY_UNIT);
+        off = off + w;
+    }
+}
+
+fn c_emit_memset_zero_call(ctx: &CFnCtx, dst: U32, nbytes: U32) -> Unit {
+    if nbytes == 0u32 { return; }
+    let tape = ctx.tape;
+    tape[6] = tape[6] | TAPE_FLAG_MEMORY_EFFECT;
+    let dst_ua = if tape[c_unwrap_ptr(tape, dst)] == OP_STACK_ALLOCA { 0u32 } else { 64u32 };
+    var off = 0u32;
+    while off < nbytes {
+        let rem = nbytes - off;
+        let w = if rem >= 8u32 { 8u32 } else if rem >= 4u32 { 4u32 } else if rem >= 2u32 { 2u32 } else { 1u32 };
+        let ty = if w == 8u32 { TY_U64 } else if w == 4u32 { TY_U32 } else if w == 2u32 { TY_U16 } else { TY_U8 };
+        let d_addr = c_emit_ptr_add_const(ctx, dst, off);
+        let sfl = w | (if w > 1u32 { dst_ua } else { 0u32 });
+        let _ = value_node(tape, OP_MEM_STORE, sfl, effect_args2(tape, d_addr, constant_node(tape, ty, 0u64)), TY_UNIT);
+        off = off + w;
+    }
+}
+
 // Copy a small flat struct (1..4 non-bitfield scalar fields) field-by-field with exact scalar types
 // so Tape IR SROA can promote the struct's fields directly into SSA registers; falls back to c_emit_memcpy.
 fn c_emit_record_copy(ctx: &CFnCtx, dst: U32, src: U32, rec_cty: U32) -> Unit {
@@ -228,15 +320,24 @@ fn c_emit_record_copy(ctx: &CFnCtx, dst: U32, src: U32, rec_cty: U32) -> Unit {
 
 fn c_emit_memset_zero(ctx: &CFnCtx, dst: U32, nbytes: U32) -> Unit {
     if nbytes == 0 { return; }
-    if nbytes == 1 || nbytes == 2 || nbytes == 4 || nbytes == 8 {
-        let ty = if nbytes == 8 { TY_U64 } else if nbytes == 4 { TY_U32 } else if nbytes == 2 { TY_U16 } else { TY_U8 };
-        c_emit_mem_store(ctx, dst, constant_node(ctx.tape, ty, 0u64), nbytes);
-        return;
-    }
-    if nbytes == 16 {
-        let z64 = constant_node(ctx.tape, TY_U64, 0u64);
-        c_emit_mem_store(ctx, dst, z64, 8u32);
-        c_emit_mem_store(ctx, c_emit_ptr_add_const(ctx, dst, 8u32), z64, 8u32);
+    if nbytes <= 64u32 {
+        let z64 = if nbytes >= 8u32 { constant_node(ctx.tape, TY_U64, 0u64) } else { 0u32 };
+        var off = 0u32;
+        while off + 8u32 <= nbytes {
+            c_emit_mem_store(ctx, c_emit_ptr_add_const(ctx, dst, off), z64, 8u32);
+            off = off + 8u32;
+        }
+        if off + 4u32 <= nbytes {
+            c_emit_mem_store(ctx, c_emit_ptr_add_const(ctx, dst, off), constant_node(ctx.tape, TY_U32, 0u64), 4u32);
+            off = off + 4u32;
+        }
+        if off + 2u32 <= nbytes {
+            c_emit_mem_store(ctx, c_emit_ptr_add_const(ctx, dst, off), constant_node(ctx.tape, TY_U16, 0u64), 2u32);
+            off = off + 2u32;
+        }
+        if off < nbytes {
+            c_emit_mem_store(ctx, c_emit_ptr_add_const(ctx, dst, off), constant_node(ctx.tape, TY_U8, 0u64), 1u32);
+        }
         return;
     }
     let z = constant_node(ctx.tape, TY_U8, 0u64);
@@ -490,26 +591,40 @@ recursive fn c_cast(ctx: &CFnCtx, raw: CVal, dst_cty: U32) -> CVal {
 
     // Float <-> Float
     if c_ty_is_float(src_cty) && c_ty_is_float(dst_cty) {
-        let out = if src_cty == CTY_FLOAT { c_emit_f64_from_f32(ctx, cv_row(v)) } else { c_emit_f32_from_f64(ctx, cv_row(v)) };
+        let out = if src_cty == CTY_FLOAT {
+            value_node(tape, OP_F64_PROMOTE_F32, cv_row(v), 0, TY_F64)
+        } else {
+            value_node(tape, OP_F32_DEMOTE_F64, cv_row(v), 0, TY_F32)
+        };
         return cval_rval(out, dst_cty);
     }
     // Int -> Float/Double
     if !c_ty_is_float(src_cty) && c_ty_is_float(dst_cty) {
         let sgn = c_ty_is_signed(src_cty);
-        var f64_r = 0u32;
+        let to_f64 = dst_cty != CTY_FLOAT;
+        let out_ty = if to_f64 { TY_F64 } else { TY_F32 };
+        var iv = cv_row(v);
+        var cvt_op = 0u32;
         if is_wide(src_dty) {
-            f64_r = if sgn { c_emit_f64_from_i64(tape, rebrand_value(tape, cv_row(v), TY_I64)) }
-                else { c_emit_f64_from_u64(tape, rebrand_value(tape, cv_row(v), TY_U64)) };
+            iv = rebrand_value(tape, iv, if sgn { TY_I64 } else { TY_U64 });
+            cvt_op = if to_f64 {
+                if sgn { OP_F64_CONVERT_I64_S } else { OP_F64_CONVERT_I64_U }
+            } else {
+                if sgn { OP_F32_CONVERT_I64_S } else { OP_F32_CONVERT_I64_U }
+            };
         } else {
-            f64_r = if sgn { c_emit_f64_from_i32(tape, rebrand_value(tape, cv_row(v), TY_I32)) }
-                else { c_emit_f64_from_u32(tape, rebrand_value(tape, cv_row(v), TY_U32)) };
+            iv = rebrand_value(tape, iv, if sgn { TY_I32 } else { TY_U32 });
+            cvt_op = if to_f64 {
+                if sgn { OP_F64_CONVERT_I32_S } else { OP_F64_CONVERT_I32_U }
+            } else {
+                if sgn { OP_F32_CONVERT_I32_S } else { OP_F32_CONVERT_I32_U }
+            };
         }
-        let out = if dst_cty == CTY_FLOAT { c_emit_f32_from_f64(ctx, f64_r) } else { f64_r };
-        return cval_rval(out, dst_cty);
+        return cval_rval(value_node(tape, cvt_op, iv, 0, out_ty), dst_cty);
     }
     // Float/Double -> Int/Ptr
     if c_ty_is_float(src_cty) && !c_ty_is_float(dst_cty) {
-        let f64_r = if src_cty == CTY_FLOAT { c_emit_f64_from_f32(ctx, cv_row(v)) } else { cv_row(v) };
+        let f64_r = if src_cty == CTY_FLOAT { value_node(tape, OP_F64_PROMOTE_F32, cv_row(v), 0, TY_F64) } else { cv_row(v) };
         let sgn = c_ty_is_signed(dst_cty);
         let i64_r = c_emit_int64_from_f64(ctx, f64_r, sgn);
         return c_cast(ctx, cval_rval(i64_r, if sgn { CTY_LLONG } else { CTY_ULLONG }), dst_cty);
@@ -1527,6 +1642,30 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
         } else if is_wide(a0_ty) && is_wide(call_ret_dty) {
             if exact_host_name(ns, ne, "__builtin_bswap64") {
                 res_row = value_node(tape, OP_I64_BSWAP, a0, 0, call_ret_dty);
+            }
+        }
+    } else if is_direct && !uses_sret && arg_rows.length == 3u32 {
+        let ns = module[decl_row + MOD_FN_NAME_START];
+        let ne = module[decl_row + MOD_FN_NAME_END];
+        let a0 = arg_rows[0];
+        let a1 = arg_rows[1];
+        let a2 = arg_rows[2];
+        let nc = c_const_u32_of(tape, a2);
+        if u32_low(nc) != 0u32 {
+            let n = u32_high(nc);
+            if (exact_host_name(ns, ne, "memcpy") || exact_host_name(ns, ne, "__builtin_memcpy")) && n <= 64u32 {
+                c_emit_memcpy_call(ctx, a0, a1, n);
+                res_row = a0;
+            } else if (exact_host_name(ns, ne, "memmove") || exact_host_name(ns, ne, "__builtin_memmove")) &&
+                (n == 0u32 || n == 1u32 || n == 2u32 || n == 4u32 || n == 8u32) {
+                c_emit_memcpy_call(ctx, a0, a1, n);
+                res_row = a0;
+            } else if (exact_host_name(ns, ne, "memset") || exact_host_name(ns, ne, "__builtin_memset")) && n <= 64u32 {
+                let vc = c_const_u32_of(tape, a1);
+                if u32_low(vc) != 0u32 && u32_high(vc) == 0u32 {
+                    c_emit_memset_zero_call(ctx, a0, n);
+                    res_row = a0;
+                }
             }
         }
     }
