@@ -1611,7 +1611,7 @@ fn native_loop_licm_ivsr_once(tape: Words, result: U32, prof: TargetProfile, all
                 r = r + 7;
                 ri = ri + 1;
             }
-            let max_hoist = if inner { 10u32 } else { 4u32 };
+            let max_hoist = if inner { 10u32 } else { 6u32 };
             r = lb;
             var idx = row_index(lb);
             while r > hdr + 7 && hoisted_roots < max_hoist {
@@ -1632,7 +1632,7 @@ fn native_loop_licm_ivsr_once(tape: Words, result: U32, prof: TargetProfile, all
                     let neutral = (l_free && (is_un || tape[rr] == OP_CONST || r_free)) ||
                         (r_free && tape[l] == OP_CONST);
                     let is_csplat = rop == 512 && inner && l >= 7 && tape[l] == OP_CONST;
-                    if is_csplat || (is_zop && inner) || (!multi_back && (is_mul || is_chain || neutral)) {
+                    if is_csplat || (is_zop && (inner || !multi_back)) || (!multi_back && (is_mul || is_chain || neutral)) {
                         native_licm_mark_chain(tape, is_inv, hoist, r, hdr, lb);
                         hoisted_roots = hoisted_roots + 1;
                     }
@@ -2911,7 +2911,7 @@ fn native_ifconv_diamonds(tape: Words, result_in: U32, prof: TargetProfile) -> U
     let has_cmov = target_profile_has_cmov(prof);
     let allow_fp = target_profile_has_ifconv_fp(prof);
     let max_phis = if has_cmov { 2u32 } else { 1u32 };
-    let max_arm_ops = if has_cmov { 2u32 } else { 1u32 };
+    let max_arm_ops = if has_cmov && (u32_high(prof) & 255u32) != TARGET_ARCH_WASM32 { 4u32 } else if has_cmov { 2u32 } else { 1u32 };
     let max_bool_ops = if has_cmov { 4u32 } else { 3u32 };
     let entry_mark = tape[5];
     var result = result_in;
@@ -5463,10 +5463,22 @@ fn native_invert_int_cmp(op: U32) -> U32 {
     0u32
 }
 
+fn native_uniq_const_add(uniq_amt: Words, uniq_ty: Words, a: U32, t: U32) -> U32 {
+    var ui = 0u32;
+    while ui < uniq_amt.length {
+        if uniq_amt[ui] == a && uniq_ty[ui] == t { return ui; }
+        ui = ui + 1u32;
+    }
+    let idx = uniq_amt.length;
+    uniq_amt.push(a);
+    uniq_ty.push(t);
+    idx
+}
+
 // Fast shared Tape IR algebraic peephole:
 // 1. Fold `OP_I32_NE(rebranded_bool, 0)` -> `bool`, `OP_I32_EQ(rebranded_int_cmp, 0)` -> inverted cmp.
-// 2. Strength-reduce `mul(x, 2^k)` -> `shl(x, k)` (for 32/64-bit signed/unsigned/usize)
-//    and `mul(x, 1)` / `add(x, 0)` / `sub(x, 0)` -> `OP_ALIAS(x)`.
+// 2. Strength-reduce `mul(x, 2^k)` -> `shl`, `div_u(x, 2^k)` -> `shr_u`, `rem_u(x, 2^k)` -> `and`,
+//    `div_s(x, 2^k)` -> shift+bias (exact C99/Dew trunc-toward-zero), and `mul(x, 1)` -> alias.
 fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
     let end = tape.length;
     if end < 21u32 { return result_in; }
@@ -5475,6 +5487,7 @@ fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
     let need_sh_amt: Array<U32> = [];
     let need_sh_ty: Array<U32> = [];
     let need_sh_lhs: Array<U32> = [];
+    let need_sh_kind: Array<U32> = []; // 0=MUL->SHL, 1=DIV_U->SHR_U, 2=REM_U->AND, 3=DIV_S->shift-bias
 
     var r = TAPE_FIRST_ROW;
     var has_match_table = false;
@@ -5632,7 +5645,36 @@ fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
                                 need_sh_amt.push(sh);
                                 need_sh_ty.push(ty);
                                 need_sh_lhs.push(x);
+                                need_sh_kind.push(0u32);
                             }
+                        }
+                    }
+                }
+            }
+        } else if (op == OP_I32_DIV_S || op == OP_I64_DIV_S ||
+            op == OP_I32_DIV_U || op == OP_I64_DIV_U ||
+            op == OP_I32_REM_U || op == OP_I64_REM_U) && r != result_in {
+            let ty = tape[r + 6];
+            if native_licm_int_ty(ty) {
+                let l = unalias(tape, tape[r + 1]);
+                let rr = unalias(tape, tape[r + 2]);
+                if l >= TAPE_FIRST_ROW && rr >= TAPE_FIRST_ROW && tape[rr] == OP_CONST {
+                    var kc = constant_bits_at(tape, rr);
+                    let is64 = op == OP_I64_DIV_S || op == OP_I64_DIV_U || op == OP_I64_REM_U;
+                    if !is64 { kc = u32_pair(u32_low(kc), 0u32); }
+                    let sh = native_pow2_shift(kc);
+                    if sh != 0u32 {
+                        let is_s = op == OP_I32_DIV_S || op == OP_I64_DIV_S;
+                        let is_rem = op == OP_I32_REM_U || op == OP_I64_REM_U;
+                        let max_sh = if is_s { if is64 { 62u32 } else { 30u32 } }
+                            else if is_rem { 31u32 }
+                            else if is64 { 63u32 } else { 31u32 };
+                        if sh <= max_sh {
+                            need_sh_row.push(r);
+                            need_sh_amt.push(if is_rem { (1u32 << sh) - 1u32 } else { sh });
+                            need_sh_ty.push(ty);
+                            need_sh_lhs.push(l);
+                            need_sh_kind.push(if is_s { 3u32 } else if is_rem { 2u32 } else { 1u32 });
                         }
                     }
                 }
@@ -5653,26 +5695,32 @@ fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
 
     if need_sh_row.length == 0u32 || has_match_table { return result; }
 
-    // Deduplicate needed shift constants and emit them right after OP_PARAM prefix in block 0.
+    // Deduplicate needed shift/mask constants and emit them right after OP_PARAM prefix in block 0.
     let uniq_amt: Array<U32> = [];
     let uniq_ty: Array<U32> = [];
     let need_uid: Array<U32> = [];
+    let need_uid_sign: Array<U32> = [];
+    let need_uid_bias: Array<U32> = [];
     var ni = 0u32;
     while ni < need_sh_row.length {
         let a = need_sh_amt[ni];
         let t = need_sh_ty[ni];
-        var hit = U32_MAX;
-        var ui = 0u32;
-        while ui < uniq_amt.length {
-            if uniq_amt[ui] == a && uniq_ty[ui] == t { hit = ui; break; }
-            ui = ui + 1u32;
+        let kd = need_sh_kind[ni];
+        need_uid.push(native_uniq_const_add(&uniq_amt, &uniq_ty, a, t));
+        if kd == 3u32 {
+            let is64 = native_licm_wide_int_ty(t);
+            let sbit = if is64 { 63u32 } else { 31u32 };
+            need_uid_sign.push(native_uniq_const_add(&uniq_amt, &uniq_ty, sbit, t));
+            if a > 1u32 {
+                let bsh = (if is64 { 64u32 } else { 32u32 }) - a;
+                need_uid_bias.push(native_uniq_const_add(&uniq_amt, &uniq_ty, bsh, t));
+            } else {
+                need_uid_bias.push(0u32);
+            }
+        } else {
+            need_uid_sign.push(0u32);
+            need_uid_bias.push(0u32);
         }
-        if hit == U32_MAX {
-            hit = uniq_amt.length;
-            uniq_amt.push(a);
-            uniq_ty.push(t);
-        }
-        need_uid.push(hit);
         ni = ni + 1u32;
     }
 
@@ -5683,7 +5731,10 @@ fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
     let is_orig = &is_orig_buf;
     let remap_buf: Array<U32> = [];
     let remap = &remap_buf;
+    let anchor_buf: Array<U32> = [];
+    let anchor_remap = &anchor_buf;
     append_zero_words(remap, n_rows + 1u32);
+    append_zero_words(anchor_remap, n_rows + 1u32);
     var hi = 0u32;
     while hi < TAPE_STRIDE { out.push(tape[hi]); hi = hi + 1u32; }
     is_orig.push(0u32);
@@ -5715,15 +5766,69 @@ fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
             }
         }
         let nr = out.length;
+        anchor_remap[row_index(r)] = nr;
         if nptr < need_sh_row.length && need_sh_row[nptr] == r {
-            let new_op = if op == OP_I64_MUL { OP_I64_SHL } else { OP_I32_SHL };
+            let kd = need_sh_kind[nptr];
+            let rty = tape[r + 6];
+            if kd == 3u32 {
+                let is64 = op == OP_I64_DIV_S;
+                let op_shru = if is64 { OP_I64_SHR_U } else { OP_I32_SHR_U };
+                let op_shrs = if is64 { OP_I64_SHR_S } else { OP_I32_SHR_S };
+                let op_add = if is64 { OP_I64_ADD } else { OP_I32_ADD };
+                let c_sign = uniq_row[need_uid_sign[nptr]];
+                let c_k = uniq_row[need_uid[nptr]];
+                if need_sh_amt[nptr] == 1u32 {
+                    let t0 = out.length;
+                    out.push(op_shru); out.push(need_sh_lhs[nptr]); out.push(c_sign);
+                    out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                    is_orig.push(2u32);
+                    let t1 = out.length;
+                    out.push(op_add); out.push(need_sh_lhs[nptr]); out.push(t0);
+                    out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                    is_orig.push(2u32);
+                    let res_r = out.length;
+                    out.push(op_shrs); out.push(t1); out.push(c_k);
+                    out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                    is_orig.push(0u32);
+                    remap[row_index(r)] = res_r;
+                } else {
+                    let c_bias = uniq_row[need_uid_bias[nptr]];
+                    let s0 = out.length;
+                    out.push(op_shrs); out.push(need_sh_lhs[nptr]); out.push(c_sign);
+                    out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                    is_orig.push(2u32);
+                    let b0 = out.length;
+                    out.push(op_shru); out.push(s0); out.push(c_bias);
+                    out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                    is_orig.push(0u32);
+                    let t1 = out.length;
+                    out.push(op_add); out.push(need_sh_lhs[nptr]); out.push(b0);
+                    out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                    is_orig.push(2u32);
+                    let res_r = out.length;
+                    out.push(op_shrs); out.push(t1); out.push(c_k);
+                    out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                    is_orig.push(0u32);
+                    remap[row_index(r)] = res_r;
+                }
+                nptr = nptr + 1u32;
+                r = r + TAPE_STRIDE;
+                continue;
+            }
+            let new_op = if kd == 0u32 {
+                if op == OP_I64_MUL { OP_I64_SHL } else { OP_I32_SHL }
+            } else if kd == 1u32 {
+                if op == OP_I64_DIV_U { OP_I64_SHR_U } else { OP_I32_SHR_U }
+            } else {
+                if op == OP_I64_REM_U { OP_I64_AND } else { OP_I32_AND }
+            };
             out.push(new_op);
             out.push(need_sh_lhs[nptr]);
             out.push(uniq_row[need_uid[nptr]]);
             out.push(0u32);
             out.push(0u32);
             out.push(0u32);
-            out.push(tape[r + 6]);
+            out.push(rty);
             // Mark is_orig = 2 so word +1 is remapped while word +2 (already in out!) stays intact!
             is_orig.push(2u32);
             nptr = nptr + 1u32;
@@ -5777,6 +5882,7 @@ fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
     }
 
     remap[n_rows] = out.length;
+    anchor_remap[n_rows] = out.length;
     var hf = 1u32;
     while hf <= 5u32 {
         let hv = out[hf];
@@ -5793,7 +5899,7 @@ fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
     var oi = 0u32;
     while oi < out.length { tape.push(out[oi]); oi = oi + 1u32; }
     if dbg.length >= DBG_HDR_WORDS {
-        debug_side_remap(dbg, remap, remap, end, false);
+        debug_side_remap(dbg, anchor_remap, remap, end, false);
     }
     let _ = native_relabel_control(tape);
     if ures_old >= TAPE_FIRST_ROW && ures_old < end {
