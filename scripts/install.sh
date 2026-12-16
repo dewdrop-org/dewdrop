@@ -308,7 +308,9 @@ install_from_source() {
             (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out" --native-cli build/dew --root-dir "dewdrop-${PLATFORM}")
             ;;
         *)
-            (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out" --root-dir "dewdrop-${PLATFORM}")
+            (cd "$repo_dir" && SELF_HOST_PLATFORM="$PLATFORM" just dewlink dew dewtest dewbench dewdis)
+            (cd "$repo_dir" && build/dew build --no-auto-stdlib -o build/dewfmt @tooling/fmt/sources_portable.txt)
+            (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out" --native-cli build/dew --allow-missing-dewpkg --root-dir "dewdrop-${PLATFORM}")
             ;;
     esac
     DEW_ARCHIVE="$archive_out"
@@ -393,10 +395,11 @@ verify_installation() {
 
     if [ -x "$1/dew" ]; then
         shebang="$(head -c 2 "$1/dew" 2>/dev/null || true)"
-        if [ "$shebang" != "#!" ] || command -v python3 >/dev/null 2>&1; then
-            "$1/dew" --help >/dev/null 2>&1 || fail "dew CLI check failed."
-            ok "dew CLI is ready"
+        if [ "$shebang" = "#!" ]; then
+            fail "Installed 'dew' is a script instead of a compiled Dew binary."
         fi
+        "$1/dew" --help >/dev/null 2>&1 || fail "dew CLI check failed."
+        ok "dew CLI is ready"
     fi
 }
 
@@ -462,9 +465,6 @@ configure_path() {
 
 check_optional_tools() {
     missing=""
-    if [ "$PLATFORM_OS" != "linux" ]; then
-        command -v python3 >/dev/null 2>&1 || missing="${missing} python3"
-    fi
     command -v clang >/dev/null 2>&1 || missing="${missing} clang"
     command -v wasmtime >/dev/null 2>&1 || missing="${missing} wasmtime"
     if [ -n "$missing" ]; then

@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from link_wasm import exports, sections
 
-DEW = ROOT / "dew"
+DEW = ROOT / "build" / "dew"
 COMPILER = ROOT / "build" / "dewdrop-dew"
 
 
@@ -115,7 +115,7 @@ def main() -> int:
         no_tools = work / "no-tools"
         no_tools.mkdir()
         listed_without_qemu = subprocess.check_output(
-            [sys.executable, str(DEW), "bench", "--compiler", str(COMPILER),
+            [str(DEW), "bench", "--compiler", str(COMPILER),
              "--target=riscv64", "--list", str(src)],
             cwd=ROOT,
             env={**os.environ, "PATH": str(no_tools)},

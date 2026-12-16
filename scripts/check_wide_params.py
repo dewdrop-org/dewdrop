@@ -14,7 +14,7 @@ from native_link import C_FLAGS, LINK_FLAGS, dewlink_command, linux_objects
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPILER = ROOT / "build" / "dewdrop-dew"
-DEW_CLI = ROOT / "dew"
+DEW_CLI = ROOT / "build" / "dew"
 
 
 def check_x86_bool_abi(work: Path):

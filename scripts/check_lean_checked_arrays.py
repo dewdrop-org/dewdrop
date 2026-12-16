@@ -152,7 +152,7 @@ def check_runtime_probes(compiler: Path, runner: tuple[str, ...]) -> None:
         "--module", "ptr", str(ROOT / "stdlib/ptr.dew"),
         "--module", "slice", str(ROOT / "stdlib/slice.dew"),
     ]
-    build = [str(ROOT / "dew"), "build", "--compiler", str(compiler), "--target", "x86_64", "--os", "linux"]
+    build = [str(ROOT / "build" / "dew"), "build", "--compiler", str(compiler), "--target", "x86_64", "--os", "linux"]
     with tempfile.TemporaryDirectory(dir=ROOT / "build", prefix="checked-arrays-probe-") as directory:
         work = Path(directory)
         source = work / "checked_arrays_probe.dew"

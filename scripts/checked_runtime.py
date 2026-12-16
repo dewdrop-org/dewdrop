@@ -413,8 +413,6 @@ def native_storage(work, host, *, compiler_host=False, debugger_host=False, task
         lines.extend(debug_descriptor)
     if compiler_host:
         lines.extend(data("dh_text", compiler_records()))
-        if host in ("linux", "macos"):
-            lines.extend(data("dh_test_launcher", (ROOT / "scripts" / "compiler_test_command.py").read_bytes() + b"\0"))
     if host == "linux":
         lines.append('.section .note.GNU-stack,"",%progbits')
     source.write_text("\n".join(lines) + "\n", encoding="ascii")

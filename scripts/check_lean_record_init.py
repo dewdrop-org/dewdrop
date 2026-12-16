@@ -65,7 +65,7 @@ def run_fixture(args, runner, work, divisor, expected):
     executable = work / f"record-{divisor}"
     subprocess.run([args.clang, "--target=x86_64-linux-gnu", f"-DDIVISOR={divisor}",
                     "-c", work / "provider.S", "-o", provider], check=True)
-    subprocess.run([ROOT / "dew", "build", "--compiler", args.compiler, "--no-optimize",
+    subprocess.run([ROOT / "build" / "dew", "build", "--compiler", args.compiler, "--no-optimize",
                     "--target", "x86_64", "--os", "linux", "--link-provider", "order", provider,
                     "-o", executable, FIXTURE], check=True)
     result = subprocess.run([*runner, executable], capture_output=True)

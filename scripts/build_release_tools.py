@@ -13,7 +13,6 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from build_fmt import build_fmt
 from native_link import dewlink_command
 from self_host_matrix import native_host_arch
 
@@ -58,6 +57,7 @@ def build_linux_tools(
     compiler: Path,
     out_dir: Path,
     *,
+    host_dew: Path | None = None,
     include_dewpkg: bool = True,
     include_dewbug: bool = True,
 ) -> list[Path]:
@@ -94,17 +94,41 @@ def build_linux_tools(
             built.append(dest)
             print(f"built {name} ({platform}): {dest} ({dest.stat().st_size} B)")
 
-        # Native zero-libc streaming formatter (`dewfmt`)
+        runner_dew = host_dew
+        if runner_dew is None:
+            cand = ROOT / "build" / "dew"
+            if cand.is_file():
+                runner_dew = cand
+            elif not cross:
+                runner_dew = out_dir / "dew"
+            else:
+                raise RuntimeError("cross build_release_tools requires --host-dew pointing to a host-executable `dew` binary")
+
+        # Native zero-libc streaming formatter (`dewfmt`) via pure-Dew scripts/dew/build_fmt.dew
         fmt_out = out_dir / "dewfmt"
-        build_fmt(fmt_out, compiler, arch)
+        subprocess.run(
+            [
+                str(runner_dew), "run", "--compiler", str(compiler),
+                "@scripts/dew/std_deps.rsp", "scripts/dew/build_fmt.dew",
+                "--",
+                "--arch", arch,
+                "--compiler", str(compiler),
+                "--output", str(fmt_out),
+            ],
+            cwd=ROOT,
+            check=True,
+        )
+        fmt_out.chmod(0o755)
         built.append(fmt_out)
 
-        # Native 100% self-hosted debugger (`dewbug`) where supported
+        # Native 100% self-hosted debugger (`dewbug`) via pure-Dew scripts/dew/build_dewbug.dew
         if include_dewbug and arch in ("x86_64", "aarch64"):
             dbg_out = out_dir / "dewbug"
             subprocess.run(
                 [
-                    sys.executable, str(ROOT / "scripts" / "build_dewbug.py"),
+                    str(runner_dew), "run", "--compiler", str(compiler),
+                    "@scripts/dew/std_deps.rsp", "scripts/dew/build_dewbug.dew",
+                    "--",
                     "--platform", platform,
                     "--compiler", str(compiler),
                     "--output", str(dbg_out),
@@ -149,6 +173,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=("linux-x86_64", "linux-aarch64", "linux-riscv64"))
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
+    parser.add_argument("--host-dew", type=Path, help="host-executable native `dew` binary")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--no-dewpkg", action="store_true")
     parser.add_argument("--no-dewbug", action="store_true")
@@ -158,6 +183,7 @@ def main(argv: list[str]) -> int:
         args.platform,
         args.compiler.resolve(strict=True),
         args.out_dir.resolve(),
+        host_dew=args.host_dew.resolve(strict=True) if args.host_dew else None,
         include_dewpkg=not args.no_dewpkg,
         include_dewbug=not args.no_dewbug,
     )

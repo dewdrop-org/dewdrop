@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """End-to-end verification of CLI & dew.json stdlib auto-resolution.
 
-Exercises BOTH the self-hosted native Dew CLI (`build/dew`) and the Python CLI
-wrapper (`DEW_USE_PYTHON_CLI=1 ./dew`) across all subcommands and safety rules.
+Exercises the self-hosted native Dew CLI (`build/dew`) and Wasm-backed LSP
+across all subcommands and safety rules.
 """
 
 from __future__ import annotations
@@ -17,9 +17,6 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
-
-import stdlib_resolve as py_sr
 
 
 def run(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: int = 120) -> subprocess.CompletedProcess[str]:
@@ -550,40 +547,26 @@ def check_installed_layout() -> None:
         stale_env = {**clean_env, "DEW_STDLIB_DIR": str(stale_stdlib)}
         r_plain_native = run([str(install_dir / "dew"), "check", str(plain)], cwd=user_dir, env=stale_env)
         assert_ok(r_plain_native, "installed layout: missing manifest.json fallback (native)")
-        r_plain_py = run(
-            [sys.executable, str(ROOT / "dew"), "check", str(plain)],
-            cwd=user_dir,
-            env={**stale_env, "DEW_USE_PYTHON_CLI": "1"},
-        )
-        assert_ok(r_plain_py, "installed layout: missing manifest.json fallback (python)")
 
         env_override = {**clean_env, "DEW_STDLIB_DIR": str(moved_stdlib)}
         r2 = run([str(install_dir / "dew"), "run", str(app)], cwd=user_dir, env=env_override)
         assert_ok(r2, "installed layout: DEW_STDLIB_DIR override")
         assert r2.stdout == "installed-ok\n", f"unexpected output: {r2.stdout!r}"
 
-        # Also test Python CLI with DEW_STDLIB_DIR from outside the repo
-        py_env = {**env_override, "DEW_USE_PYTHON_CLI": "1"}
-        r3 = run([sys.executable, str(ROOT / "dew"), "check", str(app)], cwd=user_dir, env=py_env)
-        assert_ok(r3, "installed layout: Python CLI with DEW_STDLIB_DIR")
-
     print("  [ok] installed layout & DEW_STDLIB_DIR checks passed")
 
 
 def check_rules_sync() -> None:
-    print("Checking canonical stdlib resolver rules sync across JSON, Python, and JS...")
+    print("Checking canonical stdlib resolver rules JSON...")
     rules_path = ROOT / "tooling" / "common" / "stdlib_resolver_rules.json"
     canonical = json.loads(rules_path.read_text(encoding="utf-8"))
-    assert py_sr.EMBEDDED_RESOLVER_RULES == canonical, (
-        "scripts/stdlib_resolve.py EMBEDDED_RESOLVER_RULES drifted from tooling/common/stdlib_resolver_rules.json"
-    )
-    assert py_sr.load_resolver_rules() == canonical
-    print("  [ok] canonical rules JSON == Python mirror (JS LSP uses Wasm scanner directly)")
+    assert isinstance(canonical, dict) and canonical, "stdlib_resolver_rules.json must be non-empty"
+    print("  [ok] canonical rules JSON valid (native Dew CLI & Wasm LSP share stdlib_scan.dew)")
 
 
 def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> None:
-    """Run identical test cases across Native Dew CLI, Python, and Wasm-LSP resolvers."""
-    print("Checking cross-resolver parity (Dew CLI == Python == Wasm LSP)...")
+    """Run identical test cases across Native Dew CLI and Wasm-LSP resolvers."""
+    print("Checking cross-resolver parity (Dew CLI == Wasm LSP)...")
     node = shutil.which("node")
     assert node is not None, "node is required for cross-resolver parity checks"
     std_dir = (ROOT / "stdlib").resolve()
@@ -932,7 +915,6 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
     with tempfile.TemporaryDirectory(prefix="dew-stdlib-parity-") as td:
         root_tmp = Path(td)
         js_specs = []
-        py_results: dict[str, list[str]] = {}
         dew_results: dict[str, list[str]] = {}
 
         for idx, (label, files_map, expected, opts) in enumerate(cases):
@@ -952,18 +934,7 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
 
             auto_stdlib = opts.get("auto_stdlib", True)
 
-            # 1. Python resolver
-            resolved_py = py_sr.resolve_stdlib_sources(
-                cdir,
-                src_paths,
-                auto_stdlib=auto_stdlib,
-                discovered=False,
-                stdlib_dir=std_dir,
-            )
-            added_py = [p.stem for p in resolved_py[len(src_paths):]]
-            py_results[label] = added_py
-
-            # 2. Native Dew CLI (`build/dew resolve-stdlib`)
+            # Native Dew CLI (`build/dew resolve-stdlib`)
             dew_args = [str(native_cli), "resolve-stdlib"]
             if not auto_stdlib:
                 dew_args.append("--no-auto-stdlib")
@@ -1007,14 +978,12 @@ def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> N
 
         for label, _, expected, _ in cases:
             got_dew = dew_results[label]
-            got_py = py_results[label]
-            assert got_dew == got_py, f"[{label}] Dew CLI != Python: dew={got_dew} py={got_py}"
             if has_wasm:
                 got_wasm = wasm_results[label]
                 assert got_dew == got_wasm, f"[{label}] Dew CLI != Wasm LSP: dew={got_dew} wasm={got_wasm}"
             assert got_dew == expected, f"[{label}] resolved modules mismatch: got {got_dew}, expected {expected}"
 
-    mode_desc = "3/3 resolvers (Dew CLI, Python, Wasm LSP)" if has_wasm else "2/2 resolvers (Dew CLI, Python; build language-service for Wasm)"
+    mode_desc = "2/2 resolvers (Dew CLI, Wasm LSP)" if has_wasm else "Dew CLI (build language-service for Wasm)"
     print(f"  [ok] cross-resolver parity passed ({len(cases)} cases across {mode_desc})")
 
 
@@ -1036,12 +1005,8 @@ def main(argv: list[str] | None = None) -> int:
     assert native_cli.is_file(), "build/dew is missing; run `just tools` first"
 
     env_native = base_env.copy()
-    env_native.pop("DEW_USE_PYTHON_CLI", None)
     check_cross_resolver_parity(native_cli, env_native)
     check_cli_mode("native-dew", [str(native_cli)], env_native)
-
-    env_py = {**base_env, "DEW_USE_PYTHON_CLI": "1"}
-    check_cli_mode("python-dew", [sys.executable, str(ROOT / "dew")], env_py)
 
     check_installed_layout()
     print("ALL STDLIB AUTO-RESOLUTION CHECKS PASSED")

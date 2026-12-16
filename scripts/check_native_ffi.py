@@ -80,7 +80,7 @@ def check_cross_libc_assembly(args, work):
 def check_c_ffi(args, work, platform, arch):
     c_dir = work / "c-ffi"
     c_dir.mkdir()
-    dew_cli = (sys.executable, str(ROOT / "dew"))
+    dew_cli = (str(ROOT / "build" / "dew"),)
     from native_link import dewlink_command
     def link_native(obj, out, *extra, **kwargs):
         return run(*dewlink_command(platform, obj, out, *extra), **kwargs)
@@ -314,7 +314,7 @@ pub fn main() -> U32 { missing_sym() }
 def check_zig_ffi(args, zig_cmd, work):
     z_dir = work / "zig-ffi"
     z_dir.mkdir()
-    dew_cli = (sys.executable, str(ROOT / "dew"))
+    dew_cli = (str(ROOT / "build" / "dew"),)
 
     # 1. Zig freestanding (zero-libc) with @memcpy, @memset, and re-entry into Dew
     zig_free = z_dir / "zig_free.zig"
@@ -399,7 +399,7 @@ pub fn main() -> U32 {
 def check_rust_ffi(args, rustc_cmd, work, platform):
     r_dir = work / "rust-ffi"
     r_dir.mkdir()
-    dew_cli = (sys.executable, str(ROOT / "dew"))
+    dew_cli = (str(ROOT / "build" / "dew"),)
 
     # 1. Rust #![no_std] staticlib (panic=abort, zero-libc) exercising memcpy, memset, bcmp, memcmp
     rs_nostd = r_dir / "nostd.rs"

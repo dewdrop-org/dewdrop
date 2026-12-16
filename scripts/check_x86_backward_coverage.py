@@ -270,7 +270,7 @@ def main() -> int:
             compile_and_check_backward(compiler, fs_src, "linux", flags, elf_magic, label)
 
         # 3. Verify linked native execution parity across release, debug+full, and --no-simd.
-        dew_cli = ROOT / "dew"
+        dew_cli = ROOT / "build" / "dew"
         for label, extra in [
             ("exec release", ["--opt=release"]),
             ("exec release no_simd", ["--opt=release", "--no-simd"]),

@@ -13,7 +13,7 @@ import tempfile
 import wasmtime
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "runtime"))
+sys.path.insert(0, str(ROOT / "scripts"))
 from wasm_host import Host
 
 TRAP_ASSERT = b"trap: assertion failed\n"
@@ -191,7 +191,7 @@ def check(args, directory):
     )
     crypto_out = directory / "sweep3-wasm-crypto.wasm"
     subprocess.run(
-        [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-wasi",
+        [str(ROOT / "build" / "dew"), "build", "--target=wasm32-wasi",
          "-o", str(crypto_out), str(crypto_src)],
         check=True,
         env={**os.environ, "DEW_COMPILER": str(args.compiler.resolve()), "DEW_USE_PYTHON_CLI": "1"},

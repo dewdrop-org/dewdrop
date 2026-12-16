@@ -63,7 +63,7 @@ def main():
     compile_dew(compiler, "wasm32-unknown", sources, wasm)
     run((args.wasm_validate, wasm))
     run((native_executable,), expected=42, quiet=True)
-    run((sys.executable, "runtime/wasm_host.py", wasm), expected=42, quiet=True)
+    run((sys.executable, "scripts/wasm_host.py", wasm), expected=42, quiet=True)
     print("stdlib fixture passed on Linux x86-64 and Wasm (result 42 on both)")
 
 
