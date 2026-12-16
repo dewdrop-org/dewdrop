@@ -185,6 +185,98 @@ fn c_emit_memcpy(ctx: &CFnCtx, dst: U32, src: U32, nbytes: U32) -> Unit {
     let _ = value_node(ctx.tape, OP_MEM_BULK, 0u32, effect_args3(ctx.tape, dst, src, len_node), TY_UNIT);
 }
 
+fn c_unwrap_ptr(tape: Words, row_in: U32) -> U32 {
+    var r = unalias(tape, row_in);
+    var steps = 0u32;
+    while r >= TAPE_FIRST_ROW && r < tape.length && steps < 4u32 {
+        let op = tape[r];
+        if op == OP_REBRAND {
+            r = unalias(tape, tape[r + 1]);
+            steps = steps + 1u32;
+        } else {
+            break;
+        }
+    }
+    r
+}
+
+fn c_const_u32_of(tape: Words, row_in: U32) -> U64 {
+    var r = unalias(tape, row_in);
+    var steps = 0u32;
+    while r >= TAPE_FIRST_ROW && r < tape.length && steps < 6u32 {
+        let op = tape[r];
+        if op == OP_CONST {
+            let v = constant_bits_at(tape, r);
+            if u32_high(v) == 0u32 { return u32_pair(1u32, u32_low(v)); }
+            return 0u64;
+        }
+        if op == OP_REBRAND || op == OP_I64_EXTEND_I32_U || op == OP_U32_LOW {
+            r = unalias(tape, tape[r + 1]);
+            steps = steps + 1u32;
+        } else if op == OP_I64_EXTEND_I32_S {
+            let inner = unalias(tape, tape[r + 1]);
+            if inner >= TAPE_FIRST_ROW && inner < tape.length && tape[inner] == OP_CONST {
+                let iv = constant_bits_at(tape, inner);
+                if u32_high(iv) == 0u32 && (u32_low(iv) & U32_SIGN_BIT) == 0u32 {
+                    return u32_pair(1u32, u32_low(iv));
+                }
+                return 0u64;
+            }
+            r = inner;
+            steps = steps + 1u32;
+        } else if op == OP_U32_PAIR {
+            let hi = unalias(tape, tape[r + 2]);
+            if hi >= TAPE_FIRST_ROW && hi < tape.length && tape[hi] == OP_CONST && constant_bits_at(tape, hi) == 0u64 {
+                r = unalias(tape, tape[r + 1]);
+                steps = steps + 1u32;
+            } else {
+                return 0u64;
+            }
+        } else {
+            return 0u64;
+        }
+    }
+    0u64
+}
+
+fn c_emit_memcpy_call(ctx: &CFnCtx, dst: U32, src: U32, nbytes: U32) -> Unit {
+    if nbytes == 0u32 { return; }
+    let tape = ctx.tape;
+    tape[6] = tape[6] | TAPE_FLAG_MEMORY_EFFECT;
+    let src_ua = if tape[c_unwrap_ptr(tape, src)] == OP_STACK_ALLOCA { 0u32 } else { 64u32 };
+    let dst_ua = if tape[c_unwrap_ptr(tape, dst)] == OP_STACK_ALLOCA { 0u32 } else { 64u32 };
+    var off = 0u32;
+    while off < nbytes {
+        let rem = nbytes - off;
+        let w = if rem >= 8u32 { 8u32 } else if rem >= 4u32 { 4u32 } else if rem >= 2u32 { 2u32 } else { 1u32 };
+        let ty = if w == 8u32 { TY_U64 } else if w == 4u32 { TY_U32 } else if w == 2u32 { TY_U16 } else { TY_U8 };
+        let s_addr = c_emit_ptr_add_const(ctx, src, off);
+        let d_addr = c_emit_ptr_add_const(ctx, dst, off);
+        let lfl = w | (if w > 1u32 { src_ua } else { 0u32 });
+        let sfl = w | (if w > 1u32 { dst_ua } else { 0u32 });
+        let v = value_node(tape, OP_MEM_LOAD, lfl, effect_args1(tape, s_addr), ty);
+        let _ = value_node(tape, OP_MEM_STORE, sfl, effect_args2(tape, d_addr, v), TY_UNIT);
+        off = off + w;
+    }
+}
+
+fn c_emit_memset_zero_call(ctx: &CFnCtx, dst: U32, nbytes: U32) -> Unit {
+    if nbytes == 0u32 { return; }
+    let tape = ctx.tape;
+    tape[6] = tape[6] | TAPE_FLAG_MEMORY_EFFECT;
+    let dst_ua = if tape[c_unwrap_ptr(tape, dst)] == OP_STACK_ALLOCA { 0u32 } else { 64u32 };
+    var off = 0u32;
+    while off < nbytes {
+        let rem = nbytes - off;
+        let w = if rem >= 8u32 { 8u32 } else if rem >= 4u32 { 4u32 } else if rem >= 2u32 { 2u32 } else { 1u32 };
+        let ty = if w == 8u32 { TY_U64 } else if w == 4u32 { TY_U32 } else if w == 2u32 { TY_U16 } else { TY_U8 };
+        let d_addr = c_emit_ptr_add_const(ctx, dst, off);
+        let sfl = w | (if w > 1u32 { dst_ua } else { 0u32 });
+        let _ = value_node(tape, OP_MEM_STORE, sfl, effect_args2(tape, d_addr, constant_node(tape, ty, 0u64)), TY_UNIT);
+        off = off + w;
+    }
+}
+
 // Copy a small flat struct (1..4 non-bitfield scalar fields) field-by-field with exact scalar types
 // so Tape IR SROA can promote the struct's fields directly into SSA registers; falls back to c_emit_memcpy.
 fn c_emit_record_copy(ctx: &CFnCtx, dst: U32, src: U32, rec_cty: U32) -> Unit {
@@ -1527,6 +1619,30 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
         } else if is_wide(a0_ty) && is_wide(call_ret_dty) {
             if exact_host_name(ns, ne, "__builtin_bswap64") {
                 res_row = value_node(tape, OP_I64_BSWAP, a0, 0, call_ret_dty);
+            }
+        }
+    } else if is_direct && !uses_sret && arg_rows.length == 3u32 {
+        let ns = module[decl_row + MOD_FN_NAME_START];
+        let ne = module[decl_row + MOD_FN_NAME_END];
+        let a0 = arg_rows[0];
+        let a1 = arg_rows[1];
+        let a2 = arg_rows[2];
+        let nc = c_const_u32_of(tape, a2);
+        if u32_low(nc) != 0u32 {
+            let n = u32_high(nc);
+            if (exact_host_name(ns, ne, "memcpy") || exact_host_name(ns, ne, "__builtin_memcpy")) && n <= 64u32 {
+                c_emit_memcpy_call(ctx, a0, a1, n);
+                res_row = a0;
+            } else if (exact_host_name(ns, ne, "memmove") || exact_host_name(ns, ne, "__builtin_memmove")) &&
+                (n == 0u32 || n == 1u32 || n == 2u32 || n == 4u32 || n == 8u32) {
+                c_emit_memcpy_call(ctx, a0, a1, n);
+                res_row = a0;
+            } else if (exact_host_name(ns, ne, "memset") || exact_host_name(ns, ne, "__builtin_memset")) && n <= 64u32 {
+                let vc = c_const_u32_of(tape, a1);
+                if u32_low(vc) != 0u32 && u32_high(vc) == 0u32 {
+                    c_emit_memset_zero_call(ctx, a0, n);
+                    res_row = a0;
+                }
             }
         }
     }
