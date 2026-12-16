@@ -386,14 +386,14 @@ fn case_12() -> U32 {
     expect_fail(&t, 0, VERIFY_ERR_BAD_EDGE_TARGET, e, 12)
 }
 
-// 13. OP_SELECT targeting non-phi row
+// 13. OP_SELECT with incompatible arm/result type
 fn case_13() -> U32 {
     let t: Array<U32> = [];
     new_tape(&t);
     let c = push_row(&t, OP_CONST, 1, 0, 0, TY_BOOL);
     let v = push_row(&t, OP_CONST, 5, 0, 0, TY_U32);
-    let sel = push_row(&t, OP_SELECT, v, v, v, c);
-    expect_fail(&t, 0, VERIFY_ERR_BAD_SELECT_PHI, sel, 13)
+    let sel = push_row(&t, OP_SELECT, v, v, c, TY_F64);
+    expect_fail(&t, sel, VERIFY_ERR_BAD_TYPE, sel, 13)
 }
 
 // 14. Cyclic OP_EDGE_MOVE list
@@ -1084,13 +1084,13 @@ fn case_47() -> U32 {
     let rc2 = expect_fail(&t2, 0, VERIFY_ERR_BAD_EDGE_TARGET, e2, 47);
     if rc2 != 0 { return rc2; }
 
-    // 47c: OP_SELECT-target OP_PHI with non-zero +1/+2 is rejected
+    // 47c: Orphaned OP_PHI with non-zero +1 and zero owner block is rejected
     let t3: Array<U32> = [];
     new_tape(&t3);
     let c3 = push_row(&t3, OP_PARAM, 0, 0, 0, TY_BOOL);
     let a3 = push_row(&t3, OP_PARAM, 1, 0, 0, TY_U32);
     let b3 = push_row(&t3, OP_PARAM, 2, 0, 0, TY_U32);
-    let sel3 = push_row(&t3, OP_SELECT, a3, b3, 35, c3);
+    let sel3 = push_row(&t3, OP_SELECT, a3, b3, c3, TY_U32);
     let phi3 = push_row(&t3, OP_PHI, sel3, 0, 0, TY_U32);
     let rc3 = expect_fail(&t3, phi3, VERIFY_ERR_BAD_PHI_OWNER, phi3, 47);
     if rc3 != 0 { return rc3; }
