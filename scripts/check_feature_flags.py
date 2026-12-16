@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "runtime"))
+sys.path.insert(0, str(ROOT / "scripts"))
 from wasm_host import Host
 from self_host_matrix import native_host_arch, native_host_os
 
@@ -400,14 +400,14 @@ pub fn leaked_define() -> U32 { 999u32 }
     ):
         assert compile_wasm(sep_src, artifact, bad) == 2, bad
 
-    # End-to-end execution via both native build/dew and Python ./dew
+    # End-to-end execution via native build/dew
     cli_src = directory / "cli_const_feat.dew"
     cli_src.write_text(
         '#feature(use_fast && tier >= 2 && tag == "prod")\n'
         'pub fn main() -> I32 { if FLAG && NAME.len == 3u32 { VAL } else { 1 } }\n',
         encoding="utf-8",
     )
-    for cli in (str(ROOT / "build" / "dew"), str(ROOT / "dew")):
+    for cli in (str(ROOT / "build" / "dew"),):
         if not Path(cli).exists():
             continue
         r = subprocess.run(

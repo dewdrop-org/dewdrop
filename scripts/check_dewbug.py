@@ -1362,7 +1362,7 @@ def run_wasm_fixture_checks(compiler: Path, wasmtime: str, work: Path):
     # 1. Build dewbug Wasm-JS bundle (`dewbug.mjs` + `dewbug.wasm`) directly from dewbug/sources_wasm.txt
     dewbug_mjs = work / "dewbug.mjs"
     subprocess.run(
-        (sys.executable, str(ROOT / "dew"), "build", "--compiler", str(compiler),
+        (str(ROOT / "build" / "dew"), "build", "--compiler", str(compiler),
          "--target=wasm-js", "--no-top-level-await", "-o", str(dewbug_mjs),
          *(str(p) for p in dewbug_wasm_sources())),
         cwd=ROOT, check=True, capture_output=True, timeout=120,
@@ -1841,7 +1841,7 @@ def main():
 
             # Cross-platform desktop builds: Windows x86-64/ARM64 PE32+ .exe + macOS ARM64/x86-64 Mach-O bundles!
             win_x64_exe = work / "dewbug-x64.exe"
-            subprocess.run((sys.executable, str(ROOT / "scripts/build_dewbug.py"),
+            subprocess.run((str(ROOT / "build" / "dew"), "run", "@scripts/dew/std_deps.rsp", "scripts/dew/build_dewbug.dew", "--",
                             "--compiler", str(args.compiler), "--platform", "windows-x86_64",
                             "--mode", "dap", "--output", str(win_x64_exe)),
                            cwd=ROOT, check=True, timeout=60, capture_output=True)
@@ -1849,7 +1849,7 @@ def main():
             print(f"  [ok] dewbug Windows x86-64 PE32+ DAP executable cross-link passed ({win_x64_exe.stat().st_size} B zero-CRT PE32+ .exe)")
 
             win_arm64_exe = work / "dewbug-arm64.exe"
-            subprocess.run((sys.executable, str(ROOT / "scripts/build_dewbug.py"),
+            subprocess.run((str(ROOT / "build" / "dew"), "run", "@scripts/dew/std_deps.rsp", "scripts/dew/build_dewbug.dew", "--",
                             "--compiler", str(args.compiler), "--platform", "windows-aarch64",
                             "--mode", "dap", "--output", str(win_arm64_exe)),
                            cwd=ROOT, check=True, timeout=60, capture_output=True)
@@ -1927,7 +1927,7 @@ def main():
                 print("  [ok] Windows x86-64 debug leaf prologue/epilogue stack balance checks passed")
 
             mac_arm64_dir = work / "dewbug-macos-arm64"
-            subprocess.run((sys.executable, str(ROOT / "scripts/build_dewbug.py"),
+            subprocess.run((str(ROOT / "build" / "dew"), "run", "@scripts/dew/std_deps.rsp", "scripts/dew/build_dewbug.dew", "--",
                             "--compiler", str(args.compiler), "--platform", "macos-aarch64",
                             "--mode", "dap", "--emit-macos-objects", "--output", str(mac_arm64_dir)),
                            cwd=ROOT, check=True, timeout=60, capture_output=True)
@@ -1936,7 +1936,7 @@ def main():
             print(f"  [ok] dewbug macOS ARM64 Mach-O DAP object bundle passed ({len(mac_arm64_objs)} Mach-O objects, {sum(p.stat().st_size for p in mac_arm64_objs)} B)")
 
             mac_x64_dir = work / "dewbug-macos-x64"
-            subprocess.run((sys.executable, str(ROOT / "scripts/build_dewbug.py"),
+            subprocess.run((str(ROOT / "build" / "dew"), "run", "@scripts/dew/std_deps.rsp", "scripts/dew/build_dewbug.dew", "--",
                             "--compiler", str(args.compiler), "--platform", "macos-x86_64",
                             "--mode", "dap", "--emit-macos-objects", "--output", str(mac_x64_dir)),
                            cwd=ROOT, check=True, timeout=60, capture_output=True)
@@ -2028,9 +2028,7 @@ def main():
                 assert "S_DEFRANGE_REGISTER_REL" not in dump, dump
         print("  [ok] Windows CodeView optimized constant/register location checks passed (x86_64 + aarch64)")
 
-        # Wave 3D regression checks (#57 via dewlink, #61 via dewbug, #67)
-        import bench_dew
-
+        # Wave 3D regression checks (#57 via dewlink, #61 via dewbug)
         # Bug #57: non-ds_* extern "rt" without --compiler-host must fail cleanly as unresolved extern
         rt_src = work / "custom_rt.dew"
         rt_src.write_text('extern "rt" { fn custom_rt_sym() -> U32 = "custom_rt_sym" }\npub fn main() -> U32 { custom_rt_sym() }\n', encoding="utf-8")
@@ -2039,15 +2037,7 @@ def main():
         rt_res = subprocess.run(dewlink_command("linux-x86_64", rt_obj, work / "custom_rt", "--compiler", str(Path(args.compiler).resolve())),
                                 cwd=work, capture_output=True, text=True, timeout=30)
         assert rt_res.returncode != 0 and "unresolved native extern namespace" in rt_res.stderr, (rt_res.returncode, rt_res.stderr)
-
-        # Bug #67: bench_dew.run_with_rusage fallback must not deadlock on large stderr output
-        import os as _os
-        rc_b, out_b, err_b, _ = bench_dew.run_with_rusage(
-            (sys.executable, "-c", "import sys; sys.stderr.write('e' * 200000); sys.stderr.flush(); sys.stdout.write('ok')"),
-            cwd=work, env=_os.environ.copy(), measure_helper=None,
-        )
-        assert rc_b == 0 and out_b == b"ok" and len(err_b) == 200000
-        print("  [ok] Wave 3D regression checks passed (#57, #61 via dewbug, #67)")
+        print("  [ok] Wave 3D regression checks passed (#57, #61 via dewbug)")
 
     print("100% self-hosted dewbug verification PASSED.")
 

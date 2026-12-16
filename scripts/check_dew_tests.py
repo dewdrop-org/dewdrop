@@ -9,12 +9,16 @@ import sys
 import tempfile
 import zipfile
 
-from test_dew import tool_environment
-
-
 ROOT = Path(__file__).resolve().parents[1]
 COMPILER = ROOT / "build" / "dewdrop-dew"
-CLI = ROOT / "dew"
+CLI = ROOT / "build" / "dew"
+
+
+def tool_environment():
+    env = os.environ.copy()
+    tool_dir = ROOT / "build"
+    env["PATH"] = str(tool_dir) + os.pathsep + env.get("PATH", "")
+    return env
 
 APP = b"""pub fn main() -> U32 { 42 }
 pub fn run(mode: U32) -> U32 { mode + 1 }
@@ -116,14 +120,15 @@ test "inactive" { missing_function() }
     (tests / "math_test.dew").write_text(
         '#feature(runtime == "native")\ntest "discovered test" { assert(double(21) == 42) }'
     )
-    for command in ((COMPILER, "test"), (sys.executable, CLI, "test")):
+    for command in ((COMPILER, "test"), (CLI, "test")):
         result = subprocess.run(command, cwd=tests, capture_output=True)
         assert (result.returncode, result.stdout.splitlines(), result.stderr) == (
             0, [b"test 'discovered test' ... ok", b"1 passed, 0 failed"], b"",
         ), result
 
     archive = work / "dewdrop.zip"
-    subprocess.run((sys.executable, ROOT / "scripts" / "package_release.py", COMPILER, archive),
+    subprocess.run((sys.executable, ROOT / "scripts" / "package_release.py", COMPILER, archive,
+                    "--native-cli", CLI, "--allow-missing-dewpkg"),
                    check=True, capture_output=True)
     release = work / "release"
     with zipfile.ZipFile(archive) as packaged:

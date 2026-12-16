@@ -12,7 +12,6 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "runtime"))
 sys.path.insert(0, str(ROOT / "scripts"))
 from checked_runtime import checked_state_bytes
 from wasm_host import Host

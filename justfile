@@ -207,9 +207,9 @@ self-host:
             tooling/cli/link_desktop.dew tooling/cli/link_desktop_debug.dew \
             tooling/cli/dwarf_elf.dew tooling/cli/dwarf_obj.dew \
             scripts/checked_runtime.py \
-            scripts/debug_runtime_layout.py scripts/dwarf_elf.py scripts/dwarf_macho.py \
-            scripts/codeview.py scripts/windows_unwind.py scripts/package_link.py \
-            scripts/compiler_test_command.py scripts/self_host_matrix.py; do
+            scripts/debug_runtime_layout.py scripts/dwarf_elf.py \
+            scripts/codeview.py scripts/package_link.py \
+            scripts/self_host_matrix.py; do
             if [[ -e "$source" && "$source" -nt "$output" ]]; then
                 outdated=true
                 break
@@ -579,9 +579,6 @@ check-dewbug: self-host dewbug
 check-wasm-js: dew
     {{ quote(PYTHON) }} scripts/check_wasm_js.py
 
-check-wasm-freestanding-abi: self-host
-    {{ quote(PYTHON) }} scripts/check_wasm_freestanding_abi.py --compiler {{ quote(SELF_HOST_EXE) }}
-
 check-wide-params: dew language-service
     {{ quote(PYTHON) }} scripts/check_wide_params.py
 
@@ -615,7 +612,7 @@ language-service: dew
         outdated=false
         mapfile -t ls_srcs < <(grep -v '^[[:space:]]*#' tooling/analysis/sources.txt | grep -v '^[[:space:]]*$' | sed 's|^|tooling/analysis/|')
         mapfile -t dbg_srcs < <(grep -v '^[[:space:]]*#' dewbug/sources_wasm.txt | grep -v '^[[:space:]]*$')
-        for f in {{ quote(SELF_HOST_EXE) }} build/dew build/dewlink justfile dew \
+        for f in {{ quote(SELF_HOST_EXE) }} build/dew build/dewlink justfile \
             scripts/dew/build_language_service.dew scripts/link_wasm_js.py scripts/link_wasm.py \
             tooling/analysis/sources.txt dewbug/sources_wasm.txt \
             "${ls_srcs[@]}" "${dbg_srcs[@]}"; do
@@ -668,27 +665,8 @@ dewfmt: dew
     fi
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_fmt.dew
 
-dewdis: self-host dewlink
-    #!/usr/bin/env bash
-    set -euo pipefail
-    output=build/dewdis
-    manifest=tooling/dis/sources.txt
-    mapfile -t srcs < <(grep -v '^[[:space:]]*#' "$manifest" | grep -v '^[[:space:]]*$')
-    if [[ -x "$output" ]]; then
-        outdated=false
-        for f in {{ quote(SELF_HOST_EXE) }} justfile scripts/build_dis.py build/dewlink \
-            "$manifest" "${srcs[@]}"; do
-            if [[ -e "$f" && "$f" -nt "$output" ]]; then
-                outdated=true
-                break
-            fi
-        done
-        if [[ "$outdated" == false ]] && [[ -n "$(find runtime -newer "$output" -print -quit)" ]]; then
-            outdated=true
-        fi
-        if [[ "$outdated" == false ]]; then exit 0; fi
-    fi
-    {{ quote(PYTHON) }} scripts/build_dis.py --compiler {{ quote(SELF_HOST_EXE) }} --target linux-{{ quote(SELF_HOST_ARCH) }} --native-only
+dewdis: dewlink
+    @{{ quote(just_executable()) }} _build-cli-tool dewdis tooling/dis/sources.txt
 
 alias fmt-bin := dewfmt
 
@@ -743,10 +721,6 @@ check-recursive-opts: dew dewlink
 check-native-memory: self-host dewlink
     {{ quote(PYTHON) }} scripts/check_native_memory.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_wave1_prereqs.py --compiler {{ quote(SELF_HOST_EXE) }}
-
-# Verify the self-hosted IR tape disassembler, --guards, and dew dump ir CLI.
-check-ir-dump *args: dew
-    {{ quote(PYTHON) }} scripts/check_ir_dump.py --compiler {{ quote(SELF_HOST_EXE) }} {{ args }}
 
 # Verify the opt-in SSA IR verifier (--verify-ir), fault-injection checks, and capacity guards.
 check-verify-ir: dewlink
@@ -993,8 +967,9 @@ ci-stage-artifacts mode="pr":
     cp build/self-rebuild/dewdrop.wasi.wasm artifacts/wasi/dewdrop.wasi.wasm
     {{ quote(PYTHON) }} scripts/check_driver_failures.py --native build/dewdrop-dew --wasi artifacts/wasi/dewdrop.wasi.wasm
     if [[ "$mode" == pr ]]; then
-        {{ quote(PYTHON) }} scripts/build_language_service.py -o artifacts/formatter/dew-language.mjs --no-validate
-        {{ quote(PYTHON) }} scripts/package_release.py build/dewdrop-dew-stripped artifacts/packages/dewdrop-linux-x86_64-stripped.zip
+        {{ quote(just_executable()) }} tools
+        build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_language_service.dew -- -o artifacts/formatter/dew-language.mjs --no-validate
+        {{ quote(PYTHON) }} scripts/package_release.py build/dewdrop-dew-stripped artifacts/packages/dewdrop-linux-x86_64-stripped.zip --native-cli build/dew
         {{ quote(PYTHON) }} scripts/package_release.py artifacts/wasi/dewdrop.wasi.wasm artifacts/packages/dewdrop-wasi.zip --wasi
         build/dew stage-artifacts \
             --compiler build/dewdrop-dew \
@@ -1002,14 +977,14 @@ ci-stage-artifacts mode="pr":
             --artifacts artifacts
         cp LICENSE artifacts/LICENSE
     elif [[ "$mode" == release ]]; then
-        {{ quote(PYTHON) }} scripts/build_language_service.py -o artifacts/formatter/dew-language.mjs
+        build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_language_service.dew -- -o artifacts/formatter/dew-language.mjs
         build/dew stage-artifacts \
             --compiler build/dewdrop-dew \
             --fixtures artifacts/fixtures \
             --artifacts artifacts
-        {{ quote(PYTHON) }} scripts/build_dewbug.py --platform macos-aarch64 --emit-macos-objects --compiler build/dewdrop-dew --output artifacts/macos-aarch64/dewbug.objects
-        {{ quote(PYTHON) }} scripts/build_dewbug.py --platform macos-x86_64 --emit-macos-objects --compiler build/dewdrop-dew --output artifacts/macos-x86_64/dewbug.objects
-        {{ quote(PYTHON) }} scripts/build_dewbug.py --platform windows-x86_64 --compiler build/dewdrop-dew --output artifacts/windows-x86_64/dewbug.exe
+        build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_dewbug.dew -- --platform macos-aarch64 --emit-macos-objects --compiler build/dewdrop-dew --output artifacts/macos-aarch64/dewbug.objects
+        build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_dewbug.dew -- --platform macos-x86_64 --emit-macos-objects --compiler build/dewdrop-dew --output artifacts/macos-x86_64/dewbug.objects
+        build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_dewbug.dew -- --platform windows-x86_64 --compiler build/dewdrop-dew --output artifacts/windows-x86_64/dewbug.exe
     else
         echo "ci-stage-artifacts: unknown mode '$mode'" >&2
         exit 2
@@ -1020,6 +995,7 @@ ci-core:
     {{ quote(just_executable()) }} check
     {{ quote(PYTHON) }} scripts/check_dew_tests.py
     {{ quote(just_executable()) }} check-cli
+    {{ quote(just_executable()) }} check-c
     {{ quote(just_executable()) }} check-npm-cli
     {{ quote(just_executable()) }} check-vsix
 
@@ -1028,6 +1004,7 @@ ci-release-core:
     {{ quote(just_executable()) }} check
     {{ quote(PYTHON) }} scripts/check_dew_tests.py
     {{ quote(just_executable()) }} check-cli
+    {{ quote(just_executable()) }} check-c
     {{ quote(just_executable()) }} check-dewpkg
     {{ quote(just_executable()) }} check-language-service
     {{ quote(just_executable()) }} check-npm-cli
@@ -1082,6 +1059,10 @@ ci-nightly-matrix:
     {{ quote(just_executable()) }} check-native-memory
     {{ quote(just_executable()) }} check-wasm-runtime
     {{ quote(just_executable()) }} check-wasm-js
+    {{ quote(just_executable()) }} check-bench
+    {{ quote(just_executable()) }} check-wide-params
+    {{ quote(just_executable()) }} check-arm-saved-frame
+    {{ quote(just_executable()) }} check-name-resolution
     {{ quote(just_executable()) }} check-checked-runtime --require-emulators
 
 # CI Nightly / Release: Lean 4 formal proofs and compiler witness replay.
@@ -1142,15 +1123,15 @@ install: self-host tools
     set -euo pipefail
     install_dir="${DEW_INSTALL_DIR:-$HOME/.dewdrop}"
     bin_dir="${DEW_BIN_DIR:-$HOME/.local/bin}"
-    mkdir -p "$install_dir/build" "$bin_dir"
+    mkdir -p "$install_dir" "$bin_dir"
+    rm -rf "$install_dir/build" "$install_dir/scripts"
     cp -f {{ quote(SELF_HOST_EXE) }} "$install_dir/dewdrop"
-    cp -f {{ quote(SELF_HOST_EXE) }} "$install_dir/build/dewdrop-dew"
     for tool in dew dewlink dewfmt dewbug dewtest dewbench dewdis dewpkg; do
         cp -f "build/$tool" "$install_dir/$tool"
         chmod +x "$install_dir/$tool"
     done
-    chmod +x "$install_dir/dewdrop" "$install_dir/build/dewdrop-dew"
-    for dir in runtime stdlib scripts; do
+    chmod +x "$install_dir/dewdrop"
+    for dir in runtime stdlib; do
         rm -rf "$install_dir/$dir"
         cp -a "$dir" "$install_dir/$dir"
     done

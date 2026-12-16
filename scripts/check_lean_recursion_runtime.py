@@ -42,7 +42,7 @@ recursion_without_context:
 
 
 def check_native(args, runner, work):
-    build = [ROOT / "dew", "build", "--compiler", args.compiler, "--target", "x86_64", "--os", "linux"]
+    build = [ROOT / "build" / "dew", "build", "--compiler", args.compiler, "--target", "x86_64", "--os", "linux"]
     for case, (status, stderr) in CASES.items():
         executable = work / case
         link = []
@@ -77,7 +77,7 @@ def check_native(args, runner, work):
 def check_wasi(args, work):
     for case in ("bounded", "overflow"):
         output = work / f"{case}.wasm"
-        subprocess.run([ROOT / "dew", "build", "--compiler", args.compiler, "--target", "wasm32-wasi",
+        subprocess.run([ROOT / "build" / "dew", "build", "--compiler", args.compiler, "--target", "wasm32-wasi",
                         f"-Frecursion_probe={case}", "-o", output, SOURCE], check=True)
         expect([args.wasmtime, output], *CASES[case])
 

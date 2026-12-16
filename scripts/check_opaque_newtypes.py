@@ -250,7 +250,7 @@ pub fn main() -> U32 {
 
     out_bin = tmp / "pkg_b_ok"
     run(
-        [sys.executable, str(ROOT / "dew"), "build", "--compiler", str(compiler), "-o", str(out_bin), str(pkg_b / "ok.dew"), str(pkg_a / "api.dew")],
+        [str(ROOT / "build" / "dew"), "build", "--compiler", str(compiler), "-o", str(out_bin), str(pkg_b / "ok.dew"), str(pkg_a / "api.dew")],
         cwd=pkg_b,
         check=True,
     )
@@ -258,13 +258,13 @@ pub fn main() -> U32 {
     assert exec_proc.returncode == 42, f"expected exit 42 from pkg_b_ok, got {exec_proc.returncode}"
 
     run(
-        [sys.executable, str(ROOT / "dew"), "test", "--compiler", str(compiler), str(pkg_b / "ok.dew"), str(pkg_a / "api.dew")],
+        [str(ROOT / "build" / "dew"), "test", "--compiler", str(compiler), str(pkg_b / "ok.dew"), str(pkg_a / "api.dew")],
         cwd=pkg_b,
         check=True,
     )
 
     bad_build = run(
-        [sys.executable, str(ROOT / "dew"), "build", "--compiler", str(compiler), "-o", str(tmp / "pkg_b_bad"), str(pkg_b / "bad.dew"), str(pkg_a / "api.dew")],
+        [str(ROOT / "build" / "dew"), "build", "--compiler", str(compiler), "-o", str(tmp / "pkg_b_bad"), str(pkg_b / "bad.dew"), str(pkg_a / "api.dew")],
         cwd=pkg_b,
         check=False,
     )
@@ -303,7 +303,7 @@ def check_thin_newtype_enums(compiler: pathlib.Path, tmp: pathlib.Path) -> None:
         compile_self_host(compiler, [f"--target={target}", str(fixture)])
 
     native_bin = tmp / "opaque-newtypes-bin"
-    run([sys.executable, str(ROOT / "dew"), "build", "--compiler", str(compiler), "-o", str(native_bin), str(fixture)])
+    run([str(ROOT / "build" / "dew"), "build", "--compiler", str(compiler), "-o", str(native_bin), str(fixture)])
     res = run([str(native_bin)], check=False)
     assert res.returncode == 42, f"expected exit 42 from native opaque-newtypes, got {res.returncode}"
 
@@ -368,7 +368,7 @@ pub fn main() -> U32 {
     for target in ("x86_64", "aarch64", "riscv64"):
         compile_self_host(compiler, ["--debug-info=full", f"--target={target}", str(matrix_src)])
     matrix_bin = tmp / "matrix-bin"
-    run([sys.executable, str(ROOT / "dew"), "build", "--compiler", str(compiler), "-o", str(matrix_bin), str(matrix_src)])
+    run([str(ROOT / "build" / "dew"), "build", "--compiler", str(compiler), "-o", str(matrix_bin), str(matrix_src)])
     res = run([str(matrix_bin)], check=False)
     assert res.returncode == 42, f"expected exit 42 from payload matrix, got {res.returncode}"
 

@@ -104,7 +104,7 @@ export function resolveDewLanguageModule(explicitPath) {
   }
   throw new Error(
     `Could not locate dew-language.mjs. Checked: ${candidates.join(', ')}. ` +
-      'Build it with `python3 scripts/build_language_service.py`.',
+      'Build it with `just language-service`.',
   );
 }
 

@@ -412,7 +412,7 @@ def main():
 
         # 1. Build static-ESM wasm-js bundle via `./dew build --target=wasm-js`
         subprocess.run(
-            [sys.executable, str(ROOT / "dew"), "build", "--target=wasm-js",
+            [str(ROOT / "build" / "dew"), "build", "--target=wasm-js",
              "--compiler", str(compiler), "-o", str(work / "app.mjs"), str(app_src)],
             cwd=ROOT, check=True,
         )
@@ -422,7 +422,7 @@ def main():
 
         # 2. Build dynamic-import wasm-js bundle via `./dew build --target=wasm32-js`
         subprocess.run(
-            [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-js",
+            [str(ROOT / "build" / "dew"), "build", "--target=wasm32-js",
              "--compiler", str(compiler), "-o", str(work / "dyn.mjs"), str(dyn_src)],
             cwd=ROOT, check=True,
         )
@@ -484,7 +484,7 @@ def main():
             encoding="utf-8",
         )
         subprocess.run(
-            [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-js",
+            [str(ROOT / "build" / "dew"), "build", "--target=wasm32-js",
              "--compiler", str(compiler), "-o", str(work / "pub_rec.mjs"), str(pub_rec)],
             cwd=ROOT, check=True,
         )
@@ -498,7 +498,7 @@ def main():
         deep_src = work / "deep_struct.dew"
         deep_src.write_text("\n".join(deep_lines) + "\n", encoding="utf-8")
         subprocess.run(
-            [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-js",
+            [str(ROOT / "build" / "dew"), "build", "--target=wasm32-js",
              "--compiler", str(compiler), "-o", str(work / "deep.mjs"), str(deep_src)],
             cwd=ROOT, check=True,
         )
@@ -515,7 +515,7 @@ def main():
             encoding="utf-8",
         )
         subprocess.run(
-            [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-js",
+            [str(ROOT / "build" / "dew"), "build", "--target=wasm32-js",
              "--compiler", str(compiler), "-o", str(work / "reserved.mjs"), str(reserved_src)],
             cwd=ROOT, check=True,
         )
@@ -553,7 +553,7 @@ def main():
         then_src = work / "then_export.dew"
         then_src.write_text("pub fn then(value: U32) -> U32 { value + 1u32 }\n", encoding="utf-8")
         then_res = subprocess.run(
-            [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-js",
+            [str(ROOT / "build" / "dew"), "build", "--target=wasm32-js",
              "--compiler", str(compiler), "-o", str(work / "then.mjs"), str(then_src)],
             cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
@@ -568,7 +568,7 @@ def main():
             encoding="utf-8",
         )
         namespace_res = subprocess.run(
-            [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-js",
+            [str(ROOT / "build" / "dew"), "build", "--target=wasm32-js",
              "--compiler", str(compiler), "-o", str(work / "namespace.mjs"), str(namespace_src)],
             cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
@@ -584,7 +584,7 @@ def main():
             encoding="utf-8",
         )
         subprocess.run(
-            [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-js",
+            [str(ROOT / "build" / "dew"), "build", "--target=wasm32-js",
              "--compiler", str(compiler), "-o", str(work / "owned_arr.mjs"), str(owned_arr_src)],
             cwd=ROOT, check=True,
         )
@@ -628,7 +628,7 @@ def main():
             mjs_out = work / f"dbg_{label}.mjs"
             wasm_out = work / f"dbg_{label}.wasm"
             subprocess.run(
-                [sys.executable, str(ROOT / "dew"), "build", "--target=wasm32-js",
+                [str(ROOT / "build" / "dew"), "build", "--target=wasm32-js",
                  "--no-top-level-await", "--compiler", str(compiler), *opt_flags,
                  "-o", str(mjs_out), str(dbg_src)],
                 cwd=ROOT, check=True, timeout=60,
@@ -745,7 +745,7 @@ def main():
         arr_dew_dir = work / "arr_dew"
         arr_dew_dir.mkdir()
         subprocess.run(
-            [sys.executable, str(ROOT / "dew"), "link", "--target=wasm32-js",
+            [str(ROOT / "build" / "dew"), "link", "--target=wasm32-js",
              "--compiler", str(compiler), str(arr_raw), "-o", str(arr_dew_dir / "arr.mjs")],
             cwd=ROOT, check=True, timeout=60,
         )

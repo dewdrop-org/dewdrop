@@ -2036,7 +2036,7 @@ async function testStrViewAndLocalKeywordLsp() {
 }
 
 async function main() {
-  assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run python3 scripts/build_language_service.py first.`);
+  assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run just language-service first.`);
   await testDirectWasmModule();
   await testLspStdioServer();
   await testAuditRegressions();

@@ -163,7 +163,7 @@ def main():
         str(ROOT / "stdlib/fs.dew"),
     )
     for flags in ((), ("--target=wasm32-wasi",), ("--target=wasm32-wasip2",)):
-        run((sys.executable, str(ROOT / "dew"), "test", *flags, *io_fs), cwd=ROOT)
+        run((str(ROOT / "build" / "dew"), "test", *flags, *io_fs), cwd=ROOT)
     print("io + fs tests passed on Linux x86-64, WASI Preview 1, and WASI 0.2", flush=True)
 
     # 2. IPv4/IPv6 TCP + UDP sockets on Linux x86-64 and pure WASI 0.2
@@ -175,7 +175,7 @@ def main():
         str(ROOT / "stdlib/sockets.dew"),
     )
     for flags in ((), ("--target=wasm32-wasip2",)):
-        run((sys.executable, str(ROOT / "dew"), "test", *flags, *sockets_suite), cwd=ROOT)
+        run((str(ROOT / "build" / "dew"), "test", *flags, *sockets_suite), cwd=ROOT)
     print("IPv4/IPv6 TCP + UDP socket tests passed on Linux x86-64 and WASI 0.2", flush=True)
 
     # 3. Verify non-TLS Linux binary stays 100% static and zero-libc

@@ -1501,7 +1501,7 @@ def main():
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
     args = parser.parse_args()
     compiler = args.compiler.resolve()
-    dew = ROOT / "dew"
+    dew = ROOT / "build" / "dew"
     with tempfile.TemporaryDirectory(prefix="dew-native-mem-") as td:
         td_path = Path(td)
         check_target_widths_and_layouts(compiler, td_path)

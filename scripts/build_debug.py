@@ -14,10 +14,16 @@ from uuid import UUID
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 from debug_runtime_layout import MAGIC as RUNTIME_DEBUG_MAGIC
-from cli_common import protect_output
 from native_link import FORMATS, ROOT, desktop_symbols, dewlink_command, object_sections
 from package_link import package_artifact, package_lock
 from native_image import debug_image
+
+
+def protect_output(output, inputs):
+    resolved = output.resolve()
+    for item in inputs:
+        if item is not None and Path(item).resolve() == resolved:
+            raise ValueError(f"output aliases input: {output}")
 
 
 def tool(tool, *args):

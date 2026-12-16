@@ -10,7 +10,7 @@ import { applyFormatPlan, loadDewEngine } from '../server/lsp.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 const NATIVE_FMT = path.resolve(REPO_ROOT, 'build/dewfmt');
-const DEW_CLI = path.resolve(REPO_ROOT, 'dew');
+const DEW_CLI = path.resolve(REPO_ROOT, 'build/dew');
 const SERVER_PATH = path.resolve(__dirname, '../server/lsp.mjs');
 const WASM_FMT_CLI = path.resolve(__dirname, '../server/fmt-cli.mjs');
 const MODULE_PATH = path.resolve(REPO_ROOT, 'build/language-service/dew-language.mjs');

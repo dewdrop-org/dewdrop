@@ -1,4 +1,4 @@
-"""A rebuild at the same provider path must be visible to both dew run CLIs."""
+"""A rebuild at the same provider path must be visible to the native dew run CLI."""
 
 import json
 import os
@@ -62,7 +62,5 @@ def check(cli, project, *, env=None):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="dew-run-cache-") as tmp:
-        for label, cli in (("python", ROOT / "dew"), ("native", ROOT / "build/dew")):
-            env = {**os.environ, "DEW_USE_PYTHON_CLI": "1"} if label == "python" else None
-            check(cli, Path(tmp) / label, env=env)
-    print("Python and native dew run rebuilt changed explicit and locked providers")
+        check(ROOT / "build/dew", Path(tmp) / "native", env=None)
+    print("Native dew run rebuilt changed explicit and locked providers")

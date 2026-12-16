@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 from xml.sax.saxutils import escape
@@ -204,10 +205,16 @@ def ensure_wasm_artifacts(wasm_dir: Path, compiler: Path | None, validate: bool)
     missing = [name for name in WASM_ARTIFACTS if not (wasm_dir / name).is_file()]
     if not missing:
         return
-    sys.path.insert(0, str(ROOT / "scripts"))
-    from build_language_service import build
-
-    build(wasm_dir / "dew-language.mjs", validate=validate, compiler=compiler)
+    del compiler
+    dew_cli = ROOT / "build" / "dew"
+    cmd = [
+        str(dew_cli), "run",
+        "@scripts/dew/std_deps.rsp", "scripts/dew/build_language_service.dew",
+        "--", "-o", str(wasm_dir / "dew-language.mjs"),
+    ]
+    if not validate:
+        cmd.append("--no-validate")
+    subprocess.run(cmd, cwd=ROOT, check=True)
     still_missing = [name for name in WASM_ARTIFACTS if not (wasm_dir / name).is_file()]
     if still_missing:
         raise RuntimeError(f"Missing Wasm artifacts in {wasm_dir}: {', '.join(still_missing)}")
