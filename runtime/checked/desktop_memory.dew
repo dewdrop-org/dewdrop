@@ -1,6 +1,168 @@
-// macOS and Windows reserve a separate mapping for each out-of-line slot.
-// The common checked-runtime growth path copies the live words before
-// releasing the previous mapping.
+// Desktop (macOS and Windows) scratch memory management.
+// On macOS, non-compiler-host programs reuse an 8-class warm scratch slab cache
+// (64 KiB..8 MiB, 4 slabs per class) inside the 320-byte spare region immediately
+// following the owner checked context, and allocate fresh pages in a single
+// `mmap(PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON)` call instead of reserve+mprotect.
+
+const DESKTOP_SLAB_ADDR_MASK: U64 = 18446744073709551614u64
+
+#feature(os == "macos" && tasks_enabled == "on")
+fn desktop_use_owner_scratch() -> Bool { checked_is_owner(checked_owner_context()) }
+
+#feature(os == "macos" && tasks_enabled != "on")
+fn desktop_use_owner_scratch() -> Bool { true }
+
+#feature(os == "macos")
+fn desktop_alloc_rw(extent: U64) -> Address {
+    // PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANON = 4098, fd = -1
+    let base = map_pages(0, extent, 3u32, 4098u32, 4294967295u32, 0);
+    if base == 18446744073709551615u64 { 0u64 } else { base }
+}
+
+#feature(os == "macos" && compiler_host != "on")
+fn scratch_slab_class(extent: U64) -> U32 {
+    if extent == 65536u64 { 0u32 }
+    else if extent == 131072u64 { 1u32 }
+    else if extent == 262144u64 { 2u32 }
+    else if extent == 524288u64 { 3u32 }
+    else if extent == 1048576u64 { 4u32 }
+    else if extent == 2097152u64 { 5u32 }
+    else if extent == 4194304u64 { 6u32 }
+    else if extent == 8388608u64 { 7u32 }
+    else { 8u32 }
+}
+
+#feature(os == "macos" && compiler_host != "on")
+fn checked_take_warm_class(min_cls: U32, allow_larger: Bool) -> U32 {
+    if min_cls >= 8u32 || !desktop_use_owner_scratch() { return 8u32; }
+    let spare = checked_owner_context() + checked_context_bytes();
+    if raw_load32(spare + 256u64 + (u32_pair(min_cls, 0) << 2)) != 0u32 { return min_cls; }
+    if allow_larger {
+        var c = min_cls + 1u32;
+        while c < 8u32 {
+            if raw_load32(spare + 256u64 + (u32_pair(c, 0) << 2)) != 0u32 { return c; }
+            c = c + 1u32;
+        }
+    }
+    8u32
+}
+
+#feature(os == "macos" && compiler_host != "on")
+fn checked_pop_warm_class(cls: U32, need_zero: Bool) -> Address {
+    bench_stat_add(3u32, 1u64);
+    let spare = checked_owner_context() + checked_context_bytes();
+    let cnt_addr = spare + 256u64 + (u32_pair(cls, 0) << 2);
+    let ncount = raw_load32(cnt_addr) - 1u32;
+    raw_store32(cnt_addr, ncount);
+    let raw = raw_load64(spare + (u32_pair((cls << 2) + ncount, 0) << 3));
+    let clean = raw & DESKTOP_SLAB_ADDR_MASK;
+    if need_zero && (raw & 1u64) != 0u64 {
+        memset(clean, 0, 65536u64 << u32_pair(cls, 0));
+    }
+    clean
+}
+
+#feature(os == "macos" && compiler_host != "on")
+fn checked_take_scratch(extent: U64) -> Address {
+    let cls = scratch_slab_class(extent);
+    if cls < 8u32 && desktop_use_owner_scratch() {
+        let spare = checked_owner_context() + checked_context_bytes();
+        let cnt_addr = spare + 256u64 + (u32_pair(cls, 0) << 2);
+        let count = raw_load32(cnt_addr);
+        if count != 0u32 {
+            bench_stat_add(3u32, 1u64);
+            let ncount = count - 1u32;
+            raw_store32(cnt_addr, ncount);
+            return raw_load64(spare + (u32_pair((cls << 2) + ncount, 0) << 3)) & DESKTOP_SLAB_ADDR_MASK;
+        }
+    }
+    bench_stat_add(2u32, 1u64);
+    bench_stat_add(4u32, extent);
+    desktop_alloc_rw(extent)
+}
+
+#feature(os == "macos" && compiler_host != "on")
+fn checked_take_scratch_bytes(extent: U64) -> Address {
+    let cls = scratch_slab_class(extent);
+    if cls < 8u32 && desktop_use_owner_scratch() {
+        let spare = checked_owner_context() + checked_context_bytes();
+        let cnt_addr = spare + 256u64 + (u32_pair(cls, 0) << 2);
+        let count = raw_load32(cnt_addr);
+        if count != 0u32 {
+            bench_stat_add(3u32, 1u64);
+            let ncount = count - 1u32;
+            raw_store32(cnt_addr, ncount);
+            let raw = raw_load64(spare + (u32_pair((cls << 2) + ncount, 0) << 3));
+            let clean = raw & DESKTOP_SLAB_ADDR_MASK;
+            if (raw & 1u64) != 0u64 { memset(clean, 0, extent); }
+            return clean;
+        }
+    }
+    bench_stat_add(2u32, 1u64);
+    bench_stat_add(4u32, extent);
+    desktop_alloc_rw(extent)
+}
+
+#feature(os == "macos" && compiler_host != "on")
+fn checked_release_scratch(base: Address, extent: U64, words: U32) -> Bool {
+    let _ = words;
+    let cls = scratch_slab_class(extent);
+    if cls < 8u32 && desktop_use_owner_scratch() {
+        let spare = checked_owner_context() + checked_context_bytes();
+        let cnt_addr = spare + 256u64 + (u32_pair(cls, 0) << 2);
+        let count = raw_load32(cnt_addr);
+        if count < 4u32 {
+            raw_store64(spare + (u32_pair((cls << 2) + count, 0) << 3), base | 1u64);
+            raw_store32(cnt_addr, count + 1u32);
+            return true;
+        }
+    }
+    release_pages(base, extent)
+}
+
+#feature(os == "macos" && compiler_host != "on")
+fn checked_release_scratch_slot(base: Address, extent: U64, dirty_bytes: U64, is_bytes: Bool) -> Bool {
+    let cls = scratch_slab_class(extent);
+    if cls < 8u32 && desktop_use_owner_scratch() {
+        let spare = checked_owner_context() + checked_context_bytes();
+        let cnt_addr = spare + 256u64 + (u32_pair(cls, 0) << 2);
+        let count = raw_load32(cnt_addr);
+        if count < 4u32 {
+            let stored = if is_bytes {
+                if dirty_bytes != 0 { memset(base, 0, dirty_bytes); }
+                base
+            } else {
+                base | 1u64
+            };
+            raw_store64(spare + (u32_pair((cls << 2) + count, 0) << 3), stored);
+            raw_store32(cnt_addr, count + 1u32);
+            return true;
+        }
+    }
+    release_pages(base, extent)
+}
+
+#feature(os == "macos" && compiler_host != "on")
+fn checked_finish_scratch() -> Unit {
+    let spare = checked_owner_context() + checked_context_bytes();
+    var cls = 0u32;
+    var ext = 65536u64;
+    while cls < 8u32 {
+        let cnt_addr = spare + 256u64 + (u32_pair(cls, 0) << 2);
+        var count = raw_load32(cnt_addr);
+        while count != 0u32 {
+            count = count - 1u32;
+            if !release_pages(raw_load64(spare + (u32_pair((cls << 2) + count, 0) << 3)) & DESKTOP_SLAB_ADDR_MASK, ext) {
+                checked_trap(1);
+            }
+            raw_store32(cnt_addr, count);
+        }
+        cls = cls + 1u32;
+        ext = ext << 1;
+    }
+}
+
+#feature(!(os == "macos" && compiler_host != "on"))
 fn checked_take_scratch(extent: U64) -> Address {
     let base = reserve_pages(extent, false);
     if base == 0 { return 0; }
@@ -11,25 +173,28 @@ fn checked_take_scratch(extent: U64) -> Address {
     base
 }
 
+#feature(!(os == "macos" && compiler_host != "on"))
 fn checked_take_scratch_bytes(extent: U64) -> Address { checked_take_scratch(extent) }
 
-// The desktop VM bindings do not remap a live reservation.
-fn checked_resize_scratch(base: Address, old_extent: U64, new_extent: U64) -> Address { 0 }
-
+#feature(!(os == "macos" && compiler_host != "on"))
 fn checked_release_scratch(base: Address, extent: U64, words: U32) -> Bool {
     release_pages(base, extent)
 }
 
+#feature(!(os == "macos" && compiler_host != "on"))
 fn checked_release_scratch_slot(base: Address, extent: U64, dirty_bytes: U64, is_bytes: Bool) -> Bool {
     let _ = dirty_bytes;
     let _ = is_bytes;
     release_pages(base, extent)
 }
 
-fn checked_finish_output(output: Address) -> Unit { release_pages(output, 65536); }
-
-// Each desktop scratch mapping is released when its slot is restored.
+#feature(!(os == "macos" && compiler_host != "on"))
 fn checked_finish_scratch() -> Unit {}
+
+// The desktop VM bindings do not remap a live reservation.
+fn checked_resize_scratch(base: Address, old_extent: U64, new_extent: U64) -> Address { 0 }
+
+fn checked_finish_output(output: Address) -> Unit { release_pages(output, 65536); }
 
 extern "dew.address" {
     fn probe_start_address() -> Address = "ddc_probe_start";
