@@ -1467,6 +1467,30 @@ fn canonicalize_nodes(tape: Words, module: Words, target: U32) -> U32 {
             row = row + 7;
             continue;
         }
+        if op == OP_ADDR_STATIC || op == OP_ADDR_FUNC {
+            let decl = tape[row + 1];
+            let ty = tape[row + 6];
+            let h = (decl * BINDING_HASH_MIX_PRIME) ^ ((op + (ty << 8)) * BINDING_SALT_PRIME);
+            var slot = (h ^ (h >> 16)) & mask;
+            var previous = slots[slot];
+            while previous != 0 {
+                if tape[previous] == op && tape[previous + 1] == decl && tape[previous + 6] == ty {
+                    if previous >= region { break; }
+                    if control {
+                        if regions.length == 0 { value_regions(tape, &regions, &parents); }
+                        if region_dominates(&parents, regions[row_index(previous)], region) { break; }
+                    }
+                }
+                slot = (slot + 1) & mask;
+                previous = slots[slot];
+            }
+            if previous != 0 {
+                tape[row] = OP_ALIAS;
+                tape[row + 1] = previous;
+            } else { slots[slot] = row; }
+            row = row + 7;
+            continue;
+        }
         if op == OP_VEC_SELECT {
             let l0 = tape[row + 2];
             let l1 = tape[l0 + 2];
@@ -1681,7 +1705,9 @@ fn canonicalize_nodes(tape: Words, module: Words, target: U32) -> U32 {
                 }
                 let is_comm = (op >= COMMUTATIVE_OP_FIRST && op <= COMMUTATIVE_OP_LAST &&
                     ((COMMUTATIVE_OP_SHIFT70_MASK >> u32_pair(op - COMMUTATIVE_OP_FIRST, 0)) & 1) != 0) ||
-                    scalar_ext_binary_op(op);
+                    scalar_ext_binary_op(op) ||
+                    op == OP_F32_ADD || op == OP_F32_MUL || op == OP_F64_ADD || op == OP_F64_MUL ||
+                    op == OP_F32_EQ || op == OP_F32_NE || op == OP_F64_EQ || op == OP_F64_NE;
                 var low = left;
                 var high = right;
                 if is_comm && left > right { low = right; high = left; }
@@ -1698,7 +1724,12 @@ fn canonicalize_nodes(tape: Words, module: Words, target: U32) -> U32 {
                         let pb = u32_high(pin);
                         if (pa == left && pb == right) || (is_comm && pa == right && pb == left) {
                             if op == OP_CONST || previous >= region { break; }
-                            if control && (integer_tape_operator(op) != 0 || scalar_bitmanip_or_ext_op(op)) && integer_type(tape[left + 6]) {
+                            let dom_cse_ok = ((integer_tape_operator(op) != 0 || scalar_bitmanip_or_ext_op(op)) && integer_type(tape[left + 6])) ||
+                                float_arithmetic(op) || float_comparison(op) || is_fma ||
+                                op == OP_F32_SQRT || op == OP_F64_SQRT || op == OP_F32_ABS || op == OP_F64_ABS ||
+                                op == OP_F32_NEG || op == OP_F64_NEG ||
+                                (op >= OP_I64_EXTEND_I32_S && op <= OP_F64_REINTERPRET_I64);
+                            if control && dom_cse_ok {
                                 if regions.length == 0 { value_regions(tape, &regions, &parents); }
                                 if region_dominates(&parents, regions[row_index(previous)], region) { break; }
                             }
@@ -1731,7 +1762,7 @@ fn canonicalize_nodes(tape: Words, module: Words, target: U32) -> U32 {
         let total_call = op == OP_CALL && total_leaf(module, tape[row + 1]);
         if op == OP_BLOCK { region = row; }
         if op == OP_BLOCK || (op == OP_CALL && !total_call) || op == 12 || op == 14 || op == 18 || op == 20 || op == 47 ||
-            packed_mem_op(op) || native_effect_op(op) {
+            packed_mem_op(op) || native_mut_effect_op(op) {
             cached_length = 0; cached_store = 0;
         }
         if total_call && tape[row + 5] < U32_SIGN_BIT {
@@ -1916,11 +1947,13 @@ fn native_fp_effect_maybe(op: U32) -> Bool {
     op >= OP_FP_EFFECT_FIRST && (op <= OP_FP_CMP_LAST || op >= OP_FP_ARITH_FIRST)
 }
 
-// Native arithmetic and comparisons may observe the rounding environment,
-// set status flags, or trap. Negation, reinterpretation, and ordinary lane
-// moves use the stored bits. The baseline half extract also widens in integer
-// instructions, while the FP16 profile uses hardware conversions.
+// Floating-point arithmetic and comparisons are pure by default across all targets
+// (matching Wasm32 and clang/gcc -fno-trapping-math), enabling full FP DCE and GVN/CSE.
+// Strict fenv trapping/flag observation is gated on TARGET_STRICT_FENV_BIT (off by default).
+const TARGET_STRICT_FENV_BIT: U32 = 16384
+
 fn native_fp_effect(tape: Words, row: U32, op: U32, target: U32) -> Bool {
+    if (target & TARGET_STRICT_FENV_BIT) == 0u32 { return false; }
     if op < OP_FP_EFFECT_FIRST || (target & TARGET_ARCH_MASK) == 0 { false }
     else if op <= OP_FP_CMP_LAST || (op >= OP_F32_SQRT && op <= OP_F32_DIV) || (op >= OP_F64_SQRT && op <= OP_F64_DIV) { true }
     else if op >= OP_VEC_ADD && op <= OP_VEC_DIV {
@@ -2921,7 +2954,7 @@ fn prune_dead_values_with_debug(tape: Words, result: U32, target: U32, module: W
                     // This phi receives its value from a select instead of edges.
                     tape[tape[row + 3] + 5] = row;
                 } else if (op == OP_CALL && !total_leaf(module, tape[row + 1])) ||
-                    op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_op(op) || op == OP_BRANCH || op == OP_RETURN || op == OP_BLACK_BOX ||
+                    op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_pinned(tape, row, op) || op == OP_BRANCH || op == OP_RETURN || op == OP_BLACK_BOX ||
                     (op < TAPE_OP_SCALAR_LIMIT && active_memory_op(tape, row, op)) ||
                     (native_fp_effect_maybe(op) && native_fp_effect(tape, row, op, target)) {
                     mark_live_row(marks, pending, row);
@@ -3037,13 +3070,28 @@ fn prune_dead_values_with_debug(tape: Words, result: U32, target: U32, module: W
         if op == OP_PHI { tape[row + 5] = 0; }
         let dead = marks[ridx] == 0;
         if dead && !preserved {
-            if op == 4 && total_leaf(module, tape[row + 1]) { tape[row] = 27; }
-            else if op == 38 || op == 31 || op == 34 || op == 53 || op == 54 { tape[row] = 27; }
-            else if op == 5 || (op >= 65 && op <= 136) {
-                // A dead arithmetic instruction was a stackification barrier. Keep
-                // that virtual position, but omit its operands from the final cache.
-                if op == 5 || (integer_tape_operator(op) != 0 && integer_type(tape[tape[row + 1] + 6])) {
-                    tape[row] = 59;
+            if op == 4 && total_leaf(module, tape[row + 1]) { tape[row] = OP_TOMBSTONE; }
+            else if op == OP_PHI || op == OP_SELECT || op == OP_BYTES_LEN || op == OP_BYTES_ADDR ||
+                op == OP_BYTES_LOAD8 || op == OP_BYTES_IS_NULL || op == OP_DEFERRED_LOAD ||
+                op == OP_DEFERRED_SLICE || op == OP_U32_LOW || op == OP_U32_HIGH || op == OP_U32_PAIR ||
+                op == OP_OBJECT_LOAD || op == OP_U8_SHR_IMM || op == OP_OBJECT_SLICE ||
+                op == OP_U32_FROM_U8 || op == OP_REBRAND || op == OP_VEC_SELECT ||
+                (native_effect_op(op) && !native_effect_pinned(tape, row, op)) {
+                if op == OP_DEFERRED_SLICE && (tape[row + 2] >> 18) != 0 && row + TAPE_STRIDE < end &&
+                    tape[row + TAPE_STRIDE] == OP_PLANNER_BARRIER {
+                    tape[row + TAPE_STRIDE] = OP_TOMBSTONE;
+                }
+                tape[row] = OP_TOMBSTONE;
+            } else if op == OP_ARG_LINK || (op >= 65 && !packed_mem_op(op) && !native_effect_op(op) &&
+                op != OP_TASK_JOIN_CHECK && op != OP_SPAN_MAKE) {
+                // Only Wasm stackification needs virtual OP_PLANNER_BARRIER positions for dead
+                // integer arithmetic/arg links; native targets emit OP_TOMBSTONE so normalize_tape strips them.
+                if (target & TARGET_ARCH_MASK) != 0 {
+                    tape[row] = OP_TOMBSTONE;
+                } else if op == OP_ARG_LINK || (op <= 136 && integer_tape_operator(op) != 0 && integer_type(tape[tape[row + 1] + 6])) {
+                    tape[row] = OP_PLANNER_BARRIER;
+                } else {
+                    tape[row] = OP_TOMBSTONE;
                 }
             }
         } else if op == 53 { tape[row] = 13; }
