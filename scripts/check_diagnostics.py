@@ -241,7 +241,7 @@ def check_cases(compiler, work):
         (
             "binop_mismatch.dew",
             "export fn add(a: U32, b: U64) -> U32 {\n    a + b\n}\n",
-            "dewdrop: type mismatch in binary expression",
+            "dewdrop: type mismatch in binary expression (`U32` vs `U64`)",
             2, 7, "    a + b", "      ", "^",
         ),
         (
@@ -273,6 +273,30 @@ def check_cases(compiler, work):
             "local pub fn f() -> U32 { 1 }\n",
             "dewdrop: conflicting visibility modifier",
             1, 7, "local pub fn f() -> U32 { 1 }", "      ", "^^^",
+        ),
+        (
+            "c_dot_on_ptr.c",
+            "struct S { int x; };\nint f(struct S *p) { return p.x; }\n",
+            "dewdrop: member base is a pointer; did you mean '->'?",
+            2, 30, "int f(struct S *p) { return p.x; }", "                             ", "^",
+        ),
+        (
+            "c_deref_int.c",
+            "int f(int x) { return *x; }\n",
+            "dewdrop: indirection requires pointer operand (found `int`)",
+            1, 23, "int f(int x) { return *x; }", "                      ", "^",
+        ),
+        (
+            "c_static_assert.c",
+            '_Static_assert(0, "bad size");\nint main(void) { return 0; }\n',
+            'dewdrop: static assertion failed: "bad size"',
+            1, 1, '_Static_assert(0, "bad size");', "", "^" * 14,
+        ),
+        (
+            "wrong_arg_few.dew",
+            "fn g(a: U32, b: U32) -> U32 { a + b }\nexport fn f() -> U32 { g(1u32) }\n",
+            "dewdrop: wrong number of arguments (expected 2, found 1)",
+            2, 30, "export fn f() -> U32 { g(1u32) }", "                             ", "^",
         ),
     )
     for name, src, header, line_no, col_no, line_text, pad, carets in extra_cases:
