@@ -956,8 +956,7 @@ def run_remote_suites(
     cpu_idx = cpu if cpu is not None else 0
     pin_candidates = " ".join(str(c) for c in dict.fromkeys([cpu_idx, 7, 6, 5, 4]))
     set_flag = "set -u" if allow_failures else "set -e"
-    remote_script = f"""
-{set_flag}
+    remote_script = f"""{set_flag}
 run_pinned() {{
     for _c in {pin_candidates}; do
         if taskset -c "$_c" true 2>/dev/null; then
@@ -968,10 +967,6 @@ run_pinned() {{
     "$@"
 }}
 WORK="${{TMPDIR:-/tmp}}/dewdrop-corpus"
-rm -rf "$WORK"
-mkdir -p "$WORK"
-cd "$WORK"
-tar -xzf -
 OLD_GOV=$(cat /sys/devices/system/cpu/cpu{cpu_idx}/cpufreq/scaling_governor 2>/dev/null || echo schedutil)
 cleanup() {{
     for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do [ -w "$g" ] && echo "$OLD_GOV" > "$g" 2>/dev/null || true; done
@@ -984,12 +979,18 @@ FREQ=$(cat /sys/devices/system/cpu/cpu{cpu_idx}/cpufreq/scaling_cur_freq 2>/dev/
 echo "REMOTE_CPU $MODEL (${{FREQ}} kHz)"
 {chr(10).join(run_lines)}
 """
+    stage_root = next(iter(binaries.values())).parent.parent
+    run_sh = stage_root / "_remote_run.sh"
+    run_sh.write_text(remote_script, encoding="utf-8")
+    tar_cmd.extend(["-C", str(stage_root), "_remote_run.sh"])
+
+    bootstrap_cmd = 'WORK="${TMPDIR:-/tmp}/dewdrop-corpus"; rm -rf "$WORK" && mkdir -p "$WORK" && cd "$WORK" && tar -xzf - && sh ./_remote_run.sh'
     ssh_cmd = ["ssh", "-o", "ServerAliveInterval=15", "-o", "BatchMode=yes"]
     if ssh_port is not None:
         ssh_cmd.extend(["-p", str(ssh_port)])
     if ssh_key:
         ssh_cmd.extend(["-i", ssh_key, "-o", "IdentitiesOnly=yes"])
-    ssh_cmd.extend([ssh_host, remote_script])
+    ssh_cmd.extend([ssh_host, bootstrap_cmd])
 
     p1 = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE)
     p2 = subprocess.Popen(ssh_cmd, stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
