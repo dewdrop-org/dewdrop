@@ -1,0 +1,1127 @@
+// Shared Tape IR Scalar Alloca Promotion (mem2reg) — Layer 20.
+// Promotes non-escaping uniform-type scalar OP_STACK_ALLOCA slots (1/2/4/8 bytes)
+// to pure SSA OP_PHI / OP_EDGE_MOVE form across all targets (x86-64, AArch64, RV64, Wasm32),
+// and merges single-predecessor fallthrough OP_EDGE latches (e.g. C99 `for` step blocks).
+
+const M2R_MAX_PROM: U32 = 256
+const M2R_BIT_WORDS: U32 = 8
+const M2R_TOK_PHI: U32 = 0x8000_0000
+const M2R_TOK_ZERO: U32 = 0xC000_0000
+const M2R_TOK_MASK: U32 = 0x3FFF_FFFF
+
+fn mem2reg_type_bytes(ty: U32, is64: Bool) -> U32 {
+    if ty == TY_U8 || ty == TY_I8 || ty == TY_BOOL { return 1u32; }
+    if ty == TY_U16 || ty == TY_I16 { return 2u32; }
+    if ty == TY_U32 || ty == TY_I32 || ty == TY_F32 || ty == TY_USIZE32 || ty == TY_ISIZE32 { return 4u32; }
+    if ty == TY_U64 || ty == TY_I64 || ty == TY_F64 || ty == TY_USIZE64 || ty == TY_ISIZE64 { return 8u32; }
+    if fnptr_type(ty) { return if is64 { 8u32 } else { 4u32 }; }
+    0u32
+}
+
+fn mem2reg_load_ok(flags: U32, ty: U32, sz: U32, is64: Bool) -> Bool {
+    if (flags & 0xFFFF_FFE0u32) != 0u32 { return false; }
+    let w = flags & 15u32;
+    let sgn = (flags & 16u32) != 0u32;
+    if w != sz || mem2reg_type_bytes(ty, is64) != w { return false; }
+    if w == 1u32 { return if ty == TY_I8 { sgn } else { !sgn }; }
+    if w == 2u32 { return if ty == TY_I16 { sgn } else { !sgn }; }
+    true
+}
+
+fn mem2reg_store_ok(flags: U32, val_row: U32, tape: Words, sz: U32, is64: Bool) -> Bool {
+    if flags != sz { return false; }
+    if val_row < TAPE_FIRST_ROW || val_row >= tape.length { return false; }
+    let vty = tape[val_row + 6];
+    if mem2reg_type_bytes(vty, is64) != sz { return false; }
+    if sz < 4u32 && (tape[val_row] == OP_PARAM || tape[val_row] == OP_PARAM_U8) { return false; }
+    true
+}
+
+fn mem2reg_is_term(op: U32) -> Bool {
+    op == OP_BRANCH || op == OP_EDGE || op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE
+}
+
+fn mem2reg_dom_lca(idom: Words, a_in: U32, b_in: U32) -> U32 {
+    var a = a_in;
+    var b = b_in;
+    var guard_n = 0u32;
+    while a != b {
+        guard_n = guard_n + 1u32;
+        if guard_n > 65536u32 { return 0u32; }
+        while a > b {
+            let pa = idom[a];
+            if pa == U32_MAX || pa == a { return 0u32; }
+            a = pa;
+        }
+        while b > a {
+            let pb = idom[b];
+            if pb == U32_MAX || pb == b { return 0u32; }
+            b = pb;
+        }
+    }
+    a
+}
+
+fn mem2reg_dominates(idom: Words, dom_b: U32, sub_b: U32) -> Bool {
+    var cur = sub_b;
+    var guard_n = 0u32;
+    while cur > dom_b {
+        guard_n = guard_n + 1u32;
+        if guard_n > 65536u32 { return false; }
+        let p = idom[cur];
+        if p == U32_MAX || p >= cur { return false; }
+        cur = p;
+    }
+    cur == dom_b
+}
+
+fn mem2reg_resolve_tok(
+    tok: U32,
+    remap: Words,
+    phi_new_row: Words,
+    zero_row: Words
+) -> U32 {
+    if (tok & M2R_TOK_ZERO) == M2R_TOK_ZERO {
+        return zero_row[tok & M2R_TOK_MASK];
+    }
+    if (tok & M2R_TOK_PHI) != 0u32 {
+        return phi_new_row[tok & M2R_TOK_MASK];
+    }
+    remap[row_index(tok)]
+}
+
+fn mem2reg_push_row(out: Words, is_orig: Words, op: U32, a: U32, b: U32, ty: U32) -> U32 {
+    let nr = out.length;
+    out.push(op);
+    out.push(a);
+    out.push(b);
+    out.push(0u32);
+    out.push(0u32);
+    out.push(0u32);
+    out.push(ty);
+    is_orig.push(0u32);
+    nr
+}
+
+fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words) -> U32 {
+    if (tape[6] & TAPE_FLAG_MEMORY_EFFECT) == 0u32 { return result_in; }
+    let end = tape.length;
+    if end < 21u32 { return result_in; }
+
+    let n_rows = row_index(end);
+    let is64 = target_is_64bit(module);
+
+    // Pass 1: Locate candidate OP_STACK_ALLOCA rows and bail if none (or OP_MATCH_TABLE present).
+    let cand_row: Array<U32> = [];
+    let cand_sz: Array<U32> = [];
+    let cand_ty: Array<U32> = [];
+    let cand_bad: Array<U32> = [];
+    let cand_nloads: Array<U32> = [];
+    let cand_nstores: Array<U32> = [];
+    let alloca_id_buf: Array<U32> = [];
+    let alloca_id = &alloca_id_buf;
+    var has_any_alloca = false;
+    var r = TAPE_FIRST_ROW;
+    while r < end {
+        let op = tape[r];
+        if op == OP_MATCH_TABLE { return result_in; }
+        if op == OP_STACK_ALLOCA {
+            if !has_any_alloca {
+                append_zero_words(alloca_id, n_rows);
+                has_any_alloca = true;
+            }
+            let desc = tape[r + 1];
+            let sz = module[desc + MOD_ALLOCA_SIZE];
+            let id = cand_row.length;
+            cand_row.push(r);
+            cand_sz.push(sz);
+            cand_ty.push(0u32);
+            cand_bad.push(if sz == 1u32 || sz == 2u32 || sz == 4u32 || sz == 8u32 { 0u32 } else { 1u32 });
+            cand_nloads.push(0u32);
+            cand_nstores.push(0u32);
+            alloca_id[row_index(r)] = id + 1u32;
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if !has_any_alloca { return result_in; }
+
+    // Pass 2a: Validate OP_MEM_LOAD / OP_MEM_STORE accesses on candidate allocas,
+    // and mark their address OP_ARG_LINK rows as inspected.
+    let safe_arg_buf: Array<U32> = [];
+    let safe_arg = &safe_arg_buf;
+    append_zero_words(safe_arg, n_rows);
+    r = TAPE_FIRST_ROW;
+    while r < end {
+        let op = tape[r];
+        if op == OP_MEM_LOAD {
+            let arg = tape[r + 2];
+            if arg >= TAPE_FIRST_ROW && arg < end && tape[arg] == OP_ARG_LINK {
+                let addr = unalias(tape, tape[arg + 1]);
+                if addr >= TAPE_FIRST_ROW && addr < end {
+                    let aid = alloca_id[row_index(addr)];
+                    if aid != 0u32 {
+                        let id = aid - 1u32;
+                        safe_arg[row_index(arg)] = 1u32;
+                        let lty = tape[r + 6];
+                        if tape[arg + 2] != 0u32 || !mem2reg_load_ok(tape[r + 1], lty, cand_sz[id], is64) {
+                            cand_bad[id] = 1u32;
+                        } else if cand_ty[id] == 0u32 {
+                            cand_ty[id] = lty;
+                        } else if cand_ty[id] != lty {
+                            cand_bad[id] = 1u32;
+                        }
+                        cand_nloads[id] = cand_nloads[id] + 1u32;
+                    }
+                }
+            }
+        } else if op == OP_MEM_STORE {
+            let arg1 = tape[r + 2];
+            if arg1 >= TAPE_FIRST_ROW && arg1 < end && tape[arg1] == OP_ARG_LINK {
+                let arg2 = tape[arg1 + 2];
+                let addr = unalias(tape, tape[arg1 + 1]);
+                if addr >= TAPE_FIRST_ROW && addr < end {
+                    let aid = alloca_id[row_index(addr)];
+                    if aid != 0u32 {
+                        let id = aid - 1u32;
+                        safe_arg[row_index(arg1)] = 1u32;
+                        if arg2 < TAPE_FIRST_ROW || arg2 >= end || tape[arg2] != OP_ARG_LINK {
+                            cand_bad[id] = 1u32;
+                        } else {
+                            let val = unalias(tape, tape[arg2 + 1]);
+                            if val == addr || !mem2reg_store_ok(tape[r + 1], val, tape, cand_sz[id], is64) {
+                                cand_bad[id] = 1u32;
+                            } else {
+                                let vty = tape[val + 6];
+                                if cand_ty[id] == 0u32 {
+                                    cand_ty[id] = vty;
+                                } else if cand_ty[id] != vty {
+                                    cand_bad[id] = 1u32;
+                                }
+                            }
+                        }
+                        cand_nstores[id] = cand_nstores[id] + 1u32;
+                    }
+                }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    // Pass 2b: Escape analysis — ANY other use of a candidate alloca address marks it bad.
+    if result_in >= TAPE_FIRST_ROW && result_in < end && row_index(result_in) * TAPE_STRIDE == result_in {
+        let ur = unalias(tape, result_in);
+        if ur >= TAPE_FIRST_ROW && ur < end {
+            let raid = alloca_id[row_index(ur)];
+            if raid != 0u32 { cand_bad[raid - 1u32] = 1u32; }
+        }
+    }
+    r = TAPE_FIRST_ROW;
+    while r < end {
+        let op = tape[r];
+        if op == OP_ARG_LINK {
+            if safe_arg[row_index(r)] == 0u32 {
+                let av = tape[r + 1];
+                if av >= TAPE_FIRST_ROW && av < end && row_index(av) * TAPE_STRIDE == av {
+                    let uav = unalias(tape, av);
+                    if uav >= TAPE_FIRST_ROW && uav < end {
+                        let aid = alloca_id[row_index(uav)];
+                        if aid != 0u32 { cand_bad[aid - 1u32] = 1u32; }
+                    }
+                }
+            }
+        } else if op != OP_CONST && op != OP_PARAM && op != OP_PARAM_U8 && op != OP_BLOCK &&
+            op != OP_TOMBSTONE && op != OP_STACK_ALLOCA && op != OP_ADDR_STATIC && op != OP_ADDR_FUNC &&
+            op != OP_MEM_LOAD && op != OP_MEM_STORE {
+            let lmask = native_licm_reloc_mask(tape, r);
+            var lf = 1u32;
+            while (lmask >> lf) != 0u32 {
+                if (lmask & (1u32 << lf)) != 0u32 {
+                    let w = tape[r + lf];
+                    if w >= TAPE_FIRST_ROW && w < end && row_index(w) * TAPE_STRIDE == w {
+                        let uw = unalias(tape, w);
+                        if uw >= TAPE_FIRST_ROW && uw < end {
+                            let aid = alloca_id[row_index(uw)];
+                            if aid != 0u32 { cand_bad[aid - 1u32] = 1u32; }
+                        }
+                    }
+                }
+                lf = lf + 1u32;
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    // Compact promotable allocas (up to M2R_MAX_PROM = 256).
+    let prom_row: Array<U32> = [];
+    let prom_ty: Array<U32> = [];
+    let prom_of_buf: Array<U32> = []; // 1-based prom id for OP_STACK_ALLOCA row
+    let prom_of = &prom_of_buf;
+    append_zero_words(prom_of, n_rows);
+    var ci = 0u32;
+    while ci < cand_row.length && prom_row.length < M2R_MAX_PROM {
+        if cand_bad[ci] == 0u32 && cand_ty[ci] != 0u32 && (cand_nloads[ci] != 0u32 || cand_nstores[ci] != 0u32) {
+            let pid = prom_row.length;
+            prom_row.push(cand_row[ci]);
+            prom_ty.push(cand_ty[ci]);
+            prom_of[row_index(cand_row[ci])] = pid + 1u32;
+        }
+        ci = ci + 1u32;
+    }
+    let n_prom = prom_row.length;
+    if n_prom == 0u32 { return result_in; }
+
+    // Pass 3: Build Basic Block table and CFG.
+    let blk_start: Array<U32> = [];
+    let blk_end: Array<U32> = [];
+    let blk_term: Array<U32> = [];
+    let blk_of_row_buf: Array<U32> = [];
+    let blk_of_row = &blk_of_row_buf;
+    append_zero_words(blk_of_row, n_rows);
+
+    blk_start.push(TAPE_FIRST_ROW);
+    blk_term.push(0u32);
+    var cur_b = 0u32;
+    var cur_term = 0u32;
+    r = TAPE_FIRST_ROW;
+    while r < end {
+        let op = tape[r];
+        if op == OP_BLOCK && r != TAPE_FIRST_ROW {
+            blk_end.push(r);
+            blk_term[cur_b] = cur_term;
+            cur_b = blk_start.length;
+            blk_start.push(r);
+            blk_term.push(0u32);
+            cur_term = 0u32;
+        }
+        blk_of_row[row_index(r)] = cur_b;
+        if cur_term == 0u32 && mem2reg_is_term(op) {
+            cur_term = r;
+        }
+        r = r + TAPE_STRIDE;
+    }
+    blk_end.push(end);
+    blk_term[cur_b] = cur_term;
+    let n_blks = blk_start.length;
+
+    // Fast path for single-block functions (no control flow, no phis, no trampolines!).
+    // Otherwise build full CFG + dominators + dominance frontier.
+    let reach_buf: Array<U32> = [];
+    let reach = &reach_buf;
+    append_zero_words(reach, n_blks);
+    let bfs: Array<U32> = [];
+    reach[0] = 1u32;
+    bfs.push(0u32);
+    var bi = 0u32;
+    while bi < bfs.length {
+        let b = bfs[bi];
+        bi = bi + 1u32;
+        let tr = blk_term[b];
+        if tr == 0u32 {
+            // Fallthrough block: bail safely if multi-block fallthrough exists.
+            if b + 1u32 < n_blks { return result_in; }
+        } else {
+            let top = tape[tr];
+            if top == OP_EDGE {
+                let dst = tape[tr + 2];
+                if dst < TAPE_FIRST_ROW || dst >= end || tape[dst] != OP_BLOCK { return result_in; }
+                let sb = blk_of_row[row_index(dst)];
+                if reach[sb] == 0u32 { reach[sb] = 1u32; bfs.push(sb); }
+            } else if top == OP_BRANCH {
+                let ydst = tape[tr + 2];
+                let ndst = tape[tr + 6];
+                if ydst < TAPE_FIRST_ROW || ydst >= end || tape[ydst] != OP_BLOCK { return result_in; }
+                if ndst < TAPE_FIRST_ROW || ndst >= end || tape[ndst] != OP_BLOCK { return result_in; }
+                let yb = blk_of_row[row_index(ydst)];
+                let nb = blk_of_row[row_index(ndst)];
+                if reach[yb] == 0u32 { reach[yb] = 1u32; bfs.push(yb); }
+                if reach[nb] == 0u32 { reach[nb] = 1u32; bfs.push(nb); }
+            }
+        }
+    }
+
+    // Build predecessor lists (only from reachable blocks) and edge-slot successor map.
+    // Edge slot = b * 2 (OP_EDGE or OP_BRANCH.yes), b * 2 + 1 (OP_BRANCH.no).
+    let pred_head_buf: Array<U32> = [];
+    let pred_head = &pred_head_buf;
+    let pred_cnt_buf: Array<U32> = [];
+    let pred_cnt = &pred_cnt_buf;
+    append_zero_words(pred_head, n_blks);
+    append_zero_words(pred_cnt, n_blks);
+    let pred_src: Array<U32> = [];
+    let pred_next: Array<U32> = [];
+
+    let succ0_buf: Array<U32> = [];
+    let succ1_buf: Array<U32> = [];
+    let succ0 = &succ0_buf;
+    let succ1 = &succ1_buf;
+    var init_i = 0u32;
+    while init_i < n_blks {
+        succ0.push(U32_MAX);
+        succ1.push(U32_MAX);
+        init_i = init_i + 1u32;
+    }
+
+    var b = 0u32;
+    while b < n_blks {
+        if reach[b] != 0u32 && blk_term[b] != 0u32 {
+            let tr = blk_term[b];
+            let top = tape[tr];
+            if top == OP_EDGE {
+                let sb = blk_of_row[row_index(tape[tr + 2])];
+                succ0[b] = sb;
+                let pe = pred_src.length + 1u32;
+                pred_src.push(b);
+                pred_next.push(pred_head[sb]);
+                pred_head[sb] = pe;
+                pred_cnt[sb] = pred_cnt[sb] + 1u32;
+            } else if top == OP_BRANCH {
+                let yb = blk_of_row[row_index(tape[tr + 2])];
+                let nb = blk_of_row[row_index(tape[tr + 6])];
+                succ0[b] = yb;
+                succ1[b] = nb;
+                let pe1 = pred_src.length + 1u32;
+                pred_src.push(b);
+                pred_next.push(pred_head[yb]);
+                pred_head[yb] = pe1;
+                pred_cnt[yb] = pred_cnt[yb] + 1u32;
+                if nb != yb {
+                    let pe2 = pred_src.length + 1u32;
+                    pred_src.push(b);
+                    pred_next.push(pred_head[nb]);
+                    pred_head[nb] = pe2;
+                    pred_cnt[nb] = pred_cnt[nb] + 1u32;
+                }
+            }
+        }
+        b = b + 1u32;
+    }
+
+    // Compute immediate dominators (Cooper-Harvey-Kennedy iterative fixed point).
+    let idom_buf: Array<U32> = [];
+    let idom = &idom_buf;
+    b = 0u32;
+    while b < n_blks {
+        idom.push(if b == 0u32 { 0u32 } else { U32_MAX });
+        b = b + 1u32;
+    }
+    var dom_changed = true;
+    var dom_iters = 0u32;
+    while dom_changed {
+        dom_changed = false;
+        dom_iters = dom_iters + 1u32;
+        if dom_iters > 64u32 { return result_in; }
+        b = 1u32;
+        while b < n_blks {
+            if reach[b] != 0u32 {
+                var new_id = U32_MAX;
+                var pe = pred_head[b];
+                while pe != 0u32 {
+                    let p = pred_src[pe - 1u32];
+                    if idom[p] != U32_MAX {
+                        new_id = if new_id == U32_MAX { p } else { mem2reg_dom_lca(idom, new_id, p) };
+                    }
+                    pe = pred_next[pe - 1u32];
+                }
+                if new_id != U32_MAX && new_id != idom[b] {
+                    idom[b] = new_id;
+                    dom_changed = true;
+                }
+            }
+            b = b + 1u32;
+        }
+    }
+
+    // Verify reducibility on backedges (and all reachable blocks have valid idom).
+    b = 0u32;
+    while b < n_blks {
+        if reach[b] != 0u32 {
+            if b != 0u32 && idom[b] == U32_MAX { return result_in; }
+            let s0 = succ0[b];
+            if s0 != U32_MAX && s0 <= b && !mem2reg_dominates(idom, s0, b) { return result_in; }
+            let s1 = succ1[b];
+            if s1 != U32_MAX && s1 <= b && !mem2reg_dominates(idom, s1, b) { return result_in; }
+        }
+        b = b + 1u32;
+    }
+
+    // Build dominator-tree child lists (in reverse block order so children iterate in ascending order).
+    let dom_child_head_buf: Array<U32> = [];
+    let dom_child_next_buf: Array<U32> = [];
+    let dom_child_head = &dom_child_head_buf;
+    let dom_child_next = &dom_child_next_buf;
+    append_zero_words(dom_child_head, n_blks);
+    append_zero_words(dom_child_next, n_blks);
+    b = n_blks;
+    while b > 1u32 {
+        b = b - 1u32;
+        if reach[b] != 0u32 {
+            let par = idom[b];
+            dom_child_next[b] = dom_child_head[par];
+            dom_child_head[par] = b;
+        }
+    }
+
+    // Build Dominance Frontiers DF[runner].
+    let df_head_buf: Array<U32> = [];
+    let df_head = &df_head_buf;
+    append_zero_words(df_head, n_blks);
+    let df_blk: Array<U32> = [];
+    let df_next: Array<U32> = [];
+    let df_stamp_buf: Array<U32> = [];
+    let df_stamp = &df_stamp_buf;
+    append_zero_words(df_stamp, n_blks);
+    b = 1u32;
+    while b < n_blks {
+        if reach[b] != 0u32 && pred_cnt[b] >= 2u32 {
+            let idb = idom[b];
+            var pe = pred_head[b];
+            while pe != 0u32 {
+                var runner = pred_src[pe - 1u32];
+                var rguard = 0u32;
+                while runner != idb && runner != U32_MAX {
+                    rguard = rguard + 1u32;
+                    if rguard > n_blks { return result_in; }
+                    if df_stamp[runner] != b {
+                        df_stamp[runner] = b;
+                        let de = df_blk.length + 1u32;
+                        df_blk.push(b);
+                        df_next.push(df_head[runner]);
+                        df_head[runner] = de;
+                    }
+                    if runner == 0u32 { break; }
+                    runner = idom[runner];
+                }
+                pe = pred_next[pe - 1u32];
+            }
+        }
+        b = b + 1u32;
+    }
+
+    // Pass 4: Compute per-block use/def bitsets and backward liveness (pruned SSA!)
+    // + collect per-var def blocks for IDF phi placement.
+    let n_bwords = (n_prom + 31u32) >> 5u32;
+    let use_bits_buf: Array<U32> = [];
+    let def_bits_buf: Array<U32> = [];
+    let live_in_buf: Array<U32> = [];
+    let use_bits = &use_bits_buf;
+    let def_bits = &def_bits_buf;
+    let live_in = &live_in_buf;
+    append_zero_words(use_bits, n_blks * n_bwords);
+    append_zero_words(def_bits, n_blks * n_bwords);
+    append_zero_words(live_in, n_blks * n_bwords);
+
+    // Track per-row promoted role for fast O(1) lookup during rename & rebuild:
+    //   row_role[ri] = 0 (normal) | (1 + pid) if OP_STACK_ALLOCA |
+    //                  (0x1000_0000 | pid) if OP_MEM_LOAD |
+    //                  (0x2000_0000 | pid) if OP_MEM_STORE |
+    //                  0x4000_0000 if dead OP_ARG_LINK of promoted load/store
+    let row_role_buf: Array<U32> = [];
+    let row_role = &row_role_buf;
+    append_zero_words(row_role, n_rows);
+
+    b = 0u32;
+    while b < n_blks {
+        let stop_r = if blk_term[b] != 0u32 { blk_term[b] } else { blk_end[b] };
+        let b_base = b * n_bwords;
+        r = blk_start[b];
+        while r < stop_r {
+            let op = tape[r];
+            let ri = row_index(r);
+            if op == OP_STACK_ALLOCA {
+                let p1 = prom_of[ri];
+                if p1 != 0u32 {
+                    let pid = p1 - 1u32;
+                    row_role[ri] = p1;
+                    if reach[b] != 0u32 && b != 0u32 {
+                        let widx = b_base + (pid >> 5u32);
+                        let bit = 1u32 << (pid & 31u32);
+                        def_bits[widx] = def_bits[widx] | bit;
+                    }
+                }
+            } else if op == OP_MEM_LOAD {
+                let arg = tape[r + 2];
+                let addr = unalias(tape, tape[arg + 1]);
+                let p1 = if addr >= TAPE_FIRST_ROW && addr < end { prom_of[row_index(addr)] } else { 0u32 };
+                if p1 != 0u32 {
+                    let pid = p1 - 1u32;
+                    row_role[ri] = 0x1000_0000u32 | pid;
+                    row_role[row_index(arg)] = 0x4000_0000u32;
+                    if reach[b] != 0u32 {
+                        let widx = b_base + (pid >> 5u32);
+                        let bit = 1u32 << (pid & 31u32);
+                        if (def_bits[widx] & bit) == 0u32 {
+                            use_bits[widx] = use_bits[widx] | bit;
+                        }
+                    }
+                }
+            } else if op == OP_MEM_STORE {
+                let arg1 = tape[r + 2];
+                let addr = unalias(tape, tape[arg1 + 1]);
+                let p1 = if addr >= TAPE_FIRST_ROW && addr < end { prom_of[row_index(addr)] } else { 0u32 };
+                if p1 != 0u32 {
+                    let pid = p1 - 1u32;
+                    let arg2 = tape[arg1 + 2];
+                    row_role[ri] = 0x2000_0000u32 | pid;
+                    row_role[row_index(arg1)] = 0x4000_0000u32;
+                    row_role[row_index(arg2)] = 0x4000_0000u32;
+                    if reach[b] != 0u32 {
+                        let widx = b_base + (pid >> 5u32);
+                        let bit = 1u32 << (pid & 31u32);
+                        def_bits[widx] = def_bits[widx] | bit;
+                    }
+                }
+            }
+            r = r + TAPE_STRIDE;
+        }
+        // Also mark any promoted load/store in dead tail after blk_term[b] so they don't reference deleted allocas.
+        while r < blk_end[b] {
+            let op = tape[r];
+            let ri = row_index(r);
+            if op == OP_STACK_ALLOCA {
+                if prom_of[ri] != 0u32 { row_role[ri] = prom_of[ri]; }
+            } else if op == OP_MEM_LOAD {
+                let arg = tape[r + 2];
+                let addr = unalias(tape, tape[arg + 1]);
+                let p1 = if addr >= TAPE_FIRST_ROW && addr < end { prom_of[row_index(addr)] } else { 0u32 };
+                if p1 != 0u32 {
+                    row_role[ri] = 0x1000_0000u32 | (p1 - 1u32);
+                    row_role[row_index(arg)] = 0x4000_0000u32;
+                }
+            } else if op == OP_MEM_STORE {
+                let arg1 = tape[r + 2];
+                let addr = unalias(tape, tape[arg1 + 1]);
+                let p1 = if addr >= TAPE_FIRST_ROW && addr < end { prom_of[row_index(addr)] } else { 0u32 };
+                if p1 != 0u32 {
+                    let arg2 = tape[arg1 + 2];
+                    row_role[ri] = 0x2000_0000u32 | (p1 - 1u32);
+                    row_role[row_index(arg1)] = 0x4000_0000u32;
+                    row_role[row_index(arg2)] = 0x4000_0000u32;
+                }
+            }
+            r = r + TAPE_STRIDE;
+        }
+        b = b + 1u32;
+    }
+
+    // Fixed-point backward liveness over reachable blocks.
+    var live_changed = true;
+    while live_changed {
+        live_changed = false;
+        b = n_blks;
+        while b != 0u32 {
+            b = b - 1u32;
+            if reach[b] != 0u32 {
+                let s0 = succ0[b];
+                let s1 = succ1[b];
+                let bb = b * n_bwords;
+                var wi = 0u32;
+                while wi < n_bwords {
+                    var lo = 0u32;
+                    if s0 != U32_MAX { lo = lo | live_in[s0 * n_bwords + wi]; }
+                    if s1 != U32_MAX { lo = lo | live_in[s1 * n_bwords + wi]; }
+                    let ni = use_bits[bb + wi] | (lo & (U32_MAX ^ def_bits[bb + wi]));
+                    if ni != live_in[bb + wi] {
+                        live_in[bb + wi] = ni;
+                        live_changed = true;
+                    }
+                    wi = wi + 1u32;
+                }
+            }
+        }
+    }
+
+    // Pass 5: Iterated Dominance Frontier (pruned by live_in) Phi Placement!
+    let blk_phi_head_buf: Array<U32> = [];
+    let blk_phi_head = &blk_phi_head_buf;
+    append_zero_words(blk_phi_head, n_blks);
+    let phi_var: Array<U32> = [];
+    let phi_blk: Array<U32> = [];
+    let phi_next_in_blk: Array<U32> = [];
+
+    let has_phi_stamp_buf: Array<U32> = [];
+    let in_wl_stamp_buf: Array<U32> = [];
+    let has_phi_stamp = &has_phi_stamp_buf;
+    let in_wl_stamp = &in_wl_stamp_buf;
+    append_zero_words(has_phi_stamp, n_blks);
+    append_zero_words(in_wl_stamp, n_blks);
+    let wl: Array<U32> = [];
+
+    var v = 0u32;
+    while v < n_prom {
+        let v_stamp = v + 1u32;
+        let vw = v >> 5u32;
+        let vbit = 1u32 << (v & 31u32);
+        var wl_len = 0u32;
+        b = 0u32;
+        while b < n_blks {
+            if reach[b] != 0u32 && (def_bits[b * n_bwords + vw] & vbit) != 0u32 {
+                in_wl_stamp[b] = v_stamp;
+                if wl_len < wl.length { wl[wl_len] = b; } else { wl.push(b); }
+                wl_len = wl_len + 1u32;
+            }
+            b = b + 1u32;
+        }
+        var wi = 0u32;
+        while wi < wl_len {
+            let d = wl[wi];
+            wi = wi + 1u32;
+            var de = df_head[d];
+            while de != 0u32 {
+                let y = df_blk[de - 1u32];
+                if has_phi_stamp[y] != v_stamp && (live_in[y * n_bwords + vw] & vbit) != 0u32 {
+                    has_phi_stamp[y] = v_stamp;
+                    let pid = phi_var.length;
+                    phi_var.push(v);
+                    phi_blk.push(y);
+                    phi_next_in_blk.push(blk_phi_head[y]);
+                    blk_phi_head[y] = pid + 1u32;
+                    if in_wl_stamp[y] != v_stamp {
+                        in_wl_stamp[y] = v_stamp;
+                        if wl_len < wl.length { wl[wl_len] = y; } else { wl.push(y); }
+                        wl_len = wl_len + 1u32;
+                    }
+                }
+                de = df_next[de - 1u32];
+            }
+        }
+        v = v + 1u32;
+    }
+    let n_phis = phi_var.length;
+
+    // Pass 6: Iterative Dominator-Tree DFS SSA Renaming.
+    let cur_val_buf: Array<U32> = [];
+    let cur_val = &cur_val_buf;
+    let need_zero_buf: Array<U32> = [];
+    let need_zero = &need_zero_buf;
+    v = 0u32;
+    while v < n_prom {
+        cur_val.push(M2R_TOK_ZERO | v);
+        need_zero.push(0u32);
+        v = v + 1u32;
+    }
+    let load_repl_buf: Array<U32> = [];
+    let load_repl = &load_repl_buf;
+    append_zero_words(load_repl, n_rows);
+
+    let edge_has_moves_buf: Array<U32> = [];
+    let edge_has_moves = &edge_has_moves_buf;
+    append_zero_words(edge_has_moves, n_blks * 2u32);
+    let mv_edge_slot: Array<U32> = [];
+    let mv_phi_id: Array<U32> = [];
+    let mv_src_tok: Array<U32> = [];
+
+    let dfs_blk: Array<U32> = [];
+    let dfs_next_child: Array<U32> = [];
+    let dfs_undo_mark: Array<U32> = [];
+    let undo_v: Array<U32> = [];
+    let undo_prev: Array<U32> = [];
+    var undo_len = 0u32;
+
+    dfs_blk.push(0u32);
+    dfs_next_child.push(U32_MAX); // U32_MAX = not yet entered
+    dfs_undo_mark.push(0u32);
+    var sp = 1u32;
+
+    while sp != 0u32 {
+        let top = sp - 1u32;
+        let cb = dfs_blk[top];
+        if dfs_next_child[top] == U32_MAX {
+            dfs_undo_mark[top] = undo_len;
+            // 1. Define phis placed at cb.
+            var pe = blk_phi_head[cb];
+            while pe != 0u32 {
+                let pid = pe - 1u32;
+                let pv = phi_var[pid];
+                if undo_len < undo_v.length { undo_v[undo_len] = pv; undo_prev[undo_len] = cur_val[pv]; }
+                else { undo_v.push(pv); undo_prev.push(cur_val[pv]); }
+                undo_len = undo_len + 1u32;
+                cur_val[pv] = M2R_TOK_PHI | pid;
+                pe = phi_next_in_blk[pid];
+            }
+            // 2. Rename loads & stores inside cb up to blk_term[cb].
+            let stop_r = if blk_term[cb] != 0u32 { blk_term[cb] } else { blk_end[cb] };
+            r = blk_start[cb];
+            while r < stop_r {
+                let ri = row_index(r);
+                let role = row_role[ri];
+                if role != 0u32 && role != 0x4000_0000u32 {
+                    let kind = role & 0xF000_0000u32;
+                    if kind == 0u32 {
+                        // OP_STACK_ALLOCA inside cb resets var to zero.
+                        let pv = role - 1u32;
+                        if undo_len < undo_v.length { undo_v[undo_len] = pv; undo_prev[undo_len] = cur_val[pv]; }
+                        else { undo_v.push(pv); undo_prev.push(cur_val[pv]); }
+                        undo_len = undo_len + 1u32;
+                        cur_val[pv] = M2R_TOK_ZERO | pv;
+                    } else if kind == 0x1000_0000u32 {
+                        let pv = role & 0x0FFF_FFFFu32;
+                        let cv = cur_val[pv];
+                        load_repl[ri] = cv;
+                        if (cv & M2R_TOK_ZERO) == M2R_TOK_ZERO { need_zero[cv & M2R_TOK_MASK] = 1u32; }
+                    } else if kind == 0x2000_0000u32 {
+                        let pv = role & 0x0FFF_FFFFu32;
+                        let arg1 = tape[r + 2];
+                        let arg2 = tape[arg1 + 2];
+                        var sval = unalias(tape, tape[arg2 + 1]);
+                        let repl = load_repl[row_index(sval)];
+                        if repl != 0u32 { sval = repl; }
+                        if undo_len < undo_v.length { undo_v[undo_len] = pv; undo_prev[undo_len] = cur_val[pv]; }
+                        else { undo_v.push(pv); undo_prev.push(cur_val[pv]); }
+                        undo_len = undo_len + 1u32;
+                        cur_val[pv] = sval;
+                    }
+                }
+                r = r + TAPE_STRIDE;
+            }
+            // 3. Populate incoming phi moves on outgoing edges of cb.
+            let s0 = succ0[cb];
+            if s0 != U32_MAX && blk_phi_head[s0] != 0u32 {
+                let es = cb * 2u32;
+                edge_has_moves[es] = 1u32;
+                var spe = blk_phi_head[s0];
+                while spe != 0u32 {
+                    let pid = spe - 1u32;
+                    let pv = phi_var[pid];
+                    let cv = cur_val[pv];
+                    mv_edge_slot.push(es);
+                    mv_phi_id.push(pid);
+                    mv_src_tok.push(cv);
+                    if (cv & M2R_TOK_ZERO) == M2R_TOK_ZERO { need_zero[cv & M2R_TOK_MASK] = 1u32; }
+                    spe = phi_next_in_blk[pid];
+                }
+            }
+            let s1 = succ1[cb];
+            if s1 != U32_MAX && s1 != s0 && blk_phi_head[s1] != 0u32 {
+                let es = cb * 2u32 + 1u32;
+                edge_has_moves[es] = 1u32;
+                var spe = blk_phi_head[s1];
+                while spe != 0u32 {
+                    let pid = spe - 1u32;
+                    let pv = phi_var[pid];
+                    let cv = cur_val[pv];
+                    mv_edge_slot.push(es);
+                    mv_phi_id.push(pid);
+                    mv_src_tok.push(cv);
+                    if (cv & M2R_TOK_ZERO) == M2R_TOK_ZERO { need_zero[cv & M2R_TOK_MASK] = 1u32; }
+                    spe = phi_next_in_blk[pid];
+                }
+            }
+            dfs_next_child[top] = dom_child_head[cb];
+        }
+        let ch = dfs_next_child[top];
+        if ch != 0u32 {
+            dfs_next_child[top] = dom_child_next[ch];
+            if sp < dfs_blk.length {
+                dfs_blk[sp] = ch;
+                dfs_next_child[sp] = U32_MAX;
+                dfs_undo_mark[sp] = 0u32;
+            } else {
+                dfs_blk.push(ch);
+                dfs_next_child.push(U32_MAX);
+                dfs_undo_mark.push(0u32);
+            }
+            sp = sp + 1u32;
+        } else {
+            let mark = dfs_undo_mark[top];
+            while undo_len > mark {
+                undo_len = undo_len - 1u32;
+                cur_val[undo_v[undo_len]] = undo_prev[undo_len];
+            }
+            sp = sp - 1u32;
+        }
+    }
+
+    // Any promoted OP_MEM_LOAD in an unreachable block or dead tail resolves to zero_const(v).
+    r = TAPE_FIRST_ROW;
+    while r < end {
+        let ri = row_index(r);
+        let role = row_role[ri];
+        if (role & 0xF000_0000u32) == 0x1000_0000u32 && load_repl[ri] == 0u32 {
+            let pv = role & 0x0FFF_FFFFu32;
+            load_repl[ri] = M2R_TOK_ZERO | pv;
+            need_zero[pv] = 1u32;
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    // Identify single-predecessor fallthrough OP_EDGE merges (collapses C `for` body + step!).
+    let merge_next_buf: Array<U32> = [];
+    let merge_next = &merge_next_buf;
+    append_zero_words(merge_next, n_blks);
+    b = 0u32;
+    while b + 1u32 < n_blks {
+        if reach[b] != 0u32 && reach[b + 1u32] != 0u32 && pred_cnt[b + 1u32] == 1u32 &&
+            blk_phi_head[b + 1u32] == 0u32 {
+            let tr = blk_term[b];
+            if tr != 0u32 && tape[tr] == OP_EDGE && tape[tr + 3] == 0u32 &&
+                tr + TAPE_STRIDE == blk_end[b] && succ0[b] == b + 1u32 {
+                merge_next[b] = 1u32;
+            }
+        }
+        b = b + 1u32;
+    }
+
+    // Pass 7: Rebuild Tape in a Single Forward Pass!
+    let out_buf: Array<U32> = [];
+    let out = &out_buf;
+    let is_orig_buf: Array<U32> = [];
+    let is_orig = &is_orig_buf;
+    let remap_buf: Array<U32> = [];
+    let remap = &remap_buf;
+    append_zero_words(remap, n_rows + 1u32);
+    var hi = 0u32;
+    while hi < TAPE_STRIDE { out.push(tape[hi]); hi = hi + 1u32; }
+    is_orig.push(0u32);
+
+    let zero_row_buf: Array<U32> = [];
+    let zero_row = &zero_row_buf;
+    append_zero_words(zero_row, n_prom);
+
+    let phi_new_row_buf: Array<U32> = [];
+    let phi_new_row = &phi_new_row_buf;
+    append_zero_words(phi_new_row, n_phis);
+
+    let blk_new_row_buf: Array<U32> = [];
+    let blk_new_row = &blk_new_row_buf;
+    append_zero_words(blk_new_row, n_blks);
+
+    let edge_new_row_buf: Array<U32> = [];
+    let edge_new_row = &edge_new_row_buf;
+    append_zero_words(edge_new_row, n_blks * 2u32);
+
+    // Track trampoline OP_EDGEs and redirected OP_BRANCHes for clean post-pass patching.
+    let tramp_edges: Array<U32> = []; // pairs: [edge_row_in_out, target_blk_id]
+    let br_patch: Array<U32> = [];    // triples: [br_row_in_out, field_off (2 or 6), tramp_blk_row_in_out]
+
+    var zeros_emitted = false;
+    b = 0u32;
+    while b < n_blks {
+        let merged_into_prev = b > 0u32 && merge_next[b - 1u32] != 0u32;
+        r = blk_start[b];
+        if b > 0u32 {
+            if merged_into_prev {
+                blk_new_row[b] = blk_new_row[b - 1u32];
+                remap[row_index(r)] = blk_new_row[b];
+                r = r + TAPE_STRIDE;
+            } else {
+                let nb = mem2reg_push_row(out, is_orig, OP_BLOCK, 0u32, 0u32, 0u32);
+                blk_new_row[b] = nb;
+                remap[row_index(r)] = nb;
+                r = r + TAPE_STRIDE;
+                // Emit OP_PHI rows owned by this block.
+                var pe = blk_phi_head[b];
+                while pe != 0u32 {
+                    let pid = pe - 1u32;
+                    let np = mem2reg_push_row(out, is_orig, OP_PHI, 0u32, nb, prom_ty[phi_var[pid]]);
+                    phi_new_row[pid] = np;
+                    pe = phi_next_in_blk[pid];
+                }
+            }
+        }
+        var br_row_out = 0u32;
+        while r < blk_end[b] {
+            let op = tape[r];
+            let ri = row_index(r);
+            // Emit zero constants right after the OP_PARAM prefix in block 0.
+            if b == 0u32 && !zeros_emitted && op != OP_PARAM && op != OP_PARAM_U8 {
+                zeros_emitted = true;
+                v = 0u32;
+                while v < n_prom {
+                    if need_zero[v] != 0u32 {
+                        zero_row[v] = mem2reg_push_row(out, is_orig, OP_CONST, 0u32, 0u32, prom_ty[v]);
+                    }
+                    v = v + 1u32;
+                }
+            }
+            // Skip merged fallthrough OP_EDGE.
+            if merge_next[b] != 0u32 && r == blk_term[b] {
+                r = r + TAPE_STRIDE;
+                continue;
+            }
+            let role = row_role[ri];
+            if role != 0u32 {
+                // Promoted alloca, load, store, or dead arg_link: omit from out!
+                r = r + TAPE_STRIDE;
+                continue;
+            }
+            let nr = out.length;
+            out.push(op);
+            out.push(tape[r + 1]);
+            out.push(tape[r + 2]);
+            out.push(tape[r + 3]);
+            out.push(tape[r + 4]);
+            out.push(tape[r + 5]);
+            out.push(tape[r + 6]);
+            is_orig.push(1u32);
+            remap[ri] = nr;
+            if r == blk_term[b] {
+                if op == OP_EDGE {
+                    edge_new_row[b * 2u32] = nr;
+                } else if op == OP_BRANCH {
+                    br_row_out = nr;
+                }
+            }
+            r = r + TAPE_STRIDE;
+        }
+        if b == 0u32 && !zeros_emitted {
+            zeros_emitted = true;
+            v = 0u32;
+            while v < n_prom {
+                if need_zero[v] != 0u32 {
+                    zero_row[v] = mem2reg_push_row(out, is_orig, OP_CONST, 0u32, 0u32, prom_ty[v]);
+                }
+                v = v + 1u32;
+            }
+        }
+        // Emit critical-edge trampolines for OP_BRANCH at end of block b (before block b+1).
+        if br_row_out != 0u32 {
+            let s0 = succ0[b];
+            let s1 = succ1[b];
+            let need0 = edge_has_moves[b * 2u32] != 0u32;
+            let need1 = s1 != s0 && edge_has_moves[b * 2u32 + 1u32] != 0u32;
+            if need0 {
+                let tb = mem2reg_push_row(out, is_orig, OP_BLOCK, 0u32, 0u32, 0u32);
+                let te = mem2reg_push_row(out, is_orig, OP_EDGE, 0u32, 0u32, 0u32);
+                edge_new_row[b * 2u32] = te;
+                tramp_edges.push(te);
+                tramp_edges.push(s0);
+                br_patch.push(br_row_out);
+                br_patch.push(2u32);
+                br_patch.push(tb);
+                if s1 == s0 {
+                    br_patch.push(br_row_out);
+                    br_patch.push(6u32);
+                    br_patch.push(tb);
+                }
+            }
+            if need1 {
+                let tb = mem2reg_push_row(out, is_orig, OP_BLOCK, 0u32, 0u32, 0u32);
+                let te = mem2reg_push_row(out, is_orig, OP_EDGE, 0u32, 0u32, 0u32);
+                edge_new_row[b * 2u32 + 1u32] = te;
+                tramp_edges.push(te);
+                tramp_edges.push(s1);
+                br_patch.push(br_row_out);
+                br_patch.push(6u32);
+                br_patch.push(tb);
+            }
+        }
+        b = b + 1u32;
+    }
+
+    // Fill remap for every promoted OP_MEM_LOAD (iteratively chasing load->load chains if any).
+    r = TAPE_FIRST_ROW;
+    while r < end {
+        let ri = row_index(r);
+        if (row_role[ri] & 0xF000_0000u32) == 0x1000_0000u32 {
+            var tok = load_repl[ri];
+            var chase = 0u32;
+            while (tok & M2R_TOK_PHI) == 0u32 && tok >= TAPE_FIRST_ROW && tok < end &&
+                (row_role[row_index(tok)] & 0xF000_0000u32) == 0x1000_0000u32 && chase < 64u32 {
+                tok = load_repl[row_index(tok)];
+                chase = chase + 1u32;
+            }
+            remap[ri] = mem2reg_resolve_tok(tok, remap, phi_new_row, zero_row);
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    // Remap all operand & control-target fields of copied original rows in out.
+    let out_core_end = out.length;
+    var nr = TAPE_FIRST_ROW;
+    var nri = 1u32;
+    while nr < out_core_end {
+        if is_orig[nri] != 0u32 {
+            let op = out[nr];
+            let lmask = native_licm_reloc_mask(out, nr);
+            var lf = 1u32;
+            while (lmask >> lf) != 0u32 {
+                if (lmask & (1u32 << lf)) != 0u32 {
+                    let old_v = out[nr + lf];
+                    if old_v >= TAPE_FIRST_ROW && old_v < end && row_index(old_v) * TAPE_STRIDE == old_v {
+                        let uold = unalias(tape, old_v);
+                        if uold >= TAPE_FIRST_ROW && uold < end {
+                            let nv = remap[row_index(uold)];
+                            if nv != 0u32 { out[nr + lf] = nv; }
+                        }
+                    }
+                }
+                lf = lf + 1u32;
+            }
+            if op == OP_CALL && out[nr + 5] >= U32_SIGN_BIT {
+                let fa = out[nr + 5] & U32_LOW31_MASK;
+                if fa >= TAPE_FIRST_ROW && fa < end && row_index(fa) * TAPE_STRIDE == fa {
+                    let ufa = unalias(tape, fa);
+                    if ufa >= TAPE_FIRST_ROW && ufa < end {
+                        let nv = remap[row_index(ufa)];
+                        if nv != 0u32 { out[nr + 5] = U32_SIGN_BIT | nv; }
+                    }
+                }
+            }
+        }
+        nr = nr + TAPE_STRIDE;
+        nri = nri + 1u32;
+    }
+
+    // Patch trampoline OP_EDGE targets and redirected OP_BRANCH targets.
+    var ti = 0u32;
+    while ti < tramp_edges.length {
+        out[tramp_edges[ti] + 2] = blk_new_row[tramp_edges[ti + 1u32]];
+        ti = ti + 2u32;
+    }
+    var pi = 0u32;
+    while pi < br_patch.length {
+        out[br_patch[pi] + br_patch[pi + 1u32]] = br_patch[pi + 2u32];
+        pi = pi + 3u32;
+    }
+
+    // Append new OP_EDGE_MOVE rows linked onto both edge and phi lists.
+    var mi = 0u32;
+    while mi < mv_edge_slot.length {
+        let te = edge_new_row[mv_edge_slot[mi]];
+        let tp = phi_new_row[mv_phi_id[mi]];
+        var tok = mv_src_tok[mi];
+        var chase = 0u32;
+        while (tok & M2R_TOK_PHI) == 0u32 && tok >= TAPE_FIRST_ROW && tok < end &&
+            (row_role[row_index(tok)] & 0xF000_0000u32) == 0x1000_0000u32 && chase < 64u32 {
+            tok = load_repl[row_index(tok)];
+            chase = chase + 1u32;
+        }
+        let sv = mem2reg_resolve_tok(tok, remap, phi_new_row, zero_row);
+        let _ = edge_move_single(out, te, tp, sv);
+        mi = mi + 1u32;
+    }
+
+    // Update tape header row pointers (out[1..5]) and copy out back into tape.
+    remap[n_rows] = out_core_end;
+    var hf = 1u32;
+    while hf <= 5u32 {
+        let hv = out[hf];
+        if hv >= TAPE_FIRST_ROW && hv <= end && row_index(hv) * TAPE_STRIDE == hv {
+            let hrm = remap[row_index(hv)];
+            if hrm != 0u32 { out[hf] = hrm; }
+        }
+        hf = hf + 1u32;
+    }
+    if n_phis != 0u32 || tramp_edges.length != 0u32 {
+        out[6] = out[6] | TAPE_FLAG_CONTROL;
+    }
+    let ures_old = if result_in >= TAPE_FIRST_ROW && result_in < end && row_index(result_in) * TAPE_STRIDE == result_in {
+        unalias(tape, result_in)
+    } else { 0u32 };
+    tape.truncate(0u32);
+    var oi = 0u32;
+    while oi < out.length {
+        tape.push(out[oi]);
+        oi = oi + 1u32;
+    }
+    if dbg.length >= DBG_HDR_WORDS {
+        debug_side_remap(dbg, remap, remap, end, false);
+    }
+    let _ = native_relabel_control(tape);
+
+    if ures_old >= TAPE_FIRST_ROW && ures_old < end {
+        let nr_res = remap[row_index(ures_old)];
+        if nr_res != 0u32 { return nr_res; }
+    }
+    result_in
+}
