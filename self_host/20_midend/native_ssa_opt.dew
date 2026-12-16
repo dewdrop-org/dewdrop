@@ -1059,7 +1059,8 @@ fn native_licm_resolve(tape: Words, out: Words, is_orig: Words, remap: Words, no
 }
 
 fn native_licm_unary_op(op: U32) -> Bool {
-    op == OP_U32_LOW || op == OP_U32_HIGH || op == OP_I64_EXTEND_I32_S || op == OP_I64_EXTEND_I32_U || op == OP_U32_FROM_U8 || op == 512
+    op == OP_U32_LOW || op == OP_U32_HIGH || op == OP_I64_EXTEND_I32_S || op == OP_I64_EXTEND_I32_U || op == OP_U32_FROM_U8 || op == 512 ||
+        (op >= OP_F32_CONVERT_I32_S && op <= OP_F64_PROMOTE_F32)
 }
 
 fn native_licm_int_ty(ty: U32) -> Bool {
@@ -1078,6 +1079,7 @@ fn native_licm_pure_op(op: U32, ty: U32) -> Bool {
     if native_licm_zero_op(op) { return true; }
     if op == 512 { return vector_type(ty); }
     if native_licm_unary_op(op) {
+        if op >= OP_F32_CONVERT_I32_S && op <= OP_F64_PROMOTE_F32 { return float_type(ty); }
         return native_licm_int_ty(ty);
     }
     if op == OP_U32_PAIR { return native_licm_wide_int_ty(ty); }
@@ -2138,6 +2140,38 @@ fn native_local_pure_cse(tape: Words, result: U32) -> Unit {
             row = row + 7;
             continue;
         }
+        if (op == OP_I64_EXTEND_I32_S || op == OP_I64_EXTEND_I32_U || op == OP_U32_LOW || op == OP_I32_WRAP_I64 ||
+            (op >= OP_F32_CONVERT_I32_S && op <= OP_F64_PROMOTE_F32)) && row != result {
+            let l = unalias(tape, tape[row + 1]);
+            let ty = tape[row + 6];
+            var hit = 0u32;
+            var ti = 0u32;
+            while ti < tab_len {
+                if tab[ti] == op && tab[ti + 1] == l && tab[ti + 2] == 0u32 && tab[ti + 3] == ty {
+                    hit = tab[ti + 4];
+                    break;
+                }
+                ti = ti + 5;
+            }
+            if hit != 0 {
+                tape[row] = OP_ALIAS;
+                tape[row + 1] = hit;
+                tape[row + 2] = 0;
+                tape[row + 3] = 0;
+                tape[row + 4] = 0;
+                tape[row + 5] = 0;
+                tape[6] = tape[6] | 131072u32;
+                changed = true;
+            } else if tab_len < tab.length {
+                tab[tab_len] = op; tab[tab_len + 1] = l; tab[tab_len + 2] = 0u32; tab[tab_len + 3] = ty; tab[tab_len + 4] = row;
+                tab_len = tab_len + 5;
+            } else if tab_len < 240 {
+                tab.push(op); tab.push(l); tab.push(0u32); tab.push(ty); tab.push(row);
+                tab_len = tab_len + 5;
+            }
+            row = row + 7;
+            continue;
+        }
         if op >= OP_I32_EQ && op <= OP_F64_DIV && row != result {
             let is_pure_fp = (op >= OP_F32_ADD && op <= OP_F32_DIV) || (op >= OP_F64_ADD && op <= OP_F64_DIV);
             let is_pure_int = (op >= OP_I32_EQ && op <= OP_I32_GE_U) ||
@@ -2149,12 +2183,13 @@ fn native_local_pure_cse(tape: Words, result: U32) -> Unit {
             if is_pure_fp || is_pure_int {
                 let l = unalias(tape, tape[row + 1]);
                 let r = unalias(tape, tape[row + 2]);
-                // Do not CSE `x +/- const`: single-use constant offsets fold for free into
-                // x86 memory displacements (`[base + idx*scale + disp]`) and `lea` without
-                // extending live ranges or consuming GP registers.
+                // Do not CSE `x +/- const` or `x << 1..3`: single-use constant offsets and small
+                // power-of-2 index scales fold for free into x86 SIB / ARM64 lsl / RV64 Zba shNadd.
                 let is_const_addsub = (op == OP_I32_ADD || op == OP_I32_SUB || op == OP_I64_ADD || op == OP_I64_SUB) &&
                     (tape[l] == OP_CONST || tape[r] == OP_CONST);
-                if !is_const_addsub {
+                let is_small_shl = op == OP_I64_SHL && tape[r] == OP_CONST &&
+                    tape[r + 2] == 0u32 && tape[r + 1] >= 1u32 && tape[r + 1] <= 3u32;
+                if !is_const_addsub && !is_small_shl {
                     var lo = l;
                     var hi = r;
                     if commutative(op) && lo > hi { lo = r; hi = l; }
@@ -2876,7 +2911,7 @@ fn native_ifconv_diamonds(tape: Words, result_in: U32, prof: TargetProfile) -> U
     let has_cmov = target_profile_has_cmov(prof);
     let allow_fp = target_profile_has_ifconv_fp(prof);
     let max_phis = if has_cmov { 2u32 } else { 1u32 };
-    let max_arm_ops = if has_cmov { 2u32 } else { 1u32 };
+    let max_arm_ops = if has_cmov { 4u32 } else { 1u32 };
     let max_bool_ops = if has_cmov { 4u32 } else { 3u32 };
     let entry_mark = tape[5];
     var result = result_in;
@@ -5475,6 +5510,30 @@ fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
                         }
                     }
                 }
+            }
+        } else if op == OP_F32_NEG || op == OP_F64_NEG || op == OP_F32_ABS || op == OP_F64_ABS {
+            let src_c = unalias(tape, tape[r + 1]);
+            if src_c >= TAPE_FIRST_ROW && src_c < end && tape[src_c] == OP_CONST {
+                let lo = tape[src_c + 1];
+                let hi = tape[src_c + 2];
+                if op == OP_F32_NEG {
+                    tape[r + 1] = lo ^ U32_SIGN_BIT;
+                    tape[r + 2] = 0u32;
+                } else if op == OP_F32_ABS {
+                    tape[r + 1] = lo & U32_LOW31_MASK;
+                    tape[r + 2] = 0u32;
+                } else if op == OP_F64_NEG {
+                    tape[r + 1] = lo;
+                    tape[r + 2] = hi ^ U32_SIGN_BIT;
+                } else {
+                    tape[r + 1] = lo;
+                    tape[r + 2] = hi & U32_LOW31_MASK;
+                }
+                tape[r] = OP_CONST;
+                tape[r + 3] = 0u32;
+                tape[r + 4] = 0u32;
+                tape[r + 5] = 0u32;
+                changed = true;
             }
         } else if (op == OP_I64_EXTEND_I32_S || op == OP_I64_EXTEND_I32_U || op == OP_I32_WRAP_I64 || op == OP_U32_LOW) &&
             native_licm_int_ty(tape[r + 6]) {
