@@ -25,7 +25,7 @@ fn verify_is_value_producer(op: U32) -> Bool {
         op == OP_OBJECT_ELIDED || op == OP_OBJECT_ALLOC || op == OP_U32_LOW ||
         op == OP_U32_HIGH || op == OP_U32_PAIR || op == OP_OBJECT_LOAD ||
         op == OP_U8_SHR_IMM || op == OP_SCRATCH_MARK || op == OP_OBJECT_COPY ||
-        op == OP_PHI || op == OP_RUNTIME_CALL ||
+        op == OP_PHI || op == OP_SELECT || op == OP_RUNTIME_CALL ||
         op == OP_BYTES_LITERAL || op == OP_BYTES_LEN || op == OP_BYTES_ADDR ||
         op == OP_BYTES_LOAD8 || op == OP_BYTES_IS_NULL || op == OP_BLACK_BOX ||
         op == OP_OBJECT_SLICE || op == OP_DEFERRED_LOAD || op == OP_DEFERRED_SLICE ||
@@ -58,6 +58,7 @@ fn verify_high_op_is_binary(op: U32) -> Bool {
     }
     if op >= OP_VEC_SMIN && op <= OP_VEC_UMAX { return true; }
     if op == OP_VEC_SHUFFLE { return true; }
+    if op == OP_MEM_STORE { return true; }
     if op >= OP_PACKED_MEM_FIRST { return false; }
     true
 }
@@ -607,7 +608,7 @@ fn verify_liveness_invariants(
     tape: Words,
     result: U32,
     cfg: Words,
-    select_of_phi: Words,
+    imms: Words,
     exact_mode: Bool,
     err_out: Words
 ) -> Bool {
@@ -680,11 +681,13 @@ fn verify_liveness_invariants(
                 if !verify_record_live_use(tape, val, row, actual_uses, actual_max, err_out) { return false; }
             }
         } else if op == OP_SELECT {
-            let phi = tape[row + 3];
-            if verify_valid_row(phi, end) && tape[phi] == OP_PHI && (tape[phi + 3] & VERIFY_USE_COUNT_MASK) != 0 {
+            if (tape[row + 3] & VERIFY_USE_COUNT_MASK) != 0 {
                 if !verify_record_live_use(tape, tape[row + 1], row, actual_uses, actual_max, err_out) { return false; }
                 if !verify_record_live_use(tape, tape[row + 2], row, actual_uses, actual_max, err_out) { return false; }
-                if !verify_record_live_use(tape, tape[row + 6], row, actual_uses, actual_max, err_out) { return false; }
+                let cond_s = tape_imm_lookup(imms, row);
+                if cond_s >= TAPE_FIRST_ROW {
+                    if !verify_record_live_use(tape, cond_s, row, actual_uses, actual_max, err_out) { return false; }
+                }
             }
         } else if op == OP_EDGE {
             var mv = tape[row + 3];
@@ -707,11 +710,26 @@ fn verify_liveness_invariants(
             } else {
                 has_skipped_idiom = true;
             }
-        } else if op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_op(op) {
+        } else if op == OP_MEM_STORE {
+            if !verify_record_live_use(tape, tape[row + 1], row, actual_uses, actual_max, err_out) { return false; }
+            if !verify_record_live_use(tape, tape[row + 2], row, actual_uses, actual_max, err_out) { return false; }
+        } else if op == OP_MEM_LOAD {
+            if (tape[row + 2] & 32u32) != 0u32 || (tape[row + 3] & VERIFY_USE_COUNT_MASK) != 0 {
+                if !verify_record_live_use(tape, tape[row + 1], row, actual_uses, actual_max, err_out) { return false; }
+            }
+        } else if op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_pinned(tape, row, op) {
             var arg = tape[row + 2];
             while arg != 0 {
                 if !verify_record_live_use(tape, tape[arg + 1], row, actual_uses, actual_max, err_out) { return false; }
                 arg = tape[arg + 2];
+            }
+        } else if native_effect_arg_link_op(op) {
+            if (tape[row + 3] & VERIFY_USE_COUNT_MASK) != 0 {
+                var arg = tape[row + 2];
+                while arg != 0 {
+                    if !verify_record_live_use(tape, tape[arg + 1], row, actual_uses, actual_max, err_out) { return false; }
+                    arg = tape[arg + 2];
+                }
             }
         } else if op == OP_OBJECT_REPLACE || op == OP_SCRATCH_RESTORE || op == OP_GUARD_NULL ||
             op == OP_GUARD_BOUNDS || op == OP_GUARD_ZERO || op == OP_GUARD_DIV_OVERFLOW ||
@@ -825,14 +843,16 @@ fn verify_homing_invariants(tape: Words, cfg: Words, arch: U32, err_out: Words) 
 // scheduler-suppressed value == 0 on OP_DEBUG kinds 3..6).
 // `stage_flags`: bitmask of VERIFY_STAGE_* flags (LABELED, LIVENESS, EXACT_LIVENESS, HOMING, ARCH).
 // On failure, writes [reason_code, offending_row, offending_op] into `err_out` and returns false.
-fn verify_ssa_tape_staged(
+fn verify_ssa_tape_staged_imms(
     tape: Words,
     module: Words,
     result: U32,
-    debug_mode: U32,
-    stage_flags: U32,
+    mode_flags: U64,
+    imms: Words,
     err_out: Words
 ) -> Bool {
+    let debug_mode = u32_low(mode_flags);
+    let stage_flags = u32_high(mode_flags);
     let end = tape.length;
     if end < 7 || (end % 7) != 0 {
         return verify_set_err(err_out, VERIFY_ERR_TAPE_LEN, 0, 0);
@@ -854,9 +874,6 @@ fn verify_ssa_tape_staged(
     let dem_buf: Array<U32> = [];
     let demanded = &dem_buf;
     append_zero_words(demanded, n_rows);
-    let sel_buf: Array<U32> = [];
-    let select_of_phi = &sel_buf;
-    append_zero_words(select_of_phi, n_rows);
     // Per-OP_PHI incoming live edge-move adjacency list:
     // phi_mv_head[phi_idx] = 1-based index into mv_pool (3 words/entry: [edge_row, src_val, next])
     let phi_mv_head_buf: Array<U32> = [];
@@ -1028,28 +1045,9 @@ fn verify_ssa_tape_staged(
                 mv = tape[mv + 2];
             }
         } else if op == OP_PHI {
-            let sel = select_of_phi[idx];
-            if sel != 0 {
-                if tape[row + 1] != 0 || tape[row + 2] != 0 {
-                    return verify_set_err(err_out, VERIFY_ERR_BAD_PHI_OWNER, row, op);
-                }
-            } else {
-                let owner = tape[row + 2];
-                if !verify_valid_row(owner, end) || (tape[owner] != OP_BLOCK && tape[owner] != OP_UNREACHABLE) {
-                    return verify_set_err(err_out, VERIFY_ERR_BAD_PHI_OWNER, row, op);
-                }
-            }
-        } else if op == OP_SELECT {
-            let phi = tape[row + 3];
-            if !verify_valid_row(phi, end) {
-                return verify_set_err(err_out, VERIFY_ERR_BAD_SELECT_PHI, row, op);
-            }
-            let pop = tape[phi];
-            if pop != OP_PHI && pop != OP_ALIAS && pop != OP_TOMBSTONE {
-                return verify_set_err(err_out, VERIFY_ERR_BAD_SELECT_PHI, row, op);
-            }
-            if pop == OP_PHI {
-                select_of_phi[phi / 7] = row;
+            let owner = tape[row + 2];
+            if !verify_valid_row(owner, end) || (tape[owner] != OP_BLOCK && tape[owner] != OP_UNREACHABLE) {
+                return verify_set_err(err_out, VERIFY_ERR_BAD_PHI_OWNER, row, op);
             }
         } else if op == OP_RETURN {
             can_fallthrough = false;
@@ -1059,7 +1057,7 @@ fn verify_ssa_tape_staged(
         } else if op == OP_CALL || op == OP_RUNTIME_CALL ||
             op == OP_OBJECT_REPLACE || op == OP_SCRATCH_RESTORE || op == OP_GUARD_NULL ||
             op == OP_GUARD_BOUNDS || op == OP_GUARD_ZERO || op == OP_GUARD_DIV_OVERFLOW ||
-            op == OP_GUARD_TRUE || op == OP_BLACK_BOX || packed_mem_op(op) || native_effect_op(op) {
+            op == OP_GUARD_TRUE || op == OP_BLACK_BOX || packed_mem_op(op) || native_effect_pinned(tape, row, op) {
             verify_mark_demand(demanded, work, row);
         } else if (op == OP_OBJECT_STORE || op == OP_OBJECT_REGION) && verify_is_active_store(tape, row, op) {
             verify_mark_demand(demanded, work, row);
@@ -1120,11 +1118,6 @@ fn verify_ssa_tape_staged(
 
         if op == OP_PHI {
             let phi_ty = tape[cur + 6];
-            let sel = select_of_phi[cur / 7];
-            if sel != 0 {
-                verify_mark_demand(demanded, work, sel);
-                continue;
-            }
             let owner = tape[cur + 2];
             if !verify_valid_row(owner, end) || tape[owner] != OP_BLOCK {
                 return verify_set_err(err_out, VERIFY_ERR_BAD_PHI_OWNER, cur, op);
@@ -1152,17 +1145,15 @@ fn verify_ssa_tape_staged(
             if r1 == 0 { return false; }
             let r2 = verify_resolve_operand(tape, tape[cur + 2], uinfo, cfg, err_out);
             if r2 == 0 { return false; }
-            let r3 = verify_resolve_operand(tape, tape[cur + 6], uinfo, cfg, err_out);
+            let cond_raw = if (stage_flags & VERIFY_STAGE_LIVENESS) != 0 { tape_imm_lookup(imms, cur) } else { tape[cur + 3] };
+            let r3 = verify_resolve_operand(tape, cond_raw, uinfo, cfg, err_out);
             if r3 == 0 { return false; }
             if verify_type_class(tape[r3 + 6], wide_ptr) != 1 {
                 return verify_set_err(err_out, VERIFY_ERR_BAD_TYPE, cur, op);
             }
-            let sphi = tape[cur + 3];
-            if verify_valid_row(sphi, end) && tape[sphi] == OP_PHI {
-                let pty = tape[sphi + 6];
-                if !verify_types_compatible(tape[r1 + 6], pty, wide_ptr) || !verify_types_compatible(tape[r2 + 6], pty, wide_ptr) {
-                    return verify_set_err(err_out, VERIFY_ERR_BAD_TYPE, cur, op);
-                }
+            let sty = tape[cur + 6];
+            if !verify_types_compatible(tape[r1 + 6], sty, wide_ptr) || !verify_types_compatible(tape[r2 + 6], sty, wide_ptr) {
+                return verify_set_err(err_out, VERIFY_ERR_BAD_TYPE, cur, op);
             }
             verify_mark_demand(demanded, work, r1);
             verify_mark_demand(demanded, work, r2);
@@ -1204,7 +1195,22 @@ fn verify_ssa_tape_staged(
             continue;
         }
 
-        if op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_op(op) {
+        if op == OP_MEM_LOAD {
+            let r1 = verify_resolve_operand(tape, tape[cur + 1], uinfo, cfg, err_out);
+            if r1 == 0 { return false; }
+            verify_mark_demand(demanded, work, r1);
+            continue;
+        }
+        if op == OP_MEM_STORE {
+            let r1 = verify_resolve_operand(tape, tape[cur + 1], uinfo, cfg, err_out);
+            if r1 == 0 { return false; }
+            let r2 = verify_resolve_operand(tape, tape[cur + 2], uinfo, cfg, err_out);
+            if r2 == 0 { return false; }
+            verify_mark_demand(demanded, work, r1);
+            verify_mark_demand(demanded, work, r2);
+            continue;
+        }
+        if op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_arg_link_op(op) {
             let arg_err = verify_arg_list(tape, uinfo, tape[cur + 2], cfg, demanded, work);
             if arg_err != 0 { return verify_set_err(err_out, arg_err, cur, op); }
             continue;
@@ -1377,7 +1383,7 @@ fn verify_ssa_tape_staged(
     // Pass 5 (stage-gated): post-liveness use-count and last-use validation.
     if (stage_flags & VERIFY_STAGE_LIVENESS) != 0 {
         let exact = (stage_flags & VERIFY_STAGE_EXACT_LIVENESS) != 0;
-        if !verify_liveness_invariants(tape, result, cfg, select_of_phi, exact, err_out) {
+        if !verify_liveness_invariants(tape, result, cfg, imms, exact, err_out) {
             return false;
         }
     }
@@ -1391,6 +1397,18 @@ fn verify_ssa_tape_staged(
     }
 
     true
+}
+
+fn verify_ssa_tape_staged(
+    tape: Words,
+    module: Words,
+    result: U32,
+    debug_mode: U32,
+    stage_flags: U32,
+    err_out: Words
+) -> Bool {
+    let empty_imms: Array<U32> = [];
+    verify_ssa_tape_staged_imms(tape, module, result, u32_pair(debug_mode, stage_flags), &empty_imms, err_out)
 }
 
 fn verify_ssa_tape(tape: Words, module: Words, result: U32, debug_mode: U32, err_out: Words) -> Bool {
@@ -1496,7 +1514,7 @@ fn verify_pass_stage_flags(module: Words, pass_id: U32) -> U32 {
     flags
 }
 
-fn verify_ir_pass(tape: Words, module: Words, fn_row: U32, result: U32, pass_id: U32) -> Bool {
+fn verify_ir_pass_imms(tape: Words, module: Words, fn_row: U32, result: U32, pass_id: U32, imms: Words) -> Bool {
     if !verify_ir_enabled(module) { return true; }
     let err_buf: Array<U32> = [0, 0, 0];
     let err_out = &err_buf;
@@ -1505,7 +1523,7 @@ fn verify_ir_pass(tape: Words, module: Words, fn_row: U32, result: U32, pass_id:
             pass_id == VERIFY_PASS_POST_LIVENESS || pass_id == VERIFY_PASS_POST_HOMING { 2u32 }
         else { 1u32 };
     let stage_flags = verify_pass_stage_flags(module, pass_id);
-    if verify_ssa_tape_staged(tape, module, result, debug_mode, stage_flags, err_out) {
+    if verify_ssa_tape_staged_imms(tape, module, result, u32_pair(debug_mode, stage_flags), imms, err_out) {
         return true;
     }
     let reason = err_out[0];
@@ -1520,6 +1538,11 @@ fn verify_ir_pass(tape: Words, module: Words, fn_row: U32, result: U32, pass_id:
     module[info + MOD_INFO_DIAG_CODE] = VERIFY_IR_ERR_CODE;
     module[info + MOD_INFO_DIAG_SPAN_END] = module[fn_row + 1];
     false
+}
+
+fn verify_ir_pass(tape: Words, module: Words, fn_row: U32, result: U32, pass_id: U32) -> Bool {
+    let empty_imms: Array<U32> = [];
+    verify_ir_pass_imms(tape, module, fn_row, result, pass_id, &empty_imms)
 }
 
 fn report_capacity_overflow(module: Words, first: U32, stop: U32, table_id: U32, limit: U32) -> Unit {
