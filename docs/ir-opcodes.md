@@ -109,6 +109,7 @@ Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit im
 | `164..166` | `OP_F64_FMADD`, `OP_F64_FNMADD`, `OP_F64_FMSUB` | fused `F64` multiply-add/sub (`a`, `b`, `c` in row) |
 | `172..173` | `OP_I64_EXTEND_I32_S`, `OP_I64_EXTEND_I32_U` | sign- / zero-extend 32-bit integer to 64-bit |
 | `174` | `OP_I32_WRAP_I64` | wrap 64-bit integer to 32-bit |
+| `175..176` | `OP_I64_TRUNC_SAT_F64_S`, `OP_I64_TRUNC_SAT_F64_U` | unchecked saturating F64 -> I64 / U64 truncation (NaN -> 0); emitted by `dew cc` on AArch64 only (`fcvtzs` / `fcvtzu`) |
 | `178..187` | `OP_F32_CONVERT_I32_S` .. `OP_F64_PROMOTE_F32` | integer-to-float conversions (`178..181`, `183..186`), `f32.demote_f64` (`182`), `f64.promote_f32` (`187`) |
 | `188..191` | `OP_I32_REINTERPRET_F32` .. `OP_F64_REINTERPRET_I64` | `$id = <dst_ty>.reinterpret_<src_ty> $a` |
 
