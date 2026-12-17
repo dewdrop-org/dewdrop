@@ -280,7 +280,7 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
     vec_val = "off" if getattr(args, "no_vectors", False) else "on"
     suffix = ".wasm" if host == "wasm" else ".o"
     options = ["--target", target, f"{feat_prefix}vectors_enabled={vec_val}"]
-    if host != "wasm" and getattr(args, "compiler_host", False):
+    if getattr(args, "compiler_host", False):
         options.append(f"{feat_prefix}compiler_host=on")
     if getattr(args, "bench_stats", False):
         options.append(f"{feat_prefix}bench_stats=on")
