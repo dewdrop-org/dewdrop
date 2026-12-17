@@ -1979,6 +1979,153 @@ fn native_thread_bool_branches(tape: Words, result_node: U32) -> Unit {
     }
 }
 
+fn native_jt_inert(op: U32) -> Bool {
+    op == OP_TOMBSTONE || op == TAPE_OP_NARROW_ALIAS || op == OP_RANGE_FACT || op == OP_RANGE_SCOPE
+}
+
+// Block whose only real row is a move-free OP_EDGE to a later, phi-free block:
+// returns that edge row, else 0.
+fn native_jt_forwarder_edge(tape: Words, blk: U32) -> U32 {
+    let end = tape.length;
+    if blk == tape[5] || tape[blk + 2] != 0 { return 0; }
+    var r = blk + 7;
+    while r < end && native_jt_inert(tape[r]) { r = r + 7; }
+    if r >= end || tape[r] != OP_EDGE { return 0; }
+    var mv = tape[r + 3];
+    while mv != 0 {
+        if live_move(tape, mv) { return 0; }
+        mv = tape[mv + 2];
+    }
+    let t = tape[r + 2];
+    if t <= blk || t >= end || tape[t] != OP_BLOCK { return 0; }
+    r
+}
+
+// True when any OP_PHI names `blk` as its owner block.
+fn native_jt_block_has_phi(tape: Words, phi_owner: Words, blk: U32) -> Bool {
+    phi_owner[row_index(blk)] != 0
+}
+
+// Jump threading over empty forwarding blocks left by the bool-threading and
+// range-fusion rewrites (`b.cond X; b Y; ... X: b Z`): retarget branch/edge
+// references through move-free forwarders, then tombstone forwarders that lost
+// every predecessor. Never makes a branch's two targets equal.
+fn native_thread_empty_blocks(tape: Words) -> Unit {
+    let end = tape.length;
+    if end < 49 { return; }
+    var any = false;
+    var row = 7u32;
+    while row < end {
+        let op = tape[row];
+        if op == OP_MATCH_TABLE { return; }
+        if op == OP_BLOCK && !any && native_jt_forwarder_edge(tape, row) != 0 { any = true; }
+        row = row + 7;
+    }
+    if !any { return; }
+    var first_blk = 0u32;
+    row = 7u32;
+    while row < end && first_blk == 0 { if tape[row] == OP_BLOCK { first_blk = row; } row = row + 7; }
+    let phi_owner_buf: Array<U32> = [];
+    let phi_owner = &phi_owner_buf;
+    append_zero_words(phi_owner, row_index(end));
+    row = 7u32;
+    while row < end {
+        if tape[row] == OP_PHI {
+            let ob = tape[row + 2];
+            if ob >= 7 && ob < end { phi_owner[row_index(ob)] = 1u32; }
+        }
+        row = row + 7;
+    }
+    // Blocks reached by a backward branch/edge (loop headers) never forward.
+    let back_buf: Array<U32> = [];
+    let back = &back_buf;
+    append_zero_words(back, row_index(end));
+    row = 7u32;
+    while row < end {
+        let op = tape[row];
+        if op == OP_BRANCH || op == OP_EDGE {
+            let t = tape[row + 2];
+            if t >= 7 && t < end && t <= row { back[row_index(t)] = 1u32; }
+            if op == OP_BRANCH {
+                let f = tape[row + 6];
+                if f >= 7 && f < end && f <= row { back[row_index(f)] = 1u32; }
+            }
+        }
+        row = row + 7;
+    }
+    // Retarget forward references through forwarder chains (bounded).
+    row = 7u32;
+    while row < end {
+        let op = tape[row];
+        if op == OP_BRANCH || op == OP_EDGE {
+            var slot = 2u32;
+            while slot <= 6u32 {
+                let t0 = tape[row + slot];
+                if t0 > row && t0 < end && tape[t0] == OP_BLOCK {
+                    var t = t0;
+                    var hops = 0u32;
+                    while hops < 8u32 {
+                        if back[row_index(t)] != 0 { break; }
+                        let fe = native_jt_forwarder_edge(tape, t);
+                        if fe == 0 || fe == row || native_jt_block_has_phi(tape, phi_owner, tape[fe + 2]) { break; }
+                        t = tape[fe + 2];
+                        hops = hops + 1;
+                    }
+                    let other_slot = if slot == 2u32 { 6u32 } else { 2u32 };
+                    let other = if op == OP_BRANCH { tape[row + other_slot] } else { 0u32 };
+                    let moves_ok = op == OP_BRANCH || tape[row + 3] == 0;
+                    if t != t0 && t != other && moves_ok { tape[row + slot] = t; }
+                }
+                slot = if op == OP_BRANCH { slot + 4u32 } else { 7u32 };
+            }
+        }
+        row = row + 7;
+    }
+    // Count predecessors and drop forwarders nobody reaches any more.
+    let preds_buf: Array<U32> = [];
+    let preds = &preds_buf;
+    append_zero_words(preds, row_index(end));
+    row = 7u32;
+    while row < end {
+        let op = tape[row];
+        if op == OP_BRANCH || op == OP_EDGE {
+            let t = tape[row + 2];
+            if t >= 7 && t < end { preds[row_index(t)] = preds[row_index(t)] + 1; }
+            if op == OP_BRANCH {
+                let f = tape[row + 6];
+                if f >= 7 && f < end { preds[row_index(f)] = preds[row_index(f)] + 1; }
+            }
+        }
+        row = row + 7;
+    }
+    row = 7u32;
+    while row < end {
+        if tape[row] == OP_BLOCK && row != first_blk && preds[row_index(row)] == 0 && back[row_index(row)] == 0 &&
+            row != tape[5] && tape[row + 2] == 0 {
+            // Unreachable block holding only an OP_EDGE (its moves may target phis):
+            // drop the moves the same way native_thread_bool_branches does.
+            var r = row + 7;
+            while r < end && native_jt_inert(tape[r]) { r = r + 7; }
+            if r < end && tape[r] == OP_EDGE {
+                var mv = tape[r + 3];
+                var guard_n = 0u32;
+                while mv != 0 && guard_n < 4096u32 {
+                    let nxt = tape[mv + 2];
+                    tape[mv] = OP_TOMBSTONE;
+                    tape[mv + 4] = 0;
+                    mv = nxt;
+                    guard_n = guard_n + 1;
+                }
+                tape[r + 3] = 0;
+                tape[r + 5] = 0;
+                tape[r] = OP_TOMBSTONE;
+                tape[row] = OP_TOMBSTONE;
+            }
+        }
+        row = row + 7;
+    }
+}
+
 fn native_range_skip_row(op: U32) -> Bool {
     op == OP_TOMBSTONE || op == OP_CONST || op == OP_ALIAS ||
         op == OP_BINDING || op == 51 || op == 52 || op == 57 || op == 58 || op == 59
@@ -2649,6 +2796,7 @@ fn encode_native(code: Words, tape: Words, result_fn: U64, remaining: Words, mod
     if (tape[6] & 1) != 0 && !debug_tape_preserved(tape) {
         native_thread_bool_branches(tape, result);
         native_fuse_range_branches(tape, result);
+        native_thread_empty_blocks(tape);
         if verify_each_pass_enabled(module) && !verify_ir_pass(tape, module, function, result, VERIFY_PASS_THREAD_BRANCHES) {
             if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_PRE_PLAN); }
             return 0;
