@@ -496,7 +496,7 @@ fn arm_ve_preflight(ctx: ArmVecCtx, stream_pis: Words, allow_reentrant: Bool) ->
 
     let idx_phi = vp[po + VPLAN_F_IDX_PHI];
     let lim_row = vp[po + VPLAN_F_LIM_ROW];
-    if family != VPK_SKIP_SCAN && (is_wide(tape[idx_phi + 6]) || (flags & VPLAN_FLAG_LIM_SUB) != 0u32) {
+    if family != VPK_SKIP_SCAN && ((family == VPK_IDIOM && is_wide(tape[idx_phi + 6])) || (flags & VPLAN_FLAG_LIM_SUB) != 0u32) {
         return false;
     }
     if !arm_ve_gp_readable(tape, idx_phi) || !arm_ve_gp_readable(tape, lim_row) { return false; }
@@ -747,26 +747,34 @@ fn arm_ve_emit_preheader(
     let s_cnt = vp[po + VPLAN_F_STREAM_CNT];
     let s_off = vp[po + VPLAN_F_STREAMS_OFF];
 
-    // 1. Load x17 = idx_init, x16 = lim (zero-extended 32->64).
-    arm_ve_load_home(code, idx_home, 17u32, false);
-    arm_ve_read_gp(code, tape, lim_row, 0u32, false); // x0 = lim (safe across arm_slot!)
+    let idx_wide = is_wide(tape[idx_phi + 6]);
+    let sign_bit = if idx_wide { 63u32 } else { 31u32 };
+
+    // 1. Load x17 = idx_init, x0 = lim (zero-extended 32->64 when !idx_wide, full 64-bit when idx_wide).
+    arm_ve_load_home(code, idx_home, 17u32, idx_wide);
+    arm_ve_read_gp(code, tape, lim_row, 0u32, idx_wide); // x0 = lim (safe across arm_slot!)
     if signed_cmp {
-        exits.push(arm_tbz(code, 17u32, 31u32, true, 0u32)); // tbnz w17, #31, .done
-        exits.push(arm_tbz(code, 0u32, 31u32, true, 0u32));  // tbnz w0, #31, .done
+        exits.push(arm_tbz(code, 17u32, sign_bit, true, 0u32)); // tbnz w17/x17, #31/#63, .done
+        exits.push(arm_tbz(code, 0u32, sign_bit, true, 0u32));  // tbnz w0/x0, #31/#63, .done
     }
     if inclusive {
         if signed_cmp {
-            let _ = arm_alu_imm_reg(code, OP_I32_ADD, 16u32, 0u32, 1u64, TY_U32);
-            exits.push(arm_tbz(code, 16u32, 31u32, true, 0u32)); // bail if lim == I32_MAX
+            let _ = arm_alu_imm_reg(code, OP_I32_ADD, 16u32, 0u32, 1u64, if idx_wide { TY_U64 } else { TY_U32 });
+            exits.push(arm_tbz(code, 16u32, sign_bit, true, 0u32)); // bail if lim == I32_MAX / I64_MAX
         } else {
-            let _ = arm_cmn_imm_val(code, false, 0u32, 1u64); // cmn w0, #1
-            exits.push(arm_b_cond(code, 0u32, 0u32));         // b.eq .done (lim == U32_MAX)
+            let _ = arm_cmn_imm_val(code, idx_wide, 0u32, 1u64); // cmn w0/x0, #1
+            exits.push(arm_b_cond(code, 0u32, 0u32));            // b.eq .done (lim == U32_MAX / U64_MAX)
         }
         let _ = arm_alu_imm_reg(code, OP_I32_ADD, 0u32, 0u32, 1u64, TY_U64); // x0 = excl_lim
     }
     arm_cmp_regs(code, true, 17u32, 0u32);
     exits.push(arm_b_cond(code, 2u32, 0u32)); // b.hs .done (idx >= excl_lim)
     arm_alu_reg(code, OP_I32_SUB, true, 0u32, 0u32, 17u32); // x0 = rem = excl_lim - idx_init
+    if idx_wide {
+        // Guard against 64-bit byte-offset overflow in alias/stride arithmetic for pathological counts >= 2^48.
+        let _ = arm_alu_imm_reg(code, OP_I32_SHR_U, 16u32, 0u32, 48u64, TY_U64);
+        exits.push(arm_cbz(code, true, 16u32, true, 0u32)); // cbnz x16, .done
+    }
     arm_cmp_imm(code, true, 0u32, eff_lanes);
     exits.push(arm_b_cond(code, 3u32, 0u32)); // b.lo .done (rem < eff_lanes)
     let mask = u32_pair(U32_MAX ^ (eff_lanes - 1u32), U32_MAX);
@@ -785,24 +793,32 @@ fn arm_ve_emit_preheader(
         let ptr_r = 1u32 + si;
 
         if base_row != 0u32 {
-            arm_ve_read_gp(code, tape, base_row, ptr_r, false); // xPtr = zext(base)
-            if (vp[so + 5] & VSTREAM_FLAG_RAW_PTR) != 0u32 && tape[base_row + 6] == TY_I32 {
-                exits.push(arm_tbz(code, ptr_r, 31u32, true, 0u32)); // bail if signed base < 0
+            let base_wide = is_wide(tape[base_row + 6]);
+            arm_ve_read_gp(code, tape, base_row, ptr_r, base_wide);
+            if (vp[so + 5] & VSTREAM_FLAG_RAW_PTR) != 0u32 {
+                let bty = tape[base_row + 6];
+                if !base_wide && bty == TY_I32 {
+                    exits.push(arm_tbz(code, ptr_r, 31u32, true, 0u32)); // bail if signed base < 0
+                } else if base_wide && (bty == TY_I64 || bty == TY_ISIZE64) {
+                    exits.push(arm_tbz(code, ptr_r, 63u32, true, 0u32)); // bail if signed base < 0
+                }
             }
             arm_alu_reg(code, OP_I32_ADD, true, ptr_r, ptr_r, 17u32); // xPtr = base + idx_init
         } else {
             arm_move_reg(code, ptr_r, 17u32, true); // xPtr = idx_init
         }
-        // Handle negative or positive disp_min without underflow or 32-bit index wraparound.
+        // Handle negative or positive disp_min without underflow or index wraparound.
         if dmin_b < VPLAN_DISP_BIAS {
             let neg_d = VPLAN_DISP_BIAS - dmin_b;
             arm_ve_cmp_x_imm(code, ptr_r, neg_d);
             exits.push(arm_b_cond(code, 3u32, 0u32)); // b.lo .done (underflow)
-            // Also guard against 32-bit wrap of (base + idx_vec_end - 1) when dmin < 0.
-            arm_alu_reg(code, OP_I32_ADD, true, 16u32, ptr_r, 0u32);
-            let _ = arm_alu_imm_reg(code, OP_I32_SUB, 16u32, 16u32, 1u64, TY_U64);
-            let _ = arm_alu_imm_reg(code, OP_I32_SHR_U, 16u32, 16u32, 32u64, TY_U64);
-            exits.push(arm_cbz(code, true, 16u32, true, 0u32)); // cbnz x16, .done
+            if !idx_wide {
+                // Also guard against 32-bit wrap of (base + idx_vec_end - 1) when dmin < 0.
+                arm_alu_reg(code, OP_I32_ADD, true, 16u32, ptr_r, 0u32);
+                let _ = arm_alu_imm_reg(code, OP_I32_SUB, 16u32, 16u32, 1u64, TY_U64);
+                let _ = arm_alu_imm_reg(code, OP_I32_SHR_U, 16u32, 16u32, 32u64, TY_U64);
+                exits.push(arm_cbz(code, true, 16u32, true, 0u32)); // cbnz x16, .done
+            }
             arm_ve_sub_x_imm(code, ptr_r, ptr_r, neg_d);
         } else if dmin_b > VPLAN_DISP_BIAS {
             arm_ve_add_x_imm(code, ptr_r, ptr_r, dmin_b - VPLAN_DISP_BIAS);
