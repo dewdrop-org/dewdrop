@@ -569,8 +569,24 @@ fn c_prescan_switch_cases(ctx: &CFnCtx, body_s: U32, body_e: U32, sw_wide: Bool,
     duff
 }
 
-// Emit switch case-dispatch comparison chain for `sw_val_row` (`sw_dty`), recording
+// Compare two packed 64-bit switch case keys `(alo, ahi)` and `(blo, bhi)`.
+// `flags`: bit 0 = wide (64-bit), bit 1 = signed.
+fn c_sw_key_lt(alo: U32, ahi: U32, blo: U32, bhi: U32, flags: U32) -> Bool {
+    let wide = (flags & 1u32) != 0u32;
+    let sgn = (flags & 2u32) != 0u32;
+    if !wide {
+        if sgn { (alo ^ 0x8000_0000u32) < (blo ^ 0x8000_0000u32) } else { alo < blo }
+    } else {
+        let ka = if sgn { ahi ^ 0x8000_0000u32 } else { ahi };
+        let kb = if sgn { bhi ^ 0x8000_0000u32 } else { bhi };
+        ka < kb || (ka == kb && alo < blo)
+    }
+}
+
+// Emit switch case-dispatch for `sw_val_row` (`sw_dty`), recording
 // `[sw_idx, vlo, vhi, br_row]` into `ctx.sw_cases` and returning `def_edge`.
+// Uses a linear chain for < 6 cases and a forward-CFG balanced binary search
+// tree for >= 6 cases.
 fn c_emit_switch_dispatch(
     ctx: &CFnCtx,
     sw_idx: U32,
@@ -579,21 +595,141 @@ fn c_emit_switch_dispatch(
     case_vals: Words
 ) -> U32 {
     let sw_wide = is_wide(sw_dty);
-    var ci = 0u32;
-    while ci < case_vals.length {
-        let vlo = case_vals[ci];
-        let vhi = case_vals[ci + 1];
-        let k = constant_node(ctx.tape, sw_dty, u32_pair(vlo, vhi));
-        let cmp_op = if sw_wide { OP_I64_EQ } else { OP_I32_EQ };
-        let eq = value_node(ctx.tape, cmp_op, sw_val_row, k, TY_BOOL);
-        let br = c_emit_branch(ctx, eq, 0, 0);
-        ctx.sw_cases.push(sw_idx);
-        ctx.sw_cases.push(vlo);
-        ctx.sw_cases.push(vhi);
-        ctx.sw_cases.push(br);
-        let next_cmp = c_emit_block(ctx);
-        ctx.tape[br + 6] = next_cmp;
-        ci = ci + 2u32;
+    let cmp_eq = if sw_wide { OP_I64_EQ } else { OP_I32_EQ };
+    let n = case_vals.length / 2u32;
+    if n < 6u32 {
+        var ci = 0u32;
+        while ci < case_vals.length {
+            let vlo = case_vals[ci];
+            let vhi = case_vals[ci + 1];
+            let k = constant_node(ctx.tape, sw_dty, u32_pair(vlo, vhi));
+            let eq = value_node(ctx.tape, cmp_eq, sw_val_row, k, TY_BOOL);
+            let br = c_emit_branch(ctx, eq, 0, 0);
+            ctx.sw_cases.push(sw_idx);
+            ctx.sw_cases.push(vlo);
+            ctx.sw_cases.push(vhi);
+            ctx.sw_cases.push(br);
+            let next_cmp = c_emit_block(ctx);
+            ctx.tape[br + 6] = next_cmp;
+            ci = ci + 2u32;
+        }
+        return c_emit_jump(ctx, 0);
+    }
+
+    let sw_signed = sw_dty == TY_I32 || sw_dty == TY_I64 || sw_dty == TY_ISIZE64;
+    let kflags = (if sw_wide { 1u32 } else { 0u32 }) | (if sw_signed { 2u32 } else { 0u32 });
+    let cmp_lt = if sw_wide {
+        if sw_signed { OP_I64_LT_S } else { OP_I64_LT_U }
+    } else {
+        if sw_signed { OP_I32_LT_S } else { OP_I32_LT_U }
+    };
+
+    // Insertion-sort case keys `(vlo, vhi)` into ascending signed/unsigned order.
+    let sorted: Array<U32> = [];
+    var si = 0u32;
+    while si < case_vals.length {
+        sorted.push(case_vals[si]);
+        sorted.push(case_vals[si + 1]);
+        si = si + 2u32;
+    }
+    var ins = 1u32;
+    while ins < n {
+        let klo = sorted[ins * 2u32];
+        let khi = sorted[ins * 2u32 + 1u32];
+        var j = ins;
+        while j > 0u32 {
+            let plo = sorted[(j - 1u32) * 2u32];
+            let phi = sorted[(j - 1u32) * 2u32 + 1u32];
+            if !c_sw_key_lt(klo, khi, plo, phi, kflags) { break; }
+            sorted[j * 2u32] = plo;
+            sorted[j * 2u32 + 1u32] = phi;
+            j = j - 1u32;
+        }
+        sorted[j * 2u32] = klo;
+        sorted[j * 2u32 + 1u32] = khi;
+        ins = ins + 1u32;
+    }
+
+    // Iterative DFS preorder emission of a balanced search tree (all branches forward).
+    // Worklist triples: `[patch_slot, lo, hi]` for half-open `[lo, hi)`.
+    let wl: Array<U32> = [0u32, 0u32, n];
+    let def_patches: Array<U32> = [];
+    while wl.length >= 3u32 {
+        let base = wl.length - 3u32;
+        let patch_slot = wl[base];
+        let lo = wl[base + 1u32];
+        let hi = wl[base + 2u32];
+        wl.truncate(base);
+        if patch_slot != 0u32 {
+            let blk = c_emit_block(ctx);
+            ctx.tape[patch_slot] = blk;
+        }
+        let span = hi - lo;
+        if span == 1u32 {
+            let vlo = sorted[lo * 2u32];
+            let vhi = sorted[lo * 2u32 + 1u32];
+            let k = constant_node(ctx.tape, sw_dty, u32_pair(vlo, vhi));
+            let eq = value_node(ctx.tape, cmp_eq, sw_val_row, k, TY_BOOL);
+            let br = c_emit_branch(ctx, eq, 0, 0);
+            ctx.sw_cases.push(sw_idx);
+            ctx.sw_cases.push(vlo);
+            ctx.sw_cases.push(vhi);
+            ctx.sw_cases.push(br);
+            def_patches.push(br + 6u32);
+        } else if span == 2u32 {
+            let vlo0 = sorted[lo * 2u32];
+            let vhi0 = sorted[lo * 2u32 + 1u32];
+            let k0 = constant_node(ctx.tape, sw_dty, u32_pair(vlo0, vhi0));
+            let eq0 = value_node(ctx.tape, cmp_eq, sw_val_row, k0, TY_BOOL);
+            let br0 = c_emit_branch(ctx, eq0, 0, 0);
+            ctx.sw_cases.push(sw_idx);
+            ctx.sw_cases.push(vlo0);
+            ctx.sw_cases.push(vhi0);
+            ctx.sw_cases.push(br0);
+            let blk1 = c_emit_block(ctx);
+            ctx.tape[br0 + 6u32] = blk1;
+
+            let vlo1 = sorted[(lo + 1u32) * 2u32];
+            let vhi1 = sorted[(lo + 1u32) * 2u32 + 1u32];
+            let k1 = constant_node(ctx.tape, sw_dty, u32_pair(vlo1, vhi1));
+            let eq1 = value_node(ctx.tape, cmp_eq, sw_val_row, k1, TY_BOOL);
+            let br1 = c_emit_branch(ctx, eq1, 0, 0);
+            ctx.sw_cases.push(sw_idx);
+            ctx.sw_cases.push(vlo1);
+            ctx.sw_cases.push(vhi1);
+            ctx.sw_cases.push(br1);
+            def_patches.push(br1 + 6u32);
+        } else {
+            let mid = lo + (span >> 1u32);
+            let vlo = sorted[mid * 2u32];
+            let vhi = sorted[mid * 2u32 + 1u32];
+            let k = constant_node(ctx.tape, sw_dty, u32_pair(vlo, vhi));
+            let eq = value_node(ctx.tape, cmp_eq, sw_val_row, k, TY_BOOL);
+            let br_eq = c_emit_branch(ctx, eq, 0, 0);
+            ctx.sw_cases.push(sw_idx);
+            ctx.sw_cases.push(vlo);
+            ctx.sw_cases.push(vhi);
+            ctx.sw_cases.push(br_eq);
+            let ne_blk = c_emit_block(ctx);
+            ctx.tape[br_eq + 6u32] = ne_blk;
+
+            let lt = value_node(ctx.tape, cmp_lt, sw_val_row, k, TY_BOOL);
+            let br_lt = c_emit_branch(ctx, lt, 0, 0);
+            // Push right child then left child so left is emitted first.
+            wl.push(br_lt + 6u32);
+            wl.push(mid + 1u32);
+            wl.push(hi);
+            wl.push(br_lt + 2u32);
+            wl.push(lo);
+            wl.push(mid);
+        }
+    }
+
+    let def_blk = c_emit_block(ctx);
+    var di = 0u32;
+    while di < def_patches.length {
+        ctx.tape[def_patches[di]] = def_blk;
+        di = di + 1u32;
     }
     c_emit_jump(ctx, 0)
 }
