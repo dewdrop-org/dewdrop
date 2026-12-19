@@ -432,3 +432,373 @@ fn wasm_narrow_i32_pointers(tape: Words, module: Words, result_in: U32) -> U32 {
     }
     result_in
 }
+
+// ============================================================================
+// Inline Memory-0 Checked-Runtime Fast Paths (Wasm32)
+//
+// When a checked Wasm module imports `rt.memory` (memory 0), load the active
+// checked context pointer from memory0[40] once per function into `ctx_loc`
+// (zeroed if owner flag memory0[ctx+48] == 0 or unlinked mock host).
+// Every fast path falls back to the exact `rt.*` import whenever `ctx_loc == 0`,
+// bounds/capacity/recursion/callback limits are hit, or an arena handle is used.
+// ============================================================================
+
+struct WasmRtFast {
+    enc: Words;
+    tape: Words;
+    module: Words;
+    flags: U64;
+    ctx_loc: U32;
+    t0: U32;
+    t1: U32;
+    t2: U32;
+    r64: U32;
+}
+
+fn wopt_load32(enc: Words, off: U32) -> Unit {
+    enc[1] = 0u32;
+    wasm_byte(enc, 40u32); // i32.load
+    wasm_byte(enc, 0u32);
+    write_uleb(enc, off);
+}
+
+fn wopt_load8(enc: Words, off: U32) -> Unit {
+    enc[1] = 0u32;
+    wasm_byte(enc, 45u32); // i32.load8_u
+    wasm_byte(enc, 0u32);
+    write_uleb(enc, off);
+}
+
+fn wopt_store32(enc: Words, off: U32) -> Unit {
+    enc[1] = 0u32;
+    wasm_byte(enc, 54u32); // i32.store
+    wasm_byte(enc, 0u32);
+    write_uleb(enc, off);
+}
+
+fn wopt_store8(enc: Words, off: U32) -> Unit {
+    enc[1] = 0u32;
+    wasm_byte(enc, 58u32); // i32.store8
+    wasm_byte(enc, 0u32);
+    write_uleb(enc, off);
+}
+
+fn wopt_i32_const(enc: Words, v: U32) -> Unit {
+    enc[1] = 0u32;
+    wasm_byte(enc, 65u32);
+    write_sleb(enc, u32_pair(v, 0u32), TY_U32);
+}
+
+fn wopt_is_fast_rt_svc(svc: U32) -> Bool {
+    svc == SVC_RECUR_ENTER || svc == SVC_RECUR_LEAVE
+}
+
+// Scan function requirements for cached-ctx fast paths.
+// Returns bitmask: bit 0 = needs ctx_loc + t0..t3, bit 1 = needs r64 (view_push).
+fn wopt_rt_fast_needs(tape: Words, module: Words, frame: Bool, guarded: Bool) -> U32 {
+    if freestanding_module(module) || debug_tape_preserved(tape) || !wasm_imports_rt_memory(module) {
+        return 0u32;
+    }
+    var mask = if frame || guarded { 1u32 } else { 0u32 };
+    var r = TAPE_FIRST_ROW;
+    let end = tape.length;
+    while r < end {
+        let op = tape[r];
+        if op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE {
+            mask = mask | 1u32;
+        } else if op == OP_CALL {
+            let callee = tape[r + 1];
+            if module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN && !native_trusted_stdlib_extern(module, callee) {
+                mask = mask | 1u32;
+            }
+        } else if op == OP_RUNTIME_CALL {
+            let svc = tape[r + 1] & RUNTIME_SVC_MASK;
+            if wopt_is_fast_rt_svc(svc) {
+                mask = mask | 1u32;
+                if svc == SVC_VIEW_PUSH32 { mask = mask | 2u32; }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    mask
+}
+
+// Initialize cached checked context local at function entry:
+//   ctx = mem0[40]; if (ctx != 0 && mem0[ctx + 48] == 0) ctx = 0;
+fn wopt_emit_ctx_init(enc: Words, ctx_loc: U32) -> Unit {
+    wopt_i32_const(enc, 40u32);
+    wopt_load32(enc, 0u32);
+    wasm_local(enc, 34u32, ctx_loc); // local.tee
+    wasm_byte(enc, 4u32); wasm_byte(enc, 64u32); // if
+    wasm_local(enc, 32u32, ctx_loc);
+    wopt_load32(enc, 48u32);
+    wasm_byte(enc, 69u32); // i32.eqz
+    wasm_byte(enc, 4u32); wasm_byte(enc, 64u32); // if
+    wopt_i32_const(enc, 0u32);
+    wasm_local(enc, 33u32, ctx_loc);
+    wasm_byte(enc, 11u32);
+    wasm_byte(enc, 11u32);
+}
+
+// Inline fast path for dd_mark() -> U32 (pushes mark onto Wasm stack).
+fn wopt_emit_rt_mark_val(enc: Words, ctx_loc: U32) -> Unit {
+    wasm_local(enc, 32u32, ctx_loc);
+    wasm_byte(enc, 4u32); wasm_byte(enc, 127u32); // if (result i32)
+    wasm_local(enc, 32u32, ctx_loc);
+    wopt_load32(enc, 0u32);
+    wasm_byte(enc, 5u32); // else
+    wasm_byte(enc, 16u32); wasm_byte(enc, 0u32); // call $rt.mark
+    wasm_byte(enc, 11u32);
+}
+
+// Inline fast path for prologue mark (when !save_mark, skips load completely on fast path).
+fn wopt_emit_rt_mark_prologue(enc: Words, ctx_loc: U32, save_mark: Bool, mark_home: U32) -> Unit {
+    if save_mark {
+        wopt_emit_rt_mark_val(enc, ctx_loc);
+        wasm_local(enc, 33u32, mark_home);
+    } else {
+        wasm_local(enc, 32u32, ctx_loc);
+        wasm_byte(enc, 69u32); // i32.eqz
+        wasm_byte(enc, 4u32); wasm_byte(enc, 64u32);
+        wasm_byte(enc, 16u32); wasm_byte(enc, 0u32);
+        wasm_byte(enc, 26u32);
+        wasm_byte(enc, 11u32);
+    }
+}
+
+// Inline fast path for epilogue dd_restore(mark_home) (result dropped).
+fn wopt_emit_rt_restore_drop(enc: Words, ctx_loc: U32, mark_home: U32, guarded_mod: Bool) -> Unit {
+    wasm_local(enc, 32u32, ctx_loc);
+    wasm_byte(enc, 4u32); wasm_byte(enc, 127u32); // if (result i32)
+    wasm_local(enc, 32u32, mark_home);
+    wasm_local(enc, 32u32, ctx_loc);
+    wopt_load32(enc, 0u32);
+    wasm_byte(enc, 71u32); // i32.ne
+    wasm_byte(enc, 5u32);
+    wopt_i32_const(enc, 1u32);
+    wasm_byte(enc, 11u32);
+    wasm_byte(enc, 4u32); wasm_byte(enc, 64u32); // if
+    wasm_local(enc, 32u32, mark_home);
+    wasm_byte(enc, 16u32); wasm_byte(enc, restore_index(guarded_mod));
+    wasm_byte(enc, 26u32);
+    wasm_byte(enc, 11u32);
+}
+
+// Inline fast path for OP_SCRATCH_RESTORE (pops mark from stack, pushes 0 or rt.restore result).
+fn wopt_emit_rt_restore_val(enc: Words, ctx_loc: U32, tmp_loc: U32, guarded_mod: Bool) -> Unit {
+    wasm_local(enc, 33u32, tmp_loc); // save mark
+    wasm_local(enc, 32u32, ctx_loc);
+    wasm_byte(enc, 4u32); wasm_byte(enc, 127u32);
+    wasm_local(enc, 32u32, tmp_loc);
+    wasm_local(enc, 32u32, ctx_loc);
+    wopt_load32(enc, 0u32);
+    wasm_byte(enc, 70u32); // i32.eq
+    wasm_byte(enc, 5u32);
+    wopt_i32_const(enc, 0u32);
+    wasm_byte(enc, 11u32);
+    wasm_byte(enc, 4u32); wasm_byte(enc, 127u32);
+    wopt_i32_const(enc, 0u32);
+    wasm_byte(enc, 5u32);
+    wasm_local(enc, 32u32, tmp_loc);
+    wasm_byte(enc, 16u32); wasm_byte(enc, restore_index(guarded_mod));
+    wasm_byte(enc, 11u32);
+}
+
+// Inline fast path for dd_recur_enter().
+fn wopt_emit_rt_recur_enter(enc: Words, ctx_loc: U32, tmp_loc: U32, max_recur: U32, keep_res: Bool) -> Unit {
+    wasm_local(enc, 32u32, ctx_loc);
+    wasm_byte(enc, 4u32); wasm_byte(enc, 127u32);
+    wasm_local(enc, 32u32, ctx_loc);
+    wopt_load32(enc, 8u32);
+    wasm_local(enc, 34u32, tmp_loc);
+    wopt_i32_const(enc, max_recur);
+    wasm_byte(enc, 73u32); // i32.lt_u
+    wasm_byte(enc, 5u32);
+    wopt_i32_const(enc, 0u32);
+    wasm_byte(enc, 11u32);
+    wasm_byte(enc, 4u32); wasm_byte(enc, if keep_res { 127u32 } else { 64u32 });
+    wasm_local(enc, 32u32, ctx_loc);
+    wasm_local(enc, 32u32, tmp_loc);
+    wopt_i32_const(enc, 1u32);
+    wasm_byte(enc, 106u32); // i32.add
+    if keep_res { wasm_local(enc, 34u32, tmp_loc); }
+    wopt_store32(enc, 8u32);
+    if keep_res { wasm_local(enc, 32u32, tmp_loc); }
+    wasm_byte(enc, 5u32);
+    wasm_byte(enc, 16u32); wasm_byte(enc, 1u32); // call $rt.recur_enter
+    if !keep_res { wasm_byte(enc, 26u32); }
+    wasm_byte(enc, 11u32);
+}
+
+// Inline fast path for dd_recur_leave().
+fn wopt_emit_rt_recur_leave(enc: Words, ctx_loc: U32, tmp_loc: U32, keep_res: Bool) -> Unit {
+    wasm_local(enc, 32u32, ctx_loc);
+    wasm_byte(enc, 4u32); wasm_byte(enc, 127u32);
+    wasm_local(enc, 32u32, ctx_loc);
+    wopt_load32(enc, 8u32);
+    wasm_local(enc, 34u32, tmp_loc);
+    wasm_byte(enc, 5u32);
+    wopt_i32_const(enc, 0u32);
+    wasm_byte(enc, 11u32);
+    wasm_byte(enc, 4u32); wasm_byte(enc, if keep_res { 127u32 } else { 64u32 });
+    wasm_local(enc, 32u32, ctx_loc);
+    wasm_local(enc, 32u32, tmp_loc);
+    wopt_i32_const(enc, 1u32);
+    wasm_byte(enc, 107u32); // i32.sub
+    if keep_res { wasm_local(enc, 34u32, tmp_loc); }
+    wopt_store32(enc, 8u32);
+    if keep_res { wasm_local(enc, 32u32, tmp_loc); }
+    wasm_byte(enc, 5u32);
+    wasm_byte(enc, 16u32); wasm_byte(enc, 2u32); // call $rt.recur_leave
+    if !keep_res { wasm_byte(enc, 26u32); }
+    wasm_byte(enc, 11u32);
+}
+
+// Inline fast path for foreign_call enter(0).
+fn wopt_emit_rt_enter0(enc: Words, ctx_loc: U32, tmp_loc: U32, enter_idx: U32) -> Unit {
+    wasm_local(enc, 32u32, ctx_loc);
+    wasm_byte(enc, 4u32); wasm_byte(enc, 127u32);
+    wasm_local(enc, 32u32, ctx_loc);
+    wopt_load32(enc, 12u32);
+    wasm_local(enc, 34u32, tmp_loc);
+    wopt_i32_const(enc, 32u32);
+    wasm_byte(enc, 73u32); // i32.lt_u
+    wasm_byte(enc, 5u32);
+    wopt_i32_const(enc, 0u32);
+    wasm_byte(enc, 11u32);
+    wasm_byte(enc, 4u32); wasm_byte(enc, 64u32);
+    wasm_local(enc, 32u32, ctx_loc);
+    wasm_local(enc, 32u32, tmp_loc);
+    wasm_byte(enc, 106u32); // i32.add
+    wopt_i32_const(enc, 0u32);
+    wopt_store8(enc, 64u32);
+    wasm_local(enc, 32u32, ctx_loc);
+    wasm_local(enc, 32u32, tmp_loc);
+    wopt_i32_const(enc, 1u32);
+    wasm_byte(enc, 106u32);
+    wopt_store32(enc, 12u32);
+    wasm_byte(enc, 5u32);
+    wopt_i32_const(enc, 0u32);
+    wasm_byte(enc, 16u32); write_uleb(enc, enter_idx);
+    wasm_byte(enc, 26u32);
+    wasm_byte(enc, 11u32);
+}
+
+// Inline fast path for foreign_call leave().
+fn wopt_emit_rt_leave(enc: Words, ctx_loc: U32, tmp_loc: U32, leave_idx: U32) -> Unit {
+    wasm_local(enc, 32u32, ctx_loc);
+    wasm_byte(enc, 4u32); wasm_byte(enc, 127u32);
+    wasm_local(enc, 32u32, ctx_loc);
+    wopt_load32(enc, 12u32);
+    wasm_local(enc, 34u32, tmp_loc);
+    wasm_byte(enc, 5u32);
+    wopt_i32_const(enc, 0u32);
+    wasm_byte(enc, 11u32);
+    wasm_byte(enc, 4u32); wasm_byte(enc, 64u32);
+    wasm_local(enc, 32u32, ctx_loc);
+    wasm_local(enc, 32u32, tmp_loc);
+    wopt_i32_const(enc, 1u32);
+    wasm_byte(enc, 107u32); // i32.sub
+    wopt_store32(enc, 12u32);
+    wasm_local(enc, 32u32, ctx_loc);
+    wasm_local(enc, 32u32, tmp_loc);
+    wasm_byte(enc, 106u32);
+    wopt_i32_const(enc, 0u32);
+    wopt_store8(enc, 63u32);
+    wasm_byte(enc, 5u32);
+    wasm_byte(enc, 16u32); write_uleb(enc, leave_idx);
+    wasm_byte(enc, 26u32);
+    wasm_byte(enc, 11u32);
+}
+
+// Inline memory-0 slot/view probe using cached `ctx_loc`.
+// Sets `slot_loc` to the memory-0 slot pointer on hit, or 0 on miss / mock host
+// (causing every `wsh_emit_action` to fall back cleanly to the exact `rt.*` call).
+fn wopt_emit_slot_probe(rt: WasmRtFast, handle_row: U32, slot_loc: U32, is_view: Bool) -> Unit {
+    let enc = rt.enc;
+    let tape = rt.tape;
+    wopt_i32_const(enc, 0u32);
+    wasm_local(enc, 33u32, slot_loc);
+    wasm_local(enc, 32u32, rt.ctx_loc);
+    wasm_byte(enc, 4u32); wasm_byte(enc, 64u32); // if ctx != 0
+    if !is_view {
+        wve_push_val(enc, tape, handle_row);
+        wasm_local(enc, 34u32, rt.t0); // h
+        wasm_local(enc, 32u32, rt.ctx_loc);
+        wopt_load32(enc, 0u32); // top
+        wasm_byte(enc, 73u32); // h <u top
+        wasm_byte(enc, 4u32); wasm_byte(enc, 64u32);
+        wasm_local(enc, 32u32, rt.ctx_loc);
+        wasm_local(enc, 32u32, rt.t0);
+        wopt_i32_const(enc, 5u32);
+        wasm_byte(enc, 116u32);
+        wasm_byte(enc, 106u32);
+        wopt_i32_const(enc, 512u32);
+        wasm_byte(enc, 106u32);
+        wasm_local(enc, 33u32, slot_loc);
+        wasm_byte(enc, 11u32);
+    } else {
+        let max_s = module_max_scratch_slots(rt.module);
+        let smask = if max_s <= 256u32 { 255u32 } else { 4095u32 };
+        let need_h_chk = max_s != 256u32 && max_s != 4096u32;
+        wve_push_val(enc, tape, handle_row);
+        wasm_local(enc, 34u32, rt.r64); // ref
+        wasm_byte(enc, 167u32); // i32.wrap_i64
+        wopt_i32_const(enc, 1u32);
+        wasm_byte(enc, 106u32);
+        wasm_byte(enc, 69u32); // lo == -1
+        wasm_byte(enc, 4u32); wasm_byte(enc, 64u32);
+        wasm_local(enc, 32u32, rt.r64);
+        wasm_byte(enc, 66u32); wasm_byte(enc, 32u32);
+        wasm_byte(enc, 136u32); // shr_u 32
+        wasm_byte(enc, 167u32); // i32.wrap_i64
+        wasm_local(enc, 34u32, rt.t0); // id
+        wopt_i32_const(enc, smask);
+        wasm_byte(enc, 113u32); // h
+        if need_h_chk {
+            wasm_local(enc, 34u32, rt.t1);
+            wopt_i32_const(enc, max_s);
+            wasm_byte(enc, 73u32);
+            wasm_byte(enc, 4u32); wasm_byte(enc, 64u32);
+            wasm_local(enc, 32u32, rt.t1);
+        }
+        wopt_i32_const(enc, 5u32);
+        wasm_byte(enc, 116u32);
+        wasm_local(enc, 32u32, rt.ctx_loc);
+        wasm_byte(enc, 106u32);
+        wopt_i32_const(enc, 512u32);
+        wasm_byte(enc, 106u32);
+        wasm_local(enc, 34u32, rt.t1); // slot
+        wopt_load32(enc, 8u32); // live
+        wasm_local(enc, 34u32, rt.t2);
+        wasm_byte(enc, 4u32); wasm_byte(enc, 64u32);
+        wasm_local(enc, 32u32, rt.t2);
+        wasm_local(enc, 32u32, rt.t0);
+        wasm_byte(enc, 115u32);
+        wopt_i32_const(enc, 1u32);
+        wasm_byte(enc, 106u32);
+        wasm_byte(enc, 69u32);
+        wasm_byte(enc, 4u32); wasm_byte(enc, 64u32);
+        wasm_local(enc, 32u32, rt.t1);
+        wasm_local(enc, 33u32, slot_loc);
+        wasm_byte(enc, 11u32);
+        wasm_byte(enc, 11u32);
+        if need_h_chk { wasm_byte(enc, 11u32); }
+        wasm_byte(enc, 11u32);
+    }
+    wasm_byte(enc, 11u32);
+}
+
+// Inline fast path for OP_RUNTIME_CALL recursion-depth services.
+fn wopt_emit_rt_call(rt: WasmRtFast, row: U32) -> Bool {
+    let svc = rt.tape[row + 1] & RUNTIME_SVC_MASK;
+    if svc == SVC_RECUR_ENTER {
+        wopt_emit_rt_recur_enter(rt.enc, rt.ctx_loc, rt.t0, module_max_recursion_depth(rt.module), true);
+        return true;
+    }
+    if svc == SVC_RECUR_LEAVE {
+        wopt_emit_rt_recur_leave(rt.enc, rt.ctx_loc, rt.t0, true);
+        return true;
+    }
+    false
+}
