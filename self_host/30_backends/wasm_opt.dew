@@ -1,0 +1,434 @@
+// ============================================================================
+// WebAssembly-Specific Lowering & Local IR Optimization Stage
+//
+// Focused strictly on Wasm-shaped wins after the shared Tape IR mid-end:
+//   1. Native i32 pointer/address narrowing (`wasm_narrow_i32_pointers`),
+//      eliminating U32 <-> U64 (`u32_pair` / `u32_low` / `i32.wrap_i64`)
+//      roundtrips on checked-runtime and driver linear-memory addresses.
+//   2. Wasm-native local IR optimization passes (stackification / expression
+//      folding, local coalescing & dead-local elimination, local CSE / constant
+//      folding, and branch/block cleanup) before final bytecode emission.
+// ============================================================================
+
+fn wopt_is_narrowable_i64_binop(op: U32) -> Bool {
+    op == OP_I64_ADD || op == OP_I64_SUB || op == OP_I64_MUL ||
+        op == OP_I64_AND || op == OP_I64_OR || op == OP_I64_XOR
+}
+
+fn wopt_i64_to_i32_op(op: U32) -> U32 {
+    if op == OP_I64_ADD { return OP_I32_ADD; }
+    if op == OP_I64_SUB { return OP_I32_SUB; }
+    if op == OP_I64_MUL { return OP_I32_MUL; }
+    if op == OP_I64_AND { return OP_I32_AND; }
+    if op == OP_I64_OR { return OP_I32_OR; }
+    if op == OP_I64_XOR { return OP_I32_XOR; }
+    if op == OP_I64_SHL { return OP_I32_SHL; }
+    if op == OP_I64_EQZ { return OP_I32_EQZ; }
+    if op == OP_I64_EQ { return OP_I32_EQ; }
+    if op == OP_I64_NE { return OP_I32_NE; }
+    if op == OP_I64_LT_U { return OP_I32_LT_U; }
+    if op == OP_I64_GT_U { return OP_I32_GT_U; }
+    if op == OP_I64_LE_U { return OP_I32_LE_U; }
+    if op == OP_I64_GE_U { return OP_I32_GE_U; }
+    0u32
+}
+
+fn wopt_is_zext32_cmp(op: U32) -> Bool {
+    op == OP_I64_EQ || op == OP_I64_NE || op == OP_I64_LT_U ||
+        op == OP_I64_GT_U || op == OP_I64_LE_U || op == OP_I64_GE_U
+}
+
+fn wopt_is_plain_i32_type(ty: U32) -> Bool {
+    ty == TY_U32 || ty == TY_I32 || ty == TY_BOOL || ty == TY_USIZE32 || ty == TY_ISIZE32
+}
+
+fn wopt_is_plain_i64_type(ty: U32) -> Bool {
+    ty == TY_U64 || ty == TY_I64 || ty == TY_USIZE64 || ty == TY_ISIZE64
+}
+
+fn wopt_find_raw_load32_decl(module: Words) -> U32 {
+    if !freestanding_module(module) { return 0u32; }
+    let decl_end = module[0];
+    var d = 2u32;
+    while d < decl_end {
+        if module[d + MOD_FN_KIND] == MOD_KIND_EXTERN && module[d + MOD_FN_BODY_STORE] == RAW_LOAD32 {
+            return d;
+        }
+        d = d + MOD_FN_STRIDE;
+    }
+    0u32
+}
+
+fn wopt_mark_operand_stay64(tape: Words, end: U32, opnd: U32, stay64: Words) -> Bool {
+    if opnd < TAPE_FIRST_ROW || opnd >= end { return false; }
+    let u = unalias(tape, opnd);
+    if u < TAPE_FIRST_ROW || u >= end { return false; }
+    let idx = row_index(u);
+    if stay64[idx] == 0u32 {
+        stay64[idx] = 1u32;
+        return true;
+    }
+    false
+}
+
+fn wopt_mark_row_operands_stay64(tape: Words, end: U32, row: U32, stay64: Words) -> Bool {
+    let op = tape[row];
+    var changed = false;
+    if op == OP_CALL || op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_arg_link_op(op) || op == OP_VEC_SELECT {
+        var link = tape[row + 2];
+        while link != 0u32 {
+            if wopt_mark_operand_stay64(tape, end, tape[link + 1], stay64) { changed = true; }
+            link = tape[link + 2];
+        }
+        return changed;
+    }
+    if op == OP_EDGE {
+        var mv = tape[row + 3];
+        while mv != 0u32 {
+            if wopt_mark_operand_stay64(tape, end, tape[mv + 1], stay64) { changed = true; }
+            mv = tape[mv + 2];
+        }
+        if tape[row + 6] != 0u32 && tape[row + 1] >= TAPE_FIRST_ROW {
+            if wopt_mark_operand_stay64(tape, end, tape[row + 1], stay64) { changed = true; }
+        }
+        return changed;
+    }
+    if op == OP_SELECT {
+        if wopt_mark_operand_stay64(tape, end, tape[row + 1], stay64) { changed = true; }
+        if wopt_mark_operand_stay64(tape, end, tape[row + 2], stay64) { changed = true; }
+        if wopt_mark_operand_stay64(tape, end, tape[row + 4], stay64) { changed = true; }
+        return changed;
+    }
+    if op == OP_OBJECT_STORE || op == OP_OBJECT_REPLACE || op == OP_MEM_STORE || op == OP_MEM_LOAD {
+        if wopt_mark_operand_stay64(tape, end, tape[row + 1], stay64) { changed = true; }
+        if op != OP_MEM_LOAD {
+            if wopt_mark_operand_stay64(tape, end, tape[row + 2], stay64) { changed = true; }
+        }
+        return changed;
+    }
+    if op == OP_OBJECT_REGION {
+        if wopt_mark_operand_stay64(tape, end, tape[row + 1], stay64) { changed = true; }
+        if wopt_mark_operand_stay64(tape, end, tape[row + 2], stay64) { changed = true; }
+        return changed;
+    }
+    if op == OP_BRANCH || op == OP_RETURN || op == OP_BLACK_BOX || op == OP_MATCH_TABLE {
+        if wopt_mark_operand_stay64(tape, end, tape[row + 1], stay64) { changed = true; }
+        return changed;
+    }
+    if op == OP_GUARD_ZERO || op == OP_GUARD_DIV_OVERFLOW || op == OP_GUARD_TRUE || op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS {
+        if wopt_mark_operand_stay64(tape, end, tape[row + 1], stay64) { changed = true; }
+        if op == OP_GUARD_DIV_OVERFLOW || op == OP_GUARD_BOUNDS {
+            if wopt_mark_operand_stay64(tape, end, tape[row + 2], stay64) { changed = true; }
+        }
+        return changed;
+    }
+    if op == OP_PHI || op == OP_BLOCK || op == OP_CONST || op == OP_PARAM || op == OP_PARAM_U8 ||
+        op == OP_TOMBSTONE || op == OP_ARG_LINK || op == OP_EDGE_MOVE || op == OP_BINDING ||
+        op == OP_DEBUG || op == OP_RANGE_FACT || op == OP_RANGE_SCOPE || op == OP_PLANNER_BARRIER ||
+        op == OP_MUTABLE_SNAPSHOT || op == OP_LOOP_CONTEXT || op == OP_BOOL_PROOF || op == OP_TAG_FACT ||
+        op == OP_PATTERN_STATE || op == OP_PATTERN_BINDING || op == OP_UNREACHABLE ||
+        op == OP_OBJECT_ALLOC || op == OP_OBJECT_ELIDED || op == OP_SCRATCH_MARK || op == OP_MATCH_ENTRY ||
+        op == OP_BYTES_LITERAL || op == OP_STACK_ALLOCA || op == OP_ADDR_STATIC || op == OP_ADDR_FUNC ||
+        op == OP_WASM_GLOBAL_GET {
+        return false;
+    }
+    // Generic unary / binary / ternary instruction
+    let lmask = cached_link_mask(op);
+    var f = 1u32;
+    while (lmask >> f) != 0u32 {
+        if (lmask & (1u32 << f)) != 0u32 {
+            let arg = tape[row + f];
+            if arg >= TAPE_FIRST_ROW && arg < end && (arg % TAPE_STRIDE) == 0u32 {
+                if wopt_mark_operand_stay64(tape, end, arg, stay64) { changed = true; }
+            }
+        }
+        f = f + 1u32;
+    }
+    changed
+}
+
+// Wasm32 native i32 pointer / address narrowing pass.
+// Runs in-place on the Tape IR before plan_scalar_with_debug so all U32 <-> U64
+// address widening/narrowing chains (Address = U64 in runtime/checked & driver)
+// collapse to native 32-bit i32 operations and locals.
+fn wasm_narrow_i32_pointers(tape: Words, module: Words, result_in: U32) -> U32 {
+    let end = tape.length;
+    if end <= TAPE_FIRST_ROW { return result_in; }
+    let n_rows = row_index(end);
+    var has_target = false;
+    var r = TAPE_FIRST_ROW;
+    while r < end {
+        let op = tape[r];
+        if op == OP_U32_LOW || op == OP_I32_WRAP_I64 || op == OP_I64_EQZ || wopt_is_zext32_cmp(op) {
+            has_target = true;
+            break;
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if !has_target { return result_in; }
+
+    var aliased_any = false;
+    // Fast direct simplification: u32_low(u32_pair(lo, _)) -> lo, u32_low(i64.extend_i32_u(x)) -> x
+    // Works even when the u32_pair / extend has other 64-bit consumers!
+    r = TAPE_FIRST_ROW;
+    while r < end {
+        let op = tape[r];
+        if (op == OP_U32_LOW || op == OP_I32_WRAP_I64) && wopt_is_plain_i32_type(tape[r + 6]) {
+            let src = unalias(tape, tape[r + 1]);
+            if src >= TAPE_FIRST_ROW && src < r {
+                let sop = tape[src];
+                if sop == OP_U32_PAIR || sop == OP_I64_EXTEND_I32_U {
+                    let lo = unalias(tape, tape[src + 1]);
+                    if lo >= TAPE_FIRST_ROW && lo < r && wopt_is_plain_i32_type(tape[lo + 6]) &&
+                        tape[lo + 6] == tape[r + 6] {
+                        tape[r] = OP_ALIAS;
+                        tape[r + 1] = lo;
+                        tape[r + 2] = 0u32;
+                        aliased_any = true;
+                    }
+                } else if sop == OP_CONST && wopt_is_plain_i64_type(tape[src + 6]) {
+                    tape[r] = OP_CONST;
+                    tape[r + 1] = tape[src + 1];
+                    tape[r + 2] = 0u32;
+                }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    let load32_decl = wopt_find_raw_load32_decl(module);
+
+    // Pass 1: Identify narrowable 64-bit producers (prov_narrow) and proven zero-extended U32 values (zext32).
+    // prov_narrow[i] == 1 means row i can be rewritten in-place from i64 to i32 (lo32 exact).
+    // zext32[i] == 1 means row i's upper 32 bits are guaranteed 0 (safe for unsigned/eq comparisons).
+    let prov_buf: Array<U32> = [];
+    let zext_buf: Array<U32> = [];
+    let stay_buf: Array<U32> = [];
+    let ncmp_buf: Array<U32> = [];
+    let prov = &prov_buf;
+    let zext = &zext_buf;
+    let stay = &stay_buf;
+    let ncmp = &ncmp_buf;
+    append_zero_words(prov, n_rows);
+    append_zero_words(zext, n_rows);
+    append_zero_words(stay, n_rows);
+    append_zero_words(ncmp, n_rows);
+
+    var any_prov = false;
+    var any_low_use = false;
+    r = TAPE_FIRST_ROW;
+    while r < end {
+        let op = tape[r];
+        let idx = row_index(r);
+        let ty = tape[r + 6];
+        if wopt_is_plain_i64_type(ty) {
+            if op == OP_CONST {
+                prov[idx] = 1u32;
+                if tape[r + 2] == 0u32 { zext[idx] = 1u32; }
+                any_prov = true;
+            } else if op == OP_U32_PAIR {
+                let lo = unalias(tape, tape[r + 1]);
+                let hi = unalias(tape, tape[r + 2]);
+                if lo >= TAPE_FIRST_ROW && lo < r && wopt_is_plain_i32_type(tape[lo + 6]) &&
+                    !narrow_int_type(tape[lo + 6]) {
+                    prov[idx] = 1u32;
+                    any_prov = true;
+                    if hi >= TAPE_FIRST_ROW && hi < r && tape[hi] == OP_CONST && tape[hi + 1] == 0u32 && tape[hi + 2] == 0u32 {
+                        zext[idx] = 1u32;
+                    }
+                }
+            } else if op == OP_I64_EXTEND_I32_U {
+                let lo = unalias(tape, tape[r + 1]);
+                if lo >= TAPE_FIRST_ROW && lo < r && wopt_is_plain_i32_type(tape[lo + 6]) &&
+                    !narrow_int_type(tape[lo + 6]) {
+                    prov[idx] = 1u32;
+                    zext[idx] = 1u32;
+                    any_prov = true;
+                }
+            } else if op == OP_CALL && load32_decl != 0u32 &&
+                module[tape[r + 1] + MOD_FN_KIND] == MOD_KIND_EXTERN &&
+                module[tape[r + 1] + MOD_FN_BODY_STORE] == RAW_LOAD64 {
+                prov[idx] = 1u32;
+                any_prov = true;
+            } else if wopt_is_narrowable_i64_binop(op) {
+                let a = unalias(tape, tape[r + 1]);
+                let b = unalias(tape, tape[r + 2]);
+                if a >= TAPE_FIRST_ROW && a < r && b >= TAPE_FIRST_ROW && b < r &&
+                    prov[row_index(a)] != 0u32 && prov[row_index(b)] != 0u32 {
+                    prov[idx] = 1u32;
+                    any_prov = true;
+                    if (op == OP_I64_AND || op == OP_I64_OR || op == OP_I64_XOR) &&
+                        zext[row_index(a)] != 0u32 && zext[row_index(b)] != 0u32 {
+                        zext[idx] = 1u32;
+                    }
+                }
+            } else if op == OP_I64_SHL {
+                let a = unalias(tape, tape[r + 1]);
+                let k = unalias(tape, tape[r + 2]);
+                if a >= TAPE_FIRST_ROW && a < r && k >= TAPE_FIRST_ROW && k < r &&
+                    prov[row_index(a)] != 0u32 && prov[row_index(k)] != 0u32 &&
+                    tape[k] == OP_CONST && tape[k + 2] == 0u32 && tape[k + 1] < 32u32 {
+                    prov[idx] = 1u32;
+                    any_prov = true;
+                }
+            }
+        } else if op == OP_U32_LOW || op == OP_I32_WRAP_I64 {
+            let src = unalias(tape, tape[r + 1]);
+            if src >= TAPE_FIRST_ROW && src < r && prov[row_index(src)] != 0u32 {
+                any_low_use = true;
+            }
+        } else if op == OP_I64_EQZ {
+            let src = unalias(tape, tape[r + 1]);
+            if src >= TAPE_FIRST_ROW && src < r && prov[row_index(src)] != 0u32 && zext[row_index(src)] != 0u32 {
+                ncmp[idx] = 1u32;
+                any_low_use = true;
+            }
+        } else if wopt_is_zext32_cmp(op) {
+            let a = unalias(tape, tape[r + 1]);
+            let b = unalias(tape, tape[r + 2]);
+            if a >= TAPE_FIRST_ROW && a < r && b >= TAPE_FIRST_ROW && b < r &&
+                prov[row_index(a)] != 0u32 && prov[row_index(b)] != 0u32 &&
+                zext[row_index(a)] != 0u32 && zext[row_index(b)] != 0u32 {
+                ncmp[idx] = 1u32;
+                any_low_use = true;
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    if any_prov && any_low_use {
+        // Seed stay64 with the function return value if it's 64-bit.
+        let res_u = unalias(tape, result_in);
+        if res_u >= TAPE_FIRST_ROW && res_u < end && prov[row_index(res_u)] != 0u32 {
+            stay[row_index(res_u)] = 1u32;
+        }
+        // Seed stay64 for all non-narrowed consumers (everything except OP_U32_LOW,
+        // OP_I32_WRAP_I64, narrowable prov rows, and narrowable zext32 comparisons).
+        r = TAPE_FIRST_ROW;
+        while r < end {
+            let op = tape[r];
+            let idx = row_index(r);
+            if op != OP_U32_LOW && op != OP_I32_WRAP_I64 && prov[idx] == 0u32 && ncmp[idx] == 0u32 {
+                let _ = wopt_mark_row_operands_stay64(tape, end, r, stay);
+            }
+            r = r + TAPE_STRIDE;
+        }
+        // Fixpoint: propagate stay64 both backward (from stay64 prov rows to their inputs)
+        // and forward (if a prov row's i64 input is stay64, that prov row must also stay64;
+        // if an ncmp row's input is stay64, disqualify that ncmp row and mark its other input stay64).
+        var fp_changed = true;
+        var fp_iter = 0u32;
+        while fp_changed && fp_iter < 8u32 {
+            fp_changed = false;
+            fp_iter = fp_iter + 1u32;
+            // Forward check
+            r = TAPE_FIRST_ROW;
+            while r < end {
+                let idx = row_index(r);
+                let op = tape[r];
+                if prov[idx] != 0u32 && stay[idx] == 0u32 {
+                    if wopt_is_narrowable_i64_binop(op) || op == OP_I64_SHL {
+                        let a = unalias(tape, tape[r + 1]);
+                        let b = unalias(tape, tape[r + 2]);
+                        if stay[row_index(a)] != 0u32 || stay[row_index(b)] != 0u32 {
+                            stay[idx] = 1u32;
+                            fp_changed = true;
+                        }
+                    }
+                } else if ncmp[idx] != 0u32 {
+                    if op == OP_I64_EQZ {
+                        let a = unalias(tape, tape[r + 1]);
+                        if stay[row_index(a)] != 0u32 {
+                            ncmp[idx] = 0u32;
+                            fp_changed = true;
+                        }
+                    } else {
+                        let a = unalias(tape, tape[r + 1]);
+                        let b = unalias(tape, tape[r + 2]);
+                        if stay[row_index(a)] != 0u32 || stay[row_index(b)] != 0u32 {
+                            ncmp[idx] = 0u32;
+                            if wopt_mark_operand_stay64(tape, end, a, stay) { fp_changed = true; }
+                            if wopt_mark_operand_stay64(tape, end, b, stay) { fp_changed = true; }
+                        }
+                    }
+                }
+                r = r + TAPE_STRIDE;
+            }
+            // Backward propagation from stay64 prov rows to their inputs
+            r = end;
+            while r > TAPE_FIRST_ROW {
+                r = r - TAPE_STRIDE;
+                let idx = row_index(r);
+                if prov[idx] != 0u32 && stay[idx] != 0u32 {
+                    let op = tape[r];
+                    if wopt_is_narrowable_i64_binop(op) || op == OP_I64_SHL {
+                        if wopt_mark_operand_stay64(tape, end, tape[r + 1], stay) { fp_changed = true; }
+                        if wopt_mark_operand_stay64(tape, end, tape[r + 2], stay) { fp_changed = true; }
+                    }
+                }
+            }
+        }
+
+        // Only perform the rewrite if the fixpoint converged cleanly.
+        if !fp_changed {
+            // Pass 3: In-place rewrite of every row with prov[idx] != 0 && stay[idx] == 0,
+            // every ncmp[idx] != 0, and every OP_U32_LOW / OP_I32_WRAP_I64 consuming a narrowed row.
+            r = TAPE_FIRST_ROW;
+            while r < end {
+                let idx = row_index(r);
+                let op = tape[r];
+                if prov[idx] != 0u32 && stay[idx] == 0u32 {
+                    if op == OP_CONST {
+                        tape[r + 2] = 0u32;
+                        tape[r + 6] = TY_U32;
+                    } else if op == OP_U32_PAIR || op == OP_I64_EXTEND_I32_U {
+                        let lo = unalias(tape, tape[r + 1]);
+                        tape[r] = OP_ALIAS;
+                        tape[r + 1] = lo;
+                        tape[r + 2] = 0u32;
+                        tape[r + 6] = tape[lo + 6];
+                        aliased_any = true;
+                    } else if op == OP_CALL && load32_decl != 0u32 {
+                        tape[r + 1] = load32_decl;
+                        tape[r + 6] = TY_U32;
+                    } else if wopt_is_narrowable_i64_binop(op) || op == OP_I64_SHL {
+                        tape[r] = wopt_i64_to_i32_op(op);
+                        tape[r + 1] = unalias(tape, tape[r + 1]);
+                        tape[r + 2] = unalias(tape, tape[r + 2]);
+                        tape[r + 6] = TY_U32;
+                    }
+                } else if ncmp[idx] != 0u32 {
+                    tape[r] = wopt_i64_to_i32_op(op);
+                    tape[r + 1] = unalias(tape, tape[r + 1]);
+                    if op != OP_I64_EQZ { tape[r + 2] = unalias(tape, tape[r + 2]); }
+                } else if op == OP_U32_LOW || op == OP_I32_WRAP_I64 {
+                    let src = unalias(tape, tape[r + 1]);
+                    if src >= TAPE_FIRST_ROW && src < r && prov[row_index(src)] != 0u32 && stay[row_index(src)] == 0u32 {
+                        let target_src = unalias(tape, src);
+                        if tape[target_src + 6] == tape[r + 6] ||
+                            (wopt_is_plain_i32_type(tape[target_src + 6]) && wopt_is_plain_i32_type(tape[r + 6])) {
+                            tape[r] = OP_ALIAS;
+                            tape[r + 1] = target_src;
+                            tape[r + 2] = 0u32;
+                            aliased_any = true;
+                        }
+                    }
+                }
+                r = r + TAPE_STRIDE;
+            }
+        }
+    }
+
+    if aliased_any {
+        r = TAPE_FIRST_ROW;
+        while r < end {
+            let op = tape[r];
+            if op != OP_CONST && op != OP_PARAM && op != OP_ALIAS && op != OP_BLOCK && op != OP_TOMBSTONE {
+                canonicalize_operand_aliases(tape, r, op);
+            }
+            r = r + TAPE_STRIDE;
+        }
+        return unalias(tape, result_in);
+    }
+    result_in
+}
