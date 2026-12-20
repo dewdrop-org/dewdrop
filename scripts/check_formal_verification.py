@@ -690,7 +690,138 @@ export fn main() -> U32 { 0u32 }
         if r.returncode != 4:
             raise RuntimeError(f"negative prover case `{name}` expected exit 4, got {r.returncode}:\n{r.stderr}")
 
-    print("  [ok] prover soundness & regression tests passed (signed I32, BMC requires/no-hang, let-spec, rem guard, diamond inv, --prove-only)")
+    # Proof JIT gas system regressions: bounded single & nested loops execute natively
+    # with `--verify-ir`, while infinite loops & over-budget loops fail closed with [UNDECIDED].
+    pos_jit_gas = tmp / "prover_pos_jit_gas.dew"
+    pos_jit_gas.write_text(
+        """
+export fn lcg_steps(seed: U32, steps: U32) -> U32 {
+    var x = seed;
+    var i = 0u32;
+    while i < steps {
+        x = (x * 1664525u32 + 1013904223u32) ^ i;
+        i = i + 1u32;
+    }
+    x
+}
+
+export fn sum_to(n: U32) -> U32 {
+    var i = 0u32;
+    var acc = 0u32;
+    while i <= n {
+        acc = acc + i;
+        i = i + 1u32;
+    }
+    acc
+}
+
+export fn nested_count(a: U32, b: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < a {
+        var j = 0u32;
+        while j < b {
+            acc = (acc + 1u32) ^ (i & 1u32);
+            j = j + 1u32;
+        }
+        i = i + 1u32;
+    }
+    acc
+}
+
+lemma sum_to_gauss(n: U32) {
+    requires n <= 100u32
+    prove sum_to(n) * 2u32 == n * (n + 1u32)
+    by bmc(101)
+}
+
+proof "gas-metered JIT executes bounded single and nested loops" {
+    prove sum_to(10u32) == 55u32
+    prove sum_to(1000u32) == 500500u32
+    prove sum_to(10000u32) == 50005000u32
+    prove lcg_steps(1u32, 0u32) == 1u32
+    prove lcg_steps(1u32, 10000u32) == lcg_steps(1u32, 10000u32)
+    prove nested_count(80u32, 80u32) == nested_count(80u32, 80u32)
+}
+"""
+    )
+    r_gas_pos = subprocess.run(
+        [str(compiler), "--target=x86_64", "--verify-ir", "--prove-only", str(pos_jit_gas)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if r_gas_pos.returncode != 0 or r_gas_pos.stdout:
+        raise RuntimeError(f"JIT gas positive suite failed (rc={r_gas_pos.returncode}):\n{r_gas_pos.stderr}")
+
+    gas_neg_cases = [
+        ("jit_gas_infloop", "[UNDECIDED]", """
+export fn spin(x: U32) -> U32 {
+    var v = x;
+    while true { v = v * 1664525u32 + 1013904223u32; }
+    v
+}
+proof "spin out of gas" { prove spin(1u32) == 0u32 }
+"""),
+        ("jit_gas_exceed_single", "[UNDECIDED]", """
+export fn lcg_steps(seed: U32, steps: U32) -> U32 {
+    var x = seed;
+    var i = 0u32;
+    while i < steps {
+        x = (x * 1664525u32 + 1013904223u32) ^ i;
+        i = i + 1u32;
+    }
+    x
+}
+proof "exceed gas" { prove lcg_steps(1u32, 40000u32) == lcg_steps(1u32, 40000u32) }
+"""),
+        ("jit_gas_exceed_nested", "[UNDECIDED]", """
+export fn nested_count(a: U32, b: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < a {
+        var j = 0u32;
+        while j < b {
+            acc = (acc + 1u32) ^ (i & 1u32);
+            j = j + 1u32;
+        }
+        i = i + 1u32;
+    }
+    acc
+}
+proof "nested exceed gas" { prove nested_count(200u32, 200u32) == nested_count(200u32, 200u32) }
+"""),
+        ("jit_gas_refute_loop", "[REFUTED]", """
+export fn sum_to(n: U32) -> U32 {
+    var i = 0u32;
+    var acc = 0u32;
+    while i <= n { acc = acc + i; i = i + 1u32; }
+    acc
+}
+proof "wrong sum" { prove sum_to(10u32) == 54u32 }
+"""),
+    ]
+    for name, expected_tag, src_text in gas_neg_cases:
+        p = tmp / f"prover_neg_{name}.dew"
+        p.write_text(src_text)
+        r = subprocess.run(
+            [str(compiler), "--target=x86_64", "--prove-only", str(p)],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if r.returncode != 4 or expected_tag not in r.stderr:
+            raise RuntimeError(
+                f"JIT gas case `{name}` expected exit 4 + {expected_tag}, got rc={r.returncode}:\n{r.stderr}"
+            )
+
+    print("  [ok] prover soundness & regression tests passed (signed I32, BMC requires/no-hang, let-spec, rem guard, diamond inv, JIT gas, --prove-only)")
 
 
 def _read_manifest(rel_path: str, prefix: str = "") -> list[str]:
