@@ -48,6 +48,20 @@ fn pf_row_op(ptape: Words, step: U32) -> U32 { ptape[step * PF_STRIDE] }
 fn pf_row_dst(ptape: Words, step: U32) -> U32 { ptape[step * PF_STRIDE + 1] }
 fn pf_row_a1(ptape: Words, step: U32) -> U32 { ptape[step * PF_STRIDE + 2] }
 fn pf_row_a2(ptape: Words, step: U32) -> U32 { ptape[step * PF_STRIDE + 3] }
+fn eval_kind_from_ty(ty: U32) -> U32 {
+    if ty == TY_BOOL { return 1u32; }
+    if ty == TY_U8 { return 2u32; }
+    if ty == TY_I32 { return 3u32; }
+    if ty == TY_U32 { return 4u32; }
+    if ty == TY_I64 { return 5u32; }
+    if ty == TY_U64 { return 6u32; }
+    if ty == TY_F32 { return 10u32; }
+    if ty == TY_F64 { return 11u32; }
+    if ty == TY_I8 { return 13u32; }
+    if ty == TY_I16 { return 14u32; }
+    if ty == TY_U16 { return 15u32; }
+    4u32
+}
 
 fn mk_fact(ft: &Array<U32>, k: U32, tgt: U32, aux: U32, lo: U32, hi: U32) -> U32 {
     let id = ft.length / PFACT_REC_STRIDE;
@@ -240,6 +254,7 @@ export fn main() -> U32 {
     # Compile minimal 00_schema + proof_check + harness directly into a native binary
     sources = [
         str(ROOT / "self_host/00_schema/ir_opcodes.dew"),
+        str(ROOT / "self_host/00_schema/eval_semantics.dew"),
         str(ROOT / "self_host/20_midend/proof_check.dew"),
         str(harness),
     ]
