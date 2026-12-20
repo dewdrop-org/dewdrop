@@ -19,8 +19,14 @@ local fn pdrv_collect_param_bounds(abs_buf: Words, param_rows: Words, arity: U32
         if pr >= TAPE_FIRST_ROW {
             let lo = pabs_get_umin(abs_buf, pr);
             let hi = pabs_get_umax(abs_buf, pr);
-            out_bounds.push(u32_low(lo));
-            out_bounds.push(if hi > U64_LOW32_MASK { U32_MAX } else { u32_low(hi) });
+            // Fail closed for 64-bit domains exceeding 32 bits so BMC never sweeps a truncated 32-bit window!
+            if lo <= U64_LOW32_MASK && hi <= U64_LOW32_MASK {
+                out_bounds.push(u32_low(lo));
+                out_bounds.push(u32_low(hi));
+            } else {
+                out_bounds.push(0);
+                out_bounds.push(U32_MAX);
+            }
         } else {
             out_bounds.push(0);
             out_bounds.push(U32_MAX);
@@ -101,7 +107,7 @@ local fn pdrv_verify_returns_with_enum(
         }
         r = r + TAPE_STRIDE;
     }
-    let enum_v = pbridge_verify_enum_returns(tape, pside, rec, abs_buf, rels, &param_rows);
+    let enum_v = pbridge_verify_enum_returns(tape, pside, u32_pair(tail_ret, rec), abs_buf, rels, &param_rows);
     if enum_v == PVERDICT_PROVEN { return PVERDICT_PROVEN; }
     scalar_v
 }
@@ -109,14 +115,25 @@ local fn pdrv_verify_returns_with_enum(
 local fn pdrv_check_call_requires(
     module: Words,
     tape: Words,
+    pside: Words,
     abs_buf: Words,
     rels: Words,
-    ptape: Words,
-    fact_table: Words
+    ptape_ft: Words
 ) -> U32 {
+    // Note: `ptape_ft` is `ptape`; we also collect `param_rows` locally from `tape` to stay <= 6 args.
     let callee_pside: Array<U32> = [];
     let call_args: Array<U32> = [];
     let call_pr: Array<U32> = [];
+    let fn_pr: Array<U32> = [];
+    append_zero_words(&fn_pr, 64);
+    var pr_scan = TAPE_FIRST_ROW;
+    while pr_scan < tape.length {
+        if tape[pr_scan] == OP_PARAM || tape[pr_scan] == OP_PARAM_U8 {
+            let ord = tape[pr_scan + 1];
+            if ord < 64 { fn_pr[ord] = pr_scan; }
+        }
+        pr_scan = pr_scan + TAPE_STRIDE;
+    }
     let ob: Array<U32> = [0, 0, 0, 0];
     let c_abs: Array<U32> = [];
     let c_rels: Array<U32> = [];
@@ -135,6 +152,7 @@ local fn pdrv_check_call_requires(
                 }
                 pind_copy_words(&c_abs, abs_buf);
                 pind_copy_words(&c_rels, rels);
+                pdrv_seed_assumes_before(tape, pside, row, &c_abs, &c_rels, &fn_pr);
                 pind_refine_for_row(tape, TAPE_FIRST_ROW, row, &c_abs, &c_rels);
                 pabs_propagate_range(tape, &c_abs, &c_rels, TAPE_FIRST_ROW, row);
 
@@ -145,11 +163,9 @@ local fn pdrv_check_call_requires(
                         if cv != PVERDICT_PROVEN {
                             let span_s = callee_pside[crec + 2];
                             let span_e = callee_pside[crec + 3];
-                            proof_report_failure(span_s, span_e, cv == PVERDICT_REFUTED, POB_CALL_REQUIRES, row / TAPE_STRIDE, pf_count(ptape));
+                            proof_report_failure(span_s, span_e, cv == PVERDICT_REFUTED, POB_CALL_REQUIRES, row / TAPE_STRIDE, pf_count(ptape_ft));
                             return PROOF_VERIFY_ERR_CODE;
                         }
-                        let fid = pfact_push(fact_table, PFACT_REL_EQ, row, callee, 0u64);
-                        let _ = pf_emit(ptape, PF_ARITH_TRANSFER, fid, U32_MAX, U32_MAX);
                     }
                     crec = crec + PSIDE_REC_STRIDE + callee_pside[crec + 6];
                 }
@@ -164,10 +180,34 @@ local fn pdrv_anchor_dominates(tape: Words, anchor: U32) -> Bool {
     if anchor < TAPE_FIRST_ROW { return true; }
     var r = TAPE_FIRST_ROW;
     while r < anchor && r < tape.length {
-        if tape[r] == OP_BRANCH { return false; }
+        let op = tape[r];
+        if op == OP_BRANCH || op == OP_MATCH_TABLE || op == OP_RETURN || op == OP_TRAP { return false; }
         r = r + TAPE_STRIDE;
     }
     true
+}
+
+// Seed ONLY dominating entry-block `POB_ASSUME` records anchored at or before `limit_row`
+// so `assume` written AFTER a call or `prove` can never retroactively justify earlier obligations!
+local fn pdrv_seed_assumes_before(
+    tape: Words,
+    pside: Words,
+    limit_row: U32,
+    abs_buf: Words,
+    rels: Words,
+    param_rows: Words
+) -> Unit {
+    if pside.length < PSIDE_HDR_WORDS { return; }
+    var rec = PSIDE_HDR_WORDS;
+    while rec + PSIDE_REC_STRIDE <= pside.length {
+        if pside[rec + 1] == POB_ASSUME {
+            let anch = pside[rec];
+            if anch <= limit_row && pdrv_anchor_dominates(tape, anch) {
+                pabs_seed_mini_predicate(pside, rec, abs_buf, rels, param_rows);
+            }
+        }
+        rec = rec + PSIDE_REC_STRIDE + pside[rec + 6];
+    }
 }
 
 local fn pdrv_verify_function(module: Words, fn_row: U32) -> U32 {
@@ -192,7 +232,9 @@ local fn pdrv_verify_function(module: Words, fn_row: U32) -> U32 {
     let is_spec = (fn_flags & PSIDE_FLAG_SPEC_FN) != 0;
     let is_unit = (fn_flags & PSIDE_FLAG_PROOF_UNIT) != 0;
 
-    // Pass A: seed `requires`, `assume`, and read `by bmc(N)` budget
+    // Pass A: seed `requires` and read `by bmc(N)` budget.
+    // `POB_ASSUME` is NOT hoisted into `abs_buf`/`rels` here so it can neither retroactively justify
+    // earlier calls/`prove` nor leak into Pass D hoisted interprocedural `proof_facts`!
     var bmc_budget = 256u32;
     if has_ps && pside.length >= PSIDE_HDR_WORDS {
         var rec = PSIDE_HDR_WORDS;
@@ -205,9 +247,6 @@ local fn pdrv_verify_function(module: Words, fn_row: U32) -> U32 {
                 let _ = pf_emit(&ptape, PF_ASSUME_PRE, fid, U32_MAX, U32_MAX);
                 let _ = pf_emit(&ptape, PF_DISCHARGE, ob_id, fid, U32_MAX);
             } else if ob_k == POB_ASSUME {
-                if pdrv_anchor_dominates(&tape, pside[rec]) {
-                    pabs_seed_mini_predicate(&pside, rec, &abs_buf, &rels, &param_rows);
-                }
                 let fid = pfact_push(&fact_table, PFACT_REL_EQ | (PFACT_SCOPE_ROW << 16), pside[rec], ob_id, 0u64);
                 let _ = pf_emit(&ptape, PF_ASSUME_USER, fid, U32_MAX, U32_MAX);
                 let _ = pf_emit(&ptape, PF_DISCHARGE, ob_id, fid, U32_MAX);
@@ -226,7 +265,7 @@ local fn pdrv_verify_function(module: Words, fn_row: U32) -> U32 {
     pabs_propagate_range(&tape, &abs_buf, &rels, TAPE_FIRST_ROW, tape.length);
 
     if !is_spec {
-        let call_st = pdrv_check_call_requires(module, &tape, &abs_buf, &rels, &ptape, &fact_table);
+        let call_st = pdrv_check_call_requires(module, &tape, &pside, &abs_buf, &rels, &ptape);
         if call_st != 0 { return call_st; }
     }
 
@@ -304,6 +343,7 @@ local fn pdrv_verify_function(module: Words, fn_row: U32) -> U32 {
                 pind_copy_words(&p_abs, &abs_buf);
                 pind_copy_words(&p_rels, &rels);
                 if anchor >= TAPE_FIRST_ROW && anchor < tape.length {
+                    pdrv_seed_assumes_before(&tape, &pside, anchor, &p_abs, &p_rels, &param_rows);
                     pind_refine_for_row(&tape, TAPE_FIRST_ROW, anchor, &p_abs, &p_rels);
                     pabs_propagate_range(&tape, &p_abs, &p_rels, TAPE_FIRST_ROW, anchor);
                 }
@@ -348,11 +388,11 @@ local fn pdrv_verify_function(module: Words, fn_row: U32) -> U32 {
         return PROOF_VERIFY_ERR_CODE;
     }
 
-    // Pass D: Kernel passed 100% -> harvest and save verified compiler facts!
+    // Pass D: Kernel passed 100% -> harvest and save verified compiler facts (strictly without user POB_ASSUME)!
     if !is_unit && !is_spec {
         let verified_facts: Array<U32> = [];
         pabs_harvest_facts(&tape, tail_ret, &abs_buf, &rels, &verified_facts);
-        pbridge_harvest_enum_return_facts(&tape, &abs_buf, &rels, &param_rows, &verified_facts);
+        pbridge_harvest_enum_return_facts(&tape, tail_ret, &abs_buf, &rels, &param_rows, &verified_facts);
         if verified_facts.length != 0 {
             proof_facts_save(module, fn_row, &verified_facts);
         }

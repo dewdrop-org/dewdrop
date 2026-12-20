@@ -16,15 +16,14 @@
 // All mutations are strictly in-place (zero row insertions/deletions), preserving `OP_DEBUG`
 // and parallel `debug_side` tables 100% intact for `--debug-info=full` `.text` byte-identity.
 
-// Analyze an aggregate-enum return path `ret_row` returning handle `ret_h`:
-// Searches backward inside the same block for tag store (offset 0) and payload store (offset 1)
-// onto `ret_h` or its `OP_OBJECT_REPLACE` source. Writes `[found_tag, tag_val, pay_row, pay_off]` into `out`.
-local fn pbridge_inspect_enum_return(tape: Words, ret_row: U32, out: Words) -> Unit {
+// Analyze an aggregate-enum return handle `ret_h` scanning backward from `scan_from` within the same block:
+// Keeps the LATEST tag store (offset 0) and payload store (offset >= 1) onto `ret_h` or its `OP_OBJECT_REPLACE` source.
+// Writes `[found_tag, tag_val, pay_row, pay_off]` into `out`.
+local fn pbridge_inspect_enum_return_obj(tape: Words, scan_from: U32, ret_h: U32, out: Words) -> Unit {
     out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
-    let ret_h = tape[ret_row + 1];
     if ret_h < TAPE_FIRST_ROW || ret_h >= tape.length { return; }
     var target_obj = ret_h;
-    var r = ret_row;
+    var r = scan_from;
     while r > TAPE_FIRST_ROW {
         r = r - TAPE_STRIDE;
         let op = tape[r];
@@ -34,7 +33,7 @@ local fn pbridge_inspect_enum_return(tape: Words, ret_row: U32, out: Words) -> U
         } else if op == OP_OBJECT_STORE && tape[r + 1] == target_obj {
             let val_r = tape[r + 2];
             let off = tape[r + 6];
-            if off == 0 && val_r >= TAPE_FIRST_ROW && val_r < tape.length && tape[val_r] == OP_CONST {
+            if off == 0 && out[0] == 0 && val_r >= TAPE_FIRST_ROW && val_r < tape.length && tape[val_r] == OP_CONST {
                 out[0] = 1;
                 out[1] = tape[val_r + 1];
             } else if off >= 1 && out[2] == 0 {
@@ -45,6 +44,16 @@ local fn pbridge_inspect_enum_return(tape: Words, ret_row: U32, out: Words) -> U
     }
 }
 
+local fn pbridge_inspect_enum_return(tape: Words, ret_row: U32, out: Words) -> Unit {
+    pbridge_inspect_enum_return_obj(tape, ret_row, tape[ret_row + 1], out);
+}
+
+local fn pbridge_has_tail_fallthrough(tape: Words, tail_ret: U32) -> Bool {
+    if tail_ret < TAPE_FIRST_ROW || tail_ret >= tape.length || tape.length <= TAPE_FIRST_ROW { return false; }
+    let last_op = tape[tape.length - TAPE_STRIDE];
+    last_op != OP_RETURN && last_op != OP_EDGE && last_op != OP_BRANCH && last_op != OP_TRAP && last_op != OP_MATCH_TABLE
+}
+
 // Verify an aggregate-enum `POB_RETURNS` match-arm predicate such as:
 //   `returns(t => match t { Some(idx) => idx < xs.length; None => true })`
 // Checks that every `OP_RETURN` path with a payload proves `payload < param[k].length`
@@ -52,11 +61,13 @@ local fn pbridge_inspect_enum_return(tape: Words, ret_row: U32, out: Words) -> U
 fn pbridge_verify_enum_returns(
     tape: Words,
     pside: Words,
-    rec: U32,
+    tail_rec: U64,
     abs_buf: Words,
     rels: Words,
     param_rows: Words
 ) -> U32 {
+    let tail_ret = u32_low(tail_rec);
+    let rec = u32_high(tail_rec);
     // Check if the mini-tape checks an enum tag via `OP_OBJECT_LOAD` and compares a payload `< arr.length`
     let mlen = pside[rec + 6];
     let mbase = rec + PSIDE_REC_STRIDE;
@@ -117,6 +128,23 @@ fn pbridge_verify_enum_returns(
         }
         row = row + TAPE_STRIDE;
     }
+    if pbridge_has_tail_fallthrough(tape, tail_ret) {
+        saw_any = true;
+        pbridge_inspect_enum_return_obj(tape, tape.length, tail_ret, &info);
+        if info[0] == 0 { return PVERDICT_UNDECIDED; }
+        if info[2] >= TAPE_FIRST_ROW && info[3] == target_pay_off {
+            saw_payload_path = true;
+            pind_copy_words(&r_abs, abs_buf);
+            pind_copy_words(&r_rels, rels);
+            let tail_site = tape.length - TAPE_STRIDE;
+            pind_refine_for_row(tape, TAPE_FIRST_ROW, tail_site, &r_abs, &r_rels);
+            pabs_propagate_range(tape, &r_abs, &r_rels, TAPE_FIRST_ROW, tape.length);
+            let pay = info[2];
+            let ok = pabs_rel_has(&r_rels, PFACT_REL_LT, pay, PABS_LEN_KEY_BIT | arr_row) ||
+                pabs_rel_has(&r_rels, PFACT_IDX_LT_LEN, pay, arr_row);
+            if !ok { return PVERDICT_UNDECIDED; }
+        }
+    }
     if saw_any && saw_payload_path { PVERDICT_PROVEN } else { PVERDICT_UNDECIDED }
 }
 
@@ -124,6 +152,7 @@ fn pbridge_verify_enum_returns(
 // ONLY called in Pass D after `proof_check_tape` has passed 100%!
 fn pbridge_harvest_enum_return_facts(
     tape: Words,
+    tail_ret: U32,
     abs_buf: Words,
     rels: Words,
     param_rows: Words,
@@ -137,52 +166,69 @@ fn pbridge_harvest_enum_return_facts(
     let r_abs: Array<U32> = [];
     let r_rels: Array<U32> = [];
 
-    var row = TAPE_FIRST_ROW;
-    while row < tape.length {
-        if tape[row] == OP_RETURN {
-            pbridge_inspect_enum_return(tape, row, &info);
-            if info[0] != 0 && info[1] < 8 && info[2] >= TAPE_FIRST_ROW && info[3] >= 1 {
-                let tag = info[1];
-                let pay = info[2];
-                let poff = info[3];
-                pind_copy_words(&r_abs, abs_buf);
-                pind_copy_words(&r_rels, rels);
-                pind_refine_for_row(tape, TAPE_FIRST_ROW, row, &r_abs, &r_rels);
-                pabs_propagate_range(tape, &r_abs, &r_rels, TAPE_FIRST_ROW, row);
-
-                var found_ord = U32_MAX;
-                var ord = 0u32;
-                while ord < 16 && ord < param_rows.length {
-                    let pr = param_rows[ord];
-                    if pr >= TAPE_FIRST_ROW &&
-                        (pabs_rel_has(&r_rels, PFACT_REL_LT, pay, PABS_LEN_KEY_BIT | pr) ||
-                         pabs_rel_has(&r_rels, PFACT_IDX_LT_LEN, pay, pr)) {
-                        found_ord = ord;
-                        break;
-                    }
-                    ord = ord + 1;
+    var pass = 0u32;
+    while pass < 2u32 {
+        var row = TAPE_FIRST_ROW;
+        let stop_row = if pass == 0u32 { tape.length } else { TAPE_FIRST_ROW + TAPE_STRIDE };
+        while row < stop_row {
+            let is_ret = if pass == 0u32 { tape[row] == OP_RETURN } else { pbridge_has_tail_fallthrough(tape, tail_ret) };
+            if is_ret {
+                if pass == 0u32 {
+                    pbridge_inspect_enum_return(tape, row, &info);
+                } else {
+                    pbridge_inspect_enum_return_obj(tape, tape.length, tail_ret, &info);
                 }
-                if found_ord != U32_MAX {
-                    if tag_st[tag] == 0 {
-                        tag_st[tag] = 1;
-                        tag_arr[tag] = found_ord;
-                        tag_off[tag] = poff;
-                    } else if tag_st[tag] == 1 && (tag_arr[tag] != found_ord || tag_off[tag] != poff) {
+                if info[0] != 0 && info[1] < 8 {
+                    let tag = info[1];
+                    if info[2] >= TAPE_FIRST_ROW && info[3] >= 1 {
+                        let pay = info[2];
+                        let poff = info[3];
+                        let site = if pass == 0u32 { row } else { tape.length - TAPE_STRIDE };
+                        let prop_end = if pass == 0u32 { row } else { tape.length };
+                        pind_copy_words(&r_abs, abs_buf);
+                        pind_copy_words(&r_rels, rels);
+                        pind_refine_for_row(tape, TAPE_FIRST_ROW, site, &r_abs, &r_rels);
+                        pabs_propagate_range(tape, &r_abs, &r_rels, TAPE_FIRST_ROW, prop_end);
+
+                        var found_ord = U32_MAX;
+                        var ord = 0u32;
+                        while ord < 16 && ord < param_rows.length {
+                            let pr = param_rows[ord];
+                            if pr >= TAPE_FIRST_ROW &&
+                                (pabs_rel_has(&r_rels, PFACT_REL_LT, pay, PABS_LEN_KEY_BIT | pr) ||
+                                 pabs_rel_has(&r_rels, PFACT_IDX_LT_LEN, pay, pr)) {
+                                found_ord = ord;
+                                break;
+                            }
+                            ord = ord + 1;
+                        }
+                        if found_ord != U32_MAX {
+                            if tag_st[tag] == 0 {
+                                tag_st[tag] = 1;
+                                tag_arr[tag] = found_ord;
+                                tag_off[tag] = poff;
+                            } else if tag_st[tag] == 1 && (tag_arr[tag] != found_ord || tag_off[tag] != poff) {
+                                tag_st[tag] = 2;
+                            }
+                        } else {
+                            tag_st[tag] = 2;
+                        }
+                    } else {
+                        // Known constant tag with no payload (e.g. Found::None): invalidate only this tag.
                         tag_st[tag] = 2;
                     }
                 } else {
-                    tag_st[tag] = 2;
-                }
-            } else {
-                // Non-const or unanalyzable enum return path: conservatively invalidate all tags 0..7.
-                var it = 0u32;
-                while it < 8 {
-                    tag_st[it] = 2;
-                    it = it + 1;
+                    // Non-const or unanalyzable enum return path: conservatively invalidate all tags 0..7.
+                    var it = 0u32;
+                    while it < 8 {
+                        tag_st[it] = 2;
+                        it = it + 1;
+                    }
                 }
             }
+            row = row + TAPE_STRIDE;
         }
-        row = row + TAPE_STRIDE;
+        pass = pass + 1u32;
     }
 
     var t = 0u32;
@@ -269,16 +315,46 @@ local fn pbridge_apply_call_tag_facts(module: Words, tape: Words, rels: Words) -
                                         }
                                         br = br + TAPE_STRIDE;
                                     }
-                                    // Attach `PFACT_REL_LT(pay_load, arr_row.length)` for every payload load in `tag_blk`!
-                                    if tag_blk >= TAPE_FIRST_ROW && tag_blk < tape.length {
-                                        var p = tag_blk + TAPE_STRIDE;
-                                        while p < tape.length && tape[p] != OP_BLOCK {
-                                            if (tape[p] == OP_OBJECT_LOAD || tape[p] == OP_DEFERRED_LOAD) &&
-                                                unalias(tape, tape[p + 1]) == sret_obj && tape[p + 2] == pay_off {
-                                                pabs_rel_add(rels, PFACT_REL_LT, p, PABS_LEN_KEY_BIT | arr_row, 0);
-                                                pabs_rel_add(rels, PFACT_IDX_LT_LEN, p, arr_row, 0);
+                                    // Verify `tag_blk` has a single incoming predecessor (exclusively from `br`)
+                                    // and `sret_obj` is never overwritten between `row` and the load!
+                                    if tag_blk >= TAPE_FIRST_ROW && tag_blk < tape.length && tape[tag_blk] == OP_BLOCK {
+                                        var preds = 0u32;
+                                        var has_mt = false;
+                                        var pr_r = TAPE_FIRST_ROW;
+                                        while pr_r < tape.length {
+                                            let pop = tape[pr_r];
+                                            if pop == OP_BRANCH {
+                                                if tape[pr_r + 2] == tag_blk { preds = preds + 1; }
+                                                if tape[pr_r + 6] == tag_blk { preds = preds + 1; }
+                                            } else if pop == OP_EDGE {
+                                                if tape[pr_r + 2] == tag_blk { preds = preds + 1; }
+                                            } else if pop == OP_MATCH_TABLE {
+                                                has_mt = true;
                                             }
-                                            p = p + TAPE_STRIDE;
+                                            pr_r = pr_r + TAPE_STRIDE;
+                                        }
+                                        // Also check no implicit fallthrough into `tag_blk`
+                                        var fallthrough_in = false;
+                                        if tag_blk > TAPE_FIRST_ROW {
+                                            let prev_op = tape[tag_blk - TAPE_STRIDE];
+                                            if prev_op != OP_BRANCH && prev_op != OP_EDGE && prev_op != OP_RETURN && prev_op != OP_TRAP {
+                                                fallthrough_in = true;
+                                            }
+                                        }
+                                        if preds == 1 && !has_mt && !fallthrough_in {
+                                            var p = tag_blk + TAPE_STRIDE;
+                                            while p < tape.length && tape[p] != OP_BLOCK {
+                                                let pop2 = tape[p];
+                                                if pop2 == OP_OBJECT_STORE || pop2 == OP_OBJECT_COPY || pop2 == OP_OBJECT_REGION {
+                                                    if unalias(tape, tape[p + 1]) == sret_obj { break; }
+                                                }
+                                                if (pop2 == OP_OBJECT_LOAD || pop2 == OP_DEFERRED_LOAD) &&
+                                                    unalias(tape, tape[p + 1]) == sret_obj && tape[p + 2] == pay_off {
+                                                    pabs_rel_add(rels, PFACT_REL_LT, p, PABS_LEN_KEY_BIT | arr_row, 0);
+                                                    pabs_rel_add(rels, PFACT_IDX_LT_LEN, p, arr_row, 0);
+                                                }
+                                                p = p + TAPE_STRIDE;
+                                            }
                                         }
                                     }
                                 }
@@ -333,23 +409,39 @@ local fn pbridge_optimize_function(module: Words, fn_row: U32) -> U32 {
     let pside: Array<U32> = [];
     let has_ps = proof_side_load(module, fn_row, &pside);
 
-    // Compute end of function entry block (before first OP_BLOCK / OP_BRANCH)
+    // Compute end of function entry block (before first OP_BLOCK / OP_BRANCH / OP_MATCH_TABLE / OP_RETURN / OP_TRAP)
     var entry_end = TAPE_FIRST_ROW;
-    while entry_end < tape.length && tape[entry_end] != OP_BLOCK {
+    while entry_end < tape.length {
+        let eop = tape[entry_end];
+        if eop == OP_BLOCK || eop == OP_BRANCH || eop == OP_MATCH_TABLE || eop == OP_RETURN || eop == OP_TRAP { break; }
         entry_end = entry_end + TAPE_STRIDE;
     }
 
-    // Seed verified hoisted `requires` and entry-dominating `assume` onto entry abstract state
+    // Seed verified hoisted `requires` ONLY onto entry abstract state (never hoist POB_ASSUME ahead of earlier guards!)
     if has_ps && pside.length >= PSIDE_HDR_WORDS {
         var rec = PSIDE_HDR_WORDS;
         while rec + PSIDE_REC_STRIDE <= pside.length {
-            let ob_k = pside[rec + 1];
-            let anch = pside[rec];
-            if ob_k == POB_REQUIRES || (ob_k == POB_ASSUME && anch < entry_end) {
+            if pside[rec + 1] == POB_REQUIRES {
                 pabs_seed_mini_predicate(&pside, rec, &abs_buf, &rels, &param_rows);
             }
             rec = rec + PSIDE_REC_STRIDE + pside[rec + 6];
         }
+    }
+
+    // Collect any arrays that can be shrunk via `SVC_ARRAY_TRUNCATE` so we never elide bounds checks on them.
+    let arr_shrunk: Array<U32> = [];
+    append_zero_words(&arr_shrunk, pabs_row_idx(tape.length) + 1);
+    var tscan = TAPE_FIRST_ROW;
+    while tscan < tape.length {
+        if tape[tscan] == OP_RUNTIME_CALL && (tape[tscan + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_TRUNCATE {
+            let al0 = tape[tscan + 2];
+            if al0 >= TAPE_FIRST_ROW && al0 < tape.length && tape[al0] == OP_ARG_LINK {
+                let ar = unalias(&tape, tape[al0 + 1]);
+                let aidx = pabs_row_idx(ar);
+                if aidx < arr_shrunk.length { arr_shrunk[aidx] = 1u32; }
+            }
+        }
+        tscan = tscan + TAPE_STRIDE;
     }
 
     // Import conditional enum payload facts from verified `OP_CALL` callees
@@ -370,12 +462,26 @@ local fn pbridge_optimize_function(module: Words, fn_row: U32) -> U32 {
         scan = scan + TAPE_STRIDE;
     }
 
-    // Propagate entry block (before first OP_BLOCK) once into `abs_buf`/`rels` so all
-    // dominated blocks inherit entry computations in O(N) without O(B*N) cross-block re-scans!
+    // Propagate entry block (before `entry_end`) once into `abs_buf`/`rels` for dominated blocks,
+    // seeding entry-block `POB_ASSUME`s into `abs_buf`/`rels` AFTER `entry_end` (while the entry block
+    // walk below seeds each `POB_ASSUME` strictly at its anchor row!).
+    let post_entry_abs: Array<U32> = [];
+    let post_entry_rels: Array<U32> = [];
+    pind_copy_words(&post_entry_abs, &abs_buf);
+    pind_copy_words(&post_entry_rels, &rels);
     var erow = TAPE_FIRST_ROW;
     while erow < entry_end {
-        pabs_transfer_row(&tape, erow, &abs_buf, &rels);
+        pabs_transfer_row(&tape, erow, &post_entry_abs, &post_entry_rels);
         erow = erow + TAPE_STRIDE;
+    }
+    if has_ps && pside.length >= PSIDE_HDR_WORDS {
+        var rec = PSIDE_HDR_WORDS;
+        while rec + PSIDE_REC_STRIDE <= pside.length {
+            if pside[rec + 1] == POB_ASSUME && pside[rec] <= entry_end {
+                pabs_seed_mini_predicate(&pside, rec, &post_entry_abs, &post_entry_rels, &param_rows);
+            }
+            rec = rec + PSIDE_REC_STRIDE + pside[rec + 6];
+        }
     }
 
     // Propagate block-by-block with fresh dominating branch refinement per block
@@ -388,11 +494,21 @@ local fn pbridge_optimize_function(module: Words, fn_row: U32) -> U32 {
     var changes = 0u32;
     var row = TAPE_FIRST_ROW;
     while row < tape.length {
+        // Flow-sensitive entry-block `POB_ASSUME`: activate strictly at/after its anchor row!
+        if row <= entry_end && has_ps && pside.length >= PSIDE_HDR_WORDS {
+            var arec = PSIDE_HDR_WORDS;
+            while arec + PSIDE_REC_STRIDE <= pside.length {
+                if pside[arec + 1] == POB_ASSUME && pside[arec] == row {
+                    pabs_seed_mini_predicate(&pside, arec, &blk_abs, &blk_rels, &param_rows);
+                }
+                arec = arec + PSIDE_REC_STRIDE + pside[arec + 6];
+            }
+        }
         let op = tape[row];
         if op == OP_BLOCK {
-            // Reset to entry verified state + sound single-predecessor dominating branch refinements
-            pind_copy_words(&blk_abs, &abs_buf);
-            pind_copy_words(&blk_rels, &rels);
+            // Reset to post-entry verified state + sound single-predecessor dominating branch refinements
+            pind_copy_words(&blk_abs, &post_entry_abs);
+            pind_copy_words(&blk_rels, &post_entry_rels);
             let lb = loop_end_tbl[pabs_row_idx(row)];
             if lb > cur_loop_end { cur_loop_end = lb; }
             if row > cur_loop_end { cur_loop_end = 0; }
@@ -430,7 +546,7 @@ local fn pbridge_optimize_function(module: Words, fn_row: U32) -> U32 {
         } else if op == OP_GUARD_DIV_OVERFLOW {
             let a = tape[row + 1];
             let b = tape[row + 2];
-            if a >= TAPE_FIRST_ROW && b >= TAPE_FIRST_ROW {
+            if a >= TAPE_FIRST_ROW && a < tape.length && b >= TAPE_FIRST_ROW && b < tape.length {
                 let ty = tape[a + 6];
                 let b_umax = pabs_get_umax(&blk_abs, b);
                 let b_smin = pabs_get_smin(&blk_abs, b);
@@ -455,7 +571,7 @@ local fn pbridge_optimize_function(module: Words, fn_row: U32) -> U32 {
         } else if op == OP_GUARD_BOUNDS {
             let idx = tape[row + 1];
             let len = tape[row + 2];
-            if idx >= TAPE_FIRST_ROW && len >= TAPE_FIRST_ROW &&
+            if idx >= TAPE_FIRST_ROW && idx < tape.length && len >= TAPE_FIRST_ROW && len < tape.length &&
                 (pabs_rel_has(&blk_rels, PFACT_REL_LT, idx, len) ||
                  pabs_get_umax(&blk_abs, idx) < pabs_get_umin(&blk_abs, len)) {
                 pbridge_tombstone_row(&tape, row);
@@ -470,9 +586,11 @@ local fn pbridge_optimize_function(module: Words, fn_row: U32) -> U32 {
                 if a1 >= TAPE_FIRST_ROW && a1 < tape.length && tape[a1] == OP_ARG_LINK {
                     let arr_r = tape[a0 + 1];
                     let idx_r = tape[a1 + 1];
-                    var in_bounds = pabs_rel_has(&blk_rels, PFACT_REL_LT, idx_r, PABS_LEN_KEY_BIT | arr_r) ||
-                        pabs_rel_has(&blk_rels, PFACT_IDX_LT_LEN, idx_r, arr_r);
-                    if !in_bounds {
+                    let ar_idx = pabs_row_idx(unalias(&tape, arr_r));
+                    let shrunk = ar_idx < arr_shrunk.length && arr_shrunk[ar_idx] != 0;
+                    var in_bounds = !shrunk && (pabs_rel_has(&blk_rels, PFACT_REL_LT, idx_r, PABS_LEN_KEY_BIT | arr_r) ||
+                        pabs_rel_has(&blk_rels, PFACT_IDX_LT_LEN, idx_r, arr_r));
+                    if !shrunk && !in_bounds {
                         // Also check verified `PFACT_ARR_MIN_LEN` against `idx_r`'s verified upper bound!
                         let idx_hi = pabs_get_umax(&blk_abs, idx_r);
                         var ri = 0u32;
