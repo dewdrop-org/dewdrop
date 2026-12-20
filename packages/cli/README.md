@@ -23,8 +23,9 @@ dew compile --target=x86_64 --os=linux -o main.o main.dew
 dewdrop --target=wasm32-wasi main.dew > main.wasm
 dewdrop --target=wasm32-wasi -o main.wasm main.dew
 
-# Type-check and validate Dew source without writing output
+# Type-check, validate, or run formal verification (`--prove`) without writing output
 dew check main.dew
+dew check --prove main.dew
 
 # Format Dew source files (or stdin)
 dew fmt main.dew
@@ -69,4 +70,4 @@ For full native executable linking, `dew test`, `dew bench`, `dewpkg`, and nativ
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/jtenner/dewdrop/blob/master/LICENSE) (bundled as `LICENSE` in the published npm package).

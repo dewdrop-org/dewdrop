@@ -54,7 +54,7 @@ Compile and link a debug executable directly with `dew build`:
 
 ### Split-Symbol Bundles (`dew debug --bundle`)
 
-To publish a stripped executable paired with a verified companion `.debug` (Linux), `.dSYM` (macOS), or `.pdb` (Windows) file:
+To publish a stripped executable paired with a verified companion `.debug` file (native `dew debug --bundle` currently supports `linux-*` ELF64 platforms):
 
 ```sh
 ./dew debug --bundle --platform linux-x86_64 \
@@ -77,6 +77,7 @@ The official VS Code extension (`dewdrop.dewdrop-lang`) invokes native `dew buil
 
 1. Open a Dew workspace (or launch a development window from this checkout with `code --extensionDevelopmentPath=editors/vscode .`).
 2. Click the **Play (▶)** button on any `.dew` file (or press **`F5`**) to run `Dewdrop: Debug Project`. The extension saves modified project files, runs `dew build --opt=debug --debug-info=full --debug-runtime=inspect`, and launches `dewbug`.
+3. Additional palette and toolbar commands include `Dewdrop: Run Project`, `Dewdrop: Run Project (Release)`, `Dewdrop: Build`, `Dewdrop: Build Project (Release)`, `Dewdrop: Only Perform Proofs`, `Dewdrop: Build with Proofs`, `Dewdrop: Build and Optimize with Proofs`, `Dewdrop: Compile Project (Wasm)`, `Dewdrop: Run Tests`, and `Dewdrop: Run Benchmarks`.
 
 ### `launch.json` Configurations
 
@@ -212,7 +213,7 @@ Set breakpoints directly in `self_host/40_driver/module.dew` (or any other `self
 
 ## 5. Watches, Breakpoints & Read-Only Contract
 
-- **Expression evaluator (`in_tape_reter`):** Supports source identifiers, `Unit`, `Bool`, `U8`/`I32`/`U32`/`I64`/`U64`/`F32`/`F64` literals and exact Dew arithmetic, shifts, `**`, explicit casts (`U32(x)`, `I64(x)`), short-circuit `&&` / `||`, `.field` and nested tuple `.0.1` access, checked `[index]` array indexing, and expandable aggregate/array handles.
+- **Expression evaluator (`in_tape_reter`):** Supports source identifiers, `Unit`, `Bool`, `U8`/`I8`/`I16`/`U16`/`I32`/`U32`/`I64`/`U64`/`F16`/`F32`/`F64` literals and exact Dew arithmetic (sharing scalar semantics with `--prove` via `self_host/00_schema/eval_semantics.dew`), shifts, `**`, explicit casts (`U32(x)`, `I64(x)`), short-circuit `&&` / `||`, `.field` and nested tuple `.0.1` access, checked `[index]` array indexing, and expandable aggregate/array handles.
 - **Hit conditions & logpoints:** Hit conditions accept `N` (exact), `>=N` (at least), or `%N` (every Nth hit). Logpoints interpolate `{expr}` placeholders without stopping execution.
 - **Function & generic breakpoints:** `setFunctionBreakpoints` binds all matching concrete generic specializations; `dewdrop/breakpointInstances` lists resolved instances for a logical breakpoint ID.
 - **Strictly read-only non-goals:** `dewbug` never mutates target memory or calls target functions during evaluation. `setVariable`, `writeMemory`, data watchpoints, `restartFrame`, `stepBack`, and `gotoTargets` remain explicitly disabled (`false` in DAP capabilities).
@@ -223,8 +224,7 @@ Set breakpoints directly in `self_host/40_driver/module.dew` (or any other `self
 
 ```sh
 just dewbug                              # Build standalone zero-libc build/dewbug
-just check-dewbug                        # Full self-test, 20 live DAP sessions, Wasm offline suite, cross-link & BUILD-04 audit
+just check-dewbug                        # Full self-test, 20+ live DAP sessions, Wasm offline suite, cross-link & BUILD-04 audit
 just check-language-service              # Grammar, LSP, formatter, and zero-Python extension assertions
 just check-vsix                          # Package and verify deterministic dewdrop-vscode.vsix
-python3 scripts/check_vscode_debugger.py # Isolated VS Code end-to-end smoke test via dewbug
 ```

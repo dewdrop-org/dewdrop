@@ -3,7 +3,7 @@
  * Generate structured standard library documentation from `stdlib/*.dew` and
  * `stdlib/manifest.json` into `website/src/data/stdlib-docs.generated.json`.
  *
- * Keeps all 63 individual stdlib module pages, function signatures, parameter
+ * Keeps all 74 individual stdlib module pages, function signatures, parameter
  * lists, types, constants, and descriptions in sync with the actual Dew source.
  */
 
@@ -52,7 +52,7 @@ function isInternalExtern(name) {
 }
 
 /**
- * Curated categories, summaries, and detailed overviews for all 63 stdlib modules.
+ * Curated categories, summaries, and detailed overviews for all 74 stdlib modules.
  */
 export const STDLIB_CATEGORY_ORDER = [
   'Core Types & Utilities',
@@ -64,6 +64,7 @@ export const STDLIB_CATEGORY_ORDER = [
   'Crypto, Hashing & Compression',
   'Math, Numbers & Random',
   'Systems, Memory & Kernel',
+  'C99 Standard Library (libc)',
   'Raw Wasm Host ABI',
 ];
 
@@ -389,6 +390,63 @@ const MODULE_META = {
     category: 'Systems, Memory & Kernel',
     summary: 'Seven caller-backed zero-heap freestanding allocators and intrusive kernel structures (`BumpAllocator`, `ObjectPool`, `FrameBitmapAllocator`, `IntrusiveList`, `IntrusiveAvlTree`, `RingBuffer`, `SlabAllocator`).',
     details: 'Kernel- and freestanding-ready memory management primitives operating purely on caller-supplied backing memory with zero hidden heap allocations, including 4 KiB page-sized slab allocation with empty-page reclamation and invariant-checked intrusive AVL trees. Explicit opt-in only.',
+  },
+
+  // C99 Standard Library (libc) — pure-Dew ABI backends for `dew cc`
+  libc_ctype: {
+    category: 'C99 Standard Library (libc)',
+    summary: 'Pure-Dew `<ctype.h>` ASCII character classification and case conversion backing `dew cc`.',
+    details: 'Provides C99 character classification (`isalpha`, `isdigit`, `isalnum`, `isspace`, `isupper`, `islower`, `isxdigit`, `ispunct`, `isprint`, `iscntrl`, `isgraph`) and `tolower`/`toupper`. Marked `auto: false` for Dew; auto-resolved on demand by `dew cc` unless `-ffreestanding` is set.',
+  },
+  libc_errno: {
+    category: 'C99 Standard Library (libc)',
+    summary: 'Pure-Dew `<errno.h>` error storage and POSIX/C99 error code definitions backing `dew cc`.',
+    details: 'Exposes C99 `errno` location accessors and standard error constants shared across all pure-Dew `libc_*` modules. Auto-resolved on demand by `dew cc`.',
+  },
+  libc_malloc: {
+    category: 'C99 Standard Library (libc)',
+    summary: 'Pure-Dew C99 heap allocator (`malloc`, `calloc`, `realloc`, `free`) backing `dew cc`.',
+    details: 'Zero-libc freestanding allocator implementing C99 dynamic memory allocation on top of Dewdrop’s OS virtual memory primitives. Auto-resolved on demand by `dew cc`.',
+  },
+  libc_math: {
+    category: 'C99 Standard Library (libc)',
+    summary: 'Pure-Dew `<math.h>` C99 transcendental and IEEE-754 routines backed by `stdlib/math.dew`.',
+    details: 'Exposes C99 `<math.h>` double and float entry points (`sin`, `cos`, `tan`, `exp`, `log`, `pow`, `sqrt`, `atan2`, `hypot`, `fabs`, `floor`, `ceil`, etc.) wired to Dewdrop’s pure-Dew IEEE-754 math implementation. Auto-resolved on demand by `dew cc`.',
+  },
+  libc_posix: {
+    category: 'C99 Standard Library (libc)',
+    summary: 'Pure-Dew POSIX file descriptor and syscall wrappers (`open`, `close`, `read`, `write`, `lseek`, `stat`) backing `dew cc`.',
+    details: 'Implements low-level `<unistd.h>`, `<fcntl.h>`, and `<sys/stat.h>` file descriptor operations without host libc. Auto-resolved on demand by `dew cc`.',
+  },
+  libc_printf: {
+    category: 'C99 Standard Library (libc)',
+    summary: 'Pure-Dew `<stdio.h>` formatted output family (`printf`, `fprintf`, `sprintf`, `snprintf`, `v*printf`) backing `dew cc`.',
+    details: 'Implements C99 `printf` format-string parsing and conversion specifiers (`%d`, `%u`, `%x`, `%f`, `%e`, `%g`, `%s`, `%c`, `%p`, width/precision/length modifiers) in pure Dew. Auto-resolved on demand by `dew cc`.',
+  },
+  libc_scanf: {
+    category: 'C99 Standard Library (libc)',
+    summary: 'Pure-Dew `<stdio.h>` formatted input family (`scanf`, `fscanf`, `sscanf`, `v*scanf`) backing `dew cc`.',
+    details: 'Implements C99 `scanf` conversion specifiers, width limits, scansets, and assignment suppression in pure Dew. Auto-resolved on demand by `dew cc`.',
+  },
+  libc_stdio: {
+    category: 'C99 Standard Library (libc)',
+    summary: 'Pure-Dew `<stdio.h>` buffered `FILE *` streams (`fopen`, `fclose`, `fread`, `fwrite`, `fgets`, `fputs`, `fseek`, `fflush`) backing `dew cc`.',
+    details: 'Implements buffered C99 file streams with bulk-copy `fread`/`fwrite` fast paths and standard `stdin`/`stdout`/`stderr` handles over `libc_posix`. Auto-resolved on demand by `dew cc`.',
+  },
+  libc_stdlib: {
+    category: 'C99 Standard Library (libc)',
+    summary: 'Pure-Dew `<stdlib.h>` numeric parsing, `qsort`, `bsearch`, PRNG, environment, and process exit routines backing `dew cc`.',
+    details: 'Implements `atoi`/`atol`/`strtol`/`strtoul`/`strtod`, `qsort`, `bsearch`, `abs`/`labs`/`div`, `rand`/`srand`, `getenv`, `exit`, and `abort`. Auto-resolved on demand by `dew cc`.',
+  },
+  libc_string: {
+    category: 'C99 Standard Library (libc)',
+    summary: 'Pure-Dew `<string.h>` and `<strings.h>` memory and C-string routines (`memcpy`, `memmove`, `memset`, `strlen`, `strcmp`, `strstr`) backing `dew cc`.',
+    details: 'Implements C99 memory and NUL-terminated string copy, compare, search, tokenize, and duplication routines (`strdup`, `strtok`, `strspn`, `strerror`) in pure Dew. Auto-resolved on demand by `dew cc`.',
+  },
+  libc_time: {
+    category: 'C99 Standard Library (libc)',
+    summary: 'Pure-Dew `<time.h>` clock and calendar routines (`time`, `clock`, `gmtime`, `localtime`, `mktime`, `strftime`) backed by `stdlib/time.dew`.',
+    details: 'Implements C99 wall-clock, monotonic clock, broken-down `struct tm` conversions, and `strftime` formatting on top of `stdlib/time.dew`. Auto-resolved on demand by `dew cc`.',
   },
 
   // Raw Wasm Host ABI

@@ -214,6 +214,25 @@ fn require_nonzero(b: U32) -> U32 {
 
 Guard conditions must be pure (no mutations, allocations, loops, `assert`, or impure calls). `guard ... panic` is disallowed in `freestanding;` modules, while `guard ... return` is allowed.
 
+### Formal verification contracts (`--prove`)
+
+Dew also supports first-class formal verification statements using contextual keywords (no `#` decorators and no `result` keyword). Contracts execute **only** when `--prove` is passed (`dew check --prove`, `dew build --prove`) and are skipped with zero overhead otherwise:
+
+```dew
+fn clamp_u32(x: U32, lo: U32, hi: U32) -> U32 {
+    requires lo <= hi
+    returns(res => res >= lo && res <= hi)
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+proof "clamp keeps result in range" {
+    let v = clamp_u32(100u32, 10u32, 50u32)
+    prove v >= 10u32 && v <= 50u32
+}
+```
+
+Loop headers additionally accept `invariant <pure Bool>` and `decreases <pure Int>`, and top-level units support `spec fn`, `lemma`, and `proof "..." { ... }`. Verified facts are checked by a trusted linear proof-tape kernel (`proof_check.dew`) and promoted directly into Dewdrop's optimizer to elide redundant bounds/guard checks. See the [Formal Verification Specification](../formal-verification.md).
+
 ---
 
 ## 6. Control Flow

@@ -17,7 +17,7 @@ flowchart TD
     ctx --> scratch["Activation Scratch (default 256 slots)<br/>LIFO frame reclaim on function return"]
     ctx --> arena["Recursive Arena (256 nodes)<br/>Immutable boxed recursive enum snapshots"]
     ctx --> literals["Immutable Literal Data<br/>Strings and fixed byte arrays"]
-    ctx --> roots["Exact Roots (up to 8 tapes)<br/>Stage-0 append-only records"]
+    ctx --> roots["Exact Roots (up to 8 tapes)<br/>Append-only compiler/root records"]
     ctx --> guards["Depth Guards<br/>Recursion limit (default 256) + 32 callback permits"]
 
     scratch --> inline["Inline buffer (256 or 8 words;<br/>packed Array&lt;U8&gt;: 960 B or 64 B + 64 B slack)"]
@@ -28,6 +28,7 @@ Why separate regions?
 - **No silent cross-contamination:** Exhausting one resource (say, recursion depth) never corrupts another (like scratch memory or the machine stack).
 - **Bulk O(1) reclamation:** When any function returns normally, the runtime resets the scratch top to the mark saved at function entry, reclaiming *all* temporary structs and arrays created inside that function in one step—no per-object `free()` calls and no GC pauses.
 - **Deterministic multi-memory Wasm:** On WebAssembly, the compiler maps these regions to distinct Wasm linear memories (`$scratch`, optional `$arena`, literal data, and runtime memory 0).
+- **Verified check elision (`--prove`):** When compiled with `--prove`, kernel-verified `requires`/`returns`/`invariant` facts flow into the optimizer (`proof_opt_bridge.dew`) to statically elide redundant bounds, guard, and division-by-zero checks without weakening checked-runtime safety.
 
 ---
 

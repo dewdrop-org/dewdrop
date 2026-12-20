@@ -1,6 +1,6 @@
 # Binary encoders
 
-Dewdrop's self-hosted compiler owns native instruction emitters for x86-64 (`self_host/30_backends/x86.dew`), AArch64 (`self_host/30_backends/aarch64.dew`), RISC-V 64 (`self_host/30_backends/riscv64.dew`), and WebAssembly (`self_host/30_backends/scalar_wasm.dew`). The standalone encoder suite directly compiles and links `self_host/30_backends/x86.dew` and `self_host/30_backends/riscv64.dew` into zero-libc native Dew test runners and cross-checks their emitted machine code against LLVM MC and the pinned known-answer corpora with zero Rust or Cargo dependencies.
+Dewdrop's self-hosted compiler owns native instruction emitters and backward/optimization lowering modules across `self_host/30_backends/` for x86-64 (`x86.dew`, `x86_backward.dew`, `x86_peepholes.dew`, `x86_schedule.dew`), AArch64 (`aarch64.dew`, `aarch64_backward.dew`, `native_aarch64.dew`), RISC-V 64 (`riscv64.dew`, `rv64_backward.dew`, `native_rv64.dew`), and WebAssembly (`wasm_encode.dew`, `wasm_opt.dew`, `scalar_wasm.dew`). The standalone encoder suite directly compiles and links `self_host/30_backends/x86.dew` and `self_host/30_backends/riscv64.dew` into zero-libc native Dew test runners and cross-checks their emitted machine code against LLVM MC and the pinned known-answer corpora with zero Rust or Cargo dependencies.
 
 ```sh
 just check-encoders
@@ -12,10 +12,10 @@ This builds and executes `scripts/dew/check_x86_encoder.dew`, `scripts/dew/check
 
 | Architecture | Compiler emitter | Verification |
 | --- | --- | --- |
-| x86-64 | `self_host/30_backends/x86.dew` and `self_host/30_backends/x86_vec_emit.dew` (x86-64-v3 scalar, BMI1/BMI2, SSE/AVX scalar FP, AVX2/FMA3 128/256-bit SIMD, SIB/RIP/stack addressing, branches and fixups) | `just check-encoders` compiles `scripts/dew/check_x86_encoder.dew` directly against `self_host/30_backends/x86.dew` and cross-checks 21 constructed-operand/atomic-failure cases, an exhaustive 32,453-instruction LLVM MC matrix, and `encoders/tables/x86-known-answers.csv.gz` (decompressed in pure Dew via `stdlib/compress.dew`). |
-| AArch64 | `self_host/30_backends/aarch64.dew` and `self_host/30_backends/aarch64_vec_emit.dew` (scalar + 128-bit NEON) | Verified end-to-end by `just check-cross`, `just check-vec-loop-plan`, `just check-proof-artifacts` (Lean `check_lean_aarch64`), and `just check-cli` (`scripts/check_dewdis.py`). |
-| RISC-V 64 | `self_host/30_backends/riscv64.dew` and `self_host/30_backends/rv64_vec_emit.dew` (RV64GC + Zba/Zbb bitmanip + S-mode/Zicsr/Zifencei privileged + VLEN-agnostic RVV 1.0) | `just check-encoders` cross-checks all 12 RV64 privileged encoders (`check_rv64_priv_encoder.dew`) and all 33 Zba/Zbb bitmanip encoders (`check_rv64_bitmanip_encoder.dew`) against live `llvm-mc` and `encoders/tables/{riscv.dec,native-llvm-known-answers.json.gz}`; also verified by `just check-cross`, `just check-scalar-bitmanip-wide-ops`, `just check-vec-loop-plan`, `just check-proof-artifacts` (Lean `check_lean_rv64`), and `just check-cli`. |
-| WebAssembly | `self_host/30_backends/scalar_wasm.dew` and `self_host/30_backends/wasm_vec_emit.dew` (Core, SIMD128, WASI Preview 1 / 0.2, `wasm32-js`) | Verified by `just check`, `just check-wasm-runtime`, `just check-wasm-js`, `just check-vec-loop-plan`, and `just check-proof-artifacts` (`check_lean_wasm`). |
+| x86-64 | `self_host/30_backends/x86.dew`, `x86_vec_emit.dew`, `x86_backward.dew`, `x86_peepholes.dew`, `x86_schedule.dew` (x86-64-v3 scalar, BMI1/BMI2, SSE/AVX scalar FP, AVX2/FMA3 128/256-bit SIMD, SIB/RIP/stack addressing, branches and fixups) | `just check-encoders` compiles `scripts/dew/check_x86_encoder.dew` directly against `self_host/30_backends/x86.dew` and cross-checks 21 constructed-operand/atomic-failure cases, an exhaustive 32,453-instruction LLVM MC matrix, and `encoders/tables/x86-known-answers.csv.gz` (decompressed in pure Dew via `stdlib/compress.dew`). |
+| AArch64 | `self_host/30_backends/aarch64.dew`, `aarch64_vec_emit.dew`, `aarch64_backward.dew`, `native_aarch64.dew` (scalar + 128-bit NEON, `fcvtzs`/`fcvtzu` + NEON `fcvtzs v.2d + xtn`, 64-bit NEON IVs, unsigned constant multiply-high div) | Verified end-to-end by `just check-cross`, `just check-vec-loop-plan`, `just check-proof-artifacts` (Lean `check_lean_aarch64`), and `just check-cli` (`scripts/check_dewdis.py`). |
+| RISC-V 64 | `self_host/30_backends/riscv64.dew`, `rv64_vec_emit.dew`, `rv64_backward.dew`, `native_rv64.dew` (RV64GC + Zba/Zbb bitmanip + S-mode/Zicsr/Zifencei privileged + VLEN-agnostic RVV 1.0) | `just check-encoders` cross-checks all 12 RV64 privileged encoders (`check_rv64_priv_encoder.dew`) and all 33 Zba/Zbb bitmanip encoders (`check_rv64_bitmanip_encoder.dew`) against live `llvm-mc` and `encoders/tables/{riscv.dec,native-llvm-known-answers.json.gz}`; also verified by `just check-cross`, `just check-scalar-bitmanip-wide-ops`, `just check-vec-loop-plan`, `just check-proof-artifacts` (Lean `check_lean_rv64`), and `just check-cli`. |
+| WebAssembly | `self_host/30_backends/wasm_encode.dew`, `wasm_opt.dew`, `scalar_wasm.dew`, `wasm_vec_emit.dew` (Core, SIMD128, linear-scan fixed-home local coalescing, i32 pointer narrowing, inline memory-0 fast paths, WASI Preview 1 / 0.2, `wasm32-js`) | Verified by `just check`, `just check-wasm-runtime`, `just check-wasm-js`, `just check-vec-loop-plan`, and `just check-proof-artifacts` (`check_lean_wasm`). |
 
 ## Native SIMD inventory
 
@@ -40,14 +40,7 @@ The checked-in reference archives in `encoders/tables/` (`x86-known-answers.csv.
 - The Arm Architecture Reference Manual A64 instruction-set XML/HTML reference (version 2026.09) supplies `aarch64.dec`.
 - `riscv-opcodes` at `0d854ad60bdd23ddbd13986563005a7187313e78` supplies `riscv.dec`. [RISC-V opcode repository](https://github.com/riscv/riscv-opcodes)
 - WABT's opcode table at `b861f1099288f3daeadd831f9434a8cab9bea298` and Core GC assignments supply `wasm.dec`. [WABT opcode table](https://github.com/WebAssembly/wabt/blob/b861f1099288f3daeadd831f9434a8cab9bea298/include/wabt/opcode.def)
-- The pinned x86 known-answer corpus `x86-known-answers.csv.gz` is extracted from MIT-licensed `iced` revision `c50f29b7bc305696895c075f3fc7719751426b12` via `scripts/extract_x86_encoder_corpus.py`.
-- The pinned LLVM MC corpus `native-llvm-known-answers.json.gz` is extracted from LLVM MC revision `0d261d1ca552c95a8f007e061c787ac7132fbcbc` via `scripts/extract_native_encoder_corpus.py`.
+- The pinned x86 known-answer corpus `x86-known-answers.csv.gz` was extracted from MIT-licensed `iced` revision `c50f29b7bc305696895c075f3fc7719751426b12`.
+- The pinned LLVM MC corpus `native-llvm-known-answers.json.gz` was extracted from LLVM MC revision `0d261d1ca552c95a8f007e061c787ac7132fbcbc`.
 
-```sh
-python3 scripts/generate_encoder_catalogs.py \
-  --arm /path/to/arm-reference/html/latest_aarch64 \
-  --riscv /path/to/riscv-opcodes --wabt /path/to/wabt
-python3 scripts/extract_x86_encoder_corpus.py /path/to/iced
-python3 scripts/extract_native_encoder_corpus.py \
-  --llvm /path/to/llvm-project --arm /path/to/arm-reference/html/latest_aarch64
-```
+All checked-in reference corpora under `encoders/tables/` are verified offline by `just check-encoders` (`scripts/check_encoders.py` and `scripts/check_native_encoder_corpus.py`). The one-time Python extraction scripts (`generate_encoder_catalogs.py`, `extract_x86_encoder_corpus.py`, `extract_native_encoder_corpus.py`) were retired in PR #199 and remain recoverable from git history (`e982804f~1`) if a future upstream corpus refresh is needed.

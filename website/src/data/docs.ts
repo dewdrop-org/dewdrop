@@ -126,6 +126,16 @@ mise use -g github:jtenner/dewdrop`,
               col3: 'Importable `.wasm`, `.mjs`, and `.d.ts` bundle.',
             },
             {
+              col1: 'dew check --prove hello.dew',
+              col2: 'Formal Verification',
+              col3: 'Runs first-class contracts (`requires`, `returns`, `invariant`, `decreases`, `prove`, `proof`) through the trusted linear proof-tape kernel (exit `4` on failure).',
+            },
+            {
+              col1: 'dew cc -O3 -o hello hello.c',
+              col2: 'C99 Direct-to-SSA',
+              col3: 'Preprocesses (`c_pp.dew`) and compiles C99 directly into the shared SSA tape with demand-resolved pure-Dew `libc_*` modules.',
+            },
+            {
               col1: 'dew dump ir hello.dew',
               col2: 'SSA Tape IR',
               col3: 'Prints the optimized 7-word SSA tape (add `--no-optimize` for raw lowering or `--guards` to inspect guard elision).',
@@ -151,7 +161,17 @@ mise use -g github:jtenner/dewdrop`,
             {
               col1: 'dew build / dew run [FILE ...]',
               col2: 'dew + dewlink',
-              col3: 'Auto-discovers `dew.json`, auto-resolves stdlib modules (`--no-auto-stdlib` to opt out), and links static ELF64/Mach-O/PE or bare-metal ELF64 with executable DCE.',
+              col3: 'Auto-discovers `dew.json`, auto-resolves stdlib modules (`--no-auto-stdlib` to opt out), accepts mixed `.c` + `.dew` inputs, supports `--prove`, and links static ELF64/Mach-O/PE or bare-metal ELF64 with executable DCE.',
+            },
+            {
+              col1: 'dew cc [CC OPTIONS] [FILE ...]',
+              col2: 'dew (C99 frontend)',
+              col3: 'Direct-to-SSA C99 compiler with streaming preprocessor (`-E`, `-c`, `-O0..-O3`, `-g`, `-I`, `-D`, `-U`, `-ffreestanding`) and 11 demand-resolved pure-Dew `libc_*` modules.',
+            },
+            {
+              col1: 'dew check --prove [FILE ...]',
+              col2: 'dew (--prove)',
+              col3: 'Verifies first-class formal contracts via the trusted linear proof-tape checker (`proof_check.dew`) and promotes verified facts into the optimizer under `dew build --prove`.',
             },
             {
               col1: 'dewbug <binary>',
@@ -510,8 +530,8 @@ fn total_area(shapes: &Array<Shape>) -> U32 {
         id: 'impl-decorators',
         heading: 'Zero-vtable `#impl(...)` methods & generic constraints',
         paragraphs: [
-          'Instead of trait objects or vtables, Dew uses `#impl(<class>)` decorators on concrete type-namespaced methods (`fn Type::name`) paired with monomorphized type-variable constraints like `<T: ord>` and `<K: eq + hash>`. Every class accepts value (`T`) or borrowed (`&T`) parameters (except `default`), automatically coerces `T` ↔ `&T`, and inlines + SROAs away on native targets.',
-          'Built-in integers, floats, and `Bool` satisfy their natural capabilities out of the box (with `String` and `StrView` implemented in `stdlib/bytes.dew`), and `stdlib/sort.dew` provides `Array::sort<T: ord>`, `Array::is_sorted<T: ord>`, and `Array::binary_search<T: ord>`.',
+          'Instead of trait objects or vtables, Dew uses `#impl(<class>)` decorators (`eq`, `ord`, `hash`, `default`, `and`, `or`, `logical_and`, `logical_or`, `add`, `sub`, `mul`, `div`, `rem`, `neg`) on concrete type-namespaced methods (`fn Type::name`) paired with monomorphized type-variable constraints like `<T: ord>` and `<K: eq + hash>`. Every class accepts value (`T`) or borrowed (`&T`) parameters (except `default`), automatically coerces `T` ↔ `&T`, and inlines + SROAs away on native targets.',
+          'Built-in integers, floats, and `Bool` satisfy their natural capabilities out of the box (with `String` and `StrView` implemented in `stdlib/bytes.dew`), and `stdlib/sort.dew` provides `Array::sort<T: ord>`, `Array::is_sorted<T: ord>`, and `Array::binary_search<T: ord>`. Formal verification uses first-class contextual keywords (`requires`, `returns`, `invariant`, `decreases`, `prove`, `proof`) rather than `#` decorators.',
         ],
         code: {
           filename: 'impl_sort.dew',
@@ -1172,12 +1192,148 @@ console.log(formatted.text);`,
     ],
   },
   {
+    slug: 'formal-verification',
+    group: 'Language Guide',
+    title: 'Formal Verification (`--prove`)',
+    shortTitle: 'Formal Verification',
+    lead: 'Write first-class preconditions, postconditions, loop invariants, termination measures, and standalone proof units directly in Dew—checked by a trusted linear proof-tape kernel only when `--prove` is passed, with zero overhead otherwise.',
+    sections: [
+      {
+        id: 'overview',
+        heading: 'First-class proof statements',
+        paragraphs: [
+          'Formal verification in Dew uses contextual keywords (zero `#` decorators and zero `result` keyword). Without `--prove`, proof statements are lex-validated and skipped with zero compile-time, RSS, or codegen impact. Passing `--prove` (`dew check --prove` or `dew build --prove`) lowers proof statements into a parallel `proof_side` side-table, synthesizes a flat 4-word `PROOF_TAPE`, and replays every step through the small, non-recursive linear kernel `proof_check.dew`.',
+          'Any unclosed proof obligation aborts compilation before code emission with exit code `4`.',
+        ],
+        table: {
+          headers: ['Form', 'Placement', 'Purpose'],
+          rows: [
+            {
+              col1: 'requires <pure Bool>',
+              col2: 'Function header',
+              col3: 'Precondition checked at callers and assumed inside the callee body.',
+            },
+            {
+              col1: 'returns(r => <pure Bool>)',
+              col2: 'Function header',
+              col3: 'Postcondition naming the return value `r`; flows verified facts onto every caller’s `OP_CALL`.',
+            },
+            {
+              col1: 'invariant <pure Bool>',
+              col2: 'Loop body top',
+              col3: 'Loop invariant proved by base case and inductive preservation (`proof_induct.dew`).',
+            },
+            {
+              col1: 'decreases <pure Int>',
+              col2: 'Function / loop header',
+              col3: 'Integer termination measure strictly decreasing toward zero.',
+            },
+            {
+              col1: 'prove / assume / proof { ... }',
+              col2: 'Inline body',
+              col3: 'Inline obligations, local assumptions, and ghost proof blocks (plus `forall`, `old`, and `by bmc(N)`).',
+            },
+            {
+              col1: 'spec fn / lemma / proof "..."',
+              col2: 'Top-level',
+              col3: 'Specification helpers, reusable lemmas, and standalone proof units.',
+            },
+          ],
+        },
+      },
+      {
+        id: 'example',
+        heading: 'Contracts & optimizer fact promotion',
+        paragraphs: [
+          'Once `proof_check.dew` verifies all obligations, `proof_opt_bridge.dew` commits the proven intervals, signed bounds, known-bits, array lengths, and enum payload facts into Dewdrop’s optimizer whenever optimization is enabled—statically eliminating redundant bounds, guard, and division-by-zero checks.',
+        ],
+        code: {
+          filename: 'verified_clamp.dew',
+          source: `fn clamp_u32(x: U32, lo: U32, hi: U32) -> U32 {
+    requires lo <= hi
+    returns(res => res >= lo && res <= hi)
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+proof "clamp keeps result inside [lo, hi]" {
+    let v = clamp_u32(100u32, 10u32, 50u32)
+    prove v >= 10u32 && v <= 50u32
+}`,
+        },
+      },
+      {
+        id: 'commands',
+        heading: 'CLI & VS Code proof commands',
+        code: {
+          filename: 'prove.sh',
+          lang: 'sh',
+          source: `# Verify contracts without emitting a binary (exits 4 on unclosed obligations)
+dew check --prove src/main.dew
+
+# Verify contracts and build with optimizer fact promotion
+dew build --opt=release --prove -o build/app src/main.dew`,
+        },
+        callout: {
+          title: 'VS Code integration',
+          body: 'The Dewdrop VS Code extension exposes `Dewdrop: Only Perform Proofs`, `Dewdrop: Build with Proofs`, and `Dewdrop: Build and Optimize with Proofs` right from the command palette and editor toolbar.',
+        },
+      },
+    ],
+  },
+  {
+    slug: 'c99-compiler',
+    group: 'Standard Library & Targets',
+    title: 'C99 Frontend & Pure-Dew libc (`dew cc`)',
+    shortTitle: 'C99 (`dew cc`)',
+    lead: 'Compile C99 translation units—and mixed `.c` + `.dew` programs—directly into Dewdrop’s 7-word SSA tape with zero AST, a streaming C99 preprocessor, 22 bundled headers, and 11 demand-resolved pure-Dew `libc_*` modules.',
+    sections: [
+      {
+        id: 'usage',
+        heading: 'Compiling C99 with `dew cc`',
+        paragraphs: [
+          '`dew cc` runs Dewdrop’s streaming zero-AST C99 preprocessor (`tooling/common/c_pp.dew`) and direct-to-SSA C99 parser (`self_host/10_frontend/c_*.dew`), feeding the exact same `mem2reg`, inliner, `VEC_PLAN` vectorizer, and native/Wasm backends as Dew. On Linux, `dew cc` produces static, zero-host-libc executables backed by Dewdrop’s pure-Dew `libc_*` modules.',
+        ],
+        code: {
+          filename: 'compile_c99.sh',
+          lang: 'sh',
+          source: `# Compile and link a C99 program (static zero-libc binary on Linux)
+dew cc -O3 -o hello hello.c
+
+# Preprocess only (-E) or emit an object file (-c)
+dew cc -E -Iinclude -DNDEBUG main.c
+dew cc -c -O2 -o util.o util.c
+
+# Cross-compile to AArch64, RV64, or WASI
+dew cc -O3 --target=aarch64 --os=linux -o hello-arm64 hello.c
+dew cc -O3 --target=wasm32-wasi -o hello.wasm hello.c
+
+# Freestanding C99 (skips automatic pure-Dew libc resolution)
+dew cc -c -ffreestanding -O2 -o kernel.o kernel.c`,
+        },
+      },
+      {
+        id: 'libc',
+        heading: 'Bundled headers & pure-Dew `libc_*` modules',
+        paragraphs: [
+          'Unless `-ffreestanding` is passed, `dew cc` resolves only the pure-Dew `libc_*` modules referenced by your program (`libc_ctype`, `libc_errno`, `libc_malloc`, `libc_math`, `libc_posix`, `libc_printf`, `libc_scanf`, `libc_stdio`, `libc_stdlib`, `libc_string`, `libc_time`) alongside 22 bundled C headers in `stdlib/libc/include/` (`stdio.h`, `stdlib.h`, `string.h`, `math.h`, `stdint.h`, `stdbool.h`, `time.h`, `unistd.h`, `fcntl.h`, `sys/stat.h`, etc.).',
+          '`dew build`, `dew run`, `dew compile`, and `dew check` also accept `.c` files alongside `.dew` files in the same compilation unit.',
+        ],
+      },
+    ],
+  },
+  {
     slug: 'stdlib',
     group: 'Standard Library & Targets',
     title: 'Standard Library Reference',
-    shortTitle: 'stdlib (63 modules)',
+    shortTitle: `stdlib (${STDLIB_MODULES.length} modules)`,
     monoLabel: true,
-    lead: 'Dewdrop includes 63 source modules for collections, packed byte buffers, `StrView`/UTF-8, SWAR/SIMD kernels, console I/O, files, CLI flags, networking, crypto, compression, JSON/YAML/TOML/CSV, ULP-gated math, atomics, and freestanding primitives. Select any module below or in the left sidebar to browse every type, constant, function, and parameter.',
+    lead: `Dewdrop includes ${STDLIB_MODULES.length} source modules (63 Dew stdlib modules plus 11 pure-Dew C99 \`libc_*\` modules for \`dew cc\`) covering collections, packed byte buffers, \`StrView\`/UTF-8, SWAR/SIMD kernels, console I/O, files, CLI flags, networking, crypto, compression, JSON/YAML/TOML/CSV, math, atomics, and freestanding primitives. Select any module below or in the left sidebar to browse every type, constant, function, and parameter.`,
     sections: [
       {
         id: 'usage',

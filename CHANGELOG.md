@@ -6,6 +6,32 @@ Dewdrop follows `0.x` pre-1.0 versioning: minor releases (`0.x.0`) may refine sy
 
 ---
 
+## [Unreleased]
+
+Major compiler, language, C99 frontend, formal verification, WebAssembly/ARM64 performance, and packaging release on `master`.
+
+### Highlights
+
+- **Native direct-to-SSA C99 frontend (`dew cc`), streaming preprocessor & pure-Dew libc (`#196`, `#198`, `#204`)**:
+  - Added a direct-to-SSA C99 frontend (`self_host/10_frontend/c_*.dew`), streaming zero-AST preprocessor (`tooling/common/c_pp.dew`), 22 bundled C headers (`stdlib/libc/include/`), and 11 demand-resolved pure-Dew `libc_*` modules (`stdlib/libc_*.dew`, growing the stdlib from `63 → 74` modules).
+  - Added `dew cc` (`-E`, `-c`, `-O0..-O3`, `-g`, `-I`, `-D`, `-U`, `-ffreestanding`, `--target`, `--os`, `--verify-ir`, `-o`) plus mixed `.c` + `.dew` compilation in `dew build`/`run`/`compile`/`check` and the `just check-c` verification suite.
+- **First-class `--prove` formal verification (`#206`)**:
+  - Added first-class proof statements (`requires`, `returns(t => ...)`, `invariant`, `decreases`, `prove`, `assume`, `proof { ... }`, `spec fn`, `lemma`, `proof "..."`, `forall`, `old`, `by bmc(N)`), lowered via temporary `OP_PROOF_*` (`630..639`) rows into a parallel `proof_side` table with zero overhead when `--prove` is omitted.
+  - Added the trusted linear proof-tape kernel verifier (`proof_check.dew`), abstract-domain prover (`proof_abstract.dew`), induction/termination prover (`proof_induct.dew`), shared `eval_semantics.dew` core (unified with `dewbug`'s `in_tape_reter.dew`), sandboxed W^X native JIT (`proof_jit.dew`), verified fact-to-optimizer bridge (`proof_opt_bridge.dew`), and 4 VS Code proof/build commands.
+- **100% compiled Dew CLI & release endpoints (`#199`)**:
+  - Replaced all non-CI Python CLI/release wrappers and helper scripts with 100% compiled native Dew binaries across Linux, macOS, and Windows archives (enforced by archive purity checks in `scripts/package_release.py`).
+- **Pure-SSA midend/backend split, Wasm & ARM64 performance (`#200`, `#201`, `#203`, `#204`, `#205`)**:
+  - Split monolithic tape rows into pure SSA primitives across x86-64, AArch64, RV64, and Wasm32 (`OP_MEM_LOAD`/`OP_MEM_STORE` direct operands, unpaired `OP_SELECT`, `OP_I32_ANDNOT`/`OP_I64_ANDNOT`, `mem2reg.dew`, Tape IR inlining, zero-flush folded memory ops, empty-block threading).
+  - Overhauled the WebAssembly backend and checked runtime (`wasm_opt.dew`, linear-scan fixed-home local coalescing, i32 pointer narrowing, hoisted loop slot probes, memory-0 fast paths, 64 KiB Wasm artifact buffer, `clz` scratch bins) for `2.9×` Node, `4.0×` Wago, and `7.5×` Wasmtime speedups.
+  - Added ARM64 NEON vectorization (64-bit IVs, `fcvtzs`/`fcvtzu` scalar & NEON lowering), unsigned constant multiply-high division, and buffered `fread`/`fwrite` libc speedups.
+- **Rich diagnostics, reliability sweeps & relicensing (`#195`, `#197`, `#198`, `#202`, `#207`)**:
+  - Added rich, specific diagnostics across both Dew and C99 frontends.
+  - Resolved 130+ verified bugs across two full-codebase audit sweeps (`#197` 8x review + expanded clobber detector, `#207` 10x review with 65 verified fixes across compiler, C99, stdlib, runtime, tooling, and `dewbug`).
+  - Relicensed Dewdrop to **MIT + NO CLAUDE License (`MITNC-1.0`)** (prior tagged releases remain under their original MIT terms).
+  - Refreshed the website with the Slate-Emerald elevation palette and hero flow field.
+
+---
+
 ## [0.4.0] — 2026-12-15
 
 Major language, standard library, compiler performance, and reliability release: `#impl(...)` capability decorators & generic stdlib collections, first-class `StrView`, `b'x'` byte character literals, unary `&T` borrow cutover, opaque methods-only stdlib newtypes, unified CLI flags (`-F` / `-D`), quadratic pass elimination, and 139+ verified audit fixes.

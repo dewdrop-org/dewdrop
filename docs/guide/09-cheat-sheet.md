@@ -7,9 +7,12 @@ A concise one-page reference for writing, compiling, and testing Dew.
 ## CLI Commands
 
 ```sh
-./dew build -o app main.dew lib.dew                # Compile & link executable (auto-resolves stdlib)
-./dew run main.dew -- --flag=val                   # Build (cached) & run with forwarded args
-./dew check main.dew                               # Type-check without emitting output
+dew build -o app main.dew lib.dew                # Compile & link executable (auto-resolves stdlib)
+dew run main.dew -- --flag=val                   # Build (cached) & run with forwarded args
+dew check main.dew                               # Type-check without emitting output
+dew check --prove main.dew                       # Run formal verification contracts (`--prove`, exit 4 on failure)
+dew build --opt=release --prove -o app main.dew  # Verify proofs + promote verified facts into optimizer
+dew cc -O3 -o hello hello.c                      # Compile C99 direct-to-SSA with pure-Dew libc (`-E`, `-c`, `-I`, `-D`, `-U`)
 ./dew main.dew lib.dew > app.o                     # Compile to native ELF object (host arch)
 ./dew < main.dew > app.o                           # Compile from seekable stdin (native only)
 ./dew --target=riscv64 main.dew > app-rv.o         # Cross-compile to RISC-V 64 (RV64GC + Zba/Zbb default)
@@ -38,8 +41,8 @@ A concise one-page reference for writing, compiling, and testing Dew.
 
 ./dew bench [--save base.json | --compare base.json]  # Run bench "..." { ... } blocks
 
-build/dewlink app.o -o app --os linux --target x86_64
-python3 scripts/link_wasm.py app.wasm app-wasi.wasm         # add --wasi2 for adapter-free WASI 0.2
+dewlink app.o -o app --os linux --target x86_64
+dewlink --target wasm32-wasi app.wasm -o app-wasi.wasm      # or --target wasm32-wasip2 for WASI 0.2
 wasmtime run -W multi-memory=y app-wasi.wasm
 ```
 
@@ -71,7 +74,7 @@ local fn helper(x: U32) -> U32 { x + 1u32 }        // File-private (`local` fn/c
 fn add(a: I32, b: I32) -> I32 { a + b }            // Free function (`a.add(b)` == `add(a, b)`)
 fn Vec2::scale(v: Vec2, k: U32) -> Vec2 { ... }    // Type-namespaced method (`v.scale(k)` / `Vec2::scale(v, k)`)
 #impl(ord)
-pub fn Vec2::cmp(a: &Vec2, b: &Vec2) -> I32 { ... } // Capability method (`eq|ord|hash|default|and|or|logical_and|logical_or`)
+pub fn Vec2::cmp(a: &Vec2, b: &Vec2) -> I32 { ... } // Capability (`eq|ord|hash|default|and|or|logical_and|logical_or|add|sub|mul|div|rem|neg`)
 fn sort<T: ord>(items: &Array<T>) -> U32 { ... }   // Constrained generic (`<K: eq + hash, V: default>`)
 fn safe_div(a: U32, b: U32) -> U32 {               // Top-of-body pure guards (trigger on true)
     guard b == 0 return 0                          // Or `guard b == 0 panic` (disallowed in freestanding;)
@@ -80,7 +83,9 @@ fn safe_div(a: U32, b: U32) -> U32 {               // Top-of-body pure guards (t
 pub fn main() -> U32 { 0 }                         // Exported entry (0 params)
 recursive fn fact(n: U32) -> U32 { ... }           // Opt-in recursion (checked depth)
 test "description" { assert(add(1, 2) == 3) }      // First-class test (skipped in normal builds)
-bench "name" { add(black_box(1), black_box(2)) }   // First-class benchmark (`./dew bench`)
+bench "name" { add(black_box(1), black_box(2)) }   // First-class benchmark (`dew bench`)
+proof "bound holds" { prove add(1, 2) == 3 }       // Formal verification unit (checked under `--prove`)
+spec fn spec_max(a: U32, b: U32) -> U32 { ... }    // Specification helper (`lemma`, `requires`, `returns(r => ...)`, `invariant`, `decreases`, `forall`, `old`, `by bmc(N)`)
 
 #feature(target == "wasm32-wasi" && mode != "off") // Guard next declaration or named field
 extern "std:wasi" { fn exit_app(s: U32) -> Unit = "proc_exit" }
@@ -160,4 +165,4 @@ pub opaque mut impl recursive enum match type is true false let var return
 if else while break continue for in const native record struct root fn
 extern export import callback ref null guard
 ```
-*(Contextual visibility modifier: `local` at the start of a top-level declaration.)*
+*(Contextual keywords: `local` at top-level declarations; `requires`, `returns`, `invariant`, `decreases`, `prove`, `assume`, `proof`, `spec`, `lemma`, `forall`, `old`, `by`, `bmc` for `--prove` formal verification.)*

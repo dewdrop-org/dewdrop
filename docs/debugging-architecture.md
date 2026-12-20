@@ -24,14 +24,14 @@ For user setup, VS Code configuration, and step-by-step walkthroughs, see the [D
 
 | Component | Path(s) | Responsibilities |
 | --- | --- | --- |
-| **`in_tape_reter`** | `dewbug/src/in_tape_reter.dew` | Direct-to-tape Pratt parser & stack interpreter (`Unit`/`Bool`/`U8`/`I32`/`U32`/`I64`/`U64`/`F32`/`F64`, casts, `.field`/`.0.1`, checked `[index]`, short-circuit `&&`/`||`, P9 caps, zero target calls). |
+| **`in_tape_reter` + shared semantics** | `dewbug/src/in_tape_reter.dew`, `self_host/00_schema/eval_semantics.dew` | Direct-to-tape Pratt parser & stack interpreter (`Unit`/`Bool`/`U8`/`I8`/`I16`/`U16`/`I32`/`U32`/`I64`/`U64`/`F16`/`F32`/`F64`, casts, `.field`/`.0.1`, checked `[index]`, short-circuit `&&`/`||`, P9 caps, zero target calls); scalar evaluation semantics are shared with `--prove` via `eval_semantics.dew`. |
 | **Binary & metadata decoders** | `dewbug/src/formats.dew` | 64-bit FNV-1a; `DEWSRC01`, `DEWCOL01`, `DEWTYP01`, `DEWDBG02`; bounds-checked ELF64 sections/build-ID/`.symtab`, Mach-O 64-bit `LC_SEGMENT_64`/`LC_UUID`, PE32+ COFF/`RSDS` GUID+age; unified `ll_bin_find_debug_section`. |
 | **Windows PDB / CodeView** | `dewbug/src/pdb.dew` | Pure-Dew Microsoft MSF 7.00 SuperBlock & Stream Directory reader, Stream 1 GUID+age verifier, DBI Stream 3 scanner, CodeView `S_GPROC32`/`S_LPROC32` + `DEBUG_S_LINES` C13 decoder. |
-| **DWARF 5 decoder & unwinder** | `dewbug/src/dwarf.dew` | Zero-scratch LEB128; `.debug_line` (DWARF 4 & 5, 32/64-bit), `.debug_abbrev` + `.debug_info` (subprograms, bindings, scopes, `DW_TAG_inlined_subroutine`, types), `.debug_rnglists`, `.debug_loclists` (`DW_OP_reg*`, `DW_OP_breg*`, `DW_OP_fbreg`, `DW_OP_implicit_value`, `DW_OP_constu`/`DW_OP_stack_value`, `DW_OP_piece`), `.debug_frame` CIE/FDE CFA unwinding. |
+| **DWARF 5 decoder & unwinder** | `dewbug/src/dwarf.dew` | Zero-scratch LEB128; `.debug_line` (DWARF 4 & 5, 32/64-bit), `.debug_abbrev` + `.debug_info` (subprograms with nested `DW_TAG_subprogram` save/restore, bindings, scopes, `DW_TAG_inlined_subroutine`, types), `.debug_rnglists`, `.debug_loclists` (`DW_OP_reg*`, `DW_OP_breg*`, `DW_OP_fbreg`, `DW_OP_implicit_value`, `DW_OP_constu`/`DW_OP_stack_value`, `DW_OP_piece`), `.debug_frame` CIE/FDE CFA unwinding. |
 | **Checked-runtime inspector** | `dewbug/src/runtime.dew` | `dd_debug_descriptor_v1` (`DEWRT001` v1 + CRC-32 layout fingerprint) validation, activation context resolution (`context(tid, cfa)`), generational scratch/arena slot & handle validation, batched checked-array pages (`MAX_PAGE = 256`), seqlock task snapshots & 128-entry joined history ring, cycle limits (`MAX_DEPTH = 32`). |
-| **DAP framing & session core** | `dewbug/src/protocol.dew`, `dewbug/src/dap_server.dew`, `dewbug/src/dap_features.dew` | Bounded `Content-Length` framing (`MAX_PACKET = 1 MiB` rejected before reading payload), `stdlib/json.dew` envelope validation, stop-epoch handles (`MAX_HANDLES = 8,192`), `hit_filter` (`N`, `>=N`, `%N`), 0/1-based coordinates, all 71 runtime trap messages, stdio DAP server. |
+| **DAP framing & session core** | `dewbug/src/protocol.dew`, `dewbug/src/dap_server.dew`, `dewbug/src/dap_features.dew` | Bounded `Content-Length` framing (`MAX_PACKET = 1 MiB` rejected before reading payload), `stdlib/json.dew` envelope validation, stop-epoch handles (`MAX_HANDLES = 8,192`, invalidated automatically on wait error or inferior exit), `hit_filter` (`N`, `>=N`, `%N`), 0/1-based coordinates, all 71 runtime trap messages, stdio DAP server. |
 | **Target-backend boundary** | `dewbug/src/target_backend.dew`, `dewbug/src/ptrace.dew` | Narrow `tb_*` interface isolating `dap_server.dew`/`dap_features.dew` from OS/arch branching; switches cleanly between live host (`-Ddebugger_host=true`) and pure in-memory mock (`-Ddebugger_host!=true`, used by native & Wasm self-tests). |
-| **Native OS host adapters** | `dewbug/native/{ptrace_host.dew,linux_ptrace.S,macos_mach_host.dew,windows_debug_host.dew,windows_debug_abi.S,kernel32_debug.def}` | Opt-in freestanding process-control adapters linked only with `--debugger-host` (zero byte impact on default builds): Linux (`fork`/`ptrace`/`wait4`/`process_vm_readv`), macOS (`libSystem` `posix_spawn` + Mach `task_for_pid`/`mach_vm_*`/`thread_get_state`), Windows (`KERNEL32.dll` `CreateProcessW`/`WaitForDebugEvent`/`ReadProcessMemory`/`GetThreadContext`). |
+| **Native OS host adapters** | `dewbug/native/{ptrace_host.dew,linux_ptrace.S,macos_mach_host.dew,windows_debug_host.dew,windows_debug_abi.S,kernel32_debug.def}` | Opt-in freestanding process-control adapters linked only with `--debugger-host` (zero byte impact on default builds): Linux (`fork`/`ptrace`/`wait4`/`process_vm_readv` with aliasing-safe `SYS_dup3` stdio redirection), macOS (`libSystem` `posix_spawn` + Mach `task_for_pid`/`mach_vm_*` restoring exact per-page protections/`thread_get_state`), Windows (`KERNEL32.dll` `CreateProcessW`/`WaitForDebugEvent`/`ReadProcessMemory`/`GetThreadContext`). |
 | **Offline Wasm API** | `dewbug/src/wasm_api.dew` | `wasm32-js` / `wasm32-wasi` exports (`dewbug.wasm` / `dewbug.mjs`) exposing `in_tape_reter`, DAP frame parsing, `DEWDBG02`/`DEWSRC01`/`PDB` decoders, and DWARF 4/5 Wasm line decoding. |
 
 ---
@@ -68,7 +68,7 @@ Never silently alter a wire format or runtime layout without bumping its magic/v
 
 ### 4.1 Native Debug Side-Table (`DEWDBG02` in `.dew.debug`)
 
-Emitted by `self_host/30_backends/native_debug.dew` and materialized into DWARF 5 / Mach-O dSYM / CodeView PDB by `tooling/cli/dwarf_elf.dew`, `tooling/cli/dwarf_obj.dew`, `scripts/dwarf_elf.py`, `scripts/dwarf_macho.py`, and `scripts/codeview.py` (then excluded from the linked executable).
+Emitted by `self_host/30_backends/native_debug.dew` and materialized into DWARF 5 / Mach-O dSYM / CodeView PDB by the primary pure-Dew materializers (`tooling/cli/dwarf_elf.dew`, `tooling/cli/dwarf_obj.dew`, `tooling/cli/link_desktop_debug.dew`, `tooling/cli/wasm_debug.dew`) and CI/reference helpers (`scripts/dwarf_elf.py`, `scripts/codeview.py`), then excluded from the linked executable.
 
 - Header: 8-byte magic `DEWDBG02` + 1-byte profile (`bits 0..1`: `none`/`line`/`full`; `bit 3`: `runtime_inspection`).
 - Words are little-endian `U32`; strings are `U32` byte length + UTF-8 bytes; file indices are 0-based; lines/columns are 1-based; code addresses are `.text` offsets (end exclusive).
@@ -168,9 +168,9 @@ Every parser, metadata reader, runtime inspector, expression evaluator, and DAP 
 | Checked runtime (`runtime.dew`) | Array page / value recursion depth / live tasks / joined history | `256` items / depth `32` / `896` live / `128` history |
 | Metadata decoders (`formats.dew`, `dwarf_elf.py`, `dew_debug_types.py`) | `DEWDBG02` / `DEWTYP01` / `DEWSRC01` / types / aggregate decode | `16 MiB` / `4,096` types / depth `128` / `4,096` nodes |
 
-### 7.2 Recorded Compiler & Runtime Overhead Baseline (Linux x86-64)
+### 7.2 Recorded Compiler & Runtime Overhead Baseline (Linux x86-64, Historical Snapshot)
 
-Measured on the full self-hosted compiler (`self_host/`, `linux-x86_64`, AMD Ryzen 7 8845HS, `scripts/measure_process.c`):
+Measured on the pre-v0.5 self-hosted compiler (`self_host/`, `linux-x86_64`, AMD Ryzen 7 8845HS, `scripts/measure_process.c`):
 
 | Build Mode | Compile Wall Median | Wall Ratio | Peak RSS Median | `.text` Bytes | Linked `.debug_*` Bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -191,7 +191,7 @@ Measured on the full self-hosted compiler (`self_host/`, `linux-x86_64`, AMD Ryz
 Always attribute bugs to the responsible layer before editing:
 1. **Compiler front/mid-end (`self_host/`):** `OP_DEBUG` emission, parallel debug side-table (`self_host/00_schema/debug_tape.dew`, `debug_side_remap`), source spans, lexical scopes, `BUILD-04`.
 2. **Debug emitter (`self_host/30_backends/native_debug.dew`, `self_host/30_backends/native_debug_types.dew`, `self_host/30_backends/scalar_wasm.dew`):** `DEWDBG02` / `DEWTYP01` / Wasm custom-section encoding.
-3. **Materializer & linker (`tooling/cli/dwarf_*.dew`, `tooling/cli/wasm_debug.dew`, `scripts/dwarf_*.py`, `scripts/codeview.py`, `scripts/wasm_debug.py`, `scripts/build_debug.py`):** DWARF 5 / Mach-O dSYM / CodeView PDB / split symbols.
+3. **Materializer & linker (`tooling/cli/dwarf_*.dew`, `tooling/cli/link_desktop_debug.dew`, `tooling/cli/wasm_debug.dew`, `scripts/dwarf_elf.py`, `scripts/codeview.py`, `scripts/wasm_debug.py`):** DWARF 5 / Mach-O dSYM / CodeView PDB / split symbols.
 4. **Checked runtime ABI (`runtime/checked/`, `scripts/debug_runtime_layout.py`):** `DEWRT001`, fault hook, task seqlock registry.
 5. **Debugger core & hosts (`dewbug/src/`, `dewbug/native/`):** `in_tape_reter`, decoders, DAP server, `tb_*` OS hosts.
 6. **VS Code extension (`editors/vscode/`):** native `dew build` task + `dewbug` DAP launch + `Dew Tasks` view.

@@ -190,8 +190,10 @@ offline example.
 | --- | --- |
 | **Build & run (cached)** | `dew run hello.dew` *(auto-resolves stdlib modules; pass `--` to forward program args)* |
 | **Build native / WASI / JS** | `dew build -o hello hello.dew` / `dew build --target=wasm-js -o dist/app app.dew` |
+| **Compile C99 (`dew cc`)** | `dew cc -O3 -o hello hello.c` *(direct-to-SSA C99 frontend + streaming preprocessor + pure-Dew libc)* |
+| **Formal verification** | `dew check --prove hello.dew` / `dew build --prove -o hello hello.dew` *(see [docs/formal-verification.md](docs/formal-verification.md))* |
 | **Type-check only** | `dew check hello.dew` |
-| **Format code** | `dew fmt hello.dew` *(add `--check` for CI; macOS and Windows archives use Node.js for the bundled Wasm formatter)* |
+| **Format code** | `dew fmt hello.dew` *(native compiled binary on Linux, macOS, and Windows; add `--check` for CI)* |
 | **Run tests** | `dew test` *(auto-discovers `src/**/*.dew` and `tests/**/*.dew`)* |
 | **Run benchmarks** | `dew bench` *(runs `bench "..." { ... }` blocks with `black_box`)* |
 | **Debug natively** | `dew debug` *(launches the 100% self-hosted zero-libc `dewbug` DAP debugger)* |
@@ -207,6 +209,8 @@ Other standalone binaries shipped with the toolchain include `dewlink` (linker w
 
 - **[Full Getting Started & Project Workflow](docs/guide/01-getting-started.md)** — multi-file packages, writing files, and compiler options
 - **[A Tour of Dew](docs/guide/02-language-tour.md)** — syntax, strict numeric typing, control flow, and `#feature` flags
-- **[Standard Library Handbook](docs/guide/05-stdlib-handbook.md)** — all 58 stdlib modules (console I/O, CLI flags, collections, streams, FS, TCP/UDP, TLS, JSON/YAML/TOML/CSV, crypto, compression, ULP-gated math, atomics/locks, HTTP)
+- **[Standard Library Handbook](docs/guide/05-stdlib-handbook.md)** — all 74 stdlib modules (console I/O, CLI flags, collections, streams, FS, TCP/UDP, TLS, JSON/YAML/TOML/CSV, crypto, compression, math, atomics/locks, HTTP, and 11 pure-Dew C99 `libc_*` modules)
+- **[C99 Frontend (`dew cc`)](docs/c99.md)** — compiling C99 and mixed `.c` + `.dew` programs direct-to-SSA with pure-Dew libc
+- **[Formal Verification (`--prove`)](docs/formal-verification.md)** — first-class contracts, proof-tape verification, and optimizer fact promotion
 - **[Quick Reference & Cheat Sheet](docs/guide/09-cheat-sheet.md)** — everything on one page
 - **[Complete Documentation Hub](docs/README.md)** — guides, debugging, language spec, and internals

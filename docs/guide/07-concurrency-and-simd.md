@@ -158,12 +158,12 @@ test "SIMD F32x4 lanes" {
 
 Even when you write plain scalar Dew loops, the self-hosted compiler's target-independent SSA passes (`range_proofs.dew`, `loop_rewrites.dew`, `loop_vector_reduction.dew`, `byte_reduction.dew`, `native_ssa_opt.dew`) and unified mid-end `VEC_PLAN` vectorizer (`vec_loop_plan.dew`, `vec_idioms.dew`; see [`docs/internals/vec-plan-ir.md`](../internals/vec-plan-ir.md)) run across **all four target ISAs** (`x86_64`, `aarch64`, `riscv64`, and `wasm32`):
 
-1. **Counted loop unrolling & shared SSA loop opts:** Unit-step loops with small statically known trip counts unroll on the SSA tape, while guards, bounds checks, LICM/IVSR, and loop-invariant address calculations hoist out of loops across x86-64, AArch64, RV64, and Wasm32.
+1. **Counted loop unrolling & shared pure-SSA loop opts:** Unit-step loops with small statically known trip counts unroll on the SSA tape, while `mem2reg.dew`, direct-operand `OP_MEM_LOAD`/`OP_MEM_STORE`, guards, bounds checks, LICM/IVSR, loop-invariant address calculations, and `--prove`-verified facts (`proof_opt_bridge.dew`) hoist and eliminate checks across x86-64, AArch64, RV64, and Wasm32.
 2. **Unified 4-ISA `VEC_PLAN` auto-vectorization (strictly backend-isolated thin emitters):**
-   - **x86-64 (`x86_vec_emit.dew`, `native_map.dew`):** 256-bit AVX2/FMA/BMI (with 128-bit SSE2 fallback) `VEC_PLAN` lowering enabled by default (x86-64-v3).
-   - **AArch64 (`aarch64_vec_emit.dew`):** 128-bit NEON+FMA `VEC_PLAN` lowering alongside the 4-phase backward AArch64 emitter (`aarch64_backward.dew`).
+   - **x86-64 (`x86_vec_emit.dew`, `native_map.dew`):** 256-bit AVX2/FMA/BMI (with 128-bit SSE2 fallback) `VEC_PLAN` lowering enabled by default (x86-64-v3), including raw-pointer C99/unsafe loops (`VSTREAM_FLAG_RAW_PTR`).
+   - **AArch64 (`aarch64_vec_emit.dew`):** 128-bit NEON+FMA `VEC_PLAN` lowering (including 64-bit induction variables and saturating `fcvtzs v.2d + xtn`) alongside the 4-phase backward AArch64 emitter (`aarch64_backward.dew`).
    - **RV64 (`rv64_vec_emit.dew`):** Scalar RV64GC + Zba/Zbb by default so non-vector hardware (like StarFive VisionFive 2) executes cleanly; pass **`--rvv`** to enable VLEN-agnostic RVV 1.0 `VEC_PLAN` lowering alongside the 4-phase backward RV64 emitter (`rv64_backward.dew`).
-   - **Wasm32 (`wasm_vec_emit.dew`):** 128-bit WebAssembly `v128` SIMD `VEC_PLAN` lowering over checked linear memory (disable with `--no-simd` or `--no-simd`).
+   - **Wasm32 (`wasm_vec_emit.dew`, `wasm_opt.dew`):** 128-bit WebAssembly `v128` SIMD `VEC_PLAN` lowering over checked linear memory paired with hoisted loop slot probes, i32 pointer narrowing, and linear-scan local coalescing (disable SIMD with `--no-simd`).
 3. **Automatic SIMD byte reductions & packed byte kernels:** Zero-based loops that accumulate a `U8` **sum**, **AND**, **OR**, or **XOR** over an immutable `String` lower to a vectorized 128-bit SIMD loop plus a checked scalar remainder on native and Wasm, and stdlib byte/UTF-8 operations run on freestanding SWAR/SIMD kernels backed by 64-byte-aligned packed `Array<U8>` buffers with 64 bytes of zeroed slack.
 
 ```dew

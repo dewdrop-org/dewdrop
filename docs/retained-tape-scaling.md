@@ -1,5 +1,7 @@
 # Retained-tape scaling
 
+> **Historical snapshot:** `scripts/benchmark_retained_tapes.py` was retired in PR #199 as part of removing non-CI Python scripts; the checked-in raw JSON datasets under `docs/benchmarks/` remain preserved below. For live compile-time and peak-RSS measurements on the current 98-file self-hosted compiler, run `just check-compile-budget` or `build/dewdrop-dew --time-passes`.
+
 Measured 2026-11-30 with the Dew-written native compiler from commit
 `152a88f987f951500fd6f415f78bd0323d4d6bdb`. The compiler binary SHA-256 was
 `fe3f0b57f6e484e05c60c52e0674722f3efa87a71d599f266900847987b51e94`.
@@ -95,7 +97,9 @@ multiplier than Wasm at the endpoint.
 This is a clean bill for the existing pair-mask/halfword retained-tape packing.
 No packing or emitted-byte change is warranted by these measurements.
 
-## Full compiler self-build, 2026-12-02
+## Full compiler self-build, 2026-12-02 (historical 40-file snapshot)
+
+*(Note: `self_host/` has since grown to 98 files across `00_schema/`..`40_driver/`, including the C99 frontend and `--prove` formal verifier; run `just check-compile-budget` for current self-build measurements.)*
 
 Local master `5f95c2be` had 703,466 bytes of self-host source across 40
 files. The tape and dead-code changes through `e920e4f` brought that to

@@ -131,7 +131,7 @@ Node kinds `1..11` intentionally preserve exact numerical compatibility with the
 | `13` | `VEC_PLAN_REDUCE` | Update loop accumulator `accs[acc_idx]` and specify epilogue horizontal fold (for fused FMA `VEC_RED_DOT`, `a2 = x_vreg \| (y_vreg << 8)`) | `dst = acc_idx`, `a1 = red_kind \| (red_flags << 8) \| (elem_scale << 16) \| (is_fp << 20)`, `a2 = val_vreg \| (aux_vreg << 8)` |
 | `14` | `VEC_PLAN_BLEND` | General typed lane select (`mask ? true_v : false_v`; `mask` must be produced by `VEC_PLAN_CMP` at matching element scale) | `dst = vreg`, `a1 = mask_vreg \| (elem_scale << 16) \| (is_fp << 20)`, `a2 = false_vreg \| (true_vreg << 8)` |
 | `15` | `VEC_PLAN_SHUFFLE` | *(reserved)* Fixed-pattern lane permutation / unpack / interleave / rotate | `dst = vreg`, `a1 = shuf_kind \| (imm << 8) \| (elem_scale << 16)`, `a2 = lhs_vreg \| (rhs_vreg << 8)` |
-| `16` | `VEC_PLAN_CAST` | Lane conversion (`VEC_CAST_U32_TO_F64=1`, `I32_TO_F64=2`, `F32_TO_F64=3`, `F64_TO_F32=4`, `ZEXT_U8_U32=5`, `ZEXT_U32_U64=6`, `SEXT_I32_I64=7`, `TRUNC_64_32=8`, `BITCAST=9`) | `dst = vreg`, `a1 = cast_kind`, `a2 = src_vreg` |
+| `16` | `VEC_PLAN_CAST` | Lane conversion (`VEC_CAST_U32_TO_F64=1`, `I32_TO_F64=2`, `F32_TO_F64=3`, `F64_TO_F32=4`, `ZEXT_U8_U32=5`, `ZEXT_U32_U64=6`, `SEXT_I32_I64=7`, `TRUNC_64_32=8`, `BITCAST=9`, `F64_TO_I32_SAT=10` for AArch64 `fcvtzs v.2d + xtn v.2s`) | `dst = vreg`, `a1 = cast_kind`, `a2 = src_vreg` |
 | `17` | `VEC_PLAN_IOTA` | Induction lane vector `[ind, ind+step, ind+2*step, ...]` bumped by `lanes * step` per vector iteration | `dst = vreg`, `a1 = ind_idx \| (elem_scale << 16)`, `a2 = step` |
 | `18` | `VEC_PLAN_CMP` | General typed vector comparison producing lane mask (`VEC_CMP_EQ=0`, `NE=1`, `LT_S=2`, `LT_U=3`, `LE_S=4`, `LE_U=5`, `GT_S=6`, `GT_U=7`, `GE_S=8`, `GE_U=9`) | `dst = mask_vreg`, `a1 = cmp_pred \| (elem_scale << 8) \| (is_fp << 12)`, `a2 = lhs_vreg \| (rhs_vreg << 8)` |
 | `19` | `VEC_PLAN_GATHER` | Indexed gather load `stream[idx_vreg]` (only legal when `target_profile_has_gather(prof)`) | `dst = vreg`, `a1 = sid \| (elem_scale << 8)`, `a2 = idx_vreg \| (idx_scale << 8)` |
@@ -140,7 +140,7 @@ Node kinds `1..11` intentionally preserve exact numerical compatibility with the
 
 ### Canonical Reduction Kinds (`VEC_RED_*`) and Flags
 
-- `VEC_RED_ADD = 1`, `VEC_RED_XOR = 2`, `VEC_RED_AND = 3`, `VEC_RED_OR = 4`, `VEC_RED_MIN_S = 5`, `VEC_RED_MIN_U = 6`, `VEC_RED_MAX_S = 7`, `VEC_RED_MAX_U = 8`, `VEC_RED_FMIN = 9`, `VEC_RED_FMAX = 10`, `VEC_RED_COUNT = 11`, `VEC_RED_DOT = 12`.
+- `VEC_RED_ADD = 1`, `VEC_RED_XOR = 2`, `VEC_RED_AND = 3`, `VEC_RED_OR = 4`, `VEC_RED_MIN_S = 5`, `VEC_RED_MIN_U = 6`, `VEC_RED_MAX_S = 7`, `VEC_RED_MAX_U = 8`, `VEC_RED_FMIN = 9`, `VEC_RED_FMAX = 10`, `VEC_RED_COUNT = 11`, `VEC_RED_DOT = 12`, `VEC_RED_IDX_SUM = 13`, `VEC_RED_SUB = 14`, `VEC_RED_DOT_SUB = 15`.
 - `VEC_RED_FLAG_ORDERED = 1`: **Required for IEEE-754 `F32`/`F64` additions** unless explicit fast-math is ever introduced (Dewdrop enforces bit-exact IEEE-754 left-to-right addition semantics!). Backends must preserve lane-order accumulation (`acc = (((acc + v[0]) + v[1]) + v[2]) + v[3]`) rather than reassociating across iterations.
 - `VEC_RED_FLAG_WIDEN = 2`: Accumulation width exceeds element load width (e.g., `U8 -> U32` byte sum or `U32 -> U64` weighted sum).
 
@@ -168,7 +168,9 @@ Per-Plan Record at `plan_off` (24-word fixed header + 5 flat sub-tables):
   +5  : flags            (bit 0: signed_cmp, bit 1: inclusive_le, bit 2: is_fp,
                           bit 3: reentrant_dispatch, bit 4: has_secondary_ind,
                           bit 5: has_pred_diamond, bit 6: needs_alias_check,
-                          bit 7: vla_target, bit 8: validated)
+                          bit 7: vla_target, bit 8: validated,
+                          bit 9 (512): VPLAN_FLAG_FP_PARALLEL_DAG,
+                          bit 10 (1024): VPLAN_FLAG_LIM_SUB)
   +6  : idx_phi          (primary induction OP_PHI row)
   +7  : idx_upd          (primary induction update row `idx + step`)
   +8  : lim_row          (loop-invariant trip limit SSA row)
@@ -197,7 +199,7 @@ Per-Plan Record at `plan_off` (24-word fixed header + 5 flat sub-tables):
    - `+2`: `disp_min` (minimum biased displacement across all accesses on this stream; `bias = 65536`)
    - `+3`: `disp_max` (maximum biased displacement across all accesses on this stream)
    - `+4`: `elem_scale` (`0`=U8, `1`=U16, `2`=32-bit, `3`=64-bit)
-   - `+5`: `stream_flags` (`bit 0` = read, `bit 1` = write, `bit 2` = view, `bit 3` = proven_disjoint, `bit 4` = gather_indexed)
+   - `+5`: `stream_flags` (`bit 0` = read, `bit 1` = write, `bit 2` = view, `bit 3` = proven_disjoint, `bit 4` = gather_indexed, `bit 5 (32)` = `VSTREAM_FLAG_RAW_PTR` for non-volatile raw-pointer `OP_MEM_LOAD`/`OP_MEM_STORE` streams)
    - `+6`: `first_call_row` (representative `OP_RUNTIME_CALL` row so native emitters can look up hoisted probe `pi` via `actions` in $O(1)$)
    - `+7`: `stride_elems` (element stride per primary step, usually `1`; `0` for indexed gather)
 
@@ -242,11 +244,11 @@ A loop `[hdr, lb]` is legal for mid-end `VEC_PLAN` generation if and only if **a
    - Body non-debug row count `<= VPLAN_MAX_BODY_ROWS` (`160` for generic DAGs, bounded per family).
 3. **Header condition:**
    - Single header `OP_BRANCH` whose true edge enters `body` (`body < lb`) and false edge jumps to `exit_row > lb`.
-   - Condition is `idx_phi < lim` (`OP_I32_LT_U`, `OP_I32_LT_S`) or `idx_phi <= lim` (`OP_I32_LE_U`, `OP_I32_LE_S`) where `lim` is loop-invariant (constant, param, pre-`hdr` SSA row, or invariant header phi).
+   - Condition is `idx_phi < lim` or `idx_phi <= lim` (`OP_I32_LT_U/S`, `OP_I32_LE_U/S`, plus 64-bit `OP_I64_LT_U/S`, `OP_I64_LE_U/S` for `TY_U64`/`I64`/`USIZE64`/`ISIZE64` inductions on AArch64 NEON) where `lim` is loop-invariant (constant, param, pre-`hdr` SSA row, or invariant header phi).
    - Primary induction `idx_phi` is updated exclusively by `idx_phi + step` (constant `step > 0`, unit step `1` for generic maps/reductions).
 4. **Effect purity & trap safety:**
-   - No `OP_CALL`, `OP_RETURN`, `OP_TRAP`, `OP_UNREACHABLE`, explicit `OP_GUARD_*`, integer `DIV`/`REM` (which can trap on zero/overflow), raw `OP_NATIVE_EFFECT_*`, `OP_OBJECT_ALLOC`, `OP_SCRATCH_*`, or `OP_MATCH_TABLE` inside the loop body.
-   - All memory accesses are checked `OP_RUNTIME_CALL` array/view `GET`/`SET` operations whose index expressions are affine functions `base_row + idx_phi + disp` (with `|disp| <= 65535`) or (for `VEC_PLAN_GATHER`) a loaded index vector.
+   - No `OP_CALL` (except cold-path hit calls in `VPK_SKIP_SCAN` on x86-64/AArch64), `OP_RETURN`, `OP_TRAP`, `OP_UNREACHABLE`, explicit `OP_GUARD_*`, integer `DIV`/`REM` (which can trap on zero/overflow), volatile/atomic `OP_NATIVE_EFFECT_*`, `OP_OBJECT_ALLOC`, `OP_SCRATCH_*`, or `OP_MATCH_TABLE` inside the loop body.
+   - Memory accesses are either checked `OP_RUNTIME_CALL` array/view `GET`/`SET` operations or non-volatile raw-pointer `OP_MEM_LOAD`/`OP_MEM_STORE` operations (`VSTREAM_FLAG_RAW_PTR`, supported in `MAP_DAG`, `REDUCE_DAG`, `PRED_REDUCE`, `PRED_MAP`, `OUTER_GEMM`, and `SKIP_SCAN` with `OP_ADDR_STATIC`/`OP_STACK_ALLOCA` disjointness or runtime overlap guards), whose index expressions are affine functions `base_row + idx_phi + disp` (with `|disp| <= 65535`) or (for `VEC_PLAN_GATHER`) a loaded index vector.
    - **Pre-loop bounds check contract (contiguous streams):** Every non-gather stream `(owner, base, disp_min, disp_max)` must be bounds-checked in the vector preheader for the full range `[base + i_start + disp_min, base + i_vec_end - 1 + disp_max] < owner.len` (with overflow checks on `base + i + disp`) before entering the vector loop. If any preheader check fails, control branches straight to the original scalar loop so checked bounds traps fire at the **exact** first out-of-bounds scalar iteration!
    - **Per-iteration gather bounds check contract (`VEC_PLAN_GATHER`):** Because gathered indices come from `idx_vreg` and are data-dependent, backends MUST emit an in-loop vector bounds check `all_lanes(idx_vreg <_u stream.len)` BEFORE executing the hardware gather instruction (`vpgatherdd`/`vpgatherdq` on AVX2, `vluxei*.v` on RVV). If any lane fails the check, control immediately bails out to the scalar loop at the current `idx_phi` (having performed zero stores for this chunk) so checked bounds traps fire at the exact first out-of-bounds scalar lane.
    - **No unused trapping loads:** Every `OP_RUNTIME_CALL` load in the body must be consumed by the lowered DAG (enforced by `vp_all_loads_lowered`); dead loads that could trap on out-of-bounds indices are never silently dropped.

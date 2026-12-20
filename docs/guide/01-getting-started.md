@@ -35,7 +35,7 @@ mise install
 
 To build and link programs from a checkout without `mise`, you need:
 - A seed Dewdrop compiler (`just fetch-seed`, an existing `dewdrop`, or `DEW_SEED_COMPILER`), a C compiler (`gcc` or `clang`), `bash`, and [`just`](https://github.com/casey/just)
-- **Python 3.11+**, **Clang**, and **LLD** (to link native executables and compile runtime assembly)
+- **Clang** and **LLD** (for linking native executables and assembling minimal OS shims); everyday `dew` CLI commands (`dew`, `dewlink`, `dewtest`, `dewbench`, `dewfmt`, `dewbug`, `dewdis`) are 100% compiled Dew binaries—**Python 3.11+** is only needed for CI/verification scripts
 - **WABT** (`wat2wasm`, `wasm-validate`), **Binaryen 134.a** (`wasm-merge`, `wasm-opt`), **`wasm-tools`**, and **Wasmtime 51.0.1** (to link and run WebAssembly/WASI/WASI 0.2 commands)
 
 ### Build the self-hosted compiler
@@ -46,9 +46,9 @@ From the repository root, run:
 just self-host
 ```
 
-This builds `build/dewdrop-dew` — the **self-hosted Dew compiler** (81 files across `self_host/00_schema/`..`40_driver/`) — through a 3-stage fixed point (`seed -> stage1 -> stage2 -> stage3`, verifying byte-identical `stage2 == stage3`) and links it as a standalone native executable.
+This builds `build/dewdrop-dew` — the **self-hosted Dew compiler** (98 files across `self_host/00_schema/`..`40_driver/`) — through a 3-stage fixed point (`seed -> stage1 -> stage2 -> stage3`, verifying byte-identical `stage2 == stage3`) and links it as a standalone native executable.
 
-> **Tip:** Add the repository root to your `PATH` (or invoke `./dew`) so you can run the `dew` CLI directly. Release archives ship the `dew` wrapper (and `dew.cmd` on Windows) alongside `dewdrop`.
+> **Tip:** Run `just tools` (or `just install`) so `build/dew` (or installed `dew`) is on your `PATH`. Release archives ship 100% compiled native Dew binaries (`dewdrop`, `dew`, `dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`, `dewdis`; `.exe` on Windows).
 
 ---
 
@@ -92,13 +92,12 @@ For other native hosts, replace `linux-x86_64` with `linux-aarch64`, `linux-risc
 Compile the exact same source file to WASI Preview 1 and link it into a runnable command:
 
 ```sh
-./dew --target=wasm32-wasi hello.dew > build/hello.wasm
-python3 scripts/link_wasm.py build/hello.wasm build/hello-wasi.wasm
+dew build --target=wasm32-wasi -o build/hello-wasi.wasm hello.dew
 wasmtime run -W multi-memory=y build/hello-wasi.wasm
 echo $?   # prints 42
 ```
 
-*(Pass `--wasi2` to `scripts/link_wasm.py` to emit a pure adapter-free WASI 0.2 component.)*
+*(Pass `--target=wasm32-wasip2` to emit a pure adapter-free WASI 0.2 component, or invoke `dewlink --target wasm32-wasi` directly on a pre-compiled `.wasm` object.)*
 
 Or build a ready-to-import **JavaScript / TypeScript ESM bundle** (`.wasm` + `.mjs` + `.d.ts`) in one command:
 
@@ -230,10 +229,11 @@ Dewdrop also ships a zero-AST streaming formatter and a statistical benchmark ru
 
 ## 7. Compiler & Tooling Binaries
 
-From a source checkout, `just self-host` builds `build/dewdrop-dew` (81 files across `self_host/00_schema/`..`40_driver/`) and `just tools` builds the standalone CLI suite (`dew`, `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `dewbug`, `dewdis`, and Linux `dewpkg`).
+From a source checkout, `just self-host` builds `build/dewdrop-dew` (98 files across `self_host/00_schema/`..`40_driver/`) and `just tools` builds the standalone CLI suite (`dew`, `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `dewbug`, `dewdis`, and Linux `dewpkg`).
 
-For everyday development, invoke everything through `./dew` (or installed `dew`):
-- `dew build` / `dew run` / `dew compile` / `dew check` — automatically resolve stdlib modules, discover `dew.json` projects, and apply on-demand runtime linking + executable dead-function elimination.
+For everyday development, invoke everything through `dew` (or `build/dew` from a checkout):
+- `dew build` / `dew run` / `dew compile` / `dew check` — automatically resolve stdlib modules, discover `dew.json` projects, support `--prove` formal verification, and apply on-demand runtime linking + executable dead-function elimination.
+- `dew cc` — compile C99 translation units (and mixed `.c` + `.dew` programs) direct-to-SSA with the streaming preprocessor and demand-resolved pure-Dew `libc_*` modules (see [docs/c99.md](../c99.md)).
 - `dew test` / `dew bench` / `dew fmt` / `dew debug` / `dew dump ir` / `dew self-host` — unified test, benchmark, formatter, native `dewbug` debugger, SSA tape inspector, and cross-platform self-host builder commands.
 
 See [Freestanding Dew & Compiler Internals](08-freestanding-and-internals.md) for the compiler pipeline and 3-stage self-hosting fixed point.
@@ -266,6 +266,11 @@ See [Freestanding Dew & Compiler Internals](08-freestanding-and-internals.md) fo
 # Pass custom feature flags, OS overrides, or profile capacity caps
 ./dew --target=aarch64 --os=macos -Dmode=fast main.dew > app.o
 ./dew build --profile=large -o build/app main.dew
+
+# Formal verification (`--prove`) and native C99 (`dew cc`)
+dew check --prove main.dew
+dew build --opt=release --prove -o build/app main.dew
+dew cc -O3 -o build/hello_c hello.c
 
 # Format, test, benchmark, debug, and inspect SSA IR
 ./dew fmt main.dew
