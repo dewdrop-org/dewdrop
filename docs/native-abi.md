@@ -15,7 +15,7 @@ This document specifies the binary representation, calling conventions, layout r
 | `I16` | 2 B (align 2) | 2 B (align 2) | 2 B (align 2) | 2 B (align 2) | Sign-extended `[-32768, 32767]` |
 | `U32`, `I32` | 4 B (align 4) | 4 B (align 4) | 4 B (align 4) | 4 B (align 4) | Native 32-bit GP (zero/sign per arch) |
 | `U64`, `I64` | 8 B (align 8) | 8 B (align 8) | 8 B (align 8) | 8 B (align 8) | Native 64-bit GP (`i64` on Wasm32) |
-| `USize`, `ISize` | 8 B (align 8) | 8 B (align 8) | 8 B (align 8) | 4 B (align 4) | Target pointer width (`TY_USIZE64`/`TY_ISIZE64` on 64-bit; `TY_USIZE32`/`TY_ISIZE32` on Wasm32) |
+| `USize`, `ISize` | 8 B (align 8) | 8 B (align 8) | 8 B (align 8) | 4 B (align 4) | Target pointer width (`TY_USIZE64`/`TY_ISIZE64` on 64-bit; `TY_USIZE32`/`TY_ISIZE32` on Wasm32 — `wasm_opt` i32 pointer narrowing preserves ABI width) |
 | `F32`, `F64` | 4 B / 8 B | 4 B / 8 B | 4 B / 8 B | 4 B / 8 B | Scalar FP register |
 | `fn(...) -> ...` | 8 B (align 8) | 8 B (align 8) | 8 B (align 8) | 4 B (align 4) | Code address (`USize` width); non-null invariant |
 
@@ -24,6 +24,7 @@ This document specifies the binary representation, calling conventions, layout r
 - Division and remainder by zero, and signed `MIN / -1`, deterministically trap (native exit code `70`, Wasm `unreachable`).
 - Shifts mask the right-hand count modulo the bit width $W$ (`& 7`, `& 15`, `& 31`, `& 63`).
 - Conversions between fixed-width and target-width types are always explicit. Checked narrowings (`usize_from_u64` on 32-bit targets, `u32_from_usize` on 64-bit targets, `u8_from_usize`, etc.) trap if out of range; `*_trunc` variants explicitly truncate; `*_bits` variants reinterpret bit patterns without changing width.
+- **C99 frontend ABI notes (`dew cc`):** C99 functions use `DECL_EXTRA_C_ABI` (`2`) and support C99 variadic calling conventions (`DECL_EXTRA_VARIADIC = 1`, `OP_VA_START`..`OP_VA_COPY` `626..629`) alongside demand-resolved pure-Dew `stdlib/libc_*.dew` modules. On AArch64, `dew cc` lowers C float-to-integer casts directly via `OP_I64_TRUNC_SAT_F64_S/U` (`175..176` -> `fcvtzs`/`fcvtzu`). See [docs/c99.md](c99.md).
 
 ---
 

@@ -16,7 +16,7 @@ export const SITE = {
   npmUrl: 'https://www.npmjs.com/package/@dewlang/cli',
   discordUrl: 'https://discord.gg/8UC9CGxBQg',
   kofiUrl: 'https://ko-fi.com/jtenner',
-  licenseName: 'MIT License',
+  licenseName: 'MITNC-1.0 (MIT + NO CLAUDE)',
   licenseUrl: 'https://github.com/jtenner/dewdrop/blob/master/LICENSE',
 } as const;
 
@@ -32,7 +32,7 @@ export const INSTALL_METHODS: InstallMethod[] = [
     id: 'unix',
     label: 'macOS / Linux',
     command: 'curl -fsSL https://dewdrop.sh/install.sh | sh',
-    note: 'Installs the self-hosted compiler, dewlink, dewbug, and stdlib for x86_64, aarch64, and riscv64.',
+    note: 'Installs the 100% compiled self-hosted compiler, dew (including dew cc), dewlink, dewbug, dewtest, dewbench, dewfmt, dewdis, and 74 stdlib modules for x86_64, aarch64, and riscv64.',
   },
   {
     id: 'npm',
@@ -63,8 +63,8 @@ export interface ToolchainItem {
 export const TOOLCHAIN_ITEMS: ToolchainItem[] = [
   {
     name: 'dew',
-    role: 'Driver & CLI',
-    summary: 'Auto-discovers dew.json, resolves stdlib modules on demand, and drives build, run, test, bench, and IR dumps.',
+    role: 'Driver & C99 CLI',
+    summary: 'Auto-discovers dew.json, resolves stdlib modules on demand, compiles C99 via `dew cc`, runs `--prove` verification, and drives build, run, test, bench, and IR dumps.',
   },
   {
     name: 'dewlink',
@@ -89,7 +89,7 @@ export const TOOLCHAIN_ITEMS: ToolchainItem[] = [
   {
     name: 'dewfmt',
     role: 'Formatter',
-    summary: 'Canonical formatter backed by the same Wasm language core powering the VS Code LSP extension.',
+    summary: '100% compiled zero-AST streaming formatter (native on Linux, macOS, and Windows; Wasm core inside the VS Code LSP extension).',
   },
   {
     name: 'dewdis',
@@ -118,78 +118,78 @@ export const PIPELINE_STAGES: PipelineStage[] = [
   {
     id: 'source',
     step: '01',
-    title: 'Sliding-Window Source Frontend',
-    shortTitle: 'Dew Source',
+    title: 'Sliding-Window Source Frontend (Dew + C99)',
+    shortTitle: 'Dew + C99 Source',
     badge: 'Zero-Alloc Tokens',
     summary:
-      'Reads multi-file packages through two bounded sliding windows with (start, end) byte-offset tokens—no token heap, no preprocessor, and no hidden imports.',
+      'Reads multi-file Dew packages and C99 translation units (`dew cc` with streaming preprocessor) through two bounded sliding windows with (start, end) byte-offset tokens and rich diagnostics.',
     highlights: [
-      'First-class StrView zero-copy views, unary &T checked borrows, b\'x\' byte literals, and file-private local visibility',
+      'First-class StrView, unary &T checked borrows, b\'x\' byte literals, local visibility, and --prove formal contracts',
+      'Native direct-to-SSA C99 frontend (`dew cc`) with streaming preprocessor (`c_pp.dew`) and 11 pure-Dew `libc_*` modules',
       'Unified --target/--os/--profile flags, typed -F #feature flags, and -D compile-time global constants',
-      'Char literals, b"..." byte arrays, w"..." UTF-16LE literals, and native Array<F64>/Array<F32>',
     ],
-    artifacts: ['scanner.dew', 'lexer.dew', 'module.dew'],
+    artifacts: ['scanner.dew', 'lexer.dew', 'c_lexer.dew', 'proof_lower.dew'],
   },
   {
     id: 'ssa-tape',
     step: '02',
-    title: 'Direct-to-SSA 7-Word Tape',
+    title: 'Direct-to-SSA 7-Word Tape & Proof Kernel',
     shortTitle: 'SSA Tape IR',
     badge: 'Zero AST',
     summary:
-      'Lowers source directly into a packed, function-local 7-word SSA tape with block parameters and compressed tape retention—never allocating a speculative syntax tree.',
+      'Lowers Dew and C99 directly into a packed, function-local 7-word SSA tape with parallel OP_DEBUG and proof_side side-tables—never allocating a speculative syntax tree.',
     highlights: [
-      'Unified block parameters + OP_EDGE_MOVE with parallel OP_DEBUG side-table',
+      'Pure-SSA split: direct-operand OP_MEM_LOAD/STORE, single-row OP_SELECT, and parallel OP_DEBUG side-table',
+      'Opt-in --prove verification replays flat PROOF_TAPE rows through the trusted linear kernel (`proof_check.dew`)',
       'Byte-identical .text between --opt=release and --opt=release --debug-info=full',
-      'Inspectable directly via --dump-ir and fuzz-tested with --tape-ir',
     ],
-    artifacts: ['scalar_tape.dew', 'ir_opcodes.dew', 'OP_DEBUG side-table'],
+    artifacts: ['scalar_tape.dew', 'ir_opcodes.dew', 'proof_check.dew'],
   },
   {
     id: 'mid-end',
     step: '03',
-    title: 'Shared Mid-End & VEC_PLAN',
+    title: 'Shared Mid-End, Fact Bridge & VEC_PLAN',
     shortTitle: 'Shared Mid-End',
     badge: '4-ISA Shared',
     summary:
-      'Runs TargetProfile-gated SSA optimizations and a unified loop vectorizer once in the mid-end so x86-64, AArch64, RISC-V 64, and Wasm32 all share the same semantic wins.',
+      'Runs TargetProfile-gated pure-SSA optimizations, verified proof-fact promotion, and unified loop vectorization once in the mid-end across x86-64, AArch64, RISC-V 64, and Wasm32.',
     highlights: [
-      'Unified VEC_PLAN IR lowers counted loops to AVX2, NEON, RVV 1.0, and 128-bit Wasm SIMD',
+      'Tape IR mem2reg, unified inliner, empty-block threading, and unified VEC_PLAN (AVX2, NEON, RVV 1.0, Wasm v128)',
+      'Verified --prove facts (`proof_opt_bridge.dew`) feed range analysis and elide proven bounds/guard checks',
       'CFG liveness & borrow-escape analysis elides last-use OP_OBJECT_COPY allocations',
-      'Interprocedural return-range facts, hoisted &T entry guards, and tail-call optimization',
     ],
-    artifacts: ['native_ssa_opt.dew', 'VEC_PLAN IR', 'TargetProfile'],
+    artifacts: ['mem2reg.dew', 'native_ssa_opt.dew', 'proof_opt_bridge.dew', 'VEC_PLAN IR'],
   },
   {
     id: 'backends',
     step: '04',
-    title: '4-Phase Backward Emitters & Wasm32',
+    title: '4-Phase Backward Emitters & Fast Wasm32',
     shortTitle: '4-ISA Backends',
     badge: 'x64 · ARM64 · RV64 · Wasm',
     summary:
-      'All three native ISAs compile through 4-phase backward register-allocating emitters (liveness, Belady MIN, 1-step forwarding, 10^loop_depth spill weighting), alongside core & SIMD Wasm32.',
+      'All three native ISAs compile through 4-phase backward register-allocating emitters (liveness, Belady MIN, 1-step forwarding, 10^loop_depth spill weighting), alongside an overhauled Wasm32 backend.',
     highlights: [
       'x86_64: AVX2/FMA/BMI (x86-64-v3) default with SIMD constant-pool rematerialization',
-      'aarch64: 128-bit NEON auto-vectorization for Linux, Android, and Apple Silicon',
+      'aarch64: 128-bit NEON auto-vectorization (64-bit IVs, fcvtzs/fcvtzu) for Linux, Android, and Apple Silicon',
       'riscv64: RV64GC + Zba/Zbb bitmanip + opt-in VLEN-agnostic RVV 1.0 (--rvv) + S-mode/OpenSBI kernel support',
-      'wasm32: wasm32-wasi (P1/P2), wasm32-unknown freestanding, and wasm32-js with 128-bit SIMD',
+      'wasm32: linear-scan local coalescing, hoisted slot probes, memory-0 fast paths (2.9× Node · 4.0× Wago · 7.5× Wasmtime)',
     ],
-    artifacts: ['x86_backward.dew', 'aarch64_backward.dew', 'rv64_backward.dew', 'wasm32'],
+    artifacts: ['x86_backward.dew', 'aarch64_backward.dew', 'rv64_backward.dew', 'wasm_opt.dew'],
   },
   {
     id: 'link',
     step: '05',
-    title: 'Zero-Libc Linking & Executable DCE',
+    title: 'Zero-Libc Linking & 100% Compiled CLI',
     shortTitle: 'Static Binary',
     badge: 'Zero Zig · Zero libc',
     summary:
-      'dewlink assembles static ELF64, Mach-O, PE, and bare-metal ELF64 executables directly, linking only the freestanding checked-runtime routines your program actually uses.',
+      'dewlink assembles static ELF64, Mach-O, PE, and bare-metal ELF64 executables directly for both Dew and C99 (`dew cc` + pure-Dew libc), with 100% compiled Dew release binaries and zero Python wrappers.',
     highlights: [
-      'Static zero-libc Linux executables with zero dynamic interpreter or Zig dependency',
+      'Static zero-libc Linux executables (Dew and C99) with zero dynamic interpreter or Zig dependency',
       'Executable dead-function elimination and #locality("group") section clustering',
       'Byte-identical 3-stage self-hosted fixed point across native and Wasmtime hosts',
     ],
-    artifacts: ['dewlink', 'runtime/checked/', 'ELF64 · Mach-O · PE'],
+    artifacts: ['dewlink', 'runtime/checked/', 'stdlib/libc_*.dew'],
   },
 ];
 

@@ -1,6 +1,6 @@
 /**
- * Generates realistic, type-exact, idiomatic Dew 0.4.0 usage snippets for
- * every public function and method across all 63 standard library modules.
+ * Generates realistic, type-exact, idiomatic Dew usage snippets for
+ * every public function and method across all 74 standard library modules.
  *
  * Guidelines enforced across all generated snippets:
  *   - Uses real Dew 0.4.0 syntax: unary `&T`, `b'x'` byte char literals,
@@ -1351,6 +1351,26 @@ function wrapInMatch(matchInfo, innerLines) {
 }
 
 export function buildFunctionExample(modName, fn) {
+  if (modName.startsWith('libc_')) {
+    const headerMap = {
+      libc_ctype: '<ctype.h>',
+      libc_errno: '<errno.h>',
+      libc_malloc: '<stdlib.h>',
+      libc_math: '<math.h>',
+      libc_posix: '<unistd.h>',
+      libc_printf: '<stdio.h>',
+      libc_scanf: '<stdio.h>',
+      libc_stdio: '<stdio.h>',
+      libc_stdlib: '<stdlib.h>',
+      libc_string: '<string.h>',
+      libc_time: '<time.h>',
+    };
+    const hdr = headerMap[modName] ?? '<stdlib.h>';
+    return [
+      `// Pure-Dew C99 libc ABI backend (${hdr}) — auto-resolved on demand by \`dew cc\``,
+      `// Compile C99 code calling \`${fn.shortName}\` with: dew cc -O3 -o app main.c`,
+    ].join('\n');
+  }
   const setup = [];
   const usedVars = new Set();
   const state = { nextPtrOff: 1024 };

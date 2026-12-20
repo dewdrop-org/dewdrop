@@ -4,22 +4,19 @@ This document specifies the Dew source compatibility profile implemented by
 the compiler in this repository. Dew resembles Goose, but it is a distinct
 language and this document, not Goose syntax, defines the accepted profile.
 
-The implementation has two front ends: the Goose bootstrap in `compiler/` and
-the self-hosted compiler in `self_host/`. Both front ends emit WebAssembly and
-little-endian ELF64 objects for x86-64, AArch64, and RV64, and the self-hosted
-compiler additionally emits `wasm32-js` (`wasm-js`) ESM bundles and compiles its
-own complete 55-file source. A construct described below is an implemented Dew
-construct when the front end identified for it accepts it; Section 13 records
-the remaining front-end differences and the extensions excluded from the
-compatibility profile.
+The self-hosted compiler in `self_host/` (98 files across five numbered layers;
+the legacy Goose Stage-0 bootstrap in `compiler/` was retired after `v0.1.0` at
+tag `bootstrap-goose-final`) emits WebAssembly (`wasm32-wasi`, `wasm32-unknown`,
+`wasm32-js` ESM bundles) and little-endian ELF64 objects for x86-64, AArch64,
+and RV64, and compiles its own complete 98-file source to a byte-identical
+fixed point. It also includes a direct-to-SSA C99 frontend (`dew cc`; see
+[docs/c99.md](c99.md)) and first-class `--prove` formal verification (see
+[docs/formal-verification.md](formal-verification.md)). Section 13 records the
+extensions intentionally excluded from the compatibility profile.
 
-Byte identity is an enforced gate, not a claim that the two front ends always
-choose identical code for every accepted program. The checked bootstrap,
-self-host, native-hosted, and Wasmtime fixture paths must reproduce their
-reference bytes. The Dew compiler also reaches a true fixed point: under
-Wasmtime it recompiles its complete source to the same module byte for byte.
-Optimizer choices outside those parity fixtures may legitimately differ
-between front ends while preserving the specified source behavior.
+Byte identity is an enforced gate across the self-host, native-hosted, and
+Wasmtime fixture paths: the Dew compiler reaches a true fixed point natively
+and under Wasmtime, recompiling its complete source to the exact same bytes.
 
 The parser lowers directly into a function-local SSA tape. There is no syntax
 tree between parsing and SSA, and this compiler will not introduce an AST.
@@ -546,9 +543,8 @@ test "double handles a nonzero input" {
 }
 ```
 
-Normal builds, including builds by the Goose bootstrap, recognize the
-declaration and skip its body. The self-hosted compiler's `--test` option
-checks and emits each active test as a separate entry. `#feature` controls
+Normal builds recognize the declaration and skip its body. The compiler's
+`--test` option checks and emits each active test as a separate entry. `#feature` controls
 whether a test participates. The runner compiles the suite once, then links
 and runs each entry in a fresh process in source order. A normal return
 passes the test. A trap fails the test, and the runner continues to the next
@@ -1199,28 +1195,22 @@ When calling `receiver.method(args...)` (or `receiver.method::<T>(args...)`):
 
 The receiver is evaluated before the remaining arguments, and ownership,
 borrowing, generic type inference, and explicit `::<Type>` arguments follow the
-exact same rules as positional calls. On a concrete type with an inherent `impl`
-(supported in the Goose bootstrap), an inherent instance method on the receiver
-type takes precedence over a free function of the same name:
+exact same rules as positional calls. Declare type-namespaced methods directly
+with `fn Type::name(...) -> Ret` (inherent `impl Type { ... }` blocks from the
+retired Goose bootstrap are no longer part of Dew):
 
 ```dew
 struct Box<t> { mut value: t }
-type Counter = Box<U32>
+pub opaque enum Counter { Counter(U32) }
 
-impl Counter {
-  fn get(self) -> U32 { self.value }
-  fn make(value: U32) -> Self { Box::{ value: value } }
+fn Counter::make(value: U32) -> Counter { Counter::Counter(value) }
+fn Counter::get(self: &Counter) -> U32 {
+    match self { Counter::Counter(v) => v }
 }
 
 let a = Counter::make(42)
 let b = a.get()
 ```
-
-`self` must be the first parameter of an instance method. Its type may be
-omitted or must match the concrete implementation owner. A method without
-`self` is called with type-qualified syntax. An `impl` owner is a concrete
-resolved type; generic impl blocks and method-local type parameters are not
-supported.
 
 Recursion is opt-in. Every call-graph cycle must enter a depth-charged
 `recursive fn` body. At most 256 charged entries may be live in one checked
@@ -1532,7 +1522,7 @@ Public scalar functions use the target's Dew ABI. On Windows x86-64 the Dew
 ABI deliberately remains System V, so a Win32 API call needs an ABI shim.
 
 The self-hosted compiler supports up to 32 source parameters (with target ABI
-stack spillover past register counts; the Goose bootstrap supports at most six).
+stack spillover past register counts).
 A dynamic result uses a hidden caller-owned destination. Native stack alignment
 is 16 bytes at runtime boundaries. The common bridge checks alignment and
 preserves the required callee-saved register bank for x86-64, AArch64, and RV64.
@@ -1586,9 +1576,10 @@ files do not redefine Dew ownership or trap semantics.
 
 ### 10.3 WebAssembly command linking
 
-`scripts/link_wasm.py` links a compiled Dew Wasm object, the checked runtime, a
-generated multi-memory adapter, and a command adapter. WABT and Binaryen are
-used for composition and dead module-element removal.
+`dewlink` (`dew link` / `dew build --target=wasm32-wasi`; also mirrored by the
+reference script `scripts/link_wasm.py`) links a compiled Dew Wasm object, the
+checked runtime, a generated multi-memory adapter, and a command adapter. WABT
+and Binaryen are used for composition and dead module-element removal.
 
 Declare the host functions used by your application with `extern "std:wasi"`
 or `extern "std:facet"`. The linker selects the Facet 0.1 command adapter when
@@ -1611,8 +1602,10 @@ pub fn main() -> U32 {
 From the repository root, compile and link this source as a command.
 
 ```sh
+dew build --target=wasm32-wasi -o build/app-command.wasm app.dew
+# Or in two explicit steps:
 build/dewdrop-dew --target=wasm32-wasi app.dew > build/app.wasm
-python3 scripts/link_wasm.py build/app.wasm build/app-command.wasm
+build/dewlink --target wasm32-wasi build/app.wasm -o build/app-command.wasm
 ```
 
 `stdlib/wasi.dew` and `stdlib/facet.dew` provide reusable declarations for
@@ -1656,10 +1649,9 @@ suggestions:
 | Marked recursive entries | 256 live default (configurable `1..65536` via `--max-recursion-depth=N` or `--profile=...`) |
 | Callback permits | 32 live |
 
-The implementation reads bootstrap sources through a 64-KiB window. The
-self-hosted compiler caches two sliding source windows across a joined project
-(32 KiB for the first file and files larger than 64 KiB; 4 KiB for smaller
-files). These window sizes affect memory use, not token or declaration
+The self-hosted compiler caches two sliding source windows across a joined
+project (32 KiB for the first file and files larger than 64 KiB; 4 KiB for
+smaller files). These window sizes affect memory use, not token or declaration
 boundaries.
 
 Compilation collects all declarations before checking bodies. The parser emits
@@ -1840,8 +1832,34 @@ specializations, `1024` scratch slots, `1024` recursion depth), or explicit
 `--max-recursion-depth=N` (`1..65536`) flags (see
 [Profile-Configurable Bounded Capacities](runtime.md#profile-configurable-bounded-capacities)).
 
+### 14.5 First-class formal verification (`--prove`) and C99 (`dew cc`)
+
+Dew supports first-class formal verification contracts parsed via contextual
+keywords (zero `#` decorators, zero `result` keyword), active only when
+`--prove` is passed and skipped with zero overhead otherwise:
+
+- **Function header (alongside `guard`):** `requires <pure Bool>`,
+  `returns(<ident> => <pure Bool>)`, `decreases <pure Int>`
+- **Loop header (`while` / `for` body top):** `invariant <pure Bool>`,
+  `decreases <pure Int>`
+- **Inline body statements:** `prove <pure Bool>`, `assume <pure Bool>`,
+  `proof { ... }`
+- **Top-level proof units:** `spec fn name<T>(...) -> Ret { ... }`,
+  `lemma name(...) { ... }`, `proof "description" { ... }`
+- **Proof expressions:** `forall(i: T in lo..hi, cond)`, `old(expr)`,
+  `by bmc(N)` (and parser-recognized `by split(...)`)
+
+Verification failures abort compilation before emission with exit code `4`.
+Verified facts flow into the optimizer (`proof_opt_bridge.dew`). See the
+normative [Formal Verification Specification](formal-verification.md) for the
+proof-tape kernel and fact-promotion rules.
+
+For compiling C99 translation units (and mixed `.c` + `.dew` programs,
+including `#repr(union)` layouts and pure-Dew `libc_*` modules) through the
+same direct-to-SSA pipeline, see [C99 Frontend & Pure-Dew libc (`dew cc`)](c99.md).
+
 The exact-record, callback, conditional-native, and executable-code forms are
-low-level Stage 0 facilities, not evidence for traits, source imports,
+historical low-level compiler facilities, not evidence for traits, source imports,
 namespaces, closures, or derives. The implementation has no such inference.
 
 [Executable aggregate and pattern fixture](../fixtures/reference.dew),

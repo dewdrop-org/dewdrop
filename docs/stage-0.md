@@ -1,5 +1,7 @@
 # Dewdrop Stage 0 contract
 
+> **Historical document:** This contract describes the retired Goose Stage-0 bootstrap profile (archived at tag `bootstrap-goose-final` after `v0.1.0`). Today Dewdrop is 100% self-hosted (`self_host/`), defaults to `x86-64-v3` (AVX2/FMA/BMI), and links static zero-libc Linux binaries via `dewlink`/LLD with zero Zig and zero Goose. For current behavior, see [`docs/self-host.md`](self-host.md), [`docs/runtime.md`](runtime.md), and [`docs/dew-syntax.md`](dew-syntax.md).
+
 The first profile targets the checked workload in [hard_slice.dw](../fixtures/hard_slice.dw). Upstream Goose builds the compiler. The compiler indexes declarations, constructs SSA directly, and emits a Linux x86-64 ELF object or a memory32 Wasm module. The hard slice shares one source file and one byte fixture.
 
 ## Target profiles

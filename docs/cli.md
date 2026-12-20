@@ -8,18 +8,18 @@ Running `just tools` produces compact, static binaries in `build/` (and in Linux
 
 | Binary | Subcommand | Role |
 | --- | --- | --- |
-| `dew` | `dew ...` | Front-end driver (`build`, `run`, `compile`, `check`, `dump ir`, `self-host`, `stage-artifacts`, `resolve-stdlib`, `help`, `--version`) and subcommand dispatcher. |
+| `dew` | `dew ...` | Front-end driver (`build`, `run`, `compile`, `check`, `cc`, `dump ir`, `self-host`, `stage-artifacts`, `resolve-stdlib`, `help`, `--version`) and subcommand dispatcher. |
 | `dewlink` | `dew link` / `dew debug --bundle` | Native ELF64/DWARF5 (including bare-metal `--os none`), macOS/Windows (including on-demand `ws2_32.dll`), WASI/Facet, and `wasm32-js` linker with on-demand runtime linking, executable dead-function elimination (DCE), and `--strip`. |
-| `dewfmt` | `dew fmt` | Zero-AST streaming source formatter. |
+| `dewfmt` | `dew fmt` | Zero-AST streaming source formatter (`--check`, `--stdout`, `-w`, `--indent N`, `-` stdin). |
 | `dewbug` | `dew debug` | 100% self-hosted native & DAP debugger. |
-| `dewtest` | `dew test` | Test discovery, execution runner, and self-host rebuild/parity verifier (`self-host-native`, `self-host-wasm`, `self-host-matrix`). |
+| `dewtest` | `dew test` | Test discovery, execution runner, layer verifier (`check-layers` / `layers`), and self-host rebuild/parity verifier (`self-host-native`, `self-host-wasm`, `self-host-matrix`). |
 | `dewbench` | `dew bench` | Benchmark runner and baseline comparator. |
 | `dewdis` | *(standalone)* | Self-hosted disassembler for compiled `.wasm` modules (WAT) and native ELF `.o` objects (`x86_64`, `aarch64`, `riscv64`). |
 | `dewpkg` | `dew install` | Package installer, capsule packer, and deterministic `dew.lock` resolver (Linux; links host OpenSSL). |
 
 *(Additional developer fuzzers `build/dewfuzz` and `build/dewtapefuzz` are built with `just dewfuzz` and `just dewtapefuzz`.)*
 
-> **Desktop platforms (macOS & Windows):** Native `dewdrop`, `dewbug`, and `dewdis` binaries ship alongside the Python `dew` wrapper and bundled Wasm formatter/LSP, with full native stdlib runtime parity for console I/O, filesystem, clocks, args/env, processes, and IPv4/IPv6 TCP/UDP networking.
+> **Desktop platforms (macOS & Windows):** Release archives ship 100% compiled native Dew binaries (`dewdrop`, `dew`, `dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`, `dewdis`; `.exe` on Windows) with full native stdlib runtime parity for console I/O, filesystem, clocks, args/env, processes, and IPv4/IPv6 TCP/UDP networking—no Python or Node.js wrapper required.
 
 ---
 
@@ -27,20 +27,21 @@ Running `just tools` produces compact, static binaries in `build/` (and in Linux
 
 | Command | Summary |
 | --- | --- |
-| `dew build [OPTIONS] [SOURCE ...]` | Compile and link an executable, native object (`--emit-obj`), WASI module (`wasm32-wasi` / `wasm32-wasip2`), bare Wasm (`wasm32-unknown`), or `wasm32-js` ESM + `.d.ts` bundle. |
-| `dew run [OPTIONS] [SOURCE ...] [-- ARGS...]` | Compile and link into a content-addressed cache and execute immediately, forwarding arguments after `--` (supports `#!/usr/bin/env -S dew run`). |
-| `dew compile [OPTIONS] [SOURCE ...]` | Compile Dew source(s) to a raw ELF object or raw Wasm module (stdout by default, or `-o PATH`). |
-| `dew check [OPTIONS] [SOURCE ...]` | Type-check and analyze Dew source(s) without emitting an output artifact. |
+| `dew build [OPTIONS] [SOURCE ...]` | Compile and link an executable, native object (`--emit-obj`), WASI module (`wasm32-wasi` / `wasm32-wasip2`), bare Wasm (`wasm32-unknown`), or `wasm32-js` ESM + `.d.ts` bundle. Also accepts `.c` inputs alongside `.dew` files; supports `--strip`, `--tune-loop-alignment`, and `--training-arg ARG` (Linux x86-64 release). |
+| `dew run [OPTIONS] [SOURCE ...] [-- ARGS...]` | Compile and link into a content-addressed cache (`--no-cache` to bypass; skipped automatically for `.c` inputs) and execute immediately, forwarding arguments after `--` (supports `#!/usr/bin/env -S dew run`). |
+| `dew compile [OPTIONS] [SOURCE ...]` | Compile Dew (or mixed `.c` + `.dew`) source(s) to a raw ELF object or raw Wasm module (stdout by default, or `-o PATH`). |
+| `dew check [OPTIONS] [SOURCE ...]` | Type-check and analyze Dew (or `.c`) source(s) without emitting an output artifact (add `--prove` to run formal verification). |
+| `dew cc [CC OPTIONS] [SOURCE ...]` | Compile and link C99 source(s) direct-to-SSA with the streaming preprocessor (`c_pp.dew`) and demand-resolved pure-Dew `libc_*` modules (`-E`, `-c`, `-O0..-O3`, `-g`, `-I`, `-D`, `-U`, `-ffreestanding`, `--target`, `--os`, `--verify-ir`, `-o`; see [docs/c99.md](c99.md)). |
 | `dew test [OPTIONS] [SOURCE ...]` | Discover, compile, link, and execute `test "..." { ... }` cases. |
-| `dew bench [OPTIONS] [SOURCE ...]` | Discover, compile, link, and statistically measure `bench "..." { ... }` cases. |
-| `dew fmt [OPTIONS] [FILE ...]` | Format Dew source files using the zero-AST streaming formatter. |
-| `dew dump ir [OPTIONS] [SOURCE ...]` | Print the retained SSA IR tape (stdout by default, or `-o PATH` / `--file PATH`). |
-| `dew link [OPTIONS] OBJECT [OBJECT ...] -o OUTPUT` | Link one or more pre-compiled Dew `.o` or `.wasm` artifacts using the native, bare-metal, WASI, or Wasm-JS linker. |
-| `dew debug [OPTIONS] ...` | Launch `dewbug` or build a split-symbol debug bundle. |
+| `dew bench [OPTIONS] [SOURCE ...]` | Discover, compile, link, and statistically measure `bench "..." { ... }` cases (`--samples N`, `--sample-ms MS`, `--warmup-ms MS`, `--compare FILE`, `--save PATH`). |
+| `dew fmt [OPTIONS] [FILE ...]` | Format Dew source files using the zero-AST streaming formatter (`--check`, `--stdout`, `-w`, `--indent N`, or `-` for stdin). |
+| `dew dump ir [OPTIONS] [SOURCE ...]` | Print the retained SSA IR tape (stdout by default, or `-o PATH` / `--file PATH`; supports `--no-optimize`, `--guards`, `--test`, `--bench`). |
+| `dew link [OPTIONS] OBJECT [OBJECT ...] -o OUTPUT` | Link one or more pre-compiled Dew `.o` or `.wasm` artifacts using the native, bare-metal, WASI, or Wasm-JS linker (`--strip`, `--runtime-target`, `--clang`, `--lld`, `--nm`, `--dsymutil`, `--llvm-dlltool`, `--root`, `--translate-asm`). |
+| `dew debug [OPTIONS] ...` | Launch `dewbug` or build a Linux split-symbol debug bundle (`--bundle`). |
 | `dew install [PACKAGE ...]` | Install and lock `dew.json` package dependencies (dispatches to `dewpkg install`). |
-| `dew self-host PLATFORM OUTPUT [OPTIONS]` | Build the self-hosted compiler executable for `linux-{x86_64,aarch64,riscv64}`, `macos-{aarch64,x86_64}`, or `windows-x86_64`. |
-| `dew stage-artifacts [OPTIONS]` | Stage cross-platform self-host parity fixtures and artifacts. |
-| `dew resolve-stdlib [OPTIONS] [SOURCE ...]` | Print the auto-resolved `stdlib/*.dew` module paths for the supplied sources. |
+| `dew self-host PLATFORM OUTPUT [OPTIONS]` | Build the self-hosted compiler executable for `linux-{x86_64,aarch64,riscv64}`, `macos-{aarch64,x86_64}`, or `windows-x86_64` (`--compiler`, `--opt`, `--debug-info`, `--debug-runtime`, `--debug-prefix-map`, `--macos-sdk`, `--clang`, `--lld`, `--llvm-dlltool`, `--emit-macos-objects`). |
+| `dew stage-artifacts [OPTIONS]` | Stage cross-platform self-host parity fixtures and artifacts (`--compiler`, `--fixtures`, `--artifacts`, `--probe-dir`, `--platform`, `--jobs`). |
+| `dew resolve-stdlib [OPTIONS] [SOURCE ...]` | Print the auto-resolved `stdlib/*.dew` module paths for the supplied sources (`--discovered`, `--no-auto-stdlib`). |
 | `dew help [SUBCOMMAND]` | Show top-level or subcommand usage. |
 | `dew --version` / `-V` | Print the Dewdrop version string. |
 
@@ -58,6 +59,7 @@ stdout.
 | `0` | Success (all compilations/tests/checks passed). |
 | `1` | Build, compile, link, test, or runtime execution failure. |
 | `2` | CLI usage error or driver I/O failure. |
+| `4` | Formal verification failure under `--prove` (aborts before code emission; see [docs/formal-verification.md](formal-verification.md)). |
 | `70` | Deterministic checked-runtime trap in an executed Dew program. |
 
 ---
@@ -97,7 +99,7 @@ All flags that change compiler targeting, ISA codegen, runtime capacities, or co
 | Flag | Syntax & Semantics | Applies to |
 | --- | --- | --- |
 | `-F NAME[=VALUE]` / `-FNAME[=VALUE]` | Define a typed compile-time `#feature(...)` flag (hyphens in `NAME` normalize to `_`, so `-Ffoo-bar` is queried as `foo_bar`). Value typing: bare `-Ffoo-bar` → `Bool` (`true`); `-Ffoo-bar=true` / `false` → `Bool`; signed 64-bit decimal integer (e.g. `-Ffoo-bar=1`, `-Ffoo-bar=-5`) → `I64`; any other value (e.g. `-Ffoo-bar=baz`, `-Fempty=`) → `String`. Built-in read-only compiler facts (`target`, `os`, `profile`, `per_hart`, `custom_caps`) cannot be overridden via `-F`. | All compiler subcommands + `dewdrop-dew` |
-| `-D NAME[=VALUE]` / `-DNAME[=VALUE]` | Define a developer-visible compile-time global `const` binding exposed directly in Dew code (including `freestanding;` units). Literals are typed automatically (`42` → `I32`, `42u32` → `U32`, `-7i64` → `I64`, `0xFFu32` → `U32`, `3.14` → `F64`, `3.14f32` → `F32`, `true`/`false` → `Bool`, `"42"` or bare words like `hello` / `0.3.1` → `String`; bare `-D NAME` defaults to `I32` `1`). Legacy targeting/compiler keys (`-Dtarget=...`, `-Dos=...`, `-Dprofile=...`, etc.) are rejected with exit `2`. **Planned C-interop note:** `-D` definitions are stored in a raw `(name, value)` driver table so they will also be exposed directly into C preprocessing/parsing contexts when Dewdrop adds C code support. | All compiler subcommands + `dewdrop-dew` |
+| `-D NAME[=VALUE]` / `-DNAME[=VALUE]` | Define a developer-visible compile-time global `const` binding exposed directly in Dew code (including `freestanding;` units). Literals are typed automatically (`42` → `I32`, `42u32` → `U32`, `-7i64` → `I64`, `0xFFu32` → `U32`, `3.14` → `F64`, `3.14f32` → `F32`, `true`/`false` → `Bool`, `"42"` or bare words like `hello` / `0.3.1` → `String`; bare `-D NAME` defaults to `I32` `1`). Legacy targeting/compiler keys (`-Dtarget=...`, `-Dos=...`, `-Dprofile=...`, etc.) are rejected with exit `2`. Under `dew cc`, `-D` (alongside `-U` and `-I`) is forwarded to the streaming C99 preprocessor (`tooling/common/c_pp.dew`). | All compiler subcommands + `dew cc` + `dewdrop-dew` |
 
 ### 3.2 Output
 
@@ -114,7 +116,7 @@ All flags that change compiler targeting, ISA codegen, runtime capacities, or co
 | --- | --- |
 | `--opt <MODE>` | `release` (default) or `debug`. |
 | `--no-optimize` | Disable post-lowering SSA optimization passes (equivalent to `--opt=debug` in `dewdrop-dew`). |
-| `-g` | Enable full debug info (alias for `--debug-info=full`). |
+| `-g` | Enable full debug info (alias for `--debug-info=full`; conflicts with `--debug-info=none` or `--debug-info=line`). |
 | `--debug-info <MODE>` | `none`, `line`, or `full`. |
 | `--debug-runtime <MODE>` | `off` or `inspect`. |
 | `--debug-prefix-map OLD=NEW` | Remap source paths recorded in debug info (repeatable). |
@@ -123,7 +125,7 @@ All flags that change compiler targeting, ISA codegen, runtime capacities, or co
 | `--no-auto-stdlib` | Disable automatic symbol-based standard library module resolution (supported across `build`, `run`, `compile`, `check`, `test`, `bench`, and `dump ir`). |
 | `--verify-ir` | Run the SSA IR invariant verifier (`self_host/00_schema/verify_ir.dew`) at key pipeline boundaries (`build`, `run`, `compile`, `check`, `test`, `bench`, `dump ir`, and `dewdrop-dew`). |
 | `--verify-after-each-pass` | Run the SSA IR invariant verifier after every individual mid-end/planning pass. |
-| `--prove` | Execute Dew formal verification proofs via the pre-emission proof tape/schedule and promote verified facts downstream to the optimizer (`build`, `run`, `compile`, `check`, `test`, `bench`, `dump ir`, and `dewdrop-dew`). |
+| `--prove` | Execute Dew formal verification proofs via the pre-emission proof tape, trusted linear checker (`proof_check.dew`), and sandboxed W^X native proof JIT (`proof_jit.dew` on Linux hosts), then promote verified facts downstream to the optimizer (`build`, `run`, `compile`, `check`, `test`, `bench`, `dump ir`, and `dewdrop-dew`; see [docs/formal-verification.md](formal-verification.md)). |
 | `--time-passes[=summary\|detail\|folded]` | *(Direct `dewdrop-dew`)* Report per-phase or per-sub-pass compile timing to stderr (`summary` keeps parallel compilation; `detail` runs single-threaded with per-sub-pass breakdown and top-16 slowest functions; `folded` emits flamegraph stacks). |
 | `--tape-ir` | *(Direct `dewdrop-dew`)* Accept direct SSA-tape input generated by `dewtapefuzz` (`self_host/10_frontend/tape_loader.dew`). |
 
@@ -169,4 +171,5 @@ Shared by `build`, `run`, `test`, `bench`, and `link`:
   * By default, `dew` scans your source files for referenced stdlib symbols and qualified `Type::method` calls, resolves matching modules and their transitive dependencies from `stdlib/manifest.json` (override path with `DEW_STDLIB_DIR`), and includes them automatically—no manual `stdlib/*.dew` CLI arguments needed.
   * You can also pin explicit modules in `dew.json` via `"stdlib": ["io", "flags", "json"]` or opt out with `--no-auto-stdlib`.
   * *Note on built-in/prelude dot-calls:* Auto-resolution triggers on qualified `Type::method` calls and stdlib-declared type names. Bare dot-calls on built-in/prelude types (such as `xs.reverse()` or `s.starts_with(...)`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
+  * *C99 (`dew cc`) pure-Dew libc resolution:* Unless `-ffreestanding` is passed, `dew cc` runs `stdlib_resolve` to pull in only the referenced pure-Dew `libc_*` modules (`stdlib/libc_*.dew`) alongside bundled headers in `stdlib/libc/include/` (see [docs/c99.md](c99.md)).
 * **Response files (`@path/to/sources.txt`):** Any source argument beginning with `@` reads non-empty, non-`#` lines from that file and resolves each entry relative to the response file's directory (falling back to the current working directory if the entry already exists relative to cwd).

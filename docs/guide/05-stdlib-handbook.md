@@ -31,7 +31,7 @@ Projects can also pin stdlib modules explicitly in `dew.json` (accepting bare st
 - **Opt out:** Pass `--no-auto-stdlib` to disable symbol-based auto-resolution (explicit `dew.json` `"stdlib"` entries and CLI file arguments still apply).
 - **Collision safety:** Auto-resolution never includes a stdlib module if any of its top-level declarations collide with a symbol declared in your own sources, and skips `freestanding;` compilation units.
 - **No duplicates:** Explicit `stdlib/*.dew` file arguments (e.g. `dew build app.dew stdlib/io.dew stdlib/bytes.dew stdlib/types.dew`) are deduplicated cleanly against auto-resolved modules.
-- **Explicit-only modules:** `wasi.dew`, `facet.dew`, and the low-level `unsafe`/opaque systems modules (`ptr.dew`, `addr.dew`, `slice.dew`, `atomic.dew`, `alloc_foundation.dew`) are never auto-included (list them explicitly in `dew.json` `"stdlib"` or on the CLI when needed). `stdlib/option.dew` is auto-resolved whenever you reference `Option::*` methods or `option_*` functions, while prelude-only `Option::Some`/`Option::None` pulls zero stdlib modules.
+- **Explicit-only modules:** `wasi.dew`, `facet.dew`, the low-level `unsafe`/opaque systems modules (`ptr.dew`, `addr.dew`, `slice.dew`, `atomic.dew`, `alloc_foundation.dew`), and the 11 pure-Dew C99 `libc_*` modules (`libc_ctype.dew`..`libc_time.dew`) are never auto-included for ordinary Dew programs (list systems modules explicitly in `dew.json` `"stdlib"` or on the CLI when needed, while `dew cc` auto-resolves only referenced `libc_*` modules on demand). `stdlib/option.dew` is auto-resolved whenever you reference `Option::*` methods or `option_*` functions, while prelude-only `Option::Some`/`Option::None` pulls zero stdlib modules.
 - **Direct compiler invocation:** When invoking `build/dewdrop-dew` directly (without `dew build`/`run`/`check`/`test`/`bench`/`compile`/`dump ir`), pass the `.dew` files explicitly:
 
 ```sh
@@ -40,7 +40,7 @@ build/dewdrop-dew app.dew stdlib/bytes.dew stdlib/json.dew > build/app.o
 
 ### Dependency rule
 
-Across all **63** stdlib modules, the shared dependency modules are **`stdlib/bytes.dew`**, **`stdlib/types.dew`**, **`stdlib/io.dew`**, **`stdlib/args.dew`**, **`stdlib/env.dew`**, **`stdlib/path.dew`**, **`stdlib/fs.dew`**, **`stdlib/time.dew`**, **`stdlib/math.dew`**, **`stdlib/fast_sort.dew`**, **`stdlib/ptr.dew`**, and **`stdlib/addr.dew`**:
+Across all **74** stdlib modules (63 Dew stdlib modules + 11 pure-Dew C99 `libc_*` modules), the shared dependency modules are **`stdlib/bytes.dew`**, **`stdlib/types.dew`**, **`stdlib/io.dew`**, **`stdlib/args.dew`**, **`stdlib/env.dew`**, **`stdlib/path.dew`**, **`stdlib/fs.dew`**, **`stdlib/time.dew`**, **`stdlib/math.dew`**, **`stdlib/fast_sort.dew`**, **`stdlib/ptr.dew`**, **`stdlib/addr.dew`**, and the `libc_*` core modules (`libc_errno.dew`, `libc_malloc.dew`, `libc_ctype.dew`, `libc_posix.dew`, `libc_printf.dew`, `libc_stdio.dew`, `libc_stdlib.dew`):
 
 | If you use... | Also include |
 | --- | --- |
@@ -54,11 +54,18 @@ Across all **63** stdlib modules, the shared dependency modules are **`stdlib/by
 | `process.dew` | `stdlib/bytes.dew`, `stdlib/types.dew`, `stdlib/io.dew`, `stdlib/env.dew`, `stdlib/path.dew`, `stdlib/fs.dew` |
 | `addr.dew`, `atomic.dew`, `slice.dew` | `stdlib/ptr.dew` |
 | `alloc_foundation.dew` | `stdlib/ptr.dew`, `stdlib/addr.dew` |
-| `arena.dew`, `arrays.dew`, `base64.dew`, `bitset.dew`, `bloom.dew`, `bytes.dew`, `compress.dew`, `crypto.dew`, `csv.dew`, `deque.dew`, `disjoint_set.dew`, `facet.dew`, `fenwick.dew`, `fmt.dew`, `glob.dew`, `hash.dew`, `heap.dew`, `hex.dew`, `json.dew`, `lru.dew`, `math.dew`, `numbers.dew`, `option.dew`, `path.dew`, `platform.dew`, `ptr.dew`, `random.dew`, `semver.dew`, `sort.dew`, `swar.dew`, `time.dew`, `toml.dew`, `trie.dew`, `types.dew`, `utf8.dew`, `uuid.dew`, `wasi.dew`, `yaml.dew` | *(standalone — `Option` and `Result` are built into the compiler prelude)* |
+| `libc_malloc.dew`, `libc_posix.dew`, `libc_printf.dew` | `stdlib/libc_errno.dew` |
+| `libc_math.dew` | `stdlib/libc_errno.dew`, `stdlib/math.dew` |
+| `libc_time.dew` | `stdlib/libc_errno.dew`, `stdlib/time.dew` |
+| `libc_string.dew` | `stdlib/libc_errno.dew`, `stdlib/libc_malloc.dew` |
+| `libc_stdlib.dew` | `stdlib/libc_ctype.dew`, `stdlib/libc_errno.dew`, `stdlib/libc_malloc.dew` |
+| `libc_stdio.dew` | `stdlib/libc_errno.dew`, `stdlib/libc_malloc.dew`, `stdlib/libc_posix.dew`, `stdlib/libc_printf.dew` |
+| `libc_scanf.dew` | `stdlib/libc_ctype.dew`, `stdlib/libc_errno.dew`, `stdlib/libc_malloc.dew`, `stdlib/libc_posix.dew`, `stdlib/libc_printf.dew`, `stdlib/libc_stdio.dew`, `stdlib/libc_stdlib.dew` |
+| `arena.dew`, `arrays.dew`, `base64.dew`, `bitset.dew`, `bloom.dew`, `bytes.dew`, `compress.dew`, `crypto.dew`, `csv.dew`, `deque.dew`, `disjoint_set.dew`, `facet.dew`, `fenwick.dew`, `fmt.dew`, `glob.dew`, `hash.dew`, `heap.dew`, `hex.dew`, `json.dew`, `libc_ctype.dew`, `libc_errno.dew`, `lru.dew`, `math.dew`, `numbers.dew`, `option.dew`, `path.dew`, `platform.dew`, `ptr.dew`, `random.dew`, `semver.dew`, `sort.dew`, `swar.dew`, `time.dew`, `toml.dew`, `trie.dew`, `types.dew`, `utf8.dew`, `uuid.dew`, `wasi.dew`, `yaml.dew` | *(standalone — `Option` and `Result` are built into the compiler prelude)* |
 
 > **Target-specific raw Wasm ABI files:** `stdlib/wasi.dew` and `stdlib/facet.dew` declare raw `extern "std:wasi"` / `extern "std:facet"` host imports; do not combine them with each other or with `stdlib/args.dew` (which declares `args_get`).
 
-*(For `fs.dew` and `sockets.dew` on WASI 0.2, link with `scripts/link_wasm.py --wasi2` or run `dew test --target=wasm32-wasip2`. For legacy `net.dew`/`http.dew` on Wasm, link with `--wasi-sockets-adapter`; see [Networking, Streams, FS & TLS](#10-zig-style-streams-sync-fs-ipv4ipv6-sockets-and-host-tls).)*
+*(For `fs.dew` and `sockets.dew` on WASI 0.2, use `dew build --target=wasm32-wasip2` or `dew test --target=wasm32-wasip2`. For legacy `net.dew`/`http.dew` on Wasm, link with `scripts/link_wasm.py --wasi-sockets-adapter`; see [Networking, Streams, FS & TLS](#10-zig-style-streams-sync-fs-ipv4ipv6-sockets-and-host-tls).)*
 
 ---
 
@@ -71,7 +78,7 @@ The entire standard library follows a consistent, zero-surprise style:
 3. **Mutating helpers return the new length:** Functions like `array_extend`, `bytes_append_string`, `append_u32_decimal`, `sort_u32`, `Deque::push_back`, and `BinaryHeap::push` return the resulting `U32` length.
 4. **Fallback-based containers:** `HashMap`, `Deque`, and `BinaryHeap` lookups/pops take a caller-chosen `fallback: U64` so they stay lightweight and non-allocating; use `.contains`, `.len`, or the `Option`-returning `*_opt` methods when you need to distinguish an empty/missing entry from a stored fallback value.
 5. **Opaque array-backed newtypes & method-only APIs:**
-   - **Every array-backed type in the standard library (36 types across 27 modules)** is a zero-overhead `pub opaque enum` thin newtype (`pub opaque enum HashMap { HashMap(Array<U64>) }`, `pub opaque enum Flags { Flags(Array<U8>) }`, `pub opaque enum BinBuf { BinBuf(Array<U8>) }`, `pub opaque enum Regex { Regex(Array<U32>) }`, etc.). Every constructor is a static method (`HashMap::new()`, `BitSet::new(n)`, `BinBuf::with_cap(cap)`, `Flags::new(prog, desc)`, `Regex::new()`), and every operation is a dot-call method (`m.put(k, v)`, `q.push_back(x)`, `r.read_line(&out, 64u32)`, `doc.parse(&src)`, `re.compile(pat)`) with automatic `T` ↔ `&T` receiver auto-borrowing and zero `OP_OBJECT_COPY`. Byte-buffer newtypes (`ByteBuffer`, `StringBuilder`, `StringList`, `BinBuf`, `PathBuf`) also expose `.as_bytes() -> &Array<U8>` and `.as_view() -> StrView` escape hatches.
+   - **Every array-backed type in the standard library (27 array-backed `pub opaque enum` types across 23 modules, out of 41 total `pub opaque enum` types across 26 modules)** is a zero-overhead `pub opaque enum` thin newtype (`pub opaque enum HashMap { HashMap(Array<U64>) }`, `pub opaque enum Flags { Flags(Array<U8>) }`, `pub opaque enum BinBuf { BinBuf(Array<U8>) }`, `pub opaque enum Regex { Regex(Array<U32>) }`, etc.). Every constructor is a static method (`HashMap::new()`, `BitSet::new(n)`, `BinBuf::with_cap(cap)`, `Flags::new(prog, desc)`, `Regex::new()`), and every operation is a dot-call method (`m.put(k, v)`, `q.push_back(x)`, `r.read_line(&out, 64u32)`, `doc.parse(&src)`, `re.compile(pat)`) with automatic `T` ↔ `&T` receiver auto-borrowing and zero `OP_OBJECT_COPY`. Byte-buffer newtypes (`ByteBuffer`, `StringBuilder`, `StringList`, `BinBuf`, `PathBuf`) also expose `.as_bytes() -> &Array<U8>` and `.as_view() -> StrView` escape hatches.
    - **Nominal `struct` and scalar thin newtypes** (`Duration`, `Instant`, `OpenFlags`, `ProcFlags`, `ByteSpan`, `DiffOp`, `Crc32`, `Fnv1a64`, `Adler32`, `CsvWriter`, `ParsedUrl`, `Command`, `JsonError`, `JsonDoc`, `JsonVal`, `Logger`, `LogLevel`, `LogFormat`, `RegexError`, `Dir`, `File`, `TcpStream`, `TcpListener`, `UdpSocket`, `TlsStream`, `Uuid`, `SemVer`, `DateTimeUtc`, `SlotKey`, `MiniBloom`, `Ordering`, `IpAddr`, `SocketAddr`, `PhysAddr`, `Ptr<t>`, `Atomic*`, `SpinLock`, `Option<t>`, `Result<t, e>`) likewise support both `Type::method(...)` and `value.method(...)` dot-call syntax.
    - **Intentionally transparent `type` aliases:** Only integer lane aliases (`Swar32 = U32`, `Swar64 = U64`) remain transparent so bitwise and arithmetic operators work directly without unwrapping.
    - **Built-in/prelude namespaces** (`Array::`, `String::`, `U8::`, `U32::`, `I32::`, `U64::`, `I64::`, `F32::`, `F64::`, `Option::`, `Result::`): `dew` auto-resolves on qualified `Type::method` calls and stdlib-declared types; bare dot-calls on built-ins (`xs.reverse()`, `s.starts_with(...)`, `x.sqrt()`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
@@ -93,7 +100,7 @@ The entire standard library follows a consistent, zero-surprise style:
 | `append_{f64,f32}_decimal` / `append_f64_fixed` | `(output, val[, decimals]) -> U32` | Ryu shortest-round-trip decimal formatting and fixed-point formatting (`nan`/`inf` safe) |
 | `{u32,u64,i32,i64}_{checked,saturating}_*`, `u64_mul_hi` | `(a, b) -> Option<T> \| T` | Checked, saturating, and 128-bit high-word integer arithmetic (`U32::checked_add`, ...) |
 
-`stdlib/math.dew` provides zero-libc pure IEEE-754 table-driven transcendentals (`MATH_PI`, `MATH_TAU`, `MATH_E`, `MATH_LN2`, `MATH_SQRT2`, `f64_sqrt`, `f64_cbrt`, `f64_exp`/`expm1`, `f64_ln`/`log1p`/`log2`/`log10`, `f64_pow`, `f64_sin`/`cos`/`tan` with exact Payne-Hanek large-angle reduction up to `F64::MAX`, `f64_atan`/`atan2`/`asin`/`acos`, `f64_sinh`/`cosh`/`tanh`, `f64_hypot`, `f64_erf`/`erfc`, `f64_from_f32`/`f32_from_f64`, full `f32_*` transcendentals, rounding, classification), portable integer bit operations (`rotl`/`rotr`, `clz`/`ctz`, `popcnt`, `bswap16/32/64`, `is_pow2`, `next_pow2`), and `F64::*` / `F32::*` / `U32::*` / `U64::*` / `U16::bswap` type-namespaced methods—all gated by a strict ULP accuracy suite (`scripts/check_math_ulp.py`: `0 ULP` `sqrt`, `<= 1 ULP` `exp`/`ln`, `<= 2 ULP` trig/hyperbolic/log/cbrt/hypot, `<= 3 ULP` `tan`/`pow`).
+`stdlib/math.dew` provides zero-libc pure IEEE-754 table-driven transcendentals (`MATH_PI`, `MATH_TAU`, `MATH_E`, `MATH_LN2`, `MATH_SQRT2`, `f64_sqrt`, `f64_cbrt`, `f64_exp`/`expm1`, `f64_ln`/`log1p`/`log2`/`log10`, `f64_pow`, `f64_sin`/`cos`/`tan` with exact Payne-Hanek large-angle reduction up to `F64::MAX`, `f64_atan`/`atan2`/`asin`/`acos`, `f64_sinh`/`cosh`/`tanh`, `f64_hypot`, `f64_erf`/`erfc`, `f64_from_f32`/`f32_from_f64`, full `f32_*` transcendentals, rounding, classification), portable integer bit operations (`rotl`/`rotr`, `clz`/`ctz`, `popcnt`, `bswap16/32/64`, `is_pow2`, `next_pow2`), and `F64::*` / `F32::*` / `U32::*` / `U64::*` / `U16::bswap` type-namespaced methods (targeting `0 ULP` `sqrt`, `<= 1 ULP` `exp`/`ln`, `<= 2 ULP` trig/hyperbolic/log/cbrt/hypot, `<= 3 ULP` `tan`/`pow`).
 
 ```dew
 test "parse and format integers" {
@@ -626,5 +633,15 @@ Pure-Dew, zero-GC utility modules with `Type::method` namespaces and zero leaked
 | `stdlib/regex.dew` | `bytes.dew` | Linear-time Thompson NFA / PikeVM (`O(N*M)`, zero recursion, zero ReDoS) as opaque `Regex`: `Regex::new()`, `re.compile*` -> `Result<U32, RegexError>`, `re.is_match*`, `re.find` -> `Option<ByteSpan>`, `re.find_all`, `re.replace_all` |
 | `stdlib/diff.dew` | `bytes.dew` | Two-row `O(min(N,M))`-space `Diff::levenshtein*`, Myers `O((N+M)D)` line diff `Diff::lines` with zero-overhead thin newtype `DiffOp` (`DIFF_EQUAL`/`DIFF_DELETE`/`DIFF_INSERT`), and `Diff::format_unified` |
 | `stdlib/stats.dew` | `math.dew`, `fast_sort.dew`, `types.dew`, `io.dew`, `bytes.dew` | Native `Array<F64>` `Stats::sum` (Neumaier), `mean`, `min`, `max`, Welford `variance`/`sample_variance`/`stddev`, non-mutating `median`/`percentile`/`iqr`/`mad`, `dot`, `covariance`/`sample_covariance`, and `correlation` |
+
+---
+
+## 14. Pure-Dew C99 Standard Library (`stdlib/libc_*.dew`)
+
+Eleven `auto: false` modules provide a standalone pure-Dew C99 `libc` paired with 22 bundled headers in `stdlib/libc/include/` for `dew cc` (automatically pulled in on demand unless `-ffreestanding` is passed):
+
+- `libc_ctype.dew`, `libc_errno.dew`, `libc_malloc.dew`, `libc_math.dew`, `libc_posix.dew`, `libc_printf.dew`, `libc_scanf.dew`, `libc_stdio.dew`, `libc_stdlib.dew`, `libc_string.dew`, `libc_time.dew`.
+
+See [C99 Frontend & Pure-Dew libc (`dew cc`)](../c99.md) for flags, headers, and `just check-c`.
 
 **Next:** [Testing, Targets, Linking & Foreign Functions →](06-testing-targets-and-ffi.md)

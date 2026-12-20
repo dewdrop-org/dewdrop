@@ -8,16 +8,16 @@ All numeric opcode constants are defined centrally in [`self_host/00_schema/ir_o
 
 > **Post-normalization invariants (`self_host/00_schema/tape_normalize.dew`, `self_host/00_schema/verify_ir.dew`):**
 > - **Parallel debug side-table:** The frontend emits `OP_DEBUG` (`16`) inline, then `normalize_tape_with_debug` extracts every `OP_DEBUG` record into a separate parallel side-table (`self_host/00_schema/debug_tape.dew`: 4-word header, 3-word scope entries, 7-word records keyed by SSA row ID), leaving **zero** `OP_DEBUG` rows in the normalized SSA tape (`VERIFY_STAGE_NO_DEBUG`). Mid-end and backend passes update the side-table via `debug_side_remap`, ensuring `--opt=release --debug-info=full` emits byte-identical `.text` to `--opt=release`.
-> - **Preserved `c`-word immediates:** Opcodes with an immediate payload in word `c` (`+3`) pre-liveness (`op_has_c_imm`: `OP_BYTES_COUNT`, `OP_VEC_REPLACE`, `OP_VEC_SHUFFLE`) have `(row, c)` extracted into a sorted `imms` side-table (`tape_imm_lookup`) immediately before `demand` writes liveness use-counts into `+3`.
+> - **Preserved `c`-word immediates:** Opcodes with an immediate payload in word `c` (`+3`) pre-liveness (`op_has_c_imm`: `OP_SELECT`, `OP_BYTES_COUNT`, `OP_VEC_REPLACE`, `OP_VEC_SHUFFLE`) have `(row, c)` extracted into a sorted `imms` side-table (`tape_imm_lookup`) immediately before `demand` writes liveness use-counts into `+3`.
 
 ## Disassembling IR
 
 ```sh
-./dew dump ir path/to/file.dew
-./dew dump ir --no-optimize path/to/file.dew
-./dew dump ir --guards path/to/file.dew
-./dew dump ir --file out.ir path/to/file.dew
-./dew --dump-ir --guards path/to/file.dew
+build/dew dump ir path/to/file.dew
+build/dew dump ir --no-optimize path/to/file.dew
+build/dew dump ir --guards path/to/file.dew
+build/dew dump ir --file out.ir path/to/file.dew
+build/dew --dump-ir --guards path/to/file.dew
 ```
 
 Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit implicit checked-runtime/prologue guards (`guard.recursion`, `guard.frame`, `guard.scratch`, `guard.handle`, `guard.bounds`, `guard.capacity`, `guard.ref`, `guard.task_limit`, `guard.task_join`), and append a per-function `;; guards:` count summary.
@@ -51,7 +51,7 @@ Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit im
 | `23` | `OP_EDGE` | `b`=target block, `c`=move list head, `e`=move list tail (`ty`=0) | `jump block-<T>[, $v0, ...] ;; $id` |
 | `24` | `OP_RETIRED_PHI` | *(retired; unified into `OP_PHI` = 38 + `OP_EDGE_MOVE`)* | *(rejected by verifier)* |
 | `25` | `OP_RETURN` | `a`=value, `ty`=0 | `return $a ;; $id` |
-| `26` | `OP_SELECT` | `a`=yes, `b`=no, `c`=phi (`OP_PHI`), `ty`=cond | `$phi = select $cond, $yes, $no` |
+| `26` | `OP_SELECT` | `a`=yes, `b`=no, `c`=cond (extracted to `imms` pre-liveness), `ty`=result type | `$id = select $cond, $yes, $no` |
 | `27` | `OP_TOMBSTONE` | retired row | *(metadata)* |
 | `28` | `OP_RUNTIME_CALL` | `a`=service ID, `b`=arg list, `ty`=type | `$id = runtime.<name> ...` |
 | `29` | `OP_BYTES_LITERAL` | `a`=literal entry, `ty`=type | `$id = bytes.const "<escaped>"` |
@@ -63,7 +63,7 @@ Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit im
 | `35` | `OP_BYTES_IS_NULL` | `a`=val, `ty`=bool | `$id = bytes.is_null $a` |
 | `36` | `OP_EDGE_MOVE` | `a`=val, `b`=next move on edge, `c`=prev move, `d`=edge, `e`=next move on phi, `ty`=phi (`OP_PHI`) | *(consumed by `OP_EDGE`)* |
 | `37` | `OP_MUTABLE_SNAPSHOT` | parser mutable snapshot | *(metadata)* |
-| `38` | `OP_PHI` | `a`=move list head (`0` if `OP_SELECT` target), `b`=owner `OP_BLOCK` (`0` if `OP_SELECT` target), `ty`=type | block parameter `($id)` (or target of `OP_SELECT`) |
+| `38` | `OP_PHI` | `a`=move list head, `b`=owner `OP_BLOCK`, `ty`=type | block parameter `($id)` |
 | `39` | `OP_LOOP_CONTEXT` | parser loop context | *(metadata)* |
 | `40` | `OP_GUARD_ZERO` | `a`=divisor, `ty`=0 | `guard.zero $a` |
 | `41` | `OP_GUARD_DIV_OVERFLOW` | `a`=lhs, `b`=rhs, `ty`=0 | `guard.div $a, $b` |
@@ -126,7 +126,7 @@ Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit im
 | `196` | `OP_BYTES_REDUCE_SUM_U64` | `a`=owner, `b`=bound, `ty`=u32 | `$id = bytes.reduce.sum_u64 $a, $b[, start <s>]` |
 | `197` | `OP_BYTES_COUNT` | `a`=owner, `b`=bound, `c`=needle (`0..255`), `ty`=u32 | `$id = bytes.count $a, $b, needle <n>[, start <s>]` |
 
-## Extended Scalar Bit-Manip, Math & Wide-Arithmetic Opcodes (`198..213`)
+## Extended Scalar Bit-Manip, Math & Wide-Arithmetic Opcodes (`198..215`)
 
 Pure, single-result SSA opcodes (eligible for compile-time constant folding, commutative GVN/CSE, and unsigned/known-bit range analysis):
 
@@ -148,6 +148,8 @@ Pure, single-result SSA opcodes (eligible for compile-time constant folding, com
 | `211` | `OP_I64_MUL_HI_S` | `a, b`=i64/u64, `ty`=i64/u64 | `$id = <ty>.mul_wide_s $a, $b` — high 64 bits of signed 64x64->128 product (commutative) |
 | `212` | `OP_U32_ADD_CARRY` | `a, b`=u32/i32, `ty`=u32/i32/bool | `$id = <ty>.add_carry $a, $b` — unsigned 32-bit add carry-out (`0` or `1`, commutative) |
 | `213` | `OP_U64_ADD_CARRY` | `a, b`=u64/i64, `ty`=u64/i64 | `$id = <ty>.add_carry $a, $b` — unsigned 64-bit add carry-out (`0` or `1`, commutative) |
+| `214` | `OP_I32_ANDNOT` | `a, b`=i32/u32, `ty`=i32/u32 | `$id = <ty>.andnot $a, $b` — 32-bit `~a & b` (`andn` on x86-64 BMI1 / RV64 Zbb / AArch64 `bic`) |
+| `215` | `OP_I64_ANDNOT` | `a, b`=i64/u64, `ty`=i64/u64 | `$id = <ty>.andnot $a, $b` — 64-bit `~a & b` (`andn` on x86-64 BMI1 / RV64 Zbb / AArch64 `bic`) |
 
 ## SIMD Vector Opcodes (`512..530`, `576..581`)
 
@@ -192,21 +194,21 @@ Bounds-checked vector and scalar loads/stores over packed `Array<T>` storage (`p
 
 ## Native Effect & Wasm Host Opcodes (`600..616`)
 
-Low-level memory, atomic, stack, privileged, and Wasm host-stack operations (`OP_NATIVE_EFFECT_FIRST = 600` .. `OP_NATIVE_EFFECT_LAST = 615`, classified as `IR_PROP_EFFECT`), plus parser-only task-join metadata (`616`):
+Low-level memory, atomic, stack, privileged, and Wasm host-stack operations (`OP_NATIVE_EFFECT_FIRST = 600` .. `OP_NATIVE_EFFECT_LAST = 615`), plus parser-only task-join metadata (`616`). `OP_ADDR_STATIC` (`608`) and `OP_ADDR_FUNC` (`610`) are classified as `IR_PROP_PURE`; the remaining `600..615` opcodes are `IR_PROP_EFFECT`, with `native_effect_pinned` permitting DCE of unused `OP_ADDR_STATIC`, `OP_ADDR_FUNC`, `OP_STACK_ALLOCA`, `OP_WASM_GLOBAL_GET`, and non-volatile `OP_MEM_LOAD` (`(mem_flags & 32) == 0`):
 
 | ID | Constant | Disassembly | Semantics |
 | --- | --- | --- | --- |
-| `600` | `OP_MEM_LOAD` (`OP_NATIVE_EFFECT_FIRST`) | `$id = mem.load ...` | Typed raw/volatile/unaligned memory load |
-| `601` | `OP_MEM_STORE` | `mem.store ...` | Typed raw/volatile/unaligned memory store |
+| `600` | `OP_MEM_LOAD` (`OP_NATIVE_EFFECT_FIRST`) | `$id = mem.load ...` | Direct-operand raw/volatile/unaligned load (zero `OP_ARG_LINK` chains: `a`=addr, `b`=mem_flags, `ty`=result_ty; volatile bit `32`) |
+| `601` | `OP_MEM_STORE` | `mem.store ...` | Direct-operand raw/volatile/unaligned store (zero `OP_ARG_LINK` chains: `a`=addr, `b`=val, `d`=mem_flags, `ty`=`TY_UNIT`; volatile bit `32`) |
 | `602` | `OP_ATOMIC_LOAD` | `$id = atomic.load ...` | Hardware atomic load with explicit ordering |
 | `603` | `OP_ATOMIC_STORE` | `atomic.store ...` | Hardware atomic store with explicit ordering |
 | `604` | `OP_ATOMIC_RMW` | `$id = atomic.rmw ...` | Atomic read-modify-write (exchange/add/sub/and/or/xor) |
 | `605` | `OP_ATOMIC_CAS` | `$id = atomic.cas ...` | Atomic compare-and-exchange |
 | `606` | `OP_MEM_FENCE` | `mem.fence` | Hardware or compiler memory barrier |
 | `607` | `OP_STACK_ALLOCA` | `$id = stack.alloca` | Aligned stack-frame allocation (`uninit` / `zeroed` / address-taken local) |
-| `608` | `OP_ADDR_STATIC` | `$id = addr.static` | Address of a `static` item |
+| `608` | `OP_ADDR_STATIC` | `$id = addr.static` | Address of a `static` item (`IR_PROP_PURE`) |
 | `609` | `OP_CALL_INDIRECT` | `$id = call.indirect ...` | Indirect call through a typed function pointer |
-| `610` | `OP_ADDR_FUNC` | `$id = addr.func` | Address of a function declaration (`fn_ptr` / `fn_ptr_address`) |
+| `610` | `OP_ADDR_FUNC` | `$id = addr.func` | Address of a function declaration (`fn_ptr` / `fn_ptr_address`; `IR_PROP_PURE`) |
 | `611` | `OP_MEM_BULK` | `mem.bulk ...` | Bulk raw `memcpy` / `memmove` / `memset` |
 | `612` | `OP_CPU_PRIV` | `[$id = ]cpu.priv ...` | Privileged/kernel CPU intrinsics: x86-64 (`cpu_pause`, `cpu_halt`, `irq_*`, `port_in/out*`, `cr2`/`cr3`, `invlpg`, `rdmsr`/`wrmsr`) and RV64 S-mode (`csrrw`/`csrrs`/`csrrc`/`csrrwi`/`csrrsi`/`csrrci`, `sfence_vma`, `fence_i`, `wfi`, `sret`, `ecall`, `ebreak`) |
 | `613` | `OP_WASM_GLOBAL_GET` | *(Wasm global load)* | Read a compiler-managed Wasm global |
@@ -228,3 +230,18 @@ Cross-target first-class SSA opcodes for vector lane shuffle/swizzle, bitwise ve
 | `622` | `OP_PACKED_STORE_F64X2` | `a`=hoist flags, `b`=`OP_ARG_LINK` list `[arr, idx, val]`, `ty`=`Unit` | `packed.store_f64x2 $arr, $idx, $val` (`Array<F64>`/`Array<U64>` + `&...`, checks `(u64)idx + 2 <= len` before storing) |
 | `623` | `OP_PACKED_STORE_U32X4` | `a`=hoist flags, `b`=`OP_ARG_LINK` list `[arr, idx, val]`, `ty`=`Unit` | `packed.store_u32x4 $arr, $idx, $val` (`Array<U32>` + `&...`, checks `(u64)idx + 4 <= len` before storing) |
 | `624` | `OP_PACKED_STORE_U8X16` | `a`=hoist flags, `b`=`OP_ARG_LINK` list `[arr, idx, val]`, `ty`=`Unit` | `packed.store_u8x16 $arr, $idx, $val` (`Array<U8>` + `&...`, checks `(u64)idx + 16 <= len` before storing) |
+
+## Span Metadata, C99 Variadics & Formal Verification Opcodes (`625..639`)
+
+| ID / Range | Constant | Classification | Disassembly / Semantics |
+| --- | --- | --- | --- |
+| `625` | `OP_SPAN_MAKE` | `IR_PROP_META` | Frontend-only `StrView` `(ptr, len)` pairing metadata; stripped to `OP_TOMBSTONE` by `tape_normalize.dew` |
+| `626` | `OP_VA_START` (`OP_VA_FIRST`) | `IR_PROP_EFFECT` (pinned) | `va.start ...` — C99 variadic `va_list` initialization (`OP_ARG_LINK` list) |
+| `627` | `OP_VA_ARG` | `IR_PROP_EFFECT` (pinned) | `$id = va.arg ...` — C99 variadic argument read (`OP_ARG_LINK` list) |
+| `628` | `OP_VA_END` | `IR_PROP_EFFECT` (pinned) | `va.end ...` — C99 variadic `va_list` teardown |
+| `629` | `OP_VA_COPY` (`OP_VA_LAST`) | `IR_PROP_EFFECT` (pinned) | `va.copy ...` — C99 variadic `va_list` copy |
+| `630..639` | `OP_PROOF_REQUIRES` (`OP_PROOF_FIRST=630`), `OP_PROOF_RETURNS` (`631`), `OP_PROOF_INVARIANT` (`632`), `OP_PROOF_DECREASES` (`633`), `OP_PROOF_ASSERT` (`634`), `OP_PROOF_ASSUME` (`635`), `OP_PROOF_BEGIN` (`636`), `OP_PROOF_END` (`637`), `OP_PROOF_FORALL` (`638`), `OP_PROOF_BY` (`OP_PROOF_LAST=639`) | `IR_PROP_META` | Frontend-only `--prove` formal verification rows emitted by `proof_lower.dew` and extracted into the parallel per-function `proof_side` side-table by `tape_normalize.dew` (zero surviving rows in the normalized SSA tape) |
+
+### Proof Tape (`PROOF_TAPE`) & Verified Fact Bit
+
+Under `--prove`, `self_host/00_schema/proof_tape.dew` and `self_host/00_schema/ir_opcodes.dew` define the flat 4-word `PROOF_TAPE` (`PF_STRIDE = 4`: `[pf_op, dst_fact, a1, a2]`, opcodes `PF_CONST..PF_DISCHARGE = 1..17`), fact kinds (`PFACT_* = 1..13`), obligation kinds (`POB_* = 0..11`), and verdicts (`PVERDICT_* = 0..2`) checked linearly by `proof_check.dew`. Once verified, `proof_opt_bridge.dew` marks proven bounds-checked runtime calls with `RUNTIME_SVC_PROVEN_BOUNDS_BIT = 512` so backends elide redundant bounds checks (see [docs/formal-verification.md](formal-verification.md)).

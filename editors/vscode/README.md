@@ -24,6 +24,10 @@ Runs **100% out of the box** for editing, formatting, and whole-project compilat
 - **Play button (▶) on `.dew` files** / `Dewdrop: Debug Project` — build with debug info and launch native `dewbug` on the current Dew project
 - `Dewdrop: Run Project` — run the current Dew project (`dew run`) in a VS Code task terminal (Play button dropdown)
 - `Dewdrop: Run Project (Release)` — run the current Dew project with release optimizations (`dew run --opt=release`)
+- `Dewdrop: Only Perform Proofs` — verify formal contracts across the current project (`dew check --prove`) without emitting binaries
+- `Dewdrop: Build` — build the current Dew project (`dew build`)
+- `Dewdrop: Build with Proofs` — verify contracts and build (`dew build --prove`)
+- `Dewdrop: Build and Optimize with Proofs` — verify contracts and build with release optimizations and proof-verified fact promotion (`dew build --opt=release --prove`)
 - `Dewdrop: Build Project (Release)` — build a release native binary into `build/release/` (`dew build --opt=release`)
 - `Dewdrop: Compile Project (Wasm)` — compile the current Dew project to WebAssembly via bundled `dewdrop.wasm` and report diagnostics
 - `Dewdrop: Run Tests` / **Run Test** CodeLens — run project tests or an individual `test "..."` block (`dew test`)
@@ -32,4 +36,4 @@ Runs **100% out of the box** for editing, formatting, and whole-project compilat
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/jtenner/dewdrop/blob/master/LICENSE) (bundled as `LICENSE.txt` in the published VSIX).

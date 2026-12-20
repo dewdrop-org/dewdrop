@@ -200,7 +200,7 @@ On Linux (`x86_64`, `aarch64`, `riscv64`) and desktop (`macos-x86_64`, `macos-aa
 - **Tuning and verification:**
   - Set `DEW_TASK_WORKERS` to `0`–`16` (default `2`; `0` runs all tasks inline) and `DEW_TASK_QUEUE` to `1`–`16`.
   - Run `just check-scoped-tasks` (with `requirements-check.txt`) to exercise worker scheduling, desktop cross-linking, and WASI serial semantics (`SELF_HOST_PLATFORM` selects a desktop host compiler; QEMU runs Linux AArch64; `WINE` launches Windows x86-64 probes).
-  - Run `python3 scripts/benchmark_scoped_tasks.py` to compare direct calls, inline tasks, and the worker pool on paired integer kernels (reporting wall time per pair and peak RSS).
+  - Run `build/dew bench` on task benchmarks to measure direct calls, inline tasks, and worker-pool scheduling.
 
 ### OS and Wasm Platform Contracts
 
@@ -228,6 +228,7 @@ Linux behavioral invariants:
 - Read loops retry `EINTR`, accept EOF, and bound partial progress by the requested range; zero-progress nonempty writes fail; file owners close descriptors exactly once.
 - TCP loopback uses a 16-byte IPv4 `sockaddr` (plus IPv6 support in `stdlib/sockets.dew`) and sends with `MSG_NOSIGNAL`.
 - Code publication seals mappings RX and executes AArch64 cache maintenance or RV64 `riscv_flush_icache` with process scope so instruction fetch stays synchronized across CPU migration. References: [Linux RV64 instruction synchronization](https://docs.kernel.org/arch/riscv/cmodx.html), [Arm AAPCS64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst), [RISC-V psABI](https://github.com/riscv-non-isa/riscv-elf-psabi-doc).
+- **Compiler-host slab policy & `--prove` W^X JIT (`runtime/checked/`, `runtime/driver/parallel.dew`):** Linux `compiler_host == "true"` builds use a tuned slab policy (16 KiB minimum slab, 1.25× growth above 1 MiB, `MADV_NOHUGEPAGE` at >= 2 MiB, 5 size classes 8–128 KiB with retention caps 4/2/1/0). For `--prove` workloads on Linux compiler hosts, `runtime/driver/parallel.dew` exports `ds_compiler_proof_jit_arch()` and `ds_compiler_proof_jit_exec(code, code_bytes, io)` enforcing `code_bytes <= 65536` and strict W^X (`reserve -> commit(RW) -> memcpy -> publish(RX) -> call -> release`).
 
 #### macOS and Windows
 
@@ -240,6 +241,7 @@ Linked Wasm commands export a no-result `_start` to the host and expose runtime 
 - **WASI Preview 1:** Adapter maps host `EINTR` to a retry; a WAT adapter narrows the 9-argument `path_open`; Dew obtains arguments, locates a directory preopen, bounds file size, reads positionally, and calls clock/entropy APIs.
 - **Facet 0.1:** Adapter preserves multi-value stream discovery and write results (`i64` count + `i32` error).
 - **WASI 0.2 & Component Sockets:** `--wasi2` emits pure adapter-free WASI 0.2 command components with native FS, streams, clocks, and IPv4/IPv6 TCP + UDP. For Preview 1 component socket bridging, the socket adapter takes 5 scalar arguments and expands IPv4 start operations to the 15 canonical ABI arguments; Dew ties stream list allocation to a lent span, clears the loan after reading, and drops acquired pollables, streams, sockets, and network handles.
+- **Wasm runtime fast paths (`runtime/checked/wasm.dew`, `wasm_js.dew`, `runtime/driver/artifact.dew`):** Memory 0 offset `44` holds the active owner checked-context pointer (non-zero iff unpoisoned) for branchless inline fast paths (`wasm_opt.dew`), scratch bin selection uses `clz`-based power-of-two sizing (`scratch_bin_index`), and Wasm compiler builds stage output through a 64 KiB artifact buffer (`65536` bytes vs. `3072` on native).
 
 References: [Wasm multi-memory encoding](https://webassembly.github.io/multi-memory/core/binary/instructions.html), [WASI Preview 1](https://github.com/WebAssembly/WASI/tree/main/legacy/preview1), [Component Canonical ABI](https://github.com/WebAssembly/component-model/blob/main/design/mvp/CanonicalABI.md), [Facet 0.1 specification](https://github.com/jtenner/facet-spec/blob/becd879ae05c9b44d107ba0fb31c24f43fb521c8/SPEC.md).
 
@@ -261,7 +263,7 @@ wasmtime build/scalars-wasi.wasm
   - *Linux static & host TLS:* Executables link statically with zero libc and no dynamic interpreter unless `stdlib/tls.dew` (`ds_tls_*`) is referenced or `--host-tls` is passed, which links the host OpenSSL provider automatically.
   - *RISC-V RV64:* Default builds target scalar **RV64GC + Zba + Zbb** (StarFive VisionFive 2 / JH7110 / RVA22) with zero RVV 1.0 instructions; pass `--no-zba` and/or `--no-zbb` for pure RV64GC without bitmanip instructions, or `--rvv` for VLEN-agnostic RVV 1.0 auto-vectorization of counted scalar loops.
   - *Desktop stdlib parity & on-demand Winsock2:* Native macOS and Windows checked runtimes provide full stdlib parity for console streams, files/FS (`stdlib/files.dew`, `stdlib/fs.dew`), clocks (`stdlib/time.dew`), CLI args/env/cwd (`stdlib/args.dew`, `stdlib/env.dew`), child processes (`stdlib/process.dew`), and IPv4/IPv6 TCP/UDP/DNS networking (`stdlib/net.dew`, `stdlib/sockets.dew`, `stdlib/http.dew`). On Windows, `ws2_32.dll` (`runtime/checked/net_windows.dew`, `windows_net_abi.S`) is linked **on demand** only when `ds_tcp_*`, `ds_net_*`, or `ds_http_*` symbols are referenced, keeping non-network binaries strictly `kernel32.dll`-only. Host TLS (`stdlib/tls.dew`) is Linux-only; macOS and Windows link `tls_unsupported.dew` (`tls_supported() == false`).
-  - *Desktop release archives:* macOS and Windows release archives ship native `dewdrop`, `dewlink`, `dewbug`, and `dewdis` binaries alongside the portable Python `dew` CLI wrapper and Wasm formatter/LSP bundle (native `dew`/`dewtest`/`dewbench`/`dewfmt` and `dewpkg` currently ship on Linux).
+  - *Desktop release archives:* macOS and Windows release archives ship 100% compiled native Dew binaries (`dewdrop`, `dew`, `dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`, `dewdis`; `.exe` on Windows) plus `runtime/`, `stdlib/` (74 modules including 11 pure-Dew C99 `libc_*` modules + `stdlib/libc/include/`), and `LICENSE`—with zero Python or Node.js wrappers (Linux `x86_64`/`aarch64` archives additionally include `dewpkg`).
 - **WebAssembly targets (`scripts/link_wasm.py`, `scripts/link_wasm_js.py`):**
   - `link_wasm.py` composes application and runtime via WABT and Binaryen: defaults to WASI Preview 1, auto-selects Facet 0.1 for Facet-only imports (`--facet` explicit), or emits a pure adapter-free WASI 0.2 command component with `--wasi2`.
   - `dew build --target=wasm-js` (`scripts/link_wasm_js.py`) emits JavaScript/TypeScript ESM bundles (`.wasm` + `.mjs` + `.d.ts`).
@@ -351,8 +353,8 @@ just check-checked-runtime --require-emulators --dew build/dewdrop-dew
 python3 scripts/check_wasi_socket_abi.py --dew build/dewdrop-dew
 just check-self-host-native-rebuild
 just release-linux
-python3 scripts/package_release.py build/dewdrop-dew-stripped build/dewdrop-linux-x86_64.zip
-python3 scripts/package_release.py build/self-rebuild/dewdrop.wasi.wasm build/dewdrop-wasi.zip --wasi
+python3 scripts/package_release.py build/dewdrop-dew-stripped build/dewdrop-linux-x86_64.tar.gz
+python3 scripts/package_release.py build/self-rebuild/dewdrop.wasi.wasm build/dewdrop-wasm32-wasi.tar.gz --wasi
 ```
 
 Set `DEW_WASI_SOCKETS_ADAPTER` to the pinned Preview 1 command adapter when running the Preview 1 component-socket test. Historical migration CI evidence (all 8 desktop foundation jobs and clean no-Zig release verification): [foundation desktop CI (`39f5fc7c`)](https://github.com/jtenner/dewdrop/actions/runs/46538930030), [compiler & release CI](https://github.com/jtenner/dewdrop/actions/runs/46548232426), and [foundation & native runtime CI](https://github.com/jtenner/dewdrop/actions/runs/46548232428).
@@ -361,7 +363,7 @@ Set `DEW_WASI_SOCKETS_ADAPTER` to the pinned Preview 1 command adapter when runn
 
 ## Performance Measurements
 
-> **Current self-build scaling:** For newer multi-file self-build timings (~102 ms Wasm / ~107 ms x86-64, 1,984 KiB RSS on 40 files) and linear scaling up to 16,384 routines, see [`docs/retained-tape-scaling.md`](retained-tape-scaling.md#full-compiler-self-build-2026-12-02).
+> **Self-build scaling & current budget:** For the historical 40-file self-build timings (~102 ms Wasm / ~107 ms x86-64, 1,984 KiB RSS, measured 2026-12-02) and synthetic scaling up to 16,384 routines, see [`docs/retained-tape-scaling.md`](retained-tape-scaling.md#full-compiler-self-build-2026-12-02). For the current 98-file compiler's live compile-time and peak-RSS gate, run `just check-compile-budget` (`scripts/check_compile_budget.py`).
 
 The tables below preserve the Linux x86-64 Zig-to-Dew runtime migration checkpoint (`90ead0f9`–`b8fc8235`) measured on an AMD Ryzen 7 8845HS. Each compiler sample built the complete multi-file self-host source to Wasm with byte-identical output across 7 alternating pinned-core runs after 2 warmups.
 

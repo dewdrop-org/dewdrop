@@ -1,4 +1,4 @@
-# Dew standard library (63 modules)
+# Dew standard library (74 modules)
 
 The `dew` CLI (`dew build`, `dew run`, `dew check`, `dew test`, `dew bench`, `dew compile`, and `dew dump ir`) and the VS Code LSP **automatically resolve standard library modules and their transitive dependencies** based on the symbols your code uses—with zero language syntax changes:
 
@@ -17,7 +17,7 @@ You can also declare stdlib modules explicitly in `dew.json` (transitive depende
 }
 ```
 
-Pass `--no-auto-stdlib` to opt out of symbol-based auto-resolution, or set `DEW_STDLIB_DIR` to override the stdlib directory. Target-specific raw Wasm ABI files (`wasi.dew`, `facet.dew`) and low-level `unsafe`/opaque systems modules (`ptr.dew`, `addr.dew`, `slice.dew`, `atomic.dew`, `alloc_foundation.dew`) are never auto-included—list them explicitly in `dew.json` `"stdlib"` or on the CLI when needed. Modules that collide with a top-level declaration in your own sources (or `freestanding;` units) are skipped automatically. When invoking `dewdrop` directly (or passing explicit `stdlib/*.dew` paths alongside your sources), all declarations continue to share one flat package scope and explicit stdlib paths are deduplicated cleanly.
+Pass `--no-auto-stdlib` to opt out of symbol-based auto-resolution, or set `DEW_STDLIB_DIR` to override the stdlib directory. Target-specific raw Wasm ABI files (`wasi.dew`, `facet.dew`), low-level `unsafe`/opaque systems modules (`ptr.dew`, `addr.dew`, `slice.dew`, `atomic.dew`, `alloc_foundation.dew`), and the 11 pure-Dew C99 `libc_*` modules (`libc_ctype.dew`..`libc_time.dew`) are never auto-included for ordinary Dew programs—list systems modules explicitly in `dew.json` `"stdlib"` or on the CLI when needed, while `dew cc` auto-resolves only the referenced `libc_*` modules on demand. Modules that collide with a top-level declaration in your own sources (or `freestanding;` units) are skipped automatically. When invoking `dewdrop` directly (or passing explicit `stdlib/*.dew` paths alongside your sources), all declarations continue to share one flat package scope and explicit stdlib paths are deduplicated cleanly.
 
 The machine-readable module and symbol table lives in `stdlib/manifest.json` (generated and checked with `python3 scripts/generate_stdlib_manifest.py --check` or `just check-stdlib-manifest`).
 
@@ -82,8 +82,7 @@ Most stdlib modules (55 of 56 auto-resolved modules) provide type-namespaced fun
   `f64_pow`, `f64_sin`/`cos`/`tan` with exact Payne-Hanek large-angle reduction,
   `f64_atan`/`atan2`/`asin`/`acos`, `f64_sinh`/`cosh`/`tanh`, `f64_hypot`,
   `f64_erf`/`erfc`, `f64_from_f32`/`f32_from_f64`, full `f32_*` transcendentals,
-  rounding, classification) and portable integer bitops, gated by
-  `scripts/check_math_ulp.py`.
+  rounding, classification) and portable integer bitops.
 - `platform.dew`: compile-time target/OS introspection (`Platform::*`,
   `platform_arch`, `platform_os`, `platform_is_linux`/`is_macos`/`is_windows`/
   `is_wasi`/`is_unix`/`is_wasm`, `platform_path_sep`, `platform_path_list_sep`,
@@ -533,3 +532,27 @@ layouts, `Option<NonNull<T>>` zero-niche optimization, and explicit `unsafe` blo
 Run `just check-native-memory` to run the full positive, negative, cross-module
 opacity, native allocator execution, `llvm-objdump` codegen inspection, and
 bare-metal `--os=none --profile=kernel` ELF verification suite.
+
+## Pure-Dew C99 libc modules (`dew cc`)
+
+Eleven `auto: false` modules implement a standalone pure-Dew C99 standard
+library paired with 22 bundled headers under `stdlib/libc/include/` (`assert.h`,
+`ctype.h`, `errno.h`, `fcntl.h`, `float.h`, `inttypes.h`, `limits.h`, `math.h`,
+`stdalign.h`, `stdarg.h`, `stdbool.h`, `stddef.h`, `stdint.h`, `stdio.h`,
+`stdlib.h`, `stdnoreturn.h`, `string.h`, `strings.h`, `time.h`, `unistd.h`,
+`sys/stat.h`, `sys/types.h`). `dew cc` pulls in only the referenced modules
+automatically (unless `-ffreestanding` is set):
+
+- `libc_ctype.dew`: ASCII character classification and case conversion (`isalpha`, `isdigit`, `isspace`, `tolower`, `toupper`, …).
+- `libc_errno.dew`: Thread/process `errno` storage and standard error codes.
+- `libc_malloc.dew`: Pure-Dew heap allocator (`malloc`, `calloc`, `realloc`, `free`).
+- `libc_math.dew`: C99 `<math.h>` entry points backed by `stdlib/math.dew`.
+- `libc_posix.dew`: Low-level POSIX/file descriptor operations (`open`, `close`, `read`, `write`, `lseek`, `stat`, …).
+- `libc_printf.dew`: Formatted output family (`printf`, `fprintf`, `sprintf`, `snprintf`, `v*printf`).
+- `libc_scanf.dew`: Formatted input family (`scanf`, `fscanf`, `sscanf`, `v*scanf`).
+- `libc_stdio.dew`: Buffered `FILE *` streams (`fopen`, `fclose`, `fread`, `fwrite`, `fgets`, `fputs`, `fseek`, `ftell`, `fflush`, `stdin`/`stdout`/`stderr`).
+- `libc_stdlib.dew`: Conversions, sorting, searching, RNG, and process helpers (`strtol`, `strtod`, `atoi`, `qsort`, `bsearch`, `rand`, `exit`, `abort`, `getenv`).
+- `libc_string.dew`: Memory and C-string operations (`memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`, `strcpy`, `strchr`, `strstr`, `strdup`, …).
+- `libc_time.dew`: C99 `<time.h>` clock and calendar routines (`time`, `clock`, `gmtime`, `localtime`, `mktime`, `strftime`, `difftime`) backed by `stdlib/time.dew`.
+
+Run `just check-c` to verify the C99 frontend, streaming preprocessor, and pure-Dew libc suite (see [`docs/c99.md`](../docs/c99.md)).

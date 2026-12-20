@@ -128,7 +128,7 @@ Select output targets with `--target=TARGET` and override the OS seen by `#featu
 | Platform | Linking Model | Runtime Characteristics |
 | --- | --- | --- |
 | **Linux x86-64 / AArch64 / RV64** | Static ELF, **zero libc** (`dewlink` / `lld -flavor gnu -static`; on-demand runtime linking, executable DCE, auto-links OpenSSL only if `stdlib/tls.dew` is used; bare-metal `--os none --text-base` supported for S-mode/OpenSBI kernels) | Full checked runtime, parallel scoped tasks, streams/sync FS, IPv4/IPv6 TCP+UDP, DNS, HTTP/TLS, AVX2 / 128-bit NEON / RV64 Zba+Zbb & opt-in `--rvv` RVV 1.0 auto-vectorization, self-hosted compiler host |
-| **macOS x86-64 / AArch64** | ELF translated to Mach-O, links `libSystem` | Full native checked runtime & stdlib parity (streams, sync FS, clocks, args/env, processes, IPv4/IPv6 TCP+UDP/DNS), `MAP_JIT` code publication, parallel scoped tasks (pthreads), self-hosted compiler host *(host TLS remains Linux-only; desktop archives ship native `dewdrop`/`dewbug`/`dewdis` + Python `dew` wrapper + Wasm fmt/LSP)* |
+| **macOS x86-64 / AArch64** | ELF translated to Mach-O, links `libSystem` | Full native checked runtime & stdlib parity (streams, sync FS, clocks, args/env, processes, IPv4/IPv6 TCP+UDP/DNS), `MAP_JIT` code publication, parallel scoped tasks (pthreads), self-hosted compiler host *(host TLS remains Linux-only; desktop archives ship 100% compiled native `dewdrop`, `dew`, `dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`, `dewdis`)* |
 | **Windows x86-64 / AArch64** | ELF translated to COFF, imports `kernel32` (and `ws2_32.dll` on demand when networking is used) | Full native checked runtime & stdlib parity (streams, sync FS, clocks, args/env, processes, IPv4/IPv6 TCP+UDP/DNS via Winsock2 thunks), parallel scoped tasks (Win32), SysV-to-Win64 thunks; x86-64 supports compiler host *(host TLS remains Linux-only)* |
 | **Wasm WASI Preview 1** | Core Wasm merged with checked runtime + `wasi.wat` | Multi-memory command (`_start` + `memory`), files (preopen), clocks, serial tasks, WASI self-hosted compiler |
 | **Wasm WASI 0.2 (pure `--wasi2`)** | Adapter-free WASI 0.2 component (`link_wasm.py --wasi2`) | Native WASI 0.2 FS, streams, clocks, and IPv4/IPv6 TCP + UDP with zero Preview 1 adapter |
@@ -175,21 +175,24 @@ Useful native linking flags (accepted by `dewlink`, `dew build`, and `dew test` 
 - `--compiler-host` / `--debugger-host` *(for `dewlink`)* — link the compiler-driver I/O layer or `dewbug` OS debugger host adapter.
 - `dew self-host PLATFORM OUTPUT` — cross-build the self-hosted compiler for `linux-{x86_64,aarch64,riscv64}`, `macos-{aarch64,x86_64}`, or `windows-x86_64`.
 
-### WebAssembly linking (`scripts/link_wasm.py`)
+### WebAssembly linking (`dew build` / `dewlink`)
 
 ```sh
-# WASI Preview 1 command (default)
-./dew --target=wasm32-wasi app.dew > build/app.wasm
-python3 scripts/link_wasm.py build/app.wasm build/app-wasi.wasm
+# WASI Preview 1 command (one-step build)
+dew build --target=wasm32-wasi -o build/app-wasi.wasm app.dew
 wasmtime run -W multi-memory=y build/app-wasi.wasm
 
 # Pure adapter-free WASI 0.2 component (FS, streams, clocks, IPv4/IPv6 TCP & UDP)
-python3 scripts/link_wasm.py --wasi2 build/app.wasm build/app-wasi2.wasm
+dew build --target=wasm32-wasip2 -o build/app-wasi2.wasm app.dew
 wasmtime run -W multi-memory=y --dir=. -S inherit-network=y -S allow-ip-name-lookup=y build/app-wasi2.wasm
 
+# Explicit two-step linking with dewlink (or reference script scripts/link_wasm.py)
+dew --target=wasm32-wasi app.dew > build/app.wasm
+dewlink --target wasm32-wasi build/app.wasm -o build/app-wasi.wasm
+
 # Facet 0.1 command (auto-detected if importing std:facet, or pass --facet)
-./dew --target=wasm32-unknown --os=facet app.dew > build/app-facet.wasm
-python3 scripts/link_wasm.py --facet build/app-facet.wasm build/app-facet-cmd.wasm
+dew --target=wasm32-unknown --os=facet app.dew > build/app-facet.wasm
+dewlink --target wasm32-unknown --os facet build/app-facet.wasm -o build/app-facet-cmd.wasm
 
 # Legacy WASI 0.2 sockets component (for stdlib/net.dew and stdlib/http.dew)
 python3 scripts/link_wasm.py build/app.wasm build/app-net.wasm \
@@ -221,7 +224,21 @@ Before exiting, the runtime verifies that all scratch slots, recursion frames, c
 
 ---
 
-## 5. Foreign Functions (`extern`)
+## 5. Compiling C99 (`dew cc`) & Formal Verification (`--prove`)
+
+- **Native C99 frontend (`dew cc`):** Dewdrop compiles C99 source files (and mixed `.c` + `.dew` programs via `dew build`/`run`/`compile`/`check`) directly into its SSA tape using the streaming preprocessor (`tooling/common/c_pp.dew`), 22 bundled headers (`stdlib/libc/include/`), and 11 demand-resolved pure-Dew `libc_*` modules (`stdlib/libc_*.dew`):
+  ```sh
+  dew cc -O3 -o build/hello hello.c
+  dew cc -c -O2 -Iinclude -DNDEBUG -o build/util.o util.c
+  dew cc -E -Iinclude main.c
+  dew cc -O3 --target=aarch64 --os=linux -o build/hello-arm64 hello.c
+  ```
+  Pass `-ffreestanding` to opt out of automatic `libc_*` resolution. Run `just check-c` to verify the C99 conformance and pure-Dew libc suites. See [C99 Frontend & Pure-Dew libc (`dew cc`)](../c99.md).
+- **Formal verification (`--prove`):** Pass `--prove` to `dew check`, `dew build`, `dew compile`, or `dew test` to execute first-class contracts (`requires`, `returns`, `invariant`, `decreases`, `prove`, `proof`) through the trusted linear proof-tape kernel and promote verified facts into the optimizer (see [Formal Verification Specification](../formal-verification.md)).
+
+---
+
+## 6. Foreign Functions (`extern`)
 
 Use `extern` to call native C/assembly symbols, WebAssembly host functions, or installed foreign packages.
 
