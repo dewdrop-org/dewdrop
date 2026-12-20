@@ -824,7 +824,104 @@ fn norm_update_existing_debug_side(
 //   bits 1..3 : min_ratio_shift (0 = unconditional; K > 0 = require (strip_cnt << K) >= n_rows)
 //   bit 4     : force_on_alias (when set with min_ratio_shift > 0, always compact if OP_ALIAS/OP_BOOL_PROOF exist)
 // Returns u32_pair(new_result, did_compact) where did_compact == 1 iff full compaction ran.
-fn normalize_tape_core(tape: Words, result: U32, dbg: Words, mode_flags: U32) -> U64 {
+fn proof_remap_one_addr(positions: Words, addr: U32, old_end: U32) -> U32 {
+    if addr < TAPE_FIRST_ROW || addr >= old_end { return addr; }
+    let ri = u32_high(u32_pair(addr, 0u32) * ROW_DIV7_MAGIC);
+    if ri * TAPE_STRIDE != addr || ri >= positions.length { return addr; }
+    let mapped = positions[ri];
+    if mapped == 0 { return addr; }
+    mapped & U32_LOW31_MASK
+}
+
+fn proof_mini_operand_mask(op: U32) -> U32 {
+    if op == OP_CONST || op == OP_PARAM || op == OP_PARAM_U8 || op == OP_BYTES_LITERAL || op == OP_BLOCK { return 0u32; }
+    if op == OP_CALL || op == OP_RUNTIME_CALL { return 4u32; }
+    if op == OP_ARG_LINK { return 6u32; }
+    if op == OP_PROOF_FORALL { return 14u32; }
+    if op == OP_PROOF_BEGIN { return 2u32; }
+    if op == OP_SELECT { return 70u32; }
+    if op == OP_OBJECT_LOAD || op == OP_OBJECT_SLICE || op == OP_DEFERRED_LOAD || op == OP_DEFERRED_SLICE ||
+        op == OP_BYTES_LEN || op == OP_BYTES_LOAD8 || op == OP_BYTES_IS_NULL || op == OP_U32_LOW ||
+        op == OP_U32_HIGH || op == OP_U32_FROM_U8 || op == OP_U8_SHR_IMM || op == OP_REBRAND ||
+        op == OP_I32_EQZ || op == OP_I64_EQZ || (op >= OP_I32_CLZ && op <= OP_I32_POPCNT) ||
+        (op >= OP_I64_CLZ && op <= OP_I64_POPCNT) || (op >= OP_F32_ABS && op <= OP_F32_SQRT) ||
+        (op >= OP_F64_ABS && op <= OP_F64_SQRT) || (op >= OP_I64_EXTEND_I32_S && op <= OP_F64_REINTERPRET_I64) {
+        return 2u32;
+    }
+    6u32
+}
+
+fn proof_side_remap_ext(pside: Words, positions: Words, old_end: U32) -> Unit {
+    if pside.length < PSIDE_HDR_WORDS || old_end <= TAPE_FIRST_ROW { return; }
+    var rec = PSIDE_HDR_WORDS;
+    while rec + PSIDE_REC_STRIDE <= pside.length {
+        let mlen = pside[rec + 6];
+        let anch = pside[rec];
+        if anch >= TAPE_FIRST_ROW && anch < old_end {
+            pside[rec] = proof_remap_one_addr(positions, anch, old_end);
+        }
+        let cond = pside[rec + 4];
+        if cond < PSIDE_PARAM_TAG && cond >= TAPE_FIRST_ROW && cond < old_end {
+            pside[rec + 4] = proof_remap_one_addr(positions, cond, old_end);
+        }
+        let mbase = rec + PSIDE_REC_STRIDE;
+        var off = 0u32;
+        while off + TAPE_STRIDE <= mlen {
+            let mop = pside[mbase + off];
+            let mask = proof_mini_operand_mask(mop);
+            var f = 1u32;
+            while (mask >> f) != 0 {
+                if (mask & (1u32 << f)) != 0 {
+                    let v = pside[mbase + off + f];
+                    if v < PSIDE_PARAM_TAG && v >= TAPE_FIRST_ROW && v < old_end {
+                        pside[mbase + off + f] = proof_remap_one_addr(positions, v, old_end);
+                    }
+                }
+                f = f + 1;
+            }
+            off = off + TAPE_STRIDE;
+        }
+        rec = mbase + mlen;
+    }
+}
+
+fn proof_side_resolve_aliases(pside: Words, alias_root: Words, old_end: U32) -> Unit {
+    if pside.length < PSIDE_HDR_WORDS || alias_root.length == 0 { return; }
+    var rec = PSIDE_HDR_WORDS;
+    while rec + PSIDE_REC_STRIDE <= pside.length {
+        let mlen = pside[rec + 6];
+        let cond = pside[rec + 4];
+        if cond < PSIDE_PARAM_TAG && cond >= TAPE_FIRST_ROW && cond < old_end {
+            let ci = u32_high(u32_pair(cond, 0u32) * ROW_DIV7_MAGIC);
+            if ci * TAPE_STRIDE == cond && ci < alias_root.length && alias_root[ci] >= TAPE_FIRST_ROW {
+                pside[rec + 4] = alias_root[ci];
+            }
+        }
+        let mbase = rec + PSIDE_REC_STRIDE;
+        var off = 0u32;
+        while off + TAPE_STRIDE <= mlen {
+            let mop = pside[mbase + off];
+            let mask = proof_mini_operand_mask(mop);
+            var f = 1u32;
+            while (mask >> f) != 0 {
+                if (mask & (1u32 << f)) != 0 {
+                    let v = pside[mbase + off + f];
+                    if v < PSIDE_PARAM_TAG && v >= TAPE_FIRST_ROW && v < old_end {
+                        let vi = u32_high(u32_pair(v, 0u32) * ROW_DIV7_MAGIC);
+                        if vi * TAPE_STRIDE == v && vi < alias_root.length && alias_root[vi] >= TAPE_FIRST_ROW {
+                            pside[mbase + off + f] = alias_root[vi];
+                        }
+                    }
+                }
+                f = f + 1;
+            }
+            off = off + TAPE_STRIDE;
+        }
+        rec = mbase + mlen;
+    }
+}
+
+fn normalize_tape_core_ex(tape: Words, result: U32, dbg: Words, mode_flags: U32, pside: Words) -> U64 {
     let end = tape.length;
     if end <= TAPE_FIRST_ROW || norm_row_index(end) * TAPE_STRIDE != end { return u32_pair(result, 0u32); }
     let prune_dead = (mode_flags & NORM_MODE_PRUNE_DEAD) != 0u32;
@@ -1383,6 +1480,10 @@ fn normalize_tape_core(tape: Words, result: U32, dbg: Words, mode_flags: U32) ->
     } else if dbg.length != 0 {
         norm_update_existing_debug_side(tape, dbg, alias_root, has_alias, remap, end);
     }
+    if pside.length >= PSIDE_HDR_WORDS {
+        if has_alias { proof_side_resolve_aliases(pside, alias_root, end); }
+        proof_side_remap_ext(pside, remap, end);
+    }
 
     tape[1] = 0;
     tape[2] = norm_remap_addr(remap, tape[2], end);
@@ -1516,7 +1617,7 @@ fn normalize_tape_core(tape: Words, result: U32, dbg: Words, mode_flags: U32) ->
     u32_pair(norm_remap_addr(remap, resolved_result, end), 1u32)
 }
 
-fn norm_hoist_stack_allocas(tape: Words, result: U32, dbg: Words) -> U32 {
+fn norm_hoist_stack_allocas_ex(tape: Words, result: U32, dbg: Words, pside: Words) -> U32 {
     if (tape[6] & TAPE_FLAG_MEMORY_EFFECT) == 0 { return result; }
     let end = tape.length;
     if end <= TAPE_FIRST_ROW { return result; }
@@ -1640,12 +1741,30 @@ fn norm_hoist_stack_allocas(tape: Words, result: U32, dbg: Words) -> U32 {
             rec = rec + DBG_REC_STRIDE;
         }
     }
+    if pside.length >= PSIDE_HDR_WORDS {
+        proof_side_remap_ext(pside, remap, end);
+    }
     norm_remap_addr(remap, result, end)
 }
 
+fn normalize_tape_core(tape: Words, result: U32, dbg: Words, mode_flags: U32) -> U64 {
+    let empty_pside: Array<U32> = [];
+    normalize_tape_core_ex(tape, result, dbg, mode_flags, &empty_pside)
+}
+
+fn norm_hoist_stack_allocas(tape: Words, result: U32, dbg: Words) -> U32 {
+    let empty_pside: Array<U32> = [];
+    norm_hoist_stack_allocas_ex(tape, result, dbg, &empty_pside)
+}
+
+fn normalize_tape_with_proof(tape: Words, result: U32, dbg: Words, pside: Words) -> U32 {
+    let res = u32_low(normalize_tape_core_ex(tape, result, dbg, 0u32, pside));
+    norm_hoist_stack_allocas_ex(tape, res, dbg, pside)
+}
+
 fn normalize_tape_with_debug(tape: Words, result: U32, dbg: Words) -> U32 {
-    let res = u32_low(normalize_tape_core(tape, result, dbg, 0u32));
-    norm_hoist_stack_allocas(tape, res, dbg)
+    let empty_pside: Array<U32> = [];
+    normalize_tape_with_proof(tape, result, dbg, &empty_pside)
 }
 
 fn compact_labeled_tape_with_debug(tape: Words, result: U32, dbg: Words, mode_flags: U32) -> U64 {

@@ -1,0 +1,817 @@
+// First-class formal-verification statement parser & direct-to-SSA rollback extractor
+// (`10_frontend` layer, zero AST).
+//
+// Supported syntax (zero `#` decorators, zero `result` keyword):
+//   Function header : `requires <pure Bool>`, `returns(<ident> => <pure Bool>)`, `decreases <pure Int>`
+//   Loop header     : `invariant <pure Bool>`, `decreases <pure Int>`
+//   Inline body     : `prove <pure Bool>`, `assume <pure Bool>`, `proof { ... }`, `by bmc(N)`
+//   Proof exprs     : `forall(i: T in lo..hi, cond)`, `old(expr)`
+//   Top-level units : `spec fn name(...) -> Ret { ... }`, `lemma name(...) { ... }`, `proof "desc" { ... }`
+//
+// When `--prove` is OFF: fast lex-skip with zero SSA rows emitted and zero allocations.
+// When `--prove` is ON : lowers through Dew's exact expression/type/purity checker into
+// `[mark, end)`, snapshots a self-contained mini-tape into `MOD_INFO_PROOF_ACTIVE_HEAD`,
+// and rolls `tape` cleanly back to `mark` (keeping executable SSA tapes 100% untouched).
+
+// Statement kind codes returned by `proof_stmt_kind`:
+const PSTMT_NONE: U32 = 0
+const PSTMT_REQUIRES: U32 = 1
+const PSTMT_RETURNS: U32 = 2
+const PSTMT_INVARIANT: U32 = 3
+const PSTMT_DECREASES: U32 = 4
+const PSTMT_PROVE: U32 = 5
+const PSTMT_ASSUME: U32 = 6
+const PSTMT_PROOF_BLOCK: U32 = 7
+const PSTMT_BY: U32 = 8
+
+fn proof_word_eq(first: U32, stop: U32, word: String) -> Bool {
+    if stop - first != word.len { return false; }
+    var i = 0u32;
+    while i < word.len {
+        if source_byte(first + i) != u32_from_u8(word[i]) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn proof_forall_spelling(first: U32, stop: U32) -> Bool { proof_word_eq(first, stop, "forall") }
+fn proof_old_spelling(first: U32, stop: U32) -> Bool { proof_word_eq(first, stop, "old") }
+fn proof_spec_spelling(tok: Token) -> Bool { proof_word_eq(u32_low(tok), u32_high(tok), "spec") }
+fn proof_lemma_spelling(tok: Token) -> Bool { proof_word_eq(u32_low(tok), u32_high(tok), "lemma") }
+fn proof_unit_spelling(tok: Token) -> Bool { proof_word_eq(u32_low(tok), u32_high(tok), "proof") }
+
+fn proof_is_fat_arrow(tok: Token) -> Bool {
+    let f = u32_low(tok);
+    let s = u32_high(tok);
+    s - f == 2 && source_byte(f) == 61 && source_byte(f + 1) == 62
+}
+
+fn proof_is_dotdot(tok: Token) -> Bool {
+    let f = u32_low(tok);
+    let s = u32_high(tok);
+    s - f == 2 && source_byte(f) == 46 && source_byte(f + 1) == 46
+}
+
+fn proof_next_starts_expr(stop: U32, limit: U32) -> Bool {
+    let nxt = scan_range(stop, limit);
+    let nf = u32_low(nxt);
+    let ns = u32_high(nxt);
+    if nf == ns || line_before(stop, nxt) { return false; }
+    let tag = range_tag(nf, ns);
+    if tag == 59 || tag == 125 || tag == 61 || tag == 44 || tag == 41 || tag == 93 { return false; }
+    // Reject binary operators `==`, `!=`, `<=`, `>=` etc. after a variable name.
+    if ns - nf == 2 && (source_byte(nf) == 61 || (source_byte(nf) == 33 && source_byte(nf + 1) == 61) ||
+        source_byte(nf) == 60 || source_byte(nf) == 62 || source_byte(nf) == 38 || source_byte(nf) == 124) {
+        return false;
+    }
+    true
+}
+
+// Fast contextual statement recognizer (single leading-byte prefilter).
+fn proof_stmt_kind(first: U32, stop: U32, limit: U32) -> U32 {
+    let n = stop - first;
+    if n < 2 || n > 9 { return PSTMT_NONE; }
+    let b0 = source_byte(first);
+    if b0 == 114 { // 'r': requires, returns
+        if n == 8 && proof_word_eq(first, stop, "requires") && proof_next_starts_expr(stop, limit) {
+            return PSTMT_REQUIRES;
+        }
+        if n == 7 && proof_word_eq(first, stop, "returns") {
+            let open = scan_range(stop, limit);
+            if token_tag(open) == 40 && !line_before(stop, open) {
+                let bnd = scan_range(u32_high(open), limit);
+                if name_token(bnd) {
+                    let arr = scan_range(u32_high(bnd), limit);
+                    if proof_is_fat_arrow(arr) { return PSTMT_RETURNS; }
+                }
+            }
+        }
+        return PSTMT_NONE;
+    }
+    if b0 == 105 { // 'i': invariant
+        if n == 9 && proof_word_eq(first, stop, "invariant") && proof_next_starts_expr(stop, limit) {
+            return PSTMT_INVARIANT;
+        }
+        return PSTMT_NONE;
+    }
+    if b0 == 100 { // 'd': decreases
+        if n == 9 && proof_word_eq(first, stop, "decreases") && proof_next_starts_expr(stop, limit) {
+            return PSTMT_DECREASES;
+        }
+        return PSTMT_NONE;
+    }
+    if b0 == 112 { // 'p': prove, proof { ... }
+        if n == 5 && proof_word_eq(first, stop, "prove") && proof_next_starts_expr(stop, limit) {
+            return PSTMT_PROVE;
+        }
+        if n == 5 && proof_word_eq(first, stop, "proof") {
+            let open = scan_range(stop, limit);
+            if token_tag(open) == 123 { return PSTMT_PROOF_BLOCK; }
+        }
+        return PSTMT_NONE;
+    }
+    if b0 == 97 { // 'a': assume
+        if n == 6 && proof_word_eq(first, stop, "assume") && proof_next_starts_expr(stop, limit) {
+            return PSTMT_ASSUME;
+        }
+        return PSTMT_NONE;
+    }
+    if b0 == 98 { // 'b': by bmc(...) / by split(...)
+        if n == 2 && proof_word_eq(first, stop, "by") {
+            let arg = scan_range(stop, limit);
+            if !line_before(stop, arg) &&
+                (proof_word_eq(u32_low(arg), u32_high(arg), "bmc") ||
+                 proof_word_eq(u32_low(arg), u32_high(arg), "split")) {
+                return PSTMT_BY;
+            }
+        }
+        return PSTMT_NONE;
+    }
+    PSTMT_NONE
+}
+
+// Fast balanced expression skipper to statement end (`;` or newline at depth 0, or `}`).
+fn skip_proof_expr_stmt(start: U32, limit: U32) -> U64 {
+    var cursor = start;
+    var depth = 0u32;
+    var prev_cont = true;
+    while cursor < limit {
+        let tok = scan_range(cursor, limit);
+        let f = u32_low(tok);
+        let s = u32_high(tok);
+        if f == s {
+            if depth != 0 { return expression_error(limit); }
+            return u32_pair(1, f);
+        }
+        let tag = range_tag(f, s);
+        if depth == 0 {
+            if tag == 59 { return u32_pair(1, s); }
+            if tag == 125 { return u32_pair(1, f); }
+            if cursor != start && line_before(cursor, tok) && !prev_cont {
+                return u32_pair(1, f);
+            }
+        }
+        if tag == 40 || tag == 91 || tag == 123 {
+            depth = depth + 1;
+            prev_cont = true;
+            cursor = s;
+            continue;
+        }
+        if tag == 41 || tag == 93 || tag == 125 {
+            if depth == 0 { return expression_error(f); }
+            depth = depth - 1;
+            prev_cont = false;
+            cursor = s;
+            continue;
+        }
+        // Binary/continuation operators allow multi-line proof expressions.
+        prev_cont = tag == 43 || tag == 45 || tag == 42 || tag == 47 || tag == 37 ||
+            tag == 38 || tag == 124 || tag == 94 || tag == 60 || tag == 62 ||
+            tag == 61 || tag == 44 || tag == 58 || tag == 46 ||
+            (s - f == 2 && (source_byte(f) == 38 || source_byte(f) == 124 || source_byte(f) == 61 ||
+                source_byte(f) == 33 || source_byte(f) == 60 || source_byte(f) == 62));
+        cursor = s;
+    }
+    if depth != 0 { return expression_error(limit); }
+    u32_pair(1, limit)
+}
+
+fn skip_proof_statement(kind: U32, stop: U32, limit: U32) -> U64 {
+    if kind == PSTMT_PROOF_BLOCK {
+        let open = scan_range(stop, limit);
+        if token_tag(open) != 123 { return expression_error(u32_low(open)); }
+        return match brace_end(u32_high(open), limit) {
+            Closed(after) => {
+                let semi = scan_range(after, limit);
+                let end = if token_tag(semi) == 59 { u32_high(semi) } else { after };
+                u32_pair(1, end)
+            };
+            Unclosed => expression_error(limit);
+            UnterminatedQuote(at) => expression_error(at);
+        };
+    }
+    if kind == PSTMT_RETURNS {
+        let open = scan_range(stop, limit);
+        if token_tag(open) != 40 { return expression_error(u32_low(open)); }
+        var cursor = u32_high(open);
+        var depth = 1u32;
+        while cursor < limit && depth > 0 {
+            let tok = scan_range(cursor, limit);
+            let f = u32_low(tok);
+            let s = u32_high(tok);
+            if f == s { return expression_error(limit); }
+            let tag = range_tag(f, s);
+            if tag == 40 || tag == 91 || tag == 123 { depth = depth + 1; }
+            else if tag == 41 || tag == 93 || tag == 125 { depth = depth - 1; }
+            cursor = s;
+        }
+        if depth != 0 { return expression_error(limit); }
+        let semi = scan_range(cursor, limit);
+        let end = if token_tag(semi) == 59 { u32_high(semi) } else { cursor };
+        return u32_pair(1, end);
+    }
+    skip_proof_expr_stmt(stop, limit)
+}
+
+// Convert one operand referenced by mini-tape `[mark, end)` into tagged mini-tape encoding:
+//   - Local row >= mark  -> PSIDE_LOCAL_TAG | (row - mark + const_prefix_words)
+//   - External OP_PARAM  -> PSIDE_PARAM_TAG | param_ord
+//   - External OP_CONST  -> inlined into `mini_consts` prefix and referenced via PSIDE_LOCAL_TAG!
+//   - External host SSA  -> raw host row (< PSIDE_PARAM_TAG), remapped at normalization.
+fn proof_encode_operand(
+    tape: Words,
+    val: U32,
+    mark: U32,
+    const_map_ext: Words,
+    const_map_loc: Words,
+    mini_consts: Words
+) -> U32 {
+    if val < TAPE_FIRST_ROW { return val; }
+    if val >= mark {
+        return PSIDE_LOCAL_TAG | (val - mark);
+    }
+    let op = tape[val];
+    if op == OP_PARAM || op == OP_PARAM_U8 {
+        return PSIDE_PARAM_TAG | tape[val + 1];
+    }
+    if op == OP_CONST {
+        var i = 0u32;
+        while i < const_map_ext.length {
+            if const_map_ext[i] == val { return PSIDE_LOCAL_TAG | (const_map_loc[i] | 536870912u32); }
+            i = i + 1;
+        }
+        let loc = mini_consts.length;
+        var w = 0u32;
+        while w < TAPE_STRIDE {
+            mini_consts.push(tape[val + w]);
+            w = w + 1;
+        }
+        const_map_ext.push(val);
+        const_map_loc.push(loc);
+        return PSIDE_LOCAL_TAG | (loc | 536870912u32);
+    }
+    val
+}
+
+// Fixup temporary local-row tags after prepending `const_prefix` words ahead of `[mark, end)`.
+fn proof_shift_local_tag(val: U32, const_prefix: U32) -> U32 {
+    if (val & PSIDE_LOCAL_TAG) == 0 { return val; }
+    let raw = val & PSIDE_VAL_MASK;
+    if (raw & 536870912u32) != 0 {
+        return PSIDE_LOCAL_TAG | (raw & 536870911u32);
+    }
+    PSIDE_LOCAL_TAG | (raw + const_prefix)
+}
+
+// Snapshot pure rows `[mark, tape.length)` into a self-contained mini-tape pushed onto
+// `MOD_INFO_PROOF_ACTIVE_HEAD`, then leave rollback to the caller.
+fn proof_snapshot_mini(
+    module: Words,
+    tape: Words,
+    mark: U32,
+    cond_row: U32,
+    anchor_kind: U64,
+    span_flags: U64
+) -> U32 {
+    let end = tape.length;
+    let body_words = if end > mark { end - mark } else { 0u32 };
+    let mini_consts: Array<U32> = [];
+    let const_map_ext: Array<U32> = [];
+    let const_map_loc: Array<U32> = [];
+    let body_buf: Array<U32> = [];
+
+    var r = mark;
+    while r < end {
+        let op = tape[r];
+        let mask = proof_mini_operand_mask(op);
+        body_buf.push(op);
+        var f = 1u32;
+        while f < TAPE_STRIDE {
+            let orig = tape[r + f];
+            let enc = if (mask & (1u32 << f)) != 0 {
+                proof_encode_operand(tape, orig, mark, &const_map_ext, &const_map_loc, &mini_consts)
+            } else { orig };
+            body_buf.push(enc);
+            f = f + 1;
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    let enc_cond0 = proof_encode_operand(tape, cond_row, mark, &const_map_ext, &const_map_loc, &mini_consts);
+    let cprefix = mini_consts.length;
+    let final_cond = proof_shift_local_tag(enc_cond0, cprefix);
+
+    let mini: Array<U32> = [];
+    if cprefix != 0 {
+        let _ = copy_code_words(&mini, 0, &mini_consts, 0, cprefix);
+    }
+    var off = 0u32;
+    while off < body_words {
+        let op = body_buf[off];
+        let mask = proof_mini_operand_mask(op);
+        mini.push(op);
+        var f = 1u32;
+        while f < TAPE_STRIDE {
+            let v = body_buf[off + f];
+            mini.push(if (mask & (1u32 << f)) != 0 { proof_shift_local_tag(v, cprefix) } else { v });
+            f = f + 1;
+        }
+        off = off + TAPE_STRIDE;
+    }
+    let span_start = u32_low(span_flags);
+    let span_end = u32_high(span_flags) & 16777215u32;
+    let pflags = (u32_high(span_flags) >> 24) & 255u32;
+    proof_active_push(
+        module,
+        anchor_kind,
+        u32_pair(span_start, span_end),
+        u32_pair(final_cond, mark),
+        pflags,
+        &mini
+    )
+}
+
+// Parse `forall(i: T in lo..hi, cond)` inside a proof expression (`TAPE_FLAG_IN_PROOF_EXPR`).
+fn proof_forall_call(bounds: U64, nesting: U32, module: Words, caller: U32, tape: Words) -> U64 {
+    let start = u32_low(bounds);
+    let limit = u32_high(bounds);
+    let var_tok = scan_range(start, limit);
+    if !name_token(var_tok) { return expression_error(u32_low(var_tok)); }
+    let colon = scan_range(u32_high(var_tok), limit);
+    if token_tag(colon) != 58 { return expression_error(u32_low(colon)); }
+    let empty_bind: Array<U32> = [];
+    let ty_res = resolve_type_range(u32_high(colon), limit, module, u32_pair(0, 0), nesting + 1, &empty_bind);
+    if u32_high(ty_res) == U32_MAX { return ty_res; }
+    let elem_ty = u32_low(ty_res);
+    if !integer_type(elem_ty) { return expression_error(u32_high(colon)); }
+    let in_tok = scan_range(u32_high(ty_res), limit);
+    if !proof_word_eq(u32_low(in_tok), u32_high(in_tok), "in") { return expression_error(u32_low(in_tok)); }
+    let lo_res = expression(u32_pair(u32_high(in_tok), limit), (elem_ty << 4) | 1, nesting + 1, module, caller, tape);
+    if u32_high(lo_res) == U32_MAX { return lo_res; }
+    let lo_row = u32_low(lo_res);
+    let dot1 = scan_range(u32_high(lo_res), limit);
+    if token_tag(dot1) != 46 { return expression_error(u32_low(dot1)); }
+    let dot2 = scan_range(u32_high(dot1), limit);
+    if token_tag(dot2) != 46 || u32_low(dot2) != u32_high(dot1) { return expression_error(u32_low(dot2)); }
+    let hi_res = expression(u32_pair(u32_high(dot2), limit), (elem_ty << 4) | 1, nesting + 1, module, caller, tape);
+    if u32_high(hi_res) == U32_MAX { return hi_res; }
+    let hi_row = u32_low(hi_res);
+    let comma = scan_range(u32_high(hi_res), limit);
+    if token_tag(comma) != 44 { return expression_error(u32_low(comma)); }
+    let saved_scope = tape[1];
+    let q_ord = PSIDE_QUANT_ORD_BASE;
+    let q_param = value_node(tape, OP_PARAM, q_ord, 0, elem_ty);
+    let _ = bind_scalar(tape, module, u32_low(var_tok), u32_high(var_tok), q_param);
+    let cond_res = expression(u32_pair(u32_high(comma), limit), (TY_BOOL << 4) | 1, nesting + 1, module, caller, tape);
+    restore_scope(tape, module, saved_scope);
+    if u32_high(cond_res) == U32_MAX { return cond_res; }
+    let cond_row = u32_low(cond_res);
+    if cond_row <= 1 || tape[cond_row + 6] != TY_BOOL {
+        return expression_error(u32_high(comma));
+    }
+    let close = scan_range(u32_high(cond_res), limit);
+    if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+    let node = value_node(tape, OP_PROOF_FORALL, lo_row, hi_row, TY_BOOL);
+    tape[node + 3] = cond_row;
+    tape[node + 4] = q_ord;
+    tape[node + 5] = elem_ty;
+    u32_pair(node, u32_high(close))
+}
+
+// Parse `old(expr)` inside a proof expression (`TAPE_FLAG_IN_PROOF_EXPR`).
+fn proof_old_call(bounds: U64, nesting: U32, module: Words, caller: U32, tape: Words) -> U64 {
+    let limit = u32_high(bounds);
+    let inner = expression(bounds, 1, nesting + 1, module, caller, tape);
+    if u32_high(inner) == U32_MAX { return inner; }
+    let close = scan_range(u32_high(inner), limit);
+    if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+    let val = u32_low(inner);
+    if val <= 1 { return expression_error(u32_low(bounds)); }
+    let node = value_node(tape, OP_PROOF_BEGIN, val, 0, tape[val + 6]);
+    u32_pair(node, u32_high(close))
+}
+
+fn proof_service_is_pure(service: U32) -> Bool {
+    guard_service_is_pure(service) || service == SVC_ARRAY_NEW || service == SVC_ARRAY_NEW_U8 ||
+        service == SVC_ARRAY_PUSH32 || service == SVC_ARRAY_PUSH64 || service == SVC_ARRAY_PUSH_WORDS
+}
+
+fn proof_row_is_pure(tape: Words, row: U32, allow_alloc: Bool) -> Bool {
+    let op = tape[row];
+    if native_effect_op(op) { return op == OP_ADDR_STATIC || op == OP_ADDR_FUNC; }
+    if op == OP_OBJECT_STORE || op == OP_OBJECT_REPLACE || op == OP_OBJECT_REGION ||
+        op == OP_TRAP || op == OP_BLACK_BOX || packed_store_op(op) {
+        return false;
+    }
+    if !allow_alloc && (op == OP_OBJECT_ALLOC || op == OP_OBJECT_COPY) {
+        // Pure immutable enum/struct constructors (e.g. Some(0u32)) are allowed in proof expressions.
+        return true;
+    }
+    if op == OP_RUNTIME_CALL {
+        let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+        return guard_service_is_pure(svc);
+    }
+    true
+}
+
+fn proof_expr_is_pure(tape: Words, start_row: U32, module: Words) -> Bool {
+    var row = start_row;
+    let end = tape.length;
+    while row < end {
+        let op = tape[row];
+        if op == OP_RETURN || !proof_row_is_pure(tape, row, true) { return false; }
+        if op == OP_CALL {
+            let callee = tape[row + 1];
+            if module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN {
+                let raw = module[callee + MOD_FN_BODY_STORE];
+                if raw < RAW_BITS_FIRST || raw > RAW_BITS_LAST { return false; }
+            }
+        }
+        row = row + TAPE_STRIDE;
+    }
+    true
+}
+
+// Lower a `proof { ... }` block: allows local `let`, `prove`, `assume`, `by` inside a single rollback scope.
+fn lower_proof_block(bounds: U64, nesting: U32, module: Words, caller: U32, tape: Words) -> U64 {
+    let open = scan_range(u32_low(bounds), u32_high(bounds));
+    let limit = u32_high(bounds);
+    if token_tag(open) != 123 { return expression_error(u32_low(open)); }
+    let saved_scope = tape[1];
+    let saved_t2 = tape[2];
+    let saved_t3 = tape[3];
+    let saved_t6 = tape[6];
+    let mark = tape.length;
+    tape[6] = saved_t6 | TAPE_FLAG_IN_PROOF_EXPR;
+    var cursor = u32_high(open);
+    while true {
+        let item = scan_range(cursor, limit);
+        let first = u32_low(item);
+        let stop = u32_high(item);
+        if first == stop {
+            restore_scope(tape, module, saved_scope);
+            reset_words(tape, mark);
+            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            return expression_error(limit);
+        }
+        if range_tag(first, stop) == 125 {
+            restore_scope(tape, module, saved_scope);
+            reset_words(tape, mark);
+            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            let semi = scan_range(stop, limit);
+            let after = if token_tag(semi) == 59 { u32_high(semi) } else { stop };
+            return u32_pair(1, after);
+        }
+        let tok_len = stop - first;
+        let kw = if letter(source_byte(first)) && tok_len >= 2 && tok_len <= 8 {
+            source_short_key(first, stop)
+        } else { 0u64 };
+        if kw == KEY_KW_LET {
+            let b = parse_binding(stop, limit, nesting + 1, module, caller, tape);
+            if u32_high(b) == U32_MAX {
+                restore_scope(tape, module, saved_scope);
+                reset_words(tape, mark);
+                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                return b;
+            }
+            cursor = u32_high(b);
+            continue;
+        }
+        let pk = if letter(source_byte(first)) { proof_stmt_kind(first, stop, limit) } else { PSTMT_NONE };
+        if pk == PSTMT_PROVE || pk == PSTMT_ASSUME {
+            let expr_mark = tape.length;
+            let parsed = expression(u32_pair(stop, limit), (TY_BOOL << 4) | 1, nesting + 1, module, caller, tape);
+            if u32_high(parsed) == U32_MAX {
+                restore_scope(tape, module, saved_scope);
+                reset_words(tape, mark);
+                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                return parsed;
+            }
+            let cond = u32_low(parsed);
+            let end_pos = u32_high(parsed);
+            if cond <= 1 || tape[cond + 6] != TY_BOOL {
+                restore_scope(tape, module, saved_scope);
+                reset_words(tape, mark);
+                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                return expression_error(first);
+            }
+            if !proof_expr_is_pure(tape, expr_mark, module) {
+                restore_scope(tape, module, saved_scope);
+                reset_words(tape, mark);
+                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                return expression_diagnostic(module, first, end_pos, DIAG_PROOF_IMPURE);
+            }
+            let ob_k = if pk == PSTMT_ASSUME { POB_ASSUME } else { POB_PROVE };
+            let pflags = if pk == PSTMT_ASSUME { PSIDE_FLAG_VERIFIED } else { 0u32 };
+            let _ = proof_snapshot_mini(module, tape, mark, cond, u32_pair(saved_t3, ob_k),
+                u32_pair(first, (end_pos & 16777215u32) | (pflags << 24)));
+            let semi = scan_range(end_pos, limit);
+            cursor = if token_tag(semi) == 59 { u32_high(semi) } else { end_pos };
+            continue;
+        }
+        if pk == PSTMT_BY {
+            let by_res = lower_proof_by(u32_pair(stop, limit), first, module, saved_t3);
+            if u32_high(by_res) == U32_MAX {
+                restore_scope(tape, module, saved_scope);
+                reset_words(tape, mark);
+                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                return by_res;
+            }
+            cursor = u32_high(by_res);
+            continue;
+        }
+        restore_scope(tape, module, saved_scope);
+        reset_words(tape, mark);
+        tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+        return expression_error(first);
+    }
+    expression_error(limit)
+}
+
+fn lower_proof_by(bounds: U64, stmt_start: U32, module: Words, anchor: U32) -> U64 {
+    let limit = u32_high(bounds);
+    let kw = scan_range(u32_low(bounds), limit);
+    let kf = u32_low(kw);
+    let ks = u32_high(kw);
+    var budget = 256u32;
+    var cursor = ks;
+    let open = scan_range(ks, limit);
+    if token_tag(open) == 40 {
+        let arg = scan_range(u32_high(open), limit);
+        if proof_word_eq(kf, ks, "bmc") {
+            let af = u32_low(arg);
+            let as_end = u32_high(arg);
+            var v = 0u32;
+            var p = af;
+            while p < as_end && digit(source_byte(p)) {
+                v = v * 10 + (source_byte(p) - 48);
+                p = p + 1;
+            }
+            if v > 0 { budget = v; }
+        }
+        var d = 1u32;
+        cursor = u32_high(open);
+        while cursor < limit && d > 0 {
+            let t = scan_range(cursor, limit);
+            if u32_low(t) == u32_high(t) { return expression_error(limit); }
+            let tg = token_tag(t);
+            if tg == 40 { d = d + 1; } else if tg == 41 { d = d - 1; }
+            cursor = u32_high(t);
+        }
+        if d != 0 { return expression_error(limit); }
+    }
+    let empty_mini: Array<U32> = [];
+    let _ = proof_active_push(module, u32_pair(anchor, POB_BY_BMC), u32_pair(stmt_start, cursor), u32_pair(budget, 0), 0, &empty_mini);
+    let semi = scan_range(cursor, limit);
+    u32_pair(1, if token_tag(semi) == 59 { u32_high(semi) } else { cursor })
+}
+
+// Lower a first-class proof statement inside `block_items`.
+// `ctx_flags`: bit 0 = top_level (fn body), bit 1 = in_header (no exec stmt seen yet), bit 2 = in_loop.
+fn lower_proof_statement(
+    kind_pos: U64,
+    bounds: U64,
+    ctx_nest: U32,
+    module: Words,
+    caller: U32,
+    tape: Words
+) -> U64 {
+    let kind = u32_low(kind_pos);
+    let stmt_first = u32_high(kind_pos);
+    let stop = u32_low(bounds);
+    let limit = u32_high(bounds);
+    let top_level = (ctx_nest & 1) != 0;
+    let in_header = (ctx_nest & 2) != 0;
+    let in_loop = (ctx_nest & 4) != 0;
+    let nesting = ctx_nest >> 3;
+
+    // Fast zero-overhead skip when `--prove` is OFF!
+    if !proof_enabled(module) {
+        return skip_proof_statement(kind, stop, limit);
+    }
+
+    // Position validation
+    if (kind == PSTMT_REQUIRES || kind == PSTMT_RETURNS) && (!top_level || !in_header) {
+        return expression_diagnostic(module, stmt_first, stop, DIAG_PROOF_POSITION);
+    }
+    if kind == PSTMT_INVARIANT && !in_loop {
+        return expression_diagnostic(module, stmt_first, stop, DIAG_INVARIANT_POSITION);
+    }
+    if kind == PSTMT_DECREASES && !in_loop && (!top_level || !in_header) {
+        return expression_diagnostic(module, stmt_first, stop, DIAG_PROOF_POSITION);
+    }
+    if kind == PSTMT_PROOF_BLOCK {
+        return lower_proof_block(bounds, nesting + 1, module, caller, tape);
+    }
+    if kind == PSTMT_BY {
+        return lower_proof_by(bounds, stmt_first, module, tape[3]);
+    }
+
+    let saved_scope = tape[1];
+    let saved_t2 = tape[2];
+    let saved_t3 = tape[3];
+    let saved_t6 = tape[6];
+    let mark = tape.length;
+    tape[6] = saved_t6 | TAPE_FLAG_IN_PROOF_EXPR;
+
+    var expr_start = stop;
+    var expect_close_paren = false;
+    var ob_kind = POB_PROVE;
+    var pflags = 0u32;
+    var anchor = saved_t3;
+
+    if kind == PSTMT_REQUIRES {
+        ob_kind = POB_REQUIRES;
+        pflags = PSIDE_FLAG_HOISTED_PARAM;
+        anchor = 0u32;
+    } else if kind == PSTMT_RETURNS {
+        ob_kind = POB_RETURNS;
+        pflags = PSIDE_FLAG_HOISTED_RETURN;
+        anchor = 0u32;
+        let open = scan_range(stop, limit);
+        if token_tag(open) != 40 {
+            restore_scope(tape, module, saved_scope);
+            reset_words(tape, mark);
+            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            return expression_diagnostic(module, stmt_first, u32_high(open), DIAG_RETURNS_SYNTAX);
+        }
+        let bnd = scan_range(u32_high(open), limit);
+        let arr = scan_range(u32_high(bnd), limit);
+        if !name_token(bnd) || !proof_is_fat_arrow(arr) {
+            restore_scope(tape, module, saved_scope);
+            reset_words(tape, mark);
+            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            return expression_diagnostic(module, stmt_first, u32_high(arr), DIAG_RETURNS_SYNTAX);
+        }
+        let ret_ty = module[caller + MOD_FN_RETURN_TYPE];
+        let ret_param = value_node(tape, OP_PARAM, PSIDE_RET_BINDER_ORD, 0, ret_ty);
+        let _ = bind_scalar(tape, module, u32_low(bnd), u32_high(bnd), ret_param);
+        expr_start = u32_high(arr);
+        expect_close_paren = true;
+    } else if kind == PSTMT_INVARIANT {
+        ob_kind = POB_INVARIANT;
+        pflags = PSIDE_FLAG_LOOP_HEADER;
+        anchor = if tape[0] > 2 { tape[tape[0] + 1] } else { saved_t3 };
+    } else if kind == PSTMT_DECREASES {
+        ob_kind = POB_DECREASES;
+        pflags = if in_loop { PSIDE_FLAG_LOOP_HEADER } else { PSIDE_FLAG_HOISTED_PARAM };
+        anchor = if in_loop && tape[0] > 2 { tape[tape[0] + 1] } else { 0u32 };
+    } else if kind == PSTMT_ASSUME {
+        ob_kind = POB_ASSUME;
+        pflags = PSIDE_FLAG_VERIFIED;
+    }
+
+    let hint = if kind == PSTMT_DECREASES { 0u32 } else { TY_BOOL };
+    let parsed = expression(u32_pair(expr_start, limit), (hint << 4) | 1, nesting + 1, module, caller, tape);
+    if u32_high(parsed) == U32_MAX {
+        restore_scope(tape, module, saved_scope);
+        reset_words(tape, mark);
+        tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+        return parsed;
+    }
+    let val = u32_low(parsed);
+    var end_pos = u32_high(parsed);
+    if expect_close_paren {
+        let close = scan_range(end_pos, limit);
+        if token_tag(close) != 41 {
+            restore_scope(tape, module, saved_scope);
+            reset_words(tape, mark);
+            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            return expression_diagnostic(module, stmt_first, u32_high(close), DIAG_RETURNS_SYNTAX);
+        }
+        end_pos = u32_high(close);
+    }
+
+    // Type validation: Bool for predicates, integer for `decreases`
+    let bad_ty = if val <= 1 { true }
+        else if kind == PSTMT_DECREASES { !integer_type(repr_type(module, tape[val + 6])) }
+        else { tape[val + 6] != TY_BOOL };
+    if bad_ty {
+        restore_scope(tape, module, saved_scope);
+        reset_words(tape, mark);
+        tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+        return expression_error(stmt_first);
+    }
+
+    // Purity check (allows pure ops, array/view len/get, pure/spec calls; rejects mutations/IO/traps)
+    if !proof_expr_is_pure(tape, mark, module) {
+        restore_scope(tape, module, saved_scope);
+        reset_words(tape, mark);
+        tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+        return expression_diagnostic(module, stmt_first, end_pos, DIAG_PROOF_IMPURE);
+    }
+
+    // Snapshot mini-tape into active staging list, then roll `tape` cleanly back to `mark`!
+    let _ = proof_snapshot_mini(
+        module,
+        tape,
+        mark,
+        val,
+        u32_pair(anchor, ob_kind),
+        u32_pair(stmt_first, (end_pos & 16777215u32) | (pflags << 24))
+    );
+
+    restore_scope(tape, module, saved_scope);
+    reset_words(tape, mark);
+    tape[2] = saved_t2;
+    tape[3] = saved_t3;
+    tape[6] = saved_t6;
+
+    let semi = scan_range(end_pos, limit);
+    let after = if token_tag(semi) == 59 { u32_high(semi) } else { end_pos };
+    u32_pair(1, after)
+}
+
+// Top-level `proof "desc" { ... }` declaration (mirrors `test_declaration`).
+fn proof_unit_declaration(token: Token, limit: U32, decls: Words, error_at: &U32, keep: Bool, localities: Words) -> U32 {
+    let description = scan_range(u32_high(token), limit);
+    let first = u32_low(description);
+    let last = u32_high(description);
+    ref_set(error_at, first);
+    if token_tag(description) != 34 { return U32_MAX; }
+    let quoted = quote_end(first, last);
+    if u32_high(quoted) == 0 || u32_low(quoted) != last { return U32_MAX; }
+    let open = scan_range(last, limit);
+    ref_set(error_at, u32_low(open));
+    if token_tag(open) != 123 { return U32_MAX; }
+    let opening = u32_high(open);
+    match brace_end(opening, limit) {
+        Closed(after) => {
+            if keep {
+                let row = decls.length;
+                store_declaration(decls, description, u32_pair(0, MOD_KIND_FN), u32_pair(0, TY_UNIT),
+                    0u64, u32_pair(opening, after - 1));
+                localities.push(row | 1073741824u32);
+                localities.push(DECL_EXTRA_PROOF_UNIT);
+                localities.push(0);
+            }
+            after
+        };
+        Unclosed => { ref_set(error_at, limit); U32_MAX };
+        UnterminatedQuote(at) => { ref_set(error_at, at); U32_MAX };
+    }
+}
+
+// Top-level `lemma name(params) { ... }` declaration.
+fn lemma_declaration(token: Token, limit: U32, decls: Words, error_at: &U32, keep: Bool, localities: Words) -> U32 {
+    let sym = scan_range(u32_high(token), limit);
+    ref_set(error_at, u32_low(sym));
+    if !name_token(sym) { return U32_MAX; }
+    let open_p = scan_range(u32_high(sym), limit);
+    ref_set(error_at, u32_low(open_p));
+    if token_tag(open_p) != 40 { return U32_MAX; }
+    var cursor = u32_high(open_p);
+    var depth = 1u32;
+    while cursor < limit && depth > 0 {
+        let t = scan_range(cursor, limit);
+        if u32_low(t) == u32_high(t) { ref_set(error_at, limit); return U32_MAX; }
+        let tg = token_tag(t);
+        if tg == 40 { depth = depth + 1; } else if tg == 41 { depth = depth - 1; }
+        cursor = u32_high(t);
+    }
+    if depth != 0 { ref_set(error_at, limit); return U32_MAX; }
+    let params_start = u32_high(open_p);
+    let params_end = cursor - 1;
+    let open_b = scan_range(cursor, limit);
+    ref_set(error_at, u32_low(open_b));
+    if token_tag(open_b) != 123 { return U32_MAX; }
+    let opening = u32_high(open_b);
+    match brace_end(opening, limit) {
+        Closed(after) => {
+            if keep {
+                // Count parameters by commas at depth 0
+                var arity = 0u32;
+                let first_p = scan_range(params_start, params_end);
+                if u32_low(first_p) < u32_high(first_p) {
+                    arity = 1;
+                    var pc = params_start;
+                    var pd = 0u32;
+                    while pc < params_end {
+                        let pt = scan_range(pc, params_end);
+                        if u32_low(pt) == u32_high(pt) { break; }
+                        let ptg = token_tag(pt);
+                        if ptg == 40 || ptg == 60 || ptg == 91 { pd = pd + 1; }
+                        else if ptg == 41 || ptg == 62 || ptg == 93 { if pd > 0 { pd = pd - 1; } }
+                        else if pd == 0 && ptg == 44 { arity = arity + 1; }
+                        pc = u32_high(pt);
+                    }
+                }
+                let row = decls.length;
+                var sig = if arity > 0 { 1073741824u32 } else { 0u32 };
+                var sp = 0u32;
+                while sp < arity && sp < 6 {
+                    sig = sig | (7u32 << (sp * 3));
+                    sp = sp + 1;
+                }
+                store_declaration(decls, sym, u32_pair(arity, MOD_KIND_FN), u32_pair(sig, TY_UNIT),
+                    u32_pair(params_start, params_end), u32_pair(opening, after - 1));
+                localities.push(row | 1073741824u32);
+                localities.push(DECL_EXTRA_PROOF_UNIT);
+                localities.push(0);
+            }
+            after
+        };
+        Unclosed => { ref_set(error_at, limit); U32_MAX };
+        UnterminatedQuote(at) => { ref_set(error_at, at); U32_MAX };
+    }
+}
