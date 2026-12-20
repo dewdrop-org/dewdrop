@@ -18,6 +18,8 @@ extern "dew.platform" {
     fn mac_vm_read(task: U32, addr: U64, size: U64, data: Address, outsize: Address) -> U32 = "mach_vm_read_overwrite";
     fn mac_vm_write(task: U32, addr: U64, data: Address, count: U32) -> U32 = "mach_vm_write";
     fn mac_vm_protect(task: U32, addr: U64, size: U64, set_max: U32, new_prot: U32) -> U32 = "mach_vm_protect";
+    fn mac_vm_region_recurse(task: U32, addr: Address, size: Address, depth: Address, info: Address, count: Address) -> U32 = "mach_vm_region_recurse";
+    fn mac_getpagesize() -> U32 = "getpagesize";
     fn mac_thread_get_state(thread: U32, flavor: U32, state: Address, count: Address) -> U32 = "thread_get_state";
     fn mac_thread_set_state(thread: U32, flavor: U32, state: Address, count: U32) -> U32 = "thread_set_state";
     fn mac_waitpid(pid: U32, status_out: Address, options: U32) -> U32 = "waitpid";
@@ -279,12 +281,53 @@ export fn ds_dbg_host_read_word(pid: U32, addr: U64, out_word: U64) -> U64 {
 }
 
 #feature(target == "aarch64" || target == "aarch64-fp16")
-fn mac_page_size() -> U64 { 16384u64 }
+fn mac_default_page_size() -> U64 { 16384u64 }
 
 #feature(target == "x86_64" || target == "x86_64-fp16")
-fn mac_page_size() -> U64 { 4096u64 }
+fn mac_default_page_size() -> U64 { 4096u64 }
 
-// Write 8-byte word into target code/data via mach_vm_protect + mach_vm_write.
+fn mac_page_size() -> U64 {
+    let ps = mac_getpagesize();
+    if ps >= 4096u32 && (ps & (ps - 1u32)) == 0u32 {
+        return u32_pair(ps, 0);
+    }
+    mac_default_page_size()
+}
+
+// Query current leaf VM protection for `page_addr` via mach_vm_region_recurse.
+// Returns vm_prot_t (low 3 bits READ|WRITE|EXECUTE) or 4294967295u32 on failure.
+fn mac_query_page_prot(task: U32, page_addr: U64, scratch: Address) -> U32 {
+    let addr_box = scratch;       // U64 in/out
+    let size_box = scratch + 8;   // U64 out
+    let depth_box = scratch + 16; // U32 in/out
+    let count_box = scratch + 20; // U32 in/out
+    let info = scratch + 24;      // 48 bytes (vm_region_submap_short_info_64)
+    var depth = 0u32;
+    var tries = 0u32;
+    while tries < 16u32 {
+        raw_store64(addr_box, page_addr);
+        raw_store64(size_box, 0u64);
+        raw_store32(depth_box, depth);
+        raw_store32(count_box, 12u32); // VM_REGION_SUBMAP_SHORT_INFO_COUNT_64
+        if mac_vm_region_recurse(task, addr_box, size_box, depth_box, info, count_box) != 0u32 {
+            return 4294967295u32;
+        }
+        let r_addr = raw_load64(addr_box);
+        let r_size = raw_load64(size_box);
+        if r_addr > page_addr || r_size == 0u64 || page_addr - r_addr >= r_size {
+            return 4294967295u32;
+        }
+        if raw_load32(info + 32) == 0u32 { // !is_submap
+            return raw_load32(info) & 7u32;
+        }
+        depth = raw_load32(depth_box) + 1u32;
+        tries = tries + 1u32;
+    }
+    4294967295u32
+}
+
+// Write 8-byte word into target code/data via mach_vm_region_recurse + mach_vm_protect + mach_vm_write.
+// Restores each touched page's exact original protection rather than forcing READ|EXECUTE.
 export fn ds_dbg_host_write_word(pid: U32, addr: U64, word: U64) -> U64 {
     let page = checked_take_scratch(65536);
     if page == 0 { return 18446744073709551615u64; }
@@ -294,12 +337,43 @@ export fn ds_dbg_host_write_word(pid: U32, addr: U64, word: U64) -> U64 {
         let page_size = mac_page_size();
         let page_off_mask = page_size - 1u64;
         let paddr = addr & (18446744073709551615u64 ^ page_off_mask);
-        let span = if (addr & page_off_mask) > page_size - 8u64 { page_size + page_size } else { page_size };
-        raw_store64(page + 16, word);
-        if mac_vm_protect(task, paddr, span, 0u32, 19u32) == 0u32 { // READ|WRITE|COPY
-            let wr = mac_vm_write(task, addr, page + 16, 8u32);
-            let restored = mac_vm_protect(task, paddr, span, 0u32, 5u32); // READ|EXECUTE
-            if wr == 0u32 && restored == 0u32 { rc = 0u64; }
+        let cross_page = (addr & page_off_mask) > page_size - 8u64;
+        let prot1 = mac_query_page_prot(task, paddr, page + 32);
+        var prot2 = 0u32;
+        if cross_page {
+            prot2 = if paddr > 18446744073709551615u64 - page_size {
+                4294967295u32
+            } else {
+                mac_query_page_prot(task, paddr + page_size, page + 32)
+            };
+        }
+        if prot1 != 4294967295u32 && (!cross_page || prot2 != 4294967295u32) {
+            let need1 = (prot1 & 2u32) == 0u32;
+            let need2 = cross_page && (prot2 & 2u32) == 0u32;
+            var ok1 = true;
+            var ok2 = true;
+            if need1 {
+                ok1 = mac_vm_protect(task, paddr, page_size, 0u32, 19u32) == 0u32; // READ|WRITE|COPY
+            }
+            if ok1 && need2 {
+                ok2 = mac_vm_protect(task, paddr + page_size, page_size, 0u32, 19u32) == 0u32;
+            }
+            var wr = 1u32;
+            if ok1 && ok2 {
+                raw_store64(page + 16, word);
+                wr = mac_vm_write(task, addr, page + 16, 8u32);
+            }
+            var rest1 = true;
+            var rest2 = true;
+            if ok1 && ok2 && need2 {
+                rest2 = mac_vm_protect(task, paddr + page_size, page_size, 0u32, prot2) == 0u32;
+            }
+            if ok1 && need1 {
+                rest1 = mac_vm_protect(task, paddr, page_size, 0u32, prot1) == 0u32;
+            }
+            if ok1 && ok2 && wr == 0u32 && rest1 && rest2 {
+                rc = 0u64;
+            }
         }
         mac_port_deallocate(mac_task_self(), task);
     }

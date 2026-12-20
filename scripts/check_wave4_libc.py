@@ -33,6 +33,11 @@ def main():
     parser.add_argument("--dew-cli", type=Path, default=ROOT / "build" / "dew")
     parser.add_argument("--dewtest", type=Path, default=ROOT / "build" / "dewtest")
     parser.add_argument("--wasmtime", default="wasmtime")
+    parser.add_argument(
+        "--require-all",
+        action="store_true",
+        help="fail if any cross-target emulator (QEMU) or Wasmtime runtime is missing",
+    )
     args = parser.parse_args()
     dew_cli = args.dew_cli.resolve()
     dewtest = args.dewtest.resolve()
@@ -75,27 +80,43 @@ def main():
             raise AssertionError(f"dew run .c stdout mismatch: got {out_run!r}")
         print("wave4 libc x86_64 (dew cc + dew run + NEEDED==0): PASS")
 
+        verified = ["x86_64"]
+        skipped = []
+
         # 3. Cross-target Linux AArch64 & RV64 under QEMU + NEEDED==0
         for arch, qnames in [("aarch64", ("qemu-aarch64", "qemu-aarch64-static")), ("riscv64", ("qemu-riscv64", "qemu-riscv64-static"))]:
             qemu = next((shutil.which(q) for q in qnames if shutil.which(q)), None)
             if not qemu:
+                if args.require_all:
+                    raise AssertionError(f"wave4 libc {arch}: required emulator {qnames[0]} not found on PATH")
                 print(f"wave4 libc {arch}: SKIP ({qnames[0]} not found)")
+                skipped.append(arch)
                 continue
             exe = d / f"libc_full_e2e_{arch}"
             run_cmd([dew_cli, "cc", f"--target={arch}-linux", "--verify-ir", "-o", exe, e2e_src])
             check_no_needed(exe)
             run_cmd([qemu, exe], expected=42)
             print(f"wave4 libc {arch} (QEMU + NEEDED==0): PASS")
+            verified.append(arch)
 
         # 4. Wasm32-WASI under Wasmtime!
         wasmtime = shutil.which(args.wasmtime)
-        if wasmtime:
+        if not wasmtime:
+            if args.require_all:
+                raise AssertionError(f"wave4 libc wasm32-wasi: required runtime {args.wasmtime} not found on PATH")
+            print(f"wave4 libc wasm32-wasi: SKIP ({args.wasmtime} not found)")
+            skipped.append("wasm32-wasi")
+        else:
             wasm = d / "libc_full_e2e.wasm"
             run_cmd([dew_cli, "cc", "--target=wasm32-wasi", "--verify-ir", "-o", wasm, e2e_src])
             run_cmd([wasmtime, "run", wasm], expected=42)
             print("wave4 libc wasm32-wasi (Wasmtime): PASS")
+            verified.append("wasm32-wasi")
 
-    print("wave4 pure-Dew libc ok: all targets verified!")
+    if skipped:
+        print(f"wave4 pure-Dew libc ok: verified=[{', '.join(verified)}], skipped=[{', '.join(skipped)}]")
+    else:
+        print(f"wave4 pure-Dew libc ok: all targets verified ({', '.join(verified)})!")
 
 
 if __name__ == "__main__":

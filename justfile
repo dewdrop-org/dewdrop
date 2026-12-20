@@ -317,26 +317,45 @@ self-host:
 _fresh-compiler-host-dewlink:
     #!/usr/bin/env bash
     set -euo pipefail
-    linker=build/dewlink
+    host_suffix=""
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*) host_suffix=".exe" ;;
+    esac
+    linker="build/dewlink${host_suffix}"
     manifest=tooling/cli/sources_link.txt
     if [[ ! -x "$linker" || ! -s "$manifest" || "$manifest" -nt "$linker" ]]; then exit 0; fi
     while IFS= read -r source || [[ -n "$source" ]]; do
+        source="${source%$'\r'}"
         if [[ "$source" =~ ^[[:space:]]*(#|$) ]]; then continue; fi
         if [[ ! -f "$source" || "$source" -nt "$linker" ]]; then exit 0; fi
     done < "$manifest"
     printf '%s\n' "$linker"
 
-# Build a standalone zero-libc native CLI tool from its sources manifest.
+# Build a standalone native CLI tool from its sources manifest.
 _build-cli-tool name manifest bootstrap_link="false":
     #!/usr/bin/env bash
     set -euo pipefail
-    output="build/{{ name }}"
-    mapfile -t srcs < <(grep -v '^[[:space:]]*#' {{ quote(manifest) }} | grep -v '^[[:space:]]*$')
+    platform={{ quote(SELF_HOST_PLATFORM) }}
+    os_name="${platform%%-*}"
+    arch={{ quote(SELF_HOST_ARCH) }}
+    exe_suffix={{ quote(SELF_HOST_SUFFIX) }}
+    host_suffix=""
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*) host_suffix=".exe" ;;
+    esac
+    output="build/{{ name }}${exe_suffix}"
+    dewlink_bin="build/dewlink${host_suffix}"
+    srcs=()
+    while IFS= read -r src || [[ -n "$src" ]]; do
+        src="${src%$'\r'}"
+        [[ "$src" =~ ^[[:space:]]*(#|$) ]] && continue
+        srcs+=("$src")
+    done < {{ quote(manifest) }}
     if [[ -x "$output" ]]; then
         outdated=false
         deps=({{ quote(SELF_HOST_EXE) }} justfile {{ quote(manifest) }} "${srcs[@]}")
         if [[ {{ quote(bootstrap_link) }} != true ]]; then
-            deps+=(build/dewlink)
+            deps+=("$dewlink_bin")
         fi
         for f in "${deps[@]}"; do
             if [[ -e "$f" && "$f" -nt "$output" ]]; then
@@ -350,18 +369,43 @@ _build-cli-tool name manifest bootstrap_link="false":
         if [[ "$outdated" == false ]]; then exit 0; fi
     fi
     tmp_obj=$(mktemp "build/.{{ name }}.XXXXXX.o")
-    trap 'rm -f -- "$tmp_obj" "$output.tmp" "$output.boot"' EXIT
-    {{ quote(SELF_HOST_EXE) }} --target={{ quote(SELF_HOST_ARCH) }} --os=linux "${srcs[@]}" > "$tmp_obj"
-    if [[ -x build/dewlink ]]; then
-        build/dewlink "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
+    output_tmp="build/.{{ name }}.tmp${exe_suffix}"
+    output_boot="build/.{{ name }}.boot${exe_suffix}"
+    trap 'rm -f -- "$tmp_obj" "$output_tmp" "$output_boot"' EXIT
+    {{ quote(SELF_HOST_EXE) }} --target="$arch" --os="$os_name" "${srcs[@]}" > "$tmp_obj"
+    if [[ -x "$dewlink_bin" ]]; then
+        if [[ "$os_name" == linux ]]; then
+            "$dewlink_bin" "$tmp_obj" -o "$output_tmp" --target "$arch" --os "$os_name" --compiler {{ quote(SELF_HOST_EXE) }} --strip
+        else
+            "$dewlink_bin" "$tmp_obj" -o "$output_tmp" --target "$arch" --os "$os_name" --compiler {{ quote(SELF_HOST_EXE) }}
+        fi
     elif [[ {{ quote(bootstrap_link) }} == true ]]; then
-        {{ quote(PYTHON) }} scripts/native_link.py --bootstrap-linux {{ quote(SELF_HOST_ARCH) }} "$tmp_obj" "$output.boot" --compiler {{ quote(SELF_HOST_EXE) }}
-        DEW_ROOT="$PWD" "$output.boot" "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
+        if [[ "$os_name" == linux ]]; then
+            {{ quote(PYTHON) }} scripts/native_link.py --bootstrap-linux "$arch" "$tmp_obj" "$output_boot" --compiler {{ quote(SELF_HOST_EXE) }}
+            DEW_ROOT="$PWD" "$output_boot" "$tmp_obj" -o "$output_tmp" --target "$arch" --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
+        else
+            boot_linker="${DEWLINK:-}"
+            if [[ -z "$boot_linker" ]]; then
+                if [[ -x "build/seed/dewlink${host_suffix}" ]]; then
+                    boot_linker="build/seed/dewlink${host_suffix}"
+                elif [[ -x "$HOME/.dewdrop/dewlink${host_suffix}" ]]; then
+                    boot_linker="$HOME/.dewdrop/dewlink${host_suffix}"
+                elif [[ -n "${LOCALAPPDATA:-}" && -x "$LOCALAPPDATA/Dewdrop/dewlink${host_suffix}" ]]; then
+                    boot_linker="$LOCALAPPDATA/Dewdrop/dewlink${host_suffix}"
+                elif command -v "dewlink${host_suffix}" >/dev/null 2>&1; then
+                    boot_linker="$(command -v "dewlink${host_suffix}")"
+                else
+                    echo "missing $dewlink_bin (and no seed/installed dewlink found to bootstrap for $platform)" >&2
+                    exit 1
+                fi
+            fi
+            DEW_ROOT="$PWD" "$boot_linker" "$tmp_obj" -o "$output_tmp" --target "$arch" --os "$os_name" --compiler {{ quote(SELF_HOST_EXE) }}
+        fi
     else
-        echo "missing build/dewlink" >&2
+        echo "missing $dewlink_bin" >&2
         exit 1
     fi
-    mv "$output.tmp" "$output"
+    mv "$output_tmp" "$output"
 
 # Build the standalone zero-libc native Dew linker (`build/dewlink`).
 dewlink: self-host
@@ -460,7 +504,7 @@ release-linux: self-host
     trap 'rm -f -- "$temporary" "$expected" "$actual"' EXIT
     cp --preserve=mode -- "$input" "$temporary"
     {{ quote(STRIP) }} {{ STRIP_FLAGS }} "$temporary"
-    mapfile -t sources < <(sed 's|^|self_host/|' self_host/sources.txt)
+    mapfile -t sources < <(grep -v '^[[:space:]]*#' self_host/sources.txt | grep -v '^[[:space:]]*$' | sed 's/\r$//; s|^|self_host/|')
     "$input" --target=wasm32-wasi "${sources[@]}" > "$expected"
     "$temporary" --target=wasm32-wasi "${sources[@]}" > "$actual"
     cmp "$expected" "$actual"

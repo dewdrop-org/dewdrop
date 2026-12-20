@@ -428,9 +428,8 @@ pub fn kmain(dtb: USize) -> U64 {
     ld = td / "kernel.ld"
     ld.write_text("ENTRY(kmain)\nSECTIONS { . = 0xFFFFFFFF80000000; .rodata.boot : { *(.rodata.boot) } .text : { *(.text*) } .bss.page_tables ALIGN(4096) : { *(.bss.page_tables) } .bss : { *(.bss*) } }\n")
     kelf = td / "kernel.elf"
-    # Only the Python CLI has a bare ELF link path for --os=none.
-    r2 = run([*build, f"--link-arg=-T{ld}", "-o", str(kelf)], capture_output=True, text=True,
-             env={**os.environ, "DEW_USE_PYTHON_CLI": "1"})
+    # Link bare-metal ELF via native `dew build --os=none`.
+    r2 = run([*build, f"--link-arg=-T{ld}", "-o", str(kelf)], capture_output=True, text=True)
     assert r2.returncode == 0, r2.stderr
     print("PASS: bare-metal --os=none --profile=kernel higher-half ELF (0 dd_*, 0 UND, 0 XMM/YMM)")
 

@@ -541,8 +541,9 @@ recursive fn c_ce_unary(pool: Words, c_base: U32, st: Words) -> U64 {
     0u64
 }
 
-// Evaluates constant expression; returns next pos (or U32_MAX on error). Writes 64-bit value into `out_val[0..1]`.
-fn c_eval_const_expr(pool: Words, c_base: U32, pos: U32, limit: U32, out_val: Words) -> U32 {
+// Evaluates constant expression; returns next pos (or U32_MAX on error).
+// Writes 64-bit value into `out_val[0..1]` and `is_unsigned` (0 or 1) into `out_val[2]`.
+fn c_eval_const_expr_ex(pool: Words, c_base: U32, pos: U32, limit: U32, out_val: Words) -> U32 {
     let st: Array<U32> = [pos, limit, 0u32, 0u32, pos, pos];
     let val = c_ce_ternary(pool, c_base, &st);
     if st[2] != 0 {
@@ -558,7 +559,19 @@ fn c_eval_const_expr(pool: Words, c_base: U32, pos: U32, limit: U32, out_val: Wo
     }
     out_val[0] = u32_low(val);
     out_val[1] = u32_high(val);
+    out_val[2] = st[3];
     st[0]
+}
+
+// Evaluates constant expression; returns next pos (or U32_MAX on error). Writes 64-bit value into `out_val[0..1]`.
+fn c_eval_const_expr(pool: Words, c_base: U32, pos: U32, limit: U32, out_val: Words) -> U32 {
+    let tmp: Array<U32> = [0u32, 0u32, 0u32];
+    let next = c_eval_const_expr_ex(pool, c_base, pos, limit, &tmp);
+    if next != U32_MAX {
+        out_val[0] = tmp[0];
+        out_val[1] = tmp[1];
+    }
+    next
 }
 
 // ============================================================================
@@ -1567,7 +1580,14 @@ fn c_parse_translation_unit(
                 if existing != 0 {
                     // Merge tentative definition with full/initialized definition
                     if has_init {
-                        c_arena[existing + 1] = final_cty;
+                        let old_cty = c_arena[existing + 1];
+                        let keep_old = c_ty_is_array(c_arena, 0u32, old_cty) &&
+                            c_ty_is_array(c_arena, 0u32, final_cty) &&
+                            c_arena[old_cty + 2] != U32_MAX &&
+                            (c_arena[final_cty + 2] == U32_MAX || c_arena[old_cty + 2] > c_arena[final_cty + 2]);
+                        if !keep_old {
+                            c_arena[existing + 1] = final_cty;
+                        }
                         c_arena[existing + 2] = init_s;
                         c_arena[existing + 3] = init_e;
                         c_arena[existing + 4] = c_arena[existing + 4] & (U32_MAX ^ 1u32);
@@ -1758,9 +1778,20 @@ fn c_parse_ptr_add_chain(module: Words, bounds: U64, scale: U32, add_in: U64, ou
     while true {
         let opt = c_scan(end_p, limit);
         if !c_tok_is1(opt, 43) && !c_tok_is1(opt, 45) { break; }
-        let st_term: Array<U32> = [u32_high(opt), limit, 0u32, 0u32];
+        let term_pos = u32_high(opt);
+        let st_term: Array<U32> = [term_pos, limit, 0u32, 0u32, term_pos, term_pos];
         let term = c_ce_mul(module, c_base, &st_term);
-        if st_term[2] != 0 { break; }
+        if st_term[2] != 0 {
+            let packed = st_term[2];
+            let code = packed & 65535u32;
+            let span = u32_pair(st_term[4], st_term[5]);
+            if code == DIAG_EXPECTED_TOKEN {
+                c_record_expected(module, c_base, span, (packed >> 16u32) & 255u32, (packed >> 24u32) & 255u32);
+            } else {
+                c_record_diag(module, c_base, span, code);
+            }
+            return U32_MAX;
+        }
         let d = term * u32_pair(scale, 0u32);
         add = if c_tok_is1(opt, 43) { add + d } else { add - d };
         end_p = st_term[0];
@@ -2228,6 +2259,7 @@ recursive fn c_eval_global_init(
             }
             let add_buf: Array<U32> = [0u32, 0u32];
             end_p = c_parse_ptr_add_chain(module, u32_pair(end_p, limit), s_scale, 4u64, &add_buf);
+            if end_p == U32_MAX { return U32_MAX; }
             relocs_out.push(base_off);
             relocs_out.push(STATIC_RELOC_LITERAL);
             relocs_out.push(lit);
@@ -2300,6 +2332,7 @@ recursive fn c_eval_global_init(
                     }
                     let add_buf: Array<U32> = [0u32, 0u32];
                     end_p = c_parse_ptr_add_chain(module, u32_pair(end_p, limit), scale, add, &add_buf);
+                    if end_p == U32_MAX { return U32_MAX; }
                     relocs_out.push(base_off);
                     relocs_out.push(STATIC_RELOC_STATIC);
                     relocs_out.push(sym);
@@ -2322,15 +2355,16 @@ recursive fn c_eval_global_init(
     }
 
     // Scalar integer constant expression (or integer cast to float!)
-    let vbuf: Array<U32> = [0u32, 0u32];
-    let after_c = c_eval_const_expr(module, c_base, pos, limit, &vbuf);
+    let vbuf: Array<U32> = [0u32, 0u32, 0u32];
+    let after_c = c_eval_const_expr_ex(module, c_base, pos, limit, &vbuf);
     if after_c == U32_MAX { return U32_MAX; }
     var val = u32_pair(vbuf[0], vbuf[1]);
+    let is_unsigned = vbuf[2] != 0u32;
     if cty == CTY_BOOL { val = if val != 0u64 { 1u64 } else { 0u64 }; }
     let sz = c_ty_size(module, c_base, cty);
     if c_ty_is_float(cty) {
-        // Convert integer constant to IEEE-754 float/double
-        let neg = (vbuf[1] & U32_SIGN_BIT) != 0;
+        // Convert integer constant to IEEE-754 float/double with exact round-to-nearest-even
+        let neg = !is_unsigned && (vbuf[1] & U32_SIGN_BIT) != 0;
         let mag = if neg { 0u64 - val } else { val };
         if mag == 0u64 {
             static_write_scalar_le(bytes_out, base_off, 0u64, sz);
@@ -2341,7 +2375,22 @@ recursive fn c_eval_global_init(
             var msb = 0u32;
             var tmp = mag;
             while tmp > 1u64 { tmp = tmp >> 1; msb = msb + 1; }
-            var sig = if msb > fbits { mag >> u32_pair(msb - fbits, 0) } else { mag << u32_pair(fbits - msb, 0) };
+            var sig = 0u64;
+            if msb > fbits {
+                let shift = msb - fbits;
+                sig = mag >> u32_pair(shift, 0u32);
+                let guard_bit = 1u64 << u32_pair(shift - 1u32, 0u32);
+                let sticky_mask = guard_bit - 1u64;
+                if (mag & guard_bit) != 0u64 && ((mag & sticky_mask) != 0u64 || (sig & 1u64) != 0u64) {
+                    sig = sig + 1u64;
+                    if sig == (1u64 << u32_pair(fbits + 1u32, 0u32)) {
+                        sig = sig >> 1u64;
+                        msb = msb + 1u32;
+                    }
+                }
+            } else {
+                sig = mag << u32_pair(fbits - msb, 0u32);
+            }
             let fmask = (1u64 << u32_pair(fbits, 0)) - 1u64;
             var bits = (u32_pair(msb + bias, 0) << u32_pair(fbits, 0)) | (sig & fmask);
             if neg { bits = bits | (if cty == CTY_FLOAT { 0x8000_0000u64 } else { U64_SIGN_BIT }); }

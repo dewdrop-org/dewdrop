@@ -244,6 +244,11 @@ class DewLspClient {
     });
   }
 
+  didSave(doc) {
+    if (!this.child || !this.ready) return;
+    this.notify('textDocument/didSave', { textDocument: { uri: doc.uri.toString() } });
+  }
+
   didClose(doc) {
     if (!this.child || !this.ready) return;
     this.notify('textDocument/didClose', { textDocument: { uri: doc.uri.toString() } });
@@ -264,6 +269,9 @@ function activateLanguageClient(extension) {
     }),
     vscode.workspace.onDidChangeTextDocument((event) => {
       if (event.document.languageId === 'dew') client.didChange(event);
+    }),
+    vscode.workspace.onDidSaveTextDocument((doc) => {
+      if (doc.languageId === 'dew') client.didSave(doc);
     }),
     vscode.workspace.onDidCloseTextDocument((doc) => {
       if (doc.languageId === 'dew') client.didClose(doc);

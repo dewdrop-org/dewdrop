@@ -51,7 +51,45 @@ ll_sys_fork_exec_traceme:
     /* Child: redirect stdout/stderr if fds_ptr != 0 */
     test %r14, %r14
     jz .Lll_skip_redir
-    mov 4(%r14), %edi      /* out_wfd */
+    mov 4(%r14), %r8d      /* out_wfd */
+    mov 12(%r14), %r9d     /* err_wfd */
+    cmp $1, %r9d
+    jne .Lll_x64_redir_out
+    cmp $2, %r8d
+    je .Lll_x64_dup_err_tmp
+    /* err_wfd == 1 and out_wfd != 2: redirect err_wfd -> 2 before clobbering fd 1 */
+    mov $1, %edi
+    mov $2, %esi
+    xor %edx, %edx
+    mov $292, %eax         /* SYS_dup3 */
+    syscall
+    cmp $1, %r8d
+    je .Lll_x64_clear_cloexec_1_done
+    mov %r8d, %edi
+    mov $1, %esi
+    xor %edx, %edx
+    mov $292, %eax         /* SYS_dup3 */
+    syscall
+    jmp .Lll_skip_redir
+.Lll_x64_clear_cloexec_1_done:
+    mov $1, %edi
+    mov $2, %esi           /* F_SETFD */
+    xor %edx, %edx
+    mov $72, %eax          /* SYS_fcntl */
+    syscall
+    jmp .Lll_skip_redir
+.Lll_x64_dup_err_tmp:
+    /* err_wfd == 1 and out_wfd == 2: move err_wfd to a CLOEXEC fd >= 3 first */
+    mov $1, %edi
+    mov $1030, %esi        /* F_DUPFD_CLOEXEC */
+    mov $3, %edx
+    mov $72, %eax          /* SYS_fcntl */
+    syscall
+    test %rax, %rax
+    js .Lll_child_ptrace_fail
+    mov %eax, %r9d
+.Lll_x64_redir_out:
+    mov %r8d, %edi
     cmp $1, %edi
     je .Lll_x64_clear_cloexec_1
     mov $1, %esi           /* stdout */
@@ -65,7 +103,7 @@ ll_sys_fork_exec_traceme:
     mov $72, %eax          /* SYS_fcntl */
     syscall
 .Lll_x64_redir_err:
-    mov 12(%r14), %edi     /* err_wfd */
+    mov %r9d, %edi
     cmp $2, %edi
     je .Lll_x64_clear_cloexec_2
     mov $2, %esi           /* stderr */
@@ -124,7 +162,44 @@ ll_sys_fork_exec_traceme:
     svc #0
     cbnz x0, .Lll_fork_parent
     cbz x22, .Lll_skip_redir
-    ldr w0, [x22, #4]      /* out_wfd */
+    ldr w9, [x22, #4]      /* out_wfd */
+    ldr w10, [x22, #12]    /* err_wfd */
+    cmp w10, #1
+    b.ne .Lll_a64_redir_out
+    cmp w9, #2
+    b.eq .Lll_a64_dup_err_tmp
+    /* err_wfd == 1 and out_wfd != 2: redirect err_wfd -> 2 before clobbering fd 1 */
+    mov x0, #1
+    mov x1, #2
+    mov x2, #0
+    mov x8, #24            /* SYS_dup3 */
+    svc #0
+    cmp w9, #1
+    b.eq .Lll_a64_clear_cloexec_1_done
+    mov w0, w9
+    mov x1, #1
+    mov x2, #0
+    mov x8, #24            /* SYS_dup3 */
+    svc #0
+    b .Lll_skip_redir
+.Lll_a64_clear_cloexec_1_done:
+    mov x0, #1
+    mov x1, #2             /* F_SETFD */
+    mov x2, #0
+    mov x8, #25            /* SYS_fcntl */
+    svc #0
+    b .Lll_skip_redir
+.Lll_a64_dup_err_tmp:
+    /* err_wfd == 1 and out_wfd == 2: move err_wfd to a CLOEXEC fd >= 3 first */
+    mov x0, #1
+    mov x1, #1030          /* F_DUPFD_CLOEXEC */
+    mov x2, #3
+    mov x8, #25            /* SYS_fcntl */
+    svc #0
+    tbnz x0, #63, .Lll_child_ptrace_fail
+    mov w10, w0
+.Lll_a64_redir_out:
+    mov w0, w9
     cmp w0, #1
     b.eq .Lll_a64_clear_cloexec_1
     mov x1, #1
@@ -138,7 +213,7 @@ ll_sys_fork_exec_traceme:
     mov x8, #25            /* SYS_fcntl */
     svc #0
 .Lll_a64_redir_err:
-    ldr w0, [x22, #12]     /* err_wfd */
+    mov w0, w10
     cmp w0, #2
     b.eq .Lll_a64_clear_cloexec_2
     mov x1, #2
@@ -196,7 +271,44 @@ ll_sys_fork_exec_traceme:
     ecall
     bnez a0, .Lll_fork_parent
     beqz s3, .Lll_skip_redir
-    lwu a0, 4(s3)
+    lwu t1, 4(s3)          /* out_wfd */
+    lwu t2, 12(s3)         /* err_wfd */
+    li t0, 1
+    bne t2, t0, .Lll_rv64_redir_out
+    li t0, 2
+    beq t1, t0, .Lll_rv64_dup_err_tmp
+    /* err_wfd == 1 and out_wfd != 2: redirect err_wfd -> 2 before clobbering fd 1 */
+    li a0, 1
+    li a1, 2
+    li a2, 0
+    li a7, 24              /* SYS_dup3 */
+    ecall
+    li t0, 1
+    beq t1, t0, .Lll_rv64_clear_cloexec_1_done
+    mv a0, t1
+    li a1, 1
+    li a2, 0
+    li a7, 24              /* SYS_dup3 */
+    ecall
+    j .Lll_skip_redir
+.Lll_rv64_clear_cloexec_1_done:
+    li a0, 1
+    li a1, 2               /* F_SETFD */
+    li a2, 0
+    li a7, 25              /* SYS_fcntl */
+    ecall
+    j .Lll_skip_redir
+.Lll_rv64_dup_err_tmp:
+    /* err_wfd == 1 and out_wfd == 2: move err_wfd to a CLOEXEC fd >= 3 first */
+    li a0, 1
+    li a1, 1030            /* F_DUPFD_CLOEXEC */
+    li a2, 3
+    li a7, 25              /* SYS_fcntl */
+    ecall
+    bltz a0, .Lll_child_ptrace_fail
+    mv t2, a0
+.Lll_rv64_redir_out:
+    mv a0, t1
     li t0, 1
     beq a0, t0, .Lll_rv64_clear_cloexec_1
     li a1, 1
@@ -210,7 +322,7 @@ ll_sys_fork_exec_traceme:
     li a7, 25              /* SYS_fcntl */
     ecall
 .Lll_rv64_redir_err:
-    lwu a0, 12(s3)
+    mv a0, t2
     li t0, 2
     beq a0, t0, .Lll_rv64_clear_cloexec_2
     li a1, 2

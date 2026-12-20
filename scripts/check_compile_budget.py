@@ -20,13 +20,18 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def load_self_host_sources() -> list[str]:
     manifest = ROOT / "self_host" / "sources.txt"
-    return [f"self_host/{line.strip()}" for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [
+        f"self_host/{line.strip()}"
+        for line in manifest.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
 
 
 def check_zero_dd_copy(compiler: Path) -> int:
@@ -34,12 +39,49 @@ def check_zero_dd_copy(compiler: Path) -> int:
     if not objdump:
         raise AssertionError("Neither llvm-objdump nor objdump found on PATH")
     dis = subprocess.check_output([objdump, "-d", str(compiler)], text=True)
-    call_re = re.compile(r"\b(?:callq?|bl|jal|jalr)\b.*<(?:__wrap_|__real_)?dd_copy>")
+    sym_re = re.compile(r"^[0-9a-fA-F]+\s+<?([^>.\s][^>:\s]*)>?:$", re.M)
+    raw_symbols = set(sym_re.findall(dis))
+    norm_symbols = {s[1:] if s.startswith("_") else s for s in raw_symbols}
+    if not raw_symbols or not ({"main", "start", "dw_main"} & norm_symbols or any(s.startswith("dw_") for s in norm_symbols)):
+        raise AssertionError(
+            f"Cannot audit dd_copy calls in {compiler}: binary appears stripped or lacks function symbols "
+            f"(found {len(raw_symbols)} non-section symbol(s)); pass an unstripped compiler binary"
+        )
+    call_re = re.compile(r"\b(?:callq?|bl|jal|jalr)\b.*<?(?:_|__wrap_|__real_)?dd_copy>?")
     hits = [line.strip() for line in dis.splitlines() if call_re.search(line)]
     if hits:
         sample = "\n  ".join(hits[:10])
         raise AssertionError(f"Found {len(hits)} unintended dd_copy call site(s) in {compiler}:\n  {sample}")
     return 0
+
+
+def _run_with_wait4(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    capture_out: bool,
+) -> tuple[bytes, bytes, float | None]:
+    with tempfile.TemporaryFile() as stderr_f, (
+        tempfile.TemporaryFile() if capture_out else open(os.devnull, "wb")
+    ) as stdout_f:
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=stdout_f, stderr=stderr_f)
+        _, status, rusage = os.wait4(proc.pid, 0)
+        returncode = os.waitstatus_to_exitcode(status)
+        proc.returncode = returncode
+        stderr_f.seek(0)
+        err_bytes = stderr_f.read()
+        out_bytes = b""
+        if capture_out:
+            stdout_f.seek(0)
+            out_bytes = stdout_f.read()
+        if returncode != 0:
+            raise subprocess.CalledProcessError(returncode, cmd, output=out_bytes, stderr=err_bytes)
+        maxrss = getattr(rusage, "ru_maxrss", 0)
+        if maxrss <= 0:
+            return out_bytes, err_bytes, None
+        divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+        return out_bytes, err_bytes, maxrss / divisor
 
 
 def measure_compile(
@@ -49,6 +91,8 @@ def measure_compile(
     os_name: str,
     workers_env: str | None,
     samples: int,
+    *,
+    allow_no_rss: bool = False,
 ) -> tuple[float, float, float, float, bytes]:
     env = os.environ.copy()
     if workers_env is None:
@@ -62,6 +106,13 @@ def measure_compile(
         probe = subprocess.run([time_bin, "-f", "RSS=%M", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         use_gnu_time = probe.returncode == 0 and "RSS=" in probe.stderr
 
+    use_wait4 = (not use_gnu_time) and hasattr(os, "wait4")
+    if not use_gnu_time and not use_wait4 and not allow_no_rss:
+        raise AssertionError(
+            "Peak RSS measurement unavailable: GNU `time -f RSS=%M` not found and os.wait4 is unsupported "
+            "(install GNU time or pass --allow-no-rss to skip RSS budget checks)"
+        )
+
     totals: list[float] = []
     analyzes: list[float] = []
     emits: list[float] = []
@@ -73,17 +124,38 @@ def measure_compile(
 
     for idx in range(samples):
         capture_out = idx == 0
-        proc = subprocess.run(
-            cmd,
-            cwd=ROOT,
-            env=env,
-            stdout=subprocess.PIPE if capture_out else subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            check=True,
-        )
-        if capture_out:
-            last_out = proc.stdout
-        err = proc.stderr.decode("utf-8", errors="replace")
+        if use_wait4:
+            out_bytes, err_bytes, sample_rss = _run_with_wait4(
+                cmd, cwd=ROOT, env=env, capture_out=capture_out
+            )
+            if capture_out:
+                last_out = out_bytes
+            err = err_bytes.decode("utf-8", errors="replace")
+            if sample_rss is None:
+                if not allow_no_rss:
+                    raise AssertionError(
+                        "os.wait4 returned non-positive ru_maxrss; install GNU time or pass --allow-no-rss"
+                    )
+            else:
+                rss_mib.append(sample_rss)
+        else:
+            proc = subprocess.run(
+                cmd,
+                cwd=ROOT,
+                env=env,
+                stdout=subprocess.PIPE if capture_out else subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                check=True,
+            )
+            if capture_out:
+                last_out = proc.stdout
+            err = proc.stderr.decode("utf-8", errors="replace")
+            if use_gnu_time:
+                m_rss = re.search(r"RSS=(\d+)", err)
+                if not m_rss:
+                    raise AssertionError(f"Missing RSS= output from {time_bin}:\n{err}")
+                rss_mib.append(int(m_rss.group(1)) / 1024.0)
+
         m_tot = re.search(r"total:\s+([\d.]+)\s+ms", err)
         m_an = re.search(r"analyze:\s+([\d.]+)\s+ms", err)
         m_em = re.search(r"emit:\s+([\d.]+)\s+ms", err)
@@ -92,11 +164,6 @@ def measure_compile(
         totals.append(float(m_tot.group(1)))
         analyzes.append(float(m_an.group(1)))
         emits.append(float(m_em.group(1)))
-        if use_gnu_time:
-            m_rss = re.search(r"RSS=(\d+)", err)
-            if not m_rss:
-                raise AssertionError(f"Missing RSS= output from {time_bin}:\n{err}")
-            rss_mib.append(int(m_rss.group(1)) / 1024.0)
 
     med_rss = statistics.median(rss_mib) if rss_mib else -1.0
     return (
@@ -118,6 +185,11 @@ def main() -> int:
     parser.add_argument("--max-par-ms", type=float, default=3000.0)
     parser.add_argument("--max-rss-1t-mib", type=float, default=22.0)
     parser.add_argument("--max-rss-par-mib", type=float, default=28.0)
+    parser.add_argument(
+        "--allow-no-rss",
+        action="store_true",
+        help="allow skipping peak RSS budget checks when GNU time and os.wait4 RSS measurement are unavailable",
+    )
     args = parser.parse_args()
 
     compiler = args.compiler if args.compiler.is_absolute() else (ROOT / args.compiler)
@@ -128,10 +200,10 @@ def main() -> int:
     dd_copy_sites = check_zero_dd_copy(compiler)
 
     t1_tot, t1_an, t1_em, rss_1t, out_1t = measure_compile(
-        compiler, sources, args.target, args.os_name, "0", args.samples
+        compiler, sources, args.target, args.os_name, "0", args.samples, allow_no_rss=args.allow_no_rss
     )
     tp_tot, tp_an, tp_em, rss_par, out_par = measure_compile(
-        compiler, sources, args.target, args.os_name, None, args.samples
+        compiler, sources, args.target, args.os_name, None, args.samples, allow_no_rss=args.allow_no_rss
     )
 
     if out_1t != out_par:
@@ -158,9 +230,15 @@ def main() -> int:
         failures.append(f"w=0 compile time {t1_tot:.1f} ms exceeded budget {args.max_1t_ms:.1f} ms")
     if tp_tot > args.max_par_ms:
         failures.append(f"default compile time {tp_tot:.1f} ms exceeded budget {args.max_par_ms:.1f} ms")
-    if rss_1t >= 0.0 and rss_1t > args.max_rss_1t_mib:
+    if rss_1t < 0.0:
+        if not args.allow_no_rss:
+            failures.append("w=0 peak RSS was not measured (pass --allow-no-rss to bypass)")
+    elif rss_1t > args.max_rss_1t_mib:
         failures.append(f"w=0 peak RSS {rss_1t:.2f} MiB exceeded budget {args.max_rss_1t_mib:.2f} MiB")
-    if rss_par >= 0.0 and rss_par > args.max_rss_par_mib:
+    if rss_par < 0.0:
+        if not args.allow_no_rss:
+            failures.append("default peak RSS was not measured (pass --allow-no-rss to bypass)")
+    elif rss_par > args.max_rss_par_mib:
         failures.append(f"default peak RSS {rss_par:.2f} MiB exceeded budget {args.max_rss_par_mib:.2f} MiB")
 
     if failures:

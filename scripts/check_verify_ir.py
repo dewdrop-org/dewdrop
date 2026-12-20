@@ -1957,6 +1957,129 @@ def check_rv64_select_same_arm(compiler: Path, work: Path) -> None:
     print("  [ok] RV64 identical-arm OP_SELECT regression check passed", flush=True)
 
 
+def check_audit10x_compiler_regressions(compiler: Path, work: Path) -> None:
+    """Regressions from the 10x audit: #1 (BCE Proof 1b n==0), #5 (addr_of task),
+    #6 (peel_unrolled_prefix 2-row fold), and #8 (OP_BYTES_LITERAL-only Wasm data)."""
+    from native_link import dewlink_command
+
+    # #1 (Critical): arr[(x + i) & (n - 1)] with n == 0 must NOT elide bounds check (must trap 70).
+    for name, body in (
+        (
+            "audit10x_oob_param",
+            "pub fn oob_loop(arr: &Array<U32>, n: U32, x: U32) -> U32 {\n"
+            "    guard arr.length < 1 return 0;\n"
+            "    guard n > arr.length return 0;\n"
+            "    var acc = arr[0];\n"
+            "    var i: U32 = 0;\n"
+            "    while i < 4 { acc = acc + arr[(x + i) & (n - 1)]; i = i + 1; }\n"
+            "    acc\n"
+            "}\n"
+            "pub fn main() -> I32 {\n"
+            "    let a: Array<U32> = [11u32, 22u32];\n"
+            "    if oob_loop(&a, black_box(0u32), black_box(2u32)) == 123456789u32 { 1 } else { 0 }\n"
+            "}\n",
+        ),
+        (
+            "audit10x_oob_sub",
+            "pub fn oob_loop2(arr: &Array<U32>, x: U32) -> U32 {\n"
+            "    guard arr.length < 2 return 0;\n"
+            "    let n = arr.length - 2;\n"
+            "    var acc = arr[0];\n"
+            "    var i: U32 = 0;\n"
+            "    while i < 4 { acc = acc + arr[(x + i) & (n - 1)]; i = i + 1; }\n"
+            "    acc\n"
+            "}\n"
+            "pub fn main() -> I32 {\n"
+            "    let a: Array<U32> = [11u32, 22u32];\n"
+            "    if oob_loop2(&a, black_box(2u32)) == 123456789u32 { 1 } else { 0 }\n"
+            "}\n",
+        ),
+    ):
+        src = work / f"{name}.dew"
+        obj = work / f"{name}.o"
+        exe = work / name
+        src.write_text(body, encoding="utf-8")
+        res = run_cmd([str(compiler), "--target=x86_64", "--os=linux", "--opt=release", "--verify-ir", str(src)], timeout=30)
+        if res.returncode != 0:
+            raise AssertionError(f"{name} compile failed:\n{res.stderr.decode('utf-8', 'replace')}")
+        obj.write_bytes(res.stdout)
+        link = run_cmd(dewlink_command("linux-x86_64", obj, exe, "--compiler", compiler), timeout=30)
+        if link.returncode != 0:
+            raise AssertionError(f"{name} link failed:\n{link.stderr.decode('utf-8', 'replace')}")
+        run = run_cmd([str(exe)], timeout=15)
+        if run.returncode != 70:
+            raise AssertionError(f"{name} failed to trap OOB (rc={run.returncode}, expected 70)")
+
+    # #5 (High): addr_of / addr_of_mut on spawn task bindings must be rejected at compile time.
+    for expr in ("addr_of_mut(t)", "addr_of(t)"):
+        src = work / f"audit10x_{expr.split('(')[0]}.dew"
+        src.write_text(
+            "fn work(x: U32) -> U32 { x + 1 }\n"
+            "pub fn main() -> I32 {\n"
+            "    let t = spawn work(41u32);\n"
+            f"    let p = {expr};\n"
+            "    if p != 0usize { 0 } else { 1 }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res = run_cmd([str(compiler), "--target=x86_64", "--os=linux", str(src)], timeout=30)
+        if res.returncode == 0:
+            raise AssertionError(f"{expr} on spawn task unexpectedly compiled cleanly")
+
+    # #6 (High): peel_unrolled_prefix 2-row folded add must pass --verify-after-each-pass and return 82.
+    peel_src = work / "audit10x_peel.dew"
+    peel_obj = work / "audit10x_peel.o"
+    peel_exe = work / "audit10x_peel"
+    peel_src.write_text(
+        "pub fn f(x: U32) -> U32 {\n"
+        "    var s: U32 = x;\n"
+        "    var i: U32 = 1;\n"
+        "    while i < 10 { s = s + 3; s = s + i; i = i + 1; }\n"
+        "    s\n"
+        "}\n"
+        "pub fn main() -> I32 { if f(black_box(10u32)) == 82u32 { 0 } else { 1 } }\n",
+        encoding="utf-8",
+    )
+    res = run_cmd([str(compiler), "--target=x86_64", "--os=linux", "--opt=release", "--verify-after-each-pass", str(peel_src)], timeout=30)
+    if res.returncode != 0:
+        raise AssertionError(f"audit10x_peel compile failed:\n{res.stderr.decode('utf-8', 'replace')}")
+    peel_obj.write_bytes(res.stdout)
+    link = run_cmd(dewlink_command("linux-x86_64", peel_obj, peel_exe, "--compiler", compiler), timeout=30)
+    if link.returncode != 0:
+        raise AssertionError(f"audit10x_peel link failed:\n{link.stderr.decode('utf-8', 'replace')}")
+    run = run_cmd([str(peel_exe)], timeout=15)
+    if run.returncode != 0:
+        raise AssertionError(f"audit10x_peel wrong runtime result: rc={run.returncode}")
+
+    # #8 (High): OP_BYTES_LITERAL-only checked Wasm must emit Section 11 (data segment).
+    wasm_src = work / "audit10x_wasm_lit.dew"
+    wasm_src.write_text('pub fn get_lit() -> String { "hello" }\npub fn main() -> I32 { let _ = get_lit(); 0 }\n', encoding="utf-8")
+    res = run_cmd([str(compiler), "--target=wasm32-unknown", "--os=unknown", str(wasm_src)], timeout=30)
+    if res.returncode != 0 or not res.stdout.startswith(b"\x00asm"):
+        raise AssertionError(f"audit10x_wasm_lit compile failed:\n{res.stderr.decode('utf-8', 'replace')}")
+    wb = res.stdout
+    wi = 8
+    sec_ids = []
+    while wi < len(wb):
+        sid = wb[wi]
+        wi += 1
+        sz = 0
+        sh = 0
+        while True:
+            v = wb[wi]
+            wi += 1
+            sz |= (v & 0x7F) << sh
+            sh += 7
+            if not (v & 0x80):
+                break
+        sec_ids.append(sid)
+        wi += sz
+    if 11 not in sec_ids:
+        raise AssertionError(f"audit10x_wasm_lit missing data section (sections={sec_ids})")
+
+    print("  [ok] 10x audit compiler regression checks passed (#1, #5, #6, #8)", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify --verify-ir SSA verifier and capacity guards.")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
@@ -1984,6 +2107,7 @@ def main() -> int:
         check_aarch64_bitnot_shifted_fusion(compiler, work)
         check_aarch64_2phi_cmov_forwarded_pred(compiler, work)
         check_rv64_select_same_arm(compiler, work)
+        check_audit10x_compiler_regressions(compiler, work)
 
     print("All --verify-ir & capacity-guard checks passed.")
     return 0

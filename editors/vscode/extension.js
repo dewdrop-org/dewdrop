@@ -42,7 +42,7 @@ function discoverProject(activeFile, workspaceDir) {
     if (fsSync.existsSync(sourcesTxt)) {
       try {
         const listed = [];
-        let includesActive = !resolvedActive || cur === anchorDir;
+        let includesActive = !resolvedActive;
         for (const rawLine of fsSync.readFileSync(sourcesTxt, 'utf8').split(/\r?\n/)) {
           const entry = rawLine.trim();
           if (!entry || entry.startsWith('#')) continue;
@@ -355,17 +355,50 @@ function buildTask(extension, folder, configuration, name) {
 }
 
 async function executeBuild(task) {
-  let subscription;
+  let targetExecution = null;
+  let settled = false;
+  let resolveCompleted;
+  const earlyProcessEnds = new Map();
+  const earlyTaskEnds = new Set();
+
+  const finish = (code) => {
+    if (settled) return;
+    settled = true;
+    resolveCompleted(code);
+  };
+
   const completed = new Promise((resolve) => {
-    subscription = vscode.tasks.onDidEndTaskProcess((event) => {
-      if (event.execution.task.name === task.name && event.execution.task.source === task.source &&
-          event.execution.task.definition.program === task.definition.program) {
-        resolve(event.exitCode);
-      }
-    });
+    resolveCompleted = resolve;
   });
+
+  const processSub = vscode.tasks.onDidEndTaskProcess((event) => {
+    if (targetExecution) {
+      if (event.execution === targetExecution) {
+        finish(event.exitCode);
+      }
+    } else {
+      earlyProcessEnds.set(event.execution, event.exitCode);
+    }
+  });
+  const endSub = vscode.tasks.onDidEndTask((event) => {
+    if (targetExecution) {
+      if (event.execution === targetExecution) {
+        queueMicrotask(() => finish(undefined));
+      }
+    } else {
+      earlyTaskEnds.add(event.execution);
+    }
+  });
+
   try {
-    await vscode.tasks.executeTask(task);
+    targetExecution = await vscode.tasks.executeTask(task);
+    if (earlyProcessEnds.has(targetExecution)) {
+      finish(earlyProcessEnds.get(targetExecution));
+    } else if (earlyTaskEnds.has(targetExecution)) {
+      queueMicrotask(() => finish(undefined));
+    }
+    earlyProcessEnds.clear();
+    earlyTaskEnds.clear();
     const code = await completed;
     if (code === undefined) {
       throw new Error('VS Code ended the Dew build task before it reported a process exit code. Check the task terminal.');
@@ -374,7 +407,10 @@ async function executeBuild(task) {
       throw new Error('Dew build failed. The build task terminal has the compiler and linker diagnostics.');
     }
   } finally {
-    subscription.dispose();
+    earlyProcessEnds.clear();
+    earlyTaskEnds.clear();
+    processSub.dispose();
+    endSub.dispose();
   }
 }
 

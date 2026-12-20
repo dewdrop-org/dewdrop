@@ -194,7 +194,7 @@ def check(args, directory):
         [str(ROOT / "build" / "dew"), "build", "--target=wasm32-wasi",
          "-o", str(crypto_out), str(crypto_src)],
         check=True,
-        env={**os.environ, "DEW_COMPILER": str(args.compiler.resolve()), "DEW_USE_PYTHON_CLI": "1"},
+        env={**os.environ, "DEW_COMPILER": str(args.compiler.resolve())},
     )
     assert run_wasi(engine, wasmtime.Module.from_file(engine, str(crypto_out)), directory) == (42, b"", b"")
 

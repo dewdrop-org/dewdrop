@@ -224,7 +224,7 @@ try {
             if ($LASTEXITCODE -ne 0) { throw "just self-host failed" }
             & just dewlink dew dewtest dewbench dewdis
             if ($LASTEXITCODE -ne 0) { throw "building native Windows tools failed" }
-            & build/dew.exe build --no-auto-stdlib --target=x86_64 --os=windows -o build/dewfmt.exe @tooling/fmt/sources_portable.txt
+            & build/dew.exe build --no-auto-stdlib --target=x86_64 --os=windows -o build/dewfmt.exe '@tooling/fmt/sources_portable.txt'
             if ($LASTEXITCODE -ne 0) { throw "building native Windows dewfmt failed" }
             $archivePath = Join-Path $tempRoot "dewdrop-windows-x86_64.zip"
             & python scripts/package_release.py build/dewdrop-dew.exe $archivePath --windows --native-cli build/dew.exe --allow-missing-dewpkg
