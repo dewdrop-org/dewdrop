@@ -802,6 +802,60 @@ def check_aarch64_backward_emitter(args, work, shared, qemu):
     if hi_out or hi_err:
         raise AssertionError(f"aarch64 hiaddr-fusion produced {hi_out!r} {hi_err!r}")
 
+    # 7. Non-simple (cyclic/overlapping phi homes) OP_EDGE backedge to a non-fallthrough loop body:
+    #    ensure the backward emitter suppresses forward-PC `arm_try_backedge_test` / `arm_short_backedge`
+    #    inside `native_edge` (which otherwise encodes a self-loop back to `ins` offset 0).
+    be_src = work / "aarch64-bw-cyclic-backedge.dew"
+    be_src.write_text(
+        "fn check_extra(x: U32) -> Bool {\n"
+        "    if black_box(x) == 0u32 { return false; }\n"
+        "    black_box(x) > 100u32\n"
+        "}\n"
+        "fn non_leaf_backedge(n: U32, extra: U32, a0: U32, b0: U32, c0: U32) -> U32 {\n"
+        "    var i = 0u32;\n"
+        "    var a = a0;\n"
+        "    var b = b0;\n"
+        "    var c = c0;\n"
+        "    while i < n || check_extra(extra) {\n"
+        "        let oa = a;\n"
+        "        let ob = b;\n"
+        "        let oc = c;\n"
+        "        if (i & 1u32) == 0u32 {\n"
+        "            a = ob;\n"
+        "            b = oc;\n"
+        "            c = oa + 1u32;\n"
+        "            i = i + 1u32;\n"
+        "            continue;\n"
+        "        }\n"
+        "        a = oc;\n"
+        "        b = oa;\n"
+        "        c = ob + 2u32;\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    a + b * 3u32 + c * 7u32\n"
+        "}\n"
+        "pub fn main() -> U32 {\n"
+        "    let s = non_leaf_backedge(black_box(12u32), black_box(0u32), black_box(1u32), black_box(2u32), black_box(3u32));\n"
+        "    if s == 118u32 { 42u32 } else { 1u32 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    be_obj = work / "aarch64-bw-cyclic-backedge.o"
+    be_dbg = work / "aarch64-bw-cyclic-backedge-dbg.o"
+    be_exe = work / "aarch64-bw-cyclic-backedge"
+    compile_dew(args.compiler, "aarch64", be_src, be_obj, ("--opt=release", "--verify-clobber"))
+    compile_dew(args.compiler, "aarch64", be_src, be_dbg, ("--opt=release", "--debug-info=full"))
+    be_rel_bin = work / "aarch64-bw-be-rel.bin"
+    be_dbg_bin = work / "aarch64-bw-be-dbg.bin"
+    run(args.objcopy, "--only-section=.text", "-O", "binary", be_obj, be_rel_bin)
+    run(args.objcopy, "--only-section=.text", "-O", "binary", be_dbg, be_dbg_bin)
+    if be_rel_bin.read_bytes() != be_dbg_bin.read_bytes():
+        raise AssertionError("aarch64 cyclic-backedge .text mismatch under --opt=release --debug-info=full")
+    link_program(args, work, "aarch64", shared, be_obj, be_exe)
+    be_out, be_err = run(qemu, be_exe, status=42)
+    if be_out or be_err:
+        raise AssertionError(f"aarch64 cyclic-backedge produced {be_out!r} {be_err!r}")
+
 
 def check_sweep3_cross_parity(args, work, target, qemu, shared):
     src = ROOT / "fixtures/sweep3-cross-parity.dew"
