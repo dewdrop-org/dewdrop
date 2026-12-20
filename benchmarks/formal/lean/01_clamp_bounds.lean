@@ -5,9 +5,7 @@ def clampU32 (x lo hi : UInt32) : UInt32 :=
 theorem clampU32_bounds (x lo hi : UInt32) (h : lo ≤ hi) :
     lo ≤ clampU32 x lo hi ∧ clampU32 x lo hi ≤ hi := by
   unfold clampU32
+  simp only [UInt32.le_iff_toNat_le, UInt32.lt_iff_toNat_lt] at h ⊢
   split
-  · exact ⟨Nat.le_refl _, h⟩
-  · split
-    · exact ⟨h, Nat.le_refl _⟩
-    · rename_i h1 h2
-      constructor <;> omega
+  · omega
+  · split <;> omega

@@ -10,4 +10,4 @@ theorem bitmaskCover_sound :
     (List.range 4096).all (fun n =>
       let x := UInt32.ofNat n
       let y := bitmaskCover x
-      y ≥ x && ((y + 1) &&& y) == 0) = true := by decide
+      y ≥ x && ((y + 1) &&& y) == 0) = true := by decide +kernel

@@ -114,22 +114,77 @@ CASES = [
 ]
 
 
-def _find_tool(env_var: str, binary: str) -> str | None:
+def _mise_env() -> dict[str, str]:
+    env = os.environ.copy()
+    mise = shutil.which("mise")
+    if not mise:
+        return env
+    try:
+        paths = subprocess.check_output(
+            [mise, "-C", str(FORMAL_DIR), "bin-paths"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        ).splitlines()
+        extra = [p.strip() for p in paths if p.strip() and Path(p.strip()).is_dir()]
+        if extra:
+            env["PATH"] = os.pathsep.join(extra) + os.pathsep + env.get("PATH", "")
+    except (subprocess.SubprocessError, OSError):
+        pass
+    return env
+
+
+def _mise_which(tool: str) -> str | None:
+    mise = shutil.which("mise")
+    if not mise:
+        return None
+    try:
+        out = subprocess.check_output(
+            [mise, "-C", str(FORMAL_DIR), "which", tool],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        ).strip()
+        return out if out and Path(out).exists() else None
+    except (subprocess.SubprocessError, OSError):
+        return None
+
+
+def _find_local_tool(rel_globs: list[str]) -> str | None:
+    tools_root = ROOT / "build" / "formal-tools"
+    if not tools_root.is_dir():
+        return None
+    for pat in rel_globs:
+        for match in sorted(tools_root.glob(pat)):
+            if match.is_file() and os.access(match, os.X_OK):
+                return str(match)
+    return None
+
+
+def _find_tool(env_var: str, binary: str, local_globs: list[str] | None = None) -> str | None:
     override = os.environ.get(env_var)
     if override and Path(override).exists():
         return override
-    return shutil.which(binary)
+    pinned = _mise_which(binary)
+    if pinned:
+        return pinned
+    found = shutil.which(binary)
+    if found:
+        return found
+    if local_globs:
+        return _find_local_tool(local_globs)
+    return None
 
 
-def detect_tools() -> dict[str, dict[str, str | None]]:
+def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
     tools: dict[str, dict[str, str | None]] = {
         "dew": {"bin": str(DEW_COMPILER) if DEW_COMPILER.exists() else None, "version": None},
         "dew_cli": {"bin": str(DEW_CLI) if DEW_CLI.exists() else None, "version": None},
-        "dafny": {"bin": _find_tool("DAFNY", "dafny"), "version": None},
-        "verus": {"bin": _find_tool("VERUS", "verus"), "version": None},
-        "kani": {"bin": _find_tool("KANI", "kani"), "version": None},
-        "lean": {"bin": _find_tool("LEAN", "lean"), "version": None},
-        "cbmc": {"bin": _find_tool("CBMC", "cbmc"), "version": None},
+        "dafny": {"bin": _find_tool("DAFNY", "dafny", ["dafny/**/dafny"]), "version": None},
+        "verus": {"bin": _find_tool("VERUS", "verus", ["verus/**/verus"]), "version": None},
+        "kani": {"bin": _find_tool("KANI", "kani", ["kani/**/kani"]), "version": None},
+        "lean": {"bin": _find_tool("LEAN", "lean", ["lean/**/bin/lean"]), "version": None},
+        "cbmc": {"bin": _find_tool("CBMC", "cbmc", ["cbmc/**/bin/cbmc"]), "version": None},
         "frama_c": {"bin": _find_tool("FRAMA_C", "frama-c"), "version": None},
     }
     version_flags = {
@@ -147,11 +202,16 @@ def detect_tools() -> dict[str, dict[str, str | None]]:
             try:
                 out = subprocess.check_output(
                     [info["bin"]] + version_flags[lang],
+                    env=env,
                     stderr=subprocess.STDOUT,
                     text=True,
-                    timeout=10,
+                    timeout=15,
                 ).strip()
-                info["version"] = out.splitlines()[0] if out else "unknown"
+                if lang == "verus":
+                    ver_line = next((ln.strip() for ln in out.splitlines() if "Version:" in ln), out.splitlines()[0] if out else "unknown")
+                    info["version"] = f"Verus {ver_line.split('Version:', 1)[-1].strip()}" if "Version:" in ver_line else ver_line
+                else:
+                    info["version"] = out.splitlines()[0] if out else "unknown"
             except (subprocess.SubprocessError, OSError):
                 info["version"] = "unknown"
     return tools
@@ -192,12 +252,32 @@ def case_command(lang: str, bin_path: str, case: dict) -> tuple[list[str], Path]
 
 def verify_outcome(lang: str, case: dict, rc: int, stdout: str, stderr: str) -> bool:
     expect_pass = case["expect_pass"]
+    combined = stdout + "\n" + stderr
     if lang in ("dew", "dew_cli"):
         if expect_pass:
             return rc == 0 and len(stdout) == 0
         return rc == 4 and "[REFUTED]" in stderr
+    if lang == "dafny":
+        if expect_pass:
+            return rc == 0 and "0 errors" in combined
+        return rc != 0 and ("might not hold" in combined or "assertion might not hold" in combined or "postcondition could not be proved" in combined or "Error:" in combined)
+    if lang == "verus":
+        if expect_pass:
+            return rc == 0 and "0 errors" in combined
+        return rc != 0 and "verification results::" in combined and "0 errors" not in combined
+    if lang == "cbmc":
+        if expect_pass:
+            return rc == 0 and "VERIFICATION SUCCESSFUL" in combined
+        return rc != 0 and "VERIFICATION FAILED" in combined
+    if lang == "lean":
+        if expect_pass:
+            return rc == 0
+        return rc != 0 and "error:" in combined
+    if lang == "kani":
+        if expect_pass:
+            return rc == 0
+        return rc != 0 and "FAILED" in combined
     if lang == "frama_c":
-        combined = stdout + "\n" + stderr
         proved_all = rc == 0 and ("Failed" not in combined and "Unknown" not in combined and "Timeout" not in combined)
         return proved_all if expect_pass else (not proved_all)
     return (rc == 0) if expect_pass else (rc != 0)
@@ -210,6 +290,7 @@ def measure_command(
     runs: int,
     warmup: int,
     timeout_s: int,
+    env: dict[str, str],
 ) -> dict:
     usr_time = shutil.which("/usr/bin/time") or ("/usr/bin/time" if Path("/usr/bin/time").exists() else None)
 
@@ -222,6 +303,7 @@ def measure_command(
         proc = subprocess.run(
             full_cmd,
             cwd=ROOT,
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -275,7 +357,7 @@ def measure_command(
         return {"status": "timeout", "timeout_s": timeout_s}
 
 
-def measure_self_host_prove_only(bin_path: str, runs: int, warmup: int) -> dict:
+def measure_self_host_prove_only(bin_path: str, runs: int, warmup: int, env: dict[str, str]) -> dict:
     manifest = ROOT / "self_host" / "sources.txt"
     srcs = [
         str(ROOT / "self_host" / line.strip())
@@ -283,7 +365,7 @@ def measure_self_host_prove_only(bin_path: str, runs: int, warmup: int) -> dict:
         if line.strip() and not line.strip().startswith("#")
     ]
     dummy_case = {"id": "self_host_98_files", "expect_pass": True}
-    return measure_command([bin_path, "--prove-only"] + srcs, "dew", dummy_case, runs=runs, warmup=warmup, timeout_s=60)
+    return measure_command([bin_path, "--prove-only"] + srcs, "dew", dummy_case, runs=runs, warmup=warmup, timeout_s=60, env=env)
 
 
 def render_markdown(results: dict, active_langs: list[str], tools: dict) -> str:
@@ -377,7 +459,8 @@ def main() -> int:
     ap.add_argument("--list", action="store_true", help="list benchmarks and detected toolchains, then exit")
     args = ap.parse_args()
 
-    tools = detect_tools()
+    run_env = _mise_env()
+    tools = detect_tools(run_env)
     selected_cases = CASES
     if args.case:
         selected_cases = [c for c in CASES if any(f in c["id"] for f in args.case)]
@@ -420,7 +503,7 @@ def main() -> int:
             if not src.exists():
                 measurements[lang][case["id"]] = {"status": "missing"}
                 continue
-            res = measure_command(cmd, lang, case, runs=args.runs, warmup=args.warmup, timeout_s=args.timeout)
+            res = measure_command(cmd, lang, case, runs=args.runs, warmup=args.warmup, timeout_s=args.timeout, env=run_env)
             measurements[lang][case["id"]] = res
             if res["status"] == "ok":
                 rss_s = f"  RSS={res['rss_mib']:5.2f} MiB" if res.get("rss_mib") is not None else ""
@@ -432,7 +515,7 @@ def main() -> int:
     sh_result = None
     if args.include_self_host and tools["dew"]["bin"]:
         print("\n=== Full self_host/ compiler (98 files, --prove-only) ===")
-        sh_result = measure_self_host_prove_only(tools["dew"]["bin"], runs=max(3, min(args.runs, 5)), warmup=1)
+        sh_result = measure_self_host_prove_only(tools["dew"]["bin"], runs=max(3, min(args.runs, 5)), warmup=1, env=run_env)
         if sh_result["status"] == "ok":
             rss_s = f"  RSS={sh_result['rss_mib']:5.2f} MiB" if sh_result.get("rss_mib") is not None else ""
             print(f"  {'self_host_98_files':<26} median={sh_result['median_ms']:7.2f} ms (min={sh_result['min_ms']:6.2f}, max={sh_result['max_ms']:.2f}){rss_s}")

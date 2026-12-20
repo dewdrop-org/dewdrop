@@ -5,4 +5,4 @@ def isLetter (c : UInt32) : Bool := (c ≥ 65 && c ≤ 90) || (c ≥ 97 && c ≤
 theorem ascii_digit_letter_disjoint :
     (List.range 256).all (fun n =>
       let c := UInt32.ofNat n
-      !(isDigit c && isLetter c)) = true := by decide
+      !(isDigit c && isLetter c)) = true := by decide +kernel
