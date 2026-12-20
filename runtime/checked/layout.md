@@ -66,6 +66,8 @@ memory 0 *before* invoking `debug_checked_fault`, writing stderr, calling
 
 | Memory 0 offset | Contents |
 | --- | --- |
+| 40 | U32 owner checked-context base address (`checked_owner_context()`) |
+| 44 | U32 active owner checked-context pointer (non-zero iff `owner != 0` and unpoisoned; `0` otherwise) |
 | 256 | U32 magic `0x54574544` (`"DEWT"` LE; `0` before any checked trap) |
 | 260 | U32 latest checked-failure reason code (index into `messages.txt`) |
 | 264 | U32 trap exit status (`70`) |

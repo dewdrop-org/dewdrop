@@ -305,13 +305,25 @@ fn emit_wasm_effect_op(encoding: Words, tape: Words, row: U32, module: Words, sp
     wasm_byte(encoding, if is_wide(tape[row + 6]) { 66u32 } else { 65u32 });
     wasm_byte(encoding, 0)
 }
-fn encode_restore(encoding: Words, frame_info: U64) -> U32 {
+fn encode_restore(encoding: Words, frame_info: U64, rt_ctx_pair: U64) -> U32 {
     let flags = u32_high(frame_info);
+    let rt_ctx_p1 = u32_low(rt_ctx_pair);
+    let rt_tmp = u32_high(rt_ctx_pair);
     if (flags & 1) != 0 {
-        wasm_local(encoding, 32, u32_low(frame_info));
-        wasm_byte(encoding, 16); wasm_byte(encoding, restore_index((flags & 4) != 0)); wasm_byte(encoding, 26);
+        if rt_ctx_p1 != 0u32 {
+            wopt_emit_rt_restore_drop(encoding, rt_ctx_p1 - 1, u32_low(frame_info), (flags & 4) != 0);
+        } else {
+            wasm_local(encoding, 32, u32_low(frame_info));
+            wasm_byte(encoding, 16); wasm_byte(encoding, restore_index((flags & 4) != 0)); wasm_byte(encoding, 26);
+        }
     }
-    if (flags & 2) != 0 { wasm_byte(encoding, 16); wasm_byte(encoding, 2); wasm_byte(encoding, 26); }
+    if (flags & 2) != 0 {
+        if rt_ctx_p1 != 0u32 {
+            wopt_emit_rt_recur_leave(encoding, rt_ctx_p1 - 1, rt_tmp, false);
+        } else {
+            wasm_byte(encoding, 16); wasm_byte(encoding, 2); wasm_byte(encoding, 26);
+        }
+    }
     if (flags & 8) != 0 {
         wasm_local(encoding, 32, flags >> 8);
         wasm_byte(encoding, 36); wasm_byte(encoding, 0); // global.set 0 ($__host_sp)
@@ -320,11 +332,15 @@ fn encode_restore(encoding: Words, frame_info: U64) -> U32 {
 }
 
 fn control_jump(encoding: Words, tape: Words, target: U32, levels: U32, op: U32) -> U32 {
+    let depth = levels - tape[target + 1];
+    if depth < 128 { return code_bytes(encoding, op | (depth << 8), 2); }
     wasm_byte(encoding, op);
-    write_uleb(encoding, levels - tape[target + 1])
+    write_uleb(encoding, depth)
 }
 
-fn encode_control(encoding: Words, tape: Words, imms: Words, row: U32, levels: U32, frame_info: U64) -> U32 {
+fn encode_control(encoding: Words, tape: Words, imms: Words, row_levels: U64, frame_info: U64, rt_ctx_pair: U64) -> U32 {
+    let row = u32_low(row_levels);
+    let levels = u32_high(row_levels);
     let op = tape[row];
     if op == 22 {
         let yes = tape[row + 2];
@@ -353,7 +369,7 @@ fn encode_control(encoding: Words, tape: Words, imms: Words, row: U32, levels: U
         }
         if tape[row + 2] != tape[row + 4] { control_jump(encoding, tape, tape[row + 2], levels, 12); }
     } else if op == 25 {
-        encode_restore(encoding, frame_info);
+        encode_restore(encoding, frame_info, rt_ctx_pair);
         if (u32_high(frame_info) & 16) != 0 {
             let rv = unalias(tape, tape[row + 1]);
             if tape[rv] != 0 {
@@ -380,7 +396,7 @@ fn open_forward_labels(encoding: Words, tape: Words, first: U32, levels: U32) ->
     var current = first;
     var depth_now = levels;
     while current != 0 {
-        wasm_byte(encoding, 2); wasm_byte(encoding, 64);
+        let _ = code_bytes(encoding, 2u32 | (64u32 << 8), 2);
         depth_now = depth_now + 1;
         tape[current + 1] = depth_now;
         current = tape[current + 6];
@@ -693,12 +709,30 @@ fn wasm_byte(encoding: Words, byte: U32) -> U32 {
 }
 
 fn write_uleb(encoding: Words, input: U32) -> U32 {
+    if input < 128 { return code_bytes(encoding, input, 1); }
+    if input < 16384 {
+        return code_bytes(encoding, ((input & 127) | 128) | ((input >> 7) << 8), 2);
+    }
+    if input < 2097152 {
+        return code_bytes(encoding, ((input & 127) | 128) | ((((input >> 7) & 127) | 128) << 8) | ((input >> 14) << 16), 3);
+    }
     var value = input;
+    var packed = 0u32;
+    var count = 0u32;
+    let first = encoding[0];
     while value >= 128 {
-        wasm_byte(encoding, (value & 127) | 128);
+        packed = packed | (((value & 127) | 128) << (count << 3));
+        count = count + 1;
+        if count == 4 {
+            let _ = code_bytes(encoding, packed, 4);
+            packed = 0;
+            count = 0;
+        }
         value = value >> 7;
     }
-    wasm_byte(encoding, value)
+    packed = packed | (value << (count << 3));
+    let _ = code_bytes(encoding, packed, count + 1);
+    first
 }
 
 fn wasm_local(encoding: Words, opcode: U32, local: U32) -> U32 {
@@ -730,7 +764,11 @@ fn wasm_local(encoding: Words, opcode: U32, local: U32) -> U32 {
             }
         }
     }
-    let at = if local < 128 { code_bytes(encoding, opcode | (local << 8), 2) } else {
+    let at = if local < 128 {
+        code_bytes(encoding, opcode | (local << 8), 2)
+    } else if local < 16384 {
+        code_bytes(encoding, opcode | (((local & 127) | 128) << 8) | ((local >> 7) << 16), 3)
+    } else {
         let start = wasm_byte(encoding, opcode);
         write_uleb(encoding, local);
         start
@@ -741,14 +779,27 @@ fn wasm_local(encoding: Words, opcode: U32, local: U32) -> U32 {
 
 fn write_sleb(encoding: Words, input: U64, ty: U32) -> U32 {
     var value = input;
+    var packed = 0u32;
+    var count = 0u32;
+    let first = encoding[0];
     while true {
         let head = u32_low(value) & 127;
         let tail = next_signed_leb(value, ty);
-        if last_signed_leb(head, tail, ty) { return wasm_byte(encoding, head); }
-        wasm_byte(encoding, head | 128);
+        if last_signed_leb(head, tail, ty) {
+            packed = packed | (head << (count << 3));
+            let _ = code_bytes(encoding, packed, count + 1);
+            return first;
+        }
+        packed = packed | ((head | 128) << (count << 3));
+        count = count + 1;
+        if count == 4 {
+            let _ = code_bytes(encoding, packed, 4);
+            packed = 0;
+            count = 0;
+        }
         value = tail;
     }
-    0
+    first
 }
 
 fn float_byte_width(ty: U32) -> U32 { if ty == 8 { 4u32 } else { 8u32 } }
@@ -1042,11 +1093,19 @@ fn encode_primitive(encoding: Words, tape: Words, row: U32, op: U32, ext_home: U
     wasm_byte(encoding, if op == OP_U8_SHR_IMM { 118u32 } else if op == OP_BYTES_ADDR { 106u32 } else { op })
 }
 
-fn encode_memory_op(encoding: Words, tape: Words, row: U32, flags: U64) -> U32 {
+fn encode_memory_op(encoding: Words, tape: Words, row: U32, flags: U64, rt_ctx_pair: U64) -> U32 {
     let op = tape[row];
-    if op == 18 { wasm_byte(encoding, 16); return wasm_byte(encoding, 0); }
+    let rt_ctx_p1 = u32_low(rt_ctx_pair);
+    if op == 18 {
+        if rt_ctx_p1 != 0u32 { wopt_emit_rt_mark_val(encoding, rt_ctx_p1 - 1); return 0; }
+        wasm_byte(encoding, 16); return wasm_byte(encoding, 0);
+    }
     encode_value(encoding, tape, tape[row + 1]);
     if op == 19 || op == 20 {
+        if op == 20 && rt_ctx_p1 != 0u32 {
+            wopt_emit_rt_restore_val(encoding, rt_ctx_p1 - 1, u32_high(rt_ctx_pair), (u32_low(flags) & 2) != 0);
+            return 0;
+        }
         wasm_byte(encoding, 16);
         return wasm_byte(encoding, if op == 19 { runtime_index(flags, 7) } else { restore_index((u32_low(flags) & 2) != 0) });
     }
@@ -1217,6 +1276,1154 @@ fn remap_parameters(tape: Words, omitted: U32) -> U32 {
     0
 }
 
+fn wasm_tape_needs_frame(tape: Words) -> Bool {
+    let caller_frame = (1u32 << SVC_ARRAY_LEN32) | (127u32 << SVC_ARRAY_GET32) |
+        (1u32 << SVC_ARRAY_BORROW) | (1u32 << SVC_VIEW_OPEN) | (4095u32 << SVC_VIEW_LEN32);
+    var row = TAPE_FIRST_ROW;
+    let end = tape.length;
+    while row < end {
+        let op = tape[row];
+        if op == OP_OBJECT_ELIDED || op == OP_OBJECT_ALLOC || op == OP_OBJECT_COPY ||
+            op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE || op == OP_OBJECT_REGION || op == OP_DEFERRED_SLICE {
+            return true;
+        }
+        if op == OP_RUNTIME_CALL {
+            let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+            if svc >= 31u32 || (caller_frame & (1u32 << svc)) == 0 { return true; }
+        }
+        row = row + TAPE_STRIDE;
+    }
+    false
+}
+
+// ============================================================================
+// Checked-Array Slot Hoisting (Wasm)
+//
+// Hoists `dd_slot_probe` / `dd_view_probe` for loop-invariant array/view handles
+// out of hot loops and lowers matching len/get/set runtime calls to inline
+// memory-0 fast paths with an exact runtime-call fallback. Self-contained and
+// neutral: ZERO x86_*, arm_*, or rv_* references.
+//
+// Probe table stride 6: [probe_at, handle, pflags, slot_home, aux_home, loop_end]
+// Action table stride 3: [row, probe_index, borrow_row]
+// ============================================================================
+
+struct WasmSlotCtx {
+    enc: Words;
+    tape: Words;
+    probes: Words;
+    actions: Words;
+    flags: U64;
+    tmp32: U32;
+    tmp64: U32;
+}
+
+// Actual Wasm result width of a hoisted service (independent of the tape row's
+// source type, which is Unit when the call result is unused).
+fn wasm_slot_result_wide(service: U32) -> Bool {
+    service == SVC_ARRAY_GET64 || service == SVC_ARRAY_SET64 ||
+        service == SVC_VIEW_GET64 || service == SVC_VIEW_SET64 ||
+        service == SVC_REF_GET64 || service == SVC_REF_SET64
+}
+
+fn wasm_slot_service_kind(service: U32) -> U32 {
+    if service == SVC_ARRAY_LEN32 || service == SVC_ARRAY_LEN64 ||
+        service == SVC_ARRAY_GET32 || service == SVC_ARRAY_GET64 ||
+        service == SVC_ARRAY_SET32 || service == SVC_ARRAY_SET64 ||
+        service == SVC_ARRAY_PUSH32 || service == SVC_ARRAY_PUSH64 { return 1; }
+    if service == SVC_VIEW_LEN32 || service == SVC_VIEW_LEN64 ||
+        service == SVC_VIEW_GET32 || service == SVC_VIEW_GET64 ||
+        service == SVC_VIEW_SET32 || service == SVC_VIEW_SET64 ||
+        service == SVC_VIEW_PUSH32 || service == SVC_VIEW_PUSH64 { return 2; }
+    if service == SVC_REF_GET32 || service == SVC_REF_SET32 ||
+        service == SVC_REF_GET64 || service == SVC_REF_SET64 { return 3; }
+    0
+}
+
+// A probe/fallback operand must read the same way through `wve_push_val` and
+// `encode_value`: no pending stack value, no OP_PARAM_U8 divergence, and a home
+// (or const/param) that is directly addressable.
+fn wasm_slot_arg_ok(tape: Words, arg: U32) -> Bool {
+    if arg < TAPE_FIRST_ROW || arg >= tape.length { return false; }
+    if (tape[arg + 3] & U32_BIT30) != 0 { return false; }
+    let op = tape[arg];
+    if op == OP_PARAM_U8 { return false; }
+    if op == OP_CALL && tape[arg + 5] >= U32_SIGN_BIT { return false; }
+    if op == OP_CONST || op == OP_PARAM { return true; }
+    let home = tape[arg + 5];
+    home != 0 && home < U32_SIGN_BIT
+}
+
+// A loop body must not recycle scratch slots underneath a hoisted probe: no
+// scratch mark/restore, object copy/replace, region ops, or calls that may
+// release storage. Growth of a probed array is fine (the slot address is stable
+// and the fast paths always reload len/data from it).
+fn wasm_loop_slot_safe_op(tape: Words, row: U32, module: Words) -> Bool {
+    let op = tape[row];
+    if op == 14 || op == 18 || op == 19 || op == 20 || op == 47 || native_effect_op(op) { return false; }
+    if op == OP_CALL {
+        let callee = tape[row + 1];
+        return total_leaf(module, callee) || module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN ||
+            native_trusted_stdlib_extern(module, callee);
+    }
+    if op == OP_RUNTIME_CALL {
+        let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+        return svc == SVC_RECUR_ENTER || svc == SVC_RECUR_LEAVE || svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_LEN32 ||
+            (svc >= SVC_ARRAY_GET32 && svc <= SVC_VIEW_PUSH64) ||
+            (svc >= SVC_REF_GET32 && svc <= SVC_REF_SET64) || svc == SVC_NUMERIC_TRAP ||
+            svc == SVC_ARRAY_NEW_U8 || (svc >= SVC_ARRAY_PUSH_WORDS && svc <= SVC_ARRAY_RESERVE);
+    }
+    true
+}
+
+fn wasm_param_slot_safe_op(tape: Words, row: U32, module: Words) -> Bool {
+    let op = tape[row];
+    if op == 14 || native_effect_op(op) { return false; }
+    if op == OP_CALL {
+        let callee = tape[row + 1];
+        return total_leaf(module, callee) || module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN ||
+            native_trusted_stdlib_extern(module, callee);
+    }
+    if op == OP_RUNTIME_CALL {
+        let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+        return svc == SVC_RECUR_ENTER || svc == SVC_RECUR_LEAVE || svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_LEN32 ||
+            (svc >= SVC_ARRAY_GET32 && svc <= SVC_VIEW_PUSH64) ||
+            (svc >= SVC_REF_GET32 && svc <= SVC_REF_SET64) || svc == SVC_NUMERIC_TRAP ||
+            svc == SVC_ARRAY_NEW_U8 || (svc >= SVC_ARRAY_PUSH_WORDS && svc <= SVC_ARRAY_RESERVE);
+    }
+    true
+}
+
+fn wasm_unwrap_borrow(tape: Words, h: U32) -> U32 {
+    let u = unalias(tape, h);
+    if u >= TAPE_FIRST_ROW && u < tape.length && tape[u] == OP_RUNTIME_CALL &&
+        (tape[u + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_BORROW && tape[u + 2] != 0 {
+        return unalias(tape, tape[tape[u + 2] + 1]);
+    }
+    u
+}
+
+fn wasm_handles_disjoint(tape: Words, module: Words, h1: U32, h2: U32, distinct_refs: Bool) -> Bool {
+    let b1 = wasm_unwrap_borrow(tape, h1);
+    let b2 = wasm_unwrap_borrow(tape, h2);
+    if b1 == b2 { return false; }
+    let p1 = b1 >= TAPE_FIRST_ROW && tape[b1] == OP_PARAM;
+    let p2 = b2 >= TAPE_FIRST_ROW && tape[b2] == OP_PARAM;
+    let f1 = b1 >= TAPE_FIRST_ROW && tape[b1] == OP_RUNTIME_CALL &&
+        ((tape[b1 + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW || (tape[b1 + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW_U8);
+    let f2 = b2 >= TAPE_FIRST_ROW && tape[b2] == OP_RUNTIME_CALL &&
+        ((tape[b2 + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW || (tape[b2 + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW_U8);
+    if (f1 && (f2 || p2)) || (f2 && p1) { return true; }
+    if p1 && p2 {
+        if distinct_refs { return true; }
+        let r1 = repr_type(module, tape[b1 + 6]);
+        let r2 = repr_type(module, tape[b2 + 6]);
+        if !nominal_ref(r1) && !nominal_ref(r2) &&
+            (owned_array(r1) || array_view(r1)) && (owned_array(r2) || array_view(r2)) {
+            let e1 = repr_type(module, array_element_in(module, r1));
+            let e2 = repr_type(module, array_element_in(module, r2));
+            if e1 != 0 && e2 != 0 && !inline_aggregate(e1) && !inline_aggregate(e2) &&
+                !nominal_type(e1) && !nominal_type(e2) && e1 != e2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn wasm_slot_may_grow_op(tape: Words, row: U32, module: Words) -> Bool {
+    let op = tape[row];
+    if op == OP_OBJECT_REPLACE || native_effect_op(op) { return true; }
+    if op == OP_CALL {
+        let callee = tape[row + 1];
+        return !total_leaf(module, callee) && !ro_stdlib_extern(module, callee) &&
+            (module[callee + MOD_FN_EFFECTS] & MOD_EFFECT_NO_GROW) == 0;
+    }
+    if op == OP_RUNTIME_CALL {
+        let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+        return svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+            svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+            svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 ||
+            svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64 ||
+            svc == SVC_ARRAY_PUSH_WORDS || svc == SVC_ARRAY_SET_WORDS ||
+            svc == SVC_ARRAY_RESERVE || svc == SVC_ARRAY_TRUNCATE;
+    }
+    false
+}
+
+fn wasm_action_matches_probe(actions: Words, row: U32, pi: U32) -> Bool {
+    var lo = 0u32;
+    var hi = actions.length / 3u32;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let r = actions[mid * 3u32];
+        if r < row { lo = mid + 1; }
+        else if r > row { hi = mid; }
+        else { return actions[mid * 3u32 + 1] == pi; }
+    }
+    false
+}
+
+struct WasmHoistAux {
+    grow_rows: Words;
+    actions: Words;
+    probes: Words;
+}
+
+fn wasm_probe_is_fixed(tape: Words, module: Words, aux: WasmHoistAux, pi: U32) -> Bool {
+    let probes = aux.probes;
+    let grow_rows = aux.grow_rows;
+    let actions = aux.actions;
+    let handle = probes[pi + 1];
+    let pflags = probes[pi + 2];
+    let is_wide_h = (pflags & (PROBE_VIEW_BIT | PROBE_REF_BIT)) != 0;
+    // Fixed-size structs (accessed solely via OP_OBJECT_LOAD / OP_OBJECT_STORE)
+    // are never growable, so their slot len and data pointer never change.
+    if !is_wide_h {
+        var only_obj = true;
+        var ai_chk = 0u32;
+        while ai_chk < actions.length {
+            if actions[ai_chk + 1] == pi {
+                let aop = tape[actions[ai_chk]];
+                if aop != OP_OBJECT_LOAD && aop != OP_OBJECT_STORE { only_obj = false; break; }
+            }
+            ai_chk = ai_chk + 3u32;
+        }
+        if only_obj { return true; }
+    }
+    let distinct_refs = (tape[6] & TAPE_FLAG_DISTINCT_REF_PARAMS) != 0;
+    let scope_start = if probes[pi] == 0 { TAPE_FIRST_ROW } else { probes[pi] };
+    let scope_end = probes[pi + 5];
+    var lo = 0u32;
+    var hi = grow_rows.length;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if grow_rows[mid] < scope_start { lo = mid + 1; } else { hi = mid; }
+    }
+    var gi = lo;
+    while gi < grow_rows.length && grow_rows[gi] <= scope_end {
+        let row = grow_rows[gi];
+        let op = tape[row];
+        if op == OP_OBJECT_REPLACE || native_effect_op(op) { return false; }
+        if op == OP_CALL {
+            let callee = tape[row + 1];
+            if module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN && !native_trusted_stdlib_extern(module, callee) {
+                return false;
+            }
+            if !native_call_disjoint_from_handle(tape, module, row, handle) {
+                var item = tape[row + 2];
+                while item != 0 {
+                    let arg = unalias(tape, tape[item + 1]);
+                    if arg >= TAPE_FIRST_ROW && tape[arg] != OP_CONST {
+                        let aty = repr_type(module, tape[arg + 6]);
+                        if is_wide(tape[arg + 6]) || owned_array(aty) || array_reference(aty) ||
+                            (!integer_type(aty) && !float_type(aty) && !vector_type(aty) && aty != TY_BOOL && aty != TY_UNIT) {
+                            if !wasm_handles_disjoint(tape, module, handle, arg, distinct_refs) { return false; }
+                        }
+                    }
+                    item = tape[item + 2];
+                }
+            }
+        } else if op == OP_RUNTIME_CALL {
+            let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+            let a0 = tape[row + 2];
+            if a0 == 0 { return false; }
+            let tgt = unalias(tape, tape[a0 + 1]);
+            if !wasm_handles_disjoint(tape, module, handle, tgt, distinct_refs) {
+                let is_set = svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+                    svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64;
+                if !(is_set && tgt == handle && wasm_action_matches_probe(actions, row, pi)) {
+                    return false;
+                }
+            }
+        }
+        gi = gi + 1;
+    }
+    true
+}
+
+fn wasm_slot_loop_unsafe(unsafe_rows: Words, header: U32, backedge: U32) -> Bool {
+    var lo = 0u32;
+    var hi = unsafe_rows.length;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if unsafe_rows[mid] < header { lo = mid + 1; } else { hi = mid; }
+    }
+    lo < unsafe_rows.length && unsafe_rows[lo] <= backedge
+}
+
+fn wasm_plan_slot_hoists(tape: Words, module: Words, vplans: Words, probes: Words, actions: Words) -> U32 {
+    if freestanding_module(module) || !wasm_imports_rt_memory(module) { return 0; }
+    let has_loop = (tape[6] & TAPE_FLAG_HAS_LOOP) != 0;
+    let end = tape.length;
+
+    // One pass of rows that may recycle scratch slots, invalidate borrows, or grow arrays.
+    let unsafe_buf: Array<U32> = [];
+    let unsafe_rows = &unsafe_buf;
+    let grow_buf: Array<U32> = [];
+    let grow_rows = &grow_buf;
+    var fn_entry_safe = true;
+    var first_ctrl_row = end;
+    var urow = TAPE_FIRST_ROW;
+    while urow < end {
+        let uop = tape[urow];
+        if first_ctrl_row == end && (uop == OP_BLOCK || uop == OP_BRANCH || uop == OP_EDGE ||
+            uop == OP_RETURN || uop == OP_UNREACHABLE || uop == OP_MATCH_TABLE) {
+            first_ctrl_row = urow;
+        }
+        if !wasm_loop_slot_safe_op(tape, urow, module) {
+            unsafe_rows.push(urow);
+            if fn_entry_safe && !wasm_param_slot_safe_op(tape, urow, module) { fn_entry_safe = false; }
+        }
+        if wasm_slot_may_grow_op(tape, urow, module) { grow_rows.push(urow); }
+        urow = urow + TAPE_STRIDE;
+    }
+    if !has_loop && !fn_entry_safe { return 0; }
+
+    // Discover loops from backward OP_EDGE rows targeting an OP_BLOCK header.
+    let loop_buf: Array<U32> = [];
+    let loops = &loop_buf; // [header, backedge, preheader, safe]
+    if has_loop {
+    var batch = TAPE_FIRST_ROW;
+    while batch < end {
+        var mask = tape_row_mask(tape, batch, MASK_OP_EDGE, 0, U32_MAX);
+        var erow = batch;
+        while mask != 0 {
+            if (mask & 1) != 0 {
+                let target = tape[erow + 2];
+                if target < erow && tape[target] == OP_BLOCK {
+                    var idx = 0u32;
+                    while idx < loops.length && loops[idx] != target { idx = idx + 4; }
+                    if idx < loops.length {
+                        if erow > loops[idx + 1] { loops[idx + 1] = erow; }
+                    } else {
+                        loops.push(target);
+                        loops.push(erow);
+                        loops.push(0);
+                        loops.push(1);
+                    }
+                }
+            }
+            mask = mask >> 1;
+            erow = erow + TAPE_STRIDE;
+        }
+        batch = batch + ROW_MASK_BATCH_WORDS;
+    }
+    }
+    if loops.length == 0 && !fn_entry_safe { return 0; }
+
+    if loops.length != 0 {
+    // Earliest entry row reaching each row via a branch/edge target.
+    let n_rows = row_index(end);
+    let me_buf: Array<U32> = [];
+    let min_entry = &me_buf;
+    var z = 0u32;
+    while z < n_rows { min_entry.push(0); z = z + 1; }
+    var batch = TAPE_FIRST_ROW;
+    while batch < end {
+        var mmask = tape_row_mask(tape, batch, MASK_OP_BRANCH_EDGE, 0, U32_MAX);
+        var mrow = batch;
+        while mmask != 0 {
+            if (mmask & 1) != 0 {
+                let mop = tape[mrow];
+                if mop == OP_EDGE {
+                    let mt = tape[mrow + 2];
+                    if mt < end {
+                        let mi = row_index(mt);
+                        let prev = min_entry[mi];
+                        if prev == 0 || mrow + 1 < prev { min_entry[mi] = mrow + 1; }
+                    }
+                } else {
+                    let mt1 = tape[mrow + 2];
+                    let mt2 = tape[mrow + 6];
+                    if mt1 < end {
+                        let mi1 = row_index(mt1);
+                        let prev1 = min_entry[mi1];
+                        if prev1 == 0 || mrow + 1 < prev1 { min_entry[mi1] = mrow + 1; }
+                    }
+                    if mt2 < end {
+                        let mi2 = row_index(mt2);
+                        let prev2 = min_entry[mi2];
+                        if prev2 == 0 || mrow + 1 < prev2 { min_entry[mi2] = mrow + 1; }
+                    }
+                }
+            }
+            mmask = mmask >> 1;
+            mrow = mrow + TAPE_STRIDE;
+        }
+        batch = batch + ROW_MASK_BATCH_WORDS;
+    }
+
+    // Validate each loop: unique entry preheader, no earlier entry, no VEC_PLAN,
+    // and no slot-recycling row in the body.
+    var li = 0u32;
+    while li < loops.length {
+        let header = loops[li];
+        let backedge = loops[li + 1];
+        var pre = header;
+        var found = false;
+        while pre > TAPE_FIRST_ROW {
+            pre = pre - TAPE_STRIDE;
+            let pop = tape[pre];
+            if pop == OP_TOMBSTONE { continue; }
+            if pop == OP_EDGE && tape[pre + 2] == header { found = true; }
+            break;
+        }
+        if !found { loops[li + 3] = 0; }
+        else {
+            loops[li + 2] = pre;
+            let me = min_entry[row_index(header)];
+            if me != 0 && me - 1 < pre { loops[li + 3] = 0; }
+            if vec_plan_find(vplans, header) != 0 { loops[li + 3] = 0; }
+            if wasm_slot_loop_unsafe(unsafe_rows, header, backedge) { loops[li + 3] = 0; }
+        }
+        li = li + 4;
+    }
+
+    // Insertion-sort loops by header ascending (stable nesting order).
+    var sli = 4u32;
+    while sli < loops.length {
+        let kh = loops[sli];
+        let kb = loops[sli + 1];
+        let kp = loops[sli + 2];
+        let ks = loops[sli + 3];
+        var sj = sli;
+        while sj >= 4 && loops[sj - 4] > kh {
+            loops[sj] = loops[sj - 4];
+            loops[sj + 1] = loops[sj - 3];
+            loops[sj + 2] = loops[sj - 2];
+            loops[sj + 3] = loops[sj - 1];
+            sj = sj - 4;
+        }
+        loops[sj] = kh;
+        loops[sj + 1] = kb;
+        loops[sj + 2] = kp;
+        loops[sj + 3] = ks;
+        sli = sli + 4;
+    }
+    }
+
+    let active_buf: Array<U32> = [];
+    let active = &active_buf;
+    let cand_buf: Array<U32> = [];
+    let cands = &cand_buf; // [row, probe_index]
+    var act_len = 0u32;
+    var next_li = 0u32;
+    var row = TAPE_FIRST_ROW;
+    while row < end {
+        while next_li < loops.length && loops[next_li] < row {
+            if loops[next_li + 3] != 0 && loops[next_li + 1] > row {
+                if act_len < active.length { active[act_len] = next_li; } else { active.push(next_li); }
+                act_len = act_len + 1;
+            }
+            next_li = next_li + 4;
+        }
+        var ak = 0u32;
+        var aw = 0u32;
+        while ak < act_len {
+            let ali = active[ak];
+            if loops[ali + 1] > row { active[aw] = ali; aw = aw + 1; }
+            ak = ak + 1;
+        }
+        act_len = aw;
+        let op = tape[row];
+        if (act_len != 0 || fn_entry_safe) &&
+            (op == OP_OBJECT_LOAD || op == OP_OBJECT_STORE ||
+             (op == OP_CALL && (wopt_is_unalias_extern(module, tape[row + 1]) || wopt_is_append_tape_row_extern(module, tape[row + 1]))) ||
+             (op == OP_RUNTIME_CALL && (tape[row + 1] & RUNTIME_SVC_HOISTED_BIT) == 0)) {
+            var kind = 0u32;
+            var handle = 0u32;
+            var args_ok = false;
+            if op == OP_OBJECT_LOAD || op == OP_OBJECT_STORE {
+                kind = 1u32;
+                let raw_h = tape[row + 1];
+                handle = unalias(tape, raw_h);
+                args_ok = handle >= TAPE_FIRST_ROW && !is_wide(tape[handle + 6]) &&
+                    wasm_slot_arg_ok(tape, handle) && (tape[raw_h + 3] & U32_BIT30) == 0;
+                if args_ok && op == OP_OBJECT_STORE {
+                    let sval = unalias(tape, tape[row + 2]);
+                    let sty = tape[sval + 6];
+                    if sval < TAPE_FIRST_ROW || is_wide(sty) || float_type(sty) || vector_type(sty) { args_ok = false; }
+                }
+            } else if op == OP_CALL {
+                let a0 = tape[row + 2];
+                let a1 = if a0 != 0 { tape[a0 + 2] } else { 0u32 };
+                if a0 != 0 && a1 != 0 {
+                    kind = 2u32;
+                    let raw_h = tape[a0 + 1];
+                    handle = unalias(tape, raw_h);
+                    args_ok = handle >= TAPE_FIRST_ROW && is_wide(tape[handle + 6]) &&
+                        wasm_slot_arg_ok(tape, handle) && (tape[raw_h + 3] & U32_BIT30) == 0;
+                    if args_ok && tape[a1 + 2] != 0 {
+                        // 5-arg ds_compiler_append_tape_row: require all 4 payload args directly addressable.
+                        var ai_chk = a1;
+                        var acnt = 0u32;
+                        while ai_chk != 0 {
+                            let ra = tape[ai_chk + 1];
+                            let ua = unalias(tape, ra);
+                            if !wasm_slot_arg_ok(tape, ua) || (tape[ra + 3] & U32_BIT30) != 0 { args_ok = false; break; }
+                            acnt = acnt + 1;
+                            ai_chk = tape[ai_chk + 2];
+                        }
+                        if acnt != 4u32 { args_ok = false; }
+                    }
+                }
+            } else {
+                let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+                kind = wasm_slot_service_kind(svc);
+                let a0 = tape[row + 2];
+                if kind != 0 && a0 != 0 {
+                    let raw_h = tape[a0 + 1];
+                    handle = unalias(tape, raw_h);
+                    let h_wide = is_wide(tape[handle + 6]);
+                    let h_ok = if kind == 1 { !h_wide } else { h_wide };
+                    let a1 = tape[a0 + 2];
+                    let a2 = if a1 != 0 { tape[a1 + 2] } else { 0u32 };
+                    let is_push32 = svc == SVC_ARRAY_PUSH32 || svc == SVC_VIEW_PUSH32;
+                    let is_push64 = svc == SVC_ARRAY_PUSH64 || svc == SVC_VIEW_PUSH64;
+                    let is_ref_set = svc == SVC_REF_SET32 || svc == SVC_REF_SET64;
+                    let need_idx = kind != 3 && !is_push32 && !is_push64 &&
+                        svc != SVC_ARRAY_LEN32 && svc != SVC_ARRAY_LEN64 &&
+                        svc != SVC_VIEW_LEN32 && svc != SVC_VIEW_LEN64;
+                    let need_val = svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+                        svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64;
+                    args_ok = h_ok && wasm_slot_arg_ok(tape, handle) && (tape[raw_h + 3] & U32_BIT30) == 0;
+                    if is_push32 || is_push64 || is_ref_set {
+                        let expect_w = is_push64 || svc == SVC_REF_SET64;
+                        if a1 == 0 { args_ok = false; }
+                        else {
+                            let pval = unalias(tape, tape[a1 + 1]);
+                            let pty = tape[pval + 6];
+                            if pval < TAPE_FIRST_ROW || is_wide(pty) != expect_w || float_type(pty) || vector_type(pty) { args_ok = false; }
+                        }
+                    }
+                    if need_idx {
+                        if a1 == 0 { args_ok = false; }
+                        else {
+                            let idx = unalias(tape, tape[a1 + 1]);
+                            let ity = tape[idx + 6];
+                            if idx < TAPE_FIRST_ROW || is_wide(ity) || float_type(ity) || vector_type(ity) { args_ok = false; }
+                        }
+                    }
+                    if need_val {
+                        let expect_wide = svc == SVC_ARRAY_SET64 || svc == SVC_VIEW_SET64;
+                        if a2 == 0 { args_ok = false; }
+                        else {
+                            let val = unalias(tape, tape[a2 + 1]);
+                            let vty = tape[val + 6];
+                            if val < TAPE_FIRST_ROW || is_wide(vty) != expect_wide || float_type(vty) || vector_type(vty) { args_ok = false; }
+                        }
+                    }
+                }
+            }
+            if kind != 0 && args_ok {
+                // Prefer function-entry probe (probe_at == 0) for OP_PARAM handles
+                // when the whole function is slot-safe; otherwise hoist to outermost
+                // active loop whose preheader already has the handle.
+                var pre = U32_MAX;
+                var end_row = end;
+                if fn_entry_safe && tape[handle] == OP_PARAM {
+                    pre = 0u32;
+                } else if fn_entry_safe && handle >= tape[5] && handle < first_ctrl_row &&
+                    handle + TAPE_STRIDE < end && !wasm_slot_loop_unsafe(unsafe_rows, handle + TAPE_STRIDE, end) {
+                    pre = handle + TAPE_STRIDE;
+                } else if act_len != 0 {
+                    var ai = 0u32;
+                    while ai < act_len {
+                        let ali = active[ai];
+                        if handle < loops[ali + 2] {
+                            pre = loops[ali + 2];
+                            end_row = loops[ali + 1];
+                            break;
+                        }
+                        ai = ai + 1;
+                    }
+                }
+                if pre != U32_MAX {
+                    let pflags = if kind == 2 { PROBE_VIEW_BIT } else if kind == 3 { PROBE_REF_BIT } else { 0u32 };
+                    var pi = 0u32;
+                    while pi < probes.length && !(probes[pi] == pre && probes[pi + 1] == handle && probes[pi + 2] == pflags) {
+                        pi = pi + PROBE_STRIDE;
+                    }
+                    if pi == probes.length {
+                        probes.push(pre);
+                        probes.push(handle);
+                        probes.push(pflags);
+                        probes.push(0);
+                        probes.push(0);
+                        probes.push(end_row);
+                    }
+                    probes[pi + 4] = probes[pi + 4] + 1;
+                    cands.push(row);
+                    cands.push(pi);
+                }
+            }
+        }
+        row = row + TAPE_STRIDE;
+    }
+    // A probe only pays for itself when at least two accesses share it.
+    var pj = 0u32;
+    while pj < probes.length {
+        if probes[pj + 4] < 2 { probes[pj] = U32_MAX; }
+        pj = pj + PROBE_STRIDE;
+    }
+    var ci = 0u32;
+    while ci < cands.length {
+        let crow = cands[ci];
+        let cpi = cands[ci + 1];
+        if probes[cpi] != U32_MAX {
+            actions.push(crow);
+            actions.push(cpi);
+            actions.push(if tape[crow] == OP_CALL { module[tape[crow + 1] + MOD_FN_INDEX] } else { 0u32 });
+        }
+        ci = ci + 2;
+    }
+    if actions.length != 0 {
+        let aux = WasmHoistAux::{ grow_rows: grow_rows; actions: actions; probes: probes; };
+        var fp = 0u32;
+        while fp < probes.length {
+            if probes[fp] != U32_MAX {
+                probes[fp + 4] = 0u32;
+                if wasm_probe_is_fixed(tape, module, aux, fp) {
+                    probes[fp + 2] = probes[fp + 2] | 16u32; // fixed len/data cache
+                }
+            }
+            fp = fp + PROBE_STRIDE;
+        }
+    }
+    actions.length
+}
+
+// ============================================================================
+// Slot Hoist Emission Helpers
+// ============================================================================
+
+fn wsh_load32(enc: Words, off: U32) -> Unit {
+    enc[1] = 0u32;
+    if off < 128u32 { let _ = code_bytes(enc, 40u32 | (off << 16), 3u32); }
+    else { let _ = code_bytes(enc, 40u32, 2u32); write_uleb(enc, off); }
+}
+
+fn wsh_load8(enc: Words, off: U32) -> Unit {
+    enc[1] = 0u32;
+    if off < 128u32 { let _ = code_bytes(enc, 45u32 | (off << 16), 3u32); }
+    else { let _ = code_bytes(enc, 45u32, 2u32); write_uleb(enc, off); }
+}
+
+fn wsh_load64(enc: Words, off: U32) -> Unit {
+    enc[1] = 0u32;
+    if off < 128u32 { let _ = code_bytes(enc, 41u32 | (off << 16), 3u32); }
+    else { let _ = code_bytes(enc, 41u32, 2u32); write_uleb(enc, off); }
+}
+
+fn wsh_store32(enc: Words, off: U32) -> Unit {
+    enc[1] = 0u32;
+    if off < 128u32 { let _ = code_bytes(enc, 54u32 | (off << 16), 3u32); }
+    else { let _ = code_bytes(enc, 54u32, 2u32); write_uleb(enc, off); }
+}
+
+fn wsh_store8(enc: Words, off: U32) -> Unit {
+    enc[1] = 0u32;
+    if off < 128u32 { let _ = code_bytes(enc, 58u32 | (off << 16), 3u32); }
+    else { let _ = code_bytes(enc, 58u32, 2u32); write_uleb(enc, off); }
+}
+
+fn wsh_store64(enc: Words, off: U32) -> Unit {
+    enc[1] = 0u32;
+    if off < 128u32 { let _ = code_bytes(enc, 55u32 | (off << 16), 3u32); }
+    else { let _ = code_bytes(enc, 55u32, 2u32); write_uleb(enc, off); }
+}
+
+fn wsh_const(enc: Words, value: U32) -> Unit {
+    enc[1] = 0u32;
+    if value < 64u32 { let _ = code_bytes(enc, 65u32 | (value << 8), 2u32); }
+    else { wasm_byte(enc, 65u32); write_sleb(enc, u32_pair(value, 0u32), TY_U32); }
+}
+
+fn wsh_if_r(enc: Words, ty: U32) -> Unit {
+    enc[1] = 0u32;
+    let _ = code_bytes(enc, 4u32 | (ty << 8), 2u32);
+}
+
+fn wsh_if(enc: Words) -> Unit {
+    enc[1] = 0u32;
+    let _ = code_bytes(enc, 4u32 | (64u32 << 8), 2u32);
+}
+
+fn wsh_else(enc: Words) -> Unit {
+    enc[1] = 0u32;
+    wasm_byte(enc, 5u32);
+}
+
+fn wsh_end(enc: Words) -> Unit {
+    enc[1] = 0u32;
+    wasm_byte(enc, 11u32);
+}
+
+// Re-emit the original runtime call with its original argument list.
+fn wsh_fallback(enc: Words, tape: Words, row: U32, svc: U32, flags: U64) -> Unit {
+    var item = tape[row + 2];
+    while item != 0 {
+        encode_value(enc, tape, tape[item + 1]);
+        item = tape[item + 2];
+    }
+    wasm_byte(enc, 16);
+    write_uleb(enc, runtime_index(flags, svc));
+}
+
+fn wsh_emit_cache_load(enc: Words, slot: U32, len_home: U32) -> Unit {
+    wasm_local(enc, 32, slot);
+    wsh_load32(enc, 0);
+    wasm_local(enc, 33, len_home);
+    wasm_local(enc, 32, slot);
+    wsh_load32(enc, 16);
+    wasm_local(enc, 33, len_home + 1);
+}
+
+// Emit the hoisted `dd_slot_probe` / `dd_view_probe` call at the preheader.
+fn wsh_emit_probe(ctx: WasmSlotCtx, pi: U32) -> Unit {
+    let enc = ctx.enc;
+    let pflags = ctx.probes[pi + 2];
+    let slot = ctx.probes[pi + 3];
+    wve_push_val(enc, ctx.tape, ctx.probes[pi + 1]);
+    wasm_byte(enc, 16);
+    write_uleb(enc, runtime_index(ctx.flags, if (pflags & PROBE_VIEW_BIT) != 0 { SVC_VIEW_SLOT } else { SVC_ARRAY_SLOT }));
+    wasm_byte(enc, 167); // i32.wrap_i64
+    wasm_local(enc, 33, slot);
+    if (pflags & 16u32) != 0 {
+        wsh_emit_cache_load(enc, slot, ctx.probes[pi + 4]);
+    }
+}
+
+// Emit one intercepted len/get/set runtime call: compact fast memory-0 path on
+// a proven slot, otherwise the exact original runtime call.
+// Static byte-vs-word specialization via `native_slot_call_is_u8` eliminates the
+// runtime SLOT_BYTES branch, and a single `block (result ...)` avoids nested
+// boolean materialization.
+fn wsh_emit_action(ctx: WasmSlotCtx, row: U32, pi: U32, extra: U32) -> Unit {
+    let enc = ctx.enc;
+    let tape = ctx.tape;
+    let rop = tape[row];
+    let pflags = ctx.probes[pi + 2];
+    let slot = ctx.probes[pi + 3];
+    let fixed = (pflags & 16u32) != 0;
+    let len_home = ctx.probes[pi + 4];
+    let data_home = len_home + 1;
+    let tmp32 = ctx.tmp32;
+    let tmp64 = ctx.tmp64;
+    if rop == OP_CALL {
+        let a0 = tape[row + 2];
+        let a1 = tape[a0 + 2];
+        let a2 = tape[a1 + 2];
+        if a2 != 0u32 {
+            // Inline fast path for `ds_compiler_append_tape_row(tape, first, second, third, last)`.
+            let a3 = tape[a2 + 2];
+            let a4 = tape[a3 + 2];
+            enc[1] = 0u32;
+            let _ = code_bytes(enc, 2u32 | (127u32 << 8), 2u32); // block (result i32)
+            wasm_local(enc, 32, slot);
+            wsh_load32(enc, 12); // cap (0 if slot == 0)
+            wsh_const(enc, 7u32);
+            wasm_byte(enc, 79); // cap >=u 7
+            wsh_if(enc);
+            wasm_local(enc, 32, slot);
+            wsh_load32(enc, 0); // pos
+            wasm_local(enc, 34, tmp32);
+            wasm_local(enc, 32, slot);
+            wsh_load32(enc, 12); // cap
+            let _ = code_bytes(enc, 65u32 | (7u32 << 8) | (107u32 << 16) | (77u32 << 24), 4u32); // cap - 7; le_u
+            wsh_if(enc);
+            wasm_local(enc, 32, slot);
+            wsh_load32(enc, 16); // data
+            wasm_local(enc, 32, tmp32);
+            let _ = code_bytes(enc, 65u32 | (2u32 << 8) | (116u32 << 16) | (106u32 << 24), 4u32); // pos << 2; add
+            wasm_local(enc, 34, tmp32 + 1); // at
+            wve_push_val(enc, tape, tape[a1 + 1]);
+            wsh_store64(enc, 0);
+            wasm_local(enc, 32, tmp32 + 1);
+            wve_push_val(enc, tape, tape[a2 + 1]);
+            wsh_store64(enc, 8);
+            wasm_local(enc, 32, tmp32 + 1);
+            wve_push_val(enc, tape, tape[a3 + 1]);
+            wsh_store64(enc, 16);
+            wasm_local(enc, 32, tmp32 + 1);
+            wve_push_val(enc, tape, tape[a4 + 1]);
+            wsh_store32(enc, 24);
+            wasm_local(enc, 32, slot);
+            wasm_local(enc, 32, tmp32);
+            let _ = code_bytes(enc, 65u32 | (7u32 << 8) | (106u32 << 16), 3u32); // pos + 7
+            wsh_store32(enc, 0);
+            wasm_local(enc, 32, tmp32);
+            let _ = code_bytes(enc, 12u32 | (2u32 << 8) | (11u32 << 16) | (11u32 << 24), 4u32); // br 2; end; end
+            wve_push_val(enc, tape, tape[a0 + 1]);
+            wve_push_val(enc, tape, tape[a1 + 1]);
+            wve_push_val(enc, tape, tape[a2 + 1]);
+            wve_push_val(enc, tape, tape[a3 + 1]);
+            wve_push_val(enc, tape, tape[a4 + 1]);
+            wasm_byte(enc, 16);
+            write_uleb(enc, extra);
+            wsh_end(enc);
+            return;
+        }
+        // Inline fast path for `ds_compiler_unalias(tape, row)`:
+        // if row < len and tape[row] not in {OP_ALIAS, OP_CALL, OP_BOOL_PROOF}, return row.
+        encode_value(enc, tape, tape[a1 + 1]);
+        wasm_local(enc, 33, tmp32); // save row (pops pending stack value if any)
+        enc[1] = 0u32;
+        let _ = code_bytes(enc, 2u32 | (127u32 << 8), 2u32); // block (result i32)
+        wasm_local(enc, 32, tmp32);
+        if fixed { wasm_local(enc, 32, len_home); }
+        else { wasm_local(enc, 32, slot); wsh_load32(enc, 0); }
+        wasm_byte(enc, 73); // row <u len (also false when slot == 0)
+        wsh_if(enc);
+        if fixed { wasm_local(enc, 32, data_home); }
+        else { wasm_local(enc, 32, slot); wsh_load32(enc, 16); }
+        wasm_local(enc, 32, tmp32);
+        let _ = code_bytes(enc, 65u32 | (2u32 << 8) | (116u32 << 16) | (106u32 << 24), 4u32); // row << 2; add
+        wsh_load32(enc, 0); // op = tape[row]
+        wsh_const(enc, OP_ALIAS);
+        wasm_byte(enc, 107); // d = op - OP_ALIAS
+        wasm_local(enc, 34, tmp32 + 1);
+        wsh_const(enc, 2u32);
+        wasm_byte(enc, 79); // d >=u 2 (op != OP_ALIAS && op != OP_CALL)
+        wasm_local(enc, 32, tmp32 + 1);
+        wsh_const(enc, OP_BOOL_PROOF - OP_ALIAS);
+        let _ = code_bytes(enc, 71u32 | (113u32 << 8), 2u32); // i32.ne; i32.and
+        wsh_if(enc);
+        wasm_local(enc, 32, tmp32);
+        let _ = code_bytes(enc, 12u32 | (2u32 << 8) | (11u32 << 16) | (11u32 << 24), 4u32); // br 2; end; end
+        wve_push_val(enc, tape, tape[a0 + 1]);
+        wasm_local(enc, 32, tmp32);
+        wasm_byte(enc, 16);
+        write_uleb(enc, extra);
+        wsh_end(enc);
+        return;
+    }
+    if rop == OP_OBJECT_LOAD || rop == OP_OBJECT_STORE {
+        let is_st = rop == OP_OBJECT_STORE;
+        let off = if is_st { tape[row + 6] } else { tape[row + 2] };
+        if is_st {
+            encode_value(enc, tape, tape[row + 2]);
+            wasm_local(enc, 33, tmp32);
+        }
+        enc[1] = 0u32;
+        let _ = code_bytes(enc, 2u32 | (127u32 << 8), 2u32); // block (result i32)
+        wsh_const(enc, off);
+        if fixed { wasm_local(enc, 32, len_home); }
+        else { wasm_local(enc, 32, slot); wsh_load32(enc, 0); }
+        wasm_byte(enc, 73); // i32.lt_u
+        wsh_if(enc);
+        if fixed { wasm_local(enc, 32, data_home); }
+        else { wasm_local(enc, 32, slot); wsh_load32(enc, 16); }
+        if is_st {
+            wasm_local(enc, 32, tmp32);
+            wsh_store32(enc, off << 2);
+            wasm_local(enc, 32, tmp32);
+        } else {
+            wsh_load32(enc, off << 2);
+        }
+        let _ = code_bytes(enc, 12u32 | (1u32 << 8) | (11u32 << 16), 3u32); // br 1; end
+        wve_push_val(enc, tape, tape[row + 1]);
+        wsh_const(enc, off);
+        if is_st { wasm_local(enc, 32, tmp32); }
+        wasm_byte(enc, 16);
+        write_uleb(enc, runtime_index(ctx.flags, if is_st { 10u32 } else { 9u32 }));
+        wsh_end(enc);
+        return;
+    }
+    let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+    let a0 = tape[row + 2];
+    let a1 = if a0 != 0 { tape[a0 + 2] } else { 0u32 };
+    let a2 = if a1 != 0 { tape[a1 + 2] } else { 0u32 };
+    let idx_arg = if a1 != 0 { tape[a1 + 1] } else { 0u32 };
+    let val_arg = if a2 != 0 { tape[a2 + 1] } else { 0u32 };
+    let wide_res = wasm_slot_result_wide(svc);
+    let res_ty = if wide_res { 126u32 } else { 127u32 };
+    if svc == SVC_REF_GET32 || svc == SVC_REF_SET32 || svc == SVC_REF_GET64 || svc == SVC_REF_SET64 {
+        let idx_loc = slot + 1;
+        let is_64_r = svc == SVC_REF_GET64 || svc == SVC_REF_SET64;
+        let is_set_r = svc == SVC_REF_SET32 || svc == SVC_REF_SET64;
+        let vloc_r = if is_64_r { tmp64 } else { tmp32 };
+        if is_set_r {
+            encode_value(enc, tape, idx_arg);
+            wasm_local(enc, 33, vloc_r);
+        }
+        enc[1] = 0u32;
+        let _ = code_bytes(enc, 2u32 | (res_ty << 8), 2u32);
+        wasm_local(enc, 32, idx_loc);
+        if fixed { wasm_local(enc, 32, len_home); }
+        else { wasm_local(enc, 32, slot); wsh_load32(enc, 0); }
+        if is_64_r {
+            let _ = code_bytes(enc, 65u32 | (1u32 << 8) | (118u32 << 16) | (73u32 << 24), 4u32);
+        } else {
+            wasm_byte(enc, 73);
+        }
+        wsh_if(enc);
+        if fixed { wasm_local(enc, 32, data_home); }
+        else { wasm_local(enc, 32, slot); wsh_load32(enc, 16); }
+        wasm_local(enc, 32, idx_loc);
+        let sh = if is_64_r { 3u32 } else { 2u32 };
+        let _ = code_bytes(enc, 65u32 | (sh << 8) | (116u32 << 16) | (106u32 << 24), 4u32);
+        if is_set_r {
+            wasm_local(enc, 32, vloc_r);
+            if is_64_r { wsh_store64(enc, 0); } else { wsh_store32(enc, 0); }
+            wasm_local(enc, 32, vloc_r);
+        } else {
+            if is_64_r { wsh_load64(enc, 0); } else { wsh_load32(enc, 0); }
+        }
+        let _ = code_bytes(enc, 12u32 | (1u32 << 8) | (11u32 << 16), 3u32);
+        wve_push_val(enc, tape, tape[a0 + 1]);
+        if is_set_r { wasm_local(enc, 32, vloc_r); }
+        wasm_byte(enc, 16);
+        write_uleb(enc, runtime_index(ctx.flags, svc));
+        wsh_end(enc);
+        return;
+    }
+    if svc == SVC_ARRAY_LEN32 || svc == SVC_VIEW_LEN32 {
+        wasm_local(enc, 32, slot);
+        wsh_if_r(enc, 127);
+        if fixed {
+            wasm_local(enc, 32, len_home);
+        } else {
+            wasm_local(enc, 32, slot);
+            wsh_load32(enc, 0);
+        }
+        wsh_else(enc);
+        wsh_fallback(enc, tape, row, svc, ctx.flags);
+        wsh_end(enc);
+        return;
+    }
+    if svc == SVC_ARRAY_LEN64 || svc == SVC_VIEW_LEN64 {
+        wasm_local(enc, 32, slot);
+        wsh_if_r(enc, 127);
+        if fixed {
+            wasm_local(enc, 32, len_home);
+        } else {
+            wasm_local(enc, 32, slot);
+            wsh_load32(enc, 0);
+        }
+        wsh_const(enc, 1);
+        wasm_byte(enc, 118); // i32.shr_u
+        wsh_else(enc);
+        wsh_fallback(enc, tape, row, svc, ctx.flags);
+        wsh_end(enc);
+        return;
+    }
+    if svc == SVC_ARRAY_PUSH32 || svc == SVC_VIEW_PUSH32 {
+        let is_u8_p = native_slot_call_is_u8(tape, row);
+        let chk_grow = svc == SVC_ARRAY_PUSH32;
+        let pval_ok = wasm_slot_arg_ok(tape, unalias(tape, idx_arg)) && (tape[idx_arg + 3] & U32_BIT30) == 0;
+        if !pval_ok {
+            encode_value(enc, tape, idx_arg);
+            wasm_local(enc, 33, tmp32 + 1);
+        }
+        enc[1] = 0u32;
+        wasm_byte(enc, 2u32);
+        wasm_byte(enc, 127u32); // block (result i32)
+        // mem0[0..15] is permanently zero, so slot==0 fails both flags<0 and words<cap.
+        if chk_grow {
+            wasm_local(enc, 32, slot);
+            wsh_load32(enc, 4); // slot->flags
+            wsh_const(enc, 0);
+            wasm_byte(enc, 72); // i32.lt_s (growable)
+            wsh_if(enc);
+        }
+        wasm_local(enc, 32, slot);
+        wsh_load32(enc, 0); // words
+        wasm_local(enc, 34, tmp32);
+        wasm_local(enc, 32, slot);
+        wsh_load32(enc, 12); // cap
+        wasm_byte(enc, 73); // words <u cap
+        wsh_if(enc);
+        wasm_local(enc, 32, slot);
+        wsh_load32(enc, 16); // data
+        wasm_local(enc, 32, tmp32);
+        if !is_u8_p {
+            wsh_const(enc, 2);
+            wasm_byte(enc, 116); // i32.shl
+        }
+        wasm_byte(enc, 106); // i32.add
+        if pval_ok { wve_push_val(enc, tape, idx_arg); } else { wasm_local(enc, 32, tmp32 + 1); }
+        if is_u8_p { wsh_store8(enc, 0); } else { wsh_store32(enc, 0); }
+        wasm_local(enc, 32, slot);
+        wasm_local(enc, 32, tmp32);
+        wsh_const(enc, 1);
+        wasm_byte(enc, 106);
+        wsh_store32(enc, 0);
+        wasm_local(enc, 32, tmp32);
+        wasm_byte(enc, 12u32); // br
+        wasm_byte(enc, if chk_grow { 2u32 } else { 1u32 });
+        wsh_end(enc);
+        if chk_grow { wsh_end(enc); }
+        if pval_ok {
+            wsh_fallback(enc, tape, row, svc, ctx.flags);
+        } else {
+            wve_push_val(enc, tape, tape[a0 + 1]);
+            wasm_local(enc, 32, tmp32 + 1);
+            wasm_byte(enc, 16);
+            write_uleb(enc, runtime_index(ctx.flags, svc));
+        }
+        wsh_end(enc);
+        return;
+    }
+    if svc == SVC_ARRAY_PUSH64 || svc == SVC_VIEW_PUSH64 {
+        let chk_grow = svc == SVC_ARRAY_PUSH64;
+        let pval_ok = wasm_slot_arg_ok(tape, unalias(tape, idx_arg)) && (tape[idx_arg + 3] & U32_BIT30) == 0;
+        if !pval_ok {
+            encode_value(enc, tape, idx_arg);
+            wasm_local(enc, 33, tmp64);
+        }
+        enc[1] = 0u32;
+        let _ = code_bytes(enc, 2u32 | (127u32 << 8), 2u32); // block (result i32)
+        if chk_grow {
+            wasm_local(enc, 32, slot);
+            wsh_load32(enc, 4); // slot->flags
+            wsh_const(enc, 0);
+            wasm_byte(enc, 72); // i32.lt_s (growable)
+            wsh_if(enc);
+        }
+        // Check cap >= 2 && words <= cap - 2 (overflow-free, also false when slot == 0).
+        wasm_local(enc, 32, slot);
+        wsh_load32(enc, 12); // cap
+        wsh_const(enc, 2);
+        wasm_byte(enc, 79); // cap >=u 2
+        wsh_if(enc);
+        wasm_local(enc, 32, slot);
+        wsh_load32(enc, 0); // words
+        wasm_local(enc, 34, tmp32);
+        wasm_local(enc, 32, slot);
+        wsh_load32(enc, 12); // cap
+        let _ = code_bytes(enc, 65u32 | (2u32 << 8) | (107u32 << 16) | (77u32 << 24), 4u32); // cap - 2; i32.le_u
+        wsh_if(enc);
+        wasm_local(enc, 32, slot);
+        wsh_load32(enc, 16); // data
+        wasm_local(enc, 32, tmp32);
+        let _ = code_bytes(enc, 65u32 | (2u32 << 8) | (116u32 << 16) | (106u32 << 24), 4u32); // words << 2; add
+        if pval_ok { wve_push_val(enc, tape, idx_arg); } else { wasm_local(enc, 32, tmp64); }
+        wsh_store64(enc, 0);
+        wasm_local(enc, 32, slot);
+        wasm_local(enc, 32, tmp32);
+        let _ = code_bytes(enc, 65u32 | (2u32 << 8) | (106u32 << 16), 3u32); // words + 2
+        wsh_store32(enc, 0);
+        wasm_local(enc, 32, tmp32);
+        let _ = code_bytes(enc, 65u32 | (1u32 << 8) | (118u32 << 16), 3u32); // words >> 1
+        let _ = code_bytes(enc, 12u32 | ((if chk_grow { 3u32 } else { 2u32 }) << 8) | (11u32 << 16) | (11u32 << 24), 4u32);
+        if chk_grow { wsh_end(enc); }
+        if pval_ok {
+            wsh_fallback(enc, tape, row, svc, ctx.flags);
+        } else {
+            wve_push_val(enc, tape, tape[a0 + 1]);
+            wasm_local(enc, 32, tmp64);
+            wasm_byte(enc, 16);
+            write_uleb(enc, runtime_index(ctx.flags, svc));
+        }
+        wsh_end(enc);
+        return;
+    }
+    let is_64 = svc == SVC_ARRAY_GET64 || svc == SVC_VIEW_GET64 || svc == SVC_ARRAY_SET64 || svc == SVC_VIEW_SET64;
+    let is_set = svc == SVC_ARRAY_SET32 || svc == SVC_VIEW_SET32 || svc == SVC_ARRAY_SET64 || svc == SVC_VIEW_SET64;
+    let is_u8 = !is_64 && native_slot_call_is_u8(tape, row);
+    let idx_u = unalias(tape, idx_arg);
+    let idx_ok = wasm_slot_arg_ok(tape, idx_u) && (tape[idx_arg + 3] & U32_BIT30) == 0;
+    let val_ok = !is_set || (wasm_slot_arg_ok(tape, unalias(tape, val_arg)) && (tape[val_arg + 3] & U32_BIT30) == 0);
+    // Pop stacked operands (LIFO: val before idx) before entering `block (result ...)`.
+    if !val_ok {
+        encode_value(enc, tape, val_arg);
+        wasm_local(enc, 33, if is_64 { tmp64 } else { tmp32 });
+    }
+    if !idx_ok {
+        encode_value(enc, tape, idx_arg);
+        wasm_local(enc, 33, tmp32 + 1);
+    }
+    // block $done (result res_ty); mem0[0] == 0 so slot==0 fails idx <u 0 automatically.
+    enc[1] = 0u32;
+    let _ = code_bytes(enc, 2u32 | (res_ty << 8), 2u32);
+    if idx_ok { wve_push_as_i32(enc, tape, idx_arg); } else { wasm_local(enc, 32, tmp32 + 1); }
+    if fixed {
+        wasm_local(enc, 32, len_home);
+    } else {
+        wasm_local(enc, 32, slot);
+        wsh_load32(enc, 0);
+    }
+    if is_64 {
+        let _ = code_bytes(enc, 65u32 | (1u32 << 8) | (118u32 << 16) | (73u32 << 24), 4u32);
+    } else {
+        wasm_byte(enc, 73); // i32.lt_u
+    }
+    wsh_if(enc);
+    // Fast memory-0 access; branch out of $done (depth 1) with result.
+    let idx_zero = idx_ok && idx_u >= TAPE_FIRST_ROW && tape[idx_u] == OP_CONST && tape[idx_u + 1] == 0u32 && tape[idx_u + 2] == 0u32;
+    if fixed {
+        wasm_local(enc, 32, data_home);
+    } else {
+        wasm_local(enc, 32, slot);
+        wsh_load32(enc, 16);
+    }
+    if svc == SVC_ARRAY_GET32 || svc == SVC_VIEW_GET32 {
+        if !idx_zero {
+            if idx_ok { wve_push_as_i32(enc, tape, idx_arg); } else { wasm_local(enc, 32, tmp32 + 1); }
+            if !is_u8 {
+                let _ = code_bytes(enc, 65u32 | (2u32 << 8) | (116u32 << 16) | (106u32 << 24), 4u32);
+            } else {
+                wasm_byte(enc, 106); // i32.add
+            }
+        }
+        if is_u8 { wsh_load8(enc, 0); } else { wsh_load32(enc, 0); }
+    } else if svc == SVC_ARRAY_GET64 || svc == SVC_VIEW_GET64 {
+        if !idx_zero {
+            if idx_ok { wve_push_as_i32(enc, tape, idx_arg); } else { wasm_local(enc, 32, tmp32 + 1); }
+            let _ = code_bytes(enc, 65u32 | (3u32 << 8) | (116u32 << 16) | (106u32 << 24), 4u32);
+        }
+        wsh_load64(enc, 0);
+    } else if svc == SVC_ARRAY_SET32 || svc == SVC_VIEW_SET32 {
+        if !idx_zero {
+            if idx_ok { wve_push_as_i32(enc, tape, idx_arg); } else { wasm_local(enc, 32, tmp32 + 1); }
+            if !is_u8 {
+                let _ = code_bytes(enc, 65u32 | (2u32 << 8) | (116u32 << 16) | (106u32 << 24), 4u32);
+            } else {
+                wasm_byte(enc, 106);
+            }
+        }
+        if val_ok {
+            wve_push_val(enc, tape, val_arg);
+            wasm_local(enc, 34, tmp32);
+        } else {
+            wasm_local(enc, 32, tmp32);
+        }
+        if is_u8 { wsh_store8(enc, 0); } else { wsh_store32(enc, 0); }
+        wasm_local(enc, 32, tmp32);
+    } else {
+        if !idx_zero {
+            if idx_ok { wve_push_as_i32(enc, tape, idx_arg); } else { wasm_local(enc, 32, tmp32 + 1); }
+            let _ = code_bytes(enc, 65u32 | (3u32 << 8) | (116u32 << 16) | (106u32 << 24), 4u32);
+        }
+        if val_ok {
+            wve_push_val(enc, tape, val_arg);
+            wasm_local(enc, 34, tmp64);
+        } else {
+            wasm_local(enc, 32, tmp64);
+        }
+        wsh_store64(enc, 0);
+        wasm_local(enc, 32, tmp64);
+    }
+    let _ = code_bytes(enc, 12u32 | (1u32 << 8) | (11u32 << 16), 3u32); // br 1; end
+    if idx_ok && val_ok {
+        wsh_fallback(enc, tape, row, svc, ctx.flags);
+    } else {
+        wve_push_val(enc, tape, tape[a0 + 1]);
+        if idx_ok { wve_push_as_i32(enc, tape, idx_arg); } else { wasm_local(enc, 32, tmp32 + 1); }
+        if is_set {
+            if val_ok { wve_push_val(enc, tape, val_arg); } else { wasm_local(enc, 32, if is_64 { tmp64 } else { tmp32 }); }
+        }
+        wasm_byte(enc, 16);
+        write_uleb(enc, runtime_index(ctx.flags, svc));
+    }
+    if fixed && is_set {
+        wsh_emit_cache_load(enc, slot, len_home);
+    }
+    wsh_end(enc);
+}
+
 fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, module: Words, wd: WasmDebugCtx) -> U32 {
     let source_rows = wd.source_rows;
     let dbg = wd.dbg;
@@ -1231,17 +2438,31 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, mo
         (if is_var_fn { 1u32 } else { 0u32 });
     remap_parameters(tape, omitted_parameters(module, row_id));
     // A field read can use a handle in the caller's frame.
-    let frame = !freestanding_module(module) && (module[row_id + MOD_FN_KIND] != MOD_KIND_FN || call_requires_frame(module, row_id) ||
+    let exposed_call = module[row_id + MOD_FN_KIND] != MOD_KIND_FN;
+    let callee_frame = call_requires_frame(module, row_id);
+    var frame = !freestanding_module(module) && (exposed_call || callee_frame ||
         (module[row_id + MOD_FN_EFFECTS] & 3840) != 0 ||
-        runtime_uses_frame(module[row_id + MOD_FN_BODY_FLAGS] & 4294967294u32));
+        native_runtime_uses_frame(module[row_id + MOD_FN_BODY_FLAGS] & 4294967294u32));
     let flags = runtime_flags(module);
     let enter_index = runtime_index(flags, 31);
     if (module[row_id + MOD_FN_EFFECTS] & DECL_DISTINCT_REF_PARAMS_BIT) != 0 {
         tape[6] = tape[6] | TAPE_FLAG_DISTINCT_REF_PARAMS;
     }
     var result = unalias(tape, result_node);
+    if (tape[6] & 1) != 0 && !debug_tape_preserved(tape) {
+        native_thread_bool_branches(tape, result);
+        native_fuse_range_branches(tape, result);
+        native_thread_empty_blocks(tape);
+        if verify_each_pass_enabled(module) && !verify_ir_pass(tape, module, row_id, result, VERIFY_PASS_THREAD_BRANCHES) {
+            return 0;
+        }
+    }
     if !debug_tape_preserved(tape) {
         result = tco_rewrite_self_tail_calls(tape, result, module, row_id, dbg);
+        result = recur_self_inline_one_level(tape, result, module, row_id, dbg);
+        if verify_each_pass_enabled(module) && !verify_ir_pass(tape, module, row_id, result, VERIFY_PASS_TCO) {
+            return 0;
+        }
     }
     let locals: Array<U32> = [];
     let local_layout = &locals;
@@ -1252,9 +2473,10 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, mo
     if !debug_tape_preserved(tape) {
         result = native_run_ssa_mid_end(tape, result, prof, module, row_id, dbg);
         if verify_ir_enabled(module) && verify_ir_failed(module) { return 0; }
+        result = wasm_narrow_i32_pointers(tape, module, result);
         if (tape[6] & TAPE_FLAG_CONTROL) != 0 { labels = native_relabel_control(tape); }
     }
-    let save_mark = frame && (module[row_id + MOD_FN_EFFECTS] & 32) == 0;
+    var save_mark = frame && (module[row_id + MOD_FN_EFFECTS] & 32) == 0;
     let wasm_plan_target = if verify_ir_enabled(module) { row_id << 8 } else { 0u32 };
     let imms_buf: Array<U32> = [];
     let imms = &imms_buf;
@@ -1263,7 +2485,14 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, mo
     if verify_ir_enabled(module) && verify_ir_failed(module) { return 0; }
     var mark_home = u32_low(planned);
     result = unalias(tape, u32_high(planned));
-    if labels != 0 && tape[4] == 0 && (tape[6] & TAPE_FLAG_HAS_LOOP) == 0 { labels = 0; }
+    if frame && !debug_tape_preserved(tape) &&
+        !exposed_call && !callee_frame && !recursive_function(module, row_id) &&
+        (module[row_id + MOD_FN_EFFECTS] & 3840) == 0 && !wasm_tape_needs_frame(tape) {
+        frame = false;
+        save_mark = false;
+    }
+    if tape[4] == 0 && (tape[6] & TAPE_FLAG_HAS_LOOP) == 0 { labels = 0; }
+    else if (tape[6] & TAPE_FLAG_CONTROL) != 0 { labels = 1; }
     let vplans_buf: Array<U32> = [];
     let vplans = &vplans_buf;
     if wasm_vec_simd_enabled(module) && (tape[6] & TAPE_FLAG_HAS_LOOP) != 0u32 && !debug_tape_preserved(tape) {
@@ -1310,6 +2539,51 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, mo
         let _ = wasm_ve_alloc_locals(tape, vplans, flags, local_layout, arity, vec_locs);
     }
     let packed128_home = if (tape[6] & TAPE_FLAG_VECTOR) != 0 { wasm_packed128_locals(tape, local_layout, arity) } else { 0u32 };
+    // Hoist checked-array slot probes out of hot loops and lower matching
+    // len/get/set runtime calls to inline memory-0 fast paths (Wasm only).
+    let slot_probe_buf: Array<U32> = [];
+    let slot_action_buf: Array<U32> = [];
+    let slot_probes = &slot_probe_buf;
+    let slot_actions = &slot_action_buf;
+    var slot_tmp32 = 0u32;
+    var slot_tmp64 = 0u32;
+    let slot_hoisted = if !debug_tape_preserved(tape) { wasm_plan_slot_hoists(tape, module, vplans, slot_probes, slot_actions) } else { 0u32 };
+    if slot_hoisted != 0 {
+        var slot_pj = 0u32;
+        while slot_pj < slot_probes.length {
+            if slot_probes[slot_pj] != U32_MAX {
+                slot_probes[slot_pj + 3] = arity + locals.length;
+                locals.push(127);
+                if (slot_probes[slot_pj + 2] & PROBE_REF_BIT) != 0 {
+                    locals.push(127); // idx_home = slot_home + 1
+                }
+                if (slot_probes[slot_pj + 2] & 16u32) != 0 {
+                    slot_probes[slot_pj + 4] = arity + locals.length;
+                    locals.push(127); // len_home
+                    locals.push(127); // data_home
+                }
+            }
+            slot_pj = slot_pj + PROBE_STRIDE;
+        }
+        slot_tmp32 = arity + locals.length;
+        locals.push(127);
+        locals.push(127);
+        var slot_aj = 0u32;
+        while slot_aj < slot_actions.length {
+            let arow = slot_actions[slot_aj];
+            if tape[arow] == OP_RUNTIME_CALL {
+                let slot_asvc = tape[arow + 1] & RUNTIME_SVC_MASK;
+                if (slot_asvc == SVC_ARRAY_SET64 || slot_asvc == SVC_VIEW_SET64 ||
+                    slot_asvc == SVC_ARRAY_PUSH64 || slot_asvc == SVC_VIEW_PUSH64 ||
+                    slot_asvc == SVC_REF_SET64) && slot_tmp64 == 0 {
+                    slot_tmp64 = arity + locals.length;
+                    locals.push(126);
+                    break;
+                }
+            }
+            slot_aj = slot_aj + 3;
+        }
+    }
     var has_va_ops = false;
     var scan_va = TAPE_FIRST_ROW;
     while scan_va < tape.length {
@@ -1332,12 +2606,69 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, mo
         locals.push(127);
         index + 1
     } else { 0u32 };
+    let guarded = recursive_function(module, row_id);
+    var rt_needs = wopt_rt_fast_needs(tape, module, frame, guarded);
+    if slot_hoisted != 0 && !freestanding_module(module) && !debug_tape_preserved(tape) && wasm_imports_rt_memory(module) {
+        rt_needs = rt_needs | 1u32;
+        var sp_chk = 0u32;
+        while sp_chk < slot_probes.length {
+            if slot_probes[sp_chk] != U32_MAX && (slot_probes[sp_chk + 2] & (PROBE_VIEW_BIT | PROBE_REF_BIT)) != 0 {
+                rt_needs = rt_needs | 2u32;
+                break;
+            }
+            sp_chk = sp_chk + PROBE_STRIDE;
+        }
+    }
+    var rt_ctx_p1 = 0u32;
+    var rt_t0 = 0u32;
+    var rt_t1 = 0u32;
+    var rt_t2 = 0u32;
+    var rt_r64 = 0u32;
+    if rt_needs != 0u32 {
+        rt_ctx_p1 = arity + locals.length + 1; locals.push(127);
+        rt_t0 = arity + locals.length; locals.push(127);
+        rt_t1 = arity + locals.length; locals.push(127);
+        rt_t2 = arity + locals.length; locals.push(127);
+        if (rt_needs & 2u32) != 0u32 {
+            rt_r64 = arity + locals.length; locals.push(126);
+        }
+    }
+    let rt_ctx_pair = u32_pair(rt_ctx_p1, rt_t0);
     let full = native_debug_full(module);
     if full { debug_wasm_homes(tape, wd, local_layout, arity); }
     local_declarations(encoding, local_layout);
+    if rt_ctx_p1 != 0u32 { wopt_emit_ctx_init(encoding, rt_ctx_p1 - 1); }
+    if slot_hoisted != 0 {
+        var slot_ep = 0u32;
+        while slot_ep < slot_probes.length {
+            if slot_probes[slot_ep] == 0u32 {
+                if rt_ctx_p1 != 0u32 {
+                    let epf = slot_probes[slot_ep + 2];
+                    let rt_ep = WasmRtFast::{
+                        enc: encoding; tape: tape; module: module; flags: flags;
+                        ctx_loc: rt_ctx_p1 - 1; t0: rt_t0; t1: rt_t1; t2: rt_t2; r64: rt_r64;
+                    };
+                    if (epf & PROBE_REF_BIT) != 0 {
+                        wopt_emit_ref_probe(rt_ep, slot_probes[slot_ep + 1], slot_probes[slot_ep + 3], slot_probes[slot_ep + 3] + 1);
+                    } else {
+                        wopt_emit_slot_probe(rt_ep, slot_probes[slot_ep + 1], slot_probes[slot_ep + 3], (epf & PROBE_VIEW_BIT) != 0);
+                    }
+                    if (epf & 16u32) != 0 {
+                        wsh_emit_cache_load(encoding, slot_probes[slot_ep + 3], slot_probes[slot_ep + 4]);
+                    }
+                } else {
+                    let slot_ctx = WasmSlotCtx::{
+                        enc: encoding; tape: tape; probes: slot_probes; actions: slot_actions;
+                        flags: flags; tmp32: slot_tmp32; tmp64: slot_tmp64;
+                    };
+                    wsh_emit_probe(slot_ctx, slot_ep);
+                }
+            }
+            slot_ep = slot_ep + PROBE_STRIDE;
+        }
+    }
     var levels = if labels == 0 { 0u32 } else { open_forward_labels(encoding, tape, tape[4], 0) };
     var loop_top = 0u32;
-    let guarded = recursive_function(module, row_id);
     let void_ret = wasm_void_signature(module, row_id);
     let frame_flags = (if frame { 1u32 } else { 0u32 }) | (if guarded { 2u32 } else { 0u32 }) |
         (if (u32_low(flags) & 2) != 0 { 4u32 } else { 0u32 }) |
@@ -1347,6 +2678,7 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, mo
     let frame_info = u32_pair(mark_home, frame_flags);
     let mark_at = tape[5];
     var row = 0u32;
+    var slot_ac = 0u32;
     let end = tape.length;
     var dbg_cur = if debug_tape_enabled(tape) && dbg.length >= DBG_HDR_WORDS { dbg_records_start(dbg) } else { dbg.length };
     while true {
@@ -1356,11 +2688,21 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, mo
             loop_top = tape[loop_top + 5];
         }
         if row == mark_at {
-            if guarded && (tape[6] & TAPE_FLAG_EXPLICIT_RECUR_ENTER) == 0 { wasm_byte(encoding, 16); wasm_byte(encoding, 1); wasm_byte(encoding, 26); }
+            if guarded && (tape[6] & TAPE_FLAG_EXPLICIT_RECUR_ENTER) == 0 {
+                if rt_ctx_p1 != 0u32 {
+                    wopt_emit_rt_recur_enter(encoding, rt_ctx_p1 - 1, rt_t0, module_max_recursion_depth(module), false);
+                } else {
+                    wasm_byte(encoding, 16); wasm_byte(encoding, 1); wasm_byte(encoding, 26);
+                }
+            }
             if frame {
-                wasm_byte(encoding, 16); wasm_byte(encoding, 0); // mark()
-                if save_mark { wasm_local(encoding, 33, mark_home); }
-                else { wasm_byte(encoding, 26); }
+                if rt_ctx_p1 != 0u32 {
+                    wopt_emit_rt_mark_prologue(encoding, rt_ctx_p1 - 1, save_mark, mark_home);
+                } else {
+                    wasm_byte(encoding, 16); wasm_byte(encoding, 0); // mark()
+                    if save_mark { wasm_local(encoding, 33, mark_home); }
+                    else { wasm_byte(encoding, 26); }
+                }
             }
             if restore_alloca_sp {
                 wasm_byte(encoding, 35); wasm_byte(encoding, 0); // global.get 0 ($__host_sp)
@@ -1384,6 +2726,39 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, mo
         if row == end { break; }
         let op = tape[row];
         let used = tape[row + 3];
+        if slot_hoisted != 0 && row != 0u32 {
+            var slot_pj = 0u32;
+            while slot_pj < slot_probes.length {
+                if slot_probes[slot_pj] == row {
+                    if rt_ctx_p1 != 0u32 {
+                        let ppf = slot_probes[slot_pj + 2];
+                        let rt_lp = WasmRtFast::{
+                            enc: encoding; tape: tape; module: module; flags: flags;
+                            ctx_loc: rt_ctx_p1 - 1; t0: rt_t0; t1: rt_t1; t2: rt_t2; r64: rt_r64;
+                        };
+                        if (ppf & PROBE_REF_BIT) != 0 {
+                            wopt_emit_ref_probe(rt_lp, slot_probes[slot_pj + 1], slot_probes[slot_pj + 3], slot_probes[slot_pj + 3] + 1);
+                        } else {
+                            wopt_emit_slot_probe(rt_lp, slot_probes[slot_pj + 1], slot_probes[slot_pj + 3], (ppf & PROBE_VIEW_BIT) != 0);
+                        }
+                        if (ppf & 16u32) != 0 {
+                            wsh_emit_cache_load(encoding, slot_probes[slot_pj + 3], slot_probes[slot_pj + 4]);
+                        }
+                    } else {
+                        let slot_ctx = WasmSlotCtx::{
+                            enc: encoding; tape: tape; probes: slot_probes; actions: slot_actions;
+                            flags: flags; tmp32: slot_tmp32; tmp64: slot_tmp64;
+                        };
+                        wsh_emit_probe(slot_ctx, slot_pj);
+                    }
+                }
+                slot_pj = slot_pj + PROBE_STRIDE;
+            }
+        }
+        while slot_ac < slot_actions.length && slot_actions[slot_ac] < row { slot_ac = slot_ac + 3; }
+        let slot_pi = if slot_hoisted != 0 && slot_ac < slot_actions.length && slot_actions[slot_ac] == row {
+            slot_actions[slot_ac + 1]
+        } else { U32_MAX };
         if op == 21 {
             if tape[row + 1] != 0 { wasm_byte(encoding, 11); levels = levels - 1; }
             if tape[row + 2] != 0 {
@@ -1400,7 +2775,7 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, mo
                 levels = open_forward_labels(encoding, tape, tape[row + 4], levels);
             }
         } else if op >= 22 && op <= 26 {
-            encode_control(encoding, tape, imms, row, levels, frame_info);
+            encode_control(encoding, tape, imms, u32_pair(row, levels), frame_info, rt_ctx_pair);
         } else if op == 56 {
             encode_guard_failure(encoding, tape[row + 1], flags);
         } else if op == 6 || op == 8 {
@@ -1429,11 +2804,27 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, mo
                 let external = op == OP_CALL && module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN;
                 let raw = if external { module[callee + MOD_FN_BODY_STORE] } else { 0u32 };
                 void_call = op == OP_CALL && wasm_void_signature(module, callee);
-                foreign_call = external && !freestanding_module(module);
+                foreign_call = external && !freestanding_module(module) && !native_trusted_stdlib_extern(module, callee);
                 if foreign_call {
-                    wasm_byte(encoding, 65); wasm_byte(encoding, 0); // permit = false
-                    wasm_byte(encoding, 16); wasm_byte(encoding, enter_index); wasm_byte(encoding, 26);
+                    if rt_ctx_p1 != 0u32 {
+                        wopt_emit_rt_enter0(encoding, rt_ctx_p1 - 1, rt_t0, enter_index);
+                    } else {
+                        wasm_byte(encoding, 65); wasm_byte(encoding, 0); // permit = false
+                        wasm_byte(encoding, 16); wasm_byte(encoding, enter_index); wasm_byte(encoding, 26);
+                    }
                 }
+                if slot_pi != U32_MAX {
+                    let slot_ctx = WasmSlotCtx::{
+                        enc: encoding; tape: tape; probes: slot_probes; actions: slot_actions;
+                        flags: flags; tmp32: slot_tmp32; tmp64: slot_tmp64;
+                    };
+                    wsh_emit_action(slot_ctx, row, slot_pi, slot_actions[slot_ac + 2]);
+                } else if op == OP_RUNTIME_CALL && rt_ctx_p1 != 0u32 && wopt_emit_rt_call(WasmRtFast::{
+                    enc: encoding; tape: tape; module: module; flags: flags;
+                    ctx_loc: rt_ctx_p1 - 1; t0: rt_t0; t1: rt_t1; t2: rt_t2; r64: rt_r64;
+                }, row) {
+                    let _ = 0u32;
+                } else {
                 let is_var_call = op == OP_CALL && is_variadic_fn(module, callee);
                 var va_restore_sp = false;
                 if is_var_call {
@@ -1515,7 +2906,18 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, mo
                     wasm_local(encoding, 34, task_home - 1);
                     debug_wasm_task(encoding, dbg, task_spawn_rec, row, source_rows, u32_pair(2, task_home));
                 }
-            } else if (op >= OP_OBJECT_STORE && op <= OP_OBJECT_REPLACE) || (op >= OP_SCRATCH_MARK && op <= OP_SCRATCH_RESTORE) || op == OP_OBJECT_REGION { encode_memory_op(encoding, tape, row, flags); }
+                }
+            } else if (op >= OP_OBJECT_STORE && op <= OP_OBJECT_REPLACE) || (op >= OP_SCRATCH_MARK && op <= OP_SCRATCH_RESTORE) || op == OP_OBJECT_REGION {
+                if (op == OP_OBJECT_LOAD || op == OP_OBJECT_STORE) && slot_pi != U32_MAX {
+                    let slot_ctx = WasmSlotCtx::{
+                        enc: encoding; tape: tape; probes: slot_probes; actions: slot_actions;
+                        flags: flags; tmp32: slot_tmp32; tmp64: slot_tmp64;
+                    };
+                    wsh_emit_action(slot_ctx, row, slot_pi, slot_actions[slot_ac + 2]);
+                } else {
+                    encode_memory_op(encoding, tape, row, flags, rt_ctx_pair);
+                }
+            }
             else if op >= OP_GUARD_ZERO && op <= OP_GUARD_TRUE { encode_number_check(encoding, tape, row, flags); }
             else if op >= OP_BYTES_LITERAL && op <= OP_BYTES_LOAD8 && op != OP_BYTES_ADDR { encode_byte_memory(encoding, tape, row, flags, module); }
             else if byte_reduce_opcode(op) { encode_byte_reduction(encoding, tape, row, op, reduction_home | (byte_mem_idx << 24), imms); }
@@ -1543,12 +2945,18 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, mo
                     wasm_local(encoding, if (used & U32_BIT30) != 0 { 34u32 } else { 33u32 }, local);
                 } else if used == 0 && op != OP_GUARD_NULL && op != OP_GUARD_BOUNDS && (op < OP_GUARD_ZERO || op > OP_GUARD_TRUE) { wasm_byte(encoding, 26); }
             }
-            if foreign_call { wasm_byte(encoding, 16); wasm_byte(encoding, enter_index + 1); wasm_byte(encoding, 26); }
+            if foreign_call {
+                if rt_ctx_p1 != 0u32 {
+                    wopt_emit_rt_leave(encoding, rt_ctx_p1 - 1, rt_t0, enter_index + 1);
+                } else {
+                    wasm_byte(encoding, 16); wasm_byte(encoding, enter_index + 1); wasm_byte(encoding, 26);
+                }
+            }
         }
         row = row + TAPE_STRIDE;
     }
     if result != 0 {
-        encode_restore(encoding, frame_info);
+        encode_restore(encoding, frame_info, rt_ctx_pair);
         if void_ret {
             if tape[result] != OP_CONST {
                 encode_value(encoding, tape, result);

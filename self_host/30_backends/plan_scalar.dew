@@ -21,6 +21,189 @@ struct PlanBufs {
     prof: TargetProfile;
 }
 
+fn plan_wasm_assign_fixed_homes(tape: Words, arity: U32, locals: Words, free_next: Words) -> Unit {
+    let end = tape.length;
+    let n_rows = row_index(end);
+    let rmap_buf: Array<U32> = [];
+    let rmap = &rmap_buf;
+    append_zero_words(rmap, n_rows);
+    // items stride 4: [row, start, stop, wtype]
+    let item_buf: Array<U32> = [];
+    let items = &item_buf;
+    var row = TAPE_FIRST_ROW;
+    while row < end {
+        let op = tape[row];
+        if op < TAPE_OP_SCALAR_LIMIT && ((PLAN_FIXED_KEEP_LOW_MASK >> u32_pair(op, 0)) & 1) == 0 {
+            row = row + TAPE_STRIDE;
+            continue;
+        }
+        let fixed_home = if op == OP_PHI {
+            tape[row + 3] != 0
+        } else {
+            (tape[row + 3] & U32_SIGN_BIT) != 0 &&
+                !(op == OP_CALL && tape[row + 5] >= U32_SIGN_BIT) &&
+                (op >= 65 || op != OP_REBRAND)
+        };
+        if fixed_home {
+            var st = row;
+            var en = tape[row + 4];
+            if op == OP_PHI {
+                let blk = tape[row + 2];
+                if blk >= TAPE_FIRST_ROW && blk < st { st = blk; }
+            }
+            if en < row { en = row; }
+            let id1 = (items.length >> 2) + 1;
+            rmap[row_index(row)] = id1;
+            items.push(row);
+            items.push(st);
+            items.push(en);
+            items.push(wasm_width(tape[row + 6]));
+        }
+        row = row + TAPE_STRIDE;
+    }
+    let n_items = items.length >> 2;
+    if n_items == 0 { return; }
+
+    // Extend phi intervals to cover all incoming edge moves and discover loops.
+    let loop_buf: Array<U32> = [];
+    let loops = &loop_buf; // [hdr, backedge]
+    var batch = TAPE_FIRST_ROW;
+    while batch < end {
+        var mask = tape_row_mask(tape, batch, MASK_OP_EDGE, 0, U32_MAX);
+        var erow = batch;
+        while mask != 0 {
+            if (mask & 1) != 0 {
+                let target = tape[erow + 2];
+                if target < erow && target >= TAPE_FIRST_ROW && tape[target] == OP_BLOCK {
+                    var li = 0u32;
+                    while li < loops.length && loops[li] != target { li = li + 2; }
+                    if li < loops.length {
+                        if erow > loops[li + 1] { loops[li + 1] = erow; }
+                    } else {
+                        loops.push(target);
+                        loops.push(erow);
+                    }
+                }
+                var mv = tape[erow + 3];
+                while mv != 0 {
+                    if live_move(tape, mv) {
+                        let phi = tape[mv + 6];
+                        if phi >= TAPE_FIRST_ROW && phi < end {
+                            let id1 = rmap[row_index(phi)];
+                            if id1 != 0 {
+                                let ib = (id1 - 1) << 2;
+                                if erow < items[ib + 1] { items[ib + 1] = erow; }
+                                if erow > items[ib + 2] { items[ib + 2] = erow; }
+                            }
+                        }
+                        let src = unalias(tape, tape[mv + 1]);
+                        if src >= TAPE_FIRST_ROW && src < end {
+                            let sid1 = rmap[row_index(src)];
+                            if sid1 != 0 {
+                                let sib = (sid1 - 1) << 2;
+                                if erow > items[sib + 2] { items[sib + 2] = erow; }
+                            }
+                        }
+                    }
+                    mv = tape[mv + 2];
+                }
+            }
+            mask = mask >> 1;
+            erow = erow + TAPE_STRIDE;
+        }
+        batch = batch + ROW_MASK_BATCH_WORDS;
+    }
+
+    // Sort loops by header ascending and extend loop-carried intervals to backedge.
+    if loops.length != 0 {
+        var sli = 2u32;
+        while sli < loops.length {
+            let kh = loops[sli];
+            let kb = loops[sli + 1];
+            var sj = sli;
+            while sj >= 2 && loops[sj - 2] > kh {
+                loops[sj] = loops[sj - 2];
+                loops[sj + 1] = loops[sj - 1];
+                sj = sj - 2;
+            }
+            loops[sj] = kh;
+            loops[sj + 1] = kb;
+            sli = sli + 2;
+        }
+        var ib = 0u32;
+        while ib < items.length {
+            let st = items[ib + 1];
+            var en = items[ib + 2];
+            var li = 0u32;
+            while li < loops.length {
+                let hdr = loops[li];
+                let back = loops[li + 1];
+                if st <= hdr && en >= hdr && en < back { en = back; }
+                li = li + 2;
+            }
+            items[ib + 2] = en;
+            ib = ib + 4;
+        }
+    }
+
+    // Insertion-sort item ids by start ascending (already nearly sorted).
+    let ord_buf: Array<U32> = [];
+    let order = &ord_buf;
+    var oi = 0u32;
+    while oi < n_items {
+        order.push(oi);
+        oi = oi + 1;
+    }
+    oi = 1;
+    while oi < n_items {
+        let key = order[oi];
+        let kst = items[(key << 2) + 1];
+        var oj = oi;
+        while oj > 0 && items[(order[oj - 1] << 2) + 1] > kst {
+            order[oj] = order[oj - 1];
+            oj = oj - 1;
+        }
+        order[oj] = key;
+        oi = oi + 1;
+    }
+
+    // Linear-scan lowest-index local reuse per exact Wasm value type.
+    // homes stride 3: [home_idx, wtype, home_end]
+    let home_buf: Array<U32> = [];
+    let homes = &home_buf;
+    oi = 0;
+    while oi < n_items {
+        let ib = order[oi] << 2;
+        let irow = items[ib];
+        let st = items[ib + 1];
+        let en = items[ib + 2];
+        let wt = items[ib + 3];
+        var hi = 0u32;
+        var reused = false;
+        while hi < homes.length {
+            if homes[hi + 1] == wt && homes[hi + 2] < st {
+                tape[irow + 5] = homes[hi];
+                homes[hi + 2] = en;
+                reused = true;
+                break;
+            }
+            hi = hi + 3;
+        }
+        if !reused {
+            if arity == 0 && locals.length == 0 {
+                locals.push(127); free_next.push(0);
+            }
+            let hidx = arity + locals.length;
+            locals.push(wt); free_next.push(0);
+            tape[irow + 5] = hidx;
+            homes.push(hidx);
+            homes.push(wt);
+            homes.push(en);
+        }
+        oi = oi + 1;
+    }
+}
+
 fn plan_scalar_with_debug(tape: Words, result_arity: U64, frame_target: U64, bufs: PlanBufs, module: Words) -> U64 {
     let locals = bufs.locals;
     let imms = bufs.imms;
@@ -49,7 +232,7 @@ fn plan_scalar_with_debug(tape: Words, result_arity: U64, frame_target: U64, buf
     let fast_x86 = (target & PLAN_TARGET_FAST_X86_BIT) != 0;
     let schedule = x86_schedule_enabled(tape, target, module);
     let each_pass = verify_each_pass_enabled(module) && warn_fn_row != 0;
-    if (x86_pat || arm_pat || rv_base) && !fast_x86 {
+    if !preserved && !fast_x86 {
         if tp { let _ = compiler_phase(PHASE_SUB_BEGIN | PHASE_SUB_SROA); }
         if x86_sroa_local_structs(tape, result_node) {
             sroa_cleanup_empty_scratch_marks(tape);
@@ -68,12 +251,14 @@ fn plan_scalar_with_debug(tape: Words, result_arity: U64, frame_target: U64, buf
             if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_PLAN_SCALAR); }
             return 0u64;
         }
-        if tp { let _ = compiler_phase(PHASE_SUB_BEGIN | PHASE_SUB_THREAD_PHI); }
-        x86_thread_passthrough_phi_blocks(tape, result_node);
-        if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_THREAD_PHI); }
-        if each_pass && !verify_ir_pass(tape, module, warn_fn_row, result_node, VERIFY_PASS_THREAD_PHI) {
-            if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_PLAN_SCALAR); }
-            return 0u64;
+        if !wasm {
+            if tp { let _ = compiler_phase(PHASE_SUB_BEGIN | PHASE_SUB_THREAD_PHI); }
+            let _ = x86_thread_passthrough_phi_blocks(tape, result_node);
+            if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_THREAD_PHI); }
+            if each_pass && !verify_ir_pass(tape, module, warn_fn_row, result_node, VERIFY_PASS_THREAD_PHI) {
+                if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_PLAN_SCALAR); }
+                return 0u64;
+            }
         }
     }
     if !preserved && target_profile_has_cse_loads(prof) {
@@ -305,6 +490,15 @@ fn plan_scalar_with_debug(tape: Words, result_arity: U64, frame_target: U64, buf
             sl_assign_fixed_homes(tape, module, u32_pair(result_node, arity),
                 SlFixedBufs::{ imms: imms; locals: locals; free_next: next; warns: &sl_warns });
             if warn_spills { sl_emit_hot_warnings(module, warn_fn_row, target, &sl_warns); }
+        } else if wasm && !debug_tape_preserved(tape) {
+            if frame {
+                if arity == 0 && locals.length == 0 {
+                    locals.push(127); free_next.push(0);
+                }
+                mark_home = arity + locals.length;
+                locals.push(127); free_next.push(0);
+            }
+            plan_wasm_assign_fixed_homes(tape, arity, locals, next);
         } else {
             let loop_buf: Array<U32> = [];
             let loops = &loop_buf;
