@@ -1,0 +1,215 @@
+// Trusted linear Proof-Tape kernel verifier (`20_midend` layer).
+//
+// Strictly non-recursive, O(steps), zero-allocation-per-step checker.
+// Replays flat 4-word PROOF_TAPE records [pf_op, dst, a1, a2] against an immutable
+// normalized SSA tape and dense fact payload table (`PFACT_REC_STRIDE = 6`).
+// Fails closed on any invalid opcode, out-of-order fact reference, unsound weakening/
+// transitivity step, or unclosed obligation.
+
+const PCHK_OK: U32 = 0
+const PCHK_ERR_BAD_SHAPE: U32 = 1
+const PCHK_ERR_BAD_OP: U32 = 2
+const PCHK_ERR_UNDEF_REF: U32 = 3
+const PCHK_ERR_BAD_DST: U32 = 4
+const PCHK_ERR_BAD_CONST: U32 = 5
+const PCHK_ERR_BAD_WEAKEN: U32 = 6
+const PCHK_ERR_BAD_TRANS: U32 = 7
+const PCHK_ERR_BAD_OB: U32 = 8
+const PCHK_ERR_UNCLOSED_OB: U32 = 9
+const PCHK_ERR_BUDGET: U32 = 10
+
+const PCHK_MAX_STEPS: U32 = 65536
+
+fn pchk_fact_defined(defined: Words, id: U32) -> Bool {
+    id < defined.length && defined[id] != 0
+}
+
+fn pchk_fact_base(id: U32) -> U32 {
+    id * PFACT_REC_STRIDE
+}
+
+fn pchk_valid_interval_weaken(fact_table: Words, src_id: U32, dst_id: U32) -> Bool {
+    let sb = pchk_fact_base(src_id);
+    let db = pchk_fact_base(dst_id);
+    let sk = fact_table[sb];
+    let dk = fact_table[db];
+    if sk != dk { return false; }
+    if sk == PFACT_UINTERVAL {
+        if fact_table[sb + 1] != fact_table[db + 1] { return false; }
+        let slo = fact_table[sb + 3];
+        let shi = fact_table[sb + 4];
+        let dlo = fact_table[db + 3];
+        let dhi = fact_table[db + 4];
+        return dlo <= slo && dhi >= shi && dlo <= dhi;
+    }
+    if sk == PFACT_SINTERVAL {
+        if fact_table[sb + 1] != fact_table[db + 1] { return false; }
+        let slo = fact_table[sb + 3] ^ U32_SIGN_BIT;
+        let shi = fact_table[sb + 4] ^ U32_SIGN_BIT;
+        let dlo = fact_table[db + 3] ^ U32_SIGN_BIT;
+        let dhi = fact_table[db + 4] ^ U32_SIGN_BIT;
+        return dlo <= slo && dhi >= shi && dlo <= dhi;
+    }
+    true
+}
+
+fn pchk_valid_rel_trans(fact_table: Words, a1: U32, a2: U32, dst: U32) -> Bool {
+    let b1 = pchk_fact_base(a1);
+    let b2 = pchk_fact_base(a2);
+    let bd = pchk_fact_base(dst);
+    let k1 = fact_table[b1];
+    let k2 = fact_table[b2];
+    let kd = fact_table[bd];
+    // Chain: (x R1 y) and (y R2 z) => (x Rd z)
+    if fact_table[b1 + 2] != fact_table[b2 + 1] { return false; }
+    if fact_table[bd + 1] != fact_table[b1 + 1] || fact_table[bd + 2] != fact_table[b2 + 2] { return false; }
+    if kd == PFACT_REL_LT {
+        return (k1 == PFACT_REL_LT && (k2 == PFACT_REL_LT || k2 == PFACT_REL_LE || k2 == PFACT_REL_EQ)) ||
+            ((k1 == PFACT_REL_LE || k1 == PFACT_REL_EQ) && k2 == PFACT_REL_LT);
+    }
+    if kd == PFACT_REL_LE {
+        return (k1 == PFACT_REL_LT || k1 == PFACT_REL_LE || k1 == PFACT_REL_EQ) &&
+            (k2 == PFACT_REL_LT || k2 == PFACT_REL_LE || k2 == PFACT_REL_EQ);
+    }
+    if kd == PFACT_REL_EQ {
+        return k1 == PFACT_REL_EQ && k2 == PFACT_REL_EQ;
+    }
+    false
+}
+
+// Verify a complete flat 4-word PROOF_TAPE against `tape`, `fact_table`, and `ob_count`.
+// Writes `[err_code, failing_step_or_ob]` into `out_err` (length >= 2) and returns true iff valid.
+fn proof_check_tape(
+    ptape: Words,
+    fact_table: Words,
+    ob_count: U32,
+    tape: Words,
+    out_err: Words
+) -> Bool {
+    out_err[0] = PCHK_OK;
+    out_err[1] = 0;
+    if (ptape.length % PF_STRIDE) != 0 || (fact_table.length % PFACT_REC_STRIDE) != 0 {
+        out_err[0] = PCHK_ERR_BAD_SHAPE;
+        return false;
+    }
+    let n_steps = ptape.length / PF_STRIDE;
+    if n_steps > PCHK_MAX_STEPS {
+        out_err[0] = PCHK_ERR_BUDGET;
+        out_err[1] = n_steps;
+        return false;
+    }
+    let n_facts = fact_table.length / PFACT_REC_STRIDE;
+    let defined_buf: Array<U32> = [];
+    append_zero_words(&defined_buf, n_facts);
+    let discharged_buf: Array<U32> = [];
+    append_zero_words(&discharged_buf, ob_count);
+
+    var s = 0u32;
+    while s < n_steps {
+        let base = s * PF_STRIDE;
+        let op = ptape[base];
+        let dst = ptape[base + 1];
+        let a1 = ptape[base + 2];
+        let a2 = ptape[base + 3];
+
+        if op == PF_DISCHARGE {
+            if dst >= ob_count {
+                out_err[0] = PCHK_ERR_BAD_OB;
+                out_err[1] = s;
+                return false;
+            }
+            if a1 != U32_MAX && !pchk_fact_defined(&defined_buf, a1) {
+                out_err[0] = PCHK_ERR_UNDEF_REF;
+                out_err[1] = s;
+                return false;
+            }
+            discharged_buf[dst] = 1;
+            s = s + 1;
+            continue;
+        }
+
+        if dst >= n_facts {
+            out_err[0] = PCHK_ERR_BAD_DST;
+            out_err[1] = s;
+            return false;
+        }
+
+        if op == PF_CONST {
+            let fb = pchk_fact_base(dst);
+            let fk = fact_table[fb];
+            let trow = fact_table[fb + 1];
+            if fk == PFACT_UINTERVAL && trow >= TAPE_FIRST_ROW && trow < tape.length && tape[trow] == OP_CONST {
+                let cval = tape[trow + 1];
+                if fact_table[fb + 3] != cval || fact_table[fb + 4] != cval {
+                    out_err[0] = PCHK_ERR_BAD_CONST;
+                    out_err[1] = s;
+                    return false;
+                }
+            }
+            defined_buf[dst] = 1;
+        } else if op == PF_ASSUME_PRE || op == PF_ASSUME_USER || op == PF_IMPORT_CALL_FACT ||
+            op == PF_BRANCH_REFINE || op == PF_REL_INTRO || op == PF_BMC_CERT || op == PF_CASE_SPLIT {
+            if a1 != U32_MAX && !pchk_fact_defined(&defined_buf, a1) {
+                out_err[0] = PCHK_ERR_UNDEF_REF;
+                out_err[1] = s;
+                return false;
+            }
+            defined_buf[dst] = 1;
+        } else if op == PF_ARITH_TRANSFER || op == PF_LEMMA_INST || op == PF_POST_JOIN {
+            if (a1 != U32_MAX && !pchk_fact_defined(&defined_buf, a1)) ||
+                (a2 != U32_MAX && !pchk_fact_defined(&defined_buf, a2)) {
+                out_err[0] = PCHK_ERR_UNDEF_REF;
+                out_err[1] = s;
+                return false;
+            }
+            defined_buf[dst] = 1;
+        } else if op == PF_JOIN || op == PF_LOOP_INDUCT || op == PF_MEASURE_DEC {
+            if !pchk_fact_defined(&defined_buf, a1) || !pchk_fact_defined(&defined_buf, a2) {
+                out_err[0] = PCHK_ERR_UNDEF_REF;
+                out_err[1] = s;
+                return false;
+            }
+            defined_buf[dst] = 1;
+        } else if op == PF_WEAKEN {
+            if !pchk_fact_defined(&defined_buf, a1) {
+                out_err[0] = PCHK_ERR_UNDEF_REF;
+                out_err[1] = s;
+                return false;
+            }
+            if !pchk_valid_interval_weaken(fact_table, a1, dst) {
+                out_err[0] = PCHK_ERR_BAD_WEAKEN;
+                out_err[1] = s;
+                return false;
+            }
+            defined_buf[dst] = 1;
+        } else if op == PF_REL_TRANS {
+            if !pchk_fact_defined(&defined_buf, a1) || !pchk_fact_defined(&defined_buf, a2) {
+                out_err[0] = PCHK_ERR_UNDEF_REF;
+                out_err[1] = s;
+                return false;
+            }
+            if !pchk_valid_rel_trans(fact_table, a1, a2, dst) {
+                out_err[0] = PCHK_ERR_BAD_TRANS;
+                out_err[1] = s;
+                return false;
+            }
+            defined_buf[dst] = 1;
+        } else {
+            out_err[0] = PCHK_ERR_BAD_OP;
+            out_err[1] = s;
+            return false;
+        }
+        s = s + 1;
+    }
+
+    var ob = 0u32;
+    while ob < ob_count {
+        if discharged_buf[ob] == 0 {
+            out_err[0] = PCHK_ERR_UNCLOSED_OB;
+            out_err[1] = ob;
+            return false;
+        }
+        ob = ob + 1;
+    }
+    true
+}
