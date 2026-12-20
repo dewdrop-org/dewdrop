@@ -18,18 +18,23 @@ const PEVAL_UNSUPPORTED: U32 = 3
 local const PEVAL_MAX_DEPTH: U32 = 32
 local const PEVAL_DEFAULT_FUEL: U32 = 4096
 local const PEVAL_MAX_ARRAYS: U32 = 64
-local const PEVAL_MAX_OBJS: U32 = 128
+local const PEVAL_MAX_OBJS: U32 = 512
 
 // Execute a sandbox-pure Dew function `entry_fn` concretely via the shared `eval_semantics.dew`
-// core with explicit flat call frames (zero host recursion) and strict step fuel.
-// `arg_vals` holds stride-2 `[lo, hi]` U64 args; writes `[status, ret_lo, ret_hi, steps]` into `out_res`.
-fn peval_run_fn(
+// core with explicit flat call frames (zero host recursion), strict step fuel, and caller-provided
+// object heap `(obj_meta, obj_data)` so structs allocated in mini-tapes round-trip across `OP_CALL`.
+// `entry_fuel` packs `u32_pair(entry_fn, max_steps)`; `arg_vals` holds stride-2 `[lo, hi]` U64 args;
+// writes `[status, ret_lo, ret_hi, steps]` into `out_res`.
+local fn peval_run_fn_objs(
     module: Words,
-    entry_fn: U32,
+    entry_fuel: U64,
     arg_vals: Words,
-    max_steps: U32,
+    obj_meta: Words,
+    obj_data: Words,
     out_res: Words
 ) -> Unit {
+    let entry_fn = u32_low(entry_fuel);
+    let max_steps = u32_high(entry_fuel);
     out_res[0] = PEVAL_UNSUPPORTED;
     out_res[1] = 0; out_res[2] = 0; out_res[3] = 0;
 
@@ -38,8 +43,6 @@ fn peval_run_fn(
     let val_pool: Array<U32> = [];
     let arr_meta: Array<U32> = [];
     let arr_data: Array<U32> = [];
-    let obj_meta: Array<U32> = [];
-    let obj_data: Array<U32> = [];
 
     let scratch_tape: Array<U32> = [];
     let scratch_args: Array<U32> = [];
@@ -148,9 +151,11 @@ fn peval_run_fn(
             continue;
         }
         if op == OP_PARAM || op == OP_PARAM_U8 || op == OP_PHI || op == OP_BLOCK ||
-            op == OP_ARG_LINK || op == OP_EDGE_MOVE || op == OP_TOMBSTONE ||
-            op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE || op == OP_PLANNER_BARRIER ||
-            op == OP_OBJECT_ELIDED || op == OP_BLACK_BOX {
+            op == OP_ARG_LINK || op == OP_EDGE_MOVE || op == OP_BINDING || op == OP_TOMBSTONE ||
+            op == OP_DEBUG || op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE ||
+            op == OP_PLANNER_BARRIER || op == OP_OBJECT_ELIDED || op == OP_OBJECT_FIELD_SLOT ||
+            op == OP_BOOL_PROOF || op == OP_TAG_FACT || op == OP_RANGE_FACT ||
+            op == OP_RANGE_SCOPE || op == OP_BLACK_BOX {
             if op == OP_BLACK_BOX && a >= TAPE_FIRST_ROW && a < tlen {
                 let ai = vbase + (pabs_row_idx(a) << 1);
                 val_pool[cur_vi] = val_pool[ai];
@@ -362,7 +367,7 @@ fn peval_run_fn(
             let oidx = obj_meta.length >> 1;
             if oidx >= PEVAL_MAX_OBJS { out_res[0] = PEVAL_FUEL; return; }
             let woff = obj_data.length;
-            append_zero_words(&obj_data, if nwords == 0 { 1u32 } else { nwords });
+            append_zero_words(obj_data, if nwords == 0 { 1u32 } else { nwords });
             obj_meta.push(woff);
             obj_meta.push(nwords);
             val_pool[cur_vi] = 65536u32 + oidx;
@@ -370,6 +375,10 @@ fn peval_run_fn(
             continue;
         }
         if op == OP_OBJECT_STORE {
+            if a >= TAPE_FIRST_ROW && a < tlen &&
+                (tape_pool[tbase + a] == OP_OBJECT_ELIDED || tape_pool[tbase + a] == OP_TOMBSTONE) {
+                continue;
+            }
             let ai = vbase + (pabs_row_idx(a) << 1);
             let bi = vbase + (pabs_row_idx(b) << 1);
             let h = val_pool[ai];
@@ -380,7 +389,7 @@ fn peval_run_fn(
             if ty < nw { obj_data[woff + ty] = val_pool[bi]; }
             continue;
         }
-        if op == OP_OBJECT_LOAD {
+        if op == OP_OBJECT_LOAD || op == OP_DEFERRED_LOAD {
             let ai = vbase + (pabs_row_idx(a) << 1);
             let h = val_pool[ai];
             if h < 65536u32 { out_res[0] = PEVAL_TRAP; return; }
@@ -389,6 +398,48 @@ fn peval_run_fn(
             let nw = obj_meta[(oidx << 1) + 1];
             val_pool[cur_vi] = if b < nw { obj_data[woff + b] } else { 0u32 };
             val_pool[cur_vi + 1] = 0;
+            continue;
+        }
+        if op == OP_OBJECT_REPLACE {
+            let ai = vbase + (pabs_row_idx(a) << 1);
+            let bi = vbase + (pabs_row_idx(b) << 1);
+            let dh = val_pool[ai];
+            let sh = val_pool[bi];
+            if dh < 65536u32 || sh < 65536u32 { out_res[0] = PEVAL_TRAP; return; }
+            let didx = dh - 65536u32;
+            let sidx = sh - 65536u32;
+            let doff = obj_meta[didx << 1];
+            let dnw = obj_meta[(didx << 1) + 1];
+            let soff = obj_meta[sidx << 1];
+            let snw = obj_meta[(sidx << 1) + 1];
+            let nw = if dnw < snw { dnw } else { snw };
+            var wi = 0u32;
+            while wi < nw {
+                obj_data[doff + wi] = obj_data[soff + wi];
+                wi = wi + 1;
+            }
+            continue;
+        }
+        if op == OP_OBJECT_REGION {
+            let ai = vbase + (pabs_row_idx(a) << 1);
+            let bi = vbase + (pabs_row_idx(b) << 1);
+            let dh = val_pool[ai];
+            let sh = val_pool[bi];
+            if dh < 65536u32 || sh < 65536u32 { out_res[0] = PEVAL_TRAP; return; }
+            let didx = dh - 65536u32;
+            let sidx = sh - 65536u32;
+            let doff = obj_meta[didx << 1];
+            let dnw = obj_meta[(didx << 1) + 1];
+            let soff = obj_meta[sidx << 1];
+            let snw = obj_meta[(sidx << 1) + 1];
+            let dbase = ty & 511u32;
+            let sbase = (ty >> 9u32) & 511u32;
+            let cnt = ty >> 18u32;
+            var wi = 0u32;
+            while wi < cnt && dbase + wi < dnw && sbase + wi < snw {
+                obj_data[doff + dbase + wi] = obj_data[soff + sbase + wi];
+                wi = wi + 1;
+            }
             continue;
         }
         if op == OP_OBJECT_COPY {
@@ -400,7 +451,7 @@ fn peval_run_fn(
                 let nw = obj_meta[(src_idx << 1) + 1];
                 let oidx = obj_meta.length >> 1;
                 let woff = obj_data.length;
-                let _ = copy_code_words(&obj_data, woff, &obj_data, src_off, nw);
+                let _ = copy_code_words(obj_data, woff, obj_data, src_off, nw);
                 obj_meta.push(woff);
                 obj_meta.push(nw);
                 val_pool[cur_vi] = 65536u32 + oidx;
@@ -570,6 +621,18 @@ fn peval_run_fn(
     }
 }
 
+fn peval_run_fn(
+    module: Words,
+    entry_fn: U32,
+    arg_vals: Words,
+    max_steps: U32,
+    out_res: Words
+) -> Unit {
+    let obj_meta: Array<U32> = [];
+    let obj_data: Array<U32> = [];
+    peval_run_fn_objs(module, u32_pair(entry_fn, max_steps), arg_vals, &obj_meta, &obj_data, out_res);
+}
+
 local fn peval_resolve_mini_val(
     opnd: U32,
     lvals: Words,
@@ -659,8 +722,8 @@ fn peval_host_prefix(
         if op == OP_CONST || op == OP_PARAM || op == OP_PARAM_U8 || op == OP_PHI || op == OP_BLOCK ||
             op == OP_ARG_LINK || op == OP_EDGE_MOVE || op == OP_BINDING || op == OP_TOMBSTONE ||
             op == OP_DEBUG || op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE ||
-            op == OP_PLANNER_BARRIER || op == OP_OBJECT_ELIDED || op == OP_BOOL_PROOF ||
-            op == OP_TAG_FACT || op == OP_RANGE_FACT || op == OP_RANGE_SCOPE {
+            op == OP_PLANNER_BARRIER || op == OP_OBJECT_ELIDED || op == OP_OBJECT_FIELD_SLOT ||
+            op == OP_BOOL_PROOF || op == OP_TAG_FACT || op == OP_RANGE_FACT || op == OP_RANGE_SCOPE {
             continue;
         }
         if op == OP_RETURN { return PEVAL_OK; }
@@ -852,6 +915,8 @@ fn peval_mini_with_host(
     let st_phis: Array<U32> = [];
     let st_lo: Array<U32> = [];
     let st_hi: Array<U32> = [];
+    let obj_meta: Array<U32> = [];
+    let obj_data: Array<U32> = [];
     let pa: Array<U32> = [0, 0];
     let pb: Array<U32> = [0, 0];
 
@@ -949,10 +1014,105 @@ fn peval_mini_with_host(
             }
         } else if op == OP_ARG_LINK || op == OP_BLOCK || op == OP_PHI ||
             op == OP_EDGE_MOVE || op == OP_BINDING || op == OP_TOMBSTONE || op == OP_DEBUG ||
-            op == OP_PLANNER_BARRIER || op == OP_BOOL_PROOF || op == OP_TAG_FACT ||
-            op == OP_RANGE_FACT || op == OP_RANGE_SCOPE || op == OP_SCRATCH_MARK ||
-            op == OP_SCRATCH_RESTORE {
+            op == OP_PLANNER_BARRIER || op == OP_OBJECT_ELIDED || op == OP_OBJECT_FIELD_SLOT ||
+            op == OP_BOOL_PROOF || op == OP_TAG_FACT || op == OP_RANGE_FACT ||
+            op == OP_RANGE_SCOPE || op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE {
             // Handled via OP_CALL / OP_EDGE or metadata-only
+        } else if op == OP_OBJECT_ALLOC {
+            let nwords = a & 511u32;
+            let oidx = obj_meta.length >> 1;
+            if oidx >= PEVAL_MAX_OBJS { out_res[0] = PEVAL_FUEL; return; }
+            let woff = obj_data.length;
+            append_zero_words(&obj_data, if nwords == 0 { 1u32 } else { nwords });
+            obj_meta.push(woff);
+            obj_meta.push(nwords);
+            lvals[li] = 65536u32 + oidx;
+            lvals[li + 1] = 0;
+        } else if op == OP_OBJECT_STORE {
+            var elided = false;
+            if (a & PSIDE_LOCAL_TAG) != 0 {
+                let ao = a & PSIDE_VAL_MASK;
+                if ao + TAPE_STRIDE <= mlen &&
+                    (pside[mbase + ao] == OP_OBJECT_ELIDED || pside[mbase + ao] == OP_TOMBSTONE) {
+                    elided = true;
+                }
+            }
+            if !elided {
+                if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) ||
+                    !peval_resolve_mini_val(b, &lvals, param_vals, host_vals, &pb) { out_res[0] = PEVAL_UNSUPPORTED; return; }
+                let h = pa[0];
+                if h < 65536u32 { out_res[0] = PEVAL_TRAP; return; }
+                let oidx = h - 65536u32;
+                let woff = obj_meta[oidx << 1];
+                let nw = obj_meta[(oidx << 1) + 1];
+                if ty < nw { obj_data[woff + ty] = pb[0]; }
+            }
+        } else if op == OP_OBJECT_LOAD || op == OP_DEFERRED_LOAD {
+            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { out_res[0] = PEVAL_UNSUPPORTED; return; }
+            let h = pa[0];
+            if h < 65536u32 { out_res[0] = PEVAL_TRAP; return; }
+            let oidx = h - 65536u32;
+            let woff = obj_meta[oidx << 1];
+            let nw = obj_meta[(oidx << 1) + 1];
+            lvals[li] = if b < nw { obj_data[woff + b] } else { 0u32 };
+            lvals[li + 1] = 0;
+        } else if op == OP_OBJECT_COPY {
+            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { out_res[0] = PEVAL_UNSUPPORTED; return; }
+            let h = pa[0];
+            if h >= 65536u32 {
+                let src_idx = h - 65536u32;
+                let src_off = obj_meta[src_idx << 1];
+                let nw = obj_meta[(src_idx << 1) + 1];
+                let oidx = obj_meta.length >> 1;
+                if oidx >= PEVAL_MAX_OBJS { out_res[0] = PEVAL_FUEL; return; }
+                let woff = obj_data.length;
+                let _ = copy_code_words(&obj_data, woff, &obj_data, src_off, nw);
+                obj_meta.push(woff);
+                obj_meta.push(nw);
+                lvals[li] = 65536u32 + oidx;
+                lvals[li + 1] = 0;
+            } else {
+                lvals[li] = h;
+                lvals[li + 1] = pa[1];
+            }
+        } else if op == OP_OBJECT_REPLACE {
+            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) ||
+                !peval_resolve_mini_val(b, &lvals, param_vals, host_vals, &pb) { out_res[0] = PEVAL_UNSUPPORTED; return; }
+            let dh = pa[0];
+            let sh = pb[0];
+            if dh < 65536u32 || sh < 65536u32 { out_res[0] = PEVAL_TRAP; return; }
+            let didx = dh - 65536u32;
+            let sidx = sh - 65536u32;
+            let doff = obj_meta[didx << 1];
+            let dnw = obj_meta[(didx << 1) + 1];
+            let soff = obj_meta[sidx << 1];
+            let snw = obj_meta[(sidx << 1) + 1];
+            let nw = if dnw < snw { dnw } else { snw };
+            var wi = 0u32;
+            while wi < nw {
+                obj_data[doff + wi] = obj_data[soff + wi];
+                wi = wi + 1;
+            }
+        } else if op == OP_OBJECT_REGION {
+            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) ||
+                !peval_resolve_mini_val(b, &lvals, param_vals, host_vals, &pb) { out_res[0] = PEVAL_UNSUPPORTED; return; }
+            let dh = pa[0];
+            let sh = pb[0];
+            if dh < 65536u32 || sh < 65536u32 { out_res[0] = PEVAL_TRAP; return; }
+            let didx = dh - 65536u32;
+            let sidx = sh - 65536u32;
+            let doff = obj_meta[didx << 1];
+            let dnw = obj_meta[(didx << 1) + 1];
+            let soff = obj_meta[sidx << 1];
+            let snw = obj_meta[(sidx << 1) + 1];
+            let dbase = ty & 511u32;
+            let sbase = (ty >> 9u32) & 511u32;
+            let cnt = ty >> 18u32;
+            var wi = 0u32;
+            while wi < cnt && dbase + wi < dnw && sbase + wi < snw {
+                obj_data[doff + dbase + wi] = obj_data[soff + sbase + wi];
+                wi = wi + 1;
+            }
         } else if op == OP_SELECT {
             let sel_c = pside[mbase + off + 3];
             if !peval_resolve_mini_val(sel_c, &lvals, param_vals, host_vals, &pa) { out_res[0] = PEVAL_UNSUPPORTED; return; }
@@ -988,7 +1148,7 @@ fn peval_mini_with_host(
                 call_args.push(pa[0]);
                 call_args.push(pa[1]);
             }
-            peval_run_fn(module, callee, &call_args, fuel, &call_res);
+            peval_run_fn_objs(module, u32_pair(callee, fuel), &call_args, &obj_meta, &obj_data, &call_res);
             if call_res[0] != PEVAL_OK {
                 out_res[0] = call_res[0];
                 return;
