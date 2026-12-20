@@ -51,16 +51,16 @@ fn pf_row_a2(ptape: Words, step: U32) -> U32 { ptape[step * PF_STRIDE + 3] }
 fn eval_kind_from_ty(ty: U32) -> U32 {
     if ty == TY_BOOL { return 1u32; }
     if ty == TY_U8 { return 2u32; }
-    if ty == TY_I32 { return 3u32; }
-    if ty == TY_U32 { return 4u32; }
-    if ty == TY_I64 { return 5u32; }
-    if ty == TY_U64 { return 6u32; }
+    if ty == TY_I32 || ty == TY_ISIZE32 { return 3u32; }
+    if ty == TY_U32 || ty == TY_USIZE32 { return 4u32; }
+    if ty == TY_I64 || ty == TY_ISIZE64 { return 5u32; }
+    if ty == TY_U64 || ty == TY_USIZE64 { return 6u32; }
     if ty == TY_F32 { return 10u32; }
     if ty == TY_F64 { return 11u32; }
     if ty == TY_I8 { return 13u32; }
     if ty == TY_I16 { return 14u32; }
     if ty == TY_U16 { return 15u32; }
-    4u32
+    0u32
 }
 
 fn mk_fact(ft: &Array<U32>, k: U32, tgt: U32, aux: U32, lo: U32, hi: U32) -> U32 {
@@ -402,14 +402,17 @@ fn run_case_valid_kcore_chain(atape: Words, err: Words) -> U32 {
     let pt: Array<U32> = [];
     let f0 = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 42u32, 42u32);
     let f1 = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 84u32, 84u32);
+    let f1b = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 42u32, 84u32);
     let f2 = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 42u32, 84u32);
     let f3 = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 0u32, 100u32);
     push_step(&pt, PF_CONST, f0, 14u32, U32_MAX);
     push_step(&pt, PF_ARITH_TRANSFER, f1, f0, f0);
-    push_step(&pt, PF_JOIN, f2, f0, f1);
+    push_step(&pt, PF_WEAKEN, f1b, f1, U32_MAX);
+    push_step(&pt, PF_JOIN, f2, f1, f1b);
     push_step(&pt, PF_WEAKEN, f3, f2, U32_MAX);
     push_step(&pt, PF_DISCHARGE, 0u32, f3, U32_MAX);
     if !proof_check_tape(&pt, &ft, 1u32, atape, err) { return 55u32; }
+    if err[0] != PCHK_OK { return 56u32; }
     0u32
 }
 
