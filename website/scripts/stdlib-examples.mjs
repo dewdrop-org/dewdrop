@@ -3,7 +3,7 @@
  * every public function and method across all 74 standard library modules.
  *
  * Guidelines enforced across all generated snippets:
- *   - Uses real Dew 0.4.0 syntax: unary `&T`, `b'x'` byte char literals,
+ *   - Uses real Dew 0.5.0 syntax: unary `&T`, `b'x'` byte char literals,
  *     `StrView`, dot-call methods on concrete structs/enums/opaque newtypes,
  *     qualified `Type::method(...)` for static namespaces & transparent aliases,
  *     method-position turbofish (`Ptr::from_addr::<U32>(...)`), `match` for

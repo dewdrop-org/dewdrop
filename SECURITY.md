@@ -6,8 +6,8 @@ During the `0.x` series, security fixes are applied to `master` and included in 
 
 | Version | Supported |
 | --- | --- |
-| `0.4.x` (latest `0.x`) | Yes |
-| `< 0.4.0` | No |
+| `0.5.x` (latest `0.x`) | Yes |
+| `< 0.5.0` | No |
 
 ## Scope
 

@@ -6,9 +6,9 @@ Dewdrop follows `0.x` pre-1.0 versioning: minor releases (`0.x.0`) may refine sy
 
 ---
 
-## [Unreleased]
+## [0.5.0] — 2026-12-20
 
-Major compiler, language, C99 frontend, formal verification, WebAssembly/ARM64 performance, and packaging release on `master`.
+Major compiler, C99 frontend, formal verification (`--prove`), pure-SSA midend/backend split, WebAssembly/ARM64 performance, 100% compiled Dew CLI, and reliability release.
 
 ### Highlights
 
@@ -20,15 +20,16 @@ Major compiler, language, C99 frontend, formal verification, WebAssembly/ARM64 p
   - Added the trusted linear proof-tape kernel verifier (`proof_check.dew`), abstract-domain prover (`proof_abstract.dew`), induction/termination prover (`proof_induct.dew`), shared `eval_semantics.dew` core (unified with `dewbug`'s `in_tape_reter.dew`), sandboxed W^X native JIT (`proof_jit.dew`), verified fact-to-optimizer bridge (`proof_opt_bridge.dew`), and 4 VS Code proof/build commands.
 - **100% compiled Dew CLI & release endpoints (`#199`)**:
   - Replaced all non-CI Python CLI/release wrappers and helper scripts with 100% compiled native Dew binaries across Linux, macOS, and Windows archives (enforced by archive purity checks in `scripts/package_release.py`).
-- **Pure-SSA midend/backend split, Wasm & ARM64 performance (`#200`, `#201`, `#203`, `#204`, `#205`)**:
+- **Pure-SSA midend/backend split, Wasm & ARM64 performance (`#200`, `#201`, `#203`, `#204`, `#205`, `#209`)**:
   - Split monolithic tape rows into pure SSA primitives across x86-64, AArch64, RV64, and Wasm32 (`OP_MEM_LOAD`/`OP_MEM_STORE` direct operands, unpaired `OP_SELECT`, `OP_I32_ANDNOT`/`OP_I64_ANDNOT`, `mem2reg.dew`, Tape IR inlining, zero-flush folded memory ops, empty-block threading).
   - Overhauled the WebAssembly backend and checked runtime (`wasm_opt.dew`, linear-scan fixed-home local coalescing, i32 pointer narrowing, hoisted loop slot probes, memory-0 fast paths, 64 KiB Wasm artifact buffer, `clz` scratch bins) for `2.9×` Node, `4.0×` Wago, and `7.5×` Wasmtime speedups.
-  - Added ARM64 NEON vectorization (64-bit IVs, `fcvtzs`/`fcvtzu` scalar & NEON lowering), unsigned constant multiply-high division, and buffered `fread`/`fwrite` libc speedups.
-- **Rich diagnostics, reliability sweeps & relicensing (`#195`, `#197`, `#198`, `#202`, `#207`)**:
+  - Added ARM64 NEON vectorization (64-bit IVs, `fcvtzs`/`fcvtzu` scalar & NEON lowering), unsigned constant multiply-high division, buffered `fread`/`fwrite` libc speedups, and fixed a backward-emitter cyclic `OP_EDGE` backedge jump bug on AArch64 (`#209`).
+  - Refreshed verified 6-column hardware benchmarks (`99/99` passing, `0` warnings across all 3 platforms): **Linux x86-64** (`0.87×` Dewdrop, `1.47×` Dewdrop C down from `2.78×`), **macOS Apple M1** (`1.00×` Dewdrop, `1.28×` Dewdrop C down from `1.84×`), and **RISC-V 64 VisionFive 2** (`0.83×` Dewdrop, `1.28×` Dewdrop C down from `1.55×`).
+- **Rich diagnostics, reliability sweeps, docs/website & relicensing (`#195`, `#197`, `#198`, `#202`, `#207`, `#208`)**:
   - Added rich, specific diagnostics across both Dew and C99 frontends.
   - Resolved 130+ verified bugs across two full-codebase audit sweeps (`#197` 8x review + expanded clobber detector, `#207` 10x review with 65 verified fixes across compiler, C99, stdlib, runtime, tooling, and `dewbug`).
   - Relicensed Dewdrop to **MIT + NO CLAUDE License (`MITNC-1.0`)** (prior tagged releases remain under their original MIT terms).
-  - Refreshed the website with the Slate-Emerald elevation palette and hero flow field.
+  - Refreshed the website with the Slate-Emerald elevation palette, hero flow field, 6-column interactive benchmark visualizer (with `Dewdrop C` and Apple M1), and a 5-agent docs/website audit (`#208`).
 
 ---
 
