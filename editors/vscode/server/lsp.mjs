@@ -306,7 +306,9 @@ export function createLanguageService(dew, notify = () => {}) {
 
     let curDir = dir;
     let packageRoot = null;
+    let sawSourcesTxt = false;
     while (true) {
+      if (fs.existsSync(path.join(curDir, 'sources.txt'))) sawSourcesTxt = true;
       const listed = readSourcesManifest(curDir, resolvedTarget);
       if (listed) {
         for (const p of listed) addPath(p);
@@ -349,7 +351,7 @@ export function createLanguageService(dew, notify = () => {}) {
       }
     }
     addPath(resolvedTarget);
-    if (!fs.existsSync(path.join(dir, 'sources.txt'))) {
+    if (!sawSourcesTxt) {
       dirCache.set(dir, { uris, uriSet: seen, scannedAt: now, fromManifest: false });
     }
     return uris;

@@ -39,14 +39,15 @@ def check_zero_dd_copy(compiler: Path) -> int:
     if not objdump:
         raise AssertionError("Neither llvm-objdump nor objdump found on PATH")
     dis = subprocess.check_output([objdump, "-d", str(compiler)], text=True)
-    sym_re = re.compile(r"^[0-9a-fA-F]+\s+<([^>.][^>]*)>:$", re.M)
-    symbols = set(sym_re.findall(dis))
-    if not symbols or not ({"main", "_start", "dw_main"} & symbols or any(s.startswith("dw_") for s in symbols)):
+    sym_re = re.compile(r"^[0-9a-fA-F]+\s+<?([^>.\s][^>:\s]*)>?:$", re.M)
+    raw_symbols = set(sym_re.findall(dis))
+    norm_symbols = {s[1:] if s.startswith("_") else s for s in raw_symbols}
+    if not raw_symbols or not ({"main", "start", "dw_main"} & norm_symbols or any(s.startswith("dw_") for s in norm_symbols)):
         raise AssertionError(
             f"Cannot audit dd_copy calls in {compiler}: binary appears stripped or lacks function symbols "
-            f"(found {len(symbols)} non-section symbol(s)); pass an unstripped compiler binary"
+            f"(found {len(raw_symbols)} non-section symbol(s)); pass an unstripped compiler binary"
         )
-    call_re = re.compile(r"\b(?:callq?|bl|jal|jalr)\b.*<(?:__wrap_|__real_)?dd_copy>")
+    call_re = re.compile(r"\b(?:callq?|bl|jal|jalr)\b.*<?(?:_|__wrap_|__real_)?dd_copy>?")
     hits = [line.strip() for line in dis.splitlines() if call_re.search(line)]
     if hits:
         sample = "\n  ".join(hits[:10])

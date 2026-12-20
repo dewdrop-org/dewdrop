@@ -218,19 +218,11 @@ with tarfile.open(archive_path, "r:gz") as tf:
             parts = pathlib.PurePosixPath(name.replace("\\", "/")).parts
             if ".." in parts:
                 raise SystemExit(f"Unsafe tar member traversal: {name!r}")
-            if not (m.isfile() or m.isdir() or m.issym() or m.islnk()):
-                raise SystemExit(f"Unsafe special tar member: {name!r}")
+            if not (m.isfile() or m.isdir()):
+                raise SystemExit(f"Unsafe non-file tar member: {name!r}")
             target = os.path.realpath(os.path.join(dest_real, name))
             if os.path.commonpath([dest_real, target]) != dest_real:
                 raise SystemExit(f"Tar member escapes destination: {name!r}")
-            if m.issym() or m.islnk():
-                link = m.linkname
-                if not link or os.path.isabs(link) or link.startswith("\\"):
-                    raise SystemExit(f"Unsafe tar link target: {name!r} -> {link!r}")
-                base = os.path.dirname(target) if m.issym() else dest_real
-                link_target = os.path.realpath(os.path.join(base, link))
-                if os.path.commonpath([dest_real, link_target]) != dest_real:
-                    raise SystemExit(f"Tar link escapes destination: {name!r} -> {link!r}")
         tf.extractall(dest_dir, members=members)
 PY
             else
