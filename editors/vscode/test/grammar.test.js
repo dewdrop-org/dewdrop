@@ -947,7 +947,26 @@ async function runTests() {
       'Named Constructor snippet must not use comma-separated fields');
     assert.ok(prefixes.has('fn') && prefixes.has('rfn') && prefixes.has('struct') &&
       prefixes.has('enum') && prefixes.has('match') && prefixes.has('while') &&
-      prefixes.has('extern') && prefixes.has('test') && prefixes.has('spawn'));
+      prefixes.has('extern') && prefixes.has('test') && prefixes.has('spawn') &&
+      prefixes.has('proof') && prefixes.has('specfn') && prefixes.has('lemma') &&
+      prefixes.has('requires') && prefixes.has('returns'));
+  }
+
+  // 15. VS Code formal verification commands validation
+  {
+    const vscodeDir = path.resolve(__dirname, '..');
+    const pkg = JSON.parse(fs.readFileSync(path.join(vscodeDir, 'package.json'), 'utf8'));
+    const extSrc = fs.readFileSync(path.join(vscodeDir, 'extension.js'), 'utf8');
+    const cmds = new Set((pkg.contributes?.commands || []).map((c) => c.command));
+    for (const id of [
+      'dewdrop.proveProject',
+      'dewdrop.buildProject',
+      'dewdrop.buildProjectWithProofs',
+      'dewdrop.buildProjectOptimizeWithProofs',
+    ]) {
+      assert.ok(cmds.has(id), `package.json must contribute command ${id}`);
+      assert.ok(extSrc.includes(`'${id}'`), `extension.js must register command ${id}`);
+    }
   }
 
   console.log(
