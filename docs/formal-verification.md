@@ -1,0 +1,30 @@
+# Dewdrop Formal Verification Specification
+
+This document specifies Dew's first-class formal verification syntax, the `--prove` compilation contract, the pre-emission **Proof Tape + Verification Schedule**, the **trusted linear proof-tape checker**, and **verified compiler-fact promotion** into Dewdrop's optimizer.
+
+## 1. Core Principles
+
+1. **Single execution trigger (`--prove`):** Formal proofs execute at compile time **only** when `--prove` is passed (`dew check --prove`, `dew build --prove`, `dewdrop-dew --prove`). When `--prove` is omitted, proof statements are lex-validated and skipped with zero compile-time/RSS overhead and zero codegen impact.
+2. **First-class in-function statements (no `#` decorators, no `result` keyword):**
+   - Function header (alongside `guard`):
+     - `requires <pure Bool>`
+     - `returns(<ident> => <pure Bool>)`
+     - `decreases <pure Int|Tuple>`
+   - Loop header (top of `while` / `for` body):
+     - `invariant <pure Bool>`
+     - `decreases <pure Int|Tuple>`
+   - Inline function/proof body statements:
+     - `prove <pure Bool>`
+     - `assume <pure Bool>`
+     - `proof { ... }`
+   - Top-level proof units:
+     - `spec fn name<T>(...) -> Ret { ... }`
+     - `lemma name(...) { ... }`
+     - `proof "description" { ... }`
+   - Proof expressions: `forall(i: T in lo..hi, cond)`, `old(expr)`, `by bmc(N)` / `by split(...)`.
+3. **Zero AST & side-table extraction:** Proof statements lower directly to temporary SSA rows (`OP_PROOF_FIRST..OP_PROOF_LAST`, `630..639`) only under `--prove`, then `normalize_tape_with_debug` strips every `OP_PROOF_*` row into a parallel per-function `proof_side` side-table (`self_host/00_schema/proof_tape.dew`), keeping the executable SSA tape `OP_DEBUG`-invariant and backend-agnostic.
+4. **Trusted linear kernel (`proof_check.dew`):** Verification splits untrusted proof-schedule synthesis (`proof_schedule.dew`, `proof_abstract.dew`, `proof_induct.dew`, `proof_interp.dew`) from a small, non-recursive, $O(\text{steps})$ linear checker (`proof_check.dew`) that replays flat 4-word `PROOF_TAPE` rows `[pf_op, dst_fact, a1, a2]`. Any unclosed obligation aborts compilation before emission with exit code `4`.
+5. **Verified facts flow downstream to the optimizer:** After `proof_check` passes, verified facts are committed into Dewdrop's compiler fact tables (`GUARD_ENTRY_FACTS`, `RF_REC_*`, `proof_facts`) whenever optimization is enabled:
+   - Hoisted `requires` flow **out** to call sites as obligations and **in** to callee bodies as parameter facts.
+   - Hoisted `returns(t => ...)` flow **out** of callees onto every caller's `OP_CALL` SSA node (intervals, signed bounds, known-bits, array lengths, `ret < param.length`, enum tag & payload bounds).
+   - Verified `invariant` / `prove` / `proof` / `assume` facts feed `ssa_analysis`, `native_ssa_opt`, `vec_loop_plan`, and runtime guard/bounds/div-zero elision.
