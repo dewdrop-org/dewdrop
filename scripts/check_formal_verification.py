@@ -3,9 +3,11 @@
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -395,10 +397,203 @@ def check_negative_proofs(compiler: Path, tmp: Path) -> None:
     print(f"  [ok] negative proof cases passed ({len(cases)}/{len(cases)} exit 4 with expected diagnostics & counterexamples)")
 
 
+def check_prover_regressions(compiler: Path, tmp: Path) -> None:
+    """Verify soundness and precision regressions fixed while formally verifying self_host/."""
+    pos = tmp / "prover_regressions_pos.dew"
+    pos.write_text(
+        """
+fn min_u64(a: U64, b: U64) -> U64 {
+    returns(m => m <= a && m <= b)
+    if a < b { a } else { b }
+}
+
+fn max_u64(a: U64, b: U64) -> U64 {
+    returns(m => m >= a && m >= b)
+    if a > b { a } else { b }
+}
+
+fn classify_cse(x: U32, flag: Bool) -> Bool {
+    if x == 10u32 { return true; }
+    if x == 20u32 { return flag; }
+    let z = if flag { 1u32 } else { 2u32 };
+    z == 1u32 && x == 30u32
+}
+
+fn bounded_steps(xs: &Array<U32>) -> U32 {
+    var i = 0u32;
+    var acc = 0u32;
+    while i < 64u32 && i < xs.length {
+        invariant i <= 64u32
+        decreases 64u32 - i
+        acc = acc + xs[i];
+        i = i + 1u32;
+    }
+    acc
+}
+
+fn helper_called_eagerly(x: U32) -> U32 {
+    returns(r => r <= 15u32)
+    x & 15u32
+}
+
+lemma bmc_stripped_param_lemma(x: U32) {
+    requires x <= 15u32
+    prove helper_called_eagerly(x) == x && helper_called_eagerly(x) <= 15u32
+    by bmc(16)
+}
+
+proof "cross-block CSE const + select + min/max" {
+    prove !classify_cse(99u32, false)
+    prove classify_cse(10u32, false)
+    prove classify_cse(20u32, true)
+    prove !classify_cse(20u32, false)
+    prove classify_cse(30u32, true)
+    prove min_u64(10u64, 25u64) == 10u64
+    prove max_u64(10u64, 25u64) == 25u64
+}
+
+export fn main() -> U32 {
+    let arr: Array<U32> = [1u32, 2u32, 3u32];
+    let _ = min_u64(1u64, 2u64);
+    let _ = max_u64(1u64, 2u64);
+    let _ = classify_cse(10u32, true);
+    helper_called_eagerly(bounded_steps(&arr))
+}
+"""
+    )
+    res = subprocess.run(
+        [str(compiler), "--prove", "--target=x86_64", str(pos)],
+        cwd=ROOT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"prover regression positive suite failed (rc={res.returncode}):\n{res.stderr}")
+
+    # Negative: multi-return soundness (one valid return + one invalid return MUST fail)
+    neg_multi = tmp / "prover_neg_multi_return.dew"
+    neg_multi.write_text(
+        """
+fn bad_multi_ret(x: U32) -> U32 {
+    returns(r => r <= 10u32)
+    if x == 0u32 { return 5u32; }
+    99u32
+}
+export fn main() -> U32 { bad_multi_ret(1u32) }
+"""
+    )
+    res_m = subprocess.run(
+        [str(compiler), "--prove", "--target=x86_64", str(neg_multi)],
+        cwd=ROOT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if res_m.returncode != 4:
+        raise RuntimeError(f"multi-return soundness case expected exit 4, got {res_m.returncode}:\n{res_m.stderr}")
+
+    # Negative: BMC lemma counterexample detection on false property
+    neg_bmc = tmp / "prover_neg_bmc.dew"
+    neg_bmc.write_text(
+        """
+lemma bad_bmc(x: U32) {
+    requires x <= 10u32
+    prove x != 7u32
+    by bmc(16)
+}
+export fn main() -> U32 { 0u32 }
+"""
+    )
+    res_b = subprocess.run(
+        [str(compiler), "--prove", "--target=x86_64", str(neg_bmc)],
+        cwd=ROOT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if res_b.returncode != 4 or "[REFUTED]" not in res_b.stderr:
+        raise RuntimeError(f"BMC refutation case expected exit 4 + [REFUTED], got {res_b.returncode}:\n{res_b.stderr}")
+
+    print("  [ok] prover soundness & regression tests passed (min/max, CSE const, BMC, K-i decreases, multi-return)")
+
+
+def check_self_host_prove(compiler: Path, tmp: Path) -> None:
+    """Formally verify all 98 self_host/ compiler sources with `--prove` across x86_64 + wasm32."""
+    manifest = ROOT / "self_host/sources.txt"
+    rel_files = [
+        line.strip()
+        for line in manifest.read_text().splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    sources = [str(ROOT / "self_host" / rel) for rel in rel_files]
+
+    # Audit: zero `assume` shortcuts anywhere in self_host/
+    assume_re = re.compile(r"^\s*assume\b")
+    for rel, src_path in zip(rel_files, sources):
+        for lineno, line in enumerate(Path(src_path).read_text().splitlines(), 1):
+            if assume_re.match(line):
+                raise RuntimeError(f"forbidden `assume` shortcut in self_host/{rel}:{lineno}: {line.strip()}")
+
+    t0 = time.monotonic()
+    obj_rel = tmp / "self_host_prove_rel.o"
+    with obj_rel.open("wb") as f:
+        r_x86 = subprocess.run(
+            [str(compiler), "--opt=release", "--prove", "--target=x86_64"] + sources,
+            stdout=f,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    if r_x86.returncode != 0:
+        raise RuntimeError(f"self_host --prove --target=x86_64 failed (rc={r_x86.returncode}):\n{r_x86.stderr}")
+    dt_x86 = time.monotonic() - t0
+
+    t1 = time.monotonic()
+    r_wasm = subprocess.run(
+        [str(compiler), "--opt=release", "--prove"] + sources,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if r_wasm.returncode != 0:
+        raise RuntimeError(f"self_host --prove (wasm32) failed (rc={r_wasm.returncode}):\n{r_wasm.stderr}")
+    dt_wasm = time.monotonic() - t1
+
+    # Verify --opt=release --prove --debug-info=full emits byte-identical .text to --opt=release --prove
+    obj_dbg = tmp / "self_host_prove_dbg.o"
+    with obj_dbg.open("wb") as f:
+        r_dbg = subprocess.run(
+            [str(compiler), "--opt=release", "--prove", "--debug-info=full", "--target=x86_64"] + sources,
+            stdout=f,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    if r_dbg.returncode != 0:
+        raise RuntimeError(f"self_host --prove --debug-info=full failed (rc={r_dbg.returncode}):\n{r_dbg.stderr}")
+    run(["objcopy", "-O", "binary", "--only-section=.text", str(obj_rel), str(tmp / "sh_rel.text")])
+    run(["objcopy", "-O", "binary", "--only-section=.text", str(obj_dbg), str(tmp / "sh_dbg.text")])
+    rel_bytes = (tmp / "sh_rel.text").read_bytes()
+    dbg_bytes = (tmp / "sh_dbg.text").read_bytes()
+    if rel_bytes != dbg_bytes:
+        raise RuntimeError("self_host --prove --debug-info=full .text differs from --prove release .text!")
+
+    print(
+        f"  [ok] self_host --prove verified ({len(sources)} files, 0 assumes; "
+        f"x86_64={dt_x86:.2f}s, wasm32={dt_wasm:.2f}s, debug-info=full .text={len(rel_bytes)} bytes identical)"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
     ap.add_argument("--dew", default=str(ROOT / "build/dew"))
+    ap.add_argument("--self-host-only", action="store_true")
     args = ap.parse_args()
     compiler = Path(args.compiler).resolve()
     dew_cli = Path(args.dew).resolve()
@@ -406,10 +601,13 @@ def main() -> int:
     print(f"Running formal verification (`--prove`) checks with {compiler}")
     with tempfile.TemporaryDirectory(dir=ROOT / "build", prefix="tmp_fv_") as td:
         tmp = Path(td)
-        check_adversarial_tcb(dew_cli, tmp)
-        check_positive_and_optimizer_parity(compiler, dew_cli, tmp)
-        check_flag_off_byte_identity(compiler, tmp)
-        check_negative_proofs(compiler, tmp)
+        if not args.self_host_only:
+            check_adversarial_tcb(dew_cli, tmp)
+            check_positive_and_optimizer_parity(compiler, dew_cli, tmp)
+            check_flag_off_byte_identity(compiler, tmp)
+            check_negative_proofs(compiler, tmp)
+            check_prover_regressions(compiler, tmp)
+        check_self_host_prove(compiler, tmp)
     print("All formal verification (`--prove`) checks passed.")
     return 0
 

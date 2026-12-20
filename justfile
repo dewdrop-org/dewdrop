@@ -803,9 +803,14 @@ tape-fuzz-smoke *args: dewtapefuzz
     {{ quote(PYTHON) }} scripts/tape_fuzz_diff.py --compiler {{ quote(SELF_HOST_EXE) }} --generator build/dewtapefuzz --default-seeds 50 {{ args }}
 
 # Verify formal verification (`--prove`) end-to-end: adversarial TCB forged-proof-tape tests,
-# optimizer fact bridge (guard/bounds/conditional enum payload elision), parity, and flag-off byte-identity.
+# optimizer fact bridge (guard/bounds/conditional enum payload elision), parity, flag-off byte-identity,
+# prover soundness regressions, and full 98-file self_host/ `--prove` verification.
 check-formal-verify: dew
     {{ quote(PYTHON) }} scripts/check_formal_verification.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew
+
+# Formally verify all 98 self_host/ compiler modules with `--prove` across x86_64 and wasm32.
+check-self-host-prove: self-host
+    {{ quote(PYTHON) }} scripts/check_formal_verification.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew --self-host-only
 
 # Compile all positive fixtures/proofs/*.dew with --verify-ir --verify-clobber across all native ISAs
 # and wasm32-unknown, plus run fast indirect-recursion and guard-purity proof checks.
