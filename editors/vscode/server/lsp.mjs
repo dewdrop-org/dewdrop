@@ -224,7 +224,7 @@ export function createLanguageService(dew, notify = () => {}) {
     if (!fs.existsSync(sourcesTxt)) return null;
     try {
       const listed = [];
-      let includesTarget = checkTarget === null || dir === path.dirname(checkTarget);
+      let includesTarget = checkTarget === null;
       for (const rawLine of fs.readFileSync(sourcesTxt, 'utf8').split(/\r?\n/)) {
         const entry = rawLine.trim();
         if (!entry || entry.startsWith('#')) continue;
@@ -286,10 +286,12 @@ export function createLanguageService(dew, notify = () => {}) {
     const cachedDir = dirCache.get(dir);
     if (cachedDir && (now - cachedDir.scannedAt) < FS_CACHE_TTL_MS) {
       if (cachedDir.uriSet.has(normTarget)) return cachedDir.uris;
-      const uris = [...cachedDir.uris, normTarget];
-      cachedDir.uris = uris;
-      cachedDir.uriSet.add(normTarget);
-      return uris;
+      if (!cachedDir.fromManifest) {
+        const uris = [...cachedDir.uris, normTarget];
+        cachedDir.uris = uris;
+        cachedDir.uriSet.add(normTarget);
+        return uris;
+      }
     }
 
     const uris = [];
@@ -309,7 +311,7 @@ export function createLanguageService(dew, notify = () => {}) {
       if (listed) {
         for (const p of listed) addPath(p);
         addPath(resolvedTarget);
-        dirCache.set(dir, { uris, uriSet: seen, scannedAt: now });
+        dirCache.set(dir, { uris, uriSet: seen, scannedAt: now, fromManifest: true });
         return uris;
       }
       if (!packageRoot && fs.existsSync(path.join(curDir, 'dew.json'))) {
@@ -347,7 +349,9 @@ export function createLanguageService(dew, notify = () => {}) {
       }
     }
     addPath(resolvedTarget);
-    dirCache.set(dir, { uris, uriSet: seen, scannedAt: now });
+    if (!fs.existsSync(path.join(dir, 'sources.txt'))) {
+      dirCache.set(dir, { uris, uriSet: seen, scannedAt: now, fromManifest: false });
+    }
     return uris;
   }
 

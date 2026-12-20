@@ -210,15 +210,13 @@ def cmd_verify_native(arguments: list[str]) -> int:
         env = {**os.environ, "DEWLINK": str(host_dewlink.resolve())}
         stripped = plat_dir / "dewdrop-stripped"
         shutil.copy2(rv_compiler, stripped)
-        strip_res = subprocess.run([
+        _ci_run([
             "llvm-strip", "-s",
             "--remove-section=.eh_frame",
             "--remove-section=.eh_frame_hdr",
             "--remove-section=.comment",
             str(stripped),
         ])
-        if strip_res.returncode != 0:
-            print(f"warning: llvm-strip exited with {strip_res.returncode} for {stripped}; shipping unstripped", file=sys.stderr)
         tools_dir = Path("release-stage") / platform_name / "tools"
         _ci_run([
             sys.executable, str(ROOT / "scripts" / "build_release_tools.py"),
@@ -255,15 +253,13 @@ def cmd_verify_native(arguments: list[str]) -> int:
             _ci_chmod_x([raw_compiler, dew_cli, dewlink, dewtest, probe])
             compiler = plat_dir / "dewdrop-stripped"
             shutil.copy2(raw_compiler, compiler)
-            strip_res = subprocess.run([
+            _ci_run([
                 "strip", "-s", "--strip-section-headers",
                 "--remove-section=.eh_frame",
                 "--remove-section=.eh_frame_hdr",
                 "--remove-section=.comment",
                 str(compiler),
             ])
-            if strip_res.returncode != 0:
-                print(f"warning: strip exited with {strip_res.returncode} for {compiler}; shipping unstripped", file=sys.stderr)
         env = {**os.environ, "DEWLINK": str(dewlink.resolve())}
         probe_names = subprocess.check_output(
             [str(dewtest), "self-host-matrix", "execution-probes"], text=True

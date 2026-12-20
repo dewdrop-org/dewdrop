@@ -153,16 +153,22 @@ def add_native_cli(
     native_cli: Path,
     *,
     allow_missing_dewpkg: bool = False,
+    skip_names: set[str] | frozenset[str] = frozenset(),
 ) -> None:
     suffix = ".exe" if windows else ""
     cli_path = native_cli.resolve(strict=True)
-    cli_bytes = cli_path.read_bytes()
-    assert_native_executable(cli_path, cli_bytes)
-    archive.add_bytes(f"dew{suffix}", cli_bytes, 0o755)
+    cli_name = f"dew{suffix}"
+    if cli_name not in skip_names:
+        cli_bytes = cli_path.read_bytes()
+        assert_native_executable(cli_path, cli_bytes)
+        archive.add_bytes(cli_name, cli_bytes, 0o755)
 
     tool_dir = cli_path.parent
     for tool in TOOL_BINARIES:
-        cand = tool_dir / f"{tool}{suffix}"
+        tool_name = f"{tool}{suffix}"
+        if tool_name in skip_names:
+            continue
+        cand = tool_dir / tool_name
         if tool in REQUIRED_TOOLS and not cand.is_file():
             raise ValueError(f"native CLI package requires compiled binary {cand}")
         if tool == "dewpkg" and not windows and not allow_missing_dewpkg and not cand.is_file():
@@ -170,7 +176,7 @@ def add_native_cli(
         if cand.is_file():
             data = cand.read_bytes()
             assert_native_executable(cand, data)
-            archive.add_bytes(f"{tool}{suffix}", data, 0o755)
+            archive.add_bytes(tool_name, data, 0o755)
     add_runtime_and_stdlib(archive)
 
 
@@ -229,22 +235,27 @@ def package(args) -> None:
                             archive.add_bytes(extra_wasm, cand.read_bytes(), 0o644)
                     add_runtime_and_stdlib(archive)
             else:
-                add_native_cli(
-                    archive,
-                    args.windows,
-                    args.native_cli,
-                    allow_missing_dewpkg=args.allow_missing_dewpkg,
-                )
+                explicit_names: set[str] = set()
                 pkg_name = "dewpkg.exe" if args.windows else "dewpkg"
                 if args.dewpkg:
-                    pkg_bytes = args.dewpkg.read_bytes()
-                    assert_native_executable(args.dewpkg, pkg_bytes)
+                    pkg_path = args.dewpkg.resolve(strict=True)
+                    pkg_bytes = pkg_path.read_bytes()
+                    assert_native_executable(pkg_path, pkg_bytes)
                     archive.add_bytes(pkg_name, pkg_bytes, 0o755)
+                    explicit_names.add(pkg_name)
                 for extra_bin in args.extra_bin:
                     extra_path = extra_bin.resolve(strict=True)
                     extra_bytes = extra_path.read_bytes()
                     assert_native_executable(extra_path, extra_bytes)
                     archive.add_bytes(extra_path.name, extra_bytes, 0o755)
+                    explicit_names.add(extra_path.name)
+                add_native_cli(
+                    archive,
+                    args.windows,
+                    args.native_cli,
+                    allow_missing_dewpkg=args.allow_missing_dewpkg,
+                    skip_names=explicit_names,
+                )
 
         verify_archive_purity(pending, wasi=args.wasi, root_dir=root_dir)
 

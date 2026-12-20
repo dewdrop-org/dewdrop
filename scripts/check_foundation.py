@@ -152,7 +152,7 @@ def check_linux(args, compiler, self_hosted, work, arch):
     headers = run(args.readelf, "-lWd", binary, capture_output=True).stdout
     symbols = run(args.readelf, "-Ws", binary, capture_output=True).stdout
     check_freestanding(headers, symbols)
-    if arch == native_host_arch():
+    if host_platform.system() == "Linux" and arch == native_host_arch():
         launcher = ()
     else:
         emulator = shutil.which(f"qemu-{arch}-static") or shutil.which(f"qemu-{arch}")

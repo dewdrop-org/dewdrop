@@ -78,7 +78,7 @@ Environment variables:
   DEW_FROM_SOURCE=1       Build from source instead of downloading a release archive
   DEW_NO_MODIFY_PATH=1    Skip shell PATH modification
   DEW_SKIP_VERIFY=1       Skip SHA-256 checksum verification of downloaded archives
-  DEW_REPO                Override GitHub repository (default: jtenner/dewdrop)
+  DEW_REPO                Override GitHub repository (default: dewdrop-org/dewdrop)
   NO_COLOR=1              Disable ANSI color output
 EOF
 }
@@ -198,7 +198,41 @@ extract_archive() {
             if command -v tar >/dev/null 2>&1; then
                 tar -xzf "$archive_path" -C "$dest_dir"
             elif command -v python3 >/dev/null 2>&1; then
-                python3 -c 'import sys, tarfile; tarfile.open(sys.argv[1], "r:gz").extractall(sys.argv[2])' "$archive_path" "$dest_dir"
+                python3 - "$archive_path" "$dest_dir" <<'PY'
+import os
+import pathlib
+import sys
+import tarfile
+
+archive_path, dest_dir = sys.argv[1], sys.argv[2]
+dest_real = os.path.realpath(dest_dir)
+with tarfile.open(archive_path, "r:gz") as tf:
+    if hasattr(tarfile, "data_filter"):
+        tf.extractall(dest_dir, filter="data")
+    else:
+        members = tf.getmembers()
+        for m in members:
+            name = m.name
+            if not name or os.path.isabs(name) or name.startswith("\\"):
+                raise SystemExit(f"Unsafe tar member path: {name!r}")
+            parts = pathlib.PurePosixPath(name.replace("\\", "/")).parts
+            if ".." in parts:
+                raise SystemExit(f"Unsafe tar member traversal: {name!r}")
+            if not (m.isfile() or m.isdir() or m.issym() or m.islnk()):
+                raise SystemExit(f"Unsafe special tar member: {name!r}")
+            target = os.path.realpath(os.path.join(dest_real, name))
+            if os.path.commonpath([dest_real, target]) != dest_real:
+                raise SystemExit(f"Tar member escapes destination: {name!r}")
+            if m.issym() or m.islnk():
+                link = m.linkname
+                if not link or os.path.isabs(link) or link.startswith("\\"):
+                    raise SystemExit(f"Unsafe tar link target: {name!r} -> {link!r}")
+                base = os.path.dirname(target) if m.issym() else dest_real
+                link_target = os.path.realpath(os.path.join(base, link))
+                if os.path.commonpath([dest_real, link_target]) != dest_real:
+                    raise SystemExit(f"Tar link escapes destination: {name!r} -> {link!r}")
+        tf.extractall(dest_dir, members=members)
+PY
             else
                 fail "Could not extract .tar.gz archive: install tar or python3 and retry."
             fi
@@ -256,9 +290,11 @@ resolve_release_asset() {
     ASSET_URL=""
     ASSET_NAME=""
     for candidate in "dewdrop-${PLATFORM}.tar.gz" "dewdrop-${PLATFORM}.zip"; do
+        cand_re="$(printf '%s' "$candidate" | sed 's/\./\\./g')"
         found="$(printf '%s\n' "$release_json" \
-            | grep -oE "https://github\\.com/[^/]+/[^/]+/releases/download/[^\"]+/${candidate}" \
+            | grep -oE "https://github\\.com/[^/]+/[^/]+/releases/download/[^\"]+/${cand_re}\"" \
             | head -n 1 || true)"
+        found="${found%\"}"
         if [ -n "$found" ]; then
             ASSET_URL="$found"
             ASSET_NAME="$candidate"
@@ -267,19 +303,22 @@ resolve_release_asset() {
     done
 
     if [ -z "$ASSET_URL" ] && [ "$PLATFORM" = "linux-x86_64" ]; then
-        ASSET_URL="$(printf '%s\n' "$release_json" \
-            | grep -oE "https://github\\.com/[^/]+/[^/]+/releases/download/[^\"]+/dewdrop-linux-x86_64-stripped\\.zip" \
+        found="$(printf '%s\n' "$release_json" \
+            | grep -oE "https://github\\.com/[^/]+/[^/]+/releases/download/[^\"]+/dewdrop-linux-x86_64-stripped\\.zip\"" \
             | head -n 1 || true)"
+        ASSET_URL="${found%\"}"
         [ -n "$ASSET_URL" ] && ASSET_NAME="dewdrop-linux-x86_64-stripped.zip"
     fi
 
     [ -n "$ASSET_URL" ] || return 1
     CHECKSUM_URL="$(printf '%s\n' "$release_json" \
-        | grep -oF "${ASSET_URL}.sha256" \
+        | grep -oF "${ASSET_URL}.sha256\"" \
         | head -n 1 || true)"
+    CHECKSUM_URL="${CHECKSUM_URL%\"}"
     SHA256SUMS_URL="$(printf '%s\n' "$release_json" \
-        | grep -oE "https://github\\.com/[^/]+/[^/]+/releases/download/[^\"]+/SHA256SUMS\\.txt" \
+        | grep -oE "https://github\\.com/[^/]+/[^/]+/releases/download/[^\"]+/SHA256SUMS\\.txt\"" \
         | head -n 1 || true)"
+    SHA256SUMS_URL="${SHA256SUMS_URL%\"}"
     return 0
 }
 
@@ -309,7 +348,7 @@ install_from_source() {
             ;;
         *)
             (cd "$repo_dir" && SELF_HOST_PLATFORM="$PLATFORM" just dewlink dew dewtest dewbench dewdis)
-            (cd "$repo_dir" && build/dew build --no-auto-stdlib -o build/dewfmt @tooling/fmt/sources_portable.txt)
+            (cd "$repo_dir" && build/dew build --no-auto-stdlib --target="${PLATFORM_ARCH}" --os="${PLATFORM_OS}" -o build/dewfmt @tooling/fmt/sources_portable.txt)
             (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out" --native-cli build/dew --allow-missing-dewpkg --root-dir "dewdrop-${PLATFORM}")
             ;;
     esac
@@ -372,7 +411,7 @@ cleanup() {
     rm -rf "$TMP_DIR"
     [ -n "$transaction" ] || return 0
     if [ "$committed" = 0 ]; then
-        if [ "$swapping" = 1 ] && [ ! -e "$stage_dir" ] && [ -e "$DEW_INSTALL_DIR" ]; then
+        if [ "$swapping" = 1 ] && [ ! -e "$stage_dir" ] && { [ -e "$DEW_INSTALL_DIR" ] || [ -L "$DEW_INSTALL_DIR" ]; }; then
             mv "$DEW_INSTALL_DIR" "$transaction/rejected" || return 1
         fi
         if [ -e "$transaction/previous" ] || [ -L "$transaction/previous" ]; then
@@ -451,7 +490,11 @@ configure_path() {
     esac
 
     mkdir -p "$(dirname "$rc_file")"
-    if [ -f "$rc_file" ] && { grep -F -- "$path_line" "$rc_file" >/dev/null 2>&1 || grep -F -- "$DEW_INSTALL_DIR" "$rc_file" >/dev/null 2>&1; }; then
+    dir_re="$(printf '%s' "$DEW_INSTALL_DIR" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
+    if [ -f "$rc_file" ] && {
+        grep -Fx -- "$path_line" "$rc_file" >/dev/null 2>&1 \
+            || grep -v '^[[:space:]]*#' "$rc_file" | grep -qE "(^|[=[:space:]:\"'])${dir_re}([\":'[:space:]]|$)"
+    }; then
         ok "PATH entry already present in ${rc_file}"
     else
         {

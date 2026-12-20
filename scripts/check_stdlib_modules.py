@@ -148,7 +148,7 @@ def main():
                         run((compiler, f"--target={target}", source, *library_sources(name)), stdout=artifact)
                 from native_link import dewlink_command
                 run(dewlink_command("linux-x86_64", obj, native, "--compiler", compiler))
-                run((sys.executable, ROOT / "scripts/link_wasm.py", wasm_obj, command, *link_flags))
+                run((sys.executable, ROOT / "scripts/link_wasm.py", wasm_obj, command, "--runtime-dew", compiler, *link_flags))
                 run((native,), status=status, cwd=mod_work, timeout=15)
                 run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", *wasm_flags, command), status=status, cwd=mod_work, timeout=15)
                 messages.append(f"{name}: passed on Linux x86-64 and WASI")
@@ -246,7 +246,7 @@ def main():
             linked = work / "compiler-command.wasm"
             with artifact.open("wb") as output:
                 run((compiler, "--target=wasm32-wasi", *source_files(executable=True)), stdout=output)
-            run((sys.executable, ROOT / "scripts/link_wasm.py", artifact, linked, "--compiler-host"))
+            run((sys.executable, ROOT / "scripts/link_wasm.py", artifact, linked, "--compiler-host", "--runtime-dew", compiler))
             paths = (FIXTURES / "hash.dew", *library_sources("hash"))
             expected = run((compiler, "--target=wasm32-wasi", *paths), capture_output=True).stdout
             relative = tuple(path.relative_to(ROOT) for path in paths)

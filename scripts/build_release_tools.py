@@ -39,7 +39,8 @@ def read_manifest(rel_path: str) -> list[Path]:
 def strip_elf(binary: Path, *, cross: bool) -> None:
     strip = shutil.which("llvm-strip") if cross else (shutil.which("strip") or shutil.which("llvm-strip"))
     if not strip:
-        return
+        tool = "llvm-strip" if cross else "strip or llvm-strip"
+        raise RuntimeError(f"cannot strip release binary {binary}: {tool} not found on PATH")
     args = [
         strip, "-s",
         "--remove-section=.eh_frame",
@@ -49,7 +50,7 @@ def strip_elf(binary: Path, *, cross: bool) -> None:
     if "llvm-strip" not in Path(strip).name:
         args.append("--strip-section-headers")
     args.append(str(binary))
-    subprocess.run(args, check=False)
+    subprocess.run(args, check=True)
 
 
 def build_linux_tools(
