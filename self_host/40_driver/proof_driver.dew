@@ -46,14 +46,14 @@ fn pdrv_verify_returns(
         r = r + TAPE_STRIDE;
     }
     let ob: Array<U32> = [0, 0, 0, 0];
+    let r_abs: Array<U32> = [];
+    let r_rels: Array<U32> = [];
     var saw_any = false;
     var row = TAPE_FIRST_ROW;
     while row < tape.length {
         if tape[row] == OP_RETURN {
             saw_any = true;
             let rval = tape[row + 1];
-            let r_abs: Array<U32> = [];
-            let r_rels: Array<U32> = [];
             pind_copy_words(&r_abs, abs_buf);
             pind_copy_words(&r_rels, rels);
             pind_refine_for_row(tape, TAPE_FIRST_ROW, row, &r_abs, &r_rels);
@@ -66,8 +66,12 @@ fn pdrv_verify_returns(
     }
     if tail_ret >= TAPE_FIRST_ROW && tail_ret < tape.length {
         saw_any = true;
+        pind_copy_words(&r_abs, abs_buf);
+        pind_copy_words(&r_rels, rels);
+        pind_refine_for_row(tape, TAPE_FIRST_ROW, tail_ret, &r_abs, &r_rels);
+        pabs_propagate_range(tape, &r_abs, &r_rels, TAPE_FIRST_ROW, tail_ret);
         param_rows[PSIDE_RET_BINDER_ORD] = tail_ret;
-        let v = pabs_eval_mini(pside, rec, abs_buf, rels, &param_rows, &ob);
+        let v = pabs_eval_mini(pside, rec, &r_abs, &r_rels, &param_rows, &ob);
         if v != PVERDICT_PROVEN { return v; }
     }
     if !saw_any { return PVERDICT_UNDECIDED; }
@@ -111,6 +115,8 @@ fn pdrv_check_call_requires(
     let call_args: Array<U32> = [];
     let call_pr: Array<U32> = [];
     let ob: Array<U32> = [0, 0, 0, 0];
+    let c_abs: Array<U32> = [];
+    let c_rels: Array<U32> = [];
     var row = TAPE_FIRST_ROW;
     while row < tape.length {
         if tape[row] == OP_CALL {
@@ -124,8 +130,6 @@ fn pdrv_check_call_requires(
                     call_pr[ai] = call_args[ai];
                     ai = ai + 1;
                 }
-                let c_abs: Array<U32> = [];
-                let c_rels: Array<U32> = [];
                 pind_copy_words(&c_abs, abs_buf);
                 pind_copy_words(&c_rels, rels);
                 pind_refine_for_row(tape, TAPE_FIRST_ROW, row, &c_abs, &c_rels);
@@ -216,6 +220,8 @@ fn pdrv_verify_function(module: Words, fn_row: U32) -> U32 {
         let ob_bounds: Array<U32> = [0, 0, 0, 0];
         let pbounds: Array<U32> = [];
         let cex: Array<U32> = [];
+        let p_abs: Array<U32> = [];
+        let p_rels: Array<U32> = [];
         let arity = module[fn_row + MOD_FN_ARITY];
         pdrv_collect_param_bounds(&abs_buf, &param_rows, arity, &pbounds);
 
@@ -277,8 +283,6 @@ fn pdrv_verify_function(module: Words, fn_row: U32) -> U32 {
                 let _ = pf_emit(&ptape, PF_POST_JOIN, fid, U32_MAX, U32_MAX);
                 let _ = pf_emit(&ptape, PF_DISCHARGE, ob_id, fid, U32_MAX);
             } else if ob_k == POB_PROVE {
-                let p_abs: Array<U32> = [];
-                let p_rels: Array<U32> = [];
                 pind_copy_words(&p_abs, &abs_buf);
                 pind_copy_words(&p_rels, &rels);
                 if anchor >= TAPE_FIRST_ROW && anchor < tape.length {
@@ -335,68 +339,188 @@ fn pdrv_verify_function(module: Words, fn_row: U32) -> U32 {
     0
 }
 
+fn pdrv_pside_has_requires(module: Words, fn_row: U32, scratch: Words) -> Bool {
+    if !proof_side_load(module, fn_row, scratch) || scratch.length < PSIDE_HDR_WORDS { return false; }
+    var rec = PSIDE_HDR_WORDS;
+    while rec + PSIDE_REC_STRIDE <= scratch.length {
+        if scratch[rec + 1] == POB_REQUIRES { return true; }
+        rec = rec + PSIDE_REC_STRIDE + scratch[rec + 6];
+    }
+    false
+}
+
+fn pdrv_map_lookup(ht_keys: Words, ht_vals: Words, key: U32) -> U32 {
+    if ht_keys.length == 0 { return U32_MAX; }
+    let mask = ht_keys.length - 1;
+    var slot = proof_side_hash(key) & mask;
+    var probes = 0u32;
+    while probes < ht_keys.length {
+        let k = ht_keys[slot];
+        if k == 0 { return U32_MAX; }
+        if k == key { return ht_vals[slot]; }
+        slot = (slot + 1) & mask;
+        probes = probes + 1;
+    }
+    U32_MAX
+}
+
 fn run_formal_proofs(module: Words, end: U32) -> U32 {
     if !proof_enabled(module) { return 0; }
     let work: Array<U32> = [];
     let units: Array<U32> = [];
+    let scratch_ps: Array<U32> = [];
+
+    // Pass 1: Build O(1) lookup set of functions that have `POB_REQUIRES`
     var row = 2u32;
+    var n_fns = 0u32;
     while row < end {
         if module[row + MOD_FN_KIND] < MOD_KIND_EXTERN && module[row + MOD_FN_BODY_STORE] != 0 {
-            let rk = proof_fn_registry_kind(module, row);
-            if rk == POB_PROOF_UNIT { units.push(row); }
-            else if rk != POB_SPEC_FN { work.push(row); }
+            n_fns = n_fns + 1;
         }
         row = row + MOD_FN_STRIDE;
     }
-    let done: Array<U32> = [];
-    append_zero_words(&done, work.length);
-    var remaining = work.length;
-    var pass = 0u32;
-    while remaining > 0 && pass <= work.length {
-        var progressed = false;
-        var i = 0u32;
-        while i < work.length {
-            if done[i] == 0 {
-                let fn_row = work[i];
-                var ready = true;
-                var edge = module[fn_row + MOD_FN_CALLS_HEAD];
-                while edge != 0 {
-                    let callee = module[edge];
-                    if callee != fn_row {
-                        var j = 0u32;
-                        while j < work.length {
-                            if work[j] == callee && done[j] == 0 { ready = false; break; }
-                            j = j + 1;
+    var req_cap = 64u32;
+    while req_cap < (n_fns << 2) { req_cap = req_cap << 1; }
+    let req_keys: Array<U32> = [];
+    let req_vals: Array<U32> = [];
+    append_zero_words(&req_keys, req_cap);
+    append_zero_words(&req_vals, req_cap);
+    let req_mask = req_cap - 1;
+
+    row = 2u32;
+    while row < end {
+        if module[row + MOD_FN_KIND] < MOD_KIND_EXTERN && module[row + MOD_FN_BODY_STORE] != 0 {
+            if pdrv_pside_has_requires(module, row, &scratch_ps) {
+                var sl = proof_side_hash(row) & req_mask;
+                while req_keys[sl] != 0 { sl = (sl + 1) & req_mask; }
+                req_keys[sl] = row;
+                req_vals[sl] = 1;
+            }
+        }
+        row = row + MOD_FN_STRIDE;
+    }
+
+    // Pass 2: Collect ONLY functions that need verification:
+    //   - proof units / lemmas (`units`),
+    //   - functions with their own `proof_side` obligations, OR
+    //   - functions that call at least one callee with `POB_REQUIRES`.
+    row = 2u32;
+    while row < end {
+        if module[row + MOD_FN_KIND] < MOD_KIND_EXTERN && module[row + MOD_FN_BODY_STORE] != 0 {
+            let rk = proof_fn_registry_kind(module, row);
+            if rk == POB_PROOF_UNIT {
+                units.push(row);
+            } else if rk != POB_SPEC_FN {
+                var needed = proof_side_has(module, row);
+                if !needed {
+                    var edge = module[row + MOD_FN_CALLS_HEAD];
+                    while edge != 0 {
+                        if pdrv_map_lookup(&req_keys, &req_vals, module[edge]) != U32_MAX {
+                            needed = true;
+                            break;
                         }
+                        edge = module[edge + 1];
                     }
-                    if !ready { break; }
-                    edge = module[edge + 1];
                 }
-                if ready {
-                    let st = pdrv_verify_function(module, fn_row);
-                    if st != 0 { return st; }
-                    done[i] = 1;
-                    remaining = remaining - 1;
-                    progressed = true;
+                if needed { work.push(row); }
+            }
+        }
+        row = row + MOD_FN_STRIDE;
+    }
+
+    // Pass 3: O(N + E) bottom-up topological verification (callees before callers)
+    let n_work = work.length;
+    if n_work != 0 {
+        var wcap = 64u32;
+        while wcap < (n_work << 2) { wcap = wcap << 1; }
+        let w_keys: Array<U32> = [];
+        let w_vals: Array<U32> = [];
+        append_zero_words(&w_keys, wcap);
+        append_zero_words(&w_vals, wcap);
+        let wmask = wcap - 1;
+        var i = 0u32;
+        while i < n_work {
+            var sl = proof_side_hash(work[i]) & wmask;
+            while w_keys[sl] != 0 { sl = (sl + 1) & wmask; }
+            w_keys[sl] = work[i];
+            w_vals[sl] = i;
+            i = i + 1;
+        }
+
+        // Build reverse adjacency (callee -> callers) and dependency counts (unverified callees per fn)
+        let deps: Array<U32> = [];
+        let rev_head: Array<U32> = [];
+        let rev_caller: Array<U32> = [];
+        let rev_next: Array<U32> = [];
+        append_zero_words(&deps, n_work);
+        append_zero_words(&rev_head, n_work);
+        rev_caller.push(0); // 1-based node pool (0 = null)
+        rev_next.push(0);
+
+        i = 0;
+        while i < n_work {
+            let fn_row = work[i];
+            var edge = module[fn_row + MOD_FN_CALLS_HEAD];
+            while edge != 0 {
+                let callee = module[edge];
+                if callee != fn_row {
+                    let cidx = pdrv_map_lookup(&w_keys, &w_vals, callee);
+                    if cidx != U32_MAX {
+                        deps[i] = deps[i] + 1;
+                        let nid = rev_caller.length;
+                        rev_caller.push(i);
+                        rev_next.push(rev_head[cidx]);
+                        rev_head[cidx] = nid;
+                    }
                 }
+                edge = module[edge + 1];
             }
             i = i + 1;
         }
-        if !progressed {
-            var i2 = 0u32;
-            while i2 < work.length {
-                if done[i2] == 0 {
-                    let st = pdrv_verify_function(module, work[i2]);
-                    if st != 0 { return st; }
-                    done[i2] = 1;
-                    remaining = remaining - 1;
-                    break;
+
+        let done: Array<U32> = [];
+        append_zero_words(&done, n_work);
+        let queue: Array<U32> = [];
+        i = 0;
+        while i < n_work {
+            if deps[i] == 0 { queue.push(i); }
+            i = i + 1;
+        }
+
+        var remaining = n_work;
+        var qhead = 0u32;
+        var scan_cycle = 0u32;
+        while remaining > 0 {
+            var cur = U32_MAX;
+            while qhead < queue.length {
+                let cand = queue[qhead];
+                qhead = qhead + 1;
+                if done[cand] == 0 { cur = cand; break; }
+            }
+            if cur == U32_MAX {
+                // Mutual-recursion cycle breaker
+                while scan_cycle < n_work {
+                    if done[scan_cycle] == 0 { cur = scan_cycle; break; }
+                    scan_cycle = scan_cycle + 1;
                 }
-                i2 = i2 + 1;
+            }
+            if cur == U32_MAX { break; }
+            let st = pdrv_verify_function(module, work[cur]);
+            if st != 0 { return st; }
+            done[cur] = 1;
+            remaining = remaining - 1;
+            var rn = rev_head[cur];
+            while rn != 0 {
+                let caller_idx = rev_caller[rn];
+                if done[caller_idx] == 0 && deps[caller_idx] > 0 {
+                    deps[caller_idx] = deps[caller_idx] - 1;
+                    if deps[caller_idx] == 0 { queue.push(caller_idx); }
+                }
+                rn = rev_next[rn];
             }
         }
-        pass = pass + 1;
     }
+
     var ui = 0u32;
     while ui < units.length {
         let st = pdrv_verify_function(module, units[ui]);
