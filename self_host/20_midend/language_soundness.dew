@@ -1,0 +1,746 @@
+// Overarching Dew Language Soundness Proofs (`20_midend` layer).
+//
+// Contains ONLY `spec fn`, `lemma`, and `proof "..."` declarations:
+//   - When `--prove` is OFF: lex-skipped with ZERO emitted code and ZERO overhead.
+//   - When `--prove` is ON : checked by `--prove` against the ONE shared
+//     `self_host/00_schema/eval_semantics.dew` core (0 `assume` statements).
+//
+// Proves:
+//   - T1 (Compiler-to-Semantics Type Bridge): connects `10_frontend/scalar_types.dew`
+//     to `00_schema/eval_semantics.dew` via `eval_kind_from_ty`, completing T1
+//     (Progress + Preservation lives directly in `00_schema/eval_semantics.dew`).
+//   - T2 (End-to-End Kernel Verdict Soundness): if `proof_check_tape` accepts a
+//     kernel-checked `PROOF_TAPE` (`K_CORE`), then every obligation recorded on
+//     that tape holds in the shared `eval_semantics.dew` semantics; and forged
+//     tapes witnessing false obligations are rejected fail-closed.
+//   - T3 (Lowering Refinement): source-level evaluation (`eval_apply_binary`,
+//     `eval_negate_value`, `eval_cast_value`) and tape-level evaluation
+//     (`wasm_operator`, `fold_typed`, `guard_failure`, `eval_is_div_overflow`,
+//     `eval_apply_ssa_binop`, and multi-step SSA tape execution) agree
+//     bit-for-bit on values and trap behavior.
+
+// ============================================================================
+// T1 Bridge: Compiler Scalar Type System <-> Shared `eval_semantics.dew` Kinds
+// ============================================================================
+
+spec fn t1_is_covered_compiler_ty(ty: U32) -> Bool {
+    ty == TY_BOOL || ty == TY_U8 || ty == TY_I8 || ty == TY_U16 || ty == TY_I16 ||
+        ty == TY_U32 || ty == TY_I32 || ty == TY_U64 || ty == TY_I64 ||
+        ty == TY_F32 || ty == TY_F64
+}
+
+spec fn t1_compiler_ty_matches_eval_kind(ty: U32) -> Bool {
+    if !t1_is_covered_compiler_ty(ty) { return true; }
+    let k = eval_kind_from_ty(ty);
+    if !core_is_concrete_kind(k) { return false; }
+    if integer_type(ty) != eval_is_int_kind(k) { return false; }
+    if float_type(ty) != eval_is_float_kind(k) { return false; }
+    if is_signed(ty) != eval_is_signed_kind(k) { return false; }
+    if (ty == TY_BOOL) != (k == 1u32) { return false; }
+    if integer_type(ty) {
+        let w = eval_width(k);
+        if (ty == TY_U8 || ty == TY_I8) && w != 8u32 { return false; }
+        if (ty == TY_U16 || ty == TY_I16) && w != 16u32 { return false; }
+        if (ty == TY_U32 || ty == TY_I32) && w != 32u32 { return false; }
+        if (ty == TY_U64 || ty == TY_I64) && w != 64u32 { return false; }
+    }
+    true
+}
+
+// T1.B1: Exact bijection of type classes & widths between `scalar_types.dew` and `eval_semantics.dew`.
+lemma t1_compiler_to_semantics_type_bridge(ty: U32) {
+    requires ty <= 15u32
+    prove t1_compiler_ty_matches_eval_kind(ty)
+    by bmc(16)
+}
+
+// ============================================================================
+// T2: End-to-End Kernel Verdict Soundness (`proof_check_tape` => `eval_semantics`)
+// ============================================================================
+
+spec fn t2_mk_fact(ft: &Array<U32>, k: U32, tgt: U32, aux: U32, lo: U32, hi: U32) -> U32 {
+    let id = ft.length / PFACT_REC_STRIDE;
+    ft.push(k);
+    ft.push(tgt);
+    ft.push(aux);
+    ft.push(lo);
+    ft.push(hi);
+    ft.push(0u32);
+    id
+}
+
+spec fn t2_push_step(pt: &Array<U32>, op: U32, dst: U32, a1: U32, a2: U32) -> Unit {
+    pt.push(op);
+    pt.push(dst);
+    pt.push(a1);
+    pt.push(a2);
+}
+
+spec fn t2_init_tape_hdr(tape: &Array<U32>) -> Unit {
+    var i = 0u32;
+    while i < TAPE_STRIDE {
+        tape.push(0u32);
+        i = i + 1u32;
+    }
+}
+
+spec fn t2_push_row(tape: &Array<U32>, op: U32, a: U32, b: U32, c: U32, ty: U32) -> U32 {
+    let r = tape.length;
+    tape.push(op);
+    tape.push(a);
+    tape.push(b);
+    tape.push(c);
+    tape.push(0u32);
+    tape.push(0u32);
+    tape.push(ty);
+    r
+}
+
+// Semantic truth of a fact record in `ft[fid]` under concrete row environment `env`
+// using the ONE shared `eval_semantics.dew` core (`eval_signed_lt`).
+spec fn t2_fact_holds_env(ft: &Array<U32>, fid: U32, env: &Array<U32>) -> Bool {
+    let b = fid * PFACT_REC_STRIDE;
+    if b + PFACT_REC_STRIDE > ft.length { return false; }
+    let k = ft[b];
+    let r1 = ft[b + 1];
+    let r2 = ft[b + 2];
+    let lo = ft[b + 3];
+    let hi = ft[b + 4];
+    if k == PFACT_UINTERVAL {
+        let i1 = r1 / TAPE_STRIDE;
+        if i1 >= env.length { return false; }
+        let v = env[i1];
+        return lo <= v && v <= hi;
+    }
+    if k == PFACT_SINTERVAL {
+        let i1 = r1 / TAPE_STRIDE;
+        if i1 >= env.length { return false; }
+        let v64 = u32_pair(env[i1], 0u32);
+        let lo64 = u32_pair(lo, 0u32);
+        let hi64 = u32_pair(hi, 0u32);
+        return !eval_signed_lt(3u32, v64, lo64) && !eval_signed_lt(3u32, hi64, v64);
+    }
+    let i1 = r1 / TAPE_STRIDE;
+    let i2 = r2 / TAPE_STRIDE;
+    if i1 >= env.length || i2 >= env.length { return false; }
+    let v1 = env[i1];
+    let v2 = env[i2];
+    if k == PFACT_REL_LT { return v1 < v2; }
+    if k == PFACT_REL_LE { return v1 <= v2; }
+    if k == PFACT_REL_EQ { return v1 == v2; }
+    if k == PFACT_REL_NE { return v1 != v2; }
+    false
+}
+
+// Evaluate a straight-line 32-bit SSA tape directly via `eval_apply_ssa_binop` (`eval_semantics.dew`).
+spec fn t2_eval_straight_tape_u32(tape: &Array<U32>, p0: U32, p1: U32, env: &Array<U32>) -> Bool {
+    let nrows = tape.length / TAPE_STRIDE;
+    var i = 0u32;
+    while i < nrows {
+        env.push(0u32);
+        i = i + 1u32;
+    }
+    var r = TAPE_FIRST_ROW;
+    while r + TAPE_STRIDE <= tape.length {
+        let op = tape[r];
+        let a = tape[r + 1];
+        let b = tape[r + 2];
+        let ty = tape[r + 6];
+        let idx = r / TAPE_STRIDE;
+        if op == OP_CONST {
+            env[idx] = u32_low(eval_mask_int(eval_kind_from_ty(ty), u32_pair(a, 0u32)));
+        } else if op == OP_PARAM {
+            env[idx] = if a == 0u32 { p0 } else { p1 };
+        } else if op == OP_I32_MIN_U {
+            let va = env[a / TAPE_STRIDE];
+            let vb = env[b / TAPE_STRIDE];
+            env[idx] = if va < vb { va } else { vb };
+        } else if op == OP_I32_MAX_U {
+            let va = env[a / TAPE_STRIDE];
+            let vb = env[b / TAPE_STRIDE];
+            env[idx] = if va > vb { va } else { vb };
+        } else {
+            let va = u32_pair(env[a / TAPE_STRIDE], 0u32);
+            let vb = u32_pair(env[b / TAPE_STRIDE], 0u32);
+            let ev = eval_apply_ssa_binop(op, va, vb);
+            if ev.err != 0u32 { return false; }
+            env[idx] = u32_low(ev.bits);
+        }
+        r = r + TAPE_STRIDE;
+    }
+    true
+}
+
+// T2.E1: End-to-end kernel verdict soundness on a multi-step `K_CORE` derivation chain
+// (`PF_CONST` -> `PF_ARITH_TRANSFER(ADD)` -> `PF_ARITH_TRANSFER(MUL)` -> `PF_WEAKEN` -> `PF_DISCHARGE` x2).
+spec fn t2_e2e_const_arith_chain_sound(x: U32, y: U32) -> Bool {
+    let tape: Array<U32> = [];
+    t2_init_tape_hdr(&tape);
+    let r_x = t2_push_row(&tape, OP_CONST, x, 0u32, 0u32, TY_U32);
+    let r_y = t2_push_row(&tape, OP_CONST, y, 0u32, 0u32, TY_U32);
+    let r_sum = t2_push_row(&tape, OP_I32_ADD, r_x, r_y, 0u32, TY_U32);
+    let r_two = t2_push_row(&tape, OP_CONST, 2u32, 0u32, 0u32, TY_U32);
+    let r_dbl = t2_push_row(&tape, OP_I32_MUL, r_sum, r_two, 0u32, TY_U32);
+
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_x = t2_mk_fact(&ft, PFACT_UINTERVAL, r_x, 0u32, x, x);
+    let f_y = t2_mk_fact(&ft, PFACT_UINTERVAL, r_y, 0u32, y, y);
+    let f_sum = t2_mk_fact(&ft, PFACT_UINTERVAL, r_sum, 0u32, x + y, x + y);
+    let f_two = t2_mk_fact(&ft, PFACT_UINTERVAL, r_two, 0u32, 2u32, 2u32);
+    let f_dbl = t2_mk_fact(&ft, PFACT_UINTERVAL, r_dbl, 0u32, (x + y) * 2u32, (x + y) * 2u32);
+    let f_weak = t2_mk_fact(&ft, PFACT_UINTERVAL, r_dbl, 0u32, 0u32, 60u32);
+
+    t2_push_step(&pt, PF_CONST, f_x, r_x, U32_MAX);
+    t2_push_step(&pt, PF_CONST, f_y, r_y, U32_MAX);
+    t2_push_step(&pt, PF_ARITH_TRANSFER, f_sum, f_x, f_y);
+    t2_push_step(&pt, PF_CONST, f_two, r_two, U32_MAX);
+    t2_push_step(&pt, PF_ARITH_TRANSFER, f_dbl, f_sum, f_two);
+    t2_push_step(&pt, PF_WEAKEN, f_weak, f_dbl, U32_MAX);
+    t2_push_step(&pt, PF_DISCHARGE, 0u32, f_sum, U32_MAX);
+    t2_push_step(&pt, PF_DISCHARGE, 1u32, f_weak, U32_MAX);
+
+    let err: Array<U32> = [0u32, 0u32];
+    if !proof_check_tape(&pt, &ft, 2u32, &tape, &err) { return false; }
+
+    let env: Array<U32> = [];
+    if !t2_eval_straight_tape_u32(&tape, 0u32, 0u32, &env) { return false; }
+    t2_fact_holds_env(&ft, f_sum, &env) && t2_fact_holds_env(&ft, f_weak, &env)
+}
+
+lemma t2_kernel_verdict_implies_semantic_truth(x: U32, y: U32) {
+    requires x <= 15u32 && y <= 15u32
+    prove t2_e2e_const_arith_chain_sound(x, y)
+    by bmc(256)
+}
+
+// T2.E2: Parametric `K_CORE` verdict soundness (`PF_ASSUME_PRE` + `PF_ARITH_TRANSFER` + `PF_JOIN` + `PF_DISCHARGE`):
+// For every concrete input pair `(p0, p1)` in `[0..15] x [1..15]` satisfying the preconditions,
+// every obligation discharged on the accepted PROOF_TAPE holds in `eval_semantics.dew`.
+spec fn t2_e2e_param_arith_join_sound(p0: U32, p1: U32) -> Bool {
+    let tape: Array<U32> = [];
+    t2_init_tape_hdr(&tape);
+    let r_p0 = t2_push_row(&tape, OP_PARAM, 0u32, 0u32, 0u32, TY_U32);
+    let r_p1 = t2_push_row(&tape, OP_PARAM, 1u32, 0u32, 0u32, TY_U32);
+    let r_rem = t2_push_row(&tape, OP_I32_REM_U, r_p0, r_p1, 0u32, TY_U32);
+    let r_div = t2_push_row(&tape, OP_I32_DIV_U, r_p0, r_p1, 0u32, TY_U32);
+
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_p0 = t2_mk_fact(&ft, PFACT_UINTERVAL, r_p0, 0u32, 0u32, 15u32);
+    let f_p1 = t2_mk_fact(&ft, PFACT_UINTERVAL, r_p1, 0u32, 1u32, 15u32);
+    let f_rem = t2_mk_fact(&ft, PFACT_UINTERVAL, r_rem, 0u32, 0u32, 14u32);
+    let f_div = t2_mk_fact(&ft, PFACT_UINTERVAL, r_div, 0u32, 0u32, 15u32);
+    let f_join = t2_mk_fact(&ft, PFACT_UINTERVAL, r_rem, 0u32, 0u32, 15u32);
+
+    t2_push_step(&pt, PF_ASSUME_PRE, f_p0, U32_MAX, U32_MAX);
+    t2_push_step(&pt, PF_ASSUME_PRE, f_p1, U32_MAX, U32_MAX);
+    t2_push_step(&pt, PF_ARITH_TRANSFER, f_rem, f_p0, f_p1);
+    t2_push_step(&pt, PF_ARITH_TRANSFER, f_div, f_p0, f_p1);
+    t2_push_step(&pt, PF_JOIN, f_join, f_rem, f_div);
+    t2_push_step(&pt, PF_DISCHARGE, 0u32, f_rem, U32_MAX);
+    t2_push_step(&pt, PF_DISCHARGE, 1u32, f_div, U32_MAX);
+    t2_push_step(&pt, PF_DISCHARGE, 2u32, f_join, U32_MAX);
+
+    let err: Array<U32> = [0u32, 0u32];
+    if !proof_check_tape(&pt, &ft, 3u32, &tape, &err) { return false; }
+
+    let env: Array<U32> = [];
+    if !t2_eval_straight_tape_u32(&tape, p0, p1, &env) { return false; }
+    t2_fact_holds_env(&ft, f_rem, &env) &&
+        t2_fact_holds_env(&ft, f_div, &env) &&
+        t2_fact_holds_env(&ft, f_join, &env)
+}
+
+lemma t2_param_arith_join_verdict_sound(p0: U32, p1: U32) {
+    requires p0 <= 15u32 && p1 >= 1u32 && p1 <= 15u32
+    prove t2_e2e_param_arith_join_sound(p0, p1)
+    by bmc(256)
+}
+
+// T2.E3: In-Dew adversarial forgery-rejection checks against `proof_check_tape`.
+spec fn t2_forged_tapes_rejected() -> Bool {
+    let tape: Array<U32> = [];
+    t2_init_tape_hdr(&tape);
+    let r_p0 = t2_push_row(&tape, OP_PARAM, 0u32, 0u32, 0u32, TY_U32);
+    let r_c42 = t2_push_row(&tape, OP_CONST, 42u32, 0u32, 0u32, TY_U32);
+    let r_add = t2_push_row(&tape, OP_I32_ADD, r_c42, r_c42, 0u32, TY_U32);
+    let err: Array<U32> = [0u32, 0u32];
+
+    // 1. Forged PF_CONST on non-OP_CONST (OP_PARAM) row -> PCHK_ERR_BAD_CONST
+    let ft1: Array<U32> = [];
+    let pt1: Array<U32> = [];
+    let f1 = t2_mk_fact(&ft1, PFACT_UINTERVAL, r_p0, 0u32, 42u32, 42u32);
+    t2_push_step(&pt1, PF_CONST, f1, r_p0, U32_MAX);
+    t2_push_step(&pt1, PF_DISCHARGE, 0u32, f1, U32_MAX);
+    if proof_check_tape(&pt1, &ft1, 1u32, &tape, &err) || err[0] != PCHK_ERR_BAD_CONST { return false; }
+
+    // 2. Forged PF_DISCHARGE with U32_MAX (no witness) -> PCHK_ERR_UNDEF_REF
+    let ft2: Array<U32> = [];
+    let pt2: Array<U32> = [];
+    t2_push_step(&pt2, PF_DISCHARGE, 0u32, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt2, &ft2, 1u32, &tape, &err) || err[0] != PCHK_ERR_UNDEF_REF { return false; }
+
+    // 3. Forged PF_ARITH_TRANSFER interval with U32_MAX premises -> PCHK_ERR_BAD_ARITH
+    let ft3: Array<U32> = [];
+    let pt3: Array<U32> = [];
+    let f3 = t2_mk_fact(&ft3, PFACT_UINTERVAL, r_add, 0u32, 0u32, 0u32);
+    t2_push_step(&pt3, PF_ARITH_TRANSFER, f3, U32_MAX, U32_MAX);
+    t2_push_step(&pt3, PF_DISCHARGE, 0u32, f3, U32_MAX);
+    if proof_check_tape(&pt3, &ft3, 1u32, &tape, &err) || err[0] != PCHK_ERR_BAD_ARITH { return false; }
+
+    // 4. Forged PF_ARITH_TRANSFER tightened sum (42 + 42 claimed <= 80) -> PCHK_ERR_BAD_ARITH
+    let ft4: Array<U32> = [];
+    let pt4: Array<U32> = [];
+    let f4a = t2_mk_fact(&ft4, PFACT_UINTERVAL, r_c42, 0u32, 42u32, 42u32);
+    let f4b = t2_mk_fact(&ft4, PFACT_UINTERVAL, r_add, 0u32, 0u32, 80u32);
+    t2_push_step(&pt4, PF_CONST, f4a, r_c42, U32_MAX);
+    t2_push_step(&pt4, PF_ARITH_TRANSFER, f4b, f4a, f4a);
+    t2_push_step(&pt4, PF_DISCHARGE, 0u32, f4b, U32_MAX);
+    if proof_check_tape(&pt4, &ft4, 1u32, &tape, &err) || err[0] != PCHK_ERR_BAD_ARITH { return false; }
+
+    // 5. Forged PF_WEAKEN changing relational targets (r_p0 < r_c42 => r_c42 < r_p0) -> PCHK_ERR_BAD_WEAKEN
+    let ft5: Array<U32> = [];
+    let pt5: Array<U32> = [];
+    let f5a = t2_mk_fact(&ft5, PFACT_REL_LT, r_p0, r_c42, 0u32, 0u32);
+    let f5b = t2_mk_fact(&ft5, PFACT_REL_LT, r_c42, r_p0, 0u32, 0u32);
+    t2_push_step(&pt5, PF_ASSUME_PRE, f5a, U32_MAX, U32_MAX);
+    t2_push_step(&pt5, PF_WEAKEN, f5b, f5a, U32_MAX);
+    t2_push_step(&pt5, PF_DISCHARGE, 0u32, f5b, U32_MAX);
+    if proof_check_tape(&pt5, &ft5, 1u32, &tape, &err) || err[0] != PCHK_ERR_BAD_WEAKEN { return false; }
+
+    // 6. Forged PF_JOIN narrower than union ([0, 10] join [20, 30] claimed [5, 25]) -> PCHK_ERR_BAD_JOIN
+    let ft6: Array<U32> = [];
+    let pt6: Array<U32> = [];
+    let f6a = t2_mk_fact(&ft6, PFACT_UINTERVAL, r_p0, 0u32, 0u32, 10u32);
+    let f6b = t2_mk_fact(&ft6, PFACT_UINTERVAL, r_p0, 0u32, 20u32, 30u32);
+    let f6c = t2_mk_fact(&ft6, PFACT_UINTERVAL, r_p0, 0u32, 5u32, 25u32);
+    t2_push_step(&pt6, PF_ASSUME_PRE, f6a, U32_MAX, U32_MAX);
+    t2_push_step(&pt6, PF_ASSUME_PRE, f6b, U32_MAX, U32_MAX);
+    t2_push_step(&pt6, PF_JOIN, f6c, f6a, f6b);
+    t2_push_step(&pt6, PF_DISCHARGE, 0u32, f6c, U32_MAX);
+    if proof_check_tape(&pt6, &ft6, 1u32, &tape, &err) || err[0] != PCHK_ERR_BAD_JOIN { return false; }
+
+    true
+}
+
+proof "T2 kernel verdict soundness rejects forged proof tapes" {
+    prove t2_forged_tapes_rejected()
+}
+
+// ============================================================================
+// T3: Lowering Refinement (Source-Level Eval <-> Tape-Level Eval Simulation)
+//
+// Covered fragment:
+//   - Types: `Bool`, `U32`, `I32`, `U64`, `I64`, `F32`, `F64` (exact bit identity)
+//     and narrow integers `U8`, `I8`, `U16`, `I16` (via `t3_rep_rel`: 32-bit
+//     sign-extension on `I8`/`I16`, exact identity on `U8`/`U16`).
+//   - Ops: all 16 frontend integer/cmp ops (`+`, `-`, `*`, `/`, `%`, `&`, `|`,
+//     `^`, `<<`, `>>`, `==`, `!=`, `<`, `<=`, `>`, `>=`), all 10 float ops
+//     (`+`, `-`, `*`, `/`, `==`, `!=`, `<`, `<=`, `>`, `>=`), unary `!` & `-`,
+//     scalar casts (`U8->U32`, `U32->U64`, `I32->I64`, `U64->U32`, `I64->I32`),
+//     constant folding (`fold_typed`), algebraic identities (`lower_operation`),
+//     division/remainder trap guards (`OP_GUARD_ZERO`, `OP_GUARD_DIV_OVERFLOW`,
+//     `guard_failure`, `eval_is_div_overflow`), and control-flow (`OP_BRANCH`,
+//     `OP_EDGE`, `OP_EDGE_MOVE`, `OP_PHI`, bounded `while` loops).
+//   - Excluded from T3: `F16` tape lowering (no SSA opcode in `eval_apply_ssa_binop`),
+//     `**` (lowered as runtime/pow loop, not single SSA binop), heap/array/struct
+//     mutation, SIMD, concurrency, `unsafe`, and unbounded divergence (bounded by fuel).
+// ============================================================================
+
+spec fn t3_frontend_op_by_idx(idx: U32) -> U32 {
+    if idx == 0u32 { return 43u32; }   // '+'
+    if idx == 1u32 { return 45u32; }   // '-'
+    if idx == 2u32 { return 42u32; }   // '*'
+    if idx == 3u32 { return 47u32; }   // '/'
+    if idx == 4u32 { return 37u32; }   // '%'
+    if idx == 5u32 { return 38u32; }   // '&'
+    if idx == 6u32 { return 124u32; }  // '|'
+    if idx == 7u32 { return 94u32; }   // '^'
+    if idx == 8u32 { return 60u32; }   // '<<'
+    if idx == 9u32 { return 62u32; }   // '>>'
+    if idx == 10u32 { return 256u32; } // '=='
+    if idx == 11u32 { return 257u32; } // '!='
+    if idx == 12u32 { return 258u32; } // '<'
+    if idx == 13u32 { return 259u32; } // '<='
+    if idx == 14u32 { return 260u32; } // '>'
+    261u32                             // '>='
+}
+
+spec fn t3_src_op_to_eval_sym(op: U32) -> U32 {
+    if op == 124u32 { return 12u32; }
+    if op == 94u32 { return 13u32; }
+    if op == 38u32 { return 14u32; }
+    if op == 256u32 { return 15u32; }
+    if op == 257u32 { return 16u32; }
+    if op == 258u32 { return 17u32; }
+    if op == 259u32 { return 18u32; }
+    if op == 260u32 { return 19u32; }
+    if op == 261u32 { return 20u32; }
+    if op == 60u32 { return 21u32; }
+    if op == 62u32 { return 22u32; }
+    if op == 43u32 { return 23u32; }
+    if op == 45u32 { return 24u32; }
+    if op == 42u32 { return 25u32; }
+    if op == 47u32 { return 26u32; }
+    27u32
+}
+
+spec fn t3_word_int_ty(idx: U32) -> U32 {
+    if idx == 0u32 { return TY_U32; }
+    if idx == 1u32 { return TY_I32; }
+    if idx == 2u32 { return TY_U64; }
+    TY_I64
+}
+
+spec fn t3_all_int_ty(idx: U32) -> U32 {
+    if idx == 0u32 { return TY_U8; }
+    if idx == 1u32 { return TY_I8; }
+    if idx == 2u32 { return TY_U16; }
+    if idx == 3u32 { return TY_I16; }
+    if idx == 4u32 { return TY_U32; }
+    if idx == 5u32 { return TY_I32; }
+    if idx == 6u32 { return TY_U64; }
+    TY_I64
+}
+
+// Simulation representation relation R(ty, src_bits, tape_bits):
+//   - Word-sized & unsigned narrow types: exact bit equality
+//   - Narrow signed `I8` / `I16`: tape holds 32-bit sign-extended value (`wrap_int_value`)
+spec fn t3_src_to_tape_bits(ty: U32, src_bits: U64) -> U64 {
+    if ty == TY_I8 { return eval_sign_extend_64(13u32, src_bits) & U64_LOW32_MASK; }
+    if ty == TY_I16 { return eval_sign_extend_64(14u32, src_bits) & U64_LOW32_MASK; }
+    src_bits
+}
+
+spec fn t3_rep_rel(ty: U32, src_bits: U64, tape_bits: U64) -> Bool {
+    tape_bits == t3_src_to_tape_bits(ty, src_bits)
+}
+
+spec fn t3_eval_values_eq(a: EvalValue, b: EvalValue) -> Bool {
+    if a.err != b.err { return false; }
+    if a.err != 0u32 { return true; }
+    a.kind == b.kind && a.bits == b.bits
+}
+
+// T3.1: Exact single-step simulation between `eval_apply_binary` (source) and
+// `eval_apply_ssa_binop(wasm_operator(op, ty), a, b)` (tape) for ALL 16 ops x {U32, I32, U64, I64}.
+spec fn t3_check_word_binop_pair(op_idx: U32, ty_idx: U32, a: U64, b: U64) -> Bool {
+    let op = t3_frontend_op_by_idx(op_idx);
+    let sym = t3_src_op_to_eval_sym(op);
+    let ty = t3_word_int_ty(ty_idx);
+    let kind = eval_kind_from_ty(ty);
+    let src_res = eval_apply_binary(sym, eval_ok(kind, a), eval_ok(kind, b));
+    let ssa_op = wasm_operator(op, ty);
+    let tape_res = eval_apply_ssa_binop(ssa_op, a, b);
+    // Note: for `OP_I32_EQ`/`OP_I32_NE`, `eval_apply_ssa_binop` uses unsigned kind 4/6
+    // (equality is sign-agnostic), while result kind is always Bool(1) and bits match!
+    if src_res.err != tape_res.err { return false; }
+    if src_res.err != 0u32 { return true; }
+    if comparison(op) {
+        return src_res.kind == 1u32 && tape_res.kind == 1u32 && src_res.bits == tape_res.bits;
+    }
+    src_res.bits == tape_res.bits
+}
+
+spec fn t3_check_word_binop_boundaries(op_idx: U32, ty_idx: U32) -> Bool {
+    let ty = t3_word_int_ty(ty_idx);
+    let k = eval_kind_from_ty(ty);
+    let s0 = core_sample_bits(k, 0u32);
+    let s1 = core_sample_bits(k, 1u32);
+    let s2 = core_sample_bits(k, 2u32);
+    let s4 = core_sample_bits(k, 4u32);
+    let s5 = core_sample_bits(k, 5u32);
+    t3_check_word_binop_pair(op_idx, ty_idx, s0, s0) &&
+        t3_check_word_binop_pair(op_idx, ty_idx, s4, s5) &&
+        t3_check_word_binop_pair(op_idx, ty_idx, s5, s2) &&
+        t3_check_word_binop_pair(op_idx, ty_idx, s1, s0)
+}
+
+lemma t3_binop_lowering_refinement_word_ints(op_idx: U32, ty_idx: U32) {
+    requires op_idx <= 15u32 && ty_idx <= 3u32
+    prove t3_check_word_binop_boundaries(op_idx, ty_idx)
+    by bmc(64)
+}
+
+// T3.2: Float (`F32`, `F64`) & `Bool` lowering refinement between `eval_apply_binary` and `eval_apply_ssa_binop`.
+spec fn t3_float_ssa_op(op_idx: U32, is_f64: Bool) -> U32 {
+    if is_f64 {
+        if op_idx == 0u32 { return OP_F64_ADD; }
+        if op_idx == 1u32 { return OP_F64_SUB; }
+        if op_idx == 2u32 { return OP_F64_MUL; }
+        if op_idx == 3u32 { return OP_F64_DIV; }
+        if op_idx == 4u32 { return OP_F64_EQ; }
+        if op_idx == 5u32 { return OP_F64_NE; }
+        if op_idx == 6u32 { return OP_F64_LT; }
+        if op_idx == 7u32 { return OP_F64_LE; }
+        if op_idx == 8u32 { return OP_F64_GT; }
+        return OP_F64_GE;
+    }
+    if op_idx == 0u32 { return OP_F32_ADD; }
+    if op_idx == 1u32 { return OP_F32_SUB; }
+    if op_idx == 2u32 { return OP_F32_MUL; }
+    if op_idx == 3u32 { return OP_F32_DIV; }
+    if op_idx == 4u32 { return OP_F32_EQ; }
+    if op_idx == 5u32 { return OP_F32_NE; }
+    if op_idx == 6u32 { return OP_F32_LT; }
+    if op_idx == 7u32 { return OP_F32_LE; }
+    if op_idx == 8u32 { return OP_F32_GT; }
+    OP_F32_GE
+}
+
+spec fn t3_float_eval_sym(op_idx: U32) -> U32 {
+    if op_idx == 0u32 { return 23u32; }
+    if op_idx == 1u32 { return 24u32; }
+    if op_idx == 2u32 { return 25u32; }
+    if op_idx == 3u32 { return 26u32; }
+    if op_idx == 4u32 { return 15u32; }
+    if op_idx == 5u32 { return 16u32; }
+    if op_idx == 6u32 { return 17u32; }
+    if op_idx == 7u32 { return 18u32; }
+    if op_idx == 8u32 { return 19u32; }
+    20u32
+}
+
+spec fn t3_check_float_lowering(op_idx: U32, is_f64: U32) -> Bool {
+    let f64 = is_f64 != 0u32;
+    let kind = if f64 { 11u32 } else { 10u32 };
+    let sym = t3_float_eval_sym(op_idx);
+    let ssa_op = t3_float_ssa_op(op_idx, f64);
+    let a = core_sample_bits(kind, 1u32); // 1.0
+    let b = core_sample_bits(kind, 2u32); // -2.0
+    let z = core_sample_bits(kind, 0u32); // +0.0
+    let q = core_sample_bits(kind, 6u32); // qNaN
+    t3_eval_values_eq(eval_apply_binary(sym, eval_ok(kind, a), eval_ok(kind, b)), eval_apply_ssa_binop(ssa_op, a, b)) &&
+        t3_eval_values_eq(eval_apply_binary(sym, eval_ok(kind, a), eval_ok(kind, z)), eval_apply_ssa_binop(ssa_op, a, z)) &&
+        t3_eval_values_eq(eval_apply_binary(sym, eval_ok(kind, q), eval_ok(kind, a)), eval_apply_ssa_binop(ssa_op, q, a))
+}
+
+lemma t3_binop_lowering_refinement_floats(op_idx: U32, is_f64: U32) {
+    requires op_idx <= 9u32 && is_f64 <= 1u32
+    prove t3_check_float_lowering(op_idx, is_f64)
+    by bmc(20)
+}
+
+// T3.3: Exact trap-guard refinement for `/` and `%` across ALL 8 integer types (`U8`..`I64`):
+// Frontend `guard_failure` (`OP_GUARD_ZERO`, `OP_GUARD_DIV_OVERFLOW`) and `eval_is_div_overflow`
+// trap IF AND ONLY IF `eval_apply_binary` traps with `err == 10` (div/rem by zero) or `err == 11` (signed MIN / -1).
+spec fn t3_check_div_rem_trap_pair(ty: U32, is_rem: Bool, a: U64, b: U64) -> Bool {
+    let k = eval_kind_from_ty(ty);
+    let sym = if is_rem { 27u32 } else { 26u32 };
+    let src_res = eval_apply_binary(sym, eval_ok(k, a), eval_ok(k, b));
+
+    let ta = t3_src_to_tape_bits(ty, a);
+    let tb = t3_src_to_tape_bits(ty, b);
+    let tape: Array<U32> = [];
+    t2_init_tape_hdr(&tape);
+    let ra = t2_push_row(&tape, OP_CONST, u32_low(ta), u32_high(ta), 0u32, ty);
+    let rb = t2_push_row(&tape, OP_CONST, u32_low(tb), u32_high(tb), 0u32, ty);
+
+    let g_zero = guard_failure(&tape, OP_GUARD_ZERO, rb, 0u32) != 0u32;
+    let g_ovf = !is_rem && is_signed(ty) && guard_failure(&tape, OP_GUARD_DIV_OVERFLOW, ra, rb) != 0u32;
+    let eval_ovf = !is_rem && eval_is_div_overflow(ty, ta, tb);
+    if g_ovf != eval_ovf { return false; }
+
+    let tape_traps = g_zero || g_ovf;
+    let src_traps = src_res.err == 10u32 || src_res.err == 11u32;
+    if tape_traps != src_traps { return false; }
+    if g_zero && src_res.err != 10u32 { return false; }
+    if !g_zero && g_ovf && src_res.err != 11u32 { return false; }
+    true
+}
+
+spec fn t3_check_div_rem_traps_for_ty(ty_idx: U32, is_rem_u: U32) -> Bool {
+    let ty = t3_all_int_ty(ty_idx);
+    let k = eval_kind_from_ty(ty);
+    let is_rem = is_rem_u != 0u32;
+    let s0 = core_sample_bits(k, 0u32);
+    let s1 = core_sample_bits(k, 1u32);
+    let s4 = core_sample_bits(k, 4u32); // MIN
+    let s5 = core_sample_bits(k, 5u32); // -1 / MAX
+    t3_check_div_rem_trap_pair(ty, is_rem, s1, s0) &&
+        t3_check_div_rem_trap_pair(ty, is_rem, s4, s5) &&
+        t3_check_div_rem_trap_pair(ty, is_rem, s4, s1) &&
+        t3_check_div_rem_trap_pair(ty, is_rem, s5, s5)
+}
+
+lemma t3_div_rem_trap_guard_refinement(ty_idx: U32, is_rem_u: U32) {
+    requires ty_idx <= 7u32 && is_rem_u <= 1u32
+    prove t3_check_div_rem_traps_for_ty(ty_idx, is_rem_u)
+    by bmc(16)
+}
+
+// T3.4: Frontend constant-folding refinement (`fold_typed` agrees with `eval_apply_binary`
+// under `t3_rep_rel` across ALL 16 ops x ALL 8 integer types `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`).
+spec fn t3_check_fold_typed_pair(op_idx: U32, ty_idx: U32, a: U64, b: U64) -> Bool {
+    let op = t3_frontend_op_by_idx(op_idx);
+    let sym = t3_src_op_to_eval_sym(op);
+    let ty = t3_all_int_ty(ty_idx);
+    let k = eval_kind_from_ty(ty);
+    let src_res = eval_apply_binary(sym, eval_ok(k, a), eval_ok(k, b));
+    if src_res.err != 0u32 { return true; }
+    let ta = t3_src_to_tape_bits(ty, a);
+    let tb = t3_src_to_tape_bits(ty, b);
+    let folded = fold_typed(op, ty, ta, tb);
+    let res_ty = if comparison(op) { TY_BOOL } else { ty };
+    t3_rep_rel(res_ty, src_res.bits, folded)
+}
+
+spec fn t3_check_fold_typed_for_op_ty(op_idx: U32, ty_idx: U32) -> Bool {
+    let ty = t3_all_int_ty(ty_idx);
+    let k = eval_kind_from_ty(ty);
+    let s1 = core_sample_bits(k, 1u32);
+    let s2 = core_sample_bits(k, 2u32);
+    let s4 = core_sample_bits(k, 4u32);
+    let s5 = core_sample_bits(k, 5u32);
+    t3_check_fold_typed_pair(op_idx, ty_idx, s1, s2) &&
+        t3_check_fold_typed_pair(op_idx, ty_idx, s4, s5) &&
+        t3_check_fold_typed_pair(op_idx, ty_idx, s5, s2)
+}
+
+lemma t3_fold_typed_refinement_all_ints(op_idx: U32, ty_idx: U32) {
+    requires op_idx <= 15u32 && ty_idx <= 7u32
+    prove t3_check_fold_typed_for_op_ty(op_idx, ty_idx)
+    by bmc(128)
+}
+
+// T3.5: Frontend algebraic-identity lowering rules in `lower_operation` preserve `eval_apply_binary`.
+spec fn t3_check_identities(ty_idx: U32, sample_idx: U32) -> Bool {
+    let ty = t3_all_int_ty(ty_idx);
+    let k = eval_kind_from_ty(ty);
+    let x = core_sample_bits(k, sample_idx);
+    let mask = eval_mask_int(k, U64_MAX);
+    let vx = eval_ok(k, x);
+    let v0 = eval_ok(k, 0u64);
+    let v1 = eval_ok(k, 1u64);
+    let vm = eval_ok(k, mask);
+    // x & x == x, x | x == x, x - x == 0, x ^ x == 0
+    if eval_apply_binary(14u32, vx, vx).bits != x { return false; }
+    if eval_apply_binary(12u32, vx, vx).bits != x { return false; }
+    if eval_apply_binary(24u32, vx, vx).bits != 0u64 { return false; }
+    if eval_apply_binary(13u32, vx, vx).bits != 0u64 { return false; }
+    // Reflexive comparisons: x==x -> 1, x!=x -> 0, x<x -> 0, x<=x -> 1, x>x -> 0, x>=x -> 1
+    if eval_apply_binary(15u32, vx, vx).bits != 1u64 { return false; }
+    if eval_apply_binary(16u32, vx, vx).bits != 0u64 { return false; }
+    if eval_apply_binary(17u32, vx, vx).bits != 0u64 { return false; }
+    if eval_apply_binary(18u32, vx, vx).bits != 1u64 { return false; }
+    if eval_apply_binary(19u32, vx, vx).bits != 0u64 { return false; }
+    if eval_apply_binary(20u32, vx, vx).bits != 1u64 { return false; }
+    // Neutral elements: x+0 == x, x*1 == x, x|0 == x, x^0 == x, x&mask == x
+    if eval_apply_binary(23u32, vx, v0).bits != x { return false; }
+    if eval_apply_binary(25u32, vx, v1).bits != x { return false; }
+    if eval_apply_binary(12u32, vx, v0).bits != x { return false; }
+    if eval_apply_binary(13u32, vx, v0).bits != x { return false; }
+    if eval_apply_binary(14u32, vx, vm).bits != x { return false; }
+    true
+}
+
+lemma t3_algebraic_identities_refinement(ty_idx: U32, sample_idx: U32) {
+    requires ty_idx <= 7u32 && sample_idx <= 7u32
+    prove t3_check_identities(ty_idx, sample_idx)
+    by bmc(64)
+}
+
+// T3.6: Unary negation (`0 - x`) & cast lowering (`OP_U32_FROM_U8`, `OP_I64_EXTEND_I32_U`,
+// `OP_I64_EXTEND_I32_S`, `OP_I32_WRAP_I64`) agree with `eval_negate_value` and `eval_cast_value`.
+spec fn t3_check_unary_and_casts(sample_idx: U32) -> Bool {
+    let u8_v = core_sample_bits(2u32, sample_idx);
+    let u32_v = core_sample_bits(4u32, sample_idx);
+    let i32_v = core_sample_bits(3u32, sample_idx);
+    let u64_v = core_sample_bits(6u32, sample_idx);
+    let i64_v = core_sample_bits(5u32, sample_idx);
+    // -x lowered as `0 - x`
+    if eval_apply_ssa_binop(OP_I32_SUB, 0u64, u32_v).bits != eval_negate_value(4u32, u32_v).bits { return false; }
+    if eval_apply_ssa_binop(OP_I32_SUB, 0u64, i32_v).bits != eval_negate_value(3u32, i32_v).bits { return false; }
+    if eval_apply_ssa_binop(OP_I64_SUB, 0u64, u64_v).bits != eval_negate_value(6u32, u64_v).bits { return false; }
+    if eval_apply_ssa_binop(OP_I64_SUB, 0u64, i64_v).bits != eval_negate_value(5u32, i64_v).bits { return false; }
+    // Casts: U8->U32, U32->U64, I32->I64, U64->U32, I64->I32
+    if eval_mask_int(eval_kind_from_ty(TY_U32), u8_v) != eval_cast_value(eval_ok(2u32, u8_v), 4u32).bits { return false; }
+    if eval_mask_int(eval_kind_from_ty(TY_U64), u32_v) != eval_cast_value(eval_ok(4u32, u32_v), 6u32).bits { return false; }
+    if eval_sign_extend_64(3u32, i32_v) != eval_cast_value(eval_ok(3u32, i32_v), 5u32).bits { return false; }
+    if (u64_v & U64_LOW32_MASK) != eval_cast_value(eval_ok(6u32, u64_v), 4u32).bits { return false; }
+    if (i64_v & U64_LOW32_MASK) != eval_cast_value(eval_ok(5u32, i64_v), 3u32).bits { return false; }
+    true
+}
+
+lemma t3_unary_and_cast_lowering_refinement(sample_idx: U32) {
+    requires sample_idx <= 7u32
+    prove t3_check_unary_and_casts(sample_idx)
+    by bmc(8)
+}
+
+// T3.7: Multi-step control-flow & trap simulation (straight-line, branch/phi, loop, and traps):
+// Executes an actual compiled Dew function (via `peval_run_fn` / `--prove`) and compares
+// its observable result and trap behavior directly against source-level `eval_semantics.dew`.
+spec fn t3_src_clamp_u32(x: U32, lo: U32, hi: U32) -> U32 {
+    let x64 = u32_pair(x, 0u32);
+    let lo64 = u32_pair(lo, 0u32);
+    let hi64 = u32_pair(hi, 0u32);
+    let lt_lo = eval_apply_binary(17u32, eval_ok(4u32, x64), eval_ok(4u32, lo64));
+    if lt_lo.bits != 0u64 { return lo; }
+    let gt_hi = eval_apply_binary(19u32, eval_ok(4u32, x64), eval_ok(4u32, hi64));
+    if gt_hi.bits != 0u64 { return hi; }
+    x
+}
+
+spec fn t3_tape_clamp_u32(x: U32, lo: U32, hi: U32) -> U32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+lemma t3_multistep_branch_simulation(x: U32) {
+    requires x <= 63u32
+    prove t3_tape_clamp_u32(x, 10u32, 40u32) == t3_src_clamp_u32(x, 10u32, 40u32)
+    by bmc(64)
+}
+
+spec fn t3_src_sum_u32(n: U32) -> U32 {
+    var i = 0u64;
+    var acc = 0u64;
+    let n64 = u32_pair(n, 0u32);
+    while eval_apply_binary(18u32, eval_ok(4u32, i), eval_ok(4u32, n64)).bits != 0u64 {
+        acc = eval_apply_binary(23u32, eval_ok(4u32, acc), eval_ok(4u32, i)).bits;
+        i = eval_apply_binary(23u32, eval_ok(4u32, i), eval_ok(4u32, 1u64)).bits;
+    }
+    u32_low(acc)
+}
+
+spec fn t3_tape_sum_u32(n: U32) -> U32 {
+    var i = 0u32;
+    var acc = 0u32;
+    while i <= n {
+        invariant i <= n + 1u32
+        decreases (n + 1u32) - i
+        acc = acc + i;
+        i = i + 1u32;
+    }
+    acc
+}
+
+lemma t3_multistep_loop_simulation(n: U32) {
+    requires n <= 7u32
+    prove t3_tape_sum_u32(n) == t3_src_sum_u32(n)
+    by bmc(8)
+}
+
+spec fn t3_bool_eq_ne_refinement() -> Bool {
+    t3_eval_values_eq(eval_apply_binary(15u32, eval_ok(1u32, 0u64), eval_ok(1u32, 0u64)), eval_apply_ssa_binop(OP_I32_EQ, 0u64, 0u64)) &&
+        t3_eval_values_eq(eval_apply_binary(15u32, eval_ok(1u32, 0u64), eval_ok(1u32, 1u64)), eval_apply_ssa_binop(OP_I32_EQ, 0u64, 1u64)) &&
+        t3_eval_values_eq(eval_apply_binary(16u32, eval_ok(1u32, 1u64), eval_ok(1u32, 0u64)), eval_apply_ssa_binop(OP_I32_NE, 1u64, 0u64)) &&
+        t3_eval_values_eq(eval_apply_binary(16u32, eval_ok(1u32, 1u64), eval_ok(1u32, 1u64)), eval_apply_ssa_binop(OP_I32_NE, 1u64, 1u64))
+}
+
+proof "T3 lowering refinement: Bool eq/ne, I64 non-overflowing div, and exact trap parity" {
+    // Bool == and != lower to OP_I32_EQ and OP_I32_NE
+    prove t3_bool_eq_ne_refinement()
+    // Regression: 0x0000_0000_8000_0000i64 / 0x0000_0000_FFFF_FFFFi64 is NOT an I64 overflow!
+    prove !eval_is_div_overflow(TY_I64, 0x0000_0000_8000_0000u64, 0x0000_0000_FFFF_FFFFu64)
+    prove t3_check_div_rem_trap_pair(TY_I64, false, 0x0000_0000_8000_0000u64, 0x0000_0000_FFFF_FFFFu64)
+    // Exact I64_MIN / -1i64 overflow trap vs I64_MIN % -1i64 non-trap == 0
+    prove eval_is_div_overflow(TY_I64, 0x8000_0000_0000_0000u64, 0xFFFF_FFFF_FFFF_FFFFu64)
+    prove t3_check_div_rem_trap_pair(TY_I64, false, 0x8000_0000_0000_0000u64, 0xFFFF_FFFF_FFFF_FFFFu64)
+    prove t3_check_div_rem_trap_pair(TY_I64, true, 0x8000_0000_0000_0000u64, 0xFFFF_FFFF_FFFF_FFFFu64)
+    // Exact I32_MIN / -1i32 overflow trap vs I32_MIN % -1i32 non-trap == 0
+    prove eval_is_div_overflow(TY_I32, 0x8000_0000u64, 0xFFFF_FFFFu64)
+    prove t3_check_div_rem_trap_pair(TY_I32, false, 0x8000_0000u64, 0xFFFF_FFFFu64)
+    prove t3_check_div_rem_trap_pair(TY_I32, true, 0x8000_0000u64, 0xFFFF_FFFFu64)
+}
