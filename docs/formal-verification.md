@@ -50,9 +50,11 @@ proof "clamp bounds hold" {
 }
 ```
 
-Run verification standalone or alongside a build (see `fixtures/formal/verified_suite.dew` and `just check-formal-verify`):
+Run verification standalone (`dew prove` / `--prove-only`, skipping all backend codegen and emitting zero bytes) or alongside a build (see `fixtures/formal/verified_suite.dew`, `benchmarks/formal/`, and `just check-formal-verify`):
 
 ```sh
+dew prove main.dew
+dewdrop-dew --prove-only main.dew
 dew check --prove main.dew
 dew build --opt=release --prove -o app main.dew
 ```

@@ -1,0 +1,50 @@
+# Dewdrop Formal Verification Benchmarks
+
+Cross-language benchmark suite comparing Dewdrop's first-class prove-only verifier (`dewdrop-dew --prove-only` and `dew prove`) against leading formal verification toolchains on **10 exact-equivalent benchmarks** spanning 5 verification classes:
+
+| # | Case | Class | Property Verified |
+| --- | --- | --- | --- |
+| 01 | `01_clamp_bounds` | `contract` | `lo <= hi => lo <= clamp_u32(x, lo, hi) <= hi` |
+| 02 | `02_checked_div_safety` | `contract` | Division-by-zero freedom & quotient upper bound (`a <= 1000, 1 <= b <= 100 => a / b <= 1000`) |
+| 03 | `03_minmax_relational` | `contract` | Relational `min_u64`/`max_u64` bounds (`m <= a && m <= b`, `m >= a && m >= b`) |
+| 04 | `04_array_sum_loop` | `loop` | Loop invariant (`i <= len`), array bounds safety, and termination (`decreases len - i`) |
+| 05 | `05_find_first_loop` | `loop` | Search loop invariant, early return, termination, and `idx <= len` postcondition |
+| 06 | `06_gcd_termination` | `loop` | Euclidean GCD strict modulo termination (`decreases b`) |
+| 07 | `07_bmc_ascii_disjoint` | `bmc` | Exhaustive 256-state ASCII digit/letter disjointness (`0..255`) |
+| 08 | `08_bmc_bitmask_cover` | `bmc` | Exhaustive 4096-state bitmask-cover soundness (`y >= x && ((y + 1) & y) == 0`) |
+| 09 | `09_concrete_fib_proof` | `concrete` | Executable concrete specification checks (`fib(0..30)`) |
+| 10 | `10_neg_bad_postcondition` | `negative` | Broken postcondition (`a <= 100, b <= 100 => a + b <= 50`): must be **refuted** |
+
+## Included Language Equivalents
+
+| Directory | Verifier | Invocation (prove-only / verify-only) |
+| --- | --- | --- |
+| `dew/` | Dewdrop (`--prove-only` & `dew prove`) | `build/dewdrop-dew --prove-only <file.dew>` / `build/dew prove --no-auto-stdlib <file.dew>` |
+| `dafny/` | Dafny | `dafny verify --verification-time-limit 30 <file.dfy>` |
+| `verus/` | Verus (Rust) | `verus <file.rs>` |
+| `kani/` | Kani (Rust) | `kani <file.rs>` |
+| `lean/` | Lean 4 | `lean <file.lean>` |
+| `cbmc/` | CBMC (C) | `cbmc --bounds-check --div-by-zero-check [--unwind N --unwinding-assertions] <file.c>` |
+| `frama_c/` | Frama-C / WP (C + ACSL) | `frama-c -wp -wp-rte -wp-prover alt-ergo,z3 <file.c>` |
+
+## Running
+
+```sh
+# List all benchmarks and detected verifiers on this machine
+python3 benchmarks/formal/run_formal_benchmarks.py --list
+
+# Run all installed verifiers + full 98-file self_host --prove-only and write RESULTS.md
+just bench-formal
+
+# Compare specific installed verifiers (e.g., Dewdrop vs Dafny vs Verus vs Lean 4 vs CBMC)
+python3 benchmarks/formal/run_formal_benchmarks.py \
+    --lang dew --lang dafny --lang verus --lang lean --lang cbmc \
+    --runs 7 --warmup 1 --include-self-host --report
+```
+
+## Methodology Notes
+
+- **Cold prove-only latency:** Every run spawns a fresh verifier process with zero codegen where supported (`dewdrop-dew --prove-only`, `dew prove`, `dafny verify`, `verus`, `kani`, `lean`, `cbmc`, `frama-c -wp`).
+- **Peak RSS:** Measured per process with `/usr/bin/time -f %M`.
+- **Verdict enforcement:** Positive cases (`01`–`09`) must pass verification; negative case (`10_neg_bad_postcondition`) must fail verification (and for Dewdrop, exit `4` with `[REFUTED]`).
+- **Verification class transparency:** Dewdrop `--prove-only` runs an in-process interval/relational/inductive abstract engine + bounded model checker / W^X JIT + linear TCB proof-tape checker (`proof_check.dew`) with zero external SMT solver startup. SMT/ITP verifiers (Dafny, Verus, Lean 4, Frama-C/WP) support broader unbounded/higher-order theories at the cost of solver/kernel startup and search time, whereas bounded model checkers (Kani, CBMC) unwind loops up to a fixed bound.

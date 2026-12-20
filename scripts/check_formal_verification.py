@@ -518,7 +518,31 @@ export fn main() -> U32 { 0u32 }
     if res_b.returncode != 4 or "[REFUTED]" not in res_b.stderr:
         raise RuntimeError(f"BMC refutation case expected exit 4 + [REFUTED], got {res_b.returncode}:\n{res_b.stderr}")
 
-    print("  [ok] prover soundness & regression tests passed (min/max, CSE const, BMC, K-i decreases, multi-return)")
+    # Verify --prove-only emits 0 bytes on stdout and rejects invalid proofs with exit 4
+    r_po_ok = subprocess.run(
+        [str(compiler), "--prove-only", str(pos)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if r_po_ok.returncode != 0 or len(r_po_ok.stdout) != 0:
+        raise RuntimeError(
+            f"--prove-only positive failed (rc={r_po_ok.returncode}, stdout_bytes={len(r_po_ok.stdout)}):\n"
+            f"{r_po_ok.stderr.decode('utf-8', 'replace')}"
+        )
+    r_po_bad = subprocess.run(
+        [str(compiler), "--prove-only", str(neg_bmc)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if r_po_bad.returncode != 4 or "[REFUTED]" not in r_po_bad.stderr:
+        raise RuntimeError(f"--prove-only negative expected exit 4 + [REFUTED], got rc={r_po_bad.returncode}:\n{r_po_bad.stderr}")
+
+    print("  [ok] prover soundness & regression tests passed (min/max, CSE const, BMC, K-i decreases, multi-return, --prove-only)")
 
 
 def check_self_host_prove(compiler: Path, tmp: Path) -> None:
