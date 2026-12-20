@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -36,7 +37,18 @@ def read_manifest(rel_path: str) -> list[Path]:
     return sources
 
 
+def elf64_has_sections(binary: Path) -> bool:
+    with binary.open("rb") as f:
+        hdr = f.read(64)
+    if len(hdr) >= 62 and hdr[:5] == b"\x7fELF\x02":
+        e_shnum = struct.unpack_from("<H", hdr, 60)[0]
+        return e_shnum != 0
+    return True
+
+
 def strip_elf(binary: Path, *, cross: bool) -> None:
+    if not elf64_has_sections(binary):
+        return
     strip = shutil.which("llvm-strip") if cross else (shutil.which("strip") or shutil.which("llvm-strip"))
     if not strip:
         tool = "llvm-strip" if cross else "strip or llvm-strip"
@@ -137,7 +149,7 @@ def build_linux_tools(
                 cwd=ROOT,
                 check=True,
             )
-            strip_elf(dbg_out, cross=cross)
+            # build_dewbug.dew already verifies and strips Linux ELF outputs via cli_strip_binary.
             dbg_out.chmod(0o755)
             built.append(dbg_out)
 
