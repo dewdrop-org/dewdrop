@@ -70,7 +70,7 @@ Alongside the human-readable guides above, this repository maintains normative t
 | [Compile-Time Baseline & Quadratic Audit](perf/compile-time-baseline.md) | `--time-passes` methodology, per-pass scaling measurements, and verified $O(N^2)$ elimination record. |
 | [Tape Optimization TODO](tape-optimization-todo.md) | Active SSA-tape scaling blockers and high-impact benchmark passes (with parked ideas and completed audit history in [archive/tape-ideas.md](archive/tape-ideas.md)). |
 | [Releasing Dewdrop](releasing.md) | Tag-triggered release pipeline, target archives, `@dewlang/cli` npm publishing, and VS Code VSIX publishing. |
-| [Lean proofs](../proofs/README.md) | Which source programs, emitted artifacts, analyzer transformations and runtime operations have machine-checked guarantees, and how to run the checks. |
+| [Formal verification](formal-verification.md) | First-class `--prove` verification syntax, trusted linear proof-tape kernel, optimizer fact bridge, and self-hosted compiler verification (`just check-self-host-prove`). |
 | [Retained-Tape Scaling](retained-tape-scaling.md) | Wall-time and peak-RSS scaling benchmarks (up to 16,384 routines) and historical 40-file self-build timings. |
 | [Stage 0 Contract](stage-0.md) | Historical hard-slice grammar, exact records/roots, and early compiler stage design. |
 | [Checked Storage Layout](../runtime/checked/layout.md) | Byte-level layout of the checked runtime context, scratch slots, and arena. |

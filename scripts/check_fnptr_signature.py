@@ -179,7 +179,7 @@ def instrumented_compiler(directory, compiler, arch):
     return executable
 
 
-def check_table(directory, compiler, arch, lake):
+def check_table(directory, compiler, arch):
     reporter = instrumented_compiler(directory, compiler, arch)
     positive = compile_source(reporter, arch, FIXTURE, "--dump-ir")
     base = 0x60000000
@@ -204,26 +204,6 @@ def check_table(directory, compiler, arch, lake):
     if report_rows(dump, b"table") != [(25, 32)] or observed != expected:
         raise AssertionError(f"signature table/ordered descriptor words after growth\n{dump!r}")
     print("SSA descriptor replay: distinct unsafe flags, exact ordered types, 25 entries after 16 → 32 growth")
-    if lake:
-        check_lean_rows(directory, lake, [(names[left], names[right]) for left, right in pairs], observed)
-
-
-def check_lean_rows(directory, lake, parameters, observed):
-    keys = [f"⟨[{left}, {right}], 1, 0⟩" for left, right in parameters]
-    rows = ["[" + ", ".join(map(str, row)) + "]" for row in observed]
-    witness = directory / "DescriptorReplay.lean"
-    witness.write_text(
-        "import Dewdrop.FnPointerSignature\n"
-        "open Dewdrop.FnPointerSignature\n\n"
-        f"def input : List Signature := [{', '.join(keys + keys[:1])}]\n"
-        f"def emitted : List (List Word) := [{', '.join(rows)}]\n"
-        "example : ((internAll [] input).zipIdx.map "
-        "(fun (key, index) => typeWord index :: key.words)) = emitted := by decide\n",
-        encoding="utf-8",
-    )
-    run([lake, "-d", ROOT / "proofs", "build", "Dewdrop.FnPointerSignature"])
-    run([lake, "-d", ROOT / "proofs", "env", "lean", witness])
-    print("Lean: kernel checked every emitted signature row against exact ordered interning")
 
 
 def report_rows(dump, row):
@@ -235,7 +215,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
     parser.add_argument("--wasmtime", help="run the Wasm layout export with this executable")
-    parser.add_argument("--lake", help="kernel check the emitted signature table with this Lake executable")
     args = parser.parse_args()
     arch = native_host_arch()
     if native_host_os() != "linux" or arch not in SELF_HOST_NATIVE_TARGETS:
@@ -245,7 +224,7 @@ def main():
         directory = Path(temp)
         check_native(directory, compiler, arch)
         check_wasm(directory, compiler, args.wasmtime)
-        check_table(directory, compiler, arch, args.lake)
+        check_table(directory, compiler, arch)
 
 
 if __name__ == "__main__":

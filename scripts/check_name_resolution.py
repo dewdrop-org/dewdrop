@@ -604,7 +604,7 @@ def read_instance_table(report):
     return capacity, rows
 
 
-def check_instance_table(work, compiler, arch, lean):
+def check_instance_table(work, compiler, arch):
     source = work / "generic-instance-growth.dew"
     report = run(compilation_command(compiler, arch, ["--dump-ir", "--no-optimize", source]))
     capacity, rows = read_instance_table(report)
@@ -630,84 +630,6 @@ def check_instance_table(work, compiler, arch, lean):
     if any(row.hash != INSTANCE_HASH for row in rows) or slots[0] != 0 or slots[-1] != capacity - 1:
         raise AssertionError("generic instance rows must share the forced hash and wrap around slot zero")
     print(f"  {len(rows)} exact generic keys, one forced hash, table grew from 16 to {capacity} cells", flush=True)
-    if lean:
-        check_instance_kernel(work, capacity, rows, template_ids, expected_keys)
-
-
-def lean_words(words):
-    return "[" + ", ".join(map(str, words)) + "]"
-
-
-def check_instance_kernel(work, capacity, rows, templates, expected_keys):
-    def entry(row):
-        return f"⟨{row.row}, ⟨{row.template}, {lean_words(row.arguments)}⟩, {row.hash}⟩"
-
-    keys = ", ".join(f"({templates[name]}, {lean_words(args)})" for name, args in sorted(expected_keys))
-    observed = ",\n  ".join(f"({row.slot}, {entry(row)})" for row in rows)
-    arrival_slots = lean_words(row.slot for row in sorted(rows, key=lambda row: row.row))
-    width = capacity.bit_length() - 1
-    witness = work / "GenericInstanceWitness.lean"
-    witness.write_text(f"""import Dewdrop.GenericTypeTable
-import Dewdrop.AxiomAudit
-
-namespace Dewdrop.GenericInstanceWitness
-open GenericTypes GenericTypeTable
-
-private def observed : Slots := [
-  {observed}]
-private def arrivals : List Entry :=
-  ({arrival_slots} : List Word).filterMap (cells observed)
-private def expectedKeys : List (Word × List Word) := [{keys}]
-
--- New rows are appended, so their word offsets give insertion order.
-theorem insertionOrder :
-    arrivals.length = observed.length ∧ (arrivals.map Entry.row).Pairwise (· < ·) := by decide +kernel
-
-private def replay : List Entry → Nat → Slots → Option (Nat × Slots)
-  | [], width, slots => some (width, slots)
-  | entry :: rest, width, slots => do
-    if slots.length ≥ capacity width / 2 then
-      let bigger ← grow width (cells slots)
-      let next ← reinsert (width + 1) bigger entry
-      replay rest (width + 1) next
-    else
-      let next ← reinsert width slots entry
-      replay rest width next
-
-private def fields (slot : Word) (entry : Entry) : Word × Word × Word × List Word × Word :=
-  (slot, entry.row, entry.key.template, entry.key.arguments, entry.hash)
-
-private def orderedFields (width : Nat) (slots : Slots) : List (Word × Word × Word × List Word × Word) :=
-  (List.range (capacity width)).filterMap fun i =>
-    let slot := UInt32.ofNat i
-    (cells slots slot).map (fields slot)
-
-theorem physicalRows :
-    (replay arrivals 4 []).map (fun (width, slots) => (width, orderedFields width slots)) =
-      some ({width}, observed.map (fun (slot, entry) => fields slot entry)) := by rfl
-
-theorem exactArgumentWords :
-    let actual := observed.map (fun (_, entry) => (entry.key.template, entry.key.arguments))
-    actual.length = expectedKeys.length ∧
-      actual.all expectedKeys.contains = true ∧ expectedKeys.all actual.contains = true := by decide +kernel
-
-private def mockedMatch (query : Key) (entry : Entry) : Bool :=
-  entry.hash == {INSTANCE_HASH} && entry.key.template == query.template &&
-    sameArguments entry.key.arguments query.arguments
-
-theorem exactLookupAfterGrowth :
-    observed.all (fun (slot, entry) =>
-      walk (mockedMatch entry.key) (cells observed) (mask {width}) {capacity}
-        (({INSTANCE_HASH} : Word) &&& mask {width}) == some slot) = true := by decide +kernel
-
-end Dewdrop.GenericInstanceWitness
-#audit_dewdrop_proofs Dewdrop.GenericInstanceWitness
-""", encoding="utf-8")
-    subprocess.run(["lake", "build", "Dewdrop.GenericTypeTable", "Dewdrop.AxiomAudit"],
-                   cwd=ROOT / "proofs", check=True, timeout=TIMEOUT)
-    subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", witness],
-                   cwd=ROOT / "proofs", check=True, timeout=TIMEOUT)
-    print("  kernel replay matched physical slots, exact argument words and exact lookups", flush=True)
 
 
 def check_suite(work, compiler, arch, platform, runtime_compiler):
@@ -765,7 +687,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew",
                         help="normal native self-hosted compiler used to build the test compiler")
-    parser.add_argument("--lean", action="store_true", help="also replay the observed generic table in the Lean kernel")
     args = parser.parse_args()
     arch = native_host_arch()
     if native_host_os() != "linux" or arch not in SELF_HOST_NATIVE_TARGETS:
@@ -781,7 +702,7 @@ def main():
         print("Isolated collision compiler", flush=True)
         colliding = build_collision_compiler(work, compiler, arch, platform)
         check_suite(work, colliding, arch, platform, compiler)
-        check_instance_table(work, colliding, arch, args.lean)
+        check_instance_table(work, colliding, arch)
 
 
 if __name__ == "__main__":
