@@ -542,7 +542,267 @@ export fn main() -> U32 { 0u32 }
     if r_po_bad.returncode != 4 or "[REFUTED]" not in r_po_bad.stderr:
         raise RuntimeError(f"--prove-only negative expected exit 4 + [REFUTED], got rc={r_po_bad.returncode}:\n{r_po_bad.stderr}")
 
-    print("  [ok] prover soundness & regression tests passed (min/max, CSE const, BMC, K-i decreases, multi-return, --prove-only)")
+    # Regressions for prover fixes discovered during 10-agent CLI verification:
+    #   1. Signed I32 negative-bound returns(r => r >= -1 && r <= 1)
+    #   2. by bmc(N) filtering against relational & predicate requires + no-hang on unbounded 2-arg
+    #   3. let-bound spec fn calls inside lemma ... by bmc(N)
+    #   4. Inlined U64/U32 % (OP_GUARD_ZERO) inside mini-tape proof evaluation
+    #   5. 2-arm short-circuit diamond loop invariant refinement
+    pos_cli_fixes = tmp / "prover_pos_cli_fixes.dew"
+    pos_cli_fixes.write_text(
+        """
+fn cmp_i32(a: U32, b: U32) -> I32 {
+    returns(r => r >= -1 && r <= 1)
+    if a < b { return -1; }
+    if a > b { return 1; }
+    0
+}
+
+fn is_hex_u32(b: U32) -> Bool {
+    (b >= 48u32 && b <= 57u32) || (b >= 97u32 && b <= 102u32)
+}
+
+fn hex_val_u32(b: U32) -> U32 {
+    if b >= 48u32 && b <= 57u32 { return b - 48u32; }
+    b - 87u32
+}
+
+lemma bmc_predicate_requires(b: U32) {
+    requires b <= 127u32 && is_hex_u32(b)
+    prove hex_val_u32(b) < 16u32
+    by bmc(128)
+}
+
+fn xor_nonzero(cur: U32, total: U32) -> U32 { total ^ cur }
+
+lemma bmc_relational_requires(cur: U32, total: U32) {
+    requires cur < total && total <= 15u32
+    prove xor_nonzero(cur, total) != 0u32
+    by bmc(256)
+}
+
+spec fn tag_ws(spaces: U32) -> U32 { 2147483648u32 | spaces }
+
+lemma let_spec_in_lemma(spaces: U32) {
+    requires spaces < 128u32
+    let t = tag_ws(spaces);
+    prove (t & 127u32) == spaces
+    by bmc(128)
+}
+
+fn rem64_inline(a: U64, b: U64) -> U64 { a % b }
+fn rem32_inline(a: U32, b: U32) -> U32 { a % b }
+
+proof "inlined u64/u32 rem with guard.zero" {
+    prove rem64_inline(100u64, 100u64) == 0u64
+    prove rem64_inline(101u64, 100u64) == 1u64
+    prove rem32_inline(100u32, 100u32) == 0u32
+}
+
+fn diamond_loop_inv(pos: U32, end: U32, a: U32, b: U32) -> U32 {
+    if end < pos { return 0u32; }
+    var sum = 0u32;
+    if end - pos >= 2u32 && a == 1u32 && b == 2u32 {
+        var k = pos;
+        while k < end {
+            invariant k <= end
+            decreases end - k
+            sum = sum + 1u32;
+            k = k + 1u32;
+        }
+    }
+    sum
+}
+
+export fn main() -> U32 {
+    let _ = cmp_i32(1u32, 2u32);
+    diamond_loop_inv(0u32, 4u32, 1u32, 2u32)
+}
+"""
+    )
+    r_fixes = subprocess.run(
+        [str(compiler), "--prove-only", str(pos_cli_fixes)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if r_fixes.returncode != 0 or r_fixes.stdout:
+        raise RuntimeError(f"CLI prover-fix positive suite failed (rc={r_fixes.returncode}):\n{r_fixes.stderr}")
+
+    neg_cases = [
+        ("signed_i32_bad", """
+fn cmp_bad(a: U32, b: U32) -> I32 {
+    returns(r => r >= 0 && r <= 1)
+    if a < b { return -1; }
+    1
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("bmc_rel_bad", """
+fn xor_nonzero(cur: U32, total: U32) -> U32 { total ^ cur }
+lemma bad_rel(cur: U32, total: U32) {
+    requires cur <= total && total <= 15u32
+    prove xor_nonzero(cur, total) != 0u32
+    by bmc(256)
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("bmc_unbounded_no_hang", """
+fn xor_nonzero(cur: U32, total: U32) -> U32 { total ^ cur }
+lemma unbounded(cur: U32, total: U32) {
+    requires cur < total
+    prove xor_nonzero(cur, total) != 0u32
+    by bmc(256)
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("let_spec_bad", """
+spec fn tag_ws(spaces: U32) -> U32 { 2147483648u32 | spaces }
+lemma bad_let(spaces: U32) {
+    requires spaces < 128u32
+    let t = tag_ws(spaces);
+    prove (t & 63u32) == spaces
+    by bmc(128)
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("rem64_div_zero", """
+fn rem64_inline(a: U64, b: U64) -> U64 { a % b }
+proof "rem_zero" { prove rem64_inline(100u64, 0u64) == 0u64 }
+export fn main() -> U32 { 0u32 }
+"""),
+    ]
+    for name, src_text in neg_cases:
+        p = tmp / f"prover_neg_{name}.dew"
+        p.write_text(src_text)
+        r = subprocess.run(
+            [str(compiler), "--prove-only", str(p)],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if r.returncode != 4:
+            raise RuntimeError(f"negative prover case `{name}` expected exit 4, got {r.returncode}:\n{r.stderr}")
+
+    print("  [ok] prover soundness & regression tests passed (signed I32, BMC requires/no-hang, let-spec, rem guard, diamond inv, --prove-only)")
+
+
+def _read_manifest(rel_path: str, prefix: str = "") -> list[str]:
+    lines = (ROOT / rel_path).read_text(encoding="utf-8").splitlines()
+    out = []
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        out.append(str(ROOT / prefix / s) if prefix else str(ROOT / s))
+    return out
+
+
+def check_cli_tools_prove(compiler: Path) -> None:
+    """Formally verify all 90 CLI tool `.dew` files (32 manifests/targets) with `--prove-only` and 0 assumes."""
+    # Audit: zero `assume` shortcuts anywhere in tooling/ or dewbug/
+    assume_re = re.compile(r"^\s*assume\b")
+    checked_files = 0
+    for base in (ROOT / "tooling", ROOT / "dewbug"):
+        for src in sorted(base.rglob("*.dew")):
+            checked_files += 1
+            for lineno, line in enumerate(src.read_text(encoding="utf-8").splitlines(), 1):
+                if assume_re.match(line):
+                    rel = src.relative_to(ROOT)
+                    raise RuntimeError(f"forbidden `assume` shortcut in {rel}:{lineno}: {line.strip()}")
+
+    std_deps = _read_manifest("scripts/dew/std_deps.rsp")
+    dewbug_srcs = _read_manifest("dewbug/sources.txt")
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import checked_runtime as cr  # noqa: E402
+
+    def _native_host_files(host: str, adapter: str) -> list[str]:
+        foundation = ROOT / "runtime/foundation"
+        checked = ROOT / "runtime/checked"
+        files = [foundation / "unit.dew", foundation / "native_memory.dew"]
+        files.extend(checked / f"{m}.dew" for m in cr.SHARED)
+        files.extend([checked / "native.dew", checked / f"{host}.dew"])
+        if host != "linux":
+            files.extend([foundation / f"{host}_platform.dew", checked / "desktop_memory.dew"])
+        if host == "windows":
+            files.append(foundation / "windows_arguments.dew")
+        files.extend([
+            checked / f"stdlib_io_{host}.dew",
+            checked / "files.dew",
+            checked / f"net_{host}.dew",
+            checked / ("tls_linux.dew" if host == "linux" else "tls_unsupported.dew"),
+            checked / f"stdlib_proc_{host}.dew",
+            ROOT / "dewbug/native" / adapter,
+        ])
+        return [str(p) for p in files]
+
+    manifests: list[tuple[str, list[str]]] = [
+        ("dew", _read_manifest("tooling/cli/sources.txt")),
+        ("dewlink", _read_manifest("tooling/cli/sources_link.txt")),
+        ("dewtest", _read_manifest("tooling/cli/sources_test.txt")),
+        ("dewbench", _read_manifest("tooling/cli/sources_bench.txt")),
+        ("dewfuzz", _read_manifest("tooling/fuzz/sources.txt")),
+        ("dewtapefuzz", _read_manifest("tooling/fuzz/sources_tape.txt")),
+        ("dewpkg", _read_manifest("tooling/dewpkg/sources.txt")),
+        ("dewpkg --test", ["--test"] + _read_manifest("tooling/dewpkg/sources.txt") + [str(ROOT / "tooling/dewpkg/tests.dew")]),
+        ("dewdis", _read_manifest("tooling/dis/sources.txt")),
+        ("dewdis wasm-js", ["--target=wasm32-js"] + _read_manifest("tooling/dis/sources_wasm.txt")),
+        ("dewfmt freestanding", [
+            str(ROOT / "runtime/foundation/unit.dew"),
+            str(ROOT / "runtime/foundation/native_memory.dew"),
+            str(ROOT / "tooling/common/syntax_lex.dew"),
+            str(ROOT / "tooling/fmt/format_core.dew"),
+            str(ROOT / "tooling/fmt/dew_fmt.dew"),
+        ]),
+        ("dewfmt portable", _read_manifest("tooling/fmt/sources_portable.txt")),
+        ("analysis wasm32", ["--target=wasm32-unknown"] + _read_manifest("tooling/analysis/sources.txt", "tooling/analysis")),
+        ("analysis wasm32-js", ["--target=wasm32-js"] + _read_manifest("tooling/analysis/sources.txt", "tooling/analysis")),
+        ("dewbug default", dewbug_srcs),
+        ("dewbug cli", ["-Fmode=cli"] + dewbug_srcs),
+        ("dewbug inspect_elf", ["-Fmode=inspect_elf"] + dewbug_srcs),
+        ("dewbug test", ["-Fmode=test"] + dewbug_srcs),
+        ("dewbug dap", ["-Fmode=dap"] + dewbug_srcs),
+        ("dewbug live_debug", ["-Fmode=live_debug"] + dewbug_srcs),
+        ("dewbug wasm-js", ["--target=wasm32-js"] + _read_manifest("dewbug/sources_wasm.txt")),
+        ("dewbug self_test", ["--test"] + dewbug_srcs + [str(ROOT / "dewbug/tests/self_test.dew")]),
+        ("dewbug ptrace_host x64", ["--target=x86_64", "-Fvectors_enabled=on"] + _native_host_files("linux", "ptrace_host.dew")),
+        ("dewbug ptrace_host a64", ["--target=aarch64", "-Fvectors_enabled=on"] + _native_host_files("linux", "ptrace_host.dew")),
+        ("dewbug macos_host a64", ["--target=aarch64", "--os=macos", "-Fvectors_enabled=on"] + _native_host_files("macos", "macos_mach_host.dew")),
+        ("dewbug macos_host x64", ["--target=x86_64", "--os=macos", "-Fvectors_enabled=on"] + _native_host_files("macos", "macos_mach_host.dew")),
+        ("dewbug win_host x64", ["--target=x86_64", "--os=windows", "-Fvectors_enabled=on"] + _native_host_files("windows", "windows_debug_host.dew")),
+        ("dewbug win_host a64", ["--target=aarch64", "--os=windows", "-Fvectors_enabled=on"] + _native_host_files("windows", "windows_debug_host.dew")),
+        ("tests_bench", ["--test", str(ROOT / "tooling/cli/tests_bench.dew"), str(ROOT / "tooling/cli/bench_stats.dew")] + std_deps),
+        ("tests_package", ["--test", str(ROOT / "tooling/cli/tests_package.dew"), str(ROOT / "tooling/cli/source_args.dew"), str(ROOT / "tooling/cli/package_link.dew"), str(ROOT / "tooling/cli/tune_align.dew")] + std_deps + [str(ROOT / "stdlib/json.dew")]),
+        ("tests_elf_wasm", ["--test", str(ROOT / "tooling/cli/tests_elf_wasm.dew"), str(ROOT / "tooling/common/byte_pack.dew"), str(ROOT / "tooling/cli/elf_wasm.dew"), str(ROOT / "tooling/cli/checked_runtime.dew"), str(ROOT / "tooling/cli/wasm_debug.dew"), str(ROOT / "tooling/cli/link_wasm.dew"), str(ROOT / "tooling/cli/link_wasm_js.dew")] + std_deps + [str(ROOT / "stdlib/json.dew")]),
+        ("tests_elf_linker", ["--test", str(ROOT / "tooling/cli/tests_elf_linker.dew"), str(ROOT / "tooling/common/byte_pack.dew"), str(ROOT / "tooling/cli/dwarf_crypto.dew"), str(ROOT / "tooling/cli/elf_wasm.dew"), str(ROOT / "tooling/cli/elf_linker.dew"), str(ROOT / "stdlib/binbuf.dew")] + std_deps),
+        ("tests_dwarf_elf", ["--test", str(ROOT / "tooling/cli/tests_dwarf_elf.dew"), str(ROOT / "tooling/common/byte_pack.dew"), str(ROOT / "tooling/cli/dwarf_crypto.dew"), str(ROOT / "tooling/cli/dwarf_elf.dew"), str(ROOT / "tooling/cli/dwarf_obj.dew"), str(ROOT / "tooling/cli/elf_wasm.dew"), str(ROOT / "tooling/cli/elf_linker.dew"), str(ROOT / "stdlib/binbuf.dew")] + std_deps),
+        ("tests_c_pp", ["--test", str(ROOT / "tooling/cli/tests_c_pp.dew"), str(ROOT / "tooling/common/c_pp.dew")] + std_deps),
+    ]
+
+    t0 = time.monotonic()
+    for name, cli_args in manifests:
+        res = subprocess.run(
+            [str(compiler), "--prove-only"] + cli_args,
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0 or len(res.stdout) != 0:
+            raise RuntimeError(
+                f"CLI --prove-only failed for `{name}` (rc={res.returncode}, stdout_bytes={len(res.stdout)}):\n"
+                f"{res.stderr.decode('utf-8', 'replace')}"
+            )
+    dt = time.monotonic() - t0
+    print(f"  [ok] CLI tools --prove-only verified ({len(manifests)} manifests, {checked_files} files, 0 assumes; {dt:.2f}s)")
 
 
 def check_self_host_prove(compiler: Path, tmp: Path) -> None:
@@ -618,6 +878,7 @@ def main() -> int:
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
     ap.add_argument("--dew", default=str(ROOT / "build/dew"))
     ap.add_argument("--self-host-only", action="store_true")
+    ap.add_argument("--cli-tools-only", action="store_true")
     args = ap.parse_args()
     compiler = Path(args.compiler).resolve()
     dew_cli = Path(args.dew).resolve()
@@ -625,13 +886,18 @@ def main() -> int:
     print(f"Running formal verification (`--prove`) checks with {compiler}")
     with tempfile.TemporaryDirectory(dir=ROOT / "build", prefix="tmp_fv_") as td:
         tmp = Path(td)
-        if not args.self_host_only:
+        if args.cli_tools_only:
+            check_cli_tools_prove(compiler)
+        elif args.self_host_only:
+            check_self_host_prove(compiler, tmp)
+        else:
             check_adversarial_tcb(dew_cli, tmp)
             check_positive_and_optimizer_parity(compiler, dew_cli, tmp)
             check_flag_off_byte_identity(compiler, tmp)
             check_negative_proofs(compiler, tmp)
             check_prover_regressions(compiler, tmp)
-        check_self_host_prove(compiler, tmp)
+            check_self_host_prove(compiler, tmp)
+            check_cli_tools_prove(compiler)
     print("All formal verification (`--prove`) checks passed.")
     return 0
 

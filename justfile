@@ -739,6 +739,10 @@ check-formal-verify: dew
 check-self-host-prove: self-host
     {{ quote(PYTHON) }} scripts/check_formal_verification.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew --self-host-only
 
+# Formally verify all 90 CLI tool `.dew` files (34 manifests/targets) with `--prove-only`.
+check-cli-prove: self-host
+    {{ quote(PYTHON) }} scripts/check_formal_verification.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew --cli-tools-only
+
 # Run the cross-language formal verification benchmark suite (`benchmarks/formal/`) and update RESULTS.md.
 bench-formal *args: self-host dew
     {{ quote(PYTHON) }} benchmarks/formal/run_formal_benchmarks.py --include-self-host --report {{ args }}
