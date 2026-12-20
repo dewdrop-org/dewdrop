@@ -758,6 +758,11 @@ check-tape-fuzz *args: dewtapefuzz
 tape-fuzz-smoke *args: dewtapefuzz
     {{ quote(PYTHON) }} scripts/tape_fuzz_diff.py --compiler {{ quote(SELF_HOST_EXE) }} --generator build/dewtapefuzz --default-seeds 50 {{ args }}
 
+# Verify formal verification (`--prove`) end-to-end: adversarial TCB forged-proof-tape tests,
+# optimizer fact bridge (guard/bounds/conditional enum payload elision), parity, and flag-off byte-identity.
+check-formal-verify: dew
+    {{ quote(PYTHON) }} scripts/check_formal_verification.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew
+
 # Compile all positive fixtures/proofs/*.dew with --verify-ir --verify-clobber across all native ISAs
 # and wasm32-unknown, plus run fast indirect-recursion and guard-purity proof checks.
 check-proofs-fast: dewlink
@@ -826,6 +831,7 @@ check-tier0: self-host dewlink dew dewtest
         {{ quote(just_executable()) }} check-clobber
         {{ quote(just_executable()) }} check-checked-runtime
         {{ quote(just_executable()) }} check-proofs-fast
+        {{ quote(just_executable()) }} check-formal-verify
     ) >"$tmp_logs/fast.log" 2>&1 &
     pid_fast=$!
     rc_fast=0

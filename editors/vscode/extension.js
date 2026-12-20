@@ -609,6 +609,75 @@ function activate(extension) {
       vscode.TaskGroup.Build,
     );
   }));
+  extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.proveProject', async (resourceUri) => {
+    const { folder, proj } = resolveProjectContext(resourceUri);
+    if (!proj || proj.sources.length === 0) {
+      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to verify proofs.');
+      return;
+    }
+    await runDewCliTask(
+      extension,
+      folder,
+      proj,
+      `Prove ${proj.name}`,
+      ['check', '--prove', ...proj.sources],
+      vscode.TaskGroup.Test,
+    );
+  }));
+  extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.buildProject', async (resourceUri) => {
+    const { folder, proj } = resolveProjectContext(resourceUri);
+    if (!proj || proj.sources.length === 0) {
+      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to build.');
+      return;
+    }
+    const ext = process.platform === 'win32' ? '.exe' : '';
+    const outPath = path.join(proj.root, 'build', 'debug', `${proj.name}${ext}`);
+    await fs.mkdir(path.dirname(outPath), { recursive: true });
+    await runDewCliTask(
+      extension,
+      folder,
+      proj,
+      `Build ${proj.name}`,
+      ['build', '-o', outPath, ...proj.sources],
+      vscode.TaskGroup.Build,
+    );
+  }));
+  extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.buildProjectWithProofs', async (resourceUri) => {
+    const { folder, proj } = resolveProjectContext(resourceUri);
+    if (!proj || proj.sources.length === 0) {
+      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to build with proofs.');
+      return;
+    }
+    const ext = process.platform === 'win32' ? '.exe' : '';
+    const outPath = path.join(proj.root, 'build', 'proved', `${proj.name}${ext}`);
+    await fs.mkdir(path.dirname(outPath), { recursive: true });
+    await runDewCliTask(
+      extension,
+      folder,
+      proj,
+      `Build ${proj.name} (with Proofs)`,
+      ['build', '--prove', '--no-optimize', '-o', outPath, ...proj.sources],
+      vscode.TaskGroup.Build,
+    );
+  }));
+  extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.buildProjectOptimizeWithProofs', async (resourceUri) => {
+    const { folder, proj } = resolveProjectContext(resourceUri);
+    if (!proj || proj.sources.length === 0) {
+      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to build and optimize with proofs.');
+      return;
+    }
+    const ext = process.platform === 'win32' ? '.exe' : '';
+    const outPath = path.join(proj.root, 'build', 'release-proved', `${proj.name}${ext}`);
+    await fs.mkdir(path.dirname(outPath), { recursive: true });
+    await runDewCliTask(
+      extension,
+      folder,
+      proj,
+      `Build & Optimize ${proj.name} (with Proofs)`,
+      ['build', '--prove', '--opt=release', '-o', outPath, ...proj.sources],
+      vscode.TaskGroup.Build,
+    );
+  }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.buildProjectRelease', async (resourceUri) => {
     const { folder, proj } = resolveProjectContext(resourceUri);
     if (!proj || proj.sources.length === 0) {
