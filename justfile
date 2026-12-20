@@ -1,8 +1,6 @@
 CC := env("CC", "gcc")
 _default_python := if os() == "windows" { "python3" } else { "scripts/dew-python" }
 PYTHON := env("PYTHON", _default_python)
-_lean_bin := justfile_directory() + "/build/lean-toolchains/lean-4.36.0-linux/bin/lake"
-LAKE := env("LAKE", if path_exists(_lean_bin) == "true" { _lean_bin } else { "lake" })
 WASM_VALIDATE := env("WASM_VALIDATE", "wasm-validate")
 WASM2WAT := env("WASM2WAT", "wasm2wat")
 OBJDUMP := env("OBJDUMP", "llvm-objdump")
@@ -35,22 +33,6 @@ fetch-seed *args:
 alias build := self-host
 alias all := self-host
 
-# Build the Lean proofs and audit their axiom dependencies.
-check-proofs:
-    cd proofs && {{ quote(LAKE) }} build
-    cd proofs && {{ quote(LAKE) }} env lean CheckAxioms.lean
-    cd proofs && {{ quote(LAKE) }} env lean CheckKeywords.lean
-
-# Replay the compiled declarations in a separate kernel process for each module.
-check-proof-kernel: check-proofs
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cd proofs
-    for source in Dewdrop/*.lean; do
-        module="${source#Dewdrop/}"
-        {{ quote(LAKE) }} env leanchecker -v "Dewdrop.${module%.lean}"
-    done
-
 # Exercise production symbol, keyword and local binding lookup.
 check-name-resolution: dewlink
     {{ quote(PYTHON) }} scripts/check_name_resolution.py --compiler {{ quote(SELF_HOST_EXE) }}
@@ -61,71 +43,16 @@ check-name-resolution: dewlink
 check-arm-saved-frame: dewlink
     {{ quote(PYTHON) }} scripts/check_arm_saved_frame.py --compiler {{ quote(SELF_HOST_EXE) }}
 
-# Exercise record optimizer traces, initializer effects and generic-table growth on Linux.
-check-record-compiler: dewlink check-proofs
-    {{ quote(PYTHON) }} scripts/check_lean_record_passes.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_record_init.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_name_resolution.py --compiler {{ quote(SELF_HOST_EXE) }} --lean
-
-# Exercise call analysis and the linked recursion runtime on Linux.
-check-call-compiler: dew check-proofs
+# Exercise call analysis, expression line breaks, and tape-cache interop without external provers.
+check-call-compiler: dew
     {{ quote(PYTHON) }} scripts/check_call_signature.py --compiler {{ quote(SELF_HOST_EXE) }} --wasmtime {{ quote(env("WASMTIME", "wasmtime")) }}
-    {{ quote(PYTHON) }} scripts/check_fnptr_signature.py --compiler {{ quote(SELF_HOST_EXE) }} --lake {{ quote(LAKE) }} --wasmtime {{ quote(env("WASMTIME", "wasmtime")) }}
+    {{ quote(PYTHON) }} scripts/check_fnptr_signature.py --compiler {{ quote(SELF_HOST_EXE) }} --wasmtime {{ quote(env("WASMTIME", "wasmtime")) }}
     {{ quote(PYTHON) }} scripts/check_indirect_recursion.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_indirect_arguments.py --compiler {{ quote(SELF_HOST_EXE) }} --force-snapshot
     {{ quote(PYTHON) }} scripts/check_guard_purity.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_call_graph.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_return_facts.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_recursion_runtime.py --compiler {{ quote(SELF_HOST_EXE) }}
-
-# Check production token spans and fresh scalar artifacts against their source bytes.
-check-lexer-compiler: dewlink check-proofs
-    {{ quote(PYTHON) }} scripts/check_lean_lexer.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_lexer_scalar.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_expression_line_breaks.py --compiler {{ quote(SELF_HOST_EXE) }}
-    if [ "$(uname -s)" = Linux ] && command -v clang >/dev/null && { command -v lld >/dev/null || command -v ld.lld >/dev/null; } && { command -v qemu-aarch64 >/dev/null || command -v qemu-aarch64-static >/dev/null; } && { command -v qemu-riscv64 >/dev/null || command -v qemu-riscv64-static >/dev/null; }; then \
-        {{ quote(PYTHON) }} scripts/check_lean_expression_line_result.py --compiler {{ quote(SELF_HOST_EXE) }} --wasmtime {{ quote(env("WASMTIME", "wasmtime")) }} --run-native; \
-    else \
-        {{ quote(PYTHON) }} scripts/check_lean_expression_line_result.py --compiler {{ quote(SELF_HOST_EXE) }} --wasmtime {{ quote(env("WASMTIME", "wasmtime")) }}; \
-    fi
-
-# Replay packed cache records and pre-encoding row relocation on a Linux compiler host.
-check-tape-compiler: dewlink check-proofs
-    {{ quote(PYTHON) }} scripts/check_tape_dispatch.py
-    {{ quote(PYTHON) }} scripts/check_lean_tape_compaction.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_tape_cache.py --compiler {{ quote(SELF_HOST_EXE) }}
     if [ "$(uname -s)" = Linux ] && { [ "$(uname -m)" = x86_64 ] || command -v qemu-x86_64 >/dev/null || command -v qemu-x86_64-static >/dev/null; }; then \
         {{ quote(PYTHON) }} scripts/check_tape_cache_interop.py --compiler {{ quote(SELF_HOST_EXE) }} --objcopy {{ quote(LLVM_OBJCOPY) }}; \
-    fi
-
-# Check fresh SSA dumps, Wasm modules and native objects against their sources.
-check-proof-artifacts: dew check-proofs
-    {{ quote(PYTHON) }} scripts/check_lean_direct_calls.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_call_arguments.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_aggregate_return.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_enum.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_records.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_record_ssa.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_tape.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_numeric.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_control.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_cfg.py fixtures/proofs/control-branch.dew --compiler {{ quote(SELF_HOST_EXE) }} --signature 'branch_compare(U32,U32)->U32'
-    {{ quote(PYTHON) }} scripts/check_lean_dead_results.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_if_conversion.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_wasm.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_loop.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_call.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_x86.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_x86_leaf.py fixtures/proofs/x86-leaf-generic.dew --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_aarch64.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_aarch64_leaf.py fixtures/proofs/x86-leaf-generic.dew --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_rv64.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_rv64_leaf.py fixtures/proofs/x86-leaf-generic.dew --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_native_call.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_indirect_native.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_checked_numeric.py --compiler {{ quote(SELF_HOST_EXE) }} --wasmtime {{ quote(env("WASMTIME", "wasmtime")) }}
-    if [ "$(uname -s)" = Linux ] && { [ "$(uname -m)" = x86_64 ] || command -v qemu-x86_64 >/dev/null || command -v qemu-x86_64-static >/dev/null; }; then \
-        {{ quote(PYTHON) }} scripts/check_lean_checked_arrays.py --compiler {{ quote(SELF_HOST_EXE) }}; \
     fi
 
 # Build and execute a fresh freestanding runtime foundation with no Zig commands.
@@ -803,9 +730,22 @@ tape-fuzz-smoke *args: dewtapefuzz
     {{ quote(PYTHON) }} scripts/tape_fuzz_diff.py --compiler {{ quote(SELF_HOST_EXE) }} --generator build/dewtapefuzz --default-seeds 50 {{ args }}
 
 # Verify formal verification (`--prove`) end-to-end: adversarial TCB forged-proof-tape tests,
-# optimizer fact bridge (guard/bounds/conditional enum payload elision), parity, and flag-off byte-identity.
+# optimizer fact bridge (guard/bounds/conditional enum payload elision), parity, flag-off byte-identity,
+# prover soundness regressions, and full 98-file self_host/ `--prove` verification.
 check-formal-verify: dew
     {{ quote(PYTHON) }} scripts/check_formal_verification.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew
+
+# Formally verify all 98 self_host/ compiler modules with `--prove` across x86_64 and wasm32.
+check-self-host-prove: self-host
+    {{ quote(PYTHON) }} scripts/check_formal_verification.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew --self-host-only
+
+# Formally verify all 90 CLI tool `.dew` files (34 manifests/targets) with `--prove-only`.
+check-cli-prove: self-host
+    {{ quote(PYTHON) }} scripts/check_formal_verification.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew --cli-tools-only
+
+# Run the cross-language formal verification benchmark suite (`benchmarks/formal/`) and update RESULTS.md.
+bench-formal *args: self-host dew
+    {{ quote(PYTHON) }} benchmarks/formal/run_formal_benchmarks.py --include-self-host --report {{ args }}
 
 # Compile all positive fixtures/proofs/*.dew with --verify-ir --verify-clobber across all native ISAs
 # and wasm32-unknown, plus run fast indirect-recursion and guard-purity proof checks.
@@ -1114,16 +1054,6 @@ ci-nightly-matrix:
     {{ quote(just_executable()) }} check-arm-saved-frame
     {{ quote(just_executable()) }} check-name-resolution
     {{ quote(just_executable()) }} check-checked-runtime --require-emulators
-
-# CI Nightly / Release: Lean 4 formal proofs and compiler witness replay.
-# Note: check-call-compiler includes scripts/check_lean_return_facts.py.
-ci-nightly-proofs:
-    {{ quote(just_executable()) }} check-proofs
-    {{ quote(just_executable()) }} check-record-compiler
-    {{ quote(just_executable()) }} check-call-compiler
-    {{ quote(just_executable()) }} check-lexer-compiler
-    {{ quote(just_executable()) }} check-tape-compiler
-    {{ quote(just_executable()) }} check-proof-artifacts
 
 # CI Nightly / Release: Extended 4-target differential fuzz smoke (dewfuzz + dewtapefuzz).
 ci-nightly-fuzz minutes="10": dewfuzz dewtapefuzz

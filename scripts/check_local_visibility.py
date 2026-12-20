@@ -630,6 +630,109 @@ def check_negative_cases(compiler: pathlib.Path, tmp: pathlib.Path) -> None:
         expect_fail(label, {"a.dew": src}, want)
 
 
+def check_collision_only_mangling_regressions(compiler: pathlib.Path, tmp: pathlib.Path) -> None:
+    """Regression suite: unique `local` decls omit `.local.<file_index>` so single-file and
+    multi-file builds stay byte-identical, while all flat/namespaced collisions still disambiguate."""
+    case = tmp / "mangle_reg"
+    case.mkdir()
+    readelf = shutil.which("readelf")
+
+    # 1. Unique local fn / local static / local fn Type::m across multi-file vs concatenated single-file
+    pad_a = case / "pad_a.dew"
+    pad_b = case / "pad_b.dew"
+    uniq = case / "uniq.dew"
+    pad_a.write_text("struct Tag { v: U32 }\nfn pad_a_fn() -> U32 { 10u32 }\n", encoding="utf-8")
+    pad_b.write_text("fn pad_b_fn() -> U32 { 12u32 }\n", encoding="utf-8")
+    uniq.write_text(
+        """
+local const UNIQ_STEP: U32 = 5u32
+local static UNIQ_BIAS: U32 = 2u32
+local fn uniq_helper(x: U32) -> U32 {
+    requires x <= 100u32
+    returns(r => r <= 105u32)
+    x + UNIQ_STEP
+}
+local fn Tag::uniq_score(self: Tag) -> U32 { self.v + uniq_helper(10u32) + UNIQ_BIAS }
+pub fn main() -> U32 {
+    let t = Tag::{ v: 3u32 }
+    // 10 + 12 + (3 + 15 + 2) = 42
+    pad_a_fn() + pad_b_fn() + t.uniq_score()
+}
+""",
+        encoding="utf-8",
+    )
+    combined = case / "combined.dew"
+    combined.write_text(
+        pad_a.read_text(encoding="utf-8") + "\n" + pad_b.read_text(encoding="utf-8") + "\n" + uniq.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    # Byte-identical x86_64 ELF and wasm32-wasi output between 3-file and concatenated 1-file!
+    for flags in (["--target=x86_64", "--os=linux"], ["--target=wasm32-wasi"]):
+        out_multi = compile_files(compiler, flags + [str(pad_a), str(pad_b), str(uniq)]).stdout
+        out_single = compile_files(compiler, flags + [str(combined)]).stdout
+        assert out_multi == out_single, f"unique local symbol output diverged between multi-file and single-file for {flags}"
+
+    # Verify --prove works cleanly on local fn contracts
+    compile_files(compiler, ["--prove", "--target=x86_64", "--os=linux", str(pad_a), str(pad_b), str(uniq)])
+
+    # Verify no `.local.` suffix appears on unique locals in ELF symtab or --dump-ir
+    if readelf:
+        obj = case / "uniq_multi.o"
+        obj.write_bytes(compile_files(compiler, ["--no-optimize", "--target=x86_64", "--os=linux", str(pad_a), str(pad_b), str(uniq)]).stdout)
+        sym_out = run([readelf, "-Ws", str(obj)]).stdout.decode("utf-8", "replace")
+        for sym in ("dw_uniq_helper", "dw_UNIQ_BIAS", "dw_Tag__uniq_score"):
+            assert sym in sym_out, f"missing unique local symbol {sym!r}:\n{sym_out}"
+            assert f"{sym}.local." not in sym_out, f"unexpected .local. suffix on unique symbol {sym!r}:\n{sym_out}"
+    ir_out = compile_files(compiler, ["--dump-ir", "--target=x86_64", "--os=linux", str(pad_a), str(pad_b), str(uniq)]).stdout.decode("utf-8", "replace")
+    assert ".local." not in ir_out, f"unexpected .local. suffix in IR dump for unique locals:\n{ir_out}"
+
+    # Native execution check
+    assert build_and_run_native(compiler, case, "uniq_run", [pad_a, pad_b, uniq]) == 42
+
+    # 2. Cross-collision: flat `local fn Foo__bar` in file A vs package `fn Foo::bar` in file B
+    #    AND flat `local fn Bar__baz` in file A vs `local fn Bar::baz` in file B
+    cross_a = case / "cross_a.dew"
+    cross_b = case / "cross_b.dew"
+    cross_main = case / "cross_main.dew"
+    cross_a.write_text(
+        """
+struct Foo { x: U32 }
+struct Bar { y: U32 }
+local fn Foo__bar(v: U32) -> U32 { v + 10u32 }
+local fn Bar__baz(v: U32) -> U32 { v + 20u32 }
+fn from_cross_a() -> U32 { Foo__bar(1u32) + Bar__baz(2u32) }
+""",
+        encoding="utf-8",
+    )
+    cross_b.write_text(
+        """
+fn Foo::bar(self: Foo) -> U32 { self.x + 3u32 }
+local fn Bar::baz(self: Bar) -> U32 { self.y + 4u32 }
+fn from_cross_b() -> U32 {
+    let f = Foo::{ x: 1u32 }
+    let b = Bar::{ y: 1u32 }
+    f.bar() + b.baz()
+}
+""",
+        encoding="utf-8",
+    )
+    cross_main.write_text(
+        "pub fn main() -> U32 { from_cross_a() + from_cross_b() }\n",
+        encoding="utf-8",
+    )
+    # 11 + 22 + 4 + 5 = 42
+    rc_cross = build_and_run_native(compiler, case, "cross_col", [cross_a, cross_b, cross_main])
+    assert rc_cross == 42, f"expected exit 42 for flat-vs-ns local collision test, got {rc_cross}"
+    if readelf:
+        cobj = case / "cross_col_noopt.o"
+        cobj.write_bytes(compile_files(compiler, ["--no-optimize", "--target=x86_64", "--os=linux", str(cross_a), str(cross_b), str(cross_main)]).stdout)
+        csym = run([readelf, "-Ws", str(cobj)]).stdout.decode("utf-8", "replace")
+        assert "dw_Foo__bar.local.0" in csym, f"missing disambiguated dw_Foo__bar.local.0:\n{csym}"
+        assert "dw_Foo__bar\n" in csym or " dw_Foo__bar " in csym or csym.endswith("dw_Foo__bar"), f"missing package dw_Foo__bar:\n{csym}"
+        assert "dw_Bar__baz.local.0" in csym and "dw_Bar__baz.local.1" in csym, f"missing disambiguated dw_Bar__baz.local.0/1:\n{csym}"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=pathlib.Path, default=ROOT / "build" / "dewdrop-dew")
@@ -639,6 +742,7 @@ def main() -> None:
         tmp = pathlib.Path(directory)
         check_positive_multi_file(compiler, tmp)
         check_negative_cases(compiler, tmp)
+        check_collision_only_mangling_regressions(compiler, tmp)
     print("File-private (`local`) visibility checks passed")
 
 
