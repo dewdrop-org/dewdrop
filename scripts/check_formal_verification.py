@@ -3980,6 +3980,31 @@ fn xor_inj(a: U32, b: U32) -> Bool {
     false
 }
 
+fn bitmask_cover_multihop(x: U64) -> U64 {
+    returns(v => v >= x)
+    var v = x;
+    v = v | (v >> 1u64);
+    v = v | (v >> 2u64);
+    v = v | (v >> 4u64);
+    v = v | (v >> 8u64);
+    v = v | (v >> 16u64);
+    v = v | (v >> 32u64);
+    v
+}
+
+fn lowbit_backprop_high_tag(enc: U32) -> U32 {
+    if (enc & 0x80000000u32) != 0u32 {
+        prove enc >= 0x80000000u32
+        return enc & 0x7FFFFFFFu32;
+    }
+    0u32
+}
+
+fn andnot_upper_bound(a: U64, b: U64) -> U64 {
+    returns(r => r <= a)
+    a & (0xFFFFFFFFFFFFFFFFu64 ^ b)
+}
+
 export fn main() -> U32 {
     returns(r => r <= 30u32)
     let _ = bit_nonzero(16u32);
@@ -3995,6 +4020,9 @@ export fn main() -> U32 {
     let _ = make_pair(3u32, 9u64);
     let _ = pair_roundtrip(9u64);
     let _ = xor_inj(1u32, 2u32);
+    let _ = bitmask_cover_multihop(5u64);
+    let _ = lowbit_backprop_high_tag(0x80000001u32);
+    let _ = andnot_upper_bound(99u64, 3u64);
     nested_sel(5u32)
 }
 """
@@ -4052,6 +4080,24 @@ fn bad_taken_mut(xs: &Array<U32>) -> Bool {
     true
 }
 export fn main() -> U32 { 0u32 }
+"""),
+        ("lowbit_backprop_multi_bit_mask_overshoot", """
+fn bad_lowbit(x: U32) -> U32 {
+    if (x & 0x0000000Cu32) != 0u32 {
+        // lowbit(0xC) is 4, NOT 8; x = 4 satisfies (x & 0xC) != 0!
+        prove x >= 8u32
+        return x;
+    }
+    0u32
+}
+export fn main() -> U32 { bad_lowbit(4u32) }
+"""),
+        ("andnot_not_le_inverted_rhs", """
+fn bad_andnot(a: U64, b: U64) -> U64 {
+    returns(r => r <= b)
+    a & (0xFFFFFFFFFFFFFFFFu64 ^ b)
+}
+export fn main() -> U32 { let _ = bad_andnot(10u64, 0u64); 0u32 }
 """),
     ]
     for name, src in wave_l0_negs:
