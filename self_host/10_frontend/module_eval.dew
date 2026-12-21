@@ -117,11 +117,16 @@ fn find_symbol_hash(module: Words, hash: U64, name: Token) -> U32 {
 fn find_symbol(module: Words, first: U32, stop: U32) -> U32 {
     let h64 = source_name_hash64(first, stop);
     let tok = u32_pair(first, stop);
-    if module[module_info(module) + MOD_INFO_LOCAL_SYM_CAP] != 0 {
-        let fid = source_file_of(module, first);
-        if fid != 0 {
-            let lslot = probe_local_symbol(module, fid, h64, tok);
-            if module[lslot] != 0 { return lslot; }
+    let info = module_info(module);
+    let lcap = module[info + MOD_INFO_LOCAL_SYM_CAP];
+    if lcap != 0 {
+        let lbounds = module[info + MOD_INFO_LOCAL_SYM_HASHES] + (lcap << 1);
+        if first >= module[lbounds] && first <= module[lbounds + 1] {
+            let fid = source_file_of(module, first);
+            if fid != 0 {
+                let lslot = probe_local_symbol(module, fid, h64, tok);
+                if module[lslot] != 0 { return lslot; }
+            }
         }
     }
     find_symbol_hash(module, h64, tok)
@@ -4482,22 +4487,34 @@ fn finish_function(row: U32, module: Words, tape: Words, tail: U32, facts: U32, 
     0
 }
 
-fn has_non_inline_call(tape: Words, module: Words, entry_only: Bool) -> Bool {
+fn has_non_inline_call(tape: Words, module: Words, entry_only: Bool, ret_owned_arr: Bool) -> Bool {
     if freestanding_module(module) { return false; }
     let end = tape.length;
-    let query_mask = if entry_only { MASK_OP_CALL | MASK_OP_BRANCH_MATCH } else { MASK_OP_CALL };
+    let entry_reject_mask = MASK_OP_CALL | MASK_OP_BRANCH_MATCH | (1u64 << 8) | (1u64 << 28);
+    let query_mask = if entry_only { entry_reject_mask } else { MASK_OP_CALL | (1u64 << 8) | (1u64 << 28) };
+    let above_op = if entry_only { OP_NATIVE_EFFECT_FIRST } else { U32_MAX };
     var extra_calls = 0u32;
+    var in_entry = true;
     var batch = TAPE_FIRST_ROW;
     while batch < end {
-        var mask = tape_row_mask(tape, batch, query_mask, 0u64, U32_MAX);
+        var mask = tape_row_mask(tape, batch, query_mask, 0u64, above_op);
         var at = batch;
         while mask != 0 {
             if (mask & 1) != 0 {
                 let op = tape[at];
-                if entry_only && (op == OP_BRANCH || op == OP_MATCH_TABLE) {
-                    return false;
-                }
-                if op == OP_CALL && tape[at + 5] < U32_SIGN_BIT {
+                if op == OP_BRANCH || op == OP_MATCH_TABLE {
+                    if entry_only { return false; }
+                    in_entry = false;
+                } else if in_entry && (op == OP_OBJECT_ALLOC || op == OP_CALL_INDIRECT || op == OP_MEM_BULK) {
+                    return true;
+                } else if in_entry && op == OP_RUNTIME_CALL {
+                    let svc = tape[at + 1] & RUNTIME_SVC_MASK;
+                    if svc == SVC_MARK || svc == SVC_RESTORE || svc == SVC_ENTER || svc == SVC_LEAVE ||
+                        svc == SVC_RECUR_ENTER || svc == SVC_RECUR_LEAVE ||
+                        ((svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8) && !ret_owned_arr) {
+                        return true;
+                    }
+                } else if op == OP_CALL && tape[at + 5] < U32_SIGN_BIT {
                     let callee = tape[at + 1];
                     if !trusted_stdlib_extern(module, callee) && !total_leaf(module, callee) {
                         if extra_calls != 0 || module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN {
@@ -4517,12 +4534,20 @@ fn has_non_inline_call(tape: Words, module: Words, entry_only: Bool) -> Bool {
 
 fn could_be_native_inline(tape: Words, module: Words, row: U32) -> Bool {
     if module[row + MOD_FN_KIND] == MOD_KIND_EXTERN || (module[row + MOD_FN_SIG_FLAGS] & MOD_FLAG_EXPOSED) != 0 ||
-        recursive_function(module, row) { return false; }
-    if module[row + MOD_FN_ARITY] > 10 { return false; }
+        recursive_function(module, row) || is_variadic_fn(module, row) { return false; }
+    let arity = module[row + MOD_FN_ARITY];
+    if arity > 10 { return false; }
     let ret_ty = repr_type(module, module[row + MOD_FN_RETURN_TYPE]);
     if is_aggregate_repr(module, ret_ty) && !is_inline_aggregate_repr(module, ret_ty) { return false; }
+    if (module[row + MOD_FN_EFFECTS] & MOD_EFFECT_RO_AGG) == 0 {
+        var ordinal = 0u32;
+        while ordinal < arity {
+            if is_aggregate_repr(module, parameter_type(module, row, ordinal)) { return false; }
+            ordinal = ordinal + 1;
+        }
+    }
     if tape.length >= 7000 { return false; }
-    !has_non_inline_call(tape, module, tape.length < 2500)
+    !has_non_inline_call(tape, module, tape.length < 2500, owned_array(ret_ty))
 }
 
 fn precheck_return_leaf(tape: Words, module: Words, input: U32) -> U32 {
@@ -4982,6 +5007,7 @@ fn finish_par_one_job(module: Words, j_wid: U64, orig_idx: U32, code_all: Words,
     if par_load_staged(orig_idx, &hdr_buf, &tape_buf) == 0 { return; }
     let row = hdr_buf[0];
     let raw_tail = hdr_buf[1];
+    let pending = hdr_buf[2];
     let tape = &tape_buf;
     if (tape[6] & TAPE_FLAG_CONTROL) != 0 {
         hoist_partially_redundant_products(tape);
@@ -4989,6 +5015,10 @@ fn finish_par_one_job(module: Words, j_wid: U64, orig_idx: U32, code_all: Words,
     let tail = normalize_tape(tape, raw_tail);
     if (tape[6] & TAPE_FLAG_CONTROL) != 0 {
         promote_scratch_joins(tape, tail);
+    }
+    let orig_buf: Array<U32> = [];
+    if pending != 0 {
+        save_body(&orig_buf, tape, tail);
     }
     tape[6] = tape[6] & (U32_MAX ^ TAPE_FLAG_PENDING_CALL);
     let tail_live = (tape[6] & (TAPE_FLAG_CONTROL | TAPE_FLAG_TRAP)) == 0 || simplify_control(tape, tail) != 0;
@@ -5082,7 +5112,11 @@ fn finish_par_one_job(module: Words, j_wid: U64, orig_idx: U32, code_all: Words,
         let _ = save_body_words(&final_buf, tape, u32_low(compacted), u32_high(compacted));
     }
     let final_len = final_buf.length;
+    let orig_len = orig_buf.length;
     let tapes_off = par_append_words(code_all, &final_buf);
+    if orig_len != 0 {
+        let _ = par_append_words(code_all, &orig_buf);
+    }
     let meta_off = fix_all.length;
     fix_all.push(flags);
     fix_all.push(byte_flags);
@@ -5096,11 +5130,12 @@ fn finish_par_one_job(module: Words, j_wid: U64, orig_idx: U32, code_all: Words,
     fix_all.push(dist_buf.length);
     fix_all.push(dep_buf.length);
     fix_all.push(if trim { demanded } else { U32_MAX });
+    fix_all.push(orig_len);
     let _ = par_append_words(fix_all, &inv_buf);
     let _ = par_append_words(fix_all, &dist_buf);
     let _ = par_append_words(fix_all, &dep_buf);
     let meta_len = fix_all.length - meta_off;
-    let _ = par_record_job(j, u32_pair(wid, tapes_off), u32_pair(final_len, meta_off), u32_pair(meta_len, final_len), 0u32);
+    let _ = par_record_job(j, u32_pair(wid, tapes_off), u32_pair(final_len + orig_len, meta_off), u32_pair(meta_len, final_len), 0u32);
 }
 
 fn finish_parallel_worker(wid: U32) -> U32 {
@@ -5268,7 +5303,8 @@ fn run_deferred_finishes(module: Words, defer_meta: Words, defer_tapes: Words) -
         let n_dist = out_meta[9];
         let n_dep = out_meta[10];
         let trim_demanded = out_meta[11];
-        var pos = 12u32;
+        let orig_len = out_meta[12];
+        var pos = 13u32;
         var k = 0u32;
         while k < n_inv {
             record_invoke(module, row, out_meta[pos]);
@@ -5328,39 +5364,31 @@ fn run_deferred_finishes(module: Words, defer_meta: Words, defer_tapes: Words) -
         module[row + 6] = returns;
         if pending != 0 {
             pend_jobs.push(i);
+            pend_jobs.push(final_len);
+            pend_jobs.push(orig_len);
         }
         i = i + 1;
     }
-    let _ = par_emit_end();
     if pend_jobs.length != 0 {
-        let replay_tape_buf: Array<U32> = [];
-        let replay_tape = &replay_tape_buf;
         var pi = 0u32;
         while pi < pend_jobs.length {
             let idx = pend_jobs[pi];
+            let final_len_p = pend_jobs[pi + 1];
+            let orig_len_p = pend_jobs[pi + 2];
             let base = idx * 5;
             let row = defer_meta[base];
-            let raw_tail = defer_meta[base + 1];
             let pending = defer_meta[base + 2];
-            if pending_may_resolve_const(module, pending) {
-                let toff = defer_meta[base + 3];
-                let tlen = defer_meta[base + 4];
-                let _ = reset_words(replay_tape, 0);
-                if tlen != 0 { copy_code_words(replay_tape, 0, defer_tapes, toff, tlen); }
-                if (replay_tape[6] & TAPE_FLAG_CONTROL) != 0 {
-                    hoist_partially_redundant_products(replay_tape);
-                }
-                let rtail = normalize_tape(replay_tape, raw_tail);
-                if (replay_tape[6] & TAPE_FLAG_CONTROL) != 0 {
-                    promote_scratch_joins(replay_tape, rtail);
-                }
+            if orig_len_p != 0 && pending_may_resolve_const(module, pending) {
+                let _ = reset_words(out_meta, 0);
+                let _ = par_load_job(job_of_orig[idx], out_tapes, out_meta);
                 let _ = reset_words(orig_packed, 0);
-                save_body(orig_packed, replay_tape, rtail);
+                let _ = copy_code_words(orig_packed, 0, out_tapes, final_len_p, orig_len_p);
                 retain_replay(module, row, pending, orig_packed);
             }
-            pi = pi + 1;
+            pi = pi + 3;
         }
     }
+    let _ = par_emit_end();
 }
 
 fn flush_staged_finishes(module: Words) -> Unit {
@@ -5836,6 +5864,11 @@ fn index_symbols(module: Words, localities: Words, file_mod_buf: Words) -> U32 {
         append_zero_words(module, lcap);
         let lhashes = module.length;
         append_zero_words(module, lcap << 1);
+        let lbounds = module.length;
+        module.push(U32_MAX);
+        module.push(0u32);
+        let ftab_l = module[info_l + MOD_INFO_SOURCE_FILES];
+        let fcnt_l = module[info_l + MOD_INFO_SOURCE_FILE_COUNT];
         module[info_l + MOD_INFO_LOCAL_SYM_TABLE] = ltable;
         module[info_l + MOD_INFO_LOCAL_SYM_CAP] = lcap;
         module[info_l + MOD_INFO_LOCAL_SYM_HASHES] = lhashes;
@@ -5844,6 +5877,12 @@ fn index_symbols(module: Words, localities: Words, file_mod_buf: Words) -> U32 {
             let is_ns = ns_row_map != 0 && module[ns_row_map + (row - 2) / MOD_FN_STRIDE] != 0;
             let fid = module[local_row_map + (row - 2) / MOD_FN_STRIDE];
             if !special_entry_function(module, row) && !is_ns && fid != 0 {
+                if fid <= fcnt_l {
+                    let fstart_l = module[ftab_l + (fid - 1) * 3];
+                    let fend_l = module[ftab_l + (fid - 1) * 3 + 1];
+                    if fstart_l < module[lbounds] { module[lbounds] = fstart_l; }
+                    if fend_l > module[lbounds + 1] { module[lbounds + 1] = fend_l; }
+                }
                 let first = module[row];
                 let stop = module[row + MOD_FN_NAME_END];
                 let h64 = source_name_hash64(first, stop);
@@ -7057,7 +7096,7 @@ fn evaluate_all_functions(module: Words, end: U32, debug_profile: U32, raw_unit:
                         return finish_module_error(module, error_out, status);
                     }
                     if guarded { let _ = par_stage_begin(&defer_meta_buf, &defer_tapes_buf); }
-                    if par_finish && defer_tapes_buf.length >= 380000 {
+                    if par_finish && defer_tapes_buf.length >= 650000 {
                         let _ = par_stage_end();
                         run_deferred_finishes(module, &defer_meta_buf, &defer_tapes_buf);
                         let _ = reset_words(&defer_meta_buf, 0);
