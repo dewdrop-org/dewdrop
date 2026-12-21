@@ -1059,6 +1059,73 @@ fn run_case_forged_bound_witness_trap(err: Words) -> U32 {
     0u32
 }
 
+fn run_case_forged_bound_div0_mini(err: Words) -> U32 {
+    // R5-K1a: Mini-tape containing trapping `OP_I32_DIV_U(1, 0)` MUST NOT pass `proof_check_tape_bound`!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 21u32, 7u32, 28u32, 0u32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_DIV_U, PSIDE_LOCAL_TAG, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, &err6) { return 121u32; }
+    0u32
+}
+
+fn run_case_forged_bound_unreachable_cond(err: Words) -> U32 {
+    // R5-K1b: Straight-line `cond = OP_CONST 1` inside an unreachable branch block MUST NOT pass!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 21u32, 7u32, 35u32, 0u32,
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_BRANCH, PSIDE_LOCAL_TAG, PSIDE_LOCAL_TAG | 14u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 28u32,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, &err6) { return 122u32; }
+    0u32
+}
+
+fn run_case_unbound_kcore_obs_zero(err: Words) -> U32 {
+    // R5-K3: Unbound `proof_check_tape` (`pside = []`) MUST report `kcore_obs == 0` (never > 0)!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 0u32, 0u32];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    let empty_ps: Array<U32> = [];
+    let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_bound(&pt, &ft, 1u32, &t, &empty_ps, &err6) { return 123u32; }
+    if err6[4] != 0u32 || err6[5] != 1u32 { return 124u32; }
+    0u32
+}
+
 export fn main() -> U32 {
     let tape: Array<U32> = [];
     let c42 = mk_const_tape(&tape, 42u32);
@@ -1125,6 +1192,9 @@ export fn main() -> U32 {
     r = run_case_forged_bound_pside_wrap(&err); if r != 0 { return r; }
     r = run_case_forged_phi_3pred(&err); if r != 0 { return r; }
     r = run_case_forged_bound_witness_trap(&err); if r != 0 { return r; }
+    r = run_case_forged_bound_div0_mini(&err); if r != 0 { return r; }
+    r = run_case_forged_bound_unreachable_cond(&err); if r != 0 { return r; }
+    r = run_case_unbound_kcore_obs_zero(&err); if r != 0 { return r; }
     0u32
 }
 """
@@ -1143,7 +1213,7 @@ export fn main() -> U32 {
     ex = run([str(out_bin)], check=False)
     if ex.returncode != 0:
         raise RuntimeError(f"Adversarial TCB proof_check test failed with exit {ex.returncode}:\n{ex.stderr}")
-    print("  [ok] adversarial TCB forged-proof-tape tests passed (60/60 valid & forged tapes across all 15 PCHK_ERR_* codes verified)")
+    print("  [ok] adversarial TCB forged-proof-tape tests passed (63/63 valid & forged tapes across all 15 PCHK_ERR_* codes verified)")
 
 
 def check_positive_and_optimizer_parity(compiler: Path, dew_cli: Path, tmp: Path) -> None:
@@ -2072,6 +2142,102 @@ fn bad_scrut(xs: &Array<U32>, other: OptU) -> OptU {
 }
 export fn main() -> U32 { let a: Array<U32> = [1u32]; let _ = bad_scrut(&a, OptU::None); 0u32 }
 """),
+        # Round-5 / Wave I5 regressions:
+        ("r5_preproof_compaction_stale_pside", "[UNDECIDED]", """
+export fn one_or_two(b: Bool) -> U32 {
+    if b { return 1u32; }
+    2u32
+}
+export fn stale_pside_bug(b: Bool, x: U32) -> U32 {
+    let d = one_or_two(b);
+    let q = 10u32 / d;
+    let v = x + 1u32;
+    let c = 777u32;
+    prove v == 777u32
+    q + v + c
+}
+export fn main() -> U32 { stale_pside_bug(false, 0u32) }
+"""),
+        ("r5_req_push_time_travel", "[UNDECIDED]", """
+fn req_push_poison(xs: &Array<U32>, k: U32) -> U32 {
+    requires k == xs.length
+    returns(r => r == 1u32)
+    let _ = xs.push(42u32);
+    let ok = k == xs.length;
+    let r = if ok { 1u32 } else { 0u32 };
+    prove r == 1u32
+    r
+}
+export fn main() -> U32 { let a: Array<U32> = [10u32]; req_push_poison(&a, 1u32) }
+"""),
+        ("r5_dead_guard_prove_false", "[REFUTED]", """
+fn dead_guarded_bug(x: U32) -> U32 {
+    guard x == 0u32 return 0u32
+    prove false
+    x
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("r5_ghost_arg_replay_poison", "[UNDECIDED]", """
+fn bad_fn(x: U32, y: U32) -> U32 {
+    returns(r => r == 5u32)
+    prove x == 5u32
+    if y == 0u32 { x } else { x + 1u32 }
+}
+proof "ghost call" { prove bad_fn(5u32, 0u32) == 5u32 }
+export fn main() -> U32 { 0u32 }
+"""),
+        ("r5_conditional_assume_hoist", "[UNDECIDED]", """
+export fn conditional_assume_hoist(x: U32) -> U32 {
+    if x == 0u32 {
+        assume x == 42u32
+    }
+    prove x == 42u32
+    x
+}
+export fn main() -> U32 { conditional_assume_hoist(1u32) }
+"""),
+        ("r5_cond_implies_nondom", "[UNDECIDED]", """
+fn bug_cond_implies(c0: Bool, x: U32, lim: U32) -> U32 {
+    requires x <= lim
+    let cond = if c0 {
+        if x < lim { return 0u32; }
+        false
+    } else {
+        true
+    };
+    let next = if cond { x + 1u32 } else { x };
+    prove next <= lim
+    next
+}
+export fn main() -> U32 { bug_cond_implies(false, 10u32, 10u32) }
+"""),
+        ("r5_stale_cond_truncate", "[UNDECIDED]", """
+fn stale_cond_truncate(xs: &Array<U32>, idx: U32) -> U32 {
+    let ok = idx < xs.length;
+    let _ = xs.truncate(0u32);
+    if ok {
+        prove idx < xs.length
+        return 1u32;
+    }
+    0u32
+}
+export fn main() -> U32 { let a: Array<U32> = [10u32]; stale_cond_truncate(&a, 0u32) }
+"""),
+        ("r5_infinite_recur_push", "[UNDECIDED]", """
+recursive fn inf_recur(xs: &Array<U32>, idx: U32) -> U32 {
+    requires idx > xs.length
+    decreases idx
+    let _ = xs.push(42u32);
+    let n = xs.length;
+    let empty: Array<U32> = [];
+    if n > empty.length {
+        return inf_recur(&empty, n);
+    }
+    0u32
+}
+export fn main() -> U32 { 0u32 }
+"""),
     ]
     for name, expected_tag, src_text in neg_cases:
         p = tmp / f"prover_neg_{name}.dew"
@@ -2483,7 +2649,7 @@ export fn main() -> U32 {
     if r_r4_pos.returncode != 0 or r_r4_pos.stdout:
         raise RuntimeError(f"R4 positive regressions failed (rc={r_r4_pos.returncode}):\n{r_r4_pos.stderr}")
 
-    # Nested `prove` inside `prove` must be rejected cleanly by frontend!
+    # Nested `prove` inside `prove` AND `requires`/`returns` after `guard` must be rejected cleanly by frontend!
     nested_p = tmp / "r4_nested_prove.dew"
     nested_p.write_text("fn f() -> U32 { prove { prove true; true }; 0u32 }\nexport fn main() -> U32 { f() }\n")
     r_np = subprocess.run(
@@ -2497,6 +2663,27 @@ export fn main() -> U32 {
     )
     if r_np.returncode == 0:
         raise RuntimeError("nested `prove` inside `prove` must be rejected!")
+
+    guard_req_p = tmp / "r5_guard_after_requires.dew"
+    guard_req_p.write_text(
+        "fn bad_g(x: U32) -> U32 {\n"
+        "    guard x == 0u32 return 999u32\n"
+        "    returns(r => r == 1u32)\n"
+        "    1u32\n"
+        "}\n"
+        "export fn main() -> U32 { bad_g(0u32) }\n"
+    )
+    r_gr = subprocess.run(
+        [str(compiler), "--prove-only", str(guard_req_p)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if r_gr.returncode == 0:
+        raise RuntimeError("`returns`/`requires` after `guard` must be rejected!")
 
     print("  [ok] prover soundness & regression tests passed (signed I32, BMC requires/no-hang, let-spec, rem guard, diamond inv, JIT gas, R4, --prove-only)")
 

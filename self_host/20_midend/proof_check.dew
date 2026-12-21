@@ -656,6 +656,11 @@ local fn pchk_valid_phi_join(fact_table: Words, tape: Words, blk_preds: Words, a
     } else if op == OP_PHI {
         let owner = tape[row + 2];
         if !pchk_row_valid(tape, owner) || tape[owner] != OP_BLOCK || owner >= row { return false; }
+        var pr = owner + TAPE_STRIDE;
+        while pr < row {
+            if tape[pr] == OP_BLOCK { return false; }
+            pr = pr + TAPE_STRIDE;
+        }
         let bi = owner / TAPE_STRIDE;
         if bi >= blk_preds.length || blk_preds[bi] != 2u32 { return false; }
         let mv0 = tape[row + 1];
@@ -900,11 +905,126 @@ local fn pchk_witness_entails_cmp_row(
     false
 }
 
-local fn pchk_mini_op_may_trap_or_call(op: U32) -> Bool {
-    op == OP_TRAP || op == OP_UNREACHABLE || op == OP_CALL || op == OP_CALL_INDIRECT ||
-        op == OP_RUNTIME_CALL || (op >= OP_GUARD_NULL && op <= OP_GUARD_TRUE) ||
-        op == OP_GUARD_ZERO || op == OP_GUARD_DIV_OVERFLOW || op == OP_GUARD_BOUNDS ||
-        op == OP_MATCH_TABLE
+// Strict allowlist for straight-line `K_CORE` mini-tapes (no traps, calls, guards, div/rem, memory, or CFG!).
+local fn pchk_mini_op_allowed_straight(op: U32) -> Bool {
+    op == OP_CONST || op == OP_PARAM || op == OP_PARAM_U8 || op == OP_BOOL_PROOF ||
+        op == OP_I32_EQZ || op == OP_I32_AND || (op >= OP_I32_EQ && op <= OP_I32_GE_U)
+}
+
+// Strict allowlist for 2-arm short-circuit `&&` `OP_PHI` diamond `K_CORE` mini-tapes.
+local fn pchk_mini_op_allowed_phi(op: U32) -> Bool {
+    pchk_mini_op_allowed_straight(op) ||
+        op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE || op == OP_EDGE_MOVE || op == OP_PHI
+}
+
+// Validate a 2-arm short-circuit `c1 && c2` `OP_PHI(false, c2)` diamond in `pside[mbase..mbase+mlen]`
+// rooted at `cond` (`PSIDE_LOCAL_TAG | val`, `OP_PHI` of `TY_BOOL`). Writes `[c1, c2]` into `out_c` on success.
+local fn pchk_extract_kcore_and_phi(pside: Words, mbase: U32, mlen: U32, cond: U32, out_c: Words) -> Bool {
+    let val = cond & PSIDE_VAL_MASK;
+    let mr = mbase + val;
+    if pside[mr] != OP_PHI || pside[mr + 6] != TY_BOOL { return false; }
+    let phi_owner = pside[mr + 2];
+    if (phi_owner & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG { return false; }
+    let po = phi_owner & PSIDE_VAL_MASK;
+    if (po % TAPE_STRIDE) != 0u32 || po + TAPE_STRIDE > mlen || po >= val || pside[mbase + po] != OP_BLOCK {
+        return false;
+    }
+    var br_off = U32_MAX;
+    var c1 = U32_MAX;
+    var b_yes = U32_MAX;
+    var b_no = U32_MAX;
+    var c2 = U32_MAX;
+    var c2_mv = U32_MAX;
+    var c2_edge = U32_MAX;
+    var z_mv = U32_MAX;
+    var z_edge = U32_MAX;
+    var edge_cnt = 0u32;
+    var off = 0u32;
+    while off + TAPE_STRIDE <= mlen {
+        let rop = pside[mbase + off];
+        if !pchk_mini_op_allowed_phi(rop) { return false; }
+        if rop == OP_BLOCK {
+            if br_off == U32_MAX { return false; }
+        } else if rop == OP_BRANCH {
+            if br_off != U32_MAX { return false; }
+            br_off = off;
+            c1 = pside[mbase + off + 1];
+            b_yes = pside[mbase + off + 2];
+            b_no = pside[mbase + off + 6];
+        } else if rop == OP_EDGE {
+            edge_cnt = edge_cnt + 1u32;
+            if br_off == U32_MAX { return false; }
+        } else if rop == OP_EDGE_MOVE && pside[mbase + off + 6] == cond {
+            if pside[mbase + off + 2] != 0u32 { return false; }
+            let sv = pside[mbase + off + 1];
+            let ev = pside[mbase + off + 4];
+            let st = sv & PSIDE_TAG_MASK;
+            let svv = sv & PSIDE_VAL_MASK;
+            if st == PSIDE_LOCAL_TAG && svv + TAPE_STRIDE <= mlen && (svv % TAPE_STRIDE) == 0u32 &&
+                pside[mbase + svv] == OP_CONST && pside[mbase + svv + 1] == 0u32 && pside[mbase + svv + 2] == 0u32 {
+                if z_edge != U32_MAX { return false; }
+                z_mv = PSIDE_LOCAL_TAG | off;
+                z_edge = ev;
+            } else if c2 == U32_MAX {
+                c2 = sv;
+                c2_mv = PSIDE_LOCAL_TAG | off;
+                c2_edge = ev;
+            } else {
+                return false;
+            }
+        }
+        off = off + TAPE_STRIDE;
+    }
+    if edge_cnt != 2u32 || br_off == U32_MAX || c1 == U32_MAX || c2 == U32_MAX ||
+        z_edge == U32_MAX || c2_edge == U32_MAX ||
+        (b_yes & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG || (b_no & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG ||
+        (c2_edge & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG || (z_edge & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG {
+        return false;
+    }
+    let yo = b_yes & PSIDE_VAL_MASK;
+    let no = b_no & PSIDE_VAL_MASK;
+    let ce = c2_edge & PSIDE_VAL_MASK;
+    let ze = z_edge & PSIDE_VAL_MASK;
+    if yo == no || ce == ze || yo <= br_off || no <= br_off || ce >= po || ze >= po { return false; }
+    if (yo % TAPE_STRIDE) != 0u32 || yo + TAPE_STRIDE > mlen || pside[mbase + yo] != OP_BLOCK ||
+        (no % TAPE_STRIDE) != 0u32 || no + TAPE_STRIDE > mlen || pside[mbase + no] != OP_BLOCK ||
+        (ce % TAPE_STRIDE) != 0u32 || ce + TAPE_STRIDE > mlen || pside[mbase + ce] != OP_EDGE ||
+        (ze % TAPE_STRIDE) != 0u32 || ze + TAPE_STRIDE > mlen || pside[mbase + ze] != OP_EDGE ||
+        pside[mbase + ce + 2] != phi_owner || pside[mbase + ze + 2] != phi_owner ||
+        pside[mbase + ce + 3] != c2_mv || pside[mbase + ze + 3] != z_mv {
+        return false;
+    }
+    // Verify `OP_PHI`'s move chain (`mr + 1` -> `mv + 5`) links strictly `{c2_mv, z_mv}`!
+    let pm0 = pside[mr + 1];
+    if (pm0 & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG { return false; }
+    let pm0_o = pm0 & PSIDE_VAL_MASK;
+    if (pm0_o % TAPE_STRIDE) != 0u32 || pm0_o + TAPE_STRIDE > mlen { return false; }
+    let pm1 = pside[mbase + pm0_o + 5];
+    if (pm1 & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG { return false; }
+    let pm1_o = pm1 & PSIDE_VAL_MASK;
+    if (pm1_o % TAPE_STRIDE) != 0u32 || pm1_o + TAPE_STRIDE > mlen { return false; }
+    if pside[mbase + pm1_o + 5] != 0u32 { return false; }
+    if !((pm0 == c2_mv && pm1 == z_mv) || (pm0 == z_mv && pm1 == c2_mv)) { return false; }
+    var yes_edge = U32_MAX;
+    var scan = yo + TAPE_STRIDE;
+    while scan + TAPE_STRIDE <= mlen {
+        let sop = pside[mbase + scan];
+        if sop == OP_EDGE { yes_edge = scan; break; }
+        if sop == OP_BLOCK || sop == OP_BRANCH { break; }
+        scan = scan + TAPE_STRIDE;
+    }
+    var no_edge = U32_MAX;
+    scan = no + TAPE_STRIDE;
+    while scan + TAPE_STRIDE <= mlen {
+        let sop = pside[mbase + scan];
+        if sop == OP_EDGE { no_edge = scan; break; }
+        if sop == OP_BLOCK || sop == OP_BRANCH { break; }
+        scan = scan + TAPE_STRIDE;
+    }
+    if yes_edge != ce || no_edge != ze { return false; }
+    out_c[0] = c1;
+    out_c[1] = c2;
+    true
 }
 
 // Kernel-verified semantic obligation binding for `PF_DISCHARGE` when given a `K_CORE` witness:
@@ -922,14 +1042,16 @@ local fn pchk_witness_entails_ob(
     if ob_k != POB_PROVE && ob_k != POB_RETURNS { return false; }
     let mlen = pside[rec + 6];
     let mbase = rec + PSIDE_REC_STRIDE;
-    // Reject any mini-tape containing traps, guards, or calls before accepting a K_CORE witness!
+    var all_straight = true;
     var pchk_i = 0u32;
     while pchk_i + TAPE_STRIDE <= mlen {
-        if pchk_mini_op_may_trap_or_call(pside[mbase + pchk_i]) { return false; }
+        let rop = pside[mbase + pchk_i];
+        if !pchk_mini_op_allowed_phi(rop) { return false; }
+        if !pchk_mini_op_allowed_straight(rop) { all_straight = false; }
         pchk_i = pchk_i + TAPE_STRIDE;
     }
     let cond = pside[rec + 4];
-    if pchk_witness_entails_cmp_row(fact_table, tape, pside, rec_sr, cond, wfid) {
+    if all_straight && pchk_witness_entails_cmp_row(fact_table, tape, pside, rec_sr, cond, wfid) {
         return true;
     }
     let tag = cond & PSIDE_TAG_MASK;
@@ -939,97 +1061,17 @@ local fn pchk_witness_entails_ob(
     }
     let mr = mbase + val;
     let mop = pside[mr];
-    // Handle `c1 & c2` (`OP_I32_AND` on Bool).
-    if mop == OP_I32_AND && pside[mr + 6] == TY_BOOL {
+    // Handle `c1 & c2` (`OP_I32_AND` on Bool) on strictly straight-line mini-tapes.
+    if all_straight && mop == OP_I32_AND && pside[mr + 6] == TY_BOOL {
         return pchk_witness_entails_cmp_row(fact_table, tape, pside, rec_sr, pside[mr + 1], wfid) &&
             pchk_witness_entails_cmp_row(fact_table, tape, pside, rec_sr, pside[mr + 2], wfid);
     }
-    // Handle Dew short-circuit `c1 && c2` lowered as 2-arm `OP_PHI(false_const, c2)` gated by `OP_BRANCH(c1, b_yes, b_no)`.
-    // Strictly validates CFG block alignment, distinctness, phi owner target, and `OP_EDGE[+3]` move lists!
+    // Handle Dew short-circuit `c1 && c2` lowered as 2-arm `OP_PHI(false_const, c2)`.
     if mop == OP_PHI && pside[mr + 6] == TY_BOOL {
-        let phi_owner = pside[mr + 2];
-        var br_off = U32_MAX;
-        var c1 = U32_MAX;
-        var b_yes = U32_MAX;
-        var b_no = U32_MAX;
-        var c2 = U32_MAX;
-        var c2_mv = U32_MAX;
-        var c2_edge = U32_MAX;
-        var z_mv = U32_MAX;
-        var z_edge = U32_MAX;
-        var edge_cnt = 0u32;
-        var bad = false;
-        var off = 0u32;
-        while off + TAPE_STRIDE <= mlen {
-            let rop = pside[mbase + off];
-            if rop == OP_BRANCH {
-                if br_off != U32_MAX { bad = true; break; }
-                br_off = off;
-                c1 = pside[mbase + off + 1];
-                b_yes = pside[mbase + off + 2];
-                b_no = pside[mbase + off + 6];
-            } else if rop == OP_EDGE {
-                edge_cnt = edge_cnt + 1u32;
-                if br_off == U32_MAX { bad = true; break; }
-            } else if rop == OP_RETURN {
-                bad = true; break;
-            } else if rop == OP_EDGE_MOVE && pside[mbase + off + 6] == cond {
-                let sv = pside[mbase + off + 1];
-                let ev = pside[mbase + off + 4];
-                let st = sv & PSIDE_TAG_MASK;
-                let svv = sv & PSIDE_VAL_MASK;
-                if st == PSIDE_LOCAL_TAG && svv + TAPE_STRIDE <= mlen && (svv % TAPE_STRIDE) == 0u32 &&
-                    pside[mbase + svv] == OP_CONST && pside[mbase + svv + 1] == 0u32 && pside[mbase + svv + 2] == 0u32 {
-                    if z_edge != U32_MAX { bad = true; break; }
-                    z_mv = PSIDE_LOCAL_TAG | off;
-                    z_edge = ev;
-                } else if c2 == U32_MAX {
-                    c2 = sv;
-                    c2_mv = PSIDE_LOCAL_TAG | off;
-                    c2_edge = ev;
-                } else {
-                    bad = true;
-                    break;
-                }
-            }
-            off = off + TAPE_STRIDE;
-        }
-        if !bad && edge_cnt == 2u32 && br_off != U32_MAX && c1 != U32_MAX && c2 != U32_MAX &&
-            z_edge != U32_MAX && c2_edge != U32_MAX &&
-            (b_yes & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG && (b_no & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG &&
-            (c2_edge & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG && (z_edge & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG {
-            let yo = b_yes & PSIDE_VAL_MASK;
-            let no = b_no & PSIDE_VAL_MASK;
-            let ce = c2_edge & PSIDE_VAL_MASK;
-            let ze = z_edge & PSIDE_VAL_MASK;
-            if yo != no && ce != ze &&
-                (yo % TAPE_STRIDE) == 0u32 && yo + TAPE_STRIDE <= mlen && pside[mbase + yo] == OP_BLOCK &&
-                (no % TAPE_STRIDE) == 0u32 && no + TAPE_STRIDE <= mlen && pside[mbase + no] == OP_BLOCK &&
-                (ce % TAPE_STRIDE) == 0u32 && ce + TAPE_STRIDE <= mlen && pside[mbase + ce] == OP_EDGE &&
-                (ze % TAPE_STRIDE) == 0u32 && ze + TAPE_STRIDE <= mlen && pside[mbase + ze] == OP_EDGE &&
-                pside[mbase + ce + 2] == phi_owner && pside[mbase + ze + 2] == phi_owner &&
-                pside[mbase + ce + 3] == c2_mv && pside[mbase + ze + 3] == z_mv {
-                var yes_edge = U32_MAX;
-                var scan = yo + TAPE_STRIDE;
-                while scan + TAPE_STRIDE <= mlen {
-                    let sop = pside[mbase + scan];
-                    if sop == OP_EDGE { yes_edge = scan; break; }
-                    if sop == OP_BLOCK || sop == OP_BRANCH || sop == OP_RETURN { break; }
-                    scan = scan + TAPE_STRIDE;
-                }
-                var no_edge = U32_MAX;
-                scan = no + TAPE_STRIDE;
-                while scan + TAPE_STRIDE <= mlen {
-                    let sop = pside[mbase + scan];
-                    if sop == OP_EDGE { no_edge = scan; break; }
-                    if sop == OP_BLOCK || sop == OP_BRANCH || sop == OP_RETURN { break; }
-                    scan = scan + TAPE_STRIDE;
-                }
-                if yes_edge == ce && no_edge == ze {
-                    return pchk_witness_entails_cmp_row(fact_table, tape, pside, rec_sr, c1, wfid) &&
-                        pchk_witness_entails_cmp_row(fact_table, tape, pside, rec_sr, c2, wfid);
-                }
-            }
+        let cc: Array<U32> = [0u32, 0u32];
+        if pchk_extract_kcore_and_phi(pside, mbase, mlen, cond, &cc) {
+            return pchk_witness_entails_cmp_row(fact_table, tape, pside, rec_sr, cc[0], wfid) &&
+                pchk_witness_entails_cmp_row(fact_table, tape, pside, rec_sr, cc[1], wfid);
         }
     }
     false
@@ -1163,102 +1205,31 @@ local fn pchk_valid_kcore_param_pre(
             let mlen = pside[rec + 6];
             let mbase = rec + PSIDE_REC_STRIDE;
             var has_bad = false;
+            var all_straight = true;
             var sc = 0u32;
             while sc + TAPE_STRIDE <= mlen {
-                if pchk_mini_op_may_trap_or_call(pside[mbase + sc]) { has_bad = true; break; }
+                let rop = pside[mbase + sc];
+                if !pchk_mini_op_allowed_phi(rop) { has_bad = true; break; }
+                if !pchk_mini_op_allowed_straight(rop) { all_straight = false; }
                 sc = sc + TAPE_STRIDE;
             }
             if !has_bad {
                 let cond = pside[rec + 4];
-                pchk_tighten_param_from_cmp(tape, pside, u32_pair(rec, dt), cond, is_s, &lh);
+                if all_straight {
+                    pchk_tighten_param_from_cmp(tape, pside, u32_pair(rec, dt), cond, is_s, &lh);
+                }
                 let ctag = cond & PSIDE_TAG_MASK;
                 let cval = cond & PSIDE_VAL_MASK;
                 if ctag == PSIDE_LOCAL_TAG && cval + TAPE_STRIDE <= mlen && (cval % TAPE_STRIDE) == 0u32 {
                     let mr = mbase + cval;
-                    if pside[mr] == OP_I32_AND && pside[mr + 6] == TY_BOOL {
+                    if all_straight && pside[mr] == OP_I32_AND && pside[mr + 6] == TY_BOOL {
                         pchk_tighten_param_from_cmp(tape, pside, u32_pair(rec, dt), pside[mr + 1], is_s, &lh);
                         pchk_tighten_param_from_cmp(tape, pside, u32_pair(rec, dt), pside[mr + 2], is_s, &lh);
                     } else if pside[mr] == OP_PHI && pside[mr + 6] == TY_BOOL {
-                        // Extract pure 2-way `c1 && c2` requires conjuncts (validating yes/no polarity).
-                        let phi_owner = pside[mr + 2];
-                        var c1 = U32_MAX;
-                        var b_yes = U32_MAX;
-                        var b_no = U32_MAX;
-                        var c2 = U32_MAX;
-                        var c2_mv = U32_MAX;
-                        var c2_edge = U32_MAX;
-                        var z_mv = U32_MAX;
-                        var z_edge = U32_MAX;
-                        var ec = 0u32;
-                        var bad = false;
-                        var off = 0u32;
-                        while off + TAPE_STRIDE <= mlen {
-                            let rop = pside[mbase + off];
-                            if rop == OP_BRANCH {
-                                if c1 != U32_MAX { bad = true; break; }
-                                c1 = pside[mbase + off + 1];
-                                b_yes = pside[mbase + off + 2];
-                                b_no = pside[mbase + off + 6];
-                            } else if rop == OP_EDGE {
-                                ec = ec + 1u32;
-                                if c1 == U32_MAX { bad = true; break; }
-                            } else if rop == OP_RETURN {
-                                bad = true; break;
-                            } else if rop == OP_EDGE_MOVE && pside[mbase + off + 6] == cond {
-                                let sv = pside[mbase + off + 1];
-                                let ev = pside[mbase + off + 4];
-                                let st = sv & PSIDE_TAG_MASK;
-                                let svv = sv & PSIDE_VAL_MASK;
-                                if st == PSIDE_LOCAL_TAG && svv + TAPE_STRIDE <= mlen && (svv % TAPE_STRIDE) == 0u32 &&
-                                    pside[mbase + svv] == OP_CONST && pside[mbase + svv + 1] == 0u32 && pside[mbase + svv + 2] == 0u32 {
-                                    if z_edge != U32_MAX { bad = true; break; }
-                                    z_mv = PSIDE_LOCAL_TAG | off;
-                                    z_edge = ev;
-                                } else if c2 == U32_MAX {
-                                    c2 = sv;
-                                    c2_mv = PSIDE_LOCAL_TAG | off;
-                                    c2_edge = ev;
-                                } else {
-                                    bad = true; break;
-                                }
-                            }
-                            off = off + TAPE_STRIDE;
-                        }
-                        if !bad && ec == 2u32 && c1 != U32_MAX && c2 != U32_MAX && z_edge != U32_MAX && c2_edge != U32_MAX &&
-                            (b_yes & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG && (b_no & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG &&
-                            (c2_edge & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG && (z_edge & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG {
-                            let yo = b_yes & PSIDE_VAL_MASK;
-                            let no = b_no & PSIDE_VAL_MASK;
-                            let ce = c2_edge & PSIDE_VAL_MASK;
-                            let ze = z_edge & PSIDE_VAL_MASK;
-                            if yo != no && ce != ze &&
-                                (yo % TAPE_STRIDE) == 0u32 && yo + TAPE_STRIDE <= mlen && pside[mbase + yo] == OP_BLOCK &&
-                                (no % TAPE_STRIDE) == 0u32 && no + TAPE_STRIDE <= mlen && pside[mbase + no] == OP_BLOCK &&
-                                (ce % TAPE_STRIDE) == 0u32 && ce + TAPE_STRIDE <= mlen && pside[mbase + ce] == OP_EDGE &&
-                                (ze % TAPE_STRIDE) == 0u32 && ze + TAPE_STRIDE <= mlen && pside[mbase + ze] == OP_EDGE &&
-                                pside[mbase + ce + 2] == phi_owner && pside[mbase + ze + 2] == phi_owner &&
-                                pside[mbase + ce + 3] == c2_mv && pside[mbase + ze + 3] == z_mv {
-                                var yes_edge = U32_MAX;
-                                var scan = yo + TAPE_STRIDE;
-                                while scan + TAPE_STRIDE <= mlen {
-                                    let sop = pside[mbase + scan];
-                                    if sop == OP_EDGE { yes_edge = scan; break; }
-                                    if sop == OP_BLOCK || sop == OP_BRANCH || sop == OP_RETURN { break; }
-                                    scan = scan + TAPE_STRIDE;
-                                }
-                                var no_edge = U32_MAX;
-                                scan = no + TAPE_STRIDE;
-                                while scan + TAPE_STRIDE <= mlen {
-                                    let sop = pside[mbase + scan];
-                                    if sop == OP_EDGE { no_edge = scan; break; }
-                                    if sop == OP_BLOCK || sop == OP_BRANCH || sop == OP_RETURN { break; }
-                                    scan = scan + TAPE_STRIDE;
-                                }
-                                if yes_edge == ce && no_edge == ze {
-                                    pchk_tighten_param_from_cmp(tape, pside, u32_pair(rec, dt), c1, is_s, &lh);
-                                    pchk_tighten_param_from_cmp(tape, pside, u32_pair(rec, dt), c2, is_s, &lh);
-                                }
-                            }
+                        let cc: Array<U32> = [0u32, 0u32];
+                        if pchk_extract_kcore_and_phi(pside, mbase, mlen, cond, &cc) {
+                            pchk_tighten_param_from_cmp(tape, pside, u32_pair(rec, dt), cc[0], is_s, &lh);
+                            pchk_tighten_param_from_cmp(tape, pside, u32_pair(rec, dt), cc[1], is_s, &lh);
                         }
                     }
                 }
@@ -1392,8 +1363,6 @@ fn proof_check_tape_bound(
                     out_err[1] = s;
                     return false;
                 }
-                kcore_obs = kcore_obs + 1u32;
-            } else if state_buf[a1] == 2u32 {
                 kcore_obs = kcore_obs + 1u32;
             } else {
                 kext_obs = kext_obs + 1u32;
