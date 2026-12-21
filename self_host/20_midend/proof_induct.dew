@@ -40,7 +40,8 @@ local fn pind_false_arm_exits_loop(tape: Words, hdr: U32, lb: U32, start_blk: U3
             if op == OP_EDGE { edge_row = r; break; }
             if op == OP_BRANCH { br_row = r; break; }
             if op == OP_PHI || op == OP_CONST || op == OP_EDGE_MOVE ||
-                op == OP_ALIAS || op == OP_BOOL_PROOF || op == OP_TOMBSTONE {
+                op == OP_ALIAS || op == OP_BOOL_PROOF || op == OP_TOMBSTONE ||
+                op == OP_DEBUG || op == OP_BINDING || op == OP_SCRATCH_MARK {
                 r = r + TAPE_STRIDE;
                 continue;
             }
@@ -113,7 +114,7 @@ local fn pind_ty_is_unsigned(ty: U32) -> Bool {
 
 // Purge any array-length relations in `rels[from_idx..]` whose owner may be shrunk (for upper-bound /
 // index facts) or mutated at all (for equality / lower-bound / max-len facts) inside `[start_row..end_row)`.
-local fn pind_purge_mutated_len_rels(tape: Words, start_row: U32, end_row: U32, rels: Words, from_idx: U32) -> Unit {
+fn pind_purge_mutated_len_rels(tape: Words, start_row: U32, end_row: U32, rels: Words, from_idx: U32) -> Unit {
     if from_idx >= rels.length { return; }
     let kept: Array<U32> = [];
     var ri = 0u32;
@@ -530,6 +531,93 @@ local fn pind_commit_edge_moves(tape: Words, phis: Words, srcs: Words, abs_buf: 
     pind_copy_words(rels, &new_rels);
 }
 
+// Soundly seed ALL chained short-circuit `&&` loop-header entry conditions into `(abs_buf, rels)`.
+// For `while A && B { ... }`, `hdr` branches on `A` into `yes_blk` (where `B` is evaluated and
+// moved to the join `$phi` gating loop entry) and `no_blk` (which provably exits `[hdr..lb]`).
+// Never seeds `||` arms (rejected because `no_blk` does not unconditionally exit `[hdr..lb]`).
+local fn pind_seed_header_conds(tape: Words, hdr: U32, lb: U32, abs_buf: Words, rels: Words) -> Unit {
+    var cur_blk = hdr;
+    var depth = 0u32;
+    while depth < 4u32 && cur_blk >= hdr && cur_blk < lb {
+        var row = cur_blk + TAPE_STRIDE;
+        var br = 0u32;
+        var ed = 0u32;
+        while row < lb {
+            let op = tape[row];
+            if op == OP_BRANCH { br = row; break; }
+            if op == OP_EDGE { ed = row; break; }
+            if op == OP_BLOCK || op == OP_RETURN || op == OP_TRAP || op == OP_MATCH_TABLE { return; }
+            row = row + TAPE_STRIDE;
+        }
+        if br != 0u32 {
+            let yes_blk = tape[br + 2];
+            let no_blk = tape[br + 6];
+            let yes_in = yes_blk >= hdr && yes_blk <= lb;
+            let no_in = no_blk >= hdr && no_blk <= lb;
+            if yes_in != no_in {
+                pabs_assume_host_cond(tape, tape[br + 1], yes_in, abs_buf, rels);
+                return;
+            }
+            if yes_in && pind_false_arm_exits_loop(tape, hdr, lb, no_blk, tape[br + 1]) {
+                pabs_assume_host_cond(tape, tape[br + 1], true, abs_buf, rels);
+                if yes_blk <= cur_blk || yes_blk >= lb || tape[yes_blk] != OP_BLOCK { return; }
+                // Ensure `yes_blk` has no other incoming edges before following into RHS of `&&`.
+                if pind_single_branch_pred_block(tape, hdr, yes_blk) != cur_blk { return; }
+                cur_blk = yes_blk;
+                depth = depth + 1u32;
+                continue;
+            }
+            return;
+        }
+        if ed != 0u32 && depth > 0u32 {
+            // Reached the RHS arm of `A && B`: `ed` jumps to `join_blk`, moving `B -> phi`,
+            // and `join_blk` branches on `phi` into `(body_in, exit_out)`.
+            let join_blk = tape[ed + 2];
+            if join_blk <= cur_blk || join_blk >= lb || tape[join_blk] != OP_BLOCK { return; }
+            var jbr = 0u32;
+            var jr = join_blk + TAPE_STRIDE;
+            while jr < lb {
+                let jop = tape[jr];
+                if jop == OP_BRANCH { jbr = jr; break; }
+                if jop == OP_PHI || jop == OP_CONST || jop == OP_EDGE_MOVE ||
+                    jop == OP_ALIAS || jop == OP_BOOL_PROOF || jop == OP_TOMBSTONE ||
+                    jop == OP_DEBUG || jop == OP_BINDING || jop == OP_SCRATCH_MARK {
+                    jr = jr + TAPE_STRIDE;
+                    continue;
+                }
+                return;
+            }
+            if jbr == 0u32 { return; }
+            let jphi = tape[jbr + 1];
+            let jyes = tape[jbr + 2];
+            let jno = tape[jbr + 6];
+            let jy_in = jyes >= hdr && jyes <= lb;
+            let jn_in = jno >= hdr && jno <= lb;
+            let rhs_gates_entry = (jy_in && !jn_in) ||
+                (jy_in && pind_false_arm_exits_loop(tape, hdr, lb, jno, jphi));
+            if !rhs_gates_entry { return; }
+            var rhs_cond = 0u32;
+            var mv = tape[ed + 3];
+            var ms = 0u32;
+            while ms < 64u32 && mv >= TAPE_FIRST_ROW && mv < tape.length && tape[mv] == OP_EDGE_MOVE {
+                if tape[mv + 6] == jphi { rhs_cond = tape[mv + 1]; break; }
+                mv = tape[mv + 2];
+                ms = ms + 1u32;
+            }
+            if rhs_cond >= TAPE_FIRST_ROW && rhs_cond < tape.length {
+                pabs_assume_host_cond(tape, rhs_cond, true, abs_buf, rels);
+            }
+            if jy_in && jn_in && jyes > join_blk && jyes < lb && tape[jyes] == OP_BLOCK &&
+                pind_single_branch_pred_block(tape, hdr, jyes) == join_blk {
+                cur_blk = jyes;
+                depth = depth + 1u32;
+                continue;
+            }
+        }
+        return;
+    }
+}
+
 // Verify a single `POB_INVARIANT` record anchored at `hdr`.
 // Returns PVERDICT_PROVEN / PVERDICT_REFUTED / PVERDICT_UNDECIDED.
 fn pind_verify_invariant(
@@ -587,12 +675,7 @@ fn pind_verify_invariant(
         srec = srec + PSIDE_REC_STRIDE + pside[srec + 6];
     }
     // Seed loop header branch condition true
-    let hbr = pind_find_header_branch(tape, hdr, lb);
-    if hbr != 0 {
-        let yes_blk = tape[hbr + 2];
-        let body_on_yes = yes_blk > hdr && yes_blk <= lb;
-        pabs_assume_host_cond(tape, tape[hbr + 1], body_on_yes, &step_abs, &step_rels);
-    }
+    pind_seed_header_conds(tape, hdr, lb, &step_abs, &step_rels);
 
     var saw_backedge = false;
     row = hdr + TAPE_STRIDE;
@@ -694,6 +777,23 @@ local fn pind_decode_measure(pside: Words, rec: U32, param_rows: Words, out_info
     }
 }
 
+local fn pind_rel_lt_eq(rels: Words, lo: U32, hi: U32) -> Bool {
+    if pabs_rel_has(rels, PFACT_REL_LT, lo, hi) { return true; }
+    var ri = 0u32;
+    while ri + PABS_REL_STRIDE <= rels.length {
+        if rels[ri] == PFACT_REL_EQ {
+            let a = rels[ri + 1];
+            let b = rels[ri + 2];
+            if a == lo && pabs_rel_has(rels, PFACT_REL_LT, b, hi) { return true; }
+            if b == lo && pabs_rel_has(rels, PFACT_REL_LT, a, hi) { return true; }
+            if a == hi && pabs_rel_has(rels, PFACT_REL_LT, lo, b) { return true; }
+            if b == hi && pabs_rel_has(rels, PFACT_REL_LT, lo, a) { return true; }
+        }
+        ri = ri + PABS_REL_STRIDE;
+    }
+    false
+}
+
 // Verify a `POB_DECREASES` record on a loop header `hdr` (strict decrease on every backedge).
 fn pind_verify_loop_decreases(
     tape: Words,
@@ -721,12 +821,7 @@ fn pind_verify_loop_decreases(
         }
         srec = srec + PSIDE_REC_STRIDE + pside[srec + 6];
     }
-    let hbr = pind_find_header_branch(tape, hdr, lb);
-    if hbr != 0 {
-        let yes_blk = tape[hbr + 2];
-        let body_on_yes = yes_blk > hdr && yes_blk <= lb;
-        pabs_assume_host_cond(tape, tape[hbr + 1], body_on_yes, &step_abs, &step_rels);
-    }
+    pind_seed_header_conds(tape, hdr, lb, &step_abs, &step_rels);
 
     let phis: Array<U32> = [];
     let srcs: Array<U32> = [];
@@ -757,7 +852,7 @@ fn pind_verify_loop_decreases(
                     (pind_ty_is_unsigned(tape[x + 6]) ||
                      (pabs_get_smin(&be_abs, x) >= PABS_SIGN64 && pabs_get_smin(&be_abs, x_next) >= PABS_SIGN64));
                 if x_nonneg && x_next != x {
-                    if pabs_rel_has(&be_rels, PFACT_REL_LT, x_next, x) ||
+                    if pind_rel_lt_eq(&be_rels, x_next, x) ||
                         pabs_get_umax(&be_abs, x_next) < pabs_get_umin(&be_abs, x) {
                         decreased = true;
                     }
@@ -811,11 +906,11 @@ fn pind_verify_loop_decreases(
                             (!ka_is_len && !kb_is_len && pabs_get_umax(&post_abs, kb) <= pabs_get_umin(&post_abs, ka));
                     }
                     if b_le_a && post_le {
-                        let a_le = a_next == ka || pabs_rel_has(&be_rels, PFACT_REL_LE, a_next, ka);
-                        let a_lt = a_next != ka && (pabs_rel_has(&be_rels, PFACT_REL_LT, a_next, ka) ||
+                        let a_le = a_next == ka || pabs_rel_has(&be_rels, PFACT_REL_LE, a_next, ka) || pind_rel_lt_eq(&be_rels, a_next, ka);
+                        let a_lt = a_next != ka && (pind_rel_lt_eq(&be_rels, a_next, ka) ||
                             (!ka_is_len && pabs_get_umax(&be_abs, a_next) < pabs_get_umin(&be_abs, ka)));
-                        let b_ge = b_next == kb || pabs_rel_has(&be_rels, PFACT_REL_LE, kb, b_next);
-                        let b_gt = b_next != kb && (pabs_rel_has(&be_rels, PFACT_REL_LT, kb, b_next) ||
+                        let b_ge = b_next == kb || pabs_rel_has(&be_rels, PFACT_REL_LE, kb, b_next) || pind_rel_lt_eq(&be_rels, kb, b_next);
+                        let b_gt = b_next != kb && (pind_rel_lt_eq(&be_rels, kb, b_next) ||
                             (!kb_is_len && pabs_get_umin(&be_abs, b_next) > pabs_get_umax(&be_abs, kb)));
                         if (a_le && b_gt) || (a_lt && b_ge) {
                             decreased = true;
@@ -835,7 +930,7 @@ fn pind_verify_loop_decreases(
                 let b_nonneg = kb >= TAPE_FIRST_ROW && kb < tape.length &&
                     (pind_ty_is_unsigned(tape[kb + 6]) ||
                      (pabs_get_smin(&be_abs, kb) >= PABS_SIGN64 && pabs_get_smin(&be_abs, b_next) >= PABS_SIGN64));
-                let b_gt = b_nonneg && b_next != kb && (pabs_rel_has(&be_rels, PFACT_REL_LT, kb, b_next) ||
+                let b_gt = b_nonneg && b_next != kb && (pind_rel_lt_eq(&be_rels, kb, b_next) ||
                     pabs_get_umin(&be_abs, b_next) > pabs_get_umax(&be_abs, kb));
                 if b_gt && pabs_get_umax(&be_abs, kb) <= kval && pabs_get_umax(&be_abs, b_next) <= kval {
                     decreased = true;
