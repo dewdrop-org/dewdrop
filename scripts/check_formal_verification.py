@@ -2761,8 +2761,36 @@ fn diamond_loop_inv(pos: U32, end: U32, a: U32, b: U32) -> U32 {
     sum
 }
 
+fn w3_bit_mask_exact(x: U32) -> Bool {
+    let bit = x & 8u32;
+    if bit == 0u32 { return false; }
+    prove bit == 8u32;
+    true
+}
+
+fn w3_bit_mask_multibit(x: U32) -> U32 {
+    let m = x & 12u32;
+    if m == 0u32 { return 0u32; }
+    prove m >= 4u32 && m <= 12u32;
+    m
+}
+
+fn w3_total_leaf_inc(x: U32) -> U32 {
+    returns(r => r >= 1u32 && r <= 16u32)
+    (x & 15u32) + 1u32
+}
+
+fn w3_pside_survives_rooted_liveness(a: U32) -> U32 {
+    let p = u32_pair(a, 0u32);
+    prove u32_low(p) == a && u32_high(p) == 0u32;
+    w3_total_leaf_inc(a)
+}
+
 export fn main() -> U32 {
     let _ = cmp_i32(1u32, 2u32);
+    let _ = w3_bit_mask_exact(8u32);
+    let _ = w3_bit_mask_multibit(12u32);
+    let _ = w3_pside_survives_rooted_liveness(5u32);
     diamond_loop_inv(0u32, 4u32, 1u32, 2u32)
 }
 """
@@ -3388,6 +3416,24 @@ recursive fn inf_recur(xs: &Array<U32>, idx: U32) -> U32 {
     0u32
 }
 export fn main() -> U32 { 0u32 }
+"""),
+        ("w3_multibit_and_not_12", "[UNDECIDED]", """
+fn multibit_bad12(x: U32) -> U32 {
+    let m = x & 12u32;
+    if m == 0u32 { return 0u32; }
+    prove m == 12u32;
+    m
+}
+export fn main() -> U32 { multibit_bad12(4u32) }
+"""),
+        ("w3_multibit_and_not_8", "[UNDECIDED]", """
+fn multibit_bad8(x: U32) -> U32 {
+    let m = x & 12u32;
+    if m == 0u32 { return 0u32; }
+    prove m == 8u32;
+    m
+}
+export fn main() -> U32 { multibit_bad8(4u32) }
 """),
     ]
     for name, expected_tag, src_text in neg_cases:
