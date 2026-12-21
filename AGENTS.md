@@ -89,6 +89,7 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 - **Dogfood `dewbug`:** Use Dewdrop's 100% self-hosted debugger (`just dewbug`, `./build/dewbug`) for debugging Dew programs rather than reaching for `gdb` or `lldb`. See [`docs/debugging-guide.md`](docs/debugging-guide.md) and [`docs/debugging-architecture.md`](docs/debugging-architecture.md).
 - **Always bound debugger/emulator commands with `timeout`:** Wrap `dewbug`, `gdb`, QEMU, and interactive probes with a hard timeout (e.g., `timeout 30s ...`) so a hung target or loop can never stall a session.
 - **Use `--time-passes` for compiler latency:** Run `build/dewdrop-dew --time-passes ...` to profile compiler phases without `perf` or ad-hoc `gdb` loops.
+- **Real benchmarks & RSS measurement:** Never declare an optimization verified from spill counts or synthetic tests alone; run the real benchmark corpus before reporting a win. Use `-Dspills=true` alongside `dewbug` and `--time-passes`. Because `/usr/bin/time` is absent and Python `fork` pollutes `ru_maxrss`, measure peak RSS with `scripts/measure_process.c`.
 
 ### Dew & Compiler Invariants
 - **Check the spec first:** Read [`docs/dew-syntax.md`](docs/dew-syntax.md) (and [`docs/runtime.md`](docs/runtime.md#compilation-and-effect-contract) for freestanding runtime work) before changing syntax, semantics, or ABI behavior.
@@ -98,9 +99,25 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 - **Shared Tape IR mid-end first:** New optimizations belong in the shared Tape IR (`self_host/20_midend/native_ssa_opt.dew`) gated by `TargetProfile` (`TPROF_*`) so x86-64, AArch64, RV64, and Wasm32 all benefit; add ISA-specific backend lowering only when a measured benchmark demonstrates a clear need.
 - **SSA constants & `OP_DEBUG` preservation:** Use named constants in `self_host/00_schema/ir_opcodes.dew` (`OP_*`, `CODE_FLAG_*`, `MOD_*`) instead of raw opcode literals (`op == 4`, `op == 16`) or ad-hoc bit numbers. Every optimization pass that scans or rewrites SSA tape rows must preserve the parallel debug side-table (`dbg` / `debug_side_remap`) and `OP_DEBUG` (`op == 16`) so `--opt=release --debug-info=full` emits byte-identical `.text` to `--opt=release`.
 - **Keep `self_host/sources.txt` & layer boundaries in sync:** If you add or rename files under `self_host/`, place them in the appropriate numbered layer (`00_schema/`..`40_driver/`), update `self_host/sources.txt` in monotonic layer order, and run `just check-layers`.
+- **Fix root causes, never work around compiler bugs:** If adopting a Dew feature (e.g., `local fn`) exposes a compiler bug, fix the compiler and add a regression test—do not silently revert usages.
+- **No silent fallbacks or blind bytecode edits:** Verification scripts must fail loudly on tool or architecture errors (use `llvm-objcopy`/`llvm-objdump` for cross-ISA ELF inspection; never fall back to whole `.o` size). Verify any edit to raw machine-code constants via `llvm-objdump` disassembly, and update `native_clobber.dew` and `check_register_clobbers.dew` alongside any register or clobber fix.
 - **Optimization materiality:** Do not discard substantial target runtime or code-size wins over trivial secondary noise (<0.5% compile RSS/time drift or a few bytes of `.text`). Keep reverted experiments on a branch or patch file rather than discarding them with `git checkout`.
 - **Multi-agent campaigns:** Partition parallel workers by explicit disjoint path globs (separating `stdlib/`, `runtime/checked/`, and `self_host/`) to avoid cross-slice rebase collisions.
 - **Never commit generated artifacts:** Keep build outputs inside `build/` and leave the working tree clean of stray scratch files.
+
+### Pre-PR Checks & Release Checklist
+- **Pre-PR scope checks:**
+  - After rebasing onto a moved `origin/master`, run `git diff --name-status ORIG_HEAD..HEAD` to catch newly added files that belong in your migration.
+  - Touching `stdlib/` → run `just check-stdlib-manifest && just check-stdlib-modules` (`fixtures/stdlib/<stem>.dew` must match `stdlib/<stem>.dew`).
+  - Touching `self_host/20_midend/` or `self_host/30_backends/` → run `just check-cross` locally.
+  - Touching `tooling/cli/` paths → verify Windows `\` separators and `C:\` drive-letter handling.
+  - Prefer POSIX `sh` or compiled Dew over introducing new Python scripts when existing commands suffice.
+- **Release checklist (before tagging `vX.Y.Z`):**
+  1. Dry-run `build_release_tools.py` locally.
+  2. Verify `packages/cli/package.json` `repository.url` matches `dewdrop-org/dewdrop`.
+  3. Rebuild `just language-service` before building `website/dist`.
+  4. Watch the Release workflow until all assets publish.
+  5. Deploy `website/dist/` → `ps-7-0:/var/www/html/main` and `website/dist-docs/` → `ps-7-0:/var/www/html/docs` (check `/etc/nginx/` for host config; never run `grep -r ~/`).
 
 ---
 
