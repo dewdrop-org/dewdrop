@@ -1126,6 +1126,204 @@ fn run_case_unbound_kcore_obs_zero(err: Words) -> U32 {
     0u32
 }
 
+fn mk_branch_clamp_tape(t: &Array<U32>) -> Unit {
+    // r7=param x, r14=c10, r21=(x<10), r28=br(yes=35,no=56), r35=yes_blk, r42=mv0, r49=e0,
+    // r56=no_blk, r63=mv1, r70=e1, r77=join_blk, r84=phi84, r91=ret
+    let src: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 56u32,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
+        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 49u32, 63u32, 84u32,
+        OP_EDGE, 0u32, 77u32, 42u32, 0u32, 42u32, 0u32,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
+        OP_EDGE_MOVE, 14u32, 0u32, 0u32, 70u32, 0u32, 84u32,
+        OP_EDGE, 0u32, 77u32, 63u32, 0u32, 63u32, 0u32,
+        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,
+        OP_PHI, 42u32, 77u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_RETURN, 84u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    var i = 0u32;
+    while i < src.length { t.push(src[i]); i = i + 1u32; }
+}
+
+fn run_case_valid_branch_refine_kcore(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    mk_branch_clamp_tape(&t);
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        91u32, POB_RETURNS, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 91u32, 14u32, 0u32,
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LE_U, PSIDE_PARAM_TAG | PSIDE_RET_BINDER_ORD, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 14u32, 0u32, 10u32, 10u32, 0u32,
+        PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 84u32, 0u32, 0u32, 10u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 14u32, U32_MAX,
+        PF_BRANCH_REFINE, 1u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_JOIN, 2u32, 1u32, 0u32,
+        PF_DISCHARGE, 0u32, 2u32, U32_MAX
+    ];
+    let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_certify(&pt, &ft, 1u32, &t, &pside, &err6) { return 125u32; }
+    if err6[2] != 3u32 || err6[3] != 0u32 || err6[4] != 1u32 || err6.length != 24u32 { return 126u32; }
+    0u32
+}
+
+fn run_case_forged_branch_wrong_polarity(err: Words) -> U32 {
+    // Forging `x in [0, 9]` on the FALSE (`no_blk=56`) arm of `x < 10` MUST fail with PCHK_ERR_BAD_BRANCH!
+    let t: Array<U32> = [];
+    mk_branch_clamp_tape(&t);
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 56u32, 0u32, 9u32, PFACT_SCOPE_ROW];
+    let pt: Array<U32> = [PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_BRANCH { return 127u32; }
+    0u32
+}
+
+fn run_case_forged_branch_global_leak(err: Words) -> U32 {
+    // Forging `PF_BRANCH_REFINE` with global `flags == 0` instead of `PFACT_SCOPE_ROW` MUST fail!
+    let t: Array<U32> = [];
+    mk_branch_clamp_tape(&t);
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 9u32, 0u32];
+    let pt: Array<U32> = [PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32 | U32_SIGN_BIT];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_BRANCH { return 128u32; }
+    0u32
+}
+
+fn run_case_forged_branch_cross_blk_discharge(err: Words) -> U32 {
+    // Using a `yes_blk(35)`-scoped fact to discharge a `POB_PROVE` anchored inside `no_blk(63)` MUST fail!
+    let t: Array<U32> = [];
+    mk_branch_clamp_tape(&t);
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        63u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 63u32, 14u32, 0u32,
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LT_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW];
+    let pt: Array<U32> = [
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_OB { return 129u32; }
+    0u32
+}
+
+fn run_case_forged_branch_returns_leak(err: Words) -> U32 {
+    // Using a `yes_blk(35)`-scoped fact to discharge `POB_RETURNS` directly MUST fail!
+    let t: Array<U32> = [];
+    mk_branch_clamp_tape(&t);
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        91u32, POB_RETURNS, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 91u32, 14u32, 0u32,
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW];
+    let pt: Array<U32> = [
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_OB { return 130u32; }
+    0u32
+}
+
+fn run_case_forged_branch_multipred_target(err: Words) -> U32 {
+    // Branch targeting a block with 2 incoming predecessors MUST be rejected with PCHK_ERR_BAD_BRANCH!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 7: x
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,       // 14: c10
+        OP_I32_LT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,   // 21: x < 10
+        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 42u32,      // 28: br(yes=35, no=42)
+        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,          // 35: blk35 (2 preds: br28 + e49!)
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,          // 42: blk42
+        OP_EDGE, 0u32, 35u32, 0u32, 0u32, 0u32, 0u32           // 49: edge -> blk35!
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW];
+    let pt: Array<U32> = [PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32 | U32_SIGN_BIT];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_BRANCH { return 131u32; }
+    0u32
+}
+
+fn run_case_forged_branch_not_branch_row(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    mk_branch_clamp_tape(&t);
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW];
+    let pt: Array<U32> = [PF_BRANCH_REFINE, 0u32, U32_MAX, 21u32 | U32_SIGN_BIT];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_BRANCH { return 132u32; }
+    0u32
+}
+
+fn run_case_forged_branch_idx_after_truncate(err: Words) -> U32 {
+    // Forging `PFACT_IDX_LT_LEN(i, xs)` when `SVC_ARRAY_TRUNCATE` occurs between `SVC_ARRAY_LEN32` and `OP_BRANCH` MUST fail!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,                          // 0: hdr
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,                  // 7: xs
+        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,                    // 14: idx
+        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,                   // 21: arg(xs)
+        OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 21u32, 0u32, 0u32, 0u32, TY_U32, // 28: len = xs.length
+        OP_I32_LT_U, 14u32, 28u32, 0u32, 0u32, 0u32, TY_BOOL,              // 35: idx < len
+        OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, 21u32, 0u32, 0u32, 0u32, TY_VOID, // 42: truncate!
+        OP_BRANCH, 35u32, 56u32, 0u32, 0u32, 0u32, 63u32,                  // 49: br(yes=56, no=63)
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                      // 56: yes_blk
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32                       // 63: no_blk
+    ];
+    let ft: Array<U32> = [PFACT_IDX_LT_LEN, 14u32, 7u32, 56u32, 0u32, PFACT_SCOPE_ROW];
+    let pt: Array<U32> = [PF_BRANCH_REFINE, 0u32, U32_MAX, 49u32 | U32_SIGN_BIT];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_BRANCH { return 133u32; }
+    0u32
+}
+
+fn run_case_forged_branch_phi_wrong_arm_scope(err: Words) -> U32 {
+    // Forging `PF_JOIN` on `OP_PHI` using a `no_blk(56)`-scoped fact on the `yes_blk(35)` arm MUST fail!
+    let t: Array<U32> = [];
+    mk_branch_clamp_tape(&t);
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 14u32, 0u32, 10u32, 10u32, 0u32,
+        PFACT_UINTERVAL, 7u32, 56u32, 10u32, U32_MAX, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 84u32, 0u32, 10u32, U32_MAX, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 14u32, U32_MAX,
+        PF_BRANCH_REFINE, 1u32, U32_MAX, 28u32,
+        PF_JOIN, 2u32, 1u32, 0u32
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_JOIN { return 134u32; }
+    0u32
+}
+
+fn run_case_forged_branch_arith_global_launder(err: Words) -> U32 {
+    // Laundering a `yes_blk(35)`-scoped interval through `PF_ARITH_TRANSFER` into a global fact MUST fail!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 7: x
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,       // 14: c10
+        OP_I32_LT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,   // 21: x < 10
+        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,      // 28: br(yes=35, no=49)
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,          // 35: yes_blk
+        OP_I32_ADD, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32,     // 42: x + 10
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32           // 49: no_blk
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 14u32, 0u32, 10u32, 10u32, 0u32,
+        PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 42u32, 0u32, 10u32, 19u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 14u32, U32_MAX,
+        PF_BRANCH_REFINE, 1u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_ARITH_TRANSFER, 2u32, 1u32, 0u32
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_ARITH { return 135u32; }
+    0u32
+}
+
 export fn main() -> U32 {
     let tape: Array<U32> = [];
     let c42 = mk_const_tape(&tape, 42u32);
@@ -1195,6 +1393,16 @@ export fn main() -> U32 {
     r = run_case_forged_bound_div0_mini(&err); if r != 0 { return r; }
     r = run_case_forged_bound_unreachable_cond(&err); if r != 0 { return r; }
     r = run_case_unbound_kcore_obs_zero(&err); if r != 0 { return r; }
+    r = run_case_valid_branch_refine_kcore(&err); if r != 0 { return r; }
+    r = run_case_forged_branch_wrong_polarity(&err); if r != 0 { return r; }
+    r = run_case_forged_branch_global_leak(&err); if r != 0 { return r; }
+    r = run_case_forged_branch_cross_blk_discharge(&err); if r != 0 { return r; }
+    r = run_case_forged_branch_returns_leak(&err); if r != 0 { return r; }
+    r = run_case_forged_branch_multipred_target(&err); if r != 0 { return r; }
+    r = run_case_forged_branch_not_branch_row(&err); if r != 0 { return r; }
+    r = run_case_forged_branch_idx_after_truncate(&err); if r != 0 { return r; }
+    r = run_case_forged_branch_phi_wrong_arm_scope(&err); if r != 0 { return r; }
+    r = run_case_forged_branch_arith_global_launder(&err); if r != 0 { return r; }
     0u32
 }
 """
@@ -1213,7 +1421,7 @@ export fn main() -> U32 {
     ex = run([str(out_bin)], check=False)
     if ex.returncode != 0:
         raise RuntimeError(f"Adversarial TCB proof_check test failed with exit {ex.returncode}:\n{ex.stderr}")
-    print("  [ok] adversarial TCB forged-proof-tape tests passed (63/63 valid & forged tapes across all 15 PCHK_ERR_* codes verified)")
+    print("  [ok] adversarial TCB forged-proof-tape tests passed (73/73 valid & forged tapes across all 16 PCHK_ERR_* codes verified)")
 
 
 def check_positive_and_optimizer_parity(compiler: Path, dew_cli: Path, tmp: Path) -> None:

@@ -352,9 +352,369 @@ local fn pdrv_count_blk_preds(tape: Words, blk_preds: Words) -> Unit {
     }
 }
 
+local fn pdrv_pside_has_returns(module: Words, fn_row: U32, scratch: Words) -> Bool {
+    if !proof_side_load(module, fn_row, scratch) || scratch.length < PSIDE_HDR_WORDS { return false; }
+    var rec = PSIDE_HDR_WORDS;
+    while rec + PSIDE_REC_STRIDE <= scratch.length {
+        if scratch[rec + 1] == POB_RETURNS { return true; }
+        rec = rec + PSIDE_REC_STRIDE + scratch[rec + 6];
+    }
+    false
+}
+
+local fn pdrv_tape_has_opt_target(tape: Words) -> Bool {
+    var r = TAPE_FIRST_ROW;
+    while r + TAPE_STRIDE <= tape.length {
+        let op = tape[r];
+        if op == OP_GUARD_ZERO || op == OP_GUARD_DIV_OVERFLOW || op == OP_GUARD_TRUE || op == OP_GUARD_BOUNDS ||
+            pabs_is_u32_cmp(op) || pabs_is_u64_cmp(op) {
+            return true;
+        }
+        if op == OP_RUNTIME_CALL {
+            let rsvc = tape[r + 1];
+            let svc = rsvc & RUNTIME_SVC_MASK;
+            if (rsvc & RUNTIME_SVC_PROVEN_BOUNDS_BIT) == 0u32 &&
+                (svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_GET64 ||
+                 svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+                 svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64 ||
+                 svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64) {
+                return true;
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    false
+}
+
+// Import verified callee `PFACT_SCOPE_RETURN` scalar intervals and `PFACT_TAG_IDX_LT_LEN` enum payload facts
+// into `(fact_table, ptape)` via `PF_IMPORT_CALL_FACT` BEFORE Pass C (`proof_check_tape_certify`).
+local fn pdrv_emit_call_return_facts(
+    module: Words,
+    tape: Words,
+    fact_table: Words,
+    ptape: Words,
+    row_ufid: Words,
+    row_sfid: Words
+) -> Unit {
+    let cfacts: Array<U32> = [];
+    var has_enum_call = false;
+    var row = TAPE_FIRST_ROW;
+    while row + TAPE_STRIDE <= tape.length {
+        if fact_table.length / PFACT_REC_STRIDE >= 3500u32 || ptape.length / PF_STRIDE >= 3500u32 { break; }
+        if tape[row] == OP_CALL {
+            let callee = tape[row + 1];
+            let rty = module[callee + MOD_FN_RETURN_TYPE];
+            if nominal_type(rty) {
+                let sh = rty - 16384u32;
+                if sh + MOD_FN_KIND < module.length && module[sh + MOD_FN_KIND] == MOD_KIND_ENUM {
+                    has_enum_call = true;
+                }
+            }
+            if proof_facts_load(module, callee, &cfacts) {
+                let idx = row / TAPE_STRIDE;
+                var fi = 0u32;
+                while fi + PFACT_REC_STRIDE <= cfacts.length {
+                    let fk = cfacts[fi];
+                    let fl = cfacts[fi + 5];
+                    if (fl & PFACT_SCOPE_RETURN) != 0u32 {
+                        if fk == PFACT_UINTERVAL && idx < row_ufid.length && row_ufid[idx] == U32_MAX &&
+                            cfacts[fi + 3] <= cfacts[fi + 4] {
+                            let fid = pfact_push(fact_table, PFACT_UINTERVAL, row, 0u32, u32_pair(cfacts[fi + 3], cfacts[fi + 4]));
+                            let _ = pf_emit(ptape, PF_IMPORT_CALL_FACT, fid, U32_MAX, U32_MAX);
+                            row_ufid[idx] = fid;
+                        } else if fk == PFACT_SINTERVAL && idx < row_sfid.length && row_sfid[idx] == U32_MAX &&
+                            (cfacts[fi + 3] ^ U32_SIGN_BIT) <= (cfacts[fi + 4] ^ U32_SIGN_BIT) {
+                            let fid = pfact_push(fact_table, PFACT_SINTERVAL, row, 0u32, u32_pair(cfacts[fi + 3], cfacts[fi + 4]));
+                            let _ = pf_emit(ptape, PF_IMPORT_CALL_FACT, fid, U32_MAX, U32_MAX);
+                            row_sfid[idx] = fid;
+                        }
+                    }
+                    fi = fi + PFACT_REC_STRIDE;
+                }
+            }
+        }
+        row = row + TAPE_STRIDE;
+    }
+    if has_enum_call {
+        let arr_mut: Array<U32> = [];
+        let arr_shrunk: Array<U32> = [];
+        pabs_collect_len_mutated_mod(module, tape, &arr_mut, &arr_shrunk);
+        let triples: Array<U32> = [];
+        pbridge_extract_call_tag_facts(module, tape, &arr_shrunk, &triples);
+        var ti = 0u32;
+        while ti + 2u32 < triples.length {
+            if fact_table.length / PFACT_REC_STRIDE >= 3800u32 || ptape.length / PF_STRIDE >= 3800u32 { break; }
+            let pay_r = triples[ti];
+            let arr_r = triples[ti + 1u32];
+            let tag_blk = triples[ti + 2u32];
+            let fid = pfact_push(fact_table, PFACT_IDX_LT_LEN | (PFACT_SCOPE_ROW << 16), pay_r, arr_r, u32_pair(tag_blk, 0u32));
+            let _ = pf_emit(ptape, PF_IMPORT_CALL_FACT, fid, U32_MAX, U32_MAX);
+            ti = ti + 3u32;
+        }
+    }
+}
+
+local fn pdrv_neg_cmp(op: U32) -> U32 {
+    if op == OP_I32_EQ { return OP_I32_NE; }
+    if op == OP_I32_NE { return OP_I32_EQ; }
+    if op == OP_I32_LT_U { return OP_I32_GE_U; }
+    if op == OP_I32_GE_U { return OP_I32_LT_U; }
+    if op == OP_I32_LE_U { return OP_I32_GT_U; }
+    if op == OP_I32_GT_U { return OP_I32_LE_U; }
+    if op == OP_I32_LT_S { return OP_I32_GE_S; }
+    if op == OP_I32_GE_S { return OP_I32_LT_S; }
+    if op == OP_I32_LE_S { return OP_I32_GT_S; }
+    if op == OP_I32_GT_S { return OP_I32_LE_S; }
+    if op == OP_I64_EQ { return OP_I64_NE; }
+    if op == OP_I64_NE { return OP_I64_EQ; }
+    if op == OP_I64_LT_U { return OP_I64_GE_U; }
+    if op == OP_I64_GE_U { return OP_I64_LT_U; }
+    if op == OP_I64_LE_U { return OP_I64_GT_U; }
+    if op == OP_I64_GT_U { return OP_I64_LE_U; }
+    if op == OP_I64_LT_S { return OP_I64_GE_S; }
+    if op == OP_I64_GE_S { return OP_I64_LT_S; }
+    if op == OP_I64_LE_S { return OP_I64_GT_S; }
+    if op == OP_I64_GT_S { return OP_I64_LE_S; }
+    0u32
+}
+
+local fn pdrv_flip_cmp(op: U32) -> U32 {
+    if op == OP_I32_LT_U { return OP_I32_GT_U; }
+    if op == OP_I32_LE_U { return OP_I32_GE_U; }
+    if op == OP_I32_GT_U { return OP_I32_LT_U; }
+    if op == OP_I32_GE_U { return OP_I32_LE_U; }
+    if op == OP_I32_LT_S { return OP_I32_GT_S; }
+    if op == OP_I32_LE_S { return OP_I32_GE_S; }
+    if op == OP_I32_GT_S { return OP_I32_LT_S; }
+    if op == OP_I32_GE_S { return OP_I32_LE_S; }
+    if op == OP_I64_LT_U { return OP_I64_GT_U; }
+    if op == OP_I64_LE_U { return OP_I64_GE_U; }
+    if op == OP_I64_GT_U { return OP_I64_LT_U; }
+    if op == OP_I64_GE_U { return OP_I64_LE_U; }
+    op
+}
+
+local fn pdrv_enclosing_blk(tape: Words, row: U32) -> U32 {
+    var r = row;
+    while r >= TAPE_FIRST_ROW {
+        if tape[r] == OP_BLOCK { return r; }
+        if r == TAPE_FIRST_ROW { break; }
+        r = r - TAPE_STRIDE;
+    }
+    0u32
+}
+
+// Emit kernel-checked `K_CORE` `PF_BRANCH_REFINE` facts for one arm of `OP_BRANCH` at `br_row`.
+// Records block-scoped interval facts in `blk_refs` (`[tgt_blk, ssa_row, fid, is_signed]`).
+local fn pdrv_emit_branch_arm_refine(
+    tape: Words,
+    blk_cfg: Words,
+    br_truth_pack: U64,
+    fact_table: Words,
+    ptape: Words,
+    blk_refs: Words
+) -> Unit {
+    let br_row = u32_low(br_truth_pack);
+    let br_truth = u32_high(br_truth_pack) != 0u32;
+    let yes_blk = tape[br_row + 2];
+    let no_blk = tape[br_row + 6];
+    if yes_blk == no_blk { return; }
+    let tgt_blk = if br_truth { yes_blk } else { no_blk };
+    if br_row >= tgt_blk || tgt_blk + TAPE_STRIDE > tape.length || tape[tgt_blk] != OP_BLOCK { return; }
+    let tbi = (tgt_blk / TAPE_STRIDE) * 2u32;
+    if tbi + 1u32 >= blk_cfg.length || blk_cfg[tbi] != 1u32 || blk_cfg[tbi + 1u32] != br_row { return; }
+    let a2_enc = br_row | (if br_truth { U32_SIGN_BIT } else { 0u32 });
+
+    var cond = tape[br_row + 1];
+    if cond < TAPE_FIRST_ROW || cond >= br_row || (cond % TAPE_STRIDE) != 0u32 { return; }
+    var eff_truth = br_truth;
+    var uw = 0u32;
+    while uw < 4u32 {
+        let cop0 = tape[cond];
+        if cop0 == OP_I32_EQZ {
+            let inner = tape[cond + 1];
+            if inner < TAPE_FIRST_ROW || inner >= cond || (inner % TAPE_STRIDE) != 0u32 { return; }
+            cond = inner;
+            eff_truth = !eff_truth;
+            uw = uw + 1u32;
+        } else if cop0 == OP_BOOL_PROOF {
+            let inner = tape[cond + 1];
+            if inner < TAPE_FIRST_ROW || inner >= cond || (inner % TAPE_STRIDE) != 0u32 { return; }
+            cond = inner;
+            uw = uw + 1u32;
+        } else {
+            break;
+        }
+    }
+
+    let raw_op = tape[cond];
+    let is_i32_cmp = raw_op >= OP_I32_EQ && raw_op <= OP_I32_GE_U;
+    let is_i64_cmp = raw_op >= OP_I64_EQ && raw_op <= OP_I64_GE_U;
+    if (!is_i32_cmp && !is_i64_cmp) || tape[cond + 6] != TY_BOOL { return; }
+    let ra = tape[cond + 1];
+    let rb = tape[cond + 2];
+    if ra < TAPE_FIRST_ROW || ra >= cond || (ra % TAPE_STRIDE) != 0u32 ||
+        rb < TAPE_FIRST_ROW || rb >= cond || (rb % TAPE_STRIDE) != 0u32 { return; }
+    let ta = tape[ra + 6];
+    let tb = tape[rb + 6];
+    if ta != tb { return; }
+    let eff_op = if eff_truth { raw_op } else { pdrv_neg_cmp(raw_op) };
+    if eff_op == 0u32 { return; }
+    let kind = eval_kind_from_ty(ta);
+    let is_s = eval_is_signed_kind(kind);
+
+    // 1. Array-length bounds: `idx < arr.length` -> `PFACT_IDX_LT_LEN`, `arr.length >= k` -> `PFACT_ARR_MIN_LEN`.
+    if eval_is_int_kind(kind) && !is_s {
+        let own_a = pchk_arr_len_owner(tape, ra);
+        let own_b = pchk_arr_len_owner(tape, rb);
+        let br_blk = pdrv_enclosing_blk(tape, br_row);
+        let b_len_safe = own_b != 0u32 &&
+            (if pdrv_enclosing_blk(tape, rb) == br_blk {
+                !pchk_arr_shrunk_in_range(tape, rb + TAPE_STRIDE, br_row)
+            } else {
+                !pchk_arr_shrunk_in_range(tape, TAPE_FIRST_ROW, tape.length)
+            });
+        let a_len_safe = own_a != 0u32 &&
+            (if pdrv_enclosing_blk(tape, ra) == br_blk {
+                !pchk_arr_shrunk_in_range(tape, ra + TAPE_STRIDE, br_row)
+            } else {
+                !pchk_arr_shrunk_in_range(tape, TAPE_FIRST_ROW, tape.length)
+            });
+        if b_len_safe && (eff_op == OP_I32_LT_U || eff_op == OP_I64_LT_U) {
+            let fid = pfact_push(fact_table, PFACT_IDX_LT_LEN | (PFACT_SCOPE_ROW << 16), ra, own_b, u32_pair(tgt_blk, 0u32));
+            let _ = pf_emit(ptape, PF_BRANCH_REFINE, fid, U32_MAX, a2_enc);
+        } else if a_len_safe && (eff_op == OP_I32_GT_U || eff_op == OP_I64_GT_U) {
+            let fid = pfact_push(fact_table, PFACT_IDX_LT_LEN | (PFACT_SCOPE_ROW << 16), rb, own_a, u32_pair(tgt_blk, 0u32));
+            let _ = pf_emit(ptape, PF_BRANCH_REFINE, fid, U32_MAX, a2_enc);
+        }
+        // `arr.length >= k` / `> k` / `!= 0` / `== k`
+        var len_r = 0u32;
+        var arr_own = 0u32;
+        var c_r = 0u32;
+        var cmp_op = eff_op;
+        if a_len_safe && tape[rb] == OP_CONST && tape[rb + 2] == 0u32 {
+            len_r = ra; arr_own = own_a; c_r = rb;
+        } else if b_len_safe && tape[ra] == OP_CONST && tape[ra + 2] == 0u32 {
+            len_r = rb; arr_own = own_b; c_r = ra; cmp_op = pdrv_flip_cmp(eff_op);
+        }
+        if arr_own != 0u32 {
+            let cv = tape[c_r + 1];
+            var min_len = 0u32;
+            var has_ml = false;
+            if cmp_op == OP_I32_GE_U || cmp_op == OP_I64_GE_U || cmp_op == OP_I32_EQ || cmp_op == OP_I64_EQ {
+                min_len = cv; has_ml = cv > 0u32;
+            } else if (cmp_op == OP_I32_GT_U || cmp_op == OP_I64_GT_U) && cv < U32_MAX {
+                min_len = cv + 1u32; has_ml = true;
+            } else if (cmp_op == OP_I32_NE || cmp_op == OP_I64_NE) && cv == 0u32 {
+                min_len = 1u32; has_ml = true;
+            }
+            if has_ml {
+                let fid = pfact_push(fact_table, PFACT_ARR_MIN_LEN | (PFACT_SCOPE_ROW << 16), arr_own, 0u32, u32_pair(min_len, tgt_blk));
+                let _ = pf_emit(ptape, PF_BRANCH_REFINE, fid, U32_MAX, a2_enc);
+            }
+        }
+    }
+
+    // 2. Relational branch refinement (`PFACT_REL_LT` for `OP_GUARD_BOUNDS`).
+    if eval_is_int_kind(kind) && !is_s && ra != rb {
+        if eff_op == OP_I32_LT_U || eff_op == OP_I64_LT_U {
+            let fid = pfact_push(fact_table, PFACT_REL_LT | (PFACT_SCOPE_ROW << 16), ra, rb, u32_pair(tgt_blk, 0u32));
+            let _ = pf_emit(ptape, PF_BRANCH_REFINE, fid, U32_MAX, a2_enc);
+        } else if eff_op == OP_I32_GT_U || eff_op == OP_I64_GT_U {
+            let fid = pfact_push(fact_table, PFACT_REL_LT | (PFACT_SCOPE_ROW << 16), rb, ra, u32_pair(tgt_blk, 0u32));
+            let _ = pf_emit(ptape, PF_BRANCH_REFINE, fid, U32_MAX, a2_enc);
+        }
+    }
+
+    // 3. 32-bit interval tightening (`ra <op> const` or `const <op> rb`).
+    if is_i32_cmp && (eval_is_int_kind(kind) || kind == 1u32) && kind != 5u32 && kind != 6u32 {
+        var dt = 0u32;
+        var c_r = 0u32;
+        var cmp_op = eff_op;
+        if tape[rb] == OP_CONST && tape[rb + 2] == 0u32 {
+            dt = ra; c_r = rb;
+        } else if tape[ra] == OP_CONST && tape[ra + 2] == 0u32 {
+            dt = rb; c_r = ra; cmp_op = pdrv_flip_cmp(eff_op);
+        }
+        if dt != 0u32 {
+            let raw_c = tape[c_r + 1];
+            let masked = eval_mask_int(kind, u32_pair(raw_c, 0u32));
+            let mlo = u32_low(masked);
+            let c = if is_s { u32_low(eval_sign_extend_64(kind, masked)) } else { mlo };
+            let canon_ok = if kind == 1u32 { raw_c <= 1u32 }
+                else if !is_s { raw_c == mlo }
+                else { raw_c == mlo || raw_c == c };
+            if canon_ok {
+                var lo = 0u32;
+                var hi = U32_MAX;
+                var ty_ok = true;
+                if !is_s {
+                    if ta == TY_BOOL { hi = 1u32; }
+                    else if ta == TY_U8 { hi = 255u32; }
+                    else if ta == TY_U16 { hi = 65535u32; }
+                    else if ta != TY_U32 && ta != TY_USIZE32 { ty_ok = false; }
+                } else {
+                    if ta == TY_I8 { lo = 0xFFFF_FF80u32 ^ U32_SIGN_BIT; hi = 127u32 ^ U32_SIGN_BIT; }
+                    else if ta == TY_I16 { lo = 0xFFFF_8000u32 ^ U32_SIGN_BIT; hi = 32767u32 ^ U32_SIGN_BIT; }
+                    else if ta != TY_I32 && ta != TY_ISIZE32 { ty_ok = false; }
+                }
+                if ty_ok {
+                    let bc = if is_s { c ^ U32_SIGN_BIT } else { c };
+                    var tight_ok = false;
+                    if cmp_op == OP_I32_EQ {
+                        if bc >= lo && bc <= hi { lo = bc; hi = bc; tight_ok = true; }
+                    } else if (!is_s && cmp_op == OP_I32_LE_U) || (is_s && cmp_op == OP_I32_LE_S) {
+                        if bc < hi { hi = bc; }
+                        tight_ok = lo <= hi;
+                    } else if (!is_s && cmp_op == OP_I32_LT_U) || (is_s && cmp_op == OP_I32_LT_S) {
+                        if bc > 0u32 {
+                            if bc - 1u32 < hi { hi = bc - 1u32; }
+                            tight_ok = lo <= hi;
+                        }
+                    } else if (!is_s && cmp_op == OP_I32_GE_U) || (is_s && cmp_op == OP_I32_GE_S) {
+                        if bc > lo { lo = bc; }
+                        tight_ok = lo <= hi;
+                    } else if (!is_s && cmp_op == OP_I32_GT_U) || (is_s && cmp_op == OP_I32_GT_S) {
+                        if bc < U32_MAX {
+                            if bc + 1u32 > lo { lo = bc + 1u32; }
+                            tight_ok = lo <= hi;
+                        }
+                    } else if cmp_op == OP_I32_NE {
+                        if bc == lo && lo < U32_MAX { lo = lo + 1u32; tight_ok = lo <= hi; }
+                        else if bc == hi && hi > 0u32 { hi = hi - 1u32; tight_ok = lo <= hi; }
+                    }
+                    if tight_ok {
+                        let fk = if is_s { PFACT_SINTERVAL } else { PFACT_UINTERVAL };
+                        let out_lo = if is_s { lo ^ U32_SIGN_BIT } else { lo };
+                        let out_hi = if is_s { hi ^ U32_SIGN_BIT } else { hi };
+                        let fid = pfact_push(fact_table, fk | (PFACT_SCOPE_ROW << 16), dt, tgt_blk, u32_pair(out_lo, out_hi));
+                        let _ = pf_emit(ptape, PF_BRANCH_REFINE, fid, U32_MAX, a2_enc);
+                        blk_refs.push(tgt_blk);
+                        blk_refs.push(dt);
+                        blk_refs.push(fid);
+                        blk_refs.push(if is_s { 1u32 } else { 0u32 });
+                    }
+                }
+            }
+        }
+    }
+}
+
+local fn pdrv_find_blk_ref_fid(tape: Words, blk_cfg: Words, blk_refs: Words, edge_row: U32, ssa_row: U32, is_s: U32) -> U32 {
+    var i = 0u32;
+    while i + 3u32 < blk_refs.length {
+        if blk_refs[i + 1u32] == ssa_row && blk_refs[i + 3u32] == is_s &&
+            pchk_blk_dominates(tape, blk_cfg, blk_refs[i], edge_row) {
+            return blk_refs[i + 2u32];
+        }
+        i = i + 4u32;
+    }
+    U32_MAX
+}
+
 // Synthesize real, kernel-verified `K_CORE` derivation steps (`PF_CONST`, `PF_ASSUME_PRE`,
-// unsigned & signed `PF_ARITH_TRANSFER`, `OP_SELECT`/`OP_PHI` `PF_JOIN`) from `tape` + `abs_buf`
-// into `fact_table` + `ptape`. Records per-row fact IDs in `row_ufid` / `row_sfid` (`U32_MAX` = none).
+// `PF_BRANCH_REFINE`, unsigned & signed `PF_ARITH_TRANSFER`, `OP_SELECT`/`OP_PHI` `PF_JOIN`)
+// from `tape` + `abs_buf` into `fact_table` + `ptape`. Records per-row global fact IDs in `row_ufid` / `row_sfid`.
 local fn pdrv_emit_kcore_tape(
     tape: Words,
     abs_buf: Words,
@@ -365,14 +725,11 @@ local fn pdrv_emit_kcore_tape(
 ) -> Unit {
     let nrows = tape.length / TAPE_STRIDE;
     if nrows == 0u32 || nrows > 2048u32 { return; }
-    var init_i = 0u32;
-    while init_i < nrows {
-        row_ufid.push(U32_MAX);
-        row_sfid.push(U32_MAX);
-        init_i = init_i + 1u32;
-    }
-    let blk_preds: Array<U32> = [];
-    pdrv_count_blk_preds(tape, &blk_preds);
+    while row_ufid.length < nrows { row_ufid.push(U32_MAX); }
+    while row_sfid.length < nrows { row_sfid.push(U32_MAX); }
+    let blk_cfg: Array<U32> = [];
+    pchk_build_cfg_info(tape, &blk_cfg);
+    let blk_refs: Array<U32> = [];
 
     var row = TAPE_FIRST_ROW;
     while row + TAPE_STRIDE <= tape.length {
@@ -384,7 +741,10 @@ local fn pdrv_emit_kcore_tape(
         let ty = tape[row + 6];
         let kind = eval_kind_from_ty(ty);
 
-        if op == OP_CONST && tape[row + 2] == 0u32 {
+        if op == OP_BRANCH {
+            pdrv_emit_branch_arm_refine(tape, &blk_cfg, u32_pair(row, 1u32), fact_table, ptape, &blk_refs);
+            pdrv_emit_branch_arm_refine(tape, &blk_cfg, u32_pair(row, 0u32), fact_table, ptape, &blk_refs);
+        } else if op == OP_CONST && tape[row + 2] == 0u32 {
             let raw = tape[row + 1];
             if kind == 1u32 && raw <= 1u32 {
                 let fid = pfact_push(fact_table, PFACT_UINTERVAL, row, 0u32, u32_pair(raw, raw));
@@ -468,7 +828,8 @@ local fn pdrv_emit_kcore_tape(
         } else if op == OP_PHI {
             let owner = tape[row + 2];
             if owner >= TAPE_FIRST_ROW && owner < row && (owner % TAPE_STRIDE) == 0u32 &&
-                tape[owner] == OP_BLOCK && blk_preds[owner / TAPE_STRIDE] == 2u32 {
+                tape[owner] == OP_BLOCK && (owner / TAPE_STRIDE) * 2u32 < blk_cfg.length &&
+                blk_cfg[(owner / TAPE_STRIDE) * 2u32] == 2u32 {
                 let mv0 = tape[row + 1];
                 if mv0 >= TAPE_FIRST_ROW && mv0 + TAPE_STRIDE <= tape.length && (mv0 % TAPE_STRIDE) == 0u32 &&
                     tape[mv0] == OP_EDGE_MOVE && tape[mv0 + 6] == row {
@@ -486,8 +847,10 @@ local fn pdrv_emit_kcore_tape(
                             tape[s0 + 6] == ty && tape[s1 + 6] == ty &&
                             pchk_edge_has_unique_phi_move(tape, e0, row, mv0) &&
                             pchk_edge_has_unique_phi_move(tape, e1, row, mv1) {
-                            let fa = row_ufid[s0 / TAPE_STRIDE];
-                            let fb = row_ufid[s1 / TAPE_STRIDE];
+                            let ra_ref = pdrv_find_blk_ref_fid(tape, &blk_cfg, &blk_refs, e0, s0, 0u32);
+                            let rb_ref = pdrv_find_blk_ref_fid(tape, &blk_cfg, &blk_refs, e1, s1, 0u32);
+                            let fa = if ra_ref != U32_MAX { ra_ref } else { row_ufid[s0 / TAPE_STRIDE] };
+                            let fb = if rb_ref != U32_MAX { rb_ref } else { row_ufid[s1 / TAPE_STRIDE] };
                             if fa != U32_MAX && fb != U32_MAX {
                                 let b1 = fa * PFACT_REC_STRIDE;
                                 let b2 = fb * PFACT_REC_STRIDE;
@@ -497,8 +860,10 @@ local fn pdrv_emit_kcore_tape(
                                 let _ = pf_emit(ptape, PF_JOIN, fid, fa, fb);
                                 row_ufid[idx] = fid;
                             } else {
-                                let sa = row_sfid[s0 / TAPE_STRIDE];
-                                let sb = row_sfid[s1 / TAPE_STRIDE];
+                                let rsa_ref = pdrv_find_blk_ref_fid(tape, &blk_cfg, &blk_refs, e0, s0, 1u32);
+                                let rsb_ref = pdrv_find_blk_ref_fid(tape, &blk_cfg, &blk_refs, e1, s1, 1u32);
+                                let sa = if rsa_ref != U32_MAX { rsa_ref } else { row_sfid[s0 / TAPE_STRIDE] };
+                                let sb = if rsb_ref != U32_MAX { rsb_ref } else { row_sfid[s1 / TAPE_STRIDE] };
                                 if sa != U32_MAX && sb != U32_MAX {
                                     let b1 = sa * PFACT_REC_STRIDE;
                                     let b2 = sb * PFACT_REC_STRIDE;
@@ -999,14 +1364,53 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
     pabs_propagate_range(&tape, &abs_buf, &rels, TAPE_FIRST_ROW, tape.length);
 
     // Emit real kernel-checked `K_CORE` derivation steps (`PF_CONST`, `PF_ASSUME_PRE`,
-    // unsigned/signed `PF_ARITH_TRANSFER`, `OP_SELECT`/`OP_PHI` `PF_JOIN`) into `ptape` + `fact_table`.
+    // `PF_IMPORT_CALL_FACT`, `PF_BRANCH_REFINE`, unsigned/signed `PF_ARITH_TRANSFER`,
+    // `OP_SELECT`/`OP_PHI` `PF_JOIN`) into `ptape` + `fact_table`.
     let row_ufid: Array<U32> = [];
     let row_sfid: Array<U32> = [];
     let raw_single_ret = if has_ps && !is_spec { pchk_find_single_ret(&tape) } else { 0u32 };
     let single_ret = if raw_single_ret != 0u32 && !pbridge_has_tail_fallthrough(&tape, tail_ret) &&
         (tail_ret == 0u32 || tail_ret == raw_single_ret) { raw_single_ret } else { 0u32 };
-    if has_ps && !is_spec {
-        pdrv_emit_kcore_tape(&tape, &abs_buf, &fact_table, &ptape, &row_ufid, &row_sfid);
+    let want_opt_facts = !is_spec && !is_unit && pdrv_tape_has_opt_target(&tape);
+    if (has_ps || want_opt_facts) && !is_spec {
+        let nrows_k = tape.length / TAPE_STRIDE;
+        if nrows_k > 0u32 && nrows_k <= 2048u32 {
+            var ki = 0u32;
+            while ki < nrows_k {
+                row_ufid.push(U32_MAX);
+                row_sfid.push(U32_MAX);
+                ki = ki + 1u32;
+            }
+            pdrv_emit_call_return_facts(module, &tape, &fact_table, &ptape, &row_ufid, &row_sfid);
+            pdrv_emit_kcore_tape(&tape, &abs_buf, &fact_table, &ptape, &row_ufid, &row_sfid);
+            // Emit global `POB_REQUIRES` relational/array-length facts (`PFACT_REL_LT`, `PFACT_IDX_LT_LEN`, `PFACT_ARR_MIN_LEN`)
+            if has_ps {
+                var ri = 0u32;
+                while ri + PABS_REL_STRIDE <= rels.length {
+                    if fact_table.length / PFACT_REC_STRIDE >= 3900u32 || ptape.length / PF_STRIDE >= 3900u32 { break; }
+                    let rk = rels[ri];
+                    let ra = rels[ri + 1u32];
+                    let rb = rels[ri + 2u32];
+                    if rk == PFACT_REL_LT && (ra & PABS_LEN_KEY_BIT) == 0u32 && (rb & PABS_LEN_KEY_BIT) == 0u32 &&
+                        ra >= TAPE_FIRST_ROW && ra + TAPE_STRIDE <= tape.length && (ra % TAPE_STRIDE) == 0u32 &&
+                        rb >= TAPE_FIRST_ROW && rb + TAPE_STRIDE <= tape.length && (rb % TAPE_STRIDE) == 0u32 && ra != rb {
+                        let fid = pfact_push(&fact_table, PFACT_REL_LT, ra, rb, 0u64);
+                        let _ = pf_emit(&ptape, PF_ASSUME_PRE, fid, U32_MAX, U32_MAX);
+                    } else if rk == PFACT_IDX_LT_LEN && ra >= TAPE_FIRST_ROW && ra + TAPE_STRIDE <= tape.length &&
+                        rb >= TAPE_FIRST_ROW && rb + TAPE_STRIDE <= tape.length {
+                        let fid = pfact_push(&fact_table, PFACT_IDX_LT_LEN, ra, rb, 0u64);
+                        let _ = pf_emit(&ptape, PF_ASSUME_PRE, fid, U32_MAX, U32_MAX);
+                    } else if rk == PFACT_ARR_MIN_LEN && (ra & PABS_LEN_KEY_BIT) != 0u32 && rb > 0u32 {
+                        let own = ra & (U32_MAX ^ PABS_LEN_KEY_BIT);
+                        if own >= TAPE_FIRST_ROW && own + TAPE_STRIDE <= tape.length {
+                            let fid = pfact_push(&fact_table, PFACT_ARR_MIN_LEN, own, 0u32, u32_pair(rb, 0u32));
+                            let _ = pf_emit(&ptape, PF_ASSUME_PRE, fid, U32_MAX, U32_MAX);
+                        }
+                    }
+                    ri = ri + PABS_REL_STRIDE;
+                }
+            }
+        }
     }
 
     if !is_spec {
@@ -1163,32 +1567,38 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
     }
 
     // Pass C: Independent, small, linear AOT TRUSTED KERNEL CHECK (Ruling 2: never JIT the judge!)
+    // Certifies `ptape` + `fact_table` and appends strictly kernel-verified facts into `chk_err[6..]` for Pass D.
     let chk_err: Array<U32> = [0, 0, 0, 0, 0, 0];
-    if !proof_check_tape_bound(&ptape, &fact_table, ob_count, &tape, &pside, &chk_err) {
+    if !proof_check_tape_certify(&ptape, &fact_table, ob_count, &tape, &pside, &chk_err) {
         if !silent { proof_report_failure(module[fn_row], module[fn_row + MOD_FN_NAME_END], false, POB_PROVE, chk_err[1], chk_err[0]); }
         return PROOF_VERIFY_ERR_CODE;
     }
 
-    // Pass D: Kernel passed 100% -> harvest and save verified compiler facts (strictly without user POB_ASSUME)!
-    // Prioritize `proof_check_tape_bound`-verified `K_CORE` return intervals directly from `fact_table`.
-    if !is_unit && !is_spec && !fn_has_assume {
+    // Pass D: Kernel passed 100% -> save strictly kernel-certified facts (`chk_err[6..]`) for Pass D optimization,
+    // plus interprocedural return/param summary facts (strictly omitted when `fn_has_assume` is true!).
+    if !is_unit && !is_spec {
         let verified_facts: Array<U32> = [];
-        if single_ret != 0u32 {
-            let sidx = single_ret / TAPE_STRIDE;
-            if sidx < row_ufid.length && row_ufid[sidx] != U32_MAX {
-                let fb = row_ufid[sidx] * PFACT_REC_STRIDE;
-                let rlo = fact_table[fb + 3];
-                let rhi = fact_table[fb + 4];
-                if rlo > 0u32 || rhi < U32_MAX {
-                    let _ = pfact_push(&verified_facts, PFACT_UINTERVAL | (PFACT_SCOPE_RETURN << 16), single_ret, 0u32, u32_pair(rlo, rhi));
+        if chk_err.length > 6u32 {
+            let _ = copy_code_words(&verified_facts, 0u32, &chk_err, 6u32, chk_err.length - 6u32);
+        }
+        if !fn_has_assume {
+            if single_ret != 0u32 {
+                let sidx = single_ret / TAPE_STRIDE;
+                if sidx < row_ufid.length && row_ufid[sidx] != U32_MAX {
+                    let fb = row_ufid[sidx] * PFACT_REC_STRIDE;
+                    let rlo = fact_table[fb + 3];
+                    let rhi = fact_table[fb + 4];
+                    if rlo > 0u32 || rhi < U32_MAX {
+                        let _ = pfact_push(&verified_facts, PFACT_UINTERVAL | (PFACT_SCOPE_RETURN << 16), single_ret, 0u32, u32_pair(rlo, rhi));
+                    }
                 }
             }
+            pabs_harvest_facts(&tape, tail_ret, &abs_buf, &rels, &verified_facts);
+            if pdrv_is_tagged_enum_type(module, module[fn_row + MOD_FN_RETURN_TYPE]) {
+                pbridge_harvest_enum_return_facts(&tape, tail_ret, &abs_buf, &rels, &param_rows, &verified_facts);
+            }
         }
-        pabs_harvest_facts(&tape, tail_ret, &abs_buf, &rels, &verified_facts);
-        if pdrv_is_tagged_enum_type(module, module[fn_row + MOD_FN_RETURN_TYPE]) {
-            pbridge_harvest_enum_return_facts(&tape, tail_ret, &abs_buf, &rels, &param_rows, &verified_facts);
-        }
-        if verified_facts.length != 0 {
+        if verified_facts.length != 0u32 {
             proof_facts_save(module, fn_row, &verified_facts);
         }
     }
@@ -1357,8 +1767,10 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
     var fi = 0u32;
     while fi < all_fns.length {
         let frow = all_fns[fi];
-        if pdrv_pside_has_requires(module, frow, &scratch_ps) ||
-            proof_fn_registry_kind(module, frow) == POB_SPEC_FN {
+        let has_req_or_spec = pdrv_pside_has_requires(module, frow, &scratch_ps) ||
+            proof_fn_registry_kind(module, frow) == POB_SPEC_FN;
+        let has_ret = !has_req_or_spec && pdrv_pside_has_returns(module, frow, &scratch_ps);
+        if has_req_or_spec {
             if is_address_taken(module, frow) {
                 proof_report_failure(module[frow], module[frow + MOD_FN_NAME_END], false, POB_CALL_REQUIRES, 0u32, 0u32);
                 return PROOF_VERIFY_ERR_CODE;
@@ -1367,6 +1779,11 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
             while req_keys[sl] != 0 { sl = (sl + 1) & req_mask; }
             req_keys[sl] = frow;
             req_vals[sl] = 1;
+        } else if has_ret {
+            var sl = proof_side_hash(frow) & req_mask;
+            while req_keys[sl] != 0 { sl = (sl + 1) & req_mask; }
+            req_keys[sl] = frow;
+            req_vals[sl] = 2;
         }
         fi = fi + 1u32;
     }
