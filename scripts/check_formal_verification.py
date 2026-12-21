@@ -87,8 +87,11 @@ _ASSUME_KW_RE = re.compile(r"\bassume\b")
 
 def assert_no_assume_statements(src_path: Path, rel_label: str) -> None:
     """Reject any `assume` statement anywhere in Dew source (including inline `{ assume ... }`)."""
-    raw_lines = src_path.read_text(encoding="utf-8").splitlines()
-    stripped_lines = _strip_dew_comments_and_literals("\n".join(raw_lines)).splitlines()
+    # Split strictly on `\n` (never `str.splitlines()`, which splits on `\x0c`/`\x0b`/`\u2028`
+    # inside valid Dew string literals and would desynchronize line numbers or allow bypasses).
+    raw_text = src_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+    raw_lines = raw_text.split("\n")
+    stripped_lines = _strip_dew_comments_and_literals(raw_text).split("\n")
     for lineno, (sline, rline) in enumerate(zip(stripped_lines, raw_lines), 1):
         if _ASSUME_KW_RE.search(sline):
             raise RuntimeError(f"forbidden `assume` shortcut in {rel_label}:{lineno}: {rline.strip()}")
@@ -103,20 +106,10 @@ type Words = &Array<U32>
 
 fn module_info(m: Words) -> U32 { m[0] + m[1] }
 fn compiler_phase(tag: U32) -> U32 { let _ = tag; 0 }
-fn pure_instruction(op: U32) -> Bool { op >= 65 && op < 582 }
-fn packed_mem_op(op: U32) -> Bool { op >= OP_PACKED_MEM_FIRST && op <= 594 }
-fn native_effect_op(op: U32) -> Bool { op >= 600 && op <= OP_NATIVE_EFFECT_LAST }
-fn append_zero_words(words: Words, count: U32) -> U32 {
-    var i = 0u32;
-    while i < count { words.push(0u32); i = i + 1; }
-    0u32
-}
+fn pure_instruction(op: U32) -> Bool { let _ = op; false }
+fn packed_mem_op(op: U32) -> Bool { let _ = op; false }
+fn native_effect_op(op: U32) -> Bool { let _ = op; false }
 
-fn pf_count(ptape: Words) -> U32 { ptape.length / PF_STRIDE }
-fn pf_row_op(ptape: Words, step: U32) -> U32 { ptape[step * PF_STRIDE] }
-fn pf_row_dst(ptape: Words, step: U32) -> U32 { ptape[step * PF_STRIDE + 1] }
-fn pf_row_a1(ptape: Words, step: U32) -> U32 { ptape[step * PF_STRIDE + 2] }
-fn pf_row_a2(ptape: Words, step: U32) -> U32 { ptape[step * PF_STRIDE + 3] }
 fn eval_kind_from_ty(ty: U32) -> U32 {
     if ty == TY_BOOL { return 1u32; }
     if ty == TY_U8 { return 2u32; }
@@ -777,6 +770,65 @@ fn run_case_forged_known_bits_contradict(atape: Words, err: Words) -> U32 {
     0u32
 }
 
+fn run_case_forged_measure_weaken_lb(atape: Words, err: Words) -> U32 {
+    // Forging `f_lb` (REL_LE) by weakening `f_dec` (REL_LT, phase 1) MUST be rejected by phase tags!
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_dec = mk_fact(&ft, PFACT_REL_LT, 7u32, 14u32, 1u32, 0u32);
+    let f_lb_fake = mk_fact(&ft, PFACT_REL_LE, 7u32, 14u32, 1u32, 0u32);
+    let f_term = mk_fact(&ft, PFACT_REL_LT, 7u32, 14u32, 2u32, 0u32);
+    push_step(&pt, PF_ARITH_TRANSFER, f_dec, U32_MAX, U32_MAX);
+    push_step(&pt, PF_WEAKEN, f_lb_fake, f_dec, U32_MAX);
+    push_step(&pt, PF_MEASURE_DEC, f_term, f_lb_fake, f_dec);
+    push_step(&pt, PF_DISCHARGE, 0u32, f_term, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 103u32; }
+    if err[0] != PCHK_ERR_BAD_MEASURE { return 104u32; }
+    0u32
+}
+
+fn run_case_forged_const_noncanon_u8(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 0x105u32, 0u32, 0u32, 0u32, 0u32, TY_U8
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 5u32, 5u32, 0u32];
+    let pt: Array<U32> = [PF_CONST, 0u32, 7u32, U32_MAX];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) { return 105u32; }
+    if err[0] != PCHK_ERR_BAD_CONST { return 106u32; }
+    0u32
+}
+
+fn run_case_forged_arith_bool_add(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_I32_ADD, 7u32, 7u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 14u32, 0u32, 2u32, 2u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_ARITH_TRANSFER, 1u32, 0u32, 0u32
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) { return 107u32; }
+    if err[0] != PCHK_ERR_BAD_ARITH { return 108u32; }
+    0u32
+}
+
+fn run_case_forged_interval_aux_and_flags(atape: Words, err: Words) -> U32 {
+    // Reject non-zero aux_row on PFACT_UINTERVAL
+    let ft1: Array<U32> = [PFACT_UINTERVAL, 14u32, 7u32, 42u32, 42u32, 0u32];
+    let pt1: Array<U32> = [PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX];
+    if proof_check_tape(&pt1, &ft1, 0u32, atape, err) || err[0] != PCHK_ERR_MALFORMED_FACT { return 109u32; }
+    // Reject unknown high flag bits (> 0xF)
+    let ft2: Array<U32> = [PFACT_REL_EQ, 7u32, 14u32, 0u32, 0u32, 16u32];
+    let pt2: Array<U32> = [PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX];
+    if proof_check_tape(&pt2, &ft2, 0u32, atape, err) || err[0] != PCHK_ERR_MALFORMED_FACT { return 110u32; }
+    0u32
+}
+
 export fn main() -> U32 {
     let tape: Array<U32> = [];
     let c42 = mk_const_tape(&tape, 42u32);
@@ -829,6 +881,10 @@ export fn main() -> U32 {
     r = run_case_forged_double_def_dst(&atape, &err); if r != 0 { return r; }
     r = run_case_forged_bad_a2_unary(&atape, &err); if r != 0 { return r; }
     r = run_case_forged_known_bits_contradict(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_measure_weaken_lb(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_const_noncanon_u8(&err); if r != 0 { return r; }
+    r = run_case_forged_arith_bool_add(&err); if r != 0 { return r; }
+    r = run_case_forged_interval_aux_and_flags(&atape, &err); if r != 0 { return r; }
     0u32
 }
 """
@@ -847,7 +903,7 @@ export fn main() -> U32 {
     ex = run([str(out_bin)], check=False)
     if ex.returncode != 0:
         raise RuntimeError(f"Adversarial TCB proof_check test failed with exit {ex.returncode}:\n{ex.stderr}")
-    print("  [ok] adversarial TCB forged-proof-tape tests passed (46/46 valid & forged tapes across all 15 PCHK_ERR_* codes verified)")
+    print("  [ok] adversarial TCB forged-proof-tape tests passed (50/50 valid & forged tapes across all 15 PCHK_ERR_* codes verified)")
 
 
 def check_positive_and_optimizer_parity(compiler: Path, dew_cli: Path, tmp: Path) -> None:
@@ -1431,9 +1487,212 @@ export fn main() -> U32 { 0u32 }
 """),
         ("pdrv_u64_bmc_no_truncate", "[UNDECIDED]", """
 lemma u64_bmc_hi(x: U64) {
-    requires x >= 8589934576u64 && x <= 8589934592u64
-    prove x == 8589934580u64
+    requires x <= 4294967311u64
+    prove x <= 15u64
     by bmc(32)
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        # Wave G1 regressions (abstract domain & mini-predicate seeding)
+        ("g1_u64_highbit_phi", "[REFUTED]", """
+fn u64_hi(c: Bool) -> U64 {
+    let x: U64 = if c { 9223372036854775808u64 } else { 1u64 };
+    prove x < 10u64
+    x
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g1_i32_from_i8_neg", "[UNDECIDED]", """
+fn i8_widen(x: I8) -> I32 {
+    let d = i32_from_i8(x);
+    prove d >= 0
+    d
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g1_u8_shl_wrap", "[REFUTED]", """
+fn shl_u8_wrap(x: U8) -> U8 {
+    requires x == 128u8
+    let y = x << 1u8;
+    prove y > 0u8
+    y
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g1_mini_not_and", "[UNDECIDED]", """
+fn not_and_req(a: U32, b: U32) -> U32 {
+    requires !(a < 10u32 && b < 10u32)
+    prove a < 10u32
+    a
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g1_mini_if_false", "[UNDECIDED]", """
+fn if_false_req(a: U32, b: U32) -> U32 {
+    requires if a < 10u32 { false } else { b < 10u32 }
+    prove a < 10u32
+    a
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g1_mini_call_neg", "[UNDECIDED]", """
+fn my_not(b: Bool) -> Bool { !b }
+fn call_neg_req(x: U32) -> U32 {
+    requires my_not(x != 0u32)
+    prove x != 0u32
+    x
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        # Wave G2 regressions (loop & recursion induction)
+        ("g2_while_or_inf", "[UNDECIDED]", """
+fn while_or(cond: Bool) -> U32 {
+    var i = 0u32;
+    while i < 5u32 || cond {
+        decreases 5u32 - i
+        i = i + 1u32;
+    }
+    i
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g2_while_push_len_dec", "[UNDECIDED]", """
+fn while_push(xs: &Array<U32>) -> U32 {
+    var i = 0u32;
+    while i < xs.length {
+        decreases xs.length - i
+        xs.push(1u32);
+        i = i + 1u32;
+    }
+    i
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g2_dec_sub_underflow", "[UNDECIDED]", """
+fn dec_underflow() -> U32 {
+    var i = 0u32;
+    while i < 100u32 {
+        decreases 10u32 - i
+        i = i + 1u32;
+    }
+    i
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g2_dec_signed_neg", "[UNDECIDED]", """
+fn dec_signed_neg(n: I32) -> I32 {
+    var x = n;
+    while x > -10 {
+        decreases x
+        x = x - 1;
+    }
+    x
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g2_mutual_recur", "[UNDECIDED]", """
+recursive fn ping(n: U32) -> U32 {
+    decreases n
+    if n == 0u32 { 0u32 } else { pong(n) }
+}
+recursive fn pong(n: U32) -> U32 {
+    ping(n)
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g2_branch_truncate_stale_rel", "[UNDECIDED]", """
+fn trunc_rel(xs: &Array<U32>, i: U32) -> U32 {
+    if i < xs.length {
+        let _ = xs.truncate(0u32);
+        prove i < xs.length
+    }
+    i
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        # Wave G3 regressions (optimizer bridge & enum returns)
+        ("g3_fake_enum_none_false", "[UNDECIDED]", """
+enum MaybeIdx {
+    None
+    Some { v: U32 }
+}
+fn bad_enum_ret(xs: &Array<U32>) -> MaybeIdx {
+    returns(r => match r {
+        MaybeIdx::Some { v } => v < xs.length && false
+        MaybeIdx::None => false
+    })
+    MaybeIdx::None
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g3_push_breaks_len_eq", "[UNDECIDED]", """
+fn push_len_eq(xs: &Array<U32>) -> U32 {
+    let n0 = xs.length;
+    xs.push(3u32);
+    prove n0 == xs.length
+    n0
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        # Wave G4 regressions (driver & frontend lowering)
+        ("g4_prove_assume_launder", "[UNDECIDED]", """
+fn launder(x: U32) -> U32 {
+    assume x < 10u32
+    prove x < 10u32
+    x
+}
+fn caller(x: U32) -> U32 {
+    let r = launder(x);
+    prove r < 10u32
+    r
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g4_signed_i8_bmc", "[UNDECIDED]", """
+lemma bogus_i8_nonneg(x: I8) {
+    prove x >= 0i8
+    by bmc(256)
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g4_omitted_param_requires", "[REFUTED]", """
+fn needs_pos(dead: U32, x: U32) -> U32 {
+    requires x > 0u32
+    x
+}
+fn caller() -> U32 {
+    needs_pos(1u32, 0u32)
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g4_fn_ptr_requires", "[UNDECIDED]", """
+fn needs_pos(x: U32) -> U32 {
+    requires x > 0u32
+    x
+}
+fn take_ptr() -> fn(U32) -> U32 { needs_pos }
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g4_spec_fn_direct_call", "[UNDECIDED]", """
+spec fn ghost_add(x: U32) -> U32 { x + 1u32 }
+fn runtime_caller(x: U32) -> U32 { ghost_add(x) }
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g4_old_expr_fail_closed", "[UNDECIDED]", """
+fn use_old() -> U32 {
+    var v = 1u32;
+    v = 2u32;
+    prove old(v) == 2u32
+    v
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        # Wave G5 regressions (proof_eval & proof_jit)
+        ("g5_u8_bmc_wrap", "[REFUTED]", """
+lemma u8_wrap(x: U8) {
+    requires x <= 200u8
+    prove (x + 100u8) > 100u8
+    by bmc(201)
 }
 export fn main() -> U32 { 0u32 }
 """),
@@ -1455,48 +1714,205 @@ export fn main() -> U32 { 0u32 }
                 f"negative prover case `{name}` expected exit 4 + {expected_tag}, got {r.returncode}:\n{r.stderr}"
             )
 
-    # Verify --opt=release --prove preserves OP_GUARD_DIV_OVERFLOW (exit 70) for unconstrained
-    # I8, I16, I32, and ISize MIN / -1 (regression for pabs_tighten_u & TY_ISIZE signed-bound bugs)!
+    # Wave G4 compile-error regressions: late `invariant` & impure host-var mutation in `prove` must be rejected!
+    late_inv = tmp / "g4_late_invariant.dew"
+    late_inv.write_text(
+        "fn late() -> U32 {\n"
+        "    var i = 0u32;\n"
+        "    while i < 5u32 { i = i + 1u32; invariant i <= 5u32; }\n"
+        "    i\n"
+        "}\n"
+        "export fn main() -> U32 { late() }\n"
+    )
+    r_late = subprocess.run(
+        [str(compiler), "--prove-only", str(late_inv)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if r_late.returncode == 0:
+        raise RuntimeError("g4_late_invariant must fail to compile, got exit 0")
+
+    mut_prove = tmp / "g4_host_var_mut_in_prove.dew"
+    mut_prove.write_text(
+        "fn mut_in_prove() -> U32 {\n"
+        "    var v = 0u32;\n"
+        "    prove if true { v = 5u32; true } else { false }\n"
+        "    v\n"
+        "}\n"
+        "export fn main() -> U32 { 0u32 }\n"
+    )
+    r_mut = subprocess.run(
+        [str(compiler), "--prove-only", str(mut_prove)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if r_mut.returncode == 0 or "proof statement must be pure" not in r_mut.stderr:
+        raise RuntimeError(f"g4_host_var_mut_in_prove must reject impure proof (rc={r_mut.returncode}):\n{r_mut.stderr}")
+
+    # Wave G4/G5 positive regressions: flag-off `assume[0] = 42`, `by bmc(28)`, early-return before `prove`,
+    # dead-stripped `F64` param in JIT-eligible fn, and cross-target `--target=wasm32 --prove`!
+    g4_flag_off = tmp / "g4_flag_off_assume_ident.dew"
+    g4_flag_off.write_text(
+        "export fn main() -> U32 {\n"
+        "    let assume: Array<U32> = [0u32];\n"
+        "    assume[0] = 42u32;\n"
+        "    assume[0]\n"
+        "}\n"
+    )
+    g4_flag_off_bin = tmp / "g4_flag_off_assume_ident_bin"
+    run([str(ROOT / "build/dew"), "build", "-o", str(g4_flag_off_bin), str(g4_flag_off)])
+    g4_flag_off_rc = subprocess.run([str(g4_flag_off_bin)], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False).returncode
+    if g4_flag_off_rc != 42:
+        raise RuntimeError(f"g4_flag_off_assume_ident expected exit 42, got {g4_flag_off_rc}")
+
+    g5_pos = tmp / "g5_positive_regressions.dew"
+    g5_pos.write_text(
+        "fn keep_u32(a: U32, dead: F64) -> U32 { a + 1u32 }\n"
+        "lemma bmc_budget_28(x: U32) {\n"
+        "    requires x < 28u32\n"
+        "    prove x + 1u32 > x\n"
+        "    by bmc(28)\n"
+        "}\n"
+        "lemma dead_f64_param_jit(x: U32) {\n"
+        "    requires x < 10u32\n"
+        "    prove keep_u32(x, 1.5) == x + 1u32\n"
+        "    by bmc(10)\n"
+        "}\n"
+        "fn early_ret_prove(x: U32) -> U32 {\n"
+        "    requires x <= 10u32\n"
+        "    if x == 0u32 { return 0u32; }\n"
+        "    prove x > 0u32\n"
+        "    by bmc(11)\n"
+        "    x\n"
+        "}\n"
+        "export fn main() -> U32 { early_ret_prove(5u32) }\n"
+    )
+    for tgt in ("x86_64", "wasm32-wasi", "aarch64"):
+        r_g5 = subprocess.run(
+            [str(compiler), "--prove", f"--target={tgt}", str(g5_pos)],
+            cwd=ROOT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if r_g5.returncode != 0:
+            raise RuntimeError(f"g5_positive_regressions failed on --target={tgt} (rc={r_g5.returncode}):\n{r_g5.stderr}")
+
+    # Verify --opt=release --prove preserves OP_GUARD_DIV_OVERFLOW (both in dumped IR and runtime exit 70)
+    # for unconstrained I8, I16, I32, ISize, and i32_from_i8 MIN / -1 (`export fn d` defeats IPCP folding)!
     div_ovf_cases = [
-        ("i8_unconstrained", "fn d(a: I8, b: I8) -> I8 { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-128i8, -1i8); 0u32 }\n"),
-        ("i16_unconstrained", "fn d(a: I16, b: I16) -> I16 { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-32768i16, -1i16); 0u32 }\n"),
-        ("i32_unconstrained", "fn d(a: I32, b: I32) -> I32 { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-2147483647 - 1, -1); 0u32 }\n"),
-        ("isize_unconstrained", "fn d(a: ISize, b: ISize) -> ISize { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-9223372036854775807isize - 1isize, -1isize); 0u32 }\n"),
+        ("i8_unconstrained", "export fn d(a: I8, b: I8) -> I8 { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-128i8, -1i8); 0u32 }\n"),
+        ("i16_unconstrained", "export fn d(a: I16, b: I16) -> I16 { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-32768i16, -1i16); 0u32 }\n"),
+        ("i32_unconstrained", "export fn d(a: I32, b: I32) -> I32 { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-2147483647 - 1, -1); 0u32 }\n"),
+        ("isize_unconstrained", "export fn d(a: ISize, b: ISize) -> ISize { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-9223372036854775807isize - 1isize, -1isize); 0u32 }\n"),
+        ("i32_from_i8_div_ovf", "export fn d(a: I32, x: I8) -> I32 { prove true; a / i32_from_i8(x) }\nexport fn main() -> U32 { let _ = d(-2147483647 - 1, -1i8); 0u32 }\n"),
     ]
     for dname, dsrc in div_ovf_cases:
         dp = tmp / f"div_ovf_opt_{dname}.dew"
         dp.write_text(dsrc)
+        dir_ir = run([str(ROOT / "build/dew"), "dump", "ir", "--guards", "--prove", str(dp)])
+        if "guard.div " not in dir_ir.stdout:
+            raise RuntimeError(f"{dname} must retain guard.div in --prove IR:\n{dir_ir.stdout}")
         dbin = tmp / f"div_ovf_opt_{dname}_bin"
         run([str(ROOT / "build/dew"), "build", "--opt=release", "--prove", "-o", str(dbin), str(dp)])
         drun = subprocess.run([str(dbin)], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
         if drun.returncode != 70:
             raise RuntimeError(f"{dname} MIN / -1 under --opt=release --prove must trap with exit 70, got {drun.returncode}")
 
-    # Verify array.truncate(0) invalidates stale length bounds (must trap with exit 70 under --opt=release --prove!)
-    trunc_p = tmp / "oob_after_truncate.dew"
-    trunc_p.write_text(
-        "fn oob_trunc(xs: &Array<U32>) -> U32 {\n"
-        "    prove true\n"
-        "    if xs.length > 0u32 {\n"
-        "        let _ = xs.truncate(0u32);\n"
-        "        return xs[0];\n"
-        "    }\n"
-        "    0u32\n"
-        "}\n"
-        "export fn main() -> U32 {\n"
-        "    let a: Array<U32> = [1u32, 2u32];\n"
-        "    oob_trunc(&a)\n"
-        "}\n"
-    )
-    trunc_bin = tmp / "oob_after_truncate_bin"
-    run([str(ROOT / "build/dew"), "build", "--opt=release", "--prove", "-o", str(trunc_bin), str(trunc_p)])
-    trunc_run = subprocess.run([str(trunc_bin)], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
-    if trunc_run.returncode != 70:
-        raise RuntimeError(f"oob_after_truncate under --opt=release --prove must trap with exit 70, got {trunc_run.returncode}")
+    # Verify direct truncate(0) AND helper-call clear_arr(xs) both retain `guard.bounds` in IR
+    # and trap with exit 70 under --opt=release --prove!
+    bounds_retain_cases = [
+        (
+            "oob_after_truncate",
+            "fn oob_trunc(xs: &Array<U32>) -> U32 {\n"
+            "    prove true\n"
+            "    if xs.length > 0u32 {\n"
+            "        let _ = xs.truncate(0u32);\n"
+            "        return xs[0];\n"
+            "    }\n"
+            "    0u32\n"
+            "}\n"
+            "export fn main() -> U32 {\n"
+            "    let a: Array<U32> = [1u32, 2u32];\n"
+            "    oob_trunc(&a)\n"
+            "}\n",
+        ),
+        (
+            "oob_after_helper_clear",
+            "fn clear_arr(xs: &Array<U32>) -> Unit { let _ = xs.truncate(0u32); }\n"
+            "fn oob_helper(xs: &Array<U32>) -> U32 {\n"
+            "    prove true\n"
+            "    if xs.length > 0u32 {\n"
+            "        clear_arr(xs);\n"
+            "        return xs[0];\n"
+            "    }\n"
+            "    0u32\n"
+            "}\n"
+            "export fn main() -> U32 {\n"
+            "    let a: Array<U32> = [1u32, 2u32];\n"
+            "    oob_helper(&a)\n"
+            "}\n",
+        ),
+        (
+            "oob_after_enum_shrink",
+            "enum OptIdx {\n"
+            "    None\n"
+            "    Some { i: U32 }\n"
+            "}\n"
+            "fn shrink_and_return(xs: &Array<U32>) -> OptIdx {\n"
+            "    if xs.length > 0u32 {\n"
+            "        let _ = xs.truncate(0u32);\n"
+            "        return OptIdx::Some::{ i: 0u32 };\n"
+            "    }\n"
+            "    OptIdx::None\n"
+            "}\n"
+            "fn oob_enum(xs: &Array<U32>) -> U32 {\n"
+            "    prove true\n"
+            "    match shrink_and_return(xs) {\n"
+            "        OptIdx::Some { i } => xs[i]\n"
+            "        OptIdx::None => 0u32\n"
+            "    }\n"
+            "}\n"
+            "export fn main() -> U32 {\n"
+            "    let a: Array<U32> = [1u32, 2u32];\n"
+            "    oob_enum(&a)\n"
+            "}\n",
+        ),
+    ]
+    for bname, bsrc in bounds_retain_cases:
+        bp = tmp / f"{bname}.dew"
+        bp.write_text(bsrc)
+        bir = run([str(ROOT / "build/dew"), "dump", "ir", "--guards", "--prove", str(bp)])
+        if "guard.bounds" not in bir.stdout:
+            raise RuntimeError(f"{bname} must retain guard.bounds in --prove IR:\n{bir.stdout}")
+        bbin = tmp / f"{bname}_bin"
+        run([str(ROOT / "build/dew"), "build", "--opt=release", "--prove", "-o", str(bbin), str(bp)])
+        brun = subprocess.run([str(bbin)], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+        if brun.returncode != 70:
+            raise RuntimeError(f"{bname} under --opt=release --prove must trap with exit 70, got {brun.returncode}")
 
-    # Verify our comment/string-stripping `assume` scanner catches non-nested `/* /* */ assume true /* */`!
+    # Verify our comment/string-stripping `assume` scanner catches non-nested `/* /* */ assume true /* */`
+    # AND does not split lines on `\x0c` inside string literals!
     if not _ASSUME_KW_RE.search(_strip_dew_comments_and_literals("fn f() { /* /* */ assume true /* */ 0 }")):
         raise RuntimeError("_strip_dew_comments_and_literals failed to detect non-nested block-comment assume bypass!")
+    ff_bypass = tmp / "ff_assume_bypass.dew"
+    ff_bypass.write_text('fn f(x: U32) -> U32 { let _s = "a\x0cb"; assume x > 0u32; x }\n', encoding="utf-8")
+    try:
+        assert_no_assume_statements(ff_bypass, "ff_assume_bypass.dew")
+    except RuntimeError:
+        pass
+    else:
+        raise RuntimeError("assert_no_assume_statements failed to catch `assume` after `\\x0c` inside string literal!")
     assert_no_assume_statements(ROOT / "fixtures/formal/verified_suite.dew", "fixtures/formal/verified_suite.dew")
 
     # Proof JIT gas system regressions: bounded single & nested loops execute natively
