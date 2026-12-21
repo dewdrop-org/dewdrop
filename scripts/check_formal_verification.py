@@ -39,7 +39,7 @@ def _strip_dew_comments_and_literals(text: str) -> str:
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
         if ch == "/" and nxt == "/":
-            while i < n and text[i] != "\n":
+            while i < n and text[i] not in ("\n", "\r"):
                 out.append(" ")
                 i += 1
         elif ch == "/" and nxt == "*":
@@ -866,26 +866,27 @@ fn run_case_forged_rel_intro_overlap(atape: Words, err: Words) -> U32 {
 }
 
 fn run_case_forged_phi_join_backedge(err: Words) -> U32 {
-    // 2-arm OP_PHI where mv1 comes from a loop backedge AFTER owner_blk MUST be rejected!
+    // 2-arm OP_PHI where BOTH values (c0, c1) are defined before blk28,
+    // so rejection strictly tests the loop-backedge guard (`e1 >= blk28`)!
     let t: Array<U32> = [
         0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,              // 0: hdr
         OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 7: c0
-        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 21u32, 49u32, 35u32,   // 14: mv0 (c0 -> phi35, edge=21, next_phi=49)
-        OP_EDGE, 0u32, 28u32, 14u32, 0u32, 14u32, 0u32,        // 21: e0 (-> blk28)
-        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,          // 28: blk28
-        OP_PHI, 14u32, 28u32, 0u32, 0u32, 0u32, TY_U32,        // 35: phi35
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 42: c1
-        OP_EDGE_MOVE, 42u32, 0u32, 0u32, 56u32, 0u32, 35u32,   // 49: mv1 (c1 -> phi35, edge=56)
-        OP_EDGE, 0u32, 28u32, 49u32, 0u32, 49u32, 0u32         // 56: e1 (backedge >= blk28!)
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 14: c1
+        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 28u32, 49u32, 42u32,   // 21: mv0 (c0 -> phi42, edge=28, next_phi=49)
+        OP_EDGE, 0u32, 35u32, 21u32, 0u32, 21u32, 0u32,        // 28: e0 (-> blk35)
+        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,          // 35: blk35
+        OP_PHI, 21u32, 35u32, 0u32, 0u32, 0u32, TY_U32,        // 42: phi42
+        OP_EDGE_MOVE, 14u32, 0u32, 0u32, 56u32, 0u32, 42u32,   // 49: mv1 (c1 -> phi42, edge=56)
+        OP_EDGE, 0u32, 35u32, 49u32, 0u32, 49u32, 0u32         // 56: e1 (backedge >= blk35!)
     ];
     let ft: Array<U32> = [
         PFACT_UINTERVAL, 7u32, 0u32, 0u32, 0u32, 0u32,
-        PFACT_UINTERVAL, 42u32, 0u32, 1u32, 1u32, 0u32,
-        PFACT_UINTERVAL, 35u32, 0u32, 0u32, 1u32, 0u32
+        PFACT_UINTERVAL, 14u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 42u32, 0u32, 0u32, 1u32, 0u32
     ];
     let pt: Array<U32> = [
         PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_CONST, 1u32, 42u32, U32_MAX,
+        PF_CONST, 1u32, 14u32, U32_MAX,
         PF_JOIN, 2u32, 0u32, 1u32
     ];
     if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_JOIN { return 113u32; }
@@ -910,6 +911,151 @@ fn run_case_forged_bound_discharge_mismatch(err: Words) -> U32 {
         PF_DISCHARGE, 0u32, 0u32, U32_MAX
     ];
     if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_OB { return 114u32; }
+    0u32
+}
+
+fn run_case_forged_select_wrong_slot(err: Words) -> U32 {
+    // OP_SELECT has canonical slots [cond=word1, yes=word2, no=word3];
+    // forging PF_JOIN using word1 (cond) & word2 (yes) instead of word2 & word3 MUST fail!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,              // 0: hdr
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,       // 7: cond
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 14: yes=5
+        OP_CONST, 99u32, 0u32, 0u32, 0u32, 0u32, TY_U32,       // 21: no=99
+        OP_SELECT, 7u32, 14u32, 21u32, 0u32, 0u32, TY_U32      // 28: select(7, 14, 21)
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 14u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_UINTERVAL, 28u32, 0u32, 1u32, 5u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_JOIN, 2u32, 0u32, 1u32
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_JOIN { return 115u32; }
+    0u32
+}
+
+fn run_case_forged_bound_unverified_pre(err: Words) -> U32 {
+    // PF_ASSUME_PRE on param r7 claiming [0, 5] WITHOUT a backing POB_REQUIRES MUST NOT stay K_CORE!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 5u32, 0u32];
+    let pt: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let ok = proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, &err6);
+    if ok && err6[4] == 1u32 { return 116u32; }
+    0u32
+}
+
+fn run_case_forged_bound_early_and_tail_ret(err: Words) -> U32 {
+    // Function with early OP_RETURN(c1) AND tail fallthrough (c99) MUST NOT verify POB_RETURNS(ret <= 10) via single_ret!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,              // 0: hdr
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 7: c1
+        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,       // 14: early return c1
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,          // 21: blk
+        OP_CONST, 99u32, 0u32, 0u32, 0u32, 0u32, TY_U32        // 28: tail fallthrough c99
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        28u32, POB_RETURNS, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 28u32, 14u32, 0u32,
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LE_U, PSIDE_PARAM_TAG | PSIDE_RET_BINDER_ORD, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, &err6) { return 117u32; }
+    0u32
+}
+
+fn run_case_forged_bound_pside_wrap(err: Words) -> U32 {
+    // Overflowing `mlen = 0xFFFF_FFF8` in pside MUST fail closed cleanly without U32 wraparound trap!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, 7u32, 7u32, 0xFFFF_FFF8u32, 0u32
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, &err6) { return 118u32; }
+    0u32
+}
+
+fn run_case_forged_phi_3pred(err: Words) -> U32 {
+    // 3-predecessor OP_PHI trying a 2-arm PF_JOIN MUST be rejected (`PCHK_ERR_BAD_JOIN`)!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,              // 0: hdr
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 7: c0
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 14: c1
+        OP_CONST, 99u32, 0u32, 0u32, 0u32, 0u32, TY_U32,       // 21: c99
+        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 35u32, 42u32, 77u32,   // 28: mv0
+        OP_EDGE, 0u32, 70u32, 28u32, 0u32, 28u32, 0u32,        // 35: e0 -> blk70
+        OP_EDGE_MOVE, 14u32, 0u32, 0u32, 49u32, 56u32, 77u32,  // 42: mv1
+        OP_EDGE, 0u32, 70u32, 42u32, 0u32, 42u32, 0u32,        // 49: e1 -> blk70
+        OP_EDGE_MOVE, 21u32, 0u32, 0u32, 63u32, 0u32, 77u32,   // 56: mv2 (third pred!)
+        OP_EDGE, 0u32, 70u32, 56u32, 0u32, 56u32, 0u32,        // 63: e2 -> blk70
+        OP_BLOCK, 0u32, 0u32, 3u32, 0u32, 0u32, 0u32,          // 70: blk70 (3 preds!)
+        OP_PHI, 28u32, 70u32, 0u32, 0u32, 0u32, TY_U32         // 77: phi77
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 0u32, 0u32,
+        PFACT_UINTERVAL, 14u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 77u32, 0u32, 0u32, 1u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_JOIN, 2u32, 0u32, 1u32
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_JOIN { return 119u32; }
+    0u32
+}
+
+fn run_case_forged_bound_witness_trap(err: Words) -> U32 {
+    // Mini-tape containing an explicit `OP_TRAP` MUST NOT be discharged by `proof_check_tape_bound`!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 14u32, 7u32, 21u32, 0u32,
+        OP_TRAP, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LT_U, 7u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 5u32, 5u32, 0u32];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, &err6) { return 120u32; }
     0u32
 }
 
@@ -973,6 +1119,12 @@ export fn main() -> U32 {
     r = run_case_forged_rel_intro_overlap(&atape, &err); if r != 0 { return r; }
     r = run_case_forged_phi_join_backedge(&err); if r != 0 { return r; }
     r = run_case_forged_bound_discharge_mismatch(&err); if r != 0 { return r; }
+    r = run_case_forged_select_wrong_slot(&err); if r != 0 { return r; }
+    r = run_case_forged_bound_unverified_pre(&err); if r != 0 { return r; }
+    r = run_case_forged_bound_early_and_tail_ret(&err); if r != 0 { return r; }
+    r = run_case_forged_bound_pside_wrap(&err); if r != 0 { return r; }
+    r = run_case_forged_phi_3pred(&err); if r != 0 { return r; }
+    r = run_case_forged_bound_witness_trap(&err); if r != 0 { return r; }
     0u32
 }
 """
@@ -991,7 +1143,7 @@ export fn main() -> U32 {
     ex = run([str(out_bin)], check=False)
     if ex.returncode != 0:
         raise RuntimeError(f"Adversarial TCB proof_check test failed with exit {ex.returncode}:\n{ex.stderr}")
-    print("  [ok] adversarial TCB forged-proof-tape tests passed (54/54 valid & forged tapes across all 15 PCHK_ERR_* codes verified)")
+    print("  [ok] adversarial TCB forged-proof-tape tests passed (60/60 valid & forged tapes across all 15 PCHK_ERR_* codes verified)")
 
 
 def check_positive_and_optimizer_parity(compiler: Path, dew_cli: Path, tmp: Path) -> None:
@@ -1784,6 +1936,142 @@ lemma u8_wrap(x: U8) {
 }
 export fn main() -> U32 { 0u32 }
 """),
+        # Round-4 / Waves I1-I3 regressions:
+        ("r4_early_ret_plus_tail_ret", "[REFUTED]", """
+fn bad_ret(c: Bool) -> U32 {
+    returns(t => t <= 10u32)
+    if c { return 1u32; }
+    999u32
+}
+export fn main() -> U32 { bad_ret(false) }
+"""),
+        ("r4_guard_body_false_prove", "[REFUTED]", """
+fn bad_guard(xs: &Array<U32>) -> U32 {
+    guard xs.length == 0u32 return 0u32
+    prove false
+    xs[0]
+}
+export fn main() -> U32 { let a: Array<U32> = [1u32]; bad_guard(&a) }
+"""),
+        ("r4_generic_spec_false_prove", "[REFUTED]", """
+fn id_bad<t>(x: t) -> t {
+    prove false
+    x
+}
+export fn main() -> U32 { id_bad::<U32>(1u32) }
+"""),
+        ("r4_address_taken_requires", "[UNDECIDED]", """
+fn guarded_fn(x: U32) -> U32 {
+    requires x <= 10u32
+    x + 1u32
+}
+export fn main() -> U32 {
+    let fp: fn(U32) -> U32 = guarded_fn;
+    fp(100u32)
+}
+"""),
+        ("r4_assume_launder_blocked", "[UNDECIDED]", """
+fn cheater(xs: &Array<U32>) -> U32 {
+    assume xs.length <= 5u32
+    returns(t => t <= 5u32)
+    xs.length
+}
+fn caller(xs: &Array<U32>) -> U32 {
+    let y = cheater(xs);
+    prove y <= 5u32
+    y
+}
+export fn main() -> U32 { let a: Array<U32> = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32]; caller(&a) }
+"""),
+        ("r4_omitted_param_refuted", "[REFUTED]", """
+fn g_omit(unused: U32, b: U32) -> U32 { b / 20u32 }
+proof "omitted param exact" { prove g_omit(99u32, 40u32) == 4u32 }
+export fn main() -> U32 { g_omit(99u32, 40u32) }
+"""),
+        ("r4_prove_inside_loop_bad", "[UNDECIDED]", """
+fn bad_loop0(n: U32) -> U32 {
+    var i = 0u32;
+    while i < n {
+        prove i == 0u32
+        i = i + 1u32;
+    }
+    i
+}
+export fn main() -> U32 { bad_loop0(5u32) }
+"""),
+        ("r4_array_push_returns_len_refuted", "[REFUTED]", """
+spec fn push_ret() -> U32 {
+    let a: Array<U32> = [];
+    a.push(30u32)
+}
+proof "push returns 1 not 0" { prove push_ret() == 0u32 }
+export fn main() -> U32 { 0u32 }
+"""),
+        ("r4_array_reserve_ovf_refuted", "[REFUTED]", """
+spec fn reserve_ovf() -> Bool {
+    let a: Array<U32> = [];
+    a.reserve(0xFFFF_FFFFu32)
+}
+proof "reserve overflow returns false" { prove reserve_ovf() }
+export fn main() -> U32 { 0u32 }
+"""),
+        ("r4_continue_while_true_bad_inv", "[REFUTED]", """
+fn bad_cont(n: U32) -> U32 {
+    var i = 0u32;
+    while true {
+        invariant i == 0u32
+        i = i + 1u32;
+        if i < n { continue; }
+        break;
+    }
+    i
+}
+export fn main() -> U32 { bad_cont(3u32) }
+"""),
+        ("r4_preloop_truncate_stale_len", "[UNDECIDED]", """
+fn stale_len(xs: &Array<U32>) -> U32 {
+    let n = xs.length;
+    let _ = xs.truncate(0u32);
+    var i = n;
+    while i > 0u32 {
+        invariant i <= xs.length
+        i = i - 1u32;
+    }
+    i
+}
+export fn main() -> U32 { let a: Array<U32> = [1u32, 2u32]; stale_len(&a) }
+"""),
+        ("r4_local_array_alias_truncate", "[UNDECIDED]", """
+fn clear_local(p: &Array<U32>) -> Unit { let _ = p.truncate(0u32); }
+fn bad_local_alias() -> U32 {
+    let a: Array<U32> = [10u32, 20u32, 30u32];
+    let n = a.length;
+    clear_local(&a);
+    prove n == a.length
+    0u32
+}
+export fn main() -> U32 { bad_local_alias() }
+"""),
+        ("r4_trampoline_mutual_recur", "[UNDECIDED]", """
+fn tramp(n: U32) -> U32 { rec_f(n) }
+recursive fn rec_f(n: U32) -> U32 {
+    decreases n
+    if n == 0u32 { return 0u32; }
+    tramp(n)
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("r4_wrong_scrutinee_enum_returns", "[UNDECIDED]", """
+enum OptU { None; Some(U32); }
+fn bad_scrut(xs: &Array<U32>, other: OptU) -> OptU {
+    returns(t => match other {
+        OptU::Some(idx) => idx < xs.length;
+        OptU::None => true;
+    })
+    OptU::Some(999u32)
+}
+export fn main() -> U32 { let a: Array<U32> = [1u32]; let _ = bad_scrut(&a, OptU::None); 0u32 }
+"""),
     ]
     for name, expected_tag, src_text in neg_cases:
         p = tmp / f"prover_neg_{name}.dew"
@@ -1902,6 +2190,7 @@ export fn main() -> U32 { 0u32 }
         ("i8_unconstrained", "export fn d(a: I8, b: I8) -> I8 { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-128i8, -1i8); 0u32 }\n"),
         ("i16_unconstrained", "export fn d(a: I16, b: I16) -> I16 { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-32768i16, -1i16); 0u32 }\n"),
         ("i32_unconstrained", "export fn d(a: I32, b: I32) -> I32 { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-2147483647 - 1, -1); 0u32 }\n"),
+        ("i64_unconstrained", "export fn d(a: I64, b: I64) -> I64 { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-9223372036854775807i64 - 1i64, -1i64); 0u32 }\n"),
         ("isize_unconstrained", "export fn d(a: ISize, b: ISize) -> ISize { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-9223372036854775807isize - 1isize, -1isize); 0u32 }\n"),
         ("i32_from_i8_div_ovf", "export fn d(a: I32, x: I8) -> I32 { prove true; a / i32_from_i8(x) }\nexport fn main() -> U32 { let _ = d(-2147483647 - 1, -1i8); 0u32 }\n"),
     ]
@@ -1957,16 +2246,19 @@ export fn main() -> U32 { 0u32 }
             "    None\n"
             "    Some { i: U32 }\n"
             "}\n"
-            "fn shrink_and_return(xs: &Array<U32>) -> OptIdx {\n"
-            "    if xs.length > 0u32 {\n"
-            "        let _ = xs.truncate(0u32);\n"
-            "        return OptIdx::Some::{ i: 0u32 };\n"
-            "    }\n"
+            "fn find_zero(xs: &Array<U32>) -> OptIdx {\n"
+            "    returns(t => match t {\n"
+            "        OptIdx::Some { i } => i < xs.length;\n"
+            "        OptIdx::None => true;\n"
+            "    })\n"
+            "    if xs.length > 0u32 { return OptIdx::Some::{ i: 0u32 }; }\n"
             "    OptIdx::None\n"
             "}\n"
             "fn oob_enum(xs: &Array<U32>) -> U32 {\n"
             "    prove true\n"
-            "    match shrink_and_return(xs) {\n"
+            "    let res = find_zero(xs);\n"
+            "    let _ = xs.truncate(0u32);\n"
+            "    match res {\n"
             "        OptIdx::Some { i } => xs[i]\n"
             "        OptIdx::None => 0u32\n"
             "    }\n"
@@ -2053,8 +2345,8 @@ proof "gas-metered JIT executes bounded single and nested loops" {
     prove sum_to(1000u32) == 500500u32
     prove sum_to(10000u32) == 50005000u32
     prove lcg_steps(1u32, 0u32) == 1u32
-    prove lcg_steps(1u32, 10000u32) == lcg_steps(1u32, 10000u32)
-    prove nested_count(80u32, 80u32) == nested_count(80u32, 80u32)
+    prove lcg_steps(1u32, 10000u32) == 3048828113u32
+    prove nested_count(80u32, 80u32) == 3200u32
 }
 """
     )
@@ -2134,7 +2426,79 @@ proof "wrong sum" { prove sum_to(10u32) == 54u32 }
                 f"JIT gas case `{name}` expected exit 4 + {expected_tag}, got rc={r.returncode}:\n{r.stderr}"
             )
 
-    print("  [ok] prover soundness & regression tests passed (signed I32, BMC requires/no-hang, let-spec, rem guard, diamond inv, JIT gas, --prove-only)")
+    # Round-4 positive regressions: omitted-param eval, array push/reserve semantics, and
+    # `guard`-split `unchecked` body inheriting checked-wrapper guard preconditions cleanly!
+    r4_pos = tmp / "r4_positive_regressions.dew"
+    r4_pos.write_text(
+        """
+fn g_omit_ok(unused: U32, b: U32) -> U32 { b / 20u32 }
+
+spec fn push_len_ok() -> U32 {
+    let a: Array<U32> = [];
+    let n1 = a.push(30u32);
+    let n2 = a.push(40u32);
+    n1 * 10u32 + n2
+}
+
+spec fn reserve_ovf_ok() -> Bool {
+    let a: Array<U32> = [];
+    !a.reserve(0xFFFF_FFFFu32) && a.reserve(16u32)
+}
+
+fn guard_with_loop(xs: &Array<U32>, off: U32, need: U32) -> U32 {
+    guard off > xs.length return 0u32
+    guard need > xs.length - off return 0u32
+    var i = 0u32;
+    var acc = 0u32;
+    while i < need {
+        invariant i <= need
+        decreases need - i
+        acc = acc + xs[off + i];
+        i = i + 1u32;
+    }
+    acc
+}
+
+proof "R4 positive regressions: omitted params, array push/reserve" {
+    prove g_omit_ok(99u32, 40u32) == 2u32
+    prove push_len_ok() == 12u32
+    prove reserve_ovf_ok()
+}
+
+export fn main() -> U32 {
+    let a: Array<U32> = [1u32, 2u32, 3u32, 4u32];
+    guard_with_loop(&a, 1u32, 3u32)
+}
+"""
+    )
+    r_r4_pos = subprocess.run(
+        [str(compiler), "--target=x86_64", "--prove-only", str(r4_pos)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if r_r4_pos.returncode != 0 or r_r4_pos.stdout:
+        raise RuntimeError(f"R4 positive regressions failed (rc={r_r4_pos.returncode}):\n{r_r4_pos.stderr}")
+
+    # Nested `prove` inside `prove` must be rejected cleanly by frontend!
+    nested_p = tmp / "r4_nested_prove.dew"
+    nested_p.write_text("fn f() -> U32 { prove { prove true; true }; 0u32 }\nexport fn main() -> U32 { f() }\n")
+    r_np = subprocess.run(
+        [str(compiler), "--prove-only", str(nested_p)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if r_np.returncode == 0:
+        raise RuntimeError("nested `prove` inside `prove` must be rejected!")
+
+    print("  [ok] prover soundness & regression tests passed (signed I32, BMC requires/no-hang, let-spec, rem guard, diamond inv, JIT gas, R4, --prove-only)")
 
 
 def _read_manifest(rel_path: str, prefix: str = "") -> list[str]:
