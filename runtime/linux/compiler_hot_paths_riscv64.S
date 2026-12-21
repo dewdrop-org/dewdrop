@@ -830,3 +830,6 @@ fast_entry dh_source_scan_token
 passthrough ds_compiler_clean_tape
 passthrough ds_compiler_load_tape
 passthrough ds_compiler_save_tape
+passthrough dd_array
+passthrough ds_compiler_append_zeros
+passthrough ds_compiler_copy_words

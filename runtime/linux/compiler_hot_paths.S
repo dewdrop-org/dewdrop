@@ -545,6 +545,136 @@ fast_entry ds_compiler_clean_tape
 slow_tail ds_compiler_clean_tape
 
 .p2align 4
+fast_entry dd_array
+    context .Lslow_dd_array
+    mov (%r10), %eax
+    cmp $256, %eax
+    jae .Lslow_dd_array
+    mov %eax, %ecx
+    shl $5, %ecx
+    lea 512(%r10,%rcx), %r11
+    mov 4(%r11), %edx
+    test $0x40000000, %edx
+    jz .Ldd_array_gen_ok
+    and $0x00ffffff, %edx
+    cmp $0x00fffffe, %edx
+    jae .Lslow_dd_array
+    inc %edx
+    movl $0, 8(%r11)
+.Ldd_array_gen_ok:
+    and $0x00ffffff, %edx
+    or $0x80000000, %edx
+    mov %edx, 4(%r11)
+    cmp $64, %eax
+    jae .Ldd_array_small
+    mov %eax, %edx
+    shl $10, %edx
+    lea 16896(%r10,%rdx), %rcx
+    mov %rcx, 16(%r11)
+    movl $256, 12(%r11)
+    jmp .Ldd_array_done
+.Ldd_array_small:
+    lea -64(%rax), %edx
+    shl $7, %edx
+    lea 82432(%r10,%rdx), %rcx
+    mov %rcx, 16(%r11)
+    movl $8, 12(%r11)
+.Ldd_array_done:
+    movl $0, (%r11)
+    lea 1(%rax), %ecx
+    mov %ecx, (%r10)
+    ret
+slow_tail dd_array
+
+.p2align 4
+fast_entry ds_compiler_append_zeros
+    slot .Lslow_ds_compiler_append_zeros
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_ds_compiler_append_zeros
+    test %esi, %esi
+    jz .Lappend_zeros_done
+    mov (%r10), %eax
+    mov %eax, %ecx
+    add %esi, %ecx
+    jc .Lslow_ds_compiler_append_zeros
+    cmp 12(%r10), %ecx
+    ja .Lslow_ds_compiler_append_zeros
+    mov %ecx, (%r10)
+    mov 16(%r10), %rdi
+    lea (%rdi,%rax,4), %rdi
+    mov %esi, %ecx
+    xor %eax, %eax
+    rep stosl
+    ret
+.Lappend_zeros_done:
+    xor %eax, %eax
+    ret
+slow_tail ds_compiler_append_zeros
+
+.p2align 4
+fast_entry ds_compiler_copy_words
+    cmpl $-1, %edi
+    jne .Lslow_ds_compiler_copy_words
+    cmpl $-1, %edx
+    jne .Lslow_ds_compiler_copy_words
+    context .Lslow_ds_compiler_copy_words
+    mov %rdi, %rax
+    shr $32, %rax
+    movzbl %al, %r11d
+    shl $5, %r11d
+    xor $-1, %eax
+    jz .Lslow_ds_compiler_copy_words
+    lea 512(%r10,%r11), %r9
+    cmp %eax, 8(%r9)
+    jne .Lslow_ds_compiler_copy_words
+    mov %rdx, %rax
+    shr $32, %rax
+    movzbl %al, %r11d
+    shl $5, %r11d
+    xor $-1, %eax
+    jz .Lslow_ds_compiler_copy_words
+    lea 512(%r10,%r11), %r10
+    cmp %eax, 8(%r10)
+    jne .Lslow_ds_compiler_copy_words
+    cmp %r9, %r10
+    je .Lslow_ds_compiler_copy_words
+    testl $0x20000000, 4(%r9)
+    jnz .Lslow_ds_compiler_copy_words
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_ds_compiler_copy_words
+    mov (%r9), %r11d
+    cmp %r11d, %esi
+    ja .Lslow_ds_compiler_copy_words
+    mov %esi, %eax
+    add %r8d, %eax
+    jc .Lslow_ds_compiler_copy_words
+    cmp 12(%r9), %eax
+    ja .Lslow_ds_compiler_copy_words
+    cmp %r11d, %eax
+    cmovb %r11d, %eax
+    mov (%r10), %r11d
+    cmp %r11d, %ecx
+    ja .Lslow_ds_compiler_copy_words
+    sub %ecx, %r11d
+    cmp %r11d, %r8d
+    ja .Lslow_ds_compiler_copy_words
+    mov %eax, (%r9)
+    test %r8d, %r8d
+    jz .Lcopy_words_done
+    mov %esi, %esi
+    mov %ecx, %ecx
+    mov 16(%r9), %rdi
+    lea (%rdi,%rsi,4), %rdi
+    mov 16(%r10), %rsi
+    lea (%rsi,%rcx,4), %rsi
+    mov %r8d, %ecx
+    rep movsl
+.Lcopy_words_done:
+    xor %eax, %eax
+    ret
+slow_tail ds_compiler_copy_words
+
+.p2align 4
 fast_entry dd_enter
     context .Lslow_dd_enter
     mov 12(%r10), %eax
