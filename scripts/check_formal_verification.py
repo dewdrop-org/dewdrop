@@ -2786,11 +2786,22 @@ fn w3_pside_survives_rooted_liveness(a: U32) -> U32 {
     w3_total_leaf_inc(a)
 }
 
+fn w4_pinned_prove_after_early_return(expected: U32, ty: U32) -> U32 {
+    if expected != 0u32 {
+        if ty != expected {
+            return 1u32;
+        }
+        prove ty == expected;
+    }
+    0u32
+}
+
 export fn main() -> U32 {
     let _ = cmp_i32(1u32, 2u32);
     let _ = w3_bit_mask_exact(8u32);
     let _ = w3_bit_mask_multibit(12u32);
     let _ = w3_pside_survives_rooted_liveness(5u32);
+    let _ = w4_pinned_prove_after_early_return(5u32, 5u32);
     diamond_loop_inv(0u32, 4u32, 1u32, 2u32)
 }
 """
@@ -2808,6 +2819,18 @@ export fn main() -> U32 {
         raise RuntimeError(f"CLI prover-fix positive suite failed (rc={r_fixes.returncode}):\n{r_fixes.stderr}")
 
     neg_cases = [
+        ("w4_pinned_prove_inverted_bad", "[REFUTED]", """
+fn bad_inverted_anchor(expected: U32, ty: U32) -> U32 {
+    if expected != 0u32 {
+        if ty != expected {
+            return 1u32;
+        }
+        prove ty != expected;
+    }
+    0u32
+}
+export fn main() -> U32 { bad_inverted_anchor(5u32, 5u32) }
+"""),
         ("signed_i32_bad", "[REFUTED]", """
 fn cmp_bad(a: U32, b: U32) -> I32 {
     returns(r => r >= 0 && r <= 1)

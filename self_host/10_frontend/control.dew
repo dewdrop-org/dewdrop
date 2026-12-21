@@ -739,14 +739,17 @@ fn hoist_partially_redundant_products(tape: Words) -> U32 {
     0
 }
 
-fn thread_target(tape: Words, target: U32) -> U32 {
+fn thread_target_pinned(tape: Words, target: U32, pin_blocks: Words) -> U32 {
     let end = tape.length;
     if end <= target { return target; }
     if end - target <= 7 { return target; }
+    let plen = pin_blocks.length;
     var block = target;
     while block < end && end - block > 7 {
         invariant block < end
         decreases end - block
+        let bi = block / 7;
+        if bi < plen && pin_blocks[bi] != 0u32 { break; }
         let edge = next_control_row(tape, block + 7);
         if edge >= end || tape[edge] != OP_EDGE || tape[edge + 1] > 1 || tape[edge + 6] != 0 || edge_transfers(tape, edge) { break; }
         let next_blk = tape[edge + 2];
@@ -755,6 +758,12 @@ fn thread_target(tape: Words, target: U32) -> U32 {
         block = next_blk;
     }
     block
+}
+
+fn thread_target(tape: Words, target: U32) -> U32 {
+    let empty_pins: Array<U32> = [];
+    prove empty_pins.length == 0u32;
+    thread_target_pinned(tape, target, &empty_pins)
 }
 
 fn join_test_escapes(tape: Words, branch: U32, phi: U32, comparison: U32, result: U32) -> Bool {
@@ -1007,7 +1016,39 @@ fn compose_forwarding_edges(tape: Words, result: U32) -> U32 {
     changed
 }
 
-fn prune_control(tape: Words) -> U32 {
+fn collect_proof_pinned_blocks(tape: Words, pside: Words, pin_blocks: Words) -> U32 {
+    let end = tape.length;
+    if pside.length < PSIDE_HDR_WORDS { return 0u32; }
+    if end <= TAPE_FIRST_ROW { return 0u32; }
+    prove end > TAPE_FIRST_ROW;
+    let n_rows = (end / TAPE_STRIDE) + 1u32;
+    let _ = append_zero_words(pin_blocks, n_rows);
+    var pinned = 0u32;
+    var rec = PSIDE_HDR_WORDS;
+    while rec + PSIDE_REC_STRIDE <= pside.length {
+        let mlen = pside[rec + 6];
+        let anch = pside[rec];
+        if anch >= TAPE_FIRST_ROW && anch < end {
+            var scan = anch;
+            while scan >= TAPE_FIRST_ROW {
+                if tape[scan] == OP_BLOCK {
+                    let bi = scan / TAPE_STRIDE;
+                    if bi < pin_blocks.length && pin_blocks[bi] == 0u32 {
+                        pin_blocks[bi] = 1u32;
+                        pinned = pinned + 1u32;
+                    }
+                    break;
+                }
+                if scan < TAPE_FIRST_ROW + TAPE_STRIDE { break; }
+                scan = scan - TAPE_STRIDE;
+            }
+        }
+        rec = rec + PSIDE_REC_STRIDE + mlen;
+    }
+    pinned
+}
+
+fn prune_control_pinned(tape: Words, pin_blocks: Words) -> U32 {
     returns(r => r <= 1u32)
     var live = true;
     var fallthrough = true;
@@ -1035,8 +1076,8 @@ fn prune_control(tape: Words) -> U32 {
                         fallthrough = false;
                     } else if op == OP_BRANCH {
                         let test = unalias(tape, tape[row + 1]);
-                        let yes = thread_target(tape, tape[row + 2]);
-                        let no = thread_target(tape, tape[row + 6]);
+                        let yes = thread_target_pinned(tape, tape[row + 2], pin_blocks);
+                        let no = thread_target_pinned(tape, tape[row + 6], pin_blocks);
                         if tape[test] == OP_CONST || yes == no {
                             let target = if yes == no || tape[test + 1] != 0 { yes } else { no };
                             tape[row] = OP_EDGE; tape[row + 1] = 0; tape[row + 2] = target; tape[row + 6] = 0;
@@ -1072,6 +1113,12 @@ fn prune_control(tape: Words) -> U32 {
         row = row + 7;
     }
     if live { 1u32 } else { 0u32 }
+}
+
+fn prune_control(tape: Words) -> U32 {
+    returns(r => r <= 1u32)
+    let empty_pins: Array<U32> = [];
+    prune_control_pinned(tape, &empty_pins)
 }
 
 // Revisit executable edges only when value numbering discovered a constant
@@ -1330,6 +1377,56 @@ fn lower_select(tape: Words, branch: U32) -> U32 {
         }
     }
     0
+}
+
+fn simplify_control_with_proof(tape: Words, result: U32, pside: Words) -> U32 {
+    if pside.length < PSIDE_HDR_WORDS { return simplify_control(tape, result); }
+    let pin_buf: Array<U32> = [];
+    let pinned = collect_proof_pinned_blocks(tape, pside, &pin_buf);
+    if pinned == 0u32 { return simplify_control(tape, result); }
+    prove pinned >= 1u32;
+    if debug_tape_preserved(tape) { return prune_control_pinned(tape, &pin_buf); }
+    var tail_live = prune_control_pinned(tape, &pin_buf);
+    if (tape[6] & (TAPE_FLAG_CONTROL | TAPE_FLAG_MUTABLE | TAPE_FLAG_MATCH_HALF)) != 0 {
+        if fold_mutables(tape) != 0 {
+            var block = 7u32;
+            while block < tape.length {
+                if tape[block] == OP_BLOCK { tape[block + 3] = 0; }
+                block = block + 7;
+            }
+            tail_live = prune_control_pinned(tape, &pin_buf);
+        }
+    }
+    let br_buf: Array<U32> = [];
+    let brs = &br_buf;
+    let end = tape.length;
+    var bbatch = 7u32;
+    while bbatch < end {
+        var bmask = tape_row_mask(tape, bbatch, MASK_OP_BRANCH, 0u64, U32_MAX);
+        var brow = bbatch;
+        while bmask != 0 {
+            if (bmask & 1) != 0 { brs.push(brow); }
+            bmask = bmask >> 1;
+            brow = brow + 7;
+        }
+        bbatch = bbatch + ROW_MASK_BATCH_WORDS;
+    }
+    let brs_len = brs.length;
+    var bi = brs_len;
+    while bi != 0 {
+        invariant bi <= brs_len
+        decreases bi
+        bi = bi - 1;
+        let row = brs[bi];
+        if tape[row] == OP_BRANCH {
+            let yb = tape[row + 2] / 7;
+            let nb = tape[row + 6] / 7;
+            let ypin = yb < pin_buf.length && pin_buf[yb] != 0u32;
+            let npin = nb < pin_buf.length && pin_buf[nb] != 0u32;
+            if !ypin && !npin { lower_select(tape, row); }
+        }
+    }
+    tail_live
 }
 
 fn simplify_control(tape: Words, result: U32) -> U32 {
