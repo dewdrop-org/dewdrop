@@ -118,7 +118,10 @@ fn c_is64(ctx: &CFnCtx) -> Bool { c_is_64bit(ctx.module, ctx.meta[CFN_CBASE]) }
 
 // Allocate a stack slot (`OP_STACK_ALLOCA`) for a C local/temp of `sz` bytes, `al` alignment.
 fn c_alloca(ctx: &CFnCtx, sz: U32, al: U32, zero_init: Bool) -> U32 {
-    if ctx.meta[CFN_DEAD] != 0 && ctx.meta[CFN_NO_EMIT] == 0 {
+    if ctx.meta[CFN_NO_EMIT] != 0 {
+        return value_node(ctx.tape, OP_STACK_ALLOCA, 0u32, 0u32, c_usize(ctx));
+    }
+    if ctx.meta[CFN_DEAD] != 0 {
         let _ = c_emit_block(ctx);
     }
     let eff_sz = if sz == 0 { 1u32 } else { sz };
@@ -515,7 +518,9 @@ fn c_rvalue(ctx: &CFnCtx, v: CVal) -> CVal {
     if c_has_err(ctx) || cv_cty(v) == CTY_NONE { return v; }
     let c_base = ctx.meta[CFN_CBASE];
     if cv_is_fn(v) {
-        mark_address_taken(ctx.module, cv_fn_decl(v));
+        if ctx.meta[CFN_NO_EMIT] == 0 {
+            mark_address_taken(ctx.module, cv_fn_decl(v));
+        }
         let ptr_cty = c_make_ptr(ctx.module, c_base, cv_cty(v));
         let faddr = value_node(ctx.tape, OP_ADDR_FUNC, cv_fn_decl(v), 0, c_usize(ctx));
         return cval_rval(faddr, ptr_cty);
@@ -1638,7 +1643,7 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
         }
     }
 
-    if is_var && !c_is64(ctx) { wasm_mark_host_stack(module); }
+    if ctx.meta[CFN_NO_EMIT] == 0 && is_var && !c_is64(ctx) { wasm_mark_host_stack(module); }
 
     let call_ret_dty = if uses_sret { TY_UNIT }
         else if is_dew_fn { repr_type(module, module[decl_row + MOD_FN_RETURN_TYPE]) }
@@ -1667,11 +1672,11 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
                 res_row = value_node(tape, OP_F32_ABS, a0, 0, TY_F32);
             }
         } else if !is_wide(a0_ty) && (call_ret_dty == TY_I32 || call_ret_dty == TY_U32) {
-            if exact_host_name(ns, ne, "__builtin_ctz") {
+            if exact_host_name(ns, ne, "__builtin_ctz") || exact_host_name(ns, ne, "__builtin_ctzl") {
                 res_row = value_node(tape, OP_I32_CTZ, a0, 0, call_ret_dty);
-            } else if exact_host_name(ns, ne, "__builtin_clz") {
+            } else if exact_host_name(ns, ne, "__builtin_clz") || exact_host_name(ns, ne, "__builtin_clzl") {
                 res_row = value_node(tape, OP_I32_CLZ, a0, 0, call_ret_dty);
-            } else if exact_host_name(ns, ne, "__builtin_popcount") {
+            } else if exact_host_name(ns, ne, "__builtin_popcount") || exact_host_name(ns, ne, "__builtin_popcountl") {
                 res_row = value_node(tape, OP_I32_POPCNT, a0, 0, call_ret_dty);
             } else if exact_host_name(ns, ne, "__builtin_bswap32") {
                 res_row = value_node(tape, OP_I32_BSWAP, a0, 0, call_ret_dty);
@@ -1741,6 +1746,8 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
         }
         res_row = value_node(tape, OP_CALL, decl_row, first_arg, call_ret_dty);
         tape[2] = res_row;
+    } else if ctx.meta[CFN_NO_EMIT] != 0 {
+        res_row = constant_node(tape, call_ret_dty, 0u64);
     } else {
         let fty = c_func_to_dew_fnptr_ty(module, c_base, fn_cty);
         let typed_fp = rebrand_value(tape, fnptr_row, fty);
@@ -1860,6 +1867,36 @@ recursive fn c_expr_postfix_tail(ctx: &CFnCtx, base_in: CVal) -> CVal {
     cur
 }
 
+// Measure adjacent C string literals `"a" "b"` without emitting `.rodata` (for unevaluated sizeof).
+// Returns u32_pair(nbytes_with_nul, end_pos).
+fn c_measure_string_lit(first_tok: U64, limit: U32) -> U64 {
+    var bi = 0u32;
+    var tok = first_tok;
+    var end_pos = u32_high(tok);
+    while true {
+        let qs = c_tok_string_quote_pos(tok);
+        let e = u32_high(tok);
+        var p = if qs == U32_MAX { u32_low(tok) + 1 } else { qs + 1 };
+        let stop = if e > 0 { e - 1 } else { 0u32 };
+        while p < stop {
+            let ch = source_byte(p);
+            if ch == 92 {
+                let dec = c_decode_escape(p + 1, stop);
+                bi = bi + 1u32;
+                p = u32_high(dec);
+            } else {
+                bi = bi + 1u32;
+                p = p + 1;
+            }
+        }
+        end_pos = e;
+        let next = c_scan(end_pos, limit);
+        if c_tok_empty(next) || !c_tok_is_string(next) { break; }
+        tok = next;
+    }
+    u32_pair(bi + 1u32, end_pos)
+}
+
 // Emit a C string literal as a static null-terminated `char *` pointer across native & Wasm32.
 fn c_emit_string_ptr(ctx: &CFnCtx, lit_entry: U32) -> CVal {
     let c_base = ctx.meta[CFN_CBASE];
@@ -1870,13 +1907,15 @@ fn c_emit_string_ptr(ctx: &CFnCtx, lit_entry: U32) -> CVal {
     let lit_node = value_node(tape, OP_BYTES_LITERAL, lit_entry, 0, uty);
     if c_is64(ctx) {
         // Native ELF: `OP_BYTES_LITERAL` points to 4-byte length header; +4 is byte 0 of C string!
-        let info = module_info(ctx.module);
-        ctx.module[info + 5] = ctx.module[info + 5] | 2u32;
+        if ctx.meta[CFN_NO_EMIT] == 0 {
+            let info = module_info(ctx.module);
+            ctx.module[info + 5] = ctx.module[info + 5] | 2u32;
+        }
         let p0 = value_node(tape, OP_I64_ADD, lit_node, constant_node(tape, uty, 4u64), uty);
         return cval_lval(p0, str_arr, 0u32, 0u32);
     }
     // Wasm32: mark host stack so linear static string bytes are placed in `stack_mem`!
-    wasm_mark_host_stack(ctx.module);
+    if ctx.meta[CFN_NO_EMIT] == 0 { wasm_mark_host_stack(ctx.module); }
     cval_lval(lit_node, str_arr, 0u32, 0u32)
 }
 
@@ -1961,6 +2000,12 @@ recursive fn c_expr_primary(ctx: &CFnCtx) -> CVal {
         if te <= qs + 1 || source_byte(te - 1) != '"' {
             return c_fail_diag(ctx, tok, 223u32);
         }
+        if ctx.meta[CFN_NO_EMIT] != 0 {
+            let mr = c_measure_string_lit(tok, ctx.meta[CFN_LIMIT]);
+            ctx.meta[CFN_POS] = u32_high(mr);
+            let str_arr = c_make_array(module, c_base, CTY_CHAR, u32_low(mr));
+            return cval_lval(constant_node(tape, c_usize(ctx), 0u64), str_arr, 0u32, 0u32);
+        }
         let sr = c_parse_string_lit(module, tok, ctx.meta[CFN_LIMIT]);
         if u32_high(sr) == U32_MAX { return c_fail_diag(ctx, tok, 223u32); }
         ctx.meta[CFN_POS] = u32_high(sr);
@@ -1976,6 +2021,11 @@ recursive fn c_expr_primary(ctx: &CFnCtx) -> CVal {
             let frow = ctx.meta[CFN_ROW];
             let ns = module[frow];
             let ne = module[frow + MOD_FN_NAME_END];
+            if ctx.meta[CFN_NO_EMIT] != 0 {
+                let nbytes = (ne - ns) + 1u32;
+                let str_arr = c_make_array(module, c_base, CTY_CHAR, nbytes);
+                return cval_lval(constant_node(tape, c_usize(ctx), 0u64), str_arr, 0u32, 0u32);
+            }
             let blob_start = module.length;
             var bi = 0u32;
             var p = ns;
@@ -2034,7 +2084,7 @@ recursive fn c_expr_primary(ctx: &CFnCtx) -> CVal {
             let ap_raw = c_expr_assign(ctx);
             if c_has_err(ctx) { return ap_raw; }
             let ap_addr = c_va_list_addr(ctx, ap_raw);
-            if !c_is64(ctx) { wasm_mark_host_stack(module); }
+            if ctx.meta[CFN_NO_EMIT] == 0 && !c_is64(ctx) { wasm_mark_host_stack(module); }
 
             if is_end {
                 let cl = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
@@ -2104,8 +2154,20 @@ recursive fn c_expr_primary(ctx: &CFnCtx) -> CVal {
         // 2. Enum constant
         let en = c_find_enum_const(module, c_base, tok);
         if en != 0 {
-            let ev = u32_pair(module[c_base + en + 2], 0u32);
-            return cval_rval(constant_node(tape, TY_I32, ev), CTY_INT);
+            let lo = module[c_base + en + 2];
+            let hi = module[c_base + en + 3];
+            let is_u = (module[c_base + en + 4] & U32_SIGN_BIT) != 0u32;
+            let ev = u32_pair(lo, hi);
+            if (hi == 0u32 && (lo & U32_SIGN_BIT) == 0u32) || (!is_u && hi == U32_MAX && (lo & U32_SIGN_BIT) != 0u32) {
+                return cval_rval(constant_node(tape, TY_I32, u32_pair(lo, 0u32)), CTY_INT);
+            }
+            if hi == 0u32 {
+                return cval_rval(constant_node(tape, TY_U32, u32_pair(lo, 0u32)), CTY_UINT);
+            }
+            if !is_u {
+                return cval_rval(constant_node(tape, TY_I64, ev), CTY_LLONG);
+            }
+            return cval_rval(constant_node(tape, TY_U64, ev), CTY_ULLONG);
         }
 
         // 3. Global variable or function in `module` (includes BOTH C and Dew symbols!)
@@ -2116,10 +2178,16 @@ recursive fn c_expr_primary(ctx: &CFnCtx) -> CVal {
                 let gmeta = c_find_global_meta(module, c_base, sym);
                 let gcty = if gmeta != 0 { module[c_base + gmeta + 1] }
                     else { c_ty_from_dew_ty(module, c_base, module[sym + MOD_FN_RETURN_TYPE]) };
-                if !c_is64(ctx) { wasm_mark_host_stack(module); }
-                module[sym + MOD_FN_BODY_FLAGS] = module[sym + MOD_FN_BODY_FLAGS] | 3u32;
+                if ctx.meta[CFN_NO_EMIT] == 0 {
+                    if !c_is64(ctx) { wasm_mark_host_stack(module); }
+                    module[sym + MOD_FN_BODY_FLAGS] = module[sym + MOD_FN_BODY_FLAGS] | 3u32;
+                }
                 let addr = value_node(tape, OP_ADDR_STATIC, sym, 0, c_usize(ctx));
-                let gvol = gmeta != 0 && (module[c_base + gmeta + 4] & 4u32) != 0;
+                var gvol = gmeta != 0 && (module[c_base + gmeta + 4] & 4u32) != 0;
+                if !gvol && module[c_base + CS_EXTERN_VAR_HEAD] != 0 {
+                    let ev_v = c_find_extern_var(module, c_base, tok);
+                    if ev_v != 0 && (module[c_base + ev_v + 5u32] & 4u32) != 0u32 { gvol = true; }
+                }
                 return cval_lval_vol(addr, gcty, 0u32, 0u32, gvol);
             }
             if sk == MOD_KIND_CONST {
@@ -2151,10 +2219,13 @@ recursive fn c_expr_primary(ctx: &CFnCtx) -> CVal {
         if evar != 0 {
             let edecl = module[c_base + evar + 3u32];
             if edecl != 0 {
-                if !c_is64(ctx) { wasm_mark_host_stack(module); }
-                module[edecl + MOD_FN_BODY_FLAGS] = module[edecl + MOD_FN_BODY_FLAGS] | 3u32;
+                if ctx.meta[CFN_NO_EMIT] == 0 {
+                    if !c_is64(ctx) { wasm_mark_host_stack(module); }
+                    module[edecl + MOD_FN_BODY_FLAGS] = module[edecl + MOD_FN_BODY_FLAGS] | 3u32;
+                }
                 let addr = value_node(tape, OP_ADDR_STATIC, edecl, 0, c_usize(ctx));
-                return cval_lval(addr, module[c_base + evar + 2u32], 0u32, 0u32);
+                let evol = (module[c_base + evar + 5u32] & 4u32) != 0u32;
+                return cval_lval_vol(addr, module[c_base + evar + 2u32], 0u32, 0u32, evol);
             }
             return c_fail_diag(ctx, tok, DIAG_C_UNDEF_REF);
         }
