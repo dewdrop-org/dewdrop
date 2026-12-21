@@ -29,13 +29,11 @@ __wrap_\name:
     context \slow
     mov %rdi, %rax
     shr $32, %rax
-    mov %eax, %r11d
-    and $255, %r11d
+    movzbl %al, %r11d
     shl $5, %r11d
-    lea 512(%r10,%r11), %r10
-    not %eax
-    test %eax, %eax
+    xor $-1, %eax
     jz \slow
+    lea 512(%r10,%r11), %r10
     cmp %eax, 8(%r10)
     jne \slow
 .endm
