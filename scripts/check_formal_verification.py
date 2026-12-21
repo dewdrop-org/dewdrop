@@ -1742,6 +1742,213 @@ fn run_case_forged_idx_lt_len_after_truncate_discharge(err: Words) -> U32 {
     0u32
 }
 
+fn run_case_valid_and_forged_rel_arith_kcore(err: Words) -> U32 {
+    // r7=a(U32), r14=b(U32), r21=a&b, r28=a|b, r35=a>>b, r42=a%b, r49=a-b
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_AND, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_OR, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_SHR_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_REM_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_SUB, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let ps: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        14u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 14u32, 14u32, 0u32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_GE_U, 14u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let ft: Array<U32> = [
+        PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
+        PFACT_UINTERVAL, 14u32, 0u32, 1u32, U32_MAX, 0u32,
+        PFACT_REL_LE, 21u32, 7u32, 0u32, 1u32, 0u32,
+        PFACT_REL_LE, 7u32, 28u32, 0u32, 1u32, 0u32,
+        PFACT_REL_LE, 35u32, 7u32, 0u32, 1u32, 0u32,
+        PFACT_REL_LT, 42u32, 14u32, 0u32, 1u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX,
+        PF_ASSUME_PRE, 1u32, U32_MAX, U32_MAX,
+        PF_ARITH_TRANSFER, 2u32, U32_MAX, U32_MAX,
+        PF_ARITH_TRANSFER, 3u32, U32_MAX, U32_MAX,
+        PF_ARITH_TRANSFER, 4u32, U32_MAX, U32_MAX,
+        PF_ARITH_TRANSFER, 5u32, 1u32, U32_MAX
+    ];
+    if !proof_check_tape_bound(&pt, &ft, 1u32, &t, &ps, &e6) || e6[2] != 5u32 { return 156u32; }
+    // Forged 1: REM_U without b >= 1 premise -> PCHK_ERR_BAD_ARITH
+    let ft_bad1: Array<U32> = [PFACT_REL_LT, 42u32, 14u32, 0u32, 1u32, 0u32];
+    let pt_bad1: Array<U32> = [PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX];
+    let empty: Array<U32> = [];
+    if proof_check_tape_bound(&pt_bad1, &ft_bad1, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_ARITH { return 157u32; }
+    // Forged 2: flipped OR direction `(a | b) <= a` -> PCHK_ERR_BAD_ARITH
+    let ft_bad2: Array<U32> = [PFACT_REL_LE, 28u32, 7u32, 0u32, 1u32, 0u32];
+    if proof_check_tape_bound(&pt_bad1, &ft_bad2, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_ARITH { return 158u32; }
+    // Forged 3: SUB without `b <= a` premise -> PCHK_ERR_BAD_ARITH
+    let ft_bad3: Array<U32> = [PFACT_REL_LE, 49u32, 7u32, 0u32, 1u32, 0u32];
+    if proof_check_tape_bound(&pt_bad1, &ft_bad3, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_ARITH { return 159u32; }
+    0u32
+}
+
+fn run_case_valid_and_forged_loop64_kcore(err: Words) -> U32 {
+    // 64-bit unsigned loop: var i: U64 = 0; while i < n { invariant i <= n; decreases n - i; i = i + 1u64; }
+    let t64: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,                    // 0
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U64,              // 7: n
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U64,              // 14: 0
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U64,              // 21: 1
+        OP_EDGE_MOVE, 14u32, 0u32, 0u32, 35u32, 84u32, 49u32,        // 28: mv0
+        OP_EDGE, 0u32, 42u32, 28u32, 0u32, 28u32, 0u32,              // 35: e_pre
+        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,                // 42: b_hdr
+        OP_PHI, 28u32, 42u32, 0u32, 0u32, 0u32, TY_U64,              // 49: phi i
+        OP_I64_LT_U, 49u32, 7u32, 0u32, 0u32, 0u32, TY_BOOL,         // 56: i < n
+        OP_BRANCH, 56u32, 70u32, 0u32, 0u32, 0u32, 98u32,            // 63: br
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 70: b_body
+        OP_I64_ADD, 49u32, 21u32, 0u32, 0u32, 0u32, TY_U64,          // 77: i + 1
+        OP_EDGE_MOVE, 77u32, 0u32, 0u32, 91u32, 0u32, 49u32,         // 84: mv1
+        OP_EDGE, 0u32, 42u32, 84u32, 0u32, 84u32, 0u32,              // 91: e_back
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 98: b_exit
+        OP_RETURN, 49u32, 0u32, 0u32, 0u32, 0u32, TY_U64             // 105: ret
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 2u32, 0u32,
+        42u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 42u32, 7u32, 0u32,
+        OP_I64_LE_U, 49u32, 7u32, 0u32, 0u32, 0u32, TY_BOOL,
+        42u32, POB_DECREASES, 0u32, 0u32, PSIDE_LOCAL_TAG, 42u32, 7u32, 0u32,
+        OP_I64_SUB, 7u32, 49u32, 0u32, 0u32, 0u32, TY_U64
+    ];
+    let ft: Array<U32> = [
+        PFACT_REL_EQ, 42u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 42u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 42u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LE, 42u32, 1u32 | U32_SIGN_BIT, 0u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LT, 42u32, 1u32 | U32_SIGN_BIT, 1u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LT, 42u32, 1u32 | U32_SIGN_BIT, 2u32, 1u32, PFACT_SCOPE_ROW
+    ];
+    let pt: Array<U32> = [
+        PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX,
+        PF_ARITH_TRANSFER, 1u32, U32_MAX, U32_MAX,
+        PF_LOOP_INDUCT, 2u32, 0u32, 1u32,
+        PF_DISCHARGE, 0u32, 2u32, U32_MAX,
+        PF_ARITH_TRANSFER, 3u32, U32_MAX, U32_MAX,
+        PF_ARITH_TRANSFER, 4u32, U32_MAX, U32_MAX,
+        PF_MEASURE_DEC, 5u32, 3u32, 4u32,
+        PF_DISCHARGE, 1u32, 5u32, U32_MAX
+    ];
+    let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_bound(&pt, &ft, 2u32, &t64, &pside, &e6) || e6[4] != 2u32 { return 160u32; }
+    // Forged: wrong 32-bit OP_I32_ADD on 64-bit loop -> PCHK_ERR_BAD_INDUCT
+    t64[77] = OP_I32_ADD;
+    if proof_check_tape_bound(&pt, &ft, 2u32, &t64, &pside, err) || err[0] != PCHK_ERR_BAD_INDUCT { return 161u32; }
+    // Forged: step +2 on 64-bit loop -> PCHK_ERR_BAD_INDUCT
+    t64[77] = OP_I64_ADD;
+    t64[22] = 2u32;
+    if proof_check_tape_bound(&pt, &ft, 2u32, &t64, &pside, err) || err[0] != PCHK_ERR_BAD_INDUCT { return 162u32; }
+    0u32
+}
+
+fn run_case_valid_and_forged_case_split_kcore(err: Words) -> U32 {
+    // if x < 10 { [0..9] } else { [10..20] } => PF_CASE_SPLIT yields global [0..20] in K_CORE!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: x
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,             // 14: 10
+        OP_I32_LT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,         // 21: x < 10
+        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,            // 28: br
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 35: b_yes
+        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,             // 42: return x
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 49: b_no
+        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32              // 56: return x
+    ];
+    let ps: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        OP_CONST, 20u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [
+        PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32,
+        PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 7u32, 49u32, 10u32, 20u32, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX,
+        PF_ASSUME_PRE, 1u32, U32_MAX, U32_MAX,
+        PF_BRANCH_REFINE, 2u32, 1u32, 28u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 3u32, 1u32, 28u32,
+        PF_CASE_SPLIT, 4u32, 2u32, 3u32
+    ];
+    let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_bound(&pt, &ft, 1u32, &t, &ps, &e6) || e6[2] != 4u32 { return 163u32; }
+    // Forged 1: both arms from SAME block (2, 2) -> PCHK_ERR_BAD_JOIN
+    let pt_same: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX,
+        PF_ASSUME_PRE, 1u32, U32_MAX, U32_MAX,
+        PF_BRANCH_REFINE, 2u32, 1u32, 28u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 3u32, 1u32, 28u32,
+        PF_CASE_SPLIT, 4u32, 2u32, 2u32
+    ];
+    if proof_check_tape_bound(&pt_same, &ft, 1u32, &t, &ps, err) || err[0] != PCHK_ERR_BAD_JOIN { return 164u32; }
+    // Forged 2: tightened hull [0..15] excluding arm 2's [10..20] -> PCHK_ERR_BAD_JOIN
+    ft[4u32 * PFACT_REC_STRIDE + 4u32] = 15u32;
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &ps, err) || err[0] != PCHK_ERR_BAD_JOIN { return 165u32; }
+    0u32
+}
+
+fn run_case_valid_and_forged_post_join_kcore(err: Words) -> U32 {
+    // 2-return function returning const 5 or const 12 -> PF_POST_JOIN yields [5..12] in K_CORE!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,             // 7: cond
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: 5
+        OP_CONST, 12u32, 0u32, 0u32, 0u32, 0u32, TY_U32,             // 21: 12
+        OP_BRANCH, 7u32, 35u32, 0u32, 0u32, 0u32, 49u32,             // 28: br
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 35: b_yes
+        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32,            // 42: return 5
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 49: b_no
+        OP_RETURN, 21u32, 0u32, 0u32, 0u32, 0u32, TY_U32             // 56: return 12
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 14u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_UINTERVAL, 21u32, 0u32, 12u32, 12u32, 0u32,
+        PFACT_UINTERVAL, 14u32, 0u32, 5u32, 12u32, PFACT_SCOPE_RETURN
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 14u32, U32_MAX,
+        PF_CONST, 1u32, 21u32, U32_MAX,
+        PF_POST_JOIN, 2u32, 0u32, 1u32
+    ];
+    let empty: Array<U32> = [];
+    let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, &e6) || e6[2] != 3u32 { return 166u32; }
+    // Forged 1: tightened hull [5..10] -> PCHK_ERR_BAD_JOIN
+    ft[2u32 * PFACT_REC_STRIDE + 4u32] = 10u32;
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_JOIN { return 167u32; }
+    // Forged 2: 3-return function with uncovered 3rd OP_RETURN -> PCHK_ERR_BAD_JOIN
+    ft[2u32 * PFACT_REC_STRIDE + 4u32] = 12u32;
+    let t3: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 12u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_BRANCH, 7u32, 35u32, 0u32, 0u32, 0u32, 49u32,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
+        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
+        OP_RETURN, 21u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_RETURN, 21u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t3, &empty, err) || err[0] != PCHK_ERR_BAD_JOIN { return 168u32; }
+    0u32
+}
+
 export fn main() -> U32 {
     let tape: Array<U32> = [];
     let c42 = mk_const_tape(&tape, 42u32);
@@ -1835,6 +2042,10 @@ export fn main() -> U32 {
     r = run_case_forged_import_call_non_return_contract(&err); if r != 0 { return r; }
     r = run_case_valid_and_forged_import_call_enum_kcore(&err); if r != 0 { return r; }
     r = run_case_forged_idx_lt_len_after_truncate_discharge(&err); if r != 0 { return r; }
+    r = run_case_valid_and_forged_rel_arith_kcore(&err); if r != 0 { return r; }
+    r = run_case_valid_and_forged_loop64_kcore(&err); if r != 0 { return r; }
+    r = run_case_valid_and_forged_case_split_kcore(&err); if r != 0 { return r; }
+    r = run_case_valid_and_forged_post_join_kcore(&err); if r != 0 { return r; }
     0u32
 }
 """
@@ -1853,7 +2064,7 @@ export fn main() -> U32 {
     ex = run([str(out_bin)], check=False)
     if ex.returncode != 0:
         raise RuntimeError(f"Adversarial TCB proof_check test failed with exit {ex.returncode}:\n{ex.stderr}")
-    print("  [ok] adversarial TCB forged-proof-tape tests passed (87/87 valid & forged tapes across all 17 PCHK_ERR_* codes verified)")
+    print("  [ok] adversarial TCB forged-proof-tape tests passed (101/101 valid & forged tapes across all 17 PCHK_ERR_* codes verified)")
 
 
 def check_positive_and_optimizer_parity(compiler: Path, dew_cli: Path, tmp: Path) -> None:
