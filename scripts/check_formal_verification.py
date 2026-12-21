@@ -4287,6 +4287,391 @@ def check_cli_tools_prove(compiler: Path) -> None:
     print(f"  [ok] CLI tools --prove-only --prove-strict verified ({len(manifests)} manifests, {checked_files} files, 0 assumes; {dt:.2f}s)")
 
 
+def check_runtime_prove(compiler: Path, tmp: Path) -> None:
+    """Formally verify 100% of `runtime/**/*.dew` across checked, driver, foundation, and bench configs."""
+    all_rt = sorted(ROOT.joinpath("runtime").rglob("*.dew"))
+    for src in all_rt:
+        assert_no_assume_statements(src, str(src.relative_to(ROOT)))
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import checked_runtime as cr  # noqa: E402
+    from debug_runtime_layout import dew_layout  # noqa: E402
+
+    f_dir = ROOT / "runtime/foundation"
+    c_dir = ROOT / "runtime/checked"
+    d_dir = ROOT / "runtime/driver"
+    b_dir = ROOT / "runtime/bench"
+    shared = [c_dir / f"{m}.dew" for m in cr.SHARED]
+    core = [c_dir / f"{m}.dew" for m in cr.COMPILER_CORE]
+    drv_common = [d_dir / f"{m}.dew" for m in cr.DRIVER_SOURCES]
+    layout_dew = dew_layout(tmp)
+
+    mac_stub = tmp / "rt_mac_stub.dew"
+    mac_stub.write_text(
+        "fn desktop_witness(path: Address) -> U32 {\n"
+        "    returns(r => r == 0u32)\n"
+        "    0u32\n"
+        "}\n"
+    )
+    win_stub = tmp / "rt_win_stub.dew"
+    win_stub.write_text(
+        'extern "dew.platform" { fn static_context() -> Address = "ddf_context"; }\n'
+        "fn desktop_witness(path: Address) -> U32 {\n"
+        "    returns(r => r == 0u32)\n"
+        "    0u32\n"
+        "}\n"
+    )
+
+    configs: list[tuple[str, list[str], list[Path]]] = [
+        (
+            "checked-linux-full",
+            ["--target=x86_64", "--os=linux", "-Fvectors_enabled=on", "-Fhost_libc=on", "-Ftasks_enabled=on", "-Fdebug_inspection=on", "-Fbench_stats=on"],
+            [f_dir / "unit.dew", f_dir / "native_memory.dew", *shared, c_dir / "native.dew", c_dir / "linux.dew",
+             c_dir / "stdlib_io_linux.dew", c_dir / "files.dew", c_dir / "net_linux.dew", c_dir / "tls_linux.dew", c_dir / "stdlib_proc_linux.dew",
+             c_dir / "tasks.dew", c_dir / "tasks_linux.dew", c_dir / "debug_inspect.dew", c_dir / "debug_tasks.dew", c_dir / "tasks_inspect.dew", layout_dew],
+        ),
+        (
+            "checked-macos-full",
+            ["--target=aarch64", "--os=macos", "-Fvectors_enabled=on", "-Ftasks_enabled=on", "-Fdebug_inspection=on"],
+            [f_dir / "unit.dew", f_dir / "native_memory.dew", *shared, c_dir / "native.dew", c_dir / "macos.dew",
+             f_dir / "macos_platform.dew", c_dir / "desktop_memory.dew",
+             c_dir / "stdlib_io_macos.dew", c_dir / "files.dew", c_dir / "net_macos.dew", c_dir / "tls_unsupported.dew", c_dir / "stdlib_proc_macos.dew",
+             c_dir / "tasks.dew", c_dir / "tasks_macos.dew", c_dir / "debug_inspect.dew", c_dir / "debug_tasks.dew", c_dir / "tasks_inspect.dew", layout_dew],
+        ),
+        (
+            "checked-windows-full",
+            ["--target=x86_64", "--os=windows", "-Fvectors_enabled=on", "-Ftasks_enabled=on", "-Fdebug_inspection=on"],
+            [f_dir / "unit.dew", f_dir / "native_memory.dew", *shared, c_dir / "native.dew", c_dir / "windows.dew",
+             f_dir / "windows_platform.dew", c_dir / "desktop_memory.dew", f_dir / "windows_arguments.dew",
+             c_dir / "stdlib_io_windows.dew", c_dir / "files.dew", c_dir / "net_windows.dew", c_dir / "tls_unsupported.dew", c_dir / "stdlib_proc_windows.dew",
+             c_dir / "tasks.dew", c_dir / "tasks_windows.dew", c_dir / "debug_inspect.dew", c_dir / "debug_tasks.dew", c_dir / "tasks_inspect.dew", layout_dew],
+        ),
+        (
+            "checked-wasi1",
+            ["--target=wasm32-wasi", "-Fvectors_enabled=on", "-Fdebug_inspection=on"],
+            [f_dir / "unit.dew", *shared, c_dir / "wasm.dew",
+             c_dir / "stdlib_io_wasi.dew", c_dir / "files.dew", c_dir / "net_wasi.dew", c_dir / "tls_unsupported.dew", c_dir / "stdlib_proc_wasi.dew",
+             c_dir / "debug_wasm.dew"],
+        ),
+        (
+            "checked-wasi2",
+            ["--target=wasm32-wasi", "-Fvectors_enabled=on"],
+            [f_dir / "unit.dew", *shared, c_dir / "wasm.dew",
+             c_dir / "wasi2_cabi.dew", c_dir / "stdlib_io_wasip2.dew", c_dir / "files.dew", c_dir / "net_wasip2.dew",
+             c_dir / "tls_unsupported.dew", c_dir / "stdlib_proc_unsupported.dew"],
+        ),
+        (
+            "checked-wasm-js",
+            ["--target=wasm32-js", "-Fvectors_enabled=on"],
+            [f_dir / "unit.dew", *shared, c_dir / "wasm_js.dew",
+             c_dir / "stdlib_io_unsupported.dew", c_dir / "net_unsupported.dew", c_dir / "tls_unsupported.dew", c_dir / "stdlib_proc_unsupported.dew"],
+        ),
+        (
+            "driver-linux",
+            ["--target=x86_64", "--os=linux", "-Fvectors_enabled=on", "-Fcompiler_host=on"],
+            [f_dir / "unit.dew", f_dir / "native_memory.dew", *core, c_dir / "native.dew", c_dir / "linux.dew", *drv_common, d_dir / "linux.dew", d_dir / "test_command.dew"],
+        ),
+        (
+            "driver-macos",
+            ["--target=aarch64", "--os=macos", "-Fvectors_enabled=on", "-Fcompiler_host=on"],
+            [f_dir / "unit.dew", f_dir / "native_memory.dew", *core, c_dir / "native.dew", c_dir / "macos.dew", f_dir / "macos_platform.dew", c_dir / "desktop_memory.dew", *drv_common, d_dir / "macos.dew", d_dir / "test_command.dew"],
+        ),
+        (
+            "driver-windows",
+            ["--target=x86_64", "--os=windows", "-Fvectors_enabled=on", "-Fcompiler_host=on"],
+            [f_dir / "unit.dew", f_dir / "native_memory.dew", *core, c_dir / "native.dew", c_dir / "windows.dew", f_dir / "windows_platform.dew", c_dir / "desktop_memory.dew", f_dir / "windows_arguments.dew", *drv_common, d_dir / "windows.dew"],
+        ),
+        (
+            "driver-wasm",
+            ["--target=wasm32-wasi", "-Fvectors_enabled=on", "-Fcompiler_host=on"],
+            [f_dir / "unit.dew", *core, c_dir / "wasm.dew", *drv_common, d_dir / "wasm.dew"],
+        ),
+        ("foundation-linux", ["--target=x86_64", "--os=linux"], [f_dir / "unit.dew", f_dir / "native_memory.dew", f_dir / "native_scratch.dew", f_dir / "linux.dew"]),
+        ("foundation-linux-services", ["--target=x86_64", "--os=linux"], [f_dir / "unit.dew", f_dir / "native_memory.dew", f_dir / "native_scratch.dew", f_dir / "linux.dew", f_dir / "linux_services.dew"]),
+        ("foundation-linux-worker", ["--target=x86_64", "--os=linux"], [f_dir / "unit.dew", f_dir / "native_memory.dew", f_dir / "native_scratch.dew", f_dir / "linux.dew", f_dir / "linux_worker.dew"]),
+        ("foundation-macos", ["--target=aarch64", "--os=macos"], [f_dir / "unit.dew", f_dir / "native_memory.dew", f_dir / "native_scratch.dew", f_dir / "macos_platform.dew", mac_stub, f_dir / "macos.dew"]),
+        ("foundation-windows", ["--target=x86_64", "--os=windows"], [f_dir / "unit.dew", f_dir / "native_memory.dew", f_dir / "native_scratch.dew", f_dir / "windows_platform.dew", f_dir / "windows_arguments.dew", win_stub, f_dir / "windows.dew"]),
+        ("foundation-wasm", ["--target=wasm32-unknown"], [f_dir / "unit.dew", f_dir / "wasm.dew"]),
+        ("foundation-wasi", ["--target=wasm32-wasi"], [f_dir / "unit.dew", f_dir / "wasm.dew", f_dir / "wasi.dew"]),
+        ("foundation-wasm-socket", ["--target=wasm32-wasi"], [f_dir / "unit.dew", f_dir / "wasm.dew", f_dir / "wasm_socket.dew"]),
+        ("foundation-per-hart", ["--target=riscv64", "--os=none", "--profile=kernel", "--per-hart=tp"], [f_dir / "per_hart_scratch.dew"]),
+        ("bench-harness", ["--target=x86_64", "--os=linux"], [b_dir / "native_harness.dew"]),
+    ]
+
+    t0 = time.monotonic()
+    covered: set[str] = set()
+    for name, flags, files in configs:
+        for p in files:
+            if p.is_relative_to(ROOT / "runtime"):
+                covered.add(str(p.relative_to(ROOT)))
+        res = subprocess.run(
+            [str(compiler), "--prove-only", "--prove-strict", *flags, *(str(p) for p in files)],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0 or len(res.stdout) != 0:
+            raise RuntimeError(
+                f"runtime --prove-only --prove-strict failed for `{name}` (rc={res.returncode}, stdout_bytes={len(res.stdout)}):\n"
+                f"{res.stderr.decode('utf-8', 'replace')}"
+            )
+
+    expected = {str(p.relative_to(ROOT)) for p in all_rt}
+    missing = sorted(expected - covered)
+    if missing:
+        raise RuntimeError(f"Unchecked runtime/*.dew files missing from check_runtime_prove: {missing}")
+
+    dt = time.monotonic() - t0
+    print(f"  [ok] runtime --prove-only --prove-strict verified ({len(configs)} configs, {len(covered)}/{len(expected)} files, 0 assumes; {dt:.2f}s)")
+
+
+def check_stdlib_prove(compiler: Path, tmp: Path) -> None:
+    """Formally verify 100% of `stdlib/*.dew` modules (all 74 modules, multi-target libc, and generic instantiations)."""
+    import json  # noqa: E402
+    all_std = sorted(ROOT.joinpath("stdlib").glob("*.dew"))
+    for src in all_std:
+        assert_no_assume_statements(src, str(src.relative_to(ROOT)))
+
+    manifest = json.loads((ROOT / "stdlib/manifest.json").read_text(encoding="utf-8"))["modules"]
+
+    def _transitive_deps(name: str, seen: list[str] | None = None) -> list[str]:
+        if seen is None:
+            seen = []
+        for dep in manifest[name].get("deps", []):
+            if dep not in seen:
+                _transitive_deps(dep, seen)
+                if dep not in seen:
+                    seen.append(dep)
+        return seen
+
+    drv = tmp / "stdlib_prove_drv.dew"
+    drv.write_text("pub fn main() -> I32 {\n    returns(r => r == 0i32)\n    0i32\n}\n")
+
+    t0 = time.monotonic()
+    covered: set[str] = set()
+    # Verify every non-libc module individually with its exact manifest dependency closure
+    for mod in sorted(manifest):
+        if mod.startswith("libc_"):
+            continue
+        deps = _transitive_deps(mod)
+        files = [ROOT / f"stdlib/{d}.dew" for d in deps] + [ROOT / f"stdlib/{mod}.dew", drv]
+        covered.add(f"stdlib/{mod}.dew")
+        res = subprocess.run(
+            [str(compiler), "--prove-only", "--prove-strict", "--target=x86_64", "--os=linux", *(str(p) for p in files)],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0 or len(res.stdout) != 0:
+            raise RuntimeError(
+                f"stdlib --prove-only --prove-strict failed for `{mod}` (rc={res.returncode}):\n"
+                f"{res.stderr.decode('utf-8', 'replace')}"
+            )
+
+    # Verify all 11 pure-Dew C99 libc modules across all 7 target/OS `#feature` configs
+    libc_mods = sorted(m for m in manifest if m.startswith("libc_"))
+    libc_files = [ROOT / "stdlib/math.dew", ROOT / "stdlib/time.dew"] + [ROOT / f"stdlib/{m}.dew" for m in libc_mods] + [drv]
+    for m in libc_mods:
+        covered.add(f"stdlib/{m}.dew")
+    libc_targets = [
+        ["--target=x86_64", "--os=linux"],
+        ["--target=aarch64", "--os=linux"],
+        ["--target=riscv64", "--os=linux"],
+        ["--target=x86_64", "--os=macos"],
+        ["--target=aarch64", "--os=macos"],
+        ["--target=x86_64", "--os=windows"],
+        ["--target=wasm32-wasi"],
+    ]
+    for flags in libc_targets:
+        res = subprocess.run(
+            [str(compiler), "--prove-only", "--prove-strict", *flags, *(str(p) for p in libc_files)],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0 or len(res.stdout) != 0:
+            raise RuntimeError(
+                f"stdlib libc --prove-only --prove-strict failed for {flags} (rc={res.returncode}):\n"
+                f"{res.stderr.decode('utf-8', 'replace')}"
+            )
+
+    # Verify generic instantiation of stdlib generic modules (sort, fast_sort, arrays, option, types, ptr, addr, slice, atomic, alloc_foundation, collections)
+    gen_drv = tmp / "stdlib_generics_drv.dew"
+    gen_drv.write_text(
+        """
+pub fn main() -> I32 {
+    returns(r => r == 0i32)
+    let a: Array<U32> = [3u32, 1u32, 2u32];
+    sort(&a);
+    let _ = is_sorted(&a);
+    let _ = binary_search(&a, 2u32);
+    let _ = array_contains(&a, 2u32);
+    let _ = array_index_of(&a, 2u32);
+    array_reverse(&a);
+    let b: Array<I64> = [3i64, -1i64, 2i64];
+    fast_sort_i64(&b);
+    let o: Option<U32> = Option::Some(7u32);
+    let _ = option_unwrap_or(o, 0u32);
+    let _ = option_is_some(o);
+    let tr: ByteTrie<U32> = ByteTrie::new();
+    let k: Array<U8> = [97u8];
+    let _ = tr.put_slice(&k, 0u32, 1u32, 1u32);
+    let _ = tr.get_slice_opt(&k, 0u32, 1u32);
+    let p = Ptr::null_ptr::<U64>();
+    let _ = p.is_null();
+    let _ = PhysAddr::new(4096u64).align_down();
+    let s = Slice::empty::<U64>();
+    let _ = s.len();
+    let _ = s.is_empty();
+    let at = AtomicU32::init(1u32);
+    let _ = at.value;
+    0i32
+}
+"""
+    )
+    gen_files = [
+        ROOT / "stdlib/types.dew",
+        ROOT / "stdlib/arrays.dew",
+        ROOT / "stdlib/option.dew",
+        ROOT / "stdlib/sort.dew",
+        ROOT / "stdlib/fast_sort.dew",
+        ROOT / "stdlib/trie.dew",
+        ROOT / "stdlib/ptr.dew",
+        ROOT / "stdlib/addr.dew",
+        ROOT / "stdlib/slice.dew",
+        ROOT / "stdlib/atomic.dew",
+        ROOT / "stdlib/alloc_foundation.dew",
+        gen_drv,
+    ]
+    res_g = subprocess.run(
+        [str(compiler), "--prove-only", "--prove-strict", "--target=x86_64", "--os=linux", "--max-specializations=2048", *(str(p) for p in gen_files)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=60,
+        check=False,
+    )
+    if res_g.returncode != 0 or len(res_g.stdout) != 0:
+        raise RuntimeError(
+            f"stdlib generic instantiation --prove-only --prove-strict failed (rc={res_g.returncode}):\n"
+            f"{res_g.stderr.decode('utf-8', 'replace')}"
+        )
+
+    expected = {str(p.relative_to(ROOT)) for p in all_std}
+    missing = sorted(expected - covered)
+    if missing:
+        raise RuntimeError(f"Unchecked stdlib/*.dew files missing from check_stdlib_prove: {missing}")
+
+    dt = time.monotonic() - t0
+    print(f"  [ok] stdlib --prove-only --prove-strict verified ({len(covered)}/{len(expected)} modules, 7 libc targets + generics, 0 assumes; {dt:.2f}s)")
+
+
+def check_scripts_dew_prove(compiler: Path) -> None:
+    """Formally verify 100% of `scripts/dew/*.dew` developer & CI scripts under `--prove-only --prove-strict`."""
+    all_scripts = sorted(ROOT.joinpath("scripts/dew").glob("*.dew"))
+    for src in all_scripts:
+        assert_no_assume_statements(src, str(src.relative_to(ROOT)))
+
+    std_deps = _read_manifest("scripts/dew/std_deps.rsp")
+    rv_deps = [
+        str(ROOT / p)
+        for p in (
+            "stdlib/types.dew",
+            "stdlib/bytes.dew",
+            "stdlib/arrays.dew",
+            "stdlib/crypto.dew",
+            "stdlib/strlist.dew",
+            "stdlib/math.dew",
+            "stdlib/numbers.dew",
+            "stdlib/io.dew",
+            "stdlib/fs.dew",
+            "stdlib/files.dew",
+            "stdlib/args.dew",
+            "stdlib/env.dew",
+            "stdlib/path.dew",
+            "stdlib/process.dew",
+            "stdlib/platform.dew",
+            "tooling/cli/cli_util.dew",
+            "self_host/00_schema/ir_opcodes.dew",
+            "self_host/00_schema/native_bytes.dew",
+            "self_host/30_backends/riscv64.dew",
+        )
+    ]
+    x86_deps = [
+        str(ROOT / p)
+        for p in (
+            "stdlib/types.dew",
+            "stdlib/bytes.dew",
+            "stdlib/arrays.dew",
+            "stdlib/crypto.dew",
+            "stdlib/strlist.dew",
+            "stdlib/math.dew",
+            "stdlib/numbers.dew",
+            "stdlib/io.dew",
+            "stdlib/fs.dew",
+            "stdlib/files.dew",
+            "stdlib/args.dew",
+            "stdlib/env.dew",
+            "stdlib/path.dew",
+            "stdlib/process.dew",
+            "stdlib/platform.dew",
+            "stdlib/compress.dew",
+            "tooling/cli/cli_util.dew",
+            "self_host/00_schema/ir_opcodes.dew",
+            "self_host/00_schema/native_bytes.dew",
+            "self_host/30_backends/x86.dew",
+        )
+    ]
+
+    entries: list[tuple[str, list[str]]] = [
+        ("build_dewbug.dew", std_deps + [str(ROOT / "scripts/dew/build_dewbug.dew")]),
+        ("build_fmt.dew", std_deps + [str(ROOT / "scripts/dew/build_fmt.dew")]),
+        ("build_language_service.dew", std_deps + [str(ROOT / "scripts/dew/build_language_service.dew")]),
+        ("check_cli_consistency.dew", std_deps + [str(ROOT / "scripts/dew/check_cli_consistency.dew")]),
+        ("check_dew_tests.dew", std_deps + [str(ROOT / "scripts/dew/check_dew_tests.dew")]),
+        ("check_diagnostics.dew", std_deps + [str(ROOT / "scripts/dew/check_diagnostics.dew")]),
+        ("check_loop_alignment.dew", std_deps + [str(ROOT / "scripts/dew/check_loop_alignment.dew")]),
+        ("check_register_clobbers.dew", std_deps + [str(ROOT / "scripts/dew/check_register_clobbers.dew")]),
+        ("check_register_spills.dew", std_deps + [str(ROOT / "scripts/dew/check_register_spills.dew")]),
+        ("self_host_matrix.dew", std_deps + [str(ROOT / "scripts/dew/self_host_matrix.dew")]),
+        ("check_rv64_priv_encoder.dew", rv_deps + [str(ROOT / "scripts/dew/check_rv64_priv_encoder.dew")]),
+        ("check_rv64_bitmanip_encoder.dew", rv_deps + [str(ROOT / "scripts/dew/check_rv64_bitmanip_encoder.dew")]),
+        ("check_x86_encoder.dew", x86_deps + [str(ROOT / "scripts/dew/check_x86_encoder.dew")]),
+    ]
+
+    t0 = time.monotonic()
+    covered: set[str] = set()
+    for name, files in entries:
+        covered.add(f"scripts/dew/{name}")
+        res = subprocess.run(
+            [str(compiler), "--prove-only", "--prove-strict", "--target=x86_64", "--os=linux", *files],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0 or len(res.stdout) != 0:
+            raise RuntimeError(
+                f"scripts/dew --prove-only --prove-strict failed for `{name}` (rc={res.returncode}):\n"
+                f"{res.stderr.decode('utf-8', 'replace')}"
+            )
+
+    expected = {str(p.relative_to(ROOT)) for p in all_scripts}
+    missing = sorted(expected - covered)
+    if missing:
+        raise RuntimeError(f"Unchecked scripts/dew/*.dew files missing from check_scripts_dew_prove: {missing}")
+
+    dt = time.monotonic() - t0
+    print(f"  [ok] scripts/dew --prove-only --prove-strict verified ({len(covered)}/{len(expected)} scripts, 0 assumes; {dt:.2f}s)")
+
+
 def check_self_host_prove(compiler: Path, tmp: Path) -> None:
     """Formally verify all self_host/ compiler sources with `--prove-strict` across x86_64 + wasm32."""
     manifest = ROOT / "self_host/sources.txt"
@@ -4545,6 +4930,9 @@ def main() -> int:
     ap.add_argument("--dew", default=str(ROOT / "build/dew"))
     ap.add_argument("--self-host-only", action="store_true")
     ap.add_argument("--cli-tools-only", action="store_true")
+    ap.add_argument("--runtime-only", action="store_true")
+    ap.add_argument("--stdlib-only", action="store_true")
+    ap.add_argument("--scripts-only", action="store_true")
     args = ap.parse_args()
     compiler = Path(args.compiler).resolve()
     dew_cli = Path(args.dew).resolve()
@@ -4556,6 +4944,12 @@ def main() -> int:
             check_cli_tools_prove(compiler)
         elif args.self_host_only:
             check_self_host_prove(compiler, tmp)
+        elif args.runtime_only:
+            check_runtime_prove(compiler, tmp)
+        elif args.stdlib_only:
+            check_stdlib_prove(compiler, tmp)
+        elif args.scripts_only:
+            check_scripts_dew_prove(compiler)
         else:
             check_adversarial_tcb(dew_cli, tmp)
             check_positive_and_optimizer_parity(compiler, dew_cli, tmp)
@@ -4565,6 +4959,9 @@ def main() -> int:
             check_prover_regressions(compiler, dew_cli, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)
+            check_runtime_prove(compiler, tmp)
+            check_stdlib_prove(compiler, tmp)
+            check_scripts_dew_prove(compiler)
     print("All formal verification (`--prove`) checks passed.")
     return 0
 
