@@ -829,6 +829,90 @@ fn run_case_forged_interval_aux_and_flags(atape: Words, err: Words) -> U32 {
     0u32
 }
 
+fn run_case_forged_sarith_overflow(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 0x7FFF_FFFFu32, 0u32, 0u32, 0u32, 0u32, TY_I32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_I32,
+        OP_I32_ADD, 7u32, 14u32, 0u32, 0u32, 0u32, TY_I32
+    ];
+    let ft: Array<U32> = [
+        PFACT_SINTERVAL, 7u32, 0u32, 0x7FFF_FFFFu32, 0x7FFF_FFFFu32, 0u32,
+        PFACT_SINTERVAL, 14u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_SINTERVAL, 21u32, 0u32, 0u32, 0x7FFF_FFFFu32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_ARITH_TRANSFER, 2u32, 0u32, 1u32
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_ARITH { return 111u32; }
+    0u32
+}
+
+fn run_case_forged_rel_intro_overlap(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 5u32, 0u32,
+        PFACT_UINTERVAL, 14u32, 0u32, 5u32, 10u32, 0u32,
+        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_ASSUME_PRE, 1u32, U32_MAX, U32_MAX,
+        PF_REL_INTRO, 2u32, 0u32, 1u32
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, atape, err) || err[0] != PCHK_ERR_BAD_TRANS { return 112u32; }
+    0u32
+}
+
+fn run_case_forged_phi_join_backedge(err: Words) -> U32 {
+    // 2-arm OP_PHI where mv1 comes from a loop backedge AFTER owner_blk MUST be rejected!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,              // 0: hdr
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 7: c0
+        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 21u32, 49u32, 35u32,   // 14: mv0 (c0 -> phi35, edge=21, next_phi=49)
+        OP_EDGE, 0u32, 28u32, 14u32, 0u32, 14u32, 0u32,        // 21: e0 (-> blk28)
+        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,          // 28: blk28
+        OP_PHI, 14u32, 28u32, 0u32, 0u32, 0u32, TY_U32,        // 35: phi35
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 42: c1
+        OP_EDGE_MOVE, 42u32, 0u32, 0u32, 56u32, 0u32, 35u32,   // 49: mv1 (c1 -> phi35, edge=56)
+        OP_EDGE, 0u32, 28u32, 49u32, 0u32, 49u32, 0u32         // 56: e1 (backedge >= blk28!)
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 0u32, 0u32,
+        PFACT_UINTERVAL, 42u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 35u32, 0u32, 0u32, 1u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 1u32, 42u32, U32_MAX,
+        PF_JOIN, 2u32, 0u32, 1u32
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_JOIN { return 113u32; }
+    0u32
+}
+
+fn run_case_forged_bound_discharge_mismatch(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 42u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    // Obligation 0: `prove r7 < 10u32` (false for 42!)
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LT_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 42u32, 42u32, 0u32];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_OB { return 114u32; }
+    0u32
+}
+
 export fn main() -> U32 {
     let tape: Array<U32> = [];
     let c42 = mk_const_tape(&tape, 42u32);
@@ -885,6 +969,10 @@ export fn main() -> U32 {
     r = run_case_forged_const_noncanon_u8(&err); if r != 0 { return r; }
     r = run_case_forged_arith_bool_add(&err); if r != 0 { return r; }
     r = run_case_forged_interval_aux_and_flags(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_sarith_overflow(&err); if r != 0 { return r; }
+    r = run_case_forged_rel_intro_overlap(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_phi_join_backedge(&err); if r != 0 { return r; }
+    r = run_case_forged_bound_discharge_mismatch(&err); if r != 0 { return r; }
     0u32
 }
 """
@@ -903,7 +991,7 @@ export fn main() -> U32 {
     ex = run([str(out_bin)], check=False)
     if ex.returncode != 0:
         raise RuntimeError(f"Adversarial TCB proof_check test failed with exit {ex.returncode}:\n{ex.stderr}")
-    print("  [ok] adversarial TCB forged-proof-tape tests passed (50/50 valid & forged tapes across all 15 PCHK_ERR_* codes verified)")
+    print("  [ok] adversarial TCB forged-proof-tape tests passed (54/54 valid & forged tapes across all 15 PCHK_ERR_* codes verified)")
 
 
 def check_positive_and_optimizer_parity(compiler: Path, dew_cli: Path, tmp: Path) -> None:
