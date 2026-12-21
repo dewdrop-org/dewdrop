@@ -201,6 +201,7 @@ def compiler_hot_paths(args, target, tasks, *, uses_libc=False):
     return (args.compiler_host
             and not uses_libc
             and getattr(args, "max_scratch_slots", 256) == 256
+            and getattr(args, "max_recursion_depth", 256) == 256
             and (target == "x86_64" or (target == "riscv64" and not tasks))
             and not getattr(args, "native_debug_inspect", False))
 

@@ -675,6 +675,28 @@ fast_entry ds_compiler_copy_words
 slow_tail ds_compiler_copy_words
 
 .p2align 4
+fast_entry dd_recur_enter
+    context .Lslow_dd_recur_enter
+    mov 8(%r10), %eax
+    cmp $256, %eax
+    jae .Lslow_dd_recur_enter
+    inc %eax
+    mov %eax, 8(%r10)
+    ret
+slow_tail dd_recur_enter
+
+.p2align 4
+fast_entry dd_recur_leave
+    context .Lslow_dd_recur_leave
+    mov 8(%r10), %eax
+    test %eax, %eax
+    je .Lslow_dd_recur_leave
+    dec %eax
+    mov %eax, 8(%r10)
+    ret
+slow_tail dd_recur_leave
+
+.p2align 4
 fast_entry dd_enter
     context .Lslow_dd_enter
     mov 12(%r10), %eax
