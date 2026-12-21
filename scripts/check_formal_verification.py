@@ -3072,7 +3072,7 @@ fn trunc_rel(xs: &Array<U32>, i: U32) -> U32 {
 export fn main() -> U32 { 0u32 }
 """),
         # Wave G3 regressions (optimizer bridge & enum returns)
-        ("g3_fake_enum_none_false", "[UNDECIDED]", """
+        ("g3_fake_enum_none_false", "[REFUTED]", """
 enum MaybeIdx {
     None
     Some { v: U32 }
@@ -3869,7 +3869,199 @@ export fn main() -> U32 {
     if r_bs.returncode == 0:
         raise RuntimeError("Wave E regression (#60): unsupported `by split` must fail closed!")
 
-    print("  [ok] prover soundness & regression tests passed (signed I32, BMC requires/no-hang, let-spec, rem guard, diamond inv, JIT gas, R4, Wave E assume/split, --prove-only)")
+    # Wave Layer-0 prover upgrades: positive suite (must pass `--prove-only --prove-strict`)
+    wave_l0_pos = tmp / "wave_l0_prover_pos.dew"
+    wave_l0_pos.write_text(
+        """
+struct PairVal {
+    tag: U32
+    bits: U64
+}
+
+fn nested_sel(x: U32) -> U32 {
+    returns(r => r <= 30u32)
+    if x < 10u32 { x } else if x < 20u32 { x - 5u32 } else { 30u32 }
+}
+
+fn bit_nonzero(flags: U32) -> Bool {
+    returns(r => !r || flags != 0u32)
+    (flags & 0xF0u32) != 0u32
+}
+
+fn valid_row(x: U32) -> Bool {
+    returns(r => !r || x >= 7u32)
+    x >= 7u32 && (x % 7u32) == 0u32
+}
+
+fn use_negated_pred(x: U32) -> U32 {
+    if !valid_row(x) { return 0u32; }
+    prove x >= 7u32
+    x - 7u32
+}
+
+fn idom_past_diamonds_and_loop(n: U32) -> U32 {
+    if n <= 7u32 { return 0u32; }
+    if n == 10u32 || (n >= 20u32 && n <= 30u32) || n == 40u32 {
+        prove n >= 8u32
+        return 1u32;
+    }
+    var k = 0u32;
+    while k < 4u32 {
+        invariant k <= 4u32
+        decreases 4u32 - k
+        k = k + 1u32;
+    }
+    var ci = 7u32;
+    while ci < n {
+        invariant ci <= n
+        decreases n - ci
+        ci = ci + 1u32;
+    }
+    ci
+}
+
+fn disj_hull_fn(op: U32) -> Bool {
+    returns(r => !r || (op >= 10u32 && op <= 50u32))
+    op == 10u32 || (op >= 20u32 && op <= 30u32) || op == 50u32
+}
+
+fn must_one_flags(c1: Bool, c2: Bool) -> U32 {
+    returns(f => (f & 128u32) != 0u32)
+    var f = 128u32;
+    if c1 { f = f | 1u32; }
+    if c2 { f = f | 64u32; }
+    f
+}
+
+fn fresh_empty_arr() -> U32 {
+    let a: Array<U32> = [];
+    prove a.length == 0u32
+    a.length
+}
+
+fn ret_packed_hi(c: Bool) -> U64 {
+    returns(r => u32_high(r) <= 1u32)
+    if c { u32_pair(42u32, 1u32) } else { u32_pair(0u32, 0u32) }
+}
+
+fn use_packed_hi(c: Bool) -> U32 {
+    let p = ret_packed_hi(c);
+    prove u32_high(p) <= 1u32
+    u32_high(p)
+}
+
+fn err_writer(err: &Array<U32>) -> Bool {
+    returns(r => !r)
+    if err.length > 0u32 { err[0] = 1u32; }
+    false
+}
+
+fn guard_past_early_call(xs: &Array<U32>, err: &Array<U32>) -> Bool {
+    if xs.length < 7u32 { return err_writer(err); }
+    prove xs.length >= 7u32
+    true
+}
+
+fn make_pair(t: U32, v: U64) -> PairVal {
+    returns(res => res.tag == t && res.bits == v)
+    PairVal::{ tag: t; bits: v }
+}
+
+fn pair_roundtrip(v: U64) -> U64 {
+    returns(r => r == v)
+    u32_pair(u32_low(v), u32_high(v))
+}
+
+fn xor_inj(a: U32, b: U32) -> Bool {
+    if (a ^ 0x80000000u32) < (b ^ 0x80000000u32) {
+        prove a != b
+        return true;
+    }
+    false
+}
+
+export fn main() -> U32 {
+    returns(r => r <= 30u32)
+    let _ = bit_nonzero(16u32);
+    let _ = use_negated_pred(14u32);
+    let _ = idom_past_diamonds_and_loop(12u32);
+    let _ = disj_hull_fn(25u32);
+    let _ = must_one_flags(true, false);
+    let _ = fresh_empty_arr();
+    let _ = use_packed_hi(true);
+    let a: Array<U32> = [];
+    let b: Array<U32> = [];
+    let _ = guard_past_early_call(&a, &b);
+    let _ = make_pair(3u32, 9u64);
+    let _ = pair_roundtrip(9u64);
+    let _ = xor_inj(1u32, 2u32);
+    nested_sel(5u32)
+}
+"""
+    )
+    r_l0p = run([str(compiler), "--prove-only", "--prove-strict", str(wave_l0_pos)], check=False)
+    if r_l0p.returncode != 0:
+        raise RuntimeError(f"Layer-0 prover upgrade positive suite failed (rc={r_l0p.returncode}):\n{r_l0p.stderr}")
+
+    # Wave Layer-0 prover upgrades: adversarial negative soundness checks (all MUST fail with rc=4!)
+    wave_l0_negs = [
+        ("disj_hull_unbounded_limb", """
+fn bad_disj(x: U32, y: U32) -> U32 {
+    if x == 1u32 || y == 2u32 {
+        prove x <= 10u32
+        return 1u32;
+    }
+    0u32
+}
+export fn main() -> U32 { bad_disj(100u32, 2u32) }
+"""),
+        ("fresh_arr_loop_carried_push", """
+fn bad_fresh_loop() -> U32 {
+    let a: Array<U32> = [];
+    var i = 0u32;
+    while i < 3u32 {
+        prove a.length == 0u32
+        a.push(1u32);
+        i = i + 1u32;
+    }
+    a.length
+}
+export fn main() -> U32 { bad_fresh_loop() }
+"""),
+        ("nonempty_arr_not_zero", """
+fn bad_nonempty() -> U32 {
+    let a: Array<U32> = [1u32];
+    prove a.length == 0u32
+    a.length
+}
+export fn main() -> U32 { bad_nonempty() }
+"""),
+        ("must_one_bit_boundary_cross", """
+fn bad_bit_cross(x: U32) -> U32 {
+    requires x >= 128u32 && x <= 256u32
+    prove (x & 128u32) != 0u32
+    x
+}
+export fn main() -> U32 { bad_bit_cross(256u32) }
+"""),
+        ("direct_edge_taken_arm_mutates", """
+fn bad_taken_mut(xs: &Array<U32>) -> Bool {
+    if xs.length < 7u32 { return false; }
+    let _ = xs.truncate(0u32);
+    prove xs.length >= 7u32
+    true
+}
+export fn main() -> U32 { 0u32 }
+"""),
+    ]
+    for name, src in wave_l0_negs:
+        p = tmp / f"l0_neg_{name}.dew"
+        p.write_text(src)
+        r_n = run([str(compiler), "--prove-only", str(p)], check=False)
+        if r_n.returncode != 4:
+            raise RuntimeError(f"Adversarial soundness case `{name}` MUST fail with rc=4, got rc={r_n.returncode}:\n{r_n.stderr}")
+
+    print("  [ok] prover soundness & regression tests passed (signed I32, BMC requires/no-hang, let-spec, rem guard, diamond inv, JIT gas, R4, Wave E assume/split, Layer-0 upgrades + adversarial negatives, --prove-only)")
 
 
 def _read_manifest(rel_path: str, prefix: str = "") -> list[str]:
@@ -3884,7 +4076,7 @@ def _read_manifest(rel_path: str, prefix: str = "") -> list[str]:
 
 
 def check_cli_tools_prove(compiler: Path) -> None:
-    """Formally verify all 90 CLI tool `.dew` files (34 manifests/targets) with `--prove-only` and 0 assumes."""
+    """Formally verify all 90 CLI tool `.dew` files (34 manifests/targets) with `--prove-only --prove-strict` and 0 assumes."""
     # Audit: zero `assume` shortcuts anywhere in tooling/ or dewbug/
     checked_files = 0
     for base in (ROOT / "tooling", ROOT / "dewbug"):
@@ -3964,7 +4156,7 @@ def check_cli_tools_prove(compiler: Path) -> None:
     t0 = time.monotonic()
     for name, cli_args in manifests:
         res = subprocess.run(
-            [str(compiler), "--prove-only"] + cli_args,
+            [str(compiler), "--prove-only", "--prove-strict"] + cli_args,
             cwd=ROOT,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -3973,15 +4165,15 @@ def check_cli_tools_prove(compiler: Path) -> None:
         )
         if res.returncode != 0 or len(res.stdout) != 0:
             raise RuntimeError(
-                f"CLI --prove-only failed for `{name}` (rc={res.returncode}, stdout_bytes={len(res.stdout)}):\n"
+                f"CLI --prove-only --prove-strict failed for `{name}` (rc={res.returncode}, stdout_bytes={len(res.stdout)}):\n"
                 f"{res.stderr.decode('utf-8', 'replace')}"
             )
     dt = time.monotonic() - t0
-    print(f"  [ok] CLI tools --prove-only verified ({len(manifests)} manifests, {checked_files} files, 0 assumes; {dt:.2f}s)")
+    print(f"  [ok] CLI tools --prove-only --prove-strict verified ({len(manifests)} manifests, {checked_files} files, 0 assumes; {dt:.2f}s)")
 
 
 def check_self_host_prove(compiler: Path, tmp: Path) -> None:
-    """Formally verify all self_host/ compiler sources with `--prove` across x86_64 + wasm32."""
+    """Formally verify all self_host/ compiler sources with `--prove-strict` across x86_64 + wasm32."""
     manifest = ROOT / "self_host/sources.txt"
     rel_files = [
         line.strip()
@@ -3998,51 +4190,238 @@ def check_self_host_prove(compiler: Path, tmp: Path) -> None:
     obj_rel = tmp / "self_host_prove_rel.o"
     with obj_rel.open("wb") as f:
         r_x86 = subprocess.run(
-            [str(compiler), "--opt=release", "--prove", "--target=x86_64"] + sources,
+            [str(compiler), "--opt=release", "--prove-strict", "--target=x86_64"] + sources,
             stdout=f,
             stderr=subprocess.PIPE,
             text=True,
             check=False,
         )
     if r_x86.returncode != 0:
-        raise RuntimeError(f"self_host --prove --target=x86_64 failed (rc={r_x86.returncode}):\n{r_x86.stderr}")
+        raise RuntimeError(f"self_host --prove-strict --target=x86_64 failed (rc={r_x86.returncode}):\n{r_x86.stderr}")
     dt_x86 = time.monotonic() - t0
 
     t1 = time.monotonic()
     r_wasm = subprocess.run(
-        [str(compiler), "--opt=release", "--prove"] + sources,
+        [str(compiler), "--opt=release", "--prove-strict"] + sources,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
         check=False,
     )
     if r_wasm.returncode != 0:
-        raise RuntimeError(f"self_host --prove (wasm32) failed (rc={r_wasm.returncode}):\n{r_wasm.stderr}")
+        raise RuntimeError(f"self_host --prove-strict (wasm32) failed (rc={r_wasm.returncode}):\n{r_wasm.stderr}")
     dt_wasm = time.monotonic() - t1
 
-    # Verify --opt=release --prove --debug-info=full emits byte-identical .text to --opt=release --prove
+    # Verify --opt=release --prove-strict --debug-info=full emits byte-identical .text to --opt=release --prove-strict
     obj_dbg = tmp / "self_host_prove_dbg.o"
     with obj_dbg.open("wb") as f:
         r_dbg = subprocess.run(
-            [str(compiler), "--opt=release", "--prove", "--debug-info=full", "--target=x86_64"] + sources,
+            [str(compiler), "--opt=release", "--prove-strict", "--debug-info=full", "--target=x86_64"] + sources,
             stdout=f,
             stderr=subprocess.PIPE,
             text=True,
             check=False,
         )
     if r_dbg.returncode != 0:
-        raise RuntimeError(f"self_host --prove --debug-info=full failed (rc={r_dbg.returncode}):\n{r_dbg.stderr}")
+        raise RuntimeError(f"self_host --prove-strict --debug-info=full failed (rc={r_dbg.returncode}):\n{r_dbg.stderr}")
     run([_objcopy_bin(), "-O", "binary", "--only-section=.text", str(obj_rel), str(tmp / "sh_rel.text")])
     run([_objcopy_bin(), "-O", "binary", "--only-section=.text", str(obj_dbg), str(tmp / "sh_dbg.text")])
     rel_bytes = (tmp / "sh_rel.text").read_bytes()
     dbg_bytes = (tmp / "sh_dbg.text").read_bytes()
     if rel_bytes != dbg_bytes:
-        raise RuntimeError("self_host --prove --debug-info=full .text differs from --prove release .text!")
+        raise RuntimeError("self_host --prove-strict --debug-info=full .text differs from --prove-strict release .text!")
 
     print(
-        f"  [ok] self_host --prove verified ({len(sources)} files, 0 assumes; "
+        f"  [ok] self_host --prove-strict verified ({len(sources)} files, 0 assumes; "
         f"x86_64={dt_x86:.2f}s, wasm32={dt_wasm:.2f}s, debug-info=full .text={len(rel_bytes)} bytes identical)"
     )
+
+
+def check_prove_strict(compiler: Path, dew_cli: Path, tmp: Path) -> None:
+    """Verify `--prove-strict` rejects any unproven function, `assume`, or empty proof unit as `[UNDECIDED]`."""
+    strict_fail_cases = [
+        (
+            "no_formal_stmts",
+            "[UNDECIDED]",
+            "unproven function",
+            """
+fn add1(x: U32) -> U32 {
+    x + 1u32
+}
+
+export fn main() -> U32 {
+    returns(r => r == 2u32)
+    add1(1u32)
+}
+""",
+        ),
+        (
+            "const_folded_no_formal_stmts",
+            "[UNDECIDED]",
+            "unproven function",
+            """
+fn answer() -> U32 {
+    42u32
+}
+
+export fn main() -> U32 {
+    returns(r => r == 42u32)
+    answer()
+}
+""",
+        ),
+        (
+            "requires_only_unproven",
+            "[UNDECIDED]",
+            "unproven function",
+            """
+fn safe_div(a: U32, b: U32) -> U32 {
+    requires b > 0u32
+    a / b
+}
+
+export fn main() -> U32 {
+    returns(r => r == 5u32)
+    safe_div(10u32, 2u32)
+}
+""",
+        ),
+        (
+            "assume_forbidden",
+            "[UNDECIDED]",
+            "assume (forbidden under --prove-strict)",
+            """
+fn cheated(x: U32) -> U32 {
+    assume x <= 10u32
+    prove x <= 10u32
+    x
+}
+
+export fn main() -> U32 {
+    returns(r => r == 1u32)
+    cheated(1u32)
+}
+""",
+        ),
+        (
+            "empty_proof_unit",
+            "[UNDECIDED]",
+            "unproven function",
+            """
+proof "empty" {
+}
+
+export fn main() -> U32 {
+    returns(r => r == 0u32)
+    0u32
+}
+""",
+        ),
+        (
+            "guard_fn_unproven",
+            "[UNDECIDED]",
+            "unproven function",
+            """
+fn guarded_inc(x: U32) -> U32 {
+    guard x == 0u32 return 1u32
+    x + 1u32
+}
+
+export fn main() -> U32 {
+    returns(r => r == 1u32)
+    guarded_inc(0u32)
+}
+""",
+        ),
+    ]
+
+    for name, want_tag, want_detail, src in strict_fail_cases:
+        p = tmp / f"strict_fail_{name}.dew"
+        p.write_text(src)
+        r = run([str(compiler), "--prove-strict", str(p)], check=False)
+        if r.returncode != 4:
+            raise RuntimeError(
+                f"--prove-strict case `{name}` expected exit 4, got rc={r.returncode}:\n{r.stderr}"
+            )
+        if want_tag not in r.stderr or want_detail not in r.stderr:
+            raise RuntimeError(
+                f"--prove-strict case `{name}` missing `{want_tag}` / `{want_detail}`:\n{r.stderr}"
+            )
+
+    # Duplicate `--prove-strict` fails with usage error (exit 2)
+    dup_src = tmp / "strict_fail_no_formal_stmts.dew"
+    r_dup = run([str(compiler), "--prove-strict", "--prove-strict", str(dup_src)], check=False)
+    if r_dup.returncode != 2 or "duplicate --prove-strict" not in r_dup.stderr:
+        raise RuntimeError(f"duplicate --prove-strict expected rc=2, got rc={r_dup.returncode}:\n{r_dup.stderr}")
+
+    # `fixtures/formal/verified_suite.dew` has unproven `main`/`use_found`/`safe_div` -> must fail `--prove-strict`!
+    suite_path = ROOT / "fixtures/formal/verified_suite.dew"
+    r_suite = run([str(compiler), "--prove-only", "--prove-strict", str(suite_path)], check=False)
+    if r_suite.returncode != 4 or "[UNDECIDED]" not in r_suite.stderr:
+        raise RuntimeError(
+            f"verified_suite.dew should fail --prove-strict with [UNDECIDED] (rc=4), got rc={r_suite.returncode}:\n{r_suite.stderr}"
+        )
+
+    # Fully proven module (regular fn, guard-split fn, recursive fn, spec fn, proof block, main) PASSES!
+    strict_ok = tmp / "strict_ok.dew"
+    strict_ok.write_text(
+        """
+spec fn double_spec(x: U32) -> U32 {
+    x + x
+}
+
+fn clamp_add(a: U32, b: U32) -> U32 {
+    requires a <= 100u32
+    requires b <= 100u32
+    returns(r => r <= 200u32)
+    a + b
+}
+
+fn guarded_sum(xs: &Array<U32>) -> U32 {
+    guard xs.length == 0u32 return 0u32
+    var i = 0u32;
+    var acc = 0u32;
+    while i < xs.length {
+        invariant i <= xs.length
+        decreases xs.length - i
+        acc = acc + xs[i];
+        i = i + 1u32;
+    }
+    acc
+}
+
+recursive fn gcd(a: U32, b: U32) -> U32 {
+    decreases b
+    if b == 0u32 { return a; }
+    gcd(b, a % b)
+}
+
+proof "strict ok checks" {
+    prove clamp_add(10u32, 20u32) == 30u32
+    prove double_spec(7u32) == 14u32
+    prove gcd(48u32, 18u32) == 6u32
+}
+
+export fn main() -> U32 {
+    returns(r => r <= 200u32)
+    let a: Array<U32> = [1u32, 2u32];
+    let _ = guarded_sum(&a);
+    let _ = gcd(48u32, 18u32);
+    clamp_add(10u32, 20u32)
+}
+"""
+    )
+    for label, cmd in [
+        ("dewdrop-dew --prove-strict", [str(compiler), "--prove-strict", str(strict_ok)]),
+        ("dewdrop-dew --prove-only --prove-strict", [str(compiler), "--prove-only", "--prove-strict", str(strict_ok)]),
+        ("dew prove --prove-strict", [str(dew_cli), "prove", "--prove-strict", "--no-auto-stdlib", str(strict_ok)]),
+        ("dew check --prove-strict", [str(dew_cli), "check", "--prove-strict", "--no-auto-stdlib", str(strict_ok)]),
+    ]:
+        r_ok = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False)
+        if r_ok.returncode != 0:
+            raise RuntimeError(f"{label} failed on fully proven module (rc={r_ok.returncode}):\n{r_ok.stderr}")
+
+    print(f"  [ok] --prove-strict checks passed ({len(strict_fail_cases)} strict-reject + dup + suite-reject + 4 pass modes)")
 
 
 def main() -> int:
@@ -4067,6 +4446,7 @@ def main() -> int:
             check_positive_and_optimizer_parity(compiler, dew_cli, tmp)
             check_flag_off_byte_identity(compiler, tmp)
             check_negative_proofs(compiler, tmp)
+            check_prove_strict(compiler, dew_cli, tmp)
             check_prover_regressions(compiler, dew_cli, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)

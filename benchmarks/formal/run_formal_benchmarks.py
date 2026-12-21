@@ -365,7 +365,7 @@ def measure_self_host_prove_only(bin_path: str, runs: int, warmup: int, env: dic
         if line.strip() and not line.strip().startswith("#")
     ]
     dummy_case = {"id": "self_host_98_files", "expect_pass": True}
-    return measure_command([bin_path, "--prove-only"] + srcs, "dew", dummy_case, runs=runs, warmup=warmup, timeout_s=60, env=env)
+    return measure_command([bin_path, "--prove-only", "--prove-strict"] + srcs, "dew", dummy_case, runs=runs, warmup=warmup, timeout_s=60, env=env)
 
 
 def render_markdown(results: dict, active_langs: list[str], tools: dict) -> str:

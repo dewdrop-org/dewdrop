@@ -6,7 +6,8 @@ All formal specifications, invariants, and soundness theorems in Dewdrop are **1
 
 ## 1. Core Principles
 
-1. **Single execution trigger (`--prove`):** Formal proofs execute at compile time **only** when `--prove` is passed (`dew check --prove`, `dew build --prove`, `dewdrop-dew --prove`). When `--prove` is omitted, proof statements are lex-validated and skipped with zero compile-time/RSS overhead and zero codegen impact.
+1. **Single execution trigger (`--prove` / `--prove-strict`):** Formal proofs execute at compile time **only** when `--prove`, `--prove-only`, or `--prove-strict` is passed (`dew check --prove`, `dew build --prove`, `dew prove --prove-strict`, `dewdrop-dew --prove`). When omitted, proof statements are lex-validated and skipped with zero compile-time/RSS overhead and zero codegen impact.
+   - Under `--prove-strict`, **every** concrete non-`spec` function (including constant-folded functions, `guard`-split bodies without proof statements on either side, and empty `proof`/`lemma` units) must carry at least one verifiable formal proof obligation (`returns`, `invariant`, `decreases`, or `prove`) and **zero `assume` statements**; any unproven function or `assume` is reported as `[UNDECIDED]` and aborts compilation with exit code `4`.
 2. **First-class in-function statements (no `#` decorators, no `result` keyword):**
    - Function header (alongside `guard`):
      - `requires <pure Bool>`
@@ -56,7 +57,8 @@ Run verification standalone (`dew prove` / `--prove-only`, skipping all backend 
 
 ```sh
 dew prove main.dew
-dewdrop-dew --prove-only main.dew
+dew prove --prove-strict main.dew
+dewdrop-dew --prove-only --prove-strict main.dew
 dew check --prove main.dew
 dew build --opt=release --prove -o app main.dew
 ```
