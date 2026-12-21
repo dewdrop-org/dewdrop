@@ -57,9 +57,26 @@ local fn pabs_type_is_unsigned(ty: U32) -> Bool {
         ty == TY_USIZE32 || ty == TY_U64 || ty == TY_USIZE64
 }
 
+local fn pabs_type_bits(ty: U32) -> U64 {
+    if ty == TY_U8 || ty == TY_I8 { return 8u64; }
+    if ty == TY_U16 || ty == TY_I16 { return 16u64; }
+    if ty == TY_U32 || ty == TY_I32 || ty == TY_USIZE32 || ty == TY_ISIZE32 { return 32u64; }
+    if ty == TY_U64 || ty == TY_I64 || ty == TY_USIZE64 || ty == TY_ISIZE64 { return 64u64; }
+    0u64
+}
+
+fn pabs_type_is_scalar(ty: U32) -> Bool {
+    ty == TY_BOOL || ty == TY_U8 || ty == TY_I8 || ty == TY_U16 || ty == TY_I16 ||
+        ty == TY_U32 || ty == TY_I32 || ty == TY_USIZE32 || ty == TY_ISIZE32 ||
+        ty == TY_U64 || ty == TY_I64 || ty == TY_USIZE64 || ty == TY_ISIZE64 ||
+        ty == TY_F32 || ty == TY_F64 || ty == TY_UNIT
+}
+
 local fn pabs_type_signed_bounds(ty: U32, out_lo_hi: Words) -> Unit {
     // Stores biased signed [smin ^ SIGN64, smax ^ SIGN64] as 4 U32 words in `out_lo_hi`.
-    // Unknown / non-scalar types conservatively default to full [0, U64_MAX] (never non-negative!).
+    // Unknown / non-scalar types AND 64-bit unsigned types (values >= 2^63 have sign bit 1
+    // in two's complement) conservatively span full [0, U64_MAX] so joining 0u64 with >= 2^63
+    // never intersects to [0, 0] and mirrors back into `u`.
     var smin = 0u64;
     var smax = U64_MAX;
     if ty == TY_BOOL { smin = PABS_SIGN64; smax = PABS_SIGN64 + 1u64; }
@@ -69,7 +86,7 @@ local fn pabs_type_signed_bounds(ty: U32, out_lo_hi: Words) -> Unit {
     else if ty == TY_I16 { smin = PABS_SIGN64 - 32768u64; smax = PABS_SIGN64 + 32767u64; }
     else if ty == TY_U32 || ty == TY_USIZE32 { smin = PABS_SIGN64; smax = PABS_SIGN64 + U64_LOW32_MASK; }
     else if ty == TY_I32 || ty == TY_ISIZE32 { smin = PABS_SIGN64 - 2147483648u64; smax = PABS_SIGN64 + 2147483647u64; }
-    else if ty == TY_U64 || ty == TY_USIZE64 { smin = PABS_SIGN64; smax = U64_MAX; }
+    else if ty == TY_U64 || ty == TY_USIZE64 { smin = 0u64; smax = U64_MAX; }
     else if ty == TY_I64 || ty == TY_ISIZE64 { smin = 0u64; smax = U64_MAX; }
     else { smin = 0u64; smax = U64_MAX; }
     out_lo_hi[0] = u32_low(smin);
@@ -229,6 +246,34 @@ fn pabs_rel_has(rels: Words, kind: U32, lhs: U32, rhs: U32) -> Bool {
     false
 }
 
+// Unwrap borrow/open/alias wrapper chains (`SVC_VIEW_OPEN`, `SVC_ARRAY_REF`, `SVC_ARRAY_BORROW`,
+// `OP_ALIAS`, `OP_REBRAND`) to recover the underlying array/view owner row.
+fn pabs_unwrap_arr_owner(tape: Words, row: U32) -> U32 {
+    var cur = row;
+    var steps = 0u32;
+    while cur >= TAPE_FIRST_ROW && cur < tape.length && steps < 8u32 {
+        let op = tape[cur];
+        if op == OP_ALIAS || op == OP_REBRAND {
+            cur = tape[cur + 1];
+            steps = steps + 1u32;
+            continue;
+        }
+        if op == OP_RUNTIME_CALL {
+            let svc = tape[cur + 1] & RUNTIME_SVC_MASK;
+            if svc == SVC_VIEW_OPEN || svc == SVC_ARRAY_REF || svc == SVC_ARRAY_BORROW {
+                let arg = tape[cur + 2];
+                if arg >= TAPE_FIRST_ROW && arg < tape.length && tape[arg] == OP_ARG_LINK {
+                    cur = tape[arg + 1];
+                    steps = steps + 1u32;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    cur
+}
+
 // Resolve array owner if `row` is `runtime.array_len32/64` or `runtime.view_len32/64`.
 local fn pabs_array_len_owner(tape: Words, row: U32) -> U32 {
     if row < TAPE_FIRST_ROW || row >= tape.length { return 0u32; }
@@ -237,10 +282,175 @@ local fn pabs_array_len_owner(tape: Words, row: U32) -> U32 {
     if svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 || svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64 {
         let arg = tape[row + 2];
         if arg >= TAPE_FIRST_ROW && arg < tape.length && tape[arg] == OP_ARG_LINK {
-            return tape[arg + 1];
+            return pabs_unwrap_arr_owner(tape, tape[arg + 1]);
         }
     }
     0u32
+}
+
+// True iff `owner` (or an aliased `&Array<T>`/view parameter or struct-owned array) may have its
+// length mutated (or shrunk when `shrink_only == true`) anywhere within `[start_row..end_row)`.
+fn pabs_arr_mutated_in_range(tape: Words, start_row: U32, end_row: U32, owner: U32, shrink_only: Bool) -> Bool {
+    if owner < TAPE_FIRST_ROW || owner >= tape.length { return true; }
+    let root = pabs_unwrap_arr_owner(tape, owner);
+    let root_op = tape[root];
+    let root_is_aliased = root_op == OP_PARAM || root_op == OP_PHI || root_op == OP_OBJECT_LOAD ||
+        root_op == OP_DEFERRED_LOAD || root_op == OP_CALL || root_op == OP_CALL_INDIRECT;
+    var row = if start_row < TAPE_FIRST_ROW { TAPE_FIRST_ROW } else { start_row };
+    let lim = if end_row > tape.length { tape.length } else { end_row };
+    while row < lim {
+        let op = tape[row];
+        if op == OP_RUNTIME_CALL {
+            let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+            let is_shrink = svc == SVC_ARRAY_TRUNCATE;
+            let is_grow = svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+                svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64 || svc == SVC_ARRAY_PUSH_WORDS;
+            if is_shrink || (!shrink_only && is_grow) {
+                let arg = tape[row + 2];
+                if arg >= TAPE_FIRST_ROW && arg < tape.length && tape[arg] == OP_ARG_LINK {
+                    let a0 = tape[arg + 1];
+                    let a0_root = pabs_unwrap_arr_owner(tape, a0);
+                    if a0 == owner || a0 == root || a0_root == owner || a0_root == root {
+                        return true;
+                    }
+                    if root_is_aliased {
+                        let aop = if a0_root >= TAPE_FIRST_ROW && a0_root < tape.length { tape[a0_root] } else { 0u32 };
+                        if aop == OP_PARAM || aop == OP_PHI || aop == OP_OBJECT_LOAD ||
+                            aop == OP_DEFERRED_LOAD || aop == OP_CALL || aop == OP_CALL_INDIRECT {
+                            return true;
+                        }
+                    }
+                } else {
+                    return true;
+                }
+            }
+        } else if op == OP_CALL {
+            var link = tape[row + 2];
+            var steps = 0u32;
+            while link >= TAPE_FIRST_ROW && link < tape.length && tape[link] == OP_ARG_LINK && steps < 40u32 {
+                let av = tape[link + 1];
+                if av >= TAPE_FIRST_ROW && av < tape.length {
+                    let av_root = pabs_unwrap_arr_owner(tape, av);
+                    if av == owner || av == root || av_root == owner || av_root == root {
+                        return true;
+                    }
+                    if root_is_aliased && !pabs_type_is_scalar(tape[av + 6]) {
+                        return true;
+                    }
+                }
+                link = tape[link + 2];
+                steps = steps + 1u32;
+            }
+            if steps >= 40u32 { return true; }
+        } else if op == OP_CALL_INDIRECT {
+            return true;
+        } else if (op == OP_OBJECT_REPLACE || op == OP_OBJECT_STORE || op == OP_OBJECT_REGION) &&
+            !pabs_type_is_scalar(tape[row + 6]) {
+            if root_op == OP_OBJECT_LOAD || root_op == OP_DEFERRED_LOAD || root_is_aliased {
+                return true;
+            }
+        }
+        row = row + TAPE_STRIDE;
+    }
+    false
+}
+
+// Compute per-row length-mutated (`out_mut`) and length-shrunk (`out_shrunk`) flags across `tape`
+// (unwrapping `SVC_VIEW_OPEN` / `SVC_ARRAY_REF` / `SVC_ARRAY_BORROW` and accounting for aliased
+// `&Array<T>` params, `OP_CALL`, `OP_CALL_INDIRECT`, `OP_OBJECT_REPLACE`, and non-scalar `OP_PHI`).
+fn pabs_collect_len_mutated(tape: Words, out_mut: Words, out_shrunk: Words) -> Unit {
+    let n_rows = pabs_row_idx(tape.length) + 1u32;
+    reset_words(out_mut, 0);
+    reset_words(out_shrunk, 0);
+    append_zero_words(out_mut, n_rows);
+    append_zero_words(out_shrunk, n_rows);
+    var any_alias_mut = false;
+    var any_alias_shrunk = false;
+    var row = TAPE_FIRST_ROW;
+    while row < tape.length {
+        let op = tape[row];
+        if op == OP_RUNTIME_CALL {
+            let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+            let is_shrink = svc == SVC_ARRAY_TRUNCATE;
+            let is_grow = svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+                svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64 || svc == SVC_ARRAY_PUSH_WORDS;
+            if is_shrink || is_grow {
+                let arg = tape[row + 2];
+                if arg >= TAPE_FIRST_ROW && arg < tape.length && tape[arg] == OP_ARG_LINK {
+                    let a0 = tape[arg + 1];
+                    let root = pabs_unwrap_arr_owner(tape, a0);
+                    let idx0 = pabs_row_idx(a0);
+                    let idxr = pabs_row_idx(root);
+                    if idx0 < n_rows {
+                        out_mut[idx0] = 1u32;
+                        if is_shrink { out_shrunk[idx0] = 1u32; }
+                    }
+                    if idxr < n_rows {
+                        out_mut[idxr] = 1u32;
+                        if is_shrink { out_shrunk[idxr] = 1u32; }
+                    }
+                    let rop = if root >= TAPE_FIRST_ROW && root < tape.length { tape[root] } else { 0u32 };
+                    if rop == OP_PARAM || rop == OP_PHI || rop == OP_OBJECT_LOAD ||
+                        rop == OP_DEFERRED_LOAD || rop == OP_CALL || rop == OP_CALL_INDIRECT {
+                        any_alias_mut = true;
+                        if is_shrink { any_alias_shrunk = true; }
+                    }
+                } else {
+                    any_alias_mut = true;
+                    if is_shrink { any_alias_shrunk = true; }
+                }
+            }
+        } else if op == OP_CALL {
+            var link = tape[row + 2];
+            var steps = 0u32;
+            while link >= TAPE_FIRST_ROW && link < tape.length && tape[link] == OP_ARG_LINK && steps < 40u32 {
+                let av = tape[link + 1];
+                if av >= TAPE_FIRST_ROW && av < tape.length && !pabs_type_is_scalar(tape[av + 6]) {
+                    let root = pabs_unwrap_arr_owner(tape, av);
+                    let idx0 = pabs_row_idx(av);
+                    let idxr = pabs_row_idx(root);
+                    if idx0 < n_rows { out_mut[idx0] = 1u32; out_shrunk[idx0] = 1u32; }
+                    if idxr < n_rows { out_mut[idxr] = 1u32; out_shrunk[idxr] = 1u32; }
+                    any_alias_mut = true;
+                    any_alias_shrunk = true;
+                }
+                link = tape[link + 2];
+                steps = steps + 1u32;
+            }
+            if steps >= 40u32 { any_alias_mut = true; any_alias_shrunk = true; }
+        } else if op == OP_CALL_INDIRECT {
+            any_alias_mut = true;
+            any_alias_shrunk = true;
+        } else if (op == OP_OBJECT_REPLACE || op == OP_OBJECT_STORE || op == OP_OBJECT_REGION) &&
+            !pabs_type_is_scalar(tape[row + 6]) {
+            any_alias_mut = true;
+            any_alias_shrunk = true;
+        } else if op == OP_PHI && !pabs_type_is_scalar(tape[row + 6]) {
+            let idx = pabs_row_idx(row);
+            if idx < n_rows { out_mut[idx] = 1u32; out_shrunk[idx] = 1u32; }
+        }
+        row = row + TAPE_STRIDE;
+    }
+    if any_alias_mut || any_alias_shrunk {
+        row = TAPE_FIRST_ROW;
+        while row < tape.length {
+            let op = tape[row];
+            let root = pabs_unwrap_arr_owner(tape, row);
+            let rop = if root >= TAPE_FIRST_ROW && root < tape.length { tape[root] } else { 0u32 };
+            let rsvc = if rop == OP_RUNTIME_CALL { tape[root + 1] & RUNTIME_SVC_MASK } else { 0u32 };
+            let is_fresh_local = rop == OP_RUNTIME_CALL && (rsvc == SVC_ARRAY_NEW || rsvc == SVC_ARRAY_NEW_U8);
+            if !is_fresh_local && !pabs_type_is_scalar(tape[row + 6]) &&
+                (op == OP_PARAM || op == OP_PHI || op == OP_OBJECT_LOAD || op == OP_DEFERRED_LOAD ||
+                 op == OP_CALL || op == OP_CALL_INDIRECT || op == OP_RUNTIME_CALL) {
+                let idx = pabs_row_idx(row);
+                if idx < n_rows {
+                    if any_alias_mut { out_mut[idx] = 1u32; }
+                    if any_alias_shrunk { out_shrunk[idx] = 1u32; }
+                }
+            }
+            row = row + TAPE_STRIDE;
+        }
+    }
 }
 
 // Initialize per-row abstract state for `tape`, importing verified callee return facts on `OP_CALL`.
@@ -257,6 +467,105 @@ fn pabs_init_tape(module: Words, fn_row: U32, tape: Words, abs_buf: Words, rels:
     let sb: Array<U32> = [0, 0, 0, 0];
     let cfacts: Array<U32> = [];
 
+    // Pre-scan first `.length` read row per owner and last length-mutation row per owner so
+    // `PFACT_REL_EQ(len_row, PABS_LEN_KEY_BIT | owner)` is ONLY added when `owner`'s length
+    // cannot change at or after its first `.length` read (nor via any backedge looping across a mutation).
+    let first_len: Array<U32> = [];
+    let last_mut: Array<U32> = [];
+    append_zero_words(&first_len, base_rows);
+    append_zero_words(&last_mut, base_rows);
+    var any_alias_mut_row = 0u32;
+    var srow = TAPE_FIRST_ROW;
+    while srow < tape.length {
+        let sop = tape[srow];
+        if sop == OP_RUNTIME_CALL {
+            let owner = pabs_array_len_owner(tape, srow);
+            if owner != 0 {
+                let oi = pabs_row_idx(owner);
+                if oi < base_rows && first_len[oi] == 0u32 { first_len[oi] = srow; }
+            }
+            let svc = tape[srow + 1] & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_TRUNCATE || svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+                svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64 || svc == SVC_ARRAY_PUSH_WORDS {
+                let arg = tape[srow + 2];
+                if arg >= TAPE_FIRST_ROW && arg < tape.length && tape[arg] == OP_ARG_LINK {
+                    let a0 = tape[arg + 1];
+                    let root = pabs_unwrap_arr_owner(tape, a0);
+                    let ri = pabs_row_idx(root);
+                    if ri < base_rows { last_mut[ri] = srow; }
+                    let rop = if root >= TAPE_FIRST_ROW && root < tape.length { tape[root] } else { 0u32 };
+                    if rop == OP_PARAM || rop == OP_PHI || rop == OP_OBJECT_LOAD ||
+                        rop == OP_DEFERRED_LOAD || rop == OP_CALL || rop == OP_CALL_INDIRECT {
+                        any_alias_mut_row = srow;
+                    }
+                } else {
+                    any_alias_mut_row = srow;
+                }
+            }
+        } else if sop == OP_CALL {
+            var link = tape[srow + 2];
+            var steps = 0u32;
+            while link >= TAPE_FIRST_ROW && link < tape.length && tape[link] == OP_ARG_LINK && steps < 40u32 {
+                let av = tape[link + 1];
+                if av >= TAPE_FIRST_ROW && av < tape.length && !pabs_type_is_scalar(tape[av + 6]) {
+                    let root = pabs_unwrap_arr_owner(tape, av);
+                    let ri = pabs_row_idx(root);
+                    if ri < base_rows { last_mut[ri] = srow; }
+                    any_alias_mut_row = srow;
+                }
+                link = tape[link + 2];
+                steps = steps + 1u32;
+            }
+            if steps >= 40u32 { any_alias_mut_row = srow; }
+        } else if sop == OP_CALL_INDIRECT {
+            any_alias_mut_row = srow;
+        } else if (sop == OP_OBJECT_REPLACE || sop == OP_OBJECT_STORE || sop == OP_OBJECT_REGION) &&
+            !pabs_type_is_scalar(tape[srow + 6]) {
+            any_alias_mut_row = srow;
+        } else if sop == OP_PHI && !pabs_type_is_scalar(tape[srow + 6]) {
+            let pi = pabs_row_idx(srow);
+            if pi < base_rows { last_mut[pi] = U32_MAX; }
+        }
+        srow = srow + TAPE_STRIDE;
+    }
+    if any_alias_mut_row != 0u32 {
+        srow = TAPE_FIRST_ROW;
+        while srow < tape.length {
+            let sop = tape[srow];
+            let root = pabs_unwrap_arr_owner(tape, srow);
+            let rop = if root >= TAPE_FIRST_ROW && root < tape.length { tape[root] } else { 0u32 };
+            let rsvc = if rop == OP_RUNTIME_CALL { tape[root + 1] & RUNTIME_SVC_MASK } else { 0u32 };
+            let is_fresh_local = rop == OP_RUNTIME_CALL && (rsvc == SVC_ARRAY_NEW || rsvc == SVC_ARRAY_NEW_U8);
+            if !is_fresh_local && !pabs_type_is_scalar(tape[srow + 6]) &&
+                (sop == OP_PARAM || sop == OP_PHI || sop == OP_OBJECT_LOAD || sop == OP_DEFERRED_LOAD ||
+                 sop == OP_CALL || sop == OP_CALL_INDIRECT || sop == OP_RUNTIME_CALL) {
+                let si = pabs_row_idx(srow);
+                if si < base_rows && last_mut[si] < any_alias_mut_row { last_mut[si] = any_alias_mut_row; }
+            }
+            srow = srow + TAPE_STRIDE;
+        }
+    }
+    // If any backedge jumps from >= first_len[oi] back to <= last_mut[oi], the mutation repeats in a loop.
+    srow = TAPE_FIRST_ROW;
+    while srow < tape.length {
+        if tape[srow] == OP_EDGE {
+            let tgt = tape[srow + 2];
+            if tgt >= TAPE_FIRST_ROW && tgt < srow {
+                var oi = 1u32;
+                while oi < base_rows {
+                    if first_len[oi] != 0u32 && last_mut[oi] != 0u32 && last_mut[oi] != U32_MAX &&
+                        srow >= first_len[oi] && tgt <= last_mut[oi] {
+                        last_mut[oi] = U32_MAX;
+                    }
+                    oi = oi + 1u32;
+                }
+            }
+        }
+        srow = srow + TAPE_STRIDE;
+    }
+
+    let prev_len: Array<U32> = [];
+    append_zero_words(&prev_len, base_rows);
     var row = TAPE_FIRST_ROW;
     while row < tape.length {
         let op = tape[row];
@@ -283,7 +592,31 @@ fn pabs_init_tape(module: Words, fn_row: U32, tape: Words, abs_buf: Words, rels:
         } else if op == OP_RUNTIME_CALL {
             let owner = pabs_array_len_owner(tape, row);
             if owner != 0 {
-                pabs_rel_add(rels, PFACT_REL_EQ, row, PABS_LEN_KEY_BIT | owner, 0);
+                let oi = pabs_row_idx(owner);
+                if oi < base_rows {
+                    if last_mut[oi] < first_len[oi] {
+                        pabs_rel_add(rels, PFACT_REL_EQ, row, PABS_LEN_KEY_BIT | owner, 0);
+                    } else if prev_len[oi] != 0u32 && !pabs_arr_mutated_in_range(tape, prev_len[oi], row, owner, false) {
+                        var crosses_loop = false;
+                        var er = TAPE_FIRST_ROW;
+                        while er < tape.length {
+                            if tape[er] == OP_EDGE {
+                                let tgt = tape[er + 2];
+                                if tgt >= TAPE_FIRST_ROW && tgt < er {
+                                    if (tgt > prev_len[oi] && tgt <= row) || (er > prev_len[oi] && er < row) {
+                                        crosses_loop = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            er = er + TAPE_STRIDE;
+                        }
+                        if !crosses_loop {
+                            pabs_rel_add(rels, PFACT_REL_EQ, row, prev_len[oi], 0);
+                        }
+                    }
+                    prev_len[oi] = row;
+                }
             }
         } else if op == OP_CALL {
             let callee = tape[row + 1];
@@ -420,18 +753,44 @@ fn pabs_transfer_row(tape: Words, row: U32, abs_buf: Words, rels: Words) -> Unit
         }
         return;
     }
-    if op == OP_U32_FROM_U8 || op == OP_I64_EXTEND_I32_U {
+    if op == OP_I64_EXTEND_I32_U {
         if a >= TAPE_FIRST_ROW && a < tape.length {
-            // OP_U32_FROM_U8 is used for all same-word-class integer conversions (e.g. U32->I32, U16->U32, U8->I8),
-            // so mask by destination type `ty`'s width, NOT hardcoded 255!
-            let mask = if op == OP_U32_FROM_U8 { pabs_type_umax(ty) } else { U64_LOW32_MASK };
             let cur_lo = pabs_get_umin(abs_buf, a);
             let cur_hi = pabs_get_umax(abs_buf, a);
-            let lo = if cur_hi <= mask { cur_lo } else { 0u64 };
-            let hi = if cur_hi <= mask { cur_hi } else { mask };
+            let lo = if cur_hi <= U64_LOW32_MASK { cur_lo } else { 0u64 };
+            let hi = if cur_hi <= U64_LOW32_MASK { cur_hi } else { U64_LOW32_MASK };
             pabs_set_u(abs_buf, row, lo, hi);
-            if hi <= pabs_type_smax_u(ty) && (pabs_type_is_unsigned(ty) || hi < PABS_SIGN64) {
-                pabs_set_s(abs_buf, row, lo ^ PABS_SIGN64, hi ^ PABS_SIGN64);
+            pabs_set_s(abs_buf, row, lo ^ PABS_SIGN64, hi ^ PABS_SIGN64);
+        }
+        return;
+    }
+    if op == OP_U32_FROM_U8 {
+        if a >= TAPE_FIRST_ROW && a < tape.length {
+            // OP_U32_FROM_U8 lowers all same-width-class conversions (including sign-extending
+            // i32_from_i8/i32_from_i16, zero-extending u32_from_u8/i32_from_u8, bitcasts, and truncations).
+            let a_lo = pabs_get_umin(abs_buf, a);
+            let a_hi = pabs_get_umax(abs_buf, a);
+            let a_smin = pabs_get_smin(abs_buf, a);
+            let a_smax = pabs_get_smax(abs_buf, a);
+            let mask = pabs_type_umax(ty);
+            if pabs_type_is_unsigned(ty) {
+                if a_smin >= PABS_SIGN64 && a_hi <= mask {
+                    pabs_set_u(abs_buf, row, a_lo, a_hi);
+                    if a_hi < PABS_SIGN64 {
+                        pabs_set_s(abs_buf, row, a_lo ^ PABS_SIGN64, a_hi ^ PABS_SIGN64);
+                    }
+                }
+            } else {
+                let dsb: Array<U32> = [0, 0, 0, 0];
+                pabs_type_signed_bounds(ty, &dsb);
+                let ds_lo = u32_pair(dsb[0], dsb[1]);
+                let ds_hi = u32_pair(dsb[2], dsb[3]);
+                if a_smin >= ds_lo && a_smax <= ds_hi {
+                    pabs_set_s(abs_buf, row, a_smin, a_smax);
+                    if a_smin >= PABS_SIGN64 {
+                        pabs_set_u(abs_buf, row, a_smin ^ PABS_SIGN64, a_smax ^ PABS_SIGN64);
+                    }
+                }
             }
         }
         return;
@@ -540,6 +899,9 @@ fn pabs_transfer_row(tape: Words, row: U32, abs_buf: Words, rels: Words) -> Unit
                     mv = tape[mv + 2];
                     msteps = msteps + 1;
                 }
+                if msteps >= 64u32 && mv >= TAPE_FIRST_ROW && mv < tape.length && tape[mv] == OP_EDGE_MOVE {
+                    has_backedge = true;
+                }
                 if has_backedge { break; }
             }
             scan = scan + TAPE_STRIDE;
@@ -583,11 +945,19 @@ fn pabs_transfer_row(tape: Words, row: U32, abs_buf: Words, rels: Words) -> Unit
     let a_hi = pabs_get_umax(abs_buf, a);
     let b_lo = pabs_get_umin(abs_buf, b);
     let b_hi = pabs_get_umax(abs_buf, b);
+    let a_smin = pabs_get_smin(abs_buf, a);
+    let b_smin = pabs_get_smin(abs_buf, b);
+    let is_u = pabs_type_is_unsigned(ty);
     let t_max = pabs_type_umax(ty);
+    let safe_nonneg = is_u || (a_smin >= PABS_SIGN64 && b_smin >= PABS_SIGN64);
+    let add_max = if is_u { t_max } else { pabs_type_smax_u(ty) };
 
     if op == OP_I32_ADD || op == OP_I64_ADD {
-        if a_hi <= t_max - b_hi {
+        if safe_nonneg && a_hi <= add_max && b_hi <= add_max - a_hi {
             pabs_set_u(abs_buf, row, a_lo + b_lo, a_hi + b_hi);
+            if !is_u && a_hi + b_hi < PABS_SIGN64 {
+                pabs_set_s(abs_buf, row, (a_lo + b_lo) ^ PABS_SIGN64, (a_hi + b_hi) ^ PABS_SIGN64);
+            }
             if b_lo > 0u64 { pabs_rel_add(rels, PFACT_REL_LT, a, row, 0); }
             else { pabs_rel_add(rels, PFACT_REL_LE, a, row, 0); }
             if a_lo > 0u64 { pabs_rel_add(rels, PFACT_REL_LT, b, row, 0); }
@@ -596,11 +966,14 @@ fn pabs_transfer_row(tape: Words, row: U32, abs_buf: Words, rels: Words) -> Unit
         return;
     }
     if op == OP_I32_SUB || op == OP_I64_SUB {
-        if a_lo >= b_hi || pabs_rel_has(rels, PFACT_REL_LE, b, a) {
+        if safe_nonneg && (a_lo >= b_hi || pabs_rel_has(rels, PFACT_REL_LE, b, a)) {
             let nlo = if a_lo >= b_hi { a_lo - b_hi } else if pabs_rel_has(rels, PFACT_REL_LT, b, a) { 1u64 } else { 0u64 };
             let nhi = if a_hi >= b_lo { a_hi - b_lo } else { 0u64 };
-            if nlo <= nhi {
+            if nlo <= nhi && nhi <= add_max {
                 pabs_set_u(abs_buf, row, nlo, nhi);
+                if !is_u && nhi < PABS_SIGN64 {
+                    pabs_set_s(abs_buf, row, nlo ^ PABS_SIGN64, nhi ^ PABS_SIGN64);
+                }
                 pabs_rel_add(rels, PFACT_REL_LE, row, a, 0);
                 if b_lo > 0u64 { pabs_rel_add(rels, PFACT_REL_LT, row, a, 0); }
             }
@@ -608,22 +981,28 @@ fn pabs_transfer_row(tape: Words, row: U32, abs_buf: Words, rels: Words) -> Unit
         return;
     }
     if op == OP_I32_MUL || op == OP_I64_MUL {
-        if b_hi == 0u64 || a_hi == 0u64 {
-            pabs_set_u(abs_buf, row, 0u64, 0u64);
-        } else if a_hi <= t_max / b_hi {
-            pabs_set_u(abs_buf, row, a_lo * b_lo, a_hi * b_hi);
+        if safe_nonneg {
+            if b_hi == 0u64 || a_hi == 0u64 {
+                pabs_set_u(abs_buf, row, 0u64, 0u64);
+                if !is_u { pabs_set_s(abs_buf, row, PABS_SIGN64, PABS_SIGN64); }
+            } else if a_hi <= add_max / b_hi {
+                pabs_set_u(abs_buf, row, a_lo * b_lo, a_hi * b_hi);
+                if !is_u && a_hi * b_hi < PABS_SIGN64 {
+                    pabs_set_s(abs_buf, row, (a_lo * b_lo) ^ PABS_SIGN64, (a_hi * b_hi) ^ PABS_SIGN64);
+                }
+            }
         }
         return;
     }
     if op == OP_I32_DIV_U || op == OP_I64_DIV_U {
-        if b_lo > 0u64 {
+        if is_u && b_lo > 0u64 {
             pabs_set_u(abs_buf, row, a_lo / b_hi, a_hi / b_lo);
             pabs_rel_add(rels, PFACT_REL_LE, row, a, 0);
         }
         return;
     }
     if op == OP_I32_REM_U || op == OP_I64_REM_U {
-        if b_lo > 0u64 {
+        if is_u && b_lo > 0u64 {
             let rmax = pabs_u64_min(a_hi, b_hi - 1u64);
             pabs_set_u(abs_buf, row, 0u64, rmax);
             pabs_rel_add(rels, PFACT_REL_LT, row, b, 0);
@@ -632,8 +1011,8 @@ fn pabs_transfer_row(tape: Words, row: U32, abs_buf: Words, rels: Words) -> Unit
         return;
     }
     if op == OP_I32_SHR_U || op == OP_I64_SHR_U {
-        let mask_sh = if op == OP_I32_SHR_U { 31u64 } else { 63u64 };
-        if b_lo == b_hi && b_lo <= mask_sh {
+        let bits = pabs_type_bits(ty);
+        if is_u && bits > 0u64 && b_lo == b_hi && b_lo < bits {
             let sh = b_lo;
             pabs_set_u(abs_buf, row, a_lo >> sh, a_hi >> sh);
             pabs_rel_add(rels, PFACT_REL_LE, row, a, 0);
@@ -642,10 +1021,10 @@ fn pabs_transfer_row(tape: Words, row: U32, abs_buf: Words, rels: Words) -> Unit
         return;
     }
     if op == OP_I32_SHL || op == OP_I64_SHL {
-        let mask_sh = if op == OP_I32_SHL { 31u64 } else { 63u64 };
-        if b_lo == b_hi && b_lo <= mask_sh {
+        let bits = pabs_type_bits(ty);
+        if is_u && bits > 0u64 && b_lo == b_hi && b_lo < bits {
             let sh = b_lo;
-            if sh == 0u64 || (a_hi >> (if op == OP_I32_SHL { 32u64 - sh } else { 64u64 - sh })) == 0u64 {
+            if sh == 0u64 || (a_hi >> (bits - sh)) == 0u64 {
                 pabs_set_u(abs_buf, row, a_lo << sh, a_hi << sh);
             }
         }
@@ -1016,6 +1395,11 @@ fn pabs_eval_mini(
                 mv = pside[mbase + moff + 2];
                 ms = ms + 1;
             }
+            if ms >= 64u32 && (mv & PSIDE_LOCAL_TAG) != 0 {
+                // Fail closed if edge-move list exceeds cap.
+                out_bounds[0] = 0; out_bounds[1] = 0; out_bounds[2] = 1; out_bounds[3] = 0;
+                return PVERDICT_UNDECIDED;
+            }
             cur_reach = false;
             off = off + TAPE_STRIDE;
             continue;
@@ -1032,7 +1416,7 @@ fn pabs_eval_mini(
             let val = eval_mask_int(kind, u32_pair(a, b));
             mini_abs[mb] = u32_low(val); mini_abs[mb + 1] = u32_high(val);
             mini_abs[mb + 2] = u32_low(val); mini_abs[mb + 3] = u32_high(val);
-            let sv = if ty == TY_I8 || ty == TY_I16 || ty == TY_I32 || ty == TY_I64 {
+            let sv = if ty == TY_I8 || ty == TY_I16 || ty == TY_I32 || ty == TY_I64 || ty == TY_ISIZE32 || ty == TY_ISIZE64 {
                 eval_sign_extend_64(kind, val) ^ PABS_SIGN64
             } else {
                 val ^ PABS_SIGN64
@@ -1087,20 +1471,49 @@ fn pabs_eval_mini(
             let ahi = u32_pair(iv_a[2], iv_a[3]);
             if alo == 0u64 && ahi == 0u64 { mini_abs[mb] = 1; mini_abs[mb + 2] = 1; }
             else if alo > 0u64 { mini_abs[mb] = 0; mini_abs[mb + 2] = 0; }
-        } else if op == OP_I64_EXTEND_I32_U || op == OP_U32_FROM_U8 {
+        } else if op == OP_I64_EXTEND_I32_U {
             pabs_resolve_mini_opnd(a, &mini_abs, abs_buf, param_rows, &iv_a);
-            let mask = if op == OP_U32_FROM_U8 { pabs_type_umax(ty) } else { U64_LOW32_MASK };
             let alo = u32_pair(iv_a[0], iv_a[1]);
             let ahi = u32_pair(iv_a[2], iv_a[3]);
-            let lo = if ahi <= mask { alo } else { 0u64 };
-            let hi = if ahi <= mask { ahi } else { mask };
+            let lo = if ahi <= U64_LOW32_MASK { alo } else { 0u64 };
+            let hi = if ahi <= U64_LOW32_MASK { ahi } else { U64_LOW32_MASK };
             mini_abs[mb] = u32_low(lo); mini_abs[mb + 1] = u32_high(lo);
             mini_abs[mb + 2] = u32_low(hi); mini_abs[mb + 3] = u32_high(hi);
-            if hi <= pabs_type_smax_u(ty) && (pabs_type_is_unsigned(ty) || hi < PABS_SIGN64) {
-                let slo = lo ^ PABS_SIGN64;
-                let shi = hi ^ PABS_SIGN64;
-                mini_abs[mb + 4] = u32_low(slo); mini_abs[mb + 5] = u32_high(slo);
-                mini_abs[mb + 6] = u32_low(shi); mini_abs[mb + 7] = u32_high(shi);
+            let slo = lo ^ PABS_SIGN64;
+            let shi = hi ^ PABS_SIGN64;
+            mini_abs[mb + 4] = u32_low(slo); mini_abs[mb + 5] = u32_high(slo);
+            mini_abs[mb + 6] = u32_low(shi); mini_abs[mb + 7] = u32_high(shi);
+        } else if op == OP_U32_FROM_U8 {
+            pabs_resolve_mini_opnd(a, &mini_abs, abs_buf, param_rows, &iv_a);
+            let alo = u32_pair(iv_a[0], iv_a[1]);
+            let ahi = u32_pair(iv_a[2], iv_a[3]);
+            let as_lo = u32_pair(iv_a[4], iv_a[5]);
+            let as_hi = u32_pair(iv_a[6], iv_a[7]);
+            let mask = pabs_type_umax(ty);
+            if pabs_type_is_unsigned(ty) {
+                if as_lo >= PABS_SIGN64 && ahi <= mask {
+                    mini_abs[mb] = u32_low(alo); mini_abs[mb + 1] = u32_high(alo);
+                    mini_abs[mb + 2] = u32_low(ahi); mini_abs[mb + 3] = u32_high(ahi);
+                    if ahi < PABS_SIGN64 {
+                        let slo = alo ^ PABS_SIGN64;
+                        let shi = ahi ^ PABS_SIGN64;
+                        mini_abs[mb + 4] = u32_low(slo); mini_abs[mb + 5] = u32_high(slo);
+                        mini_abs[mb + 6] = u32_low(shi); mini_abs[mb + 7] = u32_high(shi);
+                    }
+                }
+            } else {
+                let ds_lo = u32_pair(sb[0], sb[1]);
+                let ds_hi = u32_pair(sb[2], sb[3]);
+                if as_lo >= ds_lo && as_hi <= ds_hi {
+                    mini_abs[mb + 4] = u32_low(as_lo); mini_abs[mb + 5] = u32_high(as_lo);
+                    mini_abs[mb + 6] = u32_low(as_hi); mini_abs[mb + 7] = u32_high(as_hi);
+                    if as_lo >= PABS_SIGN64 {
+                        let ulo = as_lo ^ PABS_SIGN64;
+                        let uhi = as_hi ^ PABS_SIGN64;
+                        mini_abs[mb] = u32_low(ulo); mini_abs[mb + 1] = u32_high(ulo);
+                        mini_abs[mb + 2] = u32_low(uhi); mini_abs[mb + 3] = u32_high(uhi);
+                    }
+                }
             }
         } else if op == OP_U32_LOW || op == OP_I32_WRAP_I64 {
             pabs_resolve_mini_opnd(a, &mini_abs, abs_buf, param_rows, &iv_a);
@@ -1144,57 +1557,83 @@ fn pabs_eval_mini(
             let ahi = u32_pair(iv_a[2], iv_a[3]);
             let blo = u32_pair(iv_b[0], iv_b[1]);
             let bhi = u32_pair(iv_b[2], iv_b[3]);
+            let as_lo_m = u32_pair(iv_a[4], iv_a[5]);
+            let bs_lo_m = u32_pair(iv_b[4], iv_b[5]);
+            let is_u_m = pabs_type_is_unsigned(ty);
+            let safe_nn_m = is_u_m || (as_lo_m >= PABS_SIGN64 && bs_lo_m >= PABS_SIGN64);
+            let add_max_m = if is_u_m { tmax } else { pabs_type_smax_u(ty) };
             let ka = if iv_a[8] != 0 { iv_a[8] } else if (a & PSIDE_LOCAL_TAG) != 0 { mini_keys[(a & PSIDE_VAL_MASK) / TAPE_STRIDE] } else { 0u32 };
             let kb = if iv_b[8] != 0 { iv_b[8] } else if (b & PSIDE_LOCAL_TAG) != 0 { mini_keys[(b & PSIDE_VAL_MASK) / TAPE_STRIDE] } else { 0u32 };
 
             if op == OP_I32_ADD || op == OP_I64_ADD {
-                if ahi <= tmax - bhi {
+                if safe_nn_m && ahi <= add_max_m && bhi <= add_max_m - ahi {
                     let lo = alo + blo; let hi = ahi + bhi;
                     mini_abs[mb] = u32_low(lo); mini_abs[mb + 1] = u32_high(lo);
                     mini_abs[mb + 2] = u32_low(hi); mini_abs[mb + 3] = u32_high(hi);
+                    if !is_u_m && hi < PABS_SIGN64 {
+                        let slo = lo ^ PABS_SIGN64; let shi = hi ^ PABS_SIGN64;
+                        mini_abs[mb + 4] = u32_low(slo); mini_abs[mb + 5] = u32_high(slo);
+                        mini_abs[mb + 6] = u32_low(shi); mini_abs[mb + 7] = u32_high(shi);
+                    }
                 }
             } else if op == OP_I32_SUB || op == OP_I64_SUB {
-                if alo >= bhi || (ka != 0 && kb != 0 && pabs_rel_has(rels, PFACT_REL_LE, kb, ka)) {
+                if safe_nn_m && (alo >= bhi || (ka != 0 && kb != 0 && pabs_rel_has(rels, PFACT_REL_LE, kb, ka))) {
                     let lo = if alo >= bhi { alo - bhi } else if ka != 0 && kb != 0 && pabs_rel_has(rels, PFACT_REL_LT, kb, ka) { 1u64 } else { 0u64 };
                     let hi = if ahi >= blo { ahi - blo } else { 0u64 };
-                    if lo <= hi {
+                    if lo <= hi && hi <= add_max_m {
                         mini_abs[mb] = u32_low(lo); mini_abs[mb + 1] = u32_high(lo);
                         mini_abs[mb + 2] = u32_low(hi); mini_abs[mb + 3] = u32_high(hi);
+                        if !is_u_m && hi < PABS_SIGN64 {
+                            let slo = lo ^ PABS_SIGN64; let shi = hi ^ PABS_SIGN64;
+                            mini_abs[mb + 4] = u32_low(slo); mini_abs[mb + 5] = u32_high(slo);
+                            mini_abs[mb + 6] = u32_low(shi); mini_abs[mb + 7] = u32_high(shi);
+                        }
                     }
                 }
             } else if op == OP_I32_MUL || op == OP_I64_MUL {
-                if ahi == 0u64 || bhi == 0u64 {
-                    mini_abs[mb] = 0; mini_abs[mb + 1] = 0; mini_abs[mb + 2] = 0; mini_abs[mb + 3] = 0;
-                } else if ahi <= tmax / bhi {
-                    let lo = alo * blo; let hi = ahi * bhi;
-                    mini_abs[mb] = u32_low(lo); mini_abs[mb + 1] = u32_high(lo);
-                    mini_abs[mb + 2] = u32_low(hi); mini_abs[mb + 3] = u32_high(hi);
+                if safe_nn_m {
+                    if ahi == 0u64 || bhi == 0u64 {
+                        mini_abs[mb] = 0; mini_abs[mb + 1] = 0; mini_abs[mb + 2] = 0; mini_abs[mb + 3] = 0;
+                        if !is_u_m {
+                            mini_abs[mb + 4] = u32_low(PABS_SIGN64); mini_abs[mb + 5] = u32_high(PABS_SIGN64);
+                            mini_abs[mb + 6] = u32_low(PABS_SIGN64); mini_abs[mb + 7] = u32_high(PABS_SIGN64);
+                        }
+                    } else if ahi <= add_max_m / bhi {
+                        let lo = alo * blo; let hi = ahi * bhi;
+                        mini_abs[mb] = u32_low(lo); mini_abs[mb + 1] = u32_high(lo);
+                        mini_abs[mb + 2] = u32_low(hi); mini_abs[mb + 3] = u32_high(hi);
+                        if !is_u_m && hi < PABS_SIGN64 {
+                            let slo = lo ^ PABS_SIGN64; let shi = hi ^ PABS_SIGN64;
+                            mini_abs[mb + 4] = u32_low(slo); mini_abs[mb + 5] = u32_high(slo);
+                            mini_abs[mb + 6] = u32_low(shi); mini_abs[mb + 7] = u32_high(shi);
+                        }
+                    }
                 }
             } else if op == OP_I32_SHR_U || op == OP_I64_SHR_U {
-                let msh = if op == OP_I32_SHR_U { 31u64 } else { 63u64 };
-                if blo == bhi && blo <= msh {
+                let bits = pabs_type_bits(ty);
+                if is_u_m && bits > 0u64 && blo == bhi && blo < bits {
                     let lo = alo >> blo; let hi = ahi >> blo;
                     mini_abs[mb] = u32_low(lo); mini_abs[mb + 1] = u32_high(lo);
                     mini_abs[mb + 2] = u32_low(hi); mini_abs[mb + 3] = u32_high(hi);
                 }
             } else if op == OP_I32_SHL || op == OP_I64_SHL {
-                let msh = if op == OP_I32_SHL { 31u64 } else { 63u64 };
-                if blo == bhi && blo <= msh {
+                let bits = pabs_type_bits(ty);
+                if is_u_m && bits > 0u64 && blo == bhi && blo < bits {
                     let sh = blo;
-                    if sh == 0u64 || (ahi >> (if op == OP_I32_SHL { 32u64 - sh } else { 64u64 - sh })) == 0u64 {
+                    if sh == 0u64 || (ahi >> (bits - sh)) == 0u64 {
                         let lo = alo << sh; let hi = ahi << sh;
                         mini_abs[mb] = u32_low(lo); mini_abs[mb + 1] = u32_high(lo);
                         mini_abs[mb + 2] = u32_low(hi); mini_abs[mb + 3] = u32_high(hi);
                     }
                 }
             } else if op == OP_I32_DIV_U || op == OP_I64_DIV_U {
-                if blo > 0u64 {
+                if is_u_m && blo > 0u64 {
                     let lo = alo / bhi; let hi = ahi / blo;
                     mini_abs[mb] = u32_low(lo); mini_abs[mb + 1] = u32_high(lo);
                     mini_abs[mb + 2] = u32_low(hi); mini_abs[mb + 3] = u32_high(hi);
                 }
             } else if op == OP_I32_REM_U || op == OP_I64_REM_U {
-                if blo > 0u64 {
+                if is_u_m && blo > 0u64 {
                     let hi = pabs_u64_min(ahi, bhi - 1u64);
                     mini_abs[mb] = 0; mini_abs[mb + 1] = 0;
                     mini_abs[mb + 2] = u32_low(hi); mini_abs[mb + 3] = u32_high(hi);
@@ -1432,8 +1871,14 @@ fn pabs_seed_mini_predicate(
             cur_blk_cond = blk_br_cond[ridx];
             cur_blk_pol = blk_br_pol[ridx];
         } else if op == OP_I32_OR || op == OP_I64_OR || op == OP_I32_EQZ || op == OP_I64_EQZ ||
-            op == OP_I32_XOR || op == OP_I64_XOR {
+            op == OP_I32_XOR || op == OP_I64_XOR || op == OP_CALL || op == OP_CALL_INDIRECT ||
+            op == OP_PROOF_FORALL || op == OP_MATCH_TABLE {
             has_or = true;
+        } else if op == OP_RUNTIME_CALL {
+            let svc = pside[mbase + off + 1] & RUNTIME_SVC_MASK;
+            if svc != SVC_ARRAY_LEN32 && svc != SVC_ARRAY_LEN64 && svc != SVC_VIEW_LEN32 && svc != SVC_VIEW_LEN64 {
+                has_or = true;
+            }
         } else if op == OP_SELECT {
             // Only pure conjunctive `A && B` (`OP_SELECT(yes = B, no = const 0, cond = A)`) is safe;
             // reject disjunctions, negations (`if c { false } else { true }`), and general `if/else`.
@@ -1463,12 +1908,18 @@ fn pabs_seed_mini_predicate(
             let a = pside[mbase + off + 1];
             let b = pside[mbase + off + 2];
             if (a & PSIDE_LOCAL_TAG) != 0 {
-                let aidx = (a & PSIDE_VAL_MASK) / TAPE_STRIDE;
-                if aidx < mrows && is_cmp[aidx] != 0 { has_or = true; }
+                let aoff = a & PSIDE_VAL_MASK;
+                let aidx = aoff / TAPE_STRIDE;
+                if aidx < mrows && (is_cmp[aidx] != 0 || (is_const[aidx] == 0 && aoff + TAPE_STRIDE <= mlen && pside[mbase + aoff + 6] == TY_BOOL)) {
+                    has_or = true;
+                }
             }
             if (b & PSIDE_LOCAL_TAG) != 0 {
-                let bidx = (b & PSIDE_VAL_MASK) / TAPE_STRIDE;
-                if bidx < mrows && is_cmp[bidx] != 0 { has_or = true; }
+                let boff = b & PSIDE_VAL_MASK;
+                let bidx = boff / TAPE_STRIDE;
+                if bidx < mrows && (is_cmp[bidx] != 0 || (is_const[bidx] == 0 && boff + TAPE_STRIDE <= mlen && pside[mbase + boff + 6] == TY_BOOL)) {
+                    has_or = true;
+                }
             }
         } else if op == OP_EDGE {
             var mv = pside[mbase + off + 3];
@@ -1503,6 +1954,10 @@ fn pabs_seed_mini_predicate(
                         has_or = true;
                     }
                 }
+                if cur_blk_pol == 1u32 && is_zero_const {
+                    // `if A { false } else { B }`: true arm yields false (negation of A!).
+                    has_or = true;
+                }
                 if is_zero_const && cur_blk_pol == 2u32 && cur_blk_cond == entry_br_cond &&
                     dst_phi == root_cond && (entry_br_cond & PSIDE_LOCAL_TAG) != 0 {
                     top_guard_off = entry_br_cond & PSIDE_VAL_MASK;
@@ -1517,6 +1972,7 @@ fn pabs_seed_mini_predicate(
                 mv = pside[mbase + moff + 2];
                 ms = ms + 1;
             }
+            if ms >= 64u32 && (mv & PSIDE_LOCAL_TAG) != 0 { has_or = true; }
         }
         off = off + TAPE_STRIDE;
     }
@@ -1601,20 +2057,36 @@ fn pabs_seed_mini_predicate(
                     }
                 }
             } else if reach[ri_loc] != 0 {
+                // Positive allowlist: ONLY propagate reachability through pure boolean conjunction
+                // combinators (`OP_BOOL_PROOF`, boolean `OP_I32_AND`/`OP_I64_AND`, `OP_SELECT`).
+                // Never traverse through `OP_CALL`, `OP_ARG_LINK`, `EQ`/`NE`, or arithmetic!
+                let rty = pside[mbase + roff + 6];
                 let ra = pside[mbase + roff + 1];
                 let rb = pside[mbase + roff + 2];
                 let rc = pside[mbase + roff + 3];
-                if (ra & PSIDE_LOCAL_TAG) != 0 {
-                    let aidx = (ra & PSIDE_VAL_MASK) / TAPE_STRIDE;
-                    if aidx < mrows { reach[aidx] = 1u32; }
-                }
-                if (rb & PSIDE_LOCAL_TAG) != 0 {
-                    let bidx = (rb & PSIDE_VAL_MASK) / TAPE_STRIDE;
-                    if bidx < mrows { reach[bidx] = 1u32; }
-                }
-                if (rc & PSIDE_LOCAL_TAG) != 0 && rop == OP_SELECT {
-                    let cidx = (rc & PSIDE_VAL_MASK) / TAPE_STRIDE;
-                    if cidx < mrows { reach[cidx] = 1u32; }
+                if rop == OP_BOOL_PROOF {
+                    if (ra & PSIDE_LOCAL_TAG) != 0 {
+                        let aidx = (ra & PSIDE_VAL_MASK) / TAPE_STRIDE;
+                        if aidx < mrows { reach[aidx] = 1u32; }
+                    }
+                } else if (rop == OP_I32_AND || rop == OP_I64_AND) && rty == TY_BOOL {
+                    if (ra & PSIDE_LOCAL_TAG) != 0 {
+                        let aidx = (ra & PSIDE_VAL_MASK) / TAPE_STRIDE;
+                        if aidx < mrows { reach[aidx] = 1u32; }
+                    }
+                    if (rb & PSIDE_LOCAL_TAG) != 0 {
+                        let bidx = (rb & PSIDE_VAL_MASK) / TAPE_STRIDE;
+                        if bidx < mrows { reach[bidx] = 1u32; }
+                    }
+                } else if rop == OP_SELECT {
+                    if (ra & PSIDE_LOCAL_TAG) != 0 {
+                        let aidx = (ra & PSIDE_VAL_MASK) / TAPE_STRIDE;
+                        if aidx < mrows { reach[aidx] = 1u32; }
+                    }
+                    if (rc & PSIDE_LOCAL_TAG) != 0 {
+                        let cidx = (rc & PSIDE_VAL_MASK) / TAPE_STRIDE;
+                        if cidx < mrows { reach[cidx] = 1u32; }
+                    }
                 }
             }
         }
@@ -1784,10 +2256,12 @@ fn pabs_harvest_facts(
                 let _ = pfact_push(out_pfacts, PFACT_UINTERVAL | (PFACT_SCOPE_PARAM << 16), tape[row + 1], row, u32_pair(u32_low(lo), u32_low(hi)));
             }
         } else if op == OP_I32_ADD || op == OP_I64_ADD || op == OP_I32_SUB || op == OP_I64_SUB {
-            let tmax = pabs_type_umax(ty);
+            let is_u = pabs_type_is_unsigned(ty);
+            let tmax = if is_u { pabs_type_umax(ty) } else { pabs_type_smax_u(ty) };
             let lo = pabs_get_umin(abs_buf, row);
             let hi = pabs_get_umax(abs_buf, row);
-            if hi < tmax && hi <= U64_LOW32_MASK {
+            let smin = pabs_get_smin(abs_buf, row);
+            if (is_u || smin >= PABS_SIGN64) && hi < tmax && hi <= U64_LOW32_MASK {
                 let _ = pfact_push(out_pfacts, PFACT_NO_WRAP | (PFACT_SCOPE_ROW << 16), row, 0, u32_pair(u32_low(lo), u32_low(hi)));
             }
         }
