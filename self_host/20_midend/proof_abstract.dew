@@ -274,8 +274,36 @@ fn pabs_unwrap_arr_owner(tape: Words, row: U32) -> U32 {
     cur
 }
 
+// True iff a fresh local array (`SVC_ARRAY_NEW` / `SVC_ARRAY_NEW_U8`) escapes into a
+// non-local/aliasing sink (`OP_PHI`, `OP_SELECT`, `OP_EDGE_MOVE`, object store/replace, or call).
+local fn pabs_local_arr_escapes(tape: Words, owner: U32) -> Bool {
+    var r = TAPE_FIRST_ROW;
+    while r < tape.length {
+        let op = tape[r];
+        if op == OP_EDGE_MOVE {
+            if pabs_unwrap_arr_owner(tape, tape[r + 1]) == owner { return true; }
+        } else if op == OP_SELECT {
+            if pabs_unwrap_arr_owner(tape, tape[r + 1]) == owner ||
+                pabs_unwrap_arr_owner(tape, tape[r + 2]) == owner { return true; }
+        } else if op == OP_OBJECT_STORE || op == OP_OBJECT_REPLACE {
+            if pabs_unwrap_arr_owner(tape, tape[r + 2]) == owner { return true; }
+        } else if op == OP_CALL || op == OP_CALL_INDIRECT {
+            var lk = tape[r + 2];
+            var st = 0u32;
+            while lk >= TAPE_FIRST_ROW && lk < tape.length && tape[lk] == OP_ARG_LINK && st < 40u32 {
+                if pabs_unwrap_arr_owner(tape, tape[lk + 1]) == owner { return true; }
+                lk = tape[lk + 2];
+                st = st + 1u32;
+            }
+            if st >= 40u32 { return true; }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    false
+}
+
 // Resolve array owner if `row` is `runtime.array_len32/64` or `runtime.view_len32/64`.
-local fn pabs_array_len_owner(tape: Words, row: U32) -> U32 {
+fn pabs_array_len_owner(tape: Words, row: U32) -> U32 {
     if row < TAPE_FIRST_ROW || row >= tape.length { return 0u32; }
     if tape[row] != OP_RUNTIME_CALL { return 0u32; }
     let svc = tape[row + 1] & RUNTIME_SVC_MASK;
@@ -294,8 +322,11 @@ fn pabs_arr_mutated_in_range(tape: Words, start_row: U32, end_row: U32, owner: U
     if owner < TAPE_FIRST_ROW || owner >= tape.length { return true; }
     let root = pabs_unwrap_arr_owner(tape, owner);
     let root_op = tape[root];
-    let root_is_aliased = root_op == OP_PARAM || root_op == OP_PHI || root_op == OP_OBJECT_LOAD ||
-        root_op == OP_DEFERRED_LOAD || root_op == OP_CALL || root_op == OP_CALL_INDIRECT;
+    let root_svc = if root_op == OP_RUNTIME_CALL { tape[root + 1] & RUNTIME_SVC_MASK } else { 0u32 };
+    let root_is_unaliased_local = root_op == OP_RUNTIME_CALL &&
+        (root_svc == SVC_ARRAY_NEW || root_svc == SVC_ARRAY_NEW_U8) &&
+        !pabs_local_arr_escapes(tape, root);
+    let root_is_aliased = !root_is_unaliased_local;
     var row = if start_row < TAPE_FIRST_ROW { TAPE_FIRST_ROW } else { start_row };
     let lim = if end_row > tape.length { tape.length } else { end_row };
     while row < lim {
@@ -456,7 +487,8 @@ fn pabs_collect_len_mutated_mod(module: Words, tape: Words, out_mut: Words, out_
             let root = pabs_unwrap_arr_owner(tape, row);
             let rop = if root >= TAPE_FIRST_ROW && root < tape.length { tape[root] } else { 0u32 };
             let rsvc = if rop == OP_RUNTIME_CALL { tape[root + 1] & RUNTIME_SVC_MASK } else { 0u32 };
-            let is_fresh_local = rop == OP_RUNTIME_CALL && (rsvc == SVC_ARRAY_NEW || rsvc == SVC_ARRAY_NEW_U8);
+            let is_fresh_local = rop == OP_RUNTIME_CALL && (rsvc == SVC_ARRAY_NEW || rsvc == SVC_ARRAY_NEW_U8) &&
+                !pabs_local_arr_escapes(tape, root);
             if !is_fresh_local && !pabs_type_is_scalar(tape[row + 6]) &&
                 (op == OP_PARAM || op == OP_PHI || op == OP_OBJECT_LOAD || op == OP_DEFERRED_LOAD ||
                  op == OP_CALL || op == OP_CALL_INDIRECT || op == OP_RUNTIME_CALL) {
@@ -569,7 +601,8 @@ fn pabs_init_tape(module: Words, fn_row: U32, tape: Words, abs_buf: Words, rels:
             let root = pabs_unwrap_arr_owner(tape, srow);
             let rop = if root >= TAPE_FIRST_ROW && root < tape.length { tape[root] } else { 0u32 };
             let rsvc = if rop == OP_RUNTIME_CALL { tape[root + 1] & RUNTIME_SVC_MASK } else { 0u32 };
-            let is_fresh_local = rop == OP_RUNTIME_CALL && (rsvc == SVC_ARRAY_NEW || rsvc == SVC_ARRAY_NEW_U8);
+            let is_fresh_local = rop == OP_RUNTIME_CALL && (rsvc == SVC_ARRAY_NEW || rsvc == SVC_ARRAY_NEW_U8) &&
+                !pabs_local_arr_escapes(tape, root);
             if !is_fresh_local && !pabs_type_is_scalar(tape[srow + 6]) &&
                 (sop == OP_PARAM || sop == OP_PHI || sop == OP_OBJECT_LOAD || sop == OP_DEFERRED_LOAD ||
                  sop == OP_CALL || sop == OP_CALL_INDIRECT || sop == OP_RUNTIME_CALL) {
@@ -579,23 +612,57 @@ fn pabs_init_tape(module: Words, fn_row: U32, tape: Words, abs_buf: Words, rels:
             srow = srow + TAPE_STRIDE;
         }
     }
-    // If any backedge jumps from >= first_len[oi] back to <= last_mut[oi], the mutation repeats in a loop.
-    srow = TAPE_FIRST_ROW;
-    while srow < tape.length {
-        if tape[srow] == OP_EDGE {
-            let tgt = tape[srow + 2];
-            if tgt >= TAPE_FIRST_ROW && tgt < srow {
-                var oi = 1u32;
-                while oi < base_rows {
-                    if first_len[oi] != 0u32 && last_mut[oi] != 0u32 && last_mut[oi] != U32_MAX &&
-                        srow >= first_len[oi] && tgt <= last_mut[oi] {
-                        last_mut[oi] = U32_MAX;
+    // Close `last_mut[oi]` over all CFG backedges (`OP_EDGE` and `OP_BRANCH` with `tgt < srow`)
+    // so `last_mut[oi]` is a dominating cut: no execution path starting at `row > last_mut[oi]`
+    // can ever reach any mutation of `oi`. Fail closed (`U32_MAX`) if nesting depth > 8.
+    var pass = 0u32;
+    var changed = true;
+    while changed && pass < 8u32 {
+        changed = false;
+        srow = TAPE_FIRST_ROW;
+        while srow < tape.length {
+            let sop = tape[srow];
+            if sop == OP_EDGE {
+                let tgt = tape[srow + 2];
+                if tgt >= TAPE_FIRST_ROW && tgt < srow {
+                    var oi = 1u32;
+                    while oi < base_rows {
+                        let lm = last_mut[oi];
+                        if lm != 0u32 && lm != U32_MAX && tgt <= lm && lm < srow {
+                            last_mut[oi] = srow;
+                            changed = true;
+                        }
+                        oi = oi + 1u32;
                     }
-                    oi = oi + 1u32;
+                }
+            } else if sop == OP_BRANCH {
+                let ty = tape[srow + 2];
+                let tn = tape[srow + 6];
+                var min_bt = U32_MAX;
+                if ty >= TAPE_FIRST_ROW && ty < srow { min_bt = ty; }
+                if tn >= TAPE_FIRST_ROW && tn < srow && tn < min_bt { min_bt = tn; }
+                if min_bt != U32_MAX {
+                    var oi = 1u32;
+                    while oi < base_rows {
+                        let lm = last_mut[oi];
+                        if lm != 0u32 && lm != U32_MAX && min_bt <= lm && lm < srow {
+                            last_mut[oi] = srow;
+                            changed = true;
+                        }
+                        oi = oi + 1u32;
+                    }
                 }
             }
+            srow = srow + TAPE_STRIDE;
         }
-        srow = srow + TAPE_STRIDE;
+        pass = pass + 1u32;
+    }
+    if changed {
+        var oi = 1u32;
+        while oi < base_rows {
+            if last_mut[oi] != 0u32 { last_mut[oi] = U32_MAX; }
+            oi = oi + 1u32;
+        }
     }
 
     let prev_len: Array<U32> = [];
@@ -628,7 +695,7 @@ fn pabs_init_tape(module: Words, fn_row: U32, tape: Words, abs_buf: Words, rels:
             if owner != 0 {
                 let oi = pabs_row_idx(owner);
                 if oi < base_rows {
-                    if last_mut[oi] < first_len[oi] {
+                    if last_mut[oi] < row {
                         pabs_rel_add(rels, PFACT_REL_EQ, row, PABS_LEN_KEY_BIT | owner, 0);
                     } else if prev_len[oi] != 0u32 && !pabs_arr_mutated_in_range(tape, prev_len[oi], row, owner, false) {
                         var crosses_loop = false;
@@ -1532,14 +1599,23 @@ fn pabs_assume_host_cond(tape: Words, cond_row: U32, truth: Bool, abs_buf: Words
                             var br_hit = 0u32;
                             var b0_preds = 0u32;
                             var b1_preds = 0u32;
+                            var pfalls = false;
                             var sc = TAPE_FIRST_ROW;
                             while sc < tape.length {
                                 let sop = tape[sc];
-                                if sop == OP_EDGE {
+                                if sop == OP_BLOCK {
+                                    if pfalls {
+                                        if sc == owner { own_preds = own_preds + 1u32; }
+                                        if sc == b0 { b0_preds = b0_preds + 1u32; }
+                                        if sc == b1 { b1_preds = b1_preds + 1u32; }
+                                    }
+                                    pfalls = true;
+                                } else if sop == OP_EDGE {
                                     let t = tape[sc + 2];
                                     if t == owner { own_preds = own_preds + 1u32; }
                                     if t == b0 { b0_preds = b0_preds + 1u32; }
                                     if t == b1 { b1_preds = b1_preds + 1u32; }
+                                    pfalls = false;
                                 } else if sop == OP_BRANCH {
                                     let y = tape[sc + 2];
                                     let n = tape[sc + 6];
@@ -1549,8 +1625,14 @@ fn pabs_assume_host_cond(tape: Words, cond_row: U32, truth: Bool, abs_buf: Words
                                     if y == b1 { b1_preds = b1_preds + 1u32; }
                                     if n == b1 { b1_preds = b1_preds + 1u32; }
                                     if (y == b0 && n == b1) || (y == b1 && n == b0) { br_hit = sc; }
+                                    pfalls = false;
+                                } else if sop == OP_RETURN || sop == OP_TRAP || sop == OP_UNREACHABLE {
+                                    pfalls = false;
                                 } else if sop == OP_MATCH_TABLE {
                                     own_preds = 99u32;
+                                    pfalls = false;
+                                } else {
+                                    pfalls = true;
                                 }
                                 sc = sc + TAPE_STRIDE;
                             }

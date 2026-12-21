@@ -68,6 +68,47 @@ fn peval_apply_binop_typed(op: U32, ty: U32, a: U64, b: U64) -> EvalValue {
     eval_ok(ev.kind, wrapped)
 }
 
+// Expand packed 2-word `raw_args` (transmitted call arguments) into full parameter-ordinal order
+// `out_args` using `omitted_parameters(module, callee)` (inserting 0 for trimmed unused params).
+// Preserves hidden `sret` arguments on aggregate-returning callees and fails closed on mismatch.
+fn peval_expand_call_args(module: Words, callee: U32, raw_args: Words, out_args: Words) -> Bool {
+    reset_words(out_args, 0);
+    let omitted = omitted_parameters(module, callee);
+    if omitted == 0u32 {
+        var i = 0u32;
+        while i < raw_args.length {
+            out_args.push(raw_args[i]);
+            i = i + 1u32;
+        }
+        return true;
+    }
+    let is_fs = has_module_info(module) && module[module_info(module) + MOD_INFO_FREESTANDING] != 0u32;
+    let has_sret = is_aggregate_repr(module, module[callee + MOD_FN_RETURN_TYPE]);
+    if is_fs && has_sret { return false; }
+    let arity = module[callee + MOD_FN_ARITY];
+    var ri = 0u32;
+    var ord = 0u32;
+    while ord < arity {
+        if ord < 32u32 && (omitted & (1u32 << ord)) != 0u32 {
+            out_args.push(0u32);
+            out_args.push(0u32);
+        } else {
+            if ri + 1u32 >= raw_args.length { return false; }
+            out_args.push(raw_args[ri]);
+            out_args.push(raw_args[ri + 1u32]);
+            ri = ri + 2u32;
+        }
+        ord = ord + 1u32;
+    }
+    if has_sret {
+        if ri + 1u32 >= raw_args.length { return false; }
+        out_args.push(raw_args[ri]);
+        out_args.push(raw_args[ri + 1u32]);
+        ri = ri + 2u32;
+    }
+    ri == raw_args.length
+}
+
 // Execute a sandbox-pure Dew function `entry_fn` concretely via the shared `eval_semantics.dew`
 // core with explicit flat call frames (zero host recursion), strict step fuel, and caller-provided
 // object heap `(obj_meta, obj_data)` so structs allocated in mini-tapes round-trip across `OP_CALL`.
@@ -119,11 +160,18 @@ local fn peval_run_fn_objs(
         let op0 = scratch_tape[r0];
         if op0 == OP_PARAM || op0 == OP_PARAM_U8 {
             let ord = scratch_tape[r0 + 1];
-            if (ord << 1) + 1 < arg_vals.length {
-                let vi = vbase0 + (pabs_row_idx(r0) << 1);
-                val_pool[vi] = if op0 == OP_PARAM_U8 { arg_vals[ord << 1] & 255u32 } else { arg_vals[ord << 1] };
-                val_pool[vi + 1] = if op0 == OP_PARAM_U8 { 0u32 } else { arg_vals[(ord << 1) + 1] };
+            if (ord << 1) + 1 >= arg_vals.length {
+                out_res[0] = PEVAL_UNSUPPORTED;
+                return;
             }
+            let vi = vbase0 + (pabs_row_idx(r0) << 1);
+            let raw_v = if op0 == OP_PARAM_U8 {
+                u32_pair(arg_vals[ord << 1] & 255u32, 0u32)
+            } else {
+                peval_wrap_same_width(scratch_tape[r0 + 6], u32_pair(arg_vals[ord << 1], arg_vals[(ord << 1) + 1]))
+            };
+            val_pool[vi] = u32_low(raw_v);
+            val_pool[vi + 1] = u32_high(raw_v);
         } else if op0 == OP_CONST {
             let vi = vbase0 + (pabs_row_idx(r0) << 1);
             val_pool[vi] = scratch_tape[r0 + 1];
@@ -622,16 +670,36 @@ local fn peval_run_fn_objs(
                 val_pool[cur_vi + 1] = 0;
                 continue;
             }
-            if svc == SVC_ARRAY_RESERVE && scratch_args.length >= 1 {
+            if svc == SVC_ARRAY_RESERVE && scratch_args.length >= 3 {
                 let arr_r = scratch_args[0];
-                if arr_r < TAPE_FIRST_ROW || arr_r >= tlen { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
+                let cap_r = scratch_args[1];
+                let str_r = scratch_args[2];
+                if arr_r < TAPE_FIRST_ROW || arr_r >= tlen || cap_r < TAPE_FIRST_ROW || cap_r >= tlen ||
+                    str_r < TAPE_FIRST_ROW || str_r >= tlen {
+                    out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return;
+                }
                 let ai = vbase + (pabs_row_idx(arr_r) << 1);
                 let ah = val_pool[ai];
                 if ah == 0 || ah > arr_meta.length / 3 || val_pool[ai + 1] != 0 {
                     out_res[0] = PEVAL_TRAP; out_res[3] = steps; return;
                 }
+                let mb = (ah - 1) * 3;
+                let is_u8_arr = (arr_meta[mb + 2] & U32_SIGN_BIT) != 0u32;
+                let cap_v = val_pool[vbase + (pabs_row_idx(cap_r) << 1)];
+                let str_raw = val_pool[vbase + (pabs_row_idx(str_r) << 1)];
+                let s = if str_raw == 0u32 { 1u32 } else { str_raw };
+                let need64 = u32_pair(cap_v, 0u32) * u32_pair(s, 0u32);
+                let max_units = if is_u8_arr { 4294967231u64 } else { 1073741823u64 };
+                if need64 > max_units {
+                    val_pool[cur_vi] = 0u32;
+                    val_pool[cur_vi + 1] = 0u32;
+                    continue;
+                }
+                if cap_v > 128u32 {
+                    out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return;
+                }
                 val_pool[cur_vi] = 1u32;
-                val_pool[cur_vi + 1] = 0;
+                val_pool[cur_vi + 1] = 0u32;
                 continue;
             }
             if svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8 {
@@ -668,6 +736,8 @@ local fn peval_run_fn_objs(
                 let doff = arr_meta[mb] + (len << 1);
                 arr_data[doff] = if is_u8_arr { val_pool[vi] & 255u32 } else { val_pool[vi] };
                 arr_data[doff + 1] = if is_32_svc || is_u8_arr { 0u32 } else { val_pool[vi + 1] };
+                val_pool[cur_vi] = len;
+                val_pool[cur_vi + 1] = 0u32;
                 arr_meta[mb + 1] = len + 1;
                 continue;
             }
@@ -758,21 +828,57 @@ local fn peval_run_fn_objs(
             let _ = copy_code_words(&tape_pool, ctbase, &scratch_tape, 0, scratch_tape.length);
             let cvbase = val_pool.length;
             append_zero_words(&val_pool, (pabs_row_idx(scratch_tape.length) + 1) << 1);
-            let nargs = scratch_args.length;
+            let c_arity = module[callee + MOD_FN_ARITY];
+            let c_omitted = omitted_parameters(module, callee);
+            let exp_rows: Array<U32> = [];
+            if c_omitted == 0u32 {
+                var si = 0u32;
+                while si < scratch_args.length {
+                    exp_rows.push(scratch_args[si]);
+                    si = si + 1u32;
+                }
+            } else {
+                let c_fs = has_module_info(module) && module[module_info(module) + MOD_INFO_FREESTANDING] != 0u32;
+                let c_sret = is_aggregate_repr(module, module[callee + MOD_FN_RETURN_TYPE]);
+                if c_fs && c_sret { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
+                var s_idx = 0u32;
+                var p_ord = 0u32;
+                while p_ord < c_arity {
+                    if p_ord < 32u32 && (c_omitted & (1u32 << p_ord)) != 0u32 {
+                        exp_rows.push(0u32);
+                    } else {
+                        if s_idx >= scratch_args.length { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
+                        exp_rows.push(scratch_args[s_idx]);
+                        s_idx = s_idx + 1u32;
+                    }
+                    p_ord = p_ord + 1u32;
+                }
+                if c_sret {
+                    if s_idx >= scratch_args.length { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
+                    exp_rows.push(scratch_args[s_idx]);
+                    s_idx = s_idx + 1u32;
+                }
+                if s_idx != scratch_args.length { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
+            }
             var cr = TAPE_FIRST_ROW;
             while cr < scratch_tape.length {
                 let cop = scratch_tape[cr];
                 if cop == OP_PARAM || cop == OP_PARAM_U8 {
                     let ord = scratch_tape[cr + 1];
-                    if ord >= nargs { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
-                    let caller_arg_row = scratch_args[ord];
+                    if ord >= exp_rows.length { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
+                    let caller_arg_row = exp_rows[ord];
                     if caller_arg_row < TAPE_FIRST_ROW || caller_arg_row >= tlen {
                         out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return;
                     }
                     let cai = vbase + (pabs_row_idx(caller_arg_row) << 1);
                     let cvi = cvbase + (pabs_row_idx(cr) << 1);
-                    val_pool[cvi] = if cop == OP_PARAM_U8 { val_pool[cai] & 255u32 } else { val_pool[cai] };
-                    val_pool[cvi + 1] = if cop == OP_PARAM_U8 { 0u32 } else { val_pool[cai + 1] };
+                    let wrapped = if cop == OP_PARAM_U8 {
+                        u32_pair(val_pool[cai] & 255u32, 0u32)
+                    } else {
+                        peval_wrap_same_width(scratch_tape[cr + 6], u32_pair(val_pool[cai], val_pool[cai + 1]))
+                    };
+                    val_pool[cvi] = u32_low(wrapped);
+                    val_pool[cvi + 1] = u32_high(wrapped);
                 } else if cop == OP_CONST {
                     let cvi = cvbase + (pabs_row_idx(cr) << 1);
                     val_pool[cvi] = scratch_tape[cr + 1];
@@ -894,10 +1000,14 @@ fn peval_host_prefix_to(
         let vi = pabs_row_idx(r0) << 1;
         if op0 == OP_PARAM || op0 == OP_PARAM_U8 {
             let ord = tape[r0 + 1];
-            if (ord << 1) + 1 < param_vals.length {
-                out_vals[vi] = if op0 == OP_PARAM_U8 { param_vals[ord << 1] & 255u32 } else { param_vals[ord << 1] };
-                out_vals[vi + 1] = if op0 == OP_PARAM_U8 { 0u32 } else { param_vals[(ord << 1) + 1] };
-            }
+            if (ord << 1) + 1 >= param_vals.length { return PEVAL_UNSUPPORTED; }
+            let raw_v = if op0 == OP_PARAM_U8 {
+                u32_pair(param_vals[ord << 1] & 255u32, 0u32)
+            } else {
+                peval_wrap_same_width(tape[r0 + 6], u32_pair(param_vals[ord << 1], param_vals[(ord << 1) + 1]))
+            };
+            out_vals[vi] = u32_low(raw_v);
+            out_vals[vi + 1] = u32_high(raw_v);
         } else if op0 == OP_CONST {
             out_vals[vi] = tape[r0 + 1];
             out_vals[vi + 1] = tape[r0 + 2];
@@ -906,6 +1016,16 @@ fn peval_host_prefix_to(
     }
 
     let stop_pc = if anchor >= TAPE_FIRST_ROW && anchor <= tape.length { anchor } else { tape.length };
+    // C2: Reject if any backward edge/branch after `stop_pc` can re-enter `<= stop_pc` (anchor inside a loop!).
+    var back_r = stop_pc;
+    while back_r + TAPE_STRIDE <= tape.length {
+        let bop = tape[back_r];
+        if bop == OP_EDGE && tape[back_r + 2] <= stop_pc { return PEVAL_UNSUPPORTED; }
+        if bop == OP_BRANCH && (tape[back_r + 2] <= stop_pc || tape[back_r + 6] <= stop_pc) {
+            return PEVAL_UNSUPPORTED;
+        }
+        back_r = back_r + TAPE_STRIDE;
+    }
     var pc = TAPE_FIRST_ROW;
     var steps = 0u32;
     let limit = if fuel == 0 { 2048u32 } else { fuel };
@@ -1086,7 +1206,9 @@ fn peval_host_prefix_to(
                 ls = ls + 1;
             }
             if lk != 0u32 { return PEVAL_UNSUPPORTED; }
-            peval_run_fn(module, callee, &call_args, limit, &call_res);
+            let exp_args: Array<U32> = [];
+            if !peval_expand_call_args(module, callee, &call_args, &exp_args) { return PEVAL_UNSUPPORTED; }
+            peval_run_fn(module, callee, &exp_args, limit, &call_res);
             if call_res[0] != PEVAL_OK { return call_res[0]; }
             if steps + call_res[3] > limit { return PEVAL_FUEL; }
             steps = steps + call_res[3];
@@ -1399,7 +1521,12 @@ fn peval_mini_with_host(
                 call_args.push(pa[0]);
                 call_args.push(pa[1]);
             }
-            peval_run_fn_objs(module, u32_pair(callee, fuel), &call_args, &obj_meta, &obj_data, &call_res);
+            let exp_args: Array<U32> = [];
+            if !peval_expand_call_args(module, callee, &call_args, &exp_args) {
+                out_res[0] = PEVAL_UNSUPPORTED;
+                return;
+            }
+            peval_run_fn_objs(module, u32_pair(callee, fuel), &exp_args, &obj_meta, &obj_data, &call_res);
             if call_res[0] != PEVAL_OK {
                 out_res[0] = call_res[0];
                 return;
