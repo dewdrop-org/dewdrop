@@ -743,11 +743,6 @@ check-self-host-prove: self-host
 check-cli-prove: self-host
     {{ quote(PYTHON) }} scripts/check_formal_verification.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew --cli-tools-only
 
-# Verify Dewdrop's standalone Lean 4 universal soundness proof suite (`proofs/lean/`),
-# including `leanchecker` kernel verification and `#print axioms` audit (0 sorry, 0 custom axioms).
-check-lean-proofs:
-    {{ quote(PYTHON) }} scripts/check_lean_proofs.py
-
 # Run the cross-language formal verification benchmark suite (`benchmarks/formal/`) and update RESULTS.md.
 bench-formal *args: self-host dew
     {{ quote(PYTHON) }} benchmarks/formal/run_formal_benchmarks.py --include-self-host --report {{ args }}

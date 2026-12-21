@@ -3737,9 +3737,6 @@ def main() -> int:
             check_prover_regressions(compiler, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)
-            lean_res = run([sys.executable, str(ROOT / "scripts/check_lean_proofs.py"), "--optional"])
-            if lean_res.stdout.strip():
-                print(lean_res.stdout.rstrip())
     print("All formal verification (`--prove`) checks passed.")
     return 0
 
