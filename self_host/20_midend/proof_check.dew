@@ -23,6 +23,9 @@ const PCHK_ERR_BAD_INDUCT: U32 = 13
 const PCHK_ERR_BAD_MEASURE: U32 = 14
 const PCHK_ERR_MALFORMED_FACT: U32 = 15
 const PCHK_ERR_BAD_BRANCH: U32 = 16
+const PCHK_ERR_BAD_CALL: U32 = 17
+
+const PCHK_CONTRACT_STRIDE: U32 = 8 // [callee_id, arity, fk, tgt, aux, lo, hi, flags]
 
 local const PCHK_MAX_STEPS: U32 = 65536
 
@@ -312,6 +315,213 @@ fn pchk_arr_len_owner(tape: Words, row: U32) -> U32 {
     if !pchk_row_valid(tape, al) || tape[al] != OP_ARG_LINK { return 0u32; }
     let arr = tape[al + 1];
     if pchk_row_valid(tape, arr) { arr } else { 0u32 }
+}
+
+// Fail-closed kernel check: returns true if ANY instruction in `[start_row .. end_row)` may grow OR shrink an array length.
+local fn pchk_arr_mutated_in_range(tape: Words, start_row: U32, end_row: U32) -> Bool {
+    if start_row >= end_row || end_row > tape.length { return false; }
+    var r = start_row;
+    while r < end_row && r + TAPE_STRIDE <= tape.length {
+        let op = tape[r];
+        if op == OP_CALL_INDIRECT || op == OP_OBJECT_REPLACE || op == OP_OBJECT_REGION {
+            return true;
+        }
+        if op == OP_OBJECT_STORE {
+            let vr = tape[r + 2];
+            if !pchk_row_valid(tape, vr) || !pchk_is_scalar_ty(tape[vr + 6]) { return true; }
+        } else if op == OP_RUNTIME_CALL {
+            let svc = tape[r + 1] & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_TRUNCATE || svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+                svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64 || svc == SVC_ARRAY_PUSH_WORDS {
+                return true;
+            }
+        } else if op == OP_CALL {
+            var link = tape[r + 2];
+            var steps = 0u32;
+            while link != 0u32 && steps < 40u32 {
+                if !pchk_row_valid(tape, link) || tape[link] != OP_ARG_LINK { return true; }
+                let av = tape[link + 1];
+                if !pchk_row_valid(tape, av) || !pchk_is_scalar_ty(tape[av + 6]) { return true; }
+                link = tape[link + 2];
+                steps = steps + 1u32;
+            }
+            if link != 0u32 { return true; }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    false
+}
+
+local fn pchk_call_mentions_obj(tape: Words, call_row: U32, obj_row: U32) -> Bool {
+    var link = tape[call_row + 2];
+    var steps = 0u32;
+    while link != 0u32 && steps < 40u32 {
+        if !pchk_row_valid(tape, link) || tape[link] != OP_ARG_LINK { return true; }
+        if tape[link + 1] == obj_row { return true; }
+        link = tape[link + 2];
+        steps = steps + 1u32;
+    }
+    link != 0u32
+}
+
+local fn pchk_obj_mutated_in_range(tape: Words, start_row: U32, end_row: U32, obj_row: U32) -> Bool {
+    if start_row >= end_row || end_row > tape.length { return false; }
+    var r = start_row;
+    while r < end_row && r + TAPE_STRIDE <= tape.length {
+        let op = tape[r];
+        if op == OP_CALL_INDIRECT { return true; }
+        if op == OP_CALL && pchk_call_mentions_obj(tape, r, obj_row) { return true; }
+        if (op == OP_OBJECT_STORE || op == OP_OBJECT_REPLACE || op == OP_OBJECT_REGION) &&
+            tape[r + 1] == obj_row {
+            return true;
+        }
+        r = r + TAPE_STRIDE;
+    }
+    false
+}
+
+// Kernel-verified `K_CORE` `PF_IMPORT_CALL_FACT` against `tape[call_row]` (`OP_CALL`) and
+// the callee's verified `PFACT_SCOPE_RETURN` contract in `pside[contract_off..]`.
+// `a1 = call_row`, `a2 = contract_idx`.
+local fn pchk_valid_import_call_fact(
+    fact_table: Words,
+    tape: Words,
+    pside: Words,
+    blk_cfg: Words,
+    a1_a2: U64,
+    dst: U32
+) -> Bool {
+    let call_row = u32_low(a1_a2);
+    let cidx = u32_high(a1_a2);
+    if !pchk_row_valid(tape, call_row) || tape[call_row] != OP_CALL { return false; }
+    if pside.length < PSIDE_HDR_WORDS || pside[3] == 0u32 { return false; }
+    let coff = pside[3];
+    if cidx >= 65536u32 { return false; }
+    let cbase = coff + cidx * PCHK_CONTRACT_STRIDE;
+    if cbase + PCHK_CONTRACT_STRIDE > pside.length { return false; }
+    let c_callee = pside[cbase];
+    let c_arity = pside[cbase + 1u32];
+    let c_fk = pside[cbase + 2u32];
+    let c_tgt = pside[cbase + 3u32];
+    let c_aux = pside[cbase + 4u32];
+    let c_lo = pside[cbase + 5u32];
+    let c_hi = pside[cbase + 6u32];
+    let c_fl = pside[cbase + 7u32];
+    if tape[call_row + 1] != c_callee || (c_fl & PFACT_SCOPE_RETURN) == 0u32 { return false; }
+
+    let db = pchk_fact_base(dst);
+    let dk = fact_table[db];
+    let dt = fact_table[db + 1];
+    let daux = fact_table[db + 2];
+    let dlo = fact_table[db + 3];
+    let dhi = fact_table[db + 4];
+    let dfl = fact_table[db + 5];
+
+    // Case A: Scalar return interval (`PFACT_UINTERVAL` or `PFACT_SINTERVAL`) onto `call_row`.
+    if (c_fk == PFACT_UINTERVAL || c_fk == PFACT_SINTERVAL) && dk == c_fk {
+        if dt != call_row || daux != 0u32 || dfl != 0u32 { return false; }
+        let rty = tape[call_row + 6];
+        let kind = eval_kind_from_ty(rty);
+        if !eval_is_int_kind(kind) && kind != 1u32 { return false; }
+        if kind == 5u32 || kind == 6u32 { return false; }
+        if dk == PFACT_UINTERVAL {
+            if eval_is_signed_kind(kind) { return false; }
+            return c_lo <= c_hi && dlo <= c_lo && dhi >= c_hi && dlo <= dhi;
+        }
+        if !eval_is_signed_kind(kind) { return false; }
+        let bclo = c_lo ^ U32_SIGN_BIT;
+        let bchi = c_hi ^ U32_SIGN_BIT;
+        let bdlo = dlo ^ U32_SIGN_BIT;
+        let bdhi = dhi ^ U32_SIGN_BIT;
+        return bclo <= bchi && bdlo <= bclo && bdhi >= bchi && bdlo <= bdhi;
+    }
+
+    // Case B: Conditional enum return payload (`PFACT_TAG_IDX_LT_LEN` -> `PFACT_IDX_LT_LEN(pay_row, arr_row, tag_blk)`).
+    if c_fk == PFACT_TAG_IDX_LT_LEN && dk == PFACT_IDX_LT_LEN {
+        if dfl != PFACT_SCOPE_ROW || dhi != 0u32 { return false; }
+        let want_tag = c_tgt;
+        let pay_off = c_aux;
+        let arr_ord = c_lo;
+        let tag_blk = dlo;
+        let pay_row = dt;
+        let arr_row = daux;
+        if pay_off == 0u32 || arr_ord >= c_arity { return false; }
+        if !pchk_row_valid(tape, tag_blk) || tape[tag_blk] != OP_BLOCK { return false; }
+        if !pchk_row_valid(tape, pay_row) || pay_row <= tag_blk { return false; }
+        if pchk_enclosing_blk(tape, pay_row) != tag_blk { return false; }
+
+        // Extract `OP_ARG_LINK` arguments of `call_row`: must match `c_arity + 1` (last arg = sret_obj).
+        let args: Array<U32> = [];
+        var lk = tape[call_row + 2];
+        var st = 0u32;
+        while lk != 0u32 && st < 40u32 {
+            if !pchk_row_valid(tape, lk) || tape[lk] != OP_ARG_LINK { return false; }
+            args.push(tape[lk + 1]);
+            lk = tape[lk + 2];
+            st = st + 1u32;
+        }
+        if lk != 0u32 || args.length != c_arity + 1u32 { return false; }
+        if args[arr_ord] != arr_row { return false; }
+        let sret_obj = args[c_arity];
+        if !pchk_row_valid(tape, sret_obj) { return false; }
+
+        // Verify `pay_row` loads `pay_off` from `sret_obj` inside `tag_blk`.
+        let pop = tape[pay_row];
+        if (pop != OP_OBJECT_LOAD && pop != OP_DEFERRED_LOAD) ||
+            tape[pay_row + 1] != sret_obj || tape[pay_row + 2] != pay_off {
+            return false;
+        }
+
+        // Verify `tag_blk` has unique predecessor `br_row` (`OP_BRANCH`, `call_row < br_row < tag_blk`)
+        // in the same block as `call_row`, testing `tag_load == want_tag` (or `!= want_tag` / `EQZ`).
+        let tbi = (tag_blk / TAPE_STRIDE) * 2u32;
+        if tbi + 1u32 >= blk_cfg.length || blk_cfg[tbi] != 1u32 { return false; }
+        let br_row = blk_cfg[tbi + 1u32];
+        if !pchk_row_valid(tape, br_row) || tape[br_row] != OP_BRANCH || br_row <= call_row || br_row >= tag_blk {
+            return false;
+        }
+        if pchk_enclosing_blk(tape, br_row) != pchk_enclosing_blk(tape, call_row) { return false; }
+        let yes_blk = tape[br_row + 2];
+        let no_blk = tape[br_row + 6];
+        if yes_blk == no_blk || (tag_blk != yes_blk && tag_blk != no_blk) { return false; }
+        let want_yes = tag_blk == yes_blk;
+        let cr = tape[br_row + 1];
+        if !pchk_row_valid(tape, cr) || cr <= call_row || cr >= br_row { return false; }
+        let cop = tape[cr];
+        var tag_load = 0u32;
+        if cop == OP_I32_EQZ {
+            if !want_yes || want_tag != 0u32 { return false; }
+            tag_load = tape[cr + 1];
+        } else if cop == OP_I32_EQ || cop == OP_I32_NE {
+            let need_yes = cop == OP_I32_EQ;
+            if want_yes != need_yes { return false; }
+            let ca = tape[cr + 1];
+            let cb = tape[cr + 2];
+            if pchk_row_valid(tape, cb) && tape[cb] == OP_CONST && tape[cb + 2] == 0u32 && tape[cb + 1] == want_tag {
+                tag_load = ca;
+            } else if pchk_row_valid(tape, ca) && tape[ca] == OP_CONST && tape[ca + 2] == 0u32 && tape[ca + 1] == want_tag {
+                tag_load = cb;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        if !pchk_row_valid(tape, tag_load) || tag_load <= call_row || tag_load >= cr { return false; }
+        let tlop = tape[tag_load];
+        if (tlop != OP_OBJECT_LOAD && tlop != OP_DEFERRED_LOAD) ||
+            tape[tag_load + 1] != sret_obj || tape[tag_load + 2] != 0u32 {
+            return false;
+        }
+        // Reject ANY mutation of `sret_obj` or shrink of `arr_row` between call -> branch -> payload load!
+        if pchk_obj_mutated_in_range(tape, call_row + TAPE_STRIDE, br_row, sret_obj) { return false; }
+        if pchk_obj_mutated_in_range(tape, tag_blk + TAPE_STRIDE, pay_row, sret_obj) { return false; }
+        if pchk_arr_shrunk_in_range(tape, call_row + TAPE_STRIDE, br_row) { return false; }
+        if pchk_arr_shrunk_in_range(tape, tag_blk + TAPE_STRIDE, pay_row) { return false; }
+        return true;
+    }
+
+    false
 }
 
 // Fail-closed kernel check: returns true if ANY instruction in `[start_row .. end_row)` may shrink/mutate an array length.
@@ -835,7 +1045,7 @@ local fn pchk_valid_loop_induct(fact_table: Words, a1: U32, a2: U32, dst: U32) -
         fact_table[bd + 3] == 2u32 &&
         fact_table[b1 + 4] == 0u32 &&
         fact_table[b2 + 4] == 0u32 &&
-        fact_table[bd + 4] == 0u32
+        fact_table[bd + 4] <= 1u32
 }
 
 local fn pchk_valid_measure_dec(fact_table: Words, a1: U32, a2: U32, dst: U32) -> Bool {
@@ -857,7 +1067,462 @@ local fn pchk_valid_measure_dec(fact_table: Words, a1: U32, a2: U32, dst: U32) -
         fact_table[bd + 3] == 2u32 &&
         fact_table[b1 + 4] == 0u32 &&
         fact_table[b2 + 4] == 0u32 &&
-        fact_table[bd + 4] == 0u32
+        fact_table[bd + 4] <= 1u32
+}
+
+// Collect all preheader (`e < hdr`) and backedge (`e > hdr`) `OP_EDGE` rows targeting `hdr`.
+// Fails closed if `hdr` is not an `OP_BLOCK`, has fallthrough, has an `OP_BRANCH` targeting `hdr`,
+// or if `tape` contains `OP_MATCH_TABLE`.
+local fn pchk_loop_collect_edges(tape: Words, hdr: U32, out_pre: Words, out_back: Words) -> Bool {
+    if !pchk_row_valid(tape, hdr) || tape[hdr] != OP_BLOCK { return false; }
+    var r = TAPE_FIRST_ROW;
+    var prev_falls = false;
+    while r + TAPE_STRIDE <= tape.length {
+        let op = tape[r];
+        if op == OP_BLOCK {
+            if r == hdr && prev_falls { return false; }
+            prev_falls = true;
+        } else if op == OP_EDGE {
+            if tape[r + 2] == hdr {
+                if r < hdr { out_pre.push(r); }
+                else if r > hdr { out_back.push(r); }
+                else { return false; }
+            }
+            prev_falls = false;
+        } else if op == OP_BRANCH {
+            if tape[r + 2] == hdr || tape[r + 6] == hdr { return false; }
+            prev_falls = false;
+        } else if op == OP_MATCH_TABLE {
+            return false;
+        } else if op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE {
+            prev_falls = false;
+        } else {
+            prev_falls = true;
+        }
+        r = r + TAPE_STRIDE;
+    }
+    out_pre.length != 0u32 && out_back.length != 0u32
+}
+
+// Return unique `src` value moved to `phi_row` along `edge_row`, or `0u32` on missing/duplicate/bad move.
+local fn pchk_edge_phi_src(tape: Words, edge_row: U32, phi_row: U32) -> U32 {
+    var mv = tape[edge_row + 3];
+    var steps = 0u32;
+    var found = 0u32;
+    while mv != 0u32 && steps < 64u32 {
+        if !pchk_row_valid(tape, mv) || tape[mv] != OP_EDGE_MOVE || tape[mv + 4] != edge_row { return 0u32; }
+        if tape[mv + 6] == phi_row {
+            if found != 0u32 { return 0u32; }
+            found = tape[mv + 1];
+            if !pchk_row_valid(tape, found) { return 0u32; }
+        }
+        mv = tape[mv + 2];
+        steps = steps + 1u32;
+    }
+    if mv != 0u32 { return 0u32; }
+    found
+}
+
+// Check if a block `blk` exits loop `[hdr..lb]` immediately (either outside `[hdr..lb]`, or an
+// exit stub block containing only an `OP_EDGE` jumping strictly outside `[hdr..lb]`).
+local fn pchk_loop_arm_exits(tape: Words, hdr: U32, lb: U32, blk: U32) -> Bool {
+    if blk < hdr || blk > lb { return true; }
+    if blk == hdr || !pchk_row_valid(tape, blk) || tape[blk] != OP_BLOCK { return false; }
+    var r = blk + TAPE_STRIDE;
+    while r + TAPE_STRIDE <= tape.length && r <= lb {
+        let op = tape[r];
+        if op == OP_EDGE {
+            let tgt = tape[r + 2];
+            return tgt < hdr || tgt > lb;
+        }
+        if op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE { return true; }
+        if op == OP_EDGE_MOVE || op == OP_CONST || op == OP_DEBUG || op == OP_TOMBSTONE || op == OP_BINDING {
+            r = r + TAPE_STRIDE;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+// Check whether `lim_a` and `lim_b` represent the same loop-invariant value (exact row, equal U32 const,
+// or `SVC_ARRAY_LEN*` of the same array when array length is unmutated across `[hdr..lb]`).
+local fn pchk_same_loop_lim(tape: Words, hdr_lb: U64, row_a: U32, const_a: U64, row_b: U32) -> Bool {
+    let hdr = u32_low(hdr_lb);
+    let lb = u32_high(hdr_lb);
+    let is_ca = u32_low(const_a) != 0u32;
+    let ca = u32_high(const_a);
+    if !pchk_row_valid(tape, row_b) { return false; }
+    if !is_ca && row_a == row_b { return true; }
+    if is_ca && tape[row_b] == OP_CONST && tape[row_b + 2] == 0u32 && tape[row_b + 1] == ca { return true; }
+    if !is_ca {
+        let oa = pchk_arr_len_owner(tape, row_a);
+        let ob = pchk_arr_len_owner(tape, row_b);
+        if oa != 0u32 && oa == ob && !pchk_arr_mutated_in_range(tape, hdr, lb + TAPE_STRIDE) {
+            return true;
+        }
+    }
+    false
+}
+
+// Find the unique loop-entry `OP_BRANCH` inside `hdr` (before any other `OP_BLOCK`). Returns 0 if absent.
+local fn pchk_find_hdr_branch(tape: Words, hdr: U32, lb: U32) -> U32 {
+    var r = hdr + TAPE_STRIDE;
+    while r + TAPE_STRIDE <= tape.length && r <= lb {
+        let op = tape[r];
+        if op == OP_BRANCH { return r; }
+        if op == OP_BLOCK || op == OP_EDGE || op == OP_RETURN || op == OP_TRAP || op == OP_MATCH_TABLE {
+            return 0u32;
+        }
+        r = r + TAPE_STRIDE;
+    }
+    0u32
+}
+
+// True iff `hdr`'s entry branch proves `phi_row < lim` on loop body entry (false arm exits `[hdr..lb]`).
+local fn pchk_loop_hdr_guards_lt(
+    tape: Words,
+    hdr_lb: U64,
+    phi_row: U32,
+    lim_row: U32,
+    lim_const: U64
+) -> Bool {
+    let hdr = u32_low(hdr_lb);
+    let lb = u32_high(hdr_lb);
+    let br = pchk_find_hdr_branch(tape, hdr, lb);
+    if br == 0u32 { return false; }
+    let yes_b = tape[br + 2];
+    let no_b = tape[br + 6];
+    let yes_exits = pchk_loop_arm_exits(tape, hdr, lb, yes_b);
+    let no_exits = pchk_loop_arm_exits(tape, hdr, lb, no_b);
+    if yes_exits == no_exits { return false; }
+    let need_true = no_exits;
+    let cr = tape[br + 1];
+    if !pchk_row_valid(tape, cr) || cr >= br { return false; }
+    let raw_op = tape[cr];
+    if raw_op < OP_I32_EQ || raw_op > OP_I32_GE_U || tape[cr + 6] != TY_BOOL { return false; }
+    let op = if need_true { raw_op } else { pchk_negate_cmp_op(raw_op) };
+    let ra = tape[cr + 1];
+    let rb = tape[cr + 2];
+    if op == OP_I32_LT_U && ra == phi_row && pchk_same_loop_lim(tape, hdr_lb, lim_row, lim_const, rb) {
+        return true;
+    }
+    if op == OP_I32_GT_U && rb == phi_row && pchk_same_loop_lim(tape, hdr_lb, lim_row, lim_const, ra) {
+        return true;
+    }
+    false
+}
+
+// True iff `hdr`'s entry branch proves `phi_row >= min_k` (`min_k >= 1`) on loop body entry.
+local fn pchk_loop_hdr_guards_ge_const(tape: Words, hdr: U32, lb: U32, phi_row: U32, min_k: U32) -> Bool {
+    if min_k == 0u32 { return true; }
+    let br = pchk_find_hdr_branch(tape, hdr, lb);
+    if br == 0u32 { return false; }
+    let yes_exits = pchk_loop_arm_exits(tape, hdr, lb, tape[br + 2]);
+    let no_exits = pchk_loop_arm_exits(tape, hdr, lb, tape[br + 6]);
+    if yes_exits == no_exits { return false; }
+    let need_true = no_exits;
+    let cr = tape[br + 1];
+    if !pchk_row_valid(tape, cr) || cr >= br { return false; }
+    let raw_op = tape[cr];
+    if raw_op < OP_I32_EQ || raw_op > OP_I32_GE_U || tape[cr + 6] != TY_BOOL { return false; }
+    let op = if need_true { raw_op } else { pchk_negate_cmp_op(raw_op) };
+    let ra = tape[cr + 1];
+    let rb = tape[cr + 2];
+    var cop = op;
+    var c_row = 0u32;
+    if ra == phi_row && pchk_row_valid(tape, rb) && tape[rb] == OP_CONST && tape[rb + 2] == 0u32 {
+        c_row = rb;
+    } else if rb == phi_row && pchk_row_valid(tape, ra) && tape[ra] == OP_CONST && tape[ra + 2] == 0u32 {
+        cop = pchk_flip_cmp_op(op);
+        c_row = ra;
+    } else {
+        return false;
+    }
+    let cv = tape[c_row + 1];
+    if cop == OP_I32_GE_U { return cv >= min_k; }
+    if cop == OP_I32_GT_U { return cv < U32_MAX && cv + 1u32 >= min_k; }
+    if cop == OP_I32_NE { return min_k == 1u32 && cv == 0u32; }
+    false
+}
+
+// Resolve a loop-invariant operand in `pside[rec]`'s mini-tape (either host row, param, const, or `SVC_ARRAY_LEN*`).
+// Writes `[row_or_0, is_const, cval, arr_owner_or_0]` into `out`. Returns true iff loop-invariant over `[hdr..lb]`.
+local fn pchk_resolve_loop_lim(
+    tape: Words,
+    pside: Words,
+    rec: U32,
+    opnd: U32,
+    hdr_lb: U64,
+    out: Words
+) -> Bool {
+    let hdr = u32_low(hdr_lb);
+    let lb = u32_high(hdr_lb);
+    let mlen = pside[rec + 6];
+    let mbase = rec + PSIDE_REC_STRIDE;
+    let kv: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let rk = pchk_resolve_mini_opnd(tape, pside, rec, opnd, 0u32, &kv);
+    if rk == 2u32 {
+        if kv[1] != TY_U32 && kv[1] != TY_USIZE32 { return false; }
+        out[0] = 0u32; out[1] = 1u32; out[2] = kv[3]; out[3] = 0u32;
+        return true;
+    }
+    if rk == 1u32 {
+        let hr = kv[0];
+        if kv[1] != TY_U32 && kv[1] != TY_USIZE32 { return false; }
+        if kv[2] == 1u32 {
+            out[0] = hr; out[1] = 1u32; out[2] = kv[3]; out[3] = 0u32;
+            return true;
+        }
+        let own = pchk_arr_len_owner(tape, hr);
+        if own != 0u32 {
+            if pchk_arr_mutated_in_range(tape, hdr, lb + TAPE_STRIDE) { return false; }
+            out[0] = hr; out[1] = 0u32; out[2] = 0u32; out[3] = own;
+            return true;
+        }
+        if hr < hdr {
+            out[0] = hr; out[1] = 0u32; out[2] = 0u32; out[3] = 0u32;
+            return true;
+        }
+        return false;
+    }
+    // Also handle mini-tape `OP_RUNTIME_CALL(SVC_ARRAY_LEN*, arr_param_or_row)`.
+    if (opnd & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG {
+        let mo = opnd & PSIDE_VAL_MASK;
+        if mo + TAPE_STRIDE <= mlen && (mo % TAPE_STRIDE) == 0u32 {
+            let mr = mbase + mo;
+            if pside[mr] == OP_RUNTIME_CALL {
+                let svc = pside[mr + 1] & RUNTIME_SVC_MASK;
+                if svc == SVC_ARRAY_LEN32 || svc == SVC_VIEW_LEN32 {
+                    let al = pside[mr + 2];
+                    if (al & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG {
+                        let ao = al & PSIDE_VAL_MASK;
+                        if ao + TAPE_STRIDE <= mlen && (ao % TAPE_STRIDE) == 0u32 &&
+                            pside[mbase + ao] == OP_ARG_LINK {
+                            let akv: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+                            if pchk_resolve_mini_opnd(tape, pside, rec, pside[mbase + ao + 1], 0u32, &akv) == 1u32 {
+                                let arr_r = akv[0];
+                                if pchk_arr_mutated_in_range(tape, hdr, lb + TAPE_STRIDE) { return false; }
+                                // Find a host `SVC_ARRAY_LEN*(arr_r)` row in `tape` to anchor `out[0]`
+                                var lr = TAPE_FIRST_ROW;
+                                while lr + TAPE_STRIDE <= tape.length {
+                                    if pchk_arr_len_owner(tape, lr) == arr_r {
+                                        out[0] = lr; out[1] = 0u32; out[2] = 0u32; out[3] = arr_r;
+                                        return true;
+                                    }
+                                    lr = lr + TAPE_STRIDE;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// Kernel-verified `K_CORE` `PF_LOOP_INDUCT` directly against `tape` and `pside[ob_recs[ob_id]]` (`POB_INVARIANT`).
+// Verifies unsigned 32-bit `phi <= lim` across ALL preheader edges (base case) and ALL backedges (inductive step).
+local fn pchk_valid_kcore_loop_induct(
+    fact_table: Words,
+    tape: Words,
+    pside: Words,
+    ob_recs: Words,
+    dst: U32
+) -> Bool {
+    if ob_recs.length == 0u32 { return false; }
+    let bd = pchk_fact_base(dst);
+    let hdr = fact_table[bd + 1];
+    let ob_id = fact_table[bd + 2];
+    if ob_id >= ob_recs.length { return false; }
+    let rec = ob_recs[ob_id];
+    if pside[rec] != hdr || pside[rec + 1] != POB_INVARIANT { return false; }
+
+    let pre_edges: Array<U32> = [];
+    let back_edges: Array<U32> = [];
+    if !pchk_loop_collect_edges(tape, hdr, &pre_edges, &back_edges) { return false; }
+    let lb = back_edges[back_edges.length - 1u32];
+    let hdr_lb = u32_pair(hdr, lb);
+
+    let mlen = pside[rec + 6];
+    let mbase = rec + PSIDE_REC_STRIDE;
+    let cond = pside[rec + 4];
+    if (cond & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG { return false; }
+    let co = cond & PSIDE_VAL_MASK;
+    if co + TAPE_STRIDE > mlen || (co % TAPE_STRIDE) != 0u32 { return false; }
+    let mr = mbase + co;
+    let mop = pside[mr];
+    if (mop != OP_I32_LE_U && mop != OP_I32_GE_U) || pside[mr + 6] != TY_BOOL { return false; }
+    // Ensure straight-line safe mini-tape (allow `OP_RUNTIME_CALL` only for `SVC_ARRAY_LEN*` + `OP_ARG_LINK`).
+    var sc = 0u32;
+    while sc + TAPE_STRIDE <= mlen {
+        let rop = pside[mbase + sc];
+        let ok_op = pchk_mini_op_allowed_straight(rop) || rop == OP_ARG_LINK ||
+            (rop == OP_RUNTIME_CALL &&
+             ((pside[mbase + sc + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_LEN32 ||
+              (pside[mbase + sc + 1] & RUNTIME_SVC_MASK) == SVC_VIEW_LEN32));
+        if !ok_op { return false; }
+        sc = sc + TAPE_STRIDE;
+    }
+    let lhs_opnd = if mop == OP_I32_LE_U { pside[mr + 1] } else { pside[mr + 2] };
+    let rhs_opnd = if mop == OP_I32_LE_U { pside[mr + 2] } else { pside[mr + 1] };
+    let phi_kv: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    if pchk_resolve_mini_opnd(tape, pside, rec, lhs_opnd, 0u32, &phi_kv) != 1u32 { return false; }
+    let phi_row = phi_kv[0];
+    if tape[phi_row] != OP_PHI || tape[phi_row + 2] != hdr { return false; }
+    if phi_kv[1] != TY_U32 && phi_kv[1] != TY_USIZE32 { return false; }
+
+    let lim: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    if !pchk_resolve_loop_lim(tape, pside, rec, rhs_opnd, hdr_lb, &lim) { return false; }
+    let lim_const = u32_pair(lim[1], lim[2]);
+
+    // Base case: verify `init_v <= lim` on EVERY preheader edge `e_pre < hdr`.
+    var pi = 0u32;
+    while pi < pre_edges.length {
+        let iv = pchk_edge_phi_src(tape, pre_edges[pi], phi_row);
+        if iv == 0u32 { return false; }
+        var base_ok = false;
+        if tape[iv] == OP_CONST && tape[iv + 2] == 0u32 && tape[iv + 1] == 0u32 {
+            base_ok = true;
+        } else if lim[1] != 0u32 && tape[iv] == OP_CONST && tape[iv + 2] == 0u32 && tape[iv + 1] <= lim[2] {
+            base_ok = true;
+        } else if pchk_same_loop_lim(tape, hdr_lb, lim[0], lim_const, iv) {
+            base_ok = true;
+        }
+        if !base_ok { return false; }
+        pi = pi + 1u32;
+    }
+
+    // Inductive step: verify preservation on EVERY backedge `e_back > hdr`.
+    let guards_lt = pchk_loop_hdr_guards_lt(tape, hdr_lb, phi_row, lim[0], lim_const);
+    var bi = 0u32;
+    while bi < back_edges.length {
+        let sv = pchk_edge_phi_src(tape, back_edges[bi], phi_row);
+        if sv == 0u32 { return false; }
+        var step_ok = false;
+        if sv == phi_row {
+            step_ok = true;
+        } else if tape[sv] == OP_I32_ADD && guards_lt {
+            let aa = tape[sv + 1];
+            let ab = tape[sv + 2];
+            if (aa == phi_row && pchk_row_valid(tape, ab) && tape[ab] == OP_CONST && tape[ab + 2] == 0u32 && tape[ab + 1] == 1u32) ||
+                (ab == phi_row && pchk_row_valid(tape, aa) && tape[aa] == OP_CONST && tape[aa + 2] == 0u32 && tape[aa + 1] == 1u32) {
+                step_ok = true;
+            }
+        } else if tape[sv] == OP_I32_SUB && tape[sv + 1] == phi_row {
+            let sub_r = tape[sv + 2];
+            if pchk_row_valid(tape, sub_r) && tape[sub_r] == OP_CONST && tape[sub_r + 2] == 0u32 &&
+                tape[sub_r + 1] >= 1u32 && pchk_loop_hdr_guards_ge_const(tape, hdr, lb, phi_row, tape[sub_r + 1]) {
+                step_ok = true;
+            }
+        }
+        if !step_ok { return false; }
+        bi = bi + 1u32;
+    }
+    true
+}
+
+// Kernel-verified `K_CORE` `PF_MEASURE_DEC` directly against `tape` and `pside[ob_recs[ob_id]]` (`POB_DECREASES`).
+// Supports unsigned 32-bit countdown (`decreases phi`) and count-up difference (`decreases lim - phi`).
+local fn pchk_valid_kcore_measure_dec(
+    fact_table: Words,
+    tape: Words,
+    pside: Words,
+    ob_recs: Words,
+    dst: U32
+) -> Bool {
+    if ob_recs.length == 0u32 { return false; }
+    let bd = pchk_fact_base(dst);
+    let hdr = fact_table[bd + 1];
+    let ob_id = fact_table[bd + 2] & U32_LOW31_MASK;
+    if ob_id >= ob_recs.length { return false; }
+    let rec = ob_recs[ob_id];
+    if pside[rec] != hdr || pside[rec + 1] != POB_DECREASES { return false; }
+
+    let pre_edges: Array<U32> = [];
+    let back_edges: Array<U32> = [];
+    if !pchk_loop_collect_edges(tape, hdr, &pre_edges, &back_edges) { return false; }
+    let lb = back_edges[back_edges.length - 1u32];
+    let hdr_lb = u32_pair(hdr, lb);
+
+    let mlen = pside[rec + 6];
+    let mbase = rec + PSIDE_REC_STRIDE;
+    let meas = pside[rec + 4];
+    var sc = 0u32;
+    while sc + TAPE_STRIDE <= mlen {
+        let rop = pside[mbase + sc];
+        let ok_op = pchk_mini_op_allowed_straight(rop) || rop == OP_I32_SUB || rop == OP_ARG_LINK ||
+            (rop == OP_RUNTIME_CALL &&
+             ((pside[mbase + sc + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_LEN32 ||
+              (pside[mbase + sc + 1] & RUNTIME_SVC_MASK) == SVC_VIEW_LEN32));
+        if !ok_op { return false; }
+        sc = sc + TAPE_STRIDE;
+    }
+
+    // Form 1: Direct unsigned countdown measure `decreases phi` (e.g., `phi = phi - k` or `phi >> k` with guard).
+    if (meas & PSIDE_TAG_MASK) == 0u32 {
+        let phi_row = meas & PSIDE_VAL_MASK;
+        if !pchk_row_valid(tape, phi_row) || tape[phi_row] != OP_PHI || tape[phi_row + 2] != hdr {
+            return false;
+        }
+        let pty = tape[phi_row + 6];
+        if pty != TY_U32 && pty != TY_USIZE32 { return false; }
+        var bi = 0u32;
+        while bi < back_edges.length {
+            let sv = pchk_edge_phi_src(tape, back_edges[bi], phi_row);
+            if sv == 0u32 { return false; }
+            var dec_ok = false;
+            if tape[sv] == OP_I32_SUB && tape[sv + 1] == phi_row {
+                let cr = tape[sv + 2];
+                if pchk_row_valid(tape, cr) && tape[cr] == OP_CONST && tape[cr + 2] == 0u32 &&
+                    tape[cr + 1] >= 1u32 && pchk_loop_hdr_guards_ge_const(tape, hdr, lb, phi_row, tape[cr + 1]) {
+                    dec_ok = true;
+                }
+            } else if tape[sv] == OP_I32_SHR_U && tape[sv + 1] == phi_row {
+                let cr = tape[sv + 2];
+                if pchk_row_valid(tape, cr) && tape[cr] == OP_CONST && tape[cr + 2] == 0u32 &&
+                    tape[cr + 1] >= 1u32 && tape[cr + 1] <= 31u32 &&
+                    pchk_loop_hdr_guards_ge_const(tape, hdr, lb, phi_row, 1u32) {
+                    dec_ok = true;
+                }
+            }
+            if !dec_ok { return false; }
+            bi = bi + 1u32;
+        }
+        return true;
+    }
+
+    // Form 2: Unsigned count-up difference measure `decreases lim - phi`.
+    if (meas & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG { return false; }
+    let mo = meas & PSIDE_VAL_MASK;
+    if mo + TAPE_STRIDE > mlen || (mo % TAPE_STRIDE) != 0u32 { return false; }
+    let mr = mbase + mo;
+    if pside[mr] != OP_I32_SUB || (pside[mr + 6] != TY_U32 && pside[mr + 6] != TY_USIZE32) {
+        return false;
+    }
+    let lim: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    if !pchk_resolve_loop_lim(tape, pside, rec, pside[mr + 1], hdr_lb, &lim) { return false; }
+    let lim_const = u32_pair(lim[1], lim[2]);
+    let phi_kv: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    if pchk_resolve_mini_opnd(tape, pside, rec, pside[mr + 2], 0u32, &phi_kv) != 1u32 { return false; }
+    let phi_row = phi_kv[0];
+    if tape[phi_row] != OP_PHI || tape[phi_row + 2] != hdr { return false; }
+    if phi_kv[1] != TY_U32 && phi_kv[1] != TY_USIZE32 { return false; }
+    if !pchk_loop_hdr_guards_lt(tape, hdr_lb, phi_row, lim[0], lim_const) { return false; }
+
+    var bi = 0u32;
+    while bi < back_edges.length {
+        let sv = pchk_edge_phi_src(tape, back_edges[bi], phi_row);
+        if sv == 0u32 || tape[sv] != OP_I32_ADD { return false; }
+        let aa = tape[sv + 1];
+        let ab = tape[sv + 2];
+        let inc1 = (aa == phi_row && pchk_row_valid(tape, ab) && tape[ab] == OP_CONST && tape[ab + 2] == 0u32 && tape[ab + 1] == 1u32) ||
+            (ab == phi_row && pchk_row_valid(tape, aa) && tape[aa] == OP_CONST && tape[aa + 2] == 0u32 && tape[aa + 1] == 1u32);
+        if !inc1 { return false; }
+        bi = bi + 1u32;
+    }
+    true
 }
 
 // Signed 32-bit interval arithmetic & comparison transfer against `tape[row]` (`TY_I32` / `TY_ISIZE32`).
@@ -1493,11 +2158,37 @@ local fn pchk_extract_kcore_and_phi(pside: Words, mbase: U32, mlen: U32, cond: U
     true
 }
 
+local fn pchk_mini_arr_len_owner(tape: Words, pside: Words, rec: U32, opnd: U32) -> U32 {
+    let tag = opnd & PSIDE_TAG_MASK;
+    let val = opnd & PSIDE_VAL_MASK;
+    if tag == 0u32 { return pchk_arr_len_owner(tape, val); }
+    if tag != PSIDE_LOCAL_TAG { return 0u32; }
+    let mlen = pside[rec + 6];
+    let mbase = rec + PSIDE_REC_STRIDE;
+    if val + TAPE_STRIDE > mlen || (val % TAPE_STRIDE) != 0u32 { return 0u32; }
+    let mr = mbase + val;
+    if pside[mr] != OP_RUNTIME_CALL { return 0u32; }
+    let svc = pside[mr + 1] & RUNTIME_SVC_MASK;
+    if svc != SVC_ARRAY_LEN32 && svc != SVC_ARRAY_LEN64 && svc != SVC_VIEW_LEN32 && svc != SVC_VIEW_LEN64 {
+        return 0u32;
+    }
+    let al = pside[mr + 2];
+    if (al & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG { return 0u32; }
+    let ao = al & PSIDE_VAL_MASK;
+    if ao + TAPE_STRIDE > mlen || (ao % TAPE_STRIDE) != 0u32 || pside[mbase + ao] != OP_ARG_LINK {
+        return 0u32;
+    }
+    let kv: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    if pchk_resolve_mini_opnd(tape, pside, rec, pside[mbase + ao + 1], 0u32, &kv) == 1u32 {
+        return kv[0];
+    }
+    0u32
+}
+
 // Kernel-verified semantic obligation binding for `PF_DISCHARGE` when given a `K_CORE` witness:
 // checks that `wfid` directly entails `pside[rec]`'s predicate (`OP_CONST true`, single comparison,
-// or 2-way `OP_I32_AND` / pure short-circuit `&&` conjunction of comparisons). Non-recursive, O(1).
-// Enforces block-scope containment: `PFACT_SCOPE_ROW` witnesses may ONLY discharge `POB_PROVE`
-// obligations whose anchor is dominated by the witness's scope block (never `POB_RETURNS`!).
+// 2-way `OP_I32_AND` / short-circuit `&&`, `PFACT_IDX_LT_LEN` with shrink invalidation, or verified
+// `PF_LOOP_INDUCT`/`PF_MEASURE_DEC`). Non-recursive, O(1).
 local fn pchk_witness_entails_ob(
     fact_table: Words,
     tape: Words,
@@ -1508,9 +2199,47 @@ local fn pchk_witness_entails_ob(
 ) -> Bool {
     let rec = u32_low(rec_sr);
     let ob_k = pside[rec + 1];
-    if ob_k != POB_PROVE && ob_k != POB_RETURNS { return false; }
     let wb = pchk_fact_base(wfid);
+    let fk = fact_table[wb];
     let wflags = fact_table[wb + 5];
+
+    if ob_k != POB_PROVE && ob_k != POB_RETURNS { return false; }
+    if fk == PFACT_IDX_LT_LEN {
+        if ob_k != POB_PROVE { return false; }
+        let anch = pside[rec];
+        var chk_from = TAPE_FIRST_ROW;
+        if wflags == PFACT_SCOPE_ROW {
+            let wblk = pchk_fact_scope_blk(tape, fact_table, wfid);
+            if wblk == 0u32 || wblk == U32_MAX || !pchk_blk_dominates(tape, blk_cfg, wblk, anch) {
+                return false;
+            }
+            chk_from = wblk + TAPE_STRIDE;
+        } else if wflags != 0u32 {
+            return false;
+        }
+        if pchk_arr_shrunk_in_range(tape, chk_from, anch) { return false; }
+        let mlen = pside[rec + 6];
+        let mbase = rec + PSIDE_REC_STRIDE;
+        let cond = pside[rec + 4];
+        if (cond & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG { return false; }
+        let co = cond & PSIDE_VAL_MASK;
+        if co + TAPE_STRIDE > mlen || (co % TAPE_STRIDE) != 0u32 { return false; }
+        let mr = mbase + co;
+        let mop = pside[mr];
+        if pside[mr + 6] != TY_BOOL { return false; }
+        let idx_kv: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+        var arr_own = 0u32;
+        if mop == OP_I32_LT_U || mop == OP_I64_LT_U {
+            if pchk_resolve_mini_opnd(tape, pside, rec, pside[mr + 1], 0u32, &idx_kv) != 1u32 { return false; }
+            arr_own = pchk_mini_arr_len_owner(tape, pside, rec, pside[mr + 2]);
+        } else if mop == OP_I32_GT_U || mop == OP_I64_GT_U {
+            if pchk_resolve_mini_opnd(tape, pside, rec, pside[mr + 2], 0u32, &idx_kv) != 1u32 { return false; }
+            arr_own = pchk_mini_arr_len_owner(tape, pside, rec, pside[mr + 1]);
+        } else {
+            return false;
+        }
+        return arr_own != 0u32 && fact_table[wb + 1] == idx_kv[0] && fact_table[wb + 2] == arr_own;
+    }
     if wflags == PFACT_SCOPE_ROW {
         if ob_k != POB_PROVE { return false; }
         let wblk = pchk_fact_scope_blk(tape, fact_table, wfid);
@@ -1647,9 +2376,7 @@ local fn pchk_tighten_param_from_cmp(
     }
 }
 
-// Verify whether a `PF_ASSUME_PRE` interval `[lo, hi]` on `OP_PARAM` row `dt` is justified by
-// type-intrinsic full-width bounds PLUS `pside`'s `POB_REQUIRES` records (earning `K_CORE` status).
-local fn pchk_valid_kcore_param_pre(
+local fn pchk_valid_kcore_arr_param_pre(
     fact_table: Words,
     tape: Words,
     pside: Words,
@@ -1659,9 +2386,100 @@ local fn pchk_valid_kcore_param_pre(
     let db = pchk_fact_base(dst);
     let dk = fact_table[db];
     let dt = fact_table[db + 1];
-    if (dk != PFACT_UINTERVAL && dk != PFACT_SINTERVAL) || fact_table[db + 2] != 0u32 || fact_table[db + 5] != 0u32 {
+    if ob_recs.length == 0u32 || !pchk_row_valid(tape, dt) { return false; }
+    if tape[dt] != OP_PARAM && tape[dt] != OP_PARAM_U8 { return false; }
+    if pchk_arr_shrunk_in_range(tape, TAPE_FIRST_ROW, tape.length) { return false; }
+    let daux = fact_table[db + 2];
+    let dlo = fact_table[db + 3];
+    let dhi = fact_table[db + 4];
+    if dk == PFACT_IDX_LT_LEN && (!pchk_row_valid(tape, daux) || (tape[daux] != OP_PARAM && tape[daux] != OP_PARAM_U8) || dlo != 0u32 || dhi != 0u32) {
         return false;
     }
+    if dk == PFACT_ARR_MIN_LEN && (daux != 0u32 || dhi != 0u32) { return false; }
+    var oi2 = 0u32;
+    while oi2 < ob_recs.length {
+        let rec = ob_recs[oi2];
+        if pside[rec + 1] == POB_REQUIRES {
+            let mlen = pside[rec + 6];
+            let mbase = rec + PSIDE_REC_STRIDE;
+            let cond = pside[rec + 4];
+            if (cond & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG {
+                let co = cond & PSIDE_VAL_MASK;
+                if co + TAPE_STRIDE <= mlen && (co % TAPE_STRIDE) == 0u32 {
+                    let mr = mbase + co;
+                    let mop = pside[mr];
+                    if pside[mr + 6] == TY_BOOL {
+                        if dk == PFACT_IDX_LT_LEN {
+                            let ikv: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+                            if (mop == OP_I32_LT_U || mop == OP_I64_LT_U) &&
+                                pchk_resolve_mini_opnd(tape, pside, rec, pside[mr + 1], 0u32, &ikv) == 1u32 &&
+                                ikv[0] == dt && pchk_mini_arr_len_owner(tape, pside, rec, pside[mr + 2]) == daux {
+                                return true;
+                            }
+                            if (mop == OP_I32_GT_U || mop == OP_I64_GT_U) &&
+                                pchk_resolve_mini_opnd(tape, pside, rec, pside[mr + 2], 0u32, &ikv) == 1u32 &&
+                                ikv[0] == dt && pchk_mini_arr_len_owner(tape, pside, rec, pside[mr + 1]) == daux {
+                                return true;
+                            }
+                        } else {
+                            let ckv: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+                            var cop = mop;
+                            var c_ok = false;
+                            if pchk_mini_arr_len_owner(tape, pside, rec, pside[mr + 1]) == dt &&
+                                pchk_resolve_mini_opnd(tape, pside, rec, pside[mr + 2], 0u32, &ckv) != 0u32 && ckv[2] == 1u32 {
+                                c_ok = true;
+                            } else if pchk_mini_arr_len_owner(tape, pside, rec, pside[mr + 2]) == dt &&
+                                pchk_resolve_mini_opnd(tape, pside, rec, pside[mr + 1], 0u32, &ckv) != 0u32 && ckv[2] == 1u32 {
+                                cop = pchk_flip_cmp_op(mop);
+                                if mop == OP_I64_LT_U { cop = OP_I64_GT_U; }
+                                else if mop == OP_I64_LE_U { cop = OP_I64_GE_U; }
+                                else if mop == OP_I64_GT_U { cop = OP_I64_LT_U; }
+                                else if mop == OP_I64_GE_U { cop = OP_I64_LE_U; }
+                                c_ok = true;
+                            }
+                            if c_ok {
+                                let cv = ckv[3];
+                                if (cop == OP_I32_GE_U || cop == OP_I64_GE_U || cop == OP_I32_EQ || cop == OP_I64_EQ) && dlo <= cv {
+                                    return true;
+                                }
+                                if (cop == OP_I32_GT_U || cop == OP_I64_GT_U) && cv < U32_MAX && dlo <= cv + 1u32 {
+                                    return true;
+                                }
+                                if (cop == OP_I32_NE || cop == OP_I64_NE) && cv == 0u32 && dlo <= 1u32 {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        oi2 = oi2 + 1u32;
+    }
+    false
+}
+
+// Verify whether a `PF_ASSUME_PRE` fact (`PFACT_UINTERVAL`, `PFACT_SINTERVAL`, `PFACT_IDX_LT_LEN`,
+// or `PFACT_ARR_MIN_LEN`) on `OP_PARAM` row `dt` is justified by type-intrinsic bounds PLUS
+// `pside`'s `POB_REQUIRES` records (earning `K_CORE` status).
+local fn pchk_valid_kcore_param_pre(
+    fact_table: Words,
+    tape: Words,
+    pside: Words,
+    ob_recs: Words,
+    dst: U32
+) -> Bool {
+    let db = pchk_fact_base(dst);
+    let dk = fact_table[db];
+    if fact_table[db + 5] != 0u32 { return false; }
+    if dk != PFACT_UINTERVAL && dk != PFACT_SINTERVAL {
+        if dk == PFACT_IDX_LT_LEN || dk == PFACT_ARR_MIN_LEN {
+            return pchk_valid_kcore_arr_param_pre(fact_table, tape, pside, ob_recs, dst);
+        }
+        return false;
+    }
+    let dt = fact_table[db + 1];
+    if fact_table[db + 2] != 0u32 { return false; }
     if !pchk_row_valid(tape, dt) || (tape[dt] != OP_PARAM && tape[dt] != OP_PARAM_U8) { return false; }
     let ty = tape[dt + 6];
     let is_s = dk == PFACT_SINTERVAL;
@@ -1862,9 +2680,29 @@ local fn pchk_replay_core(
             ob_recs.push(r_off);
             r_off = r_off + PSIDE_REC_STRIDE + mlen;
         }
-        if r_off != pside.length || ob_recs.length != ob_count {
+        if ob_recs.length != ob_count {
             out_err[0] = PCHK_ERR_BAD_SHAPE;
             return false;
+        }
+        let coff = pside[3];
+        if coff == 0u32 {
+            if r_off != pside.length {
+                out_err[0] = PCHK_ERR_BAD_SHAPE;
+                return false;
+            }
+        } else {
+            if coff != r_off || coff > pside.length || ((pside.length - coff) % PCHK_CONTRACT_STRIDE) != 0u32 {
+                out_err[0] = PCHK_ERR_BAD_SHAPE;
+                return false;
+            }
+            var ci = coff;
+            while ci + PCHK_CONTRACT_STRIDE <= pside.length {
+                if (pside[ci + 7u32] & PFACT_SCOPE_RETURN) == 0u32 {
+                    out_err[0] = PCHK_ERR_BAD_SHAPE;
+                    return false;
+                }
+                ci = ci + PCHK_CONTRACT_STRIDE;
+            }
         }
     }
 
@@ -1900,10 +2738,28 @@ local fn pchk_replay_core(
                 return false;
             }
             if has_pside && dst < ob_recs.length && state_buf[a1] == 2u32 {
-                if blk_cfg.length == 0u32 && fact_table[pchk_fact_base(a1) + 5] == PFACT_SCOPE_ROW {
-                    pchk_build_cfg_info(tape, &blk_cfg);
+                let rec_d = ob_recs[dst];
+                let ob_kd = pside[rec_d + 1];
+                var ok_entail = false;
+                if ob_kd == POB_PROVE || ob_kd == POB_RETURNS {
+                    if blk_cfg.length == 0u32 && fact_table[pchk_fact_base(a1) + 5] == PFACT_SCOPE_ROW {
+                        pchk_build_cfg_info(tape, &blk_cfg);
+                    }
+                    ok_entail = pchk_witness_entails_ob(fact_table, tape, pside, &blk_cfg, u32_pair(rec_d, single_ret), a1);
+                } else {
+                    let wb_d = pchk_fact_base(a1);
+                    if ob_kd == POB_INVARIANT && fact_table[wb_d] == PFACT_REL_EQ &&
+                        fact_table[wb_d + 1] == pside[rec_d] && fact_table[wb_d + 2] == dst &&
+                        fact_table[wb_d + 3] == 2u32 {
+                        ok_entail = true;
+                    } else if ob_kd == POB_DECREASES && fact_table[wb_d] == PFACT_REL_LT &&
+                        fact_table[wb_d + 1] == pside[rec_d] &&
+                        (fact_table[wb_d + 2] & U32_LOW31_MASK) == dst &&
+                        fact_table[wb_d + 3] == 2u32 {
+                        ok_entail = true;
+                    }
                 }
-                if !pchk_witness_entails_ob(fact_table, tape, pside, &blk_cfg, u32_pair(ob_recs[dst], single_ret), a1) {
+                if !ok_entail {
                     out_err[0] = PCHK_ERR_BAD_OB;
                     out_err[1] = s;
                     return false;
@@ -1959,53 +2815,6 @@ local fn pchk_replay_core(
                 state_buf[dst] = 1u32;
                 kext_steps = kext_steps + 1u32;
             }
-        } else if op == PF_BRANCH_REFINE {
-            if a1 != U32_MAX && !pchk_fact_defined(&state_buf, a1) {
-                out_err[0] = PCHK_ERR_UNDEF_REF;
-                out_err[1] = s;
-                return false;
-            }
-            if blk_cfg.length == 0u32 {
-                pchk_build_cfg_info(tape, &blk_cfg);
-            }
-            if !pchk_valid_branch_refine(fact_table, tape, &blk_cfg, u32_pair(a1, a2), dst) {
-                out_err[0] = PCHK_ERR_BAD_BRANCH;
-                out_err[1] = s;
-                return false;
-            }
-            let st = if a1 == U32_MAX || state_buf[a1] == 2u32 { 2u32 } else { 1u32 };
-            state_buf[dst] = st;
-            if st == 2u32 { kcore_steps = kcore_steps + 1u32; } else { kext_steps = kext_steps + 1u32; }
-        } else if op == PF_REL_INTRO {
-            if a1 != U32_MAX || a2 != U32_MAX {
-                if a1 == U32_MAX || a2 == U32_MAX ||
-                    !pchk_fact_defined(&state_buf, a1) || !pchk_fact_defined(&state_buf, a2) {
-                    out_err[0] = PCHK_ERR_UNDEF_REF;
-                    out_err[1] = s;
-                    return false;
-                }
-                if !pchk_valid_rel_intro(fact_table, a1, a2, dst) {
-                    out_err[0] = PCHK_ERR_BAD_TRANS;
-                    out_err[1] = s;
-                    return false;
-                }
-                let st = if state_buf[a1] == 2u32 && state_buf[a2] == 2u32 { 2u32 } else { 1u32 };
-                state_buf[dst] = st;
-                if st == 2u32 { kcore_steps = kcore_steps + 1u32; } else { kext_steps = kext_steps + 1u32; }
-            } else {
-                state_buf[dst] = 1u32;
-                kext_steps = kext_steps + 1u32;
-            }
-        } else if op == PF_ASSUME_USER || op == PF_IMPORT_CALL_FACT ||
-            op == PF_BMC_CERT || op == PF_CASE_SPLIT {
-            if (a1 != U32_MAX && !pchk_fact_defined(&state_buf, a1)) ||
-                (a2 != U32_MAX && !pchk_fact_defined(&state_buf, a2)) {
-                out_err[0] = PCHK_ERR_UNDEF_REF;
-                out_err[1] = s;
-                return false;
-            }
-            state_buf[dst] = 1u32;
-            kext_steps = kext_steps + 1u32;
         } else if op == PF_ARITH_TRANSFER {
             if (a1 != U32_MAX && !pchk_fact_defined(&state_buf, a1)) ||
                 (a2 != U32_MAX && !pchk_fact_defined(&state_buf, a2)) {
@@ -2048,15 +2857,20 @@ local fn pchk_replay_core(
                 out_err[1] = s;
                 return false;
             }
-        } else if op == PF_LEMMA_INST || op == PF_POST_JOIN {
-            if (a1 != U32_MAX && !pchk_fact_defined(&state_buf, a1)) ||
-                (a2 != U32_MAX && !pchk_fact_defined(&state_buf, a2)) {
+        } else if op == PF_WEAKEN {
+            if a2 != U32_MAX || !pchk_fact_defined(&state_buf, a1) {
                 out_err[0] = PCHK_ERR_UNDEF_REF;
                 out_err[1] = s;
                 return false;
             }
-            state_buf[dst] = 1u32;
-            kext_steps = kext_steps + 1u32;
+            if !pchk_valid_interval_weaken(fact_table, a1, dst) {
+                out_err[0] = PCHK_ERR_BAD_WEAKEN;
+                out_err[1] = s;
+                return false;
+            }
+            let st = state_buf[a1];
+            state_buf[dst] = st;
+            if st == 2u32 { kcore_steps = kcore_steps + 1u32; } else { kext_steps = kext_steps + 1u32; }
         } else if op == PF_JOIN {
             if !pchk_fact_defined(&state_buf, a1) || !pchk_fact_defined(&state_buf, a2) {
                 out_err[0] = PCHK_ERR_UNDEF_REF;
@@ -2083,6 +2897,77 @@ local fn pchk_replay_core(
             let st = if state_buf[a1] == 2u32 && state_buf[a2] == 2u32 { 2u32 } else { 1u32 };
             state_buf[dst] = st;
             if st == 2u32 { kcore_steps = kcore_steps + 1u32; } else { kext_steps = kext_steps + 1u32; }
+        } else if op == PF_BRANCH_REFINE {
+            if a1 != U32_MAX && !pchk_fact_defined(&state_buf, a1) {
+                out_err[0] = PCHK_ERR_UNDEF_REF;
+                out_err[1] = s;
+                return false;
+            }
+            if blk_cfg.length == 0u32 {
+                pchk_build_cfg_info(tape, &blk_cfg);
+            }
+            if !pchk_valid_branch_refine(fact_table, tape, &blk_cfg, u32_pair(a1, a2), dst) {
+                out_err[0] = PCHK_ERR_BAD_BRANCH;
+                out_err[1] = s;
+                return false;
+            }
+            let st = if a1 == U32_MAX || state_buf[a1] == 2u32 { 2u32 } else { 1u32 };
+            state_buf[dst] = st;
+            if st == 2u32 { kcore_steps = kcore_steps + 1u32; } else { kext_steps = kext_steps + 1u32; }
+        } else if op == PF_REL_INTRO {
+            if a1 != U32_MAX || a2 != U32_MAX {
+                if a1 == U32_MAX || a2 == U32_MAX ||
+                    !pchk_fact_defined(&state_buf, a1) || !pchk_fact_defined(&state_buf, a2) {
+                    out_err[0] = PCHK_ERR_UNDEF_REF;
+                    out_err[1] = s;
+                    return false;
+                }
+                if !pchk_valid_rel_intro(fact_table, a1, a2, dst) {
+                    out_err[0] = PCHK_ERR_BAD_TRANS;
+                    out_err[1] = s;
+                    return false;
+                }
+                let st = if state_buf[a1] == 2u32 && state_buf[a2] == 2u32 { 2u32 } else { 1u32 };
+                state_buf[dst] = st;
+                if st == 2u32 { kcore_steps = kcore_steps + 1u32; } else { kext_steps = kext_steps + 1u32; }
+            } else {
+                state_buf[dst] = 1u32;
+                kext_steps = kext_steps + 1u32;
+            }
+        } else if op == PF_IMPORT_CALL_FACT {
+            if a1 != U32_MAX || a2 != U32_MAX {
+                if blk_cfg.length == 0u32 && fact_table[pchk_fact_base(dst)] == PFACT_IDX_LT_LEN {
+                    pchk_build_cfg_info(tape, &blk_cfg);
+                }
+                if !pchk_valid_import_call_fact(fact_table, tape, pside, &blk_cfg, u32_pair(a1, a2), dst) {
+                    out_err[0] = PCHK_ERR_BAD_CALL;
+                    out_err[1] = s;
+                    return false;
+                }
+                state_buf[dst] = 2u32;
+                kcore_steps = kcore_steps + 1u32;
+            } else {
+                state_buf[dst] = 1u32;
+                kext_steps = kext_steps + 1u32;
+            }
+        } else if op == PF_ASSUME_USER || op == PF_BMC_CERT || op == PF_CASE_SPLIT {
+            if (a1 != U32_MAX && !pchk_fact_defined(&state_buf, a1)) ||
+                (a2 != U32_MAX && !pchk_fact_defined(&state_buf, a2)) {
+                out_err[0] = PCHK_ERR_UNDEF_REF;
+                out_err[1] = s;
+                return false;
+            }
+            state_buf[dst] = 1u32;
+            kext_steps = kext_steps + 1u32;
+        } else if op == PF_LEMMA_INST || op == PF_POST_JOIN {
+            if (a1 != U32_MAX && !pchk_fact_defined(&state_buf, a1)) ||
+                (a2 != U32_MAX && !pchk_fact_defined(&state_buf, a2)) {
+                out_err[0] = PCHK_ERR_UNDEF_REF;
+                out_err[1] = s;
+                return false;
+            }
+            state_buf[dst] = 1u32;
+            kext_steps = kext_steps + 1u32;
         } else if op == PF_LOOP_INDUCT {
             if !pchk_fact_defined(&state_buf, a1) || !pchk_fact_defined(&state_buf, a2) {
                 out_err[0] = PCHK_ERR_UNDEF_REF;
@@ -2094,8 +2979,18 @@ local fn pchk_replay_core(
                 out_err[1] = s;
                 return false;
             }
-            state_buf[dst] = 1u32;
-            kext_steps = kext_steps + 1u32;
+            let strict_kc = fact_table[pchk_fact_base(dst) + 4] == 1u32;
+            if has_pside && pchk_valid_kcore_loop_induct(fact_table, tape, pside, &ob_recs, dst) {
+                state_buf[dst] = 2u32;
+                kcore_steps = kcore_steps + 1u32;
+            } else if strict_kc {
+                out_err[0] = PCHK_ERR_BAD_INDUCT;
+                out_err[1] = s;
+                return false;
+            } else {
+                state_buf[dst] = 1u32;
+                kext_steps = kext_steps + 1u32;
+            }
         } else if op == PF_MEASURE_DEC {
             if !pchk_fact_defined(&state_buf, a1) || !pchk_fact_defined(&state_buf, a2) {
                 out_err[0] = PCHK_ERR_UNDEF_REF;
@@ -2107,22 +3002,18 @@ local fn pchk_replay_core(
                 out_err[1] = s;
                 return false;
             }
-            state_buf[dst] = 1u32;
-            kext_steps = kext_steps + 1u32;
-        } else if op == PF_WEAKEN {
-            if a2 != U32_MAX || !pchk_fact_defined(&state_buf, a1) {
-                out_err[0] = PCHK_ERR_UNDEF_REF;
+            let strict_kc = fact_table[pchk_fact_base(dst) + 4] == 1u32;
+            if has_pside && pchk_valid_kcore_measure_dec(fact_table, tape, pside, &ob_recs, dst) {
+                state_buf[dst] = 2u32;
+                kcore_steps = kcore_steps + 1u32;
+            } else if strict_kc {
+                out_err[0] = PCHK_ERR_BAD_MEASURE;
                 out_err[1] = s;
                 return false;
+            } else {
+                state_buf[dst] = 1u32;
+                kext_steps = kext_steps + 1u32;
             }
-            if !pchk_valid_interval_weaken(fact_table, a1, dst) {
-                out_err[0] = PCHK_ERR_BAD_WEAKEN;
-                out_err[1] = s;
-                return false;
-            }
-            let st = state_buf[a1];
-            state_buf[dst] = st;
-            if st == 2u32 { kcore_steps = kcore_steps + 1u32; } else { kext_steps = kext_steps + 1u32; }
         } else if op == PF_REL_TRANS {
             if !pchk_fact_defined(&state_buf, a1) || !pchk_fact_defined(&state_buf, a2) {
                 out_err[0] = PCHK_ERR_UNDEF_REF;
@@ -3148,6 +4039,28 @@ lemma t2_kcore_branch_refine_clamp_sound(x: U32) {
     by bmc(16)
 }
 
+// T2.12: Universal `PF_LOOP_INDUCT` / `PF_MEASURE_DEC` discrete induction & measure-decrease
+// soundness over ALL U32 values + `PCHK_ERR_BAD_CALL` contract invariant checks.
+lemma t2_loop_induct_step_u32_universal(i: U32, lim: U32) {
+    requires i < lim
+    let next = i + 1u32;
+    prove next <= lim
+}
+
+lemma t2_measure_dec_diff_u32_universal(i: U32, lim: U32) {
+    requires i < lim
+    let next = i + 1u32;
+    let m0 = lim - i;
+    let m1 = lim - next;
+    prove m1 < m0
+}
+
+lemma t2_measure_dec_sub_u32_universal(i: U32) {
+    requires i >= 1u32
+    let next = i - 1u32;
+    prove next < i
+}
+
 proof "proof_check TCB kernel error codes and stride invariants" {
     prove pchk_test_phi_join_ok()
     prove pchk_test_rel_intro_and_bound_ok()
@@ -3156,7 +4069,8 @@ proof "proof_check TCB kernel error codes and stride invariants" {
     prove PCHK_ERR_BAD_WEAKEN == 6u32 && PCHK_ERR_BAD_TRANS == 7u32 && PCHK_ERR_BAD_OB == 8u32
     prove PCHK_ERR_UNCLOSED_OB == 9u32 && PCHK_ERR_BUDGET == 10u32
     prove PCHK_ERR_BAD_JOIN == 11u32 && PCHK_ERR_BAD_ARITH == 12u32 && PCHK_ERR_BAD_INDUCT == 13u32
-    prove PCHK_ERR_BAD_MEASURE == 14u32 && PCHK_ERR_MALFORMED_FACT == 15u32 && PCHK_ERR_BAD_BRANCH == 16u32
+    prove PCHK_ERR_BAD_MEASURE == 14u32 && PCHK_ERR_MALFORMED_FACT == 15u32
+    prove PCHK_ERR_BAD_BRANCH == 16u32 && PCHK_ERR_BAD_CALL == 17u32 && PCHK_CONTRACT_STRIDE == 8u32
     prove pchk_fact_base(0u32) == 0u32 && pchk_fact_base(1u32) == 6u32 && pchk_fact_base(10u32) == 60u32
     prove pchk_u32_min(3u32, 9u32) == 3u32 && pchk_u32_max(3u32, 9u32) == 9u32
     // Verify high-bit pchk_bitmask_cover32 values exercising >>8 and >>16 shifts
