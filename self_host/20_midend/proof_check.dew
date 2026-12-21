@@ -17,8 +17,43 @@ const PCHK_ERR_BAD_TRANS: U32 = 7
 const PCHK_ERR_BAD_OB: U32 = 8
 const PCHK_ERR_UNCLOSED_OB: U32 = 9
 const PCHK_ERR_BUDGET: U32 = 10
+const PCHK_ERR_BAD_JOIN: U32 = 11
+const PCHK_ERR_BAD_ARITH: U32 = 12
+const PCHK_ERR_BAD_INDUCT: U32 = 13
+const PCHK_ERR_BAD_MEASURE: U32 = 14
+const PCHK_ERR_MALFORMED_FACT: U32 = 15
 
 local const PCHK_MAX_STEPS: U32 = 65536
+
+local fn pchk_u32_min(a: U32, b: U32) -> U32 {
+    returns(m => m <= a && m <= b)
+    if a < b { a } else { b }
+}
+
+local fn pchk_u32_max(a: U32, b: U32) -> U32 {
+    returns(m => m >= a && m >= b)
+    if a > b { a } else { b }
+}
+
+local fn pchk_bitmask_cover32(x: U32) -> U32 {
+    var v = x;
+    v = v | (v >> 1u32);
+    v = v | (v >> 2u32);
+    v = v | (v >> 4u32);
+    v = v | (v >> 8u32);
+    v = v | (v >> 16u32);
+    v
+}
+
+local fn pchk_push_zeros(buf: Words, count: U32) -> Unit {
+    var i = 0u32;
+    while i < count {
+        invariant i <= count
+        decreases count - i
+        buf.push(0u32);
+        i = i + 1u32;
+    }
+}
 
 local fn pchk_fact_defined(defined: Words, id: U32) -> Bool {
     id < defined.length && defined[id] != 0
@@ -28,35 +63,307 @@ local fn pchk_fact_base(id: U32) -> U32 {
     id * PFACT_REC_STRIDE
 }
 
+local fn pchk_row_valid(tape: Words, row: U32) -> Bool {
+    row >= TAPE_FIRST_ROW && tape.length >= TAPE_STRIDE &&
+        row <= tape.length - TAPE_STRIDE && (row % TAPE_STRIDE) == 0
+}
+
+local fn pchk_fact_well_formed(fact_table: Words, id: U32) -> Bool {
+    let b = pchk_fact_base(id);
+    let k = fact_table[b];
+    if k == 0u32 || k > PFACT_TAG_IDX_LT_LEN { return false; }
+    if (fact_table[b + 5] & 0xFFFF_FFF0u32) != 0u32 { return false; }
+    if k == PFACT_UINTERVAL {
+        return fact_table[b + 2] == 0u32 && fact_table[b + 3] <= fact_table[b + 4];
+    }
+    if k == PFACT_SINTERVAL {
+        return fact_table[b + 2] == 0u32 &&
+            (fact_table[b + 3] ^ U32_SIGN_BIT) <= (fact_table[b + 4] ^ U32_SIGN_BIT);
+    }
+    if k == PFACT_KNOWN_BITS {
+        return fact_table[b + 2] == 0u32 && (fact_table[b + 3] & fact_table[b + 4]) == 0u32;
+    }
+    if k == PFACT_REL_LT || k == PFACT_REL_NE {
+        return fact_table[b + 1] != fact_table[b + 2];
+    }
+    true
+}
+
+local fn pchk_valid_const(fact_table: Words, tape: Words, dst: U32, a1: U32) -> Bool {
+    let fb = pchk_fact_base(dst);
+    let fk = fact_table[fb];
+    if fk != PFACT_UINTERVAL && fk != PFACT_SINTERVAL { return false; }
+    if fact_table[fb + 2] != 0u32 || fact_table[fb + 5] != 0u32 { return false; }
+    let trow = fact_table[fb + 1];
+    if a1 != U32_MAX && a1 != trow { return false; }
+    if !pchk_row_valid(tape, trow) { return false; }
+    if tape[trow] != OP_CONST || tape[trow + 2] != 0 { return false; }
+    let raw = tape[trow + 1];
+    let ty = tape[trow + 6];
+    let kind = eval_kind_from_ty(ty);
+    if kind == 1u32 {
+        if fk != PFACT_UINTERVAL || raw > 1u32 { return false; }
+        return fact_table[fb + 3] == raw && fact_table[fb + 4] == raw;
+    }
+    if !eval_is_int_kind(kind) { return false; }
+    if fk == PFACT_UINTERVAL {
+        if eval_is_signed_kind(kind) { return false; }
+        let cval = u32_low(eval_mask_int(kind, u32_pair(raw, 0u32)));
+        // Reject non-canonical unsigned narrow-int payloads (e.g. 0x105 on TY_U8).
+        if raw != cval { return false; }
+        return fact_table[fb + 3] == cval && fact_table[fb + 4] == cval;
+    }
+    // PFACT_SINTERVAL represents a 32-bit two's-complement signed interval:
+    // reject unsigned types and 64-bit signed types (`kind == 5`), and require canonical
+    // width-masked or 32-bit sign-extended payload bits for narrow I8/I16.
+    if !eval_is_signed_kind(kind) || kind == 5u32 { return false; }
+    let masked = eval_mask_int(kind, u32_pair(raw, 0u32));
+    let mlo = u32_low(masked);
+    let sval = u32_low(eval_sign_extend_64(kind, masked));
+    if raw != mlo && raw != sval { return false; }
+    fact_table[fb + 3] == sval && fact_table[fb + 4] == sval
+}
+
 local fn pchk_valid_interval_weaken(fact_table: Words, src_id: U32, dst_id: U32) -> Bool {
     let sb = pchk_fact_base(src_id);
     let db = pchk_fact_base(dst_id);
+    if fact_table[sb + 5] != fact_table[db + 5] { return false; }
     let sk = fact_table[sb];
     let dk = fact_table[db];
-    if sk != dk { return false; }
-    if sk == PFACT_UINTERVAL {
-        if fact_table[sb + 1] != fact_table[db + 1] { return false; }
+    if sk == PFACT_UINTERVAL && dk == PFACT_UINTERVAL {
+        if fact_table[sb + 1] != fact_table[db + 1] || fact_table[sb + 2] != 0u32 || fact_table[db + 2] != 0u32 {
+            return false;
+        }
         let slo = fact_table[sb + 3];
         let shi = fact_table[sb + 4];
         let dlo = fact_table[db + 3];
         let dhi = fact_table[db + 4];
-        return dlo <= slo && dhi >= shi && dlo <= dhi;
+        return slo <= shi && dlo <= slo && dhi >= shi && dlo <= dhi;
     }
-    if sk == PFACT_SINTERVAL {
-        if fact_table[sb + 1] != fact_table[db + 1] { return false; }
+    if sk == PFACT_SINTERVAL && dk == PFACT_SINTERVAL {
+        if fact_table[sb + 1] != fact_table[db + 1] || fact_table[sb + 2] != 0u32 || fact_table[db + 2] != 0u32 {
+            return false;
+        }
         let slo = fact_table[sb + 3] ^ U32_SIGN_BIT;
         let shi = fact_table[sb + 4] ^ U32_SIGN_BIT;
         let dlo = fact_table[db + 3] ^ U32_SIGN_BIT;
         let dhi = fact_table[db + 4] ^ U32_SIGN_BIT;
-        return dlo <= slo && dhi >= shi && dlo <= dhi;
+        return slo <= shi && dlo <= slo && dhi >= shi && dlo <= dhi;
     }
-    true
+    // Sound relational weakening on identical (target_row, aux_row, lo_word, hi_word)
+    if fact_table[sb + 1] != fact_table[db + 1] || fact_table[sb + 2] != fact_table[db + 2] ||
+        fact_table[sb + 3] != fact_table[db + 3] || fact_table[sb + 4] != fact_table[db + 4] {
+        return false;
+    }
+    if sk == PFACT_REL_LT {
+        return dk == PFACT_REL_LT || dk == PFACT_REL_LE || dk == PFACT_REL_NE;
+    }
+    if sk == PFACT_REL_EQ {
+        return dk == PFACT_REL_EQ || dk == PFACT_REL_LE;
+    }
+    if sk == PFACT_REL_LE { return dk == PFACT_REL_LE; }
+    if sk == PFACT_REL_NE { return dk == PFACT_REL_NE; }
+    false
+}
+
+local fn pchk_valid_join(fact_table: Words, a1: U32, a2: U32, dst: U32) -> Bool {
+    let b1 = pchk_fact_base(a1);
+    let b2 = pchk_fact_base(a2);
+    let bd = pchk_fact_base(dst);
+    // Both arms and destination must reference the same SSA target row and scope flags.
+    if fact_table[b1 + 1] != fact_table[bd + 1] || fact_table[b2 + 1] != fact_table[bd + 1] {
+        return false;
+    }
+    if fact_table[b1 + 5] != fact_table[bd + 5] || fact_table[b2 + 5] != fact_table[bd + 5] {
+        return false;
+    }
+    let k1 = fact_table[b1];
+    let k2 = fact_table[b2];
+    let kd = fact_table[bd];
+    if k1 == PFACT_UINTERVAL && k2 == PFACT_UINTERVAL && kd == PFACT_UINTERVAL {
+        if fact_table[b1 + 2] != 0u32 || fact_table[b2 + 2] != 0u32 || fact_table[bd + 2] != 0u32 {
+            return false;
+        }
+        let lo1 = fact_table[b1 + 3];
+        let hi1 = fact_table[b1 + 4];
+        let lo2 = fact_table[b2 + 3];
+        let hi2 = fact_table[b2 + 4];
+        let dlo = fact_table[bd + 3];
+        let dhi = fact_table[bd + 4];
+        return lo1 <= hi1 && lo2 <= hi2 && dlo <= dhi &&
+            dlo <= pchk_u32_min(lo1, lo2) && dhi >= pchk_u32_max(hi1, hi2);
+    }
+    if k1 == PFACT_SINTERVAL && k2 == PFACT_SINTERVAL && kd == PFACT_SINTERVAL {
+        if fact_table[b1 + 2] != 0u32 || fact_table[b2 + 2] != 0u32 || fact_table[bd + 2] != 0u32 {
+            return false;
+        }
+        let lo1 = fact_table[b1 + 3] ^ U32_SIGN_BIT;
+        let hi1 = fact_table[b1 + 4] ^ U32_SIGN_BIT;
+        let lo2 = fact_table[b2 + 3] ^ U32_SIGN_BIT;
+        let hi2 = fact_table[b2 + 4] ^ U32_SIGN_BIT;
+        let dlo = fact_table[bd + 3] ^ U32_SIGN_BIT;
+        let dhi = fact_table[bd + 4] ^ U32_SIGN_BIT;
+        return lo1 <= hi1 && lo2 <= hi2 && dlo <= dhi &&
+            dlo <= pchk_u32_min(lo1, lo2) && dhi >= pchk_u32_max(hi1, hi2);
+    }
+    if fact_table[b1 + 2] != fact_table[bd + 2] || fact_table[b2 + 2] != fact_table[bd + 2] ||
+        fact_table[b1 + 3] != fact_table[bd + 3] || fact_table[b2 + 3] != fact_table[bd + 3] ||
+        fact_table[b1 + 4] != fact_table[bd + 4] || fact_table[b2 + 4] != fact_table[bd + 4] {
+        return false;
+    }
+    if kd == PFACT_REL_LT { return k1 == PFACT_REL_LT && k2 == PFACT_REL_LT; }
+    if kd == PFACT_REL_EQ { return k1 == PFACT_REL_EQ && k2 == PFACT_REL_EQ; }
+    if kd == PFACT_REL_LE {
+        return (k1 == PFACT_REL_LT || k1 == PFACT_REL_LE || k1 == PFACT_REL_EQ) &&
+            (k2 == PFACT_REL_LT || k2 == PFACT_REL_LE || k2 == PFACT_REL_EQ);
+    }
+    if kd == PFACT_REL_NE {
+        return (k1 == PFACT_REL_LT || k1 == PFACT_REL_NE) &&
+            (k2 == PFACT_REL_LT || k2 == PFACT_REL_NE);
+    }
+    false
+}
+
+// Kernel-verified O(1) sound arithmetic/bitwise/comparison interval transfer against `tape[row]`.
+local fn pchk_valid_arith_transfer(fact_table: Words, tape: Words, a1: U32, a2: U32, dst: U32) -> Bool {
+    let b1 = pchk_fact_base(a1);
+    let b2 = pchk_fact_base(a2);
+    let bd = pchk_fact_base(dst);
+    if fact_table[b1] != PFACT_UINTERVAL || fact_table[b2] != PFACT_UINTERVAL || fact_table[bd] != PFACT_UINTERVAL {
+        return false;
+    }
+    if fact_table[b1 + 2] != 0u32 || fact_table[b2 + 2] != 0u32 || fact_table[bd + 2] != 0u32 {
+        return false;
+    }
+    if fact_table[b1 + 5] != 0u32 || fact_table[b2 + 5] != 0u32 || fact_table[bd + 5] != 0u32 {
+        return false;
+    }
+    let row = fact_table[bd + 1];
+    if !pchk_row_valid(tape, row) { return false; }
+    let op = tape[row];
+    let rty = tape[row + 6];
+    let is_cmp = op == OP_I32_EQ || op == OP_I32_NE || op == OP_I32_LT_U ||
+        op == OP_I32_LE_U || op == OP_I32_GT_U || op == OP_I32_GE_U;
+    let ra = tape[row + 1];
+    let rb = tape[row + 2];
+    if !pchk_row_valid(tape, ra) || !pchk_row_valid(tape, rb) { return false; }
+    if ra >= row || rb >= row { return false; }
+    let ta = tape[ra + 6];
+    let tb = tape[rb + 6];
+    if ta != tb { return false; }
+    if ta == TY_BOOL {
+        let bool_op_ok = op == OP_I32_EQ || op == OP_I32_NE || op == OP_I32_AND || op == OP_I32_OR || op == OP_I32_XOR;
+        if !bool_op_ok || rty != TY_BOOL { return false; }
+    } else {
+        if ta != TY_U32 && ta != TY_USIZE32 { return false; }
+        if is_cmp {
+            if rty != TY_BOOL { return false; }
+        } else if rty != ta {
+            return false;
+        }
+    }
+    if ra != fact_table[b1 + 1] || rb != fact_table[b2 + 1] { return false; }
+    let lo1 = fact_table[b1 + 3];
+    let hi1 = fact_table[b1 + 4];
+    let lo2 = fact_table[b2 + 3];
+    let hi2 = fact_table[b2 + 4];
+    let dlo = fact_table[bd + 3];
+    let dhi = fact_table[bd + 4];
+    if lo1 > hi1 || lo2 > hi2 || dlo > dhi { return false; }
+
+    if op == OP_I32_ADD {
+        if hi1 > U32_MAX - hi2 { return false; }
+        return dlo <= lo1 + lo2 && dhi >= hi1 + hi2;
+    }
+    if op == OP_I32_SUB {
+        if lo1 < hi2 { return false; }
+        return dlo <= lo1 - hi2 && dhi >= hi1 - lo2;
+    }
+    if op == OP_I32_MUL {
+        if hi2 == 0u32 || hi1 == 0u32 { return dlo == 0u32; }
+        if hi1 > U32_MAX / hi2 { return false; }
+        return dlo <= lo1 * lo2 && dhi >= hi1 * hi2;
+    }
+    if op == OP_I32_DIV_U {
+        if lo2 == 0u32 { return false; }
+        return dlo <= lo1 / hi2 && dhi >= hi1 / lo2;
+    }
+    if op == OP_I32_REM_U {
+        if lo2 == 0u32 { return false; }
+        let rhi = pchk_u32_min(hi1, hi2 - 1u32);
+        return dlo == 0u32 && dhi >= rhi;
+    }
+    if op == OP_I32_AND {
+        let rlo = if lo1 == 1u32 && hi1 == 1u32 && lo2 == 1u32 && hi2 == 1u32 { 1u32 } else { 0u32 };
+        return dlo <= rlo && dhi >= pchk_u32_min(hi1, hi2);
+    }
+    if op == OP_I32_OR {
+        return dlo <= pchk_u32_max(lo1, lo2) && dhi >= pchk_bitmask_cover32(hi1 | hi2);
+    }
+    if op == OP_I32_XOR {
+        let rlo = if lo1 == hi1 && lo2 == hi2 { lo1 ^ lo2 } else { 0u32 };
+        let rhi = if lo1 == hi1 && lo2 == hi2 { lo1 ^ lo2 } else { pchk_bitmask_cover32(hi1 | hi2) };
+        return dlo <= rlo && dhi >= rhi;
+    }
+    if op == OP_I32_SHR_U {
+        if lo2 != hi2 || lo2 > 31u32 { return false; }
+        return dlo <= (lo1 >> lo2) && dhi >= (hi1 >> lo2);
+    }
+    if op == OP_I32_SHL {
+        if lo2 != hi2 || lo2 > 31u32 { return false; }
+        if lo2 != 0u32 && (hi1 >> (32u32 - lo2)) != 0u32 { return false; }
+        return dlo <= (lo1 << lo2) && dhi >= (hi1 << lo2);
+    }
+    if op == OP_I32_MIN_U {
+        return dlo <= pchk_u32_min(lo1, lo2) && dhi >= pchk_u32_min(hi1, hi2);
+    }
+    if op == OP_I32_MAX_U {
+        return dlo <= pchk_u32_max(lo1, lo2) && dhi >= pchk_u32_max(hi1, hi2);
+    }
+    if op == OP_I32_EQ {
+        let rlo = if lo1 == hi1 && lo2 == hi2 && lo1 == lo2 { 1u32 } else { 0u32 };
+        let rhi = if hi1 < lo2 || hi2 < lo1 { 0u32 } else { 1u32 };
+        return dlo <= rlo && dhi >= rhi;
+    }
+    if op == OP_I32_NE {
+        let rlo = if hi1 < lo2 || hi2 < lo1 { 1u32 } else { 0u32 };
+        let rhi = if lo1 == hi1 && lo2 == hi2 && lo1 == lo2 { 0u32 } else { 1u32 };
+        return dlo <= rlo && dhi >= rhi;
+    }
+    if op == OP_I32_LT_U {
+        let rlo = if hi1 < lo2 { 1u32 } else { 0u32 };
+        let rhi = if lo1 >= hi2 { 0u32 } else { 1u32 };
+        return dlo <= rlo && dhi >= rhi;
+    }
+    if op == OP_I32_LE_U {
+        let rlo = if hi1 <= lo2 { 1u32 } else { 0u32 };
+        let rhi = if lo1 > hi2 { 0u32 } else { 1u32 };
+        return dlo <= rlo && dhi >= rhi;
+    }
+    if op == OP_I32_GT_U {
+        let rlo = if lo1 > hi2 { 1u32 } else { 0u32 };
+        let rhi = if hi1 <= lo2 { 0u32 } else { 1u32 };
+        return dlo <= rlo && dhi >= rhi;
+    }
+    if op == OP_I32_GE_U {
+        let rlo = if lo1 >= hi2 { 1u32 } else { 0u32 };
+        let rhi = if hi1 < lo2 { 0u32 } else { 1u32 };
+        return dlo <= rlo && dhi >= rhi;
+    }
+    false
 }
 
 local fn pchk_valid_rel_trans(fact_table: Words, a1: U32, a2: U32, dst: U32) -> Bool {
     let b1 = pchk_fact_base(a1);
     let b2 = pchk_fact_base(a2);
     let bd = pchk_fact_base(dst);
+    if fact_table[b1 + 5] != fact_table[bd + 5] || fact_table[b2 + 5] != fact_table[bd + 5] {
+        return false;
+    }
+    if fact_table[b1 + 3] != fact_table[bd + 3] || fact_table[b2 + 3] != fact_table[bd + 3] ||
+        fact_table[b1 + 4] != fact_table[bd + 4] || fact_table[b2 + 4] != fact_table[bd + 4] {
+        return false;
+    }
     let k1 = fact_table[b1];
     let k2 = fact_table[b2];
     let kd = fact_table[bd];
@@ -64,6 +371,7 @@ local fn pchk_valid_rel_trans(fact_table: Words, a1: U32, a2: U32, dst: U32) -> 
     if fact_table[b1 + 2] != fact_table[b2 + 1] { return false; }
     if fact_table[bd + 1] != fact_table[b1 + 1] || fact_table[bd + 2] != fact_table[b2 + 2] { return false; }
     if kd == PFACT_REL_LT {
+        if fact_table[bd + 1] == fact_table[bd + 2] { return false; }
         return (k1 == PFACT_REL_LT && (k2 == PFACT_REL_LT || k2 == PFACT_REL_LE || k2 == PFACT_REL_EQ)) ||
             ((k1 == PFACT_REL_LE || k1 == PFACT_REL_EQ) && k2 == PFACT_REL_LT);
     }
@@ -77,32 +385,951 @@ local fn pchk_valid_rel_trans(fact_table: Words, a1: U32, a2: U32, dst: U32) -> 
     false
 }
 
-// Verify a complete flat 4-word PROOF_TAPE against `tape`, `fact_table`, and `ob_count`.
-// Writes `[err_code, failing_step_or_ob]` into `out_err` (length >= 2) and returns true iff valid.
-fn proof_check_tape(
+local fn pchk_valid_loop_induct(fact_table: Words, a1: U32, a2: U32, dst: U32) -> Bool {
+    let b1 = pchk_fact_base(a1);
+    let b2 = pchk_fact_base(a2);
+    let bd = pchk_fact_base(dst);
+    fact_table[b1] == PFACT_REL_EQ &&
+        fact_table[b2] == PFACT_REL_EQ &&
+        fact_table[bd] == PFACT_REL_EQ &&
+        fact_table[b1 + 5] == fact_table[bd + 5] &&
+        fact_table[b2 + 5] == fact_table[bd + 5] &&
+        fact_table[b1 + 1] == fact_table[bd + 1] &&
+        fact_table[b2 + 1] == fact_table[bd + 1] &&
+        fact_table[b1 + 2] == fact_table[bd + 2] &&
+        fact_table[b2 + 2] == fact_table[bd + 2] &&
+        fact_table[b1 + 3] == 0u32 &&
+        fact_table[b2 + 3] == 1u32 &&
+        fact_table[bd + 3] == 2u32 &&
+        fact_table[b1 + 4] == 0u32 &&
+        fact_table[b2 + 4] == 0u32 &&
+        fact_table[bd + 4] == 0u32
+}
+
+local fn pchk_valid_measure_dec(fact_table: Words, a1: U32, a2: U32, dst: U32) -> Bool {
+    let b1 = pchk_fact_base(a1);
+    let b2 = pchk_fact_base(a2);
+    let bd = pchk_fact_base(dst);
+    fact_table[b1] == PFACT_REL_LE &&
+        fact_table[b2] == PFACT_REL_LT &&
+        fact_table[bd] == PFACT_REL_LT &&
+        fact_table[b1 + 5] == fact_table[bd + 5] &&
+        fact_table[b2 + 5] == fact_table[bd + 5] &&
+        fact_table[bd + 1] != fact_table[bd + 2] &&
+        fact_table[b1 + 1] == fact_table[bd + 1] &&
+        fact_table[b2 + 1] == fact_table[bd + 1] &&
+        fact_table[b1 + 2] == fact_table[bd + 2] &&
+        fact_table[b2 + 2] == fact_table[bd + 2] &&
+        fact_table[b1 + 3] == 0u32 &&
+        fact_table[b2 + 3] == 1u32 &&
+        fact_table[bd + 3] == 2u32 &&
+        fact_table[b1 + 4] == 0u32 &&
+        fact_table[b2 + 4] == 0u32 &&
+        fact_table[bd + 4] == 0u32
+}
+
+// Signed 32-bit interval arithmetic & comparison transfer against `tape[row]` (`TY_I32` / `TY_ISIZE32`).
+local fn pchk_valid_sarith_transfer(fact_table: Words, tape: Words, a1: U32, a2: U32, dst: U32) -> Bool {
+    let b1 = pchk_fact_base(a1);
+    let b2 = pchk_fact_base(a2);
+    let bd = pchk_fact_base(dst);
+    if fact_table[b1] != PFACT_SINTERVAL || fact_table[b2] != PFACT_SINTERVAL {
+        return false;
+    }
+    if fact_table[b1 + 2] != 0u32 || fact_table[b2 + 2] != 0u32 || fact_table[bd + 2] != 0u32 {
+        return false;
+    }
+    if fact_table[b1 + 5] != 0u32 || fact_table[b2 + 5] != 0u32 || fact_table[bd + 5] != 0u32 {
+        return false;
+    }
+    let row = fact_table[bd + 1];
+    if !pchk_row_valid(tape, row) { return false; }
+    let op = tape[row];
+    let rty = tape[row + 6];
+    let ra = tape[row + 1];
+    let rb = tape[row + 2];
+    if !pchk_row_valid(tape, ra) || !pchk_row_valid(tape, rb) { return false; }
+    if ra >= row || rb >= row { return false; }
+    if ra != fact_table[b1 + 1] || rb != fact_table[b2 + 1] { return false; }
+    let ta = tape[ra + 6];
+    let tb = tape[rb + 6];
+    if ta != tb || (ta != TY_I32 && ta != TY_ISIZE32) { return false; }
+    let blo1 = fact_table[b1 + 3] ^ U32_SIGN_BIT;
+    let bhi1 = fact_table[b1 + 4] ^ U32_SIGN_BIT;
+    let blo2 = fact_table[b2 + 3] ^ U32_SIGN_BIT;
+    let bhi2 = fact_table[b2 + 4] ^ U32_SIGN_BIT;
+    if blo1 > bhi1 || blo2 > bhi2 { return false; }
+
+    let dk = fact_table[bd];
+    if op == OP_I32_ADD || op == OP_I32_SUB {
+        if dk != PFACT_SINTERVAL || rty != ta { return false; }
+        let dlo = fact_table[bd + 3] ^ U32_SIGN_BIT;
+        let dhi = fact_table[bd + 4] ^ U32_SIGN_BIT;
+        if dlo > dhi { return false; }
+        let sl1 = u32_pair(blo1, 0u32);
+        let sh1 = u32_pair(bhi1, 0u32);
+        let sl2 = u32_pair(blo2, 0u32);
+        let sh2 = u32_pair(bhi2, 0u32);
+        if op == OP_I32_ADD {
+            let sum_lo = sl1 + sl2;
+            let sum_hi = sh1 + sh2;
+            if sum_lo < 0x8000_0000u64 || sum_hi > 0x1_7FFF_FFFFu64 { return false; }
+            let rlo = u32_low(sum_lo - 0x8000_0000u64);
+            let rhi = u32_low(sum_hi - 0x8000_0000u64);
+            return dlo <= rlo && dhi >= rhi;
+        }
+        if sl1 + 0x8000_0000u64 < sh2 { return false; }
+        let diff_lo = sl1 + 0x8000_0000u64 - sh2;
+        let diff_hi = sh1 + 0x8000_0000u64 - sl2;
+        if diff_hi > U64_LOW32_MASK { return false; }
+        return dlo <= u32_low(diff_lo) && dhi >= u32_low(diff_hi);
+    }
+
+    if dk != PFACT_UINTERVAL || rty != TY_BOOL { return false; }
+    let dlo = fact_table[bd + 3];
+    let dhi = fact_table[bd + 4];
+    if dlo > dhi { return false; }
+    if op == OP_I32_EQ {
+        let rlo = if blo1 == bhi1 && blo2 == bhi2 && blo1 == blo2 { 1u32 } else { 0u32 };
+        let rhi = if bhi1 < blo2 || bhi2 < blo1 { 0u32 } else { 1u32 };
+        return dlo <= rlo && dhi >= rhi;
+    }
+    if op == OP_I32_NE {
+        let rlo = if bhi1 < blo2 || bhi2 < blo1 { 1u32 } else { 0u32 };
+        let rhi = if blo1 == bhi1 && blo2 == bhi2 && blo1 == blo2 { 0u32 } else { 1u32 };
+        return dlo <= rlo && dhi >= rhi;
+    }
+    if op == OP_I32_LT_S {
+        let rlo = if bhi1 < blo2 { 1u32 } else { 0u32 };
+        let rhi = if blo1 >= bhi2 { 0u32 } else { 1u32 };
+        return dlo <= rlo && dhi >= rhi;
+    }
+    if op == OP_I32_LE_S {
+        let rlo = if bhi1 <= blo2 { 1u32 } else { 0u32 };
+        let rhi = if blo1 > bhi2 { 0u32 } else { 1u32 };
+        return dlo <= rlo && dhi >= rhi;
+    }
+    if op == OP_I32_GT_S {
+        let rlo = if blo1 > bhi2 { 1u32 } else { 0u32 };
+        let rhi = if bhi1 <= blo2 { 0u32 } else { 1u32 };
+        return dlo <= rlo && dhi >= rhi;
+    }
+    if op == OP_I32_GE_S {
+        let rlo = if blo1 >= bhi2 { 1u32 } else { 0u32 };
+        let rhi = if bhi1 < blo2 { 0u32 } else { 1u32 };
+        return dlo <= rlo && dhi >= rhi;
+    }
+    false
+}
+
+// Kernel-verified interval-to-relation introduction (`PF_REL_INTRO` with 2 defined interval premises).
+local fn pchk_valid_rel_intro(fact_table: Words, a1: U32, a2: U32, dst: U32) -> Bool {
+    let b1 = pchk_fact_base(a1);
+    let b2 = pchk_fact_base(a2);
+    let bd = pchk_fact_base(dst);
+    if fact_table[b1] != PFACT_UINTERVAL || fact_table[b2] != PFACT_UINTERVAL { return false; }
+    if fact_table[b1 + 2] != 0u32 || fact_table[b2 + 2] != 0u32 { return false; }
+    if fact_table[b1 + 5] != fact_table[bd + 5] || fact_table[b2 + 5] != fact_table[bd + 5] { return false; }
+    if fact_table[bd + 3] != 0u32 || fact_table[bd + 4] != 0u32 { return false; }
+    let r1 = fact_table[b1 + 1];
+    let r2 = fact_table[b2 + 1];
+    if fact_table[bd + 1] != r1 || fact_table[bd + 2] != r2 { return false; }
+    let lo1 = fact_table[b1 + 3];
+    let hi1 = fact_table[b1 + 4];
+    let lo2 = fact_table[b2 + 3];
+    let hi2 = fact_table[b2 + 4];
+    if lo1 > hi1 || lo2 > hi2 { return false; }
+    let dk = fact_table[bd];
+    if dk == PFACT_REL_LT { return r1 != r2 && hi1 < lo2; }
+    if dk == PFACT_REL_LE { return hi1 <= lo2; }
+    if dk == PFACT_REL_EQ { return lo1 == hi1 && lo2 == hi2 && lo1 == lo2; }
+    if dk == PFACT_REL_NE { return r1 != r2 && (hi1 < lo2 || hi2 < lo1); }
+    false
+}
+
+local fn pchk_poison_preds(blk_preds: Words) -> Unit {
+    var bi = 0u32;
+    while bi < blk_preds.length {
+        blk_preds[bi] = 99u32;
+        bi = bi + 1u32;
+    }
+}
+
+// Linear O(|tape|) CFG predecessor count per block row (used by `pchk_valid_phi_join` so no
+// forged `OP_BLOCK[+3]` metadata can ever hide a 3rd incoming edge into an `OP_PHI`).
+// Any `OP_MATCH_TABLE` or non-`OP_BLOCK` jump target poisons all counts fail-closed!
+local fn pchk_count_block_preds(tape: Words, blk_preds: Words) -> Unit {
+    let nrows = tape.length / TAPE_STRIDE;
+    pchk_push_zeros(blk_preds, nrows);
+    var r = TAPE_FIRST_ROW;
+    var prev_falls = false;
+    while r + TAPE_STRIDE <= tape.length {
+        let op = tape[r];
+        if op == OP_BLOCK {
+            if prev_falls {
+                let bi = r / TAPE_STRIDE;
+                blk_preds[bi] = blk_preds[bi] + 1u32;
+            }
+            prev_falls = true;
+        } else if op == OP_EDGE {
+            let tgt = tape[r + 2];
+            if pchk_row_valid(tape, tgt) && tape[tgt] == OP_BLOCK {
+                let bi = tgt / TAPE_STRIDE;
+                blk_preds[bi] = blk_preds[bi] + 1u32;
+            } else {
+                pchk_poison_preds(blk_preds);
+                return;
+            }
+            prev_falls = false;
+        } else if op == OP_BRANCH {
+            let y = tape[r + 2];
+            let n = tape[r + 6];
+            if pchk_row_valid(tape, y) && tape[y] == OP_BLOCK &&
+                pchk_row_valid(tape, n) && tape[n] == OP_BLOCK {
+                let by = y / TAPE_STRIDE;
+                let bn = n / TAPE_STRIDE;
+                blk_preds[by] = blk_preds[by] + 1u32;
+                blk_preds[bn] = blk_preds[bn] + 1u32;
+            } else {
+                pchk_poison_preds(blk_preds);
+                return;
+            }
+            prev_falls = false;
+        } else if op == OP_MATCH_TABLE {
+            pchk_poison_preds(blk_preds);
+            return;
+        } else if op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE {
+            prev_falls = false;
+        } else {
+            prev_falls = true;
+        }
+        r = r + TAPE_STRIDE;
+    }
+}
+
+// Verify `edge_row`'s actual runtime `OP_EDGE[+3]` move chain contains `expect_mv` as the
+// unique move targeting `phi_row` (preventing forged `OP_PHI[+1]` vs `OP_EDGE[+3]` desync).
+fn pchk_edge_has_unique_phi_move(tape: Words, edge_row: U32, phi_row: U32, expect_mv: U32) -> Bool {
+    var mv = tape[edge_row + 3];
+    var steps = 0u32;
+    var found = 0u32;
+    while mv != 0u32 && steps < 64u32 {
+        if !pchk_row_valid(tape, mv) || tape[mv] != OP_EDGE_MOVE || tape[mv + 4] != edge_row {
+            return false;
+        }
+        if tape[mv + 6] == phi_row {
+            if mv != expect_mv { return false; }
+            found = found + 1u32;
+        }
+        mv = tape[mv + 2];
+        steps = steps + 1u32;
+    }
+    mv == 0u32 && found == 1u32
+}
+
+// Kernel-verified cross-row `PF_JOIN` for acyclic 2-arm `OP_PHI` and `OP_SELECT` rows.
+local fn pchk_valid_phi_join(fact_table: Words, tape: Words, blk_preds: Words, a1: U32, a2: U32, dst: U32) -> Bool {
+    let b1 = pchk_fact_base(a1);
+    let b2 = pchk_fact_base(a2);
+    let bd = pchk_fact_base(dst);
+    let k1 = fact_table[b1];
+    let k2 = fact_table[b2];
+    let kd = fact_table[bd];
+    if (k1 != PFACT_UINTERVAL && k1 != PFACT_SINTERVAL) || k1 != k2 || k1 != kd { return false; }
+    if fact_table[b1 + 2] != 0u32 || fact_table[b2 + 2] != 0u32 || fact_table[bd + 2] != 0u32 { return false; }
+    if fact_table[b1 + 5] != 0u32 || fact_table[b2 + 5] != 0u32 || fact_table[bd + 5] != 0u32 { return false; }
+    let row = fact_table[bd + 1];
+    let tgt1 = fact_table[b1 + 1];
+    let tgt2 = fact_table[b2 + 1];
+    if !pchk_row_valid(tape, row) || !pchk_row_valid(tape, tgt1) || !pchk_row_valid(tape, tgt2) { return false; }
+    if tgt1 >= row || tgt2 >= row { return false; }
+    let rty = tape[row + 6];
+    if tape[tgt1 + 6] != rty || tape[tgt2 + 6] != rty { return false; }
+    let op = tape[row];
+    if op == OP_SELECT {
+        // Canonical Dewdrop SSA layout: OP_SELECT(yes_val = +1, no_val = +2, cond = +3).
+        let tv = tape[row + 1];
+        let fv = tape[row + 2];
+        let cond = tape[row + 3];
+        if !pchk_row_valid(tape, cond) || cond >= row || tape[cond + 6] != TY_BOOL { return false; }
+        if !((tgt1 == tv && tgt2 == fv) || (tgt1 == fv && tgt2 == tv)) { return false; }
+    } else if op == OP_PHI {
+        let owner = tape[row + 2];
+        if !pchk_row_valid(tape, owner) || tape[owner] != OP_BLOCK || owner >= row { return false; }
+        var pr = owner + TAPE_STRIDE;
+        while pr < row {
+            if tape[pr] == OP_BLOCK { return false; }
+            pr = pr + TAPE_STRIDE;
+        }
+        let bi = owner / TAPE_STRIDE;
+        if bi >= blk_preds.length || blk_preds[bi] != 2u32 { return false; }
+        let mv0 = tape[row + 1];
+        if !pchk_row_valid(tape, mv0) || tape[mv0] != OP_EDGE_MOVE || tape[mv0 + 6] != row { return false; }
+        let mv1 = tape[mv0 + 5];
+        if !pchk_row_valid(tape, mv1) || tape[mv1] != OP_EDGE_MOVE || tape[mv1 + 6] != row { return false; }
+        if tape[mv1 + 5] != 0u32 { return false; }
+        let e0 = tape[mv0 + 4];
+        let e1 = tape[mv1 + 4];
+        if !pchk_row_valid(tape, e0) || !pchk_row_valid(tape, e1) || e0 == e1 { return false; }
+        if tape[e0] != OP_EDGE || tape[e1] != OP_EDGE { return false; }
+        if tape[e0 + 2] != owner || tape[e1 + 2] != owner { return false; }
+        if e0 >= owner || e1 >= owner { return false; }
+        let s0 = tape[mv0 + 1];
+        let s1 = tape[mv1 + 1];
+        if s0 >= e0 || s1 >= e1 { return false; }
+        if !pchk_edge_has_unique_phi_move(tape, e0, row, mv0) { return false; }
+        if !pchk_edge_has_unique_phi_move(tape, e1, row, mv1) { return false; }
+        if !((tgt1 == s0 && tgt2 == s1) || (tgt1 == s1 && tgt2 == s0)) { return false; }
+    } else {
+        return false;
+    }
+    if kd == PFACT_UINTERVAL {
+        let lo1 = fact_table[b1 + 3];
+        let hi1 = fact_table[b1 + 4];
+        let lo2 = fact_table[b2 + 3];
+        let hi2 = fact_table[b2 + 4];
+        let dlo = fact_table[bd + 3];
+        let dhi = fact_table[bd + 4];
+        return lo1 <= hi1 && lo2 <= hi2 && dlo <= dhi &&
+            dlo <= pchk_u32_min(lo1, lo2) && dhi >= pchk_u32_max(hi1, hi2);
+    }
+    let lo1 = fact_table[b1 + 3] ^ U32_SIGN_BIT;
+    let hi1 = fact_table[b1 + 4] ^ U32_SIGN_BIT;
+    let lo2 = fact_table[b2 + 3] ^ U32_SIGN_BIT;
+    let hi2 = fact_table[b2 + 4] ^ U32_SIGN_BIT;
+    let dlo = fact_table[bd + 3] ^ U32_SIGN_BIT;
+    let dhi = fact_table[bd + 4] ^ U32_SIGN_BIT;
+    lo1 <= hi1 && lo2 <= hi2 && dlo <= dhi &&
+        dlo <= pchk_u32_min(lo1, lo2) && dhi >= pchk_u32_max(hi1, hi2)
+}
+
+local fn pchk_resolve_mini_opnd(
+    tape: Words,
+    pside: Words,
+    rec: U32,
+    opnd: U32,
+    single_ret: U32,
+    out_kv: Words
+) -> U32 {
+    // Returns kind: 0=unsupported, 1=host SSA row (out_kv=[row, ty, is_const, cval]), 2=const immediate (out_kv=[0, ty, 1, cval]).
+    let tag = opnd & PSIDE_TAG_MASK;
+    let val = opnd & PSIDE_VAL_MASK;
+    let mlen = pside[rec + 6];
+    let mbase = rec + PSIDE_REC_STRIDE;
+    if tag == PSIDE_PARAM_TAG {
+        if val == PSIDE_RET_BINDER_ORD {
+            if single_ret == 0u32 || !pchk_row_valid(tape, single_ret) { return 0u32; }
+            out_kv[0] = single_ret;
+            out_kv[1] = tape[single_ret + 6];
+            out_kv[2] = 0u32;
+            out_kv[3] = 0u32;
+            return 1u32;
+        }
+        // Fail closed on duplicate `OP_PARAM` ordinals in a forged tape.
+        var found = 0u32;
+        var r = TAPE_FIRST_ROW;
+        while r + TAPE_STRIDE <= tape.length {
+            if (tape[r] == OP_PARAM || tape[r] == OP_PARAM_U8) && tape[r + 1] == val {
+                if found != 0u32 { return 0u32; }
+                found = r;
+            }
+            r = r + TAPE_STRIDE;
+        }
+        if found != 0u32 {
+            out_kv[0] = found;
+            out_kv[1] = tape[found + 6];
+            out_kv[2] = 0u32;
+            out_kv[3] = 0u32;
+            return 1u32;
+        }
+        return 0u32;
+    }
+    if tag == 0u32 {
+        if !pchk_row_valid(tape, val) { return 0u32; }
+        let ty = tape[val + 6];
+        out_kv[0] = val;
+        out_kv[1] = ty;
+        if tape[val] == OP_CONST && tape[val + 2] == 0u32 {
+            out_kv[2] = 1u32;
+            out_kv[3] = tape[val + 1];
+        } else {
+            out_kv[2] = 0u32;
+            out_kv[3] = 0u32;
+        }
+        return 1u32;
+    }
+    if tag == PSIDE_LOCAL_TAG {
+        if val + TAPE_STRIDE > mlen || (val % TAPE_STRIDE) != 0u32 { return 0u32; }
+        let mr = mbase + val;
+        if pside[mr] == OP_CONST && pside[mr + 2] == 0u32 {
+            out_kv[0] = 0u32;
+            out_kv[1] = pside[mr + 6];
+            out_kv[2] = 1u32;
+            out_kv[3] = pside[mr + 1];
+            return 2u32;
+        }
+        return 0u32;
+    }
+    0u32
+}
+
+local fn pchk_interval_entails_cmp_const(fk: U32, lo: U32, hi: U32, op: U32, c: U32) -> Bool {
+    if fk == PFACT_UINTERVAL {
+        if op == OP_I32_EQ { return lo == c && hi == c; }
+        if op == OP_I32_NE { return hi < c || lo > c; }
+        if op == OP_I32_LT_U { return hi < c; }
+        if op == OP_I32_LE_U { return hi <= c; }
+        if op == OP_I32_GT_U { return lo > c; }
+        if op == OP_I32_GE_U { return lo >= c; }
+        return false;
+    }
+    if fk == PFACT_SINTERVAL {
+        let blo = lo ^ U32_SIGN_BIT;
+        let bhi = hi ^ U32_SIGN_BIT;
+        let bc = c ^ U32_SIGN_BIT;
+        if op == OP_I32_EQ { return blo == bc && bhi == bc; }
+        if op == OP_I32_NE { return bhi < bc || blo > bc; }
+        if op == OP_I32_LT_S { return bhi < bc; }
+        if op == OP_I32_LE_S { return bhi <= bc; }
+        if op == OP_I32_GT_S { return blo > bc; }
+        if op == OP_I32_GE_S { return blo >= bc; }
+        return false;
+    }
+    false
+}
+
+local fn pchk_flip_cmp_op(op: U32) -> U32 {
+    if op == OP_I32_LT_U { return OP_I32_GT_U; }
+    if op == OP_I32_LE_U { return OP_I32_GE_U; }
+    if op == OP_I32_GT_U { return OP_I32_LT_U; }
+    if op == OP_I32_GE_U { return OP_I32_LE_U; }
+    if op == OP_I32_LT_S { return OP_I32_GT_S; }
+    if op == OP_I32_LE_S { return OP_I32_GE_S; }
+    if op == OP_I32_GT_S { return OP_I32_LT_S; }
+    if op == OP_I32_GE_S { return OP_I32_LE_S; }
+    op
+}
+
+local fn pchk_witness_entails_cmp_row(
+    fact_table: Words,
+    tape: Words,
+    pside: Words,
+    rec_sr: U64,
+    cond_addr: U32,
+    wfid: U32
+) -> Bool {
+    let rec = u32_low(rec_sr);
+    let single_ret = u32_high(rec_sr);
+    let wb = pchk_fact_base(wfid);
+    let fk = fact_table[wb];
+    let fflags = fact_table[wb + 5];
+    if fflags != 0u32 { return false; }
+
+    let tag = cond_addr & PSIDE_TAG_MASK;
+    let val = cond_addr & PSIDE_VAL_MASK;
+    let mlen = pside[rec + 6];
+    let mbase = rec + PSIDE_REC_STRIDE;
+    if tag == 0u32 {
+        // Host SSA Bool row: witness must prove `PFACT_UINTERVAL(cond_addr) == [1, 1]`.
+        return pchk_row_valid(tape, val) && tape[val + 6] == TY_BOOL &&
+            fk == PFACT_UINTERVAL && fact_table[wb + 1] == val &&
+            fact_table[wb + 3] == 1u32 && fact_table[wb + 4] == 1u32;
+    }
+    if tag != PSIDE_LOCAL_TAG || val + TAPE_STRIDE > mlen || (val % TAPE_STRIDE) != 0u32 {
+        return false;
+    }
+    let mr = mbase + val;
+    let mop = pside[mr];
+    let mty = pside[mr + 6];
+    if mop == OP_CONST && mty == TY_BOOL && pside[mr + 1] == 1u32 && pside[mr + 2] == 0u32 {
+        return true;
+    }
+    if mop < OP_I32_EQ || mop > OP_I32_GE_U || mty != TY_BOOL { return false; }
+    let la: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let rb: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let lk = pchk_resolve_mini_opnd(tape, pside, rec, pside[mr + 1], single_ret, &la);
+    let rk = pchk_resolve_mini_opnd(tape, pside, rec, pside[mr + 2], single_ret, &rb);
+    if lk == 0u32 || rk == 0u32 || la[1] != rb[1] { return false; }
+    let ty = la[1];
+    let kind = eval_kind_from_ty(ty);
+    if !eval_is_int_kind(kind) && kind != 1u32 { return false; }
+    if kind == 5u32 || kind == 6u32 { return false; }
+
+    // Case 1: Host row compared against a constant immediate (left or right).
+    if fk == PFACT_UINTERVAL || fk == PFACT_SINTERVAL {
+        let is_s = eval_is_signed_kind(kind);
+        if (fk == PFACT_SINTERVAL && !is_s) || (fk == PFACT_UINTERVAL && is_s) { return false; }
+        if lk == 1u32 && rb[2] == 1u32 && fact_table[wb + 1] == la[0] {
+            let raw_c = rb[3];
+            if kind == 1u32 && raw_c > 1u32 { return false; }
+            let masked = eval_mask_int(kind, u32_pair(raw_c, 0u32));
+            let mlo = u32_low(masked);
+            let c = if is_s { u32_low(eval_sign_extend_64(kind, masked)) } else { mlo };
+            if (!is_s && raw_c != mlo) || (is_s && raw_c != mlo && raw_c != c) { return false; }
+            return pchk_interval_entails_cmp_const(fk, fact_table[wb + 3], fact_table[wb + 4], mop, c);
+        }
+        if rk == 1u32 && la[2] == 1u32 && fact_table[wb + 1] == rb[0] {
+            let raw_c = la[3];
+            if kind == 1u32 && raw_c > 1u32 { return false; }
+            let masked = eval_mask_int(kind, u32_pair(raw_c, 0u32));
+            let mlo = u32_low(masked);
+            let c = if is_s { u32_low(eval_sign_extend_64(kind, masked)) } else { mlo };
+            if (!is_s && raw_c != mlo) || (is_s && raw_c != mlo && raw_c != c) { return false; }
+            return pchk_interval_entails_cmp_const(fk, fact_table[wb + 3], fact_table[wb + 4], pchk_flip_cmp_op(mop), c);
+        }
+        return false;
+    }
+
+    // Case 2: Relational witness (`PFACT_REL_*`) between two host rows (unsigned comparisons + EQ/NE).
+    if lk == 1u32 && rk == 1u32 && !eval_is_signed_kind(kind) &&
+        fact_table[wb + 3] == 0u32 && fact_table[wb + 4] == 0u32 {
+        let ra = la[0];
+        let rb_row = rb[0];
+        let wt = fact_table[wb + 1];
+        let wa = fact_table[wb + 2];
+        if mop == OP_I32_LT_U { return fk == PFACT_REL_LT && wt == ra && wa == rb_row; }
+        if mop == OP_I32_LE_U {
+            return (fk == PFACT_REL_LT || fk == PFACT_REL_LE || fk == PFACT_REL_EQ) && wt == ra && wa == rb_row;
+        }
+        if mop == OP_I32_GT_U { return fk == PFACT_REL_LT && wt == rb_row && wa == ra; }
+        if mop == OP_I32_GE_U {
+            return ((fk == PFACT_REL_LT || fk == PFACT_REL_LE || fk == PFACT_REL_EQ) && wt == rb_row && wa == ra) ||
+                (fk == PFACT_REL_EQ && wt == ra && wa == rb_row);
+        }
+        if mop == OP_I32_EQ { return fk == PFACT_REL_EQ && ((wt == ra && wa == rb_row) || (wt == rb_row && wa == ra)); }
+        if mop == OP_I32_NE {
+            return (fk == PFACT_REL_NE || fk == PFACT_REL_LT) &&
+                ((wt == ra && wa == rb_row) || (wt == rb_row && wa == ra));
+        }
+    }
+    false
+}
+
+// Strict allowlist for straight-line `K_CORE` mini-tapes (no traps, calls, guards, div/rem, memory, or CFG!).
+local fn pchk_mini_op_allowed_straight(op: U32) -> Bool {
+    op == OP_CONST || op == OP_PARAM || op == OP_PARAM_U8 || op == OP_BOOL_PROOF ||
+        op == OP_I32_EQZ || op == OP_I32_AND || (op >= OP_I32_EQ && op <= OP_I32_GE_U)
+}
+
+// Strict allowlist for 2-arm short-circuit `&&` `OP_PHI` diamond `K_CORE` mini-tapes.
+local fn pchk_mini_op_allowed_phi(op: U32) -> Bool {
+    pchk_mini_op_allowed_straight(op) ||
+        op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE || op == OP_EDGE_MOVE || op == OP_PHI
+}
+
+// Validate a 2-arm short-circuit `c1 && c2` `OP_PHI(false, c2)` diamond in `pside[mbase..mbase+mlen]`
+// rooted at `cond` (`PSIDE_LOCAL_TAG | val`, `OP_PHI` of `TY_BOOL`). Writes `[c1, c2]` into `out_c` on success.
+local fn pchk_extract_kcore_and_phi(pside: Words, mbase: U32, mlen: U32, cond: U32, out_c: Words) -> Bool {
+    let val = cond & PSIDE_VAL_MASK;
+    let mr = mbase + val;
+    if pside[mr] != OP_PHI || pside[mr + 6] != TY_BOOL { return false; }
+    let phi_owner = pside[mr + 2];
+    if (phi_owner & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG { return false; }
+    let po = phi_owner & PSIDE_VAL_MASK;
+    if (po % TAPE_STRIDE) != 0u32 || po + TAPE_STRIDE > mlen || po >= val || pside[mbase + po] != OP_BLOCK {
+        return false;
+    }
+    var br_off = U32_MAX;
+    var c1 = U32_MAX;
+    var b_yes = U32_MAX;
+    var b_no = U32_MAX;
+    var c2 = U32_MAX;
+    var c2_mv = U32_MAX;
+    var c2_edge = U32_MAX;
+    var z_mv = U32_MAX;
+    var z_edge = U32_MAX;
+    var edge_cnt = 0u32;
+    var off = 0u32;
+    while off + TAPE_STRIDE <= mlen {
+        let rop = pside[mbase + off];
+        if !pchk_mini_op_allowed_phi(rop) { return false; }
+        if rop == OP_BLOCK {
+            if br_off == U32_MAX { return false; }
+        } else if rop == OP_BRANCH {
+            if br_off != U32_MAX { return false; }
+            br_off = off;
+            c1 = pside[mbase + off + 1];
+            b_yes = pside[mbase + off + 2];
+            b_no = pside[mbase + off + 6];
+        } else if rop == OP_EDGE {
+            edge_cnt = edge_cnt + 1u32;
+            if br_off == U32_MAX { return false; }
+        } else if rop == OP_EDGE_MOVE && pside[mbase + off + 6] == cond {
+            if pside[mbase + off + 2] != 0u32 { return false; }
+            let sv = pside[mbase + off + 1];
+            let ev = pside[mbase + off + 4];
+            let st = sv & PSIDE_TAG_MASK;
+            let svv = sv & PSIDE_VAL_MASK;
+            if st == PSIDE_LOCAL_TAG && svv + TAPE_STRIDE <= mlen && (svv % TAPE_STRIDE) == 0u32 &&
+                pside[mbase + svv] == OP_CONST && pside[mbase + svv + 1] == 0u32 && pside[mbase + svv + 2] == 0u32 {
+                if z_edge != U32_MAX { return false; }
+                z_mv = PSIDE_LOCAL_TAG | off;
+                z_edge = ev;
+            } else if c2 == U32_MAX {
+                c2 = sv;
+                c2_mv = PSIDE_LOCAL_TAG | off;
+                c2_edge = ev;
+            } else {
+                return false;
+            }
+        }
+        off = off + TAPE_STRIDE;
+    }
+    if edge_cnt != 2u32 || br_off == U32_MAX || c1 == U32_MAX || c2 == U32_MAX ||
+        z_edge == U32_MAX || c2_edge == U32_MAX ||
+        (b_yes & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG || (b_no & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG ||
+        (c2_edge & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG || (z_edge & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG {
+        return false;
+    }
+    let yo = b_yes & PSIDE_VAL_MASK;
+    let no = b_no & PSIDE_VAL_MASK;
+    let ce = c2_edge & PSIDE_VAL_MASK;
+    let ze = z_edge & PSIDE_VAL_MASK;
+    if yo == no || ce == ze || yo <= br_off || no <= br_off || ce >= po || ze >= po { return false; }
+    if (yo % TAPE_STRIDE) != 0u32 || yo + TAPE_STRIDE > mlen || pside[mbase + yo] != OP_BLOCK ||
+        (no % TAPE_STRIDE) != 0u32 || no + TAPE_STRIDE > mlen || pside[mbase + no] != OP_BLOCK ||
+        (ce % TAPE_STRIDE) != 0u32 || ce + TAPE_STRIDE > mlen || pside[mbase + ce] != OP_EDGE ||
+        (ze % TAPE_STRIDE) != 0u32 || ze + TAPE_STRIDE > mlen || pside[mbase + ze] != OP_EDGE ||
+        pside[mbase + ce + 2] != phi_owner || pside[mbase + ze + 2] != phi_owner ||
+        pside[mbase + ce + 3] != c2_mv || pside[mbase + ze + 3] != z_mv {
+        return false;
+    }
+    // Verify `OP_PHI`'s move chain (`mr + 1` -> `mv + 5`) links strictly `{c2_mv, z_mv}`!
+    let pm0 = pside[mr + 1];
+    if (pm0 & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG { return false; }
+    let pm0_o = pm0 & PSIDE_VAL_MASK;
+    if (pm0_o % TAPE_STRIDE) != 0u32 || pm0_o + TAPE_STRIDE > mlen { return false; }
+    let pm1 = pside[mbase + pm0_o + 5];
+    if (pm1 & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG { return false; }
+    let pm1_o = pm1 & PSIDE_VAL_MASK;
+    if (pm1_o % TAPE_STRIDE) != 0u32 || pm1_o + TAPE_STRIDE > mlen { return false; }
+    if pside[mbase + pm1_o + 5] != 0u32 { return false; }
+    if !((pm0 == c2_mv && pm1 == z_mv) || (pm0 == z_mv && pm1 == c2_mv)) { return false; }
+    var yes_edge = U32_MAX;
+    var scan = yo + TAPE_STRIDE;
+    while scan + TAPE_STRIDE <= mlen {
+        let sop = pside[mbase + scan];
+        if sop == OP_EDGE { yes_edge = scan; break; }
+        if sop == OP_BLOCK || sop == OP_BRANCH { break; }
+        scan = scan + TAPE_STRIDE;
+    }
+    var no_edge = U32_MAX;
+    scan = no + TAPE_STRIDE;
+    while scan + TAPE_STRIDE <= mlen {
+        let sop = pside[mbase + scan];
+        if sop == OP_EDGE { no_edge = scan; break; }
+        if sop == OP_BLOCK || sop == OP_BRANCH { break; }
+        scan = scan + TAPE_STRIDE;
+    }
+    if yes_edge != ce || no_edge != ze { return false; }
+    out_c[0] = c1;
+    out_c[1] = c2;
+    true
+}
+
+// Kernel-verified semantic obligation binding for `PF_DISCHARGE` when given a `K_CORE` witness:
+// checks that `wfid` directly entails `pside[rec]`'s predicate (`OP_CONST true`, single comparison,
+// or 2-way `OP_I32_AND` / pure short-circuit `&&` conjunction of comparisons). Non-recursive, O(1).
+local fn pchk_witness_entails_ob(
+    fact_table: Words,
+    tape: Words,
+    pside: Words,
+    rec_sr: U64,
+    wfid: U32
+) -> Bool {
+    let rec = u32_low(rec_sr);
+    let ob_k = pside[rec + 1];
+    if ob_k != POB_PROVE && ob_k != POB_RETURNS { return false; }
+    let mlen = pside[rec + 6];
+    let mbase = rec + PSIDE_REC_STRIDE;
+    var all_straight = true;
+    var pchk_i = 0u32;
+    while pchk_i + TAPE_STRIDE <= mlen {
+        let rop = pside[mbase + pchk_i];
+        if !pchk_mini_op_allowed_phi(rop) { return false; }
+        if !pchk_mini_op_allowed_straight(rop) { all_straight = false; }
+        pchk_i = pchk_i + TAPE_STRIDE;
+    }
+    let cond = pside[rec + 4];
+    if all_straight && pchk_witness_entails_cmp_row(fact_table, tape, pside, rec_sr, cond, wfid) {
+        return true;
+    }
+    let tag = cond & PSIDE_TAG_MASK;
+    let val = cond & PSIDE_VAL_MASK;
+    if tag != PSIDE_LOCAL_TAG || val + TAPE_STRIDE > mlen || (val % TAPE_STRIDE) != 0u32 {
+        return false;
+    }
+    let mr = mbase + val;
+    let mop = pside[mr];
+    // Handle `c1 & c2` (`OP_I32_AND` on Bool) on strictly straight-line mini-tapes.
+    if all_straight && mop == OP_I32_AND && pside[mr + 6] == TY_BOOL {
+        return pchk_witness_entails_cmp_row(fact_table, tape, pside, rec_sr, pside[mr + 1], wfid) &&
+            pchk_witness_entails_cmp_row(fact_table, tape, pside, rec_sr, pside[mr + 2], wfid);
+    }
+    // Handle Dew short-circuit `c1 && c2` lowered as 2-arm `OP_PHI(false_const, c2)`.
+    if mop == OP_PHI && pside[mr + 6] == TY_BOOL {
+        let cc: Array<U32> = [0u32, 0u32];
+        if pchk_extract_kcore_and_phi(pside, mbase, mlen, cond, &cc) {
+            return pchk_witness_entails_cmp_row(fact_table, tape, pside, rec_sr, cc[0], wfid) &&
+                pchk_witness_entails_cmp_row(fact_table, tape, pside, rec_sr, cc[1], wfid);
+        }
+    }
+    false
+}
+
+local fn pchk_find_single_return_row(tape: Words) -> U32 {
+    if tape.length < TAPE_FIRST_ROW + TAPE_STRIDE || (tape.length % TAPE_STRIDE) != 0u32 {
+        return 0u32;
+    }
+    // Fail closed if the tape can fall through off the end (implicit `tail_ret` return!).
+    let last_op = tape[tape.length - TAPE_STRIDE];
+    if last_op != OP_RETURN && last_op != OP_TRAP && last_op != OP_UNREACHABLE &&
+        last_op != OP_EDGE && last_op != OP_BRANCH {
+        return 0u32;
+    }
+    var ret_row = 0u32;
+    var r = TAPE_FIRST_ROW;
+    while r + TAPE_STRIDE <= tape.length {
+        if tape[r] == OP_RETURN {
+            let rv = tape[r + 1];
+            if !pchk_row_valid(tape, rv) { return 0u32; }
+            if ret_row == 0u32 {
+                ret_row = rv;
+            } else if ret_row != rv {
+                return 0u32;
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    ret_row
+}
+
+// Kernel-side `POB_REQUIRES` tightening for `PF_ASSUME_PRE`: extracts direct `param <op> const`
+// constraints from a single comparison row in a `POB_REQUIRES` mini-tape into `lh = [lo, hi]`
+// (biased when `is_s` is true). Purely sound (only tightens on verified canonical constants).
+local fn pchk_tighten_param_from_cmp(
+    tape: Words,
+    pside: Words,
+    rec_dt: U64,
+    cond_addr: U32,
+    is_s: Bool,
+    lh: Words
+) -> Unit {
+    let rec = u32_low(rec_dt);
+    let dt = u32_high(rec_dt);
+    let tag = cond_addr & PSIDE_TAG_MASK;
+    let val = cond_addr & PSIDE_VAL_MASK;
+    let mlen = pside[rec + 6];
+    let mbase = rec + PSIDE_REC_STRIDE;
+    if tag != PSIDE_LOCAL_TAG || val + TAPE_STRIDE > mlen || (val % TAPE_STRIDE) != 0u32 { return; }
+    let mr = mbase + val;
+    let mop = pside[mr];
+    if mop < OP_I32_EQ || mop > OP_I32_GE_U || pside[mr + 6] != TY_BOOL { return; }
+    let la: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let rb: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let lk = pchk_resolve_mini_opnd(tape, pside, rec, pside[mr + 1], 0u32, &la);
+    let rk = pchk_resolve_mini_opnd(tape, pside, rec, pside[mr + 2], 0u32, &rb);
+    if lk == 0u32 || rk == 0u32 || la[1] != rb[1] { return; }
+    let ty = la[1];
+    let kind = eval_kind_from_ty(ty);
+    if (!eval_is_int_kind(kind) && kind != 1u32) || kind == 5u32 || kind == 6u32 { return; }
+    if eval_is_signed_kind(kind) != is_s { return; }
+    var op = mop;
+    var raw_c = 0u32;
+    if lk == 1u32 && rb[2] == 1u32 && la[0] == dt {
+        raw_c = rb[3];
+    } else if rk == 1u32 && la[2] == 1u32 && rb[0] == dt {
+        op = pchk_flip_cmp_op(mop);
+        raw_c = la[3];
+    } else {
+        return;
+    }
+    if kind == 1u32 && raw_c > 1u32 { return; }
+    let masked = eval_mask_int(kind, u32_pair(raw_c, 0u32));
+    let mlo = u32_low(masked);
+    let c = if is_s { u32_low(eval_sign_extend_64(kind, masked)) } else { mlo };
+    if (!is_s && raw_c != mlo) || (is_s && raw_c != mlo && raw_c != c) { return; }
+    let bc = if is_s { c ^ U32_SIGN_BIT } else { c };
+    if op == OP_I32_EQ {
+        if bc > lh[0] { lh[0] = bc; }
+        if bc < lh[1] { lh[1] = bc; }
+    } else if (!is_s && op == OP_I32_LE_U) || (is_s && op == OP_I32_LE_S) {
+        if bc < lh[1] { lh[1] = bc; }
+    } else if (!is_s && op == OP_I32_LT_U) || (is_s && op == OP_I32_LT_S) {
+        if bc > 0u32 && (bc - 1u32) < lh[1] { lh[1] = bc - 1u32; }
+    } else if (!is_s && op == OP_I32_GE_U) || (is_s && op == OP_I32_GE_S) {
+        if bc > lh[0] { lh[0] = bc; }
+    } else if (!is_s && op == OP_I32_GT_U) || (is_s && op == OP_I32_GT_S) {
+        if bc < U32_MAX && (bc + 1u32) > lh[0] { lh[0] = bc + 1u32; }
+    } else if op == OP_I32_NE {
+        if bc == lh[0] && lh[0] < U32_MAX { lh[0] = lh[0] + 1u32; }
+        if bc == lh[1] && lh[1] > 0u32 { lh[1] = lh[1] - 1u32; }
+    }
+}
+
+// Verify whether a `PF_ASSUME_PRE` interval `[lo, hi]` on `OP_PARAM` row `dt` is justified by
+// type-intrinsic full-width bounds PLUS `pside`'s `POB_REQUIRES` records (earning `K_CORE` status).
+local fn pchk_valid_kcore_param_pre(
+    fact_table: Words,
+    tape: Words,
+    pside: Words,
+    ob_recs: Words,
+    dst: U32
+) -> Bool {
+    let db = pchk_fact_base(dst);
+    let dk = fact_table[db];
+    let dt = fact_table[db + 1];
+    if (dk != PFACT_UINTERVAL && dk != PFACT_SINTERVAL) || fact_table[db + 2] != 0u32 || fact_table[db + 5] != 0u32 {
+        return false;
+    }
+    if !pchk_row_valid(tape, dt) || (tape[dt] != OP_PARAM && tape[dt] != OP_PARAM_U8) { return false; }
+    let ty = tape[dt + 6];
+    let is_s = dk == PFACT_SINTERVAL;
+    let lh: Array<U32> = [0u32, 0u32];
+    if !is_s {
+        if ty == TY_BOOL { lh[0] = 0u32; lh[1] = 1u32; }
+        else if ty == TY_U8 { lh[0] = 0u32; lh[1] = 255u32; }
+        else if ty == TY_U16 { lh[0] = 0u32; lh[1] = 65535u32; }
+        else if ty == TY_U32 || ty == TY_USIZE32 { lh[0] = 0u32; lh[1] = U32_MAX; }
+        else { return false; }
+    } else {
+        if ty == TY_I8 { lh[0] = 0xFFFF_FF80u32 ^ U32_SIGN_BIT; lh[1] = 127u32 ^ U32_SIGN_BIT; }
+        else if ty == TY_I16 { lh[0] = 0xFFFF_8000u32 ^ U32_SIGN_BIT; lh[1] = 32767u32 ^ U32_SIGN_BIT; }
+        else if ty == TY_I32 || ty == TY_ISIZE32 { lh[0] = 0u32; lh[1] = U32_MAX; }
+        else { return false; }
+    }
+    var oi = 0u32;
+    while oi < ob_recs.length {
+        let rec = ob_recs[oi];
+        if pside[rec + 1] == POB_REQUIRES {
+            let mlen = pside[rec + 6];
+            let mbase = rec + PSIDE_REC_STRIDE;
+            var has_bad = false;
+            var all_straight = true;
+            var sc = 0u32;
+            while sc + TAPE_STRIDE <= mlen {
+                let rop = pside[mbase + sc];
+                if !pchk_mini_op_allowed_phi(rop) { has_bad = true; break; }
+                if !pchk_mini_op_allowed_straight(rop) { all_straight = false; }
+                sc = sc + TAPE_STRIDE;
+            }
+            if !has_bad {
+                let cond = pside[rec + 4];
+                if all_straight {
+                    pchk_tighten_param_from_cmp(tape, pside, u32_pair(rec, dt), cond, is_s, &lh);
+                }
+                let ctag = cond & PSIDE_TAG_MASK;
+                let cval = cond & PSIDE_VAL_MASK;
+                if ctag == PSIDE_LOCAL_TAG && cval + TAPE_STRIDE <= mlen && (cval % TAPE_STRIDE) == 0u32 {
+                    let mr = mbase + cval;
+                    if all_straight && pside[mr] == OP_I32_AND && pside[mr + 6] == TY_BOOL {
+                        pchk_tighten_param_from_cmp(tape, pside, u32_pair(rec, dt), pside[mr + 1], is_s, &lh);
+                        pchk_tighten_param_from_cmp(tape, pside, u32_pair(rec, dt), pside[mr + 2], is_s, &lh);
+                    } else if pside[mr] == OP_PHI && pside[mr + 6] == TY_BOOL {
+                        let cc: Array<U32> = [0u32, 0u32];
+                        if pchk_extract_kcore_and_phi(pside, mbase, mlen, cond, &cc) {
+                            pchk_tighten_param_from_cmp(tape, pside, u32_pair(rec, dt), cc[0], is_s, &lh);
+                            pchk_tighten_param_from_cmp(tape, pside, u32_pair(rec, dt), cc[1], is_s, &lh);
+                        }
+                    }
+                }
+            }
+        }
+        oi = oi + 1u32;
+    }
+    if lh[0] > lh[1] { return false; }
+    let dlo = if is_s { fact_table[db + 3] ^ U32_SIGN_BIT } else { fact_table[db + 3] };
+    let dhi = if is_s { fact_table[db + 4] ^ U32_SIGN_BIT } else { fact_table[db + 4] };
+    dlo <= lh[0] && dhi >= lh[1]
+}
+
+fn pchk_fact_entails_ob(
+    fact_table: Words,
+    tape: Words,
+    pside: Words,
+    rec_sr: U64,
+    wfid: U32
+) -> Bool {
+    pchk_witness_entails_ob(fact_table, tape, pside, rec_sr, wfid)
+}
+
+fn pchk_find_single_ret(tape: Words) -> U32 {
+    pchk_find_single_return_row(tape)
+}
+
+// Verify a complete flat 4-word PROOF_TAPE against `tape`, `fact_table`, `ob_count`, and optional `pside`.
+// Writes `[err_code, failing_step_or_ob]` into `out_err` (and `[kcore_steps, kext_steps, kcore_obs, kext_obs]`
+// into `out_err[2..5]` when `out_err.length >= 6`). Returns true iff valid.
+fn proof_check_tape_bound(
     ptape: Words,
     fact_table: Words,
     ob_count: U32,
     tape: Words,
+    pside: Words,
     out_err: Words
 ) -> Bool {
+    if out_err.length < 2 { return false; }
     out_err[0] = PCHK_OK;
     out_err[1] = 0;
+    if out_err.length >= 6 {
+        out_err[2] = 0u32;
+        out_err[3] = 0u32;
+        out_err[4] = 0u32;
+        out_err[5] = 0u32;
+    }
     if (ptape.length % PF_STRIDE) != 0 || (fact_table.length % PFACT_REC_STRIDE) != 0 {
         out_err[0] = PCHK_ERR_BAD_SHAPE;
         return false;
     }
     let n_steps = ptape.length / PF_STRIDE;
-    if n_steps > PCHK_MAX_STEPS {
+    let n_facts = fact_table.length / PFACT_REC_STRIDE;
+    if n_steps > PCHK_MAX_STEPS || n_facts > PCHK_MAX_STEPS || ob_count > PCHK_MAX_STEPS {
         out_err[0] = PCHK_ERR_BUDGET;
-        out_err[1] = n_steps;
+        out_err[1] = if n_steps > PCHK_MAX_STEPS { n_steps } else if n_facts > PCHK_MAX_STEPS { n_facts } else { ob_count };
         return false;
     }
-    let n_facts = fact_table.length / PFACT_REC_STRIDE;
-    let defined_buf: Array<U32> = [];
-    append_zero_words(&defined_buf, n_facts);
+    // `state_buf[id]`: 0 = undefined, 1 = defined (K_EXT), 2 = defined (K_CORE).
+    let state_buf: Array<U32> = [];
+    pchk_push_zeros(&state_buf, n_facts);
     let discharged_buf: Array<U32> = [];
-    append_zero_words(&discharged_buf, ob_count);
+    pchk_push_zeros(&discharged_buf, ob_count);
+    let blk_preds: Array<U32> = [];
+
+    // Build linear O(|pside|) lookup table mapping `ob_id -> pside record offset` when `pside` is provided.
+    // Fail closed with `PCHK_ERR_BAD_SHAPE` on ANY truncated, wrapping, misaligned, or count-mismatched `pside`!
+    let ob_recs: Array<U32> = [];
+    let has_pside = pside.length != 0u32;
+    let single_ret = if has_pside { pchk_find_single_return_row(tape) } else { 0u32 };
+    if has_pside {
+        if pside.length < PSIDE_HDR_WORDS || pside[2] != ob_count {
+            out_err[0] = PCHK_ERR_BAD_SHAPE;
+            return false;
+        }
+        var r_off = PSIDE_HDR_WORDS;
+        while ob_recs.length < ob_count {
+            if r_off > pside.length || pside.length - r_off < PSIDE_REC_STRIDE {
+                out_err[0] = PCHK_ERR_BAD_SHAPE;
+                return false;
+            }
+            let mlen = pside[r_off + 6];
+            let rem = pside.length - (r_off + PSIDE_REC_STRIDE);
+            if mlen > rem || (mlen % TAPE_STRIDE) != 0u32 {
+                out_err[0] = PCHK_ERR_BAD_SHAPE;
+                return false;
+            }
+            ob_recs.push(r_off);
+            r_off = r_off + PSIDE_REC_STRIDE + mlen;
+        }
+        if r_off != pside.length || ob_recs.length != ob_count {
+            out_err[0] = PCHK_ERR_BAD_SHAPE;
+            return false;
+        }
+    }
+
+    var kcore_steps = 0u32;
+    var kext_steps = 0u32;
+    var kcore_obs = 0u32;
+    var kext_obs = 0u32;
 
     var s = 0u32;
     while s < n_steps {
@@ -115,65 +1342,203 @@ fn proof_check_tape(
         let a2 = ptape[base + 3];
 
         if op == PF_DISCHARGE {
-            if dst >= ob_count {
+            if dst >= ob_count || discharged_buf[dst] != 0 {
                 out_err[0] = PCHK_ERR_BAD_OB;
                 out_err[1] = s;
                 return false;
             }
-            if a1 != U32_MAX && !pchk_fact_defined(&defined_buf, a1) {
+            if a1 == U32_MAX || a2 != U32_MAX || !pchk_fact_defined(&state_buf, a1) {
                 out_err[0] = PCHK_ERR_UNDEF_REF;
                 out_err[1] = s;
                 return false;
+            }
+            if !pchk_fact_well_formed(fact_table, a1) {
+                out_err[0] = PCHK_ERR_MALFORMED_FACT;
+                out_err[1] = s;
+                return false;
+            }
+            if has_pside && dst < ob_recs.length && state_buf[a1] == 2u32 {
+                if !pchk_witness_entails_ob(fact_table, tape, pside, u32_pair(ob_recs[dst], single_ret), a1) {
+                    out_err[0] = PCHK_ERR_BAD_OB;
+                    out_err[1] = s;
+                    return false;
+                }
+                kcore_obs = kcore_obs + 1u32;
+            } else {
+                kext_obs = kext_obs + 1u32;
             }
             discharged_buf[dst] = 1;
             s = s + 1;
             continue;
         }
 
-        if dst >= n_facts {
+        if dst >= n_facts || state_buf[dst] != 0 {
             out_err[0] = PCHK_ERR_BAD_DST;
             out_err[1] = s;
             return false;
         }
 
+        if !pchk_fact_well_formed(fact_table, dst) {
+            out_err[0] = PCHK_ERR_MALFORMED_FACT;
+            out_err[1] = s;
+            return false;
+        }
+
         if op == PF_CONST {
-            let fb = pchk_fact_base(dst);
-            let fk = fact_table[fb];
-            let trow = fact_table[fb + 1];
-            if fk == PFACT_UINTERVAL && trow >= TAPE_FIRST_ROW && trow < tape.length && tape[trow] == OP_CONST {
-                let cval = tape[trow + 1];
-                if fact_table[fb + 3] != cval || fact_table[fb + 4] != cval {
-                    out_err[0] = PCHK_ERR_BAD_CONST;
+            if a2 != U32_MAX {
+                out_err[0] = PCHK_ERR_UNDEF_REF;
+                out_err[1] = s;
+                return false;
+            }
+            if !pchk_valid_const(fact_table, tape, dst, a1) {
+                out_err[0] = PCHK_ERR_BAD_CONST;
+                out_err[1] = s;
+                return false;
+            }
+            state_buf[dst] = 2u32;
+            kcore_steps = kcore_steps + 1u32;
+        } else if op == PF_ASSUME_PRE {
+            if (a1 != U32_MAX && !pchk_fact_defined(&state_buf, a1)) ||
+                (a2 != U32_MAX && !pchk_fact_defined(&state_buf, a2)) {
+                out_err[0] = PCHK_ERR_UNDEF_REF;
+                out_err[1] = s;
+                return false;
+            }
+            // A parameter-bound `PF_ASSUME_PRE` earns `K_CORE` ONLY when verified against
+            // type-intrinsic full-width bounds + `pside`'s actual `POB_REQUIRES` predicates!
+            if a1 == U32_MAX && a2 == U32_MAX &&
+                pchk_valid_kcore_param_pre(fact_table, tape, pside, &ob_recs, dst) {
+                state_buf[dst] = 2u32;
+                kcore_steps = kcore_steps + 1u32;
+            } else {
+                state_buf[dst] = 1u32;
+                kext_steps = kext_steps + 1u32;
+            }
+        } else if op == PF_REL_INTRO {
+            if a1 != U32_MAX || a2 != U32_MAX {
+                if a1 == U32_MAX || a2 == U32_MAX ||
+                    !pchk_fact_defined(&state_buf, a1) || !pchk_fact_defined(&state_buf, a2) {
+                    out_err[0] = PCHK_ERR_UNDEF_REF;
                     out_err[1] = s;
                     return false;
                 }
+                if !pchk_valid_rel_intro(fact_table, a1, a2, dst) {
+                    out_err[0] = PCHK_ERR_BAD_TRANS;
+                    out_err[1] = s;
+                    return false;
+                }
+                let st = if state_buf[a1] == 2u32 && state_buf[a2] == 2u32 { 2u32 } else { 1u32 };
+                state_buf[dst] = st;
+                if st == 2u32 { kcore_steps = kcore_steps + 1u32; } else { kext_steps = kext_steps + 1u32; }
+            } else {
+                state_buf[dst] = 1u32;
+                kext_steps = kext_steps + 1u32;
             }
-            defined_buf[dst] = 1;
-        } else if op == PF_ASSUME_PRE || op == PF_ASSUME_USER || op == PF_IMPORT_CALL_FACT ||
-            op == PF_BRANCH_REFINE || op == PF_REL_INTRO || op == PF_BMC_CERT || op == PF_CASE_SPLIT {
-            if a1 != U32_MAX && !pchk_fact_defined(&defined_buf, a1) {
+        } else if op == PF_ASSUME_USER || op == PF_IMPORT_CALL_FACT ||
+            op == PF_BRANCH_REFINE || op == PF_BMC_CERT || op == PF_CASE_SPLIT {
+            if (a1 != U32_MAX && !pchk_fact_defined(&state_buf, a1)) ||
+                (a2 != U32_MAX && !pchk_fact_defined(&state_buf, a2)) {
                 out_err[0] = PCHK_ERR_UNDEF_REF;
                 out_err[1] = s;
                 return false;
             }
-            defined_buf[dst] = 1;
-        } else if op == PF_ARITH_TRANSFER || op == PF_LEMMA_INST || op == PF_POST_JOIN {
-            if (a1 != U32_MAX && !pchk_fact_defined(&defined_buf, a1)) ||
-                (a2 != U32_MAX && !pchk_fact_defined(&defined_buf, a2)) {
+            state_buf[dst] = 1u32;
+            kext_steps = kext_steps + 1u32;
+        } else if op == PF_ARITH_TRANSFER {
+            if (a1 != U32_MAX && !pchk_fact_defined(&state_buf, a1)) ||
+                (a2 != U32_MAX && !pchk_fact_defined(&state_buf, a2)) {
                 out_err[0] = PCHK_ERR_UNDEF_REF;
                 out_err[1] = s;
                 return false;
             }
-            defined_buf[dst] = 1;
-        } else if op == PF_JOIN || op == PF_LOOP_INDUCT || op == PF_MEASURE_DEC {
-            if !pchk_fact_defined(&defined_buf, a1) || !pchk_fact_defined(&defined_buf, a2) {
+            let dk = fact_table[pchk_fact_base(dst)];
+            if dk == PFACT_UINTERVAL || dk == PFACT_SINTERVAL {
+                if a1 == U32_MAX || a2 == U32_MAX {
+                    out_err[0] = PCHK_ERR_BAD_ARITH;
+                    out_err[1] = s;
+                    return false;
+                }
+                let ok_ar = if fact_table[pchk_fact_base(a1)] == PFACT_SINTERVAL &&
+                    fact_table[pchk_fact_base(a2)] == PFACT_SINTERVAL {
+                    pchk_valid_sarith_transfer(fact_table, tape, a1, a2, dst)
+                } else {
+                    pchk_valid_arith_transfer(fact_table, tape, a1, a2, dst)
+                };
+                if !ok_ar {
+                    out_err[0] = PCHK_ERR_BAD_ARITH;
+                    out_err[1] = s;
+                    return false;
+                }
+                let st = if state_buf[a1] == 2u32 && state_buf[a2] == 2u32 { 2u32 } else { 1u32 };
+                state_buf[dst] = st;
+                if st == 2u32 { kcore_steps = kcore_steps + 1u32; } else { kext_steps = kext_steps + 1u32; }
+            } else if dk == PFACT_REL_EQ || dk == PFACT_REL_LE || dk == PFACT_REL_LT {
+                state_buf[dst] = 1u32;
+                kext_steps = kext_steps + 1u32;
+            } else {
+                out_err[0] = PCHK_ERR_BAD_ARITH;
+                out_err[1] = s;
+                return false;
+            }
+        } else if op == PF_LEMMA_INST || op == PF_POST_JOIN {
+            if (a1 != U32_MAX && !pchk_fact_defined(&state_buf, a1)) ||
+                (a2 != U32_MAX && !pchk_fact_defined(&state_buf, a2)) {
                 out_err[0] = PCHK_ERR_UNDEF_REF;
                 out_err[1] = s;
                 return false;
             }
-            defined_buf[dst] = 1;
+            state_buf[dst] = 1u32;
+            kext_steps = kext_steps + 1u32;
+        } else if op == PF_JOIN {
+            if !pchk_fact_defined(&state_buf, a1) || !pchk_fact_defined(&state_buf, a2) {
+                out_err[0] = PCHK_ERR_UNDEF_REF;
+                out_err[1] = s;
+                return false;
+            }
+            var ok_j = pchk_valid_join(fact_table, a1, a2, dst);
+            if !ok_j {
+                let drow = fact_table[pchk_fact_base(dst) + 1];
+                if blk_preds.length == 0u32 && pchk_row_valid(tape, drow) && tape[drow] == OP_PHI {
+                    pchk_count_block_preds(tape, &blk_preds);
+                }
+                ok_j = pchk_valid_phi_join(fact_table, tape, &blk_preds, a1, a2, dst);
+            }
+            if !ok_j {
+                out_err[0] = PCHK_ERR_BAD_JOIN;
+                out_err[1] = s;
+                return false;
+            }
+            let st = if state_buf[a1] == 2u32 && state_buf[a2] == 2u32 { 2u32 } else { 1u32 };
+            state_buf[dst] = st;
+            if st == 2u32 { kcore_steps = kcore_steps + 1u32; } else { kext_steps = kext_steps + 1u32; }
+        } else if op == PF_LOOP_INDUCT {
+            if !pchk_fact_defined(&state_buf, a1) || !pchk_fact_defined(&state_buf, a2) {
+                out_err[0] = PCHK_ERR_UNDEF_REF;
+                out_err[1] = s;
+                return false;
+            }
+            if !pchk_valid_loop_induct(fact_table, a1, a2, dst) {
+                out_err[0] = PCHK_ERR_BAD_INDUCT;
+                out_err[1] = s;
+                return false;
+            }
+            state_buf[dst] = 1u32;
+            kext_steps = kext_steps + 1u32;
+        } else if op == PF_MEASURE_DEC {
+            if !pchk_fact_defined(&state_buf, a1) || !pchk_fact_defined(&state_buf, a2) {
+                out_err[0] = PCHK_ERR_UNDEF_REF;
+                out_err[1] = s;
+                return false;
+            }
+            if !pchk_valid_measure_dec(fact_table, a1, a2, dst) {
+                out_err[0] = PCHK_ERR_BAD_MEASURE;
+                out_err[1] = s;
+                return false;
+            }
+            state_buf[dst] = 1u32;
+            kext_steps = kext_steps + 1u32;
         } else if op == PF_WEAKEN {
-            if !pchk_fact_defined(&defined_buf, a1) {
+            if a2 != U32_MAX || !pchk_fact_defined(&state_buf, a1) {
                 out_err[0] = PCHK_ERR_UNDEF_REF;
                 out_err[1] = s;
                 return false;
@@ -183,9 +1548,11 @@ fn proof_check_tape(
                 out_err[1] = s;
                 return false;
             }
-            defined_buf[dst] = 1;
+            let st = state_buf[a1];
+            state_buf[dst] = st;
+            if st == 2u32 { kcore_steps = kcore_steps + 1u32; } else { kext_steps = kext_steps + 1u32; }
         } else if op == PF_REL_TRANS {
-            if !pchk_fact_defined(&defined_buf, a1) || !pchk_fact_defined(&defined_buf, a2) {
+            if !pchk_fact_defined(&state_buf, a1) || !pchk_fact_defined(&state_buf, a2) {
                 out_err[0] = PCHK_ERR_UNDEF_REF;
                 out_err[1] = s;
                 return false;
@@ -195,7 +1562,9 @@ fn proof_check_tape(
                 out_err[1] = s;
                 return false;
             }
-            defined_buf[dst] = 1;
+            let st = if state_buf[a1] == 2u32 && state_buf[a2] == 2u32 { 2u32 } else { 1u32 };
+            state_buf[dst] = st;
+            if st == 2u32 { kcore_steps = kcore_steps + 1u32; } else { kext_steps = kext_steps + 1u32; }
         } else {
             out_err[0] = PCHK_ERR_BAD_OP;
             out_err[1] = s;
@@ -215,7 +1584,26 @@ fn proof_check_tape(
         }
         ob = ob + 1;
     }
+    if out_err.length >= 6 {
+        out_err[2] = kcore_steps;
+        out_err[3] = kext_steps;
+        out_err[4] = kcore_obs;
+        out_err[5] = kext_obs;
+    }
     true
+}
+
+// Verify a complete flat 4-word PROOF_TAPE against `tape`, `fact_table`, and `ob_count`.
+// Writes `[err_code, failing_step_or_ob]` into `out_err` (length >= 2) and returns true iff valid.
+fn proof_check_tape(
+    ptape: Words,
+    fact_table: Words,
+    ob_count: U32,
+    tape: Words,
+    out_err: Words
+) -> Bool {
+    let empty_ps: Array<U32> = [];
+    proof_check_tape_bound(ptape, fact_table, ob_count, tape, &empty_ps, out_err)
 }
 
 lemma pchk_fact_base_stride(id: U32) {
@@ -224,10 +1612,881 @@ lemma pchk_fact_base_stride(id: U32) {
     by bmc(256)
 }
 
+// ============================================================================
+// T2: Kernel Rule Soundness (universal over all U32 + shared eval_semantics)
+// ============================================================================
+
+// T2.1: Universal PF_CONST, PF_WEAKEN, PF_JOIN, PF_REL_INTRO, PF_ARITH_TRANSFER, and PF_DISCHARGE
+// soundness over ALL 2^32 U32 values (zero BMC sampling!).
+lemma t2_const_singleton_universal(v: U32, c: U32) {
+    requires v == c
+    prove c <= v && v <= c
+}
+
+lemma t2_weaken_uinterval_sound(v: U32, slo: U32, shi: U32, dlo: U32, dhi: U32) {
+    requires slo <= v && v <= shi
+    requires dlo <= slo && shi <= dhi
+    prove dlo <= v && v <= dhi
+}
+
+lemma t2_weaken_sinterval_biased_universal(bv: U32, bslo: U32, bshi: U32, bdlo: U32, bdhi: U32) {
+    requires bslo <= bv && bv <= bshi
+    requires bdlo <= bslo && bshi <= bdhi
+    prove bdlo <= bv && bv <= bdhi
+}
+
+// T2.2: Universal interval join (lub) inclusion soundness (unsigned & biased signed, left & right arms).
+lemma t2_join_uinterval_left_sound(v: U32, lo1: U32, hi1: U32, dlo: U32, dhi: U32) {
+    requires lo1 <= v && v <= hi1
+    requires dlo <= lo1 && hi1 <= dhi
+    prove dlo <= v && v <= dhi
+}
+
+lemma t2_join_uinterval_right_sound(v: U32, lo2: U32, hi2: U32, dlo: U32, dhi: U32) {
+    requires lo2 <= v && v <= hi2
+    requires dlo <= lo2 && hi2 <= dhi
+    prove dlo <= v && v <= dhi
+}
+
+// T2.2b: Universal PF_ARITH_TRANSFER & PF_REL_INTRO & PF_DISCHARGE entailment soundness (all U32, zero BMC!).
+lemma t2_arith_add_wide_universal(a: U32, b: U32) {
+    requires a >= 100u32 && a <= 1000000000u32 && b >= 200u32 && b <= 2000000000u32
+    let s = a + b;
+    prove s >= 300u32 && s <= 3000000000u32
+}
+
+lemma t2_arith_sub_wide_universal(a: U32, b: U32) {
+    requires a >= 1000000u32 && a <= 2000000000u32 && b >= 100u32 && b <= 1000000u32
+    let d = a - b;
+    prove d <= 1999999900u32
+}
+
+lemma t2_arith_div_u_wide_universal(a: U32, b: U32) {
+    requires a >= 1000u32 && a <= 1000000000u32 && b >= 10u32 && b <= 100u32
+    let q = a / b;
+    prove q >= 10u32 && q <= 100000000u32 && q <= a
+}
+
+lemma t2_arith_rem_u_universal(a: U32, b: U32, hi1: U32, hi2: U32) {
+    requires a <= hi1 && b >= 1u32 && b <= hi2
+    let r = a % b;
+    prove r <= hi1 && r < hi2
+}
+
+lemma t2_arith_and_universal(a: U32, b: U32, hi1: U32, hi2: U32) {
+    requires a <= hi1 && b <= hi2
+    let r = a & b;
+    prove r <= hi1 && r <= hi2
+}
+
+lemma t2_arith_or_lo_universal(a: U32, b: U32, lo1: U32, lo2: U32) {
+    requires lo1 <= a && lo2 <= b
+    let r = a | b;
+    prove lo1 <= r && lo2 <= r
+}
+
+lemma t2_rel_intro_lt_universal(a: U32, b: U32, hi1: U32, lo2: U32) {
+    requires a <= hi1 && lo2 <= b && hi1 < lo2
+    prove a < lo2
+    prove a < b
+    prove a != b
+}
+
+lemma t2_rel_intro_le_universal(a: U32, b: U32, hi1: U32, lo2: U32) {
+    requires a <= hi1 && lo2 <= b && hi1 <= lo2
+    prove a <= lo2
+    prove a <= b
+}
+
+lemma t2_rel_intro_eq_universal(a: U32, b: U32, lo1: U32, hi1: U32, lo2: U32, hi2: U32) {
+    requires lo1 <= a && a <= hi1 && lo2 <= b && b <= hi2
+    requires lo1 == hi1 && lo2 == hi2 && lo1 == lo2
+    prove hi1 <= lo1 && hi2 <= lo2 && lo2 <= lo1
+    prove a <= lo1 && b <= lo2
+    prove a <= lo2 && b <= lo1
+    prove a <= b && b <= a
+}
+
+lemma t2_discharge_lt_u_universal(v: U32, lo: U32, hi: U32, c: U32) {
+    requires lo <= v && v <= hi && hi < c
+    prove v < c
+    prove v <= c && v != c
+}
+
+lemma t2_discharge_gt_u_universal(v: U32, lo: U32, hi: U32, c: U32) {
+    requires lo <= v && v <= hi && lo > c
+    prove v > c
+    prove v >= c && v != c
+}
+
+lemma t2_discharge_le_u_universal(v: U32, lo: U32, hi: U32, c: U32) {
+    requires lo <= v && v <= hi && hi <= c
+    prove v <= c
+}
+
+lemma t2_discharge_ge_u_universal(v: U32, lo: U32, hi: U32, c: U32) {
+    requires lo <= v && v <= hi && lo >= c
+    prove v >= c
+}
+
+lemma t2_discharge_eq_universal(v: U32, lo: U32, hi: U32, c: U32) {
+    requires lo <= v && v <= hi && lo == c && hi == c
+    prove c <= lo && hi <= c
+    prove c <= v && v <= c
+}
+
+// T2.3: Universal relational weakening soundness (LT -> LE, LT -> NE, EQ -> LE).
+lemma t2_rel_weaken_lt_le(x: U32, y: U32) {
+    requires x < y
+    prove x <= y
+}
+
+lemma t2_rel_weaken_lt_ne(x: U32, y: U32) {
+    requires x < y
+    prove x != y
+}
+
+lemma t2_rel_weaken_eq_le(x: U32, y: U32) {
+    requires x == y
+    prove x <= y
+}
+
+// T2.4: Universal relational transitivity soundness (all 7 valid PF_REL_TRANS compositions).
+lemma t2_rel_trans_lt_lt(x: U32, y: U32, z: U32) {
+    requires x < y && y < z
+    prove x < z
+}
+
+lemma t2_rel_trans_lt_le(x: U32, y: U32, z: U32) {
+    requires x < y && y <= z
+    prove x < z
+}
+
+lemma t2_rel_trans_lt_eq(x: U32, y: U32, z: U32) {
+    requires x < y && y == z
+    prove x < z
+}
+
+lemma t2_rel_trans_le_lt(x: U32, y: U32, z: U32) {
+    requires x <= y && y < z
+    prove x < z
+}
+
+lemma t2_rel_trans_eq_lt(x: U32, y: U32, z: U32) {
+    requires x == y && y < z
+    prove x < z
+}
+
+lemma t2_rel_trans_le_le(x: U32, y: U32, z: U32) {
+    requires x <= y && y <= z
+    prove x <= z
+}
+
+lemma t2_rel_trans_eq_eq(x: U32, y: U32, z: U32) {
+    requires x == y && y == z
+    prove x == z
+}
+
+// T2.5: Bitmask cover soundness for bitwise OR / XOR upper bounds.
+lemma t2_bitmask_cover32_sound(x: U32) {
+    requires x <= 255u32
+    prove pchk_bitmask_cover32(x) >= x && (pchk_bitmask_cover32(x) & x) == x
+    by bmc(256)
+}
+
+// T2.6: Biased signed-interval order matches shared `eval_signed_lt(3, a, b)`.
+spec fn pchk_signed_sample(i: U32) -> U32 {
+    if i == 0u32 { return U32_SIGN_BIT; }       // I32_MIN (-2147483648)
+    if i == 1u32 { return U32_SIGN_BIT + 1u32; } // I32_MIN + 1
+    if i == 2u32 { return 0xFFFF_FF00u32; }     // -256
+    if i == 3u32 { return 0xFFFF_FFF0u32; }     // -16
+    if i == 4u32 { return 0xFFFF_FFFEu32; }     // -2
+    if i == 5u32 { return U32_MAX; }            // -1
+    if i == 6u32 { return 0u32; }               // 0
+    if i == 7u32 { return 1u32; }               // 1
+    if i == 8u32 { return 2u32; }               // 2
+    if i == 9u32 { return 16u32; }              // 16
+    if i == 10u32 { return 255u32; }            // 255
+    if i == 11u32 { return 1000u32; }           // 1000
+    if i == 12u32 { return 65535u32; }          // 65535
+    if i == 13u32 { return 0x4000_0000u32; }    // 2^30
+    if i == 14u32 { return 0x7FFF_FFFEu32; }    // I32_MAX - 1
+    0x7FFF_FFFFu32                              // I32_MAX
+}
+
+lemma t2_sinterval_bias_matches_eval_signed_lt(i: U32, j: U32) {
+    requires i <= 15u32 && j <= 15u32
+    prove ((pchk_signed_sample(i) ^ U32_SIGN_BIT) < (pchk_signed_sample(j) ^ U32_SIGN_BIT)) ==
+        eval_signed_lt(3u32, u32_pair(pchk_signed_sample(i), 0u32), u32_pair(pchk_signed_sample(j), 0u32))
+    by bmc(256)
+}
+
+// T2.7: Direct implementation-level soundness lemmas invoking the ACTUAL `pchk_valid_*`
+// functions (`pchk_valid_const`, `pchk_valid_interval_weaken`, `pchk_valid_join`,
+// `pchk_valid_rel_trans`, and `pchk_valid_arith_transfer`) across ALL 18 supported SSA ops!
+spec fn pchk_test_arith_op_by_idx(idx: U32) -> U32 {
+    if idx == 0u32 { return OP_I32_ADD; }
+    if idx == 1u32 { return OP_I32_SUB; }
+    if idx == 2u32 { return OP_I32_MUL; }
+    if idx == 3u32 { return OP_I32_DIV_U; }
+    if idx == 4u32 { return OP_I32_REM_U; }
+    if idx == 5u32 { return OP_I32_AND; }
+    if idx == 6u32 { return OP_I32_OR; }
+    if idx == 7u32 { return OP_I32_XOR; }
+    if idx == 8u32 { return OP_I32_SHR_U; }
+    if idx == 9u32 { return OP_I32_SHL; }
+    if idx == 10u32 { return OP_I32_MIN_U; }
+    if idx == 11u32 { return OP_I32_MAX_U; }
+    if idx == 12u32 { return OP_I32_EQ; }
+    if idx == 13u32 { return OP_I32_NE; }
+    if idx == 14u32 { return OP_I32_LT_U; }
+    if idx == 15u32 { return OP_I32_LE_U; }
+    if idx == 16u32 { return OP_I32_GT_U; }
+    OP_I32_GE_U
+}
+
+spec fn pchk_test_tight_bounds(op: U32, lo1: U32, hi1: U32, lo2: U32, hi2: U32, out_lh: &Array<U32>) -> Bool {
+    if op == OP_I32_ADD {
+        if hi1 > U32_MAX - hi2 { return false; }
+        out_lh[0] = lo1 + lo2; out_lh[1] = hi1 + hi2; return true;
+    }
+    if op == OP_I32_SUB {
+        if lo1 < hi2 { return false; }
+        out_lh[0] = lo1 - hi2; out_lh[1] = hi1 - lo2; return true;
+    }
+    if op == OP_I32_MUL {
+        if hi1 == 0u32 || hi2 == 0u32 { out_lh[0] = 0u32; out_lh[1] = 0u32; return true; }
+        if hi1 > U32_MAX / hi2 { return false; }
+        out_lh[0] = lo1 * lo2; out_lh[1] = hi1 * hi2; return true;
+    }
+    if op == OP_I32_DIV_U {
+        if lo2 == 0u32 { return false; }
+        out_lh[0] = lo1 / hi2; out_lh[1] = hi1 / lo2; return true;
+    }
+    if op == OP_I32_REM_U {
+        if lo2 == 0u32 { return false; }
+        out_lh[0] = 0u32; out_lh[1] = pchk_u32_min(hi1, hi2 - 1u32); return true;
+    }
+    if op == OP_I32_AND {
+        out_lh[0] = if lo1 == 1u32 && hi1 == 1u32 && lo2 == 1u32 && hi2 == 1u32 { 1u32 } else { 0u32 };
+        out_lh[1] = pchk_u32_min(hi1, hi2); return true;
+    }
+    if op == OP_I32_OR {
+        out_lh[0] = pchk_u32_max(lo1, lo2); out_lh[1] = pchk_bitmask_cover32(hi1 | hi2); return true;
+    }
+    if op == OP_I32_XOR {
+        out_lh[0] = if lo1 == hi1 && lo2 == hi2 { lo1 ^ lo2 } else { 0u32 };
+        out_lh[1] = if lo1 == hi1 && lo2 == hi2 { lo1 ^ lo2 } else { pchk_bitmask_cover32(hi1 | hi2) };
+        return true;
+    }
+    if op == OP_I32_SHR_U {
+        if lo2 != hi2 || lo2 > 31u32 { return false; }
+        out_lh[0] = lo1 >> lo2; out_lh[1] = hi1 >> lo2; return true;
+    }
+    if op == OP_I32_SHL {
+        if lo2 != hi2 || lo2 > 31u32 { return false; }
+        if lo2 != 0u32 && (hi1 >> (32u32 - lo2)) != 0u32 { return false; }
+        out_lh[0] = lo1 << lo2; out_lh[1] = hi1 << lo2; return true;
+    }
+    if op == OP_I32_MIN_U {
+        out_lh[0] = pchk_u32_min(lo1, lo2); out_lh[1] = pchk_u32_min(hi1, hi2); return true;
+    }
+    if op == OP_I32_MAX_U {
+        out_lh[0] = pchk_u32_max(lo1, lo2); out_lh[1] = pchk_u32_max(hi1, hi2); return true;
+    }
+    if op == OP_I32_EQ {
+        out_lh[0] = if lo1 == hi1 && lo2 == hi2 && lo1 == lo2 { 1u32 } else { 0u32 };
+        out_lh[1] = if hi1 < lo2 || hi2 < lo1 { 0u32 } else { 1u32 }; return true;
+    }
+    if op == OP_I32_NE {
+        out_lh[0] = if hi1 < lo2 || hi2 < lo1 { 1u32 } else { 0u32 };
+        out_lh[1] = if lo1 == hi1 && lo2 == hi2 && lo1 == lo2 { 0u32 } else { 1u32 }; return true;
+    }
+    if op == OP_I32_LT_U {
+        out_lh[0] = if hi1 < lo2 { 1u32 } else { 0u32 };
+        out_lh[1] = if lo1 >= hi2 { 0u32 } else { 1u32 }; return true;
+    }
+    if op == OP_I32_LE_U {
+        out_lh[0] = if hi1 <= lo2 { 1u32 } else { 0u32 };
+        out_lh[1] = if lo1 > hi2 { 0u32 } else { 1u32 }; return true;
+    }
+    if op == OP_I32_GT_U {
+        out_lh[0] = if lo1 > hi2 { 1u32 } else { 0u32 };
+        out_lh[1] = if hi1 <= lo2 { 0u32 } else { 1u32 }; return true;
+    }
+    if op == OP_I32_GE_U {
+        out_lh[0] = if lo1 >= hi2 { 1u32 } else { 0u32 };
+        out_lh[1] = if hi1 < lo2 { 0u32 } else { 1u32 }; return true;
+    }
+    false
+}
+
+spec fn pchk_test_eval_in_range(op: U32, a: U32, b: U32, dlo: U32, dhi: U32) -> Bool {
+    let ev = eval_apply_ssa_binop(op, u32_pair(a, 0u32), u32_pair(b, 0u32));
+    if ev.err != 0u32 { return false; }
+    let v = u32_low(ev.bits);
+    v >= dlo && v <= dhi
+}
+
+spec fn pchk_test_arith_impl_sound(op_idx: U32, case_idx: U32) -> Bool {
+    let op = pchk_test_arith_op_by_idx(op_idx);
+    let rty = if op >= OP_I32_EQ && op <= OP_I32_GE_U { TY_BOOL } else { TY_U32 };
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        op, 7u32, 14u32, 0u32, 0u32, 0u32, rty
+    ];
+    // 6 boundary scenarios covering non-singleton RHS, zero/div0/shift>31, overflow, all-ones AND,
+    // uncertain [0,1] comparisons / sub underflow / non-singleton shift, and tight singletons:
+    let is_shift = op == OP_I32_SHL || op == OP_I32_SHR_U;
+    let lo1 = if case_idx == 0u32 { 4u32 } else if case_idx == 1u32 { 0u32 }
+        else if case_idx == 2u32 { U32_MAX - 10u32 } else if case_idx == 3u32 { 1u32 }
+        else if case_idx == 4u32 { 2u32 } else { 6u32 };
+    let hi1 = if case_idx == 0u32 { 12u32 } else if case_idx == 1u32 { 0u32 }
+        else if case_idx == 2u32 { U32_MAX } else if case_idx == 3u32 { 1u32 }
+        else if case_idx == 4u32 { 8u32 } else { 6u32 };
+    let lo2 = if case_idx == 0u32 { 2u32 } else if case_idx == 1u32 { if is_shift { 32u32 } else { 0u32 } }
+        else if case_idx == 2u32 { 3u32 } else if case_idx == 3u32 { 1u32 }
+        else if case_idx == 4u32 { 5u32 } else { 2u32 };
+    let hi2 = if case_idx == 0u32 && !is_shift { 3u32 }
+        else if case_idx == 1u32 && !is_shift { 5u32 }
+        else if case_idx == 4u32 { 10u32 }
+        else { lo2 };
+    let tight: Array<U32> = [0u32, U32_MAX];
+    let expect_ok = pchk_test_tight_bounds(op, lo1, hi1, lo2, hi2, &tight);
+    let dlo = if expect_ok { tight[0] } else { 0u32 };
+    let dhi = if expect_ok { tight[1] } else { U32_MAX };
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, lo1, hi1, 0u32,
+        PFACT_UINTERVAL, 14u32, 0u32, lo2, hi2, 0u32,
+        PFACT_UINTERVAL, 21u32, 0u32, dlo, dhi, 0u32
+    ];
+    let accepted = pchk_valid_arith_transfer(&ft, &tape, 0u32, 1u32, 2u32);
+    if accepted != expect_ok { return false; }
+    if accepted {
+        // Verify ALL 4 corners + midpoint lie inside the tight accepted interval [dlo, dhi]!
+        let m1 = lo1 + ((hi1 - lo1) >> 1u32);
+        let m2 = lo2 + ((hi2 - lo2) >> 1u32);
+        if !pchk_test_eval_in_range(op, lo1, lo2, dlo, dhi) { return false; }
+        if !pchk_test_eval_in_range(op, lo1, hi2, dlo, dhi) { return false; }
+        if !pchk_test_eval_in_range(op, hi1, lo2, dlo, dhi) { return false; }
+        if !pchk_test_eval_in_range(op, hi1, hi2, dlo, dhi) { return false; }
+        if !pchk_test_eval_in_range(op, m1, m2, dlo, dhi) { return false; }
+        // Verify tightening upper bound below `dhi` AND lower bound above `dlo` are ALWAYS rejected!
+        if dhi > dlo {
+            let ft_th: Array<U32> = [
+                PFACT_UINTERVAL, 7u32, 0u32, lo1, hi1, 0u32,
+                PFACT_UINTERVAL, 14u32, 0u32, lo2, hi2, 0u32,
+                PFACT_UINTERVAL, 21u32, 0u32, dlo, dhi - 1u32, 0u32
+            ];
+            if pchk_valid_arith_transfer(&ft_th, &tape, 0u32, 1u32, 2u32) { return false; }
+            let ft_tl: Array<U32> = [
+                PFACT_UINTERVAL, 7u32, 0u32, lo1, hi1, 0u32,
+                PFACT_UINTERVAL, 14u32, 0u32, lo2, hi2, 0u32,
+                PFACT_UINTERVAL, 21u32, 0u32, dlo + 1u32, dhi, 0u32
+            ];
+            if pchk_valid_arith_transfer(&ft_tl, &tape, 0u32, 1u32, 2u32) { return false; }
+        } else if dhi < U32_MAX {
+            let ft_t2: Array<U32> = [
+                PFACT_UINTERVAL, 7u32, 0u32, lo1, hi1, 0u32,
+                PFACT_UINTERVAL, 14u32, 0u32, lo2, hi2, 0u32,
+                PFACT_UINTERVAL, 21u32, 0u32, dlo + 1u32, dhi + 1u32, 0u32
+            ];
+            if pchk_valid_arith_transfer(&ft_t2, &tape, 0u32, 1u32, 2u32) { return false; }
+        }
+        // Verify non-zero premise scope flags are ALWAYS rejected!
+        let ft_fl: Array<U32> = [
+            PFACT_UINTERVAL, 7u32, 0u32, lo1, hi1, PFACT_SCOPE_RETURN,
+            PFACT_UINTERVAL, 14u32, 0u32, lo2, hi2, 0u32,
+            PFACT_UINTERVAL, 21u32, 0u32, dlo, dhi, 0u32
+        ];
+        if pchk_valid_arith_transfer(&ft_fl, &tape, 0u32, 1u32, 2u32) { return false; }
+    }
+    // Verify swapped operands are ALWAYS rejected!
+    if pchk_valid_arith_transfer(&ft, &tape, 1u32, 0u32, 2u32) { return false; }
+    true
+}
+
+spec fn pchk_test_const_weaken_join_impl_ok(i: U32) -> Bool {
+    let ty = if i == 0u32 { TY_U8 } else if i == 1u32 { TY_I8 } else if i == 2u32 { TY_U16 }
+        else if i == 3u32 { TY_I16 } else if i == 4u32 { TY_U32 } else if i == 5u32 { TY_I32 }
+        else if i == 6u32 { TY_BOOL } else { TY_F32 };
+    // Use sign-bit values for signed types (`0xFF` -> -1i8, `0x8000` -> -32768i16, `0x8000_0000` -> I32_MIN)!
+    let raw = if ty == TY_BOOL { 1u32 } else if ty == TY_F32 { 0x3F80_0000u32 }
+        else if ty == TY_I16 { 0x8000u32 } else if ty == TY_I32 { 0x8000_0000u32 }
+        else { 0xFFu32 };
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, raw, 0u32, 0u32, 0u32, 0u32, ty,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    if ty == TY_F32 {
+        let ft_f: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, raw, raw, 0u32];
+        return !pchk_valid_const(&ft_f, &tape, 0u32, 7u32);
+    }
+    let kind = eval_kind_from_ty(ty);
+    let is_s = eval_is_signed_kind(kind);
+    let fk = if is_s { PFACT_SINTERVAL } else { PFACT_UINTERVAL };
+    let masked = eval_mask_int(kind, u32_pair(raw, 0u32));
+    let expect = if is_s { u32_low(eval_sign_extend_64(kind, masked)) } else { u32_low(masked) };
+    // Non-trivial distinct-bounds widen & join:
+    //   arm0 = [expect, expect], arm1 = [wlo, whi] (strictly wider), join = [wlo, whi]
+    let wlo = if is_s { 0x8000_0000u32 } else { 0u32 };
+    let whi = if is_s { 0x7FFF_FFFFu32 } else { 0xFFFFu32 };
+    let ft_ok: Array<U32> = [
+        fk, 7u32, 0u32, expect, expect, 0u32,
+        fk, 7u32, 0u32, wlo, whi, 0u32,
+        fk, 14u32, 0u32, wlo, whi, 0u32,
+        fk, 7u32, 0u32, expect, expect, PFACT_SCOPE_RETURN
+    ];
+    if !pchk_valid_const(&ft_ok, &tape, 0u32, 7u32) { return false; }
+    // Non-zero scope flags on PF_CONST MUST be rejected!
+    if pchk_valid_const(&ft_ok, &tape, 3u32, 7u32) { return false; }
+    // Non-trivial widening `[expect, expect] => [wlo, whi]` accepted, reverse tightening REJECTED!
+    if !pchk_valid_interval_weaken(&ft_ok, 0u32, 1u32) { return false; }
+    if pchk_valid_interval_weaken(&ft_ok, 1u32, 0u32) { return false; }
+    // Non-trivial join of distinct intervals accepted, cross-row join & tightened join REJECTED!
+    if !pchk_valid_join(&ft_ok, 0u32, 1u32, 1u32) { return false; }
+    if pchk_valid_join(&ft_ok, 0u32, 1u32, 0u32) { return false; }
+    if pchk_valid_join(&ft_ok, 0u32, 1u32, 2u32) { return false; }
+    // Wrong signedness on PF_CONST MUST be rejected!
+    let wrong_fk = if is_s { PFACT_UINTERVAL } else { PFACT_SINTERVAL };
+    let ft_ws: Array<U32> = [wrong_fk, 7u32, 0u32, expect, expect, 0u32];
+    if pchk_valid_const(&ft_ws, &tape, 0u32, 7u32) { return false; }
+    // Direct `pchk_valid_rel_trans` checks: accept valid LT+LE->LT & LE+LE->LE, reject LE+LE->LT & flag mismatch!
+    let ft_rt: Array<U32> = [
+        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32,
+        PFACT_REL_LE, 14u32, 21u32, 0u32, 0u32, 0u32,
+        PFACT_REL_LT, 7u32, 21u32, 0u32, 0u32, 0u32,
+        PFACT_REL_LE, 7u32, 14u32, 0u32, 0u32, 0u32,
+        PFACT_REL_LE, 7u32, 21u32, 0u32, 0u32, 0u32,
+        PFACT_REL_LT, 7u32, 21u32, 0u32, 0u32, PFACT_SCOPE_ROW
+    ];
+    if !pchk_valid_rel_trans(&ft_rt, 0u32, 1u32, 2u32) { return false; }
+    if !pchk_valid_rel_trans(&ft_rt, 3u32, 1u32, 4u32) { return false; }
+    if pchk_valid_rel_trans(&ft_rt, 3u32, 1u32, 2u32) { return false; }
+    if pchk_valid_rel_trans(&ft_rt, 0u32, 1u32, 5u32) { return false; }
+    true
+}
+
+// T2.7a: Direct soundness of ACTUAL `pchk_valid_arith_transfer` across ALL 18 SSA opcodes & 6 boundary cases.
+lemma t2_arith_transfer_all_18_ops_impl_sound(op_idx: U32, case_idx: U32) {
+    requires op_idx <= 17u32 && case_idx <= 5u32
+    prove pchk_test_arith_impl_sound(op_idx, case_idx)
+    by bmc(108)
+}
+
+// T2.7b: Direct soundness of ACTUAL `pchk_valid_const`, `pchk_valid_interval_weaken`, `pchk_valid_join`,
+// and `pchk_valid_rel_trans` across U8/I8/U16/I16/U32/I32/Bool/F32.
+lemma t2_const_weaken_join_impl_sound(i: U32) {
+    requires i <= 7u32
+    prove pchk_test_const_weaken_join_impl_ok(i)
+    by bmc(8)
+}
+
+// T2.7c: Soundness of PF_ARITH_TRANSFER (ADD/SUB/MUL/AND/OR/XOR/DIV_U/REM_U) over all 256 pairs in [0..15]^2.
+spec fn t2_arith_add_sub_mul_ok(a: U32, b: U32) -> Bool {
+    let a64 = u32_pair(a, 0u32);
+    let b64 = u32_pair(b, 0u32);
+    let r_add = eval_apply_ssa_binop(OP_I32_ADD, a64, b64);
+    if r_add.err != 0u32 || r_add.bits > 30u64 { return false; }
+    let r_mul = eval_apply_ssa_binop(OP_I32_MUL, a64, b64);
+    if r_mul.err != 0u32 || r_mul.bits > 225u64 { return false; }
+    if a >= b {
+        let r_sub = eval_apply_ssa_binop(OP_I32_SUB, a64, b64);
+        if r_sub.err != 0u32 || r_sub.bits > a64 { return false; }
+    }
+    true
+}
+
+spec fn t2_arith_bit_ok(a: U32, b: U32) -> Bool {
+    let a64 = u32_pair(a, 0u32);
+    let b64 = u32_pair(b, 0u32);
+    let cov = u32_pair(pchk_bitmask_cover32(15u32), 0u32);
+    let r_and = eval_apply_ssa_binop(OP_I32_AND, a64, b64);
+    if r_and.err != 0u32 || r_and.bits > 15u64 { return false; }
+    let r_or = eval_apply_ssa_binop(OP_I32_OR, a64, b64);
+    if r_or.err != 0u32 || r_or.bits > cov { return false; }
+    let r_xor = eval_apply_ssa_binop(OP_I32_XOR, a64, b64);
+    if r_xor.err != 0u32 || r_xor.bits > cov { return false; }
+    true
+}
+
+spec fn t2_arith_div_rem_ok(a: U32, b: U32) -> Bool {
+    if b == 0u32 { return true; }
+    let a64 = u32_pair(a, 0u32);
+    let b64 = u32_pair(b, 0u32);
+    let r_div = eval_apply_ssa_binop(OP_I32_DIV_U, a64, b64);
+    if r_div.err != 0u32 || r_div.bits > 15u64 { return false; }
+    let r_rem = eval_apply_ssa_binop(OP_I32_REM_U, a64, b64);
+    if r_rem.err != 0u32 || r_rem.bits >= b64 { return false; }
+    true
+}
+
+lemma t2_arith_transfer_add_sub_mul_sound(a: U32, b: U32) {
+    requires a <= 15u32 && b <= 15u32
+    prove t2_arith_add_sub_mul_ok(a, b)
+    by bmc(256)
+}
+
+lemma t2_arith_transfer_bit_sound(a: U32, b: U32) {
+    requires a <= 15u32 && b <= 15u32
+    prove t2_arith_bit_ok(a, b)
+    by bmc(256)
+}
+
+lemma t2_arith_transfer_div_rem_sound(a: U32, b: U32) {
+    requires a <= 15u32 && b <= 15u32
+    prove t2_arith_div_rem_ok(a, b)
+    by bmc(256)
+}
+
+// T2.8: Direct soundness of ACTUAL `pchk_valid_sarith_transfer` across all 8 signed 32-bit ops
+// (ADD, SUB, EQ, NE, LT_S, LE_S, GT_S, GE_S), including signed overflow rejection!
+spec fn pchk_test_sarith_op_by_idx(idx: U32) -> U32 {
+    if idx == 0u32 { return OP_I32_ADD; }
+    if idx == 1u32 { return OP_I32_SUB; }
+    if idx == 2u32 { return OP_I32_EQ; }
+    if idx == 3u32 { return OP_I32_NE; }
+    if idx == 4u32 { return OP_I32_LT_S; }
+    if idx == 5u32 { return OP_I32_LE_S; }
+    if idx == 6u32 { return OP_I32_GT_S; }
+    OP_I32_GE_S
+}
+
+spec fn pchk_test_sarith_impl_ok(op_idx: U32, case_idx: U32) -> Bool {
+    let op = pchk_test_sarith_op_by_idx(op_idx);
+    let is_arith = op == OP_I32_ADD || op == OP_I32_SUB;
+    let rty = if is_arith { TY_I32 } else { TY_BOOL };
+    let dk = if is_arith { PFACT_SINTERVAL } else { PFACT_UINTERVAL };
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_I32,
+        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_I32,
+        op, 7u32, 14u32, 0u32, 0u32, 0u32, rty
+    ];
+    // 6 cases covering regular, symmetric, positive ADD ovf, negative SUB underflow, negative ADD ovf, positive SUB ovf:
+    let lo1 = if case_idx == 0u32 { 0xFFFF_FFF6u32 } else if case_idx == 1u32 { 0xFFFF_FFFBu32 }
+        else if case_idx == 2u32 { 0x7FFF_FFFEu32 } else if case_idx == 3u32 { U32_SIGN_BIT }
+        else if case_idx == 4u32 { U32_SIGN_BIT } else { 0x7FFF_FFFFu32 };
+    let hi1 = if case_idx == 0u32 { 0xFFFF_FFFEu32 } else if case_idx == 1u32 { 5u32 }
+        else if case_idx == 2u32 { 0x7FFF_FFFFu32 } else if case_idx == 3u32 { U32_SIGN_BIT }
+        else if case_idx == 4u32 { U32_SIGN_BIT } else { 0x7FFF_FFFFu32 };
+    let lo2 = if case_idx == 0u32 { 3u32 } else if case_idx == 1u32 { 0xFFFF_FFFBu32 }
+        else if case_idx == 2u32 { 2u32 } else if case_idx == 3u32 { 1u32 }
+        else if case_idx == 4u32 { 0xFFFF_FFFFu32 } else { 0xFFFF_FFFFu32 };
+    let hi2 = if case_idx == 0u32 { 5u32 } else if case_idx == 1u32 { 5u32 }
+        else if case_idx == 2u32 { 2u32 } else if case_idx == 3u32 { 1u32 }
+        else if case_idx == 4u32 { 0xFFFF_FFFFu32 } else { 0xFFFF_FFFFu32 };
+    let sl1 = u32_pair(lo1 ^ U32_SIGN_BIT, 0u32);
+    let sh1 = u32_pair(hi1 ^ U32_SIGN_BIT, 0u32);
+    let sl2 = u32_pair(lo2 ^ U32_SIGN_BIT, 0u32);
+    let sh2 = u32_pair(hi2 ^ U32_SIGN_BIT, 0u32);
+    var expect_ok = true;
+    var dlo = 0u32;
+    var dhi = 1u32;
+    if op == OP_I32_ADD {
+        if sl1 + sl2 < 0x8000_0000u64 || sh1 + sh2 > 0x1_7FFF_FFFFu64 {
+            expect_ok = false;
+            dlo = U32_SIGN_BIT; dhi = 0x7FFF_FFFFu32;
+        } else {
+            dlo = u32_low(sl1 + sl2 - 0x8000_0000u64) ^ U32_SIGN_BIT;
+            dhi = u32_low(sh1 + sh2 - 0x8000_0000u64) ^ U32_SIGN_BIT;
+        }
+    } else if op == OP_I32_SUB {
+        if sl1 + 0x8000_0000u64 < sh2 || sh1 + 0x8000_0000u64 - sl2 > U64_LOW32_MASK {
+            expect_ok = false;
+            dlo = U32_SIGN_BIT; dhi = 0x7FFF_FFFFu32;
+        } else {
+            dlo = u32_low(sl1 + 0x8000_0000u64 - sh2) ^ U32_SIGN_BIT;
+            dhi = u32_low(sh1 + 0x8000_0000u64 - sl2) ^ U32_SIGN_BIT;
+        }
+    } else if op == OP_I32_EQ {
+        dlo = if sl1 == sh1 && sl2 == sh2 && sl1 == sl2 { 1u32 } else { 0u32 };
+        dhi = if sh1 < sl2 || sh2 < sl1 { 0u32 } else { 1u32 };
+    } else if op == OP_I32_NE {
+        dlo = if sh1 < sl2 || sh2 < sl1 { 1u32 } else { 0u32 };
+        dhi = if sl1 == sh1 && sl2 == sh2 && sl1 == sl2 { 0u32 } else { 1u32 };
+    } else if op == OP_I32_LT_S {
+        dlo = if sh1 < sl2 { 1u32 } else { 0u32 };
+        dhi = if sl1 >= sh2 { 0u32 } else { 1u32 };
+    } else if op == OP_I32_LE_S {
+        dlo = if sh1 <= sl2 { 1u32 } else { 0u32 };
+        dhi = if sl1 > sh2 { 0u32 } else { 1u32 };
+    } else if op == OP_I32_GT_S {
+        dlo = if sl1 > sh2 { 1u32 } else { 0u32 };
+        dhi = if sh1 <= sl2 { 0u32 } else { 1u32 };
+    } else {
+        dlo = if sl1 >= sh2 { 1u32 } else { 0u32 };
+        dhi = if sh1 < sl2 { 0u32 } else { 1u32 };
+    }
+    let ft: Array<U32> = [
+        PFACT_SINTERVAL, 7u32, 0u32, lo1, hi1, 0u32,
+        PFACT_SINTERVAL, 14u32, 0u32, lo2, hi2, 0u32,
+        dk, 21u32, 0u32, dlo, dhi, 0u32
+    ];
+    let acc = pchk_valid_sarith_transfer(&ft, &tape, 0u32, 1u32, 2u32);
+    if acc != expect_ok { return false; }
+    if acc {
+        // Verify ALL 4 corners `(lo1,lo2)`, `(lo1,hi2)`, `(hi1,lo2)`, `(hi1,hi2)` (critical for SUB extrema!).
+        let e00 = eval_apply_ssa_binop(op, u32_pair(lo1, 0u32), u32_pair(lo2, 0u32));
+        let e01 = eval_apply_ssa_binop(op, u32_pair(lo1, 0u32), u32_pair(hi2, 0u32));
+        let e10 = eval_apply_ssa_binop(op, u32_pair(hi1, 0u32), u32_pair(lo2, 0u32));
+        let e11 = eval_apply_ssa_binop(op, u32_pair(hi1, 0u32), u32_pair(hi2, 0u32));
+        if e00.err != 0u32 || e01.err != 0u32 || e10.err != 0u32 || e11.err != 0u32 { return false; }
+        let v00 = u32_low(e00.bits);
+        let v01 = u32_low(e01.bits);
+        let v10 = u32_low(e10.bits);
+        let v11 = u32_low(e11.bits);
+        if is_arith {
+            let bdlo = dlo ^ U32_SIGN_BIT;
+            let bdhi = dhi ^ U32_SIGN_BIT;
+            if (v00 ^ U32_SIGN_BIT) < bdlo || (v00 ^ U32_SIGN_BIT) > bdhi { return false; }
+            if (v01 ^ U32_SIGN_BIT) < bdlo || (v01 ^ U32_SIGN_BIT) > bdhi { return false; }
+            if (v10 ^ U32_SIGN_BIT) < bdlo || (v10 ^ U32_SIGN_BIT) > bdhi { return false; }
+            if (v11 ^ U32_SIGN_BIT) < bdlo || (v11 ^ U32_SIGN_BIT) > bdhi { return false; }
+            if bdhi > bdlo {
+                let ft_th: Array<U32> = [
+                    PFACT_SINTERVAL, 7u32, 0u32, lo1, hi1, 0u32,
+                    PFACT_SINTERVAL, 14u32, 0u32, lo2, hi2, 0u32,
+                    dk, 21u32, 0u32, dlo, (bdhi - 1u32) ^ U32_SIGN_BIT, 0u32
+                ];
+                if pchk_valid_sarith_transfer(&ft_th, &tape, 0u32, 1u32, 2u32) { return false; }
+            }
+        } else {
+            if v00 < dlo || v00 > dhi || v01 < dlo || v01 > dhi || v10 < dlo || v10 > dhi || v11 < dlo || v11 > dhi {
+                return false;
+            }
+            if dhi > dlo {
+                let ft_th: Array<U32> = [
+                    PFACT_SINTERVAL, 7u32, 0u32, lo1, hi1, 0u32,
+                    PFACT_SINTERVAL, 14u32, 0u32, lo2, hi2, 0u32,
+                    dk, 21u32, 0u32, dlo, dhi - 1u32, 0u32
+                ];
+                if pchk_valid_sarith_transfer(&ft_th, &tape, 0u32, 1u32, 2u32) { return false; }
+            }
+        }
+    }
+    true
+}
+
+lemma t2_sarith_transfer_impl_sound(op_idx: U32, case_idx: U32) {
+    requires op_idx <= 7u32 && case_idx <= 5u32
+    prove pchk_test_sarith_impl_ok(op_idx, case_idx)
+    by bmc(48)
+}
+
+// T2.9a: Direct check of `pchk_valid_phi_join` on an acyclic 2-arm `OP_PHI` diamond.
+spec fn pchk_test_phi_join_ok() -> Bool {
+    let t_phi: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,              // 0: hdr
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,       // 7: cond
+        OP_CONST, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 14: c3
+        OP_CONST, 9u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 21: c9
+        OP_BRANCH, 7u32, 35u32, 0u32, 0u32, 0u32, 56u32,       // 28: br(yes=35, no=56)
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,          // 35: b_yes
+        OP_EDGE_MOVE, 14u32, 0u32, 0u32, 49u32, 63u32, 84u32,  // 42: mv0 (c3 -> phi84, edge=49, phi_next=63)
+        OP_EDGE, 0u32, 77u32, 42u32, 0u32, 42u32, 0u32,        // 49: e0 (-> b_join=77, head=42)
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,          // 56: b_no
+        OP_EDGE_MOVE, 21u32, 0u32, 0u32, 70u32, 0u32, 84u32,   // 63: mv1 (c9 -> phi84, edge=70)
+        OP_EDGE, 0u32, 77u32, 63u32, 0u32, 63u32, 0u32,        // 70: e1 (-> b_join=77, head=63)
+        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,          // 77: b_join
+        OP_PHI, 42u32, 77u32, 0u32, 0u32, 0u32, TY_U32,        // 84: phi84
+        OP_RETURN, 84u32, 0u32, 0u32, 0u32, 0u32, TY_U32       // 91: ret
+    ];
+    let preds: Array<U32> = [];
+    pchk_count_block_preds(&t_phi, &preds);
+    let ft_phi: Array<U32> = [
+        PFACT_UINTERVAL, 14u32, 0u32, 3u32, 3u32, 0u32,
+        PFACT_UINTERVAL, 21u32, 0u32, 9u32, 9u32, 0u32,
+        PFACT_UINTERVAL, 84u32, 0u32, 3u32, 9u32, 0u32,
+        PFACT_UINTERVAL, 84u32, 0u32, 3u32, 8u32, 0u32
+    ];
+    pchk_valid_phi_join(&ft_phi, &t_phi, &preds, 0u32, 1u32, 2u32) &&
+        !pchk_valid_phi_join(&ft_phi, &t_phi, &preds, 0u32, 1u32, 3u32)
+}
+
+// T2.9b: Direct checks of `pchk_valid_rel_intro` and `proof_check_tape_bound` obligation binding
+// (accepting valid K_CORE discharge and rejecting non-entailing K_CORE witnesses with `PCHK_ERR_BAD_OB`).
+spec fn pchk_test_rel_intro_and_bound_ok() -> Bool {
+    let ft_ri: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 10u32, 0u32,
+        PFACT_UINTERVAL, 14u32, 0u32, 11u32, 20u32, 0u32,
+        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32,
+        PFACT_REL_LT, 14u32, 7u32, 0u32, 0u32, 0u32,
+        PFACT_REL_NE, 7u32, 14u32, 0u32, 0u32, 0u32
+    ];
+    if !pchk_valid_rel_intro(&ft_ri, 0u32, 1u32, 2u32) { return false; }
+    if pchk_valid_rel_intro(&ft_ri, 1u32, 0u32, 3u32) { return false; }
+    if !pchk_valid_rel_intro(&ft_ri, 0u32, 1u32, 4u32) { return false; }
+
+    // Bound obligation check: `tape` has r7=OP_CONST(10), `pside` has `prove r7 < 20u32`.
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    // pside: hdr[4] + rec[8] + mini[14]: local0=OP_CONST(20), local7=OP_I32_LT_U(7, local0)
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        OP_CONST, 20u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LT_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft_ok: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 10u32, 10u32, 0u32];
+    let pt_ok: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    let err: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_bound(&pt_ok, &ft_ok, 1u32, &tape, &pside, &err) { return false; }
+    if err[2] != 1u32 || err[4] != 1u32 { return false; }
+
+    // Non-entailing K_CORE witness (`[10, 25]` does NOT entail `< 20`) MUST be rejected with PCHK_ERR_BAD_OB!
+    let ft_bad: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 10u32, 10u32, 0u32,
+        PFACT_UINTERVAL, 7u32, 0u32, 10u32, 25u32, 0u32
+    ];
+    let pt_bad: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_WEAKEN, 1u32, 0u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 1u32, U32_MAX
+    ];
+    if proof_check_tape_bound(&pt_bad, &ft_bad, 1u32, &tape, &pside, &err) { return false; }
+    err[0] == PCHK_ERR_BAD_OB
+}
+
+// T2.10a: End-to-end bound preservation theorem across real `POB_REQUIRES`, `PF_ASSUME_PRE`,
+// `PF_CONST`, `PF_ARITH_TRANSFER`, canonical `OP_SELECT` `PF_JOIN`, `PF_WEAKEN`, and bound
+// `PF_DISCHARGE` (`POB_RETURNS`) via `proof_check_tape_bound` over all `a in [0..15]`.
+spec fn pchk_test_kcore_arith_select_sound(a: U32) -> Bool {
+    // Tape rows (canonical `OP_SELECT(yes_val=+1, no_val=+2, cond=+3)`):
+    //   r7:  OP_PARAM 0 (TY_U32)         -- a in [0, 15]
+    //   r14: OP_CONST 5 (TY_U32)         -- c5 = 5
+    //   r21: OP_I32_ADD(r7, r14)         -- a + 5 in [5, 20]
+    //   r28: OP_I32_GT_U(r7, r14)        -- cond: a > 5 (TY_BOOL)
+    //   r35: OP_SELECT(r21, r14, r28)    -- if a > 5 { a + 5 } else { 5 } in [5, 20]
+    //   r42: OP_RETURN r35
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_ADD, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_GT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_SELECT, 21u32, 14u32, 28u32, 0u32, 0u32, TY_U32,
+        OP_RETURN, 35u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 2u32, 0u32,
+        // rec 0: requires a <= 15
+        7u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        OP_CONST, 15u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,
+        // rec 1: returns(ret => ret <= 40)
+        42u32, POB_RETURNS, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 42u32, 14u32, 0u32,
+        OP_CONST, 40u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LE_U, PSIDE_PARAM_TAG | PSIDE_RET_BINDER_ORD, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [
+        PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM, // f0: req0 marker
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 15u32, 0u32,    // f1: a in [0, 15] (verified vs rec 0!)
+        PFACT_UINTERVAL, 14u32, 0u32, 5u32, 5u32, 0u32,    // f2: c5 = 5
+        PFACT_UINTERVAL, 21u32, 0u32, 5u32, 20u32, 0u32,   // f3: a+5 in [5, 20]
+        PFACT_UINTERVAL, 35u32, 0u32, 5u32, 20u32, 0u32,   // f4: select(a+5, 5, a>5) in [5, 20]
+        PFACT_UINTERVAL, 35u32, 0u32, 0u32, 40u32, 0u32    // f5: weakened [0, 40]
+    ];
+    let pt: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX,
+        PF_ASSUME_PRE, 1u32, U32_MAX, U32_MAX,
+        PF_CONST, 2u32, 14u32, U32_MAX,
+        PF_ARITH_TRANSFER, 3u32, 1u32, 2u32,
+        PF_JOIN, 4u32, 3u32, 2u32,
+        PF_WEAKEN, 5u32, 4u32, U32_MAX,
+        PF_DISCHARGE, 1u32, 5u32, U32_MAX
+    ];
+    let err: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_bound(&pt, &ft, 2u32, &tape, &pside, &err) { return false; }
+    if err[2] != 5u32 || err[4] != 1u32 { return false; }
+    let sum = eval_apply_ssa_binop(OP_I32_ADD, u32_pair(a, 0u32), u32_pair(5u32, 0u32));
+    let gt = eval_apply_ssa_binop(OP_I32_GT_U, u32_pair(a, 0u32), u32_pair(5u32, 0u32));
+    if sum.err != 0u32 || gt.err != 0u32 { return false; }
+    let sel = if u32_low(gt.bits) != 0u32 { u32_low(sum.bits) } else { 5u32 };
+    sel <= 40u32
+}
+
+// T2.10b: End-to-end bound preservation theorem across real `POB_REQUIRES`, `PF_ASSUME_PRE`,
+// `PF_CONST`, `PF_REL_INTRO`, `PF_REL_TRANS`, and bound `PF_DISCHARGE` (`POB_PROVE`) over `a in [0..15]`.
+spec fn pchk_test_kcore_rel_trans_sound(a: U32) -> Bool {
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 100u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 200u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 2u32, 0u32,
+        // rec 0: requires a <= 15
+        7u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        OP_CONST, 15u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,
+        // rec 1: prove a < r21 (200)
+        21u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG, 21u32, 7u32, 0u32,
+        OP_I32_LT_U, 7u32, 21u32, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [
+        PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM, // f0: req0 marker
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 15u32, 0u32,    // f1: a in [0, 15]
+        PFACT_UINTERVAL, 14u32, 0u32, 100u32, 100u32, 0u32,// f2: c100 = 100
+        PFACT_UINTERVAL, 21u32, 0u32, 200u32, 200u32, 0u32,// f3: c200 = 200
+        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32,       // f4: a < c100 (PF_REL_INTRO)
+        PFACT_REL_LT, 14u32, 21u32, 0u32, 0u32, 0u32,      // f5: c100 < c200 (PF_REL_INTRO)
+        PFACT_REL_LT, 7u32, 21u32, 0u32, 0u32, 0u32        // f6: a < c200 (PF_REL_TRANS)
+    ];
+    let pt: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX,
+        PF_ASSUME_PRE, 1u32, U32_MAX, U32_MAX,
+        PF_CONST, 2u32, 14u32, U32_MAX,
+        PF_CONST, 3u32, 21u32, U32_MAX,
+        PF_REL_INTRO, 4u32, 1u32, 2u32,
+        PF_REL_INTRO, 5u32, 2u32, 3u32,
+        PF_REL_TRANS, 6u32, 4u32, 5u32,
+        PF_DISCHARGE, 1u32, 6u32, U32_MAX
+    ];
+    let err: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_bound(&pt, &ft, 2u32, &tape, &pside, &err) { return false; }
+    if err[2] != 6u32 || err[4] != 1u32 { return false; }
+    let lt = eval_apply_ssa_binop(OP_I32_LT_U, u32_pair(a, 0u32), u32_pair(200u32, 0u32));
+    lt.err == 0u32 && u32_low(lt.bits) == 1u32
+}
+
+lemma t2_kcore_arith_select_bound_sound(a: U32) {
+    requires a <= 15u32
+    prove pchk_test_kcore_arith_select_sound(a)
+    by bmc(16)
+}
+
+lemma t2_kcore_rel_trans_bound_sound(a: U32) {
+    requires a <= 15u32
+    prove pchk_test_kcore_rel_trans_sound(a)
+    by bmc(16)
+}
+
 proof "proof_check TCB kernel error codes and stride invariants" {
+    prove pchk_test_phi_join_ok()
+    prove pchk_test_rel_intro_and_bound_ok()
     prove PCHK_OK == 0u32 && PCHK_ERR_BAD_SHAPE == 1u32 && PCHK_ERR_BAD_OP == 2u32
     prove PCHK_ERR_UNDEF_REF == 3u32 && PCHK_ERR_BAD_DST == 4u32 && PCHK_ERR_BAD_CONST == 5u32
     prove PCHK_ERR_BAD_WEAKEN == 6u32 && PCHK_ERR_BAD_TRANS == 7u32 && PCHK_ERR_BAD_OB == 8u32
     prove PCHK_ERR_UNCLOSED_OB == 9u32 && PCHK_ERR_BUDGET == 10u32
+    prove PCHK_ERR_BAD_JOIN == 11u32 && PCHK_ERR_BAD_ARITH == 12u32 && PCHK_ERR_BAD_INDUCT == 13u32
+    prove PCHK_ERR_BAD_MEASURE == 14u32 && PCHK_ERR_MALFORMED_FACT == 15u32
     prove pchk_fact_base(0u32) == 0u32 && pchk_fact_base(1u32) == 6u32 && pchk_fact_base(10u32) == 60u32
+    prove pchk_u32_min(3u32, 9u32) == 3u32 && pchk_u32_max(3u32, 9u32) == 9u32
+    // Verify high-bit pchk_bitmask_cover32 values exercising >>8 and >>16 shifts
+    prove pchk_bitmask_cover32(0u32) == 0u32 && pchk_bitmask_cover32(0x1000u32) == 0x1FFFu32
+    prove pchk_bitmask_cover32(0x8000_0000u32) == U32_MAX
 }

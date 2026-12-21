@@ -25,6 +25,78 @@ def run(cmd, cwd=ROOT, check=True, env=None):
     )
 
 
+def _strip_dew_comments_and_literals(text: str) -> str:
+    """Replace comments and string/char literals with spaces while preserving line numbers.
+
+    Matches Dew's lexer (`runtime/driver/scanner.dew`, `self_host/10_frontend/lexer.dew`):
+    - `/* ... */` block comments do NOT nest (close at first `*/`).
+    - String/char literals terminate on unescaped newlines (`\\n`/`\\r`).
+    """
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            while i < n and text[i] not in ("\n", "\r"):
+                out.append(" ")
+                i += 1
+        elif ch == "/" and nxt == "*":
+            out.append("  ")
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
+        elif ch == '"' or ch == "'":
+            quote = ch
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\n" or c == "\r":
+                    out.append(c)
+                    i += 1
+                    break
+                if c == "\\" and i + 1 < n and text[i + 1] not in ("\n", "\r"):
+                    out.append("  ")
+                    i += 2
+                elif c == quote:
+                    out.append(" ")
+                    i += 1
+                    break
+                else:
+                    out.append(" ")
+                    i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _objcopy_bin() -> str:
+    return os.environ.get("LLVM_OBJCOPY", "objcopy")
+
+
+_ASSUME_KW_RE = re.compile(r"\bassume\b")
+
+
+def assert_no_assume_statements(src_path: Path, rel_label: str) -> None:
+    """Reject any `assume` statement anywhere in Dew source (including inline `{ assume ... }`)."""
+    # Split strictly on `\n` (never `str.splitlines()`, which splits on `\x0c`/`\x0b`/`\u2028`
+    # inside valid Dew string literals and would desynchronize line numbers or allow bypasses).
+    raw_text = src_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+    raw_lines = raw_text.split("\n")
+    stripped_lines = _strip_dew_comments_and_literals(raw_text).split("\n")
+    for lineno, (sline, rline) in enumerate(zip(stripped_lines, raw_lines), 1):
+        if _ASSUME_KW_RE.search(sline):
+            raise RuntimeError(f"forbidden `assume` shortcut in {rel_label}:{lineno}: {rline.strip()}")
+
+
 def check_adversarial_tcb(dew_cli: Path, tmp: Path) -> None:
     """Hurdle 1: Feed adversarial forged PROOF_TAPE sequences directly into proof_check_tape."""
     harness = tmp / "tcb_forged_proof_check.dew"
@@ -34,20 +106,24 @@ type Words = &Array<U32>
 
 fn module_info(m: Words) -> U32 { m[0] + m[1] }
 fn compiler_phase(tag: U32) -> U32 { let _ = tag; 0 }
-fn pure_instruction(op: U32) -> Bool { op >= 65 && op < 582 }
-fn packed_mem_op(op: U32) -> Bool { op >= OP_PACKED_MEM_FIRST && op <= 594 }
-fn native_effect_op(op: U32) -> Bool { op >= 600 && op <= OP_NATIVE_EFFECT_LAST }
-fn append_zero_words(words: Words, count: U32) -> U32 {
-    var i = 0u32;
-    while i < count { words.push(0u32); i = i + 1; }
+fn pure_instruction(op: U32) -> Bool { let _ = op; false }
+fn packed_mem_op(op: U32) -> Bool { let _ = op; false }
+fn native_effect_op(op: U32) -> Bool { let _ = op; false }
+
+fn eval_kind_from_ty(ty: U32) -> U32 {
+    if ty == TY_BOOL { return 1u32; }
+    if ty == TY_U8 { return 2u32; }
+    if ty == TY_I32 || ty == TY_ISIZE32 { return 3u32; }
+    if ty == TY_U32 || ty == TY_USIZE32 { return 4u32; }
+    if ty == TY_I64 || ty == TY_ISIZE64 { return 5u32; }
+    if ty == TY_U64 || ty == TY_USIZE64 { return 6u32; }
+    if ty == TY_F32 { return 10u32; }
+    if ty == TY_F64 { return 11u32; }
+    if ty == TY_I8 { return 13u32; }
+    if ty == TY_I16 { return 14u32; }
+    if ty == TY_U16 { return 15u32; }
     0u32
 }
-
-fn pf_count(ptape: Words) -> U32 { ptape.length / PF_STRIDE }
-fn pf_row_op(ptape: Words, step: U32) -> U32 { ptape[step * PF_STRIDE] }
-fn pf_row_dst(ptape: Words, step: U32) -> U32 { ptape[step * PF_STRIDE + 1] }
-fn pf_row_a1(ptape: Words, step: U32) -> U32 { ptape[step * PF_STRIDE + 2] }
-fn pf_row_a2(ptape: Words, step: U32) -> U32 { ptape[step * PF_STRIDE + 3] }
 
 fn mk_fact(ft: &Array<U32>, k: U32, tgt: U32, aux: U32, lo: U32, hi: U32) -> U32 {
     let id = ft.length / PFACT_REC_STRIDE;
@@ -86,6 +162,7 @@ fn run_case_valid(tape: Words, c42: U32, err: Words) -> U32 {
     push_step(&pt, PF_WEAKEN, f1, f0, U32_MAX);
     push_step(&pt, PF_DISCHARGE, 0u32, f1, U32_MAX);
     if !proof_check_tape(&pt, &ft, 1u32, tape, err) { return 11u32; }
+    if err[0] != PCHK_OK { return 111u32; }
     0u32
 }
 
@@ -199,6 +276,7 @@ fn run_case_valid_trans(tape: Words, err: Words) -> U32 {
     push_step(&pt, PF_REL_TRANS, f2, f0, f1);
     push_step(&pt, PF_DISCHARGE, 0u32, f2, U32_MAX);
     if !proof_check_tape(&pt, &ft, 1u32, tape, err) { return 28u32; }
+    if err[0] != PCHK_OK { return 128u32; }
     0u32
 }
 
@@ -217,9 +295,842 @@ fn run_case_forged_trans_strong(tape: Words, err: Words) -> U32 {
     0u32
 }
 
+fn mk_arith_tape(tape: &Array<U32>) -> U32 {
+    // 7-word header + r7=OP_PARAM(0) + r14=OP_CONST(42) + r21=OP_I32_ADD(r14,r14) + r28=OP_CONST(U32_MAX) + r35=OP_I32_ADD(r28,r14)
+    tape.push(0); tape.push(0); tape.push(0); tape.push(0);
+    tape.push(0); tape.push(0); tape.push(0);
+    let r_p0 = tape.length;
+    tape.push(OP_PARAM); tape.push(0u32); tape.push(0); tape.push(0); tape.push(0); tape.push(0); tape.push(TY_U32);
+    let r_c42 = tape.length;
+    tape.push(OP_CONST); tape.push(42u32); tape.push(0); tape.push(0); tape.push(0); tape.push(0); tape.push(TY_U32);
+    let r_add = tape.length;
+    tape.push(OP_I32_ADD); tape.push(r_c42); tape.push(r_c42); tape.push(0); tape.push(0); tape.push(0); tape.push(TY_U32);
+    let r_cmax = tape.length;
+    tape.push(OP_CONST); tape.push(U32_MAX); tape.push(0); tape.push(0); tape.push(0); tape.push(0); tape.push(TY_U32);
+    let r_ovf = tape.length;
+    tape.push(OP_I32_ADD); tape.push(r_cmax); tape.push(r_c42); tape.push(0); tape.push(0); tape.push(0); tape.push(TY_U32);
+    let _ = (r_p0, r_add, r_ovf);
+    r_c42
+}
+
+fn run_case_forged_const_nonconst(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 42u32, 42u32);
+    push_step(&pt, PF_CONST, f0, 7u32, U32_MAX);
+    push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 31u32; }
+    if err[0] != PCHK_ERR_BAD_CONST { return 32u32; }
+    0u32
+}
+
+fn run_case_forged_const_badkind(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_REL_LT, 14u32, 7u32, 0, 0);
+    push_step(&pt, PF_CONST, f0, 14u32, U32_MAX);
+    push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 33u32; }
+    if err[0] != PCHK_ERR_BAD_CONST { return 34u32; }
+    0u32
+}
+
+fn run_case_forged_const_misaligned(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 8u32, 0, 0u32, 0u32);
+    push_step(&pt, PF_CONST, f0, 8u32, U32_MAX);
+    push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 35u32; }
+    if err[0] != PCHK_ERR_BAD_CONST { return 36u32; }
+    0u32
+}
+
+fn run_case_forged_discharge_nowitness(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    push_step(&pt, PF_DISCHARGE, 0u32, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 37u32; }
+    if err[0] != PCHK_ERR_UNDEF_REF { return 38u32; }
+    0u32
+}
+
+fn run_case_forged_weaken_rel_swap(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_REL_LT, 7u32, 14u32, 0, 0);
+    let f1 = mk_fact(&ft, PFACT_REL_LT, 14u32, 7u32, 0, 0);
+    push_step(&pt, PF_ASSUME_PRE, f0, U32_MAX, U32_MAX);
+    push_step(&pt, PF_WEAKEN, f1, f0, U32_MAX);
+    push_step(&pt, PF_DISCHARGE, 0u32, f1, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 39u32; }
+    if err[0] != PCHK_ERR_BAD_WEAKEN { return 40u32; }
+    0u32
+}
+
+fn run_case_forged_join_narrow(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 0u32, 10u32);
+    let f1 = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 20u32, 30u32);
+    let f2 = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 5u32, 25u32);
+    push_step(&pt, PF_ASSUME_PRE, f0, U32_MAX, U32_MAX);
+    push_step(&pt, PF_ASSUME_PRE, f1, U32_MAX, U32_MAX);
+    push_step(&pt, PF_JOIN, f2, f0, f1);
+    push_step(&pt, PF_DISCHARGE, 0u32, f2, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 41u32; }
+    if err[0] != PCHK_ERR_BAD_JOIN { return 42u32; }
+    0u32
+}
+
+fn run_case_forged_arith_noprem(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 0u32, 0u32);
+    push_step(&pt, PF_ARITH_TRANSFER, f0, U32_MAX, U32_MAX);
+    push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 43u32; }
+    if err[0] != PCHK_ERR_BAD_ARITH { return 44u32; }
+    0u32
+}
+
+fn run_case_forged_arith_tight(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 42u32, 42u32);
+    let f1 = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 0u32, 80u32);
+    push_step(&pt, PF_CONST, f0, 14u32, U32_MAX);
+    push_step(&pt, PF_ARITH_TRANSFER, f1, f0, f0);
+    push_step(&pt, PF_DISCHARGE, 0u32, f1, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 45u32; }
+    if err[0] != PCHK_ERR_BAD_ARITH { return 46u32; }
+    0u32
+}
+
+fn run_case_forged_arith_overflow(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 28u32, 0, U32_MAX, U32_MAX);
+    let f1 = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 42u32, 42u32);
+    let f2 = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0, 0u32, 100u32);
+    push_step(&pt, PF_CONST, f0, 28u32, U32_MAX);
+    push_step(&pt, PF_CONST, f1, 14u32, U32_MAX);
+    push_step(&pt, PF_ARITH_TRANSFER, f2, f0, f1);
+    push_step(&pt, PF_DISCHARGE, 0u32, f2, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 47u32; }
+    if err[0] != PCHK_ERR_BAD_ARITH { return 48u32; }
+    0u32
+}
+
+fn run_case_forged_induct_phase(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_base = mk_fact(&ft, PFACT_REL_EQ, 7u32, 0u32, 0u32, 0u32);
+    let f_inv = mk_fact(&ft, PFACT_REL_EQ, 7u32, 0u32, 2u32, 0u32);
+    push_step(&pt, PF_ARITH_TRANSFER, f_base, U32_MAX, U32_MAX);
+    push_step(&pt, PF_LOOP_INDUCT, f_inv, f_base, f_base);
+    push_step(&pt, PF_DISCHARGE, 0u32, f_inv, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 49u32; }
+    if err[0] != PCHK_ERR_BAD_INDUCT { return 50u32; }
+    0u32
+}
+
+fn run_case_forged_measure_no_lt(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_lb = mk_fact(&ft, PFACT_REL_LE, 7u32, 0u32, 0u32, 0u32);
+    let f_not_lt = mk_fact(&ft, PFACT_REL_LE, 7u32, 0u32, 0u32, 0u32);
+    let f_term = mk_fact(&ft, PFACT_REL_LT, 7u32, 0u32, 1u32, 0u32);
+    push_step(&pt, PF_ARITH_TRANSFER, f_lb, U32_MAX, U32_MAX);
+    push_step(&pt, PF_ARITH_TRANSFER, f_not_lt, U32_MAX, U32_MAX);
+    push_step(&pt, PF_MEASURE_DEC, f_term, f_lb, f_not_lt);
+    push_step(&pt, PF_DISCHARGE, 0u32, f_term, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 51u32; }
+    if err[0] != PCHK_ERR_BAD_MEASURE { return 52u32; }
+    0u32
+}
+
+fn run_case_forged_empty_interval(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 100u32, 10u32);
+    push_step(&pt, PF_ASSUME_PRE, f0, U32_MAX, U32_MAX);
+    push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 53u32; }
+    if err[0] != PCHK_ERR_MALFORMED_FACT { return 54u32; }
+    0u32
+}
+
+fn run_case_valid_kcore_chain(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 42u32, 42u32);
+    let f1 = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 84u32, 84u32);
+    let f1b = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 42u32, 84u32);
+    let f2 = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 42u32, 84u32);
+    let f3 = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 0u32, 100u32);
+    push_step(&pt, PF_CONST, f0, 14u32, U32_MAX);
+    push_step(&pt, PF_ARITH_TRANSFER, f1, f0, f0);
+    push_step(&pt, PF_WEAKEN, f1b, f1, U32_MAX);
+    push_step(&pt, PF_JOIN, f2, f1, f1b);
+    push_step(&pt, PF_WEAKEN, f3, f2, U32_MAX);
+    push_step(&pt, PF_DISCHARGE, 0u32, f3, U32_MAX);
+    if !proof_check_tape(&pt, &ft, 1u32, atape, err) { return 55u32; }
+    if err[0] != PCHK_OK { return 56u32; }
+    0u32
+}
+
+fn run_case_bad_shape_pt(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [PF_CONST, 0u32];
+    if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 57u32; }
+    if err[0] != PCHK_ERR_BAD_SHAPE { return 58u32; }
+    0u32
+}
+
+fn run_case_bad_shape_ft(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32];
+    let pt: Array<U32> = [];
+    if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 59u32; }
+    if err[0] != PCHK_ERR_BAD_SHAPE { return 60u32; }
+    0u32
+}
+
+fn run_case_bad_dst(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let _ = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 42u32, 42u32);
+    push_step(&pt, PF_CONST, 9u32, 14u32, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 61u32; }
+    if err[0] != PCHK_ERR_BAD_DST { return 62u32; }
+    0u32
+}
+
+fn run_case_bad_ob_oob(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 42u32, 42u32);
+    push_step(&pt, PF_CONST, f0, 14u32, U32_MAX);
+    push_step(&pt, PF_DISCHARGE, 1u32, f0, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 63u32; }
+    if err[0] != PCHK_ERR_BAD_OB { return 64u32; }
+    0u32
+}
+
+fn run_case_bad_ob_double_discharge(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 42u32, 42u32);
+    push_step(&pt, PF_CONST, f0, 14u32, U32_MAX);
+    push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
+    push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 65u32; }
+    if err[0] != PCHK_ERR_BAD_OB { return 66u32; }
+    0u32
+}
+
+fn run_case_budget_obs(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    if proof_check_tape(&pt, &ft, 70000u32, atape, err) { return 67u32; }
+    if err[0] != PCHK_ERR_BUDGET { return 68u32; }
+    0u32
+}
+
+fn run_case_forged_join_diff_tgt(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 10u32, 10u32);
+    let f1 = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 42u32, 42u32);
+    let f2 = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 10u32, 42u32);
+    push_step(&pt, PF_ASSUME_PRE, f0, U32_MAX, U32_MAX);
+    push_step(&pt, PF_CONST, f1, 14u32, U32_MAX);
+    push_step(&pt, PF_JOIN, f2, f0, f1);
+    push_step(&pt, PF_DISCHARGE, 0u32, f2, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 69u32; }
+    if err[0] != PCHK_ERR_BAD_JOIN { return 70u32; }
+    0u32
+}
+
+fn run_case_forged_induct_non_eq(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_base = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0u32, 42u32, 42u32);
+    let f_step = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0u32, 1u32, 100u32);
+    let f_inv = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0u32, 2u32, 2u32);
+    push_step(&pt, PF_CONST, f_base, 14u32, U32_MAX);
+    push_step(&pt, PF_WEAKEN, f_step, f_base, U32_MAX);
+    push_step(&pt, PF_LOOP_INDUCT, f_inv, f_base, f_step);
+    push_step(&pt, PF_DISCHARGE, 0u32, f_inv, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 71u32; }
+    if err[0] != PCHK_ERR_BAD_INDUCT { return 72u32; }
+    0u32
+}
+
+fn run_case_forged_const_bad_types(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    t.push(0); t.push(0); t.push(0); t.push(0); t.push(0); t.push(0); t.push(0);
+    // r7: TY_F32, r14: TY_I64, r21: TY_BOOL with 2, r28: TY_I8 with 255
+    t.push(OP_CONST); t.push(0x3F80_0000u32); t.push(0); t.push(0); t.push(0); t.push(0); t.push(TY_F32);
+    t.push(OP_CONST); t.push(1u32); t.push(0); t.push(0); t.push(0); t.push(0); t.push(TY_I64);
+    t.push(OP_CONST); t.push(2u32); t.push(0); t.push(0); t.push(0); t.push(0); t.push(TY_BOOL);
+    t.push(OP_CONST); t.push(255u32); t.push(0); t.push(0); t.push(0); t.push(0); t.push(TY_I8);
+    // Reject TY_F32
+    let ft0: Array<U32> = []; let pt0: Array<U32> = [];
+    let f0 = mk_fact(&ft0, PFACT_UINTERVAL, 7u32, 0, 0x3F80_0000u32, 0x3F80_0000u32);
+    push_step(&pt0, PF_CONST, f0, 7u32, U32_MAX);
+    if proof_check_tape(&pt0, &ft0, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_CONST { return 73u32; }
+    // Reject TY_I64 as 32-bit PFACT_SINTERVAL
+    let ft1: Array<U32> = []; let pt1: Array<U32> = [];
+    let f1 = mk_fact(&ft1, PFACT_SINTERVAL, 14u32, 0, 1u32, 1u32);
+    push_step(&pt1, PF_CONST, f1, 14u32, U32_MAX);
+    if proof_check_tape(&pt1, &ft1, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_CONST { return 74u32; }
+    // Reject TY_BOOL with imm=2
+    let ft2: Array<U32> = []; let pt2: Array<U32> = [];
+    let f2 = mk_fact(&ft2, PFACT_UINTERVAL, 21u32, 0, 2u32, 2u32);
+    push_step(&pt2, PF_CONST, f2, 21u32, U32_MAX);
+    if proof_check_tape(&pt2, &ft2, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_CONST { return 75u32; }
+    // Reject TY_I8(255) claimed as +255 instead of -1 (0xFFFF_FFFF)
+    let ft3: Array<U32> = []; let pt3: Array<U32> = [];
+    let f3 = mk_fact(&ft3, PFACT_SINTERVAL, 28u32, 0, 255u32, 255u32);
+    push_step(&pt3, PF_CONST, f3, 28u32, U32_MAX);
+    if proof_check_tape(&pt3, &ft3, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_CONST { return 76u32; }
+    0u32
+}
+
+fn run_case_forged_const_row_wrap(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 0xFFFF_FFFCu32, 0, 0u32, 0u32);
+    push_step(&pt, PF_CONST, f0, 0xFFFF_FFFCu32, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 77u32; }
+    if err[0] != PCHK_ERR_BAD_CONST { return 78u32; }
+    0u32
+}
+
+fn run_case_forged_rel_irrefl(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_REL_LT, 7u32, 7u32, 0, 0);
+    push_step(&pt, PF_REL_INTRO, f0, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 79u32; }
+    if err[0] != PCHK_ERR_MALFORMED_FACT { return 80u32; }
+    0u32
+}
+
+fn run_case_forged_sinterval_wrap(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_SINTERVAL, 7u32, 0, 1u32, 0xFFFF_FFFFu32);
+    push_step(&pt, PF_ASSUME_PRE, f0, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 81u32; }
+    if err[0] != PCHK_ERR_MALFORMED_FACT { return 82u32; }
+    0u32
+}
+
+fn run_case_forged_arith_swapped(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    t.push(0); t.push(0); t.push(0); t.push(0); t.push(0); t.push(0); t.push(0);
+    t.push(OP_CONST); t.push(10u32); t.push(0); t.push(0); t.push(0); t.push(0); t.push(TY_U32);
+    t.push(OP_CONST); t.push(3u32); t.push(0); t.push(0); t.push(0); t.push(0); t.push(TY_U32);
+    t.push(OP_I32_SUB); t.push(7u32); t.push(14u32); t.push(0); t.push(0); t.push(0); t.push(TY_U32);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_a = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 10u32, 10u32);
+    let f_b = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 3u32, 3u32);
+    let f_sub = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 0u32, 0xFFFF_FFFFu32);
+    push_step(&pt, PF_CONST, f_a, 7u32, U32_MAX);
+    push_step(&pt, PF_CONST, f_b, 14u32, U32_MAX);
+    // Swapped premise order (f_b, f_a) must be rejected!
+    push_step(&pt, PF_ARITH_TRANSFER, f_sub, f_b, f_a);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) { return 83u32; }
+    if err[0] != PCHK_ERR_BAD_ARITH { return 84u32; }
+    0u32
+}
+
+fn run_case_forged_arith_div0(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    t.push(0); t.push(0); t.push(0); t.push(0); t.push(0); t.push(0); t.push(0);
+    t.push(OP_CONST); t.push(10u32); t.push(0); t.push(0); t.push(0); t.push(0); t.push(TY_U32);
+    t.push(OP_PARAM); t.push(0u32); t.push(0); t.push(0); t.push(0); t.push(0); t.push(TY_U32);
+    t.push(OP_I32_DIV_U); t.push(7u32); t.push(14u32); t.push(0); t.push(0); t.push(0); t.push(TY_U32);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_a = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 10u32, 10u32);
+    let f_b = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 0u32, 5u32);
+    let f_div = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 0u32, 10u32);
+    push_step(&pt, PF_CONST, f_a, 7u32, U32_MAX);
+    push_step(&pt, PF_ASSUME_PRE, f_b, U32_MAX, U32_MAX);
+    push_step(&pt, PF_ARITH_TRANSFER, f_div, f_a, f_b);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) { return 85u32; }
+    if err[0] != PCHK_ERR_BAD_ARITH { return 86u32; }
+    0u32
+}
+
+fn run_case_forged_const_scoped_flags(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [PFACT_UINTERVAL, 14u32, 0u32, 42u32, 42u32, PFACT_SCOPE_RETURN];
+    let pt: Array<U32> = [PF_CONST, 0u32, 14u32, U32_MAX];
+    if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 87u32; }
+    if err[0] != PCHK_ERR_BAD_CONST { return 88u32; }
+    0u32
+}
+
+fn run_case_forged_arith_premise_flags(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 14u32, 0u32, 42u32, 42u32, PFACT_SCOPE_SOME_PAYLOAD,
+        PFACT_UINTERVAL, 21u32, 0u32, 84u32, 84u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_ARITH_TRANSFER, 1u32, 0u32, 0u32
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 89u32; }
+    if err[0] != PCHK_ERR_BAD_ARITH { return 90u32; }
+    0u32
+}
+
+fn run_case_forged_arith_bool_rty(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_ADD, 7u32, 7u32, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 14u32, 0u32, 2u32, 2u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_ARITH_TRANSFER, 1u32, 0u32, 0u32
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) { return 91u32; }
+    if err[0] != PCHK_ERR_BAD_ARITH { return 92u32; }
+    0u32
+}
+
+fn run_case_forged_arith_cyclic(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_I32_ADD, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 0u32, 0u32,
+        PFACT_UINTERVAL, 14u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_ARITH_TRANSFER, 2u32, 0u32, 1u32
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) { return 93u32; }
+    if err[0] != PCHK_ERR_BAD_ARITH { return 94u32; }
+    0u32
+}
+
+fn run_case_forged_weaken_phase_tag(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [
+        PFACT_REL_EQ, 7u32, 14u32, 0u32, 0u32, 0u32,
+        PFACT_REL_EQ, 7u32, 14u32, 2u32, 0u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_WEAKEN, 1u32, 0u32, U32_MAX
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 95u32; }
+    if err[0] != PCHK_ERR_BAD_WEAKEN { return 96u32; }
+    0u32
+}
+
+fn run_case_forged_double_def_dst(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [PFACT_UINTERVAL, 14u32, 0u32, 42u32, 42u32, 0u32];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 14u32, U32_MAX,
+        PF_CONST, 0u32, 14u32, U32_MAX
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 97u32; }
+    if err[0] != PCHK_ERR_BAD_DST { return 98u32; }
+    0u32
+}
+
+fn run_case_forged_bad_a2_unary(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [PFACT_UINTERVAL, 14u32, 0u32, 42u32, 42u32, 0u32];
+    let pt: Array<U32> = [PF_CONST, 0u32, 14u32, 12345u32];
+    if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 99u32; }
+    if err[0] != PCHK_ERR_UNDEF_REF { return 100u32; }
+    0u32
+}
+
+fn run_case_forged_known_bits_contradict(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [PFACT_KNOWN_BITS, 14u32, 0u32, 0xFFu32, 0x01u32, 0u32];
+    let pt: Array<U32> = [PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX];
+    if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 101u32; }
+    if err[0] != PCHK_ERR_MALFORMED_FACT { return 102u32; }
+    0u32
+}
+
+fn run_case_forged_measure_weaken_lb(atape: Words, err: Words) -> U32 {
+    // Forging `f_lb` (REL_LE) by weakening `f_dec` (REL_LT, phase 1) MUST be rejected by phase tags!
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_dec = mk_fact(&ft, PFACT_REL_LT, 7u32, 14u32, 1u32, 0u32);
+    let f_lb_fake = mk_fact(&ft, PFACT_REL_LE, 7u32, 14u32, 1u32, 0u32);
+    let f_term = mk_fact(&ft, PFACT_REL_LT, 7u32, 14u32, 2u32, 0u32);
+    push_step(&pt, PF_ARITH_TRANSFER, f_dec, U32_MAX, U32_MAX);
+    push_step(&pt, PF_WEAKEN, f_lb_fake, f_dec, U32_MAX);
+    push_step(&pt, PF_MEASURE_DEC, f_term, f_lb_fake, f_dec);
+    push_step(&pt, PF_DISCHARGE, 0u32, f_term, U32_MAX);
+    if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 103u32; }
+    if err[0] != PCHK_ERR_BAD_MEASURE { return 104u32; }
+    0u32
+}
+
+fn run_case_forged_const_noncanon_u8(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 0x105u32, 0u32, 0u32, 0u32, 0u32, TY_U8
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 5u32, 5u32, 0u32];
+    let pt: Array<U32> = [PF_CONST, 0u32, 7u32, U32_MAX];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) { return 105u32; }
+    if err[0] != PCHK_ERR_BAD_CONST { return 106u32; }
+    0u32
+}
+
+fn run_case_forged_arith_bool_add(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_I32_ADD, 7u32, 7u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 14u32, 0u32, 2u32, 2u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_ARITH_TRANSFER, 1u32, 0u32, 0u32
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) { return 107u32; }
+    if err[0] != PCHK_ERR_BAD_ARITH { return 108u32; }
+    0u32
+}
+
+fn run_case_forged_interval_aux_and_flags(atape: Words, err: Words) -> U32 {
+    // Reject non-zero aux_row on PFACT_UINTERVAL
+    let ft1: Array<U32> = [PFACT_UINTERVAL, 14u32, 7u32, 42u32, 42u32, 0u32];
+    let pt1: Array<U32> = [PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX];
+    if proof_check_tape(&pt1, &ft1, 0u32, atape, err) || err[0] != PCHK_ERR_MALFORMED_FACT { return 109u32; }
+    // Reject unknown high flag bits (> 0xF)
+    let ft2: Array<U32> = [PFACT_REL_EQ, 7u32, 14u32, 0u32, 0u32, 16u32];
+    let pt2: Array<U32> = [PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX];
+    if proof_check_tape(&pt2, &ft2, 0u32, atape, err) || err[0] != PCHK_ERR_MALFORMED_FACT { return 110u32; }
+    0u32
+}
+
+fn run_case_forged_sarith_overflow(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 0x7FFF_FFFFu32, 0u32, 0u32, 0u32, 0u32, TY_I32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_I32,
+        OP_I32_ADD, 7u32, 14u32, 0u32, 0u32, 0u32, TY_I32
+    ];
+    let ft: Array<U32> = [
+        PFACT_SINTERVAL, 7u32, 0u32, 0x7FFF_FFFFu32, 0x7FFF_FFFFu32, 0u32,
+        PFACT_SINTERVAL, 14u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_SINTERVAL, 21u32, 0u32, 0u32, 0x7FFF_FFFFu32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_ARITH_TRANSFER, 2u32, 0u32, 1u32
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_ARITH { return 111u32; }
+    0u32
+}
+
+fn run_case_forged_rel_intro_overlap(atape: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 5u32, 0u32,
+        PFACT_UINTERVAL, 14u32, 0u32, 5u32, 10u32, 0u32,
+        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_ASSUME_PRE, 1u32, U32_MAX, U32_MAX,
+        PF_REL_INTRO, 2u32, 0u32, 1u32
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, atape, err) || err[0] != PCHK_ERR_BAD_TRANS { return 112u32; }
+    0u32
+}
+
+fn run_case_forged_phi_join_backedge(err: Words) -> U32 {
+    // 2-arm OP_PHI where BOTH values (c0, c1) are defined before blk28,
+    // so rejection strictly tests the loop-backedge guard (`e1 >= blk28`)!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,              // 0: hdr
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 7: c0
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 14: c1
+        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 28u32, 49u32, 42u32,   // 21: mv0 (c0 -> phi42, edge=28, next_phi=49)
+        OP_EDGE, 0u32, 35u32, 21u32, 0u32, 21u32, 0u32,        // 28: e0 (-> blk35)
+        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,          // 35: blk35
+        OP_PHI, 21u32, 35u32, 0u32, 0u32, 0u32, TY_U32,        // 42: phi42
+        OP_EDGE_MOVE, 14u32, 0u32, 0u32, 56u32, 0u32, 42u32,   // 49: mv1 (c1 -> phi42, edge=56)
+        OP_EDGE, 0u32, 35u32, 49u32, 0u32, 49u32, 0u32         // 56: e1 (backedge >= blk35!)
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 0u32, 0u32,
+        PFACT_UINTERVAL, 14u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 42u32, 0u32, 0u32, 1u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_JOIN, 2u32, 0u32, 1u32
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_JOIN { return 113u32; }
+    0u32
+}
+
+fn run_case_forged_bound_discharge_mismatch(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 42u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    // Obligation 0: `prove r7 < 10u32` (false for 42!)
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LT_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 42u32, 42u32, 0u32];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_OB { return 114u32; }
+    0u32
+}
+
+fn run_case_forged_select_wrong_slot(err: Words) -> U32 {
+    // OP_SELECT has canonical slots [cond=word1, yes=word2, no=word3];
+    // forging PF_JOIN using word1 (cond) & word2 (yes) instead of word2 & word3 MUST fail!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,              // 0: hdr
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,       // 7: cond
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 14: yes=5
+        OP_CONST, 99u32, 0u32, 0u32, 0u32, 0u32, TY_U32,       // 21: no=99
+        OP_SELECT, 7u32, 14u32, 21u32, 0u32, 0u32, TY_U32      // 28: select(7, 14, 21)
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 14u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_UINTERVAL, 28u32, 0u32, 1u32, 5u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_JOIN, 2u32, 0u32, 1u32
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_JOIN { return 115u32; }
+    0u32
+}
+
+fn run_case_forged_bound_unverified_pre(err: Words) -> U32 {
+    // PF_ASSUME_PRE on param r7 claiming [0, 5] WITHOUT a backing POB_REQUIRES MUST NOT stay K_CORE!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 5u32, 0u32];
+    let pt: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let ok = proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, &err6);
+    if ok && err6[4] == 1u32 { return 116u32; }
+    0u32
+}
+
+fn run_case_forged_bound_early_and_tail_ret(err: Words) -> U32 {
+    // Function with early OP_RETURN(c1) AND tail fallthrough (c99) MUST NOT verify POB_RETURNS(ret <= 10) via single_ret!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,              // 0: hdr
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 7: c1
+        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,       // 14: early return c1
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,          // 21: blk
+        OP_CONST, 99u32, 0u32, 0u32, 0u32, 0u32, TY_U32        // 28: tail fallthrough c99
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        28u32, POB_RETURNS, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 28u32, 14u32, 0u32,
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LE_U, PSIDE_PARAM_TAG | PSIDE_RET_BINDER_ORD, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, &err6) { return 117u32; }
+    0u32
+}
+
+fn run_case_forged_bound_pside_wrap(err: Words) -> U32 {
+    // Overflowing `mlen = 0xFFFF_FFF8` in pside MUST fail closed cleanly without U32 wraparound trap!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, 7u32, 7u32, 0xFFFF_FFF8u32, 0u32
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, &err6) { return 118u32; }
+    0u32
+}
+
+fn run_case_forged_phi_3pred(err: Words) -> U32 {
+    // 3-predecessor OP_PHI trying a 2-arm PF_JOIN MUST be rejected (`PCHK_ERR_BAD_JOIN`)!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,              // 0: hdr
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 7: c0
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 14: c1
+        OP_CONST, 99u32, 0u32, 0u32, 0u32, 0u32, TY_U32,       // 21: c99
+        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 35u32, 42u32, 77u32,   // 28: mv0
+        OP_EDGE, 0u32, 70u32, 28u32, 0u32, 28u32, 0u32,        // 35: e0 -> blk70
+        OP_EDGE_MOVE, 14u32, 0u32, 0u32, 49u32, 56u32, 77u32,  // 42: mv1
+        OP_EDGE, 0u32, 70u32, 42u32, 0u32, 42u32, 0u32,        // 49: e1 -> blk70
+        OP_EDGE_MOVE, 21u32, 0u32, 0u32, 63u32, 0u32, 77u32,   // 56: mv2 (third pred!)
+        OP_EDGE, 0u32, 70u32, 56u32, 0u32, 56u32, 0u32,        // 63: e2 -> blk70
+        OP_BLOCK, 0u32, 0u32, 3u32, 0u32, 0u32, 0u32,          // 70: blk70 (3 preds!)
+        OP_PHI, 28u32, 70u32, 0u32, 0u32, 0u32, TY_U32         // 77: phi77
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 0u32, 0u32,
+        PFACT_UINTERVAL, 14u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 77u32, 0u32, 0u32, 1u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_JOIN, 2u32, 0u32, 1u32
+    ];
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_JOIN { return 119u32; }
+    0u32
+}
+
+fn run_case_forged_bound_witness_trap(err: Words) -> U32 {
+    // Mini-tape containing an explicit `OP_TRAP` MUST NOT be discharged by `proof_check_tape_bound`!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 14u32, 7u32, 21u32, 0u32,
+        OP_TRAP, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LT_U, 7u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 5u32, 5u32, 0u32];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, &err6) { return 120u32; }
+    0u32
+}
+
+fn run_case_forged_bound_div0_mini(err: Words) -> U32 {
+    // R5-K1a: Mini-tape containing trapping `OP_I32_DIV_U(1, 0)` MUST NOT pass `proof_check_tape_bound`!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 21u32, 7u32, 28u32, 0u32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_DIV_U, PSIDE_LOCAL_TAG, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, &err6) { return 121u32; }
+    0u32
+}
+
+fn run_case_forged_bound_unreachable_cond(err: Words) -> U32 {
+    // R5-K1b: Straight-line `cond = OP_CONST 1` inside an unreachable branch block MUST NOT pass!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 21u32, 7u32, 35u32, 0u32,
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_BRANCH, PSIDE_LOCAL_TAG, PSIDE_LOCAL_TAG | 14u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 28u32,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, &err6) { return 122u32; }
+    0u32
+}
+
+fn run_case_unbound_kcore_obs_zero(err: Words) -> U32 {
+    // R5-K3: Unbound `proof_check_tape` (`pside = []`) MUST report `kcore_obs == 0` (never > 0)!
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 0u32, 0u32];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    let empty_ps: Array<U32> = [];
+    let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_bound(&pt, &ft, 1u32, &t, &empty_ps, &err6) { return 123u32; }
+    if err6[4] != 0u32 || err6[5] != 1u32 { return 124u32; }
+    0u32
+}
+
 export fn main() -> U32 {
     let tape: Array<U32> = [];
     let c42 = mk_const_tape(&tape, 42u32);
+    let atape: Array<U32> = [];
+    let _ = mk_arith_tape(&atape);
     let err: Array<U32> = [0, 0];
     var r = run_case_valid(&tape, c42, &err); if r != 0 { return r; }
     r = run_case_forged_const(&tape, c42, &err); if r != 0 { return r; }
@@ -232,6 +1143,58 @@ export fn main() -> U32 {
     r = run_case_bad_op(&tape, &err); if r != 0 { return r; }
     r = run_case_valid_trans(&tape, &err); if r != 0 { return r; }
     r = run_case_forged_trans_strong(&tape, &err); if r != 0 { return r; }
+    r = run_case_forged_const_nonconst(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_const_badkind(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_const_misaligned(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_discharge_nowitness(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_weaken_rel_swap(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_join_narrow(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_arith_noprem(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_arith_tight(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_arith_overflow(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_induct_phase(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_measure_no_lt(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_empty_interval(&atape, &err); if r != 0 { return r; }
+    r = run_case_valid_kcore_chain(&atape, &err); if r != 0 { return r; }
+    r = run_case_bad_shape_pt(&atape, &err); if r != 0 { return r; }
+    r = run_case_bad_shape_ft(&atape, &err); if r != 0 { return r; }
+    r = run_case_bad_dst(&atape, &err); if r != 0 { return r; }
+    r = run_case_bad_ob_oob(&atape, &err); if r != 0 { return r; }
+    r = run_case_bad_ob_double_discharge(&atape, &err); if r != 0 { return r; }
+    r = run_case_budget_obs(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_join_diff_tgt(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_induct_non_eq(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_const_bad_types(&err); if r != 0 { return r; }
+    r = run_case_forged_const_row_wrap(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_rel_irrefl(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_sinterval_wrap(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_arith_swapped(&err); if r != 0 { return r; }
+    r = run_case_forged_arith_div0(&err); if r != 0 { return r; }
+    r = run_case_forged_const_scoped_flags(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_arith_premise_flags(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_arith_bool_rty(&err); if r != 0 { return r; }
+    r = run_case_forged_arith_cyclic(&err); if r != 0 { return r; }
+    r = run_case_forged_weaken_phase_tag(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_double_def_dst(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_bad_a2_unary(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_known_bits_contradict(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_measure_weaken_lb(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_const_noncanon_u8(&err); if r != 0 { return r; }
+    r = run_case_forged_arith_bool_add(&err); if r != 0 { return r; }
+    r = run_case_forged_interval_aux_and_flags(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_sarith_overflow(&err); if r != 0 { return r; }
+    r = run_case_forged_rel_intro_overlap(&atape, &err); if r != 0 { return r; }
+    r = run_case_forged_phi_join_backedge(&err); if r != 0 { return r; }
+    r = run_case_forged_bound_discharge_mismatch(&err); if r != 0 { return r; }
+    r = run_case_forged_select_wrong_slot(&err); if r != 0 { return r; }
+    r = run_case_forged_bound_unverified_pre(&err); if r != 0 { return r; }
+    r = run_case_forged_bound_early_and_tail_ret(&err); if r != 0 { return r; }
+    r = run_case_forged_bound_pside_wrap(&err); if r != 0 { return r; }
+    r = run_case_forged_phi_3pred(&err); if r != 0 { return r; }
+    r = run_case_forged_bound_witness_trap(&err); if r != 0 { return r; }
+    r = run_case_forged_bound_div0_mini(&err); if r != 0 { return r; }
+    r = run_case_forged_bound_unreachable_cond(&err); if r != 0 { return r; }
+    r = run_case_unbound_kcore_obs_zero(&err); if r != 0 { return r; }
     0u32
 }
 """
@@ -240,6 +1203,7 @@ export fn main() -> U32 {
     # Compile minimal 00_schema + proof_check + harness directly into a native binary
     sources = [
         str(ROOT / "self_host/00_schema/ir_opcodes.dew"),
+        str(ROOT / "self_host/00_schema/eval_semantics.dew"),
         str(ROOT / "self_host/20_midend/proof_check.dew"),
         str(harness),
     ]
@@ -249,7 +1213,7 @@ export fn main() -> U32 {
     ex = run([str(out_bin)], check=False)
     if ex.returncode != 0:
         raise RuntimeError(f"Adversarial TCB proof_check test failed with exit {ex.returncode}:\n{ex.stderr}")
-    print("  [ok] adversarial TCB forged-proof-tape tests passed (11/11 valid & forged tapes verified)")
+    print("  [ok] adversarial TCB forged-proof-tape tests passed (63/63 valid & forged tapes across all 15 PCHK_ERR_* codes verified)")
 
 
 def check_positive_and_optimizer_parity(compiler: Path, dew_cli: Path, tmp: Path) -> None:
@@ -291,8 +1255,8 @@ def check_positive_and_optimizer_parity(compiler: Path, dew_cli: Path, tmp: Path
         subprocess.run([str(compiler), "--prove", "--target=x86_64", str(suite)], stdout=f, check=True)
     with obj_dbg.open("wb") as f:
         subprocess.run([str(compiler), "--prove", "--debug-info=full", "--target=x86_64", str(suite)], stdout=f, check=True)
-    sec_rel = run(["objcopy", "-O", "binary", "--only-section=.text", str(obj_rel), str(tmp / "rel.text")])
-    sec_dbg = run(["objcopy", "-O", "binary", "--only-section=.text", str(obj_dbg), str(tmp / "dbg.text")])
+    sec_rel = run([_objcopy_bin(), "-O", "binary", "--only-section=.text", str(obj_rel), str(tmp / "rel.text")])
+    sec_dbg = run([_objcopy_bin(), "-O", "binary", "--only-section=.text", str(obj_dbg), str(tmp / "dbg.text")])
     _ = (sec_rel, sec_dbg)
     if (tmp / "rel.text").read_bytes() != (tmp / "dbg.text").read_bytes():
         raise RuntimeError("--prove --debug-info=full .text differs from --prove release .text!")
@@ -307,16 +1271,31 @@ def check_flag_off_byte_identity(compiler: Path, tmp: Path) -> None:
     plain = tmp / "plain_equiv.dew"
     annotated = tmp / "annotated_equiv.dew"
     plain.write_text(
-        "fn clamp_add(a: U32, b: U32) -> U32 { a + b }\n"
+        "fn clamp_add(a: U32, b: U32) -> U32 {\n"
+        "    var i = 0u32;\n"
+        "    while i < 4u32 { i = i + 1u32; }\n"
+        "    a + b + i\n"
+        "}\n"
         "export fn main() -> U32 { clamp_add(10u32, 20u32) }\n"
     )
     annotated.write_text(
+        "spec fn helper_spec(x: U32) -> U32 { x + 1u32 }\n"
+        "lemma helper_lemma(x: U32) { requires x <= 3u32; prove helper_spec(x) <= 4u32; by bmc(4) }\n"
         "fn clamp_add(a: U32, b: U32) -> U32 {\n"
         "    requires a <= 100u32\n"
         "    requires b <= 100u32\n"
-        "    returns(t => t <= 200u32)\n"
-        "    a + b\n"
+        "    returns(t => t <= 204u32)\n"
+        "    var i = 0u32;\n"
+        "    while i < 4u32 {\n"
+        "        invariant i <= 4u32\n"
+        "        decreases 4u32 - i\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    prove i == 4u32\n"
+        "    proof { prove a <= 100u32 }\n"
+        "    a + b + i\n"
         "}\n"
+        "proof \"flag-off skipped\" { prove clamp_add(1u32, 2u32) == 7u32 }\n"
         "export fn main() -> U32 { clamp_add(10u32, 20u32) }\n"
     )
     for target_args in ([], ["--target=x86_64"]):
@@ -324,7 +1303,18 @@ def check_flag_off_byte_identity(compiler: Path, tmp: Path) -> None:
         o2 = subprocess.run([str(compiler)] + target_args + [str(annotated)], stdout=subprocess.PIPE, check=True).stdout
         if o1 != o2:
             raise RuntimeError(f"flag-off byte-identity failed for target_args={target_args}")
-    print("  [ok] flag-off byte-identity verified (wasm32 + x86_64)")
+
+    # Also verify self_host/ compiles byte-identically with vs without language_soundness.dew when --prove is off
+    sh_manifest = ROOT / "self_host/sources.txt"
+    sh_rel = [l.strip() for l in sh_manifest.read_text().splitlines() if l.strip() and not l.strip().startswith("#")]
+    sh_all = [str(ROOT / "self_host" / r) for r in sh_rel]
+    sh_without = [str(ROOT / "self_host" / r) for r in sh_rel if r != "20_midend/language_soundness.dew"]
+    for target_args in ([], ["--target=x86_64"]):
+        s1 = subprocess.run([str(compiler), "--opt=release"] + target_args + sh_all, stdout=subprocess.PIPE, check=True).stdout
+        s2 = subprocess.run([str(compiler), "--opt=release"] + target_args + sh_without, stdout=subprocess.PIPE, check=True).stdout
+        if s1 != s2:
+            raise RuntimeError(f"self_host flag-off byte-identity (with vs without language_soundness.dew) failed for {target_args}")
+    print("  [ok] flag-off byte-identity verified (wasm32 + x86_64, unit + self_host/language_soundness.dew)")
 
 
 def check_negative_proofs(compiler: Path, tmp: Path) -> None:
@@ -492,8 +1482,8 @@ export fn main() -> U32 { bad_multi_ret(1u32) }
         text=True,
         check=False,
     )
-    if res_m.returncode != 4:
-        raise RuntimeError(f"multi-return soundness case expected exit 4, got {res_m.returncode}:\n{res_m.stderr}")
+    if res_m.returncode != 4 or "[REFUTED]" not in res_m.stderr:
+        raise RuntimeError(f"multi-return soundness case expected exit 4 + [REFUTED], got {res_m.returncode}:\n{res_m.stderr}")
 
     # Negative: BMC lemma counterexample detection on false property
     neg_bmc = tmp / "prover_neg_bmc.dew"
@@ -592,11 +1582,17 @@ lemma let_spec_in_lemma(spaces: U32) {
 
 fn rem64_inline(a: U64, b: U64) -> U64 { a % b }
 fn rem32_inline(a: U32, b: U32) -> U32 { a % b }
+fn div_i64_checked(a: I64, b: I64) -> I64 { a / b }
+fn rem_i64_checked(a: I64, b: I64) -> I64 { a % b }
 
-proof "inlined u64/u32 rem with guard.zero" {
+proof "inlined u64/u32 rem with guard.zero and i64 div-overflow width precision" {
     prove rem64_inline(100u64, 100u64) == 0u64
     prove rem64_inline(101u64, 100u64) == 1u64
     prove rem32_inline(100u32, 100u32) == 0u32
+    // 0x8000_0000i64 / 0xFFFF_FFFFi64 is +2^31 / +(2^32 - 1) == 0i64 (NOT I32_MIN / -1!)
+    prove div_i64_checked(2147483648i64, 4294967295i64) == 0i64
+    // I64_MIN % -1i64 == 0i64 (never traps)
+    prove rem_i64_checked(-9223372036854775807i64 - 1i64, -1i64) == 0i64
 }
 
 fn diamond_loop_inv(pos: U32, end: U32, a: U32, b: U32) -> U32 {
@@ -633,7 +1629,7 @@ export fn main() -> U32 {
         raise RuntimeError(f"CLI prover-fix positive suite failed (rc={r_fixes.returncode}):\n{r_fixes.stderr}")
 
     neg_cases = [
-        ("signed_i32_bad", """
+        ("signed_i32_bad", "[REFUTED]", """
 fn cmp_bad(a: U32, b: U32) -> I32 {
     returns(r => r >= 0 && r <= 1)
     if a < b { return -1; }
@@ -641,7 +1637,7 @@ fn cmp_bad(a: U32, b: U32) -> I32 {
 }
 export fn main() -> U32 { 0u32 }
 """),
-        ("bmc_rel_bad", """
+        ("bmc_rel_bad", "[REFUTED]", """
 fn xor_nonzero(cur: U32, total: U32) -> U32 { total ^ cur }
 lemma bad_rel(cur: U32, total: U32) {
     requires cur <= total && total <= 15u32
@@ -650,7 +1646,7 @@ lemma bad_rel(cur: U32, total: U32) {
 }
 export fn main() -> U32 { 0u32 }
 """),
-        ("bmc_unbounded_no_hang", """
+        ("bmc_unbounded_no_hang", "[UNDECIDED]", """
 fn xor_nonzero(cur: U32, total: U32) -> U32 { total ^ cur }
 lemma unbounded(cur: U32, total: U32) {
     requires cur < total
@@ -659,7 +1655,50 @@ lemma unbounded(cur: U32, total: U32) {
 }
 export fn main() -> U32 { 0u32 }
 """),
-        ("let_spec_bad", """
+        ("bmc_vacuous_unsat_requires", "[UNDECIDED]", """
+lemma vacuous_bmc(x: U32) {
+    requires x <= 10u32 && (x & 1u32) == 2u32
+    prove x == 5u32
+    by bmc(16)
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("requires_negated_cmp", "[UNDECIDED]", """
+fn neg_req(x: U32) -> U32 {
+    requires (x < 10u32) == false
+    prove x < 10u32
+    x
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("requires_or_disjunction", "[UNDECIDED]", """
+fn or_req(x: U32) -> U32 {
+    requires x < 10u32 || x > 20u32
+    prove x < 10u32
+    x
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("branch_local_prove_no_leak", "[UNDECIDED]", """
+fn branch_leak(x: U32) -> U32 {
+    if x > 0u32 {
+        prove x >= 1u32
+    }
+    prove x >= 1u32
+    x
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("signed_lt_no_unsigned_rel_leak", "[UNDECIDED]", """
+fn signed_rel_leak(a: I32, b: I32) -> I32 {
+    if a < b {
+        prove u32_from_i32_bits(a) < u32_from_i32_bits(b)
+    }
+    a
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("let_spec_bad", "[REFUTED]", """
 spec fn tag_ws(spaces: U32) -> U32 { 2147483648u32 | spaces }
 lemma bad_let(spaces: U32) {
     requires spaces < 128u32
@@ -669,13 +1708,538 @@ lemma bad_let(spaces: U32) {
 }
 export fn main() -> U32 { 0u32 }
 """),
-        ("rem64_div_zero", """
+        ("rem64_div_zero", "[REFUTED]", """
 fn rem64_inline(a: U64, b: U64) -> U64 { a % b }
 proof "rem_zero" { prove rem64_inline(100u64, 0u64) == 0u64 }
 export fn main() -> U32 { 0u32 }
 """),
+        ("div_i64_min_neg1_trap", "[REFUTED]", """
+fn div_i64_checked(a: I64, b: I64) -> I64 { a / b }
+proof "i64_min_div_neg1" { prove div_i64_checked(-9223372036854775807i64 - 1i64, -1i64) == 0i64 }
+export fn main() -> U32 { 0u32 }
+"""),
+        ("div_i8_min_neg1_trap", "[REFUTED]", """
+fn div_i8_checked(a: I8, b: I8) -> I8 { a / b }
+proof "i8_min_div_neg1" { prove div_i8_checked(-128i8, -1i8) == 0i8 }
+export fn main() -> U32 { 0u32 }
+"""),
+        ("div_i16_min_neg1_trap", "[REFUTED]", """
+fn div_i16_checked(a: I16, b: I16) -> I16 { a / b }
+proof "i16_min_div_neg1" { prove div_i16_checked(-32768i16, -1i16) == 0i16 }
+export fn main() -> U32 { 0u32 }
+"""),
+        ("pabs_tighten_u_phi_signed", "[REFUTED]", """
+fn phi_boom(c: Bool) -> I32 {
+    let y: I32 = if c { 1 } else { -1 };
+    prove y == 1
+    y
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("pabs_tighten_u_ne0_signed", "[UNDECIDED]", """
+fn ne0_boom(b: I32) -> I32 {
+    requires b != 0
+    prove b > 0
+    b
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("pabs_isize_not_nonneg", "[UNDECIDED]", """
+fn isize_boom(b: ISize) -> ISize {
+    prove b >= 0isize
+    b
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("pabs_u32_from_u8_cast_width", "[UNDECIDED]", """
+fn cast_boom(b: U32) -> I32 {
+    let d = i32_from_u32_bits(b);
+    prove d <= 255
+    d
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("pabs_u8_shr_imm_row_bug", "[REFUTED]", """
+fn shr_u8_boom(x: U8) -> U8 {
+    requires x == 200u8
+    let y = x / 2u8;
+    prove y < 10u8
+    y
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("pabs_mini_shr32_overflow", "[REFUTED]", """
+fn shr32_boom(x: U32) -> U32 {
+    requires x == 100u32
+    prove (x >> 32u32) == 0u32
+    x
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("pabs_dead_let_assume", "[UNDECIDED]", """
+fn dead_let_assume(x: U32) -> U32 {
+    proof {
+        let _unused = x == 5u32;
+        assume true;
+    }
+    prove x == 5u32
+    x
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("pdrv_retro_assume", "[UNDECIDED]", """
+fn retro_assume(b: U32) -> U32 {
+    prove b > 0u32
+    assume b > 0u32
+    b
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("pdrv_u64_bmc_no_truncate", "[UNDECIDED]", """
+lemma u64_bmc_hi(x: U64) {
+    requires x <= 4294967311u64
+    prove x <= 15u64
+    by bmc(32)
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        # Wave G1 regressions (abstract domain & mini-predicate seeding)
+        ("g1_u64_highbit_phi", "[REFUTED]", """
+fn u64_hi(c: Bool) -> U64 {
+    let x: U64 = if c { 9223372036854775808u64 } else { 1u64 };
+    prove x < 10u64
+    x
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g1_i32_from_i8_neg", "[UNDECIDED]", """
+fn i8_widen(x: I8) -> I32 {
+    let d = i32_from_i8(x);
+    prove d >= 0
+    d
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g1_u8_shl_wrap", "[REFUTED]", """
+fn shl_u8_wrap(x: U8) -> U8 {
+    requires x == 128u8
+    let y = x << 1u8;
+    prove y > 0u8
+    y
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g1_mini_not_and", "[UNDECIDED]", """
+fn not_and_req(a: U32, b: U32) -> U32 {
+    requires !(a < 10u32 && b < 10u32)
+    prove a < 10u32
+    a
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g1_mini_if_false", "[UNDECIDED]", """
+fn if_false_req(a: U32, b: U32) -> U32 {
+    requires if a < 10u32 { false } else { b < 10u32 }
+    prove a < 10u32
+    a
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g1_mini_call_neg", "[UNDECIDED]", """
+fn my_not(b: Bool) -> Bool { !b }
+fn call_neg_req(x: U32) -> U32 {
+    requires my_not(x != 0u32)
+    prove x != 0u32
+    x
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        # Wave G2 regressions (loop & recursion induction)
+        ("g2_while_or_inf", "[UNDECIDED]", """
+fn while_or(cond: Bool) -> U32 {
+    var i = 0u32;
+    while i < 5u32 || cond {
+        decreases 5u32 - i
+        i = i + 1u32;
+    }
+    i
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g2_while_push_len_dec", "[UNDECIDED]", """
+fn while_push(xs: &Array<U32>) -> U32 {
+    var i = 0u32;
+    while i < xs.length {
+        decreases xs.length - i
+        xs.push(1u32);
+        i = i + 1u32;
+    }
+    i
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g2_dec_sub_underflow", "[UNDECIDED]", """
+fn dec_underflow() -> U32 {
+    var i = 0u32;
+    while i < 100u32 {
+        decreases 10u32 - i
+        i = i + 1u32;
+    }
+    i
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g2_dec_signed_neg", "[UNDECIDED]", """
+fn dec_signed_neg(n: I32) -> I32 {
+    var x = n;
+    while x > -10 {
+        decreases x
+        x = x - 1;
+    }
+    x
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g2_mutual_recur", "[UNDECIDED]", """
+recursive fn ping(n: U32) -> U32 {
+    decreases n
+    if n == 0u32 { 0u32 } else { pong(n) }
+}
+recursive fn pong(n: U32) -> U32 {
+    ping(n)
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g2_branch_truncate_stale_rel", "[UNDECIDED]", """
+fn trunc_rel(xs: &Array<U32>, i: U32) -> U32 {
+    if i < xs.length {
+        let _ = xs.truncate(0u32);
+        prove i < xs.length
+    }
+    i
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        # Wave G3 regressions (optimizer bridge & enum returns)
+        ("g3_fake_enum_none_false", "[UNDECIDED]", """
+enum MaybeIdx {
+    None
+    Some { v: U32 }
+}
+fn bad_enum_ret(xs: &Array<U32>) -> MaybeIdx {
+    returns(r => match r {
+        MaybeIdx::Some { v } => v < xs.length && false
+        MaybeIdx::None => false
+    })
+    MaybeIdx::None
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g3_push_breaks_len_eq", "[UNDECIDED]", """
+fn push_len_eq(xs: &Array<U32>) -> U32 {
+    let n0 = xs.length;
+    xs.push(3u32);
+    prove n0 == xs.length
+    n0
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        # Wave G4 regressions (driver & frontend lowering)
+        ("g4_prove_assume_launder", "[UNDECIDED]", """
+fn launder(x: U32) -> U32 {
+    assume x < 10u32
+    prove x < 10u32
+    x
+}
+fn caller(x: U32) -> U32 {
+    let r = launder(x);
+    prove r < 10u32
+    r
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g4_signed_i8_bmc", "[UNDECIDED]", """
+lemma bogus_i8_nonneg(x: I8) {
+    prove x >= 0i8
+    by bmc(256)
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g4_omitted_param_requires", "[REFUTED]", """
+fn needs_pos(dead: U32, x: U32) -> U32 {
+    requires x > 0u32
+    x
+}
+fn caller() -> U32 {
+    needs_pos(1u32, 0u32)
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g4_fn_ptr_requires", "[UNDECIDED]", """
+fn needs_pos(x: U32) -> U32 {
+    requires x > 0u32
+    x
+}
+fn take_ptr() -> fn(U32) -> U32 { needs_pos }
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g4_spec_fn_direct_call", "[UNDECIDED]", """
+spec fn ghost_add(x: U32) -> U32 { x + 1u32 }
+fn runtime_caller(x: U32) -> U32 { ghost_add(x) }
+export fn main() -> U32 { 0u32 }
+"""),
+        ("g4_old_expr_fail_closed", "[UNDECIDED]", """
+fn use_old() -> U32 {
+    var v = 1u32;
+    v = 2u32;
+    prove old(v) == 2u32
+    v
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        # Wave G5 regressions (proof_eval & proof_jit)
+        ("g5_u8_bmc_wrap", "[REFUTED]", """
+lemma u8_wrap(x: U8) {
+    requires x <= 200u8
+    prove (x + 100u8) > 100u8
+    by bmc(201)
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        # Round-4 / Waves I1-I3 regressions:
+        ("r4_early_ret_plus_tail_ret", "[REFUTED]", """
+fn bad_ret(c: Bool) -> U32 {
+    returns(t => t <= 10u32)
+    if c { return 1u32; }
+    999u32
+}
+export fn main() -> U32 { bad_ret(false) }
+"""),
+        ("r4_guard_body_false_prove", "[REFUTED]", """
+fn bad_guard(xs: &Array<U32>) -> U32 {
+    guard xs.length == 0u32 return 0u32
+    prove false
+    xs[0]
+}
+export fn main() -> U32 { let a: Array<U32> = [1u32]; bad_guard(&a) }
+"""),
+        ("r4_generic_spec_false_prove", "[REFUTED]", """
+fn id_bad<t>(x: t) -> t {
+    prove false
+    x
+}
+export fn main() -> U32 { id_bad::<U32>(1u32) }
+"""),
+        ("r4_address_taken_requires", "[UNDECIDED]", """
+fn guarded_fn(x: U32) -> U32 {
+    requires x <= 10u32
+    x + 1u32
+}
+export fn main() -> U32 {
+    let fp: fn(U32) -> U32 = guarded_fn;
+    fp(100u32)
+}
+"""),
+        ("r4_assume_launder_blocked", "[UNDECIDED]", """
+fn cheater(xs: &Array<U32>) -> U32 {
+    assume xs.length <= 5u32
+    returns(t => t <= 5u32)
+    xs.length
+}
+fn caller(xs: &Array<U32>) -> U32 {
+    let y = cheater(xs);
+    prove y <= 5u32
+    y
+}
+export fn main() -> U32 { let a: Array<U32> = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32]; caller(&a) }
+"""),
+        ("r4_omitted_param_refuted", "[REFUTED]", """
+fn g_omit(unused: U32, b: U32) -> U32 { b / 20u32 }
+proof "omitted param exact" { prove g_omit(99u32, 40u32) == 4u32 }
+export fn main() -> U32 { g_omit(99u32, 40u32) }
+"""),
+        ("r4_prove_inside_loop_bad", "[UNDECIDED]", """
+fn bad_loop0(n: U32) -> U32 {
+    var i = 0u32;
+    while i < n {
+        prove i == 0u32
+        i = i + 1u32;
+    }
+    i
+}
+export fn main() -> U32 { bad_loop0(5u32) }
+"""),
+        ("r4_array_push_returns_len_refuted", "[REFUTED]", """
+spec fn push_ret() -> U32 {
+    let a: Array<U32> = [];
+    a.push(30u32)
+}
+proof "push returns 1 not 0" { prove push_ret() == 0u32 }
+export fn main() -> U32 { 0u32 }
+"""),
+        ("r4_array_reserve_ovf_refuted", "[REFUTED]", """
+spec fn reserve_ovf() -> Bool {
+    let a: Array<U32> = [];
+    a.reserve(0xFFFF_FFFFu32)
+}
+proof "reserve overflow returns false" { prove reserve_ovf() }
+export fn main() -> U32 { 0u32 }
+"""),
+        ("r4_continue_while_true_bad_inv", "[REFUTED]", """
+fn bad_cont(n: U32) -> U32 {
+    var i = 0u32;
+    while true {
+        invariant i == 0u32
+        i = i + 1u32;
+        if i < n { continue; }
+        break;
+    }
+    i
+}
+export fn main() -> U32 { bad_cont(3u32) }
+"""),
+        ("r4_preloop_truncate_stale_len", "[UNDECIDED]", """
+fn stale_len(xs: &Array<U32>) -> U32 {
+    let n = xs.length;
+    let _ = xs.truncate(0u32);
+    var i = n;
+    while i > 0u32 {
+        invariant i <= xs.length
+        i = i - 1u32;
+    }
+    i
+}
+export fn main() -> U32 { let a: Array<U32> = [1u32, 2u32]; stale_len(&a) }
+"""),
+        ("r4_local_array_alias_truncate", "[UNDECIDED]", """
+fn clear_local(p: &Array<U32>) -> Unit { let _ = p.truncate(0u32); }
+fn bad_local_alias() -> U32 {
+    let a: Array<U32> = [10u32, 20u32, 30u32];
+    let n = a.length;
+    clear_local(&a);
+    prove n == a.length
+    0u32
+}
+export fn main() -> U32 { bad_local_alias() }
+"""),
+        ("r4_trampoline_mutual_recur", "[UNDECIDED]", """
+fn tramp(n: U32) -> U32 { rec_f(n) }
+recursive fn rec_f(n: U32) -> U32 {
+    decreases n
+    if n == 0u32 { return 0u32; }
+    tramp(n)
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("r4_wrong_scrutinee_enum_returns", "[UNDECIDED]", """
+enum OptU { None; Some(U32); }
+fn bad_scrut(xs: &Array<U32>, other: OptU) -> OptU {
+    returns(t => match other {
+        OptU::Some(idx) => idx < xs.length;
+        OptU::None => true;
+    })
+    OptU::Some(999u32)
+}
+export fn main() -> U32 { let a: Array<U32> = [1u32]; let _ = bad_scrut(&a, OptU::None); 0u32 }
+"""),
+        # Round-5 / Wave I5 regressions:
+        ("r5_preproof_compaction_stale_pside", "[UNDECIDED]", """
+export fn one_or_two(b: Bool) -> U32 {
+    if b { return 1u32; }
+    2u32
+}
+export fn stale_pside_bug(b: Bool, x: U32) -> U32 {
+    let d = one_or_two(b);
+    let q = 10u32 / d;
+    let v = x + 1u32;
+    let c = 777u32;
+    prove v == 777u32
+    q + v + c
+}
+export fn main() -> U32 { stale_pside_bug(false, 0u32) }
+"""),
+        ("r5_req_push_time_travel", "[UNDECIDED]", """
+fn req_push_poison(xs: &Array<U32>, k: U32) -> U32 {
+    requires k == xs.length
+    returns(r => r == 1u32)
+    let _ = xs.push(42u32);
+    let ok = k == xs.length;
+    let r = if ok { 1u32 } else { 0u32 };
+    prove r == 1u32
+    r
+}
+export fn main() -> U32 { let a: Array<U32> = [10u32]; req_push_poison(&a, 1u32) }
+"""),
+        ("r5_dead_guard_prove_false", "[REFUTED]", """
+fn dead_guarded_bug(x: U32) -> U32 {
+    guard x == 0u32 return 0u32
+    prove false
+    x
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("r5_ghost_arg_replay_poison", "[UNDECIDED]", """
+fn bad_fn(x: U32, y: U32) -> U32 {
+    returns(r => r == 5u32)
+    prove x == 5u32
+    if y == 0u32 { x } else { x + 1u32 }
+}
+proof "ghost call" { prove bad_fn(5u32, 0u32) == 5u32 }
+export fn main() -> U32 { 0u32 }
+"""),
+        ("r5_conditional_assume_hoist", "[UNDECIDED]", """
+export fn conditional_assume_hoist(x: U32) -> U32 {
+    if x == 0u32 {
+        assume x == 42u32
+    }
+    prove x == 42u32
+    x
+}
+export fn main() -> U32 { conditional_assume_hoist(1u32) }
+"""),
+        ("r5_cond_implies_nondom", "[UNDECIDED]", """
+fn bug_cond_implies(c0: Bool, x: U32, lim: U32) -> U32 {
+    requires x <= lim
+    let cond = if c0 {
+        if x < lim { return 0u32; }
+        false
+    } else {
+        true
+    };
+    let next = if cond { x + 1u32 } else { x };
+    prove next <= lim
+    next
+}
+export fn main() -> U32 { bug_cond_implies(false, 10u32, 10u32) }
+"""),
+        ("r5_stale_cond_truncate", "[UNDECIDED]", """
+fn stale_cond_truncate(xs: &Array<U32>, idx: U32) -> U32 {
+    let ok = idx < xs.length;
+    let _ = xs.truncate(0u32);
+    if ok {
+        prove idx < xs.length
+        return 1u32;
+    }
+    0u32
+}
+export fn main() -> U32 { let a: Array<U32> = [10u32]; stale_cond_truncate(&a, 0u32) }
+"""),
+        ("r5_infinite_recur_push", "[UNDECIDED]", """
+recursive fn inf_recur(xs: &Array<U32>, idx: U32) -> U32 {
+    requires idx > xs.length
+    decreases idx
+    let _ = xs.push(42u32);
+    let n = xs.length;
+    let empty: Array<U32> = [];
+    if n > empty.length {
+        return inf_recur(&empty, n);
+    }
+    0u32
+}
+export fn main() -> U32 { 0u32 }
+"""),
     ]
-    for name, src_text in neg_cases:
+    for name, expected_tag, src_text in neg_cases:
         p = tmp / f"prover_neg_{name}.dew"
         p.write_text(src_text)
         r = subprocess.run(
@@ -687,8 +2251,215 @@ export fn main() -> U32 { 0u32 }
             timeout=10,
             check=False,
         )
-        if r.returncode != 4:
-            raise RuntimeError(f"negative prover case `{name}` expected exit 4, got {r.returncode}:\n{r.stderr}")
+        if r.returncode != 4 or expected_tag not in r.stderr:
+            raise RuntimeError(
+                f"negative prover case `{name}` expected exit 4 + {expected_tag}, got {r.returncode}:\n{r.stderr}"
+            )
+
+    # Wave G4 compile-error regressions: late `invariant` & impure host-var mutation in `prove` must be rejected!
+    late_inv = tmp / "g4_late_invariant.dew"
+    late_inv.write_text(
+        "fn late() -> U32 {\n"
+        "    var i = 0u32;\n"
+        "    while i < 5u32 { i = i + 1u32; invariant i <= 5u32; }\n"
+        "    i\n"
+        "}\n"
+        "export fn main() -> U32 { late() }\n"
+    )
+    r_late = subprocess.run(
+        [str(compiler), "--prove-only", str(late_inv)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if r_late.returncode == 0:
+        raise RuntimeError("g4_late_invariant must fail to compile, got exit 0")
+
+    mut_prove = tmp / "g4_host_var_mut_in_prove.dew"
+    mut_prove.write_text(
+        "fn mut_in_prove() -> U32 {\n"
+        "    var v = 0u32;\n"
+        "    prove if true { v = 5u32; true } else { false }\n"
+        "    v\n"
+        "}\n"
+        "export fn main() -> U32 { 0u32 }\n"
+    )
+    r_mut = subprocess.run(
+        [str(compiler), "--prove-only", str(mut_prove)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if r_mut.returncode == 0 or "proof statement must be pure" not in r_mut.stderr:
+        raise RuntimeError(f"g4_host_var_mut_in_prove must reject impure proof (rc={r_mut.returncode}):\n{r_mut.stderr}")
+
+    # Wave G4/G5 positive regressions: flag-off `assume[0] = 42`, `by bmc(28)`, early-return before `prove`,
+    # dead-stripped `F64` param in JIT-eligible fn, and cross-target `--target=wasm32 --prove`!
+    g4_flag_off = tmp / "g4_flag_off_assume_ident.dew"
+    g4_flag_off.write_text(
+        "export fn main() -> U32 {\n"
+        "    let assume: Array<U32> = [0u32];\n"
+        "    assume[0] = 42u32;\n"
+        "    assume[0]\n"
+        "}\n"
+    )
+    g4_flag_off_bin = tmp / "g4_flag_off_assume_ident_bin"
+    run([str(ROOT / "build/dew"), "build", "-o", str(g4_flag_off_bin), str(g4_flag_off)])
+    g4_flag_off_rc = subprocess.run([str(g4_flag_off_bin)], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False).returncode
+    if g4_flag_off_rc != 42:
+        raise RuntimeError(f"g4_flag_off_assume_ident expected exit 42, got {g4_flag_off_rc}")
+
+    g5_pos = tmp / "g5_positive_regressions.dew"
+    g5_pos.write_text(
+        "fn keep_u32(a: U32, dead: F64) -> U32 { a + 1u32 }\n"
+        "lemma bmc_budget_28(x: U32) {\n"
+        "    requires x < 28u32\n"
+        "    prove x + 1u32 > x\n"
+        "    by bmc(28)\n"
+        "}\n"
+        "lemma dead_f64_param_jit(x: U32) {\n"
+        "    requires x < 10u32\n"
+        "    prove keep_u32(x, 1.5) == x + 1u32\n"
+        "    by bmc(10)\n"
+        "}\n"
+        "fn early_ret_prove(x: U32) -> U32 {\n"
+        "    requires x <= 10u32\n"
+        "    if x == 0u32 { return 0u32; }\n"
+        "    prove x > 0u32\n"
+        "    by bmc(11)\n"
+        "    x\n"
+        "}\n"
+        "export fn main() -> U32 { early_ret_prove(5u32) }\n"
+    )
+    for tgt in ("x86_64", "wasm32-wasi", "aarch64"):
+        r_g5 = subprocess.run(
+            [str(compiler), "--prove", f"--target={tgt}", str(g5_pos)],
+            cwd=ROOT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if r_g5.returncode != 0:
+            raise RuntimeError(f"g5_positive_regressions failed on --target={tgt} (rc={r_g5.returncode}):\n{r_g5.stderr}")
+
+    # Verify --opt=release --prove preserves OP_GUARD_DIV_OVERFLOW (both in dumped IR and runtime exit 70)
+    # for unconstrained I8, I16, I32, ISize, and i32_from_i8 MIN / -1 (`export fn d` defeats IPCP folding)!
+    div_ovf_cases = [
+        ("i8_unconstrained", "export fn d(a: I8, b: I8) -> I8 { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-128i8, -1i8); 0u32 }\n"),
+        ("i16_unconstrained", "export fn d(a: I16, b: I16) -> I16 { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-32768i16, -1i16); 0u32 }\n"),
+        ("i32_unconstrained", "export fn d(a: I32, b: I32) -> I32 { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-2147483647 - 1, -1); 0u32 }\n"),
+        ("i64_unconstrained", "export fn d(a: I64, b: I64) -> I64 { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-9223372036854775807i64 - 1i64, -1i64); 0u32 }\n"),
+        ("isize_unconstrained", "export fn d(a: ISize, b: ISize) -> ISize { prove true; a / b }\nexport fn main() -> U32 { let _ = d(-9223372036854775807isize - 1isize, -1isize); 0u32 }\n"),
+        ("i32_from_i8_div_ovf", "export fn d(a: I32, x: I8) -> I32 { prove true; a / i32_from_i8(x) }\nexport fn main() -> U32 { let _ = d(-2147483647 - 1, -1i8); 0u32 }\n"),
+    ]
+    for dname, dsrc in div_ovf_cases:
+        dp = tmp / f"div_ovf_opt_{dname}.dew"
+        dp.write_text(dsrc)
+        dir_ir = run([str(ROOT / "build/dew"), "dump", "ir", "--guards", "--prove", str(dp)])
+        if "guard.div " not in dir_ir.stdout:
+            raise RuntimeError(f"{dname} must retain guard.div in --prove IR:\n{dir_ir.stdout}")
+        dbin = tmp / f"div_ovf_opt_{dname}_bin"
+        run([str(ROOT / "build/dew"), "build", "--opt=release", "--prove", "-o", str(dbin), str(dp)])
+        drun = subprocess.run([str(dbin)], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+        if drun.returncode != 70:
+            raise RuntimeError(f"{dname} MIN / -1 under --opt=release --prove must trap with exit 70, got {drun.returncode}")
+
+    # Verify direct truncate(0) AND helper-call clear_arr(xs) both retain `guard.bounds` in IR
+    # and trap with exit 70 under --opt=release --prove!
+    bounds_retain_cases = [
+        (
+            "oob_after_truncate",
+            "fn oob_trunc(xs: &Array<U32>) -> U32 {\n"
+            "    prove true\n"
+            "    if xs.length > 0u32 {\n"
+            "        let _ = xs.truncate(0u32);\n"
+            "        return xs[0];\n"
+            "    }\n"
+            "    0u32\n"
+            "}\n"
+            "export fn main() -> U32 {\n"
+            "    let a: Array<U32> = [1u32, 2u32];\n"
+            "    oob_trunc(&a)\n"
+            "}\n",
+        ),
+        (
+            "oob_after_helper_clear",
+            "fn clear_arr(xs: &Array<U32>) -> Unit { let _ = xs.truncate(0u32); }\n"
+            "fn oob_helper(xs: &Array<U32>) -> U32 {\n"
+            "    prove true\n"
+            "    if xs.length > 0u32 {\n"
+            "        clear_arr(xs);\n"
+            "        return xs[0];\n"
+            "    }\n"
+            "    0u32\n"
+            "}\n"
+            "export fn main() -> U32 {\n"
+            "    let a: Array<U32> = [1u32, 2u32];\n"
+            "    oob_helper(&a)\n"
+            "}\n",
+        ),
+        (
+            "oob_after_enum_shrink",
+            "enum OptIdx {\n"
+            "    None\n"
+            "    Some { i: U32 }\n"
+            "}\n"
+            "fn find_zero(xs: &Array<U32>) -> OptIdx {\n"
+            "    returns(t => match t {\n"
+            "        OptIdx::Some { i } => i < xs.length;\n"
+            "        OptIdx::None => true;\n"
+            "    })\n"
+            "    if xs.length > 0u32 { return OptIdx::Some::{ i: 0u32 }; }\n"
+            "    OptIdx::None\n"
+            "}\n"
+            "fn oob_enum(xs: &Array<U32>) -> U32 {\n"
+            "    prove true\n"
+            "    let res = find_zero(xs);\n"
+            "    let _ = xs.truncate(0u32);\n"
+            "    match res {\n"
+            "        OptIdx::Some { i } => xs[i]\n"
+            "        OptIdx::None => 0u32\n"
+            "    }\n"
+            "}\n"
+            "export fn main() -> U32 {\n"
+            "    let a: Array<U32> = [1u32, 2u32];\n"
+            "    oob_enum(&a)\n"
+            "}\n",
+        ),
+    ]
+    for bname, bsrc in bounds_retain_cases:
+        bp = tmp / f"{bname}.dew"
+        bp.write_text(bsrc)
+        bir = run([str(ROOT / "build/dew"), "dump", "ir", "--guards", "--prove", str(bp)])
+        if "guard.bounds" not in bir.stdout:
+            raise RuntimeError(f"{bname} must retain guard.bounds in --prove IR:\n{bir.stdout}")
+        bbin = tmp / f"{bname}_bin"
+        run([str(ROOT / "build/dew"), "build", "--opt=release", "--prove", "-o", str(bbin), str(bp)])
+        brun = subprocess.run([str(bbin)], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+        if brun.returncode != 70:
+            raise RuntimeError(f"{bname} under --opt=release --prove must trap with exit 70, got {brun.returncode}")
+
+    # Verify our comment/string-stripping `assume` scanner catches non-nested `/* /* */ assume true /* */`
+    # AND does not split lines on `\x0c` inside string literals!
+    if not _ASSUME_KW_RE.search(_strip_dew_comments_and_literals("fn f() { /* /* */ assume true /* */ 0 }")):
+        raise RuntimeError("_strip_dew_comments_and_literals failed to detect non-nested block-comment assume bypass!")
+    ff_bypass = tmp / "ff_assume_bypass.dew"
+    ff_bypass.write_text('fn f(x: U32) -> U32 { let _s = "a\x0cb"; assume x > 0u32; x }\n', encoding="utf-8")
+    try:
+        assert_no_assume_statements(ff_bypass, "ff_assume_bypass.dew")
+    except RuntimeError:
+        pass
+    else:
+        raise RuntimeError("assert_no_assume_statements failed to catch `assume` after `\\x0c` inside string literal!")
+    assert_no_assume_statements(ROOT / "fixtures/formal/verified_suite.dew", "fixtures/formal/verified_suite.dew")
 
     # Proof JIT gas system regressions: bounded single & nested loops execute natively
     # with `--verify-ir`, while infinite loops & over-budget loops fail closed with [UNDECIDED].
@@ -740,8 +2511,8 @@ proof "gas-metered JIT executes bounded single and nested loops" {
     prove sum_to(1000u32) == 500500u32
     prove sum_to(10000u32) == 50005000u32
     prove lcg_steps(1u32, 0u32) == 1u32
-    prove lcg_steps(1u32, 10000u32) == lcg_steps(1u32, 10000u32)
-    prove nested_count(80u32, 80u32) == nested_count(80u32, 80u32)
+    prove lcg_steps(1u32, 10000u32) == 3048828113u32
+    prove nested_count(80u32, 80u32) == 3200u32
 }
 """
     )
@@ -821,7 +2592,100 @@ proof "wrong sum" { prove sum_to(10u32) == 54u32 }
                 f"JIT gas case `{name}` expected exit 4 + {expected_tag}, got rc={r.returncode}:\n{r.stderr}"
             )
 
-    print("  [ok] prover soundness & regression tests passed (signed I32, BMC requires/no-hang, let-spec, rem guard, diamond inv, JIT gas, --prove-only)")
+    # Round-4 positive regressions: omitted-param eval, array push/reserve semantics, and
+    # `guard`-split `unchecked` body inheriting checked-wrapper guard preconditions cleanly!
+    r4_pos = tmp / "r4_positive_regressions.dew"
+    r4_pos.write_text(
+        """
+fn g_omit_ok(unused: U32, b: U32) -> U32 { b / 20u32 }
+
+spec fn push_len_ok() -> U32 {
+    let a: Array<U32> = [];
+    let n1 = a.push(30u32);
+    let n2 = a.push(40u32);
+    n1 * 10u32 + n2
+}
+
+spec fn reserve_ovf_ok() -> Bool {
+    let a: Array<U32> = [];
+    !a.reserve(0xFFFF_FFFFu32) && a.reserve(16u32)
+}
+
+fn guard_with_loop(xs: &Array<U32>, off: U32, need: U32) -> U32 {
+    guard off > xs.length return 0u32
+    guard need > xs.length - off return 0u32
+    var i = 0u32;
+    var acc = 0u32;
+    while i < need {
+        invariant i <= need
+        decreases need - i
+        acc = acc + xs[off + i];
+        i = i + 1u32;
+    }
+    acc
+}
+
+proof "R4 positive regressions: omitted params, array push/reserve" {
+    prove g_omit_ok(99u32, 40u32) == 2u32
+    prove push_len_ok() == 12u32
+    prove reserve_ovf_ok()
+}
+
+export fn main() -> U32 {
+    let a: Array<U32> = [1u32, 2u32, 3u32, 4u32];
+    guard_with_loop(&a, 1u32, 3u32)
+}
+"""
+    )
+    r_r4_pos = subprocess.run(
+        [str(compiler), "--target=x86_64", "--prove-only", str(r4_pos)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if r_r4_pos.returncode != 0 or r_r4_pos.stdout:
+        raise RuntimeError(f"R4 positive regressions failed (rc={r_r4_pos.returncode}):\n{r_r4_pos.stderr}")
+
+    # Nested `prove` inside `prove` AND `requires`/`returns` after `guard` must be rejected cleanly by frontend!
+    nested_p = tmp / "r4_nested_prove.dew"
+    nested_p.write_text("fn f() -> U32 { prove { prove true; true }; 0u32 }\nexport fn main() -> U32 { f() }\n")
+    r_np = subprocess.run(
+        [str(compiler), "--prove-only", str(nested_p)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if r_np.returncode == 0:
+        raise RuntimeError("nested `prove` inside `prove` must be rejected!")
+
+    guard_req_p = tmp / "r5_guard_after_requires.dew"
+    guard_req_p.write_text(
+        "fn bad_g(x: U32) -> U32 {\n"
+        "    guard x == 0u32 return 999u32\n"
+        "    returns(r => r == 1u32)\n"
+        "    1u32\n"
+        "}\n"
+        "export fn main() -> U32 { bad_g(0u32) }\n"
+    )
+    r_gr = subprocess.run(
+        [str(compiler), "--prove-only", str(guard_req_p)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if r_gr.returncode == 0:
+        raise RuntimeError("`returns`/`requires` after `guard` must be rejected!")
+
+    print("  [ok] prover soundness & regression tests passed (signed I32, BMC requires/no-hang, let-spec, rem guard, diamond inv, JIT gas, R4, --prove-only)")
 
 
 def _read_manifest(rel_path: str, prefix: str = "") -> list[str]:
@@ -836,17 +2700,13 @@ def _read_manifest(rel_path: str, prefix: str = "") -> list[str]:
 
 
 def check_cli_tools_prove(compiler: Path) -> None:
-    """Formally verify all 90 CLI tool `.dew` files (32 manifests/targets) with `--prove-only` and 0 assumes."""
+    """Formally verify all 90 CLI tool `.dew` files (34 manifests/targets) with `--prove-only` and 0 assumes."""
     # Audit: zero `assume` shortcuts anywhere in tooling/ or dewbug/
-    assume_re = re.compile(r"^\s*assume\b")
     checked_files = 0
     for base in (ROOT / "tooling", ROOT / "dewbug"):
         for src in sorted(base.rglob("*.dew")):
             checked_files += 1
-            for lineno, line in enumerate(src.read_text(encoding="utf-8").splitlines(), 1):
-                if assume_re.match(line):
-                    rel = src.relative_to(ROOT)
-                    raise RuntimeError(f"forbidden `assume` shortcut in {rel}:{lineno}: {line.strip()}")
+            assert_no_assume_statements(src, str(src.relative_to(ROOT)))
 
     std_deps = _read_manifest("scripts/dew/std_deps.rsp")
     dewbug_srcs = _read_manifest("dewbug/sources.txt")
@@ -937,7 +2797,7 @@ def check_cli_tools_prove(compiler: Path) -> None:
 
 
 def check_self_host_prove(compiler: Path, tmp: Path) -> None:
-    """Formally verify all 98 self_host/ compiler sources with `--prove` across x86_64 + wasm32."""
+    """Formally verify all self_host/ compiler sources with `--prove` across x86_64 + wasm32."""
     manifest = ROOT / "self_host/sources.txt"
     rel_files = [
         line.strip()
@@ -947,11 +2807,8 @@ def check_self_host_prove(compiler: Path, tmp: Path) -> None:
     sources = [str(ROOT / "self_host" / rel) for rel in rel_files]
 
     # Audit: zero `assume` shortcuts anywhere in self_host/
-    assume_re = re.compile(r"^\s*assume\b")
     for rel, src_path in zip(rel_files, sources):
-        for lineno, line in enumerate(Path(src_path).read_text().splitlines(), 1):
-            if assume_re.match(line):
-                raise RuntimeError(f"forbidden `assume` shortcut in self_host/{rel}:{lineno}: {line.strip()}")
+        assert_no_assume_statements(Path(src_path), f"self_host/{rel}")
 
     t0 = time.monotonic()
     obj_rel = tmp / "self_host_prove_rel.o"
@@ -991,8 +2848,8 @@ def check_self_host_prove(compiler: Path, tmp: Path) -> None:
         )
     if r_dbg.returncode != 0:
         raise RuntimeError(f"self_host --prove --debug-info=full failed (rc={r_dbg.returncode}):\n{r_dbg.stderr}")
-    run(["objcopy", "-O", "binary", "--only-section=.text", str(obj_rel), str(tmp / "sh_rel.text")])
-    run(["objcopy", "-O", "binary", "--only-section=.text", str(obj_dbg), str(tmp / "sh_dbg.text")])
+    run([_objcopy_bin(), "-O", "binary", "--only-section=.text", str(obj_rel), str(tmp / "sh_rel.text")])
+    run([_objcopy_bin(), "-O", "binary", "--only-section=.text", str(obj_dbg), str(tmp / "sh_dbg.text")])
     rel_bytes = (tmp / "sh_rel.text").read_bytes()
     dbg_bytes = (tmp / "sh_dbg.text").read_bytes()
     if rel_bytes != dbg_bytes:

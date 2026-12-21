@@ -117,8 +117,25 @@ fn find_symbol_hash(module: Words, hash: U64, name: Token) -> U32 {
 fn find_symbol(module: Words, first: U32, stop: U32) -> U32 {
     let h64 = source_name_hash64(first, stop);
     let tok = u32_pair(first, stop);
-    if module[module_info(module) + MOD_INFO_LOCAL_SYM_CAP] != 0 {
-        let fid = source_file_of(module, first);
+    let info = module_info(module);
+    let lcap = module[info + MOD_INFO_LOCAL_SYM_CAP];
+    if lcap != 0 {
+        let lcache = module[info + MOD_INFO_LOCAL_SYM_HASHES] + (lcap << 1);
+        var fid = 0u32;
+        if first >= module[lcache] && first <= module[lcache + 1] {
+            fid = module[lcache + 2];
+        } else {
+            let raw_fid = source_file_of(module, first);
+            if raw_fid != 0 {
+                let ftab = module[info + MOD_INFO_SOURCE_FILES];
+                let foff = ftab + (raw_fid - 1) * 3;
+                let has_loc = ((module[lcache + 3 + (raw_fid >> 5)] >> (raw_fid & 31u32)) & 1u32) != 0u32;
+                fid = if has_loc { raw_fid } else { 0u32 };
+                module[lcache] = module[foff];
+                module[lcache + 1] = module[foff + 1];
+                module[lcache + 2] = fid;
+            }
+        }
         if fid != 0 {
             let lslot = probe_local_symbol(module, fid, h64, tok);
             if module[lslot] != 0 { return lslot; }
@@ -3779,7 +3796,8 @@ fn evaluate_function_with_arguments(row: U32, module: Words, facts: U32) -> U32 
     if !preserve {
         record_readonly_agg_params_pre(tape, module, row, u32_low(result));
     }
-    if can_defer_finish(tape, module, row, facts, preserve, debugging) {
+    if !(proof_enabled(module) && (fn_proof_active != 0 || proof_is_spec_or_unit(module, row))) &&
+        can_defer_finish(tape, module, row, facts, preserve, debugging) {
         let raw_tail = u32_low(result);
         let rc_buf: Array<U32> = [0, 0];
         let prov_state = precheck_return_fact(tape, module, row, raw_tail, &rc_buf);
@@ -4271,7 +4289,7 @@ fn propagate_readonly_agg_params(module: Words, routines: Words) -> U32 {
                 }
                 edge = module[edge + 1];
             }
-            if calls_ro {
+            if calls_ro && !(proof_enabled(module) && proof_side_has(module, f)) {
                 let _ = reset_words(tape, 0);
                 let _ = reset_words(dbg, 0);
                 let tail = load_body(module, module[f + MOD_FN_BODY_STORE], tape);
@@ -4402,7 +4420,7 @@ fn finish_function(row: U32, module: Words, tape: Words, tail: U32, facts: U32, 
         let _ = proof_side_load(module, row, &pside_buf);
     }
     var result_node = normalize_tape_with_proof(tape, unalias(tape, initial), dbg, &pside_buf);
-    if !preserve {
+    if !preserve && !(proof_enabled(module) && pside_buf.length != 0u32) {
         let ce_res = elide_last_use_copies(tape, module, result_node, dbg);
         let ce_flags = u32_high(ce_res);
         if (ce_flags & CE_FLAG_CHANGED) != 0u32 {
@@ -4481,27 +4499,113 @@ fn finish_function(row: U32, module: Words, tape: Words, tail: U32, facts: U32, 
     0
 }
 
-fn has_non_inline_call(tape: Words, module: Words, entry_only: Bool) -> Bool {
+fn branch_operand_dynamic_wide(tape: Words, module: Words, row: U32) -> Bool {
+    if row < TAPE_FIRST_ROW || row >= tape.length { return false; }
+    let ty = tape[row + 6];
+    if ty != TY_U32 && ty != TY_I32 && ty != TY_U64 && ty != TY_I64 { return false; }
+    let op = tape[row];
+    if op == OP_PARAM || op == OP_RUNTIME_CALL || op == OP_OBJECT_LOAD || op == OP_PHI { return true; }
+    if op == OP_CALL {
+        let callee = tape[row + 1];
+        return callee + MOD_FN_STATE < module.length && module[callee + MOD_FN_STATE] == MOD_FN_STATE_VARYING;
+    }
+    if op == OP_U32_LOW || op == OP_U32_HIGH {
+        let s = unalias(tape, tape[row + 1]);
+        if s >= TAPE_FIRST_ROW && s < tape.length {
+            let sop = tape[s];
+            return sop == OP_PARAM || sop == OP_RUNTIME_CALL || sop == OP_OBJECT_LOAD || sop == OP_PHI;
+        }
+    }
+    false
+}
+
+fn branch_cannot_fold_const(tape: Words, module: Words, br: U32) -> Bool {
+    let cond = unalias(tape, tape[br + 1]);
+    if cond < TAPE_FIRST_ROW || cond >= tape.length { return false; }
+    let cop = tape[cond];
+    if cop == OP_I32_EQZ || cop == OP_I64_EQZ {
+        return branch_operand_dynamic_wide(tape, module, unalias(tape, tape[cond + 1]));
+    }
+    if (cop >= OP_I32_EQ && cop <= OP_I32_GE_U) || (cop >= OP_I64_EQ && cop <= OP_I64_GE_U) {
+        let cl = unalias(tape, tape[cond + 1]);
+        let cr = unalias(tape, tape[cond + 2]);
+        if cl == cr { return false; }
+        let eq_ne = cop == OP_I32_EQ || cop == OP_I32_NE || cop == OP_I64_EQ || cop == OP_I64_NE;
+        let ld = branch_operand_dynamic_wide(tape, module, cl);
+        let rd = branch_operand_dynamic_wide(tape, module, cr);
+        if !ld && !rd {
+            if eq_ne && cl >= TAPE_FIRST_ROW && cl < tape.length && cr >= TAPE_FIRST_ROW && cr < tape.length &&
+                tape[cr] == OP_CONST && constant_bits_at(tape, cr) == 0u64 &&
+                (tape[cl] == OP_I32_AND || tape[cl] == OP_I64_AND) {
+                let al = unalias(tape, tape[cl + 1]);
+                let ar = unalias(tape, tape[cl + 2]);
+                if ar >= TAPE_FIRST_ROW && ar < tape.length && tape[ar] == OP_CONST && constant_bits_at(tape, ar) != 0u64 &&
+                    branch_operand_dynamic_wide(tape, module, al) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if ld && rd { return true; }
+        if eq_ne { return true; }
+        let other = if ld { cr } else { cl };
+        if other >= TAPE_FIRST_ROW && other < tape.length && tape[other] == OP_CONST {
+            let bits = constant_bits_at(tape, other);
+            let wide = cop >= OP_I64_EQ;
+            let max_v = if wide { U64_MAX } else { u32_pair(U32_MAX, 0) };
+            let smin_v = if wide { U64_SIGN_BIT } else { u32_pair(U32_SIGN_BIT, 0) };
+            let smax_v = smin_v - 1u64;
+            return bits != 0u64 && bits != max_v && bits != smin_v && bits != smax_v;
+        }
+        return false;
+    }
+    false
+}
+
+fn has_non_inline_call(tape: Words, module: Words, entry_only: Bool, ret_owned_arr: Bool) -> Bool {
     if freestanding_module(module) { return false; }
     let end = tape.length;
-    let query_mask = if entry_only { MASK_OP_CALL | MASK_OP_BRANCH_MATCH } else { MASK_OP_CALL };
+    let entry_reject_mask = MASK_OP_CALL | MASK_OP_BRANCH_MATCH | (1u64 << 8) | (1u64 << 28);
+    let query_mask = if entry_only { entry_reject_mask } else { MASK_OP_CALL | (1u64 << 8) | (1u64 << 28) };
+    let above_op = if entry_only { OP_NATIVE_EFFECT_FIRST } else { U32_MAX };
     var extra_calls = 0u32;
+    var rt_calls = 0u32;
+    var all_live = true;
     var batch = TAPE_FIRST_ROW;
     while batch < end {
-        var mask = tape_row_mask(tape, batch, query_mask, 0u64, U32_MAX);
+        var mask = tape_row_mask(tape, batch, query_mask, 0u64, above_op);
         var at = batch;
         while mask != 0 {
             if (mask & 1) != 0 {
                 let op = tape[at];
-                if entry_only && (op == OP_BRANCH || op == OP_MATCH_TABLE) {
-                    return false;
-                }
-                if op == OP_CALL && tape[at + 5] < U32_SIGN_BIT {
+                if op == OP_MATCH_TABLE {
+                    if entry_only { return false; }
+                    all_live = false;
+                } else if op == OP_BRANCH {
+                    if !branch_cannot_fold_const(tape, module, at) {
+                        if entry_only { return false; }
+                        all_live = false;
+                    }
+                } else if all_live && (op == OP_OBJECT_ALLOC || op == OP_CALL_INDIRECT || op == OP_MEM_BULK) {
+                    return true;
+                } else if all_live && op == OP_RUNTIME_CALL {
+                    let svc = tape[at + 1] & RUNTIME_SVC_MASK;
+                    if svc == SVC_MARK || svc == SVC_RESTORE || svc == SVC_ENTER || svc == SVC_LEAVE ||
+                        svc == SVC_RECUR_ENTER || svc == SVC_RECUR_LEAVE ||
+                        ((svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8) && !ret_owned_arr) {
+                        return true;
+                    }
+                    rt_calls = rt_calls + 1;
+                    if rt_calls >= 45 { return true; }
+                } else if op == OP_CALL && tape[at + 5] < U32_SIGN_BIT {
                     let callee = tape[at + 1];
                     if !trusted_stdlib_extern(module, callee) && !total_leaf(module, callee) {
                         if extra_calls != 0 || module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN {
                             return true;
                         }
+                        extra_calls = 1;
+                    } else if all_live && trusted_stdlib_extern(module, callee) && !ro_stdlib_extern(module, callee) {
+                        if extra_calls != 0 { return true; }
                         extra_calls = 1;
                     }
                 }
@@ -4516,12 +4620,20 @@ fn has_non_inline_call(tape: Words, module: Words, entry_only: Bool) -> Bool {
 
 fn could_be_native_inline(tape: Words, module: Words, row: U32) -> Bool {
     if module[row + MOD_FN_KIND] == MOD_KIND_EXTERN || (module[row + MOD_FN_SIG_FLAGS] & MOD_FLAG_EXPOSED) != 0 ||
-        recursive_function(module, row) { return false; }
-    if module[row + MOD_FN_ARITY] > 10 { return false; }
+        recursive_function(module, row) || is_variadic_fn(module, row) { return false; }
+    let arity = module[row + MOD_FN_ARITY];
+    if arity > 10 { return false; }
     let ret_ty = repr_type(module, module[row + MOD_FN_RETURN_TYPE]);
     if is_aggregate_repr(module, ret_ty) && !is_inline_aggregate_repr(module, ret_ty) { return false; }
+    if (module[row + MOD_FN_EFFECTS] & MOD_EFFECT_RO_AGG) == 0 {
+        var ordinal = 0u32;
+        while ordinal < arity {
+            if is_aggregate_repr(module, parameter_type(module, row, ordinal)) { return false; }
+            ordinal = ordinal + 1;
+        }
+    }
     if tape.length >= 7000 { return false; }
-    !has_non_inline_call(tape, module, tape.length < 2500)
+    !has_non_inline_call(tape, module, tape.length < 2500, owned_array(ret_ty))
 }
 
 fn precheck_return_leaf(tape: Words, module: Words, input: U32) -> U32 {
@@ -4703,7 +4815,7 @@ fn precheck_return_fact(tape: Words, module: Words, row: U32, tail: U32, out_con
 }
 
 fn can_defer_finish(tape: Words, module: Words, row: U32, facts: U32, preserve: Bool, debugging: Bool) -> Bool {
-    facts == 0 && !preserve && !debugging && tape.length >= 280 && tape.length < 200000 &&
+    facts == 0 && !preserve && !debugging && tape.length >= 175 && tape.length < 200000 &&
         !time_passes_detail(module) && !verify_ir_enabled(module) && par_emit_workers() > 1 &&
         !can_trim_scalar_parameters(module, row) &&
         guard_entry_for_checked(module, row) == 0 &&
@@ -4981,6 +5093,7 @@ fn finish_par_one_job(module: Words, j_wid: U64, orig_idx: U32, code_all: Words,
     if par_load_staged(orig_idx, &hdr_buf, &tape_buf) == 0 { return; }
     let row = hdr_buf[0];
     let raw_tail = hdr_buf[1];
+    let pending = hdr_buf[2];
     let tape = &tape_buf;
     if (tape[6] & TAPE_FLAG_CONTROL) != 0 {
         hoist_partially_redundant_products(tape);
@@ -4988,6 +5101,10 @@ fn finish_par_one_job(module: Words, j_wid: U64, orig_idx: U32, code_all: Words,
     let tail = normalize_tape(tape, raw_tail);
     if (tape[6] & TAPE_FLAG_CONTROL) != 0 {
         promote_scratch_joins(tape, tail);
+    }
+    let orig_buf: Array<U32> = [];
+    if pending != 0 {
+        save_body(&orig_buf, tape, tail);
     }
     tape[6] = tape[6] & (U32_MAX ^ TAPE_FLAG_PENDING_CALL);
     let tail_live = (tape[6] & (TAPE_FLAG_CONTROL | TAPE_FLAG_TRAP)) == 0 || simplify_control(tape, tail) != 0;
@@ -5081,7 +5198,11 @@ fn finish_par_one_job(module: Words, j_wid: U64, orig_idx: U32, code_all: Words,
         let _ = save_body_words(&final_buf, tape, u32_low(compacted), u32_high(compacted));
     }
     let final_len = final_buf.length;
+    let orig_len = orig_buf.length;
     let tapes_off = par_append_words(code_all, &final_buf);
+    if orig_len != 0 {
+        let _ = par_append_words(code_all, &orig_buf);
+    }
     let meta_off = fix_all.length;
     fix_all.push(flags);
     fix_all.push(byte_flags);
@@ -5095,11 +5216,12 @@ fn finish_par_one_job(module: Words, j_wid: U64, orig_idx: U32, code_all: Words,
     fix_all.push(dist_buf.length);
     fix_all.push(dep_buf.length);
     fix_all.push(if trim { demanded } else { U32_MAX });
+    fix_all.push(orig_len);
     let _ = par_append_words(fix_all, &inv_buf);
     let _ = par_append_words(fix_all, &dist_buf);
     let _ = par_append_words(fix_all, &dep_buf);
     let meta_len = fix_all.length - meta_off;
-    let _ = par_record_job(j, u32_pair(wid, tapes_off), u32_pair(final_len, meta_off), u32_pair(meta_len, final_len), 0u32);
+    let _ = par_record_job(j, u32_pair(wid, tapes_off), u32_pair(final_len + orig_len, meta_off), u32_pair(meta_len, final_len), 0u32);
 }
 
 fn finish_parallel_worker(wid: U32) -> U32 {
@@ -5267,7 +5389,8 @@ fn run_deferred_finishes(module: Words, defer_meta: Words, defer_tapes: Words) -
         let n_dist = out_meta[9];
         let n_dep = out_meta[10];
         let trim_demanded = out_meta[11];
-        var pos = 12u32;
+        let orig_len = out_meta[12];
+        var pos = 13u32;
         var k = 0u32;
         while k < n_inv {
             record_invoke(module, row, out_meta[pos]);
@@ -5327,39 +5450,31 @@ fn run_deferred_finishes(module: Words, defer_meta: Words, defer_tapes: Words) -
         module[row + 6] = returns;
         if pending != 0 {
             pend_jobs.push(i);
+            pend_jobs.push(final_len);
+            pend_jobs.push(orig_len);
         }
         i = i + 1;
     }
-    let _ = par_emit_end();
     if pend_jobs.length != 0 {
-        let replay_tape_buf: Array<U32> = [];
-        let replay_tape = &replay_tape_buf;
         var pi = 0u32;
         while pi < pend_jobs.length {
             let idx = pend_jobs[pi];
+            let final_len_p = pend_jobs[pi + 1];
+            let orig_len_p = pend_jobs[pi + 2];
             let base = idx * 5;
             let row = defer_meta[base];
-            let raw_tail = defer_meta[base + 1];
             let pending = defer_meta[base + 2];
-            if pending_may_resolve_const(module, pending) {
-                let toff = defer_meta[base + 3];
-                let tlen = defer_meta[base + 4];
-                let _ = reset_words(replay_tape, 0);
-                if tlen != 0 { copy_code_words(replay_tape, 0, defer_tapes, toff, tlen); }
-                if (replay_tape[6] & TAPE_FLAG_CONTROL) != 0 {
-                    hoist_partially_redundant_products(replay_tape);
-                }
-                let rtail = normalize_tape(replay_tape, raw_tail);
-                if (replay_tape[6] & TAPE_FLAG_CONTROL) != 0 {
-                    promote_scratch_joins(replay_tape, rtail);
-                }
+            if orig_len_p != 0 && pending_may_resolve_const(module, pending) {
+                let _ = reset_words(out_meta, 0);
+                let _ = par_load_job(job_of_orig[idx], out_tapes, out_meta);
                 let _ = reset_words(orig_packed, 0);
-                save_body(orig_packed, replay_tape, rtail);
+                let _ = copy_code_words(orig_packed, 0, out_tapes, final_len_p, orig_len_p);
                 retain_replay(module, row, pending, orig_packed);
             }
-            pi = pi + 1;
+            pi = pi + 3;
         }
     }
+    let _ = par_emit_end();
 }
 
 fn flush_staged_finishes(module: Words) -> Unit {
@@ -5835,6 +5950,12 @@ fn index_symbols(module: Words, localities: Words, file_mod_buf: Words) -> U32 {
         append_zero_words(module, lcap);
         let lhashes = module.length;
         append_zero_words(module, lcap << 1);
+        let lcache = module.length;
+        module.push(U32_MAX);
+        module.push(0u32);
+        module.push(0u32);
+        let fcnt_l = module[info_l + MOD_INFO_SOURCE_FILE_COUNT];
+        append_zero_words(module, ((fcnt_l + 1u32) >> 5) + 1u32);
         module[info_l + MOD_INFO_LOCAL_SYM_TABLE] = ltable;
         module[info_l + MOD_INFO_LOCAL_SYM_CAP] = lcap;
         module[info_l + MOD_INFO_LOCAL_SYM_HASHES] = lhashes;
@@ -5843,6 +5964,10 @@ fn index_symbols(module: Words, localities: Words, file_mod_buf: Words) -> U32 {
             let is_ns = ns_row_map != 0 && module[ns_row_map + (row - 2) / MOD_FN_STRIDE] != 0;
             let fid = module[local_row_map + (row - 2) / MOD_FN_STRIDE];
             if !special_entry_function(module, row) && !is_ns && fid != 0 {
+                if fid <= fcnt_l {
+                    let bslot = lcache + 3 + (fid >> 5);
+                    module[bslot] = module[bslot] | (1u32 << (fid & 31u32));
+                }
                 let first = module[row];
                 let stop = module[row + MOD_FN_NAME_END];
                 let h64 = source_name_hash64(first, stop);
@@ -6779,7 +6904,7 @@ fn executable_root_function(module: Words, row: U32) -> Bool {
 }
 
 fn prune_unused_pub_enabled(module: Words, end: U32) -> Bool {
-    if freestanding_module(module) || !target_is_64bit(module) ||
+    if proof_enabled(module) || freestanding_module(module) || !target_is_64bit(module) ||
         module[module_info(module) + MOD_INFO_TEST_BUILD] != 0 || (compiler_testing() & 768) != 0 {
         return false;
     }
@@ -7018,7 +7143,7 @@ fn eval_vis_insert(vis: Words, count: &U32, key: U32) -> Bool {
 fn evaluate_all_functions(module: Words, end: U32, debug_profile: U32, raw_unit: Bool, error_out: Words) -> U32 {
     let defer_meta_buf: Array<U32> = [];
     let defer_tapes_buf: Array<U32> = [];
-    let par_finish = (debug_profile & 7) == 0 && !time_passes_detail(module) && !verify_ir_enabled(module) && !proof_enabled(module) && par_emit_workers() > 1;
+    let par_finish = (debug_profile & 7) == 0 && !time_passes_detail(module) && !verify_ir_enabled(module) && par_emit_workers() > 1;
     let info = module_info(module);
     if prune_unused_pub_enabled(module, end) {
         let vis_buf: Array<U32> = [];
@@ -7056,7 +7181,7 @@ fn evaluate_all_functions(module: Words, end: U32, debug_profile: U32, raw_unit:
                         return finish_module_error(module, error_out, status);
                     }
                     if guarded { let _ = par_stage_begin(&defer_meta_buf, &defer_tapes_buf); }
-                    if par_finish && defer_tapes_buf.length >= 380000 {
+                    if par_finish && defer_tapes_buf.length >= 650000 {
                         let _ = par_stage_end();
                         run_deferred_finishes(module, &defer_meta_buf, &defer_tapes_buf);
                         let _ = reset_words(&defer_meta_buf, 0);
@@ -7119,7 +7244,7 @@ fn evaluate_all_functions(module: Words, end: U32, debug_profile: U32, raw_unit:
                     return finish_module_error(module, error_out, status);
                 }
                 if guarded { let _ = par_stage_begin(&defer_meta_buf, &defer_tapes_buf); }
-                if par_finish && defer_tapes_buf.length >= 380000 {
+                if par_finish && defer_tapes_buf.length >= 650000 {
                     let _ = par_stage_end();
                     run_deferred_finishes(module, &defer_meta_buf, &defer_tapes_buf);
                     let _ = reset_words(&defer_meta_buf, 0);
@@ -7154,7 +7279,7 @@ fn evaluate_all_functions(module: Words, end: U32, debug_profile: U32, raw_unit:
                 return finish_module_error(module, error_out, status);
             }
             if guarded { let _ = par_stage_begin(&defer_meta_buf, &defer_tapes_buf); }
-            if par_finish && defer_tapes_buf.length >= 380000 {
+            if par_finish && defer_tapes_buf.length >= 650000 {
                 let _ = par_stage_end();
                 run_deferred_finishes(module, &defer_meta_buf, &defer_tapes_buf);
                 let _ = reset_words(&defer_meta_buf, 0);
@@ -7181,7 +7306,7 @@ fn evaluate_all_functions(module: Words, end: U32, debug_profile: U32, raw_unit:
                 return finish_module_error(module, error_out, status);
             }
             if guarded { let _ = par_stage_begin(&defer_meta_buf, &defer_tapes_buf); }
-            if par_finish && defer_tapes_buf.length >= 380000 {
+            if par_finish && defer_tapes_buf.length >= 650000 {
                 let _ = par_stage_end();
                 run_deferred_finishes(module, &defer_meta_buf, &defer_tapes_buf);
                 let _ = reset_words(&defer_meta_buf, 0);

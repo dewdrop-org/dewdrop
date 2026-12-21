@@ -57,6 +57,13 @@ local fn pjit_is_sandbox_pure(module: Words, fn_row: U32, tape: Words) -> Bool {
     let arity = module[fn_row + MOD_FN_ARITY];
     if arity > 4 { return false; }
     if !pjit_scalar_ty(repr_type(module, module[fn_row + MOD_FN_RETURN_TYPE])) { return false; }
+    // Verify ALL declared parameter types (even dead-stripped ones!) so native_prologue
+    // never shifts r_gas_ptr (ordinal 4) onto a non-GP/wrong register!
+    var pord = 0u32;
+    while pord < arity {
+        if !pjit_scalar_ty(repr_type(module, parameter_type(module, fn_row, pord))) { return false; }
+        pord = pord + 1u32;
+    }
     var seen_body = false;
     var blk_live = true;
     var row = TAPE_FIRST_ROW;
@@ -77,9 +84,16 @@ local fn pjit_is_sandbox_pure(module: Words, fn_row: U32, tape: Words) -> Bool {
             row = row + TAPE_STRIDE;
             continue;
         }
-        if op == OP_CALL || op == OP_RUNTIME_CALL || op == OP_TRAP ||
+        if op == OP_CALL || op == OP_RUNTIME_CALL || op == OP_TRAP || op == OP_UNREACHABLE ||
             op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS || op == OP_GUARD_ZERO ||
             op == OP_GUARD_DIV_OVERFLOW || op == OP_GUARD_TRUE ||
+            op == OP_I32_DIV_S || op == OP_I32_DIV_U || op == OP_I32_REM_S || op == OP_I32_REM_U ||
+            op == OP_I64_DIV_S || op == OP_I64_DIV_U || op == OP_I64_REM_S || op == OP_I64_REM_U ||
+            (op >= 91u32 && op <= 105u32) || (op >= 119u32 && op <= 123u32) ||
+            op == 137u32 || op == 138u32 || op == 198u32 || op == 199u32 ||
+            (op >= 208u32 && op <= 215u32) ||
+            op_is_fma(op) || (op >= 512u32 && op <= 599u32) || op == OP_VEC_SHUFFLE || op == OP_VEC_SELECT ||
+            (op >= 139u32 && op <= 197u32 && op != OP_I64_EXTEND_I32_S && op != OP_I64_EXTEND_I32_U && op != OP_I32_WRAP_I64) ||
             op == OP_OBJECT_ALLOC || op == OP_OBJECT_STORE || op == OP_OBJECT_LOAD ||
             op == OP_OBJECT_REPLACE || op == OP_OBJECT_COPY || op == OP_OBJECT_REGION ||
             op == OP_OBJECT_SLICE || op == OP_DEFERRED_LOAD || op == OP_DEFERRED_SLICE ||
@@ -92,7 +106,7 @@ local fn pjit_is_sandbox_pure(module: Words, fn_row: U32, tape: Words) -> Bool {
         if op == OP_BRANCH {
             let y = tape[row + 2];
             let n = tape[row + 6];
-            if (y != 0 && y <= row) || (n != 0 && n <= row) { return false; }
+            if y == 0 || n == 0 || y <= row || n <= row { return false; }
             blk_live = false;
         } else if op == OP_EDGE || op == OP_RETURN {
             blk_live = false;
@@ -232,7 +246,7 @@ local fn pjit_instrument_gas(tape: Words, tail_ret: U32, ret_ty: U32, out: Words
         while (links >> field) != 0 {
             if (links & (1u32 << field)) != 0 {
                 let v = out[nr + field];
-                if v >= TAPE_FIRST_ROW && v < old_end {
+                if v >= TAPE_FIRST_ROW && v < old_end && (v % TAPE_STRIDE) == 0u32 {
                     let mapped = old_to_new[v / TAPE_STRIDE];
                     if mapped != 0 { out[nr + field] = mapped; }
                 }
@@ -247,8 +261,16 @@ local fn pjit_instrument_gas(tape: Words, tail_ret: U32, ret_ty: U32, out: Words
 // Compile `fn_row` into self-contained gas-metered native machine code in `out_code` using `encode_native`.
 // Returns native byte count > 0 on success, or 0 if JIT is unavailable or fn is outside sandbox.
 local fn pjit_compile_fn(module: Words, fn_row: U32, out_code: Words) -> U32 {
+    reset_words(out_code, 0);
     let host_arch = proof_jit_arch();
     if host_arch == 0 { return 0u32; }
+    let info = module_info(module);
+    let saved_target = module[info + MOD_INFO_TARGET];
+    let saved_dbg_prof = module[info + MOD_INFO_DEBUG_PROFILE];
+    // Never JIT-compile using cross-target or Windows ABI settings; fall back cleanly to `peval_run_fn`!
+    if (saved_target & TARGET_ARCH_MASK) != host_arch || (saved_dbg_prof & PLATFORM_FLAG_WIN_ABI) != 0u32 {
+        return 0u32;
+    }
     let packed = module[fn_row + MOD_FN_BODY_STORE];
     if packed == 0 { return 0u32; }
     let scratch_tape: Array<U32> = [];
@@ -258,34 +280,56 @@ local fn pjit_compile_fn(module: Words, fn_row: U32, out_code: Words) -> U32 {
     let ret_ty = repr_type(module, module[fn_row + MOD_FN_RETURN_TYPE]);
     let gas_tape: Array<U32> = [];
     let new_tail = pjit_instrument_gas(&scratch_tape, u32_low(loaded), ret_ty, &gas_tape);
+    gas_tape[6] = gas_tape[6] & (U32_MAX ^ TAPE_FLAG_DEBUG);
 
     let fixups: Array<U32> = [];
     let rv_sched: Array<U32> = [];
-    reset_words(out_code, 0);
     out_code.push(0);
     out_code.push(host_arch);
 
-    // Temporarily expose 5 register args (0..3 user args + 4 = gas_ptr) without compacting params
-    // or emitting exposed-export dd_enter/dd_leave frame fixups (sandbox-pure uses zero scratch).
-    let saved_kind = module[fn_row + MOD_FN_KIND];
-    let saved_arity = module[fn_row + MOD_FN_ARITY];
-    let saved_effects = module[fn_row + MOD_FN_EFFECTS];
-    let saved_sig = module[fn_row + MOD_FN_SIG_FLAGS];
-    module[fn_row + MOD_FN_KIND] = MOD_KIND_FN;
-    module[fn_row + MOD_FN_ARITY] = 5u32;
-    module[fn_row + MOD_FN_EFFECTS] = saved_effects & (U32_MAX ^ (7u32 << 22u32));
-    module[fn_row + MOD_FN_SIG_FLAGS] = saved_sig & (U32_MAX ^ (63u32 << 18u32));
-    let _ = encode_native(out_code, &gas_tape, u32_pair(new_tail, fn_row), &fixups, module, &rv_sched);
-    module[fn_row + MOD_FN_KIND] = saved_kind;
-    module[fn_row + MOD_FN_ARITY] = saved_arity;
-    module[fn_row + MOD_FN_EFFECTS] = saved_effects;
-    module[fn_row + MOD_FN_SIG_FLAGS] = saved_sig;
+    // Build a tiny thread-local `jit_mod` slice (1 function row at 2 + MOD_INFO + 5 param types)
+    // so `pjit_compile_fn` is 100% read-only on `module` and safe across parallel proof workers.
+    let arity = module[fn_row + MOD_FN_ARITY];
+    let jinfo = 2u32 + MOD_FN_STRIDE;
+    let param_off = jinfo + MOD_INFO_TOTAL_WORDS;
+    let jit_mod: Array<U32> = [];
+    append_zero_words(&jit_mod, param_off + 6u32);
+    jit_mod[0] = jinfo;
+    jit_mod[1] = 0u32;
+    var wi = 0u32;
+    while wi < MOD_FN_STRIDE {
+        jit_mod[2u32 + wi] = module[fn_row + wi];
+        wi = wi + 1u32;
+    }
+    wi = 0u32;
+    while wi < MOD_INFO_TOTAL_WORDS && info + wi < module.length {
+        jit_mod[jinfo + wi] = module[info + wi];
+        wi = wi + 1u32;
+    }
+    var pi = 0u32;
+    while pi < 5u32 {
+        jit_mod[param_off + pi] = if pi < arity { repr_type(module, parameter_type(module, fn_row, pi)) } else { TY_U64 };
+        pi = pi + 1u32;
+    }
+    jit_mod[jinfo + MOD_INFO_DEBUG_PROFILE] = saved_dbg_prof & (U32_MAX ^ (PLATFORM_FLAG_WIN_ABI | 1u32 | 2u32));
+    jit_mod[2u32 + MOD_FN_KIND] = MOD_KIND_FN;
+    jit_mod[2u32 + MOD_FN_ARITY] = 5u32;
+    jit_mod[2u32 + MOD_FN_RETURN_TYPE] = ret_ty;
+    jit_mod[2u32 + MOD_FN_EFFECTS] = module[fn_row + MOD_FN_EFFECTS] & (U32_MAX ^ (7u32 << 22u32));
+    jit_mod[2u32 + MOD_FN_SIG_FLAGS] = module[fn_row + MOD_FN_SIG_FLAGS] & (U32_MAX ^ (63u32 << 18u32));
+    jit_mod[2u32 + 15u32] = (jit_mod[2u32 + 15u32] & (U32_MAX ^ 32767u32)) | 32767u32;
+    jit_mod[2u32 + 19u32] = param_off;
+    let _ = encode_native(out_code, &gas_tape, u32_pair(new_tail, 2u32), &fixups, &jit_mod, &rv_sched);
 
     if (out_code[1] & CODE_FLAG_EMIT_ERR) != 0 || fixups.length != 0 {
+        out_code[0] = 0u32;
         return 0u32;
     }
     let bytes = out_code[0];
-    if bytes == 0 || bytes > 65536 { return 0u32; }
+    if bytes == 0 || bytes > 65536 {
+        out_code[0] = 0u32;
+        return 0u32;
+    }
     bytes
 }
 
@@ -310,9 +354,12 @@ local fn pjit_exec_cached(
         }
         let st = proof_jit_exec(jit_blob, jit_blob[0], &io);
         if st == PJIT_EXEC_OK {
+            let ret_ty = repr_type(module, module[fn_row + MOD_FN_RETURN_TYPE]);
+            let wide_ret = ret_ty == TY_U64 || ret_ty == TY_I64 || ret_ty == TY_F64 ||
+                ret_ty == TY_USIZE64 || ret_ty == TY_ISIZE64;
             out_res[0] = PEVAL_OK;
             out_res[1] = io[0];
-            out_res[2] = io[1];
+            out_res[2] = if wide_ret { io[1] } else { 0u32 };
             out_res[3] = 1;
             return;
         }
@@ -347,27 +394,53 @@ local fn pjit_prepare_mini_blob(module: Words, pside: Words, rec: U32, out_blob:
     0u32
 }
 
+local fn pjit_resolve_val(opnd: U32, lvals: Words, param_vals: Words, out_pair: Words) -> Bool {
+    if (opnd & PSIDE_LOCAL_TAG) != 0 {
+        let idx = ((opnd & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1;
+        if idx + 1 < lvals.length {
+            out_pair[0] = lvals[idx];
+            out_pair[1] = lvals[idx + 1];
+            return true;
+        }
+        return false;
+    }
+    if (opnd & PSIDE_PARAM_TAG) != 0 {
+        let o = opnd & PSIDE_VAL_MASK;
+        if (o << 1) + 1 < param_vals.length {
+            out_pair[0] = param_vals[o << 1];
+            out_pair[1] = param_vals[(o << 1) + 1];
+            return true;
+        }
+        return false;
+    }
+    false
+}
+
 // Evaluate mini-tape `rec` using pre-compiled `jit_blob` (`rec_jitfn = u32_pair(rec, jit_fn)`).
-local fn pjit_eval_mini_cached(
+// `jit_fast_mode`: when `false` (default / all domains <= 1024), the shared `eval_semantics.dew`
+// interpreter (`peval_run_fn`) is the authoritative judge and `proof_jit_exec` is differentially
+// cross-checked against it (failing closed on any discrepancy), only delegating to gas-metered
+// JIT when `peval_run_fn` genuinely hits `PEVAL_FUEL` (large loops like 10,000 iterations).
+local fn pjit_eval_mini_cached_env(
     module: Words,
     pside: Words,
     rec_jitfn: U64,
     jit_blob: Words,
     param_vals: Words,
-    out_res: Words
-) -> Unit {
+    env: PevalEnv
+) -> U64 {
     let rec = u32_low(rec_jitfn);
-    let jit_fn = u32_high(rec_jitfn);
+    let raw_jf = u32_high(rec_jitfn);
+    let fast_sweep = (raw_jf & U32_SIGN_BIT) != 0u32;
+    let jit_fn = raw_jf & U32_LOW31_MASK;
     if jit_fn == 0 || jit_blob.length < 2 || jit_blob[0] == 0 {
-        peval_mini(module, pside, rec, param_vals, 2048, out_res);
-        return;
+        let empty_h: Array<U32> = [];
+        return peval_mini_with_host_env(module, pside, u32_pair(rec, 8192u32), param_vals, &empty_h, env);
     }
     let mlen = pside[rec + 6];
     let mbase = rec + PSIDE_REC_STRIDE;
     let jit_bytes = jit_blob[0];
 
-    out_res[0] = PEVAL_UNSUPPORTED;
-    out_res[1] = 0; out_res[2] = 0;
     let cond = pside[rec + 4];
     let mrows = (mlen / TAPE_STRIDE) + 1;
     let lvals: Array<U32> = [];
@@ -379,6 +452,8 @@ local fn pjit_eval_mini_cached(
     let st_phis: Array<U32> = [];
     let st_lo: Array<U32> = [];
     let st_hi: Array<U32> = [];
+    let pa: Array<U32> = [0, 0];
+    let pb: Array<U32> = [0, 0];
 
     // Pre-populate globally rematerializable OP_CONST rows across all mini-tape blocks
     var coff = 0u32;
@@ -404,64 +479,34 @@ local fn pjit_eval_mini_cached(
         if op == OP_CONST {
             lvals[li] = a; lvals[li + 1] = b;
         } else if op == OP_PARAM || op == OP_PARAM_U8 {
-            if (a << 1) + 1 < param_vals.length {
-                lvals[li] = param_vals[a << 1];
-                lvals[li + 1] = param_vals[(a << 1) + 1];
-            }
-        } else if op == OP_TRAP {
-            out_res[0] = PEVAL_TRAP; return;
+            if (a << 1) + 1 >= param_vals.length { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            lvals[li] = if op == OP_PARAM_U8 { param_vals[a << 1] & 255u32 } else { param_vals[a << 1] };
+            lvals[li + 1] = if op == OP_PARAM_U8 { 0u32 } else { param_vals[(a << 1) + 1] };
+        } else if op == OP_TRAP || op == OP_UNREACHABLE {
+            return u32_pair(PEVAL_TRAP, 0u32);
         } else if op == OP_GUARD_TRUE || op == OP_GUARD_ZERO || op == OP_GUARD_NULL {
-            var av = 0u64;
-            if (a & PSIDE_LOCAL_TAG) != 0 {
-                let ai = ((a & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1;
-                av = u32_pair(lvals[ai], lvals[ai + 1]);
-            } else if (a & PSIDE_PARAM_TAG) != 0 {
-                let o = a & PSIDE_VAL_MASK;
-                if (o << 1) + 1 < param_vals.length { av = u32_pair(param_vals[o << 1], param_vals[(o << 1) + 1]); }
-            } else { out_res[0] = PEVAL_UNSUPPORTED; return; }
-            if av == 0u64 { out_res[0] = PEVAL_TRAP; return; }
+            if !pjit_resolve_val(a, &lvals, param_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            if u32_pair(pa[0], pa[1]) == 0u64 { return u32_pair(PEVAL_TRAP, 0u32); }
         } else if op == OP_GUARD_BOUNDS {
-            var av = 0u64;
-            var bv = 0u64;
-            if (a & PSIDE_LOCAL_TAG) != 0 {
-                let ai = ((a & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1;
-                av = u32_pair(lvals[ai], lvals[ai + 1]);
-            } else if (a & PSIDE_PARAM_TAG) != 0 {
-                let o = a & PSIDE_VAL_MASK;
-                if (o << 1) + 1 < param_vals.length { av = u32_pair(param_vals[o << 1], param_vals[(o << 1) + 1]); }
-            } else { out_res[0] = PEVAL_UNSUPPORTED; return; }
-            if (b & PSIDE_LOCAL_TAG) != 0 {
-                let bi = ((b & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1;
-                bv = u32_pair(lvals[bi], lvals[bi + 1]);
-            } else if (b & PSIDE_PARAM_TAG) != 0 {
-                let o = b & PSIDE_VAL_MASK;
-                if (o << 1) + 1 < param_vals.length { bv = u32_pair(param_vals[o << 1], param_vals[(o << 1) + 1]); }
-            } else { out_res[0] = PEVAL_UNSUPPORTED; return; }
-            if av >= bv { out_res[0] = PEVAL_TRAP; return; }
+            if !pjit_resolve_val(a, &lvals, param_vals, &pa) ||
+                !pjit_resolve_val(b, &lvals, param_vals, &pb) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            if u32_pair(pa[0], pa[1]) >= u32_pair(pb[0], pb[1]) { return u32_pair(PEVAL_TRAP, 0u32); }
         } else if op == OP_GUARD_DIV_OVERFLOW {
-            var alo = 0u32;
-            var blo = 0u32;
-            if (a & PSIDE_LOCAL_TAG) != 0 { alo = lvals[((a & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1]; }
-            else if (a & PSIDE_PARAM_TAG) != 0 { let o = a & PSIDE_VAL_MASK; if (o << 1) < param_vals.length { alo = param_vals[o << 1]; } }
-            else { out_res[0] = PEVAL_UNSUPPORTED; return; }
-            if (b & PSIDE_LOCAL_TAG) != 0 { blo = lvals[((b & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1]; }
-            else if (b & PSIDE_PARAM_TAG) != 0 { let o = b & PSIDE_VAL_MASK; if (o << 1) < param_vals.length { blo = param_vals[o << 1]; } }
-            else { out_res[0] = PEVAL_UNSUPPORTED; return; }
-            if alo == U32_SIGN_BIT && blo == U32_MAX { out_res[0] = PEVAL_TRAP; return; }
+            if !pjit_resolve_val(a, &lvals, param_vals, &pa) ||
+                !pjit_resolve_val(b, &lvals, param_vals, &pb) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            let a_ty = if ty != 0u32 { ty }
+                else if (a & PSIDE_LOCAL_TAG) != 0 {
+                    let ao = a & PSIDE_VAL_MASK;
+                    if ao + TAPE_STRIDE <= mlen { pside[mbase + ao + 6] } else { 0u32 }
+                } else { 0u32 };
+            if a_ty == 0u32 { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            if eval_is_div_overflow(a_ty, u32_pair(pa[0], pa[1]), u32_pair(pb[0], pb[1])) { return u32_pair(PEVAL_TRAP, 0u32); }
         } else if op == OP_BRANCH {
-            var cv = 0u64;
-            if (a & PSIDE_LOCAL_TAG) != 0 {
-                let ci = ((a & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1;
-                cv = u32_pair(lvals[ci], lvals[ci + 1]);
-            } else if (a & PSIDE_PARAM_TAG) != 0 {
-                let o = a & PSIDE_VAL_MASK;
-                if (o << 1) + 1 < param_vals.length { cv = u32_pair(param_vals[o << 1], param_vals[(o << 1) + 1]); }
-            }
-            let tgt = if cv != 0u64 { b } else { ty };
-            if (tgt & PSIDE_LOCAL_TAG) != 0 {
-                off = tgt & PSIDE_VAL_MASK;
-                continue;
-            }
+            if !pjit_resolve_val(a, &lvals, param_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            let tgt = if u32_pair(pa[0], pa[1]) != 0u64 { b } else { ty };
+            if (tgt & PSIDE_LOCAL_TAG) == 0 { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            off = tgt & PSIDE_VAL_MASK;
+            continue;
         } else if op == OP_EDGE {
             reset_words(&st_phis, 0);
             reset_words(&st_lo, 0);
@@ -470,26 +515,21 @@ local fn pjit_eval_mini_cached(
             var ms = 0u32;
             while (mv & PSIDE_LOCAL_TAG) != 0 && ms < 64 {
                 let moff = mv & PSIDE_VAL_MASK;
-                if moff + TAPE_STRIDE > mlen || pside[mbase + moff] != OP_EDGE_MOVE { break; }
+                if moff + TAPE_STRIDE > mlen || pside[mbase + moff] != OP_EDGE_MOVE {
+                    return u32_pair(PEVAL_UNSUPPORTED, 0u32);
+                }
                 let sv = pside[mbase + moff + 1];
                 let pd = pside[mbase + moff + 6];
                 if (pd & PSIDE_LOCAL_TAG) != 0 {
-                    var vlo = 0u32;
-                    var vhi = 0u32;
-                    if (sv & PSIDE_LOCAL_TAG) != 0 {
-                        let si = ((sv & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1;
-                        vlo = lvals[si]; vhi = lvals[si + 1];
-                    } else if (sv & PSIDE_PARAM_TAG) != 0 {
-                        let o = sv & PSIDE_VAL_MASK;
-                        if (o << 1) + 1 < param_vals.length { vlo = param_vals[o << 1]; vhi = param_vals[(o << 1) + 1]; }
-                    }
+                    if !pjit_resolve_val(sv, &lvals, param_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
                     st_phis.push((pd & PSIDE_VAL_MASK) / TAPE_STRIDE);
-                    st_lo.push(vlo);
-                    st_hi.push(vhi);
+                    st_lo.push(pa[0]);
+                    st_hi.push(pa[1]);
                 }
                 mv = pside[mbase + moff + 2];
                 ms = ms + 1;
             }
+            if mv != 0u32 { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
             var mi = 0u32;
             while mi < st_phis.length {
                 let pi = st_phis[mi] << 1;
@@ -497,15 +537,14 @@ local fn pjit_eval_mini_cached(
                 lvals[pi + 1] = st_hi[mi];
                 mi = mi + 1;
             }
-            if (b & PSIDE_LOCAL_TAG) != 0 {
-                off = b & PSIDE_VAL_MASK;
-                continue;
-            }
+            if (b & PSIDE_LOCAL_TAG) == 0 { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            off = b & PSIDE_VAL_MASK;
+            continue;
         } else if op == OP_ARG_LINK || op == OP_BLOCK || op == OP_PHI ||
             op == OP_EDGE_MOVE || op == OP_BINDING || op == OP_TOMBSTONE || op == OP_DEBUG ||
-            op == OP_PLANNER_BARRIER || op == OP_BOOL_PROOF || op == OP_TAG_FACT ||
-            op == OP_RANGE_FACT || op == OP_RANGE_SCOPE || op == OP_SCRATCH_MARK ||
-            op == OP_SCRATCH_RESTORE {
+            op == OP_PLANNER_BARRIER || op == OP_OBJECT_ELIDED || op == OP_OBJECT_FIELD_SLOT ||
+            op == OP_BOOL_PROOF || op == OP_TAG_FACT || op == OP_RANGE_FACT ||
+            op == OP_RANGE_SCOPE || op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE {
             // Consumed by OP_CALL / OP_EDGE or metadata-only
         } else if op == OP_CALL {
             let callee = a;
@@ -519,154 +558,167 @@ local fn pjit_eval_mini_cached(
                 lk = pside[mbase + loff + 2];
                 ls = ls + 1;
             }
+            if (lk & PSIDE_LOCAL_TAG) != 0 && ls >= 32 { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
             reset_words(&call_args, 0);
             var ri = 0u32;
             while ri < fwd_args.length {
                 let ae = fwd_args[ri];
                 ri = ri + 1;
-                if (ae & PSIDE_LOCAL_TAG) != 0 {
-                    let ai = ((ae & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1;
-                    call_args.push(lvals[ai]);
-                    call_args.push(lvals[ai + 1]);
-                } else if (ae & PSIDE_PARAM_TAG) != 0 {
-                    let o = ae & PSIDE_VAL_MASK;
-                    if (o << 1) + 1 < param_vals.length {
-                        call_args.push(param_vals[o << 1]);
-                        call_args.push(param_vals[(o << 1) + 1]);
-                    } else { call_args.push(0); call_args.push(0); }
-                } else { out_res[0] = PEVAL_UNSUPPORTED; return; }
+                if !pjit_resolve_val(ae, &lvals, param_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+                call_args.push(pa[0]);
+                call_args.push(pa[1]);
             }
-            if callee == jit_fn {
+            let exp_args: Array<U32> = [];
+            if !peval_expand_call_args(module, callee, &call_args, &exp_args) {
+                return u32_pair(PEVAL_UNSUPPORTED, 0u32);
+            }
+            if callee == jit_fn && omitted_parameters(module, callee) == 0u32 {
+                let ret_ty = repr_type(module, module[callee + MOD_FN_RETURN_TYPE]);
+                let wide_ret = ret_ty == TY_U64 || ret_ty == TY_I64 || ret_ty == TY_F64 ||
+                    ret_ty == TY_USIZE64 || ret_ty == TY_ISIZE64;
                 var wi = 0u32;
                 while wi < 8 {
-                    io[wi] = if wi < call_args.length { call_args[wi] } else { 0u32 };
+                    io[wi] = if wi < exp_args.length { exp_args[wi] } else { 0u32 };
                     wi = wi + 1;
                 }
                 io[8] = PJIT_DEFAULT_GAS;
                 io[9] = 0;
-                let jst = proof_jit_exec(jit_blob, jit_bytes, &io);
-                if jst == PJIT_EXEC_OK {
-                    lvals[li] = io[0];
-                    lvals[li + 1] = io[1];
-                } else if jst == PJIT_EXEC_OUT_OF_GAS {
-                    out_res[0] = PEVAL_FUEL;
-                    return;
+                if !fast_sweep {
+                    // Authoritative judge: run shared `eval_semantics.dew` (`peval_run_fn_env`) first!
+                    reset_words(env.obj_meta, 0);
+                    reset_words(env.obj_data, 0);
+                    peval_run_fn_env(module, u32_pair(callee, 8192u32), &exp_args, env, &call_res);
+                    if call_res[0] == PEVAL_OK {
+                        // Differential cross-check: if JIT also succeeds, require exact bit agreement!
+                        let jst = proof_jit_exec(jit_blob, jit_bytes, &io);
+                        if jst == PJIT_EXEC_OK {
+                            let j_hi = if wide_ret { io[1] } else { 0u32 };
+                            if io[0] != call_res[1] || j_hi != call_res[2] {
+                                return u32_pair(PEVAL_UNSUPPORTED, 0u32);
+                            }
+                        }
+                        lvals[li] = call_res[1];
+                        lvals[li + 1] = call_res[2];
+                    } else if call_res[0] == PEVAL_FUEL {
+                        let jst = proof_jit_exec(jit_blob, jit_bytes, &io);
+                        if jst == PJIT_EXEC_OK {
+                            lvals[li] = io[0];
+                            lvals[li + 1] = if wide_ret { io[1] } else { 0u32 };
+                        } else if jst == PJIT_EXEC_OUT_OF_GAS {
+                            return u32_pair(PEVAL_FUEL, 0u32);
+                        } else {
+                            return u32_pair(PEVAL_UNSUPPORTED, 0u32);
+                        }
+                    } else {
+                        return u32_pair(call_res[0], 0u32);
+                    }
                 } else {
-                    peval_run_fn(module, callee, &call_args, 2048, &call_res);
-                    if call_res[0] != PEVAL_OK { out_res[0] = call_res[0]; return; }
-                    lvals[li] = call_res[1]; lvals[li + 1] = call_res[2];
+                    let jst = proof_jit_exec(jit_blob, jit_bytes, &io);
+                    if jst == PJIT_EXEC_OK {
+                        lvals[li] = io[0];
+                        lvals[li + 1] = if wide_ret { io[1] } else { 0u32 };
+                    } else if jst == PJIT_EXEC_OUT_OF_GAS {
+                        return u32_pair(PEVAL_FUEL, 0u32);
+                    } else {
+                        reset_words(env.obj_meta, 0);
+                        reset_words(env.obj_data, 0);
+                        peval_run_fn_env(module, u32_pair(callee, 8192u32), &exp_args, env, &call_res);
+                        if call_res[0] != PEVAL_OK { return u32_pair(call_res[0], 0u32); }
+                        lvals[li] = call_res[1]; lvals[li + 1] = call_res[2];
+                    }
                 }
             } else {
-                peval_run_fn(module, callee, &call_args, 2048, &call_res);
-                if call_res[0] != PEVAL_OK { out_res[0] = call_res[0]; return; }
+                if !pabs_type_is_scalar(repr_type(module, module[callee + MOD_FN_RETURN_TYPE])) {
+                    return u32_pair(PEVAL_UNSUPPORTED, 0u32);
+                }
+                reset_words(env.obj_meta, 0);
+                reset_words(env.obj_data, 0);
+                peval_run_fn_env(module, u32_pair(callee, 8192u32), &exp_args, env, &call_res);
+                if call_res[0] != PEVAL_OK { return u32_pair(call_res[0], 0u32); }
                 lvals[li] = call_res[1]; lvals[li + 1] = call_res[2];
             }
         } else if op == OP_I32_EQZ || op == OP_I64_EQZ {
-            var av = 0u64;
-            if (a & PSIDE_LOCAL_TAG) != 0 {
-                let ai = ((a & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1;
-                av = u32_pair(lvals[ai], lvals[ai + 1]);
-            } else if (a & PSIDE_PARAM_TAG) != 0 {
-                let o = a & PSIDE_VAL_MASK;
-                if (o << 1) + 1 < param_vals.length { av = u32_pair(param_vals[o << 1], param_vals[(o << 1) + 1]); }
-            }
-            lvals[li] = if av == 0u64 { 1u32 } else { 0u32 };
+            if !pjit_resolve_val(a, &lvals, param_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            let z = if op == OP_I32_EQZ { pa[0] == 0u32 } else { u32_pair(pa[0], pa[1]) == 0u64 };
+            lvals[li] = if z { 1u32 } else { 0u32 };
             lvals[li + 1] = 0;
         } else if op == OP_SELECT {
-            var cv = 0u64;
-            if (c & PSIDE_LOCAL_TAG) != 0 {
-                let ci = ((c & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1;
-                cv = u32_pair(lvals[ci], lvals[ci + 1]);
-            } else if (c & PSIDE_PARAM_TAG) != 0 {
-                let o = c & PSIDE_VAL_MASK;
-                if (o << 1) + 1 < param_vals.length { cv = u32_pair(param_vals[o << 1], param_vals[(o << 1) + 1]); }
-            }
-            let chosen = if cv != 0u64 { a } else { b };
-            if (chosen & PSIDE_LOCAL_TAG) != 0 {
-                let ci = ((chosen & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1;
-                lvals[li] = lvals[ci]; lvals[li + 1] = lvals[ci + 1];
-            } else if (chosen & PSIDE_PARAM_TAG) != 0 {
-                let o = chosen & PSIDE_VAL_MASK;
-                if (o << 1) + 1 < param_vals.length { lvals[li] = param_vals[o << 1]; lvals[li + 1] = param_vals[(o << 1) + 1]; }
-            }
-        } else if op == OP_ALIAS || op == OP_REBRAND || op == OP_U32_FROM_U8 || op == OP_I64_EXTEND_I32_U || op == OP_U32_LOW || op == OP_I32_WRAP_I64 || op == OP_PROOF_BEGIN {
-            var av = 0u64;
-            if (a & PSIDE_LOCAL_TAG) != 0 {
-                let ai = ((a & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1;
-                av = u32_pair(lvals[ai], lvals[ai + 1]);
-            } else if (a & PSIDE_PARAM_TAG) != 0 {
-                let o = a & PSIDE_VAL_MASK;
-                if (o << 1) + 1 < param_vals.length { av = u32_pair(param_vals[o << 1], param_vals[(o << 1) + 1]); }
-            }
-            let masked = if op == OP_ALIAS || op == OP_REBRAND { av } else { eval_mask_int(eval_kind_from_ty(ty), av) };
-            lvals[li] = u32_low(masked); lvals[li + 1] = u32_high(masked);
+            if !pjit_resolve_val(c, &lvals, param_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            let chosen = if u32_pair(pa[0], pa[1]) != 0u64 { a } else { b };
+            if !pjit_resolve_val(chosen, &lvals, param_vals, &pb) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            lvals[li] = pb[0]; lvals[li + 1] = pb[1];
+        } else if op == OP_U32_FROM_U8 {
+            if !pjit_resolve_val(a, &lvals, param_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            let wrapped = peval_wrap_same_width(ty, u32_pair(pa[0], pa[1]));
+            lvals[li] = u32_low(wrapped); lvals[li + 1] = u32_high(wrapped);
+        } else if op == OP_I64_EXTEND_I32_U || op == OP_U32_LOW || op == OP_I32_WRAP_I64 {
+            if !pjit_resolve_val(a, &lvals, param_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            lvals[li] = pa[0]; lvals[li + 1] = 0;
+        } else if op == OP_ALIAS || op == OP_REBRAND {
+            if !pjit_resolve_val(a, &lvals, param_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            lvals[li] = pa[0]; lvals[li + 1] = pa[1];
+        } else if op == OP_PROOF_BEGIN {
+            return u32_pair(PEVAL_UNSUPPORTED, 0u32);
         } else if op == OP_I64_EXTEND_I32_S {
-            var alo = 0u32;
-            if (a & PSIDE_LOCAL_TAG) != 0 { alo = lvals[((a & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1]; }
-            else if (a & PSIDE_PARAM_TAG) != 0 { let o = a & PSIDE_VAL_MASK; if (o << 1) < param_vals.length { alo = param_vals[o << 1]; } }
-            let ext = eval_sign_extend_64(3u32, u32_pair(alo, 0));
+            if !pjit_resolve_val(a, &lvals, param_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            let ext = eval_sign_extend_64(3u32, u32_pair(pa[0], 0));
             lvals[li] = u32_low(ext); lvals[li + 1] = u32_high(ext);
         } else if op == OP_U8_SHR_IMM {
-            var alo = 0u32;
-            if (a & PSIDE_LOCAL_TAG) != 0 { alo = lvals[((a & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1]; }
-            else if (a & PSIDE_PARAM_TAG) != 0 { let o = a & PSIDE_VAL_MASK; if (o << 1) < param_vals.length { alo = param_vals[o << 1]; } }
-            lvals[li] = (alo & 255u32) >> (b & 7u32); lvals[li + 1] = 0;
+            if !pjit_resolve_val(a, &lvals, param_vals, &pa) ||
+                !pjit_resolve_val(b, &lvals, param_vals, &pb) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            let is_u16 = ty == TY_U16 || ty == TY_I16;
+            let mask = if is_u16 { 65535u32 } else { 255u32 };
+            let sh = pb[0] & (if is_u16 { 15u32 } else { 7u32 });
+            lvals[li] = (pa[0] & mask) >> sh; lvals[li + 1] = 0;
         } else if op == OP_U32_HIGH {
-            var av = 0u64;
-            if (a & PSIDE_LOCAL_TAG) != 0 {
-                let ai = ((a & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1;
-                av = u32_pair(lvals[ai], lvals[ai + 1]);
-            } else if (a & PSIDE_PARAM_TAG) != 0 {
-                let o = a & PSIDE_VAL_MASK;
-                if (o << 1) + 1 < param_vals.length { av = u32_pair(param_vals[o << 1], param_vals[(o << 1) + 1]); }
-            }
-            lvals[li] = u32_high(av); lvals[li + 1] = 0;
+            if !pjit_resolve_val(a, &lvals, param_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            lvals[li] = pa[1]; lvals[li + 1] = 0;
         } else if op == OP_U32_PAIR {
-            var alo = 0u32;
-            var blo = 0u32;
-            if (a & PSIDE_LOCAL_TAG) != 0 { alo = lvals[((a & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1]; }
-            else if (a & PSIDE_PARAM_TAG) != 0 { let o = a & PSIDE_VAL_MASK; if (o << 1) < param_vals.length { alo = param_vals[o << 1]; } }
-            if (b & PSIDE_LOCAL_TAG) != 0 { blo = lvals[((b & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1]; }
-            else if (b & PSIDE_PARAM_TAG) != 0 { let o = b & PSIDE_VAL_MASK; if (o << 1) < param_vals.length { blo = param_vals[o << 1]; } }
-            lvals[li] = alo; lvals[li + 1] = blo;
+            if !pjit_resolve_val(a, &lvals, param_vals, &pa) ||
+                !pjit_resolve_val(b, &lvals, param_vals, &pb) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            lvals[li] = pa[0]; lvals[li + 1] = pb[0];
         } else {
-            var av = 0u64;
-            var bv = 0u64;
-            if (a & PSIDE_LOCAL_TAG) != 0 {
-                let ai = ((a & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1;
-                av = u32_pair(lvals[ai], lvals[ai + 1]);
-            } else if (a & PSIDE_PARAM_TAG) != 0 {
-                let o = a & PSIDE_VAL_MASK;
-                if (o << 1) + 1 < param_vals.length { av = u32_pair(param_vals[o << 1], param_vals[(o << 1) + 1]); }
-            } else { out_res[0] = PEVAL_UNSUPPORTED; return; }
-            if (b & PSIDE_LOCAL_TAG) != 0 {
-                let bi = ((b & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1;
-                bv = u32_pair(lvals[bi], lvals[bi + 1]);
-            } else if (b & PSIDE_PARAM_TAG) != 0 {
-                let o = b & PSIDE_VAL_MASK;
-                if (o << 1) + 1 < param_vals.length { bv = u32_pair(param_vals[o << 1], param_vals[(o << 1) + 1]); }
-            } else { out_res[0] = PEVAL_UNSUPPORTED; return; }
-            let ev = eval_apply_ssa_binop(op, av, bv);
+            if !pjit_resolve_val(a, &lvals, param_vals, &pa) ||
+                !pjit_resolve_val(b, &lvals, param_vals, &pb) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            let ev = peval_apply_binop_typed(op, ty, u32_pair(pa[0], pa[1]), u32_pair(pb[0], pb[1]));
             if ev.err != 0u32 {
-                out_res[0] = if ev.err == 10u32 || ev.err == 11u32 { PEVAL_TRAP } else { PEVAL_UNSUPPORTED };
-                return;
+                return u32_pair(if ev.err == 10u32 || ev.err == 11u32 { PEVAL_TRAP } else { PEVAL_UNSUPPORTED }, 0u32);
             }
             lvals[li] = u32_low(ev.bits); lvals[li + 1] = u32_high(ev.bits);
         }
         off = off + TAPE_STRIDE;
     }
+    if off + TAPE_STRIDE <= mlen {
+        return u32_pair(PEVAL_FUEL, 0u32);
+    }
 
-    var final_v = 0u64;
-    if (cond & PSIDE_LOCAL_TAG) != 0 {
-        let ci = ((cond & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1;
-        final_v = u32_pair(lvals[ci], lvals[ci + 1]);
-    } else if (cond & PSIDE_PARAM_TAG) != 0 {
-        let o = cond & PSIDE_VAL_MASK;
-        if (o << 1) + 1 < param_vals.length { final_v = u32_pair(param_vals[o << 1], param_vals[(o << 1) + 1]); }
-    } else { out_res[0] = PEVAL_UNSUPPORTED; return; }
-    out_res[0] = PEVAL_OK;
-    out_res[1] = u32_low(final_v);
-    out_res[2] = u32_high(final_v);
+    if !pjit_resolve_val(cond, &lvals, param_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+    u32_pair(PEVAL_OK, pa[0])
+}
+
+local fn pjit_eval_mini_cached(
+    module: Words,
+    pside: Words,
+    rec_jitfn: U64,
+    jit_blob: Words,
+    param_vals: Words,
+    out_res: Words
+) -> Unit {
+    let b0: Array<U32> = []; let b1: Array<U32> = []; let b2: Array<U32> = [];
+    let b3: Array<U32> = []; let b4: Array<U32> = []; let b5: Array<U32> = [];
+    let b6: Array<U32> = []; let b7: Array<U32> = []; let b8: Array<U32> = [];
+    let b9: Array<U32> = []; let b10: Array<U32> = []; let b11: Array<U32> = [];
+    let b12: Array<U32> = []; let b13: Array<U32> = []; let b14: Array<U32> = [];
+    let env = PevalEnv::{
+        c_idx: &b0; c_pool: &b1; c_meta: &b2;
+        frame_meta: &b3; val_pool: &b4; arr_meta: &b5; arr_data: &b6;
+        obj_meta: &b7; obj_data: &b8; scratch_tape: &b9; scratch_args: &b10;
+        exp_rows: &b11; staged_phis: &b12; staged_lo: &b13; staged_hi: &b14;
+    };
+    let r = pjit_eval_mini_cached_env(module, pside, rec_jitfn, jit_blob, param_vals, env);
+    out_res[0] = u32_low(r);
+    out_res[1] = u32_high(r);
+    out_res[2] = 0u32;
 }
 
 local fn pjit_is_raw_host_opnd(v: U32) -> Bool {
@@ -686,15 +738,18 @@ local fn pjit_mini_uses_host_row(pside: Words, rec: U32) -> Bool {
         let c = pside[mbase + off + 3];
         if op == OP_CONST || op == OP_PARAM || op == OP_PARAM_U8 || op == OP_BLOCK || op == OP_PHI ||
             op == OP_EDGE || op == OP_CALL || op == OP_BINDING || op == OP_TOMBSTONE || op == OP_DEBUG ||
-            op == OP_PLANNER_BARRIER || op == OP_BOOL_PROOF || op == OP_TAG_FACT || op == OP_RANGE_FACT ||
-            op == OP_RANGE_SCOPE || op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE || op == OP_TRAP {
+            op == OP_PLANNER_BARRIER || op == OP_OBJECT_ALLOC || op == OP_OBJECT_ELIDED ||
+            op == OP_OBJECT_FIELD_SLOT || op == OP_BOOL_PROOF || op == OP_TAG_FACT ||
+            op == OP_RANGE_FACT || op == OP_RANGE_SCOPE || op == OP_SCRATCH_MARK ||
+            op == OP_SCRATCH_RESTORE || op == OP_TRAP {
             // No raw host value operand in a/b/c
         } else if op == OP_ARG_LINK || op == OP_EDGE_MOVE || op == OP_BRANCH ||
             op == OP_GUARD_TRUE || op == OP_GUARD_ZERO || op == OP_GUARD_NULL ||
+            op == OP_OBJECT_LOAD || op == OP_DEFERRED_LOAD || op == OP_OBJECT_COPY ||
             op == OP_I32_EQZ || op == OP_I64_EQZ || op == OP_ALIAS || op == OP_REBRAND ||
             op == OP_U32_FROM_U8 || op == OP_I64_EXTEND_I32_U || op == OP_I64_EXTEND_I32_S ||
             op == OP_U32_LOW || op == OP_U32_HIGH || op == OP_I32_WRAP_I64 ||
-            op == OP_U8_SHR_IMM || op == OP_PROOF_BEGIN {
+            op == OP_PROOF_BEGIN {
             if pjit_is_raw_host_opnd(a) { return true; }
         } else if op == OP_SELECT {
             if pjit_is_raw_host_opnd(a) || pjit_is_raw_host_opnd(b) || pjit_is_raw_host_opnd(c) { return true; }
@@ -719,15 +774,34 @@ local fn pjit_collect_requires(pside: Words, out_reqs: Words) -> Unit {
 }
 
 // Check all `POB_REQUIRES` predicates on candidate `pvals`.
-// Returns PEVAL_OK if every requires holds, PEVAL_TRAP if any requires is false/traps (skip tuple),
-// or PEVAL_UNSUPPORTED if a requires cannot be concretely decided (fail-closed!).
+// Returns PEVAL_OK if every requires holds, PEVAL_TRAP if any requires evaluates cleanly to false
+// (skip tuple), or PEVAL_UNSUPPORTED if a requires traps/hits fuel/cannot be decided (fail-closed!).
+local fn pjit_check_requires_env(module: Words, pside: Words, req_recs: Words, pvals: Words, env: PevalEnv) -> U32 {
+    if req_recs.length == 0 { return PEVAL_OK; }
+    let empty_h: Array<U32> = [];
+    var i = 0u32;
+    while i < req_recs.length {
+        let r = peval_mini_with_host_env(module, pside, u32_pair(req_recs[i], 2048u32), pvals, &empty_h, env);
+        let st = u32_low(r);
+        let val = u32_high(r);
+        if st == PEVAL_OK && val == 0u32 {
+            return PEVAL_TRAP;
+        }
+        if st != PEVAL_OK {
+            return PEVAL_UNSUPPORTED;
+        }
+        i = i + 1;
+    }
+    PEVAL_OK
+}
+
 local fn pjit_check_requires(module: Words, pside: Words, req_recs: Words, pvals: Words) -> U32 {
     if req_recs.length == 0 { return PEVAL_OK; }
     let rres: Array<U32> = [0, 0, 0];
     var i = 0u32;
     while i < req_recs.length {
         peval_mini(module, pside, req_recs[i], pvals, 2048, &rres);
-        if rres[0] == PEVAL_TRAP || (rres[0] == PEVAL_OK && rres[1] == 0) {
+        if rres[0] == PEVAL_OK && rres[1] == 0 {
             return PEVAL_TRAP;
         }
         if rres[0] != PEVAL_OK {
@@ -738,7 +812,8 @@ local fn pjit_check_requires(module: Words, pside: Words, req_recs: Words, pvals
     PEVAL_OK
 }
 
-// JIT-accelerated exhaustive bounded sweep over 0..2 scalar parameters (compiles JIT blob ONCE!).
+// JIT-accelerated exhaustive bounded sweep over 0..2 scalar parameters (compiles JIT blob ONCE,
+// caches all decompressed callee tapes ONCE in `env` across the entire sweep!).
 // `rec_ab` packs `lo = rec`, `hi = (arity << 24) | (budget & 0x00FF_FFFF)`.
 fn pjit_sweep_bounded_domain(
     module: Words,
@@ -752,95 +827,146 @@ fn pjit_sweep_bounded_domain(
     let ab = u32_high(rec_ab);
     let arity = ab >> 24u32;
     let budget = ab & 16777215u32;
-    let eval_res: Array<U32> = [0, 0, 0];
     let pvals: Array<U32> = [];
     append_zero_words(&pvals, 128);
     let req_recs: Array<U32> = [];
     pjit_collect_requires(pside, &req_recs);
     let uses_host = pjit_mini_uses_host_row(pside, rec);
+    let anchor = pside[rec];
     let host_vals: Array<U32> = [];
     let jit_blob: Array<U32> = [];
     let jit_fn = if uses_host { 0u32 } else { pjit_prepare_mini_blob(module, pside, rec, &jit_blob) };
     let rj = u32_pair(rec, jit_fn);
+    let b0: Array<U32> = []; let b1: Array<U32> = []; let b2: Array<U32> = [];
+    let b3: Array<U32> = []; let b4: Array<U32> = []; let b5: Array<U32> = [];
+    let b6: Array<U32> = []; let b7: Array<U32> = []; let b8: Array<U32> = [];
+    let b9: Array<U32> = []; let b10: Array<U32> = []; let b11: Array<U32> = [];
+    let b12: Array<U32> = []; let b13: Array<U32> = []; let b14: Array<U32> = [];
+    let env = PevalEnv::{
+        c_idx: &b0; c_pool: &b1; c_meta: &b2;
+        frame_meta: &b3; val_pool: &b4; arr_meta: &b5; arr_data: &b6;
+        obj_meta: &b7; obj_data: &b8; scratch_tape: &b9; scratch_args: &b10;
+        exp_rows: &b11; staged_phis: &b12; staged_lo: &b13; staged_hi: &b14;
+    };
 
     if arity == 0 {
-        if uses_host {
-            let hst = peval_host_prefix(module, tape, &pvals, 2048, &host_vals);
+        let rq0 = pjit_check_requires_env(module, pside, &req_recs, &pvals, env);
+        if rq0 != PEVAL_OK { return PVERDICT_UNDECIDED; }
+        let res0 = if uses_host {
+            let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, 8192u32), env, &host_vals);
+            if hst == PEVAL_EARLY_RETURN { return PVERDICT_PROVEN; }
             if hst == PEVAL_TRAP { return PVERDICT_REFUTED; }
             if hst != PEVAL_OK { return PVERDICT_UNDECIDED; }
-            peval_mini_with_host(module, pside, u32_pair(rec, 2048u32), &pvals, &host_vals, &eval_res);
+            peval_mini_with_host_env(module, pside, u32_pair(rec, 8192u32), &pvals, &host_vals, env)
         } else {
-            pjit_eval_mini_cached(module, pside, rj, &jit_blob, &pvals, &eval_res);
-        }
-        if eval_res[0] == PEVAL_OK { return if eval_res[1] != 0 { PVERDICT_PROVEN } else { PVERDICT_REFUTED }; }
-        if eval_res[0] == PEVAL_TRAP { return PVERDICT_REFUTED; }
+            pjit_eval_mini_cached_env(module, pside, rj, &jit_blob, &pvals, env)
+        };
+        let st0 = u32_low(res0);
+        if st0 == PEVAL_OK { return if u32_high(res0) != 0 { PVERDICT_PROVEN } else { PVERDICT_REFUTED }; }
+        if st0 == PEVAL_TRAP { return PVERDICT_REFUTED; }
         return PVERDICT_UNDECIDED;
     }
     if arity == 1 && param_bounds.length >= 2 {
         let lo0 = param_bounds[0];
         let hi0 = param_bounds[1];
         if hi0 < lo0 || (hi0 - lo0) >= budget { return PVERDICT_UNDECIDED; }
+        let use_fast = (hi0 - lo0) >= 1024u32 && jit_fn != 0u32;
+        let rj_fast = u32_pair(rec, jit_fn | U32_SIGN_BIT);
+        var checked = 0u32;
         var x = lo0;
         while x <= hi0 {
             pvals[0] = x; pvals[1] = 0;
-            let rq = pjit_check_requires(module, pside, &req_recs, &pvals);
+            let rq = pjit_check_requires_env(module, pside, &req_recs, &pvals, env);
             if rq == PEVAL_UNSUPPORTED { return PVERDICT_UNDECIDED; }
             if rq == PEVAL_OK {
-                if uses_host {
-                    let hst = peval_host_prefix(module, tape, &pvals, 2048, &host_vals);
+                checked = checked + 1;
+                let res1 = if uses_host {
+                    let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, 2048u32), env, &host_vals);
+                    if hst == PEVAL_EARLY_RETURN {
+                        if x == hi0 { break; }
+                        x = x + 1;
+                        continue;
+                    }
                     if hst == PEVAL_TRAP {
                         reset_words(out_cex, 0); out_cex.push(x);
                         return PVERDICT_REFUTED;
                     }
                     if hst != PEVAL_OK { return PVERDICT_UNDECIDED; }
-                    peval_mini_with_host(module, pside, u32_pair(rec, 2048u32), &pvals, &host_vals, &eval_res);
+                    peval_mini_with_host_env(module, pside, u32_pair(rec, 2048u32), &pvals, &host_vals, env)
                 } else {
-                    pjit_eval_mini_cached(module, pside, rj, &jit_blob, &pvals, &eval_res);
-                }
-                if eval_res[0] == PEVAL_TRAP || (eval_res[0] == PEVAL_OK && eval_res[1] == 0) {
+                    let rj_cur = if use_fast && checked > 64u32 && x != hi0 { rj_fast } else { rj };
+                    pjit_eval_mini_cached_env(module, pside, rj_cur, &jit_blob, &pvals, env)
+                };
+                let st1 = u32_low(res1);
+                if st1 == PEVAL_TRAP || (st1 == PEVAL_OK && u32_high(res1) == 0u32) {
+                    if !uses_host && use_fast {
+                        let empty_h: Array<U32> = [];
+                        let conf = peval_mini_with_host_env(module, pside, u32_pair(rec, 8192u32), &pvals, &empty_h, env);
+                        if u32_low(conf) == PEVAL_UNSUPPORTED || (u32_low(conf) == PEVAL_OK && u32_high(conf) != 0u32) {
+                            return PVERDICT_UNDECIDED;
+                        }
+                    }
                     reset_words(out_cex, 0); out_cex.push(x);
                     return PVERDICT_REFUTED;
                 }
-                if eval_res[0] != PEVAL_OK { return PVERDICT_UNDECIDED; }
+                if st1 != PEVAL_OK { return PVERDICT_UNDECIDED; }
             }
             if x == hi0 { break; }
             x = x + 1;
         }
-        return PVERDICT_PROVEN;
+        return if checked != 0 { PVERDICT_PROVEN } else { PVERDICT_UNDECIDED };
     }
     if arity == 2 && param_bounds.length >= 4 {
         let lo0 = param_bounds[0]; let hi0 = param_bounds[1];
         let lo1 = param_bounds[2]; let hi1 = param_bounds[3];
         if hi0 < lo0 || hi1 < lo1 { return PVERDICT_UNDECIDED; }
-        if (hi0 - lo0) >= 128u32 || (hi1 - lo1) >= 128u32 { return PVERDICT_UNDECIDED; }
+        if (hi0 - lo0) >= 256u32 || (hi1 - lo1) >= 256u32 { return PVERDICT_UNDECIDED; }
         let n0 = (hi0 - lo0) + 1u32;
         let n1 = (hi1 - lo1) + 1u32;
         if n0 * n1 > budget { return PVERDICT_UNDECIDED; }
+        let use_fast = n0 * n1 > 1024u32 && jit_fn != 0u32;
+        let rj_fast = u32_pair(rec, jit_fn | U32_SIGN_BIT);
+        var checked = 0u32;
         var x = lo0;
         while x <= hi0 {
             var y = lo1;
             while y <= hi1 {
                 pvals[0] = x; pvals[1] = 0;
                 pvals[2] = y; pvals[3] = 0;
-                let rq = pjit_check_requires(module, pside, &req_recs, &pvals);
+                let rq = pjit_check_requires_env(module, pside, &req_recs, &pvals, env);
                 if rq == PEVAL_UNSUPPORTED { return PVERDICT_UNDECIDED; }
                 if rq == PEVAL_OK {
-                    if uses_host {
-                        let hst = peval_host_prefix(module, tape, &pvals, 2048, &host_vals);
+                    checked = checked + 1;
+                    let res2 = if uses_host {
+                        let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, 2048u32), env, &host_vals);
+                        if hst == PEVAL_EARLY_RETURN {
+                            if y == hi1 { break; }
+                            y = y + 1;
+                            continue;
+                        }
                         if hst == PEVAL_TRAP {
                             reset_words(out_cex, 0); out_cex.push(x); out_cex.push(y);
                             return PVERDICT_REFUTED;
                         }
                         if hst != PEVAL_OK { return PVERDICT_UNDECIDED; }
-                        peval_mini_with_host(module, pside, u32_pair(rec, 2048u32), &pvals, &host_vals, &eval_res);
+                        peval_mini_with_host_env(module, pside, u32_pair(rec, 2048u32), &pvals, &host_vals, env)
                     } else {
-                        pjit_eval_mini_cached(module, pside, rj, &jit_blob, &pvals, &eval_res);
-                    }
-                    if eval_res[0] == PEVAL_TRAP || (eval_res[0] == PEVAL_OK && eval_res[1] == 0) {
+                        let rj_cur = if use_fast && checked > 64u32 && !(x == hi0 && y == hi1) { rj_fast } else { rj };
+                        pjit_eval_mini_cached_env(module, pside, rj_cur, &jit_blob, &pvals, env)
+                    };
+                    let st2 = u32_low(res2);
+                    if st2 == PEVAL_TRAP || (st2 == PEVAL_OK && u32_high(res2) == 0u32) {
+                        if !uses_host && use_fast {
+                            let empty_h: Array<U32> = [];
+                            let conf = peval_mini_with_host_env(module, pside, u32_pair(rec, 8192u32), &pvals, &empty_h, env);
+                            if u32_low(conf) == PEVAL_UNSUPPORTED || (u32_low(conf) == PEVAL_OK && u32_high(conf) != 0u32) {
+                                return PVERDICT_UNDECIDED;
+                            }
+                        }
                         reset_words(out_cex, 0); out_cex.push(x); out_cex.push(y);
                         return PVERDICT_REFUTED;
                     }
-                    if eval_res[0] != PEVAL_OK { return PVERDICT_UNDECIDED; }
+                    if st2 != PEVAL_OK { return PVERDICT_UNDECIDED; }
                 }
                 if y == hi1 { break; }
                 y = y + 1;
@@ -848,9 +974,45 @@ fn pjit_sweep_bounded_domain(
             if x == hi0 { break; }
             x = x + 1;
         }
-        return PVERDICT_PROVEN;
+        return if checked != 0 { PVERDICT_PROVEN } else { PVERDICT_UNDECIDED };
     }
     PVERDICT_UNDECIDED
+}
+
+// Build legal canonical probe values strictly inside `ty`'s domain (never synthesizing
+// illegal `Bool = 2` or out-of-range narrow `U8`/`I8`/`U16`/`I16` counterexamples).
+local fn pjit_build_type_probes(ty: U32, raw_lo: U32, raw_hi: U32, include_mid: Bool, out: Words) -> Unit {
+    reset_words(out, 0);
+    if ty == TY_BOOL {
+        let lo = if raw_lo <= 1u32 { raw_lo } else { 1u32 };
+        let hi = if raw_hi <= 1u32 { raw_hi } else { 1u32 };
+        out.push(lo);
+        if hi > lo { out.push(hi); }
+        return;
+    }
+    if ty == TY_I8 {
+        out.push(0u32);
+        out.push(1u32);
+        out.push(127u32);
+        out.push(0xFFFF_FFFFu32);
+        out.push(0xFFFF_FF80u32);
+        return;
+    }
+    if ty == TY_I16 {
+        out.push(0u32);
+        out.push(1u32);
+        out.push(32767u32);
+        out.push(0xFFFF_FFFFu32);
+        out.push(0xFFFF_8000u32);
+        return;
+    }
+    let lim = if ty == TY_U8 { 255u32 } else if ty == TY_U16 { 65535u32 } else { U32_MAX };
+    let lo = if raw_lo <= lim { raw_lo } else { lim };
+    let hi = if raw_hi <= lim { raw_hi } else { lim };
+    out.push(lo);
+    if hi > lo { out.push(hi); }
+    if hi > lo && (hi - lo) > 1u32 { out.push(lo + 1u32); }
+    if include_mid && hi > lo && (hi - lo) > 2u32 { out.push(lo + ((hi - lo) >> 1u32)); }
 }
 
 // JIT-accelerated concrete counterexample hunter for a failing `returns(t => ...)` obligation.
@@ -870,13 +1032,9 @@ fn pjit_find_return_cex(
         if !pjit_scalar_ty(repr_type(module, parameter_type(module, fn_row, pchk))) { return false; }
         pchk = pchk + 1;
     }
+    let pty0 = repr_type(module, parameter_type(module, fn_row, 0));
     let probes0: Array<U32> = [];
-    let lo0 = param_bounds[0];
-    let hi0 = param_bounds[1];
-    probes0.push(lo0);
-    if hi0 > lo0 { probes0.push(hi0); }
-    if lo0 + 1 < hi0 { probes0.push(lo0 + 1); }
-    if hi0 > lo0 + 2 { probes0.push(lo0 + ((hi0 - lo0) >> 1)); }
+    pjit_build_type_probes(pty0, param_bounds[0], param_bounds[1], true, &probes0);
 
     let fn_blob: Array<U32> = [];
     let _ = pjit_compile_fn(module, fn_row, &fn_blob);
@@ -905,8 +1063,12 @@ fn pjit_find_return_cex(
             fn_args.push(x); fn_args.push(0);
             pjit_exec_cached(module, fn_row, &fn_blob, &fn_args, 1024, &fn_res);
             if fn_res[0] == PEVAL_TRAP {
-                reset_words(out_cex, 0); out_cex.push(x);
-                return true;
+                let conf_fn: Array<U32> = [0, 0, 0, 0];
+                peval_run_fn(module, fn_row, &fn_args, 8192, &conf_fn);
+                if conf_fn[0] == PEVAL_TRAP {
+                    reset_words(out_cex, 0); out_cex.push(x);
+                    return true;
+                }
             }
             if fn_res[0] == PEVAL_OK {
                 pvals[0] = x; pvals[1] = 0;
@@ -914,20 +1076,31 @@ fn pjit_find_return_cex(
                 pvals[(PSIDE_RET_BINDER_ORD << 1) + 1] = fn_res[2];
                 pjit_eval_mini_cached(module, pside, rj, &mini_blob, &pvals, &mini_res);
                 if mini_res[0] == PEVAL_OK && mini_res[1] == 0 {
-                    reset_words(out_cex, 0); out_cex.push(x);
-                    return true;
+                    // Confirm candidate counterexample with trusted `eval_semantics.dew` (`peval_run_fn` + `peval_mini`).
+                    let conf_fn: Array<U32> = [0, 0, 0, 0];
+                    peval_run_fn(module, fn_row, &fn_args, 8192, &conf_fn);
+                    if conf_fn[0] == PEVAL_OK {
+                        pvals[PSIDE_RET_BINDER_ORD << 1] = conf_fn[1];
+                        pvals[(PSIDE_RET_BINDER_ORD << 1) + 1] = conf_fn[2];
+                        let conf_m: Array<U32> = [0, 0, 0];
+                        peval_mini(module, pside, rec, &pvals, 8192, &conf_m);
+                        if conf_m[0] == PEVAL_OK && conf_m[1] == 0 {
+                            reset_words(out_cex, 0); out_cex.push(x);
+                            return true;
+                        }
+                    } else if conf_fn[0] == PEVAL_FUEL {
+                        reset_words(out_cex, 0); out_cex.push(x);
+                        return true;
+                    }
                 }
             }
             i = i + 1;
         }
         return false;
     }
+    let pty1 = repr_type(module, parameter_type(module, fn_row, 1));
     let probes1: Array<U32> = [];
-    let lo1 = param_bounds[2];
-    let hi1 = param_bounds[3];
-    probes1.push(lo1);
-    if hi1 > lo1 { probes1.push(hi1); }
-    if lo1 + 1 < hi1 { probes1.push(lo1 + 1); }
+    pjit_build_type_probes(pty1, param_bounds[2], param_bounds[3], false, &probes1);
     var i = 0u32;
     while i < probes0.length {
         var j = 0u32;
@@ -945,8 +1118,12 @@ fn pjit_find_return_cex(
             fn_args.push(y); fn_args.push(0);
             pjit_exec_cached(module, fn_row, &fn_blob, &fn_args, 1024, &fn_res);
             if fn_res[0] == PEVAL_TRAP {
-                reset_words(out_cex, 0); out_cex.push(x); out_cex.push(y);
-                return true;
+                let conf_fn: Array<U32> = [0, 0, 0, 0];
+                peval_run_fn(module, fn_row, &fn_args, 8192, &conf_fn);
+                if conf_fn[0] == PEVAL_TRAP {
+                    reset_words(out_cex, 0); out_cex.push(x); out_cex.push(y);
+                    return true;
+                }
             }
             if fn_res[0] == PEVAL_OK {
                 pvals[0] = x; pvals[1] = 0;
@@ -955,8 +1132,21 @@ fn pjit_find_return_cex(
                 pvals[(PSIDE_RET_BINDER_ORD << 1) + 1] = fn_res[2];
                 pjit_eval_mini_cached(module, pside, rj, &mini_blob, &pvals, &mini_res);
                 if mini_res[0] == PEVAL_OK && mini_res[1] == 0 {
-                    reset_words(out_cex, 0); out_cex.push(x); out_cex.push(y);
-                    return true;
+                    let conf_fn: Array<U32> = [0, 0, 0, 0];
+                    peval_run_fn(module, fn_row, &fn_args, 8192, &conf_fn);
+                    if conf_fn[0] == PEVAL_OK {
+                        pvals[PSIDE_RET_BINDER_ORD << 1] = conf_fn[1];
+                        pvals[(PSIDE_RET_BINDER_ORD << 1) + 1] = conf_fn[2];
+                        let conf_m: Array<U32> = [0, 0, 0];
+                        peval_mini(module, pside, rec, &pvals, 8192, &conf_m);
+                        if conf_m[0] == PEVAL_OK && conf_m[1] == 0 {
+                            reset_words(out_cex, 0); out_cex.push(x); out_cex.push(y);
+                            return true;
+                        }
+                    } else if conf_fn[0] == PEVAL_FUEL {
+                        reset_words(out_cex, 0); out_cex.push(x); out_cex.push(y);
+                        return true;
+                    }
                 }
             }
             j = j + 1;
