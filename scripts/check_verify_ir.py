@@ -2077,7 +2077,73 @@ def check_audit10x_compiler_regressions(compiler: Path, work: Path) -> None:
     if 11 not in sec_ids:
         raise AssertionError(f"audit10x_wasm_lit missing data section (sections={sec_ids})")
 
-    print("  [ok] 10x audit compiler regression checks passed (#1, #5, #6, #8)", flush=True)
+    # Wave B/C (#7, #20, #21, #31):
+    # - #21: 64-bit sh_tab CSE must distinguish constants differing in upper 32 bits!
+    # - #31: Linux checked runtime --stats on non-compiler-host binary must exit 0 (no OOB PJIT munmap trap 70)!
+    bc_src = work / "audit_wave_bc_reg.dew"
+    bc_obj = work / "audit_wave_bc_reg.o"
+    bc_exe = work / "audit_wave_bc_reg"
+    bc_src.write_text(
+        "fn sh_tab_hi32_cse(x: U64) -> U64 {\n"
+        "    let a = (x + 0x0000_0001_0000_0004u64) << 1u64;\n"
+        "    let b = (x + 0x0000_0000_0000_0004u64) << 1u64;\n"
+        "    a - b\n"
+        "}\n"
+        "pub fn main() -> I32 {\n"
+        "    let d = sh_tab_hi32_cse(black_box(7u64));\n"
+        "    if d != 0x0000_0002_0000_0000u64 { return 3; }\n"
+        "    0\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    res = run_cmd([str(compiler), "--target=x86_64", "--os=linux", "--opt=release", "--verify-after-each-pass", str(bc_src)], timeout=30)
+    if res.returncode != 0:
+        raise AssertionError(f"audit_wave_bc_reg compile failed:\n{res.stderr.decode('utf-8', 'replace')}")
+    bc_obj.write_bytes(res.stdout)
+    link = run_cmd(dewlink_command("linux-x86_64", bc_obj, bc_exe, "--compiler", compiler), timeout=30)
+    if link.returncode != 0:
+        raise AssertionError(f"audit_wave_bc_reg link failed:\n{link.stderr.decode('utf-8', 'replace')}")
+    run_bc = run_cmd([str(bc_exe)], timeout=15)
+    if run_bc.returncode != 0:
+        raise AssertionError(f"audit_wave_bc_reg failed (rc={run_bc.returncode}, expected 0)")
+    run_stats = run_cmd([str(bc_exe), "--stats"], timeout=15)
+    if run_stats.returncode != 0:
+        raise AssertionError(f"audit_wave_bc_reg --stats failed (rc={run_stats.returncode}, expected 0 — #31 regression)")
+
+    # - #7: negative long long -> unsigned long long -> double must stay positive (~1.844e19), never -1.0!
+    # - #20: 64-bit C99 enum constant must preserve all 64 bits at runtime (matching _Static_assert)!
+    c_src = work / "audit_wave_bc_c99.c"
+    c_obj = work / "audit_wave_bc_c99.o"
+    c_exe = work / "audit_wave_bc_c99"
+    c_src.write_text(
+        "enum BigEnum { BIG_U64 = 0x100000001ULL };\n"
+        "_Static_assert(BIG_U64 == 0x100000001ULL, \"64-bit enum const\");\n"
+        "double neg_i64_to_u64_f64(long long x) {\n"
+        "    unsigned long long u = (unsigned long long)x;\n"
+        "    return (double)u;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    volatile long long v = -1LL;\n"
+        "    double f = neg_i64_to_u64_f64(v);\n"
+        "    if (f < 1.0e18) return 2;\n"
+        "    unsigned long long e = (unsigned long long)BIG_U64;\n"
+        "    if (e != 0x100000001ULL) return 3;\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    res_c = run_cmd([str(compiler), "--target=x86_64", "--os=linux", "--opt=release", "--verify-after-each-pass", str(c_src)], timeout=30)
+    if res_c.returncode != 0:
+        raise AssertionError(f"audit_wave_bc_c99 compile failed:\n{res_c.stderr.decode('utf-8', 'replace')}")
+    c_obj.write_bytes(res_c.stdout)
+    link_c = run_cmd(dewlink_command("linux-x86_64", c_obj, c_exe, "--compiler", compiler), timeout=30)
+    if link_c.returncode != 0:
+        raise AssertionError(f"audit_wave_bc_c99 link failed:\n{link_c.stderr.decode('utf-8', 'replace')}")
+    run_c = run_cmd([str(c_exe)], timeout=15)
+    if run_c.returncode != 0:
+        raise AssertionError(f"audit_wave_bc_c99 failed (rc={run_c.returncode}, expected 0 — #7/#20 regression)")
+
+    print("  [ok] 10x audit compiler regression checks passed (#1, #5, #6, #7, #8, #20, #21, #31)", flush=True)
 
 
 def main() -> int:

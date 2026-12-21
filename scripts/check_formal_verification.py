@@ -1949,6 +1949,297 @@ fn run_case_valid_and_forged_post_join_kcore(err: Words) -> U32 {
     0u32
 }
 
+// Wave E (#1): external OP_EDGE in a later block (> lb) jumping back into loop body must fail K_CORE!
+fn run_case_forged_loop_external_reentry(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: 0
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: n
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 21: 1
+        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 35u32, 84u32, 49u32,         // 28: mv0
+        OP_EDGE, 0u32, 42u32, 28u32, 0u32, 28u32, 0u32,              // 35: e_pre
+        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,                // 42: b_hdr
+        OP_PHI, 28u32, 42u32, 0u32, 0u32, 0u32, TY_U32,              // 49: phi i
+        OP_I32_LT_U, 49u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,        // 56: i < n
+        OP_BRANCH, 56u32, 70u32, 0u32, 0u32, 0u32, 98u32,            // 63: br
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 70: b_body
+        OP_I32_ADD, 49u32, 21u32, 0u32, 0u32, 0u32, TY_U32,          // 77: i + 1
+        OP_EDGE_MOVE, 77u32, 0u32, 0u32, 91u32, 0u32, 49u32,         // 84: mv1
+        OP_EDGE, 0u32, 42u32, 84u32, 0u32, 84u32, 0u32,              // 91: e_back
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 98: b_exit
+        OP_EDGE, 0u32, 70u32, 0u32, 0u32, 0u32, 0u32,                // 105: forged jump into b_body!
+        OP_RETURN, 49u32, 0u32, 0u32, 0u32, 0u32, TY_U32             // 112: ret
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        42u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 42u32, 7u32, 0u32,
+        OP_I32_LE_U, 49u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [
+        PFACT_REL_EQ, 42u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 42u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 42u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW
+    ];
+    let pt: Array<U32> = [
+        PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX,
+        PF_ARITH_TRANSFER, 1u32, U32_MAX, U32_MAX,
+        PF_LOOP_INDUCT, 2u32, 0u32, 1u32,
+        PF_DISCHARGE, 0u32, 2u32, U32_MAX
+    ];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_INDUCT { return 169u32; }
+    0u32
+}
+
+// Wave E (#2): PF_POST_JOIN reusing a single branch-scoped premise for both OP_RETURNs must fail!
+fn run_case_forged_post_join_wrong_arm_scope(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: x
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,             // 14: 10
+        OP_I32_LT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,         // 21: x < 10
+        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,            // 28: br
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 35: b_yes
+        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,             // 42: return x (x < 10)
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 49: b_no
+        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32              // 56: return x (x >= 10!)
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, U32_MAX, 0u32,
+        PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 9u32, PFACT_SCOPE_RETURN
+    ];
+    let pt: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_BRANCH_REFINE, 1u32, 0u32, 28u32 | U32_SIGN_BIT,
+        PF_POST_JOIN, 2u32, 1u32, 1u32
+    ];
+    let empty: Array<U32> = [];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_JOIN { return 170u32; }
+    0u32
+}
+
+// Wave E (#3): array truncated AFTER pre-loop arr.length and BEFORE loop header must fail PF_LOOP_INDUCT!
+fn run_case_forged_loop_pre_header_arr_mut(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: 0
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,            // 14: arr
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 21: 1
+        OP_ARG_LINK, 14u32, 0u32, 0u32, 0u32, 0u32, 0u32,            // 28: arg(arr)
+        OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 28u32, 0u32, 0u32, 0u32, TY_U32,      // 35: stale len!
+        OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, 28u32, 0u32, 0u32, 0u32, TY_VOID,  // 42: truncate BEFORE loop!
+        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 56u32, 112u32, 70u32,        // 49: mv0
+        OP_EDGE, 0u32, 63u32, 49u32, 0u32, 49u32, 0u32,              // 56: e_pre
+        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,                // 63: b_hdr
+        OP_PHI, 49u32, 63u32, 0u32, 0u32, 0u32, TY_U32,              // 70: phi i
+        OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 28u32, 0u32, 0u32, 0u32, TY_U32,      // 77: fresh len
+        OP_I32_LT_U, 70u32, 35u32, 0u32, 0u32, 0u32, TY_BOOL,        // 84: i < stale_len
+        OP_BRANCH, 84u32, 98u32, 0u32, 0u32, 0u32, 126u32,           // 91: br
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 98: b_body
+        OP_I32_ADD, 70u32, 21u32, 0u32, 0u32, 0u32, TY_U32,          // 105: i + 1
+        OP_EDGE_MOVE, 105u32, 0u32, 0u32, 119u32, 0u32, 70u32,       // 112: mv1
+        OP_EDGE, 0u32, 63u32, 112u32, 0u32, 112u32, 0u32,            // 119: e_back
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32                 // 126: b_exit
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        63u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 63u32, 7u32, 0u32,
+        OP_I32_LE_U, 70u32, 77u32, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [
+        PFACT_REL_EQ, 63u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 63u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 63u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW
+    ];
+    let pt: Array<U32> = [
+        PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX,
+        PF_ARITH_TRANSFER, 1u32, U32_MAX, U32_MAX,
+        PF_LOOP_INDUCT, 2u32, 0u32, 1u32,
+        PF_DISCHARGE, 0u32, 2u32, U32_MAX
+    ];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_INDUCT { return 171u32; }
+    0u32
+}
+
+// Wave E (#4): proof_check_tape_certify MUST export ONLY K_CORE (state_buf == 2) facts, never K_EXT!
+fn run_case_certify_excludes_kext_facts() -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: x
+        OP_CONST, 42u32, 0u32, 0u32, 0u32, 0u32, TY_U32              // 14: 42
+    ];
+    let empty: Array<U32> = [];
+    // Case A: unbacked PF_ASSUME_PRE [1..10] -> K_EXT (state == 1), MUST export 0 facts!
+    let ft_ext: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 1u32, 10u32, 0u32];
+    let pt_ext: Array<U32> = [PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX];
+    let cert_ext: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_certify(&pt_ext, &ft_ext, 0u32, &t, &empty, &cert_ext) { return 172u32; }
+    if cert_ext[2] != 0u32 || cert_ext.length != 6u32 { return 173u32; }
+    // Case B: PF_CONST [42..42] -> K_CORE (state == 2), MUST export 1 fact (6 + 6 = 12 words)!
+    let ft_core: Array<U32> = [PFACT_UINTERVAL, 14u32, 0u32, 42u32, 42u32, 0u32];
+    let pt_core: Array<U32> = [PF_CONST, 0u32, 14u32, U32_MAX];
+    let cert_core: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_certify(&pt_core, &ft_core, 0u32, &t, &empty, &cert_core) { return 174u32; }
+    if cert_core[2] != 1u32 || cert_core.length != 12u32 { return 175u32; }
+    0u32
+}
+
+// Wave E (#9 + #32): PF_ASSUME_PRE PFACT_ARR_MIN_LEN with float const OR mutated host len MUST NOT get K_CORE!
+fn run_case_forged_arr_pre_float_and_mutated_host() -> U32 {
+    // #9: float 1.0f32 constant in POB_REQUIRES comparing against arr.length
+    let t_flt: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,            // 7: arr
+        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32              // 14: arg(arr)
+    ];
+    let ps_flt: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 14u32, 7u32, 21u32, 0u32,
+        OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 14u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 0x3F80_0000u32, 0u32, 0u32, 0u32, 0u32, TY_F32,
+        OP_I32_GE_U, PSIDE_LOCAL_TAG, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft_min: Array<U32> = [
+        PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
+        PFACT_ARR_MIN_LEN, 7u32, 0u32, 1u32, 0u32, 0u32
+    ];
+    let pt_min: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX,
+        PF_ASSUME_PRE, 1u32, U32_MAX, U32_MAX
+    ];
+    let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_certify(&pt_min, &ft_min, 1u32, &t_flt, &ps_flt, &e6) { return 176u32; }
+    if e6[2] != 0u32 || e6.length != 6u32 { return 177u32; }
+
+    // #32: host tag==0 SVC_ARRAY_LEN32 on an array mutated by SVC_ARRAY_PUSH32 -> NOT K_CORE!
+    let t_mut: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,            // 7: arr
+        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,             // 14: arg(arr)
+        OP_RUNTIME_CALL, SVC_ARRAY_PUSH32, 14u32, 0u32, 0u32, 0u32, TY_VOID,   // 21: push
+        OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 14u32, 0u32, 0u32, 0u32, TY_U32      // 28: post-push len!
+    ];
+    let ps_mut: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_GE_U, 28u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let e6b: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_certify(&pt_min, &ft_min, 1u32, &t_mut, &ps_mut, &e6b) { return 178u32; }
+    if e6b[2] != 0u32 || e6b.length != 6u32 { return 179u32; }
+    0u32
+}
+
+// Wave E (#10): synthetic PF_LOOP_INDUCT lo==2 marker fed into relational PF_ARITH_TRANSFER OP_I32_SUB -> PCHK_ERR_BAD_ARITH!
+fn run_case_forged_rel_arith_synthetic_lo2(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: a
+        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: b
+        OP_I32_SUB, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32            // 21: a - b
+    ];
+    let ft: Array<U32> = [
+        PFACT_REL_LE, 14u32, 7u32, 2u32, 1u32, 0u32,                 // synthetic lo==2!
+        PFACT_REL_LE, 21u32, 7u32, 0u32, 0u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_ARITH_TRANSFER, 1u32, 0u32, U32_MAX
+    ];
+    let empty: Array<U32> = [];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_ARITH { return 180u32; }
+    0u32
+}
+
+// Wave E (#11): PF_IMPORT_CALL_FACT enum sret_obj that is OP_PARAM or escaped via OP_OBJECT_SLICE -> PCHK_ERR_BAD_CALL!
+fn run_case_forged_import_call_enum_sret_alias(err: Words) -> U32 {
+    // Case A: sret_obj (row 14) is OP_PARAM instead of OP_OBJECT_ALLOC
+    let t_param: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,            // 7: arr
+        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, 16385u32,            // 14: aliased param sret!
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 21: 0
+        OP_ARG_LINK, 7u32, 35u32, 0u32, 0u32, 0u32, 0u32,            // 28
+        OP_ARG_LINK, 14u32, 0u32, 0u32, 0u32, 0u32, 0u32,            // 35
+        OP_CALL, 55u32, 28u32, 0u32, 0u32, 0u32, TY_VOID,            // 42
+        OP_OBJECT_LOAD, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32,       // 49
+        OP_I32_EQ, 49u32, 21u32, 0u32, 0u32, 0u32, TY_BOOL,          // 56
+        OP_BRANCH, 56u32, 70u32, 0u32, 0u32, 0u32, 84u32,            // 63
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 70
+        OP_OBJECT_LOAD, 14u32, 1u32, 0u32, 0u32, 0u32, TY_U32,       // 77
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32                 // 84
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 0u32, 4u32,
+        55u32, 1u32, PFACT_TAG_IDX_LT_LEN, 0u32, 1u32, 0u32, 0u32, PFACT_SCOPE_RETURN
+    ];
+    let ft: Array<U32> = [PFACT_IDX_LT_LEN, 77u32, 7u32, 70u32, 0u32, PFACT_SCOPE_ROW];
+    let pt: Array<U32> = [PF_IMPORT_CALL_FACT, 0u32, 42u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t_param, &pside, err) || err[0] != PCHK_ERR_BAD_CALL { return 181u32; }
+
+    // Case B: sret_obj is OP_OBJECT_ALLOC but escaped via OP_OBJECT_SLICE before payload load!
+    let t_esc: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,            // 7: arr
+        OP_OBJECT_ALLOC, 0u32, 2u32, 0u32, 0u32, 0u32, 16385u32,     // 14: alloc
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 21: 0
+        OP_ARG_LINK, 7u32, 35u32, 0u32, 0u32, 0u32, 0u32,            // 28
+        OP_ARG_LINK, 14u32, 0u32, 0u32, 0u32, 0u32, 0u32,            // 35
+        OP_CALL, 55u32, 28u32, 0u32, 0u32, 0u32, TY_VOID,            // 42
+        OP_OBJECT_SLICE, 14u32, 0u32, 0u32, 0u32, 0u32, 16385u32,    // 49: escapes sret_obj!
+        OP_OBJECT_LOAD, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32,       // 56
+        OP_I32_EQ, 56u32, 21u32, 0u32, 0u32, 0u32, TY_BOOL,          // 63
+        OP_BRANCH, 63u32, 77u32, 0u32, 0u32, 0u32, 91u32,            // 70
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 77
+        OP_OBJECT_LOAD, 14u32, 1u32, 0u32, 0u32, 0u32, TY_U32,       // 84
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32                 // 91
+    ];
+    let ft_esc: Array<U32> = [PFACT_IDX_LT_LEN, 84u32, 7u32, 77u32, 0u32, PFACT_SCOPE_ROW];
+    if proof_check_tape_bound(&pt, &ft_esc, 0u32, &t_esc, &pside, err) || err[0] != PCHK_ERR_BAD_CALL { return 182u32; }
+    0u32
+}
+
+// Wave E (#33): non-canonical OP_CONST(0x100, TY_U8) (canonical 0!) as divisor -> PCHK_ERR_BAD_ARITH!
+fn run_case_forged_rel_arith_noncanon_u8_div(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U8,               // 7: a
+        OP_CONST, 256u32, 0u32, 0u32, 0u32, 0u32, TY_U8,             // 14: non-canonical 0x100!
+        OP_I32_DIV_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U8           // 21: a / 0!
+    ];
+    let ft: Array<U32> = [PFACT_REL_LE, 21u32, 7u32, 0u32, 1u32, 0u32];
+    let pt: Array<U32> = [PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX];
+    let empty: Array<U32> = [];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_ARITH { return 183u32; }
+    0u32
+}
+
+// Wave E (#34): bogus PFACT_SCOPE_RETURN flag on PF_LOOP_INDUCT dst -> PCHK_ERR_BAD_INDUCT!
+fn run_case_forged_induct_scope_return_flag(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    mk_countup_loop_tape(&t, 0u32, 1u32, OP_I32_LT_U);
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        42u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 42u32, 7u32, 0u32,
+        OP_I32_LE_U, 49u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [
+        PFACT_REL_EQ, 42u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 42u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 42u32, 0u32, 2u32, 1u32, PFACT_SCOPE_RETURN
+    ];
+    let pt: Array<U32> = [
+        PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX,
+        PF_ARITH_TRANSFER, 1u32, U32_MAX, U32_MAX,
+        PF_LOOP_INDUCT, 2u32, 0u32, 1u32,
+        PF_DISCHARGE, 0u32, 2u32, U32_MAX
+    ];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_INDUCT { return 184u32; }
+    0u32
+}
+
 export fn main() -> U32 {
     let tape: Array<U32> = [];
     let c42 = mk_const_tape(&tape, 42u32);
@@ -2046,6 +2337,15 @@ export fn main() -> U32 {
     r = run_case_valid_and_forged_loop64_kcore(&err); if r != 0 { return r; }
     r = run_case_valid_and_forged_case_split_kcore(&err); if r != 0 { return r; }
     r = run_case_valid_and_forged_post_join_kcore(&err); if r != 0 { return r; }
+    r = run_case_forged_loop_external_reentry(&err); if r != 0 { return r; }
+    r = run_case_forged_post_join_wrong_arm_scope(&err); if r != 0 { return r; }
+    r = run_case_forged_loop_pre_header_arr_mut(&err); if r != 0 { return r; }
+    r = run_case_certify_excludes_kext_facts(); if r != 0 { return r; }
+    r = run_case_forged_arr_pre_float_and_mutated_host(); if r != 0 { return r; }
+    r = run_case_forged_rel_arith_synthetic_lo2(&err); if r != 0 { return r; }
+    r = run_case_forged_import_call_enum_sret_alias(&err); if r != 0 { return r; }
+    r = run_case_forged_rel_arith_noncanon_u8_div(&err); if r != 0 { return r; }
+    r = run_case_forged_induct_scope_return_flag(&err); if r != 0 { return r; }
     0u32
 }
 """
@@ -2064,7 +2364,7 @@ export fn main() -> U32 {
     ex = run([str(out_bin)], check=False)
     if ex.returncode != 0:
         raise RuntimeError(f"Adversarial TCB proof_check test failed with exit {ex.returncode}:\n{ex.stderr}")
-    print("  [ok] adversarial TCB forged-proof-tape tests passed (101/101 valid & forged tapes across all 17 PCHK_ERR_* codes verified)")
+    print("  [ok] adversarial TCB forged-proof-tape tests passed (110/110 valid & forged tapes across all 17 PCHK_ERR_* codes verified)")
 
 
 def check_positive_and_optimizer_parity(compiler: Path, dew_cli: Path, tmp: Path) -> None:
@@ -2238,7 +2538,7 @@ def check_negative_proofs(compiler: Path, tmp: Path) -> None:
     print(f"  [ok] negative proof cases passed ({len(cases)}/{len(cases)} exit 4 with expected diagnostics & counterexamples)")
 
 
-def check_prover_regressions(compiler: Path, tmp: Path) -> None:
+def check_prover_regressions(compiler: Path, dew_cli: Path, tmp: Path) -> None:
     """Verify soundness and precision regressions fixed while formally verifying self_host/."""
     pos = tmp / "prover_regressions_pos.dew"
     pos.write_text(
@@ -3536,7 +3836,40 @@ export fn main() -> U32 {
     if r_gr.returncode == 0:
         raise RuntimeError("`returns`/`requires` after `guard` must be rejected!")
 
-    print("  [ok] prover soundness & regression tests passed (signed I32, BMC requires/no-hang, let-spec, rem guard, diamond inv, JIT gas, R4, --prove-only)")
+    # Wave E (#4/#8): `assume` MUST NOT drive Pass D guard elision (`guard.zero` must remain intact!).
+    assume_passd = tmp / "wave_e_assume_no_elision.dew"
+    assume_passd.write_text(
+        "fn div_assume(a: U32, b: U32) -> U32 {\n"
+        "    assume b > 0u32\n"
+        "    a / b\n"
+        "}\n"
+        "export fn main() -> U32 { div_assume(10u32, 2u32) }\n"
+    )
+    ir_assume = run([str(dew_cli), "dump", "ir", "--guards", "--prove", str(assume_passd)], check=False)
+    if ir_assume.returncode != 0:
+        raise RuntimeError(f"wave_e_assume_no_elision failed to dump IR:\n{ir_assume.stderr}")
+    if "guard.zero" not in ir_assume.stdout:
+        raise RuntimeError(f"Wave E regression (#4/#8): `assume` unexpectedly elided div-by-zero guard:\n{ir_assume.stdout}")
+
+    # Wave E (#60): unsupported `by split` hint must fail closed cleanly at lowering time.
+    by_split_p = tmp / "wave_e_by_split.dew"
+    by_split_p.write_text(
+        "lemma bad_split(x: U32) { prove x == x; by split(x) }\n"
+        "export fn main() -> U32 { 0u32 }\n"
+    )
+    r_bs = subprocess.run(
+        [str(compiler), "--prove-only", str(by_split_p)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if r_bs.returncode == 0:
+        raise RuntimeError("Wave E regression (#60): unsupported `by split` must fail closed!")
+
+    print("  [ok] prover soundness & regression tests passed (signed I32, BMC requires/no-hang, let-spec, rem guard, diamond inv, JIT gas, R4, Wave E assume/split, --prove-only)")
 
 
 def _read_manifest(rel_path: str, prefix: str = "") -> list[str]:
@@ -3734,7 +4067,7 @@ def main() -> int:
             check_positive_and_optimizer_parity(compiler, dew_cli, tmp)
             check_flag_off_byte_identity(compiler, tmp)
             check_negative_proofs(compiler, tmp)
-            check_prover_regressions(compiler, tmp)
+            check_prover_regressions(compiler, dew_cli, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)
     print("All formal verification (`--prove`) checks passed.")
