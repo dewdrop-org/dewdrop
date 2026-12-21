@@ -120,13 +120,25 @@ fn find_symbol(module: Words, first: U32, stop: U32) -> U32 {
     let info = module_info(module);
     let lcap = module[info + MOD_INFO_LOCAL_SYM_CAP];
     if lcap != 0 {
-        let lbounds = module[info + MOD_INFO_LOCAL_SYM_HASHES] + (lcap << 1);
-        if first >= module[lbounds] && first <= module[lbounds + 1] {
-            let fid = source_file_of(module, first);
-            if fid != 0 {
-                let lslot = probe_local_symbol(module, fid, h64, tok);
-                if module[lslot] != 0 { return lslot; }
+        let lcache = module[info + MOD_INFO_LOCAL_SYM_HASHES] + (lcap << 1);
+        var fid = 0u32;
+        if first >= module[lcache] && first <= module[lcache + 1] {
+            fid = module[lcache + 2];
+        } else {
+            let raw_fid = source_file_of(module, first);
+            if raw_fid != 0 {
+                let ftab = module[info + MOD_INFO_SOURCE_FILES];
+                let foff = ftab + (raw_fid - 1) * 3;
+                let has_loc = ((module[lcache + 3 + (raw_fid >> 5)] >> (raw_fid & 31u32)) & 1u32) != 0u32;
+                fid = if has_loc { raw_fid } else { 0u32 };
+                module[lcache] = module[foff];
+                module[lcache + 1] = module[foff + 1];
+                module[lcache + 2] = fid;
             }
+        }
+        if fid != 0 {
+            let lslot = probe_local_symbol(module, fid, h64, tok);
+            if module[lslot] != 0 { return lslot; }
         }
     }
     find_symbol_hash(module, h64, tok)
@@ -4487,32 +4499,55 @@ fn finish_function(row: U32, module: Words, tape: Words, tail: U32, facts: U32, 
     0
 }
 
-fn branch_operand_dynamic_wide(tape: Words, row: U32) -> Bool {
+fn branch_operand_dynamic_wide(tape: Words, module: Words, row: U32) -> Bool {
     if row < TAPE_FIRST_ROW || row >= tape.length { return false; }
     let ty = tape[row + 6];
     if ty != TY_U32 && ty != TY_I32 && ty != TY_U64 && ty != TY_I64 { return false; }
     let op = tape[row];
-    op == OP_PARAM || op == OP_RUNTIME_CALL || op == OP_OBJECT_LOAD || op == OP_PHI
+    if op == OP_PARAM || op == OP_RUNTIME_CALL || op == OP_OBJECT_LOAD || op == OP_PHI { return true; }
+    if op == OP_CALL {
+        let callee = tape[row + 1];
+        return callee + MOD_FN_STATE < module.length && module[callee + MOD_FN_STATE] == MOD_FN_STATE_VARYING;
+    }
+    if op == OP_U32_LOW || op == OP_U32_HIGH {
+        let s = unalias(tape, tape[row + 1]);
+        if s >= TAPE_FIRST_ROW && s < tape.length {
+            let sop = tape[s];
+            return sop == OP_PARAM || sop == OP_RUNTIME_CALL || sop == OP_OBJECT_LOAD || sop == OP_PHI;
+        }
+    }
+    false
 }
 
-fn branch_cannot_fold_const(tape: Words, br: U32) -> Bool {
+fn branch_cannot_fold_const(tape: Words, module: Words, br: U32) -> Bool {
     let cond = unalias(tape, tape[br + 1]);
     if cond < TAPE_FIRST_ROW || cond >= tape.length { return false; }
     let cop = tape[cond];
     if cop == OP_I32_EQZ || cop == OP_I64_EQZ {
-        return branch_operand_dynamic_wide(tape, unalias(tape, tape[cond + 1]));
+        return branch_operand_dynamic_wide(tape, module, unalias(tape, tape[cond + 1]));
     }
     if (cop >= OP_I32_EQ && cop <= OP_I32_GE_U) || (cop >= OP_I64_EQ && cop <= OP_I64_GE_U) {
         let cl = unalias(tape, tape[cond + 1]);
         let cr = unalias(tape, tape[cond + 2]);
         if cl == cr { return false; }
-        let ld = branch_operand_dynamic_wide(tape, cl);
-        let rd = branch_operand_dynamic_wide(tape, cr);
-        if !ld && !rd { return false; }
-        if ld && rd { return true; }
-        if cop == OP_I32_EQ || cop == OP_I32_NE || cop == OP_I64_EQ || cop == OP_I64_NE {
-            return true;
+        let eq_ne = cop == OP_I32_EQ || cop == OP_I32_NE || cop == OP_I64_EQ || cop == OP_I64_NE;
+        let ld = branch_operand_dynamic_wide(tape, module, cl);
+        let rd = branch_operand_dynamic_wide(tape, module, cr);
+        if !ld && !rd {
+            if eq_ne && cl >= TAPE_FIRST_ROW && cl < tape.length && cr >= TAPE_FIRST_ROW && cr < tape.length &&
+                tape[cr] == OP_CONST && constant_bits_at(tape, cr) == 0u64 &&
+                (tape[cl] == OP_I32_AND || tape[cl] == OP_I64_AND) {
+                let al = unalias(tape, tape[cl + 1]);
+                let ar = unalias(tape, tape[cl + 2]);
+                if ar >= TAPE_FIRST_ROW && ar < tape.length && tape[ar] == OP_CONST && constant_bits_at(tape, ar) != 0u64 &&
+                    branch_operand_dynamic_wide(tape, module, al) {
+                    return true;
+                }
+            }
+            return false;
         }
+        if ld && rd { return true; }
+        if eq_ne { return true; }
         let other = if ld { cr } else { cl };
         if other >= TAPE_FIRST_ROW && other < tape.length && tape[other] == OP_CONST {
             let bits = constant_bits_at(tape, other);
@@ -4546,7 +4581,7 @@ fn has_non_inline_call(tape: Words, module: Words, entry_only: Bool, ret_owned_a
                     if entry_only { return false; }
                     all_live = false;
                 } else if op == OP_BRANCH {
-                    if !branch_cannot_fold_const(tape, at) {
+                    if !branch_cannot_fold_const(tape, module, at) {
                         if entry_only { return false; }
                         all_live = false;
                     }
@@ -5909,11 +5944,12 @@ fn index_symbols(module: Words, localities: Words, file_mod_buf: Words) -> U32 {
         append_zero_words(module, lcap);
         let lhashes = module.length;
         append_zero_words(module, lcap << 1);
-        let lbounds = module.length;
+        let lcache = module.length;
         module.push(U32_MAX);
         module.push(0u32);
-        let ftab_l = module[info_l + MOD_INFO_SOURCE_FILES];
+        module.push(0u32);
         let fcnt_l = module[info_l + MOD_INFO_SOURCE_FILE_COUNT];
+        append_zero_words(module, ((fcnt_l + 1u32) >> 5) + 1u32);
         module[info_l + MOD_INFO_LOCAL_SYM_TABLE] = ltable;
         module[info_l + MOD_INFO_LOCAL_SYM_CAP] = lcap;
         module[info_l + MOD_INFO_LOCAL_SYM_HASHES] = lhashes;
@@ -5923,10 +5959,8 @@ fn index_symbols(module: Words, localities: Words, file_mod_buf: Words) -> U32 {
             let fid = module[local_row_map + (row - 2) / MOD_FN_STRIDE];
             if !special_entry_function(module, row) && !is_ns && fid != 0 {
                 if fid <= fcnt_l {
-                    let fstart_l = module[ftab_l + (fid - 1) * 3];
-                    let fend_l = module[ftab_l + (fid - 1) * 3 + 1];
-                    if fstart_l < module[lbounds] { module[lbounds] = fstart_l; }
-                    if fend_l > module[lbounds + 1] { module[lbounds + 1] = fend_l; }
+                    let bslot = lcache + 3 + (fid >> 5);
+                    module[bslot] = module[bslot] | (1u32 << (fid & 31u32));
                 }
                 let first = module[row];
                 let stop = module[row + MOD_FN_NAME_END];
