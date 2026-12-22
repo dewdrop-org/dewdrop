@@ -6407,25 +6407,45 @@ fn native_uniq_const_add(uniq_amt: Words, uniq_ty: Words, a: U32, t: U32) -> U32
     idx
 }
 
+fn native_floor_log2_u32(v: U32) -> U32 {
+    returns(r => r <= 31u32)
+    var x = v;
+    var lg = 0u32;
+    while x > 1u32 && lg < 31u32 {
+        invariant lg <= 31u32
+        decreases 31u32 - lg
+        x = x >> 1u32;
+        lg = lg + 1u32;
+    }
+    lg
+}
+
 // Fast shared Tape IR algebraic peephole:
 // 1. Fold `OP_I32_NE(rebranded_bool, 0)` -> `bool`, `OP_I32_EQ(rebranded_int_cmp, 0)` -> inverted cmp.
 // 2. Strength-reduce `mul(x, 2^k)` -> `shl`, `div_u(x, 2^k)` -> `shr_u`, `rem_u(x, 2^k)` -> `and`,
-//    `div_s(x, 2^k)` -> shift+bias (exact C99/Dew trunc-toward-zero), and `mul(x, 1)` -> alias.
-fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
+//    `div_s/rem_s(x, 2^k)` -> shift+bias, `div/rem(x, 1)` -> alias/0, `mul(x, 1)` -> alias,
+//    and 32-bit signed/unsigned constant `div/rem` -> exact 64-bit magic multiply-shift.
+fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, prof: TargetProfile, dbg: Words) -> U32 {
     let end = tape.length;
     if end < 21u32 { return result_in; }
+    let pflags_sm = target_profile_flags(prof);
+    let backend_has_u32_div_u = (pflags_sm & TPROF_LICM_SIB_FREE_MUL) != 0u32 || target_profile_has_neon(prof);
+    let backend_has_u32_rem_u = (pflags_sm & TPROF_LICM_SIB_FREE_MUL) != 0u32;
     var changed = false;
     let need_sh_row: Array<U32> = [];
     let need_sh_amt: Array<U32> = [];
     let need_sh_ty: Array<U32> = [];
     let need_sh_lhs: Array<U32> = [];
-    let need_sh_kind: Array<U32> = []; // 0=MUL->SHL, 1=DIV_U->SHR_U, 2=REM_U->AND, 3=DIV_S->shift-bias
+    // 0=MUL->SHL, 1=DIV_U->SHR_U, 2=REM_U->AND, 3=DIV_S->shift-bias, 4=REM_S->pow2,
+    // 5=I32_DIV_S magic, 6=I32_REM_S magic, 7=I32_DIV_U magic1, 8=I32_REM_U magic1,
+    // 9=I32_DIV_U magic2, 10=I32_REM_U magic2
+    let need_sh_kind: Array<U32> = [];
 
     var has_match_table = false;
     let simp_low_m = (1u64 << u32_pair(OP_U32_LOW, 0)) | (1u64 << u32_pair(OP_MATCH_TABLE, 0));
     let simp_hi_m = (1u64 << 5u64) | (1u64 << 6u64) | (1u64 << 7u64) |
         (1u64 << 42u64) | (1u64 << 43u64) | (1u64 << 44u64) | (1u64 << 45u64) |
-        (1u64 << 46u64) | (1u64 << 48u64) | (1u64 << 52u64) |
+        (1u64 << 46u64) | (1u64 << 47u64) | (1u64 << 48u64) | (1u64 << 52u64) |
         (1u64 << 60u64) | (1u64 << 61u64) | (1u64 << 62u64) | (1u64 << 63u64);
     var sbatch = TAPE_FIRST_ROW;
     while sbatch < end {
@@ -6618,8 +6638,40 @@ fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
                     }
                 }
             }
+        } else if (op == OP_F64_DIV || op == OP_F32_DIV) && r != result_in {
+            let l = unalias(tape, tape[r + 1]);
+            let rr = unalias(tape, tape[r + 2]);
+            if l >= TAPE_FIRST_ROW && rr >= TAPE_FIRST_ROW && tape[rr] == OP_CONST {
+                if op == OP_F64_DIV && tape[r + 6] == TY_F64 {
+                    let lo_f = tape[rr + 1];
+                    let hi_f = tape[rr + 2];
+                    let exp_f = (hi_f >> 20u32) & 2047u32;
+                    let mant_hi = hi_f & 1048575u32;
+                    if lo_f == 0u32 && mant_hi == 0u32 && exp_f >= 2u32 && exp_f <= 2045u32 {
+                        let inv_hi = (hi_f & U32_SIGN_BIT) | ((2046u32 - exp_f) << 20u32);
+                        need_sh_row.push(r);
+                        need_sh_amt.push(inv_hi);
+                        need_sh_ty.push(TY_F64);
+                        need_sh_lhs.push(l);
+                        need_sh_kind.push(11u32);
+                    }
+                } else if op == OP_F32_DIV && tape[r + 6] == TY_F32 {
+                    let lo_f = tape[rr + 1];
+                    let exp_f = (lo_f >> 23u32) & 255u32;
+                    let mant_f = lo_f & 8388607u32;
+                    if mant_f == 0u32 && exp_f >= 2u32 && exp_f <= 253u32 {
+                        let inv_lo = (lo_f & U32_SIGN_BIT) | ((254u32 - exp_f) << 23u32);
+                        need_sh_row.push(r);
+                        need_sh_amt.push(inv_lo);
+                        need_sh_ty.push(TY_F32);
+                        need_sh_lhs.push(l);
+                        need_sh_kind.push(12u32);
+                    }
+                }
+            }
         } else if (op == OP_I32_DIV_S || op == OP_I64_DIV_S ||
             op == OP_I32_DIV_U || op == OP_I64_DIV_U ||
+            op == OP_I32_REM_S || op == OP_I64_REM_S ||
             op == OP_I32_REM_U || op == OP_I64_REM_U) && r != result_in {
             let ty = tape[r + 6];
             if native_licm_int_ty(ty) {
@@ -6627,21 +6679,61 @@ fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
                 let rr = unalias(tape, tape[r + 2]);
                 if l >= TAPE_FIRST_ROW && rr >= TAPE_FIRST_ROW && tape[rr] == OP_CONST {
                     var kc = constant_bits_at(tape, rr);
-                    let is64 = op == OP_I64_DIV_S || op == OP_I64_DIV_U || op == OP_I64_REM_U;
+                    let is64 = op == OP_I64_DIV_S || op == OP_I64_DIV_U || op == OP_I64_REM_S || op == OP_I64_REM_U;
                     if !is64 { kc = u32_pair(u32_low(kc), 0u32); }
-                    let sh = native_pow2_shift(kc);
-                    if sh != 0u32 {
-                        let is_s = op == OP_I32_DIV_S || op == OP_I64_DIV_S;
-                        let is_rem = op == OP_I32_REM_U || op == OP_I64_REM_U;
-                        let max_sh = if is_s { if is64 { 62u32 } else { 30u32 } }
-                            else if is_rem { 31u32 }
-                            else if is64 { 63u32 } else { 31u32 };
-                        if sh <= max_sh {
-                            need_sh_row.push(r);
-                            need_sh_amt.push(if is_rem { (1u32 << sh) - 1u32 } else { sh });
-                            need_sh_ty.push(ty);
-                            need_sh_lhs.push(l);
-                            need_sh_kind.push(if is_s { 3u32 } else if is_rem { 2u32 } else { 1u32 });
+                    let is_s = op == OP_I32_DIV_S || op == OP_I64_DIV_S || op == OP_I32_REM_S || op == OP_I64_REM_S;
+                    let is_rem = op == OP_I32_REM_S || op == OP_I64_REM_S || op == OP_I32_REM_U || op == OP_I64_REM_U;
+                    if kc == 1u64 {
+                        if is_rem {
+                            tape[r] = OP_CONST; tape[r + 1] = 0u32; tape[r + 2] = 0u32;
+                            tape[r + 3] = 0u32; tape[r + 4] = 0u32; tape[r + 5] = 0u32;
+                            changed = true;
+                        } else if tape[l + 6] == ty {
+                            tape[r] = OP_ALIAS; tape[r + 1] = l; tape[r + 2] = 0u32;
+                            tape[r + 3] = 0u32; tape[r + 4] = 0u32; tape[r + 5] = 0u32;
+                            tape[6] = tape[6] | 131072u32;
+                            changed = true;
+                        }
+                    } else {
+                        let sh = native_pow2_shift(kc);
+                        if sh != 0u32 {
+                            let max_sh = if is_s { if is64 { 62u32 } else { 30u32 } }
+                                else if is_rem { 31u32 }
+                                else if is64 { 63u32 } else { 31u32 };
+                            if sh <= max_sh {
+                                need_sh_row.push(r);
+                                need_sh_amt.push(if is_rem && !is_s { (1u32 << sh) - 1u32 } else { sh });
+                                need_sh_ty.push(ty);
+                                need_sh_lhs.push(l);
+                                need_sh_kind.push(if is_s { if is_rem { 4u32 } else { 3u32 } } else if is_rem { 2u32 } else { 1u32 });
+                            }
+                        } else if !is64 && (ty == TY_I32 || ty == TY_U32) {
+                            let d = u32_low(kc);
+                            if is_s && d >= 3u32 && d <= 1073741823u32 {
+                                need_sh_row.push(r);
+                                need_sh_amt.push(d);
+                                need_sh_ty.push(ty);
+                                need_sh_lhs.push(l);
+                                need_sh_kind.push(if is_rem { 6u32 } else { 5u32 });
+                            } else if !is_s && d >= 3u32 && d <= 2147483647u32 &&
+                                !(if is_rem { backend_has_u32_rem_u } else { backend_has_u32_div_u }) {
+                                let k = native_floor_log2_u32(d);
+                                let sh64 = u32_pair(32u32 + k, 0u32);
+                                let p64 = 1u64 << sh64;
+                                let d64 = u32_pair(d, 0u32);
+                                let m64 = (p64 + d64 - 1u64) / d64;
+                                let r_err = m64 * d64 - p64;
+                                let fast1 = r_err <= (1u64 << u32_pair(k, 0u32));
+                                need_sh_row.push(r);
+                                need_sh_amt.push(d);
+                                need_sh_ty.push(ty);
+                                need_sh_lhs.push(l);
+                                need_sh_kind.push(if fast1 {
+                                    if is_rem { 8u32 } else { 7u32 }
+                                } else {
+                                    if is_rem { 10u32 } else { 9u32 }
+                                });
+                            }
                         }
                     }
                 }
@@ -6663,19 +6755,21 @@ fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
 
     if need_sh_row.length == 0u32 || has_match_table { return result; }
 
-    // Deduplicate needed shift/mask constants and emit them right after OP_PARAM prefix in block 0.
+    // Deduplicate needed shift/mask/magic constants and emit them right after OP_PARAM prefix in block 0.
     let uniq_amt: Array<U32> = [];
     let uniq_ty: Array<U32> = [];
     let need_uid: Array<U32> = [];
     let need_uid_sign: Array<U32> = [];
     let need_uid_bias: Array<U32> = [];
+    let need_uid_aux: Array<U32> = [];
+    let need_uid_one: Array<U32> = [];
     var ni = 0u32;
     while ni < need_sh_row.length {
         let a = need_sh_amt[ni];
         let t = need_sh_ty[ni];
         let kd = need_sh_kind[ni];
         need_uid.push(native_uniq_const_add(&uniq_amt, &uniq_ty, a, t));
-        if kd == 3u32 {
+        if kd == 3u32 || kd == 4u32 {
             let is64 = native_licm_wide_int_ty(t);
             let sbit = if is64 { 63u32 } else { 31u32 };
             need_uid_sign.push(native_uniq_const_add(&uniq_amt, &uniq_ty, sbit, t));
@@ -6685,9 +6779,40 @@ fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
             } else {
                 need_uid_bias.push(0u32);
             }
+            need_uid_aux.push(0u32);
+            need_uid_one.push(0u32);
+        } else if kd == 5u32 || kd == 6u32 {
+            let s = native_floor_log2_u32(a);
+            let sh = 32u32 + s;
+            let m = u32_low(((1u64 << u32_pair(sh, 0u32)) / u32_pair(a, 0u32)) + 1u64);
+            need_uid_sign.push(native_uniq_const_add(&uniq_amt, &uniq_ty, m, TY_I64));
+            need_uid_bias.push(native_uniq_const_add(&uniq_amt, &uniq_ty, sh, TY_I64));
+            need_uid_aux.push(native_uniq_const_add(&uniq_amt, &uniq_ty, 31u32, t));
+            need_uid_one.push(0u32);
+        } else if kd == 7u32 || kd == 8u32 {
+            let k = native_floor_log2_u32(a);
+            let sh = 32u32 + k;
+            let p64 = 1u64 << u32_pair(sh, 0u32);
+            let d64 = u32_pair(a, 0u32);
+            let m = u32_low((p64 + d64 - 1u64) / d64);
+            need_uid_sign.push(native_uniq_const_add(&uniq_amt, &uniq_ty, m, TY_U64));
+            need_uid_bias.push(native_uniq_const_add(&uniq_amt, &uniq_ty, sh, TY_U64));
+            need_uid_aux.push(0u32);
+            need_uid_one.push(0u32);
+        } else if kd == 9u32 || kd == 10u32 {
+            let k = native_floor_log2_u32(a);
+            let p2 = 1u64 << u32_pair(33u32 + k, 0u32);
+            let d64 = u32_pair(a, 0u32);
+            let m2 = u32_low(((p2 + d64 - 1u64) / d64) - 4294967296u64);
+            need_uid_sign.push(native_uniq_const_add(&uniq_amt, &uniq_ty, m2, TY_U64));
+            need_uid_bias.push(native_uniq_const_add(&uniq_amt, &uniq_ty, 32u32, TY_U64));
+            need_uid_aux.push(native_uniq_const_add(&uniq_amt, &uniq_ty, k, t));
+            need_uid_one.push(native_uniq_const_add(&uniq_amt, &uniq_ty, 1u32, t));
         } else {
             need_uid_sign.push(0u32);
             need_uid_bias.push(0u32);
+            need_uid_aux.push(0u32);
+            need_uid_one.push(0u32);
         }
         ni = ni + 1u32;
     }
@@ -6727,8 +6852,13 @@ fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
             while ui < uniq_amt.length {
                 let cr = out.length;
                 out.push(OP_CONST);
-                out.push(uniq_amt[ui]);
-                out.push(0u32);
+                if uniq_ty[ui] == TY_F64 {
+                    out.push(0u32);
+                    out.push(uniq_amt[ui]);
+                } else {
+                    out.push(uniq_amt[ui]);
+                    out.push(0u32);
+                }
                 out.push(0u32);
                 out.push(0u32);
                 out.push(0u32);
@@ -6743,13 +6873,16 @@ fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
         if nptr < need_sh_row.length && need_sh_row[nptr] == r {
             let kd = need_sh_kind[nptr];
             let rty = tape[r + 6];
-            if kd == 3u32 {
-                let is64 = op == OP_I64_DIV_S;
+            if kd == 3u32 || kd == 4u32 {
+                let is64 = op == OP_I64_DIV_S || op == OP_I64_REM_S;
                 let op_shru = if is64 { OP_I64_SHR_U } else { OP_I32_SHR_U };
                 let op_shrs = if is64 { OP_I64_SHR_S } else { OP_I32_SHR_S };
                 let op_add = if is64 { OP_I64_ADD } else { OP_I32_ADD };
+                let op_shl = if is64 { OP_I64_SHL } else { OP_I32_SHL };
+                let op_sub = if is64 { OP_I64_SUB } else { OP_I32_SUB };
                 let c_sign = uniq_row[need_uid_sign[nptr]];
                 let c_k = uniq_row[need_uid[nptr]];
+                var q_r = 0u32;
                 if need_sh_amt[nptr] == 1u32 {
                     let t0 = out.length;
                     out.push(op_shru); out.push(need_sh_lhs[nptr]); out.push(c_sign);
@@ -6759,11 +6892,10 @@ fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
                     out.push(op_add); out.push(need_sh_lhs[nptr]); out.push(t0);
                     out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
                     is_orig.push(2u32);
-                    let res_r = out.length;
+                    q_r = out.length;
                     out.push(op_shrs); out.push(t1); out.push(c_k);
                     out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
                     is_orig.push(0u32);
-                    remap[row_index(r)] = res_r;
                 } else {
                     let c_bias = uniq_row[need_uid_bias[nptr]];
                     let s0 = out.length;
@@ -6778,11 +6910,126 @@ fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
                     out.push(op_add); out.push(need_sh_lhs[nptr]); out.push(b0);
                     out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
                     is_orig.push(2u32);
-                    let res_r = out.length;
+                    q_r = out.length;
                     out.push(op_shrs); out.push(t1); out.push(c_k);
                     out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
                     is_orig.push(0u32);
-                    remap[row_index(r)] = res_r;
+                }
+                if kd == 4u32 {
+                    let qsh = out.length;
+                    out.push(op_shl); out.push(q_r); out.push(c_k);
+                    out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                    is_orig.push(0u32);
+                    let rem_r = out.length;
+                    out.push(op_sub); out.push(need_sh_lhs[nptr]); out.push(qsh);
+                    out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                    is_orig.push(2u32);
+                    remap[row_index(r)] = rem_r;
+                } else {
+                    remap[row_index(r)] = q_r;
+                }
+                nptr = nptr + 1u32;
+                r = r + TAPE_STRIDE;
+                continue;
+            }
+            if kd == 5u32 || kd == 6u32 {
+                let c_d = uniq_row[need_uid[nptr]];
+                let c_m64 = uniq_row[need_uid_sign[nptr]];
+                let c_sh64 = uniq_row[need_uid_bias[nptr]];
+                let c_31 = uniq_row[need_uid_aux[nptr]];
+                let ext = out.length;
+                out.push(OP_I64_EXTEND_I32_S); out.push(need_sh_lhs[nptr]); out.push(0u32);
+                out.push(0u32); out.push(0u32); out.push(0u32); out.push(TY_I64);
+                is_orig.push(2u32);
+                let prod = out.length;
+                out.push(OP_I64_MUL); out.push(ext); out.push(c_m64);
+                out.push(0u32); out.push(0u32); out.push(0u32); out.push(TY_I64);
+                is_orig.push(0u32);
+                let t64 = out.length;
+                out.push(OP_I64_SHR_S); out.push(prod); out.push(c_sh64);
+                out.push(0u32); out.push(0u32); out.push(0u32); out.push(TY_I64);
+                is_orig.push(0u32);
+                let t32 = out.length;
+                out.push(OP_U32_LOW); out.push(t64); out.push(0u32);
+                out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                is_orig.push(0u32);
+                let sgn = out.length;
+                out.push(OP_I32_SHR_U); out.push(need_sh_lhs[nptr]); out.push(c_31);
+                out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                is_orig.push(2u32);
+                let q_r = out.length;
+                out.push(OP_I32_ADD); out.push(t32); out.push(sgn);
+                out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                is_orig.push(0u32);
+                if kd == 6u32 {
+                    let qd = out.length;
+                    out.push(OP_I32_MUL); out.push(q_r); out.push(c_d);
+                    out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                    is_orig.push(0u32);
+                    let rem_r = out.length;
+                    out.push(OP_I32_SUB); out.push(need_sh_lhs[nptr]); out.push(qd);
+                    out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                    is_orig.push(2u32);
+                    remap[row_index(r)] = rem_r;
+                } else {
+                    remap[row_index(r)] = q_r;
+                }
+                nptr = nptr + 1u32;
+                r = r + TAPE_STRIDE;
+                continue;
+            }
+            if kd >= 7u32 && kd <= 10u32 {
+                let c_d = uniq_row[need_uid[nptr]];
+                let c_m64 = uniq_row[need_uid_sign[nptr]];
+                let c_sh64 = uniq_row[need_uid_bias[nptr]];
+                let ext = out.length;
+                out.push(OP_I64_EXTEND_I32_U); out.push(need_sh_lhs[nptr]); out.push(0u32);
+                out.push(0u32); out.push(0u32); out.push(0u32); out.push(TY_U64);
+                is_orig.push(2u32);
+                let prod = out.length;
+                out.push(OP_I64_MUL); out.push(ext); out.push(c_m64);
+                out.push(0u32); out.push(0u32); out.push(0u32); out.push(TY_U64);
+                is_orig.push(0u32);
+                let t64 = out.length;
+                out.push(OP_I64_SHR_U); out.push(prod); out.push(c_sh64);
+                out.push(0u32); out.push(0u32); out.push(0u32); out.push(TY_U64);
+                is_orig.push(0u32);
+                var q_r = out.length;
+                out.push(OP_U32_LOW); out.push(t64); out.push(0u32);
+                out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                is_orig.push(0u32);
+                if kd == 9u32 || kd == 10u32 {
+                    let c_k = uniq_row[need_uid_aux[nptr]];
+                    let c_1 = uniq_row[need_uid_one[nptr]];
+                    let diff_r = out.length;
+                    out.push(OP_I32_SUB); out.push(need_sh_lhs[nptr]); out.push(q_r);
+                    out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                    is_orig.push(2u32);
+                    let half_r = out.length;
+                    out.push(OP_I32_SHR_U); out.push(diff_r); out.push(c_1);
+                    out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                    is_orig.push(0u32);
+                    let sum_r = out.length;
+                    out.push(OP_I32_ADD); out.push(q_r); out.push(half_r);
+                    out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                    is_orig.push(0u32);
+                    q_r = out.length;
+                    out.push(OP_I32_SHR_U); out.push(sum_r); out.push(c_k);
+                    out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                    is_orig.push(0u32);
+                }
+                if kd == 8u32 || kd == 10u32 {
+                    let qd = out.length;
+                    out.push(OP_I32_MUL); out.push(q_r); out.push(c_d);
+                    out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                    is_orig.push(0u32);
+                    let rem_r = out.length;
+                    out.push(OP_I32_SUB); out.push(need_sh_lhs[nptr]); out.push(qd);
+                    out.push(0u32); out.push(0u32); out.push(0u32); out.push(rty);
+                    is_orig.push(2u32);
+                    remap[row_index(r)] = rem_r;
+                } else {
+                    remap[row_index(r)] = q_r;
                 }
                 nptr = nptr + 1u32;
                 r = r + TAPE_STRIDE;
@@ -6792,6 +7039,10 @@ fn native_simplify_cmp_and_mul(tape: Words, result_in: U32, dbg: Words) -> U32 {
                 if op == OP_I64_MUL { OP_I64_SHL } else { OP_I32_SHL }
             } else if kd == 1u32 {
                 if op == OP_I64_DIV_U { OP_I64_SHR_U } else { OP_I32_SHR_U }
+            } else if kd == 11u32 {
+                OP_F64_MUL
+            } else if kd == 12u32 {
+                OP_F32_MUL
             } else {
                 if op == OP_I64_REM_U { OP_I64_AND } else { OP_I32_AND }
             };
@@ -8205,6 +8456,214 @@ fn native_fold_vec_shifts(tape: Words) -> Unit {
     }
 }
 
+// Eliminate loop-invariant pass-through OP_PHI nodes whose incoming OP_EDGE_MOVEs
+// supply only self (`p`) and a single strictly preceding value `v` of matching type.
+// Unlocks LICM and vec_loop_plan vectorization on nested loops across all targets.
+fn native_elim_invariant_phis(tape: Words, result_in: U32) -> U32 {
+    let end = tape.length;
+    if (tape[6] & TAPE_FLAG_CONTROL) == 0u32 || end < 49u32 { return result_in; }
+    let n_rows = row_index(end);
+    if n_rows < 2u32 { return result_in; }
+    let phi_val_buf: Array<U32> = [];
+    let phi_val = &phi_val_buf;
+    let phi_bad_buf: Array<U32> = [];
+    let phi_bad = &phi_bad_buf;
+    let phi_mcnt_buf: Array<U32> = [];
+    let phi_mcnt = &phi_mcnt_buf;
+    let phi_self_buf: Array<U32> = [];
+    let phi_self = &phi_self_buf;
+    let blk_ecnt_buf: Array<U32> = [];
+    let blk_ecnt = &blk_ecnt_buf;
+    let blk_bad_buf: Array<U32> = [];
+    let blk_bad = &blk_bad_buf;
+    let elim_buf: Array<U32> = [];
+    let elim = &elim_buf;
+    append_zero_words(phi_val, n_rows);
+    append_zero_words(phi_bad, n_rows);
+    append_zero_words(phi_mcnt, n_rows);
+    append_zero_words(phi_self, n_rows);
+    append_zero_words(blk_ecnt, n_rows);
+    append_zero_words(blk_bad, n_rows);
+    append_zero_words(elim, n_rows);
+
+    // Count incoming OP_EDGE predecessors per OP_BLOCK and flag blocks with
+    // non-edge predecessors (OP_BRANCH / fallthrough / OP_MATCH_TABLE).
+    var has_phi = false;
+    var r = TAPE_FIRST_ROW;
+    while end - r >= TAPE_STRIDE {
+        invariant r <= end
+        decreases end - r
+        let op = tape[r];
+        if op == OP_MATCH_TABLE { return result_in; }
+        if op == OP_PHI {
+            has_phi = true;
+        } else if op == OP_BLOCK {
+            if r > TAPE_FIRST_ROW {
+                let prev = native_prev_real_op(tape, r);
+                if prev != OP_BRANCH && prev != OP_EDGE && prev != OP_RETURN &&
+                    prev != OP_UNREACHABLE && prev != OP_TRAP && prev != OP_MATCH_TABLE {
+                    let bi = row_index(r);
+                    if bi < n_rows { blk_bad[bi] = 1u32; }
+                }
+            }
+        } else if op == OP_BRANCH {
+            let yt = tape[r + 2];
+            let nt = tape[r + 6];
+            if yt >= TAPE_FIRST_ROW && yt < end {
+                let yi = row_index(yt);
+                if yi < n_rows { blk_bad[yi] = 1u32; }
+            }
+            if nt >= TAPE_FIRST_ROW && nt < end {
+                let ni = row_index(nt);
+                if ni < n_rows { blk_bad[ni] = 1u32; }
+            }
+        } else if op == OP_EDGE {
+            let et = tape[r + 2];
+            if et >= TAPE_FIRST_ROW && et < end {
+                let ei = row_index(et);
+                if ei < n_rows {
+                    blk_ecnt[ei] = blk_ecnt[ei] + 1u32;
+                    if tape[r + 6] != 0u32 || (tape[r + 5] & U32_BIT30) != 0u32 { blk_bad[ei] = 1u32; }
+                }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if !has_phi { return result_in; }
+
+    var result = result_in;
+    var pass = 0u32;
+    while pass < 6u32 {
+        invariant pass <= 6u32
+        decreases 6u32 - pass
+        var zi = 0u32;
+        while zi < n_rows {
+            invariant zi <= n_rows
+            decreases n_rows - zi
+            phi_val[zi] = 0u32;
+            phi_bad[zi] = 0u32;
+            phi_mcnt[zi] = 0u32;
+            phi_self[zi] = 0u32;
+            elim[zi] = 0u32;
+            zi = zi + 1u32;
+        }
+        r = TAPE_FIRST_ROW;
+        while end - r >= TAPE_STRIDE {
+            invariant r <= end
+            decreases end - r
+            if tape[r] == OP_EDGE {
+                let et = tape[r + 2];
+                let ephi = tape[r + 6];
+                if ephi >= TAPE_FIRST_ROW && ephi < end {
+                    let epi = row_index(ephi);
+                    if epi < n_rows { phi_bad[epi] = 1u32; }
+                }
+                var mv = tape[r + 3];
+                var guard_lim = n_rows;
+                while mv != 0u32 && guard_lim > 0u32 {
+                    decreases guard_lim
+                    guard_lim = guard_lim - 1u32;
+                    if mv < TAPE_FIRST_ROW || end - mv < TAPE_STRIDE || tape[mv] != OP_EDGE_MOVE { break; }
+                    let dst = tape[mv + 6];
+                    if dst >= TAPE_FIRST_ROW && end - dst >= TAPE_STRIDE && tape[dst] == OP_PHI {
+                        let di = row_index(dst);
+                        if di < n_rows {
+                            if tape[dst + 2] != et {
+                                phi_bad[di] = 1u32;
+                            } else {
+                                phi_mcnt[di] = phi_mcnt[di] + 1u32;
+                                let src = unalias(tape, tape[mv + 1]);
+                                if src == dst {
+                                    phi_self[di] = 1u32;
+                                } else if phi_bad[di] == 0u32 {
+                                    if phi_val[di] == 0u32 { phi_val[di] = src; }
+                                    else if phi_val[di] != src { phi_bad[di] = 1u32; }
+                                }
+                            }
+                        }
+                    }
+                    mv = tape[mv + 2];
+                }
+            }
+            r = r + TAPE_STRIDE;
+        }
+        var any_elim = false;
+        r = TAPE_FIRST_ROW;
+        while end - r >= TAPE_STRIDE {
+            invariant r <= end
+            decreases end - r
+            if tape[r] == OP_PHI && r != result {
+                let pi = row_index(r);
+                let owner = tape[r + 2];
+                if pi < n_rows && phi_bad[pi] == 0u32 && phi_self[pi] != 0u32 && phi_val[pi] != 0u32 &&
+                    owner >= TAPE_FIRST_ROW && end - owner >= TAPE_STRIDE && tape[owner] == OP_BLOCK {
+                    let oi = row_index(owner);
+                    let v = unalias(tape, phi_val[pi]);
+                    if oi < n_rows && blk_bad[oi] == 0u32 && blk_ecnt[oi] != 0u32 &&
+                        phi_mcnt[pi] == blk_ecnt[oi] &&
+                        v >= TAPE_FIRST_ROW && v < owner && end - v >= TAPE_STRIDE &&
+                        tape[v] != OP_TOMBSTONE && tape[v + 6] == tape[r + 6] {
+                        elim[pi] = 1u32;
+                        tape[r] = OP_ALIAS;
+                        tape[r + 1] = v;
+                        tape[r + 2] = 0u32;
+                        tape[r + 3] = 0u32;
+                        tape[r + 4] = 0u32;
+                        tape[r + 5] = 0u32;
+                        tape[6] = tape[6] | 131072u32;
+                        any_elim = true;
+                    }
+                }
+            }
+            r = r + TAPE_STRIDE;
+        }
+        if !any_elim { break; }
+        // Unlink and tombstone OP_EDGE_MOVEs targeting eliminated OP_PHIs,
+        // preserving both forward (`tape[e+3]`, `tape[mv+2]`) and backward (`tape[e+5]`, `tape[mv+3]`) links.
+        r = TAPE_FIRST_ROW;
+        while end - r >= TAPE_STRIDE {
+            invariant r <= end
+            decreases end - r
+            if tape[r] == OP_EDGE && (tape[r + 5] & U32_BIT30) == 0u32 {
+                var head = 0u32;
+                var tail = 0u32;
+                var mv = tape[r + 3];
+                var guard_lim = n_rows;
+                while mv != 0u32 && guard_lim > 0u32 {
+                    decreases guard_lim
+                    guard_lim = guard_lim - 1u32;
+                    if mv < TAPE_FIRST_ROW || end - mv < TAPE_STRIDE || tape[mv] != OP_EDGE_MOVE { break; }
+                    let nxt = tape[mv + 2];
+                    let dst = tape[mv + 6];
+                    let di = if dst >= TAPE_FIRST_ROW && dst < end { row_index(dst) } else { n_rows };
+                    if di < n_rows && elim[di] != 0u32 {
+                        tape_tombstone_row(tape, mv);
+                    } else {
+                        tape[mv + 2] = 0u32;
+                        tape[mv + 3] = tail;
+                        if head == 0u32 { head = mv; } else { tape[tail + 2] = mv; }
+                        tail = mv;
+                    }
+                    mv = nxt;
+                }
+                tape[r + 3] = head;
+                tape[r + 5] = tail;
+            }
+            r = r + TAPE_STRIDE;
+        }
+        r = TAPE_FIRST_ROW;
+        while end - r >= TAPE_STRIDE {
+            invariant r <= end
+            decreases end - r
+            canonicalize_operand_aliases(tape, r, tape[r]);
+            r = r + TAPE_STRIDE;
+        }
+        if result >= TAPE_FIRST_ROW && result < end { result = unalias(tape, result); }
+        pass = pass + 1u32;
+    }
+    result
+}
+
 fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, module: Words, fn_row: U32, dbg: Words) -> U32 {
     var result = result_in;
     let pflags = target_profile_flags(prof);
@@ -8220,7 +8679,7 @@ fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, modu
         native_alias_int_reinterprets(tape, result);
         if each_pass && !verify_ir_pass(tape, module, fn_row, result, VERIFY_PASS_ALIAS_REINTERP) { return 0; }
     }
-    result = native_simplify_cmp_and_mul(tape, result, dbg);
+    result = native_simplify_cmp_and_mul(tape, result, prof, dbg);
     native_fold_vec_shifts(tape);
     if each_pass && !verify_ir_pass(tape, module, fn_row, result, VERIFY_PASS_MID_END) { return 0; }
     if (pflags & TPROF_IFCONV) != 0 {
@@ -8238,11 +8697,15 @@ fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, modu
         if each_pass && !verify_ir_pass(tape, module, fn_row, result, VERIFY_PASS_ELIDE_MASKS) { return 0; }
     }
     if (pflags & TPROF_RUN_LICM) != 0 {
+        result = native_elim_invariant_phis(tape, result);
         result = native_hoist_struct_fields(tape, module, result, dbg);
         result = native_hoist_object_loads(tape, module, result, dbg);
         let unroll_len0 = tape.length;
         result = native_unroll_small_const_loops(tape, result, prof, dbg);
         if tape.length != unroll_len0 {
+            mem2reg_fold_consts(tape, true);
+            result = native_promote_allocas(tape, module, result, dbg);
+            result = native_mem_local_opt(tape, result);
             native_local_pure_cse(tape, result);
         }
         if each_pass && !verify_ir_pass(tape, module, fn_row, result, VERIFY_PASS_MID_END) { return 0; }
