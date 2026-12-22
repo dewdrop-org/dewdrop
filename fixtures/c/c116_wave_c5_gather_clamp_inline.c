@@ -118,12 +118,60 @@ static int test_minmax_boundaries(void) {
     return fails;
 }
 
+static inline uint32_t c5_rotr32(uint32_t x, unsigned n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+#define C5_SHA_RND(a,b,c,d,e,f,g,h,ki,wi) do { \
+    uint32_t S1 = c5_rotr32(e, 6) ^ c5_rotr32(e, 11) ^ c5_rotr32(e, 25); \
+    uint32_t ch = g ^ (e & (f ^ g)); \
+    uint32_t t1 = h + S1 + ch + (ki) + (wi); \
+    uint32_t S0 = c5_rotr32(a, 2) ^ c5_rotr32(a, 13) ^ c5_rotr32(a, 22); \
+    uint32_t maj = (a & b) | (c & (a | b)); \
+    d += t1; \
+    h = t1 + S0 + maj; \
+} while (0)
+
+#define C5_SHA_SCHED(w, idx) (w[(idx) & 15] = w[(idx) & 15] + \
+    (c5_rotr32(w[((idx) + 1) & 15], 7) ^ c5_rotr32(w[((idx) + 1) & 15], 18) ^ (w[((idx) + 1) & 15] >> 3)) + \
+    w[((idx) + 9) & 15] + \
+    (c5_rotr32(w[((idx) + 14) & 15], 17) ^ c5_rotr32(w[((idx) + 14) & 15], 19) ^ (w[((idx) + 14) & 15] >> 10)))
+
+static const uint32_t g_c5_k[24] = {
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau
+};
+
+// Regression test: folded OP_I32_OR rotate reading a stack-homed OP_MEM_LOAD under high
+// register pressure after fallthrough-edge collapsing (tape_folded_pat_src rotate spill bug).
+static uint64_t __attribute__((noinline)) folded_rotate_spill_stress(int n) {
+    uint32_t w[16];
+    for (int i = 0; i < 16; i++) w[i] = (uint32_t)(i * 0x1234567u + 1u);
+    uint32_t a = 1u, b = 2u, c = 3u, d = 4u, e = 5u, f0 = 6u, g = 7u, h = 8u;
+    for (int i = 16; i < n; i += 8) {
+        C5_SHA_RND(a,b,c,d,e,f0,g,h, g_c5_k[i+0], C5_SHA_SCHED(w, i+0));
+        C5_SHA_RND(h,a,b,c,d,e,f0,g, g_c5_k[i+1], C5_SHA_SCHED(w, i+1));
+        C5_SHA_RND(g,h,a,b,c,d,e,f0, g_c5_k[i+2], C5_SHA_SCHED(w, i+2));
+        C5_SHA_RND(f0,g,h,a,b,c,d,e, g_c5_k[i+3], C5_SHA_SCHED(w, i+3));
+        C5_SHA_RND(e,f0,g,h,a,b,c,d, g_c5_k[i+4], C5_SHA_SCHED(w, i+4));
+    }
+    return (((uint64_t)a << 32) | b) ^ (((uint64_t)c << 32) | h) ^ (((uint64_t)w[0] << 32) | w[15]);
+}
+
+static int test_folded_rotate_spill(void) {
+    volatile int n = 24;
+    uint64_t got = folded_rotate_spill_stress(n);
+    return got == 7410828890925412455ull ? 0 : 1;
+}
+
 int main(void) {
     int f1 = test_gather_and_licm();
     int f2 = test_gather_midloop_bailout();
     int f3 = test_minmax_boundaries();
-    if (f1 != 0 || f2 != 0 || f3 != 0) {
-        printf("FAIL f1=%d f2=%d f3=%d\n", f1, f2, f3);
+    int f4 = test_folded_rotate_spill();
+    if (f1 != 0 || f2 != 0 || f3 != 0 || f4 != 0) {
+        printf("FAIL f1=%d f2=%d f3=%d f4=%d\n", f1, f2, f3, f4);
         return 1;
     }
     printf("OK c116\n");
