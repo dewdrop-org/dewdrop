@@ -2988,10 +2988,26 @@ fn x86_hoist_straightline_entry_slots(
             }
         }
     }
+    // Find the end of the function entry block (first OP_BLOCK/OP_BRANCH/OP_EDGE/OP_RETURN after entry)
+    // so entry-block OP_OBJECT_LOAD(OP_PARAM) handles (e.g. `self.links` in LruCache) are known to
+    // dominate all subsequent uses in the function.
+    var entry_blk_end = entry;
+    var eb_scan = entry + 7;
+    while eb_scan < end {
+        let ebop = tape[eb_scan];
+        if ebop == OP_BLOCK || ebop == OP_BRANCH || ebop == OP_EDGE || ebop == OP_RETURN {
+            entry_blk_end = eb_scan;
+            break;
+        }
+        eb_scan = eb_scan + 7;
+    }
     let rt_mask = 1u64 << u32_pair(OP_RUNTIME_CALL, 0);
-    // Find all unhoisted SVC_ARRAY/VIEW GET/SET/LEN on OP_PARAM handles.
+    // Find all unhoisted SVC_ARRAY/VIEW GET/SET/LEN on OP_PARAM or entry-block
+    // OP_OBJECT_LOAD(OP_PARAM) / SVC_REF_GET32(OP_PARAM) handles.
     let cand_buf: Array<U32> = [];
-    let cands = &cand_buf; // stride 3: [handle, is_view, count]
+    let cands = &cand_buf; // stride 4: [handle, key_pf, total_count, safe_ro_count]
+    let ref_off_buf: Array<U32> = [0];
+    let ref_off = &ref_off_buf;
     var ai_chk = 0u32;
     let alen = actions.length;
     var batch = entry;
@@ -3013,15 +3029,30 @@ fn x86_hoist_straightline_entry_slots(
                         while ai_chk < alen && actions[ai_chk] < row { ai_chk = ai_chk + 3; }
                         if !(ai_chk < alen && actions[ai_chk] == row) {
                             let h = unalias(tape, tape[tape[row + 2] + 1]);
-                            if h >= 7 && h < entry && tape[h] == OP_PARAM && x86_has_home(tape, h) {
+                            let h_is_param = h >= 7 && h < entry && tape[h] == OP_PARAM;
+                            let h_is_obj_field = !h_is_param && !is_view && h > entry && h < entry_blk_end &&
+                                tape[h] == OP_OBJECT_LOAD &&
+                                unalias(tape, tape[h + 1]) >= 7 && unalias(tape, tape[h + 1]) < entry &&
+                                tape[unalias(tape, tape[h + 1])] == OP_PARAM;
+                            let h_is_ref_field = !h_is_param && !h_is_obj_field && !is_view &&
+                                h > entry && h < entry_blk_end &&
+                                tape[h] == OP_RUNTIME_CALL && (tape[h + 1] & RUNTIME_SVC_MASK) == SVC_REF_GET32 &&
+                                x86_ref_struct_param_off(tape, h, ref_off) >= 7;
+                            let h_is_entry_field = h_is_obj_field || h_is_ref_field;
+                            if (h_is_param || h_is_entry_field) && x86_has_home(tape, h) {
                                 let key_pf = (if is_view { PROBE_VIEW_BIT } else { 0u32 }) |
                                     (if is_wide_s { PROBE_RO_U64 } else { PROBE_RO_U32 });
+                                let in_ro = if row < safe_ro_limit && (!h_is_entry_field || row > h) { 1u32 } else { 0u32 };
                                 var ci = 0u32;
                                 while ci < cands.length && !(cands[ci] == h && cands[ci + 1] == key_pf) {
-                                    ci = ci + 3;
+                                    ci = ci + 4;
                                 }
-                                if ci < cands.length { cands[ci + 2] = cands[ci + 2] + 1; }
-                                else { cands.push(h); cands.push(key_pf); cands.push(1); }
+                                if ci < cands.length {
+                                    cands[ci + 2] = cands[ci + 2] + 1;
+                                    cands[ci + 3] = cands[ci + 3] + in_ro;
+                                } else {
+                                    cands.push(h); cands.push(key_pf); cands.push(1); cands.push(in_ro);
+                                }
                             }
                         }
                     }
@@ -3034,6 +3065,7 @@ fn x86_hoist_straightline_entry_slots(
     }
     if cands.length == 0 { return next_home_in; }
     var next_h = next_home_in;
+    var added_new = 0u32;
     let hpi_buf: Array<U32> = [];
     let hpi = &hpi_buf; // stride 4: [handle, key_pf, pi, max_row]
     var ci = 0u32;
@@ -3042,17 +3074,32 @@ fn x86_hoist_straightline_entry_slots(
         let key_pf = cands[ci + 1];
         let want_pf = key_pf & PROBE_VIEW_BIT;
         let want_ro = key_pf;
+        let probe_at = if h < entry { entry } else { h };
         var pi_ro = probes.length;
+        var pi_ro_later = probes.length;
         var pi_rw = probes.length;
         var pi = 0u32;
         while pi < probes.length {
-            if (probes[pi] == entry || probes[pi] == end) && probes[pi + 1] == h {
-                if probes[pi + 2] == want_ro && pi_ro == probes.length { pi_ro = pi; }
-                else if probes[pi + 2] == want_pf && pi_rw == probes.length { pi_rw = pi; }
+            if probes[pi + 1] == h {
+                if probes[pi] == probe_at || (h < entry && probes[pi] == end) {
+                    if probes[pi + 2] == want_ro && pi_ro == probes.length { pi_ro = pi; }
+                    else if probes[pi + 2] == want_pf && pi_rw == probes.length { pi_rw = pi; }
+                } else if probes[pi] > probe_at && probes[pi] < safe_ro_limit &&
+                    probes[pi + 5] <= safe_ro_limit && probes[pi + 2] == want_ro &&
+                    pi_ro_later == probes.length {
+                    pi_ro_later = pi;
+                }
             }
             pi = pi + PROBE_STRIDE;
         }
-        if pi_ro < probes.length && safe_ro_limit > entry {
+        if pi_ro == probes.length && pi_ro_later < probes.length &&
+            cands[ci + 3] >= 1u32 && safe_ro_limit > probe_at {
+            // Promote an existing loop RO probe in (probe_at, safe_ro_limit) to probe_at
+            // so pre-loop and post-loop accesses before safe_ro_limit share the single probe.
+            probes[pi_ro_later] = probe_at;
+            pi_ro = pi_ro_later;
+        }
+        if pi_ro < probes.length && safe_ro_limit > probe_at {
             // Do not extend an entry RO probe past an unrelated later loop (avoids extra
             // register pressure inside subsequent loops while still attaching outer accesses
             // within or immediately after the probe's own loop span).
@@ -3094,8 +3141,21 @@ fn x86_hoist_straightline_entry_slots(
         } else if pi_rw < probes.length {
             if probes[pi_rw + 5] < end { probes[pi_rw + 5] = end; }
             hpi.push(h); hpi.push(key_pf); hpi.push(pi_rw); hpi.push(end);
+        } else if cands[ci + 3] >= 2u32 && safe_ro_limit > probe_at && added_new < 5u32 &&
+            probes.length + PROBE_STRIDE <= MAX_PROBES_WORDS {
+            // Create a fresh entry/entry-block RO probe for non-loop accesses before safe_ro_limit.
+            let new_pi = probes.length;
+            probes.push(probe_at);
+            probes.push(h);
+            probes.push(want_ro);
+            probes.push(next_h);
+            probes.push(next_h + 1);
+            probes.push(safe_ro_limit);
+            next_h = next_h + 2;
+            added_new = added_new + 1;
+            hpi.push(h); hpi.push(key_pf); hpi.push(new_pi); hpi.push(safe_ro_limit);
         }
-        ci = ci + 3;
+        ci = ci + 4;
     }
     if hpi.length == 0 { return next_h; }
     let merged_buf: Array<U32> = [];
@@ -3131,12 +3191,13 @@ fn x86_hoist_straightline_entry_slots(
                             (if is_wide_m { PROBE_RO_U64 } else { PROBE_RO_U32 });
                         var hi = 0u32;
                         while hi < hpi.length && !(hpi[hi] == h && hpi[hi + 1] == key_m) { hi = hi + 4; }
-                        if hi < hpi.length && row < hpi[hi + 3] {
+                        if hi < hpi.length && row < hpi[hi + 3] && row > probes[hpi[hi + 2]] {
                             let use_pi = hpi[hi + 2];
                             if probes[use_pi + 5] < row { probes[use_pi + 5] = row; }
+                            let len_elide = if svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 { U32_SIGN_BIT } else { 0u32 };
                             merged.push(row);
                             merged.push(use_pi);
-                            merged.push(0);
+                            merged.push(len_elide);
                         }
                     }
                 }
