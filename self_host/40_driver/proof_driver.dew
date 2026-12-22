@@ -3638,14 +3638,24 @@ local fn pdrv_same_linear_or_dom(tape: Words, prev_anchor: U32, cur_anchor: U32)
     true
 }
 
+local struct PdrvSeedBufs {
+    pside: Words;
+    verified_proves: Words;
+    p_abs: Words;
+    p_rels: Words;
+    param_rows: Words;
+}
+
 local fn pdrv_seed_verified_proves_at(
-    pside: Words,
-    verified_proves: Words,
+    tape: Words,
     cur_anchor_blk: U64,
-    p_abs: Words,
-    p_rels: Words,
-    param_rows: Words
+    bufs: PdrvSeedBufs
 ) -> Unit {
+    let pside = bufs.pside;
+    let verified_proves = bufs.verified_proves;
+    let p_abs = bufs.p_abs;
+    let p_rels = bufs.p_rels;
+    let param_rows = bufs.param_rows;
     let cur_anchor = u32_low(cur_anchor_blk);
     let cur_blk = u32_high(cur_anchor_blk);
     let vlen = verified_proves.length;
@@ -3656,7 +3666,8 @@ local fn pdrv_seed_verified_proves_at(
         let prec = verified_proves[vi];
         let panch = verified_proves[vi + 1u32];
         let pblk = verified_proves[vi + 2u32];
-        if panch <= cur_anchor && (pblk == U32_MAX || (cur_blk != U32_MAX && pblk == cur_blk)) {
+        if panch <= cur_anchor && (pblk == U32_MAX || (cur_blk != U32_MAX && pblk == cur_blk)) &&
+            (!pdrv_mini_reads_mem(pside, prec) || !pdrv_tape_has_mut_between(tape, panch, cur_anchor)) {
             pabs_seed_mini_predicate(pside, prec, p_abs, p_rels, param_rows);
         }
         vi = vi + 3u32;
@@ -7199,7 +7210,8 @@ local fn pdrv_mini_reads_mem(pside: Words, rec: U32) -> Bool {
         decreases mlen - off
         let op = pside[mbase + off];
         if op == OP_RUNTIME_CALL || op == OP_OBJECT_LOAD || op == OP_DEFERRED_LOAD ||
-            op == OP_BYTES_LEN || op == OP_MEM_LOAD || op == OP_PROOF_BEGIN {
+            op == OP_BYTES_LEN || op == OP_MEM_LOAD || op == OP_PROOF_BEGIN ||
+            op == OP_SEQ_FROM_ARRAY {
             return true;
         }
         off = off + TAPE_STRIDE;
@@ -7518,6 +7530,1363 @@ local fn pdrv_try_inst_forall_hyps(
     false
 }
 
+// Phase 5: proof-only math types & proof-producing tactic dispatch helpers.
+
+local fn pdrv_mini_has_math_op(pside: Words, rec: U32) -> Bool {
+    let plen = pside.length;
+    if plen < PSIDE_HDR_WORDS || rec > plen || plen - rec < PSIDE_REC_STRIDE { return false; }
+    let mbase = rec + PSIDE_REC_STRIDE;
+    let mlen = pside[rec + 6u32];
+    if mlen > plen - mbase { return false; }
+    var off = 0u32;
+    while off <= mlen && mlen - off >= TAPE_STRIDE {
+        invariant off <= mlen
+        decreases mlen - off
+        let op = pside[mbase + off];
+        if op >= OP_MATH_FIRST && op <= OP_MATH_LAST { return true; }
+        off = off + TAPE_STRIDE;
+    }
+    false
+}
+
+local fn pdrv_fn_has_math_params(tape: Words) -> Bool {
+    let tlen = tape.length;
+    if tlen < TAPE_FIRST_ROW { return false; }
+    var r = TAPE_FIRST_ROW;
+    while tlen - r >= TAPE_STRIDE {
+        invariant r <= tlen
+        decreases tlen - r
+        let op = tape[r];
+        if (op == OP_PARAM || op == OP_PARAM_U8) && proof_is_math_type(tape[r + 6u32]) {
+            return true;
+        }
+        r = r + TAPE_STRIDE;
+    }
+    false
+}
+
+local fn pdrv_is_tactic_hint_kind(ob_k: U32) -> Bool {
+    returns(ok => !ok || ob_k == POB_BY_LINEAR || ob_k == POB_BY_RING || ob_k == POB_BY_BITVEC || ob_k == POB_BY_SIMP)
+    ob_k == POB_BY_LINEAR || ob_k == POB_BY_RING || ob_k == POB_BY_BITVEC || ob_k == POB_BY_SIMP
+}
+
+local fn pdrv_find_tactic_hint(tac_bindings: Words, target_rec: U32, out_hint: Words) -> U32 {
+    if out_hint.length >= 1u32 { out_hint[0] = U32_MAX; }
+    let blen = tac_bindings.length;
+    var i = 0u32;
+    while blen - i >= 3u32 {
+        invariant i <= blen
+        decreases blen - i
+        if tac_bindings[i] == target_rec {
+            if out_hint.length >= 1u32 { out_hint[0] = tac_bindings[i + 2u32]; }
+            return tac_bindings[i + 1u32];
+        }
+        i = i + 3u32;
+    }
+    0u32
+}
+
+local fn pdrv_push_unique_word(out: Words, v: U32) -> Unit {
+    let olen = out.length;
+    var i = 0u32;
+    while i < olen {
+        invariant i <= olen
+        decreases olen - i
+        if out[i] == v { return; }
+        i = i + 1u32;
+    }
+    out.push(v);
+}
+
+local fn pdrv_collect_tactic_hyps(
+    tape: Words,
+    pside: Words,
+    verified_proves: Words,
+    cur_anchor_blk: U64,
+    extra_simp_rec: U32,
+    out_hyps: Words
+) -> Unit {
+    reset_words(out_hyps, 0u32);
+    let cur_anchor = u32_low(cur_anchor_blk);
+    let cur_blk = u32_high(cur_anchor_blk);
+    let plen = pside.length;
+    if plen >= PSIDE_HDR_WORDS {
+        var r = PSIDE_HDR_WORDS;
+        while r <= plen && plen - r >= PSIDE_REC_STRIDE {
+            let ml = pside[r + 6u32];
+            let mb = r + PSIDE_REC_STRIDE;
+            if ml > plen - mb { break; }
+            if pside[r + 1u32] == POB_REQUIRES &&
+                (!pdrv_mini_reads_mem(pside, r) || !pdrv_tape_has_mut_between(tape, TAPE_FIRST_ROW, cur_anchor)) {
+                pdrv_push_unique_word(out_hyps, r);
+            }
+            r = mb + ml;
+        }
+    }
+    let vlen = verified_proves.length;
+    var vi = 0u32;
+    while vi <= vlen && vlen - vi >= 3u32 {
+        invariant vi <= vlen
+        decreases vlen - vi
+        let prec = verified_proves[vi];
+        let panch = verified_proves[vi + 1u32];
+        let pblk = verified_proves[vi + 2u32];
+        if panch <= cur_anchor && (pblk == U32_MAX || (cur_blk != U32_MAX && pblk == cur_blk)) &&
+            (!pdrv_mini_reads_mem(pside, prec) || !pdrv_tape_has_mut_between(tape, panch, cur_anchor)) {
+            pdrv_push_unique_word(out_hyps, prec);
+        }
+        vi = vi + 3u32;
+    }
+    if extra_simp_rec != U32_MAX && extra_simp_rec <= plen && plen - extra_simp_rec >= PSIDE_REC_STRIDE {
+        let sbase = extra_simp_rec + PSIDE_REC_STRIDE;
+        let slen = pside[extra_simp_rec + 6u32];
+        if slen >= 2u32 && slen <= plen - sbase {
+            var si = 0u32;
+            while slen - si >= 2u32 {
+                invariant si <= slen
+                decreases slen - si
+                let w0 = pside[sbase + si];
+                let w1 = pside[sbase + si + 1u32];
+                if w0 != 0u32 {
+                    var vi2 = 0u32;
+                    while vi2 <= vlen && vlen - vi2 >= 3u32 {
+                        invariant vi2 <= vlen
+                        decreases vlen - vi2
+                        let vp_rec = verified_proves[vi2];
+                        let vp_anc = verified_proves[vi2 + 1u32];
+                        let vp_blk = verified_proves[vi2 + 2u32];
+                        if vp_rec <= plen && plen - vp_rec >= PSIDE_REC_STRIDE &&
+                            pside[vp_rec + 2u32] == w0 && pside[vp_rec + 3u32] == w1 &&
+                            vp_anc <= cur_anchor && (vp_blk == U32_MAX || (cur_blk != U32_MAX && vp_blk == cur_blk)) &&
+                            (!pdrv_mini_reads_mem(pside, vp_rec) || !pdrv_tape_has_mut_between(tape, vp_anc, cur_anchor)) {
+                            pdrv_push_unique_word(out_hyps, vp_rec);
+                        }
+                        vi2 = vi2 + 3u32;
+                    }
+                    if plen >= PSIDE_HDR_WORDS {
+                        var rr = PSIDE_HDR_WORDS;
+                        while rr <= plen && plen - rr >= PSIDE_REC_STRIDE {
+                            let rml = pside[rr + 6u32];
+                            let rmb = rr + PSIDE_REC_STRIDE;
+                            if rml > plen - rmb { break; }
+                            if pside[rr + 1u32] == POB_REQUIRES &&
+                                pside[rr + 2u32] == w0 && pside[rr + 3u32] == w1 &&
+                                (!pdrv_mini_reads_mem(pside, rr) || !pdrv_tape_has_mut_between(tape, TAPE_FIRST_ROW, cur_anchor)) {
+                                pdrv_push_unique_word(out_hyps, rr);
+                            }
+                            rr = rmb + rml;
+                        }
+                    }
+                }
+                si = si + 2u32;
+            }
+        }
+    }
+}
+
+local fn pdrv_pack_pr_hyps(out_buf: Words, pr: Words, hyps: Words) -> Unit {
+    reset_words(out_buf, 0u32);
+    let pr_len = pr.length;
+    let hy_len = hyps.length;
+    out_buf.push(pr_len);
+    out_buf.push(hy_len);
+    var i = 0u32;
+    while i < pr_len {
+        invariant i <= pr_len
+        decreases pr_len - i
+        out_buf.push(pr[i]);
+        i = i + 1u32;
+    }
+    var j = 0u32;
+    while j < hy_len {
+        invariant j <= hy_len
+        decreases hy_len - j
+        out_buf.push(hyps[j]);
+        j = j + 1u32;
+    }
+}
+
+local fn pdrv_run_tactic_kind(
+    hint_kind: U32,
+    pside: Words,
+    rec: U32,
+    p_abs: Words,
+    p_rels: Words,
+    pr_and_hyps: Words
+) -> U32 {
+    returns(v => v <= PVERDICT_REFUTED)
+    if pr_and_hyps.length < 2u32 { return PVERDICT_UNDECIDED; }
+    let pr_len = pr_and_hyps[0];
+    let hy_len = pr_and_hyps[1];
+    let rem = pr_and_hyps.length - 2u32;
+    if pr_len > rem || hy_len > rem - pr_len { return PVERDICT_UNDECIDED; }
+    let pr: Array<U32> = [];
+    let hyps: Array<U32> = [];
+    let _ = copy_code_words(&pr, 0u32, pr_and_hyps, 2u32, pr_len);
+    let _ = copy_code_words(&hyps, 0u32, pr_and_hyps, 2u32 + pr_len, hy_len);
+    if hint_kind == POB_BY_LINEAR {
+        return ptac_prove_linear(pside, rec, p_abs, p_rels, &pr, &hyps);
+    }
+    if hint_kind == POB_BY_RING {
+        return ptac_prove_ring(pside, rec, &pr, &hyps);
+    }
+    if hint_kind == POB_BY_BITVEC {
+        return ptac_prove_bitvec(pside, rec, p_abs, &pr, &hyps);
+    }
+    if hint_kind == POB_BY_SIMP {
+        return ptac_prove_simp(pside, rec, p_abs, p_rels, &pr, &hyps);
+    }
+    let mv = ptac_prove_math_coll(pside, rec, p_abs, p_rels, &pr, &hyps);
+    if mv == PVERDICT_PROVEN { return PVERDICT_PROVEN; }
+    let lv = ptac_prove_linear(pside, rec, p_abs, p_rels, &pr, &hyps);
+    if lv == PVERDICT_PROVEN { return PVERDICT_PROVEN; }
+    if mv == PVERDICT_REFUTED || lv == PVERDICT_REFUTED { PVERDICT_REFUTED } else { PVERDICT_UNDECIDED }
+}
+
+local fn pdrv_verify_returns_with_tactic(
+    tape: Words,
+    tail_rec: U64,
+    pside: Words,
+    abs_buf: Words,
+    rels: Words,
+    ctx: Words
+) -> U32 {
+    if ctx.length < 3u32 { return PVERDICT_UNDECIDED; }
+    let hint_kind = ctx[0];
+    let pr_len = ctx[1];
+    let hy_len = ctx[2];
+    let rem = ctx.length - 3u32;
+    if pr_len > rem || hy_len > rem - pr_len { return PVERDICT_UNDECIDED; }
+    let tail_ret = u32_low(tail_rec);
+    let rec = u32_high(tail_rec);
+    let pr_local: Array<U32> = [];
+    let hyps: Array<U32> = [];
+    let _ = copy_code_words(&pr_local, 0u32, ctx, 3u32, pr_len);
+    let _ = copy_code_words(&hyps, 0u32, ctx, 3u32 + pr_len, hy_len);
+    while pr_local.length <= PSIDE_RET_BINDER_ORD { pr_local.push(0u32); }
+    let r_abs: Array<U32> = [];
+    let r_rels: Array<U32> = [];
+    let pr_hyps: Array<U32> = [];
+    var saw_any = false;
+    var row = TAPE_FIRST_ROW;
+    let tlen = tape.length;
+    if tlen < TAPE_FIRST_ROW { return PVERDICT_UNDECIDED; }
+    while row <= tlen && tlen - row >= TAPE_STRIDE {
+        invariant row <= tlen
+        decreases tlen - row
+        if tape[row] == OP_RETURN {
+            saw_any = true;
+            let rval = tape[row + 1u32];
+            pind_copy_words(&r_abs, abs_buf);
+            pind_copy_words(&r_rels, rels);
+            pind_purge_mutated_len_rels(tape, TAPE_FIRST_ROW, row, &r_rels, 0u32);
+            pind_refine_for_row(tape, TAPE_FIRST_ROW, row, &r_abs, &r_rels);
+            pabs_propagate_range(tape, &r_abs, &r_rels, TAPE_FIRST_ROW, row);
+            if rval >= TAPE_FIRST_ROW && rval < tlen {
+                let r_owner = pabs_array_len_owner(tape, rval);
+                if r_owner != 0u32 && !pabs_arr_mutated_in_range(tape, rval, row, r_owner, false) {
+                    pabs_rel_add(&r_rels, PFACT_REL_EQ, rval, PABS_LEN_KEY_BIT | r_owner, 0u32);
+                }
+            }
+            pdrv_seed_old_snaps(tape, row, pside, rec, &r_rels);
+            pr_local[PSIDE_RET_BINDER_ORD] = rval;
+            pdrv_pack_pr_hyps(&pr_hyps, &pr_local, &hyps);
+            let tv = pdrv_run_tactic_kind(hint_kind, pside, rec, &r_abs, &r_rels, &pr_hyps);
+            if tv != PVERDICT_PROVEN { return tv; }
+        }
+        row = row + TAPE_STRIDE;
+    }
+    if tail_ret >= TAPE_FIRST_ROW && tail_ret < tlen {
+        saw_any = true;
+        let ref_site = tlen - TAPE_STRIDE;
+        pind_copy_words(&r_abs, abs_buf);
+        pind_copy_words(&r_rels, rels);
+        pind_purge_mutated_len_rels(tape, TAPE_FIRST_ROW, tlen, &r_rels, 0u32);
+        pind_refine_for_row(tape, TAPE_FIRST_ROW, ref_site, &r_abs, &r_rels);
+        pabs_propagate_range(tape, &r_abs, &r_rels, TAPE_FIRST_ROW, tlen);
+        let r_owner = pabs_array_len_owner(tape, tail_ret);
+        if r_owner != 0u32 && !pabs_arr_mutated_in_range(tape, tail_ret, tlen, r_owner, false) {
+            pabs_rel_add(&r_rels, PFACT_REL_EQ, tail_ret, PABS_LEN_KEY_BIT | r_owner, 0u32);
+        }
+        pdrv_seed_old_snaps(tape, tlen, pside, rec, &r_rels);
+        pr_local[PSIDE_RET_BINDER_ORD] = tail_ret;
+        pdrv_pack_pr_hyps(&pr_hyps, &pr_local, &hyps);
+        let tv = pdrv_run_tactic_kind(hint_kind, pside, rec, &r_abs, &r_rels, &pr_hyps);
+        if tv != PVERDICT_PROVEN { return tv; }
+    }
+    if !saw_any { PVERDICT_UNDECIDED } else { PVERDICT_PROVEN }
+}
+
+local fn pdrv_math_measure_well_founded(
+    tape: Words,
+    pside: Words,
+    dec_rec: U32,
+    param_rows: Words,
+    abs_buf: Words
+) -> Bool {
+    let plen = pside.length;
+    if plen < PSIDE_REC_STRIDE || dec_rec > plen || plen - dec_rec < PSIDE_REC_STRIDE { return false; }
+    let dmbase = dec_rec + PSIDE_REC_STRIDE;
+    let dmlen = pside[dec_rec + 6u32];
+    if dmlen > plen - dmbase { return false; }
+    let dm_pair = u32_pair(dmbase, dmlen);
+    var m_enc = pside[dec_rec + 4u32];
+    var uw = 0u32;
+    while uw < 4u32 && (m_enc & PSIDE_LOCAL_TAG) != 0u32 {
+        invariant uw <= 4u32
+        decreases 4u32 - uw
+        let mo = m_enc & PSIDE_VAL_MASK;
+        if mo > dmlen || dmlen - mo < TAPE_STRIDE || (mo % TAPE_STRIDE) != 0u32 { break; }
+        let mop = pside[dmbase + mo];
+        if mop != OP_ALIAS && mop != OP_BOOL_PROOF && mop != OP_REBRAND { break; }
+        m_enc = pside[dmbase + mo + 1u32];
+        uw = uw + 1u32;
+    }
+    let m_tag = m_enc & PSIDE_TAG_MASK;
+    if m_tag == PSIDE_PARAM_TAG {
+        let p_ord = m_enc & PSIDE_VAL_MASK;
+        if p_ord >= param_rows.length { return false; }
+        let p_row = param_rows[p_ord];
+        if p_row < TAPE_FIRST_ROW || p_row >= tape.length || tape.length - p_row < TAPE_STRIDE { return false; }
+        return tape[p_row + 6u32] == TY_MATH_NAT;
+    }
+    if m_tag == PSIDE_LOCAL_TAG {
+        let mo = m_enc & PSIDE_VAL_MASK;
+        if mo > dmlen || dmlen - mo < TAPE_STRIDE || (mo % TAPE_STRIDE) != 0u32 { return false; }
+        let mop = pside[dmbase + mo];
+        let mty = pside[dmbase + mo + 6u32];
+        if mty == TY_MATH_NAT || mop == OP_SEQ_LEN { return true; }
+        if mop == OP_MATH_CONST && pside[dmbase + mo + 3u32] == 0u32 { return true; }
+        if (mop == OP_PARAM || mop == OP_PARAM_U8) {
+            let p_ord = pside[dmbase + mo + 1u32];
+            if p_ord < param_rows.length {
+                let p_row = param_rows[p_ord];
+                if p_row >= TAPE_FIRST_ROW && p_row < tape.length && tape.length - p_row >= TAPE_STRIDE {
+                    return tape[p_row + 6u32] == TY_MATH_NAT;
+                }
+            }
+        }
+    }
+    let _ = dm_pair;
+    let _ = abs_buf;
+    false
+}
+
+local fn pdrv_check_math_decreases_call(
+    tape: Words,
+    pside: Words,
+    call_info: Words,
+    p_abs: Words,
+    p_rels: Words,
+    hyps: Words
+) -> Bool {
+    if call_info.length < 196u32 { return false; }
+    let dec_ord = pdrv_single_dec_param_ord(pside);
+    if dec_ord == U32_MAX || dec_ord >= 64u32 { return false; }
+    let p_row = call_info[4u32 + dec_ord];
+    if p_row < TAPE_FIRST_ROW || p_row >= tape.length || tape.length - p_row < TAPE_STRIDE { return false; }
+    let p_ty = tape[p_row + 6u32];
+    if p_ty != TY_MATH_NAT && p_ty != TY_MATH_INT { return false; }
+    let call_mb = call_info[1];
+    let call_ml = call_info[2];
+    let plen = pside.length;
+    if call_mb > plen || call_ml > plen - call_mb { return false; }
+    var arg_enc = call_info[132u32 + dec_ord];
+    var uw = 0u32;
+    while uw < 4u32 && (arg_enc & PSIDE_LOCAL_TAG) != 0u32 {
+        invariant uw <= 4u32
+        decreases 4u32 - uw
+        let ao = arg_enc & PSIDE_VAL_MASK;
+        if ao > call_ml || call_ml - ao < TAPE_STRIDE || (ao % TAPE_STRIDE) != 0u32 { return false; }
+        let aop = pside[call_mb + ao];
+        if aop != OP_ALIAS && aop != OP_BOOL_PROOF && aop != OP_REBRAND { break; }
+        arg_enc = pside[call_mb + ao + 1u32];
+        uw = uw + 1u32;
+    }
+    if (arg_enc & PSIDE_LOCAL_TAG) == 0u32 { return false; }
+    let ao = arg_enc & PSIDE_VAL_MASK;
+    if ao > call_ml || call_ml - ao < TAPE_STRIDE || (ao % TAPE_STRIDE) != 0u32 { return false; }
+    let aop = pside[call_mb + ao];
+    let lhs = pside[call_mb + ao + 1u32];
+    let rhs = pside[call_mb + ao + 2u32];
+    if aop != OP_MATH_SUB && aop != OP_MATH_ADD { return false; }
+    var lhs_ord = U32_MAX;
+    if (lhs & PSIDE_TAG_MASK) == PSIDE_PARAM_TAG {
+        lhs_ord = lhs & PSIDE_VAL_MASK;
+    } else if (lhs & PSIDE_LOCAL_TAG) != 0u32 {
+        let lo = lhs & PSIDE_VAL_MASK;
+        if lo <= call_ml && call_ml - lo >= TAPE_STRIDE && (lo % TAPE_STRIDE) == 0u32 &&
+            (pside[call_mb + lo] == OP_PARAM || pside[call_mb + lo] == OP_PARAM_U8) {
+            lhs_ord = pside[call_mb + lo + 1u32];
+        }
+    }
+    if lhs_ord != dec_ord { return false; }
+    if (rhs & PSIDE_LOCAL_TAG) == 0u32 { return false; }
+    let ro = rhs & PSIDE_VAL_MASK;
+    if ro > call_ml || call_ml - ro < TAPE_STRIDE || (ro % TAPE_STRIDE) != 0u32 { return false; }
+    let rop = pside[call_mb + ro];
+    var mag_lo = 0u32;
+    var mag_hi = 0u32;
+    var is_pos_step = false;
+    if rop == OP_MATH_CONST {
+        let rsign = pside[call_mb + ro + 3u32];
+        mag_lo = pside[call_mb + ro + 1u32];
+        mag_hi = pside[call_mb + ro + 2u32];
+        if rsign <= 1u32 && (mag_lo != 0u32 || mag_hi != 0u32) &&
+            ((aop == OP_MATH_SUB && rsign == 0u32) || (aop == OP_MATH_ADD && rsign == 1u32)) {
+            is_pos_step = true;
+        }
+    } else if rop == OP_MATH_FROM_INT && aop == OP_MATH_SUB {
+        let inner = pside[call_mb + ro + 1u32];
+        if (inner & PSIDE_LOCAL_TAG) != 0u32 {
+            let io = inner & PSIDE_VAL_MASK;
+            if io <= call_ml && call_ml - io >= TAPE_STRIDE && (io % TAPE_STRIDE) == 0u32 &&
+                pside[call_mb + io] == OP_CONST {
+                let ity = pside[call_mb + io + 6u32];
+                let raw64 = u32_pair(pside[call_mb + io + 1u32], pside[call_mb + io + 2u32]);
+                if ity == TY_U8 || ity == TY_U16 || ity == TY_U32 ||
+                    ity == TY_USIZE32 || ity == TY_U64 || ity == TY_USIZE64 {
+                    if raw64 > 0u64 && pside[call_mb + io + 2u32] == 0u32 {
+                        mag_lo = pside[call_mb + io + 1u32];
+                        is_pos_step = true;
+                    } else {
+                        is_pos_step = false;
+                    }
+                } else if ity == TY_I8 || ity == TY_I16 || ity == TY_I32 ||
+                    ity == TY_ISIZE32 || ity == TY_I64 || ity == TY_ISIZE64 {
+                    let sx = eval_sign_extend_64(eval_kind_from_ty(ity), raw64);
+                    if sx > 0u64 && sx < PABS_SIGN64 && u32_high(sx) == 0u32 {
+                        mag_lo = u32_low(sx);
+                        is_pos_step = true;
+                    } else {
+                        is_pos_step = false;
+                    }
+                } else {
+                    is_pos_step = false;
+                }
+            }
+        }
+    }
+    if !is_pos_step { return false; }
+    // Prove `param >= mag` so `param - mag` is strictly smaller AND remains non-negative (`>= 0`).
+    // Append the synthetic record to a copy of `pside` so every offset in `hyps` stays valid!
+    let pr: Array<U32> = [];
+    var pi = 0u32;
+    while pi < 64u32 {
+        invariant pi <= 64u32
+        decreases 64u32 - pi
+        pr.push(call_info[4u32 + pi]);
+        pi = pi + 1u32;
+    }
+    let syn: Array<U32> = [];
+    let _ = copy_code_words(&syn, 0u32, pside, 0u32, plen);
+    let syn_rec = syn.length;
+    syn.push(0u32); syn.push(POB_PROVE); syn.push(0u32); syn.push(0u32);
+    syn.push(PSIDE_LOCAL_TAG | 14u32); syn.push(0u32); syn.push(21u32); syn.push(0u32);
+    syn.push(OP_PARAM); syn.push(dec_ord); syn.push(0u32); syn.push(0u32); syn.push(0u32); syn.push(0u32); syn.push(p_ty);
+    syn.push(OP_MATH_CONST); syn.push(mag_lo); syn.push(mag_hi); syn.push(0u32); syn.push(0u32); syn.push(0u32); syn.push(TY_MATH_INT);
+    syn.push(OP_MATH_GE); syn.push(PSIDE_LOCAL_TAG); syn.push(PSIDE_LOCAL_TAG | 7u32); syn.push(0u32); syn.push(0u32); syn.push(0u32); syn.push(TY_BOOL);
+    let ok_ge = ptac_prove_linear(&syn, syn_rec, p_abs, p_rels, &pr, hyps) == PVERDICT_PROVEN;
+    ok_ge
+}
+
+local fn pdrv_inv_hdr_only_edge_entries(tape: Words, hdr: U32) -> Bool {
+    returns(ok => !ok || hdr >= TAPE_FIRST_ROW)
+    let tlen = tape.length;
+    if hdr < TAPE_FIRST_ROW || hdr > tlen || tlen - hdr < TAPE_STRIDE ||
+        (hdr % TAPE_STRIDE) != 0u32 || tape[hdr] != OP_BLOCK {
+        return false;
+    }
+    var prev_term = false;
+    var p = hdr;
+    while p > TAPE_FIRST_ROW {
+        invariant p <= hdr
+        decreases p
+        p = p - TAPE_STRIDE;
+        let pop = tape[p];
+        if pop == OP_DEBUG || pop == OP_TOMBSTONE || pop == OP_BINDING || pop == OP_SCRATCH_MARK {
+            continue;
+        }
+        prev_term = pop == OP_EDGE || pop == OP_BRANCH || pop == OP_RETURN ||
+            pop == OP_TRAP || pop == OP_UNREACHABLE;
+        break;
+    }
+    if !prev_term { return false; }
+    var r = TAPE_FIRST_ROW;
+    while r <= tlen && tlen - r >= TAPE_STRIDE {
+        invariant r <= tlen
+        decreases tlen - r
+        let op = tape[r];
+        if op == OP_MATCH_TABLE { return false; }
+        if op == OP_BRANCH && (tape[r + 2u32] == hdr || tape[r + 6u32] == hdr) { return false; }
+        r = r + TAPE_STRIDE;
+    }
+    true
+}
+
+local fn pdrv_inv_find_loop_end(tape: Words, hdr: U32) -> U32 {
+    if !pdrv_inv_hdr_only_edge_entries(tape, hdr) { return 0u32; }
+    let tlen = tape.length;
+    if hdr > tlen || tlen - hdr < TAPE_STRIDE { return 0u32; }
+    var lb = 0u32;
+    var row = hdr + TAPE_STRIDE;
+    while row <= tlen && tlen - row >= TAPE_STRIDE {
+        invariant row <= tlen
+        decreases tlen - row
+        if tape[row] == OP_EDGE && tape[row + 2u32] == hdr {
+            lb = row;
+        }
+        row = row + TAPE_STRIDE;
+    }
+    lb
+}
+
+local fn pdrv_inv_stage_edge_moves(tape: Words, edge_row: U32, out_phis: Words, out_srcs: Words) -> Bool {
+    reset_words(out_phis, 0u32);
+    reset_words(out_srcs, 0u32);
+    let tlen = tape.length;
+    if edge_row > tlen || tlen - edge_row < TAPE_STRIDE { return false; }
+    var mv = tape[edge_row + 3u32];
+    var steps = 0u32;
+    while steps < 64u32 && mv >= TAPE_FIRST_ROW && mv <= tlen && tlen - mv >= TAPE_STRIDE &&
+        tape[mv] == OP_EDGE_MOVE {
+        invariant steps <= 64u32
+        decreases 64u32 - steps
+        let src = tape[mv + 1u32];
+        let phi = tape[mv + 6u32];
+        if phi >= TAPE_FIRST_ROW && phi < tlen && src >= TAPE_FIRST_ROW && src < tlen {
+            out_phis.push(phi);
+            out_srcs.push(src);
+        }
+        mv = tape[mv + 2u32];
+        steps = steps + 1u32;
+    }
+    if steps >= 64u32 && mv >= TAPE_FIRST_ROW && mv <= tlen && tlen - mv >= TAPE_STRIDE &&
+        tape[mv] == OP_EDGE_MOVE {
+        return false;
+    }
+    true
+}
+
+local struct PdrvInvCommitBufs {
+    phis: Words;
+    srcs: Words;
+    snap_abs: Words;
+    old_rels: Words;
+    abs_buf: Words;
+    new_rels: Words;
+}
+
+local fn pdrv_inv_commit_one_phi(
+    tape: Words,
+    bufs: PdrvInvCommitBufs,
+    i: U32
+) -> Unit {
+    let phis = bufs.phis;
+    let srcs = bufs.srcs;
+    let snap_abs = bufs.snap_abs;
+    let old_rels = bufs.old_rels;
+    let abs_buf = bufs.abs_buf;
+    let new_rels = bufs.new_rels;
+    let n = phis.length;
+    if i >= n || srcs.length < n { return; }
+    let tlen = tape.length;
+    let orlen = old_rels.length;
+    let phi = phis[i];
+    let src = srcs[i];
+    let pbase = pabs_row_idx(phi) * PABS_STRIDE;
+    let sbase = i * PABS_STRIDE;
+    if pbase <= abs_buf.length && abs_buf.length - pbase >= PABS_STRIDE &&
+        sbase <= snap_abs.length && snap_abs.length - sbase >= PABS_STRIDE {
+        var w = 0u32;
+        while w < PABS_STRIDE {
+            invariant w <= PABS_STRIDE
+            decreases PABS_STRIDE - w
+            abs_buf[pbase + w] = snap_abs[sbase + w];
+            w = w + 1u32;
+        }
+    }
+    var src_is_mut = false;
+    var sk = 0u32;
+    while sk < n {
+        invariant sk <= n
+        decreases n - sk
+        if src == phis[sk] && srcs[sk] != phis[sk] {
+            src_is_mut = true;
+            break;
+        }
+        sk = sk + 1u32;
+    }
+    if !src_is_mut && src != phi {
+        pabs_rel_add(new_rels, PFACT_REL_EQ, phi, src, 0u32);
+    }
+    var ri = 0u32;
+    while ri <= orlen && orlen - ri >= PABS_REL_STRIDE {
+        invariant ri <= orlen
+        decreases orlen - ri
+        let rk = old_rels[ri];
+        let ra = old_rels[ri + 1u32];
+        let rb = old_rels[ri + 2u32];
+        let rb_is_row = rk != PFACT_ARR_MIN_LEN && rk != PFACT_ARR_MAX_LEN;
+        let ra_base = ra & (U32_MAX ^ PABS_LEN_KEY_BIT);
+        let rb_base = rb & (U32_MAX ^ PABS_LEN_KEY_BIT);
+        if ra == src {
+            var peer_mut = false;
+            if rb_is_row {
+                var k = 0u32;
+                while k < n {
+                    invariant k <= n
+                    decreases n - k
+                    if rb_base == phis[k] { peer_mut = true; break; }
+                    k = k + 1u32;
+                }
+            }
+            if !peer_mut { pabs_rel_add(new_rels, rk, phi, rb, old_rels[ri + 3u32]); }
+        }
+        if rb_is_row && rb == src {
+            var peer_mut = false;
+            var k = 0u32;
+            while k < n {
+                invariant k <= n
+                decreases n - k
+                if ra_base == phis[k] { peer_mut = true; break; }
+                k = k + 1u32;
+            }
+            if !peer_mut { pabs_rel_add(new_rels, rk, ra, phi, old_rels[ri + 3u32]); }
+        }
+        ri = ri + PABS_REL_STRIDE;
+    }
+    if src >= TAPE_FIRST_ROW && src <= tlen && tlen - src >= TAPE_STRIDE &&
+        (tape[src] == OP_I32_ADD || tape[src] == OP_I64_ADD) {
+        let lhs = tape[src + 1u32];
+        let rhs = tape[src + 2u32];
+        var base_v = 0u32;
+        var inc_k = 0u32;
+        if rhs >= TAPE_FIRST_ROW && rhs <= tlen && tlen - rhs >= TAPE_STRIDE &&
+            tape[rhs] == OP_CONST && tape[rhs + 2u32] == 0u32 && tape[rhs + 1u32] != 0u32 {
+            base_v = lhs;
+            inc_k = tape[rhs + 1u32];
+        } else if lhs >= TAPE_FIRST_ROW && lhs <= tlen && tlen - lhs >= TAPE_STRIDE &&
+            tape[lhs] == OP_CONST && tape[lhs + 2u32] == 0u32 && tape[lhs + 1u32] != 0u32 {
+            base_v = rhs;
+            inc_k = tape[lhs + 1u32];
+        }
+        if inc_k == 1u32 && base_v >= TAPE_FIRST_ROW {
+            ri = 0u32;
+            while ri <= orlen && orlen - ri >= PABS_REL_STRIDE {
+                invariant ri <= orlen
+                decreases orlen - ri
+                if old_rels[ri] == PFACT_REL_LT && old_rels[ri + 1u32] == base_v {
+                    let lim = old_rels[ri + 2u32];
+                    let lim_base = lim & (U32_MAX ^ PABS_LEN_KEY_BIT);
+                    var lim_unchanged = true;
+                    var k = 0u32;
+                    while k < n {
+                        invariant k <= n
+                        decreases n - k
+                        if lim_base == phis[k] && srcs[k] != phis[k] {
+                            lim_unchanged = false;
+                            break;
+                        }
+                        k = k + 1u32;
+                    }
+                    if lim_unchanged { pabs_rel_add(new_rels, PFACT_REL_LE, phi, lim, 0u32); }
+                }
+                ri = ri + PABS_REL_STRIDE;
+            }
+        }
+    }
+}
+
+local fn pdrv_inv_commit_edge_moves(tape: Words, phis: Words, srcs: Words, abs_buf: Words, rels: Words) -> Unit {
+    let n = phis.length;
+    if n == 0u32 || srcs.length < n { return; }
+    let snap_abs: Array<U32> = [];
+    append_zero_words(&snap_abs, n * PABS_STRIDE);
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let sbase = pabs_row_idx(srcs[i]) * PABS_STRIDE;
+        let dbase = i * PABS_STRIDE;
+        if sbase <= abs_buf.length && abs_buf.length - sbase >= PABS_STRIDE &&
+            dbase <= snap_abs.length && snap_abs.length - dbase >= PABS_STRIDE {
+            var w = 0u32;
+            while w < PABS_STRIDE {
+                invariant w <= PABS_STRIDE
+                decreases PABS_STRIDE - w
+                snap_abs[dbase + w] = abs_buf[sbase + w];
+                w = w + 1u32;
+            }
+        }
+        i = i + 1u32;
+    }
+    let old_rels: Array<U32> = [];
+    pind_copy_words(&old_rels, rels);
+    let orlen = old_rels.length;
+    let new_rels: Array<U32> = [];
+    var ri = 0u32;
+    while ri <= orlen && orlen - ri >= PABS_REL_STRIDE {
+        invariant ri <= orlen
+        decreases orlen - ri
+        let rk = old_rels[ri];
+        let a = old_rels[ri + 1u32];
+        let b = old_rels[ri + 2u32];
+        let b_is_row = rk != PFACT_ARR_MIN_LEN && rk != PFACT_ARR_MAX_LEN;
+        let a_base = a & (U32_MAX ^ PABS_LEN_KEY_BIT);
+        let b_base = b & (U32_MAX ^ PABS_LEN_KEY_BIT);
+        var mentions = false;
+        var k = 0u32;
+        while k < n {
+            invariant k <= n
+            decreases n - k
+            if a_base == phis[k] || (b_is_row && b_base == phis[k]) {
+                mentions = true;
+                break;
+            }
+            k = k + 1u32;
+        }
+        if !mentions {
+            pabs_rel_add(&new_rels, rk, a, b, old_rels[ri + 3u32]);
+        }
+        ri = ri + PABS_REL_STRIDE;
+    }
+    let cbufs = PdrvInvCommitBufs::{
+        phis: phis; srcs: srcs; snap_abs: &snap_abs;
+        old_rels: &old_rels; abs_buf: abs_buf; new_rels: &new_rels;
+    };
+    var ci = 0u32;
+    while ci < n {
+        invariant ci <= n
+        decreases n - ci
+        pdrv_inv_commit_one_phi(tape, cbufs, ci);
+        ci = ci + 1u32;
+    }
+    pind_copy_words(rels, &new_rels);
+}
+
+local fn pdrv_inv_seed_header_conds(tape: Words, hdr: U32, lb: U32, abs_buf: Words, rels: Words) -> Unit {
+    let tlen = tape.length;
+    if tlen < TAPE_FIRST_ROW || hdr >= lb || lb > tlen ||
+        tlen - lb < TAPE_STRIDE || hdr > tlen || tlen - hdr < TAPE_STRIDE {
+        return;
+    }
+    var row = hdr + TAPE_STRIDE;
+    while row < lb && tlen - row >= TAPE_STRIDE {
+        invariant row <= tlen
+        decreases tlen - row
+        let op = tape[row];
+        if op == OP_BRANCH {
+            let yes_blk = tape[row + 2u32];
+            let no_blk = tape[row + 6u32];
+            let yes_in = yes_blk >= hdr && yes_blk <= lb;
+            let no_in = no_blk >= hdr && no_blk <= lb;
+            if yes_in != no_in {
+                let prev_rlen = rels.length;
+                pabs_assume_host_cond(tape, tape[row + 1u32], yes_in, abs_buf, rels);
+                pind_purge_mutated_len_rels(tape, hdr, lb, rels, prev_rlen);
+            }
+            return;
+        }
+        if op == OP_EDGE || op == OP_BLOCK || op == OP_RETURN || op == OP_TRAP || op == OP_MATCH_TABLE {
+            return;
+        }
+        row = row + TAPE_STRIDE;
+    }
+}
+
+local struct PdrvInvTacBufs {
+    pside: Words;
+    abs_buf: Words;
+    rels: Words;
+    param_rows: Words;
+    verified_proves: Words;
+    inv_ctx: Words;
+}
+
+local fn pdrv_verify_invariant_tactic(
+    tape: Words,
+    rec_hdr: U64,
+    bufs: PdrvInvTacBufs
+) -> U32 {
+    returns(v => v <= PVERDICT_REFUTED)
+    let pside = bufs.pside;
+    let abs_buf = bufs.abs_buf;
+    let rels = bufs.rels;
+    let param_rows = bufs.param_rows;
+    let verified_proves = bufs.verified_proves;
+    let inv_ctx = bufs.inv_ctx;
+    if inv_ctx.length < 2u32 { return PVERDICT_UNDECIDED; }
+    let rec = u32_low(rec_hdr);
+    let hdr = u32_high(rec_hdr);
+    let inv_hint = inv_ctx[0];
+    let inv_simp = inv_ctx[1];
+    let tlen = tape.length;
+    if tlen < TAPE_FIRST_ROW || hdr < TAPE_FIRST_ROW || hdr >= tlen ||
+        tlen - hdr < TAPE_STRIDE || tape[hdr] != OP_BLOCK {
+        return PVERDICT_UNDECIDED;
+    }
+    let lb = pdrv_inv_find_loop_end(tape, hdr);
+    if lb == 0u32 || lb >= tlen { return PVERDICT_UNDECIDED; }
+
+    let phis: Array<U32> = [];
+    let srcs: Array<U32> = [];
+    let b_abs: Array<U32> = [];
+    let b_rels: Array<U32> = [];
+    let hyps: Array<U32> = [];
+    let pr_hyps: Array<U32> = [];
+
+    // 1. Base case: verify invariant tactic on EVERY preheader OP_EDGE targeting `hdr`.
+    var saw_preheader = false;
+    var row = TAPE_FIRST_ROW;
+    while row < hdr && hdr - row >= TAPE_STRIDE && tlen - row >= TAPE_STRIDE {
+        invariant row <= hdr
+        decreases hdr - row
+        if tape[row] == OP_EDGE && tape[row + 2u32] == hdr {
+            saw_preheader = true;
+            pind_copy_words(&b_abs, abs_buf);
+            pind_copy_words(&b_rels, rels);
+            pind_purge_mutated_len_rels(tape, TAPE_FIRST_ROW, row, &b_rels, 0u32);
+            pind_refine_for_row(tape, TAPE_FIRST_ROW, row, &b_abs, &b_rels);
+            pabs_propagate_range(tape, &b_abs, &b_rels, TAPE_FIRST_ROW, row);
+            if !pdrv_inv_stage_edge_moves(tape, row, &phis, &srcs) { return PVERDICT_UNDECIDED; }
+            pdrv_inv_commit_edge_moves(tape, &phis, &srcs, &b_abs, &b_rels);
+            let eblk = if pdrv_anchor_dominates(tape, row) { U32_MAX } else { pdrv_enclosing_blk(tape, row) };
+            pdrv_collect_tactic_hyps(tape, pside, verified_proves, u32_pair(row, eblk), inv_simp, &hyps);
+            pdrv_pack_pr_hyps(&pr_hyps, param_rows, &hyps);
+            let bv = pdrv_run_tactic_kind(inv_hint, pside, rec, &b_abs, &b_rels, &pr_hyps);
+            if bv != PVERDICT_PROVEN { return bv; }
+        }
+        row = row + TAPE_STRIDE;
+    }
+    if !saw_preheader { return PVERDICT_UNDECIDED; }
+
+    // 2. Inductive step: purge pre-loop mutated len rels, seed & collect all `POB_INVARIANT`
+    // records at `hdr` plus header conds, then verify EVERY backedge targeting `hdr`.
+    let step_abs: Array<U32> = [];
+    let step_rels: Array<U32> = [];
+    let step_hyps: Array<U32> = [];
+    pind_copy_words(&step_abs, abs_buf);
+    pind_copy_words(&step_rels, rels);
+    pind_purge_mutated_len_rels(tape, TAPE_FIRST_ROW, hdr, &step_rels, 0u32);
+
+    let plen = pside.length;
+    if plen >= PSIDE_HDR_WORDS {
+        var srec = PSIDE_HDR_WORDS;
+        while srec <= plen && plen - srec >= PSIDE_REC_STRIDE {
+            invariant srec <= plen
+            decreases plen - srec
+            let ml = pside[srec + 6u32];
+            let mb = srec + PSIDE_REC_STRIDE;
+            if ml > plen - mb { break; }
+            let next_srec = mb + ml;
+            if next_srec <= srec || next_srec > plen { break; }
+            if pside[srec] == hdr && pside[srec + 1u32] == POB_INVARIANT {
+                pabs_seed_mini_predicate(pside, srec, &step_abs, &step_rels, param_rows);
+                pdrv_push_unique_word(&step_hyps, srec);
+            }
+            if pside[srec + 1u32] == POB_REQUIRES &&
+                (!pdrv_mini_reads_mem(pside, srec) || !pdrv_tape_has_mut_between(tape, TAPE_FIRST_ROW, lb)) {
+                pdrv_push_unique_word(&step_hyps, srec);
+            }
+            srec = next_srec;
+        }
+    }
+    let vlen = verified_proves.length;
+    let hdr_blk = if pdrv_anchor_dominates(tape, hdr) { U32_MAX } else { hdr };
+    var vi = 0u32;
+    while vi <= vlen && vlen - vi >= 3u32 {
+        invariant vi <= vlen
+        decreases vlen - vi
+        let prec = verified_proves[vi];
+        let panch = verified_proves[vi + 1u32];
+        let pblk = verified_proves[vi + 2u32];
+        if panch <= hdr && (pblk == U32_MAX || (hdr_blk != U32_MAX && pblk == hdr_blk)) &&
+            (!pdrv_mini_reads_mem(pside, prec) || !pdrv_tape_has_mut_between(tape, panch, lb)) {
+            pdrv_push_unique_word(&step_hyps, prec);
+        }
+        vi = vi + 3u32;
+    }
+    pdrv_inv_seed_header_conds(tape, hdr, lb, &step_abs, &step_rels);
+    pdrv_pack_pr_hyps(&pr_hyps, param_rows, &step_hyps);
+
+    var saw_backedge = false;
+    if hdr > tlen || tlen - hdr < TAPE_STRIDE { return PVERDICT_UNDECIDED; }
+    row = hdr + TAPE_STRIDE;
+    while row <= lb && row <= tlen && tlen - row >= TAPE_STRIDE {
+        invariant row <= tlen
+        decreases tlen - row
+        if tape[row] == OP_EDGE && tape[row + 2u32] == hdr {
+            saw_backedge = true;
+            pind_copy_words(&b_abs, &step_abs);
+            pind_copy_words(&b_rels, &step_rels);
+            pind_purge_mutated_len_rels(tape, hdr, lb, &b_rels, 0u32);
+            pind_refine_for_row(tape, hdr, row, &b_abs, &b_rels);
+            pabs_propagate_range(tape, &b_abs, &b_rels, hdr, row);
+            pind_purge_mutated_len_rels(tape, hdr, lb, &b_rels, 0u32);
+            if !pdrv_inv_stage_edge_moves(tape, row, &phis, &srcs) { return PVERDICT_UNDECIDED; }
+            pdrv_inv_commit_edge_moves(tape, &phis, &srcs, &b_abs, &b_rels);
+            let sv = pdrv_run_tactic_kind(inv_hint, pside, rec, &b_abs, &b_rels, &pr_hyps);
+            if sv != PVERDICT_PROVEN { return sv; }
+        }
+        row = row + TAPE_STRIDE;
+    }
+    if !saw_backedge { return PVERDICT_UNDECIDED; }
+    PVERDICT_PROVEN
+}
+
+local fn pdrv_kcore_is_bv_unsigned_ty(ty: U32) -> Bool {
+    prove ty == ty
+    ty == TY_U8 || ty == TY_U16 || ty == TY_U32 || ty == TY_U64 || ty == TY_USIZE32 || ty == TY_USIZE64
+}
+
+local fn pdrv_kcore_fixed_width(ty: U32) -> U32 {
+    returns(w => w <= 64u32)
+    if ty == TY_U8 || ty == TY_I8 { return 8u32; }
+    if ty == TY_U16 || ty == TY_I16 { return 16u32; }
+    if ty == TY_U32 || ty == TY_I32 || ty == TY_USIZE32 || ty == TY_ISIZE32 { return 32u32; }
+    if ty == TY_U64 || ty == TY_I64 || ty == TY_USIZE64 || ty == TY_ISIZE64 { return 64u32; }
+    0u32
+}
+
+local fn pdrv_kcore_u32_ty_max(ty: U32) -> U32 {
+    prove ty == ty
+    if ty == TY_U8 { return 255u32; }
+    if ty == TY_U16 { return 65535u32; }
+    if ty == TY_U32 || ty == TY_USIZE32 { return U32_MAX; }
+    0u32
+}
+
+local fn pdrv_kcore_all_ones(ty: U32) -> U64 {
+    let w = pdrv_kcore_fixed_width(ty);
+    prove w <= 64u32
+    if w == 8u32 { return 0xFFu64; }
+    if w == 16u32 { return 0xFFFFu64; }
+    if w == 32u32 { return 0xFFFF_FFFFu64; }
+    if w == 64u32 { return 0xFFFF_FFFF_FFFF_FFFFu64; }
+    0u64
+}
+
+local fn pdrv_kcore_row_is_const_u64(tape: Words, row: U32, ty: U32, val: U64) -> Bool {
+    prove ty == ty
+    if !pdrv_row_valid(tape, row) || tape[row + 6u32] != ty { return false; }
+    let op = tape[row];
+    if proof_is_math_int_ty(ty) {
+        return op == OP_MATH_CONST && tape[row + 3u32] == 0u32 &&
+            tape[row + 4u32] == 0u32 && tape[row + 5u32] == 0u32 &&
+            u32_pair(tape[row + 1u32], tape[row + 2u32]) == val;
+    }
+    if op != OP_CONST { return false; }
+    let w = pdrv_kcore_fixed_width(ty);
+    if w == 64u32 { return u32_pair(tape[row + 1u32], tape[row + 2u32]) == val; }
+    tape[row + 2u32] == 0u32 && u32_pair(tape[row + 1u32], 0u32) == val
+}
+
+local fn pdrv_kcore_binop(tape: Words, row: U32, op: U32, ty: U32) -> Bool {
+    prove op == op
+    pdrv_row_valid(tape, row) && tape[row] == op && tape[row + 6u32] == ty &&
+        pdrv_row_valid(tape, tape[row + 1u32]) && pdrv_row_valid(tape, tape[row + 2u32]) &&
+        tape[tape[row + 1u32] + 6u32] == ty && tape[tape[row + 2u32] + 6u32] == ty
+}
+
+local fn pdrv_kcore_ring_match_dir(tape: Words, lhs: U32, rhs: U32, ty: U32) -> Bool {
+    prove ty == ty
+    let is_math = proof_is_math_int_ty(ty);
+    let is_math_int = ty == TY_MATH_INT;
+    let allow_sub = !is_math || is_math_int;
+    let w = pdrv_kcore_fixed_width(ty);
+    if !is_math && w == 0u32 { return false; }
+    let add_op = if is_math { OP_MATH_ADD } else if w == 64u32 { OP_I64_ADD } else { OP_I32_ADD };
+    let sub_op = if is_math { OP_MATH_SUB } else if w == 64u32 { OP_I64_SUB } else { OP_I32_SUB };
+    let mul_op = if is_math { OP_MATH_MUL } else if w == 64u32 { OP_I64_MUL } else { OP_I32_MUL };
+    if pdrv_kcore_binop(tape, lhs, add_op, ty) {
+        let a = tape[lhs + 1u32];
+        let b = tape[lhs + 2u32];
+        if (rhs == a && pdrv_kcore_row_is_const_u64(tape, b, ty, 0u64)) ||
+            (rhs == b && pdrv_kcore_row_is_const_u64(tape, a, ty, 0u64)) {
+            return true;
+        }
+        if pdrv_kcore_binop(tape, rhs, add_op, ty) && tape[rhs + 1u32] == b && tape[rhs + 2u32] == a {
+            return true;
+        }
+        if allow_sub && ((pdrv_kcore_binop(tape, a, sub_op, ty) && tape[a + 2u32] == b && rhs == tape[a + 1u32]) ||
+            (pdrv_kcore_binop(tape, b, sub_op, ty) && tape[b + 2u32] == a && rhs == tape[b + 1u32])) {
+            return true;
+        }
+    } else if allow_sub && pdrv_kcore_binop(tape, lhs, sub_op, ty) {
+        let a = tape[lhs + 1u32];
+        let b = tape[lhs + 2u32];
+        if rhs == a && pdrv_kcore_row_is_const_u64(tape, b, ty, 0u64) { return true; }
+        if a == b && pdrv_kcore_row_is_const_u64(tape, rhs, ty, 0u64) { return true; }
+        if pdrv_kcore_binop(tape, a, add_op, ty) &&
+            ((tape[a + 2u32] == b && rhs == tape[a + 1u32]) ||
+             (tape[a + 1u32] == b && rhs == tape[a + 2u32])) {
+            return true;
+        }
+    } else if pdrv_kcore_binop(tape, lhs, mul_op, ty) {
+        let a = tape[lhs + 1u32];
+        let b = tape[lhs + 2u32];
+        if (rhs == a && pdrv_kcore_row_is_const_u64(tape, b, ty, 1u64)) ||
+            (rhs == b && pdrv_kcore_row_is_const_u64(tape, a, ty, 1u64)) {
+            return true;
+        }
+        if (pdrv_kcore_row_is_const_u64(tape, b, ty, 0u64) || pdrv_kcore_row_is_const_u64(tape, a, ty, 0u64)) &&
+            pdrv_kcore_row_is_const_u64(tape, rhs, ty, 0u64) {
+            return true;
+        }
+        if pdrv_kcore_binop(tape, rhs, mul_op, ty) && tape[rhs + 1u32] == b && tape[rhs + 2u32] == a {
+            return true;
+        }
+    }
+    false
+}
+
+local fn pdrv_kcore_bv_match_dir(tape: Words, lhs: U32, rhs: U32, ty: U32) -> Bool {
+    let w = pdrv_kcore_fixed_width(ty);
+    prove w <= 64u32
+    if w == 0u32 { return false; }
+    let and_op = if w == 64u32 { OP_I64_AND } else { OP_I32_AND };
+    let or_op = if w == 64u32 { OP_I64_OR } else { OP_I32_OR };
+    let xor_op = if w == 64u32 { OP_I64_XOR } else { OP_I32_XOR };
+    let ones = pdrv_kcore_all_ones(ty);
+    if pdrv_kcore_binop(tape, lhs, and_op, ty) {
+        let x = tape[lhs + 1u32];
+        let y = tape[lhs + 2u32];
+        if x == y && rhs == x { return true; }
+        if (pdrv_kcore_row_is_const_u64(tape, y, ty, 0u64) || pdrv_kcore_row_is_const_u64(tape, x, ty, 0u64)) &&
+            pdrv_kcore_row_is_const_u64(tape, rhs, ty, 0u64) {
+            return true;
+        }
+        if (rhs == x && pdrv_kcore_row_is_const_u64(tape, y, ty, ones)) ||
+            (rhs == y && pdrv_kcore_row_is_const_u64(tape, x, ty, ones)) {
+            return true;
+        }
+        if pdrv_kcore_binop(tape, rhs, and_op, ty) && tape[rhs + 1u32] == y && tape[rhs + 2u32] == x {
+            return true;
+        }
+    } else if pdrv_kcore_binop(tape, lhs, or_op, ty) {
+        let x = tape[lhs + 1u32];
+        let y = tape[lhs + 2u32];
+        if x == y && rhs == x { return true; }
+        if (rhs == x && pdrv_kcore_row_is_const_u64(tape, y, ty, 0u64)) ||
+            (rhs == y && pdrv_kcore_row_is_const_u64(tape, x, ty, 0u64)) {
+            return true;
+        }
+        if (pdrv_kcore_row_is_const_u64(tape, y, ty, ones) || pdrv_kcore_row_is_const_u64(tape, x, ty, ones)) &&
+            pdrv_kcore_row_is_const_u64(tape, rhs, ty, ones) {
+            return true;
+        }
+        if pdrv_kcore_binop(tape, rhs, or_op, ty) && tape[rhs + 1u32] == y && tape[rhs + 2u32] == x {
+            return true;
+        }
+    } else if pdrv_kcore_binop(tape, lhs, xor_op, ty) {
+        let x = tape[lhs + 1u32];
+        let y = tape[lhs + 2u32];
+        if x == y && pdrv_kcore_row_is_const_u64(tape, rhs, ty, 0u64) { return true; }
+        if (rhs == x && pdrv_kcore_row_is_const_u64(tape, y, ty, 0u64)) ||
+            (rhs == y && pdrv_kcore_row_is_const_u64(tape, x, ty, 0u64)) {
+            return true;
+        }
+        if pdrv_kcore_binop(tape, rhs, xor_op, ty) && tape[rhs + 1u32] == y && tape[rhs + 2u32] == x {
+            return true;
+        }
+        if pdrv_kcore_binop(tape, x, xor_op, ty) &&
+            ((tape[x + 1u32] == rhs && tape[x + 2u32] == y) ||
+             (tape[x + 2u32] == rhs && tape[x + 1u32] == y)) {
+            return true;
+        }
+        if pdrv_kcore_binop(tape, y, xor_op, ty) &&
+            ((tape[y + 1u32] == rhs && tape[y + 2u32] == x) ||
+             (tape[y + 2u32] == rhs && tape[y + 1u32] == x)) {
+            return true;
+        }
+    }
+    false
+}
+
+local fn pdrv_kcore_math_eq_dir(tape: Words, lhs: U32, rhs: U32) -> Bool {
+    prove lhs == lhs
+    if !pdrv_row_valid(tape, lhs) || !pdrv_row_valid(tape, rhs) { return false; }
+    let lop = tape[lhs];
+    if lop == OP_SEQ_LEN {
+        let seq_r = tape[lhs + 1u32];
+        if !pdrv_row_valid(tape, seq_r) || seq_r >= lhs || tape[lhs + 6u32] != TY_MATH_NAT {
+            return false;
+        }
+        if tape[seq_r] == OP_SEQ_EMPTY && proof_is_math_seq_ty(tape[seq_r + 6u32]) &&
+            pdrv_kcore_row_is_const_u64(tape, rhs, TY_MATH_NAT, 0u64) {
+            return true;
+        }
+        if tape[seq_r] == OP_SEQ_PUSH {
+            let s = tape[seq_r + 1u32];
+            let v = tape[seq_r + 2u32];
+            if pdrv_row_valid(tape, s) && pdrv_row_valid(tape, v) && s < seq_r && v < seq_r &&
+                proof_is_math_seq_ty(tape[s + 6u32]) && tape[seq_r + 6u32] == tape[s + 6u32] &&
+                pdrv_kcore_binop(tape, rhs, OP_MATH_ADD, TY_MATH_NAT) {
+                let ra = tape[rhs + 1u32];
+                let rb = tape[rhs + 2u32];
+                if (pdrv_kcore_row_is_const_u64(tape, rb, TY_MATH_NAT, 1u64) &&
+                    pdrv_row_valid(tape, ra) && tape[ra] == OP_SEQ_LEN &&
+                    tape[ra + 1u32] == s && tape[ra + 6u32] == TY_MATH_NAT) ||
+                    (pdrv_kcore_row_is_const_u64(tape, ra, TY_MATH_NAT, 1u64) &&
+                     pdrv_row_valid(tape, rb) && tape[rb] == OP_SEQ_LEN &&
+                     tape[rb + 1u32] == s && tape[rb + 6u32] == TY_MATH_NAT) {
+                    return true;
+                }
+            }
+        }
+    } else if lop == OP_SEQ_GET {
+        let push_r = tape[lhs + 1u32];
+        let idx_r = tape[lhs + 2u32];
+        if pdrv_row_valid(tape, push_r) && pdrv_row_valid(tape, idx_r) &&
+            push_r < lhs && idx_r < lhs && tape[push_r] == OP_SEQ_PUSH {
+            let s = tape[push_r + 1u32];
+            let v = tape[push_r + 2u32];
+            if pdrv_row_valid(tape, s) && pdrv_row_valid(tape, v) && s < push_r && v < push_r &&
+                proof_is_math_seq_ty(tape[s + 6u32]) && tape[push_r + 6u32] == tape[s + 6u32] &&
+                rhs == v && tape[idx_r] == OP_SEQ_LEN && tape[idx_r + 1u32] == s &&
+                tape[idx_r + 6u32] == TY_MATH_NAT {
+                return true;
+            }
+        }
+    } else if lop == OP_MAP_GET {
+        let set_r = tape[lhs + 1u32];
+        let k2 = tape[lhs + 2u32];
+        if pdrv_row_valid(tape, set_r) && pdrv_row_valid(tape, k2) &&
+            set_r < lhs && k2 < lhs && tape[set_r] == OP_MAP_SET {
+            let m = tape[set_r + 1u32];
+            let k = tape[set_r + 2u32];
+            let v = tape[set_r + 3u32];
+            if pdrv_row_valid(tape, m) && pdrv_row_valid(tape, k) && pdrv_row_valid(tape, v) &&
+                m < set_r && k < set_r && v < set_r &&
+                proof_is_math_map_ty(tape[m + 6u32]) && tape[set_r + 6u32] == tape[m + 6u32] &&
+                k2 == k && rhs == v {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+local fn pdrv_kcore_math_nat_safe(tape: Words, r: U32) -> Bool {
+    prove r == r
+    if !pdrv_row_valid(tape, r) || tape[r + 6u32] != TY_MATH_NAT { return false; }
+    let op = tape[r];
+    if op == OP_PARAM || op == OP_PARAM_U8 { return true; }
+    if op == OP_MATH_CONST {
+        return tape[r + 3u32] == 0u32 && tape[r + 4u32] == 0u32 && tape[r + 5u32] == 0u32;
+    }
+    if op == OP_SEQ_LEN {
+        let sr = tape[r + 1u32];
+        return pdrv_row_valid(tape, sr) && sr < r && proof_is_math_seq_ty(tape[sr + 6u32]);
+    }
+    if op == OP_MATH_FROM_INT {
+        let sr = tape[r + 1u32];
+        if !pdrv_row_valid(tape, sr) || sr >= r { return false; }
+        return pdrv_kcore_is_bv_unsigned_ty(tape[sr + 6u32]);
+    }
+    false
+}
+
+// Emit real `K_CORE` Phase 5 certificate steps (`PF_RING_CERT`, `PF_BITVEC_CERT`,
+// `PF_MATH_AXIOM`, `PF_LINEAR_CERT`) when exact host SSA rows satisfy the kernel's
+// preconditions. Returns a `K_CORE` witness fact id if it directly entails the
+// obligation `rec_sr`, or `U32_MAX` otherwise so the caller falls back cleanly.
+local struct PdrvKcoreEmitBufs {
+    fact_table: Words;
+    ptape: Words;
+    row_ufid: Words;
+    kcore_fids: Words;
+}
+
+local fn pdrv_try_emit_phase5_kcore(
+    tape: Words,
+    pside: Words,
+    rec_sr: U64,
+    bufs: PdrvKcoreEmitBufs
+) -> U32 {
+    prove rec_sr == rec_sr
+    let fact_table = bufs.fact_table;
+    let ptape = bufs.ptape;
+    let row_ufid = bufs.row_ufid;
+    let kcore_fids = bufs.kcore_fids;
+    if fact_table.length / PFACT_REC_STRIDE >= 3950u32 || ptape.length / PF_STRIDE >= 3950u32 {
+        return U32_MAX;
+    }
+    let rec = u32_low(rec_sr);
+    let plen = pside.length;
+    if rec > plen || plen - rec < PSIDE_REC_STRIDE { return U32_MAX; }
+    let mlen = pside[rec + 6u32];
+    let mbase = rec + PSIDE_REC_STRIDE;
+    if mlen > plen - mbase { return U32_MAX; }
+    let cond = pside[rec + 4u32];
+    let ctag = cond & PSIDE_TAG_MASK;
+    let cval = cond & PSIDE_VAL_MASK;
+
+    // 1. Direct host-row `Set::contains` / `Map::contains` `PF_MATH_AXIOM` (`PFACT_UINTERVAL`).
+    if ctag == 0u32 && pdrv_row_valid(tape, cval) && tape[cval + 6u32] == TY_BOOL {
+        let rop = tape[cval];
+        var m_lo = 2u32;
+        var m_hi = 2u32;
+        if rop == OP_SET_CONTAINS {
+            let sr = tape[cval + 1u32];
+            let x = tape[cval + 2u32];
+            if pdrv_row_valid(tape, sr) && pdrv_row_valid(tape, x) && sr < cval && x < cval {
+                if tape[sr] == OP_SET_EMPTY && proof_is_math_set_ty(tape[sr + 6u32]) {
+                    m_lo = 0u32; m_hi = 0u32;
+                } else if (tape[sr] == OP_SET_INSERT || tape[sr] == OP_SET_REMOVE) &&
+                    pdrv_row_valid(tape, tape[sr + 1u32]) && tape[sr + 1u32] < sr &&
+                    proof_is_math_set_ty(tape[tape[sr + 1u32] + 6u32]) &&
+                    tape[sr + 6u32] == tape[tape[sr + 1u32] + 6u32] && tape[sr + 2u32] == x {
+                    if tape[sr] == OP_SET_INSERT { m_lo = 1u32; m_hi = 1u32; }
+                    else { m_lo = 0u32; m_hi = 0u32; }
+                }
+            }
+        } else if rop == OP_MAP_CONTAINS {
+            let mr = tape[cval + 1u32];
+            let k = tape[cval + 2u32];
+            if pdrv_row_valid(tape, mr) && pdrv_row_valid(tape, k) && mr < cval && k < cval {
+                if tape[mr] == OP_MAP_EMPTY && proof_is_math_map_ty(tape[mr + 6u32]) {
+                    m_lo = 0u32; m_hi = 0u32;
+                } else if tape[mr] == OP_MAP_SET &&
+                    pdrv_row_valid(tape, tape[mr + 1u32]) && tape[mr + 1u32] < mr &&
+                    pdrv_row_valid(tape, tape[mr + 3u32]) && tape[mr + 3u32] < mr &&
+                    proof_is_math_map_ty(tape[tape[mr + 1u32] + 6u32]) &&
+                    tape[mr + 6u32] == tape[tape[mr + 1u32] + 6u32] && tape[mr + 2u32] == k {
+                    m_lo = 1u32; m_hi = 1u32;
+                }
+            }
+        }
+        if m_lo <= 1u32 {
+            let mf = pfact_push(fact_table, PFACT_UINTERVAL, cval, 0u32, u32_pair(m_lo, m_hi));
+            let _ = pf_emit(ptape, PF_MATH_AXIOM, mf, U32_MAX, U32_MAX);
+            if pchk_fact_entails_ob(fact_table, tape, pside, rec_sr, mf) { return mf; }
+            return U32_MAX;
+        }
+    }
+
+    // 2. Direct host-row binary comparison rooted at the obligation mini-tape.
+    var emitted_fid = U32_MAX;
+    if ctag == PSIDE_LOCAL_TAG && cval <= mlen && mlen - cval >= TAPE_STRIDE && (cval % TAPE_STRIDE) == 0u32 {
+        let mr = mbase + cval;
+        let mop = pside[mr];
+        let mty = pside[mr + 6u32];
+        if mty == TY_BOOL && (mop == OP_I32_EQ || mop == OP_I32_LE_U || mop == OP_I32_LT_U ||
+            mop == OP_MATH_EQ || mop == OP_MATH_LE || mop == OP_MATH_LT) {
+            let lhs = pdrv_find_param_host_row(tape, pside[mr + 1u32]);
+            let rhs = pdrv_find_param_host_row(tape, pside[mr + 2u32]);
+            if pdrv_row_valid(tape, lhs) && pdrv_row_valid(tape, rhs) && tape[lhs + 6u32] == tape[rhs + 6u32] {
+                let ty = tape[lhs + 6u32];
+                let is_eq = mop == OP_I32_EQ || mop == OP_MATH_EQ;
+                let is_le = mop == OP_I32_LE_U || mop == OP_MATH_LE;
+                let is_lt = mop == OP_I32_LT_U || mop == OP_MATH_LT;
+                if is_eq && !proof_is_math_int_ty(ty) && pdrv_kcore_fixed_width(ty) != 0u32 &&
+                    (pdrv_kcore_bv_match_dir(tape, lhs, rhs, ty) || pdrv_kcore_bv_match_dir(tape, rhs, lhs, ty)) {
+                    let bf = pfact_push(fact_table, PFACT_REL_EQ, lhs, rhs, 0u64);
+                    let _ = pf_emit(ptape, PF_BITVEC_CERT, bf, U32_MAX, U32_MAX);
+                    kcore_fids.push(bf);
+                    emitted_fid = bf;
+                } else if is_eq && (pdrv_kcore_ring_match_dir(tape, lhs, rhs, ty) ||
+                    pdrv_kcore_ring_match_dir(tape, rhs, lhs, ty)) {
+                    let rf = pfact_push(fact_table, PFACT_REL_EQ, lhs, rhs, 0u64);
+                    let _ = pf_emit(ptape, PF_RING_CERT, rf, U32_MAX, U32_MAX);
+                    if !proof_is_math_int_ty(ty) { kcore_fids.push(rf); }
+                    emitted_fid = rf;
+                } else if is_eq && (pdrv_kcore_math_eq_dir(tape, lhs, rhs) ||
+                    pdrv_kcore_math_eq_dir(tape, rhs, lhs)) {
+                    let mf = pfact_push(fact_table, PFACT_REL_EQ, lhs, rhs, 0u64);
+                    let _ = pf_emit(ptape, PF_MATH_AXIOM, mf, U32_MAX, U32_MAX);
+                    emitted_fid = mf;
+                } else if is_le && pdrv_kcore_is_bv_unsigned_ty(ty) {
+                    let w = pdrv_kcore_fixed_width(ty);
+                    let and_op = if w == 64u32 { OP_I64_AND } else { OP_I32_AND };
+                    let or_op = if w == 64u32 { OP_I64_OR } else { OP_I32_OR };
+                    if (pdrv_kcore_binop(tape, lhs, and_op, ty) &&
+                        (rhs == tape[lhs + 1u32] || rhs == tape[lhs + 2u32])) ||
+                        (pdrv_kcore_binop(tape, rhs, or_op, ty) &&
+                         (lhs == tape[rhs + 1u32] || lhs == tape[rhs + 2u32])) {
+                        let bf = pfact_push(fact_table, PFACT_REL_LE, lhs, rhs, 0u64);
+                        let _ = pf_emit(ptape, PF_BITVEC_CERT, bf, U32_MAX, U32_MAX);
+                        kcore_fids.push(bf);
+                        emitted_fid = bf;
+                    }
+                } else if is_le && ty == TY_MATH_NAT &&
+                    pdrv_kcore_row_is_const_u64(tape, lhs, TY_MATH_NAT, 0u64) &&
+                    pdrv_kcore_math_nat_safe(tape, rhs) {
+                    let mf = pfact_push(fact_table, PFACT_REL_LE, lhs, rhs, 0u64);
+                    let _ = pf_emit(ptape, PF_MATH_AXIOM, mf, U32_MAX, U32_MAX);
+                    emitted_fid = mf;
+                } else if is_lt && ty == TY_MATH_NAT && tape[lhs] == OP_SEQ_LEN && tape[rhs] == OP_SEQ_LEN {
+                    let s = tape[lhs + 1u32];
+                    let ps = tape[rhs + 1u32];
+                    if pdrv_row_valid(tape, s) && pdrv_row_valid(tape, ps) && s < lhs && ps < rhs &&
+                        tape[ps] == OP_SEQ_PUSH && tape[ps + 1u32] == s &&
+                        pdrv_row_valid(tape, tape[ps + 2u32]) && tape[ps + 2u32] < ps &&
+                        proof_is_math_seq_ty(tape[s + 6u32]) && tape[ps + 6u32] == tape[s + 6u32] {
+                        let mf = pfact_push(fact_table, PFACT_REL_LT, lhs, rhs, 0u64);
+                        let _ = pf_emit(ptape, PF_MATH_AXIOM, mf, U32_MAX, U32_MAX);
+                        emitted_fid = mf;
+                    }
+                }
+            }
+        }
+    }
+    if emitted_fid != U32_MAX {
+        if pchk_fact_entails_ob(fact_table, tape, pside, rec_sr, emitted_fid) {
+            return emitted_fid;
+        }
+        return U32_MAX;
+    }
+
+    // 3. Opportunistic `K_CORE` `PF_LINEAR_CERT` (`PFACT_NO_WRAP`) for unsigned `OP_I32_ADD`
+    // rows backed by existing `K_CORE` operand interval facts in `row_ufid`.
+    let tlen = tape.length;
+    if tlen < TAPE_FIRST_ROW { return U32_MAX; }
+    var r = TAPE_FIRST_ROW;
+    while r <= tlen && tlen - r >= TAPE_STRIDE {
+        invariant r <= tlen
+        decreases tlen - r
+        if fact_table.length / PFACT_REC_STRIDE >= 3950u32 || ptape.length / PF_STRIDE >= 3950u32 {
+            break;
+        }
+        let ty = tape[r + 6u32];
+        let tmax = pdrv_kcore_u32_ty_max(ty);
+        if tmax != 0u32 && pdrv_kcore_binop(tape, r, OP_I32_ADD, ty) {
+            let ra = tape[r + 1u32];
+            let rb = tape[r + 2u32];
+            let ia = ra / TAPE_STRIDE;
+            let ib = rb / TAPE_STRIDE;
+            if ia < row_ufid.length && ib < row_ufid.length {
+                let fa = row_ufid[ia];
+                let fb = row_ufid[ib];
+                if fa != U32_MAX && fb != U32_MAX {
+                    let b1 = fa * PFACT_REC_STRIDE;
+                    let b2 = fb * PFACT_REC_STRIDE;
+                    if b1 + PFACT_REC_STRIDE <= fact_table.length &&
+                        b2 + PFACT_REC_STRIDE <= fact_table.length &&
+                        fact_table[b1] == PFACT_UINTERVAL && fact_table[b2] == PFACT_UINTERVAL &&
+                        fact_table[b1 + 2u32] == 0u32 && fact_table[b2 + 2u32] == 0u32 &&
+                        fact_table[b1 + 5u32] == 0u32 && fact_table[b2 + 5u32] == 0u32 {
+                        let hi1 = fact_table[b1 + 4u32];
+                        let hi2 = fact_table[b2 + 4u32];
+                        if hi1 <= tmax && hi2 <= tmax && hi1 <= tmax - hi2 {
+                            let nwf = pfact_push(fact_table, PFACT_NO_WRAP, r, 0u32, 0u64);
+                            let _ = pf_emit(ptape, PF_LINEAR_CERT, nwf, fa, fb);
+                            kcore_fids.push(nwf);
+                            if pchk_fact_entails_ob(fact_table, tape, pside, rec_sr, nwf) {
+                                return nwf;
+                            }
+                            return U32_MAX;
+                        }
+                    }
+                }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    U32_MAX
+}
+
 local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> U32 {
     returns(st => st <= PROOF_VERIFY_ERR_CODE)
     let pside: Array<U32> = [];
@@ -7528,6 +8897,7 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
     let tape: Array<U32> = [];
     let ext = load_body_extent(module, packed, &tape);
     let tail_ret = u32_low(ext);
+    let fn_has_math = pdrv_fn_has_math_params(&tape);
 
     let abs_buf: Array<U32> = [];
     let rels: Array<U32> = [];
@@ -7547,19 +8917,25 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
     // `POB_ASSUME` is barred from exporting Pass D `proof_facts` (prevents 1-hop assume laundering!).
     var bmc_budget = 256u32;
     var fn_has_assume = false;
-    let rw_hints: Array<U32> = [];    // stride 2: [rec, anchor]
-    let case_splits: Array<U32> = []; // stride 2: [rec, anchor]
+    let rw_hints: Array<U32> = [];     // stride 2: [rec, anchor]
+    let case_splits: Array<U32> = [];  // stride 2: [rec, anchor]
+    let tac_bindings: Array<U32> = []; // stride 3: [target_rec, hint_kind, hint_rec]
+    var prev_target_rec = U32_MAX;
     if has_ps && pside.length >= PSIDE_HDR_WORDS {
         var rec = PSIDE_HDR_WORDS;
         var ob_id = 0u32;
         while rec + PSIDE_REC_STRIDE <= pside.length {
             let ob_k = pside[rec + 1];
-            if ob_k == POB_REQUIRES {
+            if ob_k == POB_PROVE || ob_k == POB_RETURNS || ob_k == POB_INVARIANT {
+                prev_target_rec = rec;
+            } else if ob_k == POB_REQUIRES {
+                prev_target_rec = U32_MAX;
                 pabs_seed_mini_predicate(&pside, rec, &abs_buf, &rels, &param_rows);
                 let fid = pfact_push(&fact_table, PFACT_REL_EQ | (PFACT_SCOPE_PARAM << 16), fn_row, ob_id, 0u64);
                 let _ = pf_emit(&ptape, PF_ASSUME_PRE, fid, U32_MAX, U32_MAX);
                 let _ = pf_emit(&ptape, PF_DISCHARGE, ob_id, fid, U32_MAX);
             } else if ob_k == POB_ASSUME {
+                prev_target_rec = U32_MAX;
                 if proof_strict_enabled(module) {
                     if !silent { proof_report_failure(pside[rec + 2], pside[rec + 3], false, POB_ASSUME, ob_id, pf_count(&ptape)); }
                     return PROOF_VERIFY_ERR_CODE;
@@ -7588,6 +8964,17 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
                 let fid = pfact_push(&fact_table, PFACT_REL_EQ, fn_row, ob_id, u32_pair(0u32, 2u32));
                 let _ = pf_emit(&ptape, PF_ARITH_TRANSFER, fid, U32_MAX, U32_MAX);
                 let _ = pf_emit(&ptape, PF_DISCHARGE, ob_id, fid, U32_MAX);
+            } else if pdrv_is_tactic_hint_kind(ob_k) {
+                if prev_target_rec != U32_MAX {
+                    tac_bindings.push(prev_target_rec);
+                    tac_bindings.push(ob_k);
+                    tac_bindings.push(rec);
+                }
+                let fid = pfact_push(&fact_table, PFACT_REL_EQ, fn_row, ob_id, u32_pair(0u32, 2u32));
+                let _ = pf_emit(&ptape, PF_ARITH_TRANSFER, fid, U32_MAX, U32_MAX);
+                let _ = pf_emit(&ptape, PF_DISCHARGE, ob_id, fid, U32_MAX);
+            } else {
+                prev_target_rec = U32_MAX;
             }
             rec = rec + PSIDE_REC_STRIDE + pside[rec + 6];
             ob_id = ob_id + 1;
@@ -7736,6 +9123,9 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
         let cs_ar: Array<U32> = [];
         let eq_rb: Array<U32> = [];
         let scoped_proves: Array<U32> = [];
+        let tac_hyps: Array<U32> = [];
+        let tac_hint_rec: Array<U32> = [U32_MAX];
+        let tac_pr_hyps: Array<U32> = [];
         let witness_recs: Array<U32> = [];  // stride 12: [w_anchor, w_blk, w_host_row, w_elem_ty, iv0..iv7]
         let skolem_recs: Array<U32> = [];   // stride 14: [sk_anchor, sk_blk, sk_ord, sk_rec, sk_root_off, sk_elem_ty, iv0..iv7]
         let sk_pr: Array<U32> = [];
@@ -7784,7 +9174,8 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
                 pind_copy_words(&p_rels, &rels);
                 let u_used_assume = pdrv_seed_assumes_before(&tape, &pside, u32_pair(u_row, rec), &p_abs, &p_rels, &param_rows);
                 let u_blk = if u_row >= TAPE_FIRST_ROW && u_row < tape.length { pdrv_enclosing_blk(&tape, u_row) } else { U32_MAX };
-                pdrv_seed_verified_proves_at(&pside, &verified_proves, u32_pair(u_row, u_blk), &p_abs, &p_rels, &param_rows);
+                let u_sbufs = PdrvSeedBufs::{ pside: &pside; verified_proves: &verified_proves; p_abs: &p_abs; p_rels: &p_rels; param_rows: &param_rows; };
+                pdrv_seed_verified_proves_at(&tape, u32_pair(u_row, u_blk), u_sbufs);
                 // Seed prior non-tainted instantiated lemmas into `(p_abs, p_rels)`
                 var lii = 0u32;
                 while lii + 6u32 <= instantiated_lemmas.length {
@@ -7869,7 +9260,12 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
                         return PROOF_VERIFY_ERR_CODE;
                     }
                     pdrv_pack_call_info(u32_pair(fn_row, 0u32), u32_pair(0u32, c_arity), &param_rows, &l_call_pr, &l_call_encs, &l_call_info);
-                    if !pind_check_lex_decreases_call(&tape, &pside, &l_call_info, &p_abs, &p_rels) {
+                    var dec_ok = pind_check_lex_decreases_call(&tape, &pside, &l_call_info, &p_abs, &p_rels);
+                    if !dec_ok && fn_has_math {
+                        pdrv_collect_tactic_hyps(&tape, &pside, &verified_proves, u32_pair(u_row, u_blk), U32_MAX, &tac_hyps);
+                        dec_ok = pdrv_check_math_decreases_call(&tape, &pside, &l_call_info, &p_abs, &p_rels, &tac_hyps);
+                    }
+                    if !dec_ok {
                         if !silent { proof_report_failure(module[fn_row], module[fn_row + MOD_FN_NAME_END], false, POB_DECREASES, u_row / TAPE_STRIDE, pf_count(&ptape)); }
                         return PROOF_VERIFY_ERR_CODE;
                     }
@@ -7955,7 +9351,19 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
             if pass_b == 0u32 && ob_k == POB_INVARIANT {
                 pind_copy_words(&inv_rels, &rels);
                 pdrv_seed_old_snaps(&tape, anchor, &pside, rec, &inv_rels);
-                let iv = pind_verify_invariant(&tape, &pside, rec, &abs_buf, &inv_rels, &param_rows);
+                var iv = pind_verify_invariant(&tape, &pside, rec, &abs_buf, &inv_rels, &param_rows);
+                if iv == PVERDICT_UNDECIDED {
+                    let inv_hint = pdrv_find_tactic_hint(&tac_bindings, rec, &tac_hint_rec);
+                    let inv_has_math = pdrv_mini_has_math_op(&pside, rec);
+                    if inv_hint != 0u32 || inv_has_math {
+                        let inv_simp = if inv_hint == POB_BY_SIMP { tac_hint_rec[0] } else { U32_MAX };
+                        let inv_ctx: Array<U32> = [inv_hint, inv_simp];
+                        let inv_tbufs = PdrvInvTacBufs::{ pside: &pside; abs_buf: &abs_buf; rels: &inv_rels; param_rows: &param_rows; verified_proves: &verified_proves; inv_ctx: &inv_ctx; };
+                        let tv = pdrv_verify_invariant_tactic(&tape, u32_pair(rec, anchor), inv_tbufs);
+                        if tv == PVERDICT_PROVEN { iv = PVERDICT_PROVEN; }
+                        else if tv == PVERDICT_REFUTED { iv = PVERDICT_REFUTED; }
+                    }
+                }
                 if iv != PVERDICT_PROVEN {
                     if !silent { proof_report_failure(span_s, span_e, iv == PVERDICT_REFUTED, POB_INVARIANT, ob_id, pf_count(&ptape)); }
                     return PROOF_VERIFY_ERR_CODE;
@@ -7974,7 +9382,8 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
                 }
             } else if pass_b == 0u32 && ob_k == POB_DECREASES {
                 let dv = if is_rec_unit && (pside[rec + 7u32] & PSIDE_FLAG_HOISTED_PARAM) != 0u32 {
-                    if pind_measure_rec_well_founded(&tape, &pside, rec, &param_rows, &abs_buf) {
+                    if pind_measure_rec_well_founded(&tape, &pside, rec, &param_rows, &abs_buf) ||
+                        pdrv_math_measure_well_founded(&tape, &pside, rec, &param_rows, &abs_buf) {
                         PVERDICT_PROVEN
                     } else {
                         PVERDICT_UNDECIDED
@@ -8025,7 +9434,8 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
                     l_used_assume = pdrv_seed_assumes_before(&tape, &pside, u32_pair(anchor, rec), &p_abs, &p_rels, &param_rows);
                     let ref_r = if anchor < tape.length { anchor } else { tape.length - TAPE_STRIDE };
                     let cur_blk = if ref_r >= TAPE_FIRST_ROW && ref_r < tape.length { pdrv_enclosing_blk(&tape, ref_r) } else { U32_MAX };
-                    pdrv_seed_verified_proves_at(&pside, &verified_proves, u32_pair(anchor, cur_blk), &p_abs, &p_rels, &param_rows);
+                    let l_sbufs = PdrvSeedBufs::{ pside: &pside; verified_proves: &verified_proves; p_abs: &p_abs; p_rels: &p_rels; param_rows: &param_rows; };
+                    pdrv_seed_verified_proves_at(&tape, u32_pair(anchor, cur_blk), l_sbufs);
                     var lii = 0u32;
                     while lii + 6u32 <= instantiated_lemmas.length {
                         let lc = instantiated_lemmas[lii];
@@ -8122,7 +9532,13 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
                         return PROOF_VERIFY_ERR_CODE;
                     }
                     pdrv_pack_call_info(u32_pair(fn_row, rec + PSIDE_REC_STRIDE), u32_pair(pside[rec + 6u32], c_arity), &param_rows, &l_call_pr, &l_call_encs, &l_call_info);
-                    if !pind_check_lex_decreases_call(&tape, &pside, &l_call_info, &p_abs, &p_rels) {
+                    var ldec_ok = pind_check_lex_decreases_call(&tape, &pside, &l_call_info, &p_abs, &p_rels);
+                    if !ldec_ok && fn_has_math {
+                        let l_blk = if anchor >= TAPE_FIRST_ROW && anchor < tape.length { pdrv_enclosing_blk(&tape, anchor) } else { U32_MAX };
+                        pdrv_collect_tactic_hyps(&tape, &pside, &verified_proves, u32_pair(anchor, l_blk), U32_MAX, &tac_hyps);
+                        ldec_ok = pdrv_check_math_decreases_call(&tape, &pside, &l_call_info, &p_abs, &p_rels, &tac_hyps);
+                    }
+                    if !ldec_ok {
                         reset_words(&p_abs, orig_abs_len);
                         if !silent { proof_report_failure(span_s, span_e, false, POB_DECREASES, ob_id, pf_count(&ptape)); }
                         return PROOF_VERIFY_ERR_CODE;
@@ -8241,11 +9657,34 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
                         }
                     }
                 }
+                if rv == PVERDICT_UNDECIDED {
+                    let ret_hint = pdrv_find_tactic_hint(&tac_bindings, rec, &tac_hint_rec);
+                    let ret_has_math = pdrv_mini_has_math_op(&pside, rec);
+                    if ret_hint != 0u32 || ret_has_math {
+                        let ret_simp = if ret_hint == POB_BY_SIMP { tac_hint_rec[0] } else { U32_MAX };
+                        pdrv_collect_tactic_hyps(&tape, &pside, &verified_proves, u32_pair(tape.length, U32_MAX), ret_simp, &tac_hyps);
+                        reset_words(&tac_pr_hyps, 0u32);
+                        tac_pr_hyps.push(ret_hint);
+                        tac_pr_hyps.push(param_rows.length);
+                        tac_pr_hyps.push(tac_hyps.length);
+                        let _ = copy_code_words(&tac_pr_hyps, 3u32, &param_rows, 0u32, param_rows.length);
+                        let _ = copy_code_words(&tac_pr_hyps, 3u32 + param_rows.length, &tac_hyps, 0u32, tac_hyps.length);
+                        let tv = pdrv_verify_returns_with_tactic(&tape, u32_pair(tail_ret, rec), &pside, &abs_buf, &rels, &tac_pr_hyps);
+                        if tv == PVERDICT_PROVEN {
+                            rv = PVERDICT_PROVEN;
+                            if !is_enum_ret && !ret_has_math { has_verified_scalar_returns = true; }
+                        } else if tv == PVERDICT_REFUTED {
+                            rv = PVERDICT_REFUTED;
+                        }
+                    }
+                }
                 if rv != PVERDICT_PROVEN {
                     if !silent {
                         let has_ret_p4 = pdrv_mini_has_op(&pside, rec, OP_PROOF_BEGIN) ||
                             pdrv_mini_has_op(&pside, rec, OP_PROOF_FORALL) ||
-                            pdrv_mini_has_op(&pside, rec, OP_PROOF_EXISTS);
+                            pdrv_mini_has_op(&pside, rec, OP_PROOF_EXISTS) ||
+                            pdrv_mini_has_math_op(&pside, rec) ||
+                            fn_has_math;
                         let found_cex = !has_ret_p4 && pjit_find_return_cex(module, fn_row, &pside, rec, &pbounds, &cex);
                         proof_report_failure(span_s, span_e, found_cex || rv == PVERDICT_REFUTED, POB_RETURNS, ob_id, pf_count(&ptape));
                         if found_cex {
@@ -8258,7 +9697,11 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
                     }
                     return PROOF_VERIFY_ERR_CODE;
                 }
-                var ret_wfid = pdrv_try_kcore_row(&tape, &pside, u32_pair(rec, single_ret), &fact_table, &row_ufid, &row_sfid);
+                var ret_wfid = if !pdrv_mini_has_math_op(&pside, rec) && !fn_has_math {
+                    pdrv_try_kcore_row(&tape, &pside, u32_pair(rec, single_ret), &fact_table, &row_ufid, &row_sfid)
+                } else {
+                    U32_MAX
+                };
                 if ret_wfid != U32_MAX {
                     let _ = pf_emit(&ptape, PF_DISCHARGE, ob_id, ret_wfid, U32_MAX);
                 } else {
@@ -8283,7 +9726,8 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
                 if anchor >= TAPE_FIRST_ROW && anchor <= tape.length {
                     let _ = pdrv_seed_assumes_before(&tape, &pside, u32_pair(anchor, rec), &p_abs, &p_rels, &sk_pr);
                     pdrv_seed_skolems_at(&pside, &skolem_recs, u32_pair(anchor, w_blk), &p_abs, &p_rels, &sk_pr);
-                    pdrv_seed_verified_proves_at(&pside, &verified_proves, u32_pair(anchor, w_blk), &p_abs, &p_rels, &sk_pr);
+                    let w_sbufs = PdrvSeedBufs::{ pside: &pside; verified_proves: &verified_proves; p_abs: &p_abs; p_rels: &p_rels; param_rows: &sk_pr; };
+                    pdrv_seed_verified_proves_at(&tape, u32_pair(anchor, w_blk), w_sbufs);
                     pind_purge_mutated_len_rels(&tape, TAPE_FIRST_ROW, anchor, &p_rels, 0u32);
                     pind_refine_for_row(&tape, TAPE_FIRST_ROW, anchor, &p_abs, &p_rels);
                     pabs_propagate_range(&tape, &p_abs, &p_rels, TAPE_FIRST_ROW, anchor);
@@ -8348,7 +9792,8 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
                 if anchor >= TAPE_FIRST_ROW && anchor <= tape.length {
                     let _ = pdrv_seed_assumes_before(&tape, &pside, u32_pair(anchor, rec), &p_abs, &p_rels, &sk_pr);
                     pdrv_seed_skolems_at(&pside, &skolem_recs, u32_pair(anchor, o_blk), &p_abs, &p_rels, &sk_pr);
-                    pdrv_seed_verified_proves_at(&pside, &verified_proves, u32_pair(anchor, o_blk), &p_abs, &p_rels, &sk_pr);
+                    let o_sbufs = PdrvSeedBufs::{ pside: &pside; verified_proves: &verified_proves; p_abs: &p_abs; p_rels: &p_rels; param_rows: &sk_pr; };
+                    pdrv_seed_verified_proves_at(&tape, u32_pair(anchor, o_blk), o_sbufs);
                     pind_purge_mutated_len_rels(&tape, TAPE_FIRST_ROW, anchor, &p_rels, 0u32);
                     pind_refine_for_row(&tape, TAPE_FIRST_ROW, anchor, &p_abs, &p_rels);
                     pabs_propagate_range(&tape, &p_abs, &p_rels, TAPE_FIRST_ROW, anchor);
@@ -8450,9 +9895,11 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
                     let ref_row = if anchor < tape.length { anchor } else { tape.length - TAPE_STRIDE };
                     let cur_blk = if ref_row >= TAPE_FIRST_ROW && ref_row < tape.length { pdrv_enclosing_blk(&tape, ref_row) } else { U32_MAX };
                     if active_rw_rec != U32_MAX {
-                        pdrv_seed_verified_proves_at(&pside, &scoped_proves, u32_pair(anchor, cur_blk), &p_abs, &p_rels, &sk_pr);
+                        let p_sbufs = PdrvSeedBufs::{ pside: &pside; verified_proves: &scoped_proves; p_abs: &p_abs; p_rels: &p_rels; param_rows: &sk_pr; };
+                        pdrv_seed_verified_proves_at(&tape, u32_pair(anchor, cur_blk), p_sbufs);
                     } else {
-                        pdrv_seed_verified_proves_at(&pside, &verified_proves, u32_pair(anchor, cur_blk), &p_abs, &p_rels, &sk_pr);
+                        let p_sbufs = PdrvSeedBufs::{ pside: &pside; verified_proves: &verified_proves; p_abs: &p_abs; p_rels: &p_rels; param_rows: &sk_pr; };
+                        pdrv_seed_verified_proves_at(&tape, u32_pair(anchor, cur_blk), p_sbufs);
                     }
                     reset_words(&ih_spec_ub, 0u32);
                     var lii = 0u32;
@@ -8608,10 +10055,25 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
                         used_lemma_match = true;
                     }
                 }
+                let has_math_op = pdrv_mini_has_math_op(&pside, rec);
+                let p_hint = pdrv_find_tactic_hint(&tac_bindings, rec, &tac_hint_rec);
+                if pv == PVERDICT_UNDECIDED && (p_hint != 0u32 || has_math_op) {
+                    let p_simp = if p_hint == POB_BY_SIMP { tac_hint_rec[0] } else { U32_MAX };
+                    pdrv_collect_tactic_hyps(&tape, &pside, &verified_proves, u32_pair(anchor, p_cur_blk_s), p_simp, &tac_hyps);
+                    pdrv_pack_pr_hyps(&tac_pr_hyps, &sk_pr, &tac_hyps);
+                    let tv = pdrv_run_tactic_kind(p_hint, &pside, rec, &p_abs, &p_rels, &tac_pr_hyps);
+                    if tv == PVERDICT_PROVEN {
+                        pv = PVERDICT_PROVEN;
+                    } else if tv == PVERDICT_REFUTED {
+                        pv = PVERDICT_REFUTED;
+                    }
+                }
                 let has_p4_op = pdrv_mini_has_op(&pside, rec, OP_PROOF_FORALL) ||
                     pdrv_mini_has_op(&pside, rec, OP_PROOF_EXISTS) ||
                     pdrv_mini_has_op(&pside, rec, OP_PROOF_BEGIN) ||
-                    pdrv_mini_uses_skolem(&pside, rec);
+                    pdrv_mini_uses_skolem(&pside, rec) ||
+                    has_math_op ||
+                    fn_has_math;
                 var used_bmc = false;
                 if pv != PVERDICT_PROVEN && !has_p4_op && (is_unit || arity <= 2) {
                     let rec_ab = u32_pair(rec, (arity << 24u32) | (bmc_budget & 16777215u32));
@@ -8639,12 +10101,18 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool) -> 
                     return PROOF_VERIFY_ERR_CODE;
                 }
                 var p_wfid = U32_MAX;
-                if !used_assume && !used_bmc && !has_p4_op {
+                if !used_assume && !used_bmc && !has_p4_op && !has_math_op && !fn_has_math {
                     p_wfid = pdrv_try_kcore_row(&tape, &pside, u32_pair(rec, single_ret), &fact_table, &row_ufid, &row_sfid);
                     if p_wfid == U32_MAX && !used_lemma_match {
                         p_wfid = pdrv_try_kcore_rel_intro(&tape, &pside, u32_pair(rec, single_ret), &fact_table, &ptape, &row_ufid);
                         if p_wfid != U32_MAX { kcore_fids.push(p_wfid); }
                     }
+                }
+                if p_wfid == U32_MAX && !used_assume && !used_bmc &&
+                    (p_hint == POB_BY_RING || p_hint == POB_BY_BITVEC || p_hint == POB_BY_LINEAR ||
+                     p_hint == POB_BY_SIMP || has_math_op) {
+                    let kc_bufs = PdrvKcoreEmitBufs::{ fact_table: &fact_table; ptape: &ptape; row_ufid: &row_ufid; kcore_fids: &kcore_fids; };
+                    p_wfid = pdrv_try_emit_phase5_kcore(&tape, &pside, u32_pair(rec, single_ret), kc_bufs);
                 }
                 if p_wfid != U32_MAX {
                     let _ = pf_emit(&ptape, PF_DISCHARGE, ob_id, p_wfid, U32_MAX);
@@ -8880,7 +10348,7 @@ local fn pdrv_pside_has_verifiable_ob(pside: Words) -> Bool {
     var rec = PSIDE_HDR_WORDS;
     while rec + PSIDE_REC_STRIDE <= pside.length {
         let ob_k = pside[rec + 1];
-        // Directives (`POB_BY_BMC`, `POB_BY_CASES`, `POB_BY_RW`) are not standalone verifiable obligations.
+        // Directives (`POB_BY_BMC`, `POB_BY_CASES`, `POB_BY_RW`, `POB_BY_LINEAR`, `POB_BY_RING`, `POB_BY_BITVEC`, `POB_BY_SIMP`) are not standalone verifiable obligations.
         if ob_k == POB_RETURNS || ob_k == POB_INVARIANT || ob_k == POB_DECREASES || ob_k == POB_PROVE ||
             ob_k == POB_WITNESS || ob_k == POB_OBTAIN {
             return true;

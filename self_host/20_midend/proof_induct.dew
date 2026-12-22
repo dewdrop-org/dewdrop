@@ -474,6 +474,23 @@ fn pind_build_cfg_preds(tape: Words, cfg: Words) -> Unit {
     }
 }
 
+local fn pind_blk_is_early_exit(tape: Words, blk: U32) -> Bool {
+    let tlen = tape.length;
+    if blk < TAPE_FIRST_ROW || blk >= tlen || tlen - blk < TAPE_STRIDE || tape[blk] != OP_BLOCK {
+        return false;
+    }
+    var r = blk + TAPE_STRIDE;
+    while r <= tlen && tlen - r >= TAPE_STRIDE {
+        invariant r <= tlen
+        decreases tlen - r
+        let op = tape[r];
+        if op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE { return true; }
+        if op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE || op == OP_MATCH_TABLE { return false; }
+        r = r + TAPE_STRIDE;
+    }
+    false
+}
+
 // O(1)-per-hop dominating branch refinement using a precomputed `cfg` table from `pind_build_cfg_preds`.
 // Records every row tightened in `abs_buf` into `dirty_rows` so callers can do O(dirty) restoration.
 fn pind_refine_for_row_cfg(
@@ -488,11 +505,68 @@ fn pind_refine_for_row_cfg(
     let start_row = u32_low(bounds);
     let target_row = u32_high(bounds);
     if target_row < start_row || target_row > tape.length { return; }
-    // Apply dominating guards in the straight-line entry prefix before the first CFG boundary.
+    // Apply dominating guards and early-return branches in the straight-line entry prefix
+    // (each continuation block must have `pred_count == 1`, guaranteeing no backedge enters it).
+    let eg_lim = if target_row < tape.length { target_row } else { tape.length };
+    if start_row > eg_lim { return; }
+    let idom_ok = cfg[1] == 0u32;
+    let pre_cfg_row = if target_row < tape.length {
+        target_row
+    } else if tape.length >= TAPE_FIRST_ROW + TAPE_STRIDE {
+        tape.length - TAPE_STRIDE
+    } else {
+        0u32
+    };
+    let pre_tb_idx = pabs_row_idx(pre_cfg_row) * PIND_CFG_STRIDE + 6u32;
+    let target_blk = if pre_cfg_row >= start_row && pre_cfg_row < tape.length && pre_tb_idx < cfg.length {
+        cfg[pre_tb_idx]
+    } else {
+        0u32
+    };
     var eg = start_row;
-    while eg < target_row && eg < tape.length {
+    while eg < eg_lim && eg_lim - eg >= TAPE_STRIDE {
+        invariant eg <= eg_lim
+        decreases eg_lim - eg
         let eop = tape[eg];
-        if eop == OP_BLOCK || eop == OP_BRANCH || eop == OP_EDGE ||
+        if eop == OP_BRANCH {
+            let cond = tape[eg + 1];
+            let yblk = tape[eg + 2];
+            let nblk = tape[eg + 6];
+            if cond >= TAPE_FIRST_ROW && cond < eg && yblk > eg && nblk > eg {
+                let ybi = pabs_row_idx(yblk) * PIND_CFG_STRIDE;
+                let nbi = pabs_row_idx(nblk) * PIND_CFG_STRIDE;
+                if idom_ok && target_blk != 0u32 && target_blk != yblk && target_row >= nblk &&
+                    nbi < cfg.length && cfg[nbi] == 1u32 &&
+                    pind_idom_dominates(cfg, nblk, target_blk) &&
+                    pind_blk_is_early_exit(tape, yblk) {
+                    let prev_rels_len = rels.length;
+                    pabs_assume_host_cond_tracked(tape, cond, false, abs_buf, rels, dirty_rows);
+                    let purge_from = pind_cond_earliest_row(tape, cond, eg);
+                    pind_purge_mutated_len_rels(tape, purge_from, target_row, rels, prev_rels_len);
+                    if nblk <= eg_lim && eg_lim - nblk >= TAPE_STRIDE {
+                        eg = nblk + TAPE_STRIDE;
+                        continue;
+                    }
+                    break;
+                }
+                if idom_ok && target_blk != 0u32 && target_blk != nblk && target_row >= yblk &&
+                    ybi < cfg.length && cfg[ybi] == 1u32 &&
+                    pind_idom_dominates(cfg, yblk, target_blk) &&
+                    pind_blk_is_early_exit(tape, nblk) {
+                    let prev_rels_len = rels.length;
+                    pabs_assume_host_cond_tracked(tape, cond, true, abs_buf, rels, dirty_rows);
+                    let purge_from = pind_cond_earliest_row(tape, cond, eg);
+                    pind_purge_mutated_len_rels(tape, purge_from, target_row, rels, prev_rels_len);
+                    if yblk <= eg_lim && eg_lim - yblk >= TAPE_STRIDE {
+                        eg = yblk + TAPE_STRIDE;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            break;
+        }
+        if eop == OP_BLOCK || eop == OP_EDGE ||
             eop == OP_MATCH_TABLE || eop == OP_RETURN || eop == OP_TRAP || eop == OP_UNREACHABLE {
             break;
         }
@@ -531,7 +605,6 @@ fn pind_refine_for_row_cfg(
     let blk0 = cfg[pabs_row_idx(cfg_row) * PIND_CFG_STRIDE + 6];
     let blk = if blk0 >= start_row { blk0 } else { 0u32 };
     if blk == 0u32 { return; }
-    let idom_ok = cfg[1] == 0u32;
     var cur_blk = blk;
     var hops = 0u32;
     while cur_blk >= start_row && hops < 64u32 {
@@ -2411,6 +2484,32 @@ fn pind_check_lex_decreases_call(
     strict_found
 }
 
+// Check whether `fn_row`'s proof side-table contains an explicit `POB_DECREASES` record.
+local fn pind_callee_has_decreases(module: Words, fn_row: U32, cpside: Words) -> Bool {
+    if !proof_side_load(module, fn_row, cpside) { return false; }
+    let plen = cpside.length;
+    if plen < PSIDE_HDR_WORDS { return false; }
+    var r = PSIDE_HDR_WORDS;
+    while r < plen {
+        invariant r <= plen
+        decreases plen - r
+        let rem = plen - r;
+        if rem < PSIDE_REC_STRIDE { return false; }
+        let mlen = cpside[r + 6u32];
+        let max_m = rem - PSIDE_REC_STRIDE;
+        if mlen > max_m { return false; }
+        if cpside[r + 1u32] == POB_DECREASES &&
+            (cpside[r + 7u32] & PSIDE_FLAG_HOISTED_PARAM) != 0u32 &&
+            cpside[r] < TAPE_FIRST_ROW {
+            return true;
+        }
+        let next_r = r + PSIDE_REC_STRIDE + mlen;
+        if next_r <= r || next_r > plen { return false; }
+        r = next_r;
+    }
+    false
+}
+
 // Verify `POB_DECREASES` on a `recursive fn` (well-founded strict decrease on every self-recursive
 // `OP_CALL`; fails closed on mutual recursion, indirect calls, `spawn`, or negative signed measures).
 fn pind_verify_recur_decreases(
@@ -2487,7 +2586,11 @@ fn pind_verify_recur_decreases(
     let c_abs: Array<U32> = [];
     let c_rels: Array<U32> = [];
     let ctape: Array<U32> = [];
+    let cpside: Array<U32> = [];
+    let bfs_q: Array<U32> = [];
+    let edges: Array<U32> = [];
     let call_info: Array<U32> = [];
+    var bi = 0u32;
     var row = TAPE_FIRST_ROW;
     while row < tape.length {
         let op = tape[row];
@@ -2498,16 +2601,31 @@ fn pind_verify_recur_decreases(
         if op == OP_CALL {
             let callee = tape[row + 1];
             if callee != fn_row {
-                // Bounded call-graph BFS (cap 64) inspecting each reachable callee's saved tape
-                // directly so mutual recursion, trampolines, extern callbacks, indirect calls,
-                // or task spawns can never bypass the recursion decrease proof.
-                let bfs_q: Array<U32> = [callee];
-                var bi = 0u32;
+                // Bounded call-graph BFS (cap 256, shared across `fn_row`) inspecting each reachable
+                // callee's saved tape directly so mutual recursion, trampolines, extern callbacks,
+                // indirect calls, or task spawns can never bypass the recursion decrease proof.
+                var cseen = false;
+                var csi = 0u32;
+                let cqlen = bfs_q.length;
+                while csi < cqlen {
+                    invariant csi <= cqlen
+                    decreases cqlen - csi
+                    if bfs_q[csi] == callee { cseen = true; break; }
+                    csi = csi + 1u32;
+                }
+                if !cseen {
+                    if bfs_q.length >= 256u32 { return PVERDICT_UNDECIDED; }
+                    bfs_q.push(callee);
+                }
                 while bi < bfs_q.length {
-                    let cur = bfs_q[bi];
+                    let cur_idx = bi;
+                    let cur = bfs_q[cur_idx];
                     bi = bi + 1u32;
                     if cur == fn_row || cur + MOD_FN_BODY_STORE >= module.length ||
-                        module[cur + MOD_FN_KIND] != MOD_KIND_FN || recursive_function(module, cur) {
+                        (module[cur + MOD_FN_KIND] != MOD_KIND_FN && module[cur + MOD_FN_KIND] != MOD_KIND_PUB) {
+                        return PVERDICT_UNDECIDED;
+                    }
+                    if recursive_function(module, cur) && !pind_callee_has_decreases(module, cur, &cpside) {
                         return PVERDICT_UNDECIDED;
                     }
                     let cpacked = module[cur + MOD_FN_BODY_STORE];
@@ -2516,6 +2634,7 @@ fn pind_verify_recur_decreases(
                             return PVERDICT_UNDECIDED;
                         }
                     } else {
+                        reset_words(&ctape, 0u32);
                         let _ = load_body_extent(module, cpacked, &ctape);
                         var cr = TAPE_FIRST_ROW;
                         while cr < ctape.length {
@@ -2527,18 +2646,44 @@ fn pind_verify_recur_decreases(
                             }
                             if cop == OP_CALL {
                                 let nxt = ctape[cr + 1];
-                                if nxt == fn_row || recursive_function(module, nxt) {
+                                if nxt == fn_row {
                                     return PVERDICT_UNDECIDED;
                                 }
-                                var seen = false;
+                                if recursive_function(module, nxt) && !pind_callee_has_decreases(module, nxt, &cpside) {
+                                    return PVERDICT_UNDECIDED;
+                                }
+                                var nxt_idx = U32_MAX;
                                 var si = 0u32;
-                                while si < bfs_q.length {
-                                    if bfs_q[si] == nxt { seen = true; break; }
+                                let qlen = bfs_q.length;
+                                while si < qlen {
+                                    invariant si <= qlen
+                                    decreases qlen - si
+                                    if bfs_q[si] == nxt { nxt_idx = si; break; }
                                     si = si + 1u32;
                                 }
-                                if !seen {
-                                    if bfs_q.length >= 64u32 { return PVERDICT_UNDECIDED; }
+                                if nxt_idx == U32_MAX {
+                                    if bfs_q.length >= 256u32 { return PVERDICT_UNDECIDED; }
+                                    nxt_idx = bfs_q.length;
                                     bfs_q.push(nxt);
+                                }
+                                if nxt_idx != cur_idx {
+                                    var eseen = false;
+                                    var esi = 0u32;
+                                    let elen = edges.length;
+                                    while esi < elen && elen - esi >= 2u32 {
+                                        invariant esi <= elen
+                                        decreases elen - esi
+                                        if edges[esi] == cur_idx && edges[esi + 1u32] == nxt_idx {
+                                            eseen = true;
+                                            break;
+                                        }
+                                        esi = esi + 2u32;
+                                    }
+                                    if !eseen {
+                                        if edges.length >= 2048u32 { return PVERDICT_UNDECIDED; }
+                                        edges.push(cur_idx);
+                                        edges.push(nxt_idx);
+                                    }
                                 }
                             }
                             cr = cr + TAPE_STRIDE;
@@ -2596,6 +2741,55 @@ fn pind_verify_recur_decreases(
             }
         }
         row = row + TAPE_STRIDE;
+    }
+    // Reject any mutual recursion cycle (directed cycle of length >= 2) among reachable callees
+    // via Kahn's topological sort, ignoring self-edges (`u == v`).
+    let n_nodes = bfs_q.length;
+    if n_nodes >= 2u32 && edges.length >= 2u32 {
+        let indeg: Array<U32> = [];
+        append_zero_words(&indeg, n_nodes);
+        let elen = edges.length;
+        var ei = 0u32;
+        while ei < elen && elen - ei >= 2u32 {
+            invariant ei <= elen
+            decreases elen - ei
+            let dst = edges[ei + 1u32];
+            if dst >= n_nodes { return PVERDICT_UNDECIDED; }
+            indeg[dst] = indeg[dst] + 1u32;
+            ei = ei + 2u32;
+        }
+        let kahn_q: Array<U32> = [];
+        var ni = 0u32;
+        while ni < n_nodes {
+            invariant ni <= n_nodes
+            decreases n_nodes - ni
+            if indeg[ni] == 0u32 { kahn_q.push(ni); }
+            ni = ni + 1u32;
+        }
+        var kh = 0u32;
+        while kh < kahn_q.length && kh < n_nodes {
+            invariant kh <= n_nodes
+            decreases n_nodes - kh
+            let next_kh = kh + 1u32;
+            let u = kahn_q[kh];
+            var pei = 0u32;
+            while pei < elen && elen - pei >= 2u32 {
+                invariant pei <= elen
+                decreases elen - pei
+                if edges[pei] == u {
+                    let v = edges[pei + 1u32];
+                    if v < indeg.length && indeg[v] > 0u32 {
+                        indeg[v] = indeg[v] - 1u32;
+                        if indeg[v] == 0u32 {
+                            kahn_q.push(v);
+                        }
+                    }
+                }
+                pei = pei + 2u32;
+            }
+            kh = next_kh;
+        }
+        if kahn_q.length < n_nodes { return PVERDICT_UNDECIDED; }
     }
     PVERDICT_PROVEN
 }
