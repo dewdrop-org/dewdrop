@@ -6784,6 +6784,218 @@ fn native_thread_const_phi_branches(tape: Words, result: U32) -> Unit {
     }
 }
 
+// Fold inlined vector barrel shifts, constant OP_VEC_SELECT masks, chained OP_VEC_SHL/SHR,
+// redundant OP_VEC_REINTERPRET pairs, and OP_VEC_OR(SHL(x,k), SHR(x,W-k)) -> OP_VEC_ROTL.
+// Strictly in-place (zero row shifts), preserving OP_DEBUG and all SSA types.
+fn native_fold_vec_shifts(tape: Words) -> Unit {
+    if (tape[6] & TAPE_FLAG_VECTOR) == 0u32 { return; }
+    let end = tape.length;
+    if end < 21u32 { return; }
+    let n_rows = row_index(end);
+    var changed = false;
+
+    // Pass 1: forward algebraic & constant folding for vector shift/select/and/reint chains.
+    var r = TAPE_FIRST_ROW;
+    while r < end {
+        let op = tape[r];
+        if op == OP_I32_AND || op == OP_I32_NE || op == OP_I32_LT_U {
+            let l = unalias(tape, tape[r + 1]);
+            let rr = unalias(tape, tape[r + 2]);
+            if l >= TAPE_FIRST_ROW && l < end && tape[l] == OP_CONST &&
+                rr >= TAPE_FIRST_ROW && rr < end && tape[rr] == OP_CONST {
+                let lv = tape[l + 1];
+                let rv = tape[rr + 1];
+                let out_v = if op == OP_I32_AND { lv & rv }
+                    else if op == OP_I32_NE { if lv != rv { 1u32 } else { 0u32 } }
+                    else { if lv < rv { 1u32 } else { 0u32 } };
+                tape[r] = OP_CONST;
+                tape[r + 1] = out_v;
+                tape[r + 2] = 0u32;
+                tape[r + 3] = 0u32;
+                tape[r + 4] = 0u32;
+                tape[r + 5] = 0u32;
+                changed = true;
+            }
+        } else if op == OP_SELECT {
+            let cond = unalias(tape, tape[r + 3]);
+            if cond >= TAPE_FIRST_ROW && cond < end && tape[cond] == OP_CONST {
+                let pick = unalias(tape, if tape[cond + 1] != 0u32 { tape[r + 1] } else { tape[r + 2] });
+                if pick >= TAPE_FIRST_ROW && pick < end && tape[pick + 6] == tape[r + 6] {
+                    tape[r] = OP_ALIAS;
+                    tape[r + 1] = pick;
+                    tape[r + 2] = 0u32;
+                    tape[r + 3] = 0u32;
+                    tape[r + 4] = 0u32;
+                    tape[r + 5] = 0u32;
+                    tape[6] = tape[6] | 131072u32;
+                    changed = true;
+                }
+            }
+        } else if op == OP_VEC_REINTERPRET {
+            let src = unalias(tape, tape[r + 1]);
+            if src >= TAPE_FIRST_ROW && src < end && tape[src] == OP_VEC_REINTERPRET {
+                let inner = unalias(tape, tape[src + 1]);
+                if inner >= TAPE_FIRST_ROW && inner < end && tape[inner + 6] == tape[r + 6] {
+                    tape[r] = OP_ALIAS;
+                    tape[r + 1] = inner;
+                    tape[r + 2] = 0u32;
+                    tape[r + 3] = 0u32;
+                    tape[r + 4] = 0u32;
+                    tape[r + 5] = 0u32;
+                    tape[6] = tape[6] | 131072u32;
+                    changed = true;
+                }
+            }
+        } else if op == OP_VEC_SELECT {
+            let a0 = tape[r + 2];
+            let a1 = if a0 >= TAPE_FIRST_ROW && a0 < end { tape[a0 + 2] } else { 0u32 };
+            let a2 = if a1 >= TAPE_FIRST_ROW && a1 < end { tape[a1 + 2] } else { 0u32 };
+            if a0 >= TAPE_FIRST_ROW && a1 >= TAPE_FIRST_ROW && a2 >= TAPE_FIRST_ROW {
+                let m = unalias(tape, tape[a0 + 1]);
+                let vt = unalias(tape, tape[a1 + 1]);
+                let vf = unalias(tape, tape[a2 + 1]);
+                if m >= TAPE_FIRST_ROW && m < end && tape[m] == OP_VEC_SPLAT {
+                    let ms = unalias(tape, tape[m + 1]);
+                    if ms >= TAPE_FIRST_ROW && ms < end && tape[ms] == OP_CONST {
+                        let lo = tape[ms + 1];
+                        let pick = if lo == 0u32 && tape[ms + 2] == 0u32 { vf }
+                            else if lo == U32_MAX && (!is_wide(tape[ms + 6]) || tape[ms + 2] == U32_MAX) { vt }
+                            else { 0u32 };
+                        if pick >= TAPE_FIRST_ROW && pick < end && tape[pick + 6] == tape[r + 6] {
+                            tape_tombstone_row(tape, a0);
+                            tape_tombstone_row(tape, a1);
+                            tape_tombstone_row(tape, a2);
+                            tape[r] = OP_ALIAS;
+                            tape[r + 1] = pick;
+                            tape[r + 2] = 0u32;
+                            tape[r + 3] = 0u32;
+                            tape[r + 4] = 0u32;
+                            tape[r + 5] = 0u32;
+                            tape[6] = tape[6] | 131072u32;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        } else if op == OP_VEC_AND {
+            let l = unalias(tape, tape[r + 1]);
+            let rr = unalias(tape, tape[r + 2]);
+            if rr >= TAPE_FIRST_ROW && rr < end && tape[rr] == OP_VEC_SPLAT {
+                let ms = unalias(tape, tape[rr + 1]);
+                if ms >= TAPE_FIRST_ROW && ms < end && tape[ms] == OP_CONST {
+                    let lo = tape[ms + 1];
+                    var pick = 0u32;
+                    if lo == U32_MAX && (!is_wide(tape[ms + 6]) || tape[ms + 2] == U32_MAX) { pick = l; }
+                    else if lo == 0u32 && tape[ms + 2] == 0u32 { pick = rr; }
+                    if pick >= TAPE_FIRST_ROW && pick < end && tape[pick + 6] == tape[r + 6] {
+                        tape[r] = OP_ALIAS;
+                        tape[r + 1] = pick;
+                        tape[r + 2] = 0u32;
+                        tape[r + 3] = 0u32;
+                        tape[r + 4] = 0u32;
+                        tape[r + 5] = 0u32;
+                        tape[6] = tape[6] | 131072u32;
+                        changed = true;
+                    }
+                }
+            }
+        } else if op == OP_VEC_SHL || op == OP_VEC_SHR {
+            let src = unalias(tape, tape[r + 1]);
+            let rty = tape[r + 6];
+            let max_w = if rty == TY_U32X8 || rty == TY_U32X4 || rty == TY_I32X8 || rty == TY_I32X4 { 32u32 }
+                else if rty == TY_U64X4 || rty == TY_U64X2 { 64u32 } else { 0u32 };
+            if max_w != 0u32 && src >= TAPE_FIRST_ROW && src < end && tape[src] == op && tape[src + 6] == rty {
+                let sum_k = tape[src + 2] + tape[r + 2];
+                if sum_k < max_w {
+                    tape[r + 1] = unalias(tape, tape[src + 1]);
+                    tape[r + 2] = sum_k;
+                    changed = true;
+                }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    // Pass 2: fold OP_VEC_OR(SHL(x, k), SHR(x, W-k)) -> OP_VEC_ROTL(x, k).
+    // Count uses first so we only mutate a single-use SHL/SHR row in place.
+    let ucnt_buf: Array<U32> = [];
+    let ucnt = &ucnt_buf;
+    append_zero_words(ucnt, n_rows);
+    r = TAPE_FIRST_ROW;
+    while r < end {
+        let op = tape[r];
+        if op != OP_TOMBSTONE && op != OP_CONST && op != OP_ALIAS {
+            let lm = native_licm_reloc_mask(tape, r);
+            var lf = 1u32;
+            while (lm >> lf) != 0u32 {
+                if (lm & (1u32 << lf)) != 0u32 {
+                    let v = tape[r + lf];
+                    if v >= TAPE_FIRST_ROW && v < end && row_index(v) * TAPE_STRIDE == v {
+                        let uv = unalias(tape, v);
+                        if uv >= TAPE_FIRST_ROW && uv < end {
+                            let ui = row_index(uv);
+                            ucnt[ui] = ucnt[ui] + 1u32;
+                        }
+                    }
+                }
+                lf = lf + 1u32;
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    r = TAPE_FIRST_ROW;
+    while r < end {
+        if tape[r] == OP_VEC_OR {
+            let la = unalias(tape, tape[r + 1]);
+            let rb = unalias(tape, tape[r + 2]);
+            let ua = if la >= TAPE_FIRST_ROW && la < end && tape[la] == OP_VEC_REINTERPRET { unalias(tape, tape[la + 1]) } else { la };
+            let ub = if rb >= TAPE_FIRST_ROW && rb < end && tape[rb] == OP_VEC_REINTERPRET { unalias(tape, tape[rb + 1]) } else { rb };
+            if ua >= TAPE_FIRST_ROW && ua < end && ub >= TAPE_FIRST_ROW && ub < end {
+                var shl_r = 0u32;
+                var shr_r = 0u32;
+                var wrap_r = 0u32;
+                if tape[ua] == OP_VEC_SHL && tape[ub] == OP_VEC_SHR {
+                    shl_r = ua; shr_r = ub; wrap_r = la;
+                } else if tape[ub] == OP_VEC_SHL && tape[ua] == OP_VEC_SHR {
+                    shl_r = ub; shr_r = ua; wrap_r = rb;
+                }
+                if shl_r != 0u32 && tape[shl_r + 6] == tape[shr_r + 6] && ucnt[row_index(shl_r)] == 1u32 {
+                    let sty = tape[shl_r + 6];
+                    let w = if sty == TY_U32X8 || sty == TY_U32X4 { 32u32 }
+                        else if sty == TY_U64X4 || sty == TY_U64X2 { 64u32 } else { 0u32 };
+                    let k_l = tape[shl_r + 2];
+                    let k_r = tape[shr_r + 2];
+                    var x_l = unalias(tape, tape[shl_r + 1]);
+                    var x_r = unalias(tape, tape[shr_r + 1]);
+                    if x_l >= TAPE_FIRST_ROW && x_l < end && tape[x_l] == OP_VEC_REINTERPRET { x_l = unalias(tape, tape[x_l + 1]); }
+                    if x_r >= TAPE_FIRST_ROW && x_r < end && tape[x_r] == OP_VEC_REINTERPRET { x_r = unalias(tape, tape[x_r + 1]); }
+                    if w != 0u32 && k_l > 0u32 && k_l < w && k_l + k_r == w && x_l == x_r &&
+                        wrap_r >= TAPE_FIRST_ROW && wrap_r < end && tape[wrap_r + 6] == tape[r + 6] {
+                        tape[shl_r] = OP_VEC_ROTL;
+                        tape[r] = OP_ALIAS;
+                        tape[r + 1] = wrap_r;
+                        tape[r + 2] = 0u32;
+                        tape[r + 3] = 0u32;
+                        tape[r + 4] = 0u32;
+                        tape[r + 5] = 0u32;
+                        tape[6] = tape[6] | 131072u32;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    if changed {
+        r = TAPE_FIRST_ROW;
+        while r < end {
+            canonicalize_operand_aliases(tape, r, tape[r]);
+            r = r + TAPE_STRIDE;
+        }
+    }
+}
+
 fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, module: Words, fn_row: U32, dbg: Words) -> U32 {
     var result = result_in;
     let pflags = target_profile_flags(prof);
@@ -6800,6 +7012,7 @@ fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, modu
         if each_pass && !verify_ir_pass(tape, module, fn_row, result, VERIFY_PASS_ALIAS_REINTERP) { return 0; }
     }
     result = native_simplify_cmp_and_mul(tape, result, dbg);
+    native_fold_vec_shifts(tape);
     if each_pass && !verify_ir_pass(tape, module, fn_row, result, VERIFY_PASS_MID_END) { return 0; }
     if (pflags & TPROF_IFCONV) != 0 {
         result = native_ifconv_diamonds(tape, result, prof);
