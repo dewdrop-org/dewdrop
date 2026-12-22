@@ -3034,6 +3034,98 @@ fn native_ifconv_gap_clean(tape: Words, from_row: U32, to_row: U32) -> Bool {
     true
 }
 
+fn native_ifconv_mem_mut(tape: Words, row: U32, op: U32) -> Bool {
+    if op == OP_MEM_STORE || op == OP_CALL || op == OP_CALL_INDIRECT || op == OP_RUNTIME_CALL ||
+        packed_mem_op(op) || op == OP_BLACK_BOX || op == OP_TRAP || op == OP_UNREACHABLE {
+        return true;
+    }
+    if native_effect_op(op) && op != OP_MEM_LOAD && op != OP_STACK_ALLOCA &&
+        op != OP_ADDR_STATIC && op != OP_ADDR_FUNC {
+        return true;
+    }
+    op < TAPE_OP_SCALAR_LIMIT && active_memory_op(tape, row, op)
+}
+
+// Sound single-predecessor CSE from dominating block `[br_blk .. br)` into a single-pred
+// branch arm `arm_blk`. Aliases redundant pure ops and non-volatile OP_MEM_LOADs (when no
+// memory-mutating op intervenes) in-place, preserving row indices & debug side-tables.
+fn native_ifconv_cse_arm(tape: Words, br_span: U64, br: U32, arm_res: U64, end: U32) -> Bool {
+    let br_blk = u32_low(br_span);
+    let mem_start = u32_high(br_span);
+    let arm_blk = u32_low(arm_res);
+    let result = u32_high(arm_res);
+    var aliased = false;
+    var arm_dirty = false;
+    var r = arm_blk + TAPE_STRIDE;
+    while r < end {
+        let op = tape[r];
+        if op == OP_EDGE || op == OP_BRANCH || op == OP_BLOCK || op == OP_RETURN ||
+            op == OP_TRAP || op == OP_UNREACHABLE || op == OP_MATCH_TABLE {
+            break;
+        }
+        if native_ifconv_skip_meta(op) {
+            r = r + TAPE_STRIDE;
+            continue;
+        }
+        if r != result && op == OP_MEM_LOAD && (tape[r + 2] & 32u32) == 0u32 && !arm_dirty {
+            let a = unalias(tape, tape[r + 1]);
+            let mf = tape[r + 2];
+            let ty = tape[r + 6];
+            var p = mem_start;
+            while p < br {
+                if tape[p] == OP_MEM_LOAD && (tape[p + 2] & 32u32) == 0u32 &&
+                    tape[p + 2] == mf && tape[p + 6] == ty && unalias(tape, tape[p + 1]) == a {
+                    tape[r] = OP_ALIAS;
+                    tape[r + 1] = p;
+                    tape[r + 2] = 0u32;
+                    tape[r + 3] = 0u32;
+                    tape[r + 4] = 0u32;
+                    tape[r + 5] = 0u32;
+                    tape[6] = tape[6] | 131072u32;
+                    aliased = true;
+                    break;
+                }
+                p = p + TAPE_STRIDE;
+            }
+        } else if r != result && native_ifconv_pure_op(tape, r) {
+            let l = unalias(tape, tape[r + 1]);
+            let is_bin = binary_instruction(op);
+            let rr = if is_bin { unalias(tape, tape[r + 2]) } else { 0u32 };
+            let comm = is_bin && native_commutative(op);
+            let ty = tape[r + 6];
+            var p = br_blk;
+            while p < br {
+                if tape[p] == op && tape[p + 6] == ty {
+                    let pl = unalias(tape, tape[p + 1]);
+                    var matched = false;
+                    if !is_bin {
+                        matched = pl == l;
+                    } else {
+                        let pr = unalias(tape, tape[p + 2]);
+                        matched = (pl == l && pr == rr) || (comm && pl == rr && pr == l);
+                    }
+                    if matched {
+                        tape[r] = OP_ALIAS;
+                        tape[r + 1] = p;
+                        tape[r + 2] = 0u32;
+                        tape[r + 3] = 0u32;
+                        tape[r + 4] = 0u32;
+                        tape[r + 5] = 0u32;
+                        tape[6] = tape[6] | 131072u32;
+                        aliased = true;
+                        break;
+                    }
+                }
+                p = p + TAPE_STRIDE;
+            }
+        } else if native_ifconv_mem_mut(tape, r, op) {
+            arm_dirty = true;
+        }
+        r = r + TAPE_STRIDE;
+    }
+    aliased
+}
+
 fn native_ifconv_scan_arm(tape: Words, blk: U32, end: U32, max_ops: U32, result: U32) -> U64 {
     returns(r => r == 0u64 || u32_high(r) <= max_ops)
     // Returns u32_pair(edge_row, op_count), or 0u64 if ineligible.
@@ -3184,6 +3276,31 @@ fn native_ifconv_diamonds(tape: Words, result_in: U32, prof: TargetProfile) -> U
         if preds[row_index(yes)] != 1 || preds[row_index(no)] != 1 { continue; }
         let pred = unalias(tape, tape[br + 1]);
         if pred < TAPE_FIRST_ROW || pred >= br || tape[pred] == OP_TOMBSTONE || tape[pred + 6] != TY_BOOL { continue; }
+
+        // CSE pure ops & un-clobbered OP_MEM_LOADs from `br`'s block into single-pred arms
+        // so patterns like `if (a[j] < best) { best = a[j]; best_i = j; }` become pure cmov diamonds.
+        var br_blk = br;
+        while br_blk > TAPE_FIRST_ROW {
+            br_blk = br_blk - TAPE_STRIDE;
+            if tape[br_blk] == OP_BLOCK { break; }
+        }
+        var mem_start = br;
+        var ms = br;
+        while ms > br_blk {
+            ms = ms - TAPE_STRIDE;
+            let mop = tape[ms];
+            if mop == OP_BLOCK { break; }
+            if native_ifconv_mem_mut(tape, ms, mop) { break; }
+            mem_start = ms;
+        }
+        if native_ifconv_cse_arm(tape, u32_pair(br_blk, mem_start), br, u32_pair(yes, result), end) {
+            aliased_any = true;
+            changed = true;
+        }
+        if native_ifconv_cse_arm(tape, u32_pair(br_blk, mem_start), br, u32_pair(no, result), end) {
+            aliased_any = true;
+            changed = true;
+        }
 
         let y_scan = native_ifconv_scan_arm(tape, yes, end, max_bool_ops, result);
         if y_scan == 0u64 { continue; }
