@@ -3443,6 +3443,148 @@ fn native_ifconv_try_multipred(
     true
 }
 
+fn native_ifconv_scan_select_load_arm(tape: Words, blk: U32, end: U32, max_ops: U32, result: U32) -> U64 {
+    // Returns u32_pair(edge_row, load_row) if arm has only pure addr ops (<= max_ops)
+    // followed by a single non-volatile/non-atomic OP_MEM_LOAD and OP_EDGE; else 0u64.
+    var scan = blk + TAPE_STRIDE;
+    var ops = 0u32;
+    var ld_row = 0u32;
+    while scan < end {
+        let op = tape[scan];
+        if op == OP_EDGE {
+            if ld_row == 0u32 { return 0u64; }
+            return u32_pair(scan, ld_row);
+        }
+        if native_ifconv_skip_meta(op) {
+            scan = scan + TAPE_STRIDE;
+            continue;
+        }
+        if scan == result { return 0u64; }
+        if ld_row != 0u32 { return 0u64; }
+        if op == OP_MEM_LOAD {
+            if (tape[scan + 2] & 416u32) != 0u32 { return 0u64; }
+            ld_row = scan;
+            scan = scan + TAPE_STRIDE;
+            continue;
+        }
+        if op == OP_REBRAND && !vector_type(tape[scan + 6]) && !float_type(tape[scan + 6]) {
+            scan = scan + TAPE_STRIDE;
+            continue;
+        }
+        if !(native_ifconv_pure_op(tape, scan) || op == OP_ADDR_STATIC) { return 0u64; }
+        if ops >= max_ops { return 0u64; }
+        ops = ops + 1u32;
+        scan = scan + TAPE_STRIDE;
+    }
+    0u64
+}
+
+// Non-speculative select-address diamond if-conversion:
+// Converts `if (c) *addr_y else *addr_n` (identical load width/sign/flags) into
+// `p = select(c, addr_y, addr_n); *p`, eliminating random branch mispredictions
+// without ever speculating an untaken load. Preserves all row indices in-place.
+fn native_ifconv_try_select_load(
+    tape: Words,
+    preds: Words,
+    blk_phi_cnt: Words,
+    br_pred: U64,
+    arms: U64,
+    em_res: U64
+) -> Bool {
+    let end = tape.length;
+    let br = u32_low(br_pred);
+    let pred = u32_high(br_pred);
+    let yes = u32_low(arms);
+    let no = u32_high(arms);
+    let entry_mark = u32_low(em_res);
+    let result = u32_high(em_res);
+
+    let y_sl = native_ifconv_scan_select_load_arm(tape, yes, end, 6u32, result);
+    if y_sl == 0u64 { return false; }
+    let n_sl = native_ifconv_scan_select_load_arm(tape, no, end, 6u32, result);
+    if n_sl == 0u64 { return false; }
+    let e_yes = u32_low(y_sl);
+    let y_ld = u32_high(y_sl);
+    let e_no = u32_low(n_sl);
+    let n_ld = u32_high(n_sl);
+    if (tape[e_yes + 5] & U32_BIT30) != 0u32 || (tape[e_no + 5] & U32_BIT30) != 0u32 { return false; }
+    if tape[e_yes + 6] != 0u32 || tape[e_no + 6] != 0u32 { return false; }
+    let merge = tape[e_yes + 2];
+    if merge == 0u32 || merge != tape[e_no + 2] || merge <= e_yes || merge <= e_no || merge >= end { return false; }
+    if tape[merge] != OP_BLOCK || tape[merge + 2] != 0u32 { return false; }
+    if preds[row_index(merge)] != 2u32 || blk_phi_cnt[row_index(merge)] != 1u32 { return false; }
+    if entry_mark >= br && entry_mark <= merge { return false; }
+
+    let order1 = native_ifconv_gap_clean(tape, br, yes) &&
+        native_ifconv_gap_clean(tape, e_yes, no) &&
+        native_ifconv_gap_clean(tape, e_no, merge);
+    let order2 = !order1 && native_ifconv_gap_clean(tape, br, no) &&
+        native_ifconv_gap_clean(tape, e_no, yes) &&
+        native_ifconv_gap_clean(tape, e_yes, merge);
+    if !order1 && !order2 { return false; }
+
+    let ym_pair = native_ifconv_collect_moves(tape, e_yes, 1u32);
+    let nm_pair = native_ifconv_collect_moves(tape, e_no, 1u32);
+    if ym_pair == 0u64 || nm_pair == 0u64 { return false; }
+    let ym0 = u32_low(ym_pair);
+    let nm0 = u32_low(nm_pair);
+    let phi0 = tape[ym0 + 6];
+    if phi0 <= merge || phi0 >= end || tape[phi0] != OP_PHI || tape[phi0 + 2] != merge { return false; }
+    if tape[nm0 + 6] != phi0 { return false; }
+    if unalias(tape, tape[ym0 + 1]) != y_ld || unalias(tape, tape[nm0 + 1]) != n_ld { return false; }
+
+    let mf = tape[y_ld + 2];
+    if tape[n_ld + 2] != mf || (mf & 416u32) != 0u32 { return false; }
+    let ty0 = tape[phi0 + 6];
+    if tape[y_ld + 6] != ty0 || tape[n_ld + 6] != ty0 { return false; }
+    if !(integer_type(ty0) || ty0 == TY_BOOL || float_type(ty0)) { return false; }
+
+    let addr_y = unalias(tape, tape[y_ld + 1]);
+    let addr_n = unalias(tape, tape[n_ld + 1]);
+    if addr_y < TAPE_FIRST_ROW || addr_y >= y_ld || addr_n < TAPE_FIRST_ROW || addr_n >= n_ld { return false; }
+    if tape[addr_y] == OP_TOMBSTONE || tape[addr_n] == OP_TOMBSTONE { return false; }
+    let addr_ty = tape[addr_y + 6];
+    if tape[addr_n + 6] != addr_ty { return false; }
+    if addr_ty != TY_U64 && addr_ty != TY_I64 && addr_ty != TY_USIZE64 && addr_ty != TY_ISIZE64 { return false; }
+
+    let e_first = if e_yes < e_no { e_yes } else { e_no };
+    let e_last = if e_yes > e_no { e_yes } else { e_no };
+    let early_ld = if y_ld < n_ld { y_ld } else { n_ld };
+    let late_ld = if y_ld > n_ld { y_ld } else { n_ld };
+
+    native_ifconv_tombstone_moves(tape, e_yes);
+    native_ifconv_tombstone_moves(tape, e_no);
+    tape_tombstone_row(tape, br);
+    tape_tombstone_row(tape, yes);
+    tape_tombstone_row(tape, no);
+    tape_tombstone_row(tape, e_first);
+    tape_tombstone_row(tape, e_last);
+    tape_tombstone_row(tape, merge);
+    tape_tombstone_row(tape, early_ld);
+
+    var load_addr = addr_y;
+    if addr_y == addr_n {
+        tape_tombstone_row(tape, late_ld);
+    } else {
+        tape[late_ld] = OP_SELECT;
+        tape[late_ld + 1] = addr_y;
+        tape[late_ld + 2] = addr_n;
+        tape[late_ld + 3] = pred;
+        tape[late_ld + 4] = 0u32;
+        tape[late_ld + 5] = 0u32;
+        tape[late_ld + 6] = addr_ty;
+        load_addr = late_ld;
+    }
+
+    tape[phi0] = OP_MEM_LOAD;
+    tape[phi0 + 1] = load_addr;
+    tape[phi0 + 2] = mf;
+    tape[phi0 + 3] = 0u32;
+    tape[phi0 + 4] = 0u32;
+    tape[phi0 + 5] = 0u32;
+    true
+}
+
 // TargetProfile-gated Tape-IR if-conversion: converts short, pure 2-arm scalar
 // mutable-phi diamonds (`if cond { pure ops; x = v1 } else { pure ops; x = v2 }`)
 // into straight-line pure ops + OP_SELECT -> OP_PHI so all targets (x86-64, AArch64,
@@ -3570,7 +3712,14 @@ fn native_ifconv_diamonds(tape: Words, result_in: U32, prof: TargetProfile) -> U
         }
 
         let y_scan = native_ifconv_scan_arm(tape, yes, end, max_bool_ops, result);
-        if y_scan == 0u64 { continue; }
+        if y_scan == 0u64 {
+            if is_non_wasm_cmov && native_ifconv_try_select_load(
+                tape, preds, blk_phi_cnt, u32_pair(br, pred), u32_pair(yes, no), u32_pair(entry_mark, result)
+            ) {
+                changed = true;
+            }
+            continue;
+        }
         let e_yes = u32_low(y_scan);
         let y_ops = u32_high(y_scan);
         let n_scan = native_ifconv_scan_arm(tape, no, end, max_bool_ops - y_ops, result);

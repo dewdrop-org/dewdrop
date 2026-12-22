@@ -757,7 +757,7 @@ fn x86_ve_plan_supported(ctx: X86VecCtx) -> Bool {
                     ik_i != VEC_IDIOM_REV_DP_MAX && ik_i != VEC_IDIOM_TRI_RASTER &&
                     ik_i != VEC_IDIOM_BYTE_LUT && ik_i != VEC_IDIOM_BITSET_QUERY &&
                     ik_i != VEC_IDIOM_BASE64_ENC12 && ik_i != VEC_IDIOM_BASE64_DEC4 &&
-                    ik_i != VEC_IDIOM_MATRIX_SLP {
+                    ik_i != VEC_IDIOM_MATRIX_SLP && ik_i != VEC_IDIOM_BYTE_LIFE_ROW {
                     return false;
                 }
             }
@@ -5992,6 +5992,170 @@ fn x86_ve_emit_idiom_tri_raster(ctx: X86VecCtx) -> U32 {
     1u32
 }
 
+fn x86_ve_emit_idiom_byte_life_row(ctx: X86VecCtx) -> U32 {
+    returns(r => r <= 1u32)
+    if ctx.state[1] == 0u32 { return 0u32; }
+    let code = ctx.code; let tape = ctx.tape;
+    let vplans = ctx.vplans; let poff = ctx.state[0];
+    let s_off = vplans[poff + VPLAN_F_STREAMS_OFF];
+    let inv_off = vplans[poff + VPLAN_F_INVS_OFF];
+    let x_phi = vplans[poff + VPLAN_F_IDX_PHI];
+    let lim = vplans[poff + VPLAN_F_LIM_ROW];
+    let x_home = tape[x_phi + 5];
+    if x_home == 0u32 || x_home >= HOME_XMM_TAG { return 0u32; }
+    if !x86_ve_gp_inv_ok(tape, lim) { return 0u32; }
+    let ym_r = vplans[inv_off];
+    let yc_r = vplans[inv_off + VPLAN_INV_STRIDE];
+    let yp_r = vplans[inv_off + 2u32 * VPLAN_INV_STRIDE];
+    if !x86_ve_gp_inv_ok(tape, ym_r) || !x86_ve_gp_inv_ok(tape, yc_r) || !x86_ve_gp_inv_ok(tape, yp_r) { return 0u32; }
+
+    // Trigger on x == 0 (works for both top- and bottom-tested loops), lim >= 64.
+    ve_nslot(code, RAX, x_home, true, false);
+    ve_cmp(code, RAX, 0u64, false);
+    ctx.exits.push(ve_j(code, JCC_JNE));
+    x86_ve_read_gp(code, tape, lim, RDX, false);
+    ve_cmp(code, RDX, 64u64, false);
+    ctx.exits.push(ve_j(code, JCC_JB));
+
+    ctx.state[12] = 255u32;
+    x86_ve_frame_enter(ctx);
+    // Stage all 5 invariants via RAX before writing R8..R15 so no live register is clobbered.
+    x86_ve_read_gp(code, tape, vplans[s_off], RAX, true); ve_slot(code, RAX, 96u32, false);
+    x86_ve_read_gp(code, tape, vplans[s_off + VPLAN_STREAM_STRIDE], RAX, true); ve_slot(code, RAX, 104u32, false);
+    x86_ve_read_gp(code, tape, ym_r, RAX, tape[ym_r + 6] == TY_U64 || tape[ym_r + 6] == TY_I64 || tape[ym_r + 6] == TY_USIZE64 || tape[ym_r + 6] == TY_ISIZE64); ve_slot(code, RAX, 112u32, false);
+    x86_ve_read_gp(code, tape, yc_r, RAX, tape[yc_r + 6] == TY_U64 || tape[yc_r + 6] == TY_I64 || tape[yc_r + 6] == TY_USIZE64 || tape[yc_r + 6] == TY_ISIZE64); ve_slot(code, RAX, 120u32, false);
+    x86_ve_read_gp(code, tape, yp_r, RAX, tape[yp_r + 6] == TY_U64 || tape[yp_r + 6] == TY_I64 || tape[yp_r + 6] == TY_USIZE64 || tape[yp_r + 6] == TY_ISIZE64); ve_slot(code, RAX, 128u32, false);
+
+    ve_slot(code, R8, 96u32, true); ve_slot(code, RAX, 112u32, true); ve_alu(code, OP_I32_ADD, true, R8, RAX);   // R8 = cur + ym
+    ve_slot(code, R9, 96u32, true); ve_slot(code, RAX, 120u32, true); ve_alu(code, OP_I32_ADD, true, R9, RAX);   // R9 = cur + yc
+    ve_slot(code, R10, 96u32, true); ve_slot(code, RAX, 128u32, true); ve_alu(code, OP_I32_ADD, true, R10, RAX); // R10 = cur + yp
+    ve_slot(code, R11, 104u32, true); ve_slot(code, RAX, 120u32, true); ve_alu(code, OP_I32_ADD, true, R11, RAX);// R11 = nxt + yc
+    ve_slot(code, R12, 72u32, true); // R12 = lim
+
+    // Sound disjointness checks: [R11, R11+R12) must not overlap [R8/R9/R10, +R12).
+    let early_ex: Array<U32> = [];
+    var ri = 0u32;
+    while ri < 3u32 {
+        invariant ri <= 3u32
+        decreases 3u32 - ri
+        let sr = R8 + ri;
+        ve_mov(code, RAX, R11, true); ve_alu(code, OP_I32_SUB, true, RAX, sr);
+        ve_alu(code, OP_I32_EQ, true, RAX, R12); early_ex.push(ve_j(code, JCC_JB));
+        ve_mov(code, RAX, sr, true); ve_alu(code, OP_I32_SUB, true, RAX, R11);
+        ve_alu(code, OP_I32_EQ, true, RAX, R12); early_ex.push(ve_j(code, JCC_JB));
+        ri = ri + 1u32;
+    }
+
+    // Compute boundary cell x = 0 (xm = lim - 1, xc = 0, xp = 1) into nxt[yc + 0].
+    ve_mov(code, R14, R12, true); ve_sub(code, R14, 1u32, true); // R14 = lim - 1
+    let _ = x86_load_u8_sib(code, R15, R8 | (R14 << 8), 0u32);
+    let _ = x86_mem_gp_base(code, RAX, R8, 0u32, 0u32); ve_alu(code, OP_I32_ADD, false, R15, RAX);
+    let _ = x86_mem_gp_base(code, RAX, R8, 1u32, 0u32); ve_alu(code, OP_I32_ADD, false, R15, RAX);
+    let _ = x86_load_u8_sib(code, RAX, R9 | (R14 << 8), 0u32); ve_alu(code, OP_I32_ADD, false, R15, RAX);
+    let _ = x86_mem_gp_base(code, RAX, R9, 1u32, 0u32); ve_alu(code, OP_I32_ADD, false, R15, RAX);
+    let _ = x86_load_u8_sib(code, RAX, R10 | (R14 << 8), 0u32); ve_alu(code, OP_I32_ADD, false, R15, RAX);
+    let _ = x86_mem_gp_base(code, RAX, R10, 0u32, 0u32); ve_alu(code, OP_I32_ADD, false, R15, RAX);
+    let _ = x86_mem_gp_base(code, RAX, R10, 1u32, 0u32); ve_alu(code, OP_I32_ADD, false, R15, RAX);
+    let _ = x86_mem_gp_base(code, RDX, R9, 0u32, 0u32);
+    ve_imm(code, RAX, 0u64, false); ve_imm(code, RCX, 1u64, false);
+    let _ = x86_test_rr(code, false, RDX, RDX);
+    let _ = x86_cmov_rr(code, JCC_JNE, false, RAX, RCX);
+    ve_imm(code, RDX, 0u64, false);
+    ve_cmp(code, R15, 2u64, false);
+    let _ = x86_cmov_rr(code, JCC_JNE, false, RAX, RDX);
+    ve_cmp(code, R15, 3u64, false);
+    let _ = x86_cmov_rr(code, JCC_JE, false, RAX, RCX);
+    let _ = x86_store_u8_base(code, RAX, R11, 0u32);
+
+    // Constants: ymm11=0, ymm12=0xE0, ymm13=3, ymm14=2, ymm15=1 (32-bit vpbroadcastd).
+    let _ = x86_vex_vxorps_zero(code, 11u32);
+    x86_ve_bcast_u32(code, 12u32, 0xE0E0_E0E0u32, false);
+    x86_ve_bcast_u32(code, 13u32, 0x0303_0303u32, false);
+    x86_ve_bcast_u32(code, 14u32, 0x0202_0202u32, false);
+    x86_ve_bcast_u32(code, 15u32, 0x0101_0101u32, false);
+
+    ve_imm(code, R13, 1u64, true); // x = 1
+    ve_mov(code, R14, R12, true); ve_sub(code, R14, 33u32, true); // last_start = lim - 33
+
+    let paddb = vsp(VOP_VPADDB); let por = vsp(VOP_VPOR); let pand = vsp(VOP_VPAND);
+    let pandn = vsp(VOP_VPANDN); let cmpeqb = vsp(VOP_VPCMPEQB);
+    let sib_m = R8 | (R13 << 8); let sib_c = R9 | (R13 << 8);
+    let sib_p = R10 | (R13 << 8); let sib_d = R11 | (R13 << 8);
+    let m1 = 0xFFFF_FFFFu32;
+
+    x86_align_nops(code, X86_VE_ALIGN_LOOP);
+    let lp = code[0];
+    // Load 8 neighbors -> sum in ymm0, bitwise-OR in ymm1.
+    ve_vsib(code, 0u32, sib_m, m1, false);
+    x86_ve_vmove(code, 1u32, 0u32, true);
+    ve_vsib(code, 3u32, sib_m, 0u32, false); ve_vbin(code, paddb, 0u32, 0u32, 3u32); ve_vbin(code, por, 1u32, 1u32, 3u32);
+    ve_vsib(code, 3u32, sib_m, 1u32, false); ve_vbin(code, paddb, 0u32, 0u32, 3u32); ve_vbin(code, por, 1u32, 1u32, 3u32);
+    ve_vsib(code, 3u32, sib_c, m1, false); ve_vbin(code, paddb, 0u32, 0u32, 3u32); ve_vbin(code, por, 1u32, 1u32, 3u32);
+    ve_vsib(code, 3u32, sib_c, 1u32, false); ve_vbin(code, paddb, 0u32, 0u32, 3u32); ve_vbin(code, por, 1u32, 1u32, 3u32);
+    ve_vsib(code, 3u32, sib_p, m1, false); ve_vbin(code, paddb, 0u32, 0u32, 3u32); ve_vbin(code, por, 1u32, 1u32, 3u32);
+    ve_vsib(code, 3u32, sib_p, 0u32, false); ve_vbin(code, paddb, 0u32, 0u32, 3u32); ve_vbin(code, por, 1u32, 1u32, 3u32);
+    ve_vsib(code, 3u32, sib_p, 1u32, false); ve_vbin(code, paddb, 0u32, 0u32, 3u32); ve_vbin(code, por, 1u32, 1u32, 3u32);
+    // Overflow guard: bail to scalar if any neighbor byte >= 32 (8 * 31 = 248 <= 255).
+    ve_vbin(code, pand, 3u32, 1u32, 12u32);
+    ve_vbin(code, cmpeqb, 3u32, 3u32, 11u32);
+    let _ = x86_vex_vpmovmskb_rr(code, RAX, 3u32);
+    ve_cmp(code, RAX, U64_LOW32_MASK, false);
+    let j_ovf = ve_j(code, JCC_JNE);
+
+    ve_vsib(code, 2u32, sib_c, 0u32, false); // alive
+    ve_vbin(code, cmpeqb, 3u32, 0u32, 13u32); // n == 3
+    ve_vbin(code, cmpeqb, 4u32, 0u32, 14u32); // n == 2
+    ve_vbin(code, cmpeqb, 5u32, 2u32, 11u32); // alive == 0
+    ve_vbin(code, pandn, 4u32, 5u32, 4u32);   // (alive != 0) & (n == 2)
+    ve_vbin(code, por, 3u32, 3u32, 4u32);
+    ve_vbin(code, pand, 3u32, 3u32, 15u32);
+    ve_vsib(code, 3u32, sib_d, 0u32, true);
+
+    // If R13 == R14 (finished final chunk), compute x = lim - 1 and exit with x = lim;
+    // else advance by 32 clamped to R14.
+    ve_alu(code, OP_I32_EQ, true, R13, R14);
+    let j_done = ve_j(code, JCC_JE);
+    ve_add(code, R13, 32u32, true);
+    ve_alu(code, OP_I32_EQ, true, R13, R14);
+    let _ = x86_cmov_rr(code, JCC_JA, true, R13, R14);
+    ve_patch(code, ve_j(code, 0u32), lp);
+
+    ve_patch(code, j_done, code[0]);
+    // Compute boundary cell x = lim - 1 (xm = lim - 2, xc = lim - 1, xp = 0) into nxt[yc + lim - 1].
+    ve_mov(code, R14, R12, true); ve_sub(code, R14, 1u32, true); // R14 = lim - 1
+    let _ = x86_load_u8_sib(code, R15, R8 | (R14 << 8), m1);
+    let _ = x86_load_u8_sib(code, RAX, R8 | (R14 << 8), 0u32); ve_alu(code, OP_I32_ADD, false, R15, RAX);
+    let _ = x86_mem_gp_base(code, RAX, R8, 0u32, 0u32); ve_alu(code, OP_I32_ADD, false, R15, RAX);
+    let _ = x86_load_u8_sib(code, RAX, R9 | (R14 << 8), m1); ve_alu(code, OP_I32_ADD, false, R15, RAX);
+    let _ = x86_mem_gp_base(code, RAX, R9, 0u32, 0u32); ve_alu(code, OP_I32_ADD, false, R15, RAX);
+    let _ = x86_load_u8_sib(code, RAX, R10 | (R14 << 8), m1); ve_alu(code, OP_I32_ADD, false, R15, RAX);
+    let _ = x86_load_u8_sib(code, RAX, R10 | (R14 << 8), 0u32); ve_alu(code, OP_I32_ADD, false, R15, RAX);
+    let _ = x86_mem_gp_base(code, RAX, R10, 0u32, 0u32); ve_alu(code, OP_I32_ADD, false, R15, RAX);
+    let _ = x86_load_u8_sib(code, RDX, R9 | (R14 << 8), 0u32);
+    ve_imm(code, RAX, 0u64, false); ve_imm(code, RCX, 1u64, false);
+    let _ = x86_test_rr(code, false, RDX, RDX);
+    let _ = x86_cmov_rr(code, JCC_JNE, false, RAX, RCX);
+    ve_imm(code, RDX, 0u64, false);
+    ve_cmp(code, R15, 2u64, false);
+    let _ = x86_cmov_rr(code, JCC_JNE, false, RAX, RDX);
+    ve_cmp(code, R15, 3u64, false);
+    let _ = x86_cmov_rr(code, JCC_JE, false, RAX, RCX);
+    let _ = x86_store_u8_sib(code, RAX, R11 | (R14 << 8), 0u32);
+    ve_mov(code, R13, R12, true); // x = lim (entire row finished!)
+
+    ve_patch(code, j_ovf, code[0]);
+    ve_mov(code, RCX, R13, true);
+    x86_ve_restore_pop(ctx, true);
+    ve_nslot(code, RCX, x_home, false, true);
+    let j_end = ve_j(code, 0u32);
+
+    x86_ve_patch_list(code, &early_ex, code[0]);
+    x86_ve_restore_pop(ctx, false);
+    ve_patch(code, j_end, code[0]);
+    x86_ve_patch_list(code, ctx.exits, code[0]);
+    1u32
+}
+
 fn x86_ve_emit_idiom(ctx: X86VecCtx) -> U32 {
     let clen = ctx.code.length; if clen < 2u32 { return 0u32; } prove clen >= 2u32;
     let vplans = ctx.vplans; let poff = ctx.state[0];
@@ -6012,6 +6176,7 @@ fn x86_ve_emit_idiom(ctx: X86VecCtx) -> U32 {
     if ikind == VEC_IDIOM_MATRIX_SLP { return x86_ve_emit_idiom_matrix_slp(ctx); }
     if ikind == VEC_IDIOM_REV_DP_MAX { return x86_ve_emit_idiom_rev_dp_max(ctx); }
     if ikind == VEC_IDIOM_TRI_RASTER { return x86_ve_emit_idiom_tri_raster(ctx); }
+    if ikind == VEC_IDIOM_BYTE_LIFE_ROW { return x86_ve_emit_idiom_byte_life_row(ctx); }
     0u32
 }
 
