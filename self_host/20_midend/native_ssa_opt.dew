@@ -253,7 +253,11 @@ fn target_profile_vector_op_cost(prof: TargetProfile, node_kind: U32, sub_op: U3
     if !target_profile_vec_enabled(prof) { return U32_MAX; }
     if node_kind == VEC_PLAN_GATHER {
         if !target_profile_has_gather(prof) { return U32_MAX; }
-        return if target_profile_has_rvv(prof) { 30u32 } else { 40u32 };
+        if target_profile_has_rvv(prof) { return 30u32; }
+        if target_profile_has_neon(prof) {
+            return if elem_scale == 3u32 { 68u32 } else { 115u32 };
+        }
+        return 40u32;
     }
     if node_kind == VEC_PLAN_FMA {
         if !target_profile_has_fma(prof) { return U32_MAX; }
@@ -1308,6 +1312,16 @@ recursive fn native_licm_mark_chain(tape: Words, is_inv: Words, hoist: Words, no
     prove hoist[idx] == 1u32 && node > hdr && node < lb
     let op = tape[node];
     if native_licm_zero_op(op) { return; }
+    if op == OP_RUNTIME_CALL {
+        let al = tape[node + 2];
+        native_licm_mark_chain(tape, is_inv, hoist, al, hdr, lb);
+        return;
+    }
+    if op == OP_ARG_LINK || op == OP_GUARD_TRUE {
+        let l = unalias(tape, tape[node + 1]);
+        native_licm_mark_chain(tape, is_inv, hoist, l, hdr, lb);
+        return;
+    }
     let l = unalias(tape, tape[node + 1]);
     native_licm_mark_chain(tape, is_inv, hoist, l, hdr, lb);
     if !native_licm_unary_op(op) {
@@ -1318,6 +1332,50 @@ recursive fn native_licm_mark_chain(tape: Words, is_inv: Words, hoist: Words, no
             native_licm_mark_chain(tape, is_inv, hoist, t3, hdr, lb);
         }
     }
+}
+
+// Returns true iff a counted loop header `hdr` (with single preheader edge `pre_edge`)
+// is statically guaranteed to execute iteration 0 (e.g. `var x = 0u32; while x < 102u32`).
+fn native_licm_loop_must_enter(tape: Words, hdr: U32, pre_edge: U32, lb: U32) -> Bool {
+    if lb <= hdr + TAPE_STRIDE { return false; }
+    var br = 0u32;
+    var r = hdr + TAPE_STRIDE;
+    while lb - r >= TAPE_STRIDE {
+        invariant r <= lb
+        decreases lb - r
+        let op = tape[r];
+        if op == OP_BRANCH { br = r; break; }
+        if op == OP_BLOCK || op == OP_EDGE || op == OP_RETURN { return false; }
+        r = r + TAPE_STRIDE;
+    }
+    if br == 0u32 { return false; }
+    let body_blk = tape[br + 2];
+    if body_blk <= br || body_blk >= lb || tape[body_blk] != OP_BLOCK { return false; }
+    let cmp = unalias(tape, tape[br + 1]);
+    if cmp <= hdr || cmp >= br { return false; }
+    let cop = tape[cmp];
+    let cl = unalias(tape, tape[cmp + 1]);
+    let cr = unalias(tape, tape[cmp + 2]);
+    if cl <= hdr || cl >= cmp || tape[cl] != OP_PHI || tape[cl + 2] != hdr { return false; }
+    if cr < TAPE_FIRST_ROW || cr >= tape.length || tape[cr] != OP_CONST { return false; }
+    var init_v = 0u32;
+    var mv = tape[pre_edge + 3];
+    while mv != 0u32 {
+        if tape[mv + 6] == cl { init_v = unalias(tape, tape[mv + 1]); break; }
+        mv = tape[mv + 2];
+    }
+    if init_v < TAPE_FIRST_ROW || init_v >= tape.length || tape[init_v] != OP_CONST { return false; }
+    let ib = constant_bits_at(tape, init_v);
+    let lb_bits = constant_bits_at(tape, cr);
+    if cop == OP_I32_LT_U { return u32_low(ib) < u32_low(lb_bits); }
+    if cop == OP_I32_LE_U { return u32_low(ib) <= u32_low(lb_bits); }
+    if cop == OP_I32_LT_S { return reinterpret::<I32>(u32_low(ib)) < reinterpret::<I32>(u32_low(lb_bits)); }
+    if cop == OP_I32_LE_S { return reinterpret::<I32>(u32_low(ib)) <= reinterpret::<I32>(u32_low(lb_bits)); }
+    if cop == OP_I64_LT_U { return ib < lb_bits; }
+    if cop == OP_I64_LE_U { return ib <= lb_bits; }
+    if cop == OP_I64_LT_S { return reinterpret::<I64>(ib) < reinterpret::<I64>(lb_bits); }
+    if cop == OP_I64_LE_S { return reinterpret::<I64>(ib) <= reinterpret::<I64>(lb_bits); }
+    false
 }
 
 fn native_licm_sib_free_mul(tape: Words, inv_b: U32, lin_off: U32, base_n: U32) -> Bool {
@@ -1551,6 +1609,8 @@ fn native_loop_licm_ivsr_once(tape: Words, result: U32, prof: TargetProfile, all
         var second_br = 0u32;
         var nest_end = 0u32;
         var has_loop_mul = false;
+        var has_len_mut = false;
+        var has_len_or_guard = false;
         var inv_cnt = 0u32;
         var has_csplat = false;
         var r = hdr + 7;
@@ -1564,6 +1624,18 @@ fn native_loop_licm_ivsr_once(tape: Words, result: U32, prof: TargetProfile, all
                 }
                 nested_r = r <= nest_end;
                 in_nested[ri] = if nested_r { 1u32 } else { 0u32 };
+            }
+            if rop == OP_CALL || rop == OP_CALL_INDIRECT {
+                has_len_mut = true;
+            } else if rop == OP_RUNTIME_CALL {
+                let svc_l = tape[r + 1] & RUNTIME_SVC_MASK;
+                if native_len_svc_is_len(svc_l) {
+                    has_len_or_guard = true;
+                } else if !native_len_svc_preserves_len(svc_l) && !native_len_svc_is_set(svc_l) {
+                    has_len_mut = true;
+                }
+            } else if rop == OP_GUARD_TRUE {
+                has_len_or_guard = true;
             }
             if rop == OP_PHI && tape[r + 2] == hdr {
                 phi_cnt = phi_cnt + 1;
@@ -1604,6 +1676,58 @@ fn native_loop_licm_ivsr_once(tape: Words, result: U32, prof: TargetProfile, all
 
         // Collect up to 4 counted induction variables at hdr (supporting general constant steps).
         let multi_back = hdr_mb[hdr_ri] != 0;
+        var hoisted_roots = 0u32;
+        // 0. Hoist loop-invariant `SVC_*_LEN*` and guaranteed-entry `OP_GUARD_TRUE` out of single-block inner loops.
+        if inner && !multi_back && br_cnt == 1u32 && !has_len_mut && has_len_or_guard {
+            let must_enter = native_licm_loop_must_enter(tape, hdr, pre_edge, lb);
+            r = hdr + 7;
+            ri = hdr_ri + 1;
+            while r < lb {
+                let rop_g = tape[r];
+                if rop_g == OP_RUNTIME_CALL && r != result {
+                    let svc_g = tape[r + 1] & RUNTIME_SVC_MASK;
+                    let al_g = tape[r + 2];
+                    if native_len_svc_is_len(svc_g) && al_g > hdr && al_g < r &&
+                        tape[al_g] == OP_ARG_LINK && tape[al_g + 2] == 0u32 {
+                        let arr_g = unalias(tape, tape[al_g + 1]);
+                        if arr_g >= TAPE_FIRST_ROW && native_licm_is_inv(tape, is_inv, arr_g, pre_edge) &&
+                            native_licm_len_loop_safe(tape, arr_g, hdr, lb) {
+                            is_inv[row_index(al_g)] = 2;
+                            is_inv[ri] = 2;
+                            inv_cnt = inv_cnt + 1;
+                        }
+                    }
+                } else if r != result && is_inv[ri] != 2 && native_licm_pure_op(rop_g, tape[r + 6]) {
+                    if !native_licm_zero_op(rop_g) {
+                        let l_g = unalias(tape, tape[r + 1]);
+                        if native_licm_unary_op(rop_g) {
+                            if l_g >= 7 && native_licm_is_inv(tape, is_inv, l_g, pre_edge) {
+                                is_inv[ri] = 2;
+                                inv_cnt = inv_cnt + 1;
+                            }
+                        } else {
+                            let rr_g = unalias(tape, tape[r + 2]);
+                            let r3_g = if rop_g == OP_SELECT { unalias(tape, tape[r + 3]) } else { 0u32 };
+                            if l_g >= 7 && rr_g >= 7 && native_licm_is_inv(tape, is_inv, l_g, pre_edge) &&
+                                native_licm_is_inv(tape, is_inv, rr_g, pre_edge) &&
+                                (rop_g != OP_SELECT || (r3_g >= 7 && native_licm_is_inv(tape, is_inv, r3_g, pre_edge))) {
+                                is_inv[ri] = 2;
+                                inv_cnt = inv_cnt + 1;
+                            }
+                        }
+                    }
+                } else if must_enter && rop_g == OP_GUARD_TRUE {
+                    let cond_g = unalias(tape, tape[r + 1]);
+                    if cond_g >= TAPE_FIRST_ROW && native_licm_is_inv(tape, is_inv, cond_g, pre_edge) {
+                        is_inv[ri] = 2;
+                        native_licm_mark_chain(tape, is_inv, hoist, r, hdr, lb);
+                        hoisted_roots = hoisted_roots + 1;
+                    }
+                }
+                r = r + 7;
+                ri = ri + 1;
+            }
+        }
         var iv_cnt = 0u32;
         let max_phi_ivsr = if inner { 7u32 } else { 5u32 };
         if has_loop_mul && !multi_back && phi_cnt <= max_phi_ivsr {
@@ -1796,7 +1920,6 @@ fn native_loop_licm_ivsr_once(tape: Words, result: U32, prof: TargetProfile, all
         }
 
         // 2. Count uses from variant rows and hoist invariant roots ONLY if inv_cnt != 0 and hoist possible.
-        var hoisted_roots = 0u32;
         if inv_cnt != 0 && (!multi_back || has_csplat) {
             r = hdr + 7;
             ri = hdr_ri + 1;
@@ -1840,6 +1963,14 @@ fn native_loop_licm_ivsr_once(tape: Words, result: U32, prof: TargetProfile, all
                 idx = idx - 1;
                 if (!allow_outer || in_nested[idx] == 0) && is_inv[idx] == 2 && hoist[idx] == 0 && vuse[idx] != 0 {
                     let rop = tape[r];
+                    if rop == OP_ARG_LINK || rop == OP_GUARD_TRUE { continue; }
+                    if rop == OP_RUNTIME_CALL {
+                        if !multi_back {
+                            native_licm_mark_chain(tape, is_inv, hoist, r, hdr, lb);
+                            hoisted_roots = hoisted_roots + 1;
+                        }
+                        continue;
+                    }
                     let is_zop = native_licm_zero_op(rop);
                     let l = if is_zop { 0u32 } else { unalias(tape, tape[r + 1]) };
                     let is_un = is_zop || native_licm_unary_op(rop);
@@ -2007,8 +2138,9 @@ fn native_loop_licm_ivsr_once(tape: Words, result: U32, prof: TargetProfile, all
                     if b_hoist[hri] == bid {
                         let hop = tape[hr];
                         let is_zop = native_licm_zero_op(hop);
-                        let hl = if is_zop { tape[hr + 1] } else { native_licm_resolve(tape, out, is_orig, remap, tape[hr + 1]) };
-                        let hrr = if is_zop || native_licm_unary_op(hop) { tape[hr + 2] }
+                        let hl = if is_zop || hop == OP_RUNTIME_CALL { tape[hr + 1] }
+                            else { native_licm_resolve(tape, out, is_orig, remap, tape[hr + 1]) };
+                        let hrr = if is_zop || native_licm_unary_op(hop) || hop == OP_ARG_LINK || hop == OP_GUARD_TRUE { tape[hr + 2] }
                             else { native_licm_resolve(tape, out, is_orig, remap, tape[hr + 2]) };
                         let np = native_licm_push_row(out, is_orig, hop, hl, hrr, tape[hr + 6]);
                         if hop == OP_SELECT {
@@ -3406,6 +3538,17 @@ fn native_ifconv_has_select(tape: Words, start: U32, stop: U32) -> Bool {
     false
 }
 
+fn native_ifconv_type_compat(a: U32, b: U32) -> Bool {
+    returns(ok => a != b || ok)
+    if a == b { return true; }
+    let a32 = a == TY_I32 || a == TY_U32 || a == TY_ISIZE32 || a == TY_USIZE32;
+    let b32 = b == TY_I32 || b == TY_U32 || b == TY_ISIZE32 || b == TY_USIZE32;
+    if a32 && b32 { return true; }
+    let a64 = a == TY_I64 || a == TY_U64 || a == TY_ISIZE64 || a == TY_USIZE64;
+    let b64 = b == TY_I64 || b == TY_U64 || b == TY_ISIZE64 || b == TY_USIZE64;
+    a64 && b64
+}
+
 fn native_ifconv_try_multipred(
     tape: Words,
     br_pred: U64,
@@ -3468,7 +3611,7 @@ fn native_ifconv_try_multipred(
             if vy < TAPE_FIRST_ROW || vy >= e_last || vn < TAPE_FIRST_ROW || vn >= e_last { return false; }
             if tape[vy] == OP_TOMBSTONE || tape[vn] == OP_TOMBSTONE { return false; }
             let ty = tape[dst + 6];
-            if tape[vy + 6] != ty || tape[vn + 6] != ty { return false; }
+            if !native_ifconv_type_compat(tape[vy + 6], ty) || !native_ifconv_type_compat(tape[vn + 6], ty) { return false; }
             let ty_ok = integer_type(ty) || ty == TY_BOOL || (allow_fp && float_type(ty));
             if !ty_ok { return false; }
             let lmv = if e_last == e_yes { ym } else { nm };
@@ -4155,7 +4298,7 @@ fn native_ifconv_diamonds(tape: Words, result_in: U32, prof: TargetProfile) -> U
         let vn0 = unalias(tape, tape[nm0 + 1]);
         if vy0 < TAPE_FIRST_ROW || vy0 >= e_last || vn0 < TAPE_FIRST_ROW || vn0 >= e_last { continue; }
         if tape[vy0] == OP_TOMBSTONE || tape[vn0] == OP_TOMBSTONE { continue; }
-        if tape[vy0 + 6] != ty0 || tape[vn0 + 6] != ty0 { continue; }
+        if !native_ifconv_type_compat(tape[vy0 + 6], ty0) || !native_ifconv_type_compat(tape[vn0 + 6], ty0) { continue; }
 
         let is_bool_logic = cnt == 1 && ty0 == TY_BOOL && (vy0 == pred || vn0 == pred);
         let is_fp_one_side = cnt == 1 && float_type(ty0) && one_sided_fp;
@@ -4172,7 +4315,7 @@ fn native_ifconv_diamonds(tape: Words, result_in: U32, prof: TargetProfile) -> U
             vn1 = unalias(tape, tape[nm1 + 1]);
             if vy1 < TAPE_FIRST_ROW || vy1 >= e_last || vn1 < TAPE_FIRST_ROW || vn1 >= e_last { continue; }
             if tape[vy1] == OP_TOMBSTONE || tape[vn1] == OP_TOMBSTONE { continue; }
-            if tape[vy1 + 6] != ty1 || tape[vn1 + 6] != ty1 { continue; }
+            if !native_ifconv_type_compat(tape[vy1 + 6], ty1) || !native_ifconv_type_compat(tape[vn1 + 6], ty1) { continue; }
         }
 
         // Rewrite diamond in-place into straight-line pure ops + OP_SELECT -> OP_PHI.
@@ -7507,7 +7650,7 @@ fn native_unroll_body_op_ok(tape: Words, row: U32) -> Bool {
 }
 
 fn native_unroll_calc_trip(cop: U32, init_bits: U64, lim_bits: U64, step_bits: U64) -> U32 {
-    returns(r => r <= 8u32)
+    returns(r => r <= 16u32)
     if step_bits == 0u64 || step_bits > 8u64 { return 0u32; }
     let step = u32_low(step_bits);
     if cop == OP_I32_LT_U || cop == OP_I32_LE_U {
@@ -7517,14 +7660,14 @@ fn native_unroll_calc_trip(cop: U32, init_bits: U64, lim_bits: U64, step_bits: U
             if iv >= lv { return 0u32; }
             let diff = lv - iv;
             let trip = (diff + step - 1u32) / step;
-            if trip < 2u32 || trip > 8u32 { return 0u32; }
+            if trip < 2u32 || trip > 16u32 { return 0u32; }
             if iv > U32_MAX - trip * step { return 0u32; }
             return trip;
         }
         if iv > lv { return 0u32; }
         let diff = lv - iv;
         let trip = diff / step + 1u32;
-        if trip < 2u32 || trip > 8u32 { return 0u32; }
+        if trip < 2u32 || trip > 16u32 { return 0u32; }
         if iv > U32_MAX - trip * step { return 0u32; }
         return trip;
     }
@@ -7536,17 +7679,17 @@ fn native_unroll_calc_trip(cop: U32, init_bits: U64, lim_bits: U64, step_bits: U
         if cop == OP_I32_LT_S {
             if iv_i >= lv_i { return 0u32; }
             let diff = lv_u - iv_u;
-            if diff > 100u32 { return 0u32; }
+            if diff > 160u32 { return 0u32; }
             let trip = (diff + step - 1u32) / step;
-            if trip < 2u32 || trip > 8u32 { return 0u32; }
+            if trip < 2u32 || trip > 16u32 { return 0u32; }
             if iv_i > 2147483647 - reinterpret::<I32>(trip * step) { return 0u32; }
             return trip;
         }
         if iv_i > lv_i { return 0u32; }
         let diff = lv_u - iv_u;
-        if diff > 100u32 { return 0u32; }
+        if diff > 160u32 { return 0u32; }
         let trip = diff / step + 1u32;
-        if trip < 2u32 || trip > 8u32 { return 0u32; }
+        if trip < 2u32 || trip > 16u32 { return 0u32; }
         if iv_i > 2147483647 - reinterpret::<I32>(trip * step) { return 0u32; }
         return trip;
     }
@@ -7554,17 +7697,17 @@ fn native_unroll_calc_trip(cop: U32, init_bits: U64, lim_bits: U64, step_bits: U
         if cop == OP_I64_LT_U {
             if init_bits >= lim_bits { return 0u32; }
             let diff = lim_bits - init_bits;
-            if diff > 100u64 { return 0u32; }
+            if diff > 160u64 { return 0u32; }
             let trip = u32_low((diff + step_bits - 1u64) / step_bits);
-            if trip < 2u32 || trip > 8u32 { return 0u32; }
+            if trip < 2u32 || trip > 16u32 { return 0u32; }
             if init_bits > U64_MAX - u32_pair(trip * step, 0u32) { return 0u32; }
             return trip;
         }
         if init_bits > lim_bits { return 0u32; }
         let diff = lim_bits - init_bits;
-        if diff > 100u64 { return 0u32; }
+        if diff > 160u64 { return 0u32; }
         let trip = u32_low(diff / step_bits) + 1u32;
-        if trip < 2u32 || trip > 8u32 { return 0u32; }
+        if trip < 2u32 || trip > 16u32 { return 0u32; }
         if init_bits > U64_MAX - u32_pair(trip * step, 0u32) { return 0u32; }
         return trip;
     }
@@ -7575,17 +7718,17 @@ fn native_unroll_calc_trip(cop: U32, init_bits: U64, lim_bits: U64, step_bits: U
         if cop == OP_I64_LT_S {
             if iv_i >= lv_i { return 0u32; }
             let diff = lv_i - iv_i;
-            if diff > 100 { return 0u32; }
+            if diff > 160 { return 0u32; }
             let trip = u32_low(reinterpret::<U64>((diff + st_i - 1) / st_i));
-            if trip < 2u32 || trip > 8u32 { return 0u32; }
+            if trip < 2u32 || trip > 16u32 { return 0u32; }
             if iv_i > 9223372036854775807 - reinterpret::<I64>(u32_pair(trip * step, 0u32)) { return 0u32; }
             return trip;
         }
         if iv_i > lv_i { return 0u32; }
         let diff = lv_i - iv_i;
-        if diff > 100 { return 0u32; }
+        if diff > 160 { return 0u32; }
         let trip = u32_low(reinterpret::<U64>(diff / st_i)) + 1u32;
-        if trip < 2u32 || trip > 8u32 { return 0u32; }
+        if trip < 2u32 || trip > 16u32 { return 0u32; }
         if iv_i > 9223372036854775807 - reinterpret::<I64>(u32_pair(trip * step, 0u32)) { return 0u32; }
         return trip;
     }
@@ -7609,7 +7752,8 @@ fn native_unroll_gap_ignorable(tape: Words, from_r: U32, to_r: U32) -> Bool {
 }
 
 fn native_unroll_small_const_loops(tape: Words, result_in: U32, prof: TargetProfile, dbg: Words) -> U32 {
-    if !target_profile_vec_enabled(prof) || debug_tape_preserved(tape) { return result_in; }
+    let _ = prof;
+    if debug_tape_preserved(tape) { return result_in; }
     if (tape[6] & TAPE_FLAG_CONTROL) == 0u32 { return result_in; }
     let end = tape.length;
     if end < 56u32 || end > 28000u32 { return result_in; }
@@ -7816,7 +7960,7 @@ fn native_unroll_small_const_loops(tape: Words, result_in: U32, prof: TargetProf
         let lim_bits = constant_bits_at(tape, rhs);
         let step_bits = constant_bits_at(tape, step_n);
         let trip = native_unroll_calc_trip(cop, init_bits, lim_bits, step_bits);
-        if trip < 2u32 || trip > 8u32 { hdr = hdr + TAPE_STRIDE; continue; }
+        if trip < 2u32 || trip > 16u32 { hdr = hdr + TAPE_STRIDE; continue; }
 
         // Scan body (body_blk + 7 .. be), allowing trivial 1-pred non-phi C `for` continue blocks.
         var body_ok = true;
@@ -9248,6 +9392,21 @@ fn native_is_next_i32(c_lo: U32, k_lo: U32) -> Bool {
     c_lo == k_lo + 1u32
 }
 
+fn native_unwrap_rebrand32(tape: Words, row: U32) -> U32 {
+    returns(r => row >= TAPE_FIRST_ROW || r == row)
+    let end = tape.length;
+    if row >= TAPE_FIRST_ROW && row < end && tape[row] == OP_REBRAND {
+        let src = unalias(tape, tape[row + 1]);
+        if src >= TAPE_FIRST_ROW && src < end {
+            let sty = tape[src + 6];
+            if sty == TY_I32 || sty == TY_U32 || sty == TY_ISIZE32 || sty == TY_USIZE32 {
+                return src;
+            }
+        }
+    }
+    row
+}
+
 // Fold integer OP_SELECT min/max and clamp idioms into first-class `OP_I32_MIN_S..OP_I32_MAX_U`
 // so scalar backends emit single cmov/min/max and VEC_PLAN lowers clamps to 1-instruction `vpminsd`/`smin.4s`.
 fn native_fold_select_minmax(tape: Words) -> Unit {
@@ -9260,8 +9419,8 @@ fn native_fold_select_minmax(tape: Words) -> Unit {
         if tape[r] == OP_SELECT {
             let ty = tape[r + 6];
             if ty == TY_I32 || ty == TY_U32 || ty == TY_ISIZE32 || ty == TY_USIZE32 {
-                let tv = unalias(tape, tape[r + 1]);
-                let fv = unalias(tape, tape[r + 2]);
+                let tv = native_unwrap_rebrand32(tape, unalias(tape, tape[r + 1]));
+                let fv = native_unwrap_rebrand32(tape, unalias(tape, tape[r + 2]));
                 let cond = unalias(tape, tape[r + 3]);
                 if cond >= TAPE_FIRST_ROW && cond < r && tv >= TAPE_FIRST_ROW && tv < end && fv >= TAPE_FIRST_ROW && fv < end {
                     let cop = tape[cond];
@@ -9340,10 +9499,334 @@ fn native_fold_select_minmax(tape: Words) -> Unit {
     }
 }
 
+fn native_len_svc_is_len(svc: U32) -> Bool {
+    returns(ok => !ok || (svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 || svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64))
+    svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 || svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64
+}
+
+fn native_len_svc_is_set(svc: U32) -> Bool {
+    returns(ok => !ok || (svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+        svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 || svc == SVC_ARRAY_SET_WORDS))
+    svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+        svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 || svc == SVC_ARRAY_SET_WORDS
+}
+
+fn native_len_is_fresh_local_arr(tape: Words, row: U32) -> Bool {
+    returns(ok => !ok || row >= TAPE_FIRST_ROW)
+    let end = tape.length;
+    if row < TAPE_FIRST_ROW || row >= end { return false; }
+    if tape[row] != OP_RUNTIME_CALL { return false; }
+    let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+    svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8
+}
+
+// Sound disjointness between a queried array `arr` and a mutated array `mut_arr`:
+// only true when `arr != mut_arr` and at least one is a fresh local `SVC_ARRAY_NEW*`
+// while the other is either an `OP_PARAM` or a distinct fresh local `SVC_ARRAY_NEW*`.
+// Conservatively returns false for any `OP_SELECT`/`OP_PHI`/same-origin alias.
+fn native_len_arr_disjoint_from_set(tape: Words, arr: U32, mut_arr: U32) -> Bool {
+    returns(ok => arr != mut_arr || !ok)
+    if arr == mut_arr { return false; }
+    let end = tape.length;
+    if arr < TAPE_FIRST_ROW || arr >= end || mut_arr < TAPE_FIRST_ROW || mut_arr >= end { return false; }
+    let arr_fresh = native_len_is_fresh_local_arr(tape, arr);
+    let mut_fresh = native_len_is_fresh_local_arr(tape, mut_arr);
+    if arr_fresh && mut_fresh { return true; }
+    if arr_fresh && tape[mut_arr] == OP_PARAM { return true; }
+    if mut_fresh && tape[arr] == OP_PARAM { return true; }
+    false
+}
+
+fn native_licm_len_loop_safe(tape: Words, arr: U32, hdr: U32, lb: U32) -> Bool {
+    let end = tape.length;
+    if lb > end || lb <= hdr + TAPE_STRIDE { return false; }
+    var r = hdr + TAPE_STRIDE;
+    while lb - r >= TAPE_STRIDE {
+        invariant r <= lb
+        decreases lb - r
+        let op = tape[r];
+        if op == OP_RUNTIME_CALL {
+            let svc = tape[r + 1] & RUNTIME_SVC_MASK;
+            if !native_len_svc_preserves_len(svc) {
+                if !native_len_svc_is_set(svc) { return false; }
+                let al = tape[r + 2];
+                if al < TAPE_FIRST_ROW || al >= r || tape[al] != OP_ARG_LINK { return false; }
+                let owner = unalias(tape, tape[al + 1]);
+                if !native_len_arr_disjoint_from_set(tape, arr, owner) { return false; }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    true
+}
+
+fn native_len_svc_preserves_len(svc: U32) -> Bool {
+    let is_l = native_len_svc_is_len(svc);
+    if is_l {
+        prove is_l;
+        return true;
+    }
+    svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_GET64 ||
+        svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64 ||
+        svc == SVC_ARRAY_GET_WORDS
+}
+
+// Eliminate redundant `SVC_*_LEN*` calls and identical `OP_GUARD_TRUE` length checks
+// dominated by the entry block when the target array/view length is provably immutable
+// across the function (unlocking inner-loop auto-vectorization after inlining guarded helpers).
+fn native_elim_redundant_len_guards(tape: Words) -> Unit {
+    if debug_tape_preserved(tape) { return; }
+    let end = tape.length;
+    if end < TAPE_FIRST_ROW + 28u32 { return; }
+
+    // 1. Collect entry-block `len_r = SVC_*_LEN*(arr)` calls (up to first CFG transfer/block).
+    let arrs_buf: Array<U32> = [];
+    let lens_buf: Array<U32> = [];
+    let svcs_buf: Array<U32> = [];
+    let mut_buf: Array<U32> = [];
+    let arrs = &arrs_buf;
+    let lens = &lens_buf;
+    let svcs = &svcs_buf;
+    let mutated = &mut_buf;
+    // Entry-block guards: stride 4: [arr_idx, cmp_op, rhs_const_row, is_lhs_len]
+    let g_buf: Array<U32> = [];
+    let guards = &g_buf;
+
+    var entry_end = end;
+    var r = TAPE_FIRST_ROW;
+    while end - r >= TAPE_STRIDE {
+        invariant r <= end
+        decreases end - r
+        let op = tape[r];
+        if op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE || op == OP_RETURN ||
+            op == OP_TRAP || op == OP_UNREACHABLE || op == OP_MATCH_TABLE {
+            entry_end = r;
+            break;
+        }
+        if op == OP_RUNTIME_CALL {
+            let svc = tape[r + 1] & RUNTIME_SVC_MASK;
+            let al = tape[r + 2];
+            if native_len_svc_is_len(svc) && al >= TAPE_FIRST_ROW && al < r && tape[al] == OP_ARG_LINK {
+                let arr = unalias(tape, tape[al + 1]);
+                if arr >= TAPE_FIRST_ROW && arr < r && arrs.length < 16u32 {
+                    let na = arrs.length;
+                    var found = na;
+                    var i = 0u32;
+                    while i < na {
+                        invariant i <= na
+                        decreases na - i
+                        if arrs[i] == arr && svcs[i] == svc { found = i; break; }
+                        i = i + 1u32;
+                    }
+                    if found == na {
+                        arrs.push(arr);
+                        lens.push(r);
+                        svcs.push(svc);
+                        mutated.push(0u32);
+                    }
+                }
+            }
+        } else if op == OP_GUARD_TRUE && guards.length < 64u32 {
+            let cmp = unalias(tape, tape[r + 1]);
+            if cmp >= TAPE_FIRST_ROW && cmp < r {
+                let cop = tape[cmp];
+                if cop >= OP_I32_EQ && cop <= OP_I32_GE_U {
+                    let cl = unalias(tape, tape[cmp + 1]);
+                    let cr = unalias(tape, tape[cmp + 2]);
+                    let nl = lens.length;
+                    var i = 0u32;
+                    while i < nl {
+                        invariant i <= nl
+                        decreases nl - i
+                        if cl == lens[i] && cr >= TAPE_FIRST_ROW && cr < cmp && tape[cr] == OP_CONST {
+                            guards.push(i); guards.push(cop); guards.push(cr); guards.push(1u32);
+                            break;
+                        }
+                        if cr == lens[i] && cl >= TAPE_FIRST_ROW && cl < cmp && tape[cl] == OP_CONST {
+                            guards.push(i); guards.push(cop); guards.push(cl); guards.push(0u32);
+                            break;
+                        }
+                        i = i + 1u32;
+                    }
+                }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    let n_arrs = arrs.length;
+    if n_arrs == 0u32 { return; }
+    let n_guards = guards.length;
+
+    // 2. Verify which tracked arrays are provably length-immutable across the entire function.
+    // Any call with a non-fresh-local pointer/ref arg conservatively invalidates OP_PARAM arrays.
+    var any_param_call = false;
+    if end < TAPE_FIRST_ROW { return; }
+    var r2 = TAPE_FIRST_ROW;
+    while end - r2 >= TAPE_STRIDE {
+        invariant r2 <= end
+        decreases end - r2
+        let next_r2 = r2 + TAPE_STRIDE;
+        let op = tape[r2];
+        if op == OP_CALL_INDIRECT {
+            return;
+        }
+        if op == OP_CALL {
+            var al = tape[r2 + 2];
+            while al >= TAPE_FIRST_ROW && al < r2 && tape[al] == OP_ARG_LINK {
+                let av = unalias(tape, tape[al + 1]);
+                var i = 0u32;
+                while i < n_arrs {
+                    invariant i <= n_arrs
+                    decreases n_arrs - i
+                    if arrs[i] == av { mutated[i] = 1u32; }
+                    i = i + 1u32;
+                }
+                if av >= TAPE_FIRST_ROW && av < end {
+                    let av_ty = tape[av + 6];
+                    if !integer_type(av_ty) && !float_type(av_ty) && av_ty != TY_BOOL {
+                        // A fresh local array allocated in this function cannot alias an OP_PARAM.
+                        let is_fresh_local = tape[av] == OP_RUNTIME_CALL &&
+                            ((tape[av + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW ||
+                             (tape[av + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW_U8);
+                        if !is_fresh_local {
+                            // Unwrap one level of SVC_ARRAY_BORROW on a fresh local array.
+                            var is_fresh_borrow = false;
+                            if tape[av] == OP_RUNTIME_CALL && (tape[av + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_BORROW {
+                                let bal = tape[av + 2];
+                                if bal >= TAPE_FIRST_ROW && bal < av && tape[bal] == OP_ARG_LINK {
+                                    let bv = unalias(tape, tape[bal + 1]);
+                                    if bv >= TAPE_FIRST_ROW && bv < av && tape[bv] == OP_RUNTIME_CALL &&
+                                        ((tape[bv + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW ||
+                                         (tape[bv + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW_U8) {
+                                        is_fresh_borrow = true;
+                                    }
+                                }
+                            }
+                            if !is_fresh_borrow { any_param_call = true; }
+                        }
+                    }
+                }
+                al = tape[al + 2];
+            }
+        } else if op == OP_RUNTIME_CALL {
+            let svc = tape[r2 + 1] & RUNTIME_SVC_MASK;
+            if !native_len_svc_preserves_len(svc) {
+                let al0 = tape[r2 + 2];
+                let set_owner = if al0 >= TAPE_FIRST_ROW && al0 < r2 && tape[al0] == OP_ARG_LINK {
+                    unalias(tape, tape[al0 + 1])
+                } else {
+                    0u32
+                };
+                var i = 0u32;
+                while i < n_arrs {
+                    invariant i <= n_arrs
+                    decreases n_arrs - i
+                    if set_owner == 0u32 || !native_len_arr_disjoint_from_set(tape, arrs[i], set_owner) {
+                        mutated[i] = 1u32;
+                    }
+                    i = i + 1u32;
+                }
+            }
+        }
+        r2 = next_r2;
+    }
+    if any_param_call {
+        var i = 0u32;
+        while i < n_arrs {
+            invariant i <= n_arrs
+            decreases n_arrs - i
+            if tape[arrs[i]] == OP_PARAM { mutated[i] = 1u32; }
+            i = i + 1u32;
+        }
+    }
+
+    // 3. Alias redundant subsequent `SVC_*_LEN*` calls and tombstone identical `OP_GUARD_TRUE` checks.
+    var aliased_any = false;
+    if entry_end > end { return; }
+    var r3 = entry_end;
+    while end - r3 >= TAPE_STRIDE {
+        invariant r3 <= end
+        decreases end - r3
+        let next_r3 = r3 + TAPE_STRIDE;
+        let op = tape[r3];
+        if op == OP_RUNTIME_CALL {
+            let svc = tape[r3 + 1] & RUNTIME_SVC_MASK;
+            let al = tape[r3 + 2];
+            if native_len_svc_is_len(svc) && al >= TAPE_FIRST_ROW && al < r3 && tape[al] == OP_ARG_LINK {
+                let arr = unalias(tape, tape[al + 1]);
+                var i = 0u32;
+                while i < n_arrs {
+                    invariant i <= n_arrs
+                    decreases n_arrs - i
+                    if mutated[i] == 0u32 && arrs[i] == arr && svcs[i] == svc {
+                        tape[r3] = OP_ALIAS;
+                        tape[r3 + 1] = lens[i];
+                        tape[r3 + 2] = 0u32;
+                        tape[r3 + 3] = 0u32;
+                        tape[r3 + 4] = 0u32;
+                        tape[r3 + 5] = 0u32;
+                        aliased_any = true;
+                        break;
+                    }
+                    i = i + 1u32;
+                }
+            }
+        } else if op == OP_GUARD_TRUE && n_guards != 0u32 {
+            let cmp = unalias(tape, tape[r3 + 1]);
+            if cmp >= TAPE_FIRST_ROW && cmp < r3 {
+                let cop = tape[cmp];
+                if cop >= OP_I32_EQ && cop <= OP_I32_GE_U {
+                    let cl = unalias(tape, tape[cmp + 1]);
+                    let cr = unalias(tape, tape[cmp + 2]);
+                    var gi = 0u32;
+                    while n_guards - gi >= 4u32 {
+                        invariant gi <= n_guards
+                        decreases n_guards - gi
+                        let ai = guards[gi];
+                        if mutated[ai] == 0u32 && guards[gi + 1] == cop {
+                            let c_row = guards[gi + 2];
+                            let c_bits = constant_bits_at(tape, c_row);
+                            let is_lhs = guards[gi + 3] != 0u32;
+                            if is_lhs && cl == lens[ai] && cr >= TAPE_FIRST_ROW && cr < cmp &&
+                                tape[cr] == OP_CONST && constant_bits_at(tape, cr) == c_bits {
+                                tape[r3] = OP_TOMBSTONE;
+                                tape[r3 + 1] = 0u32; tape[r3 + 2] = 0u32; tape[r3 + 3] = 0u32;
+                                tape[r3 + 4] = 0u32; tape[r3 + 5] = 0u32; tape[r3 + 6] = 0u32;
+                                break;
+                            }
+                            if !is_lhs && cr == lens[ai] && cl >= TAPE_FIRST_ROW && cl < cmp &&
+                                tape[cl] == OP_CONST && constant_bits_at(tape, cl) == c_bits {
+                                tape[r3] = OP_TOMBSTONE;
+                                tape[r3 + 1] = 0u32; tape[r3 + 2] = 0u32; tape[r3 + 3] = 0u32;
+                                tape[r3 + 4] = 0u32; tape[r3 + 5] = 0u32; tape[r3 + 6] = 0u32;
+                                break;
+                            }
+                        }
+                        gi = gi + 4u32;
+                    }
+                }
+            }
+        }
+        r3 = next_r3;
+    }
+    if aliased_any {
+        var r4 = entry_end;
+        while end - r4 >= TAPE_STRIDE {
+            invariant r4 <= end
+            decreases end - r4
+            canonicalize_operand_aliases(tape, r4, tape[r4]);
+            r4 = r4 + TAPE_STRIDE;
+        }
+    }
+}
+
 fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, module: Words, fn_row: U32, dbg: Words) -> U32 {
     var result = result_in;
     let pflags = target_profile_flags(prof);
     let each_pass = verify_each_pass_enabled(module);
+    if (tape[6] & TAPE_FLAG_MEMORY_EFFECT) != 0 {
+        mem2reg_fold_consts(tape, true);
+    }
     result = native_promote_allocas(tape, module, result, dbg);
     result = native_mem_local_opt(tape, result);
     if (pflags & TPROF_FAST_UNALIGNED) != 0 {
@@ -9356,6 +9839,7 @@ fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, modu
         if each_pass && !verify_ir_pass(tape, module, fn_row, result, VERIFY_PASS_ALIAS_REINTERP) { return 0; }
     }
     result = native_simplify_cmp_and_mul(tape, result, prof, dbg);
+    native_elim_redundant_len_guards(tape);
     native_fold_vec_shifts(tape);
     if each_pass && !verify_ir_pass(tape, module, fn_row, result, VERIFY_PASS_MID_END) { return 0; }
     if (pflags & TPROF_IFCONV) != 0 {
@@ -9383,7 +9867,10 @@ fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, modu
         result = native_unroll_small_const_loops(tape, result, prof, dbg);
         if tape.length != unroll_len0 {
             mem2reg_fold_consts(tape, true);
-            result = native_promote_allocas(tape, module, result, dbg);
+            if (tape[6] & TAPE_FLAG_MEMORY_EFFECT) != 0 {
+        mem2reg_fold_consts(tape, true);
+    }
+    result = native_promote_allocas(tape, module, result, dbg);
             result = native_mem_local_opt(tape, result);
             native_local_pure_cse(tape, result);
         }
