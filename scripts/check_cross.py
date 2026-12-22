@@ -508,6 +508,62 @@ def check_rv64_backward(args, work, shared, qemu, extra_objdump):
             f"{spill_err.decode(errors='replace')}"
         )
 
+    # 3. Regression: x86_all_uses_disp_folded must not pass OP_BYTES_LITERAL byte-pool offsets
+    #    to unalias() when scanning between an OP_I32_ADD (`pos + 11u32`) and its call use.
+    lit_pad = "x" * 4096
+    lit_src = work / "rv64_disp_fold_bytes_lit.dew"
+    lit_src.write_text(
+        f'pub fn find_str(hay: &Array<U8>, start: U32, needle: String) -> U32 {{\n'
+        f'    let nlen = needle.len;\n'
+        f'    let hlen = hay.length;\n'
+        f'    if nlen == 0u32 || hlen < nlen {{ return 4294967295u32; }}\n'
+        f'    let last = hlen - nlen;\n'
+        f'    if start > last {{ return 4294967295u32; }}\n'
+        f'    var i = start;\n'
+        f'    while i <= last {{\n'
+        f'        var j = 0u32;\n'
+        f'        while j < nlen {{\n'
+        f'            if hay[i + j] != needle[j] {{ break; }}\n'
+        f'            j = j + 1u32;\n'
+        f'        }}\n'
+        f'        if j == nlen {{ return i; }}\n'
+        f'        i = i + 1u32;\n'
+        f'    }}\n'
+        f'    4294967295u32\n'
+        f'}}\n'
+        f'pub fn scan_with_bytes_lit(buf: &Array<U8>) -> U32 {{\n'
+        f'    let mlen = buf.length;\n'
+        f'    if mlen == 0u32 {{ return 42u32; }}\n'
+        f'    let first = find_str(buf, 0u32, "{lit_pad}");\n'
+        f'    if first == 4294967295u32 || first > mlen {{ return 42u32; }}\n'
+        f'    var pos = first;\n'
+        f'    var acc = 0u32;\n'
+        f'    while pos < mlen {{\n'
+        f'        if mlen - pos < 11u32 {{ break; }}\n'
+        f'        let close = find_str(buf, pos + 11u32, "hello_world_needle");\n'
+        f'        if close == 4294967295u32 {{ break; }}\n'
+        f'        let next_end = close + 6u32;\n'
+        f'        if next_end <= pos {{ break; }}\n'
+        f'        acc = acc + next_end;\n'
+        f'        pos = next_end;\n'
+        f'        if pos < mlen && buf[pos] == b\',\' {{ pos = pos + 1u32; }}\n'
+        f'    }}\n'
+        f'    acc\n'
+        f'}}\n'
+        f'pub fn main() -> U32 {{\n'
+        f'    let b: Array<U8> = [65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8, 81u8, 44u8];\n'
+        f'    scan_with_bytes_lit(&b)\n'
+        f'}}\n',
+        encoding="utf-8",
+    )
+    lit_obj = work / "rv64_disp_fold_bytes_lit.o"
+    lit_exe = work / "rv64_disp_fold_bytes_lit"
+    compile_dew(args.compiler, "riscv64", lit_src, lit_obj, ("--verify-ir",))
+    link_program(args, work, "riscv64", shared, lit_obj, lit_exe)
+    out, err = run(qemu, "-cpu", "rv64,v=false", lit_exe, status=42)
+    if out or err:
+        raise AssertionError(f"rv64 disp-fold bytes literal regression produced {out!r} {err!r}")
+
 
 def check_aarch64_backward_emitter(args, work, shared, qemu):
     """Verify AArch64 backward emitter invariants: volatile-pool spill drop, >1 MiB branch relaxation,

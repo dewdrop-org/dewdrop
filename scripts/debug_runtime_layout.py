@@ -130,7 +130,7 @@ def write_mutation_wrappers(work, *, desktop=None):
 
 def dew_layout(cache):
     path = cache / f"runtime-debug-layout-{ABI:08x}.dew"
-    contents = "".join(f"fn debug_layout_{name}() -> U32 {{ {value}u32 }}\n"
+    contents = "".join(f"fn debug_layout_{name}() -> U32 {{ returns(r => r == {value}u32) {value}u32 }}\n"
                        for name, value in LAYOUT.items() if name.startswith(("state_", "task_")))
     if not path.is_file() or path.read_text(encoding="ascii") != contents:
         with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=cache, delete=False) as staged:

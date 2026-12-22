@@ -2761,8 +2761,47 @@ fn diamond_loop_inv(pos: U32, end: U32, a: U32, b: U32) -> U32 {
     sum
 }
 
+fn w3_bit_mask_exact(x: U32) -> Bool {
+    let bit = x & 8u32;
+    if bit == 0u32 { return false; }
+    prove bit == 8u32;
+    true
+}
+
+fn w3_bit_mask_multibit(x: U32) -> U32 {
+    let m = x & 12u32;
+    if m == 0u32 { return 0u32; }
+    prove m >= 4u32 && m <= 12u32;
+    m
+}
+
+fn w3_total_leaf_inc(x: U32) -> U32 {
+    returns(r => r >= 1u32 && r <= 16u32)
+    (x & 15u32) + 1u32
+}
+
+fn w3_pside_survives_rooted_liveness(a: U32) -> U32 {
+    let p = u32_pair(a, 0u32);
+    prove u32_low(p) == a && u32_high(p) == 0u32;
+    w3_total_leaf_inc(a)
+}
+
+fn w4_pinned_prove_after_early_return(expected: U32, ty: U32) -> U32 {
+    if expected != 0u32 {
+        if ty != expected {
+            return 1u32;
+        }
+        prove ty == expected;
+    }
+    0u32
+}
+
 export fn main() -> U32 {
     let _ = cmp_i32(1u32, 2u32);
+    let _ = w3_bit_mask_exact(8u32);
+    let _ = w3_bit_mask_multibit(12u32);
+    let _ = w3_pside_survives_rooted_liveness(5u32);
+    let _ = w4_pinned_prove_after_early_return(5u32, 5u32);
     diamond_loop_inv(0u32, 4u32, 1u32, 2u32)
 }
 """
@@ -2780,6 +2819,18 @@ export fn main() -> U32 {
         raise RuntimeError(f"CLI prover-fix positive suite failed (rc={r_fixes.returncode}):\n{r_fixes.stderr}")
 
     neg_cases = [
+        ("w4_pinned_prove_inverted_bad", "[REFUTED]", """
+fn bad_inverted_anchor(expected: U32, ty: U32) -> U32 {
+    if expected != 0u32 {
+        if ty != expected {
+            return 1u32;
+        }
+        prove ty != expected;
+    }
+    0u32
+}
+export fn main() -> U32 { bad_inverted_anchor(5u32, 5u32) }
+"""),
         ("signed_i32_bad", "[REFUTED]", """
 fn cmp_bad(a: U32, b: U32) -> I32 {
     returns(r => r >= 0 && r <= 1)
@@ -3072,7 +3123,7 @@ fn trunc_rel(xs: &Array<U32>, i: U32) -> U32 {
 export fn main() -> U32 { 0u32 }
 """),
         # Wave G3 regressions (optimizer bridge & enum returns)
-        ("g3_fake_enum_none_false", "[UNDECIDED]", """
+        ("g3_fake_enum_none_false", "[REFUTED]", """
 enum MaybeIdx {
     None
     Some { v: U32 }
@@ -3388,6 +3439,24 @@ recursive fn inf_recur(xs: &Array<U32>, idx: U32) -> U32 {
     0u32
 }
 export fn main() -> U32 { 0u32 }
+"""),
+        ("w3_multibit_and_not_12", "[UNDECIDED]", """
+fn multibit_bad12(x: U32) -> U32 {
+    let m = x & 12u32;
+    if m == 0u32 { return 0u32; }
+    prove m == 12u32;
+    m
+}
+export fn main() -> U32 { multibit_bad12(4u32) }
+"""),
+        ("w3_multibit_and_not_8", "[UNDECIDED]", """
+fn multibit_bad8(x: U32) -> U32 {
+    let m = x & 12u32;
+    if m == 0u32 { return 0u32; }
+    prove m == 8u32;
+    m
+}
+export fn main() -> U32 { multibit_bad8(4u32) }
 """),
     ]
     for name, expected_tag, src_text in neg_cases:
@@ -3869,7 +3938,245 @@ export fn main() -> U32 {
     if r_bs.returncode == 0:
         raise RuntimeError("Wave E regression (#60): unsupported `by split` must fail closed!")
 
-    print("  [ok] prover soundness & regression tests passed (signed I32, BMC requires/no-hang, let-spec, rem guard, diamond inv, JIT gas, R4, Wave E assume/split, --prove-only)")
+    # Wave Layer-0 prover upgrades: positive suite (must pass `--prove-only --prove-strict`)
+    wave_l0_pos = tmp / "wave_l0_prover_pos.dew"
+    wave_l0_pos.write_text(
+        """
+struct PairVal {
+    tag: U32
+    bits: U64
+}
+
+fn nested_sel(x: U32) -> U32 {
+    returns(r => r <= 30u32)
+    if x < 10u32 { x } else if x < 20u32 { x - 5u32 } else { 30u32 }
+}
+
+fn bit_nonzero(flags: U32) -> Bool {
+    returns(r => !r || flags != 0u32)
+    (flags & 0xF0u32) != 0u32
+}
+
+fn valid_row(x: U32) -> Bool {
+    returns(r => !r || x >= 7u32)
+    x >= 7u32 && (x % 7u32) == 0u32
+}
+
+fn use_negated_pred(x: U32) -> U32 {
+    if !valid_row(x) { return 0u32; }
+    prove x >= 7u32
+    x - 7u32
+}
+
+fn idom_past_diamonds_and_loop(n: U32) -> U32 {
+    if n <= 7u32 { return 0u32; }
+    if n == 10u32 || (n >= 20u32 && n <= 30u32) || n == 40u32 {
+        prove n >= 8u32
+        return 1u32;
+    }
+    var k = 0u32;
+    while k < 4u32 {
+        invariant k <= 4u32
+        decreases 4u32 - k
+        k = k + 1u32;
+    }
+    var ci = 7u32;
+    while ci < n {
+        invariant ci <= n
+        decreases n - ci
+        ci = ci + 1u32;
+    }
+    ci
+}
+
+fn disj_hull_fn(op: U32) -> Bool {
+    returns(r => !r || (op >= 10u32 && op <= 50u32))
+    op == 10u32 || (op >= 20u32 && op <= 30u32) || op == 50u32
+}
+
+fn must_one_flags(c1: Bool, c2: Bool) -> U32 {
+    returns(f => (f & 128u32) != 0u32)
+    var f = 128u32;
+    if c1 { f = f | 1u32; }
+    if c2 { f = f | 64u32; }
+    f
+}
+
+fn fresh_empty_arr() -> U32 {
+    let a: Array<U32> = [];
+    prove a.length == 0u32
+    a.length
+}
+
+fn ret_packed_hi(c: Bool) -> U64 {
+    returns(r => u32_high(r) <= 1u32)
+    if c { u32_pair(42u32, 1u32) } else { u32_pair(0u32, 0u32) }
+}
+
+fn use_packed_hi(c: Bool) -> U32 {
+    let p = ret_packed_hi(c);
+    prove u32_high(p) <= 1u32
+    u32_high(p)
+}
+
+fn err_writer(err: &Array<U32>) -> Bool {
+    returns(r => !r)
+    if err.length > 0u32 { err[0] = 1u32; }
+    false
+}
+
+fn guard_past_early_call(xs: &Array<U32>, err: &Array<U32>) -> Bool {
+    if xs.length < 7u32 { return err_writer(err); }
+    prove xs.length >= 7u32
+    true
+}
+
+fn make_pair(t: U32, v: U64) -> PairVal {
+    returns(res => res.tag == t && res.bits == v)
+    PairVal::{ tag: t; bits: v }
+}
+
+fn pair_roundtrip(v: U64) -> U64 {
+    returns(r => r == v)
+    u32_pair(u32_low(v), u32_high(v))
+}
+
+fn xor_inj(a: U32, b: U32) -> Bool {
+    if (a ^ 0x80000000u32) < (b ^ 0x80000000u32) {
+        prove a != b
+        return true;
+    }
+    false
+}
+
+fn bitmask_cover_multihop(x: U64) -> U64 {
+    returns(v => v >= x)
+    var v = x;
+    v = v | (v >> 1u64);
+    v = v | (v >> 2u64);
+    v = v | (v >> 4u64);
+    v = v | (v >> 8u64);
+    v = v | (v >> 16u64);
+    v = v | (v >> 32u64);
+    v
+}
+
+fn lowbit_backprop_high_tag(enc: U32) -> U32 {
+    if (enc & 0x80000000u32) != 0u32 {
+        prove enc >= 0x80000000u32
+        return enc & 0x7FFFFFFFu32;
+    }
+    0u32
+}
+
+fn andnot_upper_bound(a: U64, b: U64) -> U64 {
+    returns(r => r <= a)
+    a & (0xFFFFFFFFFFFFFFFFu64 ^ b)
+}
+
+export fn main() -> U32 {
+    returns(r => r <= 30u32)
+    let _ = bit_nonzero(16u32);
+    let _ = use_negated_pred(14u32);
+    let _ = idom_past_diamonds_and_loop(12u32);
+    let _ = disj_hull_fn(25u32);
+    let _ = must_one_flags(true, false);
+    let _ = fresh_empty_arr();
+    let _ = use_packed_hi(true);
+    let a: Array<U32> = [];
+    let b: Array<U32> = [];
+    let _ = guard_past_early_call(&a, &b);
+    let _ = make_pair(3u32, 9u64);
+    let _ = pair_roundtrip(9u64);
+    let _ = xor_inj(1u32, 2u32);
+    let _ = bitmask_cover_multihop(5u64);
+    let _ = lowbit_backprop_high_tag(0x80000001u32);
+    let _ = andnot_upper_bound(99u64, 3u64);
+    nested_sel(5u32)
+}
+"""
+    )
+    r_l0p = run([str(compiler), "--prove-only", "--prove-strict", str(wave_l0_pos)], check=False)
+    if r_l0p.returncode != 0:
+        raise RuntimeError(f"Layer-0 prover upgrade positive suite failed (rc={r_l0p.returncode}):\n{r_l0p.stderr}")
+
+    # Wave Layer-0 prover upgrades: adversarial negative soundness checks (all MUST fail with rc=4!)
+    wave_l0_negs = [
+        ("disj_hull_unbounded_limb", """
+fn bad_disj(x: U32, y: U32) -> U32 {
+    if x == 1u32 || y == 2u32 {
+        prove x <= 10u32
+        return 1u32;
+    }
+    0u32
+}
+export fn main() -> U32 { bad_disj(100u32, 2u32) }
+"""),
+        ("fresh_arr_loop_carried_push", """
+fn bad_fresh_loop() -> U32 {
+    let a: Array<U32> = [];
+    var i = 0u32;
+    while i < 3u32 {
+        prove a.length == 0u32
+        a.push(1u32);
+        i = i + 1u32;
+    }
+    a.length
+}
+export fn main() -> U32 { bad_fresh_loop() }
+"""),
+        ("nonempty_arr_not_zero", """
+fn bad_nonempty() -> U32 {
+    let a: Array<U32> = [1u32];
+    prove a.length == 0u32
+    a.length
+}
+export fn main() -> U32 { bad_nonempty() }
+"""),
+        ("must_one_bit_boundary_cross", """
+fn bad_bit_cross(x: U32) -> U32 {
+    requires x >= 128u32 && x <= 256u32
+    prove (x & 128u32) != 0u32
+    x
+}
+export fn main() -> U32 { bad_bit_cross(256u32) }
+"""),
+        ("direct_edge_taken_arm_mutates", """
+fn bad_taken_mut(xs: &Array<U32>) -> Bool {
+    if xs.length < 7u32 { return false; }
+    let _ = xs.truncate(0u32);
+    prove xs.length >= 7u32
+    true
+}
+export fn main() -> U32 { 0u32 }
+"""),
+        ("lowbit_backprop_multi_bit_mask_overshoot", """
+fn bad_lowbit(x: U32) -> U32 {
+    if (x & 0x0000000Cu32) != 0u32 {
+        // lowbit(0xC) is 4, NOT 8; x = 4 satisfies (x & 0xC) != 0!
+        prove x >= 8u32
+        return x;
+    }
+    0u32
+}
+export fn main() -> U32 { bad_lowbit(4u32) }
+"""),
+        ("andnot_not_le_inverted_rhs", """
+fn bad_andnot(a: U64, b: U64) -> U64 {
+    returns(r => r <= b)
+    a & (0xFFFFFFFFFFFFFFFFu64 ^ b)
+}
+export fn main() -> U32 { let _ = bad_andnot(10u64, 0u64); 0u32 }
+"""),
+    ]
+    for name, src in wave_l0_negs:
+        p = tmp / f"l0_neg_{name}.dew"
+        p.write_text(src)
+        r_n = run([str(compiler), "--prove-only", str(p)], check=False)
+        if r_n.returncode != 4:
+            raise RuntimeError(f"Adversarial soundness case `{name}` MUST fail with rc=4, got rc={r_n.returncode}:\n{r_n.stderr}")
+
+    print("  [ok] prover soundness & regression tests passed (signed I32, BMC requires/no-hang, let-spec, rem guard, diamond inv, JIT gas, R4, Wave E assume/split, Layer-0 upgrades + adversarial negatives, --prove-only)")
 
 
 def _read_manifest(rel_path: str, prefix: str = "") -> list[str]:
@@ -3884,7 +4191,7 @@ def _read_manifest(rel_path: str, prefix: str = "") -> list[str]:
 
 
 def check_cli_tools_prove(compiler: Path) -> None:
-    """Formally verify all 90 CLI tool `.dew` files (34 manifests/targets) with `--prove-only` and 0 assumes."""
+    """Formally verify all 90 CLI tool `.dew` files (34 manifests/targets) with `--prove-only --prove-strict` and 0 assumes."""
     # Audit: zero `assume` shortcuts anywhere in tooling/ or dewbug/
     checked_files = 0
     for base in (ROOT / "tooling", ROOT / "dewbug"):
@@ -3964,7 +4271,7 @@ def check_cli_tools_prove(compiler: Path) -> None:
     t0 = time.monotonic()
     for name, cli_args in manifests:
         res = subprocess.run(
-            [str(compiler), "--prove-only"] + cli_args,
+            [str(compiler), "--prove-only", "--prove-strict"] + cli_args,
             cwd=ROOT,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -3973,15 +4280,400 @@ def check_cli_tools_prove(compiler: Path) -> None:
         )
         if res.returncode != 0 or len(res.stdout) != 0:
             raise RuntimeError(
-                f"CLI --prove-only failed for `{name}` (rc={res.returncode}, stdout_bytes={len(res.stdout)}):\n"
+                f"CLI --prove-only --prove-strict failed for `{name}` (rc={res.returncode}, stdout_bytes={len(res.stdout)}):\n"
                 f"{res.stderr.decode('utf-8', 'replace')}"
             )
     dt = time.monotonic() - t0
-    print(f"  [ok] CLI tools --prove-only verified ({len(manifests)} manifests, {checked_files} files, 0 assumes; {dt:.2f}s)")
+    print(f"  [ok] CLI tools --prove-only --prove-strict verified ({len(manifests)} manifests, {checked_files} files, 0 assumes; {dt:.2f}s)")
+
+
+def check_runtime_prove(compiler: Path, tmp: Path) -> None:
+    """Formally verify 100% of `runtime/**/*.dew` across checked, driver, foundation, and bench configs."""
+    all_rt = sorted(ROOT.joinpath("runtime").rglob("*.dew"))
+    for src in all_rt:
+        assert_no_assume_statements(src, str(src.relative_to(ROOT)))
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import checked_runtime as cr  # noqa: E402
+    from debug_runtime_layout import dew_layout  # noqa: E402
+
+    f_dir = ROOT / "runtime/foundation"
+    c_dir = ROOT / "runtime/checked"
+    d_dir = ROOT / "runtime/driver"
+    b_dir = ROOT / "runtime/bench"
+    shared = [c_dir / f"{m}.dew" for m in cr.SHARED]
+    core = [c_dir / f"{m}.dew" for m in cr.COMPILER_CORE]
+    drv_common = [d_dir / f"{m}.dew" for m in cr.DRIVER_SOURCES]
+    layout_dew = dew_layout(tmp)
+
+    mac_stub = tmp / "rt_mac_stub.dew"
+    mac_stub.write_text(
+        "fn desktop_witness(path: Address) -> U32 {\n"
+        "    returns(r => r == 0u32)\n"
+        "    0u32\n"
+        "}\n"
+    )
+    win_stub = tmp / "rt_win_stub.dew"
+    win_stub.write_text(
+        'extern "dew.platform" { fn static_context() -> Address = "ddf_context"; }\n'
+        "fn desktop_witness(path: Address) -> U32 {\n"
+        "    returns(r => r == 0u32)\n"
+        "    0u32\n"
+        "}\n"
+    )
+
+    configs: list[tuple[str, list[str], list[Path]]] = [
+        (
+            "checked-linux-full",
+            ["--target=x86_64", "--os=linux", "-Fvectors_enabled=on", "-Fhost_libc=on", "-Ftasks_enabled=on", "-Fdebug_inspection=on", "-Fbench_stats=on"],
+            [f_dir / "unit.dew", f_dir / "native_memory.dew", *shared, c_dir / "native.dew", c_dir / "linux.dew",
+             c_dir / "stdlib_io_linux.dew", c_dir / "files.dew", c_dir / "net_linux.dew", c_dir / "tls_linux.dew", c_dir / "stdlib_proc_linux.dew",
+             c_dir / "tasks.dew", c_dir / "tasks_linux.dew", c_dir / "debug_inspect.dew", c_dir / "debug_tasks.dew", c_dir / "tasks_inspect.dew", layout_dew],
+        ),
+        (
+            "checked-macos-full",
+            ["--target=aarch64", "--os=macos", "-Fvectors_enabled=on", "-Ftasks_enabled=on", "-Fdebug_inspection=on"],
+            [f_dir / "unit.dew", f_dir / "native_memory.dew", *shared, c_dir / "native.dew", c_dir / "macos.dew",
+             f_dir / "macos_platform.dew", c_dir / "desktop_memory.dew",
+             c_dir / "stdlib_io_macos.dew", c_dir / "files.dew", c_dir / "net_macos.dew", c_dir / "tls_unsupported.dew", c_dir / "stdlib_proc_macos.dew",
+             c_dir / "tasks.dew", c_dir / "tasks_macos.dew", c_dir / "debug_inspect.dew", c_dir / "debug_tasks.dew", c_dir / "tasks_inspect.dew", layout_dew],
+        ),
+        (
+            "checked-windows-full",
+            ["--target=x86_64", "--os=windows", "-Fvectors_enabled=on", "-Ftasks_enabled=on", "-Fdebug_inspection=on"],
+            [f_dir / "unit.dew", f_dir / "native_memory.dew", *shared, c_dir / "native.dew", c_dir / "windows.dew",
+             f_dir / "windows_platform.dew", c_dir / "desktop_memory.dew", f_dir / "windows_arguments.dew",
+             c_dir / "stdlib_io_windows.dew", c_dir / "files.dew", c_dir / "net_windows.dew", c_dir / "tls_unsupported.dew", c_dir / "stdlib_proc_windows.dew",
+             c_dir / "tasks.dew", c_dir / "tasks_windows.dew", c_dir / "debug_inspect.dew", c_dir / "debug_tasks.dew", c_dir / "tasks_inspect.dew", layout_dew],
+        ),
+        (
+            "checked-wasi1",
+            ["--target=wasm32-wasi", "-Fvectors_enabled=on", "-Fdebug_inspection=on"],
+            [f_dir / "unit.dew", *shared, c_dir / "wasm.dew",
+             c_dir / "stdlib_io_wasi.dew", c_dir / "files.dew", c_dir / "net_wasi.dew", c_dir / "tls_unsupported.dew", c_dir / "stdlib_proc_wasi.dew",
+             c_dir / "debug_wasm.dew"],
+        ),
+        (
+            "checked-wasi2",
+            ["--target=wasm32-wasi", "-Fvectors_enabled=on"],
+            [f_dir / "unit.dew", *shared, c_dir / "wasm.dew",
+             c_dir / "wasi2_cabi.dew", c_dir / "stdlib_io_wasip2.dew", c_dir / "files.dew", c_dir / "net_wasip2.dew",
+             c_dir / "tls_unsupported.dew", c_dir / "stdlib_proc_unsupported.dew"],
+        ),
+        (
+            "checked-wasm-js",
+            ["--target=wasm32-js", "-Fvectors_enabled=on"],
+            [f_dir / "unit.dew", *shared, c_dir / "wasm_js.dew",
+             c_dir / "stdlib_io_unsupported.dew", c_dir / "net_unsupported.dew", c_dir / "tls_unsupported.dew", c_dir / "stdlib_proc_unsupported.dew"],
+        ),
+        (
+            "driver-linux",
+            ["--target=x86_64", "--os=linux", "-Fvectors_enabled=on", "-Fcompiler_host=on"],
+            [f_dir / "unit.dew", f_dir / "native_memory.dew", *core, c_dir / "native.dew", c_dir / "linux.dew", *drv_common, d_dir / "linux.dew", d_dir / "test_command.dew"],
+        ),
+        (
+            "driver-macos",
+            ["--target=aarch64", "--os=macos", "-Fvectors_enabled=on", "-Fcompiler_host=on"],
+            [f_dir / "unit.dew", f_dir / "native_memory.dew", *core, c_dir / "native.dew", c_dir / "macos.dew", f_dir / "macos_platform.dew", c_dir / "desktop_memory.dew", *drv_common, d_dir / "macos.dew", d_dir / "test_command.dew"],
+        ),
+        (
+            "driver-windows",
+            ["--target=x86_64", "--os=windows", "-Fvectors_enabled=on", "-Fcompiler_host=on"],
+            [f_dir / "unit.dew", f_dir / "native_memory.dew", *core, c_dir / "native.dew", c_dir / "windows.dew", f_dir / "windows_platform.dew", c_dir / "desktop_memory.dew", f_dir / "windows_arguments.dew", *drv_common, d_dir / "windows.dew"],
+        ),
+        (
+            "driver-wasm",
+            ["--target=wasm32-wasi", "-Fvectors_enabled=on", "-Fcompiler_host=on"],
+            [f_dir / "unit.dew", *core, c_dir / "wasm.dew", *drv_common, d_dir / "wasm.dew"],
+        ),
+        ("foundation-linux", ["--target=x86_64", "--os=linux"], [f_dir / "unit.dew", f_dir / "native_memory.dew", f_dir / "native_scratch.dew", f_dir / "linux.dew"]),
+        ("foundation-linux-services", ["--target=x86_64", "--os=linux"], [f_dir / "unit.dew", f_dir / "native_memory.dew", f_dir / "native_scratch.dew", f_dir / "linux.dew", f_dir / "linux_services.dew"]),
+        ("foundation-linux-worker", ["--target=x86_64", "--os=linux"], [f_dir / "unit.dew", f_dir / "native_memory.dew", f_dir / "native_scratch.dew", f_dir / "linux.dew", f_dir / "linux_worker.dew"]),
+        ("foundation-macos", ["--target=aarch64", "--os=macos"], [f_dir / "unit.dew", f_dir / "native_memory.dew", f_dir / "native_scratch.dew", f_dir / "macos_platform.dew", mac_stub, f_dir / "macos.dew"]),
+        ("foundation-windows", ["--target=x86_64", "--os=windows"], [f_dir / "unit.dew", f_dir / "native_memory.dew", f_dir / "native_scratch.dew", f_dir / "windows_platform.dew", f_dir / "windows_arguments.dew", win_stub, f_dir / "windows.dew"]),
+        ("foundation-wasm", ["--target=wasm32-unknown"], [f_dir / "unit.dew", f_dir / "wasm.dew"]),
+        ("foundation-wasi", ["--target=wasm32-wasi"], [f_dir / "unit.dew", f_dir / "wasm.dew", f_dir / "wasi.dew"]),
+        ("foundation-wasm-socket", ["--target=wasm32-wasi"], [f_dir / "unit.dew", f_dir / "wasm.dew", f_dir / "wasm_socket.dew"]),
+        ("foundation-per-hart", ["--target=riscv64", "--os=none", "--profile=kernel", "--per-hart=tp"], [f_dir / "per_hart_scratch.dew"]),
+        ("bench-harness", ["--target=x86_64", "--os=linux"], [b_dir / "native_harness.dew"]),
+    ]
+
+    t0 = time.monotonic()
+    covered: set[str] = set()
+    for name, flags, files in configs:
+        for p in files:
+            if p.is_relative_to(ROOT / "runtime"):
+                covered.add(str(p.relative_to(ROOT)))
+        res = subprocess.run(
+            [str(compiler), "--prove-only", "--prove-strict", *flags, *(str(p) for p in files)],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0 or len(res.stdout) != 0:
+            raise RuntimeError(
+                f"runtime --prove-only --prove-strict failed for `{name}` (rc={res.returncode}, stdout_bytes={len(res.stdout)}):\n"
+                f"{res.stderr.decode('utf-8', 'replace')}"
+            )
+
+    expected = {str(p.relative_to(ROOT)) for p in all_rt}
+    missing = sorted(expected - covered)
+    if missing:
+        raise RuntimeError(f"Unchecked runtime/*.dew files missing from check_runtime_prove: {missing}")
+
+    dt = time.monotonic() - t0
+    print(f"  [ok] runtime --prove-only --prove-strict verified ({len(configs)} configs, {len(covered)}/{len(expected)} files, 0 assumes; {dt:.2f}s)")
+
+
+def check_stdlib_prove(compiler: Path, tmp: Path) -> None:
+    """Formally verify 100% of `stdlib/*.dew` modules (all 74 modules, multi-target libc, and generic instantiations)."""
+    import json  # noqa: E402
+    all_std = sorted(ROOT.joinpath("stdlib").glob("*.dew"))
+    for src in all_std:
+        assert_no_assume_statements(src, str(src.relative_to(ROOT)))
+
+    manifest = json.loads((ROOT / "stdlib/manifest.json").read_text(encoding="utf-8"))["modules"]
+
+    def _transitive_deps(name: str, seen: list[str] | None = None) -> list[str]:
+        if seen is None:
+            seen = []
+        for dep in manifest[name].get("deps", []):
+            if dep not in seen:
+                _transitive_deps(dep, seen)
+                if dep not in seen:
+                    seen.append(dep)
+        return seen
+
+    drv = tmp / "stdlib_prove_drv.dew"
+    drv.write_text("pub fn main() -> I32 {\n    returns(r => r == 0i32)\n    0i32\n}\n")
+
+    t0 = time.monotonic()
+    covered: set[str] = set()
+    # Verify every non-libc module individually with its exact manifest dependency closure
+    for mod in sorted(manifest):
+        if mod.startswith("libc_"):
+            continue
+        deps = _transitive_deps(mod)
+        files = [ROOT / f"stdlib/{d}.dew" for d in deps] + [ROOT / f"stdlib/{mod}.dew", drv]
+        covered.add(f"stdlib/{mod}.dew")
+        res = subprocess.run(
+            [str(compiler), "--prove-only", "--prove-strict", "--target=x86_64", "--os=linux", *(str(p) for p in files)],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0 or len(res.stdout) != 0:
+            raise RuntimeError(
+                f"stdlib --prove-only --prove-strict failed for `{mod}` (rc={res.returncode}):\n"
+                f"{res.stderr.decode('utf-8', 'replace')}"
+            )
+
+    # Verify all 11 pure-Dew C99 libc modules across all 7 target/OS `#feature` configs
+    libc_mods = sorted(m for m in manifest if m.startswith("libc_"))
+    libc_files = [ROOT / "stdlib/math.dew", ROOT / "stdlib/time.dew"] + [ROOT / f"stdlib/{m}.dew" for m in libc_mods] + [drv]
+    for m in libc_mods:
+        covered.add(f"stdlib/{m}.dew")
+    libc_targets = [
+        ["--target=x86_64", "--os=linux"],
+        ["--target=aarch64", "--os=linux"],
+        ["--target=riscv64", "--os=linux"],
+        ["--target=x86_64", "--os=macos"],
+        ["--target=aarch64", "--os=macos"],
+        ["--target=x86_64", "--os=windows"],
+        ["--target=wasm32-wasi"],
+    ]
+    for flags in libc_targets:
+        res = subprocess.run(
+            [str(compiler), "--prove-only", "--prove-strict", *flags, *(str(p) for p in libc_files)],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0 or len(res.stdout) != 0:
+            raise RuntimeError(
+                f"stdlib libc --prove-only --prove-strict failed for {flags} (rc={res.returncode}):\n"
+                f"{res.stderr.decode('utf-8', 'replace')}"
+            )
+
+    # Verify generic instantiation of stdlib generic modules (sort, fast_sort, arrays, option, types, ptr, addr, slice, atomic, alloc_foundation, collections)
+    gen_drv = tmp / "stdlib_generics_drv.dew"
+    gen_drv.write_text(
+        """
+pub fn main() -> I32 {
+    returns(r => r == 0i32)
+    let a: Array<U32> = [3u32, 1u32, 2u32];
+    sort(&a);
+    let _ = is_sorted(&a);
+    let _ = binary_search(&a, 2u32);
+    let _ = array_contains(&a, 2u32);
+    let _ = array_index_of(&a, 2u32);
+    array_reverse(&a);
+    let b: Array<I64> = [3i64, -1i64, 2i64];
+    fast_sort_i64(&b);
+    let o: Option<U32> = Option::Some(7u32);
+    let _ = option_unwrap_or(o, 0u32);
+    let _ = option_is_some(o);
+    let tr: ByteTrie<U32> = ByteTrie::new();
+    let k: Array<U8> = [97u8];
+    let _ = tr.put_slice(&k, 0u32, 1u32, 1u32);
+    let _ = tr.get_slice_opt(&k, 0u32, 1u32);
+    let p = Ptr::null_ptr::<U64>();
+    let _ = p.is_null();
+    let _ = PhysAddr::new(4096u64).align_down();
+    let s = Slice::empty::<U64>();
+    let _ = s.len();
+    let _ = s.is_empty();
+    let at = AtomicU32::init(1u32);
+    let _ = at.value;
+    0i32
+}
+"""
+    )
+    gen_files = [
+        ROOT / "stdlib/types.dew",
+        ROOT / "stdlib/arrays.dew",
+        ROOT / "stdlib/option.dew",
+        ROOT / "stdlib/sort.dew",
+        ROOT / "stdlib/fast_sort.dew",
+        ROOT / "stdlib/trie.dew",
+        ROOT / "stdlib/ptr.dew",
+        ROOT / "stdlib/addr.dew",
+        ROOT / "stdlib/slice.dew",
+        ROOT / "stdlib/atomic.dew",
+        ROOT / "stdlib/alloc_foundation.dew",
+        gen_drv,
+    ]
+    res_g = subprocess.run(
+        [str(compiler), "--prove-only", "--prove-strict", "--target=x86_64", "--os=linux", "--max-specializations=2048", *(str(p) for p in gen_files)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=60,
+        check=False,
+    )
+    if res_g.returncode != 0 or len(res_g.stdout) != 0:
+        raise RuntimeError(
+            f"stdlib generic instantiation --prove-only --prove-strict failed (rc={res_g.returncode}):\n"
+            f"{res_g.stderr.decode('utf-8', 'replace')}"
+        )
+
+    expected = {str(p.relative_to(ROOT)) for p in all_std}
+    missing = sorted(expected - covered)
+    if missing:
+        raise RuntimeError(f"Unchecked stdlib/*.dew files missing from check_stdlib_prove: {missing}")
+
+    dt = time.monotonic() - t0
+    print(f"  [ok] stdlib --prove-only --prove-strict verified ({len(covered)}/{len(expected)} modules, 7 libc targets + generics, 0 assumes; {dt:.2f}s)")
+
+
+def check_scripts_dew_prove(compiler: Path) -> None:
+    """Formally verify 100% of `scripts/dew/*.dew` developer & CI scripts under `--prove-only --prove-strict`."""
+    all_scripts = sorted(ROOT.joinpath("scripts/dew").glob("*.dew"))
+    for src in all_scripts:
+        assert_no_assume_statements(src, str(src.relative_to(ROOT)))
+
+    std_deps = _read_manifest("scripts/dew/std_deps.rsp")
+    rv_deps = [
+        str(ROOT / p)
+        for p in (
+            "stdlib/types.dew",
+            "stdlib/bytes.dew",
+            "stdlib/arrays.dew",
+            "stdlib/crypto.dew",
+            "stdlib/strlist.dew",
+            "stdlib/math.dew",
+            "stdlib/numbers.dew",
+            "stdlib/io.dew",
+            "stdlib/fs.dew",
+            "stdlib/files.dew",
+            "stdlib/args.dew",
+            "stdlib/env.dew",
+            "stdlib/path.dew",
+            "stdlib/process.dew",
+            "stdlib/platform.dew",
+            "tooling/cli/cli_util.dew",
+            "self_host/00_schema/ir_opcodes.dew",
+            "self_host/00_schema/native_bytes.dew",
+            "self_host/30_backends/riscv64.dew",
+        )
+    ]
+    x86_deps = [
+        str(ROOT / p)
+        for p in (
+            "stdlib/types.dew",
+            "stdlib/bytes.dew",
+            "stdlib/arrays.dew",
+            "stdlib/crypto.dew",
+            "stdlib/strlist.dew",
+            "stdlib/math.dew",
+            "stdlib/numbers.dew",
+            "stdlib/io.dew",
+            "stdlib/fs.dew",
+            "stdlib/files.dew",
+            "stdlib/args.dew",
+            "stdlib/env.dew",
+            "stdlib/path.dew",
+            "stdlib/process.dew",
+            "stdlib/platform.dew",
+            "stdlib/compress.dew",
+            "tooling/cli/cli_util.dew",
+            "self_host/00_schema/ir_opcodes.dew",
+            "self_host/00_schema/native_bytes.dew",
+            "self_host/30_backends/x86.dew",
+        )
+    ]
+
+    entries: list[tuple[str, list[str]]] = [
+        ("build_dewbug.dew", std_deps + [str(ROOT / "scripts/dew/build_dewbug.dew")]),
+        ("build_fmt.dew", std_deps + [str(ROOT / "scripts/dew/build_fmt.dew")]),
+        ("build_language_service.dew", std_deps + [str(ROOT / "scripts/dew/build_language_service.dew")]),
+        ("check_cli_consistency.dew", std_deps + [str(ROOT / "scripts/dew/check_cli_consistency.dew")]),
+        ("check_dew_tests.dew", std_deps + [str(ROOT / "scripts/dew/check_dew_tests.dew")]),
+        ("check_diagnostics.dew", std_deps + [str(ROOT / "scripts/dew/check_diagnostics.dew")]),
+        ("check_loop_alignment.dew", std_deps + [str(ROOT / "scripts/dew/check_loop_alignment.dew")]),
+        ("check_register_clobbers.dew", std_deps + [str(ROOT / "scripts/dew/check_register_clobbers.dew")]),
+        ("check_register_spills.dew", std_deps + [str(ROOT / "scripts/dew/check_register_spills.dew")]),
+        ("self_host_matrix.dew", std_deps + [str(ROOT / "scripts/dew/self_host_matrix.dew")]),
+        ("check_rv64_priv_encoder.dew", rv_deps + [str(ROOT / "scripts/dew/check_rv64_priv_encoder.dew")]),
+        ("check_rv64_bitmanip_encoder.dew", rv_deps + [str(ROOT / "scripts/dew/check_rv64_bitmanip_encoder.dew")]),
+        ("check_x86_encoder.dew", x86_deps + [str(ROOT / "scripts/dew/check_x86_encoder.dew")]),
+    ]
+
+    t0 = time.monotonic()
+    covered: set[str] = set()
+    for name, files in entries:
+        covered.add(f"scripts/dew/{name}")
+        res = subprocess.run(
+            [str(compiler), "--prove-only", "--prove-strict", "--target=x86_64", "--os=linux", *files],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0 or len(res.stdout) != 0:
+            raise RuntimeError(
+                f"scripts/dew --prove-only --prove-strict failed for `{name}` (rc={res.returncode}):\n"
+                f"{res.stderr.decode('utf-8', 'replace')}"
+            )
+
+    expected = {str(p.relative_to(ROOT)) for p in all_scripts}
+    missing = sorted(expected - covered)
+    if missing:
+        raise RuntimeError(f"Unchecked scripts/dew/*.dew files missing from check_scripts_dew_prove: {missing}")
+
+    dt = time.monotonic() - t0
+    print(f"  [ok] scripts/dew --prove-only --prove-strict verified ({len(covered)}/{len(expected)} scripts, 0 assumes; {dt:.2f}s)")
 
 
 def check_self_host_prove(compiler: Path, tmp: Path) -> None:
-    """Formally verify all self_host/ compiler sources with `--prove` across x86_64 + wasm32."""
+    """Formally verify all self_host/ compiler sources with `--prove-strict` across x86_64 + wasm32."""
     manifest = ROOT / "self_host/sources.txt"
     rel_files = [
         line.strip()
@@ -3998,51 +4690,238 @@ def check_self_host_prove(compiler: Path, tmp: Path) -> None:
     obj_rel = tmp / "self_host_prove_rel.o"
     with obj_rel.open("wb") as f:
         r_x86 = subprocess.run(
-            [str(compiler), "--opt=release", "--prove", "--target=x86_64"] + sources,
+            [str(compiler), "--opt=release", "--prove-strict", "--target=x86_64"] + sources,
             stdout=f,
             stderr=subprocess.PIPE,
             text=True,
             check=False,
         )
     if r_x86.returncode != 0:
-        raise RuntimeError(f"self_host --prove --target=x86_64 failed (rc={r_x86.returncode}):\n{r_x86.stderr}")
+        raise RuntimeError(f"self_host --prove-strict --target=x86_64 failed (rc={r_x86.returncode}):\n{r_x86.stderr}")
     dt_x86 = time.monotonic() - t0
 
     t1 = time.monotonic()
     r_wasm = subprocess.run(
-        [str(compiler), "--opt=release", "--prove"] + sources,
+        [str(compiler), "--opt=release", "--prove-strict"] + sources,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
         check=False,
     )
     if r_wasm.returncode != 0:
-        raise RuntimeError(f"self_host --prove (wasm32) failed (rc={r_wasm.returncode}):\n{r_wasm.stderr}")
+        raise RuntimeError(f"self_host --prove-strict (wasm32) failed (rc={r_wasm.returncode}):\n{r_wasm.stderr}")
     dt_wasm = time.monotonic() - t1
 
-    # Verify --opt=release --prove --debug-info=full emits byte-identical .text to --opt=release --prove
+    # Verify --opt=release --prove-strict --debug-info=full emits byte-identical .text to --opt=release --prove-strict
     obj_dbg = tmp / "self_host_prove_dbg.o"
     with obj_dbg.open("wb") as f:
         r_dbg = subprocess.run(
-            [str(compiler), "--opt=release", "--prove", "--debug-info=full", "--target=x86_64"] + sources,
+            [str(compiler), "--opt=release", "--prove-strict", "--debug-info=full", "--target=x86_64"] + sources,
             stdout=f,
             stderr=subprocess.PIPE,
             text=True,
             check=False,
         )
     if r_dbg.returncode != 0:
-        raise RuntimeError(f"self_host --prove --debug-info=full failed (rc={r_dbg.returncode}):\n{r_dbg.stderr}")
+        raise RuntimeError(f"self_host --prove-strict --debug-info=full failed (rc={r_dbg.returncode}):\n{r_dbg.stderr}")
     run([_objcopy_bin(), "-O", "binary", "--only-section=.text", str(obj_rel), str(tmp / "sh_rel.text")])
     run([_objcopy_bin(), "-O", "binary", "--only-section=.text", str(obj_dbg), str(tmp / "sh_dbg.text")])
     rel_bytes = (tmp / "sh_rel.text").read_bytes()
     dbg_bytes = (tmp / "sh_dbg.text").read_bytes()
     if rel_bytes != dbg_bytes:
-        raise RuntimeError("self_host --prove --debug-info=full .text differs from --prove release .text!")
+        raise RuntimeError("self_host --prove-strict --debug-info=full .text differs from --prove-strict release .text!")
 
     print(
-        f"  [ok] self_host --prove verified ({len(sources)} files, 0 assumes; "
+        f"  [ok] self_host --prove-strict verified ({len(sources)} files, 0 assumes; "
         f"x86_64={dt_x86:.2f}s, wasm32={dt_wasm:.2f}s, debug-info=full .text={len(rel_bytes)} bytes identical)"
     )
+
+
+def check_prove_strict(compiler: Path, dew_cli: Path, tmp: Path) -> None:
+    """Verify `--prove-strict` rejects any unproven function, `assume`, or empty proof unit as `[UNDECIDED]`."""
+    strict_fail_cases = [
+        (
+            "no_formal_stmts",
+            "[UNDECIDED]",
+            "unproven function",
+            """
+fn add1(x: U32) -> U32 {
+    x + 1u32
+}
+
+export fn main() -> U32 {
+    returns(r => r == 2u32)
+    add1(1u32)
+}
+""",
+        ),
+        (
+            "const_folded_no_formal_stmts",
+            "[UNDECIDED]",
+            "unproven function",
+            """
+fn answer() -> U32 {
+    42u32
+}
+
+export fn main() -> U32 {
+    returns(r => r == 42u32)
+    answer()
+}
+""",
+        ),
+        (
+            "requires_only_unproven",
+            "[UNDECIDED]",
+            "unproven function",
+            """
+fn safe_div(a: U32, b: U32) -> U32 {
+    requires b > 0u32
+    a / b
+}
+
+export fn main() -> U32 {
+    returns(r => r == 5u32)
+    safe_div(10u32, 2u32)
+}
+""",
+        ),
+        (
+            "assume_forbidden",
+            "[UNDECIDED]",
+            "assume (forbidden under --prove-strict)",
+            """
+fn cheated(x: U32) -> U32 {
+    assume x <= 10u32
+    prove x <= 10u32
+    x
+}
+
+export fn main() -> U32 {
+    returns(r => r == 1u32)
+    cheated(1u32)
+}
+""",
+        ),
+        (
+            "empty_proof_unit",
+            "[UNDECIDED]",
+            "unproven function",
+            """
+proof "empty" {
+}
+
+export fn main() -> U32 {
+    returns(r => r == 0u32)
+    0u32
+}
+""",
+        ),
+        (
+            "guard_fn_unproven",
+            "[UNDECIDED]",
+            "unproven function",
+            """
+fn guarded_inc(x: U32) -> U32 {
+    guard x == 0u32 return 1u32
+    x + 1u32
+}
+
+export fn main() -> U32 {
+    returns(r => r == 1u32)
+    guarded_inc(0u32)
+}
+""",
+        ),
+    ]
+
+    for name, want_tag, want_detail, src in strict_fail_cases:
+        p = tmp / f"strict_fail_{name}.dew"
+        p.write_text(src)
+        r = run([str(compiler), "--prove-strict", str(p)], check=False)
+        if r.returncode != 4:
+            raise RuntimeError(
+                f"--prove-strict case `{name}` expected exit 4, got rc={r.returncode}:\n{r.stderr}"
+            )
+        if want_tag not in r.stderr or want_detail not in r.stderr:
+            raise RuntimeError(
+                f"--prove-strict case `{name}` missing `{want_tag}` / `{want_detail}`:\n{r.stderr}"
+            )
+
+    # Duplicate `--prove-strict` fails with usage error (exit 2)
+    dup_src = tmp / "strict_fail_no_formal_stmts.dew"
+    r_dup = run([str(compiler), "--prove-strict", "--prove-strict", str(dup_src)], check=False)
+    if r_dup.returncode != 2 or "duplicate --prove-strict" not in r_dup.stderr:
+        raise RuntimeError(f"duplicate --prove-strict expected rc=2, got rc={r_dup.returncode}:\n{r_dup.stderr}")
+
+    # `fixtures/formal/verified_suite.dew` has unproven `main`/`use_found`/`safe_div` -> must fail `--prove-strict`!
+    suite_path = ROOT / "fixtures/formal/verified_suite.dew"
+    r_suite = run([str(compiler), "--prove-only", "--prove-strict", str(suite_path)], check=False)
+    if r_suite.returncode != 4 or "[UNDECIDED]" not in r_suite.stderr:
+        raise RuntimeError(
+            f"verified_suite.dew should fail --prove-strict with [UNDECIDED] (rc=4), got rc={r_suite.returncode}:\n{r_suite.stderr}"
+        )
+
+    # Fully proven module (regular fn, guard-split fn, recursive fn, spec fn, proof block, main) PASSES!
+    strict_ok = tmp / "strict_ok.dew"
+    strict_ok.write_text(
+        """
+spec fn double_spec(x: U32) -> U32 {
+    x + x
+}
+
+fn clamp_add(a: U32, b: U32) -> U32 {
+    requires a <= 100u32
+    requires b <= 100u32
+    returns(r => r <= 200u32)
+    a + b
+}
+
+fn guarded_sum(xs: &Array<U32>) -> U32 {
+    guard xs.length == 0u32 return 0u32
+    var i = 0u32;
+    var acc = 0u32;
+    while i < xs.length {
+        invariant i <= xs.length
+        decreases xs.length - i
+        acc = acc + xs[i];
+        i = i + 1u32;
+    }
+    acc
+}
+
+recursive fn gcd(a: U32, b: U32) -> U32 {
+    decreases b
+    if b == 0u32 { return a; }
+    gcd(b, a % b)
+}
+
+proof "strict ok checks" {
+    prove clamp_add(10u32, 20u32) == 30u32
+    prove double_spec(7u32) == 14u32
+    prove gcd(48u32, 18u32) == 6u32
+}
+
+export fn main() -> U32 {
+    returns(r => r <= 200u32)
+    let a: Array<U32> = [1u32, 2u32];
+    let _ = guarded_sum(&a);
+    let _ = gcd(48u32, 18u32);
+    clamp_add(10u32, 20u32)
+}
+"""
+    )
+    for label, cmd in [
+        ("dewdrop-dew --prove-strict", [str(compiler), "--prove-strict", str(strict_ok)]),
+        ("dewdrop-dew --prove-only --prove-strict", [str(compiler), "--prove-only", "--prove-strict", str(strict_ok)]),
+        ("dew prove --prove-strict", [str(dew_cli), "prove", "--prove-strict", "--no-auto-stdlib", str(strict_ok)]),
+        ("dew check --prove-strict", [str(dew_cli), "check", "--prove-strict", "--no-auto-stdlib", str(strict_ok)]),
+    ]:
+        r_ok = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False)
+        if r_ok.returncode != 0:
+            raise RuntimeError(f"{label} failed on fully proven module (rc={r_ok.returncode}):\n{r_ok.stderr}")
+
+    print(f"  [ok] --prove-strict checks passed ({len(strict_fail_cases)} strict-reject + dup + suite-reject + 4 pass modes)")
 
 
 def main() -> int:
@@ -4051,6 +4930,9 @@ def main() -> int:
     ap.add_argument("--dew", default=str(ROOT / "build/dew"))
     ap.add_argument("--self-host-only", action="store_true")
     ap.add_argument("--cli-tools-only", action="store_true")
+    ap.add_argument("--runtime-only", action="store_true")
+    ap.add_argument("--stdlib-only", action="store_true")
+    ap.add_argument("--scripts-only", action="store_true")
     args = ap.parse_args()
     compiler = Path(args.compiler).resolve()
     dew_cli = Path(args.dew).resolve()
@@ -4062,14 +4944,24 @@ def main() -> int:
             check_cli_tools_prove(compiler)
         elif args.self_host_only:
             check_self_host_prove(compiler, tmp)
+        elif args.runtime_only:
+            check_runtime_prove(compiler, tmp)
+        elif args.stdlib_only:
+            check_stdlib_prove(compiler, tmp)
+        elif args.scripts_only:
+            check_scripts_dew_prove(compiler)
         else:
             check_adversarial_tcb(dew_cli, tmp)
             check_positive_and_optimizer_parity(compiler, dew_cli, tmp)
             check_flag_off_byte_identity(compiler, tmp)
             check_negative_proofs(compiler, tmp)
+            check_prove_strict(compiler, dew_cli, tmp)
             check_prover_regressions(compiler, dew_cli, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)
+            check_runtime_prove(compiler, tmp)
+            check_stdlib_prove(compiler, tmp)
+            check_scripts_dew_prove(compiler)
     print("All formal verification (`--prove`) checks passed.")
     return 0
 
