@@ -1,0 +1,1430 @@
+# Suite 16: Schedulers, Loop Nesting, Conjugate Gradient & Factorization (Faun)
+# 1. richards           (OS task scheduler simulation: record+ADT dispatch vs flat SoA+bitmask scheduler)
+# 2. havlak             (CFG loop-nesting forest finder: List(List)+2-pass UF vs flat CSR+path-halving UF+stamp)
+# 3. conjugate_gradient (Sparse SPD Conjugate Gradient, N=8192, 30 iters: separate passes vs fused SpMV/dot + 4x unrolled)
+# 4. factor_rho         (Factor 2000 31-bit odd ints: trial+MR+Floyd rho vs prime-wheel+Montgomery MR+Brent batched rho)
+
+import std.host {Host}
+import bench_common {bench_run!, splitmix64_step, splitmix64_mix, seed_u32, seed_f64, f64_round_u64}
+
+# ============================================================================
+# Shared Helpers
+# ============================================================================
+
+at_u32 : (List(U32), Nat) -> U32
+at_u32(a, i) -> a.get(i).ok_or(0)
+
+at_f64 : (List(F64), Nat) -> F64
+at_f64(a, i) -> a.get(i).ok_or(0.0)
+
+at_bool : (List(Bool), Nat) -> Bool
+at_bool(a, i) -> a.get(i).ok_or(False)
+
+# ============================================================================
+# 1. Richards (OS task scheduler simulation)
+# ============================================================================
+
+r_idler : Nat
+r_idler = 0
+
+r_worker : Nat
+r_worker = 1
+
+r_handler_a : Nat
+r_handler_a = 2
+
+r_handler_b : Nat
+r_handler_b = 3
+
+r_device_a : Nat
+r_device_a = 4
+
+r_device_b : Nat
+r_device_b = 5
+
+RPacket = {task: Nat, is_work: Bool, datum: U32, data: List(U32)}
+
+RKind : [
+  RIdler(U32, U32),
+  RWorker(Nat, U32),
+  RHandler(List(RPacket), List(RPacket)),
+  RDevice(Result(RPacket, [REmpty])),
+]
+
+RTask = {waiting: Bool, holding: Bool, input: List(RPacket), kind: RKind}
+
+RSystem = {tasks: List(RTask), current: Nat, queued: U64, held: U64, datum_sum: U64}
+
+RNext = Result(Nat, [RNeg])
+
+r_updated : (RSystem, Nat, RTask -> RTask) -> RSystem
+r_updated(sys, id, change) -> {tasks: sys.tasks.update(id, change), *sys}
+
+r_kept : (RSystem, RKind) -> RSystem
+r_kept(sys, kind) -> r_updated(sys, sys.current, |t| {kind, *t})
+
+r_wait : RSystem -> (RSystem, RNext)
+r_wait(sys) -> (r_updated(sys, sys.current, |t| {waiting: True, *t}), Ok(sys.current))
+
+r_hold : RSystem -> (RSystem, RNext)
+r_hold(sys) -> (
+  sys1 = r_updated(sys, sys.current, |t| {holding: True, *t})
+  nxt = if sys1.current == 0 then Err(RNeg) else Ok(sys1.current - 1)
+  ({held: sys1.held + 1, *sys1}, nxt)
+)
+
+r_release : (RSystem, Nat) -> (RSystem, RNext)
+r_release(sys, id) -> (
+  sys1 = r_updated(sys, id, |t| {holding: False, *t})
+  (sys1, Ok(if id > sys1.current then id else sys1.current))
+)
+
+r_send : (RSystem, RPacket) -> (RSystem, RNext)
+r_send(sys, pkt) -> (
+  to = pkt.task
+  had_none = sys.tasks.get(to).map_ok(|t| t.input.is_empty()).ok_or(False)
+  sys1 = r_updated(sys, to, |t| {input: t.input.append({task: sys.current, *pkt}), *t})
+  nxt = if had_none & to > sys.current then to else sys.current
+  ({queued: sys1.queued + 1, *sys1}, Ok(nxt))
+)
+
+r_idle : (RSystem, U32, U32) -> (RSystem, RNext)
+r_idle(sys, control, 1) -> r_hold(r_kept(sys, RIdler(control, 0)))
+r_idle(sys, control, count)
+  if (control & 1) == 0 then r_release(r_kept(sys, RIdler(control >> 1, count - 1)), r_device_a)
+  else r_release(r_kept(sys, RIdler((control >> 1) ^ 53256, count - 1)), r_device_b)
+
+r_work : (RSystem, Result(RPacket, [REmpty]), Nat, U32) -> (RSystem, RNext)
+r_work(sys, Err(_), _, _) -> r_wait(sys)
+r_work(sys, Ok(pkt), dest, c) -> (
+  dest1 = if dest == r_handler_a then r_handler_b else r_handler_a
+  c1 = (c % 26) + 1
+  c2 = (c1 % 26) + 1
+  c3 = (c2 % 26) + 1
+  c4 = (c3 % 26) + 1
+  data = [64 + c1, 64 + c2, 64 + c3, 64 + c4]
+  r_send(r_kept(sys, RWorker(dest1, c4)), {task: dest1, datum: 0, data, *pkt})
+)
+
+r_handle : (RSystem, Result(RPacket, [REmpty]), List(RPacket), List(RPacket)) -> (RSystem, RNext)
+r_handle(sys, Ok(pkt), works, devices)
+  if pkt.is_work then r_handle(sys, Err(REmpty), works.append(pkt), devices)
+  else r_handle(sys, Err(REmpty), works, devices.append(pkt))
+r_handle(sys, _, [wk, *wks], devices) if wk.datum == 4 then
+  r_send(r_kept(sys, RHandler(wks, devices)), wk)
+r_handle(sys, _, [wk, *wks], [dv, *dvs]) -> (
+  letter = at_u32(wk.data, wk.datum.to_nat())
+  sys1 = r_kept(sys, RHandler([{datum: wk.datum + 1, *wk}, *wks], dvs))
+  r_send(sys1, {datum: letter, *dv})
+)
+r_handle(sys, _, works, devices) -> r_wait(r_kept(sys, RHandler(works, devices)))
+
+r_device : (RSystem, Result(RPacket, [REmpty]), Result(RPacket, [REmpty])) -> (RSystem, RNext)
+r_device(sys, Ok(pkt), _) -> r_hold(r_kept(sys, RDevice(Ok(pkt))))
+r_device(sys, _, Ok(pend)) -> (
+  sys1 = {datum_sum: sys.datum_sum + U64.of_u32(pend.datum), *r_kept(sys, RDevice(Err(REmpty)))}
+  r_send(sys1, pend)
+)
+r_device(sys, _, Err(_)) -> r_wait(sys)
+
+r_taken : RTask -> (Result(RPacket, [REmpty]), RTask)
+r_taken(task is {waiting: True, input: [pkt, *rest], *}) -> (Ok(pkt), {waiting: False, input: rest, *task})
+r_taken(task) -> (Err(REmpty), task)
+
+r_run : (RSystem, Nat, RTask) -> (RSystem, RNext)
+r_run(sys, id, task) -> (
+  (pkt, task1) = r_taken(task)
+  sys1 = {current: id, *r_updated(sys, id, |_| task1)}
+  task1.kind is (
+    RIdler(control, count) then r_idle(sys1, control, count)
+    RWorker(dest, letter) then r_work(sys1, pkt, dest, letter)
+    RHandler(works, devices) then r_handle(sys1, pkt, works, devices)
+    RDevice(pending) then r_device(sys1, pkt, pending)
+  )
+)
+
+r_schedule : (RSystem, RNext) -> RSystem
+r_schedule(sys, Err(_)) -> sys
+r_schedule(sys, Ok(id)) -> (
+  sys.tasks.get(id) is Ok(task) else return sys
+  if task.holding | (task.waiting & task.input.is_empty()) then (
+    nxt = if id == 0 then Err(RNeg) else Ok(id - 1)
+    r_schedule(sys, nxt)
+  ) else (
+    (sys1, next) = r_run(sys, id, task)
+    r_schedule(sys1, next)
+  )
+)
+
+r_packets : (Nat, Nat, Bool) -> List(RPacket)
+r_packets(count, task, is_work) -> List.repeat({task, is_work, datum: 0, data: [0, 0, 0, 0]}, count)
+
+r_idler_control : RSystem -> U64
+r_idler_control(sys) -> (
+  sys.tasks.get(0) is Ok(task) else return 0
+  task.kind is (
+    RIdler(control, _) then U64.of_u32(control)
+    _ then 0
+  )
+)
+
+bench_richards_idiomatic : U64 -> U64
+bench_richards_idiomatic(seed) -> (
+  count = seed_u32(40000, seed)
+  tasks = [
+    {waiting: False, holding: False, input: [], kind: RIdler(1, count)},
+    {waiting: True, holding: False, input: r_packets(2, r_worker, True), kind: RWorker(r_handler_a, 0)},
+    {waiting: True, holding: False, input: r_packets(3, r_device_a, False), kind: RHandler([], [])},
+    {waiting: True, holding: False, input: r_packets(3, r_device_b, False), kind: RHandler([], [])},
+    {waiting: True, holding: False, input: [], kind: RDevice(Err(REmpty))},
+    {waiting: True, holding: False, input: [], kind: RDevice(Err(REmpty))},
+  ]
+  sys = r_schedule({tasks, current: 0, queued: 0, held: 0, datum_sum: 0}, Ok(r_device_b))
+  (sys.queued << 32)
+    ^ (sys.held * 2654435761)
+    ^ (sys.datum_sum * 0x9e3779b97f4a7c15)
+    ^ r_idler_control(sys)
+)
+
+# --- Optimized Richards: flat SoA List(U32) + bitmask scheduler ---
+
+msb6_table : List(U32)
+msb6_table = [
+  0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+  4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+  5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+  5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+]
+
+r_opt_send : (List(U32), U32, U32, U32, U32, U64) -> (List(U32), U32, U64)
+r_opt_send(st, cur, send_pkt, holding_mask, runnable_mask, queued) if send_pkt >= 8 then
+  (st, runnable_mask, queued)
+r_opt_send(st, cur, send_pkt, holding_mask, runnable_mask, queued) -> (
+  sp = send_pkt.to_nat()
+  dst = (at_u32(st, 8 + sp) & 7).to_nat()
+  st1 = st.set(8 + sp, cur).set(sp, 255)
+  if at_u32(st1, 40 + dst) == 255 then (
+    st2 = st1.set(40 + dst, send_pkt).set(46 + dst, send_pkt)
+    dbit = U32.wrap(1) << dst
+    rm1 = if (holding_mask & dbit) == 0 then runnable_mask | dbit else runnable_mask
+    (st2, rm1, queued + 1)
+  ) else (
+    tail = (at_u32(st1, 46 + dst) & 7).to_nat()
+    st2 = st1.set(tail, send_pkt).set(46 + dst, send_pkt)
+    (st2, runnable_mask, queued + 1)
+  )
+)
+
+r_opt_loop : (
+  List(U32), List(U32), U32, U32, U32,
+  U32, U32, U32, U32,
+  U64, U64, U64
+) -> U64
+r_opt_loop(_, _, _, _, 0, idler_ctrl, _, _, _, queued, held, datum_sum) ->
+  (queued << 32) ^ (held * 2654435761) ^ (datum_sum * 0x9e3779b97f4a7c15) ^ U64.of_u32(idler_ctrl)
+r_opt_loop(msb6, st, wm, hm, rm, ictrl, icnt, wdest, wcnt, queued, held, dsum) -> (
+  cur = at_u32(msb6, (rm & 63).to_nat())
+  cn = cur.to_nat()
+  bit = U32.wrap(1) << cn
+  inv_bit = bit ^ 63
+  ih = at_u32(st, 40 + cn)
+  (st1, wm1, pkt) = if (wm & bit) != 0 & ih < 8 then (
+    nxt = at_u32(st, ih.to_nat())
+    st_a = st.set(40 + cn, nxt)
+    st_b = if nxt == 255 then st_a.set(46 + cn, 255) else st_a
+    (st_b, wm & inv_bit, ih)
+  ) else (st, wm, U32.wrap(255))
+
+  if cur == 0 then (
+    nc = icnt - 1
+    if nc == 0 then
+      r_opt_loop(msb6, st1, wm1, hm | bit, rm & inv_bit, ictrl, 0, wdest, wcnt, queued, held + 1, dsum)
+    else (
+      (nctrl, rel) = if (ictrl & 1) == 0 then (ictrl >> 1, 4) else ((ictrl >> 1) ^ 53256, 5)
+      rbit = U32.wrap(1) << rel
+      hm1 = hm & (rbit ^ 63)
+      rm1 = if (wm1 & rbit) == 0 | at_u32(st1, 40 + rel) < 8 then rm | rbit else rm
+      r_opt_loop(msb6, st1, wm1, hm1, rm1, nctrl, nc, wdest, wcnt, queued, held, dsum)
+    )
+  ) if cur == 1 then (
+    if pkt >= 8 then (
+      rm1 = if at_u32(st1, 41) == 255 then rm & inv_bit else rm
+      r_opt_loop(msb6, st1, wm1 | bit, hm, rm1, ictrl, icnt, wdest, wcnt, queued, held, dsum)
+    ) else (
+      pn = pkt.to_nat()
+      ndest = if wdest == 2 then U32.wrap(3) else U32.wrap(2)
+      c1 = if wcnt == 26 then U32.wrap(1) else wcnt + 1
+      c2 = if c1 == 26 then U32.wrap(1) else c1 + 1
+      c3 = if c2 == 26 then U32.wrap(1) else c2 + 1
+      c4 = if c3 == 26 then U32.wrap(1) else c3 + 1
+      packed = (64 + c1) | ((64 + c2) << 8) | ((64 + c3) << 16) | ((64 + c4) << 24)
+      st2 = st1.set(8 + pn, ndest).set(24 + pn, 0).set(32 + pn, packed)
+      (st3, rm1, q1) = r_opt_send(st2, cur, pkt, hm, rm, queued)
+      r_opt_loop(msb6, st3, wm1, hm, rm1, ictrl, icnt, ndest, c4, q1, held, dsum)
+    )
+  ) if cur <= 3 then (
+    h = cn - 2
+    st2 = if pkt < 8 then (
+      pn = pkt.to_nat()
+      st_a = st1.set(pn, 255)
+      if at_u32(st_a, 16 + pn) != 0 then (
+        if at_u32(st_a, 52 + h) == 255 then st_a.set(52 + h, pkt).set(54 + h, pkt)
+        else (
+          wt = (at_u32(st_a, 54 + h) & 7).to_nat()
+          st_a.set(wt, pkt).set(54 + h, pkt)
+        )
+      ) else (
+        if at_u32(st_a, 56 + h) == 255 then st_a.set(56 + h, pkt).set(58 + h, pkt)
+        else (
+          dt = (at_u32(st_a, 58 + h) & 7).to_nat()
+          st_a.set(dt, pkt).set(58 + h, pkt)
+        )
+      )
+    ) else st1
+
+    wk = at_u32(st2, 52 + h)
+    if wk >= 8 then (
+      rm1 = if at_u32(st2, 40 + cn) == 255 then rm & inv_bit else rm
+      r_opt_loop(msb6, st2, wm1 | bit, hm, rm1, ictrl, icnt, wdest, wcnt, queued, held, dsum)
+    ) else (
+      wku = (wk & 7).to_nat()
+      wdat = at_u32(st2, 24 + wku)
+      if wdat == 4 then (
+        wn = at_u32(st2, wku)
+        st3 = st2.set(52 + h, wn)
+        st4 = if wn == 255 then st3.set(54 + h, 255) else st3
+        (st5, rm1, q1) = r_opt_send(st4, cur, wk, hm, rm, queued)
+        r_opt_loop(msb6, st5, wm1, hm, rm1, ictrl, icnt, wdest, wcnt, q1, held, dsum)
+      ) else (
+        dv = at_u32(st2, 56 + h)
+        if dv >= 8 then (
+          rm1 = if at_u32(st2, 40 + cn) == 255 then rm & inv_bit else rm
+          r_opt_loop(msb6, st2, wm1 | bit, hm, rm1, ictrl, icnt, wdest, wcnt, queued, held, dsum)
+        ) else (
+          dvu = (dv & 7).to_nat()
+          dn = at_u32(st2, dvu)
+          st3 = st2.set(56 + h, dn)
+          st4 = if dn == 255 then st3.set(58 + h, 255) else st3
+          ch = (at_u32(st4, 32 + wku) >> ((wdat.to_nat()) << 3)) & 255
+          st5 = st4.set(24 + dvu, ch).set(24 + wku, wdat + 1)
+          (st6, rm1, q1) = r_opt_send(st5, cur, dv, hm, rm, queued)
+          r_opt_loop(msb6, st6, wm1, hm, rm1, ictrl, icnt, wdest, wcnt, q1, held, dsum)
+        )
+      )
+    )
+  ) else (
+    d = cn - 4
+    if pkt < 8 then (
+      st2 = st1.set(60 + d, pkt)
+      r_opt_loop(msb6, st2, wm1, hm | bit, rm & inv_bit, ictrl, icnt, wdest, wcnt, queued, held + 1, dsum)
+    ) else (
+      pend = at_u32(st1, 60 + d)
+      if pend >= 8 then (
+        rm1 = if at_u32(st1, 40 + cn) == 255 then rm & inv_bit else rm
+        r_opt_loop(msb6, st1, wm1 | bit, hm, rm1, ictrl, icnt, wdest, wcnt, queued, held, dsum)
+      ) else (
+        pnu = (pend & 7).to_nat()
+        dsum1 = dsum + U64.of_u32(at_u32(st1, 24 + pnu))
+        st2 = st1.set(60 + d, 255)
+        (st3, rm1, q1) = r_opt_send(st2, cur, pend, hm, rm, queued)
+        r_opt_loop(msb6, st3, wm1, hm, rm1, ictrl, icnt, wdest, wcnt, q1, held, dsum1)
+      )
+    )
+  )
+)
+
+bench_richards_optimized : U64 -> U64
+bench_richards_optimized(seed) -> (
+  count = seed_u32(40000, seed)
+  st = [
+    1, 255, 3, 4, 255, 6, 7, 255,
+    1, 1, 4, 4, 4, 5, 5, 5,
+    1, 1, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    255, 0, 2, 5, 255, 255,
+    255, 1, 4, 7, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0,
+  ]
+  r_opt_loop(msb6_table, st, 62, 0, 15, 1, count, 2, 0, 0, 0, 0)
+)
+
+# ============================================================================
+# 2. Havlak (CFG loop-nesting forest finder)
+# ============================================================================
+
+havlak_base_loop : List((U32, U32))
+havlak_base_loop = [
+  (0, 1), (1, 2), (1, 3), (2, 4), (3, 4), (4, 5), (5, 6), (5, 7),
+  (6, 8), (7, 8), (8, 9), (8, 5), (4, 1), (9, 0), (9, 10),
+]
+
+HBuild = {links: List((U32, U32)), state: U64, at: U32}
+HGraph = {count: Nat, succ: List(List(U32)), pred: List(List(U32))}
+HCsr = {count: Nat, m: Nat, succ_off: List(U32), succ_adj: List(U32), pred_off: List(U32), pred_adj: List(U32)}
+
+havlak_nest : (HBuild, Nat) -> HBuild
+havlak_nest(b, depth) -> (
+  top = b.at
+  s1 = splitmix64_step(b.state)
+  ch = 1 + (splitmix64_mix(s1) % 6).to_nat()
+  start = {links: b.links.append((top, top + 1)), state: s1, at: top + 1}
+  b1 = List.range(ch).fold(start, |cur, _| (
+    s2 = splitmix64_step(cur.state)
+    choice = splitmix64_mix(s2)
+    cur1 = {state: s2, *cur}
+    if (choice % 4) == 0 & depth < 5 then havlak_nest(cur1, depth + 1)
+    else {
+      links: cur1.links.concat(havlak_base_loop.map(|(u, v)| (cur1.at + u, cur1.at + v))),
+      at: cur1.at + 10,
+      *cur1,
+    }
+  ))
+  {links: b1.links.append((b1.at, b1.at + 1)).append((b1.at, top)), at: b1.at + 1, *b1}
+)
+
+havlak_build_csr_counts : (List((U32, U32)), List(U32), List(U32)) -> (List(U32), List(U32))
+havlak_build_csr_counts([(u, v), *rest], sc, pc) -> (
+  un = u.to_nat()
+  vn = v.to_nat()
+  havlak_build_csr_counts(rest, sc.set(un, at_u32(sc, un) + 1), pc.set(vn, at_u32(pc, vn) + 1))
+)
+havlak_build_csr_counts(_, sc, pc) -> (sc, pc)
+
+havlak_prefix_sum : (List(U32), Nat, Nat, U32, List(U32)) -> List(U32)
+havlak_prefix_sum(_, i, n, acc, out) if i >= n then out.append(acc)
+havlak_prefix_sum(cnt, i, n, acc, out) ->
+  havlak_prefix_sum(cnt, i + 1, n, acc + at_u32(cnt, i), out.append(acc))
+
+havlak_scatter_csr : (List((U32, U32)), List(U32), List(U32), List(U32), List(U32)) -> (List(U32), List(U32))
+havlak_scatter_csr([(u, v), *rest], sfill, pfill, sadj, padj) -> (
+  un = u.to_nat()
+  vn = v.to_nat()
+  sf = at_u32(sfill, un)
+  pf = at_u32(pfill, vn)
+  havlak_scatter_csr(
+    rest,
+    sfill.set(un, sf + 1),
+    pfill.set(vn, pf + 1),
+    sadj.set(sf.to_nat(), v),
+    padj.set(pf.to_nat(), u),
+  )
+)
+havlak_scatter_csr(_, _, _, sadj, padj) -> (sadj, padj)
+
+havlak_init_graphs : (Nat, U64, List(HGraph), List(HCsr), Nat, Nat) -> (List(HGraph), List(HCsr), Nat, Nat)
+havlak_init_graphs(0, _, gs, csrs, max_n, max_m) -> (gs, csrs, max_n, max_m)
+havlak_init_graphs(rem, state, gs, csrs, max_n, max_m) -> (
+  built = List.range(30).fold({links: [(U32.wrap(0), U32.wrap(2))], state, at: U32.wrap(2)}, |b, _| havlak_nest(b, 1))
+  links = built.links.append((built.at, U32.wrap(1)))
+  n = built.at.to_nat() + 1
+  m = links.len()
+  (succ, pred) = links.fold((List.repeat([], n), List.repeat([], n)), |(s, p), (u, v)| (
+    s.update(u.to_nat(), |l| l.append(v)),
+    p.update(v.to_nat(), |l| l.append(u)),
+  ))
+  (sc, pc) = havlak_build_csr_counts(links, List.repeat(U32.zero, n), List.repeat(U32.zero, n))
+  soff = havlak_prefix_sum(sc, 0, n, 0, [])
+  poff = havlak_prefix_sum(pc, 0, n, 0, [])
+  (sadj, padj) = havlak_scatter_csr(links, soff.take(n), poff.take(n), List.repeat(U32.zero, m), List.repeat(U32.zero, m))
+  mn1 = if n > max_n then n else max_n
+  mm1 = if m > max_m then m else max_m
+  havlak_init_graphs(
+    rem - 1,
+    built.state,
+    gs.append({count: n, succ, pred}),
+    csrs.append({count: n, m, succ_off: soff, succ_adj: sadj, pred_off: poff, pred_adj: padj}),
+    mn1,
+    mm1,
+  )
+)
+
+# --- Idiomatic Havlak: iterative DFS + List(List(U32)) + 2-pass UF ---
+
+havlak_idiom_dfs : (
+  List(List(U32)), Nat, List(U32), List(U32), List(U32),
+  List(U32), List(U32), Nat, U32
+) -> (List(U32), List(U32), List(U32))
+havlak_idiom_dfs(_, _, number, order, last, _, _, 0, _) -> (number, order, last)
+havlak_idiom_dfs(succ, count, number, order, last, stk_node, stk_idx, sp, numbered) -> (
+  u = at_u32(stk_node, sp - 1)
+  ei = at_u32(stk_idx, sp - 1).to_nat()
+  adj = succ.get(u.to_nat()).ok_or([])
+  if ei < adj.len() then (
+    stk_idx1 = stk_idx.set(sp - 1, U32.wrap(ei + 1))
+    nxt = at_u32(adj, ei)
+    if at_u32(number, nxt.to_nat()).to_nat() == count then (
+      number1 = number.set(nxt.to_nat(), numbered)
+      order1 = order.set(numbered.to_nat(), nxt)
+      stk_node1 = stk_node.set(sp, nxt)
+      stk_idx2 = stk_idx1.set(sp, 0)
+      havlak_idiom_dfs(succ, count, number1, order1, last, stk_node1, stk_idx2, sp + 1, numbered + 1)
+    ) else (
+      havlak_idiom_dfs(succ, count, number, order, last, stk_node, stk_idx1, sp, numbered)
+    )
+  ) else (
+    last1 = last.set(at_u32(number, u.to_nat()).to_nat(), numbered - 1)
+    havlak_idiom_dfs(succ, count, number, order, last1, stk_node, stk_idx, sp - 1, numbered)
+  )
+)
+
+havlak_find_root : (List(U32), U32) -> U32
+havlak_find_root(parent, x) -> (
+  p = at_u32(parent, x.to_nat())
+  if p == x then x else havlak_find_root(parent, p)
+)
+
+havlak_compress : (List(U32), U32, U32) -> List(U32)
+havlak_compress(parent, x, root) -> (
+  p = at_u32(parent, x.to_nat())
+  if p == root then parent
+  else havlak_compress(parent.set(x.to_nat(), root), p, root)
+)
+
+havlak_find_2pass : (List(U32), U32) -> (List(U32), U32)
+havlak_find_2pass(parent, x) -> (
+  r = havlak_find_root(parent, x)
+  (havlak_compress(parent, x, r), r)
+)
+
+havlak_idiom_back_loop : (List(U32), U32, List(U32), List(Bool), List(Bool), List(U32)) -> (List(U32), List(Bool), List(Bool), List(U32))
+havlak_idiom_back_loop([v, *rest], w, parent, pooled, is_hdr, pool) -> (
+  if v == w then
+    havlak_idiom_back_loop(rest, w, parent, pooled, is_hdr.set(w.to_nat(), True), pool)
+  else (
+    (parent1, x) = havlak_find_2pass(parent, v)
+    if at_bool(pooled, x.to_nat()) then
+      havlak_idiom_back_loop(rest, w, parent1, pooled, is_hdr, pool)
+    else
+      havlak_idiom_back_loop(rest, w, parent1, pooled.set(x.to_nat(), True), is_hdr, pool.append(x))
+  )
+)
+havlak_idiom_back_loop(_, _, parent, pooled, is_hdr, pool) -> (parent, pooled, is_hdr, pool)
+
+havlak_idiom_other_edges : (List(U32), U32, U32, List(U32), List(Bool), List(U32)) -> (List(U32), List(Bool), List(U32))
+havlak_idiom_other_edges([ov, *rest], w, lw, parent, pooled, pool) -> (
+  (parent1, y) = havlak_find_2pass(parent, ov)
+  if y != w & w <= y & y <= lw & !at_bool(pooled, y.to_nat()) then
+    havlak_idiom_other_edges(rest, w, lw, parent1, pooled.set(y.to_nat(), True), pool.append(y))
+  else
+    havlak_idiom_other_edges(rest, w, lw, parent1, pooled, pool)
+)
+havlak_idiom_other_edges(_, _, _, parent, pooled, pool) -> (parent, pooled, pool)
+
+havlak_idiom_grow : (List(List(U32)), U32, U32, Nat, List(U32), List(Bool), List(U32)) -> (List(U32), List(Bool), List(U32))
+havlak_idiom_grow(other, w, lw, i, parent, pooled, pool) if i >= pool.len() then (parent, pooled, pool)
+havlak_idiom_grow(other, w, lw, i, parent, pooled, pool) -> (
+  px = at_u32(pool, i).to_nat()
+  (parent1, pooled1, pool1) = havlak_idiom_other_edges(other.get(px).ok_or([]), w, lw, parent, pooled, pool)
+  havlak_idiom_grow(other, w, lw, i + 1, parent1, pooled1, pool1)
+)
+
+havlak_idiom_assign : (List(U32), U32, List(U32), List(U32)) -> (List(U32), List(U32))
+havlak_idiom_assign([x, *rest], w, parent, header) ->
+  havlak_idiom_assign(rest, w, parent.set(x.to_nat(), w), header.set(x.to_nat(), w))
+havlak_idiom_assign(_, _, parent, header) -> (parent, header)
+
+havlak_idiom_headers : (
+  List(List(U32)), List(List(U32)), List(U32), Nat,
+  List(U32), List(U32), List(Bool), List(Bool)
+) -> (List(U32), List(Bool))
+havlak_idiom_headers(_, _, _, 0, _, header, _, is_hdr) -> (header, is_hdr)
+havlak_idiom_headers(back, other, last, wi, parent, header, pooled, is_hdr) -> (
+  wn = wi - 1
+  w = U32.wrap(wn)
+  lw = at_u32(last, wn)
+  (parent1, pooled1, is_hdr1, pool0) = havlak_idiom_back_loop(back.get(wn).ok_or([]), w, parent, pooled, is_hdr, [])
+  (parent2, pooled2, pool1) = havlak_idiom_grow(other, w, lw, 0, parent1, pooled1, pool0)
+  is_hdr2 = if pool1.is_empty() then is_hdr1 else is_hdr1.set(wn, True)
+  (parent3, header1) = havlak_idiom_assign(pool1, w, parent2, header)
+  havlak_idiom_headers(back, other, last, wn, parent3, header1, pooled2, is_hdr2)
+)
+
+havlak_idiom_depths : (List(U32), List(Bool), List(U32), Nat, Nat, U64, U64) -> (U64, U64)
+havlak_idiom_depths(_, _, _, w, count, loops, depths) if w >= count then (loops, depths)
+havlak_idiom_depths(header, is_hdr, depth, w, count, loops, depths) -> (
+  hw = at_u32(header, w).to_nat()
+  dw = if hw == w then U32.wrap(1) else at_u32(depth, hw) + 1
+  depth1 = depth.set(w, dw)
+  if at_bool(is_hdr, w) then
+    havlak_idiom_depths(header, is_hdr, depth1, w + 1, count, loops + 1, depths + U64.of_u32(dw))
+  else
+    havlak_idiom_depths(header, is_hdr, depth1, w + 1, count, loops, depths)
+)
+
+havlak_idiom_one : HGraph -> (U64, U64)
+havlak_idiom_one(gr) -> (
+  count = gr.count
+  num0 = List.repeat(U32.wrap(count), count).set(0, 0)
+  ord0 = List.repeat(U32.zero, count)
+  last0 = List.repeat(U32.zero, count)
+  sn0 = List.repeat(U32.zero, count)
+  si0 = List.repeat(U32.zero, count)
+  (number, order, last) = havlak_idiom_dfs(gr.succ, count, num0, ord0, last0, sn0, si0, 1, 1)
+  blocks = List.range(count).map(|w| U32.wrap(w))
+  (back, other) = blocks.map(|w| (
+    lw = at_u32(last, w.to_nat())
+    gr.pred.get(at_u32(order, w.to_nat()).to_nat()).ok_or([])
+      .map(|p| at_u32(number, p.to_nat()))
+      .partition(|v| w <= v & v <= lw)
+  )).unzip()
+  (header, is_hdr) = havlak_idiom_headers(
+    back, other, last, count,
+    blocks, blocks, List.repeat(False, count), List.repeat(False, count),
+  )
+  havlak_idiom_depths(header, is_hdr, List.repeat(U32.zero, count), 0, count, 0, 0)
+)
+
+havlak_idiom_all : (List(HGraph), Nat, Nat, U64, U64) -> U64
+havlak_idiom_all(_, i, n, loops, depths) if i >= n then (loops << 32) ^ (depths * 2654435761)
+havlak_idiom_all(gs, i, n, loops, depths) -> (
+  gs.get(i) is Ok(gr) else return 0
+  (rl, rd) = havlak_idiom_one(gr)
+  havlak_idiom_all(gs, i + 1, n, loops + rl, depths + rd)
+)
+
+bench_havlak_idiomatic : (List(HGraph), U64) -> U64
+bench_havlak_idiomatic(gs, seed) -> (
+  n = seed_u32(6, seed).to_nat()
+  havlak_idiom_all(gs, 0, n, 0, 0)
+)
+
+# --- Optimized Havlak: flat CSR + path-halving UF + stamp arrays ---
+
+fill_u32_const : (List(U32), Nat, Nat, U32) -> List(U32)
+fill_u32_const(a, i, n, _) if i >= n then a
+fill_u32_const(a, i, n, v) -> fill_u32_const(a.set(i, v), i + 1, n, v)
+
+fill_u32_iota : (List(U32), List(U32), Nat, Nat) -> (List(U32), List(U32))
+fill_u32_iota(a, b, i, n) if i >= n then (a, b)
+fill_u32_iota(a, b, i, n) -> (
+  v = U32.wrap(i)
+  fill_u32_iota(a.set(i, v), b.set(i, v), i + 1, n)
+)
+
+havlak_opt_dfs : (
+  List(U32), List(U32), U32,
+  List(U32), List(U32), List(U32),
+  List(U32), List(U32), Nat, U32
+) -> (List(U32), List(U32), List(U32), List(U32), List(U32))
+havlak_opt_dfs(_, _, _, number, order, last, stk_node, stk_idx, 0, _) -> (number, order, last, stk_node, stk_idx)
+havlak_opt_dfs(soff, sadj, unvis, number, order, last, stk_node, stk_idx, sp, numbered) -> (
+  u = at_u32(stk_node, sp - 1).to_nat()
+  ei = at_u32(stk_idx, sp - 1)
+  end = at_u32(soff, u + 1)
+  if ei < end then (
+    stk_idx1 = stk_idx.set(sp - 1, ei + 1)
+    nxt = at_u32(sadj, ei.to_nat())
+    nn = nxt.to_nat()
+    if at_u32(number, nn) == unvis then (
+      number1 = number.set(nn, numbered)
+      order1 = order.set(numbered.to_nat(), nxt)
+      stk_node1 = stk_node.set(sp, nxt)
+      stk_idx2 = stk_idx1.set(sp, at_u32(soff, nn))
+      havlak_opt_dfs(soff, sadj, unvis, number1, order1, last, stk_node1, stk_idx2, sp + 1, numbered + 1)
+    ) else (
+      havlak_opt_dfs(soff, sadj, unvis, number, order, last, stk_node, stk_idx1, sp, numbered)
+    )
+  ) else (
+    last1 = last.set(at_u32(number, u).to_nat(), numbered - 1)
+    havlak_opt_dfs(soff, sadj, unvis, number, order, last1, stk_node, stk_idx, sp - 1, numbered)
+  )
+)
+
+havlak_opt_count_pred : (List(U32), List(U32), Nat, Nat, U32, U32, U32, U32) -> (U32, U32)
+havlak_opt_count_pred(_, _, k, pe, _, _, bc, oc) if k >= pe then (bc, oc)
+havlak_opt_count_pred(padj, number, k, pe, w, lw, bc, oc) -> (
+  v = at_u32(number, at_u32(padj, k).to_nat())
+  if v >= w & v <= lw then havlak_opt_count_pred(padj, number, k + 1, pe, w, lw, bc + 1, oc)
+  else havlak_opt_count_pred(padj, number, k + 1, pe, w, lw, bc, oc + 1)
+)
+
+havlak_opt_pass1 : (
+  List(U32), List(U32), List(U32), List(U32), List(U32),
+  Nat, Nat, U32, U32,
+  List(U32), List(U32), List(U32), List(U32)
+) -> (List(U32), List(U32), List(U32), List(U32))
+havlak_opt_pass1(_, _, _, _, _, w, count, b_sum, o_sum, boff, ooff, bcnt, ocnt) if w >= count then
+  (boff.set(count, b_sum), ooff.set(count, o_sum), bcnt, ocnt)
+havlak_opt_pass1(poff, padj, number, order, last, w, count, b_sum, o_sum, boff, ooff, bcnt, ocnt) -> (
+  u = at_u32(order, w).to_nat()
+  ps = at_u32(poff, u).to_nat()
+  pe = at_u32(poff, u + 1).to_nat()
+  lw = at_u32(last, w)
+  (bc, oc) = havlak_opt_count_pred(padj, number, ps, pe, U32.wrap(w), lw, 0, 0)
+  havlak_opt_pass1(
+    poff, padj, number, order, last, w + 1, count,
+    b_sum + bc, o_sum + oc,
+    boff.set(w, b_sum), ooff.set(w, o_sum),
+    bcnt.set(w, b_sum), ocnt.set(w, o_sum),
+  )
+)
+
+havlak_opt_scatter_pred : (List(U32), List(U32), Nat, Nat, U32, U32, Nat, Nat, List(U32), List(U32)) -> (List(U32), List(U32))
+havlak_opt_scatter_pred(_, _, k, pe, _, _, _, _, badj, oadj) if k >= pe then (badj, oadj)
+havlak_opt_scatter_pred(padj, number, k, pe, w, lw, bi, oi, badj, oadj) -> (
+  v = at_u32(number, at_u32(padj, k).to_nat())
+  if v >= w & v <= lw then
+    havlak_opt_scatter_pred(padj, number, k + 1, pe, w, lw, bi + 1, oi, badj.set(bi, v), oadj)
+  else
+    havlak_opt_scatter_pred(padj, number, k + 1, pe, w, lw, bi, oi + 1, badj, oadj.set(oi, v))
+)
+
+havlak_opt_pass2 : (
+  List(U32), List(U32), List(U32), List(U32), List(U32),
+  List(U32), List(U32), Nat, Nat, List(U32), List(U32)
+) -> (List(U32), List(U32))
+havlak_opt_pass2(_, _, _, _, _, _, _, w, count, badj, oadj) if w >= count then (badj, oadj)
+havlak_opt_pass2(poff, padj, number, order, last, bcnt, ocnt, w, count, badj, oadj) -> (
+  u = at_u32(order, w).to_nat()
+  ps = at_u32(poff, u).to_nat()
+  pe = at_u32(poff, u + 1).to_nat()
+  lw = at_u32(last, w)
+  bi = at_u32(bcnt, w).to_nat()
+  oi = at_u32(ocnt, w).to_nat()
+  (badj1, oadj1) = havlak_opt_scatter_pred(padj, number, ps, pe, U32.wrap(w), lw, bi, oi, badj, oadj)
+  havlak_opt_pass2(poff, padj, number, order, last, bcnt, ocnt, w + 1, count, badj1, oadj1)
+)
+
+havlak_find_halving : (List(U32), U32) -> (List(U32), U32)
+havlak_find_halving(parent, x) -> (
+  xn = x.to_nat()
+  p = at_u32(parent, xn)
+  if p == x then (parent, x)
+  else (
+    gp = at_u32(parent, p.to_nat())
+    havlak_find_halving(parent.set(xn, gp), gp)
+  )
+)
+
+havlak_opt_back_scan : (
+  List(U32), Nat, Nat, U32, U32,
+  List(U32), List(U32), List(U32), List(U32), Nat
+) -> (List(U32), List(U32), List(U32), List(U32), Nat)
+havlak_opt_back_scan(_, k, be, _, _, parent, pstamp, hstamp, pool, plen) if k >= be then
+  (parent, pstamp, hstamp, pool, plen)
+havlak_opt_back_scan(badj, k, be, w, stamp, parent, pstamp, hstamp, pool, plen) -> (
+  v = at_u32(badj, k)
+  if v == w then
+    havlak_opt_back_scan(badj, k + 1, be, w, stamp, parent, pstamp, hstamp.set(w.to_nat(), stamp), pool, plen)
+  else (
+    (parent1, x) = havlak_find_halving(parent, v)
+    xn = x.to_nat()
+    if at_u32(pstamp, xn) != stamp then
+      havlak_opt_back_scan(badj, k + 1, be, w, stamp, parent1, pstamp.set(xn, stamp), hstamp, pool.set(plen, x), plen + 1)
+    else
+      havlak_opt_back_scan(badj, k + 1, be, w, stamp, parent1, pstamp, hstamp, pool, plen)
+  )
+)
+
+havlak_opt_other_scan : (
+  List(U32), Nat, Nat, U32, U32, U32,
+  List(U32), List(U32), List(U32), Nat
+) -> (List(U32), List(U32), List(U32), Nat)
+havlak_opt_other_scan(_, k, oe, _, _, _, parent, pstamp, pool, plen) if k >= oe then
+  (parent, pstamp, pool, plen)
+havlak_opt_other_scan(oadj, k, oe, w, lw, stamp, parent, pstamp, pool, plen) -> (
+  (parent1, y) = havlak_find_halving(parent, at_u32(oadj, k))
+  yn = y.to_nat()
+  if y != w & y >= w & y <= lw & at_u32(pstamp, yn) != stamp then
+    havlak_opt_other_scan(oadj, k + 1, oe, w, lw, stamp, parent1, pstamp.set(yn, stamp), pool.set(plen, y), plen + 1)
+  else
+    havlak_opt_other_scan(oadj, k + 1, oe, w, lw, stamp, parent1, pstamp, pool, plen)
+)
+
+havlak_opt_grow : (
+  List(U32), List(U32), U32, U32, U32, Nat,
+  List(U32), List(U32), List(U32), Nat
+) -> (List(U32), List(U32), List(U32), Nat)
+havlak_opt_grow(_, _, _, _, _, pi, parent, pstamp, pool, plen) if pi >= plen then
+  (parent, pstamp, pool, plen)
+havlak_opt_grow(ooff, oadj, w, lw, stamp, pi, parent, pstamp, pool, plen) -> (
+  px = at_u32(pool, pi).to_nat()
+  os = at_u32(ooff, px).to_nat()
+  oe = at_u32(ooff, px + 1).to_nat()
+  (parent1, pstamp1, pool1, plen1) = havlak_opt_other_scan(oadj, os, oe, w, lw, stamp, parent, pstamp, pool, plen)
+  havlak_opt_grow(ooff, oadj, w, lw, stamp, pi + 1, parent1, pstamp1, pool1, plen1)
+)
+
+havlak_opt_assign : (List(U32), Nat, Nat, U32, List(U32), List(U32)) -> (List(U32), List(U32))
+havlak_opt_assign(_, i, plen, _, parent, header) if i >= plen then (parent, header)
+havlak_opt_assign(pool, i, plen, w, parent, header) -> (
+  xn = at_u32(pool, i).to_nat()
+  havlak_opt_assign(pool, i + 1, plen, w, parent.set(xn, w), header.set(xn, w))
+)
+
+havlak_opt_headers : (
+  List(U32), List(U32), List(U32), List(U32), List(U32), Nat, U32,
+  List(U32), List(U32), List(U32), List(U32), List(U32)
+) -> (List(U32), List(U32), List(U32), List(U32), List(U32))
+havlak_opt_headers(_, _, _, _, _, 0, _, parent, header, pstamp, hstamp, pool) ->
+  (parent, header, pstamp, hstamp, pool)
+havlak_opt_headers(boff, badj, ooff, oadj, last, wi, stamp, parent, header, pstamp, hstamp, pool) -> (
+  wn = wi - 1
+  bs = at_u32(boff, wn).to_nat()
+  be = at_u32(boff, wn + 1).to_nat()
+  if bs == be then
+    havlak_opt_headers(boff, badj, ooff, oadj, last, wn, stamp, parent, header, pstamp, hstamp, pool)
+  else (
+    w = U32.wrap(wn)
+    lw = at_u32(last, wn)
+    (parent1, pstamp1, hstamp1, pool1, plen1) = havlak_opt_back_scan(badj, bs, be, w, stamp, parent, pstamp, hstamp, pool, 0)
+    (parent2, pstamp2, pool2, plen2) = havlak_opt_grow(ooff, oadj, w, lw, stamp, 0, parent1, pstamp1, pool1, plen1)
+    hstamp2 = if plen2 > 0 then hstamp1.set(wn, stamp) else hstamp1
+    (parent3, header1) = havlak_opt_assign(pool2, 0, plen2, w, parent2, header)
+    havlak_opt_headers(boff, badj, ooff, oadj, last, wn, stamp, parent3, header1, pstamp2, hstamp2, pool2)
+  )
+)
+
+havlak_opt_depths : (List(U32), List(U32), List(U32), Nat, Nat, U32, U64, U64) -> (List(U32), U64, U64)
+havlak_opt_depths(_, _, depth, w, count, _, loops, depths) if w >= count then (depth, loops, depths)
+havlak_opt_depths(header, hstamp, depth, w, count, stamp, loops, depths) -> (
+  hw = at_u32(header, w).to_nat()
+  dw = if hw == w then U32.wrap(1) else at_u32(depth, hw) + 1
+  depth1 = depth.set(w, dw)
+  if at_u32(hstamp, w) == stamp then
+    havlak_opt_depths(header, hstamp, depth1, w + 1, count, stamp, loops + 1, depths + U64.of_u32(dw))
+  else
+    havlak_opt_depths(header, hstamp, depth1, w + 1, count, stamp, loops, depths)
+)
+
+havlak_opt_all : (
+  List(HCsr), Nat, Nat, U32,
+  List(U32), List(U32), List(U32), List(U32), List(U32),
+  List(U32), List(U32), List(U32), List(U32),
+  List(U32), List(U32), List(U32), List(U32), List(U32), List(U32),
+  U64, U64
+) -> U64
+havlak_opt_all(_, g, ng, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, loops, depths) if g >= ng then
+  (loops << 32) ^ (depths * 2654435761)
+havlak_opt_all(
+  csrs, g, ng, stamp,
+  number, order, last, stk_node, stk_idx,
+  boff, ooff, badj, oadj,
+  parent, header, pstamp, hstamp, pool, depth,
+  loops, depths
+) -> (
+  csrs.get(g) is Ok(gr) else return 0
+  count = gr.count
+  unvis = U32.wrap(0xFFFFFFFF)
+  num0 = fill_u32_const(number, 0, count, unvis).set(0, 0)
+  ord0 = order.set(0, 0)
+  sn0 = stk_node.set(0, 0)
+  si0 = stk_idx.set(0, at_u32(gr.succ_off, 0))
+  (num1, ord1, last1, sn1, si1) = havlak_opt_dfs(gr.succ_off, gr.succ_adj, unvis, num0, ord0, last, sn0, si0, 1, 1)
+  (boff1, ooff1, bcnt1, ocnt1) = havlak_opt_pass1(gr.pred_off, gr.pred_adj, num1, ord1, last1, 0, count, 0, 0, boff, ooff, sn1, si1)
+  (badj1, oadj1) = havlak_opt_pass2(gr.pred_off, gr.pred_adj, num1, ord1, last1, bcnt1, ocnt1, 0, count, badj, oadj)
+  (parent0, header0) = fill_u32_iota(parent, header, 0, count)
+  (parent1, header1, pstamp1, hstamp1, pool1) = havlak_opt_headers(
+    boff1, badj1, ooff1, oadj1, last1, count, stamp, parent0, header0, pstamp, hstamp, pool,
+  )
+  (depth1, loops1, depths1) = havlak_opt_depths(header1, hstamp1, depth, 0, count, stamp, loops, depths)
+  havlak_opt_all(
+    csrs, g + 1, ng, stamp + 1,
+    num1, ord1, last1, bcnt1, ocnt1,
+    boff1, ooff1, badj1, oadj1,
+    parent1, header1, pstamp1, hstamp1, pool1, depth1,
+    loops1, depths1,
+  )
+)
+
+bench_havlak_optimized : (List(HCsr), Nat, Nat, U64) -> U64
+bench_havlak_optimized(csrs, max_n, max_m, seed) -> (
+  ng = seed_u32(6, seed).to_nat()
+  z_n = List.repeat(U32.zero, max_n)
+  z_n1 = List.repeat(U32.zero, max_n + 1)
+  z_m = List.repeat(U32.zero, max_m)
+  havlak_opt_all(
+    csrs, 0, ng, 1,
+    z_n, List.repeat(U32.zero, max_n), List.repeat(U32.zero, max_n),
+    List.repeat(U32.zero, max_n), List.repeat(U32.zero, max_n),
+    z_n1, List.repeat(U32.zero, max_n + 1), z_m, List.repeat(U32.zero, max_m),
+    List.repeat(U32.zero, max_n), List.repeat(U32.zero, max_n),
+    List.repeat(U32.zero, max_n), List.repeat(U32.zero, max_n),
+    List.repeat(U32.zero, max_n), List.repeat(U32.zero, max_n),
+    0, 0,
+  )
+)
+
+# ============================================================================
+# 3. Conjugate Gradient (Sparse SPD system, N=8192, 30 iterations)
+# ============================================================================
+
+cg_n : Nat
+cg_n = 8192
+
+cg_inv2_52 : F64
+cg_inv2_52 = 1.0 / 4503599627370496.0
+
+cg_gen_edges : (Nat, U64, List(U32), List(U32), List(F64)) -> (U64, List(U32), List(U32), List(F64))
+cg_gen_edges(0, seed, ef, et, ew) -> (seed, ef, et, ew)
+cg_gen_edges(rem, seed, ef, et, ew) -> (
+  s1 = splitmix64_step(seed)
+  u = U32.wrap((splitmix64_mix(s1) & 8191).to_nat())
+  s2 = splitmix64_step(s1)
+  v = U32.wrap((splitmix64_mix(s2) & 8191).to_nat())
+  s3 = splitmix64_step(s2)
+  w = F64.round_of_u64(splitmix64_mix(s3) >> 12) * cg_inv2_52
+  if u != v then cg_gen_edges(rem - 1, s3, ef.append(u), et.append(v), ew.append(w))
+  else cg_gen_edges(rem - 1, s3, ef, et, ew)
+)
+
+cg_count_deg : (List(U32), List(U32), Nat, Nat, List(U32)) -> List(U32)
+cg_count_deg(_, _, k, ecnt, deg) if k >= ecnt then deg
+cg_count_deg(ef, et, k, ecnt, deg) -> (
+  u = at_u32(ef, k).to_nat()
+  v = at_u32(et, k).to_nat()
+  deg1 = deg.set(u + 1, at_u32(deg, u + 1) + 1)
+  deg2 = deg1.set(v + 1, at_u32(deg1, v + 1) + 1)
+  cg_count_deg(ef, et, k + 1, ecnt, deg2)
+)
+
+cg_prefix_starts : (List(U32), Nat) -> List(U32)
+cg_prefix_starts(st, i) if i >= cg_n then st
+cg_prefix_starts(st, i) ->
+  cg_prefix_starts(st.set(i + 1, at_u32(st, i + 1) + at_u32(st, i)), i + 1)
+
+cg_init_filled : (List(U32), Nat, List(U32)) -> List(U32)
+cg_init_filled(_, i, out) if i >= cg_n then out
+cg_init_filled(st, i, out) -> cg_init_filled(st, i + 1, out.append(at_u32(st, i) + 1))
+
+cg_scatter_edges : (List(U32), List(U32), List(F64), Nat, Nat, List(U32), List(U32), List(F64)) -> (List(U32), List(F64))
+cg_scatter_edges(_, _, _, k, ecnt, _, cols, vals) if k >= ecnt then (cols, vals)
+cg_scatter_edges(ef, et, ew, k, ecnt, filled, cols, vals) -> (
+  u = at_u32(ef, k).to_nat()
+  v = at_u32(et, k).to_nat()
+  nw = 0.0 - at_f64(ew, k)
+  fu = at_u32(filled, u)
+  cols1 = cols.set(fu.to_nat(), U32.wrap(v))
+  vals1 = vals.set(fu.to_nat(), nw)
+  filled1 = filled.set(u, fu + 1)
+  fv = at_u32(filled1, v)
+  cols2 = cols1.set(fv.to_nat(), U32.wrap(u))
+  vals2 = vals1.set(fv.to_nat(), nw)
+  filled2 = filled1.set(v, fv + 1)
+  cg_scatter_edges(ef, et, ew, k + 1, ecnt, filled2, cols2, vals2)
+)
+
+cg_row_off_sum : (List(F64), Nat, Nat, F64) -> F64
+cg_row_off_sum(_, k, end, sum) if k >= end then sum
+cg_row_off_sum(vals, k, end, sum) -> cg_row_off_sum(vals, k + 1, end, sum - at_f64(vals, k))
+
+cg_fill_diag : (List(U32), Nat, List(U32), List(F64)) -> (List(U32), List(F64))
+cg_fill_diag(_, i, cols, vals) if i >= cg_n then (cols, vals)
+cg_fill_diag(st, i, cols, vals) -> (
+  s = at_u32(st, i).to_nat()
+  e = at_u32(st, i + 1).to_nat()
+  off = cg_row_off_sum(vals, s + 1, e, 0.0)
+  cg_fill_diag(st, i + 1, cols.set(s, U32.wrap(i)), vals.set(s, 1.0 + off))
+)
+
+cg_gen_b : (Nat, U64, List(F64)) -> List(F64)
+cg_gen_b(0, _, b) -> b
+cg_gen_b(rem, seed, b) -> (
+  s1 = splitmix64_step(seed)
+  v = F64.round_of_u64(splitmix64_mix(s1) >> 12) * cg_inv2_52
+  cg_gen_b(rem - 1, s1, b.append(v))
+)
+
+cg_init : U64 -> (List(U32), List(U32), List(F64), List(F64))
+cg_init(seed0) -> (
+  (seed1, ef, et, ew) = cg_gen_edges(4 * cg_n, seed0, [], [], [])
+  deg0 = List.repeat(U32.wrap(1), cg_n + 1).set(0, 0)
+  deg1 = cg_count_deg(ef, et, 0, ef.len(), deg0)
+  starts = cg_prefix_starts(deg1, 0)
+  nnz = at_u32(starts, cg_n).to_nat()
+  filled = cg_init_filled(starts, 0, [])
+  (cols0, vals0) = cg_scatter_edges(ef, et, ew, 0, ef.len(), filled, List.repeat(U32.zero, nnz), List.repeat(0.0, nnz))
+  (cols, vals) = cg_fill_diag(starts, 0, cols0, vals0)
+  b = cg_gen_b(cg_n, seed1, [])
+  (starts, cols, vals, b)
+)
+
+# --- Idiomatic CG ---
+
+cg_idiom_spmv_row : (List(U32), List(F64), List(F64), Nat, Nat, F64) -> F64
+cg_idiom_spmv_row(_, _, _, k, end, sum) if k >= end then sum
+cg_idiom_spmv_row(cols, vals, p, k, end, sum) ->
+  cg_idiom_spmv_row(cols, vals, p, k + 1, end, sum + at_f64(vals, k) * at_f64(p, at_u32(cols, k).to_nat()))
+
+cg_idiom_spmv : (List(U32), List(U32), List(F64), List(F64), List(F64), Nat) -> List(F64)
+cg_idiom_spmv(_, _, _, _, q, i) if i >= cg_n then q
+cg_idiom_spmv(st, cols, vals, p, q, i) -> (
+  s = at_u32(st, i).to_nat()
+  e = at_u32(st, i + 1).to_nat()
+  qi = cg_idiom_spmv_row(cols, vals, p, s, e, 0.0)
+  cg_idiom_spmv(st, cols, vals, p, q.set(i, qi), i + 1)
+)
+
+cg_idiom_dot : (List(F64), List(F64), Nat, F64) -> F64
+cg_idiom_dot(_, _, i, sum) if i >= cg_n then sum
+cg_idiom_dot(u, v, i, sum) -> cg_idiom_dot(u, v, i + 1, sum + at_f64(u, i) * at_f64(v, i))
+
+cg_idiom_axpy : (List(F64), List(F64), F64, Nat) -> List(F64)
+cg_idiom_axpy(y, _, _, i) if i >= cg_n then y
+cg_idiom_axpy(y, x, a, i) -> (
+  v = y.get(i).ok_or(0.0) + a * x.get(i).ok_or(0.0)
+  cg_idiom_axpy(y.set(i, v), x, a, i + 1)
+)
+
+cg_idiom_xpay : (List(F64), List(F64), F64, Nat) -> List(F64)
+cg_idiom_xpay(p, _, _, i) if i >= cg_n then p
+cg_idiom_xpay(p, r, beta, i) -> (
+  v = r.get(i).ok_or(0.0) + beta * p.get(i).ok_or(0.0)
+  cg_idiom_xpay(p.set(i, v), r, beta, i + 1)
+)
+
+cg_idiom_sum : (List(F64), Nat, F64) -> F64
+cg_idiom_sum(_, i, acc) if i >= cg_n then acc
+cg_idiom_sum(x, i, acc) -> cg_idiom_sum(x, i + 1, acc + at_f64(x, i))
+
+cg_idiom_iters : (List(U32), List(U32), List(F64), List(F64), List(F64), List(F64), List(F64), F64, Nat) -> (List(F64), F64)
+cg_idiom_iters(_, _, _, x, _, _, _, rr, 0) -> (x, rr)
+cg_idiom_iters(st, cols, vals, x, r, p, q, rr, rem) -> (
+  q1 = cg_idiom_spmv(st, cols, vals, p, q, 0)
+  pq = cg_idiom_dot(p, q1, 0, 0.0)
+  alpha = rr / pq
+  x1 = cg_idiom_axpy(x, p, alpha, 0)
+  r1 = cg_idiom_axpy(r, q1, 0.0 - alpha, 0)
+  next_rr = cg_idiom_dot(r1, r1, 0, 0.0)
+  beta = next_rr / rr
+  p1 = cg_idiom_xpay(p, r1, beta, 0)
+  cg_idiom_iters(st, cols, vals, x1, r1, p1, q1, next_rr, rem - 1)
+)
+
+copy_f64_4x : (List(F64), List(F64), Nat, Nat) -> List(F64)
+copy_f64_4x(_, dst, i, n) if i >= n then dst
+copy_f64_4x(src, dst, i, n) -> copy_f64_4x(
+  src,
+  dst.set(i, at_f64(src, i)).set(i + 1, at_f64(src, i + 1)).set(i + 2, at_f64(src, i + 2)).set(i + 3, at_f64(src, i + 3)),
+  i + 4,
+  n,
+)
+
+bench_cg_idiomatic : (List(U32), List(U32), List(F64), List(F64), U64) -> U64
+bench_cg_idiomatic(st, cols, vals, b, seed) -> (
+  iters = seed_u32(30, seed).to_nat()
+  zero = seed_f64(0.0, seed)
+  x = List.repeat(zero, cg_n)
+  r = copy_f64_4x(b, List.repeat(zero, cg_n), 0, cg_n)
+  p = copy_f64_4x(b, List.repeat(zero, cg_n), 0, cg_n)
+  q = List.repeat(zero, cg_n)
+  rr0 = cg_idiom_dot(r, r, 0, zero)
+  (xf, rrf) = cg_idiom_iters(st, cols, vals, x, r, p, q, rr0, iters)
+  sx = cg_idiom_sum(xf, 0, zero)
+  abs_sx = if sx < 0.0 then 0.0 - sx else sx
+  r_chk = f64_round_u64(rrf.sqrt() * 1000000.0)
+  s_chk = f64_round_u64(abs_sx * 1000000.0)
+  (r_chk << 32) ^ (s_chk * 2654435761)
+)
+
+# --- Optimized CG: fused SpMV+dot + 4x unrolled fused axpy/dot + 4x xpay ---
+
+cg_opt_spmv_k : (List(U32), List(F64), List(F64), Nat, Nat, F64, F64) -> F64
+cg_opt_spmv_k(cols, vals, p, k, end, s0, s1) if k + 1 >= end then (
+  if k < end then (s0 + vals.get(k).ok_or(0.0) * p.get(cols.get(k).ok_or(0).to_nat()).ok_or(0.0)) + s1
+  else s0 + s1
+)
+cg_opt_spmv_k(cols, vals, p, k, end, s0, s1) -> (
+  ns0 = s0 + vals.get(k).ok_or(0.0) * p.get(cols.get(k).ok_or(0).to_nat()).ok_or(0.0)
+  ns1 = s1 + vals.get(k + 1).ok_or(0.0) * p.get(cols.get(k + 1).ok_or(0).to_nat()).ok_or(0.0)
+  cg_opt_spmv_k(cols, vals, p, k + 2, end, ns0, ns1)
+)
+
+cg_opt_spmv_dot : (List(U32), List(U32), List(F64), List(F64), List(F64), Nat, Nat, F64) -> (List(F64), F64)
+cg_opt_spmv_dot(_, _, _, _, q, row, _, pq) if row >= cg_n then (q, pq)
+cg_opt_spmv_dot(st, cols, vals, p, q, row, start, pq) -> (
+  end = st.get(row + 1).ok_or(0).to_nat()
+  qi = cg_opt_spmv_k(cols, vals, p, start, end, 0.0, 0.0)
+  pq1 = pq + p.get(row).ok_or(0.0) * qi
+  cg_opt_spmv_dot(st, cols, vals, p, q.set(row, qi), row + 1, end, pq1)
+)
+
+cg_opt_axpy_dot : (List(F64), List(F64), List(F64), List(F64), F64, Nat, F64, F64, F64, F64) -> (List(F64), List(F64), F64)
+cg_opt_axpy_dot(x, r, _, _, _, i, nr0, nr1, nr2, nr3) if i >= cg_n then (x, r, (nr0 + nr1) + (nr2 + nr3))
+cg_opt_axpy_dot(x, r, p, q, alpha, i, nr0, nr1, nr2, nr3) -> (
+  x0 = x.get(i).ok_or(0.0) + alpha * p.get(i).ok_or(0.0)
+  x1 = x.get(i + 1).ok_or(0.0) + alpha * p.get(i + 1).ok_or(0.0)
+  x2 = x.get(i + 2).ok_or(0.0) + alpha * p.get(i + 2).ok_or(0.0)
+  x3 = x.get(i + 3).ok_or(0.0) + alpha * p.get(i + 3).ok_or(0.0)
+  r0 = r.get(i).ok_or(0.0) - alpha * q.get(i).ok_or(0.0)
+  r1 = r.get(i + 1).ok_or(0.0) - alpha * q.get(i + 1).ok_or(0.0)
+  r2 = r.get(i + 2).ok_or(0.0) - alpha * q.get(i + 2).ok_or(0.0)
+  r3 = r.get(i + 3).ok_or(0.0) - alpha * q.get(i + 3).ok_or(0.0)
+  x_new = x.set(i, x0).set(i + 1, x1).set(i + 2, x2).set(i + 3, x3)
+  r_new = r.set(i, r0).set(i + 1, r1).set(i + 2, r2).set(i + 3, r3)
+  cg_opt_axpy_dot(x_new, r_new, p, q, alpha, i + 4, nr0 + r0 * r0, nr1 + r1 * r1, nr2 + r2 * r2, nr3 + r3 * r3)
+)
+
+cg_opt_xpay4 : (List(F64), List(F64), F64, Nat) -> List(F64)
+cg_opt_xpay4(p, _, _, i) if i >= cg_n then p
+cg_opt_xpay4(p, r, beta, i) -> (
+  p0 = r.get(i).ok_or(0.0) + beta * p.get(i).ok_or(0.0)
+  p1 = r.get(i + 1).ok_or(0.0) + beta * p.get(i + 1).ok_or(0.0)
+  p2 = r.get(i + 2).ok_or(0.0) + beta * p.get(i + 2).ok_or(0.0)
+  p3 = r.get(i + 3).ok_or(0.0) + beta * p.get(i + 3).ok_or(0.0)
+  p_new = p.set(i, p0).set(i + 1, p1).set(i + 2, p2).set(i + 3, p3)
+  cg_opt_xpay4(p_new, r, beta, i + 4)
+)
+
+cg_opt_init_vecs : (List(F64), List(F64), List(F64), Nat, F64, F64, F64, F64) -> (List(F64), List(F64), F64)
+cg_opt_init_vecs(_, r, p, i, rr0, rr1, rr2, rr3) if i >= cg_n then (r, p, (rr0 + rr1) + (rr2 + rr3))
+cg_opt_init_vecs(b, r, p, i, rr0, rr1, rr2, rr3) -> (
+  b0 = at_f64(b, i)
+  b1 = at_f64(b, i + 1)
+  b2 = at_f64(b, i + 2)
+  b3 = at_f64(b, i + 3)
+  r1 = r.set(i, b0).set(i + 1, b1).set(i + 2, b2).set(i + 3, b3)
+  p1 = p.set(i, b0).set(i + 1, b1).set(i + 2, b2).set(i + 3, b3)
+  cg_opt_init_vecs(b, r1, p1, i + 4, rr0 + b0 * b0, rr1 + b1 * b1, rr2 + b2 * b2, rr3 + b3 * b3)
+)
+
+cg_opt_sum4 : (List(F64), Nat, F64, F64, F64, F64) -> F64
+cg_opt_sum4(_, i, s0, s1, s2, s3) if i >= cg_n then (s0 + s1) + (s2 + s3)
+cg_opt_sum4(x, i, s0, s1, s2, s3) ->
+  cg_opt_sum4(x, i + 4, s0 + at_f64(x, i), s1 + at_f64(x, i + 1), s2 + at_f64(x, i + 2), s3 + at_f64(x, i + 3))
+
+cg_opt_iters : (List(U32), List(U32), List(F64), List(F64), List(F64), List(F64), List(F64), F64, Nat) -> (List(F64), F64)
+cg_opt_iters(_, _, _, x, _, _, _, rr, 0) -> (x, rr)
+cg_opt_iters(st, cols, vals, x, r, p, q, rr, rem) -> (
+  (q1, pq) = cg_opt_spmv_dot(st, cols, vals, p, q, 0, st.get(0).ok_or(0).to_nat(), 0.0)
+  alpha = rr / pq
+  (x1, r1, next_rr) = cg_opt_axpy_dot(x, r, p, q1, alpha, 0, 0.0, 0.0, 0.0, 0.0)
+  beta = next_rr / rr
+  p1 = cg_opt_xpay4(p, r1, beta, 0)
+  cg_opt_iters(st, cols, vals, x1, r1, p1, q1, next_rr, rem - 1)
+)
+
+bench_cg_optimized : (List(U32), List(U32), List(F64), List(F64), U64) -> U64
+bench_cg_optimized(st, cols, vals, b, seed) -> (
+  iters = seed_u32(30, seed).to_nat()
+  zero = seed_f64(0.0, seed)
+  x = List.repeat(zero, cg_n)
+  q = List.repeat(zero, cg_n)
+  (r, p, rr0) = cg_opt_init_vecs(b, List.repeat(zero, cg_n), List.repeat(zero, cg_n), 0, zero, zero, zero, zero)
+  (xf, rrf) = cg_opt_iters(st, cols, vals, x, r, p, q, rr0, iters)
+  sx = cg_opt_sum4(xf, 0, zero, zero, zero, zero)
+  abs_sx = if sx < 0.0 then 0.0 - sx else sx
+  r_chk = f64_round_u64(rrf.sqrt() * 1000000.0)
+  s_chk = f64_round_u64(abs_sx * 1000000.0)
+  (r_chk << 32) ^ (s_chk * 2654435761)
+)
+
+# ============================================================================
+# 4. Factor Rho (Factor 2000 deterministic 31-bit odd integers)
+# ============================================================================
+
+factor_n : Nat
+factor_n = 2000
+
+factor_init_loop : (Nat, U64, List(U32)) -> List(U32)
+factor_init_loop(0, _, out) -> out
+factor_init_loop(rem, seed, out) -> (
+  s1 = splitmix64_step(seed)
+  r = splitmix64_mix(s1)
+  v = U32.wrap(((r >> 33) | 1073741825).to_nat())
+  factor_init_loop(rem - 1, s1, out.append(v))
+)
+
+# --- Idiomatic Factor ---
+
+f_pow_mod : (U64, U64, U64, U64) -> U64
+f_pow_mod(res, _, 0, _) -> res
+f_pow_mod(res, base, exp, m) -> (
+  res1 = if (exp & 1) != 0 then (res * base) % m else res
+  f_pow_mod(res1, (base * base) % m, exp >> 1, m)
+)
+
+f_gcd_euclid : (U64, U64) -> U64
+f_gcd_euclid(a, 0) -> a
+f_gcd_euclid(a, b) -> f_gcd_euclid(b, a % b)
+
+f_mr_sq : (U64, Nat, U64) -> Bool
+f_mr_sq(x, _, m) if x == m - 1 then True
+f_mr_sq(_, 0, _) -> False
+f_mr_sq(x, rem, m) -> f_mr_sq((x * x) % m, rem - 1, m)
+
+f_mr_check : (U64, U64, Nat, U64) -> Bool
+f_mr_check(a, _, _, m) if a >= m then True
+f_mr_check(a, d, s, m) -> (
+  x = f_pow_mod(1, a % m, d, m)
+  x == 1 | f_mr_sq(x, s - 1, m)
+)
+
+f_is_prime_idiom : U64 -> Bool
+f_is_prime_idiom(m) -> (
+  if m < 2 return False
+  s = (m - 1).trailing_zeros()
+  d = (m - 1) >> s
+  f_mr_check(2, d, s, m) & f_mr_check(7, d, s, m) & f_mr_check(61, d, s, m)
+)
+
+f_rho_floyd_cycle : (U64, U64, U64, U64) -> U64
+f_rho_floyd_cycle(x, y, c, m) -> (
+  x1 = (x * x + c) % m
+  y0 = (y * y + c) % m
+  y1 = (y0 * y0 + c) % m
+  diff = if x1 > y1 then x1 - y1 else y1 - x1
+  d = f_gcd_euclid(diff, m)
+  if d == 1 then f_rho_floyd_cycle(x1, y1, c, m) else d
+)
+
+f_rho_floyd : (U64, U64) -> U64
+f_rho_floyd(c, m) -> (
+  d = f_rho_floyd_cycle(2, 2, c, m)
+  if d == m then f_rho_floyd(c + 1, m) else d
+)
+
+f_div_small_idiom : (U64, U64, U64, U64, U64, U64) -> (U64, U64, U64, U64, U64)
+f_div_small_idiom(m, p, cnt, fmin, fmax, fsum) if (m % p) != 0 then (m, cnt, fmin, fmax, fsum)
+f_div_small_idiom(m, p, cnt, fmin, fmax, fsum) -> (
+  fmin1 = if fmin == 0 | p < fmin then p else fmin
+  fmax1 = if p > fmax then p else fmax
+  f_div_small_idiom(m / p, p, cnt + 1, fmin1, fmax1, fsum + p)
+)
+
+f_idiom_stack : (List(U64), U64, U64, U64, U64) -> (U64, U64, U64, U64)
+f_idiom_stack([cur, *rest], cnt, fmin, fmax, fsum) -> (
+  if cur <= 1 then f_idiom_stack(rest, cnt, fmin, fmax, fsum)
+  if f_is_prime_idiom(cur) then (
+    fmin1 = if fmin == 0 | cur < fmin then cur else fmin
+    fmax1 = if cur > fmax then cur else fmax
+    f_idiom_stack(rest, cnt + 1, fmin1, fmax1, fsum + cur)
+  ) else (
+    d = f_rho_floyd(1, cur)
+    f_idiom_stack([d, cur / d, *rest], cnt, fmin, fmax, fsum)
+  )
+)
+f_idiom_stack(_, cnt, fmin, fmax, fsum) -> (cnt, fmin, fmax, fsum)
+
+f_idiom_all : (List(U32), Nat, Nat, U64, U64, U64, U64) -> U64
+f_idiom_all(_, i, n, tcnt, tmax, tmin, tsum) if i >= n then
+  (tcnt << 40) ^ (tmax * 2654435761) ^ (tmin * 0x9e3779b97f4a7c15) ^ tsum
+f_idiom_all(nums, i, n, tcnt, tmax, tmin, tsum) -> (
+  m0 = U64.of_u32(at_u32(nums, i))
+  (m1, c1, mn1, mx1, s1) = f_div_small_idiom(m0, 3, 0, 0, 0, tsum)
+  (m2, c2, mn2, mx2, s2) = f_div_small_idiom(m1, 5, c1, mn1, mx1, s1)
+  (m3, c3, mn3, mx3, s3) = f_div_small_idiom(m2, 7, c2, mn2, mx2, s2)
+  (cf, mnf, mxf, sf) = if m3 > 1 then f_idiom_stack([m3], c3, mn3, mx3, s3) else (c3, mn3, mx3, s3)
+  f_idiom_all(nums, i + 1, n, tcnt + cf, tmax + mxf, tmin + mnf, sf)
+)
+
+bench_factor_rho_idiomatic : (List(U32), U64) -> U64
+bench_factor_rho_idiomatic(nums, seed) -> (
+  n = seed_u32(2000, seed).to_nat()
+  f_idiom_all(nums, 0, n, 0, 0, 0, 0)
+)
+
+# --- Optimized Factor: 24 small primes + 32-bit Montgomery MR + Brent batched-GCD rho ---
+
+mont_neg_inv : U32 -> U32
+mont_neg_inv(n) -> (
+  i1 = n * (2 - n * n)
+  i2 = i1 * (2 - n * i1)
+  i3 = i2 * (2 - n * i2)
+  i4 = i3 * (2 - n * i3)
+  0 - i4
+)
+
+mont_mul : (U32, U32, U32, U32) -> U32
+mont_mul(a, b, n, neg_inv) -> (
+  t = U64.of_u32(a) * U64.of_u32(b)
+  u = U32.wrap(t.to_nat()) * neg_inv
+  res = U32.wrap(((t + U64.of_u32(u) * U64.of_u32(n)) >> 32).to_nat())
+  if res >= n then res - n else res
+)
+
+gcd_bin_loop : (U32, U32) -> U32
+gcd_bin_loop(a, 0) -> a
+gcd_bin_loop(a, b) -> (
+  b1 = b >> U64.of_u32(b).trailing_zeros()
+  if a > b1 then gcd_bin_loop(b1, a - b1) else gcd_bin_loop(a, b1 - a)
+)
+
+gcd_binary32 : (U32, U32) -> U32
+gcd_binary32(0, b) -> b
+gcd_binary32(a, 0) -> a
+gcd_binary32(a, b) -> (
+  shift = U64.of_u32(a | b).trailing_zeros()
+  a1 = a >> U64.of_u32(a).trailing_zeros()
+  gcd_bin_loop(a1, b) << shift
+)
+
+mont_pow : (U32, U32, U32, U32, U32) -> U32
+mont_pow(x, _, 0, _, _) -> x
+mont_pow(x, base, e, n, neg_inv) -> (
+  x1 = if (e & 1) != 0 then mont_mul(x, base, n, neg_inv) else x
+  mont_pow(x1, mont_mul(base, base, n, neg_inv), e >> 1, n, neg_inv)
+)
+
+mont_mr_sq : (U32, Nat, U32, U32, U32) -> Bool
+mont_mr_sq(x, _, _, _, minus_one) if x == minus_one then True
+mont_mr_sq(_, 0, _, _, _) -> False
+mont_mr_sq(x, rem, n, neg_inv, minus_one) ->
+  mont_mr_sq(mont_mul(x, x, n, neg_inv), rem - 1, n, neg_inv, minus_one)
+
+mont_mr_check : (U32, U32, Nat, U32, U32, U32, U32, U32) -> Bool
+mont_mr_check(a, _, _, n, _, _, _, _) if a >= n then True
+mont_mr_check(a, d, s, n, neg_inv, r2, one, minus_one) -> (
+  x = mont_pow(one, mont_mul(a, r2, n, neg_inv), d, n, neg_inv)
+  x == one | mont_mr_sq(x, s - 1, n, neg_inv, minus_one)
+)
+
+f_is_prime_mont : U32 -> Bool
+f_is_prime_mont(n) -> (
+  if n < 2 return False
+  neg_inv = mont_neg_inv(n)
+  n64 = U64.of_u32(n)
+  r2 = U32.wrap(((U64.zero - n64) % n64).to_nat())
+  one = mont_mul(1, r2, n, neg_inv)
+  minus_one = n - one
+  s = U64.of_u32(n - 1).trailing_zeros()
+  d = (n - 1) >> s
+  mont_mr_check(2, d, s, n, neg_inv, r2, one, minus_one)
+    & mont_mr_check(7, d, s, n, neg_inv, r2, one, minus_one)
+    & mont_mr_check(61, d, s, n, neg_inv, r2, one, minus_one)
+)
+
+brent_step : (U32, U32, U32, U32) -> U32
+brent_step(y, c, n, neg_inv) -> (
+  y1 = mont_mul(y, y, n, neg_inv) + c
+  if y1 >= n then y1 - n else y1
+)
+
+brent_advance : (U32, U32, U32, U32, U32) -> U32
+brent_advance(y, _, _, _, 0) -> y
+brent_advance(y, c, n, neg_inv, rem) -> brent_advance(brent_step(y, c, n, neg_inv), c, n, neg_inv, rem - 1)
+
+brent_batch : (U32, U32, U32, U32, U32, U32, U32) -> (U32, U32)
+brent_batch(_, y, q, _, _, _, 0) -> (y, q)
+brent_batch(x, y, q, c, n, neg_inv, rem) -> (
+  y1 = brent_step(y, c, n, neg_inv)
+  diff = if x > y1 then x - y1 else y1 - x
+  brent_batch(x, y1, mont_mul(q, diff, n, neg_inv), c, n, neg_inv, rem - 1)
+)
+
+brent_inner : (U32, U32, U32, U32, U32, U32, U32, U32, U32) -> (U32, U32, U32, U32)
+brent_inner(_, y, ys, q, k, r, _, _, _) if k >= r then (y, ys, q, 1)
+brent_inner(x, y, _, q, k, r, c, n, neg_inv) -> (
+  rem = r - k
+  lim = if rem > 64 then U32.wrap(64) else rem
+  (y1, q1) = brent_batch(x, y, q, c, n, neg_inv, lim)
+  g = gcd_binary32(q1, n)
+  if g > 1 then (y1, y, q1, g)
+  else brent_inner(x, y1, y, q1, k + lim, r, c, n, neg_inv)
+)
+
+brent_backtrack : (U32, U32, U32, U32, U32) -> U32
+brent_backtrack(x, ys, c, n, neg_inv) -> (
+  ys1 = brent_step(ys, c, n, neg_inv)
+  diff = if x > ys1 then x - ys1 else ys1 - x
+  g = gcd_binary32(diff, n)
+  if g > 1 then g else brent_backtrack(x, ys1, c, n, neg_inv)
+)
+
+brent_outer : (U32, U32, U32, U32, U32, U32, U32, U32) -> U32
+brent_outer(y, _, q, r, c, n, neg_inv, _) -> (
+  x = y
+  y1 = brent_advance(y, c, n, neg_inv, r)
+  (y2, ys1, q1, g) = brent_inner(x, y1, y1, q, 0, r, c, n, neg_inv)
+  if g == 1 then brent_outer(y2, ys1, q1, r << 1, c, n, neg_inv, 1)
+  if g == n then brent_backtrack(x, ys1, c, n, neg_inv)
+  else g
+)
+
+brent_try_c : (U32, U32, U32, U32, U32) -> U32
+brent_try_c(c_raw, n, neg_inv, r2, one) -> (
+  c = mont_mul(c_raw, r2, n, neg_inv)
+  y = mont_mul(2, r2, n, neg_inv)
+  g = brent_outer(y, y, one, 1, c, n, neg_inv, 1)
+  if g != n then g else brent_try_c(c_raw + 1, n, neg_inv, r2, one)
+)
+
+f_rho_brent_mont : U32 -> U32
+f_rho_brent_mont(n) -> (
+  neg_inv = mont_neg_inv(n)
+  n64 = U64.of_u32(n)
+  r2 = U32.wrap(((U64.zero - n64) % n64).to_nat())
+  one = mont_mul(1, r2, n, neg_inv)
+  brent_try_c(1, n, neg_inv, r2, one)
+)
+
+small_primes_24 : List(U32)
+small_primes_24 = [
+  3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41,
+  43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
+]
+
+f_div_p32 : (U32, U32, U64, U32, U32, U64) -> (U32, U64, U32, U32, U64)
+f_div_p32(m, p, cnt, fmin, fmax, fsum) if (m % p) != 0 then (m, cnt, fmin, fmax, fsum)
+f_div_p32(m, p, cnt, fmin, fmax, fsum) -> (
+  fmin1 = if fmin == 0 then p else fmin
+  fmax1 = if p > fmax then p else fmax
+  f_div_p32(m / p, p, cnt + 1, fmin1, fmax1, fsum + U64.of_u32(p))
+)
+
+f_trial_24 : (List(U32), U32, U64, U32, U32, U64) -> (U32, U64, U32, U32, U64)
+f_trial_24([p, *rest], m, cnt, fmin, fmax, fsum) -> (
+  if p * p > m return (m, cnt, fmin, fmax, fsum)
+  if (m % p) == 0 then (
+    (m1, c1, mn1, mx1, s1) = f_div_p32(m, p, cnt, fmin, fmax, fsum)
+    f_trial_24(rest, m1, c1, mn1, mx1, s1)
+  ) else f_trial_24(rest, m, cnt, fmin, fmax, fsum)
+)
+f_trial_24(_, m, cnt, fmin, fmax, fsum) -> (m, cnt, fmin, fmax, fsum)
+
+f_opt_stack : (List(U32), U64, U32, U32, U64) -> (U64, U32, U32, U64)
+f_opt_stack([cur, *rest], cnt, fmin, fmax, fsum) -> (
+  if cur <= 1 then f_opt_stack(rest, cnt, fmin, fmax, fsum)
+  if cur < 10201 | f_is_prime_mont(cur) then (
+    fmin1 = if fmin == 0 | cur < fmin then cur else fmin
+    fmax1 = if cur > fmax then cur else fmax
+    f_opt_stack(rest, cnt + 1, fmin1, fmax1, fsum + U64.of_u32(cur))
+  ) else (
+    d = f_rho_brent_mont(cur)
+    f_opt_stack([d, cur / d, *rest], cnt, fmin, fmax, fsum)
+  )
+)
+f_opt_stack(_, cnt, fmin, fmax, fsum) -> (cnt, fmin, fmax, fsum)
+
+f_opt_all : (List(U32), Nat, Nat, U64, U64, U64, U64) -> U64
+f_opt_all(_, i, n, tcnt, tmax, tmin, tsum) if i >= n then
+  (tcnt << 40) ^ (tmax * 2654435761) ^ (tmin * 0x9e3779b97f4a7c15) ^ tsum
+f_opt_all(nums, i, n, tcnt, tmax, tmin, tsum) -> (
+  m0 = at_u32(nums, i)
+  (m1, c1, mn1, mx1, s1) = f_trial_24(small_primes_24, m0, 0, 0, 0, tsum)
+  (cf, mnf, mxf, sf) = if m1 <= 1 then (c1, mn1, mx1, s1)
+    if m1 < 10201 then (
+      mn2 = if mn1 == 0 | m1 < mn1 then m1 else mn1
+      mx2 = if m1 > mx1 then m1 else mx1
+      (c1 + 1, mn2, mx2, s1 + U64.of_u32(m1))
+    ) else f_opt_stack([m1], c1, mn1, mx1, s1)
+  f_opt_all(nums, i + 1, n, tcnt + cf, tmax + U64.of_u32(mxf), tmin + U64.of_u32(mnf), sf)
+)
+
+bench_factor_rho_optimized : (List(U32), U64) -> U64
+bench_factor_rho_optimized(nums, seed) -> (
+  n = seed_u32(2000, seed).to_nat()
+  f_opt_all(nums, 0, n, 0, 0, 0, 0)
+)
+
+# ============================================================================
+# Entry Point
+# ============================================================================
+
+main! : Host => []
+main!(host) -> (
+  (h_graphs, h_csrs, h_max_n, h_max_m) = havlak_init_graphs(6, 0, [], [], 0, 0)
+  (cg_starts, cg_cols, cg_vals, cg_b) = cg_init(0)
+  factor_nums = factor_init_loop(factor_n, 0, [])
+
+  bench_run!(host, "richards", "idiomatic", |seed| bench_richards_idiomatic(seed), 15000000, 15)
+  bench_run!(host, "richards", "optimized", |seed| bench_richards_optimized(seed), 15000000, 15)
+  bench_run!(host, "havlak", "idiomatic", |seed| bench_havlak_idiomatic(h_graphs, seed), 15000000, 15)
+  bench_run!(host, "havlak", "optimized", |seed| bench_havlak_optimized(h_csrs, h_max_n, h_max_m, seed), 15000000, 15)
+  bench_run!(host, "conjugate_gradient", "idiomatic", |seed| bench_cg_idiomatic(cg_starts, cg_cols, cg_vals, cg_b, seed), 15000000, 15)
+  bench_run!(host, "conjugate_gradient", "optimized", |seed| bench_cg_optimized(cg_starts, cg_cols, cg_vals, cg_b, seed), 15000000, 15)
+  bench_run!(host, "factor_rho", "idiomatic", |seed| bench_factor_rho_idiomatic(factor_nums, seed), 15000000, 15)
+  bench_run!(host, "factor_rho", "optimized", |seed| bench_factor_rho_optimized(factor_nums, seed), 15000000, 15)
+  host.exit!(0)
+)

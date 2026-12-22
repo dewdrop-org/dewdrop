@@ -1,0 +1,1610 @@
+// Suite 15: BLAKE3, Interval Trees, Gorilla Compression & Combinatorics in Dewdrop
+// 1. blake3         (256 KiB = 256 chunks x 1024 B: scalar compress/round vs 8-chunk AVX2 U32x8 / unrolled 7-round)
+// 2. bedcov         (32768 sorted intervals + 32768 queries: AoS cgranges + hits buffer vs SoA fused left-spine query)
+// 3. gorilla        (65536 (timestamp, f64) samples compress + decompress + verify: bit-by-bit vs 64-bit register buffer + clz/ctz)
+// 4. fannkuch_redux (N = 8 -> 40320 permutations: clean stepper/flip vs 64-bit nibble-packed register permutations)
+
+// ============================================================================
+// Shared Bitwise Helpers (hardware-lifted by Dewdrop backend)
+// ============================================================================
+fn rotr32(x: U32, n: U32) -> U32 { (x >> n) | (x << (32u32 - n)) }
+
+fn clz64(x: U64) -> U32 {
+    let s1 = x | (x >> 1u64);
+    let s2 = s1 | (s1 >> 2u64);
+    let s4 = s2 | (s2 >> 4u64);
+    let s8 = s4 | (s4 >> 8u64);
+    let s16 = s8 | (s8 >> 16u64);
+    let s32 = s16 | (s16 >> 32u64);
+    swar64_popcnt(s32 ^ 18446744073709551615u64)
+}
+
+// ============================================================================
+// 1. BLAKE3 (256 KiB = 256 chunks x 1024 B)
+// ============================================================================
+fn blake3_init(msg: &Array<U8>, pbuf: &Array<U64>) -> Unit {
+    let _ = buffer_append_zeros(msg, 262144u32);
+    let _ = buffer_append_zero_u64s(pbuf, 32768u32);
+    var seed = 0u64;
+    var qi = 0u32;
+    while qi < 32768u32 {
+        seed = splitmix64_step(seed);
+        let r = splitmix64_mix(seed);
+        pbuf[qi] = r;
+        let base = qi << 3u32;
+        msg[base] = io_u8_from_u32(u32_low(r & 255u64));
+        msg[base + 1u32] = io_u8_from_u32(u32_low((r >> 8u64) & 255u64));
+        msg[base + 2u32] = io_u8_from_u32(u32_low((r >> 16u64) & 255u64));
+        msg[base + 3u32] = io_u8_from_u32(u32_low((r >> 24u64) & 255u64));
+        msg[base + 4u32] = io_u8_from_u32(u32_low((r >> 32u64) & 255u64));
+        msg[base + 5u32] = io_u8_from_u32(u32_low((r >> 40u64) & 255u64));
+        msg[base + 6u32] = io_u8_from_u32(u32_low((r >> 48u64) & 255u64));
+        msg[base + 7u32] = io_u8_from_u32(u32_low((r >> 56u64) & 255u64));
+        qi = qi + 1u32;
+    }
+}
+
+fn b3_digest_checksum(cvs: &Array<U32>) -> U64 {
+    guard cvs.length < 8u32 panic;
+    let h0 = u32_pair(cvs[0u32], cvs[1u32]);
+    let h1 = u32_pair(cvs[2u32], cvs[3u32]);
+    let h2 = u32_pair(cvs[4u32], cvs[5u32]);
+    let h3 = u32_pair(cvs[6u32], cvs[7u32]);
+    h0 ^ (h1 * 11400714819323198485u64) ^ (h2 * 13787848793156543929u64) ^ (h3 * 10723151780598845931u64)
+}
+
+fn b3_g_idiom(v: &Array<U32>, a: U32, b: U32, c: U32, d: U32, x: U32, y: U32) -> Unit {
+    guard v.length < 16u32 panic;
+    var va = v[a]; var vb = v[b]; var vc = v[c]; var vd = v[d];
+    va = va + vb + x;
+    vd = rotr32(vd ^ va, 16u32);
+    vc = vc + vd;
+    vb = rotr32(vb ^ vc, 12u32);
+    va = va + vb + y;
+    vd = rotr32(vd ^ va, 8u32);
+    vc = vc + vd;
+    vb = rotr32(vb ^ vc, 7u32);
+    v[a] = va; v[b] = vb; v[c] = vc; v[d] = vd;
+}
+
+fn b3_compress_idiom(
+    cv: &Array<U32>, block: &Array<U32>, perm_tbl: &Array<U32>,
+    v: &Array<U32>, m: &Array<U32>, tmp: &Array<U32>,
+    counter_lo: U32, flags: U32
+) -> Unit {
+    guard cv.length < 8u32 panic;
+    guard block.length < 16u32 panic;
+    guard perm_tbl.length < 16u32 panic;
+    guard v.length < 16u32 panic;
+    guard m.length < 16u32 panic;
+    guard tmp.length < 16u32 panic;
+    var i = 0u32;
+    while i < 8u32 { v[i] = cv[i]; i = i + 1u32; }
+    v[8u32] = 1779033703u32; v[9u32] = 3144134277u32;
+    v[10u32] = 1013904242u32; v[11u32] = 2773480762u32;
+    v[12u32] = counter_lo; v[13u32] = 0u32; v[14u32] = 64u32; v[15u32] = flags;
+    i = 0u32;
+    while i < 16u32 { m[i] = block[i]; i = i + 1u32; }
+
+    var r = 0u32;
+    while r < 7u32 {
+        b3_g_idiom(v, 0u32, 4u32, 8u32, 12u32, m[0u32], m[1u32]);
+        b3_g_idiom(v, 1u32, 5u32, 9u32, 13u32, m[2u32], m[3u32]);
+        b3_g_idiom(v, 2u32, 6u32, 10u32, 14u32, m[4u32], m[5u32]);
+        b3_g_idiom(v, 3u32, 7u32, 11u32, 15u32, m[6u32], m[7u32]);
+        b3_g_idiom(v, 0u32, 5u32, 10u32, 15u32, m[8u32], m[9u32]);
+        b3_g_idiom(v, 1u32, 6u32, 11u32, 12u32, m[10u32], m[11u32]);
+        b3_g_idiom(v, 2u32, 7u32, 8u32, 13u32, m[12u32], m[13u32]);
+        b3_g_idiom(v, 3u32, 4u32, 9u32, 14u32, m[14u32], m[15u32]);
+        i = 0u32;
+        while i < 16u32 { tmp[i] = m[perm_tbl[i]]; i = i + 1u32; }
+        i = 0u32;
+        while i < 16u32 { m[i] = tmp[i]; i = i + 1u32; }
+        r = r + 1u32;
+    }
+    i = 0u32;
+    while i < 8u32 { cv[i] = v[i] ^ v[i + 8u32]; i = i + 1u32; }
+}
+
+fn bench_blake3_idiomatic(msg: &Array<U8>) -> U64 {
+    guard msg.length < 262144u32 panic;
+    let cvs: Array<U32> = [];
+    let _ = buffer_append_zero_words(&cvs, 2048u32);
+    let perm_tbl: Array<U32> = [2u32, 6u32, 3u32, 10u32, 7u32, 0u32, 4u32, 13u32, 1u32, 11u32, 12u32, 5u32, 9u32, 14u32, 15u32, 8u32];
+    let cv: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let words: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let v: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let m: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let tmp: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+
+    var c = 0u32;
+    while c < 256u32 {
+        cv[0u32] = 1779033703u32; cv[1u32] = 3144134277u32; cv[2u32] = 1013904242u32; cv[3u32] = 2773480762u32;
+        cv[4u32] = 1359893119u32; cv[5u32] = 2600822924u32; cv[6u32] = 528734635u32;  cv[7u32] = 1541459225u32;
+        let cbase = c << 10u32;
+        var b = 0u32;
+        while b < 16u32 {
+            let bbase = cbase + (b << 6u32);
+            var i = 0u32;
+            while i < 16u32 {
+                let off = bbase + (i << 2u32);
+                words[i] = u32_from_u8(msg[off]) |
+                    (u32_from_u8(msg[off + 1u32]) << 8u32) |
+                    (u32_from_u8(msg[off + 2u32]) << 16u32) |
+                    (u32_from_u8(msg[off + 3u32]) << 24u32);
+                i = i + 1u32;
+            }
+            let fl = (if b == 0u32 { 1u32 } else { 0u32 }) | (if b == 15u32 { 2u32 } else { 0u32 });
+            b3_compress_idiom(&cv, &words, &perm_tbl, &v, &m, &tmp, c, fl);
+            b = b + 1u32;
+        }
+        let dst = c << 3u32;
+        var k = 0u32;
+        while k < 8u32 { cvs[dst + k] = cv[k]; k = k + 1u32; }
+        c = c + 1u32;
+    }
+
+    var count = 256u32;
+    while count > 1u32 {
+        let half = count >> 1u32;
+        let flags = 4u32 | (if half == 1u32 { 8u32 } else { 0u32 });
+        var i = 0u32;
+        while i < half {
+            let s = i << 4u32;
+            var k = 0u32;
+            while k < 16u32 { words[k] = cvs[s + k]; k = k + 1u32; }
+            cv[0u32] = 1779033703u32; cv[1u32] = 3144134277u32; cv[2u32] = 1013904242u32; cv[3u32] = 2773480762u32;
+            cv[4u32] = 1359893119u32; cv[5u32] = 2600822924u32; cv[6u32] = 528734635u32;  cv[7u32] = 1541459225u32;
+            b3_compress_idiom(&cv, &words, &perm_tbl, &v, &m, &tmp, 0u32, flags);
+            let dst = i << 3u32;
+            k = 0u32;
+            while k < 8u32 { cvs[dst + k] = cv[k]; k = k + 1u32; }
+            i = i + 1u32;
+        }
+        count = half;
+    }
+    b3_digest_checksum(&cvs)
+}
+
+// Scalar register-resident 7-round compress (for Merkle parent nodes + non-AVX2 fallback)
+fn b3_compress_scalar_opt(
+    cv: &Array<U32>, cv_off: U32,
+    m: &Array<U32>, m_off: U32,
+    sched: &Array<U32>, tmp: &Array<U32>,
+    counter_lo: U32, flags: U32, init_iv: Bool
+) -> Unit {
+    guard cv.length < cv_off + 8u32 panic;
+    guard m.length < m_off + 16u32 panic;
+    guard sched.length < 112u32 panic;
+    guard tmp.length < 64u32 panic;
+    if init_iv {
+        tmp[0u32] = 1779033703u32; tmp[1u32] = 3144134277u32;
+        tmp[2u32] = 1013904242u32; tmp[3u32] = 2773480762u32;
+        tmp[4u32] = 1359893119u32; tmp[5u32] = 2600822924u32;
+        tmp[6u32] = 528734635u32;  tmp[7u32] = 1541459225u32;
+    } else {
+        var i = 0u32;
+        while i < 8u32 { tmp[i] = cv[cv_off + i]; i = i + 1u32; }
+    }
+    tmp[8u32] = 1779033703u32; tmp[9u32] = 3144134277u32;
+    tmp[10u32] = 1013904242u32; tmp[11u32] = 2773480762u32;
+    tmp[12u32] = counter_lo; tmp[13u32] = 0u32; tmp[14u32] = 64u32; tmp[15u32] = flags;
+
+    var r = 0u32;
+    while r < 7u32 {
+        let sb = r << 4u32;
+        b3_g_idiom(tmp, 0u32, 4u32, 8u32,  12u32, m[m_off + sched[sb]],        m[m_off + sched[sb + 1u32]]);
+        b3_g_idiom(tmp, 1u32, 5u32, 9u32,  13u32, m[m_off + sched[sb + 2u32]], m[m_off + sched[sb + 3u32]]);
+        b3_g_idiom(tmp, 2u32, 6u32, 10u32, 14u32, m[m_off + sched[sb + 4u32]], m[m_off + sched[sb + 5u32]]);
+        b3_g_idiom(tmp, 3u32, 7u32, 11u32, 15u32, m[m_off + sched[sb + 6u32]], m[m_off + sched[sb + 7u32]]);
+        b3_g_idiom(tmp, 0u32, 5u32, 10u32, 15u32, m[m_off + sched[sb + 8u32]], m[m_off + sched[sb + 9u32]]);
+        b3_g_idiom(tmp, 1u32, 6u32, 11u32, 12u32, m[m_off + sched[sb + 10u32]], m[m_off + sched[sb + 11u32]]);
+        b3_g_idiom(tmp, 2u32, 7u32, 8u32,  13u32, m[m_off + sched[sb + 12u32]], m[m_off + sched[sb + 13u32]]);
+        b3_g_idiom(tmp, 3u32, 4u32, 9u32,  14u32, m[m_off + sched[sb + 14u32]], m[m_off + sched[sb + 15u32]]);
+        r = r + 1u32;
+    }
+    var k = 0u32;
+    while k < 8u32 {
+        cv[cv_off + k] = tmp[k] ^ tmp[k + 8u32];
+        k = k + 1u32;
+    }
+}
+
+#feature(target == "x86_64" && vectors_enabled != "false")
+fn b3_hash_8chunks_avx2(
+    pbuf: &Array<U64>, c0: U32,
+    cvs: &Array<U32>, mbuf: &Array<U32>, tmp: &Array<U32>, sched: &Array<U32>
+) -> Unit {
+    guard pbuf.length < 32768u32 panic;
+    guard cvs.length < 2048u32 panic;
+    guard mbuf.length < 128u32 panic;
+    guard tmp.length < 64u32 panic;
+    guard sched.length < 112u32 panic;
+    guard c0 > 248u32 panic;
+
+    tmp[0u32] = c0; tmp[1u32] = c0 + 1u32; tmp[2u32] = c0 + 2u32; tmp[3u32] = c0 + 3u32;
+    tmp[4u32] = c0 + 4u32; tmp[5u32] = c0 + 5u32; tmp[6u32] = c0 + 6u32; tmp[7u32] = c0 + 7u32;
+    let vc: U32x8 = simd_load_u32x8(tmp, 0u32);
+
+    var cv0: U32x8 = simd_splat(1779033703u32);
+    var cv1: U32x8 = simd_splat(3144134277u32);
+    var cv2: U32x8 = simd_splat(1013904242u32);
+    var cv3: U32x8 = simd_splat(2773480762u32);
+    var cv4: U32x8 = simd_splat(1359893119u32);
+    var cv5: U32x8 = simd_splat(2600822924u32);
+    var cv6: U32x8 = simd_splat(528734635u32);
+    var cv7: U32x8 = simd_splat(1541459225u32);
+
+    let viv0: U32x8 = simd_splat(1779033703u32);
+    let viv1: U32x8 = simd_splat(3144134277u32);
+    let viv2: U32x8 = simd_splat(1013904242u32);
+    let viv3: U32x8 = simd_splat(2773480762u32);
+    let vzero: U32x8 = simd_splat(0u32);
+    let v64: U32x8 = simd_splat(64u32);
+
+    let base_q = c0 << 7u32; // 128 U64s per 1024-byte chunk
+    var b = 0u32;
+    while b < 16u32 {
+        let boff = base_q + (b << 3u32); // 8 U64s per 64-byte block
+        var lane = 0u32;
+        while lane < 8u32 {
+            let pq = boff + (lane << 7u32);
+            let q0 = pbuf[pq];        let q1 = pbuf[pq + 1u32];
+            let q2 = pbuf[pq + 2u32]; let q3 = pbuf[pq + 3u32];
+            let q4 = pbuf[pq + 4u32]; let q5 = pbuf[pq + 5u32];
+            let q6 = pbuf[pq + 6u32]; let q7 = pbuf[pq + 7u32];
+            mbuf[lane]          = u32_low(q0);  mbuf[8u32 + lane]   = u32_high(q0);
+            mbuf[16u32 + lane]  = u32_low(q1);  mbuf[24u32 + lane]  = u32_high(q1);
+            mbuf[32u32 + lane]  = u32_low(q2);  mbuf[40u32 + lane]  = u32_high(q2);
+            mbuf[48u32 + lane]  = u32_low(q3);  mbuf[56u32 + lane]  = u32_high(q3);
+            mbuf[64u32 + lane]  = u32_low(q4);  mbuf[72u32 + lane]  = u32_high(q4);
+            mbuf[80u32 + lane]  = u32_low(q5);  mbuf[88u32 + lane]  = u32_high(q5);
+            mbuf[96u32 + lane]  = u32_low(q6);  mbuf[104u32 + lane] = u32_high(q6);
+            mbuf[112u32 + lane] = u32_low(q7);  mbuf[120u32 + lane] = u32_high(q7);
+            lane = lane + 1u32;
+        }
+
+        let fl = (if b == 0u32 { 1u32 } else { 0u32 }) | (if b == 15u32 { 2u32 } else { 0u32 });
+        var v0 = cv0; var v1 = cv1; var v2 = cv2; var v3 = cv3;
+        var v4 = cv4; var v5 = cv5; var v6 = cv6; var v7 = cv7;
+        var v8 = viv0; var v9 = viv1; var v10 = viv2; var v11 = viv3;
+        var v12 = vc; var v13 = vzero; var v14 = v64; var v15: U32x8 = simd_splat(fl);
+
+        var r = 0u32;
+        while r < 7u32 {
+            let sb = r << 4u32;
+            // Interleaved 4 column G-mixes
+            v0 = simd_add(simd_add(v0, v4), simd_load_u32x8(mbuf, sched[sb] << 3u32));
+            v1 = simd_add(simd_add(v1, v5), simd_load_u32x8(mbuf, sched[sb + 2u32] << 3u32));
+            v2 = simd_add(simd_add(v2, v6), simd_load_u32x8(mbuf, sched[sb + 4u32] << 3u32));
+            v3 = simd_add(simd_add(v3, v7), simd_load_u32x8(mbuf, sched[sb + 6u32] << 3u32));
+
+            v12 = simd_rotl(simd_xor(v12, v0), 16);
+            v13 = simd_rotl(simd_xor(v13, v1), 16);
+            v14 = simd_rotl(simd_xor(v14, v2), 16);
+            v15 = simd_rotl(simd_xor(v15, v3), 16);
+
+            v8 = simd_add(v8, v12); v9 = simd_add(v9, v13);
+            v10 = simd_add(v10, v14); v11 = simd_add(v11, v15);
+
+            v4 = simd_rotl(simd_xor(v4, v8), 20);
+            v5 = simd_rotl(simd_xor(v5, v9), 20);
+            v6 = simd_rotl(simd_xor(v6, v10), 20);
+            v7 = simd_rotl(simd_xor(v7, v11), 20);
+
+            v0 = simd_add(simd_add(v0, v4), simd_load_u32x8(mbuf, sched[sb + 1u32] << 3u32));
+            v1 = simd_add(simd_add(v1, v5), simd_load_u32x8(mbuf, sched[sb + 3u32] << 3u32));
+            v2 = simd_add(simd_add(v2, v6), simd_load_u32x8(mbuf, sched[sb + 5u32] << 3u32));
+            v3 = simd_add(simd_add(v3, v7), simd_load_u32x8(mbuf, sched[sb + 7u32] << 3u32));
+
+            v12 = simd_rotl(simd_xor(v12, v0), 24);
+            v13 = simd_rotl(simd_xor(v13, v1), 24);
+            v14 = simd_rotl(simd_xor(v14, v2), 24);
+            v15 = simd_rotl(simd_xor(v15, v3), 24);
+
+            v8 = simd_add(v8, v12); v9 = simd_add(v9, v13);
+            v10 = simd_add(v10, v14); v11 = simd_add(v11, v15);
+
+            v4 = simd_rotl(simd_xor(v4, v8), 25);
+            v5 = simd_rotl(simd_xor(v5, v9), 25);
+            v6 = simd_rotl(simd_xor(v6, v10), 25);
+            v7 = simd_rotl(simd_xor(v7, v11), 25);
+
+            // Interleaved 4 diagonal G-mixes
+            v0 = simd_add(simd_add(v0, v5), simd_load_u32x8(mbuf, sched[sb + 8u32] << 3u32));
+            v1 = simd_add(simd_add(v1, v6), simd_load_u32x8(mbuf, sched[sb + 10u32] << 3u32));
+            v2 = simd_add(simd_add(v2, v7), simd_load_u32x8(mbuf, sched[sb + 12u32] << 3u32));
+            v3 = simd_add(simd_add(v3, v4), simd_load_u32x8(mbuf, sched[sb + 14u32] << 3u32));
+
+            v15 = simd_rotl(simd_xor(v15, v0), 16);
+            v12 = simd_rotl(simd_xor(v12, v1), 16);
+            v13 = simd_rotl(simd_xor(v13, v2), 16);
+            v14 = simd_rotl(simd_xor(v14, v3), 16);
+
+            v10 = simd_add(v10, v15); v11 = simd_add(v11, v12);
+            v8 = simd_add(v8, v13); v9 = simd_add(v9, v14);
+
+            v5 = simd_rotl(simd_xor(v5, v10), 20);
+            v6 = simd_rotl(simd_xor(v6, v11), 20);
+            v7 = simd_rotl(simd_xor(v7, v8), 20);
+            v4 = simd_rotl(simd_xor(v4, v9), 20);
+
+            v0 = simd_add(simd_add(v0, v5), simd_load_u32x8(mbuf, sched[sb + 9u32] << 3u32));
+            v1 = simd_add(simd_add(v1, v6), simd_load_u32x8(mbuf, sched[sb + 11u32] << 3u32));
+            v2 = simd_add(simd_add(v2, v7), simd_load_u32x8(mbuf, sched[sb + 13u32] << 3u32));
+            v3 = simd_add(simd_add(v3, v4), simd_load_u32x8(mbuf, sched[sb + 15u32] << 3u32));
+
+            v15 = simd_rotl(simd_xor(v15, v0), 24);
+            v12 = simd_rotl(simd_xor(v12, v1), 24);
+            v13 = simd_rotl(simd_xor(v13, v2), 24);
+            v14 = simd_rotl(simd_xor(v14, v3), 24);
+
+            v10 = simd_add(v10, v15); v11 = simd_add(v11, v12);
+            v8 = simd_add(v8, v13); v9 = simd_add(v9, v14);
+
+            v5 = simd_rotl(simd_xor(v5, v10), 25);
+            v6 = simd_rotl(simd_xor(v6, v11), 25);
+            v7 = simd_rotl(simd_xor(v7, v8), 25);
+            v4 = simd_rotl(simd_xor(v4, v9), 25);
+
+            r = r + 1u32;
+        }
+
+        cv0 = simd_xor(v0, v8);  cv1 = simd_xor(v1, v9);
+        cv2 = simd_xor(v2, v10); cv3 = simd_xor(v3, v11);
+        cv4 = simd_xor(v4, v12); cv5 = simd_xor(v5, v13);
+        cv6 = simd_xor(v6, v14); cv7 = simd_xor(v7, v15);
+        b = b + 1u32;
+    }
+
+    simd_store_u32x8(tmp, 0u32, cv0);  simd_store_u32x8(tmp, 8u32, cv1);
+    simd_store_u32x8(tmp, 16u32, cv2); simd_store_u32x8(tmp, 24u32, cv3);
+    simd_store_u32x8(tmp, 32u32, cv4); simd_store_u32x8(tmp, 40u32, cv5);
+    simd_store_u32x8(tmp, 48u32, cv6); simd_store_u32x8(tmp, 56u32, cv7);
+
+    let out_base = c0 << 3u32;
+    var lane = 0u32;
+    while lane < 8u32 {
+        let dst = out_base + (lane << 3u32);
+        cvs[dst]        = tmp[lane];
+        cvs[dst + 1u32] = tmp[8u32 + lane];
+        cvs[dst + 2u32] = tmp[16u32 + lane];
+        cvs[dst + 3u32] = tmp[24u32 + lane];
+        cvs[dst + 4u32] = tmp[32u32 + lane];
+        cvs[dst + 5u32] = tmp[40u32 + lane];
+        cvs[dst + 6u32] = tmp[48u32 + lane];
+        cvs[dst + 7u32] = tmp[56u32 + lane];
+        lane = lane + 1u32;
+    }
+}
+
+#feature(target == "x86_64" && vectors_enabled != "false")
+fn bench_blake3_optimized(
+    pbuf: &Array<U64>, cvs: &Array<U32>, mbuf: &Array<U32>, tmp: &Array<U32>, sched: &Array<U32>
+) -> U64 {
+    guard pbuf.length < 32768u32 panic;
+    guard cvs.length < 2048u32 panic;
+    guard mbuf.length < 128u32 panic;
+    guard tmp.length < 64u32 panic;
+    guard sched.length < 112u32 panic;
+
+    var c = 0u32;
+    while c < 256u32 {
+        b3_hash_8chunks_avx2(pbuf, c, cvs, mbuf, tmp, sched);
+        c = c + 8u32;
+    }
+
+    var count = 256u32;
+    while count > 1u32 {
+        let half = count >> 1u32;
+        let flags = 4u32 | (if half == 1u32 { 8u32 } else { 0u32 });
+        var i = 0u32;
+        while i < half {
+            b3_compress_scalar_opt(cvs, i << 3u32, cvs, i << 4u32, sched, tmp, 0u32, flags, true);
+            i = i + 1u32;
+        }
+        count = half;
+    }
+    b3_digest_checksum(cvs)
+}
+
+#feature(target != "x86_64" || vectors_enabled == "false")
+fn bench_blake3_optimized(
+    pbuf: &Array<U64>, cvs: &Array<U32>, mbuf: &Array<U32>, tmp: &Array<U32>, sched: &Array<U32>
+) -> U64 {
+    guard pbuf.length < 32768u32 panic;
+    guard cvs.length < 2048u32 panic;
+    guard mbuf.length < 128u32 panic;
+    guard tmp.length < 64u32 panic;
+    guard sched.length < 112u32 panic;
+
+    var c = 0u32;
+    while c < 256u32 {
+        let dst = c << 3u32;
+        let cbase = c << 7u32;
+        var b = 0u32;
+        while b < 16u32 {
+            let pq = cbase + (b << 3u32);
+            var j = 0u32;
+            while j < 8u32 {
+                let q = pbuf[pq + j];
+                mbuf[j << 1u32] = u32_low(q);
+                mbuf[(j << 1u32) + 1u32] = u32_high(q);
+                j = j + 1u32;
+            }
+            let fl = (if b == 0u32 { 1u32 } else { 0u32 }) | (if b == 15u32 { 2u32 } else { 0u32 });
+            b3_compress_scalar_opt(cvs, dst, mbuf, 0u32, sched, tmp, c, fl, b == 0u32);
+            b = b + 1u32;
+        }
+        c = c + 1u32;
+    }
+
+    var count = 256u32;
+    while count > 1u32 {
+        let half = count >> 1u32;
+        let flags = 4u32 | (if half == 1u32 { 8u32 } else { 0u32 });
+        var i = 0u32;
+        while i < half {
+            b3_compress_scalar_opt(cvs, i << 3u32, cvs, i << 4u32, sched, tmp, 0u32, flags, true);
+            i = i + 1u32;
+        }
+        count = half;
+    }
+    b3_digest_checksum(cvs)
+}
+
+// ============================================================================
+// 2. Bedcov (cgranges augmented implicit interval tree, 32768 intervals + 32768 queries)
+// ============================================================================
+struct BedInterval {
+    start: U32
+    end: U32
+    max: U32
+}
+
+fn bedcov_init(
+    starts: &Array<U32>, ends: &Array<U32>,
+    qstart: &Array<U32>, qend: &Array<U32>
+) -> Unit {
+    let _ = buffer_append_zero_words(starts, 32768u32);
+    let _ = buffer_append_zero_words(ends, 32768u32);
+    let _ = buffer_append_zero_words(qstart, 32768u32);
+    let _ = buffer_append_zero_words(qend, 32768u32);
+    var seed = 11u64;
+    var cur = 0u32;
+    var i = 0u32;
+    while i < 32768u32 {
+        seed = splitmix64_step(seed);
+        let r0 = splitmix64_mix(seed);
+        seed = splitmix64_step(seed);
+        let r1 = splitmix64_mix(seed);
+        cur = cur + u32_low(r0 >> 52u64);
+        let len = u32_low(r1 >> 50u64) + 1u32;
+        starts[i] = cur;
+        ends[i] = cur + len;
+        i = i + 1u32;
+    }
+    var j = 0u32;
+    while j < 32768u32 {
+        seed = splitmix64_step(seed);
+        let r0 = splitmix64_mix(seed);
+        seed = splitmix64_step(seed);
+        let r1 = splitmix64_mix(seed);
+        let s = u32_low(r0 >> 38u64);
+        let len = u32_low(r1 >> 50u64) + 1u32;
+        qstart[j] = s;
+        qend[j] = s + len;
+        j = j + 1u32;
+    }
+}
+
+fn bench_bedcov_idiomatic(
+    init_starts: &Array<U32>, init_ends: &Array<U32>,
+    qstart: &Array<U32>, qend: &Array<U32>
+) -> U64 {
+    guard init_starts.length < 32768u32 panic;
+    guard init_ends.length < 32768u32 panic;
+    guard qstart.length < 32768u32 panic;
+    guard qend.length < 32768u32 panic;
+
+    let a_start: Array<U32> = [];
+    let a_end: Array<U32> = [];
+    let a_max: Array<U32> = [];
+    let _ = buffer_append_zero_words(&a_start, 32768u32);
+    let _ = buffer_append_zero_words(&a_end, 32768u32);
+    let _ = buffer_append_zero_words(&a_max, 32768u32);
+    var i = 0u32;
+    while i < 32768u32 {
+        a_start[i] = init_starts[i];
+        a_end[i] = init_ends[i];
+        i = i + 1u32;
+    }
+
+    var last_i = 0u32;
+    var last = 0u32;
+    i = 0u32;
+    while i < 32768u32 {
+        last_i = i;
+        last = a_end[i];
+        a_max[i] = last;
+        i = i + 2u32;
+    }
+    var k = 1u32;
+    while (1u32 << k) <= 32768u32 {
+        let half = 1u32 << (k - 1u32);
+        let step = half << 2u32;
+        var idx = (half << 1u32) - 1u32;
+        while idx < 32768u32 {
+            let right = if idx + half < 32768u32 { a_max[idx + half] } else { last };
+            var m = a_end[idx];
+            let lm = a_max[idx - half];
+            if lm > m { m = lm; }
+            if right > m { m = right; }
+            a_max[idx] = m;
+            idx = idx + step;
+        }
+        last_i = if ((last_i >> k) & 1u32) != 0u32 { last_i - half } else { last_i + half };
+        if last_i < 32768u32 && a_max[last_i] > last { last = a_max[last_i]; }
+        k = k + 1u32;
+    }
+    let root_k = k - 1u32;
+    let root_x = (1u32 << root_k) - 1u32;
+
+    let hit_s: Array<U32> = [];
+    let hit_e: Array<U32> = [];
+    let _ = buffer_append_zero_words(&hit_s, 1024u32);
+    let _ = buffer_append_zero_words(&hit_e, 1024u32);
+    let st_x: Array<U32> = [];
+    let st_kw: Array<U32> = [];
+    let _ = buffer_append_zero_words(&st_x, 64u32);
+    let _ = buffer_append_zero_words(&st_kw, 64u32);
+
+    var overlaps = 0u64;
+    var covered = 0u64;
+
+    var j = 0u32;
+    while j < 32768u32 {
+        let qs = qstart[j];
+        let qe = qend[j];
+        var n_hits = 0u32;
+        var sp = 1u32;
+        st_x[0u32] = root_x;
+        st_kw[0u32] = root_k << 1u32;
+
+        while sp > 0u32 {
+            sp = sp - 1u32;
+            let fx = st_x[sp];
+            let fkw = st_kw[sp];
+            let fk = fkw >> 1u32;
+            let fw = fkw & 1u32;
+            if fk <= 3u32 {
+                let first = (fx >> fk) << fk;
+                var past = first + (2u32 << fk) - 1u32;
+                if past > 32768u32 { past = 32768u32; }
+                var ii = first;
+                while ii < past {
+                    let si = a_start[ii];
+                    if si >= qe { break; }
+                    let ei = a_end[ii];
+                    if qs < ei {
+                        if n_hits < hit_s.length {
+                            hit_s[n_hits] = si;
+                            hit_e[n_hits] = ei;
+                        } else {
+                            let _ = hit_s.push(si);
+                            let _ = hit_e.push(ei);
+                        }
+                        n_hits = n_hits + 1u32;
+                    }
+                    ii = ii + 1u32;
+                }
+            } else if fw == 0u32 {
+                let half = 1u32 << (fk - 1u32);
+                st_x[sp] = fx;
+                st_kw[sp] = fkw | 1u32;
+                sp = sp + 1u32;
+                let left = fx - half;
+                if left >= 32768u32 || a_max[left] > qs {
+                    st_x[sp] = left;
+                    st_kw[sp] = (fk - 1u32) << 1u32;
+                    sp = sp + 1u32;
+                }
+            } else if fx < 32768u32 && a_start[fx] < qe {
+                let si = a_start[fx];
+                let ei = a_end[fx];
+                if qs < ei {
+                    if n_hits < hit_s.length {
+                        hit_s[n_hits] = si;
+                        hit_e[n_hits] = ei;
+                    } else {
+                        let _ = hit_s.push(si);
+                        let _ = hit_e.push(ei);
+                    }
+                    n_hits = n_hits + 1u32;
+                }
+                let half = 1u32 << (fk - 1u32);
+                st_x[sp] = fx + half;
+                st_kw[sp] = (fk - 1u32) << 1u32;
+                sp = sp + 1u32;
+            }
+        }
+
+        overlaps = overlaps + u32_pair(n_hits, 0u32);
+        if n_hits > 0u32 {
+            var from = if hit_s[0u32] > qs { hit_s[0u32] } else { qs };
+            var to = if hit_e[0u32] < qe { hit_e[0u32] } else { qe };
+            var hi = 1u32;
+            while hi < n_hits {
+                let s = if hit_s[hi] > qs { hit_s[hi] } else { qs };
+                let e = if hit_e[hi] < qe { hit_e[hi] } else { qe };
+                if s > to {
+                    covered = covered + u32_pair(to - from, 0u32);
+                    from = s;
+                    to = e;
+                } else if e > to {
+                    to = e;
+                }
+                hi = hi + 1u32;
+            }
+            covered = covered + u32_pair(to - from, 0u32);
+        }
+        j = j + 1u32;
+    }
+    (overlaps * 11400714819323198485u64) ^ covered
+}
+
+fn bench_bedcov_optimized(
+    starts: &Array<U32>, ends: &Array<U32>, maxes: &Array<U32>,
+    qstart: &Array<U32>, qend: &Array<U32>,
+    st_x: &Array<U32>, st_k: &Array<U32>
+) -> U64 {
+    guard starts.length < 32768u32 panic;
+    guard ends.length < 32768u32 panic;
+    guard maxes.length < 32768u32 panic;
+    guard qstart.length < 32768u32 panic;
+    guard qend.length < 32768u32 panic;
+    guard st_x.length < 32u32 panic;
+    guard st_k.length < 32u32 panic;
+
+    var last_i = 0u32;
+    var last = 0u32;
+    var i = 0u32;
+    while i < 32768u32 {
+        last_i = i;
+        last = ends[i];
+        maxes[i] = last;
+        i = i + 2u32;
+    }
+    var k = 1u32;
+    while (1u32 << k) <= 32768u32 {
+        let half = 1u32 << (k - 1u32);
+        let step = half << 2u32;
+        var idx = (half << 1u32) - 1u32;
+        while idx < 32768u32 {
+            let right = if idx + half < 32768u32 { maxes[idx + half] } else { last };
+            var m = ends[idx];
+            let lm = maxes[idx - half];
+            if lm > m { m = lm; }
+            if right > m { m = right; }
+            maxes[idx] = m;
+            idx = idx + step;
+        }
+        last_i = if ((last_i >> k) & 1u32) != 0u32 { last_i - half } else { last_i + half };
+        if last_i < 32768u32 && maxes[last_i] > last { last = maxes[last_i]; }
+        k = k + 1u32;
+    }
+    let root_k = k - 1u32;
+    let root_x = (1u32 << root_k) - 1u32;
+
+    var overlaps = 0u64;
+    var covered = 0u64;
+
+    var j = 0u32;
+    while j < 32768u32 {
+        let qs = qstart[j];
+        let qe = qend[j];
+        var has_run = 0u32;
+        var from = 0u32;
+        var to = 0u32;
+        var sp = 0u32;
+
+        var x = root_x;
+        var lk = root_k;
+        var done_q = false;
+        while !done_q {
+            while lk > 3u32 {
+                let half = 1u32 << (lk - 1u32);
+                if x < 32768u32 && starts[x] < qe {
+                    st_x[sp & 31u32] = x;
+                    st_k[sp & 31u32] = lk;
+                    sp = sp + 1u32;
+                }
+                let left = x - half;
+                if left >= 32768u32 || maxes[left] > qs {
+                    x = left;
+                    lk = lk - 1u32;
+                } else {
+                    break;
+                }
+            }
+            if lk <= 3u32 {
+                let first = (x >> lk) << lk;
+                var past = first + (2u32 << lk) - 1u32;
+                if past > 32768u32 { past = 32768u32; }
+                var ii = first;
+                while ii < past {
+                    let si = starts[ii];
+                    if si >= qe { break; }
+                    let ei = ends[ii];
+                    if qs < ei {
+                        overlaps = overlaps + 1u64;
+                        let s = if si > qs { si } else { qs };
+                        let e = if ei < qe { ei } else { qe };
+                        if has_run == 0u32 {
+                            has_run = 1u32;
+                            from = s;
+                            to = e;
+                        } else if s > to {
+                            covered = covered + u32_pair(to - from, 0u32);
+                            from = s;
+                            to = e;
+                        } else if e > to {
+                            to = e;
+                        }
+                    }
+                    ii = ii + 1u32;
+                }
+            }
+
+            var next_found = false;
+            while sp > 0u32 {
+                sp = sp - 1u32;
+                let px = st_x[sp & 31u32];
+                let pk = st_k[sp & 31u32];
+                let ei = ends[px];
+                if qs < ei {
+                    let si = starts[px];
+                    overlaps = overlaps + 1u64;
+                    let s = if si > qs { si } else { qs };
+                    let e = if ei < qe { ei } else { qe };
+                    if has_run == 0u32 {
+                        has_run = 1u32;
+                        from = s;
+                        to = e;
+                    } else if s > to {
+                        covered = covered + u32_pair(to - from, 0u32);
+                        from = s;
+                        to = e;
+                    } else if e > to {
+                        to = e;
+                    }
+                }
+                let right = px + (1u32 << (pk - 1u32));
+                if right >= 32768u32 || maxes[right] > qs {
+                    x = right;
+                    lk = pk - 1u32;
+                    next_found = true;
+                    break;
+                }
+            }
+            if !next_found { done_q = true; }
+        }
+        if has_run != 0u32 { covered = covered + u32_pair(to - from, 0u32); }
+        j = j + 1u32;
+    }
+    (overlaps * 11400714819323198485u64) ^ covered
+}
+
+// ============================================================================
+// 3. Gorilla Time-Series Compression (65536 (timestamp, f64) points)
+// ============================================================================
+fn gorilla_init(times: &Array<U64>, vbits: &Array<U64>) -> Unit {
+    let _ = buffer_append_zero_u64s(times, 65536u32);
+    let _ = buffer_append_zero_u64s(vbits, 65536u32);
+    var seed = 0u64;
+    var t = 1700000000u64;
+    var eighths = 80000u32;
+    var i = 0u32;
+    while i < 65536u32 {
+        seed = splitmix64_step(seed);
+        let r = splitmix64_mix(seed);
+        let rmod = r & 15u64;
+        if rmod < 12u64 {
+            t = t + 60u64;
+        } else if rmod < 15u64 {
+            t = t + 40u64 + ((r >> 4u64) % 41u64);
+        } else {
+            t = t + 60u64 + ((r >> 4u64) % 4000u64);
+        }
+        seed = splitmix64_step(seed);
+        let s = splitmix64_mix(seed);
+        if (s & 3u64) != 0u64 {
+            let step = u32_low((s >> 2u64) % 33u64);
+            eighths = eighths + step - 16u32;
+        }
+        times[i] = t;
+        vbits[i] = f64_to_bits(u32_to_f64(eighths) * 0.125);
+        i = i + 1u32;
+    }
+}
+
+fn gor_put_idiom(words: &Array<U64>, bit_len: U32, value: U64, width: U32) -> U32 {
+    guard words.length < 131080u32 panic;
+    let offset = bit_len & 63u32;
+    let free_b = 64u32 - offset;
+    let wi = bit_len >> 6u32;
+    if offset == 0u32 { words[wi] = 0u64; }
+    if width <= free_b {
+        words[wi] = words[wi] | (value << u32_pair(free_b - width, 0u32));
+    } else {
+        let rest = width - free_b;
+        words[wi] = words[wi] | (value >> u32_pair(rest, 0u32));
+        words[wi + 1u32] = value << u32_pair(64u32 - rest, 0u32);
+    }
+    bit_len + width
+}
+
+fn gor_get_idiom(words: &Array<U64>, pos: U32, width: U32) -> U64 {
+    guard words.length < 131080u32 panic;
+    let offset = pos & 63u32;
+    let free_b = 64u32 - offset;
+    let wi = pos >> 6u32;
+    let w0 = words[wi] << u32_pair(offset, 0u32);
+    if width <= free_b { return w0 >> u32_pair(64u32 - width, 0u32); }
+    let rest = width - free_b;
+    ((w0 >> u32_pair(offset, 0u32)) << u32_pair(rest, 0u32)) | (words[wi + 1u32] >> u32_pair(64u32 - rest, 0u32))
+}
+
+fn bench_gorilla_idiomatic(times: &Array<U64>, vbits: &Array<U64>) -> U64 {
+    guard times.length < 65536u32 panic;
+    guard vbits.length < 65536u32 panic;
+
+    let words: Array<U64> = [];
+    let _ = buffer_append_zero_u64s(&words, 131080u32);
+    var blen = 0u32;
+    blen = gor_put_idiom(&words, blen, times[0u32], 64u32);
+    blen = gor_put_idiom(&words, blen, vbits[0u32], 64u32);
+
+    var prev_d = 0u64;
+    var win_lead = 64u32;
+    var win_trail = 64u32;
+    var i = 1u32;
+    while i < 65536u32 {
+        let next_d = times[i] - times[i - 1u32];
+        let d = next_d - prev_d;
+        prev_d = next_d;
+
+        if d == 0u64 {
+            blen = gor_put_idiom(&words, blen, 0u64, 1u32);
+        } else if d + 63u64 < 128u64 {
+            blen = gor_put_idiom(&words, blen, 2u64, 2u32);
+            blen = gor_put_idiom(&words, blen, d & 127u64, 7u32);
+        } else if d + 255u64 < 512u64 {
+            blen = gor_put_idiom(&words, blen, 6u64, 3u32);
+            blen = gor_put_idiom(&words, blen, d & 511u64, 9u32);
+        } else if d + 2047u64 < 4096u64 {
+            blen = gor_put_idiom(&words, blen, 14u64, 4u32);
+            blen = gor_put_idiom(&words, blen, d & 4095u64, 12u32);
+        } else {
+            blen = gor_put_idiom(&words, blen, 15u64, 4u32);
+            blen = gor_put_idiom(&words, blen, d & 4294967295u64, 32u32);
+        }
+
+        let x = vbits[i] ^ vbits[i - 1u32];
+        if x == 0u64 {
+            blen = gor_put_idiom(&words, blen, 0u64, 1u32);
+        } else {
+            var lead = clz64(x);
+            if lead > 31u32 { lead = 31u32; }
+            let trail = swar64_ctz(x);
+            if lead >= win_lead && trail >= win_trail {
+                blen = gor_put_idiom(&words, blen, 2u64, 2u32);
+            } else {
+                blen = gor_put_idiom(&words, blen, 3u64, 2u32);
+                blen = gor_put_idiom(&words, blen, u32_pair(lead, 0u32), 5u32);
+                blen = gor_put_idiom(&words, blen, u32_pair((64u32 - lead - trail) & 63u32, 0u32), 6u32);
+                win_lead = lead;
+                win_trail = trail;
+            }
+            blen = gor_put_idiom(&words, blen, x >> u32_pair(win_trail, 0u32), 64u32 - win_lead - win_trail);
+        }
+        i = i + 1u32;
+    }
+
+    let rt: Array<U64> = [];
+    let rv: Array<U64> = [];
+    let _ = buffer_append_zero_u64s(&rt, 65536u32);
+    let _ = buffer_append_zero_u64s(&rv, 65536u32);
+    var pos = 0u32;
+    rt[0u32] = gor_get_idiom(&words, pos, 64u32); pos = pos + 64u32;
+    var val = gor_get_idiom(&words, pos, 64u32); pos = pos + 64u32;
+    rv[0u32] = val;
+    var delta = 0u64;
+    win_lead = 0u32;
+    win_trail = 0u32;
+
+    i = 1u32;
+    while i < 65536u32 {
+        if gor_get_idiom(&words, pos, 1u32) == 0u64 {
+            pos = pos + 1u32;
+        } else if gor_get_idiom(&words, pos + 1u32, 1u32) == 0u64 {
+            let f = gor_get_idiom(&words, pos + 2u32, 7u32);
+            pos = pos + 9u32;
+            delta = delta + (if f > 64u64 { f - 128u64 } else { f });
+        } else if gor_get_idiom(&words, pos + 2u32, 1u32) == 0u64 {
+            let f = gor_get_idiom(&words, pos + 3u32, 9u32);
+            pos = pos + 12u32;
+            delta = delta + (if f > 256u64 { f - 512u64 } else { f });
+        } else if gor_get_idiom(&words, pos + 3u32, 1u32) == 0u64 {
+            let f = gor_get_idiom(&words, pos + 4u32, 12u32);
+            pos = pos + 16u32;
+            delta = delta + (if f > 2048u64 { f - 4096u64 } else { f });
+        } else {
+            let f = gor_get_idiom(&words, pos + 4u32, 32u32);
+            pos = pos + 36u32;
+            delta = delta + (if f > 2147483648u64 { f - 4294967296u64 } else { f });
+        }
+        rt[i] = rt[i - 1u32] + delta;
+
+        if gor_get_idiom(&words, pos, 1u32) == 0u64 {
+            pos = pos + 1u32;
+        } else {
+            if gor_get_idiom(&words, pos + 1u32, 1u32) == 0u64 {
+                pos = pos + 2u32;
+            } else {
+                win_lead = u32_low(gor_get_idiom(&words, pos + 2u32, 5u32));
+                var ln = u32_low(gor_get_idiom(&words, pos + 7u32, 6u32));
+                if ln == 0u32 { ln = 64u32; }
+                win_trail = 64u32 - win_lead - ln;
+                pos = pos + 13u32;
+            }
+            let mw = 64u32 - win_lead - win_trail;
+            val = val ^ (gor_get_idiom(&words, pos, mw) << u32_pair(win_trail, 0u32));
+            pos = pos + mw;
+        }
+        rv[i] = val;
+        i = i + 1u32;
+    }
+
+    var chk = 0u64;
+    var ok = true;
+    i = 0u32;
+    while i < 65536u32 {
+        if rt[i] != times[i] || rv[i] != vbits[i] { ok = false; }
+        chk = chk + (rt[i] ^ rv[i]);
+        i = i + 1u32;
+    }
+    if ok { chk ^ (u32_pair(blen, 0u32) * 11400714819323198485u64) } else { 0u64 }
+}
+
+fn bench_gorilla_optimized(
+    times: &Array<U64>, vbits: &Array<U64>, words: &Array<U64>
+) -> U64 {
+    guard times.length < 65536u32 panic;
+    guard vbits.length < 65536u32 panic;
+    guard words.length < 131080u32 panic;
+
+    words[0u32] = times[0u32];
+    words[1u32] = vbits[0u32];
+    var wi = 2u32;
+    var wbuf = 0u64;
+    var wfree = 64u32;
+
+    var prev_t = times[0u32];
+    var prev_v = vbits[0u32];
+    var prev_d = 0u64;
+    var win_lead = 64u32;
+    var win_trail = 64u32;
+
+    var i = 1u32;
+    while i < 65536u32 {
+        let cur_t = times[i];
+        let next_d = cur_t - prev_t;
+        let d = next_d - prev_d;
+        prev_t = cur_t;
+        prev_d = next_d;
+
+        if d == 0u64 {
+            if wfree > 1u32 {
+                wfree = wfree - 1u32;
+            } else {
+                words[wi] = wbuf; wi = wi + 1u32;
+                wbuf = 0u64; wfree = 64u32;
+            }
+        } else {
+            var pv = 0u64;
+            var pw = 0u32;
+            if d + 63u64 < 128u64 {
+                pv = 256u64 | (d & 127u64);
+                pw = 9u32;
+            } else if d + 255u64 < 512u64 {
+                pv = 3072u64 | (d & 511u64);
+                pw = 12u32;
+            } else if d + 2047u64 < 4096u64 {
+                pv = 57344u64 | (d & 4095u64);
+                pw = 16u32;
+            } else {
+                pv = (15u64 << 32u64) | (d & 4294967295u64);
+                pw = 36u32;
+            }
+            if pw < wfree {
+                wfree = wfree - pw;
+                wbuf = wbuf | (pv << u32_pair(wfree, 0u32));
+            } else if pw == wfree {
+                words[wi] = wbuf | pv; wi = wi + 1u32;
+                wbuf = 0u64; wfree = 64u32;
+            } else {
+                let rem = pw - wfree;
+                words[wi] = wbuf | (pv >> u32_pair(rem, 0u32)); wi = wi + 1u32;
+                wfree = 64u32 - rem;
+                wbuf = pv << u32_pair(wfree, 0u32);
+            }
+        }
+
+        let cur_v = vbits[i];
+        let x = cur_v ^ prev_v;
+        prev_v = cur_v;
+        if x == 0u64 {
+            if wfree > 1u32 {
+                wfree = wfree - 1u32;
+            } else {
+                words[wi] = wbuf; wi = wi + 1u32;
+                wbuf = 0u64; wfree = 64u32;
+            }
+        } else {
+            var lead = clz64(x);
+            if lead > 31u32 { lead = 31u32; }
+            let trail = swar64_ctz(x);
+            var hv = 2u64;
+            var hw = 2u32;
+            if lead < win_lead || trail < win_trail {
+                let mlen = (64u32 - lead - trail) & 63u32;
+                hv = 6144u64 | u32_pair((lead << 6u32) | mlen, 0u32);
+                hw = 13u32;
+                win_lead = lead;
+                win_trail = trail;
+            }
+            if hw < wfree {
+                wfree = wfree - hw;
+                wbuf = wbuf | (hv << u32_pair(wfree, 0u32));
+            } else if hw == wfree {
+                words[wi] = wbuf | hv; wi = wi + 1u32;
+                wbuf = 0u64; wfree = 64u32;
+            } else {
+                let rem = hw - wfree;
+                words[wi] = wbuf | (hv >> u32_pair(rem, 0u32)); wi = wi + 1u32;
+                wfree = 64u32 - rem;
+                wbuf = hv << u32_pair(wfree, 0u32);
+            }
+            let pv = x >> u32_pair(win_trail, 0u32);
+            let pw = 64u32 - win_lead - win_trail;
+            if pw < wfree {
+                wfree = wfree - pw;
+                wbuf = wbuf | (pv << u32_pair(wfree, 0u32));
+            } else if pw == wfree {
+                words[wi] = wbuf | pv; wi = wi + 1u32;
+                wbuf = 0u64; wfree = 64u32;
+            } else {
+                let rem = pw - wfree;
+                words[wi] = wbuf | (pv >> u32_pair(rem, 0u32)); wi = wi + 1u32;
+                wfree = 64u32 - rem;
+                wbuf = pv << u32_pair(wfree, 0u32);
+            }
+        }
+        i = i + 1u32;
+    }
+
+    let bit_len = u32_pair(wi, 0u32) * 64u64 + u32_pair(64u32 - wfree, 0u32);
+    if wfree < 64u32 { words[wi] = wbuf; wi = wi + 1u32; }
+    words[wi] = 0u64;
+    words[wi + 1u32] = 0u64;
+
+    // Single-pass register bit-reader decode + verify + checksum
+    var rt = words[0u32];
+    var rv = words[1u32];
+    var ok = rt == times[0u32] && rv == vbits[0u32];
+    var chk = rt ^ rv;
+
+    var ri = 3u32;
+    var rbuf = words[2u32];
+    var ravail = 64u32;
+    var delta = 0u64;
+    win_lead = 0u32;
+    win_trail = 0u32;
+
+    i = 1u32;
+    while i < 65536u32 {
+        // Read 1 bit for delta == 0 fast-path
+        let b0 = rbuf >> 63u64;
+        if ravail > 1u32 { rbuf = rbuf << 1u64; ravail = ravail - 1u32; }
+        else { rbuf = words[ri]; ri = ri + 1u32; ravail = 64u32; }
+
+        if b0 != 0u64 {
+            let b1 = rbuf >> 63u64;
+            if ravail > 1u32 { rbuf = rbuf << 1u64; ravail = ravail - 1u32; }
+            else { rbuf = words[ri]; ri = ri + 1u32; ravail = 64u32; }
+
+            var fw = 7u32;
+            var half_v = 64u64;
+            var full_v = 128u64;
+            if b1 != 0u64 {
+                let b2 = rbuf >> 63u64;
+                if ravail > 1u32 { rbuf = rbuf << 1u64; ravail = ravail - 1u32; }
+                else { rbuf = words[ri]; ri = ri + 1u32; ravail = 64u32; }
+                if b2 == 0u64 {
+                    fw = 9u32; half_v = 256u64; full_v = 512u64;
+                } else {
+                    let b3 = rbuf >> 63u64;
+                    if ravail > 1u32 { rbuf = rbuf << 1u64; ravail = ravail - 1u32; }
+                    else { rbuf = words[ri]; ri = ri + 1u32; ravail = 64u32; }
+                    if b3 == 0u64 {
+                        fw = 12u32; half_v = 2048u64; full_v = 4096u64;
+                    } else {
+                        fw = 32u32; half_v = 2147483648u64; full_v = 4294967296u64;
+                    }
+                }
+            }
+            var field = 0u64;
+            if fw < ravail {
+                field = rbuf >> u32_pair(64u32 - fw, 0u32);
+                rbuf = rbuf << u32_pair(fw, 0u32);
+                ravail = ravail - fw;
+            } else if fw == ravail {
+                field = rbuf >> u32_pair(64u32 - fw, 0u32);
+                rbuf = words[ri]; ri = ri + 1u32; ravail = 64u32;
+            } else {
+                let rem = fw - ravail;
+                let hi = rbuf >> u32_pair(64u32 - fw, 0u32);
+                let nw = words[ri]; ri = ri + 1u32;
+                field = hi | (nw >> u32_pair(64u32 - rem, 0u32));
+                rbuf = nw << u32_pair(rem, 0u32);
+                ravail = 64u32 - rem;
+            }
+            delta = delta + (if field > half_v { field - full_v } else { field });
+        }
+        rt = rt + delta;
+
+        // Read 1 bit for XOR == 0 fast-path
+        let x0 = rbuf >> 63u64;
+        if ravail > 1u32 { rbuf = rbuf << 1u64; ravail = ravail - 1u32; }
+        else { rbuf = words[ri]; ri = ri + 1u32; ravail = 64u32; }
+
+        if x0 != 0u64 {
+            let x1 = rbuf >> 63u64;
+            if ravail > 1u32 { rbuf = rbuf << 1u64; ravail = ravail - 1u32; }
+            else { rbuf = words[ri]; ri = ri + 1u32; ravail = 64u32; }
+            if x1 != 0u64 {
+                var hdr = 0u64;
+                if 11u32 < ravail {
+                    hdr = rbuf >> 53u64;
+                    rbuf = rbuf << 11u64;
+                    ravail = ravail - 11u32;
+                } else if 11u32 == ravail {
+                    hdr = rbuf >> 53u64;
+                    rbuf = words[ri]; ri = ri + 1u32; ravail = 64u32;
+                } else {
+                    let rem = 11u32 - ravail;
+                    let hi = rbuf >> 53u64;
+                    let nw = words[ri]; ri = ri + 1u32;
+                    hdr = hi | (nw >> u32_pair(64u32 - rem, 0u32));
+                    rbuf = nw << u32_pair(rem, 0u32);
+                    ravail = 64u32 - rem;
+                }
+                win_lead = u32_low(hdr >> 6u64);
+                var ln = u32_low(hdr & 63u64);
+                if ln == 0u32 { ln = 64u32; }
+                win_trail = 64u32 - win_lead - ln;
+            }
+            let mw = 64u32 - win_lead - win_trail;
+            var pay = 0u64;
+            if mw < ravail {
+                pay = rbuf >> u32_pair(64u32 - mw, 0u32);
+                rbuf = rbuf << u32_pair(mw, 0u32);
+                ravail = ravail - mw;
+            } else if mw == ravail {
+                pay = rbuf >> u32_pair(64u32 - mw, 0u32);
+                rbuf = words[ri]; ri = ri + 1u32; ravail = 64u32;
+            } else {
+                let rem = mw - ravail;
+                let hi = rbuf >> u32_pair(64u32 - mw, 0u32);
+                let nw = words[ri]; ri = ri + 1u32;
+                pay = hi | (nw >> u32_pair(64u32 - rem, 0u32));
+                rbuf = nw << u32_pair(rem, 0u32);
+                ravail = 64u32 - rem;
+            }
+            rv = rv ^ (pay << u32_pair(win_trail, 0u32));
+        }
+
+        if rt != times[i] || rv != vbits[i] { ok = false; }
+        chk = chk + (rt ^ rv);
+        i = i + 1u32;
+    }
+
+    if ok { chk ^ (bit_len * 11400714819323198485u64) } else { 0u64 }
+}
+
+// ============================================================================
+// 4. Fannkuch-Redux (N = 8 -> 40,320 permutations)
+// ============================================================================
+fn bench_fannkuch_idiomatic() -> U64 {
+    let n = black_box(8u32);
+    if n > 15u32 { return 0u64; }
+    let order: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let turns: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let perm: Array<U32>  = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    var i = 0u32;
+    while i < n { order[i] = i; i = i + 1u32; }
+
+    var checksum = 0u64;
+    var max_flips = 0u32;
+    var index = 0u64;
+    var running = true;
+
+    while running {
+        i = 0u32;
+        while i < n { perm[i] = order[i]; i = i + 1u32; }
+        var flips = 0u32;
+        var first = perm[0u32];
+        while first != 0u32 {
+            var lo = 0u32;
+            var hi = first;
+            while lo < hi {
+                let t = perm[lo];
+                perm[lo] = perm[hi];
+                perm[hi] = t;
+                lo = lo + 1u32;
+                hi = hi - 1u32;
+            }
+            flips = flips + 1u32;
+            first = perm[0u32];
+        }
+        if (index & 1u64) == 0u64 { checksum = checksum + u32_pair(flips, 0u32); }
+        else { checksum = checksum - u32_pair(flips, 0u32); }
+        if flips > max_flips { max_flips = flips; }
+        index = index + 1u64;
+
+        var done = true;
+        var ii = 1u32;
+        while ii < n {
+            let f = order[0u32];
+            var j = 0u32;
+            while j < ii {
+                order[j] = order[j + 1u32];
+                j = j + 1u32;
+            }
+            order[ii] = f;
+            turns[ii] = turns[ii] + 1u32;
+            if turns[ii] <= ii {
+                done = false;
+                break;
+            }
+            turns[ii] = 0u32;
+            ii = ii + 1u32;
+        }
+        if done { running = false; }
+    }
+    u32_pair(0u32, max_flips) ^ (checksum & 4294967295u64)
+}
+
+fn bench_fannkuch_optimized() -> U64 {
+    let n = black_box(8u32);
+    if n < 3u32 || n > 15u32 { return 0u64; }
+    var order = 0u64;
+    var i = 0u32;
+    while i < n {
+        order = order | (u32_pair(i, 0u32) << u32_pair(i << 2u32, 0u32));
+        i = i + 1u32;
+    }
+    var turns = 0u64;
+    var checksum = 0u64;
+    var max_flips = 0u32;
+    var sign = 0u32;
+    let ones = 18446744073709551615u64;
+    var running = true;
+
+    while running {
+        let f0 = u32_low(order & 15u64);
+        if f0 != 0u32 {
+            var flips = 0u32;
+            if ((order >> u32_pair(f0 << 2u32, 0u32)) & 15u64) == 0u64 {
+                flips = 1u32;
+            } else {
+                var p = order;
+                var k = f0;
+                var flipping = true;
+                while flipping {
+                    if k == 1u32 {
+                        p = (p & 18446744073709551360u64) | ((p & 15u64) << 4u64) | ((p >> 4u64) & 15u64);
+                    } else if k == 2u32 {
+                        p = (p & 18446744073709547760u64) | ((p & 15u64) << 8u64) | ((p >> 8u64) & 15u64);
+                    } else if k == 3u32 {
+                        p = (p & 18446744073709486080u64) |
+                            ((p & 15u64) << 12u64) | ((p & 240u64) << 4u64) |
+                            ((p >> 4u64) & 240u64) | ((p >> 12u64) & 15u64);
+                    } else if k == 4u32 {
+                        p = (p & 18446744073708506880u64) |
+                            ((p & 15u64) << 16u64) | ((p & 240u64) << 8u64) |
+                            ((p >> 8u64) & 240u64) | ((p >> 16u64) & 15u64);
+                    } else if k == 5u32 {
+                        p = (p & 18446744073692774400u64) |
+                            ((p & 15u64) << 20u64) | ((p & 240u64) << 12u64) | ((p & 3840u64) << 4u64) |
+                            ((p >> 4u64) & 3840u64) | ((p >> 12u64) & 240u64) | ((p >> 20u64) & 15u64);
+                    } else if k == 6u32 {
+                        p = (p & 18446744073441177600u64) |
+                            ((p & 15u64) << 24u64) | ((p & 240u64) << 16u64) | ((p & 3840u64) << 8u64) |
+                            ((p >> 8u64) & 3840u64) | ((p >> 16u64) & 240u64) | ((p >> 24u64) & 15u64);
+                    } else if k == 7u32 {
+                        p = (p & 18446744069414584320u64) |
+                            ((p & 15u64) << 28u64) | ((p & 240u64) << 20u64) | ((p & 3840u64) << 12u64) | ((p & 61440u64) << 4u64) |
+                            ((p >> 4u64) & 61440u64) | ((p >> 12u64) & 3840u64) | ((p >> 20u64) & 240u64) | ((p >> 28u64) & 15u64);
+                    } else {
+                        var lo = 0u32;
+                        var hi = k;
+                        while lo < hi {
+                            let sl = u32_pair(lo << 2u32, 0u32);
+                            let sh = u32_pair(hi << 2u32, 0u32);
+                            let diff = ((p >> sl) ^ (p >> sh)) & 15u64;
+                            p = p ^ (diff << sl) ^ (diff << sh);
+                            lo = lo + 1u32;
+                            hi = hi - 1u32;
+                        }
+                    }
+                    flips = flips + 1u32;
+                    k = u32_low(p & 15u64);
+                    if k == 0u32 {
+                        flipping = false;
+                    } else if ((p >> u32_pair(k << 2u32, 0u32)) & 15u64) == 0u64 {
+                        flips = flips + 1u32;
+                        flipping = false;
+                    }
+                }
+            }
+            if sign == 0u32 { checksum = checksum + u32_pair(flips, 0u32); }
+            else { checksum = checksum - u32_pair(flips, 0u32); }
+            if flips > max_flips { max_flips = flips; }
+        }
+        sign = sign ^ 1u32;
+
+        // Fast-path turns[1] == 0 (50% of steps)
+        if ((turns >> 4u64) & 15u64) == 0u64 {
+            order = (order & 18446744073709551360u64) | ((order & 15u64) << 4u64) | ((order >> 4u64) & 15u64);
+            turns = turns | 16u64;
+        } else {
+            // Undo i=1 swap and rotate i=2 (33% of steps)
+            order = (order & 18446744073709551360u64) | ((order & 15u64) << 4u64) | ((order >> 4u64) & 15u64);
+            order = (order & 18446744073709547520u64) | ((order >> 4u64) & 255u64) | ((order & 15u64) << 8u64);
+            turns = turns & 18446744073709551375u64;
+            let t2 = u32_low((turns >> 8u64) & 15u64) + 1u32;
+            if t2 <= 2u32 {
+                turns = (turns & 18446744073709547775u64) | (u32_pair(t2, 0u32) << 8u64);
+            } else {
+                turns = turns & 18446744073709547775u64;
+                var done = true;
+                var ii = 3u32;
+                while ii < n {
+                    let sh = u32_pair(ii << 2u32, 0u32);
+                    let mask = (1u64 << (sh + 4u64)) - 1u64;
+                    let lo = order & mask;
+                    order = (order & (mask ^ ones)) | (lo >> 4u64) | ((lo & 15u64) << sh);
+                    let ti = u32_low((turns >> sh) & 15u64) + 1u32;
+                    if ti <= ii {
+                        turns = (turns & ((15u64 << sh) ^ ones)) | (u32_pair(ti, 0u32) << sh);
+                        done = false;
+                        break;
+                    }
+                    turns = turns & ((15u64 << sh) ^ ones);
+                    ii = ii + 1u32;
+                }
+                if done { running = false; }
+            }
+        }
+    }
+    u32_pair(0u32, max_flips) ^ (checksum & 4294967295u64)
+}
+
+// ============================================================================
+// Harness
+// ============================================================================
+fn run_blake3(
+    w: &Writer, variant: String, opt: Bool,
+    b3_msg: &Array<U8>, b3_pbuf: &Array<U64>,
+    b3_cvs: &Array<U32>, b3_mbuf: &Array<U32>, b3_tmp: &Array<U32>, b3_sched: &Array<U32>
+) -> Unit {
+    let t0 = monotonic_nanos();
+    var chk = black_box(if opt {
+        bench_blake3_optimized(b3_pbuf, b3_cvs, b3_mbuf, b3_tmp, b3_sched)
+    } else {
+        bench_blake3_idiomatic(b3_msg)
+    });
+    let dt = monotonic_nanos() - t0;
+    let batch = bench_calibrate(dt, 15000000u64);
+    var wm = 0u32;
+    while wm < 2u32 {
+        chk = black_box(if opt {
+            bench_blake3_optimized(b3_pbuf, b3_cvs, b3_mbuf, b3_tmp, b3_sched)
+        } else {
+            bench_blake3_idiomatic(b3_msg)
+        });
+        wm = wm + 1u32;
+    }
+    let samples: Array<U64> = [];
+    var s = 0u32;
+    while s < 15u32 {
+        let start = monotonic_nanos();
+        var acc = 0u64;
+        var i = 0u64;
+        while i < batch {
+            acc = black_box(if opt {
+                bench_blake3_optimized(b3_pbuf, b3_cvs, b3_mbuf, b3_tmp, b3_sched)
+            } else {
+                bench_blake3_idiomatic(b3_msg)
+            });
+            i = i + 1u64;
+        }
+        let elapsed = monotonic_nanos() - start;
+        chk = acc;
+        let _ = samples.push(elapsed / batch);
+        s = s + 1u32;
+    }
+    bench_print_result(w, "blake3", variant, chk, batch, &samples);
+}
+
+fn run_bedcov(
+    w: &Writer, variant: String, opt: Bool,
+    bed_starts: &Array<U32>, bed_ends: &Array<U32>, bed_maxes: &Array<U32>,
+    bed_qs: &Array<U32>, bed_qe: &Array<U32>,
+    bed_stx: &Array<U32>, bed_stk: &Array<U32>
+) -> Unit {
+    let t0 = monotonic_nanos();
+    var chk = black_box(if opt {
+        bench_bedcov_optimized(bed_starts, bed_ends, bed_maxes, bed_qs, bed_qe, bed_stx, bed_stk)
+    } else {
+        bench_bedcov_idiomatic(bed_starts, bed_ends, bed_qs, bed_qe)
+    });
+    let dt = monotonic_nanos() - t0;
+    let batch = bench_calibrate(dt, 15000000u64);
+    var wm = 0u32;
+    while wm < 2u32 {
+        chk = black_box(if opt {
+            bench_bedcov_optimized(bed_starts, bed_ends, bed_maxes, bed_qs, bed_qe, bed_stx, bed_stk)
+        } else {
+            bench_bedcov_idiomatic(bed_starts, bed_ends, bed_qs, bed_qe)
+        });
+        wm = wm + 1u32;
+    }
+    let samples: Array<U64> = [];
+    var s = 0u32;
+    while s < 15u32 {
+        let start = monotonic_nanos();
+        var acc = 0u64;
+        var i = 0u64;
+        while i < batch {
+            acc = black_box(if opt {
+                bench_bedcov_optimized(bed_starts, bed_ends, bed_maxes, bed_qs, bed_qe, bed_stx, bed_stk)
+            } else {
+                bench_bedcov_idiomatic(bed_starts, bed_ends, bed_qs, bed_qe)
+            });
+            i = i + 1u64;
+        }
+        let elapsed = monotonic_nanos() - start;
+        chk = acc;
+        let _ = samples.push(elapsed / batch);
+        s = s + 1u32;
+    }
+    bench_print_result(w, "bedcov", variant, chk, batch, &samples);
+}
+
+fn run_gorilla(
+    w: &Writer, variant: String, opt: Bool,
+    gor_times: &Array<U64>, gor_vbits: &Array<U64>, gor_words: &Array<U64>
+) -> Unit {
+    let t0 = monotonic_nanos();
+    var chk = black_box(if opt {
+        bench_gorilla_optimized(gor_times, gor_vbits, gor_words)
+    } else {
+        bench_gorilla_idiomatic(gor_times, gor_vbits)
+    });
+    let dt = monotonic_nanos() - t0;
+    let batch = bench_calibrate(dt, 15000000u64);
+    var wm = 0u32;
+    while wm < 2u32 {
+        chk = black_box(if opt {
+            bench_gorilla_optimized(gor_times, gor_vbits, gor_words)
+        } else {
+            bench_gorilla_idiomatic(gor_times, gor_vbits)
+        });
+        wm = wm + 1u32;
+    }
+    let samples: Array<U64> = [];
+    var s = 0u32;
+    while s < 15u32 {
+        let start = monotonic_nanos();
+        var acc = 0u64;
+        var i = 0u64;
+        while i < batch {
+            acc = black_box(if opt {
+                bench_gorilla_optimized(gor_times, gor_vbits, gor_words)
+            } else {
+                bench_gorilla_idiomatic(gor_times, gor_vbits)
+            });
+            i = i + 1u64;
+        }
+        let elapsed = monotonic_nanos() - start;
+        chk = acc;
+        let _ = samples.push(elapsed / batch);
+        s = s + 1u32;
+    }
+    bench_print_result(w, "gorilla", variant, chk, batch, &samples);
+}
+
+fn run_fannkuch(w: &Writer, variant: String, opt: Bool) -> Unit {
+    let t0 = monotonic_nanos();
+    var chk = black_box(if opt { bench_fannkuch_optimized() } else { bench_fannkuch_idiomatic() });
+    let dt = monotonic_nanos() - t0;
+    let batch = bench_calibrate(dt, 15000000u64);
+    var wm = 0u32;
+    while wm < 2u32 {
+        chk = black_box(if opt { bench_fannkuch_optimized() } else { bench_fannkuch_idiomatic() });
+        wm = wm + 1u32;
+    }
+    let samples: Array<U64> = [];
+    var s = 0u32;
+    while s < 15u32 {
+        let start = monotonic_nanos();
+        var acc = 0u64;
+        var i = 0u64;
+        while i < batch {
+            acc = black_box(if opt { bench_fannkuch_optimized() } else { bench_fannkuch_idiomatic() });
+            i = i + 1u64;
+        }
+        let elapsed = monotonic_nanos() - start;
+        chk = acc;
+        let _ = samples.push(elapsed / batch);
+        s = s + 1u32;
+    }
+    bench_print_result(w, "fannkuch_redux", variant, chk, batch, &samples);
+}
+
+pub fn main() -> I32 {
+    let w = Writer::stdout();
+
+    let b3_msg: Array<U8> = [];
+    let b3_pbuf: Array<U64> = [];
+    blake3_init(&b3_msg, &b3_pbuf);
+    let b3_cvs: Array<U32> = [];  let _ = buffer_append_zero_words(&b3_cvs, 2048u32);
+    let b3_mbuf: Array<U32> = []; let _ = buffer_append_zero_words(&b3_mbuf, 128u32);
+    let b3_tmp: Array<U32> = [];  let _ = buffer_append_zero_words(&b3_tmp, 64u32);
+    let b3_sched: Array<U32> = [
+         0u32,  1u32,  2u32,  3u32,  4u32,  5u32,  6u32,  7u32,  8u32,  9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32,
+         2u32,  6u32,  3u32, 10u32,  7u32,  0u32,  4u32, 13u32,  1u32, 11u32, 12u32,  5u32,  9u32, 14u32, 15u32,  8u32,
+         3u32,  4u32, 10u32, 12u32, 13u32,  2u32,  7u32, 14u32,  6u32,  5u32,  9u32,  0u32, 11u32, 15u32,  8u32,  1u32,
+        10u32,  7u32, 12u32,  9u32, 14u32,  3u32, 13u32, 15u32,  4u32,  0u32, 11u32,  2u32,  5u32,  8u32,  1u32,  6u32,
+        12u32, 13u32,  9u32, 11u32, 15u32, 10u32, 14u32,  8u32,  7u32,  2u32,  5u32,  3u32,  0u32,  1u32,  6u32,  4u32,
+         9u32, 14u32, 11u32,  5u32,  8u32, 12u32, 15u32,  1u32, 13u32,  3u32,  0u32, 10u32,  2u32,  6u32,  4u32,  7u32,
+        11u32, 15u32,  5u32,  0u32,  1u32,  9u32,  8u32,  6u32, 14u32, 10u32,  2u32, 12u32,  3u32,  4u32,  7u32, 13u32
+    ];
+
+    let bed_starts: Array<U32> = [];
+    let bed_ends: Array<U32> = [];
+    let bed_qs: Array<U32> = [];
+    let bed_qe: Array<U32> = [];
+    bedcov_init(&bed_starts, &bed_ends, &bed_qs, &bed_qe);
+    let bed_maxes: Array<U32> = []; let _ = buffer_append_zero_words(&bed_maxes, 32768u32);
+    let bed_stx: Array<U32> = [];   let _ = buffer_append_zero_words(&bed_stx, 32u32);
+    let bed_stk: Array<U32> = [];   let _ = buffer_append_zero_words(&bed_stk, 32u32);
+
+    let gor_times: Array<U64> = [];
+    let gor_vbits: Array<U64> = [];
+    gorilla_init(&gor_times, &gor_vbits);
+    let gor_words: Array<U64> = []; let _ = buffer_append_zero_u64s(&gor_words, 131080u32);
+
+    run_blake3(&w, "idiomatic", false, &b3_msg, &b3_pbuf, &b3_cvs, &b3_mbuf, &b3_tmp, &b3_sched);
+    run_blake3(&w, "optimized", true,  &b3_msg, &b3_pbuf, &b3_cvs, &b3_mbuf, &b3_tmp, &b3_sched);
+    run_bedcov(&w, "idiomatic", false, &bed_starts, &bed_ends, &bed_maxes, &bed_qs, &bed_qe, &bed_stx, &bed_stk);
+    run_bedcov(&w, "optimized", true,  &bed_starts, &bed_ends, &bed_maxes, &bed_qs, &bed_qe, &bed_stx, &bed_stk);
+    run_gorilla(&w, "idiomatic", false, &gor_times, &gor_vbits, &gor_words);
+    run_gorilla(&w, "optimized", true,  &gor_times, &gor_vbits, &gor_words);
+    run_fannkuch(&w, "idiomatic", false);
+    run_fannkuch(&w, "optimized", true);
+    0
+}
