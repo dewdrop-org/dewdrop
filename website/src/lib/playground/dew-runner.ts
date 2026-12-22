@@ -36,12 +36,6 @@ interface ViewRecord {
   gen: number;
 }
 
-interface RefRecord {
-  slot: number;
-  gen: number;
-  index: number;
-}
-
 export interface ExecutionResult {
   exitCode: number;
   returnValue: number | bigint | null;
@@ -52,6 +46,8 @@ export interface ExecutionResult {
 }
 
 const MAX_SCRATCH_SLOTS = 256;
+const SCRATCH_BITS = 8;
+const SCRATCH_MASK = (1 << SCRATCH_BITS) - 1;
 const MAX_ARENA_SLOTS = 256;
 const ARENA_HANDLE = 0x80000000;
 const MAX_RECUR_DEPTH = 256;
@@ -76,7 +72,11 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
   let callPermits = 0;
   let nextHandle = 1n;
   const views = new Map<bigint, ViewRecord>();
-  const refs = new Map<bigint, RefRecord>();
+
+  function slotIdentity(slot: ScratchSlot, index: number): bigint {
+    const hi = (((slot.gen << SCRATCH_BITS) | (index & SCRATCH_MASK)) >>> 0);
+    return BigInt(hi) << 32n;
+  }
 
   function allocSlot(kind: ScratchSlot['kind'], initialWords = 0): number {
     if (scratchTop >= MAX_SCRATCH_SLOTS) {
@@ -139,13 +139,28 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
   }
 
   function resolveRef(handle: bigint): { slot: ScratchSlot; index: number } {
-    const rec = refs.get(handle);
-    if (!rec) throw new DewRuntimeTrap('invalid element reference handle');
-    const slot = slots[rec.slot];
-    if (!slot || !slot.live || slot.gen !== rec.gen) {
+    const u = BigInt.asUintN(64, handle);
+    const identity = Number(u >> 32n);
+    const idx = Number(u & 0xffffffffn);
+    if (identity === 0xffffffff || idx === 0xffffffff) {
+      throw new DewRuntimeTrap('dangling &T handle');
+    }
+    if ((idx & ARENA_HANDLE) !== 0) {
+      const aIdx = identity & SCRATCH_MASK;
+      const gen = identity >>> SCRATCH_BITS;
+      const slot = arenaSlots[aIdx];
+      if (!slot || !slot.live || slot.gen !== gen) {
+        throw new DewRuntimeTrap('dangling &T arena handle');
+      }
+      return { slot, index: (idx & ~ARENA_HANDLE) >>> 0 };
+    }
+    const slotId = identity & SCRATCH_MASK;
+    const gen = identity >>> SCRATCH_BITS;
+    const slot = slots[slotId];
+    if (!slot || !slot.live || slotId >= scratchTop || slot.gen !== gen) {
       throw new DewRuntimeTrap('dangling &T handle (generation mismatch)');
     }
-    return { slot, index: rec.index };
+    return { slot, index: idx >>> 0 };
   }
 
   function read32(slot: ScratchSlot, index: number): number {
@@ -370,17 +385,45 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
     view_push: (h: bigint, val: number) => push32(resolveView(h), val),
     view_push64: (h: bigint, val: bigint) => push64(resolveView(h), val),
     array_ref: (id: number, idx: number, width: number = 1) => {
-      const s = getLiveSlot(id);
+      const rawId = id >>> 0;
+      const s = getLiveSlot(rawId);
       const i = idx >>> 0;
       const w = width >>> 0;
-      if (s.kind === 'object' || (w === 2 && s.kind === 'array_u8')) {
+      if (w === 0) {
+        if ((rawId & ARENA_HANDLE) !== 0) {
+          if (i > s.words.length || i >= ARENA_HANDLE) {
+            throw new DewRuntimeTrap(`reference index ${i} out of bounds (len ${s.words.length})`);
+          }
+          const aIdx = rawId & ~ARENA_HANDLE;
+          return slotIdentity(s, aIdx) | BigInt((i | ARENA_HANDLE) >>> 0);
+        }
+        if (s.kind === 'array_u8') {
+          throw new DewRuntimeTrap('invalid array reference target');
+        }
+        if (i > s.words.length || i >= ARENA_HANDLE) {
+          throw new DewRuntimeTrap(`reference index ${i} out of bounds (len ${s.words.length})`);
+        }
+        return slotIdentity(s, rawId) | BigInt(i);
+      }
+      if ((w & ARENA_HANDLE) !== 0) {
+        const words = (w & ~ARENA_HANDLE) >>> 0;
+        if ((rawId & ARENA_HANDLE) !== 0 || s.kind !== 'array' || words === 0) {
+          throw new DewRuntimeTrap('invalid array reference target');
+        }
+        const off = i * words;
+        if (off >= s.words.length || words > s.words.length - off || off >= ARENA_HANDLE) {
+          throw new DewRuntimeTrap(`reference index ${i} out of bounds`);
+        }
+        return slotIdentity(s, rawId) | BigInt(off);
+      }
+      if ((rawId & ARENA_HANDLE) !== 0 || s.kind === 'object' || (w !== 1 && w !== 2) || (w === 2 && s.kind === 'array_u8')) {
         throw new DewRuntimeTrap('invalid array reference target');
       }
       const len = s.kind === 'array_u8' ? s.bytes.length : (w === 2 ? s.words.length >>> 1 : s.words.length);
-      if (i >= len) throw new DewRuntimeTrap(`reference index ${i} out of bounds (len ${len})`);
-      const h = nextHandle++;
-      refs.set(h, { slot: id, gen: s.gen, index: i });
-      return h;
+      if (i >= len || i >= ARENA_HANDLE) {
+        throw new DewRuntimeTrap(`reference index ${i} out of bounds (len ${len})`);
+      }
+      return slotIdentity(s, rawId) | BigInt(i);
     },
     ref_get: (h: bigint) => {
       const { slot, index } = resolveRef(h);
