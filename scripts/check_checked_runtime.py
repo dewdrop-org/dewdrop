@@ -20,7 +20,7 @@ from self_host_matrix import native_host_arch
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "fixtures"
 LINUX_PROBES = ("self-host-native.dew", "growable-arrays.dew")
-BYTE_PROBES = ("checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew", "checked/general_arrays_and_structs.dew", "checked/ref_hoist_soundness.dew", "checked/copy_elision.dew", "checked/ro_agg_copy_elision.dew")
+BYTE_PROBES = ("checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew", "checked/general_arrays_and_structs.dew", "checked/ref_hoist_soundness.dew", "checked/copy_elision.dew", "checked/ro_agg_copy_elision.dew", "checked/borrow_fold_rt_guard.dew")
 GENERAL_ARRAYS_PROBE = "checked/general_arrays_and_structs.dew"
 REF_HOIST_PROBE = "checked/ref_hoist_soundness.dew"
 COPY_ELISION_PROBE = "checked/copy_elision.dew"
