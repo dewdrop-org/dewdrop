@@ -2205,6 +2205,301 @@ async function testFormalProofSyntaxLsp() {
   }
 }
 
+async function testPhase6LeanProofInfoviewLsp() {
+  const { computeProofInfoview, cacheProofNotesFromStderr, createLanguageService } = await import('../server/lsp.mjs');
+  const leanSrc = [
+    'spec enum ListSpec<T> {',
+    '    Nil',
+    '    Cons(T, Seq<T>)',
+    '}',
+    '',
+    'spec fn sum_nat(a: MathNat, b: MathNat) -> MathNat {',
+    '    a + b',
+    '}',
+    '',
+    'theorem add_step(x: U32, m: Map<MathNat, Set<MathInt>>) {',
+    '    requires x <= 10u32',
+    '    have h1: x + 1u32 <= 11u32 by linear',
+    '    have h2: x * x >= 0u32 by ring',
+    '    have h3: (x & x) == x by bitvec',
+    '    have h4: x == x by simp',
+    '    calc {',
+    '        x + 1u32 == 1u32 + x by linear',
+    '    }',
+    '    prove x + 1u32 <= 11u32 by linear',
+    '    prove forall(i: MathNat in 0..4, i >= 0)',
+    '    prove exists(k: MathInt, k >= 0)',
+    '    witness 0',
+    '    obtain(w, hw) = h1',
+    '    prove old(x) == x',
+    '}',
+    '',
+  ].join('\n');
+
+  // Direct unit check for computeProofInfoview (works independent of Wasm rebuild).
+  const iv = computeProofInfoview(leanSrc, 18);
+  assert.equal(iv.found, true);
+  assert.equal(iv.isProofLine, true);
+  assert.equal(iv.declaration, 'theorem add_step');
+  assert.equal(iv.goal, 'x + 1u32 <= 11u32');
+  assert.equal(iv.tactic, 'linear');
+  assert.ok(iv.hypotheses.some((h) => h.includes('x <= 10u32')), `expected requires hyp, got ${JSON.stringify(iv.hypotheses)}`);
+  assert.ok(iv.hypotheses.some((h) => h.startsWith('h1 : x + 1u32 <= 11u32')), `expected have h1 hyp, got ${JSON.stringify(iv.hypotheses)}`);
+  assert.ok(iv.markdown.includes('**Dewdrop Proof State** (`theorem add_step`)'));
+  assert.ok(iv.markdown.includes('⊢ x + 1u32 <= 11u32  (by linear)'));
+
+  // Regression: byte/char literals `b'}'`, `b'{'`, `b'"'` must not corrupt brace depth or string state.
+  const charLitSrc = [
+    'theorem char_brace_ok(c: U8) {',
+    '    requires c == b\'}\' || c == b\'{\' || c == b\'"\'',
+    '    let q = \'"\'',
+    '    let y = x + 1u32;',
+    '    prove c != 0u8',
+    '}',
+  ].join('\n');
+  const ivChar = computeProofInfoview(charLitSrc, 4);
+  assert.equal(ivChar.found, true);
+  assert.equal(ivChar.isProofLine, true);
+  assert.equal(ivChar.declaration, 'theorem char_brace_ok');
+  assert.equal(ivChar.hypotheses.length, 1);
+  // Regression: non-proof statement inside theorem has isProofLine === false and goal === null.
+  const ivLet = computeProofInfoview(charLitSrc, 3);
+  assert.equal(ivLet.found, true);
+  assert.equal(ivLet.isProofLine, false);
+  assert.equal(ivLet.goal, null);
+  assert.equal(ivLet.declaration, 'theorem char_brace_ok');
+
+  // Regression: `} else {` hypothesis scoping & `} theorem second(...) {` declaration reset.
+  const branchAndResetSrc = [
+    'theorem first(x: U32) {',
+    '    requires x > 0u32',
+    '    if x > 5u32 {',
+    '        have h_then: x > 5u32 by linear',
+    '    } else {',
+    '        have h_else: x <= 5u32 by linear',
+    '        prove x <= 5u32',
+    '    }',
+    '    prove x > 0u32',
+    '} theorem second(y: U32) {',
+    '    prove y == y',
+    '}',
+  ].join('\n');
+  const ivElse = computeProofInfoview(branchAndResetSrc, 6);
+  assert.ok(!ivElse.hypotheses.some((h) => h.startsWith('h_then')), `h_then leaked across } else {: ${JSON.stringify(ivElse.hypotheses)}`);
+  assert.ok(ivElse.hypotheses.some((h) => h.startsWith('h_else')));
+  const ivAfterIf = computeProofInfoview(branchAndResetSrc, 8);
+  assert.ok(!ivAfterIf.hypotheses.some((h) => h.startsWith('h_else')));
+  assert.equal(ivAfterIf.hypotheses.length, 1);
+  const ivSecond = computeProofInfoview(branchAndResetSrc, 10);
+  assert.equal(ivSecond.declaration, 'theorem second');
+  assert.deepEqual(ivSecond.hypotheses, []);
+
+  // Regression: `/* ... */` block comments between `prove` and `by linear`, trailing `;` on `returns(...)`,
+  // multi-line `returns(\n ...)`, and multi-line `have h1:\n ...`.
+  const multilineSrc = [
+    'fn clamped(x: U32) -> U32 {',
+    '    returns(r => r >= 0u32);',
+    '    returns(',
+    '        r => r <= 10u32',
+    '    );',
+    '    x',
+    '}',
+    'theorem ml_proof(x: U32) {',
+    '    have h1:',
+    '        x + 1u32 > x',
+    '        by linear',
+    '    prove x + 1u32 > x',
+    '    /* block',
+    '       comment */',
+    '    by linear',
+    '}',
+  ].join('\n');
+  const ivRetSemi = computeProofInfoview(multilineSrc, 1);
+  assert.equal(ivRetSemi.goal, 'r => r >= 0u32');
+  const ivRetMl = computeProofInfoview(multilineSrc, 2);
+  assert.equal(ivRetMl.goal, 'r => r <= 10u32');
+  const ivHaveMl = computeProofInfoview(multilineSrc, 8);
+  assert.equal(ivHaveMl.goal, 'x + 1u32 > x');
+  assert.equal(ivHaveMl.tactic, 'linear');
+  const ivProveComment = computeProofInfoview(multilineSrc, 11);
+  assert.equal(ivProveComment.goal, 'x + 1u32 > x');
+  assert.equal(ivProveComment.tactic, 'linear');
+  assert.ok(ivProveComment.hypotheses.some((h) => h.startsWith('h1 : x + 1u32 > x')), `expected multiline have h1, got ${JSON.stringify(ivProveComment.hypotheses)}`);
+  const ivByComment = computeProofInfoview(multilineSrc, 14);
+  assert.equal(ivByComment.goal, 'x + 1u32 > x');
+  assert.equal(ivByComment.tactic, 'linear');
+
+  // Regression: cacheProofNotesFromStderr URI keying (no basename collision), Windows drive paths, clearing on empty stderr.
+  {
+    const cache = new Map();
+    const uriA = pathToFileURL('/virtual/projA/proofs.dew').href;
+    const uriB = pathToFileURL('/virtual/projB/proofs.dew').href;
+    const mapA = new Map([['proofs.dew', uriA]]);
+    const mapB = new Map([['proofs.dew', uriB]]);
+    cacheProofNotesFromStderr(cache, 'proofs.dew:5:2: [FAILED] goal state: x > 0', mapA, '/virtual/projA');
+    assert.ok(cache.has(uriA));
+    assert.ok(!cache.has(uriB), 'projA notes must not collide with projB');
+    assert.ok(!cache.has('proofs.dew'), 'cache must never store bare basename keys');
+    // Clearing on empty stderr for uriA removes stale notes.
+    cacheProofNotesFromStderr(cache, '', mapA, '/virtual/projA');
+    assert.ok(!cache.has(uriA), 'empty stderr must clear cached notes for batch URIs');
+    // Subdirectory mapping & Windows drive prefix parsing.
+    const uriSub = pathToFileURL('/virtual/projA/sub/proofs.dew').href;
+    const mapSub = new Map([['sub/proofs.dew', uriSub]]);
+    cacheProofNotesFromStderr(cache, 'sub/proofs.dew:3: [UNDECIDED] trace: timeout', mapSub, '/virtual/projA');
+    assert.ok(cache.get(uriSub)?.has(2));
+    // Windows drive prefix test.
+    const winMap = new Map([['win/proofs.dew', 'file:///C:/repo/win/proofs.dew']]);
+    cacheProofNotesFromStderr(cache, 'C:\\repo\\win\\proofs.dew:7:1: [FAILED] cex: x=0', winMap, 'C:\\repo');
+    assert.ok(cache.get('file:///C:/repo/win/proofs.dew')?.has(6));
+    // Ensure projB didn't get polluted.
+    cacheProofNotesFromStderr(cache, '', mapB, '/virtual/projB');
+    assert.ok(cache.get(uriSub)?.has(2), 'clearing projB must not clear projA/sub');
+  }
+
+  // Regression: handleCodeLens ignores `theorem` inside `/* ... */` and computes exact name columns.
+  {
+    const stubDew = {
+      file_signature_hash: () => 1,
+      analyze_diagnostics_file: () => [],
+      query_code_lenses: () => [],
+    };
+    const svc = createLanguageService(stubDew, () => {});
+    const tmpCl = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-cl-'));
+    try {
+      const clPath = path.join(tmpCl, 'cl_test.dew');
+      const clUri = pathToFileURL(clPath).href;
+      const clSrc = [
+        '/* multi-line comment',
+        'theorem fake_in_comment() {}',
+        '*/',
+        'local theorem cal() {}',
+        'theorem rem() {}',
+      ].join('\n');
+      fs.writeFileSync(clPath, clSrc, 'utf8');
+      svc.handleMessage({ method: 'textDocument/didOpen', params: { textDocument: { uri: clUri, version: 1, text: clSrc } } });
+      const lenses = svc.handleMessage({ method: 'textDocument/codeLens', params: { textDocument: { uri: clUri } } });
+      assert.equal(lenses.length, 2, `expected only 2 real theorem lenses, got ${JSON.stringify(lenses)}`);
+      assert.equal(lenses[0].command.arguments[1], 'cal');
+      assert.equal(lenses[0].range.start.line, 3);
+      assert.equal(lenses[0].range.start.character, 14);
+      assert.equal(lenses[0].range.end.character, 17);
+      assert.equal(lenses[1].command.arguments[1], 'rem');
+      assert.equal(lenses[1].range.start.line, 4);
+      assert.equal(lenses[1].range.start.character, 8);
+      assert.equal(lenses[1].range.end.character, 11);
+    } finally {
+      fs.rmSync(tmpCl, { recursive: true, force: true });
+    }
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-lean-infoview-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'dew.json'), '{}\n', 'utf8');
+    const mainPath = path.join(tmpDir, 'lean_proofs.dew');
+    const uri = pathToFileURL(mainPath).href;
+    fs.writeFileSync(mainPath, leanSrc, 'utf8');
+
+    const child = spawn(process.execPath, [SERVER_PATH], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, DEW_LANGUAGE_SERVICE: MODULE_PATH },
+    });
+    const client = new LspTestClient(child);
+    try {
+      await client.request('initialize', {
+        processId: process.pid,
+        rootUri: pathToFileURL(tmpDir).href,
+        capabilities: {},
+      });
+      client.notify('initialized', {});
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri, languageId: 'dew', version: 1, text: leanSrc },
+      });
+
+      const diags = await client.waitForDiagnostics(uri);
+      assert.deepEqual(
+        diags,
+        [],
+        `expected zero diagnostics for Phase 1-6 proof constructs, got ${JSON.stringify(diags)}`,
+      );
+
+      // Hover on `prove x + 1u32 <= 11u32 by linear` returns Lean-style Dewdrop Proof State.
+      const hoverProve = await client.request('textDocument/hover', {
+        textDocument: { uri },
+        position: { line: 18, character: 6 },
+      });
+      const hoverText = String(hoverProve?.contents?.value || '');
+      assert.ok(hoverText.includes('**Dewdrop Proof State**'), `expected Proof State header in hover, got ${hoverText}`);
+      assert.ok(hoverText.includes('h1 : x + 1u32 <= 11u32'), `expected active hypothesis h1 in hover, got ${hoverText}`);
+      assert.ok(hoverText.includes('⊢ x + 1u32 <= 11u32'), `expected turnstile goal in hover, got ${hoverText}`);
+
+      // Custom request `dewdrop/proofGoal` returns structured proof state.
+      const goalResp = await client.request('dewdrop/proofGoal', {
+        textDocument: { uri },
+        position: { line: 18, character: 6 },
+      });
+      assert.equal(goalResp.found, true);
+      assert.equal(goalResp.declaration, 'theorem add_step');
+      assert.equal(goalResp.goal, 'x + 1u32 <= 11u32');
+      assert.equal(goalResp.tactic, 'linear');
+      assert.ok(Array.isArray(goalResp.hypotheses) && goalResp.hypotheses.length >= 2);
+      assert.ok(goalResp.markdown.includes('**Dewdrop Proof State**'));
+
+      // CodeLens emits "Run Proof" on `theorem add_step`.
+      const lenses = await client.request('textDocument/codeLens', {
+        textDocument: { uri },
+      });
+      const thmLens = lenses.find((l) => l.range.start.line === 9 && l.command?.title === 'Run Proof');
+      assert.ok(
+        thmLens && thmLens.command.command === 'dewdrop.proveProject',
+        `expected 'Run Proof' CodeLens for theorem declaration, got ${JSON.stringify(lenses)}`,
+      );
+
+      // Hover on proof math types returns clean built-in type docs.
+      for (const [label, line, character] of [
+        ['Seq', 2, 13],
+        ['MathNat', 5, 20],
+        ['Map', 9, 28],
+        ['Set', 9, 41],
+        ['MathInt', 9, 46],
+      ]) {
+        const hv = await client.request('textDocument/hover', {
+          textDocument: { uri },
+          position: { line, character },
+        });
+        assert.ok(
+          hv && String(hv.contents?.value || '').includes(`type ${label}`),
+          `expected hover for proof math type '${label}', got ${JSON.stringify(hv)}`,
+        );
+      }
+
+      // Regression: `ctx.obtain(a, b)` must not be hijacked as a proof `obtain` destructuring in analyzer.dew.
+      const obtainPath = path.join(tmpDir, 'obtain_method.dew');
+      const obtainUri = pathToFileURL(obtainPath).href;
+      const obtainSrc = [
+        'struct Ctx { v: U32 }',
+        'fn Ctx::obtain(self: Ctx, a: U32, b: U32) -> U32 { self.v + a + b }',
+        'fn caller(ctx: Ctx) -> U32 {',
+        '    ctx.obtain(1u32, 2u32)',
+        '}',
+      ].join('\n');
+      fs.writeFileSync(obtainPath, obtainSrc, 'utf8');
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: obtainUri, languageId: 'dew', version: 1, text: obtainSrc },
+      });
+      const obtainDiags = await client.waitForDiagnostics(obtainUri);
+      assert.deepEqual(obtainDiags, [], `expected zero diagnostics for ctx.obtain(a, b), got ${JSON.stringify(obtainDiags)}`);
+
+      await client.request('shutdown');
+      client.notify('exit');
+    } finally {
+      child.kill();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run just language-service first.`);
   await testDirectWasmModule();
@@ -2220,6 +2515,7 @@ async function main() {
   await testUnaryRefTypesLsp();
   await testStrViewAndLocalKeywordLsp();
   await testFormalProofSyntaxLsp();
+  await testPhase6LeanProofInfoviewLsp();
   console.log('DEW LANGUAGE SERVICE TESTS PASSED');
 }
 

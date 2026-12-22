@@ -1378,21 +1378,99 @@ fn peval_host_prefix(
     peval_host_prefix_to(module, tape, param_vals, af, out_vals)
 }
 
-// Evaluate a proof_side mini-tape concretely using the ONE shared `eval_semantics.dew` core,
-// reusing `env`'s decompressed tape cache across BMC sweeps.
-fn peval_mini_with_host_env(
+local fn peval_is_int_or_bool_ty(ty: U32) -> Bool {
+    returns(ok => !ok || ty <= TY_ISIZE32)
+    ty == TY_BOOL || ty == TY_U8 || ty == TY_I8 || ty == TY_U16 || ty == TY_I16 ||
+        ty == TY_U32 || ty == TY_I32 || ty == TY_USIZE32 || ty == TY_ISIZE32 ||
+        ty == TY_U64 || ty == TY_I64 || ty == TY_USIZE64 || ty == TY_ISIZE64
+}
+
+local fn peval_is_unsigned_quant_ty(ty: U32) -> Bool {
+    returns(ok => !ok || ty <= TY_USIZE32)
+    ty == TY_BOOL || ty == TY_U8 || ty == TY_U16 || ty == TY_U32 ||
+        ty == TY_USIZE32 || ty == TY_U64 || ty == TY_USIZE64
+}
+
+local fn peval_is_signed_quant_ty(ty: U32) -> Bool {
+    returns(ok => !ok || ty <= TY_ISIZE32)
+    ty == TY_I8 || ty == TY_I16 || ty == TY_I32 ||
+        ty == TY_ISIZE32 || ty == TY_I64 || ty == TY_ISIZE64
+}
+
+// Return true iff mini-tape operand `enc` is a pure scalar expression over `OP_CONST`
+// and entry-state `OP_PARAM`/`OP_PARAM_U8` (no calls, loads, host rows, or return binders).
+local recursive fn peval_mini_is_entry_pure_scalar(
+    pside: Words,
+    mbase_mlen: U64,
+    enc: U32,
+    depth: U32
+) -> Bool {
+    decreases depth
+    if depth == 0u32 { return false; }
+    if (enc & PSIDE_PARAM_TAG) != 0u32 {
+        return (enc & PSIDE_VAL_MASK) < 32u32;
+    }
+    if (enc & PSIDE_LOCAL_TAG) == 0u32 { return false; }
+    let mbase = u32_low(mbase_mlen);
+    let mlen = u32_high(mbase_mlen);
+    let plen = pside.length;
+    if mbase > plen || mlen > plen - mbase { return false; }
+    let off = enc & PSIDE_VAL_MASK;
+    if off > mlen || mlen - off < TAPE_STRIDE || (off % TAPE_STRIDE) != 0u32 { return false; }
+    let op = pside[mbase + off];
+    let a = pside[mbase + off + 1u32];
+    let b = pside[mbase + off + 2u32];
+    let c = pside[mbase + off + 3u32];
+    let ty = pside[mbase + off + 6u32];
+    if !peval_is_int_or_bool_ty(ty) { return false; }
+    if op == OP_CONST { return true; }
+    if op == OP_PARAM || op == OP_PARAM_U8 {
+        return a < 32u32;
+    }
+    if op == OP_ALIAS || op == OP_REBRAND || op == OP_BOOL_PROOF ||
+        op == OP_U32_FROM_U8 || op == OP_I64_EXTEND_I32_U || op == OP_I64_EXTEND_I32_S ||
+        op == OP_U32_LOW || op == OP_I32_WRAP_I64 || op == OP_U32_HIGH ||
+        op == OP_I32_EQZ || op == OP_I64_EQZ {
+        return peval_mini_is_entry_pure_scalar(pside, mbase_mlen, a, depth - 1u32);
+    }
+    if op == OP_SELECT {
+        return peval_mini_is_entry_pure_scalar(pside, mbase_mlen, a, depth - 1u32) &&
+            peval_mini_is_entry_pure_scalar(pside, mbase_mlen, b, depth - 1u32) &&
+            peval_mini_is_entry_pure_scalar(pside, mbase_mlen, c, depth - 1u32);
+    }
+    let is_bin = op == OP_I32_ADD || op == OP_I64_ADD || op == OP_I32_SUB || op == OP_I64_SUB ||
+        op == OP_I32_MUL || op == OP_I64_MUL || op == OP_I32_DIV_U || op == OP_I64_DIV_U ||
+        op == OP_I32_DIV_S || op == OP_I64_DIV_S || op == OP_I32_REM_U || op == OP_I64_REM_U ||
+        op == OP_I32_REM_S || op == OP_I64_REM_S || op == OP_I32_AND || op == OP_I64_AND ||
+        op == OP_I32_ANDNOT || op == OP_I64_ANDNOT || op == OP_I32_OR || op == OP_I64_OR ||
+        op == OP_I32_XOR || op == OP_I64_XOR || op == OP_I32_SHL || op == OP_I64_SHL ||
+        op == OP_I32_SHR_U || op == OP_I64_SHR_U || op == OP_I32_SHR_S || op == OP_I64_SHR_S ||
+        op == OP_U8_SHR_IMM || op == OP_U32_PAIR ||
+        (op >= OP_I32_EQ && op <= OP_I32_GE_U) || (op >= OP_I64_EQ && op <= OP_I64_GE_U);
+    if is_bin {
+        return peval_mini_is_entry_pure_scalar(pside, mbase_mlen, a, depth - 1u32) &&
+            peval_mini_is_entry_pure_scalar(pside, mbase_mlen, b, depth - 1u32);
+    }
+    false
+}
+
+// Evaluate a slice `[mbase .. mbase + mlen)` of a proof_side mini-tape with root `cond`.
+// `slice_info = [mbase, mlen, cond, q_depth, fuel]`. On return, `slice_info[4]` holds remaining fuel.
+local recursive fn peval_mini_slice_body(
     module: Words,
     pside: Words,
-    rec_fuel: U64,
+    slice_info: Words,
     param_vals: Words,
     host_vals: Words,
     env: PevalEnv
 ) -> U64 {
-    let rec = u32_low(rec_fuel);
-    let fuel = u32_high(rec_fuel);
-    let cond = pside[rec + 4];
-    let mlen = pside[rec + 6];
-    let mbase = rec + PSIDE_REC_STRIDE;
+    if slice_info.length < 5u32 { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+    prove slice_info.length >= 5u32;
+    let mbase = slice_info[0];
+    let mlen = slice_info[1];
+    let cond = slice_info[2];
+    let q_depth = slice_info[3];
+    let fuel = slice_info[4];
     let mrows = (mlen / TAPE_STRIDE) + 1;
     let lvals: Array<U32> = [];
     append_zero_words(&lvals, mrows << 1);
@@ -1404,8 +1482,6 @@ fn peval_mini_with_host_env(
     let st_hi: Array<U32> = [];
     let obj_meta = env.obj_meta;
     let obj_data = env.obj_data;
-    reset_words(obj_meta, 0);
-    reset_words(obj_data, 0);
     let pa: Array<U32> = [0, 0];
     let pb: Array<U32> = [0, 0];
 
@@ -1423,11 +1499,13 @@ fn peval_mini_with_host_env(
     }
 
     var off = 0u32;
-    var steps = 0u32;
     let step_limit = if fuel == 0 { PEVAL_DEFAULT_FUEL } else { fuel };
     prove step_limit >= 1u32
-    while off + TAPE_STRIDE <= mlen && steps < step_limit {
-        steps = steps + 1;
+    var rem_fuel = step_limit;
+    slice_info[4] = rem_fuel;
+    while off + TAPE_STRIDE <= mlen && rem_fuel > 0u32 {
+        rem_fuel = rem_fuel - 1u32;
+        slice_info[4] = rem_fuel;
         let ridx = off / TAPE_STRIDE;
         let li = ridx << 1;
         let op = pside[mbase + off];
@@ -1436,6 +1514,9 @@ fn peval_mini_with_host_env(
         let c = pside[mbase + off + 3];
         let ty = pside[mbase + off + 6];
 
+        if op >= OP_MATH_FIRST && op <= OP_MATH_LAST {
+            return u32_pair(PEVAL_UNSUPPORTED, 0u32);
+        }
         if op == OP_CONST {
             lvals[li] = a; lvals[li + 1] = b;
         } else if op == OP_PARAM || op == OP_PARAM_U8 {
@@ -1667,15 +1748,19 @@ fn peval_mini_with_host_env(
             if !peval_expand_call_args(module, callee, &call_args, &exp_args) {
                 return u32_pair(PEVAL_UNSUPPORTED, 0u32);
             }
-            let rem_fuel = if step_limit > steps { step_limit - steps } else { 1u32 };
+            if rem_fuel == 0u32 {
+                return u32_pair(PEVAL_UNSUPPORTED, 0u32);
+            }
             peval_run_fn_env(module, u32_pair(callee, rem_fuel), &exp_args, env, &call_res);
             if call_res[0] != PEVAL_OK {
                 return u32_pair(call_res[0], 0u32);
             }
-            if call_res[3] > step_limit - steps {
+            if call_res[3] > rem_fuel {
+                slice_info[4] = 0u32;
                 return u32_pair(PEVAL_FUEL, 0u32);
             }
-            steps = steps + call_res[3];
+            rem_fuel = rem_fuel - call_res[3];
+            slice_info[4] = rem_fuel;
             lvals[li] = call_res[1];
             lvals[li + 1] = call_res[2];
         } else if op == OP_U32_FROM_U8 {
@@ -1692,7 +1777,100 @@ fn peval_mini_with_host_env(
             lvals[li] = pa[0];
             lvals[li + 1] = pa[1];
         } else if op == OP_PROOF_BEGIN {
-            return u32_pair(PEVAL_UNSUPPORTED, 0u32);
+            if b != 0u32 || !peval_mini_is_entry_pure_scalar(pside, u32_pair(mbase, mlen), a, 16u32) {
+                return u32_pair(PEVAL_UNSUPPORTED, 0u32);
+            }
+            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) {
+                return u32_pair(PEVAL_UNSUPPORTED, 0u32);
+            }
+            lvals[li] = pa[0];
+            lvals[li + 1] = pa[1];
+        } else if op == OP_PROOF_FORALL || op == OP_PROOF_EXISTS {
+            let is_forall = op == OP_PROOF_FORALL;
+            let q_ord = pside[mbase + off + 4u32];
+            let elem_ty = pside[mbase + off + 5u32];
+            let q_is_u = peval_is_unsigned_quant_ty(elem_ty);
+            let q_is_s = peval_is_signed_quant_ty(elem_ty);
+            if q_depth >= 3u32 || (!q_is_u && !q_is_s) ||
+                q_ord < PSIDE_QUANT_ORD_BASE || q_ord >= PSIDE_RET_BINDER_ORD {
+                return u32_pair(PEVAL_UNSUPPORTED, 0u32);
+            }
+            let ek = eval_kind_from_ty(elem_ty);
+            let sign64 = 0x8000_0000_0000_0000u64;
+            var dom_lo = 0u64;
+            var dom_cnt = 0u64;
+            var dom_signed = false;
+            var dom_ok = false;
+            if a == 0u32 && b == 0u32 {
+                if elem_ty == TY_BOOL { dom_lo = 0u64; dom_cnt = 2u64; dom_ok = true; }
+                else if elem_ty == TY_U8 { dom_lo = 0u64; dom_cnt = 256u64; dom_ok = true; }
+                else if elem_ty == TY_I8 { dom_lo = sign64 - 128u64; dom_cnt = 256u64; dom_signed = true; dom_ok = true; }
+            } else if a != 0u32 && b != 0u32 {
+                if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) ||
+                    !peval_resolve_mini_val(b, &lvals, param_vals, host_vals, &pb) {
+                    return u32_pair(PEVAL_UNSUPPORTED, 0u32);
+                }
+                if q_is_u {
+                    let lo_u = eval_mask_int(ek, u32_pair(pa[0], pa[1]));
+                    let hi_u = eval_mask_int(ek, u32_pair(pb[0], pb[1]));
+                    if lo_u >= hi_u { dom_lo = 0u64; dom_cnt = 0u64; dom_ok = true; }
+                    else if hi_u - lo_u <= 256u64 { dom_lo = lo_u; dom_cnt = hi_u - lo_u; dom_ok = true; }
+                } else {
+                    let lo_s = eval_sign_extend_64(ek, u32_pair(pa[0], pa[1])) ^ sign64;
+                    let hi_s = eval_sign_extend_64(ek, u32_pair(pb[0], pb[1])) ^ sign64;
+                    if lo_s >= hi_s { dom_lo = 0u64; dom_cnt = 0u64; dom_signed = true; dom_ok = true; }
+                    else if hi_s - lo_s <= 256u64 { dom_lo = lo_s; dom_cnt = hi_s - lo_s; dom_signed = true; dom_ok = true; }
+                }
+            }
+            if !dom_ok || dom_cnt > 256u64 {
+                return u32_pair(PEVAL_UNSUPPORTED, 0u32);
+            }
+            var q_res = if is_forall { 1u32 } else { 0u32 };
+            if dom_cnt > 0u64 {
+                let q_params: Array<U32> = [];
+                let need_p = (q_ord + 1u32) << 1;
+                let base_p = if param_vals.length > need_p { param_vals.length } else { need_p };
+                var pi = 0u32;
+                while pi < base_p {
+                    if pi < param_vals.length { q_params.push(param_vals[pi]); }
+                    else { q_params.push(0u32); }
+                    pi = pi + 1u32;
+                }
+                let sub_slice: Array<U32> = [mbase, off, c, q_depth + 1u32, 256u32];
+                var cur_v = dom_lo;
+                var rem = dom_cnt;
+                while rem > 0u64 {
+                    if rem_fuel == 0u32 {
+                        return u32_pair(PEVAL_UNSUPPORTED, 0u32);
+                    }
+                    let raw_q = if dom_signed { eval_mask_int(ek, cur_v ^ sign64) } else { eval_mask_int(ek, cur_v) };
+                    q_params[q_ord << 1] = u32_low(raw_q);
+                    q_params[(q_ord << 1) + 1u32] = u32_high(raw_q);
+                    let child_cap = if rem_fuel > 256u32 { 256u32 } else { rem_fuel };
+                    sub_slice[4] = child_cap;
+                    let q_om = obj_meta.length;
+                    let q_od = obj_data.length;
+                    let sr = peval_mini_slice_body(module, pside, &sub_slice, &q_params, host_vals, env);
+                    reset_words(obj_meta, q_om);
+                    reset_words(obj_data, q_od);
+                    let child_rem = sub_slice[4];
+                    let used_raw = if child_cap > child_rem { child_cap - child_rem } else { 0u32 };
+                    let used = if used_raw == 0u32 { 1u32 } else { used_raw };
+                    rem_fuel = if used >= rem_fuel { 0u32 } else { rem_fuel - used };
+                    slice_info[4] = rem_fuel;
+                    let st = u32_low(sr);
+                    if st != PEVAL_OK {
+                        return u32_pair(st, 0u32);
+                    }
+                    let sv = u32_high(sr);
+                    if is_forall && sv == 0u32 { q_res = 0u32; break; }
+                    if !is_forall && sv != 0u32 { q_res = 1u32; break; }
+                    cur_v = cur_v + 1u64;
+                    rem = rem - 1u64;
+                }
+            }
+            lvals[li] = q_res;
+            lvals[li + 1] = 0u32;
         } else if op == OP_I64_EXTEND_I32_S {
             if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
             let ext = eval_sign_extend_64(3u32, u32_pair(pa[0], 0));
@@ -1736,6 +1914,48 @@ fn peval_mini_with_host_env(
         return u32_pair(PEVAL_UNSUPPORTED, 0u32);
     }
     u32_pair(PEVAL_OK, pa[0])
+}
+
+// Evaluate a mini-tape slice with guaranteed `obj_meta`/`obj_data` rollback on every return path.
+local fn peval_mini_slice_env(
+    module: Words,
+    pside: Words,
+    slice_info: Words,
+    param_vals: Words,
+    host_vals: Words,
+    env: PevalEnv
+) -> U64 {
+    if slice_info.length < 5u32 { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+    prove slice_info.length >= 5u32;
+    let saved_om = env.obj_meta.length;
+    let saved_od = env.obj_data.length;
+    let r = peval_mini_slice_body(module, pside, slice_info, param_vals, host_vals, env);
+    reset_words(env.obj_meta, saved_om);
+    reset_words(env.obj_data, saved_od);
+    r
+}
+
+// Evaluate a proof_side mini-tape concretely using the ONE shared `eval_semantics.dew` core,
+// reusing `env`'s decompressed tape cache across BMC sweeps.
+fn peval_mini_with_host_env(
+    module: Words,
+    pside: Words,
+    rec_fuel: U64,
+    param_vals: Words,
+    host_vals: Words,
+    env: PevalEnv
+) -> U64 {
+    let rec = u32_low(rec_fuel);
+    let fuel = u32_high(rec_fuel);
+    if rec > pside.length || pside.length - rec < PSIDE_REC_STRIDE { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+    prove rec <= pside.length;
+    let cond = pside[rec + 4];
+    let mlen = pside[rec + 6];
+    let mbase = rec + PSIDE_REC_STRIDE;
+    reset_words(env.obj_meta, 0);
+    reset_words(env.obj_data, 0);
+    let slice_info: Array<U32> = [mbase, mlen, cond, 0u32, fuel];
+    peval_mini_slice_env(module, pside, &slice_info, param_vals, host_vals, env)
 }
 
 fn peval_mini_with_host(
