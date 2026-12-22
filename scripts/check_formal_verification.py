@@ -3695,7 +3695,515 @@ export fn main() -> U32 {
     ex = run([str(out_bin)], check=False)
     if ex.returncode != 0:
         raise RuntimeError(f"Adversarial TCB proof_check test failed with exit {ex.returncode}:\n{ex.stderr}")
-    print("  [ok] adversarial TCB forged-proof-tape tests passed (160/160 valid & forged tapes across all 20 PCHK_ERR_* codes verified)")
+
+    harness_p4 = tmp / "tcb_forged_phase4.dew"
+    harness_p4.write_text(
+        """
+type Words = &Array<U32>
+
+fn module_info(m: Words) -> U32 { m[0] + m[1] }
+fn compiler_phase(tag: U32) -> U32 { let _ = tag; 0 }
+fn pure_instruction(op: U32) -> Bool { let _ = op; false }
+fn packed_mem_op(op: U32) -> Bool { let _ = op; false }
+fn native_effect_op(op: U32) -> Bool { let _ = op; false }
+
+fn eval_kind_from_ty(ty: U32) -> U32 {
+    if ty == TY_BOOL { return 1u32; }
+    if ty == TY_U8 { return 2u32; }
+    if ty == TY_I32 || ty == TY_ISIZE32 { return 3u32; }
+    if ty == TY_U32 || ty == TY_USIZE32 { return 4u32; }
+    if ty == TY_I64 || ty == TY_ISIZE64 { return 5u32; }
+    if ty == TY_U64 || ty == TY_USIZE64 { return 6u32; }
+    if ty == TY_F32 { return 10u32; }
+    if ty == TY_F64 { return 11u32; }
+    if ty == TY_I8 { return 13u32; }
+    if ty == TY_I16 { return 14u32; }
+    if ty == TY_U16 { return 15u32; }
+    0u32
+}
+
+fn mk_fact(ft: &Array<U32>, k: U32, tgt: U32, aux: U32, lo: U32, hi: U32) -> U32 {
+    let id = ft.length / PFACT_REC_STRIDE;
+    ft.push(k); ft.push(tgt); ft.push(aux); ft.push(lo); ft.push(hi); ft.push(0u32);
+    id
+}
+
+fn push_step(pt: &Array<U32>, op: U32, dst: U32, a1: U32, a2: U32) -> Unit {
+    pt.push(op); pt.push(dst); pt.push(a1); pt.push(a2);
+}
+
+fn push_row(t: &Array<U32>, op: U32, a: U32, b: U32, ty: U32) -> U32 {
+    let r = t.length;
+    t.push(op); t.push(a); t.push(b); t.push(0u32); t.push(0u32); t.push(0u32); t.push(ty);
+    r
+}
+
+fn mk_quant_tape(t: &Array<U32>) -> Unit {
+    // r7=const 0, r14=const 10, r21=param 60 (quant), r28=param 0 (host), r35=const 5, r42=param 56 (skolem)
+    let _ = push_row(t, 0u32, 0u32, 0u32, 0u32);
+    let _ = push_row(t, OP_CONST, 0u32, 0u32, TY_U32);
+    let _ = push_row(t, OP_CONST, 10u32, 0u32, TY_U32);
+    let _ = push_row(t, OP_PARAM, 60u32, 0u32, TY_U32);
+    let _ = push_row(t, OP_PARAM, 0u32, 0u32, TY_U32);
+    let _ = push_row(t, OP_CONST, 5u32, 0u32, TY_U32);
+    let _ = push_row(t, OP_PARAM, 56u32, 0u32, TY_U32);
+}
+
+fn mk_arr_push_tape(t: &Array<U32>) -> Unit {
+    // r7=param 0 (arr), r14=arg(r7), r21=LEN(r14), r28=const 9, r35=arg(r7), r42=PUSH32(r35), r49=arg(r7), r56=LEN(r49)
+    let _ = push_row(t, 0u32, 0u32, 0u32, 0u32);
+    let _ = push_row(t, OP_PARAM, 0u32, 0u32, TY_ARRAY_BASE + 1u32);
+    let _ = push_row(t, OP_ARG_LINK, 7u32, 0u32, 0u32);
+    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 14u32, TY_U32);
+    let _ = push_row(t, OP_CONST, 9u32, 0u32, TY_U32);
+    let _ = push_row(t, OP_ARG_LINK, 7u32, 0u32, 0u32);
+    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_PUSH32, 35u32, TY_UNIT);
+    let _ = push_row(t, OP_ARG_LINK, 7u32, 0u32, 0u32);
+    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 49u32, TY_U32);
+}
+
+fn mk_arr_call_tape(t: &Array<U32>) -> Unit {
+    // r7=param 0 (arr), r14=arg(r7), r21=LEN(r14), r28=OP_CALL(0), r35=arg(r7), r42=LEN(r35)
+    let _ = push_row(t, 0u32, 0u32, 0u32, 0u32);
+    let _ = push_row(t, OP_PARAM, 0u32, 0u32, TY_ARRAY_BASE + 1u32);
+    let _ = push_row(t, OP_ARG_LINK, 7u32, 0u32, 0u32);
+    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 14u32, TY_U32);
+    let _ = push_row(t, OP_CALL, 0u32, 0u32, TY_UNIT);
+    let _ = push_row(t, OP_ARG_LINK, 7u32, 0u32, 0u32);
+    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 35u32, TY_U32);
+}
+
+fn mk_arr_trunc_tape(t: &Array<U32>) -> Unit {
+    // r7=param 0 (arr), r14=arg(r7), r21=LEN(r14), r28=arg(r7), r35=TRUNCATE(r28), r42=arg(r7), r49=LEN(r42)
+    let _ = push_row(t, 0u32, 0u32, 0u32, 0u32);
+    let _ = push_row(t, OP_PARAM, 0u32, 0u32, TY_ARRAY_BASE + 1u32);
+    let _ = push_row(t, OP_ARG_LINK, 7u32, 0u32, 0u32);
+    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 14u32, TY_U32);
+    let _ = push_row(t, OP_ARG_LINK, 7u32, 0u32, 0u32);
+    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, 28u32, TY_UNIT);
+    let _ = push_row(t, OP_ARG_LINK, 7u32, 0u32, 0u32);
+    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 42u32, TY_U32);
+}
+
+// 1. Valid PF_FORALL_INTRO + PF_FORALL_INST (bounded AND unbounded)
+fn run_p4_valid_forall_intro_inst(qt: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0u32, 0u32, U32_MAX);
+    let f_fa_b = mk_fact(&ft, PFACT_QUANT_FORALL, 7u32, 14u32, f_body, TY_U32);
+    let f_c5 = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 5u32, 5u32);
+    let f_rng = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 0u32, 9u32);
+    let f_inst_b = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 0u32, U32_MAX);
+    let f_fa_u = mk_fact(&ft, PFACT_QUANT_FORALL, 0u32, 0u32, f_body, TY_U32);
+    let f_inst_u = mk_fact(&ft, PFACT_UINTERVAL, 28u32, 0u32, 0u32, U32_MAX);
+    push_step(&pt, PF_ASSUME_PRE, f_body, U32_MAX, U32_MAX);
+    push_step(&pt, PF_FORALL_INTRO, f_fa_b, U32_MAX, f_body);
+    push_step(&pt, PF_CONST, f_c5, 35u32, U32_MAX);
+    push_step(&pt, PF_WEAKEN, f_rng, f_c5, U32_MAX);
+    push_step(&pt, PF_FORALL_INST, f_inst_b, f_fa_b, f_rng);
+    push_step(&pt, PF_FORALL_INTRO, f_fa_u, U32_MAX, f_body);
+    push_step(&pt, PF_FORALL_INST, f_inst_u, f_fa_u, U32_MAX);
+    push_step(&pt, PF_DISCHARGE, 0u32, f_inst_b, U32_MAX);
+    push_step(&pt, PF_DISCHARGE, 1u32, f_inst_u, U32_MAX);
+    if !proof_check_tape(&pt, &ft, 2u32, qt, err) { return 11u32; }
+    if err[0] != PCHK_OK { return 12u32; }
+    0u32
+}
+
+// 2. Forged PF_FORALL_INTRO with K_EXT body fact -> PCHK_ERR_BAD_QUANT
+fn run_p4_forged_forall_intro_kext_body(qt: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0u32, 0u32, 100u32);
+    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, 7u32, 14u32, f_body, TY_U32);
+    // Tightened PF_ASSUME_PRE without POB_REQUIRES produces a valid K_EXT fact (not K_CORE).
+    push_step(&pt, PF_ASSUME_PRE, f_body, U32_MAX, U32_MAX);
+    push_step(&pt, PF_FORALL_INTRO, f_fa, U32_MAX, f_body);
+    if proof_check_tape(&pt, &ft, 0u32, qt, err) { return 13u32; }
+    if err[0] != PCHK_ERR_BAD_QUANT { return 14u32; }
+    0u32
+}
+
+// 3. Forged PF_FORALL_INTRO over non-quantifier OP_PARAM(0) -> PCHK_ERR_BAD_QUANT
+fn run_p4_forged_forall_intro_non_quant_param(qt: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 28u32, 0u32, 0u32, U32_MAX);
+    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, 7u32, 14u32, f_body, TY_U32);
+    push_step(&pt, PF_ASSUME_PRE, f_body, U32_MAX, U32_MAX);
+    push_step(&pt, PF_FORALL_INTRO, f_fa, U32_MAX, f_body);
+    if proof_check_tape(&pt, &ft, 0u32, qt, err) { return 15u32; }
+    if err[0] != PCHK_ERR_BAD_QUANT { return 16u32; }
+    0u32
+}
+
+// 4. Forged PF_FORALL_INST out-of-range witness -> PCHK_ERR_BAD_QUANT
+fn run_p4_forged_forall_inst_oob(qt: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0u32, 0u32, U32_MAX);
+    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, 7u32, 14u32, f_body, TY_U32);
+    let f_c10 = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0u32, 10u32, 10u32);
+    let f_inst = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0u32, 0u32, U32_MAX);
+    push_step(&pt, PF_ASSUME_PRE, f_body, U32_MAX, U32_MAX);
+    push_step(&pt, PF_FORALL_INTRO, f_fa, U32_MAX, f_body);
+    push_step(&pt, PF_CONST, f_c10, 14u32, U32_MAX);
+    push_step(&pt, PF_FORALL_INST, f_inst, f_fa, f_c10);
+    if proof_check_tape(&pt, &ft, 0u32, qt, err) { return 17u32; }
+    if err[0] != PCHK_ERR_BAD_QUANT { return 18u32; }
+    0u32
+}
+
+// 5. Forged PF_FORALL_INST strengthening body bounds -> PCHK_ERR_BAD_QUANT
+fn run_p4_forged_forall_inst_strengthen(qt: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0u32, 0u32, U32_MAX);
+    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, 7u32, 14u32, f_body, TY_U32);
+    let f_c5 = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 5u32, 5u32);
+    let f_rng = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 0u32, 9u32);
+    let f_inst = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 0u32, 50u32);
+    push_step(&pt, PF_ASSUME_PRE, f_body, U32_MAX, U32_MAX);
+    push_step(&pt, PF_FORALL_INTRO, f_fa, U32_MAX, f_body);
+    push_step(&pt, PF_CONST, f_c5, 35u32, U32_MAX);
+    push_step(&pt, PF_WEAKEN, f_rng, f_c5, U32_MAX);
+    push_step(&pt, PF_FORALL_INST, f_inst, f_fa, f_rng);
+    if proof_check_tape(&pt, &ft, 0u32, qt, err) { return 19u32; }
+    if err[0] != PCHK_ERR_BAD_QUANT { return 20u32; }
+    0u32
+}
+
+// 6. Valid PF_EXISTS_INTRO + PF_EXISTS_ELIM into Skolem OP_PARAM(56)
+fn run_p4_valid_exists_intro_elim(qt: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_w = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 5u32, 5u32);
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 0u32, 9u32);
+    let f_ex = mk_fact(&ft, PFACT_QUANT_EXISTS, 7u32, 14u32, f_body, TY_U32);
+    let f_sk = mk_fact(&ft, PFACT_UINTERVAL, 42u32, 0u32, 0u32, 9u32);
+    push_step(&pt, PF_CONST, f_w, 35u32, U32_MAX);
+    push_step(&pt, PF_WEAKEN, f_body, f_w, U32_MAX);
+    push_step(&pt, PF_EXISTS_INTRO, f_ex, f_w, f_body);
+    push_step(&pt, PF_EXISTS_ELIM, f_sk, f_ex, U32_MAX);
+    push_step(&pt, PF_DISCHARGE, 0u32, f_sk, U32_MAX);
+    if !proof_check_tape(&pt, &ft, 1u32, qt, err) { return 21u32; }
+    if err[0] != PCHK_OK { return 22u32; }
+    0u32
+}
+
+// 7. Forged PF_EXISTS_INTRO mismatched witness rows between a1 and a2 -> PCHK_ERR_BAD_QUANT
+fn run_p4_forged_exists_intro_mismatch(qt: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_w = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 5u32, 5u32);
+    let f_other = mk_fact(&ft, PFACT_UINTERVAL, 28u32, 0u32, 0u32, U32_MAX);
+    let f_ex = mk_fact(&ft, PFACT_QUANT_EXISTS, 7u32, 14u32, f_other, TY_U32);
+    push_step(&pt, PF_CONST, f_w, 35u32, U32_MAX);
+    push_step(&pt, PF_ASSUME_PRE, f_other, U32_MAX, U32_MAX);
+    push_step(&pt, PF_EXISTS_INTRO, f_ex, f_w, f_other);
+    if proof_check_tape(&pt, &ft, 0u32, qt, err) { return 23u32; }
+    if err[0] != PCHK_ERR_BAD_QUANT { return 24u32; }
+    0u32
+}
+
+// 8. Forged PF_EXISTS_ELIM targeting non-Skolem OP_PARAM(0) -> PCHK_ERR_BAD_QUANT
+fn run_p4_forged_exists_elim_non_skolem(qt: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_w = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 5u32, 5u32);
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 0u32, 9u32);
+    let f_ex = mk_fact(&ft, PFACT_QUANT_EXISTS, 7u32, 14u32, f_body, TY_U32);
+    let f_bad_sk = mk_fact(&ft, PFACT_UINTERVAL, 28u32, 0u32, 0u32, 9u32);
+    push_step(&pt, PF_CONST, f_w, 35u32, U32_MAX);
+    push_step(&pt, PF_WEAKEN, f_body, f_w, U32_MAX);
+    push_step(&pt, PF_EXISTS_INTRO, f_ex, f_w, f_body);
+    push_step(&pt, PF_EXISTS_ELIM, f_bad_sk, f_ex, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, qt, err) { return 25u32; }
+    if err[0] != PCHK_ERR_BAD_QUANT { return 26u32; }
+    0u32
+}
+
+// 9. Valid PF_OLD_SNAP (scalar OP_PARAM identity AND entry SVC_ARRAY_LEN32 with exact 1 push)
+fn run_p4_valid_old_snap(qt: Words, ap: Words, err: Words) -> U32 {
+    let ft0: Array<U32> = [];
+    let pt0: Array<U32> = [];
+    let f_s = mk_fact(&ft0, PFACT_OLD_SNAP, 28u32, 28u32, 0u32, 0u32);
+    push_step(&pt0, PF_OLD_SNAP, f_s, U32_MAX, U32_MAX);
+    push_step(&pt0, PF_DISCHARGE, 0u32, f_s, U32_MAX);
+    if !proof_check_tape(&pt0, &ft0, 1u32, qt, err) || err[0] != PCHK_OK { return 27u32; }
+
+    let ft1: Array<U32> = [];
+    let pt1: Array<U32> = [];
+    let f_a = mk_fact(&ft1, PFACT_OLD_SNAP, 56u32, 21u32, 1u32, 1u32);
+    push_step(&pt1, PF_OLD_SNAP, f_a, U32_MAX, U32_MAX);
+    push_step(&pt1, PF_DISCHARGE, 0u32, f_a, U32_MAX);
+    if !proof_check_tape(&pt1, &ft1, 1u32, ap, err) || err[0] != PCHK_OK { return 28u32; }
+    0u32
+}
+
+// 10. Forged PF_OLD_SNAP claiming 0 delta after SVC_ARRAY_PUSH32 -> PCHK_ERR_BAD_OLD_SNAP
+fn run_p4_forged_old_snap_zero_after_push(ap: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_a = mk_fact(&ft, PFACT_OLD_SNAP, 56u32, 21u32, 0u32, 0u32);
+    push_step(&pt, PF_OLD_SNAP, f_a, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, ap, err) { return 29u32; }
+    if err[0] != PCHK_ERR_BAD_OLD_SNAP { return 30u32; }
+    0u32
+}
+
+// 11. Forged PF_OLD_SNAP with intervening OP_CALL / SVC_ARRAY_TRUNCATE -> PCHK_ERR_BAD_OLD_SNAP
+fn run_p4_forged_old_snap_call_and_trunc(ac: Words, at: Words, err: Words) -> U32 {
+    let ft0: Array<U32> = [];
+    let pt0: Array<U32> = [];
+    let f0 = mk_fact(&ft0, PFACT_OLD_SNAP, 42u32, 21u32, 0u32, 0u32);
+    push_step(&pt0, PF_OLD_SNAP, f0, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt0, &ft0, 0u32, ac, err) || err[0] != PCHK_ERR_BAD_OLD_SNAP { return 31u32; }
+
+    let ft1: Array<U32> = [];
+    let pt1: Array<U32> = [];
+    let f1 = mk_fact(&ft1, PFACT_OLD_SNAP, 49u32, 21u32, 0u32, 0u32);
+    push_step(&pt1, PF_OLD_SNAP, f1, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt1, &ft1, 0u32, at, err) || err[0] != PCHK_ERR_BAD_OLD_SNAP { return 32u32; }
+    0u32
+}
+
+// 12. Forged PF_OLD_SNAP with min_delta > max_delta (PCHK_ERR_MALFORMED_FACT) OR non-entry entry_row (PCHK_ERR_BAD_OLD_SNAP)
+fn run_p4_forged_old_snap_bad_bounds_and_nonentry(ap: Words, err: Words) -> U32 {
+    let ft0: Array<U32> = [];
+    let pt0: Array<U32> = [];
+    let f0 = mk_fact(&ft0, PFACT_OLD_SNAP, 56u32, 21u32, 2u32, 1u32);
+    push_step(&pt0, PF_OLD_SNAP, f0, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt0, &ft0, 0u32, ap, err) || err[0] != PCHK_ERR_MALFORMED_FACT { return 33u32; }
+
+    let ft1: Array<U32> = [];
+    let pt1: Array<U32> = [];
+    let f1 = mk_fact(&ft1, PFACT_OLD_SNAP, 56u32, 56u32, 0u32, 0u32);
+    push_step(&pt1, PF_OLD_SNAP, f1, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt1, &ft1, 0u32, ap, err) || err[0] != PCHK_ERR_BAD_OLD_SNAP { return 34u32; }
+    0u32
+}
+
+fn mk_fact_fl(ft: &Array<U32>, k: U32, tgt: U32, aux: U32, lo: U32, hi: U32, fl: U32) -> U32 {
+    let id = ft.length / PFACT_REC_STRIDE;
+    ft.push(k); ft.push(tgt); ft.push(aux); ft.push(lo); ft.push(hi); ft.push(fl);
+    id
+}
+
+fn push_branch(t: &Array<U32>, cond: U32, yes_blk: U32, no_blk: U32) -> U32 {
+    let r = t.length;
+    t.push(OP_BRANCH); t.push(cond); t.push(yes_blk); t.push(0u32); t.push(0u32); t.push(0u32); t.push(no_blk);
+    r
+}
+
+// 13. Forged PF_BRANCH_REFINE on quantifier OP_PARAM(60) -> PF_FORALL_INTRO
+fn run_p4_forged_branch_refine_q_forall(err: Words) -> U32 {
+    let bt: Array<U32> = [];
+    let _ = push_row(&bt, 0u32, 0u32, 0u32, 0u32);
+    let _ = push_row(&bt, OP_CONST, 0u32, 0u32, TY_U32);
+    let _ = push_row(&bt, OP_CONST, 10u32, 0u32, TY_U32);
+    let _ = push_row(&bt, OP_PARAM, 60u32, 0u32, TY_U32);
+    let _ = push_row(&bt, OP_I32_LT_U, 21u32, 14u32, TY_BOOL);
+    let _ = push_branch(&bt, 28u32, 42u32, 49u32);
+    let _ = push_row(&bt, OP_BLOCK, 0u32, 0u32, 0u32);
+    let _ = push_row(&bt, OP_BLOCK, 0u32, 0u32, 0u32);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_br = mk_fact_fl(&ft, PFACT_UINTERVAL, 21u32, 0u32, 0u32, 9u32, PFACT_SCOPE_ROW);
+    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, 7u32, 14u32, f_br, TY_U32);
+    push_step(&pt, PF_BRANCH_REFINE, f_br, U32_MAX, 35u32 | U32_SIGN_BIT);
+    push_step(&pt, PF_FORALL_INTRO, f_fa, U32_MAX, f_br);
+    if proof_check_tape(&pt, &ft, 0u32, &bt, err) { return 35u32; }
+    if err[0] != PCHK_ERR_BAD_BRANCH && err[0] != PCHK_ERR_BAD_QUANT { return 36u32; }
+    0u32
+}
+
+// 14. Forged PFACT_SCOPE_ROW PF_FORALL_INTRO
+fn run_p4_forged_scoped_forall_intro(qt: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0u32, 0u32, U32_MAX);
+    let f_fa = mk_fact_fl(&ft, PFACT_QUANT_FORALL, 7u32, 14u32, f_body, TY_U32, PFACT_SCOPE_ROW);
+    push_step(&pt, PF_ASSUME_PRE, f_body, U32_MAX, U32_MAX);
+    push_step(&pt, PF_FORALL_INTRO, f_fa, U32_MAX, f_body);
+    if proof_check_tape(&pt, &ft, 0u32, qt, err) { return 37u32; }
+    if err[0] != PCHK_ERR_BAD_QUANT && err[0] != PCHK_ERR_MALFORMED_FACT { return 38u32; }
+    0u32
+}
+
+// 15. Forged duplicate PF_EXISTS_ELIM reusing OP_PARAM(56) for two distinct PFACT_QUANT_EXISTS
+fn run_p4_forged_dup_skolem_elim(qt: Words, err: Words) -> U32 {
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_w = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 5u32, 5u32);
+    let f_b1 = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 0u32, 9u32);
+    let f_ex1 = mk_fact(&ft, PFACT_QUANT_EXISTS, 7u32, 14u32, f_b1, TY_U32);
+    let f_b2 = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 0u32, U32_MAX);
+    let f_ex2 = mk_fact(&ft, PFACT_QUANT_EXISTS, 7u32, 14u32, f_b2, TY_U32);
+    let f_sk1 = mk_fact(&ft, PFACT_UINTERVAL, 42u32, 0u32, 0u32, 9u32);
+    let f_sk2 = mk_fact(&ft, PFACT_UINTERVAL, 42u32, 0u32, 0u32, U32_MAX);
+    push_step(&pt, PF_CONST, f_w, 35u32, U32_MAX);
+    push_step(&pt, PF_WEAKEN, f_b1, f_w, U32_MAX);
+    push_step(&pt, PF_EXISTS_INTRO, f_ex1, f_w, f_b1);
+    push_step(&pt, PF_WEAKEN, f_b2, f_w, U32_MAX);
+    push_step(&pt, PF_EXISTS_INTRO, f_ex2, f_w, f_b2);
+    push_step(&pt, PF_EXISTS_ELIM, f_sk1, f_ex1, U32_MAX);
+    push_step(&pt, PF_EXISTS_ELIM, f_sk2, f_ex2, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, qt, err) { return 39u32; }
+    if err[0] != PCHK_ERR_BAD_QUANT { return 40u32; }
+    0u32
+}
+
+// 16. Forged PF_OLD_SNAP across aliasing param push (xs, ys with PUSH32(ys))
+fn run_p4_forged_old_cross_param_alias(err: Words) -> U32 {
+    let xt: Array<U32> = [];
+    let _ = push_row(&xt, 0u32, 0u32, 0u32, 0u32);
+    let _ = push_row(&xt, OP_PARAM, 0u32, 0u32, TY_ARRAY_BASE + 1u32);
+    let _ = push_row(&xt, OP_PARAM, 1u32, 0u32, TY_ARRAY_BASE + 1u32);
+    let _ = push_row(&xt, OP_ARG_LINK, 7u32, 0u32, 0u32);
+    let _ = push_row(&xt, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 21u32, TY_U32);
+    let _ = push_row(&xt, OP_ARG_LINK, 14u32, 0u32, 0u32);
+    let _ = push_row(&xt, OP_RUNTIME_CALL, SVC_ARRAY_PUSH32, 35u32, TY_UNIT);
+    let _ = push_row(&xt, OP_ARG_LINK, 7u32, 0u32, 0u32);
+    let _ = push_row(&xt, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 49u32, TY_U32);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_a = mk_fact(&ft, PFACT_OLD_SNAP, 56u32, 28u32, 0u32, 0u32);
+    push_step(&pt, PF_OLD_SNAP, f_a, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, &xt, err) { return 41u32; }
+    if err[0] != PCHK_ERR_BAD_OLD_SNAP { return 42u32; }
+    0u32
+}
+
+// 17. Forged PF_OLD_SNAP across OP_PHI(xs, xs) push alias
+fn run_p4_forged_old_phi_alias(err: Words) -> U32 {
+    let pt_t: Array<U32> = [];
+    let _ = push_row(&pt_t, 0u32, 0u32, 0u32, 0u32);
+    let _ = push_row(&pt_t, OP_PARAM, 0u32, 0u32, TY_ARRAY_BASE + 1u32);
+    let _ = push_row(&pt_t, OP_ARG_LINK, 7u32, 0u32, 0u32);
+    let _ = push_row(&pt_t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 14u32, TY_U32);
+    let _ = push_row(&pt_t, OP_PHI, 7u32, 7u32, TY_ARRAY_BASE + 1u32);
+    let _ = push_row(&pt_t, OP_ARG_LINK, 28u32, 0u32, 0u32);
+    let _ = push_row(&pt_t, OP_RUNTIME_CALL, SVC_ARRAY_PUSH32, 35u32, TY_UNIT);
+    let _ = push_row(&pt_t, OP_ARG_LINK, 7u32, 0u32, 0u32);
+    let _ = push_row(&pt_t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 49u32, TY_U32);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_a = mk_fact(&ft, PFACT_OLD_SNAP, 56u32, 21u32, 0u32, 0u32);
+    push_step(&pt, PF_OLD_SNAP, f_a, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, &pt_t, err) { return 43u32; }
+    if err[0] != PCHK_ERR_BAD_OLD_SNAP { return 44u32; }
+    0u32
+}
+
+// 18. Forged PF_FORALL_INST passing K_CORE PFACT_SINTERVAL witness for unsigned TY_U32
+fn run_p4_forged_forall_inst_signed_on_u32(err: Words) -> U32 {
+    let st: Array<U32> = [];
+    let _ = push_row(&st, 0u32, 0u32, 0u32, 0u32);
+    let _ = push_row(&st, OP_CONST, 0u32, 0u32, TY_U32);
+    let _ = push_row(&st, OP_CONST, 10u32, 0u32, TY_U32);
+    let _ = push_row(&st, OP_PARAM, 60u32, 0u32, TY_U32);
+    let _ = push_row(&st, OP_PARAM, 0u32, 0u32, TY_I32);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0u32, 0u32, U32_MAX);
+    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, 7u32, 14u32, f_body, TY_U32);
+    let f_srng = mk_fact(&ft, PFACT_SINTERVAL, 28u32, 0u32, U32_SIGN_BIT, 0x7FFF_FFFFu32);
+    let f_inst = mk_fact(&ft, PFACT_UINTERVAL, 28u32, 0u32, 0u32, U32_MAX);
+    push_step(&pt, PF_ASSUME_PRE, f_body, U32_MAX, U32_MAX);
+    push_step(&pt, PF_FORALL_INTRO, f_fa, U32_MAX, f_body);
+    push_step(&pt, PF_ASSUME_PRE, f_srng, U32_MAX, U32_MAX);
+    push_step(&pt, PF_FORALL_INST, f_inst, f_fa, f_srng);
+    if proof_check_tape(&pt, &ft, 0u32, &st, err) { return 45u32; }
+    if err[0] != PCHK_ERR_BAD_QUANT { return 46u32; }
+    0u32
+}
+
+// 19. Forged Mode 2 PF_EXISTS_ELIM with empty range (lo >= hi)
+fn run_p4_forged_exists_elim_empty_range(err: Words) -> U32 {
+    let et: Array<U32> = [];
+    let _ = push_row(&et, 0u32, 0u32, 0u32, 0u32);
+    let _ = push_row(&et, OP_CONST, 10u32, 0u32, TY_U32);
+    let _ = push_row(&et, OP_CONST, 5u32, 0u32, TY_U32);
+    let _ = push_row(&et, OP_PARAM, 60u32, 0u32, TY_U32);
+    let _ = push_row(&et, OP_PARAM, 0u32, 0u32, TY_U32);
+    let _ = push_row(&et, OP_CONST, 5u32, 0u32, TY_U32);
+    let _ = push_row(&et, OP_PARAM, 56u32, 0u32, TY_U32);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0u32, 0u32, U32_MAX);
+    let f_ex = mk_fact(&ft, PFACT_QUANT_EXISTS, 7u32, 14u32, f_body, TY_U32);
+    let f_sk = mk_fact(&ft, PFACT_UINTERVAL, 42u32, 0u32, 5u32, 10u32);
+    push_step(&pt, PF_ASSUME_PRE, f_body, U32_MAX, U32_MAX);
+    push_step(&pt, PF_ASSUME_PRE, f_ex, U32_MAX, U32_MAX);
+    push_step(&pt, PF_EXISTS_ELIM, f_sk, f_ex, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, &et, err) { return 47u32; }
+    if err[0] != PCHK_ERR_BAD_QUANT { return 48u32; }
+    0u32
+}
+
+// 20. Forged PF_OLD_SNAP Case 1b OP_I32_ADD with overflowing ehi (no-wrap violation)
+fn run_p4_forged_old_add_wrap(err: Words) -> U32 {
+    let wt: Array<U32> = [];
+    let _ = push_row(&wt, 0u32, 0u32, 0u32, 0u32);
+    let _ = push_row(&wt, OP_PARAM, 0u32, 0u32, TY_U32);
+    let _ = push_row(&wt, OP_CONST, 10u32, 0u32, TY_U32);
+    let _ = push_row(&wt, OP_I32_ADD, 7u32, 14u32, TY_U32);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_e = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0u32, 0u32, U32_MAX);
+    let f_old = mk_fact(&ft, PFACT_OLD_SNAP, 21u32, 7u32, 10u32, 10u32);
+    push_step(&pt, PF_ASSUME_PRE, f_e, U32_MAX, U32_MAX);
+    push_step(&pt, PF_OLD_SNAP, f_old, f_e, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, &wt, err) { return 49u32; }
+    if err[0] != PCHK_ERR_BAD_OLD_SNAP { return 50u32; }
+    0u32
+}
+
+export fn main() -> U32 {
+    let qt: Array<U32> = []; mk_quant_tape(&qt);
+    let ap: Array<U32> = []; mk_arr_push_tape(&ap);
+    let ac: Array<U32> = []; mk_arr_call_tape(&ac);
+    let at: Array<U32> = []; mk_arr_trunc_tape(&at);
+    let err: Array<U32> = [0u32, 0u32];
+    var r = run_p4_valid_forall_intro_inst(&qt, &err); if r != 0u32 { return r; }
+    r = run_p4_forged_forall_intro_kext_body(&qt, &err); if r != 0u32 { return r; }
+    r = run_p4_forged_forall_intro_non_quant_param(&qt, &err); if r != 0u32 { return r; }
+    r = run_p4_forged_forall_inst_oob(&qt, &err); if r != 0u32 { return r; }
+    r = run_p4_forged_forall_inst_strengthen(&qt, &err); if r != 0u32 { return r; }
+    r = run_p4_valid_exists_intro_elim(&qt, &err); if r != 0u32 { return r; }
+    r = run_p4_forged_exists_intro_mismatch(&qt, &err); if r != 0u32 { return r; }
+    r = run_p4_forged_exists_elim_non_skolem(&qt, &err); if r != 0u32 { return r; }
+    r = run_p4_valid_old_snap(&qt, &ap, &err); if r != 0u32 { return r; }
+    r = run_p4_forged_old_snap_zero_after_push(&ap, &err); if r != 0u32 { return r; }
+    r = run_p4_forged_old_snap_call_and_trunc(&ac, &at, &err); if r != 0u32 { return r; }
+    r = run_p4_forged_old_snap_bad_bounds_and_nonentry(&ap, &err); if r != 0u32 { return r; }
+    r = run_p4_forged_branch_refine_q_forall(&err); if r != 0u32 { return r; }
+    r = run_p4_forged_scoped_forall_intro(&qt, &err); if r != 0u32 { return r; }
+    r = run_p4_forged_dup_skolem_elim(&qt, &err); if r != 0u32 { return r; }
+    r = run_p4_forged_old_cross_param_alias(&err); if r != 0u32 { return r; }
+    r = run_p4_forged_old_phi_alias(&err); if r != 0u32 { return r; }
+    r = run_p4_forged_forall_inst_signed_on_u32(&err); if r != 0u32 { return r; }
+    r = run_p4_forged_exists_elim_empty_range(&err); if r != 0u32 { return r; }
+    r = run_p4_forged_old_add_wrap(&err); if r != 0u32 { return r; }
+    0u32
+}
+"""
+    )
+    out_p4 = tmp / "tcb_forged_phase4"
+    sources_p4 = [
+        str(ROOT / "self_host/00_schema/ir_opcodes.dew"),
+        str(ROOT / "self_host/00_schema/eval_semantics.dew"),
+        str(ROOT / "self_host/20_midend/proof_check.dew"),
+        str(harness_p4),
+    ]
+    res_p4 = run([str(dew_cli), "build", "-o", str(out_p4)] + sources_p4, check=False)
+    if res_p4.returncode != 0:
+        raise RuntimeError(f"Phase 4 TCB harness build failed:\n{res_p4.stderr}")
+    ex_p4 = run([str(out_p4)], check=False)
+    if ex_p4.returncode != 0:
+        raise RuntimeError(f"Adversarial Phase 4 TCB proof_check test failed with exit {ex_p4.returncode}:\n{ex_p4.stderr}")
+    print("  [ok] adversarial TCB forged-proof-tape tests passed (180/180 valid & forged tapes across all 22 PCHK_ERR_* codes verified)")
 
 
 def check_positive_and_optimizer_parity(compiler: Path, dew_cli: Path, tmp: Path) -> None:
@@ -7381,6 +7889,438 @@ export fn main() -> U32 { 0u32 }
     print(f"  [ok] Phase 3 inductive lemmas passed (strict + ON/OFF parity + {len(neg_cases)} fail-closed negatives)")
 
 
+def check_phase4_quantifiers_and_old(dew_cli: Path, tmp: Path) -> None:
+    """Verify Phase 4 `forall` / `exists` quantifiers, `witness`, `obtain`, and `old(...)`."""
+    fixture = ROOT / "fixtures/formal/phase4_quantifiers_and_old.dew"
+    assert_no_assume_statements(fixture, "fixtures/formal/phase4_quantifiers_and_old.dew")
+
+    # 1. Positive checks: --prove-strict
+    r_strict = run(
+        [str(dew_cli), "prove", "--prove-strict", "--no-auto-stdlib", str(fixture)],
+        check=False,
+    )
+    if r_strict.returncode != 0:
+        raise RuntimeError(
+            f"phase4 fixture failed `dew prove --prove-strict` (rc={r_strict.returncode}):\n{r_strict.stderr}"
+        )
+
+    # 2. Build and run parity: --prove ON vs --prove OFF (expected exit code 42)
+    bin_on = tmp / "phase4_prove_on"
+    bin_off = tmp / "phase4_prove_off"
+    r_build_on = run(
+        [str(dew_cli), "build", "--prove", "--no-auto-stdlib", "-o", str(bin_on), str(fixture)],
+        check=False,
+    )
+    if r_build_on.returncode != 0:
+        raise RuntimeError(
+            f"phase4 fixture failed `dew build --prove` (rc={r_build_on.returncode}):\n{r_build_on.stderr}"
+        )
+    r_build_off = run(
+        [str(dew_cli), "build", "--no-auto-stdlib", "-o", str(bin_off), str(fixture)],
+        check=False,
+    )
+    if r_build_off.returncode != 0:
+        raise RuntimeError(
+            f"phase4 fixture failed `dew build` (--prove OFF) (rc={r_build_off.returncode}):\n{r_build_off.stderr}"
+        )
+    run_on = run([str(bin_on)], check=False)
+    run_off = run([str(bin_off)], check=False)
+    if run_on.returncode != 42 or run_off.returncode != 42 or run_on.stdout != run_off.stdout:
+        raise RuntimeError(
+            f"phase4 runtime parity mismatch: on=(rc={run_on.returncode}, out={run_on.stdout!r}), "
+            f"off=(rc={run_off.returncode}, out={run_off.stdout!r})"
+        )
+
+    # 2b. Positive regression tests (both --prove-strict/--prove ON and --prove OFF)
+    pos_cases = [
+        (
+            "obtain_user_fn_call",
+            """
+fn obtain(x: U32) -> Unit {
+    prove x == x
+    let _ = x;
+}
+export fn main() -> U32 {
+    returns(r => r == 0u32)
+    obtain(1u32);
+    0u32
+}
+""",
+        ),
+        (
+            "four_sequential_sibling_quantifiers",
+            """
+lemma four_siblings() {
+    prove forall(i: U32 in 0u32..4u32, i < 4u32) &&
+          forall(j: U32 in 0u32..4u32, j < 4u32) &&
+          forall(k: U32 in 0u32..4u32, k < 4u32) &&
+          forall(m: U32 in 0u32..4u32, m < 4u32)
+}
+export fn main() -> U32 {
+    returns(r => r == 0u32)
+    0u32
+}
+""",
+        ),
+    ]
+    for name, src in pos_cases:
+        p = tmp / f"phase4_pos_{name}.dew"
+        p.write_text(src)
+        r_ps = run([str(dew_cli), "prove", "--prove-strict", "--no-auto-stdlib", str(p)], check=False)
+        if r_ps.returncode != 0:
+            raise RuntimeError(f"phase4 positive case `{name}` failed --prove-strict (rc={r_ps.returncode}):\n{r_ps.stderr}")
+        b_on = tmp / f"phase4_pos_{name}_on"
+        b_off = tmp / f"phase4_pos_{name}_off"
+        r_bon = run([str(dew_cli), "build", "--prove", "--no-auto-stdlib", "-o", str(b_on), str(p)], check=False)
+        if r_bon.returncode != 0:
+            raise RuntimeError(f"phase4 positive case `{name}` failed build --prove (rc={r_bon.returncode}):\n{r_bon.stderr}")
+        r_boff = run([str(dew_cli), "build", "--no-auto-stdlib", "-o", str(b_off), str(p)], check=False)
+        if r_boff.returncode != 0:
+            raise RuntimeError(f"phase4 positive case `{name}` failed build OFF (rc={r_boff.returncode}):\n{r_boff.stderr}")
+        e_on = run([str(b_on)], check=False)
+        e_off = run([str(b_off)], check=False)
+        if e_on.returncode != 0 or e_off.returncode != 0 or e_on.stdout != e_off.stdout:
+            raise RuntimeError(
+                f"phase4 positive case `{name}` runtime parity mismatch: "
+                f"on=(rc={e_on.returncode}, out={e_on.stdout!r}), off=(rc={e_off.returncode}, out={e_off.stdout!r})"
+            )
+
+    # 3. Fail-closed negative checks (MUST exit non-zero without crash/trap)
+    neg_cases = [
+        (
+            "false_bounded_forall",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad_fa_b() {
+    prove forall(i: U32 in 0u32..10u32, i < 5u32)
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "false_unbounded_forall",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad_fa_u() {
+    prove forall(x: U32, x < 100u32)
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "unprovable_symbolic_forall",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad_fa_sym(lo: U32, hi: U32) {
+    prove forall(i: U32 in lo..hi, i < 10u32)
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "empty_range_exists",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad_ex_empty() {
+    witness 5u32
+    prove exists(k: U32 in 5u32..5u32, k == 5u32)
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "witness_out_of_range",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad_wit_oob() {
+    witness 10u32
+    prove exists(k: U32 in 0u32..10u32, k == 10u32)
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "witness_predicate_false",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad_wit_false() {
+    witness 3u32
+    prove exists(k: U32, k + k == 10u32)
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "false_bounded_exists",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad_ex_bounded() {
+    witness 3u32
+    prove exists(k: U32 in 0u32..10u32, k * 2u32 == 7u32)
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "unproven_obtain",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad_obtain(n: U32) {
+    obtain(w: U32, hw) = exists(k: U32 in 1u32..10u32, k < n)
+    prove w < n
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "obtain_skolem_escape",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad_sk_escape(flag: Bool, n: U32) {
+    requires exists(k: U32 in 1u32..10u32, k < n)
+    if flag {
+        obtain(w: U32, hw) = exists(k: U32 in 1u32..10u32, k < n)
+        prove w < n
+    }
+    prove w < n
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "forall_inst_oob",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad_fa_inst(n: U32, idx: U32) {
+    requires forall(i: U32 in 0u32..n, i < 100u32)
+    requires idx <= n
+    prove idx < 100u32
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "old_len_after_push_eq",
+            ["prove", "--no-auto-stdlib"],
+            """
+fn bad_old_push(xs: &Array<U32>, v: U32) -> U32 {
+    returns(r => xs.length == old(xs.length) && r == xs.length)
+    xs.push(v);
+    xs.length
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "old_len_after_truncate_ge",
+            ["prove", "--no-auto-stdlib"],
+            """
+fn bad_old_trunc(xs: &Array<U32>) -> U32 {
+    returns(r => xs.length >= old(xs.length) && r == xs.length)
+    xs.truncate(0u32);
+    xs.length
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "old_len_conditional_push_eq_plus1",
+            ["prove", "--no-auto-stdlib"],
+            """
+fn bad_old_cond_push(xs: &Array<U32>, flag: Bool, v: U32) -> Unit {
+    returns(_ => xs.length == old(xs.length) + 1u32)
+    if flag {
+        xs.push(v);
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "old_len_after_call_eq",
+            ["prove", "--no-auto-stdlib"],
+            """
+fn helper_mut(xs: &Array<U32>) -> Unit {
+    xs.push(1u32);
+}
+fn bad_old_call(xs: &Array<U32>) -> U32 {
+    returns(r => xs.length == old(xs.length) && r == xs.length)
+    helper_mut(xs);
+    xs.length
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "old_in_requires",
+            ["prove", "--no-auto-stdlib"],
+            """
+fn bad_old_req(x: U32) -> U32 {
+    requires old(x) < 10u32
+    x
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "nested_old_old",
+            ["prove", "--no-auto-stdlib"],
+            """
+fn bad_nested_old(x: U32) -> U32 {
+    returns(r => r == old(old(x)))
+    x
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "while_old_len_eq_mutated",
+            ["prove", "--no-auto-stdlib"],
+            """
+fn bad_while_old(xs: &Array<U32>, n: U32) -> Unit {
+    var i = 0u32;
+    while i < n {
+        invariant xs.length == old(xs.length)
+        decreases n - i
+        xs.push(i);
+        i = i + 1u32;
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "signed_obtain_cross_zero",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad_signed_obtain(lo: I32, hi: I32) {
+    requires lo == -5i32 && hi == 5i32
+    requires exists(k: I32 in lo..hi, k < 5i32)
+    obtain(w: I32, hw) = exists(k: I32 in lo..hi, k < 5i32)
+    prove w >= 0i32
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "stale_obtain_after_truncate",
+            ["prove", "--no-auto-stdlib"],
+            """
+fn bad_stale_obtain(xs: &Array<U32>) -> Unit {
+    requires exists(k: U32 in 0u32..xs.length, k == 0u32)
+    xs.truncate(0u32);
+    proof {
+        obtain(w: U32, hw) = exists(k: U32 in 0u32..xs.length, k == 0u32)
+        prove 0u32 < xs.length
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "stale_forall_after_truncate",
+            ["prove", "--no-auto-stdlib"],
+            """
+fn bad_stale_forall(xs: &Array<U32>) -> Unit {
+    requires forall(k: U32 in 0u32..10u32, k < xs.length)
+    xs.truncate(0u32);
+    prove 0u32 < xs.length
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "cross_type_skolem_forall_inst",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad_xtype_skolem() {
+    requires exists(k: I32 in 0i32..5i32, k >= 0i32)
+    requires forall(j: U32 in 0u32..5u32, j < 3u32)
+    obtain(w: I32, hw) = exists(k: I32 in 0i32..5i32, k >= 0i32)
+    prove w < 3i32
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "old_len_add_wrap",
+            ["prove", "--no-auto-stdlib"],
+            """
+fn f(xs: &Array<U32>) -> Unit {
+    returns(_ => xs.length + 1u32 > old(xs.length))
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "indirect_nested_old",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad(x: U32) {
+    let y = old(x) + 1u32;
+    prove old(y) == x + 1u32
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "old_in_spec_fn",
+            ["prove", "--no-auto-stdlib"],
+            """
+spec fn bad_s(x: U32) -> U32 { old(x) }
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "witness_branch_leak",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad(flag: Bool) {
+    if flag {
+        witness 5u32
+    } else {
+        prove exists(k: U32, k + k == 10u32)
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "cross_param_array_alias_old",
+            ["prove", "--no-auto-stdlib"],
+            """
+fn bad(xs: &Array<U32>, ys: &Array<U32>) -> Unit {
+    returns(_ => xs.length == old(xs.length))
+    ys.push(1u32);
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "wrong_type_witness_i32_to_u32",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad() {
+    witness -1i32
+    prove exists(k: U32, k == 4294967295u32)
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+    ]
+    for name, cli_flags, src in neg_cases:
+        p = tmp / f"phase4_neg_{name}.dew"
+        p.write_text(src)
+        res = run([str(dew_cli)] + cli_flags + [str(p)], check=False)
+        if res.returncode == 0:
+            raise RuntimeError(f"phase4 negative case `{name}` unexpectedly passed!")
+        if res.returncode < 0 or res.returncode == 70 or res.returncode >= 128:
+            raise RuntimeError(
+                f"phase4 negative case `{name}` crashed/trapped with rc={res.returncode}:\n{res.stderr}"
+            )
+    print(f"  [ok] Phase 4 quantifiers & old() passed (strict + ON/OFF parity + {len(pos_cases)} positive regressions + {len(neg_cases)} fail-closed negatives)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
@@ -7416,6 +8356,7 @@ def main() -> int:
             check_phase1_compositional_lemmas(dew_cli, tmp)
             check_phase2_generics_cases_calc_rw(dew_cli, tmp)
             check_phase3_inductive_lemmas(dew_cli, tmp)
+            check_phase4_quantifiers_and_old(dew_cli, tmp)
             check_prover_regressions(compiler, dew_cli, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)
