@@ -2240,6 +2240,355 @@ fn run_case_forged_induct_scope_return_flag(err: Words) -> U32 {
     0u32
 }
 
+// Phase 1 (#1): valid 0-req PF_LEMMA_INST via OP_CALL in tape -> PASS, K_CORE.
+fn run_case_valid_lemma_inst_0req_kcore(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 77u32, 14u32, 0u32, 0u32, 0u32, TY_UNIT
+    ];
+    let pside: Array<U32> = [
+        10u32, 0u32, 0u32, 4u32,
+        77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 255u32, PFACT_SCOPE_LEMMA
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 255u32, 0u32];
+    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 21u32, 0u32 | (0xFFFFu32 << 16)];
+    let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let _ = err;
+    if !proof_check_tape_certify(&pt, &ft, 0u32, &t, &pside, &e6) { return 185u32; }
+    if e6[0] != PCHK_OK || e6[2] != 1u32 || e6[3] != 0u32 || e6.length != 12u32 { return 186u32; }
+    0u32
+}
+
+// Phase 1 (#2): valid 1-req PF_LEMMA_INST with K_CORE PF_CONST witness -> PASS, K_CORE.
+fn run_case_valid_lemma_inst_1req_kcore(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 77u32, 14u32, 0u32, 0u32, 0u32, TY_UNIT
+    ];
+    let pside: Array<U32> = [
+        10u32, 0u32, 0u32, 4u32,
+        77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 20u32, PFACT_SCOPE_LEMMA | (1u32 << 16),
+        77u32, 0u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 10u32, PFACT_SCOPE_LEMMA_REQ
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_LEMMA_INST, 1u32, 21u32, 0u32 | (0u32 << 16)
+    ];
+    let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let _ = err;
+    if !proof_check_tape_certify(&pt, &ft, 0u32, &t, &pside, &e6) { return 187u32; }
+    if e6[0] != PCHK_OK || e6[2] != 2u32 || e6[3] != 0u32 || e6.length != 18u32 { return 188u32; }
+    0u32
+}
+
+// Phase 1 (#3): valid 2-req curried PF_LEMMA_INST (PFACT_LEMMA_PRE -> conclusion) -> PASS, K_CORE.
+fn run_case_valid_lemma_inst_2req_curried_kcore(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 8u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_ARG_LINK, 7u32, 28u32, 0u32, 0u32, 0u32, 0u32,
+        OP_ARG_LINK, 14u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 77u32, 21u32, 0u32, 0u32, 0u32, TY_UNIT
+    ];
+    let pside: Array<U32> = [
+        10u32, 0u32, 0u32, 4u32,
+        77u32, 2u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 20u32, PFACT_SCOPE_LEMMA | (2u32 << 16),
+        77u32, 0u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 10u32, PFACT_SCOPE_LEMMA_REQ,
+        77u32, 1u32, PFACT_UINTERVAL, 1u32, 0u32, 0u32, 10u32, PFACT_SCOPE_LEMMA_REQ
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_UINTERVAL, 14u32, 0u32, 8u32, 8u32, 0u32,
+        PFACT_LEMMA_PRE, 35u32, 0u32, 1u32, 0u32, 0u32,
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_LEMMA_INST, 2u32, 35u32, 0u32 | (0u32 << 16),
+        PF_LEMMA_INST, 3u32, 2u32, 0x8000u32 | 1u32
+    ];
+    let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let _ = err;
+    if !proof_check_tape_certify(&pt, &ft, 0u32, &t, &pside, &e6) { return 189u32; }
+    if e6[0] != PCHK_OK || e6[2] != 4u32 || e6[3] != 0u32 { return 190u32; }
+    0u32
+}
+
+// Phase 1 (#4): valid POB_LEMMA_CALL (U32_SIGN_BIT | ob_id in pside) -> PASS, K_CORE.
+fn run_case_valid_lemma_inst_pob_call_kcore(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let pside: Array<U32> = [
+        10u32, 0u32, 1u32, 26u32,
+        7u32, POB_LEMMA_CALL, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 77u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_UNIT,
+        77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 255u32, PFACT_SCOPE_LEMMA
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 255u32, 0u32];
+    let pt: Array<U32> = [
+        PF_LEMMA_INST, 0u32, U32_SIGN_BIT | 0u32, 0u32 | (0xFFFFu32 << 16),
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let _ = err;
+    if !proof_check_tape_certify(&pt, &ft, 1u32, &t, &pside, &e6) { return 191u32; }
+    if e6[0] != PCHK_OK || e6[2] != 1u32 || e6[3] != 0u32 || e6[4] != 1u32 { return 192u32; }
+    0u32
+}
+
+// Phase 1 (#5): forged self-instantiation (callee_id == pside[0]) -> PCHK_ERR_BAD_LEMMA.
+fn run_case_forged_lemma_self_inst(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 77u32, 14u32, 0u32, 0u32, 0u32, TY_UNIT
+    ];
+    let pside: Array<U32> = [
+        77u32, 0u32, 0u32, 4u32,
+        77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 255u32, PFACT_SCOPE_LEMMA
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 255u32, 0u32];
+    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 21u32, 0u32 | (0xFFFFu32 << 16)];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 193u32; }
+    0u32
+}
+
+// Phase 1 (#6): forged missing requires (req_count == 1 with req0_fid == 0xFFFF) -> PCHK_ERR_BAD_LEMMA.
+fn run_case_forged_lemma_missing_req(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 77u32, 14u32, 0u32, 0u32, 0u32, TY_UNIT
+    ];
+    let pside: Array<U32> = [
+        10u32, 0u32, 0u32, 4u32,
+        77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 20u32, PFACT_SCOPE_LEMMA | (1u32 << 16),
+        77u32, 0u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 10u32, PFACT_SCOPE_LEMMA_REQ
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32];
+    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 21u32, 0u32 | (0xFFFFu32 << 16)];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 194u32; }
+    0u32
+}
+
+// Phase 1 (#7): forged K_EXT-tainted requires witness (PF_ASSUME_USER) -> PCHK_ERR_BAD_LEMMA.
+fn run_case_forged_lemma_kext_req(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 77u32, 14u32, 0u32, 0u32, 0u32, TY_UNIT
+    ];
+    let pside: Array<U32> = [
+        10u32, 0u32, 0u32, 4u32,
+        77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 20u32, PFACT_SCOPE_LEMMA | (1u32 << 16),
+        77u32, 0u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 10u32, PFACT_SCOPE_LEMMA_REQ
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 10u32, 0u32,
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_ASSUME_USER, 0u32, U32_MAX, U32_MAX,
+        PF_LEMMA_INST, 1u32, 21u32, 0u32 | (0u32 << 16)
+    ];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 195u32; }
+    0u32
+}
+
+// Phase 1 (#8): forged too-weak requires witness (caller K_CORE [0,20], lemma requires [0,10]) -> PCHK_ERR_BAD_LEMMA.
+fn run_case_forged_lemma_weak_req(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 77u32, 14u32, 0u32, 0u32, 0u32, TY_UNIT
+    ];
+    let pside: Array<U32> = [
+        10u32, 0u32, 1u32, 26u32,
+        7u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        OP_CONST, 20u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,
+        77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 20u32, PFACT_SCOPE_LEMMA | (1u32 << 16),
+        77u32, 0u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 10u32, PFACT_SCOPE_LEMMA_REQ
+    ];
+    let ft: Array<U32> = [
+        PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32,
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX,
+        PF_ASSUME_PRE, 1u32, U32_MAX, U32_MAX,
+        PF_LEMMA_INST, 2u32, 21u32, 0u32 | (1u32 << 16)
+    ];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 196u32; }
+    0u32
+}
+
+// Phase 1 (#9): forged wrong argument substitution (args[1] instead of args[0]) AND wrong callee_id -> PCHK_ERR_BAD_LEMMA.
+fn run_case_forged_lemma_wrong_arg_and_callee(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_ARG_LINK, 7u32, 28u32, 0u32, 0u32, 0u32, 0u32,
+        OP_ARG_LINK, 14u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 77u32, 21u32, 0u32, 0u32, 0u32, TY_UNIT
+    ];
+    // Subcase A: conclusion claims r14 (args[1]) while contract tgt_ord == 0 (args[0] = r7).
+    let pside_a: Array<U32> = [
+        10u32, 0u32, 0u32, 4u32,
+        77u32, 2u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 255u32, PFACT_SCOPE_LEMMA
+    ];
+    let ft_a: Array<U32> = [PFACT_UINTERVAL, 14u32, 0u32, 0u32, 255u32, 0u32];
+    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 35u32, 0u32 | (0xFFFFu32 << 16)];
+    if proof_check_tape_bound(&pt, &ft_a, 0u32, &t, &pside_a, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 197u32; }
+    // Subcase B: contract callee_id == 88 while OP_CALL targets 77.
+    let pside_b: Array<U32> = [
+        10u32, 0u32, 0u32, 4u32,
+        88u32, 2u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 255u32, PFACT_SCOPE_LEMMA
+    ];
+    let ft_b: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 255u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft_b, 0u32, &t, &pside_b, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 198u32; }
+    0u32
+}
+
+// Phase 1 (#10): forged scope leak (branch-scoped K_CORE req witness -> global fl == 0 conclusion) -> PCHK_ERR_BAD_LEMMA.
+fn run_case_forged_lemma_scope_leak(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 63u32,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
+        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 77u32, 42u32, 0u32, 0u32, 0u32, TY_UNIT,
+        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
+        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let pside: Array<U32> = [
+        10u32, 0u32, 0u32, 4u32,
+        77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 20u32, PFACT_SCOPE_LEMMA | (1u32 << 16),
+        77u32, 0u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 10u32, PFACT_SCOPE_LEMMA_REQ
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_LEMMA_INST, 1u32, 49u32, 0u32 | (0u32 << 16)
+    ];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 199u32; }
+    0u32
+}
+
+// Phase 1 (#11): forged malformed contract table (stray REQ or truncated req entries) -> PCHK_ERR_BAD_SHAPE.
+fn run_case_forged_lemma_malformed_contract_table(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 77u32, 14u32, 0u32, 0u32, 0u32, TY_UNIT
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 255u32, 0u32];
+    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 21u32, 0u32 | (0xFFFFu32 << 16)];
+    // Subcase A: stray PFACT_SCOPE_LEMMA_REQ without preceding PFACT_SCOPE_LEMMA header.
+    let pside_stray: Array<U32> = [
+        10u32, 0u32, 0u32, 4u32,
+        77u32, 0u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 10u32, PFACT_SCOPE_LEMMA_REQ
+    ];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &pside_stray, err) || err[0] != PCHK_ERR_BAD_SHAPE { return 200u32; }
+    // Subcase B: header claims req_count == 2 but only 1 PFACT_SCOPE_LEMMA_REQ entry follows.
+    let pside_trunc: Array<U32> = [
+        10u32, 0u32, 0u32, 4u32,
+        77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 20u32, PFACT_SCOPE_LEMMA | (2u32 << 16),
+        77u32, 0u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 10u32, PFACT_SCOPE_LEMMA_REQ
+    ];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &pside_trunc, err) || err[0] != PCHK_ERR_BAD_SHAPE { return 201u32; }
+    0u32
+}
+
+// Reviewer 3 P0-1: PF_DISCHARGE(0, f_const, U32_MAX) on POB_LEMMA_CALL must fail with PCHK_ERR_BAD_OB.
+fn run_case_forged_pob_lemma_call_const_witness(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let pside: Array<U32> = [
+        10u32, 0u32, 1u32, 26u32,
+        7u32, POB_LEMMA_CALL, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 77u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_UNIT,
+        77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 255u32, PFACT_SCOPE_LEMMA
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 5u32, 5u32, 0u32];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_OB { return 202u32; }
+    0u32
+}
+
+// Reviewer 3 P0-2: global (fl == 0) PF_LEMMA_INST concluding PFACT_ARR_MIN_LEN with SVC_ARRAY_TRUNCATE must fail.
+fn run_case_forged_lemma_inst_global_arr_trunc(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,
+        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 77u32, 14u32, 0u32, 0u32, 0u32, TY_UNIT,
+        OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, 14u32, 0u32, 0u32, 0u32, TY_VOID
+    ];
+    let pside: Array<U32> = [
+        10u32, 0u32, 0u32, 4u32,
+        77u32, 1u32, PFACT_ARR_MIN_LEN, 0u32, 0u32, 1u32, 0u32, PFACT_SCOPE_LEMMA
+    ];
+    let ft: Array<U32> = [PFACT_ARR_MIN_LEN, 7u32, 0u32, 1u32, 0u32, 0u32];
+    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 21u32, 0u32 | (0xFFFFu32 << 16)];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 203u32; }
+    0u32
+}
+
+// Reviewer 3 P0-3: PF_LEMMA_INST concluding PFACT_REL_LT on TY_I32 signed args must fail with PCHK_ERR_BAD_LEMMA.
+fn run_case_forged_lemma_inst_rel_lt_signed(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_I32,
+        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_I32,
+        OP_ARG_LINK, 7u32, 28u32, 0u32, 0u32, 0u32, 0u32,
+        OP_ARG_LINK, 14u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 77u32, 21u32, 0u32, 0u32, 0u32, TY_UNIT
+    ];
+    let pside: Array<U32> = [
+        10u32, 0u32, 0u32, 4u32,
+        77u32, 2u32, PFACT_REL_LT, 0u32, 1u32, 0u32, 0u32, PFACT_SCOPE_LEMMA
+    ];
+    let ft: Array<U32> = [PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32];
+    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 35u32, 0u32 | (0xFFFFu32 << 16)];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 204u32; }
+    0u32
+}
+
 export fn main() -> U32 {
     let tape: Array<U32> = [];
     let c42 = mk_const_tape(&tape, 42u32);
@@ -2346,6 +2695,20 @@ export fn main() -> U32 {
     r = run_case_forged_import_call_enum_sret_alias(&err); if r != 0 { return r; }
     r = run_case_forged_rel_arith_noncanon_u8_div(&err); if r != 0 { return r; }
     r = run_case_forged_induct_scope_return_flag(&err); if r != 0 { return r; }
+    r = run_case_valid_lemma_inst_0req_kcore(&err); if r != 0 { return r; }
+    r = run_case_valid_lemma_inst_1req_kcore(&err); if r != 0 { return r; }
+    r = run_case_valid_lemma_inst_2req_curried_kcore(&err); if r != 0 { return r; }
+    r = run_case_valid_lemma_inst_pob_call_kcore(&err); if r != 0 { return r; }
+    r = run_case_forged_lemma_self_inst(&err); if r != 0 { return r; }
+    r = run_case_forged_lemma_missing_req(&err); if r != 0 { return r; }
+    r = run_case_forged_lemma_kext_req(&err); if r != 0 { return r; }
+    r = run_case_forged_lemma_weak_req(&err); if r != 0 { return r; }
+    r = run_case_forged_lemma_wrong_arg_and_callee(&err); if r != 0 { return r; }
+    r = run_case_forged_lemma_scope_leak(&err); if r != 0 { return r; }
+    r = run_case_forged_lemma_malformed_contract_table(&err); if r != 0 { return r; }
+    r = run_case_forged_pob_lemma_call_const_witness(&err); if r != 0 { return r; }
+    r = run_case_forged_lemma_inst_global_arr_trunc(&err); if r != 0 { return r; }
+    r = run_case_forged_lemma_inst_rel_lt_signed(&err); if r != 0 { return r; }
     0u32
 }
 """
@@ -2364,7 +2727,7 @@ export fn main() -> U32 {
     ex = run([str(out_bin)], check=False)
     if ex.returncode != 0:
         raise RuntimeError(f"Adversarial TCB proof_check test failed with exit {ex.returncode}:\n{ex.stderr}")
-    print("  [ok] adversarial TCB forged-proof-tape tests passed (110/110 valid & forged tapes across all 17 PCHK_ERR_* codes verified)")
+    print("  [ok] adversarial TCB forged-proof-tape tests passed (126/126 valid & forged tapes across all 18 PCHK_ERR_* codes verified)")
 
 
 def check_positive_and_optimizer_parity(compiler: Path, dew_cli: Path, tmp: Path) -> None:
@@ -4924,6 +5287,271 @@ export fn main() -> U32 {
     print(f"  [ok] --prove-strict checks passed ({len(strict_fail_cases)} strict-reject + dup + suite-reject + 4 pass modes)")
 
 
+def check_phase1_compositional_lemmas(dew_cli: Path, tmp: Path) -> None:
+    """Verify Phase 1 compositional lemmas, `theorem`, `==>`, `<==>`, and `have` end-to-end."""
+    fixture = ROOT / "fixtures/formal/phase1_compositional_lemmas.dew"
+
+    # 1. Positive checks: --prove-only --prove-strict (via `dew prove --prove-strict`)
+    r_strict = run(
+        [str(dew_cli), "prove", "--prove-strict", "--no-auto-stdlib", str(fixture)],
+        check=False,
+    )
+    if r_strict.returncode != 0:
+        raise RuntimeError(
+            f"phase1 fixture failed `dew prove --prove-strict` (rc={r_strict.returncode}):\n{r_strict.stderr}"
+        )
+
+    # 2. Build and run parity: --prove ON vs --prove OFF
+    bin_on = tmp / "phase1_prove_on"
+    bin_off = tmp / "phase1_prove_off"
+    r_build_on = run(
+        [str(dew_cli), "build", "--prove", "--no-auto-stdlib", "-o", str(bin_on), str(fixture)],
+        check=False,
+    )
+    if r_build_on.returncode != 0:
+        raise RuntimeError(
+            f"phase1 fixture failed `dew build --prove` (rc={r_build_on.returncode}):\n{r_build_on.stderr}"
+        )
+    r_build_off = run(
+        [str(dew_cli), "build", "--no-auto-stdlib", "-o", str(bin_off), str(fixture)],
+        check=False,
+    )
+    if r_build_off.returncode != 0:
+        raise RuntimeError(
+            f"phase1 fixture failed `dew build` (--prove OFF) (rc={r_build_off.returncode}):\n{r_build_off.stderr}"
+        )
+    run_on = run([str(bin_on)], check=False)
+    run_off = run([str(bin_off)], check=False)
+    if run_on.returncode != 0 or run_off.returncode != 0 or run_on.stdout != run_off.stdout:
+        raise RuntimeError(
+            f"phase1 runtime parity mismatch: on=(rc={run_on.returncode}, out={run_on.stdout!r}), "
+            f"off=(rc={run_off.returncode}, out={run_off.stdout!r})"
+        )
+
+    # 3. Negative checks (MUST fail closed!)
+    neg_cases = [
+        (
+            "self_recursive_lemma",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma loop_bad(x: U32) {
+    loop_bad(x)
+    prove false
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "mutually_cyclic_lemmas",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma cyc_a(x: U32) {
+    cyc_b(x)
+    prove false
+}
+lemma cyc_b(x: U32) {
+    cyc_a(x)
+    prove false
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "exec_fn_calls_lemma",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma helper_lem(x: U32) {
+    prove x <= 255u32
+}
+fn exec_calls_lemma(x: U32) -> U32 {
+    helper_lem(x);
+    x
+}
+export fn main() -> U32 { exec_calls_lemma(1u32) }
+""",
+        ),
+        (
+            "lemma_unsatisfied_requires",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma need_small(x: U32) {
+    requires x <= 10u32
+    prove x <= 20u32
+}
+lemma bad_caller(x: U32) {
+    requires x <= 50u32
+    need_small(x)
+    prove x <= 50u32
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "lemma_assume_strict",
+            ["prove", "--prove-strict", "--no-auto-stdlib"],
+            """
+lemma helper_assume(x: U32) {
+    assume x <= 10u32
+    prove x <= 10u32
+}
+lemma strict_caller(x: U32) {
+    helper_assume(x)
+    prove x <= 10u32
+}
+export fn main() -> U32 {
+    returns(r => r == 0u32)
+    0u32
+}
+""",
+        ),
+        (
+            "false_implication",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad_imp(x: U32) {
+    prove (x < 10u32) ==> (x < 5u32)
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "false_iff",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad_iff(x: U32) {
+    prove (x < 10u32) <==> (x < 5u32)
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "false_have",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad_have(x: U32) {
+    requires x < 10u32
+    have h: x < 5u32
+    prove x < 10u32
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "imp_outside_proof_expr",
+            ["check", "--no-auto-stdlib"],
+            """
+fn bad_imp_exec(a: Bool, b: Bool) -> Bool {
+    a ==> b
+}
+export fn main() -> U32 { if bad_imp_exec(true, false) { 1u32 } else { 0u32 } }
+""",
+        ),
+        (
+            "iff_outside_proof_expr",
+            ["check", "--no-auto-stdlib"],
+            """
+fn bad_iff_exec(a: Bool, b: Bool) -> Bool {
+    a <==> b
+}
+export fn main() -> U32 { if bad_iff_exec(true, false) { 1u32 } else { 0u32 } }
+""",
+        ),
+        (
+            "unsound_i8_imp",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma unsound_i8(x: I8) {
+    prove (x >= -1i8) ==> false
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "unsound_i8_iff",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma unsound_i8_iff(x: I8) {
+    prove (x >= -1i8) <==> false
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "arr_elem_mut_after_lemma",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma arr_zero(a: &Array<U32>) {
+    requires a.length >= 1u32
+    assume a[0u32] == 0u32
+    prove a[0u32] == 0u32
+}
+fn bad_arr_mut(a: &Array<U32>) -> U32 {
+    requires a.length >= 1u32
+    proof { arr_zero(a) }
+    a[0u32] = 99u32;
+    prove a[0u32] == 0u32
+    a[0u32]
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "lemma_spec_fn_cycle",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma cyc_l(x: U32) {
+    let _ = cyc_s(x);
+    prove false
+}
+spec fn cyc_s(x: U32) -> U32 {
+    cyc_l(x);
+    x
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "branch_have_no_leak",
+            ["prove", "--no-auto-stdlib"],
+            """
+fn bad_branch_have(x: U32) -> U32 {
+    requires x <= 20u32
+    if x < 10u32 {
+        have h: x <= 9u32
+        x
+    } else {
+        prove x <= 9u32
+        x
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "if_pat_guard_stops_before_or",
+            ["check", "--no-auto-stdlib"],
+            """
+enum M { Some(U32); None; }
+fn f(opt: M, fallback: Bool) -> U32 {
+    if opt is M::Some(v) && v > 0u32 || fallback { 1u32 } else { 0u32 }
+}
+export fn main() -> U32 { f(M::None, true) }
+""",
+        ),
+    ]
+    for name, cli_flags, src in neg_cases:
+        p = tmp / f"phase1_neg_{name}.dew"
+        p.write_text(src)
+        res = run([str(dew_cli)] + cli_flags + [str(p)], check=False)
+        if res.returncode == 0:
+            raise RuntimeError(f"phase1 negative case `{name}` unexpectedly passed!")
+        if res.returncode < 0 or res.returncode == 70 or res.returncode >= 128:
+            raise RuntimeError(
+                f"phase1 negative case `{name}` crashed/trapped with rc={res.returncode}:\n{res.stderr}"
+            )
+    print(f"  [ok] Phase 1 compositional lemmas passed (strict + ON/OFF parity + {len(neg_cases)} fail-closed negatives)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
@@ -4956,6 +5584,7 @@ def main() -> int:
             check_flag_off_byte_identity(compiler, tmp)
             check_negative_proofs(compiler, tmp)
             check_prove_strict(compiler, dew_cli, tmp)
+            check_phase1_compositional_lemmas(dew_cli, tmp)
             check_prover_regressions(compiler, dew_cli, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)
