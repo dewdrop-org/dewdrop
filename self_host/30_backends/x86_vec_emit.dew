@@ -756,7 +756,8 @@ fn x86_ve_plan_supported(ctx: X86VecCtx) -> Bool {
                     ik_i != VEC_IDIOM_DP_ROW_STEP && ik_i != VEC_IDIOM_BITBOARD_LIFE &&
                     ik_i != VEC_IDIOM_REV_DP_MAX && ik_i != VEC_IDIOM_TRI_RASTER &&
                     ik_i != VEC_IDIOM_BYTE_LUT && ik_i != VEC_IDIOM_BITSET_QUERY &&
-                    ik_i != VEC_IDIOM_BASE64_ENC12 && ik_i != VEC_IDIOM_BASE64_DEC4 {
+                    ik_i != VEC_IDIOM_BASE64_ENC12 && ik_i != VEC_IDIOM_BASE64_DEC4 &&
+                    ik_i != VEC_IDIOM_MATRIX_SLP {
                     return false;
                 }
             }
@@ -843,6 +844,9 @@ fn x86_ve_plan_supported(ctx: X86VecCtx) -> Bool {
             if vscales[dst] != ssc || ssc == 1u32 || ssc > max_scale || (!is_v3 && ssc != max_scale) { return false; }
         } else if k == VEC_PLAN_GATHER {
             if !is_v3 { return false; }
+            let g_so = s_off + (a1 & 255u32) * VPLAN_STREAM_STRIDE;
+            let g_raw = (vplans[g_so + 5] & VSTREAM_FLAG_RAW_PTR) != 0u32;
+            if g_raw && (pflags_s & VPLAN_FLAG_NEEDS_ALIAS_CHECK) != 0u32 { return false; }
             if family == VPK_REDUCE_DAG &&
                 (vplans[plan_off + VPLAN_F_FLAGS] & VPLAN_FLAG_IS_FP) != 0u32 &&
                 (vplans[plan_off + VPLAN_F_FLAGS] & VPLAN_FLAG_FP_PARALLEL_DAG) == 0u32 {
@@ -1084,22 +1088,27 @@ fn x86_ve_emit_streams_setup(ctx: X86VecCtx) -> Unit {
         let dmin = vplans[so + 2]; let dmax = vplans[so + 3];
         let sc = vplans[so + 4]; let sf = vplans[so + 5];
         if (sf & VSTREAM_FLAG_RAW_PTR) != 0u32 {
-            ve_slot(code, RCX, 64u32, true);
-            if base_row != 0u32 {
-                x86_ve_read_gp(code, tape, base_row, RAX, false);
-                if tape[base_row + 6] == TY_I32 {
-                    ve_alu(code, OP_I32_AND, false, RAX, RAX);
-                    ctx.exits.push(ve_j(code, JCC_JL));
+            if (sf & VSTREAM_FLAG_GATHER) != 0u32 {
+                x86_ve_read_gp(code, tape, vplans[so], RAX, true);
+                ve_slot(code, RAX, sptr_off + (si << 3), false);
+            } else {
+                ve_slot(code, RCX, 64u32, true);
+                if base_row != 0u32 {
+                    x86_ve_read_gp(code, tape, base_row, RAX, false);
+                    if tape[base_row + 6] == TY_I32 {
+                        ve_alu(code, OP_I32_AND, false, RAX, RAX);
+                        ctx.exits.push(ve_j(code, JCC_JL));
+                    }
+                    ve_alu(code, OP_I32_ADD, true, RCX, RAX);
                 }
-                ve_alu(code, OP_I32_ADD, true, RCX, RAX);
+                if dmin < VPLAN_DISP_BIAS {
+                    let neg = VPLAN_DISP_BIAS - dmin; ve_cmp(code, RCX, u32_pair(neg, 0u32), true);
+                    ctx.exits.push(ve_j(code, JCC_JB));
+                }
+                x86_ve_read_gp(code, tape, vplans[so], RAX, true);
+                if sc != 0u32 { ve_sh(code, VSH_SHL, sc, true, RCX); }
+                ve_alu(code, OP_I32_ADD, true, RAX, RCX); ve_slot(code, RAX, sptr_off + (si << 3), false);
             }
-            if dmin < VPLAN_DISP_BIAS {
-                let neg = VPLAN_DISP_BIAS - dmin; ve_cmp(code, RCX, u32_pair(neg, 0u32), true);
-                ctx.exits.push(ve_j(code, JCC_JB));
-            }
-            x86_ve_read_gp(code, tape, vplans[so], RAX, true);
-            if sc != 0u32 { ve_sh(code, VSH_SHL, sc, true, RCX); }
-            ve_alu(code, OP_I32_ADD, true, RAX, RCX); ve_slot(code, RAX, sptr_off + (si << 3), false);
         } else {
             let pi = ctx.s_pis[si]; let slot_home = probes[pi + 3];
             let aux_home = probes[pi + 4];
@@ -1769,18 +1778,26 @@ fn x86_ve_emit_dag_node(ctx: X86VecCtx, ni: U32) -> Unit {
     if k == VEC_PLAN_GATHER {
         let sid = a1 & 255u32; let gsc = (a1 >> 8) & 3u32;
         let iv = a2 & 255u32; let lanes = vplans[poff + VPLAN_F_LANES];
-        ve_slot(code, RAX, ctx.state[6] + (sid << 3), true); ve_sub(code, RAX, 1u32, false);
-        ve_fp(code, YT0, RAX, true, false); ve_bc(code, YT0, YT0, 2u32, false);
-        let lpp = if lanes == 4u32 { 1u32 } else { 5u32 };
-        ve_vbin(code, x86_vex_spec(2u32, lpp, VOP_VPMINUD), YT0, iv, YT0);
-        ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPCMPEQD), YT0, YT0, iv);
-        if lanes == 4u32 {
-            let _ = x86_vex_vec_movemask_dst(code, 0u32, false, RAX, YT0);
-            ve_cmp(code, RAX, 65535u64, false);
+        let g_so = vplans[poff + VPLAN_F_STREAMS_OFF] + sid * VPLAN_STREAM_STRIDE;
+        if (vplans[g_so + 5] & VSTREAM_FLAG_RAW_PTR) != 0u32 {
+            let _ = x86_vex_vec_movemask_dst(code, 1u32, lanes == 8u32, RAX, iv);
+            let _ = x86_test_rr(code, false, RAX, RAX);
+            ctx.gather_exits.push(ve_j(code, JCC_JNE));
         } else {
-            let _ = x86_vex_vpmovmskb_rr(code, RAX, YT0); ve_cmp(code, RAX, U64_LOW32_MASK, false);
+            ve_slot(code, RAX, ctx.state[6] + (sid << 3), true); ve_sub(code, RAX, 1u32, false);
+            ve_fp(code, YT0, RAX, true, false); ve_bc(code, YT0, YT0, 2u32, false);
+            let lpp = if lanes == 4u32 { 1u32 } else { 5u32 };
+            ve_vbin(code, x86_vex_spec(2u32, lpp, VOP_VPMINUD), YT0, iv, YT0);
+            ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPCMPEQD), YT0, YT0, iv);
+            if lanes == 4u32 {
+                let _ = x86_vex_vec_movemask_dst(code, 0u32, false, RAX, YT0);
+                ve_cmp(code, RAX, 65535u64, false);
+            } else {
+                let _ = x86_vex_vpmovmskb_rr(code, RAX, YT0); ve_cmp(code, RAX, U64_LOW32_MASK, false);
+            }
+            ctx.gather_exits.push(ve_j(code, JCC_JNE));
         }
-        ctx.gather_exits.push(ve_j(code, JCC_JNE)); let ptr_r = x86_ve_stream_ptr_reg(ctx, sid, RAX);
+        let ptr_r = x86_ve_stream_ptr_reg(ctx, sid, RAX);
         let g128 = gsc == 2u32 && lanes == 4u32;
         ve_vbin(code, if g128 { vsp128(VOP_VPCMPEQD) } else { vsp(VOP_VPCMPEQD) }, YT1, YT1, YT1);
         let gflags = gsc | (if gsc == 3u32 { 8u32 } else { 0u32 }) | (if g128 { 16u32 } else { 0u32 });
@@ -5718,9 +5735,21 @@ fn x86_ve_emit_idiom_matrix_slp(ctx: X86VecCtx) -> U32 {
     if !x86_ve_slp_emit_phase(code, vplans, out0_off, n0, true) { return 0u32; }
     if n1 != 0u32 && !x86_ve_slp_emit_phase(code, vplans, out1_off, n1, true) { return 0u32; }
 
+    let s_off = vplans[poff + VPLAN_F_STREAMS_OFF];
+    let is_raw = (vplans[s_off + 5] & VSTREAM_FLAG_RAW_PTR) != 0u32;
+    let signed_cmp = (vplans[poff + VPLAN_F_FLAGS] & VPLAN_FLAG_SIGNED_CMP) != 0u32;
     let arr_pi = ctx.s_pis[0];
-    x86_ve_check_len_ge(code, probes, arr_pi, 16u32, ctx.exits);
-    ve_rd(code, tape, i_phi, RCX); ve_rd(code, tape, lim, RDX); ve_alu(code, OP_I32_EQ, false, RCX, RDX);
+    if !is_raw {
+        x86_ve_check_len_ge(code, probes, arr_pi, 16u32, ctx.exits);
+    } else {
+        x86_ve_read_gp(code, tape, vplans[s_off], RAX, true);
+    }
+    ve_rd(code, tape, i_phi, RCX); ve_rd(code, tape, lim, RDX);
+    if signed_cmp {
+        ve_alu(code, OP_I32_AND, false, RCX, RCX); ctx.exits.push(ve_j(code, JCC_JL));
+        ve_alu(code, OP_I32_AND, false, RDX, RDX); ctx.exits.push(ve_j(code, JCC_JL));
+    }
+    ve_alu(code, OP_I32_EQ, false, RCX, RDX);
     ctx.exits.push(ve_j(code, JCC_JAE));
 
     ctx.state[12] = 0u32; x86_ve_frame_enter(ctx);
@@ -5729,7 +5758,9 @@ fn x86_ve_emit_idiom_matrix_slp(ctx: X86VecCtx) -> U32 {
     ve_v128(code, 14u32, RSP, 96u32, false);
     ve_imm(code, RAX, 0x06050407_02010003u64, true); ve_slot(code, RAX, 112u32, false);
     ve_imm(code, RAX, 0x0e0d0c0f_0a09080bu64, true); ve_slot(code, RAX, 120u32, false);
-    ve_v128(code, 15u32, RSP, 112u32, false); ve_nslot(code, RAX, probes[arr_pi + 3], true, true);
+    ve_v128(code, 15u32, RSP, 112u32, false);
+    if is_raw { ve_slot(code, RAX, 64u32, true); }
+    else { ve_nslot(code, RAX, probes[arr_pi + 3], true, true); }
     var r0 = 0u32;
     while r0 < 4u32 {
         invariant r0 <= 4u32
