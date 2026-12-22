@@ -1,6 +1,6 @@
 # Dew self-hosted compiler
 
-The implementation under `self_host/` (98 files across 5 numbered layers listed
+The implementation under `self_host/` (99 files across 5 numbered layers listed
 in `self_host/sources.txt`) compiles Dew and C99 (`dew cc`) to WebAssembly (`wasm32-wasi`,
 `wasm32-unknown`, `wasm32-js`) and to relocatable x86-64, AArch64, and RV64
 ELF64 objects. The former Goose Stage-0
@@ -106,7 +106,7 @@ numbered layers ordered monotonically from `00` to `40`:
 | --- | --- | --- |
 | `00` | `self_host/00_schema/` *(11 files)* | Canonical IR opcodes, type IDs, module/tape/fixup/guard constants (`ir_opcodes.dew`), host ABI `extern` hooks (`host_abi.dew`), low-level table/buffer/runtime descriptors (`module_table.dew`, `native_bytes.dew`, `tape_core.dew`, `wasm_runtime.dew`), parallel debug (`debug_tape.dew`) and proof (`proof_tape.dew`) side-tables, shared scalar semantics (`eval_semantics.dew`, shared with `dewbug`), normalizer (`tape_normalize.dew`), and SSA IR verifier (`verify_ir.dew`). |
 | `10` | `self_host/10_frontend/` *(37 files)* | Dew lexer, parser, feature guards, diagnostics, type syntax, generics, records/tuples/enums/arrays, patterns, `guard` lowering, loop rewrites, `--prove` contract lowering (`proof_lower.dew`), direct-to-SSA tape construction, last-use copy elision, direct tape loader, direct-to-SSA C99 frontend (`c_lexer.dew`, `c_types.dew`, `c_decl.dew`, `c_expr.dew`, `c_stmt.dew`), and declaration/body evaluation. |
-| `20` | `self_host/20_midend/` *(15 files)* | Shared post-frontend SSA Tape IR analysis and optimization passes (`ssa_analysis.dew`, `return_facts.dew`, `seg_liveness.dew`, `tape_index.dew`, `mem2reg.dew`, `native_ssa_opt.dew`, `recur_opt.dew`, `vec_loop_plan.dew`, `vec_idioms.dew`, `ir_dump.dew`) plus the `--prove` formal verification pipeline (`proof_check.dew`, `proof_abstract.dew`, `proof_induct.dew`, `proof_eval.dew`, `proof_opt_bridge.dew`). |
+| `20` | `self_host/20_midend/` *(16 files)* | Shared post-frontend SSA Tape IR analysis and optimization passes (`ssa_analysis.dew`, `return_facts.dew`, `seg_liveness.dew`, `tape_index.dew`, `mem2reg.dew`, `native_ssa_opt.dew`, `recur_opt.dew`, `vec_loop_plan.dew`, `vec_idioms.dew`, `ir_dump.dew`) plus the `--prove` formal verification pipeline (`proof_check.dew`, `proof_abstract.dew`, `proof_induct.dew`, `proof_eval.dew`, `proof_opt_bridge.dew`) and overarching T1/T2/T3 language soundness theorem suite (`language_soundness.dew`). |
 | `30` | `self_host/30_backends/` *(32 files)* | Shared native lowering/debug/ELF/JIT writers (`native_machine.dew`, `native_simd.dew`, `native_clobber.dew`, `native_map.dew`, `native_raw.dew`, `native_ptr_emit.dew`, `byte_reduction.dew`, `plan_scalar.dew`, `native_tape.dew`, `native_debug.dew`, `native_debug_types.dew`, `elf.dew`, `proof_jit.dew`) and strictly isolated target families: `x86` (`x86*.dew`), `aarch64` (`aarch64*.dew`, `native_aarch64.dew`), `rv64` (`riscv64.dew`, `rv64*.dew`, `native_rv64.dew`), and `wasm` (`scalar_wasm.dew`, `wasm_*.dew`, `wasm_opt.dew`, `js_abi.dew`). |
 | `40` | `self_host/40_driver/` *(3 files)* | Top-level compilation pipeline orchestration (`module.dew`), `--prove` verification driver (`proof_driver.dew`), and executable entry point (`main.dew`). |
 

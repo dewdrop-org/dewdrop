@@ -29,7 +29,7 @@ The installer detects your OS and CPU architecture (`linux-x86_64`, `linux-aarch
   ```
 - **Pin a version or custom directory (macOS / Linux):**
   ```sh
-  curl -fsSL https://dewdrop.sh/install.sh | sh -s -- --version v0.5.0 --dir "$HOME/.local/dewdrop"
+  curl -fsSL https://dewdrop.sh/install.sh | sh -s -- --version v0.5.2 --dir "$HOME/.local/dewdrop"
   ```
 - **Windows environment overrides:**
   ```powershell
@@ -61,15 +61,22 @@ Save this as `hello.dew`:
 
 ```dew
 fn answer(left: U32, right: U32) -> U32 {
+    requires left <= 1000u32 && right <= 1000u32
+    returns(sum => sum == left + right)
     left + right
 }
 
 pub fn main() -> U32 {
+    returns(r => r == 42u32)
     answer(20, 22)
 }
 
 test "answer adds two numbers" {
     assert(answer(20, 22) == 42)
+}
+
+proof "answer equals 42" {
+    prove answer(20u32, 22u32) == 42u32
 }
 ```
 
@@ -90,6 +97,12 @@ Run the exact same tests in WebAssembly (Wasmtime):
 
 ```sh
 dew test --target=wasm32-wasi hello.dew
+```
+
+Verify your formal contracts without emitting binaries (use `--prove-strict` to enforce 100% function coverage with zero `assume` statements):
+
+```sh
+dew prove --prove-strict hello.dew
 ```
 
 ---

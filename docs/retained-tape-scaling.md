@@ -99,7 +99,7 @@ No packing or emitted-byte change is warranted by these measurements.
 
 ## Full compiler self-build, 2026-12-02 (historical 40-file snapshot)
 
-*(Note: `self_host/` has since grown to 98 files across `00_schema/`..`40_driver/`, including the C99 frontend and `--prove` formal verifier; run `just check-compile-budget` for current self-build measurements.)*
+*(Note: `self_host/` has since grown to 99 files across `00_schema/`..`40_driver/`, including the C99 frontend, `--prove` formal verifier, and `language_soundness.dew`; run `just check-compile-budget` for current self-build measurements.)*
 
 Local master `5f95c2be` had 703,466 bytes of self-host source across 40
 files. The tape and dead-code changes through `e920e4f` brought that to

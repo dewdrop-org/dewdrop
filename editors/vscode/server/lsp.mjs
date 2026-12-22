@@ -1135,11 +1135,12 @@ export function createLanguageService(dew, notify = () => {}) {
       if (kind === 6) {
         const name = unquoteDewString(dew, sliceBytes(view.sourceBytes, raw[i + 1], raw[i + 2]));
         const isBench = count === 1;
+        const isProof = count === 2;
         lenses.push({
           range: makeRange(sl, sc, el, ec),
           command: {
-            title: isBench ? 'Run Bench' : 'Run Test',
-            command: isBench ? 'dewdrop.runBench' : 'dewdrop.runTest',
+            title: isProof ? 'Run Proof' : (isBench ? 'Run Bench' : 'Run Test'),
+            command: isProof ? 'dewdrop.proveProject' : (isBench ? 'dewdrop.runBench' : 'dewdrop.runTest'),
             arguments: [targetUri, name],
           },
         });
@@ -1304,7 +1305,7 @@ export function createLanguageService(dew, notify = () => {}) {
             },
             renameProvider: { prepareProvider: true },
           },
-          serverInfo: { name: 'dewdrop-language-service', version: '0.5.0' },
+          serverInfo: { name: 'dewdrop-language-service', version: '0.5.2' },
         };
       case 'initialized':
         return undefined;

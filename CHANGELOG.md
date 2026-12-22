@@ -6,6 +6,37 @@ Dewdrop follows `0.x` pre-1.0 versioning: minor releases (`0.x.0`) may refine sy
 
 ---
 
+## [0.5.2] — 2026-12-21
+
+**100% self-verified Dewdrop**: every single `.dew` file in the entire repository (**363/363 files** across compiler, checked runtime, stdlib, CLI/LSP tooling, `dewbug`, and verification scripts) is now formally verified natively by Dewdrop's own `--prove-strict` engine with **zero `assume` statements** and **zero external proof assistants**.
+
+### Highlights
+
+- **100% repository self-verification under `--prove-strict` (`#210`, `#215`)**:
+  - Added `--prove-strict` (`dew prove --prove-strict`, `dew check --prove-strict`, `dew build --prove-strict`, `dewdrop-dew --prove-only --prove-strict`) which fails closed with `[UNDECIDED]` (exit `4`) if any concrete non-`spec` function or proof/lemma unit lacks verifiable proof obligations or contains any `assume` statement.
+  - Formally verified **363/363 `.dew` files (100%)** with **zero `assume` statements**, enforced automatically by `just check-formal-verify`:
+    - `self_host/` (**99/99** files — Dew & C99 compiler, `--prove` kernel, and T1/T2/T3 theorems)
+    - `runtime/` (**87/87** files — freestanding checked runtime, driver, scratch/arena, OS/TLS/WASI adapters)
+    - `stdlib/` (**74/74** files — 56 auto-resolved modules, 11 pure-Dew C99 `libc_*` modules, and 7 specialized/freestanding modules)
+    - `tooling/` (**74/74** files — `dew`, `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `dewdis`, `dewpkg`, Wasm LSP, fuzzers)
+    - `dewbug/` (**16/16** files — self-hosted DWARF/PDB/Mach-O/PE + DAP debugger & `in_tape_reter`)
+    - `scripts/dew/` (**13/13** files — encoder, register-clobber, spill, and self-host matrix runners)
+  - Retired the legacy external Lean 4 `proofs/` suite — all formal verification is now 100% dogfooded natively in Dew against the single shared semantics (`self_host/00_schema/eval_semantics.dew`).
+- **Overarching soundness theorems (T1, T2, T3), `K_CORE`-bound Pass D & TCB hardening (`#211`, `#213`)**:
+  - Proved **138 core soundness lemmas** (**73 universal symbolic** + **65 exhaustive BMC**) and **9 `proof` blocks** natively in Dew (`self_host/00_schema/eval_semantics.dew`, `self_host/20_midend/proof_check.dew`, `self_host/20_midend/language_soundness.dew`):
+    - **T1**: Core Language Type Soundness (Progress + Preservation across all 12 concrete scalar types & 17 binary ops + M1–M8 operational memory-safety models).
+    - **T2**: Trusted linear proof-tape kernel soundness (`K_CORE` rules across 32/64-bit induction, branch refinement, relational arithmetic transfer, `PF_CASE_SPLIT`, `PF_POST_JOIN`, and `PF_IMPORT_CALL_FACT`), backed by **110/110** adversarial forged-tape tests exercising all **17** `PCHK_ERR_*` codes.
+    - **T3**: Lowering Refinement from source semantics to SSA tape, real `K_CORE`-bound Pass D guard elision (`proof_opt_bridge.dew` consumes strictly `K_CORE` certified facts from `proof_check_tape_certify` with zero untrusted re-execution), and `VEC_PLAN` SIMD guards.
+  - Added target-neutral SSA gas metering to the sandboxed W^X native proof JIT (`proof_jit.dew`) with fail-closed `PEVAL_FUEL` handling and resolved **69+ verified audit bugs** across compiler, prover, runtime, stdlib, tooling, and `dewbug` (including the x86-64 backward `gp_call_saves` restore ordering bug).
+- **Self-compile & `--prove` performance + RSS cuts (`#210`, `#211`, `#212`)**:
+  - Sped up self-compile and `--prove` by **>20%** (W^X JIT cache, `PevalEnv` tape cache, parallel proof units & `proof_opt_bridge`, warm worker slabs, merged LPT emit waves, and in-place tape overwrite fixing parallel `retain_replay` RSS cascades).
+  - Added the 10-case formal verification benchmark suite (`benchmarks/formal/RESULTS.md`): Dewdrop (`--prove-only`) runs **~1.2 ms / 2.5 MiB RSS** median (**25.8×** faster than CBMC, **108.0×** faster than Lean 4, **327.3×** faster than Verus, **430.3×** faster than Dafny), verifying the full 99-file `self_host/` compiler in **~0.70 s / 18.5 MiB RSS**.
+- **Full proof-syntax support in LSP, VS Code, grammar, snippets & website**:
+  - Updated `tooling/analysis/` (`dew-language.wasm`) with scoped binder resolution & type hover for `returns(res => ...)` and `forall(i: T in lo..hi, ...)`, `guard`-after-proof-header support, proof-keyword hover/completions/contextual semantic tokens (`requires`, `returns`, `invariant`, `decreases`, `prove`, `assume`, `proof`, `spec`, `lemma`, `forall`, `old`, `by`, `bmc`), and distinct **`Run Proof`** CodeLens on `proof "..."` blocks.
+  - Updated the VS Code extension (`dewdrop.dewdrop-lang` `0.5.2`) with `Dewdrop: Prove Strictly (--prove-strict)`, fast standalone `dew prove`, enhanced TextMate grammar (`lemma`, `proof "..."`, `by bmc`, `local spec/lemma`), and new proof snippets (`invariant`, `decreases`, `prove`, `forall`, `bmc`).
+
+---
+
 ## [0.5.0] — 2026-12-20
 
 Major compiler, C99 frontend, formal verification (`--prove`), pure-SSA midend/backend split, WebAssembly/ARM64 performance, 100% compiled Dew CLI, and reliability release.

@@ -46,7 +46,7 @@ From the repository root, run:
 just self-host
 ```
 
-This builds `build/dewdrop-dew` — the **self-hosted Dew compiler** (98 files across `self_host/00_schema/`..`40_driver/`) — through a 3-stage fixed point (`seed -> stage1 -> stage2 -> stage3`, verifying byte-identical `stage2 == stage3`) and links it as a standalone native executable.
+This builds `build/dewdrop-dew` — the **self-hosted Dew compiler** (99 files across `self_host/00_schema/`..`40_driver/`) — through a 3-stage fixed point (`seed -> stage1 -> stage2 -> stage3`, verifying byte-identical `stage2 == stage3`) and links it as a standalone native executable.
 
 > **Tip:** Run `just tools` (or `just install`) so `build/dew` (or installed `dew`) is on your `PATH`. Release archives ship 100% compiled native Dew binaries (`dewdrop`, `dew`, `dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`, `dewdis`; `.exe` on Windows).
 
@@ -229,10 +229,10 @@ Dewdrop also ships a zero-AST streaming formatter and a statistical benchmark ru
 
 ## 7. Compiler & Tooling Binaries
 
-From a source checkout, `just self-host` builds `build/dewdrop-dew` (98 files across `self_host/00_schema/`..`40_driver/`) and `just tools` builds the standalone CLI suite (`dew`, `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `dewbug`, `dewdis`, and Linux `dewpkg`).
+From a source checkout, `just self-host` builds `build/dewdrop-dew` (99 files across `self_host/00_schema/`..`40_driver/`) and `just tools` builds the standalone CLI suite (`dew`, `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `dewbug`, `dewdis`, and Linux `dewpkg`).
 
 For everyday development, invoke everything through `dew` (or `build/dew` from a checkout):
-- `dew build` / `dew run` / `dew compile` / `dew check` — automatically resolve stdlib modules, discover `dew.json` projects, support `--prove` formal verification, and apply on-demand runtime linking + executable dead-function elimination.
+- `dew build` / `dew run` / `dew compile` / `dew check` / `dew prove` — automatically resolve stdlib modules, discover `dew.json` projects, support `--prove` and `--prove-strict` formal verification, and apply on-demand runtime linking + executable dead-function elimination.
 - `dew cc` — compile C99 translation units (and mixed `.c` + `.dew` programs) direct-to-SSA with the streaming preprocessor and demand-resolved pure-Dew `libc_*` modules (see [docs/c99.md](../c99.md)).
 - `dew test` / `dew bench` / `dew fmt` / `dew debug` / `dew dump ir` / `dew self-host` — unified test, benchmark, formatter, native `dewbug` debugger, SSA tape inspector, and cross-platform self-host builder commands.
 
@@ -267,8 +267,9 @@ See [Freestanding Dew & Compiler Internals](08-freestanding-and-internals.md) fo
 ./dew --target=aarch64 --os=macos -Dmode=fast main.dew > app.o
 ./dew build --profile=large -o build/app main.dew
 
-# Formal verification (`--prove`) and native C99 (`dew cc`)
-dew check --prove main.dew
+# Formal verification (`--prove` / `--prove-strict`) and native C99 (`dew cc`)
+dew prove main.dew
+dew prove --prove-strict main.dew
 dew build --opt=release --prove -o build/app main.dew
 dew cc -O3 -o build/hello_c hello.c
 

@@ -19,6 +19,57 @@ export const PLAYGROUND_EXAMPLES: PlaygroundExample[] = [
 `,
   },
   {
+    id: 'formal-proof',
+    label: 'Formal Proofs (--prove)',
+    filename: 'verified_bounds.dew',
+    description: 'First-class requires, returns, invariant, decreases, spec fn, lemma by bmc, and proof blocks (100% --prove-strict clean).',
+    code: `spec fn doubled(x: U32) -> U32 {
+    x + x
+}
+
+fn clamp_u32(x: U32, lo: U32, hi: U32) -> U32 {
+    requires lo <= hi
+    returns(res => res >= lo && res <= hi)
+    if x < lo { return lo; }
+    if x > hi { return hi; }
+    x
+}
+
+fn count_to(n: U32) -> U32 {
+    requires n <= 64u32
+    returns(r => r <= 64u32)
+    var i: U32 = 0u32
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        i = i + 1u32
+    }
+    i
+}
+
+lemma doubled_bound(k: U32) {
+    requires k < 64u32
+    prove doubled(k) <= 126u32
+    by bmc(64)
+}
+
+proof "clamp and doubled bounds hold" {
+    let v = clamp_u32(100u32, 10u32, 50u32)
+    prove v >= 10u32 && v <= 50u32
+    prove doubled(21u32) == 42u32
+}
+
+pub fn main() -> U32 {
+    returns(r => r == 0u32)
+    let c = clamp_u32(100u32, 10u32, 50u32)
+    let s = count_to(10u32)
+    write("clamp(100, 10, 50) = "); log_u32(c)
+    write("count_to(10)       = "); log_u32(s)
+    0u32
+}
+`,
+  },
+  {
     id: 'borrows',
     label: '&T Borrows, Arrays & for',
     filename: 'borrows.dew',

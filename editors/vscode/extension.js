@@ -656,7 +656,22 @@ function activate(extension) {
       folder,
       proj,
       `Prove ${proj.name}`,
-      ['check', '--prove', ...proj.sources],
+      ['prove', ...proj.sources],
+      vscode.TaskGroup.Test,
+    );
+  }));
+  extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.proveProjectStrict', async (resourceUri) => {
+    const { folder, proj } = resolveProjectContext(resourceUri);
+    if (!proj || proj.sources.length === 0) {
+      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to strictly verify proofs.');
+      return;
+    }
+    await runDewCliTask(
+      extension,
+      folder,
+      proj,
+      `Prove ${proj.name} (--prove-strict)`,
+      ['prove', '--prove-strict', ...proj.sources],
       vscode.TaskGroup.Test,
     );
   }));

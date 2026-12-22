@@ -214,15 +214,17 @@ fn require_nonzero(b: U32) -> U32 {
 
 Guard conditions must be pure (no mutations, allocations, loops, `assert`, or impure calls). `guard ... panic` is disallowed in `freestanding;` modules, while `guard ... return` is allowed.
 
-### Formal verification contracts (`--prove`)
+### Formal verification contracts (`--prove` / `--prove-strict`)
 
-Dew also supports first-class formal verification statements using contextual keywords (no `#` decorators and no `result` keyword). Contracts execute **only** when `--prove` is passed (`dew check --prove`, `dew build --prove`) and are skipped with zero overhead otherwise:
+Dew also supports first-class formal verification statements using contextual keywords (no `#` decorators and no `result` keyword). Contracts execute **only** when `--prove`, `--prove-only`, or `--prove-strict` is passed (`dew prove`, `dew prove --prove-strict`, `dew check --prove`, `dew build --prove`) and are skipped with zero overhead otherwise:
 
 ```dew
 fn clamp_u32(x: U32, lo: U32, hi: U32) -> U32 {
     requires lo <= hi
     returns(res => res >= lo && res <= hi)
-    if x < lo { lo } else if x > hi { hi } else { x }
+    if x < lo { return lo; }
+    if x > hi { return hi; }
+    x
 }
 
 proof "clamp keeps result in range" {
@@ -231,7 +233,7 @@ proof "clamp keeps result in range" {
 }
 ```
 
-Loop headers additionally accept `invariant <pure Bool>` and `decreases <pure Int>`, and top-level units support `spec fn`, `lemma`, and `proof "..." { ... }`. Verified facts are checked by a trusted linear proof-tape kernel (`proof_check.dew`) and promoted directly into Dewdrop's optimizer to elide redundant bounds/guard checks. See the [Formal Verification Specification](../formal-verification.md).
+Loop headers additionally accept `invariant <pure Bool>` and `decreases <pure Int>`, and top-level units support `spec fn`, `lemma`, and `proof "..." { ... }` (plus `forall`, `old`, and `by bmc(N)`). Under `--prove-strict`, every concrete non-`spec` function must carry verifiable proof obligations with **zero `assume` statements** — the exact mode under which all **363/363** `.dew` files in Dewdrop verify themselves. Strictly `K_CORE` kernel-certified facts (`proof_check.dew`) flow directly into Dewdrop's optimizer (`proof_opt_bridge.dew`) to elide redundant bounds/guard checks. See the [Formal Verification Specification](../formal-verification.md).
 
 ---
 

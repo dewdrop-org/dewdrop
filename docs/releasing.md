@@ -6,7 +6,7 @@ This document describes Dewdrop's tag-triggered release pipeline (`.github/workf
 
 ## 1. Release Artifacts
 
-Every `v*.*.*` tag push (or manual `workflow_dispatch` dry-run) runs the full Stage-1 verification gate (`verify-build`, `verify-tier0` via `just check-tier0`, `verify-core`, `verify-stdlib-runtime`, and `verify-targets-tooling`) in parallel with `.github/workflows/nightly.yml` (full 4-ISA matrix, Lean 4 proofs, 10-minute differential fuzzing, and benchmark/budget tracking), then builds 9 isolated target artifacts in parallel (each archive in its own top-level folder with its own `LICENSE` and `.sha256` sidecar), followed by a unified `SHA256SUMS.txt`:
+Every `v*.*.*` tag push (or manual `workflow_dispatch` dry-run) runs the full Stage-1 verification gate (`verify-build`, `verify-tier0` via `just check-tier0`, `verify-core`, `verify-stdlib-runtime`, and `verify-targets-tooling`) in parallel with `.github/workflows/nightly.yml` (full 4-ISA matrix, 100% native Dew `--prove-strict` self-verification, 10-minute differential fuzzing, and benchmark/budget tracking), then builds 9 isolated target artifacts in parallel (each archive in its own top-level folder with its own `LICENSE` and `.sha256` sidecar), followed by a unified `SHA256SUMS.txt`:
 
 | Target | Archive | Contents |
 | --- | --- | --- |
@@ -60,8 +60,8 @@ Trigger **Actions → Release Dewdrop → Run workflow** with `publish_github_re
 ### Cutting a release
 ```sh
 git checkout master && git pull --ff-only
-git tag -a v0.5.0 -m "Dewdrop v0.5.0"
-git push origin v0.5.0
+git tag -a v0.5.2 -m "Dewdrop v0.5.2"
+git push origin v0.5.2
 ```
 
 ---

@@ -10,8 +10,9 @@ A concise one-page reference for writing, compiling, and testing Dew.
 dew build -o app main.dew lib.dew                # Compile & link executable (auto-resolves stdlib)
 dew run main.dew -- --flag=val                   # Build (cached) & run with forwarded args
 dew check main.dew                               # Type-check without emitting output
-dew check --prove main.dew                       # Run formal verification contracts (`--prove`, exit 4 on failure)
-dew build --opt=release --prove -o app main.dew  # Verify proofs + promote verified facts into optimizer
+dew prove main.dew                               # Verify formal contracts standalone (zero codegen, exit 4 on failure)
+dew prove --prove-strict main.dew                # Require 100% function proof coverage with 0 assumes
+dew build --opt=release --prove -o app main.dew  # Verify proofs + promote K_CORE verified facts into optimizer
 dew cc -O3 -o hello hello.c                      # Compile C99 direct-to-SSA with pure-Dew libc (`-E`, `-c`, `-I`, `-D`, `-U`)
 ./dew main.dew lib.dew > app.o                     # Compile to native ELF object (host arch)
 ./dew < main.dew > app.o                           # Compile from seekable stdin (native only)

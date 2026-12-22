@@ -217,7 +217,7 @@ function registerDewLanguageOnce() {
       'return', 'guard', 'panic', 'recursive', 'extern', 'export', 'freestanding',
       'spawn', 'join', 'test', 'bench',
       'requires', 'returns', 'invariant', 'decreases', 'prove', 'assume', 'proof',
-      'spec', 'lemma', 'forall', 'old', 'by', 'bmc', 'split',
+      'spec', 'lemma', 'forall', 'old', 'by', 'bmc',
       'is', 'as', 'unsafe', 'true', 'false', 'null',
     ],
     typeKeywords: [

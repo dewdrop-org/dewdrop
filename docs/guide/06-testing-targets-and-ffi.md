@@ -234,7 +234,7 @@ Before exiting, the runtime verifies that all scratch slots, recursion frames, c
   dew cc -O3 --target=aarch64 --os=linux -o build/hello-arm64 hello.c
   ```
   Pass `-ffreestanding` to opt out of automatic `libc_*` resolution. Run `just check-c` to verify the C99 conformance and pure-Dew libc suites. See [C99 Frontend & Pure-Dew libc (`dew cc`)](../c99.md).
-- **Formal verification (`--prove`):** Pass `--prove` to `dew check`, `dew build`, `dew compile`, or `dew test` to execute first-class contracts (`requires`, `returns`, `invariant`, `decreases`, `prove`, `proof`) through the trusted linear proof-tape kernel and promote verified facts into the optimizer (see [Formal Verification Specification](../formal-verification.md)).
+- **Formal verification (`--prove` / `--prove-strict`):** Run standalone `dew prove [--prove-strict]` (zero codegen) or pass `--prove` / `--prove-strict` to `dew check`, `dew build`, `dew compile`, or `dew test` to execute first-class contracts (`requires`, `returns`, `invariant`, `decreases`, `prove`, `proof`, `spec fn`, `lemma`, `forall`, `by bmc(N)`) through the trusted linear `K_CORE` proof-tape kernel and promote strictly `K_CORE`-certified facts into the optimizer. All 363/363 `.dew` files in Dewdrop self-verify under `--prove-strict` with zero `assume`s (see [Formal Verification Specification](../formal-verification.md)).
 
 ---
 
