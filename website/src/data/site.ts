@@ -1,14 +1,14 @@
 export const SITE = {
   name: 'dewdrop',
-  title: 'dewdrop — Self-Hosted Systems Programming Language',
+  title: 'dewdrop — 100% Self-Hosted, 100% Self-Verified Systems Language',
   description:
-    'Dewdrop is a 100% self-hosted systems programming language compiling direct-to-SSA across x86-64, AArch64, RISC-V 64, and WebAssembly with bounded region memory and zero garbage collection.',
+    'Dewdrop is a 100% self-hosted, 100% self-verified systems programming language compiling direct-to-SSA across x86-64, AArch64, RISC-V 64, and WebAssembly with bounded region memory, zero GC, and native --prove-strict formal verification across all 363/363 source files.',
   domain: 'dewdrop.sh',
   url: 'https://dewdrop.sh',
   docsDomain: 'docs.dewdrop.sh',
   docsUrl: 'https://docs.dewdrop.sh',
-  version: 'v0.5.0',
-  releaseDate: '2026-12-20',
+  version: 'v0.5.2',
+  releaseDate: '2026-12-21',
   repo: 'jtenner/dewdrop',
   githubUrl: 'https://github.com/jtenner/dewdrop',
   releasesUrl: 'https://github.com/jtenner/dewdrop/releases',
@@ -63,8 +63,8 @@ export interface ToolchainItem {
 export const TOOLCHAIN_ITEMS: ToolchainItem[] = [
   {
     name: 'dew',
-    role: 'Driver & C99 CLI',
-    summary: 'Auto-discovers dew.json, resolves stdlib modules on demand, compiles C99 via `dew cc`, runs `--prove` verification, and drives build, run, test, bench, and IR dumps.',
+    role: 'Driver, C99 & Prover',
+    summary: 'Auto-discovers dew.json, resolves stdlib on demand, compiles C99 via `dew cc`, verifies contracts via `dew prove --prove-strict`, and drives build, run, test, bench, and IR dumps.',
   },
   {
     name: 'dewlink',
@@ -140,7 +140,7 @@ export const PIPELINE_STAGES: PipelineStage[] = [
       'Lowers Dew and C99 directly into a packed, function-local 7-word SSA tape with parallel OP_DEBUG and proof_side side-tables—never allocating a speculative syntax tree.',
     highlights: [
       'Pure-SSA split: direct-operand OP_MEM_LOAD/STORE, single-row OP_SELECT, and parallel OP_DEBUG side-table',
-      'Opt-in --prove verification replays flat PROOF_TAPE rows through the trusted linear kernel (`proof_check.dew`)',
+      'Opt-in --prove / --prove-strict replays flat PROOF_TAPE rows through the trusted linear K_CORE kernel (`proof_check.dew`)',
       'Byte-identical .text between --opt=release and --opt=release --debug-info=full',
     ],
     artifacts: ['scalar_tape.dew', 'ir_opcodes.dew', 'proof_check.dew'],
@@ -155,7 +155,7 @@ export const PIPELINE_STAGES: PipelineStage[] = [
       'Runs TargetProfile-gated pure-SSA optimizations, verified proof-fact promotion, and unified loop vectorization once in the mid-end across x86-64, AArch64, RISC-V 64, and Wasm32.',
     highlights: [
       'Tape IR mem2reg, unified inliner, empty-block threading, and unified VEC_PLAN (AVX2, NEON, RVV 1.0, Wasm v128)',
-      'Verified --prove facts (`proof_opt_bridge.dew`) feed range analysis and elide proven bounds/guard checks',
+      'Strictly K_CORE kernel-certified facts (`proof_opt_bridge.dew`) feed Pass D and elide proven bounds/guard checks',
       'CFG liveness & borrow-escape analysis elides last-use OP_OBJECT_COPY allocations',
     ],
     artifacts: ['mem2reg.dew', 'native_ssa_opt.dew', 'proof_opt_bridge.dew', 'VEC_PLAN IR'],

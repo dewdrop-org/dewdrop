@@ -43,7 +43,6 @@ const KEYWORDS = new Set([
   'old',
   'by',
   'bmc',
-  'split',
   'is',
   'as',
   'unsafe',

@@ -126,9 +126,9 @@ mise use -g github:jtenner/dewdrop`,
               col3: 'Importable `.wasm`, `.mjs`, and `.d.ts` bundle.',
             },
             {
-              col1: 'dew check --prove hello.dew',
+              col1: 'dew prove --prove-strict hello.dew',
               col2: 'Formal Verification',
-              col3: 'Runs first-class contracts (`requires`, `returns`, `invariant`, `decreases`, `prove`, `proof`) through the trusted linear proof-tape kernel (exit `4` on failure).',
+              col3: 'Verifies first-class contracts (`requires`, `returns`, `invariant`, `decreases`, `prove`, `proof`, `spec fn`, `lemma`, `forall`, `by bmc(N)`) through the trusted linear `K_CORE` proof-tape kernel with zero codegen and zero `assume`s (exit `4` on failure).',
             },
             {
               col1: 'dew cc -O3 -o hello hello.c',
@@ -169,9 +169,9 @@ mise use -g github:jtenner/dewdrop`,
               col3: 'Direct-to-SSA C99 compiler with streaming preprocessor (`-E`, `-c`, `-O0..-O3`, `-g`, `-I`, `-D`, `-U`, `-ffreestanding`) and 11 demand-resolved pure-Dew `libc_*` modules.',
             },
             {
-              col1: 'dew check --prove [FILE ...]',
-              col2: 'dew (--prove)',
-              col3: 'Verifies first-class formal contracts via the trusted linear proof-tape checker (`proof_check.dew`) and promotes verified facts into the optimizer under `dew build --prove`.',
+              col1: 'dew prove [--prove-strict] [FILE ...]',
+              col2: 'dew prove',
+              col3: 'Runs standalone zero-codegen formal verification through the trusted linear `K_CORE` proof-tape checker (`proof_check.dew`). Under `--prove-strict`, every concrete non-`spec` function must carry verifiable proof obligations with zero `assume`s (`dew build --prove` promotes `K_CORE` facts into the optimizer).',
             },
             {
               col1: 'dewbug <binary>',
@@ -1194,16 +1194,16 @@ console.log(formatted.text);`,
   {
     slug: 'formal-verification',
     group: 'Language Guide',
-    title: 'Formal Verification (`--prove`)',
+    title: 'Formal Verification (`--prove` / `--prove-strict`)',
     shortTitle: 'Formal Verification',
-    lead: 'Write first-class preconditions, postconditions, loop invariants, termination measures, and standalone proof units directly in Dew—checked by a trusted linear proof-tape kernel only when `--prove` is passed, with zero overhead otherwise.',
+    lead: 'Dewdrop formally verifies 100% of its own codebase (363/363 .dew files, 0 assumes) natively using first-class contracts, a linear K_CORE proof-tape kernel, and zero external proof assistants.',
     sections: [
       {
         id: 'overview',
         heading: 'First-class proof statements',
         paragraphs: [
-          'Formal verification in Dew uses contextual keywords (zero `#` decorators and zero `result` keyword). Without `--prove`, proof statements are lex-validated and skipped with zero compile-time, RSS, or codegen impact. Passing `--prove` (`dew check --prove` or `dew build --prove`) lowers proof statements into a parallel `proof_side` side-table, synthesizes a flat 4-word `PROOF_TAPE`, and replays every step through the small, non-recursive linear kernel `proof_check.dew`.',
-          'Any unclosed proof obligation aborts compilation before code emission with exit code `4`.',
+          'Formal verification in Dew uses contextual keywords (zero `#` decorators and zero `result` keyword). Without `--prove`, proof statements are lex-validated and skipped with zero compile-time, RSS, or codegen impact. Passing `--prove`, `--prove-only` (`dew prove`), or `--prove-strict` lowers proof statements into a parallel `proof_side` side-table, synthesizes a flat 4-word `PROOF_TAPE`, and replays every step through the small, non-recursive linear kernel `proof_check.dew`.',
+          'Under `--prove-strict`, every concrete non-`spec` function and proof/lemma unit must carry at least one verifiable formal obligation (`returns`, `invariant`, `decreases`, or `prove`) and **zero `assume` statements**. Any unclosed obligation or `[UNDECIDED]` verdict aborts compilation before code emission with exit code `4`.',
         ],
         table: {
           headers: ['Form', 'Placement', 'Purpose'],
@@ -1211,54 +1211,60 @@ console.log(formatted.text);`,
             {
               col1: 'requires <pure Bool>',
               col2: 'Function header',
-              col3: 'Precondition checked at callers and assumed inside the callee body.',
+              col3: 'Precondition checked at callers and imported as a `K_CORE` `PF_ASSUME_PRE` parameter fact.',
             },
             {
               col1: 'returns(r => <pure Bool>)',
               col2: 'Function header',
-              col3: 'Postcondition naming the return value `r`; flows verified facts onto every caller’s `OP_CALL`.',
+              col3: 'Postcondition naming the return value `r`; exports `K_CORE` return summaries onto callers’ `OP_CALL` rows.',
             },
             {
               col1: 'invariant <pure Bool>',
               col2: 'Loop body top',
-              col3: 'Loop invariant proved by base case and inductive preservation (`proof_induct.dew`).',
+              col3: 'Loop invariant proved by base case and inductive preservation (32-bit & 64-bit `K_CORE` `PF_LOOP_INDUCT`).',
             },
             {
               col1: 'decreases <pure Int>',
               col2: 'Function / loop header',
-              col3: 'Integer termination measure strictly decreasing toward zero.',
+              col3: 'Well-founded integer termination measure strictly decreasing toward zero (`PF_MEASURE_DEC`).',
             },
             {
               col1: 'prove / assume / proof { ... }',
               col2: 'Inline body',
-              col3: 'Inline obligations, local assumptions, and ghost proof blocks (plus `forall`, `old`, and `by bmc(N)`).',
+              col3: 'Inline obligations, local assumptions (rejected by `--prove-strict`), and ghost blocks (plus `forall`, `old`, `by bmc(N)`).',
             },
             {
               col1: 'spec fn / lemma / proof "..."',
               col2: 'Top-level',
-              col3: 'Specification helpers, reusable lemmas, and standalone proof units.',
+              col3: 'Specification helpers, reusable lemmas, and standalone proof units (zero bytes emitted when `--prove` is off).',
             },
           ],
         },
       },
       {
-        id: 'example',
-        heading: 'Contracts & optimizer fact promotion',
+        id: 'self-verified',
+        heading: '100% self-verified codebase (363/363 files · T1/T2/T3)',
         paragraphs: [
-          'Once `proof_check.dew` verifies all obligations, `proof_opt_bridge.dew` commits the proven intervals, signed bounds, known-bits, array lengths, and enum payload facts into Dewdrop’s optimizer whenever optimization is enabled—statically eliminating redundant bounds, guard, and division-by-zero checks.',
+          'Every `.dew` file in Dewdrop—**363/363 files** across `self_host/` (99), `runtime/` (87), `stdlib/` (74), `tooling/` (74), `dewbug/` (16), and `scripts/dew/` (13)—passes `dew prove --prove-strict` with **0 `assume` statements** and **zero external proof assistants** (no Lean, no Z3).',
+          'All three overarching soundness theorems—**T1** (Core Language Type Soundness + M1–M8 operational memory-safety models), **T2** (`K_CORE` linear kernel soundness + 110/110 adversarial forged-tape rejections across all 17 `PCHK_ERR_*` codes), and **T3** (Source ↔ SSA Tape ↔ real `K_CORE`-bound Pass D & `VEC_PLAN` refinement)—are proven natively in Dew (**138 lemmas**: 73 universal symbolic + 65 BMC, 9 `proof` blocks) against the single shared semantics in `self_host/00_schema/eval_semantics.dew`.',
+          'On the 10-case formal verification benchmark suite (`benchmarks/formal/RESULTS.md`), Dewdrop (`--prove-only`) verifies contracts in **~1.2 ms / 2.5 MiB RSS** median (**25.8×** faster than CBMC, **108.0×** faster than Lean 4, **327.3×** faster than Verus, and **430.3×** faster than Dafny), and verifies the full 99-file `self_host/` compiler in **0.70 s / 18.5 MiB RSS**.',
+        ],
+      },
+      {
+        id: 'example',
+        heading: 'Contracts & K_CORE optimizer fact promotion',
+        paragraphs: [
+          'Once `proof_check_tape_certify` passes 100%, Pass D (`proof_opt_bridge.dew`) consumes **strictly `K_CORE`-certified facts** (never `K_EXT`, never functions with `assume`, zero re-execution of untrusted abstract passes) to statically elide proven bounds, guard, and division-by-zero checks while preserving `OP_DEBUG` byte-identity.',
         ],
         code: {
           filename: 'verified_clamp.dew',
+          playgroundExample: 'formal-proof',
           source: `fn clamp_u32(x: U32, lo: U32, hi: U32) -> U32 {
     requires lo <= hi
     returns(res => res >= lo && res <= hi)
-    if x < lo {
-        lo
-    } else if x > hi {
-        hi
-    } else {
-        x
-    }
+    if x < lo { return lo; }
+    if x > hi { return hi; }
+    x
 }
 
 proof "clamp keeps result inside [lo, hi]" {
@@ -1273,15 +1279,18 @@ proof "clamp keeps result inside [lo, hi]" {
         code: {
           filename: 'prove.sh',
           lang: 'sh',
-          source: `# Verify contracts without emitting a binary (exits 4 on unclosed obligations)
-dew check --prove src/main.dew
+          source: `# Standalone zero-codegen verification (exits 4 on unclosed obligations)
+dew prove src/main.dew
 
-# Verify contracts and build with optimizer fact promotion
+# Require 100% function proof coverage with zero assume statements
+dew prove --prove-strict src/main.dew
+
+# Verify contracts and build with strictly K_CORE optimizer fact promotion
 dew build --opt=release --prove -o build/app src/main.dew`,
         },
         callout: {
-          title: 'VS Code integration',
-          body: 'The Dewdrop VS Code extension exposes `Dewdrop: Only Perform Proofs`, `Dewdrop: Build with Proofs`, and `Dewdrop: Build and Optimize with Proofs` right from the command palette and editor toolbar.',
+          title: 'VS Code & LSP integration',
+          body: 'The Dewdrop VS Code extension provides full LSP diagnostics, hover, completions, contextual semantic tokens, and `Run Proof` CodeLens for all proof syntax (`returns`, `forall`, `lemma`, `spec fn`, `by bmc`), plus `Dewdrop: Only Perform Proofs`, `Dewdrop: Prove Strictly (--prove-strict)`, `Dewdrop: Build with Proofs`, and `Dewdrop: Build and Optimize with Proofs`.',
         },
       },
     ],

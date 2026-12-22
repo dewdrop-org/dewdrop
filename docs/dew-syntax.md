@@ -4,7 +4,7 @@ This document specifies the Dew source compatibility profile implemented by
 the compiler in this repository. Dew resembles Goose, but it is a distinct
 language and this document, not Goose syntax, defines the accepted profile.
 
-The self-hosted compiler in `self_host/` (98 files across five numbered layers;
+The self-hosted compiler in `self_host/` (99 files across five numbered layers;
 the legacy Goose Stage-0 bootstrap in `compiler/` was retired after `v0.1.0` at
 tag `bootstrap-goose-final`) emits WebAssembly (`wasm32-wasi`, `wasm32-unknown`,
 `wasm32-js` ESM bundles) and little-endian ELF64 objects for x86-64, AArch64,
@@ -1832,11 +1832,12 @@ specializations, `1024` scratch slots, `1024` recursion depth), or explicit
 `--max-recursion-depth=N` (`1..65536`) flags (see
 [Profile-Configurable Bounded Capacities](runtime.md#profile-configurable-bounded-capacities)).
 
-### 14.5 First-class formal verification (`--prove`) and C99 (`dew cc`)
+### 14.5 First-class formal verification (`--prove` / `--prove-strict`) and C99 (`dew cc`)
 
 Dew supports first-class formal verification contracts parsed via contextual
 keywords (zero `#` decorators, zero `result` keyword), active only when
-`--prove` is passed and skipped with zero overhead otherwise:
+`--prove`, `--prove-only`, or `--prove-strict` is passed and skipped with zero
+overhead otherwise:
 
 - **Function header (alongside `guard`):** `requires <pure Bool>`,
   `returns(<ident> => <pure Bool>)`, `decreases <pure Int>`
@@ -1847,12 +1848,15 @@ keywords (zero `#` decorators, zero `result` keyword), active only when
 - **Top-level proof units:** `spec fn name<T>(...) -> Ret { ... }`,
   `lemma name(...) { ... }`, `proof "description" { ... }`
 - **Proof expressions:** `forall(i: T in lo..hi, cond)`, `old(expr)`,
-  `by bmc(N)` (and parser-recognized `by split(...)`)
+  `by bmc(N)`
 
-Verification failures abort compilation before emission with exit code `4`.
-Verified facts flow into the optimizer (`proof_opt_bridge.dew`). See the
-normative [Formal Verification Specification](formal-verification.md) for the
-proof-tape kernel and fact-promotion rules.
+Verification failures (or any unproven function / `assume` under
+`--prove-strict`) abort compilation before emission with exit code `4`.
+Strictly `K_CORE` kernel-certified facts flow into the optimizer
+(`proof_opt_bridge.dew`). See the normative
+[Formal Verification Specification](formal-verification.md) for the proof-tape
+kernel, overarching T1/T2/T3 theorems, and 363/363 full-repository
+self-verification coverage.
 
 For compiling C99 translation units (and mixed `.c` + `.dew` programs,
 including `#repr(union)` layouts and pure-Dew `libc_*` modules) through the

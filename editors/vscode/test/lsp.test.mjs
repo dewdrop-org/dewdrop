@@ -2035,6 +2035,176 @@ async function testStrViewAndLocalKeywordLsp() {
   }
 }
 
+async function testFormalProofSyntaxLsp() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-proof-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'dew.json'), '{}\n', 'utf8');
+    const mainPath = path.join(tmpDir, 'proofs.dew');
+    const uri = pathToFileURL(mainPath).href;
+    const src = [
+      'spec fn doubled(x: U32) -> U32 {',
+      '    x + x',
+      '}',
+      '',
+      'fn clamp_u32(x: U32, lo: U32, hi: U32) -> U32 {',
+      '    requires lo <= hi',
+      '    returns(res => res >= lo && res <= hi)',
+      '    guard lo == hi return lo',
+      '    if x < lo { lo } else if x > hi { hi } else { x }',
+      '}',
+      '',
+      'fn sum_to(n: U32) -> U32 {',
+      '    requires n <= 16u32',
+      '    returns(out => out <= 16u32)',
+      '    var i = 0u32',
+      '    while i < n {',
+      '        invariant i <= n',
+      '        decreases n - i',
+      '        i = i + 1u32',
+      '    }',
+      '    proof {',
+      '        prove i == n',
+      '    }',
+      '    i',
+      '}',
+      '',
+      'lemma doubled_even(k: U32) {',
+      '    requires k < 32u32',
+      '    prove doubled(k) == k + k',
+      '    by bmc(32)',
+      '}',
+      '',
+      'proof "clamp and forall" {',
+      '    let v = clamp_u32(100u32, 10u32, 50u32)',
+      '    prove v == 50u32',
+      '    prove forall(idx: U32 in 0u32..4u32, doubled(idx) == idx + idx)',
+      '}',
+      '',
+      'test "smoke" {',
+      '    assert(sum_to(4u32) == 4u32)',
+      '}',
+      '',
+    ].join('\n');
+    fs.writeFileSync(mainPath, src, 'utf8');
+
+    const child = spawn(process.execPath, [SERVER_PATH], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, DEW_LANGUAGE_SERVICE: MODULE_PATH },
+    });
+    const client = new LspTestClient(child);
+    try {
+      await client.request('initialize', {
+        processId: process.pid,
+        rootUri: pathToFileURL(tmpDir).href,
+        capabilities: {},
+      });
+      client.notify('initialized', {});
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri, languageId: 'dew', version: 1, text: src },
+      });
+
+      const diags = await client.waitForDiagnostics(uri);
+      assert.deepEqual(
+        diags,
+        [],
+        `expected zero diagnostics for full formal proof syntax (returns/forall binders, guard after requires/returns, by bmc, proof blocks), got ${JSON.stringify(diags)}`,
+      );
+
+      // Hover on `res` inside `returns(res => res >= lo && res <= hi)` resolves its return type `U32`.
+      const hoverRes = await client.request('textDocument/hover', {
+        textDocument: { uri },
+        position: { line: 6, character: 20 },
+      });
+      assert.ok(
+        hoverRes && String(hoverRes.contents?.value || '').includes('let res: U32'),
+        `expected hover on returns binder 'res' with return type U32, got ${JSON.stringify(hoverRes)}`,
+      );
+
+      // Hover on `idx` inside `forall(idx: U32 in 0u32..4u32, doubled(idx) == idx + idx)` resolves `U32`.
+      const hoverIdx = await client.request('textDocument/hover', {
+        textDocument: { uri },
+        position: { line: 35, character: 50 },
+      });
+      assert.ok(
+        hoverIdx && String(hoverIdx.contents?.value || '').includes('let idx: U32'),
+        `expected hover on forall binder 'idx' with type U32, got ${JSON.stringify(hoverIdx)}`,
+      );
+
+      // Hover on proof keywords (`requires`, `returns`, `invariant`, `decreases`, `lemma`, `bmc`, `proof`).
+      for (const [label, line, character, needle] of [
+        ['requires', 5, 6, 'precondition'],
+        ['returns', 6, 6, 'postcondition'],
+        ['invariant', 16, 10, 'Loop header invariant'],
+        ['decreases', 17, 10, 'termination measure'],
+        ['lemma', 26, 2, 'lemma'],
+        ['by', 29, 5, 'bmc'],
+        ['bmc', 29, 8, 'Bounded model checking'],
+        ['proof', 32, 2, 'Proof-only'],
+      ]) {
+        const hv = await client.request('textDocument/hover', {
+          textDocument: { uri },
+          position: { line, character },
+        });
+        assert.ok(
+          hv && String(hv.contents?.value || '').includes(needle),
+          `expected hover doc for '${label}' containing '${needle}', got ${JSON.stringify(hv)}`,
+        );
+      }
+
+      // Completions include proof keywords.
+      const comps = await client.request('textDocument/completion', {
+        textDocument: { uri },
+        position: { line: 21, character: 8 },
+      });
+      const compLabels = new Set((Array.isArray(comps) ? comps : comps?.items || []).map((c) => c.label));
+      for (const kw of ['requires', 'returns', 'invariant', 'decreases', 'prove', 'lemma', 'proof', 'spec', 'forall', 'old', 'bmc']) {
+        assert.ok(compLabels.has(kw), `expected proof keyword '${kw}' in completions`);
+      }
+
+      // Semantic tokens classify contextual `returns`, `proof`, `by`, `bmc` as keywords (type 1).
+      const sem = await client.request('textDocument/semanticTokens/full', {
+        textDocument: { uri },
+      });
+      const decoded = [];
+      let sLine = 0;
+      let sCol = 0;
+      for (let i = 0; i + 4 < sem.data.length; i += 5) {
+        const dl = sem.data[i];
+        const dc = sem.data[i + 1];
+        sLine += dl;
+        sCol = dl === 0 ? sCol + dc : dc;
+        decoded.push({ line: sLine, col: sCol, len: sem.data[i + 2], type: sem.data[i + 3] });
+      }
+      assert.ok(decoded.some((t) => t.line === 6 && t.col === 4 && t.len === 7 && t.type === 1), 'returns must be keyword token');
+      assert.ok(decoded.some((t) => t.line === 29 && t.col === 4 && t.len === 2 && t.type === 1), 'by must be keyword token');
+      assert.ok(decoded.some((t) => t.line === 29 && t.col === 7 && t.len === 3 && t.type === 1), 'bmc must be keyword token');
+      assert.ok(decoded.some((t) => t.line === 32 && t.col === 0 && t.len === 5 && t.type === 1), 'proof must be keyword token');
+
+      // CodeLens distinguishes `proof "..."` ("Run Proof" -> dewdrop.proveProject) from `test "..."` ("Run Test").
+      const lenses = await client.request('textDocument/codeLens', {
+        textDocument: { uri },
+      });
+      const proofLens = lenses.find((l) => l.range.start.line === 32);
+      const testLens = lenses.find((l) => l.range.start.line === 38);
+      assert.ok(
+        proofLens && proofLens.command.title === 'Run Proof' && proofLens.command.command === 'dewdrop.proveProject',
+        `expected 'Run Proof' CodeLens for proof block, got ${JSON.stringify(proofLens)}`,
+      );
+      assert.ok(
+        testLens && testLens.command.title === 'Run Test' && testLens.command.command === 'dewdrop.runTest',
+        `expected 'Run Test' CodeLens for test block, got ${JSON.stringify(testLens)}`,
+      );
+
+      await client.request('shutdown');
+      client.notify('exit');
+    } finally {
+      child.kill();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run just language-service first.`);
   await testDirectWasmModule();
@@ -2049,6 +2219,7 @@ async function main() {
   await testWave3cLspRegressions();
   await testUnaryRefTypesLsp();
   await testStrViewAndLocalKeywordLsp();
+  await testFormalProofSyntaxLsp();
   console.log('DEW LANGUAGE SERVICE TESTS PASSED');
 }
 

@@ -949,10 +949,12 @@ async function runTests() {
       prefixes.has('enum') && prefixes.has('match') && prefixes.has('while') &&
       prefixes.has('extern') && prefixes.has('test') && prefixes.has('spawn') &&
       prefixes.has('proof') && prefixes.has('specfn') && prefixes.has('lemma') &&
-      prefixes.has('requires') && prefixes.has('returns'));
+      prefixes.has('requires') && prefixes.has('returns') &&
+      prefixes.has('invariant') && prefixes.has('decreases') &&
+      prefixes.has('prove') && prefixes.has('forall') && prefixes.has('bmc'));
   }
 
-  // 15. VS Code formal verification commands validation
+  // 15. VS Code formal verification commands & proof grammar validation
   {
     const vscodeDir = path.resolve(__dirname, '..');
     const pkg = JSON.parse(fs.readFileSync(path.join(vscodeDir, 'package.json'), 'utf8'));
@@ -960,6 +962,7 @@ async function runTests() {
     const cmds = new Set((pkg.contributes?.commands || []).map((c) => c.command));
     for (const id of [
       'dewdrop.proveProject',
+      'dewdrop.proveProjectStrict',
       'dewdrop.buildProject',
       'dewdrop.buildProjectWithProofs',
       'dewdrop.buildProjectOptimizeWithProofs',
@@ -967,6 +970,30 @@ async function runTests() {
       assert.ok(cmds.has(id), `package.json must contribute command ${id}`);
       assert.ok(extSrc.includes(`'${id}'`), `extension.js must register command ${id}`);
     }
+
+    const proofLines = [
+      'local spec fn helper(x: U32) -> U32 { x + 1u32 }',
+      'local lemma bound_ok(n: U32) {',
+      '    requires n < 64u32',
+      '    prove helper(n) <= 64u32',
+      '    by bmc(64)',
+      '}',
+      'proof "bounds hold" {',
+      '    prove forall(i: U32 in 0u32..4u32, helper(i) > i)',
+      '}',
+    ];
+    const proofRes = tokenizeLines(dewGrammar, proofLines, vsctm);
+    assertHasScope(proofRes[0], 'local', 'storage.modifier.dew');
+    assertHasScope(proofRes[0], 'spec', 'keyword.control.proof.dew');
+    assertHasScope(proofRes[1], 'local', 'storage.modifier.dew');
+    assertHasScope(proofRes[1], 'lemma', 'keyword.control.proof.dew');
+    assertHasScope(proofRes[1], 'bound_ok', 'entity.name.function.dew');
+    assertHasScope(proofRes[2], 'requires', 'keyword.control.proof.dew');
+    assertHasScope(proofRes[3], 'prove', 'keyword.control.proof.dew');
+    assertHasScope(proofRes[4], 'by', 'keyword.control.proof.dew');
+    assertHasScope(proofRes[4], 'bmc', 'keyword.control.proof.dew');
+    assertHasScope(proofRes[6], 'proof', 'keyword.declaration.test.dew');
+    assertHasScope(proofRes[7], 'forall', 'keyword.control.proof.dew');
   }
 
   console.log(

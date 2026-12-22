@@ -38,13 +38,9 @@ All formal specifications, invariants, and soundness theorems in Dewdrop are **1
 fn clamp_u32(x: U32, lo: U32, hi: U32) -> U32 {
     requires lo <= hi;
     returns(res => res >= lo && res <= hi);
-    if x < lo {
-        lo
-    } else if x > hi {
-        hi
-    } else {
-        x
-    }
+    if x < lo { return lo; }
+    if x > hi { return hi; }
+    x
 }
 
 proof "clamp bounds hold" {
@@ -63,9 +59,21 @@ dew check --prove main.dew
 dew build --opt=release --prove -o app main.dew
 ```
 
-## 3. Self-Hosted Compiler Verification (`just check-self-host-prove`)
+## 3. 100% Full-Repository Self-Verification (`just check-formal-verify`)
 
-Dewdrop formally verifies its own self-hosted compiler (`self_host/`, all 99 modules across `00_schema/` through `40_driver/`) and all 90 CLI tool `.dew` files using `--prove` with **zero `assume` statements**:
+Dewdrop formally verifies **100% of its own codebase — all 363/363 `.dew` files** — natively under `--prove-strict` with **zero `assume` statements** and **zero external proof assistants**, enforced automatically by `just check-formal-verify`:
+
+| Layer | Verified Files | Scope |
+| --- | ---: | --- |
+| **`self_host/`** | **99 / 99** | Dew & C99 compiler, `--prove` kernel (`proof_check.dew`), abstract/induction/eval/JIT engines, Pass D bridge, and T1/T2/T3 theorems (`language_soundness.dew`) |
+| **`runtime/`** | **87 / 87** | Freestanding checked runtime, driver, scratch/arena, collections, SWAR/SIMD, streams/FS/net/TLS, WASI/macOS/Windows/Linux adapters |
+| **`stdlib/`** | **74 / 74** | All 56 auto-resolved modules, 11 pure-Dew C99 `libc_*` modules, and 7 freestanding/specialized modules (including generic instantiations) |
+| **`tooling/`** | **74 / 74** | `dew`, `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `dewdis`, `dewpkg`, Wasm LSP (`tooling/analysis/`), and differential fuzzers (`dewfuzz`, `dewtapefuzz`) |
+| **`dewbug/`** | **16 / 16** | Self-hosted DWARF/PDB/Mach-O/PE decoders, `in_tape_reter`, stdio DAP server, and OS hosts |
+| **`scripts/dew/`** | **13 / 13** | Self-hosted encoder, register-clobber, spill, and fixed-point matrix verification runners |
+| **Total** | **363 / 363 (100%)** | **0 `assume` statements** · enforced by `just check-formal-verify` |
+
+Compiler layer highlights across `self_host/` (`just check-self-host-prove`):
 
 - **`00_schema/`**: IR stride/tag/FMA invariants (`ir_opcodes.dew`), exhaustive `by bmc(N)` opcode/effect disjointness and row-index exactness (`tape_core.dew`), width/int-float/signedness/mask semantics, `eval_pow_mod` termination, and **T1 Core Language Type Soundness + M1–M8 Memory-Safety Models** (`eval_semantics.dew`), proof side-table loop invariants (`proof_tape.dew`), and IR verifier lane/type-class lemmas (`verify_ir.dew`).
 - **`10_frontend/`**: Exhaustive ASCII lexer character-class disjointness and case-folding lemmas (`lexer.dew`), Wasm width/signature/span offset contracts and lemmas (`scalar_types.dew`), `local` visibility isolation and collision-only symbol disambiguation contracts/lemmas (`module_eval.dew`), and proof-lowering statement classification and non-local shift preservation (`proof_lower.dew`).
@@ -73,7 +81,7 @@ Dewdrop formally verifies its own self-hosted compiler (`self_host/`, all 99 mod
 - **`30_backends/`**: System V x86-64 ABI argument register bounds and non-stack-aliasing (`x86.dew`), register-clobber phi-walk termination (`native_clobber.dew`), AArch64 logical bitmask encoder termination and exact encodings (`aarch64.dew`), RISC-V 64 signed12/signed32 range subset and immediate loop invariants (`riscv64.dew`), Wasm ULEB128 termination (`wasm_encode.dew`), and verified pure-scalar JIT allowlist soundness (`proof_jit.dew`).
 - **`40_driver/`**: Proof-driver worklist, parameter-bound collection, and map-lookup loop invariants and termination (`proof_driver.dew`).
 
-Run the self-hosted compiler proof gate or full formal-verification suite directly:
+Run the self-hosted compiler proof gate or full 363/363 formal-verification suite directly:
 
 ```sh
 just check-self-host-prove

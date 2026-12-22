@@ -24,7 +24,8 @@ Runs **100% out of the box** for editing, formatting, and whole-project compilat
 - **Play button (▶) on `.dew` files** / `Dewdrop: Debug Project` — build with debug info and launch native `dewbug` on the current Dew project
 - `Dewdrop: Run Project` — run the current Dew project (`dew run`) in a VS Code task terminal (Play button dropdown)
 - `Dewdrop: Run Project (Release)` — run the current Dew project with release optimizations (`dew run --opt=release`)
-- `Dewdrop: Only Perform Proofs` — verify formal contracts across the current project (`dew check --prove`) without emitting binaries
+- `Dewdrop: Only Perform Proofs` / **Run Proof** CodeLens — verify formal contracts across the current project (`dew prove`) without emitting binaries
+- `Dewdrop: Prove Strictly (--prove-strict)` — require 100% function proof coverage with zero `assume` statements (`dew prove --prove-strict`)
 - `Dewdrop: Build` — build the current Dew project (`dew build`)
 - `Dewdrop: Build with Proofs` — verify contracts and build (`dew build --prove`)
 - `Dewdrop: Build and Optimize with Proofs` — verify contracts and build with release optimizations and proof-verified fact promotion (`dew build --opt=release --prove`)
