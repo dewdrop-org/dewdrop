@@ -190,18 +190,26 @@ static inline void b3_compress_scalar_opt(
 
 #ifdef __x86_64__
 static inline __m256i b3_rotr16_v8(__m256i x) {
+#ifdef __DEWDROP__
+    return _mm256_or_si256(_mm256_srli_epi32(x, 16), _mm256_slli_epi32(x, 16));
+#else
     const __m256i mask = _mm256_setr_epi8(
         2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
         2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13
     );
     return _mm256_shuffle_epi8(x, mask);
+#endif
 }
 static inline __m256i b3_rotr8_v8(__m256i x) {
+#ifdef __DEWDROP__
+    return _mm256_or_si256(_mm256_srli_epi32(x, 8), _mm256_slli_epi32(x, 24));
+#else
     const __m256i mask = _mm256_setr_epi8(
         1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12,
         1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12
     );
     return _mm256_shuffle_epi8(x, mask);
+#endif
 }
 static inline __m256i b3_rotr12_v8(__m256i x) {
     return _mm256_or_si256(_mm256_srli_epi32(x, 12), _mm256_slli_epi32(x, 20));
