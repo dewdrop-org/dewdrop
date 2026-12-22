@@ -1,0 +1,622 @@
+# Suite 8: Checksums, Streaming Hashing, Varints & UTF-8 in Faun
+# 1. crc32        (idiomatic 1-byte LUT + optimized Slicing-by-16 on packed U64 words)
+# 2. xxhash64     (idiomatic byte-loading helper + optimized unrolled 2-stripe on packed U64 words)
+# 3. varint_codec (idiomatic LEB128 byte-loop + optimized 1..3-byte fast-path U32 stream)
+# 4. utf8_count   (idiomatic 1-byte validator + optimized 64-bit SWAR ASCII-skip validator)
+
+import bench_common {bench_run!, splitmix64_step, splitmix64_mix, seed_u32}
+
+data_len : Nat
+data_len = 1048576
+
+varint_n : Nat
+varint_n = 262144
+
+utf8_len : Nat
+utf8_len = 524288
+
+utf8_lines : Nat
+utf8_lines = 8192
+
+xxh_p1 : U64
+xxh_p1 = 11400714785074694791
+
+xxh_p2 : U64
+xxh_p2 = 14029467366897019727
+
+xxh_p3 : U64
+xxh_p3 = 1609587929392839161
+
+xxh_p4 : U64
+xxh_p4 = 9650029242287828579
+
+xxh_p5 : U64
+xxh_p5 = 2870177450012600261
+
+# ============================================================================
+# Shared Helpers & Deterministic Initialization
+# ============================================================================
+
+at_u8 : (List(U8), Nat) -> U8
+at_u8(a, i) -> a.get(i).ok_or(0)
+
+at_u32 : (List(U32), Nat) -> U32
+at_u32(a, i) -> a.get(i).ok_or(0)
+
+at_u64 : (List(U64), Nat) -> U64
+at_u64(a, i) -> a.get(i).ok_or(0)
+
+init_data_buf : Nat -> List(U8)
+init_data_buf(len) ->
+  List.range(len).map(|i| U8.wrap(((i * 131 + 17) ^ (i >> 5)) & 255))
+
+pack_u8_to_u64_loop : (List(U8), Nat, Nat, List(U64)) -> List(U64)
+pack_u8_to_u64_loop(_, i, n, out) if i >= n then out
+pack_u8_to_u64_loop(buf, i, n, out) -> (
+  w = U64.of_le_bytes(
+    at_u8(buf, i),
+    at_u8(buf, i + 1),
+    at_u8(buf, i + 2),
+    at_u8(buf, i + 3),
+    at_u8(buf, i + 4),
+    at_u8(buf, i + 5),
+    at_u8(buf, i + 6),
+    at_u8(buf, i + 7),
+  )
+  pack_u8_to_u64_loop(buf, i + 8, n, out.append(w))
+)
+
+crc_entry_bits : (U32, Nat) -> U32
+crc_entry_bits(c, 0) -> c
+crc_entry_bits(c, k) -> (
+  next = if (c & 1) != 0 then (c >> 1) ^ 0xEDB88320 else c >> 1
+  crc_entry_bits(next, k - 1)
+)
+
+init_crc_t0 : {} -> List(U32)
+init_crc_t0(_) -> List.range(256).map(|b| crc_entry_bits(U32.wrap(b), 8))
+
+init_crc_slice_loop : (List(U32), List(U32), Nat, Nat) -> List(U32)
+init_crc_slice_loop(_, tbl, s, _) if s >= 16 then tbl
+init_crc_slice_loop(t0, tbl, s, b) if b >= 256 then init_crc_slice_loop(t0, tbl, s + 1, 0)
+init_crc_slice_loop(t0, tbl, s, b) -> (
+  prev = at_u32(tbl, (s - 1) * 256 + b)
+  val = (prev >> 8) ^ at_u32(t0, (prev & 255).to_nat())
+  init_crc_slice_loop(t0, tbl.append(val), s, b + 1)
+)
+
+init_crc_s16 : List(U32) -> List(U32)
+init_crc_s16(t0) -> init_crc_slice_loop(t0, t0, 1, 0)
+
+init_varint_loop : (Nat, Nat, U64, List(U64)) -> List(U64)
+init_varint_loop(i, n, _, out) if i >= n then out
+init_varint_loop(i, n, st, out) -> (
+  st1 = splitmix64_step(st)
+  r = splitmix64_mix(st1)
+  bucket = r % 100
+  payload = r >> 16
+  v = if bucket < 70 then (payload & 127)
+    if bucket < 95 then (128 + (payload % 16256))
+    else (16384 + (payload % 1032192))
+  init_varint_loop(i + 1, n, st1, out.append(v))
+)
+
+utf8_mb_chunk : List(U8)
+utf8_mb_chunk = [0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x98, 0x80]
+
+utf8_mb_line : List(U8)
+utf8_mb_line = utf8_mb_chunk
+  .concat(utf8_mb_chunk)
+  .concat(utf8_mb_chunk)
+  .concat(utf8_mb_chunk)
+  .concat(utf8_mb_chunk)
+  .concat(utf8_mb_chunk)
+  .concat(utf8_mb_chunk)
+  .append(0x0A)
+
+init_utf8_loop : (Nat, Nat, List(U8), List(U8), List(U8), List(U8)) -> List(U8)
+init_utf8_loop(line, total, _, _, _, out) if line >= total then out
+init_utf8_loop(line, total, pfx, mid, sfx, out) -> (
+  next = if (line % 5) != 4 then (
+    w = line % 100
+    r = (line * 131 + 7) % 100000
+    out
+      .concat(pfx)
+      .append('0' + U8.wrap(w / 10))
+      .append('0' + U8.wrap(w % 10))
+      .concat(mid)
+      .append('0' + U8.wrap((r / 10000) % 10))
+      .append('0' + U8.wrap((r / 1000) % 10))
+      .append('0' + U8.wrap((r / 100) % 10))
+      .append('0' + U8.wrap((r / 10) % 10))
+      .append('0' + U8.wrap(r % 10))
+      .concat(sfx)
+  ) else (
+    out.concat(utf8_mb_line)
+  )
+  init_utf8_loop(line + 1, total, pfx, mid, sfx, next)
+)
+
+init_utf8_buf : {} -> List(U8)
+init_utf8_buf(_) -> (
+  pfx = "2026-12-04 INFO worker=".to_utf8()
+  mid = " req=".to_utf8()
+  sfx = " status=200 msg=valid_ascii_\n".to_utf8()
+  init_utf8_loop(0, utf8_lines, pfx, mid, sfx, [])
+)
+
+# ============================================================================
+# 1. IEEE CRC-32 (1 MiB buffer: 1-byte LUT vs Slicing-by-16)
+# ============================================================================
+
+crc32_id_loop : (List(U8), List(U32), Nat, Nat, U32) -> U32
+crc32_id_loop(_, _, i, n, crc) if i >= n then crc
+crc32_id_loop(buf, t0, i, n, crc) -> (
+  idx = ((crc ^ U32.of_u8(at_u8(buf, i))) & 255).to_nat()
+  next_crc = (crc >> 8) ^ at_u32(t0, idx)
+  crc32_id_loop(buf, t0, i + 1, n, next_crc)
+)
+
+bench_crc32_idiomatic : (List(U8), List(U32), U64) -> U64
+bench_crc32_idiomatic(buf, t0, seed) -> (
+  n = seed_u32(1048576, seed).to_nat()
+  crc = crc32_id_loop(buf, t0, 0, n, 0xFFFFFFFF)
+  U64.of_u32(crc ^ 0xFFFFFFFF)
+)
+
+crc32_s16_loop : (List(U64), List(U32), Nat, Nat, U32) -> U32
+crc32_s16_loop(_, _, wi, wlim, crc) if wi >= wlim then crc
+crc32_s16_loop(words, s16, wi, wlim, crc) -> (
+  q0 = at_u64(words, wi)
+  q1 = at_u64(words, wi + 1)
+  w0 = U32.wrap(q0) ^ crc
+  w1 = U32.wrap(q0 >> 32)
+  w2 = U32.wrap(q1)
+  w3 = U32.wrap(q1 >> 32)
+  a0 = at_u32(s16, 3840 + (w0 & 255).to_nat()) ^ at_u32(s16, 3584 + ((w0 >> 8) & 255).to_nat())
+  a1 = at_u32(s16, 3328 + ((w0 >> 16) & 255).to_nat()) ^ at_u32(s16, 3072 + (w0 >> 24).to_nat())
+  b0 = at_u32(s16, 2816 + (w1 & 255).to_nat()) ^ at_u32(s16, 2560 + ((w1 >> 8) & 255).to_nat())
+  b1 = at_u32(s16, 2304 + ((w1 >> 16) & 255).to_nat()) ^ at_u32(s16, 2048 + (w1 >> 24).to_nat())
+  c0 = at_u32(s16, 1792 + (w2 & 255).to_nat()) ^ at_u32(s16, 1536 + ((w2 >> 8) & 255).to_nat())
+  c1 = at_u32(s16, 1280 + ((w2 >> 16) & 255).to_nat()) ^ at_u32(s16, 1024 + (w2 >> 24).to_nat())
+  d0 = at_u32(s16, 768 + (w3 & 255).to_nat()) ^ at_u32(s16, 512 + ((w3 >> 8) & 255).to_nat())
+  d1 = at_u32(s16, 256 + ((w3 >> 16) & 255).to_nat()) ^ at_u32(s16, (w3 >> 24).to_nat())
+  next_crc = ((a0 ^ a1) ^ (b0 ^ b1)) ^ ((c0 ^ c1) ^ (d0 ^ d1))
+  crc32_s16_loop(words, s16, wi + 2, wlim, next_crc)
+)
+
+bench_crc32_optimized : (List(U8), List(U64), List(U32), U64) -> U64
+bench_crc32_optimized(buf, words, s16, seed) -> (
+  n = seed_u32(1048576, seed).to_nat()
+  blocks16 = n >> 4
+  wlim = blocks16 << 1
+  crc0 = crc32_s16_loop(words, s16, 0, wlim, 0xFFFFFFFF)
+  crc1 = crc32_id_loop(buf, s16, blocks16 << 4, n, crc0)
+  U64.of_u32(crc1 ^ 0xFFFFFFFF)
+)
+
+# ============================================================================
+# 2. xxHash64 (1 MiB buffer: byte-loading helper vs unrolled 2-stripe fast load)
+# ============================================================================
+
+xxh_round : (U64, U64) -> U64
+xxh_round(acc, input) -> (
+  t = acc + input * xxh_p2
+  ((t << 31) | (t >> 33)) * xxh_p1
+)
+
+xxh_merge_round : (U64, U64) -> U64
+xxh_merge_round(acc, val) -> (
+  v = xxh_round(0, val)
+  (acc ^ v) * xxh_p1 + xxh_p4
+)
+
+load_le64_bytes : (List(U8), Nat) -> U64
+load_le64_bytes(buf, off) -> (
+  b0 = U64.of_u8(at_u8(buf, off))
+  b1 = U64.of_u8(at_u8(buf, off + 1))
+  b2 = U64.of_u8(at_u8(buf, off + 2))
+  b3 = U64.of_u8(at_u8(buf, off + 3))
+  b4 = U64.of_u8(at_u8(buf, off + 4))
+  b5 = U64.of_u8(at_u8(buf, off + 5))
+  b6 = U64.of_u8(at_u8(buf, off + 6))
+  b7 = U64.of_u8(at_u8(buf, off + 7))
+  (((b0 | (b1 << 8)) | ((b2 << 16) | (b3 << 24))) | (((b4 << 32) | (b5 << 40)) | ((b6 << 48) | (b7 << 56))))
+)
+
+xxh_id_stripes : (List(U8), Nat, Nat, U64, U64, U64, U64) -> (Nat, U64, U64, U64, U64)
+xxh_id_stripes(_, p, n, v1, v2, v3, v4) if p + 32 > n then (p, v1, v2, v3, v4)
+xxh_id_stripes(buf, p, n, v1, v2, v3, v4) -> (
+  nv1 = xxh_round(v1, load_le64_bytes(buf, p))
+  nv2 = xxh_round(v2, load_le64_bytes(buf, p + 8))
+  nv3 = xxh_round(v3, load_le64_bytes(buf, p + 16))
+  nv4 = xxh_round(v4, load_le64_bytes(buf, p + 24))
+  xxh_id_stripes(buf, p + 32, n, nv1, nv2, nv3, nv4)
+)
+
+xxh_tail8_bytes : (List(U8), Nat, Nat, U64) -> (Nat, U64)
+xxh_tail8_bytes(_, p, n, h) if p + 8 > n then (p, h)
+xxh_tail8_bytes(buf, p, n, h) -> (
+  k1 = xxh_round(0, load_le64_bytes(buf, p))
+  h1 = h ^ k1
+  h2 = ((h1 << 27) | (h1 >> 37)) * xxh_p1 + xxh_p4
+  xxh_tail8_bytes(buf, p + 8, n, h2)
+)
+
+xxh_tail4_bytes : (List(U8), Nat, Nat, U64) -> (Nat, U64)
+xxh_tail4_bytes(_, p, n, h) if p + 4 > n then (p, h)
+xxh_tail4_bytes(buf, p, n, h) -> (
+  k1 = U64.of_u8(at_u8(buf, p))
+    | (U64.of_u8(at_u8(buf, p + 1)) << 8)
+    | (U64.of_u8(at_u8(buf, p + 2)) << 16)
+    | (U64.of_u8(at_u8(buf, p + 3)) << 24)
+  h1 = h ^ (k1 * xxh_p1)
+  h2 = ((h1 << 23) | (h1 >> 41)) * xxh_p2 + xxh_p3
+  xxh_tail4_bytes(buf, p + 4, n, h2)
+)
+
+xxh_tail1_bytes : (List(U8), Nat, Nat, U64) -> U64
+xxh_tail1_bytes(_, p, n, h) if p >= n then h
+xxh_tail1_bytes(buf, p, n, h) -> (
+  h1 = h ^ (U64.of_u8(at_u8(buf, p)) * xxh_p5)
+  h2 = ((h1 << 11) | (h1 >> 53)) * xxh_p1
+  xxh_tail1_bytes(buf, p + 1, n, h2)
+)
+
+xxh_avalanche : U64 -> U64
+xxh_avalanche(h0) -> (
+  h1 = (h0 ^ (h0 >> 33)) * xxh_p2
+  h2 = (h1 ^ (h1 >> 29)) * xxh_p3
+  h2 ^ (h2 >> 32)
+)
+
+xxh_merge_all : (U64, U64, U64, U64) -> U64
+xxh_merge_all(v1, v2, v3, v4) -> (
+  h0 = ((v1 << 1) | (v1 >> 63))
+    + ((v2 << 7) | (v2 >> 57))
+    + ((v3 << 12) | (v3 >> 52))
+    + ((v4 << 18) | (v4 >> 46))
+  h1 = xxh_merge_round(h0, v1)
+  h2 = xxh_merge_round(h1, v2)
+  h3 = xxh_merge_round(h2, v3)
+  xxh_merge_round(h3, v4)
+)
+
+bench_xxhash64_idiomatic : (List(U8), U64) -> U64
+bench_xxhash64_idiomatic(buf, seed) -> (
+  n = seed_u32(1048576, seed).to_nat()
+  (p0, h0) = if n >= 32 then (
+    (p1, v1, v2, v3, v4) = xxh_id_stripes(buf, 0, n, xxh_p1 + xxh_p2, xxh_p2, U64.zero, U64.zero - xxh_p1)
+    (p1, xxh_merge_all(v1, v2, v3, v4))
+  ) else (
+    (0, xxh_p5)
+  )
+  (p2, h1) = xxh_tail8_bytes(buf, p0, n, h0 + U64.wrap(n))
+  (p3, h2) = xxh_tail4_bytes(buf, p2, n, h1)
+  h3 = xxh_tail1_bytes(buf, p3, n, h2)
+  xxh_avalanche(h3)
+)
+
+xxh_opt_stripes2 : (List(U64), Nat, Nat, U64, U64, U64, U64) -> (Nat, U64, U64, U64, U64)
+xxh_opt_stripes2(_, wi, wlim, v1, v2, v3, v4) if wi + 8 > wlim then (wi, v1, v2, v3, v4)
+xxh_opt_stripes2(words, wi, wlim, v1, v2, v3, v4) -> (
+  t1 = v1 + at_u64(words, wi) * xxh_p2
+  a1 = ((t1 << 31) | (t1 >> 33)) * xxh_p1
+  t2 = v2 + at_u64(words, wi + 1) * xxh_p2
+  a2 = ((t2 << 31) | (t2 >> 33)) * xxh_p1
+  t3 = v3 + at_u64(words, wi + 2) * xxh_p2
+  a3 = ((t3 << 31) | (t3 >> 33)) * xxh_p1
+  t4 = v4 + at_u64(words, wi + 3) * xxh_p2
+  a4 = ((t4 << 31) | (t4 >> 33)) * xxh_p1
+
+  u1 = a1 + at_u64(words, wi + 4) * xxh_p2
+  b1 = ((u1 << 31) | (u1 >> 33)) * xxh_p1
+  u2 = a2 + at_u64(words, wi + 5) * xxh_p2
+  b2 = ((u2 << 31) | (u2 >> 33)) * xxh_p1
+  u3 = a3 + at_u64(words, wi + 6) * xxh_p2
+  b3 = ((u3 << 31) | (u3 >> 33)) * xxh_p1
+  u4 = a4 + at_u64(words, wi + 7) * xxh_p2
+  b4 = ((u4 << 31) | (u4 >> 33)) * xxh_p1
+  xxh_opt_stripes2(words, wi + 8, wlim, b1, b2, b3, b4)
+)
+
+xxh_opt_stripes1 : (List(U64), Nat, Nat, U64, U64, U64, U64) -> (Nat, U64, U64, U64, U64)
+xxh_opt_stripes1(_, wi, wlim, v1, v2, v3, v4) if wi + 4 > wlim then (wi, v1, v2, v3, v4)
+xxh_opt_stripes1(words, wi, wlim, v1, v2, v3, v4) -> (
+  nv1 = xxh_round(v1, at_u64(words, wi))
+  nv2 = xxh_round(v2, at_u64(words, wi + 1))
+  nv3 = xxh_round(v3, at_u64(words, wi + 2))
+  nv4 = xxh_round(v4, at_u64(words, wi + 3))
+  xxh_opt_stripes1(words, wi + 4, wlim, nv1, nv2, nv3, nv4)
+)
+
+xxh_tail8_words : (List(U64), Nat, Nat, U64) -> (Nat, U64)
+xxh_tail8_words(_, wi, wlim, h) if wi >= wlim then (wi, h)
+xxh_tail8_words(words, wi, wlim, h) -> (
+  k1 = xxh_round(0, at_u64(words, wi))
+  h1 = h ^ k1
+  h2 = ((h1 << 27) | (h1 >> 37)) * xxh_p1 + xxh_p4
+  xxh_tail8_words(words, wi + 1, wlim, h2)
+)
+
+bench_xxhash64_optimized : (List(U8), List(U64), U64) -> U64
+bench_xxhash64_optimized(buf, words, seed) -> (
+  n = seed_u32(1048576, seed).to_nat()
+  wlim = n >> 3
+  (wi0, h0) = if n >= 32 then (
+    (wi1, v1, v2, v3, v4) = xxh_opt_stripes2(words, 0, wlim, xxh_p1 + xxh_p2, xxh_p2, U64.zero, U64.zero - xxh_p1)
+    (wi2, fv1, fv2, fv3, fv4) = xxh_opt_stripes1(words, wi1, wlim, v1, v2, v3, v4)
+    (wi2, xxh_merge_all(fv1, fv2, fv3, fv4))
+  ) else (
+    (0, xxh_p5)
+  )
+  (wi3, h1) = xxh_tail8_words(words, wi0, wlim, h0 + U64.wrap(n))
+  (p1, h2) = xxh_tail4_bytes(buf, wi3 << 3, n, h1)
+  h3 = xxh_tail1_bytes(buf, p1, n, h2)
+  xxh_avalanche(h3)
+)
+
+# ============================================================================
+# 3. Unsigned LEB128 Varint Codec (262,144 deltas)
+# ============================================================================
+
+# --- Idiomatic: byte-loop encode + byte-loop decode on List(U8) ---
+
+varint_enc_one_id : (U64, List(U8)) -> List(U8)
+varint_enc_one_id(v, out) if v < 128 then out.append(U8.wrap(v))
+varint_enc_one_id(v, out) -> varint_enc_one_id(v >> 7, out.append(U8.wrap((v & 127) | 128)))
+
+varint_enc_id_loop : (List(U64), Nat, Nat, List(U8)) -> List(U8)
+varint_enc_id_loop(_, i, n, out) if i >= n then out
+varint_enc_id_loop(vals, i, n, out) ->
+  varint_enc_id_loop(vals, i + 1, n, varint_enc_one_id(at_u64(vals, i), out))
+
+varint_dec_one_id : (List(U8), U32, U64, U32) -> (U32, U64)
+varint_dec_one_id(enc, p, v, shift) -> (
+  b = at_u8(enc, p.to_nat())
+  v1 = v | (U64.of_u8(b & 127) << shift.to_nat())
+  if (b & 128) == 0 then (p + 1, v1)
+  else varint_dec_one_id(enc, p + 1, v1, shift + 7)
+)
+
+varint_dec_id_loop : (List(U8), U32, Nat, Nat, U64) -> U64
+varint_dec_id_loop(_, _, i, n, sum) if i >= n then sum
+varint_dec_id_loop(enc, p, i, n, sum) -> (
+  (p1, v) = varint_dec_one_id(enc, p, U64.zero, 0)
+  varint_dec_id_loop(enc, p1, i + 1, n, sum + v)
+)
+
+bench_varint_idiomatic : (List(U64), U64) -> U64
+bench_varint_idiomatic(vals, seed) -> (
+  n = seed_u32(262144, seed).to_nat()
+  enc = varint_enc_id_loop(vals, 0, n, [])
+  encoded_len = U64.wrap(enc.len())
+  decoded_sum = varint_dec_id_loop(enc, 0, 0, n, U64.zero)
+  (encoded_len * 1000003) ^ decoded_sum
+)
+
+# --- Optimized: 1..3-byte fast-path packed into List(U32) byte stream ---
+
+varint_enc_slow_u32 : (U64, U64, U32, List(U32)) -> (U64, U32, List(U32))
+varint_enc_slow_u32(v, acc, bits, out) -> (
+  b = if v >= 128 then (v & 127) | 128 else v
+  acc1 = acc | (b << bits.to_nat())
+  nb = bits + 8
+  (acc2, bits2, out2) = if nb >= 32 then (acc1 >> 32, nb - 32, out.append(U32.wrap(acc1)))
+    else (acc1, nb, out)
+  if v >= 128 then varint_enc_slow_u32(v >> 7, acc2, bits2, out2)
+  else (acc2, bits2, out2)
+)
+
+varint_enc_opt_loop : (List(U64), Nat, Nat, U64, U32, List(U32)) -> (Nat, List(U32))
+varint_enc_opt_loop(_, i, n, acc, bits, out) if i >= n then (
+  total_bytes = (out.len() << 2) + (bits >> 3).to_nat()
+  out1 = if bits > 0 then out.append(U32.wrap(acc)) else out
+  (total_bytes, out1.append(U32.zero).append(U32.zero))
+)
+varint_enc_opt_loop(vals, i, n, acc, bits, out) -> (
+  v = at_u64(vals, i)
+  if v < 16384 return (
+    hi = v >> 7
+    cont = (hi + 127) >> 7
+    w = (v & 127) | (cont << 7) | (hi << 8)
+    acc1 = acc | (w << bits.to_nat())
+    nb = bits + 8 + (U32.wrap(cont) << 3)
+    if nb >= 32 return
+      varint_enc_opt_loop(vals, i + 1, n, acc1 >> 32, nb - 32, out.append(U32.wrap(acc1)))
+    varint_enc_opt_loop(vals, i + 1, n, acc1, nb, out)
+  )
+  if v < 2097152 return (
+    w = (v & 127) | 128 | (((v >> 7) & 127) << 8) | 32768 | ((v >> 14) << 16)
+    acc1 = acc | (w << bits.to_nat())
+    nb = bits + 24
+    if nb >= 32 return
+      varint_enc_opt_loop(vals, i + 1, n, acc1 >> 32, nb - 32, out.append(U32.wrap(acc1)))
+    varint_enc_opt_loop(vals, i + 1, n, acc1, nb, out)
+  )
+  (acc2, bits2, out2) = varint_enc_slow_u32(v, acc, bits, out)
+  varint_enc_opt_loop(vals, i + 1, n, acc2, bits2, out2)
+)
+
+varint_dec_slow_u32 : (List(U32), U32, U64, U32, U64, U32) -> (U32, U64, U32, U64)
+varint_dec_slow_u32(words, wi, acc, bits, v, shift) if bits < 8 then
+  varint_dec_slow_u32(words, wi + 1, acc | (U64.of_u32(at_u32(words, wi.to_nat())) << bits.to_nat()), bits + 32, v, shift)
+varint_dec_slow_u32(words, wi, acc, bits, v, shift) -> (
+  b = acc & 255
+  v1 = v | ((b & 127) << shift.to_nat())
+  if b < 128 then (wi, acc >> 8, bits - 8, v1)
+  else varint_dec_slow_u32(words, wi, acc >> 8, bits - 8, v1, shift + 7)
+)
+
+varint_dec_opt_loop : (List(U32), U32, U64, U32, Nat, U64) -> U64
+varint_dec_opt_loop(_, _, _, _, 0, sum) -> sum
+varint_dec_opt_loop(words, wi, acc, bits, rem, sum) -> (
+  b0 = acc & 255
+  b1 = (acc >> 8) & 255
+  if (b0 & b1) < 128 return (
+    two = b0 >> 7
+    mask = U64.zero - two
+    v = (b0 & 127) | ((b1 & mask) << 7)
+    sh = 8 + (U32.wrap(two) << 3)
+    next_acc = acc >> sh.to_nat()
+    next_bits = bits - sh
+    if next_bits < 24 return
+      varint_dec_opt_loop(words, wi + 1, next_acc | (U64.of_u32(at_u32(words, wi.to_nat())) << next_bits.to_nat()), next_bits + 32, rem - 1, sum + v)
+    varint_dec_opt_loop(words, wi, next_acc, next_bits, rem - 1, sum + v)
+  )
+  b2 = (acc >> 16) & 255
+  if b2 < 128 return (
+    v = (b0 & 127) | ((b1 & 127) << 7) | (b2 << 14)
+    next_acc = acc >> 24
+    next_bits = bits - 24
+    if next_bits < 24 return
+      varint_dec_opt_loop(words, wi + 1, next_acc | (U64.of_u32(at_u32(words, wi.to_nat())) << next_bits.to_nat()), next_bits + 32, rem - 1, sum + v)
+    varint_dec_opt_loop(words, wi, next_acc, next_bits, rem - 1, sum + v)
+  )
+  v0 = (b0 & 127) | ((b1 & 127) << 7) | ((b2 & 127) << 14)
+  (wi2, acc2, bits2, v_full) = varint_dec_slow_u32(words, wi, acc >> 24, bits - 24, v0, 21)
+  if bits2 < 24 return
+    varint_dec_opt_loop(words, wi2 + 1, acc2 | (U64.of_u32(at_u32(words, wi2.to_nat())) << bits2.to_nat()), bits2 + 32, rem - 1, sum + v_full)
+  varint_dec_opt_loop(words, wi2, acc2, bits2, rem - 1, sum + v_full)
+)
+
+bench_varint_optimized : (List(U64), U64) -> U64
+bench_varint_optimized(vals, seed) -> (
+  n = seed_u32(262144, seed).to_nat()
+  (enc_bytes, enc_words) = varint_enc_opt_loop(vals, 0, n, U64.zero, 0, [])
+  acc0 = U64.of_u32(at_u32(enc_words, 0))
+  decoded_sum = varint_dec_opt_loop(enc_words, 1, acc0, 32, n, U64.zero)
+  (U64.wrap(enc_bytes) * 1000003) ^ decoded_sum
+)
+
+# ============================================================================
+# 4. UTF-8 Validation & Codepoint Counting (512 KiB valid UTF-8)
+# ============================================================================
+
+utf8_id_loop : (List(U8), Nat, Nat, U64, U64) -> U64
+utf8_id_loop(_, i, n, cp, mb) if i >= n then cp * 1000003 + mb * 131 + 1
+utf8_id_loop(buf, i, n, cp, mb) -> (
+  b0 = at_u8(buf, i)
+  if b0 < 0x80 return utf8_id_loop(buf, i + 1, n, cp + 1, mb)
+  if (b0 >= 0xC2) & (b0 <= 0xDF) return (
+    if (i + 1 >= n) | ((at_u8(buf, i + 1) & 0xC0) != 0x80) then cp * 1000003 + mb * 131
+    else utf8_id_loop(buf, i + 2, n, cp + 1, mb + 1)
+  )
+  if (b0 >= 0xE0) & (b0 <= 0xEF) return (
+    if i + 2 >= n return cp * 1000003 + mb * 131
+    b1 = at_u8(buf, i + 1)
+    b2 = at_u8(buf, i + 2)
+    if ((b1 & 0xC0) != 0x80) | ((b2 & 0xC0) != 0x80) return cp * 1000003 + mb * 131
+    if ((b0 == 0xE0) & (b1 < 0xA0)) | ((b0 == 0xED) & (b1 >= 0xA0)) return cp * 1000003 + mb * 131
+    utf8_id_loop(buf, i + 3, n, cp + 1, mb + 1)
+  )
+  if (b0 >= 0xF0) & (b0 <= 0xF4) return (
+    if i + 3 >= n return cp * 1000003 + mb * 131
+    b1 = at_u8(buf, i + 1)
+    b2 = at_u8(buf, i + 2)
+    b3 = at_u8(buf, i + 3)
+    if ((b1 & 0xC0) != 0x80) | ((b2 & 0xC0) != 0x80) | ((b3 & 0xC0) != 0x80) return cp * 1000003 + mb * 131
+    if ((b0 == 0xF0) & (b1 < 0x90)) | ((b0 == 0xF4) & (b1 >= 0x90)) return cp * 1000003 + mb * 131
+    utf8_id_loop(buf, i + 4, n, cp + 1, mb + 1)
+  )
+  cp * 1000003 + mb * 131
+)
+
+bench_utf8_idiomatic : (List(U8), U64) -> U64
+bench_utf8_idiomatic(buf, seed) -> (
+  n = seed_u32(524288, seed).to_nat()
+  utf8_id_loop(buf, 0, n, U64.zero, U64.zero)
+)
+
+# --- Optimized: 64-bit SWAR ASCII-skip (32B + 8B) + zero-shift UTF-8 validator ---
+
+utf8_hi_mask : U64
+utf8_hi_mask = 0x8080808080808080
+
+utf8_skip_ascii32 : (List(U64), Nat, Nat, U64) -> (Nat, U64)
+utf8_skip_ascii32(_, wi, lim4, cp) if wi >= lim4 then (wi, cp)
+utf8_skip_ascii32(words, wi, lim4, cp) -> (
+  w0 = at_u64(words, wi)
+  w1 = at_u64(words, wi + 1)
+  w2 = at_u64(words, wi + 2)
+  w3 = at_u64(words, wi + 3)
+  if (((w0 | w1) | (w2 | w3)) & utf8_hi_mask) != 0 then (wi, cp)
+  else utf8_skip_ascii32(words, wi + 4, lim4, cp + 32)
+)
+
+utf8_skip_ascii8 : (List(U64), Nat, Nat, U64) -> (Nat, U64)
+utf8_skip_ascii8(_, wi, lim_w, cp) if wi >= lim_w then (wi, cp)
+utf8_skip_ascii8(words, wi, lim_w, cp) -> (
+  if (at_u64(words, wi) & utf8_hi_mask) != 0 then (wi, cp)
+  else utf8_skip_ascii8(words, wi + 1, lim_w, cp + 8)
+)
+
+utf8_opt_loop : (List(U8), List(U64), Nat, Nat, U64, U64) -> U64
+utf8_opt_loop(_, _, i, n, cp, mb) if i >= n then cp * 1000003 + mb * 131 + 1
+utf8_opt_loop(buf, words, i, n, cp, mb) -> (
+  b0 = at_u8(buf, i)
+  if b0 < 0x80 return (
+    if (i & 7) == 0 return (
+      lim_w = n >> 3
+      lim4 = if lim_w >= 4 then lim_w - 3 else 0
+      (wi1, c1) = utf8_skip_ascii32(words, i >> 3, lim4, cp)
+      (wi2, c2) = utf8_skip_ascii8(words, wi1, lim_w, c1)
+      i2 = wi2 << 3
+      if i2 > i then utf8_opt_loop(buf, words, i2, n, c2, mb)
+      else utf8_opt_loop(buf, words, i + 1, n, cp + 1, mb)
+    )
+    utf8_opt_loop(buf, words, i + 1, n, cp + 1, mb)
+  )
+  if b0 < 0xE0 return (
+    if (b0 < 0xC2) | (i + 1 >= n) | ((at_u8(buf, i + 1) & 0xC0) != 0x80) then cp * 1000003 + mb * 131
+    else utf8_opt_loop(buf, words, i + 2, n, cp + 1, mb + 1)
+  )
+  if b0 < 0xF0 return (
+    if i + 2 >= n return cp * 1000003 + mb * 131
+    b1 = at_u8(buf, i + 1)
+    b2 = at_u8(buf, i + 2)
+    if ((b1 & 0xC0) != 0x80) | ((b2 & 0xC0) != 0x80) return cp * 1000003 + mb * 131
+    if ((b0 == 0xE0) & (b1 < 0xA0)) | ((b0 == 0xED) & (b1 >= 0xA0)) return cp * 1000003 + mb * 131
+    utf8_opt_loop(buf, words, i + 3, n, cp + 1, mb + 1)
+  )
+  if b0 <= 0xF4 return (
+    if i + 3 >= n return cp * 1000003 + mb * 131
+    b1 = at_u8(buf, i + 1)
+    b2 = at_u8(buf, i + 2)
+    b3 = at_u8(buf, i + 3)
+    if ((b1 & 0xC0) != 0x80) | ((b2 & 0xC0) != 0x80) | ((b3 & 0xC0) != 0x80) return cp * 1000003 + mb * 131
+    if ((b0 == 0xF0) & (b1 < 0x90)) | ((b0 == 0xF4) & (b1 >= 0x90)) return cp * 1000003 + mb * 131
+    utf8_opt_loop(buf, words, i + 4, n, cp + 1, mb + 1)
+  )
+  cp * 1000003 + mb * 131
+)
+
+bench_utf8_optimized : (List(U8), List(U64), U64) -> U64
+bench_utf8_optimized(buf, words, seed) -> (
+  n = seed_u32(524288, seed).to_nat()
+  utf8_opt_loop(buf, words, 0, n, U64.zero, U64.zero)
+)
+
+# ============================================================================
+# Entry Point
+# ============================================================================
+
+main!(host) -> (
+  data_buf = init_data_buf(data_len)
+  data_words = pack_u8_to_u64_loop(data_buf, 0, data_len, [])
+  crc_t0 = init_crc_t0({})
+  crc_s16 = init_crc_s16(crc_t0)
+  varint_vals = init_varint_loop(0, varint_n, 0x123456789ABCDEF0, [])
+  utf8_buf = init_utf8_buf({})
+  utf8_words = pack_u8_to_u64_loop(utf8_buf, 0, utf8_len, []).append(U64.zero)
+
+  bench_run!(host, "crc32", "idiomatic", |seed| bench_crc32_idiomatic(data_buf, crc_t0, seed), 15000000, 15)
+  bench_run!(host, "crc32", "optimized", |seed| bench_crc32_optimized(data_buf, data_words, crc_s16, seed), 15000000, 15)
+  bench_run!(host, "xxhash64", "idiomatic", |seed| bench_xxhash64_idiomatic(data_buf, seed), 15000000, 15)
+  bench_run!(host, "xxhash64", "optimized", |seed| bench_xxhash64_optimized(data_buf, data_words, seed), 15000000, 15)
+  bench_run!(host, "varint_codec", "idiomatic", |seed| bench_varint_idiomatic(varint_vals, seed), 15000000, 15)
+  bench_run!(host, "varint_codec", "optimized", |seed| bench_varint_optimized(varint_vals, seed), 15000000, 15)
+  bench_run!(host, "utf8_count", "idiomatic", |seed| bench_utf8_idiomatic(utf8_buf, seed), 15000000, 15)
+  bench_run!(host, "utf8_count", "optimized", |seed| bench_utf8_optimized(utf8_buf, utf8_words, seed), 15000000, 15)
+  host.exit!(0)
+)
