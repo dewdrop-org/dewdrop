@@ -1317,7 +1317,7 @@ recursive fn native_licm_mark_chain(tape: Words, is_inv: Words, hoist: Words, no
         native_licm_mark_chain(tape, is_inv, hoist, al, hdr, lb);
         return;
     }
-    if op == OP_ARG_LINK || op == OP_GUARD_TRUE {
+    if op == OP_ARG_LINK || op == OP_GUARD_TRUE || op == OP_MEM_LOAD {
         let l = unalias(tape, tape[node + 1]);
         native_licm_mark_chain(tape, is_inv, hoist, l, hdr, lb);
         return;
@@ -1603,14 +1603,18 @@ fn native_loop_licm_ivsr_once(tape: Words, result: U32, prof: TargetProfile, all
         }
 
         // Single fused scan of (hdr, lb): count phis/branches, mark nested rows (when allow_outer),
-        // detect loop muls, and mark loop-invariant pure integer instructions.
+        // detect loop muls, collect C memory stores/barriers, and mark loop-invariant pure integer instructions.
         var phi_cnt = 0u32;
         var br_cnt = 0u32;
+        var first_br = 0u32;
         var second_br = 0u32;
         var nest_end = 0u32;
         var has_loop_mul = false;
         var has_len_mut = false;
         var has_len_or_guard = false;
+        var has_mem_barrier = false;
+        var has_mem_load = false;
+        let loop_stores: Array<U32> = [];
         var inv_cnt = 0u32;
         var has_csplat = false;
         var r = hdr + 7;
@@ -1627,20 +1631,30 @@ fn native_loop_licm_ivsr_once(tape: Words, result: U32, prof: TargetProfile, all
             }
             if rop == OP_CALL || rop == OP_CALL_INDIRECT {
                 has_len_mut = true;
+                has_mem_barrier = true;
             } else if rop == OP_RUNTIME_CALL {
+                has_mem_barrier = true;
                 let svc_l = tape[r + 1] & RUNTIME_SVC_MASK;
                 if native_len_svc_is_len(svc_l) {
                     has_len_or_guard = true;
                 } else if !native_len_svc_preserves_len(svc_l) && !native_len_svc_is_set(svc_l) {
                     has_len_mut = true;
                 }
+            } else if rop == OP_MEM_STORE {
+                if loop_stores.length < 32u32 { loop_stores.push(r); } else { has_mem_barrier = true; }
+            } else if rop == OP_MEM_LOAD {
+                has_mem_load = true;
             } else if rop == OP_GUARD_TRUE {
                 has_len_or_guard = true;
+            } else if rop == OP_BLACK_BOX || rop == OP_TRAP || rop == OP_OBJECT_STORE || rop == OP_OBJECT_REPLACE ||
+                packed_mem_op(rop) || (native_effect_op(rop) && rop != OP_STACK_ALLOCA && rop != OP_ADDR_STATIC && rop != OP_ADDR_FUNC) {
+                has_mem_barrier = true;
             }
             if rop == OP_PHI && tape[r + 2] == hdr {
                 phi_cnt = phi_cnt + 1;
             } else if rop == OP_BRANCH {
                 br_cnt = br_cnt + 1;
+                if br_cnt == 1u32 { first_br = r; }
                 if br_cnt == 2u32 { second_br = r; }
             } else if !nested_r {
                 if rop == OP_I32_MUL || rop == OP_I64_MUL { has_loop_mul = true; }
@@ -1722,6 +1736,52 @@ fn native_loop_licm_ivsr_once(tape: Words, result: U32, prof: TargetProfile, all
                         is_inv[ri] = 2;
                         native_licm_mark_chain(tape, is_inv, hoist, r, hdr, lb);
                         hoisted_roots = hoisted_roots + 1;
+                    }
+                }
+                r = r + 7;
+                ri = ri + 1;
+            }
+        }
+        // 0b. Hoist non-volatile, non-faulting loop-invariant C `OP_MEM_LOAD`s proven disjoint
+        //     from every `OP_MEM_STORE` in the loop via C99 TBAA, `restrict`, or object provenance.
+        if inner && !multi_back && !has_mem_barrier && has_mem_load && first_br != 0u32 {
+            let must_enter_m = if br_cnt == 1u32 { native_licm_loop_must_enter(tape, hdr, pre_edge, lb) } else { false };
+            var mem_hoisted = 0u32;
+            r = hdr + 7;
+            ri = hdr_ri + 1;
+            while r < lb && mem_hoisted < 6u32 {
+                if tape[r] == OP_MEM_LOAD && r != result && is_inv[ri] != 2 &&
+                    (tape[r + 2] & (32u32 | MEM_LOAD_SPAN_BIT | MEM_LOAD_RT_MEM_BIT)) == 0u32 &&
+                    (tape[r + 2] & 15u32) != 0u32 {
+                    let addr_m = unalias(tape, tape[r + 1]);
+                    if addr_m >= TAPE_FIRST_ROW && native_licm_is_inv(tape, is_inv, addr_m, pre_edge) {
+                        var safe_no_fault = r < first_br || (must_enter_m && br_cnt == 1u32);
+                        if !safe_no_fault {
+                            let ad_m = m2r_decomp_addr(tape, addr_m);
+                            let ab_m = u32_low(ad_m);
+                            if ab_m >= TAPE_FIRST_ROW && ab_m < tape.length && u32_high(ad_m) == 0u32 &&
+                                (tape[ab_m] == OP_ADDR_STATIC || tape[ab_m] == OP_STACK_ALLOCA) {
+                                safe_no_fault = true;
+                            }
+                        }
+                        if safe_no_fault {
+                            var all_disj = true;
+                            var si_m = 0u32;
+                            while si_m < loop_stores.length {
+                                if !m2r_mem_rows_disjoint(tape, r, loop_stores[si_m]) {
+                                    all_disj = false;
+                                    break;
+                                }
+                                si_m = si_m + 1u32;
+                            }
+                            if all_disj {
+                                is_inv[ri] = 2;
+                                inv_cnt = inv_cnt + 1;
+                                native_licm_mark_chain(tape, is_inv, hoist, r, hdr, lb);
+                                hoisted_roots = hoisted_roots + 1;
+                                mem_hoisted = mem_hoisted + 1u32;
+                            }
+                        }
                     }
                 }
                 r = r + 7;
@@ -1963,7 +2023,7 @@ fn native_loop_licm_ivsr_once(tape: Words, result: U32, prof: TargetProfile, all
                 idx = idx - 1;
                 if (!allow_outer || in_nested[idx] == 0) && is_inv[idx] == 2 && hoist[idx] == 0 && vuse[idx] != 0 {
                     let rop = tape[r];
-                    if rop == OP_ARG_LINK || rop == OP_GUARD_TRUE { continue; }
+                    if rop == OP_ARG_LINK || rop == OP_GUARD_TRUE || rop == OP_MEM_LOAD { continue; }
                     if rop == OP_RUNTIME_CALL {
                         if !multi_back {
                             native_licm_mark_chain(tape, is_inv, hoist, r, hdr, lb);
@@ -2140,7 +2200,7 @@ fn native_loop_licm_ivsr_once(tape: Words, result: U32, prof: TargetProfile, all
                         let is_zop = native_licm_zero_op(hop);
                         let hl = if is_zop || hop == OP_RUNTIME_CALL { tape[hr + 1] }
                             else { native_licm_resolve(tape, out, is_orig, remap, tape[hr + 1]) };
-                        let hrr = if is_zop || native_licm_unary_op(hop) || hop == OP_ARG_LINK || hop == OP_GUARD_TRUE { tape[hr + 2] }
+                        let hrr = if is_zop || native_licm_unary_op(hop) || hop == OP_ARG_LINK || hop == OP_GUARD_TRUE || hop == OP_MEM_LOAD { tape[hr + 2] }
                             else { native_licm_resolve(tape, out, is_orig, remap, tape[hr + 2]) };
                         let np = native_licm_push_row(out, is_orig, hop, hl, hrr, tape[hr + 6]);
                         if hop == OP_SELECT {
@@ -2512,7 +2572,7 @@ fn cse_mem_load_key(tape: Words, row: U32, out: Words) -> Bool {
         }
     }
     out.push(base); out.push(idx_root); out.push(kse); out.push(c1);
-    out.push(c2); out.push(disp_lo); out.push(mf); out.push(tape[row + 6]);
+    out.push(c2); out.push(disp_lo); out.push(mf & 511u32); out.push(tape[row + 6]);
     true
 }
 
@@ -2548,7 +2608,22 @@ fn native_local_pure_cse(tape: Words, result: U32) -> Unit {
             continue;
         }
         if op == OP_MEM_STORE {
-            ml_len = 0;
+            var wi_m = 0u32;
+            var ri_m = 0u32;
+            while ri_m < ml_len {
+                if m2r_mem_rows_disjoint(tape, ml_tab[ri_m + 8], row) {
+                    if wi_m != ri_m {
+                        ml_tab[wi_m] = ml_tab[ri_m]; ml_tab[wi_m + 1] = ml_tab[ri_m + 1];
+                        ml_tab[wi_m + 2] = ml_tab[ri_m + 2]; ml_tab[wi_m + 3] = ml_tab[ri_m + 3];
+                        ml_tab[wi_m + 4] = ml_tab[ri_m + 4]; ml_tab[wi_m + 5] = ml_tab[ri_m + 5];
+                        ml_tab[wi_m + 6] = ml_tab[ri_m + 6]; ml_tab[wi_m + 7] = ml_tab[ri_m + 7];
+                        ml_tab[wi_m + 8] = ml_tab[ri_m + 8];
+                    }
+                    wi_m = wi_m + 9u32;
+                }
+                ri_m = ri_m + 9u32;
+            }
+            ml_len = wi_m;
             row = row + 7;
             continue;
         }
