@@ -95,6 +95,18 @@ static uint32_t caller_aliasing_after_inline(uint32_t *p, uint32_t *q) {
     return *p + *q;
 }
 
+// Wave C8.1 regression: local loop indices & scalar accumulators with TBAA/restrict bits
+// must still promote via mem2reg and never corrupt OP_MEM_STORE word 4 (> 511).
+static double restrict_f64_saxpy(double *restrict out, const double *restrict a, const double *restrict b, int n) {
+    double acc = 0.0;
+    for (int i = 0; i < n; i++) {
+        double v = a[i] * 2.0 + b[i];
+        out[i] = v;
+        acc += v;
+    }
+    return acc;
+}
+
 int main(void) {
     uint32_t src[8] = {1, 2, 3, 4, 5, 6, 7, 8};
     uint32_t dst[8] = {0};
@@ -125,6 +137,12 @@ int main(void) {
 
     uint32_t same = 0;
     if (caller_aliasing_after_inline(&same, &same) != 40u) return 9;
+
+    double fa[8] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0};
+    double fb[8] = {0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+    double fo[8] = {0};
+    double fs = restrict_f64_saxpy(fo, fa, fb, 8);
+    if ((int)(fs + 0.001) != 76 || (int)(fo[7] * 2.0 + 0.001) != 33) return 10;
 
     printf("PASS %u\n", dst[7] + (uint32_t)acc);
     return 0;
