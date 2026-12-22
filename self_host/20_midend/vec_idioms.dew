@@ -2870,9 +2870,13 @@ fn vi_bsq_emit_plan(tape: Words, tidx: Words, inp: ViBsqIn, vplans: Words, plan_
     let n_dag = (dnodes.length / 5u32) - 1u32; let c_cnt = c_vals.length >> 1;
     let hinfo: Array<U32> = [cfg[0], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7], cfg[8], 0u32];
     let inv_phis: Array<U32> = [];
+    let is_raw_bsq = tape[cfg[9]] == OP_MEM_LOAD;
+    let own0 = if is_raw_bsq { u32_low(vi_bsq_raw_u64_load(tape, cfg[9], cfg[0])) } else { vi_call_owner(tape, cfg[9]) };
+    let own1 = if is_raw_bsq { u32_low(vi_bsq_raw_u64_load(tape, cfg[10], cfg[0])) } else { vi_call_owner(tape, cfg[10]) };
+    let sfl = if is_raw_bsq { VSTREAM_FLAG_READ | VSTREAM_FLAG_RAW_PTR } else { VSTREAM_FLAG_READ };
     let streams: Array<U32> = [
-        vi_call_owner(tape, cfg[9]), 0u32, VI_DB, VI_DB, 3u32, VSTREAM_FLAG_READ, cfg[9], 0u32,
-        vi_call_owner(tape, cfg[10]), 0u32, VI_DB, VI_DB, 3u32, VSTREAM_FLAG_READ, cfg[10], 0u32
+        own0, 0u32, VI_DB, VI_DB, 3u32, sfl, cfg[9], 0u32,
+        own1, 0u32, VI_DB, VI_DB, 3u32, sfl, cfg[10], 0u32
     ];  let invs: Array<U32> = [];
     let inds: Array<U32> = [cfg[5], cfg[7], cfg[8], 2u32 << 8];
     let accs: Array<U32> = [cfg[11], cfg[11], VEC_RED_ADD, 0u32, 3u32, 0u32];
@@ -3248,18 +3252,40 @@ fn vi_try_bitset_query_raw(tape: Words, tidx: Words, prof: TargetProfile, hdr: U
 }
 
 fn vi_bsq_slp_parse_hits(tape: Words, upd: U32, phi: U32, ok_out: Words) -> Bool {
-    let rev: Array<U32> = []; var cur = unalias(tape, upd); var st = 0u32;
-    while st < 4u32 {
-        invariant st <= 4u32;
-        decreases 4u32 - st;
-        if tape[cur] != OP_I64_ADD { return false; }
-        let l = vi_u(tape, cur, 1); let rr = vi_u(tape, cur, 2);
-        if st == 3u32 {
-            if l == phi { rev.push(rr); cur = l; } else if rr == phi { rev.push(l); cur = rr; } else { return false; }
-        } else { rev.push(rr); cur = l; }
-        st = st + 1;
+    // Match both `((((phi + a) + b) + c) + d)` and `phi + (((a + b) + c) + d)`.
+    let u = unalias(tape, upd);
+    if tape[u] != OP_I64_ADD { return false; }
+    let ul = vi_u(tape, u, 1); let ur = vi_u(tape, u, 2);
+    var cur = u;
+    var peeled = false;
+    if ul == phi { cur = ur; peeled = true; }
+    else if ur == phi { cur = ul; peeled = true; }
+    let rev: Array<U32> = [];
+    if peeled {
+        var st = 0u32;
+        while st < 3u32 {
+            invariant st <= 3u32;
+            decreases 3u32 - st;
+            if tape[cur] != OP_I64_ADD { return false; }
+            rev.push(vi_u(tape, cur, 2)); cur = vi_u(tape, cur, 1);
+            st = st + 1;
+        }
+        rev.push(cur);
+    } else {
+        var st = 0u32;
+        while st < 4u32 {
+            invariant st <= 4u32;
+            decreases 4u32 - st;
+            if tape[cur] != OP_I64_ADD { return false; }
+            let l = vi_u(tape, cur, 1); let rr = vi_u(tape, cur, 2);
+            if st == 3u32 {
+                if l == phi { rev.push(rr); cur = l; } else if rr == phi { rev.push(l); cur = rr; } else { return false; }
+            } else { rev.push(rr); cur = l; }
+            st = st + 1;
+        }
+        if cur != phi { return false; }
     }
-    if cur != phi || rev.length != 4u32 { return false; }
+    if rev.length != 4u32 { return false; }
     var i = 4u32;
     while i > 0u32 {
         invariant i <= 4u32;
@@ -3271,6 +3297,8 @@ fn vi_bsq_slp_parse_hits(tape: Words, upd: U32, phi: U32, ok_out: Words) -> Bool
 
 fn vi_bsq_slp_parse_qlane(tape: Words, row: U32, q_phi: U32, lane: U32) -> Bool {
     if lane == 0u32 { return vi_is_zext_u32(tape, row) == q_phi; }
+    let z = vi_is_zext_u32(tape, row);
+    if z != 0u32 && vp_match_add_const(tape, z, q_phi, lane) == lane { return true; }
     let r = unalias(tape, row);
     let op = tape[r];
     if op != OP_I64_ADD { return false; }
@@ -3318,7 +3346,32 @@ fn vi_bsq_slp_parse_hhash(tape: Words, upd: U32, phi: U32, q_phi: U32, oks: Word
     true
 }
 
-fn vi_bsq_slp_parse_ok(tape: Words, ok_row: U32, bits_h: U32, p_out: Words, g_out: Words) -> Bool {
+// Extract `(base_ptr, idx_u32)` from a raw 8-byte `OP_MEM_LOAD` at `base + (zext(idx_u32) << 3)`.
+fn vi_bsq_raw_u64_load(tape: Words, r: U32, hdr: U32) -> U64 {
+    if tape[r] != OP_MEM_LOAD || (mem_op_flags(tape, r) & 15u32) != 8u32 || (mem_op_flags(tape, r) & 416u32) != 0u32 ||
+        tape[r + 6] != TY_U64 { return U64_MAX; }
+    let a = vi_u(tape, r, 1);
+    if tape[a] != OP_I64_ADD { return U64_MAX; }
+    let al = vi_u(tape, a, 1); let ar = vi_u(tape, a, 2);
+    var bp = 0u32; var off = 0u32;
+    if vi_is_inv(tape, al, hdr) { bp = al; off = ar; }
+    else if vi_is_inv(tape, ar, hdr) { bp = ar; off = al; }
+    else { return U64_MAX; }
+    var idx64 = 0u32;
+    if tape[off] == OP_I64_SHL && tape[vi_u(tape, off, 2)] == OP_CONST && vi_c(tape, vi_u(tape, off, 2)) == 3u64 {
+        idx64 = vi_u(tape, off, 1);
+    } else if tape[off] == OP_I64_MUL {
+        let ml = vi_u(tape, off, 1); let mr = vi_u(tape, off, 2);
+        if tape[mr] == OP_CONST && vi_c(tape, mr) == 8u64 { idx64 = ml; }
+        else if tape[ml] == OP_CONST && vi_c(tape, ml) == 8u64 { idx64 = mr; }
+    }
+    if idx64 == 0u32 { return U64_MAX; }
+    let idx32 = vi_is_zext_u32(tape, idx64);
+    if idx32 == 0u32 { return U64_MAX; }
+    u32_pair(bp, idx32)
+}
+
+fn vi_bsq_slp_parse_ok(tape: Words, ok_row: U32, bits_h: U32, hdr: U32, p_out: Words, g_out: Words) -> Bool {
     let ok = unalias(tape, ok_row);
     if tape[ok] != OP_I64_AND { return false; }
     let ol = vi_u(tape, ok, 1); let orr = vi_u(tape, ok, 2);
@@ -3338,17 +3391,32 @@ fn vi_bsq_slp_parse_ok(tape: Words, ok_row: U32, bits_h: U32, p_out: Words, g_ou
         idx = idx - 1; let w = rev[idx];
         if tape[w] != OP_I64_SHR_U { return false; }
         let bg = vi_u(tape, w, 1); let sp = vi_u(tape, w, 2);
-        let mc = vp_classify_mem_call(tape, bg);
-        if mc == U32_MAX || (mc & 7u32) != 3u32 || tape[bg + 6] != TY_U64 || vi_call_owner(tape, bg) != bits_h { return false; }
-        let wi = unalias(tape, tape[tape[tape[bg + 2] + 2] + 1]);
+        var wi = 0u32;
+        if tape[bg] == OP_MEM_LOAD {
+            let rl = vi_bsq_raw_u64_load(tape, bg, hdr);
+            if rl == U64_MAX || u32_low(rl) != bits_h { return false; }
+            wi = u32_high(rl);
+        } else {
+            let mc = vp_classify_mem_call(tape, bg);
+            if mc == U32_MAX || (mc & 7u32) != 3u32 || tape[bg + 6] != TY_U64 || vi_call_owner(tape, bg) != bits_h { return false; }
+            wi = unalias(tape, tape[tape[tape[bg + 2] + 2] + 1]);
+        }
         if tape[wi] != OP_I32_SHR_U { return false; }
         let p = vi_u(tape, wi, 1); let shc = vi_u(tape, wi, 2);
         if tape[shc] != OP_CONST || vi_c(tape, shc) != 6u64 { return false; }
-        if tape[sp] != OP_U32_PAIR { return false; }
-        var pl = vi_u(tape, sp, 1);
+        var pl = 0u32;
+        if tape[sp] == OP_I64_EXTEND_I32_U || tape[sp] == OP_I64_EXTEND_I32_S {
+            pl = vi_u(tape, sp, 1);
+        } else if tape[sp] == OP_U32_PAIR {
+            pl = vi_u(tape, sp, 1);
+            let pr = vi_u(tape, sp, 2);
+            if tape[pr] != OP_CONST || vi_c(tape, pr) != 0u64 { return false; }
+        } else if sp == p || sp == vi_bsq_slp_unwrap(tape, p) {
+            pl = p;
+        } else if tape[sp] == OP_I64_AND && (vi_u(tape, sp, 1) == vi_bsq_slp_unwrap(tape, p) || vi_u(tape, sp, 2) == vi_bsq_slp_unwrap(tape, p)) {
+            pl = p;
+        } else { return false; }
         while tape[pl] == OP_PLANNER_BARRIER { pl = vi_u(tape, pl, 1); }
-        let pr = vi_u(tape, sp, 2);
-        if tape[pr] != OP_CONST || vi_c(tape, pr) != 0u64 { return false; }
         let ok_pl = pl == p || (tape[pl] == OP_I32_AND &&
             ((vi_u(tape, pl, 1) == p && tape[vi_u(tape, pl, 2)] == OP_CONST && vi_c(tape, vi_u(tape, pl, 2)) == 63u64) ||
             (vi_u(tape, pl, 2) == p && tape[vi_u(tape, pl, 1)] == OP_CONST && vi_c(tape, vi_u(tape, pl, 1)) == 63u64)));
@@ -3418,11 +3486,19 @@ fn vi_try_slp_bitset_query_raw(tape: Words, tidx: Words, prof: TargetProfile, hd
         let op = tape[r];
         if op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE { return false; }
         if vi_is_dead_pure(op) && !vp_is_meta_op(op) && tape[r + 3] == 0u32 { r = r + TAPE_STRIDE; continue; }
-        if op == OP_RUNTIME_CALL {
-            let mc = vp_classify_mem_call(tape, r);
-            if mc == U32_MAX || (mc & 7u32) != 3u32 || tape[r + 6] != TY_U64 || tape[r + 4] > lb { return false; }
-            let own = vi_call_owner(tape, r);
-            let idx = unalias(tape, tape[tape[tape[r + 2] + 2] + 1]);
+        if op == OP_RUNTIME_CALL || op == OP_MEM_LOAD {
+            var own = 0u32; var idx = 0u32;
+            if op == OP_MEM_LOAD {
+                if tape[r + 4] > lb { return false; }
+                let rl = vi_bsq_raw_u64_load(tape, r, hdr);
+                if rl == U64_MAX { return false; }
+                own = u32_low(rl); idx = u32_high(rl);
+            } else {
+                let mc = vp_classify_mem_call(tape, r);
+                if mc == U32_MAX || (mc & 7u32) != 3u32 || tape[r + 6] != TY_U64 || tape[r + 4] > lb { return false; }
+                own = vi_call_owner(tape, r);
+                idx = unalias(tape, tape[tape[tape[r + 2] + 2] + 1]);
+            }
             if idx == q_phi && k_rows[0] == 0u32 { k_rows[0] = r; qry_h = own; }
             else if qry_h != 0u32 && own == qry_h && vp_match_add_const(tape, idx, q_phi, 1u32) == 1u32 && k_rows[1] == 0u32 { k_rows[1] = r; }
             else if qry_h != 0u32 && own == qry_h && vp_match_add_const(tape, idx, q_phi, 2u32) == 2u32 && k_rows[2] == 0u32 { k_rows[2] = r; }
@@ -3430,6 +3506,7 @@ fn vi_try_slp_bitset_query_raw(tape: Words, tidx: Words, prof: TargetProfile, hd
             else if bits_h == 0u32 { bits_h = own; }
             else if own != bits_h { return false; }
         } else if op == OP_I32_ADD || op == OP_I32_AND || op == OP_I32_OR || op == OP_I32_SHR_U ||
+            op == OP_I32_SHL || op == OP_I32_MUL ||
             op == OP_I64_XOR || op == OP_I64_OR || op == OP_I64_AND || op == OP_I64_ADD ||
             op == OP_I64_SUB || op == OP_I64_MUL || op == OP_I64_SHR_U || op == OP_I64_SHL ||
             op == OP_U32_LOW || op == OP_U32_PAIR || op == OP_I64_EXTEND_I32_U {
@@ -3447,7 +3524,7 @@ fn vi_try_slp_bitset_query_raw(tape: Words, tidx: Words, prof: TargetProfile, hd
     let oks: Array<U32> = []; var ai = 0u32;
     while ai < acc_phis.length {
         let cok: Array<U32> = [];
-        if vi_bsq_slp_parse_hits(tape, acc_upds[ai], acc_phis[ai], &cok) {
+        if vi_bsq_slp_parse_hits(tape, acc_upds[ai], acc_phis[ai], &cok) && tape[cok[0]] == OP_I64_AND {
             hits_phi = acc_phis[ai]; hits_idx = ai;
             var li = 0u32; while li < 4u32 { oks.push(cok[li]); li = li + 1; }
             break;
@@ -3467,12 +3544,13 @@ fn vi_try_slp_bitset_query_raw(tape: Words, tidx: Words, prof: TargetProfile, hd
     let bg_out: Array<U32> = []; var ln = 0u32;
     while ln < 4u32 {
         let pl: Array<U32> = [];
-        if !vi_bsq_slp_parse_ok(tape, oks[ln], bits_h, &pl, &bg_out) { return false; }
+        if !vi_bsq_slp_parse_ok(tape, oks[ln], bits_h, hdr, &pl, &bg_out) { return false; }
         if ln == 0u32 { k_trips = pl.length; } else if pl.length != k_trips { return false; }
         a_rows[ln] = pl[0];
         if k_trips == 1u32 {
-            let p0 = pl[0]; if tape[p0] != OP_I32_AND { return false; }
-            let l0 = vi_u(tape, p0, 1); let r0 = vi_u(tape, p0, 2);
+            let p0 = pl[0]; let p0_w = vi_bsq_slp_unwrap(tape, p0);
+            let a_op = if tape[p0] == OP_I32_AND { p0 } else if tape[p0_w] == OP_I64_AND { p0_w } else { return false };
+            let l0 = vi_u(tape, a_op, 1); let r0 = vi_u(tape, a_op, 2);
             let mv0 = if tape[r0] == OP_CONST { vi_c(tape, r0) } else if tape[l0] == OP_CONST { vi_c(tape, l0) } else { return false };
             if ln == 0u32 { mask_u64 = mv0; } else if mv0 != mask_u64 { return false; }
             b_rows[ln] = p0;
@@ -3488,7 +3566,21 @@ fn vi_try_slp_bitset_query_raw(tape: Words, tidx: Words, prof: TargetProfile, hd
                 if mask_u64 == 0u64 { mask_u64 = mc; } else if mc != mask_u64 { return false; }
                 if tape[ar] != OP_I32_ADD { return false; }
                 let al = vi_u(tape, ar, 1); let arr = vi_u(tape, ar, 2);
-                let bc = if al == pl[jp - 1u32] { arr } else if arr == pl[jp - 1u32] { al } else { 0u32 };
+                var bc = if al == pl[jp - 1u32] { arr } else if arr == pl[jp - 1u32] { al } else { 0u32 };
+                if bc == 0u32 && jp >= 2u32 && bl != 0u32 {
+                    // Also match `(a + jp * b) & mask` (direct multiple form used in C).
+                    let mb = if al == pl[0] { arr } else if arr == pl[0] { al } else { 0u32 };
+                    if mb != 0u32 {
+                        let ok_m = if jp == 2u32 {
+                            (tape[mb] == OP_I32_SHL && vi_u(tape, mb, 1) == bl && tape[vi_u(tape, mb, 2)] == OP_CONST && vi_c(tape, vi_u(tape, mb, 2)) == 1u64) ||
+                            (tape[mb] == OP_I32_ADD && vi_u(tape, mb, 1) == bl && vi_u(tape, mb, 2) == bl) ||
+                            (tape[mb] == OP_I32_MUL && ((vi_u(tape, mb, 1) == bl && vi_ceq(tape, vi_u(tape, mb, 2), 2u64)) || (vi_u(tape, mb, 2) == bl && vi_ceq(tape, vi_u(tape, mb, 1), 2u64))))
+                        } else {
+                            tape[mb] == OP_I32_MUL && ((vi_u(tape, mb, 1) == bl && vi_ceq(tape, vi_u(tape, mb, 2), u32_pair(jp, 0u32))) || (vi_u(tape, mb, 2) == bl && vi_ceq(tape, vi_u(tape, mb, 1), u32_pair(jp, 0u32))))
+                        };
+                        if ok_m { bc = bl; }
+                    }
+                }
                 if bc == 0u32 { return false; }
                 if bl == 0u32 { bl = bc; } else if bc != bl { return false; }
                 jp = jp + 1;
@@ -3500,11 +3592,12 @@ fn vi_try_slp_bitset_query_raw(tape: Words, tidx: Words, prof: TargetProfile, hd
     if k_trips == 0u32 || bg_out.length == 0u32 || mask_u64 < 63u64 || mask_u64 > 0x7FFF_FFFFu64 || ((mask_u64 + 1u64) & mask_u64) != 0u64 { return false; }
 
     let a0 = a_rows[0]; let b0 = b_rows[0];
-    if tape[a0] != OP_I32_AND || tape[b0] != OP_I32_AND { return false; }
-    let h1_raw = if tape[vi_u(tape, a0, 2)] == OP_CONST && vi_c(tape, vi_u(tape, a0, 2)) == mask_u64 { vi_u(tape, a0, 1) }
-        else if tape[vi_u(tape, a0, 1)] == OP_CONST && vi_c(tape, vi_u(tape, a0, 1)) == mask_u64 { vi_u(tape, a0, 2) } else { return false };
-    let h2_raw = if tape[vi_u(tape, b0, 2)] == OP_CONST && vi_c(tape, vi_u(tape, b0, 2)) == mask_u64 { vi_u(tape, b0, 1) }
-        else if tape[vi_u(tape, b0, 1)] == OP_CONST && vi_c(tape, vi_u(tape, b0, 1)) == mask_u64 { vi_u(tape, b0, 2) } else { return false };
+    let a0_op = if tape[a0] == OP_I32_AND { a0 } else if tape[vi_bsq_slp_unwrap(tape, a0)] == OP_I64_AND { vi_bsq_slp_unwrap(tape, a0) } else { return false };
+    let b0_op = if tape[b0] == OP_I32_AND { b0 } else if tape[vi_bsq_slp_unwrap(tape, b0)] == OP_I64_AND { vi_bsq_slp_unwrap(tape, b0) } else { return false };
+    let h1_raw = if tape[vi_u(tape, a0_op, 2)] == OP_CONST && vi_c(tape, vi_u(tape, a0_op, 2)) == mask_u64 { vi_u(tape, a0_op, 1) }
+        else if tape[vi_u(tape, a0_op, 1)] == OP_CONST && vi_c(tape, vi_u(tape, a0_op, 1)) == mask_u64 { vi_u(tape, a0_op, 2) } else { return false };
+    let h2_raw = if tape[vi_u(tape, b0_op, 2)] == OP_CONST && vi_c(tape, vi_u(tape, b0_op, 2)) == mask_u64 { vi_u(tape, b0_op, 1) }
+        else if tape[vi_u(tape, b0_op, 1)] == OP_CONST && vi_c(tape, vi_u(tape, b0_op, 1)) == mask_u64 { vi_u(tape, b0_op, 2) } else { return false };
     ln = 1u32;
     while ln < 4u32 {
         if !vi_bsq_slp_iso(tape, a0, a_rows[ln], k_rows[0], k_rows[ln]) ||
