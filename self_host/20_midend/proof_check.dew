@@ -26,6 +26,7 @@ const PCHK_ERR_BAD_BRANCH: U32 = 16
 const PCHK_ERR_BAD_CALL: U32 = 17
 const PCHK_ERR_BAD_LEMMA: U32 = 18
 const PCHK_ERR_BAD_CONG: U32 = 19
+const PCHK_ERR_BAD_WF_IND: U32 = 20
 
 const PCHK_CONTRACT_STRIDE: U32 = 8 // [callee_id, arity, fk, tgt, aux, lo, hi, flags]
 
@@ -1409,6 +1410,274 @@ local fn pchk_valid_cong(
     }
 
     false
+}
+
+// True iff fact `fid` is a real (non-phase-marker) relational fact of kind `want_kind`.
+local fn pchk_wf_is_real_rel(fact_table: Words, fid: U32, want_kind: U32) -> Bool {
+    returns(ok => !ok || (want_kind >= PFACT_REL_LT && want_kind <= PFACT_REL_NE))
+    if want_kind < PFACT_REL_LT || want_kind > PFACT_REL_NE { return false; }
+    let b = pchk_fact_base(fid);
+    let fk = fact_table[b];
+    let lo = fact_table[b + 3];
+    let extra = fact_table[b + 4];
+    let fl = fact_table[b + 5];
+    if fk != want_kind || extra != 0u32 { return false; }
+    if fl != 0u32 && fl != PFACT_SCOPE_ROW { return false; }
+    if fl == 0u32 && lo != 0u32 { return false; }
+    prove fk == want_kind && extra == 0u32
+    true
+}
+
+// Zero-allocation check: true iff `obj_row` is not mutated, aliased via a slot/ref,
+// or exposed to a blind memory/indirect-call write in `(obj_row .. limit_row)`.
+local fn pchk_wf_obj_unmutated(tape: Words, obj_row: U32, limit_row: U32) -> Bool {
+    let tlen = tape.length;
+    if tlen < TAPE_FIRST_ROW || obj_row >= limit_row || limit_row > tlen { return false; }
+    if (obj_row % TAPE_STRIDE) != 0u32 || (limit_row % TAPE_STRIDE) != 0u32 { return false; }
+    if tlen - obj_row < TAPE_STRIDE || limit_row - obj_row < TAPE_STRIDE { return false; }
+    var r = obj_row + TAPE_STRIDE;
+    while r < limit_row && limit_row - r >= TAPE_STRIDE {
+        invariant r <= limit_row
+        decreases limit_row - r
+        let op = tape[r];
+        if op == OP_MEM_STORE || op == OP_MEM_BULK || op == OP_ATOMIC_STORE ||
+            op == OP_ATOMIC_RMW || op == OP_ATOMIC_CAS || op == OP_CALL_INDIRECT ||
+            (op >= OP_PACKED_STORE_F64X4 && op <= OP_PACKED_STORE_U64X4) ||
+            (op >= OP_PACKED_STORE_U8 && op <= OP_PACKED_STORE_U64) ||
+            (op >= OP_PACKED_128_STORE_FIRST && op <= OP_PACKED_128_LAST) {
+            return false;
+        }
+        if op == OP_OBJECT_STORE || op == OP_OBJECT_REPLACE || op == OP_OBJECT_REGION ||
+            op == OP_OBJECT_FIELD_SLOT {
+            let dst = tape[r + 1u32];
+            if dst == obj_row || tape[r + 2u32] == obj_row { return false; }
+            if !pchk_row_valid(tape, dst) || (tape[dst] != OP_OBJECT_ALLOC && tape[dst] != OP_OBJECT_ELIDED) {
+                return false;
+            }
+        }
+        if op == OP_RUNTIME_CALL {
+            let svc = tape[r + 1u32] & RUNTIME_SVC_MASK;
+            if (svc == SVC_ARRAY_REF || svc == SVC_ARRAY_BORROW || svc == SVC_ARRAY_SLOT ||
+                svc == SVC_VIEW_SLOT || svc == SVC_VIEW_OPEN || svc == SVC_REF_PROBE ||
+                svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 || svc == SVC_ARRAY_SET_WORDS ||
+                svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 ||
+                svc == SVC_REF_SET32 || svc == SVC_REF_SET64) &&
+                pchk_call_mentions_obj(tape, r, obj_row) {
+                return false;
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    true
+}
+
+// Strictly O(1) structural subterm check (up to 4 hops, >= 1 non-tag load/slice op, decreasing rows).
+// Accepts only nominal value `OP_PARAM`/`OP_PARAM_U8` roots (`TY_NOMINAL_BASE <= ty < TY_FIXED_BYTES_BASE`)
+// with matching `sub_row` type and unmutated root/intermediate objects.
+local fn pchk_wf_is_subterm(tape: Words, sub_row: U32, param_row: U32) -> Bool {
+    returns(ok => !ok || (sub_row != param_row && sub_row >= TAPE_FIRST_ROW && param_row >= TAPE_FIRST_ROW))
+    if !pchk_cong_value_row(tape, param_row) { return false; }
+    let pop = tape[param_row];
+    let pty = tape[param_row + 6];
+    if (pop != OP_PARAM && pop != OP_PARAM_U8) || pty < TY_NOMINAL_BASE || pty >= TY_FIXED_BYTES_BASE {
+        return false;
+    }
+    if !pchk_cong_value_row(tape, sub_row) || sub_row <= param_row { return false; }
+    if tape[sub_row + 6] != pty { return false; }
+    if !pchk_wf_obj_unmutated(tape, param_row, sub_row) { return false; }
+    let tlen = tape.length;
+    if tlen < TAPE_FIRST_ROW { return false; }
+    var cur = sub_row;
+    var saw_load = false;
+    var steps = 0u32;
+    while steps < 4u32 {
+        invariant steps <= 4u32
+        decreases 4u32 - steps
+        if !pchk_row_valid(tape, cur) { return false; }
+        let prev_cur = cur;
+        let op = tape[cur];
+        if op == OP_OBJECT_LOAD || op == OP_DEFERRED_LOAD {
+            // Word offset 0 is the U32 enum discriminant tag, never a recursive subterm.
+            if tape[cur + 2] == 0u32 { return false; }
+            cur = tape[cur + 1];
+            saw_load = true;
+        } else if op == OP_OBJECT_SLICE {
+            if tape[cur + 2] == 0u32 { return false; }
+            cur = tape[cur + 1];
+            saw_load = true;
+        } else if op == OP_DEFERRED_SLICE {
+            // Encoding: bounds = (src_off << 9) | (words << 18); require non-zero payload offset & size.
+            if ((tape[cur + 2] >> 9u32) & 511u32) == 0u32 || (tape[cur + 2] >> 18u32) == 0u32 {
+                return false;
+            }
+            cur = tape[cur + 1];
+            saw_load = true;
+        } else if op == OP_ALIAS || op == OP_REBRAND || op == OP_OBJECT_COPY {
+            cur = tape[cur + 1];
+        } else if op == OP_PHI {
+            let owner = tape[cur + 2];
+            if !pchk_row_valid(tape, owner) || tape[owner] != OP_BLOCK || owner >= cur ||
+                cur - owner < TAPE_STRIDE {
+                return false;
+            }
+            var pr = owner + TAPE_STRIDE;
+            while pr < cur && cur - pr >= TAPE_STRIDE {
+                invariant pr <= cur
+                decreases cur - pr
+                if tape[pr] == OP_BLOCK { return false; }
+                pr = pr + TAPE_STRIDE;
+            }
+            let mv_row = tape[cur + 1];
+            if !pchk_row_valid(tape, mv_row) || tape[mv_row] != OP_EDGE_MOVE ||
+                tape[mv_row + 6] != cur || tape[mv_row + 5] != 0u32 {
+                return false;
+            }
+            let edge_row = tape[mv_row + 4];
+            if !pchk_row_valid(tape, edge_row) || tape[edge_row] != OP_EDGE ||
+                tape[edge_row + 2] != owner || edge_row >= owner {
+                return false;
+            }
+            if !pchk_edge_has_unique_phi_move(tape, edge_row, cur, mv_row) {
+                return false;
+            }
+            var edge_cnt = 0u32;
+            var mv_cnt = 0u32;
+            var prev_falls = false;
+            var sc = TAPE_FIRST_ROW;
+            while sc <= tlen && tlen - sc >= TAPE_STRIDE {
+                invariant sc <= tlen
+                decreases tlen - sc
+                let sop = tape[sc];
+                if sop == OP_BLOCK {
+                    if sc == owner && prev_falls { return false; }
+                    prev_falls = true;
+                } else if sop == OP_EDGE {
+                    if tape[sc + 2] == owner {
+                        edge_cnt = edge_cnt + 1u32;
+                        if sc != edge_row { return false; }
+                    }
+                    prev_falls = false;
+                } else if sop == OP_BRANCH {
+                    if tape[sc + 2] == owner || tape[sc + 6] == owner { return false; }
+                    prev_falls = false;
+                } else if sop == OP_MATCH_TABLE {
+                    return false;
+                } else if sop == OP_RETURN || sop == OP_TRAP || sop == OP_UNREACHABLE {
+                    prev_falls = false;
+                } else {
+                    if sop == OP_EDGE_MOVE && tape[sc + 6u32] == cur {
+                        mv_cnt = mv_cnt + 1u32;
+                        if sc != mv_row { return false; }
+                    }
+                    prev_falls = true;
+                }
+                sc = sc + TAPE_STRIDE;
+            }
+            if edge_cnt != 1u32 || mv_cnt != 1u32 { return false; }
+            let mv_src = tape[mv_row + 1];
+            if mv_src >= edge_row { return false; }
+            cur = mv_src;
+        } else {
+            return false;
+        }
+        if cur == param_row { return saw_load; }
+        if !pchk_row_valid(tape, cur) || cur >= prev_cur { return false; }
+        let nty = tape[cur + 6];
+        if nty < TY_NOMINAL_BASE || nty >= TY_FIXED_BYTES_BASE { return false; }
+        if !pchk_wf_obj_unmutated(tape, cur, prev_cur) { return false; }
+        prove cur < prev_cur
+        steps = steps + 1u32;
+    }
+    false
+}
+
+// Kernel-verified `K_CORE` `PF_WELL_FOUNDED_IND(dst, a1, a2)`:
+// Certifies `dst = PFACT_REL_LT(m_new, m_old)` under one of four strictly checked
+// well-founded descent modes (structural subterm, unsigned `<`, signed non-negative
+// interval separation, unsigned interval separation, or 2-component lexicographic).
+// Strictly O(1), non-recursive, fail-closed, zero extra allocations.
+local fn pchk_valid_wf_ind(
+    fact_table: Words,
+    tape: Words,
+    blk_cfg: Words,
+    a1_a2: U64,
+    dst: U32
+) -> Bool {
+    let a1 = u32_low(a1_a2);
+    let a2 = u32_high(a1_a2);
+    if !pchk_wf_is_real_rel(fact_table, dst, PFACT_REL_LT) { return false; }
+    let sd = pchk_fact_scope_blk(tape, fact_table, dst);
+    if sd == U32_MAX { return false; }
+    let db = pchk_fact_base(dst);
+    let m_new = fact_table[db + 1];
+    let m_old = fact_table[db + 2];
+    if m_new == m_old || !pchk_cong_value_row(tape, m_new) || !pchk_cong_value_row(tape, m_old) {
+        return false;
+    }
+    prove m_new != m_old
+    let s1 = if a1 != U32_MAX { pchk_fact_scope_blk(tape, fact_table, a1) } else { 0u32 };
+    let s2 = if a2 != U32_MAX { pchk_fact_scope_blk(tape, fact_table, a2) } else { 0u32 };
+    if !pchk_cong_scopes_ok(tape, blk_cfg, u32_pair(s1, s2), sd) { return false; }
+
+    // Mode 1: Structural subterm decrease on nominal `OP_PARAM`/`OP_PARAM_U8`.
+    if a1 == U32_MAX && a2 == U32_MAX {
+        return pchk_wf_is_subterm(tape, m_new, m_old);
+    }
+    if a2 == U32_MAX { return false; }
+    if tape[m_new + 6] != tape[m_old + 6] { return false; }
+    let k = eval_kind_from_ty(tape[m_new + 6]);
+    if !eval_is_int_kind(k) { return false; }
+
+    // Mode 2: Unsigned scalar well-founded decrease from real `PFACT_REL_LT(m_new, m_old)`.
+    if a1 == U32_MAX {
+        if eval_is_signed_kind(k) { return false; }
+        if !pchk_wf_is_real_rel(fact_table, a2, PFACT_REL_LT) { return false; }
+        let b2 = pchk_fact_base(a2);
+        return fact_table[b2 + 1] == m_new && fact_table[b2 + 2] == m_old;
+    }
+
+    let b1 = pchk_fact_base(a1);
+    let b2 = pchk_fact_base(a2);
+
+    // Mode 3: Signed non-negative 32-bit interval separation (`0 <= m_new < m_old`).
+    // Rejects `I64` (`k == 5`) because `PFACT_SINTERVAL` holds 32-bit bounds.
+    if eval_is_signed_kind(k) {
+        if k == 5u32 { return false; }
+        if fact_table[b1] != PFACT_SINTERVAL || fact_table[b2] != PFACT_SINTERVAL {
+            return false;
+        }
+        if fact_table[b1 + 1] != m_new || fact_table[b2 + 1] != m_old { return false; }
+        let lo1 = fact_table[b1 + 3] ^ U32_SIGN_BIT;
+        let hi1 = fact_table[b1 + 4] ^ U32_SIGN_BIT;
+        let lo2 = fact_table[b2 + 3] ^ U32_SIGN_BIT;
+        let hi2 = fact_table[b2 + 4] ^ U32_SIGN_BIT;
+        return lo1 <= hi1 && lo2 <= hi2 && lo1 >= U32_SIGN_BIT && lo2 >= U32_SIGN_BIT && hi1 < lo2;
+    }
+
+    // Mode 4a: Unsigned 32-bit interval separation (`m_new < m_old`).
+    // Rejects `U64` (`k == 6`) because `PFACT_UINTERVAL` holds 32-bit bounds.
+    if fact_table[b1] == PFACT_UINTERVAL && fact_table[b2] == PFACT_UINTERVAL {
+        if k == 6u32 { return false; }
+        if fact_table[b1 + 1] != m_new || fact_table[b2 + 1] != m_old { return false; }
+        let lo1 = fact_table[b1 + 3];
+        let hi1 = fact_table[b1 + 4];
+        let lo2 = fact_table[b2 + 3];
+        let hi2 = fact_table[b2 + 4];
+        return lo1 <= hi1 && lo2 <= hi2 && hi1 < lo2;
+    }
+
+    // Mode 4b: Lexicographic 2-component witness on unsigned types:
+    // `(c0_new <= c0_old) && (m_new < m_old)`.
+    let p1_ok = pchk_wf_is_real_rel(fact_table, a1, PFACT_REL_EQ) ||
+        pchk_wf_is_real_rel(fact_table, a1, PFACT_REL_LE);
+    if !p1_ok || !pchk_wf_is_real_rel(fact_table, a2, PFACT_REL_LT) { return false; }
+    let c0_new = fact_table[b1 + 1];
+    let c0_old = fact_table[b1 + 2];
+    if !pchk_cong_value_row(tape, c0_new) || !pchk_cong_value_row(tape, c0_old) { return false; }
+    if tape[c0_new + 6] != tape[c0_old + 6] { return false; }
+    let ck = eval_kind_from_ty(tape[c0_new + 6]);
+    if !eval_is_int_kind(ck) || eval_is_signed_kind(ck) { return false; }
+    fact_table[b2 + 1] == m_new && fact_table[b2 + 2] == m_old
 }
 
 local fn pchk_valid_rel_trans(fact_table: Words, a1: U32, a2: U32, dst: U32) -> Bool {
@@ -2830,7 +3099,8 @@ local fn pchk_mini_op_allowed_straight(op: U32) -> Bool {
 local fn pchk_mini_op_allowed_phi(op: U32) -> Bool {
     returns(ok => !ok || op <= OP_I32_AND)
     pchk_mini_op_allowed_straight(op) ||
-        op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE || op == OP_EDGE_MOVE || op == OP_PHI
+        op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE || op == OP_EDGE_MOVE || op == OP_PHI ||
+        op == OP_RANGE_FACT || op == OP_RANGE_SCOPE
 }
 
 // Validate a 2-arm short-circuit `c1 && c2` `OP_PHI(false, c2)` diamond in `pside[mbase..mbase+mlen]`
@@ -3303,7 +3573,7 @@ local fn pchk_valid_kcore_arr_param_pre(
 // Verify whether a `PF_ASSUME_PRE` fact (`PFACT_UINTERVAL`, `PFACT_SINTERVAL`, `PFACT_IDX_LT_LEN`,
 // or `PFACT_ARR_MIN_LEN`) on `OP_PARAM` row `dt` is justified by type-intrinsic bounds PLUS
 // `pside`'s `POB_REQUIRES` records (earning `K_CORE` status).
-local fn pchk_valid_kcore_param_pre(
+fn pchk_valid_kcore_param_pre(
     fact_table: Words,
     tape: Words,
     pside: Words,
@@ -4433,6 +4703,29 @@ local fn pchk_replay_core(
             let st = if ok1 && ok2 { 2u32 } else { 1u32 };
             state_buf[dst] = st;
             if st == 2u32 { kcore_steps = kcore_steps + 1u32; } else { kext_steps = kext_steps + 1u32; }
+        } else if op == PF_WELL_FOUNDED_IND {
+            if (a1 != U32_MAX && !pchk_fact_defined(&state_buf, a1)) ||
+                (a2 != U32_MAX && !pchk_fact_defined(&state_buf, a2)) {
+                out_err[0] = PCHK_ERR_UNDEF_REF;
+                out_err[1] = s;
+                return false;
+            }
+            if blk_cfg.length == 0u32 &&
+                (fact_table[pchk_fact_base(dst) + 5] != 0u32 ||
+                 (a1 != U32_MAX && fact_table[pchk_fact_base(a1) + 5] != 0u32) ||
+                 (a2 != U32_MAX && fact_table[pchk_fact_base(a2) + 5] != 0u32)) {
+                pchk_build_cfg_info(tape, &blk_cfg);
+            }
+            if !pchk_valid_wf_ind(fact_table, tape, &blk_cfg, u32_pair(a1, a2), dst) {
+                out_err[0] = PCHK_ERR_BAD_WF_IND;
+                out_err[1] = s;
+                return false;
+            }
+            let ok1 = a1 == U32_MAX || (state_buf[a1] & 3u32) == 2u32;
+            let ok2 = a2 == U32_MAX || (state_buf[a2] & 3u32) == 2u32;
+            let st = if ok1 && ok2 { 2u32 } else { 1u32 };
+            state_buf[dst] = st;
+            if st == 2u32 { kcore_steps = kcore_steps + 1u32; } else { kext_steps = kext_steps + 1u32; }
         } else {
             out_err[0] = PCHK_ERR_BAD_OP;
             out_err[1] = s;
@@ -5551,7 +5844,7 @@ proof "proof_check TCB kernel error codes and stride invariants" {
     prove PCHK_ERR_UNCLOSED_OB == 9u32 && PCHK_ERR_BUDGET == 10u32
     prove PCHK_ERR_BAD_JOIN == 11u32 && PCHK_ERR_BAD_ARITH == 12u32 && PCHK_ERR_BAD_INDUCT == 13u32
     prove PCHK_ERR_BAD_MEASURE == 14u32 && PCHK_ERR_MALFORMED_FACT == 15u32
-    prove PCHK_ERR_BAD_BRANCH == 16u32 && PCHK_ERR_BAD_CALL == 17u32 && PCHK_ERR_BAD_LEMMA == 18u32 && PCHK_ERR_BAD_CONG == 19u32 && PCHK_CONTRACT_STRIDE == 8u32
+    prove PCHK_ERR_BAD_BRANCH == 16u32 && PCHK_ERR_BAD_CALL == 17u32 && PCHK_ERR_BAD_LEMMA == 18u32 && PCHK_ERR_BAD_CONG == 19u32 && PCHK_ERR_BAD_WF_IND == 20u32 && PCHK_CONTRACT_STRIDE == 8u32
     prove pchk_fact_base(0u32) == 0u32 && pchk_fact_base(1u32) == 6u32 && pchk_fact_base(10u32) == 60u32
     prove pchk_u32_min(3u32, 9u32) == 3u32 && pchk_u32_max(3u32, 9u32) == 9u32
     // Verify high-bit pchk_bitmask_cover32 values exercising >>8 and >>16 shifts

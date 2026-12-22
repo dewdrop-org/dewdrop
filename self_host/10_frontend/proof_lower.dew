@@ -1657,6 +1657,204 @@ local recursive fn lower_proof_calc_with_mark(
     u32_pair(1, after)
 }
 
+// Valid `decreases` measure types: any integer (including thin newtype enums over integers) or tagged enum.
+local fn decreases_ty_ok(module: Words, val_ty: U32) -> Bool {
+    let rty = repr_type(module, val_ty);
+    if integer_type(rty) { return true; }
+    if nominal_type(rty) && module[rty - TY_NOMINAL_BASE + MOD_FN_KIND] == MOD_KIND_ENUM && !is_newtype(module, rty) {
+        prove rty >= TY_NOMINAL_BASE;
+        return true;
+    }
+    false
+}
+
+// Pack lexicographic tuple metadata into bits 4..7 of per-record `flags_extra` (`pside[rec + 7]`).
+local fn decreases_lex_pflags(base_pflags: U32, idx: U32, tuple_len: U32) -> U32 {
+    requires idx < 4u32
+    requires tuple_len >= 1u32
+    requires tuple_len <= 4u32
+    requires base_pflags <= 15u32
+    returns(r => r <= 255u32)
+    base_pflags | (idx << PSIDE_LEX_IDX_SHIFT) | ((tuple_len - 1u32) << PSIDE_LEX_LEN_SHIFT)
+}
+
+// Distinguish `decreases (e0, e1, ...)` / malformed `decreases ()` from parenthesized scalar expressions.
+local fn decreases_is_tuple(start: U32, limit: U32) -> Bool {
+    let open = scan_range(start, limit);
+    let ot = token_tag(open);
+    if ot != '(' { return false; }
+    var cursor = u32_high(open);
+    let first_inner = scan_range(cursor, limit);
+    if token_tag(first_inner) == ')' {
+        prove ot == '(';
+        return true;
+    }
+    var depth = 1u32;
+    while cursor < limit && depth > 0u32 {
+        let tok = scan_range(cursor, limit);
+        let f = u32_low(tok);
+        let s = u32_high(tok);
+        if f == s { return false; }
+        let tag = range_tag(f, s);
+        if depth == 1u32 && tag == ',' { return true; }
+        if tag == '(' || tag == '[' || tag == '{' {
+            depth = depth + 1u32;
+        } else if tag == ')' || tag == ']' || tag == '}' {
+            depth = depth - 1u32;
+            if depth == 0u32 { return false; }
+        }
+        cursor = s;
+    }
+    false
+}
+
+// Lower lexicographic `decreases (e0, e1, ...)` (2 to 4 components; rejects empty, 1-tuple, or > 4).
+local fn lower_decreases_tuple(
+    stmt_anchor: U64,
+    bounds: U64,
+    pflags_nest: U64,
+    module: Words,
+    caller: U32,
+    tape: Words
+) -> U64 {
+    let stmt_first = u32_low(stmt_anchor);
+    let anchor = u32_high(stmt_anchor);
+    let stop = u32_low(bounds);
+    let limit = u32_high(bounds);
+    let base_pflags = u32_low(pflags_nest) & 15u32;
+    let nesting = u32_high(pflags_nest);
+    let open = scan_range(stop, limit);
+    if token_tag(open) != '(' { return expression_error(u32_low(open)); }
+    let info = module_info(module);
+    let saved_proof_active = module[info + MOD_INFO_PROOF_ACTIVE_HEAD];
+    let nodes: Array<U32> = [];
+    var cursor = u32_high(open);
+    var close_end = limit;
+    var count = 0u32;
+    while true {
+        invariant count <= 4u32;
+        let peek = scan_range(cursor, limit);
+        if u32_low(peek) == u32_high(peek) {
+            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
+            return expression_error(limit);
+        }
+        if token_tag(peek) == ')' {
+            // Reject empty `()` and trailing-comma `(a,)` / `(a, b,)` forms.
+            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
+            return expression_error(u32_low(peek));
+        }
+        if count >= 4u32 {
+            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
+            return expression_error(u32_low(peek));
+        }
+        prove count < 4u32;
+
+        let saved_scope = tape[1];
+        let saved_t2 = tape[2];
+        let saved_t3 = tape[3];
+        let saved_t6 = tape[6];
+        let saved_heads = module[info + MOD_INFO_BINDING_HEADS];
+        let saved_branch_frame = module[info + MOD_INFO_BRANCH_FRAME];
+        let saved_body_flags = module[caller + MOD_FN_BODY_FLAGS];
+        let saved_effects = module[caller + MOD_FN_EFFECTS];
+        let saved_calls_head = module[caller + MOD_FN_CALLS_HEAD];
+        let saved_calls_tail = module[caller + MOD_FN_CALLS_TAIL];
+        let mark = tape.length;
+        let host_muts: Array<U32> = [];
+        proof_snapshot_host_mutables(tape, mark, &host_muts);
+        module[info + MOD_INFO_BRANCH_FRAME] = 0u32;
+        tape[6] = saved_t6 | TAPE_FLAG_IN_PROOF_EXPR;
+
+        let parsed = expression(u32_pair(cursor, limit), 1u32, nesting + 1u32, module, caller, tape);
+        if u32_high(parsed) == U32_MAX {
+            let _ = proof_restore_host_mutables(tape, &host_muts);
+            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
+            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
+            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
+            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
+            module[caller + MOD_FN_EFFECTS] = saved_effects;
+            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
+            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            return parsed;
+        }
+        let val = u32_low(parsed);
+        let end_pos = u32_high(parsed);
+        if val <= 1u32 || !decreases_ty_ok(module, tape[val + 6]) {
+            let _ = proof_restore_host_mutables(tape, &host_muts);
+            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
+            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
+            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
+            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
+            module[caller + MOD_FN_EFFECTS] = saved_effects;
+            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
+            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            return expression_error(stmt_first);
+        }
+        let host_mutated = proof_restore_host_mutables(tape, &host_muts);
+        if host_mutated || !proof_expr_is_pure(tape, mark, module) {
+            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
+            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
+            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
+            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
+            module[caller + MOD_FN_EFFECTS] = saved_effects;
+            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
+            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            return expression_diagnostic(module, stmt_first, end_pos, DIAG_PROOF_IMPURE);
+        }
+        let node = proof_snapshot_mini(
+            module,
+            tape,
+            mark,
+            val,
+            u32_pair(anchor, POB_DECREASES),
+            u32_pair(stmt_first, (end_pos & 16777215u32) | (base_pflags << 24))
+        );
+        nodes.push(node);
+
+        rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
+        module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
+        module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
+        module[caller + MOD_FN_EFFECTS] = saved_effects;
+        proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
+        tape[2] = saved_t2;
+        tape[3] = saved_t3;
+        tape[6] = saved_t6;
+
+        count = count + 1u32;
+        let sep = scan_range(end_pos, limit);
+        if token_tag(sep) == ',' {
+            cursor = u32_high(sep);
+            continue;
+        }
+        if token_tag(sep) == ')' {
+            close_end = u32_high(sep);
+            break;
+        }
+        module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
+        return expression_error(u32_low(sep));
+    }
+    if count < 2u32 || count > 4u32 {
+        module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
+        return expression_error(stmt_first);
+    }
+    let n_comp = count;
+    prove n_comp >= 2u32 && n_comp <= 4u32 && base_pflags <= 15u32;
+    var k = 0u32;
+    while k < n_comp {
+        invariant k <= n_comp;
+        decreases n_comp - k;
+        if k < 4u32 {
+            if k < nodes.length {
+                module[nodes[k] + 8] = decreases_lex_pflags(base_pflags, k, n_comp);
+            }
+        }
+        k = k + 1u32;
+    }
+    let semi = scan_range(close_end, limit);
+    let after = if token_tag(semi) == ';' { u32_high(semi) } else { close_end };
+    u32_pair(1, after)
+}
+
 // Lower a first-class proof statement inside `block_items`.
 // `ctx_flags`: bit 0 = top_level (fn body), bit 1 = in_header (no exec stmt seen yet), bit 2 = in_loop.
 fn lower_proof_statement(
@@ -1701,6 +1899,19 @@ fn lower_proof_statement(
     }
     if kind == PSTMT_BY {
         return lower_proof_by_stmt(bounds, u32_pair(stmt_first, nesting + 1u32), module, caller, tape, tape.length);
+    }
+    if kind == PSTMT_DECREASES && decreases_is_tuple(stop, limit) {
+        if in_loop {
+            return expression_error(stmt_first);
+        }
+        return lower_decreases_tuple(
+            u32_pair(stmt_first, 0u32),
+            u32_pair(stop, limit),
+            u32_pair(PSIDE_FLAG_HOISTED_PARAM, nesting),
+            module,
+            caller,
+            tape
+        );
     }
 
     let info = module_info(module);
@@ -1811,7 +2022,7 @@ fn lower_proof_statement(
         end_pos = u32_high(close);
     }
 
-    // Type validation: Bool for predicates, integer for `decreases`
+    // Type validation: Bool for predicates, integer or tagged enum for `decreases`
     if val <= 1 {
         let _ = proof_restore_host_mutables(tape, &host_muts);
         rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
@@ -1824,7 +2035,7 @@ fn lower_proof_statement(
         return expression_error(stmt_first);
     }
     prove val >= 2u32;
-    let bad_ty = if kind == PSTMT_DECREASES { !integer_type(repr_type(module, tape[val + 6])) }
+    let bad_ty = if kind == PSTMT_DECREASES { !decreases_ty_ok(module, tape[val + 6]) }
         else { tape[val + 6] != TY_BOOL };
     if bad_ty {
         let _ = proof_restore_host_mutables(tape, &host_muts);

@@ -3165,6 +3165,359 @@ fn run_case_forged_rel_intro_type_mismatch(err: Words) -> U32 {
     0u32
 }
 
+// Phase 3 (#1): Valid Mode 1 structural enum subterm PF_WELL_FOUNDED_IND -> PASS, K_CORE.
+fn run_case_valid_wf_ind_enum_subterm_kcore(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,            // 7: enum param
+        OP_OBJECT_LOAD, 7u32, 1u32, 0u32, 0u32, 0u32, 16384u32       // 14: subterm load
+    ];
+    let ft: Array<U32> = [PFACT_REL_LT, 14u32, 7u32, 0u32, 0u32, 0u32];
+    let pt: Array<U32> = [PF_WELL_FOUNDED_IND, 0u32, U32_MAX, U32_MAX];
+    let empty: Array<U32> = [];
+    let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let _ = err;
+    if !proof_check_tape_certify(&pt, &ft, 0u32, &t, &empty, &e6) { return 236u32; }
+    if e6[0] != PCHK_OK || e6[2] < 1u32 || e6[3] != 0u32 { return 237u32; }
+    0u32
+}
+
+// Phase 3 (#2): Valid Mode 2 unsigned scalar PF_WELL_FOUNDED_IND -> PASS, K_CORE.
+fn run_case_valid_wf_ind_unsigned_kcore(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: m_new
+        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: m_old
+        OP_I32_LT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,         // 21: m_new < m_old
+        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,            // 28: br
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 35: b_yes
+        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,             // 42
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 49: b_no
+        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32             // 56
+    ];
+    let ft: Array<U32> = [
+        PFACT_REL_LT, 7u32, 14u32, 35u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LT, 7u32, 14u32, 35u32, 0u32, PFACT_SCOPE_ROW
+    ];
+    let pt: Array<U32> = [
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_WELL_FOUNDED_IND, 1u32, U32_MAX, 0u32
+    ];
+    let empty: Array<U32> = [];
+    let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let _ = err;
+    if !proof_check_tape_certify(&pt, &ft, 0u32, &t, &empty, &e6) { return 238u32; }
+    if e6[0] != PCHK_OK || e6[2] < 2u32 || e6[3] != 0u32 { return 239u32; }
+    0u32
+}
+
+// Phase 3 (#3): Valid Mode 3 signed non-negative PFACT_SINTERVAL separation -> PASS, K_CORE.
+fn run_case_valid_wf_ind_signed_kcore(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 4u32, 0u32, 0u32, 0u32, 0u32, TY_I32,              // 7: m_new = 4
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_I32               // 14: m_old = 5
+    ];
+    let ft: Array<U32> = [
+        PFACT_SINTERVAL, 7u32, 0u32, 4u32, 4u32, 0u32,
+        PFACT_SINTERVAL, 14u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_WELL_FOUNDED_IND, 2u32, 0u32, 1u32
+    ];
+    let empty: Array<U32> = [];
+    let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let _ = err;
+    if !proof_check_tape_certify(&pt, &ft, 0u32, &t, &empty, &e6) { return 240u32; }
+    if e6[0] != PCHK_OK || e6[2] < 3u32 || e6[3] != 0u32 { return 241u32; }
+    0u32
+}
+
+// Phase 3 (#4): Valid Mode 4a unsigned PFACT_UINTERVAL separation -> PASS, K_CORE.
+fn run_case_valid_wf_ind_uinterval_kcore(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: m_new = 3
+        OP_CONST, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32               // 14: m_old = 7
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 3u32, 3u32, 0u32,
+        PFACT_UINTERVAL, 14u32, 0u32, 7u32, 7u32, 0u32,
+        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_WELL_FOUNDED_IND, 2u32, 0u32, 1u32
+    ];
+    let empty: Array<U32> = [];
+    let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let _ = err;
+    if !proof_check_tape_certify(&pt, &ft, 0u32, &t, &empty, &e6) { return 242u32; }
+    if e6[0] != PCHK_OK || e6[2] < 3u32 || e6[3] != 0u32 { return 243u32; }
+    0u32
+}
+
+// Phase 3 (#5): Valid Mode 4b lexicographic 2-component (EQ + LT) -> PASS, K_CORE.
+fn run_case_valid_wf_ind_lex_kcore(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: c0_new
+        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: c0_old
+        OP_PARAM, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 21: m_new
+        OP_PARAM, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 28: m_old
+        OP_I32_EQ, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,           // 35: c0_new == c0_old
+        OP_BRANCH, 35u32, 49u32, 0u32, 0u32, 0u32, 98u32,            // 42: br1 -> b1 / b_no1
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 49: b1
+        OP_I32_LT_U, 21u32, 28u32, 0u32, 0u32, 0u32, TY_BOOL,        // 56: m_new < m_old
+        OP_BRANCH, 56u32, 70u32, 0u32, 0u32, 0u32, 84u32,            // 63: br2 -> b2 / b_no2
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 70: b2
+        OP_RETURN, 21u32, 0u32, 0u32, 0u32, 0u32, TY_U32,            // 77
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 84: b_no2
+        OP_RETURN, 28u32, 0u32, 0u32, 0u32, 0u32, TY_U32,            // 91
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 98: b_no1
+        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32             // 105
+    ];
+    let ft: Array<U32> = [
+        PFACT_REL_EQ, 7u32, 14u32, 49u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LT, 21u32, 28u32, 70u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LT, 21u32, 28u32, 70u32, 0u32, PFACT_SCOPE_ROW
+    ];
+    let pt: Array<U32> = [
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 42u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 1u32, U32_MAX, 63u32 | U32_SIGN_BIT,
+        PF_WELL_FOUNDED_IND, 2u32, 0u32, 1u32
+    ];
+    let empty: Array<U32> = [];
+    let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let _ = err;
+    if !proof_check_tape_certify(&pt, &ft, 0u32, &t, &empty, &e6) { return 244u32; }
+    if e6[0] != PCHK_OK || e6[2] < 3u32 || e6[3] != 0u32 { return 245u32; }
+    0u32
+}
+
+// Phase 3 (#6): Forged structural subterm via OP_ALIAS only (no OP_OBJECT_LOAD) -> PCHK_ERR_BAD_WF_IND.
+fn run_case_forged_wf_ind_alias_only(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,
+        OP_ALIAS, 7u32, 0u32, 0u32, 0u32, 0u32, 16384u32
+    ];
+    let ft: Array<U32> = [PFACT_REL_LT, 14u32, 7u32, 0u32, 0u32, 0u32];
+    let pt: Array<U32> = [PF_WELL_FOUNDED_IND, 0u32, U32_MAX, U32_MAX];
+    let empty: Array<U32> = [];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 246u32; }
+    0u32
+}
+
+// Phase 3 (#7): Forged signed negative m_new (-1i32 < 5i32) -> PCHK_ERR_BAD_WF_IND.
+fn run_case_forged_wf_ind_signed_neg(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 0xFFFF_FFFFu32, 0u32, 0u32, 0u32, 0u32, TY_I32,
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_I32
+    ];
+    let ft: Array<U32> = [
+        PFACT_SINTERVAL, 7u32, 0u32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0u32,
+        PFACT_SINTERVAL, 14u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_WELL_FOUNDED_IND, 2u32, 0u32, 1u32
+    ];
+    let empty: Array<U32> = [];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 247u32; }
+    0u32
+}
+
+// Phase 3 (#8): Forged signed non-decreasing (5i32 vs 4i32, hi1 >= lo2) -> PCHK_ERR_BAD_WF_IND.
+fn run_case_forged_wf_ind_signed_nondec(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_I32,
+        OP_CONST, 4u32, 0u32, 0u32, 0u32, 0u32, TY_I32
+    ];
+    let ft: Array<U32> = [
+        PFACT_SINTERVAL, 7u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_SINTERVAL, 14u32, 0u32, 4u32, 4u32, 0u32,
+        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_WELL_FOUNDED_IND, 2u32, 0u32, 1u32
+    ];
+    let empty: Array<U32> = [];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 248u32; }
+    0u32
+}
+
+// Phase 3 (#9): Forged unsigned PFACT_REL_LE instead of PFACT_REL_LT -> PCHK_ERR_BAD_WF_IND.
+fn run_case_forged_wf_ind_rel_le(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LE_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
+        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
+        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let ft: Array<U32> = [
+        PFACT_REL_LE, 7u32, 14u32, 35u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LT, 7u32, 14u32, 35u32, 0u32, PFACT_SCOPE_ROW
+    ];
+    let pt: Array<U32> = [
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_WELL_FOUNDED_IND, 1u32, U32_MAX, 0u32
+    ];
+    let empty: Array<U32> = [];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 249u32; }
+    0u32
+}
+
+// Phase 3 (#10): Forged mismatched types (TY_U8 vs TY_U32) -> PCHK_ERR_BAD_WF_IND.
+fn run_case_forged_wf_ind_type_mismatch(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U8,
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL, 7u32, 0u32, 2u32, 2u32, 0u32,
+        PFACT_UINTERVAL, 14u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_WELL_FOUNDED_IND, 2u32, 0u32, 1u32
+    ];
+    let empty: Array<U32> = [];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 250u32; }
+    0u32
+}
+
+// Phase 3 (#11): Forged float TY_F32 measure -> PCHK_ERR_BAD_WF_IND.
+fn run_case_forged_wf_ind_float_measure(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_F32,
+        OP_OBJECT_LOAD, 7u32, 1u32, 0u32, 0u32, 0u32, TY_F32
+    ];
+    let ft: Array<U32> = [PFACT_REL_LT, 14u32, 7u32, 0u32, 0u32, 0u32];
+    let pt: Array<U32> = [PF_WELL_FOUNDED_IND, 0u32, U32_MAX, U32_MAX];
+    let empty: Array<U32> = [];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 251u32; }
+    0u32
+}
+
+// Phase 3 (#12): Forged scope escape (block-scoped premise producing global dst) -> PCHK_ERR_BAD_WF_IND.
+fn run_case_forged_wf_ind_scope_escape(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
+        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
+        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let ft: Array<U32> = [
+        PFACT_REL_LT, 7u32, 14u32, 35u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_WELL_FOUNDED_IND, 1u32, U32_MAX, 0u32
+    ];
+    let empty: Array<U32> = [];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 252u32; }
+    0u32
+}
+
+// Phase 3 (#13 / P0-1a): Forged structural subterm loading offset 0 (enum tag) -> PCHK_ERR_BAD_WF_IND.
+fn run_case_forged_wf_ind_tag_offset0(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,
+        OP_OBJECT_LOAD, 7u32, 0u32, 0u32, 0u32, 0u32, 16384u32
+    ];
+    let ft: Array<U32> = [PFACT_REL_LT, 14u32, 7u32, 0u32, 0u32, 0u32];
+    let pt: Array<U32> = [PF_WELL_FOUNDED_IND, 0u32, U32_MAX, U32_MAX];
+    let empty: Array<U32> = [];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 253u32; }
+    0u32
+}
+
+// Phase 3 (#14 / P0-1b): Forged structural subterm at non-zero offset with mismatched type -> PCHK_ERR_BAD_WF_IND.
+fn run_case_forged_wf_ind_subterm_type_mismatch(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,
+        OP_OBJECT_LOAD, 7u32, 1u32, 0u32, 0u32, 0u32, 16385u32
+    ];
+    let ft: Array<U32> = [PFACT_REL_LT, 14u32, 7u32, 0u32, 0u32, 0u32];
+    let pt: Array<U32> = [PF_WELL_FOUNDED_IND, 0u32, U32_MAX, U32_MAX];
+    let empty: Array<U32> = [];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 254u32; }
+    0u32
+}
+
+// Phase 3 (#15 / P0-2a): Forged structural subterm on TY_NOMINAL_REF_BASE (&Nominal) param -> PCHK_ERR_BAD_WF_IND.
+fn run_case_forged_wf_ind_nominal_ref_param(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_NOMINAL_REF_BASE,
+        OP_OBJECT_LOAD, 7u32, 1u32, 0u32, 0u32, 0u32, TY_NOMINAL_REF_BASE
+    ];
+    let ft: Array<U32> = [PFACT_REL_LT, 14u32, 7u32, 0u32, 0u32, 0u32];
+    let pt: Array<U32> = [PF_WELL_FOUNDED_IND, 0u32, U32_MAX, U32_MAX];
+    let empty: Array<U32> = [];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 255u32; }
+    0u32
+}
+
+// Phase 3 (#16 / P0-2b): Forged structural subterm on mutated nominal (OP_OBJECT_STORE on param_row) -> PCHK_ERR_BAD_WF_IND.
+fn run_case_forged_wf_ind_mutated_nominal(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,
+        OP_OBJECT_STORE, 7u32, 1u32, 7u32, 0u32, 0u32, TY_VOID,
+        OP_OBJECT_LOAD, 7u32, 1u32, 0u32, 0u32, 0u32, 16384u32
+    ];
+    let ft: Array<U32> = [PFACT_REL_LT, 21u32, 7u32, 0u32, 0u32, 0u32];
+    let pt: Array<U32> = [PF_WELL_FOUNDED_IND, 0u32, U32_MAX, U32_MAX];
+    let empty: Array<U32> = [];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 7u32; }
+    0u32
+}
+
+// Phase 3 (#17 / P1-4): Forged structural subterm via spoofed OP_PHI with orphan/unlinked OP_EDGE_MOVE -> PCHK_ERR_BAD_WF_IND.
+fn run_case_forged_wf_ind_spoofed_phi(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,
+        OP_OBJECT_LOAD, 7u32, 1u32, 0u32, 0u32, 0u32, 16384u32,
+        OP_EDGE_MOVE, 14u32, 0u32, 0u32, 0u32, 0u32, 28u32,
+        OP_PHI, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32
+    ];
+    let ft: Array<U32> = [PFACT_REL_LT, 28u32, 7u32, 0u32, 0u32, 0u32];
+    let pt: Array<U32> = [PF_WELL_FOUNDED_IND, 0u32, U32_MAX, U32_MAX];
+    let empty: Array<U32> = [];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 8u32; }
+    0u32
+}
+
 export fn main() -> U32 {
     let tape: Array<U32> = [];
     let c42 = mk_const_tape(&tape, 42u32);
@@ -3307,6 +3660,23 @@ export fn main() -> U32 {
     r = run_case_forged_cong_call(&err); if r != 0 { return r; }
     r = run_case_forged_cong_operand_type_mismatch(&err); if r != 0 { return r; }
     r = run_case_forged_rel_intro_type_mismatch(&err); if r != 0 { return r; }
+    r = run_case_valid_wf_ind_enum_subterm_kcore(&err); if r != 0 { return r; }
+    r = run_case_valid_wf_ind_unsigned_kcore(&err); if r != 0 { return r; }
+    r = run_case_valid_wf_ind_signed_kcore(&err); if r != 0 { return r; }
+    r = run_case_valid_wf_ind_uinterval_kcore(&err); if r != 0 { return r; }
+    r = run_case_valid_wf_ind_lex_kcore(&err); if r != 0 { return r; }
+    r = run_case_forged_wf_ind_alias_only(&err); if r != 0 { return r; }
+    r = run_case_forged_wf_ind_signed_neg(&err); if r != 0 { return r; }
+    r = run_case_forged_wf_ind_signed_nondec(&err); if r != 0 { return r; }
+    r = run_case_forged_wf_ind_rel_le(&err); if r != 0 { return r; }
+    r = run_case_forged_wf_ind_type_mismatch(&err); if r != 0 { return r; }
+    r = run_case_forged_wf_ind_float_measure(&err); if r != 0 { return r; }
+    r = run_case_forged_wf_ind_scope_escape(&err); if r != 0 { return r; }
+    r = run_case_forged_wf_ind_tag_offset0(&err); if r != 0 { return r; }
+    r = run_case_forged_wf_ind_subterm_type_mismatch(&err); if r != 0 { return r; }
+    r = run_case_forged_wf_ind_nominal_ref_param(&err); if r != 0 { return r; }
+    r = run_case_forged_wf_ind_mutated_nominal(&err); if r != 0 { return r; }
+    r = run_case_forged_wf_ind_spoofed_phi(&err); if r != 0 { return r; }
     0u32
 }
 """
@@ -3325,7 +3695,7 @@ export fn main() -> U32 {
     ex = run([str(out_bin)], check=False)
     if ex.returncode != 0:
         raise RuntimeError(f"Adversarial TCB proof_check test failed with exit {ex.returncode}:\n{ex.stderr}")
-    print("  [ok] adversarial TCB forged-proof-tape tests passed (148/148 valid & forged tapes across all 19 PCHK_ERR_* codes verified)")
+    print("  [ok] adversarial TCB forged-proof-tape tests passed (160/160 valid & forged tapes across all 20 PCHK_ERR_* codes verified)")
 
 
 def check_positive_and_optimizer_parity(compiler: Path, dew_cli: Path, tmp: Path) -> None:
@@ -6518,6 +6888,499 @@ export fn main() -> U32 { 0u32 }
     print(f"  [ok] Phase 2 generics/cases/calc/rw passed (strict + ON/OFF parity + {len(neg_cases)} fail-closed negatives)")
 
 
+def check_phase3_inductive_lemmas(dew_cli: Path, tmp: Path) -> None:
+    """Verify Phase 3 inductive `recursive lemma`/`theorem`/`spec fn` and lexicographic `decreases`."""
+    fixture = ROOT / "fixtures/formal/phase3_inductive_lemmas.dew"
+    assert_no_assume_statements(fixture, "fixtures/formal/phase3_inductive_lemmas.dew")
+
+    # 1. Positive checks: --prove-strict
+    r_strict = run(
+        [str(dew_cli), "prove", "--prove-strict", "--no-auto-stdlib", str(fixture)],
+        check=False,
+    )
+    if r_strict.returncode != 0:
+        raise RuntimeError(
+            f"phase3 fixture failed `dew prove --prove-strict` (rc={r_strict.returncode}):\n{r_strict.stderr}"
+        )
+
+    # 2. Build and run parity: --prove ON vs --prove OFF
+    bin_on = tmp / "phase3_prove_on"
+    bin_off = tmp / "phase3_prove_off"
+    r_build_on = run(
+        [str(dew_cli), "build", "--prove", "--no-auto-stdlib", "-o", str(bin_on), str(fixture)],
+        check=False,
+    )
+    if r_build_on.returncode != 0:
+        raise RuntimeError(
+            f"phase3 fixture failed `dew build --prove` (rc={r_build_on.returncode}):\n{r_build_on.stderr}"
+        )
+    r_build_off = run(
+        [str(dew_cli), "build", "--no-auto-stdlib", "-o", str(bin_off), str(fixture)],
+        check=False,
+    )
+    if r_build_off.returncode != 0:
+        raise RuntimeError(
+            f"phase3 fixture failed `dew build` (--prove OFF) (rc={r_build_off.returncode}):\n{r_build_off.stderr}"
+        )
+    run_on = run([str(bin_on)], check=False)
+    run_off = run([str(bin_off)], check=False)
+    if run_on.returncode != 0 or run_off.returncode != 0 or run_on.stdout != run_off.stdout:
+        raise RuntimeError(
+            f"phase3 runtime parity mismatch: on=(rc={run_on.returncode}, out={run_on.stdout!r}), "
+            f"off=(rc={run_off.returncode}, out={run_off.stdout!r})"
+        )
+
+    # 3. Negative checks (MUST fail closed with non-zero exit and no crash/trap)
+    neg_cases = [
+        (
+            "non_recursive_self_call",
+            ["prove", "--no-auto-stdlib"],
+            """
+lemma bad_self(n: U32) {
+    requires n <= 10u32
+    decreases n
+    if n == 0u32 {
+        prove n + n >= n
+    } else {
+        bad_self(n - 1u32)
+        prove n + n >= n
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "recursive_no_decreases",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive lemma bad_nodec(n: U32) {
+    requires n <= 10u32
+    if n == 0u32 {
+        prove n + n >= n
+    } else {
+        bad_nodec(n - 1u32)
+        prove n + n >= n
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "mutual_recursive_lemmas",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive lemma mut_a(n: U32) {
+    requires n <= 10u32
+    decreases n
+    if n == 0u32 {
+        prove n >= 0u32
+    } else {
+        mut_b(n - 1u32)
+        prove n >= 0u32
+    }
+}
+recursive lemma mut_b(n: U32) {
+    requires n <= 10u32
+    decreases n
+    if n == 0u32 {
+        prove n >= 0u32
+    } else {
+        mut_a(n - 1u32)
+        prove n >= 0u32
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "non_decreasing_self_call",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive lemma bad_eq(n: U32) {
+    requires n <= 10u32
+    decreases n
+    if n == 0u32 {
+        prove n + n >= n
+    } else {
+        bad_eq(n)
+        prove n + n >= n
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "increasing_self_call",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive lemma bad_inc(n: U32) {
+    requires n <= 10u32
+    decreases n
+    if n >= 10u32 {
+        prove n + n >= n
+    } else {
+        bad_inc(n + 1u32)
+        prove n + n >= n
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "unsigned_underflow_unguarded",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive lemma bad_underflow(n: U32) {
+    requires n <= 10u32
+    decreases n
+    bad_underflow(n - 1u32)
+    prove n + n >= n
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "signed_negative_measure",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive lemma bad_signed(n: I32) {
+    requires n <= 10i32
+    decreases n
+    if n == 0i32 {
+        prove n == 0i32
+    } else {
+        bad_signed(n - 1i32)
+        prove n <= 10i32
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "lex_primary_increases",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive lemma bad_lex_inc(m: U32, n: U32) {
+    requires m <= 10u32 && n <= 10u32
+    decreases (m, n)
+    if n > 0u32 && m < 10u32 {
+        bad_lex_inc(m + 1u32, n - 1u32)
+        prove m <= 10u32
+    } else {
+        prove m <= 10u32
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "lex_both_equal",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive lemma bad_lex_eq(m: U32, n: U32) {
+    requires m <= 10u32 && n <= 10u32
+    decreases (m, n)
+    if m == 0u32 && n == 0u32 {
+        prove m <= 10u32
+    } else {
+        bad_lex_eq(m, n)
+        prove m <= 10u32
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "missing_base_case",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive lemma bad_nobase(n: U32) {
+    requires n <= 10u32
+    decreases n
+    if n > 0u32 {
+        bad_nobase(n - 1u32)
+        prove n == 999u32
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "mismatched_base_case",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive lemma bad_base_mismatch(n: U32) {
+    requires n <= 10u32
+    decreases n
+    if n == 0u32 {
+        prove true
+    } else {
+        bad_base_mismatch(n - 1u32)
+        prove n == 999u32
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "violated_requires_on_self_call",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive lemma bad_req(n: U32) {
+    requires n >= 5u32 && n <= 20u32
+    decreases n
+    if n == 5u32 {
+        prove n >= 5u32
+    } else {
+        bad_req(n - 2u32)
+        prove n >= 5u32
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "structural_enum_non_subterm",
+            ["prove", "--no-auto-stdlib"],
+            """
+enum Peano { Zero; Succ(Peano) }
+recursive lemma peano_bad(p: Peano, k: U32) {
+    requires k <= 100u32
+    decreases p
+    match p {
+        Zero => { prove k <= 100u32 };
+        Succ(_) => { peano_bad(p, k); prove k <= 100u32 };
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "sum_to_ge_n_without_bound",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive spec fn sum_to(n: U32) -> U32 {
+    decreases n
+    if n == 0u32 { 0u32 } else { n + sum_to(n - 1u32) }
+}
+recursive lemma bad_sum_wrap(n: U32) {
+    decreases n
+    if n == 0u32 {
+        prove sum_to(n) >= n
+    } else {
+        bad_sum_wrap(n - 1u32)
+        prove sum_to(n) >= n
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "disjoint_branch_proves_no_fold",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive lemma bad_disjoint(n: U32) {
+    decreases n
+    if n == 0u32 {
+        prove n == 0u32
+    } else {
+        bad_disjoint(n - 1u32)
+        prove n >= 1u32
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "lex_neg_trailing_component",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive lemma bad_lex_neg(m: U32, n: I32) {
+    requires m <= 10u32 && n <= 10i32
+    decreases (m, n)
+    if m == 0u32 && n == 0i32 {
+        prove m <= 10u32
+    } else if n > 0i32 {
+        bad_lex_neg(m, n - 1i32)
+        prove m <= 10u32
+    } else {
+        bad_lex_neg(m - 1u32, 10i32)
+        prove m <= 10u32
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "signed_int_min_underflow",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive lemma bad_int_min(n: I32) {
+    decreases n
+    if n == 0i32 {
+        prove n == 0i32
+    } else {
+        bad_int_min(n - 1i32)
+        prove n <= 2147483647i32
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "compound_hi_lo_underflow",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive lemma bad_hi_lo(lo: U32, hi: U32) {
+    decreases hi - lo
+    if lo == hi {
+        prove lo == hi
+    } else {
+        bad_hi_lo(lo + 1u32, hi)
+        prove lo <= hi
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "indirect_cycle_via_helper",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive lemma cyc_a(n: U32) {
+    requires n <= 10u32
+    decreases n
+    if n == 0u32 {
+        prove n <= 10u32
+    } else {
+        let _ = cyc_helper(n - 1u32);
+        prove n <= 10u32
+    }
+}
+fn cyc_helper(n: U32) -> U32 {
+    cyc_mid(n)
+}
+fn cyc_mid(n: U32) -> U32 {
+    proof { cyc_a(n) }
+    n
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "assume_tainted_recursive_lemma",
+            ["prove", "--prove-strict", "--no-auto-stdlib"],
+            """
+recursive lemma tainted_rec(n: U32) {
+    requires n <= 10u32
+    decreases n
+    assume n <= 10u32
+    if n == 0u32 {
+        prove n <= 10u32
+    } else {
+        tainted_rec(n - 1u32)
+        prove n <= 10u32
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "zero_self_call_neg_signed_decreases",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive spec fn bad_neg_spec(n: I32) -> I32 {
+    decreases n
+    n
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "prebranch_trap_spec_fn",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive spec fn bad_trap_spec(n: U32) -> U32 {
+    decreases n
+    let _ = 1u32 / 0u32;
+    if n == 0u32 { 0u32 } else { n + bad_trap_spec(n - 1u32) }
+}
+lemma use_bad_trap_spec() {
+    prove bad_trap_spec(0u32) == 0u32
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "non_strict_add_zero_decrease",
+            ["prove", "--no-auto-stdlib"],
+            """
+recursive lemma bad_add0(a: U32) {
+    requires a <= 10u32
+    decreases a
+    if a == 0u32 {
+        prove a <= 10u32
+    } else {
+        bad_add0(a + 0u32)
+        prove a <= 10u32
+    }
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "thin_newtype_float_decreases",
+            ["prove", "--no-auto-stdlib"],
+            """
+enum WrapFloat { Mk(F64) }
+recursive lemma bad_wrap_float(w: WrapFloat) {
+    decreases w
+    prove true
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "while_lex_decreases",
+            ["prove", "--no-auto-stdlib"],
+            """
+fn bad_while_lex(a: U32, b: U32) -> U32 {
+    var x = a;
+    var y = b;
+    while x > 0u32 {
+        decreases (x, y)
+        x = x - 1u32;
+    }
+    x + y
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "feature_off_pub_recursive_lemma",
+            ["prove", "--no-auto-stdlib"],
+            """
+#feature(off)
+pub recursive lemma f() {
+    prove true
+}
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+    ]
+    for name, cli_flags, src in neg_cases:
+        p = tmp / f"phase3_neg_{name}.dew"
+        p.write_text(src)
+        res = run([str(dew_cli)] + cli_flags + [str(p)], check=False)
+        if res.returncode == 0:
+            raise RuntimeError(f"phase3 negative case `{name}` unexpectedly passed!")
+        if res.returncode < 0 or res.returncode == 70 or res.returncode >= 128:
+            raise RuntimeError(
+                f"phase3 negative case `{name}` crashed/trapped with rc={res.returncode}:\n{res.stderr}"
+            )
+    print(f"  [ok] Phase 3 inductive lemmas passed (strict + ON/OFF parity + {len(neg_cases)} fail-closed negatives)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
@@ -6552,6 +7415,7 @@ def main() -> int:
             check_prove_strict(compiler, dew_cli, tmp)
             check_phase1_compositional_lemmas(dew_cli, tmp)
             check_phase2_generics_cases_calc_rw(dew_cli, tmp)
+            check_phase3_inductive_lemmas(dew_cli, tmp)
             check_prover_regressions(compiler, dew_cli, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)
