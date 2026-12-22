@@ -62,9 +62,9 @@ INTERNAL_EXTERN_EXPORTS = frozenset({
 })
 
 _TOKEN_RE = re.compile(r"[0-9][0-9A-Za-z_]*(?:\.[0-9][0-9A-Za-z_]*)?|[A-Za-z_][A-Za-z0-9_]*|::|->|\S")
-_DECL_MODIFIERS = frozenset({"pub", "local", "opaque", "recursive", "unsafe", "extern"})
-_DECL_KINDS = frozenset({"fn", "struct", "enum", "type", "const", "static"})
-_BINDING_PREV = frozenset({"let", "var", "fn", "struct", "enum", "type", "const", "static"})
+_DECL_MODIFIERS = frozenset({"pub", "local", "opaque", "recursive", "unsafe", "extern", "spec"})
+_DECL_KINDS = frozenset({"fn", "struct", "enum", "type", "const", "static", "lemma", "theorem"})
+_BINDING_PREV = frozenset({"let", "var", "fn", "struct", "enum", "type", "const", "static", "lemma", "theorem"})
 
 
 def _is_ident(tok: str) -> bool:
@@ -80,7 +80,7 @@ def _parse_decl_name(tokens: list[str], kind_idx: int) -> tuple[str | None, int]
         if kind_idx + 2 < n and _is_ident(tokens[kind_idx + 2]):
             return tokens[kind_idx + 2], 3
         return None, 2
-    if kind == "fn" and kind_idx + 3 < n and tokens[kind_idx + 2] == "::" and _is_ident(tokens[kind_idx + 3]):
+    if kind in ("fn", "lemma", "theorem") and kind_idx + 3 < n and tokens[kind_idx + 2] == "::" and _is_ident(tokens[kind_idx + 3]):
         return f"{tokens[kind_idx + 1]}::{tokens[kind_idx + 3]}", 4
     return tokens[kind_idx + 1], 2
 
@@ -184,12 +184,15 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], list[str], se
             if tok in _DECL_MODIFIERS:
                 is_pub = tok == "pub"
                 is_local = tok == "local"
+                is_spec = tok == "spec"
                 j = i + 1
                 while j < n and tokens[j] in _DECL_MODIFIERS:
                     if tokens[j] == "pub":
                         is_pub = True
                     elif tokens[j] == "local":
                         is_local = True
+                    elif tokens[j] == "spec":
+                        is_spec = True
                     j += 1
                 if j < n and tokens[j] in _DECL_KINDS:
                     kind = tokens[j]
@@ -199,7 +202,7 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], list[str], se
                             local_decls.add(name)
                         else:
                             decls.add(name)
-                            if is_pub or kind in ("type", "struct", "enum"):
+                            if is_pub or is_spec or kind in ("type", "struct", "enum", "lemma", "theorem"):
                                 exports.add(name)
                         i = j + step
                         continue
@@ -210,7 +213,7 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], list[str], se
                     if in_extern:
                         if not _is_internal_extern(name):
                             exports.add(name)
-                    elif tok in ("type", "struct", "enum"):
+                    elif tok in ("type", "struct", "enum", "lemma", "theorem"):
                         exports.add(name)
                     i += step
                     continue

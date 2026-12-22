@@ -6994,7 +6994,7 @@ def check_runtime_prove(compiler: Path, tmp: Path) -> None:
 
 
 def check_stdlib_prove(compiler: Path, tmp: Path) -> None:
-    """Formally verify 100% of `stdlib/*.dew` modules (all 74 modules, multi-target libc, and generic instantiations)."""
+    """Formally verify 100% of `stdlib/*.dew` modules (all 78 modules, multi-target libc, and generic instantiations)."""
     import json  # noqa: E402
     all_std = sorted(ROOT.joinpath("stdlib").glob("*.dew"))
     for src in all_std:
@@ -9469,6 +9469,368 @@ export fn main() -> U32 {
     print(f"  [ok] Phase 5 math types & tactics passed (strict + ON/OFF parity + {len(neg_cases)} fail-closed negatives)")
 
 
+def check_phase6_lean_parity(dew_cli: Path, tmp: Path) -> None:
+    """Verify Phase 6 `spec enum`, Lean 4 port suite, stdlib proof modules, and goal-state diagnostics."""
+    # 1. `phase6_spec_enum_and_ergonomics.dew`: --prove-strict + ON/OFF runtime parity (exit 42)
+    p6_fixture = ROOT / "fixtures/formal/phase6_spec_enum_and_ergonomics.dew"
+    assert_no_assume_statements(p6_fixture, "fixtures/formal/phase6_spec_enum_and_ergonomics.dew")
+    r_p6_strict = run(
+        [str(dew_cli), "prove", "--prove-strict", "--no-auto-stdlib", str(p6_fixture)],
+        check=False,
+    )
+    if r_p6_strict.returncode != 0:
+        raise RuntimeError(
+            f"phase6 fixture failed `dew prove --prove-strict` (rc={r_p6_strict.returncode}):\n{r_p6_strict.stderr}"
+        )
+    p6_on = tmp / "phase6_prove_on"
+    p6_off = tmp / "phase6_prove_off"
+    for label, flags, out_bin in (
+        ("--prove ON", ["build", "--prove", "--no-auto-stdlib", "-o", str(p6_on), str(p6_fixture)], p6_on),
+        ("--prove OFF", ["build", "--no-auto-stdlib", "-o", str(p6_off), str(p6_fixture)], p6_off),
+    ):
+        rb = run([str(dew_cli)] + flags, check=False)
+        if rb.returncode != 0:
+            raise RuntimeError(f"phase6 fixture failed build ({label}, rc={rb.returncode}):\n{rb.stderr}")
+        rr = run([str(out_bin)], check=False)
+        if rr.returncode != 42:
+            raise RuntimeError(f"phase6 fixture runtime ({label}) expected exit 42, got {rr.returncode}")
+
+    # 2. All 4 ported Lean 4 fixtures: --prove-strict (0 assumes) + --prove OFF run (exit 42)
+    lean_ports = [
+        "nat_arithmetic.dew",
+        "bitvec_identities.dew",
+        "collections_and_sort.dew",
+        "small_step_semantics.dew",
+    ]
+    for name in lean_ports:
+        lp = ROOT / "fixtures/formal/lean_ports" / name
+        assert_no_assume_statements(lp, f"fixtures/formal/lean_ports/{name}")
+        rs = run([str(dew_cli), "prove", "--prove-strict", "--no-auto-stdlib", str(lp)], check=False)
+        if rs.returncode != 0:
+            raise RuntimeError(
+                f"lean_ports/{name} failed `dew prove --prove-strict` (rc={rs.returncode}):\n{rs.stderr}"
+            )
+        lp_off = tmp / f"lean_port_{lp.stem}_off"
+        rb = run([str(dew_cli), "build", "--no-auto-stdlib", "-o", str(lp_off), str(lp)], check=False)
+        if rb.returncode != 0:
+            raise RuntimeError(f"lean_ports/{name} failed `--prove` OFF build (rc={rb.returncode}):\n{rb.stderr}")
+        rr = run([str(lp_off)], check=False)
+        if rr.returncode != 42:
+            raise RuntimeError(f"lean_ports/{name} `--prove` OFF expected exit 42, got {rr.returncode}")
+
+    # 3. Consumer program calling lemmas from stdlib/proof_{arith,bitvec,seq,sort}.dew
+    proof_stdlib_mods = [
+        ROOT / "stdlib/proof_arith.dew",
+        ROOT / "stdlib/proof_bitvec.dew",
+        ROOT / "stdlib/proof_seq.dew",
+        ROOT / "stdlib/proof_sort.dew",
+    ]
+    missing_mods = [str(m.relative_to(ROOT)) for m in proof_stdlib_mods if not m.exists()]
+    if missing_mods:
+        raise RuntimeError(f"missing Phase 6 stdlib proof modules: {', '.join(missing_mods)}")
+    for mod in proof_stdlib_mods:
+        assert_no_assume_statements(mod, str(mod.relative_to(ROOT)))
+    consumer = tmp / "phase6_stdlib_consumer.dew"
+    consumer.write_text(
+        """
+lemma use_stdlib_proofs_sym(x: U32, k: U32, lo: U32, hi: U32) {
+    requires lo < hi
+    proof_u32_add_comm(x, 2u32)
+    proof_u32_xor_involution(x, k)
+    proof_seq_empty_len()
+    proof_sorted2_refl(x)
+    proof_bsearch_mid_bounds(lo, hi)
+    prove (x + 2u32 == 2u32 + x) && (((x ^ k) ^ k) == x)
+}
+
+fn use_stdlib_proofs() -> U32 {
+    returns(r => r == 42u32)
+    proof {
+        proof_u32_add_comm(40u32, 2u32)
+        proof_u32_xor_involution(40u32, 0xA5A5_5A5Au32)
+        proof_seq_empty_len()
+        proof_sorted2_refl(40u32)
+        proof_bsearch_mid_bounds(0u32, 16u32)
+        prove 40u32 + 2u32 == 42u32
+    }
+    42u32
+}
+
+export fn main() -> U32 {
+    returns(r => r == 42u32)
+    use_stdlib_proofs()
+}
+"""
+    )
+    mod_args = [str(m) for m in proof_stdlib_mods]
+    r_cons_strict = run(
+        [str(dew_cli), "prove", "--prove-strict", "--no-auto-stdlib", str(consumer)] + mod_args,
+        check=False,
+    )
+    if r_cons_strict.returncode != 0:
+        raise RuntimeError(
+            f"phase6 stdlib proof consumer failed `--prove-strict` (rc={r_cons_strict.returncode}):\n{r_cons_strict.stderr}"
+        )
+    cons_off = tmp / "phase6_stdlib_consumer_off"
+    r_cons_build = run(
+        [str(dew_cli), "build", "--no-auto-stdlib", "-o", str(cons_off), str(consumer)] + mod_args,
+        check=False,
+    )
+    if r_cons_build.returncode != 0:
+        raise RuntimeError(
+            f"phase6 stdlib proof consumer failed `--prove` OFF build (rc={r_cons_build.returncode}):\n{r_cons_build.stderr}"
+        )
+    r_cons_run = run([str(cons_off)], check=False)
+    if r_cons_run.returncode != 42:
+        raise RuntimeError(
+            f"phase6 stdlib proof consumer `--prove` OFF expected exit 42, got {r_cons_run.returncode}"
+        )
+
+    # 3b. Auto-stdlib resolution check (no `--no-auto-stdlib`, no explicit `stdlib/proof_*.dew` args)
+    r_cons_auto = run(
+        [str(dew_cli), "prove", "--prove-strict", str(consumer)],
+        check=False,
+    )
+    if r_cons_auto.returncode != 0:
+        raise RuntimeError(
+            f"phase6 stdlib proof consumer auto-stdlib resolution failed (rc={r_cons_auto.returncode}):\n"
+            f"{r_cons_auto.stderr}"
+        )
+
+    # 4. Lean-style `goal state:` diagnostic check on an [UNDECIDED] obligation with bounded intervals
+    goal_src = tmp / "phase6_goal_state_diag.dew"
+    goal_src.write_text(
+        """
+fn f(x: U32, y: U32) -> U32 {
+    requires x <= 100u32 && y <= 200u32
+    prove x * y <= 100u32 by linear
+    0u32
+}
+export fn main() -> U32 { 0u32 }
+"""
+    )
+    r_goal = run([str(dew_cli), "prove", "--no-auto-stdlib", str(goal_src)], check=False)
+    if (
+        r_goal.returncode != 4
+        or "[UNDECIDED]" not in r_goal.stderr
+        or "goal state:" not in r_goal.stderr
+        or "active hypotheses in scope" not in r_goal.stderr
+        or "hyp param#" not in r_goal.stderr
+    ):
+        raise RuntimeError(
+            f"expected rc=4 [UNDECIDED] with Lean-style `goal state:` and `hyp param#` on stderr "
+            f"(rc={r_goal.returncode}):\n{r_goal.stderr}"
+        )
+
+    # 4b. P0 `MathNat` unboundedness negative tests (both MUST fail closed with rc=4)
+    math_nat_neg_cases = [
+        (
+            "math_nat_bogus_i64_max_le",
+            "lemma bogus_le(n: MathNat) { prove n <= MathNat::from(9223372036854775807u64) }\n"
+            "export fn main() -> U32 { 0u32 }\n",
+        ),
+        (
+            "math_nat_bogus_i64_max_gt",
+            "lemma bogus_gt(n: MathNat) { requires n > MathNat::from(9223372036854775807u64); prove false }\n"
+            "export fn main() -> U32 { 0u32 }\n",
+        ),
+    ]
+    for name, src in math_nat_neg_cases:
+        p = tmp / f"phase6_neg_{name}.dew"
+        p.write_text(src)
+        res = run([str(dew_cli), "prove", "--no-auto-stdlib", str(p)], check=False)
+        if res.returncode != 4 or "dewdrop:" not in res.stderr:
+            raise RuntimeError(
+                f"phase6 MathNat negative case `{name}` expected rc=4 with diagnostic, "
+                f"got rc={res.returncode}:\n{res.stderr}"
+            )
+
+    # 5. Fail-closed negative checks for `spec enum` and math-type escapes
+    neg_cases = [
+        (
+            "spec_enum_exec_param",
+            ["build", "--prove", "--no-auto-stdlib", "-o", str(tmp / "p6_neg_param")],
+            """
+spec enum EvenProof { Zero; Step(MathNat); }
+fn bad_param(p: EvenProof) -> U32 { let _ = p; 0u32 }
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "spec_enum_exec_return",
+            ["build", "--prove", "--no-auto-stdlib", "-o", str(tmp / "p6_neg_ret")],
+            """
+spec enum EvenProof { Zero; Step(MathNat); }
+fn bad_ret() -> EvenProof { EvenProof::Zero }
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "spec_enum_exec_let_ctor",
+            ["build", "--prove", "--no-auto-stdlib", "-o", str(tmp / "p6_neg_let")],
+            """
+spec enum EvenProof { Zero; Step(MathNat); }
+export fn main() -> U32 {
+    let p = EvenProof::Zero;
+    let _ = p;
+    0u32
+}
+""",
+        ),
+        (
+            "spec_enum_in_array",
+            ["prove", "--no-auto-stdlib"],
+            """
+spec enum EvenProof { Zero; Step(MathNat); }
+lemma bad_arr(xs: &Array<EvenProof>) { let _ = xs; }
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "spec_enum_in_ref",
+            ["prove", "--no-auto-stdlib"],
+            """
+spec enum EvenProof { Zero; Step(MathNat); }
+lemma bad_ref(p: &EvenProof) { let _ = p; }
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "spec_enum_in_tuple",
+            ["build", "--no-auto-stdlib", "-o", str(tmp / "p6_neg_tuple")],
+            """
+spec enum EvenProof { Zero; Step(MathNat); }
+fn bad_tuple(p: (EvenProof, U32)) -> U32 { let _ = p; 0u32 }
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "spec_enum_in_struct",
+            ["build", "--no-auto-stdlib", "-o", str(tmp / "p6_neg_struct")],
+            """
+spec enum EvenProof { Zero; Step(MathNat); }
+struct Bad { p: EvenProof }
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "spec_enum_in_const",
+            ["build", "--no-auto-stdlib", "-o", str(tmp / "p6_neg_const")],
+            """
+spec enum EvenProof { Zero; Step(MathNat); }
+const BAD_P: EvenProof = EvenProof::Zero;
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "spec_enum_in_extern",
+            ["build", "--no-auto-stdlib", "-o", str(tmp / "p6_neg_extern")],
+            """
+spec enum EvenProof { Zero; Step(MathNat); }
+extern "C" { fn ext_bad(p: EvenProof) -> U32; }
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "spec_enum_via_type_alias",
+            ["build", "--prove", "--no-auto-stdlib", "-o", str(tmp / "p6_neg_alias")],
+            """
+spec enum EvenProof { Zero; Step(MathNat); }
+type Alias = EvenProof;
+fn f(x: Alias) -> U32 { 0u32 }
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "spec_enum_generic_fn_inst",
+            ["build", "--prove", "--no-auto-stdlib", "-o", str(tmp / "p6_neg_gen_fn")],
+            """
+spec enum EvenProof { Zero; Step(MathNat); }
+fn id<T>(x: T) -> T { x }
+fn bad(x: EvenProof) -> EvenProof { id::<EvenProof>(x) }
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "spec_enum_generic_struct_inst",
+            ["build", "--prove", "--no-auto-stdlib", "-o", str(tmp / "p6_neg_gen_struct")],
+            """
+spec enum EvenProof { Zero; Step(MathNat); }
+struct Box<T> { x: T; }
+fn bad(b: Box<EvenProof>) -> U32 { 0u32 }
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "regular_newtype_enum_math",
+            ["build", "--prove", "--no-auto-stdlib", "-o", str(tmp / "p6_neg_enum_math")],
+            """
+enum BadMath { Mk(MathInt); }
+fn bad(x: BadMath) -> U32 { 0u32 }
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "regular_newtype_enum_spec",
+            ["build", "--prove", "--no-auto-stdlib", "-o", str(tmp / "p6_neg_enum_spec")],
+            """
+spec enum EvenProof { Zero; Step(MathNat); }
+enum BadSpec { Mk(EvenProof); }
+fn bad(x: BadSpec) -> U32 { 0u32 }
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "spec_enum_fixed_array",
+            ["build", "--prove", "--no-auto-stdlib", "-o", str(tmp / "p6_neg_fixed_arr")],
+            """
+spec enum EvenProof { Zero; Step(MathNat); }
+struct BadArr { a: [EvenProof; 2]; }
+fn bad(b: BadArr) -> U32 { 0u32 }
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "spec_enum_fnptr",
+            ["build", "--prove", "--no-auto-stdlib", "-o", str(tmp / "p6_neg_fnptr")],
+            """
+spec enum Wrap { Mk(U32); }
+struct BadFn { f: fn(Wrap) -> U32; }
+fn bad(b: BadFn) -> U32 { 0u32 }
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+        (
+            "spec_enum_static",
+            ["build", "--prove", "--no-auto-stdlib", "-o", str(tmp / "p6_neg_static")],
+            """
+spec enum EvenProof { Zero; Step(MathNat); }
+static S: EvenProof = EvenProof::Zero;
+export fn main() -> U32 { 0u32 }
+""",
+        ),
+    ]
+    for name, cli_flags, src in neg_cases:
+        p = tmp / f"phase6_neg_{name}.dew"
+        p.write_text(src)
+        res = run([str(dew_cli)] + cli_flags + [str(p)], check=False)
+        if res.returncode == 0:
+            raise RuntimeError(f"phase6 negative case `{name}` unexpectedly passed!")
+        if res.returncode < 0 or res.returncode == 70 or res.returncode >= 128:
+            raise RuntimeError(
+                f"phase6 negative case `{name}` crashed/trapped with rc={res.returncode}:\n{res.stderr}"
+            )
+        if "dewdrop:" not in res.stderr:
+            raise RuntimeError(
+                f"phase6 negative case `{name}` missing `dewdrop:` diagnostic (rc={res.returncode}):\n{res.stderr}"
+            )
+    print(
+        f"  [ok] Phase 6 Lean parity passed (spec enum + {len(lean_ports)} Lean ports + "
+        f"4 stdlib proof modules (explicit + auto) + goal state diagnostic + "
+        f"{len(math_nat_neg_cases)} MathNat unboundedness negatives + {len(neg_cases)} fail-closed negatives)"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
@@ -9506,6 +9868,7 @@ def main() -> int:
             check_phase3_inductive_lemmas(dew_cli, tmp)
             check_phase4_quantifiers_and_old(dew_cli, tmp)
             check_phase5_math_types_and_tactics(dew_cli, tmp)
+            check_phase6_lean_parity(dew_cli, tmp)
             check_prover_regressions(compiler, dew_cli, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)

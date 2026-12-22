@@ -329,7 +329,11 @@ function scanLineWithDewLexer(line, state = { inBlockComment: false }) {
       }
     } else if (end < limit) {
       const next = bytes[end];
-      if (isPairPunctuation(ch, next)) {
+      if (ch === 60 && next === 61 && end + 2 < limit && bytes[end + 1] === 61 && bytes[end + 2] === 62) {
+        end += 3; // <==>
+      } else if (ch === 61 && next === 61 && end + 1 < limit && bytes[end + 1] === 62) {
+        end += 2; // ==>
+      } else if (isPairPunctuation(ch, next)) {
         end += 1;
       } else if (ch === 46 && next === 46 && end + 1 < limit && bytes[end + 1] === 46) {
         end += 2;
@@ -795,7 +799,7 @@ async function runTests() {
       'runtime/foundation/unit.dew',
       'stdlib/json.dew',
     ];
-  const multiOps = new Set(['->', '=>', '::', '==', '!=', '<=', '>=', '<<', '&&', '||', '**', '...']);
+  const multiOps = new Set(['->', '=>', '::', '==', '!=', '<=', '>=', '<<', '&&', '||', '**', '...', '==>', '<==>']);
   let totalCheckedTokens = 0;
   for (const relPath of parityFiles) {
     const fullPath = path.join(REPO_ROOT, relPath);
@@ -994,6 +998,90 @@ async function runTests() {
     assertHasScope(proofRes[4], 'bmc', 'keyword.control.proof.dew');
     assertHasScope(proofRes[6], 'proof', 'keyword.declaration.test.dew');
     assertHasScope(proofRes[7], 'forall', 'keyword.control.proof.dew');
+
+    // Phase 1-6 proof constructs: theorem, spec enum, have, calc, tactics, quantifiers, operators, math types
+    const leanProofLines = [
+      'local recursive theorem add_comm<T>(a: MathInt, b: MathNat) {',
+      '    requires a >= 0 ==> b >= 0 && (a == b <==> b == a)',
+      '    have h1: a + b == b + a by linear',
+      '    have h2: a * b == b * a by ring',
+      '    have h3: (a & b) == (b & a) by bitvec',
+      '    have h4: a == a by simp',
+      '    have h5: a == a by rw [h1]',
+      '    have h6: a == a by cases a',
+      '    calc {',
+      '        a + b == b + a by linear',
+      '    }',
+      '    prove exists(k: MathInt, k == a + b)',
+      '    witness a + b',
+      '    obtain (w, hw) = ex',
+      '    prove old(a) == a',
+      '}',
+      'spec enum ListSpec<T> {',
+      '    Nil',
+      '    Cons(T, Seq<T>)',
+      '}',
+      'spec fn sets_and_maps(s: Set<MathInt>, m: Map<MathNat, MathInt>) -> Bool { true }',
+    ];
+    const leanRes = tokenizeLines(dewGrammar, leanProofLines, vsctm);
+    assertHasScope(leanRes[0], 'local', 'storage.modifier.dew');
+    assertHasScope(leanRes[0], 'recursive', 'storage.modifier.dew');
+    assertHasScope(leanRes[0], 'theorem', 'keyword.control.proof.dew');
+    assertHasScope(leanRes[0], 'add_comm', 'entity.name.function.dew');
+    assertHasScope(leanRes[0], 'MathInt', 'support.type.proof.dew');
+    assertHasScope(leanRes[0], 'MathNat', 'support.type.proof.dew');
+    assertHasScope(leanRes[1], '==>', 'keyword.operator.logical.proof.dew');
+    assertHasScope(leanRes[1], '<==>', 'keyword.operator.logical.proof.dew');
+    assertHasScope(leanRes[2], 'have', 'keyword.control.proof.dew');
+    assertHasScope(leanRes[2], 'by', 'keyword.control.proof.dew');
+    assertHasScope(leanRes[2], 'linear', 'keyword.control.proof.dew');
+    assertHasScope(leanRes[3], 'ring', 'keyword.control.proof.dew');
+    assertHasScope(leanRes[4], 'bitvec', 'keyword.control.proof.dew');
+    assertHasScope(leanRes[5], 'simp', 'keyword.control.proof.dew');
+    assertHasScope(leanRes[6], 'rw', 'keyword.control.proof.dew');
+    assertHasScope(leanRes[7], 'cases', 'keyword.control.proof.dew');
+    assertHasScope(leanRes[8], 'calc', 'keyword.control.proof.dew');
+    assertHasScope(leanRes[11], 'exists', 'keyword.control.proof.dew');
+    assertHasScope(leanRes[11], 'MathInt', 'support.type.proof.dew');
+    assertHasScope(leanRes[12], 'witness', 'keyword.control.proof.dew');
+    assertHasScope(leanRes[13], 'obtain', 'keyword.control.proof.dew');
+    assertHasScope(leanRes[14], 'old', 'keyword.control.proof.dew');
+    assertHasScope(leanRes[16], 'spec', 'keyword.control.proof.dew');
+    assertHasScope(leanRes[16], 'enum', 'keyword.declaration.enum.dew');
+    assertHasScope(leanRes[16], 'ListSpec', 'entity.name.type.enum.dew');
+    assertHasScope(leanRes[18], 'Seq', 'support.type.proof.dew');
+    assertHasScope(leanRes[20], 'Set', 'support.type.proof.dew');
+    assertHasScope(leanRes[20], 'Map', 'support.type.proof.dew');
+
+    // Negative tests: contextual proof keywords must NOT hijack ordinary identifiers/calls/indexing.
+    const negProofLines = [
+      'let v = rw[0]',
+      'let w = rw(buf)',
+      'let have = 1',
+      'let exists = 2',
+      'let calc = 3',
+      'let witness = 4',
+      'let obtain = 5',
+      'let theorem = 6',
+      'let u: Set<U32',
+      'pub fn after_unclosed() -> U32 { 1 }',
+    ];
+    const negRes = tokenizeLines(dewGrammar, negProofLines, vsctm);
+    assertLacksScope(negRes[0], 'rw', 'keyword.control.proof.dew');
+    assertLacksScope(negRes[1], 'rw', 'keyword.control.proof.dew');
+    assertHasScope(negRes[1], 'rw', 'entity.name.function.call.dew');
+    assertLacksScope(negRes[2], 'have', 'keyword.control.proof.dew');
+    assertLacksScope(negRes[3], 'exists', 'keyword.control.proof.dew');
+    assertLacksScope(negRes[4], 'calc', 'keyword.control.proof.dew');
+    assertLacksScope(negRes[5], 'witness', 'keyword.control.proof.dew');
+    assertLacksScope(negRes[6], 'obtain', 'keyword.control.proof.dew');
+    assertLacksScope(negRes[7], 'theorem', 'keyword.control.proof.dew');
+    // Unclosed `Set<U32` must NOT leak `meta.generic.arguments.dew` into the following `pub fn`.
+    assert.equal(negRes[8].ruleStack.depth, 1, 'Unclosed Set<U32 must reset rule stack at EOL');
+    assertLacksScope(negRes[9], 'pub', 'meta.generic.arguments.dew');
+    assertHasScope(negRes[9], 'pub', 'storage.modifier.dew');
+    assertHasScope(negRes[9], 'fn', 'keyword.declaration.function.dew');
+    assertHasScope(negRes[9], 'after_unclosed', 'entity.name.function.dew');
   }
 
   console.log(

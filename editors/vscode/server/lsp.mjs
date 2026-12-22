@@ -27,6 +27,459 @@ import {
 
 export { applyFormatPlan };
 
+const PROOF_LINE_RE = /^(?:prove|have|requires|returns|invariant|decreases|calc|witness|obtain|assume|by)(?![A-Za-z0-9_])/;
+const PROOF_TACTIC_RE = /\bby\s+(bmc\s*\([^)]*\)|rw\s*\[[^\]]*\]|cases\s+[^;{}]+|linear|ring|bitvec|simp|rw|cases|bmc)\s*;?\s*$/;
+const PROOF_DECL_RE = /^(?:(?:pub|local|recursive|unsafe|export|spec)\s+)*(lemma|theorem|fn)\s+([A-Za-z_][A-Za-z0-9_:]*)|^proof\s+"([^"]*)"/;
+const PROOF_NOTE_RE = /(?:\bgoal state:|\btrace:|\bcex:|\[UNDECIDED\]|\[FAILED\])/i;
+
+// Unified stateful per-line lexer for Dew proof/CodeLens scanning.
+// Tracks multi-line `/* ... */` block comments, `"..."` strings, `'...'`/`b'...'`
+// char/byte literals (with escapes), `//` line comments, and char-by-char brace depth.
+function lexDewLine(rawLine, state) {
+  let code = '';
+  let i = 0;
+  let inStr = false;
+  let inChar = false;
+  let esc = false;
+  let depth = state.depth;
+  let minDepth = depth;
+  let sawCloseToZero = false;
+  let zeroDepthText = '';
+  let openAfterClose = false;
+  const n = rawLine.length;
+
+  while (i < n) {
+    if (state.inBlockComment) {
+      const end = rawLine.indexOf('*/', i);
+      if (end < 0) break;
+      state.inBlockComment = false;
+      code += ' '.repeat(end + 2 - i);
+      i = end + 2;
+      continue;
+    }
+    const ch = rawLine[i];
+    if (inStr) {
+      code += ch;
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+      i += 1;
+      continue;
+    }
+    if (inChar) {
+      code += ch;
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === "'") inChar = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      code += ch;
+      if (sawCloseToZero && depth === 0 && !openAfterClose) zeroDepthText += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inChar = true;
+      code += ch;
+      if (sawCloseToZero && depth === 0 && !openAfterClose) zeroDepthText += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && i + 1 < n) {
+      const nextCh = rawLine[i + 1];
+      if (nextCh === '/') break;
+      if (nextCh === '*') {
+        state.inBlockComment = true;
+        code += '  ';
+        i += 2;
+        continue;
+      }
+    }
+    code += ch;
+    if (ch === '{') {
+      if (sawCloseToZero && depth === 0) openAfterClose = true;
+      depth += 1;
+    } else if (ch === '}') {
+      depth = Math.max(0, depth - 1);
+      if (depth < minDepth) minDepth = depth;
+      if (depth === 0) {
+        sawCloseToZero = true;
+        zeroDepthText = '';
+        openAfterClose = false;
+      }
+    } else if (sawCloseToZero && depth === 0 && !openAfterClose) {
+      zeroDepthText += ch;
+    }
+    i += 1;
+  }
+
+  state.depth = depth;
+  return {
+    code,
+    minDepth,
+    endDepth: depth,
+    sawCloseToZero,
+    zeroDepthText: zeroDepthText.trim(),
+  };
+}
+
+function extractProofTactic(text) {
+  const m = PROOF_TACTIC_RE.exec(text);
+  return m ? m[1].trim() : null;
+}
+
+function cleanGoalText(raw) {
+  return raw
+    .replace(PROOF_TACTIC_RE, '')
+    .replace(/;\s*$/, '')
+    .replace(/\{\s*$/, '')
+    .trim();
+}
+
+function extractReturnsInner(firstLineTrimmed, lines, startIdx, stateAfterLine) {
+  const single = /^returns\s*\((.+)\)\s*;?\s*$/.exec(firstLineTrimmed);
+  if (single) return single[1];
+  const openMatch = /^returns\s*\((.*)$/.exec(firstLineTrimmed);
+  if (!openMatch) return null;
+  let parenDepth = 1;
+  let acc = '';
+  const scanChunk = (chunk) => {
+    let inStr = false;
+    let inChar = false;
+    let esc = false;
+    for (let k = 0; k < chunk.length; k += 1) {
+      const ch = chunk[k];
+      if (inStr) {
+        acc += ch;
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (inChar) {
+        acc += ch;
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === "'") inChar = false;
+        continue;
+      }
+      if (ch === '"') { inStr = true; acc += ch; continue; }
+      if (ch === "'") { inChar = true; acc += ch; continue; }
+      if (ch === '(') {
+        parenDepth += 1;
+        acc += ch;
+      } else if (ch === ')') {
+        parenDepth -= 1;
+        if (parenDepth === 0) return true;
+        acc += ch;
+      } else {
+        acc += ch;
+      }
+    }
+    return false;
+  };
+  if (scanChunk(openMatch[1])) return acc.trim();
+  const peekState = { inBlockComment: stateAfterLine.inBlockComment, depth: stateAfterLine.depth };
+  for (let j = startIdx + 1; j < lines.length; j += 1) {
+    const part = lexDewLine(lines[j], peekState).code.trim();
+    if (!part) continue;
+    if (acc && !acc.endsWith(' ')) acc += ' ';
+    if (scanChunk(part)) return acc.trim();
+  }
+  return acc.trim() || null;
+}
+
+export function computeProofInfoview(text, targetLine, cachedProofNotes = null) {
+  const empty = {
+    found: false,
+    isProofLine: false,
+    declaration: null,
+    hypotheses: [],
+    goal: null,
+    tactic: null,
+    markdown: '',
+  };
+  if (typeof text !== 'string' || !Number.isInteger(targetLine) || targetLine < 0) {
+    return empty;
+  }
+  const lines = text.split(/\r?\n/);
+  if (targetLine >= lines.length) return empty;
+
+  let decl = null;
+  let declKind = null;
+  let declDepth = -1;
+  const state = { inBlockComment: false, depth: 0 };
+  // Stack of { depth, text } for scope-aware hypothesis tracking.
+  const hypStack = [];
+  let hCounter = 0;
+  let invCounter = 0;
+  let pendingHyp = null;
+  const strippedLines = new Array(targetLine + 1);
+
+  let curTrimmed = '';
+  for (let i = 0; i <= targetLine; i += 1) {
+    const startDepth = state.depth;
+    const lex = lexDewLine(lines[i], state);
+    const trimmed = lex.code.trim();
+    strippedLines[i] = trimmed;
+    if (i === targetLine) curTrimmed = trimmed;
+
+    if (startDepth === 0 && trimmed) {
+      const dm = PROOF_DECL_RE.exec(trimmed);
+      if (dm) {
+        decl = dm[3] !== undefined ? `proof "${dm[3]}"` : `${dm[1]} ${dm[2]}`;
+        declKind = dm[3] !== undefined ? 'proof' : dm[1];
+        declDepth = 0;
+        hypStack.length = 0;
+        hCounter = 0;
+        invCounter = 0;
+        pendingHyp = null;
+      }
+    }
+
+    if (i < targetLine && decl !== null && trimmed) {
+      let m;
+      if (pendingHyp) {
+        if (trimmed !== '{' && trimmed !== '}') {
+          hypStack.push({ depth: pendingHyp.depth, text: `${pendingHyp.name} : ${cleanGoalText(trimmed)}` });
+        }
+        pendingHyp = null;
+      } else if ((m = /^requires\s+(.+)/.exec(trimmed))) {
+        hCounter += 1;
+        hypStack.push({ depth: startDepth, text: `h${hCounter} : ${cleanGoalText(m[1])}` });
+      } else if ((m = /^assume\s+(.+)/.exec(trimmed))) {
+        hCounter += 1;
+        hypStack.push({ depth: startDepth, text: `h${hCounter} : ${cleanGoalText(m[1])}` });
+      } else if ((m = /^invariant\s+(.+)/.exec(trimmed))) {
+        invCounter += 1;
+        hypStack.push({ depth: startDepth, text: `inv${invCounter} : ${cleanGoalText(m[1])}` });
+      } else if ((m = /^decreases\s+(.+)/.exec(trimmed))) {
+        hypStack.push({ depth: startDepth, text: `dec : ${cleanGoalText(m[1])}` });
+      } else if ((m = /^have\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)/.exec(trimmed))) {
+        hypStack.push({ depth: startDepth, text: `${m[1]} : ${cleanGoalText(m[2])}` });
+      } else if ((m = /^have\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)/.exec(trimmed))) {
+        hypStack.push({ depth: startDepth, text: `${m[1]} : ${cleanGoalText(m[2])}` });
+      } else if ((m = /^have\s+([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*$/.exec(trimmed))) {
+        pendingHyp = { name: m[1], depth: startDepth };
+      } else if ((m = /^obtain\s*(\([^)]*\)|[A-Za-z_][A-Za-z0-9_,\s:]*)\s*=\s*(.+)/.exec(trimmed))) {
+        hypStack.push({ depth: startDepth, text: `${m[1].trim()} : ${cleanGoalText(m[2])}` });
+      }
+    }
+
+    if (lex.sawCloseToZero || lex.minDepth < startDepth) {
+      while (hypStack.length > 0 && hypStack[hypStack.length - 1].depth > lex.minDepth) {
+        hypStack.pop();
+      }
+      if (pendingHyp && pendingHyp.depth > lex.minDepth) {
+        pendingHyp = null;
+      }
+      if (decl !== null && lex.minDepth <= declDepth) {
+        const nextDm = lex.sawCloseToZero && lex.zeroDepthText ? PROOF_DECL_RE.exec(lex.zeroDepthText) : null;
+        if (nextDm) {
+          decl = nextDm[3] !== undefined ? `proof "${nextDm[3]}"` : `${nextDm[1]} ${nextDm[2]}`;
+          declKind = nextDm[3] !== undefined ? 'proof' : nextDm[1];
+          declDepth = 0;
+          hypStack.length = 0;
+          hCounter = 0;
+          invCounter = 0;
+          pendingHyp = null;
+        } else if (i < targetLine) {
+          decl = null;
+          declKind = null;
+          declDepth = -1;
+          hypStack.length = 0;
+          hCounter = 0;
+          invCounter = 0;
+          pendingHyp = null;
+        }
+      }
+    }
+  }
+
+  const isProofKeywordLine = PROOF_LINE_RE.test(curTrimmed);
+  const inProofDecl = declKind === 'lemma' || declKind === 'theorem' || declKind === 'proof';
+  if (!isProofKeywordLine && !inProofDecl) {
+    return empty;
+  }
+
+  let goal = null;
+  let tactic = extractProofTactic(curTrimmed);
+  let m;
+  if ((m = /^prove\s+(.+)/.exec(curTrimmed))) {
+    goal = cleanGoalText(m[1]);
+  } else if ((m = /^have\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*(.+)/.exec(curTrimmed))) {
+    goal = cleanGoalText(m[1]);
+  } else if ((m = /^have\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*(.+)/.exec(curTrimmed))) {
+    goal = cleanGoalText(m[1]);
+  } else if (/^have\s+[A-Za-z_][A-Za-z0-9_]*\s*[:=]\s*$/.exec(curTrimmed)) {
+    const peekState = { inBlockComment: state.inBlockComment, depth: state.depth };
+    for (let j = targetLine + 1; j < lines.length; j += 1) {
+      const next = lexDewLine(lines[j], peekState).code.trim();
+      if (!next) continue;
+      if (goal === null) {
+        goal = cleanGoalText(next);
+        if (!tactic) tactic = extractProofTactic(next);
+        if (tactic) break;
+      } else {
+        const nm = /^by\s+(.+)/.exec(next);
+        if (nm) tactic = nm[1].replace(/;\s*$/, '').trim();
+        break;
+      }
+    }
+  } else if ((m = /^requires\s+(.+)/.exec(curTrimmed))) {
+    goal = cleanGoalText(m[1]);
+  } else if (/^returns\s*\(/.test(curTrimmed)) {
+    const inner = extractReturnsInner(curTrimmed, lines, targetLine, state);
+    if (inner !== null) goal = cleanGoalText(inner);
+  } else if ((m = /^invariant\s+(.+)/.exec(curTrimmed))) {
+    goal = cleanGoalText(m[1]);
+  } else if ((m = /^decreases\s+(.+)/.exec(curTrimmed))) {
+    goal = cleanGoalText(m[1]);
+  } else if ((m = /^assume\s+(.+)/.exec(curTrimmed))) {
+    goal = cleanGoalText(m[1]);
+  } else if ((m = /^witness\s+(.+)/.exec(curTrimmed))) {
+    goal = `witness ${cleanGoalText(m[1])}`;
+  } else if ((m = /^obtain\s+(.+)/.exec(curTrimmed))) {
+    goal = cleanGoalText(m[1]);
+  } else if (/^calc\b/.test(curTrimmed)) {
+    goal = cleanGoalText(curTrimmed);
+  } else if ((m = /^by\s+(.+)/.exec(curTrimmed))) {
+    tactic = m[1].replace(/;\s*$/, '').trim();
+    // Look up the immediately preceding proof goal line in the same block (block comments already stripped).
+    let prevNonEmpty = null;
+    for (let j = targetLine - 1; j >= 0; j -= 1) {
+      const prev = strippedLines[j];
+      if (!prev) continue;
+      if (prevNonEmpty === null) {
+        const pm = /^(?:prove|have\s+[A-Za-z_][A-Za-z0-9_]*\s*[:=]|requires|invariant|decreases|assume)\s+(.+)/.exec(prev);
+        if (pm) {
+          goal = cleanGoalText(pm[1]);
+          break;
+        }
+        prevNonEmpty = prev;
+      } else {
+        if (/^(?:prove|have\s+[A-Za-z_][A-Za-z0-9_]*\s*[:=]|requires|invariant|decreases|assume)\s*$/.test(prev)) {
+          goal = cleanGoalText(prevNonEmpty);
+        }
+        break;
+      }
+    }
+  }
+
+  // Peek at the next non-empty comment-stripped line for a standalone `by <tactic>` continuation.
+  if (!tactic && isProofKeywordLine && !/^by\b/.test(curTrimmed)) {
+    const peekState = { inBlockComment: state.inBlockComment, depth: state.depth };
+    for (let j = targetLine + 1; j < lines.length; j += 1) {
+      const next = lexDewLine(lines[j], peekState).code.trim();
+      if (!next) continue;
+      const nm = /^by\s+(.+)/.exec(next);
+      if (nm) tactic = nm[1].replace(/;\s*$/, '').trim();
+      break;
+    }
+  }
+
+  const hypotheses = hypStack.map((h) => h.text);
+  const diagLines = [];
+  if (cachedProofNotes instanceof Map) {
+    const lineNotes = cachedProofNotes.get(targetLine);
+    if (Array.isArray(lineNotes)) {
+      for (const note of lineNotes) diagLines.push(note);
+    }
+  }
+
+  const header = decl ? `**Dewdrop Proof State** (\`${decl}\`)` : '**Dewdrop Proof State**';
+  const bodyLines = [];
+  if (hypotheses.length > 0) {
+    bodyLines.push('-- hypotheses');
+    for (const h of hypotheses) bodyLines.push(h);
+  }
+  if (goal !== null || tactic !== null) {
+    bodyLines.push('-- goal');
+    const goalPart = goal !== null ? `⊢ ${goal}` : '⊢ (context)';
+    bodyLines.push(tactic ? `${goalPart}  (by ${tactic})` : goalPart);
+  } else if (hypotheses.length === 0) {
+    bodyLines.push('-- goal');
+    bodyLines.push(`⊢ (${decl || 'proof'})`);
+  }
+  if (diagLines.length > 0) {
+    bodyLines.push('-- verifier');
+    for (const d of diagLines) bodyLines.push(d);
+  }
+  const markdown = `${header}\n\`\`\`dew\n${bodyLines.join('\n')}\n\`\`\``;
+
+  const result = {
+    found: true,
+    isProofLine: isProofKeywordLine,
+    declaration: decl,
+    hypotheses,
+    goal,
+    tactic,
+    markdown,
+  };
+  if (diagLines.length > 0) result.diagnostics = diagLines;
+  return result;
+}
+
+function resolveStderrFileUri(filePart, fileArgToUri, projectRoot) {
+  const normPart = filePart.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (fileArgToUri instanceof Map) {
+    if (fileArgToUri.has(filePart)) return fileArgToUri.get(filePart);
+    if (fileArgToUri.has(normPart)) return fileArgToUri.get(normPart);
+  }
+  if (/^[A-Za-z]:\//.test(normPart)) {
+    if (process.platform === 'win32') {
+      return pathToFileURL(path.resolve(filePart)).href;
+    }
+    return `file:///${normPart}`;
+  }
+  if (path.isAbsolute(filePart)) {
+    return pathToFileURL(path.resolve(filePart)).href;
+  }
+  if (projectRoot) {
+    const resolved = path.resolve(projectRoot, filePart);
+    const rel = path.relative(projectRoot, resolved).replace(/\\/g, '/');
+    if (fileArgToUri instanceof Map && fileArgToUri.has(rel)) {
+      return fileArgToUri.get(rel);
+    }
+    return pathToFileURL(resolved).href;
+  }
+  return null;
+}
+
+export function cacheProofNotesFromStderr(cacheMap, stderr, fileArgToUri = null, projectRoot = null) {
+  // Always clear cached notes for every URI in the compileCheck batch first,
+  // even when stderr is empty, so fixed proofs never keep stale notes.
+  if (fileArgToUri instanceof Map) {
+    for (const u of fileArgToUri.values()) {
+      if (u) cacheMap.delete(u);
+    }
+  }
+  if (!stderr || typeof stderr !== 'string') return;
+  const lines = stderr.split(/\r?\n/);
+  for (const raw of lines) {
+    if (!PROOF_NOTE_RE.test(raw)) continue;
+    const lm = /((?:[A-Za-z]:)?[^\s:]+\.dew):(\d+)(?::\d+)?\s*:?\s*(.*)/.exec(raw);
+    if (!lm) continue;
+    const uriKey = resolveStderrFileUri(lm[1], fileArgToUri, projectRoot);
+    if (!uriKey) continue;
+    const line0 = Math.max(0, Number(lm[2]) - 1);
+    let bucket = cacheMap.get(uriKey);
+    if (!bucket) {
+      bucket = new Map();
+      cacheMap.set(uriKey, bucket);
+    }
+    let arr = bucket.get(line0);
+    if (!arr) {
+      arr = [];
+      bucket.set(line0, arr);
+    }
+    arr.push(raw.trim());
+  }
+}
+
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'build', '.dew', 'dist', 'dist-docs', '.astro', 'target']);
 
 function makeRange(sl, sc, el, ec) {
@@ -126,6 +579,7 @@ export function createLanguageService(dew, notify = () => {}) {
 
   const dirCache = new Map();
   const fileCache = new Map();
+  const cachedProofNotes = new Map(); // normalized file:// URI -> Map<line0, string[]>
 
   function computeSigHash(text) {
     return typeof dew.file_signature_hash === 'function' ? dew.file_signature_hash(text) : null;
@@ -678,29 +1132,53 @@ export function createLanguageService(dew, notify = () => {}) {
     }
   }
 
+  function lookupProofNotes(uri) {
+    return cachedProofNotes.get(normalizeUri(uri)) || null;
+  }
+
   function handleHover(params) {
-    const proj = assembleProject(params.textDocument.uri);
+    const uri = normalizeUri(params.textDocument.uri);
+    const proj = assembleProject(uri);
     const key = `${proj.targetIndex}:${params.position.line}:${params.position.character}`;
-    if (proj.cache.hoverByKey.has(key)) return proj.cache.hoverByKey.get(key);
-    const view = proj.getFullView();
-    const res = dew.query_hover(view.source, view.fileStarts, view.fileEnds, {
-      file_idx: proj.targetIndex,
-      line: params.position.line,
-      col: params.position.character,
-    });
-    if (!res.found) {
-      proj.cache.hoverByKey.set(key, null);
-      return null;
+    let result = proj.cache.hoverByKey.get(key);
+    if (result === undefined) {
+      const view = proj.getFullView();
+      const res = dew.query_hover(view.source, view.fileStarts, view.fileEnds, {
+        file_idx: proj.targetIndex,
+        line: params.position.line,
+        col: params.position.character,
+      });
+      if (!res.found) {
+        result = null;
+      } else {
+        const name = sliceBytes(view.sourceBytes, res.name_start, res.name_end);
+        const sig = sliceBytes(view.sourceBytes, res.sig_start, res.sig_end);
+        const rawDoc = sliceBytes(view.sourceBytes, res.doc_start, res.doc_end);
+        const value = formatHoverMarkdown(dew, res.kind, name, sig, rawDoc);
+        result = {
+          contents: { kind: 'markdown', value },
+          range: makeRange(res.range_start_line, res.range_start_col, res.range_end_line, res.range_end_col),
+        };
+      }
+      proj.cache.hoverByKey.set(key, result);
     }
-    const name = sliceBytes(view.sourceBytes, res.name_start, res.name_end);
-    const sig = sliceBytes(view.sourceBytes, res.sig_start, res.sig_end);
-    const rawDoc = sliceBytes(view.sourceBytes, res.doc_start, res.doc_end);
-    const value = formatHoverMarkdown(dew, res.kind, name, sig, rawDoc);
-    const result = {
-      contents: { kind: 'markdown', value },
-      range: makeRange(res.range_start_line, res.range_start_col, res.range_end_line, res.range_end_col),
-    };
-    proj.cache.hoverByKey.set(key, result);
+
+    const docText = proj.records[proj.targetIndex]?.text || '';
+    const infoview = computeProofInfoview(docText, params.position.line, lookupProofNotes(uri));
+    if (infoview.found && infoview.isProofLine) {
+      if (result) {
+        return {
+          ...result,
+          contents: {
+            kind: 'markdown',
+            value: `${result.contents.value}\n\n---\n\n${infoview.markdown}`,
+          },
+        };
+      }
+      return {
+        contents: { kind: 'markdown', value: infoview.markdown },
+      };
+    }
     return result;
   }
 
@@ -1155,6 +1633,30 @@ export function createLanguageService(dew, notify = () => {}) {
         });
       }
     }
+    // Also emit "Run Proof" CodeLens on top-level `lemma` and `theorem` declarations.
+    const seenProofLines = new Set(
+      lenses
+        .filter((l) => l.command?.command === 'dewdrop.proveProject')
+        .map((l) => l.range.start.line),
+    );
+    const targetLines = (proj.records[proj.targetIndex]?.text || '').split(/\r?\n/);
+    const proofDeclLineRe = /^(?:(?:pub|local|recursive|spec)\s+)*(?:lemma|theorem)\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
+    const lexState = { inBlockComment: false, depth: 0 };
+    for (let li = 0; li < targetLines.length; li += 1) {
+      const { code } = lexDewLine(targetLines[li], lexState);
+      if (seenProofLines.has(li)) continue;
+      const pm = proofDeclLineRe.exec(code);
+      if (!pm) continue;
+      const nameCol = pm[0].length - pm[1].length;
+      lenses.push({
+        range: makeRange(li, nameCol, li, nameCol + pm[1].length),
+        command: {
+          title: 'Run Proof',
+          command: 'dewdrop.proveProject',
+          arguments: [targetUri, pm[1]],
+        },
+      });
+    }
     proj.cache.codeLensesByFile.set(proj.targetIndex, lenses);
     return lenses;
   }
@@ -1338,6 +1840,7 @@ export function createLanguageService(dew, notify = () => {}) {
         const updated = applyContentChanges(existing.text, params.contentChanges || []);
         const newSigHash = computeSigHash(updated);
         const sigUnchanged = oldSigHash !== null && newSigHash !== null && oldSigHash === newSigHash;
+        cachedProofNotes.delete(uri);
         workspaceSymbolsCache = null;
         const buf = Buffer.from(updated, 'utf8');
         openDocs.set(uri, {
@@ -1360,6 +1863,7 @@ export function createLanguageService(dew, notify = () => {}) {
       case 'textDocument/didClose': {
         const uri = normalizeUri(params.textDocument.uri);
         openDocs.delete(uri);
+        cachedProofNotes.delete(uri);
         invalidateCacheForUri(uri);
         notify('textDocument/publishDiagnostics', { uri, diagnostics: [] });
         return undefined;
@@ -1411,6 +1915,32 @@ export function createLanguageService(dew, notify = () => {}) {
           languageService: true,
           compilerWasm: resolveCompilerWasmPath(),
         };
+      case 'dewdrop/proofGoal': {
+        const uri = params?.textDocument?.uri ? normalizeUri(params.textDocument.uri) : null;
+        const line = params?.position?.line ?? 0;
+        if (!uri) {
+          return {
+            found: false,
+            declaration: null,
+            hypotheses: [],
+            goal: null,
+            tactic: null,
+            markdown: '',
+          };
+        }
+        const text = getDocRecord(uri, Date.now()).text;
+        const info = computeProofInfoview(text, line, lookupProofNotes(uri));
+        const res = {
+          found: info.found,
+          declaration: info.declaration,
+          hypotheses: info.hypotheses,
+          goal: info.goal,
+          tactic: info.tactic,
+          markdown: info.markdown,
+        };
+        if (info.diagnostics) res.diagnostics = info.diagnostics;
+        return res;
+      }
       case 'dewdrop/compileCheck': {
         const uri = params?.textDocument?.uri ? normalizeUri(params.textDocument.uri) : null;
         const workspaceDir = typeof params?.workspaceDir === 'string' && params.workspaceDir
@@ -1420,12 +1950,14 @@ export function createLanguageService(dew, notify = () => {}) {
         const extraArgs = Array.isArray(params?.args) ? params.args : [];
         const virtualFiles = {};
         const fileArgs = [];
+        const fileArgToUri = new Map();
         let projectRoot;
         const addVirtualProject = (rootDir, uris, records) => {
           projectRoot = rootDir;
           const usedNames = new Set();
           for (let i = 0; i < uris.length; i += 1) {
-            const fp = uriToFsPath(uris[i]);
+            const normUri = normalizeUri(uris[i]);
+            const fp = uriToFsPath(normUri);
             let rel = fp && rootDir ? path.relative(rootDir, fp).replace(/\\/g, '/') : '';
             if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
               rel = fp ? path.basename(fp) : `file_${i}.dew`;
@@ -1436,10 +1968,11 @@ export function createLanguageService(dew, notify = () => {}) {
               uniqueName = `ext_${suffix++}/${path.basename(rel)}`;
             }
             usedNames.add(uniqueName);
-            const text = records ? records[i].text : getDocRecord(uris[i], Date.now())?.text;
+            const text = records ? records[i].text : getDocRecord(normUri, Date.now())?.text;
             if (typeof text === 'string') {
               virtualFiles[uniqueName] = text;
               fileArgs.push(uniqueName);
+              fileArgToUri.set(uniqueName, normUri);
             }
           }
         };
@@ -1492,15 +2025,23 @@ export function createLanguageService(dew, notify = () => {}) {
           args: [`--target=${target}`, ...extraArgs, ...fileArgs],
           files: virtualFiles,
           preopenDir: projectRoot || workspaceDir || undefined,
-        }).then((res) => ({
-          exitCode: res.exitCode,
-          bytes: res.artifact.length,
-          elapsedMs: Number(res.elapsedMs.toFixed(2)),
-          stderr: res.stderr,
-          diagnostics: res.diagnostics,
-          files: fileArgs,
-          projectRoot: projectRoot || workspaceDir || null,
-        }));
+        }).then((res) => {
+          cacheProofNotesFromStderr(
+            cachedProofNotes,
+            res.stderr,
+            fileArgToUri,
+            projectRoot || workspaceDir || null,
+          );
+          return {
+            exitCode: res.exitCode,
+            bytes: res.artifact.length,
+            elapsedMs: Number(res.elapsedMs.toFixed(2)),
+            stderr: res.stderr,
+            diagnostics: res.diagnostics,
+            files: fileArgs,
+            projectRoot: projectRoot || workspaceDir || null,
+          };
+        });
       }
       default:
         if (msg.id !== undefined) {
