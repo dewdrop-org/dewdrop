@@ -25,6 +25,7 @@ const PCHK_ERR_MALFORMED_FACT: U32 = 15
 const PCHK_ERR_BAD_BRANCH: U32 = 16
 const PCHK_ERR_BAD_CALL: U32 = 17
 const PCHK_ERR_BAD_LEMMA: U32 = 18
+const PCHK_ERR_BAD_CONG: U32 = 19
 
 const PCHK_CONTRACT_STRIDE: U32 = 8 // [callee_id, arity, fk, tgt, aux, lo, hi, flags]
 
@@ -1115,6 +1116,301 @@ local fn pchk_valid_arith_transfer(fact_table: Words, tape: Words, blk_cfg: Word
     false
 }
 
+// Validate scope dominance for combining two premise scopes `s1, s2` (0 = global,
+// else valid `OP_BLOCK`, never `U32_MAX`) into conclusion scope `sd`.
+local fn pchk_cong_scopes_ok(tape: Words, blk_cfg: Words, s1_s2: U64, sd: U32) -> Bool {
+    returns(ok => !ok || sd != U32_MAX)
+    let s1 = u32_low(s1_s2);
+    let s2 = u32_high(s1_s2);
+    if s1 == U32_MAX || s2 == U32_MAX || sd == U32_MAX { return false; }
+    if s1 != 0u32 && (sd == 0u32 || (sd != s1 && !pchk_blk_dominates(tape, blk_cfg, s1, sd))) {
+        return false;
+    }
+    if s2 != 0u32 && (sd == 0u32 || (sd != s2 && !pchk_blk_dominates(tape, blk_cfg, s2, sd))) {
+        return false;
+    }
+    true
+}
+
+// True iff fact `eq_fid` is a real (non-phase-marker) `PFACT_REL_EQ` equating `x` and `y` in either order.
+local fn pchk_eq_matches_pair(fact_table: Words, eq_fid: U32, x: U32, y: U32) -> Bool {
+    let eb = pchk_fact_base(eq_fid);
+    let efk = fact_table[eb];
+    let efl = fact_table[eb + 5];
+    let eex = fact_table[eb + 4];
+    if efk != PFACT_REL_EQ || eex != 0u32 { return false; }
+    if efl != 0u32 && efl != PFACT_SCOPE_ROW { return false; }
+    if efl == 0u32 && fact_table[eb + 3] != 0u32 { return false; }
+    prove efk == PFACT_REL_EQ && eex == 0u32;
+    (fact_table[eb + 1] == x && fact_table[eb + 2] == y) ||
+        (fact_table[eb + 1] == y && fact_table[eb + 2] == x)
+}
+
+// Pure deterministic non-trapping unary SSA ops eligible for `K_CORE` congruence.
+// (Note: narrow sign-extend ops `OP_I32_EXTEND8_S..OP_I64_EXTEND32_S` do not exist in `ir_opcodes.dew`.)
+local fn pchk_cong_pure_unary(op: U32) -> Bool {
+    returns(ok => !ok || op <= OP_I32_WRAP_I64)
+    op == OP_I32_EQZ || op == OP_I64_EQZ ||
+        op == OP_I32_CLZ || op == OP_I32_CTZ || op == OP_I32_POPCNT ||
+        op == OP_I64_CLZ || op == OP_I64_CTZ || op == OP_I64_POPCNT ||
+        op == OP_I32_WRAP_I64 || op == OP_I64_EXTEND_I32_S || op == OP_I64_EXTEND_I32_U ||
+        op == OP_ALIAS || op == OP_REBRAND || op == OP_BOOL_PROOF
+}
+
+// Pure deterministic non-trapping binary integer/comparison SSA ops eligible for `K_CORE` congruence.
+// Strictly excludes division/remainder (may trap on 0/overflow) and floating-point ops (NaN).
+local fn pchk_cong_pure_bin(op: U32) -> Bool {
+    returns(ok => !ok || op <= OP_I64_ANDNOT)
+    op == OP_I32_ADD || op == OP_I32_SUB || op == OP_I32_MUL ||
+        op == OP_I32_AND || op == OP_I32_OR || op == OP_I32_XOR ||
+        op == OP_I32_SHL || op == OP_I32_SHR_S || op == OP_I32_SHR_U || op == OP_I32_ANDNOT ||
+        (op >= OP_I32_EQ && op <= OP_I32_GE_U) ||
+        op == OP_I64_ADD || op == OP_I64_SUB || op == OP_I64_MUL ||
+        op == OP_I64_AND || op == OP_I64_OR || op == OP_I64_XOR ||
+        op == OP_I64_SHL || op == OP_I64_SHR_S || op == OP_I64_SHR_U || op == OP_I64_ANDNOT ||
+        (op >= OP_I64_EQ && op <= OP_I64_GE_U)
+}
+
+// Commutative subset of `pchk_cong_pure_bin`.
+local fn pchk_cong_comm_bin(op: U32) -> Bool {
+    returns(ok => !ok || op <= OP_I64_XOR)
+    op == OP_I32_ADD || op == OP_I32_MUL ||
+        op == OP_I32_AND || op == OP_I32_OR || op == OP_I32_XOR ||
+        op == OP_I32_EQ || op == OP_I32_NE ||
+        op == OP_I64_ADD || op == OP_I64_MUL ||
+        op == OP_I64_AND || op == OP_I64_OR || op == OP_I64_XOR ||
+        op == OP_I64_EQ || op == OP_I64_NE
+}
+
+local fn pchk_cong_match_opnd(fact_table: Words, a1_a2: U64, x: U32, y: U32) -> Bool {
+    let a1 = u32_low(a1_a2);
+    let a2 = u32_high(a1_a2);
+    if x == y { return true; }
+    prove x != y;
+    if a1 != U32_MAX && pchk_eq_matches_pair(fact_table, a1, x, y) { return true; }
+    a2 != U32_MAX && pchk_eq_matches_pair(fact_table, a2, x, y)
+}
+
+// True iff `r` is a valid SSA row producing a value (rejecting control-flow, metadata,
+// store, and guard opcodes that must never participate in `K_CORE` congruence).
+local fn pchk_cong_value_row(tape: Words, r: U32) -> Bool {
+    returns(ok => !ok || (r >= TAPE_FIRST_ROW && r < tape.length))
+    if !pchk_row_valid(tape, r) { return false; }
+    if r >= tape.length { return false; }
+    prove r >= TAPE_FIRST_ROW && r < tape.length
+    let op = tape[r];
+    if op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE || op == OP_EDGE_MOVE ||
+        op == OP_ARG_LINK || op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE ||
+        op == OP_DEBUG || op == OP_TOMBSTONE || op == OP_OBJECT_STORE || op == OP_MEM_STORE ||
+        op == OP_MEM_BULK || op == OP_PLANNER_BARRIER || op == OP_RANGE_FACT ||
+        op == OP_RANGE_SCOPE || op == OP_TAG_FACT || op == OP_LOOP_CONTEXT ||
+        op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE || op == OP_MATCH_TABLE ||
+        op == OP_MATCH_ENTRY || op == OP_MUTABLE_SNAPSHOT || op == OP_GENERIC_BINDINGS ||
+        op == OP_GENERIC_ALIAS || op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS ||
+        op == OP_GUARD_ZERO || op == OP_GUARD_DIV_OVERFLOW || op == OP_GUARD_TRUE {
+        return false;
+    }
+    true
+}
+
+// Kernel-verified `K_CORE` `PF_CONG(dst, a1, a2)`:
+// Pure congruence, reflexivity, symmetry, commutativity, and Leibniz equational transport
+// for `PFACT_REL_EQ`, `PFACT_UINTERVAL`/`PFACT_SINTERVAL`, and `PFACT_REL_LT/LE/NE`.
+// Strictly O(1), non-recursive, fail-closed, zero extra allocations.
+local fn pchk_valid_cong(
+    fact_table: Words,
+    tape: Words,
+    blk_cfg: Words,
+    a1_a2: U64,
+    dst: U32
+) -> Bool {
+    let a1 = u32_low(a1_a2);
+    let a2 = u32_high(a1_a2);
+    let sd = pchk_fact_scope_blk(tape, fact_table, dst);
+    if sd == U32_MAX { return false; }
+    let s1 = if a1 == U32_MAX { 0u32 } else { pchk_fact_scope_blk(tape, fact_table, a1) };
+    let s2 = if a2 == U32_MAX { 0u32 } else { pchk_fact_scope_blk(tape, fact_table, a2) };
+    if !pchk_cong_scopes_ok(tape, blk_cfg, u32_pair(s1, s2), sd) { return false; }
+
+    let db = pchk_fact_base(dst);
+    let dk = fact_table[db];
+    let dt = fact_table[db + 1];
+    let daux = fact_table[db + 2];
+    let dlo = fact_table[db + 3];
+    let dhi = fact_table[db + 4];
+
+    // Case A: Derive `PFACT_REL_EQ(dt, daux)` via reflexivity, symmetry, or congruence.
+    if dk == PFACT_REL_EQ {
+        if dhi != 0u32 || (sd == 0u32 && dlo != 0u32) { return false; }
+        if !pchk_cong_value_row(tape, dt) || !pchk_cong_value_row(tape, daux) { return false; }
+        if tape[dt + 6] != tape[daux + 6] { return false; }
+        let k = eval_kind_from_ty(tape[dt + 6]);
+        if k != 1u32 && !eval_is_int_kind(k) { return false; }
+        prove dt >= TAPE_FIRST_ROW && daux >= TAPE_FIRST_ROW
+
+        // Subcase A1: Zero-premise reflexivity, identical constants, identical pure ops,
+        // or commutative operand swap (`a + b == b + a`).
+        if a1 == U32_MAX && a2 == U32_MAX {
+            if dt == daux { return true; }
+            let op1 = tape[dt];
+            let op2 = tape[daux];
+            if op1 == OP_CONST && op2 == OP_CONST &&
+                tape[dt + 1] == tape[daux + 1] && tape[dt + 2] == tape[daux + 2] {
+                if k != 5u32 && k != 6u32 && tape[dt + 2] != 0u32 { return false; }
+                if k == 1u32 && tape[dt + 1] > 1u32 { return false; }
+                if k == 2u32 || k == 13u32 || k == 14u32 || k == 15u32 {
+                    let cbits = u32_pair(tape[dt + 1], tape[dt + 2]);
+                    if eval_mask_int(k, cbits) != cbits { return false; }
+                }
+                return true;
+            }
+            if op1 == op2 && pchk_cong_pure_unary(op1) {
+                let u1 = tape[dt + 1];
+                let u2 = tape[daux + 1];
+                if u1 != u2 || !pchk_cong_value_row(tape, u1) || u1 >= dt || u1 >= daux {
+                    return false;
+                }
+                if op1 == OP_REBRAND {
+                    let uk = eval_kind_from_ty(tape[u1 + 6]);
+                    if uk != 1u32 && !eval_is_int_kind(uk) { return false; }
+                }
+                if op1 == OP_BOOL_PROOF {
+                    if tape[dt + 6] != TY_BOOL || tape[u1 + 6] != TY_BOOL { return false; }
+                }
+                return true;
+            }
+            if op1 == op2 && pchk_cong_pure_bin(op1) {
+                let l1 = tape[dt + 1];
+                let r1_b = tape[dt + 2];
+                let l2 = tape[daux + 1];
+                let r2_b = tape[daux + 2];
+                if !pchk_cong_value_row(tape, l1) || !pchk_cong_value_row(tape, r1_b) ||
+                    !pchk_cong_value_row(tape, l2) || !pchk_cong_value_row(tape, r2_b) {
+                    return false;
+                }
+                if l1 >= dt || r1_b >= dt || l2 >= daux || r2_b >= daux { return false; }
+                if l1 == l2 && r1_b == r2_b { return true; }
+                return pchk_cong_comm_bin(op1) && l1 == r2_b && r1_b == l2;
+            }
+            return false;
+        }
+
+        if a1 == U32_MAX { return false; }
+        // Subcase A2: Symmetry (and/or scope weakening to a dominated block).
+        if a2 == U32_MAX && pchk_eq_matches_pair(fact_table, a1, dt, daux) {
+            return true;
+        }
+
+        let op1 = tape[dt];
+        if op1 != tape[daux] { return false; }
+
+        // Subcase A3: Pure unary congruence.
+        if a2 == U32_MAX && pchk_cong_pure_unary(op1) {
+            let u1 = tape[dt + 1];
+            let u2 = tape[daux + 1];
+            if !pchk_cong_value_row(tape, u1) || !pchk_cong_value_row(tape, u2) ||
+                u1 >= dt || u2 >= daux {
+                return false;
+            }
+            if tape[u1 + 6] != tape[u2 + 6] { return false; }
+            if op1 == OP_REBRAND {
+                let uk1 = eval_kind_from_ty(tape[u1 + 6]);
+                let uk2 = eval_kind_from_ty(tape[u2 + 6]);
+                if (uk1 != 1u32 && !eval_is_int_kind(uk1)) ||
+                    (uk2 != 1u32 && !eval_is_int_kind(uk2)) {
+                    return false;
+                }
+            }
+            if op1 == OP_BOOL_PROOF {
+                if tape[dt + 6] != TY_BOOL || tape[u1 + 6] != TY_BOOL || tape[u2 + 6] != TY_BOOL {
+                    return false;
+                }
+            }
+            return u1 == u2 || pchk_eq_matches_pair(fact_table, a1, u1, u2);
+        }
+
+        // Subcase A4: Pure binary congruence (direct or commutative operand order).
+        if pchk_cong_pure_bin(op1) {
+            let l1 = tape[dt + 1];
+            let r1_b = tape[dt + 2];
+            let l2 = tape[daux + 1];
+            let r2_b = tape[daux + 2];
+            if !pchk_cong_value_row(tape, l1) || !pchk_cong_value_row(tape, r1_b) ||
+                !pchk_cong_value_row(tape, l2) || !pchk_cong_value_row(tape, r2_b) {
+                return false;
+            }
+            if l1 >= dt || r1_b >= dt || l2 >= daux || r2_b >= daux { return false; }
+            if tape[l1 + 6] == tape[l2 + 6] && tape[r1_b + 6] == tape[r2_b + 6] &&
+                pchk_cong_match_opnd(fact_table, a1_a2, l1, l2) &&
+                pchk_cong_match_opnd(fact_table, a1_a2, r1_b, r2_b) {
+                return true;
+            }
+            if pchk_cong_comm_bin(op1) &&
+                tape[l1 + 6] == tape[r2_b + 6] && tape[r1_b + 6] == tape[l2 + 6] &&
+                pchk_cong_match_opnd(fact_table, a1_a2, l1, r2_b) &&
+                pchk_cong_match_opnd(fact_table, a1_a2, r1_b, l2) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Case B: Equational transport of `PFACT_UINTERVAL` or `PFACT_SINTERVAL`.
+    if dk == PFACT_UINTERVAL || dk == PFACT_SINTERVAL {
+        if a1 == U32_MAX || a2 == U32_MAX { return false; }
+        let b2 = pchk_fact_base(a2);
+        if fact_table[b2] != dk { return false; }
+        let src_r = fact_table[b2 + 1];
+        if !pchk_cong_value_row(tape, src_r) || !pchk_cong_value_row(tape, dt) { return false; }
+        if tape[src_r + 6] != tape[dt + 6] { return false; }
+        let dk_ty = eval_kind_from_ty(tape[dt + 6]);
+        if dk_ty != 1u32 && !eval_is_int_kind(dk_ty) { return false; }
+        if !pchk_eq_matches_pair(fact_table, a1, src_r, dt) { return false; }
+        if dk == PFACT_UINTERVAL {
+            let alo = fact_table[b2 + 3];
+            let ahi = fact_table[b2 + 4];
+            return alo <= ahi && dlo <= alo && dhi >= ahi && dlo <= dhi;
+        }
+        let alo = fact_table[b2 + 3] ^ U32_SIGN_BIT;
+        let ahi = fact_table[b2 + 4] ^ U32_SIGN_BIT;
+        let bdlo = dlo ^ U32_SIGN_BIT;
+        let bdhi = dhi ^ U32_SIGN_BIT;
+        return alo <= ahi && bdlo <= alo && bdhi >= ahi && bdlo <= bdhi;
+    }
+
+    // Case C: Equational transport of `PFACT_REL_LT` / `PFACT_REL_LE` / `PFACT_REL_NE`.
+    if dk == PFACT_REL_LT || dk == PFACT_REL_LE || dk == PFACT_REL_NE {
+        if a1 == U32_MAX || a2 == U32_MAX { return false; }
+        let b1 = pchk_fact_base(a1);
+        let b2 = pchk_fact_base(a2);
+        if fact_table[b1] != PFACT_REL_EQ || fact_table[b1 + 4] != 0u32 ||
+            (s1 == 0u32 && fact_table[b1 + 3] != 0u32) {
+            return false;
+        }
+        if fact_table[b2] != dk || fact_table[b2 + 4] != 0u32 || dhi != 0u32 { return false; }
+        if (sd == 0u32 && dlo != 0u32) || (s2 == 0u32 && fact_table[b2 + 3] != 0u32) {
+            return false;
+        }
+        let s_lhs = fact_table[b2 + 1];
+        let s_rhs = fact_table[b2 + 2];
+        if !pchk_cong_value_row(tape, dt) || !pchk_cong_value_row(tape, daux) ||
+            !pchk_cong_value_row(tape, s_lhs) || !pchk_cong_value_row(tape, s_rhs) {
+            return false;
+        }
+        if tape[dt + 6] != tape[s_lhs + 6] || tape[daux + 6] != tape[s_rhs + 6] { return false; }
+        let dk1 = eval_kind_from_ty(tape[dt + 6]);
+        let dk2 = eval_kind_from_ty(tape[daux + 6]);
+        if (dk1 != 1u32 && !eval_is_int_kind(dk1)) || (dk2 != 1u32 && !eval_is_int_kind(dk2)) {
+            return false;
+        }
+        if (dk == PFACT_REL_LT || dk == PFACT_REL_NE) && dt == daux { return false; }
+        return (dt == s_lhs || pchk_eq_matches_pair(fact_table, a1, s_lhs, dt)) &&
+            (daux == s_rhs || pchk_eq_matches_pair(fact_table, a1, s_rhs, daux));
+    }
+
+    false
+}
+
 local fn pchk_valid_rel_trans(fact_table: Words, a1: U32, a2: U32, dst: U32) -> Bool {
     let b1 = pchk_fact_base(a1);
     let b2 = pchk_fact_base(a2);
@@ -2096,7 +2392,7 @@ local fn pchk_valid_sarith_transfer(fact_table: Words, tape: Words, blk_cfg: Wor
 }
 
 // Kernel-verified interval-to-relation introduction (`PF_REL_INTRO` with 2 defined interval premises).
-local fn pchk_valid_rel_intro(fact_table: Words, a1: U32, a2: U32, dst: U32) -> Bool {
+local fn pchk_valid_rel_intro(fact_table: Words, tape: Words, a1: U32, a2: U32, dst: U32) -> Bool {
     let b1 = pchk_fact_base(a1);
     let b2 = pchk_fact_base(a2);
     let bd = pchk_fact_base(dst);
@@ -2106,6 +2402,8 @@ local fn pchk_valid_rel_intro(fact_table: Words, a1: U32, a2: U32, dst: U32) -> 
     if fact_table[bd + 3] != 0u32 || fact_table[bd + 4] != 0u32 { return false; }
     let r1 = fact_table[b1 + 1];
     let r2 = fact_table[b2 + 1];
+    if !pchk_row_valid(tape, r1) || !pchk_row_valid(tape, r2) { return false; }
+    if tape[r1 + 6] != tape[r2 + 6] { return false; }
     if fact_table[bd + 1] != r1 || fact_table[bd + 2] != r2 { return false; }
     let lo1 = fact_table[b1 + 3];
     let hi1 = fact_table[b1 + 4];
@@ -3621,7 +3919,12 @@ local fn pchk_replay_core(
             }
             let mlen = pside[r_off + 6];
             let rem = pside.length - (r_off + PSIDE_REC_STRIDE);
-            if mlen > rem || (mlen % TAPE_STRIDE) != 0u32 {
+            let mlen_ok = if pside[r_off + 1] == POB_BY_RW {
+                (mlen % 2u32) == 0u32
+            } else {
+                (mlen % TAPE_STRIDE) == 0u32
+            };
+            if mlen > rem || !mlen_ok {
                 out_err[0] = PCHK_ERR_BAD_SHAPE;
                 return false;
             }
@@ -3929,7 +4232,7 @@ local fn pchk_replay_core(
                     out_err[1] = s;
                     return false;
                 }
-                if !pchk_valid_rel_intro(fact_table, a1, a2, dst) {
+                if !pchk_valid_rel_intro(fact_table, tape, a1, a2, dst) {
                     out_err[0] = PCHK_ERR_BAD_TRANS;
                     out_err[1] = s;
                     return false;
@@ -4105,6 +4408,29 @@ local fn pchk_replay_core(
                 return false;
             }
             let st = if (state_buf[a1] & 3u32) == 2u32 && (state_buf[a2] & 3u32) == 2u32 { 2u32 } else { 1u32 };
+            state_buf[dst] = st;
+            if st == 2u32 { kcore_steps = kcore_steps + 1u32; } else { kext_steps = kext_steps + 1u32; }
+        } else if op == PF_CONG {
+            if (a1 != U32_MAX && !pchk_fact_defined(&state_buf, a1)) ||
+                (a2 != U32_MAX && !pchk_fact_defined(&state_buf, a2)) {
+                out_err[0] = PCHK_ERR_UNDEF_REF;
+                out_err[1] = s;
+                return false;
+            }
+            if blk_cfg.length == 0u32 &&
+                (fact_table[pchk_fact_base(dst) + 5] != 0u32 ||
+                 (a1 != U32_MAX && fact_table[pchk_fact_base(a1) + 5] != 0u32) ||
+                 (a2 != U32_MAX && fact_table[pchk_fact_base(a2) + 5] != 0u32)) {
+                pchk_build_cfg_info(tape, &blk_cfg);
+            }
+            if !pchk_valid_cong(fact_table, tape, &blk_cfg, u32_pair(a1, a2), dst) {
+                out_err[0] = PCHK_ERR_BAD_CONG;
+                out_err[1] = s;
+                return false;
+            }
+            let ok1 = a1 == U32_MAX || (state_buf[a1] & 3u32) == 2u32;
+            let ok2 = a2 == U32_MAX || (state_buf[a2] & 3u32) == 2u32;
+            let st = if ok1 && ok2 { 2u32 } else { 1u32 };
             state_buf[dst] = st;
             if st == 2u32 { kcore_steps = kcore_steps + 1u32; } else { kext_steps = kext_steps + 1u32; }
         } else {
@@ -4962,6 +5288,12 @@ spec fn pchk_test_phi_join_ok() -> Bool {
 // T2.9b: Direct checks of `pchk_valid_rel_intro` and `proof_check_tape_bound` obligation binding
 // (accepting valid K_CORE discharge and rejecting non-entailing K_CORE witnesses with `PCHK_ERR_BAD_OB`).
 spec fn pchk_test_rel_intro_and_bound_ok() -> Bool {
+    // Bound obligation check: `tape` has r7=OP_CONST(10), `pside` has `prove r7 < 20u32`.
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
     let ft_ri: Array<U32> = [
         PFACT_UINTERVAL, 7u32, 0u32, 0u32, 10u32, 0u32,
         PFACT_UINTERVAL, 14u32, 0u32, 11u32, 20u32, 0u32,
@@ -4969,16 +5301,9 @@ spec fn pchk_test_rel_intro_and_bound_ok() -> Bool {
         PFACT_REL_LT, 14u32, 7u32, 0u32, 0u32, 0u32,
         PFACT_REL_NE, 7u32, 14u32, 0u32, 0u32, 0u32
     ];
-    if !pchk_valid_rel_intro(&ft_ri, 0u32, 1u32, 2u32) { return false; }
-    if pchk_valid_rel_intro(&ft_ri, 1u32, 0u32, 3u32) { return false; }
-    if !pchk_valid_rel_intro(&ft_ri, 0u32, 1u32, 4u32) { return false; }
-
-    // Bound obligation check: `tape` has r7=OP_CONST(10), `pside` has `prove r7 < 20u32`.
-    let tape: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    if !pchk_valid_rel_intro(&ft_ri, &tape, 0u32, 1u32, 2u32) { return false; }
+    if pchk_valid_rel_intro(&ft_ri, &tape, 1u32, 0u32, 3u32) { return false; }
+    if !pchk_valid_rel_intro(&ft_ri, &tape, 0u32, 1u32, 4u32) { return false; }
     // pside: hdr[4] + rec[8] + mini[14]: local0=OP_CONST(20), local7=OP_I32_LT_U(7, local0)
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
@@ -5226,7 +5551,7 @@ proof "proof_check TCB kernel error codes and stride invariants" {
     prove PCHK_ERR_UNCLOSED_OB == 9u32 && PCHK_ERR_BUDGET == 10u32
     prove PCHK_ERR_BAD_JOIN == 11u32 && PCHK_ERR_BAD_ARITH == 12u32 && PCHK_ERR_BAD_INDUCT == 13u32
     prove PCHK_ERR_BAD_MEASURE == 14u32 && PCHK_ERR_MALFORMED_FACT == 15u32
-    prove PCHK_ERR_BAD_BRANCH == 16u32 && PCHK_ERR_BAD_CALL == 17u32 && PCHK_ERR_BAD_LEMMA == 18u32 && PCHK_CONTRACT_STRIDE == 8u32
+    prove PCHK_ERR_BAD_BRANCH == 16u32 && PCHK_ERR_BAD_CALL == 17u32 && PCHK_ERR_BAD_LEMMA == 18u32 && PCHK_ERR_BAD_CONG == 19u32 && PCHK_CONTRACT_STRIDE == 8u32
     prove pchk_fact_base(0u32) == 0u32 && pchk_fact_base(1u32) == 6u32 && pchk_fact_base(10u32) == 60u32
     prove pchk_u32_min(3u32, 9u32) == 3u32 && pchk_u32_max(3u32, 9u32) == 9u32
     // Verify high-bit pchk_bitmask_cover32 values exercising >>8 and >>16 shifts
