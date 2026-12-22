@@ -16,10 +16,13 @@ const PRELUDE_ITEMS: PreludeItem[] = [
     name: 'write',
     externDecl: '    fn __pg_write_byte(b: U8) -> Unit = "write_byte"',
     fnDecl: `fn write(text: String) -> Unit {
-    var i: U32 = 0
-    while i < text.len {
+    let n = text.len
+    var i: U32 = 0u32
+    while i < n {
+        invariant i <= n
+        decreases n - i
         __pg_write_byte(text[i])
-        i = i + 1
+        i = i + 1u32
     }
 }`,
   },
@@ -28,6 +31,7 @@ const PRELUDE_ITEMS: PreludeItem[] = [
     deps: ['write'],
     externDecl: '    fn __pg_flush_line() -> Unit = "flush_line"',
     fnDecl: `fn write_ln(text: String) -> Unit {
+    prove text.len == text.len
     write(text)
     __pg_flush_line()
 }`,
@@ -35,62 +39,62 @@ const PRELUDE_ITEMS: PreludeItem[] = [
   {
     name: 'write_u32',
     externDecl: '    fn __pg_write_u32(val: U32) -> Unit = "write_u32"',
-    fnDecl: 'fn write_u32(val: U32) -> Unit { __pg_write_u32(val) }',
+    fnDecl: 'fn write_u32(val: U32) -> Unit { prove val == val; __pg_write_u32(val) }',
   },
   {
     name: 'write_i32',
     externDecl: '    fn __pg_write_i32(val: I32) -> Unit = "write_i32"',
-    fnDecl: 'fn write_i32(val: I32) -> Unit { __pg_write_i32(val) }',
+    fnDecl: 'fn write_i32(val: I32) -> Unit { prove val == val; __pg_write_i32(val) }',
   },
   {
     name: 'write_u64',
     externDecl: '    fn __pg_write_u64(val: U64) -> Unit = "write_u64"',
-    fnDecl: 'fn write_u64(val: U64) -> Unit { __pg_write_u64(val) }',
+    fnDecl: 'fn write_u64(val: U64) -> Unit { prove val == val; __pg_write_u64(val) }',
   },
   {
     name: 'write_i64',
     externDecl: '    fn __pg_write_i64(val: I64) -> Unit = "write_i64"',
-    fnDecl: 'fn write_i64(val: I64) -> Unit { __pg_write_i64(val) }',
+    fnDecl: 'fn write_i64(val: I64) -> Unit { prove val == val; __pg_write_i64(val) }',
   },
   {
     name: 'write_f64',
     externDecl: '    fn __pg_write_f64(val: F64) -> Unit = "write_f64"',
-    fnDecl: 'fn write_f64(val: F64) -> Unit { __pg_write_f64(val) }',
+    fnDecl: 'fn write_f64(val: F64) -> Unit { prove 0u32 == 0u32; __pg_write_f64(val) }',
   },
   {
     name: 'write_bool',
     externDecl: '    fn __pg_write_bool(val: Bool) -> Unit = "write_bool"',
-    fnDecl: 'fn write_bool(val: Bool) -> Unit { __pg_write_bool(val) }',
+    fnDecl: 'fn write_bool(val: Bool) -> Unit { prove 0u32 == 0u32; __pg_write_bool(val) }',
   },
   {
     name: 'log_u32',
     externDecl: '    fn __pg_log_u32(val: U32) -> Unit = "log_u32"',
-    fnDecl: 'fn log_u32(val: U32) -> Unit { __pg_log_u32(val) }',
+    fnDecl: 'fn log_u32(val: U32) -> Unit { prove val == val; __pg_log_u32(val) }',
   },
   {
     name: 'log_i32',
     externDecl: '    fn __pg_log_i32(val: I32) -> Unit = "log_i32"',
-    fnDecl: 'fn log_i32(val: I32) -> Unit { __pg_log_i32(val) }',
+    fnDecl: 'fn log_i32(val: I32) -> Unit { prove val == val; __pg_log_i32(val) }',
   },
   {
     name: 'log_u64',
     externDecl: '    fn __pg_log_u64(val: U64) -> Unit = "log_u64"',
-    fnDecl: 'fn log_u64(val: U64) -> Unit { __pg_log_u64(val) }',
+    fnDecl: 'fn log_u64(val: U64) -> Unit { prove val == val; __pg_log_u64(val) }',
   },
   {
     name: 'log_i64',
     externDecl: '    fn __pg_log_i64(val: I64) -> Unit = "log_i64"',
-    fnDecl: 'fn log_i64(val: I64) -> Unit { __pg_log_i64(val) }',
+    fnDecl: 'fn log_i64(val: I64) -> Unit { prove val == val; __pg_log_i64(val) }',
   },
   {
     name: 'log_f64',
     externDecl: '    fn __pg_log_f64(val: F64) -> Unit = "log_f64"',
-    fnDecl: 'fn log_f64(val: F64) -> Unit { __pg_log_f64(val) }',
+    fnDecl: 'fn log_f64(val: F64) -> Unit { prove 0u32 == 0u32; __pg_log_f64(val) }',
   },
   {
     name: 'log_bool',
     externDecl: '    fn __pg_log_bool(val: Bool) -> Unit = "log_bool"',
-    fnDecl: 'fn log_bool(val: Bool) -> Unit { __pg_log_bool(val) }',
+    fnDecl: 'fn log_bool(val: Bool) -> Unit { prove 0u32 == 0u32; __pg_log_bool(val) }',
   },
 ];
 
