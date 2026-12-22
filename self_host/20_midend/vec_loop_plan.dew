@@ -178,6 +178,7 @@ struct VecPlanCtx {
     accs: Words;
     vreg_rows: Words;
     nodes: Words;
+    alloc_fns: U64;
 }
 
 // ============================================================================
@@ -714,12 +715,75 @@ fn vp_owner_is_local(tape: Words, owner: U32) -> Bool {
     false
 }
 
+// Bounded check whether SSA value `row` may carry pointer provenance from `owner`.
+// Deliberately does NOT traverse memory loads (`OP_MEM_LOAD`), only pointer arithmetic/select/alias.
+fn vp_val_uses_owner(tape: Words, row: U32, owner: U32) -> Bool {
+    if owner < TAPE_FIRST_ROW || owner >= tape.length { return false; }
+    let stack_buf: Array<U32> = [row];
+    let stack = &stack_buf;
+    var steps = 0u32;
+    while stack.length != 0u32 && steps < 16u32 {
+        invariant steps <= 16u32;
+        decreases 16u32 - steps;
+        let cur_raw = stack[stack.length - 1u32];
+        let _ = reset_words(stack, stack.length - 1u32);
+        steps = steps + 1u32;
+        if cur_raw < TAPE_FIRST_ROW || cur_raw >= tape.length { continue; }
+        let cur = unalias(tape, cur_raw);
+        if cur == owner { return true; }
+        if cur <= owner { continue; }
+        let op = tape[cur];
+        if op == OP_I64_ADD || op == OP_I64_SUB || op == OP_I64_AND || op == OP_I64_OR || op == OP_I64_XOR {
+            stack.push(tape[cur + 1]);
+            stack.push(tape[cur + 2]);
+        } else if op == OP_SELECT {
+            stack.push(tape[cur + 2]);
+            stack.push(tape[cur + 3]);
+        }
+    }
+    false
+}
+
+// Soundness check for a fresh C heap allocation (`malloc`/`calloc`) dominating loop header `hdr`:
+//   1. `owner` is a direct `OP_CALL` to `malloc` or `calloc` before `hdr`.
+//   2. No loop backedge (`OP_EDGE` with target <= `owner`) encloses `owner` up to `lb`.
+//   3. `owner` (or any pointer derived from it) does not escape via `OP_ARG_LINK` (e.g. `free`/helper),
+//      memory value store (`OP_MEM_STORE`/`OP_OBJECT_STORE`/atomics), or `OP_EDGE_MOVE` (PHI) before `lb`.
+fn vp_owner_is_fresh_alloc(tape: Words, hdr: U32, alloc_fns: U64, owner: U32) -> Bool {
+    returns(r => !r || (owner >= TAPE_FIRST_ROW && owner < hdr))
+    if alloc_fns == 0u64 || hdr < TAPE_FIRST_ROW || hdr >= tape.length { return false; }
+    if owner < TAPE_FIRST_ROW || owner >= hdr || tape[owner] != OP_CALL { return false; }
+    let callee = tape[owner + 1];
+    let mfn = u32_low(alloc_fns);
+    let cfn = u32_high(alloc_fns);
+    if callee == 0u32 || (callee != mfn && callee != cfn) { return false; }
+    let lb = tape[hdr + 2];
+    if lb <= hdr || lb >= tape.length || lb < owner + TAPE_STRIDE { return false; }
+    let lim = lb + 1u32;
+    var r = owner + TAPE_STRIDE;
+    while lim - r >= TAPE_STRIDE {
+        invariant r <= lim;
+        decreases lim - r;
+        let op = tape[r];
+        if op == OP_EDGE && tape[r + 2] <= owner { return false; }
+        if op == OP_ARG_LINK && vp_val_uses_owner(tape, tape[r + 1], owner) { return false; }
+        if (op == OP_MEM_STORE || op == OP_OBJECT_STORE || op == OP_ATOMIC_STORE ||
+            op == OP_ATOMIC_RMW || op == OP_ATOMIC_CAS) && vp_val_uses_owner(tape, tape[r + 2], owner) {
+            return false;
+        }
+        if op == OP_EDGE_MOVE && vp_val_uses_owner(tape, tape[r + 1], owner) { return false; }
+        r = r + TAPE_STRIDE;
+    }
+    if r == lb && tape[lb] == OP_EDGE && tape[lb + 2] <= owner { return false; }
+    true
+}
+
 // Two distinct owners are statically disjoint ONLY when:
-//   - both are distinct fresh local allocations, OR
-//   - one is a fresh local allocation and the other is a function OP_PARAM, OR
+//   - both are distinct fresh local/heap allocations, OR
+//   - one is a fresh local/heap allocation and the other is a function OP_PARAM / OP_ADDR_STATIC / OP_STACK_ALLOCA, OR
 //   - both are distinct OP_PARAMs with TAPE_FLAG_DISTINCT_REF_PARAMS.
 // Views/borrows/phis derived from a local array are NOT treated as disjoint!
-fn vp_owners_proven_disjoint(tape: Words, owner_a: U32, owner_b: U32) -> Bool {
+fn vp_owners_proven_disjoint(tape: Words, hdr: U32, alloc_fns: U64, owner_a: U32, owner_b: U32) -> Bool {
     returns(r => !r || owner_a != owner_b)
     if owner_a == owner_b { return false; }
     let oa = tape[owner_a];
@@ -734,6 +798,15 @@ fn vp_owners_proven_disjoint(tape: Words, owner_a: U32, owner_b: U32) -> Bool {
     if (oa == OP_STACK_ALLOCA && (ob == OP_ADDR_STATIC || ob == OP_PARAM)) ||
         (ob == OP_STACK_ALLOCA && (oa == OP_ADDR_STATIC || oa == OP_PARAM)) {
         return true;
+    }
+    if alloc_fns != 0u64 {
+        let fa = vp_owner_is_fresh_alloc(tape, hdr, alloc_fns, owner_a);
+        let fb = vp_owner_is_fresh_alloc(tape, hdr, alloc_fns, owner_b);
+        if fa && fb { return true; }
+        if (fa && (ob == OP_ADDR_STATIC || ob == OP_STACK_ALLOCA || ob == OP_PARAM)) ||
+            (fb && (oa == OP_ADDR_STATIC || oa == OP_STACK_ALLOCA || oa == OP_PARAM)) {
+            return true;
+        }
     }
     let la = vp_owner_is_local(tape, owner_a);
     let lb = vp_owner_is_local(tape, owner_b);
@@ -919,7 +992,7 @@ fn vp_add_stream(
 
 // Check stream aliasing & loop-carried dependence across all streams.
 // Returns 0 = illegal dependence, 1 = legal & all disjoint, 2 = legal & needs runtime alias check.
-fn vp_analyze_aliasing(tape: Words, streams: Words) -> U32 {
+fn vp_analyze_aliasing(tape: Words, hdr: U32, alloc_fns: U64, streams: Words) -> U32 {
     returns(r => r <= 2u32)
     let n = streams.length / VPLAN_STREAM_STRIDE;
     var needs_rt_check = false;
@@ -943,7 +1016,7 @@ fn vp_analyze_aliasing(tape: Words, streams: Words) -> U32 {
                          ((streams[woff + 5] | streams[ooff + 5]) & VSTREAM_FLAG_GATHER) != 0u32) {
                         return 0u32;
                     }
-                    if streams[woff] == streams[ooff] || !vp_owners_proven_disjoint(tape, streams[woff], streams[ooff]) {
+                    if streams[woff] == streams[ooff] || !vp_owners_proven_disjoint(tape, hdr, alloc_fns, streams[woff], streams[ooff]) {
                         all_disjoint = false;
                         needs_rt_check = true;
                     }
@@ -2183,11 +2256,35 @@ recursive fn vp_lower_expr(ctx: VecPlanCtx, prof: TargetProfile, row_in: U32, ct
         return vr;
     }
 
-    // 11b. First-class integer min/max (`OP_I32_MIN_S..OP_I64_MAX_U`) -> VEC_PLAN_CMP + VEC_PLAN_BLEND
+    // 11b. First-class integer min/max (`OP_I32_MIN_S..OP_I64_MAX_U`) -> single-insn `VEC_PLAN_BIN`
+    // on AVX2/NEON for 32-bit lanes (`vpminsd`/`smin.4s`), else `VEC_PLAN_CMP + VEC_PLAN_BLEND`.
     if op >= OP_I32_MIN_S && op <= OP_I64_MAX_U && scale != U32_MAX && !is_fp {
         let lv = vp_lower_expr(ctx, prof, tape[row + 1], u32_pair(scale, next_d));
         let rv = vp_lower_expr(ctx, prof, tape[row + 2], u32_pair(scale, next_d));
-        if lv == U32_MAX || rv == U32_MAX || ctx.vreg_rows.length + 2u32 > max_vregs ||
+        if lv == U32_MAX || rv == U32_MAX || vp_vreg_scale(ctx.nodes, lv) != scale ||
+            vp_vreg_scale(ctx.nodes, rv) != scale {
+            return U32_MAX;
+        }
+        if scale == 2u32 && (target_profile_has_avx2(prof) || target_profile_has_neon(prof)) {
+            if ctx.vreg_rows.length >= max_vregs ||
+                ctx.nodes.length >= VPLAN_MAX_NODES * VPLAN_NODE_STRIDE {
+                return U32_MAX;
+            }
+            let bop = match op {
+                OP_I32_MIN_S, OP_I64_MIN_S => OP_VEC_SMIN
+                OP_I32_MIN_U, OP_I64_MIN_U => OP_VEC_UMIN
+                OP_I32_MAX_S, OP_I64_MAX_S => OP_VEC_SMAX
+                _ => OP_VEC_UMAX
+            };
+            let vr = ctx.vreg_rows.length;
+            ctx.vreg_rows.push(row);
+            ctx.nodes.push(VEC_PLAN_BIN);
+            ctx.nodes.push(vr);
+            ctx.nodes.push(bop | (scale << 16));
+            ctx.nodes.push(lv | (rv << 8));
+            return vr;
+        }
+        if ctx.vreg_rows.length + 2u32 > max_vregs ||
             ctx.nodes.length + 2u32 * VPLAN_NODE_STRIDE > VPLAN_MAX_NODES * VPLAN_NODE_STRIDE {
             return U32_MAX;
         }
@@ -2412,7 +2509,7 @@ fn vp_try_map_dag_into(
     let lanes = target_profile_lanes(prof, max_scale);
     if lanes < 2u32 { return false; }
 
-    let alias_res = vp_analyze_aliasing(tape, ctx.streams);
+    let alias_res = vp_analyze_aliasing(tape, hdr, ctx.alloc_fns, ctx.streams);
     if alias_res == 0u32 { return false; }
 
     let overhead = 20u32 + (ctx.streams.length / VPLAN_STREAM_STRIDE) * 10u32 +
@@ -3125,7 +3222,7 @@ fn vp_try_pred_map_into(
     let max_scale = vp_compute_max_scale(ctx.streams, ctx.accs, ctx.nodes, st_scale);
     let lanes = target_profile_lanes(prof, max_scale);
     if lanes < 2u32 { return false; }
-    let alias_res = vp_analyze_aliasing(tape, ctx.streams);
+    let alias_res = vp_analyze_aliasing(tape, hdr, ctx.alloc_fns, ctx.streams);
     if alias_res == 0u32 { return false; }
     let costs = vp_cost_nodes(prof, ctx.nodes, max_scale, 30u32);
     if costs == U64_MAX { return false; }
@@ -3733,6 +3830,7 @@ fn vp_try_skip_scan_raw(
     let ctx = VecPlanCtx::{
         tape: tape; tidx: tidx; hinfo: &hinfo; inv_phis: &inv_phis; streams: &streams;
         invs: &invs; inds: &inds; accs: &accs; vreg_rows: &vreg_rows; nodes: &nodes;
+        alloc_fns: 0u64;
     };
     if lockstep_phi != 0u32 {
         let asc = vp_elem_scale_from_ty(tape[lockstep_phi + 6]);
@@ -3879,7 +3977,7 @@ fn vp_try_prefix_scan_into(
         if s_h == U32_MAX { return false; }
         if vp_find_or_add_inv(tape, ctx.invs, hist_mask_row, 2u32, false) == U32_MAX { return false; }
     }
-    let alias_res = vp_analyze_aliasing(tape, ctx.streams);
+    let alias_res = vp_analyze_aliasing(tape, hdr, ctx.alloc_fns, ctx.streams);
     if alias_res == 0u32 { return false; }
     prove lanes >= 2u32 && alias_res != 0u32 && s_in != U32_MAX && s_out != U32_MAX;
 
@@ -4144,7 +4242,7 @@ fn vp_try_outer_gemm(
     let s_b = vp_add_stream(&streams, b_owner, b_row_k, u32_high(b_aff_j), b_mcls, b_row);
     if s_c == U32_MAX || s_a == U32_MAX || s_b == U32_MAX || s_a == s_c || s_b == s_c || s_a == s_b { return false; }
     streams[s_a * VPLAN_STREAM_STRIDE + 7] = 0u32; // broadcast along outer j, stepped along inner k
-    let alias_res = vp_analyze_aliasing(tape, &streams);
+    let alias_res = vp_analyze_aliasing(tape, hdr, 0u64, &streams);
     if alias_res == 0u32 { return false; }
 
     let invs: Array<U32> = [];
@@ -4193,6 +4291,7 @@ fn vp_try_outer_gemm(
     let gctx = VecPlanCtx::{
         tape: tape; tidx: tidx; hinfo: &hinfo; inv_phis: &inv_phis; streams: &streams;
         invs: &invs; inds: &inds; accs: &accs; vreg_rows: &vreg_rows; nodes: &nodes;
+        alloc_fns: 0u64;
     };
     let _ = vp_emit_plan_ctx(vplans, plan_idx_buf, gctx, &meta);
     true
@@ -4282,6 +4381,12 @@ fn vp_skip_scan_prescan_ok(tape: Words, hdr: U32, lb: U32) -> Bool {
 }
 
 fn vec_loop_plan_build_function(tape: Words, tidx: Words, prof: TargetProfile, vplans: Words) -> U32 {
+    let no_allocs = 0u64;
+    prove no_allocs == 0u64;
+    vec_loop_plan_build_function_ex(tape, tidx, prof, no_allocs, vplans)
+}
+
+fn vec_loop_plan_build_function_ex(tape: Words, tidx: Words, prof: TargetProfile, alloc_fns: U64, vplans: Words) -> U32 {
     if !target_profile_vec_enabled(prof) || debug_tape_preserved(tape) { return 0u32; }
     if tidx.length < TIDX_HDR_WORDS { return 0u32; }
     let loops_len = tidx[TIDX_LOOPS_LEN];
@@ -4341,6 +4446,7 @@ fn vec_loop_plan_build_function(tape: Words, tidx: Words, prof: TargetProfile, v
                             let octx = VecPlanCtx::{
                                 tape: tape; tidx: tidx; hinfo: &hinfo; inv_phis: &inv_phis; streams: &streams;
                                 invs: &invs; inds: &inds; accs: &accs; vreg_rows: &vreg_rows; nodes: &nodes;
+                                alloc_fns: alloc_fns;
                             };
                             vp_reset_ctx_bufs(&streams, &invs, &inds, &accs, &vreg_rows, &nodes);
                             let _ = vp_try_skip_scan_into(octx, prof, &cand_accs, vplans, &plan_idx_buf);
@@ -4405,6 +4511,7 @@ fn vec_loop_plan_build_function(tape: Words, tidx: Words, prof: TargetProfile, v
         let ctx = VecPlanCtx::{
             tape: tape; tidx: tidx; hinfo: &hinfo; inv_phis: &inv_phis; streams: &streams;
             invs: &invs; inds: &inds; accs: &accs; vreg_rows: &vreg_rows; nodes: &nodes;
+            alloc_fns: alloc_fns;
         };
         var matched = false;
         if cand_accs.length == 0u32 {
