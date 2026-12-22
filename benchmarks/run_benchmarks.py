@@ -428,10 +428,8 @@ def build_dew_cc(suite_id: str, target: str = "x86_64") -> tuple[Path, float, in
     cmd = [
         str(DEW_CLI), "cc", "-O3", f"--target={target}", "--os=linux",
         "-I", str(BENCH_DIR / "c"),
+        str(src), "-o", str(out),
     ]
-    if target == "x86_64":
-        cmd.append("-U__x86_64__")
-    cmd.extend([str(src), "-o", str(out)])
     rc, out_txt, err, ms = run_cmd(cmd)
     if rc != 0:
         raise RuntimeError(f"Dew C build failed for {suite_id} ({target}):\n{out_txt}\n{err}")
@@ -553,7 +551,7 @@ def generate_markdown(data: dict) -> str:
             "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -OReleaseFast -mcpu=x86_64_v3`)",
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2`, upstream release)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=x86_64` (x86-64-v3, static zero-libc Linux binary)",
-            "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=x86_64 --os=linux -U__x86_64__` (portable C99 direct-to-SSA + pure-Dew libc, static zero-libc Linux binary)",
+            "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=x86_64 --os=linux` (C99 + `<immintrin.h>` AVX2/FMA direct-to-SSA + pure-Dew libc, static zero-libc Linux binary)",
         }
     lines.extend("- " + configs[lang] for lang in langs)
     lines.append("")

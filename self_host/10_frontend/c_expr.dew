@@ -62,6 +62,11 @@ fn cval_fn(fn_decl: U32, fn_cty: U32) -> CVal {
     u32_pair(fn_decl & 0x01FF_FFFFu32, (fn_cty & CVAL_CTY_MASK) | U32_SIGN_BIT)
 }
 
+fn cval_proto_fn(proto_off: U32, fn_cty: U32) -> CVal {
+    returns(v => u32_low(v) <= 0x01FF_FFFFu32 && u32_high(v) >= U32_SIGN_BIT)
+    u32_pair(proto_off & 0x01FF_FFFFu32, (fn_cty & CVAL_CTY_MASK) | CVAL_VOL_BIT | U32_SIGN_BIT)
+}
+
 fn cv_row(v: CVal) -> U32 {
     returns(r => r <= 0x01FF_FFFFu32)
     u32_low(v) & 0x01FF_FFFFu32
@@ -233,23 +238,32 @@ fn c_emit_branch(ctx: &CFnCtx, cond_row: U32, yes_blk: U32, no_blk: U32) -> U32 
 }
 
 fn c_emit_mem_load_vol(ctx: &CFnCtx, addr: U32, width: U32, signed: Bool, dew_ty: U32, is_vol: Bool) -> U32 {
-    let sbit = if signed { 16u32 } else { 0u32 };
+    let is_v = vector_type(dew_ty);
+    if is_v { ctx.tape[6] = ctx.tape[6] | TAPE_FLAG_VECTOR; }
+    let wbits = if is_v { 0u32 } else { width };
+    let sbit = if signed && !is_v { 16u32 } else { 0u32 };
     let vbit = if is_vol { 32u32 } else { 0u32 };
     prove sbit <= 16u32 && vbit <= 32u32
-    let flags = width | sbit | vbit;
+    let flags = wbits | sbit | vbit;
     mem_load_node(ctx.tape, addr, flags, dew_ty)
 }
 
 fn c_emit_mem_load(ctx: &CFnCtx, addr: U32, width: U32, signed: Bool, dew_ty: U32) -> U32 {
-    let sbit = if signed { 16u32 } else { 0u32 };
+    let is_v = vector_type(dew_ty);
+    if is_v { ctx.tape[6] = ctx.tape[6] | TAPE_FLAG_VECTOR; }
+    let wbits = if is_v { 0u32 } else { width };
+    let sbit = if signed && !is_v { 16u32 } else { 0u32 };
     prove sbit <= 16u32
-    mem_load_node(ctx.tape, addr, width | sbit, dew_ty)
+    mem_load_node(ctx.tape, addr, wbits | sbit, dew_ty)
 }
 
 fn c_emit_mem_store_vol(ctx: &CFnCtx, addr: U32, val: U32, width: U32, is_vol: Bool) -> Unit {
+    let is_v = val >= TAPE_FIRST_ROW && val < ctx.tape.length && vector_type(ctx.tape[val + 6]);
+    if is_v { ctx.tape[6] = ctx.tape[6] | TAPE_FLAG_VECTOR; }
+    let wbits = if is_v { 0u32 } else { width };
     let vbit = if is_vol { 32u32 } else { 0u32 };
     prove vbit <= 32u32
-    let _ = mem_store_node(ctx.tape, addr, val, width | vbit);
+    let _ = mem_store_node(ctx.tape, addr, val, wbits | vbit);
 }
 
 fn c_emit_mem_store(ctx: &CFnCtx, addr: U32, val: U32, width: U32) -> Unit {
@@ -257,7 +271,10 @@ fn c_emit_mem_store(ctx: &CFnCtx, addr: U32, val: U32, width: U32) -> Unit {
     let tlen = tape.length;
     if tlen < TAPE_FIRST_ROW { return; }
     prove tlen >= TAPE_FIRST_ROW
-    let _ = mem_store_node(tape, addr, val, width);
+    let is_v = val >= TAPE_FIRST_ROW && val < tlen && vector_type(tape[val + 6]);
+    if is_v { tape[6] = tape[6] | TAPE_FLAG_VECTOR; }
+    let wbits = if is_v { 0u32 } else { width };
+    let _ = mem_store_node(tape, addr, val, wbits);
 }
 
 fn c_emit_memcpy(ctx: &CFnCtx, dst: U32, src: U32, nbytes: U32) -> Unit {
@@ -666,6 +683,10 @@ fn c_rvalue(ctx: &CFnCtx, v: CVal) -> CVal {
     prove v_cty >= 1u32 && v_cty <= CVAL_CTY_MASK
     let c_base = ctx.meta[CFN_CBASE];
     if cv_is_fn(v) {
+        if cv_is_vol(v) {
+            let poff = cv_fn_decl(v);
+            return c_fail_diag(ctx, u32_pair(ctx.module[c_base + poff], ctx.module[c_base + poff + 1u32]), DIAG_C_UNDEF_REF);
+        }
         if ctx.meta[CFN_NO_EMIT] == 0 {
             mark_address_taken(ctx.module, cv_fn_decl(v));
         }
@@ -751,6 +772,16 @@ recursive fn c_cast(ctx: &CFnCtx, raw: CVal, dst_cty: U32) -> CVal {
     }
     if c_ty_is_record(ctx.module, c_base, dst_cty) {
         return cval_rval(cv_row(v), dst_cty);
+    }
+    if c_ty_is_vec(ctx.module, c_base, dst_cty) {
+        let dst_vty = c_ty_to_dew_ty(ctx.module, c_base, dst_cty);
+        let src_r = cv_row(v);
+        if tape[src_r + 6] == dst_vty { return cval_rval(src_r, dst_cty); }
+        if vector_type(tape[src_r + 6]) {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            return cval_rval(value_node(tape, OP_VEC_REINTERPRET, src_r, 0u32, dst_vty), dst_cty);
+        }
+        return cval_rval(src_r, dst_cty);
     }
     if dst_cty == CTY_BOOL {
         let b = c_to_bool(ctx, v);
@@ -1753,12 +1784,426 @@ recursive fn c_expr_unary(ctx: &CFnCtx) -> CVal {
 }
 
 // Lower a C function call (direct C/Dew `OP_CALL` OR indirect `OP_CALL_INDIRECT` through fnptr!).
+fn c_vec_reint(tape: Words, row: U32, dst_ty: U32) -> U32 {
+    let src_ty = tape[row + 6];
+    if src_ty == dst_ty { return row; }
+    prove src_ty != dst_ty;
+    tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+    value_node(tape, OP_VEC_REINTERPRET, row, 0u32, dst_ty)
+}
+
+fn c_vec_bin(tape: Words, op: U32, a: U32, b: U32, vty: U32) -> U32 {
+    let flags = tape[6] | TAPE_FLAG_VECTOR;
+    tape[6] = flags;
+    prove (flags & TAPE_FLAG_VECTOR) != 0u32;
+    let la = c_vec_reint(tape, a, vty);
+    let rb = c_vec_reint(tape, b, vty);
+    value_node(tape, op, la, rb, vty)
+}
+
+fn c_vec_var_shift_u32x8(tape: Words, src_v: U32, cnt_i32: U32, is_shr: Bool) -> U32 {
+    tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+    let sop = if is_shr { OP_VEC_SHR } else { OP_VEC_SHL };
+    var v = c_vec_reint(tape, src_v, TY_U32X8);
+    let cnt = rebrand_value(tape, cnt_i32, TY_U32);
+    let zero = constant_node(tape, TY_U32, 0u64);
+    let neg1 = constant_node(tape, TY_U32, 0xFFFF_FFFFu64);
+    var bi = 0u32;
+    while bi < 5u32 {
+        invariant bi <= 5u32
+        decreases 5u32 - bi
+        let sh = 1u32 << bi;
+        let bit = value_node(tape, OP_I32_AND, cnt, constant_node(tape, TY_U32, u32_pair(sh, 0u32)), TY_U32);
+        let nz = value_node(tape, OP_I32_NE, bit, zero, TY_BOOL);
+        let sm = value_node_imm(tape, OP_SELECT, neg1, zero, nz, TY_U32);
+        let vm = value_node(tape, OP_VEC_SPLAT, sm, 0u32, TY_U32X8);
+        let sv = value_node(tape, sop, v, sh, TY_U32X8);
+        v = value_node(tape, OP_VEC_SELECT, 0u32, effect_args3(tape, vm, sv, v), TY_U32X8);
+        bi = bi + 1u32;
+    }
+    let in_rng = value_node(tape, OP_I32_LT_U, cnt, constant_node(tape, TY_U32, 32u64), TY_BOOL);
+    let rm = value_node_imm(tape, OP_SELECT, neg1, zero, in_rng, TY_U32);
+    let vrm = value_node(tape, OP_VEC_SPLAT, rm, 0u32, TY_U32X8);
+    v = value_node(tape, OP_VEC_AND, v, vrm, TY_U32X8);
+    c_vec_reint(tape, v, TY_U64X4)
+}
+
+fn c_try_emit_simd_intrinsic(ctx: &CFnCtx, ns: U32, ne: U32, args: Words, call_ret_dty: U32) -> U32 {
+    let tape = ctx.tape;
+    if ne <= ns { return 0u32; }
+    let nlen = ne - ns;
+    if nlen < 4u32 { return 0u32; }
+    prove nlen >= 4u32;
+    if source_byte(ns) != 95u32 || source_byte(ns + 1u32) != 109u32 || source_byte(ns + 2u32) != 109u32 {
+        return 0u32;
+    }
+    let nargs = args.length;
+    if nargs == 0u32 {
+        if exact_host_name(ns, ne, "_mm256_setzero_pd") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            return value_node(tape, OP_VEC_SPLAT, constant_node(tape, TY_F64, 0u64), 0u32, TY_F64X4);
+        }
+        if exact_host_name(ns, ne, "_mm256_setzero_si256") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            return value_node(tape, OP_VEC_SPLAT, constant_node(tape, TY_U64, 0u64), 0u32, TY_U64X4);
+        }
+        if exact_host_name(ns, ne, "_mm_setzero_pd") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            return value_node(tape, OP_VEC_SPLAT, constant_node(tape, TY_F64, 0u64), 0u32, TY_F64X2);
+        }
+        if exact_host_name(ns, ne, "_mm_setzero_si128") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            return value_node(tape, OP_VEC_SPLAT, constant_node(tape, TY_U64, 0u64), 0u32, TY_U64X2);
+        }
+        return 0u32;
+    }
+    let a0 = args[0];
+    if nargs == 1u32 {
+        if exact_host_name(ns, ne, "_mm256_set1_pd") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            return value_node(tape, OP_VEC_SPLAT, a0, 0u32, TY_F64X4);
+        }
+        if exact_host_name(ns, ne, "_mm_set1_pd") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            return value_node(tape, OP_VEC_SPLAT, a0, 0u32, TY_F64X2);
+        }
+        if exact_host_name(ns, ne, "_mm256_set1_epi8") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let b0 = rebrand_value(tape, a0, TY_U8);
+            return c_vec_reint(tape, value_node(tape, OP_VEC_SPLAT, b0, 0u32, TY_U8X32), TY_U64X4);
+        }
+        if exact_host_name(ns, ne, "_mm_set1_epi8") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let b0 = rebrand_value(tape, a0, TY_U8);
+            return c_vec_reint(tape, value_node(tape, OP_VEC_SPLAT, b0, 0u32, TY_U8X16), TY_U64X2);
+        }
+        if exact_host_name(ns, ne, "_mm256_set1_epi32") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let i0 = rebrand_value(tape, a0, TY_I32);
+            return c_vec_reint(tape, value_node(tape, OP_VEC_SPLAT, i0, 0u32, TY_I32X8), TY_U64X4);
+        }
+        if exact_host_name(ns, ne, "_mm_set1_epi32") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let i0 = rebrand_value(tape, a0, TY_I32);
+            return c_vec_reint(tape, value_node(tape, OP_VEC_SPLAT, i0, 0u32, TY_I32X4), TY_U64X2);
+        }
+        if exact_host_name(ns, ne, "_mm256_set1_epi64x") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let q0 = rebrand_value(tape, a0, TY_U64);
+            return value_node(tape, OP_VEC_SPLAT, q0, 0u32, TY_U64X4);
+        }
+        if exact_host_name(ns, ne, "_mm_set1_epi64x") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let q0 = rebrand_value(tape, a0, TY_U64);
+            return value_node(tape, OP_VEC_SPLAT, q0, 0u32, TY_U64X2);
+        }
+        if exact_host_name(ns, ne, "_mm256_loadu_pd") || exact_host_name(ns, ne, "_mm256_load_pd") {
+            return c_emit_mem_load(ctx, a0, 0u32, false, TY_F64X4);
+        }
+        if exact_host_name(ns, ne, "_mm256_loadu_si256") || exact_host_name(ns, ne, "_mm256_load_si256") {
+            return c_emit_mem_load(ctx, a0, 0u32, false, TY_U64X4);
+        }
+        if exact_host_name(ns, ne, "_mm_loadu_pd") || exact_host_name(ns, ne, "_mm_load_pd") {
+            return c_emit_mem_load(ctx, a0, 0u32, false, TY_F64X2);
+        }
+        if exact_host_name(ns, ne, "_mm_loadu_si128") || exact_host_name(ns, ne, "_mm_load_si128") {
+            return c_emit_mem_load(ctx, a0, 0u32, false, TY_U64X2);
+        }
+        if exact_host_name(ns, ne, "_mm256_broadcast_sd") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let d = c_emit_mem_load(ctx, a0, 8u32, false, TY_F64);
+            return value_node(tape, OP_VEC_SPLAT, d, 0u32, TY_F64X4);
+        }
+        if exact_host_name(ns, ne, "_mm256_sqrt_pd") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            return value_node(tape, OP_VEC_SQRT, c_vec_reint(tape, a0, TY_F64X4), 0u32, TY_F64X4);
+        }
+        if exact_host_name(ns, ne, "_mm_sqrt_pd") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            return value_node(tape, OP_VEC_SQRT, c_vec_reint(tape, a0, TY_F64X2), 0u32, TY_F64X2);
+        }
+        if exact_host_name(ns, ne, "_mm256_movemask_epi8") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let mm = value_node(tape, OP_VEC_MOVEMASK, c_vec_reint(tape, a0, TY_U8X32), 0u32, TY_U32);
+            return if call_ret_dty == TY_U32 { mm } else { rebrand_value(tape, mm, call_ret_dty) };
+        }
+        if exact_host_name(ns, ne, "_mm_movemask_epi8") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let mm = value_node(tape, OP_VEC_MOVEMASK, c_vec_reint(tape, a0, TY_U8X16), 0u32, TY_U32);
+            return if call_ret_dty == TY_U32 { mm } else { rebrand_value(tape, mm, call_ret_dty) };
+        }
+        if exact_host_name(ns, ne, "_mm256_movemask_pd") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let mm = value_node(tape, OP_VEC_MOVEMASK, c_vec_reint(tape, a0, TY_F64X4), 0u32, TY_U32);
+            return if call_ret_dty == TY_U32 { mm } else { rebrand_value(tape, mm, call_ret_dty) };
+        }
+        if exact_host_name(ns, ne, "_mm256_castsi256_pd") {
+            return c_vec_reint(tape, a0, TY_F64X4);
+        }
+        if exact_host_name(ns, ne, "_mm256_castpd_si256") {
+            return c_vec_reint(tape, a0, TY_U64X4);
+        }
+        if exact_host_name(ns, ne, "_mm256_castpd256_pd128") {
+            return c_vec_reint(tape, a0, TY_F64X2);
+        }
+        if exact_host_name(ns, ne, "_mm_cvtsd_f64") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            return value_node(tape, OP_VEC_EXTRACT, c_vec_reint(tape, a0, TY_F64X2), 0u32, TY_F64);
+        }
+        if exact_host_name(ns, ne, "_mm256_cvtsi256_si32") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let e = value_node(tape, OP_VEC_EXTRACT, c_vec_reint(tape, a0, TY_I32X8), 0u32, TY_I32);
+            return if call_ret_dty == TY_I32 { e } else { rebrand_value(tape, e, call_ret_dty) };
+        }
+        if exact_host_name(ns, ne, "_mm256_cvtepu32_epi64") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let v32 = c_vec_reint(tape, a0, TY_U32X4);
+            return value_node(tape, OP_VEC_PERM4, v32, 512u32, TY_U64X4);
+        }
+        return 0u32;
+    }
+    let a1 = args[1];
+    if nargs == 2u32 {
+        if exact_host_name(ns, ne, "_mm256_storeu_pd") || exact_host_name(ns, ne, "_mm256_store_pd") {
+            c_emit_mem_store(ctx, a0, c_vec_reint(tape, a1, TY_F64X4), 0u32);
+            return constant_node(tape, TY_UNIT, 0u64);
+        }
+        if exact_host_name(ns, ne, "_mm256_storeu_si256") || exact_host_name(ns, ne, "_mm256_store_si256") {
+            c_emit_mem_store(ctx, a0, c_vec_reint(tape, a1, TY_U64X4), 0u32);
+            return constant_node(tape, TY_UNIT, 0u64);
+        }
+        if exact_host_name(ns, ne, "_mm_storeu_pd") || exact_host_name(ns, ne, "_mm_store_pd") {
+            c_emit_mem_store(ctx, a0, c_vec_reint(tape, a1, TY_F64X2), 0u32);
+            return constant_node(tape, TY_UNIT, 0u64);
+        }
+        if exact_host_name(ns, ne, "_mm_storeu_si128") || exact_host_name(ns, ne, "_mm_store_si128") {
+            c_emit_mem_store(ctx, a0, c_vec_reint(tape, a1, TY_U64X2), 0u32);
+            return constant_node(tape, TY_UNIT, 0u64);
+        }
+        if exact_host_name(ns, ne, "_mm256_add_pd") { return c_vec_bin(tape, OP_VEC_ADD, a0, a1, TY_F64X4); }
+        if exact_host_name(ns, ne, "_mm256_sub_pd") { return c_vec_bin(tape, OP_VEC_SUB, a0, a1, TY_F64X4); }
+        if exact_host_name(ns, ne, "_mm256_mul_pd") { return c_vec_bin(tape, OP_VEC_MUL, a0, a1, TY_F64X4); }
+        if exact_host_name(ns, ne, "_mm256_div_pd") { return c_vec_bin(tape, OP_VEC_DIV, a0, a1, TY_F64X4); }
+        if exact_host_name(ns, ne, "_mm256_min_pd") { return c_vec_bin(tape, OP_VEC_SMIN, a0, a1, TY_F64X4); }
+        if exact_host_name(ns, ne, "_mm256_max_pd") { return c_vec_bin(tape, OP_VEC_SMAX, a0, a1, TY_F64X4); }
+        if exact_host_name(ns, ne, "_mm256_and_pd") { return c_vec_bin(tape, OP_VEC_AND, a0, a1, TY_F64X4); }
+        if exact_host_name(ns, ne, "_mm256_or_pd") { return c_vec_bin(tape, OP_VEC_OR, a0, a1, TY_F64X4); }
+        if exact_host_name(ns, ne, "_mm256_xor_pd") { return c_vec_bin(tape, OP_VEC_XOR, a0, a1, TY_F64X4); }
+        if exact_host_name(ns, ne, "_mm256_andnot_pd") { return c_vec_bin(tape, OP_VEC_ANDNOT, a0, a1, TY_F64X4); }
+        if exact_host_name(ns, ne, "_mm_add_pd") { return c_vec_bin(tape, OP_VEC_ADD, a0, a1, TY_F64X2); }
+        if exact_host_name(ns, ne, "_mm_sub_pd") { return c_vec_bin(tape, OP_VEC_SUB, a0, a1, TY_F64X2); }
+        if exact_host_name(ns, ne, "_mm_mul_pd") { return c_vec_bin(tape, OP_VEC_MUL, a0, a1, TY_F64X2); }
+        if exact_host_name(ns, ne, "_mm_div_pd") { return c_vec_bin(tape, OP_VEC_DIV, a0, a1, TY_F64X2); }
+        if exact_host_name(ns, ne, "_mm_add_sd") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let va = c_vec_reint(tape, a0, TY_F64X2);
+            let vb = c_vec_reint(tape, a1, TY_F64X2);
+            let d0 = value_node(tape, OP_VEC_EXTRACT, va, 0u32, TY_F64);
+            let d1 = value_node(tape, OP_VEC_EXTRACT, vb, 0u32, TY_F64);
+            let sum = value_node(tape, OP_F64_ADD, d0, d1, TY_F64);
+            return value_node_imm(tape, OP_VEC_REPLACE, va, sum, 0u32, TY_F64X2);
+        }
+        if exact_host_name(ns, ne, "_mm_unpackhi_pd") || exact_host_name(ns, ne, "_mm_unpacklo_pd") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let lane = if exact_host_name(ns, ne, "_mm_unpackhi_pd") { 1u32 } else { 0u32 };
+            let va = c_vec_reint(tape, a0, TY_F64X2);
+            let vb = c_vec_reint(tape, a1, TY_F64X2);
+            let d0 = value_node(tape, OP_VEC_EXTRACT, va, lane, TY_F64);
+            let d1 = value_node(tape, OP_VEC_EXTRACT, vb, lane, TY_F64);
+            let z = value_node(tape, OP_VEC_SPLAT, d0, 0u32, TY_F64X2);
+            return value_node_imm(tape, OP_VEC_REPLACE, z, d1, 1u32, TY_F64X2);
+        }
+        if exact_host_name(ns, ne, "_mm256_and_si256") { return c_vec_bin(tape, OP_VEC_AND, a0, a1, TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_or_si256") { return c_vec_bin(tape, OP_VEC_OR, a0, a1, TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_xor_si256") { return c_vec_bin(tape, OP_VEC_XOR, a0, a1, TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_andnot_si256") { return c_vec_bin(tape, OP_VEC_ANDNOT, a0, a1, TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_add_epi8") { return c_vec_reint(tape, c_vec_bin(tape, OP_VEC_ADD, a0, a1, TY_U8X32), TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_sub_epi8") { return c_vec_reint(tape, c_vec_bin(tape, OP_VEC_SUB, a0, a1, TY_U8X32), TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_add_epi32") { return c_vec_reint(tape, c_vec_bin(tape, OP_VEC_ADD, a0, a1, TY_I32X8), TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_sub_epi32") { return c_vec_reint(tape, c_vec_bin(tape, OP_VEC_SUB, a0, a1, TY_I32X8), TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_mullo_epi32") { return c_vec_reint(tape, c_vec_bin(tape, OP_VEC_MUL, a0, a1, TY_I32X8), TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_add_epi64") { return c_vec_bin(tape, OP_VEC_ADD, a0, a1, TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_sub_epi64") { return c_vec_bin(tape, OP_VEC_SUB, a0, a1, TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_min_epu8") { return c_vec_reint(tape, c_vec_bin(tape, OP_VEC_UMIN, a0, a1, TY_U8X32), TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_max_epu8") { return c_vec_reint(tape, c_vec_bin(tape, OP_VEC_UMAX, a0, a1, TY_U8X32), TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_min_epi32") { return c_vec_reint(tape, c_vec_bin(tape, OP_VEC_SMIN, a0, a1, TY_I32X8), TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_max_epi32") { return c_vec_reint(tape, c_vec_bin(tape, OP_VEC_SMAX, a0, a1, TY_I32X8), TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_min_epu32") { return c_vec_reint(tape, c_vec_bin(tape, OP_VEC_UMIN, a0, a1, TY_U32X8), TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_max_epu32") { return c_vec_reint(tape, c_vec_bin(tape, OP_VEC_UMAX, a0, a1, TY_U32X8), TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_cmpeq_epi8") { return c_vec_reint(tape, c_vec_bin(tape, OP_VEC_CMPEQ, a0, a1, TY_U8X32), TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm_cmpeq_epi8") { return c_vec_reint(tape, c_vec_bin(tape, OP_VEC_CMPEQ, a0, a1, TY_U8X16), TY_U64X2); }
+        if exact_host_name(ns, ne, "_mm256_cmpeq_epi32") { return c_vec_reint(tape, c_vec_bin(tape, OP_VEC_CMPEQ, a0, a1, TY_I32X8), TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_cmpeq_epi64") { return c_vec_bin(tape, OP_VEC_CMPEQ, a0, a1, TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_cmpgt_epi32") { return c_vec_reint(tape, c_vec_bin(tape, OP_VEC_LT, a1, a0, TY_I32X8), TY_U64X4); }
+        if exact_host_name(ns, ne, "_mm256_cmpgt_epi8") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let bias = value_node(tape, OP_VEC_SPLAT, constant_node(tape, TY_U8, 128u64), 0u32, TY_U8X32);
+            let ax = value_node(tape, OP_VEC_XOR, c_vec_reint(tape, a0, TY_U8X32), bias, TY_U8X32);
+            let bx = value_node(tape, OP_VEC_XOR, c_vec_reint(tape, a1, TY_U8X32), bias, TY_U8X32);
+            return c_vec_reint(tape, value_node(tape, OP_VEC_LT, bx, ax, TY_U8X32), TY_U64X4);
+        }
+        let ic = c_const_u32_of(tape, a1);
+        if u32_low(ic) != 0u32 {
+            let imm = u32_high(ic) & 255u32;
+            if exact_host_name(ns, ne, "_mm256_permute4x64_pd") {
+                tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+                return value_node(tape, OP_VEC_PERM4, c_vec_reint(tape, a0, TY_F64X4), imm, TY_F64X4);
+            }
+            if exact_host_name(ns, ne, "_mm256_permute4x64_epi64") {
+                tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+                return value_node(tape, OP_VEC_PERM4, c_vec_reint(tape, a0, TY_U64X4), imm, TY_U64X4);
+            }
+            if exact_host_name(ns, ne, "_mm256_extractf128_pd") {
+                tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+                let v0 = c_vec_reint(tape, a0, TY_F64X4);
+                let src = if (imm & 1u32) == 0u32 { v0 } else { value_node(tape, OP_VEC_PERM4, v0, 0x0Eu32, TY_F64X4) };
+                return c_vec_reint(tape, src, TY_F64X2);
+            }
+            if exact_host_name(ns, ne, "_mm256_slli_epi32") {
+                tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+                let s = if imm >= 32u32 { value_node(tape, OP_VEC_SPLAT, constant_node(tape, TY_U64, 0u64), 0u32, TY_U64X4) }
+                    else { c_vec_reint(tape, value_node(tape, OP_VEC_SHL, c_vec_reint(tape, a0, TY_U32X8), imm, TY_U32X8), TY_U64X4) };
+                return s;
+            }
+            if exact_host_name(ns, ne, "_mm256_srli_epi32") {
+                tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+                let s = if imm >= 32u32 { value_node(tape, OP_VEC_SPLAT, constant_node(tape, TY_U64, 0u64), 0u32, TY_U64X4) }
+                    else { c_vec_reint(tape, value_node(tape, OP_VEC_SHR, c_vec_reint(tape, a0, TY_U32X8), imm, TY_U32X8), TY_U64X4) };
+                return s;
+            }
+            if exact_host_name(ns, ne, "_mm256_slli_epi64") {
+                tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+                if imm >= 64u32 { return value_node(tape, OP_VEC_SPLAT, constant_node(tape, TY_U64, 0u64), 0u32, TY_U64X4); }
+                return value_node(tape, OP_VEC_SHL, c_vec_reint(tape, a0, TY_U64X4), imm, TY_U64X4);
+            }
+            if exact_host_name(ns, ne, "_mm256_srli_epi64") {
+                tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+                if imm >= 64u32 { return value_node(tape, OP_VEC_SPLAT, constant_node(tape, TY_U64, 0u64), 0u32, TY_U64X4); }
+                return value_node(tape, OP_VEC_SHR, c_vec_reint(tape, a0, TY_U64X4), imm, TY_U64X4);
+            }
+            if exact_host_name(ns, ne, "_mm256_slli_si256") {
+                tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+                let v0 = c_vec_reint(tape, a0, TY_U64X4);
+                if imm == 0u32 { return v0; }
+                if imm >= 16u32 { return value_node(tape, OP_VEC_SPLAT, constant_node(tape, TY_U64, 0u64), 0u32, TY_U64X4); }
+                return value_node(tape, OP_VEC_PERM4, v0, 256u32 | imm, TY_U64X4);
+            }
+        } else {
+            if exact_host_name(ns, ne, "_mm256_slli_epi32") {
+                return c_vec_var_shift_u32x8(tape, a0, a1, false);
+            }
+            if exact_host_name(ns, ne, "_mm256_srli_epi32") {
+                return c_vec_var_shift_u32x8(tape, a0, a1, true);
+            }
+        }
+        return 0u32;
+    }
+    let a2 = args[2];
+    if nargs == 3u32 {
+        if exact_host_name(ns, ne, "_mm256_fmadd_pd") {
+            let prod = c_vec_bin(tape, OP_VEC_MUL, a0, a1, TY_F64X4);
+            return c_vec_bin(tape, OP_VEC_ADD, prod, a2, TY_F64X4);
+        }
+        if exact_host_name(ns, ne, "_mm256_fnmadd_pd") {
+            let prod = c_vec_bin(tape, OP_VEC_MUL, a0, a1, TY_F64X4);
+            return c_vec_bin(tape, OP_VEC_SUB, a2, prod, TY_F64X4);
+        }
+        if exact_host_name(ns, ne, "_mm256_fmsub_pd") {
+            let prod = c_vec_bin(tape, OP_VEC_MUL, a0, a1, TY_F64X4);
+            return c_vec_bin(tape, OP_VEC_SUB, prod, a2, TY_F64X4);
+        }
+        if exact_host_name(ns, ne, "_mm256_blendv_pd") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let va = c_vec_reint(tape, a0, TY_F64X4);
+            let vb = c_vec_reint(tape, a1, TY_F64X4);
+            let vm = c_vec_reint(tape, a2, TY_F64X4);
+            return value_node(tape, OP_VEC_SELECT, 0u32, effect_args3(tape, vm, vb, va), TY_F64X4);
+        }
+        let ic3 = c_const_u32_of(tape, a2);
+        if u32_low(ic3) != 0u32 {
+            let imm = u32_high(ic3) & 255u32;
+            if exact_host_name(ns, ne, "_mm256_cmp_pd") {
+                if imm == 0u32 || imm == 16u32 { return c_vec_bin(tape, OP_VEC_CMPEQ, a0, a1, TY_F64X4); }
+                if imm == 1u32 || imm == 17u32 { return c_vec_bin(tape, OP_VEC_LT, a0, a1, TY_F64X4); }
+                if imm == 2u32 || imm == 18u32 { return c_vec_bin(tape, OP_VEC_LE, a0, a1, TY_F64X4); }
+                if imm == 14u32 || imm == 30u32 { return c_vec_bin(tape, OP_VEC_LT, a1, a0, TY_F64X4); }
+                if imm == 13u32 || imm == 29u32 { return c_vec_bin(tape, OP_VEC_LE, a1, a0, TY_F64X4); }
+                if imm == 4u32 || imm == 12u32 {
+                    let eq = c_vec_bin(tape, OP_VEC_CMPEQ, a0, a1, TY_F64X4);
+                    let all1 = c_vec_reint(tape, value_node(tape, OP_VEC_SPLAT, constant_node(tape, TY_U64, U64_MAX), 0u32, TY_U64X4), TY_F64X4);
+                    return c_vec_bin(tape, OP_VEC_XOR, eq, all1, TY_F64X4);
+                }
+            }
+            if exact_host_name(ns, ne, "_mm256_blend_epi32") {
+                tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+                var smask = 0u32;
+                var k = 0u32;
+                while k < 8u32 {
+                    let ln = if ((imm >> k) & 1u32) != 0u32 { k + 8u32 } else { k };
+                    smask = smask | (ln << (k << 2u32));
+                    k = k + 1u32;
+                }
+                let va = c_vec_reint(tape, a0, TY_U32X8);
+                let vb = c_vec_reint(tape, a1, TY_U32X8);
+                return c_vec_reint(tape, value_node_imm(tape, OP_VEC_SHUFFLE, va, vb, smask, TY_U32X8), TY_U64X4);
+            }
+        }
+        return 0u32;
+    }
+    if nargs == 4u32 {
+        let a3 = args[3];
+        if exact_host_name(ns, ne, "_mm256_set_pd") || exact_host_name(ns, ne, "_mm256_setr_pd") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let rev = exact_host_name(ns, ne, "_mm256_set_pd");
+            let e0 = if rev { a3 } else { a0 };
+            let e1 = if rev { a2 } else { a1 };
+            let e2 = if rev { a1 } else { a2 };
+            let e3 = if rev { a0 } else { a3 };
+            var v = value_node(tape, OP_VEC_SPLAT, e0, 0u32, TY_F64X4);
+            v = value_node_imm(tape, OP_VEC_REPLACE, v, e1, 1u32, TY_F64X4);
+            v = value_node_imm(tape, OP_VEC_REPLACE, v, e2, 2u32, TY_F64X4);
+            v = value_node_imm(tape, OP_VEC_REPLACE, v, e3, 3u32, TY_F64X4);
+            return v;
+        }
+        if exact_host_name(ns, ne, "_mm256_set_epi64x") || exact_host_name(ns, ne, "_mm256_setr_epi64x") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let rev = exact_host_name(ns, ne, "_mm256_set_epi64x");
+            let e0 = rebrand_value(tape, if rev { a3 } else { a0 }, TY_U64);
+            let e1 = rebrand_value(tape, if rev { a2 } else { a1 }, TY_U64);
+            let e2 = rebrand_value(tape, if rev { a1 } else { a2 }, TY_U64);
+            let e3 = rebrand_value(tape, if rev { a0 } else { a3 }, TY_U64);
+            var v = value_node(tape, OP_VEC_SPLAT, e0, 0u32, TY_U64X4);
+            v = value_node_imm(tape, OP_VEC_REPLACE, v, e1, 1u32, TY_U64X4);
+            v = value_node_imm(tape, OP_VEC_REPLACE, v, e2, 2u32, TY_U64X4);
+            v = value_node_imm(tape, OP_VEC_REPLACE, v, e3, 3u32, TY_U64X4);
+            return v;
+        }
+        return 0u32;
+    }
+    if nargs == 8u32 {
+        if exact_host_name(ns, ne, "_mm256_set_epi32") || exact_host_name(ns, ne, "_mm256_setr_epi32") {
+            tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+            let rev = exact_host_name(ns, ne, "_mm256_set_epi32");
+            var v = value_node(tape, OP_VEC_SPLAT, rebrand_value(tape, if rev { args[7] } else { args[0] }, TY_I32), 0u32, TY_I32X8);
+            var k = 1u32;
+            while k < 8u32 {
+                let elem = rebrand_value(tape, if rev { args[7u32 - k] } else { args[k] }, TY_I32);
+                v = value_node_imm(tape, OP_VEC_REPLACE, v, elem, k, TY_I32X8);
+                k = k + 1u32;
+            }
+            return c_vec_reint(tape, v, TY_U64X4);
+        }
+    }
+    0u32
+}
+
 recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
     let c_base = ctx.meta[CFN_CBASE];
     let tape = ctx.tape;
     let module = ctx.module;
 
     var is_direct = cv_is_fn(callee_val);
+    let is_proto_intr = is_direct && cv_is_vol(callee_val);
     var decl_row = cv_fn_decl(callee_val);
     var fn_cty = 0u32;
     var is_dew_fn = false;
@@ -1768,7 +2213,11 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
     var fixed_cnt = 0u32;
     var fnptr_row = 0u32;
 
-    if is_direct {
+    if is_proto_intr {
+        fn_cty = cv_cty(callee_val);
+        ret_cty = c_func_ret(module, c_base, fn_cty);
+        fixed_cnt = c_func_param_count(module, c_base, fn_cty);
+    } else if is_direct {
         let fmeta = c_find_fn_meta(module, c_base, decl_row);
         if fmeta != 0 {
             fn_cty = module[c_base + fmeta + 1];
@@ -1876,7 +2325,19 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
         else { c_ty_to_dew_ty(module, c_base, ret_cty) };
 
     var res_row = 0u32;
-    if is_direct && !uses_sret && arg_rows.length == 1u32 {
+    if is_direct && !uses_sret {
+        let ins = if is_proto_intr { module[c_base + decl_row] } else { module[decl_row + MOD_FN_NAME_START] };
+        let ine = if is_proto_intr { module[c_base + decl_row + 1u32] } else { module[decl_row + MOD_FN_NAME_END] };
+        res_row = c_try_emit_simd_intrinsic(ctx, ins, ine, &arg_rows, call_ret_dty);
+        if res_row == 0u32 && arg_rows.length == 2u32 && exact_host_name(ins, ine, "__builtin_expect") {
+            let a0e = arg_rows[0];
+            res_row = if tape[a0e + 6] == call_ret_dty { a0e } else { rebrand_value(tape, a0e, call_ret_dty) };
+        }
+        if is_proto_intr && res_row == 0u32 {
+            return c_fail_diag(ctx, u32_pair(ins, ine), DIAG_C_UNDEF_REF);
+        }
+    }
+    if res_row == 0u32 && is_direct && !is_proto_intr && !uses_sret && arg_rows.length == 1u32 {
         let ns = module[decl_row + MOD_FN_NAME_START];
         let ne = module[decl_row + MOD_FN_NAME_END];
         let a0 = arg_rows[0];
@@ -2453,12 +2914,18 @@ recursive fn c_expr_primary(ctx: &CFnCtx) -> CVal {
             }
         }
 
-        // 4. Prototype resolved to a definition (or extern var)
+        // 4. Prototype resolved to a definition (or SIMD/builtin intrinsic prototype)
         let proto = c_find_proto(module, c_base, tok);
         if proto != 0 {
             let pdecl = module[c_base + proto + 5u32];
             if pdecl != 0 {
                 return cval_fn(pdecl, module[c_base + proto + 2u32]);
+            }
+            let pns = module[c_base + proto];
+            let pne = module[c_base + proto + 1u32];
+            if (pne >= pns + 4u32 && source_byte(pns) == 95u32 && source_byte(pns + 1u32) == 109u32 && source_byte(pns + 2u32) == 109u32) ||
+                exact_host_name(pns, pne, "__builtin_expect") {
+                return cval_proto_fn(proto, module[c_base + proto + 2u32]);
             }
             return c_fail_diag(ctx, tok, DIAG_C_UNDEF_REF);
         }
