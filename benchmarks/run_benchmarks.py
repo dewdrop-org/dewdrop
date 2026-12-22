@@ -58,18 +58,21 @@ RUSTC = _find_tool("RUSTC", "rustc")
 CLANG = _find_tool("CC", "clang", fallback="gcc")
 ZIG = _find_tool("ZIG", "zig")
 GOOSE = _find_tool("GOOSE", "goose")
+FAUN = os.environ.get("FAUN") or shutil.which("faun") or (str(Path.home() / ".local" / "bin" / "faun") if (Path.home() / ".local" / "bin" / "faun").is_file() else "faun")
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 DEWLINK = ROOT / "build" / "dewlink"
 DEW_CLI = ROOT / "build" / "dew"
-ALL_LANGS = ["c", "rust", "zig", "goose", "dew", "dew_cc"]
+ALL_LANGS = ["c", "rust", "zig", "goose", "faun", "dew", "dew_cc"]
 LANG_LABELS = {
     "c": "C",
     "rust": "Rust",
     "zig": "Zig",
     "goose": "Goose",
+    "faun": "Faun",
     "dew": "Dewdrop",
     "dew_cc": "Dewdrop C",
 }
+FAUN_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64"}
 REPORT_MD_BY_TARGET = {
     "x86_64": "RESULTS.md",
     "aarch64": "RESULTS_AARCH64.md",
@@ -182,6 +185,30 @@ SUITES = [
         "id": "12_math_sim",
         "paired": ["bigint_mul", "game_of_life", "sparse_spmv", "bloom_filter"],
         "title": "Multi-Precision Math, Cellular Automata, Sparse Linear Algebra & Bloom Filters",
+        "dew_stdlib": ["stdlib/swar.dew", "stdlib/buffers.dew"],
+    },
+    {
+        "id": "13_automata_sat",
+        "paired": ["aho_corasick", "suffix_array", "regex_nfa", "sat_dpll"],
+        "title": "Automata, Suffix Arrays, Regex NFA & 3-SAT",
+        "dew_stdlib": ["stdlib/swar.dew", "stdlib/buffers.dew"],
+    },
+    {
+        "id": "14_image_halide",
+        "paired": ["bilateral_grid", "camera_pipe", "nl_means", "jacobi_2d"],
+        "title": "Halide Image Pipelines & 2D Stencils",
+        "dew_stdlib": ["stdlib/swar.dew", "stdlib/buffers.dew"],
+    },
+    {
+        "id": "15_crypto_combinatorics",
+        "paired": ["blake3", "bedcov", "gorilla", "fannkuch_redux"],
+        "title": "BLAKE3, Interval Trees, Gorilla Compression & Combinatorics",
+        "dew_stdlib": ["stdlib/swar.dew", "stdlib/buffers.dew"],
+    },
+    {
+        "id": "16_runtime_dispatch",
+        "paired": ["richards", "havlak", "conjugate_gradient", "factor_rho"],
+        "title": "Schedulers, Loop Nesting, Conjugate Gradient & Factorization",
         "dew_stdlib": ["stdlib/swar.dew", "stdlib/buffers.dew"],
     },
 ]
@@ -344,6 +371,22 @@ def build_goose(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int
         rc, out_txt, err, ms = run_cmd(cmd)
     if rc != 0:
         raise RuntimeError(f"Goose build failed for {suite_id} ({target}):\n{out_txt}\n{err}")
+    return out, ms, out.stat().st_size
+
+
+def build_faun(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
+    if target not in FAUN_SUPPORTED_TARGETS:
+        raise RuntimeError(f"Faun does not support target {target!r} (supported: {sorted(FAUN_SUPPORTED_TARGETS)})")
+    src = BENCH_DIR / "faun" / f"{suite_id}.fn"
+    out = (BUILD_DIR / target / "faun" / suite_id) if target != "x86_64" else (BUILD_DIR / "faun" / suite_id)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if target == "macos-aarch64":
+        cmd = [FAUN, "build", "--target=aarch64-macos", str(src), "-o", str(out)]
+    else:
+        cmd = [FAUN, "build", "--target=x86_64-linux", "--level=x86-64-v3", str(src), "-o", str(out)]
+    rc, out_txt, err, ms = run_cmd(cmd)
+    if rc != 0:
+        raise RuntimeError(f"Faun build failed for {suite_id} ({target}):\n{out_txt}\n{err}")
     return out, ms, out.stat().st_size
 
 
@@ -523,6 +566,7 @@ def generate_markdown(data: dict) -> str:
             "rust": f"**Rust**: `{data['meta']['rust_version']}` (`--edition=2021 -C opt-level=3 -C lto=fat -C codegen-units=1`, native aarch64-apple-darwin)",
             "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -target aarch64-macos -OReleaseFast -lc`)",
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2` via `zig cc -target aarch64-macos`, upstream release)",
+            "faun": f"**Faun**: `{data['meta'].get('faun_version', 'unknown')}` (`faun build --target=aarch64-macos`)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=macos` (128-bit NEON, Mach-O arm64 `-nostdlib -lSystem`)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=macos` (direct-to-SSA C99 + pure-Dew libc, Mach-O arm64 `-nostdlib -lSystem`)",
         }
@@ -532,6 +576,7 @@ def generate_markdown(data: dict) -> str:
             "rust": f"**Rust**: `{data['meta']['rust_version']}` (`--target aarch64-unknown-linux-musl -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-feature=+crt-static`)",
             "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -target aarch64-linux-musl -OReleaseFast`)",
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2` via `zig cc -target aarch64-linux-musl`, upstream release)",
+            "faun": f"**Faun**: `{data['meta'].get('faun_version', 'unknown')}` (unsupported on Linux aarch64)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=linux` (128-bit NEON, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -541,6 +586,7 @@ def generate_markdown(data: dict) -> str:
             "rust": f"**Rust**: `{data['meta']['rust_version']}` (`--target riscv64gc-unknown-linux-musl -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-feature=+crt-static`)",
             "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -target riscv64-linux-musl -OReleaseFast`)",
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2` via `zig cc -target riscv64-linux-musl`, upstream release)",
+            "faun": f"**Faun**: `{data['meta'].get('faun_version', 'unknown')}` (unsupported on riscv64)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=riscv64 --os=linux` (RV64GC, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=riscv64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -550,6 +596,7 @@ def generate_markdown(data: dict) -> str:
             "rust": f"**Rust**: `{data['meta']['rust_version']}` (`-C opt-level=3 -C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1`)",
             "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -OReleaseFast -mcpu=x86_64_v3`)",
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2`, upstream release)",
+            "faun": f"**Faun**: `{data['meta'].get('faun_version', 'unknown')}` (`faun build --target=x86_64-linux --level=x86-64-v3`)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=x86_64` (x86-64-v3, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=x86_64 --os=linux` (C99 + `<immintrin.h>` AVX2/FMA direct-to-SSA + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -583,7 +630,7 @@ def generate_markdown(data: dict) -> str:
                       "A ratio below 1 means Dew was faster. Each case has equal weight in the geometric mean.", "",
                       "| Competitor | Cases | Dew / competitor | Dew wins |",
                       "| --- | ---: | ---: | ---: |"])
-        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("dew_cc", "Dewdrop C (`dew cc`)")):
+        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("faun", "Faun"), ("dew_cc", "Dewdrop C (`dew cc`)")):
             if lang in langs and order:
                 ratios = []
                 for key in order:
@@ -662,8 +709,8 @@ def generate_markdown(data: dict) -> str:
             "",
             f"## {suite['title']} (`{sid}`)",
             "",
-            "| Benchmark | Variant | C | Rust | Zig | Goose | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Dew C |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Benchmark | Variant | C | Rust | Zig | Goose | Faun | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Dew C |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
         for _, name, variant in suite_keys:
             row = table[(sid, name, variant)]
@@ -671,12 +718,14 @@ def generate_markdown(data: dict) -> str:
             r_ns = row.get("rust", {}).get("median_ns", 0)
             z_ns = row.get("zig", {}).get("median_ns", 0)
             g_ns = row.get("goose", {}).get("median_ns", 0)
+            f_ns = row.get("faun", {}).get("median_ns", 0)
             d_ns = row.get("dew", {}).get("median_ns", 0)
             dc_ns = row.get("dew_cc", {}).get("median_ns", 0)
             dc = f"{d_ns / c_ns:.2f}x" if c_ns and d_ns else "—"
             dr = f"{d_ns / r_ns:.2f}x" if r_ns and d_ns else "—"
             dz = f"{d_ns / z_ns:.2f}x" if z_ns and d_ns else "—"
             dg = f"{d_ns / g_ns:.2f}x" if g_ns and d_ns else "—"
+            df = f"{d_ns / f_ns:.2f}x" if f_ns and d_ns else "—"
             ddc = f"{d_ns / dc_ns:.2f}x" if dc_ns and d_ns else "—"
             lines.append(
                 f"| `{name}` | `{variant}` | "
@@ -684,8 +733,9 @@ def generate_markdown(data: dict) -> str:
                 f"{fmt_time(r_ns) if r_ns else '—'} | "
                 f"{fmt_time(z_ns) if z_ns else '—'} | "
                 f"{fmt_time(g_ns) if g_ns else '—'} | "
+                f"{fmt_time(f_ns) if f_ns else '—'} | "
                 f"{fmt_time(d_ns) if d_ns else '—'} | "
-                f"{fmt_time(dc_ns) if dc_ns else '—'} | {dc} | {dr} | {dz} | {dg} | {ddc} |"
+                f"{fmt_time(dc_ns) if dc_ns else '—'} | {dc} | {dr} | {dz} | {dg} | {df} | {ddc} |"
             )
 
     # Checksum status
@@ -764,8 +814,8 @@ def generate_html_report(data: dict) -> str:
 </div>
 <script>
 const DATA = {payload};
-const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
-const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', dew: 'Dew', dew_cc: 'Dew C' }};
+const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
+const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', dew: 'Dew', dew_cc: 'Dew C' }};
 const LANGS = DATA.meta.languages;
 
 function geomean(arr) {{
@@ -1070,7 +1120,7 @@ def run_remote_macos_suites(
         'if [ -x "$RUSTC_BIN" ]; then echo "REMOTE_RUST $("$RUSTC_BIN" --version | head -n 1)"; fi',
         'mkdir -p rust',
     ]
-    for lang in ("c", "zig", "goose"):
+    for lang in ("c", "zig", "goose", "faun"):
         if lang in selected_langs:
             build_lines.append(f'chmod +x {lang}/*')
 
@@ -1206,9 +1256,13 @@ def main():
         run_prefix = [taskset, "--cpu-list", str(args.cpu)]
 
     selected_suites = [s for s in SUITES if not args.suite or s["id"] in args.suite]
-    selected_langs = list(dict.fromkeys(args.lang or ALL_LANGS))
+    if args.lang:
+        selected_langs = list(dict.fromkeys(args.lang))
+    else:
+        selected_langs = [l for l in ALL_LANGS if l != "faun" or args.target in FAUN_SUPPORTED_TARGETS]
 
     goose_version = get_tool_version([GOOSE, "--version"])
+    faun_version = get_tool_version([FAUN, "--version"]) if "faun" in selected_langs else "unknown"
     if "goose" in selected_langs:
         with (ROOT / ".mise.toml").open("rb") as config:
             release = tomllib.load(config).get("tools", {}).get("github:aardappel/goose")
@@ -1226,6 +1280,7 @@ def main():
             "rust_version": get_tool_version([RUSTC, "--version"]),
             "zig_version": get_tool_version([ZIG, "version"]),
             "goose_version": goose_version,
+            "faun_version": faun_version,
             "languages": selected_langs,
             "suites": selected_suites,
         },
@@ -1254,6 +1309,8 @@ def main():
                     exe, ms, sz = build_zig(sid, args.target)
                 elif lang == "goose":
                     exe, ms, sz = build_goose(sid, args.target)
+                elif lang == "faun":
+                    exe, ms, sz = build_faun(sid, args.target)
                 elif lang == "dew_cc":
                     exe, ms, sz = build_dew_cc(sid, args.target)
                 else:
