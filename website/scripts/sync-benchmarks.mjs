@@ -1,0 +1,834 @@
+#!/usr/bin/env node
+/**
+ * Automatically collect all Dewdrop benchmark results and repo self-verification
+ * stats into `website/src/data/benchmarks.ts` before Astro `dev`, `check`, or `build`.
+ *
+ * Works both locally (using exact `build/benchmarks/*.json` when present) and in
+ * clean checkouts / CI (parsing the committed `benchmarks/RESULTS*.md`,
+ * `benchmarks/cli/RESULTS.md`, `benchmarks/formal/RESULTS.md`, and `benchmarks/meta.json`).
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const websiteRoot = path.resolve(__dirname, '..');
+const repoRoot = path.resolve(websiteRoot, '..');
+const benchDir = path.join(repoRoot, 'benchmarks');
+const buildBenchDir = path.join(repoRoot, 'build', 'benchmarks');
+const outTs = path.join(websiteRoot, 'src', 'data', 'benchmarks.ts');
+
+const ALL_LANGS = ['dew', 'dew_cc', 'c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra'];
+
+const HEADER_TO_LANG = {
+  'c': 'c',
+  'rust': 'rust',
+  'zig': 'zig',
+  'goose': 'goose',
+  'faun': 'faun',
+  'blood': 'blood',
+  'ultralang': 'ultra',
+  'dewdrop': 'dew',
+  'dewdrop c': 'dew_cc',
+};
+
+const SHORT_SUITE_NAMES = {
+  '01_float_sci': 'Float & Sci',
+  '02_int_crypto': 'Int & Crypto',
+  '03_parsing_codecs': 'Parsing & SIMD',
+  '04_sorting_search': 'Sort & Search',
+  '05_graphs': 'Graphs',
+  '06_stdlib_collections': 'Stdlib & Structs',
+  '07_numerical_linalg': 'Linear Algebra',
+  '08_codecs_hashing': 'Hashing & UTF-8',
+  '09_dp_search': 'DP & Search',
+  '10_text_encoding': 'Codecs & Routing',
+  '11_geometry_spatial': 'Geometry & Raster',
+  '12_math_sim': 'BigInt & SpMV',
+  '13_automata_sat': 'Automata & SAT',
+  '14_image_halide': 'Image & Stencils',
+  '15_crypto_combinatorics': 'BLAKE3 & Trees',
+  '16_runtime_dispatch': 'Dispatch & CG',
+};
+
+function geomean(vals) {
+  const pos = vals.filter((v) => v != null && Number.isFinite(v) && v > 0);
+  if (pos.length === 0) return null;
+  const meanLog = pos.reduce((acc, v) => acc + Math.log(v), 0) / pos.length;
+  return Number(Math.exp(meanLog).toFixed(4));
+}
+
+function median(vals) {
+  const nums = vals.filter((v) => v != null && Number.isFinite(v)).sort((a, b) => a - b);
+  if (nums.length === 0) return null;
+  const mid = Math.floor(nums.length / 2);
+  const val = nums.length % 2 === 1 ? nums[mid] : (nums[mid - 1] + nums[mid]) / 2;
+  return Number(val.toFixed(1));
+}
+
+function parseTimeToNs(text) {
+  const s = text.trim();
+  if (!s || s === '—' || s === '-' || s === 'N/A') return null;
+  const m = s.match(/^([0-9]+(?:\.[0-9]+)?)\s*(ns|us|µs|ms|s)$/i);
+  if (!m) return null;
+  const v = parseFloat(m[1]);
+  const unit = m[2].toLowerCase();
+  if (unit === 'ns') return Math.round(v);
+  if (unit === 'us' || unit === 'µs') return Math.round(v * 1e3);
+  if (unit === 'ms') return Math.round(v * 1e6);
+  if (unit === 's') return Math.round(v * 1e9);
+  return null;
+}
+
+function splitMdRow(line) {
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((c) => c.trim());
+}
+
+function emptyLangRecord(fill = null) {
+  const out = {};
+  for (const l of ALL_LANGS) out[l] = fill;
+  return out;
+}
+
+const MARKDOWN_ONLY = process.argv.includes('--markdown-only');
+
+function loadJsonIfFresh(jsonPath, mdPath) {
+  if (MARKDOWN_ONLY || !fs.existsSync(jsonPath)) return null;
+  if (fs.existsSync(mdPath)) {
+    const jMtime = fs.statSync(jsonPath).mtimeMs;
+    const mMtime = fs.statSync(mdPath).mtimeMs;
+    if (mMtime - jMtime > 5000) return null;
+  }
+  try {
+    return JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function buildDatasetFromJson(raw, opts) {
+  const metaLangs = new Set(raw.meta.languages);
+  const suitesMeta = raw.meta.suites;
+  const builds = raw.builds || {};
+  const runs = raw.runs || {};
+
+  const suitesOut = [];
+  const allRatios = Object.fromEntries(ALL_LANGS.map((l) => [l, []]));
+  const idioRatios = Object.fromEntries(ALL_LANGS.map((l) => [l, []]));
+  const optRatios = Object.fromEntries(ALL_LANGS.map((l) => [l, []]));
+  let totalCases = 0;
+  let idioCases = 0;
+  let optCases = 0;
+
+  for (const sm of suitesMeta) {
+    const sid = sm.id;
+    const cRows = (runs.c && runs.c[sid]) || [];
+    const langMaps = {};
+    for (const l of ALL_LANGS) {
+      langMaps[l] = new Map();
+      if (metaLangs.has(l) && runs[l] && runs[l][sid]) {
+        for (const r of runs[l][sid]) {
+          langMaps[l].set(`${r.name}\0${r.variant}`, r);
+        }
+      }
+    }
+
+    const casesOut = [];
+    const sAll = Object.fromEntries(ALL_LANGS.map((l) => [l, []]));
+    const sIdio = Object.fromEntries(ALL_LANGS.map((l) => [l, []]));
+    const sOpt = Object.fromEntries(ALL_LANGS.map((l) => [l, []]));
+
+    for (const crow of cRows) {
+      const key = `${crow.name}\0${crow.variant}`;
+      const cNs = Number(crow.median_ns);
+      totalCases += 1;
+      const isOpt = crow.variant === 'optimized';
+      if (isOpt) optCases += 1;
+      else idioCases += 1;
+
+      const nsMap = emptyLangRecord(null);
+      const ratioMap = emptyLangRecord(null);
+      for (const l of ALL_LANGS) {
+        const row = langMaps[l].get(key);
+        if (!row || !row.median_ns) continue;
+        const vNs = Math.round(Number(row.median_ns));
+        const r = cNs > 0 ? Number((vNs / cNs).toFixed(4)) : null;
+        nsMap[l] = vNs;
+        ratioMap[l] = r;
+        if (r != null) {
+          sAll[l].push(r);
+          allRatios[l].push(r);
+          if (isOpt) {
+            sOpt[l].push(r);
+            optRatios[l].push(r);
+          } else {
+            sIdio[l].push(r);
+            idioRatios[l].push(r);
+          }
+        }
+      }
+
+      casesOut.push({
+        name: crow.name,
+        variant: crow.variant,
+        ns: nsMap,
+        ratios: ratioMap,
+      });
+    }
+
+    const scopeGm = (bucket) => {
+      if (bucket.c.length === 0) return null;
+      const rec = {};
+      for (const l of ALL_LANGS) rec[l] = geomean(bucket[l]);
+      return rec;
+    };
+
+    const buildMsMap = emptyLangRecord(null);
+    const binKiBMap = emptyLangRecord(null);
+    for (const l of ALL_LANGS) {
+      const b = builds[l] && builds[l][sid];
+      if (b) {
+        buildMsMap[l] = Number(Number(b.compile_ms).toFixed(1));
+        binKiBMap[l] = Number((Number(b.binary_bytes) / 1024).toFixed(1));
+      }
+    }
+
+    suitesOut.push({
+      id: sid,
+      name: SHORT_SUITE_NAMES[sid] || sm.title,
+      cases: casesOut,
+      geomean: {
+        all: scopeGm(sAll),
+        idiomatic: scopeGm(sIdio),
+        optimized: scopeGm(sOpt),
+      },
+      buildMs: buildMsMap,
+      binKiB: binKiBMap,
+    });
+  }
+
+  return finalizeDataset(suitesOut, allRatios, idioRatios, optRatios, totalCases, idioCases, optCases, opts);
+}
+
+function buildDatasetFromMarkdown(mdPath, opts) {
+  const lines = fs.readFileSync(mdPath, 'utf8').split(/\r?\n/);
+  const buildMsBySuite = new Map();
+  const binKiBBySuite = new Map();
+  const suitesOut = [];
+  const allRatios = Object.fromEntries(ALL_LANGS.map((l) => [l, []]));
+  const idioRatios = Object.fromEntries(ALL_LANGS.map((l) => [l, []]));
+  const optRatios = Object.fromEntries(ALL_LANGS.map((l) => [l, []]));
+  let totalCases = 0;
+  let idioCases = 0;
+  let optCases = 0;
+
+  let section = '';
+  let curSuiteId = null;
+  let curSuiteTitle = null;
+  let tableLangCols = [];
+  let buildLangCols = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('## ')) {
+      const mSuite = line.match(/^##\s+(.+?)\s+\(`([^`]+)`\)\s*$/);
+      if (mSuite) {
+        section = 'suite';
+        curSuiteTitle = mSuite[1];
+        curSuiteId = mSuite[2];
+        tableLangCols = [];
+        suitesOut.push({
+          id: curSuiteId,
+          name: SHORT_SUITE_NAMES[curSuiteId] || curSuiteTitle,
+          cases: [],
+          _all: Object.fromEntries(ALL_LANGS.map((l) => [l, []])),
+          _idio: Object.fromEntries(ALL_LANGS.map((l) => [l, []])),
+          _opt: Object.fromEntries(ALL_LANGS.map((l) => [l, []])),
+        });
+      } else if (line.startsWith('## Build Speed')) {
+        section = 'build';
+        buildLangCols = [];
+      } else {
+        section = 'other';
+      }
+      continue;
+    }
+
+    if (!line.startsWith('|')) continue;
+    const cols = splitMdRow(line);
+    if (cols.every((c) => /^:?-+:?$/.test(c))) continue;
+
+    if (section === 'build') {
+      if (cols[0] === 'Suite') {
+        buildLangCols = cols.slice(1).map((h) => {
+          const clean = h.replace(/\s*Build\s*\/\s*Size\s*$/i, '').trim().toLowerCase();
+          return HEADER_TO_LANG[clean] || null;
+        });
+        continue;
+      }
+      const sid = cols[0].replace(/`/g, '');
+      const bm = emptyLangRecord(null);
+      const bk = emptyLangRecord(null);
+      buildLangCols.forEach((lang, idx) => {
+        if (!lang) return;
+        const cell = cols[idx + 1] || '';
+        const m = cell.match(/([0-9]+(?:\.[0-9]+)?)\s*ms\s*\/\s*([0-9]+(?:\.[0-9]+)?)\s*KiB/i);
+        if (m) {
+          bm[lang] = Number(parseFloat(m[1]).toFixed(1));
+          bk[lang] = Number(parseFloat(m[2]).toFixed(1));
+        }
+      });
+      buildMsBySuite.set(sid, bm);
+      binKiBBySuite.set(sid, bk);
+    } else if (section === 'suite' && curSuiteId) {
+      if (cols[0] === 'Benchmark') {
+        tableLangCols = cols.slice(2).map((h) => HEADER_TO_LANG[h.trim().toLowerCase()] || null);
+        continue;
+      }
+      const suite = suitesOut[suitesOut.length - 1];
+      const name = cols[0].replace(/`/g, '');
+      const variant = cols[1].replace(/`/g, '');
+      const nsMap = emptyLangRecord(null);
+      tableLangCols.forEach((lang, idx) => {
+        if (!lang) return;
+        nsMap[lang] = parseTimeToNs(cols[idx + 2] || '');
+      });
+      const cNs = nsMap.c;
+      totalCases += 1;
+      const isOpt = variant === 'optimized';
+      if (isOpt) optCases += 1;
+      else idioCases += 1;
+
+      const ratioMap = emptyLangRecord(null);
+      for (const l of ALL_LANGS) {
+        if (nsMap[l] != null && cNs != null && cNs > 0) {
+          const r = Number((nsMap[l] / cNs).toFixed(4));
+          ratioMap[l] = r;
+          suite._all[l].push(r);
+          allRatios[l].push(r);
+          if (isOpt) {
+            suite._opt[l].push(r);
+            optRatios[l].push(r);
+          } else {
+            suite._idio[l].push(r);
+            idioRatios[l].push(r);
+          }
+        }
+      }
+      suite.cases.push({ name, variant, ns: nsMap, ratios: ratioMap });
+    }
+  }
+
+  const finalSuites = suitesOut.map((s) => {
+    const scopeGm = (bucket) => {
+      if (bucket.c.length === 0) return null;
+      const rec = {};
+      for (const l of ALL_LANGS) rec[l] = geomean(bucket[l]);
+      return rec;
+    };
+    return {
+      id: s.id,
+      name: s.name,
+      cases: s.cases,
+      geomean: {
+        all: scopeGm(s._all),
+        idiomatic: scopeGm(s._idio),
+        optimized: scopeGm(s._opt),
+      },
+      buildMs: buildMsBySuite.get(s.id) || emptyLangRecord(null),
+      binKiB: binKiBBySuite.get(s.id) || emptyLangRecord(null),
+    };
+  });
+
+  return finalizeDataset(finalSuites, allRatios, idioRatios, optRatios, totalCases, idioCases, optCases, opts);
+}
+
+function finalizeDataset(suitesOut, allRatios, idioRatios, optRatios, totalCases, idioCases, optCases, opts) {
+  const medCompile = emptyLangRecord(null);
+  const medBin = emptyLangRecord(null);
+  for (const l of ALL_LANGS) {
+    if (opts.compileMsOverrides && opts.compileMsOverrides[l] != null) {
+      medCompile[l] = opts.compileMsOverrides[l];
+    } else {
+      medCompile[l] = median(suitesOut.map((s) => s.buildMs[l]));
+    }
+    medBin[l] = median(suitesOut.map((s) => (s.binKiB[l] > 0 ? s.binKiB[l] : null)));
+  }
+
+  const buildSummary = {
+    medianCompileMs: medCompile,
+    medianBinKiB: medBin,
+    selfHost: opts.selfHostStats,
+  };
+  if (opts.peakRss) {
+    buildSummary.peakRssMiB = opts.peakRss;
+  }
+
+  const summary = { all: {}, idiomatic: {}, optimized: {} };
+  for (const l of ALL_LANGS) {
+    summary.all[l] = geomean(allRatios[l]);
+    summary.idiomatic[l] = geomean(idioRatios[l]);
+    summary.optimized[l] = geomean(optRatios[l]);
+  }
+
+  return {
+    cpu: opts.cpuLabel,
+    resultsFile: opts.resultsFile,
+    totalCases,
+    idiomaticCases: idioCases,
+    optimizedCases: optCases,
+    unsupportedLangs: opts.unsupportedLangs,
+    notes: opts.notes,
+    summary,
+    buildSummary,
+    suites: suitesOut,
+  };
+}
+
+function loadTargetDataset(jsonName, mdName, opts) {
+  const jsonPath = path.join(buildBenchDir, jsonName);
+  const mdPath = path.join(benchDir, mdName);
+  const raw = loadJsonIfFresh(jsonPath, mdPath);
+  if (raw) {
+    return buildDatasetFromJson(raw, opts);
+  }
+  if (!fs.existsSync(mdPath)) {
+    throw new Error(`Missing benchmark report: ${mdPath}`);
+  }
+  return buildDatasetFromMarkdown(mdPath, opts);
+}
+
+function parseMsCell(text) {
+  const s = text.trim();
+  if (!s || s === '—' || s === '-') return null;
+  const m = s.match(/([0-9]+(?:\.[0-9]+)?)\s*ms/i);
+  return m ? Number(parseFloat(m[1]).toFixed(2)) : null;
+}
+
+function loadCliSummary(meta) {
+  const jsonPath = path.join(buildBenchDir, 'cli', 'cli_results.json');
+  const mdPath = path.join(benchDir, 'cli', 'RESULTS.md');
+  const raw = loadJsonIfFresh(jsonPath, mdPath);
+  const rows = [];
+  let corpus = 'cli-suite-corpus-v3';
+  let runs = 7;
+  let cpu = 4;
+  let totalBuildMs = meta.cliTotalBuildMs ?? 335.0;
+
+  if (raw) {
+    corpus = raw.corpus || corpus;
+    runs = raw.runs || runs;
+    cpu = raw.cpu ?? cpu;
+    if (raw.dew_builds) {
+      totalBuildMs = Number(
+        Object.values(raw.dew_builds)
+          .reduce((acc, v) => acc + Number(v.compile_ms || 0), 0)
+          .toFixed(1),
+      );
+    }
+    for (const w of raw.workloads || []) {
+      const tm = w.timings || {};
+      const names = Object.keys(w.parity || {});
+      const ref = names.find((n) => !n.startsWith('dw') && !n.startsWith('b') && !n.startsWith('ultra')) || null;
+      const dw = names.find((n) => n.startsWith('dw')) || null;
+      const bl = names.find((n) => n.startsWith('b')) || null;
+      const ul = names.find((n) => n.startsWith('ultra')) || null;
+      rows.push({
+        tool: w.tool,
+        id: w.id,
+        rivalName: ref,
+        rivalMs: ref && tm[ref] ? tm[ref].median_ms : null,
+        dewName: dw,
+        dewMs: dw && tm[dw] ? tm[dw].median_ms : null,
+        bloodName: bl,
+        bloodMs: bl && tm[bl] ? tm[bl].median_ms : null,
+        ultraName: ul,
+        ultraMs: ul && tm[ul] ? tm[ul].median_ms : null,
+      });
+    }
+  } else if (fs.existsSync(mdPath)) {
+    const lines = fs.readFileSync(mdPath, 'utf8').split(/\r?\n/);
+    for (const line of lines) {
+      const mCorp = line.match(/Corpus:\s*`([^`]+)`.*Runs:\s*`(\d+)`.*CPU\s*`(\d+)`/);
+      if (mCorp) {
+        corpus = mCorp[1];
+        runs = parseInt(mCorp[2], 10);
+        cpu = parseInt(mCorp[3], 10);
+      }
+      const mBuild = line.match(/Total Dewdrop build:\s*`([0-9.]+)\s*ms`/i);
+      if (mBuild) totalBuildMs = Number(parseFloat(mBuild[1]).toFixed(1));
+      if (!line.startsWith('|')) continue;
+      const cols = splitMdRow(line);
+      if (cols[0] === 'Lane' || cols.every((c) => /^:?-+:?$/.test(c))) continue;
+      const tool = cols[0].replace(/`/g, '');
+      const id = cols[1].replace(/`/g, '');
+      const mRival = (cols[2] || '').match(/([0-9.]+)\s*ms\s*\(([^)]+)\)/);
+      const rivalMs = mRival ? Number(parseFloat(mRival[1]).toFixed(2)) : null;
+      const rivalName = mRival && mRival[2] !== '—' ? mRival[2].trim() : null;
+      rows.push({
+        tool,
+        id,
+        rivalName,
+        rivalMs,
+        dewName: `dw${tool}`,
+        dewMs: parseMsCell(cols[3] || ''),
+        bloodName: `b${tool}`,
+        bloodMs: parseMsCell(cols[4] || ''),
+        ultraName: parseMsCell(cols[5] || '') != null ? `ultra${tool}` : null,
+        ultraMs: parseMsCell(cols[5] || ''),
+      });
+    }
+  } else {
+    return null;
+  }
+
+  const ratiosRival = [];
+  const ratiosBlood = [];
+  let dewBeatsRival = 0;
+  let rivalTotal = 0;
+  let dewBeatsBlood = 0;
+  let bloodTotal = 0;
+  for (const r of rows) {
+    if (r.dewMs && r.rivalMs) {
+      rivalTotal += 1;
+      ratiosRival.push(r.dewMs / r.rivalMs);
+      if (r.dewMs < r.rivalMs) dewBeatsRival += 1;
+    }
+    if (r.dewMs && r.bloodMs) {
+      bloodTotal += 1;
+      ratiosBlood.push(r.dewMs / r.bloodMs);
+      if (r.dewMs < r.bloodMs) dewBeatsBlood += 1;
+    }
+  }
+
+  return {
+    corpus,
+    runs,
+    cpu,
+    totalWorkloads: rows.length,
+    totalBuildMs,
+    dewVsRivalGeomean: geomean(ratiosRival),
+    dewBeatsRival,
+    rivalTotal,
+    dewVsBloodGeomean: geomean(ratiosBlood),
+    dewBeatsBlood,
+    bloodTotal,
+    workloads: rows,
+  };
+}
+
+function loadFormalSummary(meta) {
+  const mdPath = path.join(benchDir, 'formal', 'RESULTS.md');
+  const ratios = {};
+  const medians = { dew: [], cbmc: [], lean: [], verus: [], dafny: [] };
+  const rssVals = { dew: [], cbmc: [], lean: [], verus: [], dafny: [] };
+
+  if (fs.existsSync(mdPath)) {
+    const lines = fs.readFileSync(mdPath, 'utf8').split(/\r?\n/);
+    let inRatioTable = false;
+    let inLatTable = false;
+    for (const line of lines) {
+      if (line.startsWith('## Verification Latency')) {
+        inLatTable = true;
+        inRatioTable = false;
+        continue;
+      }
+      if (line.startsWith('## Geometric-Mean')) {
+        inRatioTable = true;
+        inLatTable = false;
+        continue;
+      }
+      if (line.startsWith('## ')) {
+        inLatTable = false;
+        inRatioTable = false;
+        continue;
+      }
+      if (!line.startsWith('|')) continue;
+      const cols = splitMdRow(line);
+      if (cols.every((c) => /^:?-+:?$/.test(c))) continue;
+      if (inLatTable && cols[0] !== 'Benchmark') {
+        const parseCell = (c) => {
+          const m = c.match(/\*\*([0-9.]+)\s*ms\*\*\s*\(([0-9.]+)\s*MiB\)/);
+          return m ? [parseFloat(m[1]), parseFloat(m[2])] : null;
+        };
+        const mapCols = [
+          ['dew', cols[2]],
+          ['dafny', cols[4]],
+          ['verus', cols[5]],
+          ['lean', cols[6]],
+          ['cbmc', cols[7]],
+        ];
+        for (const [k, cell] of mapCols) {
+          const p = parseCell(cell || '');
+          if (p) {
+            medians[k].push(p[0]);
+            rssVals[k].push(p[1]);
+          }
+        }
+      } else if (inRatioTable && cols[0] !== 'Verifier') {
+        const m = (cols[1] || '').match(/([0-9.]+)x/i);
+        if (m) ratios[cols[0]] = parseFloat(m[1]);
+      }
+    }
+  }
+
+  const maxRatio = Math.max(1, ...Object.values(ratios));
+  const logPct = (r) => Math.max(4, Math.min(100, Math.round((Math.log(Math.max(1, r)) / Math.log(maxRatio)) * 96 + 4)));
+  const fmtDetail = (k, fallback) => {
+    const m = median(medians[k]);
+    const r = median(rssVals[k]);
+    if (m == null || r == null) return fallback;
+    const msStr = m < 10 ? `~${m.toFixed(1)} ms` : `${Math.round(m)} ms`;
+    const rssStr = r < 10 ? `${r.toFixed(1)} MiB` : `${Math.round(r)} MiB`;
+    return `${msStr} · ${rssStr}`;
+  };
+
+  const rows = [
+    { name: 'Dewdrop', ratio: '1.0×', detail: fmtDetail('dew', '~1.2 ms · 2.5 MiB'), pct: 4, highlight: true },
+    { name: 'CBMC (C)', ratio: `${(ratios['CBMC (C)'] ?? 25.8).toFixed(1)}× slower`, detail: fmtDetail('cbmc', '33 ms · 23 MiB'), pct: logPct(ratios['CBMC (C)'] ?? 25.8), highlight: false },
+    { name: 'Lean 4', ratio: `${(ratios['Lean 4'] ?? 108.0).toFixed(1)}× slower`, detail: fmtDetail('lean', '139 ms · 330 MiB'), pct: logPct(ratios['Lean 4'] ?? 108.0), highlight: false },
+    { name: 'Verus (Rust)', ratio: `${(ratios['Verus (Rust)'] ?? 327.3).toFixed(1)}× slower`, detail: fmtDetail('verus', '506 ms · 335 MiB'), pct: logPct(ratios['Verus (Rust)'] ?? 327.3), highlight: false },
+    { name: 'Dafny', ratio: `${(ratios['Dafny'] ?? 430.3).toFixed(1)}× slower`, detail: fmtDetail('dafny', '668 ms · 96 MiB'), pct: 100, highlight: false },
+  ];
+
+  return {
+    rows,
+    scaleSummary: meta.formalScaleSummary || 'Full 100-file compiler checked in 2.96 s · 33.6 MiB RAM',
+  };
+}
+
+function countDewFiles(dir) {
+  let count = 0;
+  if (!fs.existsSync(dir)) return 0;
+  const stack = [dir];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) stack.push(full);
+      else if (ent.isFile() && ent.name.endsWith('.dew')) count += 1;
+    }
+  }
+  return count;
+}
+
+function loadSelfVerifyStats() {
+  const shSrc = path.join(repoRoot, 'self_host', 'sources.txt');
+  const shCount = fs.existsSync(shSrc)
+    ? fs.readFileSync(shSrc, 'utf8').split(/\r?\n/).filter((l) => l.trim()).length
+    : countDewFiles(path.join(repoRoot, 'self_host'));
+  const rtCount = countDewFiles(path.join(repoRoot, 'runtime'));
+  const stdCount = countDewFiles(path.join(repoRoot, 'stdlib'));
+  const toolCount = countDewFiles(path.join(repoRoot, 'tooling'));
+  const dbgCount = countDewFiles(path.join(repoRoot, 'dewbug'));
+  const scrCount = countDewFiles(path.join(repoRoot, 'scripts', 'dew'));
+
+  const layers = [
+    { layer: 'self_host/', files: `${shCount} / ${shCount}`, scope: 'Dew and C99 compiler and proof checker' },
+    { layer: 'runtime/', files: `${rtCount} / ${rtCount}`, scope: 'Checked runtime, memory regions, I/O, and networking' },
+    { layer: 'stdlib/', files: `${stdCount} / ${stdCount}`, scope: 'Standard library, proof stdlib, and bundled C library modules' },
+    { layer: 'tooling/', files: `${toolCount} / ${toolCount}`, scope: 'CLI, linker, formatter, test runner, and language server' },
+    { layer: 'dewbug/', files: `${dbgCount} / ${dbgCount}`, scope: 'Native debugger and DAP adapter' },
+    { layer: 'scripts/dew/', files: `${scrCount} / ${scrCount}`, scope: 'Compiler and backend verification runners' },
+  ];
+
+  return {
+    totalFiles: shCount + rtCount + stdCount + toolCount + dbgCount + scrCount,
+    selfHostFiles: shCount,
+    layers,
+  };
+}
+
+function main() {
+  const metaPath = path.join(benchDir, 'meta.json');
+  const meta = fs.existsSync(metaPath) ? JSON.parse(fs.readFileSync(metaPath, 'utf8')) : {};
+  const selfHostStats = meta.selfHostStats || [
+    { target: 'x86_64 rel', time: '1579.6 ms', rss: '26.9 MiB' },
+    { target: 'x86_64 dbg', time: '593.5 ms', rss: '22.4 MiB' },
+    { target: 'aarch64', time: '1434.5 ms', rss: '26.5 MiB' },
+    { target: 'riscv64', time: '1516.1 ms', rss: '28.4 MiB' },
+    { target: 'wasm32', time: '1400.2 ms', rss: '22.7 MiB' },
+  ];
+
+  const x86 = loadTargetDataset('results.json', 'RESULTS.md', {
+    cpuLabel: 'Ryzen 7 8845HS (Linux x86-64)',
+    resultsFile: 'RESULTS.md',
+    unsupportedLangs: {},
+    notes: [
+      'x86-64-v3 (AVX2/FMA) across all compilers; Blood cold compile time measured with isolated cache',
+      'UltraLang v0.83.0 uses software IEEE-754 floats (std/float64)',
+    ],
+    peakRss: meta.x86PeakRssMiB || null,
+    compileMsOverrides: meta.x86ColdCompileMsOverrides || { blood: 437.2 },
+    selfHostStats,
+  });
+
+  const m1 = loadTargetDataset('results_macos_aarch64.json', 'RESULTS_MACOS_AARCH64.md', {
+    cpuLabel: 'Apple M1 (macOS arm64)',
+    resultsFile: 'RESULTS_MACOS_AARCH64.md',
+    unsupportedLangs: {},
+    notes: [
+      'Apple M1 native arm64 (128-bit NEON across C, Rust, Zig, Goose, Dewdrop, Dewdrop C, Blood)',
+      'UltraLang v0.83.0 uses software IEEE-754 floats (std/float64)',
+    ],
+    selfHostStats,
+  });
+
+  const rv64 = loadTargetDataset('results_riscv64.json', 'RESULTS_RISCV64.md', {
+    cpuLabel: 'VisionFive 2 (SiFive U74 · Linux riscv64)',
+    resultsFile: 'RESULTS_RISCV64.md',
+    unsupportedLangs: {
+      blood: 'No RISC-V 64 target',
+      faun: 'No RISC-V 64 target',
+    },
+    notes: [
+      'VisionFive 2 (SiFive U74) is scalar RV64GC with no RVV vector unit',
+      'UltraLang v0.83.0 uses software IEEE-754 floats (std/float64)',
+    ],
+    selfHostStats,
+  });
+
+  const cli = loadCliSummary(meta);
+  const formal = loadFormalSummary(meta);
+  const selfVerify = loadSelfVerifyStats();
+
+  const ts = `// Auto-generated by website/scripts/sync-benchmarks.mjs during Astro prebuild/predev/precheck.
+// Sources: benchmarks/RESULTS*.md, benchmarks/cli/RESULTS.md, benchmarks/formal/RESULTS.md,
+// benchmarks/meta.json (plus build/benchmarks/*.json when present locally), and live repo file counts.
+
+export type BenchLang = 'dew' | 'dew_cc' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra';
+export type BenchScope = 'all' | 'idiomatic' | 'optimized';
+export type BenchArch = 'x86_64' | 'aarch64' | 'riscv64';
+
+export interface BenchCase {
+  name: string;
+  variant: 'idiomatic' | 'optimized' | 'stdlib';
+  ns: Record<BenchLang, number | null>;
+  ratios: Record<BenchLang, number | null>;
+}
+
+export interface BenchSuite {
+  id: string;
+  name: string;
+  cases: BenchCase[];
+  geomean: Record<BenchScope, Record<BenchLang, number | null> | null>;
+  buildMs: Record<BenchLang, number | null>;
+  binKiB: Record<BenchLang, number | null>;
+}
+
+export interface SelfHostStat {
+  target: string;
+  time: string;
+  rss: string;
+}
+
+export interface BenchmarkDataset {
+  cpu: string;
+  resultsFile?: string;
+  totalCases: number;
+  idiomaticCases: number;
+  optimizedCases: number;
+  unsupportedLangs?: Partial<Record<BenchLang, string>>;
+  notes?: string[];
+  summary: Record<BenchScope, Record<BenchLang, number | null>>;
+  buildSummary: {
+    medianCompileMs: Record<BenchLang, number | null>;
+    medianBinKiB: Record<BenchLang, number | null>;
+    peakRssMiB?: Record<BenchLang, number | null>;
+    selfHost: SelfHostStat[];
+  };
+  suites: BenchSuite[];
+}
+
+export interface CliBenchWorkload {
+  tool: string;
+  id: string;
+  rivalName: string | null;
+  rivalMs: number | null;
+  dewName: string | null;
+  dewMs: number | null;
+  bloodName: string | null;
+  bloodMs: number | null;
+  ultraName: string | null;
+  ultraMs: number | null;
+}
+
+export interface CliBenchSummary {
+  corpus: string;
+  runs: number;
+  cpu: number | null;
+  totalWorkloads: number;
+  totalBuildMs: number;
+  dewVsRivalGeomean: number | null;
+  dewBeatsRival: number;
+  rivalTotal: number;
+  dewVsBloodGeomean: number | null;
+  dewBeatsBlood: number;
+  bloodTotal: number;
+  workloads: CliBenchWorkload[];
+}
+
+export interface FormalBenchRow {
+  name: string;
+  ratio: string;
+  detail: string;
+  pct: number;
+  highlight: boolean;
+}
+
+export interface FormalBenchSummary {
+  rows: FormalBenchRow[];
+  scaleSummary: string;
+}
+
+export interface SelfVerifyLayer {
+  layer: string;
+  files: string;
+  scope: string;
+}
+
+export interface SelfVerifyStats {
+  totalFiles: number;
+  selfHostFiles: number;
+  layers: SelfVerifyLayer[];
+}
+
+export const BENCHMARKS: BenchmarkDataset = ${JSON.stringify(x86, null, 2)};
+
+export const BENCHMARKS_AARCH64: BenchmarkDataset = ${JSON.stringify(m1, null, 2)};
+
+export const BENCHMARKS_RISCV64: BenchmarkDataset = ${JSON.stringify(rv64, null, 2)};
+
+export const BENCHMARK_DATASETS: Record<BenchArch, BenchmarkDataset> = {
+  x86_64: BENCHMARKS,
+  aarch64: BENCHMARKS_AARCH64,
+  riscv64: BENCHMARKS_RISCV64,
+};
+
+export const CLI_BENCHMARKS: CliBenchSummary | null = ${JSON.stringify(cli, null, 2)};
+
+export const FORMAL_BENCHMARKS: FormalBenchSummary = ${JSON.stringify(formal, null, 2)};
+
+export const SELF_VERIFY_STATS: SelfVerifyStats = ${JSON.stringify(selfVerify, null, 2)};
+`;
+
+  if (!fs.existsSync(outTs) || fs.readFileSync(outTs, 'utf8') !== ts) {
+    fs.writeFileSync(outTs, ts, 'utf8');
+    console.log(
+      `[sync-benchmarks] updated src/data/benchmarks.ts ` +
+        `(x86_64=${x86.summary.all.dew?.toFixed(2)}x, m1=${m1.summary.all.dew?.toFixed(2)}x, rv64=${rv64.summary.all.dew?.toFixed(2)}x, ` +
+        `cli=${cli ? cli.totalWorkloads : 0} workloads, verified=${selfVerify.totalFiles} files)`,
+    );
+  } else {
+    console.log('[sync-benchmarks] src/data/benchmarks.ts already up to date');
+  }
+}
+
+main();

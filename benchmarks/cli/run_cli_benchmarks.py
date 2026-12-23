@@ -644,10 +644,11 @@ def main() -> None:
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     if not args.verify_only:
+        total_build_ms = round(sum(v["compile_ms"] for v in dew_builds.values()), 1)
         lines = [
             "# Dewdrop CLI Tools Benchmark Results",
             "",
-            f"Corpus: `{CORPUS_VERSION}` · Runs: `{args.runs}` (pinned CPU `{args.cpu}`), `LC_ALL=C`, upfront SHA-256 stdout + exit-code parity gate.",
+            f"Corpus: `{CORPUS_VERSION}` · Runs: `{args.runs}` (pinned CPU `{args.cpu}`), `LC_ALL=C`, upfront SHA-256 stdout + exit-code parity gate · Total Dewdrop build: `{total_build_ms:.1f} ms`.",
             "",
             "| Lane | Workload | System Rival | Dewdrop (`dw*`) | Blood (`b*`) | UltraLang (`ultra*`) | Dew / Rival | Dew / Blood |",
             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
