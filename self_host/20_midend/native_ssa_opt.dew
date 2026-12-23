@@ -12282,6 +12282,336 @@ fn native_loop_carry_load_fwd(tape: Words, result_in: U32, dbg: Words) -> U32 {
     }
 }
 
+fn native_fcb_collapse_block_phis(tape: Words, bs_be: U64, se: U32, entry_mark: U32) -> Bool {
+    returns(r => !r || se < u32_low(bs_be))
+    let bs = u32_low(bs_be);
+    let be = u32_high(bs_be);
+    if se >= bs || be > tape.length || tape[bs] != OP_BLOCK || tape[bs + 2] != 0u32 { return false; }
+    var aliased = false;
+    var pr = bs + TAPE_STRIDE;
+    while pr < be {
+        if tape[pr] == OP_PHI && tape[pr + 2] == bs && pr != entry_mark {
+            var prev_mv = 0u32;
+            var mv = tape[se + 3];
+            var found = 0u32;
+            var dup = false;
+            while mv != 0u32 {
+                if tape[mv] == OP_EDGE_MOVE && tape[mv + 6] == pr {
+                    if found != 0u32 { dup = true; break; }
+                    found = mv;
+                }
+                if found == 0u32 { prev_mv = mv; }
+                mv = tape[mv + 2];
+            }
+            if found != 0u32 && !dup {
+                let src = unalias(tape, tape[found + 1]);
+                if src >= TAPE_FIRST_ROW && src < se && tape[src] != OP_TOMBSTONE &&
+                    tape[src + 6] == tape[pr + 6] {
+                    let nxt_mv = tape[found + 2];
+                    if prev_mv == 0u32 { tape[se + 3] = nxt_mv; }
+                    else { tape[prev_mv + 2] = nxt_mv; }
+                    if nxt_mv != 0u32 { tape[nxt_mv + 3] = prev_mv; }
+                    else if (tape[se + 5] & U32_BIT30) == 0u32 { tape[se + 5] = prev_mv; }
+                    tape_tombstone_row(tape, found);
+                    tape[pr] = OP_ALIAS;
+                    tape[pr + 1] = src;
+                    tape[pr + 2] = 0u32;
+                    tape[pr + 3] = 0u32;
+                    tape[pr + 4] = 0u32;
+                    tape[pr + 5] = 0u32;
+                    tape[6] = tape[6] | 131072u32;
+                    aliased = true;
+                }
+            }
+        }
+        pr = pr + TAPE_STRIDE;
+    }
+    aliased
+}
+
+// Single round of constant-branch folding: returns u32_pair(result, changed ? 1 : 0).
+fn native_fold_const_branches_once(tape: Words, result_in: U32) -> U64 {
+    returns(r => u32_high(r) <= 1u32)
+    let end = tape.length;
+    if end < TAPE_FIRST_ROW + 28u32 { return u32_pair(result_in, 0u32); }
+    let entry_mark = tape[5];
+    var result = result_in;
+    var has_const_br = false;
+    var sr = TAPE_FIRST_ROW;
+    while end - sr >= TAPE_STRIDE {
+        invariant sr <= end
+        decreases end - sr
+        let sop = tape[sr];
+        if sop == OP_MATCH_TABLE { return u32_pair(result, 0u32); }
+        if sop == OP_BRANCH && sr != entry_mark && sr != result {
+            let sc = unalias(tape, tape[sr + 1]);
+            if sc >= TAPE_FIRST_ROW && sc < sr && tape[sc] == OP_CONST {
+                has_const_br = true;
+            }
+        }
+        sr = sr + TAPE_STRIDE;
+    }
+    if !has_const_br { return u32_pair(result, 0u32); }
+
+    var round_changed = false;
+    var aliased = false;
+    // 1. Rewrite OP_BRANCH(const, yes, no) -> OP_EDGE(taken).
+    var r = TAPE_FIRST_ROW;
+    while end - r >= TAPE_STRIDE {
+        invariant r <= end
+        decreases end - r
+        if tape[r] == OP_BRANCH && r != entry_mark && r != result {
+            let c = unalias(tape, tape[r + 1]);
+            if c >= TAPE_FIRST_ROW && c < r && tape[c] == OP_CONST {
+                let taken = if tape[c + 1] != 0u32 { tape[r + 2] } else { tape[r + 6] };
+                if taken >= TAPE_FIRST_ROW && taken < end && tape[taken] == OP_BLOCK {
+                    tape[r] = OP_EDGE;
+                    tape[r + 1] = 0u32;
+                    tape[r + 2] = taken;
+                    tape[r + 3] = 0u32;
+                    tape[r + 4] = 0u32;
+                    tape[r + 5] = 0u32;
+                    tape[r + 6] = 0u32;
+                    round_changed = true;
+                }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if !round_changed { return u32_pair(result, 0u32); }
+
+    // 2. Index blocks and run BFS reachability from entry block 0.
+    let n_rows = row_index(end);
+    let blk_start: Array<U32> = [TAPE_FIRST_ROW];
+    let blk_end: Array<U32> = [0u32];
+    let row_blk_buf: Array<U32> = [];
+    let row_blk = &row_blk_buf;
+    append_zero_words(row_blk, n_rows);
+    r = TAPE_FIRST_ROW;
+    while end - r >= TAPE_STRIDE {
+        invariant r <= end
+        decreases end - r
+        if tape[r] == OP_BLOCK && r > TAPE_FIRST_ROW {
+            blk_end[blk_end.length - 1] = r;
+            row_blk[row_index(r)] = blk_start.length;
+            blk_start.push(r);
+            blk_end.push(0u32);
+        }
+        r = r + TAPE_STRIDE;
+    }
+    blk_end[blk_end.length - 1] = end;
+    let nb = blk_start.length;
+    if nb <= 1u32 { return u32_pair(result, 1u32); }
+
+    let reach_buf: Array<U32> = [];
+    let reach = &reach_buf;
+    let preds_buf: Array<U32> = [];
+    let preds = &preds_buf;
+    let sole_edge_buf: Array<U32> = [];
+    let sole_edge = &sole_edge_buf;
+    append_zero_words(reach, nb);
+    append_zero_words(preds, nb);
+    append_zero_words(sole_edge, nb);
+    let q: Array<U32> = [0u32];
+    reach[0] = 1u32;
+    var qh = 0u32;
+    while qh < q.length {
+        let bi = q[qh];
+        qh = qh + 1u32;
+        let bs = blk_start[bi];
+        let be = blk_end[bi];
+        var term = false;
+        var cur = bs;
+        while cur < be {
+            let op = tape[cur];
+            if op == OP_BRANCH {
+                let yt = tape[cur + 2];
+                let nt = tape[cur + 6];
+                if yt >= TAPE_FIRST_ROW && yt < end && tape[yt] == OP_BLOCK {
+                    let ybi = row_blk[row_index(yt)];
+                    if ybi > 0u32 && ybi < nb {
+                        preds[ybi] = preds[ybi] + 1u32;
+                        sole_edge[ybi] = U32_MAX;
+                        if reach[ybi] == 0u32 { reach[ybi] = 1u32; q.push(ybi); }
+                    }
+                }
+                if nt >= TAPE_FIRST_ROW && nt < end && tape[nt] == OP_BLOCK {
+                    let nbi = row_blk[row_index(nt)];
+                    if nbi > 0u32 && nbi < nb {
+                        preds[nbi] = preds[nbi] + 1u32;
+                        sole_edge[nbi] = U32_MAX;
+                        if reach[nbi] == 0u32 { reach[nbi] = 1u32; q.push(nbi); }
+                    }
+                }
+                term = true;
+                break;
+            } else if op == OP_EDGE {
+                let et = tape[cur + 2];
+                if et >= TAPE_FIRST_ROW && et < end && tape[et] == OP_BLOCK {
+                    let ebi = row_blk[row_index(et)];
+                    if ebi > 0u32 && ebi < nb {
+                        preds[ebi] = preds[ebi] + 1u32;
+                        sole_edge[ebi] = if sole_edge[ebi] == 0u32 { cur } else { U32_MAX };
+                        if reach[ebi] == 0u32 { reach[ebi] = 1u32; q.push(ebi); }
+                    }
+                }
+                term = true;
+                break;
+            } else if op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE {
+                term = true;
+                break;
+            }
+            cur = cur + TAPE_STRIDE;
+        }
+        if !term && bi + 1u32 < nb {
+            let nbi = bi + 1u32;
+            preds[nbi] = preds[nbi] + 1u32;
+            sole_edge[nbi] = U32_MAX;
+            if reach[nbi] == 0u32 { reach[nbi] = 1u32; q.push(nbi); }
+        }
+    }
+
+    // 3. Tombstone unreachable blocks (preserving OP_DEBUG, OP_CONST, OP_PARAM, entry_mark, result).
+    var bi = 1u32;
+    while bi < nb {
+        invariant bi <= nb
+        decreases nb - bi
+        if reach[bi] == 0u32 {
+            let bs = blk_start[bi];
+            let be = blk_end[bi];
+            var can_kill = true;
+            var chk = bs;
+            while chk < be {
+                if chk == entry_mark || chk == result {
+                    can_kill = false;
+                    break;
+                }
+                chk = chk + TAPE_STRIDE;
+            }
+            if can_kill {
+                var kr = bs;
+                while kr < be {
+                    let kop = tape[kr];
+                    if kop == OP_EDGE {
+                        native_ifconv_tombstone_moves(tape, kr);
+                        tape_tombstone_row(tape, kr);
+                    } else if kop != OP_TOMBSTONE && kop != OP_DEBUG &&
+                        kop != OP_CONST && kop != OP_PARAM && kop != OP_PARAM_U8 {
+                        tape_tombstone_row(tape, kr);
+                    }
+                    kr = kr + TAPE_STRIDE;
+                }
+            }
+        }
+        bi = bi + 1u32;
+    }
+
+    // 4. Re-count ALL surviving predecessors across the entire tape (including any unkilled
+    // blocks or dead tail edges after OP_RETURN) so collapsing an OP_PHI can NEVER leave a
+    // surviving OP_EDGE_MOVE pointing at an OP_ALIAS.
+    let tot_preds_buf: Array<U32> = [];
+    let tot_preds = &tot_preds_buf;
+    let tot_edge_buf: Array<U32> = [];
+    let tot_edge = &tot_edge_buf;
+    append_zero_words(tot_preds, nb);
+    append_zero_words(tot_edge, nb);
+    var tr = TAPE_FIRST_ROW;
+    while end - tr >= TAPE_STRIDE {
+        invariant tr <= end
+        decreases end - tr
+        let top = tape[tr];
+        if top == OP_BRANCH {
+            let yt = tape[tr + 2];
+            let nt = tape[tr + 6];
+            if yt >= TAPE_FIRST_ROW && yt < end && tape[yt] == OP_BLOCK {
+                let ybi = row_blk[row_index(yt)];
+                if ybi > 0u32 && ybi < nb { tot_preds[ybi] = tot_preds[ybi] + 1u32; tot_edge[ybi] = U32_MAX; }
+            }
+            if nt >= TAPE_FIRST_ROW && nt < end && tape[nt] == OP_BLOCK {
+                let nbi = row_blk[row_index(nt)];
+                if nbi > 0u32 && nbi < nb { tot_preds[nbi] = tot_preds[nbi] + 1u32; tot_edge[nbi] = U32_MAX; }
+            }
+        } else if top == OP_EDGE {
+            let et = tape[tr + 2];
+            if et >= TAPE_FIRST_ROW && et < end && tape[et] == OP_BLOCK {
+                let ebi = row_blk[row_index(et)];
+                if ebi > 0u32 && ebi < nb {
+                    tot_preds[ebi] = tot_preds[ebi] + 1u32;
+                    tot_edge[ebi] = if tot_edge[ebi] == 0u32 { tr } else { U32_MAX };
+                }
+            }
+        }
+        tr = tr + TAPE_STRIDE;
+    }
+    var bi2 = 0u32;
+    while bi2 < nb {
+        invariant bi2 <= nb
+        decreases nb - bi2
+        let se = tot_edge[bi2];
+        if bi2 > 0u32 && reach[bi2] != 0u32 && preds[bi2] == 1u32 && tot_preds[bi2] == 1u32 &&
+            se >= TAPE_FIRST_ROW && se < end && tape[se] == OP_EDGE {
+            if native_fcb_collapse_block_phis(tape, u32_pair(blk_start[bi2], blk_end[bi2]), se, entry_mark) {
+                aliased = true;
+            }
+        }
+        bi2 = bi2 + 1u32;
+    }
+
+    // 5. Canonicalize aliases (including mid-end OP_SELECT cond in word 3) & cascade const folding.
+    mem2reg_fold_consts(tape, true);
+    if aliased || (tape[6] & 131072u32) != 0u32 {
+        var ar = TAPE_FIRST_ROW;
+        while end - ar >= TAPE_STRIDE {
+            invariant ar <= end
+            decreases end - ar
+            let aop = tape[ar];
+            if aop == OP_SELECT {
+                let s1 = unalias(tape, tape[ar + 1]);
+                if s1 != tape[ar + 1] { tape[ar + 1] = s1; }
+                let s2 = unalias(tape, tape[ar + 2]);
+                if s2 != tape[ar + 2] { tape[ar + 2] = s2; }
+                let s3 = tape[ar + 3];
+                if s3 >= TAPE_FIRST_ROW && s3 < end {
+                    let u3 = unalias(tape, s3);
+                    if u3 != s3 { tape[ar + 3] = u3; }
+                }
+            } else if aop != OP_CONST && aop != OP_PARAM && aop != OP_ALIAS &&
+                aop != OP_BLOCK && aop != OP_TOMBSTONE && aop != OP_DEBUG {
+                canonicalize_operand_aliases(tape, ar, aop);
+            }
+            ar = ar + TAPE_STRIDE;
+        }
+        if result >= TAPE_FIRST_ROW && result < end { result = unalias(tape, result); }
+        mem2reg_fold_consts(tape, true);
+    }
+    u32_pair(result, 1u32)
+}
+
+// Fold OP_BRANCH(OP_CONST, yes, no) -> OP_EDGE(taken), tombstone unreachable blocks
+// via BFS from entry, and collapse forward single-predecessor non-loop OP_PHIs -> OP_ALIAS
+// so constant-unrolled branches (e.g. `if (c == 0) ... else if (c == 1) ...`) disappear
+// completely across all 4 targets while preserving all row indices and OP_DEBUG.
+fn native_fold_const_branches(tape: Words, result_in: U32) -> U32 {
+    if (tape[6] & TAPE_FLAG_CONTROL) == 0u32 { return result_in; }
+    if tape.length < TAPE_FIRST_ROW + 28u32 { return result_in; }
+    var result = result_in;
+    var any_changed = false;
+    var round = 0u32;
+    while round < 4u32 {
+        invariant round <= 4u32
+        decreases 4u32 - round
+        let step = native_fold_const_branches_once(tape, result);
+        result = u32_low(step);
+        if u32_high(step) == 0u32 { break; }
+        any_changed = true;
+        round = round + 1u32;
+    }
+    if any_changed {
+        let _ = native_relabel_control(tape);
+    }
+    result
+}
+
 fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, module: Words, fn_row: U32, dbg: Words) -> U32 {
     var result = result_in;
     let pflags = target_profile_flags(prof);
@@ -12298,6 +12628,7 @@ fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, modu
         result = native_fuse_le_loads(tape, result);
     }
     native_thread_const_phi_branches(tape, result);
+    result = native_fold_const_branches(tape, result);
     if each_pass && !verify_ir_pass(tape, module, fn_row, result, VERIFY_PASS_MID_END) { return 0; }
     if (pflags & TPROF_ALIAS_REINTERP) != 0 {
         native_alias_int_reinterprets(tape, result);
@@ -12342,6 +12673,7 @@ fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, modu
                 mem2reg_fold_consts(tape, true);
             }
             native_thread_const_phi_branches(tape, result);
+            result = native_fold_const_branches(tape, result);
             result = native_promote_allocas(tape, module, result, dbg);
             let unroll_len1 = tape.length;
             result = native_unroll_small_const_loops(tape, result, prof, dbg);
@@ -12351,7 +12683,14 @@ fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, modu
                     mem2reg_fold_consts(tape, true);
                 }
                 native_thread_const_phi_branches(tape, result);
+                result = native_fold_const_branches(tape, result);
                 result = native_promote_allocas(tape, module, result, dbg);
+            }
+            if (pflags & TPROF_IFCONV) != 0 {
+                result = native_elim_fallthrough_edges(tape, result);
+                result = native_ifconv_diamonds(tape, result, prof);
+                result = native_elim_fallthrough_edges(tape, result);
+                native_fold_select_minmax(tape);
             }
             result = native_mem_local_opt(tape, result);
             native_local_pure_cse(tape, module, result);
