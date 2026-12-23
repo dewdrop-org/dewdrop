@@ -678,32 +678,6 @@ fn c_emit_f32_from_f64(ctx: &CFnCtx, f64_row: U32) -> U32 {
     value_node(tape, OP_F32_REINTERPRET_I32, sel, 0, TY_F32)
 }
 
-// Convert F64 -> U64/I64 (truncating toward zero) using pure IEEE-754 bit math (zero traps on all 4 ISAs).
-fn c_emit_int64_from_f64(ctx: &CFnCtx, f64_row: U32, signed_out: Bool) -> U32 {
-    let tape = ctx.tape;
-    let tlen = tape.length;
-    if tlen < TAPE_FIRST_ROW { return 0u32; }
-    prove tlen >= TAPE_FIRST_ROW
-    let b64 = value_node(tape, OP_I64_REINTERPRET_F64, f64_row, 0, TY_U64);
-    let sign = value_node(tape, OP_I64_SHR_U, b64, constant_node(tape, TY_U64, 63u64), TY_U64);
-    let exp = value_node(tape, OP_I64_AND, value_node(tape, OP_I64_SHR_U, b64, constant_node(tape, TY_U64, 52u64), TY_U64), constant_node(tape, TY_U64, 2047u64), TY_U64);
-    let mant = value_node(tape, OP_I64_OR, value_node(tape, OP_I64_AND, b64, constant_node(tape, TY_U64, 0x000F_FFFF_FFFF_FFFFu64), TY_U64), constant_node(tape, TY_U64, 0x0010_0000_0000_0000u64), TY_U64);
-
-    let exp_unb = value_node(tape, OP_I64_SUB, exp, constant_node(tape, TY_U64, 1023u64), TY_U64);
-    let out_of_range = value_node(tape, OP_I64_GE_U, exp_unb, constant_node(tape, TY_U64, 64u64), TY_BOOL);
-    let ge52 = value_node(tape, OP_I64_GE_U, exp_unb, constant_node(tape, TY_U64, 52u64), TY_BOOL);
-    let sh_l = value_node(tape, OP_I64_AND, value_node(tape, OP_I64_SUB, exp_unb, constant_node(tape, TY_U64, 52u64), TY_U64), constant_node(tape, TY_U64, 63u64), TY_U64);
-    let sh_r = value_node(tape, OP_I64_AND, value_node(tape, OP_I64_SUB, constant_node(tape, TY_U64, 52u64), exp_unb, TY_U64), constant_node(tape, TY_U64, 63u64), TY_U64);
-    let mag_hi = value_node(tape, OP_I64_SHL, mant, sh_l, TY_U64);
-    let mag_lo = value_node(tape, OP_I64_SHR_U, mant, sh_r, TY_U64);
-    let mag0 = emit_branch_select(tape, ge52, mag_hi, mag_lo, TY_U64);
-    let mag = emit_branch_select(tape, out_of_range, constant_node(tape, TY_U64, 0u64), mag0, TY_U64);
-    let is_neg = value_node(tape, OP_I64_NE, sign, constant_node(tape, TY_U64, 0u64), TY_BOOL);
-    let neg_mag = value_node(tape, OP_I64_SUB, constant_node(tape, TY_U64, 0u64), mag, TY_U64);
-    let res = emit_branch_select(tape, is_neg, neg_mag, mag, TY_U64);
-    if signed_out { rebrand_value(tape, res, TY_I64) } else { res }
-}
-
 // ============================================================================
 // C Value Conversions (`c_rvalue`, `c_cast`, `c_to_bool`)
 // ============================================================================
@@ -862,18 +836,17 @@ recursive fn c_cast(ctx: &CFnCtx, raw: CVal, dst_cty: U32) -> CVal {
     if c_ty_is_float(src_cty) && !c_ty_is_float(dst_cty) {
         let f64_r = if src_cty == CTY_FLOAT { value_node(tape, OP_F64_PROMOTE_F32, cv_row(v), 0, TY_F64) } else { cv_row(v) };
         let sgn = c_ty_is_signed(dst_cty);
-        // Out-of-range float -> int is undefined in C99 (6.3.1.4), so AArch64 uses one
-        // saturating fcvtzs / fcvtzu instead of the portable IEEE-754 bit-math sequence.
-        // A signed destination narrower than 64 bits goes through the signed form,
-        // which also covers unsigned 32-bit and smaller values in range.
-        let arch = ctx.module[module_info(ctx.module) + MOD_INFO_TARGET] & TARGET_ARCH_MASK;
-        prove arch <= TARGET_ARCH_MASK
-        let i64_r = if arch == TARGET_ARCH_AARCH64 {
-            let use_u = !sgn && c_ty_size(ctx.module, c_base, dst_cty) == 8u32;
-            if use_u { value_node(tape, OP_I64_TRUNC_SAT_F64_U, f64_r, 0, TY_U64) }
-            else { value_node(tape, OP_I64_TRUNC_SAT_F64_S, f64_r, 0, if sgn { TY_I64 } else { TY_U64 }) }
+        // Out-of-range float -> int is undefined in C99 (6.3.1.4), so all four targets
+        // lower through hardware OP_I64_TRUNC_SAT_F64_S/U (vcvttsd2si / fcvtzs / fcvt.l.d /
+        // i64.trunc_sat_f64_s) instead of the 27-instruction IEEE-754 bit-math fallback.
+        // Any signed destination or unsigned destination narrower than 64 bits fits in
+        // signed 64-bit range and uses the single-instruction signed form.
+        let dst_bytes = c_ty_size(ctx.module, c_base, dst_cty);
+        let i64_r = if !sgn && dst_bytes == 8u32 {
+            prove dst_bytes == 8u32
+            value_node(tape, OP_I64_TRUNC_SAT_F64_U, f64_r, 0, TY_U64)
         } else {
-            c_emit_int64_from_f64(ctx, f64_r, sgn)
+            value_node(tape, OP_I64_TRUNC_SAT_F64_S, f64_r, 0, if sgn { TY_I64 } else { TY_U64 })
         };
         return c_cast(ctx, cval_rval(i64_r, if sgn { CTY_LLONG } else { CTY_ULLONG }), dst_cty);
     }

@@ -15,7 +15,7 @@ from package_link import package_artifact, package_lock
 
 ROOT = Path(__file__).resolve().parents[1]
 BINDINGS = ROOT / "runtime" / "wasm"
-FEATURES = ("--enable-multimemory", "--enable-bulk-memory", "--enable-simd", "--enable-multivalue", "--enable-fp16")
+FEATURES = ("--enable-multimemory", "--enable-bulk-memory", "--enable-simd", "--enable-multivalue", "--enable-fp16", "--enable-nontrapping-float-to-int")
 HEADER = b"\0asm\x01\0\0\0"
 COMPILER_HOST = {name: tuple(spec["params"]) for name, spec in COMPILER_HOST_EXPORTS.items()}
 COMPILER_HOST_RESULTS = {name: spec["result"] for name, spec in COMPILER_HOST_EXPORTS.items()}
