@@ -76,9 +76,92 @@ fn win_fs_slot_unlock(row: Address) -> Unit {
     let _ = row;
 }
 
+// Slot meta word at row + 16:
+//   bits 0..1: 0=free, 1=live, 3=closing
+//   bit 2:     0=file, 4=dir
+//   bits 3..31: active in-flight reader refcount (step 8)
+#feature(tasks_enabled == "on")
+fn win_fs_store_meta(row: Address, meta: U32) -> Unit {
+    let st = meta & 3u32;
+    prove st <= 3u32;
+    store_release(row + 16, meta);
+}
+
+#feature(tasks_enabled != "on")
+fn win_fs_store_meta(row: Address, meta: U32) -> Unit {
+    let st = meta & 3u32;
+    prove st <= 3u32;
+    raw_store32(row + 16, meta);
+}
+
+#feature(tasks_enabled == "on")
+fn win_fs_wait_meta(row: Address, expected: U32) -> Unit {
+    let st = expected & 3u32;
+    prove st <= 3u32;
+    task_wait(row + 16, expected);
+}
+
+#feature(tasks_enabled != "on")
+fn win_fs_wait_meta(row: Address, expected: U32) -> Unit {
+    let st = expected & 3u32;
+    prove st <= 3u32;
+    let _ = row;
+}
+
+#feature(tasks_enabled == "on")
+fn win_fs_wake_meta(row: Address) -> Unit {
+    let aligned = row & 7u64;
+    prove aligned <= 7u64;
+    task_wake(row + 16, true);
+}
+
+#feature(tasks_enabled != "on")
+fn win_fs_wake_meta(row: Address) -> Unit {
+    let aligned = row & 7u64;
+    prove aligned <= 7u64;
+}
+
 fn win_fs_row(index: U32) -> Address {
     if index != 0u32 { prove index >= 1u32; }
     win_fs_handles() + (u32_pair(index, 0) << 5)
+}
+
+// Acquire an in-flight reader refcount on a live Windows FS slot.
+// expected_kind: 0=file or dir, 1=file only, 2=dir only.
+fn win_fs_acquire(fd: U32, expected_kind: U32) -> Address {
+    if fd == 0 || fd >= 128 { return 0; }
+    prove fd >= 1u32 && fd < 128u32;
+    let row = win_fs_row(fd);
+    win_fs_lock();
+    let meta = raw_load32(row + 16);
+    if (meta & 3u32) != 1u32 {
+        win_fs_unlock();
+        return 0;
+    }
+    let is_dir = (meta & 4u32) != 0u32;
+    if (expected_kind == 1u32 && is_dir) || (expected_kind == 2u32 && !is_dir) {
+        win_fs_unlock();
+        return 0;
+    }
+    if meta >= 4294967288u32 {
+        win_fs_unlock();
+        return 0;
+    }
+    prove meta < 4294967288u32;
+    win_fs_store_meta(row, meta + 8u32);
+    win_fs_unlock();
+    row
+}
+
+fn win_fs_release(row: Address) -> Unit {
+    win_fs_lock();
+    let meta = raw_load32(row + 16) - 8u32;
+    let st = meta & 3u32;
+    prove st <= 3u32;
+    win_fs_store_meta(row, meta);
+    let wake = st == 3u32 && (meta >> 3) == 0u32;
+    win_fs_unlock();
+    if wake { win_fs_wake_meta(row); }
 }
 
 fn win_err_to_io(code: U32) -> I32 {
@@ -186,10 +269,10 @@ fn win_fs_alloc_slot(handle: U64, state: U32, dir_page: Address, path_len: U32, 
         if raw_load32(row + 16) == 0 {
             raw_store64(row + 0, handle);
             raw_store64(row + 8, dir_page);
-            raw_store32(row + 16, state);
             raw_store32(row + 20, path_len);
             raw_store32(row + 24, flags);
             raw_store32(row + 28, 0);
+            win_fs_store_meta(row, if state == 2u32 { 5u32 } else { 1u32 });
             win_fs_unlock();
             return idx;
         }
@@ -222,20 +305,33 @@ fn win_fs_resolve_utf8(dir_fd: U32, path: Address, path_len: U32, out_utf8: Addr
     }
     if dir_fd == 0 || dir_fd >= 128 { return 0; }
     let drow = win_fs_row(dir_fd);
-    if raw_load32(drow + 16) != 2 { return 0; }
+    win_fs_lock();
+    if (raw_load32(drow + 16) & 7u32) != 5u32 {
+        win_fs_unlock();
+        return 0;
+    }
     let dpage = raw_load64(drow + 8);
     let dlen = raw_load32(drow + 20);
     if dpage == 0 || dlen == 0 {
+        win_fs_unlock();
         memcpy(out_utf8, path, u32_pair(path_len, 0));
         raw_store8(out_utf8 + u32_pair(path_len, 0), 0);
         return path_len;
+    }
+    if dlen >= 4093 {
+        win_fs_unlock();
+        return 0;
     }
     var need_sep = true;
     let last = raw_load8(dpage + u32_pair(dlen - 1, 0));
     if last == 47 || last == 92 { need_sep = false; }
     let total = dlen + (if need_sep { 1u32 } else { 0u32 }) + path_len;
-    if total >= 4093 { return 0; }
+    if total >= 4093 {
+        win_fs_unlock();
+        return 0;
+    }
     memcpy(out_utf8, dpage, u32_pair(dlen, 0));
+    win_fs_unlock();
     var off = dlen;
     if need_sep {
         raw_store8(out_utf8 + u32_pair(off, 0), 92); // '\\'
@@ -279,44 +375,62 @@ fn stdlib_close_file(fd: U32) -> Bool {
     prove fd >= 1u32 && fd < 128u32;
     let row = win_fs_row(fd);
     win_fs_lock();
-    let state = raw_load32(row + 16);
-    if state != 1 {
+    var meta = raw_load32(row + 16);
+    if (meta & 7u32) != 1u32 {
         win_fs_unlock();
         return false;
+    }
+    meta = (meta & 4294967292u32) | 3u32;
+    win_fs_store_meta(row, meta);
+    while (meta >> 3) != 0u32 {
+        win_fs_unlock();
+        win_fs_wait_meta(row, meta);
+        win_fs_lock();
+        meta = raw_load32(row + 16);
     }
     let handle = raw_load64(row + 0);
     raw_store64(row + 0, 0);
     raw_store64(row + 8, 0);
-    raw_store32(row + 16, 0);
     raw_store32(row + 20, 0);
     raw_store32(row + 24, 0);
+    raw_store32(row + 28, 0);
     win_fs_unlock();
-    win_close(handle) != 0
+    let ok = win_close(handle) != 0;
+    win_fs_lock();
+    win_fs_store_meta(row, 0u32);
+    win_fs_unlock();
+    win_fs_wake_meta(row);
+    ok
 }
 
 fn stdlib_read_file_chunk(fd: U32, buffer: Address, count: U32, io_args: Address) -> U32 {
-    if fd == 0 || fd >= 128 { return 4294967295u32; }
-    prove fd >= 1u32 && fd < 128u32;
-    let row = win_fs_row(fd);
-    if raw_load32(row + 16) != 1 { return 4294967295u32; }
+    let row = win_fs_acquire(fd, 1u32);
+    if row == 0 { return 4294967295u32; }
+    prove row >= 1u64;
     let handle = raw_load64(row + 0);
     raw_store32(io_args, 0);
+    var res = 0u32;
     if win_read(handle, buffer, count, io_args, 0) == 0 {
-        if win_io_last_error() == 109 { return 0; } // ERROR_BROKEN_PIPE -> EOF
-        return 4294967295u32;
+        res = if win_io_last_error() == 109 { 0u32 } else { 4294967295u32 };
+    } else {
+        res = raw_load32(io_args);
     }
-    raw_load32(io_args)
+    win_fs_release(row);
+    res
 }
 
 fn stdlib_write_file_chunk(fd: U32, buffer: Address, count: U32, io_args: Address) -> U32 {
-    if fd == 0 || fd >= 128 { return 4294967295u32; }
-    prove fd >= 1u32 && fd < 128u32;
-    let row = win_fs_row(fd);
-    if raw_load32(row + 16) != 1 { return 4294967295u32; }
+    let row = win_fs_acquire(fd, 1u32);
+    if row == 0 { return 4294967295u32; }
+    prove row >= 1u64;
     let handle = raw_load64(row + 0);
     raw_store32(io_args, 0);
-    if win_write(handle, buffer, count, io_args, 0) == 0 { return 4294967295u32; }
-    raw_load32(io_args)
+    var res = 4294967295u32;
+    if win_write(handle, buffer, count, io_args, 0) != 0 {
+        res = raw_load32(io_args);
+    }
+    win_fs_release(row);
+    res
 }
 
 // ============================================================================
@@ -504,34 +618,49 @@ fn fs_plat_close(fd: U32) -> I32 {
     prove fd >= 1u32 && fd < 128u32;
     let row = win_fs_row(fd);
     win_fs_lock();
-    let state = raw_load32(row + 16);
+    var meta = raw_load32(row + 16);
+    if (meta & 3u32) != 1u32 {
+        win_fs_unlock();
+        return -6;
+    }
+    let is_dir = (meta & 4u32) != 0u32;
+    meta = (meta & 4294967292u32) | 3u32; // closing (blocks new readers, preserves is_dir and active count)
+    win_fs_store_meta(row, meta);
+    while (meta >> 3) != 0u32 {
+        win_fs_unlock();
+        win_fs_wait_meta(row, meta);
+        win_fs_lock();
+        meta = raw_load32(row + 16);
+    }
     let handle = raw_load64(row + 0);
     let dir_page = raw_load64(row + 8);
     raw_store64(row + 0, 0);
     raw_store64(row + 8, 0);
-    raw_store32(row + 16, 0);
     raw_store32(row + 20, 0);
     raw_store32(row + 24, 0);
+    raw_store32(row + 28, 0);
     win_fs_unlock();
-    if state == 0 { return -6; }
+    var res = 0i32;
     if dir_page != 0 { checked_release_scratch(dir_page, 65536, 0); }
-    if state == 1 && handle != 0 && handle != 18446744073709551615u64 {
-        if win_close(handle) == 0 { return win_last_io_err(); }
+    if handle != 0 && handle != 18446744073709551615u64 {
+        if is_dir {
+            let _ = win_io_find_close(handle);
+        } else if win_close(handle) == 0 {
+            res = win_last_io_err();
+        }
     }
-    0
+    win_fs_lock();
+    win_fs_store_meta(row, 0u32);
+    win_fs_unlock();
+    win_fs_wake_meta(row);
+    res
 }
 
 fn fs_plat_read(fd: U32, out: Address, count: U32) -> I32 {
-    if fd == 0 || fd >= 128 { return -6; }
-    prove fd >= 1u32 && fd < 128u32;
-    let row = win_fs_row(fd);
-    win_fs_lock();
-    if raw_load32(row + 16) != 1 {
-        win_fs_unlock();
-        return -6;
-    }
+    let row = win_fs_acquire(fd, 1u32);
+    if row == 0 { return -6; }
+    prove row >= 1u64;
     let handle = raw_load64(row + 0);
-    win_fs_unlock();
     win_fs_slot_lock(row);
     // Use checked_context() + 120 (disjoint from streams.dew integer scratch at +96..115).
     let cell = checked_context() + 120;
@@ -543,21 +672,16 @@ fn fs_plat_read(fd: U32, out: Address, count: U32) -> I32 {
         res = net_i32_from_bits(raw_load32(cell));
     }
     win_fs_slot_unlock(row);
+    win_fs_release(row);
     res
 }
 
 fn fs_plat_write(fd: U32, input: Address, count: U32) -> I32 {
-    if fd == 0 || fd >= 128 { return -6; }
-    prove fd >= 1u32 && fd < 128u32;
-    let row = win_fs_row(fd);
-    win_fs_lock();
-    if raw_load32(row + 16) != 1 {
-        win_fs_unlock();
-        return -6;
-    }
+    let row = win_fs_acquire(fd, 1u32);
+    if row == 0 { return -6; }
+    prove row >= 1u64;
     let handle = raw_load64(row + 0);
     let is_append = (raw_load32(row + 24) & 1) != 0;
-    win_fs_unlock();
     win_fs_slot_lock(row);
     if is_append {
         let _ = win_seek(handle, 0, 0, 2); // FILE_END for O_APPEND
@@ -571,153 +695,124 @@ fn fs_plat_write(fd: U32, input: Address, count: U32) -> I32 {
         res = net_i32_from_bits(raw_load32(cell));
     }
     win_fs_slot_unlock(row);
+    win_fs_release(row);
     res
 }
 
 fn fs_plat_pread(fd: U32, out: Address, count: U32, file_offset: U64) -> I32 {
-    if fd == 0 || fd >= 128 { return -6; }
-    prove fd >= 1u32 && fd < 128u32;
-    let row = win_fs_row(fd);
-    win_fs_lock();
-    if raw_load32(row + 16) != 1 {
-        win_fs_unlock();
-        return -6;
-    }
+    let row = win_fs_acquire(fd, 1u32);
+    if row == 0 { return -6; }
+    prove row >= 1u64;
     let handle = raw_load64(row + 0);
-    win_fs_unlock();
     win_fs_slot_lock(row);
     let cell = checked_context() + 120;
     raw_store64(cell, 0);
-    if win_seek(handle, 0, cell, 1) == 0 {
-        let err = win_last_io_err();
-        win_fs_slot_unlock(row);
-        return err;
-    }
-    let saved = raw_load64(cell);
-    if win_seek(handle, file_offset, 0, 0) == 0 {
-        let err = win_last_io_err();
-        win_fs_slot_unlock(row);
-        return err;
-    }
-    raw_store32(cell, 0);
     var res = 0i32;
-    if win_read(handle, out, count, cell, 0) == 0 {
-        res = if win_io_last_error() == 109 { 0 } else { win_last_io_err() };
-    } else {
-        res = net_i32_from_bits(raw_load32(cell));
-    }
-    if win_seek(handle, saved, 0, 0) == 0 && res >= 0i32 {
+    if win_seek(handle, 0, cell, 1) == 0 {
         res = win_last_io_err();
+    } else {
+        let saved = raw_load64(cell);
+        if win_seek(handle, file_offset, 0, 0) == 0 {
+            res = win_last_io_err();
+        } else {
+            raw_store32(cell, 0);
+            if win_read(handle, out, count, cell, 0) == 0 {
+                res = if win_io_last_error() == 109 { 0 } else { win_last_io_err() };
+            } else {
+                res = net_i32_from_bits(raw_load32(cell));
+            }
+            if win_seek(handle, saved, 0, 0) == 0 && res >= 0i32 {
+                res = win_last_io_err();
+            }
+        }
     }
     win_fs_slot_unlock(row);
+    win_fs_release(row);
     res
 }
 
 fn fs_plat_pwrite(fd: U32, input: Address, count: U32, file_offset: U64) -> I32 {
-    if fd == 0 || fd >= 128 { return -6; }
-    prove fd >= 1u32 && fd < 128u32;
-    let row = win_fs_row(fd);
-    win_fs_lock();
-    if raw_load32(row + 16) != 1 {
-        win_fs_unlock();
-        return -6;
-    }
+    let row = win_fs_acquire(fd, 1u32);
+    if row == 0 { return -6; }
+    prove row >= 1u64;
     let handle = raw_load64(row + 0);
-    win_fs_unlock();
     win_fs_slot_lock(row);
     let cell = checked_context() + 120;
     raw_store64(cell, 0);
-    if win_seek(handle, 0, cell, 1) == 0 {
-        let err = win_last_io_err();
-        win_fs_slot_unlock(row);
-        return err;
-    }
-    let saved = raw_load64(cell);
-    if win_seek(handle, file_offset, 0, 0) == 0 {
-        let err = win_last_io_err();
-        win_fs_slot_unlock(row);
-        return err;
-    }
-    raw_store32(cell, 0);
     var res = 0i32;
-    if win_write(handle, input, count, cell, 0) == 0 {
+    if win_seek(handle, 0, cell, 1) == 0 {
         res = win_last_io_err();
     } else {
-        res = net_i32_from_bits(raw_load32(cell));
-    }
-    if win_seek(handle, saved, 0, 0) == 0 && res >= 0i32 {
-        res = win_last_io_err();
+        let saved = raw_load64(cell);
+        if win_seek(handle, file_offset, 0, 0) == 0 {
+            res = win_last_io_err();
+        } else {
+            raw_store32(cell, 0);
+            if win_write(handle, input, count, cell, 0) == 0 {
+                res = win_last_io_err();
+            } else {
+                res = net_i32_from_bits(raw_load32(cell));
+            }
+            if win_seek(handle, saved, 0, 0) == 0 && res >= 0i32 {
+                res = win_last_io_err();
+            }
+        }
     }
     win_fs_slot_unlock(row);
+    win_fs_release(row);
     res
 }
 
 fn fs_plat_seek(fd: U32, file_offset: I64, whence: U32, out_pos: Address) -> I32 {
-    if whence > 2 || fd == 0 || fd >= 128 { return -6; }
-    prove whence <= 2u32 && fd >= 1u32 && fd < 128u32;
-    let row = win_fs_row(fd);
-    win_fs_lock();
-    if raw_load32(row + 16) != 1 {
-        win_fs_unlock();
-        return -6;
-    }
+    if whence > 2 { return -6; }
+    let row = win_fs_acquire(fd, 1u32);
+    if row == 0 { return -6; }
+    prove whence <= 2u32 && row >= 1u64;
     let handle = raw_load64(row + 0);
-    win_fs_unlock();
     win_fs_slot_lock(row);
     let res = if win_seek(handle, i64_bits(file_offset), out_pos, whence) == 0 { win_last_io_err() } else { 0i32 };
     win_fs_slot_unlock(row);
+    win_fs_release(row);
     res
 }
 
 fn fs_plat_set_len(fd: U32, new_size: U64) -> I32 {
-    if fd == 0 || fd >= 128 { return -6; }
-    prove fd >= 1u32 && fd < 128u32;
-    let row = win_fs_row(fd);
-    win_fs_lock();
-    if raw_load32(row + 16) != 1 {
-        win_fs_unlock();
-        return -6;
-    }
+    let row = win_fs_acquire(fd, 1u32);
+    if row == 0 { return -6; }
+    prove row >= 1u64;
     let handle = raw_load64(row + 0);
-    win_fs_unlock();
     win_fs_slot_lock(row);
     let cell = checked_context() + 120;
     raw_store64(cell, 0);
-    if win_seek(handle, 0, cell, 1) == 0 {
-        let err = win_last_io_err();
-        win_fs_slot_unlock(row);
-        return err;
-    }
-    let saved = raw_load64(cell);
-    if win_seek(handle, new_size, 0, 0) == 0 {
-        let err = win_last_io_err();
-        win_fs_slot_unlock(row);
-        return err;
-    }
     var res = 0i32;
-    if win_io_set_eof(handle) == 0 { res = win_last_io_err(); }
-    if win_seek(handle, saved, 0, 0) == 0 && res >= 0i32 {
+    if win_seek(handle, 0, cell, 1) == 0 {
         res = win_last_io_err();
+    } else {
+        let saved = raw_load64(cell);
+        if win_seek(handle, new_size, 0, 0) == 0 {
+            res = win_last_io_err();
+        } else {
+            if win_io_set_eof(handle) == 0 { res = win_last_io_err(); }
+            if win_seek(handle, saved, 0, 0) == 0 && res >= 0i32 {
+                res = win_last_io_err();
+            }
+        }
     }
     win_fs_slot_unlock(row);
+    win_fs_release(row);
     res
 }
 
 fn fs_plat_sync(fd: U32, data_only: Bool) -> I32 {
     let _ = data_only;
-    if fd == 0 || fd >= 128 { return -6; }
-    prove fd >= 1u32 && fd < 128u32;
-    let row = win_fs_row(fd);
-    win_fs_lock();
-    if raw_load32(row + 16) != 1 {
-        win_fs_unlock();
-        return -6;
-    }
+    let row = win_fs_acquire(fd, 1u32);
+    if row == 0 { return -6; }
+    prove row >= 1u64;
     let handle = raw_load64(row + 0);
-    win_fs_unlock();
     win_fs_slot_lock(row);
     let res = if win_io_flush(handle) == 0 { win_last_io_err() } else { 0i32 };
     win_fs_slot_unlock(row);
+    win_fs_release(row);
     res
 }
 
@@ -752,27 +847,31 @@ fn fs_plat_stat_fd(fd: U32, out_stat: Address) -> I32 {
         raw_store8(dot + 1, 0);
         return fs_plat_stat_path(4294967294u32, dot, 1u32, out_stat);
     }
-    if fd == 0 || fd >= 128 { return -6; }
-    prove fd >= 1u32 && fd < 128u32;
-    let row = win_fs_row(fd);
-    let state = raw_load32(row + 16);
-    if state == 2 {
+    let row = win_fs_acquire(fd, 0u32);
+    if row == 0 { return -6; }
+    prove row >= 1u64;
+    var rc = 0i32;
+    if (raw_load32(row + 16) & 4u32) != 0u32 {
         let dpage = raw_load64(row + 8);
         let dlen = raw_load32(row + 20);
-        return fs_plat_stat_path(4294967294u32, dpage, dlen, out_stat);
+        rc = fs_plat_stat_path(4294967294u32, dpage, dlen, out_stat);
+    } else {
+        let info = out_stat + 64;
+        memset(info, 0, 64);
+        if win_io_file_info_handle(raw_load64(row + 0), info) == 0 {
+            rc = win_last_io_err();
+        } else {
+            win_store_stat_fields(
+                raw_load32(info + 0),
+                raw_load32(info + 32),
+                raw_load32(info + 36),
+                raw_load64(info + 20),
+                out_stat
+            );
+        }
     }
-    if state != 1 { return -6; }
-    let info = out_stat + 64;
-    memset(info, 0, 64);
-    if win_io_file_info_handle(raw_load64(row + 0), info) == 0 { return win_last_io_err(); }
-    win_store_stat_fields(
-        raw_load32(info + 0),
-        raw_load32(info + 32),
-        raw_load32(info + 36),
-        raw_load64(info + 20),
-        out_stat
-    );
-    0
+    win_fs_release(row);
+    rc
 }
 
 fn fs_plat_stat_path(dir_fd: U32, path: Address, path_len: U32, out_stat: Address) -> I32 {
@@ -851,57 +950,68 @@ fn fs_plat_rename(old_dir: U32, old_path: Address, old_len: U32, new_dir: U32, n
 
 fn fs_plat_readdir(row: Address, name_out: Address, out_kind: Address) -> I32 {
     let slot_idx = raw_load32(row);
-    if slot_idx == 0 || slot_idx >= 128 { return -6; }
-    prove slot_idx >= 1u32 && slot_idx < 128u32;
-    let wrow = win_fs_row(slot_idx);
-    if raw_load32(wrow + 16) != 2 { return -6; }
+    let wrow = win_fs_acquire(slot_idx, 2u32);
+    if wrow == 0 { return -6; }
+    prove wrow >= 1u64;
+    win_fs_slot_lock(wrow);
     var find_buf = raw_load64(row + 16);
     var hfind = raw_load64(wrow + 0);
+    var res = 0i32;
+    var ready = true;
     if find_buf == 0 {
         find_buf = checked_take_scratch(65536);
-        if find_buf == 0 { return -8; }
-        let dpage = raw_load64(wrow + 8);
-        let dlen = raw_load32(wrow + 20);
-        if dpage == 0 || dlen == 0 || dlen >= 4093 {
-            checked_release_scratch(find_buf, 65536, 0);
-            return -6;
+        if find_buf == 0 {
+            res = -8;
+            ready = false;
+        } else {
+            let dpage = raw_load64(wrow + 8);
+            let dlen = raw_load32(wrow + 20);
+            if dpage == 0 || dlen == 0 || dlen >= 4093 {
+                checked_release_scratch(find_buf, 65536, 0);
+                res = -6;
+                ready = false;
+            } else {
+                let pat_utf8 = find_buf + 1024;
+                memcpy(pat_utf8, dpage, u32_pair(dlen, 0));
+                var plen = dlen;
+                let last = raw_load8(pat_utf8 + u32_pair(plen - 1, 0));
+                if last != 47 && last != 92 {
+                    raw_store8(pat_utf8 + u32_pair(plen, 0), 92);
+                    plen = plen + 1;
+                }
+                raw_store8(pat_utf8 + u32_pair(plen, 0), 42); // '*'
+                plen = plen + 1;
+                raw_store8(pat_utf8 + u32_pair(plen, 0), 0);
+                let pat_wide = find_buf + 8192;
+                if ddf_wide_path(pat_utf8, plen, pat_wide, 4096) == 0 {
+                    checked_release_scratch(find_buf, 65536, 0);
+                    res = -6;
+                    ready = false;
+                } else {
+                    hfind = win_io_find_first(pat_wide, find_buf);
+                    if hfind == 0 || hfind == 18446744073709551615u64 {
+                        let err = win_io_last_error();
+                        checked_release_scratch(find_buf, 65536, 0);
+                        res = if err == 2 || err == 18 { 0 } else { win_err_to_io(err) };
+                        ready = false;
+                    } else {
+                        raw_store64(row + 16, find_buf);
+                        raw_store64(wrow + 0, hfind);
+                        raw_store32(wrow + 24, raw_load32(wrow + 24) | 2u32); // first entry pending
+                    }
+                }
+            }
         }
-        let pat_utf8 = find_buf + 1024;
-        memcpy(pat_utf8, dpage, u32_pair(dlen, 0));
-        var plen = dlen;
-        let last = raw_load8(pat_utf8 + u32_pair(plen - 1, 0));
-        if last != 47 && last != 92 {
-            raw_store8(pat_utf8 + u32_pair(plen, 0), 92);
-            plen = plen + 1;
-        }
-        raw_store8(pat_utf8 + u32_pair(plen, 0), 42); // '*'
-        plen = plen + 1;
-        raw_store8(pat_utf8 + u32_pair(plen, 0), 0);
-        let pat_wide = find_buf + 8192;
-        if ddf_wide_path(pat_utf8, plen, pat_wide, 4096) == 0 {
-            checked_release_scratch(find_buf, 65536, 0);
-            return -6;
-        }
-        hfind = win_io_find_first(pat_wide, find_buf);
-        if hfind == 0 || hfind == 18446744073709551615u64 {
-            let err = win_io_last_error();
-            checked_release_scratch(find_buf, 65536, 0);
-            if err == 2 || err == 18 { return 0; } // empty directory
-            return win_err_to_io(err);
-        }
-        raw_store64(row + 16, find_buf);
-        raw_store64(wrow + 0, hfind);
-        raw_store32(wrow + 24, raw_load32(wrow + 24) | 2u32); // first entry pending
     }
-    while true {
+    while ready {
         let flags = raw_load32(wrow + 24);
         if (flags & 2u32) != 0u32 {
             raw_store32(wrow + 24, flags & 4294967293u32);
         } else {
             if win_io_find_next(hfind, find_buf) == 0 {
                 let err = win_io_last_error();
-                if err == 18 { return 0; } // ERROR_NO_MORE_FILES
-                return win_err_to_io(err);
+                res = if err == 18 { 0 } else { win_err_to_io(err) }; // 18 = ERROR_NO_MORE_FILES
+                break;
             }
         }
         let attrs = raw_load32(find_buf + 0);
@@ -911,10 +1021,13 @@ fn fs_plat_readdir(row: Address, name_out: Address, out_kind: Address) -> I32 {
                 else if (attrs & 16) != 0 { 2u32 }
                 else { 1u32 };
             raw_store32(out_kind, kind);
-            return net_i32_from_bits(nlen);
+            res = net_i32_from_bits(nlen);
+            break;
         }
     }
-    0
+    win_fs_slot_unlock(wrow);
+    win_fs_release(wrow);
+    res
 }
 
 fn fs_plat_readdir_close(row: Address) -> I32 {
@@ -925,14 +1038,6 @@ fn fs_plat_readdir_close(row: Address) -> I32 {
         checked_release_scratch(find_buf, 65536, 0);
     }
     let slot_idx = raw_load32(row);
-    if slot_idx != 0 && slot_idx < 128 {
-        let wrow = win_fs_row(slot_idx);
-        let hfind = raw_load64(wrow + 0);
-        if hfind != 0 && hfind != 18446744073709551615u64 {
-            raw_store64(wrow + 0, 0);
-            let _ = win_io_find_close(hfind);
-        }
-    }
     fs_plat_close(slot_idx)
 }
 

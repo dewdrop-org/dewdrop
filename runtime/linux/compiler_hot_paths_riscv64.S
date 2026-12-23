@@ -222,6 +222,14 @@ fast_entry ds_compiler_unalias
     slli t3, a1, 32
     srli t3, t3, 32         /* cur (u64) */
     bgeu t3, t1, .Lslow_ds_compiler_unalias
+    li t6, 1
+    bleu t3, t6, .Luna_done
+    li a2, 613566757        /* TAPE_DIV7_MAGIC */
+    mul t5, t3, a2
+    srli t5, t5, 32
+    slli t6, t5, 3
+    sub t6, t6, t5
+    bne t6, t3, .Lslow_ds_compiler_unalias
     slli t4, t3, 2
     add t4, t2, t4
     lwu t5, 0(t4)
@@ -230,40 +238,50 @@ fast_entry ds_compiler_unalias
     li t6, 51
     beq t5, t6, .Luna_enter_loop
     li t6, 4
-    beq t5, t6, .Luna_call
+    beq t5, t6, .Luna_enter_loop
     sext.w a0, t3
     ret
 .Luna_enter_loop:
     mv t0, t1
 .Luna_loop:
-    li t6, 1
-    bleu t3, t6, .Luna_done
-    beqz t0, .Lslow_ds_compiler_unalias
-    addi t0, t0, -1
-    addi t6, t3, 1
-    bgeu t6, t1, .Lslow_ds_compiler_unalias
-    lwu t3, 4(t4)
-    bgeu t3, t1, .Lslow_ds_compiler_unalias
-    slli t4, t3, 2
-    add t4, t2, t4
-    lwu t5, 0(t4)
     li t6, 3
-    beq t5, t6, .Luna_loop
+    beq t5, t6, .Luna_alias
     li t6, 51
-    beq t5, t6, .Luna_loop
+    beq t5, t6, .Luna_alias
     li t6, 4
     bne t5, t6, .Luna_done
-.Luna_call:
     addi t6, t3, 6
     bgeu t6, t1, .Lslow_ds_compiler_unalias
     lw t5, 20(t4)           /* signed 32-bit; negative means folded alias */
     bgez t5, .Luna_done
     lwu t6, 24(t4)
     addi t6, t6, -32
-    li t4, 16
-    bleu t6, t4, .Luna_done
+    li a3, 16
+    bleu t6, a3, .Luna_done
+    beqz t0, .Lslow_ds_compiler_unalias
+    addi t0, t0, -1
     slli t5, t5, 33
     srli t3, t5, 33
+    j .Luna_next
+.Luna_alias:
+    beqz t0, .Lslow_ds_compiler_unalias
+    addi t0, t0, -1
+    addi t6, t3, 1
+    bgeu t6, t1, .Lslow_ds_compiler_unalias
+    lwu t3, 4(t4)
+.Luna_next:
+    bgeu t3, t1, .Lslow_ds_compiler_unalias
+    li t6, 1
+    bleu t3, t6, .Luna_done
+    mul t5, t3, a2
+    srli t5, t5, 32
+    slli t6, t5, 3
+    sub t6, t6, t5
+    bne t6, t3, .Lslow_ds_compiler_unalias
+    slli t4, t3, 2
+    add t4, t2, t4
+    lwu t5, 0(t4)
+    j .Luna_loop
 .Luna_done:
     sext.w a0, t3
     ret
