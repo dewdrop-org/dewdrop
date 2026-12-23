@@ -4180,7 +4180,9 @@ fn x86_plan_slot_hoists(hctx: NativeHoistCtx, skipped: Words, function_homes: U6
                     ai_l = ai_l + 1;
                 }
                 if best_pre != 0 {
-                    let ro_bits = if best_ro != 0 { 2u32 } else { 0u32 };
+                    let hty_obj = tape[handle + 6];
+                    if hty_obj >= TY_TUPLE_BASE && hty_obj < TY_FIXED_BYTES_BASE { best_ro = 1u32; }
+                    let ro_bits = if best_ro != 0 { PROBE_RO_U32 } else { 0u32 };
                     let pi = x86_probe_find(probes, p_head, p_next, best_pre, handle, ro_bits);
                     if pi == probes.length && probes.length < MAX_PROBES_WORDS {
                         probes.push(best_pre);
@@ -4252,7 +4254,9 @@ fn x86_plan_slot_hoists(hctx: NativeHoistCtx, skipped: Words, function_homes: U6
                             urow = urow + 7;
                         }
                         if uses >= 3 {
-                            let ro_bits = if inner_ro != 0 { 2u32 } else { 0u32 };
+                            let hty_obj2 = tape[handle + 6];
+                            let is_fixed_struct2 = hty_obj2 >= TY_TUPLE_BASE && hty_obj2 < TY_FIXED_BYTES_BASE;
+                            let ro_bits = if inner_ro != 0 || is_fixed_struct2 { PROBE_RO_U32 } else { 0u32 };
                             let pi = x86_probe_find(probes, p_head, p_next, handle, handle, ro_bits);
                             if pi == probes.length && probes.length < MAX_PROBES_WORDS {
                                 probes.push(handle);
@@ -7717,6 +7721,59 @@ fn x86_self_rec_ro_candidates(tape: Words, module: Words, function: U32, probes:
     any
 }
 
+// Peel up to 2 hops of `OP_I32_ADD(x, c)` / `OP_I32_SUB(x, c)` with signed 32-bit offsets
+// into `u32_pair(base, biased_off)` where `biased_off = 65536 + signed_off` in `[0, 131071]`.
+fn x86_peel_signed_const_off(tape: Words, row_in: U32) -> U64 {
+    var cur = unalias(tape, row_in);
+    var acc = 65536u32;
+    var hops = 0u32;
+    while hops < 2u32 && cur >= 7u32 && cur < tape.length {
+        invariant hops <= 2u32
+        decreases 2u32 - hops
+        let op = tape[cur];
+        if op == OP_I32_ADD {
+            let l = unalias(tape, tape[cur + 1]);
+            let rr = unalias(tape, tape[cur + 2]);
+            var base_n = 0u32;
+            var cv32 = 0u32;
+            if rr >= 7u32 && rr < tape.length && tape[rr] == OP_CONST {
+                base_n = l; cv32 = u32_low(constant_bits_at(tape, rr));
+            } else if l >= 7u32 && l < tape.length && tape[l] == OP_CONST {
+                base_n = rr; cv32 = u32_low(constant_bits_at(tape, l));
+            } else { break; }
+            if cv32 <= 65535u32 {
+                if acc > 131071u32 - cv32 { break; }
+                acc = acc + cv32;
+                cur = base_n;
+            } else {
+                let neg_c = 0u32 - cv32;
+                if neg_c > 65536u32 || acc < neg_c { break; }
+                acc = acc - neg_c;
+                cur = base_n;
+            }
+            hops = hops + 1u32;
+        } else if op == OP_I32_SUB {
+            let l = unalias(tape, tape[cur + 1]);
+            let rr = unalias(tape, tape[cur + 2]);
+            if rr >= 7u32 && rr < tape.length && tape[rr] == OP_CONST {
+                let cv32 = u32_low(constant_bits_at(tape, rr));
+                if cv32 <= 65536u32 {
+                    if acc < cv32 { break; }
+                    acc = acc - cv32;
+                    cur = l;
+                } else {
+                    let pos_c = 0u32 - cv32;
+                    if pos_c > 65535u32 || acc > 131071u32 - pos_c { break; }
+                    acc = acc + pos_c;
+                    cur = l;
+                }
+                hops = hops + 1u32;
+            } else { break; }
+        } else { break; }
+    }
+    u32_pair(cur, acc)
+}
+
 fn x86_elide_proven_bounds(hctx: NativeHoistCtx, v3_fn: U64) -> Unit {
     let tape = hctx.tape;
     let module = hctx.module;
@@ -8159,7 +8216,52 @@ fn x86_elide_proven_bounds(hctx: NativeHoistCtx, v3_fn: U64) -> Unit {
                 let span_m1: U32 = match rop { 585 => 31; 590, 593 => 3; 591, 594 => 7; _ => 0 };
                 let a1 = tape[tape[r + 2] + 2];
                 let idx = unalias(tape, tape[a1 + 1]);
-                if klens.length != 0 {
+                // Dominating duplicate or signed-offset bracket `[base+lo, base+hi]` on the same probe.
+                // Sound for all Dew arrays since `len <= 2^30 < 2^32 - 131072 - 32`.
+                if p_prev0 != 0 {
+                    let r_reg_pm = if has_dom { regions[row_index(r)] } else { 0u32 };
+                    let h_sh_pm = u32_pair(unalias(tape, probes[pi + 1]), last_shrink);
+                    let sp_cur = x86_peel_signed_const_off(tape, idx);
+                    let sp_base = u32_low(sp_cur);
+                    let sp_off = u32_high(sp_cur);
+                    var seen_lo_pm = false;
+                    var seen_hi_pm = false;
+                    var cur_pm = p_prev0;
+                    var pm_steps = 0u32;
+                    while cur_pm != 0 && pm_steps < 64u32 {
+                        let aj = cur_pm - 3;
+                        cur_pm = prev_p[aj / 3];
+                        pm_steps = pm_steps + 1u32;
+                        let rj = actions[aj];
+                        if !has_dom && !x86_no_control_between(tape, rj, r) { break; }
+                        let rjop = tape[rj];
+                        if !(packed_mem_op(rjop) && (rjop == OP_PACKED_LOAD_BYTES32 || (rjop >= OP_PACKED_LOAD_U8 && rjop <= OP_PACKED_STORE_U64))) { continue; }
+                        let jspan_m1: U32 = match rjop { 585 => 31; 590, 593 => 3; 591, 594 => 7; _ => 0 };
+                        let jidx = unalias(tape, tape[tape[tape[rj + 2] + 2] + 1]);
+                        var mk_pm = 0u32;
+                        if jidx == idx && jspan_m1 >= span_m1 {
+                            mk_pm = 1u32;
+                        } else if tape[idx] != OP_CONST && tape[jidx] != OP_CONST {
+                            let sp_j = x86_peel_signed_const_off(tape, jidx);
+                            if u32_low(sp_j) == sp_base {
+                                let joff = u32_high(sp_j);
+                                if joff <= sp_off && joff + jspan_m1 >= sp_off + span_m1 { mk_pm = 1u32; }
+                                else if joff <= sp_off { mk_pm = 2u32; }
+                                else if joff + jspan_m1 >= sp_off + span_m1 { mk_pm = 3u32; }
+                            }
+                        }
+                        if mk_pm != 0u32 && (!has_dom ||
+                            (region_dominates(parents, regions[row_index(rj)], r_reg_pm) &&
+                             ((p_ro && rj >= p_lo && r <= p_hi) ||
+                              x86_dom_no_shrink(tape, module, tidx, rj, r, h_sh_pm)))) {
+                            if mk_pm == 1u32 { proven = true; break; }
+                            if mk_pm == 2u32 { seen_lo_pm = true; }
+                            else { seen_hi_pm = true; }
+                            if seen_lo_pm && seen_hi_pm { proven = true; break; }
+                        }
+                    }
+                }
+                if !proven && klens.length != 0 {
                     let imax = if v3 {
                         native_known_idx_max_v3(tape, idx, lg_q, klens, r | U32_SIGN_BIT, tidx)
                     } else {
@@ -8560,12 +8662,12 @@ fn x86_elide_proven_bounds(hctx: NativeHoistCtx, v3_fn: U64) -> Unit {
                     }
                     let a1 = tape[tape[acc_row + 2] + 2];
                     let idx = unalias(tape, tape[a1 + 1]);
-                    // Proof 1: dominating duplicate, constant-covered, or bracketed-offset (probe, idx) access.
+                    // Proof 1: dominating duplicate, constant-covered, or signed-offset bracketed (probe, idx) access.
                     let r_reg = if has_dom { regions[row_index(r)] } else { 0u32 };
                     let h_sh = u32_pair(unalias(tape, probes[pi + 1]), last_shrink);
                     let idx_const = tape[idx] == OP_CONST;
                     let idx_cval = if idx_const { constant_bits_at(tape, idx) } else { 0u64 };
-                    let p_idx = if !idx_const { x86_peel_const_add(tape, idx) } else { 0u64 };
+                    let p_idx = if !idx_const { x86_peel_signed_const_off(tape, idx) } else { 0u64 };
                     let idx_base = u32_low(p_idx);
                     let idx_off = u32_high(p_idx);
                     a_info[ai] = idx;
@@ -8593,13 +8695,13 @@ fn x86_elide_proven_bounds(hctx: NativeHoistCtx, v3_fn: U64) -> Unit {
                             if idx_cval <= constant_bits_at(tape, jidx) + u32_pair(jspan, 0) {
                                 match_kind = 1;
                             }
-                        } else if !idx_const && idx_off <= 1023 && tape[jidx] != OP_CONST && a_info[aj + 1] == idx_base {
+                        } else if !idx_const && idx_off <= 131071u32 && tape[jidx] != OP_CONST && a_info[aj + 1] == idx_base {
                             let joff = a_info[aj + 2];
                             let jspan = (tape[jrow + 1] >> 16) & 1023u32;
                             if jspan != 0 && idx_off >= joff && idx_off <= joff + jspan {
                                 match_kind = 1;
                             } else if joff <= idx_off { match_kind = 2; }
-                            else if joff <= 1023 { match_kind = 3; }
+                            else if joff <= 131071u32 { match_kind = 3; }
                         }
                         if match_kind != 0 && (!has_dom ||
                             (region_dominates(parents, regions[row_index(rj)], r_reg) &&
@@ -8611,7 +8713,7 @@ fn x86_elide_proven_bounds(hctx: NativeHoistCtx, v3_fn: U64) -> Unit {
                             if seen_lo && seen_hi { proven = true; break; }
                         }
                     }
-                    if !proven && v3 && !idx_const && idx_off <= 1023 && tape[idx] == OP_I32_SUB {
+                    if !proven && v3 && !idx_const && tape[idx] == OP_I32_SUB {
                         let il_s = unalias(tape, tape[idx + 1]);
                         let ir_s = unalias(tape, tape[idx + 2]);
                         if tape[ir_s] == OP_CONST {
