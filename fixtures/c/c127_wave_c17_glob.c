@@ -109,6 +109,14 @@ static uint64_t mandel_grid_ref(uint32_t w, uint32_t h, uint32_t max_iter) {
     return total;
 }
 
+static uint32_t find_byte_inside_load(const uint8_t *hay, uint32_t hlen, const uint8_t *needle) {
+    uint32_t hits = 0;
+    for (uint32_t i = 0; i < hlen; i++) {
+        if (hay[i] == needle[0]) hits++;
+    }
+    return hits;
+}
+
 int main(void) {
     /* 1. Glob DP tests (len >= 32 so 16B NEON + 8B AVX2 both run + tail) */
     const uint8_t p1[] = "abcdefghijklmnopqrstuvwxyz0123456789?xyz";
@@ -127,5 +135,10 @@ int main(void) {
     uint64_t m = mandel_grid_2d(35, 17, 48);
     uint64_t r = mandel_grid_ref(35, 17, 48);
     if (m != r) return 7;
+
+    /* 3. Loop-body invariant byte load (v >= hdr) in vectorized count/skip-scan */
+    const uint8_t hay[] = "abracadabra-abracadabra-abracadabra-abracadabra-0123456789";
+    const uint8_t ndl[2] = { (uint8_t)'a', 0 };
+    if (find_byte_inside_load(hay, 58, ndl) != 20) return 8;
     return 0;
 }
