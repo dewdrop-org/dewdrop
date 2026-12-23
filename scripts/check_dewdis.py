@@ -157,6 +157,12 @@ def check_wasm_parity(dewdis: Path, wasm_mjs: Path, objs: dict[str, tuple[int, P
     wasm_bin = wasm_mjs.with_suffix(".wasm")
     if not (wasm_mjs.is_file() and wasm_bin.is_file() and shutil.which("node")):
         return
+    mjs_text = wasm_mjs.read_text(encoding="utf-8")
+    if "await instantiate(" in mjs_text:
+        raise AssertionError(
+            f"{wasm_mjs} contains top-level `await instantiate(`; rebuild with `--no-top-level-await` "
+            "so browser Blob imports do not fail resolving relative URLs against `blob:`"
+        )
     js = """
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
