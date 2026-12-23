@@ -502,6 +502,17 @@ fn vp_is_live_inv_base(tape: Words, row: U32, hdr: U32, inv_phis: Words) -> Bool
     tape[row + 4] >= hdr || (tape[row] == OP_PHI && tape[row + 2] == hdr)
 }
 
+// Unwrap a single sign/zero i32->i64 extension inside a 64-bit affine index sum.
+local fn vp_unwrap_i64_ext(tape: Words, row_in: U32) -> U32 {
+    let r = unalias(tape, row_in);
+    if r < TAPE_FIRST_ROW || r >= tape.length { return r; }
+    prove r >= TAPE_FIRST_ROW
+    if tape[r] == OP_I64_EXTEND_I32_S || tape[r] == OP_I64_EXTEND_I32_U {
+        return unalias(tape, tape[r + 1]);
+    }
+    r
+}
+
 // Parse signed/unsigned affine index `base_row + idx_phi + disp` (or `idx_phi + disp`).
 fn vp_parse_affine_addr(tape: Words, input: U32, idx_phi: U32, hdr: U32, inv_phis: Words) -> U64 {
     let p0 = vp_peel_disp(tape, input, VPLAN_DISP_BIAS);
@@ -509,16 +520,19 @@ fn vp_parse_affine_addr(tape: Words, input: U32, idx_phi: U32, hdr: U32, inv_phi
     prove p0 != U64_MAX;
     let core = u32_low(p0);
     let disp = u32_high(p0);
-    if core == idx_phi { return u32_pair(0u32, disp); }
+    if core == idx_phi || vp_unwrap_i64_ext(tape, core) == idx_phi { return u32_pair(0u32, disp); }
     if tape[core] == OP_I32_ADD || tape[core] == OP_I64_ADD {
-        let l = unalias(tape, tape[core + 1]);
-        let r = unalias(tape, tape[core + 2]);
+        let l_raw = unalias(tape, tape[core + 1]);
+        let r_raw = unalias(tape, tape[core + 2]);
+        let l = if tape[core] == OP_I64_ADD && l_raw != idx_phi { vp_unwrap_i64_ext(tape, l_raw) } else { l_raw };
+        let r = if tape[core] == OP_I64_ADD && r_raw != idx_phi { vp_unwrap_i64_ext(tape, r_raw) } else { r_raw };
         if l == idx_phi {
             let pr_inv = vp_peel_disp(tape, r, disp);
             if pr_inv != U64_MAX && vp_is_live_inv_base(tape, u32_low(pr_inv), hdr, inv_phis) {
                 return u32_pair(u32_low(pr_inv), u32_high(pr_inv));
             }
             if vp_is_inv(tape, r, hdr, inv_phis) { return u32_pair(r, disp); }
+            if r != r_raw && vp_is_inv(tape, r_raw, hdr, inv_phis) { return u32_pair(r_raw, disp); }
         }
         if r == idx_phi {
             let pl_inv = vp_peel_disp(tape, l, disp);
@@ -526,6 +540,7 @@ fn vp_parse_affine_addr(tape: Words, input: U32, idx_phi: U32, hdr: U32, inv_phi
                 return u32_pair(u32_low(pl_inv), u32_high(pl_inv));
             }
             if vp_is_inv(tape, l, hdr, inv_phis) { return u32_pair(l, disp); }
+            if l != l_raw && vp_is_inv(tape, l_raw, hdr, inv_phis) { return u32_pair(l_raw, disp); }
         }
         let pl = vp_peel_disp(tape, l, disp);
         if pl != U64_MAX && u32_low(pl) == idx_phi {
@@ -711,7 +726,7 @@ fn vp_extract_mem_op(tape: Words, row: U32, hdr: U32, inv_phis: Words, out: Word
                         if disp_b < elems { return false; }
                         disp_b = disp_b - elems;
                     } else {
-                        if disp_b + elems > 65535u32 { return false; }
+                        if disp_b + elems > VPLAN_DISP_BIAS + VPLAN_MAX_DISP { return false; }
                         disp_b = disp_b + elems;
                     }
                     cur = base_c;
@@ -764,8 +779,8 @@ fn vp_combine_disp(disp_a: U32, disp_b: U32) -> U32 {
     if disp_b > VPLAN_DISP_BIAS {
         let d = disp_b - VPLAN_DISP_BIAS;
         let s = disp_a + d;
-        if s > 65535u32 { return U32_MAX; }
-        prove d >= 1u32 && s <= 65535u32;
+        if s > VPLAN_DISP_BIAS + VPLAN_MAX_DISP { return U32_MAX; }
+        prove d >= 1u32 && s <= VPLAN_DISP_BIAS + VPLAN_MAX_DISP;
         return s;
     }
     let d = VPLAN_DISP_BIAS - disp_b;
@@ -861,13 +876,57 @@ fn vp_owner_is_fresh_alloc(tape: Words, hdr: U32, alloc_fns: U64, owner: U32) ->
     true
 }
 
+// Peel constant/integer-offset pointer arithmetic (`base + off`, `base - off`, `rebrand`) back to
+// a unique underlying pointer root (static, alloca, param, fresh malloc, local object/array).
+// Sound under C99 §6.5.6: pointer offsets stay within the same provenance object. Never peels when
+// both sides of an addition could carry pointer provenance.
+local fn vp_is_pure_int_offset(tape: Words, node: U32) -> Bool {
+    if node < TAPE_FIRST_ROW || node >= tape.length { return false; }
+    let r = unalias(tape, node);
+    if r < TAPE_FIRST_ROW || r >= tape.length { return false; }
+    prove r >= TAPE_FIRST_ROW
+    let op = tape[r];
+    op == OP_CONST || op == OP_I64_SHL || op == OP_I64_MUL ||
+        op == OP_I64_EXTEND_I32_S || op == OP_I64_EXTEND_I32_U || op == OP_U32_PAIR
+}
+
+local fn vp_peel_ptr_root(tape: Words, owner_in: U32) -> U32 {
+    var cur = unalias(tape, owner_in);
+    var hops = 0u32;
+    while cur >= TAPE_FIRST_ROW && cur < tape.length && hops < 8u32 {
+        invariant hops <= 8u32
+        decreases 8u32 - hops
+        let op = tape[cur];
+        if op == OP_REBRAND {
+            cur = unalias(tape, tape[cur + 1]);
+            hops = hops + 1u32;
+            continue;
+        }
+        if op == OP_I64_ADD || op == OP_I64_SUB {
+            let l = unalias(tape, tape[cur + 1]);
+            let rr = unalias(tape, tape[cur + 2]);
+            if vp_is_pure_int_offset(tape, rr) && !vp_is_pure_int_offset(tape, l) {
+                cur = l; hops = hops + 1u32; continue;
+            }
+            if op == OP_I64_ADD && vp_is_pure_int_offset(tape, l) && !vp_is_pure_int_offset(tape, rr) {
+                cur = rr; hops = hops + 1u32; continue;
+            }
+        }
+        break;
+    }
+    cur
+}
+
 // Two distinct owners are statically disjoint ONLY when:
-//   - both are distinct fresh local/heap allocations, OR
-//   - one is a fresh local/heap allocation and the other is a function OP_PARAM / OP_ADDR_STATIC / OP_STACK_ALLOCA, OR
-//   - both are distinct OP_PARAMs with TAPE_FLAG_DISTINCT_REF_PARAMS.
+//   - both peel to distinct fresh local/heap allocations, OR
+//   - one peels to a fresh local/heap allocation and the other to a function OP_PARAM / OP_ADDR_STATIC / OP_STACK_ALLOCA, OR
+//   - both peel to distinct OP_PARAMs with TAPE_FLAG_DISTINCT_REF_PARAMS.
 // Views/borrows/phis derived from a local array are NOT treated as disjoint!
-fn vp_owners_proven_disjoint(tape: Words, hdr: U32, alloc_fns: U64, owner_a: U32, owner_b: U32) -> Bool {
-    returns(r => !r || owner_a != owner_b)
+fn vp_owners_proven_disjoint(tape: Words, hdr: U32, alloc_fns: U64, owner_a_in: U32, owner_b_in: U32) -> Bool {
+    returns(r => !r || owner_a_in != owner_b_in)
+    if owner_a_in == owner_b_in { return false; }
+    let owner_a = vp_peel_ptr_root(tape, owner_a_in);
+    let owner_b = vp_peel_ptr_root(tape, owner_b_in);
     if owner_a == owner_b { return false; }
     if owner_a < TAPE_FIRST_ROW || owner_a >= tape.length { return false; }
     if owner_b < TAPE_FIRST_ROW || owner_b >= tape.length { return false; }
@@ -1105,13 +1164,15 @@ fn vp_analyze_aliasing(tape: Words, hdr: U32, alloc_fns: U64, streams: Words) ->
                     let o_cr = streams[ooff + 6];
                     let w_mf = if w_cr >= TAPE_FIRST_ROW && w_cr < tape.length { mem_op_alias(tape, w_cr) } else { 0u32 };
                     let o_mf = if o_cr >= TAPE_FIRST_ROW && o_cr < tape.length { mem_op_alias(tape, o_cr) } else { 0u32 };
+                    let w_root = vp_peel_ptr_root(tape, streams[woff]);
+                    let o_root = vp_peel_ptr_root(tape, streams[ooff]);
                     let c_alias_disj = m2r_tbaa_disjoint(w_mf, o_mf) ||
                         (((w_mf | o_mf) & MEM_FLAG_RESTRICT) != 0u32 &&
-                         streams[woff] != streams[ooff] &&
-                         m2r_is_distinct_root_op(tape[streams[woff]]) &&
-                         m2r_is_distinct_root_op(tape[streams[ooff]]) &&
-                         !(tape[streams[woff]] == OP_ADDR_STATIC && tape[streams[ooff]] == OP_ADDR_STATIC && tape[streams[woff] + 1] == tape[streams[ooff] + 1]) &&
-                         !(tape[streams[woff]] == OP_PARAM && tape[streams[ooff]] == OP_PARAM && tape[streams[woff] + 1] == tape[streams[ooff] + 1]));
+                         w_root != o_root &&
+                         m2r_is_distinct_root_op(tape[w_root]) &&
+                         m2r_is_distinct_root_op(tape[o_root]) &&
+                         !(tape[w_root] == OP_ADDR_STATIC && tape[o_root] == OP_ADDR_STATIC && tape[w_root + 1] == tape[o_root + 1]) &&
+                         !(tape[w_root] == OP_PARAM && tape[o_root] == OP_PARAM && tape[w_root + 1] == tape[o_root + 1]));
                     if !c_alias_disj && (streams[woff] == streams[ooff] || !vp_owners_proven_disjoint(tape, hdr, alloc_fns, streams[woff], streams[ooff])) {
                         all_disjoint = false;
                         needs_rt_check = true;
@@ -4365,13 +4426,15 @@ fn vp_parse_gemm_b_idx(tape: Words, b_idx_expr: U32, k_j_pair: U64, hdr_pair: U6
     let inner_hdr = u32_high(hdr_pair);
     let p0 = vp_peel_disp(tape, b_idx_expr, VPLAN_DISP_BIAS);
     if p0 == U64_MAX { return U64_MAX; }
+    prove p0 != U64_MAX;
     let core = u32_low(p0);
     let disp = u32_high(p0);
     let cop = tape[core];
-    if cop != OP_I32_ADD { return U64_MAX; }
-    prove p0 != U64_MAX && cop == OP_I32_ADD;
-    let l = unalias(tape, tape[core + 1]);
-    let r = unalias(tape, tape[core + 2]);
+    if cop != OP_I32_ADD && cop != OP_I64_ADD { return U64_MAX; }
+    let l_raw = unalias(tape, tape[core + 1]);
+    let r_raw = unalias(tape, tape[core + 2]);
+    let l = if cop == OP_I64_ADD && l_raw != j_phi { vp_unwrap_i64_ext(tape, l_raw) } else { l_raw };
+    let r = if cop == OP_I64_ADD && r_raw != j_phi { vp_unwrap_i64_ext(tape, r_raw) } else { r_raw };
     let row_k = if l == j_phi { r } else if r == j_phi { l } else { return U64_MAX };
     let rop = tape[row_k];
     if rop == OP_I32_SHL {
