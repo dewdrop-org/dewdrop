@@ -1478,8 +1478,12 @@ def main():
         for index, suite in enumerate(selected_suites):
             sid = suite["id"]
             print(f"\n=== Running suite: {sid} ===", flush=True)
-            offset = index % len(selected_langs) if args.cpu is not None else 0
-            for lang in selected_langs[offset:] + selected_langs[:offset]:
+            slow_set = {"faun", "ultra"}
+            aot_langs = [l for l in selected_langs if l not in slow_set]
+            slow_langs = [l for l in selected_langs if l in slow_set]
+            offset = index % len(aot_langs) if (args.cpu is not None and aot_langs) else 0
+            run_order = (aot_langs[offset:] + aot_langs[:offset]) + slow_langs
+            for lang in run_order:
                 exe = binaries[(lang, sid)]
                 rc, out, err, wall_ms = run_cmd([*run_prefix, str(exe)])
                 if rc != 0:
