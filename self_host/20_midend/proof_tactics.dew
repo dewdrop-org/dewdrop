@@ -238,6 +238,17 @@ local fn ptac_mk_math_const(arena: Words, mag: U64, neg: Bool, ty: U32) -> U32 {
     ptac_intern(arena, u32_pair(PTAC_NODE_CONST, 1u32), mag, u32_pair(sg, ty))
 }
 
+local fn ptac_is_fixed_const(arena: Words, id: U32) -> Bool {
+    if id == 0u32 { return false; }
+    let nb = ptac_node_base(id);
+    let alen = arena.length;
+    if nb > alen { return false; }
+    let rem = alen - nb;
+    if rem < PTAC_NODE_STRIDE { return false; }
+    prove nb <= alen && rem >= PTAC_NODE_STRIDE
+    arena[nb] == PTAC_NODE_CONST && arena[nb + 1u32] == 0u32
+}
+
 local fn ptac_is_bool_const(arena: Words, id: U32, want: Bool) -> Bool {
     if id == 0u32 { return false; }
     let nb = ptac_node_base(id);
@@ -246,7 +257,7 @@ local fn ptac_is_bool_const(arena: Words, id: U32, want: Bool) -> Bool {
     let rem = alen - nb;
     if rem < PTAC_NODE_STRIDE { return false; }
     prove nb <= alen && rem >= PTAC_NODE_STRIDE
-    if arena[nb] != PTAC_NODE_CONST { return false; }
+    if arena[nb] != PTAC_NODE_CONST || arena[nb + 1u32] != 0u32 || arena[nb + 5u32] != TY_BOOL { return false; }
     let v = u32_pair(arena[nb + 2u32], arena[nb + 3u32]);
     if want { v == 1u64 && arena[nb + 4u32] == 0u32 } else { v == 0u64 }
 }
@@ -363,6 +374,7 @@ local fn ptac_is_bin_logic_and(arena: Words, id: U32) -> Bool {
     let op = ptac_node_op(arena, id);
     if op == OP_SELECT {
         prove op == OP_SELECT
+        if ptac_node_ty(arena, id) != TY_BOOL { return false; }
         let nb = ptac_node_base(id);
         let no_id = arena[nb + 3u32];
         let c_id = arena[nb + 4u32];
@@ -375,6 +387,7 @@ local fn ptac_is_bin_logic_or(arena: Words, id: U32) -> Bool {
     let op = ptac_node_op(arena, id);
     if op == OP_SELECT {
         prove op == OP_SELECT
+        if ptac_node_ty(arena, id) != TY_BOOL { return false; }
         let nb = ptac_node_base(id);
         let yes_id = arena[nb + 2u32];
         let c_id = arena[nb + 4u32];
@@ -458,9 +471,122 @@ local fn ptac_mk_not(arena: Words, x: U32) -> U32 {
     ptac_intern(arena, u32_pair(PTAC_NODE_OP, OP_I32_EQZ), u32_pair(x, 0u32), u32_pair(0u32, TY_BOOL))
 }
 
+// Count exact predecessor in-degrees for every `OP_BLOCK` in a mini-tape.
+// Fails closed (returns `false`) on `OP_MATCH_TABLE`, any fallthrough into an `OP_BLOCK`,
+// or any `OP_EDGE`/`OP_BRANCH` with an invalid or non-`OP_BLOCK` target.
+local fn ptac_mini_count_preds(pside: Words, mbase_mlen: U64, preds: Words) -> Bool {
+    let mbase = u32_low(mbase_mlen);
+    let mlen = u32_high(mbase_mlen);
+    let plen = pside.length;
+    if mbase > plen || mlen > plen - mbase || mlen < TAPE_STRIDE || (mlen % TAPE_STRIDE) != 0u32 {
+        return false;
+    }
+    let nrows = mlen / TAPE_STRIDE;
+    var zi = 0u32;
+    while zi < nrows {
+        invariant zi <= nrows
+        decreases nrows - zi
+        preds.push(0u32);
+        zi = zi + 1u32;
+    }
+    var prev_falls = pside[mbase] != OP_BLOCK;
+    var off = 0u32;
+    while mlen - off >= TAPE_STRIDE {
+        invariant off <= mlen
+        decreases mlen - off
+        let op = pside[mbase + off];
+        if op == OP_MATCH_TABLE { return false; }
+        if op == OP_BLOCK {
+            if prev_falls { return false; }
+            prev_falls = true;
+        } else if op == OP_EDGE {
+            let tgt = pside[mbase + off + 2u32];
+            if (tgt & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG { return false; }
+            let to = tgt & PSIDE_VAL_MASK;
+            if to >= mlen || (to % TAPE_STRIDE) != 0u32 || pside[mbase + to] != OP_BLOCK { return false; }
+            let ti = to / TAPE_STRIDE;
+            preds[ti] = preds[ti] + 1u32;
+            prev_falls = false;
+        } else if op == OP_BRANCH {
+            let y = pside[mbase + off + 2u32];
+            let n = pside[mbase + off + 6u32];
+            if (y & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG || (n & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG {
+                return false;
+            }
+            let yo = y & PSIDE_VAL_MASK;
+            let no = n & PSIDE_VAL_MASK;
+            if yo >= mlen || (yo % TAPE_STRIDE) != 0u32 || pside[mbase + yo] != OP_BLOCK { return false; }
+            if no >= mlen || (no % TAPE_STRIDE) != 0u32 || pside[mbase + no] != OP_BLOCK { return false; }
+            let yi = yo / TAPE_STRIDE;
+            let ni = no / TAPE_STRIDE;
+            preds[yi] = preds[yi] + 1u32;
+            preds[ni] = preds[ni] + 1u32;
+            prev_falls = false;
+        } else if op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE {
+            prev_falls = false;
+        }
+        off = off + TAPE_STRIDE;
+    }
+    true
+}
+
+// Inspect the `OP_EDGE_MOVE` chain on `OP_EDGE` at `edge_off` for `c0` / `c1`.
+// Returns bitmask: bit 0 = matched `c0`, bit 1 = matched `c1`, bit 2 = malformed/truncated.
+local fn ptac_edge_match_moves(pside: Words, mbase_mlen: U64, edge_off: U32, c0_c1: U64) -> U32 {
+    returns(r => r <= 7u32)
+    let mbase = u32_low(mbase_mlen);
+    let mlen = u32_high(mbase_mlen);
+    let c0 = u32_low(c0_c1);
+    let c1 = u32_high(c0_c1);
+    var mask = 0u32;
+    var mv = pside[mbase + edge_off + 3u32];
+    var st = 0u32;
+    while (mv & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG && st < 16u32 {
+        invariant st <= 16u32 && mask <= 3u32
+        decreases 16u32 - st
+        let mo = mv & PSIDE_VAL_MASK;
+        if mo >= mlen || mlen - mo < TAPE_STRIDE || (mo % TAPE_STRIDE) != 0u32 || pside[mbase + mo] != OP_EDGE_MOVE {
+            return 4u32;
+        }
+        if mo == c0 { mask = mask | 1u32; }
+        if mo == c1 { mask = mask | 2u32; }
+        mv = pside[mbase + mo + 2u32];
+        st = st + 1u32;
+    }
+    if st == 16u32 && (mv & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG { return 4u32; }
+    mask
+}
+
+// Find immediately enclosing `OP_BLOCK` strictly before `row_off`, failing closed (`U32_MAX`)
+// if an intervening `OP_BRANCH`, `OP_EDGE`, or `OP_MATCH_TABLE` appears first.
+local fn ptac_mini_enclosing_blk(pside: Words, mbase: U32, row_off: U32) -> U32 {
+    var scan = row_off;
+    while scan >= TAPE_STRIDE {
+        decreases scan
+        scan = scan - TAPE_STRIDE;
+        let op = pside[mbase + scan];
+        if op == OP_BRANCH || op == OP_EDGE || op == OP_MATCH_TABLE { return U32_MAX; }
+        if op == OP_BLOCK { return scan; }
+    }
+    U32_MAX
+}
+
 local fn ptac_match_phi_logic(pside: Words, mbase_mlen: U64, phi_off: U32, out_pair: Words) -> U32 {
     let mbase = u32_low(mbase_mlen);
     let mlen = u32_high(mbase_mlen);
+    let plen = pside.length;
+    if mbase > plen || mlen > plen - mbase || phi_off >= mlen || mlen - phi_off < TAPE_STRIDE ||
+        (phi_off % TAPE_STRIDE) != 0u32 {
+        return 0u32;
+    }
+    if pside[mbase + phi_off] != OP_PHI || pside[mbase + phi_off + 6u32] != TY_BOOL { return 0u32; }
+    let preds: Array<U32> = [];
+    if !ptac_mini_count_preds(pside, mbase_mlen, &preds) { return 0u32; }
+    let phi_blk = ptac_mini_enclosing_blk(pside, mbase, phi_off);
+    if phi_blk == U32_MAX || phi_blk / TAPE_STRIDE >= preds.length || preds[phi_blk / TAPE_STRIDE] != 2u32 {
+        return 0u32;
+    }
+    let phi_blk_enc = PSIDE_LOCAL_TAG | phi_blk;
     let phi_enc = PSIDE_LOCAL_TAG | phi_off;
     var mv_cnt = 0u32;
     var c0 = 0u32;
@@ -479,88 +605,75 @@ local fn ptac_match_phi_logic(pside: Words, mbase_mlen: U64, phi_off: U32, out_p
         off = off + TAPE_STRIDE;
     }
     if mv_cnt != 2u32 { return 0u32; }
+    var e0 = U32_MAX;
+    var e1 = U32_MAX;
+    let c01 = u32_pair(c0, c1);
+    off = 0u32;
+    while mlen - off >= TAPE_STRIDE {
+        invariant off <= mlen
+        decreases mlen - off
+        if pside[mbase + off] == OP_EDGE {
+            let mm = ptac_edge_match_moves(pside, mbase_mlen, off, c01);
+            if (mm & 4u32) != 0u32 || mm == 3u32 { return 0u32; }
+            if (mm & 1u32) != 0u32 {
+                if e0 != U32_MAX || pside[mbase + off + 2u32] != phi_blk_enc { return 0u32; }
+                e0 = off;
+            }
+            if (mm & 2u32) != 0u32 {
+                if e1 != U32_MAX || pside[mbase + off + 2u32] != phi_blk_enc { return 0u32; }
+                e1 = off;
+            }
+        }
+        off = off + TAPE_STRIDE;
+    }
+    if e0 == U32_MAX || e1 == U32_MAX || e0 == e1 || e0 >= phi_blk || e1 >= phi_blk { return 0u32; }
+    let blk0 = ptac_mini_enclosing_blk(pside, mbase, e0);
+    let blk1 = ptac_mini_enclosing_blk(pside, mbase, e1);
+    if blk0 == U32_MAX || blk1 == U32_MAX || blk0 == blk1 || blk0 == phi_blk || blk1 == phi_blk {
+        return 0u32;
+    }
+    if blk0 / TAPE_STRIDE >= preds.length || blk1 / TAPE_STRIDE >= preds.length ||
+        preds[blk0 / TAPE_STRIDE] != 1u32 || preds[blk1 / TAPE_STRIDE] != 1u32 {
+        return 0u32;
+    }
+    let b0_enc = PSIDE_LOCAL_TAG | blk0;
+    let b1_enc = PSIDE_LOCAL_TAG | blk1;
     var br_cond = 0u32;
     var br_yes = 0u32;
     var br_no = 0u32;
+    var br_off = U32_MAX;
     var br_cnt = 0u32;
     off = 0u32;
     while mlen - off >= TAPE_STRIDE {
         invariant off <= mlen
         decreases mlen - off
-        let next_off = off + TAPE_STRIDE;
         if pside[mbase + off] == OP_BRANCH {
             let cy = pside[mbase + off + 2u32];
             let cn = pside[mbase + off + 6u32];
-            var found_y = false;
-            var found_n = false;
-            var p = 0u32;
-            var cur_b = U32_MAX;
-            while mlen - p >= TAPE_STRIDE {
-                invariant p <= mlen
-                decreases mlen - p
-                let next_p = p + TAPE_STRIDE;
-                if pside[mbase + p] == OP_BLOCK { cur_b = PSIDE_LOCAL_TAG | p; }
-                if pside[mbase + p] == OP_EDGE {
-                    var mv = pside[mbase + p + 3u32];
-                    var st = 0u32;
-                    while (mv & PSIDE_LOCAL_TAG) != 0u32 && st < 16u32 {
-                        invariant st <= 16u32
-                        decreases 16u32 - st
-                        let mo = mv & PSIDE_VAL_MASK;
-                        if mo == c0 || mo == c1 {
-                            if cur_b == cy { found_y = true; }
-                            if cur_b == cn { found_n = true; }
-                        }
-                        if mo + TAPE_STRIDE > mlen || pside[mbase + mo] != OP_EDGE_MOVE { break; }
-                        mv = pside[mbase + mo + 2u32];
-                        st = st + 1u32;
-                    }
-                }
-                p = next_p;
-            }
-            if found_y || found_n {
+            let found_y = cy == b0_enc || cy == b1_enc;
+            let found_n = cn == b0_enc || cn == b1_enc;
+            if found_y && found_n && cy != cn {
                 br_cond = pside[mbase + off + 1u32];
                 br_yes = cy;
                 br_no = cn;
+                br_off = off;
                 br_cnt = br_cnt + 1u32;
             }
         }
-        off = next_off;
+        off = off + TAPE_STRIDE;
     }
-    if br_cnt != 1u32 { return 0u32; }
-    var yes_src = 0u32;
-    var no_src = 0u32;
-    var cur_b = U32_MAX;
-    off = 0u32;
-    while mlen - off >= TAPE_STRIDE {
-        invariant off <= mlen
-        decreases mlen - off
-        let next_off = off + TAPE_STRIDE;
-        if pside[mbase + off] == OP_BLOCK { cur_b = PSIDE_LOCAL_TAG | off; }
-        if pside[mbase + off] == OP_EDGE {
-            var mv = pside[mbase + off + 3u32];
-            var st = 0u32;
-            while (mv & PSIDE_LOCAL_TAG) != 0u32 && st < 16u32 {
-                invariant st <= 16u32
-                decreases 16u32 - st
-                let mo = mv & PSIDE_VAL_MASK;
-                if mo == c0 || mo == c1 {
-                    let src = if mo == c0 { s0 } else { s1 };
-                    if cur_b == br_yes { yes_src = src; }
-                    else if cur_b == br_no { no_src = src; }
-                }
-                if mo + TAPE_STRIDE > mlen || pside[mbase + mo] != OP_EDGE_MOVE { break; }
-                mv = pside[mbase + mo + 2u32];
-                st = st + 1u32;
-            }
-        }
-        off = next_off;
-    }
+    // `preds[blk0] == 1` & `preds[blk1] == 1` (exclusively from `br_off`), plus `preds[phi_blk] == 2`
+    // (exclusively from `e0` in `blk0` and `e1` in `blk1`), with `br_off` strictly preceding both arms
+    // and `phi_blk`, guarantees `br_off` strictly dominates `phi_off`.
+    if br_cnt != 1u32 || br_off >= blk0 || br_off >= blk1 || br_off >= phi_blk { return 0u32; }
+    let yes_src = if br_yes == b0_enc { s0 } else { s1 };
+    let no_src = if br_no == b0_enc { s0 } else { s1 };
     if yes_src == 0u32 || no_src == 0u32 { return 0u32; }
     var no_is_0 = no_src == br_cond;
-    if !no_is_0 && (no_src & PSIDE_LOCAL_TAG) != 0u32 {
+    if !no_is_0 && (no_src & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG {
         let no_o = no_src & PSIDE_VAL_MASK;
-        if no_o + TAPE_STRIDE <= mlen && pside[mbase + no_o] == OP_CONST &&
+        if no_o < mlen && mlen - no_o >= TAPE_STRIDE && (no_o % TAPE_STRIDE) == 0u32 &&
+            pside[mbase + no_o] == OP_CONST && pside[mbase + no_o + 6u32] == TY_BOOL &&
             pside[mbase + no_o + 1u32] == 0u32 && pside[mbase + no_o + 2u32] == 0u32 {
             no_is_0 = true;
         }
@@ -571,9 +684,10 @@ local fn ptac_match_phi_logic(pside: Words, mbase_mlen: U64, phi_off: U32, out_p
         return 1u32;
     }
     var yes_is_1 = yes_src == br_cond;
-    if !yes_is_1 && (yes_src & PSIDE_LOCAL_TAG) != 0u32 {
+    if !yes_is_1 && (yes_src & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG {
         let y_o = yes_src & PSIDE_VAL_MASK;
-        if y_o + TAPE_STRIDE <= mlen && pside[mbase + y_o] == OP_CONST &&
+        if y_o < mlen && mlen - y_o >= TAPE_STRIDE && (y_o % TAPE_STRIDE) == 0u32 &&
+            pside[mbase + y_o] == OP_CONST && pside[mbase + y_o + 6u32] == TY_BOOL &&
             pside[mbase + y_o + 1u32] == 1u32 && pside[mbase + y_o + 2u32] == 0u32 {
             yes_is_1 = true;
         }
@@ -2558,18 +2672,20 @@ local fn ptac_bv_seed_atom(ctx: PtacCtx, atom_id: U32, width: U32, out_vec: Word
             let hb = ptac_node_base(h);
             var lhs = ctx.arena[hb + 2u32];
             var rhs = ctx.arena[hb + 3u32];
-            if ptac_node_kind(ctx.arena, lhs) == PTAC_NODE_CONST {
+            if ptac_is_fixed_const(ctx.arena, lhs) {
                 let tmp = lhs; lhs = rhs; rhs = tmp;
             }
             let lop = ptac_node_op(ctx.arena, lhs);
-            if (lop == OP_I32_AND || lop == OP_I64_AND) && ptac_node_kind(ctx.arena, rhs) == PTAC_NODE_CONST {
+            let width_ok = (hop == OP_I32_EQ && lop == OP_I32_AND && width <= 32u32) ||
+                (hop == OP_I64_EQ && lop == OP_I64_AND && width == 64u32);
+            if width_ok && ptac_is_fixed_const(ctx.arena, rhs) {
                 let lnb = ptac_node_base(lhs);
                 let rnb = ptac_node_base(rhs);
                 let la = ctx.arena[lnb + 2u32];
                 let lb = ctx.arena[lnb + 3u32];
                 var mask_id = 0u32;
-                if la == atom_id && ptac_node_kind(ctx.arena, lb) == PTAC_NODE_CONST { mask_id = lb; }
-                else if lb == atom_id && ptac_node_kind(ctx.arena, la) == PTAC_NODE_CONST { mask_id = la; }
+                if la == atom_id && ptac_is_fixed_const(ctx.arena, lb) { mask_id = lb; }
+                else if lb == atom_id && ptac_is_fixed_const(ctx.arena, la) { mask_id = la; }
                 if mask_id != 0u32 {
                     let mnb = ptac_node_base(mask_id);
                     let mval = u32_pair(ctx.arena[mnb + 2u32], ctx.arena[mnb + 3u32]);
@@ -2643,8 +2759,8 @@ local recursive fn ptac_bv_blast(ctx: PtacCtx, id: U32, width: U32, depth: U32, 
         }
         if op == OP_I32_SHL || op == OP_I64_SHL || op == OP_I32_SHR_U || op == OP_I64_SHR_U ||
             op == OP_I32_SHR_S || op == OP_I64_SHR_S || op == OP_U8_SHR_IMM {
+            if !ptac_is_fixed_const(arena, b) { return false; }
             let bnb = ptac_node_base(b);
-            if bnb + PTAC_NODE_STRIDE > arena.length || arena[bnb] != PTAC_NODE_CONST { return false; }
             let sh64 = u32_pair(arena[bnb + 2u32], arena[bnb + 3u32]);
             if sh64 >= u32_pair(width, 0u32) { return false; }
             let sh = u32_low(sh64);
@@ -2679,14 +2795,14 @@ local recursive fn ptac_bv_blast(ctx: PtacCtx, id: U32, width: U32, depth: U32, 
             return true;
         }
         if op == OP_I32_MUL || op == OP_I64_MUL {
-            let anb = ptac_node_base(a);
-            let bnb = ptac_node_base(b);
             var var_id = 0u32;
             var cval = 0u64;
-            if bnb + PTAC_NODE_STRIDE <= arena.length && arena[bnb] == PTAC_NODE_CONST {
+            if ptac_is_fixed_const(arena, b) {
+                let bnb = ptac_node_base(b);
                 var_id = a;
                 cval = u32_pair(arena[bnb + 2u32], arena[bnb + 3u32]);
-            } else if anb + PTAC_NODE_STRIDE <= arena.length && arena[anb] == PTAC_NODE_CONST {
+            } else if ptac_is_fixed_const(arena, a) {
+                let anb = ptac_node_base(a);
                 var_id = b;
                 cval = u32_pair(arena[anb + 2u32], arena[anb + 3u32]);
             }
@@ -2802,9 +2918,12 @@ local recursive fn ptac_bv_blast(ctx: PtacCtx, id: U32, width: U32, depth: U32, 
 }
 
 local fn ptac_bv_match_identity(arena: Words, lhs: U32, rhs: U32, width: U32) -> Bool {
+    let lw = ptac_fixed_width(ptac_node_ty(arena, lhs));
+    let rw = ptac_fixed_width(ptac_node_ty(arena, rhs));
+    if lw != 0u32 && rw != 0u32 && lw != rw { return false; }
     let lop = ptac_node_op(arena, lhs);
     let rop = ptac_node_op(arena, rhs);
-    if (lop == OP_I32_ADD || lop == OP_I64_ADD) && rop == lop {
+    if ((lop == OP_I32_ADD && width <= 32u32) || (lop == OP_I64_ADD && width == 64u32)) && rop == lop {
         prove lop == rop
         let lnb = ptac_node_base(lhs);
         let rnb = ptac_node_base(rhs);
@@ -2821,7 +2940,7 @@ local fn ptac_bv_match_identity(arena: Words, lhs: U32, rhs: U32, width: U32) ->
             let same_xy = (arena[ranb + 2u32] == x && arena[ranb + 3u32] == y) ||
                 (arena[ranb + 2u32] == y && arena[ranb + 3u32] == x);
             let sh_id = arena[rbnb + 3u32];
-            let sh_is_1 = ptac_node_kind(arena, sh_id) == PTAC_NODE_CONST &&
+            let sh_is_1 = ptac_is_fixed_const(arena, sh_id) &&
                 u32_pair(arena[ptac_node_base(sh_id) + 2u32], arena[ptac_node_base(sh_id) + 3u32]) == 1u64;
             let land = arena[rbnb + 2u32];
             if same_xy && sh_is_1 && ptac_node_op(arena, land) == and_op {
@@ -2833,7 +2952,8 @@ local fn ptac_bv_match_identity(arena: Words, lhs: U32, rhs: U32, width: U32) ->
             }
         }
     }
-    if (lop == OP_I32_OR || lop == OP_I64_OR) && (rop == OP_I32_ADD || rop == OP_I64_ADD) {
+    if (lop == OP_I32_OR && rop == OP_I32_ADD && width <= 32u32) ||
+        (lop == OP_I64_OR && rop == OP_I64_ADD && width == 64u32) {
         let lnb = ptac_node_base(lhs);
         let rnb = ptac_node_base(rhs);
         let x = arena[lnb + 2u32];
@@ -2851,12 +2971,13 @@ local fn ptac_bv_match_identity(arena: Words, lhs: U32, rhs: U32, width: U32) ->
             }
         }
     }
-    if (lop == OP_I32_AND || lop == OP_I64_AND) && (rop == OP_I32_REM_U || rop == OP_I64_REM_U) {
+    if (lop == OP_I32_AND && rop == OP_I32_REM_U && width <= 32u32) ||
+        (lop == OP_I64_AND && rop == OP_I64_REM_U && width == 64u32) {
         let lnb = ptac_node_base(lhs);
         let rnb = ptac_node_base(rhs);
         let x = arena[rnb + 2u32];
         let div_id = arena[rnb + 3u32];
-        if ptac_node_kind(arena, div_id) == PTAC_NODE_CONST {
+        if ptac_is_fixed_const(arena, div_id) {
             let dnb = ptac_node_base(div_id);
             let dv = u32_pair(arena[dnb + 2u32], arena[dnb + 3u32]);
             if dv > 1u64 && (dv & (dv - 1u64)) == 0u64 && dv <= ptac_width_mask(width) {
@@ -2864,8 +2985,8 @@ local fn ptac_bv_match_identity(arena: Words, lhs: U32, rhs: U32, width: U32) ->
                 let la = arena[lnb + 2u32];
                 let lb = arena[lnb + 3u32];
                 var mask_id = 0u32;
-                if la == x && ptac_node_kind(arena, lb) == PTAC_NODE_CONST { mask_id = lb; }
-                else if lb == x && ptac_node_kind(arena, la) == PTAC_NODE_CONST { mask_id = la; }
+                if la == x && ptac_is_fixed_const(arena, lb) { mask_id = lb; }
+                else if lb == x && ptac_is_fixed_const(arena, la) { mask_id = la; }
                 if mask_id != 0u32 {
                     let mnb = ptac_node_base(mask_id);
                     if u32_pair(arena[mnb + 2u32], arena[mnb + 3u32]) == m { return true; }
@@ -2873,14 +2994,15 @@ local fn ptac_bv_match_identity(arena: Words, lhs: U32, rhs: U32, width: U32) ->
             }
         }
     }
-    if (lop == OP_I32_SHR_U || lop == OP_I64_SHR_U) && (rop == OP_I32_DIV_U || rop == OP_I64_DIV_U) {
+    if (lop == OP_I32_SHR_U && rop == OP_I32_DIV_U && width <= 32u32) ||
+        (lop == OP_I64_SHR_U && rop == OP_I64_DIV_U && width == 64u32) {
         let lnb = ptac_node_base(lhs);
         let rnb = ptac_node_base(rhs);
         let x = arena[lnb + 2u32];
         let sh_id = arena[lnb + 3u32];
         let div_id = arena[rnb + 3u32];
-        if arena[rnb + 2u32] == x && ptac_node_kind(arena, sh_id) == PTAC_NODE_CONST &&
-            ptac_node_kind(arena, div_id) == PTAC_NODE_CONST {
+        if arena[rnb + 2u32] == x && ptac_is_fixed_const(arena, sh_id) &&
+            ptac_is_fixed_const(arena, div_id) {
             let sh = u32_pair(arena[ptac_node_base(sh_id) + 2u32], arena[ptac_node_base(sh_id) + 3u32]);
             let dv = u32_pair(arena[ptac_node_base(div_id) + 2u32], arena[ptac_node_base(div_id) + 3u32]);
             if width <= 64u32 && sh > 0u64 && sh < u32_pair(width, 0u32) && dv == (1u64 << sh) { return true; }
@@ -3015,9 +3137,12 @@ local recursive fn ptac_bv_solve_goal(ctx: PtacCtx, goal_id: U32, depth: U32) ->
     let rhs = arena[nb + 3u32];
     let lw = ptac_fixed_width(ptac_node_ty(arena, lhs));
     let rw = ptac_fixed_width(ptac_node_ty(arena, rhs));
-    var width = 32u32;
-    if lw != 0u32 && lw == rw { width = lw; }
-    else if op >= OP_I64_EQ && op <= OP_I64_GE_U { width = 64u32; }
+    if lw != 0u32 && rw != 0u32 && lw != rw { return PVERDICT_UNDECIDED; }
+    let is_op64 = op >= OP_I64_EQ && op <= OP_I64_GE_U;
+    let known_w = if lw != 0u32 { lw } else { rw };
+    if is_op64 && known_w != 0u32 && known_w != 64u32 { return PVERDICT_UNDECIDED; }
+    if !is_op64 && known_w == 64u32 { return PVERDICT_UNDECIDED; }
+    let width = if is_op64 { 64u32 } else if known_w != 0u32 { known_w } else { 32u32 };
 
     let is_eq = op == OP_I32_EQ || op == OP_I64_EQ;
     let is_ne = op == OP_I32_NE || op == OP_I64_NE;

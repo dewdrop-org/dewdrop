@@ -7,8 +7,8 @@
 //   1. Hoisted `requires` -> callee parameter intervals & array-length facts.
 //   2. Hoisted `returns(t => ...)` -> caller `OP_CALL` SSA node intervals AND
 //      conditional enum payload facts (`PFACT_TAG_IDX_LT_LEN`: e.g. `Some(idx) => idx < xs.length`)
-//      attached to dominated caller `OP_OBJECT_LOAD` payload rows.
-//   3. Verified `invariant` / `prove` / `assume` -> in-place elision of redundant:
+//      attached to dominated caller `OP_OBJECT_LOAD` / `OP_DEFERRED_LOAD` payload rows.
+//   3. Kernel-certified `K_CORE` facts -> in-place elision of redundant:
 //        - `OP_GUARD_ZERO`, `OP_GUARD_DIV_OVERFLOW`, `OP_GUARD_BOUNDS`, `OP_GUARD_TRUE` (-> `OP_TOMBSTONE`)
 //        - `OP_RUNTIME_CALL` checked array/view get/set bounds (`RUNTIME_SVC_PROVEN_BOUNDS_BIT`)
 //        - Proven-constant scalar comparisons in non-loop dominated blocks (-> `OP_CONST`)
@@ -485,10 +485,10 @@ fn pbridge_harvest_enum_return_facts(
     }
 }
 
-// Import verified conditional enum payload facts from `OP_CALL` callees onto dominated
 // Extract verified conditional enum payload facts from `OP_CALL` callees onto dominated
-// caller `OP_OBJECT_LOAD` payload rows inside tag-matched blocks, writing `[pay_row, arr_row, tag_blk]`
-// triples into `out_triples` so `proof_driver.dew` can emit `PF_IMPORT_CALL_FACT` BEFORE Pass C!
+// caller `OP_OBJECT_LOAD` / `OP_DEFERRED_LOAD` payload rows inside tag-matched blocks, writing
+// `[pay_row, arr_row, tag_blk]` triples into `out_triples` so `proof_driver.dew` can emit
+// `PF_IMPORT_CALL_FACT` BEFORE Pass C!
 fn pbridge_extract_call_tag_facts(module: Words, tape: Words, out_triples: Words) -> Unit {
     if has_module_info(module) && module[module_info(module) + MOD_INFO_FREESTANDING] != 0u32 { return; }
     let cfacts: Array<U32> = [];
@@ -719,29 +719,94 @@ local fn pbridge_kfact_valid_at(tape: Words, blk_cfg: Words, kfacts: Words, fi: 
     pchk_blk_dominates(tape, blk_cfg, fblk, row)
 }
 
+// Build a row-indexed intrusive bucket list over `kfacts` keyed by primary target row `kfacts[fi + 1]`.
+// Layout of `fidx`: `[n_rows, n_facts, head[0..n_rows], next[0..n_facts]]` with `next[i] < i` (or `U32_MAX`).
+// Returns a bitmask of present fact kinds & scope:
+//   bit 0: PFACT_UINTERVAL, bit 1: PFACT_SINTERVAL, bit 2: PFACT_REL_LT,
+//   bit 3: PFACT_IDX_LT_LEN, bit 4: PFACT_ARR_MIN_LEN, bit 5: PFACT_SCOPE_ROW present.
+local fn pbridge_build_kfact_index(kfacts: Words, tlen: U32, fidx: Words) -> U32 {
+    let n_rows = tlen / TAPE_STRIDE;
+    let n_facts = kfacts.length / PFACT_REC_STRIDE;
+    fidx.push(n_rows);
+    fidx.push(n_facts);
+    var zi = 0u32;
+    while zi < n_rows {
+        invariant zi <= n_rows
+        decreases n_rows - zi
+        fidx.push(U32_MAX);
+        zi = zi + 1u32;
+    }
+    var ni = 0u32;
+    while ni < n_facts {
+        invariant ni <= n_facts
+        decreases n_facts - ni
+        fidx.push(U32_MAX);
+        ni = ni + 1u32;
+    }
+    let next_base = 2u32 + n_rows;
+    var mask = 0u32;
+    var idx = 0u32;
+    while idx < n_facts {
+        invariant idx <= n_facts
+        decreases n_facts - idx
+        let fi = idx * PFACT_REC_STRIDE;
+        let fk = kfacts[fi];
+        if kfacts[fi + 5u32] == PFACT_SCOPE_ROW { mask = mask | 32u32; }
+        let kbit = if fk == PFACT_UINTERVAL { 1u32 }
+            else if fk == PFACT_SINTERVAL { 2u32 }
+            else if fk == PFACT_REL_LT { 4u32 }
+            else if fk == PFACT_IDX_LT_LEN { 8u32 }
+            else if fk == PFACT_ARR_MIN_LEN { 16u32 }
+            else { 0u32 };
+        if kbit != 0u32 {
+            let tgt = kfacts[fi + 1u32];
+            if tgt >= TAPE_FIRST_ROW && tgt < tlen && (tgt % TAPE_STRIDE) == 0u32 {
+                let ri = tgt / TAPE_STRIDE;
+                if ri < n_rows {
+                    fidx[next_base + idx] = fidx[2u32 + ri];
+                    fidx[2u32 + ri] = idx;
+                    mask = mask | kbit;
+                }
+            }
+        }
+        idx = idx + 1u32;
+    }
+    mask
+}
+
 // Query tightest kernel-certified unsigned interval `[lo, hi]` for `ssa_row` valid at `site_row`.
-// Returns true iff at least one certified `PFACT_UINTERVAL` applies.
+// Uses the pre-built row bucket index `fidx` to avoid O(K) scanning.
 local fn pbridge_kfact_uinterval(
     tape: Words,
     blk_cfg: Words,
     kfacts: Words,
+    fidx: Words,
     ssa_site: U64,
     out_lh: Words
 ) -> Bool {
+    if fidx.length < 2u32 { return false; }
+    let n_rows = fidx[0];
+    let n_facts = fidx[1];
     let ssa_row = u32_low(ssa_site);
     let site_row = u32_high(ssa_site);
+    if ssa_row < TAPE_FIRST_ROW || (ssa_row % TAPE_STRIDE) != 0u32 { return false; }
+    let ri = ssa_row / TAPE_STRIDE;
+    if ri >= n_rows || 2u32 + n_rows + n_facts > fidx.length { return false; }
+    let next_base = 2u32 + n_rows;
     var found = false;
     var lo = 0u32;
     var hi = U32_MAX;
-    let klen = kfacts.length;
-    var fi = 0u32;
-    while klen - fi >= PFACT_REC_STRIDE {
-        invariant fi <= klen
-        decreases klen - fi
-        if kfacts[fi] == PFACT_UINTERVAL && kfacts[fi + 1] == ssa_row &&
+    var cur = fidx[2u32 + ri];
+    var steps = 0u32;
+    while cur < n_facts && steps < n_facts {
+        invariant steps <= n_facts
+        decreases n_facts - steps
+        let fi = cur * PFACT_REC_STRIDE;
+        if fi + PFACT_REC_STRIDE <= kfacts.length &&
+            kfacts[fi] == PFACT_UINTERVAL && kfacts[fi + 1u32] == ssa_row &&
             pbridge_kfact_valid_at(tape, blk_cfg, kfacts, fi, site_row) {
-            let flo = kfacts[fi + 3];
-            let fhi = kfacts[fi + 4];
+            let flo = kfacts[fi + 3u32];
+            let fhi = kfacts[fi + 4u32];
             if flo <= fhi {
                 if !found {
                     lo = flo; hi = fhi; found = true;
@@ -751,7 +816,10 @@ local fn pbridge_kfact_uinterval(
                 }
             }
         }
-        fi = fi + PFACT_REC_STRIDE;
+        let nxt = fidx[next_base + cur];
+        if nxt >= cur { break; }
+        cur = nxt;
+        steps = steps + 1u32;
     }
     if !found || lo > hi { return false; }
     out_lh[0] = lo;
@@ -760,28 +828,38 @@ local fn pbridge_kfact_uinterval(
 }
 
 // Query tightest kernel-certified 32-bit signed interval `[slo, shi]` (unbiased two's complement)
-// for `ssa_row` valid at `site_row`. Returns true iff at least one certified `PFACT_SINTERVAL` applies.
+// for `ssa_row` valid at `site_row` using the pre-built row bucket index `fidx`.
 local fn pbridge_kfact_sinterval(
     tape: Words,
     blk_cfg: Words,
     kfacts: Words,
+    fidx: Words,
     ssa_site: U64,
     out_lh: Words
 ) -> Bool {
+    if fidx.length < 2u32 { return false; }
+    let n_rows = fidx[0];
+    let n_facts = fidx[1];
     let ssa_row = u32_low(ssa_site);
     let site_row = u32_high(ssa_site);
+    if ssa_row < TAPE_FIRST_ROW || (ssa_row % TAPE_STRIDE) != 0u32 { return false; }
+    let ri = ssa_row / TAPE_STRIDE;
+    if ri >= n_rows || 2u32 + n_rows + n_facts > fidx.length { return false; }
+    let next_base = 2u32 + n_rows;
     var found = false;
     var blo = 0u32;
     var bhi = U32_MAX;
-    let klen = kfacts.length;
-    var fi = 0u32;
-    while klen - fi >= PFACT_REC_STRIDE {
-        invariant fi <= klen
-        decreases klen - fi
-        if kfacts[fi] == PFACT_SINTERVAL && kfacts[fi + 1] == ssa_row &&
+    var cur = fidx[2u32 + ri];
+    var steps = 0u32;
+    while cur < n_facts && steps < n_facts {
+        invariant steps <= n_facts
+        decreases n_facts - steps
+        let fi = cur * PFACT_REC_STRIDE;
+        if fi + PFACT_REC_STRIDE <= kfacts.length &&
+            kfacts[fi] == PFACT_SINTERVAL && kfacts[fi + 1u32] == ssa_row &&
             pbridge_kfact_valid_at(tape, blk_cfg, kfacts, fi, site_row) {
-            let fblo = kfacts[fi + 3] ^ U32_SIGN_BIT;
-            let fbhi = kfacts[fi + 4] ^ U32_SIGN_BIT;
+            let fblo = kfacts[fi + 3u32] ^ U32_SIGN_BIT;
+            let fbhi = kfacts[fi + 4u32] ^ U32_SIGN_BIT;
             if fblo <= fbhi {
                 if !found {
                     blo = fblo; bhi = fbhi; found = true;
@@ -791,12 +869,158 @@ local fn pbridge_kfact_sinterval(
                 }
             }
         }
-        fi = fi + PFACT_REC_STRIDE;
+        let nxt = fidx[next_base + cur];
+        if nxt >= cur { break; }
+        cur = nxt;
+        steps = steps + 1u32;
     }
     if !found || blo > bhi { return false; }
     out_lh[0] = blo ^ U32_SIGN_BIT;
     out_lh[1] = bhi ^ U32_SIGN_BIT;
     true
+}
+
+// Indexed lookup for `PFACT_REL_LT(idx, len)` valid at `site_row`.
+local fn pbridge_has_rel_lt_at(
+    tape: Words,
+    blk_cfg: Words,
+    kfacts: Words,
+    fidx: Words,
+    idx_len: U64,
+    site_row: U32
+) -> Bool {
+    if fidx.length < 2u32 { return false; }
+    let n_rows = fidx[0];
+    let n_facts = fidx[1];
+    let idx = u32_low(idx_len);
+    let len = u32_high(idx_len);
+    if idx == len || idx < TAPE_FIRST_ROW || (idx % TAPE_STRIDE) != 0u32 { return false; }
+    let ri = idx / TAPE_STRIDE;
+    if ri >= n_rows || 2u32 + n_rows + n_facts > fidx.length { return false; }
+    let next_base = 2u32 + n_rows;
+    var cur = fidx[2u32 + ri];
+    var steps = 0u32;
+    while cur < n_facts && steps < n_facts {
+        invariant steps <= n_facts
+        decreases n_facts - steps
+        let fi = cur * PFACT_REC_STRIDE;
+        if fi + PFACT_REC_STRIDE <= kfacts.length &&
+            kfacts[fi] == PFACT_REL_LT && kfacts[fi + 1u32] == idx && kfacts[fi + 2u32] == len &&
+            kfacts[fi + 4u32] == 0u32 && (kfacts[fi + 5u32] != 0u32 || kfacts[fi + 3u32] == 0u32) &&
+            pbridge_kfact_valid_at(tape, blk_cfg, kfacts, fi, site_row) {
+            return true;
+        }
+        let nxt = fidx[next_base + cur];
+        if nxt >= cur { break; }
+        cur = nxt;
+        steps = steps + 1u32;
+    }
+    false
+}
+
+// Verify that no array shrink invalidates fact `fi` between its scope block and `sctx[0]` (`row`).
+// `sctx = [row, row_i_sp, loop_end_i_sp, cur_loop_hdr, cur_loop_end, shrunk_u32, arg_a, arg_b]`.
+local fn pbridge_kfact_no_shrink(kfacts: Words, fi: U32, shrink_pfx: Words, sctx: Words) -> Bool {
+    if sctx.length < 6u32 { return false; }
+    prove sctx.length >= 6u32
+    let row = sctx[0];
+    let row_i_sp = sctx[1];
+    let loop_end_i_sp = sctx[2];
+    let cur_loop_hdr = sctx[3];
+    let cur_loop_end = sctx[4];
+    let shrunk = sctx[5] != 0u32;
+    let sblk = pbridge_kfact_scope_blk(kfacts, fi);
+    if sblk != 0u32 {
+        let sb_i = (sblk + TAPE_STRIDE) / TAPE_STRIDE;
+        let pre_sh = sb_i < row_i_sp && row_i_sp < shrink_pfx.length &&
+            shrink_pfx[row_i_sp] != shrink_pfx[sb_i];
+        let post_sh = cur_loop_end != 0u32 && sblk <= cur_loop_hdr &&
+            row < cur_loop_end && (loop_end_i_sp == 0u32 || loop_end_i_sp >= shrink_pfx.length ||
+            shrink_pfx[loop_end_i_sp] != shrink_pfx[row_i_sp + 1u32]);
+        return !pre_sh && !post_sh;
+    }
+    !shrunk && row_i_sp < shrink_pfx.length && shrink_pfx.length > 1u32 && shrink_pfx[row_i_sp] == shrink_pfx[1]
+}
+
+// Indexed lookup for `PFACT_IDX_LT_LEN(sctx[6]=idx_r, sctx[7]=arr_r)` valid and unshrunk at `sctx[0]`.
+local fn pbridge_has_idx_lt_len_at(
+    tape: Words,
+    blk_cfg: Words,
+    kfacts: Words,
+    fidx: Words,
+    shrink_pfx: Words,
+    sctx: Words
+) -> Bool {
+    if fidx.length < 2u32 || sctx.length < 8u32 { return false; }
+    let n_rows = fidx[0];
+    let n_facts = fidx[1];
+    let row = sctx[0];
+    let idx_r = sctx[6];
+    let arr_r = sctx[7];
+    if idx_r < TAPE_FIRST_ROW || (idx_r % TAPE_STRIDE) != 0u32 { return false; }
+    let ri = idx_r / TAPE_STRIDE;
+    if ri >= n_rows || 2u32 + n_rows + n_facts > fidx.length { return false; }
+    let next_base = 2u32 + n_rows;
+    var cur = fidx[2u32 + ri];
+    var steps = 0u32;
+    while cur < n_facts && steps < n_facts {
+        invariant steps <= n_facts
+        decreases n_facts - steps
+        let fi = cur * PFACT_REC_STRIDE;
+        if fi + PFACT_REC_STRIDE <= kfacts.length &&
+            kfacts[fi] == PFACT_IDX_LT_LEN && kfacts[fi + 1u32] == idx_r && kfacts[fi + 2u32] == arr_r &&
+            kfacts[fi + 4u32] == 0u32 && (kfacts[fi + 5u32] != 0u32 || kfacts[fi + 3u32] == 0u32) &&
+            pbridge_kfact_valid_at(tape, blk_cfg, kfacts, fi, row) &&
+            pbridge_kfact_no_shrink(kfacts, fi, shrink_pfx, sctx) {
+            return true;
+        }
+        let nxt = fidx[next_base + cur];
+        if nxt >= cur { break; }
+        cur = nxt;
+        steps = steps + 1u32;
+    }
+    false
+}
+
+// Indexed lookup for `PFACT_ARR_MIN_LEN(sctx[7]=arr_r) > sctx[6]=idx_hi` valid and unshrunk at `sctx[0]`.
+local fn pbridge_has_arr_min_len_at(
+    tape: Words,
+    blk_cfg: Words,
+    kfacts: Words,
+    fidx: Words,
+    shrink_pfx: Words,
+    sctx: Words
+) -> Bool {
+    if fidx.length < 2u32 || sctx.length < 8u32 { return false; }
+    let n_rows = fidx[0];
+    let n_facts = fidx[1];
+    let row = sctx[0];
+    let idx_hi = sctx[6];
+    let arr_r = sctx[7];
+    if arr_r < TAPE_FIRST_ROW || (arr_r % TAPE_STRIDE) != 0u32 { return false; }
+    let ri = arr_r / TAPE_STRIDE;
+    if ri >= n_rows || 2u32 + n_rows + n_facts > fidx.length { return false; }
+    let next_base = 2u32 + n_rows;
+    var cur = fidx[2u32 + ri];
+    var steps = 0u32;
+    while cur < n_facts && steps < n_facts {
+        invariant steps <= n_facts
+        decreases n_facts - steps
+        let fi = cur * PFACT_REC_STRIDE;
+        if fi + PFACT_REC_STRIDE <= kfacts.length &&
+            kfacts[fi] == PFACT_ARR_MIN_LEN && kfacts[fi + 1u32] == arr_r &&
+            kfacts[fi + 2u32] == 0u32 && (kfacts[fi + 5u32] != 0u32 || kfacts[fi + 4u32] == 0u32) &&
+            idx_hi < kfacts[fi + 3u32] &&
+            pbridge_kfact_valid_at(tape, blk_cfg, kfacts, fi, row) &&
+            pbridge_kfact_no_shrink(kfacts, fi, shrink_pfx, sctx) {
+            return true;
+        }
+        let nxt = fidx[next_base + cur];
+        if nxt >= cur { break; }
+        cur = nxt;
+        steps = steps + 1u32;
+    }
+    false
 }
 
 // Pure, strictly kernel-bound Pass D transformation over an SSA tape using ONLY `kfacts`
@@ -807,14 +1031,15 @@ fn pbridge_apply_kfacts_to_tape(tape: Words, kfacts: Words, arr_shrunk: Words) -
     let klen = kfacts.length;
     let tlen = tape.length;
     if klen < PFACT_REC_STRIDE || tlen <= TAPE_FIRST_ROW { return 0u32; }
-    var has_scoped = false;
-    var fi = 0u32;
-    while klen - fi >= PFACT_REC_STRIDE {
-        invariant fi <= klen
-        decreases klen - fi
-        if kfacts[fi + 5] == PFACT_SCOPE_ROW { has_scoped = true; break; }
-        fi = fi + PFACT_REC_STRIDE;
-    }
+    let fidx: Array<U32> = [];
+    let k_mask = pbridge_build_kfact_index(kfacts, tlen, &fidx);
+    if (k_mask & 31u32) == 0u32 { return 0u32; }
+    let has_uiv = (k_mask & 1u32) != 0u32;
+    let has_siv = (k_mask & 2u32) != 0u32;
+    let has_rel_lt = (k_mask & 4u32) != 0u32;
+    let has_idx_lt_len = (k_mask & 8u32) != 0u32;
+    let has_arr_min_len = (k_mask & 16u32) != 0u32;
+    let has_scoped = (k_mask & 32u32) != 0u32;
     let blk_cfg: Array<U32> = [];
     if has_scoped {
         pchk_build_cfg_info(tape, &blk_cfg);
@@ -878,6 +1103,7 @@ fn pbridge_apply_kfacts_to_tape(tape: Words, kfacts: Words, arr_shrunk: Words) -
     let shrink_pfx = &shrink_pfx_buf;
     let lh: Array<U32> = [0u32, 0u32];
     let lh2: Array<U32> = [0u32, 0u32];
+    let sctx: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     var cur_loop_hdr = 0u32;
     var cur_loop_end = 0u32;
     var changes = 0u32;
@@ -907,9 +1133,9 @@ fn pbridge_apply_kfacts_to_tape(tape: Words, kfacts: Words, arr_shrunk: Words) -
             let a = tape[row + 1];
             if a >= TAPE_FIRST_ROW && a < tape.length {
                 var safe_nz = false;
-                if pbridge_kfact_uinterval(tape, &blk_cfg, kfacts, u32_pair(a, row), &lh) && lh[0] >= 1u32 {
+                if has_uiv && pbridge_kfact_uinterval(tape, &blk_cfg, kfacts, &fidx, u32_pair(a, row), &lh) && lh[0] >= 1u32 {
                     safe_nz = true;
-                } else if pbridge_kfact_sinterval(tape, &blk_cfg, kfacts, u32_pair(a, row), &lh) {
+                } else if has_siv && pbridge_kfact_sinterval(tape, &blk_cfg, kfacts, &fidx, u32_pair(a, row), &lh) {
                     let blo = lh[0] ^ U32_SIGN_BIT;
                     let bhi = lh[1] ^ U32_SIGN_BIT;
                     if blo > U32_SIGN_BIT || bhi < U32_SIGN_BIT { safe_nz = true; }
@@ -929,7 +1155,8 @@ fn pbridge_apply_kfacts_to_tape(tape: Words, kfacts: Words, arr_shrunk: Words) -
                     else if ty == TY_I16 { 65535u32 }
                     else if ty == TY_I32 || ty == TY_ISIZE32 { U32_MAX }
                     else { 0u32 };
-                if neg1_u != 0u32 && pbridge_kfact_sinterval(tape, &blk_cfg, kfacts, u32_pair(b, row), &lh) {
+                if neg1_u != 0u32 && has_siv &&
+                    pbridge_kfact_sinterval(tape, &blk_cfg, kfacts, &fidx, u32_pair(b, row), &lh) {
                     let blo = lh[0] ^ U32_SIGN_BIT;
                     let bhi = lh[1] ^ U32_SIGN_BIT;
                     // In biased u32 signed order: -1 is `0x7FFF_FFFF`, 0 is `0x8000_0000` (`U32_SIGN_BIT`).
@@ -937,8 +1164,8 @@ fn pbridge_apply_kfacts_to_tape(tape: Words, kfacts: Words, arr_shrunk: Words) -
                         safe_b = true;
                     }
                 }
-                if !safe_b && neg1_u != 0u32 &&
-                    pbridge_kfact_uinterval(tape, &blk_cfg, kfacts, u32_pair(b, row), &lh) && lh[1] < neg1_u {
+                if !safe_b && neg1_u != 0u32 && has_uiv &&
+                    pbridge_kfact_uinterval(tape, &blk_cfg, kfacts, &fidx, u32_pair(b, row), &lh) && lh[1] < neg1_u {
                     safe_b = true;
                 }
                 if safe_b {
@@ -948,8 +1175,8 @@ fn pbridge_apply_kfacts_to_tape(tape: Words, kfacts: Words, arr_shrunk: Words) -
             }
         } else if op == OP_GUARD_TRUE {
             let cond = tape[row + 1];
-            if cond >= TAPE_FIRST_ROW && cond < tape.length &&
-                pbridge_kfact_uinterval(tape, &blk_cfg, kfacts, u32_pair(cond, row), &lh) &&
+            if has_uiv && cond >= TAPE_FIRST_ROW && cond < tape.length &&
+                pbridge_kfact_uinterval(tape, &blk_cfg, kfacts, &fidx, u32_pair(cond, row), &lh) &&
                 lh[0] == 1u32 && lh[1] == 1u32 {
                 pbridge_tombstone_row(tape, row);
                 changes = changes + 1u32;
@@ -958,21 +1185,11 @@ fn pbridge_apply_kfacts_to_tape(tape: Words, kfacts: Words, arr_shrunk: Words) -
             let idx = tape[row + 1];
             let len = tape[row + 2];
             if idx >= TAPE_FIRST_ROW && idx < tape.length && len >= TAPE_FIRST_ROW && len < tape.length {
-                var safe_b = false;
-                fi = 0u32;
-                while fi + PFACT_REC_STRIDE <= kfacts.length {
-                    if kfacts[fi] == PFACT_REL_LT && kfacts[fi + 1] == idx && kfacts[fi + 2] == len &&
-                        idx != len && kfacts[fi + 4] == 0u32 &&
-                        (kfacts[fi + 5] != 0u32 || kfacts[fi + 3] == 0u32) &&
-                        pbridge_kfact_valid_at(tape, &blk_cfg, kfacts, fi, row) {
-                        safe_b = true;
-                        break;
-                    }
-                    fi = fi + PFACT_REC_STRIDE;
-                }
-                if !safe_b &&
-                    pbridge_kfact_uinterval(tape, &blk_cfg, kfacts, u32_pair(idx, row), &lh) &&
-                    pbridge_kfact_uinterval(tape, &blk_cfg, kfacts, u32_pair(len, row), &lh2) &&
+                var safe_b = has_rel_lt &&
+                    pbridge_has_rel_lt_at(tape, &blk_cfg, kfacts, &fidx, u32_pair(idx, len), row);
+                if !safe_b && has_uiv &&
+                    pbridge_kfact_uinterval(tape, &blk_cfg, kfacts, &fidx, u32_pair(idx, row), &lh) &&
+                    pbridge_kfact_uinterval(tape, &blk_cfg, kfacts, &fidx, u32_pair(len, row), &lh2) &&
                     lh[1] < lh2[0] {
                     safe_b = true;
                 }
@@ -984,7 +1201,8 @@ fn pbridge_apply_kfacts_to_tape(tape: Words, kfacts: Words, arr_shrunk: Words) -
         } else if op == OP_RUNTIME_CALL {
             let raw_svc = tape[row + 1];
             let svc = raw_svc & RUNTIME_SVC_MASK;
-            if pbridge_is_arr_bounds_svc(svc) && (raw_svc & RUNTIME_SVC_PROVEN_BOUNDS_BIT) == 0u32 {
+            if (has_idx_lt_len || (has_arr_min_len && has_uiv)) &&
+                pbridge_is_arr_bounds_svc(svc) && (raw_svc & RUNTIME_SVC_PROVEN_BOUNDS_BIT) == 0u32 {
                 let a0 = tape[row + 2];
                 let a1 = if a0 >= TAPE_FIRST_ROW && a0 < tape.length && tape[a0] == OP_ARG_LINK { tape[a0 + 2] } else { 0u32 };
                 if a1 >= TAPE_FIRST_ROW && a1 < tape.length && tape[a1] == OP_ARG_LINK {
@@ -1013,58 +1231,20 @@ fn pbridge_apply_kfacts_to_tape(tape: Words, kfacts: Words, arr_shrunk: Words) -
                     let ar_root_idx = pabs_row_idx(pabs_unwrap_arr_owner(tape, arr_r));
                     let shrunk = (ar_idx < arr_shrunk.length && arr_shrunk[ar_idx] != 0u32) ||
                         (ar_root_idx < arr_shrunk.length && arr_shrunk[ar_root_idx] != 0u32);
-                    var in_bounds = false;
-                    fi = 0u32;
-                    while fi + PFACT_REC_STRIDE <= kfacts.length {
-                        if kfacts[fi] == PFACT_IDX_LT_LEN && kfacts[fi + 1] == idx_r && kfacts[fi + 2] == arr_r &&
-                            kfacts[fi + 4] == 0u32 && (kfacts[fi + 5] != 0u32 || kfacts[fi + 3] == 0u32) &&
-                            pbridge_kfact_valid_at(tape, &blk_cfg, kfacts, fi, row) {
-                            let sblk = pbridge_kfact_scope_blk(kfacts, fi);
-                            if sblk != 0u32 {
-                                let sb_i = (sblk + TAPE_STRIDE) / TAPE_STRIDE;
-                                let pre_sh = sb_i < row_i_sp && row_i_sp < shrink_pfx.length &&
-                                    shrink_pfx[row_i_sp] != shrink_pfx[sb_i];
-                                let post_sh = cur_loop_end != 0u32 && sblk <= cur_loop_hdr &&
-                                    row < cur_loop_end && (loop_end_i_sp == 0u32 || loop_end_i_sp >= shrink_pfx.length ||
-                                    shrink_pfx[loop_end_i_sp] != shrink_pfx[row_i_sp + 1u32]);
-                                if !pre_sh && !post_sh {
-                                    in_bounds = true;
-                                    break;
-                                }
-                            } else if !shrunk && row_i_sp < shrink_pfx.length && shrink_pfx[row_i_sp] == shrink_pfx[1] {
-                                in_bounds = true;
-                                break;
-                            }
-                        }
-                        fi = fi + PFACT_REC_STRIDE;
-                    }
-                    if !in_bounds &&
-                        pbridge_kfact_uinterval(tape, &blk_cfg, kfacts, u32_pair(idx_r, row), &lh) {
-                        fi = 0u32;
-                        while fi + PFACT_REC_STRIDE <= kfacts.length {
-                            if kfacts[fi] == PFACT_ARR_MIN_LEN && kfacts[fi + 1] == arr_r &&
-                                kfacts[fi + 2] == 0u32 && (kfacts[fi + 5] != 0u32 || kfacts[fi + 4] == 0u32) &&
-                                lh[1] < kfacts[fi + 3] &&
-                                pbridge_kfact_valid_at(tape, &blk_cfg, kfacts, fi, row) {
-                                let sblk = pbridge_kfact_scope_blk(kfacts, fi);
-                                if sblk != 0u32 {
-                                    let sb_i = (sblk + TAPE_STRIDE) / TAPE_STRIDE;
-                                    let pre_sh = sb_i < row_i_sp && row_i_sp < shrink_pfx.length &&
-                                        shrink_pfx[row_i_sp] != shrink_pfx[sb_i];
-                                    let post_sh = cur_loop_end != 0u32 && sblk <= cur_loop_hdr &&
-                                        row < cur_loop_end && (loop_end_i_sp == 0u32 || loop_end_i_sp >= shrink_pfx.length ||
-                                        shrink_pfx[loop_end_i_sp] != shrink_pfx[row_i_sp + 1u32]);
-                                    if !pre_sh && !post_sh {
-                                        in_bounds = true;
-                                        break;
-                                    }
-                                } else if !shrunk && row_i_sp < shrink_pfx.length && shrink_pfx[row_i_sp] == shrink_pfx[1] {
-                                    in_bounds = true;
-                                    break;
-                                }
-                            }
-                            fi = fi + PFACT_REC_STRIDE;
-                        }
+                    sctx[0] = row;
+                    sctx[1] = row_i_sp;
+                    sctx[2] = loop_end_i_sp;
+                    sctx[3] = cur_loop_hdr;
+                    sctx[4] = cur_loop_end;
+                    sctx[5] = if shrunk { 1u32 } else { 0u32 };
+                    sctx[6] = idx_r;
+                    sctx[7] = arr_r;
+                    var in_bounds = has_idx_lt_len &&
+                        pbridge_has_idx_lt_len_at(tape, &blk_cfg, kfacts, &fidx, shrink_pfx, &sctx);
+                    if !in_bounds && has_arr_min_len && has_uiv &&
+                        pbridge_kfact_uinterval(tape, &blk_cfg, kfacts, &fidx, u32_pair(idx_r, row), &lh) {
+                        sctx[6] = lh[1];
+                        in_bounds = pbridge_has_arr_min_len_at(tape, &blk_cfg, kfacts, &fidx, shrink_pfx, &sctx);
                     }
                     if in_bounds {
                         tape[row + 1] = raw_svc | RUNTIME_SVC_PROVEN_BOUNDS_BIT;
@@ -1072,8 +1252,8 @@ fn pbridge_apply_kfacts_to_tape(tape: Words, kfacts: Words, arr_shrunk: Words) -
                     }
                 }
             }
-        } else if cur_loop_end == 0u32 && (pabs_is_u32_cmp(op) || pabs_is_u64_cmp(op)) {
-            if pbridge_kfact_uinterval(tape, &blk_cfg, kfacts, u32_pair(row, row), &lh) &&
+        } else if cur_loop_end == 0u32 && has_uiv && (pabs_is_u32_cmp(op) || pabs_is_u64_cmp(op)) {
+            if pbridge_kfact_uinterval(tape, &blk_cfg, kfacts, &fidx, u32_pair(row, row), &lh) &&
                 lh[0] == lh[1] && lh[0] <= 1u32 {
                 tape[row] = OP_CONST;
                 tape[row + 1] = lh[0];

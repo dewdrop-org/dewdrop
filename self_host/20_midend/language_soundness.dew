@@ -1612,8 +1612,70 @@ spec fn t3_check_pass_d_array_truncate_blocked_real() -> Bool {
 //   - bounded recursion depth prologue (`OP_I32_LT_U` + `OP_GUARD_TRUE`) vs `eval_call_enter`
 // ============================================================================
 
-// Lowered SSA handle-liveness guard (`alive != 0 && h_gen == slot_gen`) matches `eval_mem_deref`
-// on both live handles (normal return) and stale/reclaimed handles (trap).
+// Step a lowered SSA tape with an explicit `mem` backing array for `OP_OBJECT_LOAD`.
+// Returns u32_pair(status, value_lo) where status: 0=OK, 1=TRAP, 2=FUEL/ERR.
+spec fn t3_step_ssa_mem_tape(tape: &Array<U32>, mem: &Array<U32>, p0: U32, p1: U32, fuel: U32) -> U64 {
+    let tlen = tape.length;
+    if (tlen % TAPE_STRIDE) != 0u32 || tlen < TAPE_FIRST_ROW { return u32_pair(2u32, 0u32); }
+    let vals: Array<U32> = [0u32];
+    var r0 = TAPE_FIRST_ROW;
+    while r0 + TAPE_STRIDE <= tlen {
+        let op0 = tape[r0];
+        var init_v = 0u32;
+        if op0 == OP_CONST {
+            if tape[r0 + 2] != 0u32 { return u32_pair(2u32, 0u32); }
+            init_v = tape[r0 + 1];
+        } else if op0 == OP_PARAM {
+            let ord = tape[r0 + 1];
+            if ord > 1u32 { return u32_pair(2u32, 0u32); }
+            init_v = if ord == 0u32 { p0 } else { p1 };
+        }
+        vals.push(init_v);
+        r0 = r0 + TAPE_STRIDE;
+    }
+    var pc = TAPE_FIRST_ROW;
+    var steps = 0u32;
+    while pc >= TAPE_FIRST_ROW && pc + TAPE_STRIDE <= tlen && steps < fuel {
+        steps = steps + 1u32;
+        let row = pc;
+        let op = tape[pc];
+        pc = pc + TAPE_STRIDE;
+        if op == OP_CONST || op == OP_PARAM || op == OP_TOMBSTONE || op == OP_DEBUG { continue; }
+        let a = tape[row + 1];
+        let b = tape[row + 2];
+        if op == OP_OBJECT_LOAD {
+            if a < TAPE_FIRST_ROW || a >= tlen || (a % TAPE_STRIDE) != 0u32 { return u32_pair(2u32, 0u32); }
+            let base = vals[a / TAPE_STRIDE];
+            if base >= mem.length || b >= mem.length - base { return u32_pair(2u32, 0u32); }
+            vals[row / TAPE_STRIDE] = mem[base + b];
+            continue;
+        }
+        if (op >= OP_I32_EQ && op <= OP_I32_GE_U) || (op >= OP_I32_ADD && op <= OP_I32_SHR_U) {
+            if a < TAPE_FIRST_ROW || a >= tlen || (a % TAPE_STRIDE) != 0u32 ||
+                b < TAPE_FIRST_ROW || b >= tlen || (b % TAPE_STRIDE) != 0u32 { return u32_pair(2u32, 0u32); }
+            let ev = eval_apply_ssa_binop(op, u32_pair(vals[a / TAPE_STRIDE], 0u32), u32_pair(vals[b / TAPE_STRIDE], 0u32));
+            if ev.err != 0u32 {
+                return u32_pair(if ev.err == 10u32 || ev.err == 11u32 { 1u32 } else { 2u32 }, ev.err);
+            }
+            vals[row / TAPE_STRIDE] = u32_low(ev.bits);
+            continue;
+        }
+        if op == OP_GUARD_TRUE {
+            if a < TAPE_FIRST_ROW || a >= tlen || (a % TAPE_STRIDE) != 0u32 { return u32_pair(2u32, 0u32); }
+            if vals[a / TAPE_STRIDE] == 0u32 { return u32_pair(1u32, 15u32); }
+            continue;
+        }
+        if op == OP_RETURN {
+            if a < TAPE_FIRST_ROW || a >= tlen || (a % TAPE_STRIDE) != 0u32 { return u32_pair(2u32, 0u32); }
+            return u32_pair(0u32, vals[a / TAPE_STRIDE]);
+        }
+        return u32_pair(2u32, 0u32);
+    }
+    u32_pair(2u32, 0u32)
+}
+
+// Lowered SSA handle-liveness guard (`alive != 0 && h_gen == slot_gen`) + post-guard
+// `OP_OBJECT_LOAD` matches `eval_mem_deref` on both live handles and stale/reclaimed handles.
 spec fn t3_check_handle_guard_lowering(reclaim: U32, val: U32) -> Bool {
     let mem: Array<U32> = [];
     eval_mem_init(&mem, 2u32, 4u32);
@@ -1629,22 +1691,23 @@ spec fn t3_check_handle_guard_lowering(reclaim: U32, val: U32) -> Bool {
     }
     let src = eval_mem_deref(&mem, h, 4u32);
     let base = 4u32 + u32_low(h.bits) * 5u32;
-    let alive = mem[base];
-    let slot_gen = mem[base + 1u32];
     let h_gen = u32_high(h.bits);
-    // SSA tape lowering of checked handle guard: `r_g = (slot_gen == h_gen); r_ok = alive & r_g; guard.true(r_ok); return val`
+    // SSA tape lowering of checked handle dereference:
+    //   alive = load(base, 0); slot_gen = load(base, 1);
+    //   guard.true(alive & (slot_gen == h_gen)); return load(base, 3)
     let t: Array<U32> = [
         0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,                    // 0
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: alive (0/1)
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: slot_gen
-        OP_PARAM, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 21: h_gen
-        OP_I32_EQ, 14u32, 21u32, 0u32, 0u32, 0u32, TY_BOOL,          // 28: slot_gen == h_gen
-        OP_I32_AND, 7u32, 28u32, 0u32, 0u32, 0u32, TY_U32,           // 35: alive & gen_eq
-        OP_GUARD_TRUE, 35u32, 0u32, 0u32, 0u32, 0u32, 0u32,          // 42: trap if stale!
-        OP_CONST, mem[base + 3u32], 0u32, 0u32, 0u32, 0u32, TY_U32,  // 49: loaded slot value
-        OP_RETURN, 49u32, 0u32, 0u32, 0u32, 0u32, TY_U32             // 56: return
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: slot base in mem
+        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: h_gen
+        OP_OBJECT_LOAD, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 21: alive = mem[base + 0]
+        OP_OBJECT_LOAD, 7u32, 1u32, 0u32, 0u32, 0u32, TY_U32,        // 28: slot_gen = mem[base + 1]
+        OP_I32_EQ, 28u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,          // 35: slot_gen == h_gen
+        OP_I32_AND, 21u32, 35u32, 0u32, 0u32, 0u32, TY_U32,          // 42: alive & gen_eq
+        OP_GUARD_TRUE, 42u32, 0u32, 0u32, 0u32, 0u32, 0u32,          // 49: trap if stale!
+        OP_OBJECT_LOAD, 7u32, 3u32, 0u32, 0u32, 0u32, TY_U32,        // 56: load payload = mem[base + 3]
+        OP_RETURN, 56u32, 0u32, 0u32, 0u32, 0u32, TY_U32             // 63: return
     ];
-    let ssa = t3_step_ssa_cfg_tape(&t, alive, slot_gen, h_gen, 32u32);
+    let ssa = t3_step_ssa_mem_tape(&t, &mem, base, h_gen, 32u32);
     if src.err != 0u32 {
         return src.err == 13u32 && u32_low(ssa) == 1u32;
     }

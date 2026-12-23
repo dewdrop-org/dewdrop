@@ -278,6 +278,48 @@ fn driver_hash32(data: Address, bytes: U32) -> U32 {
     hash
 }
 
+fn define_table_grow(state: Address, count: U32) -> Bool {
+    let required = u32_pair(count + 1, 0) << 5;
+    let previous = raw_load64(state + STATE_DEFINE_TABLE + 8);
+    if previous != 0 && required <= (previous >> 1) { return true; }
+    var new_extent = if previous == 0 { 65536u64 } else { previous << 1 };
+    while (new_extent >> 1) < required { new_extent = new_extent << 1; }
+    let replacement = checked_take_scratch(new_extent);
+    if replacement == 0 { return false; }
+    prove replacement >= 1u64;
+    let old = raw_load64(state + STATE_DEFINE_TABLE);
+    if previous != 0 && count != 0 {
+        memcpy(replacement, old, u32_pair(count, 0) << 5);
+    }
+    let half = new_extent >> 1;
+    let buckets = replacement + half;
+    let nbuckets = u32_low(half >> 2);
+    var z = 0u32;
+    while z < nbuckets {
+        invariant z <= nbuckets
+        decreases nbuckets - z
+        raw_store32(buckets + (u32_pair(z, 0) << 2), 0);
+        z = z + 1;
+    }
+    let bmask = nbuckets - 1;
+    var i = 0u32;
+    while i < count {
+        invariant i <= count
+        decreases count - i
+        let entry = replacement + (u32_pair(i, 0) << 5);
+        let bcell = buckets + (u32_pair(raw_load32(entry + 24) & bmask, 0) << 2);
+        raw_store32(entry + 28, raw_load32(bcell));
+        raw_store32(bcell, i + 1);
+        i = i + 1;
+    }
+    if previous != 0 {
+        checked_release_scratch(old, previous, 0);
+    }
+    raw_store64(state + STATE_DEFINE_TABLE, replacement);
+    raw_store64(state + STATE_DEFINE_TABLE + 8, new_extent);
+    true
+}
+
 fn add_define_arg(state: Address, argument: Address, bytes: U32) -> Bool {
     if bytes == 0 {
         driver_message(TXT_ERR_BAD_DEFINE);
@@ -308,24 +350,35 @@ fn add_define_arg(state: Address, argument: Address, bytes: U32) -> Bool {
     }
     let name_hash = driver_hash32(name, name_bytes);
     let count = raw_load32(state + STATE_DEFINE_COUNT);
-    let table = raw_load64(state + STATE_DEFINE_TABLE);
-    var idx = 0u32;
-    while idx < count {
-        invariant idx <= count
-        decreases count - idx
-        let entry = table + (u32_pair(idx, 0) << 5);
-        if raw_load32(entry + 24) == name_hash && raw_load32(entry + 8) == name_bytes &&
-            driver_equal(raw_load64(entry), name, name_bytes) {
-            report_argument(TXT_ERR_DUP_DEFINE, name, name_bytes);
-            return false;
+    let extent = raw_load64(state + STATE_DEFINE_TABLE + 8);
+    if count != 0 && extent != 0 {
+        let table = raw_load64(state + STATE_DEFINE_TABLE);
+        let half = extent >> 1;
+        let bmask = u32_low(half >> 2) - 1;
+        var cur = raw_load32(table + half + (u32_pair(name_hash & bmask, 0) << 2));
+        var steps = 0u32;
+        while cur != 0 && steps < count {
+            invariant steps <= count
+            decreases count - steps
+            let entry = table + (u32_pair(cur - 1, 0) << 5);
+            if raw_load32(entry + 24) == name_hash && raw_load32(entry + 8) == name_bytes &&
+                driver_equal(raw_load64(entry), name, name_bytes) {
+                report_argument(TXT_ERR_DUP_DEFINE, name, name_bytes);
+                return false;
+            }
+            cur = raw_load32(entry + 28);
+            steps = steps + 1;
         }
-        idx = idx + 1;
     }
-    if !driver_grow_table(state + STATE_DEFINE_TABLE, count, 32) {
+    if !define_table_grow(state, count) {
         driver_message(TXT_ERR_STORE_DEFINE);
         return false;
     }
-    let slot = raw_load64(state + STATE_DEFINE_TABLE) + (u32_pair(count, 0) << 5);
+    let table2 = raw_load64(state + STATE_DEFINE_TABLE);
+    let half2 = raw_load64(state + STATE_DEFINE_TABLE + 8) >> 1;
+    let bmask2 = u32_low(half2 >> 2) - 1;
+    let bcell = table2 + half2 + (u32_pair(name_hash & bmask2, 0) << 2);
+    let slot = table2 + (u32_pair(count, 0) << 5);
     raw_store64(slot, name);
     raw_store32(slot + 8, name_bytes);
     if eq < bytes {
@@ -337,7 +390,8 @@ fn add_define_arg(state: Address, argument: Address, bytes: U32) -> Bool {
         raw_store64(slot + 16, 0);
     }
     raw_store32(slot + 24, name_hash);
-    raw_store32(slot + 28, 0);
+    raw_store32(slot + 28, raw_load32(bcell));
+    raw_store32(bcell, count + 1);
     raw_store32(state + STATE_DEFINE_COUNT, count + 1);
     true
 }
@@ -477,28 +531,93 @@ fn set_debug_option(state: Address, kind: U32, value: Address, bytes: U32) -> Bo
     true
 }
 
+fn module_table_place(table: Address, cap: U32, name: Address, bytes: U32, id: U32) -> Unit {
+    if cap == 0 { return; }
+    let mask = cap - 1;
+    let name_hash = driver_hash32(name, bytes);
+    var slot = name_hash & mask;
+    var steps = 0u32;
+    while steps < cap {
+        invariant steps <= cap
+        decreases cap - steps
+        let entry = table + (u32_pair(slot, 0) << 4);
+        if raw_load64(entry) == 0 {
+            raw_store64(entry, name);
+            raw_store32(entry + 8, bytes);
+            raw_store32(entry + 12, id);
+            return;
+        }
+        slot = (slot + 1) & mask;
+        steps = steps + 1;
+    }
+}
+
+fn module_table_grow(state: Address, count: U32) -> Bool {
+    let previous = raw_load64(state + STATE_MODULE_TABLE + 8);
+    let old_cap = u32_low(previous >> 4);
+    if previous != 0 && (count + 1) * 2 < old_cap { return true; }
+    var new_extent = if previous == 0 { 65536u64 } else { previous << 1 };
+    while u32_low(new_extent >> 4) <= (count + 1) * 2 { new_extent = new_extent << 1; }
+    let replacement = checked_take_scratch(new_extent);
+    if replacement == 0 { return false; }
+    prove replacement >= 1u64;
+    let new_cap = u32_low(new_extent >> 4);
+    var z = 0u32;
+    while z < new_cap {
+        invariant z <= new_cap
+        decreases new_cap - z
+        raw_store64(replacement + (u32_pair(z, 0) << 4), 0);
+        z = z + 1;
+    }
+    let old = raw_load64(state + STATE_MODULE_TABLE);
+    if previous != 0 {
+        var i = 0u32;
+        while i < old_cap {
+            invariant i <= old_cap
+            decreases old_cap - i
+            let src = old + (u32_pair(i, 0) << 4);
+            let nm = raw_load64(src);
+            if nm != 0 {
+                module_table_place(replacement, new_cap, nm, raw_load32(src + 8), raw_load32(src + 12));
+            }
+            i = i + 1;
+        }
+        checked_release_scratch(old, previous, 0);
+    }
+    raw_store64(state + STATE_MODULE_TABLE, replacement);
+    raw_store64(state + STATE_MODULE_TABLE + 8, new_extent);
+    true
+}
+
 fn intern_module_name(state: Address, name: Address, bytes: U32) -> U32 {
     let name_hash = driver_hash32(name, bytes);
     let count = raw_load32(state + STATE_MODULE_COUNT);
-    let table = raw_load64(state + STATE_MODULE_TABLE);
-    var at = 0u32;
-    while at < count {
-        invariant at <= count
-        decreases count - at
-        let entry = table + (u32_pair(at, 0) << 4);
-        if raw_load32(entry + 12) == name_hash && raw_load32(entry + 8) == bytes &&
-            driver_equal(raw_load64(entry), name, bytes) {
-            return at + 1;
+    let extent = raw_load64(state + STATE_MODULE_TABLE + 8);
+    if extent != 0 {
+        let table = raw_load64(state + STATE_MODULE_TABLE);
+        let cap = u32_low(extent >> 4);
+        let mask = cap - 1;
+        var slot = name_hash & mask;
+        var steps = 0u32;
+        while steps < cap {
+            invariant steps <= cap
+            decreases cap - steps
+            let entry = table + (u32_pair(slot, 0) << 4);
+            let existing = raw_load64(entry);
+            if existing == 0 { break; }
+            if raw_load32(entry + 8) == bytes && driver_equal(existing, name, bytes) {
+                return raw_load32(entry + 12);
+            }
+            slot = (slot + 1) & mask;
+            steps = steps + 1;
         }
-        at = at + 1;
     }
     if count >= 65534 { return 4294967295u32; }
     prove count < 65534u32;
-    if !driver_grow_table(state + STATE_MODULE_TABLE, count, 16) { return 4294967295u32; }
-    let slot = raw_load64(state + STATE_MODULE_TABLE) + (u32_pair(count, 0) << 4);
-    raw_store64(slot, name);
-    raw_store32(slot + 8, bytes);
-    raw_store32(slot + 12, name_hash);
+    if !module_table_grow(state, count) { return 4294967295u32; }
+    let table2 = raw_load64(state + STATE_MODULE_TABLE);
+    let cap2 = u32_low(raw_load64(state + STATE_MODULE_TABLE + 8) >> 4);
+    module_table_place(table2, cap2, name, bytes, count + 1);
     raw_store32(state + STATE_MODULE_COUNT, count + 1);
     count + 1
 }

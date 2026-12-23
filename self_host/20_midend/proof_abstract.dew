@@ -6720,6 +6720,65 @@ local fn pabs_mini_kind_eq_ok(k: U32) -> Bool {
 // `ctx = [mbase_a, mlen_a, mbase_b, mlen_b, depth, pure_count, cross_mem_clean, pure_callees...]`.
 // Soundly proves equality modulo `rels`'s `PFACT_REL_EQ` facts, commutativity, flipped
 // comparisons, pure unary/binary/select/verified-pure-spec-call/runtime-read congruence, and integer identities.
+// Count exact predecessor in-degrees for every `OP_BLOCK` in a mini-tape.
+// Fails closed (returns `false`) on `OP_MATCH_TABLE`, any fallthrough into an `OP_BLOCK`,
+// or any `OP_EDGE`/`OP_BRANCH` with an invalid or non-`OP_BLOCK` target.
+local fn pabs_mini_count_preds(pside: Words, mb_ml: U64, preds: Words) -> Bool {
+    let mb = u32_low(mb_ml);
+    let ml = u32_high(mb_ml);
+    let plen = pside.length;
+    if mb > plen || ml > plen - mb || ml < TAPE_STRIDE || (ml % TAPE_STRIDE) != 0u32 {
+        return false;
+    }
+    let nrows = ml / TAPE_STRIDE;
+    var zi = 0u32;
+    while zi < nrows {
+        invariant zi <= nrows
+        decreases nrows - zi
+        preds.push(0u32);
+        zi = zi + 1u32;
+    }
+    var prev_falls = pside[mb] != OP_BLOCK;
+    var off = 0u32;
+    while ml - off >= TAPE_STRIDE {
+        invariant off <= ml
+        decreases ml - off
+        let op = pside[mb + off];
+        if op == OP_MATCH_TABLE { return false; }
+        if op == OP_BLOCK {
+            if prev_falls { return false; }
+            prev_falls = true;
+        } else if op == OP_EDGE {
+            let tgt = pside[mb + off + 2u32];
+            if (tgt & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG { return false; }
+            let to = tgt & PSIDE_VAL_MASK;
+            if to >= ml || (to % TAPE_STRIDE) != 0u32 || pside[mb + to] != OP_BLOCK { return false; }
+            let ti = to / TAPE_STRIDE;
+            preds[ti] = preds[ti] + 1u32;
+            prev_falls = false;
+        } else if op == OP_BRANCH {
+            let y = pside[mb + off + 2u32];
+            let n = pside[mb + off + 6u32];
+            if (y & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG || (n & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG {
+                return false;
+            }
+            let yo = y & PSIDE_VAL_MASK;
+            let no = n & PSIDE_VAL_MASK;
+            if yo >= ml || (yo % TAPE_STRIDE) != 0u32 || pside[mb + yo] != OP_BLOCK { return false; }
+            if no >= ml || (no % TAPE_STRIDE) != 0u32 || pside[mb + no] != OP_BLOCK { return false; }
+            let yi = yo / TAPE_STRIDE;
+            let ni = no / TAPE_STRIDE;
+            preds[yi] = preds[yi] + 1u32;
+            preds[ni] = preds[ni] + 1u32;
+            prev_falls = false;
+        } else if op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE {
+            prev_falls = false;
+        }
+        off = off + TAPE_STRIDE;
+    }
+    true
+}
+
 // Extract `(cond, true_val, false_val)` for a simple 2-arm diamond `OP_PHI` inside a mini-tape
 // (such as short-circuit `||`, `&&`, or `if c { x } else { y }`). Fails closed on any other shape.
 local fn pabs_mini_phi_extract(
@@ -6736,6 +6795,8 @@ local fn pabs_mini_phi_extract(
     let phi_off = phi_enc & PSIDE_VAL_MASK;
     if phi_off >= ml || ml - phi_off < TAPE_STRIDE || (phi_off % TAPE_STRIDE) != 0u32 { return false; }
     if pside[mb + phi_off] != OP_PHI { return false; }
+    let preds: Array<U32> = [];
+    if !pabs_mini_count_preds(pside, mb_ml, &preds) { return false; }
     // Find exact 2 `OP_EDGE` rows before `phi_off` carrying an `OP_EDGE_MOVE` targeting `phi_enc`.
     var e0 = U32_MAX;
     var e1 = U32_MAX;
@@ -6783,19 +6844,21 @@ local fn pabs_mini_phi_extract(
         if pop == OP_BRANCH || pop == OP_EDGE { return false; }
         if pop == OP_BLOCK { phi_blk = pscan; break; }
     }
-    if phi_blk == U32_MAX { return false; }
+    if phi_blk == U32_MAX || phi_blk / TAPE_STRIDE >= preds.length || preds[phi_blk / TAPE_STRIDE] != 2u32 {
+        return false;
+    }
     let phi_blk_enc = PSIDE_LOCAL_TAG | phi_blk;
     if pside[mb + e0 + 2u32] != phi_blk_enc || pside[mb + e1 + 2u32] != phi_blk_enc {
         return false;
     }
-    // Locate immediately enclosing `OP_BLOCK` for each arm and require no inner branch inside either arm.
+    // Locate immediately enclosing `OP_BLOCK` for each arm and require no inner branch/edge inside either arm.
     var blk0 = U32_MAX;
     var scan = e0;
     while scan >= TAPE_STRIDE {
         decreases scan
         scan = scan - TAPE_STRIDE;
         let sop = pside[mb + scan];
-        if sop == OP_BRANCH { return false; }
+        if sop == OP_BRANCH || sop == OP_EDGE { return false; }
         if sop == OP_BLOCK { blk0 = scan; break; }
     }
     var blk1 = U32_MAX;
@@ -6804,10 +6867,17 @@ local fn pabs_mini_phi_extract(
         decreases scan
         scan = scan - TAPE_STRIDE;
         let sop = pside[mb + scan];
-        if sop == OP_BRANCH { return false; }
+        if sop == OP_BRANCH || sop == OP_EDGE { return false; }
         if sop == OP_BLOCK { blk1 = scan; break; }
     }
-    if blk0 == U32_MAX || blk1 == U32_MAX || blk0 == blk1 || blk0 > blk1 { return false; }
+    if blk0 == U32_MAX || blk1 == U32_MAX || blk0 == blk1 || blk0 > blk1 ||
+        blk0 == phi_blk || blk1 == phi_blk {
+        return false;
+    }
+    if blk0 / TAPE_STRIDE >= preds.length || blk1 / TAPE_STRIDE >= preds.length ||
+        preds[blk0 / TAPE_STRIDE] != 1u32 || preds[blk1 / TAPE_STRIDE] != 1u32 {
+        return false;
+    }
     let b0_enc = PSIDE_LOCAL_TAG | blk0;
     let b1_enc = PSIDE_LOCAL_TAG | blk1;
     // Locate the unique governing `OP_BRANCH` before `blk0` whose targets are `{b0_enc, b1_enc}`.
