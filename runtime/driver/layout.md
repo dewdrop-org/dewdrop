@@ -38,7 +38,7 @@ and mutation of this record belong to the compiler host.
 | 464 | U64 pointer to lazily allocated 4 KiB `--time-passes` detail/folded accumulator buffer (`0` when disabled or summary-only; `dh_options` is 576 bytes total; `runtime/driver/text.json` packs into a compact `U32[N]` offset table followed by contiguous NUL-terminated ASCII strings) |
 | 496..511 | U32[4] diagnostic detail slots 4..7 (`dh_compile_error_detail`; slots 8..9 reuse `448..455` on fatal error exit) |
 | 512, 516, 520 | U32 first-class compiler flag bits (`--verify-clobber`, `--warn-spills`, `--no-lifetime-window`, `--align-loops`, `--no-simd`, `--rvv`, `--no-zba`, `--no-zbb`), `--profile` enum (`0..4`), and `--per-hart` enum (`0..8`) |
-| 524, 528, 536 | U32 `-D` define count, U64 `-D` define table mapping and extent (24-byte entries `{name_ptr, name_len, val_len_and_eq_bit, val_ptr}`, reusable by future C contexts) |
+| 524, 528, 536 | U32 `-D` define count, U64 `-D` define table mapping and extent (32-byte entries `{name_ptr, name_len, val_len_and_eq_bit, val_ptr, name_hash, pad}`, reusable by future C contexts) |
 | 544, 552, 560 | U64 synthesized `<defines>` Dew `const` source buffer, its scratch extent, and U32 byte length |
 
 Each source record is 32 bytes. It stores the U64 descriptor at 0, U32 start

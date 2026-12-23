@@ -1297,6 +1297,59 @@ fn peval_host_prefix_to_env(
             out_vals[cur_vi + 1] = 0;
             continue;
         }
+        if op == OP_I32_REINTERPRET_F32 || op == OP_F32_REINTERPRET_I32 {
+            if a < TAPE_FIRST_ROW || a >= tape.length { return PEVAL_UNSUPPORTED; }
+            let ai = pabs_row_idx(a) << 1;
+            out_vals[cur_vi] = out_vals[ai];
+            out_vals[cur_vi + 1] = 0;
+            continue;
+        }
+        if op == OP_I64_REINTERPRET_F64 || op == OP_F64_REINTERPRET_I64 {
+            if a < TAPE_FIRST_ROW || a >= tape.length { return PEVAL_UNSUPPORTED; }
+            let ai = pabs_row_idx(a) << 1;
+            out_vals[cur_vi] = out_vals[ai];
+            out_vals[cur_vi + 1] = out_vals[ai + 1];
+            continue;
+        }
+        if op == OP_F32_NEG || op == OP_F64_NEG {
+            if a < TAPE_FIRST_ROW || a >= tape.length { return PEVAL_UNSUPPORTED; }
+            let ai = pabs_row_idx(a) << 1;
+            let k = if op == OP_F32_NEG { 10u32 } else { 11u32 };
+            let nb = eval_neg_bits(k, u32_pair(out_vals[ai], out_vals[ai + 1]));
+            out_vals[cur_vi] = u32_low(nb);
+            out_vals[cur_vi + 1] = u32_high(nb);
+            continue;
+        }
+        if op == OP_F32_ABS || op == OP_F64_ABS {
+            if a < TAPE_FIRST_ROW || a >= tape.length { return PEVAL_UNSUPPORTED; }
+            let ai = pabs_row_idx(a) << 1;
+            if op == OP_F32_ABS {
+                out_vals[cur_vi] = out_vals[ai] & 0x7FFF_FFFFu32;
+                out_vals[cur_vi + 1] = 0;
+            } else {
+                out_vals[cur_vi] = out_vals[ai];
+                out_vals[cur_vi + 1] = out_vals[ai + 1] & 0x7FFF_FFFFu32;
+            }
+            continue;
+        }
+        if op >= OP_F32_CONVERT_I32_S && op <= OP_F64_PROMOTE_F32 {
+            if a < TAPE_FIRST_ROW || a >= tape.length { return PEVAL_UNSUPPORTED; }
+            let ai = pabs_row_idx(a) << 1;
+            let src_k = match op {
+                OP_F32_CONVERT_I32_S, OP_F64_CONVERT_I32_S => 3u32;
+                OP_F32_CONVERT_I32_U, OP_F64_CONVERT_I32_U => 4u32;
+                OP_F32_CONVERT_I64_S, OP_F64_CONVERT_I64_S => 5u32;
+                OP_F32_CONVERT_I64_U, OP_F64_CONVERT_I64_U => 6u32;
+                OP_F32_DEMOTE_F64 => 11u32;
+                _ => 10u32;
+            };
+            let dst_k = if op <= OP_F32_DEMOTE_F64 { 10u32 } else { 11u32 };
+            let cv = eval_cast_value(eval_ok(src_k, u32_pair(out_vals[ai], out_vals[ai + 1])), dst_k);
+            if cv.err != 0u32 { return PEVAL_UNSUPPORTED; }
+            out_vals[cur_vi] = u32_low(cv.bits);
+            out_vals[cur_vi + 1] = u32_high(cv.bits);
+            continue;
+        }
         if op == OP_CALL {
             let callee = a;
             reset_words(&call_args, 0);
@@ -1364,18 +1417,6 @@ fn peval_host_prefix_to(
     };
     prove b0.length == 0u32 && b1.length == 0u32
     peval_host_prefix_to_env(module, tape, param_vals, anchor_fuel, env, out_vals)
-}
-
-fn peval_host_prefix(
-    module: Words,
-    tape: Words,
-    param_vals: Words,
-    fuel: U32,
-    out_vals: Words
-) -> U32 {
-    let af = u32_pair(0u32, fuel);
-    prove u32_low(af) == 0u32 && u32_high(af) == fuel
-    peval_host_prefix_to(module, tape, param_vals, af, out_vals)
 }
 
 local fn peval_is_int_or_bool_ty(ty: U32) -> Bool {
@@ -1454,6 +1495,20 @@ local recursive fn peval_mini_is_entry_pure_scalar(
     false
 }
 
+local fn peval_preload_mini_consts(pside: Words, mbase: U32, mlen: U32, lvals: Words) -> Unit {
+    var coff = 0u32;
+    while mlen - coff >= TAPE_STRIDE {
+        invariant coff <= mlen
+        decreases mlen - coff
+        if pside[mbase + coff] == OP_CONST {
+            let cli = (coff / TAPE_STRIDE) << 1;
+            lvals[cli] = pside[mbase + coff + 1];
+            lvals[cli + 1] = pside[mbase + coff + 2];
+        }
+        coff = coff + TAPE_STRIDE;
+    }
+}
+
 // Evaluate a slice `[mbase .. mbase + mlen)` of a proof_side mini-tape with root `cond`.
 // `slice_info = [mbase, mlen, cond, q_depth, fuel]`. On return, `slice_info[4]` holds remaining fuel.
 local recursive fn peval_mini_slice_body(
@@ -1477,26 +1532,16 @@ local recursive fn peval_mini_slice_body(
     let call_args: Array<U32> = [];
     let fwd_args: Array<U32> = [];
     let call_res: Array<U32> = [0, 0, 0, 0];
-    let st_phis: Array<U32> = [];
-    let st_lo: Array<U32> = [];
-    let st_hi: Array<U32> = [];
+    let st_phis = env.staged_phis;
+    let st_lo = env.staged_lo;
+    let st_hi = env.staged_hi;
     let obj_meta = env.obj_meta;
     let obj_data = env.obj_data;
     let pa: Array<U32> = [0, 0];
     let pb: Array<U32> = [0, 0];
 
-    // Pre-populate globally rematerializable OP_CONST rows across all mini-tape blocks
-    var coff = 0u32;
-    while mlen - coff >= TAPE_STRIDE {
-        invariant coff <= mlen
-        decreases mlen - coff
-        if pside[mbase + coff] == OP_CONST {
-            let cli = (coff / TAPE_STRIDE) << 1;
-            lvals[cli] = pside[mbase + coff + 1];
-            lvals[cli + 1] = pside[mbase + coff + 2];
-        }
-        coff = coff + TAPE_STRIDE;
-    }
+    // Lazily pre-populate cross-block rematerializable OP_CONST rows only if control flow occurs.
+    var consts_preloaded = false;
 
     var off = 0u32;
     let step_limit = if fuel == 0 { PEVAL_DEFAULT_FUEL } else { fuel };
@@ -1550,15 +1595,23 @@ local recursive fn peval_mini_slice_body(
                 return u32_pair(PEVAL_TRAP, 0u32);
             }
         } else if op == OP_BRANCH {
+            if !consts_preloaded {
+                consts_preloaded = true;
+                peval_preload_mini_consts(pside, mbase, mlen, &lvals);
+            }
             if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
             let tgt = if u32_pair(pa[0], pa[1]) != 0u64 { b } else { ty };
             if (tgt & PSIDE_LOCAL_TAG) == 0 { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
             off = tgt & PSIDE_VAL_MASK;
             continue;
         } else if op == OP_EDGE {
-            reset_words(&st_phis, 0);
-            reset_words(&st_lo, 0);
-            reset_words(&st_hi, 0);
+            if !consts_preloaded {
+                consts_preloaded = true;
+                peval_preload_mini_consts(pside, mbase, mlen, &lvals);
+            }
+            reset_words(st_phis, 0);
+            reset_words(st_lo, 0);
+            reset_words(st_hi, 0);
             var mv = c;
             var ms = 0u32;
             while (mv & PSIDE_LOCAL_TAG) != 0 && ms < 64 {
@@ -1893,6 +1946,44 @@ local recursive fn peval_mini_slice_body(
                 !peval_resolve_mini_val(b, &lvals, param_vals, host_vals, &pb) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
             lvals[li] = pa[0];
             lvals[li + 1] = pb[0];
+        } else if op == OP_I32_REINTERPRET_F32 || op == OP_F32_REINTERPRET_I32 {
+            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            lvals[li] = pa[0];
+            lvals[li + 1] = 0;
+        } else if op == OP_I64_REINTERPRET_F64 || op == OP_F64_REINTERPRET_I64 {
+            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            lvals[li] = pa[0];
+            lvals[li + 1] = pa[1];
+        } else if op == OP_F32_NEG || op == OP_F64_NEG {
+            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            let k = if op == OP_F32_NEG { 10u32 } else { 11u32 };
+            let nb = eval_neg_bits(k, u32_pair(pa[0], pa[1]));
+            lvals[li] = u32_low(nb);
+            lvals[li + 1] = u32_high(nb);
+        } else if op == OP_F32_ABS || op == OP_F64_ABS {
+            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            if op == OP_F32_ABS {
+                lvals[li] = pa[0] & 0x7FFF_FFFFu32;
+                lvals[li + 1] = 0;
+            } else {
+                lvals[li] = pa[0];
+                lvals[li + 1] = pa[1] & 0x7FFF_FFFFu32;
+            }
+        } else if op >= OP_F32_CONVERT_I32_S && op <= OP_F64_PROMOTE_F32 {
+            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            let src_k = match op {
+                OP_F32_CONVERT_I32_S, OP_F64_CONVERT_I32_S => 3u32;
+                OP_F32_CONVERT_I32_U, OP_F64_CONVERT_I32_U => 4u32;
+                OP_F32_CONVERT_I64_S, OP_F64_CONVERT_I64_S => 5u32;
+                OP_F32_CONVERT_I64_U, OP_F64_CONVERT_I64_U => 6u32;
+                OP_F32_DEMOTE_F64 => 11u32;
+                _ => 10u32;
+            };
+            let dst_k = if op <= OP_F32_DEMOTE_F64 { 10u32 } else { 11u32 };
+            let cv = eval_cast_value(eval_ok(src_k, u32_pair(pa[0], pa[1])), dst_k);
+            if cv.err != 0u32 { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
+            lvals[li] = u32_low(cv.bits);
+            lvals[li + 1] = u32_high(cv.bits);
         } else {
             if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) ||
                 !peval_resolve_mini_val(b, &lvals, param_vals, host_vals, &pb) {
