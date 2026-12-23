@@ -1,6 +1,18 @@
 #include "bench_common.h"
 #ifdef __x86_64__
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+
+static inline uint64_t neon_pack4_u16(
+    uint8x16_t m0, uint8x16_t m1, uint8x16_t m2, uint8x16_t m3, uint8x16_t bit_mask
+) {
+    uint8x16_t p0 = vpaddq_u8(vandq_u8(m0, bit_mask), vandq_u8(m1, bit_mask));
+    uint8x16_t p1 = vpaddq_u8(vandq_u8(m2, bit_mask), vandq_u8(m3, bit_mask));
+    uint8x16_t p2 = vpaddq_u8(p0, p1);
+    uint8x16_t p3 = vpaddq_u8(p2, p2);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(p3), 0);
+}
 #endif
 
 // ============================================================================
@@ -213,6 +225,156 @@ static uint64_t bench_json_optimized(void) {
         chk = json_tok_hash(chk, 6u, tok_start, (uint32_t)n);
     }
     return chk;
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    const uint8_t *buf = g_json_buf;
+    size_t n = (size_t)bench_black_box_u64((uint64_t)g_json_len);
+    uint64_t chk = 0;
+
+    const uint8x16_t v_quote = vdupq_n_u8('"');
+    const uint8x16_t v_bs    = vdupq_n_u8('\\');
+    const uint8x16_t v_lbr   = vdupq_n_u8('{');
+    const uint8x16_t v_rbr   = vdupq_n_u8('}');
+    const uint8x16_t v_lsq   = vdupq_n_u8('[');
+    const uint8x16_t v_rsq   = vdupq_n_u8(']');
+    const uint8x16_t v_col   = vdupq_n_u8(':');
+    const uint8x16_t v_com   = vdupq_n_u8(',');
+    const uint8x16_t v_sp    = vdupq_n_u8(' ');
+    const uint8_t bit_mask_arr[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t bit_mask = vld1q_u8(bit_mask_arr);
+
+    uint32_t prev_escaped = 0;
+    uint32_t prev_in_str = 0;
+    uint32_t prev_scalar_bit = 0;
+    uint32_t pending_str = 0;
+    uint32_t pending_num = 0;
+    uint32_t tok_start = 0;
+
+    size_t base = 0;
+    while (base < n) {
+        uint8x16_t c0 = vld1q_u8(buf + base);
+        uint8x16_t c1 = vld1q_u8(buf + base + 16);
+        uint32_t valid_mask = (base + 32 <= n) ? 0xFFFFFFFFu : ((1u << (n - base)) - 1u);
+
+        uint8x16_t q0 = vceqq_u8(c0, v_quote);
+        uint8x16_t b0 = vceqq_u8(c0, v_bs);
+        uint8x16_t s0 = vorrq_u8(
+            vorrq_u8(vceqq_u8(c0, v_lbr), vceqq_u8(c0, v_rbr)),
+            vorrq_u8(vceqq_u8(c0, v_lsq), vceqq_u8(c0, v_rsq)));
+        uint8x16_t d0 = vorrq_u8(
+            vorrq_u8(vceqq_u8(c0, v_col), vceqq_u8(c0, v_com)),
+            vcleq_u8(c0, v_sp));
+        uint64_t m0 = neon_pack4_u16(q0, b0, s0, d0, bit_mask);
+
+        uint8x16_t q1 = vceqq_u8(c1, v_quote);
+        uint8x16_t b1 = vceqq_u8(c1, v_bs);
+        uint8x16_t s1 = vorrq_u8(
+            vorrq_u8(vceqq_u8(c1, v_lbr), vceqq_u8(c1, v_rbr)),
+            vorrq_u8(vceqq_u8(c1, v_lsq), vceqq_u8(c1, v_rsq)));
+        uint8x16_t d1 = vorrq_u8(
+            vorrq_u8(vceqq_u8(c1, v_col), vceqq_u8(c1, v_com)),
+            vcleq_u8(c1, v_sp));
+        uint64_t m1 = neon_pack4_u16(q1, b1, s1, d1, bit_mask);
+
+        uint32_t quotes = ((uint32_t)(m0 & 0xFFFFu) | ((uint32_t)(m1 & 0xFFFFu) << 16)) & valid_mask;
+        uint32_t bs = ((uint32_t)((m0 >> 16) & 0xFFFFu) | ((uint32_t)((m1 >> 16) & 0xFFFFu) << 16)) & valid_mask;
+
+        uint32_t escaped = 0;
+        if (bs | prev_escaped) {
+            uint32_t starts = bs & ~(bs << 1);
+            if (prev_escaped) starts &= ~1u;
+            uint32_t odd_mask = 0x55555555u;
+            uint32_t even_starts = starts & odd_mask;
+            uint32_t odd_starts = starts & ~odd_mask;
+            uint32_t even_end = (even_starts + bs) & ~bs;
+            uint32_t odd_end = (odd_starts + bs) & ~bs;
+            uint32_t odd_run_ends = (even_end & ~odd_mask) | (odd_end & odd_mask);
+            escaped = odd_run_ends | prev_escaped;
+            prev_escaped = ((bs & 0x80000000u) != 0 && ((escaped & 0x80000000u) == 0)) ? 1u : 0u;
+        }
+        uint32_t unescaped_quotes = quotes & ~escaped;
+
+        uint32_t str_mask = unescaped_quotes;
+        str_mask ^= str_mask << 1;
+        str_mask ^= str_mask << 2;
+        str_mask ^= str_mask << 4;
+        str_mask ^= str_mask << 8;
+        str_mask ^= str_mask << 16;
+        str_mask ^= prev_in_str;
+        prev_in_str = (uint32_t)((int32_t)str_mask >> 31);
+
+        uint32_t outside = ~str_mask;
+        uint32_t open_quotes = unescaped_quotes & str_mask;
+        uint32_t close_quotes = unescaped_quotes & outside;
+
+        uint32_t structs_raw = (uint32_t)((m0 >> 32) & 0xFFFFu) | ((uint32_t)((m1 >> 32) & 0xFFFFu) << 16);
+        uint32_t delims_raw = (uint32_t)(m0 >> 48) | ((uint32_t)(m1 >> 48) << 16);
+        uint32_t structs = structs_raw & outside & valid_mask;
+        uint32_t delims  = delims_raw & outside & valid_mask;
+
+        uint32_t scalar_bytes = outside & ~(structs | delims | unescaped_quotes) & valid_mask;
+        uint32_t non_scalar = ~scalar_bytes;
+        uint32_t scalar_starts = scalar_bytes & ~((scalar_bytes << 1) | prev_scalar_bit);
+        prev_scalar_bit = (scalar_bytes >> 31) & 1u;
+
+        if (pending_str) {
+            if (close_quotes) {
+                uint32_t eb = (uint32_t)__builtin_ctz(close_quotes);
+                chk = json_tok_hash(chk, 5u, tok_start, (uint32_t)base + eb + 1u);
+                pending_str = 0;
+            }
+        } else if (pending_num) {
+            if (non_scalar) {
+                uint32_t eb = (uint32_t)__builtin_ctz(non_scalar);
+                chk = json_tok_hash(chk, 6u, tok_start, (uint32_t)base + eb);
+                pending_num = 0;
+            }
+        }
+
+        uint32_t tokens = (open_quotes | structs | scalar_starts) & valid_mask;
+        while (tokens) {
+            uint32_t bit = (uint32_t)__builtin_ctz(tokens);
+            uint32_t bm = 1u << bit;
+            tokens &= tokens - 1u;
+            uint32_t pos = (uint32_t)base + bit;
+            uint8_t ch = buf[pos];
+            if (ch == '"') {
+                uint32_t cq = close_quotes & (0u - bm);
+                if (cq) {
+                    chk = json_tok_hash(chk, 5u, pos, (uint32_t)base + (uint32_t)__builtin_ctz(cq) + 1u);
+                } else {
+                    tok_start = pos;
+                    pending_str = 1;
+                }
+            } else if ((uint8_t)(ch - '0') <= 9u || ch == '-') {
+                uint32_t ns = non_scalar & (0u - bm);
+                if (ns) {
+                    chk = json_tok_hash(chk, 6u, pos, (uint32_t)base + (uint32_t)__builtin_ctz(ns));
+                } else {
+                    tok_start = pos;
+                    pending_num = 1;
+                }
+            } else if (ch == '{') {
+                chk = json_tok_hash(chk, 1u, pos, pos + 1u);
+            } else if (ch == '}') {
+                chk = json_tok_hash(chk, 2u, pos, pos + 1u);
+            } else if (ch == '[') {
+                chk = json_tok_hash(chk, 3u, pos, pos + 1u);
+            } else if (ch == ']') {
+                chk = json_tok_hash(chk, 4u, pos, pos + 1u);
+            } else if (ch == 't') {
+                chk = json_tok_hash(chk, 7u, pos, pos + 4u);
+            } else if (ch == 'f') {
+                chk = json_tok_hash(chk, 8u, pos, pos + 5u);
+            } else if (ch == 'n') {
+                chk = json_tok_hash(chk, 9u, pos, pos + 4u);
+            }
+        }
+        base += 32;
+    }
+    if (pending_num) {
+        chk = json_tok_hash(chk, 6u, tok_start, (uint32_t)n);
+    }
+    return chk;
 #else
     return bench_json_idiomatic();
 #endif
@@ -271,7 +433,7 @@ static uint64_t bench_csv_idiomatic(void) {
     return sum;
 }
 
-#ifdef __x86_64__
+#if defined(__x86_64__) || (defined(__aarch64__) && defined(__ARM_NEON))
 static inline uint64_t csv_eight_digits(uint64_t word) {
     uint64_t digits = word & 0x0f0f0f0f0f0f0f0fULL;
     uint64_t pairs = ((digits * 2561ULL) >> 8) & 0x00ff00ff00ff00ffULL;
@@ -316,6 +478,99 @@ static uint64_t bench_csv_optimized(void) {
                         __m256i c1 = _mm256_loadu_si256((const __m256i *)(buf + rest));
                         uint32_t sep = (uint32_t)_mm256_movemask_epi8(
                             _mm256_or_si256(_mm256_cmpeq_epi8(c1, v_comma), _mm256_cmpeq_epi8(c1, v_nl)));
+                        uint32_t sep1 = sep & (sep - 1u);
+                        uint32_t sep2 = sep1 & (sep1 - 1u);
+                        if (sep && sep1 && sep2) {
+                            uint32_t r0 = (uint32_t)__builtin_ctz(sep);
+                            uint32_t r1 = (uint32_t)__builtin_ctz(sep1);
+                            uint32_t r2 = (uint32_t)__builtin_ctz(sep2);
+                            uint32_t d4 = r1 - r0 - 1u;
+                            uint32_t d5 = r2 - r1 - 1u;
+                            if (r0 > 0 && r0 <= 8 && d4 > 0 && d4 <= 8 && d5 > 0 && d5 <= 8) {
+                                uint64_t w3, w4, w5;
+                                memcpy(&w3, buf + rest, 8);
+                                memcpy(&w4, buf + rest + r0 + 1, 8);
+                                memcpy(&w5, buf + rest + r1 + 1, 8);
+                                uint64_t v3 = csv_eight_digits(w3 << ((8u - r0) << 3));
+                                uint64_t v4 = csv_eight_digits(w4 << ((8u - d4) << 3));
+                                uint64_t v5 = csv_eight_digits(w5 << ((8u - d5) << 3));
+                                sum += v0 + v1 + slen + v3 + v4 + v5;
+                                i = rest + r2 + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // General fallback for arbitrary CSV row shape or >8-digit integers.
+        if (buf[i] == '"') {
+            i++;
+            size_t start = i;
+            while (i < n && buf[i] != '"') i++;
+            sum += (uint64_t)(i - start);
+            if (i < n) i++;
+        } else {
+            uint64_t val = 0;
+            while (i < n) {
+                uint32_t d = (uint32_t)buf[i] - '0';
+                if (d > 9u) break;
+                val = val * 10 + d;
+                i++;
+            }
+            sum += val;
+        }
+        if (i < n) i++;
+    }
+    return sum;
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    const uint8_t *buf = g_csv_buf;
+    size_t n = (size_t)bench_black_box_u64((uint64_t)g_csv_len);
+    uint64_t sum = 0;
+    const uint8x16_t v_quote = vdupq_n_u8('"');
+    const uint8x16_t v_comma = vdupq_n_u8(',');
+    const uint8x16_t v_nl    = vdupq_n_u8('\n');
+    const uint8x16_t v_zero  = vdupq_n_u8(0);
+    const uint8_t bit_mask_arr[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t bit_mask = vld1q_u8(bit_mask_arr);
+
+    size_t i = 0;
+    while (i < n) {
+        uint8x16_t c0_lo = vld1q_u8(buf + i);
+        uint8x16_t c0_hi = vld1q_u8(buf + i + 16);
+        uint64_t m0 = neon_pack4_u16(
+            vceqq_u8(c0_lo, v_quote), vceqq_u8(c0_lo, v_comma), vceqq_u8(c0_lo, v_nl), v_zero, bit_mask);
+        uint64_t m1 = neon_pack4_u16(
+            vceqq_u8(c0_hi, v_quote), vceqq_u8(c0_hi, v_comma), vceqq_u8(c0_hi, v_nl), v_zero, bit_mask);
+        uint32_t qm0 = (uint32_t)(m0 & 0xFFFFu) | ((uint32_t)(m1 & 0xFFFFu) << 16);
+        uint32_t cm0 = (uint32_t)((m0 >> 16) & 0xFFFFu) | ((uint32_t)((m1 >> 16) & 0xFFFFu) << 16);
+        uint32_t nm0 = (uint32_t)((m0 >> 32) & 0xFFFFu) | ((uint32_t)((m1 >> 32) & 0xFFFFu) << 16);
+        if (qm0 && cm0) {
+            uint32_t p0 = (uint32_t)__builtin_ctz(cm0);
+            uint32_t cm1 = cm0 & (cm0 - 1u);
+            uint32_t q0 = (uint32_t)__builtin_ctz(qm0);
+            uint32_t qm1 = qm0 & (qm0 - 1u);
+            if (p0 > 0 && p0 <= 8 && cm1 && qm1) {
+                uint32_t p1 = (uint32_t)__builtin_ctz(cm1);
+                if (q0 == p1 + 1u && (nm0 == 0 || (uint32_t)__builtin_ctz(nm0) > q0)) {
+                    uint32_t d1 = p1 - p0 - 1u;
+                    uint32_t q1 = (uint32_t)__builtin_ctz(qm1);
+                    if (d1 > 0 && d1 <= 8) {
+                        uint64_t w0, w1;
+                        memcpy(&w0, buf + i, 8);
+                        memcpy(&w1, buf + i + p0 + 1, 8);
+                        uint64_t v0 = csv_eight_digits(w0 << ((8u - p0) << 3));
+                        uint64_t v1 = csv_eight_digits(w1 << ((8u - d1) << 3));
+                        uint64_t slen = (uint64_t)(q1 - q0 - 1u);
+                        size_t rest = i + q1 + 2;
+                        uint8x16_t c1_lo = vld1q_u8(buf + rest);
+                        uint8x16_t c1_hi = vld1q_u8(buf + rest + 16);
+                        uint8x16_t s_lo = vorrq_u8(vceqq_u8(c1_lo, v_comma), vceqq_u8(c1_lo, v_nl));
+                        uint8x16_t s_hi = vorrq_u8(vceqq_u8(c1_hi, v_comma), vceqq_u8(c1_hi, v_nl));
+                        uint8x16_t p0s = vpaddq_u8(vandq_u8(s_lo, bit_mask), vandq_u8(s_hi, bit_mask));
+                        uint8x16_t p1s = vpaddq_u8(p0s, p0s);
+                        uint8x16_t p2s = vpaddq_u8(p1s, p1s);
+                        uint32_t sep = vgetq_lane_u32(vreinterpretq_u32_u8(p2s), 0);
                         uint32_t sep1 = sep & (sep - 1u);
                         uint32_t sep2 = sep1 & (sep1 - 1u);
                         if (sep && sep1 && sep2) {

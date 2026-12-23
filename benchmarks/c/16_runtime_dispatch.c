@@ -1,6 +1,8 @@
 #include "bench_common.h"
 #ifdef __x86_64__
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 // Suite 16: Schedulers, Loop Nesting, Conjugate Gradient & Factorization
@@ -1021,6 +1023,23 @@ static uint64_t bench_cg_optimized(void) {
         vrr = _mm256_fmadd_pd(vb, vb, vrr);
     }
     rr = cg_hsum256(vrr);
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    float64x2_t vrr0 = vdupq_n_f64(0.0);
+    float64x2_t vrr1 = vdupq_n_f64(0.0);
+    float64x2_t vzero = vdupq_n_f64(0.0);
+    for (uint32_t i = 0; i < CG_N; i += 4u) {
+        float64x2_t vb0 = vld1q_f64(b + i);
+        float64x2_t vb1 = vld1q_f64(b + i + 2u);
+        vst1q_f64(x + i, vzero);
+        vst1q_f64(x + i + 2u, vzero);
+        vst1q_f64(r + i, vb0);
+        vst1q_f64(r + i + 2u, vb1);
+        vst1q_f64(p + i, vb0);
+        vst1q_f64(p + i + 2u, vb1);
+        vrr0 = vfmaq_f64(vrr0, vb0, vb0);
+        vrr1 = vfmaq_f64(vrr1, vb1, vb1);
+    }
+    rr = vaddvq_f64(vaddq_f64(vrr0, vrr1));
 #else
     double rr0 = 0.0, rr1 = 0.0, rr2 = 0.0, rr3 = 0.0;
     for (uint32_t i = 0; i < CG_N; i += 4u) {
@@ -1085,6 +1104,38 @@ static uint64_t bench_cg_optimized(void) {
             vnrr1 = _mm256_fmadd_pd(vr1, vr1, vnrr1);
         }
         next_rr = cg_hsum256(_mm256_add_pd(vnrr0, vnrr1));
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        float64x2_t va = vdupq_n_f64(alpha);
+        float64x2_t vnrr0 = vdupq_n_f64(0.0);
+        float64x2_t vnrr1 = vdupq_n_f64(0.0);
+        float64x2_t vnrr2 = vdupq_n_f64(0.0);
+        float64x2_t vnrr3 = vdupq_n_f64(0.0);
+        for (uint32_t i = 0; i < CG_N; i += 8u) {
+            float64x2_t vx0 = vfmaq_f64(vld1q_f64(x + i), va, vld1q_f64(p + i));
+            float64x2_t vr0 = vfmsq_f64(vld1q_f64(r + i), va, vld1q_f64(q + i));
+            vst1q_f64(x + i, vx0);
+            vst1q_f64(r + i, vr0);
+            vnrr0 = vfmaq_f64(vnrr0, vr0, vr0);
+
+            float64x2_t vx1 = vfmaq_f64(vld1q_f64(x + i + 2u), va, vld1q_f64(p + i + 2u));
+            float64x2_t vr1 = vfmsq_f64(vld1q_f64(r + i + 2u), va, vld1q_f64(q + i + 2u));
+            vst1q_f64(x + i + 2u, vx1);
+            vst1q_f64(r + i + 2u, vr1);
+            vnrr1 = vfmaq_f64(vnrr1, vr1, vr1);
+
+            float64x2_t vx2 = vfmaq_f64(vld1q_f64(x + i + 4u), va, vld1q_f64(p + i + 4u));
+            float64x2_t vr2 = vfmsq_f64(vld1q_f64(r + i + 4u), va, vld1q_f64(q + i + 4u));
+            vst1q_f64(x + i + 4u, vx2);
+            vst1q_f64(r + i + 4u, vr2);
+            vnrr2 = vfmaq_f64(vnrr2, vr2, vr2);
+
+            float64x2_t vx3 = vfmaq_f64(vld1q_f64(x + i + 6u), va, vld1q_f64(p + i + 6u));
+            float64x2_t vr3 = vfmsq_f64(vld1q_f64(r + i + 6u), va, vld1q_f64(q + i + 6u));
+            vst1q_f64(x + i + 6u, vx3);
+            vst1q_f64(r + i + 6u, vr3);
+            vnrr3 = vfmaq_f64(vnrr3, vr3, vr3);
+        }
+        next_rr = vaddvq_f64(vaddq_f64(vaddq_f64(vnrr0, vnrr1), vaddq_f64(vnrr2, vnrr3)));
 #else
         double nr0 = 0.0, nr1 = 0.0, nr2 = 0.0, nr3 = 0.0;
         for (uint32_t i = 0; i < CG_N; i += 4u) {
@@ -1112,6 +1163,14 @@ static uint64_t bench_cg_optimized(void) {
             __m256d vp1 = _mm256_loadu_pd(p + i + 4u);
             __m256d vr1 = _mm256_loadu_pd(r + i + 4u);
             _mm256_storeu_pd(p + i + 4u, _mm256_fmadd_pd(vb, vp1, vr1));
+        }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        float64x2_t vb = vdupq_n_f64(beta);
+        for (uint32_t i = 0; i < CG_N; i += 8u) {
+            vst1q_f64(p + i, vfmaq_f64(vld1q_f64(r + i), vb, vld1q_f64(p + i)));
+            vst1q_f64(p + i + 2u, vfmaq_f64(vld1q_f64(r + i + 2u), vb, vld1q_f64(p + i + 2u)));
+            vst1q_f64(p + i + 4u, vfmaq_f64(vld1q_f64(r + i + 4u), vb, vld1q_f64(p + i + 4u)));
+            vst1q_f64(p + i + 6u, vfmaq_f64(vld1q_f64(r + i + 6u), vb, vld1q_f64(p + i + 6u)));
         }
 #else
         for (uint32_t i = 0; i < CG_N; i += 4u) {

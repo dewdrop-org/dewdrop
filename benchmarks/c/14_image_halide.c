@@ -1,6 +1,8 @@
 #include "bench_common.h"
 #ifdef __x86_64__
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 // Suite 14: Halide Image Pipelines & 2D Stencils
@@ -163,6 +165,18 @@ static void bg_blur_u32_opt(uint32_t *restrict grid, uint32_t *restrict tmp) {
                 __m256i s6 = _mm256_add_epi32(_mm256_slli_epi32(c0, 2), _mm256_slli_epi32(c0, 1));
                 _mm256_storeu_si256((__m256i *)(q + z), _mm256_add_epi32(_mm256_add_epi32(s1, s4), s6));
             }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+            for (; z + 4 <= BG_DEPTH; z += 4) {
+                uint32x4_t m2 = vld1q_u32(p - 2 * BG_DEPTH + z);
+                uint32x4_t m1 = vld1q_u32(p - BG_DEPTH + z);
+                uint32x4_t c0 = vld1q_u32(p + z);
+                uint32x4_t p1 = vld1q_u32(p + BG_DEPTH + z);
+                uint32x4_t p2 = vld1q_u32(p + 2 * BG_DEPTH + z);
+                uint32x4_t s1 = vaddq_u32(m2, p2);
+                uint32x4_t s4 = vshlq_n_u32(vaddq_u32(vaddq_u32(m1, p1), c0), 2);
+                uint32x4_t s2 = vshlq_n_u32(c0, 1);
+                vst1q_u32(q + z, vaddq_u32(vaddq_u32(s1, s4), s2));
+            }
 #endif
             for (; z < BG_DEPTH; z++) {
                 q[z] = p[z - 2 * BG_DEPTH] + 4u * (p[z - BG_DEPTH] + p[z + BG_DEPTH])
@@ -199,6 +213,39 @@ static void bg_blur_u32_opt(uint32_t *restrict grid, uint32_t *restrict tmp) {
             __m256i s4 = _mm256_slli_epi32(_mm256_add_epi32(m1, p1), 2);
             __m256i s6 = _mm256_add_epi32(_mm256_slli_epi32(c0, 2), _mm256_slli_epi32(c0, 1));
             _mm256_storeu_si256((__m256i *)(q + i), _mm256_add_epi32(_mm256_add_epi32(s1, s4), s6));
+        }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        for (; i + 8 <= row_stride; i += 8) {
+            uint32x4_t m2a = vld1q_u32(p - 2 * row_stride + i);
+            uint32x4_t m1a = vld1q_u32(p - row_stride + i);
+            uint32x4_t c0a = vld1q_u32(p + i);
+            uint32x4_t p1a = vld1q_u32(p + row_stride + i);
+            uint32x4_t p2a = vld1q_u32(p + 2 * row_stride + i);
+            uint32x4_t s1a = vaddq_u32(m2a, p2a);
+            uint32x4_t s4a = vshlq_n_u32(vaddq_u32(vaddq_u32(m1a, p1a), c0a), 2);
+            uint32x4_t s2a = vshlq_n_u32(c0a, 1);
+            vst1q_u32(q + i, vaddq_u32(vaddq_u32(s1a, s4a), s2a));
+
+            uint32x4_t m2b = vld1q_u32(p - 2 * row_stride + i + 4);
+            uint32x4_t m1b = vld1q_u32(p - row_stride + i + 4);
+            uint32x4_t c0b = vld1q_u32(p + i + 4);
+            uint32x4_t p1b = vld1q_u32(p + row_stride + i + 4);
+            uint32x4_t p2b = vld1q_u32(p + 2 * row_stride + i + 4);
+            uint32x4_t s1b = vaddq_u32(m2b, p2b);
+            uint32x4_t s4b = vshlq_n_u32(vaddq_u32(vaddq_u32(m1b, p1b), c0b), 2);
+            uint32x4_t s2b = vshlq_n_u32(c0b, 1);
+            vst1q_u32(q + i + 4, vaddq_u32(vaddq_u32(s1b, s4b), s2b));
+        }
+        for (; i + 4 <= row_stride; i += 4) {
+            uint32x4_t m2 = vld1q_u32(p - 2 * row_stride + i);
+            uint32x4_t m1 = vld1q_u32(p - row_stride + i);
+            uint32x4_t c0 = vld1q_u32(p + i);
+            uint32x4_t p1 = vld1q_u32(p + row_stride + i);
+            uint32x4_t p2 = vld1q_u32(p + 2 * row_stride + i);
+            uint32x4_t s1 = vaddq_u32(m2, p2);
+            uint32x4_t s4 = vshlq_n_u32(vaddq_u32(vaddq_u32(m1, p1), c0), 2);
+            uint32x4_t s2 = vshlq_n_u32(c0, 1);
+            vst1q_u32(q + i, vaddq_u32(vaddq_u32(s1, s4), s2));
         }
 #endif
         for (; i < row_stride; i++) {
@@ -718,6 +765,10 @@ static uint64_t bench_nl_means_optimized(void) {
     const __m256d v_one = _mm256_set1_pd(1.0);
     const __m256d v_zero = _mm256_setzero_pd();
     const __m256d v_180 = _mm256_set1_pd(180.0);
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    const float64x2_t v_one = vdupq_n_f64(1.0);
+    const float64x2_t v_zero = vdupq_n_f64(0.0);
+    const float64x2_t v_180 = vdupq_n_f64(180.0);
 #endif
 
     for (int dy = -NL_RADIUS; dy <= NL_RADIUS; dy++) {
@@ -744,6 +795,23 @@ static uint64_t bench_nl_means_optimized(void) {
                     __m256d cs = _mm256_add_pd(_mm256_loadu_pd(g_nl_col_sum + x), d2);
                     _mm256_storeu_pd(g_nl_col_sum + x, cs);
                 }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+                for (; x + 4 <= NL_P; x += 4) {
+                    float64x2_t d0 = vsubq_f64(vld1q_f64(a + x), vld1q_f64(b + x));
+                    float64x2_t d1 = vsubq_f64(vld1q_f64(a + x + 2), vld1q_f64(b + x + 2));
+                    float64x2_t d2_0 = vmulq_f64(d0, d0);
+                    float64x2_t d2_1 = vmulq_f64(d1, d1);
+                    vst1q_f64(dr + x, d2_0);
+                    vst1q_f64(dr + x + 2, d2_1);
+                    vst1q_f64(g_nl_col_sum + x, vaddq_f64(vld1q_f64(g_nl_col_sum + x), d2_0));
+                    vst1q_f64(g_nl_col_sum + x + 2, vaddq_f64(vld1q_f64(g_nl_col_sum + x + 2), d2_1));
+                }
+                for (; x + 2 <= NL_P; x += 2) {
+                    float64x2_t d0 = vsubq_f64(vld1q_f64(a + x), vld1q_f64(b + x));
+                    float64x2_t d2_0 = vmulq_f64(d0, d0);
+                    vst1q_f64(dr + x, d2_0);
+                    vst1q_f64(g_nl_col_sum + x, vaddq_f64(vld1q_f64(g_nl_col_sum + x), d2_0));
+                }
 #endif
                 for (; x < NL_P; x++) {
                     double d = a[x] - b[x];
@@ -769,6 +837,26 @@ static uint64_t bench_nl_means_optimized(void) {
                         _mm256_storeu_pd(dr_new + x, d2);
                         __m256d cs = _mm256_add_pd(_mm256_sub_pd(_mm256_loadu_pd(g_nl_col_sum + x), old), d2);
                         _mm256_storeu_pd(g_nl_col_sum + x, cs);
+                    }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+                    for (; x + 4 <= NL_P; x += 4) {
+                        float64x2_t d0 = vsubq_f64(vld1q_f64(a + x), vld1q_f64(b + x));
+                        float64x2_t d1 = vsubq_f64(vld1q_f64(a + x + 2), vld1q_f64(b + x + 2));
+                        float64x2_t d2_0 = vmulq_f64(d0, d0);
+                        float64x2_t d2_1 = vmulq_f64(d1, d1);
+                        float64x2_t old0 = vld1q_f64(dr_old + x);
+                        float64x2_t old1 = vld1q_f64(dr_old + x + 2);
+                        vst1q_f64(dr_new + x, d2_0);
+                        vst1q_f64(dr_new + x + 2, d2_1);
+                        vst1q_f64(g_nl_col_sum + x, vaddq_f64(vsubq_f64(vld1q_f64(g_nl_col_sum + x), old0), d2_0));
+                        vst1q_f64(g_nl_col_sum + x + 2, vaddq_f64(vsubq_f64(vld1q_f64(g_nl_col_sum + x + 2), old1), d2_1));
+                    }
+                    for (; x + 2 <= NL_P; x += 2) {
+                        float64x2_t d0 = vsubq_f64(vld1q_f64(a + x), vld1q_f64(b + x));
+                        float64x2_t d2_0 = vmulq_f64(d0, d0);
+                        float64x2_t old0 = vld1q_f64(dr_old + x);
+                        vst1q_f64(dr_new + x, d2_0);
+                        vst1q_f64(g_nl_col_sum + x, vaddq_f64(vsubq_f64(vld1q_f64(g_nl_col_sum + x), old0), d2_0));
                     }
 #endif
                     for (; x < NL_P; x++) {
@@ -812,6 +900,33 @@ static uint64_t bench_nl_means_optimized(void) {
                     _mm256_storeu_pd(w_row + x, _mm256_add_pd(_mm256_loadu_pd(w_row + x), vw0));
                     _mm256_storeu_pd(s_row + x + 4, _mm256_add_pd(_mm256_loadu_pd(s_row + x + 4), _mm256_mul_pd(vw1, _mm256_loadu_pd(nbr + x + 4))));
                     _mm256_storeu_pd(w_row + x + 4, _mm256_add_pd(_mm256_loadu_pd(w_row + x + 4), vw1));
+                }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+                for (; x + 8 <= NL_N; x += 8) {
+                    float64x2_t vd0 = vsubq_f64(vld1q_f64(pref + x + NL_SIDE), vld1q_f64(pref + x));
+                    float64x2_t vd1 = vsubq_f64(vld1q_f64(pref + x + 2 + NL_SIDE), vld1q_f64(pref + x + 2));
+                    float64x2_t vd2 = vsubq_f64(vld1q_f64(pref + x + 4 + NL_SIDE), vld1q_f64(pref + x + 4));
+                    float64x2_t vd3 = vsubq_f64(vld1q_f64(pref + x + 6 + NL_SIDE), vld1q_f64(pref + x + 6));
+                    float64x2_t vw0 = vmaxq_f64(vsubq_f64(v_one, vdivq_f64(vd0, v_180)), v_zero);
+                    float64x2_t vw1 = vmaxq_f64(vsubq_f64(v_one, vdivq_f64(vd1, v_180)), v_zero);
+                    float64x2_t vw2 = vmaxq_f64(vsubq_f64(v_one, vdivq_f64(vd2, v_180)), v_zero);
+                    float64x2_t vw3 = vmaxq_f64(vsubq_f64(v_one, vdivq_f64(vd3, v_180)), v_zero);
+                    vw0 = vmulq_f64(vw0, vw0); vw1 = vmulq_f64(vw1, vw1); vw2 = vmulq_f64(vw2, vw2); vw3 = vmulq_f64(vw3, vw3);
+                    vw0 = vmulq_f64(vw0, vw0); vw1 = vmulq_f64(vw1, vw1); vw2 = vmulq_f64(vw2, vw2); vw3 = vmulq_f64(vw3, vw3);
+                    vw0 = vmulq_f64(vw0, vw0); vw1 = vmulq_f64(vw1, vw1); vw2 = vmulq_f64(vw2, vw2); vw3 = vmulq_f64(vw3, vw3);
+                    vw0 = vmulq_f64(vw0, vw0); vw1 = vmulq_f64(vw1, vw1); vw2 = vmulq_f64(vw2, vw2); vw3 = vmulq_f64(vw3, vw3);
+                    vw0 = vmulq_f64(vw0, vw0); vw1 = vmulq_f64(vw1, vw1); vw2 = vmulq_f64(vw2, vw2); vw3 = vmulq_f64(vw3, vw3);
+                    vw0 = vmulq_f64(vw0, vw0); vw1 = vmulq_f64(vw1, vw1); vw2 = vmulq_f64(vw2, vw2); vw3 = vmulq_f64(vw3, vw3);
+                    vw0 = vmulq_f64(vw0, vw0); vw1 = vmulq_f64(vw1, vw1); vw2 = vmulq_f64(vw2, vw2); vw3 = vmulq_f64(vw3, vw3);
+                    vw0 = vmulq_f64(vw0, vw0); vw1 = vmulq_f64(vw1, vw1); vw2 = vmulq_f64(vw2, vw2); vw3 = vmulq_f64(vw3, vw3);
+                    vst1q_f64(s_row + x, vaddq_f64(vld1q_f64(s_row + x), vmulq_f64(vw0, vld1q_f64(nbr + x))));
+                    vst1q_f64(w_row + x, vaddq_f64(vld1q_f64(w_row + x), vw0));
+                    vst1q_f64(s_row + x + 2, vaddq_f64(vld1q_f64(s_row + x + 2), vmulq_f64(vw1, vld1q_f64(nbr + x + 2))));
+                    vst1q_f64(w_row + x + 2, vaddq_f64(vld1q_f64(w_row + x + 2), vw1));
+                    vst1q_f64(s_row + x + 4, vaddq_f64(vld1q_f64(s_row + x + 4), vmulq_f64(vw2, vld1q_f64(nbr + x + 4))));
+                    vst1q_f64(w_row + x + 4, vaddq_f64(vld1q_f64(w_row + x + 4), vw2));
+                    vst1q_f64(s_row + x + 6, vaddq_f64(vld1q_f64(s_row + x + 6), vmulq_f64(vw3, vld1q_f64(nbr + x + 6))));
+                    vst1q_f64(w_row + x + 6, vaddq_f64(vld1q_f64(w_row + x + 6), vw3));
                 }
 #endif
                 for (; x < NL_N; x++) {
@@ -903,6 +1018,43 @@ static inline void jac_stencil_row_opt(
         s = _mm256_add_pd(s, vd);
         s = _mm256_add_pd(s, vu);
         _mm256_storeu_pd(dst + j, _mm256_mul_pd(v02, s));
+    }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    const float64x2_t v02 = vdupq_n_f64(0.2);
+    for (; j + 4 <= JAC_N - 1; j += 4) {
+        float64x2_t vc0 = vld1q_f64(r_mid + j);
+        float64x2_t vl0 = vld1q_f64(r_mid + j - 1);
+        float64x2_t vr0 = vld1q_f64(r_mid + j + 1);
+        float64x2_t vd0 = vld1q_f64(r_dn + j);
+        float64x2_t vu0 = vld1q_f64(r_up + j);
+        float64x2_t s0 = vaddq_f64(vc0, vl0);
+        s0 = vaddq_f64(s0, vr0);
+        s0 = vaddq_f64(s0, vd0);
+        s0 = vaddq_f64(s0, vu0);
+        vst1q_f64(dst + j, vmulq_f64(v02, s0));
+
+        float64x2_t vc1 = vld1q_f64(r_mid + j + 2);
+        float64x2_t vl1 = vld1q_f64(r_mid + j + 1);
+        float64x2_t vr1 = vld1q_f64(r_mid + j + 3);
+        float64x2_t vd1 = vld1q_f64(r_dn + j + 2);
+        float64x2_t vu1 = vld1q_f64(r_up + j + 2);
+        float64x2_t s1 = vaddq_f64(vc1, vl1);
+        s1 = vaddq_f64(s1, vr1);
+        s1 = vaddq_f64(s1, vd1);
+        s1 = vaddq_f64(s1, vu1);
+        vst1q_f64(dst + j + 2, vmulq_f64(v02, s1));
+    }
+    for (; j + 2 <= JAC_N - 1; j += 2) {
+        float64x2_t vc = vld1q_f64(r_mid + j);
+        float64x2_t vl = vld1q_f64(r_mid + j - 1);
+        float64x2_t vr = vld1q_f64(r_mid + j + 1);
+        float64x2_t vd = vld1q_f64(r_dn + j);
+        float64x2_t vu = vld1q_f64(r_up + j);
+        float64x2_t s = vaddq_f64(vc, vl);
+        s = vaddq_f64(s, vr);
+        s = vaddq_f64(s, vd);
+        s = vaddq_f64(s, vu);
+        vst1q_f64(dst + j, vmulq_f64(v02, s));
     }
 #endif
     for (; j < JAC_N - 1; j++) {

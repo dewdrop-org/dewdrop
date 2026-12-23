@@ -1,6 +1,8 @@
 #include "bench_common.h"
 #ifdef __x86_64__
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 // ============================================================================
@@ -50,6 +52,10 @@ static uint64_t bench_sieve_optimized(void) {
     uint8_t seg[32768];
 #ifdef __x86_64__
     const __m256i vzero = _mm256_setzero_si256();
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    const uint8x16_t vzero = vdupq_n_u8(0);
+    const uint8_t bit_mask_arr[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t bit_mask = vld1q_u8(bit_mask_arr);
 #endif
     uint64_t sum = 17; // 2 + 3 + 5 + 7
     uint32_t max_odd_idx = (n - 1) >> 1; // odd number = 2*idx + 1
@@ -64,6 +70,9 @@ static uint64_t bench_sieve_optimized(void) {
         for (uint32_t i = 0; i < fill_len; i += 32) {
 #ifdef __x86_64__
             _mm256_storeu_si256((__m256i *)(seg + i), _mm256_loadu_si256((const __m256i *)(wheel + wp)));
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+            vst1q_u8(seg + i, vld1q_u8(wheel + wp));
+            vst1q_u8(seg + i + 16, vld1q_u8(wheel + wp + 16));
 #else
             memcpy(seg + i, wheel + wp, 32);
 #endif
@@ -103,6 +112,23 @@ static uint64_t bench_sieve_optimized(void) {
         for (; i < full; i += 32) {
             uint32_t m = (uint32_t)_mm256_movemask_epi8(
                 _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(seg + i)), vzero));
+            if (m) {
+                uint64_t base_val = (uint64_t)(seg_val_lo + (i << 1));
+                while (m) {
+                    sum += base_val + ((uint64_t)__builtin_ctz(m) << 1);
+                    m &= m - 1;
+                }
+            }
+        }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        uint32_t full = seg_len & ~31u;
+        for (; i < full; i += 32) {
+            uint8x16_t eq0 = vceqq_u8(vld1q_u8(seg + i), vzero);
+            uint8x16_t eq1 = vceqq_u8(vld1q_u8(seg + i + 16), vzero);
+            uint8x16_t p0 = vpaddq_u8(vandq_u8(eq0, bit_mask), vandq_u8(eq1, bit_mask));
+            uint8x16_t p1 = vpaddq_u8(p0, p0);
+            uint8x16_t p2 = vpaddq_u8(p1, p1);
+            uint32_t m = vgetq_lane_u32(vreinterpretq_u32_u8(p2), 0);
             if (m) {
                 uint64_t base_val = (uint64_t)(seg_val_lo + (i << 1));
                 while (m) {
@@ -290,6 +316,13 @@ static inline __m256i rotl32_avx2(__m256i x, int n) {
     a = _mm256_add_epi32(a, b); d = _mm256_xor_si256(d, a); d = rotl32_avx2(d, 8); \
     c = _mm256_add_epi32(c, d); b = _mm256_xor_si256(b, c); b = rotl32_avx2(b, 7); \
 } while (0)
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#define QR_NEON(a, b, c, d) do { \
+    a = vaddq_u32(a, b); d = veorq_u32(d, a); d = vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(d))); \
+    c = vaddq_u32(c, d); b = veorq_u32(b, c); b = vsriq_n_u32(vshlq_n_u32(b, 12), b, 20); \
+    a = vaddq_u32(a, b); d = veorq_u32(d, a); d = vsriq_n_u32(vshlq_n_u32(d, 8), d, 24); \
+    c = vaddq_u32(c, d); b = veorq_u32(b, c); b = vsriq_n_u32(vshlq_n_u32(b, 7), b, 25); \
+} while (0)
 #endif
 
 static uint64_t bench_chacha20_optimized(void) {
@@ -349,6 +382,60 @@ static uint64_t bench_chacha20_optimized(void) {
     _mm256_storeu_si256((__m256i *)hi_a, acc_hi);
     uint32_t fl = 0, fh = 0;
     for (int i = 0; i < 8; i++) { fl ^= lo_a[i]; fh ^= hi_a[i]; }
+    return (uint64_t)fl | ((uint64_t)fh << 32);
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    uint32_t blocks = (uint32_t)bench_black_box_u64(CHACHA_BLOCKS);
+    const uint32_t base[16] = {
+        0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u,
+        0x03020100u, 0x07060504u, 0x0b0a0908u, 0x0f0e0d0cu,
+        0x13121110u, 0x17161514u, 0x1b1a1918u, 0x1f1e1d1cu,
+        0u, 0x09000000u, 0x4a000000u, 0x00000000u
+    };
+    const uint32_t off_a[4] = {0u, 1u, 2u, 3u};
+    const uint32x4_t voff = vld1q_u32(off_a);
+    const uint32x4_t s0 = vdupq_n_u32(base[0]), s1 = vdupq_n_u32(base[1]);
+    const uint32x4_t s2 = vdupq_n_u32(base[2]), s3 = vdupq_n_u32(base[3]);
+    const uint32x4_t s4 = vdupq_n_u32(base[4]), s5 = vdupq_n_u32(base[5]);
+    const uint32x4_t s6 = vdupq_n_u32(base[6]), s7 = vdupq_n_u32(base[7]);
+    const uint32x4_t s8 = vdupq_n_u32(base[8]), s9 = vdupq_n_u32(base[9]);
+    const uint32x4_t s10 = vdupq_n_u32(base[10]), s11 = vdupq_n_u32(base[11]);
+    const uint32x4_t s13 = vdupq_n_u32(base[13]), s14 = vdupq_n_u32(base[14]);
+    const uint32x4_t s15 = vdupq_n_u32(base[15]);
+    uint32x4_t acc_lo = vdupq_n_u32(0);
+    uint32x4_t acc_hi = vdupq_n_u32(0);
+
+    for (uint32_t blk = 0; blk < blocks; blk += 4) {
+        uint32x4_t s12 = vaddq_u32(vdupq_n_u32(blk), voff);
+        uint32x4_t x0=s0,x1=s1,x2=s2,x3=s3,x4=s4,x5=s5,x6=s6,x7=s7;
+        uint32x4_t x8=s8,x9=s9,x10=s10,x11=s11,x12=s12,x13=s13,x14=s14,x15=s15;
+        for (int r = 0; r < 10; r++) {
+            QR_NEON(x0, x4, x8, x12);  QR_NEON(x1, x5, x9, x13);
+            QR_NEON(x2, x6, x10, x14); QR_NEON(x3, x7, x11, x15);
+            QR_NEON(x0, x5, x10, x15); QR_NEON(x1, x6, x11, x12);
+            QR_NEON(x2, x7, x8, x13);  QR_NEON(x3, x4, x9, x14);
+        }
+        x0 = vaddq_u32(x0, s0); x1 = vaddq_u32(x1, s1);
+        x2 = vaddq_u32(x2, s2); x3 = vaddq_u32(x3, s3);
+        x4 = vaddq_u32(x4, s4); x5 = vaddq_u32(x5, s5);
+        x6 = vaddq_u32(x6, s6); x7 = vaddq_u32(x7, s7);
+        x8 = vaddq_u32(x8, s8); x9 = vaddq_u32(x9, s9);
+        x10 = vaddq_u32(x10, s10); x11 = vaddq_u32(x11, s11);
+        x12 = vaddq_u32(x12, s12); x13 = vaddq_u32(x13, s13);
+        x14 = vaddq_u32(x14, s14); x15 = vaddq_u32(x15, s15);
+
+        uint32x4_t ev = veorq_u32(
+            veorq_u32(veorq_u32(x0, x2), veorq_u32(x4, x6)),
+            veorq_u32(veorq_u32(x8, x10), veorq_u32(x12, x14)));
+        uint32x4_t od = veorq_u32(
+            veorq_u32(veorq_u32(x1, x3), veorq_u32(x5, x7)),
+            veorq_u32(veorq_u32(x9, x11), veorq_u32(x13, x15)));
+        acc_lo = veorq_u32(acc_lo, ev);
+        acc_hi = veorq_u32(acc_hi, od);
+    }
+    uint32_t fl = vgetq_lane_u32(acc_lo, 0) ^ vgetq_lane_u32(acc_lo, 1)
+                ^ vgetq_lane_u32(acc_lo, 2) ^ vgetq_lane_u32(acc_lo, 3);
+    uint32_t fh = vgetq_lane_u32(acc_hi, 0) ^ vgetq_lane_u32(acc_hi, 1)
+                ^ vgetq_lane_u32(acc_hi, 2) ^ vgetq_lane_u32(acc_hi, 3);
     return (uint64_t)fl | ((uint64_t)fh << 32);
 #else
     return bench_chacha20_idiomatic();
@@ -498,6 +585,33 @@ static uint64_t bench_fft_optimized(void) {
                 _mm256_storeu_pd(&g_fft_im[i + k], _mm256_add_pd(ui, ti));
                 _mm256_storeu_pd(&g_fft_re[i + k + half], _mm256_sub_pd(ur, tr));
                 _mm256_storeu_pd(&g_fft_im[i + k + half], _mm256_sub_pd(ui, ti));
+            }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+            for (int k = 0; k < half; k += 4) {
+                float64x2_t wr0 = vld1q_f64(&twr[k]);
+                float64x2_t wi0 = vld1q_f64(&twi[k]);
+                float64x2_t wr1 = vld1q_f64(&twr[k + 2]);
+                float64x2_t wi1 = vld1q_f64(&twi[k + 2]);
+                float64x2_t ur0 = vld1q_f64(&g_fft_re[i + k]);
+                float64x2_t ui0 = vld1q_f64(&g_fft_im[i + k]);
+                float64x2_t vr0 = vld1q_f64(&g_fft_re[i + k + half]);
+                float64x2_t vi0 = vld1q_f64(&g_fft_im[i + k + half]);
+                float64x2_t ur1 = vld1q_f64(&g_fft_re[i + k + 2]);
+                float64x2_t ui1 = vld1q_f64(&g_fft_im[i + k + 2]);
+                float64x2_t vr1 = vld1q_f64(&g_fft_re[i + k + half + 2]);
+                float64x2_t vi1 = vld1q_f64(&g_fft_im[i + k + half + 2]);
+                float64x2_t tr0 = vfmsq_f64(vmulq_f64(vr0, wr0), vi0, wi0);
+                float64x2_t ti0 = vfmaq_f64(vmulq_f64(vi0, wr0), vr0, wi0);
+                float64x2_t tr1 = vfmsq_f64(vmulq_f64(vr1, wr1), vi1, wi1);
+                float64x2_t ti1 = vfmaq_f64(vmulq_f64(vi1, wr1), vr1, wi1);
+                vst1q_f64(&g_fft_re[i + k], vaddq_f64(ur0, tr0));
+                vst1q_f64(&g_fft_im[i + k], vaddq_f64(ui0, ti0));
+                vst1q_f64(&g_fft_re[i + k + half], vsubq_f64(ur0, tr0));
+                vst1q_f64(&g_fft_im[i + k + half], vsubq_f64(ui0, ti0));
+                vst1q_f64(&g_fft_re[i + k + 2], vaddq_f64(ur1, tr1));
+                vst1q_f64(&g_fft_im[i + k + 2], vaddq_f64(ui1, ti1));
+                vst1q_f64(&g_fft_re[i + k + half + 2], vsubq_f64(ur1, tr1));
+                vst1q_f64(&g_fft_im[i + k + half + 2], vsubq_f64(ui1, ti1));
             }
 #else
             for (int k = 0; k < half; k++) {

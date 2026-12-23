@@ -1,6 +1,8 @@
 #include "bench_common.h"
 #ifdef __x86_64__
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 // ============================================================================
@@ -341,6 +343,11 @@ static uint64_t bench_bsearch_optimized(void) {
                     : "+r"(base)
                     : "r"(v), "r"(target), "r"(mid)
                     : "cc");
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+            __asm__("cmp %1, %2\n\tcsel %0, %3, %0, ls"
+                    : "+r"(base)
+                    : "r"(v), "r"(target), "r"(mid)
+                    : "cc");
 #else
             if (v <= target) base = mid;
 #endif
@@ -481,6 +488,78 @@ static uint64_t bench_strsearch_optimized(void) {
                 if (memcmp(g_text + pos + 1, pat + 1, m - 2) == 0) {
                     count++;
                     total += (uint64_t)pos + 1ULL;
+                }
+            }
+        }
+        for (; i < limit; i++) {
+            if (g_text[i] == pat[0] && memcmp(g_text + i, pat, m) == 0) {
+                count++;
+                total += (uint64_t)i + 1ULL;
+            }
+        }
+        total += count * 1000003ULL;
+    }
+    return total;
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    size_t n = (size_t)bench_black_box_u64(TEXT_LEN);
+    uint64_t total = 0;
+    const uint8_t bit_mask_arr[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t bit_mask = vld1q_u8(bit_mask_arr);
+    for (int p = 0; p < 16; p++) {
+        const uint8_t *pat = (const uint8_t *)PATTERNS[p];
+        size_t m = strlen(PATTERNS[p]);
+        size_t last_off = m - 1;
+        uint8x16_t vfirst = vdupq_n_u8(pat[0]);
+        uint8x16_t vlast  = vdupq_n_u8(pat[last_off]);
+        uint64_t count = 0;
+        size_t limit = n - m + 1;
+        size_t i = 0;
+        for (; i + 64 <= limit; i += 64) {
+            uint8x16_t e0 = vandq_u8(
+                vceqq_u8(vld1q_u8(g_text + i), vfirst),
+                vceqq_u8(vld1q_u8(g_text + i + last_off), vlast));
+            uint8x16_t e1 = vandq_u8(
+                vceqq_u8(vld1q_u8(g_text + i + 16), vfirst),
+                vceqq_u8(vld1q_u8(g_text + i + 16 + last_off), vlast));
+            uint8x16_t e2 = vandq_u8(
+                vceqq_u8(vld1q_u8(g_text + i + 32), vfirst),
+                vceqq_u8(vld1q_u8(g_text + i + 32 + last_off), vlast));
+            uint8x16_t e3 = vandq_u8(
+                vceqq_u8(vld1q_u8(g_text + i + 48), vfirst),
+                vceqq_u8(vld1q_u8(g_text + i + 48 + last_off), vlast));
+            uint8x16_t any = vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3));
+            if (__builtin_expect(vmaxvq_u32(vreinterpretq_u32_u8(any)) != 0, 0)) {
+                uint8x16_t p0 = vpaddq_u8(vandq_u8(e0, bit_mask), vandq_u8(e1, bit_mask));
+                uint8x16_t p1 = vpaddq_u8(vandq_u8(e2, bit_mask), vandq_u8(e3, bit_mask));
+                uint8x16_t p2 = vpaddq_u8(p0, p1);
+                uint8x16_t p3 = vpaddq_u8(p2, p2);
+                uint64_t mask64 = vgetq_lane_u64(vreinterpretq_u64_u8(p3), 0);
+                while (mask64) {
+                    unsigned bit = (unsigned)__builtin_ctzll(mask64);
+                    mask64 &= mask64 - 1ULL;
+                    size_t pos = i + bit;
+                    if (memcmp(g_text + pos + 1, pat + 1, m - 2) == 0) {
+                        count++;
+                        total += (uint64_t)pos + 1ULL;
+                    }
+                }
+            }
+        }
+        for (; i + 16 <= limit; i += 16) {
+            uint8x16_t eq = vandq_u8(
+                vceqq_u8(vld1q_u8(g_text + i), vfirst),
+                vceqq_u8(vld1q_u8(g_text + i + last_off), vlast));
+            if (vmaxvq_u32(vreinterpretq_u32_u8(eq)) != 0) {
+                uint8x16_t t = vandq_u8(eq, bit_mask);
+                uint32_t mask = (uint32_t)vaddv_u8(vget_low_u8(t)) | ((uint32_t)vaddv_u8(vget_high_u8(t)) << 8);
+                while (mask) {
+                    unsigned bit = (unsigned)__builtin_ctz(mask);
+                    mask &= mask - 1u;
+                    size_t pos = i + bit;
+                    if (memcmp(g_text + pos + 1, pat + 1, m - 2) == 0) {
+                        count++;
+                        total += (uint64_t)pos + 1ULL;
+                    }
                 }
             }
         }

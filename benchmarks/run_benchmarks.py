@@ -366,21 +366,30 @@ def build_goose(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int
     out = (BUILD_DIR / target / "goose" / suite_id) if target != "x86_64" else (BUILD_DIR / "goose" / suite_id)
     out.parent.mkdir(parents=True, exist_ok=True)
     cmd = [GOOSE, "build", str(src), "-O2", "-o", str(out)]
+    env = os.environ.copy()
     if target in ("riscv64", "aarch64", "macos-aarch64"):
-        env = os.environ.copy()
         zig_target = "aarch64-macos" if target == "macos-aarch64" else f"{target}-linux-musl"
         extra_flags = "-mcpu=apple_m1" if target == "macos-aarch64" else ""
         bin_dir = _cross_cc_wrapper_dir(BUILD_DIR / target, zig_target, extra_flags)
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
         env["GOOSE_HOME"] = str(BUILD_DIR / target / ".goose-home")
-        t0 = time.perf_counter()
-        proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
-        ms = (time.perf_counter() - t0) * 1000.0
-        rc = proc.returncode
-        out_txt = proc.stdout.decode("utf-8", errors="replace")
-        err = proc.stderr.decode("utf-8", errors="replace")
     else:
-        rc, out_txt, err, ms = run_cmd(cmd)
+        bin_dir = BUILD_DIR / ".x86-64-v3-bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        cc_wrap = bin_dir / "cc"
+        cxx_wrap = bin_dir / "c++"
+        cc_wrap.write_text('#!/bin/sh\nexec /usr/bin/cc -march=x86-64-v3 "$@"\n', encoding="utf-8")
+        cxx_wrap.write_text('#!/bin/sh\nexec /usr/bin/c++ -march=x86-64-v3 "$@"\n', encoding="utf-8")
+        cc_wrap.chmod(0o755)
+        cxx_wrap.chmod(0o755)
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env["GOOSE_HOME"] = str(BUILD_DIR / ".goose-home-v3")
+    t0 = time.perf_counter()
+    proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    ms = (time.perf_counter() - t0) * 1000.0
+    rc = proc.returncode
+    out_txt = proc.stdout.decode("utf-8", errors="replace")
+    err = proc.stderr.decode("utf-8", errors="replace")
     if rc != 0:
         raise RuntimeError(f"Goose build failed for {suite_id} ({target}):\n{out_txt}\n{err}")
     return out, ms, out.stat().st_size

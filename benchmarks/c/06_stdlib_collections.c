@@ -1,6 +1,8 @@
 #include "bench_common.h"
 #ifdef __x86_64__
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 // ============================================================================
@@ -564,6 +566,30 @@ static uint64_t bench_bitset_optimized(void) {
             _mm256_store_si256((__m256i *)(c + w), vc);
             uint64_t x0 = c[w], x1 = c[w + 1], x2 = c[w + 2], x3 = c[w + 3];
             if ((x0 | x1 | x2 | x3) != 0) {
+                uint64_t base0 = 1000003ULL + (uint64_t)w * 64ULL;
+                while (x0) { acc += base0 + (uint64_t)__builtin_ctzll(x0); x0 &= x0 - 1; }
+                while (x1) { acc += base0 + 64ULL + (uint64_t)__builtin_ctzll(x1); x1 &= x1 - 1; }
+                while (x2) { acc += base0 + 128ULL + (uint64_t)__builtin_ctzll(x2); x2 &= x2 - 1; }
+                while (x3) { acc += base0 + 192ULL + (uint64_t)__builtin_ctzll(x3); x3 &= x3 - 1; }
+            }
+        }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        uint64x2_t vrmask = vdupq_n_u64(rmask);
+        for (int w = 0; w < BS_WORDS; w += 4) {
+            uint64x2_t va0 = vld1q_u64(g_bs_a + w);
+            uint64x2_t va1 = vld1q_u64(g_bs_a + w + 2);
+            uint64x2_t vb0 = vld1q_u64(g_bs_b + w);
+            uint64x2_t vb1 = vld1q_u64(g_bs_b + w + 2);
+            uint64x2_t vc0 = vbicq_u64(vandq_u64(vb0, vrmask), va0);
+            uint64x2_t vc1 = vbicq_u64(vandq_u64(vb1, vrmask), va1);
+            vst1q_u64(c + w, vc0);
+            vst1q_u64(c + w + 2, vc1);
+            uint64x2_t vor = vorrq_u64(vc0, vc1);
+            if (vmaxvq_u32(vreinterpretq_u32_u64(vor)) != 0u) {
+                uint64_t x0 = vgetq_lane_u64(vc0, 0);
+                uint64_t x1 = vgetq_lane_u64(vc0, 1);
+                uint64_t x2 = vgetq_lane_u64(vc1, 0);
+                uint64_t x3 = vgetq_lane_u64(vc1, 1);
                 uint64_t base0 = 1000003ULL + (uint64_t)w * 64ULL;
                 while (x0) { acc += base0 + (uint64_t)__builtin_ctzll(x0); x0 &= x0 - 1; }
                 while (x1) { acc += base0 + 64ULL + (uint64_t)__builtin_ctzll(x1); x1 &= x1 - 1; }
