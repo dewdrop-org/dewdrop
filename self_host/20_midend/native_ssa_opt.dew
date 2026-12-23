@@ -7707,7 +7707,8 @@ fn native_unroll_body_op_ok(tape: Words, row: U32) -> Bool {
         op == OP_BINDING || op == OP_MUTABLE_SNAPSHOT ||
         op == OP_ARG_LINK || op == OP_EDGE_MOVE || op == OP_RANGE_FACT ||
         op == OP_RANGE_SCOPE || op == OP_BOOL_PROOF || op == OP_LOOP_CONTEXT ||
-        op == OP_REBRAND || op == OP_SELECT || op == OP_MEM_LOAD || op == OP_MEM_STORE {
+        op == OP_REBRAND || op == OP_SELECT || op == OP_MEM_LOAD || op == OP_MEM_STORE ||
+        op == OP_ADDR_STATIC {
         return true;
     }
     if op == OP_RUNTIME_CALL {
@@ -7906,6 +7907,7 @@ fn native_unroll_small_const_loops(tape: Words, result_in: U32, prof: TargetProf
     let c_inits_buf: Array<U32> = [];  // 4 slots per loop
     let c_nexts_buf: Array<U32> = [];  // 4 slots per loop
     let c_iv_idx_buf: Array<U32> = [];
+    let c_has_cfg_buf: Array<U32> = [];
 
     var hdr = TAPE_FIRST_ROW;
     while hdr < end && cl.length < 80u32 {
@@ -8037,20 +8039,52 @@ fn native_unroll_small_const_loops(tape: Words, result_in: U32, prof: TargetProf
         let trip = native_unroll_calc_trip(cop, init_bits, lim_bits, step_bits);
         if trip < 2u32 || trip > 16u32 { hdr = hdr + TAPE_STRIDE; continue; }
 
-        // Scan body (body_blk + 7 .. be), allowing trivial 1-pred non-phi C `for` continue blocks.
+        // Scan body (body_blk + 7 .. be), allowing trivial 1-pred non-phi C `for` continue blocks
+        // AND small acyclic multi-block diamonds (`trip <= 8`, e.g. 5-tap guarded stencil `bg_blur_idi`).
         var body_ok = true;
+        var has_inner_cfg = false;
         var real_rows = 0u32;
+        var inner_blks = 0u32;
         var br_r = body_blk + TAPE_STRIDE;
         while br_r < be {
             let bop = tape[br_r];
-            if bop == OP_EDGE {
-                let etgt = tape[br_r + 2];
-                if tape[br_r + 3] != 0u32 || tape[br_r + 6] != 0u32 ||
-                    etgt <= br_r || etgt >= be || tape[etgt] != OP_BLOCK ||
-                    preds[row_index(etgt)] != 1u32 || !native_unroll_gap_ignorable(tape, br_r, etgt) {
+            if bop == OP_BLOCK {
+                if tape[br_r + 2] != 0u32 || inner_blks >= 12u32 { body_ok = false; break; }
+                has_inner_cfg = true;
+                inner_blks = inner_blks + 1u32;
+                br_r = br_r + TAPE_STRIDE;
+                continue;
+            }
+            if bop == OP_BRANCH {
+                let yt = tape[br_r + 2];
+                let nt = tape[br_r + 6];
+                if yt <= br_r || yt >= be || nt <= br_r || nt >= be ||
+                    tape[yt] != OP_BLOCK || tape[nt] != OP_BLOCK {
                     body_ok = false; break;
                 }
-                br_r = etgt + TAPE_STRIDE;
+                has_inner_cfg = true;
+                real_rows = real_rows + 1u32;
+                br_r = br_r + TAPE_STRIDE;
+                continue;
+            }
+            if bop == OP_EDGE {
+                let etgt = tape[br_r + 2];
+                if tape[br_r + 6] != 0u32 || etgt <= br_r || etgt >= be || tape[etgt] != OP_BLOCK {
+                    body_ok = false; break;
+                }
+                has_inner_cfg = true;
+                real_rows = real_rows + 1u32;
+                br_r = br_r + TAPE_STRIDE;
+                continue;
+            }
+            if bop == OP_PHI {
+                let pown = tape[br_r + 2];
+                if pown <= body_blk || pown >= be || tape[pown] != OP_BLOCK {
+                    body_ok = false; break;
+                }
+                has_inner_cfg = true;
+                real_rows = real_rows + 1u32;
+                br_r = br_r + TAPE_STRIDE;
                 continue;
             }
             if !native_unroll_body_op_ok(tape, br_r) { body_ok = false; break; }
@@ -8061,6 +8095,16 @@ fn native_unroll_small_const_loops(tape: Words, result_in: U32, prof: TargetProf
                     if bm == br_r { found_mv = true; break; }
                     bm = tape[bm + 2];
                 }
+                if !found_mv {
+                    let mv_owner = tape[br_r + 4];
+                    if mv_owner > body_blk && mv_owner < be && tape[mv_owner] == OP_EDGE {
+                        let mv_dst = tape[br_r + 6];
+                        if mv_dst > body_blk && mv_dst < be && tape[mv_dst] == OP_PHI {
+                            has_inner_cfg = true;
+                            found_mv = true;
+                        }
+                    }
+                }
                 if !found_mv { body_ok = false; break; }
             } else if bop != OP_TOMBSTONE && bop != OP_DEBUG && bop != OP_ALIAS &&
                 bop != OP_BINDING && bop != OP_MUTABLE_SNAPSHOT && bop != OP_CONST &&
@@ -8069,8 +8113,12 @@ fn native_unroll_small_const_loops(tape: Words, result_in: U32, prof: TargetProf
             }
             br_r = br_r + TAPE_STRIDE;
         }
+        if has_inner_cfg && (trip > 8u32 || real_rows > 48u32 || real_rows * trip > 288u32) {
+            body_ok = false;
+        }
         let max_unroll = if trip <= 8u32 || (tape[6] & TAPE_FLAG_MEMORY_EFFECT) != 0u32 { 288u32 } else { 168u32 };
-        if !body_ok || real_rows == 0u32 || real_rows > 28u32 || real_rows * trip > max_unroll {
+        let max_body = if has_inner_cfg { 48u32 } else { 28u32 };
+        if !body_ok || real_rows == 0u32 || real_rows > max_body || real_rows * trip > max_unroll {
             hdr = hdr + TAPE_STRIDE; continue;
         }
         if result_in >= hdr && result_in <= be {
@@ -8089,13 +8137,21 @@ fn native_unroll_small_const_loops(tape: Words, result_in: U32, prof: TargetProf
             if er == pe { er = er + TAPE_STRIDE; continue; }
             let eop = tape[er];
             if eop == OP_EDGE_MOVE {
-                var is_be_mv = false;
+                var is_loop_mv = false;
                 var bm_e = tape[be + 3];
                 while bm_e != 0u32 {
-                    if bm_e == er { is_be_mv = true; break; }
+                    if bm_e == er { is_loop_mv = true; break; }
                     bm_e = tape[bm_e + 2];
                 }
-                if is_be_mv { er = er + TAPE_STRIDE; continue; }
+                if !is_loop_mv && has_inner_cfg {
+                    let mv_own = tape[er + 4];
+                    let mv_dst = tape[er + 6];
+                    if mv_own > body_blk && mv_own < be && tape[mv_own] == OP_EDGE &&
+                        mv_dst > body_blk && mv_dst < be && tape[mv_dst] == OP_PHI {
+                        is_loop_mv = true;
+                    }
+                }
+                if is_loop_mv { er = er + TAPE_STRIDE; continue; }
             }
             if eop != OP_CONST && eop != OP_PARAM && eop != OP_PARAM_U8 && eop != OP_BLOCK &&
                 eop != OP_TOMBSTONE && eop != OP_DEBUG {
@@ -8150,6 +8206,7 @@ fn native_unroll_small_const_loops(tape: Words, result_in: U32, prof: TargetProf
         c_step_bits_buf.push(step_bits);
         c_phi_cnt_buf.push(pcnt);
         c_iv_idx_buf.push(iv_idx);
+        c_has_cfg_buf.push(if has_inner_cfg { 1u32 } else { 0u32 });
         var si = 0u32;
         while si < 4u32 {
             c_phis_buf.push(p0_buf[si]);
@@ -8183,6 +8240,19 @@ fn native_unroll_small_const_loops(tape: Words, result_in: U32, prof: TargetProf
         while bmv != 0u32 {
             row_tag[row_index(bmv)] = 1u32;
             bmv = tape[bmv + 2];
+        }
+        if c_has_cfg_buf[ci] != 0u32 {
+            var isc = cl[ci * 10u32 + 4u32] + TAPE_STRIDE;
+            while isc < lbe_t {
+                if tape[isc] == OP_EDGE {
+                    var imv = tape[isc + 3];
+                    while imv != 0u32 {
+                        row_tag[row_index(imv)] = 1u32;
+                        imv = tape[imv + 2];
+                    }
+                }
+                isc = isc + TAPE_STRIDE;
+            }
         }
         if (mflags & 1u32) != 0u32 {
             row_tag[row_index(pe)] = 1u32;
@@ -8270,6 +8340,7 @@ fn native_unroll_small_const_loops(tape: Words, result_in: U32, prof: TargetProf
             let lmflags = cl[cb + 8u32];
             let lpcnt = c_phi_cnt_buf[c_ptr];
             let liv_idx = c_iv_idx_buf[c_ptr];
+            let lhas_cfg = c_has_cfg_buf[c_ptr] != 0u32;
             let coff = iv_const_off_buf[c_ptr];
             let unroll_start = out.length;
             if (lmflags & 1u32) == 0u32 {
@@ -8326,7 +8397,7 @@ fn native_unroll_small_const_loops(tape: Words, result_in: U32, prof: TargetProf
                 var br_r = lbody + TAPE_STRIDE;
                 while br_r < lbe {
                     let bop = tape[br_r];
-                    if bop == OP_EDGE {
+                    if !lhas_cfg && bop == OP_EDGE {
                         br_r = tape[br_r + 2] + TAPE_STRIDE;
                         continue;
                     }
@@ -8432,24 +8503,35 @@ fn native_unroll_small_const_loops(tape: Words, result_in: U32, prof: TargetProf
                     }
                     let nr_i = out.length;
                     out.push(bop);
-                    out.push(tape[br_r + 1]);
+                    out.push(if bop == OP_PHI { 0u32 } else { tape[br_r + 1] });
                     out.push(tape[br_r + 2]);
-                    out.push(tape[br_r + 3]);
+                    out.push(if bop == OP_EDGE { 0u32 } else { tape[br_r + 3] });
                     out.push(tape[br_r + 4]);
-                    out.push(tape[br_r + 5]);
+                    out.push(if bop == OP_EDGE { 0u32 } else { tape[br_r + 5] });
                     out.push(tape[br_r + 6]);
                     is_orig.push(0u32);
                     iter_map[row_index(br_r - lhdr)] = nr_i;
                     br_r = br_r + TAPE_STRIDE;
                 }
-                // Remap operands of this iteration's cloned rows (handles forward OP_ARG_LINK chains).
+                // Remap operands of this iteration's cloned rows (handles forward OP_ARG_LINK & internal CFG links).
                 var cr_i = iter_out_start;
                 while cr_i < out.length {
                     if is_orig[row_index(cr_i)] == 3u32 {
                         cr_i = cr_i + TAPE_STRIDE;
                         continue;
                     }
-                    let lmask = native_licm_reloc_mask(out, cr_i);
+                    let cop_r = out[cr_i];
+                    let lmask = if cop_r == OP_BLOCK {
+                        0u32
+                    } else if cop_r == OP_BRANCH {
+                        70u32
+                    } else if cop_r == OP_EDGE {
+                        4u32
+                    } else if cop_r == OP_PHI {
+                        4u32
+                    } else {
+                        native_licm_reloc_mask(out, cr_i)
+                    };
                     var lf = 1u32;
                     while (lmask >> lf) != 0u32 {
                         if (lmask & (1u32 << lf)) != 0u32 {
@@ -8457,7 +8539,8 @@ fn native_unroll_small_const_loops(tape: Words, result_in: U32, prof: TargetProf
                             if ov >= TAPE_FIRST_ROW && ov < end && row_index(ov) * TAPE_STRIDE == ov {
                                 let uov = unalias(tape, ov);
                                 let nv = if uov >= lhdr && uov < lbe {
-                                    iter_map[row_index(uov - lhdr)]
+                                    let iv_m = iter_map[row_index(uov - lhdr)];
+                                    if iv_m != 0u32 { iv_m } else { remap[row_index(uov)] }
                                 } else {
                                     remap[row_index(uov)]
                                 };
@@ -8468,13 +8551,56 @@ fn native_unroll_small_const_loops(tape: Words, result_in: U32, prof: TargetProf
                     }
                     cr_i = cr_i + TAPE_STRIDE;
                 }
+                // Reconstruct internal OP_EDGE_MOVEs for cloned internal OP_EDGEs in this iteration.
+                if lhas_cfg {
+                    var es_i = lbody + TAPE_STRIDE;
+                    while es_i < lbe {
+                        if tape[es_i] == OP_EDGE && tape[es_i + 3] != 0u32 {
+                            let new_edge = iter_map[row_index(es_i - lhdr)];
+                            var mv_old = tape[es_i + 3];
+                            while mv_old != 0u32 {
+                                let mv_src_u = unalias(tape, tape[mv_old + 1]);
+                                let new_src = if mv_src_u >= lhdr && mv_src_u < lbe {
+                                    let iv_s = iter_map[row_index(mv_src_u - lhdr)];
+                                    if iv_s != 0u32 { iv_s } else { remap[row_index(mv_src_u)] }
+                                } else {
+                                    remap[row_index(mv_src_u)]
+                                };
+                                let new_phi = iter_map[row_index(tape[mv_old + 6] - lhdr)];
+                                if new_edge != 0u32 && new_phi != 0u32 && new_src != 0u32 {
+                                    let new_mv = out.length;
+                                    let tail_emv = out[new_edge + 5];
+                                    let prev_pmv = out[new_phi + 1];
+                                    out.push(OP_EDGE_MOVE);
+                                    out.push(new_src);
+                                    out.push(0u32);
+                                    out.push(tail_emv);
+                                    out.push(new_edge);
+                                    out.push(prev_pmv);
+                                    out.push(new_phi);
+                                    is_orig.push(3u32);
+                                    if tail_emv != 0u32 {
+                                        out[tail_emv + 2] = new_mv;
+                                    } else {
+                                        out[new_edge + 3] = new_mv;
+                                    }
+                                    out[new_edge + 5] = new_mv;
+                                    out[new_phi + 1] = new_mv;
+                                }
+                                mv_old = tape[mv_old + 2];
+                            }
+                        }
+                        es_i = es_i + TAPE_STRIDE;
+                    }
+                }
                 // Advance loop-carried phis for next iteration.
                 pj = 0u32;
                 while pj < lpcnt {
                     if pj != liv_idx {
                         let nsrc = c_nexts_buf[c_ptr * 4u32 + pj];
                         cur_phi_buf[pj] = if nsrc >= lhdr && nsrc < lbe {
-                            iter_map[row_index(nsrc - lhdr)]
+                            let iv_n = iter_map[row_index(nsrc - lhdr)];
+                            if iv_n != 0u32 { iv_n } else { remap[row_index(nsrc)] }
                         } else {
                             remap[row_index(nsrc)]
                         };
@@ -9903,6 +10029,9 @@ fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, modu
     let each_pass = verify_each_pass_enabled(module);
     if (tape[6] & TAPE_FLAG_MEMORY_EFFECT) != 0 {
         mem2reg_fold_consts(tape, true);
+        if mem2reg_fold_ro_static_loads(module, tape) {
+            mem2reg_fold_consts(tape, true);
+        }
     }
     result = native_promote_allocas(tape, module, result, dbg);
     result = native_mem_local_opt(tape, result);
@@ -9944,11 +10073,19 @@ fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, modu
         result = native_unroll_small_const_loops(tape, result, prof, dbg);
         if tape.length != unroll_len0 {
             mem2reg_fold_consts(tape, true);
+            if mem2reg_fold_ro_static_loads(module, tape) {
+                mem2reg_fold_consts(tape, true);
+            }
+            native_thread_const_phi_branches(tape, result);
             result = native_promote_allocas(tape, module, result, dbg);
             let unroll_len1 = tape.length;
             result = native_unroll_small_const_loops(tape, result, prof, dbg);
             if tape.length != unroll_len1 {
                 mem2reg_fold_consts(tape, true);
+                if mem2reg_fold_ro_static_loads(module, tape) {
+                    mem2reg_fold_consts(tape, true);
+                }
+                native_thread_const_phi_branches(tape, result);
                 result = native_promote_allocas(tape, module, result, dbg);
             }
             result = native_mem_local_opt(tape, result);
@@ -10992,6 +11129,9 @@ fn c_midend_mem2reg_module(module: Words, routines: Words) -> Unit {
                 if debug_tape_enabled(tape) { let _ = debug_side_load(module, f, dbg); }
                 let r1 = native_promote_allocas(tape, module, res0, dbg);
                 mem2reg_fold_consts(tape, true);
+                if mem2reg_fold_ro_static_loads(module, tape) {
+                    mem2reg_fold_consts(tape, true);
+                }
                 let res1 = normalize_tape_with_debug(tape, r1, dbg);
                 module[f + MOD_FN_BODY_STORE] = dae_save_body_reuse(module, f, tape, res1, dbg);
                 module[f + MOD_FN_BODY_FLAGS] = module[f + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;

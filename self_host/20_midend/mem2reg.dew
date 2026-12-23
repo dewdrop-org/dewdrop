@@ -1305,6 +1305,114 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
 // Layer-20 C-ABI Small-Function Tape IR Inliner (2 rounds) + Constant Folding
 // ============================================================================
 
+// Read a single byte from a packed `STATIC_STATE_BLOB` in `module` at `data_off + (byte_idx >> 2)`.
+local fn mem2reg_static_blob_byte(module: Words, data_off: U32, byte_idx: U32) -> U32 {
+    returns(b => b <= 255u32)
+    let widx = data_off + (byte_idx >> 2u32);
+    if widx >= module.length { return 0u32; }
+    (module[widx] >> ((byte_idx & 3u32) << 3u32)) & 255u32
+}
+
+// Constant-fold non-volatile `OP_MEM_LOAD`s from immutable C `static const` blobs (`MOD_FLAG` bit 3 = 8,
+// `STATIC_STATE_BLOB`, zero relocations) at constant byte offsets. Unlocks SROA on lookup tables like
+// `B3_PERM[16]` and folds stencil weights like `weights[5]` into immediate constants across all targets.
+fn mem2reg_fold_ro_static_loads(module: Words, tape: Words) -> Bool {
+    let end = tape.length;
+    if end < TAPE_FIRST_ROW { return false; }
+    var changed = false;
+    var r = TAPE_FIRST_ROW;
+    while end - r >= TAPE_STRIDE {
+        invariant r <= end
+        decreases end - r
+        if tape[r] == OP_MEM_LOAD {
+            let flags = tape[r + 2u32];
+            let width = flags & 15u32;
+            let is_signed = (flags & 16u32) != 0u32;
+            let is_vol_or_span = (flags & (32u32 | MEM_LOAD_SPAN_BIT | MEM_LOAD_RT_MEM_BIT)) != 0u32;
+            let ty = tape[r + 6u32];
+            let ty_ok = (ty >= TY_U32 && ty <= TY_F64) || ty == TY_BOOL;
+            if !is_vol_or_span && ty_ok && (width == 1u32 || width == 2u32 || width == 4u32 || width == 8u32) {
+                let addr = unalias(tape, tape[r + 1u32]);
+                var sym = 0u32;
+                var byte_off = 0u64;
+                var off_ok = false;
+                if addr >= TAPE_FIRST_ROW && addr < r {
+                    let aop = tape[addr];
+                    if aop == OP_ADDR_STATIC {
+                        sym = tape[addr + 1u32];
+                        off_ok = true;
+                    } else if aop == OP_I64_ADD || aop == OP_I32_ADD {
+                        let al = unalias(tape, tape[addr + 1u32]);
+                        let ar = unalias(tape, tape[addr + 2u32]);
+                        if al >= TAPE_FIRST_ROW && al < addr && ar >= TAPE_FIRST_ROW && ar < addr {
+                            if tape[al] == OP_ADDR_STATIC && tape[ar] == OP_CONST {
+                                sym = tape[al + 1u32];
+                                byte_off = if aop == OP_I64_ADD { constant_bits_at(tape, ar) } else { u32_pair(tape[ar + 1u32], 0u32) };
+                                off_ok = true;
+                            } else if tape[ar] == OP_ADDR_STATIC && tape[al] == OP_CONST {
+                                sym = tape[ar + 1u32];
+                                byte_off = if aop == OP_I64_ADD { constant_bits_at(tape, al) } else { u32_pair(tape[al + 1u32], 0u32) };
+                                off_ok = true;
+                            }
+                        }
+                    }
+                }
+                if off_ok && sym >= 2u32 && sym + MOD_FN_STRIDE <= module.length &&
+                    module[sym + MOD_FN_KIND] == MOD_KIND_STATIC &&
+                    (module[sym + MOD_FN_SIG_FLAGS] & 8u32) != 0u32 &&
+                    module[sym + MOD_FN_STATE] == STATIC_STATE_BLOB {
+                    let desc = module[sym + MOD_FN_FOLD_LO];
+                    if desc != 0u32 && desc + 4u32 <= module.length {
+                        let byte_len = module[desc];
+                        let data_off = module[desc + 1u32];
+                        let reloc_cnt = module[desc + 2u32];
+                        if reloc_cnt == 0u32 && u32_high(byte_off) == 0u32 {
+                            let bo = u32_low(byte_off);
+                            if bo <= byte_len && byte_len - bo >= width {
+                                var lo = 0u32;
+                                var hi = 0u32;
+                                var bi = 0u32;
+                                while bi < width {
+                                    invariant bi <= width
+                                    decreases width - bi
+                                    let bv = mem2reg_static_blob_byte(module, data_off, bo + bi);
+                                    if bi < 4u32 {
+                                        lo = lo | (bv << (bi << 3u32));
+                                    } else {
+                                        hi = hi | (bv << ((bi - 4u32) << 3u32));
+                                    }
+                                    bi = bi + 1u32;
+                                }
+                                if is_signed {
+                                    if width == 1u32 && (lo & 128u32) != 0u32 {
+                                        lo = lo | 0xFFFF_FF00u32;
+                                        if is_wide(ty) { hi = U32_MAX; }
+                                    } else if width == 2u32 && (lo & 32768u32) != 0u32 {
+                                        lo = lo | 0xFFFF_0000u32;
+                                        if is_wide(ty) { hi = U32_MAX; }
+                                    } else if width == 4u32 && (lo & U32_SIGN_BIT) != 0u32 && is_wide(ty) {
+                                        hi = U32_MAX;
+                                    }
+                                }
+                                if !is_wide(ty) { hi = 0u32; }
+                                tape[r] = OP_CONST;
+                                tape[r + 1u32] = lo;
+                                tape[r + 2u32] = hi;
+                                tape[r + 3u32] = 0u32;
+                                tape[r + 4u32] = 0u32;
+                                tape[r + 5u32] = 0u32;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    changed
+}
+
 fn mem2reg_fold_consts(tape: Words, allow_alias: Bool) -> Unit {
     let end = tape.length;
     if end < TAPE_FIRST_ROW { return; }
