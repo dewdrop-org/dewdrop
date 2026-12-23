@@ -1132,6 +1132,80 @@ fn c_pow2_shift(scale: U32) -> U32 {
     sh
 }
 
+// Follow only OP_ALIAS (not OP_REBRAND) so signedness of the originating C op is preserved.
+fn c_unalias_strict(tape: Words, node_in: U32) -> U32 {
+    var cur = node_in;
+    var hops = 0u32;
+    while cur >= TAPE_FIRST_ROW && cur < tape.length && tape[cur] == OP_ALIAS && hops < 32u32 {
+        invariant hops <= 32u32
+        decreases 32u32 - hops
+        cur = tape[cur + 1];
+        hops = hops + 1u32;
+    }
+    cur
+}
+
+// Widen a single C99 signed 32-bit `int` leaf (constant or value) to 64-bit SSA.
+local fn c_emit_ptr_signed_i32_leaf(ctx: &CFnCtx, raw: U32) -> U32 {
+    let tape = ctx.tape;
+    let r = c_unalias_strict(tape, raw);
+    if r < TAPE_FIRST_ROW || r >= tape.length {
+        return value_node(tape, OP_I64_EXTEND_I32_S, raw, 0u32, TY_I64);
+    }
+    prove r >= TAPE_FIRST_ROW
+    if tape[r] == OP_CONST {
+        let lo = u32_low(constant_bits_at(tape, r));
+        let hi = if (lo & U32_SIGN_BIT) != 0u32 { U32_MAX } else { 0u32 };
+        return constant_node(tape, TY_I64, u32_pair(lo, hi));
+    }
+    value_node(tape, OP_I64_EXTEND_I32_S, r, 0u32, TY_I64)
+}
+
+local fn c_emit_ptr_signed_i32_d1(ctx: &CFnCtx, raw: U32) -> U32 {
+    let tape = ctx.tape;
+    let r = c_unalias_strict(tape, raw);
+    if r < TAPE_FIRST_ROW || r >= tape.length {
+        return c_emit_ptr_signed_i32_leaf(ctx, raw);
+    }
+    prove r >= TAPE_FIRST_ROW
+    if (tape[r] == OP_I32_ADD || tape[r] == OP_I32_SUB) && tape[r + 6] == TY_I32 {
+        let a = c_unalias_strict(tape, tape[r + 1]);
+        let b = c_unalias_strict(tape, tape[r + 2]);
+        if a >= TAPE_FIRST_ROW && a < tape.length && b >= TAPE_FIRST_ROW && b < tape.length &&
+            tape[a + 6] == TY_I32 && tape[b + 6] == TY_I32 {
+            let a64 = c_emit_ptr_signed_i32_leaf(ctx, a);
+            let b64 = c_emit_ptr_signed_i32_leaf(ctx, b);
+            let op64 = if tape[r] == OP_I32_ADD { OP_I64_ADD } else { OP_I64_SUB };
+            return value_node(tape, op64, a64, b64, TY_I64);
+        }
+    }
+    c_emit_ptr_signed_i32_leaf(ctx, raw)
+}
+
+// Widen a C99 signed 32-bit `int` additive pointer index (up to depth 2) into 64-bit SSA.
+// Only peels genuine `TY_I32` `OP_I32_ADD`/`OP_I32_SUB` whose operands are `TY_I32` (never unaliasing across
+// `OP_REBRAND` from `TY_U32`, so `(int)(u + 1u)` preserves exact 32-bit unsigned wraparound).
+fn c_emit_ptr_signed_i32_to_i64(ctx: &CFnCtx, raw: U32) -> U32 {
+    let tape = ctx.tape;
+    let r = c_unalias_strict(tape, raw);
+    if r < TAPE_FIRST_ROW || r >= tape.length {
+        return c_emit_ptr_signed_i32_leaf(ctx, raw);
+    }
+    prove r >= TAPE_FIRST_ROW
+    if (tape[r] == OP_I32_ADD || tape[r] == OP_I32_SUB) && tape[r + 6] == TY_I32 {
+        let a = c_unalias_strict(tape, tape[r + 1]);
+        let b = c_unalias_strict(tape, tape[r + 2]);
+        if a >= TAPE_FIRST_ROW && a < tape.length && b >= TAPE_FIRST_ROW && b < tape.length &&
+            tape[a + 6] == TY_I32 && tape[b + 6] == TY_I32 {
+            let a64 = c_emit_ptr_signed_i32_d1(ctx, a);
+            let b64 = c_emit_ptr_signed_i32_d1(ctx, b);
+            let op64 = if tape[r] == OP_I32_ADD { OP_I64_ADD } else { OP_I64_SUB };
+            return value_node(tape, op64, a64, b64, TY_I64);
+        }
+    }
+    c_emit_ptr_signed_i32_leaf(ctx, raw)
+}
+
 fn c_emit_binary_op(ctx: &CFnCtx, op_kind: U32, lhs_in: CVal, rhs_in: CVal) -> CVal {
     // op_kind: 1=+, 2=-, 3=*, 4=/, 5=%, 6=<<, 7=>>, 8=&, 9=^, 10=|,
     //          11===, 12=!=, 13=<, 14=<=, 15=>, 16=>=
@@ -1154,7 +1228,13 @@ fn c_emit_binary_op(ctx: &CFnCtx, op_kind: U32, lhs_in: CVal, rhs_in: CVal) -> C
         let esz = c_ty_size(ctx.module, c_base, elem);
         let scale = if esz == 0 { 1u32 } else { esz };
         prove scale >= 1u32
-        var idx = cv_row(c_cast(ctx, iv, if ptr64 { CTY_LLONG } else { CTY_INT }));
+        let iv_cty = cv_cty(iv);
+        let is_signed_i32 = ptr64 && (iv_cty == CTY_INT || (iv_cty == CTY_LONG && !c_is_lp64(ctx.module, c_base)));
+        var idx = if is_signed_i32 {
+            c_emit_ptr_signed_i32_to_i64(ctx, cv_row(iv))
+        } else {
+            cv_row(c_cast(ctx, iv, if ptr64 { CTY_LLONG } else { CTY_INT }))
+        };
         idx = rebrand_value(tape, idx, uty);
         if idx >= TAPE_FIRST_ROW && tape[idx] == OP_CONST {
             let scaled = constant_bits_at(tape, idx) * u32_pair(scale, 0);
@@ -1180,7 +1260,13 @@ fn c_emit_binary_op(ctx: &CFnCtx, op_kind: U32, lhs_in: CVal, rhs_in: CVal) -> C
         let elem = c_ty_sub(ctx.module, c_base, cv_cty(l));
         let esz = c_ty_size(ctx.module, c_base, elem);
         let scale = if esz == 0 { 1u32 } else { esz };
-        var idx = cv_row(c_cast(ctx, r, if ptr64 { CTY_LLONG } else { CTY_INT }));
+        let r_cty = cv_cty(r);
+        let is_signed_i32 = ptr64 && (r_cty == CTY_INT || (r_cty == CTY_LONG && !c_is_lp64(ctx.module, c_base)));
+        var idx = if is_signed_i32 {
+            c_emit_ptr_signed_i32_to_i64(ctx, cv_row(r))
+        } else {
+            cv_row(c_cast(ctx, r, if ptr64 { CTY_LLONG } else { CTY_INT }))
+        };
         idx = rebrand_value(tape, idx, uty);
         if scale != 1 {
             let sh = c_pow2_shift(scale);
