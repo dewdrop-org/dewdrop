@@ -5252,6 +5252,262 @@ fn arm_ve_emit_idiom_byte_lut(ctx: ArmVecCtx) -> U32 {
     0u32
 }
 
+// Emit 4-element NEON prefix-sum + optional 4-bank or direct histogram body for `VPK_PREFIX_SCAN`.
+// Uses only caller-saved `x0..x7, x16, x17` and `v0..v6`.
+fn arm_ve_prefix_scan_step(code: Words, has_hist: Bool, use_4bank: Bool) -> Unit {
+    if has_hist {
+        let _ = arm_word(code, 0xA940_1C20u32); // ldp x0, x7, [x1]
+    }
+    let _ = arm_word(code, 0x3CC1_0421u32);     // ldr q1, [x1], #16
+    if has_hist {
+        // Lane 0 (w0 -> bank 0 at [x5])
+        let _ = arm_word(code, 0x0A04_0010u32); // and w16, w0, w4
+        let _ = arm_word(code, 0xB870_58A6u32); // ldr w6, [x5, w16, uxtw #2]
+        let _ = arm_alu_imm_reg(code, OP_I32_ADD, 6u32, 6u32, 1u64, TY_U32);
+        let _ = arm_word(code, 0xB830_58A6u32); // str w6, [x5, w16, uxtw #2]
+        // Lane 1 (x0 >> 32 -> bank 1 at [x5+#1024] or [x5])
+        arm_ve_lsr_imm(code, true, 0u32, 0u32, 32u32);
+        let _ = arm_word(code, 0x0A04_0010u32); // and w16, w0, w4
+        let b1_ld = if use_4bank { let _ = arm_word(code, 0x9110_00B1u32); 0xB870_5A26u32 } else { 0xB870_58A6u32 };
+        let b1_st = if use_4bank { 0xB830_5A26u32 } else { 0xB830_58A6u32 };
+        prove b1_ld >= 0xB870_58A6u32;
+        let _ = arm_word(code, b1_ld);
+        let _ = arm_alu_imm_reg(code, OP_I32_ADD, 6u32, 6u32, 1u64, TY_U32);
+        let _ = arm_word(code, b1_st);
+        // Lane 2 (w7 -> bank 2 at [x5+#2048] or [x5])
+        let _ = arm_word(code, 0x0A04_00F0u32); // and w16, w7, w4
+        let b2_ld = if use_4bank { let _ = arm_word(code, 0x9120_00B1u32); 0xB870_5A26u32 } else { 0xB870_58A6u32 };
+        let _ = arm_word(code, b2_ld);
+        let _ = arm_alu_imm_reg(code, OP_I32_ADD, 6u32, 6u32, 1u64, TY_U32);
+        let _ = arm_word(code, b1_st);
+        // Lane 3 (x7 >> 32 -> bank 3 at [x5+#3072] or [x5])
+        arm_ve_lsr_imm(code, true, 7u32, 7u32, 32u32);
+        let _ = arm_word(code, 0x0A04_00F0u32); // and w16, w7, w4
+        let b3_ld = if use_4bank { let _ = arm_word(code, 0x9130_00B1u32); 0xB870_5A26u32 } else { 0xB870_58A6u32 };
+        let _ = arm_word(code, b3_ld);
+        let _ = arm_alu_imm_reg(code, OP_I32_ADD, 6u32, 6u32, 1u64, TY_U32);
+        let _ = arm_word(code, b1_st);
+    }
+    // 4-lane U32->U64 Hillis-Steele prefix scan: v5 holds [acc, acc], v0 holds [0, 0].
+    let _ = arm_word(code, 0x2F20_A422u32);     // ushll  v2.2d, v1.2s, #0
+    let _ = arm_word(code, 0x6F20_A423u32);     // ushll2 v3.2d, v1.4s, #0
+    let _ = arm_word(code, 0x6E02_4004u32);     // ext v4.16b, v0.16b, v2.16b, #8
+    let _ = arm_word(code, 0x6E03_4006u32);     // ext v6.16b, v0.16b, v3.16b, #8
+    let _ = arm_word(code, 0x4EE4_8442u32);     // add v2.2d, v2.2d, v4.2d
+    let _ = arm_word(code, 0x4EE6_8463u32);     // add v3.2d, v3.2d, v6.2d
+    let _ = arm_word(code, 0x4E18_0444u32);     // dup v4.2d, v2.d[1]
+    let _ = arm_word(code, 0x4EE4_8463u32);     // add v3.2d, v3.2d, v4.2d
+    let _ = arm_word(code, 0x4EE5_8442u32);     // add v2.2d, v2.2d, v5.2d
+    let _ = arm_word(code, 0x4EE5_8463u32);     // add v3.2d, v3.2d, v5.2d
+    let _ = arm_word(code, 0x4E18_0465u32);     // dup v5.2d, v3.d[1]
+    let _ = arm_word(code, 0xAC81_0C42u32);     // stp q2, q3, [x2], #32
+}
+
+// Emit 128-bit NEON fast path for `VPK_PREFIX_SCAN` (widening U32->U64 prefix sum + optional histogram).
+// Uses only caller-saved `x0..x7, x16, x17` and `v0..v6` (zero saved regs).
+fn arm_ve_emit_prefix_scan(ctx: ArmVecCtx) -> U32 {
+    returns(r => r <= 1u32)
+    let vp = ctx.vplans; let po = ctx.plan_off; let tape = ctx.tape; let code = ctx.code;
+    let s_cnt = vp[po + VPLAN_F_STREAM_CNT];
+    if (s_cnt != 2u32 && s_cnt != 3u32) || vp[po + VPLAN_F_ACC_CNT] != 1u32 { return 0u32; }
+    let has_hist = s_cnt == 3u32;
+    let hdr = vp[po + VPLAN_F_HDR]; let s_off = vp[po + VPLAN_F_STREAMS_OFF];
+    let idx_phi = vp[po + VPLAN_F_IDX_PHI]; let lim_row = vp[po + VPLAN_F_LIM_ROW];
+    let acc_phi = vp[vp[po + VPLAN_F_ACCS_OFF]];
+    let idx_home = tape[idx_phi + 5]; let acc_home = tape[acc_phi + 5];
+    if idx_home == 0u32 || idx_home >= HOME_XMM_TAG || acc_home == 0u32 || acc_home >= HOME_XMM_TAG ||
+        !arm_ve_gp_readable(tape, lim_row) { return 0u32; }
+    let in_so = s_off; let out_so = s_off + VPLAN_STREAM_STRIDE; let h_so = s_off + 2u32 * VPLAN_STREAM_STRIDE;
+    if (vp[in_so + 5] & VSTREAM_FLAG_RAW_PTR) != 0u32 || (vp[out_so + 5] & VSTREAM_FLAG_RAW_PTR) != 0u32 ||
+        (has_hist && (vp[h_so + 5] & VSTREAM_FLAG_RAW_PTR) != 0u32) { return 0u32; }
+    let in_pi = arm_ve_find_probe(ctx.actions, ctx.probes, vp[in_so + 6], hdr, 2u32);
+    let out_pi = arm_ve_find_probe(ctx.actions, ctx.probes, vp[out_so + 6], hdr, 3u32);
+    let h_pi = if has_hist { arm_ve_find_probe(ctx.actions, ctx.probes, vp[h_so + 6], hdr, 2u32) } else { U32_MAX };
+    if in_pi == U32_MAX || out_pi == U32_MAX || (has_hist && h_pi == U32_MAX) { return 0u32; }
+    let in_base = vp[in_so + 1]; let out_base = vp[out_so + 1];
+    if (in_base != 0u32 && !arm_ve_gp_readable(tape, in_base)) ||
+        (out_base != 0u32 && !arm_ve_gp_readable(tape, out_base)) { return 0u32; }
+    let hist_mask = if has_hist { u32_low(constant_bits_at(tape, vp[vp[po + VPLAN_F_INVS_OFF]])) } else { 0u32 };
+    let use_4bank = has_hist && hist_mask <= 255u32 && (hist_mask & 3u32) == 3u32;
+    let flags = vp[po + VPLAN_F_FLAGS];
+    let signed_cmp = (flags & VPLAN_FLAG_SIGNED_CMP) != 0u32;
+    let incl = (flags & VPLAN_FLAG_INCLUSIVE_LE) != 0u32;
+    let idx_wide = is_wide(tape[idx_phi + 6]);
+    let exits_buf: Array<U32> = []; let exits = &exits_buf;
+
+    // x0 = i_start, x1 = lim -> x3 = vec_cnt (mult of 4), x6 = i_end.
+    arm_ve_load_home(code, idx_home, 0u32, idx_wide);
+    arm_ve_read_gp(code, tape, lim_row, 1u32, idx_wide);
+    if signed_cmp {
+        if !idx_wide {
+            let _ = arm_word(code, 0x9340_7C00u32); // sxtw x0, w0
+            let _ = arm_word(code, 0x9340_7C21u32); // sxtw x1, w1
+        }
+        arm_cmp_imm(code, true, 0u32, 0u32);
+        exits.push(arm_b_cond(code, 11u32, 0u32)); // b.lt bail
+        arm_cmp_regs(code, true, 0u32, 1u32);
+        exits.push(arm_b_cond(code, if incl { 12u32 } else { 10u32 }, 0u32));
+    } else {
+        arm_cmp_regs(code, idx_wide, 0u32, 1u32);
+        exits.push(arm_b_cond(code, if incl { 8u32 } else { 2u32 }, 0u32));
+    }
+    arm_alu_reg(code, OP_I32_SUB, true, 3u32, 1u32, 0u32);
+    if incl {
+        let _ = arm_alu_imm_reg(code, OP_I32_ADD, 3u32, 3u32, 1u64, TY_U64);
+        arm_cmp_imm(code, true, 3u32, 0u32);
+        exits.push(arm_b_cond(code, 0u32, 0u32)); // b.eq bail (overflow)
+    }
+    arm_cmp_imm(code, true, 3u32, if use_4bank { 64u32 } else { 4u32 });
+    exits.push(arm_b_cond(code, 3u32, 0u32)); // b.lo bail
+    arm_ve_lsr_imm(code, true, 3u32, 3u32, 2u32);
+    arm_ve_lsl_imm(code, true, 3u32, 3u32, 2u32); // x3 = vec_cnt
+    arm_alu_reg(code, OP_I32_ADD, true, 6u32, 0u32, 3u32); // x6 = i_end
+
+    // Validate & compute in_ptr (x1) and out_ptr (x2).
+    arm_move_reg(code, 7u32, 0u32, true);
+    if in_base != 0u32 {
+        arm_ve_read_gp(code, tape, in_base, 4u32, false);
+        arm_alu_reg(code, OP_I32_ADD, true, 7u32, 7u32, 4u32);
+    }
+    let in_disp = vp[in_so + 2];
+    if in_disp < VPLAN_DISP_BIAS {
+        let neg = VPLAN_DISP_BIAS - in_disp;
+        arm_ve_cmp_x_imm(code, 7u32, neg);
+        exits.push(arm_b_cond(code, 3u32, 0u32));
+        arm_ve_sub_x_imm(code, 7u32, 7u32, neg);
+    } else if in_disp > VPLAN_DISP_BIAS {
+        arm_ve_add_x_imm(code, 7u32, 7u32, in_disp - VPLAN_DISP_BIAS);
+    }
+    arm_alu_reg(code, OP_I32_ADD, true, 4u32, 7u32, 3u32);
+    arm_ve_load_home(code, ctx.probes[in_pi + 4], 1u32, false);
+    arm_cmp_regs(code, true, 4u32, 1u32);
+    exits.push(arm_b_cond(code, 8u32, 0u32));
+    arm_ve_load_home(code, ctx.probes[in_pi + 3], 1u32, true);
+    arm_ve_lsl_imm(code, true, 7u32, 7u32, 2u32);
+    arm_alu_reg(code, OP_I32_ADD, true, 1u32, 1u32, 7u32);
+
+    arm_move_reg(code, 7u32, 0u32, true);
+    if out_base != 0u32 {
+        arm_ve_read_gp(code, tape, out_base, 4u32, false);
+        arm_alu_reg(code, OP_I32_ADD, true, 7u32, 7u32, 4u32);
+    }
+    let out_disp = vp[out_so + 2];
+    if out_disp < VPLAN_DISP_BIAS {
+        let neg = VPLAN_DISP_BIAS - out_disp;
+        arm_ve_cmp_x_imm(code, 7u32, neg);
+        exits.push(arm_b_cond(code, 3u32, 0u32));
+        arm_ve_sub_x_imm(code, 7u32, 7u32, neg);
+    } else if out_disp > VPLAN_DISP_BIAS {
+        arm_ve_add_x_imm(code, 7u32, 7u32, out_disp - VPLAN_DISP_BIAS);
+    }
+    arm_alu_reg(code, OP_I32_ADD, true, 4u32, 7u32, 3u32);
+    arm_ve_load_home(code, ctx.probes[out_pi + 4], 2u32, false);
+    arm_cmp_regs(code, true, 4u32, 2u32);
+    exits.push(arm_b_cond(code, 8u32, 0u32));
+    arm_ve_load_home(code, ctx.probes[out_pi + 3], 2u32, true);
+    arm_ve_lsl_imm(code, true, 7u32, 7u32, 3u32);
+    arm_alu_reg(code, OP_I32_ADD, true, 2u32, 2u32, 7u32);
+
+    if has_hist {
+        arm_ve_load_home(code, ctx.probes[h_pi + 4], 4u32, false);
+        arm_ve_cmp_x_imm(code, 4u32, hist_mask);
+        exits.push(arm_b_cond(code, 9u32, 0u32)); // b.ls bail (len <= mask)
+        arm_ve_load_home(code, ctx.probes[h_pi + 3], 5u32, true);
+    }
+
+    if (flags & VPLAN_FLAG_NEEDS_ALIAS_CHECK) != 0u32 {
+        // in vs out
+        arm_ve_lsl_imm(code, true, 4u32, 3u32, 2u32);
+        arm_alu_reg(code, OP_I32_ADD, true, 4u32, 1u32, 4u32);
+        arm_cmp_regs(code, true, 4u32, 2u32);
+        let j1 = arm_b_cond(code, 9u32, 0u32);
+        arm_ve_lsl_imm(code, true, 4u32, 3u32, 3u32);
+        arm_alu_reg(code, OP_I32_ADD, true, 4u32, 2u32, 4u32);
+        arm_cmp_regs(code, true, 4u32, 1u32);
+        exits.push(arm_b_cond(code, 8u32, 0u32));
+        arm_patch_jump(code, j1, code[0]);
+        if has_hist {
+            let hbytes = (hist_mask + 1u32) << 2u32;
+            arm_ve_lsl_imm(code, true, 4u32, 3u32, 2u32);
+            arm_alu_reg(code, OP_I32_ADD, true, 4u32, 1u32, 4u32);
+            arm_cmp_regs(code, true, 4u32, 5u32);
+            let j2 = arm_b_cond(code, 9u32, 0u32);
+            arm_ve_add_x_imm(code, 4u32, 5u32, hbytes);
+            arm_cmp_regs(code, true, 4u32, 1u32);
+            exits.push(arm_b_cond(code, 8u32, 0u32));
+            arm_patch_jump(code, j2, code[0]);
+            arm_ve_lsl_imm(code, true, 4u32, 3u32, 3u32);
+            arm_alu_reg(code, OP_I32_ADD, true, 4u32, 2u32, 4u32);
+            arm_cmp_regs(code, true, 4u32, 5u32);
+            let j3 = arm_b_cond(code, 9u32, 0u32);
+            arm_ve_add_x_imm(code, 4u32, 5u32, hbytes);
+            arm_cmp_regs(code, true, 4u32, 2u32);
+            exits.push(arm_b_cond(code, 8u32, 0u32));
+            arm_patch_jump(code, j3, code[0]);
+        }
+    }
+
+    // Past all guards: prime v0 = 0, v5 = [acc, acc], x3 = vec_cnt >> 2.
+    arm_ve_load_home(code, acc_home, 4u32, true);
+    let _ = arm_word(code, 0x4E08_0C85u32); // dup v5.2d, x4
+    let _ = arm_word(code, 0x6F00_E400u32); // movi v0.2d, #0
+    arm_ve_lsr_imm(code, true, 3u32, 3u32, 2u32);
+
+    if use_4bank {
+        let _ = arm_word(code, 0xD100_43FFu32); // sub sp, sp, #16
+        let _ = arm_word(code, 0xA900_1BE5u32); // stp x5, x6, [sp]
+        let _ = arm_word(code, 0xD140_07FFu32); // sub sp, sp, #4096
+        let _ = arm_word(code, 0x9100_03E5u32); // mov x5, sp
+        arm_move_reg(code, 7u32, 5u32, true);
+        arm_immediate(code, 16u32, 128u64, false);
+        let zlp = code[0];
+        let _ = arm_word(code, 0xAC81_00E0u32); // stp q0, q0, [x7], #32
+        arm_subs_imm(code, true, 16u32, 16u32, 1u32);
+        let _ = arm_b_cond(code, 1u32, zlp - code[0]);
+        arm_immediate(code, 4u32, u32_pair(hist_mask, 0u32), false);
+    } else if has_hist {
+        let _ = arm_word(code, 0xD100_43FFu32); // sub sp, sp, #16
+        let _ = arm_word(code, 0xF900_03E6u32); // str x6, [sp]
+        arm_immediate(code, 4u32, u32_pair(hist_mask, 0u32), false);
+    }
+
+    let lp = code[0];
+    arm_ve_prefix_scan_step(code, has_hist, use_4bank);
+    arm_subs_imm(code, true, 3u32, 3u32, 1u32);
+    let _ = arm_b_cond(code, 1u32, lp - code[0]);
+
+    if use_4bank {
+        let _ = arm_word(code, 0xF948_03E6u32); // ldr x6, [sp, #4096] (hist_ptr)
+        arm_immediate(code, 3u32, u32_pair((hist_mask + 1u32) >> 2u32, 0u32), false);
+        let mlp = code[0];
+        let _ = arm_word(code, 0x3DC0_00A1u32); // ldr q1, [x5]
+        let _ = arm_word(code, 0x3DC1_00A2u32); // ldr q2, [x5, #1024]
+        let _ = arm_word(code, 0x3DC2_00A3u32); // ldr q3, [x5, #2048]
+        let _ = arm_word(code, 0x3DC3_00A4u32); // ldr q4, [x5, #3072]
+        arm_ve_add_x_imm(code, 5u32, 5u32, 16u32);
+        let _ = arm_word(code, 0x3DC0_00C0u32); // ldr q0, [x6]
+        let _ = arm_word(code, 0x4EA2_8421u32); // add v1.4s, v1.4s, v2.4s
+        let _ = arm_word(code, 0x4EA4_8463u32); // add v3.4s, v3.4s, v4.4s
+        let _ = arm_word(code, 0x4EA3_8421u32); // add v1.4s, v1.4s, v3.4s
+        let _ = arm_word(code, 0x4EA1_8400u32); // add v0.4s, v0.4s, v1.4s
+        let _ = arm_word(code, 0x3C81_04C0u32); // str q0, [x6], #16
+        arm_subs_imm(code, true, 3u32, 3u32, 1u32);
+        let _ = arm_b_cond(code, 1u32, mlp - code[0]);
+        let _ = arm_word(code, 0x9140_07FFu32); // add sp, sp, #4096
+        let _ = arm_word(code, 0xA940_1BE5u32); // ldp x5, x6, [sp]
+        let _ = arm_word(code, 0x9100_43FFu32); // add sp, sp, #16
+    } else if has_hist {
+        let _ = arm_word(code, 0xF940_03E6u32); // ldr x6, [sp]
+        let _ = arm_word(code, 0x9100_43FFu32); // add sp, sp, #16
+    }
+
+    let _ = arm_word(code, 0x4E18_3CA4u32);     // mov x4, v5.d[1]
+    arm_ve_store_home(code, 4u32, acc_home, true);
+    arm_ve_store_home(code, 6u32, idx_home, idx_wide);
+    arm_ve_patch_exits(code, exits);
+    1u32
+}
+
 // ============================================================================
 // Top-Level AArch64 VEC_PLAN Dispatch Entry Point
 // ============================================================================
@@ -5290,6 +5546,9 @@ fn arm_emit_vec_plan(
     }
     if family == VPK_OUTER_GEMM {
         return arm_ve_emit_outer_gemm(ctx);
+    }
+    if family == VPK_PREFIX_SCAN {
+        return arm_ve_emit_prefix_scan(ctx);
     }
     if family == VPK_IDIOM {
         let n_off = vplans[plan_off + VPLAN_F_NODES_OFF];
