@@ -300,6 +300,150 @@ unsafe fn b3_hash_8chunks_avx2(base: *const u8, c0: u32, out_cvs: *mut u32) {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn b3_hash_4chunks_neon(base: *const u8, c0: u32, out_cvs: *mut u32) {
+    use std::arch::aarch64::*;
+
+    #[inline(always)]
+    unsafe fn rotr16(x: uint32x4_t) -> uint32x4_t {
+        vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(x)))
+    }
+    #[inline(always)]
+    unsafe fn rotr8(x: uint32x4_t, tbl: uint8x16_t) -> uint32x4_t {
+        vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(x), tbl))
+    }
+    #[inline(always)]
+    unsafe fn rotr12(x: uint32x4_t) -> uint32x4_t {
+        vsriq_n_u32(vshlq_n_u32(x, 20), x, 12)
+    }
+    #[inline(always)]
+    unsafe fn rotr7(x: uint32x4_t) -> uint32x4_t {
+        vsriq_n_u32(vshlq_n_u32(x, 25), x, 7)
+    }
+    #[inline(always)]
+    unsafe fn transpose4x4(
+        r0: uint32x4_t, r1: uint32x4_t, r2: uint32x4_t, r3: uint32x4_t,
+    ) -> (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t) {
+        let t0 = vtrn1q_u32(r0, r1);
+        let t1 = vtrn2q_u32(r0, r1);
+        let t2 = vtrn1q_u32(r2, r3);
+        let t3 = vtrn2q_u32(r2, r3);
+        let c0 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+        let c1 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+        let c2 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+        let c3 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+        (c0, c1, c2, c3)
+    }
+    #[inline(always)]
+    unsafe fn gv4(
+        a: &mut uint32x4_t, b: &mut uint32x4_t, c: &mut uint32x4_t, d: &mut uint32x4_t,
+        x: uint32x4_t, y: uint32x4_t, rot8_tbl: uint8x16_t,
+    ) {
+        *a = vaddq_u32(vaddq_u32(*a, *b), x);
+        *d = rotr16(veorq_u32(*d, *a));
+        *c = vaddq_u32(*c, *d);
+        *b = rotr12(veorq_u32(*b, *c));
+        *a = vaddq_u32(vaddq_u32(*a, *b), y);
+        *d = rotr8(veorq_u32(*d, *a), rot8_tbl);
+        *c = vaddq_u32(*c, *d);
+        *b = rotr7(veorq_u32(*b, *c));
+    }
+
+    let rot8_arr: [u8; 16] = [1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12];
+    let rot8_tbl = vld1q_u8(rot8_arr.as_ptr());
+
+    let mut cv0 = vdupq_n_u32(B3_IV[0]);
+    let mut cv1 = vdupq_n_u32(B3_IV[1]);
+    let mut cv2 = vdupq_n_u32(B3_IV[2]);
+    let mut cv3 = vdupq_n_u32(B3_IV[3]);
+    let mut cv4 = vdupq_n_u32(B3_IV[4]);
+    let mut cv5 = vdupq_n_u32(B3_IV[5]);
+    let mut cv6 = vdupq_n_u32(B3_IV[6]);
+    let mut cv7 = vdupq_n_u32(B3_IV[7]);
+
+    let vc_arr: [u32; 4] = [c0, c0 + 1, c0 + 2, c0 + 3];
+    let vc = vld1q_u32(vc_arr.as_ptr());
+    let vzero = vdupq_n_u32(0);
+    let v64 = vdupq_n_u32(64);
+    let viv0 = vdupq_n_u32(B3_IV[0]);
+    let viv1 = vdupq_n_u32(B3_IV[1]);
+    let viv2 = vdupq_n_u32(B3_IV[2]);
+    let viv3 = vdupq_n_u32(B3_IV[3]);
+
+    let p0 = base as *const u32;
+    let p1 = base.add(B3_CHUNK_BYTES) as *const u32;
+    let p2 = base.add(2 * B3_CHUNK_BYTES) as *const u32;
+    let p3 = base.add(3 * B3_CHUNK_BYTES) as *const u32;
+
+    for b in 0..16usize {
+        let woff = b * 16;
+        let (m0, m1, m2, m3) = transpose4x4(
+            vld1q_u32(p0.add(woff)),
+            vld1q_u32(p1.add(woff)),
+            vld1q_u32(p2.add(woff)),
+            vld1q_u32(p3.add(woff)),
+        );
+        let (m4, m5, m6, m7) = transpose4x4(
+            vld1q_u32(p0.add(woff + 4)),
+            vld1q_u32(p1.add(woff + 4)),
+            vld1q_u32(p2.add(woff + 4)),
+            vld1q_u32(p3.add(woff + 4)),
+        );
+        let (m8, m9, m10, m11) = transpose4x4(
+            vld1q_u32(p0.add(woff + 8)),
+            vld1q_u32(p1.add(woff + 8)),
+            vld1q_u32(p2.add(woff + 8)),
+            vld1q_u32(p3.add(woff + 8)),
+        );
+        let (m12, m13, m14, m15) = transpose4x4(
+            vld1q_u32(p0.add(woff + 12)),
+            vld1q_u32(p1.add(woff + 12)),
+            vld1q_u32(p2.add(woff + 12)),
+            vld1q_u32(p3.add(woff + 12)),
+        );
+        let mv = [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15];
+
+        let fl = (if b == 0 { B3_CHUNK_START } else { 0 }) | (if b == 15 { B3_CHUNK_END } else { 0 });
+        let (mut v0, mut v1, mut v2, mut v3) = (cv0, cv1, cv2, cv3);
+        let (mut v4, mut v5, mut v6, mut v7) = (cv4, cv5, cv6, cv7);
+        let (mut v8, mut v9, mut v10, mut v11) = (viv0, viv1, viv2, viv3);
+        let (mut v12, mut v13, mut v14, mut v15) = (vc, vzero, v64, vdupq_n_u32(fl));
+
+        for r in 0..7usize {
+            let s = &B3_MSG_SCHED[r];
+            gv4(&mut v0, &mut v4, &mut v8, &mut v12, mv[s[0]], mv[s[1]], rot8_tbl);
+            gv4(&mut v1, &mut v5, &mut v9, &mut v13, mv[s[2]], mv[s[3]], rot8_tbl);
+            gv4(&mut v2, &mut v6, &mut v10, &mut v14, mv[s[4]], mv[s[5]], rot8_tbl);
+            gv4(&mut v3, &mut v7, &mut v11, &mut v15, mv[s[6]], mv[s[7]], rot8_tbl);
+            gv4(&mut v0, &mut v5, &mut v10, &mut v15, mv[s[8]], mv[s[9]], rot8_tbl);
+            gv4(&mut v1, &mut v6, &mut v11, &mut v12, mv[s[10]], mv[s[11]], rot8_tbl);
+            gv4(&mut v2, &mut v7, &mut v8, &mut v13, mv[s[12]], mv[s[13]], rot8_tbl);
+            gv4(&mut v3, &mut v4, &mut v9, &mut v14, mv[s[14]], mv[s[15]], rot8_tbl);
+        }
+
+        cv0 = veorq_u32(v0, v8);
+        cv1 = veorq_u32(v1, v9);
+        cv2 = veorq_u32(v2, v10);
+        cv3 = veorq_u32(v3, v11);
+        cv4 = veorq_u32(v4, v12);
+        cv5 = veorq_u32(v5, v13);
+        cv6 = veorq_u32(v6, v14);
+        cv7 = veorq_u32(v7, v15);
+    }
+
+    let (o0_lo, o1_lo, o2_lo, o3_lo) = transpose4x4(cv0, cv1, cv2, cv3);
+    let (o0_hi, o1_hi, o2_hi, o3_hi) = transpose4x4(cv4, cv5, cv6, cv7);
+    vst1q_u32(out_cvs, o0_lo);
+    vst1q_u32(out_cvs.add(4), o0_hi);
+    vst1q_u32(out_cvs.add(8), o1_lo);
+    vst1q_u32(out_cvs.add(12), o1_hi);
+    vst1q_u32(out_cvs.add(16), o2_lo);
+    vst1q_u32(out_cvs.add(20), o2_hi);
+    vst1q_u32(out_cvs.add(24), o3_lo);
+    vst1q_u32(out_cvs.add(28), o3_hi);
+}
+
 fn bench_blake3_optimized(msg: &[u8], cvs: &mut [u32]) -> u64 {
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -309,7 +453,15 @@ fn bench_blake3_optimized(msg: &[u8], cvs: &mut [u32]) -> u64 {
             c += 8;
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let mut c = 0usize;
+        while c < B3_CHUNKS {
+            b3_hash_4chunks_neon(msg.as_ptr().add(c * B3_CHUNK_BYTES), c as u32, cvs.as_mut_ptr().add(c * 8));
+            c += 4;
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         for c in 0..B3_CHUNKS {
             let mut cv = B3_IV;

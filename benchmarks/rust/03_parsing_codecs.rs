@@ -216,7 +216,184 @@ fn bench_json_optimized(buf: &[u8], n: usize) -> u64 {
     chk
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_pack4_u16(
+    m0: std::arch::aarch64::uint8x16_t,
+    m1: std::arch::aarch64::uint8x16_t,
+    m2: std::arch::aarch64::uint8x16_t,
+    m3: std::arch::aarch64::uint8x16_t,
+    bit_mask: std::arch::aarch64::uint8x16_t,
+) -> u64 {
+    use std::arch::aarch64::*;
+    let t0 = vandq_u8(m0, bit_mask);
+    let t1 = vandq_u8(m1, bit_mask);
+    let t2 = vandq_u8(m2, bit_mask);
+    let t3 = vandq_u8(m3, bit_mask);
+    let p0 = vpaddq_u8(t0, t1);
+    let p1 = vpaddq_u8(t2, t3);
+    let p2 = vpaddq_u8(p0, p1);
+    let p3 = vpaddq_u8(p2, p2);
+    vgetq_lane_u64(vreinterpretq_u64_u8(p3), 0)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn bench_json_optimized(buf: &[u8], n: usize) -> u64 {
+    use std::arch::aarch64::*;
+    let buf = black_box(buf);
+    let n = black_box(n);
+    let mut chk = 0u64;
+
+    unsafe {
+        let v_quote = vdupq_n_u8(b'"');
+        let v_bs    = vdupq_n_u8(b'\\');
+        let v_lbr   = vdupq_n_u8(b'{');
+        let v_rbr   = vdupq_n_u8(b'}');
+        let v_lsq   = vdupq_n_u8(b'[');
+        let v_rsq   = vdupq_n_u8(b']');
+        let v_col   = vdupq_n_u8(b':');
+        let v_com   = vdupq_n_u8(b',');
+        let v_sp    = vdupq_n_u8(b' ');
+        let bit_mask_arr: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let bit_mask = vld1q_u8(bit_mask_arr.as_ptr());
+
+        let mut prev_escaped = 0u32;
+        let mut prev_in_str = 0u32;
+        let mut prev_scalar_bit = 0u32;
+        let mut pending_str = 0u32;
+        let mut pending_num = 0u32;
+        let mut tok_start = 0u32;
+
+        let ptr = buf.as_ptr();
+        let mut base = 0usize;
+        while base < n {
+            let c0 = vld1q_u8(ptr.add(base));
+            let c1 = vld1q_u8(ptr.add(base + 16));
+            let valid_mask = if base + 32 <= n { 0xFFFF_FFFFu32 } else { (1u32 << (n - base)) - 1 };
+
+            let q0 = vceqq_u8(c0, v_quote);
+            let b0 = vceqq_u8(c0, v_bs);
+            let s0 = vorrq_u8(
+                vorrq_u8(vceqq_u8(c0, v_lbr), vceqq_u8(c0, v_rbr)),
+                vorrq_u8(vceqq_u8(c0, v_lsq), vceqq_u8(c0, v_rsq)),
+            );
+            let d0 = vorrq_u8(
+                vorrq_u8(vceqq_u8(c0, v_col), vceqq_u8(c0, v_com)),
+                vcleq_u8(c0, v_sp),
+            );
+            let m0 = neon_pack4_u16(q0, b0, s0, d0, bit_mask);
+
+            let q1 = vceqq_u8(c1, v_quote);
+            let b1 = vceqq_u8(c1, v_bs);
+            let s1 = vorrq_u8(
+                vorrq_u8(vceqq_u8(c1, v_lbr), vceqq_u8(c1, v_rbr)),
+                vorrq_u8(vceqq_u8(c1, v_lsq), vceqq_u8(c1, v_rsq)),
+            );
+            let d1 = vorrq_u8(
+                vorrq_u8(vceqq_u8(c1, v_col), vceqq_u8(c1, v_com)),
+                vcleq_u8(c1, v_sp),
+            );
+            let m1 = neon_pack4_u16(q1, b1, s1, d1, bit_mask);
+
+            let quotes = (((m0 & 0xFFFF) as u32) | (((m1 & 0xFFFF) as u32) << 16)) & valid_mask;
+            let bs = ((((m0 >> 16) & 0xFFFF) as u32) | ((((m1 >> 16) & 0xFFFF) as u32) << 16)) & valid_mask;
+
+            let mut escaped = 0u32;
+            if (bs | prev_escaped) != 0 {
+                let mut starts = bs & !(bs << 1);
+                if prev_escaped != 0 { starts &= !1u32; }
+                let odd_mask = 0x5555_5555u32;
+                let even_starts = starts & odd_mask;
+                let odd_starts = starts & !odd_mask;
+                let even_end = even_starts.wrapping_add(bs) & !bs;
+                let odd_end = odd_starts.wrapping_add(bs) & !bs;
+                let odd_run_ends = (even_end & !odd_mask) | (odd_end & odd_mask);
+                escaped = odd_run_ends | prev_escaped;
+                prev_escaped = if (bs & 0x8000_0000) != 0 && (escaped & 0x8000_0000) == 0 { 1 } else { 0 };
+            }
+            let unescaped_quotes = quotes & !escaped;
+
+            let mut str_mask = unescaped_quotes;
+            str_mask ^= str_mask << 1;
+            str_mask ^= str_mask << 2;
+            str_mask ^= str_mask << 4;
+            str_mask ^= str_mask << 8;
+            str_mask ^= str_mask << 16;
+            str_mask ^= prev_in_str;
+            prev_in_str = ((str_mask as i32) >> 31) as u32;
+
+            let outside = !str_mask;
+            let open_quotes = unescaped_quotes & str_mask;
+            let close_quotes = unescaped_quotes & outside;
+
+            let structs_raw = (((m0 >> 32) & 0xFFFF) as u32) | ((((m1 >> 32) & 0xFFFF) as u32) << 16);
+            let delims_raw = ((m0 >> 48) as u32) | (((m1 >> 48) as u32) << 16);
+            let structs = structs_raw & outside & valid_mask;
+            let delims = delims_raw & outside & valid_mask;
+
+            let scalar_bytes = outside & !(structs | delims | unescaped_quotes) & valid_mask;
+            let non_scalar = !scalar_bytes;
+            let scalar_starts = scalar_bytes & !((scalar_bytes << 1) | prev_scalar_bit);
+            prev_scalar_bit = (scalar_bytes >> 31) & 1;
+
+            if pending_str != 0 {
+                if close_quotes != 0 {
+                    chk = json_tok_hash(chk, 5, tok_start, (base as u32) + close_quotes.trailing_zeros() + 1);
+                    pending_str = 0;
+                }
+            } else if pending_num != 0 {
+                if non_scalar != 0 {
+                    chk = json_tok_hash(chk, 6, tok_start, (base as u32) + non_scalar.trailing_zeros());
+                    pending_num = 0;
+                }
+            }
+
+            let mut tokens = (open_quotes | structs | scalar_starts) & valid_mask;
+            while tokens != 0 {
+                let bit = tokens.trailing_zeros();
+                let bm = 1u32 << bit;
+                tokens &= tokens - 1;
+                let pos = (base as u32) + bit;
+                let ch = *ptr.add(pos as usize);
+                match ch {
+                    b'"' => {
+                        let cq = close_quotes & bm.wrapping_neg();
+                        if cq != 0 {
+                            chk = json_tok_hash(chk, 5, pos, (base as u32) + cq.trailing_zeros() + 1);
+                        } else {
+                            tok_start = pos;
+                            pending_str = 1;
+                        }
+                    }
+                    b'-' | b'0'..=b'9' => {
+                        let ns = non_scalar & bm.wrapping_neg();
+                        if ns != 0 {
+                            chk = json_tok_hash(chk, 6, pos, (base as u32) + ns.trailing_zeros());
+                        } else {
+                            tok_start = pos;
+                            pending_num = 1;
+                        }
+                    }
+                    b'{' => chk = json_tok_hash(chk, 1, pos, pos + 1),
+                    b'}' => chk = json_tok_hash(chk, 2, pos, pos + 1),
+                    b'[' => chk = json_tok_hash(chk, 3, pos, pos + 1),
+                    b']' => chk = json_tok_hash(chk, 4, pos, pos + 1),
+                    b't' => chk = json_tok_hash(chk, 7, pos, pos + 4),
+                    b'f' => chk = json_tok_hash(chk, 8, pos, pos + 5),
+                    b'n' => chk = json_tok_hash(chk, 9, pos, pos + 4),
+                    _ => {}
+                }
+            }
+            base += 32;
+        }
+        if pending_num != 0 {
+            chk = json_tok_hash(chk, 6, tok_start, n as u32);
+        }
+    }
+    chk
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn bench_json_optimized(buf: &[u8], n: usize) -> u64 {
     bench_json_idiomatic(buf, n)
 }
@@ -265,7 +442,7 @@ fn bench_csv_idiomatic(buf: &[u8], n: usize) -> u64 {
     sum
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 fn csv_eight_digits(word: u64) -> u64 {
     let digits = word & 0x0f0f_0f0f_0f0f_0f0fu64;
@@ -358,7 +535,113 @@ fn bench_csv_optimized(buf: &[u8], n: usize) -> u64 {
     sum
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn bench_csv_optimized(buf: &[u8], n: usize) -> u64 {
+    use std::arch::aarch64::*;
+    let buf = black_box(buf);
+    let n = black_box(n);
+    let mut sum = 0u64;
+    unsafe {
+        let v_quote = vdupq_n_u8(b'"');
+        let v_comma = vdupq_n_u8(b',');
+        let v_nl    = vdupq_n_u8(b'\n');
+        let v_zero  = vdupq_n_u8(0);
+        let bit_mask_arr: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let bit_mask = vld1q_u8(bit_mask_arr.as_ptr());
+        let ptr = buf.as_ptr();
+        let mut i = 0usize;
+        while i < n {
+            let c0_lo = vld1q_u8(ptr.add(i));
+            let c0_hi = vld1q_u8(ptr.add(i + 16));
+            let m0 = neon_pack4_u16(
+                vceqq_u8(c0_lo, v_quote),
+                vceqq_u8(c0_lo, v_comma),
+                vceqq_u8(c0_lo, v_nl),
+                v_zero,
+                bit_mask,
+            );
+            let m1 = neon_pack4_u16(
+                vceqq_u8(c0_hi, v_quote),
+                vceqq_u8(c0_hi, v_comma),
+                vceqq_u8(c0_hi, v_nl),
+                v_zero,
+                bit_mask,
+            );
+            let qm0 = ((m0 & 0xFFFF) as u32) | (((m1 & 0xFFFF) as u32) << 16);
+            let cm0 = (((m0 >> 16) & 0xFFFF) as u32) | ((((m1 >> 16) & 0xFFFF) as u32) << 16);
+            let nm0 = (((m0 >> 32) & 0xFFFF) as u32) | ((((m1 >> 32) & 0xFFFF) as u32) << 16);
+            if qm0 != 0 && cm0 != 0 {
+                let p0 = cm0.trailing_zeros();
+                let cm1 = cm0 & (cm0 - 1);
+                let q0 = qm0.trailing_zeros();
+                let qm1 = qm0 & (qm0 - 1);
+                if p0 > 0 && p0 <= 8 && cm1 != 0 && qm1 != 0 {
+                    let p1 = cm1.trailing_zeros();
+                    if q0 == p1 + 1 && (nm0 == 0 || nm0.trailing_zeros() > q0) {
+                        let d1 = p1 - p0 - 1;
+                        let q1 = qm1.trailing_zeros();
+                        if d1 > 0 && d1 <= 8 {
+                            let w0 = (ptr.add(i) as *const u64).read_unaligned();
+                            let w1 = (ptr.add(i + (p0 as usize) + 1) as *const u64).read_unaligned();
+                            let v0 = csv_eight_digits(w0 << ((8 - p0) << 3));
+                            let v1 = csv_eight_digits(w1 << ((8 - d1) << 3));
+                            let slen = (q1 - q0 - 1) as u64;
+                            let rest = i + (q1 as usize) + 2;
+                            let c1_lo = vld1q_u8(ptr.add(rest));
+                            let c1_hi = vld1q_u8(ptr.add(rest + 16));
+                            let s_lo = vorrq_u8(vceqq_u8(c1_lo, v_comma), vceqq_u8(c1_lo, v_nl));
+                            let s_hi = vorrq_u8(vceqq_u8(c1_hi, v_comma), vceqq_u8(c1_hi, v_nl));
+                            let p0s = vpaddq_u8(vandq_u8(s_lo, bit_mask), vandq_u8(s_hi, bit_mask));
+                            let p1s = vpaddq_u8(p0s, p0s);
+                            let p2s = vpaddq_u8(p1s, p1s);
+                            let sep = vgetq_lane_u32(vreinterpretq_u32_u8(p2s), 0);
+                            let sep1 = sep & (sep.wrapping_sub(1));
+                            let sep2 = sep1 & (sep1.wrapping_sub(1));
+                            if sep != 0 && sep1 != 0 && sep2 != 0 {
+                                let r0 = sep.trailing_zeros();
+                                let r1 = sep1.trailing_zeros();
+                                let r2 = sep2.trailing_zeros();
+                                let d4 = r1 - r0 - 1;
+                                let d5 = r2 - r1 - 1;
+                                if r0 > 0 && r0 <= 8 && d4 > 0 && d4 <= 8 && d5 > 0 && d5 <= 8 {
+                                    let w3 = (ptr.add(rest) as *const u64).read_unaligned();
+                                    let w4 = (ptr.add(rest + (r0 as usize) + 1) as *const u64).read_unaligned();
+                                    let w5 = (ptr.add(rest + (r1 as usize) + 1) as *const u64).read_unaligned();
+                                    let v3 = csv_eight_digits(w3 << ((8 - r0) << 3));
+                                    let v4 = csv_eight_digits(w4 << ((8 - d4) << 3));
+                                    let v5 = csv_eight_digits(w5 << ((8 - d5) << 3));
+                                    sum += v0 + v1 + slen + v3 + v4 + v5;
+                                    i = rest + (r2 as usize) + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if *ptr.add(i) == b'"' {
+                i += 1;
+                let start = i;
+                while i < n && *ptr.add(i) != b'"' { i += 1; }
+                sum += (i - start) as u64;
+                if i < n { i += 1; }
+            } else {
+                let mut val = 0u64;
+                while i < n {
+                    let d = (*ptr.add(i)).wrapping_sub(b'0');
+                    if d > 9 { break; }
+                    val = val * 10 + d as u64;
+                    i += 1;
+                }
+                sum += val;
+            }
+            if i < n { i += 1; }
+        }
+    }
+    sum
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn bench_csv_optimized(buf: &[u8], n: usize) -> u64 {
     bench_csv_idiomatic(buf, n)
 }

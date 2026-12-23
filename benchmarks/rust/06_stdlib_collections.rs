@@ -273,7 +273,44 @@ fn bench_bitset_optimized(a: &[u64; BS_WORDS], b: &[u64; BS_WORDS]) -> u64 {
     acc
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn bench_bitset_optimized(a: &[u64; BS_WORDS], b: &[u64; BS_WORDS]) -> u64 {
+    use std::arch::aarch64::*;
+    let rounds = black_box(40usize);
+    let mut c = [0u64; BS_WORDS];
+    let mut acc = 0u64;
+    unsafe {
+        for r in 0..rounds {
+            let rmask = ((r + 1) as u64).wrapping_mul(0x9e3779b97f4a7c15);
+            let vrmask = vdupq_n_u64(rmask);
+            for w in (0..BS_WORDS).step_by(4) {
+                let va0 = vld1q_u64(a.as_ptr().add(w));
+                let va1 = vld1q_u64(a.as_ptr().add(w + 2));
+                let vb0 = vld1q_u64(b.as_ptr().add(w));
+                let vb1 = vld1q_u64(b.as_ptr().add(w + 2));
+                let vc0 = vbicq_u64(vandq_u64(vb0, vrmask), va0);
+                let vc1 = vbicq_u64(vandq_u64(vb1, vrmask), va1);
+                vst1q_u64(c.as_mut_ptr().add(w), vc0);
+                vst1q_u64(c.as_mut_ptr().add(w + 2), vc1);
+                let vor = vorrq_u64(vc0, vc1);
+                if vmaxvq_u32(vreinterpretq_u32_u64(vor)) != 0 {
+                    let mut x0 = vgetq_lane_u64::<0>(vc0);
+                    let mut x1 = vgetq_lane_u64::<1>(vc0);
+                    let mut x2 = vgetq_lane_u64::<0>(vc1);
+                    let mut x3 = vgetq_lane_u64::<1>(vc1);
+                    let base0 = 1_000_003u64 + (w as u64) * 64;
+                    while x0 != 0 { acc += base0 + x0.trailing_zeros() as u64; x0 &= x0 - 1; }
+                    while x1 != 0 { acc += base0 + 64 + x1.trailing_zeros() as u64; x1 &= x1 - 1; }
+                    while x2 != 0 { acc += base0 + 128 + x2.trailing_zeros() as u64; x2 &= x2 - 1; }
+                    while x3 != 0 { acc += base0 + 192 + x3.trailing_zeros() as u64; x3 &= x3 - 1; }
+                }
+            }
+        }
+    }
+    acc
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn bench_bitset_optimized(a: &[u64; BS_WORDS], b: &[u64; BS_WORDS]) -> u64 {
     bench_bitset_idiomatic(a, b)
 }

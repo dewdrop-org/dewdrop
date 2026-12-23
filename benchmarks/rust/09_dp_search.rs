@@ -106,7 +106,76 @@ fn bench_knapsack_optimized(wt: &[u32], val: &[u32], dp: &mut [u32]) -> u64 {
     dp[w_cap] as u64 * 1_000_003 + dp[w_cap / 2] as u64 * 31 + dp[w_cap / 4] as u64
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn bench_knapsack_optimized(wt: &[u32], val: &[u32], dp: &mut [u32]) -> u64 {
+    use std::arch::aarch64::*;
+
+    let w_cap = black_box(KS_W);
+    let wt = black_box(wt);
+    let val = black_box(val);
+    dp[0] = 0;
+    let mut cur_max = 0usize;
+    let dp_ptr = dp.as_mut_ptr();
+    unsafe {
+        for i in 0..KS_N {
+            let wi = *wt.get_unchecked(i) as usize;
+            let vi = *val.get_unchecked(i);
+            if cur_max < w_cap {
+                let next_max = (cur_max + wi).min(w_cap);
+                let fill_v = *dp_ptr.add(cur_max);
+                for u in (cur_max + 1)..=next_max {
+                    *dp_ptr.add(u) = fill_v;
+                }
+                cur_max = next_max;
+            }
+            let mut w = cur_max;
+            if wi >= 8 {
+                let vval = vdupq_n_u32(vi);
+                let stop = wi + 7;
+                while w >= stop {
+                    let base = w - 7;
+                    let prev0 = vld1q_u32(dp_ptr.add(base - wi));
+                    let prev1 = vld1q_u32(dp_ptr.add(base + 4 - wi));
+                    let cur0 = vld1q_u32(dp_ptr.add(base));
+                    let cur1 = vld1q_u32(dp_ptr.add(base + 4));
+                    let out0 = vmaxq_u32(cur0, vaddq_u32(prev0, vval));
+                    let out1 = vmaxq_u32(cur1, vaddq_u32(prev1, vval));
+                    vst1q_u32(dp_ptr.add(base), out0);
+                    vst1q_u32(dp_ptr.add(base + 4), out1);
+                    w -= 8;
+                }
+            }
+            if wi >= 4 {
+                let vval = vdupq_n_u32(vi);
+                let stop = wi + 3;
+                while w >= stop {
+                    let base = w - 3;
+                    let prev = vld1q_u32(dp_ptr.add(base - wi));
+                    let cur = vld1q_u32(dp_ptr.add(base));
+                    let cand = vaddq_u32(prev, vval);
+                    vst1q_u32(dp_ptr.add(base), vmaxq_u32(cur, cand));
+                    w -= 4;
+                }
+            }
+            while w >= wi {
+                let cand = *dp_ptr.add(w - wi) + vi;
+                if cand > *dp_ptr.add(w) {
+                    *dp_ptr.add(w) = cand;
+                }
+                w -= 1;
+            }
+        }
+        if cur_max < w_cap {
+            let fill_v = *dp_ptr.add(cur_max);
+            for u in (cur_max + 1)..=w_cap {
+                *dp_ptr.add(u) = fill_v;
+            }
+        }
+    }
+    dp[w_cap] as u64 * 1_000_003 + dp[w_cap / 2] as u64 * 31 + dp[w_cap / 4] as u64
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn bench_knapsack_optimized(wt: &[u32], val: &[u32], _dp: &mut [u32]) -> u64 {
     bench_knapsack_idiomatic(wt, val)
 }
