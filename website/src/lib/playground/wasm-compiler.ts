@@ -432,23 +432,34 @@ export function applyFormatPlan(sourceText: string, ops: Uint32Array | number[])
   return applyFormatPlanResult(sourceText, ops).text;
 }
 
+async function instantiateHostedWasmModule<T>(mjsPath: string, wasmPath: string): Promise<T> {
+  const resp = await fetch(mjsPath);
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch ${mjsPath} (HTTP ${resp.status})`);
+  }
+  const baseHref = window.location.href;
+  const moduleHref = new URL(mjsPath, baseHref).href;
+  const wasmUrl = new URL(wasmPath, baseHref);
+  // Hosted static servers may serve `.mjs` as `application/octet-stream`, so we import
+  // via a Blob URL with an explicit JS MIME type. Rewrite `import.meta.url` to the real
+  // hosted module URL first so any relative `new URL(..., import.meta.url)` inside the
+  // generated loader never tries to resolve against an opaque `blob:` URL.
+  const jsSource = (await resp.text()).replaceAll('import.meta.url', JSON.stringify(moduleHref));
+  const blobUrl = URL.createObjectURL(new Blob([jsSource], { type: 'text/javascript' }));
+  try {
+    const mod = await import(/* @vite-ignore */ blobUrl);
+    return (await mod.instantiate(wasmUrl)) as T;
+  } finally {
+    URL.revokeObjectURL(blobUrl);
+  }
+}
+
 export async function loadLanguageEngine(): Promise<DewLanguageEngine> {
   if (!cachedLanguagePromise) {
-    cachedLanguagePromise = (async () => {
-      const resp = await fetch('/wasm/dew-language.mjs');
-      if (!resp.ok) {
-        throw new Error(`Failed to fetch /wasm/dew-language.mjs (HTTP ${resp.status})`);
-      }
-      const jsSource = await resp.text();
-      const blobUrl = URL.createObjectURL(new Blob([jsSource], { type: 'text/javascript' }));
-      try {
-        const mod = await import(/* @vite-ignore */ blobUrl);
-        const wasmUrl = new URL('/wasm/dew-language.wasm', window.location.origin);
-        return (await mod.instantiate(wasmUrl)) as DewLanguageEngine;
-      } finally {
-        URL.revokeObjectURL(blobUrl);
-      }
-    })().catch((err) => {
+    cachedLanguagePromise = instantiateHostedWasmModule<DewLanguageEngine>(
+      '/wasm/dew-language.mjs',
+      '/wasm/dew-language.wasm'
+    ).catch((err) => {
       cachedLanguagePromise = null;
       throw err;
     });
@@ -473,21 +484,10 @@ let cachedDisEnginePromise: Promise<DewDisEngine> | null = null;
 
 export async function loadDisassemblerEngine(): Promise<DewDisEngine> {
   if (!cachedDisEnginePromise) {
-    cachedDisEnginePromise = (async () => {
-      const resp = await fetch('/wasm/dewdis.mjs');
-      if (!resp.ok) {
-        throw new Error(`Failed to fetch /wasm/dewdis.mjs (HTTP ${resp.status})`);
-      }
-      const jsSource = await resp.text();
-      const blobUrl = URL.createObjectURL(new Blob([jsSource], { type: 'text/javascript' }));
-      try {
-        const mod = await import(/* @vite-ignore */ blobUrl);
-        const wasmUrl = new URL('/wasm/dewdis.wasm', window.location.origin);
-        return (await mod.instantiate(wasmUrl)) as DewDisEngine;
-      } finally {
-        URL.revokeObjectURL(blobUrl);
-      }
-    })().catch((err) => {
+    cachedDisEnginePromise = instantiateHostedWasmModule<DewDisEngine>(
+      '/wasm/dewdis.mjs',
+      '/wasm/dewdis.wasm'
+    ).catch((err) => {
       cachedDisEnginePromise = null;
       throw err;
     });

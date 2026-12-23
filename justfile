@@ -566,6 +566,9 @@ language-service: dew
         build/language-service/dewbug.mjs
         build/language-service/dewbug.wasm
         build/language-service/dewbug.d.ts
+        build/language-service/dewdis.mjs
+        build/language-service/dewdis.wasm
+        build/language-service/dewdis.d.ts
         build/language-service/dewdrop.wasm
     )
     oldest=""
@@ -583,10 +586,11 @@ language-service: dew
         outdated=false
         mapfile -t ls_srcs < <(grep -v '^[[:space:]]*#' tooling/analysis/sources.txt | grep -v '^[[:space:]]*$' | sed 's|^|tooling/analysis/|')
         mapfile -t dbg_srcs < <(grep -v '^[[:space:]]*#' dewbug/sources_wasm.txt | grep -v '^[[:space:]]*$')
+        mapfile -t dis_srcs < <(grep -v '^[[:space:]]*#' tooling/dis/sources_wasm.txt | grep -v '^[[:space:]]*$')
         for f in {{ quote(SELF_HOST_EXE) }} build/dew build/dewlink justfile \
             scripts/dew/build_language_service.dew scripts/link_wasm_js.py scripts/link_wasm.py \
-            tooling/analysis/sources.txt dewbug/sources_wasm.txt \
-            "${ls_srcs[@]}" "${dbg_srcs[@]}"; do
+            tooling/analysis/sources.txt dewbug/sources_wasm.txt tooling/dis/sources_wasm.txt \
+            "${ls_srcs[@]}" "${dbg_srcs[@]}" "${dis_srcs[@]}"; do
             if [[ -e "$f" && "$f" -nt "$oldest" ]]; then
                 outdated=true
                 break
