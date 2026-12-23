@@ -1,7 +1,10 @@
 /* Linux riscv64 compiler-host fast paths. LLD wraps calls from outside the
  * Dew runtime object. The Dew implementations handle the slow paths.
  * All memory accesses are strictly naturally aligned for RV64IMAFD cores
- * (e.g. SiFive U74-MC) and preserve a0..a7 on every slow-path branch.
+ * (e.g. SiFive U74-MC) and preserve all live argument registers (a0..a{k-1})
+ * of each wrapped function on every slow-path branch (unused caller-saved
+ * a{k}..a7 registers may be used as scratch, e.g. a2/a3 in 2-arg
+ * ds_compiler_unalias and a5 in 3-arg ds_compiler_append_code).
  * See runtime/checked/layout.md and runtime/driver/layout.md for offsets. */
 .text
 

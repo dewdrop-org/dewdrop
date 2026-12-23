@@ -1238,6 +1238,210 @@ fn dap_json_skip_val(tokens: &Array<U32>, start_ti: U32) -> U32 {
     ti
 }
 
+local const DAP_TYP_CACHE_MAGIC_SLOT: U32 = 70u32
+local const DAP_TYP_CACHE_MAGIC: U32 = 0x54595031u32
+local const DAP_TYP_CACHE_HDR_LEN: U32 = 5u32
+
+local fn dap_parse_u32_slice(buf: &Array<U8>, s: U32, e: U32) -> U32 {
+    if s >= e || e > buf.length { return 0u32; }
+    var acc = 0u32;
+    var p = s;
+    while p < e {
+        invariant p <= e
+        decreases e - p
+        let b = buf[p];
+        if b < 48u8 || b > 57u8 { return 0u32; }
+        let d = u32_from_u8(b) - 48u32;
+        if acc > (4294967295u32 - d) / 10u32 { return 0u32; }
+        acc = acc * 10u32 + d;
+        p = p + 1u32;
+    }
+    acc
+}
+
+local fn dap_dewtyp_mix32(v: U32) -> U32 {
+    let hi = v >> 16u32;
+    prove hi <= 65535u32;
+    let x = (v ^ hi) * 0x45d9f3bu32;
+    x ^ (x >> 16u32)
+}
+
+local fn dap_dewtyp_ht_insert(
+    state: &Array<U32>,
+    ht_off: U32,
+    cap: U32,
+    tid: U32,
+    entry_off: U32,
+    entry_sz: U32,
+) -> Unit {
+    if cap == 0u32 || (cap & (cap - 1u32)) != 0u32 || tid == 0u32 { return; }
+    if cap > 0x01000000u32 || ht_off > state.length || cap * 3u32 > state.length - ht_off { return; }
+    let mask = cap - 1u32;
+    var slot = dap_dewtyp_mix32(tid) & mask;
+    var probes = 0u32;
+    while probes < cap {
+        invariant probes <= cap
+        decreases cap - probes
+        let off = ht_off + slot * 3u32;
+        let cur = state[off];
+        if cur == tid { return; }
+        if cur == 0u32 {
+            state[off] = tid;
+            state[off + 1u32] = entry_off;
+            state[off + 2u32] = entry_sz;
+            return;
+        }
+        slot = (slot + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+}
+
+local fn dap_dewtyp_copy_slice(elf: &Array<U8>, start: U32, sz: U32, out: &Array<U8>) -> Unit {
+    ll_clear_u8(out);
+    if start > elf.length || sz > elf.length - start { return; }
+    var ji = 0u32;
+    while ji < sz {
+        invariant ji <= sz
+        decreases sz - ji
+        out.push(elf[start + ji]);
+        ji = ji + 1u32;
+    }
+}
+
+local fn dap_dewtyp_scan_chunk(
+    elf: &Array<U8>,
+    chunk_off: U32,
+    sz: U32,
+    jbuf: &Array<U8>,
+    jtok: &Array<U32>,
+    out_entries: &Array<U32>,
+) -> Unit {
+    dap_dewtyp_copy_slice(elf, chunk_off, sz, jbuf);
+    ll_clear_u32(jtok);
+    if json_parse(jbuf, jtok) != 0u32 { return; }
+    let tlen = jtok.length;
+    if tlen < 6u32 { return; }
+    prove tlen >= 6u32;
+    let types_ti = dap_json_obj_get(jbuf, jtok, 0u32, "types");
+    if types_ti >= tlen || jtok[types_ti] != 1u32 { return; }
+    var ti = types_ti + 3u32;
+    while ti < tlen && jtok[ti] != 2u32 {
+        if jtok[ti] != 5u32 { break; }
+        let ks = jtok[ti + 1u32];
+        let ke = jtok[ti + 2u32];
+        if ti > tlen - 3u32 { break; }
+        let val_ti = ti + 3u32;
+        if val_ti >= tlen { break; }
+        let next_ti = dap_json_skip_val(jtok, val_ti);
+        if jtok[val_ti] == 1u32 && next_ti >= val_ti + 3u32 && next_ti <= tlen && ke >= ks + 2u32 {
+            let tid = dap_parse_u32_slice(jbuf, ks + 1u32, ke - 1u32);
+            let vs = jtok[val_ti + 1u32];
+            let ve = jtok[next_ti - 1u32];
+            if tid != 0u32 && vs < ve && ve <= sz {
+                out_entries.push(tid);
+                out_entries.push(chunk_off + vs);
+                out_entries.push(ve - vs);
+            }
+        }
+        if next_ti <= ti { break; }
+        ti = next_ti;
+    }
+}
+
+local fn dap_dewtyp_ensure_index(state: &Array<U32>, elf: &Array<U8>) -> Bool {
+    if state.length < DAP_ST_LEN { return false; }
+    let typ_off = state[DAP_ST_TYPES_OFF];
+    let typ_size = state[DAP_ST_TYPES_SIZE];
+    if typ_size < 12u32 || typ_off > elf.length || typ_size > elf.length - typ_off { return false; }
+    if state.length >= DAP_ST_LEN + DAP_TYP_CACHE_HDR_LEN &&
+        state[DAP_TYP_CACHE_MAGIC_SLOT] == DAP_TYP_CACHE_MAGIC &&
+        state[DAP_ST_LEN] == typ_off &&
+        state[DAP_ST_LEN + 1u32] == typ_size &&
+        state[DAP_ST_LEN + 2u32] == elf.length {
+        return true;
+    }
+    ll_truncate_u32(state, DAP_ST_LEN);
+    state[DAP_TYP_CACHE_MAGIC_SLOT] = 0u32;
+    let limit = typ_off + typ_size;
+    let jbuf: Array<U8> = [];
+    let jtok: Array<U32> = [];
+    let entries: Array<U32> = [];
+    var pos = typ_off;
+    while pos <= limit && limit - pos >= 12u32 {
+        if !ll_bytes_match_magic(elf, pos, "DEWTYP01") { break; }
+        let sz = ll_read_u32_le(elf, pos + 8u32);
+        let rem = (limit - pos) - 12u32;
+        if sz == 0u32 || sz > rem { break; }
+        dap_dewtyp_scan_chunk(elf, pos + 12u32, sz, &jbuf, &jtok, &entries);
+        pos = pos + 12u32 + sz;
+    }
+    let n = entries.length / 3u32;
+    var cap = 16u32;
+    while cap < 0x01000000u32 && n < 0x00800000u32 && cap <= n * 2u32 {
+        cap = cap << 1u32;
+    }
+    state.push(typ_off);
+    state.push(typ_size);
+    state.push(elf.length);
+    state.push(cap);
+    state.push(n);
+    let ht_off = DAP_ST_LEN + DAP_TYP_CACHE_HDR_LEN;
+    let total_words = cap * 3u32;
+    var wi = 0u32;
+    while wi < total_words {
+        invariant wi <= total_words
+        decreases total_words - wi
+        state.push(0u32);
+        wi = wi + 1u32;
+    }
+    var ei = 0u32;
+    while ei < n {
+        invariant ei <= n
+        decreases n - ei
+        let eb = ei * 3u32;
+        dap_dewtyp_ht_insert(state, ht_off, cap, entries[eb], entries[eb + 1u32], entries[eb + 2u32]);
+        ei = ei + 1u32;
+    }
+    state[DAP_TYP_CACHE_MAGIC_SLOT] = DAP_TYP_CACHE_MAGIC;
+    true
+}
+
+local fn dap_dewtyp_lookup_entry(
+    state: &Array<U32>,
+    elf: &Array<U8>,
+    type_id: U32,
+    jbuf: &Array<U8>,
+    jtok: &Array<U32>,
+) -> Bool {
+    if type_id == 0u32 || !dap_dewtyp_ensure_index(state, elf) { return false; }
+    let ht_off = DAP_ST_LEN + DAP_TYP_CACHE_HDR_LEN;
+    if state.length < ht_off { return false; }
+    let cap = state[DAP_ST_LEN + 3u32];
+    if cap == 0u32 || cap > 0x01000000u32 || (cap & (cap - 1u32)) != 0u32 { return false; }
+    if cap * 3u32 > state.length - ht_off { return false; }
+    let mask = cap - 1u32;
+    var slot = dap_dewtyp_mix32(type_id) & mask;
+    var probes = 0u32;
+    while probes < cap {
+        invariant probes <= cap
+        decreases cap - probes
+        let off = ht_off + slot * 3u32;
+        let cur = state[off];
+        if cur == 0u32 { return false; }
+        if cur == type_id {
+            let eoff = state[off + 1u32];
+            let esz = state[off + 2u32];
+            if eoff > elf.length || esz == 0u32 || esz > elf.length - eoff { return false; }
+            dap_dewtyp_copy_slice(elf, eoff, esz, jbuf);
+            ll_clear_u32(jtok);
+            return json_parse(jbuf, jtok) == 0u32 && jtok.length >= 6u32 && jtok[0u32] == 1u32;
+        }
+        slot = (slot + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+    false
+}
+
 // Format a `DEWTYP01` struct/enum/tuple summary (kind 1/2/3) from live target memory at `addr`.
 // Returns 1 if expandable (has fields), 0 if leaf (e.g. unit enum variant like Choice::Missing).
 pub fn dap_format_dew_agg_summary(
@@ -1249,76 +1453,53 @@ pub fn dap_format_dew_agg_summary(
     out_size: &Array<U32>,
 ) -> U32 {
     returns(r => r <= 1u32)
-    let typ_off = state[DAP_ST_TYPES_OFF];
-    let typ_size = state[DAP_ST_TYPES_SIZE];
-    if typ_size < 12u32 || type_id == 0u32 || typ_off > elf.length || typ_size > elf.length - typ_off { return 0u32; }
-    let id_key: Array<U8> = [];
-    dap_push_u64(&id_key, u32_pair(type_id, 0u32));
-    var pos = typ_off;
-    let limit = typ_off + typ_size;
     let jbuf: Array<U8> = [];
     let jtok: Array<U32> = [];
+    if !dap_dewtyp_lookup_entry(state, elf, type_id, &jbuf, &jtok) { return 0u32; }
+    let entry_ti = 0u32;
+    let dkind = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, entry_ti, "kind"), 0u32);
+    let dsize = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, entry_ti, "size"), 0u32);
+    if dsize == 0u32 || dsize > 4096u32 { return 0u32; }
+    out_size[0u32] = dsize;
     let tname: Array<U8> = [];
-    let tag_buf: Array<U8> = [];
-    let fname: Array<U8> = [];
-    while pos + 12u32 <= limit {
-        if !ll_bytes_match_magic(elf, pos, "DEWTYP01") { return 0u32; }
-        let sz = ll_read_u32_le(elf, pos + 8u32);
-        if sz == 0u32 || sz > limit - (pos + 12u32) { return 0u32; }
-        ll_clear_u8(&jbuf);
-        var ji = 0u32;
-        while ji < sz { jbuf.push(elf[pos + 12u32 + ji]); ji = ji + 1u32; }
-        ll_clear_u32(&jtok);
-        if json_parse(&jbuf, &jtok) == 0u32 && jtok.length >= 6u32 {
-            let entry_ti = dap_json_obj_get_bytes(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, 0u32, "types"), &id_key);
-            if entry_ti < jtok.length && jtok[entry_ti] == 1u32 {
-                let dkind = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, entry_ti, "kind"), 0u32);
-                let dsize = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, entry_ti, "size"), 0u32);
-                if dsize == 0u32 || dsize > 4096u32 { return 0u32; }
-                out_size[0u32] = dsize;
-                ll_clear_u8(&tname);
-                dap_json_get_str(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, entry_ti, "name"), &tname);
-                if dkind == 1u32 {
+    dap_json_get_str(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, entry_ti, "name"), &tname);
+    if dkind == 1u32 {
+        var ni = 0u32;
+        while ni < tname.length { out_val.push(tname[ni]); ni = ni + 1u32; }
+        bytes_append_string(out_val, " { ... }");
+        return 1u32;
+    }
+    if dkind == 3u32 {
+        bytes_append_string(out_val, "(...)");
+        return 1u32;
+    }
+    if dkind == 2u32 {
+        let tag_buf: Array<U8> = [];
+        if !tb_read_memory(state[DAP_ST_PID], addr, 4u32, &tag_buf) { return 0u32; }
+        let tag = ll_read_u32_le(&tag_buf, 0u32);
+        let forms_ti = dap_json_obj_get(&jbuf, &jtok, entry_ti, "forms");
+        if forms_ti < jtok.length && jtok[forms_ti] == 3u32 {
+            let fname: Array<U8> = [];
+            var fi = 0u32;
+            var cur_ti = forms_ti + 3u32;
+            while cur_ti < jtok.length && jtok[cur_ti] != 4u32 {
+                if fi == tag && jtok[cur_ti] == 1u32 {
                     var ni = 0u32;
                     while ni < tname.length { out_val.push(tname[ni]); ni = ni + 1u32; }
-                    bytes_append_string(out_val, " { ... }");
-                    return 1u32;
+                    bytes_append_string(out_val, "::");
+                    ll_clear_u8(&fname);
+                    dap_json_get_str(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, cur_ti, "name"), &fname);
+                    ni = 0u32;
+                    while ni < fname.length { out_val.push(fname[ni]); ni = ni + 1u32; }
+                    let flds_ti = dap_json_obj_get(&jbuf, &jtok, cur_ti, "fields");
+                    let has_fields = flds_ti + 3u32 < jtok.length && jtok[flds_ti] == 3u32 && jtok[flds_ti + 3u32] == 1u32;
+                    if has_fields { bytes_append_string(out_val, " { ... }"); return 1u32; }
+                    return 0u32;
                 }
-                if dkind == 3u32 {
-                    bytes_append_string(out_val, "(...)");
-                    return 1u32;
-                }
-                if dkind == 2u32 {
-                    ll_clear_u8(&tag_buf);
-                    if !tb_read_memory(state[DAP_ST_PID], addr, 4u32, &tag_buf) { return 0u32; }
-                    let tag = ll_read_u32_le(&tag_buf, 0u32);
-                    let forms_ti = dap_json_obj_get(&jbuf, &jtok, entry_ti, "forms");
-                    if forms_ti < jtok.length && jtok[forms_ti] == 3u32 {
-                        var fi = 0u32;
-                        var cur_ti = forms_ti + 3u32;
-                        while cur_ti < jtok.length && jtok[cur_ti] != 4u32 {
-                            if fi == tag && jtok[cur_ti] == 1u32 {
-                                var ni = 0u32;
-                                while ni < tname.length { out_val.push(tname[ni]); ni = ni + 1u32; }
-                                bytes_append_string(out_val, "::");
-                                ll_clear_u8(&fname);
-                                dap_json_get_str(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, cur_ti, "name"), &fname);
-                                ni = 0u32;
-                                while ni < fname.length { out_val.push(fname[ni]); ni = ni + 1u32; }
-                                let flds_ti = dap_json_obj_get(&jbuf, &jtok, cur_ti, "fields");
-                                let has_fields = flds_ti + 3u32 < jtok.length && jtok[flds_ti] == 3u32 && jtok[flds_ti + 3u32] == 1u32;
-                                if has_fields { bytes_append_string(out_val, " { ... }"); return 1u32; }
-                                return 0u32;
-                            }
-                            cur_ti = dap_json_skip_val(&jtok, cur_ti);
-                            fi = fi + 1u32;
-                        }
-                    }
-                }
-                return 0u32;
+                cur_ti = dap_json_skip_val(&jtok, cur_ti);
+                fi = fi + 1u32;
             }
         }
-        pos = pos + 12u32 + sz;
     }
     0u32
 }
@@ -1336,121 +1517,96 @@ pub fn dap_expand_dew_agg(
 ) -> Bool {
     let type_id = u32_low(tid_and_size);
     let dsize = u32_high(tid_and_size);
-    let typ_off = state[DAP_ST_TYPES_OFF];
-    let typ_size = state[DAP_ST_TYPES_SIZE];
-    if typ_size < 12u32 || dsize == 0u32 || dsize > 4096u32 || typ_off > elf.length || typ_size > elf.length - typ_off { return false; }
-    let mem: Array<U8> = [];
-    if !tb_read_memory(state[DAP_ST_PID], addr, dsize, &mem) { return false; }
-    let id_key: Array<U8> = [];
-    dap_push_u64(&id_key, u32_pair(type_id, 0u32));
-
-    var pos = typ_off;
-    let limit = typ_off + typ_size;
+    if dsize == 0u32 || dsize > 4096u32 { return false; }
+    prove dsize >= 1u32 && dsize <= 4096u32;
     let jbuf: Array<U8> = [];
     let jtok: Array<U32> = [];
+    if !dap_dewtyp_lookup_entry(state, elf, type_id, &jbuf, &jtok) { return false; }
+    let mem: Array<U8> = [];
+    if !tb_read_memory(state[DAP_ST_PID], addr, dsize, &mem) { return false; }
+    let entry_ti = 0u32;
+    let dkind = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, entry_ti, "kind"), 0u32);
+    let form_idx = if dkind == 2u32 && mem.length >= 4u32 { ll_read_u32_le(&mem, 0u32) } else { 0u32 };
+    let forms_ti = dap_json_obj_get(&jbuf, &jtok, entry_ti, "forms");
+    if forms_ti >= jtok.length || jtok[forms_ti] != 3u32 { return false; }
+    var fi = 0u32;
+    var cur_form = forms_ti + 3u32;
+    while cur_form < jtok.length && jtok[cur_form] != 4u32 && fi < form_idx {
+        cur_form = dap_json_skip_val(&jtok, cur_form);
+        fi = fi + 1u32;
+    }
+    if cur_form >= jtok.length || jtok[cur_form] != 1u32 { return false; }
+    let fields_ti = dap_json_obj_get(&jbuf, &jtok, cur_form, "fields");
+    if fields_ti >= jtok.length || jtok[fields_ti] != 3u32 { return false; }
     let fname: Array<U8> = [];
     let vstr: Array<U8> = [];
     let csz: Array<U32> = [0u32];
-    while pos + 12u32 <= limit {
-        if !ll_bytes_match_magic(elf, pos, "DEWTYP01") { return false; }
-        let sz = ll_read_u32_le(elf, pos + 8u32);
-        if sz == 0u32 || sz > limit - (pos + 12u32) { return false; }
-        ll_clear_u8(&jbuf);
-        var ji = 0u32;
-        while ji < sz {
-            invariant ji <= sz
-            decreases sz - ji
-            jbuf.push(elf[pos + 12u32 + ji]);
-            ji = ji + 1u32;
-        }
-        ll_clear_u32(&jtok);
-        if json_parse(&jbuf, &jtok) == 0u32 && jtok.length >= 6u32 {
-            let entry_ti = dap_json_obj_get_bytes(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, 0u32, "types"), &id_key);
-            if entry_ti < jtok.length && jtok[entry_ti] == 1u32 {
-                let dkind = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, entry_ti, "kind"), 0u32);
-                let form_idx = if dkind == 2u32 && mem.length >= 4u32 { ll_read_u32_le(&mem, 0u32) } else { 0u32 };
-                let forms_ti = dap_json_obj_get(&jbuf, &jtok, entry_ti, "forms");
-                if forms_ti >= jtok.length || jtok[forms_ti] != 3u32 { return false; }
-                var fi = 0u32;
-                var cur_form = forms_ti + 3u32;
-                while cur_form < jtok.length && jtok[cur_form] != 4u32 && fi < form_idx {
-                    cur_form = dap_json_skip_val(&jtok, cur_form);
-                    fi = fi + 1u32;
+    var emitted = 0u32;
+    var fti = fields_ti + 3u32;
+    while fti < jtok.length && jtok[fti] != 4u32 {
+        if jtok[fti] == 1u32 {
+            ll_clear_u8(&fname);
+            dap_json_get_str(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "name"), &fname);
+            let foff = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "offset"), 0u32);
+            let fenc = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "encoding"), 0u32);
+            let fsz = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "size"), 0u32);
+            let ftid = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "type"), 0u32);
+            if emitted > 0u32 { out_body.push(44u8); }
+            bytes_append_string(out_body, "{\"name\":");
+            json_quote(&fname, out_body);
+            bytes_append_string(out_body, ",\"value\":");
+            ll_clear_u8(&vstr);
+            var child_ref_idx = 0u32;
+            if ftid != 0u32 {
+                csz[0u32] = 0u32;
+                let exp = dap_format_dew_agg_summary(state, elf, ftid, addr + u32_pair(foff, 0u32), &vstr, &csz);
+                if exp != 0u32 && csz[0u32] > 0u32 {
+                    out_children.push(addr + u32_pair(foff, 0u32));
+                    out_children.push(u32_pair(ftid, csz[0u32]));
+                    child_ref_idx = out_children.length >> 1u32; // 1-based marker
                 }
-                if cur_form >= jtok.length || jtok[cur_form] != 1u32 { return false; }
-                let fields_ti = dap_json_obj_get(&jbuf, &jtok, cur_form, "fields");
-                if fields_ti >= jtok.length || jtok[fields_ti] != 3u32 { return false; }
-                var emitted = 0u32;
-                var fti = fields_ti + 3u32;
-                while fti < jtok.length && jtok[fti] != 4u32 {
-                    if jtok[fti] == 1u32 {
-                        ll_clear_u8(&fname);
-                        dap_json_get_str(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "name"), &fname);
-                        let foff = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "offset"), 0u32);
-                        let fenc = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "encoding"), 0u32);
-                        let fsz = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "size"), 0u32);
-                        let ftid = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "type"), 0u32);
-                        if emitted > 0u32 { out_body.push(44u8); }
-                        bytes_append_string(out_body, "{\"name\":");
-                        json_quote(&fname, out_body);
-                        bytes_append_string(out_body, ",\"value\":");
-                        ll_clear_u8(&vstr);
-                        var child_ref_idx = 0u32;
-                        if ftid != 0u32 {
-                            csz[0u32] = 0u32;
-                            let exp = dap_format_dew_agg_summary(state, elf, ftid, addr + u32_pair(foff, 0u32), &vstr, &csz);
-                            if exp != 0u32 && csz[0u32] > 0u32 {
-                                out_children.push(addr + u32_pair(foff, 0u32));
-                                out_children.push(u32_pair(ftid, csz[0u32]));
-                                child_ref_idx = out_children.length >> 1u32; // 1-based marker
-                            }
-                        } else if fsz == 0u32 {
-                            bytes_append_string(&vstr, "()");
-                        } else if foff <= mem.length && fsz <= mem.length - foff {
-                            if fenc == 2u32 {
-                                if mem[foff] != 0u8 { bytes_append_string(&vstr, "true"); } else { bytes_append_string(&vstr, "false"); }
-                            } else if fenc == 4u32 && fsz == 8u32 {
-                                dap_push_f64(&vstr, ll_read_u64_le(&mem, foff));
-                            } else if fenc == 4u32 && fsz == 4u32 {
-                                dap_push_f32(&vstr, ll_read_u32_le(&mem, foff));
-                            } else if fenc == 4u32 && fsz == 2u32 {
-                                dap_push_f16(&vstr, ll_read_u16_le(&mem, foff));
-                            } else if (fenc == 5u32 || fenc == 6u32) && fsz == 8u32 {
-                                dap_push_i64(&vstr, ll_read_u64_le(&mem, foff));
-                            } else if (fenc == 5u32 || fenc == 6u32) && fsz == 4u32 {
-                                dap_push_i32(&vstr, ll_read_u32_le(&mem, foff));
-                            } else if (fenc == 5u32 || fenc == 6u32) && fsz == 2u32 {
-                                dap_push_i16(&vstr, ll_read_u16_le(&mem, foff));
-                            } else if (fenc == 5u32 || fenc == 6u32) && fsz == 1u32 {
-                                dap_push_i8(&vstr, u32_from_u8(mem[foff]));
-                            } else if fsz == 8u32 {
-                                dap_push_u64(&vstr, ll_read_u64_le(&mem, foff));
-                            } else if fsz == 4u32 {
-                                dap_push_u64(&vstr, u32_pair(ll_read_u32_le(&mem, foff), 0u32));
-                            } else if fsz == 2u32 {
-                                dap_push_u64(&vstr, u32_pair(ll_read_u16_le(&mem, foff), 0u32));
-                            } else if fsz == 1u32 {
-                                dap_push_u64(&vstr, u32_pair(u32_from_u8(mem[foff]), 0u32));
-                            }
-                        }
-                        json_quote(&vstr, out_body);
-                        if child_ref_idx > 0u32 {
-                            bytes_append_string(out_body, ",\"variablesReference\":-");
-                            dap_push_u64(out_body, u32_pair(child_ref_idx, 0u32));
-                            bytes_append_string(out_body, "}");
-                        } else {
-                            bytes_append_string(out_body, ",\"variablesReference\":0}");
-                        }
-                        emitted = emitted + 1u32;
-                    }
-                    fti = dap_json_skip_val(&jtok, fti);
+            } else if fsz == 0u32 {
+                bytes_append_string(&vstr, "()");
+            } else if foff <= mem.length && fsz <= mem.length - foff {
+                if fenc == 2u32 {
+                    if mem[foff] != 0u8 { bytes_append_string(&vstr, "true"); } else { bytes_append_string(&vstr, "false"); }
+                } else if fenc == 4u32 && fsz == 8u32 {
+                    dap_push_f64(&vstr, ll_read_u64_le(&mem, foff));
+                } else if fenc == 4u32 && fsz == 4u32 {
+                    dap_push_f32(&vstr, ll_read_u32_le(&mem, foff));
+                } else if fenc == 4u32 && fsz == 2u32 {
+                    dap_push_f16(&vstr, ll_read_u16_le(&mem, foff));
+                } else if (fenc == 5u32 || fenc == 6u32) && fsz == 8u32 {
+                    dap_push_i64(&vstr, ll_read_u64_le(&mem, foff));
+                } else if (fenc == 5u32 || fenc == 6u32) && fsz == 4u32 {
+                    dap_push_i32(&vstr, ll_read_u32_le(&mem, foff));
+                } else if (fenc == 5u32 || fenc == 6u32) && fsz == 2u32 {
+                    dap_push_i16(&vstr, ll_read_u16_le(&mem, foff));
+                } else if (fenc == 5u32 || fenc == 6u32) && fsz == 1u32 {
+                    dap_push_i8(&vstr, u32_from_u8(mem[foff]));
+                } else if fsz == 8u32 {
+                    dap_push_u64(&vstr, ll_read_u64_le(&mem, foff));
+                } else if fsz == 4u32 {
+                    dap_push_u64(&vstr, u32_pair(ll_read_u32_le(&mem, foff), 0u32));
+                } else if fsz == 2u32 {
+                    dap_push_u64(&vstr, u32_pair(ll_read_u16_le(&mem, foff), 0u32));
+                } else if fsz == 1u32 {
+                    dap_push_u64(&vstr, u32_pair(u32_from_u8(mem[foff]), 0u32));
                 }
-                return true;
             }
+            json_quote(&vstr, out_body);
+            if child_ref_idx > 0u32 {
+                bytes_append_string(out_body, ",\"variablesReference\":-");
+                dap_push_u64(out_body, u32_pair(child_ref_idx, 0u32));
+                bytes_append_string(out_body, "}");
+            } else {
+                bytes_append_string(out_body, ",\"variablesReference\":0}");
+            }
+            emitted = emitted + 1u32;
         }
-        pos = pos + 12u32 + sz;
+        fti = dap_json_skip_val(&jtok, fti);
     }
-    false
+    true
 }
 
 // Resolve a single named or tuple-index field on a live `DEWTYP01` aggregate at `addr` for `in_tape_reter`.
@@ -1466,142 +1622,117 @@ pub fn dap_resolve_dew_agg_field(
 ) -> Bool {
     let type_id = u32_low(tid_and_size);
     let dsize = u32_high(tid_and_size);
-    let typ_off = state[DAP_ST_TYPES_OFF];
-    let typ_size = state[DAP_ST_TYPES_SIZE];
-    if typ_size < 12u32 || type_id == 0u32 || dsize == 0u32 || dsize > 4096u32 || field_name.length == 0u32 || typ_off > elf.length || typ_size > elf.length - typ_off {
+    if type_id == 0u32 || dsize == 0u32 || dsize > 4096u32 || field_name.length == 0u32 {
         return false;
     }
-    let mem: Array<U8> = [];
-    if !tb_read_memory(state[DAP_ST_PID], addr, dsize, &mem) { return false; }
-    let id_key: Array<U8> = [];
-    dap_push_u64(&id_key, u32_pair(type_id, 0u32));
-
-    var pos = typ_off;
-    let limit = typ_off + typ_size;
+    prove type_id >= 1u32 && dsize >= 1u32 && dsize <= 4096u32;
     let jbuf: Array<U8> = [];
     let jtok: Array<U32> = [];
+    if !dap_dewtyp_lookup_entry(state, elf, type_id, &jbuf, &jtok) { return false; }
+    let mem: Array<U8> = [];
+    if !tb_read_memory(state[DAP_ST_PID], addr, dsize, &mem) { return false; }
+    let entry_ti = 0u32;
+    let dkind = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, entry_ti, "kind"), 0u32);
+    let form_idx = if dkind == 2u32 && mem.length >= 4u32 { ll_read_u32_le(&mem, 0u32) } else { 0u32 };
+    let forms_ti = dap_json_obj_get(&jbuf, &jtok, entry_ti, "forms");
+    if forms_ti >= jtok.length || jtok[forms_ti] != 3u32 { return false; }
+    var fi = 0u32;
+    var cur_form = forms_ti + 3u32;
+    while cur_form < jtok.length && jtok[cur_form] != 4u32 && fi < form_idx {
+        cur_form = dap_json_skip_val(&jtok, cur_form);
+        fi = fi + 1u32;
+    }
+    if cur_form >= jtok.length || jtok[cur_form] != 1u32 { return false; }
+    let fields_ti = dap_json_obj_get(&jbuf, &jtok, cur_form, "fields");
+    if fields_ti >= jtok.length || jtok[fields_ti] != 3u32 { return false; }
     let fname: Array<U8> = [];
     let tmp_v: Array<U8> = [];
     let csz: Array<U32> = [0u32];
-    while pos + 12u32 <= limit {
-        if !ll_bytes_match_magic(elf, pos, "DEWTYP01") { return false; }
-        let sz = ll_read_u32_le(elf, pos + 8u32);
-        if sz == 0u32 || sz > limit - (pos + 12u32) { return false; }
-        ll_clear_u8(&jbuf);
-        var ji = 0u32;
-        while ji < sz {
-            invariant ji <= sz
-            decreases sz - ji
-            jbuf.push(elf[pos + 12u32 + ji]);
-            ji = ji + 1u32;
-        }
-        ll_clear_u32(&jtok);
-        if json_parse(&jbuf, &jtok) == 0u32 && jtok.length >= 6u32 {
-            let entry_ti = dap_json_obj_get_bytes(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, 0u32, "types"), &id_key);
-            if entry_ti < jtok.length && jtok[entry_ti] == 1u32 {
-                let dkind = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, entry_ti, "kind"), 0u32);
-                let form_idx = if dkind == 2u32 && mem.length >= 4u32 { ll_read_u32_le(&mem, 0u32) } else { 0u32 };
-                let forms_ti = dap_json_obj_get(&jbuf, &jtok, entry_ti, "forms");
-                if forms_ti >= jtok.length || jtok[forms_ti] != 3u32 { return false; }
-                var fi = 0u32;
-                var cur_form = forms_ti + 3u32;
-                while cur_form < jtok.length && jtok[cur_form] != 4u32 && fi < form_idx {
-                    cur_form = dap_json_skip_val(&jtok, cur_form);
-                    fi = fi + 1u32;
+    var fti = fields_ti + 3u32;
+    while fti < jtok.length && jtok[fti] != 4u32 {
+        if jtok[fti] == 1u32 {
+            ll_clear_u8(&fname);
+            dap_json_get_str(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "name"), &fname);
+            if fname.length == field_name.length {
+                var same = true;
+                var k = 0u32;
+                while k < fname.length {
+                    if fname[k] != field_name[k] { same = false; break; }
+                    k = k + 1u32;
                 }
-                if cur_form >= jtok.length || jtok[cur_form] != 1u32 { return false; }
-                let fields_ti = dap_json_obj_get(&jbuf, &jtok, cur_form, "fields");
-                if fields_ti >= jtok.length || jtok[fields_ti] != 3u32 { return false; }
-                var fti = fields_ti + 3u32;
-                while fti < jtok.length && jtok[fti] != 4u32 {
-                    if jtok[fti] == 1u32 {
-                        ll_clear_u8(&fname);
-                        dap_json_get_str(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "name"), &fname);
-                        if fname.length == field_name.length {
-                            var same = true;
-                            var k = 0u32;
-                            while k < fname.length {
-                                if fname[k] != field_name[k] { same = false; break; }
-                                k = k + 1u32;
-                            }
-                            if same {
-                                let foff = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "offset"), 0u32);
-                                let fenc = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "encoding"), 0u32);
-                                let fsz = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "size"), 0u32);
-                                let ftid = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "type"), 0u32);
-                                if ftid != 0u32 {
-                                    ll_clear_u8(&tmp_v);
-                                    csz[0u32] = 0u32;
-                                    let _ = dap_format_dew_agg_summary(state, elf, ftid, addr + u32_pair(foff, 0u32), &tmp_v, &csz);
-                                    if csz[0u32] > 0u32 {
-                                        out_res[0u32] = 8u64;
-                                        out_res[1u32] = addr + u32_pair(foff, 0u32);
-                                        out_res[2u32] = u32_pair(ftid, csz[0u32]);
-                                        return true;
-                                    }
-                                    return false;
-                                }
-                                if fsz == 0u32 {
-                                    out_res[0u32] = 0u64;
-                                    out_res[1u32] = 0u64;
-                                    out_res[2u32] = 0u64;
-                                    return true;
-                                }
-                                if foff > mem.length || fsz > mem.length - foff { return false; }
-                                var rk = 0u32;
-                                var rb = 0u64;
-                                if fenc == 2u32 {
-                                    rk = 1u32;
-                                    rb = if mem[foff] != 0u8 { 1u64 } else { 0u64 };
-                                } else if fenc == 4u32 && fsz == 8u32 {
-                                    rk = 11u32;
-                                    rb = ll_read_u64_le(&mem, foff);
-                                } else if fenc == 4u32 && fsz == 4u32 {
-                                    rk = 10u32;
-                                    rb = u32_pair(ll_read_u32_le(&mem, foff), 0u32);
-                                } else if fenc == 4u32 && fsz == 2u32 {
-                                    rk = 12u32;
-                                    rb = u32_pair(ll_read_u16_le(&mem, foff), 0u32);
-                                } else if (fenc == 5u32 || fenc == 6u32) && fsz == 8u32 {
-                                    rk = 5u32;
-                                    rb = ll_read_u64_le(&mem, foff);
-                                } else if (fenc == 5u32 || fenc == 6u32) && fsz == 4u32 {
-                                    rk = 3u32;
-                                    rb = u32_pair(ll_read_u32_le(&mem, foff), 0u32);
-                                } else if (fenc == 5u32 || fenc == 6u32) && fsz == 2u32 {
-                                    rk = 14u32;
-                                    rb = u32_pair(ll_read_u16_le(&mem, foff), 0u32);
-                                } else if (fenc == 5u32 || fenc == 6u32) && fsz == 1u32 {
-                                    rk = 13u32;
-                                    rb = u32_pair(u32_from_u8(mem[foff]), 0u32);
-                                } else if fsz == 8u32 {
-                                    rk = 6u32;
-                                    rb = ll_read_u64_le(&mem, foff);
-                                } else if fsz == 4u32 {
-                                    rk = 4u32;
-                                    rb = u32_pair(ll_read_u32_le(&mem, foff), 0u32);
-                                } else if fsz == 2u32 {
-                                    rk = 15u32;
-                                    rb = u32_pair(ll_read_u16_le(&mem, foff), 0u32);
-                                } else if fsz == 1u32 {
-                                    rk = 2u32;
-                                    rb = u32_pair(u32_from_u8(mem[foff]), 0u32);
-                                } else {
-                                    return false;
-                                }
-                                out_res[0u32] = u32_pair(rk, 0u32);
-                                out_res[1u32] = rb;
-                                out_res[2u32] = 0u64;
-                                return true;
-                            }
+                if same {
+                    let foff = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "offset"), 0u32);
+                    let fenc = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "encoding"), 0u32);
+                    let fsz = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "size"), 0u32);
+                    let ftid = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "type"), 0u32);
+                    if ftid != 0u32 {
+                        ll_clear_u8(&tmp_v);
+                        csz[0u32] = 0u32;
+                        let _ = dap_format_dew_agg_summary(state, elf, ftid, addr + u32_pair(foff, 0u32), &tmp_v, &csz);
+                        if csz[0u32] > 0u32 {
+                            out_res[0u32] = 8u64;
+                            out_res[1u32] = addr + u32_pair(foff, 0u32);
+                            out_res[2u32] = u32_pair(ftid, csz[0u32]);
+                            return true;
                         }
+                        return false;
                     }
-                    fti = dap_json_skip_val(&jtok, fti);
+                    if fsz == 0u32 {
+                        out_res[0u32] = 0u64;
+                        out_res[1u32] = 0u64;
+                        out_res[2u32] = 0u64;
+                        return true;
+                    }
+                    if foff > mem.length || fsz > mem.length - foff { return false; }
+                    var rk = 0u32;
+                    var rb = 0u64;
+                    if fenc == 2u32 {
+                        rk = 1u32;
+                        rb = if mem[foff] != 0u8 { 1u64 } else { 0u64 };
+                    } else if fenc == 4u32 && fsz == 8u32 {
+                        rk = 11u32;
+                        rb = ll_read_u64_le(&mem, foff);
+                    } else if fenc == 4u32 && fsz == 4u32 {
+                        rk = 10u32;
+                        rb = u32_pair(ll_read_u32_le(&mem, foff), 0u32);
+                    } else if fenc == 4u32 && fsz == 2u32 {
+                        rk = 12u32;
+                        rb = u32_pair(ll_read_u16_le(&mem, foff), 0u32);
+                    } else if (fenc == 5u32 || fenc == 6u32) && fsz == 8u32 {
+                        rk = 5u32;
+                        rb = ll_read_u64_le(&mem, foff);
+                    } else if (fenc == 5u32 || fenc == 6u32) && fsz == 4u32 {
+                        rk = 3u32;
+                        rb = u32_pair(ll_read_u32_le(&mem, foff), 0u32);
+                    } else if (fenc == 5u32 || fenc == 6u32) && fsz == 2u32 {
+                        rk = 14u32;
+                        rb = u32_pair(ll_read_u16_le(&mem, foff), 0u32);
+                    } else if (fenc == 5u32 || fenc == 6u32) && fsz == 1u32 {
+                        rk = 13u32;
+                        rb = u32_pair(u32_from_u8(mem[foff]), 0u32);
+                    } else if fsz == 8u32 {
+                        rk = 6u32;
+                        rb = ll_read_u64_le(&mem, foff);
+                    } else if fsz == 4u32 {
+                        rk = 4u32;
+                        rb = u32_pair(ll_read_u32_le(&mem, foff), 0u32);
+                    } else if fsz == 2u32 {
+                        rk = 15u32;
+                        rb = u32_pair(ll_read_u16_le(&mem, foff), 0u32);
+                    } else if fsz == 1u32 {
+                        rk = 2u32;
+                        rb = u32_pair(u32_from_u8(mem[foff]), 0u32);
+                    } else {
+                        return false;
+                    }
+                    out_res[0u32] = u32_pair(rk, 0u32);
+                    out_res[1u32] = rb;
+                    out_res[2u32] = 0u64;
+                    return true;
                 }
-                return false;
             }
         }
-        pos = pos + 12u32 + sz;
+        fti = dap_json_skip_val(&jtok, fti);
     }
     false
 }
