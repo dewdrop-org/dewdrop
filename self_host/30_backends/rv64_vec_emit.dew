@@ -1979,6 +1979,297 @@ fn rv_ve_emit_outer_gemm(ctx: RvVecCtx) -> U32 {
 }
 
 // ============================================================================
+// Scalar 64-bit Aligned SWAR Chunk Skipper (`VPK_SKIP_SCAN`, non-RVV RV64GC)
+//
+// Uses strictly reserved scratch GP regs: t0(5), t1(6), t2(7), a0(10), a1(11),
+// a2(12), t3(28), t4(29). Never touches any live GP home or stack frame.
+// ============================================================================
+
+fn rv_ve_gp_readable_hdr(tape: Words, node_in: U32, hdr: U32) -> Bool {
+    let v = unalias(tape, node_in);
+    let tlen = tape.length;
+    if v < TAPE_FIRST_ROW || v >= tlen { return false; }
+    prove v >= TAPE_FIRST_ROW && v < tlen;
+    let op = tape[v];
+    if op == OP_CONST { return true; }
+    if op == OP_PARAM { return !float_type(tape[v + 6]) && tape[v + 1] < HOME_XMM_TAG; }
+    if op == OP_MEM_LOAD && (tape[v + 5] == 0u32 || v >= hdr) &&
+        (tape[v + 2] & 15u32) == 1u32 && (tape[v + 2] & 464u32) == 0u32 {
+        let maddr = vp_peel_zero_addr(tape, tape[v + 1]);
+        if maddr < TAPE_FIRST_ROW || maddr >= tlen { return false; }
+        let mop = tape[maddr];
+        if mop == OP_CONST { return true; }
+        if mop == OP_PARAM { return !float_type(tape[maddr + 6]) && tape[maddr + 1] < HOME_XMM_TAG; }
+        return !float_type(tape[maddr + 6]) && tape[maddr + 5] != 0u32 && tape[maddr + 5] < HOME_XMM_TAG;
+    }
+    let h = tape[v + 5];
+    !float_type(tape[v + 6]) && h != 0u32 && h < HOME_XMM_TAG
+}
+
+fn rv_ve_read_gp_hdr(code: Words, tape: Words, node_in: U32, dst: U32, wide: Bool, hdr: U32) -> Unit {
+    let d5 = dst & 31u32;
+    prove d5 <= 31u32;
+    let v = unalias(tape, node_in);
+    let op = tape[v];
+    if op == OP_MEM_LOAD && (tape[v + 5] == 0u32 || v >= hdr) &&
+        (tape[v + 2] & 15u32) == 1u32 && (tape[v + 2] & 464u32) == 0u32 {
+        let maddr = vp_peel_zero_addr(tape, tape[v + 1]);
+        rv_ve_read_gp(code, tape, maddr, dst, true);
+        rv_i(code, 0, dst, 4, dst, 3); // lbu dst, 0(dst)
+        return;
+    }
+    rv_ve_read_gp(code, tape, v, dst, wide);
+}
+
+fn rv_ve_emit_swar_skip_scan(
+    code: Words,
+    tape: Words,
+    vplans: Words,
+    plan_off: U32,
+    probes: Words,
+    actions: Words
+) -> U32 {
+    returns(r => r == 0u32 || r == 2u32)
+    if vplans[plan_off + VPLAN_F_FAMILY] != VPK_SKIP_SCAN { return 0u32; }
+    if vplans[plan_off + VPLAN_F_SCALE] != 0u32 || vplans[plan_off + VPLAN_F_STEP] != 1u32 { return 0u32; }
+    if vplans[plan_off + VPLAN_F_STREAM_CNT] != 1u32 || vplans[plan_off + VPLAN_F_IND_CNT] != 1u32 { return 0u32; }
+    let acc_cnt = vplans[plan_off + VPLAN_F_ACC_CNT];
+    if acc_cnt > 1u32 { return 0u32; }
+    let n_cnt = vplans[plan_off + VPLAN_F_NODE_CNT];
+    let n_off = vplans[plan_off + VPLAN_F_NODES_OFF];
+    if n_cnt != 3u32 { return 0u32; }
+    if vplans[n_off] != VEC_PLAN_LOAD || vplans[n_off + 4] != VEC_PLAN_SPLAT || vplans[n_off + 8] != VEC_PLAN_CMP {
+        return 0u32;
+    }
+    let cmp_a1 = vplans[n_off + 10];
+    let cmp_pred = cmp_a1 & 255u32;
+    if ((cmp_a1 >> 12) & 1u32) != 0u32 || ((cmp_a1 >> 8) & 3u32) != 0u32 { return 0u32; }
+    let inv_off = vplans[plan_off + VPLAN_F_INVS_OFF];
+    let inv_cnt = vplans[plan_off + VPLAN_F_INV_CNT];
+    let inv_idx = vplans[n_off + 6] & 65535u32;
+    if inv_idx >= inv_cnt { return 0u32; }
+    let inv_row = unalias(tape, vplans[inv_off + inv_idx * VPLAN_INV_STRIDE]);
+    let is_ascii = cmp_pred == VEC_CMP_GE_U && inv_row >= TAPE_FIRST_ROW && inv_row < tape.length &&
+        tape[inv_row] == OP_CONST && constant_bits_at(tape, inv_row) == 128u64;
+    if cmp_pred != VEC_CMP_EQ && !is_ascii { return 0u32; }
+
+    let hdr = vplans[plan_off + VPLAN_F_HDR];
+    let flags = vplans[plan_off + VPLAN_F_FLAGS];
+    let idx_phi = vplans[plan_off + VPLAN_F_IDX_PHI];
+    let lim_row = vplans[plan_off + VPLAN_F_LIM_ROW];
+    let idx_home = tape[idx_phi + 5];
+    if idx_home == 0u32 || idx_home >= HOME_XMM_TAG { return 0u32; }
+    if !rv_ve_gp_readable_hdr(tape, lim_row, hdr) || !rv_ve_gp_readable_hdr(tape, inv_row, hdr) { return 0u32; }
+    let has_lim_sub = (flags & VPLAN_FLAG_LIM_SUB) != 0u32;
+    var lim_sub_row = 0u32;
+    if has_lim_sub {
+        if inv_cnt == 0u32 { return 0u32; }
+        lim_sub_row = vplans[inv_off + (inv_cnt - 1u32) * VPLAN_INV_STRIDE];
+        if !rv_ve_gp_readable_hdr(tape, lim_sub_row, hdr) { return 0u32; }
+    }
+
+    var acc_home = 0u32;
+    var acc_wide = false;
+    if acc_cnt == 1u32 {
+        let ao = vplans[plan_off + VPLAN_F_ACCS_OFF];
+        if vplans[ao + 2] != VEC_RED_COUNT || vplans[ao + 5] != 0u32 { return 0u32; }
+        acc_home = tape[vplans[ao] + 5];
+        if acc_home == 0u32 || acc_home >= HOME_XMM_TAG { return 0u32; }
+        acc_wide = vplans[ao + 4] == 3u32;
+    }
+
+    let s_off = vplans[plan_off + VPLAN_F_STREAMS_OFF];
+    let base_row = vplans[s_off + 1];
+    let dmin = vplans[s_off + 2];
+    let dmax = vplans[s_off + 3];
+    let sf = vplans[s_off + 5];
+    if (sf & VSTREAM_FLAG_GATHER) != 0u32 || dmin != dmax { return 0u32; }
+    let is_raw = (sf & VSTREAM_FLAG_RAW_PTR) != 0u32;
+    var pi = U32_MAX;
+    if is_raw {
+        if !rv_ve_gp_readable_hdr(tape, vplans[s_off], hdr) { return 0u32; }
+        if base_row != 0u32 && !rv_ve_gp_readable_hdr(tape, base_row, hdr) { return 0u32; }
+    } else {
+        pi = native_ve_find_probe(actions, probes, vplans[s_off + 6], hdr, 0u32);
+        if pi == U32_MAX { return 0u32; }
+        if base_row != 0u32 && !rv_ve_gp_readable_hdr(tape, base_row, hdr) { return 0u32; }
+    }
+
+    let idx_wide = is_wide(tape[idx_phi + 6]);
+    let signed_cmp = (flags & VPLAN_FLAG_SIGNED_CMP) != 0u32;
+    let inclusive = (flags & VPLAN_FLAG_INCLUSIVE_LE) != 0u32;
+    let has_zbb = (code[1] & RV_FLAG_NO_ZBB) == 0u32;
+
+    // Bind backedge-reentrant dispatcher label at loop header!
+    tape[hdr + 1] = code[0];
+    let exits_buf: Array<U32> = [];
+    let exits = &exits_buf;
+
+    // t0(5) = idx_init, t1(6) = lim
+    rv_ve_load_home(code, idx_home, 5, idx_wide);
+    rv_ve_read_gp_hdr(code, tape, lim_row, 6, idx_wide, hdr);
+    if signed_cmp {
+        let sh = if idx_wide { 63u32 } else { 31u32 };
+        rv_i(code, sh, 5, 5, 7, 19); // srli t2, t0, 31/63
+        rv_branch_cond_regs(code, 132, 7, 0, 8, false);
+        exits.push(rv_word(code, 111u32));
+        rv_i(code, sh, 6, 5, 7, 19);
+        rv_branch_cond_regs(code, 132, 7, 0, 8, false);
+        exits.push(rv_word(code, 111u32));
+    }
+    if has_lim_sub {
+        rv_ve_read_gp_hdr(code, tape, lim_sub_row, 7, idx_wide, hdr);
+        rv_branch_cond_regs(code, 131, 6, 7, 8, false); // bgeu t1, t2, +8 (lim >= sub)
+        exits.push(rv_word(code, 111u32));
+        rv_r(code, 32, 7, 6, 0, (6u32 << 7) | 51u32);   // sub t1, t1, t2
+    }
+    if inclusive {
+        if signed_cmp {
+            rv_immediate(code, 7, if idx_wide { 9223372036854775807u64 } else { 2147483647u64 }, true);
+            rv_branch_cond_regs(code, 133, 6, 7, 8, false);
+            exits.push(rv_word(code, 111u32));
+        } else {
+            rv_immediate(code, 7, if idx_wide { U64_MAX } else { 4294967295u64 }, true);
+            rv_branch_cond_regs(code, 133, 6, 7, 8, false);
+            exits.push(rv_word(code, 111u32));
+        }
+        rv_i(code, 1, 6, 0, 6, 19); // addi t1, t1, 1 -> excl_lim
+    }
+    // Check idx < excl_lim and compute rem = excl_lim - idx in t1(6).
+    rv_branch_cond_regs(code, 130, 5, 6, 8, false); // bltu t0, t1, +8
+    exits.push(rv_word(code, 111u32));
+    rv_r(code, 32, 5, 6, 0, (6u32 << 7) | 51u32);   // sub t1, t1, t0 (rem)
+
+    // Compute start_idx in t0(5) = idx + base + disp.
+    if base_row != 0u32 {
+        let base_wide = is_wide(tape[base_row + 6]);
+        rv_ve_read_gp_hdr(code, tape, base_row, 7, base_wide, hdr);
+        if is_raw && ((!base_wide && tape[base_row + 6] == TY_I32) || (base_wide && (tape[base_row + 6] == TY_I64 || tape[base_row + 6] == TY_ISIZE64))) {
+            let bsh = if base_wide { 63u32 } else { 31u32 };
+            rv_i(code, bsh, 7, 5, 28, 19);
+            rv_branch_cond_regs(code, 132, 28, 0, 8, false);
+            exits.push(rv_word(code, 111u32));
+        }
+        rv_r(code, 0, 7, 5, 0, (5u32 << 7) | 51u32); // t0 = idx + base
+    }
+    if dmin < VPLAN_DISP_BIAS {
+        let neg_d = VPLAN_DISP_BIAS - dmin;
+        rv_immediate(code, 7, u32_pair(neg_d, 0u32), true);
+        rv_branch_cond_regs(code, 131, 5, 7, 8, false); // bgeu t0, neg_d, +8
+        exits.push(rv_word(code, 111u32));
+        rv_r(code, 32, 7, 5, 0, (5u32 << 7) | 51u32);
+    } else if dmin > VPLAN_DISP_BIAS {
+        rv_ve_add_signed_imm(code, 5, 5, dmin);
+    }
+
+    // Bounds check & data base load into a0(10).
+    if is_raw {
+        rv_ve_read_gp_hdr(code, tape, vplans[s_off], 10, true, hdr);
+    } else {
+        rv_ve_load_home(code, probes[pi + 4], 7, false); // t2 = zext(len)
+        rv_branch_cond_regs(code, 130, 5, 7, 8, false);  // bltu t0, len, +8
+        exits.push(rv_word(code, 111u32));
+        rv_r(code, 32, 5, 7, 0, (7u32 << 7) | 51u32);    // t2 = max_rem = len - start_idx
+        rv_branch_cond_regs(code, 131, 7, 6, 8, false);  // bgeu max_rem, rem, +8
+        rv_i(code, 0, 7, 0, 6, 19);                      // mv t1, t2 (clamp rem = max_rem)
+        rv_ve_load_home(code, probes[pi + 3], 10, true); // a0 = data_base
+    }
+    // Require rem >= 8.
+    rv_i(code, 8, 6, 3, 7, 19); // sltiu t2, t1, 8
+    rv_branch_cond_regs(code, 132, 7, 0, 8, false); // beqz t2, +8
+    exits.push(rv_word(code, 111u32));
+
+    // a0 = start_ptr = data_base + start_idx; a2 = start_ptr; a1 = (start_ptr + rem) & ~7.
+    rv_r(code, 0, 5, 10, 0, (10u32 << 7) | 51u32); // add a0, a0, t0
+    rv_i(code, 0, 10, 0, 12, 19);                  // mv a2, a0
+    rv_r(code, 0, 6, 10, 0, (11u32 << 7) | 51u32); // add a1, a0, t1 (end_exact)
+    rv_i(code, 4088, 11, 7, 11, 19);               // andi a1, a1, -8 (aligned end <= end_exact)
+
+    // Build t2(7) = 0x0101..01 and t3(28) = 0x8080..80 in 5 instructions total!
+    rv_u(code, 0x01010u32, 7, 55);                 // lui t2, 0x01010 -> 0x01010000
+    rv_i(code, 257, 7, 0, 7, 19);                  // addi t2, t2, 0x101 -> 0x01010101
+    rv_i(code, 32, 7, 1, 28, 19);                  // slli t3, t2, 32
+    rv_r(code, 0, 28, 7, 6, (7u32 << 7) | 51u32);  // or t2, t2, t3 -> 0x0101010101010101
+    rv_i(code, 7, 7, 1, 28, 19);                   // slli t3, t2, 7 -> 0x8080808080808080
+    if !is_ascii {
+        rv_ve_read_gp_hdr(code, tape, inv_row, 6, false, hdr);
+        rv_i(code, 255, 6, 7, 6, 19);              // andi t1, t1, 0xFF
+        rv_r(code, 1, 7, 6, 0, (6u32 << 7) | 51u32); // mul t1, t1, t2
+    }
+
+    // Handle unaligned start_ptr with a single masked aligned head-word check (never faults;
+    // aligned 8-byte word never crosses a page, and rem >= 8 guarantees all suffix bytes in-bounds).
+    rv_i(code, 7, 10, 7, 5, 19);                   // andi t0, a0, 7
+    let aligned_j = rv_branch_cond_regs(code, 132, 5, 0, 0, false); // beqz t0, .aligned_loop
+    rv_i(code, 4088, 10, 7, 5, 19);                // andi t0, a0, -8 (aligned head ptr)
+    rv_i(code, 0, 5, 3, 5, 3);                     // ld t0, 0(t0)
+    if !is_ascii {
+        rv_r(code, 0, 6, 5, 4, (5u32 << 7) | 51u32);    // xor t0, t0, t1
+        rv_r(code, 32, 7, 5, 0, (29u32 << 7) | 51u32);  // sub t4, t0, t2
+        if has_zbb {
+            rv_r(code, 32, 5, 29, 7, (5u32 << 7) | 51u32); // andn t0, t4, t0
+        } else {
+            rv_i(code, 4095, 5, 4, 5, 19);                 // xori t0, t0, -1
+            rv_r(code, 0, 5, 29, 7, (5u32 << 7) | 51u32);  // and t0, t4, t0
+        }
+    }
+    rv_r(code, 0, 28, 5, 7, (5u32 << 7) | 51u32);  // and t0, t0, t3
+    rv_i(code, 7, 10, 7, 29, 19);                  // andi t4, a0, 7
+    rv_i(code, 3, 29, 1, 29, 19);                  // slli t4, t4, 3
+    rv_r(code, 0, 29, 5, 5, (5u32 << 7) | 51u32);  // srl t0, t0, t4 (drop prefix bytes < a0)
+    let head_hit_j = rv_branch_cond_regs(code, 133, 5, 0, 0, false); // bnez t0, .hit
+    rv_i(code, 4088, 10, 7, 10, 19);               // andi a0, a0, -8
+    rv_i(code, 8, 10, 0, 10, 19);                  // addi a0, a0, 8 (now 8-byte aligned!)
+    let head_done_j = rv_branch_cond_regs(code, 131, 10, 11, 0, false); // bgeu a0, a1, .commit
+
+    // Inner 8-byte aligned SWAR loop (7 insns/8 bytes with Zbb, 4 insns/8 bytes for ASCII!)
+    rv_patch_jump(code, aligned_j, code[0]);
+    let loop_pc = code[0];
+    rv_i(code, 0, 10, 3, 5, 3); // ld t0, 0(a0)
+    if !is_ascii {
+        rv_r(code, 0, 6, 5, 4, (5u32 << 7) | 51u32);    // xor t0, t0, t1
+        rv_r(code, 32, 7, 5, 0, (29u32 << 7) | 51u32);  // sub t4, t0, t2
+        if has_zbb {
+            rv_r(code, 32, 5, 29, 7, (5u32 << 7) | 51u32); // andn t0, t4, t0
+        } else {
+            rv_i(code, 4095, 5, 4, 5, 19);                 // xori t0, t0, -1
+            rv_r(code, 0, 5, 29, 7, (5u32 << 7) | 51u32);  // and t0, t4, t0
+        }
+    }
+    rv_r(code, 0, 28, 5, 7, (5u32 << 7) | 51u32);   // and t0, t0, t3
+    rv_branch_cond_regs(code, 133, 5, 0, 16, false); // bnez t0, .hit (+16)
+    rv_i(code, 8, 10, 0, 10, 19);                   // addi a0, a0, 8
+    rv_branch_cond_regs(code, 130, 10, 11, loop_pc - code[0], false); // bltu a0, a1, loop_pc
+    let no_hit_j = rv_word(code, 111u32);           // j .commit
+
+    // .hit (+16 from bnez): advance a0 to exact matching byte when Zbb `ctz` is available!
+    rv_patch_jump(code, head_hit_j, code[0]);
+    if has_zbb {
+        rv_i(code, 1537, 5, 1, 5, 19); // ctz t0, t0 (0x601)
+        rv_i(code, 3, 5, 5, 5, 19);    // srli t0, t0, 3
+        rv_r(code, 0, 5, 10, 0, (10u32 << 7) | 51u32); // add a0, a0, t0
+    }
+
+    // .commit: t0 = advanced = a0 - a2
+    rv_patch_jump(code, head_done_j, code[0]);
+    rv_patch_jump(code, no_hit_j, code[0]);
+    rv_r(code, 32, 12, 10, 0, (5u32 << 7) | 51u32); // sub t0, a0, a2
+    rv_branch_cond_regs(code, 133, 5, 0, 8, false); // bnez t0, +8
+    exits.push(rv_word(code, 111u32));
+    rv_ve_load_home(code, idx_home, 6, idx_wide);
+    rv_r(code, 0, 5, 6, 0, (6u32 << 7) | 51u32);
+    rv_ve_store_home(code, 6, idx_home, idx_wide);
+    if acc_cnt == 1u32 {
+        rv_ve_load_home(code, acc_home, 6, acc_wide);
+        rv_r(code, 0, 5, 6, 0, (6u32 << 7) | 51u32);
+        rv_ve_store_home(code, 6, acc_home, acc_wide);
+    }
+
+    rv_ve_patch_list(code, exits, code[0]);
+    2u32
+}
+
+// ============================================================================
 // Top-Level Entry Point Called from `self_host/30_backends/native_tape.dew`
 // Returns: 0 = not emitted, 1 = pre-loop fast path, 2 = reentrant dispatch.
 // ============================================================================
@@ -1995,6 +2286,10 @@ fn rv_emit_vec_plan_at(
     if vplans.length == 0u32 { return 0u32; }
     let plan_off = vec_plan_find(vplans, hdr);
     if plan_off == 0u32 { return 0u32; }
+
+    if (code[1] & RV_FLAG_RVV) == 0u32 {
+        return rv_ve_emit_swar_skip_scan(code, tape, vplans, plan_off, probes, actions);
+    }
 
     let s_pis: Array<U32> = [];
     if !rv_ve_plan_supported(tape, vplans, plan_off, probes, actions, &s_pis) {

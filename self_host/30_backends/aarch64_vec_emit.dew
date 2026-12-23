@@ -645,6 +645,7 @@ fn arm_ve_preflight(ctx: ArmVecCtx, stream_pis: Words, allow_reentrant: Bool) ->
         vi = vi + 1;
     }
 
+    var idx_sum_cnt = 0u32;
     var ai = 0u32;
     while ai < acc_cnt {
         invariant ai <= acc_cnt
@@ -653,7 +654,11 @@ fn arm_ve_preflight(ctx: ArmVecCtx, stream_pis: Words, allow_reentrant: Bool) ->
         let aphi = vp[ao];
         let ark = vp[ao + 2];
         let afp = vp[ao + 5] != 0u32;
-        if ark == VEC_RED_IDX_SUM { return false; }
+        if ark == VEC_RED_IDX_SUM {
+            if afp || s_cnt > 5u32 { return false; }
+            idx_sum_cnt = idx_sum_cnt + 1u32;
+            if idx_sum_cnt > 1u32 { return false; }
+        }
         if afp {
             if !arm_ve_fp_readable(tape, aphi) { return false; }
         } else {
@@ -855,7 +860,15 @@ fn arm_ve_preflight(ctx: ArmVecCtx, stream_pis: Words, allow_reentrant: Bool) ->
             }
         } else if kind == VEC_PLAN_PRED_COUNT {
             seen_effect = true;
-            if dst >= acc_cnt || vp[acc_off + dst * VPLAN_ACC_STRIDE + 2] != VEC_RED_COUNT { return false; }
+            if dst >= acc_cnt { return false; }
+            let prk = vp[acc_off + dst * VPLAN_ACC_STRIDE + 2];
+            if prk != VEC_RED_COUNT && prk != VEC_RED_IDX_SUM { return false; }
+            if prk == VEC_RED_IDX_SUM {
+                let psc = (a1 >> 8) & 3u32;
+                if psc != 0u32 && psc != 2u32 && psc != 3u32 { return false; }
+                let binv_tag = (a2 >> 8) & 255u32;
+                if binv_tag != 0u32 && binv_tag - 1u32 >= inv_cnt { return false; }
+            }
         } else if kind == VEC_PLAN_GATHER {
             if seen_effect || (flags & VPLAN_FLAG_NEEDS_ALIAS_CHECK) != 0u32 { return false; }
             let gsc = (a1 >> 8) & 3u32;
@@ -1574,7 +1587,7 @@ fn arm_ve_init_accs(ctx: ArmVecCtx, acc_regs: Words) -> Unit {
             if (rflags & VEC_RED_FLAG_ORDERED) == 0u32 {
                 arm_neon_dup_lane0(code, sc == 3u32, vacc, vacc);
             }
-        } else if rk == VEC_RED_ADD || rk == VEC_RED_XOR || rk == VEC_RED_OR || rk == VEC_RED_COUNT {
+        } else if rk == VEC_RED_ADD || rk == VEC_RED_XOR || rk == VEC_RED_OR || rk == VEC_RED_COUNT || rk == VEC_RED_IDX_SUM {
             arm_neon_zero(code, vacc);
         } else if rk == VEC_RED_AND {
             arm_ve_movi_all1(code, vacc);
@@ -1636,6 +1649,11 @@ fn arm_ve_fold_accs(ctx: ArmVecCtx, acc_regs: Words, tmp0: U32) -> Unit {
             }
             arm_ve_load_home(code, ahome, 0u32, wide);
             arm_alu_reg(code, OP_I32_ADD, wide, 0u32, 0u32, 1u32);
+            arm_ve_store_home(code, 0u32, ahome, wide);
+        } else if rk == VEC_RED_IDX_SUM {
+            let wide = sc == 3u32;
+            arm_ve_load_home(code, ahome, 0u32, wide);
+            arm_alu_reg(code, OP_I32_ADD, wide, 0u32, 0u32, 6u32);
             arm_ve_store_home(code, 0u32, ahome, wide);
         } else if rk == VEC_RED_ADD {
             let wide = sc == 3u32;
@@ -1869,6 +1887,67 @@ fn arm_ve_emit_gather_node(
     }
 }
 
+// Branchless NEON predicated affine index sum: `x6 += |M| * x7 + (sum_{k in M} k) << sh`.
+// Uses strictly reserved GP scratch regs `x6` (acc), `x7` (cur_val = base + (idx << sh)),
+// `x8`/`x16` (scratch), plus `tmp0`/`vacc` (scratch vregs). Never touches `x9..x15`.
+fn arm_ve_emit_pred_idx_sum(
+    ctx: ArmVecCtx,
+    vmap: Words,
+    node_off: U32,
+    tmp_pack: U32,
+    acc_regs: Words
+) -> Unit {
+    let code = ctx.code;
+    let vp = ctx.vplans;
+    let po = ctx.plan_off;
+    let dst = vp[node_off + 1];
+    let a1 = vp[node_off + 2];
+    let a2 = vp[node_off + 3];
+    let sc = (a1 >> 8) & 3u32;
+    let idx_sh = (a1 >> 16) & 3u32;
+    let vmask = vmap[a2 & 255u32] & 31u32;
+    let tmp0 = tmp_pack & 31u32;
+    let tmp1 = (tmp_pack >> 8) & 31u32;
+    let v_iota = (tmp_pack >> 16) & 31u32;
+    let vacc = acc_regs[dst] & 31u32;
+    let acc_off = vp[po + VPLAN_F_ACCS_OFF] + dst * VPLAN_ACC_STRIDE;
+    let wide_acc = vp[acc_off + 4] == 3u32;
+    prove tmp0 <= 31u32 && tmp1 <= 31u32 && v_iota <= 31u32 && vacc <= 31u32 && idx_sh <= 3u32;
+
+    if sc == 0u32 {
+        // 16x U8: count via `uaddlv(vmask & 1)`, lane sum via `uaddlv(vmask & {0..15})`.
+        arm_neon_bitwise(code, 0u32, tmp0, vmask, tmp1);
+        arm_word(code, 0x6E303800u32 | (tmp0 << 5) | tmp0); // uaddlv h_tmp0, v_tmp0.16b
+        arm_neon_bitwise(code, 0u32, vacc, vmask, v_iota);
+        arm_word(code, 0x6E303800u32 | (vacc << 5) | vacc); // uaddlv h_vacc, v_vacc.16b
+        arm_fp_move(code, tmp0, 16u32, false, false);
+        arm_fp_move(code, vacc, 8u32, false, false);
+    } else if sc == 2u32 {
+        // 4x U32: neg(-1)=1 -> addv.4s; (vmask & {0..3}) -> addv.4s.
+        arm_word(code, 0x6EA0B800u32 | (vmask << 5) | tmp0); // neg tmp0.4s, vmask.4s
+        arm_neon_addv_4s(code, tmp0, tmp0);
+        arm_neon_bitwise(code, 0u32, vacc, vmask, v_iota);
+        arm_neon_addv_4s(code, vacc, vacc);
+        arm_fp_move(code, tmp0, 16u32, false, false);
+        arm_fp_move(code, vacc, 8u32, false, false);
+    } else {
+        // 2x U64: neg(-1)=1 -> addp.2d; (vmask & {0,1}) -> addp.2d.
+        arm_word(code, 0x6EE0B800u32 | (vmask << 5) | tmp0); // neg tmp0.2d, vmask.2d
+        arm_neon_addp_2d(code, tmp0, tmp0);
+        arm_neon_bitwise(code, 0u32, vacc, vmask, v_iota);
+        arm_neon_addp_2d(code, vacc, vacc);
+        arm_fp_move(code, tmp0, 16u32, false, true);
+        arm_fp_move(code, vacc, 8u32, false, true);
+    }
+    let madd_op: U32 = if wide_acc { 0x9B000000u32 } else { 0x1B000000u32 };
+    arm_word(code, madd_op | (7u32 << 16) | (6u32 << 10) | (16u32 << 5) | 6u32); // madd x6/w6, x16, x7, x6
+    if idx_sh == 0u32 {
+        arm_alu_reg(code, OP_I32_ADD, wide_acc, 6u32, 6u32, 8u32);
+    } else {
+        arm_alu_shifted(code, OP_I32_ADD | (if wide_acc { 256u32 } else { 0u32 }) | (idx_sh << 24), 6u32, 6u32, 8u32);
+    }
+}
+
 fn arm_ve_emit_dag_loop(ctx: ArmVecCtx) -> U32 {
     returns(r => r <= 1u32)
     let vp = ctx.vplans;
@@ -1948,10 +2027,41 @@ fn arm_ve_emit_dag_loop(ctx: ArmVecCtx) -> U32 {
         ni = ni + 1;
     }
 
-    // Detect `cmeq + bic` fusion for U8 `VEC_CMP_NE` feeding `VEC_PLAN_PRED_COUNT`
+    // Detect `VEC_RED_IDX_SUM` node metadata (at most one per plan).
+    let acc_off = vp[po + VPLAN_F_ACCS_OFF];
+    let inv_off = vp[po + VPLAN_F_INVS_OFF];
+    var has_idx_sum = false;
+    var idx_sum_shift = 0u32;
+    var idx_sum_narrow = 0u32;
+    var idx_sum_base_inv = 0u32;
+    var idx_sum_scale = 0u32;
+    var v_iota = 32u32;
+    ni = 0u32;
+    while ni < n_cnt {
+        invariant ni <= n_cnt
+        decreases n_cnt - ni
+        let no = n_off + ni * VPLAN_NODE_STRIDE;
+        if vp[no] == VEC_PLAN_PRED_COUNT &&
+            vp[acc_off + vp[no + 1] * VPLAN_ACC_STRIDE + 2] == VEC_RED_IDX_SUM {
+            has_idx_sum = true;
+            let pa1 = vp[no + 2];
+            let pa2 = vp[no + 3];
+            idx_sum_scale = (pa1 >> 8) & 3u32;
+            idx_sum_shift = (pa1 >> 16) & 3u32;
+            idx_sum_narrow = (pa1 >> 20) & 1u32;
+            idx_sum_base_inv = (pa2 >> 8) & 255u32;
+        }
+        ni = ni + 1;
+    }
+    if has_idx_sum {
+        v_iota = arm_ve_alloc_vreg(pool);
+        if v_iota >= 32u32 { return 0u32; }
+    }
+
+    // Detect `cmeq + bic` fusion for U8 `VEC_CMP_NE` feeding `VEC_PLAN_PRED_COUNT` (`VEC_RED_COUNT` only)
     // (shorter by 1 instruction and preserves `cmeq` + `bic` pattern on AArch64).
     var ne_pred_cmp_ni = U32_MAX;
-    if family == VPK_PRED_REDUCE && scale == 0u32 && n_cnt >= 2u32 {
+    if family == VPK_PRED_REDUCE && scale == 0u32 && n_cnt >= 2u32 && !has_idx_sum {
         let last_no = n_off + (n_cnt - 1u32) * VPLAN_NODE_STRIDE;
         let prev_no = n_off + (n_cnt - 2u32) * VPLAN_NODE_STRIDE;
         if vp[last_no] == VEC_PLAN_PRED_COUNT && vp[prev_no] == VEC_PLAN_CMP &&
@@ -1972,9 +2082,68 @@ fn arm_ve_emit_dag_loop(ctx: ArmVecCtx) -> U32 {
     if family == VPK_PRED_REDUCE && scale == 0u32 {
         arm_neon_movi_16b_1(code, tmp1); // tmp1 = 16x 1u8
     }
+    if has_idx_sum {
+        let tape = ctx.tape;
+        let idx_phi = vp[po + VPLAN_F_IDX_PHI];
+        let idx_wide = is_wide(tape[idx_phi + 6]);
+        if idx_sum_base_inv != 0u32 {
+            let base_row = vp[inv_off + (idx_sum_base_inv - 1u32) * VPLAN_INV_STRIDE];
+            let base_wide = is_wide(tape[base_row + 6]);
+            arm_ve_read_gp_hdr(code, tape, base_row, 7u32, base_wide, vp[po + VPLAN_F_HDR]);
+            arm_ve_load_home(code, tape[idx_phi + 5], 8u32, idx_wide); // x8 = idx_init, x17 = vec_iters
+            if idx_sum_narrow != 0u32 {
+                // Bail to scalar if 32-bit `base + ((idx_init + vec_iters - 1) << sh)` would overflow U32.
+                arm_alu_reg(code, OP_I32_ADD, true, 16u32, 8u32, 17u32);
+                let _ = arm_alu_imm_reg(code, OP_I32_SUB, 16u32, 16u32, 1u64, TY_U64);
+                if idx_sum_shift != 0u32 {
+                    arm_alu_shifted(code, OP_I32_ADD | 256u32 | (idx_sum_shift << 24), 16u32, 7u32, 16u32);
+                } else {
+                    arm_alu_reg(code, OP_I32_ADD, true, 16u32, 7u32, 16u32);
+                }
+                let _ = arm_alu_imm_reg(code, OP_I32_SHR_U, 16u32, 16u32, 32u64, TY_U64);
+                exits.push(arm_cbz(code, true, 16u32, true, 0u32));
+            }
+            if idx_sum_shift != 0u32 {
+                arm_alu_shifted(code, OP_I32_ADD | 256u32 | (idx_sum_shift << 24), 7u32, 7u32, 8u32);
+            } else {
+                arm_alu_reg(code, OP_I32_ADD, true, 7u32, 7u32, 8u32);
+            }
+        } else {
+            arm_ve_load_home(code, tape[idx_phi + 5], 8u32, idx_wide); // x8 = idx_init, x17 = vec_iters
+            if idx_sum_narrow != 0u32 && idx_sum_shift != 0u32 {
+                arm_alu_reg(code, OP_I32_ADD, true, 16u32, 8u32, 17u32);
+                let _ = arm_alu_imm_reg(code, OP_I32_SUB, 16u32, 16u32, 1u64, TY_U64);
+                let _ = arm_alu_imm_reg(code, OP_I32_SHR_U, 16u32, 16u32, u32_pair(32u32 - idx_sum_shift, 0u32), TY_U64);
+                exits.push(arm_cbz(code, true, 16u32, true, 0u32));
+            }
+            if idx_sum_shift != 0u32 {
+                let _ = arm_alu_imm_reg(code, OP_I32_SHL, 7u32, 8u32, u32_pair(idx_sum_shift, 0u32), TY_U64);
+            } else {
+                arm_move_reg(code, 7u32, 8u32, true);
+            }
+        }
+        arm_immediate(code, 6u32, 0u64, true);
+        if idx_sum_scale == 0u32 {
+            arm_immediate(code, 8u32, 0x0706_0504_0302_0100u64, true);
+            arm_ve_ins_gp(code, 3u32, 0u32, v_iota, 8u32);
+            arm_immediate(code, 8u32, 0x0F0E_0D0C_0B0A_0908u64, true);
+            arm_ve_ins_gp(code, 3u32, 1u32, v_iota, 8u32);
+        } else if idx_sum_scale == 2u32 {
+            arm_immediate(code, 8u32, 0x0000_0001_0000_0000u64, true);
+            arm_ve_ins_gp(code, 3u32, 0u32, v_iota, 8u32);
+            arm_immediate(code, 8u32, 0x0000_0003_0000_0002u64, true);
+            arm_ve_ins_gp(code, 3u32, 1u32, v_iota, 8u32);
+        } else {
+            arm_immediate(code, 8u32, 0u64, true);
+            arm_ve_ins_gp(code, 3u32, 0u32, v_iota, 8u32);
+            arm_immediate(code, 8u32, 1u64, true);
+            arm_ve_ins_gp(code, 3u32, 1u32, v_iota, 8u32);
+        }
+    }
 
     let cmp_mask_bits = arm_ve_cmp_mask_bits(vp, po);
     let tmp_pair = tmp0 | (tmp1 << 8) | (cmp_mask_bits << 16);
+    let idx_tmp_pack = tmp0 | (tmp1 << 8) | ((v_iota & 31u32) << 16);
     let gather_cfg = lanes | (tmp0 << 8) | (tmp1 << 16);
     let loop_pc = code[0];
 
@@ -1996,6 +2165,9 @@ fn arm_ve_emit_dag_loop(ctx: ArmVecCtx) -> U32 {
         }
         if vp[no] == VEC_PLAN_GATHER {
             arm_ve_emit_gather_node(ctx, stream_pis, vmap, no, gather_cfg, gather_exits);
+        } else if vp[no] == VEC_PLAN_PRED_COUNT && has_idx_sum &&
+            vp[acc_off + vp[no + 1] * VPLAN_ACC_STRIDE + 2] == VEC_RED_IDX_SUM {
+            arm_ve_emit_pred_idx_sum(ctx, vmap, no, idx_tmp_pack, acc_regs);
         } else {
             arm_ve_emit_dag_node(ctx, vmap, no, lanes, tmp_pair, acc_regs);
         }
@@ -2013,6 +2185,9 @@ fn arm_ve_emit_dag_loop(ctx: ArmVecCtx) -> U32 {
             let _ = arm_alu_imm_reg(code, OP_I32_ADD, 1u32 + si, 1u32 + si, u32_pair(lanes << sc, 0u32), TY_U64);
         }
         si = si + 1;
+    }
+    if has_idx_sum {
+        let _ = arm_alu_imm_reg(code, OP_I32_ADD, 7u32, 7u32, u32_pair(lanes << idx_sum_shift, 0u32), TY_U64);
     }
 
     // Bump any IOTA lane vectors by `lanes * step`.
