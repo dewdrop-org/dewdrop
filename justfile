@@ -553,6 +553,9 @@ check-wasm-js: dew
 check-wide-params: dew language-service
     {{ quote(PYTHON) }} scripts/check_wide_params.py
 
+check-const-exprs: dew
+    {{ quote(PYTHON) }} scripts/check_const_exprs.py
+
 check-bench: dew language-service dewfmt dewbench
     {{ quote(PYTHON) }} scripts/check_bench.py
 
@@ -1063,6 +1066,7 @@ ci-nightly-matrix:
     {{ quote(just_executable()) }} check-wasm-js
     {{ quote(just_executable()) }} check-bench
     {{ quote(just_executable()) }} check-wide-params
+    {{ quote(just_executable()) }} check-const-exprs
     {{ quote(just_executable()) }} check-arm-saved-frame
     {{ quote(just_executable()) }} check-name-resolution
     {{ quote(just_executable()) }} check-pass-tv

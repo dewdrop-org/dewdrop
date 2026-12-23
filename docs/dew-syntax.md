@@ -291,6 +291,40 @@ remains callable inside the module but is not exported. `export fn` and
 `callback fn` require scalar ABI signatures. A `callback fn` returns `U32` and
 may only be entered by its host; Dew source cannot call it directly.
 
+### 2.0.1 Global `const` Declarations & Compile-Time Expressions
+
+Global `const` declarations evaluate at compile time and support scalar literals,
+byte/string/UTF-16LE/array literals, layout intrinsics (`sizeof::<T>()`,
+`alignof::<T>()`, `offsetof::<T, field>()`), and pure constant-folded integer
+expressions:
+
+```dew
+const FLAG_A: U32 = 1 << 4
+const FLAG_B: U32 = 1u32 << 2
+const MASK: U32 = (FLAG_A | FLAG_B) ^ (~0u32 & 0x0F)
+const LUT: [U32; 2] = [FLAG_A, FLAG_A + FLAG_B]
+```
+
+- **Supported operators:** binary `|`, `^`, `&`, `<<`, `>>`, `+`, `-`, `*`, `/`,
+  `%`, unary `-` (signed integers only) and `~`, parenthesized subexpressions,
+  and references to other scalar `const` declarations (including out-of-order
+  DAG dependencies within the same package or file for `local const`).
+- **Strict checking:** zero implicit casts (operands must match types exactly),
+  strict compile-time rejection of signed/unsigned overflow, division or
+  remainder by zero, `INT_MIN / -1`, shifts `< 0` or `>= bit_width`, and cyclic
+  `const` definitions.
+
+### 2.0.2 Register-Class Parameter Limits & Small-Struct Passing
+
+Native targets pass general-purpose (GP) and floating-point/SIMD (FP) parameters
+in separate register files (`x86_64`: 6 GP + 8 XMM; `aarch64`: 8 GP + 8 NEON/FP;
+`riscv64`: 8 GP + 8 FP + 16 RVV; `StrView` uses 2 GP registers and aggregate
+returns use 1 GP `sret` register). The compiler emits a spill warning only when
+a function exceeds a target register class, rather than summing GP and FP
+parameters together. When passing a small read-only struct by value alongside
+disjoint `&State` references, `MOD_EFFECT_RO_AGG` automatically elides defensive
+copies while preserving value-copy semantics whenever types may overlap.
+
 ### 2.0 File-private (`local`) declarations
 
 Prefix a top-level `fn` (including `recursive fn`, `unsafe fn`, generic `fn`,

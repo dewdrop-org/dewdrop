@@ -1657,15 +1657,61 @@ fn target_parameter_limit(target: U32) -> U32 {
     if arch == 1 { 6u32 } else if arch == 2 || arch == 3 { 8u32 } else { 0u32 }
 }
 
-fn excess_parameter_span(module: Words, row: U32, reg_limit: U32, result_ty: U32) -> U64 {
+// Compute whether `row`'s Dew ABI signature spills any register class on `target`.
+// Mirrors `native_tape.dew` register assignment:
+//   x86-64: 6 GP (including sret and 2-word StrView) + 8 FP/XMM (floats + vectors)
+//   AArch64: 8 GP + 8 FP/NEON (floats + vectors)
+//   RV64: 8 GP + 8 FP + 16 RVV vectors
+// Returns 0 when all parameters fit in registers, or the overflowing class limit (6, 8, or 16).
+fn fn_abi_spill_limit(module: Words, row: U32, target: U32) -> U32 {
+    returns(r => r == 0u32 || r == 6u32 || r == 8u32 || r == 16u32)
+    let arch = target & 3;
+    if arch == 0 { return 0u32; }
+    let gp_limit = if arch == 1 { 6u32 } else { 8u32 };
+    let fp_limit = 8u32;
+    let is_rv = arch == 3;
+    let arity = module[row + MOD_FN_ARITY];
+    let sm = fn_span_param_mask(module, row);
+    var gp = if returns_via_sret(module, module[row + MOD_FN_RETURN_TYPE]) { 1u32 } else { 0u32 };
+    var fp = 0u32;
+    var vec = 0u32;
+    var ord = 0u32;
+    while ord < arity {
+        let pty = repr_type(module, parameter_type(module, row, ord));
+        let is_span = (ord < 32 && (sm & (1u32 << ord)) != 0) || pty == TY_STR_VIEW;
+        if is_span {
+            gp = gp + 2;
+        } else if vector_type(pty) {
+            if is_rv { vec = vec + 1; } else { fp = fp + 1; }
+        } else if float_type(pty) {
+            fp = fp + 1;
+        } else {
+            gp = gp + 1;
+        }
+        ord = ord + 1;
+    }
+    if gp > gp_limit { return gp_limit; }
+    if fp > fp_limit { return fp_limit; }
+    if is_rv && vec > 16u32 { return 16u32; }
+    0u32
+}
+
+fn excess_parameter_span(module: Words, row: U32, target: U32, result_ty: U32) -> U64 {
+    let arch = target & 3u32;
+    if arch == 0u32 { return u32_pair(module[row], module[row + 1]); }
+    prove arch >= 1u32 && arch <= 3u32;
+    let gp_limit = if arch == 1 { 6u32 } else { 8u32 };
+    let fp_limit = 8u32;
+    let is_rv = arch == 3;
     let arity = module[row + 2];
-    let first_excess = if returns_via_sret(module, result_ty) { reg_limit - 1 } else { reg_limit };
-    if first_excess >= arity { return u32_pair(module[row], module[row + 1]); }
-    prove first_excess < arity;
     let sm = fn_span_param_mask(module, row);
     let limit = module[row + 13];
     var cursor = module[row + 12];
     var param_index = 0u32;
+    var gp = if returns_via_sret(module, result_ty) { 1u32 } else { 0u32 };
+    var fp = 0u32;
+    var vec = 0u32;
+    var param_counted = false;
     var nesting = 0u32;
     var excess_start = 0u32;
     var last_end = 0u32;
@@ -1673,15 +1719,31 @@ fn excess_parameter_span(module: Words, row: U32, reg_limit: U32, result_ty: U32
         let tok = scan_range(cursor, limit);
         let tag = token_tag(tok);
         if tag == 0 { break; }
-        let span_width = if (sm & (1u32 << param_index)) != 0 { 2u32 } else { 1u32 };
-        if param_index + span_width > first_excess && excess_start == 0 { excess_start = u32_low(tok); }
+        if !param_counted && param_index < arity {
+            let pty = repr_type(module, parameter_type(module, row, param_index));
+            let is_span = (param_index < 32 && (sm & (1u32 << param_index)) != 0) || pty == TY_STR_VIEW;
+            if is_span {
+                gp = gp + 2;
+            } else if vector_type(pty) {
+                if is_rv { vec = vec + 1; } else { fp = fp + 1; }
+            } else if float_type(pty) {
+                fp = fp + 1;
+            } else {
+                gp = gp + 1;
+            }
+            if excess_start == 0 && (gp > gp_limit || fp > fp_limit || (is_rv && vec > 16u32)) {
+                excess_start = u32_low(tok);
+            }
+            param_counted = true;
+        }
         if tag == 40 || tag == 91 || tag == 60 {
             nesting = nesting + 1;
         } else if tag == 41 || tag == 93 || tag == 62 {
             let width = if tag == 62 { u32_high(tok) - u32_low(tok) } else { 1u32 };
             nesting = if nesting >= width { nesting - width } else { 0u32 };
         } else if tag == 44 && nesting == 0 {
-            param_index = param_index + span_width;
+            param_index = param_index + 1;
+            param_counted = false;
             cursor = u32_high(tok);
             continue;
         }
@@ -2387,42 +2449,39 @@ fn declaration(first: U32, limit: U32, decls: Words, error_at: &U32, mode: U32, 
                 cur = u32_high(tok);
             }
             rhs_end = cur;
-        } else if token_tag(first_rhs) == '-' && u32_high(first_rhs) - u32_low(first_rhs) == 1 {
-            let num = scan_range(u32_high(first_rhs), limit);
-            if u32_low(num) == u32_high(num) {
-                decls[1] = DIAG_INVALID_CONST;
-                ref_set(error_at, u32_low(num));
-                return U32_MAX;
-            }
-            rhs_end = u32_high(num);
-        } else if layout_intrinsic_kind(u32_low(first_rhs), u32_high(first_rhs)) != 0 {
-            var cur = u32_high(first_rhs);
+        } else {
+            var cur = u32_low(first_rhs);
             var parens = 0u32;
-            var angles = 0u32;
-            var seen_paren = false;
+            var brackets = 0u32;
             while cur < limit {
                 let tok = scan_range(cur, limit);
                 if u32_low(tok) == u32_high(tok) { break; }
                 let tag = token_tag(tok);
-                cur = u32_high(tok);
-                if tag == 60 && u32_high(tok) - u32_low(tok) == 1 { angles = angles + 1; }
-                else if tag == 62 {
-                    let step = if u32_high(tok) - u32_low(tok) == 2 && source_byte(u32_low(tok) + 1) == '>' { 2u32 } else { 1u32 };
-                    angles = if angles >= step { angles - step } else { 0u32 };
-                } else if tag == 40 {
-                    parens = parens + 1;
-                    if angles == 0 { seen_paren = true; }
-                } else if tag == 41 {
+                if parens == 0 && brackets == 0 {
+                    if tag == 59 { break; }
+                    if cur != u32_low(first_rhs) && line_before(rhs_end, tok) { break; }
+                }
+                if tag == 40 { parens = parens + 1; }
+                else if tag == 41 {
                     if parens == 0 {
                         decls[1] = DIAG_INVALID_CONST;
                         ref_set(error_at, u32_low(tok));
                         return U32_MAX;
                     }
                     parens = parens - 1;
-                    if angles == 0 && parens == 0 && seen_paren { rhs_end = cur; break; }
+                } else if tag == 91 { brackets = brackets + 1; }
+                else if tag == 93 {
+                    if brackets == 0 {
+                        decls[1] = DIAG_INVALID_CONST;
+                        ref_set(error_at, u32_low(tok));
+                        return U32_MAX;
+                    }
+                    brackets = brackets - 1;
                 }
+                rhs_end = u32_high(tok);
+                cur = rhs_end;
             }
-            if !seen_paren || parens != 0 || angles != 0 {
+            if parens != 0 || brackets != 0 {
                 decls[1] = DIAG_INVALID_CONST;
                 ref_set(error_at, u32_low(first_rhs));
                 return U32_MAX;
@@ -4508,6 +4567,33 @@ fn record_distinct_ref_calls(tape: Words, module: Words) -> U32 {
     scan_distinct_ref_calls(tape, module, tape, true)
 }
 
+// Conservatively check whether nominal struct `container` equals or transitively contains
+// `target` (or any reference/enum/tuple field that could alias `target`).
+recursive fn shape_may_overlap_ty(module: Words, container: U32, target: U32, depth: U32) -> Bool {
+    if depth >= 8u32 { return true; }
+    let ceff = repr_type(module, container);
+    let teff = repr_type(module, target);
+    if ceff == teff { return true; }
+    if !nominal_type(ceff) || ceff < TY_NOMINAL_BASE { return true; }
+    let shape = ceff - TY_NOMINAL_BASE;
+    if module[shape + MOD_FN_KIND] != MOD_KIND_STRUCT { return true; }
+    let base = module[shape + 8];
+    let count = module[shape + 2];
+    var i = 0u32;
+    while i < count {
+        invariant i <= count;
+        decreases count - i;
+        let feff = repr_type(module, module[base + i * 4u32 + 2u32]);
+        if feff == teff { return true; }
+        if nominal_ref(feff) || element_reference(feff) { return true; }
+        if is_aggregate_repr(module, feff) && shape_may_overlap_ty(module, feff, teff, depth + 1u32) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
 fn ro_agg_sig_eligible(module: Words, fn_row: U32) -> Bool {
     let kind = module[fn_row + MOD_FN_KIND];
     if kind == MOD_KIND_EXTERN || (module[fn_row + MOD_FN_SIG_FLAGS] & MOD_FLAG_EXPOSED) != 0 {
@@ -4519,6 +4605,7 @@ fn ro_agg_sig_eligible(module: Words, fn_row: U32) -> Bool {
     var has_owned_arr = false;
     var has_non_arr_agg = false;
     var has_ref = false;
+    var has_nom_ref = false;
     var ord = 0u32;
     while ord < arity {
         let pty = parameter_type(module, fn_row, ord);
@@ -4531,11 +4618,37 @@ fn ro_agg_sig_eligible(module: Words, fn_row: U32) -> Bool {
             has_non_arr_agg = true;
             has_agg = true;
         }
-        if nominal_ref(eff) { return false; }
+        if nominal_ref(eff) { has_nom_ref = true; }
         if array_view(eff) || element_reference(eff) { has_ref = true; }
         ord = ord + 1;
     }
-    has_agg && !(has_owned_arr && (has_ref || has_non_arr_agg))
+    if !has_agg || (has_owned_arr && (has_ref || has_non_arr_agg || has_nom_ref)) { return false; }
+    if has_nom_ref {
+        // Allow zero-copy RO_AGG passing of nominal structs alongside disjoint `&OtherStruct`
+        // parameters when neither type equals or transitively contains the other.
+        var i = 0u32;
+        while i < arity {
+            let ieff = repr_type(module, parameter_type(module, fn_row, i));
+            if nominal_ref(ieff) {
+                let ref_ty = repr_type(module, nominal_ref_target(ieff));
+                if !nominal_type(ref_ty) { return false; }
+                var j = 0u32;
+                while j < arity {
+                    let jeff = repr_type(module, parameter_type(module, fn_row, j));
+                    if is_aggregate_repr(module, jeff) {
+                        if !nominal_type(jeff) { return false; }
+                        if shape_may_overlap_ty(module, ref_ty, jeff, 0u32) ||
+                            shape_may_overlap_ty(module, jeff, ref_ty, 0u32) {
+                            return false;
+                        }
+                    }
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    true
 }
 
 // Scan `tape` to check whether `fn_row` only reads its aggregate parameters.
@@ -6808,17 +6921,149 @@ fn propagate_frame_summaries(module: Words, routines: Words) -> Unit {
     }
 }
 
-fn parse_const_scalar_node(module: Words, first: U32, limit: U32, hint: U32, scratch: Words) -> U64 {
+fn const_int_bit_width(ty: U32) -> U32 {
+    returns(w => w == 8u32 || w == 16u32 || w == 32u32 || w == 64u32)
+    if ty == TY_U8 || ty == TY_I8 { return 8u32; }
+    if ty == TY_U16 || ty == TY_I16 { return 16u32; }
+    if is_wide(ty) { 64u32 } else { 32u32 }
+}
+
+fn const_binop_info(at: U32, stop: U32) -> U32 {
+    returns(r => r <= 0x0006_007Cu32)
+    if stop <= at { return 0u32; }
+    let len = stop - at;
+    let b0 = source_byte(at);
+    if len == 1u32 {
+        if b0 == '|' { return (1u32 << 16u32) | 124u32; }
+        if b0 == '^' { return (2u32 << 16u32) | 94u32; }
+        if b0 == '&' { return (3u32 << 16u32) | 38u32; }
+        if b0 == '+' { return (5u32 << 16u32) | 43u32; }
+        if b0 == '-' { return (5u32 << 16u32) | 45u32; }
+        if b0 == '*' { return (6u32 << 16u32) | 42u32; }
+        if b0 == '/' { return (6u32 << 16u32) | 47u32; }
+        if b0 == '%' { return (6u32 << 16u32) | 37u32; }
+        return 0u32;
+    }
+    if len == 2u32 {
+        let b1 = source_byte(at + 1u32);
+        if b0 == '<' && b1 == '<' { return (4u32 << 16u32) | 60u32; }
+        if b0 == '>' && b1 == '>' { return (4u32 << 16u32) | 62u32; }
+    }
+    0u32
+}
+
+fn const_sext_i64(ty: U32, bits: U64) -> I64 {
+    if is_wide(ty) { return reinterpret::<I64>(bits); }
+    let lo = bits & 0xFFFF_FFFFu64;
+    prove lo <= 0xFFFF_FFFFu64;
+    let raw = if (lo & 0x8000_0000u64) != 0u64 {
+        lo | 0xFFFF_FFFF_0000_0000u64
+    } else {
+        lo
+    };
+    reinterpret::<I64>(raw)
+}
+
+fn const_eval_binary_ok(op: U32, ty: U32, left: U64, right: U64) -> Bool {
+    if op == 124u32 || op == 94u32 || op == 38u32 { return true; }
+    if op == 60u32 || op == 62u32 {
+        if is_signed(ty) && (right & sign_bit(ty)) != 0u64 { return false; }
+        let sh = right & storage_mask(ty);
+        let width = u32_pair(const_int_bit_width(ty), 0u32);
+        return sh < width;
+    }
+    if op == 47u32 || op == 37u32 {
+        if (right & storage_mask(ty)) == 0u64 { return false; }
+        if is_signed(ty) && left == div_min_bits(ty) && right == storage_mask(ty) { return false; }
+        return true;
+    }
+    if !is_signed(ty) {
+        let max_u = numeric_limit(ty, false);
+        if op == 43u32 { return right <= max_u && left <= max_u - right; }
+        if op == 45u32 { return left >= right; }
+        if op == 42u32 {
+            if right == 0u64 { return true; }
+            prove right > 0u64;
+            return left <= max_u / right;
+        }
+        return false;
+    }
+    let sl = const_sext_i64(ty, left);
+    let sr = const_sext_i64(ty, right);
+    let max_s = reinterpret::<I64>(numeric_limit(ty, false));
+    let min_s = if ty == TY_I8 { -128i64 }
+        else if ty == TY_I16 { -32768i64 }
+        else if !is_wide(ty) { -2147483648i64 }
+        else { reinterpret::<I64>(U64_SIGN_BIT) };
+    if !is_wide(ty) {
+        let res = if op == 43u32 { sl + sr } else if op == 45u32 { sl - sr } else { sl * sr };
+        return res >= min_s && res <= max_s;
+    }
+    if op == 43u32 {
+        if sr > 0i64 { return sl <= max_s - sr; }
+        if sr < 0i64 { return sl >= min_s - sr; }
+        return true;
+    }
+    if op == 45u32 {
+        if sr < 0i64 { return sl <= max_s + sr; }
+        if sr > 0i64 { return sl >= min_s + sr; }
+        return true;
+    }
+    if op == 42u32 {
+        if sl == 0i64 || sr == 0i64 { return true; }
+        let ax = if sl < 0i64 { 0u64 - left } else { left };
+        let ay = if sr < 0i64 { 0u64 - right } else { right };
+        if ay == 0u64 { return false; }
+        prove ay > 0u64;
+        let neg_res = (sl < 0i64) != (sr < 0i64);
+        let lim = if neg_res { U64_SIGN_BIT } else { U64_SIGN_BIT - 1u64 };
+        return ax <= lim / ay;
+    }
+    false
+}
+
+recursive fn parse_const_unary(module: Words, bounds: U64, hint: U32, scratch: Words, depth: U32) -> U64 {
+    let first = u32_low(bounds);
+    let limit = u32_high(bounds);
     let tok = scan_range(first, limit);
     let at = u32_low(tok);
     let stop = u32_high(tok);
+    if depth >= 64u32 { return expression_diagnostic(module, at, stop, DIAG_INVALID_CONST); }
     let head = range_tag(at, stop);
     let span = stop - at;
     if head == 45 && stop > at && span == 1 {
         prove head == 45u32 && stop > at && span == 1u32;
         let num = scan_range(stop, limit);
-        if !digit(range_tag(u32_low(num), u32_high(num))) { return expression_diagnostic(module, u32_low(num), u32_high(num), DIAG_INVALID_CONST); }
-        return integer_literal(module, scratch, u32_low(num), u32_high(num), hint, true);
+        if digit(range_tag(u32_low(num), u32_high(num))) {
+            return integer_literal(module, scratch, u32_low(num), u32_high(num), hint, true);
+        }
+        let sub = parse_const_unary(module, u32_pair(stop, limit), hint, scratch, depth + 1u32);
+        if u32_high(sub) == U32_MAX { return sub; }
+        let snode = u32_low(sub);
+        let sty = scratch[snode + 6];
+        let sbits = constant_bits_at(scratch, snode);
+        if !integer_type(sty) || !is_signed(sty) || sbits == div_min_bits(sty) {
+            return expression_diagnostic(module, at, u32_high(sub), DIAG_INVALID_CONST);
+        }
+        return u32_pair(constant_node(scratch, sty, wrap_int_value(sty, 0u64 - sbits)), u32_high(sub));
+    }
+    if head == '~' && stop > at && span == 1 {
+        let sub = parse_const_unary(module, u32_pair(stop, limit), hint, scratch, depth + 1u32);
+        if u32_high(sub) == U32_MAX { return sub; }
+        let snode = u32_low(sub);
+        let sty = scratch[snode + 6];
+        if !integer_type(sty) {
+            return expression_diagnostic(module, at, u32_high(sub), DIAG_INVALID_CONST);
+        }
+        let sbits = constant_bits_at(scratch, snode);
+        return u32_pair(constant_node(scratch, sty, wrap_int_value(sty, sbits ^ U64_MAX)), u32_high(sub));
+    }
+    if head == '(' && stop > at && span == 1 {
+        let inner = parse_const_expr(module, u32_pair(stop, limit), hint, scratch, u32_pair(1u32, depth + 1u32));
+        if u32_high(inner) == U32_MAX { return inner; }
+        let close = scan_range(u32_high(inner), limit);
+        if token_tag(close) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_INIT); }
+        return u32_pair(u32_low(inner), u32_high(close));
     }
     if digit(head) { return integer_literal(module, scratch, at, stop, hint, false); }
     if head == 39 {
@@ -6837,10 +7082,74 @@ fn parse_const_scalar_node(module: Words, first: U32, limit: U32, hint: U32, scr
     if lay_kind != 0 {
         return layout_intrinsic_call(u32_pair(stop, limit), lay_kind, module, 0, scratch);
     }
+    if name_token(tok) {
+        let entry = module[find_symbol(module, at, stop)];
+        if entry != 0 && module[entry + MOD_FN_KIND] == MOD_KIND_CONST {
+            let status = resolve_const_depth(module, entry, depth + 1u32);
+            if status != 0 { return u32_pair(status - 1u32, U32_MAX); }
+            let cty = module[entry + MOD_FN_RETURN_TYPE];
+            if rodata_sequence(cty) {
+                return expression_diagnostic(module, at, stop, DIAG_INVALID_CONST);
+            }
+            let cbits = u32_pair(module[entry + MOD_FN_FOLD_LO], module[entry + MOD_FN_CALLS_HEAD]);
+            return u32_pair(constant_node(scratch, cty, cbits), stop);
+        }
+        if exists_local_symbol_elsewhere(module, at, stop) {
+            return expression_diagnostic(module, at, stop, DIAG_LOCAL_OTHER_FILE);
+        }
+    }
     expression_diagnostic(module, at, stop, DIAG_INVALID_CONST)
 }
 
-fn resolve_const_array(module: Words, row: U32, expected: U32, scratch: Words) -> U32 {
+recursive fn parse_const_expr(module: Words, bounds: U64, hint: U32, scratch: Words, prec_depth: U64) -> U64 {
+    let min_prec = u32_low(prec_depth);
+    let depth = u32_high(prec_depth);
+    let first = u32_low(bounds);
+    let limit = u32_high(bounds);
+    if depth >= 64u32 { return expression_diagnostic(module, first, limit, DIAG_INVALID_CONST); }
+    prove depth < 64u32;
+    var lhs = parse_const_unary(module, bounds, hint, scratch, depth);
+    if u32_high(lhs) == U32_MAX { return lhs; }
+    while true {
+        let cursor = u32_high(lhs);
+        let op_tok = scan_range(cursor, limit);
+        let op_at = u32_low(op_tok);
+        let op_stop = u32_high(op_tok);
+        let info = const_binop_info(op_at, op_stop);
+        let prec = info >> 16u32;
+        if prec < min_prec || prec == 0u32 { break; }
+        let op = info & 0xFFFFu32;
+        let lnode = u32_low(lhs);
+        let lty = scratch[lnode + 6];
+        if !integer_type(lty) {
+            return expression_diagnostic(module, op_at, op_stop, DIAG_INVALID_CONST);
+        }
+        let lbits = constant_bits_at(scratch, lnode);
+        let rhs = parse_const_expr(module, u32_pair(op_stop, limit), lty, scratch, u32_pair(prec + 1u32, depth + 1u32));
+        if u32_high(rhs) == U32_MAX { return rhs; }
+        let rnode = u32_low(rhs);
+        let rty = scratch[rnode + 6];
+        if rty != lty {
+            record_type_mismatch_diag(module, u32_high(rhs), DIAG_INVALID_CONST, lty, rty);
+            return expression_error(op_at);
+        }
+        let rbits = constant_bits_at(scratch, rnode);
+        if !const_eval_binary_ok(op, lty, lbits, rbits) {
+            return expression_diagnostic(module, op_at, u32_high(rhs), DIAG_INVALID_CONST);
+        }
+        let folded = fold_typed(op, lty, lbits, rbits);
+        lhs = u32_pair(constant_node(scratch, lty, folded), u32_high(rhs));
+    }
+    lhs
+}
+
+recursive fn parse_const_scalar_node(module: Words, first: U32, limit: U32, hint: U32, scratch: Words) -> U64 {
+    let bounds = u32_pair(first, limit);
+    prove u32_low(bounds) == first && u32_high(bounds) == limit;
+    parse_const_expr(module, bounds, hint, scratch, u32_pair(1u32, 0u32))
+}
+
+recursive fn resolve_const_array(module: Words, row: U32, expected: U32, scratch: Words, depth: U32) -> U32 {
     let start = module[row + 4];
     let limit = module[row + 5];
     let open = scan_range(start, limit);
@@ -6866,7 +7175,8 @@ fn resolve_const_array(module: Words, row: U32, expected: U32, scratch: Words) -
             hi_vals.push(stop);
             cursor = stop;
         } else {
-            let parsed = parse_const_scalar_node(module, cursor, limit, elem_ty, scratch);
+            scratch.truncate(7u32);
+            let parsed = parse_const_expr(module, u32_pair(cursor, limit), elem_ty, scratch, u32_pair(1u32, depth));
             if u32_high(parsed) == U32_MAX { return u32_low(parsed) + 1; }
             let node = u32_low(parsed);
             let actual_ty = scratch[node + 6];
@@ -6954,7 +7264,14 @@ fn resolve_const_array(module: Words, row: U32, expected: U32, scratch: Words) -
     0
 }
 
-fn resolve_const(module: Words, row: U32) -> U32 {
+recursive fn resolve_const_depth(module: Words, row: U32, depth: U32) -> U32 {
+    let state = module[row + MOD_FN_STATE];
+    if state == MOD_FN_STATE_CONST { return 0u32; }
+    if state == MOD_FN_STATE_EVALUATING || depth >= 64u32 {
+        record_module_diagnostic(module, module[row], module[row + 1], DIAG_INVALID_CONST);
+        return module[row] + 1;
+    }
+    module[row + MOD_FN_STATE] = MOD_FN_STATE_EVALUATING;
     var expected = 0u32;
     if module[row + MOD_FN_PARAMS_START] != 0 {
         let parsed = type_range(module[row + MOD_FN_PARAMS_START], module[row + MOD_FN_PARAMS_END], module, true, 0);
@@ -6987,13 +7304,13 @@ fn resolve_const(module: Words, row: U32) -> U32 {
         }
         module[row + 7] = u32_low(parsed);
         module[row + 18] = ty;
-        module[row + 6] = 2;
+        module[row + 6] = MOD_FN_STATE_CONST;
         return 0;
     }
     let scratch_buf: Array<U32> = [0, 0, 0, 0, 0, 0, 0];
     let scratch = &scratch_buf;
-    if head == 91 { return resolve_const_array(module, row, expected, scratch); }
-    let parsed = parse_const_scalar_node(module, start, limit, expected, scratch);
+    if head == 91 { return resolve_const_array(module, row, expected, scratch, depth); }
+    let parsed = parse_const_expr(module, u32_pair(start, limit), expected, scratch, u32_pair(1u32, depth));
     if u32_high(parsed) == U32_MAX { return u32_low(parsed) + 1; }
     let trailing = scan_range(u32_high(parsed), limit);
     if u32_low(trailing) != u32_high(trailing) {
@@ -7013,8 +7330,14 @@ fn resolve_const(module: Words, row: U32) -> U32 {
     module[row + 7] = u32_low(bits);
     module[row + 8] = u32_high(bits);
     module[row + 18] = ty;
-    module[row + 6] = 2;
+    module[row + 6] = MOD_FN_STATE_CONST;
     0
+}
+
+fn resolve_const(module: Words, row: U32) -> U32 {
+    let d = 0u32;
+    prove d < 64u32;
+    resolve_const_depth(module, row, d)
 }
 
 fn static_write_scalar_le(bytes_out: Words, off: U32, bits: U64, sz: U32) -> Unit {

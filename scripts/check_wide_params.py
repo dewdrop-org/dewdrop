@@ -222,7 +222,118 @@ pub fn main() -> U32 {
             if run_rc is not None:
                 assert run_rc == 42, f"float10 {arch} returned {run_rc}, expected 42"
 
-        # 5. wasm32-js: 32 params + mixed struct return -> NO spill warning, wasm-validate + Node execution
+        # 5. Per-register-class (GP vs FP) zero-warning checks + small-struct RO_AGG alongside &State
+        mixed_fit_x86 = """
+fn fit_6gp_8fp(
+    a: U32, b: U32, c: U32, d: U32, e: U32, f: U32,
+    x0: F64, x1: F64, x2: F64, x3: F64, x4: F64, x5: F64, x6: F64, x7: F64
+) -> U32 {
+    let g = a + b + c + d + e + f;
+    let s = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
+    if s == 36.0 { g } else { 0u32 }
+}
+
+pub fn main() -> U32 {
+    fit_6gp_8fp(1u32, 2u32, 3u32, 4u32, 5u32, 27u32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0)
+}
+"""
+        rc, err, run_rc = build_and_run_native(work, "fit_6gp_8fp", mixed_fit_x86, "x86_64")
+        assert rc == 0 and err == "", f"Expected 0 warnings for 6 GP + 8 FP on x86-64, got rc={rc} err={err!r}"
+        assert run_rc == 42, f"fit_6gp_8fp returned {run_rc}, expected 42"
+
+        fp9_x86 = """
+fn spill_9fp(
+    n: U32,
+    x0: F64, x1: F64, x2: F64, x3: F64, x4: F64, x5: F64, x6: F64, x7: F64, x8: F64
+) -> U32 {
+    if x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 == 45.0 { n } else { 0u32 }
+}
+
+pub fn main() -> U32 {
+    spill_9fp(42u32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0)
+}
+"""
+        rc, err, run_rc = build_and_run_native(work, "fp9_x86", fp9_x86, "x86_64")
+        assert rc == 0, f"fp9_x86 failed: {err}"
+        assert "Please consider using up to 8 parameters for this function" in err, (
+            f"Expected FP limit 8 warning for 1 GP + 9 FP on x86-64, got: {err!r}"
+        )
+        assert run_rc == 42, f"fp9_x86 returned {run_rc}, expected 42"
+
+        mixed_fit_8_8 = """
+fn fit_8gp_8fp(
+    a: U32, b: U32, c: U32, d: U32, e: U32, f: U32, g: U32, h: U32,
+    x0: F64, x1: F64, x2: F64, x3: F64, x4: F64, x5: F64, x6: F64, x7: F64
+) -> U32 {
+    let gs = a + b + c + d + e + f + g + h;
+    let fs = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
+    if fs == 36.0 { gs } else { 0u32 }
+}
+
+pub fn main() -> U32 {
+    fit_8gp_8fp(1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 14u32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0)
+}
+"""
+        for arch in ("aarch64", "riscv64"):
+            rc, err, run_rc = build_and_run_native(work, f"fit_8_8_{arch}", mixed_fit_8_8, arch)
+            assert rc == 0 and err == "", f"Expected 0 warnings for 8 GP + 8 FP on {arch}, got rc={rc} err={err!r}"
+            if run_rc is not None:
+                assert run_rc == 42, f"fit_8_8_{arch} returned {run_rc}, expected 42"
+
+        # Small-struct passing alongside disjoint `&State` (zero-copy RO_AGG) + same-type aliasing safety
+        small_struct_src = """
+struct Bounds {
+    mut lo: U32
+    hi: U32
+}
+
+struct State {
+    mut acc: U32
+    mut count: U32
+}
+
+recursive fn apply_bounds(b: Bounds, st: &State, reps: U32) -> Unit {
+    if reps == 0u32 { return; }
+    st.acc = st.acc + (b.hi - b.lo);
+    st.count = st.count + 1u32;
+    apply_bounds(b, st, reps - 1u32);
+}
+
+fn alias_same_type(b: Bounds, r: &Bounds) -> U32 {
+    r.lo = 99u32;
+    b.lo
+}
+
+pub fn main() -> U32 {
+    var st = State::{ acc: 0u32; count: 0u32 };
+    let b1 = Bounds::{ lo: 10u32; hi: 25u32 };
+    let b2 = Bounds::{ lo: 5u32; hi: 23u32 };
+    apply_bounds(b1, &st, 1u32);
+    apply_bounds(b2, &st, 1u32);
+    var aliased = Bounds::{ lo: 7u32; hi: 10u32 };
+    let orig = alias_same_type(aliased, &aliased);
+    // st.acc = 15 + 18 = 33, st.count = 2, orig = 7 -> 33 + 2 + 7 = 42
+    st.acc + st.count + orig
+}
+"""
+        rc, err, run_rc = build_and_run_native(work, "small_struct", small_struct_src, "x86_64")
+        assert rc == 0 and err == "", f"small_struct failed: rc={rc} err={err!r}"
+        assert run_rc == 42, f"small_struct returned {run_rc}, expected 42"
+        # Verify non-inlined apply_bounds received zero-copy RO_AGG (0 copy/region ops before its calls)
+        # while same-type alias_same_type preserved its defensive copy (1 object.copy/object.region).
+        ir_dump = subprocess.run(
+            [str(DEW_CLI), "dump", "ir", str(work / "small_struct.dew")],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        assert ir_dump.returncode == 0, f"dump ir failed: {ir_dump.stderr}"
+        main_ir = ir_dump.stdout.split("func main:")[1] if "func main:" in ir_dump.stdout else ir_dump.stdout
+        assert main_ir.count("call.direct apply_bounds") == 2, f"Expected 2 direct apply_bounds calls:\n{main_ir}"
+        copy_ops = main_ir.count("object.copy") + main_ir.count("object.region")
+        assert copy_ops == 1, f"Expected exactly 1 defensive copy (for aliased same-type call, 0 for disjoint apply_bounds), got {copy_ops}:\n{main_ir}"
+
+        # 6. wasm32-js: 32 params + mixed struct return -> NO spill warning, wasm-validate + Node execution
         wasm_src = (
             "struct Pair { first: U32; second: U32 }\n"
             + "pub fn sum32(" + ", ".join(f"p{i}: U32" for i in range(32)) + ") -> U32 {\n"
@@ -264,6 +375,8 @@ pub fn main() -> U32 {
             "const svc = createLanguageService(dew, (m, p) => { if (m === 'textDocument/publishDiagnostics') latest = p.diagnostics; });\n"
             "const mk = (n) => `fn f(${Array.from({length:n}, (_,i)=>`a${i}: U32`).join(', ')}) -> U32 { 0 }\\n`;\n"
             "svc.handleMessage({ method: 'textDocument/didOpen', params: { textDocument: { uri: 'untitled:p6.dew', version: 1, text: mk(6) } } });\n"
+            "assert.equal(latest.length, 0);\n"
+            "svc.handleMessage({ method: 'textDocument/didOpen', params: { textDocument: { uri: 'untitled:mix.dew', version: 1, text: 'fn f(a: U32, b: U32, c: U32, d: U32, x: F64, y: F64, z: F64) -> F64 { 0.0 }\\n' } } });\n"
             "assert.equal(latest.length, 0);\n"
             "svc.handleMessage({ method: 'textDocument/didOpen', params: { textDocument: { uri: 'untitled:p7.dew', version: 1, text: mk(7) } } });\n"
             "assert.ok(latest.some((d) => d.code === 'W001' && d.severity === 2 && d.message.includes('up to 6 parameters')));\n"
