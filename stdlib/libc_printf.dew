@@ -303,6 +303,20 @@ fn libc_sink_put(s: USize, ch: U8) -> Unit {
 fn libc_sink_repeat(s: USize, ch: U8, n: I32) -> Unit {
     if n <= 0i32 { return; }
     let lim = libc_u32_i32(n);
+    if unsafe { raw_read::<U32>(s + offsetof::<LibcFmtSink>("is_file")) } == 0u32 {
+        let cur = unsafe { raw_read::<USize>(s + offsetof::<LibcFmtSink>("count")) };
+        let buf = unsafe { raw_read::<USize>(s + offsetof::<LibcFmtSink>("buf")) };
+        let cap = unsafe { raw_read::<USize>(s + offsetof::<LibcFmtSink>("cap")) };
+        let lim_sz = usize_from_u32(lim);
+        if buf != 0usize && cap > 1usize && cur < cap - 1usize {
+            let avail = (cap - 1usize) - cur;
+            let fill = if lim_sz < avail { lim_sz } else { avail };
+            prove fill <= avail;
+            unsafe { raw_mem_set(buf + cur, ch, fill); }
+        }
+        unsafe { raw_write::<USize>(s + offsetof::<LibcFmtSink>("count"), cur + lim_sz); }
+        return;
+    }
     var i: U32 = 0u32;
     while i < lim {
         invariant i <= lim;
@@ -313,15 +327,16 @@ fn libc_sink_repeat(s: USize, ch: U8, n: I32) -> Unit {
 }
 
 fn libc_sink_emit_prefix(s: USize, pfx_packed: U32) -> Unit {
-    // Low byte: length (0..2); byte 1: char 0; byte 2: char 1.
+    // Low byte: length (0..3); byte 1: char 0; byte 2: char 1; byte 3: char 2.
     let n = pfx_packed & 255u32;
+    if n == 0u32 || n > 3u32 { return; }
+    prove n >= 1u32 && n <= 3u32;
     let b0 = (pfx_packed >> 8u32) & 255u32;
     let b1 = (pfx_packed >> 16u32) & 255u32;
-    prove n <= 255u32;
-    prove b0 <= 255u32;
-    prove b1 <= 255u32;
-    if n >= 1u32 { libc_sink_put(s, u8_from_u32_trunc(b0)); }
+    let b2 = (pfx_packed >> 24u32) & 255u32;
+    libc_sink_put(s, u8_from_u32_trunc(b0));
     if n >= 2u32 { libc_sink_put(s, u8_from_u32_trunc(b1)); }
+    if n >= 3u32 { libc_sink_put(s, u8_from_u32_trunc(b2)); }
 }
 
 fn libc_sink_emit_pad_buf(s: USize, pfx: U32, ptr: USize, len: I32, meta_flags: I32, width: I32) -> Unit {
@@ -536,6 +551,28 @@ local fn libc_fmt_norm10(v_in: F64, out_exp: USize) -> F64 {
     tmp
 }
 
+local fn libc_fmt_hex_exp_buf(exp2: I32, upper: Bool, out_ptr: USize) -> I32 {
+    unsafe { raw_write::<U8>(out_ptr, if upper { b'P' } else { b'p' }); }
+    var ae = exp2;
+    if ae < 0i32 {
+        unsafe { raw_write::<U8>(out_ptr + 1usize, b'-'); }
+        ae = 0i32 - ae;
+    } else {
+        unsafe { raw_write::<U8>(out_ptr + 1usize, b'+'); }
+    }
+    var out_n: I32 = 2i32;
+    var rev: [U8; 24] = zeroed;
+    var ek = libc_fmt_u64_rev(libc_u64_i32(ae), 10u64, false, addr_of_mut(rev));
+    while ek > 0i32 {
+        invariant ek >= 0i32;
+        decreases ek;
+        ek = ek - 1i32;
+        unsafe { raw_write::<U8>(out_ptr + libc_usize_i32(out_n), raw_read::<U8>(addr_of_mut(rev) + libc_usize_i32(ek))); }
+        out_n = out_n + 1i32;
+    }
+    out_n
+}
+
 local fn libc_fmt_exp_buf(exp10: I32, upper: Bool, out_ptr: USize) -> I32 {
     var out_n: I32 = 0i32;
     unsafe { raw_write::<U8>(out_ptr, if upper { b'E' } else { b'e' }); }
@@ -684,8 +721,8 @@ local fn libc_fmt_pow10_i32(n: I32) -> F64 {
 
 fn libc_fmt_float_buf(s: USize, val_in: F64, spec: U8, prec_in: I32, flags: I32, width: I32) -> Unit {
     // Direct-to-sink IEEE-754 float formatter supporting arbitrary precision, |x| >= 2^64 up to 1e308,
-    // and post-rounding exponent selection for %g/%G (zero heap/managed allocations).
-    let upper = spec == b'F' || spec == b'E' || spec == b'G';
+    // %a/%A hex floats, and post-rounding exponent selection for %g/%G (zero heap/managed allocations).
+    let upper = spec == b'F' || spec == b'E' || spec == b'G' || spec == b'A';
     var pfx: U32 = 0u32;
     let neg = (reinterpret::<U64>(val_in) & 0x8000_0000_0000_0000u64) != 0u64;
     if neg { pfx = 1u32 | (u32_from_u8(b'-') << 8u32); }
@@ -720,8 +757,79 @@ fn libc_fmt_float_buf(s: USize, val_in: F64, spec: U8, prec_in: I32, flags: I32,
     }
 
     let v = libc_f64_abs(val_in);
-    var prec = if prec_in < 0i32 { 6i32 } else { prec_in };
     let alt = (flags & 8i32) != 0i32;
+
+    // Hexadecimal floating-point (%a / %A, C99 7.19.6.1)
+    if spec == b'a' || spec == b'A' {
+        let xc = if upper { b'X' } else { b'x' };
+        let hex_pfx: U32 = if (pfx & 255u32) == 0u32 {
+            2u32 | (u32_from_u8(b'0') << 8u32) | (u32_from_u8(xc) << 16u32)
+        } else {
+            (pfx & 0x0000_FF00u32) | 3u32 | (u32_from_u8(b'0') << 16u32) | (u32_from_u8(xc) << 24u32)
+        };
+        let abits = reinterpret::<U64>(v);
+        let raw_exp = u32_low((abits >> 52u64) & 0x7FFu64);
+        let frac52 = abits & 0x000F_FFFF_FFFF_FFFFu64;
+        var e2: I32 = 0i32;
+        var lead_ch: U8 = b'0';
+        var flen: I32 = 0i32;
+        var frac_tz: I32 = 0i32;
+        if raw_exp == 0u32 && frac52 == 0u64 {
+            if prec_in > 0i32 { frac_tz = prec_in; }
+        } else {
+            let lead: U64 = if raw_exp == 0u32 { 0u64 } else { 1u64 };
+            e2 = if raw_exp == 0u32 { -1022i32 } else { libc_i32_u32(raw_exp) - 1023i32 };
+            var sig: U64 = (lead << 52u64) | frac52;
+            if prec_in >= 0i32 && prec_in < 13i32 {
+                let drop_nib = libc_u32_i32(13i32 - prec_in);
+                let sh = u64_from_u32(drop_nib * 4u32);
+                let half = 1u64 << (sh - 1u64);
+                let mask = (1u64 << sh) - 1u64;
+                let rem = sig & mask;
+                var q = sig >> sh;
+                if rem > half || (rem == half && (q & 1u64) != 0u64) { q = q + 1u64; }
+                sig = q << sh;
+                if sig >= 0x0020_0000_0000_0000u64 {
+                    sig = 0x0010_0000_0000_0000u64;
+                    e2 = e2 + 1i32;
+                }
+            }
+            let lead_d = u32_low(sig >> 52u64);
+            lead_ch = u8_from_u32_trunc(48u32 + lead_d);
+            let rfrac = sig & 0x000F_FFFF_FFFF_FFFFu64;
+            var di: U32 = 0u32;
+            while di < 13u32 {
+                invariant di <= 13u32;
+                decreases 13u32 - di;
+                let nib = u32_low((rfrac >> u64_from_u32(48u32 - di * 4u32)) & 15u64);
+                let hc: U8 = if nib < 10u32 {
+                    u8_from_u32_trunc(48u32 + nib)
+                } else if upper {
+                    u8_from_u32_trunc(55u32 + nib)
+                } else {
+                    u8_from_u32_trunc(87u32 + nib)
+                };
+                unsafe { raw_write::<U8>(fptr + usize_from_u32(di), hc); }
+                di = di + 1u32;
+            }
+            if prec_in < 0i32 {
+                flen = libc_strip_trailing_zeros(fptr, 13i32);
+            } else if prec_in <= 13i32 {
+                flen = prec_in;
+            } else {
+                flen = 13i32;
+                frac_tz = prec_in - 13i32;
+            }
+        }
+        unsafe { raw_write::<U8>(iptr, lead_ch); }
+        let elen = libc_fmt_hex_exp_buf(e2, upper, eptr);
+        let has_dot = alt || flen > 0i32 || frac_tz > 0i32;
+        let fp = LibcFloatParts::{ s: s; pfx: hex_pfx; flags: flags; width: width; ibuf: iptr; ilen: 1i32; int_tz: 0i32; has_dot: has_dot; frac_lz: 0i32; fbuf: fptr; flen: flen; frac_tz: frac_tz; ebuf: eptr; elen: elen };
+        libc_fmt_emit_float_parts(&fp);
+        return;
+    }
+
+    var prec = if prec_in < 0i32 { 6i32 } else { prec_in };
     let is_g = spec == b'g' || spec == b'G';
     var use_exp = spec == b'e' || spec == b'E';
     var strip_zeros = false;
@@ -935,26 +1043,32 @@ fn libc_fmt_float_buf(s: USize, val_in: F64, spec: U8, prec_in: I32, flags: I32,
 }
 
 fn libc_va_read_signed(ap_ptr: USize, len_mod: I32) -> I64 {
-    let mod_bits = reinterpret::<U32>(len_mod) & 7u32;
-    prove mod_bits <= 7u32;
-    if len_mod == 4i32 || len_mod == 6i32 { unsafe { va_arg::<I64>(ap_ptr) } }
-    else if len_mod == 3i32 { i64_from_clong(unsafe { va_arg::<CLong>(ap_ptr) }) }
-    else if len_mod == 5i32 { i64_from_isize(unsafe { va_arg::<ISize>(ap_ptr) }) }
-    else if len_mod == 1i32 { i64_from_i8(i8_from_i32_trunc(unsafe { va_arg::<I32>(ap_ptr) })) }
-    else if len_mod == 2i32 { i64_from_i16(i16_from_i32_trunc(unsafe { va_arg::<I32>(ap_ptr) })) }
-    else { i64_from_i32(unsafe { va_arg::<I32>(ap_ptr) }) }
+    requires len_mod >= 0i32 && len_mod <= 6i32
+    if len_mod == 4i32 || len_mod == 6i32 { return unsafe { va_arg::<I64>(ap_ptr) }; }
+    if len_mod == 3i32 { return i64_from_clong(unsafe { va_arg::<CLong>(ap_ptr) }); }
+    if len_mod == 5i32 { return i64_from_isize(unsafe { va_arg::<ISize>(ap_ptr) }); }
+    if len_mod == 1i32 {
+        let v = i64_from_i8(i8_from_i32_trunc(unsafe { va_arg::<I32>(ap_ptr) }));
+        prove v >= -128i64 && v <= 127i64;
+        return v;
+    }
+    if len_mod == 2i32 { return i64_from_i16(i16_from_i32_trunc(unsafe { va_arg::<I32>(ap_ptr) })); }
+    i64_from_i32(unsafe { va_arg::<I32>(ap_ptr) })
 }
 
 fn libc_va_read_unsigned(ap_ptr: USize, len_mod: I32, is_ptr: Bool) -> U64 {
-    let mod_bits = reinterpret::<U32>(len_mod) & 7u32;
-    prove mod_bits <= 7u32;
-    if is_ptr { u64_from_usize(unsafe { va_arg::<USize>(ap_ptr) }) }
-    else if len_mod == 4i32 || len_mod == 6i32 { unsafe { va_arg::<U64>(ap_ptr) } }
-    else if len_mod == 3i32 { u64_from_culong(unsafe { va_arg::<CULong>(ap_ptr) }) }
-    else if len_mod == 5i32 { u64_from_usize(unsafe { va_arg::<USize>(ap_ptr) }) }
-    else if len_mod == 1i32 { u64_from_u32(unsafe { va_arg::<U32>(ap_ptr) } & 255u32) }
-    else if len_mod == 2i32 { u64_from_u32(unsafe { va_arg::<U32>(ap_ptr) } & 65535u32) }
-    else { u64_from_u32(unsafe { va_arg::<U32>(ap_ptr) }) }
+    requires len_mod >= 0i32 && len_mod <= 6i32
+    if is_ptr { return u64_from_usize(unsafe { va_arg::<USize>(ap_ptr) }); }
+    if len_mod == 4i32 || len_mod == 6i32 { return unsafe { va_arg::<U64>(ap_ptr) }; }
+    if len_mod == 3i32 { return u64_from_culong(unsafe { va_arg::<CULong>(ap_ptr) }); }
+    if len_mod == 5i32 { return u64_from_usize(unsafe { va_arg::<USize>(ap_ptr) }); }
+    if len_mod == 1i32 {
+        let v = u64_from_u32(unsafe { va_arg::<U32>(ap_ptr) } & 255u32);
+        prove v <= 255u64;
+        return v;
+    }
+    if len_mod == 2i32 { return u64_from_u32(unsafe { va_arg::<U32>(ap_ptr) } & 65535u32); }
+    u64_from_u32(unsafe { va_arg::<U32>(ap_ptr) })
 }
 
 fn libc_format_core(s: USize, fmt: USize, ap_ptr: USize) -> I32 {
@@ -992,12 +1106,17 @@ fn libc_format_core(s: USize, fmt: USize, ap_ptr: USize) -> I32 {
         if unsafe { raw_read::<U8>(p) } == b'*' {
             p = p + 1usize;
             width = unsafe { va_arg::<I32>(ap_ptr) };
-            if width < 0i32 { flags = flags | 1i32; width = 0i32 - width; }
+            if width < 0i32 {
+                flags = flags | 1i32;
+                width = if width == -2147483648i32 { 2147483647i32 } else { 0i32 - width };
+            }
         } else {
             while true {
                 let wc = unsafe { raw_read::<U8>(p) };
                 if wc < b'0' || wc > b'9' { break; }
-                width = width * 10i32 + libc_i32_u8(wc - b'0');
+                let wd = libc_i32_u8(wc - b'0');
+                if width > (2147483647i32 - wd) / 10i32 { width = 2147483647i32; }
+                else { width = width * 10i32 + wd; }
                 p = p + 1usize;
             }
         }
@@ -1014,7 +1133,9 @@ fn libc_format_core(s: USize, fmt: USize, ap_ptr: USize) -> I32 {
                 while true {
                     let pc = unsafe { raw_read::<U8>(p) };
                     if pc < b'0' || pc > b'9' { break; }
-                    prec = prec * 10i32 + libc_i32_u8(pc - b'0');
+                    let pd = libc_i32_u8(pc - b'0');
+                    if prec > (2147483647i32 - pd) / 10i32 { prec = 2147483647i32; }
+                    else { prec = prec * 10i32 + pd; }
                     p = p + 1usize;
                 }
             }
@@ -1126,7 +1247,7 @@ fn libc_format_core(s: USize, fmt: USize, ap_ptr: USize) -> I32 {
         } else if spec == b'c' {
             var cb: U8 = libc_u8_i32(unsafe { va_arg::<I32>(ap_ptr) });
             libc_sink_emit_pad_buf(s, 0u32, addr_of_mut(cb), 1i32, flags & (0x7FFF_FFFFi32 ^ 16i32), width);
-        } else if spec == b'f' || spec == b'F' || spec == b'e' || spec == b'E' || spec == b'g' || spec == b'G' {
+        } else if spec == b'f' || spec == b'F' || spec == b'e' || spec == b'E' || spec == b'g' || spec == b'G' || spec == b'a' || spec == b'A' {
             let fv = unsafe { va_arg::<F64>(ap_ptr) };
             libc_fmt_float_buf(s, fv, spec, prec, flags, width);
         } else if spec == b'n' {

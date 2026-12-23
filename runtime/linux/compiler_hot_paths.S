@@ -294,37 +294,33 @@ fast_entry ds_compiler_unalias
     mov %esi, %eax
     cmp %ecx, %eax
     jae .Lslow_ds_compiler_unalias
+    cmp $1, %eax
+    jbe .Luna_done
+    mov %eax, %r9d
+    imul $TAPE_DIV7_MAGIC, %r9, %r9
+    shr $32, %r9
+    imul $7, %r9d, %r9d
+    cmp %eax, %r9d
+    jne .Lslow_ds_compiler_unalias
     mov (%r8,%rax,4), %edx
     cmp $3, %edx
     je .Luna_enter_loop
     cmp $51, %edx
     je .Luna_enter_loop
     cmp $4, %edx
-    je .Luna_call
+    je .Luna_enter_loop
     ret
 .Luna_enter_loop:
     mov %ecx, %r11d
 .Luna_loop:
-    cmp $1, %eax
-    jbe .Luna_done
-    sub $1, %r11d
-    jb .Lslow_ds_compiler_unalias
-    lea 1(%rax), %r9d
-    cmp %ecx, %r9d
-    jae .Lslow_ds_compiler_unalias
-    mov 4(%r8,%rax,4), %eax
-    cmp %ecx, %eax
-    jae .Lslow_ds_compiler_unalias
-    mov (%r8,%rax,4), %edx
     cmp $3, %edx
-    je .Luna_loop
+    je .Luna_alias
     cmp $51, %edx
-    je .Luna_loop
+    je .Luna_alias
     cmp $4, %edx
     jne .Luna_done
-.Luna_call:
-    lea 6(%rax), %r9d
-    cmp %ecx, %r9d
+    lea 6(%rax), %r9
+    cmp %rcx, %r9
     jae .Lslow_ds_compiler_unalias
     mov 20(%r8,%rax,4), %edx
     test %edx, %edx
@@ -333,8 +329,31 @@ fast_entry ds_compiler_unalias
     sub $32, %r9d
     cmp $16, %r9d
     jbe .Luna_done
+    sub $1, %r11d
+    jb .Lslow_ds_compiler_unalias
     and $0x7fffffff, %edx
     mov %edx, %eax
+    jmp .Luna_next
+.Luna_alias:
+    sub $1, %r11d
+    jb .Lslow_ds_compiler_unalias
+    lea 1(%rax), %r9
+    cmp %rcx, %r9
+    jae .Lslow_ds_compiler_unalias
+    mov 4(%r8,%rax,4), %eax
+.Luna_next:
+    cmp %ecx, %eax
+    jae .Lslow_ds_compiler_unalias
+    cmp $1, %eax
+    jbe .Luna_done
+    mov %eax, %r9d
+    imul $TAPE_DIV7_MAGIC, %r9, %r9
+    shr $32, %r9
+    imul $7, %r9d, %r9d
+    cmp %eax, %r9d
+    jne .Lslow_ds_compiler_unalias
+    mov (%r8,%rax,4), %edx
+    jmp .Luna_loop
 .Luna_done:
     ret
 slow_tail ds_compiler_unalias
@@ -350,15 +369,11 @@ fast_entry ds_compiler_clean_tape
     mov %ecx, %eax
     imul $TAPE_DIV7_MAGIC, %rax, %rax
     shr $32, %rax
-    lea (%rax,%rax,8), %r9d
-    sub %eax, %r9d
-    sub %eax, %r9d
-    cmp %ecx, %r9d
+    imul $7, %eax, %eax
+    cmp %ecx, %eax
     jne .Lslow_ds_compiler_clean_tape
     mov 16(%r10), %r8             /* base */
     lea (%r8,%rcx,4), %r9         /* stop = base + end*4 */
-    mov 24(%r8), %r11d
-    and $1, %r11d                 /* has_ctrl */
     xor %edx, %edx                /* has_edge_move = 0 */
     lea 28(%r8), %rax             /* ptr = base + 28 */
     cmp %r9, %rax
@@ -372,8 +387,8 @@ fast_entry ds_compiler_clean_tape
     je .Lclean_tomb
     cmp $3, %esi
     je .Lclean_alias
-    test %r11d, %r11d
-    jz .Lclean_next
+    cmp $23, %esi
+    jb .Lclean_next
     cmp $36, %esi
     je .Lclean_has_mv
     cmp $23, %esi
@@ -393,14 +408,26 @@ fast_entry ds_compiler_clean_tape
     jne .Lclean_mv_next
     mov 16(%rax), %esi            /* edge */
     mov 24(%rax), %r10d           /* phi */
-    test %esi, %esi
-    jz .Lclean_mv_zero
-    test %r10d, %r10d
-    jz .Lclean_mv_zero
+    cmp $7, %esi
+    jb .Lclean_mv_zero
+    cmp $7, %r10d
+    jb .Lclean_mv_zero
     cmp %ecx, %esi
     jae .Lclean_mv_zero
     cmp %ecx, %r10d
     jae .Lclean_mv_zero
+    mov %esi, %r11d
+    imul $TAPE_DIV7_MAGIC, %r11, %r11
+    shr $32, %r11
+    imul $7, %r11d, %r11d
+    cmp %esi, %r11d
+    jne .Lclean_mv_zero
+    mov %r10d, %r11d
+    imul $TAPE_DIV7_MAGIC, %r11, %r11
+    shr $32, %r11
+    imul $7, %r11d, %r11d
+    cmp %r10d, %r11d
+    jne .Lclean_mv_zero
     cmpl $23, (%r8,%rsi,4)
     jne .Lclean_mv_zero
     cmpl $38, (%r8,%r10,4)
@@ -443,19 +470,41 @@ fast_entry ds_compiler_clean_tape
     test %r12d, %r12d
     jz .Lclean_edge_abort
     dec %r12d
+    cmp $7, %esi
+    jb .Lclean_edge_abort
     cmp %ecx, %esi
     jae .Lclean_edge_abort
     mov %ecx, %r10d
     sub %esi, %r10d
     cmp $6, %r10d
     jbe .Lclean_edge_abort
+    mov %esi, %r11d
+    imul $TAPE_DIV7_MAGIC, %r11, %r11
+    shr $32, %r11
+    imul $7, %r11d, %r11d
+    cmp %esi, %r11d
+    jne .Lclean_edge_abort
     lea (%r8,%rsi,4), %r10        /* mptr */
+    mov (%r10), %r11d
+    cmp $36, %r11d
+    je .Lclean_edge_is_mv
+    cmp $27, %r11d
+    jne .Lclean_edge_abort
+    mov 8(%r10), %r11d
+    jmp .Lclean_edge_skip
+.Lclean_edge_is_mv:
     mov 24(%r10), %edi            /* phi */
     cmp %ecx, %edi
     jae .Lclean_edge_abort
-    mov 8(%r10), %edi             /* next */
-    push %rdi
-    mov 24(%r10), %edi            /* phi */
+    mov %edi, %r11d
+    imul $TAPE_DIV7_MAGIC, %r11, %r11
+    shr $32, %r11
+    imul $7, %r11d, %r11d
+    cmp %edi, %r11d
+    jne .Lclean_edge_abort
+    mov 8(%r10), %r11d            /* next */
+    cmp $7, %edi
+    jb .Lclean_edge_skip
     cmpl $38, (%r8,%rdi,4)
     jne .Lclean_edge_skip
     movl $0, 8(%r10)
@@ -469,7 +518,7 @@ fast_entry ds_compiler_clean_tape
 .Lclean_edge_tail:
     mov %esi, %ebp
 .Lclean_edge_skip:
-    pop %rsi
+    mov %r11d, %esi
     test %esi, %esi
     jnz .Lclean_edge_walk
     mov %ebx, 12(%rax)
@@ -501,19 +550,41 @@ fast_entry ds_compiler_clean_tape
     test %r12d, %r12d
     jz .Lclean_mphi_abort
     dec %r12d
+    cmp $7, %esi
+    jb .Lclean_mphi_abort
     cmp %ecx, %esi
     jae .Lclean_mphi_abort
     mov %ecx, %r10d
     sub %esi, %r10d
     cmp $6, %r10d
     jbe .Lclean_mphi_abort
+    mov %esi, %r11d
+    imul $TAPE_DIV7_MAGIC, %r11, %r11
+    shr $32, %r11
+    imul $7, %r11d, %r11d
+    cmp %esi, %r11d
+    jne .Lclean_mphi_abort
     lea (%r8,%rsi,4), %r10        /* mptr */
+    mov (%r10), %r11d
+    cmp $36, %r11d
+    je .Lclean_mphi_is_mv
+    cmp $27, %r11d
+    jne .Lclean_mphi_abort
+    mov 20(%r10), %r11d
+    jmp .Lclean_mphi_skip
+.Lclean_mphi_is_mv:
     mov 16(%r10), %edi            /* edge */
     cmp %ecx, %edi
     jae .Lclean_mphi_abort
-    mov 20(%r10), %edi            /* next */
-    push %rdi
-    mov 16(%r10), %edi            /* edge */
+    mov %edi, %r11d
+    imul $TAPE_DIV7_MAGIC, %r11, %r11
+    shr $32, %r11
+    imul $7, %r11d, %r11d
+    cmp %edi, %r11d
+    jne .Lclean_mphi_abort
+    mov 20(%r10), %r11d           /* next */
+    cmp $7, %edi
+    jb .Lclean_mphi_skip
     cmpl $23, (%r8,%rdi,4)
     jne .Lclean_mphi_skip
     movl $0, 20(%r10)
@@ -526,7 +597,7 @@ fast_entry ds_compiler_clean_tape
 .Lclean_mphi_tail:
     mov %esi, %ebp
 .Lclean_mphi_skip:
-    pop %rsi
+    mov %r11d, %esi
     test %esi, %esi
     jnz .Lclean_mphi_walk
     mov %ebx, 4(%rax)

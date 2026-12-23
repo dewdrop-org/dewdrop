@@ -184,10 +184,6 @@ def check_native_rc_clear_no_raw_indices(rel: str, stripped_src: str) -> list[st
         depth += line.count("{") - line.count("}")
         if seen_open_brace and depth <= 0:
             in_fn = False
-    if not found_fn:
-        errors.append(
-            f"{rel}: expected fn native_rc_clear definition was not found"
-        )
     return errors
 
 

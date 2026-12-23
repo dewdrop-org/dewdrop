@@ -58,6 +58,8 @@ local const TOML_TBL_INLINE: U32 = 512u32;   // 1 << 9
 local const TOML_TBL_DOTTED: U32 = 1024u32;  // 1 << 10
 local const TOML_ARR_AOT: U32 = 2048u32;     // 1 << 11
 local const TOML_TBL_HAS_DOTTED: U32 = 4096u32; // 1 << 12
+local const TOML_TBL_INDEXED: U32 = 8192u32;    // 1 << 13
+local const TOML_HASH_THRESHOLD: U32 = 16u32;
 
 local const TOML_MAX_DEPTH: U32 = 128u32;
 
@@ -895,15 +897,236 @@ local fn toml_decode_key_into(src: &Array<U8>, flags: U32, s: U32, e: U32, out: 
 // Table Lookup & Dotted-Key Resolution Helpers
 // ============================================================================
 
-local fn toml_table_find_decoded(
+local fn toml_mix32(v: U32) -> U32 {
+    var x = v;
+    let hi1 = x >> 16u32;
+    prove hi1 <= 65535u32;
+    x = (x ^ hi1) * 0x85ebca6bu32;
+    let hi2 = x >> 13u32;
+    prove hi2 <= 524287u32;
+    x = (x ^ hi2) * 0xc2b2ae35u32;
+    x ^ (x >> 16u32)
+}
+
+local fn toml_hash_table_slice(tbl_id: U32, buf: &Array<U8>, start: U32, end: U32) -> U32 {
+    var h = 2166136261u32 ^ toml_mix32(tbl_id + 1u32);
+    if start >= end || end > buf.length { return toml_mix32(h); }
+    var i = start;
+    while i < end {
+        invariant i <= end
+        decreases end - i
+        h = (h ^ u32_from_u8(buf[i])) * 16777619u32;
+        i = i + 1u32;
+    }
+    toml_mix32(h)
+}
+
+local fn toml_table_hash_if_indexed(doc: &Array<U32>, tbl_id: U32, key_bytes: &Array<U8>) -> U32 {
+    let tbase = TOML_HDR_WORDS + tbl_id * TOML_NODE_WORDS;
+    let bit = doc[tbase] & TOML_TBL_INDEXED;
+    if bit == TOML_TBL_INDEXED {
+        prove bit > 0u32 && bit <= TOML_TBL_INDEXED;
+        toml_hash_table_slice(tbl_id, key_bytes, 0u32, key_bytes.length)
+    } else {
+        0u32
+    }
+}
+
+// Parse-time open-addressed hash table layout in kidx:
+//   [cap, count, k_id_0, hash_0, k_id_1, hash_1, ...]
+local fn toml_kidx_insert_raw(kidx: &Array<U32>, k_id: U32, h32: U32) -> Unit {
+    if kidx.length < 2u32 { return; }
+    let cap = kidx[0u32];
+    if cap == 0u32 || (cap & (cap - 1u32)) != 0u32 { return; }
+    if cap > 0x08000000u32 { return; }
+    if kidx.length < 2u32 + cap * 2u32 { return; }
+    let mask = cap - 1u32;
+    var slot = h32 & mask;
+    var probes = 0u32;
+    while probes < cap {
+        invariant probes <= cap
+        decreases cap - probes
+        let off = 2u32 + slot * 2u32;
+        if kidx[off] == TOML_NONE {
+            kidx[off] = k_id;
+            kidx[off + 1u32] = h32;
+            kidx[1u32] = kidx[1u32] + 1u32;
+            return;
+        }
+        slot = (slot + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+}
+
+local fn toml_kidx_ensure_space(kidx: &Array<U32>) -> Bool {
+    if kidx.length >= 2u32 {
+        let cap = kidx[0u32];
+        let count = kidx[1u32];
+        if cap > 0u32 && cap <= 0x08000000u32 && (cap & (cap - 1u32)) == 0u32 && count < cap && (count + 1u32) <= (cap >> 1u32) && kidx.length >= 2u32 + cap * 2u32 {
+            return true;
+        }
+    }
+    let old_cap = if kidx.length >= 2u32 { kidx[0u32] } else { 0u32 };
+    if old_cap >= 0x04000000u32 { return false; }
+    prove old_cap < 0x04000000u32;
+    let new_cap = if old_cap < 32u32 { 64u32 } else { old_cap * 2u32 };
+    let saved: Array<U32> = [];
+    if old_cap > 0u32 && kidx.length >= 2u32 + old_cap * 2u32 {
+        let old_count = kidx[1u32];
+        if old_count <= 0x04000000u32 {
+            let _ = toml_rt_reserve_u32(&saved, old_count * 2u32);
+        }
+        var s = 0u32;
+        while s < old_cap {
+            invariant s <= old_cap
+            decreases old_cap - s
+            let off = 2u32 + s * 2u32;
+            let kid = kidx[off];
+            if kid != TOML_NONE {
+                saved.push(kid);
+                saved.push(kidx[off + 1u32]);
+            }
+            s = s + 1u32;
+        }
+    }
+    let _ = toml_rt_truncate_u32(kidx, 0u32);
+    let _ = toml_rt_reserve_u32(kidx, 2u32 + new_cap * 2u32);
+    kidx.push(new_cap);
+    kidx.push(0u32);
+    var fill = 0u32;
+    while fill < new_cap {
+        invariant fill <= new_cap
+        decreases new_cap - fill
+        kidx.push(TOML_NONE);
+        kidx.push(0u32);
+        fill = fill + 1u32;
+    }
+    let n_saved = saved.length / 2u32;
+    var i = 0u32;
+    while i < n_saved {
+        invariant i <= n_saved
+        decreases n_saved - i
+        toml_kidx_insert_raw(kidx, saved[i * 2u32], saved[i * 2u32 + 1u32]);
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn toml_table_index_key(
     src: &Array<U8>,
     doc: &Array<U32>,
-    tbl_id: U32,
+    kidx: &Array<U32>,
+    tbl_kid: U64,
+    khash: U32,
+    scratch: &Array<U8>,
+) -> Unit {
+    let tbl_id = u32_low(tbl_kid);
+    let kid = u32_high(tbl_kid);
+    let tbase = TOML_HDR_WORDS + tbl_id * TOML_NODE_WORDS;
+    let tflags = doc[tbase];
+    if (tflags & TOML_TBL_INDEXED) != 0u32 {
+        if !toml_kidx_ensure_space(kidx) {
+            doc[tbase] = tflags & (TOML_NONE ^ TOML_TBL_INDEXED);
+            return;
+        }
+        toml_kidx_insert_raw(kidx, kid, khash);
+        return;
+    }
+    if doc[tbase + 1u32] < TOML_HASH_THRESHOLD { return; }
+    var cur = doc[tbase + 4u32];
+    let limit = doc.length;
+    var steps = 0u32;
+    while cur != TOML_NONE && steps < limit {
+        invariant steps <= limit
+        decreases limit - steps
+        let kbase = TOML_HDR_WORDS + cur * TOML_NODE_WORDS;
+        let v_id = doc[kbase + 5u32];
+        if v_id == TOML_NONE { break; }
+        if !toml_kidx_ensure_space(kidx) {
+            return;
+        }
+        let kflags = doc[kbase];
+        let ks = doc[kbase + 1u32];
+        let ke = doc[kbase + 2u32];
+        let eh = if (kflags & TOML_FLAG_ESCAPED) == 0u32 {
+            toml_hash_table_slice(tbl_id, src, ks, ke)
+        } else {
+            let _ = toml_decode_key_into(src, kflags, ks, ke, scratch);
+            toml_hash_table_slice(tbl_id, scratch, 0u32, scratch.length)
+        };
+        toml_kidx_insert_raw(kidx, cur, eh);
+        cur = doc[TOML_HDR_WORDS + v_id * TOML_NODE_WORDS + 5u32];
+        steps = steps + 1u32;
+    }
+    doc[tbase] = tflags | TOML_TBL_INDEXED;
+}
+
+local fn toml_key_node_matches(
+    src: &Array<U8>,
+    doc: &Array<U32>,
+    k_id: U32,
     key_bytes: &Array<U8>,
     scratch: &Array<U8>,
 ) -> U32 {
-    let tbase = TOML_HDR_WORDS + tbl_id * TOML_NODE_WORDS;
+    let kbase = TOML_HDR_WORDS + k_id * TOML_NODE_WORDS;
+    let v_id = doc[kbase + 5u32];
+    if v_id == TOML_NONE { return TOML_NONE; }
+    let kflags = doc[kbase];
+    let kesc = (kflags & TOML_FLAG_ESCAPED) != 0u32;
+    let ks = doc[kbase + 1u32];
+    let ke = doc[kbase + 2u32];
     let klen = key_bytes.length;
+    if !kesc {
+        if ke >= ks {
+            prove ks <= ke;
+            if ke - ks == klen && toml_rt_equal(src, ks, key_bytes, 0u32, klen) {
+                return v_id;
+            }
+        }
+    } else {
+        if toml_decode_key_into(src, kflags, ks, ke, scratch) && scratch.length == klen && toml_rt_equal(scratch, 0u32, key_bytes, 0u32, klen) {
+            return v_id;
+        }
+    }
+    TOML_NONE
+}
+
+local fn toml_table_find_decoded(
+    src: &Array<U8>,
+    doc: &Array<U32>,
+    kidx: &Array<U32>,
+    tbl_hash: U64,
+    key_bytes: &Array<U8>,
+    scratch: &Array<U8>,
+) -> U32 {
+    let tbl_id = u32_low(tbl_hash);
+    let khash = u32_high(tbl_hash);
+    let tbase = TOML_HDR_WORDS + tbl_id * TOML_NODE_WORDS;
+    if (doc[tbase] & TOML_TBL_INDEXED) != 0u32 && kidx.length >= 2u32 {
+        let cap = kidx[0u32];
+        if cap > 0u32 && cap <= 0x08000000u32 && (cap & (cap - 1u32)) == 0u32 && kidx.length >= 2u32 + cap * 2u32 {
+            let mask = cap - 1u32;
+            var slot = khash & mask;
+            var probes = 0u32;
+            while probes < cap {
+                invariant probes <= cap
+                decreases cap - probes
+                let off = 2u32 + slot * 2u32;
+                let k_id = kidx[off];
+                if k_id == TOML_NONE { return TOML_NONE; }
+                if kidx[off + 1u32] == khash {
+                    let kbase = TOML_HDR_WORDS + k_id * TOML_NODE_WORDS;
+                    if doc[kbase + 3u32] == tbl_id {
+                        let hit = toml_key_node_matches(src, doc, k_id, key_bytes, scratch);
+                        if hit != TOML_NONE { return hit; }
+                    }
+                }
+                slot = (slot + 1u32) & mask;
+                probes = probes + 1u32;
+            }
+            return TOML_NONE;
+        }
+    }
     var k_id = doc[tbase + 4u32];
     let limit = doc.length;
     var steps = 0u32;
@@ -913,19 +1136,8 @@ local fn toml_table_find_decoded(
         let kbase = TOML_HDR_WORDS + k_id * TOML_NODE_WORDS;
         let v_id = doc[kbase + 5u32];
         if v_id == TOML_NONE { break; }
-        let kflags = doc[kbase];
-        let kesc = (kflags & TOML_FLAG_ESCAPED) != 0u32;
-        let ks = doc[kbase + 1u32];
-        let ke = doc[kbase + 2u32];
-        if !kesc {
-            if ke - ks == klen && toml_rt_equal(src, ks, key_bytes, 0u32, klen) {
-                return v_id;
-            }
-        } else {
-            if toml_decode_key_into(src, kflags, ks, ke, scratch) && scratch.length == klen && toml_rt_equal(scratch, 0u32, key_bytes, 0u32, klen) {
-                return v_id;
-            }
-        }
+        let hit = toml_key_node_matches(src, doc, k_id, key_bytes, scratch);
+        if hit != TOML_NONE { return hit; }
         k_id = doc[TOML_HDR_WORDS + v_id * TOML_NODE_WORDS + 5u32];
         steps = steps + 1u32;
     }
@@ -1011,16 +1223,17 @@ local fn toml_parse_key_path(
 local fn toml_resolve_parent_table(
     src: &Array<U8>,
     doc: &Array<U32>,
+    kidx: &Array<U32>,
     segs: &Array<U32>,
     tbl_meta: U64,
     kbuf: &Array<U8>,
-    scratch: &Array<U8>,
 ) -> U32 {
     var tbl = u32_low(tbl_meta);
     let meta_hi = u32_high(tbl_meta);
     let seg_count = meta_hi >> 1u32;
     let for_dotted_key = (meta_hi & 1u32) != 0u32;
     if seg_count <= 1u32 { return tbl; }
+    let scratch: Array<U8> = [];
     let lim = seg_count - 1u32;
     var sidx = 0u32;
     while sidx < lim {
@@ -1030,13 +1243,15 @@ local fn toml_resolve_parent_table(
         let ss = segs[sidx * 3u32 + 1u32];
         let se = segs[sidx * 3u32 + 2u32];
         let _ = toml_decode_key_into(src, sf, ss, se, kbuf);
-        let found = toml_table_find_decoded(src, doc, tbl, kbuf, scratch);
+        let khash = toml_table_hash_if_indexed(doc, tbl, kbuf);
+        let found = toml_table_find_decoded(src, doc, kidx, u32_pair(tbl, khash), kbuf, &scratch);
         if found == TOML_NONE {
             let flags = if for_dotted_key { TOML_TABLE | TOML_TBL_DOTTED } else { TOML_TABLE };
             let kid = toml_add_node(doc, sf, ss, se);
             let ntbl = toml_add_container(doc, flags);
             toml_attach(doc, tbl, kid, false);
             toml_attach(doc, tbl, ntbl, true);
+            toml_table_index_key(src, doc, kidx, u32_pair(tbl, kid), khash, &scratch);
             tbl = ntbl;
         } else {
             let fbase = TOML_HDR_WORDS + found * TOML_NODE_WORDS;
@@ -1206,14 +1421,14 @@ local fn toml_parse_scalar(
 // Parses any TOML value (scalar, array, or inline table) iteratively and attaches it to parent_id.
 local fn toml_parse_value(
     src: &Array<U8>,
-    pos_inc: U64,
+    pos_parent: U64,
     doc: &Array<U32>,
-    parent_id: U32,
+    kidx: &Array<U32>,
     kbuf: &Array<U8>,
     scratch: &Array<U8>,
 ) -> U32 {
-    let pos = u32_low(pos_inc);
-    let inc_count = u32_high(pos_inc) != 0u32;
+    let pos = u32_low(pos_parent);
+    let parent_id = u32_high(pos_parent);
     let len = src.length;
     if pos >= len {
         let _ = toml_set_err(doc, TOML_ERR_SYNTAX, pos);
@@ -1222,7 +1437,7 @@ local fn toml_parse_value(
     prove pos < len;
     let b0 = src[pos];
     if b0 != b'[' && b0 != b'{' {
-        return toml_parse_scalar(src, pos_inc, doc, parent_id);
+        return toml_parse_scalar(src, u32_pair(pos, 1u32), doc, parent_id);
     }
     let isegs: Array<U32> = [];
 
@@ -1231,7 +1446,7 @@ local fn toml_parse_value(
     // ITBL states: 0=expect_key_or_close (initial), 1=expect_comma_or_close, 2=expect_key_after_comma
     let vstk: Array<U32> = [];
     let first_id = if b0 == b'[' { toml_add_container(doc, TOML_ARRAY) } else { toml_add_container(doc, TOML_TABLE | TOML_TBL_INLINE) };
-    toml_attach(doc, parent_id, first_id, inc_count);
+    toml_attach(doc, parent_id, first_id, true);
     vstk.push(first_id);
     vstk.push(if b0 == b'[' { TOML_VSTK_ARR } else { TOML_VSTK_ITBL });
     vstk.push(0u32);
@@ -1317,13 +1532,14 @@ local fn toml_parse_value(
                 }
                 i = toml_skip_ws(src, i + 1u32, len);
                 let sc = isegs.length / 3u32;
-                let target_tbl = toml_resolve_parent_table(src, doc, &isegs, u32_pair(cid, (sc << 1u32) | 1u32), kbuf, scratch);
+                let target_tbl = toml_resolve_parent_table(src, doc, kidx, &isegs, u32_pair(cid, (sc << 1u32) | 1u32), kbuf);
                 if target_tbl == TOML_NONE { return TOML_NONE; }
                 let lf = isegs[(sc - 1u32) * 3u32];
                 let ls = isegs[(sc - 1u32) * 3u32 + 1u32];
                 let le = isegs[(sc - 1u32) * 3u32 + 2u32];
                 let _ = toml_decode_key_into(src, lf, ls, le, kbuf);
-                if toml_table_find_decoded(src, doc, target_tbl, kbuf, scratch) != TOML_NONE {
+                let khash = toml_table_hash_if_indexed(doc, target_tbl, kbuf);
+                if toml_table_find_decoded(src, doc, kidx, u32_pair(target_tbl, khash), kbuf, scratch) != TOML_NONE {
                     let _ = toml_set_err(doc, TOML_ERR_DUPLICATE_KEY, ls);
                     return TOML_NONE;
                 }
@@ -1341,6 +1557,7 @@ local fn toml_parse_value(
                     }
                     let nid = if vb == b'[' { toml_add_container(doc, TOML_ARRAY) } else { toml_add_container(doc, TOML_TABLE | TOML_TBL_INLINE) };
                     toml_attach(doc, target_tbl, nid, true);
+                    toml_table_index_key(src, doc, kidx, u32_pair(target_tbl, kid), khash, scratch);
                     vstk[top + 2u32] = 1u32;
                     vstk.push(nid);
                     vstk.push(if vb == b'[' { TOML_VSTK_ARR } else { TOML_VSTK_ITBL });
@@ -1349,6 +1566,7 @@ local fn toml_parse_value(
                 } else {
                     let np = toml_parse_scalar(src, u32_pair(i, 1u32), doc, target_tbl);
                     if np == TOML_NONE { return TOML_NONE; }
+                    toml_table_index_key(src, doc, kidx, u32_pair(target_tbl, kid), khash, scratch);
                     vstk[top + 2u32] = 1u32;
                     i = np;
                 }
@@ -1384,6 +1602,7 @@ local fn toml_parse(src: &Array<U8>, doc: &Array<U32>) -> Bool {
     var cur_tbl = root_id;
 
     let segs: Array<U32> = [];
+    let kidx: Array<U32> = [];
     let kbuf: Array<U8> = [];
     let scratch: Array<U8> = [];
 
@@ -1421,13 +1640,14 @@ local fn toml_parse(src: &Array<U8>, doc: &Array<U32>) -> Bool {
             if eol == TOML_NONE { return toml_set_err(doc, TOML_ERR_SYNTAX, i); }
 
             let sc = segs.length / 3u32;
-            let parent_tbl = toml_resolve_parent_table(src, doc, &segs, u32_pair(root_id, sc << 1u32), &kbuf, &scratch);
+            let parent_tbl = toml_resolve_parent_table(src, doc, &kidx, &segs, u32_pair(root_id, sc << 1u32), &kbuf);
             if parent_tbl == TOML_NONE { return false; }
             let lf = segs[(sc - 1u32) * 3u32];
             let ls = segs[(sc - 1u32) * 3u32 + 1u32];
             let le = segs[(sc - 1u32) * 3u32 + 2u32];
             let _ = toml_decode_key_into(src, lf, ls, le, &kbuf);
-            let existing = toml_table_find_decoded(src, doc, parent_tbl, &kbuf, &scratch);
+            let khash = toml_table_hash_if_indexed(doc, parent_tbl, &kbuf);
+            let existing = toml_table_find_decoded(src, doc, &kidx, u32_pair(parent_tbl, khash), &kbuf, &scratch);
 
             if is_aot {
                 var arr_id = existing;
@@ -1436,6 +1656,7 @@ local fn toml_parse(src: &Array<U8>, doc: &Array<U32>) -> Bool {
                     arr_id = toml_add_container(doc, TOML_ARRAY | TOML_ARR_AOT);
                     toml_attach(doc, parent_tbl, kid, false);
                     toml_attach(doc, parent_tbl, arr_id, true);
+                    toml_table_index_key(src, doc, &kidx, u32_pair(parent_tbl, kid), khash, &scratch);
                 } else {
                     let abase = TOML_HDR_WORDS + arr_id * TOML_NODE_WORDS;
                     let af = doc[abase];
@@ -1452,6 +1673,7 @@ local fn toml_parse(src: &Array<U8>, doc: &Array<U32>) -> Bool {
                     let new_tbl = toml_add_container(doc, TOML_TABLE | TOML_TBL_EXPLICIT);
                     toml_attach(doc, parent_tbl, kid, false);
                     toml_attach(doc, parent_tbl, new_tbl, true);
+                    toml_table_index_key(src, doc, &kidx, u32_pair(parent_tbl, kid), khash, &scratch);
                     cur_tbl = new_tbl;
                 } else {
                     let ebase = TOML_HDR_WORDS + existing * TOML_NODE_WORDS;
@@ -1474,19 +1696,21 @@ local fn toml_parse(src: &Array<U8>, doc: &Array<U32>) -> Bool {
             }
             i = toml_skip_ws(src, i + 1u32, len);
             let sc = segs.length / 3u32;
-            let target_tbl = toml_resolve_parent_table(src, doc, &segs, u32_pair(cur_tbl, (sc << 1u32) | 1u32), &kbuf, &scratch);
+            let target_tbl = toml_resolve_parent_table(src, doc, &kidx, &segs, u32_pair(cur_tbl, (sc << 1u32) | 1u32), &kbuf);
             if target_tbl == TOML_NONE { return false; }
             let lf = segs[(sc - 1u32) * 3u32];
             let ls = segs[(sc - 1u32) * 3u32 + 1u32];
             let le = segs[(sc - 1u32) * 3u32 + 2u32];
             let _ = toml_decode_key_into(src, lf, ls, le, &kbuf);
-            if toml_table_find_decoded(src, doc, target_tbl, &kbuf, &scratch) != TOML_NONE {
+            let khash = toml_table_hash_if_indexed(doc, target_tbl, &kbuf);
+            if toml_table_find_decoded(src, doc, &kidx, u32_pair(target_tbl, khash), &kbuf, &scratch) != TOML_NONE {
                 return toml_set_err(doc, TOML_ERR_DUPLICATE_KEY, ls);
             }
             let kid = toml_add_node(doc, lf, ls, le);
             toml_attach(doc, target_tbl, kid, false);
-            let vp = toml_parse_value(src, u32_pair(i, 1u32), doc, target_tbl, &kbuf, &scratch);
+            let vp = toml_parse_value(src, u32_pair(i, target_tbl), doc, &kidx, &kbuf, &scratch);
             if vp == TOML_NONE { return false; }
+            toml_table_index_key(src, doc, &kidx, u32_pair(target_tbl, kid), khash, &scratch);
             let eol = toml_expect_eol(src, vp, len);
             if eol == TOML_NONE { return toml_set_err(doc, TOML_ERR_SYNTAX, vp); }
             pos = eol;
