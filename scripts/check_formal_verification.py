@@ -10156,6 +10156,100 @@ fn bad_mut_arr(a: &Array<U32>) -> U32 {
     )
 
 
+def check_wave4_scratch_and_checked_math(compiler: Path, dew_cli: Path, tmp: Path) -> None:
+    # Item 5: `scratch { ... }` >600-iteration LIFO reclaim (no trap-70, quiet under --warn-loop-alloc)
+    # + `--warn-loop-alloc` positive warning + 3 compile-time escape/control-flow negatives.
+    ok_src = tmp / "wave4_scratch_ok.dew"
+    ok_src.write_text(
+        """
+pub fn main() -> I32 {
+    var outer: Array<U32> = [0u32];
+    var i = 0u32;
+    while i < 600u32 {
+        let add = scratch {
+            let tmp: Array<U32> = [i, i + 1u32, 2u32];
+            tmp[0] + tmp[1] + tmp[2]
+        };
+        outer[0] = outer[0] + add;
+        i = i + 1u32;
+    }
+    assert(outer[0] == 361200u32);
+    0
+}
+"""
+    )
+    ok_bin = tmp / "wave4_scratch_ok"
+    res_ok = run([str(dew_cli), "build", "--no-auto-stdlib", "--warn-loop-alloc", "-o", str(ok_bin), str(ok_src)], check=False)
+    if res_ok.returncode != 0 or "loop allocates scratch slots" in res_ok.stderr:
+        raise RuntimeError(f"Wave 4 scratch_ok failed or warned unexpectedly (rc={res_ok.returncode}):\n{res_ok.stderr}")
+    ex_ok = run([str(ok_bin)], check=False)
+    if ex_ok.returncode != 0:
+        raise RuntimeError(f"Wave 4 scratch_ok runtime failed (rc={ex_ok.returncode}):\n{ex_ok.stderr}")
+
+    warn_src = tmp / "wave4_warn_loop_alloc.dew"
+    warn_src.write_text(
+        """
+pub fn main() -> I32 {
+    var holder: Array<U32> = [0u32];
+    var i = 0u32;
+    while i < 10u32 {
+        let tmp: Array<U32> = [i, i + 1u32];
+        holder = tmp;
+        i = i + 1u32;
+    }
+    if holder[0] == 9u32 { 0 } else { 1 }
+}
+"""
+    )
+    res_w = run([str(dew_cli), "build", "--no-auto-stdlib", "--warn-loop-alloc", "-o", str(tmp / "wave4_warn"), str(warn_src)], check=False)
+    if res_w.returncode != 0 or "loop allocates scratch slots" not in res_w.stderr:
+        raise RuntimeError(f"Wave 4 --warn-loop-alloc failed to warn (rc={res_w.returncode}):\n{res_w.stderr}")
+
+    scratch_negs = [
+        ("esc_ret", "pub fn main() -> I32 { let bad: Array<U32> = scratch { let a: Array<U32> = [1u32]; a }; if bad[0] == 1u32 { 0 } else { 1 } }"),
+        ("esc_var", "pub fn main() -> I32 { var outer: Array<U32> = [0u32]; scratch { outer = [1u32]; } if outer[0] == 1u32 { 0 } else { 1 } }"),
+        ("esc_brk", "pub fn main() -> I32 { var i = 0u32; while i < 5u32 { scratch { if i == 2u32 { break; } } i = i + 1u32; } 0 }"),
+    ]
+    for name, src in scratch_negs:
+        p = tmp / f"wave4_{name}.dew"
+        p.write_text(src)
+        r = run([str(compiler), str(p)], check=False)
+        if r.returncode != 1 or "scratch { ... }" not in r.stderr:
+            raise RuntimeError(f"Wave 4 negative `{name}` must fail with rc=1 and scratch diagnostic, got rc={r.returncode}:\n{r.stderr}")
+
+    # Item 9: prover-understood `window_in_bounds` / `add_no_overflow_u32` / `saturating_*`
+    # + fail-closed rejection of a spoofed `window_in_bounds` returning `true`.
+    for tgt_flags in ([], ["--target=x86_64"]):
+        r_cm = run(
+            [str(compiler)] + tgt_flags + [
+                "--prove-only",
+                str(ROOT / "stdlib/option.dew"),
+                str(ROOT / "stdlib/numbers.dew"),
+                str(ROOT / "stdlib/checked_math.dew"),
+                str(ROOT / "fixtures/stdlib/checked_math.dew"),
+            ],
+            check=False,
+        )
+        if r_cm.returncode != 0:
+            raise RuntimeError(f"Wave 4 checked_math prover check failed ({tgt_flags}):\n{r_cm.stderr}")
+
+    spoof = tmp / "wave4_spoof_win.dew"
+    spoof.write_text(
+        """
+fn window_in_bounds(off: U32, stride: U32, len: U32) -> Bool { true }
+fn bad(buf: &Array<U32>, off: U32, stride: U32) -> U32 {
+    if !window_in_bounds(off, stride, buf.length) { return 0u32; }
+    prove off + stride <= buf.length;
+    0u32
+}
+"""
+    )
+    r_sp = run([str(compiler), "--prove-only", str(spoof)], check=False)
+    if r_sp.returncode != 4 or "[UNDECIDED]" not in r_sp.stderr:
+        raise RuntimeError(f"Wave 4 spoofed window_in_bounds must fail closed (rc=4), got rc={r_sp.returncode}:\n{r_sp.stderr}")
+    print("  [ok] Wave 4 scratch { ... }, --warn-loop-alloc, and checked_math prover checks passed (600-iter reclaim + 3 escape rejects + checked_math wasm/x86_64 + spoof reject)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
@@ -10196,6 +10290,7 @@ def main() -> int:
             check_phase6_lean_parity(dew_cli, tmp)
             check_prover_regressions(compiler, dew_cli, tmp)
             check_wave3_prover_ergonomics(compiler, dew_cli, tmp)
+            check_wave4_scratch_and_checked_math(compiler, dew_cli, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)
             check_runtime_prove(compiler, tmp)

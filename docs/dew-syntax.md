@@ -431,7 +431,7 @@ ordinary function signatures.
 Dew separates compiler-behavior options (`--target`, `--os`, `--profile`,
 `--max-specializations`, `--max-scratch-slots`, `--max-recursion-depth`,
 `--per-hart`, `--no-simd`, `--rvv`, `--no-zba`, `--no-zbb`, `--verify-clobber`,
-`--warn-spills`, `--align-loops`, `--no-lifetime-window`) from `#feature(...)`
+`--warn-spills`, `--warn-loop-alloc`, `--align-loops`, `--no-lifetime-window`) from `#feature(...)`
 feature flags (`-F`) and developer-exposed compile-time constants (`-D`).
 
 #### Feature flags (`-F`)
@@ -1763,6 +1763,14 @@ during semantic analysis:
 `sizeof::<T>()`, `alignof::<T>()`, `strideof::<T>()`, `paddingof::<T>()`,
 `offsetof::<T>("field")`, `field_alignof::<T>("field")`,
 `target_pointer_width()`, and `target_is_little_endian()`.
+
+### 14.3 Lexical scratch reclamation (`scratch { ... }`) and `--warn-loop-alloc`
+
+Dew's checked memory model uses bounded, deterministic LIFO scratch slots (256 by default; profile-configurable via `--max-scratch-slots`) with zero GC and zero destructors. While the compiler automatically inserts per-iteration `OP_SCRATCH_MARK`/`OP_SCRATCH_RESTORE` brackets for loops whose scratch allocations provably do not escape, outer borrows or aggregate reassignments can inhibit whole-loop reclamation.
+
+- **`scratch { ... }` blocks:** Contextual block syntax (`scratch` followed immediately by `{`, so identifiers named `scratch` remain valid) opens a lexically scoped LIFO scratch region (`OP_SCRATCH_MARK`) on entry and reclaims all allocations made inside it (`OP_SCRATCH_RESTORE`) in `O(1)` on exit.
+  - **Compile-time non-escape enforcement:** The block's result (and any scalar `return` inside it) must not be a scratch-allocated aggregate, owned array, reference, or `StrView`; outer mutable aggregate/array/ref/`StrView` bindings and outer object fields cannot be assigned values allocated inside the block; and `break`/`continue` cannot jump out of a `scratch { ... }` block.
+- **`--warn-loop-alloc`:** Emits a compile-time warning whenever a `while` or `for` loop contains scratch allocations outside any balanced `scratch { ... }` block that cannot be automatically reclaimed per iteration, helping catch silent trap-70 scratch exhaustion statically.
 
 ### 14.2 Explicit `unsafe`, raw memory, stack storage, and function pointers
 

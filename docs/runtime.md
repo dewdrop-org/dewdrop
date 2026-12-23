@@ -168,6 +168,7 @@ Checked userspace keeps **256** as the exact default for generic routine special
 - **Zero drift on default builds:** When `max_scratch_slots == 256` and `max_recursion_depth == 256`, no metadata section is emitted, `dewlink` reads `storage_sizes.checked_state_bytes` from `runtime/manifest.json`, and all emitted code and storage match the baseline byte for byte.
 - **Automatic `.dew.caps` / `"dew.caps"` propagation:** When a checked build overrides `max_scratch_slots` or `max_recursion_depth`, the compiler emits a 12-byte metadata section (`.dew.caps` with `SHF_EXCLUDE` in ELF64 objects; custom section `"dew.caps"` in core Wasm modules) carrying magic `"DCAP"` LE plus the two `U32` caps.
 - **Strict mismatch rejection:** `dewlink` (`link_native.dew`, `link_desktop.dew`, `link_wasm.dew`, `link_wasm_js.dew`) and the Python linkers (`scripts/link_wasm.py`, `scripts/link_wasm_js.py`) automatically adopt the object's `.dew.caps` when compiling the checked runtime and sizing `dd_checked_state`, and **fail loudly at link time** if explicit linker `-D` cap flags or multiple input objects disagree.
+- **Lexical scratch reclamation & static loop lint:** `scratch { ... }` blocks emit an `OP_SCRATCH_MARK` / `OP_SCRATCH_RESTORE` pair that reclaims all inner temporary allocations in `O(1)` LIFO on block exit while enforcing non-escape statically at compile time. Pass `--warn-loop-alloc` to warn on loops with unreclaimed per-iteration scratch allocations before they can hit trap `70` at runtime.
 
 ---
 

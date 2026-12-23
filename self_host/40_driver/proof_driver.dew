@@ -3097,6 +3097,179 @@ local fn pdrv_append_cond_ret_param_facts(
     }
 }
 
+// Soundly check if a dominating branch in `tape` proves `lhs <= rhs` (unsigned) at `target_row`.
+local fn pdrv_dom_guard_ule(
+    tape: Words,
+    blk_cfg: Words,
+    target_row: U32,
+    lhs: U32,
+    rhs: U32,
+    is_64: Bool
+) -> Bool {
+    let lt_op = if is_64 { OP_I64_LT_U } else { OP_I32_LT_U };
+    let le_op = if is_64 { OP_I64_LE_U } else { OP_I32_LE_U };
+    let gt_op = if is_64 { OP_I64_GT_U } else { OP_I32_GT_U };
+    let ge_op = if is_64 { OP_I64_GE_U } else { OP_I32_GE_U };
+    if target_row < TAPE_FIRST_ROW || target_row > tape.length { return false; }
+    var br = TAPE_FIRST_ROW;
+    while target_row - br >= TAPE_STRIDE {
+        invariant br <= target_row
+        decreases target_row - br
+        if tape[br] == OP_BRANCH {
+            let cond = tape[br + 1];
+            let yes_b = tape[br + 2];
+            let no_b = tape[br + 6];
+            let dom_yes = pchk_blk_dominates(tape, blk_cfg, yes_b, target_row);
+            let dom_no = pchk_blk_dominates(tape, blk_cfg, no_b, target_row);
+            if (dom_yes || dom_no) && cond >= TAPE_FIRST_ROW && cond < br {
+                let cop = tape[cond];
+                let ca = tape[cond + 1];
+                let cb = tape[cond + 2];
+                if dom_yes {
+                    if ((cop == le_op || cop == lt_op) && ca == lhs && cb == rhs) ||
+                        ((cop == ge_op || cop == gt_op) && ca == rhs && cb == lhs) {
+                        return true;
+                    }
+                }
+                if dom_no {
+                    if (cop == gt_op && ca == lhs && cb == rhs) ||
+                        (cop == lt_op && ca == rhs && cb == lhs) {
+                        return true;
+                    }
+                }
+            }
+        }
+        br = br + TAPE_STRIDE;
+    }
+    false
+}
+
+// Export verified `PFACT_WINDOW_FIT` (`PFACT_SCOPE_RET_TRUE`) facts directly from pure `-> Bool`
+// guard functions whose unique `return true` path is dominated by `off <= len && stride <= len - off`
+// (or `b <= MAX - a`). 100% sound: verified structurally against the callee's SSA tape, never by name!
+local fn pdrv_append_window_ret_true_facts(
+    module: Words,
+    fn_tail: U64,
+    tape: Words,
+    out_facts: Words
+) -> Unit {
+    let fn_row = u32_low(fn_tail);
+    let tail_ret = u32_high(fn_tail);
+    if repr_type(module, module[fn_row + MOD_FN_RETURN_TYPE]) != TY_BOOL { return; }
+    let arity = module[fn_row + MOD_FN_ARITY];
+    if arity != 2u32 && arity != 3u32 { return; }
+    let p0_ty = repr_type(module, parameter_type(module, fn_row, 0u32));
+    let is_u32 = p0_ty == TY_U32 || p0_ty == TY_USIZE32;
+    let is_u64 = p0_ty == TY_U64 || p0_ty == TY_USIZE64;
+    if !is_u32 && !is_u64 { return; }
+    var pi = 0u32;
+    while pi < arity {
+        invariant pi <= arity
+        decreases arity - pi
+        if repr_type(module, parameter_type(module, fn_row, pi)) != p0_ty { return; }
+        pi = pi + 1u32;
+    }
+    // Locate unique `OP_RETURN(OP_CONST 1)` row; every other `OP_RETURN` must return `OP_CONST 0`.
+    let p_rows: Array<U32> = [0u32, 0u32, 0u32];
+    var true_ret = 0u32;
+    var r = TAPE_FIRST_ROW;
+    while r + TAPE_STRIDE <= tape.length {
+        let op = tape[r];
+        if op == OP_PARAM && tape[r + 1] < arity {
+            p_rows[tape[r + 1]] = r;
+        } else if op == OP_RETURN {
+            let rv = unalias(tape, tape[r + 1]);
+            if rv < TAPE_FIRST_ROW || rv + TAPE_STRIDE > tape.length || tape[rv] != OP_CONST {
+                return;
+            }
+            if tape[rv + 1] == 0u32 && tape[rv + 2] == 0u32 {
+                // False return path: safe.
+            } else if tape[rv + 1] == 1u32 && tape[rv + 2] == 0u32 {
+                if true_ret != 0u32 { return; }
+                true_ret = r;
+            } else {
+                return;
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if tail_ret >= TAPE_FIRST_ROW && tail_ret + TAPE_STRIDE <= tape.length &&
+        tape.length >= TAPE_FIRST_ROW + TAPE_STRIDE {
+        let tv = unalias(tape, tail_ret);
+        if tv < TAPE_FIRST_ROW || tv + TAPE_STRIDE > tape.length || tape[tv] != OP_CONST {
+            return;
+        }
+        if tape[tv + 1] == 0u32 && tape[tv + 2] == 0u32 {
+            // False tail return path: safe.
+        } else if tape[tv + 1] == 1u32 && tape[tv + 2] == 0u32 {
+            if true_ret != 0u32 { return; }
+            true_ret = tape.length - TAPE_STRIDE;
+        } else {
+            return;
+        }
+    }
+    if true_ret == 0u32 { return; }
+    let blk_cfg: Array<U32> = [];
+    pchk_build_cfg_info(tape, &blk_cfg);
+    let sub_op = if is_u64 { OP_I64_SUB } else { OP_I32_SUB };
+    r = TAPE_FIRST_ROW;
+    while r < true_ret {
+        if tape[r] == sub_op && tape[r + 6] == p0_ty {
+            let lim = tape[r + 1];
+            let base = tape[r + 2];
+            var off_ord = U32_MAX;
+            var k = 0u32;
+            while k < arity {
+                invariant k <= arity
+                decreases arity - k
+                if p_rows[k] != 0u32 && p_rows[k] == base { off_ord = k; }
+                k = k + 1u32;
+            }
+            if off_ord != U32_MAX {
+                if arity == 3u32 {
+                    var len_ord = U32_MAX;
+                    k = 0u32;
+                    while k < 3u32 {
+                        invariant k <= 3u32
+                        decreases 3u32 - k
+                        if k != off_ord && p_rows[k] != 0u32 && p_rows[k] == lim { len_ord = k; }
+                        k = k + 1u32;
+                    }
+                    if len_ord != U32_MAX && pdrv_dom_guard_ule(tape, &blk_cfg, true_ret, base, lim, is_u64) {
+                        let str_ord = 3u32 - off_ord - len_ord;
+                        if str_ord < 3u32 && p_rows[str_ord] != 0u32 &&
+                            pdrv_dom_guard_ule(tape, &blk_cfg, true_ret, p_rows[str_ord], r, is_u64) {
+                            let _ = pfact_push(
+                                out_facts,
+                                PFACT_WINDOW_FIT | (PFACT_SCOPE_RET_TRUE << 16),
+                                off_ord,
+                                str_ord,
+                                u32_pair(len_ord, 0u32)
+                            );
+                            return;
+                        }
+                    }
+                } else if lim >= TAPE_FIRST_ROW && lim < r && tape[lim] == OP_CONST &&
+                    tape[lim + 1] == U32_MAX && (!is_u64 || tape[lim + 2] == U32_MAX) {
+                    let str_ord = 1u32 - off_ord;
+                    if str_ord < 2u32 && p_rows[str_ord] != 0u32 &&
+                        pdrv_dom_guard_ule(tape, &blk_cfg, true_ret, p_rows[str_ord], r, is_u64) {
+                        let _ = pfact_push(
+                            out_facts,
+                            PFACT_WINDOW_FIT | (PFACT_SCOPE_RET_TRUE << 16),
+                            off_ord,
+                            str_ord,
+                            u32_pair(U32_MAX, 0u32)
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+}
+
 local fn pdrv_pside_has_assume(pside: Words) -> Bool {
     returns(ok => !ok || pside.length >= PSIDE_HDR_WORDS)
     if pside.length < PSIDE_HDR_WORDS { return false; }
@@ -10034,6 +10207,7 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool, out
             pdrv_append_pob_return_facts(&tape, tail_ret, &abs_buf, out_facts);
             pdrv_append_cond_ret_param_facts(module, fn_row, &pside, out_facts);
         }
+        pdrv_append_window_ret_true_facts(module, u32_pair(fn_row, tail_ret), &tape, out_facts);
         if has_verified_enum_returns {
             pbridge_harvest_enum_return_facts(&tape, tail_ret, &param_rows, out_facts);
         }
