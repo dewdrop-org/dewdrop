@@ -295,7 +295,7 @@ may only be entered by its host; Dew source cannot call it directly.
 
 Global `const` declarations evaluate at compile time and support scalar literals,
 byte/string/UTF-16LE/array literals, layout intrinsics (`sizeof::<T>()`,
-`alignof::<T>()`, `offsetof::<T, field>()`), and pure constant-folded integer
+`alignof::<T>()`, `offsetof::<T>("field")`), and pure constant-folded integer
 expressions:
 
 ```dew
