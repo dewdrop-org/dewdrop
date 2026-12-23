@@ -3466,6 +3466,17 @@ fn x86_plan_slot_hoists(hctx: NativeHoistCtx, skipped: Words, function_homes: U6
             sl_mi = sl_mi + 1;
         }
         let no_branches = (tape[6] & 1) == 0;
+        var first_ctl = end;
+        var fc_r = entry;
+        while fc_r < end {
+            let fop = tape[fc_r];
+            if (fop == OP_BLOCK && fc_r > entry) || fop == OP_BRANCH || fop == OP_EDGE ||
+                fop == OP_RETURN || fop == OP_TRAP || fop == OP_MATCH_TABLE {
+                first_ctl = fc_r;
+                break;
+            }
+            fc_r = fc_r + 7;
+        }
         let cand_buf: Array<U32> = [];
         let cands = &cand_buf; // [handle, is_view, count, mask]
         sbatch = entry;
@@ -3506,8 +3517,10 @@ fn x86_plan_slot_hoists(hctx: NativeHoistCtx, skipped: Words, function_homes: U6
                         probe_ok = true;
                         mbit = 1;
                     }
+                    let entry_post_h = view_flag == 0 && handle > entry && handle < first_ctl && handle < row &&
+                        (tape[handle] == OP_OBJECT_LOAD || tape[handle] == OP_RUNTIME_CALL);
                     if probe_ok && x86_has_home(tape, handle) &&
-                        (handle < entry || (no_branches && view_flag == 0 && tape[handle] == OP_OBJECT_ALLOC && handle < row)) {
+                        (handle < entry || entry_post_h || (no_branches && view_flag == 0 && tape[handle] == OP_OBJECT_ALLOC && handle < row)) {
                         var ci = 0u32;
                         while ci < cands.length {
                             if cands[ci] == handle && cands[ci + 1] == view_flag { break; }
@@ -9114,6 +9127,31 @@ fn x86_elide_proven_bounds(hctx: NativeHoistCtx, v3_fn: U64) -> Unit {
                         }
                     }
                 }
+            } else if rop == OP_OBJECT_LOAD || rop == OP_OBJECT_STORE {
+                let obj_h = unalias(tape, probes[pi + 1]);
+                let obj_idx = if rop == OP_OBJECT_STORE { tape[r + 6] } else { tape[r + 2] };
+                if obj_h >= 7 && tape[obj_h] == OP_OBJECT_ALLOC && obj_idx < (tape[obj_h + 1] & 511u32) {
+                    proven = true;
+                } else if p_prev0 != 0 {
+                    // Fixed-size struct objects never shrink; any dominating access at >= obj_idx proves bounds.
+                    let r_reg_o = if has_dom { regions[row_index(r)] } else { 0u32 };
+                    var cur_o = p_prev0;
+                    while cur_o != 0 {
+                        let aj_o = cur_o - 3;
+                        cur_o = prev_p[aj_o / 3];
+                        let rj_o = actions[aj_o];
+                        let op_jo = tape[rj_o];
+                        if op_jo == OP_OBJECT_LOAD || op_jo == OP_OBJECT_STORE {
+                            let j_idx = if op_jo == OP_OBJECT_STORE { tape[rj_o + 6] } else { tape[rj_o + 2] };
+                            if j_idx >= obj_idx &&
+                                ((!has_dom && x86_no_control_between(tape, rj_o, r)) ||
+                                 (has_dom && region_dominates(parents, regions[row_index(rj_o)], r_reg_o))) {
+                                proven = true;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             if proven {
                 actions[ai + 2] = f | U32_SIGN_BIT;
@@ -10952,10 +10990,15 @@ fn x86_emit_slot_fast(code: Words, tape: Words, probes: Words, stubs: Words, arg
         stubs.push(jae_pos); stubs.push(done_pos); stubs.push(row); stubs.push(handle_row); stubs.push(borrow_elided); stubs.push(pi);
         return tape[row + 3] != 0 && tape[row + 5] != 0 && tape[row + 5] < U32_SIGN_BIT;
     }
+    var direct_obj_disp = U32_MAX;
     if is_mem {
         let word_idx = if is_write { tape[row + 6] } else { tape[row + 2] };
         if is_write { native_read_forwarded(code, tape, tape[row + 2], X86_REG_RDX, prior); }
-        x86_immediate(code, 0, u32_pair(word_idx, 0), false);
+        if bounds_elided && (word_idx << 2) <= 2147483644 {
+            direct_obj_disp = word_idx << 2;
+        } else {
+            x86_immediate(code, 0, u32_pair(word_idx, 0), false);
+        }
     } else {
         let a1_node = tape[tape[row + 2] + 2];
         let arg1 = tape[a1_node + 1];
@@ -10979,16 +11022,22 @@ fn x86_emit_slot_fast(code: Words, tape: Words, probes: Words, stubs: Words, arg
         native_slot(code, X86_REG_RDI, slot_home, true, true);
         base = 7;
     }
-    if !wide {
-        x86_mem_base(code, X86_OP_CMP_RM, 0, base, 0, false); // cmp (%base), %eax
-    } else {
-        x86_mem_base(code, X86_OP_MOV_RM, 1, base, 0, false); // mov (%base), %ecx
-        x86_shr1_reg(code, 1); // shr $1, %ecx
-        x86_compare(code, false); // cmp %ecx, %eax
+    var jae_pos = 0u32;
+    if !bounds_elided {
+        if !wide {
+            x86_mem_base(code, X86_OP_CMP_RM, 0, base, 0, false); // cmp (%base), %eax
+        } else {
+            x86_mem_base(code, X86_OP_MOV_RM, 1, base, 0, false); // mov (%base), %ecx
+            x86_shr1_reg(code, 1); // shr $1, %ecx
+            x86_compare(code, false); // cmp %ecx, %eax
+        }
+        jae_pos = native_jump(code, X86_JCC_JAE); // jae .slow
     }
-    let jae_pos = native_jump(code, X86_JCC_JAE); // jae .slow
     x86_mem_base(code, X86_OP_MOV_RM, 1, base, 16, true); // mov 16(%base), %rcx
-    if is_u8 { x86_slot_fast_access_byte(code, is_write); }
+    if direct_obj_disp != U32_MAX {
+        if is_write { x86_mem_base(code, X86_OP_MOV_MR, X86_REG_RDX, X86_REG_RCX, direct_obj_disp, false); }
+        else { x86_mem_base(code, X86_OP_MOV_RM, X86_REG_RAX, X86_REG_RCX, direct_obj_disp, false); }
+    } else if is_u8 { x86_slot_fast_access_byte(code, is_write); }
     else { x86_slot_fast_access(code, wide, is_write); }
     if is_write && tape[row + 3] != 0 {
         x86_move(code, 0, 2, wide);
@@ -11000,7 +11049,9 @@ fn x86_emit_slot_fast(code: Words, tape: Words, probes: Words, stubs: Words, arg
             native_slot(code, X86_REG_RAX, tape[row + 5], false, true);
         }
     }
-    stubs.push(jae_pos); stubs.push(done_pos); stubs.push(row); stubs.push(handle_row); stubs.push(borrow_elided); stubs.push(pi);
+    if !bounds_elided {
+        stubs.push(jae_pos); stubs.push(done_pos); stubs.push(row); stubs.push(handle_row); stubs.push(borrow_elided); stubs.push(pi);
+    }
     (!is_mem || !is_write) && tape[row + 3] != 0 && tape[row + 5] != 0 && !float_type(tape[row + 6]) && tape[row + 5] < U32_SIGN_BIT
 }
 
