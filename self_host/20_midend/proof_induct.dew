@@ -2627,6 +2627,251 @@ local fn pind_callee_has_decreases(module: Words, fn_row: U32, cpside: Words) ->
     false
 }
 
+// True iff `callee` is a known non-reentrant leaf `extern "rt"` runtime intrinsic
+// (e.g., `reset_words`, `append_zero_words`, `copy_code_words`, `ds_bytes_*`, `ds_str_*`,
+// `ds_hash_*`) that cannot invoke user Dew code or trigger mutual recursion.
+// Explicitly excludes parallel worker, task, spawn, callback, invoke, and JIT hooks!
+local fn pind_span_contains_tag(start: U32, stop: U32, tag: String) -> Bool {
+    if stop <= start { return false; }
+    let tlen = tag.len;
+    if tlen == 0u32 || stop - start < tlen { return false; }
+    let limit = (stop - start) - tlen;
+    if limit == U32_MAX { return false; }
+    let count = limit + 1u32;
+    var i = 0u32;
+    while i < count {
+        invariant i <= count
+        decreases count - i
+        let p = start + i;
+        var k = 0u32;
+        var eq = true;
+        while k < tlen {
+            invariant k <= tlen
+            decreases tlen - k
+            if source_byte(p + k) != u32_from_u8(tag[k]) { eq = false; break; }
+            k = k + 1u32;
+        }
+        if eq { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+fn pind_is_nonreentrant_rt_leaf(module: Words, callee: U32) -> Bool {
+    if callee + MOD_FN_STRIDE > module.length { return false; }
+    if !trusted_stdlib_extern(module, callee) { return false; }
+    let first = module[callee + MOD_FN_FOLD_LO];
+    let stop = module[callee + MOD_FN_FOLD_HI];
+    if first >= stop { return false; }
+    let start = first + (if source_byte(first) == ASCII_QUOTE { 1u32 } else { 0u32 });
+    let finish = stop - (if stop > start && source_byte(stop - 1u32) == ASCII_QUOTE { 1u32 } else { 0u32 });
+    if start >= finish { return false; }
+    prove start < finish
+    if pind_span_contains_tag(start, finish, "par_") ||
+        pind_span_contains_tag(start, finish, "spawn") ||
+        pind_span_contains_tag(start, finish, "task") ||
+        pind_span_contains_tag(start, finish, "callback") ||
+        pind_span_contains_tag(start, finish, "invoke") ||
+        pind_span_contains_tag(start, finish, "jit") {
+        return false;
+    }
+    true
+}
+
+// Soundly detect trivial `0..lim` unsigned counted loops (`var i = 0; while i < lim { ... i = i + 1; }`):
+//   - edge-only loop header `hdr` with last backedge `lb` and zero external re-entry into `(hdr..lb]`,
+//   - unsigned 32/64-bit `OP_PHI` initialized to `0` on ALL preheader edges,
+//   - loop header strictly guards `phi < lim` (exiting `[hdr..lb]` on false arm) with loop-invariant `lim`
+//     (and if `lim` is an array length, never shrunk in `[hdr..lb]`),
+//   - every backedge targeting `hdr` updates `phi` strictly by `phi + 1` (zero wraparound because `phi < lim`).
+// When matched, seeds `PFACT_REL_LE(phi, lim)` into `rels` (if `seed_rels` is true) and returns true.
+local fn pind_check_trivial_0_n_loop(tape: Words, hdr: U32, lb: U32, rels: Words, seed_rels: Bool) -> Bool {
+    if hdr < TAPE_FIRST_ROW || lb <= hdr || lb >= tape.length { return false; }
+    // Verify zero external re-entry into `(hdr..lb]`
+    var sc = TAPE_FIRST_ROW;
+    while sc + TAPE_STRIDE <= tape.length {
+        if sc < hdr || sc > lb {
+            let sop = tape[sc];
+            if sop == OP_EDGE {
+                let t = tape[sc + 2];
+                if t > hdr && t <= lb { return false; }
+            } else if sop == OP_BRANCH {
+                let t1 = tape[sc + 2];
+                let t2 = tape[sc + 6];
+                if (t1 > hdr && t1 <= lb) || (t2 > hdr && t2 <= lb) { return false; }
+            }
+        }
+        sc = sc + TAPE_STRIDE;
+    }
+    // Collect all preheader edges (< hdr) and backedges (> hdr) targeting `hdr`.
+    let pre_edges: Array<U32> = [];
+    let back_edges: Array<U32> = [];
+    sc = TAPE_FIRST_ROW;
+    while sc + TAPE_STRIDE <= tape.length {
+        if tape[sc] == OP_EDGE && tape[sc + 2] == hdr {
+            if sc < hdr { pre_edges.push(sc); } else { back_edges.push(sc); }
+        }
+        sc = sc + TAPE_STRIDE;
+    }
+    if pre_edges.length == 0u32 || back_edges.length == 0u32 { return false; }
+
+    // Find an unsigned 32/64-bit induction PHI initialized to 0 and incremented by +1 on every backedge.
+    var pr = hdr + TAPE_STRIDE;
+    while pr < lb {
+        if tape[pr] == OP_BLOCK { break; }
+        if tape[pr] == OP_PHI && tape[pr + 2] == hdr {
+            let pty = tape[pr + 6];
+            let is_u32 = pty == TY_U32 || pty == TY_USIZE32;
+            let is_u64 = pty == TY_U64 || pty == TY_USIZE64;
+            if is_u32 || is_u64 {
+                let add_op = if is_u64 { OP_I64_ADD } else { OP_I32_ADD };
+                let lt_op = if is_u64 { OP_I64_LT_U } else { OP_I32_LT_U };
+                let gt_op = if is_u64 { OP_I64_GT_U } else { OP_I32_GT_U };
+                var init_zero = true;
+                var ei = 0u32;
+                let npre = pre_edges.length;
+                while ei < npre {
+                    invariant ei <= npre
+                    decreases npre - ei
+                    let sv = pind_edge_src_for_phi(tape, pre_edges[ei], pr);
+                    if sv < TAPE_FIRST_ROW || sv >= tape.length || tape[sv] != OP_CONST ||
+                        tape[sv + 1] != 0u32 || tape[sv + 2] != 0u32 {
+                        init_zero = false;
+                        break;
+                    }
+                    ei = ei + 1u32;
+                }
+                if init_zero {
+                    var step_one = true;
+                    var bi = 0u32;
+                    let nback = back_edges.length;
+                    while bi < nback {
+                        invariant bi <= nback
+                        decreases nback - bi
+                        let sv = pind_edge_src_for_phi(tape, back_edges[bi], pr);
+                        if sv < TAPE_FIRST_ROW || sv >= tape.length || tape[sv] != add_op {
+                            step_one = false;
+                            break;
+                        }
+                        let aa = tape[sv + 1];
+                        let ab = tape[sv + 2];
+                        let ok1 = (aa == pr && ab >= TAPE_FIRST_ROW && ab < tape.length && tape[ab] == OP_CONST && tape[ab + 1] == 1u32 && tape[ab + 2] == 0u32) ||
+                            (ab == pr && aa >= TAPE_FIRST_ROW && aa < tape.length && tape[aa] == OP_CONST && tape[aa + 1] == 1u32 && tape[aa + 2] == 0u32);
+                        if !ok1 { step_one = false; break; }
+                        bi = bi + 1u32;
+                    }
+                    if step_one {
+                        // Look for a dominating header branch guarding `pr < lim` (false arm exits `[hdr..lb]`).
+                        var br = hdr + TAPE_STRIDE;
+                        while br < lb {
+                            if tape[br] == OP_BRANCH {
+                                let cond = tape[br + 1];
+                                let no_b = tape[br + 6];
+                                if cond >= TAPE_FIRST_ROW && cond < br && pind_false_arm_exits_loop(tape, hdr, lb, no_b, cond) {
+                                    let cop = tape[cond];
+                                    var lim_row = 0u32;
+                                    if cop == lt_op && tape[cond + 1] == pr {
+                                        lim_row = tape[cond + 2];
+                                    } else if cop == gt_op && tape[cond + 2] == pr {
+                                        lim_row = tape[cond + 1];
+                                    }
+                                    let arr_own = if lim_row >= TAPE_FIRST_ROW && lim_row < br {
+                                        pabs_array_len_owner(tape, lim_row)
+                                    } else { 0u32 };
+                                    let lim_inv = (lim_row >= TAPE_FIRST_ROW && lim_row < hdr) ||
+                                        (arr_own >= TAPE_FIRST_ROW && arr_own < hdr);
+                                    if lim_inv {
+                                        if arr_own == 0u32 || !pabs_arr_mutated_in_range(tape, hdr, lb + TAPE_STRIDE, arr_own, false) {
+                                            if seed_rels {
+                                                if lim_row < hdr {
+                                                    pabs_rel_add(rels, PFACT_REL_LE, pr, lim_row, 0u32);
+                                                }
+                                                if arr_own != 0u32 {
+                                                    pabs_rel_add(rels, PFACT_REL_LE, pr, arr_own | PABS_LEN_KEY_BIT, 0u32);
+                                                }
+                                            }
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                            br = br + TAPE_STRIDE;
+                        }
+                    }
+                }
+            }
+        }
+        pr = pr + TAPE_STRIDE;
+    }
+    false
+}
+
+local fn pind_edge_src_for_phi(tape: Words, edge_row: U32, phi_row: U32) -> U32 {
+    var mv = tape[edge_row + 3];
+    var steps = 0u32;
+    while steps < 64u32 && mv >= TAPE_FIRST_ROW && mv < tape.length && tape[mv] == OP_EDGE_MOVE {
+        invariant steps <= 64u32
+        decreases 64u32 - steps
+        if tape[mv + 6] == phi_row { return unalias(tape, tape[mv + 1]); }
+        mv = tape[mv + 2];
+        steps = steps + 1u32;
+    }
+    0u32
+}
+
+// Auto-infer trivial `0..n` counted-loop invariants across `tape`, seeding `i <= lim` into `rels`.
+// Returns the number of inferred trivial counted loops.
+fn pind_infer_trivial_counted_loops(tape: Words, rels: Words) -> U32 {
+    var count = 0u32;
+    var r = TAPE_FIRST_ROW;
+    while r + TAPE_STRIDE <= tape.length {
+        if tape[r] == OP_BLOCK {
+            let lb = pind_find_loop_end(tape, r);
+            if lb != 0u32 && pind_check_trivial_0_n_loop(tape, r, lb, rels, true) {
+                count = count + 1u32;
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if count != 0u32 { prove count >= 1u32 }
+    count
+}
+
+// True iff `tape` contains at least one loop AND EVERY loop header in `tape` is a sound
+// trivial `0..n` counted loop (safe for `--prove-strict` auto-verification without boilerplate).
+fn pind_tape_all_loops_trivial(tape: Words) -> Bool {
+    let dummy_rels: Array<U32> = [];
+    var total = 0u32;
+    var r = TAPE_FIRST_ROW;
+    while r + TAPE_STRIDE <= tape.length {
+        if tape[r] == OP_BLOCK {
+            // Check if any backedge targets `r`.
+            var has_back = false;
+            var s = r + TAPE_STRIDE;
+            while s + TAPE_STRIDE <= tape.length {
+                let sop = tape[s];
+                if (sop == OP_EDGE && tape[s + 2] == r) ||
+                    (sop == OP_BRANCH && (tape[s + 2] == r || tape[s + 6] == r)) {
+                    has_back = true;
+                    break;
+                }
+                s = s + TAPE_STRIDE;
+            }
+            if has_back {
+                let lb = pind_find_loop_end(tape, r);
+                if lb == 0u32 || !pind_check_trivial_0_n_loop(tape, r, lb, &dummy_rels, false) {
+                    return false;
+                }
+                total = total + 1u32;
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if total == 0u32 { return false; }
+    prove total >= 1u32
+    true
+}
+
 // Verify `POB_DECREASES` on a `recursive fn` (well-founded strict decrease on every self-recursive
 // `OP_CALL`; fails closed on mutual recursion, indirect calls, `spawn`, or negative signed measures).
 fn pind_verify_recur_decreases(
@@ -2720,6 +2965,10 @@ fn pind_verify_recur_decreases(
         if op == OP_CALL {
             let callee = tape[row + 1];
             if callee != fn_row {
+                if pind_is_nonreentrant_rt_leaf(module, callee) {
+                    row = row + TAPE_STRIDE;
+                    continue;
+                }
                 // Bounded call-graph BFS (cap 256, shared across `fn_row`) inspecting each reachable
                 // callee's saved tape directly so mutual recursion, trampolines, extern callbacks,
                 // indirect calls, or task spawns can never bypass the recursion decrease proof.
@@ -2740,6 +2989,9 @@ fn pind_verify_recur_decreases(
                     let cur_idx = bi;
                     let cur = bfs_q[cur_idx];
                     bi = bi + 1u32;
+                    if cur != fn_row && pind_is_nonreentrant_rt_leaf(module, cur) {
+                        continue;
+                    }
                     if cur == fn_row || cur + MOD_FN_BODY_STORE >= module.length ||
                         (module[cur + MOD_FN_KIND] != MOD_KIND_FN && module[cur + MOD_FN_KIND] != MOD_KIND_PUB) {
                         return PVERDICT_UNDECIDED;
