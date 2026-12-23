@@ -33,23 +33,23 @@ SHORT_SUITE_NAMES = {
 }
 
 SELF_HOST_STATS = [
-    {"target": "x86_64 rel", "time": "1701.8 ms", "rss": "27.3 MiB"},
-    {"target": "x86_64 dbg", "time": "500.0 ms", "rss": "19.3 MiB"},
-    {"target": "aarch64", "time": "985.4 ms", "rss": "22.0 MiB"},
-    {"target": "riscv64", "time": "1032.5 ms", "rss": "21.4 MiB"},
-    {"target": "wasm32", "time": "999.7 ms", "rss": "18.4 MiB"},
+    {"target": "x86_64 rel", "time": "1579.6 ms", "rss": "26.9 MiB"},
+    {"target": "x86_64 dbg", "time": "593.5 ms", "rss": "22.4 MiB"},
+    {"target": "aarch64", "time": "1434.5 ms", "rss": "26.5 MiB"},
+    {"target": "riscv64", "time": "1516.1 ms", "rss": "28.4 MiB"},
+    {"target": "wasm32", "time": "1400.2 ms", "rss": "22.7 MiB"},
 ]
 
 # Measured cold single-file median compile times & peak RSS across all 16 suites on x86-64.
 # Blood uses an incremental content-addressed store that drops warm rebuilds to ~10 ms;
 # cold build was measured with isolated XDG_CACHE_HOME + --db across all 16 suites.
 X86_PEAK_RSS_MIB = {
-    "dew": 8.3,
-    "dew_cc": 8.5,
-    "c": 140.1,
-    "rust": 192.4,
+    "dew": 8.5,
+    "dew_cc": 8.8,
+    "c": 139.9,
+    "rust": 195.6,
     "zig": 152.6,
-    "goose": 74.2,
+    "goose": 80.4,
     "faun": 51.8,
     "blood": 145.3,
     "ultra": 3.6,
