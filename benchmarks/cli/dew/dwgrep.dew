@@ -1,0 +1,1421 @@
+// dwgrep — Fast line-oriented searcher CLI in pure Dew (ripgrep-compatible).
+// Supports: -c/--count, --sort path / --sort=path / --sortr path, -i/--ignore-case,
+// -s/--case-sensitive, -n/--line-number, -N/--no-line-number, -l/--files-with-matches,
+// -F/--fixed-strings, -v/--invert-match, -H/--with-filename, -I/--no-filename,
+// -q/--quiet, -./--hidden, -e/--regexp, --, stdin, single file, and recursive directories.
+
+const SORT_NONE: U32 = 0u32
+const SORT_PATH_ASC: U32 = 1u32
+const SORT_PATH_DESC: U32 = 2u32
+
+const SMALL_FILE_LIMIT: U32 = 65536u32
+const STREAM_CHUNK_CAP: U32 = 131072u32
+const NO_POS: U32 = 4294967295u32
+
+struct SearchCtx {
+    // Options
+    mut count_only: Bool
+    mut files_with_matches: Bool
+    mut show_line_number: Bool
+    mut ignore_case: Bool
+    mut fixed_strings: Bool
+    mut invert_match: Bool
+    mut quiet: Bool
+    mut hidden: Bool
+    mut show_filename: Bool
+    mut sort_mode: U32
+
+    // Compiled pattern mode
+    mut is_literal: Bool
+    mut pat_empty: Bool
+    mut pat_has_nl: Bool
+    mut literal_ci: Bool
+    mut rare_idx: U32
+    mut rare_byte: U8
+    mut use_rare_scan: Bool
+
+    // Buffers & engine (reused across all files — zero per-file allocations)
+    needle: Array<U8>
+    re: Regex
+    buf: Array<U8>
+    carry: Array<U8>
+    lower_buf: Array<U8>
+    line_buf: Array<U8>
+
+    // Output & run state
+    out: Writer
+    err_out: Writer
+    mut any_match: Bool
+    mut had_error: Bool
+}
+
+// ============================================================================
+// Scalar wrappers (keep all hot loops O(1) activation scratch slots)
+// ============================================================================
+
+fn find_byte_pos(buf: &Array<U8>, needle: U8, first: U32) -> U32 {
+    rt_bytes_find_byte(buf, first, buf.length, u32_from_u8(needle))
+}
+
+fn rfind_byte_pos(buf: &Array<U8>, needle: U8) -> U32 {
+    rt_bytes_rfind_byte(buf, buf.length, u32_from_u8(needle))
+}
+
+fn find_slice_pos(hay: &Array<U8>, needle: &Array<U8>, first: U32) -> U32 {
+    rt_bytes_find_slice(hay, first, needle)
+}
+
+fn read_chunk_into(ctx: &SearchCtx, reader: &Reader, path: &Array<U8>) -> I32 {
+    match reader.read_some(&ctx.buf, STREAM_CHUNK_CAP) {
+        Err(e) => {
+            report_io_err(ctx, path, e);
+            -1
+        }
+        Ok(got) => reinterpret::<I32>(got)
+    }
+}
+
+// Returns: 0 = EOF, 1 = Regular, 2 = Directory, 3 = Other/Symlink, -1 = error
+fn readdir_next_kind(ctx: &SearchCtx, iter: DirIter, cur_path: &Array<U8>, name_out: &Array<U8>) -> I32 {
+    bytes_buf_clear(name_out);
+    match dir_iter_next(iter, name_out) {
+        Err(e) => {
+            report_io_err(ctx, cur_path, e);
+            -1
+        }
+        Ok(opt) => match opt {
+            None => 0
+            Some(ent) => match ent.kind {
+                Regular => 1
+                Directory => 2
+                Symlink => 3
+                Other => 3
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Pattern classification & helpers
+// ============================================================================
+
+fn is_regex_meta(b: U8) -> Bool {
+    b == b'^' || b == b'$' || b == b'.' || b == b'*' || b == b'+' ||
+    b == b'?' || b == b'(' || b == b')' || b == b'[' || b == b']' ||
+    b == b'{' || b == b'}' || b == b'|' || b == b'\\'
+}
+
+fn pattern_is_pure_literal(pat: &Array<U8>) -> Bool {
+    let n = pat.length;
+    var i = 0u32;
+    while i < n {
+        if is_regex_meta(pat[i]) { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn bytes_has_ascii_alpha(buf: &Array<U8>) -> Bool {
+    let n = buf.length;
+    var i = 0u32;
+    while i < n {
+        if ascii_is_alpha(buf[i]) { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+fn append_regex_escaped(dst: &Array<U8>, src: &Array<U8>) -> Unit {
+    let n = src.length;
+    var i = 0u32;
+    while i < n {
+        let b = src[i];
+        if is_regex_meta(b) { dst.push(b'\\'); }
+        dst.push(b);
+        i = i + 1u32;
+    }
+}
+
+// Expands ASCII letters in a regex pattern into case-insensitive forms so
+// stdlib/regex.dew supports -i/--ignore-case on full regular expressions.
+fn expand_regex_ci(src: &Array<U8>, dst: &Array<U8>) -> Unit {
+    bytes_buf_clear(dst);
+    let n = src.length;
+    var i = 0u32;
+    var in_class = false;
+    var class_first = false;
+    while i < n {
+        let ch = src[i];
+        if !in_class {
+            if ch == b'\\' && i + 1u32 < n {
+                dst.push(ch);
+                dst.push(src[i + 1u32]);
+                i = i + 2u32;
+                continue;
+            }
+            if ch == b'[' {
+                in_class = true;
+                class_first = true;
+                dst.push(ch);
+                i = i + 1u32;
+                if i < n && src[i] == b'^' {
+                    dst.push(b'^');
+                    i = i + 1u32;
+                }
+                continue;
+            }
+            if ascii_is_alpha(ch) {
+                dst.push(b'[');
+                dst.push(ascii_lower(ch));
+                dst.push(ascii_upper(ch));
+                dst.push(b']');
+                i = i + 1u32;
+                continue;
+            }
+            dst.push(ch);
+            i = i + 1u32;
+        } else {
+            if ch == b']' && !class_first {
+                in_class = false;
+                dst.push(ch);
+                i = i + 1u32;
+                continue;
+            }
+            class_first = false;
+            if ch == b'\\' && i + 1u32 < n {
+                dst.push(ch);
+                dst.push(src[i + 1u32]);
+                i = i + 2u32;
+                continue;
+            }
+            if i + 2u32 < n && src[i + 1u32] == b'-' && src[i + 2u32] != b']' {
+                let hi = src[i + 2u32];
+                dst.push(ch);
+                dst.push(b'-');
+                dst.push(hi);
+                if ascii_is_lower(ch) && ascii_is_lower(hi) {
+                    dst.push(ascii_upper(ch));
+                    dst.push(b'-');
+                    dst.push(ascii_upper(hi));
+                } else if ascii_is_upper(ch) && ascii_is_upper(hi) {
+                    dst.push(ascii_lower(ch));
+                    dst.push(b'-');
+                    dst.push(ascii_lower(hi));
+                }
+                i = i + 3u32;
+                continue;
+            }
+            if ascii_is_alpha(ch) {
+                dst.push(ascii_lower(ch));
+                dst.push(ascii_upper(ch));
+                i = i + 1u32;
+                continue;
+            }
+            dst.push(ch);
+            i = i + 1u32;
+        }
+    }
+}
+
+fn byte_rarity(b: U8) -> U32 {
+    if b >= 128u8 { return 95u32; }
+    if b == b' ' || b == b'\t' { return 1u32; }
+    if b == b'e' || b == b't' || b == b'a' || b == b'o' || b == b'i' || b == b'n' { return 5u32; }
+    if b == b's' || b == b'r' || b == b'l' || b == b'd' || b == b'c' || b == b'm' { return 10u32; }
+    if b >= b'0' && b <= b'9' { return 12u32; }
+    if b == b'-' || b == b'=' || b == b':' || b == b'.' || b == b'/' || b == b',' { return 15u32; }
+    if b >= b'a' && b <= b'z' { return 25u32; }
+    if b == b'O' || b == b'I' || b == b'N' || b == b'F' || b == b'T' { return 50u32; }
+    if b == b'E' || b == b'R' || b == b'S' || b == b'A' || b == b'D' { return 65u32; }
+    if b >= b'A' && b <= b'Z' { return 80u32; }
+    85u32
+}
+
+fn select_rare_byte(needle: &Array<U8>) -> U32 {
+    let n = needle.length;
+    if n <= 1u32 { return 0u32; }
+    var best_i = 0u32;
+    var best_score = byte_rarity(needle[0u32]);
+    var i = 1u32;
+    while i < n {
+        let sc = byte_rarity(needle[i]);
+        if sc > best_score {
+            best_score = sc;
+            best_i = i;
+        }
+        i = i + 1u32;
+    }
+    best_i
+}
+
+// ============================================================================
+// Fast SWAR buffer scanning primitives
+// ============================================================================
+
+// Counts '\n' bytes in buf[start .. end) using 32-byte unrolled SWAR find_byte.
+fn count_newlines_range(buf: &Array<U8>, start: U32, end: U32) -> U64 {
+    var count = 0u64;
+    var pos = start;
+    while pos < end {
+        let hit = find_byte_pos(buf, b'\n', pos);
+        if hit == NO_POS || hit >= end { break; }
+        count = count + 1u64;
+        pos = hit + 1u32;
+    }
+    count
+}
+
+// Counts lines in a chunk buf[0 .. buf.length).
+fn count_lines_in_chunk(buf: &Array<U8>) -> U64 {
+    let n = buf.length;
+    if n == 0u32 { return 0u64; }
+    var lines = count_newlines_range(buf, 0u32, n);
+    if buf[n - 1u32] != b'\n' {
+        lines = lines + 1u64;
+    }
+    lines
+}
+
+// Finds start of the line containing `at`, stopping at `floor`.
+fn find_line_start(buf: &Array<U8>, floor: U32, at: U32) -> U32 {
+    var p = at;
+    while p > floor {
+        if buf[p - 1u32] == b'\n' { return p; }
+        p = p - 1u32;
+    }
+    floor
+}
+
+// Fast literal search in buf[pos .. buf.length):
+// Uses 32-byte unrolled SWAR rare-byte search + word-level verify, with automatic
+// fallback to dual-byte SWAR (ds_bytes_find_slice) if false positives spike.
+fn find_literal_in_buf(
+    buf: &Array<U8>,
+    pos: U32,
+    needle: &Array<U8>,
+    rare_idx: U32,
+    rare_byte: U8,
+    use_rare: Bool
+) -> U32 {
+    let nlen = needle.length;
+    let blen = buf.length;
+    if nlen == 0u32 {
+        return if pos <= blen { pos } else { NO_POS };
+    }
+    if pos >= blen || nlen > blen - pos { return NO_POS; }
+    if nlen == 1u32 {
+        return find_byte_pos(buf, rare_byte, pos);
+    }
+    if !use_rare {
+        return find_slice_pos(buf, needle, pos);
+    }
+    let last_idx = nlen - 1u32;
+    let n0 = needle[0u32];
+    let nlast = needle[last_idx];
+    let rare_u32 = u32_from_u8(rare_byte);
+    var search = pos + rare_idx;
+    let max_hit = blen - (nlen - rare_idx);
+    let stop = max_hit + 1u32;
+    var fp = 0u32;
+    while search < stop {
+        let hit = rt_bytes_find_byte(buf, search, stop, rare_u32);
+        if hit == NO_POS { return NO_POS; }
+        let cand = hit - rare_idx;
+        if buf[cand] == n0 && buf[cand + last_idx] == nlast {
+            if nlen <= 2u32 { return cand; }
+            if nlen <= 16u32 {
+                var k = 1u32;
+                var ok = true;
+                while k < last_idx {
+                    if buf[cand + k] != needle[k] {
+                        ok = false;
+                        break;
+                    }
+                    k = k + 1u32;
+                }
+                if ok { return cand; }
+            } else if rt_bytes_equal(buf, cand, needle, 0u32, nlen) {
+                return cand;
+            }
+        }
+        fp = fp + 1u32;
+        if fp >= 16u32 {
+            return rt_bytes_find_slice(buf, cand + 1u32, needle);
+        }
+        search = hit + 1u32;
+    }
+    NO_POS
+}
+
+// ============================================================================
+// Output helpers
+// ============================================================================
+
+fn emit_count_line(ctx: &SearchCtx, path: &Array<U8>, count: U64) -> Unit {
+    if ctx.show_filename {
+        let _ = ctx.out.write_all(path);
+        let _ = ctx.out.write_byte(b':');
+    }
+    let _ = ctx.out.write_dec_u64(count);
+    let _ = ctx.out.write_byte(b'\n');
+}
+
+fn emit_match_line(
+    ctx: &SearchCtx,
+    path: &Array<U8>,
+    line_num: U64,
+    src: &Array<U8>,
+    start: U32,
+    end: U32
+) -> Unit {
+    if ctx.show_filename {
+        let _ = ctx.out.write_all(path);
+        let _ = ctx.out.write_byte(b':');
+    }
+    if ctx.show_line_number {
+        let _ = ctx.out.write_dec_u64(line_num);
+        let _ = ctx.out.write_byte(b':');
+    }
+    if end > start {
+        let _ = ctx.out.write_slice(src, start, end - start);
+    }
+    let _ = ctx.out.write_byte(b'\n');
+}
+
+fn report_io_err(ctx: &SearchCtx, path: &Array<U8>, err: IoError) -> Unit {
+    let _ = ctx.err_out.write_str("dwgrep: ");
+    let _ = ctx.err_out.write_all(path);
+    let _ = ctx.err_out.write_str(": ");
+    let _ = ctx.err_out.write_str(io_error_name(err));
+    let _ = ctx.err_out.write_byte(b'\n');
+    let _ = ctx.err_out.flush();
+    ctx.had_error = true;
+}
+
+// ============================================================================
+// Per-chunk matching engines
+// ============================================================================
+
+// Fast path: count matching lines in `scan_buf` using hoisted match-jumping SWAR search.
+fn count_chunk_literal(ctx: &SearchCtx, scan_buf: &Array<U8>) -> U64 {
+    let blen = scan_buf.length;
+    if blen == 0u32 { return 0u64; }
+    if ctx.pat_has_nl {
+        return if ctx.invert_match { count_lines_in_chunk(scan_buf) } else { 0u64 };
+    }
+    if ctx.pat_empty {
+        return if ctx.invert_match { 0u64 } else { count_lines_in_chunk(scan_buf) };
+    }
+    let nlen = ctx.needle.length;
+    var matches = 0u64;
+    if nlen == 1u32 {
+        let b0 = u32_from_u8(ctx.rare_byte);
+        var pos = 0u32;
+        while pos < blen {
+            let hit = rt_bytes_find_byte(scan_buf, pos, blen, b0);
+            if hit == NO_POS { break; }
+            matches = matches + 1u64;
+            let nl = rt_bytes_find_byte(scan_buf, hit + 1u32, blen, 10u32);
+            if nl == NO_POS { break; }
+            pos = nl + 1u32;
+        }
+    } else if ctx.use_rare_scan && blen >= nlen {
+        let rare_idx = ctx.rare_idx;
+        let rare_u32 = u32_from_u8(ctx.rare_byte);
+        let last_idx = nlen - 1u32;
+        let n0 = ctx.needle[0u32];
+        let nlast = ctx.needle[last_idx];
+        let stop = blen - (nlen - rare_idx) + 1u32;
+        var pos = 0u32;
+        var fp = 0u32;
+        while pos + rare_idx < stop {
+            let hit = rt_bytes_find_byte(scan_buf, pos + rare_idx, stop, rare_u32);
+            if hit == NO_POS { break; }
+            let cand = hit - rare_idx;
+            var ok = false;
+            if scan_buf[cand] == n0 && scan_buf[cand + last_idx] == nlast {
+                if nlen <= 2u32 {
+                    ok = true;
+                } else if nlen <= 16u32 {
+                    ok = true;
+                    var k = 1u32;
+                    while k < last_idx {
+                        if scan_buf[cand + k] != ctx.needle[k] {
+                            ok = false;
+                            break;
+                        }
+                        k = k + 1u32;
+                    }
+                } else {
+                    ok = rt_bytes_equal(scan_buf, cand, &ctx.needle, 0u32, nlen);
+                }
+            }
+            if ok {
+                matches = matches + 1u64;
+                fp = 0u32;
+                let nl = rt_bytes_find_byte(scan_buf, cand + nlen, blen, 10u32);
+                if nl == NO_POS { break; }
+                pos = nl + 1u32;
+            } else {
+                fp = fp + 1u32;
+                if fp >= 32u32 {
+                    // Too many false positives on rare byte — finish this chunk with dual-byte SWAR
+                    pos = cand + 1u32;
+                    while pos < blen {
+                        let sh = rt_bytes_find_slice(scan_buf, pos, &ctx.needle);
+                        if sh == NO_POS { break; }
+                        matches = matches + 1u64;
+                        let nl = rt_bytes_find_byte(scan_buf, sh + nlen, blen, 10u32);
+                        if nl == NO_POS { break; }
+                        pos = nl + 1u32;
+                    }
+                    break;
+                }
+                pos = cand + 1u32;
+            }
+        }
+    } else {
+        var pos = 0u32;
+        while pos < blen {
+            let hit = rt_bytes_find_slice(scan_buf, pos, &ctx.needle);
+            if hit == NO_POS { break; }
+            matches = matches + 1u64;
+            let nl = rt_bytes_find_byte(scan_buf, hit + nlen, blen, 10u32);
+            if nl == NO_POS { break; }
+            pos = nl + 1u32;
+        }
+    }
+    if ctx.invert_match {
+        let total = count_lines_in_chunk(scan_buf);
+        if total >= matches { total - matches } else { 0u64 }
+    } else {
+        matches
+    }
+}
+
+// Fast path: check whether `scan_buf` has at least one matching line (for -l / -q).
+fn chunk_has_match_literal(ctx: &SearchCtx, scan_buf: &Array<U8>) -> Bool {
+    let blen = scan_buf.length;
+    if blen == 0u32 { return false; }
+    if !ctx.invert_match {
+        if ctx.pat_has_nl { return false; }
+        if ctx.pat_empty { return true; }
+        return find_literal_in_buf(scan_buf, 0u32, &ctx.needle, ctx.rare_idx, ctx.rare_byte, ctx.use_rare_scan) != NO_POS;
+    }
+    count_chunk_literal(ctx, scan_buf) > 0u64
+}
+
+// Processes a chunk for line-output mode with literal matching (no invert).
+fn emit_chunk_literal_normal(
+    ctx: &SearchCtx,
+    path: &Array<U8>,
+    orig_buf: &Array<U8>,
+    scan_buf: &Array<U8>,
+    start_line_num: U64
+) -> U64 {
+    let blen = scan_buf.length;
+    if blen == 0u32 { return start_line_num; }
+    var line_num = start_line_num;
+    if ctx.pat_has_nl {
+        if ctx.show_line_number { line_num = line_num + count_newlines_range(scan_buf, 0u32, blen); }
+        return line_num;
+    }
+    if ctx.pat_empty {
+        var pos = 0u32;
+        while pos < blen {
+            let nl = find_byte_pos(scan_buf, b'\n', pos);
+            let line_end = if nl == NO_POS { blen } else { nl };
+            emit_match_line(ctx, path, line_num, orig_buf, pos, line_end);
+            ctx.any_match = true;
+            if line_end >= blen { break; }
+            pos = line_end + 1u32;
+            line_num = line_num + 1u64;
+        }
+        return line_num;
+    }
+    let nlen = ctx.needle.length;
+    var pos = 0u32;
+    var counted_to = 0u32;
+    while pos < blen {
+        let hit = find_literal_in_buf(scan_buf, pos, &ctx.needle, ctx.rare_idx, ctx.rare_byte, ctx.use_rare_scan);
+        if hit == NO_POS { break; }
+        let line_start = find_line_start(scan_buf, pos, hit);
+        let nl = find_byte_pos(scan_buf, b'\n', hit + nlen);
+        let line_end = if nl == NO_POS { blen } else { nl };
+        if ctx.show_line_number {
+            line_num = line_num + count_newlines_range(scan_buf, counted_to, line_start);
+            counted_to = line_start;
+        }
+        emit_match_line(ctx, path, line_num, orig_buf, line_start, line_end);
+        ctx.any_match = true;
+        if line_end >= blen {
+            if ctx.show_line_number { counted_to = blen; }
+            break;
+        }
+        pos = line_end + 1u32;
+        if ctx.show_line_number {
+            line_num = line_num + 1u64;
+            counted_to = pos;
+        }
+    }
+    if ctx.show_line_number && counted_to < blen {
+        line_num = line_num + count_newlines_range(scan_buf, counted_to, blen);
+    }
+    line_num
+}
+
+// Emits all lines in orig_buf[from .. to) (used by inverted literal matching).
+fn emit_all_lines_range(
+    ctx: &SearchCtx,
+    path: &Array<U8>,
+    orig_buf: &Array<U8>,
+    from: U32,
+    to: U32,
+    start_line_num: U64
+) -> U64 {
+    var line_num = start_line_num;
+    var pos = from;
+    while pos < to {
+        let nl = find_byte_pos(orig_buf, b'\n', pos);
+        let line_end = if nl == NO_POS || nl >= to { to } else { nl };
+        emit_match_line(ctx, path, line_num, orig_buf, pos, line_end);
+        ctx.any_match = true;
+        if line_end >= to { break; }
+        pos = line_end + 1u32;
+        line_num = line_num + 1u64;
+    }
+    line_num
+}
+
+// Processes a chunk for line-output mode with inverted literal matching (-v).
+fn emit_chunk_literal_invert(
+    ctx: &SearchCtx,
+    path: &Array<U8>,
+    orig_buf: &Array<U8>,
+    scan_buf: &Array<U8>,
+    start_line_num: U64
+) -> U64 {
+    let blen = scan_buf.length;
+    if blen == 0u32 { return start_line_num; }
+    if ctx.pat_has_nl {
+        return emit_all_lines_range(ctx, path, orig_buf, 0u32, blen, start_line_num);
+    }
+    if ctx.pat_empty {
+        if ctx.show_line_number {
+            return start_line_num + count_newlines_range(scan_buf, 0u32, blen);
+        }
+        return start_line_num;
+    }
+    let nlen = ctx.needle.length;
+    var line_num = start_line_num;
+    var pos = 0u32;
+    while pos < blen {
+        let hit = find_literal_in_buf(scan_buf, pos, &ctx.needle, ctx.rare_idx, ctx.rare_byte, ctx.use_rare_scan);
+        if hit == NO_POS {
+            line_num = emit_all_lines_range(ctx, path, orig_buf, pos, blen, line_num);
+            break;
+        }
+        let line_start = find_line_start(scan_buf, pos, hit);
+        if line_start > pos {
+            line_num = emit_all_lines_range(ctx, path, orig_buf, pos, line_start, line_num);
+        }
+        let nl = find_byte_pos(scan_buf, b'\n', hit + nlen);
+        let line_end = if nl == NO_POS { blen } else { nl };
+        if line_end >= blen { break; }
+        pos = line_end + 1u32;
+        line_num = line_num + 1u64;
+    }
+    line_num
+}
+
+// General chunk processor for regex mode.
+fn process_chunk_regex(
+    ctx: &SearchCtx,
+    path: &Array<U8>,
+    file_matches: &Array<U64>,
+    line_num_box: &Array<U64>
+) -> Bool {
+    let blen = ctx.buf.length;
+    var pos = 0u32;
+    var line_num = line_num_box[0u32];
+    var matches = file_matches[0u32];
+    let want_stop = ctx.files_with_matches || ctx.quiet;
+    while pos < blen {
+        let nl = find_byte_pos(&ctx.buf, b'\n', pos);
+        let line_end = if nl == NO_POS { blen } else { nl };
+        bytes_buf_clear(&ctx.line_buf);
+        if line_end > pos {
+            let _ = bytes_slice_append(&ctx.line_buf, &ctx.buf, pos, line_end);
+        }
+        var matched = ctx.re.is_match(&ctx.line_buf);
+        if ctx.invert_match { matched = !matched; }
+        if matched {
+            matches = matches + 1u64;
+            ctx.any_match = true;
+            if want_stop {
+                file_matches[0u32] = matches;
+                line_num_box[0u32] = line_num;
+                return true;
+            }
+            if !ctx.count_only {
+                emit_match_line(ctx, path, line_num, &ctx.buf, pos, line_end);
+            }
+        }
+        if line_end >= blen { break; }
+        pos = line_end + 1u32;
+        line_num = line_num + 1u64;
+    }
+    file_matches[0u32] = matches;
+    line_num_box[0u32] = line_num;
+    false
+}
+
+// Unified chunk dispatcher for ctx.buf[0 .. ctx.buf.length).
+fn process_chunk(
+    ctx: &SearchCtx,
+    path: &Array<U8>,
+    file_matches: &Array<U64>,
+    line_num_box: &Array<U64>
+) -> Bool {
+    if ctx.buf.length == 0u32 { return false; }
+    if !ctx.is_literal {
+        return process_chunk_regex(ctx, path, file_matches, line_num_box);
+    }
+    if ctx.quiet || ctx.files_with_matches {
+        if ctx.literal_ci {
+            let _ = bytes_buf_to_ascii_lower(&ctx.buf);
+        }
+        if chunk_has_match_literal(ctx, &ctx.buf) {
+            file_matches[0u32] = file_matches[0u32] + 1u64;
+            ctx.any_match = true;
+            return true;
+        }
+        return false;
+    }
+    if ctx.count_only {
+        if ctx.literal_ci {
+            let _ = bytes_buf_to_ascii_lower(&ctx.buf);
+        }
+        let c = count_chunk_literal(ctx, &ctx.buf);
+        if c > 0u64 {
+            file_matches[0u32] = file_matches[0u32] + c;
+            ctx.any_match = true;
+        }
+        return false;
+    }
+    // Line-output mode
+    if ctx.literal_ci {
+        bytes_buf_clear(&ctx.lower_buf);
+        let _ = bytes_append_buf(&ctx.lower_buf, &ctx.buf);
+        let _ = bytes_buf_to_ascii_lower(&ctx.lower_buf);
+        if ctx.invert_match {
+            line_num_box[0u32] = emit_chunk_literal_invert(ctx, path, &ctx.buf, &ctx.lower_buf, line_num_box[0u32]);
+        } else {
+            line_num_box[0u32] = emit_chunk_literal_normal(ctx, path, &ctx.buf, &ctx.lower_buf, line_num_box[0u32]);
+        }
+    } else {
+        if ctx.invert_match {
+            line_num_box[0u32] = emit_chunk_literal_invert(ctx, path, &ctx.buf, &ctx.buf, line_num_box[0u32]);
+        } else {
+            line_num_box[0u32] = emit_chunk_literal_normal(ctx, path, &ctx.buf, &ctx.buf, line_num_box[0u32]);
+        }
+    }
+    false
+}
+
+fn finalize_file_output(ctx: &SearchCtx, path: &Array<U8>, count: U64) -> Unit {
+    if count == 0u64 || ctx.quiet { return; }
+    if ctx.files_with_matches {
+        let _ = ctx.out.write_all(path);
+        let _ = ctx.out.write_byte(b'\n');
+    } else if ctx.count_only {
+        emit_count_line(ctx, path, count);
+    }
+}
+
+// ============================================================================
+// Streaming Reader search (used for large files and stdin)
+// ============================================================================
+
+fn search_reader(ctx: &SearchCtx, reader: &Reader, path: &Array<U8>) -> Unit {
+    let file_matches: Array<U64> = [0u64];
+    let line_num_box: Array<U64> = [1u64];
+    bytes_buf_clear(&ctx.buf);
+    bytes_buf_clear(&ctx.carry);
+    var stopped = false;
+
+    while !stopped {
+        let got = read_chunk_into(ctx, reader, path);
+        if got < 0 { return; }
+        if got == 0 {
+            if ctx.buf.length > 0u32 {
+                let _ = process_chunk(ctx, path, &file_matches, &line_num_box);
+            }
+            break;
+        }
+        let last_nl = rfind_byte_pos(&ctx.buf, b'\n');
+        if last_nl != NO_POS {
+            let scan_len = last_nl + 1u32;
+            bytes_buf_clear(&ctx.carry);
+            if scan_len < ctx.buf.length {
+                let _ = bytes_slice_append(&ctx.carry, &ctx.buf, scan_len, ctx.buf.length);
+            }
+            let _ = bytes_buf_truncate(&ctx.buf, scan_len);
+            stopped = process_chunk(ctx, path, &file_matches, &line_num_box);
+            bytes_buf_clear(&ctx.buf);
+            if !stopped && ctx.carry.length > 0u32 {
+                let _ = bytes_append_buf(&ctx.buf, &ctx.carry);
+            }
+        }
+    }
+    finalize_file_output(ctx, path, file_matches[0u32]);
+}
+
+// Searches a single file path. When `try_small_fast` is true (walked files), uses
+// Files::read_path (zero fs-table lock, 1 scratch page) for files <= 64 KiB and
+// transparently falls back to 256 KiB chunked streaming for larger files or errors.
+fn search_file(ctx: &SearchCtx, path: &Array<U8>, try_small_fast: Bool) -> Unit {
+    if try_small_fast {
+        bytes_buf_clear(&ctx.buf);
+        if Files::read_path(path, &ctx.buf, SMALL_FILE_LIMIT) {
+            let file_matches: Array<U64> = [0u64];
+            let line_num_box: Array<U64> = [1u64];
+            let _ = process_chunk(ctx, path, &file_matches, &line_num_box);
+            finalize_file_output(ctx, path, file_matches[0u32]);
+            return;
+        }
+    }
+    let file = match fs_open_read_bytes(path) {
+        Ok(f) => f
+        Err(e) => {
+            report_io_err(ctx, path, e);
+            return;
+        }
+    };
+    let reader = file_reader_with_cap(file, STREAM_CHUNK_CAP);
+    search_reader(ctx, &reader, path);
+    let _ = file_close(file);
+}
+
+fn search_stdin(ctx: &SearchCtx) -> Unit {
+    let label: Array<U8> = [];
+    let _ = bytes_append_string(&label, "<stdin>");
+    let reader = Reader::stdin_with_cap(STREAM_CHUNK_CAP);
+    search_reader(ctx, &reader, &label);
+}
+
+// ============================================================================
+// Iterative per-directory sorted DFS directory walker
+// ============================================================================
+
+fn compare_dir_entry(
+    names: &Array<U8>,
+    starts: &Array<U32>,
+    ends: &Array<U32>,
+    a: U32,
+    b: U32,
+    desc: Bool
+) -> I32 {
+    let cmp = bytes_slice_compare(names, starts[a], ends[a], starts[b], ends[b]);
+    if desc { 0 - cmp } else { cmp }
+}
+
+// In-place insertion/heapsort over `order[0 .. n)` using byte-order LC_ALL=C comparison.
+fn sort_dir_order(
+    names: &Array<U8>,
+    starts: &Array<U32>,
+    ends: &Array<U32>,
+    order: &Array<U32>,
+    n: U32,
+    desc: Bool
+) -> Unit {
+    if n <= 1u32 { return; }
+    if n <= 20u32 {
+        var i = 1u32;
+        while i < n {
+            let key = order[i];
+            var j = i;
+            while j > 0u32 {
+                let prev = order[j - 1u32];
+                if compare_dir_entry(names, starts, ends, prev, key, desc) <= 0 { break; }
+                order[j] = prev;
+                j = j - 1u32;
+            }
+            order[j] = key;
+            i = i + 1u32;
+        }
+        return;
+    }
+    var start = n >> 1u32;
+    while start > 0u32 {
+        start = start - 1u32;
+        var root = start;
+        while true {
+            let left = (root << 1u32) + 1u32;
+            if left >= n { break; }
+            var best = left;
+            let right = left + 1u32;
+            if right < n && compare_dir_entry(names, starts, ends, order[right], order[left], desc) > 0 {
+                best = right;
+            }
+            if compare_dir_entry(names, starts, ends, order[best], order[root], desc) <= 0 {
+                break;
+            }
+            let tmp = order[root]; order[root] = order[best]; order[best] = tmp;
+            root = best;
+        }
+    }
+    var heap_end = n - 1u32;
+    while heap_end > 0u32 {
+        let tmp0 = order[0u32]; order[0u32] = order[heap_end]; order[heap_end] = tmp0;
+        var root = 0u32;
+        while true {
+            let left = (root << 1u32) + 1u32;
+            if left >= heap_end { break; }
+            var best = left;
+            let right = left + 1u32;
+            if right < heap_end && compare_dir_entry(names, starts, ends, order[right], order[left], desc) > 0 {
+                best = right;
+            }
+            if compare_dir_entry(names, starts, ends, order[best], order[root], desc) <= 0 {
+                break;
+            }
+            let tmp = order[root]; order[root] = order[best]; order[best] = tmp;
+            root = best;
+        }
+        heap_end = heap_end - 1u32;
+    }
+}
+
+fn push_stack_item(
+    stack_bytes: &Array<U8>,
+    stack_starts: &Array<U32>,
+    stack_kinds: &Array<U8>,
+    stack_top: &Array<U32>,
+    path: &Array<U8>,
+    kind: U8
+) -> Unit {
+    let top = stack_top[0u32];
+    let start = stack_bytes.length;
+    let _ = bytes_append_buf(stack_bytes, path);
+    if top < stack_starts.length {
+        stack_starts[top] = start;
+        stack_kinds[top] = kind;
+    } else {
+        stack_starts.push(start);
+        stack_kinds.push(kind);
+    }
+    stack_top[0u32] = top + 1u32;
+}
+
+// Processes a single directory into the DFS stack (returns Unit so all Result
+// scratch slots from fs_read_dir_bytes / dir_iter_close are reclaimed per dir).
+fn walk_one_dir(
+    ctx: &SearchCtx,
+    cur_path: &Array<U8>,
+    stack_bytes: &Array<U8>,
+    stack_starts: &Array<U32>,
+    stack_kinds: &Array<U8>,
+    stack_top: &Array<U32>
+) -> Unit {
+    let iter = match fs_read_dir_bytes(cur_path) {
+        Ok(it) => it
+        Err(e) => {
+            report_io_err(ctx, cur_path, e);
+            return;
+        }
+    };
+
+    let entry_name: Array<U8> = [];
+    let dir_names: Array<U8> = [];
+    let dir_starts: Array<U32> = [];
+    let dir_ends: Array<U32> = [];
+    let dir_kinds: Array<U8> = [];
+    let dir_order: Array<U32> = [];
+    var entry_count = 0u32;
+    var has_subdir = false;
+
+    while true {
+        let ek = readdir_next_kind(ctx, iter, cur_path, &entry_name);
+        if ek <= 0 { break; }
+        let nlen = entry_name.length;
+        if nlen == 0u32 { continue; }
+        if !ctx.hidden && entry_name[0u32] == b'.' { continue; }
+        if ek != 1 && ek != 2 { continue; }
+        let ekind = if ek == 1 { 1u8 } else { 2u8 };
+        if ekind == 2u8 { has_subdir = true; }
+        let ns = dir_names.length;
+        let _ = bytes_append_buf(&dir_names, &entry_name);
+        let ne = dir_names.length;
+        dir_starts.push(ns);
+        dir_ends.push(ne);
+        dir_kinds.push(ekind);
+        dir_order.push(entry_count);
+        entry_count = entry_count + 1u32;
+    }
+    let _ = dir_iter_close(iter);
+
+    if entry_count == 0u32 { return; }
+
+    if ctx.sort_mode != SORT_NONE {
+        sort_dir_order(&dir_names, &dir_starts, &dir_ends, &dir_order, entry_count, ctx.sort_mode == SORT_PATH_DESC);
+    }
+
+    let child_path: Array<U8> = [];
+    let _ = bytes_append_buf(&child_path, cur_path);
+    if child_path.length > 0u32 && child_path[child_path.length - 1u32] != b'/' {
+        child_path.push(b'/');
+    }
+    let prefix_len = child_path.length;
+
+    if !has_subdir {
+        // Leaf directory fast path: search files directly without stack push/pop
+        var i = 0u32;
+        while i < entry_count {
+            if ctx.quiet && ctx.any_match { return; }
+            let k = dir_order[i];
+            let _ = bytes_buf_truncate(&child_path, prefix_len);
+            let _ = bytes_slice_append(&child_path, &dir_names, dir_starts[k], dir_ends[k]);
+            search_file(ctx, &child_path, true);
+            i = i + 1u32;
+        }
+    } else {
+        // Push in reverse order so DFS pops in exact forward sorted order
+        var i = entry_count;
+        while i > 0u32 {
+            i = i - 1u32;
+            let k = dir_order[i];
+            let _ = bytes_buf_truncate(&child_path, prefix_len);
+            let _ = bytes_slice_append(&child_path, &dir_names, dir_starts[k], dir_ends[k]);
+            push_stack_item(stack_bytes, stack_starts, stack_kinds, stack_top, &child_path, dir_kinds[k]);
+        }
+    }
+}
+
+fn walk_directory(ctx: &SearchCtx, root_path: &Array<U8>) -> Unit {
+    let stack_bytes: Array<U8> = [];
+    let stack_starts: Array<U32> = [];
+    let stack_kinds: Array<U8> = [];
+    let stack_top: Array<U32> = [0u32];
+    let cur_path: Array<U8> = [];
+
+    push_stack_item(&stack_bytes, &stack_starts, &stack_kinds, &stack_top, root_path, 2u8);
+
+    while stack_top[0u32] > 0u32 {
+        if ctx.quiet && ctx.any_match { return; }
+        let idx = stack_top[0u32] - 1u32;
+        stack_top[0u32] = idx;
+        let pstart = stack_starts[idx];
+        let kind = stack_kinds[idx];
+
+        bytes_buf_clear(&cur_path);
+        let _ = bytes_slice_append(&cur_path, &stack_bytes, pstart, stack_bytes.length);
+        let _ = bytes_buf_truncate(&stack_bytes, pstart);
+
+        if kind == 1u8 {
+            search_file(ctx, &cur_path, true);
+        } else {
+            walk_one_dir(ctx, &cur_path, &stack_bytes, &stack_starts, &stack_kinds, &stack_top);
+        }
+    }
+}
+
+// ============================================================================
+// CLI parsing & entry point
+// ============================================================================
+
+fn print_help(out: &Writer) -> Unit {
+    let _ = out.write_str("dwgrep 0.1.0 - fast line-oriented searcher in pure Dew\n\n");
+    let _ = out.write_str("USAGE:\n    dwgrep [OPTIONS] PATTERN [PATH...]\n\n");
+    let _ = out.write_str("OPTIONS:\n");
+    let _ = out.write_str("    -c, --count               Print count of matching lines per file\n");
+    let _ = out.write_str("    -e, --regexp PATTERN      Pattern to search for (repeatable)\n");
+    let _ = out.write_str("    -F, --fixed-strings       Treat pattern as literal string\n");
+    let _ = out.write_str("    -H, --with-filename       Print file path with each match\n");
+    let _ = out.write_str("    -I, --no-filename         Never print file path\n");
+    let _ = out.write_str("    -i, --ignore-case         Case-insensitive search\n");
+    let _ = out.write_str("    -s, --case-sensitive      Case-sensitive search (default)\n");
+    let _ = out.write_str("    -l, --files-with-matches  Only print paths with matches\n");
+    let _ = out.write_str("    -n, --line-number         Show 1-based line numbers\n");
+    let _ = out.write_str("    -N, --no-line-number      Hide line numbers\n");
+    let _ = out.write_str("    -q, --quiet               Suppress output; exit 0 on match\n");
+    let _ = out.write_str("    -v, --invert-match        Select non-matching lines\n");
+    let _ = out.write_str("    -., --hidden              Search hidden files and directories\n");
+    let _ = out.write_str("    --sort MODE               Sort results ascending (none, path)\n");
+    let _ = out.write_str("    --sortr MODE              Sort results descending (none, path)\n");
+    let _ = out.write_str("    -h, --help                Show help and exit\n");
+    let _ = out.write_str("    -V, --version             Show version and exit\n");
+    let _ = out.flush();
+}
+
+fn parse_sort_value(val: &Array<U8>, reverse: Bool, out_mode: &Array<U32>) -> Bool {
+    if bytes_buf_eq_str(val, "none") {
+        out_mode[0u32] = SORT_NONE;
+        return true;
+    }
+    if bytes_buf_eq_str(val, "path") {
+        out_mode[0u32] = if reverse { SORT_PATH_DESC } else { SORT_PATH_ASC };
+        return true;
+    }
+    false
+}
+
+fn report_usage_err(err_out: &Writer, msg: String, detail: &Array<U8>) -> I32 {
+    let _ = err_out.write_str("dwgrep: ");
+    let _ = err_out.write_str(msg);
+    if detail.length > 0u32 {
+        let _ = err_out.write_all(detail);
+    }
+    let _ = err_out.write_byte(b'\n');
+    let _ = err_out.flush();
+    2
+}
+
+fn dispatch_cli_path(ctx: &SearchCtx, cur: &Array<U8>, explicit_filename: U32) -> Unit {
+    match fs_stat_bytes(cur) {
+        Err(e) => {
+            report_io_err(ctx, cur, e);
+        }
+        Ok(st) => {
+            match st.kind {
+                Directory => {
+                    if explicit_filename == 0u32 { ctx.show_filename = true; }
+                    walk_directory(ctx, cur);
+                }
+                _ => {
+                    search_file(ctx, cur, false);
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> I32 {
+    let ctx = SearchCtx::{
+        count_only: false
+        files_with_matches: false
+        show_line_number: false
+        ignore_case: false
+        fixed_strings: false
+        invert_match: false
+        quiet: false
+        hidden: false
+        show_filename: false
+        sort_mode: SORT_NONE
+
+        is_literal: true
+        pat_empty: false
+        pat_has_nl: false
+        literal_ci: false
+        rare_idx: 0u32
+        rare_byte: 0u8
+        use_rare_scan: false
+
+        needle: []
+        re: Regex::new()
+        buf: []
+        carry: []
+        lower_buf: []
+        line_buf: []
+
+        out: Writer::stdout_with_cap(65536u32)
+        err_out: Writer::stderr()
+        any_match: false
+        had_error: false
+    };
+
+    let patterns = StringList::new();
+    let paths = StringList::new();
+    var explicit_filename = 0u32; // 0 = auto, 1 = -H, 2 = -I
+    var end_of_flags = false;
+
+    let argc = Args::count();
+    let arg: Array<U8> = [];
+    let next_arg: Array<U8> = [];
+    let tmp_val: Array<U8> = [];
+    let empty_buf: Array<U8> = [];
+    let sort_box: Array<U32> = [SORT_NONE];
+
+    var i = 1u32;
+    while i < argc {
+        bytes_buf_clear(&arg);
+        if !Args::get(i, &arg) { break; }
+        i = i + 1u32;
+
+        if !end_of_flags && arg.length >= 2u32 && arg[0u32] == b'-' {
+            if bytes_buf_eq_str(&arg, "--") {
+                end_of_flags = true;
+                continue;
+            }
+            if arg[1u32] == b'-' {
+                // Long options
+                if bytes_buf_eq_str(&arg, "--help") {
+                    print_help(&ctx.out);
+                    return 0;
+                } else if bytes_buf_eq_str(&arg, "--version") {
+                    let _ = ctx.out.write_str("dwgrep 0.1.0\n");
+                    let _ = ctx.out.flush();
+                    return 0;
+                } else if bytes_buf_eq_str(&arg, "--count") {
+                    ctx.count_only = true;
+                    ctx.files_with_matches = false;
+                } else if bytes_buf_eq_str(&arg, "--files-with-matches") {
+                    ctx.files_with_matches = true;
+                    ctx.count_only = false;
+                } else if bytes_buf_eq_str(&arg, "--line-number") {
+                    ctx.show_line_number = true;
+                } else if bytes_buf_eq_str(&arg, "--no-line-number") {
+                    ctx.show_line_number = false;
+                } else if bytes_buf_eq_str(&arg, "--ignore-case") {
+                    ctx.ignore_case = true;
+                } else if bytes_buf_eq_str(&arg, "--case-sensitive") {
+                    ctx.ignore_case = false;
+                } else if bytes_buf_eq_str(&arg, "--fixed-strings") {
+                    ctx.fixed_strings = true;
+                } else if bytes_buf_eq_str(&arg, "--invert-match") {
+                    ctx.invert_match = true;
+                } else if bytes_buf_eq_str(&arg, "--with-filename") {
+                    explicit_filename = 1u32;
+                } else if bytes_buf_eq_str(&arg, "--no-filename") {
+                    explicit_filename = 2u32;
+                } else if bytes_buf_eq_str(&arg, "--quiet") {
+                    ctx.quiet = true;
+                } else if bytes_buf_eq_str(&arg, "--hidden") {
+                    ctx.hidden = true;
+                } else if bytes_buf_eq_str(&arg, "--no-hidden") {
+                    ctx.hidden = false;
+                } else if bytes_buf_eq_str(&arg, "--sort-files") {
+                    ctx.sort_mode = SORT_PATH_ASC;
+                } else if bytes_buf_eq_str(&arg, "--no-sort-files") {
+                    ctx.sort_mode = SORT_NONE;
+                } else if bytes_buf_eq_str(&arg, "--sort") || bytes_buf_eq_str(&arg, "--sortr") {
+                    let rev = bytes_buf_eq_str(&arg, "--sortr");
+                    if i >= argc {
+                        return report_usage_err(&ctx.err_out, "flag requires a value: ", &arg);
+                    }
+                    bytes_buf_clear(&next_arg);
+                    let _ = Args::get(i, &next_arg);
+                    i = i + 1u32;
+                    if !parse_sort_value(&next_arg, rev, &sort_box) {
+                        return report_usage_err(&ctx.err_out, "unrecognized sort mode: ", &next_arg);
+                    }
+                    ctx.sort_mode = sort_box[0u32];
+                } else if bytes_buf_starts_with_str(&arg, "--sort=") {
+                    bytes_buf_clear(&tmp_val);
+                    let _ = bytes_slice_append(&tmp_val, &arg, 7u32, arg.length);
+                    if !parse_sort_value(&tmp_val, false, &sort_box) {
+                        return report_usage_err(&ctx.err_out, "unrecognized sort mode: ", &tmp_val);
+                    }
+                    ctx.sort_mode = sort_box[0u32];
+                } else if bytes_buf_starts_with_str(&arg, "--sortr=") {
+                    bytes_buf_clear(&tmp_val);
+                    let _ = bytes_slice_append(&tmp_val, &arg, 8u32, arg.length);
+                    if !parse_sort_value(&tmp_val, true, &sort_box) {
+                        return report_usage_err(&ctx.err_out, "unrecognized sort mode: ", &tmp_val);
+                    }
+                    ctx.sort_mode = sort_box[0u32];
+                } else if bytes_buf_eq_str(&arg, "--regexp") {
+                    if i >= argc {
+                        return report_usage_err(&ctx.err_out, "flag requires a value: ", &arg);
+                    }
+                    bytes_buf_clear(&next_arg);
+                    let _ = Args::get(i, &next_arg);
+                    i = i + 1u32;
+                    let _ = patterns.push_bytes(&next_arg);
+                } else if bytes_buf_starts_with_str(&arg, "--regexp=") {
+                    bytes_buf_clear(&tmp_val);
+                    let _ = bytes_slice_append(&tmp_val, &arg, 9u32, arg.length);
+                    let _ = patterns.push_bytes(&tmp_val);
+                } else {
+                    return report_usage_err(&ctx.err_out, "unrecognized flag: ", &arg);
+                }
+                continue;
+            }
+
+            // Short flags (may be bundled, e.g. -cinF)
+            var j = 1u32;
+            while j < arg.length {
+                let c = arg[j];
+                if c == b'h' {
+                    print_help(&ctx.out);
+                    return 0;
+                } else if c == b'V' {
+                    let _ = ctx.out.write_str("dwgrep 0.1.0\n");
+                    let _ = ctx.out.flush();
+                    return 0;
+                } else if c == b'c' {
+                    ctx.count_only = true;
+                    ctx.files_with_matches = false;
+                } else if c == b'l' {
+                    ctx.files_with_matches = true;
+                    ctx.count_only = false;
+                } else if c == b'n' {
+                    ctx.show_line_number = true;
+                } else if c == b'N' {
+                    ctx.show_line_number = false;
+                } else if c == b'i' {
+                    ctx.ignore_case = true;
+                } else if c == b's' {
+                    ctx.ignore_case = false;
+                } else if c == b'F' {
+                    ctx.fixed_strings = true;
+                } else if c == b'v' {
+                    ctx.invert_match = true;
+                } else if c == b'H' {
+                    explicit_filename = 1u32;
+                } else if c == b'I' {
+                    explicit_filename = 2u32;
+                } else if c == b'q' {
+                    ctx.quiet = true;
+                } else if c == b'.' {
+                    ctx.hidden = true;
+                } else if c == b'e' {
+                    if j + 1u32 < arg.length {
+                        bytes_buf_clear(&tmp_val);
+                        let _ = bytes_slice_append(&tmp_val, &arg, j + 1u32, arg.length);
+                        let _ = patterns.push_bytes(&tmp_val);
+                    } else {
+                        if i >= argc {
+                            return report_usage_err(&ctx.err_out, "flag -e requires a pattern", &empty_buf);
+                        }
+                        bytes_buf_clear(&next_arg);
+                        let _ = Args::get(i, &next_arg);
+                        i = i + 1u32;
+                        let _ = patterns.push_bytes(&next_arg);
+                    }
+                    break;
+                } else {
+                    bytes_buf_clear(&tmp_val);
+                    tmp_val.push(b'-');
+                    tmp_val.push(c);
+                    return report_usage_err(&ctx.err_out, "unrecognized flag: ", &tmp_val);
+                }
+                j = j + 1u32;
+            }
+            continue;
+        }
+
+        // Positional argument
+        if patterns.count() == 0u32 {
+            let _ = patterns.push_bytes(&arg);
+        } else {
+            let _ = paths.push_bytes(&arg);
+        }
+    }
+
+    let pat_count = patterns.count();
+    if pat_count == 0u32 {
+        return report_usage_err(&ctx.err_out, "missing search pattern (try --help)", &empty_buf);
+    }
+
+    // Build compiled pattern (pure literal fast path vs Regex)
+    let raw_pat: Array<U8> = [];
+    if pat_count == 1u32 {
+        let _ = patterns.get(0u32, &raw_pat);
+        if ctx.fixed_strings || pattern_is_pure_literal(&raw_pat) {
+            ctx.is_literal = true;
+            ctx.pat_empty = raw_pat.length == 0u32;
+            ctx.pat_has_nl = find_byte_pos(&raw_pat, b'\n', 0u32) != NO_POS;
+            let _ = bytes_append_buf(&ctx.needle, &raw_pat);
+            if ctx.ignore_case && bytes_has_ascii_alpha(&ctx.needle) {
+                let _ = bytes_buf_to_ascii_lower(&ctx.needle);
+                ctx.literal_ci = true;
+            } else {
+                ctx.literal_ci = false;
+            }
+            if ctx.needle.length > 0u32 {
+                ctx.rare_idx = select_rare_byte(&ctx.needle);
+                ctx.rare_byte = ctx.needle[ctx.rare_idx];
+                ctx.use_rare_scan = true;
+            }
+        } else {
+            ctx.is_literal = false;
+            let re_src: Array<U8> = [];
+            if ctx.ignore_case {
+                expand_regex_ci(&raw_pat, &re_src);
+            } else {
+                let _ = bytes_append_buf(&re_src, &raw_pat);
+            }
+            match ctx.re.compile_bytes(&re_src) {
+                Ok(_) => {}
+                Err(_) => {
+                    return report_usage_err(&ctx.err_out, "regex parse error in pattern: ", &raw_pat);
+                }
+            }
+        }
+    } else {
+        // Multiple -e patterns: join into alternation regex
+        ctx.is_literal = false;
+        let combined: Array<U8> = [];
+        let pbuf: Array<U8> = [];
+        var pi = 0u32;
+        while pi < pat_count {
+            if pi > 0u32 { combined.push(b'|'); }
+            bytes_buf_clear(&pbuf);
+            let _ = patterns.get(pi, &pbuf);
+            combined.push(b'(');
+            if ctx.fixed_strings {
+                append_regex_escaped(&combined, &pbuf);
+            } else {
+                let _ = bytes_append_buf(&combined, &pbuf);
+            }
+            combined.push(b')');
+            pi = pi + 1u32;
+        }
+        let re_src: Array<U8> = [];
+        if ctx.ignore_case {
+            expand_regex_ci(&combined, &re_src);
+        } else {
+            let _ = bytes_append_buf(&re_src, &combined);
+        }
+        match ctx.re.compile_bytes(&re_src) {
+            Ok(_) => {}
+            Err(_) => {
+                return report_usage_err(&ctx.err_out, "regex parse error", &empty_buf);
+            }
+        }
+    }
+
+    // Reserve main chunk buffer once up front
+    let _ = bytes_buf_reserve(&ctx.buf, STREAM_CHUNK_CAP + 4096u32);
+
+    // Resolve paths and show_filename policy
+    let path_count = paths.count();
+    if path_count == 0u32 {
+        ctx.show_filename = explicit_filename == 1u32;
+        search_stdin(&ctx);
+    } else {
+        let first_path: Array<U8> = [];
+        let _ = paths.get(0u32, &first_path);
+        let first_is_dir = !bytes_buf_eq_str(&first_path, "-") && fs_is_dir_bytes(&first_path);
+
+        if explicit_filename == 1u32 {
+            ctx.show_filename = true;
+        } else if explicit_filename == 2u32 {
+            ctx.show_filename = false;
+        } else {
+            ctx.show_filename = path_count > 1u32 || first_is_dir;
+        }
+
+        let cur: Array<U8> = [];
+        var pi = 0u32;
+        while pi < path_count {
+            if ctx.quiet && ctx.any_match { break; }
+            bytes_buf_clear(&cur);
+            let _ = paths.get(pi, &cur);
+            if bytes_buf_eq_str(&cur, "-") {
+                search_stdin(&ctx);
+            } else if pi == 0u32 && first_is_dir {
+                walk_directory(&ctx, &cur);
+            } else {
+                dispatch_cli_path(&ctx, &cur, explicit_filename);
+            }
+            pi = pi + 1u32;
+        }
+    }
+
+    let _ = ctx.out.flush();
+
+    if ctx.had_error && !(ctx.quiet && ctx.any_match) { return 2; }
+    if ctx.any_match { 0 } else { 1 }
+}

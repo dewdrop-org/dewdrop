@@ -1,0 +1,4392 @@
+// dwsed: Fast, POSIX/GNU-faithful `sed` stream editor in pure Dew.
+//
+// Supports:
+//   Flags:     -n/--quiet/--silent, -E/-r/--regexp-extended, -e/--expression,
+//              -f/--file, --, multiple files and stdin (-)
+//   Addresses: none, line number (N), line range (N,M), last line ($),
+//              regex (/RE/, \cREc), regex ranges, negation (!)
+//   Commands:  s/pat/repl/[g][i][I][p][N] (custom delimiters, &, \0..\9),
+//              d, p, q [code], Q [code], =, y/src/dst/, # comments, { ... }
+//   Fast paths:
+//     - Whole-chunk 32-byte SWAR in-place / streaming global literal s/LIT/REPL/g
+//     - Whole-chunk 32-byte SWAR line deletion /LIT/d
+//     - Whole-chunk 32-byte SWAR line filter -n /LIT/p
+//     - Stage-direct linear pipeline with dual-probe SWAR needles, in-place shrink,
+//       and algebraic PREFIX([CLASS]+) -> RPRE\1 fast path
+//     - Chunked general line interpreter + 1-line lookahead engine for $ addresses
+
+// ============================================================================
+// Constants
+// ============================================================================
+
+local const CHUNK_READ_SIZE: U32 = 262144u32
+local const WRITER_BUF_SIZE: U32 = 262144u32
+local const NOT_FOUND: U32 = 0xffffffffu32
+
+// Address kinds
+local const ADDR_NONE: U32 = 0u32
+local const ADDR_LINE: U32 = 1u32
+local const ADDR_LAST: U32 = 2u32
+local const ADDR_REGEX: U32 = 3u32
+
+// Command kinds
+local const CMD_SUBST: U32 = 1u32
+local const CMD_DELETE: U32 = 2u32
+local const CMD_PRINT: U32 = 3u32
+local const CMD_QUIT: U32 = 4u32
+local const CMD_QUIT_SILENT: U32 = 5u32
+local const CMD_LINENO: U32 = 6u32
+local const CMD_TRANSLIT: U32 = 7u32
+local const CMD_GROUP_BEGIN: U32 = 8u32
+local const CMD_GROUP_END: U32 = 9u32
+
+// Compiled pattern kinds
+local const PAT_EMPTY: U32 = 0u32
+local const PAT_LITERAL: U32 = 1u32
+local const PAT_PREFIX_CLASS_PLUS: U32 = 2u32
+local const PAT_BOL: U32 = 3u32
+local const PAT_EOL: U32 = 4u32
+local const PAT_NFA: U32 = 5u32
+
+// NFA opcodes
+local const NFA_MATCH: U32 = 1u32
+local const NFA_CHAR: U32 = 2u32
+local const NFA_CHAR_CI: U32 = 3u32
+local const NFA_ANY: U32 = 4u32
+local const NFA_CLASS: U32 = 5u32
+local const NFA_BOL: U32 = 6u32
+local const NFA_EOL: U32 = 7u32
+local const NFA_JMP: U32 = 8u32
+local const NFA_SPLIT: U32 = 9u32
+local const NFA_SAVE: U32 = 10u32
+
+local const NFA_MAX_INSTS: U32 = 4096u32
+local const NFA_MAX_GROUPS: U32 = 10u32
+local const NFA_SLOTS: U32 = 20u32
+local const NFA_NO_ATOM: U32 = 0xffffffffu32
+
+// Replacement op kinds
+local const REPL_LIT: U32 = 0u32
+local const REPL_GROUP: U32 = 1u32
+
+// Execution plans
+local const PLAN_GENERAL: U32 = 0u32
+local const PLAN_GLOBAL_LIT_SUB: U32 = 1u32
+local const PLAN_LIT_DELETE: U32 = 2u32
+local const PLAN_LIT_FILTER: U32 = 3u32
+local const PLAN_FAST_PIPELINE: U32 = 4u32
+local const PLAN_LINEAR_CHUNKED: U32 = 5u32
+
+// Fast pipeline stage opcodes
+local const FPIPE_SUB_LIT: U32 = 1u32
+local const FPIPE_SUB_PCP: U32 = 2u32
+local const FPIPE_DEL_LIT: U32 = 3u32
+
+// ============================================================================
+// Data structures (flat arenas, O(1) scratch slots)
+// ============================================================================
+
+local struct Pattern {
+    kind: U32
+    icase: Bool
+    pre_off: U32
+    pre_len: U32
+    suf_off: U32
+    suf_len: U32
+    class_id: U32
+    class_lo: U8
+    class_hi: U8
+    class_is_range: Bool
+    cap_group: U32
+    nfa_off: U32
+    nfa_len: U32
+    nfa_start: U32
+    num_groups: U32
+    probe_byte: U32
+    probe_idx: U32
+}
+
+local struct Cmd {
+    kind: U32
+    addr1_kind: U32
+    addr1_line: U64
+    addr1_pat: U32
+    addr2_kind: U32
+    addr2_line: U64
+    addr2_pat: U32
+    negated: Bool
+    pat_id: U32
+    repl_op_off: U32
+    repl_op_cnt: U32
+    is_plain_repl: Bool
+    is_rpre_cap1: Bool
+    plain_off: U32
+    plain_len: U32
+    sub_global: Bool
+    sub_print: Bool
+    sub_nth: U32
+    quit_code: U32
+    translit_off: U32
+    mut group_end: U32
+    mut in_range: Bool
+}
+
+local struct Program {
+    mut quiet: Bool
+    mut ere: Bool
+    pat_bytes: Array<U8>
+    class_bits: Array<U32>
+    nfa_insts: Array<U32>
+    repl_ops: Array<U32>
+    repl_bytes: Array<U8>
+    translit_tables: Array<U8>
+    pats: Array<Pattern>
+    cmds: Array<Cmd>
+    mut last_pat_id: U32
+    mut has_last_pat: Bool
+}
+
+local struct NfaScratch {
+    visited: Array<U32>
+    clist_pc: Array<U32>
+    clist_saves: Array<U32>
+    nlist_pc: Array<U32>
+    nlist_saves: Array<U32>
+    eps_pc: Array<U32>
+    eps_saves: Array<U32>
+    tmp_saves: Array<U32>
+    best_saves: Array<U32>
+    match_slots: Array<U32>
+}
+
+local struct StreamState {
+    mut line_no: U64
+    mut pend_nl: Bool
+    mut quit: Bool
+    mut quit_code: U32
+    mut last_runtime_pat: U32
+    mut has_runtime_pat: Bool
+    mut io_err: Bool
+}
+
+// Unified execution scratch & cached needles (keeps all hot functions <= 6 args!)
+local struct ExecCtx {
+    buf: Array<U8>
+    carry: Array<U8>
+    stage: Array<U8>
+    stage_b: Array<U8>
+    work_a: Array<U8>
+    work_b: Array<U8>
+    lit0: Array<U8>
+    repl0: Array<U8>
+    mut lit0_probe_byte: U32
+    mut lit0_probe_idx: U32
+    // Pre-extracted needles for fast linear pipeline (up to 8 stages)
+    n0: Array<U8>
+    n1: Array<U8>
+    n2: Array<U8>
+    n3: Array<U8>
+    n4: Array<U8>
+    n5: Array<U8>
+    n6: Array<U8>
+    n7: Array<U8>
+    fpipe_ops: Array<U32>
+    fpipe_lo: Array<U64>
+    fpipe_hi: Array<U64>
+    fpipe_repl_off: Array<U32>
+    fpipe_repl_len: Array<U32>
+    fpipe_pre_len: Array<U32>
+    fpipe_class_id: Array<U32>
+    fpipe_class_meta: Array<U32> // bit 16 = is_range, bits 8..15 = lo, bits 0..7 = hi
+    fpipe_probe_meta: Array<U32> // bit 24 = use_single_swar, bits 8..23 = probe_idx, bits 0..7 = probe_byte
+    cmd_in_range: Array<U8>
+    mut fpipe_max_hi: U64
+    mut fpipe_has_line_addr: Bool
+    sc: NfaScratch
+    st: StreamState
+}
+
+// ============================================================================
+// Low-level helpers
+// ============================================================================
+
+local fn sed_err(msg: String) -> Unit {
+    let _ = write_err("dwsed: ");
+    let _ = write_err_ln(msg);
+}
+
+local fn sed_err_with_buf(prefix: String, detail: &Array<U8>) -> Unit {
+    let _ = write_err("dwsed: ");
+    let _ = write_err(prefix);
+    let _ = write_err_ln_bytes(detail);
+}
+
+local fn nfa_pack_w0(op: U32, arg1: U32) -> U32 {
+    (op << 24u32) | (arg1 & 0x00ffffffu32)
+}
+
+local fn nfa_op(w0: U32) -> U32 {
+    w0 >> 24u32
+}
+
+local fn nfa_arg1(w0: U32) -> U32 {
+    w0 & 0x00ffffffu32
+}
+
+// Heuristic score for choosing the rarest byte in a literal for 32-byte SWAR scan.
+local fn byte_rarity_score(b: U8) -> U32 {
+    if b >= b'A' && b <= b'Z' {
+        if b == b'E' || b == b'T' || b == b'A' || b == b'O' || b == b'I' || b == b'N' { return 70u32; }
+        return 90u32;
+    }
+    if b == b' ' || b == b'e' || b == b'a' || b == b't' || b == b'i' || b == b'o' || b == b'n' || b == b's' || b == b'r' {
+        return 10u32;
+    }
+    if b >= b'a' && b <= b'z' {
+        if b == b'q' || b == b'x' || b == b'z' || b == b'j' || b == b'k' || b == b'v' { return 65u32; }
+        return 35u32;
+    }
+    if b >= b'0' && b <= b'9' { return 25u32; }
+    if b == b'=' || b == b'-' || b == b':' { return 30u32; }
+    80u32
+}
+
+local fn pick_probe_idx(buf: &Array<U8>, off: U32, len: U32) -> U32 {
+    if len <= 1u32 { return 0u32; }
+    var best_idx = 0u32;
+    var best_score = byte_rarity_score(buf[off]);
+    var i = 1u32;
+    while i < len {
+        let sc = byte_rarity_score(buf[off + i]);
+        if sc > best_score {
+            best_score = sc;
+            best_idx = i;
+        }
+        i = i + 1u32;
+    }
+    best_idx
+}
+
+// Bounded 32-byte SWAR literal search inside hay[start..end) for prog.pats[pat_id]'s literal/prefix.
+// Uses only 5 parameters (zero argument spills!).
+local fn find_pat_lit_bounded(
+    hay: &Array<U8>,
+    start: U32,
+    end: U32,
+    prog: &Program,
+    pat_id: U32
+) -> U32 {
+    let plen = prog.pats[pat_id].pre_len;
+    if plen == 0u32 { return start; }
+    if start > end || plen > end - start { return NOT_FOUND; }
+    let pbyte = prog.pats[pat_id].probe_byte;
+    if plen == 1u32 {
+        return rt_bytes_find_byte(hay, start, end, pbyte);
+    }
+    let poff = prog.pats[pat_id].pre_off;
+    let pidx = prog.pats[pat_id].probe_idx;
+    let scan_end = end - plen + pidx + 1u32;
+    var scan = start + pidx;
+    let c0 = prog.pat_bytes[poff];
+    let clast = prog.pat_bytes[poff + plen - 1u32];
+    while scan < scan_end {
+        let hit = rt_bytes_find_byte(hay, scan, scan_end, pbyte);
+        if hit == NOT_FOUND { return NOT_FOUND; }
+        let p = hit - pidx;
+        if hay[p] == c0 && hay[p + plen - 1u32] == clast {
+            var j = 1u32;
+            let lim = plen - 1u32;
+            while j < lim && hay[p + j] == prog.pat_bytes[poff + j] {
+                j = j + 1u32;
+            }
+            if j == lim { return p; }
+        }
+        scan = hit + 1u32;
+    }
+    NOT_FOUND
+}
+
+// Fast 32-byte SWAR search for standalone `lit: &Array<U8>` inside `hay[start..end)`.
+// 6 parameters (zero argument spills!).
+local fn find_arr_swar(
+    hay: &Array<U8>,
+    start: U32,
+    end: U32,
+    lit: &Array<U8>,
+    pbyte: U32,
+    pidx: U32
+) -> U32 {
+    let plen = lit.length;
+    if plen == 0u32 { return start; }
+    if start > end || plen > end - start { return NOT_FOUND; }
+    if plen == 1u32 {
+        return rt_bytes_find_byte(hay, start, end, pbyte);
+    }
+    let scan_end = end - plen + pidx + 1u32;
+    var scan = start + pidx;
+    let c0 = lit[0u32];
+    let clast = lit[plen - 1u32];
+    while scan < scan_end {
+        let hit = rt_bytes_find_byte(hay, scan, scan_end, pbyte);
+        if hit == NOT_FOUND { return NOT_FOUND; }
+        let p = hit - pidx;
+        if hay[p] == c0 && hay[p + plen - 1u32] == clast {
+            var j = 1u32;
+            let lim = plen - 1u32;
+            while j < lim && hay[p + j] == lit[j] {
+                j = j + 1u32;
+            }
+            if j == lim { return p; }
+        }
+        scan = hit + 1u32;
+    }
+    NOT_FOUND
+}
+
+// Case-insensitive bounded literal search inside hay[start..end).
+local fn find_pat_lit_ci_bounded(
+    hay: &Array<U8>,
+    start: U32,
+    end: U32,
+    prog: &Program,
+    pat_id: U32
+) -> U32 {
+    let plen = prog.pats[pat_id].pre_len;
+    if plen == 0u32 { return start; }
+    if start > end || plen > end - start { return NOT_FOUND; }
+    let poff = prog.pats[pat_id].pre_off;
+    let limit = end - plen + 1u32;
+    let c0 = ascii_lower(prog.pat_bytes[poff]);
+    var p = start;
+    while p < limit {
+        if ascii_lower(hay[p]) == c0 {
+            var j = 1u32;
+            while j < plen && ascii_lower(hay[p + j]) == ascii_lower(prog.pat_bytes[poff + j]) {
+                j = j + 1u32;
+            }
+            if j == plen { return p; }
+        }
+        p = p + 1u32;
+    }
+    NOT_FOUND
+}
+
+// ============================================================================
+// Character class helpers (256-bit bitmap in 8 U32 words)
+// ============================================================================
+
+local fn class_set_bit(bits: &Array<U32>, base: U32, b: U32) -> Unit {
+    let w = base + (b >> 5u32);
+    bits[w] = bits[w] | (1u32 << (b & 31u32));
+}
+
+local fn class_set_range(bits: &Array<U32>, base: U32, lo: U32, hi: U32) -> Unit {
+    if lo > hi { return; }
+    var b = lo;
+    while b <= hi {
+        class_set_bit(bits, base, b);
+        if b == 255u32 { break; }
+        b = b + 1u32;
+    }
+}
+
+local fn class_has_bit(class_bits: &Array<U32>, class_id: U32, b: U8) -> Bool {
+    let base = class_id << 3u32;
+    let u = u32_from_u8(b);
+    (class_bits[base + (u >> 5u32)] & (1u32 << (u & 31u32))) != 0u32
+}
+
+local fn is_word_byte(b: U8) -> Bool {
+    b == b'_' || ascii_is_alnum(b)
+}
+
+local fn is_punct_byte(b: U8) -> Bool {
+    (b >= 33u8 && b <= 47u8) || (b >= 58u8 && b <= 64u8) || (b >= 91u8 && b <= 96u8) || (b >= 123u8 && b <= 126u8)
+}
+
+local fn class_add_shorthand(bits: &Array<U32>, base: U32, ch: U8) -> Bool {
+    if ch == b'd' {
+        class_set_range(bits, base, 48u32, 57u32);
+        return true;
+    }
+    if ch == b'D' {
+        class_set_range(bits, base, 0u32, 47u32);
+        class_set_range(bits, base, 58u32, 255u32);
+        return true;
+    }
+    if ch == b'w' {
+        var b = 0u32;
+        while b < 256u32 {
+            if is_word_byte(u8_from_u32_trunc(b)) { class_set_bit(bits, base, b); }
+            b = b + 1u32;
+        }
+        return true;
+    }
+    if ch == b'W' {
+        var b = 0u32;
+        while b < 256u32 {
+            if !is_word_byte(u8_from_u32_trunc(b)) { class_set_bit(bits, base, b); }
+            b = b + 1u32;
+        }
+        return true;
+    }
+    if ch == b's' {
+        var b = 0u32;
+        while b < 256u32 {
+            if ascii_is_space(u8_from_u32_trunc(b)) { class_set_bit(bits, base, b); }
+            b = b + 1u32;
+        }
+        return true;
+    }
+    if ch == b'S' {
+        var b = 0u32;
+        while b < 256u32 {
+            if !ascii_is_space(u8_from_u32_trunc(b)) { class_set_bit(bits, base, b); }
+            b = b + 1u32;
+        }
+        return true;
+    }
+    false
+}
+
+local fn class_add_posix(bits: &Array<U32>, base: U32, raw: &Array<U8>, ns: U32, ne: U32) -> Bool {
+    if bytes_slice_eq_str(raw, ns, ne, "digit") {
+        class_set_range(bits, base, 48u32, 57u32);
+        return true;
+    }
+    if bytes_slice_eq_str(raw, ns, ne, "upper") {
+        class_set_range(bits, base, 65u32, 90u32);
+        return true;
+    }
+    if bytes_slice_eq_str(raw, ns, ne, "lower") {
+        class_set_range(bits, base, 97u32, 122u32);
+        return true;
+    }
+    if bytes_slice_eq_str(raw, ns, ne, "alpha") {
+        class_set_range(bits, base, 65u32, 90u32);
+        class_set_range(bits, base, 97u32, 122u32);
+        return true;
+    }
+    if bytes_slice_eq_str(raw, ns, ne, "alnum") {
+        class_set_range(bits, base, 48u32, 57u32);
+        class_set_range(bits, base, 65u32, 90u32);
+        class_set_range(bits, base, 97u32, 122u32);
+        return true;
+    }
+    if bytes_slice_eq_str(raw, ns, ne, "xdigit") {
+        class_set_range(bits, base, 48u32, 57u32);
+        class_set_range(bits, base, 65u32, 70u32);
+        class_set_range(bits, base, 97u32, 102u32);
+        return true;
+    }
+    if bytes_slice_eq_str(raw, ns, ne, "blank") {
+        class_set_bit(bits, base, 32u32);
+        class_set_bit(bits, base, 9u32);
+        return true;
+    }
+    if bytes_slice_eq_str(raw, ns, ne, "space") {
+        var b = 0u32;
+        while b < 256u32 {
+            if ascii_is_space(u8_from_u32_trunc(b)) { class_set_bit(bits, base, b); }
+            b = b + 1u32;
+        }
+        return true;
+    }
+    if bytes_slice_eq_str(raw, ns, ne, "punct") {
+        var b = 0u32;
+        while b < 256u32 {
+            if is_punct_byte(u8_from_u32_trunc(b)) { class_set_bit(bits, base, b); }
+            b = b + 1u32;
+        }
+        return true;
+    }
+    if bytes_slice_eq_str(raw, ns, ne, "cntrl") {
+        class_set_range(bits, base, 0u32, 31u32);
+        class_set_bit(bits, base, 127u32);
+        return true;
+    }
+    if bytes_slice_eq_str(raw, ns, ne, "graph") {
+        class_set_range(bits, base, 33u32, 126u32);
+        return true;
+    }
+    if bytes_slice_eq_str(raw, ns, ne, "print") {
+        class_set_range(bits, base, 32u32, 126u32);
+        return true;
+    }
+    false
+}
+
+local fn class_fold_icase(bits: &Array<U32>, base: U32) -> Unit {
+    var b = 65u32;
+    while b <= 90u32 {
+        let up = (bits[base + (b >> 5u32)] & (1u32 << (b & 31u32))) != 0u32;
+        let lo_b = b + 32u32;
+        let lo = (bits[base + (lo_b >> 5u32)] & (1u32 << (lo_b & 31u32))) != 0u32;
+        if up || lo {
+            class_set_bit(bits, base, b);
+            class_set_bit(bits, base, lo_b);
+        }
+        b = b + 1u32;
+    }
+}
+
+local fn parse_bracket_class(
+    prog: &Program,
+    raw: &Array<U8>,
+    start_pos: U32,
+    end: U32,
+    icase: Bool
+) -> U64 {
+    if start_pos >= end { return u32_pair(NOT_FOUND, 0u32); }
+    let class_id = prog.class_bits.length >> 3u32;
+    let base = prog.class_bits.length;
+    var k = 0u32;
+    while k < 8u32 {
+        prog.class_bits.push(0u32);
+        k = k + 1u32;
+    }
+    let cbits = &prog.class_bits;
+    var i = start_pos;
+    var neg = false;
+    if i < end && raw[i] == b'^' {
+        neg = true;
+        i = i + 1u32;
+    }
+    var first = true;
+    var has_prev = false;
+    var prev_b = 0u32;
+    while i < end {
+        let ch = raw[i];
+        if ch == b']' && !first {
+            if neg {
+                var w = 0u32;
+                while w < 8u32 {
+                    cbits[base + w] = cbits[base + w] ^ 0xffffffffu32;
+                    w = w + 1u32;
+                }
+            }
+            if icase {
+                class_fold_icase(cbits, base);
+            }
+            return u32_pair(class_id, i + 1u32);
+        }
+        first = false;
+        if ch == b'[' && i + 1u32 < end && raw[i + 1u32] == b':' {
+            var j = i + 2u32;
+            while j + 1u32 < end && !(raw[j] == b':' && raw[j + 1u32] == b']') {
+                j = j + 1u32;
+            }
+            if j + 1u32 < end && raw[j] == b':' && raw[j + 1u32] == b']' {
+                if !class_add_posix(cbits, base, raw, i + 2u32, j) {
+                    return u32_pair(NOT_FOUND, 0u32);
+                }
+                has_prev = false;
+                i = j + 2u32;
+                continue;
+            }
+        }
+        if ch == b'-' && has_prev && i + 1u32 < end && raw[i + 1u32] != b']' {
+            i = i + 1u32;
+            var end_b = u32_from_u8(raw[i]);
+            if raw[i] == b'\\' && i + 1u32 < end {
+                let esc = raw[i + 1u32];
+                if esc == b'n' { end_b = 10u32; i = i + 1u32; }
+                else if esc == b't' { end_b = 9u32; i = i + 1u32; }
+                else if esc == b'r' { end_b = 13u32; i = i + 1u32; }
+            }
+            if prev_b > end_b { return u32_pair(NOT_FOUND, 0u32); }
+            class_set_range(cbits, base, prev_b, end_b);
+            has_prev = false;
+            i = i + 1u32;
+            continue;
+        }
+        if ch == b'\\' && i + 1u32 < end {
+            let esc = raw[i + 1u32];
+            if esc == b'n' {
+                class_set_bit(cbits, base, 10u32);
+                has_prev = true; prev_b = 10u32; i = i + 2u32; continue;
+            } else if esc == b't' {
+                class_set_bit(cbits, base, 9u32);
+                has_prev = true; prev_b = 9u32; i = i + 2u32; continue;
+            } else if esc == b'r' {
+                class_set_bit(cbits, base, 13u32);
+                has_prev = true; prev_b = 13u32; i = i + 2u32; continue;
+            } else if class_add_shorthand(cbits, base, esc) {
+                has_prev = false; i = i + 2u32; continue;
+            }
+        }
+        let b = u32_from_u8(ch);
+        class_set_bit(cbits, base, b);
+        has_prev = true;
+        prev_b = b;
+        i = i + 1u32;
+    }
+    u32_pair(NOT_FOUND, 0u32)
+}
+
+local fn class_detect_range(class_bits: &Array<U32>, class_id: U32) -> U64 {
+    var lo = 256u32;
+    var hi = 0u32;
+    var b = 0u32;
+    var seen_gap = false;
+    var in_run = false;
+    while b < 256u32 {
+        let on = class_has_bit(class_bits, class_id, u8_from_u32_trunc(b));
+        if on {
+            if seen_gap { return u32_pair(0u32, 0u32); }
+            if !in_run { lo = b; in_run = true; }
+            hi = b;
+        } else {
+            if in_run { seen_gap = true; }
+        }
+        b = b + 1u32;
+    }
+    if lo == 256u32 { return u32_pair(0u32, 0u32); }
+    u32_pair(1u32, (lo << 8u32) | hi)
+}
+
+// ============================================================================
+// Regex Compiler (Literal, Prefix+Class+, Anchors, Full PikeVM NFA)
+// ============================================================================
+
+local fn is_ere_meta(b: U8) -> Bool {
+    b == b'.' || b == b'[' || b == b'^' || b == b'$' || b == b'*' || b == b'+' ||
+    b == b'?' || b == b'(' || b == b')' || b == b'{' || b == b'|' || b == b'\\'
+}
+
+local fn try_compile_literal(
+    prog: &Program,
+    raw: &Array<U8>,
+    start: U32,
+    end: U32,
+    ere: Bool,
+    icase: Bool
+) -> U32 {
+    if start >= end { return NOT_FOUND; }
+    let lit_off = prog.pat_bytes.length;
+    var i = start;
+    while i < end {
+        let ch = raw[i];
+        if ch == b'\\' {
+            if i + 1u32 >= end {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, lit_off);
+                return NOT_FOUND;
+            }
+            let nxt = raw[i + 1u32];
+            if !ere && (nxt == b'(' || nxt == b')' || nxt == b'+' || nxt == b'?' || nxt == b'|' || nxt == b'{' || nxt == b'}') {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, lit_off);
+                return NOT_FOUND;
+            }
+            if nxt == b'd' || nxt == b'D' || nxt == b'w' || nxt == b'W' || nxt == b's' || nxt == b'S' ||
+               (nxt >= b'1' && nxt <= b'9') || nxt == b'b' || nxt == b'B' || nxt == b'<' || nxt == b'>' {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, lit_off);
+                return NOT_FOUND;
+            }
+            if nxt == b'n' { prog.pat_bytes.push(b'\n'); }
+            else if nxt == b't' { prog.pat_bytes.push(b'\t'); }
+            else if nxt == b'r' { prog.pat_bytes.push(b'\r'); }
+            else { prog.pat_bytes.push(nxt); }
+            i = i + 2u32;
+            continue;
+        }
+        if ere {
+            if is_ere_meta(ch) {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, lit_off);
+                return NOT_FOUND;
+            }
+        } else {
+            if ch == b'.' || ch == b'[' || ch == b'*' {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, lit_off);
+                return NOT_FOUND;
+            }
+            if ch == b'^' && i == start {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, lit_off);
+                return NOT_FOUND;
+            }
+            if ch == b'$' && i + 1u32 == end {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, lit_off);
+                return NOT_FOUND;
+            }
+        }
+        prog.pat_bytes.push(ch);
+        i = i + 1u32;
+    }
+    let lit_len = prog.pat_bytes.length - lit_off;
+    let pidx = pick_probe_idx(&prog.pat_bytes, lit_off, lit_len);
+    let pbyte = u32_from_u8(prog.pat_bytes[lit_off + pidx]);
+    let pat_id = prog.pats.length;
+    prog.pats.push(Pattern::{
+        kind: PAT_LITERAL
+        icase: icase
+        pre_off: lit_off
+        pre_len: lit_len
+        suf_off: 0u32
+        suf_len: 0u32
+        class_id: 0u32
+        class_lo: 0u8
+        class_hi: 0u8
+        class_is_range: false
+        cap_group: 0u32
+        nfa_off: 0u32
+        nfa_len: 0u32
+        nfa_start: 0u32
+        num_groups: 0u32
+        probe_byte: pbyte
+        probe_idx: pidx
+    });
+    pat_id
+}
+
+local fn try_compile_prefix_class_plus(
+    prog: &Program,
+    raw: &Array<U8>,
+    start: U32,
+    end: U32,
+    ere: Bool,
+    icase: Bool
+) -> U32 {
+    if start >= end { return NOT_FOUND; }
+    let saved_pat_bytes = prog.pat_bytes.length;
+    let saved_classes = prog.class_bits.length;
+
+    let pre_off = prog.pat_bytes.length;
+    var i = start;
+    var has_group = false;
+
+    while i < end {
+        let ch = raw[i];
+        if ch == b'[' { break; }
+        if ere && ch == b'(' {
+            has_group = true;
+            i = i + 1u32;
+            break;
+        }
+        if !ere && ch == b'\\' && i + 1u32 < end && raw[i + 1u32] == b'(' {
+            has_group = true;
+            i = i + 2u32;
+            break;
+        }
+        if ch == b'\\' && i + 1u32 < end {
+            let nxt = raw[i + 1u32];
+            if nxt == b'd' || nxt == b'D' || nxt == b'w' || nxt == b'W' || nxt == b's' || nxt == b'S' {
+                break;
+            }
+            if !ere && (nxt == b')' || nxt == b'+' || nxt == b'?' || nxt == b'|' || nxt == b'{' || nxt == b'}') {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+                return NOT_FOUND;
+            }
+            if (nxt >= b'1' && nxt <= b'9') || nxt == b'b' || nxt == b'B' || nxt == b'<' || nxt == b'>' {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+                return NOT_FOUND;
+            }
+            if nxt == b'n' { prog.pat_bytes.push(b'\n'); }
+            else if nxt == b't' { prog.pat_bytes.push(b'\t'); }
+            else if nxt == b'r' { prog.pat_bytes.push(b'\r'); }
+            else { prog.pat_bytes.push(nxt); }
+            i = i + 2u32;
+            continue;
+        }
+        if ere {
+            if is_ere_meta(ch) {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+                return NOT_FOUND;
+            }
+        } else {
+            if ch == b'.' || ch == b'*' || ch == b'\\' || (ch == b'^' && i == start) || (ch == b'$' && i + 1u32 == end) {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+                return NOT_FOUND;
+            }
+        }
+        prog.pat_bytes.push(ch);
+        i = i + 1u32;
+    }
+    let pre_len = prog.pat_bytes.length - pre_off;
+    if i >= end {
+        let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+        return NOT_FOUND;
+    }
+
+    var class_id = 0u32;
+    if raw[i] == b'[' {
+        let res = parse_bracket_class(prog, raw, i + 1u32, end, icase);
+        let cid = u32_low(res);
+        if cid == NOT_FOUND {
+            let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+            let _ = prog.class_bits.truncate(saved_classes);
+            return NOT_FOUND;
+        }
+        class_id = cid;
+        i = u32_high(res);
+    } else if raw[i] == b'\\' && i + 1u32 < end {
+        let nxt = raw[i + 1u32];
+        let cid = prog.class_bits.length >> 3u32;
+        let base = prog.class_bits.length;
+        var k = 0u32;
+        while k < 8u32 { prog.class_bits.push(0u32); k = k + 1u32; }
+        if !class_add_shorthand(&prog.class_bits, base, nxt) {
+            let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+            let _ = prog.class_bits.truncate(saved_classes);
+            return NOT_FOUND;
+        }
+        if icase { class_fold_icase(&prog.class_bits, base); }
+        class_id = cid;
+        i = i + 2u32;
+    } else {
+        let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+        return NOT_FOUND;
+    }
+
+    if ere {
+        if i >= end || raw[i] != b'+' {
+            let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+            let _ = prog.class_bits.truncate(saved_classes);
+            return NOT_FOUND;
+        }
+        i = i + 1u32;
+    } else {
+        if i + 1u32 >= end || raw[i] != b'\\' || raw[i + 1u32] != b'+' {
+            let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+            let _ = prog.class_bits.truncate(saved_classes);
+            return NOT_FOUND;
+        }
+        i = i + 2u32;
+    }
+
+    if has_group {
+        if ere {
+            if i >= end || raw[i] != b')' {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+                let _ = prog.class_bits.truncate(saved_classes);
+                return NOT_FOUND;
+            }
+            i = i + 1u32;
+        } else {
+            if i + 1u32 >= end || raw[i] != b'\\' || raw[i + 1u32] != b')' {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+                let _ = prog.class_bits.truncate(saved_classes);
+                return NOT_FOUND;
+            }
+            i = i + 2u32;
+        }
+    }
+
+    let suf_off = prog.pat_bytes.length;
+    while i < end {
+        let ch = raw[i];
+        if ch == b'\\' {
+            if i + 1u32 >= end {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+                let _ = prog.class_bits.truncate(saved_classes);
+                return NOT_FOUND;
+            }
+            let nxt = raw[i + 1u32];
+            if !ere && (nxt == b'(' || nxt == b')' || nxt == b'+' || nxt == b'?' || nxt == b'|' || nxt == b'{' || nxt == b'}') {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+                let _ = prog.class_bits.truncate(saved_classes);
+                return NOT_FOUND;
+            }
+            if nxt == b'd' || nxt == b'D' || nxt == b'w' || nxt == b'W' || nxt == b's' || nxt == b'S' ||
+               (nxt >= b'1' && nxt <= b'9') || nxt == b'b' || nxt == b'B' || nxt == b'<' || nxt == b'>' {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+                let _ = prog.class_bits.truncate(saved_classes);
+                return NOT_FOUND;
+            }
+            if nxt == b'n' { prog.pat_bytes.push(b'\n'); }
+            else if nxt == b't' { prog.pat_bytes.push(b'\t'); }
+            else if nxt == b'r' { prog.pat_bytes.push(b'\r'); }
+            else { prog.pat_bytes.push(nxt); }
+            i = i + 2u32;
+            continue;
+        }
+        if ere {
+            if is_ere_meta(ch) {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+                let _ = prog.class_bits.truncate(saved_classes);
+                return NOT_FOUND;
+            }
+        } else {
+            if ch == b'.' || ch == b'[' || ch == b'*' || (ch == b'$' && i + 1u32 == end) {
+                let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+                let _ = prog.class_bits.truncate(saved_classes);
+                return NOT_FOUND;
+            }
+        }
+        prog.pat_bytes.push(ch);
+        i = i + 1u32;
+    }
+    let suf_len = prog.pat_bytes.length - suf_off;
+
+    if suf_len > 0u32 {
+        let s0 = prog.pat_bytes[suf_off];
+        if class_has_bit(&prog.class_bits, class_id, s0) ||
+           (icase && class_has_bit(&prog.class_bits, class_id, ascii_lower(s0))) {
+            let _ = bytes_buf_truncate(&prog.pat_bytes, saved_pat_bytes);
+            let _ = prog.class_bits.truncate(saved_classes);
+            return NOT_FOUND;
+        }
+    }
+
+    let rng = class_detect_range(&prog.class_bits, class_id);
+    let is_rng = u32_low(rng) != 0u32;
+    let rng_bits = u32_high(rng);
+    let clo = u8_from_u32_trunc(rng_bits >> 8u32);
+    let chi = u8_from_u32_trunc(rng_bits & 255u32);
+
+    var pidx = 0u32;
+    var pbyte = 0u32;
+    if pre_len > 0u32 {
+        pidx = pick_probe_idx(&prog.pat_bytes, pre_off, pre_len);
+        pbyte = u32_from_u8(prog.pat_bytes[pre_off + pidx]);
+    }
+
+    let pat_id = prog.pats.length;
+    prog.pats.push(Pattern::{
+        kind: PAT_PREFIX_CLASS_PLUS
+        icase: icase
+        pre_off: pre_off
+        pre_len: pre_len
+        suf_off: suf_off
+        suf_len: suf_len
+        class_id: class_id
+        class_lo: clo
+        class_hi: chi
+        class_is_range: is_rng
+        cap_group: if has_group { 1u32 } else { 0u32 }
+        nfa_off: 0u32
+        nfa_len: 0u32
+        nfa_start: 0u32
+        num_groups: if has_group { 1u32 } else { 0u32 }
+        probe_byte: pbyte
+        probe_idx: pidx
+    });
+    pat_id
+}
+
+// ============================================================================
+// Full PikeVM NFA Compiler (with capture groups 1..9, BRE/ERE, {m,n})
+// ============================================================================
+
+local fn nfa_push_inst(insts: &Array<U32>, op: U32, arg1: U32, arg2: U32) -> Bool {
+    if (insts.length >> 1u32) >= NFA_MAX_INSTS { return false; }
+    insts.push(nfa_pack_w0(op, arg1));
+    insts.push(arg2);
+    true
+}
+
+local fn nfa_set_inst(insts: &Array<U32>, pc: U32, op: U32, arg1: U32, arg2: U32) -> Unit {
+    let idx = pc << 1u32;
+    insts[idx] = nfa_pack_w0(op, arg1);
+    insts[idx + 1u32] = arg2;
+}
+
+local fn nfa_insert_slot(insts: &Array<U32>, start: U32) -> Bool {
+    let n = insts.length >> 1u32;
+    if n >= NFA_MAX_INSTS { return false; }
+    insts.push(0u32);
+    insts.push(0u32);
+    var pc = n;
+    while pc > start {
+        pc = pc - 1u32;
+        let si = pc << 1u32;
+        let di = (pc + 1u32) << 1u32;
+        var w0 = insts[si];
+        var w1 = insts[si + 1u32];
+        let op = nfa_op(w0);
+        if op == NFA_JMP {
+            let t = nfa_arg1(w0);
+            if t >= start { w0 = nfa_pack_w0(op, t + 1u32); }
+        } else if op == NFA_SPLIT {
+            let t1 = nfa_arg1(w0);
+            let t2 = w1;
+            let nt1 = if t1 >= start { t1 + 1u32 } else { t1 };
+            let nt2 = if t2 >= start { t2 + 1u32 } else { t2 };
+            w0 = nfa_pack_w0(op, nt1);
+            w1 = nt2;
+        }
+        insts[di] = w0;
+        insts[di + 1u32] = w1;
+    }
+    true
+}
+
+local fn nfa_apply_quant(
+    insts: &Array<U32>,
+    atom_start: U32,
+    qmin: U32,
+    qmax: U32,
+    has_max: Bool
+) -> Bool {
+    if atom_start == NFA_NO_ATOM { return false; }
+    let atom_end = insts.length >> 1u32;
+    if atom_end <= atom_start { return false; }
+
+    if qmin == 0u32 && !has_max {
+        if !nfa_insert_slot(insts, atom_start) { return false; }
+        let after = (insts.length >> 1u32) + 1u32;
+        nfa_set_inst(insts, atom_start, NFA_SPLIT, atom_start + 1u32, after);
+        if !nfa_push_inst(insts, NFA_JMP, atom_start, 0u32) { return false; }
+        return true;
+    }
+    if qmin == 1u32 && !has_max {
+        let after = (insts.length >> 1u32) + 1u32;
+        if !nfa_push_inst(insts, NFA_SPLIT, atom_start, after) { return false; }
+        return true;
+    }
+    if qmin == 0u32 && has_max && qmax == 1u32 {
+        if !nfa_insert_slot(insts, atom_start) { return false; }
+        let after = insts.length >> 1u32;
+        nfa_set_inst(insts, atom_start, NFA_SPLIT, atom_start + 1u32, after);
+        return true;
+    }
+
+    if qmin > 64u32 || (has_max && qmax > 64u32) { return false; }
+    if has_max && qmax < qmin { return false; }
+
+    let snap: Array<U32> = [];
+    let cnt = atom_end - atom_start;
+    var k = 0u32;
+    while k < cnt {
+        let si = (atom_start + k) << 1u32;
+        var w0 = insts[si];
+        var w1 = insts[si + 1u32];
+        let op = nfa_op(w0);
+        if op == NFA_JMP {
+            w0 = nfa_pack_w0(op, nfa_arg1(w0) - atom_start);
+        } else if op == NFA_SPLIT {
+            w0 = nfa_pack_w0(op, nfa_arg1(w0) - atom_start);
+            w1 = w1 - atom_start;
+        }
+        snap.push(w0);
+        snap.push(w1);
+        k = k + 1u32;
+    }
+    let _ = insts.truncate(atom_start << 1u32);
+    var rep = 0u32;
+    while rep < qmin {
+        let base = insts.length >> 1u32;
+        if base + cnt > NFA_MAX_INSTS { return false; }
+        var j = 0u32;
+        while j < cnt {
+            let si = j << 1u32;
+            var w0 = snap[si];
+            var w1 = snap[si + 1u32];
+            let op = nfa_op(w0);
+            if op == NFA_JMP { w0 = nfa_pack_w0(op, base + nfa_arg1(w0)); }
+            else if op == NFA_SPLIT { w0 = nfa_pack_w0(op, base + nfa_arg1(w0)); w1 = base + w1; }
+            insts.push(w0);
+            insts.push(w1);
+            j = j + 1u32;
+        }
+        rep = rep + 1u32;
+    }
+    if !has_max {
+        let split_pc = insts.length >> 1u32;
+        let base = split_pc + 1u32;
+        let after = base + cnt + 1u32;
+        if !nfa_push_inst(insts, NFA_SPLIT, base, after) { return false; }
+        if base + cnt > NFA_MAX_INSTS { return false; }
+        var j = 0u32;
+        while j < cnt {
+            let si = j << 1u32;
+            var w0 = snap[si];
+            var w1 = snap[si + 1u32];
+            let op = nfa_op(w0);
+            if op == NFA_JMP { w0 = nfa_pack_w0(op, base + nfa_arg1(w0)); }
+            else if op == NFA_SPLIT { w0 = nfa_pack_w0(op, base + nfa_arg1(w0)); w1 = base + w1; }
+            insts.push(w0);
+            insts.push(w1);
+            j = j + 1u32;
+        }
+        if !nfa_push_inst(insts, NFA_JMP, split_pc, 0u32) { return false; }
+    } else {
+        let opt_cnt = qmax - qmin;
+        var o = 0u32;
+        while o < opt_cnt {
+            let split_pc = insts.length >> 1u32;
+            let base = split_pc + 1u32;
+            let after = base + cnt;
+            if !nfa_push_inst(insts, NFA_SPLIT, base, after) { return false; }
+            if base + cnt > NFA_MAX_INSTS { return false; }
+            var j = 0u32;
+            while j < cnt {
+                let si = j << 1u32;
+                var w0 = snap[si];
+                var w1 = snap[si + 1u32];
+                let op = nfa_op(w0);
+                if op == NFA_JMP { w0 = nfa_pack_w0(op, base + nfa_arg1(w0)); }
+                else if op == NFA_SPLIT { w0 = nfa_pack_w0(op, base + nfa_arg1(w0)); w1 = base + w1; }
+                insts.push(w0);
+                insts.push(w1);
+                j = j + 1u32;
+            }
+            o = o + 1u32;
+        }
+    }
+    true
+}
+
+local fn parse_brace_quant(
+    raw: &Array<U8>,
+    pos: U32,
+    end: U32,
+    ere: Bool,
+    out_q: &Array<U32>
+) -> U32 {
+    var i = pos;
+    if i >= end || !ascii_is_digit(raw[i]) { return NOT_FOUND; }
+    var qmin = 0u32;
+    while i < end && ascii_is_digit(raw[i]) {
+        qmin = qmin * 10u32 + u32_from_u8(raw[i] - b'0');
+        if qmin > 64u32 { return NOT_FOUND; }
+        i = i + 1u32;
+    }
+    var qmax = qmin;
+    var has_max = true;
+    if i < end && raw[i] == b',' {
+        i = i + 1u32;
+        if i < end && ascii_is_digit(raw[i]) {
+            qmax = 0u32;
+            while i < end && ascii_is_digit(raw[i]) {
+                qmax = qmax * 10u32 + u32_from_u8(raw[i] - b'0');
+                if qmax > 64u32 { return NOT_FOUND; }
+                i = i + 1u32;
+            }
+        } else {
+            has_max = false;
+            qmax = 0u32;
+        }
+    }
+    if ere {
+        if i >= end || raw[i] != b'}' { return NOT_FOUND; }
+        i = i + 1u32;
+    } else {
+        if i + 1u32 >= end || raw[i] != b'\\' || raw[i + 1u32] != b'}' { return NOT_FOUND; }
+        i = i + 2u32;
+    }
+    out_q[0u32] = qmin;
+    out_q[1u32] = qmax;
+    out_q[2u32] = if has_max { 1u32 } else { 0u32 };
+    i
+}
+
+local fn compile_nfa(
+    prog: &Program,
+    raw: &Array<U8>,
+    start: U32,
+    end: U32,
+    ere: Bool,
+    icase: Bool
+) -> U32 {
+    let insts: Array<U32> = [];
+    if !nfa_push_inst(&insts, NFA_SAVE, 0u32, 0u32) { return NOT_FOUND; }
+
+    let f_group_start: Array<U32> = [1u32];
+    let f_branch_start: Array<U32> = [1u32];
+    let f_alt_base: Array<U32> = [0u32];
+    let f_group_num: Array<U32> = [0u32];
+    let alt_jmps: Array<U32> = [];
+    let q_out: Array<U32> = [0u32, 0u32, 0u32];
+
+    var depth = 0u32;
+    var next_group = 1u32;
+    var last_atom = NFA_NO_ATOM;
+    var at_branch_start = true;
+    var i = start;
+
+    while i < end {
+        let ch = raw[i];
+
+        if (ere && ch == b'(') || (!ere && ch == b'\\' && i + 1u32 < end && raw[i + 1u32] == b'(') {
+            if depth >= 32u32 { return NOT_FOUND; }
+            let gnum = if next_group < NFA_MAX_GROUPS { next_group } else { 0u32 };
+            if next_group < NFA_MAX_GROUPS { next_group = next_group + 1u32; }
+            let g_open_pc = insts.length >> 1u32;
+            if gnum > 0u32 {
+                if !nfa_push_inst(&insts, NFA_SAVE, gnum << 1u32, 0u32) { return NOT_FOUND; }
+            }
+            let body_pc = insts.length >> 1u32;
+            f_group_start.push(g_open_pc);
+            f_branch_start.push(body_pc);
+            f_alt_base.push(alt_jmps.length);
+            f_group_num.push(gnum);
+            depth = depth + 1u32;
+            last_atom = NFA_NO_ATOM;
+            at_branch_start = true;
+            i = i + (if ere { 1u32 } else { 2u32 });
+            continue;
+        }
+
+        if (ere && ch == b')') || (!ere && ch == b'\\' && i + 1u32 < end && raw[i + 1u32] == b')') {
+            if depth == 0u32 {
+                if ere {
+                    let pc = insts.length >> 1u32;
+                    if !nfa_push_inst(&insts, NFA_CHAR, u32_from_u8(b')'), 0u32) { return NOT_FOUND; }
+                    last_atom = pc;
+                    at_branch_start = false;
+                    i = i + 1u32;
+                    continue;
+                }
+                return NOT_FOUND;
+            }
+            let alt_base = f_alt_base[depth];
+            let end_pc = insts.length >> 1u32;
+            var aj = alt_base;
+            while aj < alt_jmps.length {
+                nfa_set_inst(&insts, alt_jmps[aj], NFA_JMP, end_pc, 0u32);
+                aj = aj + 1u32;
+            }
+            let _ = alt_jmps.truncate(alt_base);
+
+            let gnum = f_group_num[depth];
+            if gnum > 0u32 {
+                if !nfa_push_inst(&insts, NFA_SAVE, (gnum << 1u32) + 1u32, 0u32) { return NOT_FOUND; }
+            }
+            last_atom = f_group_start[depth];
+            let _ = f_group_start.truncate(depth);
+            let _ = f_branch_start.truncate(depth);
+            let _ = f_alt_base.truncate(depth);
+            let _ = f_group_num.truncate(depth);
+            depth = depth - 1u32;
+            at_branch_start = false;
+            i = i + (if ere { 1u32 } else { 2u32 });
+            continue;
+        }
+
+        if (ere && ch == b'|') || (!ere && ch == b'\\' && i + 1u32 < end && raw[i + 1u32] == b'|') {
+            let bstart = f_branch_start[depth];
+            if !nfa_insert_slot(&insts, bstart) { return NOT_FOUND; }
+            var aj = 0u32;
+            while aj < alt_jmps.length {
+                if alt_jmps[aj] >= bstart { alt_jmps[aj] = alt_jmps[aj] + 1u32; }
+                aj = aj + 1u32;
+            }
+            let jmp_pc = insts.length >> 1u32;
+            if !nfa_push_inst(&insts, NFA_JMP, 0u32, 0u32) { return NOT_FOUND; }
+            let next_branch = insts.length >> 1u32;
+            nfa_set_inst(&insts, bstart, NFA_SPLIT, bstart + 1u32, next_branch);
+            alt_jmps.push(jmp_pc);
+            f_branch_start[depth] = next_branch;
+            last_atom = NFA_NO_ATOM;
+            at_branch_start = true;
+            i = i + (if ere { 1u32 } else { 2u32 });
+            continue;
+        }
+
+        if ch == b'*' && !(!ere && at_branch_start) {
+            if !nfa_apply_quant(&insts, last_atom, 0u32, 0u32, false) { return NOT_FOUND; }
+            last_atom = NFA_NO_ATOM;
+            i = i + 1u32;
+            continue;
+        }
+        if (ere && ch == b'+') || (!ere && ch == b'\\' && i + 1u32 < end && raw[i + 1u32] == b'+') {
+            if !nfa_apply_quant(&insts, last_atom, 1u32, 0u32, false) { return NOT_FOUND; }
+            last_atom = NFA_NO_ATOM;
+            i = i + (if ere { 1u32 } else { 2u32 });
+            continue;
+        }
+        if (ere && ch == b'?') || (!ere && ch == b'\\' && i + 1u32 < end && raw[i + 1u32] == b'?') {
+            if !nfa_apply_quant(&insts, last_atom, 0u32, 1u32, true) { return NOT_FOUND; }
+            last_atom = NFA_NO_ATOM;
+            i = i + (if ere { 1u32 } else { 2u32 });
+            continue;
+        }
+        if (ere && ch == b'{') || (!ere && ch == b'\\' && i + 1u32 < end && raw[i + 1u32] == b'{') {
+            let qstart = i + (if ere { 1u32 } else { 2u32 });
+            let qnext = parse_brace_quant(raw, qstart, end, ere, &q_out);
+            if qnext != NOT_FOUND {
+                if !nfa_apply_quant(&insts, last_atom, q_out[0u32], q_out[1u32], q_out[2u32] != 0u32) {
+                    return NOT_FOUND;
+                }
+                last_atom = NFA_NO_ATOM;
+                i = qnext;
+                continue;
+            }
+            if !ere { return NOT_FOUND; }
+        }
+
+        if ch == b'^' && (ere || at_branch_start) {
+            let pc = insts.length >> 1u32;
+            if !nfa_push_inst(&insts, NFA_BOL, 0u32, 0u32) { return NOT_FOUND; }
+            last_atom = pc;
+            at_branch_start = false;
+            i = i + 1u32;
+            continue;
+        }
+        if ch == b'$' {
+            let is_eol = ere || (i + 1u32 == end) ||
+                (!ere && i + 2u32 <= end && raw[i + 1u32] == b'\\' && (raw[i + 2u32] == b')' || raw[i + 2u32] == b'|'));
+            if is_eol {
+                let pc = insts.length >> 1u32;
+                if !nfa_push_inst(&insts, NFA_EOL, 0u32, 0u32) { return NOT_FOUND; }
+                last_atom = pc;
+                at_branch_start = false;
+                i = i + 1u32;
+                continue;
+            }
+        }
+
+        if ch == b'.' {
+            let pc = insts.length >> 1u32;
+            if !nfa_push_inst(&insts, NFA_ANY, 0u32, 0u32) { return NOT_FOUND; }
+            last_atom = pc;
+            at_branch_start = false;
+            i = i + 1u32;
+            continue;
+        }
+
+        if ch == b'[' {
+            let res = parse_bracket_class(prog, raw, i + 1u32, end, icase);
+            let cid = u32_low(res);
+            if cid == NOT_FOUND { return NOT_FOUND; }
+            let pc = insts.length >> 1u32;
+            if !nfa_push_inst(&insts, NFA_CLASS, cid, 0u32) { return NOT_FOUND; }
+            last_atom = pc;
+            at_branch_start = false;
+            i = u32_high(res);
+            continue;
+        }
+
+        if ch == b'\\' {
+            if i + 1u32 >= end { return NOT_FOUND; }
+            let nxt = raw[i + 1u32];
+            if nxt == b'd' || nxt == b'D' || nxt == b'w' || nxt == b'W' || nxt == b's' || nxt == b'S' {
+                let cid = prog.class_bits.length >> 3u32;
+                let base = prog.class_bits.length;
+                var k = 0u32;
+                while k < 8u32 { prog.class_bits.push(0u32); k = k + 1u32; }
+                let _ = class_add_shorthand(&prog.class_bits, base, nxt);
+                if icase { class_fold_icase(&prog.class_bits, base); }
+                let pc = insts.length >> 1u32;
+                if !nfa_push_inst(&insts, NFA_CLASS, cid, 0u32) { return NOT_FOUND; }
+                last_atom = pc;
+                at_branch_start = false;
+                i = i + 2u32;
+                continue;
+            }
+            var lit = nxt;
+            if nxt == b'n' { lit = b'\n'; }
+            else if nxt == b't' { lit = b'\t'; }
+            else if nxt == b'r' { lit = b'\r'; }
+            let pc = insts.length >> 1u32;
+            if icase && ascii_is_alpha(lit) {
+                if !nfa_push_inst(&insts, NFA_CHAR_CI, u32_from_u8(ascii_lower(lit)), 0u32) { return NOT_FOUND; }
+            } else {
+                if !nfa_push_inst(&insts, NFA_CHAR, u32_from_u8(lit), 0u32) { return NOT_FOUND; }
+            }
+            last_atom = pc;
+            at_branch_start = false;
+            i = i + 2u32;
+            continue;
+        }
+
+        let pc = insts.length >> 1u32;
+        if icase && ascii_is_alpha(ch) {
+            if !nfa_push_inst(&insts, NFA_CHAR_CI, u32_from_u8(ascii_lower(ch)), 0u32) { return NOT_FOUND; }
+        } else {
+            if !nfa_push_inst(&insts, NFA_CHAR, u32_from_u8(ch), 0u32) { return NOT_FOUND; }
+        }
+        last_atom = pc;
+        at_branch_start = false;
+        i = i + 1u32;
+    }
+
+    if depth != 0u32 { return NOT_FOUND; }
+
+    let end_pc = insts.length >> 1u32;
+    var aj = 0u32;
+    while aj < alt_jmps.length {
+        nfa_set_inst(&insts, alt_jmps[aj], NFA_JMP, end_pc, 0u32);
+        aj = aj + 1u32;
+    }
+
+    if !nfa_push_inst(&insts, NFA_SAVE, 1u32, 0u32) { return NOT_FOUND; }
+    if !nfa_push_inst(&insts, NFA_MATCH, 0u32, 0u32) { return NOT_FOUND; }
+
+    let nfa_off = prog.nfa_insts.length;
+    let nfa_len = insts.length >> 1u32;
+    var k = 0u32;
+    while k < insts.length {
+        prog.nfa_insts.push(insts[k]);
+        k = k + 1u32;
+    }
+
+    let pat_id = prog.pats.length;
+    prog.pats.push(Pattern::{
+        kind: PAT_NFA
+        icase: icase
+        pre_off: 0u32
+        pre_len: 0u32
+        suf_off: 0u32
+        suf_len: 0u32
+        class_id: 0u32
+        class_lo: 0u8
+        class_hi: 0u8
+        class_is_range: false
+        cap_group: 0u32
+        nfa_off: nfa_off
+        nfa_len: nfa_len
+        nfa_start: 0u32
+        num_groups: next_group - 1u32
+        probe_byte: 0u32
+        probe_idx: 0u32
+    });
+    pat_id
+}
+
+local fn compile_regex(
+    prog: &Program,
+    raw: &Array<U8>,
+    start: U32,
+    end: U32,
+    ere: Bool,
+    icase: Bool
+) -> U32 {
+    if start >= end {
+        let pat_id = prog.pats.length;
+        prog.pats.push(Pattern::{
+            kind: PAT_EMPTY
+            icase: icase
+            pre_off: 0u32
+            pre_len: 0u32
+            suf_off: 0u32
+            suf_len: 0u32
+            class_id: 0u32
+            class_lo: 0u8
+            class_hi: 0u8
+            class_is_range: false
+            cap_group: 0u32
+            nfa_off: 0u32
+            nfa_len: 0u32
+            nfa_start: 0u32
+            num_groups: 0u32
+            probe_byte: 0u32
+            probe_idx: 0u32
+        });
+        return pat_id;
+    }
+    if end - start == 1u32 && raw[start] == b'^' {
+        let pat_id = prog.pats.length;
+        prog.pats.push(Pattern::{
+            kind: PAT_BOL
+            icase: icase
+            pre_off: 0u32
+            pre_len: 0u32
+            suf_off: 0u32
+            suf_len: 0u32
+            class_id: 0u32
+            class_lo: 0u8
+            class_hi: 0u8
+            class_is_range: false
+            cap_group: 0u32
+            nfa_off: 0u32
+            nfa_len: 0u32
+            nfa_start: 0u32
+            num_groups: 0u32
+            probe_byte: 0u32
+            probe_idx: 0u32
+        });
+        prog.last_pat_id = pat_id;
+        prog.has_last_pat = true;
+        return pat_id;
+    }
+    if end - start == 1u32 && raw[start] == b'$' {
+        let pat_id = prog.pats.length;
+        prog.pats.push(Pattern::{
+            kind: PAT_EOL
+            icase: icase
+            pre_off: 0u32
+            pre_len: 0u32
+            suf_off: 0u32
+            suf_len: 0u32
+            class_id: 0u32
+            class_lo: 0u8
+            class_hi: 0u8
+            class_is_range: false
+            cap_group: 0u32
+            nfa_off: 0u32
+            nfa_len: 0u32
+            nfa_start: 0u32
+            num_groups: 0u32
+            probe_byte: 0u32
+            probe_idx: 0u32
+        });
+        prog.last_pat_id = pat_id;
+        prog.has_last_pat = true;
+        return pat_id;
+    }
+
+    let lit_id = try_compile_literal(prog, raw, start, end, ere, icase);
+    if lit_id != NOT_FOUND {
+        prog.last_pat_id = lit_id;
+        prog.has_last_pat = true;
+        return lit_id;
+    }
+
+    let pcp_id = try_compile_prefix_class_plus(prog, raw, start, end, ere, icase);
+    if pcp_id != NOT_FOUND {
+        prog.last_pat_id = pcp_id;
+        prog.has_last_pat = true;
+        return pcp_id;
+    }
+
+    let nfa_id = compile_nfa(prog, raw, start, end, ere, icase);
+    if nfa_id != NOT_FOUND {
+        prog.last_pat_id = nfa_id;
+        prog.has_last_pat = true;
+    }
+    nfa_id
+}
+
+// ============================================================================
+// Pattern Matching & PikeVM Execution (all functions <= 6 args!)
+// ============================================================================
+
+local struct NfaStepCtx {
+    nfa_off: U32
+    nfa_len: U32
+    line_start: U32
+    line_end: U32
+    mut pos: U32
+    mut gen: U32
+    mut out_cnt: U32
+}
+
+local fn make_nfa_scratch() -> NfaScratch {
+    let sc = NfaScratch::{
+        visited: []
+        clist_pc: []
+        clist_saves: []
+        nlist_pc: []
+        nlist_saves: []
+        eps_pc: []
+        eps_saves: []
+        tmp_saves: []
+        best_saves: []
+        match_slots: []
+    };
+    var k = 0u32;
+    while k < NFA_SLOTS {
+        sc.tmp_saves.push(NOT_FOUND);
+        sc.best_saves.push(NOT_FOUND);
+        sc.match_slots.push(NOT_FOUND);
+        k = k + 1u32;
+    }
+    sc
+}
+
+local fn nfa_ensure_saves(arr: &Array<U32>, need_words: U32) -> Unit {
+    while arr.length < need_words {
+        arr.push(NOT_FOUND);
+    }
+}
+
+local fn nfa_copy_saves(dst: &Array<U32>, dst_off: U32, src: &Array<U32>, src_off: U32) -> Unit {
+    var k = 0u32;
+    while k < NFA_SLOTS {
+        dst[dst_off + k] = src[src_off + k];
+        k = k + 1u32;
+    }
+}
+
+// Epsilon closure for PikeVM (6 params, zero spills).
+// `to_next == false` writes to clist; `to_next == true` writes to nlist.
+local fn nfa_add_thread(
+    prog: &Program,
+    nctx: &NfaStepCtx,
+    sc: &NfaScratch,
+    start_pc: U32,
+    in_off: U32,
+    mode: U32 // 0 = from match_slots -> clist, 1 = from clist_saves[in_off] -> nlist
+) -> Unit {
+    let nfa_off = nctx.nfa_off;
+    let nfa_len = nctx.nfa_len;
+    let pos = nctx.pos;
+    let gen = nctx.gen;
+    var cnt = nctx.out_cnt;
+
+    let eps_saves = &sc.eps_saves;
+    let tmp_saves = &sc.tmp_saves;
+    let clist_saves = &sc.clist_saves;
+    let nlist_saves = &sc.nlist_saves;
+    let match_slots = &sc.match_slots;
+
+    var eps_len = 1u32;
+    if sc.eps_pc.length == 0u32 {
+        sc.eps_pc.push(start_pc);
+    } else {
+        sc.eps_pc[0u32] = start_pc;
+    }
+    nfa_ensure_saves(eps_saves, NFA_SLOTS);
+    if mode == 0u32 {
+        nfa_copy_saves(eps_saves, 0u32, match_slots, 0u32);
+    } else {
+        nfa_copy_saves(eps_saves, 0u32, clist_saves, in_off);
+    }
+
+    while eps_len > 0u32 {
+        eps_len = eps_len - 1u32;
+        let pc = sc.eps_pc[eps_len];
+        if pc >= nfa_len || sc.visited[pc] == gen { continue; }
+        sc.visited[pc] = gen;
+        let eoff = eps_len * NFA_SLOTS;
+        let w0 = prog.nfa_insts[nfa_off + (pc << 1u32)];
+        let op = nfa_op(w0);
+
+        if op == NFA_JMP {
+            let t = nfa_arg1(w0);
+            if t < nfa_len && sc.visited[t] != gen {
+                if eps_len < sc.eps_pc.length { sc.eps_pc[eps_len] = t; } else { sc.eps_pc.push(t); }
+                eps_len = eps_len + 1u32;
+            }
+        } else if op == NFA_SPLIT {
+            let t1 = nfa_arg1(w0);
+            let t2 = prog.nfa_insts[nfa_off + (pc << 1u32) + 1u32];
+            nfa_copy_saves(tmp_saves, 0u32, eps_saves, eoff);
+            if t2 < nfa_len && sc.visited[t2] != gen {
+                if eps_len < sc.eps_pc.length { sc.eps_pc[eps_len] = t2; } else { sc.eps_pc.push(t2); }
+                nfa_ensure_saves(eps_saves, (eps_len + 1u32) * NFA_SLOTS);
+                nfa_copy_saves(eps_saves, eps_len * NFA_SLOTS, tmp_saves, 0u32);
+                eps_len = eps_len + 1u32;
+            }
+            if t1 < nfa_len && sc.visited[t1] != gen {
+                if eps_len < sc.eps_pc.length { sc.eps_pc[eps_len] = t1; } else { sc.eps_pc.push(t1); }
+                nfa_ensure_saves(eps_saves, (eps_len + 1u32) * NFA_SLOTS);
+                nfa_copy_saves(eps_saves, eps_len * NFA_SLOTS, tmp_saves, 0u32);
+                eps_len = eps_len + 1u32;
+            }
+        } else if op == NFA_SAVE {
+            let slot = nfa_arg1(w0);
+            let next_pc = pc + 1u32;
+            if next_pc < nfa_len && sc.visited[next_pc] != gen {
+                if slot < NFA_SLOTS {
+                    eps_saves[eoff + slot] = pos;
+                }
+                if eps_len < sc.eps_pc.length { sc.eps_pc[eps_len] = next_pc; } else { sc.eps_pc.push(next_pc); }
+                eps_len = eps_len + 1u32;
+            }
+        } else if op == NFA_BOL {
+            let next_pc = pc + 1u32;
+            if pos == nctx.line_start && next_pc < nfa_len && sc.visited[next_pc] != gen {
+                if eps_len < sc.eps_pc.length { sc.eps_pc[eps_len] = next_pc; } else { sc.eps_pc.push(next_pc); }
+                eps_len = eps_len + 1u32;
+            }
+        } else if op == NFA_EOL {
+            let next_pc = pc + 1u32;
+            if pos == nctx.line_end && next_pc < nfa_len && sc.visited[next_pc] != gen {
+                if eps_len < sc.eps_pc.length { sc.eps_pc[eps_len] = next_pc; } else { sc.eps_pc.push(next_pc); }
+                eps_len = eps_len + 1u32;
+            }
+        } else {
+            if mode == 0u32 {
+                if cnt < sc.clist_pc.length { sc.clist_pc[cnt] = pc; } else { sc.clist_pc.push(pc); }
+                nfa_ensure_saves(clist_saves, (cnt + 1u32) * NFA_SLOTS);
+                nfa_copy_saves(clist_saves, cnt * NFA_SLOTS, eps_saves, eoff);
+            } else {
+                if cnt < sc.nlist_pc.length { sc.nlist_pc[cnt] = pc; } else { sc.nlist_pc.push(pc); }
+                nfa_ensure_saves(nlist_saves, (cnt + 1u32) * NFA_SLOTS);
+                nfa_copy_saves(nlist_saves, cnt * NFA_SLOTS, eps_saves, eoff);
+            }
+            cnt = cnt + 1u32;
+        }
+    }
+    nctx.out_cnt = cnt;
+}
+
+// PikeVM search (6 params: span packs u32_pair(line_start, line_end)).
+local fn nfa_find_bounded(
+    prog: &Program,
+    pat_id: U32,
+    buf: &Array<U8>,
+    line_span: U64,
+    search_start: U32,
+    sc: &NfaScratch
+) -> Bool {
+    let line_start = u32_low(line_span);
+    let line_end = u32_high(line_span);
+    let nfa_off = prog.pats[pat_id].nfa_off;
+    let nfa_len = prog.pats[pat_id].nfa_len;
+    let nfa_start = prog.pats[pat_id].nfa_start;
+    if nfa_len == 0u32 || search_start > line_end { return false; }
+
+    while sc.visited.length < nfa_len { sc.visited.push(0u32); }
+    var z = 0u32;
+    while z < nfa_len { sc.visited[z] = 0u32; z = z + 1u32; }
+
+    var init_k = 0u32;
+    while init_k < NFA_SLOTS {
+        sc.match_slots[init_k] = NOT_FOUND;
+        sc.best_saves[init_k] = NOT_FOUND;
+        init_k = init_k + 1u32;
+    }
+
+    let clist_saves = &sc.clist_saves;
+    let best_saves = &sc.best_saves;
+    let match_slots = &sc.match_slots;
+    let class_bits = &prog.class_bits;
+
+    let nctx = NfaStepCtx::{
+        nfa_off: nfa_off
+        nfa_len: nfa_len
+        line_start: line_start
+        line_end: line_end
+        pos: search_start
+        gen: 1u32
+        out_cnt: 0u32
+    };
+    nfa_add_thread(prog, &nctx, sc, nfa_start, 0u32, 0u32);
+    var clen = nctx.out_cnt;
+
+    var found = false;
+    var i = search_start;
+    while i <= line_end {
+        if i > search_start && !found {
+            nctx.pos = i;
+            nctx.out_cnt = clen;
+            nfa_add_thread(prog, &nctx, sc, nfa_start, 0u32, 0u32);
+            clen = nctx.out_cnt;
+        }
+        nctx.gen = nctx.gen + 1u32;
+        if nctx.gen == 0xffffffffu32 {
+            var r = 0u32;
+            while r < nfa_len { sc.visited[r] = 0u32; r = r + 1u32; }
+            nctx.gen = 1u32;
+        }
+
+        nctx.pos = i + 1u32;
+        nctx.out_cnt = 0u32;
+        let has_byte = i < line_end;
+        let ch = if has_byte { buf[i] } else { 0u8 };
+        let ch_lo = if has_byte { ascii_lower(ch) } else { 0u8 };
+
+        var t = 0u32;
+        while t < clen {
+            let pc = sc.clist_pc[t];
+            let toff = t * NFA_SLOTS;
+            let w0 = prog.nfa_insts[nfa_off + (pc << 1u32)];
+            let op = nfa_op(w0);
+            if op == NFA_MATCH {
+                found = true;
+                nfa_copy_saves(best_saves, 0u32, clist_saves, toff);
+                break;
+            }
+            if has_byte {
+                var ok = false;
+                if op == NFA_CHAR {
+                    ok = u32_from_u8(ch) == nfa_arg1(w0);
+                } else if op == NFA_CHAR_CI {
+                    ok = u32_from_u8(ch_lo) == nfa_arg1(w0);
+                } else if op == NFA_ANY {
+                    ok = true;
+                } else if op == NFA_CLASS {
+                    ok = class_has_bit(class_bits, nfa_arg1(w0), ch);
+                }
+                if ok {
+                    nfa_add_thread(prog, &nctx, sc, pc + 1u32, toff, 1u32);
+                }
+            }
+            t = t + 1u32;
+        }
+
+        let nlen = nctx.out_cnt;
+        if !has_byte || (found && nlen == 0u32) { break; }
+
+        while sc.clist_pc.length < nlen { sc.clist_pc.push(0u32); }
+        nfa_ensure_saves(clist_saves, nlen * NFA_SLOTS);
+        var c = 0u32;
+        while c < nlen {
+            sc.clist_pc[c] = sc.nlist_pc[c];
+            c = c + 1u32;
+        }
+        let nwords = nlen * NFA_SLOTS;
+        var w = 0u32;
+        while w < nwords {
+            clist_saves[w] = sc.nlist_saves[w];
+            w = w + 1u32;
+        }
+        clen = nlen;
+        i = i + 1u32;
+    }
+
+    if found {
+        nfa_copy_saves(match_slots, 0u32, best_saves, 0u32);
+    }
+    found
+}
+
+local fn match_prefix_class_plus(
+    prog: &Program,
+    pat_id: U32,
+    buf: &Array<U8>,
+    line_end: U32,
+    search_start: U32,
+    sc: &NfaScratch
+) -> Bool {
+    let pat = prog.pats[pat_id];
+    let pre_len = pat.pre_len;
+    let suf_off = pat.suf_off;
+    let suf_len = pat.suf_len;
+    let cid = pat.class_id;
+    let is_rng = pat.class_is_range;
+    let clo = pat.class_lo;
+    let chi = pat.class_hi;
+    let icase = pat.icase;
+
+    let cbits = &prog.class_bits;
+    var cur = search_start;
+    let min_len = pre_len + 1u32 + suf_len;
+    if cur > line_end || min_len > line_end - cur { return false; }
+
+    if pre_len > 0u32 {
+        let search_lim = line_end - 1u32 - suf_len;
+        while cur <= search_lim && pre_len <= search_lim - cur {
+            let hit = if icase {
+                find_pat_lit_ci_bounded(buf, cur, search_lim, prog, pat_id)
+            } else {
+                find_pat_lit_bounded(buf, cur, search_lim, prog, pat_id)
+            };
+            if hit == NOT_FOUND { return false; }
+            let cs = hit + pre_len;
+            let b0 = buf[cs];
+            let ok0 = if is_rng { b0 >= clo && b0 <= chi } else { class_has_bit(cbits, cid, b0) };
+            if ok0 {
+                var ce = cs + 1u32;
+                if is_rng {
+                    while ce < line_end {
+                        let b = buf[ce];
+                        if b < clo || b > chi { break; }
+                        ce = ce + 1u32;
+                    }
+                } else {
+                    while ce < line_end && class_has_bit(cbits, cid, buf[ce]) {
+                        ce = ce + 1u32;
+                    }
+                }
+                var suf_ok = true;
+                if suf_len > 0u32 {
+                    if suf_len > line_end - ce {
+                        suf_ok = false;
+                    } else {
+                        var sj = 0u32;
+                        while sj < suf_len {
+                            let hb = buf[ce + sj];
+                            let sb = prog.pat_bytes[suf_off + sj];
+                            if icase {
+                                if ascii_lower(hb) != ascii_lower(sb) { suf_ok = false; break; }
+                            } else {
+                                if hb != sb { suf_ok = false; break; }
+                            }
+                            sj = sj + 1u32;
+                        }
+                    }
+                }
+                if suf_ok {
+                    sc.match_slots[0u32] = hit;
+                    sc.match_slots[1u32] = ce + suf_len;
+                    if pat.cap_group == 1u32 {
+                        sc.match_slots[2u32] = cs;
+                        sc.match_slots[3u32] = ce;
+                    }
+                    return true;
+                }
+            }
+            cur = hit + 1u32;
+        }
+        return false;
+    }
+
+    while cur < line_end {
+        let b0 = buf[cur];
+        let ok0 = if is_rng { b0 >= clo && b0 <= chi } else { class_has_bit(cbits, cid, b0) };
+        if ok0 {
+            var ce = cur + 1u32;
+            if is_rng {
+                while ce < line_end {
+                    let b = buf[ce];
+                    if b < clo || b > chi { break; }
+                    ce = ce + 1u32;
+                }
+            } else {
+                while ce < line_end && class_has_bit(cbits, cid, buf[ce]) {
+                    ce = ce + 1u32;
+                }
+            }
+            var suf_ok = true;
+            if suf_len > 0u32 {
+                if suf_len > line_end - ce {
+                    suf_ok = false;
+                } else {
+                    var sj = 0u32;
+                    while sj < suf_len {
+                        let hb = buf[ce + sj];
+                        let sb = prog.pat_bytes[suf_off + sj];
+                        if icase {
+                            if ascii_lower(hb) != ascii_lower(sb) { suf_ok = false; break; }
+                        } else {
+                            if hb != sb { suf_ok = false; break; }
+                        }
+                        sj = sj + 1u32;
+                    }
+                }
+            }
+            if suf_ok {
+                sc.match_slots[0u32] = cur;
+                sc.match_slots[1u32] = ce + suf_len;
+                if pat.cap_group == 1u32 {
+                    sc.match_slots[2u32] = cur;
+                    sc.match_slots[3u32] = ce;
+                }
+                return true;
+            }
+            cur = ce;
+        } else {
+            cur = cur + 1u32;
+        }
+    }
+    false
+}
+
+// Unified pattern finder (6 params, zero spills!).
+local fn pat_find(
+    prog: &Program,
+    ctx: &ExecCtx,
+    raw_pat_id: U32,
+    buf: &Array<U8>,
+    line_span: U64,
+    search_start: U32
+) -> Bool {
+    var pid = raw_pat_id;
+    if prog.pats[pid].kind == PAT_EMPTY {
+        if !ctx.st.has_runtime_pat { return false; }
+        pid = ctx.st.last_runtime_pat;
+    } else {
+        ctx.st.last_runtime_pat = pid;
+        ctx.st.has_runtime_pat = true;
+    }
+    let pkind = prog.pats[pid].kind;
+    let picase = prog.pats[pid].icase;
+    let ppre_len = prog.pats[pid].pre_len;
+    let line_start = u32_low(line_span);
+    let line_end = u32_high(line_span);
+    if pkind == PAT_LITERAL {
+        let hit = if picase {
+            find_pat_lit_ci_bounded(buf, search_start, line_end, prog, pid)
+        } else {
+            find_pat_lit_bounded(buf, search_start, line_end, prog, pid)
+        };
+        if hit == NOT_FOUND { return false; }
+        ctx.sc.match_slots[0u32] = hit;
+        ctx.sc.match_slots[1u32] = hit + ppre_len;
+        return true;
+    }
+    if pkind == PAT_PREFIX_CLASS_PLUS {
+        return match_prefix_class_plus(prog, pid, buf, line_end, search_start, &ctx.sc);
+    }
+    if pkind == PAT_BOL {
+        if search_start == line_start {
+            ctx.sc.match_slots[0u32] = line_start;
+            ctx.sc.match_slots[1u32] = line_start;
+            return true;
+        }
+        return false;
+    }
+    if pkind == PAT_EOL {
+        ctx.sc.match_slots[0u32] = line_end;
+        ctx.sc.match_slots[1u32] = line_end;
+        return true;
+    }
+    nfa_find_bounded(prog, pid, buf, line_span, search_start, &ctx.sc)
+}
+
+// ============================================================================
+// Script Parser
+// ============================================================================
+
+local fn skip_hws(src: &Array<U8>, pos: U32, end: U32) -> U32 {
+    var i = pos;
+    while i < end && (src[i] == b' ' || src[i] == b'\t' || src[i] == b'\r') {
+        i = i + 1u32;
+    }
+    i
+}
+
+local fn scan_delimited_regex(
+    src: &Array<U8>,
+    pos: U32,
+    end: U32,
+    delim: U8,
+    out: &Array<U8>
+) -> U32 {
+    bytes_buf_clear(out);
+    var i = pos;
+    var in_class = false;
+    var class_first = false;
+    while i < end {
+        let ch = src[i];
+        if ch == b'\n' { return NOT_FOUND; }
+        if !in_class {
+            if ch == delim { return i + 1u32; }
+            if ch == b'\\' {
+                if i + 1u32 >= end { return NOT_FOUND; }
+                let nxt = src[i + 1u32];
+                if nxt == delim {
+                    if delim == b'.' || delim == b'[' || delim == b'^' || delim == b'$' ||
+                       delim == b'*' || delim == b'+' || delim == b'?' || delim == b'(' ||
+                       delim == b')' || delim == b'{' || delim == b'|' || delim == b'\\' {
+                        out.push(b'\\');
+                        out.push(delim);
+                    } else {
+                        out.push(delim);
+                    }
+                } else {
+                    out.push(b'\\');
+                    out.push(nxt);
+                }
+                i = i + 2u32;
+                continue;
+            }
+            if ch == b'[' {
+                in_class = true;
+                class_first = true;
+            }
+            out.push(ch);
+            i = i + 1u32;
+        } else {
+            out.push(ch);
+            if ch == b']' && !class_first {
+                in_class = false;
+                i = i + 1u32;
+                continue;
+            }
+            if ch == b'^' && class_first {
+                i = i + 1u32;
+                continue;
+            }
+            if ch == b'[' && i + 1u32 < end && src[i + 1u32] == b':' {
+                out.push(b':');
+                i = i + 2u32;
+                while i + 1u32 < end && !(src[i] == b':' && src[i + 1u32] == b']') {
+                    out.push(src[i]);
+                    i = i + 1u32;
+                }
+                if i + 1u32 < end {
+                    out.push(b':');
+                    out.push(b']');
+                    i = i + 2u32;
+                }
+                class_first = false;
+                continue;
+            }
+            class_first = false;
+            i = i + 1u32;
+        }
+    }
+    NOT_FOUND
+}
+
+local fn parse_one_addr(
+    prog: &Program,
+    src: &Array<U8>,
+    pos: U32,
+    end: U32,
+    tmp_pat: &Array<U8>,
+    addr_out: &Array<U32>
+) -> U32 {
+    var i = skip_hws(src, pos, end);
+    if i >= end {
+        addr_out[0u32] = ADDR_NONE;
+        return i;
+    }
+    let ch = src[i];
+    if ascii_is_digit(ch) {
+        var n = 0u64;
+        while i < end && ascii_is_digit(src[i]) {
+            n = n * 10u64 + u64_from_u32(u32_from_u8(src[i] - b'0'));
+            i = i + 1u32;
+        }
+        addr_out[0u32] = ADDR_LINE;
+        addr_out[1u32] = u32_low(n);
+        addr_out[2u32] = u32_high(n);
+        addr_out[3u32] = 0u32;
+        return i;
+    }
+    if ch == b'$' {
+        addr_out[0u32] = ADDR_LAST;
+        addr_out[1u32] = 0u32;
+        addr_out[2u32] = 0u32;
+        addr_out[3u32] = 0u32;
+        return i + 1u32;
+    }
+    if ch == b'/' || (ch == b'\\' && i + 1u32 < end) {
+        var delim = b'/';
+        var pstart = i + 1u32;
+        if ch == b'\\' {
+            delim = src[i + 1u32];
+            if delim == b'\n' { return NOT_FOUND; }
+            pstart = i + 2u32;
+        }
+        let next = scan_delimited_regex(src, pstart, end, delim, tmp_pat);
+        if next == NOT_FOUND { return NOT_FOUND; }
+        i = next;
+        var icase = false;
+        while i < end && (src[i] == b'I' || src[i] == b'M') {
+            if src[i] == b'I' { icase = true; }
+            i = i + 1u32;
+        }
+        let pid = compile_regex(prog, tmp_pat, 0u32, tmp_pat.length, prog.ere, icase);
+        if pid == NOT_FOUND { return NOT_FOUND; }
+        addr_out[0u32] = ADDR_REGEX;
+        addr_out[1u32] = 0u32;
+        addr_out[2u32] = 0u32;
+        addr_out[3u32] = pid;
+        return i;
+    }
+    addr_out[0u32] = ADDR_NONE;
+    i
+}
+
+local fn parse_replacement(
+    prog: &Program,
+    src: &Array<U8>,
+    pos: U32,
+    end: U32,
+    delim: U8,
+    repl_meta: &Array<U32>
+) -> U32 {
+    let op_off = prog.repl_ops.length;
+    var lit_start = prog.repl_bytes.length;
+    var i = pos;
+    var has_backref = false;
+
+    while i < end {
+        let ch = src[i];
+        if ch == delim {
+            if prog.repl_bytes.length > lit_start {
+                prog.repl_ops.push(REPL_LIT);
+                prog.repl_ops.push(lit_start);
+                prog.repl_ops.push(prog.repl_bytes.length - lit_start);
+            }
+            let op_cnt = (prog.repl_ops.length - op_off) / 3u32;
+            var is_plain = 0u32;
+            var is_rpre_cap1 = 0u32;
+            var plain_off = 0u32;
+            var plain_len = 0u32;
+            if !has_backref {
+                is_plain = 1u32;
+                if op_cnt == 1u32 {
+                    plain_off = prog.repl_ops[op_off + 1u32];
+                    plain_len = prog.repl_ops[op_off + 2u32];
+                }
+            } else if op_cnt == 1u32 && prog.repl_ops[op_off] == REPL_GROUP && prog.repl_ops[op_off + 1u32] == 1u32 {
+                is_rpre_cap1 = 1u32;
+                plain_off = 0u32;
+                plain_len = 0u32;
+            } else if op_cnt == 2u32 &&
+                      prog.repl_ops[op_off] == REPL_LIT &&
+                      prog.repl_ops[op_off + 3u32] == REPL_GROUP &&
+                      prog.repl_ops[op_off + 4u32] == 1u32 {
+                is_rpre_cap1 = 1u32;
+                plain_off = prog.repl_ops[op_off + 1u32];
+                plain_len = prog.repl_ops[op_off + 2u32];
+            }
+            repl_meta[0u32] = op_off;
+            repl_meta[1u32] = op_cnt;
+            repl_meta[2u32] = is_plain;
+            repl_meta[3u32] = is_rpre_cap1;
+            repl_meta[4u32] = plain_off;
+            repl_meta[5u32] = plain_len;
+            return i + 1u32;
+        }
+        if ch == b'\n' { return NOT_FOUND; }
+        if ch == b'&' {
+            if prog.repl_bytes.length > lit_start {
+                prog.repl_ops.push(REPL_LIT);
+                prog.repl_ops.push(lit_start);
+                prog.repl_ops.push(prog.repl_bytes.length - lit_start);
+            }
+            prog.repl_ops.push(REPL_GROUP);
+            prog.repl_ops.push(0u32);
+            prog.repl_ops.push(0u32);
+            lit_start = prog.repl_bytes.length;
+            has_backref = true;
+            i = i + 1u32;
+            continue;
+        }
+        if ch == b'\\' {
+            if i + 1u32 >= end { return NOT_FOUND; }
+            let nxt = src[i + 1u32];
+            if nxt >= b'0' && nxt <= b'9' {
+                if prog.repl_bytes.length > lit_start {
+                    prog.repl_ops.push(REPL_LIT);
+                    prog.repl_ops.push(lit_start);
+                    prog.repl_ops.push(prog.repl_bytes.length - lit_start);
+                }
+                prog.repl_ops.push(REPL_GROUP);
+                prog.repl_ops.push(u32_from_u8(nxt - b'0'));
+                prog.repl_ops.push(0u32);
+                lit_start = prog.repl_bytes.length;
+                has_backref = true;
+                i = i + 2u32;
+                continue;
+            }
+            if nxt == b'n' { prog.repl_bytes.push(b'\n'); }
+            else if nxt == b't' { prog.repl_bytes.push(b'\t'); }
+            else if nxt == b'r' { prog.repl_bytes.push(b'\r'); }
+            else { prog.repl_bytes.push(nxt); }
+            i = i + 2u32;
+            continue;
+        }
+        prog.repl_bytes.push(ch);
+        i = i + 1u32;
+    }
+    NOT_FOUND
+}
+
+local fn parse_translit_str(src: &Array<U8>, pos: U32, end: U32, delim: U8, out: &Array<U8>) -> U32 {
+    bytes_buf_clear(out);
+    var i = pos;
+    while i < end {
+        let ch = src[i];
+        if ch == delim { return i + 1u32; }
+        if ch == b'\n' { return NOT_FOUND; }
+        if ch == b'\\' && i + 1u32 < end {
+            let nxt = src[i + 1u32];
+            if nxt == b'n' { out.push(b'\n'); }
+            else if nxt == b't' { out.push(b'\t'); }
+            else if nxt == b'r' { out.push(b'\r'); }
+            else if nxt == delim || nxt == b'\\' { out.push(nxt); }
+            else { out.push(b'\\'); out.push(nxt); }
+            i = i + 2u32;
+            continue;
+        }
+        out.push(ch);
+        i = i + 1u32;
+    }
+    NOT_FOUND
+}
+
+local fn parse_script(prog: &Program, script: &Array<U8>) -> Bool {
+    let slen = script.length;
+    var i = 0u32;
+
+    if slen >= 2u32 && script[0u32] == b'#' && script[1u32] == b'n' {
+        prog.quiet = true;
+    }
+
+    let tmp_pat: Array<U8> = [];
+    let tmp_a: Array<U8> = [];
+    let tmp_b: Array<U8> = [];
+    let addr1: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let addr2: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let repl_meta: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let group_stack: Array<U32> = [];
+
+    while i < slen {
+        i = skip_hws(script, i, slen);
+        if i >= slen { break; }
+        let ch = script[i];
+        if ch == b'\n' || ch == b';' {
+            i = i + 1u32;
+            continue;
+        }
+        if ch == b'#' {
+            while i < slen && script[i] != b'\n' { i = i + 1u32; }
+            continue;
+        }
+        if ch == b'}' {
+            if group_stack.length == 0u32 {
+                sed_err("unexpected '}'");
+                return false;
+            }
+            let open_idx = group_stack[group_stack.length - 1u32];
+            let _ = group_stack.truncate(group_stack.length - 1u32);
+            let close_idx = prog.cmds.length;
+            var open_cmd = prog.cmds[open_idx];
+            open_cmd.group_end = close_idx;
+            prog.cmds[open_idx] = open_cmd;
+            prog.cmds.push(Cmd::{
+                kind: CMD_GROUP_END
+                addr1_kind: ADDR_NONE
+                addr1_line: 0u64
+                addr1_pat: 0u32
+                addr2_kind: ADDR_NONE
+                addr2_line: 0u64
+                addr2_pat: 0u32
+                negated: false
+                pat_id: 0u32
+                repl_op_off: 0u32
+                repl_op_cnt: 0u32
+                is_plain_repl: false
+                is_rpre_cap1: false
+                plain_off: 0u32
+                plain_len: 0u32
+                sub_global: false
+                sub_print: false
+                sub_nth: 0u32
+                quit_code: 0u32
+                translit_off: 0u32
+                group_end: 0u32
+                in_range: false
+            });
+            i = i + 1u32;
+            continue;
+        }
+
+        let n1 = parse_one_addr(prog, script, i, slen, &tmp_pat, &addr1);
+        if n1 == NOT_FOUND {
+            sed_err("invalid address regex");
+            return false;
+        }
+        i = skip_hws(script, n1, slen);
+
+        addr2[0u32] = ADDR_NONE;
+        addr2[1u32] = 0u32;
+        addr2[2u32] = 0u32;
+        addr2[3u32] = 0u32;
+        if addr1[0u32] != ADDR_NONE && i < slen && script[i] == b',' {
+            let n2 = parse_one_addr(prog, script, i + 1u32, slen, &tmp_pat, &addr2);
+            if n2 == NOT_FOUND || addr2[0u32] == ADDR_NONE {
+                sed_err("invalid range end address");
+                return false;
+            }
+            i = skip_hws(script, n2, slen);
+        }
+
+        var negated = false;
+        while i < slen && script[i] == b'!' {
+            negated = !negated;
+            i = skip_hws(script, i + 1u32, slen);
+        }
+
+        if i >= slen {
+            sed_err("missing command");
+            return false;
+        }
+
+        let cmd_ch = script[i];
+        i = i + 1u32;
+
+        let a1_line = u32_pair(addr1[1u32], addr1[2u32]);
+        let a2_line = u32_pair(addr2[1u32], addr2[2u32]);
+
+        if cmd_ch == b'{' {
+            let open_idx = prog.cmds.length;
+            group_stack.push(open_idx);
+            prog.cmds.push(Cmd::{
+                kind: CMD_GROUP_BEGIN
+                addr1_kind: addr1[0u32]
+                addr1_line: a1_line
+                addr1_pat: addr1[3u32]
+                addr2_kind: addr2[0u32]
+                addr2_line: a2_line
+                addr2_pat: addr2[3u32]
+                negated: negated
+                pat_id: 0u32
+                repl_op_off: 0u32
+                repl_op_cnt: 0u32
+                is_plain_repl: false
+                is_rpre_cap1: false
+                plain_off: 0u32
+                plain_len: 0u32
+                sub_global: false
+                sub_print: false
+                sub_nth: 0u32
+                quit_code: 0u32
+                translit_off: 0u32
+                group_end: 0u32
+                in_range: false
+            });
+            continue;
+        }
+
+        if cmd_ch == b's' {
+            if i >= slen || script[i] == b'\n' || script[i] == b'\\' {
+                sed_err("unterminated `s' command");
+                return false;
+            }
+            let delim = script[i];
+            let pnext = scan_delimited_regex(script, i + 1u32, slen, delim, &tmp_pat);
+            if pnext == NOT_FOUND {
+                sed_err("unterminated `s' pattern");
+                return false;
+            }
+            let rnext = parse_replacement(prog, script, pnext, slen, delim, &repl_meta);
+            if rnext == NOT_FOUND {
+                sed_err("unterminated `s' replacement");
+                return false;
+            }
+            i = rnext;
+            var sub_global = false;
+            var sub_icase = false;
+            var sub_print = false;
+            var sub_nth = 0u32;
+            while i < slen {
+                let fc = script[i];
+                if fc == b'g' { sub_global = true; i = i + 1u32; }
+                else if fc == b'i' || fc == b'I' { sub_icase = true; i = i + 1u32; }
+                else if fc == b'p' { sub_print = true; i = i + 1u32; }
+                else if ascii_is_digit(fc) {
+                    var num = 0u32;
+                    while i < slen && ascii_is_digit(script[i]) {
+                        num = num * 10u32 + u32_from_u8(script[i] - b'0');
+                        i = i + 1u32;
+                    }
+                    sub_nth = num;
+                } else if fc == b' ' || fc == b'\t' || fc == b'\r' {
+                    i = i + 1u32;
+                } else if fc == b';' || fc == b'\n' || fc == b'}' || fc == b'#' {
+                    break;
+                } else {
+                    sed_err("unknown option to `s'");
+                    return false;
+                }
+            }
+            let pid = compile_regex(prog, &tmp_pat, 0u32, tmp_pat.length, prog.ere, sub_icase);
+            if pid == NOT_FOUND {
+                sed_err("invalid regular expression in `s' command");
+                return false;
+            }
+            prog.cmds.push(Cmd::{
+                kind: CMD_SUBST
+                addr1_kind: addr1[0u32]
+                addr1_line: a1_line
+                addr1_pat: addr1[3u32]
+                addr2_kind: addr2[0u32]
+                addr2_line: a2_line
+                addr2_pat: addr2[3u32]
+                negated: negated
+                pat_id: pid
+                repl_op_off: repl_meta[0u32]
+                repl_op_cnt: repl_meta[1u32]
+                is_plain_repl: repl_meta[2u32] != 0u32
+                is_rpre_cap1: repl_meta[3u32] != 0u32
+                plain_off: repl_meta[4u32]
+                plain_len: repl_meta[5u32]
+                sub_global: sub_global
+                sub_print: sub_print
+                sub_nth: sub_nth
+                quit_code: 0u32
+                translit_off: 0u32
+                group_end: 0u32
+                in_range: false
+            });
+            continue;
+        }
+
+        if cmd_ch == b'd' {
+            prog.cmds.push(Cmd::{
+                kind: CMD_DELETE
+                addr1_kind: addr1[0u32]
+                addr1_line: a1_line
+                addr1_pat: addr1[3u32]
+                addr2_kind: addr2[0u32]
+                addr2_line: a2_line
+                addr2_pat: addr2[3u32]
+                negated: negated
+                pat_id: 0u32
+                repl_op_off: 0u32
+                repl_op_cnt: 0u32
+                is_plain_repl: false
+                is_rpre_cap1: false
+                plain_off: 0u32
+                plain_len: 0u32
+                sub_global: false
+                sub_print: false
+                sub_nth: 0u32
+                quit_code: 0u32
+                translit_off: 0u32
+                group_end: 0u32
+                in_range: false
+            });
+            continue;
+        }
+
+        if cmd_ch == b'p' {
+            prog.cmds.push(Cmd::{
+                kind: CMD_PRINT
+                addr1_kind: addr1[0u32]
+                addr1_line: a1_line
+                addr1_pat: addr1[3u32]
+                addr2_kind: addr2[0u32]
+                addr2_line: a2_line
+                addr2_pat: addr2[3u32]
+                negated: negated
+                pat_id: 0u32
+                repl_op_off: 0u32
+                repl_op_cnt: 0u32
+                is_plain_repl: false
+                is_rpre_cap1: false
+                plain_off: 0u32
+                plain_len: 0u32
+                sub_global: false
+                sub_print: false
+                sub_nth: 0u32
+                quit_code: 0u32
+                translit_off: 0u32
+                group_end: 0u32
+                in_range: false
+            });
+            continue;
+        }
+
+        if cmd_ch == b'q' || cmd_ch == b'Q' {
+            i = skip_hws(script, i, slen);
+            var qcode = 0u32;
+            while i < slen && ascii_is_digit(script[i]) {
+                qcode = qcode * 10u32 + u32_from_u8(script[i] - b'0');
+                i = i + 1u32;
+            }
+            prog.cmds.push(Cmd::{
+                kind: if cmd_ch == b'q' { CMD_QUIT } else { CMD_QUIT_SILENT }
+                addr1_kind: addr1[0u32]
+                addr1_line: a1_line
+                addr1_pat: addr1[3u32]
+                addr2_kind: addr2[0u32]
+                addr2_line: a2_line
+                addr2_pat: addr2[3u32]
+                negated: negated
+                pat_id: 0u32
+                repl_op_off: 0u32
+                repl_op_cnt: 0u32
+                is_plain_repl: false
+                is_rpre_cap1: false
+                plain_off: 0u32
+                plain_len: 0u32
+                sub_global: false
+                sub_print: false
+                sub_nth: 0u32
+                quit_code: qcode & 255u32
+                translit_off: 0u32
+                group_end: 0u32
+                in_range: false
+            });
+            continue;
+        }
+
+        if cmd_ch == b'=' {
+            prog.cmds.push(Cmd::{
+                kind: CMD_LINENO
+                addr1_kind: addr1[0u32]
+                addr1_line: a1_line
+                addr1_pat: addr1[3u32]
+                addr2_kind: addr2[0u32]
+                addr2_line: a2_line
+                addr2_pat: addr2[3u32]
+                negated: negated
+                pat_id: 0u32
+                repl_op_off: 0u32
+                repl_op_cnt: 0u32
+                is_plain_repl: false
+                is_rpre_cap1: false
+                plain_off: 0u32
+                plain_len: 0u32
+                sub_global: false
+                sub_print: false
+                sub_nth: 0u32
+                quit_code: 0u32
+                translit_off: 0u32
+                group_end: 0u32
+                in_range: false
+            });
+            continue;
+        }
+
+        if cmd_ch == b'y' {
+            if i >= slen || script[i] == b'\n' || script[i] == b'\\' {
+                sed_err("unterminated `y' command");
+                return false;
+            }
+            let delim = script[i];
+            let snext = parse_translit_str(script, i + 1u32, slen, delim, &tmp_a);
+            if snext == NOT_FOUND {
+                sed_err("unterminated `y' source");
+                return false;
+            }
+            let dnext = parse_translit_str(script, snext, slen, delim, &tmp_b);
+            if dnext == NOT_FOUND {
+                sed_err("unterminated `y' destination");
+                return false;
+            }
+            if tmp_a.length != tmp_b.length {
+                sed_err("`y' strings have different lengths");
+                return false;
+            }
+            let toff = prog.translit_tables.length;
+            var b = 0u32;
+            while b < 256u32 {
+                prog.translit_tables.push(u8_from_u32_trunc(b));
+                b = b + 1u32;
+            }
+            var j = 0u32;
+            while j < tmp_a.length {
+                prog.translit_tables[toff + u32_from_u8(tmp_a[j])] = tmp_b[j];
+                j = j + 1u32;
+            }
+            i = dnext;
+            prog.cmds.push(Cmd::{
+                kind: CMD_TRANSLIT
+                addr1_kind: addr1[0u32]
+                addr1_line: a1_line
+                addr1_pat: addr1[3u32]
+                addr2_kind: addr2[0u32]
+                addr2_line: a2_line
+                addr2_pat: addr2[3u32]
+                negated: negated
+                pat_id: 0u32
+                repl_op_off: 0u32
+                repl_op_cnt: 0u32
+                is_plain_repl: false
+                is_rpre_cap1: false
+                plain_off: 0u32
+                plain_len: 0u32
+                sub_global: false
+                sub_print: false
+                sub_nth: 0u32
+                quit_code: 0u32
+                translit_off: toff
+                group_end: 0u32
+                in_range: false
+            });
+            continue;
+        }
+
+        sed_err("unknown command");
+        return false;
+    }
+
+    if group_stack.length != 0u32 {
+        sed_err("unmatched '{'");
+        return false;
+    }
+    true
+}
+
+// ============================================================================
+// Fast-path Plan Analyzer
+// ============================================================================
+
+local fn bytes_slice_has_nl(buf: &Array<U8>, off: U32, len: U32) -> Bool {
+    var i = 0u32;
+    while i < len {
+        if buf[off + i] == b'\n' { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+local fn analyze_plan(prog: &Program) -> U32 {
+    let n = prog.cmds.length;
+    if n == 1u32 {
+        let c = &prog.cmds[0u32];
+        if !prog.quiet && c.kind == CMD_SUBST && c.addr1_kind == ADDR_NONE && !c.negated &&
+           c.sub_global && c.sub_nth <= 1u32 && !c.sub_print && c.is_plain_repl {
+            let p = &prog.pats[c.pat_id];
+            if p.kind == PAT_LITERAL && !p.icase && p.pre_len > 0u32 &&
+               !bytes_slice_has_nl(&prog.pat_bytes, p.pre_off, p.pre_len) {
+                return PLAN_GLOBAL_LIT_SUB;
+            }
+        }
+        if !prog.quiet && c.kind == CMD_DELETE && c.addr1_kind == ADDR_REGEX &&
+           c.addr2_kind == ADDR_NONE && !c.negated {
+            let p = &prog.pats[c.addr1_pat];
+            if p.kind == PAT_LITERAL && !p.icase && p.pre_len > 0u32 &&
+               !bytes_slice_has_nl(&prog.pat_bytes, p.pre_off, p.pre_len) {
+                return PLAN_LIT_DELETE;
+            }
+        }
+        if prog.quiet && c.kind == CMD_PRINT && c.addr1_kind == ADDR_REGEX &&
+           c.addr2_kind == ADDR_NONE && !c.negated {
+            let p = &prog.pats[c.addr1_pat];
+            if p.kind == PAT_LITERAL && !p.icase && p.pre_len > 0u32 &&
+               !bytes_slice_has_nl(&prog.pat_bytes, p.pre_off, p.pre_len) {
+                return PLAN_LIT_FILTER;
+            }
+        }
+    }
+
+    // Check if eligible for whole-chunk multi-stage fast pipeline (1..8 simple stages, !quiet)
+    if !prog.quiet && n >= 1u32 && n <= 8u32 {
+        var all_fast = true;
+        var seen_delete = false;
+        var k = 0u32;
+        while k < n {
+            let c = &prog.cmds[k];
+            if c.negated { all_fast = false; break; }
+            if c.kind == CMD_SUBST {
+                let addr_ok = (c.addr1_kind == ADDR_NONE) ||
+                    (c.addr1_kind == ADDR_LINE && (c.addr2_kind == ADDR_NONE || c.addr2_kind == ADDR_LINE));
+                if !addr_ok || c.sub_global || c.sub_nth > 1u32 || c.sub_print {
+                    all_fast = false; break;
+                }
+                if seen_delete && c.addr1_kind == ADDR_LINE {
+                    // A delete before a line-addressed stage would shift line numbers
+                    all_fast = false; break;
+                }
+                if bytes_slice_has_nl(&prog.repl_bytes, c.plain_off, c.plain_len) {
+                    all_fast = false; break;
+                }
+                let p = &prog.pats[c.pat_id];
+                let pat_has_nl = bytes_slice_has_nl(&prog.pat_bytes, p.pre_off, p.pre_len);
+                let ok_lit = p.kind == PAT_LITERAL && !p.icase && p.pre_len > 0u32 && !pat_has_nl && c.is_plain_repl;
+                let ok_pcp = p.kind == PAT_PREFIX_CLASS_PLUS && !p.icase && p.pre_len > 0u32 && !pat_has_nl &&
+                    p.suf_len == 0u32 && p.cap_group == 1u32 && c.is_rpre_cap1 &&
+                    !class_has_bit(&prog.class_bits, p.class_id, b'\n');
+                if !ok_lit && !ok_pcp {
+                    all_fast = false; break;
+                }
+            } else if c.kind == CMD_DELETE {
+                if c.addr1_kind != ADDR_REGEX || c.addr2_kind != ADDR_NONE {
+                    all_fast = false; break;
+                }
+                let p = &prog.pats[c.addr1_pat];
+                if p.kind != PAT_LITERAL || p.icase || p.pre_len == 0u32 ||
+                   bytes_slice_has_nl(&prog.pat_bytes, p.pre_off, p.pre_len) {
+                    all_fast = false; break;
+                }
+                seen_delete = true;
+            } else {
+                all_fast = false; break;
+            }
+            k = k + 1u32;
+        }
+        if all_fast { return PLAN_FAST_PIPELINE; }
+    }
+
+    var i = 0u32;
+    while i < n {
+        let c = &prog.cmds[i];
+        if c.addr1_kind == ADDR_LAST || c.addr2_kind == ADDR_LAST {
+            return PLAN_GENERAL;
+        }
+        i = i + 1u32;
+    }
+    PLAN_LINEAR_CHUNKED
+}
+
+// ============================================================================
+// Output Helpers (preserving deferred trailing newline semantics)
+// ============================================================================
+
+local fn emit_chunk_raw(out: &Writer, st: &StreamState, buf: &Array<U8>, start: U32, len: U32) -> Bool {
+    if len == 0u32 { return true; }
+    if st.pend_nl {
+        match out.write_byte(b'\n') {
+            Ok(_) => {}
+            Err(_) => { st.io_err = true; return false; }
+        }
+        st.pend_nl = false;
+    }
+    match out.write_slice(buf, start, len) {
+        Ok(_) => true
+        Err(_) => { st.io_err = true; false }
+    }
+}
+
+local fn emit_line_slice(out: &Writer, st: &StreamState, buf: &Array<U8>, start: U32, len: U32, has_nl: Bool) -> Bool {
+    if st.pend_nl {
+        match out.write_byte(b'\n') {
+            Ok(_) => {}
+            Err(_) => { st.io_err = true; return false; }
+        }
+        st.pend_nl = false;
+    }
+    if len > 0u32 {
+        match out.write_slice(buf, start, len) {
+            Ok(_) => {}
+            Err(_) => { st.io_err = true; return false; }
+        }
+    }
+    if has_nl {
+        match out.write_byte(b'\n') {
+            Ok(_) => true
+            Err(_) => { st.io_err = true; false }
+        }
+    } else {
+        st.pend_nl = true;
+        true
+    }
+}
+
+// ============================================================================
+// Fast Path 1: Whole-Chunk 32-byte SWAR Global Literal s/LIT/REPL/g
+// ============================================================================
+
+local fn run_chunk_global_lit_sub(ctx: &ExecCtx, cut: U32, out: &Writer) -> Bool {
+    if cut == 0u32 { return true; }
+    let buf = &ctx.buf;
+    let lit0 = &ctx.lit0;
+    let repl0 = &ctx.repl0;
+    let nlen = lit0.length;
+    let rlen = repl0.length;
+    let pbyte = ctx.lit0_probe_byte;
+    let pidx = ctx.lit0_probe_idx;
+    let last_has_nl = buf[cut - 1u32] == b'\n';
+
+    if ctx.st.pend_nl {
+        match out.write_byte(b'\n') {
+            Ok(_) => {}
+            Err(_) => { ctx.st.io_err = true; return false; }
+        }
+        ctx.st.pend_nl = false;
+    }
+
+    if nlen == rlen {
+        var pos = 0u32;
+        while pos < cut {
+            let hit = find_arr_swar(buf, pos, cut, lit0, pbyte, pidx);
+            if hit == NOT_FOUND { break; }
+            var j = 0u32;
+            while j < nlen {
+                buf[hit + j] = repl0[j];
+                j = j + 1u32;
+            }
+            pos = hit + nlen;
+        }
+        ctx.st.pend_nl = !last_has_nl;
+        match out.write_slice(buf, 0u32, cut) {
+            Ok(_) => true
+            Err(_) => { ctx.st.io_err = true; false }
+        }
+    } else {
+        var prev = 0u32;
+        var pos = 0u32;
+        while pos < cut {
+            let hit = find_arr_swar(buf, pos, cut, lit0, pbyte, pidx);
+            if hit == NOT_FOUND { break; }
+            if hit > prev {
+                match out.write_slice(buf, prev, hit - prev) {
+                    Ok(_) => {}
+                    Err(_) => { ctx.st.io_err = true; return false; }
+                }
+            }
+            if rlen > 0u32 {
+                match out.write_all(repl0) {
+                    Ok(_) => {}
+                    Err(_) => { ctx.st.io_err = true; return false; }
+                }
+            }
+            prev = hit + nlen;
+            pos = prev;
+        }
+        if prev < cut {
+            match out.write_slice(buf, prev, cut - prev) {
+                Ok(_) => {}
+                Err(_) => { ctx.st.io_err = true; return false; }
+            }
+        }
+        ctx.st.pend_nl = !last_has_nl;
+        true
+    }
+}
+
+// ============================================================================
+// Fast Path 2: Whole-Chunk 32-byte SWAR Line Deletion /LIT/d
+// ============================================================================
+
+local fn run_chunk_lit_delete(ctx: &ExecCtx, cut: U32, out: &Writer) -> Bool {
+    if cut == 0u32 { return true; }
+    let buf = &ctx.buf;
+    let lit0 = &ctx.lit0;
+    let st = &ctx.st;
+    let nlen = lit0.length;
+    let pbyte = ctx.lit0_probe_byte;
+    let pidx = ctx.lit0_probe_idx;
+    var emit_from = 0u32;
+    var scan = 0u32;
+
+    while scan < cut {
+        let hit = find_arr_swar(buf, scan, cut, lit0, pbyte, pidx);
+        if hit == NOT_FOUND { break; }
+        var ls = hit;
+        while ls > emit_from && buf[ls - 1u32] != b'\n' {
+            ls = ls - 1u32;
+        }
+        let nl_pos = rt_bytes_find_byte(buf, hit + nlen, cut, 10u32);
+        let le = if nl_pos != NOT_FOUND { nl_pos + 1u32 } else { cut };
+        if ls > emit_from {
+            if !emit_chunk_raw(out, st, buf, emit_from, ls - emit_from) { return false; }
+            st.pend_nl = buf[ls - 1u32] != b'\n';
+        }
+        emit_from = le;
+        scan = le;
+    }
+    if emit_from < cut {
+        if !emit_chunk_raw(out, st, buf, emit_from, cut - emit_from) { return false; }
+        st.pend_nl = buf[cut - 1u32] != b'\n';
+    }
+    true
+}
+
+// ============================================================================
+// Fast Path 3: Whole-Chunk 32-byte SWAR Line Filter -n /LIT/p
+// ============================================================================
+
+local fn run_chunk_lit_filter(ctx: &ExecCtx, cut: U32, out: &Writer) -> Bool {
+    if cut == 0u32 { return true; }
+    let buf = &ctx.buf;
+    let lit0 = &ctx.lit0;
+    let st = &ctx.st;
+    let nlen = lit0.length;
+    let pbyte = ctx.lit0_probe_byte;
+    let pidx = ctx.lit0_probe_idx;
+    var scan = 0u32;
+
+    while scan < cut {
+        let hit = find_arr_swar(buf, scan, cut, lit0, pbyte, pidx);
+        if hit == NOT_FOUND { break; }
+        var ls = hit;
+        while ls > scan && buf[ls - 1u32] != b'\n' {
+            ls = ls - 1u32;
+        }
+        let nl_pos = rt_bytes_find_byte(buf, hit + nlen, cut, 10u32);
+        let le = if nl_pos != NOT_FOUND { nl_pos + 1u32 } else { cut };
+        if !emit_chunk_raw(out, st, buf, ls, le - ls) { return false; }
+        st.pend_nl = buf[le - 1u32] != b'\n';
+        scan = le;
+    }
+    true
+}
+
+// ============================================================================
+// Fast Path 4: Whole-Chunk Multi-Stage Linear Pipeline
+// ============================================================================
+
+local fn init_fast_pipeline(prog: &Program, ctx: &ExecCtx) -> Unit {
+    let n = prog.cmds.length;
+    let pbytes = &prog.pat_bytes;
+    let n0 = &ctx.n0;
+    let n1 = &ctx.n1;
+    let n2 = &ctx.n2;
+    let n3 = &ctx.n3;
+    let n4 = &ctx.n4;
+    let n5 = &ctx.n5;
+    let n6 = &ctx.n6;
+    let n7 = &ctx.n7;
+    ctx.fpipe_max_hi = 0u64;
+    ctx.fpipe_has_line_addr = false;
+    var k = 0u32;
+    while k < n {
+        let c = prog.cmds[k];
+        var op = 0u32;
+        var pid = 0u32;
+        if c.kind == CMD_SUBST {
+            pid = c.pat_id;
+            op = if prog.pats[pid].kind == PAT_LITERAL { FPIPE_SUB_LIT } else { FPIPE_SUB_PCP };
+        } else {
+            pid = c.addr1_pat;
+            op = FPIPE_DEL_LIT;
+        }
+        ctx.fpipe_ops.push(op);
+        if c.addr1_kind != ADDR_LINE {
+            ctx.fpipe_lo.push(0u64);
+            ctx.fpipe_hi.push(0xffffffffffffffffu64);
+        } else {
+            ctx.fpipe_has_line_addr = true;
+            let hi = if c.addr2_kind == ADDR_NONE {
+                c.addr1_line
+            } else if c.addr2_line < c.addr1_line {
+                c.addr1_line
+            } else {
+                c.addr2_line
+            };
+            ctx.fpipe_lo.push(c.addr1_line);
+            ctx.fpipe_hi.push(hi);
+            if hi > ctx.fpipe_max_hi { ctx.fpipe_max_hi = hi; }
+        }
+        ctx.fpipe_repl_off.push(c.plain_off);
+        ctx.fpipe_repl_len.push(c.plain_len);
+        let p = prog.pats[pid];
+        ctx.fpipe_pre_len.push(p.pre_len);
+        ctx.fpipe_class_id.push(p.class_id);
+        let cmeta = (if p.class_is_range { 65536u32 } else { 0u32 }) |
+            (u32_from_u8(p.class_lo) << 8u32) | u32_from_u8(p.class_hi);
+        ctx.fpipe_class_meta.push(cmeta);
+        let pscore = byte_rarity_score(u8_from_u32_trunc(p.probe_byte));
+        let use_single = if p.pre_len == 1u32 || pscore >= 70u32 { 16777216u32 } else { 0u32 };
+        let pmeta = use_single | ((p.probe_idx & 65535u32) << 8u32) | (p.probe_byte & 255u32);
+        ctx.fpipe_probe_meta.push(pmeta);
+        if k == 0u32 { let _ = bytes_slice_append(n0, pbytes, p.pre_off, p.pre_off + p.pre_len); }
+        else if k == 1u32 { let _ = bytes_slice_append(n1, pbytes, p.pre_off, p.pre_off + p.pre_len); }
+        else if k == 2u32 { let _ = bytes_slice_append(n2, pbytes, p.pre_off, p.pre_off + p.pre_len); }
+        else if k == 3u32 { let _ = bytes_slice_append(n3, pbytes, p.pre_off, p.pre_off + p.pre_len); }
+        else if k == 4u32 { let _ = bytes_slice_append(n4, pbytes, p.pre_off, p.pre_off + p.pre_len); }
+        else if k == 5u32 { let _ = bytes_slice_append(n5, pbytes, p.pre_off, p.pre_off + p.pre_len); }
+        else if k == 6u32 { let _ = bytes_slice_append(n6, pbytes, p.pre_off, p.pre_off + p.pre_len); }
+        else { let _ = bytes_slice_append(n7, pbytes, p.pre_off, p.pre_off + p.pre_len); }
+        k = k + 1u32;
+    }
+}
+
+// Count lines in src[0..slen).
+local fn count_chunk_lines(src: &Array<U8>, slen: U32) -> U64 {
+    if slen == 0u32 { return 0u64; }
+    var cnt = 0u64;
+    var pos = 0u32;
+    while pos < slen {
+        let nl = rt_bytes_find_byte(src, pos, slen, 10u32);
+        if nl == NOT_FOUND {
+            cnt = cnt + 1u64;
+            break;
+        }
+        cnt = cnt + 1u64;
+        pos = nl + 1u32;
+    }
+    cnt
+}
+
+// Byte offset just after `skip_lines` complete lines in src[0..slen) (0-based line index -> start byte).
+local fn find_nth_line_offset(src: &Array<U8>, slen: U32, skip_lines: U64) -> U32 {
+    if skip_lines == 0u64 { return 0u32; }
+    var seen = 0u64;
+    var pos = 0u32;
+    while pos < slen && seen < skip_lines {
+        let nl = rt_bytes_find_byte(src, pos, slen, 10u32);
+        if nl == NOT_FOUND { return slen; }
+        seen = seen + 1u64;
+        pos = nl + 1u32;
+    }
+    pos
+}
+
+// Adaptive SWAR needle search inside src[scan..lim) (6 params, zero spills).
+local fn fpipe_find(
+    src: &Array<U8>,
+    scan: U32,
+    lim: U32,
+    needle: &Array<U8>,
+    pmeta: U32
+) -> U32 {
+    if (pmeta & 16777216u32) != 0u32 {
+        find_arr_swar(src, scan, lim, needle, pmeta & 255u32, (pmeta >> 8u32) & 65535u32)
+    } else {
+        let h = rt_bytes_find_slice(src, scan, needle);
+        if h == NOT_FOUND || h + needle.length > lim { NOT_FOUND } else { h }
+    }
+}
+
+// Whole-chunk non-global FPIPE_SUB_LIT over src[0..src.length), active on byte slice [s0..s1).
+// Returns true if dst was populated (false if zero matches -> src passes through untouched!).
+local fn fpipe_stage_sub_lit(
+    prog: &Program,
+    ctx: &ExecCtx,
+    ci: U32,
+    src: &Array<U8>,
+    dst: &Array<U8>,
+    active_span: U64
+) -> Bool {
+    let s0 = u32_low(active_span);
+    let s1 = u32_high(active_span);
+    if s0 >= s1 { return false; }
+    let needle = if ci == 0u32 { &ctx.n0 }
+        else if ci == 1u32 { &ctx.n1 }
+        else if ci == 2u32 { &ctx.n2 }
+        else if ci == 3u32 { &ctx.n3 }
+        else if ci == 4u32 { &ctx.n4 }
+        else if ci == 5u32 { &ctx.n5 }
+        else if ci == 6u32 { &ctx.n6 }
+        else { &ctx.n7 };
+    let pmeta = ctx.fpipe_probe_meta[ci];
+    let first_hit = fpipe_find(src, s0, s1, needle, pmeta);
+    if first_hit == NOT_FOUND { return false; }
+
+    let repl_bytes = &prog.repl_bytes;
+    let roff = ctx.fpipe_repl_off[ci];
+    let rlen = ctx.fpipe_repl_len[ci];
+    let nlen = needle.length;
+    let slen = src.length;
+
+    bytes_buf_clear(dst);
+    var prev = 0u32;
+    var hit = first_hit;
+    while true {
+        if hit > prev {
+            let _ = bytes_slice_append(dst, src, prev, hit);
+        }
+        if rlen == 1u32 {
+            dst.push(repl_bytes[roff]);
+        } else if rlen == 2u32 {
+            dst.push(repl_bytes[roff]);
+            dst.push(repl_bytes[roff + 1u32]);
+        } else if rlen > 2u32 {
+            let _ = bytes_slice_append(dst, repl_bytes, roff, roff + rlen);
+        }
+        prev = hit + nlen;
+        let nl = rt_bytes_find_byte(src, prev, s1, 10u32);
+        if nl == NOT_FOUND { break; }
+        let scan = nl + 1u32;
+        if scan >= s1 { break; }
+        hit = fpipe_find(src, scan, s1, needle, pmeta);
+        if hit == NOT_FOUND { break; }
+    }
+    if prev < slen {
+        let _ = bytes_slice_append(dst, src, prev, slen);
+    }
+    true
+}
+
+// Whole-chunk non-global FPIPE_SUB_PCP (PREFIX([CLASS]+) -> RPRE\1) over src[0..slen), active on [s0..s1).
+// Returns true if dst was populated (false if zero matches -> src passes through untouched!).
+local fn fpipe_stage_sub_pcp(
+    prog: &Program,
+    ctx: &ExecCtx,
+    ci: U32,
+    src: &Array<U8>,
+    dst: &Array<U8>,
+    active_span: U64
+) -> Bool {
+    let s0 = u32_low(active_span);
+    let s1 = u32_high(active_span);
+    if s0 >= s1 { return false; }
+    let needle = if ci == 0u32 { &ctx.n0 }
+        else if ci == 1u32 { &ctx.n1 }
+        else if ci == 2u32 { &ctx.n2 }
+        else if ci == 3u32 { &ctx.n3 }
+        else if ci == 4u32 { &ctx.n4 }
+        else if ci == 5u32 { &ctx.n5 }
+        else if ci == 6u32 { &ctx.n6 }
+        else { &ctx.n7 };
+    let pmeta = ctx.fpipe_probe_meta[ci];
+    let repl_bytes = &prog.repl_bytes;
+    let class_bits = &prog.class_bits;
+    let roff = ctx.fpipe_repl_off[ci];
+    let rlen = ctx.fpipe_repl_len[ci];
+    let nlen = needle.length;
+    let cid = ctx.fpipe_class_id[ci];
+    let cmeta = ctx.fpipe_class_meta[ci];
+    let is_rng = (cmeta & 65536u32) != 0u32;
+    let clo = u8_from_u32_trunc((cmeta >> 8u32) & 255u32);
+    let chi = u8_from_u32_trunc(cmeta & 255u32);
+    let slen = src.length;
+
+    var scan = s0;
+    var prev = 0u32;
+    var modified = false;
+
+    while scan < s1 {
+        let hit = fpipe_find(src, scan, s1, needle, pmeta);
+        if hit == NOT_FOUND { break; }
+        let cs = hit + nlen;
+        if cs < s1 {
+            let b0 = src[cs];
+            let ok0 = if is_rng { b0 >= clo && b0 <= chi } else { class_has_bit(class_bits, cid, b0) };
+            if ok0 {
+                if !modified {
+                    bytes_buf_clear(dst);
+                    modified = true;
+                }
+                if hit > prev {
+                    let _ = bytes_slice_append(dst, src, prev, hit);
+                }
+                if rlen == 1u32 {
+                    dst.push(repl_bytes[roff]);
+                } else if rlen == 2u32 {
+                    dst.push(repl_bytes[roff]);
+                    dst.push(repl_bytes[roff + 1u32]);
+                } else if rlen > 2u32 {
+                    let _ = bytes_slice_append(dst, repl_bytes, roff, roff + rlen);
+                }
+                prev = cs;
+                let nl = rt_bytes_find_byte(src, cs, s1, 10u32);
+                if nl == NOT_FOUND { break; }
+                scan = nl + 1u32;
+                continue;
+            }
+        }
+        scan = hit + 1u32;
+    }
+    if modified && prev < slen {
+        let _ = bytes_slice_append(dst, src, prev, slen);
+    }
+    modified
+}
+
+// Whole-chunk FPIPE_DEL_LIT deleting matching lines from src -> dst (returns true if any line deleted).
+local fn fpipe_stage_del_to_buf(
+    ctx: &ExecCtx,
+    ci: U32,
+    src: &Array<U8>,
+    dst: &Array<U8>
+) -> Bool {
+    let slen = src.length;
+    if slen == 0u32 { return false; }
+    let needle = if ci == 0u32 { &ctx.n0 }
+        else if ci == 1u32 { &ctx.n1 }
+        else if ci == 2u32 { &ctx.n2 }
+        else if ci == 3u32 { &ctx.n3 }
+        else if ci == 4u32 { &ctx.n4 }
+        else if ci == 5u32 { &ctx.n5 }
+        else if ci == 6u32 { &ctx.n6 }
+        else { &ctx.n7 };
+    let pmeta = ctx.fpipe_probe_meta[ci];
+    let first_hit = fpipe_find(src, 0u32, slen, needle, pmeta);
+    if first_hit == NOT_FOUND { return false; }
+
+    let nlen = needle.length;
+    bytes_buf_clear(dst);
+    var emit_from = 0u32;
+    var hit = first_hit;
+    while true {
+        var ls = hit;
+        while ls > emit_from && src[ls - 1u32] != b'\n' {
+            ls = ls - 1u32;
+        }
+        let nl = rt_bytes_find_byte(src, hit + nlen, slen, 10u32);
+        let le = if nl != NOT_FOUND { nl + 1u32 } else { slen };
+        if ls > emit_from {
+            let _ = bytes_slice_append(dst, src, emit_from, ls);
+        }
+        emit_from = le;
+        if le >= slen { break; }
+        hit = fpipe_find(src, le, slen, needle, pmeta);
+        if hit == NOT_FOUND { break; }
+    }
+    if emit_from < slen {
+        let _ = bytes_slice_append(dst, src, emit_from, slen);
+    }
+    true
+}
+
+// Whole-chunk FPIPE_DEL_LIT streaming surviving spans directly from src -> out Writer!
+local fn fpipe_stage_del_to_writer(
+    ctx: &ExecCtx,
+    ci: U32,
+    src: &Array<U8>,
+    out: &Writer
+) -> Bool {
+    let slen = src.length;
+    if slen == 0u32 { return true; }
+    let needle = if ci == 0u32 { &ctx.n0 }
+        else if ci == 1u32 { &ctx.n1 }
+        else if ci == 2u32 { &ctx.n2 }
+        else if ci == 3u32 { &ctx.n3 }
+        else if ci == 4u32 { &ctx.n4 }
+        else if ci == 5u32 { &ctx.n5 }
+        else if ci == 6u32 { &ctx.n6 }
+        else { &ctx.n7 };
+    let st = &ctx.st;
+    let pmeta = ctx.fpipe_probe_meta[ci];
+    let nlen = needle.length;
+    var emit_from = 0u32;
+    var scan = 0u32;
+
+    while scan < slen {
+        let hit = fpipe_find(src, scan, slen, needle, pmeta);
+        if hit == NOT_FOUND { break; }
+        var ls = hit;
+        while ls > emit_from && src[ls - 1u32] != b'\n' {
+            ls = ls - 1u32;
+        }
+        let nl = rt_bytes_find_byte(src, hit + nlen, slen, 10u32);
+        let le = if nl != NOT_FOUND { nl + 1u32 } else { slen };
+        if ls > emit_from {
+            if !emit_chunk_raw(out, st, src, emit_from, ls - emit_from) { return false; }
+            st.pend_nl = src[ls - 1u32] != b'\n';
+        }
+        emit_from = le;
+        scan = le;
+    }
+    if emit_from < slen {
+        if !emit_chunk_raw(out, st, src, emit_from, slen - emit_from) { return false; }
+        st.pend_nl = src[slen - 1u32] != b'\n';
+    }
+    true
+}
+
+// Whole-chunk multi-stage linear pipeline driver!
+local fn run_chunk_fast_pipeline(prog: &Program, ctx: &ExecCtx, cut: U32, out: &Writer) -> Bool {
+    if cut == 0u32 { return true; }
+    let n = prog.cmds.length;
+    let buf = &ctx.buf;
+    let stage = &ctx.stage;
+    let stage_b = &ctx.stage_b;
+    let st = &ctx.st;
+
+    // Only count lines while line-addressed stages can still become/remain active!
+    var chunk_first_line = st.line_no + 1u64;
+    var chunk_last_line = 0u64;
+    if ctx.fpipe_has_line_addr && st.line_no <= ctx.fpipe_max_hi {
+        let cnt = count_chunk_lines(buf, cut);
+        chunk_last_line = st.line_no + cnt;
+        st.line_no = chunk_last_line;
+    } else {
+        chunk_first_line = ctx.fpipe_max_hi + 1u64;
+        chunk_last_line = chunk_first_line;
+    }
+
+    // slot 0 = buf, slot 1 = stage, slot 2 = stage_b
+    var slot = 0u32;
+    var ci = 0u32;
+    while ci < n {
+        let op = ctx.fpipe_ops[ci];
+        let lo = ctx.fpipe_lo[ci];
+        let hi = ctx.fpipe_hi[ci];
+
+        if op == FPIPE_DEL_LIT {
+            // If this is the FINAL stage, stream directly to out Writer (zero extra buffer copy)!
+            if ci + 1u32 == n {
+                if slot == 0u32 { return fpipe_stage_del_to_writer(ctx, ci, buf, out); }
+                else if slot == 1u32 { return fpipe_stage_del_to_writer(ctx, ci, stage, out); }
+                else { return fpipe_stage_del_to_writer(ctx, ci, stage_b, out); }
+            }
+            if slot == 0u32 {
+                if fpipe_stage_del_to_buf(ctx, ci, buf, stage) { slot = 1u32; }
+            } else if slot == 1u32 {
+                if fpipe_stage_del_to_buf(ctx, ci, stage, stage_b) { slot = 2u32; }
+            } else {
+                if fpipe_stage_del_to_buf(ctx, ci, stage_b, stage) { slot = 1u32; }
+            }
+            ci = ci + 1u32;
+            continue;
+        }
+
+        // Skip line-addressed stage completely if chunk is outside [lo..hi]
+        if lo > 0u64 || hi < 0xffffffffffffffffu64 {
+            if chunk_last_line < lo || chunk_first_line > hi {
+                ci = ci + 1u32;
+                continue;
+            }
+        }
+
+        // Compute active byte range [s0..s1) within current chunk buffer
+        let cur_len = if slot == 0u32 { buf.length } else if slot == 1u32 { stage.length } else { stage_b.length };
+        var s0 = 0u32;
+        var s1 = cur_len;
+        if lo > 0u64 && chunk_first_line < lo {
+            let skip_l = lo - chunk_first_line;
+            s0 = if slot == 0u32 { find_nth_line_offset(buf, cur_len, skip_l) }
+                else if slot == 1u32 { find_nth_line_offset(stage, cur_len, skip_l) }
+                else { find_nth_line_offset(stage_b, cur_len, skip_l) };
+        }
+        if hi < 0xffffffffffffffffu64 && chunk_last_line > hi {
+            let keep_l = hi - chunk_first_line + 1u64;
+            s1 = if slot == 0u32 { find_nth_line_offset(buf, cur_len, keep_l) }
+                else if slot == 1u32 { find_nth_line_offset(stage, cur_len, keep_l) }
+                else { find_nth_line_offset(stage_b, cur_len, keep_l) };
+        }
+        let active_span = u32_pair(s0, s1);
+
+        if op == FPIPE_SUB_LIT {
+            if slot == 0u32 {
+                if fpipe_stage_sub_lit(prog, ctx, ci, buf, stage, active_span) { slot = 1u32; }
+            } else if slot == 1u32 {
+                if fpipe_stage_sub_lit(prog, ctx, ci, stage, stage_b, active_span) { slot = 2u32; }
+            } else {
+                if fpipe_stage_sub_lit(prog, ctx, ci, stage_b, stage, active_span) { slot = 1u32; }
+            }
+        } else {
+            if slot == 0u32 {
+                if fpipe_stage_sub_pcp(prog, ctx, ci, buf, stage, active_span) { slot = 1u32; }
+            } else if slot == 1u32 {
+                if fpipe_stage_sub_pcp(prog, ctx, ci, stage, stage_b, active_span) { slot = 2u32; }
+            } else {
+                if fpipe_stage_sub_pcp(prog, ctx, ci, stage_b, stage, active_span) { slot = 1u32; }
+            }
+        }
+        ci = ci + 1u32;
+    }
+
+    // Emit final surviving chunk buffer
+    if slot == 0u32 {
+        if buf.length > 0u32 {
+            if !emit_chunk_raw(out, st, buf, 0u32, buf.length) { return false; }
+            st.pend_nl = buf[buf.length - 1u32] != b'\n';
+        }
+    } else if slot == 1u32 {
+        if stage.length > 0u32 {
+            if !emit_chunk_raw(out, st, stage, 0u32, stage.length) { return false; }
+            st.pend_nl = stage[stage.length - 1u32] != b'\n';
+        }
+    } else {
+        if stage_b.length > 0u32 {
+            if !emit_chunk_raw(out, st, stage_b, 0u32, stage_b.length) { return false; }
+            st.pend_nl = stage_b[stage_b.length - 1u32] != b'\n';
+        }
+    }
+    true
+}
+
+// ============================================================================
+// General Command Interpreter (zero-spill, <= 6 params per function!)
+// ============================================================================
+
+local fn eval_single_addr(
+    prog: &Program,
+    ctx: &ExecCtx,
+    kind: U32,
+    addr_val: U64, // line number for ADDR_LINE, pat_id in low 32 for ADDR_REGEX
+    line_buf: &Array<U8>,
+    line_span_flags: U64 // low 32 = ls, high 31 = le, bit 63 = is_last
+) -> Bool {
+    if kind == ADDR_NONE { return true; }
+    if kind == ADDR_LINE { return ctx.st.line_no == addr_val; }
+    let is_last = (line_span_flags >> 63u64) != 0u64;
+    if kind == ADDR_LAST { return is_last; }
+    let ls = u32_low(line_span_flags);
+    let le = u32_high(line_span_flags) & 0x7fffffffu32;
+    pat_find(prog, ctx, u32_low(addr_val), line_buf, u32_pair(ls, le), ls)
+}
+
+local fn cmd_matches_addr(
+    prog: &Program,
+    ctx: &ExecCtx,
+    cmd_idx: U32,
+    line_buf: &Array<U8>,
+    line_span_flags: U64
+) -> Bool {
+    let c = prog.cmds[cmd_idx];
+    var matched = false;
+    if c.addr1_kind == ADDR_NONE {
+        matched = true;
+    } else if c.addr2_kind == ADDR_NONE {
+        let v1 = if c.addr1_kind == ADDR_LINE { c.addr1_line } else { u64_from_u32(c.addr1_pat) };
+        matched = eval_single_addr(prog, ctx, c.addr1_kind, v1, line_buf, line_span_flags);
+    } else if c.addr1_kind == ADDR_LINE && c.addr2_kind == ADDR_LINE {
+        let hi = if c.addr2_line < c.addr1_line { c.addr1_line } else { c.addr2_line };
+        matched = ctx.st.line_no >= c.addr1_line && ctx.st.line_no <= hi;
+    } else {
+        let v1 = if c.addr1_kind == ADDR_LINE { c.addr1_line } else { u64_from_u32(c.addr1_pat) };
+        let v2 = if c.addr2_kind == ADDR_LINE { c.addr2_line } else { u64_from_u32(c.addr2_pat) };
+        if ctx.cmd_in_range[cmd_idx] == 0u8 {
+            if eval_single_addr(prog, ctx, c.addr1_kind, v1, line_buf, line_span_flags) {
+                matched = true;
+                if c.addr2_kind == ADDR_LINE {
+                    if ctx.st.line_no < c.addr2_line {
+                        ctx.cmd_in_range[cmd_idx] = 1u8;
+                    }
+                } else {
+                    ctx.cmd_in_range[cmd_idx] = 1u8;
+                }
+            }
+        } else {
+            matched = true;
+            if c.addr2_kind == ADDR_LINE {
+                if ctx.st.line_no >= c.addr2_line {
+                    ctx.cmd_in_range[cmd_idx] = 0u8;
+                }
+            } else if eval_single_addr(prog, ctx, c.addr2_kind, v2, line_buf, line_span_flags) {
+                ctx.cmd_in_range[cmd_idx] = 0u8;
+            }
+        }
+    }
+    if c.negated { !matched } else { matched }
+}
+
+local fn append_repl(
+    prog: &Program,
+    cmd_idx: U32,
+    src: &Array<U8>,
+    sc: &NfaScratch,
+    dst: &Array<U8>
+) -> Unit {
+    let c = prog.cmds[cmd_idx];
+    let rbytes = &prog.repl_bytes;
+    if c.is_plain_repl {
+        if c.plain_len > 0u32 {
+            let _ = bytes_slice_append(dst, rbytes, c.plain_off, c.plain_off + c.plain_len);
+        }
+        return;
+    }
+    var k = 0u32;
+    let cnt = c.repl_op_cnt;
+    let base = c.repl_op_off;
+    while k < cnt {
+        let idx = base + k * 3u32;
+        let op = prog.repl_ops[idx];
+        if op == REPL_LIT {
+            let off = prog.repl_ops[idx + 1u32];
+            let len = prog.repl_ops[idx + 2u32];
+            let _ = bytes_slice_append(dst, rbytes, off, off + len);
+        } else {
+            let g = prog.repl_ops[idx + 1u32];
+            if g < NFA_MAX_GROUPS {
+                let gs = sc.match_slots[g << 1u32];
+                let ge = sc.match_slots[(g << 1u32) + 1u32];
+                if gs != NOT_FOUND && ge != NOT_FOUND && gs < ge {
+                    let _ = bytes_slice_append(dst, src, gs, ge);
+                }
+            }
+        }
+        k = k + 1u32;
+    }
+}
+
+// Apply substitution command `cmd_idx` on `src[ls..le)`, writing into `dst` on match (6 params, zero spills).
+local fn apply_subst(
+    prog: &Program,
+    ctx: &ExecCtx,
+    cmd_idx: U32,
+    src: &Array<U8>,
+    line_span: U64,
+    dst: &Array<U8>
+) -> Bool {
+    let ls = u32_low(line_span);
+    let le = u32_high(line_span);
+    let c = prog.cmds[cmd_idx];
+    let pid = c.pat_id;
+    let pat = prog.pats[pid];
+    let rbytes = &prog.repl_bytes;
+    let cbits = &prog.class_bits;
+
+    if !c.sub_global && c.sub_nth <= 1u32 && c.is_rpre_cap1 &&
+       pat.kind == PAT_PREFIX_CLASS_PLUS && pat.cap_group == 1u32 &&
+       pat.suf_len == 0u32 && pat.pre_len > 0u32 && !pat.icase {
+        let pre_len = pat.pre_len;
+        if pre_len + 1u32 > le - ls { return false; }
+        let search_lim = le - 1u32;
+        var cur = ls;
+        while cur <= search_lim && pre_len <= search_lim - cur {
+            let hit = find_pat_lit_bounded(src, cur, search_lim, prog, pid);
+            if hit == NOT_FOUND { return false; }
+            let cs = hit + pre_len;
+            let b0 = src[cs];
+            let ok0 = if pat.class_is_range {
+                b0 >= pat.class_lo && b0 <= pat.class_hi
+            } else {
+                class_has_bit(cbits, pat.class_id, b0)
+            };
+            if ok0 {
+                ctx.st.last_runtime_pat = pid;
+                ctx.st.has_runtime_pat = true;
+                bytes_buf_clear(dst);
+                if hit > ls {
+                    let _ = bytes_slice_append(dst, src, ls, hit);
+                }
+                if c.plain_len > 0u32 {
+                    let _ = bytes_slice_append(dst, rbytes, c.plain_off, c.plain_off + c.plain_len);
+                }
+                let _ = bytes_slice_append(dst, src, cs, le);
+                return true;
+            }
+            cur = hit + 1u32;
+        }
+        return false;
+    }
+
+    if !c.sub_global && c.sub_nth <= 1u32 && c.is_plain_repl && pat.kind == PAT_LITERAL {
+        let hit = if pat.icase {
+            find_pat_lit_ci_bounded(src, ls, le, prog, pid)
+        } else {
+            find_pat_lit_bounded(src, ls, le, prog, pid)
+        };
+        if hit == NOT_FOUND { return false; }
+        ctx.st.last_runtime_pat = pid;
+        ctx.st.has_runtime_pat = true;
+        bytes_buf_clear(dst);
+        if hit > ls {
+            let _ = bytes_slice_append(dst, src, ls, hit);
+        }
+        if c.plain_len > 0u32 {
+            let _ = bytes_slice_append(dst, rbytes, c.plain_off, c.plain_off + c.plain_len);
+        }
+        let after = hit + pat.pre_len;
+        if after < le {
+            let _ = bytes_slice_append(dst, src, after, le);
+        }
+        return true;
+    }
+
+    let want_nth = if c.sub_nth == 0u32 { 1u32 } else { c.sub_nth };
+    let sc = &ctx.sc;
+    var occ = 0u32;
+    var cursor = ls;
+    var emit_from = ls;
+    var did_sub = false;
+    var last_empty_end = NOT_FOUND;
+
+    while cursor <= le {
+        if !pat_find(prog, ctx, pid, src, line_span, cursor) {
+            break;
+        }
+        let ms = sc.match_slots[0u32];
+        let me = sc.match_slots[1u32];
+        if ms == me && last_empty_end == ms {
+            if cursor >= le { break; }
+            cursor = cursor + 1u32;
+            continue;
+        }
+        occ = occ + 1u32;
+        if occ >= want_nth {
+            if !did_sub {
+                bytes_buf_clear(dst);
+                did_sub = true;
+            }
+            if ms > emit_from {
+                let _ = bytes_slice_append(dst, src, emit_from, ms);
+            }
+            append_repl(prog, cmd_idx, src, sc, dst);
+            emit_from = me;
+            if !c.sub_global { break; }
+        }
+        if me > ms {
+            last_empty_end = me;
+            cursor = me;
+        } else {
+            last_empty_end = NOT_FOUND;
+            if me >= le { break; }
+            cursor = me + 1u32;
+        }
+    }
+
+    if did_sub {
+        if emit_from < le {
+            let _ = bytes_slice_append(dst, src, emit_from, le);
+        }
+    }
+    did_sub
+}
+
+// Execute all commands on one line in `raw_buf[ls..le)` (6 params, zero spills!).
+// `flags`: bit 0 = has_nl, bit 1 = is_last.
+local fn exec_line(
+    prog: &Program,
+    ctx: &ExecCtx,
+    raw_buf: &Array<U8>,
+    line_span: U64,
+    flags: U32,
+    out: &Writer
+) -> Bool {
+    let ls = u32_low(line_span);
+    let le = u32_high(line_span);
+    let has_nl = (flags & 1u32) != 0u32;
+    let last_bit = if (flags & 2u32) != 0u32 { 0x8000000000000000u64 } else { 0u64 };
+    let work_a = &ctx.work_a;
+    let work_b = &ctx.work_b;
+    let st = &ctx.st;
+
+    var slot = 0u32;
+    var deleted = false;
+    let n = prog.cmds.length;
+    var ci = 0u32;
+
+    while ci < n {
+        let c = prog.cmds[ci];
+        if c.kind == CMD_GROUP_END {
+            ci = ci + 1u32;
+            continue;
+        }
+        var hit_addr = false;
+        if c.addr1_kind == ADDR_NONE {
+            hit_addr = !c.negated;
+        } else if c.addr1_kind == ADDR_LINE && c.addr2_kind == ADDR_LINE {
+            let hi = if c.addr2_line < c.addr1_line { c.addr1_line } else { c.addr2_line };
+            let in_r = st.line_no >= c.addr1_line && st.line_no <= hi;
+            hit_addr = if c.negated { !in_r } else { in_r };
+        } else if c.addr1_kind == ADDR_LINE && c.addr2_kind == ADDR_NONE {
+            let eq = st.line_no == c.addr1_line;
+            hit_addr = if c.negated { !eq } else { eq };
+        } else {
+            if slot == 0u32 {
+                hit_addr = cmd_matches_addr(prog, ctx, ci, raw_buf, u32_pair(ls, le) | last_bit);
+            } else if slot == 1u32 {
+                hit_addr = cmd_matches_addr(prog, ctx, ci, work_a, u32_pair(0u32, work_a.length) | last_bit);
+            } else {
+                hit_addr = cmd_matches_addr(prog, ctx, ci, work_b, u32_pair(0u32, work_b.length) | last_bit);
+            }
+        }
+
+        if !hit_addr {
+            if c.kind == CMD_GROUP_BEGIN {
+                ci = c.group_end + 1u32;
+            } else {
+                ci = ci + 1u32;
+            }
+            continue;
+        }
+
+        if c.kind == CMD_GROUP_BEGIN {
+            ci = ci + 1u32;
+            continue;
+        }
+
+        if c.kind == CMD_DELETE {
+            deleted = true;
+            break;
+        }
+
+        if c.kind == CMD_SUBST {
+            var did = false;
+            if slot == 0u32 {
+                did = apply_subst(prog, ctx, ci, raw_buf, line_span, work_a);
+                if did { slot = 1u32; }
+            } else if slot == 1u32 {
+                did = apply_subst(prog, ctx, ci, work_a, u32_pair(0u32, work_a.length), work_b);
+                if did { slot = 2u32; }
+            } else {
+                did = apply_subst(prog, ctx, ci, work_b, u32_pair(0u32, work_b.length), work_a);
+                if did { slot = 1u32; }
+            }
+            if did && c.sub_print {
+                let ok = if slot == 0u32 {
+                    emit_line_slice(out, st, raw_buf, ls, le - ls, has_nl)
+                } else if slot == 1u32 {
+                    emit_line_slice(out, st, work_a, 0u32, work_a.length, has_nl)
+                } else {
+                    emit_line_slice(out, st, work_b, 0u32, work_b.length, has_nl)
+                };
+                if !ok { return false; }
+            }
+        } else if c.kind == CMD_PRINT {
+            let ok = if slot == 0u32 {
+                emit_line_slice(out, st, raw_buf, ls, le - ls, has_nl)
+            } else if slot == 1u32 {
+                emit_line_slice(out, st, work_a, 0u32, work_a.length, has_nl)
+            } else {
+                emit_line_slice(out, st, work_b, 0u32, work_b.length, has_nl)
+            };
+            if !ok { return false; }
+        } else if c.kind == CMD_QUIT {
+            if !prog.quiet {
+                let ok = if slot == 0u32 {
+                    emit_line_slice(out, st, raw_buf, ls, le - ls, has_nl)
+                } else if slot == 1u32 {
+                    emit_line_slice(out, st, work_a, 0u32, work_a.length, has_nl)
+                } else {
+                    emit_line_slice(out, st, work_b, 0u32, work_b.length, has_nl)
+                };
+                if !ok { return false; }
+            }
+            st.quit = true;
+            st.quit_code = c.quit_code;
+            return true;
+        } else if c.kind == CMD_QUIT_SILENT {
+            st.quit = true;
+            st.quit_code = c.quit_code;
+            return true;
+        } else if c.kind == CMD_LINENO {
+            if st.pend_nl {
+                match out.write_byte(b'\n') {
+                    Ok(_) => {}
+                    Err(_) => { st.io_err = true; return false; }
+                }
+                st.pend_nl = false;
+            }
+            match out.write_dec_u64(st.line_no) {
+                Ok(_) => {}
+                Err(_) => { st.io_err = true; return false; }
+            }
+            match out.write_byte(b'\n') {
+                Ok(_) => {}
+                Err(_) => { st.io_err = true; return false; }
+            }
+        } else if c.kind == CMD_TRANSLIT {
+            let toff = c.translit_off;
+            if slot == 0u32 {
+                bytes_buf_clear(work_a);
+                let _ = bytes_slice_append(work_a, raw_buf, ls, le);
+                slot = 1u32;
+            }
+            if slot == 1u32 {
+                var k = 0u32;
+                let wl = work_a.length;
+                while k < wl {
+                    work_a[k] = prog.translit_tables[toff + u32_from_u8(work_a[k])];
+                    k = k + 1u32;
+                }
+            } else {
+                var k = 0u32;
+                let wl = work_b.length;
+                while k < wl {
+                    work_b[k] = prog.translit_tables[toff + u32_from_u8(work_b[k])];
+                    k = k + 1u32;
+                }
+            }
+        }
+        ci = ci + 1u32;
+    }
+
+    if !deleted && !prog.quiet {
+        if slot == 0u32 {
+            if has_nl && !st.pend_nl && le < raw_buf.length && raw_buf[le] == b'\n' {
+                match out.write_slice(raw_buf, ls, le - ls + 1u32) {
+                    Ok(_) => true
+                    Err(_) => { st.io_err = true; false }
+                }
+            } else {
+                emit_line_slice(out, st, raw_buf, ls, le - ls, has_nl)
+            }
+        } else if slot == 1u32 {
+            if has_nl && !st.pend_nl {
+                work_a.push(b'\n');
+                match out.write_all(work_a) {
+                    Ok(_) => true
+                    Err(_) => { st.io_err = true; false }
+                }
+            } else {
+                emit_line_slice(out, st, work_a, 0u32, work_a.length, has_nl)
+            }
+        } else {
+            if has_nl && !st.pend_nl {
+                work_b.push(b'\n');
+                match out.write_all(work_b) {
+                    Ok(_) => true
+                    Err(_) => { st.io_err = true; false }
+                }
+            } else {
+                emit_line_slice(out, st, work_b, 0u32, work_b.length, has_nl)
+            }
+        }
+    } else {
+        true
+    }
+}
+
+// ============================================================================
+// Chunked Stream Drivers (all <= 5 params, zero spills!)
+// ============================================================================
+
+local fn run_chunk_linear_general(prog: &Program, ctx: &ExecCtx, cut: U32, out: &Writer) -> Bool {
+    let buf = &ctx.buf;
+    var pos = 0u32;
+    while pos < cut {
+        ctx.st.line_no = ctx.st.line_no + 1u64;
+        let nl_pos = rt_bytes_find_byte(buf, pos, cut, 10u32);
+        let has_nl = nl_pos != NOT_FOUND;
+        let le = if has_nl { nl_pos } else { cut };
+        let fl = if has_nl { 1u32 } else { 0u32 };
+        if !exec_line(prog, ctx, buf, u32_pair(pos, le), fl, out) {
+            return false;
+        }
+        if ctx.st.quit { return true; }
+        pos = if has_nl { nl_pos + 1u32 } else { cut };
+    }
+    true
+}
+
+local fn run_chunked_reader(
+    prog: &Program,
+    plan: U32,
+    reader: &Reader,
+    ctx: &ExecCtx,
+    out: &Writer
+) -> Bool {
+    let buf = &ctx.buf;
+    let carry = &ctx.carry;
+    bytes_buf_clear(buf);
+    bytes_buf_clear(carry);
+    var eof = false;
+    while !ctx.st.quit {
+        if !eof {
+            match reader.read_some(buf, CHUNK_READ_SIZE) {
+                Ok(got) => {
+                    if got == 0u32 { eof = true; }
+                }
+                Err(_) => {
+                    ctx.st.io_err = true;
+                    return false;
+                }
+            }
+        }
+        let blen = buf.length;
+        if blen == 0u32 { break; }
+
+        var cut = blen;
+        if !eof {
+            let last_nl = rt_bytes_rfind_byte(buf, blen, 10u32);
+            if last_nl == NOT_FOUND { continue; }
+            cut = last_nl + 1u32;
+        }
+
+        bytes_buf_clear(carry);
+        if cut < blen {
+            let _ = bytes_slice_append(carry, buf, cut, blen);
+            let _ = bytes_buf_truncate(buf, cut);
+        }
+
+        var ok = true;
+        if plan == PLAN_GLOBAL_LIT_SUB {
+            ok = run_chunk_global_lit_sub(ctx, cut, out);
+        } else if plan == PLAN_LIT_DELETE {
+            ok = run_chunk_lit_delete(ctx, cut, out);
+        } else if plan == PLAN_LIT_FILTER {
+            ok = run_chunk_lit_filter(ctx, cut, out);
+        } else if plan == PLAN_FAST_PIPELINE {
+            ok = run_chunk_fast_pipeline(prog, ctx, cut, out);
+        } else {
+            ok = run_chunk_linear_general(prog, ctx, cut, out);
+        }
+        if !ok { return false; }
+
+        bytes_buf_clear(buf);
+        if carry.length > 0u32 {
+            let _ = bytes_append_buf(buf, carry);
+        }
+    }
+    true
+}
+
+// General stream driver with 1-line lookahead (supports `$` last-line address across files).
+local fn run_general_files(
+    prog: &Program,
+    file_paths: &Array<U8>,
+    file_offs: &Array<U32>,
+    file_lens: &Array<U32>,
+    ctx: &ExecCtx,
+    out: &Writer
+) -> U32 {
+    let cur_line: Array<U8> = [];
+    let next_line: Array<U8> = [];
+    let path_buf: Array<U8> = [];
+    var has_cur = false;
+    var cur_has_nl = false;
+    var had_open_err = false;
+
+    let nfiles = file_offs.length;
+    let total_sources = if nfiles == 0u32 { 1u32 } else { nfiles };
+    var fi = 0u32;
+    while fi < total_sources && !ctx.st.quit {
+        var use_stdin = nfiles == 0u32;
+        if !use_stdin {
+            bytes_buf_clear(&path_buf);
+            let _ = bytes_slice_append(&path_buf, file_paths, file_offs[fi], file_offs[fi] + file_lens[fi]);
+            if bytes_buf_eq_str(&path_buf, "-") { use_stdin = true; }
+        }
+
+        if use_stdin {
+            let r = Reader::stdin_with_cap(CHUNK_READ_SIZE);
+            while !ctx.st.quit {
+                bytes_buf_clear(&next_line);
+                match r.take_delimiter_inclusive(b'\n', &next_line, 67108864u32) {
+                    Err(_) => { ctx.st.io_err = true; return 4u32; }
+                    Ok(opt) => match opt {
+                        None => { break; }
+                        Some(nbytes) => {
+                            var nhas_nl = false;
+                            if nbytes > 0u32 && next_line[nbytes - 1u32] == b'\n' {
+                                nhas_nl = true;
+                                let _ = bytes_buf_truncate(&next_line, nbytes - 1u32);
+                            }
+                            if has_cur {
+                                ctx.st.line_no = ctx.st.line_no + 1u64;
+                                let fl = if cur_has_nl { 1u32 } else { 0u32 };
+                                if !exec_line(prog, ctx, &cur_line, u32_pair(0u32, cur_line.length), fl, out) {
+                                    return 4u32;
+                                }
+                            }
+                            bytes_buf_clear(&cur_line);
+                            let _ = bytes_append_buf(&cur_line, &next_line);
+                            cur_has_nl = nhas_nl;
+                            has_cur = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            match fs_open_read_bytes(&path_buf) {
+                Err(_) => {
+                    sed_err_with_buf("can't read ", &path_buf);
+                    had_open_err = true;
+                }
+                Ok(f) => {
+                    let r = file_reader_with_cap(f, CHUNK_READ_SIZE);
+                    while !ctx.st.quit {
+                        bytes_buf_clear(&next_line);
+                        match r.take_delimiter_inclusive(b'\n', &next_line, 67108864u32) {
+                            Err(_) => {
+                                let _ = file_close(f);
+                                ctx.st.io_err = true;
+                                return 4u32;
+                            }
+                            Ok(opt) => match opt {
+                                None => { break; }
+                                Some(nbytes) => {
+                                    var nhas_nl = false;
+                                    if nbytes > 0u32 && next_line[nbytes - 1u32] == b'\n' {
+                                        nhas_nl = true;
+                                        let _ = bytes_buf_truncate(&next_line, nbytes - 1u32);
+                                    }
+                                    if has_cur {
+                                        ctx.st.line_no = ctx.st.line_no + 1u64;
+                                        let fl = if cur_has_nl { 1u32 } else { 0u32 };
+                                        if !exec_line(prog, ctx, &cur_line, u32_pair(0u32, cur_line.length), fl, out) {
+                                            let _ = file_close(f);
+                                            return 4u32;
+                                        }
+                                    }
+                                    bytes_buf_clear(&cur_line);
+                                    let _ = bytes_append_buf(&cur_line, &next_line);
+                                    cur_has_nl = nhas_nl;
+                                    has_cur = true;
+                                }
+                            }
+                        }
+                    }
+                    let _ = file_close(f);
+                }
+            }
+        }
+        fi = fi + 1u32;
+    }
+
+    if has_cur && !ctx.st.quit {
+        ctx.st.line_no = ctx.st.line_no + 1u64;
+        let fl = 2u32 | (if cur_has_nl { 1u32 } else { 0u32 });
+        if !exec_line(prog, ctx, &cur_line, u32_pair(0u32, cur_line.length), fl, out) {
+            return 4u32;
+        }
+    }
+
+    if ctx.st.quit {
+        if ctx.st.quit_code == 0u32 && had_open_err { 2u32 } else { ctx.st.quit_code }
+    } else if had_open_err {
+        2u32
+    } else {
+        0u32
+    }
+}
+
+// ============================================================================
+// CLI Argument Parsing & Main Entrypoint
+// ============================================================================
+
+local fn append_script_expr(script_buf: &Array<U8>, expr: &Array<U8>) -> Unit {
+    if script_buf.length > 0u32 && script_buf[script_buf.length - 1u32] != b'\n' {
+        script_buf.push(b'\n');
+    }
+    let _ = bytes_append_buf(script_buf, expr);
+    script_buf.push(b'\n');
+}
+
+local fn append_script_file(script_buf: &Array<U8>, path: &Array<U8>) -> Bool {
+    if script_buf.length > 0u32 && script_buf[script_buf.length - 1u32] != b'\n' {
+        script_buf.push(b'\n');
+    }
+    if bytes_buf_eq_str(path, "-") {
+        match read_in_all(script_buf, 16777216u32) {
+            Ok(_) => {
+                script_buf.push(b'\n');
+                return true;
+            }
+            Err(_) => {
+                sed_err("couldn't read script from stdin");
+                return false;
+            }
+        }
+    }
+    match fs_read_all_bytes(path, script_buf, 16777216u32) {
+        Ok(_) => {
+            script_buf.push(b'\n');
+            true
+        }
+        Err(_) => {
+            sed_err_with_buf("couldn't open script file ", path);
+            false
+        }
+    }
+}
+
+pub fn main() -> U32 {
+    let argc = args_count();
+    let arg_buf: Array<U8> = [];
+    let next_buf: Array<U8> = [];
+    let script_buf: Array<U8> = [];
+    let op_bytes: Array<U8> = [];
+    let op_offs: Array<U32> = [];
+    let op_lens: Array<U32> = [];
+
+    var quiet = false;
+    var ere = false;
+    var has_script_flag = false;
+    var end_opts = false;
+    var i = 1u32;
+
+    while i < argc {
+        bytes_buf_clear(&arg_buf);
+        let _ = args_get(i, &arg_buf);
+        let alen = arg_buf.length;
+
+        if end_opts || alen == 0u32 || bytes_buf_eq_str(&arg_buf, "-") || arg_buf[0u32] != b'-' {
+            let off = op_bytes.length;
+            let _ = bytes_append_buf(&op_bytes, &arg_buf);
+            op_offs.push(off);
+            op_lens.push(alen);
+            i = i + 1u32;
+            continue;
+        }
+
+        if bytes_buf_eq_str(&arg_buf, "--") {
+            end_opts = true;
+            i = i + 1u32;
+            continue;
+        }
+
+        if alen >= 2u32 && arg_buf[1u32] == b'-' {
+            if bytes_buf_eq_str(&arg_buf, "--quiet") || bytes_buf_eq_str(&arg_buf, "--silent") {
+                quiet = true;
+                i = i + 1u32;
+            } else if bytes_buf_eq_str(&arg_buf, "--regexp-extended") {
+                ere = true;
+                i = i + 1u32;
+            } else if bytes_buf_eq_str(&arg_buf, "--expression") {
+                if i + 1u32 >= argc {
+                    sed_err("option '--expression' requires an argument");
+                    return 2u32;
+                }
+                bytes_buf_clear(&next_buf);
+                let _ = args_get(i + 1u32, &next_buf);
+                append_script_expr(&script_buf, &next_buf);
+                has_script_flag = true;
+                i = i + 2u32;
+            } else if bytes_buf_starts_with_str(&arg_buf, "--expression=") {
+                bytes_buf_clear(&next_buf);
+                let _ = bytes_slice_append(&next_buf, &arg_buf, 13u32, alen);
+                append_script_expr(&script_buf, &next_buf);
+                has_script_flag = true;
+                i = i + 1u32;
+            } else if bytes_buf_eq_str(&arg_buf, "--file") {
+                if i + 1u32 >= argc {
+                    sed_err("option '--file' requires an argument");
+                    return 2u32;
+                }
+                bytes_buf_clear(&next_buf);
+                let _ = args_get(i + 1u32, &next_buf);
+                if !append_script_file(&script_buf, &next_buf) { return 4u32; }
+                has_script_flag = true;
+                i = i + 2u32;
+            } else if bytes_buf_starts_with_str(&arg_buf, "--file=") {
+                bytes_buf_clear(&next_buf);
+                let _ = bytes_slice_append(&next_buf, &arg_buf, 7u32, alen);
+                if !append_script_file(&script_buf, &next_buf) { return 4u32; }
+                has_script_flag = true;
+                i = i + 1u32;
+            } else if bytes_buf_eq_str(&arg_buf, "--help") {
+                let _ = write_ln("usage: dwsed [-nEr] [-e SCRIPT]... [-f FILE]... [--] [SCRIPT] [FILE]...");
+                return 0u32;
+            } else if bytes_buf_eq_str(&arg_buf, "--version") {
+                let _ = write_ln("dwsed 0.1.0");
+                return 0u32;
+            } else {
+                sed_err_with_buf("unrecognized option ", &arg_buf);
+                return 2u32;
+            }
+            continue;
+        }
+
+        var j = 1u32;
+        var step = 1u32;
+        while j < alen {
+            let f = arg_buf[j];
+            if f == b'n' {
+                quiet = true;
+                j = j + 1u32;
+            } else if f == b'E' || f == b'r' {
+                ere = true;
+                j = j + 1u32;
+            } else if f == b'e' {
+                bytes_buf_clear(&next_buf);
+                if j + 1u32 < alen {
+                    let _ = bytes_slice_append(&next_buf, &arg_buf, j + 1u32, alen);
+                } else {
+                    if i + 1u32 >= argc {
+                        sed_err("option requires an argument -- 'e'");
+                        return 2u32;
+                    }
+                    let _ = args_get(i + 1u32, &next_buf);
+                    step = 2u32;
+                }
+                append_script_expr(&script_buf, &next_buf);
+                has_script_flag = true;
+                break;
+            } else if f == b'f' {
+                bytes_buf_clear(&next_buf);
+                if j + 1u32 < alen {
+                    let _ = bytes_slice_append(&next_buf, &arg_buf, j + 1u32, alen);
+                } else {
+                    if i + 1u32 >= argc {
+                        sed_err("option requires an argument -- 'f'");
+                        return 2u32;
+                    }
+                    let _ = args_get(i + 1u32, &next_buf);
+                    step = 2u32;
+                }
+                if !append_script_file(&script_buf, &next_buf) { return 4u32; }
+                has_script_flag = true;
+                break;
+            } else {
+                sed_err_with_buf("invalid option ", &arg_buf);
+                return 2u32;
+            }
+        }
+        i = i + step;
+    }
+
+    let file_offs: Array<U32> = [];
+    let file_lens: Array<U32> = [];
+    if !has_script_flag {
+        if op_offs.length == 0u32 {
+            sed_err("no script specified");
+            return 2u32;
+        }
+        bytes_buf_clear(&next_buf);
+        let _ = bytes_slice_append(&next_buf, &op_bytes, op_offs[0u32], op_offs[0u32] + op_lens[0u32]);
+        append_script_expr(&script_buf, &next_buf);
+        var k = 1u32;
+        while k < op_offs.length {
+            file_offs.push(op_offs[k]);
+            file_lens.push(op_lens[k]);
+            k = k + 1u32;
+        }
+    } else {
+        var k = 0u32;
+        while k < op_offs.length {
+            file_offs.push(op_offs[k]);
+            file_lens.push(op_lens[k]);
+            k = k + 1u32;
+        }
+    }
+
+    let prog = Program::{
+        quiet: quiet
+        ere: ere
+        pat_bytes: []
+        class_bits: []
+        nfa_insts: []
+        repl_ops: []
+        repl_bytes: []
+        translit_tables: []
+        pats: []
+        cmds: []
+        last_pat_id: 0u32
+        has_last_pat: false
+    };
+    if !parse_script(&prog, &script_buf) {
+        return 2u32;
+    }
+
+    let plan = analyze_plan(&prog);
+    let out = Writer::stdout_with_cap(WRITER_BUF_SIZE);
+    let ctx = ExecCtx::{
+        buf: []
+        carry: []
+        stage: []
+        stage_b: []
+        work_a: []
+        work_b: []
+        lit0: []
+        repl0: []
+        lit0_probe_byte: 0u32
+        lit0_probe_idx: 0u32
+        n0: []
+        n1: []
+        n2: []
+        n3: []
+        n4: []
+        n5: []
+        n6: []
+        n7: []
+        fpipe_ops: []
+        fpipe_lo: []
+        fpipe_hi: []
+        fpipe_repl_off: []
+        fpipe_repl_len: []
+        fpipe_pre_len: []
+        fpipe_class_id: []
+        fpipe_class_meta: []
+        fpipe_probe_meta: []
+        cmd_in_range: []
+        fpipe_max_hi: 0u64
+        fpipe_has_line_addr: false
+        sc: make_nfa_scratch()
+        st: StreamState::{
+            line_no: 0u64
+            pend_nl: false
+            quit: false
+            quit_code: 0u32
+            last_runtime_pat: 0u32
+            has_runtime_pat: false
+            io_err: false
+        }
+    };
+
+    var ir_k = 0u32;
+    while ir_k < prog.cmds.length {
+        ctx.cmd_in_range.push(0u8);
+        ir_k = ir_k + 1u32;
+    }
+
+    var exit_code = 0u32;
+    if plan == PLAN_GENERAL {
+        exit_code = run_general_files(&prog, &op_bytes, &file_offs, &file_lens, &ctx, &out);
+    } else {
+        if plan == PLAN_GLOBAL_LIT_SUB {
+            let c = &prog.cmds[0u32];
+            let p = &prog.pats[c.pat_id];
+            let _ = bytes_slice_append(&ctx.lit0, &prog.pat_bytes, p.pre_off, p.pre_off + p.pre_len);
+            if c.plain_len > 0u32 {
+                let _ = bytes_slice_append(&ctx.repl0, &prog.repl_bytes, c.plain_off, c.plain_off + c.plain_len);
+            }
+            ctx.lit0_probe_byte = p.probe_byte;
+            ctx.lit0_probe_idx = p.probe_idx;
+        } else if plan == PLAN_LIT_DELETE || plan == PLAN_LIT_FILTER {
+            let c = &prog.cmds[0u32];
+            let p = &prog.pats[c.addr1_pat];
+            let _ = bytes_slice_append(&ctx.lit0, &prog.pat_bytes, p.pre_off, p.pre_off + p.pre_len);
+            ctx.lit0_probe_byte = p.probe_byte;
+            ctx.lit0_probe_idx = p.probe_idx;
+        } else if plan == PLAN_FAST_PIPELINE {
+            init_fast_pipeline(&prog, &ctx);
+            let _ = bytes_buf_reserve(&ctx.stage, CHUNK_READ_SIZE + 65536u32);
+            let _ = bytes_buf_reserve(&ctx.stage_b, CHUNK_READ_SIZE + 65536u32);
+        }
+
+        let _ = bytes_buf_reserve(&ctx.buf, CHUNK_READ_SIZE + 65536u32);
+        let _ = bytes_buf_reserve(&ctx.carry, 4096u32);
+        let _ = bytes_buf_reserve(&ctx.work_a, 1024u32);
+        let _ = bytes_buf_reserve(&ctx.work_b, 1024u32);
+
+        let path_buf: Array<U8> = [];
+        var had_open_err = false;
+        let nfiles = file_offs.length;
+
+        if nfiles == 0u32 {
+            let r = Reader::stdin_with_cap(CHUNK_READ_SIZE);
+            if !run_chunked_reader(&prog, plan, &r, &ctx, &out) {
+                exit_code = 4u32;
+            }
+        } else {
+            var fi = 0u32;
+            while fi < nfiles && !ctx.st.quit {
+                bytes_buf_clear(&path_buf);
+                let _ = bytes_slice_append(&path_buf, &op_bytes, file_offs[fi], file_offs[fi] + file_lens[fi]);
+                if bytes_buf_eq_str(&path_buf, "-") {
+                    let r = Reader::stdin_with_cap(CHUNK_READ_SIZE);
+                    if !run_chunked_reader(&prog, plan, &r, &ctx, &out) {
+                        exit_code = 4u32;
+                        break;
+                    }
+                } else {
+                    match fs_open_read_bytes(&path_buf) {
+                        Err(_) => {
+                            sed_err_with_buf("can't read ", &path_buf);
+                            had_open_err = true;
+                        }
+                        Ok(f) => {
+                            let r = file_reader_with_cap(f, CHUNK_READ_SIZE);
+                            let ok = run_chunked_reader(&prog, plan, &r, &ctx, &out);
+                            let _ = file_close(f);
+                            if !ok {
+                                exit_code = 4u32;
+                                break;
+                            }
+                        }
+                    }
+                }
+                fi = fi + 1u32;
+            }
+        }
+
+        if exit_code == 0u32 {
+            if ctx.st.quit {
+                exit_code = if ctx.st.quit_code == 0u32 && had_open_err { 2u32 } else { ctx.st.quit_code };
+            } else if had_open_err {
+                exit_code = 2u32;
+            }
+        }
+    }
+
+    match out.flush() {
+        Ok(_) => {}
+        Err(_) => {
+            if exit_code == 0u32 { exit_code = 4u32; }
+        }
+    }
+    exit_code
+}

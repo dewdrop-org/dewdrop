@@ -1,0 +1,1787 @@
+// dwdu: fast, GNU-du-faithful disk usage analyzer written in pure Dew.
+//
+// Supports:
+//   -s, --summarize            display only a total for each argument
+//   -b, --bytes                equivalent to --apparent-size --block-size=1
+//       --apparent-size        print apparent sizes rather than device usage (dirs = 0 B)
+//   -k                         like --block-size=1K (default 1024-byte blocks)
+//   -m                         like --block-size=1M
+//   -B, --block-size=SIZE      scale sizes by SIZE (e.g. 1, 512, 1K, 1KB, 1KiB, 1M)
+//   -h, --human-readable       print sizes in human readable format (powers of 1024)
+//       --si                   like -h, but use powers of 1000
+//   -a, --all                  write counts for all files, not just directories
+//   -d, --max-depth=N          print total only if N or fewer levels below argument
+//   -S, --separate-dirs        for directories do not include size of subdirectories
+//   -c, --total                produce a grand total
+//   -l, --count-links          count sizes many times if hard linked
+//   -x, --one-file-system      skip directories on different file systems
+//   -L, --dereference          dereference all symbolic links
+//   -H, --dereference-args     dereference only symlinks listed on the command line
+//   -P, --no-dereference       don't follow any symbolic links (default)
+//   -0, --null                 end each output line with NUL, not newline
+//   -j, --threads=N            accepted for CLI compatibility (e.g. -j 1)
+//       --help                 display help and exit
+//       --version              output version information and exit
+//   --                         end of options
+
+extern "rt" {
+    fn du_os_reserve(count: U64, code: Bool) -> USize = "dd_os_reserve"
+    fn du_os_commit(base: USize, count: U64, code: Bool) -> Bool = "dd_os_commit"
+    fn du_os_publish(base: USize, count: U64) -> Bool = "dd_os_publish"
+    fn du_os_release(base: USize, count: U64) -> Bool = "dd_os_release"
+    fn du_os_write(fd: U32, base: USize, count: U64) -> U64 = "dd_os_write"
+    fn du_bytes_truncate(buf: &Array<U8>, new_len: U32) -> U32 = "ds_bytes_truncate"
+}
+
+// Linux UAPI constants (verified against <linux/stat.h> and <fcntl.h>)
+local const AT_FDCWD: U32 = 4294967196u32
+local const AT_SYMLINK_NOFOLLOW: U32 = 256u32
+local const AT_EMPTY_PATH: U32 = 4096u32
+local const AT_STATX_DONT_SYNC: U32 = 16384u32
+
+local const STATX_TYPE: U32 = 1u32
+local const STATX_NLINK: U32 = 4u32
+local const STATX_INO: U32 = 256u32
+local const STATX_SIZE: U32 = 512u32
+local const STATX_BLOCKS: U32 = 1024u32
+local const STATX_BASIC_STATS: U32 = 2047u32
+
+local const O_CLOEXEC: U32 = 524288u32
+
+local const DT_UNKNOWN: U8 = 0u8
+local const DT_DIR: U8 = 4u8
+local const DT_REG: U8 = 8u8
+local const DT_LNK: U8 = 10u8
+
+local const S_IFMT: U32 = 61440u32
+local const S_IFDIR: U32 = 16384u32
+
+local const LINUX_ERR_MIN: U64 = 18446744073709547521u64
+local const LINUX_EINTR: U64 = 18446744073709551612u64
+
+local const NO_FD: U32 = 4294967295u32
+local const NO_DEPTH_LIMIT: U32 = 4294967295u32
+local const MAX_OPEN_FDS: U32 = 128u32
+
+local const DEREF_NONE: U32 = 0u32
+local const DEREF_ARGS: U32 = 1u32
+local const DEREF_ALL: U32 = 2u32
+
+local const DENT_CAP: U64 = 65536u64
+local const OUT_CAP: U32 = 65536u32
+local const OUT_FLUSH_THRESH: U32 = 61440u32
+local const PATH_CAP: U32 = 65536u32
+local const SUB_INIT_CAP: U64 = 262144u64
+
+// Zero-initialized BSS working buffers (demand-paged: zero untouched RSS, zero heap churn)
+static mut DENT_BUF: [U8; 65536] = zeroed
+static mut STX_BUF: [U8; 256] = zeroed
+static mut OUT_BUF: [U8; 65536] = zeroed
+static mut ERR_BUF: [U8; 4096] = zeroed
+static mut PATH_BUF: [U8; 65536] = zeroed
+static mut SUB_INIT_BUF: [U8; 262144] = zeroed
+static mut EMPTY_CSTR: [U8; 8] = zeroed
+static mut NUM_TMP: [U8; 32] = zeroed
+
+// ============================================================================
+// Architecture-specific Linux flags and W^X syscall stubs
+// ============================================================================
+
+#feature(target == "aarch64" || target == "aarch64-fp16")
+local fn linux_o_directory() -> U32 { 16384u32 }
+
+#feature(target != "aarch64" && target != "aarch64-fp16")
+local fn linux_o_directory() -> U32 { 65536u32 }
+
+#feature(target == "aarch64" || target == "aarch64-fp16")
+local fn linux_o_nofollow() -> U32 { 32768u32 }
+
+#feature(target != "aarch64" && target != "aarch64-fp16")
+local fn linux_o_nofollow() -> U32 { 131072u32 }
+
+#feature(os == "linux" && (target == "x86_64" || target == "x86_64-fp16"))
+local fn write_linux_stubs(page: USize) -> Unit {
+    // Verified with llvm-objdump:
+    // +0x00 openat(dirfd, path, flags, mode): mov %rcx,%r10; mov $257,%eax; syscall; ret
+    unsafe {
+        raw_write::<U8>(page + 0usize, 0x49u8);
+        raw_write::<U8>(page + 1usize, 0x89u8);
+        raw_write::<U8>(page + 2usize, 0xcau8);
+        raw_write::<U8>(page + 3usize, 0xb8u8);
+        raw_write::<U8>(page + 4usize, 0x01u8);
+        raw_write::<U8>(page + 5usize, 0x01u8);
+        raw_write::<U8>(page + 6usize, 0x00u8);
+        raw_write::<U8>(page + 7usize, 0x00u8);
+        raw_write::<U8>(page + 8usize, 0x0fu8);
+        raw_write::<U8>(page + 9usize, 0x05u8);
+        raw_write::<U8>(page + 10usize, 0xc3u8);
+
+        // +0x10 close(fd): mov $3,%eax; syscall; ret
+        raw_write::<U8>(page + 16usize, 0xb8u8);
+        raw_write::<U8>(page + 17usize, 0x03u8);
+        raw_write::<U8>(page + 18usize, 0x00u8);
+        raw_write::<U8>(page + 19usize, 0x00u8);
+        raw_write::<U8>(page + 20usize, 0x00u8);
+        raw_write::<U8>(page + 21usize, 0x0fu8);
+        raw_write::<U8>(page + 22usize, 0x05u8);
+        raw_write::<U8>(page + 23usize, 0xc3u8);
+
+        // +0x20 statx(dirfd, path, flags, mask, buf): mov %rcx,%r10; mov $332,%eax; syscall; ret
+        raw_write::<U8>(page + 32usize, 0x49u8);
+        raw_write::<U8>(page + 33usize, 0x89u8);
+        raw_write::<U8>(page + 34usize, 0xcau8);
+        raw_write::<U8>(page + 35usize, 0xb8u8);
+        raw_write::<U8>(page + 36usize, 0x4cu8);
+        raw_write::<U8>(page + 37usize, 0x01u8);
+        raw_write::<U8>(page + 38usize, 0x00u8);
+        raw_write::<U8>(page + 39usize, 0x00u8);
+        raw_write::<U8>(page + 40usize, 0x0fu8);
+        raw_write::<U8>(page + 41usize, 0x05u8);
+        raw_write::<U8>(page + 42usize, 0xc3u8);
+
+        // +0x30 getdents64(fd, dirp, count): mov $217,%eax; syscall; ret
+        raw_write::<U8>(page + 48usize, 0xb8u8);
+        raw_write::<U8>(page + 49usize, 0xd9u8);
+        raw_write::<U8>(page + 50usize, 0x00u8);
+        raw_write::<U8>(page + 51usize, 0x00u8);
+        raw_write::<U8>(page + 52usize, 0x00u8);
+        raw_write::<U8>(page + 53usize, 0x0fu8);
+        raw_write::<U8>(page + 54usize, 0x05u8);
+        raw_write::<U8>(page + 55usize, 0xc3u8);
+    }
+}
+
+#feature(os == "linux" && (target == "aarch64" || target == "aarch64-fp16"))
+local fn write_linux_stubs(page: USize) -> Unit {
+    // Verified with llvm-mc -triple=aarch64-linux-gnu:
+    unsafe {
+        // +0x00 openat (#56)
+        raw_write::<U32>(page + 0usize, 0xd2800708u32);
+        raw_write::<U32>(page + 4usize, 0xd4000001u32);
+        raw_write::<U32>(page + 8usize, 0xd65f03c0u32);
+        // +0x10 close (#57)
+        raw_write::<U32>(page + 16usize, 0xd2800728u32);
+        raw_write::<U32>(page + 20usize, 0xd4000001u32);
+        raw_write::<U32>(page + 24usize, 0xd65f03c0u32);
+        // +0x20 statx (#291)
+        raw_write::<U32>(page + 32usize, 0xd2802468u32);
+        raw_write::<U32>(page + 36usize, 0xd4000001u32);
+        raw_write::<U32>(page + 40usize, 0xd65f03c0u32);
+        // +0x30 getdents64 (#61)
+        raw_write::<U32>(page + 48usize, 0xd28007a8u32);
+        raw_write::<U32>(page + 52usize, 0xd4000001u32);
+        raw_write::<U32>(page + 56usize, 0xd65f03c0u32);
+    }
+}
+
+#feature(os == "linux" && target == "riscv64")
+local fn write_linux_stubs(page: USize) -> Unit {
+    // Verified with llvm-mc -triple=riscv64-linux-gnu:
+    unsafe {
+        // +0x00 openat (#56)
+        raw_write::<U32>(page + 0usize, 0x03800893u32);
+        raw_write::<U32>(page + 4usize, 0x00000073u32);
+        raw_write::<U32>(page + 8usize, 0x00008067u32);
+        // +0x10 close (#57)
+        raw_write::<U32>(page + 16usize, 0x03900893u32);
+        raw_write::<U32>(page + 20usize, 0x00000073u32);
+        raw_write::<U32>(page + 24usize, 0x00008067u32);
+        // +0x20 statx (#291)
+        raw_write::<U32>(page + 32usize, 0x12300893u32);
+        raw_write::<U32>(page + 36usize, 0x00000073u32);
+        raw_write::<U32>(page + 40usize, 0x00008067u32);
+        // +0x30 getdents64 (#61)
+        raw_write::<U32>(page + 48usize, 0x03d00893u32);
+        raw_write::<U32>(page + 52usize, 0x00000073u32);
+        raw_write::<U32>(page + 56usize, 0x00008067u32);
+    }
+}
+
+// ============================================================================
+// Low-level buffered output & stderr helpers (zero heap overhead)
+// ============================================================================
+
+local fn write_fd_all(fd: U32, base: USize, count: U64) -> Unit {
+    var at = 0u64;
+    while at < count {
+        let rem = count - at;
+        let wrote = du_os_write(fd, base + usize_from_u64_trunc(at), rem);
+        if wrote == LINUX_EINTR { continue; }
+        if wrote == 0u64 || wrote >= LINUX_ERR_MIN { break; }
+        at = at + wrote;
+    }
+}
+
+local fn out_flush(out_pos: &Array<U32>) -> Unit {
+    let n = out_pos[0u32];
+    if n > 0u32 {
+        write_fd_all(1u32, addr_of_mut(OUT_BUF), u64_from_u32(n));
+        out_pos[0u32] = 0u32;
+    }
+}
+
+local fn out_push_byte(out_pos: &Array<U32>, b: U8) -> Unit {
+    var pos = out_pos[0u32];
+    if pos >= OUT_CAP {
+        write_fd_all(1u32, addr_of_mut(OUT_BUF), u64_from_u32(pos));
+        pos = 0u32;
+    }
+    unsafe { raw_write::<U8>(addr_of_mut(OUT_BUF) + usize_from_u32(pos), b); }
+    out_pos[0u32] = pos + 1u32;
+}
+
+local fn out_push_mem(out_pos: &Array<U32>, src: USize, len: U32) -> Unit {
+    if len == 0u32 { return; }
+    var pos = out_pos[0u32];
+    if pos + len > OUT_CAP {
+        if pos > 0u32 {
+            write_fd_all(1u32, addr_of_mut(OUT_BUF), u64_from_u32(pos));
+            pos = 0u32;
+            out_pos[0u32] = 0u32;
+        }
+        if len >= OUT_CAP {
+            write_fd_all(1u32, src, u64_from_u32(len));
+            return;
+        }
+    }
+    let dst = addr_of_mut(OUT_BUF) + usize_from_u32(pos);
+    var i = 0u32;
+    while i < len {
+        unsafe { raw_write::<U8>(dst + usize_from_u32(i), raw_read::<U8>(src + usize_from_u32(i))); }
+        i = i + 1u32;
+    }
+    out_pos[0u32] = pos + len;
+}
+
+local fn out_push_str(out_pos: &Array<U32>, s: String) -> Unit {
+    let slen = s.len;
+    var pos = out_pos[0u32];
+    if pos + slen > OUT_CAP {
+        out_flush(out_pos);
+        pos = 0u32;
+    }
+    let dst = addr_of_mut(OUT_BUF);
+    var i = 0u32;
+    while i < slen {
+        if pos >= OUT_CAP {
+            write_fd_all(1u32, dst, u64_from_u32(pos));
+            pos = 0u32;
+        }
+        unsafe { raw_write::<U8>(dst + usize_from_u32(pos), s[i]); }
+        pos = pos + 1u32;
+        i = i + 1u32;
+    }
+    out_pos[0u32] = pos;
+}
+
+local fn out_push_u64(out_pos: &Array<U32>, v_in: U64) -> Unit {
+    var pos = out_pos[0u32];
+    if pos + 24u32 > OUT_CAP {
+        write_fd_all(1u32, addr_of_mut(OUT_BUF), u64_from_u32(pos));
+        pos = 0u32;
+    }
+    let dst = addr_of_mut(OUT_BUF);
+    if v_in == 0u64 {
+        unsafe { raw_write::<U8>(dst + usize_from_u32(pos), b'0'); }
+        out_pos[0u32] = pos + 1u32;
+        return;
+    }
+    let tmp = addr_of_mut(NUM_TMP);
+    var v = v_in;
+    var k = 0u32;
+    while v > 0u64 {
+        let q = v / 10u64;
+        let rem = v - q * 10u64;
+        unsafe { raw_write::<U8>(tmp + usize_from_u32(k), u8_from_u32_trunc(u32_low(rem)) + b'0'); }
+        k = k + 1u32;
+        v = q;
+    }
+    while k > 0u32 {
+        k = k - 1u32;
+        let ch = unsafe { raw_read::<U8>(tmp + usize_from_u32(k)) };
+        unsafe { raw_write::<U8>(dst + usize_from_u32(pos), ch); }
+        pos = pos + 1u32;
+    }
+    out_pos[0u32] = pos;
+}
+
+// GNU du human-readable formatting (ceiling rounding, 1024 or 1000 base)
+local fn out_push_human(out_pos: &Array<U32>, bytes: U64, si: Bool) -> Unit {
+    let base: U64 = if si { 1000u64 } else { 1024u64 };
+    if bytes < base {
+        out_push_u64(out_pos, bytes);
+        return;
+    }
+    // Scale in tenths with ceiling rounding to match GNU human_readable(HUMAN_CEILING).
+    // Units: K/k, M, G, T, P, E
+    var unit: U32 = 0u32;
+    var div: U64 = base;
+    // Find largest unit where bytes / div >= base (up to unit 5 = E)
+    while unit < 5u32 && bytes / div >= base {
+        div = div * base;
+        unit = unit + 1u32;
+    }
+    // Whole units with ceiling:
+    let whole = bytes / div;
+    let rem = bytes - whole * div;
+    // If < 10, format with 1 decimal digit (ceiling): tenths = ceil(bytes * 10 / div)
+    if whole < 10u64 {
+        let rem10 = rem * 10u64;
+        let dec = if rem10 == 0u64 { 0u64 } else { (rem10 - 1u64) / div + 1u64 };
+        let w2 = whole + dec / 10u64;
+        let d2 = dec % 10u64;
+        if w2 >= 10u64 {
+            out_push_u64(out_pos, w2);
+        } else {
+            out_push_u64(out_pos, w2);
+            out_push_byte(out_pos, b'.');
+            out_push_u64(out_pos, d2);
+        }
+    } else {
+        let ceiled = if rem == 0u64 { whole } else { whole + 1u64 };
+        if ceiled >= base && unit < 5u32 {
+            // Rolled over to 1.0 of next unit
+            out_push_str(out_pos, "1.0");
+            unit = unit + 1u32;
+        } else {
+            out_push_u64(out_pos, ceiled);
+        }
+    }
+    let ch = if unit == 0u32 {
+        if si { b'k' } else { b'K' }
+    } else if unit == 1u32 {
+        b'M'
+    } else if unit == 2u32 {
+        b'G'
+    } else if unit == 3u32 {
+        b'T'
+    } else if unit == 4u32 {
+        b'P'
+    } else {
+        b'E'
+    };
+    out_push_byte(out_pos, ch);
+}
+
+local fn err_write_str(s: String) -> Unit {
+    let dst = addr_of_mut(ERR_BUF);
+    let slen = s.len;
+    var i = 0u32;
+    var pos = 0u32;
+    while i < slen {
+        if pos >= 4096u32 {
+            write_fd_all(2u32, dst, u64_from_u32(pos));
+            pos = 0u32;
+        }
+        unsafe { raw_write::<U8>(dst + usize_from_u32(pos), s[i]); }
+        pos = pos + 1u32;
+        i = i + 1u32;
+    }
+    if pos > 0u32 {
+        write_fd_all(2u32, dst, u64_from_u32(pos));
+    }
+}
+
+local fn err_write_buf(b: &Array<U8>) -> Unit {
+    let dst = addr_of_mut(ERR_BUF);
+    let blen = b.length;
+    var i = 0u32;
+    var pos = 0u32;
+    while i < blen {
+        if pos >= 4096u32 {
+            write_fd_all(2u32, dst, u64_from_u32(pos));
+            pos = 0u32;
+        }
+        unsafe { raw_write::<U8>(dst + usize_from_u32(pos), b[i]); }
+        pos = pos + 1u32;
+        i = i + 1u32;
+    }
+    if pos > 0u32 {
+        write_fd_all(2u32, dst, u64_from_u32(pos));
+    }
+}
+
+local fn linux_errno_msg(errno: U32) -> String {
+    if errno == 2u32 { return "No such file or directory"; }
+    if errno == 13u32 { return "Permission denied"; }
+    if errno == 1u32 { return "Operation not permitted"; }
+    if errno == 20u32 { return "Not a directory"; }
+    if errno == 40u32 { return "Too many levels of symbolic links"; }
+    if errno == 36u32 { return "File name too long"; }
+    if errno == 5u32 { return "Input/output error"; }
+    "I/O error"
+}
+
+local fn err_path_errno(prefix: String, path_ptr: USize, path_len: U32, raw_err: U64) -> Unit {
+    let errno = 0u32 - u32_low(raw_err);
+    err_write_str("dwdu: ");
+    err_write_str(prefix);
+    err_write_str(" '");
+    write_fd_all(2u32, path_ptr, u64_from_u32(path_len));
+    err_write_str("': ");
+    err_write_str(linux_errno_msg(errno));
+    err_write_str("\n");
+}
+
+local struct DuCfg {
+    apparent: Bool
+    block_size: U64
+    human: Bool
+    si: Bool
+    summarize: Bool
+    all: Bool
+    max_depth: U32
+    separate_dirs: Bool
+    count_links: Bool
+    one_fs: Bool
+    deref_mode: U32
+    delim: U8
+}
+
+local fn statx_dev(stx: USize) -> U64 {
+    let maj = u64_from_u32(unsafe { raw_read::<U32>(stx + 136usize) });
+    let min = u64_from_u32(unsafe { raw_read::<U32>(stx + 140usize) });
+    (maj << 32u64) | min
+}
+
+local fn emit_size_value(out_pos: &Array<U32>, raw_val: U64, cfg: &DuCfg) -> Unit {
+    if cfg.human {
+        let bytes = if cfg.apparent { raw_val } else { raw_val * 512u64 };
+        out_push_human(out_pos, bytes, cfg.si);
+        return;
+    }
+    let bs = cfg.block_size;
+    if cfg.apparent {
+        if bs == 1u64 {
+            out_push_u64(out_pos, raw_val);
+        } else {
+            let scaled = if raw_val == 0u64 { 0u64 } else { (raw_val - 1u64) / bs + 1u64 };
+            out_push_u64(out_pos, scaled);
+        }
+    } else {
+        if bs == 1024u64 {
+            out_push_u64(out_pos, (raw_val + 1u64) >> 1u64);
+        } else if bs == 512u64 {
+            out_push_u64(out_pos, raw_val);
+        } else {
+            let bytes = raw_val * 512u64;
+            let scaled = if bytes == 0u64 { 0u64 } else { (bytes - 1u64) / bs + 1u64 };
+            out_push_u64(out_pos, scaled);
+        }
+    }
+}
+
+local fn emit_entry_line(
+    out_pos: &Array<U32>,
+    raw_val: U64,
+    cfg: &DuCfg,
+    path_ptr: USize,
+    path_len: U32
+) -> Unit {
+    emit_size_value(out_pos, raw_val, cfg);
+    out_push_byte(out_pos, b'\t');
+    out_push_mem(out_pos, path_ptr, path_len);
+    out_push_byte(out_pos, cfg.delim);
+    if out_pos[0u32] >= OUT_FLUSH_THRESH {
+        out_flush(out_pos);
+    }
+}
+
+local fn emit_child_file_line(
+    out_pos: &Array<U32>,
+    raw_val: U64,
+    cfg: &DuCfg,
+    dir_len: U32,
+    name_ptr: USize,
+    name_len: U32
+) -> Unit {
+    let dir_ptr = addr_of_mut(PATH_BUF);
+    emit_size_value(out_pos, raw_val, cfg);
+    out_push_byte(out_pos, b'\t');
+    out_push_mem(out_pos, dir_ptr, dir_len);
+    if dir_len > 0u32 {
+        let last = unsafe { raw_read::<U8>(dir_ptr + usize_from_u32(dir_len - 1u32)) };
+        if last != b'/' {
+            out_push_byte(out_pos, b'/');
+        }
+    }
+    out_push_mem(out_pos, name_ptr, name_len);
+    out_push_byte(out_pos, cfg.delim);
+    if out_pos[0u32] >= OUT_FLUSH_THRESH {
+        out_flush(out_pos);
+    }
+}
+
+// ============================================================================
+// Hardlink (dev, ino) open-addressed hash set (lazily allocated)
+// ============================================================================
+
+local fn mix_dev_ino(dev: U64, ino: U64) -> U64 {
+    var h = ino ^ (dev * 0x9E3779B97F4A7C15u64);
+    h = (h ^ (h >> 30u64)) * 0xBF58476D1CE4E5B9u64;
+    h = (h ^ (h >> 27u64)) * 0x94D049BB133111EBu64;
+    h ^ (h >> 31u64)
+}
+
+local fn hl_grow(hl_slots: &Array<U64>, hl_meta: &Array<U32>) -> Unit {
+    let old_cap = hl_meta[0u32];
+    let new_cap = if old_cap == 0u32 { 1024u32 } else { old_cap * 2u32 };
+    let new_words = new_cap * 2u32;
+    let new_slots: Array<U64> = [];
+    var k = 0u32;
+    while k < new_words {
+        new_slots.push(0u64);
+        k = k + 1u32;
+    }
+    let mask = new_cap - 1u32;
+    var i = 0u32;
+    while i < old_cap {
+        let ino = hl_slots[i * 2u32];
+        if ino != 0u64 {
+            let dev = hl_slots[i * 2u32 + 1u32];
+            var idx = u32_low(mix_dev_ino(dev, ino)) & mask;
+            while new_slots[idx * 2u32] != 0u64 {
+                idx = (idx + 1u32) & mask;
+            }
+            new_slots[idx * 2u32] = ino;
+            new_slots[idx * 2u32 + 1u32] = dev;
+        }
+        i = i + 1u32;
+    }
+    // Copy new_slots back into hl_slots
+    var j = 0u32;
+    let old_words = hl_slots.length;
+    while j < old_words {
+        hl_slots[j] = new_slots[j];
+        j = j + 1u32;
+    }
+    while j < new_words {
+        hl_slots.push(new_slots[j]);
+        j = j + 1u32;
+    }
+    hl_meta[0u32] = new_cap;
+}
+
+// Returns true if (dev, ino) was ALREADY seen (duplicate hardlink); false if newly inserted.
+local fn hl_seen_or_insert(hl_slots: &Array<U64>, hl_meta: &Array<U32>, dev: U64, ino: U64) -> Bool {
+    if ino == 0u64 { return false; }
+    var cap = hl_meta[0u32];
+    let len = hl_meta[1u32];
+    if cap == 0u32 || (len + 1u32) * 10u32 >= cap * 7u32 {
+        hl_grow(hl_slots, hl_meta);
+        cap = hl_meta[0u32];
+    }
+    let mask = cap - 1u32;
+    var idx = u32_low(mix_dev_ino(dev, ino)) & mask;
+    while true {
+        let cur_ino = hl_slots[idx * 2u32];
+        if cur_ino == 0u64 {
+            hl_slots[idx * 2u32] = ino;
+            hl_slots[idx * 2u32 + 1u32] = dev;
+            hl_meta[1u32] = len + 1u32;
+            return false;
+        }
+        if cur_ino == ino && hl_slots[idx * 2u32 + 1u32] == dev {
+            return true;
+        }
+        idx = (idx + 1u32) & mask;
+    }
+    false
+}
+
+// ============================================================================
+// Growable sub-directory name slab (starts in 256 KiB BSS, grows via mmap if needed)
+// ============================================================================
+// arena_meta: [0]=ptr (U64), [1]=len (U64), [2]=cap (U64), [3]=is_dynamic (U64)
+
+local fn sub_arena_init(arena: &Array<U64>) -> Unit {
+    arena.push(u64_from_usize(addr_of_mut(SUB_INIT_BUF)));
+    arena.push(0u64);
+    arena.push(SUB_INIT_CAP);
+    arena.push(0u64);
+}
+
+local fn sub_arena_free(arena: &Array<U64>) -> Unit {
+    if arena[3u32] != 0u64 {
+        let _ = du_os_release(usize_from_u64_trunc(arena[0u32]), arena[2u32]);
+        arena[3u32] = 0u64;
+    }
+}
+
+local fn sub_arena_push_cstr(arena: &Array<U64>, src: USize, nlen: U32) -> U64 {
+    let cur_len = arena[1u32];
+    let need = cur_len + u64_from_u32(nlen) + 1u64;
+    var ptr = usize_from_u64_trunc(arena[0u32]);
+    var cap = arena[2u32];
+    if need > cap {
+        var new_cap = cap * 2u64;
+        while new_cap < need { new_cap = new_cap * 2u64; }
+        let new_ptr = du_os_reserve(new_cap, false);
+        if new_ptr == 0usize || !du_os_commit(new_ptr, new_cap, false) {
+            return 18446744073709551615u64;
+        }
+        var c = 0u64;
+        while c < cur_len {
+            unsafe { raw_write::<U8>(new_ptr + usize_from_u64_trunc(c), raw_read::<U8>(ptr + usize_from_u64_trunc(c))); }
+            c = c + 1u64;
+        }
+        if arena[3u32] != 0u64 {
+            let _ = du_os_release(ptr, cap);
+        }
+        ptr = new_ptr;
+        cap = new_cap;
+        arena[0u32] = u64_from_usize(ptr);
+        arena[2u32] = cap;
+        arena[3u32] = 1u64;
+    }
+    let dst = ptr + usize_from_u64_trunc(cur_len);
+    var i = 0u32;
+    while i < nlen {
+        unsafe { raw_write::<U8>(dst + usize_from_u32(i), raw_read::<U8>(src + usize_from_u32(i))); }
+        i = i + 1u32;
+    }
+    unsafe { raw_write::<U8>(dst + usize_from_u32(nlen), 0u8); }
+    arena[1u32] = need;
+    cur_len
+}
+
+// ============================================================================
+// Ancestor (dev, ino) cycle check (for -L dereference)
+// ============================================================================
+
+local fn anc_contains(anc: &Array<U64>, anc_len: U32, dev: U64, ino: U64) -> Bool {
+    if ino == 0u64 { return false; }
+    var i = 0u32;
+    while i < anc_len {
+        if anc[i * 2u32] == dev && anc[i * 2u32 + 1u32] == ino {
+            return true;
+        }
+        i = i + 1u32;
+    }
+    false
+}
+
+local fn anc_push(anc: &Array<U64>, anc_len: U32, dev: U64, ino: U64) -> U32 {
+    let pos = anc_len * 2u32;
+    if pos + 1u32 < anc.length {
+        anc[pos] = dev;
+        anc[pos + 1u32] = ino;
+    } else {
+        anc.push(dev);
+        anc.push(ino);
+    }
+    anc_len + 1u32
+}
+
+// ============================================================================
+// Path buffer manipulation (PATH_BUF, NUL-terminated)
+// ============================================================================
+
+local fn path_append_child(base_len: U32, name_ptr: USize, name_len: U32) -> U32 {
+    let p = addr_of_mut(PATH_BUF);
+    var cur = base_len;
+    if cur > 0u32 {
+        let last = unsafe { raw_read::<U8>(p + usize_from_u32(cur - 1u32)) };
+        if last != b'/' && cur + 1u32 < PATH_CAP {
+            unsafe { raw_write::<U8>(p + usize_from_u32(cur), b'/'); }
+            cur = cur + 1u32;
+        }
+    }
+    var copy_len = name_len;
+    if cur + copy_len >= PATH_CAP {
+        copy_len = if cur + 1u32 < PATH_CAP { PATH_CAP - cur - 1u32 } else { 0u32 };
+    }
+    var i = 0u32;
+    while i < copy_len {
+        unsafe { raw_write::<U8>(p + usize_from_u32(cur + i), raw_read::<U8>(name_ptr + usize_from_u32(i))); }
+        i = i + 1u32;
+    }
+    cur = cur + copy_len;
+    unsafe { raw_write::<U8>(p + usize_from_u32(cur), 0u8); }
+    cur
+}
+
+// ============================================================================
+// Linux direct-syscall walker (iterative DFS with leaf-dir fast path)
+// ============================================================================
+
+local struct WalkState {
+    stub_page: USize
+    hl_slots: Array<U64>
+    hl_meta: Array<U32>
+    sub_arena: Array<U64>
+    out_pos: Array<U32>
+    totals: Array<U64> // [0]=grand_total, [1]=had_err
+}
+
+local fn walk_root_linux(
+    root_path: &Array<U8>,
+    cfg: &DuCfg,
+    st: &WalkState
+) -> Unit {
+    let stub_page = st.stub_page;
+    let sys_openat = unsafe { fn_ptr_from_addr::<fn(U32, USize, U32, U32) -> U64>(stub_page + 0usize) };
+    let sys_close = unsafe { fn_ptr_from_addr::<fn(U32) -> U64>(stub_page + 16usize) };
+    let sys_statx = unsafe { fn_ptr_from_addr::<fn(U32, USize, U32, U32, USize) -> U64>(stub_page + 32usize) };
+    let sys_getdents64 = unsafe { fn_ptr_from_addr::<fn(U32, USize, U64) -> U64>(stub_page + 48usize) };
+
+    let opt_apparent = cfg.apparent;
+    let opt_summarize = cfg.summarize;
+    let opt_all = cfg.all;
+    let opt_max_depth = cfg.max_depth;
+    let opt_separate_dirs = cfg.separate_dirs;
+    let opt_count_links = cfg.count_links;
+    let opt_one_fs = cfg.one_fs;
+    let opt_deref_mode = cfg.deref_mode;
+
+    let rlen = root_path.length;
+    if rlen == 0u32 || rlen >= PATH_CAP {
+        err_write_str("dwdu: cannot access '': No such file or directory\n");
+        st.totals[1u32] = 1u64;
+        return;
+    }
+    let pbuf = addr_of_mut(PATH_BUF);
+    var ri = 0u32;
+    while ri < rlen {
+        unsafe { raw_write::<U8>(pbuf + usize_from_u32(ri), root_path[ri]); }
+        ri = ri + 1u32;
+    }
+    unsafe { raw_write::<U8>(pbuf + usize_from_u32(rlen), 0u8); }
+
+    let stx = addr_of_mut(STX_BUF);
+    let root_stat_flags = if opt_deref_mode == DEREF_NONE {
+        AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC
+    } else {
+        AT_STATX_DONT_SYNC
+    };
+    var sr = sys_statx(AT_FDCWD, pbuf, root_stat_flags, STATX_BASIC_STATS, stx);
+    while sr == LINUX_EINTR {
+        sr = sys_statx(AT_FDCWD, pbuf, root_stat_flags, STATX_BASIC_STATS, stx);
+    }
+    if sr >= LINUX_ERR_MIN {
+        err_path_errno("cannot access", pbuf, rlen, sr);
+        st.totals[1u32] = 1u64;
+        return;
+    }
+
+    let root_mode = u32_from_u16(unsafe { raw_read::<U16>(stx + 28usize) });
+    let root_nlink = unsafe { raw_read::<U32>(stx + 16usize) };
+    let root_ino = unsafe { raw_read::<U64>(stx + 32usize) };
+    let root_size = unsafe { raw_read::<U64>(stx + 40usize) };
+    let root_blocks = unsafe { raw_read::<U64>(stx + 48usize) };
+    let root_dev = statx_dev(stx);
+
+    // Non-directory root operand: account directly and print.
+    if (root_mode & S_IFMT) != S_IFDIR {
+        if !opt_count_links && root_nlink > 1u32 {
+            if hl_seen_or_insert(&st.hl_slots, &st.hl_meta, root_dev, root_ino) {
+                return;
+            }
+        }
+        let val = if opt_apparent { root_size } else { root_blocks };
+        st.totals[0u32] = st.totals[0u32] + val;
+        emit_entry_line(&st.out_pos, val, cfg, pbuf, rlen);
+        return;
+    }
+
+    let opt_deref_all = opt_deref_mode == DEREF_ALL;
+    let o_dir_flags = O_CLOEXEC | linux_o_directory() | (if opt_deref_all { 0u32 } else { linux_o_nofollow() });
+    let root_open_flags = O_CLOEXEC | linux_o_directory() | (if opt_deref_mode == DEREF_NONE { linux_o_nofollow() } else { 0u32 });
+    let entry_stat_flags = (if opt_deref_all { 0u32 } else { AT_SYMLINK_NOFOLLOW }) | AT_STATX_DONT_SYNC;
+    let entry_stat_mask = if opt_apparent {
+        STATX_NLINK | STATX_INO | STATX_SIZE
+    } else {
+        STATX_NLINK | STATX_INO | STATX_BLOCKS
+    };
+    let need_subdir_stat = !opt_apparent || opt_one_fs || opt_deref_all;
+    let need_subdir_path = !opt_summarize || opt_all;
+    let empty_ptr = addr_of_mut(EMPTY_CSTR);
+    let dent_ptr = addr_of_mut(DENT_BUF);
+
+    // Open root directory
+    var root_fd_res = sys_openat(AT_FDCWD, pbuf, root_open_flags, 0u32);
+    while root_fd_res == LINUX_EINTR {
+        root_fd_res = sys_openat(AT_FDCWD, pbuf, root_open_flags, 0u32);
+    }
+    let root_own = if opt_apparent { 0u64 } else { root_blocks };
+    if root_fd_res >= LINUX_ERR_MIN {
+        err_path_errno("cannot read directory", pbuf, rlen, root_fd_res);
+        st.totals[1u32] = 1u64;
+        st.totals[0u32] = st.totals[0u32] + root_own;
+        emit_entry_line(&st.out_pos, root_own, cfg, pbuf, rlen);
+        return;
+    }
+    let root_fd = u32_low(root_fd_res);
+
+    // Queued subdirectory records (parallel arrays to avoid struct copies)
+    let sub_offs: Array<U64> = [];
+    let sub_lens: Array<U32> = [];
+    let sub_pre_own: Array<U64> = [];
+    let sub_need_stat: Array<U32> = [];
+    let sub_dev: Array<U64> = [];
+    let sub_ino: Array<U64> = [];
+    var sub_count = 0u32;
+
+    // Frame stack for active non-leaf directories
+    let f_sub_base: Array<U32> = [];
+    let f_sub_idx: Array<U32> = [];
+    let f_sub_end: Array<U32> = [];
+    let f_name_base: Array<U64> = [];
+    let f_path_len: Array<U32> = [];
+    let f_raw_fd: Array<U32> = [];
+    let f_total: Array<U64> = [];
+    let f_depth: Array<U32> = [];
+    let f_has_anc: Array<U32> = [];
+    var f_len = 0u32;
+
+    let anc: Array<U64> = [];
+    var anc_len = 0u32;
+    var open_fds = 1u32;
+
+    // Reset sub_arena for this root
+    st.sub_arena[1u32] = 0u64;
+
+    // Current directory state being scanned
+    var cur_fd = root_fd;
+    var cur_path_len = rlen;
+    var cur_depth = 0u32;
+    var cur_total = root_own;
+    var cur_has_anc = 0u32;
+    if opt_deref_all {
+        if !opt_count_links {
+            if hl_seen_or_insert(&st.hl_slots, &st.hl_meta, root_dev, root_ino) {
+                let _ = sys_close(root_fd);
+                return;
+            }
+        }
+        anc_len = anc_push(&anc, anc_len, root_dev, root_ino);
+        cur_has_anc = 1u32;
+    }
+    var scanning = true;
+
+    while true {
+        if scanning {
+            let my_sub_base = sub_count;
+            let my_name_base = st.sub_arena[1u32];
+            let child_depth = cur_depth + 1u32;
+            let print_files = opt_all && child_depth <= opt_max_depth;
+
+            // Drain all getdents64 chunks for cur_fd
+            while true {
+                var nread = sys_getdents64(cur_fd, dent_ptr, DENT_CAP);
+                while nread == LINUX_EINTR {
+                    nread = sys_getdents64(cur_fd, dent_ptr, DENT_CAP);
+                }
+                if nread == 0u64 { break; }
+                if nread >= LINUX_ERR_MIN {
+                    err_path_errno("cannot read directory", pbuf, cur_path_len, nread);
+                    st.totals[1u32] = 1u64;
+                    break;
+                }
+                let valid = u32_low(nread);
+                var off = 0u32;
+                while off < valid {
+                    let ent = dent_ptr + usize_from_u32(off);
+                    let reclen = u32_from_u16(unsafe { raw_read::<U16>(ent + 16usize) });
+                    if reclen < 20u32 || off + reclen > valid { break; }
+                    let dtype = unsafe { raw_read::<U8>(ent + 18usize) };
+                    let name_ptr = ent + 19usize;
+                    off = off + reclen;
+
+                    // Fast skip "." and ".."
+                    let b0 = unsafe { raw_read::<U8>(name_ptr) };
+                    if b0 == 0u8 { continue; }
+                    if b0 == b'.' {
+                        let b1 = unsafe { raw_read::<U8>(name_ptr + 1usize) };
+                        if b1 == 0u8 { continue; }
+                        if b1 == b'.' && unsafe { raw_read::<U8>(name_ptr + 2usize) } == 0u8 { continue; }
+                    }
+
+                    // Fast path 1: Regular file (or non-dir when not dereferencing symlinks)
+                    if dtype == DT_REG || (dtype != DT_DIR && dtype != DT_UNKNOWN && (!opt_deref_all || dtype != DT_LNK)) {
+                        var sres = sys_statx(cur_fd, name_ptr, entry_stat_flags, entry_stat_mask, stx);
+                        while sres == LINUX_EINTR {
+                            sres = sys_statx(cur_fd, name_ptr, entry_stat_flags, entry_stat_mask, stx);
+                        }
+                        if sres >= LINUX_ERR_MIN {
+                            var elen = 0u32;
+                            while unsafe { raw_read::<U8>(name_ptr + usize_from_u32(elen)) } != 0u8 { elen = elen + 1u32; }
+                            let err_len = path_append_child(cur_path_len, name_ptr, elen);
+                            err_path_errno("cannot access", pbuf, err_len, sres);
+                            unsafe { raw_write::<U8>(pbuf + usize_from_u32(cur_path_len), 0u8); }
+                            st.totals[1u32] = 1u64;
+                            continue;
+                        }
+                        if opt_one_fs {
+                            if statx_dev(stx) != root_dev { continue; }
+                        }
+                        if !opt_count_links {
+                            let nlink = unsafe { raw_read::<U32>(stx + 16usize) };
+                            if nlink > 1u32 || opt_deref_all {
+                                let eino = unsafe { raw_read::<U64>(stx + 32usize) };
+                                let edev = statx_dev(stx);
+                                if hl_seen_or_insert(&st.hl_slots, &st.hl_meta, edev, eino) {
+                                    continue;
+                                }
+                            }
+                        }
+                        let val = if opt_apparent {
+                            unsafe { raw_read::<U64>(stx + 40usize) }
+                        } else {
+                            unsafe { raw_read::<U64>(stx + 48usize) }
+                        };
+                        cur_total = cur_total + val;
+                        if print_files {
+                            var flen = 0u32;
+                            while unsafe { raw_read::<U8>(name_ptr + usize_from_u32(flen)) } != 0u8 { flen = flen + 1u32; }
+                            emit_child_file_line(&st.out_pos, val, cfg, cur_path_len, name_ptr, flen);
+                        }
+                        continue;
+                    }
+
+                    // Fast path 2: Known directory (DT_DIR)
+                    if dtype == DT_DIR {
+                        var nlen = 0u32;
+                        while unsafe { raw_read::<U8>(name_ptr + usize_from_u32(nlen)) } != 0u8 { nlen = nlen + 1u32; }
+                        let noff = sub_arena_push_cstr(&st.sub_arena, name_ptr, nlen);
+                        if noff != 18446744073709551615u64 {
+                            if sub_count < sub_offs.length {
+                                sub_offs[sub_count] = noff;
+                                sub_lens[sub_count] = nlen;
+                                sub_pre_own[sub_count] = 0u64;
+                                sub_need_stat[sub_count] = 1u32;
+                                sub_dev[sub_count] = 0u64;
+                                sub_ino[sub_count] = 0u64;
+                            } else {
+                                sub_offs.push(noff);
+                                sub_lens.push(nlen);
+                                sub_pre_own.push(0u64);
+                                sub_need_stat.push(1u32);
+                                sub_dev.push(0u64);
+                                sub_ino.push(0u64);
+                            }
+                            sub_count = sub_count + 1u32;
+                        }
+                        continue;
+                    }
+
+                    // Slow path: DT_UNKNOWN or (-L with DT_LNK): statx to determine type
+                    var sres = sys_statx(cur_fd, name_ptr, entry_stat_flags, STATX_BASIC_STATS, stx);
+                    while sres == LINUX_EINTR {
+                        sres = sys_statx(cur_fd, name_ptr, entry_stat_flags, STATX_BASIC_STATS, stx);
+                    }
+                    if sres >= LINUX_ERR_MIN {
+                        if opt_deref_all {
+                            var lres = sys_statx(cur_fd, name_ptr, AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC, STATX_BASIC_STATS, stx);
+                            while lres == LINUX_EINTR {
+                                lres = sys_statx(cur_fd, name_ptr, AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC, STATX_BASIC_STATS, stx);
+                            }
+                            if lres < LINUX_ERR_MIN {
+                                sres = lres;
+                            }
+                        }
+                        if sres >= LINUX_ERR_MIN {
+                            var elen = 0u32;
+                            while unsafe { raw_read::<U8>(name_ptr + usize_from_u32(elen)) } != 0u8 { elen = elen + 1u32; }
+                            let err_len = path_append_child(cur_path_len, name_ptr, elen);
+                            err_path_errno("cannot access", pbuf, err_len, sres);
+                            unsafe { raw_write::<U8>(pbuf + usize_from_u32(cur_path_len), 0u8); }
+                            st.totals[1u32] = 1u64;
+                            continue;
+                        }
+                    }
+                    let emode = u32_from_u16(unsafe { raw_read::<U16>(stx + 28usize) });
+                    let edev = statx_dev(stx);
+                    let eino = unsafe { raw_read::<U64>(stx + 32usize) };
+                    if opt_one_fs && edev != root_dev { continue; }
+                    if (emode & S_IFMT) == S_IFDIR {
+                        if opt_deref_all {
+                            if anc_contains(&anc, anc_len, edev, eino) {
+                                continue;
+                            }
+                            if !opt_count_links && hl_seen_or_insert(&st.hl_slots, &st.hl_meta, edev, eino) {
+                                continue;
+                            }
+                        }
+                        var nlen = 0u32;
+                        while unsafe { raw_read::<U8>(name_ptr + usize_from_u32(nlen)) } != 0u8 { nlen = nlen + 1u32; }
+                        let noff = sub_arena_push_cstr(&st.sub_arena, name_ptr, nlen);
+                        let own = if opt_apparent { 0u64 } else { unsafe { raw_read::<U64>(stx + 48usize) } };
+                        if noff != 18446744073709551615u64 {
+                            if sub_count < sub_offs.length {
+                                sub_offs[sub_count] = noff;
+                                sub_lens[sub_count] = nlen;
+                                sub_pre_own[sub_count] = own;
+                                sub_need_stat[sub_count] = 0u32;
+                                sub_dev[sub_count] = edev;
+                                sub_ino[sub_count] = eino;
+                            } else {
+                                sub_offs.push(noff);
+                                sub_lens.push(nlen);
+                                sub_pre_own.push(own);
+                                sub_need_stat.push(0u32);
+                                sub_dev.push(edev);
+                                sub_ino.push(eino);
+                            }
+                            sub_count = sub_count + 1u32;
+                        }
+                    } else {
+                        if !opt_count_links {
+                            let nlink = unsafe { raw_read::<U32>(stx + 16usize) };
+                            if (nlink > 1u32 || opt_deref_all) && hl_seen_or_insert(&st.hl_slots, &st.hl_meta, edev, eino) {
+                                continue;
+                            }
+                        }
+                        let val = if opt_apparent {
+                            unsafe { raw_read::<U64>(stx + 40usize) }
+                        } else {
+                            unsafe { raw_read::<U64>(stx + 48usize) }
+                        };
+                        cur_total = cur_total + val;
+                        if print_files {
+                            var flen = 0u32;
+                            while unsafe { raw_read::<U8>(name_ptr + usize_from_u32(flen)) } != 0u8 { flen = flen + 1u32; }
+                            emit_child_file_line(&st.out_pos, val, cfg, cur_path_len, name_ptr, flen);
+                        }
+                    }
+                }
+            }
+
+            // Finished reading cur_fd!
+            if sub_count == my_sub_base {
+                // LEAF DIRECTORY FAST PATH: close immediately, emit, propagate to parent without pushing frame!
+                let _ = sys_close(cur_fd);
+                if open_fds > 0u32 { open_fds = open_fds - 1u32; }
+                if cur_has_anc != 0u32 && anc_len > 0u32 { anc_len = anc_len - 1u32; }
+
+                if cur_depth == 0u32 {
+                    st.totals[0u32] = st.totals[0u32] + cur_total;
+                    emit_entry_line(&st.out_pos, cur_total, cfg, pbuf, cur_path_len);
+                    break;
+                }
+                if !opt_summarize && cur_depth <= opt_max_depth {
+                    emit_entry_line(&st.out_pos, cur_total, cfg, pbuf, cur_path_len);
+                }
+                if !opt_separate_dirs && f_len > 0u32 {
+                    let top = f_len - 1u32;
+                    f_total[top] = f_total[top] + cur_total;
+                }
+                scanning = false;
+            } else {
+                // NON-LEAF DIRECTORY: push frame onto stack
+                var kept_fd = cur_fd;
+                if open_fds >= MAX_OPEN_FDS {
+                    var evicted = false;
+                    var ei = 0u32;
+                    while ei < f_len {
+                        if f_raw_fd[ei] != NO_FD {
+                            let _ = sys_close(f_raw_fd[ei]);
+                            f_raw_fd[ei] = NO_FD;
+                            if open_fds > 0u32 { open_fds = open_fds - 1u32; }
+                            evicted = true;
+                            break;
+                        }
+                        ei = ei + 1u32;
+                    }
+                    if !evicted {
+                        let _ = sys_close(kept_fd);
+                        kept_fd = NO_FD;
+                        if open_fds > 0u32 { open_fds = open_fds - 1u32; }
+                    }
+                }
+                if f_len < f_sub_base.length {
+                    f_sub_base[f_len] = my_sub_base;
+                    f_sub_idx[f_len] = my_sub_base;
+                    f_sub_end[f_len] = sub_count;
+                    f_name_base[f_len] = my_name_base;
+                    f_path_len[f_len] = cur_path_len;
+                    f_raw_fd[f_len] = kept_fd;
+                    f_total[f_len] = cur_total;
+                    f_depth[f_len] = cur_depth;
+                    f_has_anc[f_len] = cur_has_anc;
+                } else {
+                    f_sub_base.push(my_sub_base);
+                    f_sub_idx.push(my_sub_base);
+                    f_sub_end.push(sub_count);
+                    f_name_base.push(my_name_base);
+                    f_path_len.push(cur_path_len);
+                    f_raw_fd.push(kept_fd);
+                    f_total.push(cur_total);
+                    f_depth.push(cur_depth);
+                    f_has_anc.push(cur_has_anc);
+                }
+                f_len = f_len + 1u32;
+                scanning = false;
+            }
+        } else {
+            // Advance top frame on stack
+            if f_len == 0u32 { break; }
+            let top = f_len - 1u32;
+            let idx = f_sub_idx[top];
+            let end = f_sub_end[top];
+            let p_path_len = f_path_len[top];
+
+            if idx >= end {
+                let tfd = f_raw_fd[top];
+                if tfd != NO_FD {
+                    let _ = sys_close(tfd);
+                    f_raw_fd[top] = NO_FD;
+                    if open_fds > 0u32 { open_fds = open_fds - 1u32; }
+                }
+                sub_count = f_sub_base[top];
+                st.sub_arena[1u32] = f_name_base[top];
+                let t_total = f_total[top];
+                let t_depth = f_depth[top];
+                if f_has_anc[top] != 0u32 && anc_len > 0u32 { anc_len = anc_len - 1u32; }
+                f_len = top;
+
+                unsafe { raw_write::<U8>(pbuf + usize_from_u32(p_path_len), 0u8); }
+                if t_depth == 0u32 {
+                    st.totals[0u32] = st.totals[0u32] + t_total;
+                    emit_entry_line(&st.out_pos, t_total, cfg, pbuf, p_path_len);
+                    break;
+                }
+                if !opt_summarize && t_depth <= opt_max_depth {
+                    emit_entry_line(&st.out_pos, t_total, cfg, pbuf, p_path_len);
+                }
+                if !opt_separate_dirs && f_len > 0u32 {
+                    let parent = f_len - 1u32;
+                    f_total[parent] = f_total[parent] + t_total;
+                }
+                continue;
+            }
+
+            // Pop next child subdir from top frame
+            f_sub_idx[top] = idx + 1u32;
+            let s_off = sub_offs[idx];
+            let s_len = sub_lens[idx];
+            let s_need = sub_need_stat[idx];
+            let s_pre = sub_pre_own[idx];
+            let s_dev = sub_dev[idx];
+            let s_ino = sub_ino[idx];
+            let s_ptr = usize_from_u64_trunc(st.sub_arena[0u32]) + usize_from_u64_trunc(s_off);
+            let p_fd = f_raw_fd[top];
+            let c_depth = f_depth[top] + 1u32;
+
+            var c_path_len = p_path_len;
+            if need_subdir_path || p_fd == NO_FD {
+                c_path_len = path_append_child(p_path_len, s_ptr, s_len);
+            }
+
+            // Open child directory
+            var c_fd_res = if p_fd != NO_FD {
+                sys_openat(p_fd, s_ptr, o_dir_flags, 0u32)
+            } else {
+                sys_openat(AT_FDCWD, pbuf, o_dir_flags, 0u32)
+            };
+            while c_fd_res == LINUX_EINTR {
+                c_fd_res = if p_fd != NO_FD {
+                    sys_openat(p_fd, s_ptr, o_dir_flags, 0u32)
+                } else {
+                    sys_openat(AT_FDCWD, pbuf, o_dir_flags, 0u32)
+                };
+            }
+
+            if c_fd_res >= LINUX_ERR_MIN {
+                if !need_subdir_path && p_fd != NO_FD {
+                    c_path_len = path_append_child(p_path_len, s_ptr, s_len);
+                }
+                var own_on_err = s_pre;
+                if s_need != 0u32 && !opt_apparent {
+                    let sres = if p_fd != NO_FD {
+                        sys_statx(p_fd, s_ptr, entry_stat_flags, STATX_BASIC_STATS, stx)
+                    } else {
+                        sys_statx(AT_FDCWD, pbuf, entry_stat_flags, STATX_BASIC_STATS, stx)
+                    };
+                    if sres < LINUX_ERR_MIN {
+                        let emode = u32_from_u16(unsafe { raw_read::<U16>(stx + 28usize) });
+                        if opt_one_fs && statx_dev(stx) != root_dev {
+                            continue;
+                        }
+                        if (emode & S_IFMT) == S_IFDIR {
+                            own_on_err = unsafe { raw_read::<U64>(stx + 48usize) };
+                        }
+                    }
+                }
+                err_path_errno("cannot read directory", pbuf, c_path_len, c_fd_res);
+                st.totals[1u32] = 1u64;
+                if !opt_summarize && c_depth <= opt_max_depth {
+                    emit_entry_line(&st.out_pos, own_on_err, cfg, pbuf, c_path_len);
+                }
+                if !opt_separate_dirs {
+                    f_total[top] = f_total[top] + own_on_err;
+                }
+                continue;
+            }
+
+            let c_fd = u32_low(c_fd_res);
+            open_fds = open_fds + 1u32;
+
+            var c_own = s_pre;
+            var c_has_anc = 0u32;
+            if s_need != 0u32 && need_subdir_stat {
+                let dmask = if opt_one_fs || opt_deref_all {
+                    STATX_TYPE | STATX_INO | STATX_BLOCKS
+                } else {
+                    STATX_BLOCKS
+                };
+                var dsres = sys_statx(c_fd, empty_ptr, AT_EMPTY_PATH | AT_STATX_DONT_SYNC, dmask, stx);
+                while dsres == LINUX_EINTR {
+                    dsres = sys_statx(c_fd, empty_ptr, AT_EMPTY_PATH | AT_STATX_DONT_SYNC, dmask, stx);
+                }
+                if dsres < LINUX_ERR_MIN {
+                    if opt_one_fs || opt_deref_all {
+                        let cdev = statx_dev(stx);
+                        let cino = unsafe { raw_read::<U64>(stx + 32usize) };
+                        if opt_one_fs && cdev != root_dev {
+                            let _ = sys_close(c_fd);
+                            open_fds = open_fds - 1u32;
+                            continue;
+                        }
+                        if opt_deref_all {
+                            if anc_contains(&anc, anc_len, cdev, cino) {
+                                let _ = sys_close(c_fd);
+                                open_fds = open_fds - 1u32;
+                                continue;
+                            }
+                            if !opt_count_links && hl_seen_or_insert(&st.hl_slots, &st.hl_meta, cdev, cino) {
+                                let _ = sys_close(c_fd);
+                                open_fds = open_fds - 1u32;
+                                continue;
+                            }
+                            anc_len = anc_push(&anc, anc_len, cdev, cino);
+                            c_has_anc = 1u32;
+                        }
+                    }
+                    if !opt_apparent {
+                        c_own = unsafe { raw_read::<U64>(stx + 48usize) };
+                    }
+                }
+            } else if s_need == 0u32 && opt_deref_all {
+                anc_len = anc_push(&anc, anc_len, s_dev, s_ino);
+                c_has_anc = 1u32;
+            }
+
+            cur_fd = c_fd;
+            cur_path_len = c_path_len;
+            cur_depth = c_depth;
+            cur_total = c_own;
+            cur_has_anc = c_has_anc;
+            scanning = true;
+        }
+    }
+}
+
+// ============================================================================
+// CLI argument parsing
+// ============================================================================
+
+local fn print_help(out_pos: &Array<U32>) -> Unit {
+    out_push_str(out_pos, "Usage: dwdu [OPTION]... [FILE]...\n");
+    out_push_str(out_pos, "Summarize device usage of the set of FILEs, recursively for directories.\n\n");
+    out_push_str(out_pos, "  -0, --null            end each output line with NUL, not newline\n");
+    out_push_str(out_pos, "  -a, --all             write counts for all files, not just directories\n");
+    out_push_str(out_pos, "      --apparent-size   print apparent sizes rather than device usage\n");
+    out_push_str(out_pos, "  -B, --block-size=SIZE scale sizes by SIZE before printing them\n");
+    out_push_str(out_pos, "  -b, --bytes           equivalent to '--apparent-size --block-size=1'\n");
+    out_push_str(out_pos, "  -c, --total           produce a grand total\n");
+    out_push_str(out_pos, "  -d, --max-depth=N     print total only if N or fewer levels below argument\n");
+    out_push_str(out_pos, "  -H, --dereference-args dereference only symlinks listed on the command line\n");
+    out_push_str(out_pos, "  -h, --human-readable  print sizes in human readable format (e.g., 1K 234M 2G)\n");
+    out_push_str(out_pos, "  -j, --threads=N       worker count (accepted for CLI compatibility)\n");
+    out_push_str(out_pos, "  -k                    like --block-size=1K\n");
+    out_push_str(out_pos, "  -L, --dereference     dereference all symbolic links\n");
+    out_push_str(out_pos, "  -l, --count-links     count sizes many times if hard linked\n");
+    out_push_str(out_pos, "  -m                    like --block-size=1M\n");
+    out_push_str(out_pos, "  -P, --no-dereference  don't follow any symbolic links (default)\n");
+    out_push_str(out_pos, "  -S, --separate-dirs   for directories do not include size of subdirectories\n");
+    out_push_str(out_pos, "      --si              like -h, but use powers of 1000 not 1024\n");
+    out_push_str(out_pos, "  -s, --summarize       display only a total for each argument\n");
+    out_push_str(out_pos, "  -x, --one-file-system skip directories on different file systems\n");
+    out_push_str(out_pos, "      --help            display this help and exit\n");
+    out_push_str(out_pos, "      --version         output version information and exit\n");
+    out_flush(out_pos);
+}
+
+local fn parse_u32_slice(buf: &Array<U8>, start: U32, out: &Array<U32>) -> Bool {
+    let len = buf.length;
+    if start >= len { return false; }
+    var acc = 0u32;
+    var i = start;
+    while i < len {
+        let b = buf[i];
+        if b < b'0' || b > b'9' { return false; }
+        let d = u32_from_u8(b - b'0');
+        if acc > 429496729u32 || (acc == 429496729u32 && d > 5u32) { return false; }
+        acc = acc * 10u32 + d;
+        i = i + 1u32;
+    }
+    out[0u32] = acc;
+    true
+}
+
+local fn parse_block_size_slice(buf: &Array<U8>, start: U32, out: &Array<U64>) -> Bool {
+    let len = buf.length;
+    if start >= len { return false; }
+    var i = start;
+    var num = 0u64;
+    var has_digits = false;
+    while i < len && buf[i] >= b'0' && buf[i] <= b'9' {
+        has_digits = true;
+        let d = u64_from_u32(u32_from_u8(buf[i] - b'0'));
+        if num > 1844674407370955161u64 { return false; }
+        num = num * 10u64 + d;
+        i = i + 1u32;
+    }
+    if !has_digits { num = 1u64; }
+    if num == 0u64 { return false; }
+    if i >= len {
+        out[0u32] = num;
+        return true;
+    }
+    // Parse optional unit suffix: K/k, M, G, T, P, E (+ optional B for 1000-based or iB for 1024-based)
+    let u0 = buf[i];
+    var exp = 0u32;
+    if u0 == b'K' || u0 == b'k' { exp = 1u32; }
+    else if u0 == b'M' || u0 == b'm' { exp = 2u32; }
+    else if u0 == b'G' || u0 == b'g' { exp = 3u32; }
+    else if u0 == b'T' || u0 == b't' { exp = 4u32; }
+    else if u0 == b'P' || u0 == b'p' { exp = 5u32; }
+    else if u0 == b'E' || u0 == b'e' { exp = 6u32; }
+    else { return false; }
+    i = i + 1u32;
+    var base = 1024u64;
+    if i < len {
+        if i + 1u32 == len && (buf[i] == b'B' || buf[i] == b'b') {
+            base = 1000u64;
+        } else if i + 2u32 == len && (buf[i] == b'i' || buf[i] == b'I') && (buf[i + 1u32] == b'B' || buf[i + 1u32] == b'b') {
+            base = 1024u64;
+        } else {
+            return false;
+        }
+    }
+    var mult = 1u64;
+    var e = 0u32;
+    while e < exp {
+        mult = mult * base;
+        e = e + 1u32;
+    }
+    if num > 18446744073709551615u64 / mult { return false; }
+    out[0u32] = num * mult;
+    true
+}
+
+local const OPT_APPARENT: U32 = 0u32
+local const OPT_BLOCK_SIZE: U32 = 1u32
+local const OPT_HUMAN: U32 = 2u32
+local const OPT_SI: U32 = 3u32
+local const OPT_SUMMARIZE: U32 = 4u32
+local const OPT_ALL: U32 = 5u32
+local const OPT_HAS_MAX_DEPTH: U32 = 6u32
+local const OPT_MAX_DEPTH: U32 = 7u32
+local const OPT_SEPARATE_DIRS: U32 = 8u32
+local const OPT_COUNT_LINKS: U32 = 9u32
+local const OPT_ONE_FS: U32 = 10u32
+local const OPT_DEREF_MODE: U32 = 11u32
+local const OPT_TOTAL: U32 = 12u32
+local const OPT_DELIM: U32 = 13u32
+
+// Returns: 0 = ok (advance by 1), 1 = ok (consumed next arg, advance by 2), 2 = clean exit (--help/--version), -1 = error
+local fn parse_long_opt(
+    arg: &Array<U8>,
+    ai: U32,
+    argc: U32,
+    opts: &Array<U64>,
+    out_pos: &Array<U32>
+) -> I32 {
+    let val_u32: Array<U32> = [0u32];
+    let val_u64: Array<U64> = [0u64];
+    let next_arg: Array<U8> = [];
+
+    if bytes_buf_eq_str(arg, "--help") {
+        print_help(out_pos);
+        return 2;
+    }
+    if bytes_buf_eq_str(arg, "--version") {
+        out_push_str(out_pos, "dwdu 0.1.0\n");
+        out_flush(out_pos);
+        return 2;
+    }
+    if bytes_buf_eq_str(arg, "--summarize") { opts[OPT_SUMMARIZE] = 1u64; return 0; }
+    if bytes_buf_eq_str(arg, "--bytes") {
+        opts[OPT_APPARENT] = 1u64;
+        opts[OPT_BLOCK_SIZE] = 1u64;
+        opts[OPT_HUMAN] = 0u64;
+        opts[OPT_SI] = 0u64;
+        return 0;
+    }
+    if bytes_buf_eq_str(arg, "--apparent-size") { opts[OPT_APPARENT] = 1u64; return 0; }
+    if bytes_buf_eq_str(arg, "--all") { opts[OPT_ALL] = 1u64; return 0; }
+    if bytes_buf_eq_str(arg, "--separate-dirs") { opts[OPT_SEPARATE_DIRS] = 1u64; return 0; }
+    if bytes_buf_eq_str(arg, "--total") { opts[OPT_TOTAL] = 1u64; return 0; }
+    if bytes_buf_eq_str(arg, "--count-links") { opts[OPT_COUNT_LINKS] = 1u64; return 0; }
+    if bytes_buf_eq_str(arg, "--one-file-system") { opts[OPT_ONE_FS] = 1u64; return 0; }
+    if bytes_buf_eq_str(arg, "--dereference") { opts[OPT_DEREF_MODE] = u64_from_u32(DEREF_ALL); return 0; }
+    if bytes_buf_eq_str(arg, "--dereference-args") { opts[OPT_DEREF_MODE] = u64_from_u32(DEREF_ARGS); return 0; }
+    if bytes_buf_eq_str(arg, "--no-dereference") { opts[OPT_DEREF_MODE] = u64_from_u32(DEREF_NONE); return 0; }
+    if bytes_buf_eq_str(arg, "--human-readable") { opts[OPT_HUMAN] = 1u64; opts[OPT_SI] = 0u64; return 0; }
+    if bytes_buf_eq_str(arg, "--si") { opts[OPT_HUMAN] = 1u64; opts[OPT_SI] = 1u64; return 0; }
+    if bytes_buf_eq_str(arg, "--null") { opts[OPT_DELIM] = 0u64; return 0; }
+
+    if bytes_buf_eq_str(arg, "--max-depth") {
+        if ai + 1u32 >= argc {
+            err_write_str("dwdu: option '--max-depth' requires an argument\n");
+            return -1;
+        }
+        let _ = args_get(ai + 1u32, &next_arg);
+        if !parse_u32_slice(&next_arg, 0u32, &val_u32) {
+            err_write_str("dwdu: invalid maximum depth '");
+            err_write_buf(&next_arg);
+            err_write_str("'\n");
+            return -1;
+        }
+        opts[OPT_HAS_MAX_DEPTH] = 1u64;
+        opts[OPT_MAX_DEPTH] = u64_from_u32(val_u32[0u32]);
+        return 1;
+    }
+    if bytes_buf_starts_with_str(arg, "--max-depth=") {
+        if !parse_u32_slice(arg, 12u32, &val_u32) {
+            err_write_str("dwdu: invalid maximum depth\n");
+            return -1;
+        }
+        opts[OPT_HAS_MAX_DEPTH] = 1u64;
+        opts[OPT_MAX_DEPTH] = u64_from_u32(val_u32[0u32]);
+        return 0;
+    }
+    if bytes_buf_eq_str(arg, "--block-size") {
+        if ai + 1u32 >= argc {
+            err_write_str("dwdu: option '--block-size' requires an argument\n");
+            return -1;
+        }
+        let _ = args_get(ai + 1u32, &next_arg);
+        if !parse_block_size_slice(&next_arg, 0u32, &val_u64) {
+            err_write_str("dwdu: invalid --block-size argument '");
+            err_write_buf(&next_arg);
+            err_write_str("'\n");
+            return -1;
+        }
+        opts[OPT_BLOCK_SIZE] = val_u64[0u32];
+        opts[OPT_HUMAN] = 0u64;
+        opts[OPT_SI] = 0u64;
+        return 1;
+    }
+    if bytes_buf_starts_with_str(arg, "--block-size=") {
+        if !parse_block_size_slice(arg, 13u32, &val_u64) {
+            err_write_str("dwdu: invalid --block-size argument\n");
+            return -1;
+        }
+        opts[OPT_BLOCK_SIZE] = val_u64[0u32];
+        opts[OPT_HUMAN] = 0u64;
+        opts[OPT_SI] = 0u64;
+        return 0;
+    }
+    if bytes_buf_eq_str(arg, "--threads") {
+        if ai + 1u32 >= argc {
+            err_write_str("dwdu: option '--threads' requires an argument\n");
+            return -1;
+        }
+        let _ = args_get(ai + 1u32, &next_arg);
+        if !parse_u32_slice(&next_arg, 0u32, &val_u32) {
+            err_write_str("dwdu: invalid --threads value\n");
+            return -1;
+        }
+        return 1;
+    }
+    if bytes_buf_starts_with_str(arg, "--threads=") {
+        if !parse_u32_slice(arg, 10u32, &val_u32) {
+            err_write_str("dwdu: invalid --threads value\n");
+            return -1;
+        }
+        return 0;
+    }
+    err_write_str("dwdu: unrecognized option '");
+    err_write_buf(arg);
+    err_write_str("'\n");
+    -1
+}
+
+// Returns: 0 = ok (advance by 1), 1 = ok (consumed next arg, advance by 2), -1 = error
+local fn parse_short_group(
+    arg: &Array<U8>,
+    ai: U32,
+    argc: U32,
+    opts: &Array<U64>
+) -> I32 {
+    let alen = arg.length;
+    let val_u32: Array<U32> = [0u32];
+    let val_u64: Array<U64> = [0u64];
+    let next_arg: Array<U8> = [];
+    var ci = 1u32;
+    while ci < alen {
+        let ch = arg[ci];
+        if ch == b's' {
+            opts[OPT_SUMMARIZE] = 1u64;
+        } else if ch == b'b' {
+            opts[OPT_APPARENT] = 1u64;
+            opts[OPT_BLOCK_SIZE] = 1u64;
+            opts[OPT_HUMAN] = 0u64;
+            opts[OPT_SI] = 0u64;
+        } else if ch == b'k' {
+            opts[OPT_BLOCK_SIZE] = 1024u64;
+            opts[OPT_HUMAN] = 0u64;
+            opts[OPT_SI] = 0u64;
+        } else if ch == b'm' {
+            opts[OPT_BLOCK_SIZE] = 1048576u64;
+            opts[OPT_HUMAN] = 0u64;
+            opts[OPT_SI] = 0u64;
+        } else if ch == b'h' {
+            opts[OPT_HUMAN] = 1u64;
+            opts[OPT_SI] = 0u64;
+        } else if ch == b'a' {
+            opts[OPT_ALL] = 1u64;
+        } else if ch == b'S' {
+            opts[OPT_SEPARATE_DIRS] = 1u64;
+        } else if ch == b'c' {
+            opts[OPT_TOTAL] = 1u64;
+        } else if ch == b'l' {
+            opts[OPT_COUNT_LINKS] = 1u64;
+        } else if ch == b'x' {
+            opts[OPT_ONE_FS] = 1u64;
+        } else if ch == b'L' {
+            opts[OPT_DEREF_MODE] = u64_from_u32(DEREF_ALL);
+        } else if ch == b'H' {
+            opts[OPT_DEREF_MODE] = u64_from_u32(DEREF_ARGS);
+        } else if ch == b'P' {
+            opts[OPT_DEREF_MODE] = u64_from_u32(DEREF_NONE);
+        } else if ch == b'0' {
+            opts[OPT_DELIM] = 0u64;
+        } else if ch == b'd' {
+            if ci + 1u32 < alen {
+                let vstart = if arg[ci + 1u32] == b'=' { ci + 2u32 } else { ci + 1u32 };
+                if !parse_u32_slice(arg, vstart, &val_u32) {
+                    err_write_str("dwdu: invalid maximum depth\n");
+                    return -1;
+                }
+                opts[OPT_HAS_MAX_DEPTH] = 1u64;
+                opts[OPT_MAX_DEPTH] = u64_from_u32(val_u32[0u32]);
+                return 0;
+            }
+            if ai + 1u32 >= argc {
+                err_write_str("dwdu: option requires an argument -- 'd'\n");
+                return -1;
+            }
+            let _ = args_get(ai + 1u32, &next_arg);
+            if !parse_u32_slice(&next_arg, 0u32, &val_u32) {
+                err_write_str("dwdu: invalid maximum depth '");
+                err_write_buf(&next_arg);
+                err_write_str("'\n");
+                return -1;
+            }
+            opts[OPT_HAS_MAX_DEPTH] = 1u64;
+            opts[OPT_MAX_DEPTH] = u64_from_u32(val_u32[0u32]);
+            return 1;
+        } else if ch == b'B' {
+            if ci + 1u32 < alen {
+                let vstart = if arg[ci + 1u32] == b'=' { ci + 2u32 } else { ci + 1u32 };
+                if !parse_block_size_slice(arg, vstart, &val_u64) {
+                    err_write_str("dwdu: invalid -B argument\n");
+                    return -1;
+                }
+                opts[OPT_BLOCK_SIZE] = val_u64[0u32];
+                opts[OPT_HUMAN] = 0u64;
+                opts[OPT_SI] = 0u64;
+                return 0;
+            }
+            if ai + 1u32 >= argc {
+                err_write_str("dwdu: option requires an argument -- 'B'\n");
+                return -1;
+            }
+            let _ = args_get(ai + 1u32, &next_arg);
+            if !parse_block_size_slice(&next_arg, 0u32, &val_u64) {
+                err_write_str("dwdu: invalid -B argument '");
+                err_write_buf(&next_arg);
+                err_write_str("'\n");
+                return -1;
+            }
+            opts[OPT_BLOCK_SIZE] = val_u64[0u32];
+            opts[OPT_HUMAN] = 0u64;
+            opts[OPT_SI] = 0u64;
+            return 1;
+        } else if ch == b'j' {
+            if ci + 1u32 < alen {
+                let vstart = if arg[ci + 1u32] == b'=' { ci + 2u32 } else { ci + 1u32 };
+                if !parse_u32_slice(arg, vstart, &val_u32) {
+                    err_write_str("dwdu: invalid -j value\n");
+                    return -1;
+                }
+                return 0;
+            }
+            if ai + 1u32 >= argc {
+                err_write_str("dwdu: option requires an argument -- 'j'\n");
+                return -1;
+            }
+            let _ = args_get(ai + 1u32, &next_arg);
+            if !parse_u32_slice(&next_arg, 0u32, &val_u32) {
+                err_write_str("dwdu: invalid -j value\n");
+                return -1;
+            }
+            return 1;
+        } else {
+            err_write_str("dwdu: invalid option -- '");
+            let bad: Array<U8> = [ch];
+            err_write_buf(&bad);
+            err_write_str("'\n");
+            return -1;
+        }
+        ci = ci + 1u32;
+    }
+    0
+}
+
+pub fn main() -> I32 {
+    let out_pos: Array<U32> = [0u32];
+    let argc = args_count();
+    let arg: Array<U8> = [];
+
+    // [apparent, block_size, human, si, summarize, all, has_max_depth, max_depth,
+    //  separate_dirs, count_links, one_fs, deref_mode, total, delim]
+    let opts: Array<U64> = [
+        0u64, 1024u64, 0u64, 0u64, 0u64, 0u64, 0u64, u64_from_u32(NO_DEPTH_LIMIT),
+        0u64, 0u64, 0u64, u64_from_u32(DEREF_NONE), 0u64, u64_from_u32(u32_from_u8(b'\n'))
+    ];
+
+    let paths_data: Array<U8> = [];
+    let path_starts: Array<U32> = [];
+    let path_lens: Array<U32> = [];
+
+    var end_opts = false;
+    var ai = 1u32;
+    while ai < argc {
+        let _ = du_bytes_truncate(&arg, 0u32);
+        if !args_get(ai, &arg) {
+            ai = ai + 1u32;
+            continue;
+        }
+        let alen = arg.length;
+        if end_opts || alen < 2u32 || arg[0u32] != b'-' {
+            let ps = paths_data.length;
+            let _ = bytes_append_buf(&paths_data, &arg);
+            path_starts.push(ps);
+            path_lens.push(alen);
+            ai = ai + 1u32;
+            continue;
+        }
+        if alen == 2u32 && arg[1u32] == b'-' {
+            end_opts = true;
+            ai = ai + 1u32;
+            continue;
+        }
+        if arg[1u32] == b'-' {
+            let rc = parse_long_opt(&arg, ai, argc, &opts, &out_pos);
+            if rc == 2 { return 0; }
+            if rc < 0 { return 1; }
+            ai = ai + 1u32 + (if rc == 1 { 1u32 } else { 0u32 });
+            continue;
+        }
+        let rc = parse_short_group(&arg, ai, argc, &opts);
+        if rc < 0 { return 1; }
+        ai = ai + 1u32 + (if rc == 1 { 1u32 } else { 0u32 });
+    }
+
+    let opt_apparent = opts[OPT_APPARENT] != 0u64;
+    let opt_block_size = opts[OPT_BLOCK_SIZE];
+    let opt_human = opts[OPT_HUMAN] != 0u64;
+    let opt_si = opts[OPT_SI] != 0u64;
+    let opt_summarize = opts[OPT_SUMMARIZE] != 0u64;
+    let opt_all = opts[OPT_ALL] != 0u64;
+    let opt_has_max_depth = opts[OPT_HAS_MAX_DEPTH] != 0u64;
+    var opt_max_depth = u32_low(opts[OPT_MAX_DEPTH]);
+    let opt_separate_dirs = opts[OPT_SEPARATE_DIRS] != 0u64;
+    let opt_count_links = opts[OPT_COUNT_LINKS] != 0u64;
+    let opt_one_fs = opts[OPT_ONE_FS] != 0u64;
+    let opt_deref_mode = u32_low(opts[OPT_DEREF_MODE]);
+    let opt_total = opts[OPT_TOTAL] != 0u64;
+    let opt_delim = u8_from_u32_trunc(u32_low(opts[OPT_DELIM]));
+
+    // GNU du flag conflict checks
+    if opt_summarize && opt_all {
+        err_write_str("dwdu: cannot both summarize and show all entries\n");
+        return 1;
+    }
+    if opt_summarize && opt_has_max_depth {
+        err_write_str("dwdu: warning: summarizing conflicts with --max-depth\n");
+        return 1;
+    }
+    if opt_summarize {
+        opt_max_depth = 0u32;
+    }
+
+    // Default operand is "."
+    if path_starts.length == 0u32 {
+        paths_data.push(b'.');
+        path_starts.push(0u32);
+        path_lens.push(1u32);
+    }
+
+    // Publish W^X Linux syscall stubs (1 4KiB page: reserve -> commit RW -> write -> publish RX)
+    let stub_page = du_os_reserve(4096u64, true);
+    if stub_page == 0usize || !du_os_commit(stub_page, 4096u64, true) {
+        err_write_str("dwdu: failed to initialize syscall page\n");
+        return 1;
+    }
+    write_linux_stubs(stub_page);
+    if !du_os_publish(stub_page, 4096u64) {
+        let _ = du_os_release(stub_page, 4096u64);
+        err_write_str("dwdu: failed to publish syscall page\n");
+        return 1;
+    }
+
+    let cfg = DuCfg::{
+        apparent: opt_apparent
+        block_size: opt_block_size
+        human: opt_human
+        si: opt_si
+        summarize: opt_summarize
+        all: opt_all
+        max_depth: opt_max_depth
+        separate_dirs: opt_separate_dirs
+        count_links: opt_count_links
+        one_fs: opt_one_fs
+        deref_mode: opt_deref_mode
+        delim: opt_delim
+    };
+
+    let sub_arena_init_arr: Array<U64> = [];
+    sub_arena_init(&sub_arena_init_arr);
+    let st = WalkState::{
+        stub_page: stub_page
+        hl_slots: []
+        hl_meta: [0u32, 0u32]
+        sub_arena: sub_arena_init_arr
+        out_pos: out_pos
+        totals: [0u64, 0u64]
+    };
+
+    let cur_root: Array<U8> = [];
+    let n_paths = path_starts.length;
+    var pi = 0u32;
+    while pi < n_paths {
+        let _ = du_bytes_truncate(&cur_root, 0u32);
+        let ps = path_starts[pi];
+        let _ = bytes_slice_append(&cur_root, &paths_data, ps, ps + path_lens[pi]);
+        walk_root_linux(&cur_root, &cfg, &st);
+        pi = pi + 1u32;
+    }
+
+    if opt_total {
+        emit_size_value(&st.out_pos, st.totals[0u32], &cfg);
+        out_push_byte(&st.out_pos, b'\t');
+        out_push_str(&st.out_pos, "total");
+        out_push_byte(&st.out_pos, opt_delim);
+    }
+
+    out_flush(&st.out_pos);
+    sub_arena_free(&st.sub_arena);
+    let _ = du_os_release(stub_page, 4096u64);
+    if st.totals[1u32] != 0u64 { 1 } else { 0 }
+}
