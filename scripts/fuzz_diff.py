@@ -44,14 +44,18 @@ class BuildConfig:
     target: str
     opt: str
     clobber: bool
+    os_name: str = "linux"
+    extra_flags: tuple[str, ...] = ()
+    compile_only: bool = False
 
     def compiler_flags(self) -> tuple[str, ...]:
         flags = [f"--target={self.target}"]
         if self.target != "wasm32-wasi":
-            flags.append("--os=linux")
+            flags.append(f"--os={self.os_name}")
         flags.extend((f"--opt={self.opt}", "--verify-ir", "--verify-after-each-pass"))
         if self.clobber:
             flags.append("--verify-clobber")
+        flags.extend(self.extra_flags)
         return tuple(flags)
 
 
@@ -229,15 +233,40 @@ def build_configs(active_targets: list[str]) -> list[BuildConfig]:
     configs: list[BuildConfig] = []
     for target in active_targets:
         if target == "x86_64":
-            # Exercise debug+clobber, full production release (x86-64-v3 peepholes), AND release+clobber.
+            # Exercise debug+clobber, full production release (x86-64-v3 peepholes + pass TV),
+            # release+clobber, AND Win64 ABI clobber verification (compile-only).
             configs.append(BuildConfig("x86_64-debug", "x86_64", "debug", True))
-            configs.append(BuildConfig("x86_64-release", "x86_64", "release", False))
+            configs.append(BuildConfig("x86_64-release", "x86_64", "release", False, extra_flags=("--validate-passes",)))
             configs.append(BuildConfig("x86_64-release-clobber", "x86_64", "release", True))
+            configs.append(
+                BuildConfig(
+                    "x86_64-win64-clobber",
+                    "x86_64",
+                    "release",
+                    True,
+                    os_name="windows",
+                    extra_flags=("--debug-info=line",),
+                    compile_only=True,
+                )
+            )
         elif target == "wasm32-wasi":
             configs.append(BuildConfig("wasm32-wasi-debug", "wasm32-wasi", "debug", False))
             configs.append(BuildConfig("wasm32-wasi-release", "wasm32-wasi", "release", False))
+        elif target == "riscv64":
+            configs.append(BuildConfig("riscv64-debug", "riscv64", "debug", True))
+            configs.append(BuildConfig("riscv64-release", "riscv64", "release", True))
+            configs.append(
+                BuildConfig(
+                    "riscv64-rvv-clobber",
+                    "riscv64",
+                    "release",
+                    True,
+                    extra_flags=("--rvv",),
+                    compile_only=True,
+                )
+            )
         else:
-            # On aarch64 and riscv64, --verify-clobber verifies register clobbers with byte-identical output.
+            # On aarch64, --verify-clobber verifies register clobbers with byte-identical output.
             configs.append(BuildConfig(f"{target}-debug", target, "debug", True))
             configs.append(BuildConfig(f"{target}-release", target, "release", True))
     return configs
@@ -306,12 +335,20 @@ def run_one_config(
         return RunResult(cfg, "timeout", -1, out, err, f"compile timed out after {args.timeout}s")
     err_text = err.decode("utf-8", "replace")
     if rc != 0:
-        layer = "compiler/verifier" if "IR verification failed" in err_text else (
-            "compiler/clobber" if "register clobber detected" in err_text else "compiler"
+        layer = (
+            "compiler/pass-tv"
+            if "pass translation validation failed" in err_text
+            else (
+                "compiler/verifier"
+                if "IR verification failed" in err_text
+                else ("compiler/clobber" if "register clobber detected" in err_text else "compiler")
+            )
         )
         return RunResult(cfg, "compile", rc, b"", err, f"{layer} failed (rc={rc})")
     if not _only_wide_param_warnings(err_text):
         return RunResult(cfg, "compile", rc, b"", err, "unexpected compiler stderr diagnostic")
+    if cfg.compile_only:
+        return RunResult(cfg, "ok", 0, b"", b"", "compile-only ok")
     obj_path.write_bytes(out)
 
     if cfg.target == "wasm32-wasi":
@@ -409,8 +446,9 @@ def run_seed(
             return False, seed, f"{r.config.name}: {r.detail}", src_bytes, results
 
     expected_trap = args.allow_traps and (seed % 10 == 9)
-    ref = results[0]
-    for other in results[1:]:
+    exec_results = [r for r in results if not r.config.compile_only]
+    ref = exec_results[0]
+    for other in exec_results[1:]:
         if (
             other.returncode != ref.returncode
             or other.stdout != ref.stdout
