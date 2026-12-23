@@ -671,8 +671,11 @@ fn pind_refine_for_row(tape: Words, start_row: U32, target_row: U32, abs_buf: Wo
 }
 
 // Return `true` iff some single-predecessor dominating `OP_BRANCH` on the forward dominator chain
-// to `target_row` has a `TY_BOOL` condition provably opposite to its taken edge in `abs_buf`.
-fn pind_anchor_is_unreachable(tape: Words, start_row: U32, target_row: U32, abs_buf: Words) -> Bool {
+// to `target_row` has a `TY_BOOL` condition provably opposite to its taken edge in `abs_buf`,
+// using a precomputed `cfg` table from `pind_build_cfg_preds`.
+fn pind_anchor_is_unreachable_cfg(tape: Words, cfg: Words, bounds: U64, abs_buf: Words) -> Bool {
+    let start_row = u32_low(bounds);
+    let target_row = u32_high(bounds);
     if target_row < start_row || target_row > tape.length { return false; }
     let cfg_row = if target_row < tape.length {
         target_row
@@ -682,8 +685,6 @@ fn pind_anchor_is_unreachable(tape: Words, start_row: U32, target_row: U32, abs_
         0u32
     };
     if cfg_row < start_row || cfg_row >= tape.length { return false; }
-    let cfg: Array<U32> = [];
-    pind_build_cfg_preds(tape, &cfg);
     if cfg.length < PIND_CFG_STRIDE || cfg[0] != 0u32 { return false; }
     let blk0 = cfg[pabs_row_idx(cfg_row) * PIND_CFG_STRIDE + 6];
     let blk = if blk0 >= start_row { blk0 } else { 0u32 };
@@ -724,6 +725,16 @@ fn pind_anchor_is_unreachable(tape: Words, start_row: U32, target_row: U32, abs_
         break;
     }
     false
+}
+
+// Return `true` iff some single-predecessor dominating `OP_BRANCH` on the forward dominator chain
+// to `target_row` has a `TY_BOOL` condition provably opposite to its taken edge in `abs_buf`.
+fn pind_anchor_is_unreachable(tape: Words, start_row: U32, target_row: U32, abs_buf: Words) -> Bool {
+    if target_row < start_row || target_row > tape.length { return false; }
+    prove target_row >= start_row && target_row <= tape.length
+    let cfg: Array<U32> = [];
+    pind_build_cfg_preds(tape, &cfg);
+    pind_anchor_is_unreachable_cfg(tape, &cfg, u32_pair(start_row, target_row), abs_buf)
 }
 
 // Copy Words slice `src` into `dst`.
@@ -1281,17 +1292,26 @@ local fn pind_check_measure_arm(
     false
 }
 
-// Verify a single `POB_INVARIANT` record anchored at `hdr`.
+struct PindCtx {
+    abs_buf: Words;
+    rels: Words;
+    param_rows: Words;
+    cfg: Words;
+}
+
+// Verify a single `POB_INVARIANT` record anchored at `hdr` using a shared per-function `cfg`.
 // Returns PVERDICT_PROVEN / PVERDICT_REFUTED / PVERDICT_UNDECIDED.
-fn pind_verify_invariant(
+fn pind_verify_invariant_cfg(
     tape: Words,
     pside: Words,
     rec: U32,
-    abs_buf: Words,
-    rels: Words,
-    param_rows: Words
+    ctx: PindCtx
 ) -> U32 {
     returns(v => v <= PVERDICT_REFUTED)
+    let abs_buf = ctx.abs_buf;
+    let rels = ctx.rels;
+    let param_rows = ctx.param_rows;
+    let cfg = ctx.cfg;
     let hdr = pside[rec];
     if hdr < TAPE_FIRST_ROW || hdr >= tape.length || tape[hdr] != OP_BLOCK {
         return PVERDICT_UNDECIDED;
@@ -1304,6 +1324,8 @@ fn pind_verify_invariant(
     let ob: Array<U32> = [0, 0, 0, 0];
     let b_abs: Array<U32> = [];
     let b_rels: Array<U32> = [];
+    let dirty: Array<U32> = [];
+    if cfg.length == 0u32 { pind_build_cfg_preds(tape, cfg); }
 
     // 1. Base case: verify invariant on EVERY preheader OP_EDGE targeting `hdr`
     var saw_preheader = false;
@@ -1311,14 +1333,22 @@ fn pind_verify_invariant(
     while row < hdr {
         if tape[row] == OP_EDGE && tape[row + 2] == hdr {
             saw_preheader = true;
-            pind_copy_words(&b_abs, abs_buf);
-            pind_copy_words(&b_rels, rels);
-            pind_purge_mutated_len_rels(tape, TAPE_FIRST_ROW, row, &b_rels, 0u32);
-            pind_refine_for_row(tape, TAPE_FIRST_ROW, row, &b_abs, &b_rels);
-            pabs_propagate_range(tape, &b_abs, &b_rels, TAPE_FIRST_ROW, row);
             if !pind_stage_edge_moves(tape, row, &phis, &srcs) { return PVERDICT_UNDECIDED; }
+            // Fast O(1) base check: test global `abs_buf` + committed edge moves before full-prefix propagation.
+            pind_copy_words(&b_abs, abs_buf);
+            reset_words(&b_rels, 0u32);
             pind_commit_edge_moves(tape, &phis, &srcs, &b_abs, &b_rels);
-            let bv = pabs_eval_mini(pside, rec, &b_abs, &b_rels, param_rows, &ob);
+            var bv = pabs_eval_mini(pside, rec, &b_abs, &b_rels, param_rows, &ob);
+            if bv != PVERDICT_PROVEN {
+                pind_copy_words(&b_abs, abs_buf);
+                pind_copy_words(&b_rels, rels);
+                pind_purge_mutated_len_rels(tape, TAPE_FIRST_ROW, row, &b_rels, 0u32);
+                reset_words(&dirty, 0u32);
+                pind_refine_for_row_cfg(tape, cfg, u32_pair(TAPE_FIRST_ROW, row), &b_abs, &b_rels, &dirty);
+                pabs_propagate_range(tape, &b_abs, &b_rels, TAPE_FIRST_ROW, row);
+                pind_commit_edge_moves(tape, &phis, &srcs, &b_abs, &b_rels);
+                bv = pabs_eval_mini(pside, rec, &b_abs, &b_rels, param_rows, &ob);
+            }
             if bv != PVERDICT_PROVEN { return bv; }
         }
         row = row + TAPE_STRIDE;
@@ -1351,7 +1381,8 @@ fn pind_verify_invariant(
             pind_copy_words(&b_abs, &step_abs);
             pind_copy_words(&b_rels, &step_rels);
             pind_purge_mutated_len_rels(tape, hdr, lb, &b_rels, 0u32);
-            pind_refine_for_row(tape, hdr, row, &b_abs, &b_rels);
+            reset_words(&dirty, 0u32);
+            pind_refine_for_row_cfg(tape, cfg, u32_pair(hdr, row), &b_abs, &b_rels, &dirty);
             pabs_propagate_range(tape, &b_abs, &b_rels, hdr, row);
             pind_purge_mutated_len_rels(tape, hdr, lb, &b_rels, 0u32);
             if !pind_stage_edge_moves(tape, row, &phis, &srcs) { return PVERDICT_UNDECIDED; }
@@ -1374,7 +1405,8 @@ fn pind_verify_invariant(
                         pind_copy_words(&b_abs, &step_abs);
                         pind_copy_words(&b_rels, &step_rels);
                         pind_purge_mutated_len_rels(tape, hdr, lb, &b_rels, 0u32);
-                        pind_refine_for_row(tape, hdr, e_in, &b_abs, &b_rels);
+                        reset_words(&dirty, 0u32);
+                        pind_refine_for_row_cfg(tape, cfg, u32_pair(hdr, e_in), &b_abs, &b_rels, &dirty);
                         pabs_propagate_range(tape, &b_abs, &b_rels, hdr, e_in);
                         pind_purge_mutated_len_rels(tape, hdr, lb, &b_rels, 0u32);
                         pind_commit_edge_moves(tape, &phis, &arm_srcs, &b_abs, &b_rels);
@@ -1393,6 +1425,22 @@ fn pind_verify_invariant(
     }
     if !saw_backedge { return PVERDICT_UNDECIDED; }
     PVERDICT_PROVEN
+}
+
+// Verify a single `POB_INVARIANT` record anchored at `hdr`.
+// Returns PVERDICT_PROVEN / PVERDICT_REFUTED / PVERDICT_UNDECIDED.
+fn pind_verify_invariant(
+    tape: Words,
+    pside: Words,
+    rec: U32,
+    abs_buf: Words,
+    rels: Words,
+    param_rows: Words
+) -> U32 {
+    returns(v => v <= PVERDICT_REFUTED)
+    let cfg: Array<U32> = [];
+    let ctx = PindCtx::{ abs_buf: abs_buf; rels: rels; param_rows: param_rows; cfg: &cfg; };
+    pind_verify_invariant_cfg(tape, pside, rec, ctx)
 }
 
 // Helper: recognize whether a `decreases` mini-tape is:
@@ -1495,16 +1543,18 @@ local fn pind_rel_lt_eq(rels: Words, lo: U32, hi: U32) -> Bool {
     false
 }
 
-// Verify a `POB_DECREASES` record on a loop header `hdr` (strict decrease on every backedge).
-fn pind_verify_loop_decreases(
+// Verify a `POB_DECREASES` record on a loop header `hdr` using a shared per-function `cfg`.
+fn pind_verify_loop_decreases_cfg(
     tape: Words,
     pside: Words,
     rec: U32,
-    abs_buf: Words,
-    rels: Words,
-    param_rows: Words
+    ctx: PindCtx
 ) -> U32 {
-    returns(v => v == PVERDICT_PROVEN || v == PVERDICT_UNDECIDED)
+    returns(v => v <= PVERDICT_UNDECIDED)
+    let abs_buf = ctx.abs_buf;
+    let rels = ctx.rels;
+    let param_rows = ctx.param_rows;
+    let cfg = ctx.cfg;
     let hdr = pside[rec];
     let lb = pind_find_loop_end(tape, hdr);
     if lb == 0 { return PVERDICT_UNDECIDED; }
@@ -1532,6 +1582,8 @@ fn pind_verify_loop_decreases(
     let be_rels: Array<U32> = [];
     let post_abs: Array<U32> = [];
     let post_rels: Array<U32> = [];
+    let dirty: Array<U32> = [];
+    if cfg.length == 0u32 { pind_build_cfg_preds(tape, cfg); }
     var saw_backedge = false;
     var row = hdr + TAPE_STRIDE;
     while row <= lb {
@@ -1540,7 +1592,8 @@ fn pind_verify_loop_decreases(
             pind_copy_words(&be_abs, &step_abs);
             pind_copy_words(&be_rels, &step_rels);
             pind_purge_mutated_len_rels(tape, hdr, lb, &be_rels, 0u32);
-            pind_refine_for_row(tape, hdr, row, &be_abs, &be_rels);
+            reset_words(&dirty, 0u32);
+            pind_refine_for_row_cfg(tape, cfg, u32_pair(hdr, row), &be_abs, &be_rels, &dirty);
             pabs_propagate_range(tape, &be_abs, &be_rels, hdr, row);
             pind_purge_mutated_len_rels(tape, hdr, lb, &be_rels, 0u32);
             if !pind_stage_edge_moves(tape, row, &phis, &srcs) { return PVERDICT_UNDECIDED; }
@@ -1563,7 +1616,8 @@ fn pind_verify_loop_decreases(
                         pind_copy_words(&be_abs, &step_abs);
                         pind_copy_words(&be_rels, &step_rels);
                         pind_purge_mutated_len_rels(tape, hdr, lb, &be_rels, 0u32);
-                        pind_refine_for_row(tape, hdr, e_in, &be_abs, &be_rels);
+                        reset_words(&dirty, 0u32);
+                        pind_refine_for_row_cfg(tape, cfg, u32_pair(hdr, e_in), &be_abs, &be_rels, &dirty);
                         pabs_propagate_range(tape, &be_abs, &be_rels, hdr, e_in);
                         pind_purge_mutated_len_rels(tape, hdr, lb, &be_rels, 0u32);
                         if !pind_check_measure_arm(tape, &minfo, &phis, &arm_srcs, &be_abs, &be_rels) {
@@ -1581,6 +1635,21 @@ fn pind_verify_loop_decreases(
     }
     if !saw_backedge { return PVERDICT_UNDECIDED; }
     PVERDICT_PROVEN
+}
+
+// Verify a `POB_DECREASES` record on a loop header `hdr` (strict decrease on every backedge).
+fn pind_verify_loop_decreases(
+    tape: Words,
+    pside: Words,
+    rec: U32,
+    abs_buf: Words,
+    rels: Words,
+    param_rows: Words
+) -> U32 {
+    returns(v => v <= PVERDICT_UNDECIDED)
+    let cfg: Array<U32> = [];
+    let ctx = PindCtx::{ abs_buf: abs_buf; rels: rels; param_rows: param_rows; cfg: &cfg; };
+    pind_verify_loop_decreases_cfg(tape, pside, rec, ctx)
 }
 
 // Extract call argument SSA rows from an `OP_CALL` into `out_args` (forward parameter order).
@@ -2590,6 +2659,8 @@ fn pind_verify_recur_decreases(
     let bfs_q: Array<U32> = [];
     let edges: Array<U32> = [];
     let call_info: Array<U32> = [];
+    let cfg: Array<U32> = [];
+    let dirty: Array<U32> = [];
     var bi = 0u32;
     var row = TAPE_FIRST_ROW;
     while row < tape.length {
@@ -2694,7 +2765,9 @@ fn pind_verify_recur_decreases(
                 pind_copy_words(&c_abs, abs_buf);
                 pind_copy_words(&c_rels, rels);
                 pind_purge_mutated_len_rels(tape, TAPE_FIRST_ROW, row, &c_rels, 0u32);
-                pind_refine_for_row(tape, TAPE_FIRST_ROW, row, &c_abs, &c_rels);
+                if cfg.length == 0u32 { pind_build_cfg_preds(tape, &cfg); }
+                reset_words(&dirty, 0u32);
+                pind_refine_for_row_cfg(tape, &cfg, u32_pair(TAPE_FIRST_ROW, row), &c_abs, &c_rels, &dirty);
                 pabs_propagate_range(tape, &c_abs, &c_rels, TAPE_FIRST_ROW, row);
                 pind_purge_mutated_len_rels(tape, TAPE_FIRST_ROW, row, &c_rels, 0u32);
                 pind_extract_call_args(tape, row, &args);
