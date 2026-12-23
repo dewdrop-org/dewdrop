@@ -38,7 +38,9 @@ fn mem2reg_same_int_family(a: U32, b: U32, is64: Bool) -> Bool {
 
 fn mem2reg_load_ok(flags: U32, ty: U32, is64: Bool) -> U32 {
     returns(w => w <= 32u32)
-    if (flags & 0x01E0u32) != 0u32 { return 0u32; }
+    // Reject volatile (0x20), span (0x80), rt_mem (0x100); allow unaligned (0x40)
+    // since promoted SSA values live in registers with no alignment requirement.
+    if (flags & 0x01A0u32) != 0u32 { return 0u32; }
     let w = flags & 15u32;
     let sgn = (flags & 16u32) != 0u32;
     if w == 0u32 && !sgn && vector_type(ty) { return mem2reg_type_bytes(ty, is64); }
@@ -51,7 +53,9 @@ fn mem2reg_load_ok(flags: U32, ty: U32, is64: Bool) -> U32 {
 
 fn mem2reg_store_ok(flags: U32, val_row: U32, tape: Words, is64: Bool) -> U32 {
     returns(w => w <= 32u32)
-    let w = flags;
+    // Reject signed (0x10), volatile (0x20), span (0x80), rt_mem (0x100); allow unaligned (0x40).
+    if (flags & 0x01B0u32) != 0u32 { return 0u32; }
+    let w = flags & 15u32;
     if val_row < TAPE_FIRST_ROW || val_row >= tape.length { return 0u32; }
     let vty = tape[val_row + 6];
     if w == 0u32 && vector_type(vty) { return mem2reg_type_bytes(vty, is64); }
@@ -353,7 +357,7 @@ fn native_promote_allocas(tape: Words, module: Words, result_in: U32, dbg: Words
                     // C `int ch = s[i]`: a 4-byte store of a 1/2-byte integer load
                     // (the frontend widens by rebrand). The loaded register already
                     // holds the extended 32-bit value, so promote with the int type.
-                    if w == 0u32 && smf == 4u32 && val >= TAPE_FIRST_ROW && val < end &&
+                    if w == 0u32 && (smf & (U32_MAX ^ 64u32)) == 4u32 && val >= TAPE_FIRST_ROW && val < end &&
                         tape[val] == OP_MEM_LOAD && (sty == TY_I8 || sty == TY_U8 || sty == TY_I16 || sty == TY_U16) {
                         w = 4u32;
                         sty = if sty == TY_I8 || sty == TY_I16 { TY_I32 } else { TY_U32 };
@@ -2700,6 +2704,98 @@ fn m2r_restore_branch_snap(
     n_copy * 6u32
 }
 
+// Bounded structural equivalence for pure address expressions across basic blocks
+// so recomputed `arr + idx * scale` addresses in single-pred branch arms match dominating loads.
+fn m2r_same_leaf(tape: Words, a_in: U32, b_in: U32) -> Bool {
+    returns(ok => a_in != b_in || ok)
+    if a_in == b_in { return true; }
+    let tlen = tape.length;
+    let a = unalias(tape, a_in);
+    let b = unalias(tape, b_in);
+    if a == b { return true; }
+    if a < TAPE_FIRST_ROW || a >= tlen || b < TAPE_FIRST_ROW || b >= tlen { return false; }
+    let opa = tape[a];
+    if opa != tape[b] || tape[a + 6] != tape[b + 6] { return false; }
+    if opa == OP_CONST { return constant_bits_at(tape, a) == constant_bits_at(tape, b); }
+    if opa == OP_ADDR_STATIC { return tape[a + 1] == tape[b + 1]; }
+    false
+}
+
+fn m2r_same_addr_d1(tape: Words, a_in: U32, b_in: U32) -> Bool {
+    returns(ok => a_in != b_in || ok)
+    if a_in == b_in { return true; }
+    if m2r_same_leaf(tape, a_in, b_in) { return true; }
+    let tlen = tape.length;
+    let a = unalias(tape, a_in);
+    let b = unalias(tape, b_in);
+    if a < TAPE_FIRST_ROW || a >= tlen || b < TAPE_FIRST_ROW || b >= tlen { return false; }
+    let opa = tape[a];
+    if opa != tape[b] || tape[a + 6] != tape[b + 6] { return false; }
+    if opa == OP_REBRAND || opa == OP_I64_EXTEND_I32_S || opa == OP_I64_EXTEND_I32_U {
+        return m2r_same_leaf(tape, tape[a + 1], tape[b + 1]);
+    }
+    if opa == OP_I64_ADD || opa == OP_I64_MUL || opa == OP_I32_ADD || opa == OP_I32_MUL {
+        let al = tape[a + 1]; let ar = tape[a + 2];
+        let bl = tape[b + 1]; let br = tape[b + 2];
+        return (m2r_same_leaf(tape, al, bl) && m2r_same_leaf(tape, ar, br)) ||
+            (m2r_same_leaf(tape, al, br) && m2r_same_leaf(tape, ar, bl));
+    }
+    if opa == OP_I64_SUB || opa == OP_I64_SHL || opa == OP_I32_SUB || opa == OP_I32_SHL {
+        return m2r_same_leaf(tape, tape[a + 1], tape[b + 1]) && m2r_same_leaf(tape, tape[a + 2], tape[b + 2]);
+    }
+    false
+}
+
+fn m2r_same_addr_d2(tape: Words, a_in: U32, b_in: U32) -> Bool {
+    returns(ok => a_in != b_in || ok)
+    if a_in == b_in { return true; }
+    if m2r_same_addr_d1(tape, a_in, b_in) { return true; }
+    let tlen = tape.length;
+    let a = unalias(tape, a_in);
+    let b = unalias(tape, b_in);
+    if a < TAPE_FIRST_ROW || a >= tlen || b < TAPE_FIRST_ROW || b >= tlen { return false; }
+    let opa = tape[a];
+    if opa != tape[b] || tape[a + 6] != tape[b + 6] { return false; }
+    if opa == OP_REBRAND || opa == OP_I64_EXTEND_I32_S || opa == OP_I64_EXTEND_I32_U {
+        return m2r_same_addr_d1(tape, tape[a + 1], tape[b + 1]);
+    }
+    if opa == OP_I64_ADD || opa == OP_I64_MUL || opa == OP_I32_ADD || opa == OP_I32_MUL {
+        let al = tape[a + 1]; let ar = tape[a + 2];
+        let bl = tape[b + 1]; let br = tape[b + 2];
+        return (m2r_same_addr_d1(tape, al, bl) && m2r_same_addr_d1(tape, ar, br)) ||
+            (m2r_same_addr_d1(tape, al, br) && m2r_same_addr_d1(tape, ar, bl));
+    }
+    if opa == OP_I64_SUB || opa == OP_I64_SHL || opa == OP_I32_SUB || opa == OP_I32_SHL {
+        return m2r_same_addr_d1(tape, tape[a + 1], tape[b + 1]) && m2r_same_addr_d1(tape, tape[a + 2], tape[b + 2]);
+    }
+    false
+}
+
+fn m2r_same_base(tape: Words, a_in: U32, b_in: U32) -> Bool {
+    returns(ok => a_in != b_in || ok)
+    if a_in == b_in { return true; }
+    if m2r_same_addr_d2(tape, a_in, b_in) { return true; }
+    let tlen = tape.length;
+    let a = unalias(tape, a_in);
+    let b = unalias(tape, b_in);
+    if a < TAPE_FIRST_ROW || a >= tlen || b < TAPE_FIRST_ROW || b >= tlen { return false; }
+    let opa = tape[a];
+    if opa != tape[b] || tape[a + 6] != tape[b + 6] { return false; }
+    if opa == OP_REBRAND || opa == OP_I64_EXTEND_I32_S || opa == OP_I64_EXTEND_I32_U {
+        return m2r_same_addr_d2(tape, tape[a + 1], tape[b + 1]);
+    }
+    if opa == OP_I64_ADD || opa == OP_I64_MUL || opa == OP_I32_ADD || opa == OP_I32_MUL {
+        let al = tape[a + 1]; let ar = tape[a + 2];
+        let bl = tape[b + 1]; let br = tape[b + 2];
+        return (m2r_same_addr_d2(tape, al, bl) && m2r_same_addr_d2(tape, ar, br)) ||
+            (m2r_same_addr_d2(tape, al, br) && m2r_same_addr_d2(tape, ar, bl));
+    }
+    if opa == OP_I64_SUB || opa == OP_I64_SHL || opa == OP_I32_SUB || opa == OP_I32_SHL {
+        return m2r_same_addr_d2(tape, tape[a + 1], tape[b + 1]) && m2r_same_addr_d2(tape, tape[a + 2], tape[b + 2]);
+    }
+    false
+}
+
 // Sound basic-block & single-predecessor dominating-branch OP_MEM_LOAD/OP_MEM_STORE
 // store-to-load forwarding, load CSE, and intra-block dead-store elimination.
 fn native_mem_local_opt(tape: Words, result_in: U32) -> U32 {
@@ -2750,7 +2846,8 @@ fn native_mem_local_opt(tape: Words, result_in: U32) -> U32 {
             var hit_val = 0u32;
             var ti = 0u32;
             while ti < tab_len {
-                if tab[ti + 5] != 0u32 && tab[ti + 3] != 0u32 && tab[ti] == base && tab[ti + 1] == off && (tab[ti + 2] & mkey_mask) == mkey {
+                if tab[ti + 5] != 0u32 && tab[ti + 3] != 0u32 && tab[ti + 1] == off && (tab[ti + 2] & mkey_mask) == mkey &&
+                    (tab[ti] == base || m2r_same_base(tape, tab[ti], base)) {
                     let cand = unalias(tape, tab[ti + 3]);
                     if cand >= TAPE_FIRST_ROW && cand < end && tape[cand + 6] == lty {
                         hit_val = cand;
@@ -2825,7 +2922,8 @@ fn native_mem_local_opt(tape: Words, result_in: U32) -> U32 {
             var ti = 0u32;
             while ti < tab_len {
                 if tab[ti + 5] != 0u32 {
-                    if tab[ti] == base && tab[ti + 1] == off && (tab[ti + 2] & mkey_mask) == mkey {
+                    if tab[ti + 1] == off && (tab[ti + 2] & mkey_mask) == mkey &&
+                        (tab[ti] == base || m2r_same_base(tape, tab[ti], base)) {
                         let prev_st = tab[ti + 4];
                         if prev_st != 0u32 {
                             m2r_tombstone_row(tape, prev_st);
