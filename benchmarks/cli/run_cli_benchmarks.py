@@ -501,17 +501,17 @@ def hash_output(data: bytes, sort_lines: bool) -> str:
 
 def run_once(argv: list[str], env: dict[str, str], pin_prefix: list[str], measure: Path | None) -> tuple[int, float, int | None]:
     if measure:
-        cmd = [*pin_prefix, str(measure), "--", *argv]
+        cmd = [*pin_prefix, str(measure), *argv]
         res = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        # measure_process prints JSON or key=val to stderr? Fall back cleanly if format differs.
         ms = 0.0
         rss_kib = None
         err = res.stderr.decode("utf-8", errors="replace")
-        for tok in err.split():
-            if tok.startswith("elapsed_ms="):
-                ms = float(tok.split("=", 1)[1])
-            elif tok.startswith("max_rss_kb=") or tok.startswith("peak_rss_kib="):
-                rss_kib = int(tok.split("=", 1)[1])
+        for line in err.splitlines():
+            if line.startswith("measured "):
+                parts = line.split()
+                if len(parts) >= 3:
+                    ms = int(parts[1]) / 1e6
+                    rss_kib = int(parts[2]) // 1024
         if ms > 0.0:
             return res.returncode, ms, rss_kib
     t0 = time.perf_counter()
@@ -572,9 +572,13 @@ def main() -> None:
         ref_sha = None
         parity = {}
         passing_cands = []
+        parity_ms: dict[str, float] = {}
         print(f"\n=== {wl['tool']}/{wl['id']} ({len(cands)} candidates) ===", flush=True)
         for idx, c in enumerate(cands):
+            t0 = time.perf_counter()
             proc = subprocess.run(c["argv"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            p_ms = (time.perf_counter() - t0) * 1000.0
+            parity_ms[c["name"]] = p_ms
             sha = hash_output(proc.stdout, sort_lines)
             ok = proc.returncode == expect_rc
             if idx == 0:
@@ -593,30 +597,41 @@ def main() -> None:
 
         timings = {}
         if not args.verify_only and passing_cands:
-            for c in passing_cands:
+            fast_cands = [c for c in passing_cands if parity_ms.get(c["name"], 0.0) <= 5000.0]
+            slow_cands = [c for c in passing_cands if parity_ms.get(c["name"], 0.0) > 5000.0]
+            for c in fast_cands:
                 for _ in range(args.warmup):
                     run_once(c["argv"], env, pin_prefix, None)
             samples: dict[str, list[float]] = {c["name"]: [] for c in passing_cands}
             rss_map: dict[str, int | None] = {c["name"]: None for c in passing_cands}
             for r_idx in range(args.runs):
-                order = passing_cands[r_idx % len(passing_cands):] + passing_cands[:r_idx % len(passing_cands)]
+                if not fast_cands:
+                    break
+                order = fast_cands[r_idx % len(fast_cands):] + fast_cands[:r_idx % len(fast_cands)]
                 for c in order:
                     t0 = time.perf_counter()
                     subprocess.run([*pin_prefix, *c["argv"]], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     samples[c["name"]].append((time.perf_counter() - t0) * 1000.0)
-            for c in passing_cands:
+            for c in fast_cands:
                 _, _, rss_kib = run_once(c["argv"], env, pin_prefix, measure)
                 rss_map[c["name"]] = rss_kib
+            for c in slow_cands:
+                _, ms_one, rss_kib = run_once(c["argv"], env, pin_prefix, measure)
+                samples[c["name"]].append(ms_one)
+                rss_map[c["name"]] = rss_kib
+            for c in passing_cands:
                 arr_ms = sorted(samples[c["name"]])
                 med = statistics.median(arr_ms)
                 timings[c["name"]] = {
                     "median_ms": round(med, 2),
                     "min_ms": round(arr_ms[0], 2),
                     "p95_ms": round(arr_ms[int((len(arr_ms) - 1) * 0.95)], 2),
+                    "runs": len(arr_ms),
                     "rss_kib": rss_map[c["name"]],
                 }
                 rss_s = f" · {rss_map[c['name']] / 1024:.1f} MiB" if rss_map[c["name"]] else ""
-                print(f"  [time]   {c['name']:12s}: {med:7.2f} ms (min {arr_ms[0]:.2f}){rss_s}", flush=True)
+                note = " [1-run slow cap]" if c in slow_cands else ""
+                print(f"  [time]   {c['name']:12s}: {med:7.2f} ms (min {arr_ms[0]:.2f}){rss_s}{note}", flush=True)
 
         results["workloads"].append({
             "tool": wl["tool"],
