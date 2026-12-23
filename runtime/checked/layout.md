@@ -48,10 +48,11 @@ Reference identities pack `(generation << 8) | handle` (24+8 bits) for `S <= 256
 and `(generation << 12) | handle` (20+12 bits) for `257 <= S <= 4096`. Linux
 places per-class reusable scratch slab caches directly after that context. Standard Linux executables cache up to
 four slabs per class from 64 KiB through 8 MiB (counts at offset `+256`). Linux
-compiler hosts (`compiler_host == "true"`) use a 16 KiB minimum slab, 1.25×
-growth above 1 MiB, `MADV_NOHUGEPAGE` at >= 2 MiB, and five size classes (8 KiB
-through 128 KiB, stride 8 slots per class, counts at offset `+320`) with per-class
-retention caps of 16 KiB = 4, 32 KiB = 2, 64 KiB = 1, and 128 KiB = 0. Wasm
+compiler hosts (`compiler_host == "on"`) use a 16 KiB minimum slab, 1.25×
+growth above 1 MiB, `MADV_NOHUGEPAGE` at >= 2 MiB, and five size classes (16 KiB
+through 256 KiB, packed slot bases `(0, 24, 32, 38, 42)`, counts at offset `+352`,
+and proof-JIT page metadata at `+372`/`+376`) with per-class retention caps of
+`(18, 6, 4, 4, 2)` on the owner thread and `(4, 2, 1, 0, 0)` on worker threads. Wasm
 addresses stored in this layout refer to the runtime memory. Application roots
 use the linked root dispatch.
 
