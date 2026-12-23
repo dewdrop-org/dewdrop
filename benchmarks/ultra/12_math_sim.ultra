@@ -1,0 +1,869 @@
+use ./bench_common
+use std/float64
+
+# Suite 12: Multi-Precision Math, Cellular Automata, Sparse Linear Algebra & Bloom Filters
+# 1. bigint_mul   (256x256-limb u32 -> 512-limb x 32 pairs: schoolbook vs 2-level Karatsuba + 4x delayed-carry 64x64)
+# 2. game_of_life (256x256 toroidal grid x 100 gens: byte-per-cell vs 64-bit SWAR full-adder)
+# 3. sparse_spmv  (16384x16384 CSR, 16 nnz/row, 20 iters, exact dyadic f64: scalar vs 4x-unrolled multi-accumulator)
+# 4. bloom_filter (131072 bits, K=4 double-hash, 16384 inserts + 200000 queries: scalar early-exit vs 4-wide batched branchless)
+
+# ============================================================================
+# 1. BigInt Multiplication (256-limb x 256-limb u32 -> 512-limb, 32 pairs)
+# ============================================================================
+
+struct BigIntState
+  bi_a: i64
+  bi_b: i64
+  bi_out: i64
+  sa256: i64
+  sb256: i64
+  p256: i64
+  sa128: i64
+  sb128: i64
+  p128: i64
+  acc: i64
+end
+
+io bigint_init (bs:BigIntState) -> i64
+  seed = 0x123456789ABCDEF0
+  bi_a = bs.bi_a
+  bi_b = bs.bi_b
+  for p 0 32
+    base = p << 8
+    for i 0 256
+      seed = splitmix64_step seed
+      r = splitmix64_mix seed
+      off = (base + i) << 3
+      ptr_write_i64 bi_a off (r & 0xFFFFFFFF)
+      ptr_write_i64 bi_b off ((r >> 32) & 0xFFFFFFFF)
+    end
+  end
+  0
+
+io bench_bigint_mul_idiomatic (bs:BigIntState, z0) -> i64
+  pairs = 32 + z0
+  out = array i64 512
+  bi_a = bs.bi_a
+  bi_b = bs.bi_b
+  chk = 0
+  for p 0 pairs
+    a = bi_a + (p << 11)
+    b = bi_b + (p << 11)
+    for k 0 512
+      out[k] = 0
+    end
+    for i 0 256
+      ai = ptr_read_i64 a (i << 3)
+      carry = 0
+      for j 0 256
+        bj = ptr_read_i64 b (j << 3)
+        prod = ai * bj + out[i + j] + carry
+        out[i + j] = prod & 0xFFFFFFFF
+        carry = (prod >> 32) & 0xFFFFFFFF
+      end
+      out[i + 256] = carry
+    end
+    h = 0
+    for k 0 512
+      h = h * 6364136223846793005 + out[k] + 1
+    end
+    chk = chk ^ (h + p * 0x9E3779B97F4A7C15)
+  end
+  chk
+
+io bigint_mul64_opt (a, b, out, acc) -> i64
+  mem_set acc 0 (128 * 8)
+  for i 0 64
+    ai = ptr_read_i64 a (i << 3)
+    hi_prev = 0
+    acc_row = acc + (i << 3)
+    j = 0
+    while j < 64
+      j8 = j << 3
+      p0 = ai * (ptr_read_i64 b j8)
+      p1 = ai * (ptr_read_i64 b (j8 + 8))
+      p2 = ai * (ptr_read_i64 b (j8 + 16))
+      p3 = ai * (ptr_read_i64 b (j8 + 24))
+      ptr_write_i64 acc_row j8 ((ptr_read_i64 acc_row j8) + hi_prev + (p0 & 0xFFFFFFFF))
+      ptr_write_i64 acc_row (j8 + 8) ((ptr_read_i64 acc_row (j8 + 8)) + ((p0 >> 32) & 0xFFFFFFFF) + (p1 & 0xFFFFFFFF))
+      ptr_write_i64 acc_row (j8 + 16) ((ptr_read_i64 acc_row (j8 + 16)) + ((p1 >> 32) & 0xFFFFFFFF) + (p2 & 0xFFFFFFFF))
+      ptr_write_i64 acc_row (j8 + 24) ((ptr_read_i64 acc_row (j8 + 24)) + ((p2 >> 32) & 0xFFFFFFFF) + (p3 & 0xFFFFFFFF))
+      hi_prev = (p3 >> 32) & 0xFFFFFFFF
+      j += 4
+    end
+    ptr_write_i64 acc_row (64 << 3) ((ptr_read_i64 acc_row (64 << 3)) + hi_prev)
+  end
+  carry = 0
+  for k 0 128
+    k8 = k << 3
+    s = (ptr_read_i64 acc k8) + carry
+    ptr_write_i64 out k8 (s & 0xFFFFFFFF)
+    carry = (s >> 32) & 0xFFFFFFFF
+  end
+  0
+
+io bigint_karatsuba128_opt (a, b, out, sa, sb, p, acc) -> i64
+  bigint_mul64_opt a b out acc
+  bigint_mul64_opt (a + 512) (b + 512) (out + 1024) acc
+
+  ca = 0
+  cb = 0
+  for k 0 64
+    k8 = k << 3
+    sa_s = (ptr_read_i64 a k8) + (ptr_read_i64 a (k8 + 512)) + ca
+    ptr_write_i64 sa k8 (sa_s & 0xFFFFFFFF)
+    ca = (sa_s >> 32) & 0xFFFFFFFF
+    sb_s = (ptr_read_i64 b k8) + (ptr_read_i64 b (k8 + 512)) + cb
+    ptr_write_i64 sb k8 (sb_s & 0xFFFFFFFF)
+    cb = (sb_s >> 32) & 0xFFFFFFFF
+  end
+
+  bigint_mul64_opt sa sb p acc
+
+  p_hi = ca & cb
+  if ca != 0
+    c = 0
+    for k 0 64
+      k8 = k << 3
+      s = (ptr_read_i64 p (k8 + 512)) + (ptr_read_i64 sb k8) + c
+      ptr_write_i64 p (k8 + 512) (s & 0xFFFFFFFF)
+      c = (s >> 32) & 0xFFFFFFFF
+    end
+    p_hi += c
+  end
+  if cb != 0
+    c = 0
+    for k 0 64
+      k8 = k << 3
+      s = (ptr_read_i64 p (k8 + 512)) + (ptr_read_i64 sa k8) + c
+      ptr_write_i64 p (k8 + 512) (s & 0xFFFFFFFF)
+      c = (s >> 32) & 0xFFFFFFFF
+    end
+    p_hi += c
+  end
+
+  borrow = 0
+  for k 0 128
+    k8 = k << 3
+    s = 0x200000000 + (ptr_read_i64 p k8) - (ptr_read_i64 out k8) - (ptr_read_i64 out (k8 + 1024)) - borrow
+    ptr_write_i64 p k8 (s & 0xFFFFFFFF)
+    borrow = 2 - (s >> 32)
+  end
+  z1_hi = p_hi - borrow
+
+  carry = 0
+  for k 0 128
+    k8 = k << 3
+    s = (ptr_read_i64 out (k8 + 512)) + (ptr_read_i64 p k8) + carry
+    ptr_write_i64 out (k8 + 512) (s & 0xFFFFFFFF)
+    carry = (s >> 32) & 0xFFFFFFFF
+  end
+  carry += z1_hi
+  idx = 192
+  while carry != 0 && idx < 256
+    i8 = idx << 3
+    s = (ptr_read_i64 out i8) + carry
+    ptr_write_i64 out i8 (s & 0xFFFFFFFF)
+    carry = (s >> 32) & 0xFFFFFFFF
+    idx += 1
+  end
+  0
+
+io bigint_karatsuba256_opt (bs:BigIntState, a, b, out) -> i64
+  sa256 = bs.sa256
+  sb256 = bs.sb256
+  p256 = bs.p256
+  sa128 = bs.sa128
+  sb128 = bs.sb128
+  p128 = bs.p128
+  acc = bs.acc
+
+  bigint_karatsuba128_opt a b out sa128 sb128 p128 acc
+  bigint_karatsuba128_opt (a + 1024) (b + 1024) (out + 2048) sa128 sb128 p128 acc
+
+  ca = 0
+  cb = 0
+  for k 0 128
+    k8 = k << 3
+    sa_s = (ptr_read_i64 a k8) + (ptr_read_i64 a (k8 + 1024)) + ca
+    ptr_write_i64 sa256 k8 (sa_s & 0xFFFFFFFF)
+    ca = (sa_s >> 32) & 0xFFFFFFFF
+    sb_s = (ptr_read_i64 b k8) + (ptr_read_i64 b (k8 + 1024)) + cb
+    ptr_write_i64 sb256 k8 (sb_s & 0xFFFFFFFF)
+    cb = (sb_s >> 32) & 0xFFFFFFFF
+  end
+
+  bigint_karatsuba128_opt sa256 sb256 p256 sa128 sb128 p128 acc
+
+  p_hi = ca & cb
+  if ca != 0
+    c = 0
+    for k 0 128
+      k8 = k << 3
+      s = (ptr_read_i64 p256 (k8 + 1024)) + (ptr_read_i64 sb256 k8) + c
+      ptr_write_i64 p256 (k8 + 1024) (s & 0xFFFFFFFF)
+      c = (s >> 32) & 0xFFFFFFFF
+    end
+    p_hi += c
+  end
+  if cb != 0
+    c = 0
+    for k 0 128
+      k8 = k << 3
+      s = (ptr_read_i64 p256 (k8 + 1024)) + (ptr_read_i64 sa256 k8) + c
+      ptr_write_i64 p256 (k8 + 1024) (s & 0xFFFFFFFF)
+      c = (s >> 32) & 0xFFFFFFFF
+    end
+    p_hi += c
+  end
+
+  borrow = 0
+  for k 0 256
+    k8 = k << 3
+    s = 0x200000000 + (ptr_read_i64 p256 k8) - (ptr_read_i64 out k8) - (ptr_read_i64 out (k8 + 2048)) - borrow
+    ptr_write_i64 p256 k8 (s & 0xFFFFFFFF)
+    borrow = 2 - (s >> 32)
+  end
+  z1_hi = p_hi - borrow
+
+  carry = 0
+  for k 0 256
+    k8 = k << 3
+    s = (ptr_read_i64 out (k8 + 1024)) + (ptr_read_i64 p256 k8) + carry
+    ptr_write_i64 out (k8 + 1024) (s & 0xFFFFFFFF)
+    carry = (s >> 32) & 0xFFFFFFFF
+  end
+  carry += z1_hi
+  idx = 384
+  while carry != 0 && idx < 512
+    i8 = idx << 3
+    s = (ptr_read_i64 out i8) + carry
+    ptr_write_i64 out i8 (s & 0xFFFFFFFF)
+    carry = (s >> 32) & 0xFFFFFFFF
+    idx += 1
+  end
+  0
+
+io bench_bigint_mul_optimized (bs:BigIntState, z0) -> i64
+  pairs = 32 + z0
+  bi_a = bs.bi_a
+  bi_b = bs.bi_b
+  out = bs.bi_out
+  chk = 0
+  for p 0 pairs
+    bigint_karatsuba256_opt bs (bi_a + (p << 11)) (bi_b + (p << 11)) out
+    h = 0
+    for k 0 512
+      h = h * 6364136223846793005 + (ptr_read_i64 out (k << 3)) + 1
+    end
+    chk = chk ^ (h + p * 0x9E3779B97F4A7C15)
+  end
+  chk
+
+# ============================================================================
+# 2. Conway's Game of Life (256x256 toroidal grid x 100 generations)
+# ============================================================================
+
+const DEBRUIJN64 = [
+   0,  1, 48,  2, 57, 49, 28,  3,
+  61, 58, 50, 42, 38, 29, 17,  4,
+  62, 55, 59, 36, 53, 51, 43, 22,
+  45, 39, 33, 30, 24, 18, 12,  5,
+  63, 47, 56, 27, 60, 41, 37, 16,
+  54, 35, 52, 21, 44, 32, 23, 11,
+  46, 26, 40, 15, 34, 20, 31, 10,
+  25, 14, 19,  9, 13,  8,  7,  6
+]
+
+struct GolState
+  init_bytes: i64
+  init_bits: i64
+  bytes_a: i64
+  bytes_b: i64
+  bits_a: i64
+  bits_b: i64
+end
+
+io gol_init (gs:GolState) -> i64
+  seed = 0xDEADBEEFCAFEBABE
+  ibytes = gs.init_bytes
+  ibits = gs.init_bits
+  for y 0 256
+    for w 0 4
+      seed = splitmix64_step seed; r0 = splitmix64_mix seed
+      seed = splitmix64_step seed; r1 = splitmix64_mix seed
+      word = r0 & r1
+      ptr_write_i64 ibits (((y << 2) + w) << 3) word
+      base = (y << 8) + (w << 6)
+      for b 0 64
+        ptr_write_u8 ibytes (base + b) ((word >> b) & 1)
+      end
+    end
+  end
+  0
+
+io bench_game_of_life_idiomatic (gs:GolState, z0) -> i64
+  gens = 100 + z0
+  cur = gs.bytes_a
+  nxt = gs.bytes_b
+  mem_copy cur gs.init_bytes 65536
+
+  for gen 0 gens
+    for y 0 256
+      ym = ((y - 1) & 255) << 8
+      yc = y << 8
+      yp = ((y + 1) & 255) << 8
+      for x 0 256
+        xm = (x - 1) & 255
+        xp = (x + 1) & 255
+        n = (ptr_read_u8 cur (ym + xm)) + (ptr_read_u8 cur (ym + x)) + (ptr_read_u8 cur (ym + xp)) + (ptr_read_u8 cur (yc + xm)) + (ptr_read_u8 cur (yc + xp)) + (ptr_read_u8 cur (yp + xm)) + (ptr_read_u8 cur (yp + x)) + (ptr_read_u8 cur (yp + xp))
+        alive = ptr_read_u8 cur (yc + x)
+        nv = if n == 3 || (n == 2 && alive != 0) then 1 else 0 end
+        ptr_write_u8 nxt (yc + x) nv
+      end
+    end
+    tmp = cur
+    cur = nxt
+    nxt = tmp
+  end
+
+  live = 0
+  pos_hash = 0
+  for idx 0 65536
+    if (ptr_read_u8 cur idx) != 0
+      live += 1
+      pos_hash += idx * 2654435761 + 1
+    end
+  end
+  (live << 32) ^ pos_hash
+
+io gol_swar_word (tl, tc, tr, ml, c, mr, bl, bc, br) -> i64
+  t0 = tl ^ tc
+  a0 = t0 ^ tr
+  a1 = (tl & tc) | (t0 & tr)
+
+  t1 = bl ^ bc
+  b0 = t1 ^ br
+  b1 = (bl & bc) | (t1 & br)
+
+  m0 = ml ^ mr
+  m1 = ml & mr
+
+  t2 = a0 ^ b0
+  s0 = t2 ^ m0
+  c1 = (a0 & b0) | (t2 & m0)
+
+  t3 = a1 ^ b1
+  d1 = t3 ^ m1
+  d2 = (a1 & b1) | (t3 & m1)
+
+  s1 = d1 ^ c1
+  e2 = d1 & c1
+
+  ((d2 | e2) ^ -1) & s1 & (s0 | c)
+
+io bench_game_of_life_optimized (gs:GolState, z0) -> i64
+  gens = 100 + z0
+  cur = gs.bits_a
+  nxt = gs.bits_b
+  mem_copy cur gs.init_bits (1024 * 8)
+
+  for gen 0 gens
+    t0 = ptr_read_i64 cur (255 * 32)
+    t1 = ptr_read_i64 cur (255 * 32 + 8)
+    t2 = ptr_read_i64 cur (255 * 32 + 16)
+    t3 = ptr_read_i64 cur (255 * 32 + 24)
+
+    m0 = ptr_read_i64 cur 0
+    m1 = ptr_read_i64 cur 8
+    m2 = ptr_read_i64 cur 16
+    m3 = ptr_read_i64 cur 24
+
+    for y 0 256
+      yb = ((y + 1) & 255) << 5
+      b0 = ptr_read_i64 cur yb
+      b1 = ptr_read_i64 cur (yb + 8)
+      b2 = ptr_read_i64 cur (yb + 16)
+      b3 = ptr_read_i64 cur (yb + 24)
+
+      yc = y << 5
+      ptr_write_i64 nxt yc (gol_swar_word ((t0 << 1) | ((t3 >> 63) & 1)) t0 (((t0 >> 1) & 0x7FFFFFFFFFFFFFFF) | (t1 << 63)) ((m0 << 1) | ((m3 >> 63) & 1)) m0 (((m0 >> 1) & 0x7FFFFFFFFFFFFFFF) | (m1 << 63)) ((b0 << 1) | ((b3 >> 63) & 1)) b0 (((b0 >> 1) & 0x7FFFFFFFFFFFFFFF) | (b1 << 63)))
+      ptr_write_i64 nxt (yc + 8) (gol_swar_word ((t1 << 1) | ((t0 >> 63) & 1)) t1 (((t1 >> 1) & 0x7FFFFFFFFFFFFFFF) | (t2 << 63)) ((m1 << 1) | ((m0 >> 63) & 1)) m1 (((m1 >> 1) & 0x7FFFFFFFFFFFFFFF) | (m2 << 63)) ((b1 << 1) | ((b0 >> 63) & 1)) b1 (((b1 >> 1) & 0x7FFFFFFFFFFFFFFF) | (b2 << 63)))
+      ptr_write_i64 nxt (yc + 16) (gol_swar_word ((t2 << 1) | ((t1 >> 63) & 1)) t2 (((t2 >> 1) & 0x7FFFFFFFFFFFFFFF) | (t3 << 63)) ((m2 << 1) | ((m1 >> 63) & 1)) m2 (((m2 >> 1) & 0x7FFFFFFFFFFFFFFF) | (m3 << 63)) ((b2 << 1) | ((b1 >> 63) & 1)) b2 (((b2 >> 1) & 0x7FFFFFFFFFFFFFFF) | (b3 << 63)))
+      ptr_write_i64 nxt (yc + 24) (gol_swar_word ((t3 << 1) | ((t2 >> 63) & 1)) t3 (((t3 >> 1) & 0x7FFFFFFFFFFFFFFF) | (t0 << 63)) ((m3 << 1) | ((m2 >> 63) & 1)) m3 (((m3 >> 1) & 0x7FFFFFFFFFFFFFFF) | (m0 << 63)) ((b3 << 1) | ((b2 >> 63) & 1)) b3 (((b3 >> 1) & 0x7FFFFFFFFFFFFFFF) | (b0 << 63)))
+
+      t0 = m0; t1 = m1; t2 = m2; t3 = m3
+      m0 = b0; m1 = b1; m2 = b2; m3 = b3
+    end
+    tmp = cur
+    cur = nxt
+    nxt = tmp
+  end
+
+  live = 0
+  pos_hash = 0
+  for wi 0 1024
+    w = ptr_read_i64 cur (wi << 3)
+    base = wi << 6
+    while w != 0
+      b = const_get DEBRUIJN64 ((((w & (0 - w)) * 0x03F79D71B4CB0A89) >> 58) & 63)
+      idx = base + b
+      live += 1
+      pos_hash += idx * 2654435761 + 1
+      w = w & (w - 1)
+    end
+  end
+  (live << 32) ^ pos_hash
+
+# ============================================================================
+# 3. CSR Sparse Matrix-Vector Multiplication (16384x16384, 16 nnz/row, 20 iters)
+# ============================================================================
+
+struct SpmvState
+  row_ptr: i64
+  cols: i64
+  vals: i64
+  x: i64
+  y: i64
+end
+
+io spmv_init (ss:SpmvState) -> i64
+  seed = 0x5555AAAA12345678
+  rp = ss.row_ptr
+  cols = ss.cols
+  vals = ss.vals
+  x = ss.x
+  for r 0 16385
+    ptr_write_i32 rp (r << 2) (r << 4)
+  end
+  for r 0 16384
+    base = r << 4
+    for s 0 16
+      seed = splitmix64_step seed
+      h = splitmix64_mix seed
+      col = if s < 8 then ((r + (h & 255) + 16256) & 16383) else (h & 16383) end
+      ptr_write_i32 cols ((base + s) << 2) col
+      vf = f64_sub (f64_from_i64 ((h >> 16) & 31)) 0x402F000000000000
+      ptr_write_i64 vals ((base + s) << 3) vf
+    end
+  end
+  for i 0 16404
+    xf = f64_mul (f64_from_i64 ((i & 15) + 1)) 0x3FB0000000000000
+    ptr_write_i64 x (i << 3) xf
+  end
+  0
+
+io bench_sparse_spmv_idiomatic (ss:SpmvState, z0) -> i64
+  iters = 20 + z0
+  rp = ss.row_ptr
+  cols = ss.cols
+  vals = ss.vals
+  x_base = ss.x
+  y = array i64 16384
+  for r 0 16384
+    y[r] = 0
+  end
+  for iter 0 iters
+    x = x_base + (iter << 3)
+    for r 0 16384
+      start = ptr_read_i32 rp (r << 2)
+      end_k = ptr_read_i32 rp ((r + 1) << 2)
+      sum = 0
+      k = start
+      while k < end_k
+        col = ptr_read_i32 cols (k << 2)
+        prod = f64_mul (ptr_read_i64 vals (k << 3)) (ptr_read_i64 x (col << 3))
+        sum = f64_add sum prod
+        k += 1
+      end
+      y[r] = f64_add y[r] sum
+    end
+  end
+  chk = 0
+  for r 0 16384
+    iv = f64_trunc_i64 (f64_add (f64_mul y[r] 0x4040000000000000) 0x4130000000000000)
+    chk = (chk ^ iv) * 0x9E3779B97F4A7C15 + r
+  end
+  chk
+
+io bench_sparse_spmv_optimized (ss:SpmvState, z0) -> i64
+  iters = 20 + z0
+  rp = ss.row_ptr
+  cols = ss.cols
+  vals = ss.vals
+  x = ss.x
+  y = ss.y
+  mem_set y 0 (16384 * 8)
+
+  iter = 0
+  while iter < iters
+    xb = x + (iter << 3)
+    for r 0 16384
+      k = ptr_read_i32 rp (r << 2)
+      end_k = ptr_read_i32 rp ((r + 1) << 2)
+      a0 = 0
+      a1 = 0
+      a2 = 0
+      a3 = 0
+      while k < end_k
+        v = ptr_read_i64 vals (k << 3)
+        xp = xb + ((ptr_read_i32 cols (k << 2)) << 3)
+        a0 = f64_add a0 (f64_mul v (ptr_read_i64 xp 0))
+        a1 = f64_add a1 (f64_mul v (ptr_read_i64 xp 8))
+        a2 = f64_add a2 (f64_mul v (ptr_read_i64 xp 16))
+        a3 = f64_add a3 (f64_mul v (ptr_read_i64 xp 24))
+        k += 1
+      end
+      s01 = f64_add a0 a1
+      s23 = f64_add a2 a3
+      yr = ptr_read_i64 y (r << 3)
+      ptr_write_i64 y (r << 3) (f64_add yr (f64_add s01 s23))
+    end
+    iter += 4
+  end
+
+  chk = 0
+  for r 0 16384
+    yr = ptr_read_i64 y (r << 3)
+    iv = f64_trunc_i64 (f64_add (f64_mul yr 0x4040000000000000) 0x4130000000000000)
+    chk = (chk ^ iv) * 0x9E3779B97F4A7C15 + r
+  end
+  chk
+
+# ============================================================================
+# 4. Bloom Filter (131072 bits = 2048 u64, K=4, 16384 inserts, 200000 queries)
+# ============================================================================
+
+struct BloomState
+  ins: i64
+  qry: i64
+  bits: i64
+end
+
+io bloom_init (bf:BloomState) -> i64
+  seed = 0x777788889999AAAA
+  ins = bf.ins
+  qry = bf.qry
+  for i 0 16384
+    seed = splitmix64_step seed
+    ptr_write_i64 ins (i << 3) (splitmix64_mix seed)
+  end
+  for i 0 200000
+    seed = splitmix64_step seed
+    r = splitmix64_mix seed
+    v = if (i & 3) == 0 then ptr_read_i64 ins ((r & 16383) << 3) else r end
+    ptr_write_i64 qry (i << 3) v
+  end
+  0
+
+io bench_bloom_filter_idiomatic (bf:BloomState, z0) -> i64
+  n_ins = 16384 + z0
+  n_qry = 200000 + z0
+  ins = bf.ins
+  qry = bf.qry
+  bits = array i64 2048
+  for i 0 2048
+    bits[i] = 0
+  end
+  for i 0 n_ins
+    key = ptr_read_i64 ins (i << 3)
+    h1 = splitmix64_mix key
+    h2 = (splitmix64_mix (key ^ 0x9E3779B97F4A7C15)) | 1
+    for j 0 4
+      pos = (h1 + j * h2) & 131071
+      w = pos >> 6
+      bits[w] = bits[w] | (1 << (pos & 63))
+    end
+  end
+
+  hits = 0
+  hit_hash = 0
+  for q 0 n_qry
+    key = ptr_read_i64 qry (q << 3)
+    h1 = splitmix64_mix key
+    h2 = (splitmix64_mix (key ^ 0x9E3779B97F4A7C15)) | 1
+    found = 1
+    for j 0 4
+      pos = (h1 + j * h2) & 131071
+      if ((bits[pos >> 6] >> (pos & 63)) & 1) == 0
+        found = 0
+        break
+      end
+    end
+    if found != 0
+      hits += 1
+      hit_hash += q * 2654435761 + 1
+    end
+  end
+  (hits << 32) ^ hit_hash
+
+io bench_bloom_filter_optimized (bf:BloomState, z0) -> i64
+  n_ins = 16384 + z0
+  n_qry = 200000 + z0
+  bits = bf.bits
+  ins = bf.ins
+  qry = bf.qry
+  mem_set bits 0 (2048 * 8)
+
+  for i 0 n_ins
+    key = ptr_read_i64 ins (i << 3)
+    a = (splitmix64_mix key) & 131071
+    b = ((splitmix64_mix (key ^ 0x9E3779B97F4A7C15)) | 1) & 131071
+    p0 = a
+    p1 = (p0 + b) & 131071
+    p2 = (p1 + b) & 131071
+    p3 = (p2 + b) & 131071
+    o0 = (p0 >> 6) << 3
+    ptr_write_i64 bits o0 ((ptr_read_i64 bits o0) | (1 << (p0 & 63)))
+    o1 = (p1 >> 6) << 3
+    ptr_write_i64 bits o1 ((ptr_read_i64 bits o1) | (1 << (p1 & 63)))
+    o2 = (p2 >> 6) << 3
+    ptr_write_i64 bits o2 ((ptr_read_i64 bits o2) | (1 << (p2 & 63)))
+    o3 = (p3 >> 6) << 3
+    ptr_write_i64 bits o3 ((ptr_read_i64 bits o3) | (1 << (p3 & 63)))
+  end
+
+  hits = 0
+  hit_hash = 0
+  q = 0
+  while q < n_qry
+    k0 = ptr_read_i64 qry (q << 3)
+    k1 = ptr_read_i64 qry ((q + 1) << 3)
+    k2 = ptr_read_i64 qry ((q + 2) << 3)
+    k3 = ptr_read_i64 qry ((q + 3) << 3)
+
+    a0 = (splitmix64_mix k0) & 131071
+    b0 = ((splitmix64_mix (k0 ^ 0x9E3779B97F4A7C15)) | 1) & 131071
+    a1 = (splitmix64_mix k1) & 131071
+    b1 = ((splitmix64_mix (k1 ^ 0x9E3779B97F4A7C15)) | 1) & 131071
+    a2 = (splitmix64_mix k2) & 131071
+    b2 = ((splitmix64_mix (k2 ^ 0x9E3779B97F4A7C15)) | 1) & 131071
+    a3 = (splitmix64_mix k3) & 131071
+    b3 = ((splitmix64_mix (k3 ^ 0x9E3779B97F4A7C15)) | 1) & 131071
+
+    p00 = a0; p01 = (a0 + b0) & 131071; p02 = (a0 + (b0 << 1)) & 131071; p03 = (a0 + b0 * 3) & 131071
+    p10 = a1; p11 = (a1 + b1) & 131071; p12 = (a1 + (b1 << 1)) & 131071; p13 = (a1 + b1 * 3) & 131071
+    p20 = a2; p21 = (a2 + b2) & 131071; p22 = (a2 + (b2 << 1)) & 131071; p23 = (a2 + b2 * 3) & 131071
+    p30 = a3; p31 = (a3 + b3) & 131071; p32 = (a3 + (b3 << 1)) & 131071; p33 = (a3 + b3 * 3) & 131071
+
+    ok0 = (((ptr_read_i64 bits ((p00 >> 6) << 3)) >> (p00 & 63)) & ((ptr_read_i64 bits ((p01 >> 6) << 3)) >> (p01 & 63)) & ((ptr_read_i64 bits ((p02 >> 6) << 3)) >> (p02 & 63)) & ((ptr_read_i64 bits ((p03 >> 6) << 3)) >> (p03 & 63))) & 1
+    ok1 = (((ptr_read_i64 bits ((p10 >> 6) << 3)) >> (p10 & 63)) & ((ptr_read_i64 bits ((p11 >> 6) << 3)) >> (p11 & 63)) & ((ptr_read_i64 bits ((p12 >> 6) << 3)) >> (p12 & 63)) & ((ptr_read_i64 bits ((p13 >> 6) << 3)) >> (p13 & 63))) & 1
+    ok2 = (((ptr_read_i64 bits ((p20 >> 6) << 3)) >> (p20 & 63)) & ((ptr_read_i64 bits ((p21 >> 6) << 3)) >> (p21 & 63)) & ((ptr_read_i64 bits ((p22 >> 6) << 3)) >> (p22 & 63)) & ((ptr_read_i64 bits ((p23 >> 6) << 3)) >> (p23 & 63))) & 1
+    ok3 = (((ptr_read_i64 bits ((p30 >> 6) << 3)) >> (p30 & 63)) & ((ptr_read_i64 bits ((p31 >> 6) << 3)) >> (p31 & 63)) & ((ptr_read_i64 bits ((p32 >> 6) << 3)) >> (p32 & 63)) & ((ptr_read_i64 bits ((p33 >> 6) << 3)) >> (p33 & 63))) & 1
+
+    hits += ok0 + ok1 + ok2 + ok3
+    hit_hash += ok0 * (q * 2654435761 + 1) + ok1 * ((q + 1) * 2654435761 + 1) + ok2 * ((q + 2) * 2654435761 + 1) + ok3 * ((q + 3) * 2654435761 + 1)
+    q += 4
+  end
+  (hits << 32) ^ hit_hash
+
+io main ()
+  z0 = arg_count
+
+  bs = alloc BigIntState
+  bs.bi_a = buf_alloc (32 * 256 * 8)
+  bs.bi_b = buf_alloc (32 * 256 * 8)
+  bs.bi_out = buf_alloc (512 * 8)
+  bs.sa256 = buf_alloc (128 * 8)
+  bs.sb256 = buf_alloc (128 * 8)
+  bs.p256 = buf_alloc (256 * 8)
+  bs.sa128 = buf_alloc (64 * 8)
+  bs.sb128 = buf_alloc (64 * 8)
+  bs.p128 = buf_alloc (128 * 8)
+  bs.acc = buf_alloc (128 * 8)
+  bigint_init bs
+
+  gs = alloc GolState
+  gs.init_bytes = buf_alloc 65536
+  gs.init_bits = buf_alloc (1024 * 8)
+  gs.bytes_a = buf_alloc 65536
+  gs.bytes_b = buf_alloc 65536
+  gs.bits_a = buf_alloc (1024 * 8)
+  gs.bits_b = buf_alloc (1024 * 8)
+  gol_init gs
+
+  ss = alloc SpmvState
+  ss.row_ptr = buf_alloc (16385 * 4)
+  ss.cols = buf_alloc (262144 * 4)
+  ss.vals = buf_alloc (262144 * 8)
+  ss.x = buf_alloc (16404 * 8)
+  ss.y = buf_alloc (16384 * 8)
+  spmv_init ss
+
+  bf = alloc BloomState
+  bf.ins = buf_alloc (16384 * 8)
+  bf.qry = buf_alloc (200000 * 8)
+  bf.bits = buf_alloc (2048 * 8)
+  bloom_init bf
+
+  samples = vec_new 16
+
+  # 1a. bigint_mul idiomatic
+  t0 = clock_ns
+  chk = bench_bigint_mul_idiomatic bs z0
+  dt = clock_ns - t0
+  batch = bench_calibrate dt 15000000
+  for w 0 2
+    chk = bench_bigint_mul_idiomatic bs z0
+  end
+  vec_clear samples
+  for s 0 15
+    st = clock_ns
+    acc = 0
+    for bi 0 batch
+      acc = bench_bigint_mul_idiomatic bs z0
+    end
+    el = clock_ns - st
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "bigint_mul" "idiomatic" chk batch samples
+
+  # 1b. bigint_mul optimized
+  t0 = clock_ns
+  chk = bench_bigint_mul_optimized bs z0
+  dt = clock_ns - t0
+  batch = bench_calibrate dt 15000000
+  for w 0 2
+    chk = bench_bigint_mul_optimized bs z0
+  end
+  vec_clear samples
+  for s 0 15
+    st = clock_ns
+    acc = 0
+    for bi 0 batch
+      acc = bench_bigint_mul_optimized bs z0
+    end
+    el = clock_ns - st
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "bigint_mul" "optimized" chk batch samples
+
+  # 2a. game_of_life idiomatic
+  t0 = clock_ns
+  chk = bench_game_of_life_idiomatic gs z0
+  dt = clock_ns - t0
+  batch = bench_calibrate dt 15000000
+  for w 0 2
+    chk = bench_game_of_life_idiomatic gs z0
+  end
+  vec_clear samples
+  for s 0 15
+    st = clock_ns
+    acc = 0
+    for bi 0 batch
+      acc = bench_game_of_life_idiomatic gs z0
+    end
+    el = clock_ns - st
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "game_of_life" "idiomatic" chk batch samples
+
+  # 2b. game_of_life optimized
+  t0 = clock_ns
+  chk = bench_game_of_life_optimized gs z0
+  dt = clock_ns - t0
+  batch = bench_calibrate dt 15000000
+  for w 0 2
+    chk = bench_game_of_life_optimized gs z0
+  end
+  vec_clear samples
+  for s 0 15
+    st = clock_ns
+    acc = 0
+    for bi 0 batch
+      acc = bench_game_of_life_optimized gs z0
+    end
+    el = clock_ns - st
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "game_of_life" "optimized" chk batch samples
+
+  # 3a. sparse_spmv idiomatic
+  t0 = clock_ns
+  chk = bench_sparse_spmv_idiomatic ss z0
+  dt = clock_ns - t0
+  batch = bench_calibrate dt 15000000
+  for w 0 2
+    chk = bench_sparse_spmv_idiomatic ss z0
+  end
+  vec_clear samples
+  for s 0 15
+    st = clock_ns
+    acc = 0
+    for bi 0 batch
+      acc = bench_sparse_spmv_idiomatic ss z0
+    end
+    el = clock_ns - st
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "sparse_spmv" "idiomatic" chk batch samples
+
+  # 3b. sparse_spmv optimized
+  t0 = clock_ns
+  chk = bench_sparse_spmv_optimized ss z0
+  dt = clock_ns - t0
+  batch = bench_calibrate dt 15000000
+  for w 0 2
+    chk = bench_sparse_spmv_optimized ss z0
+  end
+  vec_clear samples
+  for s 0 15
+    st = clock_ns
+    acc = 0
+    for bi 0 batch
+      acc = bench_sparse_spmv_optimized ss z0
+    end
+    el = clock_ns - st
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "sparse_spmv" "optimized" chk batch samples
+
+  # 4a. bloom_filter idiomatic
+  t0 = clock_ns
+  chk = bench_bloom_filter_idiomatic bf z0
+  dt = clock_ns - t0
+  batch = bench_calibrate dt 15000000
+  for w 0 2
+    chk = bench_bloom_filter_idiomatic bf z0
+  end
+  vec_clear samples
+  for s 0 15
+    st = clock_ns
+    acc = 0
+    for bi 0 batch
+      acc = bench_bloom_filter_idiomatic bf z0
+    end
+    el = clock_ns - st
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "bloom_filter" "idiomatic" chk batch samples
+
+  # 4b. bloom_filter optimized
+  t0 = clock_ns
+  chk = bench_bloom_filter_optimized bf z0
+  dt = clock_ns - t0
+  batch = bench_calibrate dt 15000000
+  for w 0 2
+    chk = bench_bloom_filter_optimized bf z0
+  end
+  vec_clear samples
+  for s 0 15
+    st = clock_ns
+    acc = 0
+    for bi 0 batch
+      acc = bench_bloom_filter_optimized bf z0
+    end
+    el = clock_ns - st
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "bloom_filter" "optimized" chk batch samples
+
+  0

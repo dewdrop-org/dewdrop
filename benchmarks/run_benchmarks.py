@@ -237,14 +237,15 @@ def run_cmd(cmd: list[str], cwd: Path = ROOT, stdout_path: Path | None = None) -
     )
 
 
-def _cross_cc_wrapper_dir(build_root: Path, zig_target: str) -> Path:
+def _cross_cc_wrapper_dir(build_root: Path, zig_target: str, extra_flags: str = "") -> Path:
     bin_dir = build_root / f".{zig_target}-bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     cc_path = bin_dir / "cc"
     cxx_path = bin_dir / "c++"
     zig_bin = ZIG
-    cc_path.write_text(f'#!/bin/sh\nexec "{zig_bin}" cc -target {zig_target} "$@"\n', encoding="utf-8")
-    cxx_path.write_text(f'#!/bin/sh\nexec "{zig_bin}" c++ -target {zig_target} "$@"\n', encoding="utf-8")
+    extra = f" {extra_flags}" if extra_flags else ""
+    cc_path.write_text(f'#!/bin/sh\nexec "{zig_bin}" cc -target {zig_target}{extra} "$@"\n', encoding="utf-8")
+    cxx_path.write_text(f'#!/bin/sh\nexec "{zig_bin}" c++ -target {zig_target}{extra} "$@"\n', encoding="utf-8")
     cc_path.chmod(0o755)
     cxx_path.chmod(0o755)
     return bin_dir
@@ -258,7 +259,7 @@ def build_c(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
         zig_target = f"{target}-linux-musl"
         cmd = [ZIG, "cc", "-target", zig_target, "-O3", "-fno-math-errno", "-I", str(BENCH_DIR / "c"), str(src), "-o", str(out), "-lm"]
     elif target == "macos-aarch64":
-        cmd = [ZIG, "cc", "-target", "aarch64-macos", "-O3", "-fno-math-errno", "-I", str(BENCH_DIR / "c"), str(src), "-o", str(out), "-lm"]
+        cmd = [ZIG, "cc", "-target", "aarch64-macos", "-mcpu=apple_m1", "-O3", "-fno-math-errno", "-I", str(BENCH_DIR / "c"), str(src), "-o", str(out), "-lm"]
     else:
         cmd = [CLANG, "-O3", "-march=x86-64-v3", "-fno-math-errno", "-I", str(BENCH_DIR / "c"), str(src), "-o", str(out), "-lm"]
     rc, _, err, ms = run_cmd(cmd)
@@ -276,6 +277,7 @@ def build_rust(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]
             RUSTC,
             "--edition=2021",
             "-C", "opt-level=3",
+            "-C", "target-cpu=native",
             "-C", "lto=fat",
             "-C", "codegen-units=1",
             str(src),
@@ -283,6 +285,7 @@ def build_rust(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]
         ]
     elif target in ("riscv64", "aarch64"):
         rust_target = "riscv64gc-unknown-linux-musl" if target == "riscv64" else "aarch64-unknown-linux-musl"
+        feat = "+crt-static,+neon" if target == "aarch64" else "+crt-static"
         cmd = [
             RUSTC,
             "--edition=2021",
@@ -290,7 +293,7 @@ def build_rust(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]
             "-C", "lto=fat",
             "-C", "codegen-units=1",
             "--target", rust_target,
-            "-C", "target-feature=+crt-static",
+            "-C", f"target-feature={feat}",
             "-C", "link-self-contained=yes",
             "-C", "linker-flavor=ld.lld",
             "-C", "linker=rust-lld",
@@ -326,6 +329,7 @@ def build_zig(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
             "build-exe",
             "-OReleaseFast",
             "-target", "aarch64-macos",
+            "-mcpu=apple_m1",
             "-lc",
             "--cache-dir", str(cache_dir),
             f"-femit-bin={out}",
@@ -365,7 +369,8 @@ def build_goose(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int
     if target in ("riscv64", "aarch64", "macos-aarch64"):
         env = os.environ.copy()
         zig_target = "aarch64-macos" if target == "macos-aarch64" else f"{target}-linux-musl"
-        bin_dir = _cross_cc_wrapper_dir(BUILD_DIR / target, zig_target)
+        extra_flags = "-mcpu=apple_m1" if target == "macos-aarch64" else ""
+        bin_dir = _cross_cc_wrapper_dir(BUILD_DIR / target, zig_target, extra_flags)
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
         env["GOOSE_HOME"] = str(BUILD_DIR / target / ".goose-home")
         t0 = time.perf_counter()
@@ -1222,7 +1227,7 @@ def run_remote_macos_suites(
             build_lines.append(
                 f'python3 -c \'import subprocess, time, os, sys; '
                 f't0=time.perf_counter(); '
-                f'cmd=[sys.argv[1],"--edition=2021","-C","opt-level=3","-C","lto=fat","-C","codegen-units=1","rust_src/{sid}.rs","-o","rust/{sid}"]; '
+                f'cmd=[sys.argv[1],"--edition=2021","-C","opt-level=3","-C","target-cpu=native","-C","lto=fat","-C","codegen-units=1","rust_src/{sid}.rs","-o","rust/{sid}"]; '
                 f'subprocess.run(cmd, check=True); '
                 f'ms=(time.perf_counter()-t0)*1000.0; '
                 f'sz=os.path.getsize("rust/{sid}"); '
@@ -1235,9 +1240,10 @@ def run_remote_macos_suites(
                 f'open(f"{{pkg}}/package.blood","w").write("Package {{\\n    name: \\"bench\\"\\n    src: \\".\\"\\n    entry: \\"bench.main\\"\\n    ffi: Ffi {{}}\\n}}\\n"); '
                 f'shutil.copy2("blood_src/bench_common.blood", f"{{pkg}}/bench_common.blood"); '
                 f'shutil.copy2("blood_src/{sid}.blood", f"{{pkg}}/{sid}.blood"); '
+                f'benv=os.environ.copy(); benv["BLOOD_CPU"]="apple-m1"; '
                 f't0=time.perf_counter(); '
-                f'subprocess.run([sys.argv[1],"load","."], cwd=pkg, check=True); '
-                f'subprocess.run([sys.argv[1],"build","--release","--opt","3","bench.main","-o",os.path.abspath("blood/{sid}")], cwd=pkg, check=True); '
+                f'subprocess.run([sys.argv[1],"load","."], cwd=pkg, env=benv, check=True); '
+                f'subprocess.run([sys.argv[1],"build","--release","--opt","3","bench.main","-o",os.path.abspath("blood/{sid}")], cwd=pkg, env=benv, check=True); '
                 f'ms=(time.perf_counter()-t0)*1000.0; '
                 f'sz=os.path.getsize("blood/{sid}"); '
                 f'print(f"BUILD blood {sid} {{ms:.2f}} {{sz}}", flush=True)\' "$BLOOD_BIN"'

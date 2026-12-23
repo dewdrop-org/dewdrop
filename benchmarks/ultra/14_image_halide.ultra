@@ -1,0 +1,976 @@
+# Suite 14: Halide Image Pipelines & 2D Stencils
+# 1. bilateral_grid (256x256 u8 -> 34x34x17 3D grid: f64 generic blur vs u32 branchless blur + fused fixed-point slice)
+# 2. camera_pipe    (384x384 Bayer raw -> 370x370 sharpened RGB: full-frame multi-stage vs L1 rolling-row fused pipeline)
+# 3. nl_means       (96x96 dyadic f64, 7x7 search x 7x7 patch: O(R) clamped vs padded L1 sliding-window)
+# 4. jacobi_2d      (256x256 f64 x 30 steps: full-grid ping-pong vs 2-step L1 wavefront fusion)
+
+use ./bench_common
+use std/float64
+
+# ============================================================================
+# 1. Bilateral Grid (256x256 image, cell=8, levels=16, depth=17, width=34)
+# ============================================================================
+# BG_CELLS = 34 * 34 * 17 = 19652
+
+const BG_W_F64 = [
+  0x3FF0000000000000,
+  0x4010000000000000,
+  0x4018000000000000,
+  0x4010000000000000,
+  0x3FF0000000000000
+]
+
+io bg_init (img:u8[]) -> i64
+  seed = 42
+  for y 0 256
+    for x 0 256
+      square = (((x / 32) + (y / 32)) % 2) * 128
+      seed = splitmix64_step seed
+      r = splitmix64_mix seed
+      noise = u64_shr r 59
+      value = (((x + y) * 96) / 256) + square + noise - 16
+      if value < 0; value = 0; end
+      if value > 255; value = 255; end
+      img[(y * 256) + x] = value
+    end
+  end
+  0
+
+io bg_blur_idi (from:i64[], to:i64[], cells, stride, extent) -> i64
+  for i 0 cells
+    at = (i / stride) % extent
+    sum = 0
+    for kk 0 5
+      k = kk - 2
+      if at + k >= 0 && at + k < extent
+        sum = f64_add sum (f64_mul (const_get BG_W_F64 kk) from[i + (k * stride)])
+      end
+    end
+    to[i] = sum
+  end
+  0
+
+io bg_blur_grid_idi (grid:i64[], blurred:i64[]) -> i64
+  bg_blur_idi grid blurred 19652 1 17
+  bg_blur_idi blurred grid 19652 17 34
+  bg_blur_idi grid blurred 19652 578 34
+  0
+
+io bg_lerp (a, b, t) -> i64
+  f64_add a (f64_mul (f64_sub b a) t)
+
+io bg_sample_idi (grid:i64[], x, y, k) -> i64
+  i = ((((y / 8) * 34) + (x / 8)) * 17) + (k / 16)
+  across = 17
+  down = 578
+  tx = f64_mul (f64_from_i64 (x % 8)) 0x3FC0000000000000
+  ty = f64_mul (f64_from_i64 (y % 8)) 0x3FC0000000000000
+  tz = f64_mul (f64_from_i64 (k % 16)) 0x3FB0000000000000
+  l0 = bg_lerp grid[i] grid[i + across] tx
+  l1 = bg_lerp grid[i + down] grid[i + down + across] tx
+  low = bg_lerp l0 l1 ty
+  i += 1
+  h0 = bg_lerp grid[i] grid[i + across] tx
+  h1 = bg_lerp grid[i + down] grid[i + down + across] tx
+  high = bg_lerp h0 h1 ty
+  bg_lerp low high tz
+
+io bench_bilateral_grid_idiomatic (img:u8[], bg_n) -> i64
+  sums = array i64 19652
+  counts = array i64 19652
+  blurred_sums = array i64 19652
+  blurred_counts = array i64 19652
+  one = 0x3FF0000000000000
+  half = 0x3FE0000000000000
+
+  for y 0 bg_n
+    for x 0 bg_n
+      k = img[(y * 256) + x]
+      idx = (((((y + 4) / 8) * 34) + ((x + 4) / 8)) * 17) + ((k + 8) / 16)
+      sums[idx] = f64_add sums[idx] (f64_from_i64 k)
+      counts[idx] = f64_add counts[idx] one
+    end
+  end
+
+  bg_blur_grid_idi sums blurred_sums
+  bg_blur_grid_idi counts blurred_counts
+
+  total = 0
+  change = 0
+  for y 0 bg_n
+    for x 0 bg_n
+      k = img[(y * 256) + x]
+      sv = bg_sample_idi blurred_sums x y k
+      cv = bg_sample_idi blurred_counts x y k
+      smoothed = f64_div sv cv
+      rounded = f64_trunc_i64 (f64_add smoothed half)
+      total += rounded
+      diff = rounded - k
+      if diff < 0; diff = 0 - diff; end
+      change += diff
+    end
+  end
+  (total << 32) ^ change
+
+io bg_blur_u32_opt (grid:i32[], tmp:i32[]) -> i64
+  # Pass 1: Z axis (stride 1, extent 17)
+  for xy 0 1156
+    b = xy * 17
+    tmp[b] = (6 * grid[b]) + (4 * grid[b + 1]) + grid[b + 2]
+    tmp[b + 1] = (4 * grid[b]) + (6 * grid[b + 1]) + (4 * grid[b + 2]) + grid[b + 3]
+    for z 2 15
+      p = b + z
+      tmp[p] = grid[p - 2] + (4 * (grid[p - 1] + grid[p + 1])) + (6 * grid[p]) + grid[p + 2]
+    end
+    tmp[b + 15] = grid[b + 13] + (4 * grid[b + 14]) + (6 * grid[b + 15]) + (4 * grid[b + 16])
+    tmp[b + 16] = grid[b + 14] + (4 * grid[b + 15]) + (6 * grid[b + 16])
+  end
+
+  # Pass 2: X axis (stride 17, extent 34)
+  for gy 0 34
+    rb = gy * 578
+    for z 0 17
+      grid[rb + z] = (6 * tmp[rb + z]) + (4 * tmp[rb + 17 + z]) + tmp[rb + 34 + z]
+      grid[rb + 17 + z] = (4 * tmp[rb + z]) + (6 * tmp[rb + 17 + z]) + (4 * tmp[rb + 34 + z]) + tmp[rb + 51 + z]
+    end
+    for gx 2 32
+      pb = rb + (gx * 17)
+      for z 0 17
+        p = pb + z
+        grid[p] = tmp[p - 34] + (4 * (tmp[p - 17] + tmp[p + 17])) + (6 * tmp[p]) + tmp[p + 34]
+      end
+    end
+    be = rb + (32 * 17)
+    for z 0 17
+      grid[be + z] = tmp[be - 34 + z] + (4 * tmp[be - 17 + z]) + (6 * tmp[be + z]) + (4 * tmp[be + 17 + z])
+      grid[be + 17 + z] = tmp[be - 17 + z] + (4 * tmp[be + z]) + (6 * tmp[be + 17 + z])
+    end
+  end
+
+  # Pass 3: Y axis (stride 578, extent 34)
+  for i 0 578
+    tmp[i] = (6 * grid[i]) + (4 * grid[578 + i]) + grid[1156 + i]
+    tmp[578 + i] = (4 * grid[i]) + (6 * grid[578 + i]) + (4 * grid[1156 + i]) + grid[1734 + i]
+  end
+  for gy 2 32
+    pb = gy * 578
+    for i 0 578
+      p = pb + i
+      tmp[p] = grid[p - 1156] + (4 * (grid[p - 578] + grid[p + 578])) + (6 * grid[p]) + grid[p + 1156]
+    end
+  end
+  by = 32 * 578
+  for i 0 578
+    tmp[by + i] = grid[by - 1156 + i] + (4 * grid[by - 578 + i]) + (6 * grid[by + i]) + (4 * grid[by + 578 + i])
+    tmp[by + 578 + i] = grid[by - 578 + i] + (4 * grid[by + i]) + (6 * grid[by + 578 + i])
+  end
+  0
+
+io bench_bilateral_grid_optimized (img:u8[], bg_n, sums:i32[], counts:i32[], bs:i32[], bc:i32[]) -> i64
+  mem_set sums 0 (19652 * 4)
+  mem_set counts 0 (19652 * 4)
+
+  for y 0 bg_n
+    gy_base = ((y + 4) >> 3) * 34
+    rbase = y * 256
+    for x 0 bg_n
+      k = img[rbase + x]
+      idx = ((gy_base + ((x + 4) >> 3)) * 17) + ((k + 8) >> 4)
+      sums[idx] += k
+      counts[idx] += 1
+    end
+  end
+
+  bg_blur_u32_opt sums bs
+  bg_blur_u32_opt counts bc
+
+  total = 0
+  change = 0
+  for y 0 bg_n
+    gy_base = (y >> 3) * 34
+    fy = y & 7
+    iy = 8 - fy
+    rbase = y * 256
+    for x 0 bg_n
+      k = img[rbase + x]
+      fx = x & 7
+      ix = 8 - fx
+      fz = k & 15
+      iz = 16 - fz
+      idx = ((gy_base + (x >> 3)) * 17) + (k >> 4)
+
+      s_low = (((bs[idx] * ix) + (bs[idx + 17] * fx)) * iy) + (((bs[idx + 578] * ix) + (bs[idx + 595] * fx)) * fy)
+      s_hi  = (((bs[idx + 1] * ix) + (bs[idx + 18] * fx)) * iy) + (((bs[idx + 579] * ix) + (bs[idx + 596] * fx)) * fy)
+      s_val = (s_low * iz) + (s_hi * fz)
+
+      c_low = (((bc[idx] * ix) + (bc[idx + 17] * fx)) * iy) + (((bc[idx + 578] * ix) + (bc[idx + 595] * fx)) * fy)
+      c_hi  = (((bc[idx + 1] * ix) + (bc[idx + 18] * fx)) * iy) + (((bc[idx + 579] * ix) + (bc[idx + 596] * fx)) * fy)
+      c_val = (c_low * iz) + (c_hi * fz)
+
+      # Exact nearest-half-up integer rounding: floor(s_val / c_val + 0.5)
+      rounded = ((s_val * 2) + c_val) / (c_val * 2)
+      total += rounded
+      diff = rounded - k
+      if diff < 0; diff = 0 - diff; end
+      change += diff
+    end
+  end
+  (total << 32) ^ change
+
+# ============================================================================
+# 2. Camera Pipe (384x384 Bayer raw -> 370x370 sharpened RGB)
+# ============================================================================
+# CP_N = 384, CP_P = 190, CP_M = 372
+
+io cp_max (a, b) -> i64
+  if a > b then a else b end
+
+io cp_min (a, b) -> i64
+  if a < b then a else b end
+
+io cp_abs (a) -> i64
+  if a < 0 then 0 - a else a end
+
+io cp_avg (a, b) -> i64
+  (a + b + 1) >> 1
+
+io cp_init (raw:i32[], curve:u8[]) -> i64
+  state = 0
+  for y 0 384
+    for x 0 384
+      base = 0
+      if (x & 1) == (y & 1)
+        base = 32 + ((768 * y) / 384)
+      elif (y & 1) == 0
+        base = 32 + ((768 * x) / 384)
+      else
+        base = 32 + ((384 * (x + y)) / 384)
+      end
+      if (((x / 32) + (y / 32)) & 1) == 1
+        base += 160
+      end
+      state = splitmix64_step state
+      r = splitmix64_mix state
+      if (u64_shr r 54) == 0
+        raw[(y * 384) + x] = 1023
+      else
+        raw[(y * 384) + x] = base + (r & 63)
+      end
+    end
+  end
+
+  two = 0x4000000000000000
+  one = 0x3FF0000000000000
+  half = 0x3FE0000000000000
+  b = f64_sub two (f64_sqrt two)
+  a = f64_sub two (f64_mul two b)
+  for v 0 1024
+    if v <= 25
+      curve[v] = 0
+      continue
+    end
+    g = f64_sqrt (f64_div (f64_from_i64 (v - 25)) 0x408F300000000000)
+    z = 0
+    if (f64_cmp g half) > 0
+      h = f64_sub one g
+      z = f64_sub one (f64_add (f64_mul (f64_mul a h) h) (f64_mul b h))
+    else
+      z = f64_add (f64_mul (f64_mul a g) g) (f64_mul b g)
+    end
+    curve[v] = f64_trunc_i64 (f64_add (f64_mul z 0x406FE00000000000) half)
+  end
+  0
+
+io cp_suppressed (raw:i32[], x, y) -> i64
+  i = (y * 384) + x
+  m1 = cp_max raw[i - 2] raw[i + 2]
+  m2 = cp_max raw[i - 768] raw[i + 768]
+  br = cp_max m1 m2
+  cp_min raw[i] br
+
+io cp_green (along, along_next, across, across_next) -> i64
+  if (cp_abs (across - across_next)) < (cp_abs (along - along_next))
+    return cp_avg across across_next
+  end
+  cp_avg along along_next
+
+io cp_put (out:u8[], off, curve:u8[], r, g, b) -> i64
+  v0 = (-10220 + (548 * r) - (103 * g) + (7 * b)) >> 8
+  v1 = (-7254 - (96 * r) + (373 * g) + (61 * b)) >> 8
+  v2 = (-5562 - (30 * r) - (260 * g) + (882 * b)) >> 8
+  if v0 < 0; v0 = 0; elif v0 > 1023; v0 = 1023; end
+  if v1 < 0; v1 = 0; elif v1 > 1023; v1 = 1023; end
+  if v2 < 0; v2 = 0; elif v2 > 1023; v2 = 1023; end
+  out[off] = curve[v0]
+  out[off + 1] = curve[v1]
+  out[off + 2] = curve[v2]
+  0
+
+io bench_camera_pipe_idiomatic (raw:i32[], curve:u8[], cp_p) -> i64
+  cp_m = 372
+  gr = array i32 36100
+  rr = array i32 36100
+  bb = array i32 36100
+  gb = array i32 36100
+
+  for y 0 cp_p
+    for x 0 cp_p
+      i = (y * 190) + x
+      rx = (2 * x) + 2
+      ry = (2 * y) + 2
+      gr[i] = cp_suppressed raw rx ry
+      rr[i] = cp_suppressed raw (rx + 1) ry
+      bb[i] = cp_suppressed raw rx (ry + 1)
+      gb[i] = cp_suppressed raw (rx + 1) (ry + 1)
+    end
+  end
+
+  g_r = array i32 36100
+  g_b = array i32 36100
+  for y 1 (cp_p - 1)
+    for x 1 (cp_p - 1)
+      i = (y * 190) + x
+      g_r[i] = cp_green gb[i - 190] gb[i] gr[i + 1] gr[i]
+      g_b[i] = cp_green gr[i + 190] gr[i] gb[i - 1] gb[i]
+    end
+  end
+
+  image = array u8 (cp_m * cp_m * 3)
+  for y 2 (cp_p - 2)
+    for x 2 (cp_p - 2)
+      i = (y * 190) + x
+      r_gr = gr[i] - (cp_avg g_r[i] g_r[i - 1]) + (cp_avg rr[i - 1] rr[i])
+      b_gr = gr[i] - (cp_avg g_b[i] g_b[i - 190]) + (cp_avg bb[i] bb[i - 190])
+      r_gb = gb[i] - (cp_avg g_r[i] g_r[i + 190]) + (cp_avg rr[i] rr[i + 190])
+      b_gb = gb[i] - (cp_avg g_b[i] g_b[i + 1]) + (cp_avg bb[i] bb[i + 1])
+
+      dl = i + 189
+      r_b = g_b[i] - (cp_avg g_r[i] g_r[dl]) + (cp_avg rr[i] rr[dl])
+      if (cp_abs (rr[i] - rr[dl])) >= (cp_abs (rr[i - 1] - rr[i + 190]))
+        r_b = g_b[i] - (cp_avg g_r[i - 1] g_r[i + 190]) + (cp_avg rr[i - 1] rr[i + 190])
+      end
+      ur = i - 189
+      b_r = g_r[i] - (cp_avg g_b[i] g_b[ur]) + (cp_avg bb[i] bb[ur])
+      if (cp_abs (bb[i] - bb[ur])) >= (cp_abs (bb[i + 1] - bb[i - 190]))
+        b_r = g_r[i] - (cp_avg g_b[i + 1] g_b[i - 190]) + (cp_avg bb[i + 1] bb[i - 190])
+      end
+
+      out_off = ((((2 * y) - 4) * cp_m) + ((2 * x) - 4)) * 3
+      cp_put image out_off curve r_gr gr[i] b_gr
+      cp_put image (out_off + 3) curve rr[i] g_r[i] b_r
+      cp_put image (out_off + (3 * cp_m)) curve r_b g_b[i] bb[i]
+      cp_put image (out_off + (3 * cp_m) + 3) curve r_gb gb[i] b_gb
+    end
+  end
+
+  s0 = 0
+  s1 = 0
+  s2 = 0
+  hash = 0xcbf29ce484222325
+  stride = 3 * cp_m
+  for y 1 (cp_m - 1)
+    for x 1 (cp_m - 1)
+      base = ((y * cp_m) + x) * 3
+      for c 0 3
+        at = base + c
+        b0 = cp_avg (cp_avg image[at - 3 - stride] image[at - 3 + stride]) image[at - 3]
+        b1 = cp_avg (cp_avg image[at - stride] image[at + stride]) image[at]
+        b2 = cp_avg (cp_avg image[at + 3 - stride] image[at + 3 + stride]) image[at + 3]
+        unsharp = cp_avg (cp_avg b0 b2) b1
+        v = (2 * image[at]) - unsharp
+        if v < 0; v = 0; elif v > 255; v = 255; end
+        if c == 0; s0 += v
+        elif c == 1; s1 += v
+        else; s2 += v
+        end
+        hash = (hash ^ v) * 0x100000001b3
+      end
+    end
+  end
+  hash ^ (s0 + (s1 << 16) + (s2 << 32))
+
+io cp_stage1_row (raw:i32[], gr_r:i32[], rr_r:i32[], bb_r:i32[], gb_r:i32[], py) -> i64
+  sb = (py & 3) * 190
+  r0 = ((2 * py) + 2) * 384
+  r1 = r0 + 384
+  for x 0 190
+    rx = (2 * x) + 2
+    p0 = r0 + rx
+    br0 = cp_max (cp_max raw[p0 - 2] raw[p0 + 2]) (cp_max raw[p0 - 768] raw[p0 + 768])
+    gr_r[sb + x] = cp_min raw[p0] br0
+
+    p1 = p0 + 1
+    br1 = cp_max (cp_max raw[p1 - 2] raw[p1 + 2]) (cp_max raw[p1 - 768] raw[p1 + 768])
+    rr_r[sb + x] = cp_min raw[p1] br1
+
+    q0 = r1 + rx
+    bb0 = cp_max (cp_max raw[q0 - 2] raw[q0 + 2]) (cp_max raw[q0 - 768] raw[q0 + 768])
+    bb_r[sb + x] = cp_min raw[q0] bb0
+
+    q1 = q0 + 1
+    bg1 = cp_max (cp_max raw[q1 - 2] raw[q1 + 2]) (cp_max raw[q1 - 768] raw[q1 + 768])
+    gb_r[sb + x] = cp_min raw[q1] bg1
+  end
+  0
+
+io cp_stage2_row (gr_r:i32[], gb_r:i32[], g_r_r:i32[], g_b_r:i32[], py) -> i64
+  sm = ((py - 1) & 3) * 190
+  s0 = (py & 3) * 190
+  sp = ((py + 1) & 3) * 190
+  for x 1 189
+    g_r_r[s0 + x] = cp_green gb_r[sm + x] gb_r[s0 + x] gr_r[s0 + x + 1] gr_r[s0 + x]
+    g_b_r[s0 + x] = cp_green gr_r[sp + x] gr_r[s0 + x] gb_r[s0 + x - 1] gb_r[s0 + x]
+  end
+  0
+
+io cp_sharpen_row (rgb:u8[], p_off, c_off, n_off, vb:u8[], acc:i64[]) -> i64
+  for k 0 1116
+    vb[k] = cp_avg (cp_avg rgb[p_off + k] rgb[n_off + k]) rgb[c_off + k]
+  end
+  c0 = acc[0]
+  c1 = acc[1]
+  c2 = acc[2]
+  h = acc[3]
+  for x 1 371
+    o = x * 3
+    u0 = cp_avg (cp_avg vb[o - 3] vb[o + 3]) vb[o]
+    v0 = (2 * rgb[c_off + o]) - u0
+    if v0 < 0; v0 = 0; elif v0 > 255; v0 = 255; end
+
+    u1 = cp_avg (cp_avg vb[o - 2] vb[o + 4]) vb[o + 1]
+    v1 = (2 * rgb[c_off + o + 1]) - u1
+    if v1 < 0; v1 = 0; elif v1 > 255; v1 = 255; end
+
+    u2 = cp_avg (cp_avg vb[o - 1] vb[o + 5]) vb[o + 2]
+    v2 = (2 * rgb[c_off + o + 2]) - u2
+    if v2 < 0; v2 = 0; elif v2 > 255; v2 = 255; end
+
+    c0 += v0
+    c1 += v1
+    c2 += v2
+    h = (h ^ v0) * 0x100000001b3
+    h = (h ^ v1) * 0x100000001b3
+    h = (h ^ v2) * 0x100000001b3
+  end
+  acc[0] = c0
+  acc[1] = c1
+  acc[2] = c2
+  acc[3] = h
+  0
+
+io bench_camera_pipe_optimized (raw:i32[], curve:u8[], cp_p, gr_r:i32[], rr_r:i32[], bb_r:i32[], gb_r:i32[], g_r_r:i32[], g_b_r:i32[], rgb:u8[], vb:u8[], acc:i64[]) -> i64
+  cp_stage1_row raw gr_r rr_r bb_r gb_r 0
+  cp_stage1_row raw gr_r rr_r bb_r gb_r 1
+  cp_stage1_row raw gr_r rr_r bb_r gb_r 2
+  cp_stage1_row raw gr_r rr_r bb_r gb_r 3
+  cp_stage2_row gr_r gb_r g_r_r g_b_r 1
+  cp_stage2_row gr_r gb_r g_r_r g_b_r 2
+
+  acc[0] = 0
+  acc[1] = 0
+  acc[2] = 0
+  acc[3] = 0xcbf29ce484222325
+
+  for y 2 (cp_p - 2)
+    cp_stage1_row raw gr_r rr_r bb_r gb_r (y + 2)
+    cp_stage2_row gr_r gb_r g_r_r g_b_r (y + 1)
+
+    sm = ((y - 1) & 3) * 190
+    sc = (y & 3) * 190
+    sp = ((y + 1) & 3) * 190
+
+    ry0 = (2 * y) - 4
+    ry1 = ry0 + 1
+    out0 = (ry0 & 3) * 1116
+    out1 = (ry1 & 3) * 1116
+
+    for x 2 (cp_p - 2)
+      grv = gr_r[sc + x]
+      rrv = rr_r[sc + x]
+      bbv = bb_r[sc + x]
+      gbv = gb_r[sc + x]
+      gr_v = g_r_r[sc + x]
+      gb_v = g_b_r[sc + x]
+
+      r_gr = grv - (cp_avg gr_v g_r_r[sc + x - 1]) + (cp_avg rr_r[sc + x - 1] rrv)
+      b_gr = grv - (cp_avg gb_v g_b_r[sm + x]) + (cp_avg bbv bb_r[sm + x])
+      r_gb = gbv - (cp_avg gr_v g_r_r[sp + x]) + (cp_avg rrv rr_r[sp + x])
+      b_gb = gbv - (cp_avg gb_v g_b_r[sc + x + 1]) + (cp_avg bbv bb_r[sc + x + 1])
+
+      r_b = 0
+      if (cp_abs (rrv - rr_r[sp + x - 1])) < (cp_abs (rr_r[sc + x - 1] - rr_r[sp + x]))
+        r_b = gb_v - (cp_avg gr_v g_r_r[sp + x - 1]) + (cp_avg rrv rr_r[sp + x - 1])
+      else
+        r_b = gb_v - (cp_avg g_r_r[sc + x - 1] g_r_r[sp + x]) + (cp_avg rr_r[sc + x - 1] rr_r[sp + x])
+      end
+
+      b_r = 0
+      if (cp_abs (bbv - bb_r[sm + x + 1])) < (cp_abs (bb_r[sc + x + 1] - bb_r[sm + x]))
+        b_r = gr_v - (cp_avg gb_v g_b_r[sm + x + 1]) + (cp_avg bbv bb_r[sm + x + 1])
+      else
+        b_r = gr_v - (cp_avg g_b_r[sc + x + 1] g_b_r[sm + x]) + (cp_avg bb_r[sc + x + 1] bb_r[sm + x])
+      end
+
+      ox = ((2 * x) - 4) * 3
+      cp_put rgb (out0 + ox) curve r_gr grv b_gr
+      cp_put rgb (out0 + ox + 3) curve rrv gr_v b_r
+      cp_put rgb (out1 + ox) curve r_b gb_v bbv
+      cp_put rgb (out1 + ox + 3) curve r_gb gbv b_gb
+    end
+
+    if ry0 >= 2
+      cp_sharpen_row rgb (((ry0 - 2) & 3) * 1116) (((ry0 - 1) & 3) * 1116) out0 vb acc
+    end
+    if ry1 >= 2
+      cp_sharpen_row rgb (((ry1 - 2) & 3) * 1116) (((ry1 - 1) & 3) * 1116) out1 vb acc
+    end
+  end
+
+  acc[3] ^ (acc[0] + (acc[1] << 16) + (acc[2] << 32))
+
+# ============================================================================
+# 3. Non-Local Means Denoiser (96x96 dyadic f64, radius=3 -> 7x7 search x 7x7 patch)
+# ============================================================================
+# NL_N = 96, NL_RADIUS = 3, NL_SIDE = 7, NL_P = 102, NL_PAD = 108
+
+io nl_clamp (i, n) -> i64
+  if i < 0 then 0 elif i >= n then n - 1 else i end
+
+io nl_pixel (img:i64[], x, y) -> i64
+  cy = nl_clamp y 96
+  cx = nl_clamp x 96
+  img[(cy * 96) + cx]
+
+io nl_weight (dist) -> i64
+  w = f64_sub 0x3FF0000000000000 (f64_div dist 0x4066800000000000)
+  if w < 0
+    return 0
+  end
+  w = f64_mul w w
+  w = f64_mul w w
+  w = f64_mul w w
+  w = f64_mul w w
+  w = f64_mul w w
+  w = f64_mul w w
+  w = f64_mul w w
+  f64_mul w w
+
+io nl_init (img:i64[], padded:i64[]) -> i64
+  seed = 42
+  for y 0 96
+    for x 0 96
+      grad = (768 * (x + y)) / 192
+      seed = splitmix64_step seed
+      r = splitmix64_mix seed
+      noise = u64_shr r 56
+      q = grad + noise
+      img[(y * 96) + x] = f64_mul (f64_from_i64 q) 0x3F50000000000000
+    end
+  end
+  for y 0 108
+    sy = nl_clamp (y - 6) 96
+    for x 0 108
+      sx = nl_clamp (x - 6) 96
+      padded[(y * 108) + x] = img[(sy * 96) + sx]
+    end
+  end
+  0
+
+io bench_nl_means_idiomatic (img:i64[], nl_n) -> i64
+  nl_p = 102
+  differences = array i64 10404
+  columns = array i64 9792
+  sums = array i64 9216
+  weights = array i64 9216
+
+  for ddy 0 7
+    dy = ddy - 3
+    for ddx 0 7
+      dx = ddx - 3
+      for y 0 nl_p
+        for x 0 nl_p
+          a = nl_pixel img (x - 3) (y - 3)
+          b = nl_pixel img (x - 3 + dx) (y - 3 + dy)
+          d = f64_sub a b
+          differences[(y * nl_p) + x] = f64_mul d d
+        end
+      end
+      for y 0 nl_n
+        for x 0 nl_p
+          s = 0
+          for t 0 7
+            s = f64_add s differences[((y + t) * nl_p) + x]
+          end
+          columns[(y * nl_p) + x] = s
+        end
+      end
+      for y 0 nl_n
+        for x 0 nl_n
+          dist = 0
+          cbase = (y * nl_p) + x
+          for t 0 7
+            dist = f64_add dist columns[cbase + t]
+          end
+          w = nl_weight dist
+          idx = (y * 96) + x
+          sums[idx] = f64_add sums[idx] (f64_mul w (nl_pixel img (x + dx) (y + dy)))
+          weights[idx] = f64_add weights[idx] w
+        end
+      end
+    end
+  end
+
+  sum = 0
+  for i 0 9216
+    val = f64_add (f64_mul (f64_div sums[i] weights[i]) 0x406FE00000000000) 0x3FE0000000000000
+    sum += f64_trunc_i64 val
+  end
+  sum
+
+io bench_nl_means_optimized (img:i64[], pad:i64[], nl_n, sums:i64[], weights:i64[], diff_ring:i64[], col_sum:i64[], pref:i64[]) -> i64
+  mem_set sums 0 (9216 * 8)
+  mem_set weights 0 (9216 * 8)
+  one = 0x3FF0000000000000
+
+  for ddy 0 7
+    dy = ddy - 3
+    for ddx 0 7
+      dx = ddx - 3
+      if dx == 0 && dy == 0
+        for i 0 9216
+          sums[i] = f64_add sums[i] img[i]
+          weights[i] = f64_add weights[i] one
+        end
+        continue
+      end
+      mem_set col_sum 0 (102 * 8)
+      for ry 0 7
+        ab = ((ry + 3) * 108) + 3
+        bb = ((ry + 3 + dy) * 108) + (3 + dx)
+        db = (ry & 7) * 104
+        for x 0 102
+          d = f64_sub pad[ab + x] pad[bb + x]
+          d2 = f64_mul d d
+          diff_ring[db + x] = d2
+          col_sum[x] = f64_add col_sum[x] d2
+        end
+      end
+
+      for y 0 nl_n
+        if y > 0
+          add_y = y + 6
+          ab = ((add_y + 3) * 108) + 3
+          bb = ((add_y + 3 + dy) * 108) + (3 + dx)
+          dnew = (add_y & 7) * 104
+          dold = ((y - 1) & 7) * 104
+          for x 0 102
+            d = f64_sub pad[ab + x] pad[bb + x]
+            d2 = f64_mul d d
+            old = diff_ring[dold + x]
+            diff_ring[dnew + x] = d2
+            col_sum[x] = f64_add (f64_sub col_sum[x] old) d2
+          end
+        end
+
+        acc = 0
+        pref[0] = 0
+        for px 0 102
+          acc = f64_add acc col_sum[px]
+          pref[px + 1] = acc
+        end
+
+        sbase = y * 96
+        nbase = ((y + 6 + dy) * 108) + (6 + dx)
+        for x 0 nl_n
+          dist = f64_sub pref[x + 7] pref[x]
+          w = nl_weight dist
+          sums[sbase + x] = f64_add sums[sbase + x] (f64_mul w pad[nbase + x])
+          weights[sbase + x] = f64_add weights[sbase + x] w
+        end
+      end
+    end
+  end
+
+  sum = 0
+  for i 0 9216
+    val = f64_add (f64_mul (f64_div sums[i] weights[i]) 0x406FE00000000000) 0x3FE0000000000000
+    sum += f64_trunc_i64 val
+  end
+  sum
+
+# ============================================================================
+# 4. Jacobi-2D 5-Point Stencil (256x256 f64 x 30 full ping-pong steps)
+# ============================================================================
+
+io jac_init (init_a:i64[], init_b:i64[]) -> i64
+  inv_n = 0x3F70000000000000
+  for i 0 256
+    for j 0 256
+      idx = (i * 256) + j
+      init_a[idx] = f64_mul (f64_from_i64 ((i * (j + 2)) + 2)) inv_n
+      init_b[idx] = f64_mul (f64_from_i64 ((i * (j + 3)) + 3)) inv_n
+    end
+  end
+  0
+
+io jac_step_idi (from:i64[], to:i64[]) -> i64
+  c02 = 0x3FC999999999999A
+  for i 1 255
+    r = i * 256
+    for j 1 255
+      s = f64_add from[r + j] from[r + j - 1]
+      s = f64_add s from[r + j + 1]
+      s = f64_add s from[r + 256 + j]
+      s = f64_add s from[r - 256 + j]
+      to[r + j] = f64_mul c02 s
+    end
+  end
+  0
+
+io bench_jacobi_2d_idiomatic (init_a:i64[], init_b:i64[], steps) -> i64
+  a = array i64 65536
+  b = array i64 65536
+  mem_copy a init_a (65536 * 8)
+  mem_copy b init_b (65536 * 8)
+
+  for t 0 steps
+    jac_step_idi a b
+    jac_step_idi b a
+  end
+
+  sum = 0
+  for i 0 65536
+    sum = f64_add sum a[i]
+  end
+  avg = f64_div sum 0x40F0000000000000
+  f64_trunc_i64 (f64_add (f64_mul avg 0x412E848000000000) 0x3FE0000000000000)
+
+io jac_stencil_row_opt (up:i64[], up_off, mid:i64[], mid_off, dn:i64[], dn_off, dst:i64[], dst_off) -> i64
+  c02 = 0x3FC999999999999A
+  for j 1 255
+    s = f64_add mid[mid_off + j] mid[mid_off + j - 1]
+    s = f64_add s mid[mid_off + j + 1]
+    s = f64_add s dn[dn_off + j]
+    s = f64_add s up[up_off + j]
+    dst[dst_off + j] = f64_mul c02 s
+  end
+  0
+
+io bench_jacobi_2d_optimized (init_a:i64[], init_b:i64[], steps, a:i64[], b_ring:i64[]) -> i64
+  mem_copy a init_a (65536 * 8)
+  bot_off = 255 * 256
+
+  for t 0 steps
+    bp = 0
+    bc = 256
+    bn = 512
+
+    mem_copy (b_ring + (bp * 8)) init_b (256 * 8)
+    b_ring[bc] = init_b[256]
+    b_ring[bc + 255] = init_b[511]
+    jac_stencil_row_opt a 0 a 256 a 512 b_ring bc
+
+    for i 2 255
+      ib = i * 256
+      b_ring[bn] = init_b[ib]
+      b_ring[bn + 255] = init_b[ib + 255]
+      jac_stencil_row_opt a (ib - 256) a ib a (ib + 256) b_ring bn
+      jac_stencil_row_opt b_ring bp b_ring bc b_ring bn a (ib - 256)
+      tmp = bp
+      bp = bc
+      bc = bn
+      bn = tmp
+    end
+    jac_stencil_row_opt b_ring bp b_ring bc init_b bot_off a (254 * 256)
+  end
+
+  sum = 0
+  for i 0 65536
+    sum = f64_add sum a[i]
+  end
+  avg = f64_div sum 0x40F0000000000000
+  f64_trunc_i64 (f64_add (f64_mul avg 0x412E848000000000) 0x3FE0000000000000)
+
+# ============================================================================
+# Main
+# ============================================================================
+
+io main ()
+  z0 = arg_count
+  bg_n = 256 + z0
+  cp_p = 190 + z0
+  nl_n = 96 + z0
+  jac_steps = 30 + z0
+  min_sample_ns = 15000000
+  num_samples = 15
+
+  # Init Bilateral Grid
+  bg_img = array u8 65536
+  bg_s0 = array i32 19660
+  bg_s1 = array i32 19660
+  bg_c0 = array i32 19660
+  bg_c1 = array i32 19660
+  bg_init bg_img
+
+  # Init Camera Pipe
+  cp_raw = array i32 147456
+  cp_curve = array u8 1024
+  cp_gr = array i32 760
+  cp_rr = array i32 760
+  cp_bb = array i32 760
+  cp_gb = array i32 760
+  cp_g_r = array i32 760
+  cp_g_b = array i32 760
+  cp_rgb = array u8 4464
+  cp_vblur = array u8 1116
+  cp_acc = array i64 4
+  cp_init cp_raw cp_curve
+
+  # Init Non-Local Means
+  nl_img = array i64 9216
+  nl_pad = array i64 11664
+  nl_sums = array i64 9216
+  nl_weights = array i64 9216
+  nl_diff_ring = array i64 832
+  nl_col_sum = array i64 110
+  nl_pref = array i64 110
+  nl_init nl_img nl_pad
+
+  # Init Jacobi-2D
+  jac_init_a = array i64 65536
+  jac_init_b = array i64 65536
+  jac_a = array i64 65536
+  jac_b_ring = array i64 768
+  jac_init jac_init_a jac_init_b
+
+  samples = vec_new 64
+
+  # 1. bilateral_grid idiomatic
+  t0 = clock_ns
+  chk = bench_bilateral_grid_idiomatic bg_img bg_n
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_bilateral_grid_idiomatic bg_img bg_n; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_bilateral_grid_idiomatic bg_img bg_n; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "bilateral_grid" "idiomatic" chk batch samples
+
+  # 2. bilateral_grid optimized
+  t0 = clock_ns
+  chk = bench_bilateral_grid_optimized bg_img bg_n bg_s0 bg_c0 bg_s1 bg_c1
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_bilateral_grid_optimized bg_img bg_n bg_s0 bg_c0 bg_s1 bg_c1; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_bilateral_grid_optimized bg_img bg_n bg_s0 bg_c0 bg_s1 bg_c1; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "bilateral_grid" "optimized" chk batch samples
+
+  # 3. camera_pipe idiomatic
+  t0 = clock_ns
+  chk = bench_camera_pipe_idiomatic cp_raw cp_curve cp_p
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_camera_pipe_idiomatic cp_raw cp_curve cp_p; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_camera_pipe_idiomatic cp_raw cp_curve cp_p; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "camera_pipe" "idiomatic" chk batch samples
+
+  # 4. camera_pipe optimized
+  t0 = clock_ns
+  chk = bench_camera_pipe_optimized cp_raw cp_curve cp_p cp_gr cp_rr cp_bb cp_gb cp_g_r cp_g_b cp_rgb cp_vblur cp_acc
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_camera_pipe_optimized cp_raw cp_curve cp_p cp_gr cp_rr cp_bb cp_gb cp_g_r cp_g_b cp_rgb cp_vblur cp_acc; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_camera_pipe_optimized cp_raw cp_curve cp_p cp_gr cp_rr cp_bb cp_gb cp_g_r cp_g_b cp_rgb cp_vblur cp_acc; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "camera_pipe" "optimized" chk batch samples
+
+  # 5. nl_means idiomatic
+  t0 = clock_ns
+  chk = bench_nl_means_idiomatic nl_img nl_n
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_nl_means_idiomatic nl_img nl_n; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_nl_means_idiomatic nl_img nl_n; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "nl_means" "idiomatic" chk batch samples
+
+  # 6. nl_means optimized
+  t0 = clock_ns
+  chk = bench_nl_means_optimized nl_img nl_pad nl_n nl_sums nl_weights nl_diff_ring nl_col_sum nl_pref
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_nl_means_optimized nl_img nl_pad nl_n nl_sums nl_weights nl_diff_ring nl_col_sum nl_pref; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_nl_means_optimized nl_img nl_pad nl_n nl_sums nl_weights nl_diff_ring nl_col_sum nl_pref; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "nl_means" "optimized" chk batch samples
+
+  # 7. jacobi_2d idiomatic
+  t0 = clock_ns
+  chk = bench_jacobi_2d_idiomatic jac_init_a jac_init_b jac_steps
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_jacobi_2d_idiomatic jac_init_a jac_init_b jac_steps; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_jacobi_2d_idiomatic jac_init_a jac_init_b jac_steps; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "jacobi_2d" "idiomatic" chk batch samples
+
+  # 8. jacobi_2d optimized
+  t0 = clock_ns
+  chk = bench_jacobi_2d_optimized jac_init_a jac_init_b jac_steps jac_a jac_b_ring
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_jacobi_2d_optimized jac_init_a jac_init_b jac_steps jac_a jac_b_ring; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_jacobi_2d_optimized jac_init_a jac_init_b jac_steps jac_a jac_b_ring; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "jacobi_2d" "optimized" chk batch samples
+
+  0

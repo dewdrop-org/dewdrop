@@ -1,0 +1,1183 @@
+// Suite 14: Halide Image Pipelines & 2D Stencils
+namespace bench
+
+// ============================================================================
+// 1. Bilateral Grid (256x256 image, cell=8, levels=16, depth=17, width=34)
+// ============================================================================
+const BG_N: u64 = 256
+const BG_CELL: u64 = 8
+const BG_LEVELS: u64 = 16
+const BG_DEPTH: u64 = 17
+const BG_W: u64 = 34
+const BG_CELLS: u64 = 19652
+
+struct BgScratch {
+    s0: Vec<u32>
+    s1: Vec<u32>
+    c0: Vec<u32>
+    c1: Vec<u32>
+}
+
+@overflow(wrap)
+priv fn bg_init() -> Vec<u8> {
+    let img: Vec<u8> = Vec.filled<u8>(BG_N * BG_N, 0)
+    let state: u64 = 42
+    for y in 0..BG_N {
+        for x in 0..BG_N {
+            let square: i64 = (((x / 32) + (y / 32)) % 2).to_i64() * 128
+            state = splitmix64_step(state)
+            let noise: i64 = (splitmix64_mix(state) >> 59).to_i64()
+            let value: i64 = (((x + y) * 96) / BG_N).to_i64() + square + noise - 16
+            let clamped: i64 = if value < 0 { 0 } else if value > 255 { 255 } else { value }
+            img[y * BG_N + x] = clamped.to_u8()
+        }
+    }
+    img
+}
+
+priv fn bg_scratch_new() -> BgScratch {
+    BgScratch {
+        s0: Vec.filled<u32>(BG_CELLS + 8, 0)
+        s1: Vec.filled<u32>(BG_CELLS + 8, 0)
+        c0: Vec.filled<u32>(BG_CELLS + 8, 0)
+        c1: Vec.filled<u32>(BG_CELLS + 8, 0)
+    }
+}
+
+priv fn bg_blur_idi(from: [f64], mut to: [f64], cells: u64, stride: u64, extent: u64) {
+    let weights: [f64; 5] = [1.0, 4.0, 6.0, 4.0, 1.0]
+    let stride_i: i64 = stride.to_i64()
+    let extent_i: i64 = extent.to_i64()
+    for i in 0..cells {
+        let at: i64 = ((i / stride) % extent).to_i64()
+        let ii: i64 = i.to_i64()
+        let sum: f64 = 0.0
+        for ki in 0u64..5 {
+            let k: i64 = ki.to_i64() - 2
+            let pos: i64 = at + k
+            if pos >= 0 && pos < extent_i {
+                sum += weights[ki] * from[(ii + k * stride_i).to_u64()]
+            }
+        }
+        to[i] = sum
+    }
+}
+
+priv fn bg_blur_grid_idi(mut grid: [f64], mut blurred: [f64]) {
+    bg_blur_idi(grid, mut blurred, BG_CELLS, 1, BG_DEPTH)
+    bg_blur_idi(blurred, mut grid, BG_CELLS, BG_DEPTH, BG_W)
+    bg_blur_idi(grid, mut blurred, BG_CELLS, BG_DEPTH * BG_W, BG_W)
+}
+
+@inline
+priv fn bg_lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+priv fn bg_sample_idi(grid: [f64], x: u64, y: u64, k: u64) -> f64 {
+    let i: u64 = ((y / BG_CELL) * BG_W + (x / BG_CELL)) * BG_DEPTH + (k / BG_LEVELS)
+    let across: u64 = BG_DEPTH
+    let down: u64 = BG_W * BG_DEPTH
+    let tx: f64 = (x % BG_CELL).to_f64() / 8.0
+    let ty: f64 = (y % BG_CELL).to_f64() / 8.0
+    let tz: f64 = (k % BG_LEVELS).to_f64() / 16.0
+    let low: f64 = bg_lerp(
+        bg_lerp(grid[i], grid[i + across], tx),
+        bg_lerp(grid[i + down], grid[i + down + across], tx),
+        ty,
+    )
+    let i1: u64 = i + 1
+    let high: f64 = bg_lerp(
+        bg_lerp(grid[i1], grid[i1 + across], tx),
+        bg_lerp(grid[i1 + down], grid[i1 + down + across], tx),
+        ty,
+    )
+    bg_lerp(low, high, tz)
+}
+
+@overflow(wrap)
+priv fn bench_bilateral_grid_idiomatic(img: [u8], seed: u64) -> u64 {
+    let sums: Vec<f64> = Vec.filled<f64>(BG_CELLS, 0.0)
+    let counts: Vec<f64> = Vec.filled<f64>(BG_CELLS, 0.0)
+    let blurred_sums: Vec<f64> = Vec.filled<f64>(BG_CELLS, 0.0)
+    let blurred_counts: Vec<f64> = Vec.filled<f64>(BG_CELLS, 0.0)
+    let smask: u8 = (seed & 0xff).to_u8()
+
+    for y in 0..BG_N {
+        for x in 0..BG_N {
+            let k: u64 = (img[y * BG_N + x] ^ smask).to_u64()
+            let i: u64 = (((y + 4) / BG_CELL) * BG_W + ((x + 4) / BG_CELL)) * BG_DEPTH
+                + ((k + 8) / BG_LEVELS)
+            sums[i] += k.to_f64()
+            counts[i] += 1.0
+        }
+    }
+
+    let sums_s: [f64] = sums.items.slice_mut(0, BG_CELLS)
+    let bsums_s: [f64] = blurred_sums.items.slice_mut(0, BG_CELLS)
+    bg_blur_grid_idi(mut sums_s, mut bsums_s)
+
+    let counts_s: [f64] = counts.items.slice_mut(0, BG_CELLS)
+    let bcounts_s: [f64] = blurred_counts.items.slice_mut(0, BG_CELLS)
+    bg_blur_grid_idi(mut counts_s, mut bcounts_s)
+
+    let total: u64 = 0
+    let change: u64 = 0
+    for y in 0..BG_N {
+        for x in 0..BG_N {
+            let k: u64 = (img[y * BG_N + x] ^ smask).to_u64()
+            let smoothed: f64 = bg_sample_idi(bsums_s, x, y, k) / bg_sample_idi(bcounts_s, x, y, k)
+            let rounded: i64 = (smoothed + 0.5).to_i64()
+            total += rounded.to_u64()
+            let diff: i64 = rounded - k.to_i64()
+            change += (if diff < 0 { -diff } else { diff }).to_u64()
+        }
+    }
+    (total << 32) ^ change
+}
+
+@overflow(wrap)
+priv fn bg_blur_u32_opt(mut grid: [u32], mut tmp: [u32]) {
+    let n_xy: u64 = BG_W * BG_W
+    for xy in 0..n_xy {
+        let base: u64 = xy * BG_DEPTH
+        tmp[base] = 6 * grid[base] + 4 * grid[base + 1] + grid[base + 2]
+        tmp[base + 1] = 4 * grid[base] + 6 * grid[base + 1] + 4 * grid[base + 2] + grid[base + 3]
+        for z in 2u64..(BG_DEPTH - 2) {
+            tmp[base + z] = grid[base + z - 2]
+                + 4 * (grid[base + z - 1] + grid[base + z + 1])
+                + 6 * grid[base + z]
+                + grid[base + z + 2]
+        }
+        tmp[base + BG_DEPTH - 2] = grid[base + BG_DEPTH - 4]
+            + 4 * grid[base + BG_DEPTH - 3]
+            + 6 * grid[base + BG_DEPTH - 2]
+            + 4 * grid[base + BG_DEPTH - 1]
+        tmp[base + BG_DEPTH - 1] = grid[base + BG_DEPTH - 3]
+            + 4 * grid[base + BG_DEPTH - 2]
+            + 6 * grid[base + BG_DEPTH - 1]
+    }
+
+    let v2: simd<u32, 8> = std.simd.u32x8.splat(2)
+    let v1: simd<u32, 8> = std.simd.u32x8.splat(1)
+    let row_stride: u64 = BG_W * BG_DEPTH
+
+    for gy in 0..BG_W {
+        let rb: u64 = gy * row_stride
+        for z in 0..BG_DEPTH {
+            grid[rb + z] = 6 * tmp[rb + z] + 4 * tmp[rb + BG_DEPTH + z] + tmp[rb + 2 * BG_DEPTH + z]
+            grid[rb + BG_DEPTH + z] = 4 * tmp[rb + z]
+                + 6 * tmp[rb + BG_DEPTH + z]
+                + 4 * tmp[rb + 2 * BG_DEPTH + z]
+                + tmp[rb + 3 * BG_DEPTH + z]
+        }
+        for gx in 2u64..(BG_W - 2) {
+            let p: u64 = rb + gx * BG_DEPTH
+            let z: u64 = 0
+            while z + 8 <= BG_DEPTH {
+                let m2: simd<u32, 8> = std.simd.u32x8.load_slice(tmp, p - 2 * BG_DEPTH + z)
+                let m1: simd<u32, 8> = std.simd.u32x8.load_slice(tmp, p - BG_DEPTH + z)
+                let c0: simd<u32, 8> = std.simd.u32x8.load_slice(tmp, p + z)
+                let p1: simd<u32, 8> = std.simd.u32x8.load_slice(tmp, p + BG_DEPTH + z)
+                let p2: simd<u32, 8> = std.simd.u32x8.load_slice(tmp, p + 2 * BG_DEPTH + z)
+                let s1: simd<u32, 8> = m2 + p2
+                let s4: simd<u32, 8> = (m1 + p1) << v2
+                let s6: simd<u32, 8> = (c0 << v2) + (c0 << v1)
+                std.simd.u32x8.store_slice(s1 + s4 + s6, mut grid, p + z)
+                z += 8
+            }
+            while z < BG_DEPTH {
+                grid[p + z] = tmp[p + z - 2 * BG_DEPTH]
+                    + 4 * (tmp[p + z - BG_DEPTH] + tmp[p + z + BG_DEPTH])
+                    + 6 * tmp[p + z]
+                    + tmp[p + z + 2 * BG_DEPTH]
+                z += 1
+            }
+        }
+        let be: u64 = rb + (BG_W - 2) * BG_DEPTH
+        for z in 0..BG_DEPTH {
+            grid[be + z] = tmp[be - 2 * BG_DEPTH + z]
+                + 4 * tmp[be - BG_DEPTH + z]
+                + 6 * tmp[be + z]
+                + 4 * tmp[be + BG_DEPTH + z]
+            grid[be + BG_DEPTH + z] = tmp[be - BG_DEPTH + z]
+                + 4 * tmp[be + z]
+                + 6 * tmp[be + BG_DEPTH + z]
+        }
+    }
+
+    for i in 0..row_stride {
+        tmp[i] = 6 * grid[i] + 4 * grid[row_stride + i] + grid[2 * row_stride + i]
+        tmp[row_stride + i] = 4 * grid[i]
+            + 6 * grid[row_stride + i]
+            + 4 * grid[2 * row_stride + i]
+            + grid[3 * row_stride + i]
+    }
+    for gy in 2u64..(BG_W - 2) {
+        let p: u64 = gy * row_stride
+        let i: u64 = 0
+        while i + 8 <= row_stride {
+            let m2: simd<u32, 8> = std.simd.u32x8.load_slice(grid, p - 2 * row_stride + i)
+            let m1: simd<u32, 8> = std.simd.u32x8.load_slice(grid, p - row_stride + i)
+            let c0: simd<u32, 8> = std.simd.u32x8.load_slice(grid, p + i)
+            let p1: simd<u32, 8> = std.simd.u32x8.load_slice(grid, p + row_stride + i)
+            let p2: simd<u32, 8> = std.simd.u32x8.load_slice(grid, p + 2 * row_stride + i)
+            let s1: simd<u32, 8> = m2 + p2
+            let s4: simd<u32, 8> = (m1 + p1) << v2
+            let s6: simd<u32, 8> = (c0 << v2) + (c0 << v1)
+            std.simd.u32x8.store_slice(s1 + s4 + s6, mut tmp, p + i)
+            i += 8
+        }
+        while i < row_stride {
+            tmp[p + i] = grid[p + i - 2 * row_stride]
+                + 4 * (grid[p + i - row_stride] + grid[p + i + row_stride])
+                + 6 * grid[p + i]
+                + grid[p + i + 2 * row_stride]
+            i += 1
+        }
+    }
+    let by: u64 = (BG_W - 2) * row_stride
+    for i in 0..row_stride {
+        tmp[by + i] = grid[by - 2 * row_stride + i]
+            + 4 * grid[by - row_stride + i]
+            + 6 * grid[by + i]
+            + 4 * grid[by + row_stride + i]
+        tmp[by + row_stride + i] = grid[by - row_stride + i]
+            + 4 * grid[by + i]
+            + 6 * grid[by + row_stride + i]
+    }
+}
+
+@overflow(wrap)
+priv fn bench_bilateral_grid_optimized(img: [u8], mut ws: BgScratch, seed: u64) -> u64 {
+    let sums: [u32] = ws.s0.items.slice_mut(0, BG_CELLS + 8)
+    let bs: [u32] = ws.s1.items.slice_mut(0, BG_CELLS + 8)
+    let counts: [u32] = ws.c0.items.slice_mut(0, BG_CELLS + 8)
+    let bc: [u32] = ws.c1.items.slice_mut(0, BG_CELLS + 8)
+    let smask: u8 = (seed & 0xff).to_u8()
+
+    for i in 0..BG_CELLS {
+        sums[i] = 0
+        counts[i] = 0
+    }
+
+    for y in 0..BG_N {
+        let gy_base: u64 = ((y + 4) >> 3) * BG_W
+        let rbase: u64 = y * BG_N
+        for x in 0..BG_N {
+            let k: u32 = (img[rbase + x] ^ smask).to_u32()
+            let idx: u64 = (gy_base + ((x + 4) >> 3)) * BG_DEPTH + ((k + 8) >> 4).to_u64()
+            sums[idx] += k
+            counts[idx] += 1
+        }
+    }
+
+    bg_blur_u32_opt(mut sums, mut bs)
+    bg_blur_u32_opt(mut counts, mut bc)
+
+    let across: u64 = BG_DEPTH
+    let down: u64 = BG_W * BG_DEPTH
+    let total: u64 = 0
+    let change: u64 = 0
+
+    for y in 0..BG_N {
+        let gy_base: u64 = (y >> 3) * BG_W
+        let fy: u64 = y & 7
+        let iy: u64 = 8 - fy
+        let rbase: u64 = y * BG_N
+        for x in 0..BG_N {
+            let k: u64 = (img[rbase + x] ^ smask).to_u64()
+            let fx: u64 = x & 7
+            let ix: u64 = 8 - fx
+            let fz: u64 = k & 15
+            let iz: u64 = 16 - fz
+            let idx: u64 = (gy_base + (x >> 3)) * BG_DEPTH + (k >> 4)
+
+            let s_low: u64 = (bs[idx].to_u64() * ix + bs[idx + across].to_u64() * fx) * iy
+                + (bs[idx + down].to_u64() * ix + bs[idx + down + across].to_u64() * fx) * fy
+            let s_hi: u64 = (bs[idx + 1].to_u64() * ix + bs[idx + 1 + across].to_u64() * fx) * iy
+                + (bs[idx + 1 + down].to_u64() * ix + bs[idx + 1 + down + across].to_u64() * fx) * fy
+            let s_val: u64 = s_low * iz + s_hi * fz
+
+            let c_low: u64 = (bc[idx].to_u64() * ix + bc[idx + across].to_u64() * fx) * iy
+                + (bc[idx + down].to_u64() * ix + bc[idx + down + across].to_u64() * fx) * fy
+            let c_hi: u64 = (bc[idx + 1].to_u64() * ix + bc[idx + 1 + across].to_u64() * fx) * iy
+                + (bc[idx + 1 + down].to_u64() * ix + bc[idx + 1 + down + across].to_u64() * fx) * fy
+            let c_val: u64 = c_low * iz + c_hi * fz
+
+            let smoothed: f64 = s_val.to_i64().to_f64() / c_val.to_i64().to_f64()
+            let rounded: i64 = (smoothed + 0.5).to_i64()
+            total += rounded.to_u64()
+            let diff: i64 = rounded - k.to_i64()
+            change += (if diff < 0 { -diff } else { diff }).to_u64()
+        }
+    }
+    (total << 32) ^ change
+}
+
+// ============================================================================
+// 2. Camera Pipe (384x384 Bayer raw -> 370x370 sharpened RGB)
+// ============================================================================
+const CP_N: u64 = 384
+const CP_P: u64 = 190
+const CP_M: u64 = 372
+
+struct CpData {
+    raw: Vec<u16>
+    curve: Vec<u8>
+}
+
+struct CpScratch {
+    gr: Vec<u16>
+    rr: Vec<u16>
+    bb: Vec<u16>
+    gb: Vec<u16>
+    g_r: Vec<u16>
+    g_b: Vec<u16>
+    rgb: Vec<u8>
+    vblur: Vec<u8>
+}
+
+@inline
+priv fn cp_max(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+@inline
+priv fn cp_min(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+@inline
+priv fn cp_abs(a: i32) -> i32 {
+    if a < 0 { -a } else { a }
+}
+
+@inline
+@overflow(wrap)
+priv fn cp_avg(a: i32, b: i32) -> i32 {
+    (a + b + 1) >> 1
+}
+
+@overflow(wrap)
+priv fn cp_init() -> CpData {
+    let raw: Vec<u16> = Vec.filled<u16>(CP_N * CP_N, 0)
+    let curve: Vec<u8> = Vec.filled<u8>(1024, 0)
+    let state: u64 = 0
+    for y in 0..CP_N {
+        for x in 0..CP_N {
+            let base: i32 = if (x & 1) == (y & 1) {
+                32 + ((768 * y) / CP_N).to_i32()
+            } else if (y & 1) == 0 {
+                32 + ((768 * x) / CP_N).to_i32()
+            } else {
+                32 + ((384 * (x + y)) / CP_N).to_i32()
+            }
+            if (((x / 32) + (y / 32)) & 1) == 1 {
+                base += 160
+            }
+            state = splitmix64_step(state)
+            let r: u64 = splitmix64_mix(state)
+            raw[y * CP_N + x] = if (r >> 54) == 0 {
+                1023
+            } else {
+                (base + (r & 63).to_i32()).to_u16()
+            }
+        }
+    }
+
+    let b: f64 = 2.0 - std.f64.sqrt(2.0)
+    let a: f64 = 2.0 - 2.0 * b
+    for v in 0u64..1024 {
+        if v <= 25 {
+            curve[v] = 0
+            continue
+        }
+        let g: f64 = std.f64.sqrt((v - 25).to_f64() / 998.0)
+        let z: f64 = if g > 0.5 {
+            let h: f64 = 1.0 - g
+            1.0 - (a * h * h + b * h)
+        } else {
+            a * g * g + b * g
+        }
+        curve[v] = (z * 255.0 + 0.5).to_u8()
+    }
+
+    CpData { raw, curve }
+}
+
+priv fn cp_scratch_new() -> CpScratch {
+    CpScratch {
+        gr: Vec.filled<u16>(4 * CP_P, 0)
+        rr: Vec.filled<u16>(4 * CP_P, 0)
+        bb: Vec.filled<u16>(4 * CP_P, 0)
+        gb: Vec.filled<u16>(4 * CP_P, 0)
+        g_r: Vec.filled<u16>(4 * CP_P, 0)
+        g_b: Vec.filled<u16>(4 * CP_P, 0)
+        rgb: Vec.filled<u8>(4 * CP_M * 3, 0)
+        vblur: Vec.filled<u8>(CP_M * 3, 0)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn cp_suppressed(raw: [u16], x: u64, y: u64, smask: u16) -> u16 {
+    let i: u64 = y * CP_N + x
+    let brightest: i32 = cp_max(
+        cp_max((raw[i - 2] ^ smask).to_i32(), (raw[i + 2] ^ smask).to_i32()),
+        cp_max((raw[i - 2 * CP_N] ^ smask).to_i32(), (raw[i + 2 * CP_N] ^ smask).to_i32()),
+    )
+    cp_min((raw[i] ^ smask).to_i32(), brightest).to_u16()
+}
+
+@inline
+@overflow(wrap)
+priv fn cp_green(along: i32, along_next: i32, across: i32, across_next: i32) -> u16 {
+    if cp_abs(across - across_next) < cp_abs(along - along_next) {
+        cp_avg(across, across_next).to_u16()
+    } else {
+        cp_avg(along, along_next).to_u16()
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn cp_put(curve: [u8], mut out: [u8], off: u64, r: i32, g: i32, b: i32) {
+    let v0: i32 = (-10220 + 548 * r - 103 * g + 7 * b) >> 8
+    let v1: i32 = (-7254 - 96 * r + 373 * g + 61 * b) >> 8
+    let v2: i32 = (-5562 - 30 * r - 260 * g + 882 * b) >> 8
+    out[off] = curve[cp_min(cp_max(v0, 0), 1023).to_u64()]
+    out[off + 1] = curve[cp_min(cp_max(v1, 0), 1023).to_u64()]
+    out[off + 2] = curve[cp_min(cp_max(v2, 0), 1023).to_u64()]
+}
+
+@overflow(wrap)
+priv fn bench_camera_pipe_idiomatic(data: CpData, seed: u64) -> u64 {
+    let raw: [u16] = data.raw.view_of()
+    let curve: [u8] = data.curve.view_of()
+    let smask: u16 = (seed & 0x3ff).to_u16()
+
+    let gr: Vec<u16> = Vec.filled<u16>(CP_P * CP_P, 0)
+    let rr: Vec<u16> = Vec.filled<u16>(CP_P * CP_P, 0)
+    let bb: Vec<u16> = Vec.filled<u16>(CP_P * CP_P, 0)
+    let gb: Vec<u16> = Vec.filled<u16>(CP_P * CP_P, 0)
+
+    for y in 0..CP_P {
+        for x in 0..CP_P {
+            let i: u64 = y * CP_P + x
+            let rx: u64 = 2 * x + 2
+            let ry: u64 = 2 * y + 2
+            gr[i] = cp_suppressed(raw, rx, ry, smask)
+            rr[i] = cp_suppressed(raw, rx + 1, ry, smask)
+            bb[i] = cp_suppressed(raw, rx, ry + 1, smask)
+            gb[i] = cp_suppressed(raw, rx + 1, ry + 1, smask)
+        }
+    }
+
+    let g_r: Vec<u16> = Vec.filled<u16>(CP_P * CP_P, 0)
+    let g_b: Vec<u16> = Vec.filled<u16>(CP_P * CP_P, 0)
+    for y in 1..(CP_P - 1) {
+        for x in 1..(CP_P - 1) {
+            let i: u64 = y * CP_P + x
+            g_r[i] = cp_green(gb[i - CP_P].to_i32(), gb[i].to_i32(), gr[i + 1].to_i32(), gr[i].to_i32())
+            g_b[i] = cp_green(gr[i + CP_P].to_i32(), gr[i].to_i32(), gb[i - 1].to_i32(), gb[i].to_i32())
+        }
+    }
+
+    let image: Vec<u8> = Vec.filled<u8>(CP_M * CP_M * 3, 0)
+    let img_s: [u8] = image.items.slice_mut(0, CP_M * CP_M * 3)
+    for y in 2..(CP_P - 2) {
+        for x in 2..(CP_P - 2) {
+            let i: u64 = y * CP_P + x
+            let r_gr: i32 = gr[i].to_i32() - cp_avg(g_r[i].to_i32(), g_r[i - 1].to_i32()) + cp_avg(rr[i - 1].to_i32(), rr[i].to_i32())
+            let b_gr: i32 = gr[i].to_i32() - cp_avg(g_b[i].to_i32(), g_b[i - CP_P].to_i32()) + cp_avg(bb[i].to_i32(), bb[i - CP_P].to_i32())
+            let r_gb: i32 = gb[i].to_i32() - cp_avg(g_r[i].to_i32(), g_r[i + CP_P].to_i32()) + cp_avg(rr[i].to_i32(), rr[i + CP_P].to_i32())
+            let b_gb: i32 = gb[i].to_i32() - cp_avg(g_b[i].to_i32(), g_b[i + 1].to_i32()) + cp_avg(bb[i].to_i32(), bb[i + 1].to_i32())
+
+            let down_left: u64 = i + CP_P - 1
+            let r_b: i32 = if cp_abs(rr[i].to_i32() - rr[down_left].to_i32()) < cp_abs(rr[i - 1].to_i32() - rr[i + CP_P].to_i32()) {
+                g_b[i].to_i32() - cp_avg(g_r[i].to_i32(), g_r[down_left].to_i32()) + cp_avg(rr[i].to_i32(), rr[down_left].to_i32())
+            } else {
+                g_b[i].to_i32() - cp_avg(g_r[i - 1].to_i32(), g_r[i + CP_P].to_i32()) + cp_avg(rr[i - 1].to_i32(), rr[i + CP_P].to_i32())
+            }
+            let up_right: u64 = i - CP_P + 1
+            let b_r: i32 = if cp_abs(bb[i].to_i32() - bb[up_right].to_i32()) < cp_abs(bb[i + 1].to_i32() - bb[i - CP_P].to_i32()) {
+                g_r[i].to_i32() - cp_avg(g_b[i].to_i32(), g_b[up_right].to_i32()) + cp_avg(bb[i].to_i32(), bb[up_right].to_i32())
+            } else {
+                g_r[i].to_i32() - cp_avg(g_b[i + 1].to_i32(), g_b[i - CP_P].to_i32()) + cp_avg(bb[i + 1].to_i32(), bb[i - CP_P].to_i32())
+            }
+
+            let out_off: u64 = ((2 * y - 4) * CP_M + (2 * x - 4)) * 3
+            cp_put(curve, mut img_s, out_off, r_gr, gr[i].to_i32(), b_gr)
+            cp_put(curve, mut img_s, out_off + 3, rr[i].to_i32(), g_r[i].to_i32(), b_r)
+            cp_put(curve, mut img_s, out_off + 3 * CP_M, r_b, g_b[i].to_i32(), bb[i].to_i32())
+            cp_put(curve, mut img_s, out_off + 3 * CP_M + 3, r_gb, gb[i].to_i32(), b_gb)
+        }
+    }
+
+    let s0: u64 = 0
+    let s1: u64 = 0
+    let s2: u64 = 0
+    let hash: u64 = 0xcbf29ce484222325
+    let row3: u64 = 3 * CP_M
+    for y in 1..(CP_M - 1) {
+        for x in 1..(CP_M - 1) {
+            for c in 0u64..3 {
+                let at: u64 = (y * CP_M + x) * 3 + c
+                let b0: i32 = cp_avg(cp_avg(img_s[at - row3 - 3].to_i32(), img_s[at + row3 - 3].to_i32()), img_s[at - 3].to_i32())
+                let b1: i32 = cp_avg(cp_avg(img_s[at - row3].to_i32(), img_s[at + row3].to_i32()), img_s[at].to_i32())
+                let b2: i32 = cp_avg(cp_avg(img_s[at - row3 + 3].to_i32(), img_s[at + row3 + 3].to_i32()), img_s[at + 3].to_i32())
+                let unsharp: i32 = cp_avg(cp_avg(b0, b2), b1)
+                let v: u64 = cp_min(cp_max(2 * img_s[at].to_i32() - unsharp, 0), 255).to_u64()
+                if c == 0 { s0 += v } else if c == 1 { s1 += v } else { s2 += v }
+                hash = (hash ^ v) * 0x100000001b3
+            }
+        }
+    }
+    hash ^ (s0 + (s1 << 16) + (s2 << 32))
+}
+
+@inline
+@overflow(wrap)
+priv fn cp_stage1_row(
+    raw: [u16],
+    mut gr: [u16],
+    mut rr: [u16],
+    mut bb: [u16],
+    mut gb: [u16],
+    py: u64,
+    smask: u16,
+) {
+    let sb: u64 = (py & 3) * CP_P
+    let r0: u64 = (2 * py + 2) * CP_N
+    let r1: u64 = r0 + CP_N
+    let two_n: u64 = 2 * CP_N
+    for x in 0..CP_P {
+        let rx: u64 = 2 * x + 2
+        let br0: i32 = cp_max(
+            cp_max((raw[r0 + rx - 2] ^ smask).to_i32(), (raw[r0 + rx + 2] ^ smask).to_i32()),
+            cp_max((raw[r0 + rx - two_n] ^ smask).to_i32(), (raw[r0 + rx + two_n] ^ smask).to_i32()),
+        )
+        gr[sb + x] = cp_min((raw[r0 + rx] ^ smask).to_i32(), br0).to_u16()
+
+        let rx1: u64 = rx + 1
+        let br1: i32 = cp_max(
+            cp_max((raw[r0 + rx1 - 2] ^ smask).to_i32(), (raw[r0 + rx1 + 2] ^ smask).to_i32()),
+            cp_max((raw[r0 + rx1 - two_n] ^ smask).to_i32(), (raw[r0 + rx1 + two_n] ^ smask).to_i32()),
+        )
+        rr[sb + x] = cp_min((raw[r0 + rx1] ^ smask).to_i32(), br1).to_u16()
+
+        let bb0: i32 = cp_max(
+            cp_max((raw[r1 + rx - 2] ^ smask).to_i32(), (raw[r1 + rx + 2] ^ smask).to_i32()),
+            cp_max((raw[r1 + rx - two_n] ^ smask).to_i32(), (raw[r1 + rx + two_n] ^ smask).to_i32()),
+        )
+        bb[sb + x] = cp_min((raw[r1 + rx] ^ smask).to_i32(), bb0).to_u16()
+
+        let bg1: i32 = cp_max(
+            cp_max((raw[r1 + rx1 - 2] ^ smask).to_i32(), (raw[r1 + rx1 + 2] ^ smask).to_i32()),
+            cp_max((raw[r1 + rx1 - two_n] ^ smask).to_i32(), (raw[r1 + rx1 + two_n] ^ smask).to_i32()),
+        )
+        gb[sb + x] = cp_min((raw[r1 + rx1] ^ smask).to_i32(), bg1).to_u16()
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn cp_stage2_row(
+    gr: [u16],
+    gb: [u16],
+    mut g_r: [u16],
+    mut g_b: [u16],
+    py: u64,
+) {
+    let sm: u64 = ((py - 1) & 3) * CP_P
+    let s0: u64 = (py & 3) * CP_P
+    let sp: u64 = ((py + 1) & 3) * CP_P
+    for x in 1..(CP_P - 1) {
+        g_r[s0 + x] = cp_green(gb[sm + x].to_i32(), gb[s0 + x].to_i32(), gr[s0 + x + 1].to_i32(), gr[s0 + x].to_i32())
+        g_b[s0 + x] = cp_green(gr[sp + x].to_i32(), gr[s0 + x].to_i32(), gb[s0 + x - 1].to_i32(), gb[s0 + x].to_i32())
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn cp_sharpen_row(
+    rgb: [u8],
+    prev_off: u64,
+    cur_off: u64,
+    next_off: u64,
+    mut vb: [u8],
+    mut s0: u64,
+    mut s1: u64,
+    mut s2: u64,
+    mut hash: u64,
+) {
+    let len: u64 = CP_M * 3
+    for k in 0..len {
+        vb[k] = cp_avg(cp_avg(rgb[prev_off + k].to_i32(), rgb[next_off + k].to_i32()), rgb[cur_off + k].to_i32()).to_u8()
+    }
+    for x in 1..(CP_M - 1) {
+        let o: u64 = x * 3
+        let u0: i32 = cp_avg(cp_avg(vb[o - 3].to_i32(), vb[o + 3].to_i32()), vb[o].to_i32())
+        let v0: u64 = cp_min(cp_max(2 * rgb[cur_off + o].to_i32() - u0, 0), 255).to_u64()
+        let u1: i32 = cp_avg(cp_avg(vb[o - 2].to_i32(), vb[o + 4].to_i32()), vb[o + 1].to_i32())
+        let v1: u64 = cp_min(cp_max(2 * rgb[cur_off + o + 1].to_i32() - u1, 0), 255).to_u64()
+        let u2: i32 = cp_avg(cp_avg(vb[o - 1].to_i32(), vb[o + 5].to_i32()), vb[o + 2].to_i32())
+        let v2: u64 = cp_min(cp_max(2 * rgb[cur_off + o + 2].to_i32() - u2, 0), 255).to_u64()
+        s0 += v0
+        s1 += v1
+        s2 += v2
+        hash = (hash ^ v0) * 0x100000001b3
+        hash = (hash ^ v1) * 0x100000001b3
+        hash = (hash ^ v2) * 0x100000001b3
+    }
+}
+
+@overflow(wrap)
+priv fn bench_camera_pipe_optimized(data: CpData, mut ws: CpScratch, seed: u64) -> u64 {
+    let raw: [u16] = data.raw.view_of()
+    let curve: [u8] = data.curve.view_of()
+    let smask: u16 = (seed & 0x3ff).to_u16()
+
+    let gr: [u16] = ws.gr.items.slice_mut(0, 4 * CP_P)
+    let rr: [u16] = ws.rr.items.slice_mut(0, 4 * CP_P)
+    let bb: [u16] = ws.bb.items.slice_mut(0, 4 * CP_P)
+    let gb: [u16] = ws.gb.items.slice_mut(0, 4 * CP_P)
+    let g_r: [u16] = ws.g_r.items.slice_mut(0, 4 * CP_P)
+    let g_b: [u16] = ws.g_b.items.slice_mut(0, 4 * CP_P)
+    let rgb: [u8] = ws.rgb.items.slice_mut(0, 4 * CP_M * 3)
+    let vb: [u8] = ws.vblur.items.slice_mut(0, CP_M * 3)
+
+    cp_stage1_row(raw, mut gr, mut rr, mut bb, mut gb, 0, smask)
+    cp_stage1_row(raw, mut gr, mut rr, mut bb, mut gb, 1, smask)
+    cp_stage1_row(raw, mut gr, mut rr, mut bb, mut gb, 2, smask)
+    cp_stage1_row(raw, mut gr, mut rr, mut bb, mut gb, 3, smask)
+    cp_stage2_row(gr, gb, mut g_r, mut g_b, 1)
+    cp_stage2_row(gr, gb, mut g_r, mut g_b, 2)
+
+    let s0: u64 = 0
+    let s1: u64 = 0
+    let s2: u64 = 0
+    let hash: u64 = 0xcbf29ce484222325
+    let rgb_stride: u64 = CP_M * 3
+
+    for y in 2..(CP_P - 2) {
+        cp_stage1_row(raw, mut gr, mut rr, mut bb, mut gb, y + 2, smask)
+        cp_stage2_row(gr, gb, mut g_r, mut g_b, y + 1)
+
+        let sm: u64 = ((y - 1) & 3) * CP_P
+        let sc: u64 = (y & 3) * CP_P
+        let sp: u64 = ((y + 1) & 3) * CP_P
+
+        let ry0: u64 = 2 * y - 4
+        let ry1: u64 = ry0 + 1
+        let out0: u64 = (ry0 & 3) * rgb_stride
+        let out1: u64 = (ry1 & 3) * rgb_stride
+
+        for x in 2..(CP_P - 2) {
+            let grv: i32 = gr[sc + x].to_i32()
+            let rrv: i32 = rr[sc + x].to_i32()
+            let bbv: i32 = bb[sc + x].to_i32()
+            let gbv: i32 = gb[sc + x].to_i32()
+            let gr_v: i32 = g_r[sc + x].to_i32()
+            let gb_v: i32 = g_b[sc + x].to_i32()
+
+            let r_gr: i32 = grv - cp_avg(gr_v, g_r[sc + x - 1].to_i32()) + cp_avg(rr[sc + x - 1].to_i32(), rrv)
+            let b_gr: i32 = grv - cp_avg(gb_v, g_b[sm + x].to_i32()) + cp_avg(bbv, bb[sm + x].to_i32())
+            let r_gb: i32 = gbv - cp_avg(gr_v, g_r[sp + x].to_i32()) + cp_avg(rrv, rr[sp + x].to_i32())
+            let b_gb: i32 = gbv - cp_avg(gb_v, g_b[sc + x + 1].to_i32()) + cp_avg(bbv, bb[sc + x + 1].to_i32())
+
+            let r_b: i32 = if cp_abs(rrv - rr[sp + x - 1].to_i32()) < cp_abs(rr[sc + x - 1].to_i32() - rr[sp + x].to_i32()) {
+                gb_v - cp_avg(gr_v, g_r[sp + x - 1].to_i32()) + cp_avg(rrv, rr[sp + x - 1].to_i32())
+            } else {
+                gb_v - cp_avg(g_r[sc + x - 1].to_i32(), g_r[sp + x].to_i32()) + cp_avg(rr[sc + x - 1].to_i32(), rr[sp + x].to_i32())
+            }
+
+            let b_r: i32 = if cp_abs(bbv - bb[sm + x + 1].to_i32()) < cp_abs(bb[sc + x + 1].to_i32() - bb[sm + x].to_i32()) {
+                gr_v - cp_avg(gb_v, g_b[sm + x + 1].to_i32()) + cp_avg(bbv, bb[sm + x + 1].to_i32())
+            } else {
+                gr_v - cp_avg(g_b[sc + x + 1].to_i32(), g_b[sm + x].to_i32()) + cp_avg(bb[sc + x + 1].to_i32(), bb[sm + x].to_i32())
+            }
+
+            let ox: u64 = (2 * x - 4) * 3
+            cp_put(curve, mut rgb, out0 + ox, r_gr, grv, b_gr)
+            cp_put(curve, mut rgb, out0 + ox + 3, rrv, gr_v, b_r)
+            cp_put(curve, mut rgb, out1 + ox, r_b, gb_v, bbv)
+            cp_put(curve, mut rgb, out1 + ox + 3, r_gb, gbv, b_gb)
+        }
+
+        if ry0 >= 2 {
+            cp_sharpen_row(
+                rgb,
+                ((ry0 - 2) & 3) * rgb_stride,
+                ((ry0 - 1) & 3) * rgb_stride,
+                out0,
+                mut vb,
+                mut s0,
+                mut s1,
+                mut s2,
+                mut hash,
+            )
+        }
+        if ry1 >= 2 {
+            cp_sharpen_row(
+                rgb,
+                ((ry1 - 2) & 3) * rgb_stride,
+                ((ry1 - 1) & 3) * rgb_stride,
+                out1,
+                mut vb,
+                mut s0,
+                mut s1,
+                mut s2,
+                mut hash,
+            )
+        }
+    }
+
+    hash ^ (s0 + (s1 << 16) + (s2 << 32))
+}
+
+// ============================================================================
+// 3. Non-Local Means Denoiser (96x96 dyadic f64, radius=3 -> 7x7 search x 7x7 patch)
+// ============================================================================
+const NL_N: u64 = 96
+const NL_RADIUS: i64 = 3
+const NL_SIDE: u64 = 7
+const NL_P: u64 = 102
+const NL_PAD: u64 = 108
+const NL_RING_STRIDE: u64 = 112
+
+struct NlData {
+    image: Vec<f64>
+    padded: Vec<f64>
+}
+
+struct NlScratch {
+    sums: Vec<f64>
+    weights: Vec<f64>
+    diff_ring: Vec<f64>
+    col_sum: Vec<f64>
+    pref: Vec<f64>
+}
+
+@inline
+priv fn nl_clamp(i: i64, n: i64) -> u64 {
+    if i < 0 { 0 } else if i >= n { (n - 1).to_u64() } else { i.to_u64() }
+}
+
+@inline
+priv fn nl_pixel(img: [f64], x: i64, y: i64) -> f64 {
+    img[nl_clamp(y, NL_N.to_i64()) * NL_N + nl_clamp(x, NL_N.to_i64())]
+}
+
+@inline
+priv fn nl_weight(dist: f64) -> f64 {
+    let w: f64 = 1.0 - dist / 180.0
+    if w < 0.0 {
+        return 0.0
+    }
+    w *= w
+    w *= w
+    w *= w
+    w *= w
+    w *= w
+    w *= w
+    w *= w
+    w *= w
+    w
+}
+
+@overflow(wrap)
+priv fn nl_init() -> NlData {
+    let image: Vec<f64> = Vec.filled<f64>(NL_N * NL_N, 0.0)
+    let padded: Vec<f64> = Vec.filled<f64>(NL_PAD * NL_PAD, 0.0)
+    let state: u64 = 42
+    for y in 0..NL_N {
+        for x in 0..NL_N {
+            let grad: u64 = (768 * (x + y)) / (2 * NL_N)
+            state = splitmix64_step(state)
+            let noise: u64 = splitmix64_mix(state) >> 56
+            let q: u64 = grad + noise
+            image[y * NL_N + x] = q.to_f64() * (1.0 / 1024.0)
+        }
+    }
+    for y in 0..NL_PAD {
+        let sy: u64 = nl_clamp(y.to_i64() - 2 * NL_RADIUS, NL_N.to_i64())
+        for x in 0..NL_PAD {
+            let sx: u64 = nl_clamp(x.to_i64() - 2 * NL_RADIUS, NL_N.to_i64())
+            padded[y * NL_PAD + x] = image[sy * NL_N + sx]
+        }
+    }
+    NlData { image, padded }
+}
+
+priv fn nl_scratch_new() -> NlScratch {
+    NlScratch {
+        sums: Vec.filled<f64>(NL_N * NL_N, 0.0)
+        weights: Vec.filled<f64>(NL_N * NL_N, 0.0)
+        diff_ring: Vec.filled<f64>(8 * NL_RING_STRIDE, 0.0)
+        col_sum: Vec.filled<f64>(NL_RING_STRIDE, 0.0)
+        pref: Vec.filled<f64>(NL_RING_STRIDE, 0.0)
+    }
+}
+
+@overflow(wrap)
+priv fn bench_nl_means_idiomatic(data: NlData, seed: u64) -> u64 {
+    let img: [f64] = data.image.view_of()
+    let differences: Vec<f64> = Vec.filled<f64>(NL_P * NL_P, 0.0)
+    let columns: Vec<f64> = Vec.filled<f64>(NL_N * NL_P, 0.0)
+    let sums: Vec<f64> = Vec.filled<f64>(NL_N * NL_N, 0.0)
+    let weights: Vec<f64> = Vec.filled<f64>(NL_N * NL_N, 0.0)
+    let s0: f64 = seed_f64(0.0, seed)
+
+    for dyi in 0u64..NL_SIDE {
+        let dy: i64 = dyi.to_i64() - NL_RADIUS
+        for dxi in 0u64..NL_SIDE {
+            let dx: i64 = dxi.to_i64() - NL_RADIUS
+            for y in 0..NL_P {
+                let yi: i64 = y.to_i64() - NL_RADIUS
+                for x in 0..NL_P {
+                    let xi: i64 = x.to_i64() - NL_RADIUS
+                    let d: f64 = nl_pixel(img, xi, yi) - nl_pixel(img, xi + dx, yi + dy)
+                    differences[y * NL_P + x] = d * d
+                }
+            }
+            for y in 0..NL_N {
+                for x in 0..NL_P {
+                    let s: f64 = 0.0
+                    for t in 0..NL_SIDE {
+                        s += differences[(y + t) * NL_P + x]
+                    }
+                    columns[y * NL_P + x] = s
+                }
+            }
+            for y in 0..NL_N {
+                let yi: i64 = y.to_i64()
+                for x in 0..NL_N {
+                    let dist: f64 = s0
+                    for t in 0..NL_SIDE {
+                        dist += columns[y * NL_P + x + t]
+                    }
+                    let w: f64 = nl_weight(dist)
+                    sums[y * NL_N + x] += w * nl_pixel(img, x.to_i64() + dx, yi + dy)
+                    weights[y * NL_N + x] += w
+                }
+            }
+        }
+    }
+
+    let sum: u64 = 0
+    for i in 0..(NL_N * NL_N) {
+        sum += ((sums[i] / weights[i]) * 255.0 + 0.5).to_i64().to_u64()
+    }
+    sum
+}
+
+@overflow(wrap)
+priv fn bench_nl_means_optimized(data: NlData, mut ws: NlScratch, seed: u64) -> u64 {
+    let img: [f64] = data.image.view_of()
+    let pad: [f64] = data.padded.view_of()
+    let sums: [f64] = ws.sums.items.slice_mut(0, NL_N * NL_N)
+    let weights: [f64] = ws.weights.items.slice_mut(0, NL_N * NL_N)
+    let diff_ring: [f64] = ws.diff_ring.items.slice_mut(0, 8 * NL_RING_STRIDE)
+    let col_sum: [f64] = ws.col_sum.items.slice_mut(0, NL_RING_STRIDE)
+    let pref: [f64] = ws.pref.items.slice_mut(0, NL_RING_STRIDE)
+
+    let zero_s: f64 = seed_f64(0.0, seed)
+    for i in 0..(NL_N * NL_N) {
+        sums[i] = zero_s
+        weights[i] = 0.0
+    }
+
+    let v_one: simd<f64, 4> = std.simd.f64x4.splat(1.0)
+    let v_zero: simd<f64, 4> = std.simd.f64x4.splat(0.0)
+    let v_180: simd<f64, 4> = std.simd.f64x4.splat(180.0)
+    let rad_u: u64 = NL_RADIUS.to_u64()
+
+    for dyi in 0u64..NL_SIDE {
+        let dy: i64 = dyi.to_i64() - NL_RADIUS
+        for dxi in 0u64..NL_SIDE {
+            let dx: i64 = dxi.to_i64() - NL_RADIUS
+            if dx == 0 && dy == 0 {
+                for i in 0..(NL_N * NL_N) {
+                    sums[i] += img[i]
+                    weights[i] += 1.0
+                }
+                continue
+            }
+
+            for px in 0..NL_P {
+                col_sum[px] = 0.0
+            }
+            for ry in 0..NL_SIDE {
+                let ab: u64 = (ry + rad_u) * NL_PAD + rad_u
+                let bb: u64 = ((ry.to_i64() + NL_RADIUS + dy).to_u64()) * NL_PAD + (NL_RADIUS + dx).to_u64()
+                let dr: u64 = (ry & 7) * NL_RING_STRIDE
+                let x: u64 = 0
+                while x + 4 <= NL_P {
+                    let d: simd<f64, 4> = std.simd.f64x4.load_slice(pad, ab + x) - std.simd.f64x4.load_slice(pad, bb + x)
+                    let d2: simd<f64, 4> = d * d
+                    std.simd.f64x4.store_slice(d2, mut diff_ring, dr + x)
+                    let cs: simd<f64, 4> = std.simd.f64x4.load_slice(col_sum, x) + d2
+                    std.simd.f64x4.store_slice(cs, mut col_sum, x)
+                    x += 4
+                }
+                while x < NL_P {
+                    let d: f64 = pad[ab + x] - pad[bb + x]
+                    let d2: f64 = d * d
+                    diff_ring[dr + x] = d2
+                    col_sum[x] += d2
+                    x += 1
+                }
+            }
+
+            for y in 0..NL_N {
+                if y > 0 {
+                    let add_y: u64 = y + NL_SIDE - 1
+                    let ab: u64 = (add_y + rad_u) * NL_PAD + rad_u
+                    let bb: u64 = ((add_y.to_i64() + NL_RADIUS + dy).to_u64()) * NL_PAD + (NL_RADIUS + dx).to_u64()
+                    let dr_new: u64 = (add_y & 7) * NL_RING_STRIDE
+                    let dr_old: u64 = ((y - 1) & 7) * NL_RING_STRIDE
+                    let x: u64 = 0
+                    while x + 4 <= NL_P {
+                        let d: simd<f64, 4> = std.simd.f64x4.load_slice(pad, ab + x) - std.simd.f64x4.load_slice(pad, bb + x)
+                        let d2: simd<f64, 4> = d * d
+                        let old: simd<f64, 4> = std.simd.f64x4.load_slice(diff_ring, dr_old + x)
+                        std.simd.f64x4.store_slice(d2, mut diff_ring, dr_new + x)
+                        let cs: simd<f64, 4> = (std.simd.f64x4.load_slice(col_sum, x) - old) + d2
+                        std.simd.f64x4.store_slice(cs, mut col_sum, x)
+                        x += 4
+                    }
+                    while x < NL_P {
+                        let d: f64 = pad[ab + x] - pad[bb + x]
+                        let d2: f64 = d * d
+                        let old: f64 = diff_ring[dr_old + x]
+                        diff_ring[dr_new + x] = d2
+                        col_sum[x] = (col_sum[x] - old) + d2
+                        x += 1
+                    }
+                }
+
+                let acc: f64 = 0.0
+                pref[0] = 0.0
+                for px in 0..NL_P {
+                    acc += col_sum[px]
+                    pref[px + 1] = acc
+                }
+
+                let row_off: u64 = y * NL_N
+                let nbr_off: u64 = ((y.to_i64() + 2 * NL_RADIUS + dy).to_u64()) * NL_PAD + (2 * NL_RADIUS + dx).to_u64()
+
+                let x: u64 = 0
+                while x + 8 <= NL_N {
+                    let vd0: simd<f64, 4> = std.simd.f64x4.load_slice(pref, x + NL_SIDE) - std.simd.f64x4.load_slice(pref, x)
+                    let vd1: simd<f64, 4> = std.simd.f64x4.load_slice(pref, x + 4 + NL_SIDE) - std.simd.f64x4.load_slice(pref, x + 4)
+                    let vw0: simd<f64, 4> = std.simd.f64x4.max(v_one - vd0 / v_180, v_zero)
+                    let vw1: simd<f64, 4> = std.simd.f64x4.max(v_one - vd1 / v_180, v_zero)
+                    vw0 = vw0 * vw0; vw1 = vw1 * vw1
+                    vw0 = vw0 * vw0; vw1 = vw1 * vw1
+                    vw0 = vw0 * vw0; vw1 = vw1 * vw1
+                    vw0 = vw0 * vw0; vw1 = vw1 * vw1
+                    vw0 = vw0 * vw0; vw1 = vw1 * vw1
+                    vw0 = vw0 * vw0; vw1 = vw1 * vw1
+                    vw0 = vw0 * vw0; vw1 = vw1 * vw1
+                    vw0 = vw0 * vw0; vw1 = vw1 * vw1
+                    let ns0: simd<f64, 4> = std.simd.f64x4.load_slice(sums, row_off + x) + vw0 * std.simd.f64x4.load_slice(pad, nbr_off + x)
+                    let nw0: simd<f64, 4> = std.simd.f64x4.load_slice(weights, row_off + x) + vw0
+                    std.simd.f64x4.store_slice(ns0, mut sums, row_off + x)
+                    std.simd.f64x4.store_slice(nw0, mut weights, row_off + x)
+                    let ns1: simd<f64, 4> = std.simd.f64x4.load_slice(sums, row_off + x + 4) + vw1 * std.simd.f64x4.load_slice(pad, nbr_off + x + 4)
+                    let nw1: simd<f64, 4> = std.simd.f64x4.load_slice(weights, row_off + x + 4) + vw1
+                    std.simd.f64x4.store_slice(ns1, mut sums, row_off + x + 4)
+                    std.simd.f64x4.store_slice(nw1, mut weights, row_off + x + 4)
+                    x += 8
+                }
+                while x < NL_N {
+                    let dist: f64 = pref[x + NL_SIDE] - pref[x]
+                    let w: f64 = nl_weight(dist)
+                    sums[row_off + x] += w * pad[nbr_off + x]
+                    weights[row_off + x] += w
+                    x += 1
+                }
+            }
+        }
+    }
+
+    let sum: u64 = 0
+    for i in 0..(NL_N * NL_N) {
+        sum += ((sums[i] / weights[i]) * 255.0 + 0.5).to_i64().to_u64()
+    }
+    sum
+}
+
+// ============================================================================
+// 4. Jacobi-2D 5-Point Stencil (256x256 f64 x 30 full ping-pong steps)
+// ============================================================================
+const JAC_N: u64 = 256
+const JAC_STEPS: u64 = 30
+
+struct JacData {
+    init_a: Vec<f64>
+    init_b: Vec<f64>
+}
+
+struct JacScratch {
+    a: Vec<f64>
+    b0: Vec<f64>
+    b1: Vec<f64>
+    b2: Vec<f64>
+}
+
+priv fn jac_init() -> JacData {
+    let init_a: Vec<f64> = Vec.filled<f64>(JAC_N * JAC_N, 0.0)
+    let init_b: Vec<f64> = Vec.filled<f64>(JAC_N * JAC_N, 0.0)
+    let inv_n: f64 = 1.0 / JAC_N.to_f64()
+    for i in 0..JAC_N {
+        for j in 0..JAC_N {
+            init_a[i * JAC_N + j] = (i * (j + 2) + 2).to_f64() * inv_n
+            init_b[i * JAC_N + j] = (i * (j + 3) + 3).to_f64() * inv_n
+        }
+    }
+    JacData { init_a, init_b }
+}
+
+priv fn jac_scratch_new() -> JacScratch {
+    JacScratch {
+        a: Vec.filled<f64>(JAC_N * JAC_N, 0.0)
+        b0: Vec.filled<f64>(JAC_N, 0.0)
+        b1: Vec.filled<f64>(JAC_N, 0.0)
+        b2: Vec.filled<f64>(JAC_N, 0.0)
+    }
+}
+
+priv fn jac_step_idi(from: [f64], mut to: [f64]) {
+    for i in 1..(JAC_N - 1) {
+        let r: u64 = i * JAC_N
+        for j in 1..(JAC_N - 1) {
+            to[r + j] = 0.2 * ((((from[r + j] + from[r + j - 1]) + from[r + j + 1])
+                + from[r + JAC_N + j]) + from[r - JAC_N + j])
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn bench_jacobi_2d_idiomatic(data: JacData, seed: u64) -> u64 {
+    let a: Vec<f64> = data.init_a.clone()
+    let b: Vec<f64> = data.init_b.clone()
+    a[0] = seed_f64(a[0], seed)
+
+    let a_s: [f64] = a.items.slice_mut(0, JAC_N * JAC_N)
+    let b_s: [f64] = b.items.slice_mut(0, JAC_N * JAC_N)
+    for _ in 0..JAC_STEPS {
+        jac_step_idi(a_s, mut b_s)
+        jac_step_idi(b_s, mut a_s)
+    }
+
+    let sum: f64 = 0.0
+    for i in 0..(JAC_N * JAC_N) {
+        sum += a_s[i]
+    }
+    ((sum / (JAC_N * JAC_N).to_f64()) * 1000000.0 + 0.5).to_i64().to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn jac_stencil_from_a(a: [f64], r: u64, mut dst: [f64]) {
+    let j: u64 = 1
+    while j < JAC_N - 1 {
+        dst[j] = 0.2 * ((((a[r + j] + a[r + j - 1]) + a[r + j + 1])
+            + a[r + JAC_N + j]) + a[r - JAC_N + j])
+        j += 1
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn jac_stencil_to_a(r_up: [f64], r_mid: [f64], r_dn: [f64], mut a: [f64], dst_off: u64) {
+    let j: u64 = 1
+    while j < JAC_N - 1 {
+        a[dst_off + j] = 0.2 * ((((r_mid[j] + r_mid[j - 1]) + r_mid[j + 1])
+            + r_dn[j]) + r_up[j])
+        j += 1
+    }
+}
+
+@overflow(wrap)
+priv fn bench_jacobi_2d_optimized(data: JacData, mut ws: JacScratch, seed: u64) -> u64 {
+    let init_b: [f64] = data.init_b.view_of()
+    ws.a.items.copy_from_slice(0, data.init_a.view_of(), 0, JAC_N * JAC_N)
+    let a: [f64] = ws.a.items.slice_mut(0, JAC_N * JAC_N)
+    a[0] = seed_f64(a[0], seed)
+    let b0: [f64] = ws.b0.items.slice_mut(0, JAC_N)
+    let b1: [f64] = ws.b1.items.slice_mut(0, JAC_N)
+    let b2: [f64] = ws.b2.items.slice_mut(0, JAC_N)
+    let b_bot: [f64] = init_b[((JAC_N - 1) * JAC_N)..(JAC_N * JAC_N)]
+
+    for _ in 0..JAC_STEPS {
+        for j in 0..JAC_N {
+            b0[j] = init_b[j]
+        }
+        b1[0] = init_b[JAC_N]
+        b1[JAC_N - 1] = init_b[2 * JAC_N - 1]
+        jac_stencil_from_a(a, JAC_N, mut b1)
+
+        let phase: u64 = 0
+        for i in 2..(JAC_N - 1) {
+            if phase == 0 {
+                b2[0] = init_b[i * JAC_N]
+                b2[JAC_N - 1] = init_b[i * JAC_N + JAC_N - 1]
+                jac_stencil_from_a(a, i * JAC_N, mut b2)
+                jac_stencil_to_a(b0, b1, b2, mut a, (i - 1) * JAC_N)
+                phase = 1
+            } else if phase == 1 {
+                b0[0] = init_b[i * JAC_N]
+                b0[JAC_N - 1] = init_b[i * JAC_N + JAC_N - 1]
+                jac_stencil_from_a(a, i * JAC_N, mut b0)
+                jac_stencil_to_a(b1, b2, b0, mut a, (i - 1) * JAC_N)
+                phase = 2
+            } else {
+                b1[0] = init_b[i * JAC_N]
+                b1[JAC_N - 1] = init_b[i * JAC_N + JAC_N - 1]
+                jac_stencil_from_a(a, i * JAC_N, mut b1)
+                jac_stencil_to_a(b2, b0, b1, mut a, (i - 1) * JAC_N)
+                phase = 0
+            }
+        }
+        if phase == 0 {
+            jac_stencil_to_a(b0, b1, b_bot, mut a, (JAC_N - 2) * JAC_N)
+        } else if phase == 1 {
+            jac_stencil_to_a(b1, b2, b_bot, mut a, (JAC_N - 2) * JAC_N)
+        } else {
+            jac_stencil_to_a(b2, b0, b_bot, mut a, (JAC_N - 2) * JAC_N)
+        }
+    }
+
+    let sum: f64 = 0.0
+    for i in 0..(JAC_N * JAC_N) {
+        sum += a[i]
+    }
+    ((sum / (JAC_N * JAC_N).to_f64()) * 1000000.0 + 0.5).to_i64().to_u64()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let bg_img: Vec<u8> = bg_init()
+        let bg_ws: BgScratch = bg_scratch_new()
+        let cp_data: CpData = cp_init()
+        let cp_ws: CpScratch = cp_scratch_new()
+        let nl_data: NlData = nl_init()
+        let nl_ws: NlScratch = nl_scratch_new()
+        let jac_data: JacData = jac_init()
+        let jac_ws: JacScratch = jac_scratch_new()
+
+        bench_run("bilateral_grid", "idiomatic", { seed => bench_bilateral_grid_idiomatic(bg_img.view_of(), seed) }, 15000000, 15)
+        bench_run("bilateral_grid", "optimized", { seed => bench_bilateral_grid_optimized(bg_img.view_of(), mut bg_ws, seed) }, 15000000, 15)
+        bench_run("camera_pipe", "idiomatic", { seed => bench_camera_pipe_idiomatic(cp_data, seed) }, 15000000, 15)
+        bench_run("camera_pipe", "optimized", { seed => bench_camera_pipe_optimized(cp_data, mut cp_ws, seed) }, 15000000, 15)
+        bench_run("nl_means", "idiomatic", { seed => bench_nl_means_idiomatic(nl_data, seed) }, 15000000, 15)
+        bench_run("nl_means", "optimized", { seed => bench_nl_means_optimized(nl_data, mut nl_ws, seed) }, 15000000, 15)
+        bench_run("jacobi_2d", "idiomatic", { seed => bench_jacobi_2d_idiomatic(jac_data, seed) }, 15000000, 15)
+        bench_run("jacobi_2d", "optimized", { seed => bench_jacobi_2d_optimized(jac_data, mut jac_ws, seed) }, 15000000, 15)
+        0
+    }
+}
