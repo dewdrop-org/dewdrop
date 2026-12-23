@@ -27,6 +27,7 @@ const CTY_KIND_UNION: U32 = 18u32
 const CTY_KIND_FUNC: U32 = 20u32
 const CTY_KIND_VEC: U32 = 21u32
 const CTY_PTR_VOLATILE: U32 = 1u32
+const CTY_PTR_RESTRICT: U32 = 2u32
 
 // CState header offsets (`pool[c_base + 0..CS_WORDS-1]`, lazily allocated ONLY when `.c` files exist)
 const CS_TYPEDEF_HEAD: U32 = 0u32
@@ -245,6 +246,25 @@ fn c_ty_is_record(pool: Words, c_base: U32, cty: U32) -> Bool {
     if cty < CTY_DERIVED_BASE { return false; }
     pool[c_base + cty] == CTY_KIND_STRUCT || pool[c_base + cty] == CTY_KIND_UNION
 }
+fn c_ty_is_union(pool: Words, c_base: U32, cty: U32) -> Bool {
+    returns(r => !r || cty >= CTY_DERIVED_BASE)
+    if cty < CTY_DERIVED_BASE { return false; }
+    pool[c_base + cty] == CTY_KIND_UNION
+}
+// C99 §6.5 ¶7 effective-type TBAA class (0 = ANY/char/bool/union/SIMD vector — may alias anything).
+fn c_ty_tbaa_class(pool: Words, c_base: U32, cty: U32) -> U32 {
+    returns(r => r <= MEM_TBAA_PTR)
+    if cty == CTY_SHORT || cty == CTY_USHORT { return MEM_TBAA_I16; }
+    if cty == CTY_INT || cty == CTY_UINT { return MEM_TBAA_I32; }
+    if cty == CTY_LONG || cty == CTY_ULONG {
+        return if c_is_lp64(pool, c_base) { MEM_TBAA_I64 } else { MEM_TBAA_I32 };
+    }
+    if cty == CTY_LLONG || cty == CTY_ULLONG { return MEM_TBAA_I64; }
+    if cty == CTY_FLOAT { return MEM_TBAA_F32; }
+    if cty == CTY_DOUBLE { return MEM_TBAA_F64; }
+    if cty >= CTY_DERIVED_BASE && pool[c_base + cty] == CTY_KIND_PTR { return MEM_TBAA_PTR; }
+    MEM_TBAA_ANY
+}
 fn c_ty_is_func(pool: Words, c_base: U32, cty: U32) -> Bool {
     returns(r => !r || cty >= CTY_DERIVED_BASE)
     if cty < CTY_DERIVED_BASE { return false; }
@@ -356,8 +376,8 @@ fn c_make_ptr(pool: Words, c_base: U32, pointee: U32) -> U32 {
     rel
 }
 
-fn c_make_ptr_vol(pool: Words, c_base: U32, pointee: U32, is_vol: Bool) -> U32 {
-    if !is_vol { return c_make_ptr(pool, c_base, pointee); }
+fn c_make_ptr_qual(pool: Words, c_base: U32, pointee: U32, qual: U32) -> U32 {
+    if qual == 0u32 { return c_make_ptr(pool, c_base, pointee); }
     let plen = pool.length;
     if plen < c_base { return CTY_NONE; }
     let rel = plen - c_base;
@@ -368,15 +388,27 @@ fn c_make_ptr_vol(pool: Words, c_base: U32, pointee: U32, is_vol: Bool) -> U32 {
     pool.push(pointee);
     pool.push(ps);
     pool.push(ps);
-    pool.push(CTY_PTR_VOLATILE);
+    pool.push(qual);
     pool.push(0); // ptr_to_this cache
     rel
+}
+
+fn c_make_ptr_vol(pool: Words, c_base: U32, pointee: U32, is_vol: Bool) -> U32 {
+    let q = if is_vol { CTY_PTR_VOLATILE } else { 0u32 };
+    prove q <= CTY_PTR_VOLATILE
+    c_make_ptr_qual(pool, c_base, pointee, q)
 }
 
 fn c_ty_ptr_is_volatile(pool: Words, c_base: U32, cty: U32) -> Bool {
     returns(r => !r || cty >= CTY_DERIVED_BASE)
     if cty < CTY_DERIVED_BASE { return false; }
     pool[c_base + cty] == CTY_KIND_PTR && (pool[c_base + cty + 4] & CTY_PTR_VOLATILE) != 0u32
+}
+
+fn c_ty_ptr_is_restrict(pool: Words, c_base: U32, cty: U32) -> Bool {
+    returns(r => !r || cty >= CTY_DERIVED_BASE)
+    if cty < CTY_DERIVED_BASE { return false; }
+    pool[c_base + cty] == CTY_KIND_PTR && (pool[c_base + cty + 4] & CTY_PTR_RESTRICT) != 0u32
 }
 
 fn c_make_array_vol(pool: Words, c_base: U32, elem: U32, count: U32, is_vol: Bool) -> U32 {
@@ -387,6 +419,7 @@ fn c_make_array_vol(pool: Words, c_base: U32, elem: U32, count: U32, is_vol: Boo
     if rel < CTY_DERIVED_BASE { return CTY_NONE; }
     let esz = c_ty_size(pool, c_base, elem);
     let eal = c_ty_align(pool, c_base, elem);
+    if count != U32_MAX && esz != 0u32 && count > U32_MAX / esz { return CTY_NONE; }
     let total = if count == U32_MAX { 0u32 } else { esz * count };
     pool.push(CTY_KIND_ARRAY);
     pool.push(elem);
@@ -429,6 +462,7 @@ fn c_make_record(pool: Words, c_base: U32, is_union: Bool) -> U32 {
 
 fn c_make_func(pool: Words, c_base: U32, ret_cty: U32, params: Words, is_variadic: Bool) -> U32 {
     returns(rel => rel == 0u32 || rel >= CTY_DERIVED_BASE)
+    if pool.length < c_base { return CTY_NONE; }
     let pcount = params.length;
     let poff = pool.length - c_base;
     var i = 0u32;
@@ -773,13 +807,17 @@ recursive fn c_find_field(pool: Words, c_base: U32, rec: U32, name_span: U64, ou
         if fs < fe {
             if same_name(fs, fe, name_s, name_e) {
                 out_off[0] = out_off[0] + pool[c_base + f + 3];
+                if out_off.length >= 2u32 && c_ty_is_union(pool, c_base, rec) { out_off[1] = 1u32; }
                 return f;
             }
         } else if c_ty_is_record(pool, c_base, pool[c_base + f + 2]) {
             let saved = out_off[0];
             out_off[0] = saved + pool[c_base + f + 3];
             let sub = c_find_field(pool, c_base, pool[c_base + f + 2], name_span, out_off);
-            if sub != 0 { return sub; }
+            if sub != 0 {
+                if out_off.length >= 2u32 && c_ty_is_union(pool, c_base, rec) { out_off[1] = 1u32; }
+                return sub;
+            }
             out_off[0] = saved;
         }
         f = pool[c_base + f + 6];
@@ -1002,6 +1040,7 @@ fn c_find_fn_meta(module: Words, c_base: U32, decl_row: U32) -> U32 {
 // global_meta (9 words): [decl_row, cty, init_start, init_end, flags, next, row_bucket_prev, name_bucket_prev, file_start]
 // flags: bit 0 = tentative (no explicit init), bit 1 = static (file-local)
 fn c_record_global_meta(pool: Words, c_base: U32, decl_row: U32, cty: U32, init_span: U64, flags: U32) -> U32 {
+    if pool.length < c_base { return 0u32; }
     let b = c_row_bucket(decl_row);
     prove b <= CS_HASH_MASK
     let rel = pool.length - c_base;

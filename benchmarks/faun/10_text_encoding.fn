@@ -1,0 +1,994 @@
+# Suite 10: Compression, Hex Codecs, Wildcards & IP Routing
+# 1. huffman_codec (128 KiB skewed 64-symbol canonical Huffman encode + decode)
+# 2. hex_codec     (512 KiB hex encode + decode)
+# 3. glob_match    (4,096 paths x 16 glob patterns)
+# 4. ip_cidr_match (2,048 IPv4 /8../24 routes x 100,000 lookups)
+
+import std.host {Host}
+import bench_common {bench_run!, splitmix64_step, splitmix64_mix, seed_u32}
+
+fnv_offset : U64
+fnv_offset = 14695981039346656037
+
+fnv_prime : U64
+fnv_prime = 1099511628211
+
+# ============================================================================
+# Shared Array Helpers
+# ============================================================================
+
+at_u8 : (List(U8), Nat) -> U8
+at_u8(buf, i) -> buf.get(i).ok_or(0)
+
+at_u32 : (List(U32), Nat) -> U32
+at_u32(buf, i) -> buf.get(i).ok_or(0)
+
+at_u64 : (List(U64), Nat) -> U64
+at_u64(buf, i) -> buf.get(i).ok_or(0)
+
+at_nat : (List(Nat), Nat) -> Nat
+at_nat(buf, i) -> buf.get(i).ok_or(0)
+
+read_u32_le : (List(U8), Nat) -> U32
+read_u32_le(buf, i) ->
+  U32.of_le_bytes(
+    at_u8(buf, i),
+    at_u8(buf, i + 1),
+    at_u8(buf, i + 2),
+    at_u8(buf, i + 3),
+  )
+
+read_u64_le : (List(U8), Nat) -> U64
+read_u64_le(buf, i) ->
+  U64.of_le_bytes(
+    at_u8(buf, i),
+    at_u8(buf, i + 1),
+    at_u8(buf, i + 2),
+    at_u8(buf, i + 3),
+    at_u8(buf, i + 4),
+    at_u8(buf, i + 5),
+    at_u8(buf, i + 6),
+    at_u8(buf, i + 7),
+  )
+
+# ============================================================================
+# 1. Canonical Huffman Codec (128 KiB, 64 symbols, code lengths 1..10 bits)
+# ============================================================================
+
+huff_n : U32
+huff_n = 131072
+
+huff_syms : Nat
+huff_syms = 64
+
+huff_max_bits : Nat
+huff_max_bits = 10
+
+huff_lut_size : Nat
+huff_lut_size = 1024
+
+huff_enc_bytes : Nat
+huff_enc_bytes = 164096
+
+huff_none : U32
+huff_none = 0xFFFFFFFF
+
+reverse_bits_loop : (U32, Nat, U32) -> U32
+reverse_bits_loop(_, 0, r) -> r
+reverse_bits_loop(v, rem, r) -> reverse_bits_loop(v >> 1, rem - 1, (r << 1) | (v & 1))
+
+reverse_bits : (U32, Nat) -> U32
+reverse_bits(v, nbits) -> reverse_bits_loop(v, nbits, 0)
+
+huff_len_for : Nat -> Nat
+huff_len_for(s) -> (
+  if s == 0 then 1
+  if s == 1 then 3
+  if s <= 3 then 4
+  if s <= 5 then 5
+  if s <= 9 then 6
+  if s <= 15 then 7
+  if s <= 21 then 8
+  if s <= 35 then 9
+  else 10
+)
+
+build_huff_codes : (Nat, List(Nat), U32, Nat, List(U32), List(U64)) -> (List(U32), List(U64))
+build_huff_codes(s, _, _, _, rc32, rc64) if s >= huff_syms then (rc32, rc64)
+build_huff_codes(s, lens, code, prev_len, rc32, rc64) -> (
+  l = at_nat(lens, s)
+  c0 = code << (l - prev_len)
+  rc = reverse_bits(c0, l)
+  build_huff_codes(s + 1, lens, c0 + 1, l, rc32.append(rc), rc64.append(U64.of_u32(rc)))
+)
+
+fill_huff_lut_sym : (Nat, Nat, U32, Nat, U32, List(U32)) -> List(U32)
+fill_huff_lut_sym(hi, reps, _, _, _, lut) if hi >= reps then lut
+fill_huff_lut_sym(hi, reps, rc, l, entry, lut) -> (
+  idx = (rc | U32.wrap(hi << l)).to_nat()
+  fill_huff_lut_sym(hi + 1, reps, rc, l, entry, lut.set(idx, entry))
+)
+
+build_huff_lut : (Nat, List(Nat), List(U32), List(U32)) -> List(U32)
+build_huff_lut(s, _, _, lut) if s >= huff_syms then lut
+build_huff_lut(s, lens, rev_codes, lut) -> (
+  l = at_nat(lens, s)
+  rc = at_u32(rev_codes, s)
+  entry = U32.wrap(s | (l << 8))
+  reps = 1 << (huff_max_bits - l)
+  lut2 = fill_huff_lut_sym(0, reps, rc, l, entry, lut)
+  build_huff_lut(s + 1, lens, rev_codes, lut2)
+)
+
+insert_huff_tree_bits : (Nat, Nat, U32, Nat, U32, List(U32), List(U32)) -> (Nat, U32, List(U32), List(U32))
+insert_huff_tree_bits(k, l, _, cur, node_count, left, right) if k >= l then (cur, node_count, left, right)
+insert_huff_tree_bits(k, l, rc, cur, node_count, left, right) -> (
+  bit = (rc >> k) & 1
+  nxt = if bit == 0 then at_u32(left, cur) else at_u32(right, cur)
+  if nxt == huff_none return (
+    nn = node_count
+    if bit == 0 then
+      insert_huff_tree_bits(k + 1, l, rc, nn.to_nat(), node_count + 1, left.set(cur, nn), right)
+    else
+      insert_huff_tree_bits(k + 1, l, rc, nn.to_nat(), node_count + 1, left, right.set(cur, nn))
+  )
+  insert_huff_tree_bits(k + 1, l, rc, nxt.to_nat(), node_count, left, right)
+)
+
+build_huff_tree : (Nat, List(Nat), List(U32), U32, List(U32), List(U32), List(U32)) -> (List(U32), List(U32), List(U32))
+build_huff_tree(s, _, _, _, left, right, sym) if s >= huff_syms then (left, right, sym)
+build_huff_tree(s, lens, rev_codes, node_count, left, right, sym) -> (
+  l = at_nat(lens, s)
+  rc = at_u32(rev_codes, s)
+  (leaf, nc2, left2, right2) = insert_huff_tree_bits(0, l, rc, 0, node_count, left, right)
+  build_huff_tree(s + 1, lens, rev_codes, nc2, left2, right2, sym.set(leaf, U32.wrap(s)))
+)
+
+build_huff_input : (Nat, Nat, U64, List(U8)) -> List(U8)
+build_huff_input(i, n, _, acc) if i >= n then acc
+build_huff_input(i, n, st, acc) -> (
+  st1 = splitmix64_step(st)
+  r = splitmix64_mix(st1)
+  u = U32.wrap(r & 1023)
+  p = U32.wrap(r >> 10)
+  sym = if u < 512 then 0
+    if u < 640 then 1
+    if u < 768 then 2 + (p & 1)
+    if u < 832 then 4 + (p & 1)
+    if u < 896 then 6 + (p & 3)
+    if u < 944 then 10 + (p % 6)
+    if u < 968 then 16 + (p % 6)
+    if u < 996 then 22 + (p % 14)
+    else 36 + (p % 28)
+  build_huff_input(i + 1, n, st1, acc.append(U8.wrap(sym)))
+)
+
+HuffData = {
+  inp: List(U8),
+  lens: List(Nat),
+  rev32: List(U32),
+  rev64: List(U64),
+  lut: List(U32),
+  left: List(U32),
+  right: List(U32),
+  sym: List(U32),
+}
+
+init_huffman : {} -> HuffData
+init_huffman(_) -> (
+  lens = List.range(huff_syms).map(huff_len_for)
+  (rev32, rev64) = build_huff_codes(0, lens, 0, 0, [], [])
+  lut = build_huff_lut(0, lens, rev32, List.repeat(U32.zero, huff_lut_size))
+  (left, right, sym) = build_huff_tree(
+    0,
+    lens,
+    rev32,
+    1,
+    List.repeat(huff_none, 256),
+    List.repeat(huff_none, 256),
+    List.repeat(huff_none, 256),
+  )
+  inp = build_huff_input(0, huff_n.to_nat(), 0x517CC1B727220A95, [])
+  {inp: inp, lens: lens, rev32: rev32, rev64: rev64, lut: lut, left: left, right: right, sym: sym}
+)
+
+# --- Huffman Idiomatic (1 bit at a time encode + binary tree bit-by-bit decode) ---
+
+huff_id_enc_bits : (U32, Nat, Nat, Nat, List(U8)) -> (Nat, List(U8))
+huff_id_enc_bits(_, k, l, bit_pos, enc) if k >= l then (bit_pos, enc)
+huff_id_enc_bits(rc, k, l, bit_pos, enc) -> (
+  byte_i = bit_pos >> 3
+  bit_o = bit_pos & 7
+  bval = U8.wrap(((rc >> k) & 1) << bit_o)
+  cur = if bit_o == 0 then bval else (at_u8(enc, byte_i) | bval)
+  huff_id_enc_bits(rc, k + 1, l, bit_pos + 1, enc.set(byte_i, cur))
+)
+
+huff_id_enc_loop : (List(U8), List(U32), List(Nat), Nat, Nat, Nat, List(U8)) -> (Nat, List(U8))
+huff_id_enc_loop(_, _, _, i, n, bit_pos, enc) if i >= n then (bit_pos, enc)
+huff_id_enc_loop(inp, rev32, lens, i, n, bit_pos, enc) -> (
+  s = at_u8(inp, i).to_nat()
+  rc = at_u32(rev32, s)
+  l = at_nat(lens, s)
+  (bp2, enc2) = huff_id_enc_bits(rc, 0, l, bit_pos, enc)
+  huff_id_enc_loop(inp, rev32, lens, i + 1, n, bp2, enc2)
+)
+
+huff_id_dec_sym : (List(U8), List(U32), List(U32), List(U32), Nat, Nat) -> (U8, Nat)
+huff_id_dec_sym(enc, left, right, sym, node, rpos) -> (
+  s = at_u32(sym, node)
+  if s != huff_none return (U8.wrap(s), rpos)
+  bit = (at_u8(enc, rpos >> 3) >> (rpos & 7)) & 1
+  nxt = if bit == 0 then at_u32(left, node) else at_u32(right, node)
+  huff_id_dec_sym(enc, left, right, sym, nxt.to_nat(), rpos + 1)
+)
+
+huff_id_dec_loop : (List(U8), List(U32), List(U32), List(U32), Nat, Nat, Nat, List(U8)) -> List(U8)
+huff_id_dec_loop(_, _, _, _, i, n, _, dec) if i >= n then dec
+huff_id_dec_loop(enc, left, right, sym, i, n, rpos, dec) -> (
+  (b, rpos2) = huff_id_dec_sym(enc, left, right, sym, 0, rpos)
+  huff_id_dec_loop(enc, left, right, sym, i + 1, n, rpos2, dec.set(i, b))
+)
+
+huff_fnv_u8_le4 : (List(U8), Nat, Nat, U64) -> U64
+huff_fnv_u8_le4(_, i, n, h) if i >= n then h
+huff_fnv_u8_le4(dec, i, n, h) -> (
+  w = read_u32_le(dec, i)
+  huff_fnv_u8_le4(dec, i + 4, n, (h ^ U64.of_u32(w)) * fnv_prime)
+)
+
+bench_huffman_idiomatic : (HuffData, U64) -> U64
+bench_huffman_idiomatic(hd, seed) -> (
+  n = seed_u32(huff_n, seed).to_nat()
+  (total_bits, enc) = huff_id_enc_loop(hd.inp, hd.rev32, hd.lens, 0, n, 0, List.repeat(U8.zero, huff_enc_bytes))
+  dec = huff_id_dec_loop(enc, hd.left, hd.right, hd.sym, 0, n, 0, List.repeat(U8.zero, n))
+  h = huff_fnv_u8_le4(dec, 0, n, fnv_offset)
+  (U64.wrap(total_bits) * 1000003) ^ h
+)
+
+# --- Huffman Optimized (64-bit bit-buffer + 10-bit 1024-entry direct LUT, 4 syms/refill) ---
+
+huff_opt_enc_loop : (List(U8), List(U64), List(Nat), U64, Nat, List(U64)) -> (U64, List(U64))
+huff_opt_enc_loop([], _, _, bitbuf, bits, enc) -> (
+  total_bits = U64.wrap(enc.len()) * 64 + U64.wrap(bits)
+  (total_bits, enc.append(bitbuf).append(0).append(0))
+)
+huff_opt_enc_loop([b, *rest], rev64, lens, bitbuf, bits, enc) -> (
+  s = b.to_nat()
+  rc = at_u64(rev64, s)
+  l = at_nat(lens, s)
+  bb = bitbuf | (rc << bits)
+  nb = bits + l
+  if nb >= 64 then
+    huff_opt_enc_loop(rest, rev64, lens, rc >> (64 - bits), nb - 64, enc.append(bb))
+  else
+    huff_opt_enc_loop(rest, rev64, lens, bb, nb, enc)
+)
+
+huff_opt_dec_loop : (List(U64), List(U32), Nat, Nat, Nat, List(U32)) -> List(U32)
+huff_opt_dec_loop(_, _, i, nw, _, dec) if i >= nw then dec
+huff_opt_dec_loop(enc, lut, i, nw, bit_pos, dec) -> (
+  widx = bit_pos >> 6
+  bo = bit_pos & 63
+  lo = at_u64(enc, widx)
+  hi = at_u64(enc, widx + 1)
+  w0 = (lo >> bo) | ((hi << (63 - bo)) << 1)
+
+  e0 = at_u32(lut, (U32.wrap(w0) & 1023).to_nat())
+  l0 = (e0 >> 8).to_nat()
+  w1 = w0 >> l0
+
+  e1 = at_u32(lut, (U32.wrap(w1) & 1023).to_nat())
+  l1 = (e1 >> 8).to_nat()
+  w2 = w1 >> l1
+
+  e2 = at_u32(lut, (U32.wrap(w2) & 1023).to_nat())
+  l2 = (e2 >> 8).to_nat()
+  w3 = w2 >> l2
+
+  e3 = at_u32(lut, (U32.wrap(w3) & 1023).to_nat())
+  l3 = (e3 >> 8).to_nat()
+
+  packed = (e0 & 255) | ((e1 & 255) << 8) | ((e2 & 255) << 16) | ((e3 & 255) << 24)
+  huff_opt_dec_loop(enc, lut, i + 1, nw, bit_pos + l0 + l1 + l2 + l3, dec.set(i, packed))
+)
+
+huff_fnv_u32 : (List(U32), U64) -> U64
+huff_fnv_u32([], h) -> h
+huff_fnv_u32([w, *rest], h) ->
+  huff_fnv_u32(rest, (h ^ U64.of_u32(w)) * fnv_prime)
+
+bench_huffman_optimized : (HuffData, U64) -> U64
+bench_huffman_optimized(hd, seed) -> (
+  n = seed_u32(huff_n, seed).to_nat()
+  (total_bits, enc) = huff_opt_enc_loop(hd.inp.take(n), hd.rev64, hd.lens, 0, 0, [])
+  nw = n >> 2
+  dec = huff_opt_dec_loop(enc, hd.lut, 0, nw, 0, List.repeat(U32.zero, nw))
+  h = huff_fnv_u32(dec, fnv_offset)
+  (total_bits * 1000003) ^ h
+)
+
+# ============================================================================
+# 2. Hexadecimal Codec (512 KiB encode + decode)
+# ============================================================================
+
+hex_n : U32
+hex_n = 524288
+
+hex_alpha : List(U8)
+hex_alpha = "0123456789abcdef".to_utf8()
+
+build_hex_input : (Nat, Nat, U64, List(U8), List(U64)) -> (List(U8), List(U64))
+build_hex_input(wi, nw, _, bytes, words) if wi >= nw then (bytes, words)
+build_hex_input(wi, nw, st, bytes, words) -> (
+  st1 = splitmix64_step(st)
+  r = splitmix64_mix(st1)
+  bytes2 = bytes
+    .append(U8.wrap(r))
+    .append(U8.wrap(r >> 8))
+    .append(U8.wrap(r >> 16))
+    .append(U8.wrap(r >> 24))
+    .append(U8.wrap(r >> 32))
+    .append(U8.wrap(r >> 40))
+    .append(U8.wrap(r >> 48))
+    .append(U8.wrap(r >> 56))
+  build_hex_input(wi + 1, nw, st1, bytes2, words.append(r))
+)
+
+hex_enc_lut_entry : Nat -> U64
+hex_enc_lut_entry(b) ->
+  U64.of_u8(at_u8(hex_alpha, b >> 4)) | (U64.of_u8(at_u8(hex_alpha, b & 15)) << 8)
+
+hex_dec_lo_entry : Nat -> U64
+hex_dec_lo_entry(b) -> (
+  c = U8.wrap(b)
+  if c >= '0' & c <= '9' then U64.of_u8(c - '0')
+  if c >= 'a' & c <= 'f' then U64.of_u8(c - 'a' + 10)
+  if c >= 'A' & c <= 'F' then U64.of_u8(c - 'A' + 10)
+  else 0
+)
+
+hex_dec_hi_entry : Nat -> U64
+hex_dec_hi_entry(b) -> hex_dec_lo_entry(b) << 4
+
+HexData = {
+  inp_u8: List(U8),
+  inp_u64: List(U64),
+  enc_lut: List(U64),
+  dec_hi: List(U64),
+  dec_lo: List(U64),
+}
+
+init_hex : {} -> HexData
+init_hex(_) -> (
+  (inp_u8, inp_u64) = build_hex_input(0, hex_n.to_nat() >> 3, 0xA0761D6478BD642F, [], [])
+  enc_lut = List.range(256).map(hex_enc_lut_entry)
+  dec_hi = List.range(256).map(hex_dec_hi_entry)
+  dec_lo = List.range(256).map(hex_dec_lo_entry)
+  {inp_u8: inp_u8, inp_u64: inp_u64, enc_lut: enc_lut, dec_hi: dec_hi, dec_lo: dec_lo}
+)
+
+# --- Hex Idiomatic (nibble loop + hex_val decode) ---
+
+hex_val : U8 -> U8
+hex_val(c) -> (
+  if c >= '0' & c <= '9' return c - '0'
+  if c >= 'a' & c <= 'f' return c - 'a' + 10
+  if c >= 'A' & c <= 'F' return c - 'A' + 10
+  0
+)
+
+hex_id_enc : (List(U8), Nat, Nat, List(U8)) -> List(U8)
+hex_id_enc(_, i, n, enc) if i >= n then enc
+hex_id_enc(inp, i, n, enc) -> (
+  b = at_u8(inp, i).to_nat()
+  c0 = at_u8(hex_alpha, b >> 4)
+  c1 = at_u8(hex_alpha, b & 15)
+  j = i << 1
+  hex_id_enc(inp, i + 1, n, enc.set(j, c0).set(j + 1, c1))
+)
+
+hex_id_dec : (List(U8), Nat, Nat, List(U8)) -> List(U8)
+hex_id_dec(_, i, n, dec) if i >= n then dec
+hex_id_dec(enc, i, n, dec) -> (
+  j = i << 1
+  hi = hex_val(at_u8(enc, j))
+  lo = hex_val(at_u8(enc, j + 1))
+  hex_id_dec(enc, i + 1, n, dec.set(i, (hi << 4) | lo))
+)
+
+hex_chk_u8 : (List(U8), Nat, Nat, U64, U64) -> U64
+hex_chk_u8(_, k, nw, sum, xr) if k >= nw then sum ^ xr
+hex_chk_u8(buf, k, nw, sum, xr) -> (
+  w = read_u64_le(buf, k << 3)
+  idx = U64.wrap(k + 1)
+  hex_chk_u8(buf, k + 1, nw, sum + w * idx, xr ^ (w ^ idx))
+)
+
+bench_hex_idiomatic : (HexData, U64) -> U64
+bench_hex_idiomatic(hd, seed) -> (
+  n = seed_u32(hex_n, seed).to_nat()
+  enc = hex_id_enc(hd.inp_u8, 0, n, List.repeat(U8.zero, n << 1))
+  dec = hex_id_dec(enc, 0, n, List.repeat(U8.zero, n))
+  echk = hex_chk_u8(enc, 0, n >> 2, 0, 0)
+  dchk = hex_chk_u8(dec, 0, n >> 3, 0, 0)
+  echk ^ (dchk * 1000003)
+)
+
+# --- Hex Optimized (8x unrolled 256-entry 16-bit pair LUT + hi/lo LUTs, 64-bit word I/O) ---
+
+hex_opt_enc : (List(U64), List(U64), Nat, List(U64)) -> List(U64)
+hex_opt_enc([], _, _, enc) -> enc
+hex_opt_enc([w, *rest], lut, j, enc) -> (
+  o0 = at_u64(lut, U8.wrap(w).to_nat()) |
+       (at_u64(lut, U8.wrap(w >> 8).to_nat()) << 16) |
+       (at_u64(lut, U8.wrap(w >> 16).to_nat()) << 32) |
+       (at_u64(lut, U8.wrap(w >> 24).to_nat()) << 48)
+  o1 = at_u64(lut, U8.wrap(w >> 32).to_nat()) |
+       (at_u64(lut, U8.wrap(w >> 40).to_nat()) << 16) |
+       (at_u64(lut, U8.wrap(w >> 48).to_nat()) << 32) |
+       (at_u64(lut, U8.wrap(w >> 56).to_nat()) << 48)
+  hex_opt_enc(rest, lut, j + 2, enc.set(j, o0).set(j + 1, o1))
+)
+
+hex_opt_dec : (List(U64), List(U64), List(U64), Nat, List(U64)) -> List(U64)
+hex_opt_dec([e0, e1, *rest], hi_lut, lo_lut, wi, dec) -> (
+  b0 = at_u64(hi_lut, U8.wrap(e0).to_nat()) | at_u64(lo_lut, U8.wrap(e0 >> 8).to_nat())
+  b1 = at_u64(hi_lut, U8.wrap(e0 >> 16).to_nat()) | at_u64(lo_lut, U8.wrap(e0 >> 24).to_nat())
+  b2 = at_u64(hi_lut, U8.wrap(e0 >> 32).to_nat()) | at_u64(lo_lut, U8.wrap(e0 >> 40).to_nat())
+  b3 = at_u64(hi_lut, U8.wrap(e0 >> 48).to_nat()) | at_u64(lo_lut, U8.wrap(e0 >> 56).to_nat())
+  b4 = at_u64(hi_lut, U8.wrap(e1).to_nat()) | at_u64(lo_lut, U8.wrap(e1 >> 8).to_nat())
+  b5 = at_u64(hi_lut, U8.wrap(e1 >> 16).to_nat()) | at_u64(lo_lut, U8.wrap(e1 >> 24).to_nat())
+  b6 = at_u64(hi_lut, U8.wrap(e1 >> 32).to_nat()) | at_u64(lo_lut, U8.wrap(e1 >> 40).to_nat())
+  b7 = at_u64(hi_lut, U8.wrap(e1 >> 48).to_nat()) | at_u64(lo_lut, U8.wrap(e1 >> 56).to_nat())
+  out_w = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) |
+          (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
+  hex_opt_dec(rest, hi_lut, lo_lut, wi + 1, dec.set(wi, out_w))
+)
+hex_opt_dec(_, _, _, _, dec) -> dec
+
+hex_chk_u64 : (List(U64), U64, U64, U64) -> U64
+hex_chk_u64([], _, sum, xr) -> sum ^ xr
+hex_chk_u64([w, *rest], idx, sum, xr) ->
+  hex_chk_u64(rest, idx + 1, sum + w * idx, xr ^ (w ^ idx))
+
+bench_hex_optimized : (HexData, U64) -> U64
+bench_hex_optimized(hd, seed) -> (
+  n = seed_u32(hex_n, seed).to_nat()
+  nw = n >> 3
+  enw = n >> 2
+  enc = hex_opt_enc(hd.inp_u64.take(nw), hd.enc_lut, 0, List.repeat(U64.zero, enw))
+  dec = hex_opt_dec(enc, hd.dec_hi, hd.dec_lo, 0, List.repeat(U64.zero, nw))
+  echk = hex_chk_u64(enc, 1, 0, 0)
+  dchk = hex_chk_u64(dec, 1, 0, 0)
+  echk ^ (dchk * 1000003)
+)
+
+# ============================================================================
+# 3. Glob Wildcard Matching (4,096 file paths x 16 patterns)
+# ============================================================================
+
+glob_n_paths : U32
+glob_n_paths = 4096
+
+glob_n_pats : Nat
+glob_n_pats = 16
+
+glob_roots : List(Str)
+glob_roots = ["src", "lib", "pkg", "app", "bin", "opt", "var", "usr"]
+
+glob_pkgs : List(Str)
+glob_pkgs = ["compiler", "runtime", "network", "storage", "metrics", "planner", "encoder", "service"]
+
+glob_subs : List(Str)
+glob_subs = ["internal", "frontend", "handlers", "adapters", "pipeline", "backends", "fixtures", "protocol"]
+
+glob_tiers : List(Str)
+glob_tiers = ["v1", "v2", "test", "impl", "core", "fast", "safe", "util"]
+
+glob_mods : List(Str)
+glob_mods = [
+  "parser", "lexer", "router", "socket", "buffer", "stream", "cipher", "huffman",
+  "matcher", "decoder", "planner", "scanner", "checker", "emitter", "builder", "session",
+]
+
+glob_exts : List(Str)
+glob_exts = ["dew", "zig", "rs", "c", "h", "json", "toml", "wasm"]
+
+glob_pats_str : List(Str)
+glob_pats_str = [
+  "src/compiler/*/parser_*.dew",
+  "lib/runtime/internal/v?/buffer_*_stream.rs",
+  "*/network/*/*_0???_*.c",
+  "pkg/*/handlers/core/*encoder*.json",
+  "app/service/frontend/fast/router_????_*.zig",
+  "*.wasm",
+  "src/*/*/*/lexer_*_*.dew",
+  "???/storage/adapters/*/socket_*_buffer.?",
+  "opt/metrics/pipeline/safe/*_12*_*.toml",
+  "*/*/*/*/*huffman*.*",
+  "usr/planner/backends/util/matcher_????_checker.h",
+  "var/encoder/fixtures/test/*decoder*_*.*",
+  "*/compiler/frontend/*/*_??0?_*.dew",
+  "lib/*/pipeline/*/*scanner*.rs",
+  "bin/network/*/impl/*_*_*.c",
+  "*/*/*/*/*_00*_*.*",
+]
+
+at_str : (List(Str), Nat) -> Str
+at_str(xs, i) -> xs.get(i).ok_or("")
+
+build_glob_paths : (Nat, Nat, U64, List(U8), List(Nat), List(Nat)) -> (List(U8), List(Nat), List(Nat))
+build_glob_paths(i, n, _, buf, offs, lens) if i >= n then (buf, offs, lens)
+build_glob_paths(i, n, st, buf, offs, lens) -> (
+  st1 = splitmix64_step(st)
+  r1 = splitmix64_mix(st1)
+  st2 = splitmix64_step(st1)
+  r2 = splitmix64_mix(st2)
+  off = buf.len()
+  id = (r2 % 10000).to_nat()
+  d0 = (id / 1000) % 10
+  d1 = (id / 100) % 10
+  d2 = (id / 10) % 10
+  d3 = id % 10
+  s = "${at_str(glob_roots, (r1 & 7).to_nat())}/${at_str(glob_pkgs, ((r1 >> 3) & 7).to_nat())}/${at_str(glob_subs, ((r1 >> 6) & 7).to_nat())}/${at_str(glob_tiers, ((r1 >> 9) & 7).to_nat())}/${at_str(glob_mods, ((r1 >> 12) & 15).to_nat())}_${d0}${d1}${d2}${d3}_${at_str(glob_mods, ((r1 >> 16) & 15).to_nat())}.${at_str(glob_exts, ((r1 >> 20) & 7).to_nat())}"
+  sb = s.to_utf8()
+  build_glob_paths(i + 1, n, st2, buf.concat(sb), offs.append(off), lens.append(sb.len()))
+)
+
+count_lit_pfx : (List(U8), Nat, Nat, Nat) -> Nat
+count_lit_pfx(buf, off, plen, k) if k >= plen then k
+count_lit_pfx(buf, off, plen, k) -> (
+  c = at_u8(buf, off + k)
+  if c == '*' | c == '?' then k
+  else count_lit_pfx(buf, off, plen, k + 1)
+)
+
+build_glob_pats : (Nat, List(U8), List(Nat), List(Nat), List(Nat)) -> (List(U8), List(Nat), List(Nat), List(Nat))
+build_glob_pats(p, buf, offs, lens, pfxs) if p >= glob_n_pats then (buf, offs, lens, pfxs)
+build_glob_pats(p, buf, offs, lens, pfxs) -> (
+  off = buf.len()
+  pb = at_str(glob_pats_str, p).to_utf8()
+  plen = pb.len()
+  buf2 = buf.concat(pb)
+  pfx = count_lit_pfx(buf2, off, plen, 0)
+  build_glob_pats(p + 1, buf2, offs.append(off), lens.append(plen), pfxs.append(pfx))
+)
+
+GlobData = {
+  paths_buf: List(U8),
+  path_off: List(Nat),
+  path_len: List(Nat),
+  pats_buf: List(U8),
+  pat_off: List(Nat),
+  pat_len: List(Nat),
+  pat_pfx: List(Nat),
+}
+
+init_glob : {} -> GlobData
+init_glob(_) -> (
+  (paths_buf, path_off, path_len) = build_glob_paths(0, glob_n_paths.to_nat(), 0x2545F4914F6CDD1D, [], [], [])
+  (pats_buf, pat_off, pat_len, pat_pfx) = build_glob_pats(0, [], [], [], [])
+  {
+    paths_buf: paths_buf,
+    path_off: path_off,
+    path_len: path_len,
+    pats_buf: pats_buf,
+    pat_off: pat_off,
+    pat_len: pat_len,
+    pat_pfx: pat_pfx,
+  }
+)
+
+# --- Glob Idiomatic (2-row DP matcher with linearly reused row buffers) ---
+
+glob_dp_init_prev : (List(U8), Nat, Nat, Nat, List(U8)) -> List(U8)
+glob_dp_init_prev(_, _, j, plen, prev) if j > plen then prev
+glob_dp_init_prev(pats_buf, poff, j, plen, prev) -> (
+  v = if at_u8(pats_buf, poff + j - 1) == '*' then at_u8(prev, j - 1) else 0
+  glob_dp_init_prev(pats_buf, poff, j + 1, plen, prev.set(j, v))
+)
+
+glob_dp_inner : (U8, List(U8), Nat, Nat, Nat, List(U8), List(U8)) -> List(U8)
+glob_dp_inner(_, _, _, j, plen, _, curr) if j > plen then curr
+glob_dp_inner(sc, pats_buf, poff, j, plen, prev, curr) -> (
+  pc = at_u8(pats_buf, poff + j - 1)
+  v = if pc == '*' then (at_u8(prev, j) | at_u8(curr, j - 1))
+    if pc == '?' | pc == sc then at_u8(prev, j - 1)
+    else 0
+  glob_dp_inner(sc, pats_buf, poff, j + 1, plen, prev, curr.set(j, v))
+)
+
+glob_dp_outer : (List(U8), Nat, Nat, List(U8), Nat, Nat, List(U8), List(U8)) -> (Bool, List(U8), List(U8))
+glob_dp_outer(_, si, s_end, _, _, plen, prev, curr) if si >= s_end then (at_u8(prev, plen) != 0, prev, curr)
+glob_dp_outer(paths_buf, si, s_end, pats_buf, poff, plen, prev, curr) -> (
+  sc = at_u8(paths_buf, si)
+  curr2 = glob_dp_inner(sc, pats_buf, poff, 1, plen, prev, curr.set(0, 0))
+  glob_dp_outer(paths_buf, si + 1, s_end, pats_buf, poff, plen, curr2, prev)
+)
+
+glob_dp_match : (List(U8), Nat, Nat, List(U8), Nat, Nat, List(U8), List(U8)) -> (Bool, List(U8), List(U8))
+glob_dp_match(paths_buf, soff, slen, pats_buf, poff, plen, prev, curr) -> (
+  prev1 = glob_dp_init_prev(pats_buf, poff, 1, plen, prev.set(0, 1))
+  glob_dp_outer(paths_buf, soff, soff + slen, pats_buf, poff, plen, prev1, curr)
+)
+
+glob_id_pats : (List(U8), List(U8), List(Nat), List(Nat), Nat, Nat, Nat, Nat, U64, U64, List(U8), List(U8)) -> (U64, U64, List(U8), List(U8))
+glob_id_pats(_, _, _, _, _, _, _, p, matched, whash, row_a, row_b) if p >= glob_n_pats then (matched, whash, row_a, row_b)
+glob_id_pats(paths_buf, pats_buf, pat_off, pat_len, i, soff, slen, p, matched, whash, row_a, row_b) -> (
+  poff = at_nat(pat_off, p)
+  plen = at_nat(pat_len, p)
+  (ok, ra2, rb2) = glob_dp_match(paths_buf, soff, slen, pats_buf, poff, plen, row_a, row_b)
+  if ok then (
+    id = U64.wrap(i) * 16 + U64.wrap(p) + 1
+    wh2 = (whash * 1315423911) ^ (id * 2654435761)
+    glob_id_pats(paths_buf, pats_buf, pat_off, pat_len, i, soff, slen, p + 1, matched + 1, wh2, ra2, rb2)
+  ) else
+    glob_id_pats(paths_buf, pats_buf, pat_off, pat_len, i, soff, slen, p + 1, matched, whash, ra2, rb2)
+)
+
+glob_id_paths : (List(U8), List(Nat), List(Nat), List(U8), List(Nat), List(Nat), Nat, Nat, U64, U64, List(U8), List(U8)) -> U64
+glob_id_paths(_, _, _, _, _, _, i, n_paths, matched, whash, _, _) if i >= n_paths then (matched << 32) ^ whash
+glob_id_paths(paths_buf, path_off, path_len, pats_buf, pat_off, pat_len, i, n_paths, matched, whash, row_a, row_b) -> (
+  soff = at_nat(path_off, i)
+  slen = at_nat(path_len, i)
+  (m2, wh2, ra2, rb2) = glob_id_pats(paths_buf, pats_buf, pat_off, pat_len, i, soff, slen, 0, matched, whash, row_a, row_b)
+  glob_id_paths(paths_buf, path_off, path_len, pats_buf, pat_off, pat_len, i + 1, n_paths, m2, wh2, ra2, rb2)
+)
+
+bench_glob_idiomatic : (GlobData, U64) -> U64
+bench_glob_idiomatic(gd, seed) -> (
+  n_paths = seed_u32(glob_n_paths, seed).to_nat()
+  glob_id_paths(
+    gd.paths_buf, gd.path_off, gd.path_len,
+    gd.pats_buf, gd.pat_off, gd.pat_len,
+    0, n_paths, 0, 0, List.repeat(U8.zero, 64), List.repeat(U8.zero, 64),
+  )
+)
+
+# --- Glob Optimized (literal-prefix skip + two-pointer linear matcher) ---
+
+glob_no_star : Nat
+glob_no_star = 0xFFFFFFFF
+
+glob_check_pfx : (List(U8), List(U8), Nat, Nat, Nat) -> Bool
+glob_check_pfx(_, _, si, _, s_stop) if si >= s_stop then True
+glob_check_pfx(paths_buf, pats_buf, si, pi, s_stop) -> (
+  if at_u8(paths_buf, si) != at_u8(pats_buf, pi) then False
+  else glob_check_pfx(paths_buf, pats_buf, si + 1, pi + 1, s_stop)
+)
+
+glob_skip_stars : (List(U8), Nat, Nat) -> Bool
+glob_skip_stars(_, pi, p_end) if pi >= p_end then True
+glob_skip_stars(pats_buf, pi, p_end) -> (
+  if at_u8(pats_buf, pi) == '*' then glob_skip_stars(pats_buf, pi + 1, p_end)
+  else False
+)
+
+glob_two_ptr_loop : (List(U8), Nat, List(U8), Nat, Nat, Nat, Nat, Nat) -> Bool
+glob_two_ptr_loop(_, s_end, pats_buf, p_end, si, pi, _, _) if si >= s_end then
+  glob_skip_stars(pats_buf, pi, p_end)
+glob_two_ptr_loop(paths_buf, s_end, pats_buf, p_end, si, pi, star_p, star_s) -> (
+  if pi < p_end return (
+    pc = at_u8(pats_buf, pi)
+    if pc == '?' | pc == at_u8(paths_buf, si) then
+      glob_two_ptr_loop(paths_buf, s_end, pats_buf, p_end, si + 1, pi + 1, star_p, star_s)
+    if pc == '*' then
+      glob_two_ptr_loop(paths_buf, s_end, pats_buf, p_end, si, pi + 1, pi, si)
+    if star_p != glob_no_star then
+      glob_two_ptr_loop(paths_buf, s_end, pats_buf, p_end, star_s + 1, star_p + 1, star_p, star_s + 1)
+    else False
+  )
+  if star_p != glob_no_star then
+    glob_two_ptr_loop(paths_buf, s_end, pats_buf, p_end, star_s + 1, star_p + 1, star_p, star_s + 1)
+  else False
+)
+
+glob_two_ptr_match : (List(U8), Nat, Nat, List(U8), Nat, Nat, Nat) -> Bool
+glob_two_ptr_match(paths_buf, soff, slen, pats_buf, poff, plen, pfx_len) -> (
+  if pfx_len > 0 return (
+    if slen < pfx_len return False
+    if at_u8(paths_buf, soff) != at_u8(pats_buf, poff) return False
+    if glob_check_pfx(paths_buf, pats_buf, soff + 1, poff + 1, soff + pfx_len) then
+      glob_two_ptr_loop(paths_buf, soff + slen, pats_buf, poff + plen, soff + pfx_len, poff + pfx_len, glob_no_star, 0)
+    else False
+  )
+  glob_two_ptr_loop(paths_buf, soff + slen, pats_buf, poff + plen, soff, poff, glob_no_star, 0)
+)
+
+glob_opt_pats : (List(U8), List(U8), List(Nat), List(Nat), List(Nat), Nat, Nat, Nat, Nat, U64, U64) -> (U64, U64)
+glob_opt_pats(_, _, _, _, _, _, _, _, p, matched, whash) if p >= glob_n_pats then (matched, whash)
+glob_opt_pats(paths_buf, pats_buf, pat_off, pat_len, pat_pfx, i, soff, slen, p, matched, whash) -> (
+  poff = at_nat(pat_off, p)
+  plen = at_nat(pat_len, p)
+  pfx = at_nat(pat_pfx, p)
+  if glob_two_ptr_match(paths_buf, soff, slen, pats_buf, poff, plen, pfx) then (
+    id = U64.wrap(i) * 16 + U64.wrap(p) + 1
+    wh2 = (whash * 1315423911) ^ (id * 2654435761)
+    glob_opt_pats(paths_buf, pats_buf, pat_off, pat_len, pat_pfx, i, soff, slen, p + 1, matched + 1, wh2)
+  ) else
+    glob_opt_pats(paths_buf, pats_buf, pat_off, pat_len, pat_pfx, i, soff, slen, p + 1, matched, whash)
+)
+
+glob_opt_paths : (List(U8), List(Nat), List(Nat), List(U8), List(Nat), List(Nat), List(Nat), Nat, Nat, U64, U64) -> U64
+glob_opt_paths(_, _, _, _, _, _, _, i, n_paths, matched, whash) if i >= n_paths then (matched << 32) ^ whash
+glob_opt_paths(paths_buf, path_off, path_len, pats_buf, pat_off, pat_len, pat_pfx, i, n_paths, matched, whash) -> (
+  soff = at_nat(path_off, i)
+  slen = at_nat(path_len, i)
+  (m2, wh2) = glob_opt_pats(paths_buf, pats_buf, pat_off, pat_len, pat_pfx, i, soff, slen, 0, matched, whash)
+  glob_opt_paths(paths_buf, path_off, path_len, pats_buf, pat_off, pat_len, pat_pfx, i + 1, n_paths, m2, wh2)
+)
+
+bench_glob_optimized : (GlobData, U64) -> U64
+bench_glob_optimized(gd, seed) -> (
+  n_paths = seed_u32(glob_n_paths, seed).to_nat()
+  glob_opt_paths(
+    gd.paths_buf, gd.path_off, gd.path_len,
+    gd.pats_buf, gd.pat_off, gd.pat_len, gd.pat_pfx,
+    0, n_paths, 0, 0,
+  )
+)
+
+# ============================================================================
+# 4. IPv4 CIDR Longest-Prefix Match (2,048 routes /8../24, 100,000 lookups)
+# ============================================================================
+
+cidr_n_routes : Nat
+cidr_n_routes = 2048
+
+cidr_n_lookups : U32
+cidr_n_lookups = 100000
+
+trie_max_nodes : Nat
+trie_max_nodes = 50000
+
+dir24_max_blks : Nat
+dir24_max_blks = 2048
+
+build_cidr_routes : (Nat, U64, List(U32), List(U32), List(U32)) -> (U64, List(U32), List(U32), List(U32))
+build_cidr_routes(i, st, ips, lens, nhs) if i >= cidr_n_routes then (st, ips, lens, nhs)
+build_cidr_routes(i, st, ips, lens, nhs) -> (
+  st1 = splitmix64_step(st)
+  r = splitmix64_mix(st1)
+  (ip, plen) = if i < 32 then (
+    (((U32.wrap(i) * 7 + 10) & 255) << 24, U32.wrap(8))
+  ) if i < 288 then (
+    oct0 = if (r & 3) < 3 then (at_u32(ips, ((r >> 2) & 31).to_nat()) >> 24) else U32.wrap((r >> 16) & 255)
+    oct1 = U32.wrap((r >> 24) & 255)
+    ((oct0 << 24) | (oct1 << 16), 12 + U32.wrap((r >> 8) % 5))
+  ) else (
+    top16 = if (r & 3) < 3 then (at_u32(ips, 32 + ((r >> 2) & 255).to_nat()) >> 16) else U32.wrap((r >> 16) & 0xFFFF)
+    oct2 = U32.wrap((r >> 32) & 255)
+    ((top16 << 16) | (oct2 << 8), 17 + U32.wrap((r >> 40) & 7))
+  )
+  mask = U32.wrap(0xFFFFFFFF) << (32 - plen.to_nat())
+  nh = ((U32.wrap(i) * 37 + 1) & 0x7FFF) + 1
+  build_cidr_routes(i + 1, st1, ips.append(ip & mask), lens.append(plen), nhs.append(nh))
+)
+
+build_cidr_lookups : (Nat, Nat, U64, List(U32), List(U32), List(U32)) -> List(U32)
+build_cidr_lookups(i, n, _, _, _, acc) if i >= n then acc
+build_cidr_lookups(i, n, st, route_ip, route_len, acc) -> (
+  st1 = splitmix64_step(st)
+  r = splitmix64_mix(st1)
+  bucket = r & 15
+  ip = if bucket < 12 then (
+    idx = ((r >> 4) & 2047).to_nat()
+    host_mask = (U32.wrap(1) << (32 - at_u32(route_len, idx).to_nat())) - 1
+    at_u32(route_ip, idx) | (U32.wrap(r >> 16) & host_mask)
+  ) if bucket < 14 then (
+    base = at_u32(route_ip, ((r >> 4) & 31).to_nat())
+    base | (U32.wrap(r >> 16) & 0x00FFFFFF)
+  ) else U32.wrap(r >> 32)
+  build_cidr_lookups(i + 1, n, st1, route_ip, route_len, acc.append(ip))
+)
+
+insert_trie_bits : (Nat, Nat, U32, Nat, U32, List(U32), List(U32)) -> (Nat, U32, List(U32), List(U32))
+insert_trie_bits(b, plen, _, cur, cnt, left, right) if b >= plen then (cur, cnt, left, right)
+insert_trie_bits(b, plen, ip, cur, cnt, left, right) -> (
+  bit = (ip >> (31 - b)) & 1
+  nxt = if bit == 0 then at_u32(left, cur) else at_u32(right, cur)
+  if nxt == 0 return (
+    nn = cnt
+    if bit == 0 then
+      insert_trie_bits(b + 1, plen, ip, nn.to_nat(), cnt + 1, left.set(cur, nn), right)
+    else
+      insert_trie_bits(b + 1, plen, ip, nn.to_nat(), cnt + 1, left, right.set(cur, nn))
+  )
+  insert_trie_bits(b + 1, plen, ip, nxt.to_nat(), cnt, left, right)
+)
+
+build_cidr_trie : (Nat, List(U32), List(U32), List(U32), U32, List(U32), List(U32), List(U32)) -> (List(U32), List(U32), List(U32))
+build_cidr_trie(i, _, _, _, _, left, right, nh) if i >= cidr_n_routes then (left, right, nh)
+build_cidr_trie(i, route_ip, route_len, route_nh, cnt, left, right, nh) -> (
+  ip = at_u32(route_ip, i)
+  plen = at_u32(route_len, i).to_nat()
+  (leaf, cnt2, left2, right2) = insert_trie_bits(0, plen, ip, 0, cnt, left, right)
+  build_cidr_trie(i + 1, route_ip, route_len, route_nh, cnt2, left2, right2, nh.set(leaf, at_u32(route_nh, i)))
+)
+
+fill_u32_span : (List(U32), Nat, Nat, U32) -> List(U32)
+fill_u32_span(tbl, _, 0, _) -> tbl
+fill_u32_span(tbl, pos, rem, val) -> fill_u32_span(tbl.set(pos, val), pos + 1, rem - 1, val)
+
+build_dir24_tbl16_routes : (Nat, Nat, Nat, List(U32), List(U32), List(U32), List(U32)) -> List(U32)
+build_dir24_tbl16_routes(i, _, _, _, _, _, tbl16) if i >= cidr_n_routes then tbl16
+build_dir24_tbl16_routes(i, plen, span, route_ip, route_len, route_nh, tbl16) -> (
+  if at_u32(route_len, i).to_nat() != plen return
+    build_dir24_tbl16_routes(i + 1, plen, span, route_ip, route_len, route_nh, tbl16)
+  start = (at_u32(route_ip, i) >> 16).to_nat()
+  nh = at_u32(route_nh, i)
+  tbl16_2 = fill_u32_span(tbl16, start, span, nh)
+  build_dir24_tbl16_routes(i + 1, plen, span, route_ip, route_len, route_nh, tbl16_2)
+)
+
+build_dir24_tbl16 : (Nat, List(U32), List(U32), List(U32), List(U32)) -> List(U32)
+build_dir24_tbl16(plen, _, _, _, tbl16) if plen > 16 then tbl16
+build_dir24_tbl16(plen, route_ip, route_len, route_nh, tbl16) -> (
+  span = 1 << (16 - plen)
+  tbl16_2 = build_dir24_tbl16_routes(0, plen, span, route_ip, route_len, route_nh, tbl16)
+  build_dir24_tbl16(plen + 1, route_ip, route_len, route_nh, tbl16_2)
+)
+
+build_dir24_tbl24_routes : (Nat, Nat, Nat, List(U32), List(U32), List(U32), Nat, List(U32), List(U32)) -> (Nat, List(U32), List(U32))
+build_dir24_tbl24_routes(i, _, _, _, _, _, blk_cnt, tbl16, tbl24) if i >= cidr_n_routes then (blk_cnt, tbl16, tbl24)
+build_dir24_tbl24_routes(i, plen, span, route_ip, route_len, route_nh, blk_cnt, tbl16, tbl24) -> (
+  if at_u32(route_len, i).to_nat() != plen return
+    build_dir24_tbl24_routes(i + 1, plen, span, route_ip, route_len, route_nh, blk_cnt, tbl16, tbl24)
+  ip = at_u32(route_ip, i)
+  top16 = (ip >> 16).to_nat()
+  entry = at_u32(tbl16, top16)
+  (blk_idx, blk_cnt2, tbl16_2, tbl24_2) = if (entry & 0x80000000) == 0 then (
+    bi = blk_cnt
+    base = bi << 8
+    t24 = fill_u32_span(tbl24, base, 256, entry)
+    t16 = tbl16.set(top16, 0x80000000 | U32.wrap(bi))
+    (bi, blk_cnt + 1, t16, t24)
+  ) else (
+    ((entry & 0x7FFFFFFF).to_nat(), blk_cnt, tbl16, tbl24)
+  )
+  base = blk_idx << 8
+  start = ((ip >> 8) & 255).to_nat()
+  nh = at_u32(route_nh, i)
+  tbl24_3 = fill_u32_span(tbl24_2, base + start, span, nh)
+  build_dir24_tbl24_routes(i + 1, plen, span, route_ip, route_len, route_nh, blk_cnt2, tbl16_2, tbl24_3)
+)
+
+build_dir24_tbl24 : (Nat, List(U32), List(U32), List(U32), Nat, List(U32), List(U32)) -> (List(U32), List(U32))
+build_dir24_tbl24(plen, _, _, _, _, tbl16, tbl24) if plen > 24 then (tbl16, tbl24)
+build_dir24_tbl24(plen, route_ip, route_len, route_nh, blk_cnt, tbl16, tbl24) -> (
+  span = 1 << (24 - plen)
+  (blk_cnt2, tbl16_2, tbl24_2) = build_dir24_tbl24_routes(0, plen, span, route_ip, route_len, route_nh, blk_cnt, tbl16, tbl24)
+  build_dir24_tbl24(plen + 1, route_ip, route_len, route_nh, blk_cnt2, tbl16_2, tbl24_2)
+)
+
+CidrData = {
+  lookups: List(U32),
+  trie_left: List(U32),
+  trie_right: List(U32),
+  trie_nh: List(U32),
+  tbl16: List(U32),
+  tbl24: List(U32),
+}
+
+init_ip_cidr : {} -> CidrData
+init_ip_cidr(_) -> (
+  (st1, route_ip, route_len, route_nh) = build_cidr_routes(0, 0x9E3779B97F4A7C15, [], [], [])
+  lookups = build_cidr_lookups(0, cidr_n_lookups.to_nat(), st1, route_ip, route_len, [])
+  (trie_left, trie_right, trie_nh) = build_cidr_trie(
+    0,
+    route_ip,
+    route_len,
+    route_nh,
+    1,
+    List.repeat(U32.zero, trie_max_nodes),
+    List.repeat(U32.zero, trie_max_nodes),
+    List.repeat(U32.zero, trie_max_nodes),
+  )
+  tbl16_0 = build_dir24_tbl16(8, route_ip, route_len, route_nh, List.repeat(U32.zero, 65536))
+  (tbl16, tbl24) = build_dir24_tbl24(17, route_ip, route_len, route_nh, 0, tbl16_0, List.repeat(U32.zero, dir24_max_blks * 256))
+  {
+    lookups: lookups,
+    trie_left: trie_left,
+    trie_right: trie_right,
+    trie_nh: trie_nh,
+    tbl16: tbl16,
+    tbl24: tbl24,
+  }
+)
+
+# --- IP CIDR Idiomatic (binary prefix trie lookup) ---
+
+cidr_trie_walk : (List(U32), List(U32), List(U32), U32, Nat, Nat, U32) -> U32
+cidr_trie_walk(_, _, _, _, _, step, best) if step >= 32 then best
+cidr_trie_walk(left, right, nhs, ip, cur, step, best) -> (
+  bit = (ip >> (31 - step)) & 1
+  nxt = if bit == 0 then at_u32(left, cur) else at_u32(right, cur)
+  if nxt == 0 return best
+  ni = nxt.to_nat()
+  nh = at_u32(nhs, ni)
+  best2 = if nh != 0 then nh else best
+  cidr_trie_walk(left, right, nhs, ip, ni, step + 1, best2)
+)
+
+cidr_id_loop : (List(U32), List(U32), List(U32), List(U32), U64, U64, U64) -> U64
+cidr_id_loop([], _, _, _, _, sum, wsum) -> wsum ^ (sum * 1000003)
+cidr_id_loop([ip, *rest], left, right, nhs, idx, sum, wsum) -> (
+  best = U64.of_u32(cidr_trie_walk(left, right, nhs, ip, 0, 0, 0))
+  cidr_id_loop(rest, left, right, nhs, idx + 1, sum + best, wsum + best * idx)
+)
+
+bench_ip_cidr_idiomatic : (CidrData, U64) -> U64
+bench_ip_cidr_idiomatic(cd, seed) -> (
+  n = seed_u32(cidr_n_lookups, seed).to_nat()
+  cidr_id_loop(cd.lookups.take(n), cd.trie_left, cd.trie_right, cd.trie_nh, 1, 0, 0)
+)
+
+# --- IP CIDR Optimized (DIR-24-8 multi-bit stride table, 4x unrolled) ---
+
+cidr_opt_tail : (List(U32), List(U32), List(U32), U64, U64, U64) -> U64
+cidr_opt_tail([], _, _, _, sum, wsum) -> wsum ^ (sum * 1000003)
+cidr_opt_tail([ip, *rest], tbl16, tbl24, idx, sum, wsum) -> (
+  e = at_u32(tbl16, (ip >> 16).to_nat())
+  nh = U64.of_u32(if (e & 0x80000000) != 0 then
+    at_u32(tbl24, (((e & 0x7FFFFFFF) << 8) | ((ip >> 8) & 255)).to_nat())
+  else e)
+  cidr_opt_tail(rest, tbl16, tbl24, idx + 1, sum + nh, wsum + nh * idx)
+)
+
+cidr_opt_loop4 : (List(U32), List(U32), List(U32), U64, U64, U64) -> U64
+cidr_opt_loop4([ip0, ip1, ip2, ip3, *rest], tbl16, tbl24, base, sum, wsum) -> (
+  e0 = at_u32(tbl16, (ip0 >> 16).to_nat())
+  nh0 = U64.of_u32(if (e0 & 0x80000000) != 0 then
+    at_u32(tbl24, (((e0 & 0x7FFFFFFF) << 8) | ((ip0 >> 8) & 255)).to_nat())
+  else e0)
+
+  e1 = at_u32(tbl16, (ip1 >> 16).to_nat())
+  nh1 = U64.of_u32(if (e1 & 0x80000000) != 0 then
+    at_u32(tbl24, (((e1 & 0x7FFFFFFF) << 8) | ((ip1 >> 8) & 255)).to_nat())
+  else e1)
+
+  e2 = at_u32(tbl16, (ip2 >> 16).to_nat())
+  nh2 = U64.of_u32(if (e2 & 0x80000000) != 0 then
+    at_u32(tbl24, (((e2 & 0x7FFFFFFF) << 8) | ((ip2 >> 8) & 255)).to_nat())
+  else e2)
+
+  e3 = at_u32(tbl16, (ip3 >> 16).to_nat())
+  nh3 = U64.of_u32(if (e3 & 0x80000000) != 0 then
+    at_u32(tbl24, (((e3 & 0x7FFFFFFF) << 8) | ((ip3 >> 8) & 255)).to_nat())
+  else e3)
+
+  sum2 = sum + nh0 + nh1 + nh2 + nh3
+  wsum2 = wsum + nh0 * base + nh1 * (base + 1) + nh2 * (base + 2) + nh3 * (base + 3)
+  cidr_opt_loop4(rest, tbl16, tbl24, base + 4, sum2, wsum2)
+)
+cidr_opt_loop4(rem, tbl16, tbl24, base, sum, wsum) ->
+  cidr_opt_tail(rem, tbl16, tbl24, base, sum, wsum)
+
+bench_ip_cidr_optimized : (CidrData, U64) -> U64
+bench_ip_cidr_optimized(cd, seed) -> (
+  n = seed_u32(cidr_n_lookups, seed).to_nat()
+  cidr_opt_loop4(cd.lookups.take(n), cd.tbl16, cd.tbl24, 1, 0, 0)
+)
+
+# ============================================================================
+# Entrypoint
+# ============================================================================
+
+main! : Host => []
+main!(host) -> (
+  hd = init_huffman({})
+  xd = init_hex({})
+  gd = init_glob({})
+  cd = init_ip_cidr({})
+
+  bench_run!(host, "huffman_codec", "idiomatic", |seed| bench_huffman_idiomatic(hd, seed), 15000000, 15)
+  bench_run!(host, "huffman_codec", "optimized", |seed| bench_huffman_optimized(hd, seed), 15000000, 15)
+  bench_run!(host, "hex_codec", "idiomatic", |seed| bench_hex_idiomatic(xd, seed), 15000000, 15)
+  bench_run!(host, "hex_codec", "optimized", |seed| bench_hex_optimized(xd, seed), 15000000, 15)
+  bench_run!(host, "glob_match", "idiomatic", |seed| bench_glob_idiomatic(gd, seed), 15000000, 15)
+  bench_run!(host, "glob_match", "optimized", |seed| bench_glob_optimized(gd, seed), 15000000, 15)
+  bench_run!(host, "ip_cidr_match", "idiomatic", |seed| bench_ip_cidr_idiomatic(cd, seed), 15000000, 15)
+  bench_run!(host, "ip_cidr_match", "optimized", |seed| bench_ip_cidr_optimized(cd, seed), 15000000, 15)
+  host.exit!(0)
+)

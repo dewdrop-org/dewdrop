@@ -1,0 +1,927 @@
+# Suite 03: Parsing, SIMD JSON, Text & Codecs
+# Implements: json_parse, csv_parse, base64, lz_compress, expr_eval (idiomatic + optimized)
+
+import std.host {Host}
+import bench_common {bench_run!, seed_nat}
+
+# ============================================================================
+# Shared Helpers
+# ============================================================================
+
+byte_at : (List(U8), Nat) -> U8
+byte_at(buf, i) -> buf.get(i).ok_or(0)
+
+read_u32_le : (List(U8), Nat) -> U32
+read_u32_le(buf, i) ->
+  U32.of_le_bytes(
+    byte_at(buf, i),
+    byte_at(buf, i + 1),
+    byte_at(buf, i + 2),
+    byte_at(buf, i + 3),
+  )
+
+read_u64_le : (List(U8), Nat) -> U64
+read_u64_le(buf, i) ->
+  U64.of_le_bytes(
+    byte_at(buf, i),
+    byte_at(buf, i + 1),
+    byte_at(buf, i + 2),
+    byte_at(buf, i + 3),
+    byte_at(buf, i + 4),
+    byte_at(buf, i + 5),
+    byte_at(buf, i + 6),
+    byte_at(buf, i + 7),
+  )
+
+fnv_bytes_loop : (List(U8), U64) -> U64
+fnv_bytes_loop([], h) -> h
+fnv_bytes_loop([b, *rest], h) -> fnv_bytes_loop(rest, (h ^ U64.of_u8(b)) * 1099511628211)
+
+fnv_u64_word : (U64, U64) -> U64
+fnv_u64_word(h0, w) -> (
+  h1 = (h0 ^ (w & 255)) * 1099511628211
+  h2 = (h1 ^ ((w >> 8) & 255)) * 1099511628211
+  h3 = (h2 ^ ((w >> 16) & 255)) * 1099511628211
+  h4 = (h3 ^ ((w >> 24) & 255)) * 1099511628211
+  h5 = (h4 ^ ((w >> 32) & 255)) * 1099511628211
+  h6 = (h5 ^ ((w >> 40) & 255)) * 1099511628211
+  h7 = (h6 ^ ((w >> 48) & 255)) * 1099511628211
+  (h7 ^ (w >> 56)) * 1099511628211
+)
+
+fnv_words_loop : (List(U64), U64) -> U64
+fnv_words_loop([], h) -> h
+fnv_words_loop([w, *rest], h) -> fnv_words_loop(rest, fnv_u64_word(h, w))
+
+# ============================================================================
+# 1. JSON Parsing (Idiomatic Scanner vs Fast Structural/LUT Scanner)
+# ============================================================================
+
+build_json_loop : (Nat, List(U8)) -> List(U8)
+build_json_loop(i, acc) if i >= 1000 then acc.append(']')
+build_json_loop(i, acc) -> (
+  comma = if i > 0 then "," else ""
+  id = i * 17 + 3
+  active = if (i & 1) == 0 then "true" else "false"
+  s0 = i % 100
+  s1 = i % 10
+  t1 = i + 1
+  t2 = i + 2
+  k = i % 7
+  rec = "${comma}{\"id\":${id},\"name\":\"user_${i}_\\\"ok\\\"\",\"active\":${active},\"score\":${s0}.${s1},\"tags\":[${i},${t1},${t2}],\"meta\":{\"k\":${k},\"nil\":null}}"
+  build_json_loop(i + 1, acc.concat(rec.to_utf8()))
+)
+
+build_json_dataset : {} -> (List(U8), Nat)
+build_json_dataset(_) -> (
+  raw = build_json_loop(0, ['['])
+  len = raw.len()
+  (raw.concat(List.repeat(0, 64)), len)
+)
+
+json_tok_hash : (U64, U64, Nat, Nat) -> U64
+json_tok_hash(chk, kind, start, end) ->
+  chk * 1315423911 + kind * 1000003 + U64.wrap(start) * 31 + U64.wrap(end)
+
+json_tok_hash_u64 : (U64, U64, U64, U64) -> U64
+json_tok_hash_u64(chk, kind, start, end) ->
+  chk * 1315423911 + kind * 1000003 + start * 31 + end
+
+# --- JSON Idiomatic ---
+
+json_scan_str_id : (List(U8), Nat, Nat) -> Nat
+json_scan_str_id(buf, i, n) if i >= n then i
+json_scan_str_id(buf, i, n) -> (
+  sc = byte_at(buf, i)
+  if sc == '\\' return json_scan_str_id(buf, i + 2, n)
+  if sc == '"' return i + 1
+  json_scan_str_id(buf, i + 1, n)
+)
+
+json_is_num_byte : U8 -> Bool
+json_is_num_byte(nc) ->
+  (nc - '0') <= 9 | nc == '.' | nc == 'e' | nc == 'E' | nc == '+' | nc == '-'
+
+json_scan_num_id : (List(U8), Nat, Nat) -> Nat
+json_scan_num_id(buf, i, n) if i >= n then i
+json_scan_num_id(buf, i, n) -> (
+  if json_is_num_byte(byte_at(buf, i)) then json_scan_num_id(buf, i + 1, n)
+  else i
+)
+
+json_idiomatic_loop : (List(U8), Nat, Nat, U64) -> U64
+json_idiomatic_loop(_, i, n, chk) if i >= n then chk
+json_idiomatic_loop(buf, i, n, chk) -> (
+  c = byte_at(buf, i)
+  if c == ' ' | c == '\t' | c == '\n' | c == '\r' | c == ':' | c == ',' return
+    json_idiomatic_loop(buf, i + 1, n, chk)
+  if c == '{' return json_idiomatic_loop(buf, i + 1, n, json_tok_hash(chk, 1, i, i + 1))
+  if c == '}' return json_idiomatic_loop(buf, i + 1, n, json_tok_hash(chk, 2, i, i + 1))
+  if c == '[' return json_idiomatic_loop(buf, i + 1, n, json_tok_hash(chk, 3, i, i + 1))
+  if c == ']' return json_idiomatic_loop(buf, i + 1, n, json_tok_hash(chk, 4, i, i + 1))
+  if c == '"' return (
+    end = json_scan_str_id(buf, i + 1, n)
+    json_idiomatic_loop(buf, end, n, json_tok_hash(chk, 5, i, end))
+  )
+  if (c - '0') <= 9 | c == '-' return (
+    end = json_scan_num_id(buf, i + 1, n)
+    json_idiomatic_loop(buf, end, n, json_tok_hash(chk, 6, i, end))
+  )
+  if c == 't' return json_idiomatic_loop(buf, i + 4, n, json_tok_hash(chk, 7, i, i + 4))
+  if c == 'f' return json_idiomatic_loop(buf, i + 5, n, json_tok_hash(chk, 8, i, i + 5))
+  if c == 'n' return json_idiomatic_loop(buf, i + 4, n, json_tok_hash(chk, 9, i, i + 4))
+  json_idiomatic_loop(buf, i + 1, n, chk)
+)
+
+bench_json_idiomatic : (List(U8), Nat, U64) -> U64
+bench_json_idiomatic(buf, len, seed) -> (
+  n = seed_nat(len, seed).min(buf.len())
+  json_idiomatic_loop(buf, 0, n, 0)
+)
+
+# --- JSON Optimized (256-byte LUT + mutual tail-recursive zero-alloc scanner) ---
+
+json_lut_entry : Nat -> U8
+json_lut_entry(b) -> (
+  c = U8.wrap(b)
+  if c == '{' then 1
+  if c == '}' then 2
+  if c == '[' then 3
+  if c == ']' then 4
+  if c == '"' then 5
+  if (c - '0') <= 9 | c == '-' then 6
+  if c == 't' then 7
+  if c == 'f' then 8
+  if c == 'n' then 9
+  else 0
+)
+
+json_num_lut_entry : Nat -> U8
+json_num_lut_entry(b) -> (
+  c = U8.wrap(b)
+  if (c - '0') <= 9 | c == '.' | c == 'e' | c == 'E' | c == '+' | c == '-' then 1
+  else 0
+)
+
+json_lut : List(U8)
+json_lut = List.range(256).map(json_lut_entry)
+
+json_num_lut : List(U8)
+json_num_lut = List.range(256).map(json_num_lut_entry)
+
+json_opt_str : (List(U8), U64, U64, U64) -> U64
+json_opt_str([], start, n, chk) -> json_tok_hash_u64(chk, 5, start, n)
+json_opt_str([c, *rest], start, n, chk) -> (
+  if c == '"' return (
+    end = n - U64.wrap(rest.len())
+    json_opt_loop(rest, n, json_tok_hash_u64(chk, 5, start, end))
+  )
+  if c == '\\' return json_opt_str(rest.drop(1), start, n, chk)
+  json_opt_str(rest, start, n, chk)
+)
+
+json_opt_num : (List(U8), U64, U64, U64) -> U64
+json_opt_num([], start, n, chk) -> json_tok_hash_u64(chk, 6, start, n)
+json_opt_num([c, *rest], start, n, chk) -> (
+  if byte_at(json_num_lut, c.to_nat()) != 0 return json_opt_num(rest, start, n, chk)
+  end = n - U64.wrap(rest.len()) - 1
+  chk1 = json_tok_hash_u64(chk, 6, start, end)
+  json_opt_dispatch(c, rest, end, n, chk1)
+)
+
+json_opt_dispatch : (U8, List(U8), U64, U64, U64) -> U64
+json_opt_dispatch(c, rest, pos, n, chk) -> (
+  cls = byte_at(json_lut, c.to_nat())
+  if cls == 0 return json_opt_loop(rest, n, chk)
+  if cls <= 4 return json_opt_loop(rest, n, json_tok_hash_u64(chk, U64.of_u8(cls), pos, pos + 1))
+  if cls == 5 return json_opt_str(rest, pos, n, chk)
+  if cls == 6 return json_opt_num(rest, pos, n, chk)
+  if cls == 7 return json_opt_loop(rest.drop(3), n, json_tok_hash_u64(chk, 7, pos, pos + 4))
+  if cls == 8 return json_opt_loop(rest.drop(4), n, json_tok_hash_u64(chk, 8, pos, pos + 5))
+  json_opt_loop(rest.drop(3), n, json_tok_hash_u64(chk, 9, pos, pos + 4))
+)
+
+json_opt_loop : (List(U8), U64, U64) -> U64
+json_opt_loop([], _, chk) -> chk
+json_opt_loop([c, *rest], n, chk) -> (
+  cls = byte_at(json_lut, c.to_nat())
+  if cls == 0 return json_opt_loop(rest, n, chk)
+  pos = n - U64.wrap(rest.len()) - 1
+  if cls <= 4 return json_opt_loop(rest, n, json_tok_hash_u64(chk, U64.of_u8(cls), pos, pos + 1))
+  if cls == 5 return json_opt_str(rest, pos, n, chk)
+  if cls == 6 return json_opt_num(rest, pos, n, chk)
+  if cls == 7 return json_opt_loop(rest.drop(3), n, json_tok_hash_u64(chk, 7, pos, pos + 4))
+  if cls == 8 return json_opt_loop(rest.drop(4), n, json_tok_hash_u64(chk, 8, pos, pos + 5))
+  json_opt_loop(rest.drop(3), n, json_tok_hash_u64(chk, 9, pos, pos + 4))
+)
+
+bench_json_optimized : (List(U8), Nat, U64) -> U64
+bench_json_optimized(buf, len, seed) -> (
+  n = seed_nat(len, seed).min(buf.len())
+  json_opt_loop(buf.take(n), U64.wrap(n), 0)
+)
+
+# ============================================================================
+# 2. CSV Parsing & Aggregation (20,000 rows x 6 columns)
+# ============================================================================
+
+build_csv_loop : (Nat, List(U8)) -> List(U8)
+build_csv_loop(i, acc) if i >= 20000 then acc
+build_csv_loop(i, acc) -> (
+  c0 = i + 1
+  c1 = 1000 + i % 900
+  tag = i % 13
+  c3 = i * 7 + 1
+  c4 = i * 13 + 2
+  c5 = i * 29 + 3
+  row = "${c0},${c1},\"item_${i}, tag_${tag}\",${c3},${c4},${c5}\n"
+  build_csv_loop(i + 1, acc.concat(row.to_utf8()))
+)
+
+build_csv_dataset : {} -> (List(U8), Nat)
+build_csv_dataset(_) -> (
+  raw = build_csv_loop(0, [])
+  len = raw.len()
+  (raw.concat(List.repeat(0, 64)), len)
+)
+
+# --- CSV Idiomatic ---
+
+csv_skip_quoted_id : (List(U8), Nat, Nat) -> Nat
+csv_skip_quoted_id(buf, i, n) if i >= n then i
+csv_skip_quoted_id(buf, i, n) -> (
+  if byte_at(buf, i) == '"' then i
+  else csv_skip_quoted_id(buf, i + 1, n)
+)
+
+csv_parse_num_id : (List(U8), Nat, Nat, U64) -> (U64, Nat)
+csv_parse_num_id(buf, i, n, val) if i >= n then (val, i)
+csv_parse_num_id(buf, i, n, val) -> (
+  c = byte_at(buf, i)
+  if c == ',' | c == '\n' return (val, i)
+  csv_parse_num_id(buf, i + 1, n, val * 10 + U64.of_u8(c - '0'))
+)
+
+csv_idiomatic_loop : (List(U8), Nat, Nat, U64) -> U64
+csv_idiomatic_loop(_, i, n, sum) if i >= n then sum
+csv_idiomatic_loop(buf, i, n, sum) -> (
+  if byte_at(buf, i) == '"' return (
+    start = i + 1
+    end = csv_skip_quoted_id(buf, start, n)
+    sum2 = sum + U64.wrap(end - start)
+    after_q = if end < n then end + 1 else end
+    next_i = if after_q < n & (byte_at(buf, after_q) == ',' | byte_at(buf, after_q) == '\n') then after_q + 1 else after_q
+    csv_idiomatic_loop(buf, next_i, n, sum2)
+  )
+  (val, end) = csv_parse_num_id(buf, i, n, 0)
+  next_i = if end < n then end + 1 else end
+  csv_idiomatic_loop(buf, next_i, n, sum + val)
+)
+
+bench_csv_idiomatic : (List(U8), Nat, U64) -> U64
+bench_csv_idiomatic(buf, len, seed) -> (
+  n = seed_nat(len, seed).min(buf.len())
+  csv_idiomatic_loop(buf, 0, n, 0)
+)
+
+# --- CSV Optimized (Mutual tail-recursive direct slice scanner, zero bounds checks) ---
+
+csv_opt_quote : (List(U8), Nat, U64) -> U64
+csv_opt_quote([], start_len, sum) -> sum + U64.wrap(start_len)
+csv_opt_quote([c, *rest], start_len, sum) -> (
+  if c == '"' return csv_opt_field(rest.drop(1), sum + U64.wrap(start_len - rest.len() - 1))
+  csv_opt_quote(rest, start_len, sum)
+)
+
+csv_opt_num : (List(U8), U64, U64) -> U64
+csv_opt_num([], val, sum) -> sum + val
+csv_opt_num([c, *rest], val, sum) -> (
+  d = c - '0'
+  if d <= 9 then csv_opt_num(rest, val * 10 + U64.of_u8(d), sum)
+  else csv_opt_field(rest, sum + val)
+)
+
+csv_opt_field : (List(U8), U64) -> U64
+csv_opt_field([], sum) -> sum
+csv_opt_field([c, *rest], sum) -> (
+  if c == '"' return csv_opt_quote(rest, rest.len(), sum)
+  d = c - '0'
+  if d <= 9 then csv_opt_num(rest, U64.of_u8(d), sum)
+  else csv_opt_field(rest, sum)
+)
+
+bench_csv_optimized : (List(U8), Nat, U64) -> U64
+bench_csv_optimized(buf, len, seed) -> (
+  n = seed_nat(len, seed).min(buf.len())
+  csv_opt_field(buf.take(n), 0)
+)
+
+# ============================================================================
+# 3. Base64 Encode + Decode Roundtrip (128 KiB)
+# ============================================================================
+
+b64_len : Nat
+b64_len = 131072
+
+b64_enc_chars : List(U8)
+b64_enc_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".to_utf8()
+
+build_b64_src : {} -> List(U8)
+build_b64_src(_) ->
+  List.range(b64_len).map(|i| U8.wrap(((i * 131 + 17) ^ (i >> 4)) & 255)).concat(List.repeat(0, 32))
+
+build_b64_dec_loop : (Nat, List(U8)) -> List(U8)
+build_b64_dec_loop(i, tab) if i >= 64 then tab
+build_b64_dec_loop(i, tab) ->
+  build_b64_dec_loop(i + 1, tab.set(byte_at(b64_enc_chars, i).to_nat(), U8.wrap(i)))
+
+b64_dec_tab : List(U8)
+b64_dec_tab = build_b64_dec_loop(0, List.repeat(0, 256))
+
+b64_enc12_entry : Nat -> U32
+b64_enc12_entry(i) -> (
+  c0 = U32.of_u8(byte_at(b64_enc_chars, i >> 6))
+  c1 = U32.of_u8(byte_at(b64_enc_chars, i & 63))
+  c0 | (c1 << 8)
+)
+
+b64_enc12_tab : List(U32)
+b64_enc12_tab = List.range(4096).map(b64_enc12_entry)
+
+b64_dec4_entry : Nat -> U32
+b64_dec4_entry(idx) -> (
+  plane = idx >> 8
+  b = idx & 255
+  v = U32.of_u8(byte_at(b64_dec_tab, b))
+  if plane == 0 then v << 2
+  if plane == 1 then (v >> 4) | ((v & 15) << 12)
+  if plane == 2 then ((v >> 2) << 8) | ((v & 3) << 22)
+  else v << 16
+)
+
+b64_dec4_tab : List(U32)
+b64_dec4_tab = List.range(1024).map(b64_dec4_entry)
+
+# --- Base64 Idiomatic ---
+
+b64_enc_id : (List(U8), List(U8)) -> List(U8)
+b64_enc_id([b0, b1, b2, *rest], out) -> (
+  v = (U32.of_u8(b0) << 16) | (U32.of_u8(b1) << 8) | U32.of_u8(b2)
+  c0 = byte_at(b64_enc_chars, ((v >> 18) & 63).to_nat())
+  c1 = byte_at(b64_enc_chars, ((v >> 12) & 63).to_nat())
+  c2 = byte_at(b64_enc_chars, ((v >> 6) & 63).to_nat())
+  c3 = byte_at(b64_enc_chars, (v & 63).to_nat())
+  b64_enc_id(rest, out.append(c0).append(c1).append(c2).append(c3))
+)
+b64_enc_id([b0, b1], out) -> (
+  v0 = U32.of_u8(b0)
+  v1 = U32.of_u8(b1)
+  c0 = byte_at(b64_enc_chars, (v0 >> 2).to_nat())
+  c1 = byte_at(b64_enc_chars, (((v0 & 3) << 4) | (v1 >> 4)).to_nat())
+  c2 = byte_at(b64_enc_chars, ((v1 & 15) << 2).to_nat())
+  out.append(c0).append(c1).append(c2).append('=')
+)
+b64_enc_id([b0], out) -> (
+  v0 = U32.of_u8(b0)
+  c0 = byte_at(b64_enc_chars, (v0 >> 2).to_nat())
+  c1 = byte_at(b64_enc_chars, ((v0 & 3) << 4).to_nat())
+  out.append(c0).append(c1).append('=').append('=')
+)
+b64_enc_id([], out) -> out
+
+b64_dec_id : (List(U8), List(U8)) -> List(U8)
+b64_dec_id([x0, x1, x2, x3, *rest], out) -> (
+  a = U32.of_u8(byte_at(b64_dec_tab, x0.to_nat()))
+  b = U32.of_u8(byte_at(b64_dec_tab, x1.to_nat()))
+  c = if x2 == '=' then 0 else U32.of_u8(byte_at(b64_dec_tab, x2.to_nat()))
+  e = if x3 == '=' then 0 else U32.of_u8(byte_at(b64_dec_tab, x3.to_nat()))
+  o0 = U8.wrap((a << 2) | (b >> 4))
+  out1 = out.append(o0)
+  out2 = if x2 != '=' then out1.append(U8.wrap(((b & 15) << 4) | (c >> 2))) else out1
+  out3 = if x3 != '=' then out2.append(U8.wrap(((c & 3) << 6) | e)) else out2
+  b64_dec_id(rest, out3)
+)
+b64_dec_id(_, out) -> out
+
+bench_base64_idiomatic : (List(U8), U64) -> U64
+bench_base64_idiomatic(src, seed) -> (
+  n = seed_nat(b64_len, seed).min(src.len())
+  enc = b64_enc_id(src.take(n), [])
+  dec = b64_dec_id(enc, [])
+  fnv_bytes_loop(dec, 14695981039346656037) ^ U64.wrap(enc.len())
+)
+
+# --- Base64 Optimized (12-bit ENC12 LUT + 10-bit DEC4 LUT + preallocated 64-bit word packing) ---
+
+enc12_at : Nat -> U32
+enc12_at(idx) -> b64_enc12_tab.get(idx).ok_or(0)
+
+dec4_at : Nat -> U32
+dec4_at(idx) -> b64_dec4_tab.get(idx).ok_or(0)
+
+enc3_u32 : (U8, U8, U8) -> U32
+enc3_u32(b0, b1, b2) -> (
+  hi = (b0.to_nat() << 4) | (b1.to_nat() >> 4)
+  lo = ((b1.to_nat() & 15) << 8) | b2.to_nat()
+  enc12_at(hi) | (enc12_at(lo) << 16)
+)
+
+dec_quad : U32 -> U32
+dec_quad(q) ->
+  dec4_at((q & 255).to_nat()) |
+  dec4_at(256 + ((q >> 8) & 255).to_nat()) |
+  dec4_at(512 + ((q >> 16) & 255).to_nat()) |
+  dec4_at(768 + (q >> 24).to_nat())
+
+b64_enc_opt_loop : (List(U8), Nat, List(U64)) -> List(U64)
+b64_enc_opt_loop(src, i, out) if i + 23 >= src.len() then out
+b64_enc_opt_loop(src, i, out) -> (
+  o0 = U64.of_u32(enc3_u32(byte_at(src, i), byte_at(src, i + 1), byte_at(src, i + 2))) |
+       (U64.of_u32(enc3_u32(byte_at(src, i + 3), byte_at(src, i + 4), byte_at(src, i + 5))) << 32)
+  o1 = U64.of_u32(enc3_u32(byte_at(src, i + 6), byte_at(src, i + 7), byte_at(src, i + 8))) |
+       (U64.of_u32(enc3_u32(byte_at(src, i + 9), byte_at(src, i + 10), byte_at(src, i + 11))) << 32)
+  o2 = U64.of_u32(enc3_u32(byte_at(src, i + 12), byte_at(src, i + 13), byte_at(src, i + 14))) |
+       (U64.of_u32(enc3_u32(byte_at(src, i + 15), byte_at(src, i + 16), byte_at(src, i + 17))) << 32)
+  o3 = U64.of_u32(enc3_u32(byte_at(src, i + 18), byte_at(src, i + 19), byte_at(src, i + 20))) |
+       (U64.of_u32(enc3_u32(byte_at(src, i + 21), byte_at(src, i + 22), byte_at(src, i + 23))) << 32)
+  b64_enc_opt_loop(src, i + 24, out.append(o0).append(o1).append(o2).append(o3))
+)
+
+b64_enc_opt_tail : (List(U8), List(U32)) -> List(U32)
+b64_enc_opt_tail([b0, b1, b2, *rest], out) ->
+  b64_enc_opt_tail(rest, out.append(enc3_u32(b0, b1, b2)))
+b64_enc_opt_tail([b0, b1], out) -> (
+  v0 = b0.to_nat()
+  v1 = b1.to_nat()
+  lo0 = enc12_at((v0 << 4) | (v1 >> 4))
+  c2 = enc12_at((v1 & 15) << 2) >> 8
+  e = lo0 | (c2 << 16) | (U32.of_u8('=') << 24)
+  out.append(e)
+)
+b64_enc_opt_tail([b0], out) -> (
+  lo0 = enc12_at(b0.to_nat() << 4)
+  e = lo0 | (U32.of_u8('=') << 16) | (U32.of_u8('=') << 24)
+  out.append(e)
+)
+b64_enc_opt_tail([], out) -> out
+
+b64_dec_opt_loop : (List(U64), Nat, List(U64)) -> List(U64)
+b64_dec_opt_loop(enc, k, out) if k + 3 >= enc.len() then out
+b64_dec_opt_loop(enc, k, out) -> (
+  ew0 = enc.get(k).ok_or(0)
+  ew1 = enc.get(k + 1).ok_or(0)
+  ew2 = enc.get(k + 2).ok_or(0)
+  ew3 = enc.get(k + 3).ok_or(0)
+  d0 = dec_quad(U32.wrap(ew0))
+  d1 = dec_quad(U32.wrap(ew0 >> 32))
+  d2 = dec_quad(U32.wrap(ew1))
+  dw0 = U64.of_u32(d0 | (d1 << 24)) | (U64.of_u32((d1 >> 8) | (d2 << 16)) << 32)
+  d3 = dec_quad(U32.wrap(ew1 >> 32))
+  d4 = dec_quad(U32.wrap(ew2))
+  d5 = dec_quad(U32.wrap(ew2 >> 32))
+  dw1 = U64.of_u32((d2 >> 16) | (d3 << 8)) | (U64.of_u32(d4 | (d5 << 24)) << 32)
+  d6 = dec_quad(U32.wrap(ew3))
+  d7 = dec_quad(U32.wrap(ew3 >> 32))
+  dw2 = U64.of_u32((d5 >> 8) | (d6 << 16)) | (U64.of_u32((d6 >> 16) | (d7 << 8)) << 32)
+  b64_dec_opt_loop(enc, k + 4, out.append(dw0).append(dw1).append(dw2))
+)
+
+b64_dec_opt_tail : (List(U32), List(U8)) -> List(U8)
+b64_dec_opt_tail([], out) -> out
+b64_dec_opt_tail([q, *rest], out) -> (
+  c2 = (q >> 16) & 255
+  c3 = q >> 24
+  out3 = dec_quad(q)
+  out1 = out.append(U8.wrap(out3))
+  out2 = if c2 != U32.of_u8('=') then out1.append(U8.wrap(out3 >> 8)) else out1
+  out4 = if c3 != U32.of_u8('=') then out2.append(U8.wrap(out3 >> 16)) else out2
+  b64_dec_opt_tail(rest, out4)
+)
+
+bench_base64_optimized : (List(U8), U64) -> U64
+bench_base64_optimized(src, seed) -> (
+  n = seed_nat(b64_len, seed).min(src.len())
+  blocks = n / 24
+  limit = blocks * 24
+  enc_words = b64_enc_opt_loop(src.take(limit), 0, [])
+  enc_tail = b64_enc_opt_tail(src.drop(limit).take(n - limit), [])
+  enc_len = enc_words.len() * 8 + enc_tail.len() * 4
+  dec_words = b64_dec_opt_loop(enc_words, 0, [])
+  dec_tail = b64_dec_opt_tail(enc_tail, [])
+  h0 = fnv_words_loop(dec_words, 14695981039346656037)
+  h1 = fnv_bytes_loop(dec_tail, h0)
+  h1 ^ U64.wrap(enc_len)
+)
+
+# ============================================================================
+# 4. LZ77-style Hash Compression + Decompression (128 KiB structured text)
+# ============================================================================
+
+lz_len : Nat
+lz_len = 131072
+
+pad2 : Nat -> Str
+pad2(x) -> "${x / 10}${x % 10}"
+
+pad3 : Nat -> Str
+pad3(x) -> "${x / 100}${(x / 10) % 10}${x % 10}"
+
+pad4 : Nat -> Str
+pad4(x) -> "${x / 1000}${(x / 100) % 10}${(x / 10) % 10}${x % 10}"
+
+build_lz_loop : (Nat, List(U8)) -> List(U8)
+build_lz_loop(id, acc) if acc.len() >= lz_len then acc.take(lz_len)
+build_lz_loop(id, acc) -> (
+  w = pad2(id % 16)
+  lat = pad3((id * 37) % 250)
+  req = pad4(id % 1000)
+  line = "2026-12-03 INFO worker=${w} status=ok latency=${lat}ms req=${req}\n"
+  build_lz_loop(id + 1, acc.concat(line.to_utf8()))
+)
+
+build_lz_dataset : {} -> List(U8)
+build_lz_dataset(_) -> build_lz_loop(0, []).concat(List.repeat(0, 32))
+
+# --- Shared literal flush & LZ helpers ---
+
+lz_flush_lits : (List(U8), Nat, Nat, List(U8)) -> List(U8)
+lz_flush_lits(_, lit_start, i, out) if lit_start >= i then out
+lz_flush_lits(src, lit_start, i, out) -> (
+  rem = i - lit_start
+  run = if rem > 128 then 128 else rem
+  out2 = out.append(U8.wrap(run - 1)).concat(src.drop(lit_start).take(run))
+  lz_flush_lits(src, lit_start + run, i, out2)
+)
+
+lz_copy_overlap : (List(U8), Nat, Nat) -> List(U8)
+lz_copy_overlap(dec, _, 0) -> dec
+lz_copy_overlap(dec, src, rem) ->
+  lz_copy_overlap(dec.append(byte_at(dec, src)), src + 1, rem - 1)
+
+# --- LZ Idiomatic ---
+
+lz_match_len_id : (List(U8), Nat, Nat, Nat, Nat) -> Nat
+lz_match_len_id(src, prev, i, mlen, max_len)
+  if mlen < max_len & byte_at(src, prev + mlen) == byte_at(src, i + mlen) then
+    lz_match_len_id(src, prev, i, mlen + 1, max_len)
+  else mlen
+
+lz_compress_id_loop : (List(U8), Nat, Nat, Nat, List(U32), List(U8)) -> List(U8)
+lz_compress_id_loop(src, n, i, lit_start, _, out) if i + 4 > n then
+  lz_flush_lits(src, lit_start, n, out)
+lz_compress_id_loop(src, n, i, lit_start, htab, out) -> (
+  b0 = byte_at(src, i)
+  b1 = byte_at(src, i + 1)
+  b2 = byte_at(src, i + 2)
+  b3 = byte_at(src, i + 3)
+  v = U32.of_le_bytes(b0, b1, b2, b3)
+  h = ((v * 2654435761) >> 20).to_nat()
+  prev1 = htab.get(h).ok_or(0).to_nat()
+  htab2 = htab.set(h, U32.wrap(i + 1))
+  if prev1 > 0 return (
+    prev = prev1 - 1
+    if i - prev <= 65535 &
+      byte_at(src, prev) == b0 &
+      byte_at(src, prev + 1) == b1 &
+      byte_at(src, prev + 2) == b2 &
+      byte_at(src, prev + 3) == b3 return (
+      out1 = lz_flush_lits(src, lit_start, i, out)
+      max_len = (n - i).min(131)
+      mlen = lz_match_len_id(src, prev, i, 4, max_len)
+      dist = i - prev
+      out2 = out1
+        .append(U8.wrap(128 + mlen - 4))
+        .append(U8.wrap(dist & 255))
+        .append(U8.wrap((dist >> 8) & 255))
+      lz_compress_id_loop(src, n, i + mlen, i + mlen, htab2, out2)
+    )
+    lz_compress_id_loop(src, n, i + 1, lit_start, htab2, out)
+  )
+  lz_compress_id_loop(src, n, i + 1, lit_start, htab2, out)
+)
+
+lz_decompress_id : (List(U8), Nat, Nat, List(U8)) -> List(U8)
+lz_decompress_id(_, p, out_len, dec) if p >= out_len then dec
+lz_decompress_id(cmp, p, out_len, dec) -> (
+  tag = byte_at(cmp, p).to_nat()
+  if tag < 128 return (
+    run = tag + 1
+    dec2 = dec.concat(cmp.drop(p + 1).take(run))
+    lz_decompress_id(cmp, p + 1 + run, out_len, dec2)
+  )
+  mlen = (tag - 128) + 4
+  dist = byte_at(cmp, p + 1).to_nat() | (byte_at(cmp, p + 2).to_nat() << 8)
+  src = dec.len() - dist
+  dec2 = lz_copy_overlap(dec, src, mlen)
+  lz_decompress_id(cmp, p + 3, out_len, dec2)
+)
+
+bench_lz_idiomatic : (List(U8), U64) -> U64
+bench_lz_idiomatic(src, seed) -> (
+  n = seed_nat(lz_len, seed).min(src.len())
+  htab = List.repeat(U32.zero, 4096)
+  cmp = lz_compress_id_loop(src, n, 0, 0, htab, [])
+  out_len = cmp.len()
+  dec = lz_decompress_id(cmp, 0, out_len, [])
+  (U64.wrap(out_len) * 1000003) ^ fnv_bytes_loop(dec, 14695981039346656037)
+)
+
+# --- LZ Optimized (64-bit word comparison + fast slice copy) ---
+
+lz_match_len_opt : (List(U8), Nat, Nat, Nat, Nat) -> Nat
+lz_match_len_opt(src, prev, i, mlen, max_len)
+  if mlen + 8 <= max_len & prev + mlen + 7 < src.len() & i + mlen + 7 < src.len() then (
+  a = read_u64_le(src, prev + mlen)
+  b = read_u64_le(src, i + mlen)
+  if a != b then mlen + ((a ^ b).trailing_zeros() >> 3)
+  else lz_match_len_opt(src, prev, i, mlen + 8, max_len)
+)
+lz_match_len_opt(src, prev, i, mlen, max_len) -> lz_match_len_id(src, prev, i, mlen, max_len)
+
+lz_compress_opt_loop : (List(U8), Nat, Nat, List(U32), List(U8)) -> List(U8)
+lz_compress_opt_loop(src, i, lit_start, _, out) if i + 3 >= src.len() then
+  (if lit_start < src.len() then lz_flush_lits(src, lit_start, src.len(), out) else out)
+lz_compress_opt_loop(src, i, lit_start, htab, out) -> (
+  v = read_u32_le(src, i)
+  h = ((v * 2654435761) >> 20).to_nat()
+  prev1 = htab.get(h).ok_or(0).to_nat()
+  htab2 = htab.set(h, U32.wrap(i + 1))
+  if prev1 > 0 return (
+    prev = prev1 - 1
+    if i - prev <= 65535 & prev + 3 < src.len() & read_u32_le(src, prev) == v return (
+      out1 = if lit_start < i then lz_flush_lits(src, lit_start, i, out) else out
+      max_len = (src.len() - i).min(131)
+      mlen = lz_match_len_opt(src, prev, i, 4, max_len)
+      dist = i - prev
+      out2 = out1
+        .append(U8.wrap(128 + mlen - 4))
+        .append(U8.wrap(dist & 255))
+        .append(U8.wrap((dist >> 8) & 255))
+      lz_compress_opt_loop(src, i + mlen, i + mlen, htab2, out2)
+    )
+    lz_compress_opt_loop(src, i + 1, lit_start, htab2, out)
+  )
+  lz_compress_opt_loop(src, i + 1, lit_start, htab2, out)
+)
+
+lz_copy_fast : (List(U8), Nat, Nat, Nat) -> List(U8)
+lz_copy_fast(dec, src, dist, mlen) if dist >= mlen then
+  dec.concat(dec.drop(src).take(mlen))
+lz_copy_fast(dec, src, dist, mlen) -> (
+  dec2 = dec.concat(dec.drop(src).take(dist))
+  lz_copy_fast(dec2, src, dist * 2, mlen - dist)
+)
+
+lz_decompress_opt : (List(U8), List(U8)) -> List(U8)
+lz_decompress_opt([], dec) -> dec
+lz_decompress_opt([tag_b, *rest], dec) -> (
+  tag = tag_b.to_nat()
+  if tag < 128 return (
+    run = tag + 1
+    lz_decompress_opt(rest.drop(run), dec.concat(rest.take(run)))
+  )
+  rest is [d0, d1, *rest2] else return dec
+  mlen = (tag - 128) + 4
+  dist = d0.to_nat() | (d1.to_nat() << 8)
+  src = dec.len() - dist
+  dec2 = if dist >= mlen then dec.concat(dec.drop(src).take(mlen)) else lz_copy_fast(dec, src, dist, mlen)
+  lz_decompress_opt(rest2, dec2)
+)
+
+bench_lz_optimized : (List(U8), U64) -> U64
+bench_lz_optimized(src, seed) -> (
+  n = seed_nat(lz_len, seed).min(src.len())
+  htab = List.repeat(U32.zero, 4096)
+  cmp = lz_compress_opt_loop(src.take(n), 0, 0, htab, [])
+  out_len = cmp.len()
+  dec = lz_decompress_opt(cmp, [])
+  (U64.wrap(out_len) * 1000003) ^ fnv_bytes_loop(dec, 14695981039346656037)
+)
+
+# ============================================================================
+# 5. Arithmetic Expression Parser + Evaluator (5,000 expressions)
+# ============================================================================
+
+build_expr_loop : (Nat, List(U8)) -> List(U8)
+build_expr_loop(i, acc) if i >= 5000 then acc
+build_expr_loop(i, acc) -> (
+  a = 10 + i % 89
+  b = 3 + i % 19
+  c = 1 + i % 47
+  d = 2 + i % 7
+  e = 50 + i % 50
+  f = 1 + i % 29
+  g = 2 + i % 13
+  h = 11 + i % 37
+  line = "((${a}*${b}-${c})/${d}+(${e}-${f})*${g})-(${h}+${a})/(${d}+1)\n"
+  build_expr_loop(i + 1, acc.concat(line.to_utf8()))
+)
+
+build_expr_dataset : {} -> (List(U8), Nat)
+build_expr_dataset(_) -> (
+  raw = build_expr_loop(0, [])
+  len = raw.len()
+  (raw.concat(List.repeat(0, 32)), len)
+)
+
+# Truncating signed 64-bit division matching C int64_t `/`
+sdiv64 : (U64, U64) -> U64
+sdiv64(a, b) -> (
+  if (a | b) < 0x8000000000000000 return a / b
+  an = a >= 0x8000000000000000
+  bn = b >= 0x8000000000000000
+  ua = if an then 0 - a else a
+  ub = if bn then 0 - b else b
+  q = ua / ub
+  if an != bn then 0 - q else q
+)
+
+tdiv_int : (Int, Int) -> Int
+tdiv_int(a, b) -> (
+  an = a < 0
+  bn = b < 0
+  q = Int.of_nat(a.abs() / b.abs())
+  if an != bn then -q else q
+)
+
+# --- Expr Idiomatic (Recursive Descent) ---
+
+parse_int_digits : (List(U8), Nat, Nat, Int) -> (Int, Nat)
+parse_int_digits(buf, pos, len, v) if pos >= len then (v, pos)
+parse_int_digits(buf, pos, len, v) -> (
+  c = byte_at(buf, pos)
+  d = c - '0'
+  if d <= 9 then parse_int_digits(buf, pos + 1, len, v * 10 + Int.of_nat(d.to_nat()))
+  else (v, pos)
+)
+
+parse_factor : (List(U8), Nat, Nat) -> (Int, Nat)
+parse_factor(buf, pos, len) -> (
+  c = byte_at(buf, pos)
+  if c == '(' return (
+    (v, pos1) = parse_expr(buf, pos + 1, len)
+    pos2 = if pos1 < len & byte_at(buf, pos1) == ')' then pos1 + 1 else pos1
+    (v, pos2)
+  )
+  if c == '-' return (
+    (v, pos1) = parse_factor(buf, pos + 1, len)
+    (-v, pos1)
+  )
+  parse_int_digits(buf, pos, len, 0)
+)
+
+parse_term_rest : (List(U8), Nat, Nat, Int) -> (Int, Nat)
+parse_term_rest(buf, pos, len, v) if pos >= len then (v, pos)
+parse_term_rest(buf, pos, len, v) -> (
+  op = byte_at(buf, pos)
+  if op == '*' return (
+    (rhs, pos1) = parse_factor(buf, pos + 1, len)
+    parse_term_rest(buf, pos1, len, v * rhs)
+  )
+  if op == '/' return (
+    (rhs, pos1) = parse_factor(buf, pos + 1, len)
+    parse_term_rest(buf, pos1, len, tdiv_int(v, rhs))
+  )
+  (v, pos)
+)
+
+parse_term : (List(U8), Nat, Nat) -> (Int, Nat)
+parse_term(buf, pos, len) -> (
+  (v, pos1) = parse_factor(buf, pos, len)
+  parse_term_rest(buf, pos1, len, v)
+)
+
+parse_expr_rest : (List(U8), Nat, Nat, Int) -> (Int, Nat)
+parse_expr_rest(buf, pos, len, v) if pos >= len then (v, pos)
+parse_expr_rest(buf, pos, len, v) -> (
+  op = byte_at(buf, pos)
+  if op == '+' return (
+    (rhs, pos1) = parse_term(buf, pos + 1, len)
+    parse_expr_rest(buf, pos1, len, v + rhs)
+  )
+  if op == '-' return (
+    (rhs, pos1) = parse_term(buf, pos + 1, len)
+    parse_expr_rest(buf, pos1, len, v - rhs)
+  )
+  (v, pos)
+)
+
+parse_expr : (List(U8), Nat, Nat) -> (Int, Nat)
+parse_expr(buf, pos, len) -> (
+  (v, pos1) = parse_term(buf, pos, len)
+  parse_expr_rest(buf, pos1, len, v)
+)
+
+expr_idiomatic_loop : (List(U8), Nat, Nat, Int) -> Int
+expr_idiomatic_loop(_, pos, len, sum) if pos >= len then sum
+expr_idiomatic_loop(buf, pos, len, sum) -> (
+  (v, pos1) = parse_expr(buf, pos, len)
+  pos2 = if pos1 < len & byte_at(buf, pos1) == '\n' then pos1 + 1 else pos1
+  expr_idiomatic_loop(buf, pos2, len, sum + v + 100000)
+)
+
+bench_expr_idiomatic : (List(U8), Nat, U64) -> U64
+bench_expr_idiomatic(buf, len, seed) -> (
+  n = seed_nat(len, seed).min(buf.len())
+  U64.wrap(expr_idiomatic_loop(buf, 0, n, 0))
+)
+
+# --- Expr Optimized (Iterative Shunting-Yard, Precedence-Encoded Ops, U64 2's Complement) ---
+# Op codes: 0=none, 1='(', 2='+', 3='-', 4='*', 5='/'
+# stack[0..31] = saved values (U64), stack[32..63] = saved op codes (U64)
+
+expr_read_digits_opt : (List(U8), U64) -> (List(U8), U8, U64)
+expr_read_digits_opt([], value) -> ([], '\n', value)
+expr_read_digits_opt([c, *rest], value) -> (
+  d = c - '0'
+  if d <= 9 then expr_read_digits_opt(rest, value * 10 + U64.of_u8(d))
+  else (rest, c, value)
+)
+
+expr_apply_op : (U64, U64, U64) -> U64
+expr_apply_op(2, lhs, rhs) -> lhs + rhs
+expr_apply_op(3, lhs, rhs) -> lhs - rhs
+expr_apply_op(4, lhs, rhs) -> lhs * rhs
+expr_apply_op(_, lhs, rhs) -> sdiv64(lhs, rhs)
+
+expr_reduce_ops : (List(U64), U32, U64, U64, U64) -> (U32, U64, U64)
+expr_reduce_ops(stk, depth, top, value, min_prec) -> (
+  if top < min_prec return (depth, top, value)
+  d1 = depth - 1
+  slot = (d1 & 31).to_nat()
+  lhs = stk.get(slot).ok_or(0)
+  next_val = expr_apply_op(top, lhs, value)
+  next_top = stk.get(32 + slot).ok_or(0)
+  expr_reduce_ops(stk, d1, next_top, next_val, min_prec)
+)
+
+expr_op_code : U8 -> U64
+expr_op_code('+') -> 2
+expr_op_code('-') -> 3
+expr_op_code('*') -> 4
+expr_op_code(_) -> 5
+
+expr_opt_handle : (List(U8), U8, List(U64), U64, U64, U32, U64) -> U64
+expr_opt_handle(rest, c, stk, sum, value, depth, top) -> (
+  min_prec = if c == '*' | c == '/' then 4 else 2
+  (d1, top1, val1) = if top < min_prec then (depth, top, value)
+    else expr_reduce_ops(stk, depth, top, value, min_prec)
+  if c == ')' return (
+    d2 = d1 - 1
+    top2 = stk.get(32 + (d2 & 31).to_nat()).ok_or(0)
+    expr_opt_loop(rest, stk, sum, val1, d2, top2)
+  )
+  if c == '\n' return
+    expr_opt_loop(rest, stk, sum + val1 + 100000, 0, 0, 0)
+  slot = (d1 & 31).to_nat()
+  stk2 = stk.set(slot, val1).set(32 + slot, top1)
+  expr_opt_loop(rest, stk2, sum, 0, d1 + 1, expr_op_code(c))
+)
+
+expr_opt_loop : (List(U8), List(U64), U64, U64, U32, U64) -> U64
+expr_opt_loop([], _, sum, _, _, _) -> sum
+expr_opt_loop([c0, *rest0], stk, sum, value0, depth, top) -> (
+  d0 = c0 - '0'
+  if d0 <= 9 return (
+    (rest, c, value) = expr_read_digits_opt(rest0, U64.of_u8(d0))
+    expr_opt_handle(rest, c, stk, sum, value, depth, top)
+  )
+  if c0 == '(' return (
+    slot = (depth & 31).to_nat()
+    stk2 = stk.set(slot, value0).set(32 + slot, top)
+    expr_opt_loop(rest0, stk2, sum, 0, depth + 1, 1)
+  )
+  expr_opt_handle(rest0, c0, stk, sum, value0, depth, top)
+)
+
+bench_expr_optimized : (List(U8), Nat, U64) -> U64
+bench_expr_optimized(buf, len, seed) -> (
+  n = seed_nat(len, seed).min(buf.len())
+  stk = List.repeat(U64.zero, 64)
+  expr_opt_loop(buf.take(n), stk, 0, 0, 0, 0)
+)
+
+# ============================================================================
+# Entrypoint
+# ============================================================================
+
+main! : Host => []
+main!(host) -> (
+  (json_buf, json_len) = build_json_dataset({})
+  (csv_buf, csv_len) = build_csv_dataset({})
+  b64_src = build_b64_src({})
+  lz_src = build_lz_dataset({})
+  (expr_buf, expr_len) = build_expr_dataset({})
+
+  bench_run!(host, "json_parse", "idiomatic", |seed| bench_json_idiomatic(json_buf, json_len, seed), 15000000, 15)
+  bench_run!(host, "json_parse", "optimized", |seed| bench_json_optimized(json_buf, json_len, seed), 15000000, 15)
+  bench_run!(host, "csv_parse", "idiomatic", |seed| bench_csv_idiomatic(csv_buf, csv_len, seed), 15000000, 15)
+  bench_run!(host, "csv_parse", "optimized", |seed| bench_csv_optimized(csv_buf, csv_len, seed), 15000000, 15)
+  bench_run!(host, "base64", "idiomatic", |seed| bench_base64_idiomatic(b64_src, seed), 15000000, 15)
+  bench_run!(host, "base64", "optimized", |seed| bench_base64_optimized(b64_src, seed), 15000000, 15)
+  bench_run!(host, "lz_compress", "idiomatic", |seed| bench_lz_idiomatic(lz_src, seed), 15000000, 15)
+  bench_run!(host, "lz_compress", "optimized", |seed| bench_lz_optimized(lz_src, seed), 15000000, 15)
+  bench_run!(host, "expr_eval", "idiomatic", |seed| bench_expr_idiomatic(expr_buf, expr_len, seed), 15000000, 15)
+  bench_run!(host, "expr_eval", "optimized", |seed| bench_expr_optimized(expr_buf, expr_len, seed), 15000000, 15)
+  host.exit!(0)
+)

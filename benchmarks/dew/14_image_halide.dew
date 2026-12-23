@@ -1,0 +1,1698 @@
+// Suite 14: Halide Image Pipelines & 2D Stencils in Dewdrop
+// 1. bilateral_grid (256x256 u8 -> 34x34x17 3D grid: f64 generic blur vs u32 branchless U32x8 blur + fused fixed-point slice)
+// 2. camera_pipe    (384x384 Bayer raw -> 370x370 sharpened RGB: full-frame multi-stage vs L1 rolling-row fused pipeline)
+// 3. nl_means       (96x96 dyadic f64, 7x7 search x 7x7 patch: O(R) clamped vs padded L1 sliding-window + F64x4 AVX2 weight)
+// 4. jacobi_2d      (256x256 f64 x 30 steps: full-grid ping-pong vs 2-step L1 wavefront fusion + F64x4 AVX2 stencil)
+
+fn u64_to_f64(n: U64) -> F64 {
+    bits_to_f64(4841369599423283200u64 | n) - 4503599627370496.0
+}
+
+fn f64_trunc_to_u64(x: F64) -> U64 {
+    if x <= 0.0 { return 0u64; }
+    let r = f64_round_to_u64(x);
+    let rf = u64_to_f64(r);
+    if rf > x { r - 1u64 } else { r }
+}
+
+fn abs_diff_u32(a: U32, b: U32) -> U32 {
+    if a >= b { a - b } else { b - a }
+}
+
+// ============================================================================
+// 1. Bilateral Grid (256x256 u8 -> 34x34x17 3D grid = 19652 cells)
+// ============================================================================
+fn bg_init(img: &Array<U8>) -> Unit {
+    let _ = buffer_append_zeros(img, 65536u32);
+    var seed = 42u64;
+    var y = 0u32;
+    while y < 256u32 {
+        let row = y << 8u32;
+        var x = 0u32;
+        while x < 256u32 {
+            let sq = (((x >> 5u32) + (y >> 5u32)) & 1u32) << 7u32;
+            seed = splitmix64_step(seed);
+            let noise = u32_low(splitmix64_mix(seed) >> 59u64);
+            let raw_v = ((x + y) * 96u32) >> 8u32;
+            let total_v = raw_v + sq + noise;
+            let clamped = if total_v <= 16u32 { 0u32 } else {
+                let d = total_v - 16u32;
+                if d > 255u32 { 255u32 } else { d }
+            };
+            img[row + x] = io_u8_from_u32(clamped);
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+}
+
+fn bg_blur_idi(from: &Array<U64>, to: &Array<U64>, stride: U32, extent: U32) -> Unit {
+    guard from.length < 19652u32 panic;
+    guard to.length < 19652u32 panic;
+    var i = 0u32;
+    while i < 19652u32 {
+        let at = (i / stride) % extent;
+        var sum = 0.0;
+        if at >= 2u32 { sum = sum + bits_to_f64(from[i - 2u32 * stride]); }
+        if at >= 1u32 { sum = sum + 4.0 * bits_to_f64(from[i - stride]); }
+        sum = sum + 6.0 * bits_to_f64(from[i]);
+        if at + 1u32 < extent { sum = sum + 4.0 * bits_to_f64(from[i + stride]); }
+        if at + 2u32 < extent { sum = sum + bits_to_f64(from[i + 2u32 * stride]); }
+        to[i] = f64_to_bits(sum);
+        i = i + 1u32;
+    }
+}
+
+fn bg_lerp(a: F64, b: F64, t: F64) -> F64 {
+    a + (b - a) * t
+}
+
+fn bg_sample_idi(grid: &Array<U64>, x: U32, y: U32, k: U32) -> F64 {
+    guard grid.length < 19652u32 panic;
+    let i = ((y >> 3u32) * 34u32 + (x >> 3u32)) * 17u32 + (k >> 4u32);
+    let tx = u32_to_f64(x & 7u32) * 0.125;
+    let ty = u32_to_f64(y & 7u32) * 0.125;
+    let tz = u32_to_f64(k & 15u32) * 0.0625;
+    let low = bg_lerp(
+        bg_lerp(bits_to_f64(grid[i]), bits_to_f64(grid[i + 17u32]), tx),
+        bg_lerp(bits_to_f64(grid[i + 578u32]), bits_to_f64(grid[i + 595u32]), tx),
+        ty
+    );
+    let i1 = i + 1u32;
+    let high = bg_lerp(
+        bg_lerp(bits_to_f64(grid[i1]), bits_to_f64(grid[i1 + 17u32]), tx),
+        bg_lerp(bits_to_f64(grid[i1 + 578u32]), bits_to_f64(grid[i1 + 595u32]), tx),
+        ty
+    );
+    bg_lerp(low, high, tz)
+}
+
+fn bench_bilateral_grid_idiomatic(img: &Array<U8>) -> U64 {
+    guard img.length < 65536u32 panic;
+    let sums: Array<U64> = [];
+    let counts: Array<U64> = [];
+    let bs: Array<U64> = [];
+    let bc: Array<U64> = [];
+    let _ = buffer_append_zero_u64s(&sums, 19652u32);
+    let _ = buffer_append_zero_u64s(&counts, 19652u32);
+    let _ = buffer_append_zero_u64s(&bs, 19652u32);
+    let _ = buffer_append_zero_u64s(&bc, 19652u32);
+
+    var y = 0u32;
+    while y < 256u32 {
+        let gy_base = ((y + 4u32) >> 3u32) * 34u32;
+        let row = y << 8u32;
+        var x = 0u32;
+        while x < 256u32 {
+            let k = u32_from_u8(img[row + x]);
+            let idx = (gy_base + ((x + 4u32) >> 3u32)) * 17u32 + ((k + 8u32) >> 4u32);
+            sums[idx] = f64_to_bits(bits_to_f64(sums[idx]) + u32_to_f64(k));
+            counts[idx] = f64_to_bits(bits_to_f64(counts[idx]) + 1.0);
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+
+    bg_blur_idi(&sums, &bs, 1u32, 17u32);
+    bg_blur_idi(&bs, &sums, 17u32, 34u32);
+    bg_blur_idi(&sums, &bs, 578u32, 34u32);
+
+    bg_blur_idi(&counts, &bc, 1u32, 17u32);
+    bg_blur_idi(&bc, &counts, 17u32, 34u32);
+    bg_blur_idi(&counts, &bc, 578u32, 34u32);
+
+    var total = 0u64;
+    var change = 0u64;
+    y = 0u32;
+    while y < 256u32 {
+        let row = y << 8u32;
+        var x = 0u32;
+        while x < 256u32 {
+            let k = u32_from_u8(img[row + x]);
+            let smoothed = bg_sample_idi(&bs, x, y, k) / bg_sample_idi(&bc, x, y, k);
+            let rounded = u32_low(f64_trunc_to_u64(smoothed + 0.5));
+            total = total + u32_pair(rounded, 0u32);
+            change = change + u32_pair(abs_diff_u32(rounded, k), 0u32);
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+    (total << 32u64) ^ change
+}
+
+#feature(target == "x86_64" && vectors_enabled != "false")
+fn bg_blur_u32_opt(grid: &Array<U32>, tmp: &Array<U32>) -> Unit {
+    guard grid.length < 19660u32 panic;
+    guard tmp.length < 19660u32 panic;
+
+    // Pass 1: Z axis (stride 1, extent 17)
+    var xy = 0u32;
+    while xy < 1156u32 {
+        let b = xy * 17u32;
+        let s0 = grid[b];
+        let s1 = grid[b + 1u32];
+        let s2 = grid[b + 2u32];
+        let s3 = grid[b + 3u32];
+        tmp[b] = s0 * 6u32 + (s1 << 2u32) + s2;
+        tmp[b + 1u32] = (s0 << 2u32) + s1 * 6u32 + (s2 << 2u32) + s3;
+        var z = 2u32;
+        while z < 15u32 {
+            let p = b + z;
+            tmp[p] = grid[p - 2u32] + ((grid[p - 1u32] + grid[p + 1u32]) << 2u32) + grid[p] * 6u32 + grid[p + 2u32];
+            z = z + 1u32;
+        }
+        tmp[b + 15u32] = grid[b + 13u32] + (grid[b + 14u32] << 2u32) + grid[b + 15u32] * 6u32 + (grid[b + 16u32] << 2u32);
+        tmp[b + 16u32] = grid[b + 14u32] + (grid[b + 15u32] << 2u32) + grid[b + 16u32] * 6u32;
+        xy = xy + 1u32;
+    }
+
+    // Pass 2: X axis (stride 17, extent 34) with U32x8 SIMD
+    var gy = 0u32;
+    while gy < 34u32 {
+        let r = gy * 578u32;
+        var z = 0u32;
+        while z < 17u32 {
+            grid[r + z] = tmp[r + z] * 6u32 + (tmp[r + 17u32 + z] << 2u32) + tmp[r + 34u32 + z];
+            grid[r + 17u32 + z] = (tmp[r + z] << 2u32) + tmp[r + 17u32 + z] * 6u32 + (tmp[r + 34u32 + z] << 2u32) + tmp[r + 51u32 + z];
+            z = z + 1u32;
+        }
+        var p = r + 34u32;
+        let p_end = r + 544u32;
+        while p + 8u32 <= p_end {
+            let m2: U32x8 = simd_load_u32x8(tmp, p - 34u32);
+            let m1: U32x8 = simd_load_u32x8(tmp, p - 17u32);
+            let c0: U32x8 = simd_load_u32x8(tmp, p);
+            let p1: U32x8 = simd_load_u32x8(tmp, p + 17u32);
+            let p2: U32x8 = simd_load_u32x8(tmp, p + 34u32);
+            let v1 = simd_add(m2, p2);
+            let m1p1 = simd_add(m1, p1);
+            let v4 = simd_shl(m1p1, 2);
+            let c4 = simd_shl(c0, 2);
+            let c2 = simd_shl(c0, 1);
+            let v6 = simd_add(c4, c2);
+            let v14 = simd_add(v1, v4);
+            let vtot = simd_add(v14, v6);
+            simd_store_u32x8(grid, p, vtot);
+            p = p + 8u32;
+        }
+        while p < p_end {
+            grid[p] = tmp[p - 34u32] + ((tmp[p - 17u32] + tmp[p + 17u32]) << 2u32) + tmp[p] * 6u32 + tmp[p + 34u32];
+            p = p + 1u32;
+        }
+        let be = r + 544u32;
+        z = 0u32;
+        while z < 17u32 {
+            grid[be + z] = tmp[be - 34u32 + z] + (tmp[be - 17u32 + z] << 2u32) + tmp[be + z] * 6u32 + (tmp[be + 17u32 + z] << 2u32);
+            grid[be + 17u32 + z] = tmp[be - 17u32 + z] + (tmp[be + z] << 2u32) + tmp[be + 17u32 + z] * 6u32;
+            z = z + 1u32;
+        }
+        gy = gy + 1u32;
+    }
+
+    // Pass 3: Y axis (stride 578, extent 34) with U32x8 SIMD
+    var i = 0u32;
+    while i < 578u32 {
+        tmp[i] = grid[i] * 6u32 + (grid[578u32 + i] << 2u32) + grid[1156u32 + i];
+        tmp[578u32 + i] = (grid[i] << 2u32) + grid[578u32 + i] * 6u32 + (grid[1156u32 + i] << 2u32) + grid[1734u32 + i];
+        i = i + 1u32;
+    }
+    var p = 1156u32;
+    while p + 8u32 <= 18496u32 {
+        let m2: U32x8 = simd_load_u32x8(grid, p - 1156u32);
+        let m1: U32x8 = simd_load_u32x8(grid, p - 578u32);
+        let c0: U32x8 = simd_load_u32x8(grid, p);
+        let p1: U32x8 = simd_load_u32x8(grid, p + 578u32);
+        let p2: U32x8 = simd_load_u32x8(grid, p + 1156u32);
+        let v1 = simd_add(m2, p2);
+        let m1p1 = simd_add(m1, p1);
+        let v4 = simd_shl(m1p1, 2);
+        let c4 = simd_shl(c0, 2);
+        let c2 = simd_shl(c0, 1);
+        let v6 = simd_add(c4, c2);
+        let v14 = simd_add(v1, v4);
+        let vtot = simd_add(v14, v6);
+        simd_store_u32x8(tmp, p, vtot);
+        p = p + 8u32;
+    }
+    while p < 18496u32 {
+        tmp[p] = grid[p - 1156u32] + ((grid[p - 578u32] + grid[p + 578u32]) << 2u32) + grid[p] * 6u32 + grid[p + 1156u32];
+        p = p + 1u32;
+    }
+    i = 0u32;
+    while i < 578u32 {
+        let by = 18496u32 + i;
+        tmp[by] = grid[by - 1156u32] + (grid[by - 578u32] << 2u32) + grid[by] * 6u32 + (grid[by + 578u32] << 2u32);
+        tmp[by + 578u32] = grid[by - 578u32] + (grid[by] << 2u32) + grid[by + 578u32] * 6u32;
+        i = i + 1u32;
+    }
+}
+
+#feature(target != "x86_64" || vectors_enabled == "false")
+fn bg_blur_u32_opt(grid: &Array<U32>, tmp: &Array<U32>) -> Unit {
+    guard grid.length < 19660u32 panic;
+    guard tmp.length < 19660u32 panic;
+    var xy = 0u32;
+    while xy < 1156u32 {
+        let b = xy * 17u32;
+        tmp[b] = grid[b] * 6u32 + (grid[b + 1u32] << 2u32) + grid[b + 2u32];
+        tmp[b + 1u32] = (grid[b] << 2u32) + grid[b + 1u32] * 6u32 + (grid[b + 2u32] << 2u32) + grid[b + 3u32];
+        var z = 2u32;
+        while z < 15u32 {
+            let p = b + z;
+            tmp[p] = grid[p - 2u32] + ((grid[p - 1u32] + grid[p + 1u32]) << 2u32) + grid[p] * 6u32 + grid[p + 2u32];
+            z = z + 1u32;
+        }
+        tmp[b + 15u32] = grid[b + 13u32] + (grid[b + 14u32] << 2u32) + grid[b + 15u32] * 6u32 + (grid[b + 16u32] << 2u32);
+        tmp[b + 16u32] = grid[b + 14u32] + (grid[b + 15u32] << 2u32) + grid[b + 16u32] * 6u32;
+        xy = xy + 1u32;
+    }
+    var gy = 0u32;
+    while gy < 34u32 {
+        let r = gy * 578u32;
+        var z = 0u32;
+        while z < 17u32 {
+            grid[r + z] = tmp[r + z] * 6u32 + (tmp[r + 17u32 + z] << 2u32) + tmp[r + 34u32 + z];
+            grid[r + 17u32 + z] = (tmp[r + z] << 2u32) + tmp[r + 17u32 + z] * 6u32 + (tmp[r + 34u32 + z] << 2u32) + tmp[r + 51u32 + z];
+            z = z + 1u32;
+        }
+        var p = r + 34u32;
+        let p_end = r + 544u32;
+        while p < p_end {
+            grid[p] = tmp[p - 34u32] + ((tmp[p - 17u32] + tmp[p + 17u32]) << 2u32) + tmp[p] * 6u32 + tmp[p + 34u32];
+            p = p + 1u32;
+        }
+        let be = r + 544u32;
+        z = 0u32;
+        while z < 17u32 {
+            grid[be + z] = tmp[be - 34u32 + z] + (tmp[be - 17u32 + z] << 2u32) + tmp[be + z] * 6u32 + (tmp[be + 17u32 + z] << 2u32);
+            grid[be + 17u32 + z] = tmp[be - 17u32 + z] + (tmp[be + z] << 2u32) + tmp[be + 17u32 + z] * 6u32;
+            z = z + 1u32;
+        }
+        gy = gy + 1u32;
+    }
+    var i = 0u32;
+    while i < 578u32 {
+        tmp[i] = grid[i] * 6u32 + (grid[578u32 + i] << 2u32) + grid[1156u32 + i];
+        tmp[578u32 + i] = (grid[i] << 2u32) + grid[578u32 + i] * 6u32 + (grid[1156u32 + i] << 2u32) + grid[1734u32 + i];
+        i = i + 1u32;
+    }
+    var p = 1156u32;
+    while p < 18496u32 {
+        tmp[p] = grid[p - 1156u32] + ((grid[p - 578u32] + grid[p + 578u32]) << 2u32) + grid[p] * 6u32 + grid[p + 1156u32];
+        p = p + 1u32;
+    }
+    i = 0u32;
+    while i < 578u32 {
+        let by = 18496u32 + i;
+        tmp[by] = grid[by - 1156u32] + (grid[by - 578u32] << 2u32) + grid[by] * 6u32 + (grid[by + 578u32] << 2u32);
+        tmp[by + 578u32] = grid[by - 578u32] + (grid[by] << 2u32) + grid[by + 578u32] * 6u32;
+        i = i + 1u32;
+    }
+}
+
+fn bench_bilateral_grid_optimized(
+    img: &Array<U8>, s0: &Array<U32>, s1: &Array<U32>, c0: &Array<U32>, c1: &Array<U32>
+) -> U64 {
+    guard img.length < 65536u32 panic;
+    guard s0.length < 19660u32 panic;
+    guard s1.length < 19660u32 panic;
+    guard c0.length < 19660u32 panic;
+    guard c1.length < 19660u32 panic;
+
+    var ci = 0u32;
+    while ci < 19652u32 {
+        s0[ci] = 0u32;
+        c0[ci] = 0u32;
+        ci = ci + 1u32;
+    }
+
+    var y = 0u32;
+    while y < 256u32 {
+        let gy_base = ((y + 4u32) >> 3u32) * 34u32;
+        let row = y << 8u32;
+        var x = 0u32;
+        while x < 256u32 {
+            let k = u32_from_u8(img[row + x]);
+            let idx = (gy_base + ((x + 4u32) >> 3u32)) * 17u32 + ((k + 8u32) >> 4u32);
+            s0[idx] = s0[idx] + k;
+            c0[idx] = c0[idx] + 1u32;
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+
+    bg_blur_u32_opt(s0, s1);
+    bg_blur_u32_opt(c0, c1);
+
+    var total = 0u64;
+    var change = 0u64;
+    y = 0u32;
+    while y < 256u32 {
+        let gy_base = (y >> 3u32) * 34u32;
+        let fy = u32_pair(y & 7u32, 0u32);
+        let iy = 8u64 - fy;
+        let row = y << 8u32;
+        var x = 0u32;
+        while x < 256u32 {
+            let k = u32_from_u8(img[row + x]);
+            let fx = u32_pair(x & 7u32, 0u32);
+            let ix = 8u64 - fx;
+            let fz = u32_pair(k & 15u32, 0u32);
+            let iz = 16u64 - fz;
+            let idx = (gy_base + (x >> 3u32)) * 17u32 + (k >> 4u32);
+
+            let s00 = u32_pair(s1[idx], 0u32);
+            let s01 = u32_pair(s1[idx + 17u32], 0u32);
+            let s10 = u32_pair(s1[idx + 578u32], 0u32);
+            let s11 = u32_pair(s1[idx + 595u32], 0u32);
+            let s_low = (s00 * ix + s01 * fx) * iy + (s10 * ix + s11 * fx) * fy;
+
+            let sh00 = u32_pair(s1[idx + 1u32], 0u32);
+            let sh01 = u32_pair(s1[idx + 18u32], 0u32);
+            let sh10 = u32_pair(s1[idx + 579u32], 0u32);
+            let sh11 = u32_pair(s1[idx + 596u32], 0u32);
+            let s_hi = (sh00 * ix + sh01 * fx) * iy + (sh10 * ix + sh11 * fx) * fy;
+            let s_val = s_low * iz + s_hi * fz;
+
+            let c00 = u32_pair(c1[idx], 0u32);
+            let c01 = u32_pair(c1[idx + 17u32], 0u32);
+            let c10 = u32_pair(c1[idx + 578u32], 0u32);
+            let c11 = u32_pair(c1[idx + 595u32], 0u32);
+            let c_low = (c00 * ix + c01 * fx) * iy + (c10 * ix + c11 * fx) * fy;
+
+            let ch00 = u32_pair(c1[idx + 1u32], 0u32);
+            let ch01 = u32_pair(c1[idx + 18u32], 0u32);
+            let ch10 = u32_pair(c1[idx + 579u32], 0u32);
+            let ch11 = u32_pair(c1[idx + 596u32], 0u32);
+            let c_hi = (ch00 * ix + ch01 * fx) * iy + (ch10 * ix + ch11 * fx) * fy;
+            let c_val = c_low * iz + c_hi * fz;
+
+            let smoothed = u64_to_f64(s_val) / u64_to_f64(c_val);
+            let rounded = u32_low(f64_trunc_to_u64(smoothed + 0.5));
+            total = total + u32_pair(rounded, 0u32);
+            change = change + u32_pair(abs_diff_u32(rounded, k), 0u32);
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+    (total << 32u64) ^ change
+}
+
+// ============================================================================
+// 2. Camera Pipe (384x384 Bayer raw -> 370x370 sharpened RGB)
+// CP_N = 384, CP_P = 190, CP_M = 372, CP_RGB_STRIDE = 1116
+// ============================================================================
+fn cp_init(raw: &Array<U32>, curve: &Array<U8>) -> Unit {
+    let _ = buffer_append_zero_words(raw, 147456u32);
+    let _ = buffer_append_zeros(curve, 1024u32);
+    var state = 0u64;
+    var y = 0u32;
+    while y < 384u32 {
+        let row = y * 384u32;
+        var x = 0u32;
+        while x < 384u32 {
+            var base = if (x & 1u32) == (y & 1u32) {
+                32u32 + (768u32 * y) / 384u32
+            } else if (y & 1u32) == 0u32 {
+                32u32 + (768u32 * x) / 384u32
+            } else {
+                32u32 + (384u32 * (x + y)) / 384u32
+            };
+            if (((x >> 5u32) + (y >> 5u32)) & 1u32) == 1u32 {
+                base = base + 160u32;
+            }
+            state = splitmix64_step(state);
+            let r = splitmix64_mix(state);
+            raw[row + x] = if (r >> 54u64) == 0u64 { 1023u32 } else { base + u32_low(r & 63u64) };
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+
+    let b = 2.0 - f64_sqrt(2.0);
+    let a = 2.0 - 2.0 * b;
+    var v = 26u32;
+    while v < 1024u32 {
+        let g = f64_sqrt(u32_to_f64(v - 25u32) / 998.0);
+        let z = if g > 0.5 {
+            let h = 1.0 - g;
+            1.0 - (a * h * h + b * h)
+        } else {
+            a * g * g + b * g
+        };
+        curve[v] = io_u8_from_u32(u32_low(f64_trunc_to_u64(z * 255.0 + 0.5)));
+        v = v + 1u32;
+    }
+}
+
+fn cp_avg(a: U32, b: U32) -> U32 {
+    (a + b + 1u32) >> 1u32
+}
+
+fn cp_green(along: U32, along_next: U32, across: U32, across_next: U32) -> U32 {
+    if abs_diff_u32(across, across_next) < abs_diff_u32(along, along_next) {
+        cp_avg(across, across_next)
+    } else {
+        cp_avg(along, along_next)
+    }
+}
+
+fn cp_lookup(curve: &Array<U8>, sum: I32) -> U8 {
+    guard curve.length < 1024u32 panic;
+    if sum <= 0 { return io_u8_from_u32(0u32); }
+    let idx = reinterpret::<U32>(sum) >> 8u32;
+    if idx > 1023u32 { curve[1023u32] } else { curve[idx] }
+}
+
+fn cp_put(curve: &Array<U8>, img: &Array<U8>, at: U32, r: I32, g: I32, b: I32) -> Unit {
+    guard curve.length < 1024u32 panic;
+    guard img.length < at + 3u32 panic;
+    let s0 = 548 * r - 103 * g + 7 * b - 10220;
+    let s1 = 373 * g - 96 * r + 61 * b - 7254;
+    let s2 = 882 * b - 30 * r - 260 * g - 5562;
+    img[at] = cp_lookup(curve, s0);
+    img[at + 1u32] = cp_lookup(curve, s1);
+    img[at + 2u32] = cp_lookup(curve, s2);
+}
+
+fn cp_suppressed(raw: &Array<U32>, x: U32, y: U32) -> U32 {
+    guard raw.length < 147456u32 panic;
+    let i = y * 384u32 + x;
+    let br = max_u32(max_u32(raw[i - 2u32], raw[i + 2u32]), max_u32(raw[i - 768u32], raw[i + 768u32]));
+    min_u32(raw[i], br)
+}
+
+fn bench_camera_pipe_idiomatic(raw: &Array<U32>, curve: &Array<U8>) -> U64 {
+    guard raw.length < 147456u32 panic;
+    guard curve.length < 1024u32 panic;
+    let gr: Array<U32> = [];
+    let rr: Array<U32> = [];
+    let bb: Array<U32> = [];
+    let gb: Array<U32> = [];
+    let _ = buffer_append_zero_words(&gr, 36100u32);
+    let _ = buffer_append_zero_words(&rr, 36100u32);
+    let _ = buffer_append_zero_words(&bb, 36100u32);
+    let _ = buffer_append_zero_words(&gb, 36100u32);
+
+    var y = 0u32;
+    while y < 190u32 {
+        let row = y * 190u32;
+        let ry = (y << 1u32) + 2u32;
+        var x = 0u32;
+        while x < 190u32 {
+            let rx = (x << 1u32) + 2u32;
+            gr[row + x] = cp_suppressed(raw, rx, ry);
+            rr[row + x] = cp_suppressed(raw, rx + 1u32, ry);
+            bb[row + x] = cp_suppressed(raw, rx, ry + 1u32);
+            gb[row + x] = cp_suppressed(raw, rx + 1u32, ry + 1u32);
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+
+    let g_r: Array<U32> = [];
+    let g_b: Array<U32> = [];
+    let _ = buffer_append_zero_words(&g_r, 36100u32);
+    let _ = buffer_append_zero_words(&g_b, 36100u32);
+    y = 1u32;
+    while y < 189u32 {
+        let row = y * 190u32;
+        var x = 1u32;
+        while x < 189u32 {
+            let i = row + x;
+            g_r[i] = cp_green(gb[i - 190u32], gb[i], gr[i + 1u32], gr[i]);
+            g_b[i] = cp_green(gr[i + 190u32], gr[i], gb[i - 1u32], gb[i]);
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+
+    let image: Array<U8> = [];
+    let _ = buffer_append_zeros(&image, 415152u32);
+    y = 2u32;
+    while y < 188u32 {
+        let row = y * 190u32;
+        let out_y = ((y << 1u32) - 4u32) * 1116u32;
+        var x = 2u32;
+        while x < 188u32 {
+            let i = row + x;
+            let grv = gr[i];
+            let rrv = rr[i];
+            let bbv = bb[i];
+            let gbv = gb[i];
+            let gr_v = g_r[i];
+            let gb_v = g_b[i];
+
+            let r_gr = reinterpret::<I32>(grv) - reinterpret::<I32>(cp_avg(gr_v, g_r[i - 1u32])) + reinterpret::<I32>(cp_avg(rr[i - 1u32], rrv));
+            let b_gr = reinterpret::<I32>(grv) - reinterpret::<I32>(cp_avg(gb_v, g_b[i - 190u32])) + reinterpret::<I32>(cp_avg(bbv, bb[i - 190u32]));
+            let r_gb = reinterpret::<I32>(gbv) - reinterpret::<I32>(cp_avg(gr_v, g_r[i + 190u32])) + reinterpret::<I32>(cp_avg(rrv, rr[i + 190u32]));
+            let b_gb = reinterpret::<I32>(gbv) - reinterpret::<I32>(cp_avg(gb_v, g_b[i + 1u32])) + reinterpret::<I32>(cp_avg(bbv, bb[i + 1u32]));
+
+            let dl = i + 189u32;
+            let r_b = if abs_diff_u32(rrv, rr[dl]) < abs_diff_u32(rr[i - 1u32], rr[i + 190u32]) {
+                reinterpret::<I32>(gb_v) - reinterpret::<I32>(cp_avg(gr_v, g_r[dl])) + reinterpret::<I32>(cp_avg(rrv, rr[dl]))
+            } else {
+                reinterpret::<I32>(gb_v) - reinterpret::<I32>(cp_avg(g_r[i - 1u32], g_r[i + 190u32])) + reinterpret::<I32>(cp_avg(rr[i - 1u32], rr[i + 190u32]))
+            };
+            let ur = i - 189u32;
+            let b_r = if abs_diff_u32(bbv, bb[ur]) < abs_diff_u32(bb[i + 1u32], bb[i - 190u32]) {
+                reinterpret::<I32>(gr_v) - reinterpret::<I32>(cp_avg(gb_v, g_b[ur])) + reinterpret::<I32>(cp_avg(bbv, bb[ur]))
+            } else {
+                reinterpret::<I32>(gr_v) - reinterpret::<I32>(cp_avg(g_b[i + 1u32], g_b[i - 190u32])) + reinterpret::<I32>(cp_avg(bb[i + 1u32], bb[i - 190u32]))
+            };
+
+            let top = out_y + ((x << 1u32) - 4u32) * 3u32;
+            let bot = top + 1116u32;
+            cp_put(curve, &image, top, r_gr, reinterpret::<I32>(grv), b_gr);
+            cp_put(curve, &image, top + 3u32, reinterpret::<I32>(rrv), reinterpret::<I32>(gr_v), b_r);
+            cp_put(curve, &image, bot, r_b, reinterpret::<I32>(gb_v), reinterpret::<I32>(bbv));
+            cp_put(curve, &image, bot + 3u32, r_gb, reinterpret::<I32>(gbv), b_gb);
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+
+    var s0 = 0u64;
+    var s1 = 0u64;
+    var s2 = 0u64;
+    var hash = 14695981039346656037u64;
+    y = 1u32;
+    while y < 371u32 {
+        let row = y * 1116u32;
+        var x = 1u32;
+        while x < 371u32 {
+            var c = 0u32;
+            while c < 3u32 {
+                let at = row + x * 3u32 + c;
+                let b0 = cp_avg(cp_avg(u32_from_u8(image[at - 1119u32]), u32_from_u8(image[at + 1113u32])), u32_from_u8(image[at - 3u32]));
+                let b1 = cp_avg(cp_avg(u32_from_u8(image[at - 1116u32]), u32_from_u8(image[at + 1116u32])), u32_from_u8(image[at]));
+                let b2 = cp_avg(cp_avg(u32_from_u8(image[at - 1113u32]), u32_from_u8(image[at + 1119u32])), u32_from_u8(image[at + 3u32]));
+                let unsharp = cp_avg(cp_avg(b0, b2), b1);
+                let two_p = u32_from_u8(image[at]) << 1u32;
+                let v = if two_p <= unsharp { 0u32 } else {
+                    let d = two_p - unsharp;
+                    if d > 255u32 { 255u32 } else { d }
+                };
+                let vu = u32_pair(v, 0u32);
+                if c == 0u32 { s0 = s0 + vu; } else if c == 1u32 { s1 = s1 + vu; } else { s2 = s2 + vu; }
+                hash = (hash ^ vu) * 1099511628211u64;
+                c = c + 1u32;
+            }
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+    hash ^ (s0 + (s1 << 16u64) + (s2 << 32u64))
+}
+
+fn cp_stage1_row(
+    raw: &Array<U32>,
+    gr: &Array<U32>, rr: &Array<U32>, bb: &Array<U32>, gb: &Array<U32>,
+    py: U32
+) -> Unit {
+    guard raw.length < 147456u32 panic;
+    guard gr.length < 760u32 panic;
+    guard rr.length < 760u32 panic;
+    guard bb.length < 760u32 panic;
+    guard gb.length < 760u32 panic;
+    let base = (py & 3u32) * 190u32;
+    let r0 = ((py << 1u32) + 2u32) * 384u32;
+    let r1 = r0 + 384u32;
+    var x = 0u32;
+    while x < 190u32 {
+        let rx = (x << 1u32) + 2u32;
+        let i0 = r0 + rx;
+        let br0 = max_u32(max_u32(raw[i0 - 2u32], raw[i0 + 2u32]), max_u32(raw[i0 - 768u32], raw[i0 + 768u32]));
+        gr[base + x] = min_u32(raw[i0], br0);
+        let i1 = i0 + 1u32;
+        let br1 = max_u32(max_u32(raw[i1 - 2u32], raw[i1 + 2u32]), max_u32(raw[i1 - 768u32], raw[i1 + 768u32]));
+        rr[base + x] = min_u32(raw[i1], br1);
+        let j0 = r1 + rx;
+        let bb0 = max_u32(max_u32(raw[j0 - 2u32], raw[j0 + 2u32]), max_u32(raw[j0 - 768u32], raw[j0 + 768u32]));
+        bb[base + x] = min_u32(raw[j0], bb0);
+        let j1 = j0 + 1u32;
+        let bg1 = max_u32(max_u32(raw[j1 - 2u32], raw[j1 + 2u32]), max_u32(raw[j1 - 768u32], raw[j1 + 768u32]));
+        gb[base + x] = min_u32(raw[j1], bg1);
+        x = x + 1u32;
+    }
+}
+
+fn cp_stage2_row(
+    gr: &Array<U32>, gb: &Array<U32>,
+    g_r: &Array<U32>, g_b: &Array<U32>,
+    py: U32
+) -> Unit {
+    guard gr.length < 760u32 panic;
+    guard gb.length < 760u32 panic;
+    guard g_r.length < 760u32 panic;
+    guard g_b.length < 760u32 panic;
+    let bm = ((py - 1u32) & 3u32) * 190u32;
+    let b0 = (py & 3u32) * 190u32;
+    let bp = ((py + 1u32) & 3u32) * 190u32;
+    var x = 1u32;
+    while x < 189u32 {
+        g_r[b0 + x] = cp_green(gb[bm + x], gb[b0 + x], gr[b0 + x + 1u32], gr[b0 + x]);
+        g_b[b0 + x] = cp_green(gr[bp + x], gr[b0 + x], gb[b0 + x - 1u32], gb[b0 + x]);
+        x = x + 1u32;
+    }
+}
+
+fn cp_sharpen_row(
+    rgb: &Array<U8>, vblur: &Array<U8>,
+    rp: U32, rc: U32, rn: U32,
+    acc: &Array<U64>
+) -> Unit {
+    guard rgb.length < 4464u32 panic;
+    guard vblur.length < 1116u32 panic;
+    guard acc.length < 4u32 panic;
+    let op = rp * 1116u32;
+    let oc = rc * 1116u32;
+    let on = rn * 1116u32;
+    var k = 0u32;
+    while k < 1116u32 {
+        let v = cp_avg(cp_avg(u32_from_u8(rgb[op + k]), u32_from_u8(rgb[on + k])), u32_from_u8(rgb[oc + k]));
+        vblur[k] = io_u8_from_u32(v);
+        k = k + 1u32;
+    }
+    var c0 = acc[0u32];
+    var c1 = acc[1u32];
+    var c2 = acc[2u32];
+    var h = acc[3u32];
+    var x = 1u32;
+    while x < 371u32 {
+        let o = x * 3u32;
+        let u0 = cp_avg(cp_avg(u32_from_u8(vblur[o - 3u32]), u32_from_u8(vblur[o + 3u32])), u32_from_u8(vblur[o]));
+        let r0 = u32_from_u8(rgb[oc + o]) << 1u32;
+        let v0 = if r0 <= u0 { 0u32 } else { let d = r0 - u0; if d > 255u32 { 255u32 } else { d } };
+        let u1 = cp_avg(cp_avg(u32_from_u8(vblur[o - 2u32]), u32_from_u8(vblur[o + 4u32])), u32_from_u8(vblur[o + 1u32]));
+        let r1 = u32_from_u8(rgb[oc + o + 1u32]) << 1u32;
+        let v1 = if r1 <= u1 { 0u32 } else { let d = r1 - u1; if d > 255u32 { 255u32 } else { d } };
+        let u2 = cp_avg(cp_avg(u32_from_u8(vblur[o - 1u32]), u32_from_u8(vblur[o + 5u32])), u32_from_u8(vblur[o + 2u32]));
+        let r2 = u32_from_u8(rgb[oc + o + 2u32]) << 1u32;
+        let v2 = if r2 <= u2 { 0u32 } else { let d = r2 - u2; if d > 255u32 { 255u32 } else { d } };
+        let q0 = u32_pair(v0, 0u32);
+        let q1 = u32_pair(v1, 0u32);
+        let q2 = u32_pair(v2, 0u32);
+        c0 = c0 + q0;
+        c1 = c1 + q1;
+        c2 = c2 + q2;
+        h = (h ^ q0) * 1099511628211u64;
+        h = (h ^ q1) * 1099511628211u64;
+        h = (h ^ q2) * 1099511628211u64;
+        x = x + 1u32;
+    }
+    acc[0u32] = c0;
+    acc[1u32] = c1;
+    acc[2u32] = c2;
+    acc[3u32] = h;
+}
+
+fn bench_camera_pipe_optimized(
+    raw: &Array<U32>, curve: &Array<U8>,
+    gr: &Array<U32>, rr: &Array<U32>, bb: &Array<U32>, gb: &Array<U32>,
+    g_r: &Array<U32>, g_b: &Array<U32>, rgb: &Array<U8>, vblur: &Array<U8>,
+    acc: &Array<U64>
+) -> U64 {
+    guard raw.length < 147456u32 panic;
+    guard curve.length < 1024u32 panic;
+    guard gr.length < 760u32 panic;
+    guard rr.length < 760u32 panic;
+    guard bb.length < 760u32 panic;
+    guard gb.length < 760u32 panic;
+    guard g_r.length < 760u32 panic;
+    guard g_b.length < 760u32 panic;
+    guard rgb.length < 4464u32 panic;
+    guard vblur.length < 1116u32 panic;
+    guard acc.length < 4u32 panic;
+
+    cp_stage1_row(raw, gr, rr, bb, gb, 0u32);
+    cp_stage1_row(raw, gr, rr, bb, gb, 1u32);
+    cp_stage1_row(raw, gr, rr, bb, gb, 2u32);
+    cp_stage1_row(raw, gr, rr, bb, gb, 3u32);
+    cp_stage2_row(gr, gb, g_r, g_b, 1u32);
+    cp_stage2_row(gr, gb, g_r, g_b, 2u32);
+
+    acc[0u32] = 0u64;
+    acc[1u32] = 0u64;
+    acc[2u32] = 0u64;
+    acc[3u32] = 14695981039346656037u64;
+
+    var y = 2u32;
+    while y < 188u32 {
+        cp_stage1_row(raw, gr, rr, bb, gb, y + 2u32);
+        cp_stage2_row(gr, gb, g_r, g_b, y + 1u32);
+
+        let bm = ((y - 1u32) & 3u32) * 190u32;
+        let bc = (y & 3u32) * 190u32;
+        let bp = ((y + 1u32) & 3u32) * 190u32;
+
+        let ry0 = (y << 1u32) - 4u32;
+        let ry1 = ry0 + 1u32;
+        let out0 = (ry0 & 3u32) * 1116u32;
+        let out1 = (ry1 & 3u32) * 1116u32;
+
+        var x = 2u32;
+        while x < 188u32 {
+            let grv = gr[bc + x];
+            let rrv = rr[bc + x];
+            let bbv = bb[bc + x];
+            let gbv = gb[bc + x];
+            let gr_v = g_r[bc + x];
+            let gb_v = g_b[bc + x];
+
+            let r_gr = reinterpret::<I32>(grv) - reinterpret::<I32>(cp_avg(gr_v, g_r[bc + x - 1u32])) + reinterpret::<I32>(cp_avg(rr[bc + x - 1u32], rrv));
+            let b_gr = reinterpret::<I32>(grv) - reinterpret::<I32>(cp_avg(gb_v, g_b[bm + x])) + reinterpret::<I32>(cp_avg(bbv, bb[bm + x]));
+            let r_gb = reinterpret::<I32>(gbv) - reinterpret::<I32>(cp_avg(gr_v, g_r[bp + x])) + reinterpret::<I32>(cp_avg(rrv, rr[bp + x]));
+            let b_gb = reinterpret::<I32>(gbv) - reinterpret::<I32>(cp_avg(gb_v, g_b[bc + x + 1u32])) + reinterpret::<I32>(cp_avg(bbv, bb[bc + x + 1u32]));
+
+            let r_b = if abs_diff_u32(rrv, rr[bp + x - 1u32]) < abs_diff_u32(rr[bc + x - 1u32], rr[bp + x]) {
+                reinterpret::<I32>(gb_v) - reinterpret::<I32>(cp_avg(gr_v, g_r[bp + x - 1u32])) + reinterpret::<I32>(cp_avg(rrv, rr[bp + x - 1u32]))
+            } else {
+                reinterpret::<I32>(gb_v) - reinterpret::<I32>(cp_avg(g_r[bc + x - 1u32], g_r[bp + x])) + reinterpret::<I32>(cp_avg(rr[bc + x - 1u32], rr[bp + x]))
+            };
+            let b_r = if abs_diff_u32(bbv, bb[bm + x + 1u32]) < abs_diff_u32(bb[bc + x + 1u32], bb[bm + x]) {
+                reinterpret::<I32>(gr_v) - reinterpret::<I32>(cp_avg(gb_v, g_b[bm + x + 1u32])) + reinterpret::<I32>(cp_avg(bbv, bb[bm + x + 1u32]))
+            } else {
+                reinterpret::<I32>(gr_v) - reinterpret::<I32>(cp_avg(g_b[bc + x + 1u32], g_b[bm + x])) + reinterpret::<I32>(cp_avg(bb[bc + x + 1u32], bb[bm + x]))
+            };
+
+            let ox = ((x << 1u32) - 4u32) * 3u32;
+            cp_put(curve, rgb, out0 + ox, r_gr, reinterpret::<I32>(grv), b_gr);
+            cp_put(curve, rgb, out0 + ox + 3u32, reinterpret::<I32>(rrv), reinterpret::<I32>(gr_v), b_r);
+            cp_put(curve, rgb, out1 + ox, r_b, reinterpret::<I32>(gb_v), reinterpret::<I32>(bbv));
+            cp_put(curve, rgb, out1 + ox + 3u32, r_gb, reinterpret::<I32>(gbv), b_gb);
+            x = x + 1u32;
+        }
+
+        if ry0 >= 2u32 {
+            cp_sharpen_row(rgb, vblur, (ry0 - 2u32) & 3u32, (ry0 - 1u32) & 3u32, ry0 & 3u32, acc);
+        }
+        if ry1 >= 2u32 {
+            cp_sharpen_row(rgb, vblur, (ry1 - 2u32) & 3u32, (ry1 - 1u32) & 3u32, ry1 & 3u32, acc);
+        }
+        y = y + 1u32;
+    }
+
+    acc[3u32] ^ (acc[0u32] + (acc[1u32] << 16u64) + (acc[2u32] << 32u64))
+}
+
+// ============================================================================
+// 3. Non-Local Means Denoiser (96x96 dyadic f64, radius=3 -> 7x7 search x 7x7 patch)
+// NL_N = 96, NL_P = 102, NL_PAD = 108
+// ============================================================================
+fn nl_clamp_i32(i: I32, n: I32) -> U32 {
+    if i < 0 { 0u32 } else if i >= n { reinterpret::<U32>(n - 1) } else { reinterpret::<U32>(i) }
+}
+
+fn nl_pixel(img: &Array<U64>, x: I32, y: I32) -> F64 {
+    guard img.length < 9216u32 panic;
+    bits_to_f64(img[nl_clamp_i32(y, 96) * 96u32 + nl_clamp_i32(x, 96)])
+}
+
+fn nl_weight(dist: F64) -> F64 {
+    var w = 1.0 - dist / 180.0;
+    if w < 0.0 { return 0.0; }
+    w = w * w; w = w * w; w = w * w; w = w * w;
+    w = w * w; w = w * w; w = w * w; w = w * w;
+    w
+}
+
+fn nl_init(img: &Array<U64>, pad: &Array<U64>) -> Unit {
+    let _ = buffer_append_zero_u64s(img, 9224u32);
+    let _ = buffer_append_zero_u64s(pad, 11672u32);
+    var seed = 42u64;
+    var y = 0u32;
+    while y < 96u32 {
+        var x = 0u32;
+        while x < 96u32 {
+            let grad = (768u32 * (x + y)) / 192u32;
+            seed = splitmix64_step(seed);
+            let noise = u32_low(splitmix64_mix(seed) >> 56u64);
+            img[y * 96u32 + x] = f64_to_bits(u32_to_f64(grad + noise) * (1.0 / 1024.0));
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+    y = 0u32;
+    while y < 108u32 {
+        let sy = nl_clamp_i32(reinterpret::<I32>(y) - 6, 96);
+        var x = 0u32;
+        while x < 108u32 {
+            let sx = nl_clamp_i32(reinterpret::<I32>(x) - 6, 96);
+            pad[y * 108u32 + x] = img[sy * 96u32 + sx];
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+}
+
+fn bench_nl_means_idiomatic(img: &Array<U64>) -> U64 {
+    guard img.length < 9216u32 panic;
+    let diff: Array<U64> = [];
+    let cols: Array<U64> = [];
+    let sums: Array<U64> = [];
+    let weights: Array<U64> = [];
+    let _ = buffer_append_zero_u64s(&diff, 10404u32);
+    let _ = buffer_append_zero_u64s(&cols, 9792u32);
+    let _ = buffer_append_zero_u64s(&sums, 9216u32);
+    let _ = buffer_append_zero_u64s(&weights, 9216u32);
+
+    var dy = -3;
+    while dy <= 3 {
+        var dx = -3;
+        while dx <= 3 {
+            var y = 0u32;
+            while y < 102u32 {
+                let row = y * 102u32;
+                let yi = reinterpret::<I32>(y) - 3;
+                var x = 0u32;
+                while x < 102u32 {
+                    let xi = reinterpret::<I32>(x) - 3;
+                    let d = nl_pixel(img, xi, yi) - nl_pixel(img, xi + dx, yi + dy);
+                    diff[row + x] = f64_to_bits(d * d);
+                    x = x + 1u32;
+                }
+                y = y + 1u32;
+            }
+            y = 0u32;
+            while y < 96u32 {
+                let row = y * 102u32;
+                var x = 0u32;
+                while x < 102u32 {
+                    var s = 0.0;
+                    var t = 0u32;
+                    while t < 7u32 {
+                        s = s + bits_to_f64(diff[(y + t) * 102u32 + x]);
+                        t = t + 1u32;
+                    }
+                    cols[row + x] = f64_to_bits(s);
+                    x = x + 1u32;
+                }
+                y = y + 1u32;
+            }
+            y = 0u32;
+            while y < 96u32 {
+                let srow = y * 96u32;
+                let crow = y * 102u32;
+                let yi = reinterpret::<I32>(y);
+                var x = 0u32;
+                while x < 96u32 {
+                    var dist = 0.0;
+                    var t = 0u32;
+                    while t < 7u32 {
+                        dist = dist + bits_to_f64(cols[crow + x + t]);
+                        t = t + 1u32;
+                    }
+                    let w = nl_weight(dist);
+                    let p = nl_pixel(img, reinterpret::<I32>(x) + dx, yi + dy);
+                    sums[srow + x] = f64_to_bits(bits_to_f64(sums[srow + x]) + w * p);
+                    weights[srow + x] = f64_to_bits(bits_to_f64(weights[srow + x]) + w);
+                    x = x + 1u32;
+                }
+                y = y + 1u32;
+            }
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+
+    var sum = 0u64;
+    var i = 0u32;
+    while i < 9216u32 {
+        sum = sum + f64_trunc_to_u64(bits_to_f64(sums[i]) / bits_to_f64(weights[i]) * 255.0 + 0.5);
+        i = i + 1u32;
+    }
+    sum
+}
+
+#feature(target == "x86_64" && vectors_enabled != "false")
+fn bench_nl_means_optimized(
+    img: &Array<U64>, pad: &Array<U64>,
+    sums: &Array<U64>, weights: &Array<U64>,
+    ring: &Array<U64>, col_sum: &Array<U64>, pref: &Array<U64>
+) -> U64 {
+    guard img.length < 9224u32 panic;
+    guard pad.length < 11672u32 panic;
+    guard sums.length < 9224u32 panic;
+    guard weights.length < 9224u32 panic;
+    guard ring.length < 896u32 panic;
+    guard col_sum.length < 112u32 panic;
+    guard pref.length < 112u32 panic;
+
+    let zbits = f64_to_bits(0.0);
+    var ci = 0u32;
+    while ci < 9216u32 {
+        sums[ci] = zbits;
+        weights[ci] = zbits;
+        ci = ci + 1u32;
+    }
+
+    let v_one: F64x4 = simd_splat(1.0);
+    let v_zero: F64x4 = simd_splat(0.0);
+    let v_180: F64x4 = simd_splat(180.0);
+
+    var oy = 0u32;
+    while oy < 7u32 {
+        var ox = 0u32;
+        while ox < 7u32 {
+            if ox == 3u32 && oy == 3u32 {
+                var i = 0u32;
+                while i < 9216u32 {
+                    let vs: F64x4 = simd_add(simd_load_f64x4(sums, i), simd_load_f64x4(img, i));
+                    let vw: F64x4 = simd_add(simd_load_f64x4(weights, i), v_one);
+                    simd_store_f64x4(sums, i, vs);
+                    simd_store_f64x4(weights, i, vw);
+                    i = i + 4u32;
+                }
+            } else {
+                var cx = 0u32;
+                while cx < 104u32 { col_sum[cx] = zbits; cx = cx + 1u32; }
+
+                // Prime first 7 diff rows (stride 112 per ring slot)
+                var ry = 0u32;
+                while ry < 7u32 {
+                    let ao = (ry + 3u32) * 108u32 + 3u32;
+                    let bo = (ry + oy) * 108u32 + ox;
+                    let dro = (ry & 7u32) * 112u32;
+                    var x = 0u32;
+                    while x < 100u32 {
+                        let d: F64x4 = simd_sub(simd_load_f64x4(pad, ao + x), simd_load_f64x4(pad, bo + x));
+                        let d2: F64x4 = simd_mul(d, d);
+                        simd_store_f64x4(ring, dro + x, d2);
+                        simd_store_f64x4(col_sum, x, simd_add(simd_load_f64x4(col_sum, x), d2));
+                        x = x + 4u32;
+                    }
+                    while x < 102u32 {
+                        let d = bits_to_f64(pad[ao + x]) - bits_to_f64(pad[bo + x]);
+                        let d2 = d * d;
+                        ring[dro + x] = f64_to_bits(d2);
+                        col_sum[x] = f64_to_bits(bits_to_f64(col_sum[x]) + d2);
+                        x = x + 1u32;
+                    }
+                    ry = ry + 1u32;
+                }
+
+                var y = 0u32;
+                while y < 96u32 {
+                    if y > 0u32 {
+                        let add_y = y + 6u32;
+                        let ao = (add_y + 3u32) * 108u32 + 3u32;
+                        let bo = (add_y + oy) * 108u32 + ox;
+                        let dr_new = (add_y & 7u32) * 112u32;
+                        let dr_old = ((y - 1u32) & 7u32) * 112u32;
+                        var x = 0u32;
+                        while x < 100u32 {
+                            let d: F64x4 = simd_sub(simd_load_f64x4(pad, ao + x), simd_load_f64x4(pad, bo + x));
+                            let d2: F64x4 = simd_mul(d, d);
+                            let old: F64x4 = simd_load_f64x4(ring, dr_old + x);
+                            simd_store_f64x4(ring, dr_new + x, d2);
+                            simd_store_f64x4(col_sum, x, simd_add(simd_sub(simd_load_f64x4(col_sum, x), old), d2));
+                            x = x + 4u32;
+                        }
+                        while x < 102u32 {
+                            let d = bits_to_f64(pad[ao + x]) - bits_to_f64(pad[bo + x]);
+                            let d2 = d * d;
+                            let old = bits_to_f64(ring[dr_old + x]);
+                            ring[dr_new + x] = f64_to_bits(d2);
+                            col_sum[x] = f64_to_bits((bits_to_f64(col_sum[x]) - old) + d2);
+                            x = x + 1u32;
+                        }
+                    }
+
+                    var acc = 0.0;
+                    pref[0u32] = zbits;
+                    var px = 0u32;
+                    while px < 102u32 {
+                        acc = acc + bits_to_f64(col_sum[px]);
+                        pref[px + 1u32] = f64_to_bits(acc);
+                        px = px + 1u32;
+                    }
+
+                    let row = y * 96u32;
+                    let nbr = (y + oy + 3u32) * 108u32 + (ox + 3u32);
+                    var x = 0u32;
+                    while x < 96u32 {
+                        let vd0: F64x4 = simd_sub(simd_load_f64x4(pref, x + 7u32), simd_load_f64x4(pref, x));
+                        let vd1: F64x4 = simd_sub(simd_load_f64x4(pref, x + 11u32), simd_load_f64x4(pref, x + 4u32));
+                        let rw0: F64x4 = simd_sub(v_one, simd_div(vd0, v_180));
+                        let rw1: F64x4 = simd_sub(v_one, simd_div(vd1, v_180));
+                        var vw0: F64x4 = simd_and(simd_lt(v_zero, rw0), rw0);
+                        var vw1: F64x4 = simd_and(simd_lt(v_zero, rw1), rw1);
+                        vw0 = simd_mul(vw0, vw0); vw1 = simd_mul(vw1, vw1);
+                        vw0 = simd_mul(vw0, vw0); vw1 = simd_mul(vw1, vw1);
+                        vw0 = simd_mul(vw0, vw0); vw1 = simd_mul(vw1, vw1);
+                        vw0 = simd_mul(vw0, vw0); vw1 = simd_mul(vw1, vw1);
+                        vw0 = simd_mul(vw0, vw0); vw1 = simd_mul(vw1, vw1);
+                        vw0 = simd_mul(vw0, vw0); vw1 = simd_mul(vw1, vw1);
+                        vw0 = simd_mul(vw0, vw0); vw1 = simd_mul(vw1, vw1);
+                        vw0 = simd_mul(vw0, vw0); vw1 = simd_mul(vw1, vw1);
+                        simd_store_f64x4(sums, row + x, simd_add(simd_load_f64x4(sums, row + x), simd_mul(vw0, simd_load_f64x4(pad, nbr + x))));
+                        simd_store_f64x4(weights, row + x, simd_add(simd_load_f64x4(weights, row + x), vw0));
+                        simd_store_f64x4(sums, row + x + 4u32, simd_add(simd_load_f64x4(sums, row + x + 4u32), simd_mul(vw1, simd_load_f64x4(pad, nbr + x + 4u32))));
+                        simd_store_f64x4(weights, row + x + 4u32, simd_add(simd_load_f64x4(weights, row + x + 4u32), vw1));
+                        x = x + 8u32;
+                    }
+                    y = y + 1u32;
+                }
+            }
+            ox = ox + 1u32;
+        }
+        oy = oy + 1u32;
+    }
+
+    var sum = 0u64;
+    var i = 0u32;
+    while i < 9216u32 {
+        sum = sum + f64_trunc_to_u64(bits_to_f64(sums[i]) / bits_to_f64(weights[i]) * 255.0 + 0.5);
+        i = i + 1u32;
+    }
+    sum
+}
+
+#feature(target != "x86_64" || vectors_enabled == "false")
+fn bench_nl_means_optimized(
+    img: &Array<U64>, pad: &Array<U64>,
+    sums: &Array<U64>, weights: &Array<U64>,
+    ring: &Array<U64>, col_sum: &Array<U64>, pref: &Array<U64>
+) -> U64 {
+    guard img.length < 9224u32 panic;
+    guard pad.length < 11672u32 panic;
+    guard sums.length < 9224u32 panic;
+    guard weights.length < 9224u32 panic;
+    guard ring.length < 896u32 panic;
+    guard col_sum.length < 112u32 panic;
+    guard pref.length < 112u32 panic;
+
+    let zbits = f64_to_bits(0.0);
+    var ci = 0u32;
+    while ci < 9216u32 {
+        sums[ci] = zbits;
+        weights[ci] = zbits;
+        ci = ci + 1u32;
+    }
+
+    var oy = 0u32;
+    while oy < 7u32 {
+        var ox = 0u32;
+        while ox < 7u32 {
+            if ox == 3u32 && oy == 3u32 {
+                var i = 0u32;
+                while i < 9216u32 {
+                    sums[i] = f64_to_bits(bits_to_f64(sums[i]) + bits_to_f64(img[i]));
+                    weights[i] = f64_to_bits(bits_to_f64(weights[i]) + 1.0);
+                    i = i + 1u32;
+                }
+            } else {
+                var cx = 0u32;
+                while cx < 102u32 { col_sum[cx] = zbits; cx = cx + 1u32; }
+                var ry = 0u32;
+                while ry < 7u32 {
+                    let ao = (ry + 3u32) * 108u32 + 3u32;
+                    let bo = (ry + oy) * 108u32 + ox;
+                    let dro = (ry & 7u32) * 112u32;
+                    var x = 0u32;
+                    while x < 102u32 {
+                        let d = bits_to_f64(pad[ao + x]) - bits_to_f64(pad[bo + x]);
+                        let d2 = d * d;
+                        ring[dro + x] = f64_to_bits(d2);
+                        col_sum[x] = f64_to_bits(bits_to_f64(col_sum[x]) + d2);
+                        x = x + 1u32;
+                    }
+                    ry = ry + 1u32;
+                }
+                var y = 0u32;
+                while y < 96u32 {
+                    if y > 0u32 {
+                        let add_y = y + 6u32;
+                        let ao = (add_y + 3u32) * 108u32 + 3u32;
+                        let bo = (add_y + oy) * 108u32 + ox;
+                        let dr_new = (add_y & 7u32) * 112u32;
+                        let dr_old = ((y - 1u32) & 7u32) * 112u32;
+                        var x = 0u32;
+                        while x < 102u32 {
+                            let d = bits_to_f64(pad[ao + x]) - bits_to_f64(pad[bo + x]);
+                            let d2 = d * d;
+                            let old = bits_to_f64(ring[dr_old + x]);
+                            ring[dr_new + x] = f64_to_bits(d2);
+                            col_sum[x] = f64_to_bits((bits_to_f64(col_sum[x]) - old) + d2);
+                            x = x + 1u32;
+                        }
+                    }
+                    var acc = 0.0;
+                    pref[0u32] = zbits;
+                    var px = 0u32;
+                    while px < 102u32 {
+                        acc = acc + bits_to_f64(col_sum[px]);
+                        pref[px + 1u32] = f64_to_bits(acc);
+                        px = px + 1u32;
+                    }
+                    let row = y * 96u32;
+                    let nbr = (y + oy + 3u32) * 108u32 + (ox + 3u32);
+                    var x = 0u32;
+                    while x < 96u32 {
+                        let dist = bits_to_f64(pref[x + 7u32]) - bits_to_f64(pref[x]);
+                        let wt = nl_weight(dist);
+                        sums[row + x] = f64_to_bits(bits_to_f64(sums[row + x]) + wt * bits_to_f64(pad[nbr + x]));
+                        weights[row + x] = f64_to_bits(bits_to_f64(weights[row + x]) + wt);
+                        x = x + 1u32;
+                    }
+                    y = y + 1u32;
+                }
+            }
+            ox = ox + 1u32;
+        }
+        oy = oy + 1u32;
+    }
+
+    var sum = 0u64;
+    var i = 0u32;
+    while i < 9216u32 {
+        sum = sum + f64_trunc_to_u64(bits_to_f64(sums[i]) / bits_to_f64(weights[i]) * 255.0 + 0.5);
+        i = i + 1u32;
+    }
+    sum
+}
+
+// ============================================================================
+// 4. Jacobi-2D 5-Point Stencil (256x256 f64 x 30 steps)
+// ============================================================================
+fn jac_init(a: &Array<U64>, b: &Array<U64>) -> Unit {
+    let _ = buffer_append_zero_u64s(a, 65540u32);
+    let _ = buffer_append_zero_u64s(b, 65540u32);
+    var i = 0u32;
+    while i < 256u32 {
+        let row = i << 8u32;
+        var j = 0u32;
+        while j < 256u32 {
+            a[row + j] = f64_to_bits(u32_to_f64(i * (j + 2u32) + 2u32) * (1.0 / 256.0));
+            b[row + j] = f64_to_bits(u32_to_f64(i * (j + 3u32) + 3u32) * (1.0 / 256.0));
+            j = j + 1u32;
+        }
+        i = i + 1u32;
+    }
+}
+
+fn jac_step_idi(from: &Array<U64>, to: &Array<U64>) -> Unit {
+    guard from.length < 65536u32 panic;
+    guard to.length < 65536u32 panic;
+    var i = 1u32;
+    while i < 255u32 {
+        let r = i << 8u32;
+        let r_up = r - 256u32;
+        let r_dn = r + 256u32;
+        var j = 1u32;
+        while j < 255u32 {
+            let vc = bits_to_f64(from[r + j]);
+            let vl = bits_to_f64(from[r + j - 1u32]);
+            let vr = bits_to_f64(from[r + j + 1u32]);
+            let vd = bits_to_f64(from[r_dn + j]);
+            let vu = bits_to_f64(from[r_up + j]);
+            let s = (((vc + vl) + vr) + vd) + vu;
+            to[r + j] = f64_to_bits(0.2 * s);
+            j = j + 1u32;
+        }
+        i = i + 1u32;
+    }
+}
+
+fn bench_jacobi_2d_idiomatic(init_a: &Array<U64>, init_b: &Array<U64>) -> U64 {
+    guard init_a.length < 65536u32 panic;
+    guard init_b.length < 65536u32 panic;
+    let a: Array<U64> = [];
+    let b: Array<U64> = [];
+    let _ = buffer_append_zero_u64s(&a, 65536u32);
+    let _ = buffer_append_zero_u64s(&b, 65536u32);
+    var k = 0u32;
+    while k < 65536u32 {
+        a[k] = init_a[k];
+        b[k] = init_b[k];
+        k = k + 1u32;
+    }
+    var t = 0u32;
+    while t < 30u32 {
+        jac_step_idi(&a, &b);
+        jac_step_idi(&b, &a);
+        t = t + 1u32;
+    }
+    var sum = 0.0;
+    k = 0u32;
+    while k < 65536u32 {
+        sum = sum + bits_to_f64(a[k]);
+        k = k + 1u32;
+    }
+    f64_trunc_to_u64((sum / 65536.0) * 1000000.0 + 0.5)
+}
+
+#feature(target == "x86_64" && vectors_enabled != "false")
+fn jac_stencil_row_opt(
+    src: &Array<U64>, up_off: U32, mid_off: U32, dn_off: U32,
+    dst: &Array<U64>, dst_off: U32
+) -> Unit {
+    guard src.length < up_off + 256u32 panic;
+    guard src.length < mid_off + 256u32 panic;
+    guard src.length < dn_off + 256u32 panic;
+    guard dst.length < dst_off + 256u32 panic;
+    let v02: F64x4 = simd_splat(0.2);
+    var j = 1u32;
+    while j + 4u32 <= 255u32 {
+        let vc: F64x4 = simd_load_f64x4(src, mid_off + j);
+        let vl: F64x4 = simd_load_f64x4(src, mid_off + j - 1u32);
+        let vr: F64x4 = simd_load_f64x4(src, mid_off + j + 1u32);
+        let vd: F64x4 = simd_load_f64x4(src, dn_off + j);
+        let vu: F64x4 = simd_load_f64x4(src, up_off + j);
+        let s1 = simd_add(vc, vl);
+        let s2 = simd_add(s1, vr);
+        let s3 = simd_add(s2, vd);
+        let s4 = simd_add(s3, vu);
+        simd_store_f64x4(dst, dst_off + j, simd_mul(v02, s4));
+        j = j + 4u32;
+    }
+    while j < 255u32 {
+        let vc = bits_to_f64(src[mid_off + j]);
+        let vl = bits_to_f64(src[mid_off + j - 1u32]);
+        let vr = bits_to_f64(src[mid_off + j + 1u32]);
+        let vd = bits_to_f64(src[dn_off + j]);
+        let vu = bits_to_f64(src[up_off + j]);
+        let s = (((vc + vl) + vr) + vd) + vu;
+        dst[dst_off + j] = f64_to_bits(0.2 * s);
+        j = j + 1u32;
+    }
+}
+
+#feature(target != "x86_64" || vectors_enabled == "false")
+fn jac_stencil_row_opt(
+    src: &Array<U64>, up_off: U32, mid_off: U32, dn_off: U32,
+    dst: &Array<U64>, dst_off: U32
+) -> Unit {
+    guard src.length < up_off + 256u32 panic;
+    guard src.length < mid_off + 256u32 panic;
+    guard src.length < dn_off + 256u32 panic;
+    guard dst.length < dst_off + 256u32 panic;
+    var j = 1u32;
+    while j < 255u32 {
+        let vc = bits_to_f64(src[mid_off + j]);
+        let vl = bits_to_f64(src[mid_off + j - 1u32]);
+        let vr = bits_to_f64(src[mid_off + j + 1u32]);
+        let vd = bits_to_f64(src[dn_off + j]);
+        let vu = bits_to_f64(src[up_off + j]);
+        let s = (((vc + vl) + vr) + vd) + vu;
+        dst[dst_off + j] = f64_to_bits(0.2 * s);
+        j = j + 1u32;
+    }
+}
+
+#feature(target == "x86_64" && vectors_enabled != "false")
+fn jac_step_avx2(from: &Array<U64>, to: &Array<U64>) -> Unit {
+    guard from.length < 65540u32 panic;
+    guard to.length < 65540u32 panic;
+    let v02: F64x4 = simd_splat(0.2);
+    var i = 1u32;
+    while i < 255u32 {
+        let r = i << 8u32;
+        let r_up = r - 256u32;
+        let r_dn = r + 256u32;
+        var j = 1u32;
+        while j < 249u32 {
+            let p0 = (r + j) & 65535u32;
+            let pu0 = (r_up + j) & 65535u32;
+            let pd0 = (r_dn + j) & 65535u32;
+            let vc0: F64x4 = simd_load_f64x4(from, p0);
+            let vl0: F64x4 = simd_load_f64x4(from, (p0 - 1u32) & 65535u32);
+            let vr0: F64x4 = simd_load_f64x4(from, (p0 + 1u32) & 65535u32);
+            let vd0: F64x4 = simd_load_f64x4(from, pd0);
+            let vu0: F64x4 = simd_load_f64x4(from, pu0);
+            let s0a = simd_add(vc0, vl0);
+            let s0b = simd_add(s0a, vr0);
+            let s0c = simd_add(s0b, vd0);
+            let s0d = simd_add(s0c, vu0);
+            simd_store_f64x4(to, p0, simd_mul(v02, s0d));
+
+            let p1 = (p0 + 4u32) & 65535u32;
+            let pu1 = (pu0 + 4u32) & 65535u32;
+            let pd1 = (pd0 + 4u32) & 65535u32;
+            let vc1: F64x4 = simd_load_f64x4(from, p1);
+            let vl1: F64x4 = simd_load_f64x4(from, (p1 - 1u32) & 65535u32);
+            let vr1: F64x4 = simd_load_f64x4(from, (p1 + 1u32) & 65535u32);
+            let vd1: F64x4 = simd_load_f64x4(from, pd1);
+            let vu1: F64x4 = simd_load_f64x4(from, pu1);
+            let s1a = simd_add(vc1, vl1);
+            let s1b = simd_add(s1a, vr1);
+            let s1c = simd_add(s1b, vd1);
+            let s1d = simd_add(s1c, vu1);
+            simd_store_f64x4(to, p1, simd_mul(v02, s1d));
+            j = j + 8u32;
+        }
+        while j < 253u32 {
+            let p0 = (r + j) & 65535u32;
+            let vc0: F64x4 = simd_load_f64x4(from, p0);
+            let vl0: F64x4 = simd_load_f64x4(from, (p0 - 1u32) & 65535u32);
+            let vr0: F64x4 = simd_load_f64x4(from, (p0 + 1u32) & 65535u32);
+            let vd0: F64x4 = simd_load_f64x4(from, (r_dn + j) & 65535u32);
+            let vu0: F64x4 = simd_load_f64x4(from, (r_up + j) & 65535u32);
+            let s0a = simd_add(vc0, vl0);
+            let s0b = simd_add(s0a, vr0);
+            let s0c = simd_add(s0b, vd0);
+            let s0d = simd_add(s0c, vu0);
+            simd_store_f64x4(to, p0, simd_mul(v02, s0d));
+            j = j + 4u32;
+        }
+        while j < 255u32 {
+            let p0 = (r + j) & 65535u32;
+            let vc = bits_to_f64(from[p0]);
+            let vl = bits_to_f64(from[(p0 - 1u32) & 65535u32]);
+            let vr = bits_to_f64(from[(p0 + 1u32) & 65535u32]);
+            let vd = bits_to_f64(from[(r_dn + j) & 65535u32]);
+            let vu = bits_to_f64(from[(r_up + j) & 65535u32]);
+            to[p0] = f64_to_bits(0.2 * ((((vc + vl) + vr) + vd) + vu));
+            j = j + 1u32;
+        }
+        i = i + 1u32;
+    }
+}
+
+#feature(target == "x86_64" && vectors_enabled != "false")
+fn bench_jacobi_2d_optimized(
+    init_a: &Array<U64>, init_b: &Array<U64>,
+    a: &Array<U64>, b: &Array<U64>
+) -> U64 {
+    guard init_a.length < 65540u32 panic;
+    guard init_b.length < 65540u32 panic;
+    guard a.length < 65540u32 panic;
+    guard b.length < 65540u32 panic;
+
+    var k = 0u32;
+    while k < 65536u32 {
+        simd_store_f64x4(a, k, simd_load_f64x4(init_a, k));
+        simd_store_f64x4(b, k, simd_load_f64x4(init_b, k));
+        k = k + 4u32;
+    }
+
+    var t = 0u32;
+    while t < 30u32 {
+        jac_step_avx2(a, b);
+        jac_step_avx2(b, a);
+        t = t + 1u32;
+    }
+
+    var sum = 0.0;
+    k = 0u32;
+    while k < 65536u32 {
+        sum = sum + bits_to_f64(a[k]);
+        k = k + 1u32;
+    }
+    f64_trunc_to_u64((sum / 65536.0) * 1000000.0 + 0.5)
+}
+
+#feature(target != "x86_64" || vectors_enabled == "false")
+fn bench_jacobi_2d_optimized(
+    init_a: &Array<U64>, init_b: &Array<U64>,
+    a: &Array<U64>, b_ring: &Array<U64>
+) -> U64 {
+    guard init_a.length < 65540u32 panic;
+    guard init_b.length < 65540u32 panic;
+    guard a.length < 65540u32 panic;
+    guard b_ring.length < 1024u32 panic;
+
+    var k = 0u32;
+    while k < 65536u32 {
+        a[k] = init_a[k];
+        a[k + 1u32] = init_a[k + 1u32];
+        a[k + 2u32] = init_a[k + 2u32];
+        a[k + 3u32] = init_a[k + 3u32];
+        k = k + 4u32;
+    }
+
+    var t = 0u32;
+    while t < 30u32 {
+        var o_prev = 0u32;
+        var o_cur = 256u32;
+        var o_next = 512u32;
+
+        var j = 0u32;
+        while j < 256u32 {
+            b_ring[o_prev + j] = init_b[j];
+            j = j + 1u32;
+        }
+        b_ring[o_cur] = init_b[256u32];
+        b_ring[o_cur + 255u32] = init_b[511u32];
+        jac_stencil_row_opt(a, 0u32, 256u32, 512u32, b_ring, o_cur);
+
+        var i = 2u32;
+        while i < 255u32 {
+            let r = i << 8u32;
+            b_ring[o_next] = init_b[r];
+            b_ring[o_next + 255u32] = init_b[r + 255u32];
+            jac_stencil_row_opt(a, r - 256u32, r, r + 256u32, b_ring, o_next);
+            jac_stencil_row_opt(b_ring, o_prev, o_cur, o_next, a, r - 256u32);
+            let tmp = o_prev;
+            o_prev = o_cur;
+            o_cur = o_next;
+            o_next = tmp;
+            i = i + 1u32;
+        }
+        j = 0u32;
+        while j < 256u32 {
+            b_ring[o_next + j] = init_b[65280u32 + j];
+            j = j + 1u32;
+        }
+        jac_stencil_row_opt(b_ring, o_prev, o_cur, o_next, a, 65024u32);
+        t = t + 1u32;
+    }
+
+    var sum = 0.0;
+    k = 0u32;
+    while k < 65536u32 {
+        sum = sum + bits_to_f64(a[k]);
+        k = k + 1u32;
+    }
+    f64_trunc_to_u64((sum / 65536.0) * 1000000.0 + 0.5)
+}
+
+// ============================================================================
+// Harness
+// ============================================================================
+fn run_bg(
+    w: &Writer, variant: String, opt: Bool,
+    img: &Array<U8>, s0: &Array<U32>, s1: &Array<U32>, c0: &Array<U32>, c1: &Array<U32>
+) -> Unit {
+    let t0 = monotonic_nanos();
+    var chk = black_box(if opt {
+        bench_bilateral_grid_optimized(img, s0, s1, c0, c1)
+    } else {
+        bench_bilateral_grid_idiomatic(img)
+    });
+    let dt = monotonic_nanos() - t0;
+    let batch = bench_calibrate(dt, 15000000u64);
+    var wm = 0u32;
+    while wm < 2u32 {
+        chk = black_box(if opt {
+            bench_bilateral_grid_optimized(img, s0, s1, c0, c1)
+        } else {
+            bench_bilateral_grid_idiomatic(img)
+        });
+        wm = wm + 1u32;
+    }
+    let samples: Array<U64> = [];
+    var s = 0u32;
+    while s < 15u32 {
+        let start = monotonic_nanos();
+        var acc = 0u64;
+        var i = 0u64;
+        while i < batch {
+            acc = black_box(if opt {
+                bench_bilateral_grid_optimized(img, s0, s1, c0, c1)
+            } else {
+                bench_bilateral_grid_idiomatic(img)
+            });
+            i = i + 1u64;
+        }
+        let elapsed = monotonic_nanos() - start;
+        chk = acc;
+        let _ = samples.push(elapsed / batch);
+        s = s + 1u32;
+    }
+    bench_print_result(w, "bilateral_grid", variant, chk, batch, &samples);
+}
+
+fn run_cp(
+    w: &Writer, variant: String, opt: Bool,
+    raw: &Array<U32>, curve: &Array<U8>,
+    gr: &Array<U32>, rr: &Array<U32>, bb: &Array<U32>, gb: &Array<U32>,
+    g_r: &Array<U32>, g_b: &Array<U32>, rgb: &Array<U8>, vblur: &Array<U8>, acc: &Array<U64>
+) -> Unit {
+    let t0 = monotonic_nanos();
+    var chk = black_box(if opt {
+        bench_camera_pipe_optimized(raw, curve, gr, rr, bb, gb, g_r, g_b, rgb, vblur, acc)
+    } else {
+        bench_camera_pipe_idiomatic(raw, curve)
+    });
+    let dt = monotonic_nanos() - t0;
+    let batch = bench_calibrate(dt, 15000000u64);
+    var wm = 0u32;
+    while wm < 2u32 {
+        chk = black_box(if opt {
+            bench_camera_pipe_optimized(raw, curve, gr, rr, bb, gb, g_r, g_b, rgb, vblur, acc)
+        } else {
+            bench_camera_pipe_idiomatic(raw, curve)
+        });
+        wm = wm + 1u32;
+    }
+    let samples: Array<U64> = [];
+    var s = 0u32;
+    while s < 15u32 {
+        let start = monotonic_nanos();
+        var acc_v = 0u64;
+        var i = 0u64;
+        while i < batch {
+            acc_v = black_box(if opt {
+                bench_camera_pipe_optimized(raw, curve, gr, rr, bb, gb, g_r, g_b, rgb, vblur, acc)
+            } else {
+                bench_camera_pipe_idiomatic(raw, curve)
+            });
+            i = i + 1u64;
+        }
+        let elapsed = monotonic_nanos() - start;
+        chk = acc_v;
+        let _ = samples.push(elapsed / batch);
+        s = s + 1u32;
+    }
+    bench_print_result(w, "camera_pipe", variant, chk, batch, &samples);
+}
+
+fn run_nl(
+    w: &Writer, variant: String, opt: Bool,
+    img: &Array<U64>, pad: &Array<U64>,
+    sums: &Array<U64>, weights: &Array<U64>,
+    ring: &Array<U64>, col_sum: &Array<U64>, pref: &Array<U64>
+) -> Unit {
+    let t0 = monotonic_nanos();
+    var chk = black_box(if opt {
+        bench_nl_means_optimized(img, pad, sums, weights, ring, col_sum, pref)
+    } else {
+        bench_nl_means_idiomatic(img)
+    });
+    let dt = monotonic_nanos() - t0;
+    let batch = bench_calibrate(dt, 15000000u64);
+    var wm = 0u32;
+    while wm < 2u32 {
+        chk = black_box(if opt {
+            bench_nl_means_optimized(img, pad, sums, weights, ring, col_sum, pref)
+        } else {
+            bench_nl_means_idiomatic(img)
+        });
+        wm = wm + 1u32;
+    }
+    let samples: Array<U64> = [];
+    var s = 0u32;
+    while s < 15u32 {
+        let start = monotonic_nanos();
+        var acc = 0u64;
+        var i = 0u64;
+        while i < batch {
+            acc = black_box(if opt {
+                bench_nl_means_optimized(img, pad, sums, weights, ring, col_sum, pref)
+            } else {
+                bench_nl_means_idiomatic(img)
+            });
+            i = i + 1u64;
+        }
+        let elapsed = monotonic_nanos() - start;
+        chk = acc;
+        let _ = samples.push(elapsed / batch);
+        s = s + 1u32;
+    }
+    bench_print_result(w, "nl_means", variant, chk, batch, &samples);
+}
+
+fn run_jac(
+    w: &Writer, variant: String, opt: Bool,
+    init_a: &Array<U64>, init_b: &Array<U64>,
+    a: &Array<U64>, b_ring: &Array<U64>
+) -> Unit {
+    let t0 = monotonic_nanos();
+    var chk = black_box(if opt {
+        bench_jacobi_2d_optimized(init_a, init_b, a, b_ring)
+    } else {
+        bench_jacobi_2d_idiomatic(init_a, init_b)
+    });
+    let dt = monotonic_nanos() - t0;
+    let batch = bench_calibrate(dt, 15000000u64);
+    var wm = 0u32;
+    while wm < 2u32 {
+        chk = black_box(if opt {
+            bench_jacobi_2d_optimized(init_a, init_b, a, b_ring)
+        } else {
+            bench_jacobi_2d_idiomatic(init_a, init_b)
+        });
+        wm = wm + 1u32;
+    }
+    let samples: Array<U64> = [];
+    var s = 0u32;
+    while s < 15u32 {
+        let start = monotonic_nanos();
+        var acc = 0u64;
+        var i = 0u64;
+        while i < batch {
+            acc = black_box(if opt {
+                bench_jacobi_2d_optimized(init_a, init_b, a, b_ring)
+            } else {
+                bench_jacobi_2d_idiomatic(init_a, init_b)
+            });
+            i = i + 1u64;
+        }
+        let elapsed = monotonic_nanos() - start;
+        chk = acc;
+        let _ = samples.push(elapsed / batch);
+        s = s + 1u32;
+    }
+    bench_print_result(w, "jacobi_2d", variant, chk, batch, &samples);
+}
+
+pub fn main() -> I32 {
+    let w = Writer::stdout();
+
+    let bg_img: Array<U8> = [];
+    bg_init(&bg_img);
+    let bg_s0: Array<U32> = []; let _ = buffer_append_zero_words(&bg_s0, 19660u32);
+    let bg_s1: Array<U32> = []; let _ = buffer_append_zero_words(&bg_s1, 19660u32);
+    let bg_c0: Array<U32> = []; let _ = buffer_append_zero_words(&bg_c0, 19660u32);
+    let bg_c1: Array<U32> = []; let _ = buffer_append_zero_words(&bg_c1, 19660u32);
+
+    let cp_raw: Array<U32> = [];
+    let cp_curve: Array<U8> = [];
+    cp_init(&cp_raw, &cp_curve);
+    let cp_gr: Array<U32> = []; let _ = buffer_append_zero_words(&cp_gr, 760u32);
+    let cp_rr: Array<U32> = []; let _ = buffer_append_zero_words(&cp_rr, 760u32);
+    let cp_bb: Array<U32> = []; let _ = buffer_append_zero_words(&cp_bb, 760u32);
+    let cp_gb: Array<U32> = []; let _ = buffer_append_zero_words(&cp_gb, 760u32);
+    let cp_g_r: Array<U32> = []; let _ = buffer_append_zero_words(&cp_g_r, 760u32);
+    let cp_g_b: Array<U32> = []; let _ = buffer_append_zero_words(&cp_g_b, 760u32);
+    let cp_rgb: Array<U8> = []; let _ = buffer_append_zeros(&cp_rgb, 4464u32);
+    let cp_vblur: Array<U8> = []; let _ = buffer_append_zeros(&cp_vblur, 1116u32);
+    let cp_acc: Array<U64> = []; let _ = buffer_append_zero_u64s(&cp_acc, 4u32);
+
+    let nl_img: Array<U64> = [];
+    let nl_pad: Array<U64> = [];
+    nl_init(&nl_img, &nl_pad);
+    let nl_sums: Array<U64> = []; let _ = buffer_append_zero_u64s(&nl_sums, 9224u32);
+    let nl_weights: Array<U64> = []; let _ = buffer_append_zero_u64s(&nl_weights, 9224u32);
+    let nl_ring: Array<U64> = []; let _ = buffer_append_zero_u64s(&nl_ring, 896u32);
+    let nl_cs: Array<U64> = []; let _ = buffer_append_zero_u64s(&nl_cs, 112u32);
+    let nl_pref: Array<U64> = []; let _ = buffer_append_zero_u64s(&nl_pref, 112u32);
+
+    let jac_ia: Array<U64> = [];
+    let jac_ib: Array<U64> = [];
+    jac_init(&jac_ia, &jac_ib);
+    let jac_a: Array<U64> = []; let _ = buffer_append_zero_u64s(&jac_a, 65540u32);
+    let jac_ring: Array<U64> = []; let _ = buffer_append_zero_u64s(&jac_ring, 65540u32);
+
+    run_bg(&w, "idiomatic", false, &bg_img, &bg_s0, &bg_s1, &bg_c0, &bg_c1);
+    run_bg(&w, "optimized", true, &bg_img, &bg_s0, &bg_s1, &bg_c0, &bg_c1);
+    run_cp(&w, "idiomatic", false, &cp_raw, &cp_curve, &cp_gr, &cp_rr, &cp_bb, &cp_gb, &cp_g_r, &cp_g_b, &cp_rgb, &cp_vblur, &cp_acc);
+    run_cp(&w, "optimized", true, &cp_raw, &cp_curve, &cp_gr, &cp_rr, &cp_bb, &cp_gb, &cp_g_r, &cp_g_b, &cp_rgb, &cp_vblur, &cp_acc);
+    run_nl(&w, "idiomatic", false, &nl_img, &nl_pad, &nl_sums, &nl_weights, &nl_ring, &nl_cs, &nl_pref);
+    run_nl(&w, "optimized", true, &nl_img, &nl_pad, &nl_sums, &nl_weights, &nl_ring, &nl_cs, &nl_pref);
+    run_jac(&w, "idiomatic", false, &jac_ia, &jac_ib, &jac_a, &jac_ring);
+    run_jac(&w, "optimized", true, &jac_ia, &jac_ib, &jac_a, &jac_ring);
+    0
+}

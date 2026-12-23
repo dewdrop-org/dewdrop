@@ -52,6 +52,14 @@ fn sl_is_2addr_alu(op: U32) -> Bool {
         (op >= OP_VEC_ADD && op <= OP_VEC_LAST)
 }
 
+// Equal-width vector lane types (e.g. TY_U64X4 vs TY_I32X8 / TY_U32X8 across OP_VEC_REINTERPRET)
+// share identical register and stack-slot widths (128-bit vs 256-bit) on every native backend.
+fn sl_same_type_or_vec_width(tu: U32, tv: U32) -> Bool {
+    returns(r => tu != tv || r)
+    if tu == tv { return true; }
+    vector_type(tu) && vector_type(tv) && wide_vector_type(tu) == wide_vector_type(tv)
+}
+
 fn sl_sat_add_cost(cur: U32, delta: U32) -> U32 {
     returns(r => r <= SL_COST_CAP)
     if cur >= SL_COST_CAP { return SL_COST_CAP; }
@@ -1689,17 +1697,18 @@ fn sl_assign_fixed_homes(
                                 map[row_index(phi)] != 0 && val > hdr && val < row {
                                 var cur = val;
                                 var steps = 0u32;
-                                while steps < 32 && cur > hdr && cur < row {
+                                while steps < 48 && cur > hdr && cur < row {
                                     if map[row_index(cur)] != 0 { break; }
                                     if !sl_coal_only_cand_ok(tape, cur, target) { break; }
-                                    if tape[cur + 6] != tape[phi + 6] { break; }
+                                    if !sl_same_type_or_vec_width(tape[cur + 6], tape[phi + 6]) { break; }
                                     let _ = sl_add_item(items, map, cur, sl_item_kind_of(tape[cur + 6]), SL_FLAG_COAL_ONLY);
                                     let cop = tape[cur];
                                     var src_cur = cur;
                                     if x86_rotate_active(tape, cur, target) {
                                         let rot = unalias(tape, u32_low(x86_rotate_info(tape, cur)));
                                         if rot > hdr && rot < cur && map[row_index(rot)] == 0 &&
-                                            sl_coal_only_cand_ok(tape, rot, target) && tape[rot + 6] == tape[phi + 6] {
+                                            sl_coal_only_cand_ok(tape, rot, target) &&
+                                            sl_same_type_or_vec_width(tape[rot + 6], tape[phi + 6]) {
                                             cur = rot;
                                             steps = steps + 1;
                                             continue;
@@ -1709,12 +1718,14 @@ fn sl_assign_fixed_homes(
                                     if !binary_instruction(cop) && !pure_instruction(cop) { break; }
                                     let nxt = unalias(tape, tape[src_cur + 1]);
                                     if nxt > hdr && nxt < cur && map[row_index(nxt)] == 0 &&
-                                        sl_coal_only_cand_ok(tape, nxt, target) && tape[nxt + 6] == tape[phi + 6] {
+                                        sl_coal_only_cand_ok(tape, nxt, target) &&
+                                        sl_same_type_or_vec_width(tape[nxt + 6], tape[phi + 6]) {
                                         cur = nxt;
                                     } else if binary_instruction(cop) {
                                         let nxt2 = unalias(tape, tape[src_cur + 2]);
                                         if nxt2 > hdr && nxt2 < cur && map[row_index(nxt2)] == 0 &&
-                                            sl_coal_only_cand_ok(tape, nxt2, target) && tape[nxt2 + 6] == tape[phi + 6] {
+                                            sl_coal_only_cand_ok(tape, nxt2, target) &&
+                                            sl_same_type_or_vec_width(tape[nxt2 + 6], tape[phi + 6]) {
                                             cur = nxt2;
                                         } else { break; }
                                     } else { break; }
@@ -1822,6 +1833,14 @@ fn sl_assign_fixed_homes(
                             sl_push_affinity(edges, b_head, e_next, u32_pair(ri_item, mr - 1), base_b + 2, SL_AFF_ALU_2ADDR | ri_meta);
                         }
                     }
+                } else if op == OP_VEC_REINTERPRET {
+                    let vu = unalias(tape, tape[row + 1]);
+                    if vu >= 7 && vu < row {
+                        let mv = map[row_index(vu)];
+                        if mv != 0 {
+                            sl_push_affinity(edges, b_head, e_next, u32_pair(ri_item, mv - 1), base_b + 3, SL_AFF_ALU_2ADDR | ri_meta);
+                        }
+                    }
                 } else if sl_is_2addr_alu(op) {
                     let lu = unalias(tape, tape[row + 1]);
                     if lu >= 7 && lu < row {
@@ -1874,10 +1893,11 @@ fn sl_assign_fixed_homes(
             if items[bu + SL_ITEM_KIND] != items[bv + SL_ITEM_KIND] { continue; }
             let fl_u = items[bu + SL_ITEM_FLAGS];
             let fl_v = items[bv + SL_ITEM_FLAGS];
-            if (fl_u & SL_FLAG_COAL_ONLY) != 0 && (fl_v & SL_FLAG_COAL_ONLY) != 0 { continue; }
+            let both_coal = (fl_u & SL_FLAG_COAL_ONLY) != 0 && (fl_v & SL_FLAG_COAL_ONLY) != 0;
+            if both_coal && items[bu + SL_ITEM_KIND] != 2u32 { continue; }
             let row_u = items[bu + SL_ITEM_ROW];
             let row_v = items[bv + SL_ITEM_ROW];
-            if ekind != SL_AFF_ZEXT && tape[row_u + 6] != tape[row_v + 6] { continue; }
+            if ekind != SL_AFF_ZEXT && !sl_same_type_or_vec_width(tape[row_u + 6], tape[row_v + 6]) { continue; }
             // Call-crossing policy: never poison a hot call-free GP value with a cross-call value,
             // except coalesce-only temps (which allocate no home of their own) and low-use non-phi
             // values directly feeding a same/outer-nest cross-call phi/select.
@@ -1916,10 +1936,12 @@ fn sl_assign_fixed_homes(
                 }
                 continue;
             }
-            // Choose canonical root: never COAL_ONLY; for zext prefer wide; else prefer OP_PHI or earlier row.
+            // Choose canonical root: prefer non-COAL_ONLY; for zext prefer wide; else prefer OP_PHI or earlier row.
             var keep = ru;
             var drop = rv;
-            if (fl_u & SL_FLAG_COAL_ONLY) != 0 {
+            if both_coal {
+                if row_v < row_u { keep = rv; drop = ru; }
+            } else if (fl_u & SL_FLAG_COAL_ONLY) != 0 {
                 keep = rv; drop = ru;
             } else if (fl_v & SL_FLAG_COAL_ONLY) != 0 {
                 keep = ru; drop = rv;
@@ -1936,8 +1958,9 @@ fn sl_assign_fixed_homes(
             let merged = seg_merge(seg_pool, seg_u, seg_v);
             items[bk + SL_ITEM_SEG_OFF] = u32_low(merged);
             items[bk + SL_ITEM_SEG_LEN] = u32_high(merged);
+            let keep_coal = if both_coal { SL_FLAG_COAL_ONLY } else { 0u32 };
             items[bk + SL_ITEM_FLAGS] = (items[bk + SL_ITEM_FLAGS] & (U32_MAX ^ SL_FLAG_COAL_ONLY)) |
-                (items[bd + SL_ITEM_FLAGS] & SL_FLAG_CROSS_CALL);
+                keep_coal | (items[bd + SL_ITEM_FLAGS] & SL_FLAG_CROSS_CALL);
             if items[bd + SL_ITEM_NEST] > items[bk + SL_ITEM_NEST] {
                 items[bk + SL_ITEM_NEST] = items[bd + SL_ITEM_NEST];
             }

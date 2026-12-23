@@ -1,0 +1,633 @@
+# Suite 7: Linear Algebra, Image Filtering & Numerical Simulation in Faun
+# 1. lu_solve (128x128 F64 Gaussian elimination with partial pivoting)
+# 2. conv2d_blur (256x256 U32 3x3 Gaussian blur, 10 rounds; optimized: separable 1D + 4-lane U64 SWAR)
+# 3. prefix_hist (262,144 U32 prefix sum + 256-bin histogram; optimized: 4-bank split histogram + 4-way unrolled)
+# 4. monte_carlo_pi (2,000,000 samples = 4 streams x 500,000 xorshift64*; optimized: 4-stream interleaved branchless)
+
+import bench_common {bench_run!, splitmix64_step, splitmix64_mix, seed_u64, f64_round_u64}
+
+lu_n : Nat
+lu_n = 128
+
+lu_n2 : Nat
+lu_n2 = 16384
+
+img_w : Nat
+img_w = 256
+
+img_h : Nat
+img_h = 256
+
+img_n : Nat
+img_n = 65536
+
+img_w64 : Nat
+img_w64 = 64
+
+img_n64 : Nat
+img_n64 = 16384
+
+blur_rounds : Nat
+blur_rounds = 10
+
+ph_n : Nat
+ph_n = 262144
+
+mc_per_stream : Nat
+mc_per_stream = 500000
+
+mc_mul : U64
+mc_mul = 2685821657736338717
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+at_f64 : (List(F64), Nat) -> F64
+at_f64(a, i) -> a.get(i).ok_or(0.0)
+
+at_u32 : (List(U32), Nat) -> U32
+at_u32(a, i) -> a.get(i).ok_or(0)
+
+at_u64 : (List(U64), Nat) -> U64
+at_u64(a, i) -> a.get(i).ok_or(0)
+
+# ============================================================================
+# 1. LU / Gaussian Elimination Linear Solver (128x128 F64, partial pivoting)
+# ============================================================================
+
+lu_fill_row : (List(F64), Nat, Nat, Nat, Nat) -> List(F64)
+lu_fill_row(a, _, j, n, _) if j >= n then a
+lu_fill_row(a, i, j, n, row_off) -> (
+  v = if i == j then 20.0 + F64.round_of_nat((i * 17 + 3) & 31) * 0.1
+      else (F64.round_of_nat((i * 31 + j * 13) & 63) - 32.0) * 0.01
+  lu_fill_row(a.set(row_off + j, v), i, j + 1, n, row_off)
+)
+
+lu_fill_matrix : (List(F64), List(F64), Nat, Nat) -> (List(F64), List(F64))
+lu_fill_matrix(a, b, i, n) if i >= n then (a, b)
+lu_fill_matrix(a, b, i, n) -> (
+  a2 = lu_fill_row(a, i, 0, n, i * n)
+  bi = F64.round_of_nat((i * 23 + 7) & 63) * 0.1 + 1.0
+  lu_fill_matrix(a2, b.set(i, bi), i + 1, n)
+)
+
+# --- LU Idiomatic ---
+
+lu_idiom_find_piv : (List(F64), Nat, Nat, Nat, Nat, F64) -> Nat
+lu_idiom_find_piv(_, i, _, n, piv, _) if i >= n then piv
+lu_idiom_find_piv(a, i, k, n, piv, max_val) -> (
+  v = at_f64(a, i * n + k).abs()
+  if v > max_val then lu_idiom_find_piv(a, i + 1, k, n, i, v)
+  else lu_idiom_find_piv(a, i + 1, k, n, piv, max_val)
+)
+
+lu_idiom_swap_row : (List(F64), Nat, Nat, Nat, Nat) -> List(F64)
+lu_idiom_swap_row(a, _, _, j, n) if j >= n then a
+lu_idiom_swap_row(a, rk, rp, j, n) -> lu_idiom_swap_row(a.swap(rk + j, rp + j), rk, rp, j + 1, n)
+
+lu_idiom_elim_j : (List(F64), Nat, Nat, Nat, Nat, F64) -> List(F64)
+lu_idiom_elim_j(a, _, _, j, n, _) if j >= n then a
+lu_idiom_elim_j(a, ri, rk, j, n, factor) -> (
+  nv = at_f64(a, ri + j) - factor * at_f64(a, rk + j)
+  lu_idiom_elim_j(a.set(ri + j, nv), ri, rk, j + 1, n, factor)
+)
+
+lu_idiom_elim_i : (List(F64), List(F64), Nat, Nat, Nat, F64, F64) -> (List(F64), List(F64))
+lu_idiom_elim_i(a, rhs, i, _, n, _, _) if i >= n then (a, rhs)
+lu_idiom_elim_i(a, rhs, i, k, n, akk, rhsk) -> (
+  ri = i * n
+  rk = k * n
+  factor = at_f64(a, ri + k) / akk
+  a2 = lu_idiom_elim_j(a, ri, rk, k + 1, n, factor)
+  rhs2 = rhs.set(i, at_f64(rhs, i) - factor * rhsk)
+  lu_idiom_elim_i(a2, rhs2, i + 1, k, n, akk, rhsk)
+)
+
+lu_idiom_forward : (List(F64), List(F64), Nat, Nat) -> (List(F64), List(F64))
+lu_idiom_forward(a, rhs, k, n) if k >= n then (a, rhs)
+lu_idiom_forward(a, rhs, k, n) -> (
+  rk = k * n
+  piv = lu_idiom_find_piv(a, k + 1, k, n, k, at_f64(a, rk + k).abs())
+  (a1, rhs1) = if piv != k then (
+    a_sw = lu_idiom_swap_row(a, rk, piv * n, k, n)
+    (a_sw, rhs.swap(k, piv))
+  ) else (a, rhs)
+  akk = at_f64(a1, rk + k)
+  rhsk = at_f64(rhs1, k)
+  (a2, rhs2) = lu_idiom_elim_i(a1, rhs1, k + 1, k, n, akk, rhsk)
+  lu_idiom_forward(a2, rhs2, k + 1, n)
+)
+
+lu_idiom_back_j : (List(F64), List(F64), Nat, Nat, Nat, F64) -> F64
+lu_idiom_back_j(_, _, _, j, n, sum) if j >= n then sum
+lu_idiom_back_j(a, x, ri, j, n, sum) -> lu_idiom_back_j(a, x, ri, j + 1, n, sum - at_f64(a, ri + j) * at_f64(x, j))
+
+lu_idiom_back : (List(F64), List(F64), List(F64), Nat, Nat) -> List(F64)
+lu_idiom_back(_, _, x, 0, _) -> x
+lu_idiom_back(a, rhs, x, rem, n) -> (
+  i = rem - 1
+  ri = i * n
+  sum = lu_idiom_back_j(a, x, ri, i + 1, n, at_f64(rhs, i))
+  x2 = x.set(i, sum / at_f64(a, ri + i))
+  lu_idiom_back(a, rhs, x2, i, n)
+)
+
+lu_sum_abs : (List(F64), Nat, Nat, F64) -> F64
+lu_sum_abs(_, i, n, acc) if i >= n then acc
+lu_sum_abs(x, i, n, acc) -> lu_sum_abs(x, i + 1, n, acc + at_f64(x, i).abs())
+
+bench_lu_solve_idiomatic : U64 -> U64
+bench_lu_solve_idiomatic(seed) -> (
+  n = lu_n - (seed & 1).to_nat()
+  (a0, rhs0) = lu_fill_matrix(List.repeat(0.0, lu_n2), List.repeat(0.0, lu_n), 0, n)
+  (a1, rhs1) = lu_idiom_forward(a0, rhs0, 0, n)
+  x = lu_idiom_back(a1, rhs1, List.repeat(0.0, lu_n), n, n)
+  acc = lu_sum_abs(x, 0, n, 0.0)
+  f64_round_u64(acc * 1000000.0)
+)
+
+# --- LU Optimized: flat static-length 16384 buffer, 2-row x 4-col FMA elimination ---
+
+lu_opt_find_piv : (List(F64), Nat, Nat, Nat, Nat, F64) -> Nat
+lu_opt_find_piv(_, i, _, n, piv, _) if i >= n then piv
+lu_opt_find_piv(a, i, k, n, piv, max_val) -> (
+  v = at_f64(a, (i << 7) + k).abs()
+  if v > max_val then lu_opt_find_piv(a, i + 1, k, n, i, v)
+  else lu_opt_find_piv(a, i + 1, k, n, piv, max_val)
+)
+
+lu_opt_swap_row : (List(F64), Nat, Nat, Nat, Nat) -> List(F64)
+lu_opt_swap_row(a, _, _, j, n) if j >= n then a
+lu_opt_swap_row(a, rk, rp, j, n) -> lu_opt_swap_row(a.swap(rk + j, rp + j), rk, rp, j + 1, n)
+
+lu_opt_elim_2rows : (List(F64), Nat, Nat, Nat, Nat, Nat, F64, F64) -> List(F64)
+lu_opt_elim_2rows(a, rk, r0, r1, j, n, nf0, nf1) if j + 3 < n then (
+  ak0 = at_f64(a, rk + j)
+  a = a.set(r0 + j, nf0.fma(ak0, at_f64(a, r0 + j)))
+  a = a.set(r1 + j, nf1.fma(ak0, at_f64(a, r1 + j)))
+  ak1 = at_f64(a, rk + j + 1)
+  a = a.set(r0 + j + 1, nf0.fma(ak1, at_f64(a, r0 + j + 1)))
+  a = a.set(r1 + j + 1, nf1.fma(ak1, at_f64(a, r1 + j + 1)))
+  ak2 = at_f64(a, rk + j + 2)
+  a = a.set(r0 + j + 2, nf0.fma(ak2, at_f64(a, r0 + j + 2)))
+  a = a.set(r1 + j + 2, nf1.fma(ak2, at_f64(a, r1 + j + 2)))
+  ak3 = at_f64(a, rk + j + 3)
+  a = a.set(r0 + j + 3, nf0.fma(ak3, at_f64(a, r0 + j + 3)))
+  a = a.set(r1 + j + 3, nf1.fma(ak3, at_f64(a, r1 + j + 3)))
+  lu_opt_elim_2rows(a, rk, r0, r1, j + 4, n, nf0, nf1)
+)
+lu_opt_elim_2rows(a, rk, r0, r1, j, n, nf0, nf1) if j < n then (
+  ak0 = at_f64(a, rk + j)
+  a = a.set(r0 + j, nf0.fma(ak0, at_f64(a, r0 + j)))
+  a = a.set(r1 + j, nf1.fma(ak0, at_f64(a, r1 + j)))
+  lu_opt_elim_2rows(a, rk, r0, r1, j + 1, n, nf0, nf1)
+)
+lu_opt_elim_2rows(a, _, _, _, _, _, _, _) -> a
+
+lu_opt_elim_1row : (List(F64), Nat, Nat, Nat, Nat, F64) -> List(F64)
+lu_opt_elim_1row(a, rk, r0, j, n, nf0) if j + 3 < n then (
+  a = a.set(r0 + j, nf0.fma(at_f64(a, rk + j), at_f64(a, r0 + j)))
+  a = a.set(r0 + j + 1, nf0.fma(at_f64(a, rk + j + 1), at_f64(a, r0 + j + 1)))
+  a = a.set(r0 + j + 2, nf0.fma(at_f64(a, rk + j + 2), at_f64(a, r0 + j + 2)))
+  a = a.set(r0 + j + 3, nf0.fma(at_f64(a, rk + j + 3), at_f64(a, r0 + j + 3)))
+  lu_opt_elim_1row(a, rk, r0, j + 4, n, nf0)
+)
+lu_opt_elim_1row(a, rk, r0, j, n, nf0) if j < n then
+  lu_opt_elim_1row(a.set(r0 + j, nf0.fma(at_f64(a, rk + j), at_f64(a, r0 + j))), rk, r0, j + 1, n, nf0)
+lu_opt_elim_1row(a, _, _, _, _, _) -> a
+
+lu_opt_elim_rows : (List(F64), List(F64), Nat, Nat, Nat, Nat, F64, F64) -> (List(F64), List(F64))
+lu_opt_elim_rows(a, rhs, i, _, _, n, _, _) if i >= n then (a, rhs)
+lu_opt_elim_rows(a, rhs, i, k, rk, n, inv_piv, rhsk) if i + 1 < n then (
+  r0 = i << 7
+  r1 = (i + 1) << 7
+  nf0 = -(at_f64(a, r0 + k) * inv_piv)
+  nf1 = -(at_f64(a, r1 + k) * inv_piv)
+  nr0 = nf0.fma(rhsk, at_f64(rhs, i))
+  nr1 = nf1.fma(rhsk, at_f64(rhs, i + 1))
+  rhs = rhs.set(i, nr0).set(i + 1, nr1)
+  a = lu_opt_elim_2rows(a, rk, r0, r1, k + 1, n, nf0, nf1)
+  lu_opt_elim_rows(a, rhs, i + 2, k, rk, n, inv_piv, rhsk)
+)
+lu_opt_elim_rows(a, rhs, i, k, rk, n, inv_piv, rhsk) -> (
+  r0 = i << 7
+  nf0 = -(at_f64(a, r0 + k) * inv_piv)
+  rhs = rhs.set(i, nf0.fma(rhsk, at_f64(rhs, i)))
+  a = lu_opt_elim_1row(a, rk, r0, k + 1, n, nf0)
+  (a, rhs)
+)
+
+lu_opt_forward : (List(F64), List(F64), Nat, Nat) -> (List(F64), List(F64))
+lu_opt_forward(a, rhs, k, n) if k >= n then (a, rhs)
+lu_opt_forward(a, rhs, k, n) -> (
+  rk = k << 7
+  piv = lu_opt_find_piv(a, k + 1, k, n, k, at_f64(a, rk + k).abs())
+  (a, rhs) = if piv != k then (lu_opt_swap_row(a, rk, piv << 7, k, n), rhs.swap(k, piv)) else (a, rhs)
+  inv_piv = 1.0 / at_f64(a, rk + k)
+  rhsk = at_f64(rhs, k)
+  (a, rhs) = lu_opt_elim_rows(a, rhs, k + 1, k, rk, n, inv_piv, rhsk)
+  lu_opt_forward(a, rhs, k + 1, n)
+)
+
+lu_opt_dot4 : (List(F64), List(F64), Nat, Nat, Nat, F64, F64, F64, F64) -> F64
+lu_opt_dot4(a, x, ri, j, n, s0, s1, s2, s3) if j + 3 < n then
+  lu_opt_dot4(
+    a, x, ri, j + 4, n,
+    at_f64(a, ri + j).fma(at_f64(x, j), s0),
+    at_f64(a, ri + j + 1).fma(at_f64(x, j + 1), s1),
+    at_f64(a, ri + j + 2).fma(at_f64(x, j + 2), s2),
+    at_f64(a, ri + j + 3).fma(at_f64(x, j + 3), s3),
+  )
+lu_opt_dot4(a, x, ri, j, n, s0, s1, s2, s3) if j < n then
+  lu_opt_dot4(a, x, ri, j + 1, n, at_f64(a, ri + j).fma(at_f64(x, j), s0), s1, s2, s3)
+lu_opt_dot4(_, _, _, _, _, s0, s1, s2, s3) -> (s0 + s1) + (s2 + s3)
+
+lu_opt_back : (List(F64), List(F64), List(F64), Nat, Nat) -> List(F64)
+lu_opt_back(_, _, x, 0, _) -> x
+lu_opt_back(a, rhs, x, rem, n) -> (
+  i = rem - 1
+  ri = i << 7
+  dot = lu_opt_dot4(a, x, ri, i + 1, n, 0.0, 0.0, 0.0, 0.0)
+  xi = (at_f64(rhs, i) - dot) / at_f64(a, ri + i)
+  lu_opt_back(a, rhs, x.set(i, xi), i, n)
+)
+
+bench_lu_solve_optimized : (List(F64), List(F64), U64) -> U64
+bench_lu_solve_optimized(orig_a, orig_b, seed) -> (
+  n = lu_n - (seed & 1).to_nat()
+  (a, rhs) = lu_opt_forward(orig_a, orig_b, 0, n)
+  x = lu_opt_back(a, rhs, List.repeat(0.0, lu_n), n, n)
+  acc = lu_sum_abs(x, 0, n, 0.0)
+  f64_round_u64(acc * 1000000.0)
+)
+
+# ============================================================================
+# 2. 2D Separable Gaussian Blur (256x256 U32, 10 rounds)
+# ============================================================================
+
+blur_fill_row_u32 : (List(U32), Nat, Nat, Nat) -> List(U32)
+blur_fill_row_u32(a, _, 256, _) -> a
+blur_fill_row_u32(a, y, x, row_off) -> (
+  v = U32.wrap(((y * 73 + x * 37) ^ (y >> 2)) & 255)
+  blur_fill_row_u32(a.set(row_off + x, v), y, x + 1, row_off)
+)
+
+blur_fill_u32 : (List(U32), Nat) -> List(U32)
+blur_fill_u32(a, 256) -> a
+blur_fill_u32(a, y) -> blur_fill_u32(blur_fill_row_u32(a, y, 0, y << 8), y + 1)
+
+# --- Blur Idiomatic ---
+
+blur_idiom_x : (List(U32), List(U32), Nat, Nat, Nat, Nat) -> List(U32)
+blur_idiom_x(_, dst, _, _, _, 255) -> dst
+blur_idiom_x(src, dst, r_prev, r_cur, r_next, x) -> (
+  xm = x - 1
+  xp = x + 1
+  s = at_u32(src, r_prev + xm) + (at_u32(src, r_prev + x) << 1) + at_u32(src, r_prev + xp)
+    + (at_u32(src, r_cur + xm) << 1) + (at_u32(src, r_cur + x) << 2) + (at_u32(src, r_cur + xp) << 1)
+    + at_u32(src, r_next + xm) + (at_u32(src, r_next + x) << 1) + at_u32(src, r_next + xp)
+  blur_idiom_x(src, dst.set(r_cur + x, s >> 4), r_prev, r_cur, r_next, xp)
+)
+
+blur_idiom_y : (List(U32), List(U32), Nat) -> List(U32)
+blur_idiom_y(_, dst, 255) -> dst
+blur_idiom_y(src, dst, y) -> (
+  dst2 = blur_idiom_x(src, dst, (y - 1) << 8, y << 8, (y + 1) << 8, 1)
+  blur_idiom_y(src, dst2, y + 1)
+)
+
+blur_idiom_rounds : (List(U32), List(U32), Nat) -> List(U32)
+blur_idiom_rounds(src, _, 0) -> src
+blur_idiom_rounds(src, dst, rem) -> (
+  dst2 = blur_idiom_y(src, dst, 1)
+  blur_idiom_rounds(dst2, src, rem - 1)
+)
+
+blur_checksum_u32 : (List(U32), Nat, U64) -> U64
+blur_checksum_u32(_, 65536, acc) -> acc
+blur_checksum_u32(img, i, acc) -> blur_checksum_u32(img, i + 1, acc + U64.of_u32(at_u32(img, i)) * U64.wrap(i + 1))
+
+bench_conv2d_blur_idiomatic : U64 -> U64
+bench_conv2d_blur_idiomatic(seed) -> (
+  rounds = blur_rounds - (seed & 1).to_nat()
+  src = blur_fill_u32(List.repeat(U32.zero, img_n), 0)
+  final_img = blur_idiom_rounds(src, src, rounds)
+  blur_checksum_u32(final_img, 0, 0)
+)
+
+# --- Blur Optimized: Separable 1D rolling row buffers + 4-lane U16-in-U64 SWAR ---
+
+blur_fill_packed_row : (List(U64), Nat, Nat, Nat) -> List(U64)
+blur_fill_packed_row(a, _, 64, _) -> a
+blur_fill_packed_row(a, y, w, row_off) -> (
+  x0 = w << 2
+  ym = y >> 2
+  p0 = U64.wrap(((y * 73 + x0 * 37) ^ ym) & 255)
+  p1 = U64.wrap(((y * 73 + (x0 + 1) * 37) ^ ym) & 255)
+  p2 = U64.wrap(((y * 73 + (x0 + 2) * 37) ^ ym) & 255)
+  p3 = U64.wrap(((y * 73 + (x0 + 3) * 37) ^ ym) & 255)
+  word = p0 | (p1 << 16) | (p2 << 32) | (p3 << 48)
+  blur_fill_packed_row(a.set(row_off + w, word), y, w + 1, row_off)
+)
+
+blur_fill_packed : (List(U64), Nat) -> List(U64)
+blur_fill_packed(a, 256) -> a
+blur_fill_packed(a, y) -> blur_fill_packed(blur_fill_packed_row(a, y, 0, y << 6), y + 1)
+
+blur_horiz_swar_loop : (List(U64), Nat, List(U64), Nat, U64, U64) -> List(U64)
+blur_horiz_swar_loop(src, row_off, out, w, prev, c0) if w < 60 then (
+  c1 = at_u64(src, row_off + w + 1)
+  out = out.set(w, ((c0 << 16) | (prev >> 48)) + (c0 << 1) + ((c0 >> 16) | (c1 << 48)))
+  c2 = at_u64(src, row_off + w + 2)
+  out = out.set(w + 1, ((c1 << 16) | (c0 >> 48)) + (c1 << 1) + ((c1 >> 16) | (c2 << 48)))
+  c3 = at_u64(src, row_off + w + 3)
+  out = out.set(w + 2, ((c2 << 16) | (c1 >> 48)) + (c2 << 1) + ((c2 >> 16) | (c3 << 48)))
+  c4 = at_u64(src, row_off + w + 4)
+  out = out.set(w + 3, ((c3 << 16) | (c2 >> 48)) + (c3 << 1) + ((c3 >> 16) | (c4 << 48)))
+  blur_horiz_swar_loop(src, row_off, out, w + 4, c3, c4)
+)
+blur_horiz_swar_loop(src, row_off, out, _, prev, c0) -> (
+  c1 = at_u64(src, row_off + 61)
+  out = out.set(60, ((c0 << 16) | (prev >> 48)) + (c0 << 1) + ((c0 >> 16) | (c1 << 48)))
+  c2 = at_u64(src, row_off + 62)
+  out = out.set(61, ((c1 << 16) | (c0 >> 48)) + (c1 << 1) + ((c1 >> 16) | (c2 << 48)))
+  c3 = at_u64(src, row_off + 63)
+  out = out.set(62, ((c2 << 16) | (c1 >> 48)) + (c2 << 1) + ((c2 >> 16) | (c3 << 48)))
+  out.set(63, ((c3 << 16) | (c2 >> 48)) + (c3 << 1) + (c3 >> 16))
+)
+
+blur_horiz_swar : (List(U64), Nat, List(U64)) -> List(U64)
+blur_horiz_swar(src, row_off, out) -> blur_horiz_swar_loop(src, row_off, out, 0, 0, at_u64(src, row_off))
+
+blur_vert_loop : (List(U64), List(U64), List(U64), List(U64), Nat, Nat) -> List(U64)
+blur_vert_loop(r0, r1, r2, dst, dst_off, w) if w < 61 then (
+  mask = 0x00FF00FF00FF00FF
+  dst = dst.set(dst_off + w, ((at_u64(r0, w) + (at_u64(r1, w) << 1) + at_u64(r2, w)) >> 4) & mask)
+  dst = dst.set(dst_off + w + 1, ((at_u64(r0, w + 1) + (at_u64(r1, w + 1) << 1) + at_u64(r2, w + 1)) >> 4) & mask)
+  dst = dst.set(dst_off + w + 2, ((at_u64(r0, w + 2) + (at_u64(r1, w + 2) << 1) + at_u64(r2, w + 2)) >> 4) & mask)
+  dst = dst.set(dst_off + w + 3, ((at_u64(r0, w + 3) + (at_u64(r1, w + 3) << 1) + at_u64(r2, w + 3)) >> 4) & mask)
+  blur_vert_loop(r0, r1, r2, dst, dst_off, w + 4)
+)
+blur_vert_loop(r0, r1, r2, dst, dst_off, _) -> (
+  mask = 0x00FF00FF00FF00FF
+  o61 = ((at_u64(r0, 61) + (at_u64(r1, 61) << 1) + at_u64(r2, 61)) >> 4) & mask
+  o62 = ((at_u64(r0, 62) + (at_u64(r1, 62) << 1) + at_u64(r2, 62)) >> 4) & mask
+  dst.set(dst_off + 61, o61).set(dst_off + 62, o62)
+)
+
+blur_opt_y : (List(U64), List(U64), List(U64), List(U64), List(U64), Nat) -> (List(U64), List(U64), List(U64), List(U64))
+blur_opt_y(_, dst, r0, r1, r2, 255) -> (dst, r0, r1, r2)
+blur_opt_y(src, dst, r0, r1, r2, y) -> (
+  row_off = y << 6
+  next_off = (y + 1) << 6
+  r2 = blur_horiz_swar(src, next_off, r2)
+  # Word 0: preserve pixel 0 (low 16 bits)
+  v0 = ((at_u64(r0, 0) + (at_u64(r1, 0) << 1) + at_u64(r2, 0)) >> 4) & 0x00FF00FF00FF0000
+  orig0 = at_u64(src, row_off) & 0xFFFF
+  dst = dst.set(row_off, v0 | orig0)
+  # Words 1..62
+  dst = blur_vert_loop(r0, r1, r2, dst, row_off, 1)
+  # Word 63: preserve pixel 255 (high 16 bits)
+  v63 = ((at_u64(r0, 63) + (at_u64(r1, 63) << 1) + at_u64(r2, 63)) >> 4) & 0x000000FF00FF00FF
+  orig63 = at_u64(src, row_off + 63) & 0xFFFF000000000000
+  dst = dst.set(row_off + 63, v63 | orig63)
+  blur_opt_y(src, dst, r1, r2, r0, y + 1)
+)
+
+blur_opt_rounds : (List(U64), List(U64), List(U64), List(U64), List(U64), Nat) -> List(U64)
+blur_opt_rounds(src, _, _, _, _, 0) -> src
+blur_opt_rounds(src, dst, r0, r1, r2, rem) -> (
+  r0 = blur_horiz_swar(src, 0, r0)
+  r1 = blur_horiz_swar(src, 64, r1)
+  (dst2, r0, r1, r2) = blur_opt_y(src, dst, r0, r1, r2, 1)
+  blur_opt_rounds(dst2, src, r0, r1, r2, rem - 1)
+)
+
+blur_checksum_packed : (List(U64), Nat, U64, U64) -> U64
+blur_checksum_packed(_, 16384, _, acc) -> acc
+blur_checksum_packed(img, i, idx, acc) -> (
+  w = at_u64(img, i)
+  p0 = w & 0xFFFF
+  p1 = (w >> 16) & 0xFFFF
+  p2 = (w >> 32) & 0xFFFF
+  p3 = w >> 48
+  acc2 = acc + p0 * idx + p1 * (idx + 1) + p2 * (idx + 2) + p3 * (idx + 3)
+  blur_checksum_packed(img, i + 1, idx + 4, acc2)
+)
+
+bench_conv2d_blur_optimized : (List(U64), U64) -> U64
+bench_conv2d_blur_optimized(orig_packed, seed) -> (
+  rounds = blur_rounds - (seed & 1).to_nat()
+  r0 = List.repeat(U64.zero, img_w64)
+  r1 = List.repeat(U64.zero, img_w64)
+  r2 = List.repeat(U64.zero, img_w64)
+  final_img = blur_opt_rounds(orig_packed, orig_packed, r0, r1, r2, rounds)
+  blur_checksum_packed(final_img, 0, 1, 0)
+)
+
+# ============================================================================
+# 3. Prefix Sum + 256-Bin Histogram (262,144 U32 inputs)
+# ============================================================================
+
+ph_fill_in : (List(U32), Nat, U64) -> List(U32)
+ph_fill_in(a, 262144, _) -> a
+ph_fill_in(a, i, st) -> (
+  st1 = splitmix64_step(st)
+  v = U32.wrap((splitmix64_mix(st1) & 65535).to_nat())
+  ph_fill_in(a.set(i, v), i + 1, st1)
+)
+
+# --- Prefix + Hist Idiomatic ---
+
+ph_idiom_loop : (List(U32), List(U32), List(U64), Nat, Nat, U64) -> (List(U32), List(U64))
+ph_idiom_loop(_, hist, out, i, n, _) if i >= n then (hist, out)
+ph_idiom_loop(inp, hist, out, i, n, acc) -> (
+  v = at_u32(inp, i)
+  b = (v & 255).to_nat()
+  hist2 = hist.set(b, at_u32(hist, b) + 1)
+  acc2 = acc + U64.of_u32(v)
+  ph_idiom_loop(inp, hist2, out.set(i, acc2), i + 1, n, acc2)
+)
+
+ph_hist_hash : (List(U32), Nat, U64) -> U64
+ph_hist_hash(_, 256, acc) -> acc
+ph_hist_hash(hist, b, acc) -> ph_hist_hash(hist, b + 1, acc + U64.of_u32(at_u32(hist, b)) * U64.wrap(b * 17 + 1))
+
+bench_prefix_hist_idiomatic : (List(U32), U64) -> U64
+bench_prefix_hist_idiomatic(inp, seed) -> (
+  n = ph_n - (seed & 1).to_nat()
+  (hist, out) = ph_idiom_loop(inp, List.repeat(U32.zero, 256), List.repeat(U64.zero, ph_n), 0, n, 0)
+  h = ph_hist_hash(hist, 0, 0)
+  h ^ at_u64(out, n - 1) ^ (at_u64(out, n >> 1) * 31)
+)
+
+# --- Prefix + Hist Optimized: 4-bank split histogram + 4-way unrolled tiled prefix sum (64 x 4096 U64 blocks) ---
+
+ph_opt_block : (List(U32), List(U32), List(U64), Nat, Nat, Nat, U64) -> (List(U32), List(U64), U64)
+ph_opt_block(_, h, blk, j, _, end_j, acc) if j >= end_j then (h, blk, acc)
+ph_opt_block(inp, h, blk, j, base, end_j, acc) if j + 3 < end_j then (
+  idx = base + j
+  v0 = at_u32(inp, idx)
+  b0 = (v0 & 255).to_nat()
+  h = h.set(b0, at_u32(h, b0) + 1)
+  acc = acc + U64.of_u32(v0)
+  blk = blk.set(j, acc)
+
+  v1 = at_u32(inp, idx + 1)
+  b1 = 256 + (v1 & 255).to_nat()
+  h = h.set(b1, at_u32(h, b1) + 1)
+  acc = acc + U64.of_u32(v1)
+  blk = blk.set(j + 1, acc)
+
+  v2 = at_u32(inp, idx + 2)
+  b2 = 512 + (v2 & 255).to_nat()
+  h = h.set(b2, at_u32(h, b2) + 1)
+  acc = acc + U64.of_u32(v2)
+  blk = blk.set(j + 2, acc)
+
+  v3 = at_u32(inp, idx + 3)
+  b3 = 768 + (v3 & 255).to_nat()
+  h = h.set(b3, at_u32(h, b3) + 1)
+  acc = acc + U64.of_u32(v3)
+  blk = blk.set(j + 3, acc)
+
+  ph_opt_block(inp, h, blk, j + 4, base, end_j, acc)
+)
+ph_opt_block(inp, h, blk, j, base, end_j, acc) -> (
+  v0 = at_u32(inp, base + j)
+  b0 = (v0 & 255).to_nat()
+  h = h.set(b0, at_u32(h, b0) + 1)
+  acc = acc + U64.of_u32(v0)
+  ph_opt_block(inp, h, blk.set(j, acc), j + 1, base, end_j, acc)
+)
+
+ph_opt_blocks : (List(U32), List(U32), List(List(U64)), Nat, Nat, U64) -> (List(U32), List(List(U64)))
+ph_opt_blocks(_, h, blocks, base, n, _) if base >= n then (h, blocks)
+ph_opt_blocks(inp, h, blocks, base, n, acc) -> (
+  rem = n - base
+  end_j = if rem < 4096 then rem else 4096
+  (h, blk, acc) = ph_opt_block(inp, h, List.repeat(U64.zero, 4096), 0, base, end_j, acc)
+  ph_opt_blocks(inp, h, blocks.append(blk), base + 4096, n, acc)
+)
+
+ph_merge_hash : (List(U32), Nat, U64) -> U64
+ph_merge_hash(_, 256, acc) -> acc
+ph_merge_hash(h, b, acc) -> (
+  c = at_u32(h, b) + at_u32(h, 256 + b) + at_u32(h, 512 + b) + at_u32(h, 768 + b)
+  ph_merge_hash(h, b + 1, acc + U64.of_u32(c) * U64.wrap(b * 17 + 1))
+)
+
+bench_prefix_hist_optimized : (List(U32), U64) -> U64
+bench_prefix_hist_optimized(inp, seed) -> (
+  n = ph_n - (seed & 1).to_nat()
+  (h, blocks) = ph_opt_blocks(inp, List.repeat(U32.zero, 1024), [], 0, n, 0)
+  hh = ph_merge_hash(h, 0, 0)
+  last = n - 1
+  mid = n >> 1
+  last_blk = blocks.get(last >> 12).ok_or([])
+  mid_blk = blocks.get(mid >> 12).ok_or([])
+  hh ^ at_u64(last_blk, last & 4095) ^ (at_u64(mid_blk, mid & 4095) * 31)
+)
+
+# ============================================================================
+# 4. Monte Carlo Pi (2,000,000 samples = 4 streams x 500,000 xorshift64*)
+# ============================================================================
+
+mc_idiom_stream : (Nat, U64, F64, U64) -> U64
+mc_idiom_stream(0, _, _, inside) -> inside
+mc_idiom_stream(rem, s, scale, inside) -> (
+  x1 = s ^ (s >> 12)
+  x2 = x1 ^ (x1 << 25)
+  s2 = x2 ^ (x2 >> 27)
+  r = s2 * mc_mul
+  fx = F64.round_of_nat((r & 0xFFFFFF).to_nat()) * scale
+  fy = F64.round_of_nat(((r >> 24) & 0xFFFFFF).to_nat()) * scale
+  inside2 = if fx * fx + fy * fy <= 1.0 then inside + 1 else inside
+  mc_idiom_stream(rem - 1, s2, scale, inside2)
+)
+
+bench_monte_carlo_pi_idiomatic : U64 -> U64
+bench_monte_carlo_pi_idiomatic(seed) -> (
+  s0 = seed_u64(0x9e3779b97f4a7c15, seed)
+  s1 = seed_u64(0xbf58476d1ce4e5b9, seed)
+  s2 = seed_u64(0x94d049bb133111eb, seed)
+  s3 = seed_u64(0x2545f4914f6cdd1d, seed)
+  scale = 1.0 / 16777216.0
+  c0 = mc_idiom_stream(mc_per_stream, s0, scale, 0)
+  c1 = mc_idiom_stream(mc_per_stream, s1, scale, c0)
+  c2 = mc_idiom_stream(mc_per_stream, s2, scale, c1)
+  mc_idiom_stream(mc_per_stream, s3, scale, c2)
+)
+
+# Optimized: 4-stream interleaved xorshift64* + exact branchless integer circle test
+# Short live ranges per stream to keep all state in registers without spills.
+mc_opt_loop : (Nat, U64, U64, U64, U64, U64) -> U64
+mc_opt_loop(0, _, _, _, _, inside) -> inside
+mc_opt_loop(rem, s0, s1, s2, s3, inside) -> (
+  mask = 0xFFFFFF
+  lim = 0x1000000000001
+
+  a0 = s0 ^ (s0 >> 12)
+  b0 = a0 ^ (a0 << 25)
+  s0 = b0 ^ (b0 >> 27)
+  r0 = s0 * mc_mul
+  x0 = r0 & mask
+  y0 = (r0 >> 24) & mask
+  inside = inside + (((x0 * x0 + y0 * y0) - lim) >> 63)
+
+  a1 = s1 ^ (s1 >> 12)
+  b1 = a1 ^ (a1 << 25)
+  s1 = b1 ^ (b1 >> 27)
+  r1 = s1 * mc_mul
+  x1 = r1 & mask
+  y1 = (r1 >> 24) & mask
+  inside = inside + (((x1 * x1 + y1 * y1) - lim) >> 63)
+
+  a2 = s2 ^ (s2 >> 12)
+  b2 = a2 ^ (a2 << 25)
+  s2 = b2 ^ (b2 >> 27)
+  r2 = s2 * mc_mul
+  x2 = r2 & mask
+  y2 = (r2 >> 24) & mask
+  inside = inside + (((x2 * x2 + y2 * y2) - lim) >> 63)
+
+  a3 = s3 ^ (s3 >> 12)
+  b3 = a3 ^ (a3 << 25)
+  s3 = b3 ^ (b3 >> 27)
+  r3 = s3 * mc_mul
+  x3 = r3 & mask
+  y3 = (r3 >> 24) & mask
+  inside = inside + (((x3 * x3 + y3 * y3) - lim) >> 63)
+
+  mc_opt_loop(rem - 1, s0, s1, s2, s3, inside)
+)
+
+bench_monte_carlo_pi_optimized : U64 -> U64
+bench_monte_carlo_pi_optimized(seed) -> (
+  s0 = seed_u64(0x9e3779b97f4a7c15, seed)
+  s1 = seed_u64(0xbf58476d1ce4e5b9, seed)
+  s2 = seed_u64(0x94d049bb133111eb, seed)
+  s3 = seed_u64(0x2545f4914f6cdd1d, seed)
+  mc_opt_loop(mc_per_stream, s0, s1, s2, s3, 0)
+)
+
+# ============================================================================
+# Entry point
+# ============================================================================
+
+main!(host) -> (
+  (lu_orig_a, lu_orig_b) = lu_fill_matrix(List.repeat(0.0, lu_n2), List.repeat(0.0, lu_n), 0, lu_n)
+  blur_orig_packed = blur_fill_packed(List.repeat(U64.zero, img_n64), 0)
+  ph_in = ph_fill_in(List.repeat(U32.zero, ph_n), 0, 0x123456789ABCDEF0)
+
+  bench_run!(host, "lu_solve", "idiomatic", |seed| bench_lu_solve_idiomatic(seed), 15000000, 15)
+  bench_run!(host, "lu_solve", "optimized", |seed| bench_lu_solve_optimized(lu_orig_a, lu_orig_b, seed), 15000000, 15)
+  bench_run!(host, "conv2d_blur", "idiomatic", |seed| bench_conv2d_blur_idiomatic(seed), 15000000, 15)
+  bench_run!(host, "conv2d_blur", "optimized", |seed| bench_conv2d_blur_optimized(blur_orig_packed, seed), 15000000, 15)
+  bench_run!(host, "prefix_hist", "idiomatic", |seed| bench_prefix_hist_idiomatic(ph_in, seed), 15000000, 15)
+  bench_run!(host, "prefix_hist", "optimized", |seed| bench_prefix_hist_optimized(ph_in, seed), 15000000, 15)
+  bench_run!(host, "monte_carlo_pi", "idiomatic", |seed| bench_monte_carlo_pi_idiomatic(seed), 15000000, 15)
+  bench_run!(host, "monte_carlo_pi", "optimized", |seed| bench_monte_carlo_pi_optimized(seed), 15000000, 15)
+  host.exit!(0)
+)

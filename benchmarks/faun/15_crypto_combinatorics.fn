@@ -1,0 +1,1127 @@
+# Suite 15: BLAKE3, Interval Trees, Gorilla Compression & Combinatorics (Faun)
+# 1. blake3         (256 KiB = 256 chunks x 1024 B: scalar compress/round vs unrolled 7-round register-resident)
+# 2. bedcov         (32768 sorted intervals + 32768 queries: AoS cgranges + hits list vs SoA fused recursive pruned query)
+# 3. gorilla        (65536 (timestamp, f64) samples compress + decompress + verify: bit-by-bit vs 64-bit register buffer + clz/ctz)
+# 4. fannkuch_redux (N = 8 -> 40320 permutations: clean in-place stepper/flip vs 64-bit nibble-packed register permutations)
+
+import std.host {Host}
+import bench_common {bench_run!, splitmix64_step, splitmix64_mix, seed_u32}
+
+# ============================================================================
+# Shared Helpers
+# ============================================================================
+
+at_u8 : (List(U8), Nat) -> U8
+at_u8(a, i) -> a.get(i).ok_or(0)
+
+at_u32 : (List(U32), Nat) -> U32
+at_u32(a, i) -> a.get(i).ok_or(0)
+
+at_u64 : (List(U64), Nat) -> U64
+at_u64(a, i) -> a.get(i).ok_or(0)
+
+at_nat : (List(Nat), Nat) -> Nat
+at_nat(a, i) -> a.get(i).ok_or(0)
+
+# ============================================================================
+# 1. BLAKE3 (256 KiB = 256 chunks x 1024 B)
+# ============================================================================
+
+b3_chunks : Nat
+b3_chunks = 256
+
+b3_chunk_start : U32
+b3_chunk_start = 1
+
+b3_chunk_end : U32
+b3_chunk_end = 2
+
+b3_parent : U32
+b3_parent = 4
+
+b3_root : U32
+b3_root = 8
+
+b3_iv : List(U32)
+b3_iv = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+
+b3_perm : List(Nat)
+b3_perm = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+
+b3_init_loop : (Nat, U64, List(U8), List(U32)) -> (List(U8), List(U32))
+b3_init_loop(i, _, bytes, words) if i >= 32768 then (bytes, words)
+b3_init_loop(i, s, bytes, words) -> (
+  s1 = splitmix64_step(s)
+  r = splitmix64_mix(s1)
+  b1 = bytes
+    .append(U8.wrap((r & 255).to_nat()))
+    .append(U8.wrap(((r >> 8) & 255).to_nat()))
+    .append(U8.wrap(((r >> 16) & 255).to_nat()))
+    .append(U8.wrap(((r >> 24) & 255).to_nat()))
+    .append(U8.wrap(((r >> 32) & 255).to_nat()))
+    .append(U8.wrap(((r >> 40) & 255).to_nat()))
+    .append(U8.wrap(((r >> 48) & 255).to_nat()))
+    .append(U8.wrap(((r >> 56) & 255).to_nat()))
+  w1 = words
+    .append(U32.wrap((r & 0xFFFFFFFF).to_nat()))
+    .append(U32.wrap((r >> 32).to_nat()))
+  b3_init_loop(i + 1, s1, b1, w1)
+)
+
+b3_digest_checksum : List(U32) -> U64
+b3_digest_checksum(cvs) -> (
+  h0 = U64.of_u32(at_u32(cvs, 0)) | (U64.of_u32(at_u32(cvs, 1)) << 32)
+  h1 = U64.of_u32(at_u32(cvs, 2)) | (U64.of_u32(at_u32(cvs, 3)) << 32)
+  h2 = U64.of_u32(at_u32(cvs, 4)) | (U64.of_u32(at_u32(cvs, 5)) << 32)
+  h3 = U64.of_u32(at_u32(cvs, 6)) | (U64.of_u32(at_u32(cvs, 7)) << 32)
+  h0 ^ (h1 * 0x9e3779b97f4a7c15) ^ (h2 * 0xbf58476d1ce4e5b9) ^ (h3 * 0x94d049bb133111eb)
+)
+
+# Explicit constant-shift rotations (20-50x faster than stdlib U32.rotate_right)
+rotr16 : U32 -> U32
+rotr16(x) -> (x >> 16) | (x << 16)
+
+rotr12 : U32 -> U32
+rotr12(x) -> (x >> 12) | (x << 20)
+
+rotr8 : U32 -> U32
+rotr8(x) -> (x >> 8) | (x << 24)
+
+rotr7 : U32 -> U32
+rotr7(x) -> (x >> 7) | (x << 25)
+
+# --- Idiomatic BLAKE3: scalar compress + round + permutation ---
+
+b3_g_idiom : (List(U32), Nat, Nat, Nat, Nat, U32, U32) -> List(U32)
+b3_g_idiom(v, a, b, c, d, x, y) -> (
+  va = at_u32(v, a) + at_u32(v, b) + x
+  vd = rotr16(at_u32(v, d) ^ va)
+  vc = at_u32(v, c) + vd
+  vb = rotr12(at_u32(v, b) ^ vc)
+  va2 = va + vb + y
+  vd2 = rotr8(vd ^ va2)
+  vc2 = vc + vd2
+  vb2 = rotr7(vb ^ vc2)
+  v.set(a, va2).set(b, vb2).set(c, vc2).set(d, vd2)
+)
+
+b3_permute_m : (List(U32), List(U32), Nat) -> List(U32)
+b3_permute_m(_, dst, i) if i >= 16 then dst
+b3_permute_m(src, dst, i) -> b3_permute_m(src, dst.set(i, at_u32(src, at_nat(b3_perm, i))), i + 1)
+
+b3_idiom_rounds : (List(U32), List(U32), List(U32), Nat) -> List(U32)
+b3_idiom_rounds(v, _, _, 0) -> v
+b3_idiom_rounds(v, m, tmp, rem) -> (
+  v1 = b3_g_idiom(v, 0, 4, 8, 12, at_u32(m, 0), at_u32(m, 1))
+  v2 = b3_g_idiom(v1, 1, 5, 9, 13, at_u32(m, 2), at_u32(m, 3))
+  v3 = b3_g_idiom(v2, 2, 6, 10, 14, at_u32(m, 4), at_u32(m, 5))
+  v4 = b3_g_idiom(v3, 3, 7, 11, 15, at_u32(m, 6), at_u32(m, 7))
+  v5 = b3_g_idiom(v4, 0, 5, 10, 15, at_u32(m, 8), at_u32(m, 9))
+  v6 = b3_g_idiom(v5, 1, 6, 11, 12, at_u32(m, 10), at_u32(m, 11))
+  v7 = b3_g_idiom(v6, 2, 7, 8, 13, at_u32(m, 12), at_u32(m, 13))
+  v8 = b3_g_idiom(v7, 3, 4, 9, 14, at_u32(m, 14), at_u32(m, 15))
+  m_next = b3_permute_m(m, tmp, 0)
+  b3_idiom_rounds(v8, m_next, m, rem - 1)
+)
+
+b3_compress_idiom : (List(U32), List(U32), U32, U32) -> List(U32)
+b3_compress_idiom(cv, block, counter_lo, flags) -> (
+  v0 = [
+    at_u32(cv, 0), at_u32(cv, 1), at_u32(cv, 2), at_u32(cv, 3),
+    at_u32(cv, 4), at_u32(cv, 5), at_u32(cv, 6), at_u32(cv, 7),
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    counter_lo, 0, 64, flags,
+  ]
+  tmp = List.repeat(U32.zero, 16)
+  vf = b3_idiom_rounds(v0, block, tmp, 7)
+  [
+    at_u32(vf, 0) ^ at_u32(vf, 8),
+    at_u32(vf, 1) ^ at_u32(vf, 9),
+    at_u32(vf, 2) ^ at_u32(vf, 10),
+    at_u32(vf, 3) ^ at_u32(vf, 11),
+    at_u32(vf, 4) ^ at_u32(vf, 12),
+    at_u32(vf, 5) ^ at_u32(vf, 13),
+    at_u32(vf, 6) ^ at_u32(vf, 14),
+    at_u32(vf, 7) ^ at_u32(vf, 15),
+  ]
+)
+
+b3_load_block_bytes : (List(U8), Nat, List(U32), Nat) -> List(U32)
+b3_load_block_bytes(_, _, w, i) if i >= 16 then w
+b3_load_block_bytes(msg, base, w, i) -> (
+  off = base + (i << 2)
+  val = U32.of_u8(at_u8(msg, off))
+      | (U32.of_u8(at_u8(msg, off + 1)) << 8)
+      | (U32.of_u8(at_u8(msg, off + 2)) << 16)
+      | (U32.of_u8(at_u8(msg, off + 3)) << 24)
+  b3_load_block_bytes(msg, base, w.set(i, val), i + 1)
+)
+
+b3_idiom_blocks : (List(U8), Nat, Nat, U32, List(U32)) -> List(U32)
+b3_idiom_blocks(_, _, b, _, cv) if b >= 16 then cv
+b3_idiom_blocks(msg, cbase, b, c_lo, cv) -> (
+  words = b3_load_block_bytes(msg, cbase + (b << 6), List.repeat(U32.zero, 16), 0)
+  fl0 = if b == 0 then b3_chunk_start else 0
+  fl = if b == 15 then fl0 | b3_chunk_end else fl0
+  cv1 = b3_compress_idiom(cv, words, c_lo, fl)
+  b3_idiom_blocks(msg, cbase, b + 1, c_lo, cv1)
+)
+
+b3_store_cv : (List(U32), Nat, List(U32)) -> List(U32)
+b3_store_cv(cvs, dst, cv) -> cvs
+  .set(dst, at_u32(cv, 0)).set(dst + 1, at_u32(cv, 1))
+  .set(dst + 2, at_u32(cv, 2)).set(dst + 3, at_u32(cv, 3))
+  .set(dst + 4, at_u32(cv, 4)).set(dst + 5, at_u32(cv, 5))
+  .set(dst + 6, at_u32(cv, 6)).set(dst + 7, at_u32(cv, 7))
+
+b3_idiom_chunks : (List(U8), List(U32), Nat, Nat) -> List(U32)
+b3_idiom_chunks(_, cvs, c, n) if c >= n then cvs
+b3_idiom_chunks(msg, cvs, c, n) -> (
+  cv = b3_idiom_blocks(msg, c << 10, 0, U32.wrap(c), b3_iv)
+  b3_idiom_chunks(msg, b3_store_cv(cvs, c << 3, cv), c + 1, n)
+)
+
+b3_idiom_merge_level : (List(U32), Nat, Nat, U32) -> List(U32)
+b3_idiom_merge_level(cvs, i, half, _) if i >= half then cvs
+b3_idiom_merge_level(cvs, i, half, flags) -> (
+  s = i << 4
+  children = [
+    at_u32(cvs, s), at_u32(cvs, s + 1), at_u32(cvs, s + 2), at_u32(cvs, s + 3),
+    at_u32(cvs, s + 4), at_u32(cvs, s + 5), at_u32(cvs, s + 6), at_u32(cvs, s + 7),
+    at_u32(cvs, s + 8), at_u32(cvs, s + 9), at_u32(cvs, s + 10), at_u32(cvs, s + 11),
+    at_u32(cvs, s + 12), at_u32(cvs, s + 13), at_u32(cvs, s + 14), at_u32(cvs, s + 15),
+  ]
+  cv = b3_compress_idiom(b3_iv, children, 0, flags)
+  b3_idiom_merge_level(b3_store_cv(cvs, i << 3, cv), i + 1, half, flags)
+)
+
+b3_idiom_tree : (List(U32), Nat) -> List(U32)
+b3_idiom_tree(cvs, count) if count <= 1 then cvs
+b3_idiom_tree(cvs, count) -> (
+  half = count >> 1
+  flags = if half == 1 then b3_parent | b3_root else b3_parent
+  cvs1 = b3_idiom_merge_level(cvs, 0, half, flags)
+  b3_idiom_tree(cvs1, half)
+)
+
+bench_blake3_idiomatic : (List(U8), U64) -> U64
+bench_blake3_idiomatic(msg, seed) -> (
+  n = seed_u32(256, seed).to_nat()
+  cvs0 = List.repeat(U32.zero, n << 3)
+  cvs1 = b3_idiom_chunks(msg, cvs0, 0, n)
+  root_cvs = b3_idiom_tree(cvs1, n)
+  b3_digest_checksum(root_cvs)
+)
+
+# --- Optimized BLAKE3: fully unrolled 7-round register-resident scalar ---
+
+B3State = (U32, U32, U32, U32, U32, U32, U32, U32, U32, U32, U32, U32, U32, U32, U32, U32)
+B3CV = (U32, U32, U32, U32, U32, U32, U32, U32)
+
+b3_round_reg : (
+  B3State,
+  U32, U32, U32, U32, U32, U32, U32, U32,
+  U32, U32, U32, U32, U32, U32, U32, U32
+) -> B3State
+b3_round_reg(
+  (v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15),
+  m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
+) -> (
+  # Column 0
+  a0 = v0 + v4 + m0
+  d0 = rotr16(v12 ^ a0)
+  c0 = v8 + d0
+  b0 = rotr12(v4 ^ c0)
+  a0 = a0 + b0 + m1
+  d0 = rotr8(d0 ^ a0)
+  c0 = c0 + d0
+  b0 = rotr7(b0 ^ c0)
+  # Column 1
+  a1 = v1 + v5 + m2
+  d1 = rotr16(v13 ^ a1)
+  c1 = v9 + d1
+  b1 = rotr12(v5 ^ c1)
+  a1 = a1 + b1 + m3
+  d1 = rotr8(d1 ^ a1)
+  c1 = c1 + d1
+  b1 = rotr7(b1 ^ c1)
+  # Column 2
+  a2 = v2 + v6 + m4
+  d2 = rotr16(v14 ^ a2)
+  c2 = v10 + d2
+  b2 = rotr12(v6 ^ c2)
+  a2 = a2 + b2 + m5
+  d2 = rotr8(d2 ^ a2)
+  c2 = c2 + d2
+  b2 = rotr7(b2 ^ c2)
+  # Column 3
+  a3 = v3 + v7 + m6
+  d3 = rotr16(v15 ^ a3)
+  c3 = v11 + d3
+  b3 = rotr12(v7 ^ c3)
+  a3 = a3 + b3 + m7
+  d3 = rotr8(d3 ^ a3)
+  c3 = c3 + d3
+  b3 = rotr7(b3 ^ c3)
+  # Diag 0: (a0, b1, c2, d3)
+  a0 = a0 + b1 + m8
+  d3 = rotr16(d3 ^ a0)
+  c2 = c2 + d3
+  b1 = rotr12(b1 ^ c2)
+  a0 = a0 + b1 + m9
+  d3 = rotr8(d3 ^ a0)
+  c2 = c2 + d3
+  b1 = rotr7(b1 ^ c2)
+  # Diag 1: (a1, b2, c3, d0)
+  a1 = a1 + b2 + m10
+  d0 = rotr16(d0 ^ a1)
+  c3 = c3 + d0
+  b2 = rotr12(b2 ^ c3)
+  a1 = a1 + b2 + m11
+  d0 = rotr8(d0 ^ a1)
+  c3 = c3 + d0
+  b2 = rotr7(b2 ^ c3)
+  # Diag 2: (a2, b3, c0, d1)
+  a2 = a2 + b3 + m12
+  d1 = rotr16(d1 ^ a2)
+  c0 = c0 + d1
+  b3 = rotr12(b3 ^ c0)
+  a2 = a2 + b3 + m13
+  d1 = rotr8(d1 ^ a2)
+  c0 = c0 + d1
+  b3 = rotr7(b3 ^ c0)
+  # Diag 3: (a3, b0, c1, d2)
+  a3 = a3 + b0 + m14
+  d2 = rotr16(d2 ^ a3)
+  c1 = c1 + d2
+  b0 = rotr12(b0 ^ c1)
+  a3 = a3 + b0 + m15
+  d2 = rotr8(d2 ^ a3)
+  c1 = c1 + d2
+  b0 = rotr7(b0 ^ c1)
+
+  (a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3)
+)
+
+b3_compress_opt : (B3CV, List(U32), Nat, U32, U32) -> B3CV
+b3_compress_opt((c0, c1, c2, c3, c4, c5, c6, c7), m, off, counter_lo, flags) -> (
+  w0 = m.get(off).ok_or(0)
+  w1 = m.get(off + 1).ok_or(0)
+  w2 = m.get(off + 2).ok_or(0)
+  w3 = m.get(off + 3).ok_or(0)
+  w4 = m.get(off + 4).ok_or(0)
+  w5 = m.get(off + 5).ok_or(0)
+  w6 = m.get(off + 6).ok_or(0)
+  w7 = m.get(off + 7).ok_or(0)
+  w8 = m.get(off + 8).ok_or(0)
+  w9 = m.get(off + 9).ok_or(0)
+  w10 = m.get(off + 10).ok_or(0)
+  w11 = m.get(off + 11).ok_or(0)
+  w12 = m.get(off + 12).ok_or(0)
+  w13 = m.get(off + 13).ok_or(0)
+  w14 = m.get(off + 14).ok_or(0)
+  w15 = m.get(off + 15).ok_or(0)
+
+  s0 = (c0, c1, c2, c3, c4, c5, c6, c7, 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, counter_lo, 0, 64, flags)
+  s1 = b3_round_reg(s0, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15)
+  s2 = b3_round_reg(s1, w2, w6, w3, w10, w7, w0, w4, w13, w1, w11, w12, w5, w9, w14, w15, w8)
+  s3 = b3_round_reg(s2, w3, w4, w10, w12, w13, w2, w7, w14, w6, w5, w9, w0, w11, w15, w8, w1)
+  s4 = b3_round_reg(s3, w10, w7, w12, w9, w14, w3, w13, w15, w4, w0, w11, w2, w5, w8, w1, w6)
+  s5 = b3_round_reg(s4, w12, w13, w9, w11, w15, w10, w14, w8, w7, w2, w5, w3, w0, w1, w6, w4)
+  s6 = b3_round_reg(s5, w9, w14, w11, w5, w8, w12, w15, w1, w13, w3, w0, w10, w2, w6, w4, w7)
+  (v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15) =
+    b3_round_reg(s6, w11, w15, w5, w0, w1, w9, w8, w6, w14, w10, w2, w12, w3, w4, w7, w13)
+  (v0 ^ v8, v1 ^ v9, v2 ^ v10, v3 ^ v11, v4 ^ v12, v5 ^ v13, v6 ^ v14, v7 ^ v15)
+)
+
+b3_opt_blocks : (List(U32), Nat, Nat, U32, B3CV) -> B3CV
+b3_opt_blocks(_, _, b, _, cv) if b >= 15 then cv
+b3_opt_blocks(msg_w, cbase, b, c_lo, cv) ->
+  b3_opt_blocks(msg_w, cbase, b + 1, c_lo, b3_compress_opt(cv, msg_w, cbase + (b << 4), c_lo, 0))
+
+b3_opt_chunks : (List(U32), List(U32), Nat, Nat) -> List(U32)
+b3_opt_chunks(_, cvs, c, n) if c >= n then cvs
+b3_opt_chunks(msg_w, cvs, c, n) -> (
+  cbase = c << 8
+  c_lo = U32.wrap(c)
+  iv_t = (0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19)
+  cv0 = b3_compress_opt(iv_t, msg_w, cbase, c_lo, b3_chunk_start)
+  cv1 = b3_opt_blocks(msg_w, cbase, 1, c_lo, cv0)
+  (r0, r1, r2, r3, r4, r5, r6, r7) = b3_compress_opt(cv1, msg_w, cbase + 240, c_lo, b3_chunk_end)
+  dst = c << 3
+  cvs1 = cvs
+    .set(dst, r0).set(dst + 1, r1).set(dst + 2, r2).set(dst + 3, r3)
+    .set(dst + 4, r4).set(dst + 5, r5).set(dst + 6, r6).set(dst + 7, r7)
+  b3_opt_chunks(msg_w, cvs1, c + 1, n)
+)
+
+b3_opt_merge_level : (List(U32), Nat, Nat, U32) -> List(U32)
+b3_opt_merge_level(cvs, i, half, _) if i >= half then cvs
+b3_opt_merge_level(cvs, i, half, flags) -> (
+  iv_t = (0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19)
+  (r0, r1, r2, r3, r4, r5, r6, r7) = b3_compress_opt(iv_t, cvs, i << 4, 0, flags)
+  dst = i << 3
+  cvs1 = cvs
+    .set(dst, r0).set(dst + 1, r1).set(dst + 2, r2).set(dst + 3, r3)
+    .set(dst + 4, r4).set(dst + 5, r5).set(dst + 6, r6).set(dst + 7, r7)
+  b3_opt_merge_level(cvs1, i + 1, half, flags)
+)
+
+b3_opt_tree : (List(U32), Nat) -> List(U32)
+b3_opt_tree(cvs, count) if count <= 1 then cvs
+b3_opt_tree(cvs, count) -> (
+  half = count >> 1
+  flags = if half == 1 then b3_parent | b3_root else b3_parent
+  b3_opt_tree(b3_opt_merge_level(cvs, 0, half, flags), half)
+)
+
+bench_blake3_optimized : (List(U32), U64) -> U64
+bench_blake3_optimized(msg_w, seed) -> (
+  n = seed_u32(256, seed).to_nat()
+  cvs0 = List.repeat(U32.zero, n << 3)
+  cvs1 = b3_opt_chunks(msg_w, cvs0, 0, n)
+  root_cvs = b3_opt_tree(cvs1, n)
+  b3_digest_checksum(root_cvs)
+)
+
+# ============================================================================
+# 2. Bedcov (cgranges augmented implicit interval tree, 32768 intervals + 32768 queries)
+# ============================================================================
+
+bed_n : Nat
+bed_n = 32768
+
+bed_q : Nat
+bed_q = 32768
+
+BedInterval = {start: U32, end: U32, max: U32}
+
+bed_none : BedInterval
+bed_none = {start: 0, end: 0, max: 0}
+
+at_iv : (List(BedInterval), Nat) -> BedInterval
+at_iv(a, i) -> a.get(i).ok_or(bed_none)
+
+bed_init_idx : (Nat, U64, U32, List(BedInterval), List(U32), List(U32)) -> (U64, List(BedInterval), List(U32), List(U32))
+bed_init_idx(i, s, _, ivs, starts, ends) if i >= bed_n then (s, ivs, starts, ends)
+bed_init_idx(i, s, cur, ivs, starts, ends) -> (
+  s1 = splitmix64_step(s)
+  r0 = splitmix64_mix(s1)
+  s2 = splitmix64_step(s1)
+  r1 = splitmix64_mix(s2)
+  cur1 = cur + U32.wrap((r0 >> 52).to_nat())
+  len = U32.wrap((r1 >> 50).to_nat()) + 1
+  end1 = cur1 + len
+  bed_init_idx(i + 1, s2, cur1, ivs.append({start: cur1, end: end1, max: 0}), starts.append(cur1), ends.append(end1))
+)
+
+bed_init_qry : (Nat, U64, List(U32), List(U32)) -> (List(U32), List(U32))
+bed_init_qry(j, _, qs, qe) if j >= bed_q then (qs, qe)
+bed_init_qry(j, s, qs, qe) -> (
+  s1 = splitmix64_step(s)
+  r0 = splitmix64_mix(s1)
+  s2 = splitmix64_step(s1)
+  r1 = splitmix64_mix(s2)
+  st = U32.wrap((r0 >> 38).to_nat())
+  len = U32.wrap((r1 >> 50).to_nat()) + 1
+  bed_init_qry(j + 1, s2, qs.append(st), qe.append(st + len))
+)
+
+# --- Idiomatic Bedcov: AoS tree build + hits list query + coverage merge ---
+
+bed_idiom_leaves : (List(BedInterval), Nat, Nat, U32) -> (List(BedInterval), Nat, U32)
+bed_idiom_leaves(a, i, last_i, last) if i >= bed_n then (a, last_i, last)
+bed_idiom_leaves(a, i, _, _) -> (
+  iv = at_iv(a, i)
+  bed_idiom_leaves(a.set(i, {start: iv.start, end: iv.end, max: iv.end}), i + 2, i, iv.end)
+)
+
+bed_idiom_level_nodes : (List(BedInterval), Nat, Nat, Nat, U32) -> List(BedInterval)
+bed_idiom_level_nodes(a, i, _, _, _) if i >= bed_n then a
+bed_idiom_level_nodes(a, i, half, step, last) -> (
+  iv = at_iv(a, i)
+  lm = at_iv(a, i - half).max
+  rm = if i + half < bed_n then at_iv(a, i + half).max else last
+  m0 = if iv.end > lm then iv.end else lm
+  m = if rm > m0 then rm else m0
+  bed_idiom_level_nodes(a.set(i, {start: iv.start, end: iv.end, max: m}), i + step, half, step, last)
+)
+
+bed_idiom_levels : (List(BedInterval), Nat, Nat, U32) -> (List(BedInterval), Nat)
+bed_idiom_levels(a, k, _, _) if (1 << k) > bed_n then (a, k - 1)
+bed_idiom_levels(a, k, last_i, last) -> (
+  half = 1 << (k - 1)
+  a1 = bed_idiom_level_nodes(a, (half << 1) - 1, half, half << 2, last)
+  last_i1 = if ((last_i >> k) & 1) != 0 then last_i - half else last_i + half
+  last1 = if last_i1 < bed_n then (
+    v = at_iv(a1, last_i1).max
+    if v > last then v else last
+  ) else last
+  bed_idiom_levels(a1, k + 1, last_i1, last1)
+)
+
+bed_idiom_scan : (List(BedInterval), Nat, Nat, U32, U32, List(BedInterval)) -> List(BedInterval)
+bed_idiom_scan(_, i, past, _, _, hits) if i >= past then hits
+bed_idiom_scan(a, i, past, qs, qe, hits) -> (
+  iv = at_iv(a, i)
+  if iv.start >= qe return hits
+  hits1 = if qs < iv.end then hits.append(iv) else hits
+  bed_idiom_scan(a, i + 1, past, qs, qe, hits1)
+)
+
+bed_idiom_query : (List(BedInterval), Nat, Nat, U32, U32, List(BedInterval)) -> List(BedInterval)
+bed_idiom_query(a, x, k, qs, qe, hits) if k <= 3 then (
+  first = (x >> k) << k
+  past0 = first + (2 << k) - 1
+  past = if past0 > bed_n then bed_n else past0
+  bed_idiom_scan(a, first, past, qs, qe, hits)
+)
+bed_idiom_query(a, x, k, qs, qe, hits) -> (
+  half = 1 << (k - 1)
+  left = x - half
+  hits1 = if left >= bed_n | at_iv(a, left).max > qs then bed_idiom_query(a, left, k - 1, qs, qe, hits) else hits
+  if x >= bed_n return hits1
+  iv = at_iv(a, x)
+  if iv.start >= qe return hits1
+  hits2 = if qs < iv.end then hits1.append(iv) else hits1
+  bed_idiom_query(a, x + half, k - 1, qs, qe, hits2)
+)
+
+bed_idiom_cov : (List(BedInterval), Nat, Nat, U32, U32, U32, U32, U64) -> U64
+bed_idiom_cov(_, i, n, _, _, from, to, cov) if i >= n then cov + U64.of_u32(to - from)
+bed_idiom_cov(hits, i, n, qs, qe, from, to, cov) -> (
+  h = at_iv(hits, i)
+  s = if h.start > qs then h.start else qs
+  e = if h.end < qe then h.end else qe
+  if s > to then
+    bed_idiom_cov(hits, i + 1, n, qs, qe, s, e, cov + U64.of_u32(to - from))
+  else (
+    to1 = if e > to then e else to
+    bed_idiom_cov(hits, i + 1, n, qs, qe, from, to1, cov)
+  )
+)
+
+bed_idiom_queries : (List(BedInterval), Nat, Nat, List(U32), List(U32), Nat, Nat, U64, U64) -> U64
+bed_idiom_queries(_, _, _, _, _, j, nq, ov, cov) if j >= nq then (ov * 0x9e3779b97f4a7c15) ^ cov
+bed_idiom_queries(a, root_x, root_k, qstart, qend, j, nq, ov, cov) -> (
+  qs = at_u32(qstart, j)
+  qe = at_u32(qend, j)
+  hits = bed_idiom_query(a, root_x, root_k, qs, qe, [])
+  nh = hits.len()
+  cov1 = if nh > 0 then (
+    h0 = at_iv(hits, 0)
+    from0 = if h0.start > qs then h0.start else qs
+    to0 = if h0.end < qe then h0.end else qe
+    bed_idiom_cov(hits, 1, nh, qs, qe, from0, to0, cov)
+  ) else cov
+  bed_idiom_queries(a, root_x, root_k, qstart, qend, j + 1, nq, ov + U64.wrap(nh), cov1)
+)
+
+bed_copy_ivs : (List(BedInterval), List(BedInterval), Nat) -> List(BedInterval)
+bed_copy_ivs(_, dst, i) if i >= bed_n then dst
+bed_copy_ivs(src, dst, i) -> bed_copy_ivs(src, dst.set(i, at_iv(src, i)), i + 1)
+
+bench_bedcov_idiomatic : (List(BedInterval), List(U32), List(U32), U64) -> U64
+bench_bedcov_idiomatic(init_iv, qstart, qend, seed) -> (
+  nq = seed_u32(32768, seed).to_nat()
+  a0 = bed_copy_ivs(init_iv, List.repeat(bed_none, bed_n), 0)
+  (a1, last_i, last) = bed_idiom_leaves(a0, 0, 0, 0)
+  (a2, root_k) = bed_idiom_levels(a1, 1, last_i, last)
+  root_x = (1 << root_k) - 1
+  bed_idiom_queries(a2, root_x, root_k, qstart, qend, 0, nq, 0, 0)
+)
+
+# --- Optimized Bedcov: SoA maxes + zero-alloc fused in-order coverage accumulation ---
+
+bed_opt_leaves : (List(U32), List(U32), Nat, Nat, U32) -> (List(U32), Nat, U32)
+bed_opt_leaves(_, maxes, i, last_i, last) if i >= bed_n then (maxes, last_i, last)
+bed_opt_leaves(ends, maxes, i, _, _) -> (
+  e = ends.get(i).ok_or(0)
+  bed_opt_leaves(ends, maxes.set(i, e), i + 2, i, e)
+)
+
+bed_opt_level_nodes : (List(U32), List(U32), Nat, Nat, Nat, U32) -> List(U32)
+bed_opt_level_nodes(_, maxes, i, _, _, _) if i >= bed_n then maxes
+bed_opt_level_nodes(ends, maxes, i, half, step, last) -> (
+  e = ends.get(i).ok_or(0)
+  lm = maxes.get(i - half).ok_or(0)
+  rm = if i + half < bed_n then maxes.get(i + half).ok_or(0) else last
+  m0 = if e > lm then e else lm
+  m = if rm > m0 then rm else m0
+  bed_opt_level_nodes(ends, maxes.set(i, m), i + step, half, step, last)
+)
+
+bed_opt_levels : (List(U32), List(U32), Nat, Nat, U32) -> (List(U32), Nat)
+bed_opt_levels(_, maxes, k, _, _) if (1 << k) > bed_n then (maxes, k - 1)
+bed_opt_levels(ends, maxes, k, last_i, last) -> (
+  half = 1 << (k - 1)
+  maxes1 = bed_opt_level_nodes(ends, maxes, (half << 1) - 1, half, half << 2, last)
+  last_i1 = if ((last_i >> k) & 1) != 0 then last_i - half else last_i + half
+  last1 = if last_i1 < bed_n then (
+    v = maxes1.get(last_i1).ok_or(0)
+    if v > last then v else last
+  ) else last
+  bed_opt_levels(ends, maxes1, k + 1, last_i1, last1)
+)
+
+# Fused accumulator: (ov: U64, cov: U64, has_run: U32, from: U32, to: U32)
+BedAcc = (U64, U64, U32, U32, U32)
+
+bed_opt_scan : (List(U32), List(U32), Nat, Nat, U32, U32, U64, U64, U32, U32, U32) -> BedAcc
+bed_opt_scan(_, _, i, past, _, _, ov, cov, hr, from, to) if i >= past then (ov, cov, hr, from, to)
+bed_opt_scan(starts, ends, i, past, qs, qe, ov, cov, hr, from, to) -> (
+  si = starts.get(i).ok_or(0)
+  if si >= qe return (ov, cov, hr, from, to)
+  ei = ends.get(i).ok_or(0)
+  if qs < ei then (
+    s = if si > qs then si else qs
+    e = if ei < qe then ei else qe
+    if hr == 0 then
+      bed_opt_scan(starts, ends, i + 1, past, qs, qe, ov + 1, cov, 1, s, e)
+    if s > to then
+      bed_opt_scan(starts, ends, i + 1, past, qs, qe, ov + 1, cov + U64.of_u32(to - from), 1, s, e)
+    else (
+      to1 = if e > to then e else to
+      bed_opt_scan(starts, ends, i + 1, past, qs, qe, ov + 1, cov, 1, from, to1)
+    )
+  ) else (
+    bed_opt_scan(starts, ends, i + 1, past, qs, qe, ov, cov, hr, from, to)
+  )
+)
+
+bed_opt_query : (List(U32), List(U32), List(U32), Nat, Nat, U32, U32, U64, U64, U32, U32, U32) -> BedAcc
+bed_opt_query(starts, ends, _, x, k, qs, qe, ov, cov, hr, from, to) if k <= 3 then (
+  first = (x >> k) << k
+  past0 = first + (2 << k) - 1
+  past = if past0 > bed_n then bed_n else past0
+  bed_opt_scan(starts, ends, first, past, qs, qe, ov, cov, hr, from, to)
+)
+bed_opt_query(starts, ends, maxes, x, k, qs, qe, ov, cov, hr, from, to) -> (
+  half = 1 << (k - 1)
+  left = x - half
+  (ov1, cov1, hr1, from1, to1) =
+    if left >= bed_n | maxes.get(left).ok_or(0) > qs then
+      bed_opt_query(starts, ends, maxes, left, k - 1, qs, qe, ov, cov, hr, from, to)
+    else (ov, cov, hr, from, to)
+  if x >= bed_n return (ov1, cov1, hr1, from1, to1)
+  si = starts.get(x).ok_or(0)
+  if si >= qe return (ov1, cov1, hr1, from1, to1)
+  ei = ends.get(x).ok_or(0)
+  (ov2, cov2, hr2, from2, to2) = if qs < ei then (
+    s = if si > qs then si else qs
+    e = if ei < qe then ei else qe
+    if hr1 == 0 then (ov1 + 1, cov1, 1, s, e)
+    if s > to1 then (ov1 + 1, cov1 + U64.of_u32(to1 - from1), 1, s, e)
+    else (ov1 + 1, cov1, 1, from1, if e > to1 then e else to1)
+  ) else (ov1, cov1, hr1, from1, to1)
+  right = x + half
+  if right >= bed_n | maxes.get(right).ok_or(0) > qs then
+    bed_opt_query(starts, ends, maxes, right, k - 1, qs, qe, ov2, cov2, hr2, from2, to2)
+  else (ov2, cov2, hr2, from2, to2)
+)
+
+bed_opt_queries : (List(U32), List(U32), List(U32), Nat, Nat, List(U32), List(U32), Nat, Nat, U64, U64) -> U64
+bed_opt_queries(_, _, _, _, _, _, _, j, nq, ov, cov) if j >= nq then (ov * 0x9e3779b97f4a7c15) ^ cov
+bed_opt_queries(starts, ends, maxes, root_x, root_k, qstart, qend, j, nq, ov, cov) -> (
+  qs = qstart.get(j).ok_or(0)
+  qe = qend.get(j).ok_or(0)
+  (ov1, cov1, hr, from, to) = bed_opt_query(starts, ends, maxes, root_x, root_k, qs, qe, ov, cov, 0, 0, 0)
+  cov2 = if hr != 0 then cov1 + U64.of_u32(to - from) else cov1
+  bed_opt_queries(starts, ends, maxes, root_x, root_k, qstart, qend, j + 1, nq, ov1, cov2)
+)
+
+bench_bedcov_optimized : (List(U32), List(U32), List(U32), List(U32), U64) -> U64
+bench_bedcov_optimized(starts, ends, qstart, qend, seed) -> (
+  nq = seed_u32(32768, seed).to_nat()
+  maxes0 = List.repeat(U32.zero, bed_n)
+  (maxes1, last_i, last) = bed_opt_leaves(ends, maxes0, 0, 0, 0)
+  (maxes2, root_k) = bed_opt_levels(ends, maxes1, 1, last_i, last)
+  root_x = (1 << root_k) - 1
+  bed_opt_queries(starts, ends, maxes2, root_x, root_k, qstart, qend, 0, nq, 0, 0)
+)
+
+# ============================================================================
+# 3. Gorilla Time-Series Compression (65536 (timestamp, f64) points)
+# ============================================================================
+
+gorilla_n : Nat
+gorilla_n = 65536
+
+gorilla_words : Nat
+gorilla_words = 131080
+
+gor_init_loop : (Nat, U64, U64, Int, List(U64), List(U64)) -> (List(U64), List(U64))
+gor_init_loop(i, _, _, _, ts, vs) if i >= gorilla_n then (ts, vs)
+gor_init_loop(i, seed, t, eighths, ts, vs) -> (
+  s1 = splitmix64_step(seed)
+  r = splitmix64_mix(s1)
+  rmod = r & 15
+  t1 = t + (if rmod < 12 then 60 if rmod < 15 then 40 + ((r >> 4) % 41) else 60 + ((r >> 4) % 4000))
+  s2 = splitmix64_step(s1)
+  sv = splitmix64_mix(s2)
+  e1 = if (sv & 3) != 0 then eighths + ((sv >> 2) % 33).to_int() - 16 else eighths
+  vb = (F64.round_of_int(e1) * 0.125).to_bits()
+  gor_init_loop(i + 1, s2, t1, e1, ts.append(t1), vs.append(vb))
+)
+
+# --- Idiomatic Gorilla: bit-array writer + bit-array reader + round-trip check ---
+
+gor_put : (List(U64), Nat, U64, Nat) -> (List(U64), Nat)
+gor_put(words, length, value, width) -> (
+  offset = length & 63
+  free_b = 64 - offset
+  wi = length >> 6
+  w0 = if offset == 0 then U64.zero else at_u64(words, wi)
+  if width <= free_b then
+    (words.set(wi, w0 | (value << (free_b - width))), length + width)
+  else (
+    rest = width - free_b
+    words1 = words.set(wi, w0 | (value >> rest)).set(wi + 1, value << (64 - rest))
+    (words1, length + width)
+  )
+)
+
+gor_put_delta : (List(U64), Nat, U64) -> (List(U64), Nat)
+gor_put_delta(words, length, d) if d == 0 then gor_put(words, length, 0, 1)
+gor_put_delta(words, length, d) if d + 63 < 128 then (
+  (w1, l1) = gor_put(words, length, 2, 2)
+  gor_put(w1, l1, d & 0x7f, 7)
+)
+gor_put_delta(words, length, d) if d + 255 < 512 then (
+  (w1, l1) = gor_put(words, length, 6, 3)
+  gor_put(w1, l1, d & 0x1ff, 9)
+)
+gor_put_delta(words, length, d) if d + 2047 < 4096 then (
+  (w1, l1) = gor_put(words, length, 14, 4)
+  gor_put(w1, l1, d & 0xfff, 12)
+)
+gor_put_delta(words, length, d) -> (
+  (w1, l1) = gor_put(words, length, 15, 4)
+  gor_put(w1, l1, d & 0xffffffff, 32)
+)
+
+gor_idiom_enc : (List(U64), List(U64), List(U64), Nat, Nat, Nat, U64, U64, U64, Nat, Nat) -> (List(U64), Nat)
+gor_idiom_enc(_, _, words, length, i, n, _, _, _, _, _) if i >= n then (words, length)
+gor_idiom_enc(times, vbits, words, length, i, n, prev_t, prev_v, prev_d, wl, wt) -> (
+  cur_t = at_u64(times, i)
+  next_d = cur_t - prev_t
+  (w1, l1) = gor_put_delta(words, length, next_d - prev_d)
+  cur_v = at_u64(vbits, i)
+  x = cur_v ^ prev_v
+  if x == 0 then (
+    (w2, l2) = gor_put(w1, l1, 0, 1)
+    gor_idiom_enc(times, vbits, w2, l2, i + 1, n, cur_t, cur_v, next_d, wl, wt)
+  ) else (
+    lead0 = x.leading_zeros()
+    lead = if lead0 > 31 then 31 else lead0
+    trail = x.trailing_zeros()
+    (w2, l2, wl1, wt1) = if lead >= wl & trail >= wt then (
+      (wa, la) = gor_put(w1, l1, 2, 2)
+      (wa, la, wl, wt)
+    ) else (
+      (wa, la) = gor_put(w1, l1, 3, 2)
+      (wb, lb) = gor_put(wa, la, U64.wrap(lead), 5)
+      (wc, lc) = gor_put(wb, lb, U64.wrap((64 - lead - trail) & 63), 6)
+      (wc, lc, lead, trail)
+    )
+    (w3, l3) = gor_put(w2, l2, x >> wt1, 64 - wl1 - wt1)
+    gor_idiom_enc(times, vbits, w3, l3, i + 1, n, cur_t, cur_v, next_d, wl1, wt1)
+  )
+)
+
+gor_get : (List(U64), Nat, Nat) -> U64
+gor_get(words, pos, width) -> (
+  offset = pos & 63
+  free_b = 64 - offset
+  wi = pos >> 6
+  w0 = at_u64(words, wi) << offset
+  if width <= free_b return w0 >> (64 - width)
+  rest = width - free_b
+  ((w0 >> offset) << rest) | (at_u64(words, wi + 1) >> (64 - rest))
+)
+
+gor_get_signed : (List(U64), Nat, Nat) -> U64
+gor_get_signed(words, pos, width) -> (
+  f = gor_get(words, pos, width)
+  if f > (U64.wrap(1) << (width - 1)) then f - (U64.wrap(1) << width) else f
+)
+
+gor_get_delta : (List(U64), Nat) -> (U64, Nat)
+gor_get_delta(words, pos) if gor_get(words, pos, 1) == 0 then (0, pos + 1)
+gor_get_delta(words, pos) if gor_get(words, pos + 1, 1) == 0 then (gor_get_signed(words, pos + 2, 7), pos + 9)
+gor_get_delta(words, pos) if gor_get(words, pos + 2, 1) == 0 then (gor_get_signed(words, pos + 3, 9), pos + 12)
+gor_get_delta(words, pos) if gor_get(words, pos + 3, 1) == 0 then (gor_get_signed(words, pos + 4, 12), pos + 16)
+gor_get_delta(words, pos) -> (gor_get_signed(words, pos + 4, 32), pos + 36)
+
+gor_idiom_dec : (List(U64), List(U64), List(U64), Nat, Nat, Nat, U64, U64, U64, Nat, Nat, U64, Bool) -> (U64, Bool)
+gor_idiom_dec(_, _, _, _, i, n, _, _, _, _, _, chk, ok) if i >= n then (chk, ok)
+gor_idiom_dec(times, vbits, words, pos, i, n, rt, rv, delta, wl, wt, chk, ok) -> (
+  (dod, pos1) = gor_get_delta(words, pos)
+  delta1 = delta + dod
+  rt1 = rt + delta1
+  (rv1, pos2, wl1, wt1) = if gor_get(words, pos1, 1) == 0 then (rv, pos1 + 1, wl, wt)
+    if gor_get(words, pos1 + 1, 1) == 0 then (
+      mw = 64 - wl - wt
+      (rv ^ (gor_get(words, pos1 + 2, mw) << wt), pos1 + 2 + mw, wl, wt)
+    ) else (
+      nl = gor_get(words, pos1 + 2, 5).to_nat()
+      len0 = gor_get(words, pos1 + 7, 6).to_nat()
+      len = if len0 == 0 then 64 else len0
+      nt = 64 - nl - len
+      (rv ^ (gor_get(words, pos1 + 13, len) << nt), pos1 + 13 + len, nl, nt)
+    )
+  ok1 = ok & (rt1 == at_u64(times, i)) & (rv1 == at_u64(vbits, i))
+  gor_idiom_dec(times, vbits, words, pos2, i + 1, n, rt1, rv1, delta1, wl1, wt1, chk + (rt1 ^ rv1), ok1)
+)
+
+bench_gorilla_idiomatic : (List(U64), List(U64), U64) -> U64
+bench_gorilla_idiomatic(times, vbits, seed) -> (
+  n = seed_u32(65536, seed).to_nat()
+  words0 = List.repeat(U64.zero, gorilla_words)
+  t0 = at_u64(times, 0)
+  v0 = at_u64(vbits, 0)
+  (w1, l1) = gor_put(words0, 0, t0, 64)
+  (w2, l2) = gor_put(w1, l1, v0, 64)
+  (words, bit_len) = gor_idiom_enc(times, vbits, w2, l2, 1, n, t0, v0, 0, 64, 64)
+  rt0 = gor_get(words, 0, 64)
+  rv0 = gor_get(words, 64, 64)
+  ok0 = (rt0 == t0) & (rv0 == v0)
+  (chk, ok) = gor_idiom_dec(times, vbits, words, 128, 1, n, rt0, rv0, 0, 0, 0, rt0 ^ rv0, ok0)
+  if ok then chk ^ (U64.wrap(bit_len) * 0x9e3779b97f4a7c15) else 0
+)
+
+# --- Optimized Gorilla: 64-bit register bit-buffer writer/reader + hardware clz/ctz ---
+
+gor_wput : (List(U64), Nat, U64, Nat, U64, Nat) -> (List(U64), Nat, U64, Nat)
+gor_wput(words, wi, wbuf, wfree, v, width) -> (
+  if width < wfree then (
+    fb = wfree - width
+    (words, wi, wbuf | (v << fb), fb)
+  ) if width == wfree then (
+    (words.set(wi, wbuf | v), wi + 1, 0, 64)
+  ) else (
+    rem = width - wfree
+    fb = 64 - rem
+    (words.set(wi, wbuf | (v >> rem)), wi + 1, v << fb, fb)
+  )
+)
+
+gor_opt_enc : (List(U64), List(U64), List(U64), Nat, U64, Nat, Nat, Nat, U64, U64, U64, Nat, Nat) -> (List(U64), U64)
+gor_opt_enc(_, _, words, wi, wbuf, wfree, i, n, _, _, _, _, _) if i >= n then (
+  bit_len = U64.wrap(wi) * 64 + U64.wrap(64 - wfree)
+  words1 = if wfree < 64 then words.set(wi, wbuf).set(wi + 1, 0).set(wi + 2, 0)
+           else words.set(wi, 0).set(wi + 1, 0)
+  (words1, bit_len)
+)
+gor_opt_enc(times, vbits, words, wi, wbuf, wfree, i, n, prev_t, prev_v, prev_d, wl, wt) -> (
+  cur_t = times.get(i).ok_or(0)
+  next_d = cur_t - prev_t
+  d = next_d - prev_d
+  (w1, wi1, wb1, wf1) =
+    if d == 0 then (
+      if wfree > 1 then (words, wi, wbuf, wfree - 1)
+      else (words.set(wi, wbuf), wi + 1, 0, 64)
+    ) if d + 63 < 128 then
+      gor_wput(words, wi, wbuf, wfree, (2 << 7) | (d & 0x7f), 9)
+    if d + 255 < 512 then
+      gor_wput(words, wi, wbuf, wfree, (6 << 9) | (d & 0x1ff), 12)
+    if d + 2047 < 4096 then
+      gor_wput(words, wi, wbuf, wfree, (14 << 12) | (d & 0xfff), 16)
+    else
+      gor_wput(words, wi, wbuf, wfree, (15 << 32) | (d & 0xffffffff), 36)
+
+  cur_v = vbits.get(i).ok_or(0)
+  x = cur_v ^ prev_v
+  if x == 0 then (
+    if wf1 > 1 then
+      gor_opt_enc(times, vbits, w1, wi1, wb1, wf1 - 1, i + 1, n, cur_t, cur_v, next_d, wl, wt)
+    else
+      gor_opt_enc(times, vbits, w1.set(wi1, wb1), wi1 + 1, 0, 64, i + 1, n, cur_t, cur_v, next_d, wl, wt)
+  ) else (
+    lead0 = x.leading_zeros()
+    lead = if lead0 > 31 then 31 else lead0
+    trail = x.trailing_zeros()
+    (w2, wi2, wb2, wf2, wl1, wt1) =
+      if lead >= wl & trail >= wt then (
+        (wa, wia, wba, wfa) = gor_wput(w1, wi1, wb1, wf1, 2, 2)
+        (wa, wia, wba, wfa, wl, wt)
+      ) else (
+        mlen = (64 - lead - trail) & 63
+        hdr = (3 << 11) | (U64.wrap(lead) << 6) | U64.wrap(mlen)
+        (wa, wia, wba, wfa) = gor_wput(w1, wi1, wb1, wf1, hdr, 13)
+        (wa, wia, wba, wfa, lead, trail)
+      )
+    (w3, wi3, wb3, wf3) = gor_wput(w2, wi2, wb2, wf2, x >> wt1, 64 - wl1 - wt1)
+    gor_opt_enc(times, vbits, w3, wi3, wb3, wf3, i + 1, n, cur_t, cur_v, next_d, wl1, wt1)
+  )
+)
+
+gor_rget : (List(U64), Nat, U64, Nat, Nat) -> (U64, Nat, U64, Nat)
+gor_rget(words, ri, rbuf, ravail, width) -> (
+  if width < ravail then
+    (rbuf >> (64 - width), ri, rbuf << width, ravail - width)
+  if width == ravail then
+    (rbuf >> (64 - width), ri + 1, words.get(ri).ok_or(0), 64)
+  else (
+    rem = width - ravail
+    hi = rbuf >> (64 - width)
+    nw = words.get(ri).ok_or(0)
+    (hi | (nw >> (64 - rem)), ri + 1, nw << rem, 64 - rem)
+  )
+)
+
+gor_opt_dec : (List(U64), List(U64), List(U64), Nat, U64, Nat, Nat, Nat, U64, U64, U64, Nat, Nat, U64, Bool) -> (U64, Bool)
+gor_opt_dec(_, _, _, _, _, _, i, n, _, _, _, _, _, chk, ok) if i >= n then (chk, ok)
+gor_opt_dec(times, vbits, words, ri, rbuf, ravail, i, n, rt, rv, delta, wl, wt, chk, ok) -> (
+  (b0, ri1, rb1, ra1) = gor_rget(words, ri, rbuf, ravail, 1)
+  (delta1, ri2, rb2, ra2) =
+    if b0 == 0 then (delta, ri1, rb1, ra1)
+    else (
+      (b1, ria, rba, raa) = gor_rget(words, ri1, rb1, ra1, 1)
+      if b1 == 0 then (
+        (f, rib, rbb, rab) = gor_rget(words, ria, rba, raa, 7)
+        dod = if f > 64 then f - 128 else f
+        (delta + dod, rib, rbb, rab)
+      ) else (
+        (b2, rib, rbb, rab) = gor_rget(words, ria, rba, raa, 1)
+        if b2 == 0 then (
+          (f, ric, rbc, rac) = gor_rget(words, rib, rbb, rab, 9)
+          dod = if f > 256 then f - 512 else f
+          (delta + dod, ric, rbc, rac)
+        ) else (
+          (b3, ric, rbc, rac) = gor_rget(words, rib, rbb, rab, 1)
+          if b3 == 0 then (
+            (f, rid, rbd, rad) = gor_rget(words, ric, rbc, rac, 12)
+            dod = if f > 2048 then f - 4096 else f
+            (delta + dod, rid, rbd, rad)
+          ) else (
+            (f, rid, rbd, rad) = gor_rget(words, ric, rbc, rac, 32)
+            dod = if f > 2147483648 then f - 4294967296 else f
+            (delta + dod, rid, rbd, rad)
+          )
+        )
+      )
+    )
+  rt1 = rt + delta1
+
+  (x0, ri3, rb3, ra3) = gor_rget(words, ri2, rb2, ra2, 1)
+  (rv1, ri4, rb4, ra4, wl1, wt1) =
+    if x0 == 0 then (rv, ri3, rb3, ra3, wl, wt)
+    else (
+      (x1, ria, rba, raa) = gor_rget(words, ri3, rb3, ra3, 1)
+      (nl, nt, rib, rbb, rab) =
+        if x1 == 0 then (wl, wt, ria, rba, raa)
+        else (
+          (hdr, ric, rbc, rac) = gor_rget(words, ria, rba, raa, 11)
+          l = (hdr >> 6).to_nat()
+          ln0 = (hdr & 63).to_nat()
+          ln = if ln0 == 0 then 64 else ln0
+          (l, 64 - l - ln, ric, rbc, rac)
+        )
+      (pay, ric, rbc, rac) = gor_rget(words, rib, rbb, rab, 64 - nl - nt)
+      (rv ^ (pay << nt), ric, rbc, rac, nl, nt)
+    )
+
+  ok1 = ok & (rt1 == times.get(i).ok_or(0)) & (rv1 == vbits.get(i).ok_or(0))
+  gor_opt_dec(times, vbits, words, ri4, rb4, ra4, i + 1, n, rt1, rv1, delta1, wl1, wt1, chk + (rt1 ^ rv1), ok1)
+)
+
+bench_gorilla_optimized : (List(U64), List(U64), U64) -> U64
+bench_gorilla_optimized(times, vbits, seed) -> (
+  n = seed_u32(65536, seed).to_nat()
+  t0 = times.get(0).ok_or(0)
+  v0 = vbits.get(0).ok_or(0)
+  words0 = List.repeat(U64.zero, gorilla_words).set(0, t0).set(1, v0)
+  (words, bit_len) = gor_opt_enc(times, vbits, words0, 2, 0, 64, 1, n, t0, v0, 0, 64, 64)
+  rt0 = words.get(0).ok_or(0)
+  rv0 = words.get(1).ok_or(0)
+  ok0 = (rt0 == t0) & (rv0 == v0)
+  (chk, ok) = gor_opt_dec(times, vbits, words, 3, words.get(2).ok_or(0), 64, 1, n, rt0, rv0, 0, 0, 0, rt0 ^ rv0, ok0)
+  if ok then chk ^ (bit_len * 0x9e3779b97f4a7c15) else 0
+)
+
+# ============================================================================
+# 4. Fannkuch-Redux (N = 8 -> 40,320 permutations)
+# ============================================================================
+
+# --- Idiomatic: single-owned in-place List(Nat) ---
+
+fk_copy : (List(Nat), List(Nat), Nat, Nat) -> List(Nat)
+fk_copy(_, dst, i, n) if i >= n then dst
+fk_copy(src, dst, i, n) -> fk_copy(src, dst.set(i, at_nat(src, i)), i + 1, n)
+
+fk_rev : (List(Nat), Nat, Nat) -> List(Nat)
+fk_rev(p, lo, hi) if lo >= hi then p
+fk_rev(p, lo, hi) -> (
+  a = at_nat(p, lo)
+  b = at_nat(p, hi)
+  fk_rev(p.set(lo, b).set(hi, a), lo + 1, hi - 1)
+)
+
+fk_flips : (List(Nat), U32) -> (List(Nat), U32)
+fk_flips(p, cnt) -> (
+  f = at_nat(p, 0)
+  if f == 0 return (p, cnt)
+  fk_flips(fk_rev(p, 0, f), cnt + 1)
+)
+
+fk_shift : (List(Nat), Nat, Nat) -> List(Nat)
+fk_shift(order, j, i) if j >= i then order
+fk_shift(order, j, i) -> fk_shift(order.set(j, at_nat(order, j + 1)), j + 1, i)
+
+fk_next_perm : (List(Nat), List(Nat), Nat, Nat) -> (List(Nat), List(Nat), Bool)
+fk_next_perm(order, turns, i, n) if i >= n then (order, turns, False)
+fk_next_perm(order, turns, i, n) -> (
+  f = at_nat(order, 0)
+  o1 = fk_shift(order, 0, i).set(i, f)
+  t = at_nat(turns, i) + 1
+  if t <= i return (o1, turns.set(i, t), True)
+  fk_next_perm(o1, turns.set(i, 0), i + 1, n)
+)
+
+fk_idiom_loop : (List(Nat), List(Nat), List(Nat), Nat, U64, U64, U32) -> U64
+fk_idiom_loop(order, turns, perm, n, idx, chk, max_fl) -> (
+  perm1 = fk_copy(order, perm, 0, n)
+  (perm2, fl) = fk_flips(perm1, 0)
+  chk1 = if (idx & 1) == 0 then chk + U64.of_u32(fl) else chk - U64.of_u32(fl)
+  max1 = if fl > max_fl then fl else max_fl
+  (o1, t1, cont) = fk_next_perm(order, turns, 1, n)
+  if cont then fk_idiom_loop(o1, t1, perm2, n, idx + 1, chk1, max1)
+  else (U64.of_u32(max1) << 32) ^ (chk1 & 0xFFFFFFFF)
+)
+
+bench_fannkuch_idiomatic : U64 -> U64
+bench_fannkuch_idiomatic(seed) -> (
+  n = seed_u32(8, seed).to_nat()
+  order = List.range(n)
+  turns = List.repeat(0, n)
+  perm = List.repeat(0, n)
+  fk_idiom_loop(order, turns, perm, n, 0, 0, 0)
+)
+
+# --- Optimized: 64-bit nibble-packed register permutation (ZERO list ops in hot loop!) ---
+
+fk_pack_init : (Nat, Nat, U64) -> U64
+fk_pack_init(i, n, acc) if i >= n then acc
+fk_pack_init(i, n, acc) -> fk_pack_init(i + 1, n, acc | (U64.wrap(i) << (i << 2)))
+
+fk_rev_nibbles : (U64, Nat, Nat) -> U64
+fk_rev_nibbles(p, lo, hi) if lo >= hi then p
+fk_rev_nibbles(p, lo, hi) -> (
+  sl = lo << 2
+  sh = hi << 2
+  a = (p >> sl) & 15
+  b = (p >> sh) & 15
+  diff = a ^ b
+  p1 = p ^ (diff << sl) ^ (diff << sh)
+  fk_rev_nibbles(p1, lo + 1, hi - 1)
+)
+
+fk_pack_flips : (U64, Nat, U32) -> U32
+fk_pack_flips(p, k, cnt) -> (
+  # Fast unrolled prefix flip for k = 1..7 (and fallback loop for k >= 8)
+  p1 = if k == 1 then
+      (p & 0xFFFFFFFFFFFFFF00) | ((p & 15) << 4) | ((p >> 4) & 15)
+    if k == 2 then
+      (p & 0xFFFFFFFFFFFFF0F0) | ((p & 15) << 8) | ((p >> 8) & 15)
+    if k == 3 then
+      (p & 0xFFFFFFFFFFFF0000) | ((p & 15) << 12) | ((p & 0xF0) << 4) | ((p >> 4) & 0xF0) | ((p >> 12) & 15)
+    if k == 4 then
+      (p & 0xFFFFFFFFFFF00F00) | ((p & 15) << 16) | ((p & 0xF0) << 8) | ((p >> 8) & 0xF0) | ((p >> 16) & 15)
+    if k == 5 then
+      (p & 0xFFFFFFFFFF000000)
+        | ((p & 15) << 20) | ((p & 0xF0) << 12) | ((p & 0xF00) << 4)
+        | ((p >> 4) & 0xF00) | ((p >> 12) & 0xF0) | ((p >> 20) & 15)
+    if k == 6 then
+      (p & 0xFFFFFFFFF000F000)
+        | ((p & 15) << 24) | ((p & 0xF0) << 16) | ((p & 0xF00) << 8)
+        | ((p >> 8) & 0xF00) | ((p >> 16) & 0xF0) | ((p >> 24) & 15)
+    if k == 7 then
+      (p & 0xFFFFFFFF00000000)
+        | ((p & 15) << 28) | ((p & 0xF0) << 20) | ((p & 0xF00) << 12) | ((p & 0xF000) << 4)
+        | ((p >> 4) & 0xF000) | ((p >> 12) & 0xF00) | ((p >> 20) & 0xF0) | ((p >> 28) & 15)
+    else
+      fk_rev_nibbles(p, 0, k)
+  k1 = (p1 & 15).to_nat()
+  if k1 == 0 then cnt + 1
+  if ((p1 >> (k1 << 2)) & 15) == 0 then cnt + 2
+  else fk_pack_flips(p1, k1, cnt + 1)
+)
+
+# Rotate first i+1 nibbles left by 1 inside U64, and step nibble-packed turns
+fk_pack_next : (U64, U64, Nat, Nat) -> (U64, U64, Bool)
+fk_pack_next(o, t, i, n) if i >= n then (o, t, False)
+fk_pack_next(o, t, i, n) -> (
+  sh = i << 2
+  mask = (U64.wrap(1) << (sh + 4)) - 1
+  lo = o & mask
+  o1 = (o & (!mask)) | (lo >> 4) | ((lo & 15) << sh)
+  ti = ((t >> sh) & 15).to_nat() + 1
+  if ti <= i then (
+    t1 = (t & (!(U64.wrap(15) << sh))) | (U64.wrap(ti) << sh)
+    (o1, t1, True)
+  ) else (
+    t1 = t & (!(U64.wrap(15) << sh))
+    fk_pack_next(o1, t1, i + 1, n)
+  )
+)
+
+fk_opt_loop : (U64, U64, Nat, U32, U64, U32) -> U64
+fk_opt_loop(order, turns, n, sign, chk, max_fl) -> (
+  f0 = (order & 15).to_nat()
+  (chk1, max1) = if f0 == 0 then (chk, max_fl) else (
+    fl = if ((order >> (f0 << 2)) & 15) == 0 then 1 else fk_pack_flips(order, f0, 0)
+    c1 = if sign == 0 then chk + U64.of_u32(fl) else chk - U64.of_u32(fl)
+    m1 = if fl > max_fl then fl else max_fl
+    (c1, m1)
+  )
+  # Fast-path turns[1] == 0 (50% of all steps: swap nibbles 0 and 1)
+  if ((turns >> 4) & 15) == 0 then (
+    o1 = (order & 0xFFFFFFFFFFFFFF00) | ((order & 15) << 4) | ((order >> 4) & 15)
+    fk_opt_loop(o1, turns | 0x10, n, sign ^ 1, chk1, max1)
+  ) else (
+    # Undo i=1 swap and rotate i=2 (33% of steps)
+    o_a = (order & 0xFFFFFFFFFFFFFF00) | ((order & 15) << 4) | ((order >> 4) & 15)
+    o_b = (o_a & 0xFFFFFFFFFFFFF000) | ((o_a >> 4) & 0xFF) | ((o_a & 15) << 8)
+    t_a = turns & 0xFFFFFFFFFFFFFF0F
+    t2 = ((t_a >> 8) & 15).to_nat() + 1
+    if t2 <= 2 then (
+      t_b = (t_a & 0xFFFFFFFFFFFFF0FF) | (U64.wrap(t2) << 8)
+      fk_opt_loop(o_b, t_b, n, sign ^ 1, chk1, max1)
+    ) else (
+      t_b = t_a & 0xFFFFFFFFFFFFF0FF
+      (o2, t_c, cont) = fk_pack_next(o_b, t_b, 3, n)
+      if cont then fk_opt_loop(o2, t_c, n, sign ^ 1, chk1, max1)
+      else (U64.of_u32(max1) << 32) ^ (chk1 & 0xFFFFFFFF)
+    )
+  )
+)
+
+bench_fannkuch_optimized : U64 -> U64
+bench_fannkuch_optimized(seed) -> (
+  n = seed_u32(8, seed).to_nat()
+  order = fk_pack_init(0, n, 0)
+  fk_opt_loop(order, 0, n, 0, 0, 0)
+)
+
+# ============================================================================
+# Entry Point
+# ============================================================================
+
+main! : Host => []
+main!(host) -> (
+  (b3_msg, b3_msg_w) = b3_init_loop(0, 0, [], [])
+  (bed_s, bed_ivs, bed_starts, bed_ends) = bed_init_idx(0, 11, 0, [], [], [])
+  (bed_qs, bed_qe) = bed_init_qry(0, bed_s, [], [])
+  (gor_times, gor_vbits) = gor_init_loop(0, 0, 1700000000, Int.of_nat(80000), [], [])
+
+  bench_run!(host, "blake3", "idiomatic", |seed| bench_blake3_idiomatic(b3_msg, seed), 15000000, 15)
+  bench_run!(host, "blake3", "optimized", |seed| bench_blake3_optimized(b3_msg_w, seed), 15000000, 15)
+  bench_run!(host, "bedcov", "idiomatic", |seed| bench_bedcov_idiomatic(bed_ivs, bed_qs, bed_qe, seed), 15000000, 15)
+  bench_run!(host, "bedcov", "optimized", |seed| bench_bedcov_optimized(bed_starts, bed_ends, bed_qs, bed_qe, seed), 15000000, 15)
+  bench_run!(host, "gorilla", "idiomatic", |seed| bench_gorilla_idiomatic(gor_times, gor_vbits, seed), 15000000, 15)
+  bench_run!(host, "gorilla", "optimized", |seed| bench_gorilla_optimized(gor_times, gor_vbits, seed), 15000000, 15)
+  bench_run!(host, "fannkuch_redux", "idiomatic", |seed| bench_fannkuch_idiomatic(seed), 15000000, 15)
+  bench_run!(host, "fannkuch_redux", "optimized", |seed| bench_fannkuch_optimized(seed), 15000000, 15)
+  host.exit!(0)
+)

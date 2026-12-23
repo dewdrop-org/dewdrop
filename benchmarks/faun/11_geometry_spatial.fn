@@ -1,0 +1,943 @@
+# Suite 11: Computational Geometry, Spatial Indexing & Rasterization in Faun
+# 1. convex_hull (idiomatic introsort + monotone chain vs Akl-Toussaint pruning + LSD radix sort + monotone chain)
+# 2. aabb_broadphase (idiomatic O(N^2) pairwise vs 2-pass 9-bit radix-sorted X-axis Sweep-and-Prune)
+# 3. kdtree_nn (idiomatic explicit-child DFS KD-tree vs BFS heap-indexed KD-tree with near-first pruning)
+# 4. triangle_raster (idiomatic per-pixel edge functions vs incremental edge-stepper span rasterizer)
+
+import bench_common {bench_run!, splitmix64_step, splitmix64_mix, seed_u32}
+
+ch_n : U32
+ch_n = 65536
+aabb_n : U32
+aabb_n = 2048
+kd_n : U32
+kd_n = 16383
+kd_q : U32
+kd_q = 16384
+kd_none : U32
+kd_none = 0x7FFF
+fb_n : U32
+fb_n = 65536
+tri_n : U32
+tri_n = 1024
+
+sign64 : U64
+sign64 = 0x8000000000000000
+max_pos64 : U64
+max_pos64 = 0x7FFFFFFFFFFFFFFF
+
+# ============================================================================
+# Shared Helpers
+# ============================================================================
+
+at_u64 : (List(U64), Nat) -> U64
+at_u64(a, i) -> a.get(i).ok_or(0)
+
+at_u32 : (List(U32), Nat) -> U32
+at_u32(a, i) -> a.get(i).ok_or(0)
+
+pop_u64 : List(U64) -> List(U64)
+pop_u64([*rest, _]) -> rest
+pop_u64([]) -> []
+
+smin64 : (U64, U64) -> U64
+smin64(a, b) -> if (a ^ sign64) < (b ^ sign64) then a else b
+
+smax64 : (U64, U64) -> U64
+smax64(a, b) -> if (a ^ sign64) > (b ^ sign64) then a else b
+
+depth_limit_u32 : U32 -> U32
+depth_limit_u32(n) if n < 2 then 0
+depth_limit_u32(n) -> U32.wrap(2 * (63 - U64.of_u32(n).leading_zeros()))
+
+# ============================================================================
+# Shared Introsort for List(U64) (all indices unboxed U32)
+# ============================================================================
+
+isort_u64_shift : (List(U64), U32, U32, U64) -> (List(U64), U32)
+isort_u64_shift(a, lo, j, key) if j <= lo then (a, j)
+isort_u64_shift(a, lo, j, key) -> (
+  jm1 = j - 1
+  prev = at_u64(a, jm1.to_nat())
+  if prev > key then isort_u64_shift(a.set(j.to_nat(), prev), lo, jm1, key)
+  else (a, j)
+)
+
+isort_u64_loop : (List(U64), U32, U32, U32) -> List(U64)
+isort_u64_loop(a, _, hi, i) if i >= hi then a
+isort_u64_loop(a, lo, hi, i) -> (
+  key = at_u64(a, i.to_nat())
+  (a, j) = isort_u64_shift(a, lo, i, key)
+  isort_u64_loop(a.set(j.to_nat(), key), lo, hi, i + 1)
+)
+
+insertion_sort_u64 : (List(U64), U32, U32) -> List(U64)
+insertion_sort_u64(a, lo, hi) if hi <= lo + 1 then a
+insertion_sort_u64(a, lo, hi) -> isort_u64_loop(a, lo, hi, lo + 1)
+
+sift_down_u64 : (List(U64), U32, U32, U32, U64) -> List(U64)
+sift_down_u64(a, base, root, len, val) -> (
+  left = (root << 1) + 1
+  if left >= len return a.set((base + root).to_nat(), val)
+  right = left + 1
+  child = if right < len then (
+    if at_u64(a, (base + left).to_nat()) < at_u64(a, (base + right).to_nat()) then right else left
+  ) else left
+  cv = at_u64(a, (base + child).to_nat())
+  if val >= cv return a.set((base + root).to_nat(), val)
+  sift_down_u64(a.set((base + root).to_nat(), cv), base, child, len, val)
+)
+
+heapify_u64 : (List(U64), U32, U32, U32) -> List(U64)
+heapify_u64(a, _, _, 0) -> a
+heapify_u64(a, base, len, i) -> (
+  r = i - 1
+  heapify_u64(sift_down_u64(a, base, r, len, at_u64(a, (base + r).to_nat())), base, len, r)
+)
+
+heap_drain_u64 : (List(U64), U32, U32) -> List(U64)
+heap_drain_u64(a, _, end_len) if end_len <= 1 then a
+heap_drain_u64(a, base, end_len) -> (
+  new_len = end_len - 1
+  a = a.swap(base.to_nat(), (base + new_len).to_nat())
+  a = sift_down_u64(a, base, 0, new_len, at_u64(a, base.to_nat()))
+  heap_drain_u64(a, base, new_len)
+)
+
+heapsort_u64 : (List(U64), U32, U32) -> List(U64)
+heapsort_u64(a, lo, hi) -> (
+  len = hi - lo
+  if len <= 1 return a
+  a = heapify_u64(a, lo, len, len >> 1)
+  heap_drain_u64(a, lo, len)
+)
+
+past_smaller_u64 : (List(U64), U32, U64) -> U32
+past_smaller_u64(a, i, pivot) -> if at_u64(a, i.to_nat()) < pivot then past_smaller_u64(a, i + 1, pivot) else i
+
+past_larger_u64 : (List(U64), U32, U64) -> U32
+past_larger_u64(a, j, pivot) -> if at_u64(a, j.to_nat()) > pivot then past_larger_u64(a, j - 1, pivot) else j
+
+partition_u64 : (List(U64), U32, U32, U64) -> (List(U64), U32)
+partition_u64(a, i, j, pivot) -> (
+  i = past_smaller_u64(a, i, pivot)
+  j = past_larger_u64(a, j, pivot)
+  if i >= j then (a, j)
+  else partition_u64(a.swap(i.to_nat(), j.to_nat()), i + 1, j - 1, pivot)
+)
+
+introsort_u64 : (List(U64), U32, U32, U32) -> List(U64)
+introsort_u64(a, lo, hi, depth) -> (
+  len = hi - lo
+  if len <= 24 return insertion_sort_u64(a, lo, hi)
+  if depth == 0 return heapsort_u64(a, lo, hi)
+  mid = lo + (len >> 1)
+  last = hi - 1
+  a = if at_u64(a, mid.to_nat()) < at_u64(a, lo.to_nat()) then a.swap(lo.to_nat(), mid.to_nat()) else a
+  a = if at_u64(a, last.to_nat()) < at_u64(a, lo.to_nat()) then a.swap(lo.to_nat(), last.to_nat()) else a
+  a = if at_u64(a, last.to_nat()) < at_u64(a, mid.to_nat()) then a.swap(mid.to_nat(), last.to_nat()) else a
+  pivot = at_u64(a, mid.to_nat())
+  (a, j) = partition_u64(a, lo, last, pivot)
+  split = j + 1
+  left_len = split - lo
+  right_len = hi - split
+  nd = depth - 1
+  if left_len < right_len then (
+    a = introsort_u64(a, lo, split, nd)
+    introsort_u64(a, split, hi, nd)
+  ) else (
+    a = introsort_u64(a, split, hi, nd)
+    introsort_u64(a, lo, split, nd)
+  )
+)
+
+# ============================================================================
+# 1. 2D Convex Hull — Andrew's Monotone Chain (65,536 points)
+# ============================================================================
+
+ch_init_loop : (Nat, Nat, U64, List(U64)) -> List(U64)
+ch_init_loop(i, n, _, acc) if i >= n then acc
+ch_init_loop(i, n, st, acc) -> (
+  st = splitmix64_step(st)
+  r = splitmix64_mix(st)
+  x = r % 1000000
+  y = (r >> 20) % 1000000
+  ch_init_loop(i + 1, n, st, acc.append((x << 32) | y))
+)
+
+ch_init : {} -> List(U64)
+ch_init({}) -> ch_init_loop(0, ch_n.to_nat(), 0x1122334455667788, [])
+
+ch_cross_le0 : (U64, U64, U64) -> Bool
+ch_cross_le0(a, b, c) -> (
+  ax = a >> 32
+  ay = a & 0xFFFFFFFF
+  bx = b >> 32
+  by = b & 0xFFFFFFFF
+  cx = c >> 32
+  cy = c & 0xFFFFFFFF
+  cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+  (cross - 1) >= max_pos64
+)
+
+ch_hull_pop : (List(U64), U32, U32, U64) -> (List(U64), U32)
+ch_hull_pop(hull, k, min_k, _) if k < min_k then (hull, k)
+ch_hull_pop(hull, k, min_k, p) -> (
+  if ch_cross_le0(at_u64(hull, (k - 2).to_nat()), at_u64(hull, (k - 1).to_nat()), p) then
+    ch_hull_pop(pop_u64(hull), k - 1, min_k, p)
+  else (hull, k)
+)
+
+ch_lower_loop : (List(U64), U32, U32, List(U64), U32) -> (List(U64), U32)
+ch_lower_loop(_, i, m, hull, k) if i >= m then (hull, k)
+ch_lower_loop(sorted, i, m, hull, k) -> (
+  p = at_u64(sorted, i.to_nat())
+  if k > 0 then (
+    if at_u64(hull, (k - 1).to_nat()) == p then ch_lower_loop(sorted, i + 1, m, hull, k)
+    else (
+      (hull, k) = ch_hull_pop(hull, k, 2, p)
+      ch_lower_loop(sorted, i + 1, m, hull.append(p), k + 1)
+    )
+  ) else ch_lower_loop(sorted, i + 1, m, hull.append(p), 1)
+)
+
+ch_upper_loop : (List(U64), U32, U32, List(U64), U32) -> (List(U64), U32)
+ch_upper_loop(_, 0, _, hull, k) -> (hull, k)
+ch_upper_loop(sorted, idx, t, hull, k) -> (
+  idx1 = idx - 1
+  p = at_u64(sorted, idx1.to_nat())
+  if k > 0 then (
+    if at_u64(hull, (k - 1).to_nat()) == p then ch_upper_loop(sorted, idx1, t, hull, k)
+    else (
+      (hull, k) = ch_hull_pop(hull, k, t, p)
+      ch_upper_loop(sorted, idx1, t, hull.append(p), k + 1)
+    )
+  ) else ch_upper_loop(sorted, idx1, t, hull.append(p), 1)
+)
+
+ch_hash_hull : (List(U64), U32, U32, U64) -> U64
+ch_hash_hull(_, i, k, h) if i >= k then (U64.of_u32(k) << 40) ^ h
+ch_hash_hull(hull, i, k, h) -> (
+  nh = (h ^ at_u64(hull, i.to_nat())) * 0x100000001b3
+  ch_hash_hull(hull, i + 1, k, nh)
+)
+
+ch_monotone_chain : (List(U64), U32) -> U64
+ch_monotone_chain(sorted, m) -> (
+  (hull, k) = ch_lower_loop(sorted, 0, m, [], 0)
+  (hull, k) = ch_upper_loop(sorted, m, k + 1, hull, k)
+  kf = if k > 1 then k - 1 else k
+  ch_hash_hull(hull, 0, kf, 0xcbf29ce484222325)
+)
+
+bench_convex_hull_idiomatic : (List(U64), U64) -> U64
+bench_convex_hull_idiomatic(pts, seed) -> (
+  n32 = seed_u32(ch_n, seed)
+  work = introsort_u64(pts.take(n32.to_nat()), 0, n32, depth_limit_u32(n32))
+  ch_monotone_chain(work, n32) ^ seed
+)
+
+# --- Optimized Convex Hull: Akl-Toussaint 4-extreme pruning + 6-pass LSD radix sort ---
+
+ch_extremes_loop : (List(U64), Nat, Nat, U64, U64, U64, U64, U64, U64, U64, U64) -> (U64, U64, U64, U64)
+ch_extremes_loop(_, i, n, p0, p1, p2, p3, _, _, _, _) if i >= n then (p0, p1, p2, p3)
+ch_extremes_loop(pts, i, n, p0, p1, p2, p3, min_s, max_s, min_d, max_d) -> (
+  p = at_u64(pts, i)
+  x = p >> 32
+  y = p & 0xFFFFFFFF
+  s = x + y
+  d = x + 1000000 - y
+  (min_s, p0) = if s < min_s then (s, p) else (min_s, p0)
+  (max_d, p1) = if d > max_d then (d, p) else (max_d, p1)
+  (max_s, p2) = if s > max_s then (s, p) else (max_s, p2)
+  (min_d, p3) = if d < min_d then (d, p) else (min_d, p3)
+  ch_extremes_loop(pts, i + 1, n, p0, p1, p2, p3, min_s, max_s, min_d, max_d)
+)
+
+ch_prune_loop : (List(U64), Nat, Nat, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64, List(U64), U32) -> (List(U64), U32)
+ch_prune_loop(_, i, n, _, _, _, _, _, _, _, _, _, _, _, _, surv, m) if i >= n then (surv, m)
+ch_prune_loop(pts, i, n, dx0, dy0, k0, dx1, dy1, k1, dx2, dy2, k2, dx3, dy3, k3, surv, m) -> (
+  p = at_u64(pts, i)
+  x = p >> 32
+  y = p & 0xFFFFFFFF
+  e0 = dx0 * y - dy0 * x + k0
+  e1 = dx1 * y - dy1 * x + k1
+  e2 = dx2 * y - dy2 * x + k2
+  e3 = dx3 * y - dy3 * x + k3
+  if ((e0 | e1) | (e2 | e3)) >= sign64 then
+    ch_prune_loop(pts, i + 1, n, dx0, dy0, k0, dx1, dy1, k1, dx2, dy2, k2, dx3, dy3, k3, surv.append(p), m + 1)
+  else
+    ch_prune_loop(pts, i + 1, n, dx0, dy0, k0, dx1, dy1, k1, dx2, dy2, k2, dx3, dy3, k3, surv, m)
+)
+
+ch_count_6 : (List(U64), Nat, Nat, List(U32)) -> List(U32)
+ch_count_6(_, i, n, hist) if i >= n then hist
+ch_count_6(src, i, n, hist) -> (
+  v = at_u64(src, i)
+  b0 = (v & 255).to_nat()
+  b1 = 256 + ((v >> 8) & 255).to_nat()
+  b2 = 512 + ((v >> 16) & 15).to_nat()
+  b3 = 528 + ((v >> 32) & 255).to_nat()
+  b4 = 784 + ((v >> 40) & 255).to_nat()
+  b5 = 1040 + ((v >> 48) & 15).to_nat()
+  hist = hist.set(b0, at_u32(hist, b0) + 1)
+  hist = hist.set(b1, at_u32(hist, b1) + 1)
+  hist = hist.set(b2, at_u32(hist, b2) + 1)
+  hist = hist.set(b3, at_u32(hist, b3) + 1)
+  hist = hist.set(b4, at_u32(hist, b4) + 1)
+  hist = hist.set(b5, at_u32(hist, b5) + 1)
+  ch_count_6(src, i + 1, n, hist)
+)
+
+prefix_sum_check : (List(U32), Nat, Nat, Nat, U32, U32) -> (List(U32), Bool)
+prefix_sum_check(hist, _, k, buckets, _, _) if k >= buckets then (hist, False)
+prefix_sum_check(hist, base, k, buckets, sum, n32) -> (
+  idx = base + k
+  c = at_u32(hist, idx)
+  if c == n32 return (hist, True)
+  prefix_sum_check(hist.set(idx, sum), base, k + 1, buckets, sum + c, n32)
+)
+
+ch_scatter_pass : (List(U64), List(U64), List(U32), Nat, Nat, Nat, Nat, U64) -> (List(U64), List(U32))
+ch_scatter_pass(_, dst, hist, i, n, _, _, _) if i >= n then (dst, hist)
+ch_scatter_pass(src, dst, hist, i, n, base, sh, mask) -> (
+  v = at_u64(src, i)
+  b = base + ((v >> sh) & mask).to_nat()
+  pos = at_u32(hist, b)
+  ch_scatter_pass(src, dst.set(pos.to_nat(), v), hist.set(b, pos + 1), i + 1, n, base, sh, mask)
+)
+
+ch_radix_step : (List(U64), List(U64), List(U32), Nat, U32, Nat, Nat, Nat, U64) -> (List(U64), List(U64), List(U32))
+ch_radix_step(src, dst, hist, n, n32, base, buckets, sh, mask) -> (
+  (hist, skip) = prefix_sum_check(hist, base, 0, buckets, 0, n32)
+  if skip then (src, dst, hist)
+  else (
+    (dst, hist) = ch_scatter_pass(src, dst, hist, 0, n, base, sh, mask)
+    (dst, src, hist)
+  )
+)
+
+radix_sort_pts : (List(U64), U32) -> List(U64)
+radix_sort_pts(work, n32) if n32 <= 32 then insertion_sort_u64(work, 0, n32)
+radix_sort_pts(work, n32) -> (
+  n = n32.to_nat()
+  hist = ch_count_6(work, 0, n, List.repeat(U32.zero, 1056))
+  tmp = List.repeat(U64.zero, n)
+  (src, dst, hist) = ch_radix_step(work, tmp, hist, n, n32, 0, 256, 0, 255)
+  (src, dst, hist) = ch_radix_step(src, dst, hist, n, n32, 256, 256, 8, 255)
+  (src, dst, hist) = ch_radix_step(src, dst, hist, n, n32, 512, 16, 16, 15)
+  (src, dst, hist) = ch_radix_step(src, dst, hist, n, n32, 528, 256, 32, 255)
+  (src, dst, hist) = ch_radix_step(src, dst, hist, n, n32, 784, 256, 40, 255)
+  (src, _, _) = ch_radix_step(src, dst, hist, n, n32, 1040, 16, 48, 15)
+  src
+)
+
+bench_convex_hull_optimized : (List(U64), U64) -> U64
+bench_convex_hull_optimized(pts, seed) -> (
+  n = seed_u32(ch_n, seed).to_nat()
+  p0 = at_u64(pts, 0)
+  x_init = p0 >> 32
+  y_init = p0 & 0xFFFFFFFF
+  s_init = x_init + y_init
+  d_init = x_init + 1000000 - y_init
+  (p0, p1, p2, p3) = ch_extremes_loop(pts, 1, n, p0, p0, p0, p0, s_init, s_init, d_init, d_init)
+
+  x0 = p0 >> 32
+  y0 = p0 & 0xFFFFFFFF
+  x1 = p1 >> 32
+  y1 = p1 & 0xFFFFFFFF
+  x2 = p2 >> 32
+  y2 = p2 & 0xFFFFFFFF
+  x3 = p3 >> 32
+  y3 = p3 & 0xFFFFFFFF
+
+  dx0 = x1 - x0
+  dy0 = y1 - y0
+  k0 = dy0 * x0 - dx0 * y0 - 1
+  dx1 = x2 - x1
+  dy1 = y2 - y1
+  k1 = dy1 * x1 - dx1 * y1 - 1
+  dx2 = x3 - x2
+  dy2 = y3 - y2
+  k2 = dy2 * x2 - dx2 * y2 - 1
+  dx3 = x0 - x3
+  dy3 = y0 - y3
+  k3 = dy3 * x3 - dx3 * y3 - 1
+
+  (surv, m) = ch_prune_loop(pts, 0, n, dx0, dy0, k0, dx1, dy1, k1, dx2, dy2, k2, dx3, dy3, k3, [], 0)
+  sorted = radix_sort_pts(surv, m)
+  ch_monotone_chain(sorted, m) ^ seed
+)
+
+# ============================================================================
+# 2. 2D AABB Collision Broadphase (2,048 boxes)
+# ============================================================================
+
+aabb_init_loop : (Nat, Nat, U64, List(U32), List(U32), List(U32), List(U32)) -> (List(U32), List(U32), List(U32), List(U32))
+aabb_init_loop(i, n, _, x0s, x1s, y0s, y1s) if i >= n then (x0s, x1s, y0s, y1s)
+aabb_init_loop(i, n, st, x0s, x1s, y0s, y1s) -> (
+  st = splitmix64_step(st)
+  r1 = splitmix64_mix(st)
+  st = splitmix64_step(st)
+  r2 = splitmix64_mix(st)
+  x0 = U32.wrap((r1 % 100000).to_nat())
+  y0 = U32.wrap(((r1 >> 20) % 100000).to_nat())
+  w = U32.wrap((10 + (r2 % 591)).to_nat())
+  h = U32.wrap((10 + ((r2 >> 16) % 591)).to_nat())
+  aabb_init_loop(i + 1, n, st, x0s.append(x0), x1s.append(x0 + w), y0s.append(y0), y1s.append(y0 + h))
+)
+
+aabb_init : {} -> (List(U32), List(U32), List(U32), List(U32))
+aabb_init({}) -> aabb_init_loop(0, aabb_n.to_nat(), 0x2233445566778899, [], [], [], [])
+
+aabb_idi_inner : (List(U32), List(U32), List(U32), List(U32), Nat, Nat, U64, U32, U32, U32, U32, U64, U64) -> (U64, U64)
+aabb_idi_inner(_, _, _, _, j, n, _, _, _, _, _, count, xsum) if j >= n then (count, xsum)
+aabb_idi_inner(bx0, bx1, by0, by1, j, n, i_hi, ax0, ax1, ay0, ay1, count, xsum) -> (
+  hit = if ax0 <= at_u32(bx1, j) then (
+    if at_u32(bx0, j) <= ax1 then (
+      if ay0 <= at_u32(by1, j) then at_u32(by0, j) <= ay1 else False
+    ) else False
+  ) else False
+  if hit then (
+    key = i_hi | U64.wrap(j)
+    aabb_idi_inner(bx0, bx1, by0, by1, j + 1, n, i_hi, ax0, ax1, ay0, ay1, count + 1, xsum ^ splitmix64_mix(key))
+  ) else
+    aabb_idi_inner(bx0, bx1, by0, by1, j + 1, n, i_hi, ax0, ax1, ay0, ay1, count, xsum)
+)
+
+aabb_idi_outer : (List(U32), List(U32), List(U32), List(U32), Nat, Nat, U64, U64) -> U64
+aabb_idi_outer(_, _, _, _, i, n, count, xsum) if i >= n then (count << 32) ^ xsum
+aabb_idi_outer(bx0, bx1, by0, by1, i, n, count, xsum) -> (
+  ax0 = at_u32(bx0, i)
+  ax1 = at_u32(bx1, i)
+  ay0 = at_u32(by0, i)
+  ay1 = at_u32(by1, i)
+  (count, xsum) = aabb_idi_inner(bx0, bx1, by0, by1, i + 1, n, U64.wrap(i) << 16, ax0, ax1, ay0, ay1, count, xsum)
+  aabb_idi_outer(bx0, bx1, by0, by1, i + 1, n, count, xsum)
+)
+
+bench_aabb_idiomatic : (List(U32), List(U32), List(U32), List(U32), U64) -> U64
+bench_aabb_idiomatic(bx0, bx1, by0, by1, seed) -> (
+  n = seed_u32(aabb_n, seed).to_nat()
+  aabb_idi_outer(bx0, bx1, by0, by1, 0, n, 0, 0) ^ seed
+)
+
+# --- Optimized AABB: 2-pass 9-bit radix sort + packed X-axis Sweep-and-Prune ---
+
+sap_count_keys : (List(U32), Nat, Nat, List(U32), List(U32)) -> (List(U32), List(U32))
+sap_count_keys(_, i, n, keys, hist) if i >= n then (keys, hist)
+sap_count_keys(bx0, i, n, keys, hist) -> (
+  x = at_u32(bx0, i)
+  k = (x << 12) | U32.wrap(i)
+  b0 = (x & 511).to_nat()
+  b1 = 512 + ((x >> 9) & 511).to_nat()
+  hist = hist.set(b0, at_u32(hist, b0) + 1)
+  hist = hist.set(b1, at_u32(hist, b1) + 1)
+  sap_count_keys(bx0, i + 1, n, keys.set(i, k), hist)
+)
+
+sap_prefix_512 : (List(U32), Nat, U32, U32) -> List(U32)
+sap_prefix_512(hist, 512, _, _) -> hist
+sap_prefix_512(hist, b, s0, s1) -> (
+  c0 = at_u32(hist, b)
+  c1 = at_u32(hist, 512 + b)
+  hist = hist.set(b, s0)
+  hist = hist.set(512 + b, s1)
+  sap_prefix_512(hist, b + 1, s0 + c0, s1 + c1)
+)
+
+sap_scatter0 : (List(U32), List(U32), List(U32), Nat, Nat) -> (List(U32), List(U32))
+sap_scatter0(_, tmp, hist, i, n) if i >= n then (tmp, hist)
+sap_scatter0(keys, tmp, hist, i, n) -> (
+  k = at_u32(keys, i)
+  b = ((k >> 12) & 511).to_nat()
+  pos = at_u32(hist, b)
+  sap_scatter0(keys, tmp.set(pos.to_nat(), k), hist.set(b, pos + 1), i + 1, n)
+)
+
+sap_scatter1 : (List(U32), List(U32), List(U32), Nat, Nat) -> List(U32)
+sap_scatter1(_, keys, _, i, n) if i >= n then keys
+sap_scatter1(tmp, keys, hist, i, n) -> (
+  k = at_u32(tmp, i)
+  b = 512 + ((k >> 21) & 511).to_nat()
+  pos = at_u32(hist, b)
+  sap_scatter1(tmp, keys.set(pos.to_nat(), k), hist.set(b, pos + 1), i + 1, n)
+)
+
+# Pack (xmin << 45) | (ymax << 28) | (ymin << 11) | id into one U64 (17+17+17+11 = 62 bits)
+sap_gather_packed : (List(U32), List(U32), List(U32), List(U32), Nat, Nat, List(U64)) -> List(U64)
+sap_gather_packed(_, _, _, _, i, n, out) if i >= n then out
+sap_gather_packed(keys, bx0, by0, by1, i, n, out) -> (
+  id = (at_u32(keys, i) & 4095).to_nat()
+  xmin = U64.of_u32(at_u32(bx0, id))
+  ymin = U64.of_u32(at_u32(by0, id))
+  ymax = U64.of_u32(at_u32(by1, id))
+  packed = (xmin << 45) | (ymax << 28) | (ymin << 11) | U64.wrap(id)
+  sap_gather_packed(keys, bx0, by0, by1, i + 1, n, out.set(i, packed))
+)
+
+sap_sweep_inner : (List(U64), Nat, Nat, U64, U64, U64, U64, U64, U64) -> (U64, U64)
+sap_sweep_inner(_, b, n, _, _, _, _, count, xsum) if b >= n then (count, xsum)
+sap_sweep_inner(sorted, b, n, ax1, ay0, ay1, id_a, count, xsum) -> (
+  pb = at_u64(sorted, b)
+  if (pb >> 45) > ax1 return (count, xsum)
+  by1 = (pb >> 28) & 0x1FFFF
+  by0 = (pb >> 11) & 0x1FFFF
+  if ay0 <= by1 then (
+    if by0 <= ay1 then (
+      id_b = pb & 0x7FF
+      lo = if id_a < id_b then id_a else id_b
+      hi = if id_a < id_b then id_b else id_a
+      sap_sweep_inner(sorted, b + 1, n, ax1, ay0, ay1, id_a, count + 1, xsum ^ splitmix64_mix((lo << 16) | hi))
+    ) else
+      sap_sweep_inner(sorted, b + 1, n, ax1, ay0, ay1, id_a, count, xsum)
+  ) else
+    sap_sweep_inner(sorted, b + 1, n, ax1, ay0, ay1, id_a, count, xsum)
+)
+
+sap_sweep_outer : (List(U64), List(U32), Nat, Nat, U64, U64) -> U64
+sap_sweep_outer(_, _, a, n, count, xsum) if a >= n then (count << 32) ^ xsum
+sap_sweep_outer(sorted, bx1, a, n, count, xsum) -> (
+  pa = at_u64(sorted, a)
+  id_a = pa & 0x7FF
+  ax1 = U64.of_u32(at_u32(bx1, id_a.to_nat()))
+  ay0 = (pa >> 11) & 0x1FFFF
+  ay1 = (pa >> 28) & 0x1FFFF
+  (count, xsum) = sap_sweep_inner(sorted, a + 1, n, ax1, ay0, ay1, id_a, count, xsum)
+  sap_sweep_outer(sorted, bx1, a + 1, n, count, xsum)
+)
+
+bench_aabb_optimized : (List(U32), List(U32), List(U32), List(U32), U64) -> U64
+bench_aabb_optimized(bx0, bx1, by0, by1, seed) -> (
+  n = seed_u32(aabb_n, seed).to_nat()
+  (keys, hist) = sap_count_keys(bx0, 0, n, List.repeat(U32.zero, n), List.repeat(U32.zero, 1024))
+  hist = sap_prefix_512(hist, 0, 0, 0)
+  (tmp, hist) = sap_scatter0(keys, List.repeat(U32.zero, n), hist, 0, n)
+  keys = sap_scatter1(tmp, keys, hist, 0, n)
+  sorted = sap_gather_packed(keys, bx0, by0, by1, 0, n, List.repeat(U64.zero, n))
+  sap_sweep_outer(sorted, bx1, 0, n, 0, 0) ^ seed
+)
+
+# ============================================================================
+# 3. 2D K-D Tree Exact Nearest-Neighbor Search (16,383 points, 16,384 queries)
+# ============================================================================
+
+kd_swap_xy_range : (List(U64), U32, U32) -> List(U64)
+kd_swap_xy_range(buf, i, hi) if i >= hi then buf
+kd_swap_xy_range(buf, i, hi) -> (
+  p = at_u64(buf, i.to_nat())
+  kd_swap_xy_range(buf.set(i.to_nat(), (p >> 32) | (p << 32)), i + 1, hi)
+)
+
+# Pack explicit child pointers + axis into one U32: (left << 16) | (right << 1) | axis
+kd_build_rec : (List(U64), U32, U32, U32, U32, U32, List(U64), List(U32), List(U64)) -> (U32, U32, List(U64), List(U64), List(U32), List(U64))
+kd_build_rec(buf, lo, hi, depth, heap_idx, next_id, kd_xy, kd_meta, heap_xy) -> (
+  len = hi - lo
+  if len == 0 return (kd_none, next_id, buf, kd_xy, kd_meta, heap_xy)
+  axis = depth & 1
+  buf = if axis == 1 then kd_swap_xy_range(buf, lo, hi) else buf
+  buf = introsort_u64(buf, lo, hi, depth_limit_u32(len))
+  buf = if axis == 1 then kd_swap_xy_range(buf, lo, hi) else buf
+  mid = lo + (len >> 1)
+  p = at_u64(buf, mid.to_nat())
+  id = next_id
+  id_nat = id.to_nat()
+  next_id = next_id + 1
+  kd_xy = kd_xy.set(id_nat, p)
+  heap_xy = heap_xy.set(heap_idx.to_nat(), p)
+  if len == 1 then (
+    meta = (kd_none << 16) | (kd_none << 1) | axis
+    kd_meta = kd_meta.set(id_nat, meta)
+    (id, next_id, buf, kd_xy, kd_meta, heap_xy)
+  ) else (
+    (l_id, next_id, buf, kd_xy, kd_meta, heap_xy) = kd_build_rec(buf, lo, mid, depth + 1, (heap_idx << 1) + 1, next_id, kd_xy, kd_meta, heap_xy)
+    (r_id, next_id, buf, kd_xy, kd_meta, heap_xy) = kd_build_rec(buf, mid + 1, hi, depth + 1, (heap_idx << 1) + 2, next_id, kd_xy, kd_meta, heap_xy)
+    meta = (l_id << 16) | (r_id << 1) | axis
+    kd_meta = kd_meta.set(id_nat, meta)
+    (id, next_id, buf, kd_xy, kd_meta, heap_xy)
+  )
+)
+
+kd_gen_pts : (Nat, Nat, U64, List(U64)) -> (U64, List(U64))
+kd_gen_pts(i, n, st, acc) if i >= n then (st, acc)
+kd_gen_pts(i, n, st, acc) -> (
+  st = splitmix64_step(st)
+  r = splitmix64_mix(st)
+  x = r % 1000000
+  y = (r >> 20) % 1000000
+  kd_gen_pts(i + 1, n, st, acc.append((x << 32) | y))
+)
+
+kd_gen_queries : (Nat, Nat, U64, List(U64)) -> List(U64)
+kd_gen_queries(i, n, _, acc) if i >= n then acc
+kd_gen_queries(i, n, st, acc) -> (
+  st = splitmix64_step(st)
+  r = splitmix64_mix(st)
+  x = r % 1000000
+  y = (r >> 20) % 1000000
+  kd_gen_queries(i + 1, n, st, acc.append((x << 32) | y))
+)
+
+kd_init : {} -> (List(U64), List(U32), List(U64), List(U64))
+kd_init({}) -> (
+  n = kd_n.to_nat()
+  (st, buf) = kd_gen_pts(0, n, 0x33445566778899AA, [])
+  qxy = kd_gen_queries(0, kd_q.to_nat(), st, [])
+  kd_xy = List.repeat(U64.zero, n)
+  kd_meta = List.repeat(U32.zero, n)
+  heap_xy = List.repeat(U64.zero, n)
+  (_, _, _, kd_xy, kd_meta, heap_xy) = kd_build_rec(buf, 0, kd_n, 0, 0, 0, kd_xy, kd_meta, heap_xy)
+  (kd_xy, kd_meta, heap_xy, qxy)
+)
+
+# --- Idiomatic KD-Tree: explicit-child DFS, fixed left-then-right traversal ---
+
+kd_idi_search : (List(U64), List(U32), U64, U64, U64, U32, List(U32)) -> (U64, List(U32))
+kd_idi_search(_, _, _, _, best, 0, stack) -> (best, stack)
+kd_idi_search(kd_xy, kd_meta, qx, qy, best, sp, stack) -> (
+  sp1 = sp - 1
+  idx = at_u32(stack, sp1.to_nat()).to_nat()
+  p = at_u64(kd_xy, idx)
+  dx = qx - (p >> 32)
+  dy = qy - (p & 0xFFFFFFFF)
+  d2 = dx * dx + dy * dy
+  best = if d2 < best then d2 else best
+  meta = at_u32(kd_meta, idx)
+  left = meta >> 16
+  if left == kd_none return kd_idi_search(kd_xy, kd_meta, qx, qy, best, sp1, stack)
+  right = (meta >> 1) & 0x7FFF
+  diff = if (meta & 1) == 0 then dx else dy
+  diff2 = diff * diff
+  (sp2, stack) = if diff < sign64 | diff2 < best then (sp1 + 1, stack.set(sp1.to_nat(), right)) else (sp1, stack)
+  (sp3, stack) = if (diff - 1) >= max_pos64 | diff2 < best then (sp2 + 1, stack.set(sp2.to_nat(), left)) else (sp2, stack)
+  kd_idi_search(kd_xy, kd_meta, qx, qy, best, sp3, stack)
+)
+
+kd_idi_queries : (List(U64), List(U32), List(U64), U32, U32, U64, List(U32)) -> U64
+kd_idi_queries(_, _, _, q, nq, total, _) if q >= nq then total
+kd_idi_queries(kd_xy, kd_meta, qxy, q, nq, total, stack) -> (
+  qp = at_u64(qxy, q.to_nat())
+  qx = qp >> 32
+  qy = qp & 0xFFFFFFFF
+  stack = stack.set(0, 0)
+  (best, stack) = kd_idi_search(kd_xy, kd_meta, qx, qy, max_pos64, 1, stack)
+  kd_idi_queries(kd_xy, kd_meta, qxy, q + 1, nq, total + best, stack)
+)
+
+bench_kdtree_idiomatic : (List(U64), List(U32), List(U64), U64) -> U64
+bench_kdtree_idiomatic(kd_xy, kd_meta, qxy, seed) -> (
+  nq = seed_u32(kd_q, seed)
+  stack = List.repeat(U32.zero, 64)
+  kd_idi_queries(kd_xy, kd_meta, qxy, 0, nq, 0, stack) ^ seed
+)
+
+# --- Optimized KD-Tree: implicit BFS heap layout, near-child-first spine descent + lazy far pruning ---
+
+kd_opt_descend : (List(U64), U32, U64, U64, U64, U32, U32, U32, List(U32), List(U64)) -> (U64, U32, List(U32), List(U64))
+kd_opt_descend(heap, nn, qx, qy, best, idx, axis, sp, far_node, far_d2) -> (
+  p = at_u64(heap, idx.to_nat())
+  dx = qx - (p >> 32)
+  dy = qy - (p & 0xFFFFFFFF)
+  d2 = dx * dx + dy * dy
+  best = if d2 < best then d2 else best
+  left = (idx << 1) + 1
+  if left >= nn return (best, sp, far_node, far_d2)
+  diff = if axis == 0 then dx else dy
+  diff2 = diff * diff
+  go_right = if (diff - 1) < max_pos64 then 1 else U32.zero
+  near = left + go_right
+  far = left + (1 - go_right)
+  naxis = axis ^ 1
+  if diff2 < best then (
+    spn = sp.to_nat()
+    far_node = far_node.set(spn, (far << 1) | naxis)
+    far_d2 = far_d2.set(spn, diff2)
+    kd_opt_descend(heap, nn, qx, qy, best, near, naxis, sp + 1, far_node, far_d2)
+  ) else
+    kd_opt_descend(heap, nn, qx, qy, best, near, naxis, sp, far_node, far_d2)
+)
+
+kd_opt_pop : (List(U64), U32, U64, U64, U64, U32, List(U32), List(U64)) -> (U64, List(U32), List(U64))
+kd_opt_pop(_, _, _, _, best, 0, far_node, far_d2) -> (best, far_node, far_d2)
+kd_opt_pop(heap, nn, qx, qy, best, sp, far_node, far_d2) -> (
+  sp1 = sp - 1
+  sp1n = sp1.to_nat()
+  if at_u64(far_d2, sp1n) < best then (
+    packed = at_u32(far_node, sp1n)
+    (best, sp2, far_node, far_d2) = kd_opt_descend(heap, nn, qx, qy, best, packed >> 1, packed & 1, sp1, far_node, far_d2)
+    kd_opt_pop(heap, nn, qx, qy, best, sp2, far_node, far_d2)
+  ) else
+    kd_opt_pop(heap, nn, qx, qy, best, sp1, far_node, far_d2)
+)
+
+kd_opt_queries : (List(U64), List(U64), U32, U32, U32, U64, List(U32), List(U64)) -> U64
+kd_opt_queries(_, _, _, q, nq, total, _, _) if q >= nq then total
+kd_opt_queries(heap, qxy, nn, q, nq, total, far_node, far_d2) -> (
+  qp = at_u64(qxy, q.to_nat())
+  qx = qp >> 32
+  qy = qp & 0xFFFFFFFF
+  (best, sp, far_node, far_d2) = kd_opt_descend(heap, nn, qx, qy, max_pos64, 0, 0, 0, far_node, far_d2)
+  (best, far_node, far_d2) = kd_opt_pop(heap, nn, qx, qy, best, sp, far_node, far_d2)
+  kd_opt_queries(heap, qxy, nn, q + 1, nq, total + best, far_node, far_d2)
+)
+
+bench_kdtree_optimized : (List(U64), List(U64), U64) -> U64
+bench_kdtree_optimized(heap, qxy, seed) -> (
+  nq = seed_u32(kd_q, seed)
+  nn = seed_u32(kd_n, seed)
+  far_node = List.repeat(U32.zero, 32)
+  far_d2 = List.repeat(U64.zero, 32)
+  kd_opt_queries(heap, qxy, nn, 0, nq, 0, far_node, far_d2) ^ seed
+)
+
+# ============================================================================
+# 4. 2D Integer Edge-Function Triangle Rasterizer (256x256 u32, 1,024 triangles)
+# ============================================================================
+
+tri_init_loop : (Nat, Nat, U64, List(U64), List(U64), List(U64), List(U64), List(U64), List(U64), List(U32)) -> (List(U64), List(U64), List(U64), List(U64), List(U64), List(U64), List(U32))
+tri_init_loop(t, n, _, tx0, ty0, tx1, ty1, tx2, ty2, tcol) if t >= n then (tx0, ty0, tx1, ty1, tx2, ty2, tcol)
+tri_init_loop(t, n, st, tx0, ty0, tx1, ty1, tx2, ty2, tcol) -> (
+  st = splitmix64_step(st)
+  r1 = splitmix64_mix(st)
+  st = splitmix64_step(st)
+  r2 = splitmix64_mix(st)
+  st = splitmix64_step(st)
+  r3 = splitmix64_mix(st)
+  cx = (r1 % 224) - 16
+  cy = ((r1 >> 16) % 224) - 16
+  x0 = cx + ((r1 >> 32) % 96)
+  y0 = cy + ((r1 >> 48) % 96)
+  x1 = cx + (r2 % 96)
+  y1 = cy + ((r2 >> 16) % 96)
+  x2 = cx + ((r2 >> 32) % 96)
+  y2 = cy + ((r2 >> 48) % 96)
+  area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+  (x1, y1, x2, y2) = if area2 >= sign64 then (x2, y2, x1, y1)
+  if area2 == 0 then (x0 + 17, y0 + 3, x0 + 5, y0 + 19)
+  else (x1, y1, x2, y2)
+  col = U32.wrap((r3 & 0xFFFFFFFF).to_nat()) | 1
+  tri_init_loop(t + 1, n, st, tx0.append(x0), ty0.append(y0), tx1.append(x1), ty1.append(y1), tx2.append(x2), ty2.append(y2), tcol.append(col))
+)
+
+tri_init : {} -> (List(U64), List(U64), List(U64), List(U64), List(U64), List(U64), List(U32))
+tri_init({}) -> tri_init_loop(0, tri_n.to_nat(), 0x445566778899AABB, [], [], [], [], [], [], [])
+
+fb_checksum_u32 : (List(U32), Nat, Nat, U64, U64) -> U64
+fb_checksum_u32(_, i, n, sum, xh) if i >= n then sum ^ (xh << 1) ^ (xh >> 1)
+fb_checksum_u32(fb, i, n, sum, xh) -> (
+  v = U64.of_u32(at_u32(fb, i))
+  iu = U64.wrap(i)
+  nsum = sum + v * (iu + 1)
+  nxh = xh ^ (v * (0x9e3779b97f4a7c15 ^ iu))
+  fb_checksum_u32(fb, i + 1, n, nsum, nxh)
+)
+
+# --- Idiomatic Triangle Rasterizer: recompute edge functions per pixel (all unboxed) ---
+
+tri_idi_row : (List(U32), U32, U32, U32, U64, U64, U64, U64, U64, U64, U64, U32) -> List(U32)
+tri_idi_row(fb, px, max_x, _, _, _, _, _, _, _, _, _) if px > max_x then fb
+tri_idi_row(fb, px, max_x, idx, py, x0, y0, x1, y1, x2, y2, col) -> (
+  px_u = U64.of_u32(px)
+  e0 = (x1 - x0) * (py - y0) - (y1 - y0) * (px_u - x0)
+  e1 = (x2 - x1) * (py - y1) - (y2 - y1) * (px_u - x1)
+  e2 = (x0 - x2) * (py - y2) - (y0 - y2) * (px_u - x2)
+  fb = if ((e0 | e1) | e2) < sign64 then (
+    in_ = idx.to_nat()
+    fb.set(in_, at_u32(fb, in_) ^ col)
+  ) else fb
+  tri_idi_row(fb, px + 1, max_x, idx + 1, py, x0, y0, x1, y1, x2, y2, col)
+)
+
+tri_idi_y : (List(U32), U32, U32, U32, U32, U64, U64, U64, U64, U64, U64, U32) -> List(U32)
+tri_idi_y(fb, py, max_y, _, _, _, _, _, _, _, _, _) if py > max_y then fb
+tri_idi_y(fb, py, max_y, min_x, max_x, x0, y0, x1, y1, x2, y2, col) -> (
+  fb = tri_idi_row(fb, min_x, max_x, (py << 8) + min_x, U64.of_u32(py), x0, y0, x1, y1, x2, y2, col)
+  tri_idi_y(fb, py + 1, max_y, min_x, max_x, x0, y0, x1, y1, x2, y2, col)
+)
+
+tri_idi_loop : (List(U32), List(U64), List(U64), List(U64), List(U64), List(U64), List(U64), List(U32), Nat, Nat) -> List(U32)
+tri_idi_loop(fb, _, _, _, _, _, _, _, t, nt) if t >= nt then fb
+tri_idi_loop(fb, tx0, ty0, tx1, ty1, tx2, ty2, tcol, t, nt) -> (
+  x0 = at_u64(tx0, t)
+  y0 = at_u64(ty0, t)
+  x1 = at_u64(tx1, t)
+  y1 = at_u64(ty1, t)
+  x2 = at_u64(tx2, t)
+  y2 = at_u64(ty2, t)
+  min_xs = smin64(x0, smin64(x1, x2))
+  max_xs = smax64(x0, smax64(x1, x2))
+  min_ys = smin64(y0, smin64(y1, y2))
+  max_ys = smax64(y0, smax64(y1, y2))
+  if max_xs >= sign64 | max_ys >= sign64 return tri_idi_loop(fb, tx0, ty0, tx1, ty1, tx2, ty2, tcol, t + 1, nt)
+  if (min_xs < sign64 & min_xs >= 256) | (min_ys < sign64 & min_ys >= 256) return tri_idi_loop(fb, tx0, ty0, tx1, ty1, tx2, ty2, tcol, t + 1, nt)
+  min_x = if min_xs >= sign64 then U32.zero else U32.wrap(min_xs.to_nat())
+  max_x = if max_xs >= 256 then U32.wrap(255) else U32.wrap(max_xs.to_nat())
+  min_y = if min_ys >= sign64 then U32.zero else U32.wrap(min_ys.to_nat())
+  max_y = if max_ys >= 256 then U32.wrap(255) else U32.wrap(max_ys.to_nat())
+  if min_x > max_x | min_y > max_y return tri_idi_loop(fb, tx0, ty0, tx1, ty1, tx2, ty2, tcol, t + 1, nt)
+  col = at_u32(tcol, t)
+  fb = tri_idi_y(fb, min_y, max_y, min_x, max_x, x0, y0, x1, y1, x2, y2, col)
+  tri_idi_loop(fb, tx0, ty0, tx1, ty1, tx2, ty2, tcol, t + 1, nt)
+)
+
+bench_triangle_raster_idiomatic : (List(U64), List(U64), List(U64), List(U64), List(U64), List(U64), List(U32), U64) -> U64
+bench_triangle_raster_idiomatic(tx0, ty0, tx1, ty1, tx2, ty2, tcol, seed) -> (
+  nt = seed_u32(tri_n, seed).to_nat()
+  nf = seed_u32(fb_n, seed).to_nat()
+  fb = tri_idi_loop(List.repeat(U32.zero, nf), tx0, ty0, tx1, ty1, tx2, ty2, tcol, 0, nt)
+  fb_checksum_u32(fb, 0, nf, 0, 0) ^ seed
+)
+
+# --- Optimized Triangle Rasterizer: incremental vertical edge-stepper + exact span bounds + 4x unrolled U64 (8px) span XOR ---
+
+# Exact invariant-divisor reciprocal ceil(2^32 / |dx|) for 1 <= |dx| <= 255, 0 <= num < 131072
+edge_inv : U64 -> U64
+edge_inv(dx) -> (
+  if dx == 0 return 0
+  adx = if dx >= sign64 then 0 - dx else dx
+  (0x100000000 + adx - 1) / adx
+)
+
+# Clip horizontal offset interval [t_lo, t_hi] against re + t * dx >= 0 (re, dx signed two's-complement U64)
+edge_clip : (U64, U64, U64, U64, U64) -> (U64, U64)
+edge_clip(re, dx, inv, t_lo, t_hi) -> (
+  if t_lo > t_hi return (t_lo, t_hi)
+  if dx == 0 return (if re >= sign64 then (1, 0) else (t_lo, t_hi))
+  if dx < sign64 return (
+    if re < sign64 return (t_lo, t_hi)
+    req = (((0 - re) + dx - 1) * inv) >> 32
+    nlo = if req > t_lo then req else t_lo
+    (nlo, t_hi)
+  )
+  if re >= sign64 return (1, 0)
+  lim = (re * inv) >> 32
+  nhi = if lim < t_hi then lim else t_hi
+  (t_lo, nhi)
+)
+
+tri_xor_words_tail : (List(U64), Nat, Nat, U64) -> List(U64)
+tri_xor_words_tail(fb, w, w_end, _) if w > w_end then fb
+tri_xor_words_tail(fb, w, w_end, col2) -> tri_xor_words_tail(fb.set(w, at_u64(fb, w) ^ col2), w + 1, w_end, col2)
+
+tri_xor_words_4x : (List(U64), Nat, Nat, U64) -> List(U64)
+tri_xor_words_4x(fb, w, w_end, col2) if w + 3 > w_end then tri_xor_words_tail(fb, w, w_end, col2)
+tri_xor_words_4x(fb, w, w_end, col2) -> (
+  fb = fb.set(w, at_u64(fb, w) ^ col2)
+  fb = fb.set(w + 1, at_u64(fb, w + 1) ^ col2)
+  fb = fb.set(w + 2, at_u64(fb, w + 2) ^ col2)
+  fb = fb.set(w + 3, at_u64(fb, w + 3) ^ col2)
+  tri_xor_words_4x(fb, w + 4, w_end, col2)
+)
+
+tri_xor_span : (List(U64), U32, U32, U64, U64) -> List(U64)
+tri_xor_span(fb, lo, hi, col64, col2) -> (
+  (fb, lo) = if (lo & 1) == 1 then (
+    w = (lo >> 1).to_nat()
+    (fb.set(w, at_u64(fb, w) ^ (col64 << 32)), lo + 1)
+  ) else (fb, lo)
+  if lo > hi return fb
+  (fb, hi) = if (hi & 1) == 0 then (
+    w = (hi >> 1).to_nat()
+    (fb.set(w, at_u64(fb, w) ^ col64), hi - 1)
+  ) else (fb, hi)
+  if lo > hi return fb
+  tri_xor_words_4x(fb, (lo >> 1).to_nat(), (hi >> 1).to_nat(), col2)
+)
+
+tri_opt_y : (List(U64), U32, U32, U32, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64, U64) -> List(U64)
+tri_opt_y(fb, py, max_y, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) if py > max_y then fb
+tri_opt_y(fb, py, max_y, min_x, max_t, re0, re1, re2, dx0, dx1, dx2, inv0, inv1, inv2, dy0, dy1, dy2, col64, col2) -> (
+  (t_lo, t_hi) = edge_clip(re0, dx0, inv0, 0, max_t)
+  (t_lo, t_hi) = edge_clip(re1, dx1, inv1, t_lo, t_hi)
+  (t_lo, t_hi) = edge_clip(re2, dx2, inv2, t_lo, t_hi)
+  fb = if t_lo <= t_hi then (
+    row_min = (py << 8) + min_x
+    lo = row_min + U32.wrap(t_lo.to_nat())
+    hi = row_min + U32.wrap(t_hi.to_nat())
+    tri_xor_span(fb, lo, hi, col64, col2)
+  ) else fb
+  tri_opt_y(fb, py + 1, max_y, min_x, max_t, re0 + dy0, re1 + dy1, re2 + dy2, dx0, dx1, dx2, inv0, inv1, inv2, dy0, dy1, dy2, col64, col2)
+)
+
+tri_opt_loop : (List(U64), List(U64), List(U64), List(U64), List(U64), List(U64), List(U64), List(U32), Nat, Nat) -> List(U64)
+tri_opt_loop(fb, _, _, _, _, _, _, _, t, nt) if t >= nt then fb
+tri_opt_loop(fb, tx0, ty0, tx1, ty1, tx2, ty2, tcol, t, nt) -> (
+  x0 = at_u64(tx0, t)
+  y0 = at_u64(ty0, t)
+  x1 = at_u64(tx1, t)
+  y1 = at_u64(ty1, t)
+  x2 = at_u64(tx2, t)
+  y2 = at_u64(ty2, t)
+  min_xs = smin64(x0, smin64(x1, x2))
+  max_xs = smax64(x0, smax64(x1, x2))
+  min_ys = smin64(y0, smin64(y1, y2))
+  max_ys = smax64(y0, smax64(y1, y2))
+  if max_xs >= sign64 | max_ys >= sign64 return tri_opt_loop(fb, tx0, ty0, tx1, ty1, tx2, ty2, tcol, t + 1, nt)
+  if (min_xs < sign64 & min_xs >= 256) | (min_ys < sign64 & min_ys >= 256) return tri_opt_loop(fb, tx0, ty0, tx1, ty1, tx2, ty2, tcol, t + 1, nt)
+  min_x = if min_xs >= sign64 then U32.zero else U32.wrap(min_xs.to_nat())
+  max_x = if max_xs >= 256 then U32.wrap(255) else U32.wrap(max_xs.to_nat())
+  min_y = if min_ys >= sign64 then U32.zero else U32.wrap(min_ys.to_nat())
+  max_y = if max_ys >= 256 then U32.wrap(255) else U32.wrap(max_ys.to_nat())
+  if min_x > max_x | min_y > max_y return tri_opt_loop(fb, tx0, ty0, tx1, ty1, tx2, ty2, tcol, t + 1, nt)
+  dx0 = y0 - y1
+  dy0 = x1 - x0
+  dx1 = y1 - y2
+  dy1 = x2 - x1
+  dx2 = y2 - y0
+  dy2 = x0 - x2
+  inv0 = edge_inv(dx0)
+  inv1 = edge_inv(dx1)
+  inv2 = edge_inv(dx2)
+  min_xu = U64.of_u32(min_x)
+  min_yu = U64.of_u32(min_y)
+  re0 = dy0 * (min_yu - y0) + dx0 * (min_xu - x0)
+  re1 = dy1 * (min_yu - y1) + dx1 * (min_xu - x1)
+  re2 = dy2 * (min_yu - y2) + dx2 * (min_xu - x2)
+  col64 = U64.of_u32(at_u32(tcol, t))
+  col2 = (col64 << 32) | col64
+  max_t = U64.of_u32(max_x - min_x)
+  fb = tri_opt_y(fb, min_y, max_y, min_x, max_t, re0, re1, re2, dx0, dx1, dx2, inv0, inv1, inv2, dy0, dy1, dy2, col64, col2)
+  tri_opt_loop(fb, tx0, ty0, tx1, ty1, tx2, ty2, tcol, t + 1, nt)
+)
+
+fb_checksum_u64_pairs : (List(U64), Nat, Nat, U64, U64) -> U64
+fb_checksum_u64_pairs(_, w, nw, sum, xh) if w >= nw then sum ^ (xh << 1) ^ (xh >> 1)
+fb_checksum_u64_pairs(fb, w, nw, sum, xh) -> (
+  pair = at_u64(fb, w)
+  v0 = pair & 0xFFFFFFFF
+  v1 = pair >> 32
+  i0 = U64.wrap(w << 1)
+  i1 = i0 + 1
+  sum1 = sum + v0 * (i0 + 1) + v1 * (i1 + 1)
+  xh1 = xh ^ (v0 * (0x9e3779b97f4a7c15 ^ i0)) ^ (v1 * (0x9e3779b97f4a7c15 ^ i1))
+  fb_checksum_u64_pairs(fb, w + 1, nw, sum1, xh1)
+)
+
+bench_triangle_raster_optimized : (List(U64), List(U64), List(U64), List(U64), List(U64), List(U64), List(U32), U64) -> U64
+bench_triangle_raster_optimized(tx0, ty0, tx1, ty1, tx2, ty2, tcol, seed) -> (
+  nt = seed_u32(tri_n, seed).to_nat()
+  nw = (seed_u32(fb_n, seed) >> 1).to_nat()
+  fb = tri_opt_loop(List.repeat(U64.zero, nw), tx0, ty0, tx1, ty1, tx2, ty2, tcol, 0, nt)
+  fb_checksum_u64_pairs(fb, 0, nw, 0, 0) ^ seed
+)
+
+# ============================================================================
+# Main
+# ============================================================================
+
+main!(host) -> (
+  ch_pts = ch_init({})
+  (bx0, bx1, by0, by1) = aabb_init({})
+  (kd_xy, kd_meta, heap_xy, qxy) = kd_init({})
+  (tx0, ty0, tx1, ty1, tx2, ty2, tcol) = tri_init({})
+
+  bench_run!(host, "convex_hull", "idiomatic", |seed| bench_convex_hull_idiomatic(ch_pts, seed), 15000000, 15)
+  bench_run!(host, "convex_hull", "optimized", |seed| bench_convex_hull_optimized(ch_pts, seed), 15000000, 15)
+  bench_run!(host, "aabb_broadphase", "idiomatic", |seed| bench_aabb_idiomatic(bx0, bx1, by0, by1, seed), 15000000, 15)
+  bench_run!(host, "aabb_broadphase", "optimized", |seed| bench_aabb_optimized(bx0, bx1, by0, by1, seed), 15000000, 15)
+  bench_run!(host, "kdtree_nn", "idiomatic", |seed| bench_kdtree_idiomatic(kd_xy, kd_meta, qxy, seed), 15000000, 15)
+  bench_run!(host, "kdtree_nn", "optimized", |seed| bench_kdtree_optimized(heap_xy, qxy, seed), 15000000, 15)
+  bench_run!(host, "triangle_raster", "idiomatic", |seed| bench_triangle_raster_idiomatic(tx0, ty0, tx1, ty1, tx2, ty2, tcol, seed), 15000000, 15)
+  bench_run!(host, "triangle_raster", "optimized", |seed| bench_triangle_raster_optimized(tx0, ty0, tx1, ty1, tx2, ty2, tcol, seed), 15000000, 15)
+  host.exit!(0)
+)

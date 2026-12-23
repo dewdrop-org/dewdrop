@@ -1352,6 +1352,23 @@ fn a64_bw_thread_block(tape: Words, target_in: U32) -> U32 {
     target
 }
 
+fn a64_bw_src_is_zext_u8(tape: Words, src: U32) -> Bool {
+    let len = tape.length;
+    if src < TAPE_FIRST_ROW { return false; }
+    if src >= len { return false; }
+    prove src >= TAPE_FIRST_ROW && src < len;
+    if tape[src + 6] != TY_U8 { return false; }
+    let sop = tape[src];
+    if sop == OP_BYTES_LOAD8 || sop == OP_MEM_LOAD || sop == OP_PACKED_LOAD_U8 || sop == OP_PARAM_U8 {
+        return true;
+    }
+    if sop == OP_RUNTIME_CALL {
+        let svc = tape[src + 1] & RUNTIME_SVC_MASK;
+        return svc == SVC_ARRAY_GET32 || svc == SVC_VIEW_GET32 || svc == SVC_REF_GET32;
+    }
+    false
+}
+
 fn a64_bw_has_probe_at(probes: Words, row: U32) -> Bool {
     let pcnt = probes.length / PROBE_STRIDE;
     var idx = 0u32;
@@ -1767,6 +1784,12 @@ fn a64_bw_mark_seg_busy(bw_rows: Words, seg_pool: Words, lo_hi: U64, reg_bit: U3
     }
 }
 
+fn a64_bw_param_fp_reg(pty: U32, ph: U32) -> U32 {
+    returns(r => r <= 31u32)
+    let raw = ph & 31u32;
+    if vector_type(pty) { raw } else { arm_fp_home_reg(raw) }
+}
+
 // Compute per-segment available volatile GP (`x0..x15`) and FP (`v0..v7`, `v16..v31`) pools.
 // Excludes any static VGP home (`HOME_GP_TAG`), volatile/register-leaf home, `gp_consts`,
 // `fp_consts`, static FP/vector home (`HOME_XMM_TAG`), and probe reg homes across their live spans.
@@ -1823,20 +1846,28 @@ fn a64_bw_compute_seg_pools(env: A64BwEnv, tbl: A64BwTables) -> Unit {
         }
         fci = fci + 1;
     }
-    let plen = pmap.length;
-    var pk = 0u32;
-    while pk < plen {
-        invariant pk <= plen
-        decreases plen - pk
-        let ph = pmap[pk];
-        if ph >= HOME_GP_TAG && ph < HOME_XMM_TAG {
-            let r = ph & 31u32;
-            if r < 16 { global_gp_used = global_gp_used | (1u32 << r); }
-        } else if ph >= HOME_XMM_TAG {
-            let fr = if has_vectors { ph & 31u32 } else { arm_fp_home_reg(ph & 31u32) };
-            if fr < 32 { global_fp_used = global_fp_used | (1u32 << fr); }
+    let entry_p = tape[5];
+    let p_lim_i = if entry_p > 7 && entry_p <= end { entry_p / 7u32 } else { end / 7u32 };
+    var pi_p = 0u32;
+    while pi_p < p_lim_i {
+        invariant pi_p <= p_lim_i
+        decreases p_lim_i - pi_p
+        if pi_p >= 1u32 {
+            let p_row = pi_p * 7u32;
+            let pop = tape[p_row];
+            if pop == OP_PARAM || pop == OP_PARAM_U8 {
+                let pidx = tape[p_row + 1];
+                let ph = if pidx < pmap.length { pmap[pidx] } else { tape[p_row + 5] };
+                if ph >= HOME_GP_TAG && ph < HOME_XMM_TAG {
+                    let r = ph & 31u32;
+                    if r < 16 { global_gp_used = global_gp_used | (1u32 << r); }
+                } else if ph >= HOME_XMM_TAG {
+                    let fr = a64_bw_param_fp_reg(tape[p_row + 6], ph);
+                    global_fp_used = global_fp_used | (1u32 << fr);
+                }
+            }
         }
-        pk = pk + 1;
+        pi_p = pi_p + 1u32;
     }
 
     let base_gp = A64_BW_GP_POOL_ALL & (U32_MAX ^ global_gp_used);
@@ -2084,6 +2115,7 @@ fn a64_bw_phase1_plan_rows(env: A64BwEnv, tbl: A64BwTables, pre: A64BwPre) -> Un
     let arm_opt = !arm_win(code) && !native_register_leaf(code);
     let end = tape.length;
     let shared_z_cands: Array<U32> = [];
+    let shared_addr_cands: Array<U32> = [];
     let n_rows = end / 7;
 
     a64_bw_init_rows_and_cfg(tape, bw_rows);
@@ -2202,6 +2234,10 @@ fn a64_bw_phase1_plan_rows(env: A64BwEnv, tbl: A64BwTables, pre: A64BwPre) -> Un
                 let orig_blk_pc = tape[fwd_row + 1];
                 let vl_res = arm_emit_vec_plan(pre.code, tape, fwd_row, probes, actions, vplans);
                 if vl_res != 0 {
+                    if check_clobbers && module[module_info(module) + MOD_INFO_NATIVE_DIAG] == 0 {
+                        let vce = native_arm_vec_chunk_check_clobbers(code, pre.code, u32_pair(b0_v, pre.code[0]), tape, vplans, fwd_row);
+                        if vce != 0 { module[module_info(module) + MOD_INFO_NATIVE_DIAG] = vce; }
+                    }
                     var bind_mode = A64_BW_PRE_BIND_AFTER;
                     var disp_pack = 0u32;
                     if vl_res == 2 {
@@ -2663,6 +2699,10 @@ fn a64_bw_phase1_plan_rows(env: A64BwEnv, tbl: A64BwTables, pre: A64BwPre) -> Un
                         bw_rows[rb + A64_BW_F_AUX2] = 0; // fallback arm_emit_slot_fast
                         cur_seg = cur_seg + 1;
                     }
+                    if probes.length != 0 && fwd_row != tape[5] && a64_bw_has_probe_at(probes, fwd_row) {
+                        bw_rows[rb + A64_BW_F_ESCAPES] = 1;
+                        cur_seg = cur_seg + 1;
+                    }
                     fwd_row = fwd_row + 7;
                     continue;
                 }
@@ -2728,6 +2768,10 @@ fn a64_bw_phase1_plan_rows(env: A64BwEnv, tbl: A64BwTables, pre: A64BwPre) -> Un
                 }
                 cur_seg = cur_seg + 1;
             }
+            if probes.length != 0 && fwd_row != tape[5] && op == OP_RUNTIME_CALL && a64_bw_has_probe_at(probes, fwd_row) {
+                bw_rows[rb + A64_BW_F_ESCAPES] = 1;
+                cur_seg = cur_seg + 1;
+            }
             fwd_row = fwd_row + 7;
             continue;
         }
@@ -2782,6 +2826,22 @@ fn a64_bw_phase1_plan_rows(env: A64BwEnv, tbl: A64BwTables, pre: A64BwPre) -> Un
                     let r0 = a64_bw_record_read_belady(code, tape, bn, u32_pair(cur_seg, ri), h_stamp);
                     a64_bw_record_belady_slot(bw_uses, ri, 0, r0);
                     if (r0 & 1) != 0 { mkm = mkm | A64_BW_KEEP_L; }
+                } else if a64_bw_can_multi_fold_addr(tape, bw_rows, addr_n, result) &&
+                    ((tape[addr_n + 3] & U32_SIGN_BIT) == 0u32 || tape[bn] == OP_CONST ||
+                        tidx_widen_interval_end(env.tidx, bn, tape[bn + 4]) >= tidx_widen_interval_end(env.tidx, addr_n, tape[addr_n + 4])) &&
+                    a64_bw_val_not_skipped(tape, bw_rows, bn) &&
+                    (tape[bn] == OP_CONST || tape[bn] == OP_PARAM || tape[bn + 5] != 0) &&
+                    a64_bw_val_unclobbered_skip(
+                        code, tape, bw_rows,
+                        u32_pair(bn, fwd_row),
+                        u32_pair(bn, 0u32), 0u64
+                    ) {
+                    amode = 1u32;
+                    shared_addr_cands.push(addr_n);
+                    a64_bw_touch_row_use(tape, bn, cur_seg, bw_rows);
+                    let r0 = a64_bw_record_read_belady(code, tape, bn, u32_pair(cur_seg, ri), h_stamp);
+                    a64_bw_record_belady_slot(bw_uses, ri, 0, r0);
+                    if (r0 & 1) != 0 { mkm = mkm | A64_BW_KEEP_L; }
                 }
             } else if idx_i != 0u64 {
                 let bn = unalias(tape, u32_low(idx_i));
@@ -2827,10 +2887,23 @@ fn a64_bw_phase1_plan_rows(env: A64BwEnv, tbl: A64BwTables, pre: A64BwPre) -> Un
                     a64_bw_val_not_skipped(tape, bw_rows, bn) &&
                     (tape[bn] == OP_CONST || tape[bn] == OP_PARAM || tape[bn + 5] != 0) &&
                     a64_bw_val_unclobbered_skip(code, tape, bw_rows, u32_pair(addr_n, fwd_row), u32_pair(bn, z_n), u32_pair(addr_n, sk_sh));
+                let in_rb = (in_raw / 7) * A64_BW_ROW_STRIDE;
+                let in_pl = bw_rows[in_rb + A64_BW_F_PLAN];
+                let in_can_fwd = (in_pl == A64_BW_PLAN_NORMAL && bw_rows[in_rb + A64_BW_F_AUX] == 1u32 &&
+                        tape[in_raw] != OP_CALL && tape[in_raw] != OP_EDGE && tape[in_raw] != OP_BLOCK &&
+                        tape[in_raw] != OP_BRANCH && tape[in_raw] != OP_RETURN &&
+                        !vector_type(tape[in_raw + 6]) && !a64_bw_op_produces_fp(tape, in_raw)) ||
+                    (in_pl == A64_BW_PLAN_MEM_OP && tape[in_raw] == OP_MEM_LOAD && !float_type(tape[in_raw + 6])) ||
+                    in_pl == A64_BW_PLAN_FUSED_ALU;
+                let in_fwd_ok = !is_st || !native_forwarded(tape, val_n);
+                let in_is_fwd = native_forwarded(tape, in_raw) && in_fwd_ok && in_can_fwd &&
+                    bw_rows[in_rb + A64_BW_F_SEG] == cur_seg &&
+                    (tape[in_raw + 3] & (U32_SIGN_BIT | U32_LOW28_MASK)) == 1u32 &&
+                    a64_bw_fwd_adjacent_skip(tape, bw_rows, u32_pair(in_raw, fwd_row), u32_pair(addr_n, sk_sh), z_n);
                 let in_ok = can_a &&
-                    a64_bw_val_not_skipped(tape, bw_rows, in_raw) &&
+                    a64_bw_val_not_skipped(tape, bw_rows, in_raw) && (in_is_fwd || (
                     (tape[in_raw] == OP_CONST || tape[in_raw] == OP_PARAM || tape[in_raw + 5] != 0) &&
-                    a64_bw_val_unclobbered_skip(code, tape, bw_rows, u32_pair(in_raw, fwd_row), u32_pair(in_raw, z_n), u32_pair(addr_n, sk_sh));
+                    a64_bw_val_unclobbered_skip(code, tape, bw_rows, u32_pair(in_raw, fwd_row), u32_pair(in_raw, z_n), u32_pair(addr_n, sk_sh))));
                 if bn_ok && in_ok {
                     if fused_sh_add {
                         bw_rows[sh_rb + A64_BW_F_PLAN] = A64_BW_PLAN_SKIP;
@@ -2841,6 +2914,29 @@ fn a64_bw_phase1_plan_rows(env: A64BwEnv, tbl: A64BwTables, pre: A64BwPre) -> Un
                     if z_n != 0u32 { let _ = a64_bw_try_skip_folded_addr(tape, bw_rows, z_n, cur_seg, result); }
                     else if shared_z != 0u32 { shared_z_cands.push(shared_z); }
                     amode = 2u32;
+                    a64_bw_touch_row_use(tape, bn, cur_seg, bw_rows);
+                    a64_bw_touch_row_use(tape, in_raw, cur_seg, bw_rows);
+                    let r0 = a64_bw_record_read_belady(code, tape, bn, u32_pair(cur_seg, ri), h_stamp);
+                    a64_bw_record_belady_slot(bw_uses, ri, 0, r0);
+                    if (r0 & 1) != 0 { mkm = mkm | A64_BW_KEEP_L; }
+                } else if !can_a && a64_bw_can_multi_fold_addr(tape, bw_rows, addr_n, result) &&
+                    ((tape[addr_n + 3] & U32_SIGN_BIT) == 0u32 || (
+                        (tape[bn] == OP_CONST ||
+                            tidx_widen_interval_end(env.tidx, bn, tape[bn + 4]) >= tidx_widen_interval_end(env.tidx, addr_n, tape[addr_n + 4])) &&
+                        (tape[in_raw] == OP_CONST ||
+                            tidx_widen_interval_end(env.tidx, in_raw, tape[in_raw + 4]) >= tidx_widen_interval_end(env.tidx, addr_n, tape[addr_n + 4])))) &&
+                    a64_bw_val_not_skipped(tape, bw_rows, bn) &&
+                    (tape[bn] == OP_CONST || tape[bn] == OP_PARAM || tape[bn + 5] != 0) &&
+                    a64_bw_val_unclobbered_skip(
+                        code, tape, bw_rows,
+                        u32_pair(bn, fwd_row),
+                        u32_pair(bn, 0u32), 0u64
+                    ) &&
+                    a64_bw_val_not_skipped(tape, bw_rows, in_raw) &&
+                    (tape[in_raw] == OP_CONST || tape[in_raw] == OP_PARAM || tape[in_raw + 5] != 0) &&
+                    a64_bw_val_unclobbered_skip(code, tape, bw_rows, u32_pair(in_raw, fwd_row), u32_pair(in_raw, 0u32), 0u64) {
+                    amode = 2u32;
+                    shared_addr_cands.push(addr_n);
                     a64_bw_touch_row_use(tape, bn, cur_seg, bw_rows);
                     a64_bw_touch_row_use(tape, in_raw, cur_seg, bw_rows);
                     let r0 = a64_bw_record_read_belady(code, tape, bn, u32_pair(cur_seg, ri), h_stamp);
@@ -2946,6 +3042,10 @@ fn a64_bw_phase1_plan_rows(env: A64BwEnv, tbl: A64BwTables, pre: A64BwPre) -> Un
                 bw_rows[rb + A64_BW_F_PLAN] = A64_BW_PLAN_SLOT_FAST;
                 bw_rows[rb + A64_BW_F_AUX] = ac_idx2;
                 bw_rows[rb + A64_BW_F_AUX2] = 0;
+                cur_seg = cur_seg + 1;
+            }
+            if probes.length != 0 && fwd_row != tape[5] && op == OP_OBJECT_LOAD && a64_bw_has_probe_at(probes, fwd_row) {
+                bw_rows[rb + A64_BW_F_ESCAPES] = 1;
                 cur_seg = cur_seg + 1;
             }
             fwd_row = fwd_row + 7;
@@ -3203,6 +3303,66 @@ fn a64_bw_phase1_plan_rows(env: A64BwEnv, tbl: A64BwTables, pre: A64BwPre) -> Un
         bw_rows[rb + A64_BW_F_AUX] = 0; // fallback native_*
         cur_seg = cur_seg + 1;
         fwd_row = fwd_row + 7;
+    }
+
+    // Skip multi-use address computations when every use folded into OP_MEM_LOAD/OP_MEM_STORE.
+    let alen = shared_addr_cands.length;
+    if alen != 0u32 {
+        var ai = 0u32;
+        while ai < alen {
+            invariant ai <= alen
+            decreases alen - ai
+            let ar = shared_addr_cands[ai];
+            let arb = (ar / 7) * A64_BW_ROW_STRIDE;
+            if bw_rows[arb + A64_BW_F_PLAN] == A64_BW_PLAN_NORMAL {
+                var cnt = 0u32;
+                var aj = ai;
+                while aj < alen {
+                    invariant aj <= alen
+                    decreases alen - aj
+                    if shared_addr_cands[aj] == ar { cnt = cnt + 1u32; }
+                    aj = aj + 1u32;
+                }
+                if cnt == (tape[ar + 3] & U32_LOW28_MASK) {
+                    bw_rows[arb + A64_BW_F_PLAN] = A64_BW_PLAN_SKIP;
+                    if tape[ar] == OP_I64_ADD {
+                        let al = a64_peel_rebrand(tape, tape[ar + 1]);
+                        let ar2 = a64_peel_rebrand(tape, tape[ar + 2]);
+                        var sh_c = 0u32;
+                        if tape[ar2] == OP_I64_SHL || tape[ar2] == OP_I64_EXTEND_I32_U || tape[ar2] == OP_I64_EXTEND_I32_S {
+                            sh_c = ar2;
+                        } else if tape[al] == OP_I64_SHL || tape[al] == OP_I64_EXTEND_I32_U || tape[al] == OP_I64_EXTEND_I32_S {
+                            sh_c = al;
+                        }
+                        if sh_c >= TAPE_FIRST_ROW && sh_c != result &&
+                            (tape[sh_c + 3] & (U32_SIGN_BIT | U32_LOW28_MASK)) == 1u32 &&
+                            bw_rows[(sh_c / 7) * A64_BW_ROW_STRIDE + A64_BW_F_PLAN] == A64_BW_PLAN_NORMAL {
+                            var sh_ok = tape[sh_c] != OP_I64_SHL;
+                            if tape[sh_c] == OP_I64_SHL {
+                                let sa_c = unalias(tape, tape[sh_c + 2]);
+                                if tape[sa_c] == OP_CONST {
+                                    let sb_c = constant_bits_at(tape, sa_c);
+                                    if u32_high(sb_c) == 0u32 && u32_low(sb_c) <= 3u32 { sh_ok = true; }
+                                }
+                            }
+                            if sh_ok {
+                                bw_rows[(sh_c / 7) * A64_BW_ROW_STRIDE + A64_BW_F_PLAN] = A64_BW_PLAN_SKIP;
+                                if tape[sh_c] == OP_I64_SHL {
+                                    let zc = a64_peel_rebrand(tape, tape[sh_c + 1]);
+                                    if zc >= TAPE_FIRST_ROW && zc != result &&
+                                        (tape[zc] == OP_I64_EXTEND_I32_U || tape[zc] == OP_I64_EXTEND_I32_S) &&
+                                        (tape[zc + 3] & (U32_SIGN_BIT | U32_LOW28_MASK)) == 1u32 &&
+                                        bw_rows[(zc / 7) * A64_BW_ROW_STRIDE + A64_BW_F_PLAN] == A64_BW_PLAN_NORMAL {
+                                        bw_rows[(zc / 7) * A64_BW_ROW_STRIDE + A64_BW_F_PLAN] = A64_BW_PLAN_SKIP;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ai = ai + 1u32;
+        }
     }
 
     // Skip shared OP_I64_EXTEND_I32_S/U rows when every single use folded into indexed addressing.
@@ -3826,7 +3986,13 @@ fn a64_bw_emit_scalar_gp(em: A64BwEmit, tape: Words, bw_rows: Words, bw_uses: Wo
             if src_ty == TY_U8 { let _ = arm_zero_u8_reg(ins, out_r, sr); }
             else if src_ty == TY_I8 { let _ = arm_sext_i8_reg(ins, out_r, sr); }
             else { let _ = arm_sext_i16_reg(ins, out_r, sr); }
-        } else if src_ty == TY_U8 { let _ = arm_zero_u8_reg(ins, out_r, sr); }
+        } else if src_ty == TY_U8 {
+            if a64_bw_src_is_zext_u8(tape, src_u) {
+                if out_r != sr { let _ = arm_move_reg(ins, out_r, sr, wide); }
+            } else {
+                let _ = arm_zero_u8_reg(ins, out_r, sr);
+            }
+        }
         else if src_ty == TY_I8 { let _ = arm_sext_i8_reg(ins, out_r, sr); }
         else if src_ty == TY_U16 { let _ = arm_zero_u16_reg(ins, out_r, sr); }
         else if src_ty == TY_I16 { let _ = arm_sext_i16_reg(ins, out_r, sr); }
@@ -5011,6 +5177,7 @@ fn a64_bw_val_unclobbered_skip(code: Words, tape: Words, bw_rows: Words, span: U
     let rem = to_row - from_row;
     if rem <= 7u32 { return true; }
     let vr = arm_home_reg(code, h);
+    let vr_vol = vr < 19u32;
     let diff = rem - 7u32;
     let cnt = (diff - 1u32) / 7u32 + 1u32;
     var k = 0u32;
@@ -5026,16 +5193,23 @@ fn a64_bw_val_unclobbered_skip(code: Words, tape: Words, bw_rows: Words, span: U
                 while mv != 0u32 {
                     if live_move(tape, mv) {
                         let mh = tape[tape[mv + 6] + 5];
-                        if mh != 0u32 && (mh == h || (vr < 32u32 && arm_home_reg(code, mh) == vr)) { return false; }
+                        if mh == h || (vr < 32u32 && arm_home_reg(code, mh) == vr) { return false; }
                     }
                     mv = tape[mv + 2];
                 }
+            } else if vr_vol && (op == OP_CALL || op == OP_CALL_INDIRECT || op == OP_MEM_BULK ||
+                ((op == OP_RUNTIME_CALL || packed_mem_op(op)) && (tape[r + 1] & RUNTIME_SVC_HOISTED_BIT) == 0u32) ||
+                native_call_like_op(op) || op == OP_OBJECT_ELIDED || op == OP_OBJECT_ALLOC ||
+                op == OP_OBJECT_STORE || op == OP_OBJECT_LOAD || op == OP_OBJECT_REPLACE ||
+                (op >= OP_SCRATCH_MARK && op <= OP_SCRATCH_RESTORE) || op == OP_OBJECT_REGION ||
+                byte_reduce_opcode(op)) {
+                return false;
             } else if op != OP_DEBUG && op != OP_TOMBSTONE && op != OP_CONST && op != OP_PARAM &&
                 op != OP_ARG_LINK && op != OP_EDGE_MOVE && op != OP_BRANCH &&
                 op != OP_BLOCK && op != OP_RETURN && op != OP_TRAP &&
                 tape[r + 3] != 0u32 {
                 let dh = tape[r + 5];
-                if dh != 0u32 && (dh == h || (vr < 32u32 && arm_home_reg(code, dh) == vr)) { return false; }
+                if (op == OP_PHI || dh != 0u32) && (dh == h || (vr < 32u32 && arm_home_reg(code, dh) == vr)) { return false; }
             }
         }
         k = k + 1u32;
@@ -5051,6 +5225,45 @@ fn a64_bw_val_not_skipped(tape: Words, bw_rows: Words, val: U32) -> Bool {
     if op == OP_CONST || op == OP_PARAM || op == OP_PHI { return true; }
     prove val >= TAPE_FIRST_ROW && val < tlen;
     bw_rows[(val / 7u32) * A64_BW_ROW_STRIDE + A64_BW_F_PLAN] != A64_BW_PLAN_SKIP
+}
+
+fn a64_bw_fwd_adjacent_skip(tape: Words, bw_rows: Words, span: U64, skips: U64, skip3: U32) -> Bool {
+    let tlen = tape.length;
+    if tlen < TAPE_FIRST_ROW { return false; }
+    let from_row = u32_low(span);
+    let to_row = u32_high(span);
+    let skip1 = u32_low(skips);
+    let skip2 = u32_high(skips);
+    if from_row < TAPE_FIRST_ROW || to_row <= from_row || to_row >= tlen { return false; }
+    let rem = to_row - from_row;
+    if rem <= 7u32 { return true; }
+    let cnt = (rem - 7u32 - 1u32) / 7u32 + 1u32;
+    var k = 0u32;
+    while k < cnt {
+        invariant k <= cnt
+        decreases cnt - k
+        let r = from_row + 7u32 + k * 7u32;
+        if r != skip1 && r != skip2 && r != skip3 &&
+            bw_rows[(r / 7u32) * A64_BW_ROW_STRIDE + A64_BW_F_PLAN] != A64_BW_PLAN_SKIP {
+            let op = tape[r];
+            if op != OP_DEBUG && op != OP_TOMBSTONE && op != OP_CONST && op != OP_ALIAS &&
+                op != OP_BINDING && op != OP_RANGE_FACT && op != OP_RANGE_SCOPE &&
+                op != OP_BOOL_PROOF && op != OP_LOOP_CONTEXT {
+                return false;
+            }
+        }
+        k = k + 1u32;
+    }
+    true
+}
+
+fn a64_bw_can_multi_fold_addr(tape: Words, bw_rows: Words, row: U32, result: U32) -> Bool {
+    let tlen = tape.length;
+    if row < TAPE_FIRST_ROW || row >= tlen || row == result { return false; }
+    prove row >= TAPE_FIRST_ROW && row < tlen && row != result;
+    if (tape[row + 3] & U32_LOW28_MASK) == 0u32 { return false; }
+    let rb = (row / 7) * A64_BW_ROW_STRIDE;
+    bw_rows[rb + A64_BW_F_PLAN] == A64_BW_PLAN_NORMAL
 }
 
 fn a64_bw_can_skip_folded_addr(tape: Words, bw_rows: Words, row: U32, cur_seg: U32, result: U32) -> Bool {
@@ -5128,8 +5341,20 @@ fn a64_bw_emit_mem_op(em: A64BwEmit, env: A64BwEnv, tbl: A64BwTables, brow: U32)
     }
 
     a64_bw_reset_ins(ins, em.bcode[1]);
+    var pre_idx_r = 32u32;
+    var av_idx = 0u32;
+    if amode == 2u32 {
+        let idx_i0 = a64_mem_idx_info(tape, addr_n, slog);
+        let idx_raw0 = u32_high(idx_i0);
+        let idx_n0 = idx_raw0 & 0x3FFF_FFFFu32;
+        if native_forwarded(tape, idx_n0) {
+            let idx_wide0 = (idx_raw0 & U32_SIGN_BIT) != 0u32;
+            pre_idx_r = a64_bw_resolve_gp(em, tape, u32_pair(idx_n0, (if idx_wide0 { 2u32 } else { 0u32 }) | 4u32 | (32u32 << 8)));
+            if pre_idx_r < 16u32 { av_idx = 1u32 << pre_idx_r; }
+        }
+    }
     var val_r = 0u32;
-    var av_v = 0u32;
+    var av_v = av_idx;
     if is_st {
         if is_fp {
             a64_bw_set_cur_belady(st, bw_uses, ri, 1);
@@ -5138,8 +5363,8 @@ fn a64_bw_emit_mem_op(em: A64BwEmit, env: A64BwEnv, tbl: A64BwTables, brow: U32)
             val_r = 31u32;
         } else {
             a64_bw_set_cur_belady(st, bw_uses, ri, 1);
-            val_r = a64_bw_resolve_gp(em, tape, u32_pair(val_n, (if (keep & A64_BW_KEEP_R) != 0 { 1u32 } else { 0u32 }) | (if wide { 2u32 } else { 0u32 }) | 4u32 | 8u32 | (32u32 << 8)));
-            if val_r < 16 { av_v = 1u32 << val_r; }
+            val_r = a64_bw_resolve_gp(em, tape, u32_pair(val_n, (if (keep & A64_BW_KEEP_R) != 0 { 1u32 } else { 0u32 }) | (if wide { 2u32 } else { 0u32 }) | 4u32 | 8u32 | (32u32 << 8) | (av_idx << 16)));
+            if val_r < 16 { av_v = av_v | (1u32 << val_r); }
         }
     }
     let rt = if is_st { val_r } else { out_r };
@@ -5165,7 +5390,9 @@ fn a64_bw_emit_mem_op(em: A64BwEmit, env: A64BwEnv, tbl: A64BwTables, brow: U32)
         a64_bw_set_cur_belady(st, bw_uses, ri, 0);
         let base_r = a64_bw_resolve_gp(em, tape, u32_pair(bn, (keep & A64_BW_KEEP_L) | 2u32 | 4u32 | 8u32 | (32u32 << 8) | (av_v << 16)));
         let av2 = av_v | (if base_r < 16 { 1u32 << base_r } else { 0u32 });
-        let idx_r = a64_bw_resolve_gp(em, tape, u32_pair(idx_n, (if idx_wide { 2u32 } else { 0u32 }) | 4u32 | (32u32 << 8) | (av2 << 16)));
+        let idx_r = if pre_idx_r < 32u32 { pre_idx_r } else {
+            a64_bw_resolve_gp(em, tape, u32_pair(idx_n, (if idx_wide { 2u32 } else { 0u32 }) | 4u32 | (32u32 << 8) | (av2 << 16)))
+        };
         let ext_bit = if idx_sext { 128u32 } else if idx_wide { 64u32 } else { 0u32 };
         let _ = arm_mem_scaled(ins, base_r, idx_r, rt, mode | ext_bit);
     } else {
@@ -5795,7 +6022,12 @@ fn a64_bw_emit_fallback_op(em: A64BwEmit, env: A64BwEnv, brow: U32, prior: U32) 
             if (bits & PLAN_BIT_HAS_VEC_REGS) != 0 { let _ = arm_q_save_restore(ins, true); }
             else { let _ = arm_fp_save_restore(ins, true); }
         }
+        let f0_op8 = env.fixups.length;
         let _ = a64_bw_commit_chunk(em.bcode, ins, ins_fix, env.fixups);
+        if check_clobbers && env.fixups.length != f0_op8 {
+            let fc_op8 = u32_pair(env.plan[NPLAN_FOREIGN_LO], env.plan[NPLAN_FOREIGN_HI]);
+            native_clobber_record_calls(em.clobber_calls, env.fixups, f0_op8, u32_pair(brow, 1), fc_op8);
+        }
     }
 
     a64_bw_reset_ins(ins, em.bcode[1]);
@@ -5883,6 +6115,39 @@ fn a64_bw_phase2_emit_row(em: A64BwEmit, env: A64BwEnv, tbl: A64BwTables, pre: A
         }
     }
 
+    // Emit post-row slot probes AFTER `brow` (so prepended FIRST in backward order!) for
+    // entry-block handle loads (`OP_OBJECT_LOAD` / `OP_RUNTIME_CALL` e.g. `SVC_REF_GET32`).
+    if probes.length != 0 && brow != tape[5] && (op == OP_OBJECT_LOAD || op == OP_RUNTIME_CALL) &&
+        a64_bw_has_probe_at(probes, brow) {
+        a64_bw_flush_all(em.bcode, em.aux_ins, st, em.spilled);
+        native_bw_mark_val_spilled(em.bcode, tape, em.spilled, brow);
+        a64_bw_reset_ins(ins, em.bcode[1]);
+        let _ = reset_words(ins_fix, 0);
+        let has_call_pr = a64_bw_has_call_probe_at(probes, brow);
+        let has_vgp_pr = (bits & PLAN_BIT_HAS_VGP_REGS) != 0;
+        let has_fp_pr = (bits & PLAN_BIT_HAS_FP_XMM_REGS) != 0;
+        let has_vec_pr = (bits & PLAN_BIT_HAS_VEC_REGS) != 0;
+        let p_save_pr = if has_call_pr && has_vgp_pr {
+            env.plan[A64_NPLAN_VGP_MASK] & (U32_MAX ^ a64_bw_probe_vgp_write_mask(probes, brow))
+        } else { 0u32 };
+        if has_call_pr && (has_fp_pr || has_vec_pr) {
+            if has_vec_pr { let _ = arm_q_save_restore(ins, false); }
+            else { let _ = arm_fp_save_restore(ins, false); }
+        }
+        if p_save_pr != 0 { let _ = arm_vgp_save_restore_masked(ins, false, p_save_pr); }
+        let _ = arm_emit_slot_probes(ins, tape, brow, probes, ins_fix, flags);
+        if p_save_pr != 0 { let _ = arm_vgp_save_restore_masked(ins, true, p_save_pr); }
+        if has_call_pr && (has_fp_pr || has_vec_pr) {
+            if has_vec_pr { let _ = arm_q_save_restore(ins, true); }
+            else { let _ = arm_fp_save_restore(ins, true); }
+        }
+        let f0_pr = env.fixups.length;
+        let _ = a64_bw_commit_chunk(em.bcode, ins, ins_fix, env.fixups);
+        if check_clobbers && env.fixups.length != f0_pr {
+            native_clobber_record_calls(em.clobber_calls, env.fixups, f0_pr, u32_pair(brow, 1), foreign_calls);
+        }
+    }
+
     // 1. Pre-encoded multi-row chunk (NEON VEC_PLAN, cmov diamonds/chains, LE byte loads, short-circuit range)
     if plan == A64_BW_PLAN_PRE_CHUNK {
         a64_bw_emit_pre_chunk(em, env, tbl, pre, brow);
@@ -5933,7 +6198,9 @@ fn a64_bw_phase2_emit_row(em: A64BwEmit, env: A64BwEnv, tbl: A64BwTables, pre: A
                 env.stubs[si] = r1 - env.stubs[si];
                 env.stubs[si + 1] = r1 - env.stubs[si + 1];
                 em.stub_extra.push(env.plan[A64_NPLAN_VGP_MASK] & (U32_MAX ^ st[A64_ST_GP_POOL]));
-                em.stub_extra.push(if (bits & (PLAN_BIT_HAS_VEC_REGS | PLAN_BIT_HAS_FP_XMM_REGS)) != 0 {
+                em.stub_extra.push(if (bits & PLAN_BIT_HAS_VEC_REGS) != 0 {
+                    A64_BW_FP_POOL_ALL & (U32_MAX ^ st[A64_ST_FP_POOL])
+                } else if (bits & PLAN_BIT_HAS_FP_XMM_REGS) != 0 {
                     A64_BW_FP_HI_MASK & (U32_MAX ^ st[A64_ST_FP_POOL])
                 } else { 0u32 });
                 let dhome_f = tape[brow + 5];
@@ -6207,7 +6474,11 @@ fn a64_bw_phase2_emit_row(em: A64BwEmit, env: A64BwEnv, tbl: A64BwTables, pre: A
         let _ = reset_words(ins_fix, 0);
         let g0 = em.guard_exits.length;
         let _ = arm_emit_packed_mem_unhoisted(ins, tape, brow, ins_fix, flags, em.guard_exits);
+        let f0_pm = env.fixups.length;
         let r1 = a64_bw_commit_chunk(em.bcode, ins, ins_fix, env.fixups);
+        if check_clobbers && env.fixups.length != f0_pm {
+            native_clobber_record_calls(em.clobber_calls, env.fixups, f0_pm, u32_pair(brow, 0), foreign_calls);
+        }
         var gi = g0;
         while gi < em.guard_exits.length { em.guard_exits[gi] = r1 - em.guard_exits[gi]; gi = gi + 2; }
         return;
@@ -7055,6 +7326,7 @@ fn a64_bw_splice_shift(splices: Words, pc: U32) -> U32 {
 // and debug events until 0 branches overflow, then patches every branch word exactly!
 fn a64_bw_relax_and_patch_branches(code: Words, fixups: Words, dbg_ev: Words, branch_patches: Words) -> Unit {
     let splices: Array<U32> = [];
+    var converged = false;
     var iter = 0u32;
     while iter < 32 {
         invariant iter <= 32u32
@@ -7069,7 +7341,10 @@ fn a64_bw_relax_and_patch_branches(code: Words, fixups: Words, dbg_ev: Words, br
             }
             bi = bi + 2;
         }
-        if splices.length == 0 { break; }
+        if splices.length == 0 {
+            converged = true;
+            break;
+        }
         sl_sort_u32(&splices, splices.length);
         // Deduplicate splices (in case two entries ever shared a pos).
         let slen = splices.length;
@@ -7141,6 +7416,10 @@ fn a64_bw_relax_and_patch_branches(code: Words, fixups: Words, dbg_ev: Words, br
             di = di + A64_DBG_EV_STRIDE;
         }
         iter = iter + 1;
+    }
+    if !converged {
+        code[1] = code[1] | CODE_FLAG_EMIT_ERR;
+        return;
     }
 
     // Patch every branch word with exact final byte offsets!
@@ -7258,16 +7537,20 @@ fn a64_bw_phase3_finalize_fixups(env: A64BwEnv, tbl: A64BwTables, em: A64BwEmit)
             if env.gp_consts[gci] != 0 { env.fp_consts.push(env.gp_consts[gci]); }
             gci = gci + 1;
         }
-        var conflict = native_arm_check_register_clobbers(ArmClobberCtx::{
-            code: code;
-            tape: tape;
-            imms: env.imms;
-            constants: env.fp_consts;
-            calls: em.clobber_calls;
-            probes: env.probes;
-            actions: env.actions;
-            saved_vgp_mask: env.plan[A64_NPLAN_CWC_SAVE];
-        });
+        var conflict = module[module_info(module) + MOD_INFO_NATIVE_DIAG];
+        if conflict == 0 {
+            conflict = native_arm_check_register_clobbers(ArmClobberCtx::{
+                code: code;
+                tape: tape;
+                imms: env.imms;
+                constants: env.fp_consts;
+                calls: em.clobber_calls;
+                probes: env.probes;
+                actions: env.actions;
+                saved_vgp_mask: env.plan[A64_NPLAN_CWC_SAVE];
+                result_node: env.plan[NPLAN_RESULT];
+            });
+        }
         if conflict == 0 {
             var chk_r = TAPE_FIRST_ROW;
             while chk_r < tape.length && conflict == 0 {
@@ -7283,13 +7566,13 @@ fn a64_bw_phase3_finalize_fixups(env: A64BwEnv, tbl: A64BwTables, em: A64BwEmit)
                         let cfp = float_type(tape[cval + 6]);
                         if camode == 1u32 {
                             let cdi = a64_mem_disp_info(tape, caddr, cslog, cfp);
-                            conflict = native_bw_check_deferred_home_clobber_skip(code, tape, tbl.bw_rows, clayout, u32_pair(caddr + 7u32, chk_r), unalias(tape, u32_low(cdi)));
+                            conflict = native_bw_check_deferred_home_clobber_skip(code, tape, tbl.bw_rows, clayout, native_bw_deferred_span(env.tidx, tape.length, caddr, chk_r), unalias(tape, u32_low(cdi)));
                         } else {
                             let cii = a64_mem_idx_info(tape, caddr, cslog);
-                            conflict = native_bw_check_deferred_home_clobber_skip(code, tape, tbl.bw_rows, clayout, u32_pair(caddr + 7u32, chk_r), unalias(tape, u32_low(cii)));
+                            conflict = native_bw_check_deferred_home_clobber_skip(code, tape, tbl.bw_rows, clayout, native_bw_deferred_span(env.tidx, tape.length, caddr, chk_r), unalias(tape, u32_low(cii)));
                             if conflict == 0 {
                                 let cin = u32_high(cii) & 0x3FFF_FFFFu32;
-                                conflict = native_bw_check_deferred_home_clobber_skip(code, tape, tbl.bw_rows, clayout, u32_pair(cin + 7u32, chk_r), cin);
+                                conflict = native_bw_check_deferred_home_clobber_skip(code, tape, tbl.bw_rows, clayout, native_bw_deferred_span(env.tidx, tape.length, cin, chk_r), cin);
                             }
                         }
                     }

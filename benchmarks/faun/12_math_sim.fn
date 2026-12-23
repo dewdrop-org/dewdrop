@@ -1,0 +1,916 @@
+# Suite 12: Multi-Precision Math, Cellular Automata, Sparse Linear Algebra & Bloom Filters (Faun)
+# 1. bigint_mul   (256x256-limb u32 -> 512-limb product x 32 pairs: schoolbook vs 2-level Karatsuba + 4x delayed-carry 64x64)
+# 2. game_of_life (256x256 toroidal grid x 100 gens: byte-per-cell vs 64-bit SWAR full-adder)
+# 3. sparse_spmv  (16384x16384 CSR, 16 nnz/row, 20 iters, exact dyadic f64: scalar vs 4-pass blocked multi-accumulator)
+# 4. bloom_filter (131072 bits, K=4 double-hash, 16384 inserts + 200000 queries: scalar early-exit vs 4-wide batched branchless)
+
+import std.host {Host}
+import bench_common {bench_run!, splitmix64_step, splitmix64_mix, seed_u32, seed_f64}
+
+# ============================================================================
+# Shared Helpers
+# ============================================================================
+
+at_u64 : (List(U64), Nat) -> U64
+at_u64(a, i) -> a.get(i).ok_or(0)
+
+at_u32 : (List(U32), Nat) -> U32
+at_u32(a, i) -> a.get(i).ok_or(0)
+
+at_u8 : (List(U8), Nat) -> U8
+at_u8(a, i) -> a.get(i).ok_or(0)
+
+at_f64 : (List(F64), Nat) -> F64
+at_f64(a, i) -> a.get(i).ok_or(0.0)
+
+u64_bit : Nat -> U64
+u64_bit(s) -> 1 << s
+
+zero_u32_4x : (List(U32), Nat, Nat) -> List(U32)
+zero_u32_4x(a, i, n) if i >= n then a
+zero_u32_4x(a, i, n) -> zero_u32_4x(a.set(i, 0).set(i + 1, 0).set(i + 2, 0).set(i + 3, 0), i + 4, n)
+
+zero_u64_4x : (List(U64), Nat, Nat) -> List(U64)
+zero_u64_4x(a, i, n) if i >= n then a
+zero_u64_4x(a, i, n) -> zero_u64_4x(a.set(i, 0).set(i + 1, 0).set(i + 2, 0).set(i + 3, 0), i + 4, n)
+
+copy_u8_4x : (List(U8), List(U8), Nat, Nat) -> List(U8)
+copy_u8_4x(_, dst, i, n) if i >= n then dst
+copy_u8_4x(src, dst, i, n) -> copy_u8_4x(
+  src,
+  dst
+    .set(i, at_u8(src, i))
+    .set(i + 1, at_u8(src, i + 1))
+    .set(i + 2, at_u8(src, i + 2))
+    .set(i + 3, at_u8(src, i + 3)),
+  i + 4,
+  n,
+)
+
+copy_u64_4x : (List(U64), List(U64), Nat, Nat) -> List(U64)
+copy_u64_4x(_, dst, i, n) if i >= n then dst
+copy_u64_4x(src, dst, i, n) -> copy_u64_4x(
+  src,
+  dst
+    .set(i, at_u64(src, i))
+    .set(i + 1, at_u64(src, i + 1))
+    .set(i + 2, at_u64(src, i + 2))
+    .set(i + 3, at_u64(src, i + 3)),
+  i + 4,
+  n,
+)
+
+# ============================================================================
+# 1. BigInt Multiplication (256-limb x 256-limb u32 -> 512-limb, 32 pairs)
+# ============================================================================
+
+bigint_n : Nat
+bigint_n = 256
+
+bigint_out : Nat
+bigint_out = 512
+
+bigint_pairs : Nat
+bigint_pairs = 32
+
+bigint_init_loop : (Nat, Nat, U64, List(U32), List(U32)) -> (List(U32), List(U32))
+bigint_init_loop(i, total, _, a, b) if i >= total then (a, b)
+bigint_init_loop(i, total, s, a, b) -> (
+  s1 = splitmix64_step(s)
+  r = splitmix64_mix(s1)
+  lo = U32.wrap((r & 0xFFFFFFFF).to_nat())
+  hi = U32.wrap((r >> 32).to_nat())
+  bigint_init_loop(i + 1, total, s1, a.append(lo), b.append(hi))
+)
+
+bigint_hash_out : (List(U32), Nat, U64) -> U64
+bigint_hash_out(_, k, h) if k >= bigint_out then h
+bigint_hash_out(out, k, h) ->
+  bigint_hash_out(out, k + 1, h * 6364136223846793005 + U64.of_u32(at_u32(out, k)) + 1)
+
+# --- Idiomatic: schoolbook O(N^2) ---
+
+bigint_idiom_j : (List(U32), Nat, List(U32), Nat, U64, Nat, U64) -> (List(U32), U64)
+bigint_idiom_j(_, _, out, _, _, j, carry) if j >= bigint_n then (out, carry)
+bigint_idiom_j(b, b_base, out, i, ai, j, carry) -> (
+  ij = i + j
+  prod = ai * U64.of_u32(at_u32(b, b_base + j)) + U64.of_u32(at_u32(out, ij)) + carry
+  out1 = out.set(ij, U32.wrap((prod & 0xFFFFFFFF).to_nat()))
+  bigint_idiom_j(b, b_base, out1, i, ai, j + 1, prod >> 32)
+)
+
+bigint_idiom_i : (List(U32), List(U32), Nat, List(U32), Nat) -> List(U32)
+bigint_idiom_i(_, _, _, out, i) if i >= bigint_n then out
+bigint_idiom_i(a, b, base, out, i) -> (
+  ai = U64.of_u32(at_u32(a, base + i))
+  (out1, carry) = bigint_idiom_j(b, base, out, i, ai, 0, 0)
+  out2 = out1.set(i + bigint_n, U32.wrap(carry.to_nat()))
+  bigint_idiom_i(a, b, base, out2, i + 1)
+)
+
+bigint_idiom_pairs : (List(U32), List(U32), List(U32), Nat, Nat, U64) -> U64
+bigint_idiom_pairs(_, _, _, p, pairs, chk) if p >= pairs then chk
+bigint_idiom_pairs(a, b, out, p, pairs, chk) -> (
+  out0 = zero_u32_4x(out, 0, bigint_out)
+  out1 = bigint_idiom_i(a, b, p * bigint_n, out0, 0)
+  h = bigint_hash_out(out1, 0, 0)
+  next_chk = chk ^ (h + U64.wrap(p) * 0x9e3779b97f4a7c15)
+  bigint_idiom_pairs(a, b, out1, p + 1, pairs, next_chk)
+)
+
+bench_bigint_mul_idiomatic : (List(U32), List(U32), U64) -> U64
+bench_bigint_mul_idiomatic(a, b, seed) -> (
+  pairs = seed_u32(32, seed).to_nat()
+  out = List.repeat(U32.zero, bigint_out)
+  bigint_idiom_pairs(a, b, out, 0, pairs, 0)
+)
+
+# --- Optimized: 2-level Karatsuba (256 -> 128 -> 64) + 4x unrolled delayed-carry 64x64 ---
+
+bigint_mul64_j : (List(U32), List(U64), Nat, U64, U64) -> (List(U64), U64)
+bigint_mul64_j([b0, b1, b2, b3, *rb], acc, idx, ai, hi_prev) -> (
+  p0 = ai * U64.of_u32(b0)
+  acc = acc.set(idx, acc.get(idx).ok_or(0) + hi_prev + (p0 & 0xFFFFFFFF))
+  p1 = ai * U64.of_u32(b1)
+  acc = acc.set(idx + 1, acc.get(idx + 1).ok_or(0) + (p0 >> 32) + (p1 & 0xFFFFFFFF))
+  p2 = ai * U64.of_u32(b2)
+  acc = acc.set(idx + 2, acc.get(idx + 2).ok_or(0) + (p1 >> 32) + (p2 & 0xFFFFFFFF))
+  p3 = ai * U64.of_u32(b3)
+  acc = acc.set(idx + 3, acc.get(idx + 3).ok_or(0) + (p2 >> 32) + (p3 & 0xFFFFFFFF))
+  bigint_mul64_j(rb, acc, idx + 4, ai, p3 >> 32)
+)
+bigint_mul64_j(_, acc, _, _, hi_prev) -> (acc, hi_prev)
+
+bigint_mul64_i : (List(U32), List(U32), List(U64), Nat) -> List(U64)
+bigint_mul64_i([a0, *ra], b_slice, acc, i) -> (
+  ai = U64.of_u32(a0)
+  (acc1, hi_prev) = bigint_mul64_j(b_slice, acc, i, ai, 0)
+  acc2 = acc1.set(i + 64, at_u64(acc1, i + 64) + hi_prev)
+  bigint_mul64_i(ra, b_slice, acc2, i + 1)
+)
+bigint_mul64_i(_, _, acc, _) -> acc
+
+bigint_mul64_carry : (List(U64), List(U32), Nat, U64) -> List(U32)
+bigint_mul64_carry([a0, a1, a2, a3, *ra], out, pos, carry) -> (
+  s0 = a0 + carry
+  s1 = a1 + (s0 >> 32)
+  s2 = a2 + (s1 >> 32)
+  s3 = a3 + (s2 >> 32)
+  out1 = out
+    .set(pos, U32.wrap(s0.to_nat()))
+    .set(pos + 1, U32.wrap(s1.to_nat()))
+    .set(pos + 2, U32.wrap(s2.to_nat()))
+    .set(pos + 3, U32.wrap(s3.to_nat()))
+  bigint_mul64_carry(ra, out1, pos + 4, s3 >> 32)
+)
+bigint_mul64_carry(_, out, _, _) -> out
+
+bigint_mul64_opt : (List(U32), Nat, List(U32), Nat, List(U32), Nat, List(U64)) -> (List(U32), List(U64))
+bigint_mul64_opt(a, a_off, b, b_off, out, out_off, acc) -> (
+  acc0 = zero_u64_4x(acc, 0, 128)
+  a_slice = a.drop(a_off).take(64)
+  b_slice = b.drop(b_off).take(64)
+  acc1 = bigint_mul64_i(a_slice, b_slice, acc0, 0)
+  out1 = bigint_mul64_carry(acc1, out, out_off, 0)
+  (out1, acc1)
+)
+
+bigint_sum_halves : (List(U32), Nat, List(U32), Nat, List(U32), List(U32), Nat, Nat, U64, U64) -> (List(U32), List(U32), U64, U64)
+bigint_sum_halves(_, _, _, _, sa, sb, k, half, ca, cb) if k >= half then (sa, sb, ca, cb)
+bigint_sum_halves(a, a_off, b, b_off, sa, sb, k, half, ca, cb) -> (
+  sa0 = U64.of_u32(at_u32(a, a_off + k)) + U64.of_u32(at_u32(a, a_off + half + k)) + ca
+  sa1 = U64.of_u32(at_u32(a, a_off + k + 1)) + U64.of_u32(at_u32(a, a_off + half + k + 1)) + (sa0 >> 32)
+  sb0 = U64.of_u32(at_u32(b, b_off + k)) + U64.of_u32(at_u32(b, b_off + half + k)) + cb
+  sb1 = U64.of_u32(at_u32(b, b_off + k + 1)) + U64.of_u32(at_u32(b, b_off + half + k + 1)) + (sb0 >> 32)
+  sa_n = sa.set(k, U32.wrap(sa0.to_nat())).set(k + 1, U32.wrap(sa1.to_nat()))
+  sb_n = sb.set(k, U32.wrap(sb0.to_nat())).set(k + 1, U32.wrap(sb1.to_nat()))
+  bigint_sum_halves(a, a_off, b, b_off, sa_n, sb_n, k + 2, half, sa1 >> 32, sb1 >> 32)
+)
+
+bigint_add_hi : (List(U32), List(U32), Nat, Nat, U64) -> (List(U32), U64)
+bigint_add_hi(p, _, k, half, c) if k >= half then (p, c)
+bigint_add_hi(p, src, k, half, c) -> (
+  s0 = U64.of_u32(at_u32(p, half + k)) + U64.of_u32(at_u32(src, k)) + c
+  s1 = U64.of_u32(at_u32(p, half + k + 1)) + U64.of_u32(at_u32(src, k + 1)) + (s0 >> 32)
+  p1 = p.set(half + k, U32.wrap(s0.to_nat())).set(half + k + 1, U32.wrap(s1.to_nat()))
+  bigint_add_hi(p1, src, k + 2, half, s1 >> 32)
+)
+
+bigint_sub_z0_z2 : (List(U32), List(U32), Nat, Nat, Nat, U64) -> (List(U32), U64)
+bigint_sub_z0_z2(p, _, _, k, n, borrow) if k >= n then (p, borrow)
+bigint_sub_z0_z2(p, out, out_off, k, n, borrow) -> (
+  s0 = 0x200000000 + U64.of_u32(at_u32(p, k)) - U64.of_u32(at_u32(out, out_off + k)) - U64.of_u32(at_u32(out, out_off + n + k)) - borrow
+  b0 = 2 - (s0 >> 32)
+  s1 = 0x200000000 + U64.of_u32(at_u32(p, k + 1)) - U64.of_u32(at_u32(out, out_off + k + 1)) - U64.of_u32(at_u32(out, out_off + n + k + 1)) - b0
+  p1 = p.set(k, U32.wrap(s0.to_nat())).set(k + 1, U32.wrap(s1.to_nat()))
+  bigint_sub_z0_z2(p1, out, out_off, k + 2, n, 2 - (s1 >> 32))
+)
+
+bigint_add_z1 : (List(U32), Nat, List(U32), Nat, Nat, Nat, U64) -> (List(U32), U64)
+bigint_add_z1(out, _, _, _, k, n, carry) if k >= n then (out, carry)
+bigint_add_z1(out, out_off, p, half, k, n, carry) -> (
+  idx = out_off + half + k
+  s0 = U64.of_u32(at_u32(out, idx)) + U64.of_u32(at_u32(p, k)) + carry
+  s1 = U64.of_u32(at_u32(out, idx + 1)) + U64.of_u32(at_u32(p, k + 1)) + (s0 >> 32)
+  out1 = out.set(idx, U32.wrap(s0.to_nat())).set(idx + 1, U32.wrap(s1.to_nat()))
+  bigint_add_z1(out1, out_off, p, half, k + 2, n, s1 >> 32)
+)
+
+bigint_prop_carry : (List(U32), Nat, Nat, Nat, U64) -> List(U32)
+bigint_prop_carry(out, _, idx, limit, carry) if carry == 0 | idx >= limit then out
+bigint_prop_carry(out, out_off, idx, limit, carry) -> (
+  pos = out_off + idx
+  s = U64.of_u32(at_u32(out, pos)) + carry
+  out1 = out.set(pos, U32.wrap(s.to_nat()))
+  bigint_prop_carry(out1, out_off, idx + 1, limit, s >> 32)
+)
+
+bigint_karatsuba128_opt : (
+  List(U32), Nat, List(U32), Nat, List(U32), Nat,
+  List(U32), List(U32), List(U32), List(U64)
+) -> (List(U32), List(U32), List(U32), List(U32), List(U64))
+bigint_karatsuba128_opt(a, a_off, b, b_off, out, out_off, sa, sb, p, acc) -> (
+  (out1, acc1) = bigint_mul64_opt(a, a_off, b, b_off, out, out_off, acc)
+  (out2, acc2) = bigint_mul64_opt(a, a_off + 64, b, b_off + 64, out1, out_off + 128, acc1)
+  (sa1, sb1, ca, cb) = bigint_sum_halves(a, a_off, b, b_off, sa, sb, 0, 64, 0, 0)
+  (p1, acc3) = bigint_mul64_opt(sa1, 0, sb1, 0, p, 0, acc2)
+  p_hi0 = ca & cb
+  (p2, p_hi1) = if ca != 0 then (
+    (pt, c) = bigint_add_hi(p1, sb1, 0, 64, 0)
+    (pt, p_hi0 + c)
+  ) else (p1, p_hi0)
+  (p3, p_hi2) = if cb != 0 then (
+    (pt, c) = bigint_add_hi(p2, sa1, 0, 64, 0)
+    (pt, p_hi1 + c)
+  ) else (p2, p_hi1)
+  (p4, borrow) = bigint_sub_z0_z2(p3, out2, out_off, 0, 128, 0)
+  z1_hi = p_hi2 - borrow
+  (out3, carry) = bigint_add_z1(out2, out_off, p4, 64, 0, 128, 0)
+  out4 = bigint_prop_carry(out3, out_off, 192, 256, carry + z1_hi)
+  (out4, sa1, sb1, p4, acc3)
+)
+
+bigint_karatsuba256_opt : (
+  List(U32), Nat, List(U32), Nat, List(U32),
+  List(U32), List(U32), List(U32),
+  List(U32), List(U32), List(U32), List(U64)
+) -> (List(U32), List(U32), List(U32), List(U32), List(U32), List(U32), List(U32), List(U64))
+bigint_karatsuba256_opt(a, a_off, b, b_off, out, sa256, sb256, p256, sa128, sb128, p128, acc) -> (
+  (out1, sa128_1, sb128_1, p128_1, acc1) =
+    bigint_karatsuba128_opt(a, a_off, b, b_off, out, 0, sa128, sb128, p128, acc)
+  (out2, sa128_2, sb128_2, p128_2, acc2) =
+    bigint_karatsuba128_opt(a, a_off + 128, b, b_off + 128, out1, 256, sa128_1, sb128_1, p128_1, acc1)
+  (sa256_1, sb256_1, ca, cb) = bigint_sum_halves(a, a_off, b, b_off, sa256, sb256, 0, 128, 0, 0)
+  (p256_1, sa128_3, sb128_3, p128_3, acc3) =
+    bigint_karatsuba128_opt(sa256_1, 0, sb256_1, 0, p256, 0, sa128_2, sb128_2, p128_2, acc2)
+  p_hi0 = ca & cb
+  (p256_2, p_hi1) = if ca != 0 then (
+    (pt, c) = bigint_add_hi(p256_1, sb256_1, 0, 128, 0)
+    (pt, p_hi0 + c)
+  ) else (p256_1, p_hi0)
+  (p256_3, p_hi2) = if cb != 0 then (
+    (pt, c) = bigint_add_hi(p256_2, sa256_1, 0, 128, 0)
+    (pt, p_hi1 + c)
+  ) else (p256_2, p_hi1)
+  (p256_4, borrow) = bigint_sub_z0_z2(p256_3, out2, 0, 0, 256, 0)
+  z1_hi = p_hi2 - borrow
+  (out3, carry) = bigint_add_z1(out2, 0, p256_4, 128, 0, 256, 0)
+  out4 = bigint_prop_carry(out3, 0, 384, 512, carry + z1_hi)
+  (out4, sa256_1, sb256_1, p256_4, sa128_3, sb128_3, p128_3, acc3)
+)
+
+bigint_opt_pairs : (
+  List(U32), List(U32), List(U32),
+  List(U32), List(U32), List(U32),
+  List(U32), List(U32), List(U32), List(U64),
+  Nat, Nat, U64
+) -> U64
+bigint_opt_pairs(_, _, _, _, _, _, _, _, _, _, p, pairs, chk) if p >= pairs then chk
+bigint_opt_pairs(a, b, out, sa256, sb256, p256, sa128, sb128, p128, acc, p, pairs, chk) -> (
+  base = p * bigint_n
+  (out1, sa256_1, sb256_1, p256_1, sa128_1, sb128_1, p128_1, acc1) =
+    bigint_karatsuba256_opt(a, base, b, base, out, sa256, sb256, p256, sa128, sb128, p128, acc)
+  h = bigint_hash_out(out1, 0, 0)
+  next_chk = chk ^ (h + U64.wrap(p) * 0x9e3779b97f4a7c15)
+  bigint_opt_pairs(a, b, out1, sa256_1, sb256_1, p256_1, sa128_1, sb128_1, p128_1, acc1, p + 1, pairs, next_chk)
+)
+
+bench_bigint_mul_optimized : (List(U32), List(U32), U64) -> U64
+bench_bigint_mul_optimized(a, b, seed) -> (
+  pairs = seed_u32(32, seed).to_nat()
+  out = List.repeat(U32.zero, bigint_out)
+  sa256 = List.repeat(U32.zero, 128)
+  sb256 = List.repeat(U32.zero, 128)
+  p256 = List.repeat(U32.zero, 256)
+  sa128 = List.repeat(U32.zero, 64)
+  sb128 = List.repeat(U32.zero, 64)
+  p128 = List.repeat(U32.zero, 128)
+  acc = List.repeat(U64.zero, 128)
+  bigint_opt_pairs(a, b, out, sa256, sb256, p256, sa128, sb128, p128, acc, 0, pairs, 0)
+)
+
+# ============================================================================
+# 2. Conway's Game of Life (256x256 toroidal grid x 100 generations)
+# ============================================================================
+
+gol_w : Nat
+gol_w = 256
+
+gol_h : Nat
+gol_h = 256
+
+gol_cells : Nat
+gol_cells = 65536
+
+gol_words : Nat
+gol_words = 1024
+
+gol_unpack_word : (U64, Nat, List(U8)) -> List(U8)
+gol_unpack_word(_, 64, bytes) -> bytes
+gol_unpack_word(word, b, bytes) ->
+  gol_unpack_word(word, b + 1, bytes.append(U8.wrap(((word >> b) & 1).to_nat())))
+
+gol_init_loop : (Nat, U64, List(U64), List(U8)) -> (List(U64), List(U8))
+gol_init_loop(wi, _, bits, bytes) if wi >= gol_words then (bits, bytes)
+gol_init_loop(wi, s, bits, bytes) -> (
+  s1 = splitmix64_step(s)
+  r0 = splitmix64_mix(s1)
+  s2 = splitmix64_step(s1)
+  r1 = splitmix64_mix(s2)
+  word = r0 & r1
+  bytes1 = gol_unpack_word(word, 0, bytes)
+  gol_init_loop(wi + 1, s2, bits.append(word), bytes1)
+)
+
+# --- Idiomatic: byte-per-cell 8-neighbor ---
+
+gol_idiom_x : (List(U8), List(U8), Nat, Nat, Nat, Nat) -> List(U8)
+gol_idiom_x(_, nxt, _, _, _, x) if x >= gol_w then nxt
+gol_idiom_x(cur, nxt, ym, yc, yp, x) -> (
+  xm = (x + 255) & 255
+  xp = (x + 1) & 255
+  n = at_u8(cur, ym + xm).to_nat()
+    + at_u8(cur, ym + x).to_nat()
+    + at_u8(cur, ym + xp).to_nat()
+    + at_u8(cur, yc + xm).to_nat()
+    + at_u8(cur, yc + xp).to_nat()
+    + at_u8(cur, yp + xm).to_nat()
+    + at_u8(cur, yp + x).to_nat()
+    + at_u8(cur, yp + xp).to_nat()
+  alive = at_u8(cur, yc + x)
+  cell = if n == 3 | (n == 2 & alive != 0) then U8.wrap(1) else U8.zero
+  gol_idiom_x(cur, nxt.set(yc + x, cell), ym, yc, yp, x + 1)
+)
+
+gol_idiom_y : (List(U8), List(U8), Nat) -> List(U8)
+gol_idiom_y(_, nxt, y) if y >= gol_h then nxt
+gol_idiom_y(cur, nxt, y) -> (
+  ym = ((y + 255) & 255) << 8
+  yc = y << 8
+  yp = ((y + 1) & 255) << 8
+  nxt1 = gol_idiom_x(cur, nxt, ym, yc, yp, 0)
+  gol_idiom_y(cur, nxt1, y + 1)
+)
+
+gol_idiom_gens : (List(U8), List(U8), Nat) -> List(U8)
+gol_idiom_gens(cur, _, 0) -> cur
+gol_idiom_gens(cur, nxt, rem) -> (
+  nxt1 = gol_idiom_y(cur, nxt, 0)
+  gol_idiom_gens(nxt1, cur, rem - 1)
+)
+
+gol_idiom_checksum : (List(U8), Nat, U64, U64) -> U64
+gol_idiom_checksum(_, idx, live, pos_hash) if idx >= gol_cells then (live << 32) ^ pos_hash
+gol_idiom_checksum(cur, idx, live, pos_hash) -> (
+  if at_u8(cur, idx) != 0 then
+    gol_idiom_checksum(cur, idx + 1, live + 1, pos_hash + U64.wrap(idx) * 2654435761 + 1)
+  else
+    gol_idiom_checksum(cur, idx + 1, live, pos_hash)
+)
+
+bench_game_of_life_idiomatic : (List(U8), U64) -> U64
+bench_game_of_life_idiomatic(init_bytes, seed) -> (
+  gens = seed_u32(100, seed).to_nat()
+  cur = copy_u8_4x(init_bytes, List.repeat(U8.zero, gol_cells), 0, gol_cells)
+  nxt = List.repeat(U8.zero, gol_cells)
+  final_grid = gol_idiom_gens(cur, nxt, gens)
+  gol_idiom_checksum(final_grid, 0, 0, 0)
+)
+
+# --- Optimized: 64-bit bit-parallel SWAR carry-save full-adder ---
+
+gol_opt_rows : (
+  List(U64), List(U64), Nat,
+  U64, U64, U64, U64,
+  U64, U64, U64, U64
+) -> List(U64)
+gol_opt_rows(_, nxt, y, _, _, _, _, _, _, _, _) if y >= gol_h then nxt
+gol_opt_rows(cur, nxt, y, t0, t1, t2, t3, m0, m1, m2, m3) -> (
+  yb = ((y + 1) & 255) << 2
+  b0 = cur.get(yb).ok_or(0)
+  b1 = cur.get(yb + 1).ok_or(0)
+  b2 = cur.get(yb + 2).ok_or(0)
+  b3 = cur.get(yb + 3).ok_or(0)
+
+  # Word 0
+  tl0 = (t0 << 1) | (t3 >> 63)
+  tr0 = (t0 >> 1) | (t1 << 63)
+  ml0 = (m0 << 1) | (m3 >> 63)
+  mr0 = (m0 >> 1) | (m1 << 63)
+  bl0 = (b0 << 1) | (b3 >> 63)
+  br0 = (b0 >> 1) | (b1 << 63)
+  u0 = tl0 ^ t0
+  a00 = u0 ^ tr0
+  a01 = (tl0 & t0) | (u0 & tr0)
+  u1 = bl0 ^ b0
+  b00 = u1 ^ br0
+  b01 = (bl0 & b0) | (u1 & br0)
+  p00 = ml0 ^ mr0
+  p01 = ml0 & mr0
+  u2 = a00 ^ b00
+  s00 = u2 ^ p00
+  c01 = (a00 & b00) | (u2 & p00)
+  u3 = a01 ^ b01
+  d01 = u3 ^ p01
+  d02 = (a01 & b01) | (u3 & p01)
+  w0 = (!(d02 | (d01 & c01))) & (d01 ^ c01) & (s00 | m0)
+
+  # Word 1
+  tl1 = (t1 << 1) | (t0 >> 63)
+  tr1 = (t1 >> 1) | (t2 << 63)
+  ml1 = (m1 << 1) | (m0 >> 63)
+  mr1 = (m1 >> 1) | (m2 << 63)
+  bl1 = (b1 << 1) | (b0 >> 63)
+  br1 = (b1 >> 1) | (b2 << 63)
+  v0 = tl1 ^ t1
+  a10 = v0 ^ tr1
+  a11 = (tl1 & t1) | (v0 & tr1)
+  v1 = bl1 ^ b1
+  b10 = v1 ^ br1
+  b11 = (bl1 & b1) | (v1 & br1)
+  p10 = ml1 ^ mr1
+  p11 = ml1 & mr1
+  v2 = a10 ^ b10
+  s10 = v2 ^ p10
+  c11 = (a10 & b10) | (v2 & p10)
+  v3 = a11 ^ b11
+  d11 = v3 ^ p11
+  d12 = (a11 & b11) | (v3 & p11)
+  w1 = (!(d12 | (d11 & c11))) & (d11 ^ c11) & (s10 | m1)
+
+  # Word 2
+  tl2 = (t2 << 1) | (t1 >> 63)
+  tr2 = (t2 >> 1) | (t3 << 63)
+  ml2 = (m2 << 1) | (m1 >> 63)
+  mr2 = (m2 >> 1) | (m3 << 63)
+  bl2 = (b2 << 1) | (b1 >> 63)
+  br2 = (b2 >> 1) | (b3 << 63)
+  x0 = tl2 ^ t2
+  a20 = x0 ^ tr2
+  a21 = (tl2 & t2) | (x0 & tr2)
+  x1 = bl2 ^ b2
+  b20 = x1 ^ br2
+  b21 = (bl2 & b2) | (x1 & br2)
+  p20 = ml2 ^ mr2
+  p21 = ml2 & mr2
+  x2 = a20 ^ b20
+  s20 = x2 ^ p20
+  c21 = (a20 & b20) | (x2 & p20)
+  x3 = a21 ^ b21
+  d21 = x3 ^ p21
+  d22 = (a21 & b21) | (x3 & p21)
+  w2 = (!(d22 | (d21 & c21))) & (d21 ^ c21) & (s20 | m2)
+
+  # Word 3
+  tl3 = (t3 << 1) | (t2 >> 63)
+  tr3 = (t3 >> 1) | (t0 << 63)
+  ml3 = (m3 << 1) | (m2 >> 63)
+  mr3 = (m3 >> 1) | (m0 << 63)
+  bl3 = (b3 << 1) | (b2 >> 63)
+  br3 = (b3 >> 1) | (b0 << 63)
+  z0 = tl3 ^ t3
+  a30 = z0 ^ tr3
+  a31 = (tl3 & t3) | (z0 & tr3)
+  z1 = bl3 ^ b3
+  b30 = z1 ^ br3
+  b31 = (bl3 & b3) | (z1 & br3)
+  p30 = ml3 ^ mr3
+  p31 = ml3 & mr3
+  z2 = a30 ^ b30
+  s30 = z2 ^ p30
+  c31 = (a30 & b30) | (z2 & p30)
+  z3 = a31 ^ b31
+  d31 = z3 ^ p31
+  d32 = (a31 & b31) | (z3 & p31)
+  w3 = (!(d32 | (d31 & c31))) & (d31 ^ c31) & (s30 | m3)
+
+  yc = y << 2
+  nxt1 = nxt.set(yc, w0).set(yc + 1, w1).set(yc + 2, w2).set(yc + 3, w3)
+  gol_opt_rows(cur, nxt1, y + 1, m0, m1, m2, m3, b0, b1, b2, b3)
+)
+
+gol_opt_gens : (List(U64), List(U64), Nat) -> List(U64)
+gol_opt_gens(cur, _, 0) -> cur
+gol_opt_gens(cur, nxt, rem) -> (
+  t0 = at_u64(cur, 1020)
+  t1 = at_u64(cur, 1021)
+  t2 = at_u64(cur, 1022)
+  t3 = at_u64(cur, 1023)
+  m0 = at_u64(cur, 0)
+  m1 = at_u64(cur, 1)
+  m2 = at_u64(cur, 2)
+  m3 = at_u64(cur, 3)
+  nxt1 = gol_opt_rows(cur, nxt, 0, t0, t1, t2, t3, m0, m1, m2, m3)
+  gol_opt_gens(nxt1, cur, rem - 1)
+)
+
+gol_opt_drain_word : (U64, U64, U64, U64) -> (U64, U64)
+gol_opt_drain_word(0, _, live, pos_hash) -> (live, pos_hash)
+gol_opt_drain_word(w, base, live, pos_hash) -> (
+  b = U64.wrap(w.trailing_zeros())
+  idx = base + b
+  gol_opt_drain_word(w & (w - 1), base, live + 1, pos_hash + idx * 2654435761 + 1)
+)
+
+gol_opt_checksum : (List(U64), Nat, U64, U64) -> U64
+gol_opt_checksum(_, wi, live, pos_hash) if wi >= gol_words then (live << 32) ^ pos_hash
+gol_opt_checksum(cur, wi, live, pos_hash) -> (
+  w = at_u64(cur, wi)
+  if w != 0 then (
+    (live1, hash1) = gol_opt_drain_word(w, U64.wrap(wi) << 6, live, pos_hash)
+    gol_opt_checksum(cur, wi + 1, live1, hash1)
+  ) else (
+    gol_opt_checksum(cur, wi + 1, live, pos_hash)
+  )
+)
+
+bench_game_of_life_optimized : (List(U64), U64) -> U64
+bench_game_of_life_optimized(init_bits, seed) -> (
+  gens = seed_u32(100, seed).to_nat()
+  cur = copy_u64_4x(init_bits, List.repeat(U64.zero, gol_words), 0, gol_words)
+  nxt = List.repeat(U64.zero, gol_words)
+  final_bits = gol_opt_gens(cur, nxt, gens)
+  gol_opt_checksum(final_bits, 0, 0, 0)
+)
+
+# ============================================================================
+# 3. CSR Sparse Matrix-Vector Multiplication (16384x16384, 16 nnz/row, 20 iters)
+# ============================================================================
+
+spmv_n : Nat
+spmv_n = 16384
+
+spmv_row_nnz : Nat
+spmv_row_nnz = 16
+
+spmv_iters : Nat
+spmv_iters = 20
+
+spmv_x_len : Nat
+spmv_x_len = 16404
+
+spmv_init_row_ptr : (Nat, List(U32)) -> List(U32)
+spmv_init_row_ptr(r, rp) if r > spmv_n then rp
+spmv_init_row_ptr(r, rp) -> spmv_init_row_ptr(r + 1, rp.append(U32.wrap(r * spmv_row_nnz)))
+
+spmv_init_row_entries : (Nat, Nat, U64, List(U32), List(F64)) -> (U64, List(U32), List(F64))
+spmv_init_row_entries(_, s, seed, cols, vals) if s >= spmv_row_nnz then (seed, cols, vals)
+spmv_init_row_entries(r, s, seed, cols, vals) -> (
+  seed1 = splitmix64_step(seed)
+  h = splitmix64_mix(seed1)
+  col = if s < 8 then (r + (h & 255).to_nat() + 16256) & 16383 else (h & 16383).to_nat()
+  val = F64.round_of_nat(((h >> 16) & 31).to_nat()) - 15.5
+  spmv_init_row_entries(r, s + 1, seed1, cols.append(U32.wrap(col)), vals.append(val))
+)
+
+spmv_init_entries : (Nat, U64, List(U32), List(F64)) -> (List(U32), List(F64))
+spmv_init_entries(r, _, cols, vals) if r >= spmv_n then (cols, vals)
+spmv_init_entries(r, seed, cols, vals) -> (
+  (seed1, cols1, vals1) = spmv_init_row_entries(r, 0, seed, cols, vals)
+  spmv_init_entries(r + 1, seed1, cols1, vals1)
+)
+
+spmv_init_x : (Nat, List(F64)) -> List(F64)
+spmv_init_x(i, x) if i >= spmv_x_len then x
+spmv_init_x(i, x) -> spmv_init_x(i + 1, x.append(F64.round_of_nat((i & 15) + 1) * 0.0625))
+
+spmv_checksum : (List(F64), Nat, U64) -> U64
+spmv_checksum(_, r, chk) if r >= spmv_n then chk
+spmv_checksum(y, r, chk) -> (
+  iv = U64.wrap((at_f64(y, r) * 32.0 + 1048576.0).integer_part().ok_or(0).abs())
+  spmv_checksum(y, r + 1, (chk ^ iv) * 11400714819323198485 + U64.wrap(r))
+)
+
+# --- Idiomatic: scalar CSR SpMV ---
+
+spmv_idiom_k : (List(U32), List(F64), List(F64), Nat, Nat, Nat, F64) -> F64
+spmv_idiom_k(_, _, _, _, k, end, sum) if k >= end then sum
+spmv_idiom_k(cols, vals, x, iter, k, end, sum) -> (
+  col = at_u32(cols, k).to_nat()
+  spmv_idiom_k(cols, vals, x, iter, k + 1, end, sum + at_f64(vals, k) * at_f64(x, iter + col))
+)
+
+spmv_idiom_rows : (List(U32), List(U32), List(F64), List(F64), List(F64), Nat, Nat) -> List(F64)
+spmv_idiom_rows(_, _, _, _, y, _, r) if r >= spmv_n then y
+spmv_idiom_rows(rp, cols, vals, x, y, iter, r) -> (
+  start = at_u32(rp, r).to_nat()
+  end = at_u32(rp, r + 1).to_nat()
+  sum = spmv_idiom_k(cols, vals, x, iter, start, end, 0.0)
+  spmv_idiom_rows(rp, cols, vals, x, y.set(r, at_f64(y, r) + sum), iter, r + 1)
+)
+
+spmv_idiom_iters : (List(U32), List(U32), List(F64), List(F64), List(F64), Nat, Nat) -> List(F64)
+spmv_idiom_iters(_, _, _, _, y, iter, iters) if iter >= iters then y
+spmv_idiom_iters(rp, cols, vals, x, y, iter, iters) -> (
+  y1 = spmv_idiom_rows(rp, cols, vals, x, y, iter, 0)
+  spmv_idiom_iters(rp, cols, vals, x, y1, iter + 1, iters)
+)
+
+bench_sparse_spmv_idiomatic : (List(U32), List(U32), List(F64), List(F64), U64) -> U64
+bench_sparse_spmv_idiomatic(rp, cols, vals, x, seed) -> (
+  iters = seed_u32(20, seed).to_nat()
+  zero = seed_f64(0.0, seed)
+  y = List.repeat(zero, spmv_n)
+  y1 = spmv_idiom_iters(rp, cols, vals, x, y, 0, iters)
+  spmv_checksum(y1, 0, 0)
+)
+
+# --- Optimized: 4-pass blocked CSR SpMV (4 iters per pass, 4x k-unrolled, FMA) ---
+
+spmv_opt_k_tail : (List(U32), List(F64), List(F64), Nat, Nat, F64, F64, F64, F64) -> F64
+spmv_opt_k_tail(_, _, _, k, end, a0, a1, a2, a3) if k >= end then (a0 + a1) + (a2 + a3)
+spmv_opt_k_tail(cols, vals, xb, k, end, a0, a1, a2, a3) -> (
+  v = at_f64(vals, k)
+  c = at_u32(cols, k).to_nat()
+  spmv_opt_k_tail(
+    cols, vals, xb, k + 1, end,
+    v.fma(at_f64(xb, c), a0),
+    v.fma(at_f64(xb, c + 1), a1),
+    v.fma(at_f64(xb, c + 2), a2),
+    v.fma(at_f64(xb, c + 3), a3),
+  )
+)
+
+spmv_opt_k : (List(U32), List(F64), List(F64), Nat, Nat, F64, F64, F64, F64) -> F64
+spmv_opt_k(cols, vals, xb, k, end, a0, a1, a2, a3) if k + 3 >= end then
+  spmv_opt_k_tail(cols, vals, xb, k, end, a0, a1, a2, a3)
+spmv_opt_k(cols, vals, xb, k, end, a0, a1, a2, a3) -> (
+  v0 = vals.get(k).ok_or(0.0)
+  c0 = cols.get(k).ok_or(0).to_nat()
+  a0 = v0.fma(xb.get(c0).ok_or(0.0), a0)
+  a1 = v0.fma(xb.get(c0 + 1).ok_or(0.0), a1)
+  a2 = v0.fma(xb.get(c0 + 2).ok_or(0.0), a2)
+  a3 = v0.fma(xb.get(c0 + 3).ok_or(0.0), a3)
+  v1 = vals.get(k + 1).ok_or(0.0)
+  c1 = cols.get(k + 1).ok_or(0).to_nat()
+  a0 = v1.fma(xb.get(c1).ok_or(0.0), a0)
+  a1 = v1.fma(xb.get(c1 + 1).ok_or(0.0), a1)
+  a2 = v1.fma(xb.get(c1 + 2).ok_or(0.0), a2)
+  a3 = v1.fma(xb.get(c1 + 3).ok_or(0.0), a3)
+  v2 = vals.get(k + 2).ok_or(0.0)
+  c2 = cols.get(k + 2).ok_or(0).to_nat()
+  a0 = v2.fma(xb.get(c2).ok_or(0.0), a0)
+  a1 = v2.fma(xb.get(c2 + 1).ok_or(0.0), a1)
+  a2 = v2.fma(xb.get(c2 + 2).ok_or(0.0), a2)
+  a3 = v2.fma(xb.get(c2 + 3).ok_or(0.0), a3)
+  v3 = vals.get(k + 3).ok_or(0.0)
+  c3 = cols.get(k + 3).ok_or(0).to_nat()
+  a0 = v3.fma(xb.get(c3).ok_or(0.0), a0)
+  a1 = v3.fma(xb.get(c3 + 1).ok_or(0.0), a1)
+  a2 = v3.fma(xb.get(c3 + 2).ok_or(0.0), a2)
+  a3 = v3.fma(xb.get(c3 + 3).ok_or(0.0), a3)
+  spmv_opt_k(cols, vals, xb, k + 4, end, a0, a1, a2, a3)
+)
+
+spmv_opt_rows : (List(U32), List(U32), List(F64), List(F64), List(F64), Nat, Nat, F64) -> List(F64)
+spmv_opt_rows(_, _, _, _, y, r, _, _) if r >= spmv_n then y
+spmv_opt_rows(rp, cols, vals, xb, y, r, start, zero) -> (
+  end = at_u32(rp, r + 1).to_nat()
+  sum = spmv_opt_k(cols, vals, xb, start, end, zero, zero, zero, zero)
+  spmv_opt_rows(rp, cols, vals, xb, y.set(r, at_f64(y, r) + sum), r + 1, end, zero)
+)
+
+spmv_opt_iters : (List(U32), List(U32), List(F64), List(F64), List(F64), Nat, Nat, F64) -> List(F64)
+spmv_opt_iters(_, _, _, _, y, iter, iters, _) if iter >= iters then y
+spmv_opt_iters(rp, cols, vals, x, y, iter, iters, zero) -> (
+  xb = x.drop(iter)
+  y1 = spmv_opt_rows(rp, cols, vals, xb, y, 0, at_u32(rp, 0).to_nat(), zero)
+  spmv_opt_iters(rp, cols, vals, x, y1, iter + 4, iters, zero)
+)
+
+bench_sparse_spmv_optimized : (List(U32), List(U32), List(F64), List(F64), U64) -> U64
+bench_sparse_spmv_optimized(rp, cols, vals, x, seed) -> (
+  iters = seed_u32(20, seed).to_nat()
+  zero = seed_f64(0.0, seed)
+  y = List.repeat(zero, spmv_n)
+  y1 = spmv_opt_iters(rp, cols, vals, x, y, 0, iters, zero)
+  spmv_checksum(y1, 0, 0)
+)
+
+# ============================================================================
+# 4. Bloom Filter (131072 bits = 2048 u64, K=4, 16384 inserts, 200000 queries)
+# ============================================================================
+
+bloom_words : Nat
+bloom_words = 2048
+
+bloom_mask : Nat
+bloom_mask = 131071
+
+bloom_mask_u64 : U64
+bloom_mask_u64 = 131071
+
+bloom_inserts : Nat
+bloom_inserts = 16384
+
+bloom_queries : Nat
+bloom_queries = 200000
+
+bloom_mix : U64 -> U64
+bloom_mix(z) -> (
+  z1 = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+  z2 = (z1 ^ (z1 >> 27)) * 0x94d049bb133111eb
+  z2 ^ (z2 >> 31)
+)
+
+bloom_init_ins : (Nat, U64, List(U64)) -> (U64, List(U64))
+bloom_init_ins(i, seed, ins) if i >= bloom_inserts then (seed, ins)
+bloom_init_ins(i, seed, ins) -> (
+  seed1 = splitmix64_step(seed)
+  bloom_init_ins(i + 1, seed1, ins.append(splitmix64_mix(seed1)))
+)
+
+bloom_init_qry : (Nat, U64, List(U64), List(U64)) -> List(U64)
+bloom_init_qry(i, _, _, qry) if i >= bloom_queries then qry
+bloom_init_qry(i, seed, ins, qry) -> (
+  seed1 = splitmix64_step(seed)
+  r = splitmix64_mix(seed1)
+  v = if (i & 3) == 0 then at_u64(ins, (r & 16383).to_nat()) else r
+  bloom_init_qry(i + 1, seed1, ins, qry.append(v))
+)
+
+# --- Idiomatic: single-query early-exit Bloom filter ---
+
+bloom_idiom_ins_j : (List(U64), U64, U64, Nat) -> List(U64)
+bloom_idiom_ins_j(bits, _, _, 4) -> bits
+bloom_idiom_ins_j(bits, h1, h2, j) -> (
+  pos = ((h1 + U64.wrap(j) * h2) & bloom_mask_u64).to_nat()
+  wi = pos >> 6
+  bits1 = bits.set(wi, at_u64(bits, wi) | u64_bit(pos & 63))
+  bloom_idiom_ins_j(bits1, h1, h2, j + 1)
+)
+
+bloom_idiom_ins : (List(U64), List(U64), Nat, Nat) -> List(U64)
+bloom_idiom_ins(_, bits, i, n) if i >= n then bits
+bloom_idiom_ins(ins, bits, i, n) -> (
+  key = at_u64(ins, i)
+  h1 = bloom_mix(key)
+  h2 = bloom_mix(key ^ 0x9e3779b97f4a7c15) | 1
+  bits1 = bloom_idiom_ins_j(bits, h1, h2, 0)
+  bloom_idiom_ins(ins, bits1, i + 1, n)
+)
+
+bloom_idiom_probe : (List(U64), U64, U64, Nat) -> Bool
+bloom_idiom_probe(_, _, _, 4) -> True
+bloom_idiom_probe(bits, h1, h2, j) -> (
+  pos = ((h1 + U64.wrap(j) * h2) & bloom_mask_u64).to_nat()
+  if ((at_u64(bits, pos >> 6) >> (pos & 63)) & 1) == 0 then False
+  else bloom_idiom_probe(bits, h1, h2, j + 1)
+)
+
+bloom_idiom_qry : (List(U64), List(U64), Nat, Nat, U64, U64) -> U64
+bloom_idiom_qry(_, _, q, n, hits, hit_hash) if q >= n then (hits << 32) ^ hit_hash
+bloom_idiom_qry(qry, bits, q, n, hits, hit_hash) -> (
+  key = at_u64(qry, q)
+  h1 = bloom_mix(key)
+  h2 = bloom_mix(key ^ 0x9e3779b97f4a7c15) | 1
+  if bloom_idiom_probe(bits, h1, h2, 0) then
+    bloom_idiom_qry(qry, bits, q + 1, n, hits + 1, hit_hash + U64.wrap(q) * 2654435761 + 1)
+  else
+    bloom_idiom_qry(qry, bits, q + 1, n, hits, hit_hash)
+)
+
+bench_bloom_filter_idiomatic : (List(U64), List(U64), U64) -> U64
+bench_bloom_filter_idiomatic(ins, qry, seed) -> (
+  n_ins = seed_u32(16384, seed).to_nat()
+  n_qry = bloom_queries - (seed & 1).to_nat()
+  bits0 = List.repeat(U64.zero, bloom_words)
+  bits = bloom_idiom_ins(ins, bits0, 0, n_ins)
+  bloom_idiom_qry(qry, bits, 0, n_qry, 0, 0)
+)
+
+# --- Optimized: unrolled 4-probe insert + 4-wide batched branchless queries ---
+
+bloom_opt_ins : (List(U64), List(U64), Nat, Nat) -> List(U64)
+bloom_opt_ins(_, bits, i, n) if i >= n then bits
+bloom_opt_ins(ins, bits, i, n) -> (
+  key = at_u64(ins, i)
+  a = (bloom_mix(key) & bloom_mask_u64).to_nat()
+  b = ((bloom_mix(key ^ 0x9e3779b97f4a7c15) | 1) & bloom_mask_u64).to_nat()
+  p0 = a
+  p1 = (p0 + b) & bloom_mask
+  p2 = (p1 + b) & bloom_mask
+  p3 = (p2 + b) & bloom_mask
+  w0 = p0 >> 6
+  bits1 = bits.set(w0, at_u64(bits, w0) | u64_bit(p0 & 63))
+  w1 = p1 >> 6
+  bits2 = bits1.set(w1, at_u64(bits1, w1) | u64_bit(p1 & 63))
+  w2 = p2 >> 6
+  bits3 = bits2.set(w2, at_u64(bits2, w2) | u64_bit(p2 & 63))
+  w3 = p3 >> 6
+  bits4 = bits3.set(w3, at_u64(bits3, w3) | u64_bit(p3 & 63))
+  bloom_opt_ins(ins, bits4, i + 1, n)
+)
+
+bloom_opt_qry : (List(U64), List(U64), Nat, Nat, U64, U64, U64) -> U64
+bloom_opt_qry(_, _, q, n, _, hits, hit_hash) if q >= n then (hits << 32) ^ hit_hash
+bloom_opt_qry(qry, bits, q, n, qh, hits, hit_hash) -> (
+  k0 = qry.get(q).ok_or(0)
+  k1 = qry.get(q + 1).ok_or(0)
+  k2 = qry.get(q + 2).ok_or(0)
+  k3 = qry.get(q + 3).ok_or(0)
+
+  a0 = (bloom_mix(k0) & bloom_mask_u64).to_nat()
+  b0 = ((bloom_mix(k0 ^ 0x9e3779b97f4a7c15) | 1) & bloom_mask_u64).to_nat()
+  a1 = (bloom_mix(k1) & bloom_mask_u64).to_nat()
+  b1 = ((bloom_mix(k1 ^ 0x9e3779b97f4a7c15) | 1) & bloom_mask_u64).to_nat()
+  a2 = (bloom_mix(k2) & bloom_mask_u64).to_nat()
+  b2 = ((bloom_mix(k2 ^ 0x9e3779b97f4a7c15) | 1) & bloom_mask_u64).to_nat()
+  a3 = (bloom_mix(k3) & bloom_mask_u64).to_nat()
+  b3 = ((bloom_mix(k3 ^ 0x9e3779b97f4a7c15) | 1) & bloom_mask_u64).to_nat()
+
+  p01 = (a0 + b0) & bloom_mask
+  p02 = (p01 + b0) & bloom_mask
+  p03 = (p02 + b0) & bloom_mask
+
+  p11 = (a1 + b1) & bloom_mask
+  p12 = (p11 + b1) & bloom_mask
+  p13 = (p12 + b1) & bloom_mask
+
+  p21 = (a2 + b2) & bloom_mask
+  p22 = (p21 + b2) & bloom_mask
+  p23 = (p22 + b2) & bloom_mask
+
+  p31 = (a3 + b3) & bloom_mask
+  p32 = (p31 + b3) & bloom_mask
+  p33 = (p32 + b3) & bloom_mask
+
+  ok0 = ((bits.get(a0 >> 6).ok_or(0) >> (a0 & 63))
+       & (bits.get(p01 >> 6).ok_or(0) >> (p01 & 63))
+       & (bits.get(p02 >> 6).ok_or(0) >> (p02 & 63))
+       & (bits.get(p03 >> 6).ok_or(0) >> (p03 & 63))) & 1
+  ok1 = ((bits.get(a1 >> 6).ok_or(0) >> (a1 & 63))
+       & (bits.get(p11 >> 6).ok_or(0) >> (p11 & 63))
+       & (bits.get(p12 >> 6).ok_or(0) >> (p12 & 63))
+       & (bits.get(p13 >> 6).ok_or(0) >> (p13 & 63))) & 1
+  ok2 = ((bits.get(a2 >> 6).ok_or(0) >> (a2 & 63))
+       & (bits.get(p21 >> 6).ok_or(0) >> (p21 & 63))
+       & (bits.get(p22 >> 6).ok_or(0) >> (p22 & 63))
+       & (bits.get(p23 >> 6).ok_or(0) >> (p23 & 63))) & 1
+  ok3 = ((bits.get(a3 >> 6).ok_or(0) >> (a3 & 63))
+       & (bits.get(p31 >> 6).ok_or(0) >> (p31 & 63))
+       & (bits.get(p32 >> 6).ok_or(0) >> (p32 & 63))
+       & (bits.get(p33 >> 6).ok_or(0) >> (p33 & 63))) & 1
+
+  hits1 = hits + ok0 + ok1 + ok2 + ok3
+  hash1 = hit_hash
+        + ok0 * qh
+        + ok1 * (qh + 2654435761)
+        + ok2 * (qh + 5308871522)
+        + ok3 * (qh + 7963307283)
+  bloom_opt_qry(qry, bits, q + 4, n, qh + 10617743044, hits1, hash1)
+)
+
+bench_bloom_filter_optimized : (List(U64), List(U64), U64) -> U64
+bench_bloom_filter_optimized(ins, qry, seed) -> (
+  n_ins = seed_u32(16384, seed).to_nat()
+  n_qry = bloom_queries - (seed & 1).to_nat()
+  bits0 = List.repeat(U64.zero, bloom_words)
+  bits = bloom_opt_ins(ins, bits0, 0, n_ins)
+  bloom_opt_qry(qry, bits, 0, n_qry, 1, 0, 0)
+)
+
+# ============================================================================
+# Entry Point
+# ============================================================================
+
+main! : Host => []
+main!(host) -> (
+  (bi_a, bi_b) = bigint_init_loop(0, bigint_pairs * bigint_n, 0x123456789abcdef0, [], [])
+  (gol_bits, gol_bytes) = gol_init_loop(0, 0xdeadbeefcafebabe, [], [])
+  spmv_rp = spmv_init_row_ptr(0, [])
+  (spmv_cols, spmv_vals) = spmv_init_entries(0, 0x5555aaaa12345678, [], [])
+  spmv_x = spmv_init_x(0, [])
+  (bf_seed, bf_ins) = bloom_init_ins(0, 0x777788889999aaaa, [])
+  bf_qry = bloom_init_qry(0, bf_seed, bf_ins, [])
+
+  bench_run!(host, "bigint_mul", "idiomatic", |seed| bench_bigint_mul_idiomatic(bi_a, bi_b, seed), 15000000, 15)
+  bench_run!(host, "bigint_mul", "optimized", |seed| bench_bigint_mul_optimized(bi_a, bi_b, seed), 15000000, 15)
+  bench_run!(host, "game_of_life", "idiomatic", |seed| bench_game_of_life_idiomatic(gol_bytes, seed), 15000000, 15)
+  bench_run!(host, "game_of_life", "optimized", |seed| bench_game_of_life_optimized(gol_bits, seed), 15000000, 15)
+  bench_run!(host, "sparse_spmv", "idiomatic", |seed| bench_sparse_spmv_idiomatic(spmv_rp, spmv_cols, spmv_vals, spmv_x, seed), 15000000, 15)
+  bench_run!(host, "sparse_spmv", "optimized", |seed| bench_sparse_spmv_optimized(spmv_rp, spmv_cols, spmv_vals, spmv_x, seed), 15000000, 15)
+  bench_run!(host, "bloom_filter", "idiomatic", |seed| bench_bloom_filter_idiomatic(bf_ins, bf_qry, seed), 15000000, 15)
+  bench_run!(host, "bloom_filter", "optimized", |seed| bench_bloom_filter_optimized(bf_ins, bf_qry, seed), 15000000, 15)
+  host.exit!(0)
+)

@@ -1116,7 +1116,23 @@ fn case_47() -> U32 {
     let other5 = push_row(&t5, OP_BLOCK, 0, 0, 0, 0);
     let phi5 = push_row(&t5, OP_PHI, 0, other5, 0, TY_U32);
     let _mv5 = add_edge_move(&t5, e5, phi5, x5);
-    expect_fail(&t5, phi5, VERIFY_ERR_BAD_PHI_OWNER, phi5, 47)
+    let rc5 = expect_fail(&t5, phi5, VERIFY_ERR_BAD_PHI_OWNER, phi5, 47);
+    if rc5 != 0 { return rc5; }
+
+    // 47f: OP_EDGE with stale doubly-linked tail (+5 != last_mv) or broken prev (+3 != prev_mv) is rejected
+    let t6: Array<U32> = [];
+    new_tape(&t6);
+    let x6 = push_row(&t6, OP_PARAM, 0, 0, 0, TY_U32);
+    let e6 = push_row(&t6, OP_EDGE, 0, 21, 0, 0);
+    let bj6 = push_row(&t6, OP_BLOCK, 0, 0, 0, 0);
+    let phi6 = push_row(&t6, OP_PHI, 0, bj6, 0, TY_U32);
+    let mv6 = add_edge_move(&t6, e6, phi6, x6);
+    t6[e6 + 5] = 0;
+    let rc6 = expect_fail(&t6, phi6, VERIFY_ERR_BAD_MOVE_LIST, e6, 47);
+    if rc6 != 0 { return rc6; }
+    t6[e6 + 5] = mv6;
+    t6[mv6 + 3] = mv6;
+    expect_fail(&t6, phi6, VERIFY_ERR_BAD_MOVE_LIST, e6, 47)
 }
 
 fn case_48() -> U32 {

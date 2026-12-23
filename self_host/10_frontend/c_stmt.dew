@@ -387,32 +387,62 @@ recursive fn c_init_subobject(ctx: &CFnCtx, dst_addr: U32, cty: U32, has_first: 
     let _ = c_store_lval(ctx, cval_lval(dst_addr, cty, 0u32, 0u32), first_v);
 }
 
-fn c_record_flat_no_pad(pool: Words, c_base: U32, cty: U32) -> Bool {
+fn c_record_flat_scalar(pool: Words, c_base: U32, cty: U32) -> Bool {
     returns(ok => !ok || cty >= CTY_DERIVED_BASE)
     if cty < CTY_DERIVED_BASE { return false; }
     if c_ty_kind(pool, c_base, cty) != CTY_KIND_STRUCT { return false; }
     let total = c_ty_size(pool, c_base, cty);
+    if total == 0u32 { return false; }
     var sum = 0u32;
     var f = pool[c_base + cty + 1];
     while f != 0 {
-        if pool[c_base + f + 5] != 0 { return false; } // bitfield
+        if pool[c_base + f + 5] != 0 || pool[c_base + f + 1] == 0u32 { return false; } // bitfield / unnamed :0
         let fty = pool[c_base + f + 2];
         if c_ty_is_array(pool, c_base, fty) || c_ty_is_record(pool, c_base, fty) { return false; }
-        if pool[c_base + f + 3] != sum { return false; } // padding gap
-        sum = sum + c_ty_size(pool, c_base, fty);
+        let foff = pool[c_base + f + 3];
+        let fsz = c_ty_size(pool, c_base, fty);
+        if fsz == 0u32 || foff < sum || foff > total || fsz > total - foff { return false; }
+        sum = foff + fsz;
         f = pool[c_base + f + 6];
     }
-    sum == total
+    sum <= total
 }
 
-// Fast path for `{ e0, e1, ... }` on a flat zero-padding struct without upfront memset.
+// Zero-fill a flat scalar struct one field and one padding gap at a time so each store
+// matches its field width and never overlaps a neighboring narrow field (preserving SROA).
+fn c_emit_zero_flat_struct(ctx: &CFnCtx, dst_addr: U32, cty: U32) -> Unit {
+    let module = ctx.module;
+    let c_base = ctx.meta[CFN_CBASE];
+    let total = c_ty_size(module, c_base, cty);
+    var pos = 0u32;
+    var f = module[c_base + cty + 1];
+    while f != 0 {
+        let fty = module[c_base + f + 2];
+        let foff = module[c_base + f + 3];
+        let fsz = c_ty_size(module, c_base, fty);
+        if foff > pos {
+            prove foff - pos >= 1u32;
+            c_emit_memset_zero_unaligned(ctx, c_ptr_add_bytes(ctx, dst_addr, pos), foff - pos);
+        }
+        c_emit_memset_zero(ctx, c_ptr_add_bytes(ctx, dst_addr, foff), fsz);
+        pos = foff + fsz;
+        f = module[c_base + f + 6];
+    }
+    if total > pos {
+        prove total - pos >= 1u32;
+        c_emit_memset_zero_unaligned(ctx, c_ptr_add_bytes(ctx, dst_addr, pos), total - pos);
+    }
+}
+
+// Fast path for `{ e0, e1, ... }` on any flat scalar struct (including internal/trailing padding)
+// without a wide upfront memset that would cross field boundaries and block SROA.
 // Returns true if handled; returns false (without mutating pos/tape) if designator or `{}` requires fallback.
 fn c_try_init_flat_struct(ctx: &CFnCtx, dst_addr: U32, cty: U32) -> Bool {
     returns(ok => !ok || cty >= CTY_DERIVED_BASE)
     if cty < CTY_DERIVED_BASE { return false; }
     let module = ctx.module;
     let c_base = ctx.meta[CFN_CBASE];
-    if !c_record_flat_no_pad(module, c_base, cty) { return false; }
+    if !c_record_flat_scalar(module, c_base, cty) { return false; }
     let open = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
     if !c_tok_is1(open, 123) { return false; }
     let p0 = c_scan(u32_high(open), ctx.meta[CFN_LIMIT]);
@@ -422,7 +452,7 @@ fn c_try_init_flat_struct(ctx: &CFnCtx, dst_addr: U32, cty: U32) -> Bool {
     var depth = 0u32;
     while scan_p < ctx.meta[CFN_LIMIT] {
         let t = c_scan(scan_p, ctx.meta[CFN_LIMIT]);
-        if c_tok_empty(t) { return false; }
+        if c_tok_empty(t) || c_tok_is1(t, 38) { return false; }
         if c_tok_is1(t, 123) || c_tok_is1(t, 40) || c_tok_is1(t, 91) { depth = depth + 1u32; }
         else if c_tok_is1(t, 125) || c_tok_is1(t, 41) || c_tok_is1(t, 93) {
             if depth == 0u32 { break; }
@@ -434,6 +464,8 @@ fn c_try_init_flat_struct(ctx: &CFnCtx, dst_addr: U32, cty: U32) -> Bool {
         scan_p = u32_high(t);
     }
     ctx.meta[CFN_POS] = u32_high(open);
+    let total = c_ty_size(module, c_base, cty);
+    var pad_pos = 0u32;
     var fcur = module[c_base + cty + 1];
     while !c_has_err(ctx) {
         let itok = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
@@ -441,8 +473,13 @@ fn c_try_init_flat_struct(ctx: &CFnCtx, dst_addr: U32, cty: U32) -> Bool {
         if fcur != 0 {
             let fty = module[c_base + fcur + 2];
             let foff = module[c_base + fcur + 3];
+            let fsz = c_ty_size(module, c_base, fty);
+            if foff > pad_pos {
+                c_emit_memset_zero_unaligned(ctx, c_ptr_add_bytes(ctx, dst_addr, pad_pos), foff - pad_pos);
+            }
             let faddr = c_ptr_add_bytes(ctx, dst_addr, foff);
             c_init_from_current(ctx, faddr, fty);
+            pad_pos = foff + fsz;
             fcur = module[c_base + fcur + 6];
         } else {
             let _ = c_expr_assign(ctx);
@@ -454,12 +491,20 @@ fn c_try_init_flat_struct(ctx: &CFnCtx, dst_addr: U32, cty: U32) -> Bool {
         let _ = c_fail_expected(ctx, sep, EXP_COMMA_OR_RBRACE, DCTX_INIT);
         return true;
     }
-    // Zero-fill any trailing omitted fields only!
+    // Zero-fill any trailing omitted fields and padding gaps at exact field/gap boundaries!
     while fcur != 0 {
         let fty = module[c_base + fcur + 2];
         let foff = module[c_base + fcur + 3];
-        c_emit_memset_zero(ctx, c_ptr_add_bytes(ctx, dst_addr, foff), c_ty_size(module, c_base, fty));
+        let fsz = c_ty_size(module, c_base, fty);
+        if foff > pad_pos {
+            c_emit_memset_zero_unaligned(ctx, c_ptr_add_bytes(ctx, dst_addr, pad_pos), foff - pad_pos);
+        }
+        c_emit_memset_zero(ctx, c_ptr_add_bytes(ctx, dst_addr, foff), fsz);
+        pad_pos = foff + fsz;
         fcur = module[c_base + fcur + 6];
+    }
+    if total > pad_pos {
+        c_emit_memset_zero_unaligned(ctx, c_ptr_add_bytes(ctx, dst_addr, pad_pos), total - pad_pos);
     }
     true
 }
@@ -920,9 +965,12 @@ fn c_lower_local_decl(ctx: &CFnCtx) -> Unit {
                     // Direct struct copy/call init overwrites all `sz` bytes — no pre-zero needed!
                     c_init_from_current(ctx, slot, d_cty);
                 } else if c_ty_is_record(module, c_base, d_cty) && c_try_init_flat_struct(ctx, slot, d_cty) {
-                    // Flat zero-padding struct initialized directly without redundant memset!
+                    // Flat scalar struct initialized directly without wide cross-field memset!
                 } else {
-                    if c_ty_is_array(module, c_base, d_cty) || c_ty_is_record(module, c_base, d_cty) {
+                    if c_ty_is_record(module, c_base, d_cty) && c_record_flat_scalar(module, c_base, d_cty) {
+                        // Zero each field & padding gap individually so designated/empty init stays SROA-eligible!
+                        c_emit_zero_flat_struct(ctx, slot, d_cty);
+                    } else if c_ty_is_array(module, c_base, d_cty) || c_ty_is_record(module, c_base, d_cty) {
                         // C99 guarantees omitted aggregate initializer elements are zero-initialized!
                         c_emit_memset_zero(ctx, slot, sz);
                     }

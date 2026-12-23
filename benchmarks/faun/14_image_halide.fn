@@ -1,0 +1,1054 @@
+# Suite 14: Halide Image Pipelines & 2D Stencils (Faun)
+# 1. bilateral_grid (256x256 u8 -> 34x34x17 3D grid: f64 generic blur vs u32 branchless blur + fused fixed-point slice)
+# 2. camera_pipe    (384x384 Bayer raw -> 370x370 sharpened RGB: full-frame multi-stage vs L1 rolling-row fused pipeline)
+# 3. nl_means       (96x96 dyadic f64, 7x7 search x 7x7 patch: O(R) clamped vs padded L1 sliding-window)
+# 4. jacobi_2d      (256x256 f64 x 30 steps: full-grid ping-pong vs 2-step L1 wavefront fusion)
+
+import std.host {Host}
+import bench_common {bench_run!, splitmix64_step, splitmix64_mix, seed_u32, seed_f64}
+
+# ============================================================================
+# Shared Helpers
+# ============================================================================
+
+at_u8 : (List(U8), Nat) -> Nat
+at_u8(a, i) -> a.get(i).ok_or(0).to_nat()
+
+at_u16 : (List(U16), Nat) -> Nat
+at_u16(a, i) -> a.get(i).ok_or(0).to_nat()
+
+at_u32 : (List(U32), Nat) -> U32
+at_u32(a, i) -> a.get(i).ok_or(0)
+
+at_f64 : (List(F64), Nat) -> F64
+at_f64(a, i) -> a.get(i).ok_or(0.0)
+
+copy_f64_4x : (List(F64), List(F64), Nat, Nat) -> List(F64)
+copy_f64_4x(_, dst, i, n) if i >= n then dst
+copy_f64_4x(src, dst, i, n) -> copy_f64_4x(
+  src,
+  dst
+    .set(i, at_f64(src, i))
+    .set(i + 1, at_f64(src, i + 1))
+    .set(i + 2, at_f64(src, i + 2))
+    .set(i + 3, at_f64(src, i + 3)),
+  i + 4,
+  n,
+)
+
+# ============================================================================
+# 1. Bilateral Grid (256x256 u8 -> 34x34x17 3D grid)
+# ============================================================================
+
+bg_n : Nat
+bg_n = 256
+
+bg_cell : Nat
+bg_cell = 8
+
+bg_levels : Nat
+bg_levels = 16
+
+bg_depth : Nat
+bg_depth = 17
+
+bg_w : Nat
+bg_w = 34
+
+bg_cells : Nat
+bg_cells = 19652
+
+bg_init_loop : (Nat, Nat, U64, List(U8)) -> List(U8)
+bg_init_loop(i, total, _, img) if i >= total then img
+bg_init_loop(i, total, s, img) -> (
+  s1 = splitmix64_step(s)
+  r = splitmix64_mix(s1)
+  x = i & 255
+  y = i >> 8
+  sq = (((x >> 5) + (y >> 5)) & 1) * 128
+  noise = (r >> 59).to_nat()
+  raw_v = ((x + y) * 96) / bg_n + sq + noise
+  v = if raw_v <= 16 then 0 else (raw_v - 16).min(255)
+  bg_init_loop(i + 1, total, s1, img.append(U8.wrap(v)))
+)
+
+# --- Idiomatic: f64 splat + generic 3-axis blur + trilinear sample ---
+
+bg_idi_splat : (List(U8), Nat, Nat, List(F64), List(F64)) -> (List(F64), List(F64))
+bg_idi_splat(_, i, total, sums, counts) if i >= total then (sums, counts)
+bg_idi_splat(img, i, total, sums, counts) -> (
+  k = at_u8(img, i)
+  x = i & 255
+  y = i >> 8
+  idx = (((y + 4) >> 3) * bg_w + ((x + 4) >> 3)) * bg_depth + ((k + 8) >> 4)
+  sums1 = sums.set(idx, at_f64(sums, idx) + F64.round_of_nat(k))
+  counts1 = counts.set(idx, at_f64(counts, idx) + 1.0)
+  bg_idi_splat(img, i + 1, total, sums1, counts1)
+)
+
+bg_idi_blur_loop : (List(F64), List(F64), Nat, Nat, Nat) -> List(F64)
+bg_idi_blur_loop(_, to, i, _, _) if i >= bg_cells then to
+bg_idi_blur_loop(from, to, i, stride, extent) -> (
+  at = (i / stride) % extent
+  s0 = if at >= 2 then at_f64(from, i - 2 * stride) else 0.0
+  s1 = if at >= 1 then 4.0 * at_f64(from, i - stride) else 0.0
+  s2 = 6.0 * at_f64(from, i)
+  s3 = if at + 1 < extent then 4.0 * at_f64(from, i + stride) else 0.0
+  s4 = if at + 2 < extent then at_f64(from, i + 2 * stride) else 0.0
+  bg_idi_blur_loop(from, to.set(i, s0 + s1 + s2 + s3 + s4), i + 1, stride, extent)
+)
+
+bg_idi_blur_grid : (List(F64), List(F64)) -> List(F64)
+bg_idi_blur_grid(grid, tmp) -> (
+  t1 = bg_idi_blur_loop(grid, tmp, 0, 1, bg_depth)
+  g1 = bg_idi_blur_loop(t1, grid, 0, bg_depth, bg_w)
+  bg_idi_blur_loop(g1, t1, 0, bg_depth * bg_w, bg_w)
+)
+
+bg_lerp : (F64, F64, F64) -> F64
+bg_lerp(a, b, t) -> a + (b - a) * t
+
+bg_idi_sample : (List(F64), Nat, Nat, Nat) -> F64
+bg_idi_sample(grid, x, y, k) -> (
+  i = ((y >> 3) * bg_w + (x >> 3)) * bg_depth + (k >> 4)
+  across = bg_depth
+  down = bg_w * bg_depth
+  tx = F64.round_of_nat(x & 7) * 0.125
+  ty = F64.round_of_nat(y & 7) * 0.125
+  tz = F64.round_of_nat(k & 15) * 0.0625
+  low = bg_lerp(
+    bg_lerp(at_f64(grid, i), at_f64(grid, i + across), tx),
+    bg_lerp(at_f64(grid, i + down), at_f64(grid, i + down + across), tx),
+    ty,
+  )
+  i1 = i + 1
+  high = bg_lerp(
+    bg_lerp(at_f64(grid, i1), at_f64(grid, i1 + across), tx),
+    bg_lerp(at_f64(grid, i1 + down), at_f64(grid, i1 + down + across), tx),
+    ty,
+  )
+  bg_lerp(low, high, tz)
+)
+
+bg_idi_slice : (List(U8), List(F64), List(F64), Nat, Nat, U64, U64) -> U64
+bg_idi_slice(_, _, _, i, total, tot, chg) if i >= total then (tot << 32) ^ chg
+bg_idi_slice(img, bs, bc, i, total, tot, chg) -> (
+  k = at_u8(img, i)
+  x = i & 255
+  y = i >> 8
+  smoothed = bg_idi_sample(bs, x, y, k) / bg_idi_sample(bc, x, y, k)
+  rounded = (smoothed + 0.5).integer_part().ok_or(0).abs()
+  diff = if rounded >= k then rounded - k else k - rounded
+  bg_idi_slice(img, bs, bc, i + 1, total, tot + U64.wrap(rounded), chg + U64.wrap(diff))
+)
+
+bench_bilateral_grid_idiomatic : (List(U8), U64) -> U64
+bench_bilateral_grid_idiomatic(img, seed) -> (
+  total = seed_u32(65536, seed).to_nat()
+  zero = seed_f64(0.0, seed)
+  s0 = List.repeat(zero, bg_cells)
+  c0 = List.repeat(zero, bg_cells)
+  (s1, c1) = bg_idi_splat(img, 0, total, s0, c0)
+  bs = bg_idi_blur_grid(s1, List.repeat(zero, bg_cells))
+  bc = bg_idi_blur_grid(c1, List.repeat(zero, bg_cells))
+  bg_idi_slice(img, bs, bc, 0, total, 0, 0)
+)
+
+# --- Optimized: U32 branchless separable blur + fused fixed-point slice ---
+
+bg_opt_splat : (List(U8), Nat, Nat, List(U32), List(U32)) -> (List(U32), List(U32))
+bg_opt_splat(_, i, total, sums, counts) if i >= total then (sums, counts)
+bg_opt_splat(img, i, total, sums, counts) -> (
+  k = at_u8(img, i)
+  x = i & 255
+  y = i >> 8
+  idx = (((y + 4) >> 3) * bg_w + ((x + 4) >> 3)) * bg_depth + ((k + 8) >> 4)
+  sums1 = sums.set(idx, at_u32(sums, idx) + U32.wrap(k))
+  counts1 = counts.set(idx, at_u32(counts, idx) + 1)
+  bg_opt_splat(img, i + 1, total, sums1, counts1)
+)
+
+bg_opt_blur_z_inner : (List(U32), List(U32), Nat, Nat) -> List(U32)
+bg_opt_blur_z_inner(_, d, _, z) if z >= 15 then d
+bg_opt_blur_z_inner(s, d, base, z) -> (
+  p = base + z
+  v = at_u32(s, p - 2) + ((at_u32(s, p - 1) + at_u32(s, p + 1)) << 2) + at_u32(s, p) * 6 + at_u32(s, p + 2)
+  bg_opt_blur_z_inner(s, d.set(p, v), base, z + 1)
+)
+
+bg_opt_blur_z : (List(U32), List(U32), Nat) -> List(U32)
+bg_opt_blur_z(_, d, xy) if xy >= 1156 then d
+bg_opt_blur_z(s, d, xy) -> (
+  b = xy * bg_depth
+  s0 = at_u32(s, b)
+  s1 = at_u32(s, b + 1)
+  s2 = at_u32(s, b + 2)
+  s3 = at_u32(s, b + 3)
+  d1 = d.set(b, s0 * 6 + (s1 << 2) + s2)
+        .set(b + 1, (s0 << 2) + s1 * 6 + (s2 << 2) + s3)
+  d2 = bg_opt_blur_z_inner(s, d1, b, 2)
+  s13 = at_u32(s, b + 13)
+  s14 = at_u32(s, b + 14)
+  s15 = at_u32(s, b + 15)
+  s16 = at_u32(s, b + 16)
+  d3 = d2.set(b + 15, s13 + (s14 << 2) + s15 * 6 + (s16 << 2))
+         .set(b + 16, s14 + (s15 << 2) + s16 * 6)
+  bg_opt_blur_z(s, d3, xy + 1)
+)
+
+bg_opt_blur_x_edges : (List(U32), List(U32), Nat, Nat) -> List(U32)
+bg_opt_blur_x_edges(_, d, _, z) if z >= bg_depth then d
+bg_opt_blur_x_edges(s, d, r, z) -> (
+  s0 = at_u32(s, r + z)
+  s1 = at_u32(s, r + 17 + z)
+  s2 = at_u32(s, r + 34 + z)
+  s3 = at_u32(s, r + 51 + z)
+  be = r + 544 + z
+  e0 = at_u32(s, be - 34)
+  e1 = at_u32(s, be - 17)
+  e2 = at_u32(s, be)
+  e3 = at_u32(s, be + 17)
+  d1 = d
+    .set(r + z, s0 * 6 + (s1 << 2) + s2)
+    .set(r + 17 + z, (s0 << 2) + s1 * 6 + (s2 << 2) + s3)
+    .set(be, e0 + (e1 << 2) + e2 * 6 + (e3 << 2))
+    .set(be + 17, e1 + (e2 << 2) + e3 * 6)
+  bg_opt_blur_x_edges(s, d1, r, z + 1)
+)
+
+bg_opt_blur_x_mid : (List(U32), List(U32), Nat, Nat) -> List(U32)
+bg_opt_blur_x_mid(_, d, i, end) if i >= end then d
+bg_opt_blur_x_mid(s, d, i, end) -> (
+  v = at_u32(s, i - 34) + ((at_u32(s, i - 17) + at_u32(s, i + 17)) << 2) + at_u32(s, i) * 6 + at_u32(s, i + 34)
+  bg_opt_blur_x_mid(s, d.set(i, v), i + 1, end)
+)
+
+bg_opt_blur_x : (List(U32), List(U32), Nat) -> List(U32)
+bg_opt_blur_x(_, d, gy) if gy >= bg_w then d
+bg_opt_blur_x(s, d, gy) -> (
+  r = gy * 578
+  d1 = bg_opt_blur_x_edges(s, d, r, 0)
+  d2 = bg_opt_blur_x_mid(s, d1, r + 34, r + 544)
+  bg_opt_blur_x(s, d2, gy + 1)
+)
+
+bg_opt_blur_y_edges : (List(U32), List(U32), Nat) -> List(U32)
+bg_opt_blur_y_edges(_, d, i) if i >= 578 then d
+bg_opt_blur_y_edges(s, d, i) -> (
+  s0 = at_u32(s, i)
+  s1 = at_u32(s, i + 578)
+  s2 = at_u32(s, i + 1156)
+  s3 = at_u32(s, i + 1734)
+  by = 18496 + i
+  e0 = at_u32(s, by - 1156)
+  e1 = at_u32(s, by - 578)
+  e2 = at_u32(s, by)
+  e3 = at_u32(s, by + 578)
+  d1 = d
+    .set(i, s0 * 6 + (s1 << 2) + s2)
+    .set(i + 578, (s0 << 2) + s1 * 6 + (s2 << 2) + s3)
+    .set(by, e0 + (e1 << 2) + e2 * 6 + (e3 << 2))
+    .set(by + 578, e1 + (e2 << 2) + e3 * 6)
+  bg_opt_blur_y_edges(s, d1, i + 1)
+)
+
+bg_opt_blur_y_mid : (List(U32), List(U32), Nat, Nat) -> List(U32)
+bg_opt_blur_y_mid(_, d, i, end) if i >= end then d
+bg_opt_blur_y_mid(s, d, i, end) -> (
+  v = at_u32(s, i - 1156) + ((at_u32(s, i - 578) + at_u32(s, i + 578)) << 2) + at_u32(s, i) * 6 + at_u32(s, i + 1156)
+  bg_opt_blur_y_mid(s, d.set(i, v), i + 1, end)
+)
+
+bg_opt_blur_grid : (List(U32), List(U32)) -> List(U32)
+bg_opt_blur_grid(grid, tmp) -> (
+  t1 = bg_opt_blur_z(grid, tmp, 0)
+  g1 = bg_opt_blur_x(t1, grid, 0)
+  t2 = bg_opt_blur_y_edges(g1, t1, 0)
+  bg_opt_blur_y_mid(g1, t2, 1156, 18496)
+)
+
+bg_opt_slice : (List(U8), List(U32), List(U32), Nat, Nat, U64, U64) -> U64
+bg_opt_slice(_, _, _, i, total, tot, chg) if i >= total then (tot << 32) ^ chg
+bg_opt_slice(img, bs, bc, i, total, tot, chg) -> (
+  k = at_u8(img, i)
+  x = i & 255
+  y = i >> 8
+  fx = U64.wrap(x & 7)
+  ix = 8 - fx
+  fy = U64.wrap(y & 7)
+  iy = 8 - fy
+  fz = U64.wrap(k & 15)
+  iz = 16 - fz
+  idx = ((y >> 3) * bg_w + (x >> 3)) * bg_depth + (k >> 4)
+
+  s_low = (U64.of_u32(at_u32(bs, idx)) * ix + U64.of_u32(at_u32(bs, idx + 17)) * fx) * iy
+        + (U64.of_u32(at_u32(bs, idx + 578)) * ix + U64.of_u32(at_u32(bs, idx + 595)) * fx) * fy
+  s_hi  = (U64.of_u32(at_u32(bs, idx + 1)) * ix + U64.of_u32(at_u32(bs, idx + 18)) * fx) * iy
+        + (U64.of_u32(at_u32(bs, idx + 579)) * ix + U64.of_u32(at_u32(bs, idx + 596)) * fx) * fy
+  s_val = s_low * iz + s_hi * fz
+
+  c_low = (U64.of_u32(at_u32(bc, idx)) * ix + U64.of_u32(at_u32(bc, idx + 17)) * fx) * iy
+        + (U64.of_u32(at_u32(bc, idx + 578)) * ix + U64.of_u32(at_u32(bc, idx + 595)) * fx) * fy
+  c_hi  = (U64.of_u32(at_u32(bc, idx + 1)) * ix + U64.of_u32(at_u32(bc, idx + 18)) * fx) * iy
+        + (U64.of_u32(at_u32(bc, idx + 579)) * ix + U64.of_u32(at_u32(bc, idx + 596)) * fx) * fy
+  c_val = c_low * iz + c_hi * fz
+
+  smoothed = F64.round_of_nat(s_val.to_nat()) / F64.round_of_nat(c_val.to_nat())
+  rounded = (smoothed + 0.5).integer_part().ok_or(0).abs()
+  diff = if rounded >= k then rounded - k else k - rounded
+  bg_opt_slice(img, bs, bc, i + 1, total, tot + U64.wrap(rounded), chg + U64.wrap(diff))
+)
+
+bench_bilateral_grid_optimized : (List(U8), U64) -> U64
+bench_bilateral_grid_optimized(img, seed) -> (
+  total = seed_u32(65536, seed).to_nat()
+  s0 = List.repeat(U32.zero, bg_cells)
+  c0 = List.repeat(U32.zero, bg_cells)
+  (s1, c1) = bg_opt_splat(img, 0, total, s0, c0)
+  bs = bg_opt_blur_grid(s1, List.repeat(U32.zero, bg_cells))
+  bc = bg_opt_blur_grid(c1, List.repeat(U32.zero, bg_cells))
+  bg_opt_slice(img, bs, bc, 0, total, 0, 0)
+)
+
+# ============================================================================
+# 2. Camera Pipe (384x384 Bayer raw -> 370x370 sharpened RGB)
+# ============================================================================
+
+cp_n : Nat
+cp_n = 384
+
+cp_p : Nat
+cp_p = 190
+
+cp_m : Nat
+cp_m = 372
+
+cp_rgb_stride : Nat
+cp_rgb_stride = 1116
+
+cp_avg : (Nat, Nat) -> Nat
+cp_avg(a, b) -> (a + b + 1) >> 1
+
+cp_dist : (Nat, Nat) -> Nat
+cp_dist(a, b) -> if a > b then a - b else b - a
+
+cp_init_raw : (Nat, Nat, U64, List(U16)) -> List(U16)
+cp_init_raw(i, total, _, raw) if i >= total then raw
+cp_init_raw(i, total, s, raw) -> (
+  x = i % cp_n
+  y = i / cp_n
+  base0 = if (x & 1) == (y & 1) then 32 + (768 * y) / cp_n
+          if (y & 1) == 0 then 32 + (768 * x) / cp_n
+          else 32 + (384 * (x + y)) / cp_n
+  base = if (((x >> 5) + (y >> 5)) & 1) == 1 then base0 + 160 else base0
+  s1 = splitmix64_step(s)
+  r = splitmix64_mix(s1)
+  v = if (r >> 54) == 0 then 1023 else base + (r & 63).to_nat()
+  cp_init_raw(i + 1, total, s1, raw.append(U16.wrap(v)))
+)
+
+cp_curve_val : (Nat, F64, F64) -> U8
+cp_curve_val(v, _, _) if v <= 25 then 0
+cp_curve_val(v, a, b) -> (
+  g = (F64.round_of_nat(v - 25) / 998.0).sqrt()
+  h = 1.0 - g
+  z = if g > 0.5 then 1.0 - (a * h * h + b * h) else a * g * g + b * g
+  U8.wrap((z * 255.0 + 0.5).integer_part().ok_or(0).abs())
+)
+
+cp_init_curve : (Nat, F64, F64, List(U8)) -> List(U8)
+cp_init_curve(v, _, _, curve) if v >= 1024 then curve
+cp_init_curve(v, a, b, curve) -> cp_init_curve(v + 1, a, b, curve.append(cp_curve_val(v, a, b)))
+
+cp_suppressed : (List(U16), Nat, Nat) -> U16
+cp_suppressed(raw, x, y) -> (
+  i = y * cp_n + x
+  br = at_u16(raw, i - 2).max(at_u16(raw, i + 2)).max(at_u16(raw, i - 768)).max(at_u16(raw, i + 768))
+  U16.wrap(at_u16(raw, i).min(br))
+)
+
+cp_green : (Nat, Nat, Nat, Nat) -> U16
+cp_green(along, along_next, across, across_next) ->
+  U16.wrap(if cp_dist(across, across_next) < cp_dist(along, along_next) then cp_avg(across, across_next) else cp_avg(along, along_next))
+
+cp_lookup : (List(U8), Int) -> U8
+cp_lookup(curve, s) -> (
+  if s <= 0 then 0
+  else (
+    idx = (s / 256).abs().min(1023)
+    curve.get(idx).ok_or(0)
+  )
+)
+
+cp_put_pixel : (List(U8), List(U8), Nat, Int, Int, Int) -> List(U8)
+cp_put_pixel(curve, img, at, r, g, b) -> (
+  c0 = cp_lookup(curve, 548 * r - 103 * g + 7 * b - 10220)
+  c1 = cp_lookup(curve, 373 * g - 96 * r + 61 * b - 7254)
+  c2 = cp_lookup(curve, 882 * b - 30 * r - 260 * g - 5562)
+  img.set(at, c0).set(at + 1, c1).set(at + 2, c2)
+)
+
+# --- Idiomatic: full-frame multi-stage pipeline ---
+
+cp_idi_s1 : (List(U16), Nat, Nat, List(U16), List(U16), List(U16), List(U16)) -> (List(U16), List(U16), List(U16), List(U16))
+cp_idi_s1(_, i, total, gr, rr, bb, gb) if i >= total then (gr, rr, bb, gb)
+cp_idi_s1(raw, i, total, gr, rr, bb, gb) -> (
+  x = i % cp_p
+  y = i / cp_p
+  rx = 2 * x + 2
+  ry = 2 * y + 2
+  cp_idi_s1(
+    raw, i + 1, total,
+    gr.set(i, cp_suppressed(raw, rx, ry)),
+    rr.set(i, cp_suppressed(raw, rx + 1, ry)),
+    bb.set(i, cp_suppressed(raw, rx, ry + 1)),
+    gb.set(i, cp_suppressed(raw, rx + 1, ry + 1)),
+  )
+)
+
+cp_idi_s2_x : (List(U16), List(U16), List(U16), List(U16), Nat, Nat) -> (List(U16), List(U16))
+cp_idi_s2_x(_, _, g_r, g_b, _, x) if x >= cp_p - 1 then (g_r, g_b)
+cp_idi_s2_x(gr, gb, g_r, g_b, row, x) -> (
+  i = row + x
+  grv = cp_green(at_u16(gb, i - cp_p), at_u16(gb, i), at_u16(gr, i + 1), at_u16(gr, i))
+  gbv = cp_green(at_u16(gr, i + cp_p), at_u16(gr, i), at_u16(gb, i - 1), at_u16(gb, i))
+  cp_idi_s2_x(gr, gb, g_r.set(i, grv), g_b.set(i, gbv), row, x + 1)
+)
+
+cp_idi_s2_y : (List(U16), List(U16), List(U16), List(U16), Nat) -> (List(U16), List(U16))
+cp_idi_s2_y(_, _, g_r, g_b, y) if y >= cp_p - 1 then (g_r, g_b)
+cp_idi_s2_y(gr, gb, g_r, g_b, y) -> (
+  (g_r1, g_b1) = cp_idi_s2_x(gr, gb, g_r, g_b, y * cp_p, 1)
+  cp_idi_s2_y(gr, gb, g_r1, g_b1, y + 1)
+)
+
+cp_idi_s3_x : (List(U16), List(U16), List(U16), List(U16), List(U16), List(U16), List(U8), List(U8), Nat, Nat) -> List(U8)
+cp_idi_s3_x(_, _, _, _, _, _, _, img, _, x) if x >= cp_p - 2 then img
+cp_idi_s3_x(gr, rr, bb, gb, g_r, g_b, curve, img, y, x) -> (
+  i = y * cp_p + x
+  grv = at_u16(gr, i)
+  rrv = at_u16(rr, i)
+  bbv = at_u16(bb, i)
+  gbv = at_u16(gb, i)
+  gr_v = at_u16(g_r, i)
+  gb_v = at_u16(g_b, i)
+
+  r_gr = Int.of_nat(grv) - Int.of_nat(cp_avg(gr_v, at_u16(g_r, i - 1))) + Int.of_nat(cp_avg(at_u16(rr, i - 1), rrv))
+  b_gr = Int.of_nat(grv) - Int.of_nat(cp_avg(gb_v, at_u16(g_b, i - cp_p))) + Int.of_nat(cp_avg(bbv, at_u16(bb, i - cp_p)))
+  r_gb = Int.of_nat(gbv) - Int.of_nat(cp_avg(gr_v, at_u16(g_r, i + cp_p))) + Int.of_nat(cp_avg(rrv, at_u16(rr, i + cp_p)))
+  b_gb = Int.of_nat(gbv) - Int.of_nat(cp_avg(gb_v, at_u16(g_b, i + 1))) + Int.of_nat(cp_avg(bbv, at_u16(bb, i + 1)))
+
+  dl = i + cp_p - 1
+  r_b = if cp_dist(rrv, at_u16(rr, dl)) < cp_dist(at_u16(rr, i - 1), at_u16(rr, i + cp_p)) then
+    Int.of_nat(gb_v) - Int.of_nat(cp_avg(gr_v, at_u16(g_r, dl))) + Int.of_nat(cp_avg(rrv, at_u16(rr, dl)))
+  else
+    Int.of_nat(gb_v) - Int.of_nat(cp_avg(at_u16(g_r, i - 1), at_u16(g_r, i + cp_p))) + Int.of_nat(cp_avg(at_u16(rr, i - 1), at_u16(rr, i + cp_p)))
+
+  ur = i - cp_p + 1
+  b_r = if cp_dist(bbv, at_u16(bb, ur)) < cp_dist(at_u16(bb, i + 1), at_u16(bb, i - cp_p)) then
+    Int.of_nat(gr_v) - Int.of_nat(cp_avg(gb_v, at_u16(g_b, ur))) + Int.of_nat(cp_avg(bbv, at_u16(bb, ur)))
+  else
+    Int.of_nat(gr_v) - Int.of_nat(cp_avg(at_u16(g_b, i + 1), at_u16(g_b, i - cp_p))) + Int.of_nat(cp_avg(at_u16(bb, i + 1), at_u16(bb, i - cp_p)))
+
+  top = ((2 * y - 4) * cp_m + (2 * x - 4)) * 3
+  bot = top + cp_rgb_stride
+  img1 = cp_put_pixel(curve, img, top, r_gr, Int.of_nat(grv), b_gr)
+  img2 = cp_put_pixel(curve, img1, top + 3, Int.of_nat(rrv), Int.of_nat(gr_v), b_r)
+  img3 = cp_put_pixel(curve, img2, bot, r_b, Int.of_nat(gb_v), Int.of_nat(bbv))
+  img4 = cp_put_pixel(curve, img3, bot + 3, r_gb, Int.of_nat(gbv), b_gb)
+  cp_idi_s3_x(gr, rr, bb, gb, g_r, g_b, curve, img4, y, x + 1)
+)
+
+cp_idi_s3_y : (List(U16), List(U16), List(U16), List(U16), List(U16), List(U16), List(U8), List(U8), Nat) -> List(U8)
+cp_idi_s3_y(_, _, _, _, _, _, _, img, y) if y >= cp_p - 2 then img
+cp_idi_s3_y(gr, rr, bb, gb, g_r, g_b, curve, img, y) -> (
+  img1 = cp_idi_s3_x(gr, rr, bb, gb, g_r, g_b, curve, img, y, 2)
+  cp_idi_s3_y(gr, rr, bb, gb, g_r, g_b, curve, img1, y + 1)
+)
+
+cp_idi_blur_v : (List(U8), Nat) -> Nat
+cp_idi_blur_v(img, j) -> cp_avg(cp_avg(at_u8(img, j - cp_rgb_stride), at_u8(img, j + cp_rgb_stride)), at_u8(img, j))
+
+cp_idi_sharp_c : (List(U8), Nat) -> Nat
+cp_idi_sharp_c(img, at) -> (
+  unsharp = cp_avg(cp_avg(cp_idi_blur_v(img, at - 3), cp_idi_blur_v(img, at + 3)), cp_idi_blur_v(img, at))
+  raw = 2 * at_u8(img, at)
+  if raw <= unsharp then 0 else (raw - unsharp).min(255)
+)
+
+cp_idi_s4_x : (List(U8), Nat, Nat, U64, U64, U64, U64) -> (U64, U64, U64, U64)
+cp_idi_s4_x(_, _, x, s0, s1, s2, h) if x >= cp_m - 1 then (s0, s1, s2, h)
+cp_idi_s4_x(img, row, x, s0, s1, s2, h) -> (
+  at = row + x * 3
+  v0 = cp_idi_sharp_c(img, at)
+  v1 = cp_idi_sharp_c(img, at + 1)
+  v2 = cp_idi_sharp_c(img, at + 2)
+  h1 = (h ^ U64.wrap(v0)) * 0x100000001b3
+  h2 = (h1 ^ U64.wrap(v1)) * 0x100000001b3
+  h3 = (h2 ^ U64.wrap(v2)) * 0x100000001b3
+  cp_idi_s4_x(img, row, x + 1, s0 + U64.wrap(v0), s1 + U64.wrap(v1), s2 + U64.wrap(v2), h3)
+)
+
+cp_idi_s4_y : (List(U8), Nat, U64, U64, U64, U64) -> U64
+cp_idi_s4_y(_, y, s0, s1, s2, h) if y >= cp_m - 1 then h ^ (s0 + (s1 << 16) + (s2 << 32))
+cp_idi_s4_y(img, y, s0, s1, s2, h) -> (
+  (s0n, s1n, s2n, hn) = cp_idi_s4_x(img, y * cp_rgb_stride, 1, s0, s1, s2, h)
+  cp_idi_s4_y(img, y + 1, s0n, s1n, s2n, hn)
+)
+
+bench_camera_pipe_idiomatic : (List(U16), List(U8), U64) -> U64
+bench_camera_pipe_idiomatic(raw, curve, seed) -> (
+  p2 = seed_u32(36100, seed).to_nat()
+  (gr, rr, bb, gb) = cp_idi_s1(raw, 0, p2, List.repeat(0, p2), List.repeat(0, p2), List.repeat(0, p2), List.repeat(0, p2))
+  (g_r, g_b) = cp_idi_s2_y(gr, gb, List.repeat(0, p2), List.repeat(0, p2), 1)
+  img = cp_idi_s3_y(gr, rr, bb, gb, g_r, g_b, curve, List.repeat(U8.zero, cp_m * cp_m * 3), 2)
+  cp_idi_s4_y(img, 1, 0, 0, 0, 0xcbf29ce484222325)
+)
+
+# --- Optimized: L1 rolling-row ring-buffer fused pipeline ---
+
+cp_opt_s1_x : (List(U16), Nat, Nat, List(U16), List(U16), List(U16), List(U16), Nat, Nat) -> (List(U16), List(U16), List(U16), List(U16))
+cp_opt_s1_x(_, _, _, gr, rr, bb, gb, _, x) if x >= cp_p then (gr, rr, bb, gb)
+cp_opt_s1_x(raw, r0, r1, gr, rr, bb, gb, base, x) -> (
+  rx = 2 * x + 2
+  i0 = r0 + rx
+  br0 = at_u16(raw, i0 - 2).max(at_u16(raw, i0 + 2)).max(at_u16(raw, i0 - 768)).max(at_u16(raw, i0 + 768))
+  gr1 = gr.set(base + x, U16.wrap(at_u16(raw, i0).min(br0)))
+  i1 = i0 + 1
+  br1 = at_u16(raw, i1 - 2).max(at_u16(raw, i1 + 2)).max(at_u16(raw, i1 - 768)).max(at_u16(raw, i1 + 768))
+  rr1 = rr.set(base + x, U16.wrap(at_u16(raw, i1).min(br1)))
+  j0 = r1 + rx
+  bb0 = at_u16(raw, j0 - 2).max(at_u16(raw, j0 + 2)).max(at_u16(raw, j0 - 768)).max(at_u16(raw, j0 + 768))
+  bb1 = bb.set(base + x, U16.wrap(at_u16(raw, j0).min(bb0)))
+  j1 = j0 + 1
+  bg1 = at_u16(raw, j1 - 2).max(at_u16(raw, j1 + 2)).max(at_u16(raw, j1 - 768)).max(at_u16(raw, j1 + 768))
+  gb1 = gb.set(base + x, U16.wrap(at_u16(raw, j1).min(bg1)))
+  cp_opt_s1_x(raw, r0, r1, gr1, rr1, bb1, gb1, base, x + 1)
+)
+
+cp_opt_s1_row : (List(U16), List(U16), List(U16), List(U16), List(U16), Nat) -> (List(U16), List(U16), List(U16), List(U16))
+cp_opt_s1_row(raw, gr, rr, bb, gb, py) -> (
+  r0 = (2 * py + 2) * cp_n
+  cp_opt_s1_x(raw, r0, r0 + cp_n, gr, rr, bb, gb, (py & 3) * cp_p, 0)
+)
+
+cp_opt_s2_x : (List(U16), List(U16), List(U16), List(U16), Nat, Nat, Nat, Nat) -> (List(U16), List(U16))
+cp_opt_s2_x(_, _, g_r, g_b, _, _, _, x) if x >= cp_p - 1 then (g_r, g_b)
+cp_opt_s2_x(gr, gb, g_r, g_b, bm, b0, bp, x) -> (
+  grv = cp_green(at_u16(gb, bm + x), at_u16(gb, b0 + x), at_u16(gr, b0 + x + 1), at_u16(gr, b0 + x))
+  gbv = cp_green(at_u16(gr, bp + x), at_u16(gr, b0 + x), at_u16(gb, b0 + x - 1), at_u16(gb, b0 + x))
+  cp_opt_s2_x(gr, gb, g_r.set(b0 + x, grv), g_b.set(b0 + x, gbv), bm, b0, bp, x + 1)
+)
+
+cp_opt_s2_row : (List(U16), List(U16), List(U16), List(U16), Nat) -> (List(U16), List(U16))
+cp_opt_s2_row(gr, gb, g_r, g_b, py) ->
+  cp_opt_s2_x(gr, gb, g_r, g_b, ((py - 1) & 3) * cp_p, (py & 3) * cp_p, ((py + 1) & 3) * cp_p, 1)
+
+cp_opt_vblur : (List(U8), List(U8), Nat, Nat, Nat, Nat) -> List(U8)
+cp_opt_vblur(_, vb, _, _, _, k) if k >= cp_rgb_stride then vb
+cp_opt_vblur(rgb, vb, op, oc, on, k) -> (
+  v = cp_avg(cp_avg(at_u8(rgb, op + k), at_u8(rgb, on + k)), at_u8(rgb, oc + k))
+  cp_opt_vblur(rgb, vb.set(k, U8.wrap(v)), op, oc, on, k + 1)
+)
+
+cp_opt_sharp_x : (List(U8), List(U8), Nat, Nat, U64, U64, U64, U64) -> (U64, U64, U64, U64)
+cp_opt_sharp_x(_, _, _, x, s0, s1, s2, h) if x >= cp_m - 1 then (s0, s1, s2, h)
+cp_opt_sharp_x(rgb, vb, oc, x, s0, s1, s2, h) -> (
+  o = x * 3
+  u0 = cp_avg(cp_avg(at_u8(vb, o - 3), at_u8(vb, o + 3)), at_u8(vb, o))
+  r0 = 2 * at_u8(rgb, oc + o)
+  v0 = if r0 <= u0 then 0 else (r0 - u0).min(255)
+  u1 = cp_avg(cp_avg(at_u8(vb, o - 2), at_u8(vb, o + 4)), at_u8(vb, o + 1))
+  r1 = 2 * at_u8(rgb, oc + o + 1)
+  v1 = if r1 <= u1 then 0 else (r1 - u1).min(255)
+  u2 = cp_avg(cp_avg(at_u8(vb, o - 1), at_u8(vb, o + 5)), at_u8(vb, o + 2))
+  r2 = 2 * at_u8(rgb, oc + o + 2)
+  v2 = if r2 <= u2 then 0 else (r2 - u2).min(255)
+  h1 = (h ^ U64.wrap(v0)) * 0x100000001b3
+  h2 = (h1 ^ U64.wrap(v1)) * 0x100000001b3
+  h3 = (h2 ^ U64.wrap(v2)) * 0x100000001b3
+  cp_opt_sharp_x(rgb, vb, oc, x + 1, s0 + U64.wrap(v0), s1 + U64.wrap(v1), s2 + U64.wrap(v2), h3)
+)
+
+cp_opt_sharpen_row : (List(U8), List(U8), Nat, Nat, Nat, U64, U64, U64, U64) -> (List(U8), U64, U64, U64, U64)
+cp_opt_sharpen_row(rgb, vb, rp, rc, rn, s0, s1, s2, h) -> (
+  vb1 = cp_opt_vblur(rgb, vb, rp * cp_rgb_stride, rc * cp_rgb_stride, rn * cp_rgb_stride, 0)
+  (s0n, s1n, s2n, hn) = cp_opt_sharp_x(rgb, vb1, rc * cp_rgb_stride, 1, s0, s1, s2, h)
+  (vb1, s0n, s1n, s2n, hn)
+)
+
+cp_opt_s3_x : (
+  List(U16), List(U16), List(U16), List(U16), List(U16), List(U16),
+  List(U8), List(U8), Nat, Nat, Nat, Nat, Nat, Nat
+) -> List(U8)
+cp_opt_s3_x(_, _, _, _, _, _, _, rgb, _, _, _, _, _, x) if x >= cp_p - 2 then rgb
+cp_opt_s3_x(gr, rr, bb, gb, g_r, g_b, curve, rgb, bm, bc, bp, out0, out1, x) -> (
+  grv = at_u16(gr, bc + x)
+  rrv = at_u16(rr, bc + x)
+  bbv = at_u16(bb, bc + x)
+  gbv = at_u16(gb, bc + x)
+  gr_v = at_u16(g_r, bc + x)
+  gb_v = at_u16(g_b, bc + x)
+
+  r_gr = Int.of_nat(grv) - Int.of_nat(cp_avg(gr_v, at_u16(g_r, bc + x - 1))) + Int.of_nat(cp_avg(at_u16(rr, bc + x - 1), rrv))
+  b_gr = Int.of_nat(grv) - Int.of_nat(cp_avg(gb_v, at_u16(g_b, bm + x))) + Int.of_nat(cp_avg(bbv, at_u16(bb, bm + x)))
+  r_gb = Int.of_nat(gbv) - Int.of_nat(cp_avg(gr_v, at_u16(g_r, bp + x))) + Int.of_nat(cp_avg(rrv, at_u16(rr, bp + x)))
+  b_gb = Int.of_nat(gbv) - Int.of_nat(cp_avg(gb_v, at_u16(g_b, bc + x + 1))) + Int.of_nat(cp_avg(bbv, at_u16(bb, bc + x + 1)))
+
+  r_b = if cp_dist(rrv, at_u16(rr, bp + x - 1)) < cp_dist(at_u16(rr, bc + x - 1), at_u16(rr, bp + x)) then
+    Int.of_nat(gb_v) - Int.of_nat(cp_avg(gr_v, at_u16(g_r, bp + x - 1))) + Int.of_nat(cp_avg(rrv, at_u16(rr, bp + x - 1)))
+  else
+    Int.of_nat(gb_v) - Int.of_nat(cp_avg(at_u16(g_r, bc + x - 1), at_u16(g_r, bp + x))) + Int.of_nat(cp_avg(at_u16(rr, bc + x - 1), at_u16(rr, bp + x)))
+
+  b_r = if cp_dist(bbv, at_u16(bb, bm + x + 1)) < cp_dist(at_u16(bb, bc + x + 1), at_u16(bb, bm + x)) then
+    Int.of_nat(gr_v) - Int.of_nat(cp_avg(gb_v, at_u16(g_b, bm + x + 1))) + Int.of_nat(cp_avg(bbv, at_u16(bb, bm + x + 1)))
+  else
+    Int.of_nat(gr_v) - Int.of_nat(cp_avg(at_u16(g_b, bc + x + 1), at_u16(g_b, bm + x))) + Int.of_nat(cp_avg(at_u16(bb, bc + x + 1), at_u16(bb, bm + x)))
+
+  ox = (2 * x - 4) * 3
+  rgb1 = cp_put_pixel(curve, rgb, out0 + ox, r_gr, Int.of_nat(grv), b_gr)
+  rgb2 = cp_put_pixel(curve, rgb1, out0 + ox + 3, Int.of_nat(rrv), Int.of_nat(gr_v), b_r)
+  rgb3 = cp_put_pixel(curve, rgb2, out1 + ox, r_b, Int.of_nat(gb_v), Int.of_nat(bbv))
+  rgb4 = cp_put_pixel(curve, rgb3, out1 + ox + 3, r_gb, Int.of_nat(gbv), b_gb)
+  cp_opt_s3_x(gr, rr, bb, gb, g_r, g_b, curve, rgb4, bm, bc, bp, out0, out1, x + 1)
+)
+
+cp_opt_loop : (
+  List(U16), List(U8),
+  List(U16), List(U16), List(U16), List(U16), List(U16), List(U16),
+  List(U8), List(U8),
+  Nat, Nat, U64, U64, U64, U64
+) -> U64
+cp_opt_loop(_, _, _, _, _, _, _, _, _, _, y, y_end, s0, s1, s2, h) if y >= y_end then h ^ (s0 + (s1 << 16) + (s2 << 32))
+cp_opt_loop(raw, curve, gr, rr, bb, gb, g_r, g_b, rgb, vb, y, y_end, s0, s1, s2, h) -> (
+  (gr1, rr1, bb1, gb1) = cp_opt_s1_row(raw, gr, rr, bb, gb, y + 2)
+  (g_r1, g_b1) = cp_opt_s2_row(gr1, gb1, g_r, g_b, y + 1)
+  bm = ((y - 1) & 3) * cp_p
+  bc = (y & 3) * cp_p
+  bp = ((y + 1) & 3) * cp_p
+  ry0 = 2 * y - 4
+  ry1 = ry0 + 1
+  rgb1 = cp_opt_s3_x(gr1, rr1, bb1, gb1, g_r1, g_b1, curve, rgb, bm, bc, bp, (ry0 & 3) * cp_rgb_stride, (ry1 & 3) * cp_rgb_stride, 2)
+  (vb1, s0a, s1a, s2a, ha) = if ry0 >= 2 then cp_opt_sharpen_row(rgb1, vb, (ry0 - 2) & 3, (ry0 - 1) & 3, ry0 & 3, s0, s1, s2, h) else (vb, s0, s1, s2, h)
+  (vb2, s0b, s1b, s2b, hb) = if ry1 >= 2 then cp_opt_sharpen_row(rgb1, vb1, (ry1 - 2) & 3, (ry1 - 1) & 3, ry1 & 3, s0a, s1a, s2a, ha) else (vb1, s0a, s1a, s2a, ha)
+  cp_opt_loop(raw, curve, gr1, rr1, bb1, gb1, g_r1, g_b1, rgb1, vb2, y + 1, y_end, s0b, s1b, s2b, hb)
+)
+
+bench_camera_pipe_optimized : (List(U16), List(U8), U64) -> U64
+bench_camera_pipe_optimized(raw, curve, seed) -> (
+  y_end = seed_u32(188, seed).to_nat()
+  ring4 = 4 * cp_p
+  (gr0, rr0, bb0, gb0) = cp_opt_s1_row(raw, List.repeat(0, ring4), List.repeat(0, ring4), List.repeat(0, ring4), List.repeat(0, ring4), 0)
+  (gr1, rr1, bb1, gb1) = cp_opt_s1_row(raw, gr0, rr0, bb0, gb0, 1)
+  (gr2, rr2, bb2, gb2) = cp_opt_s1_row(raw, gr1, rr1, bb1, gb1, 2)
+  (gr3, rr3, bb3, gb3) = cp_opt_s1_row(raw, gr2, rr2, bb2, gb2, 3)
+  (g_r1, g_b1) = cp_opt_s2_row(gr3, gb3, List.repeat(0, ring4), List.repeat(0, ring4), 1)
+  (g_r2, g_b2) = cp_opt_s2_row(gr3, gb3, g_r1, g_b1, 2)
+  rgb = List.repeat(U8.zero, 4 * cp_rgb_stride)
+  vb = List.repeat(U8.zero, cp_rgb_stride)
+  cp_opt_loop(raw, curve, gr3, rr3, bb3, gb3, g_r2, g_b2, rgb, vb, 2, y_end, 0, 0, 0, 0xcbf29ce484222325)
+)
+
+# ============================================================================
+# 3. Non-Local Means Denoiser (96x96 dyadic f64, 7x7 search x 7x7 patch)
+# ============================================================================
+
+nl_n : Nat
+nl_n = 96
+
+nl_radius : Nat
+nl_radius = 3
+
+nl_side : Nat
+nl_side = 7
+
+nl_p : Nat
+nl_p = 102
+
+nl_pad : Nat
+nl_pad = 108
+
+nl_init_img : (Nat, Nat, U64, List(F64)) -> List(F64)
+nl_init_img(i, total, _, img) if i >= total then img
+nl_init_img(i, total, s, img) -> (
+  s1 = splitmix64_step(s)
+  r = splitmix64_mix(s1)
+  x = i % nl_n
+  y = i / nl_n
+  grad = (768 * (x + y)) / (2 * nl_n)
+  noise = (r >> 56).to_nat()
+  v = F64.round_of_nat(grad + noise) * (1.0 / 1024.0)
+  nl_init_img(i + 1, total, s1, img.append(v))
+)
+
+nl_init_pad : (List(F64), Nat, Nat, List(F64)) -> List(F64)
+nl_init_pad(_, i, total, pad) if i >= total then pad
+nl_init_pad(img, i, total, pad) -> (
+  x = i % nl_pad
+  y = i / nl_pad
+  sx = if x < 6 then 0 else (x - 6).min(nl_n - 1)
+  sy = if y < 6 then 0 else (y - 6).min(nl_n - 1)
+  nl_init_pad(img, i + 1, total, pad.append(at_f64(img, sy * nl_n + sx)))
+)
+
+nl_pixel : (List(F64), Int, Int) -> F64
+nl_pixel(img, x, y) -> (
+  cx = if x < 0 then 0 else x.abs().min(nl_n - 1)
+  cy = if y < 0 then 0 else y.abs().min(nl_n - 1)
+  at_f64(img, cy * nl_n + cx)
+)
+
+nl_weight : F64 -> F64
+nl_weight(dist) -> (
+  w = 1.0 - dist / 180.0
+  if w < 0.0 then 0.0 else (
+    w2 = w * w
+    w4 = w2 * w2
+    w8 = w4 * w4
+    w16 = w8 * w8
+    w32 = w16 * w16
+    w64 = w32 * w32
+    w128 = w64 * w64
+    w128 * w128
+  )
+)
+
+nl_checksum : (List(F64), List(F64), Nat, U64) -> U64
+nl_checksum(_, _, i, acc) if i >= 9216 then acc
+nl_checksum(sums, weights, i, acc) -> (
+  v = (at_f64(sums, i) / at_f64(weights, i) * 255.0 + 0.5).integer_part().ok_or(0).abs()
+  nl_checksum(sums, weights, i + 1, acc + U64.wrap(v))
+)
+
+# --- Idiomatic: clamped diff + 7-tap vertical + 7-tap horizontal ---
+
+nl_idi_diff : (List(F64), List(F64), Int, Int, Nat) -> List(F64)
+nl_idi_diff(_, diff, _, _, i) if i >= 10404 then diff
+nl_idi_diff(img, diff, dx, dy, i) -> (
+  x = Int.of_nat(i % nl_p) - 3
+  y = Int.of_nat(i / nl_p) - 3
+  d = nl_pixel(img, x, y) - nl_pixel(img, x + dx, y + dy)
+  nl_idi_diff(img, diff.set(i, d * d), dx, dy, i + 1)
+)
+
+nl_idi_cols : (List(F64), List(F64), Nat) -> List(F64)
+nl_idi_cols(_, cols, i) if i >= 9792 then cols
+nl_idi_cols(diff, cols, i) -> (
+  s = at_f64(diff, i)
+    + at_f64(diff, i + nl_p)
+    + at_f64(diff, i + 2 * nl_p)
+    + at_f64(diff, i + 3 * nl_p)
+    + at_f64(diff, i + 4 * nl_p)
+    + at_f64(diff, i + 5 * nl_p)
+    + at_f64(diff, i + 6 * nl_p)
+  nl_idi_cols(diff, cols.set(i, s), i + 1)
+)
+
+nl_idi_acc : (List(F64), List(F64), List(F64), List(F64), Int, Int, Nat) -> (List(F64), List(F64))
+nl_idi_acc(_, _, sums, weights, _, _, i) if i >= 9216 then (sums, weights)
+nl_idi_acc(img, cols, sums, weights, dx, dy, i) -> (
+  x = i % nl_n
+  y = i / nl_n
+  c = y * nl_p + x
+  dist = at_f64(cols, c)
+       + at_f64(cols, c + 1)
+       + at_f64(cols, c + 2)
+       + at_f64(cols, c + 3)
+       + at_f64(cols, c + 4)
+       + at_f64(cols, c + 5)
+       + at_f64(cols, c + 6)
+  w = nl_weight(dist)
+  p = nl_pixel(img, Int.of_nat(x) + dx, Int.of_nat(y) + dy)
+  nl_idi_acc(img, cols, sums.set(i, at_f64(sums, i) + w * p), weights.set(i, at_f64(weights, i) + w), dx, dy, i + 1)
+)
+
+nl_idi_offsets : (List(F64), List(F64), List(F64), List(F64), List(F64), Nat, Nat) -> (List(F64), List(F64))
+nl_idi_offsets(_, _, _, sums, weights, off, total) if off >= total then (sums, weights)
+nl_idi_offsets(img, diff, cols, sums, weights, off, total) -> (
+  dx = Int.of_nat(off % nl_side) - 3
+  dy = Int.of_nat(off / nl_side) - 3
+  diff1 = nl_idi_diff(img, diff, dx, dy, 0)
+  cols1 = nl_idi_cols(diff1, cols, 0)
+  (sums1, weights1) = nl_idi_acc(img, cols1, sums, weights, dx, dy, 0)
+  nl_idi_offsets(img, diff1, cols1, sums1, weights1, off + 1, total)
+)
+
+bench_nl_means_idiomatic : (List(F64), U64) -> U64
+bench_nl_means_idiomatic(img, seed) -> (
+  total_off = seed_u32(49, seed).to_nat()
+  zero = seed_f64(0.0, seed)
+  diff = List.repeat(zero, 10404)
+  cols = List.repeat(zero, 9792)
+  sums = List.repeat(zero, 9216)
+  weights = List.repeat(zero, 9216)
+  (sums1, weights1) = nl_idi_offsets(img, diff, cols, sums, weights, 0, total_off)
+  nl_checksum(sums1, weights1, 0, 0)
+)
+
+# --- Optimized: padded L1 ring buffer + O(1) vertical & horizontal sliding windows ---
+
+nl_opt_zero_offset : (List(F64), List(F64), List(F64), Nat) -> (List(F64), List(F64))
+nl_opt_zero_offset(_, sums, weights, i) if i >= 9216 then (sums, weights)
+nl_opt_zero_offset(img, sums, weights, i) ->
+  nl_opt_zero_offset(img, sums.set(i, at_f64(sums, i) + at_f64(img, i)), weights.set(i, at_f64(weights, i) + 1.0), i + 1)
+
+nl_opt_prime_x : (List(F64), Nat, Nat, List(F64), Nat, List(F64), Nat) -> (List(F64), List(F64))
+nl_opt_prime_x(_, _, _, ring, _, cs, x) if x >= nl_p then (ring, cs)
+nl_opt_prime_x(pad, ao, bo, ring, dro, cs, x) -> (
+  d = at_f64(pad, ao + x) - at_f64(pad, bo + x)
+  d2 = d * d
+  nl_opt_prime_x(pad, ao, bo, ring.set(dro + x, d2), dro, cs.set(x, at_f64(cs, x) + d2), x + 1)
+)
+
+nl_opt_prime_rows : (List(F64), Nat, Nat, List(F64), List(F64), Nat) -> (List(F64), List(F64))
+nl_opt_prime_rows(_, _, _, ring, cs, ry) if ry >= nl_side then (ring, cs)
+nl_opt_prime_rows(pad, ox, oy, ring, cs, ry) -> (
+  ao = (ry + 3) * nl_pad + 3
+  bo = (ry + oy) * nl_pad + ox
+  (ring1, cs1) = nl_opt_prime_x(pad, ao, bo, ring, (ry & 7) * nl_p, cs, 0)
+  nl_opt_prime_rows(pad, ox, oy, ring1, cs1, ry + 1)
+)
+
+nl_opt_slide_col : (List(F64), Nat, Nat, List(F64), Nat, Nat, List(F64), Nat) -> (List(F64), List(F64))
+nl_opt_slide_col(_, _, _, ring, _, _, cs, x) if x >= nl_p then (ring, cs)
+nl_opt_slide_col(pad, ao, bo, ring, dr_new, dr_old, cs, x) -> (
+  d = at_f64(pad, ao + x) - at_f64(pad, bo + x)
+  d2 = d * d
+  old = at_f64(ring, dr_old + x)
+  nl_opt_slide_col(pad, ao, bo, ring.set(dr_new + x, d2), dr_new, dr_old, cs.set(x, (at_f64(cs, x) - old) + d2), x + 1)
+)
+
+nl_opt_row_x : (List(F64), List(F64), List(F64), List(F64), Nat, Nat, Nat, F64) -> (List(F64), List(F64))
+nl_opt_row_x(_, _, sums, weights, _, _, x, _) if x >= nl_n then (sums, weights)
+nl_opt_row_x(pad, cs, sums, weights, row, nbr, x, dist) -> (
+  w = nl_weight(dist)
+  s1 = sums.set(row + x, at_f64(sums, row + x) + w * at_f64(pad, nbr + x))
+  w1 = weights.set(row + x, at_f64(weights, row + x) + w)
+  next_dist = if x + 1 < nl_n then (dist - at_f64(cs, x)) + at_f64(cs, x + nl_side) else dist
+  nl_opt_row_x(pad, cs, s1, w1, row, nbr, x + 1, next_dist)
+)
+
+nl_opt_rows : (List(F64), Nat, Nat, List(F64), List(F64), List(F64), List(F64), Nat) -> (List(F64), List(F64), List(F64), List(F64))
+nl_opt_rows(_, _, _, ring, cs, sums, weights, y) if y >= nl_n then (ring, cs, sums, weights)
+nl_opt_rows(pad, ox, oy, ring, cs, sums, weights, y) -> (
+  (ring1, cs1) = if y > 0 then (
+    add_y = y + 6
+    ao = (add_y + 3) * nl_pad + 3
+    bo = (add_y + oy) * nl_pad + ox
+    nl_opt_slide_col(pad, ao, bo, ring, (add_y & 7) * nl_p, ((y - 1) & 7) * nl_p, cs, 0)
+  ) else (ring, cs)
+  d0 = at_f64(cs1, 0) + at_f64(cs1, 1) + at_f64(cs1, 2) + at_f64(cs1, 3) + at_f64(cs1, 4) + at_f64(cs1, 5) + at_f64(cs1, 6)
+  nbr = (y + oy + 3) * nl_pad + (ox + 3)
+  (sums1, weights1) = nl_opt_row_x(pad, cs1, sums, weights, y * nl_n, nbr, 0, d0)
+  nl_opt_rows(pad, ox, oy, ring1, cs1, sums1, weights1, y + 1)
+)
+
+nl_opt_zero_cs : (List(F64), Nat) -> List(F64)
+nl_opt_zero_cs(cs, i) if i >= nl_p then cs
+nl_opt_zero_cs(cs, i) -> nl_opt_zero_cs(cs.set(i, 0.0), i + 1)
+
+nl_opt_offsets : (List(F64), List(F64), List(F64), List(F64), List(F64), List(F64), Nat, Nat) -> (List(F64), List(F64))
+nl_opt_offsets(_, _, _, _, sums, weights, off, total) if off >= total then (sums, weights)
+nl_opt_offsets(img, pad, ring, cs, sums, weights, off, total) -> (
+  ox = off % nl_side
+  oy = off / nl_side
+  if ox == 3 & oy == 3 then (
+    (sums1, weights1) = nl_opt_zero_offset(img, sums, weights, 0)
+    nl_opt_offsets(img, pad, ring, cs, sums1, weights1, off + 1, total)
+  ) else (
+    cs0 = nl_opt_zero_cs(cs, 0)
+    (ring1, cs1) = nl_opt_prime_rows(pad, ox, oy, ring, cs0, 0)
+    (ring2, cs2, sums1, weights1) = nl_opt_rows(pad, ox, oy, ring1, cs1, sums, weights, 0)
+    nl_opt_offsets(img, pad, ring2, cs2, sums1, weights1, off + 1, total)
+  )
+)
+
+bench_nl_means_optimized : (List(F64), List(F64), U64) -> U64
+bench_nl_means_optimized(img, pad, seed) -> (
+  total_off = seed_u32(49, seed).to_nat()
+  zero = seed_f64(0.0, seed)
+  ring = List.repeat(zero, 8 * nl_p)
+  cs = List.repeat(zero, nl_p)
+  sums = List.repeat(zero, 9216)
+  weights = List.repeat(zero, 9216)
+  (sums1, weights1) = nl_opt_offsets(img, pad, ring, cs, sums, weights, 0, total_off)
+  nl_checksum(sums1, weights1, 0, 0)
+)
+
+# ============================================================================
+# 4. Jacobi-2D 5-Point Stencil (256x256 f64 x 30 steps)
+# ============================================================================
+
+jac_n : Nat
+jac_n = 256
+
+jac_cells : Nat
+jac_cells = 65536
+
+jac_init_loop : (Nat, List(F64), List(F64)) -> (List(F64), List(F64))
+jac_init_loop(k, a, b) if k >= jac_cells then (a, b)
+jac_init_loop(k, a, b) -> (
+  i = k >> 8
+  j = k & 255
+  va = F64.round_of_nat(i * (j + 2) + 2) * (1.0 / 256.0)
+  vb = F64.round_of_nat(i * (j + 3) + 3) * (1.0 / 256.0)
+  jac_init_loop(k + 1, a.append(va), b.append(vb))
+)
+
+jac_sum_loop : (List(F64), Nat, F64) -> F64
+jac_sum_loop(_, i, acc) if i >= jac_cells then acc
+jac_sum_loop(a, i, acc) -> jac_sum_loop(a, i + 1, acc + at_f64(a, i))
+
+jac_checksum : List(F64) -> U64
+jac_checksum(a) -> (
+  s = jac_sum_loop(a, 0, 0.0)
+  U64.wrap(((s / 65536.0) * 1000000.0 + 0.5).integer_part().ok_or(0).abs())
+)
+
+# --- Idiomatic: full-grid ping-pong ---
+
+jac_idi_row : (List(F64), List(F64), Nat, Nat) -> List(F64)
+jac_idi_row(_, to, _, j) if j >= 255 then to
+jac_idi_row(from, to, r, j) -> (
+  v = 0.2 * ((((at_f64(from, r + j) + at_f64(from, r + j - 1)) + at_f64(from, r + j + 1)) + at_f64(from, r + 256 + j)) + at_f64(from, r - 256 + j))
+  jac_idi_row(from, to.set(r + j, v), r, j + 1)
+)
+
+jac_idi_step : (List(F64), List(F64), Nat) -> List(F64)
+jac_idi_step(_, to, i) if i >= 255 then to
+jac_idi_step(from, to, i) -> jac_idi_step(from, jac_idi_row(from, to, i << 8, 1), i + 1)
+
+jac_idi_steps : (List(F64), List(F64), Nat) -> List(F64)
+jac_idi_steps(a, _, 0) -> a
+jac_idi_steps(a, b, rem) -> (
+  b1 = jac_idi_step(a, b, 1)
+  a1 = jac_idi_step(b1, a, 1)
+  jac_idi_steps(a1, b1, rem - 1)
+)
+
+bench_jacobi_2d_idiomatic : (List(F64), List(F64), U64) -> U64
+bench_jacobi_2d_idiomatic(init_a, init_b, seed) -> (
+  steps = seed_u32(30, seed).to_nat()
+  zero = seed_f64(0.0, seed)
+  a = copy_f64_4x(init_a, List.repeat(zero, jac_cells), 0, jac_cells)
+  b = copy_f64_4x(init_b, List.repeat(zero, jac_cells), 0, jac_cells)
+  a_final = jac_idi_steps(a, b, steps)
+  jac_checksum(a_final)
+)
+
+# --- Optimized: 2-step L1 wavefront fusion (3-row ring for b) + 4x unrolled stencil ---
+
+jac_opt_stencil_a_to_row : (List(F64), Nat, List(F64), Nat) -> List(F64)
+jac_opt_stencil_a_to_row(a, r, dst, j) if j + 3 >= 255 then (
+  if j >= 255 then dst
+  else (
+    v = 0.2 * ((((at_f64(a, r + j) + at_f64(a, r + j - 1)) + at_f64(a, r + j + 1)) + at_f64(a, r + 256 + j)) + at_f64(a, r - 256 + j))
+    jac_opt_stencil_a_to_row(a, r, dst.set(j, v), j + 1)
+  )
+)
+jac_opt_stencil_a_to_row(a, r, dst, j) -> (
+  c0 = at_f64(a, r + j)
+  c1 = at_f64(a, r + j + 1)
+  c2 = at_f64(a, r + j + 2)
+  c3 = at_f64(a, r + j + 3)
+  v0 = 0.2 * ((((c0 + at_f64(a, r + j - 1)) + c1) + at_f64(a, r + 256 + j)) + at_f64(a, r - 256 + j))
+  v1 = 0.2 * ((((c1 + c0) + c2) + at_f64(a, r + 257 + j)) + at_f64(a, r - 255 + j))
+  v2 = 0.2 * ((((c2 + c1) + c3) + at_f64(a, r + 258 + j)) + at_f64(a, r - 254 + j))
+  v3 = 0.2 * ((((c3 + c2) + at_f64(a, r + j + 4)) + at_f64(a, r + 259 + j)) + at_f64(a, r - 253 + j))
+  jac_opt_stencil_a_to_row(a, r, dst.set(j, v0).set(j + 1, v1).set(j + 2, v2).set(j + 3, v3), j + 4)
+)
+
+jac_opt_stencil_rows_to_a : (List(F64), List(F64), List(F64), List(F64), Nat, Nat) -> List(F64)
+jac_opt_stencil_rows_to_a(up, mid, dn, a, r, j) if j + 3 >= 255 then (
+  if j >= 255 then a
+  else (
+    v = 0.2 * ((((at_f64(mid, j) + at_f64(mid, j - 1)) + at_f64(mid, j + 1)) + at_f64(dn, j)) + at_f64(up, j))
+    jac_opt_stencil_rows_to_a(up, mid, dn, a.set(r + j, v), r, j + 1)
+  )
+)
+jac_opt_stencil_rows_to_a(up, mid, dn, a, r, j) -> (
+  c0 = at_f64(mid, j)
+  c1 = at_f64(mid, j + 1)
+  c2 = at_f64(mid, j + 2)
+  c3 = at_f64(mid, j + 3)
+  v0 = 0.2 * ((((c0 + at_f64(mid, j - 1)) + c1) + at_f64(dn, j)) + at_f64(up, j))
+  v1 = 0.2 * ((((c1 + c0) + c2) + at_f64(dn, j + 1)) + at_f64(up, j + 1))
+  v2 = 0.2 * ((((c2 + c1) + c3) + at_f64(dn, j + 2)) + at_f64(up, j + 2))
+  v3 = 0.2 * ((((c3 + c2) + at_f64(mid, j + 4)) + at_f64(dn, j + 3)) + at_f64(up, j + 3))
+  jac_opt_stencil_rows_to_a(up, mid, dn, a.set(r + j, v0).set(r + j + 1, v1).set(r + j + 2, v2).set(r + j + 3, v3), r, j + 4)
+)
+
+jac_opt_copy_row : (List(F64), Nat, List(F64), Nat) -> List(F64)
+jac_opt_copy_row(_, _, dst, j) if j >= 256 then dst
+jac_opt_copy_row(src, off, dst, j) -> jac_opt_copy_row(
+  src, off,
+  dst
+    .set(j, at_f64(src, off + j))
+    .set(j + 1, at_f64(src, off + j + 1))
+    .set(j + 2, at_f64(src, off + j + 2))
+    .set(j + 3, at_f64(src, off + j + 3)),
+  j + 4,
+)
+
+jac_opt_wavefront : (List(F64), List(F64), List(F64), List(F64), List(F64), List(F64), Nat) -> (List(F64), List(F64), List(F64), List(F64))
+jac_opt_wavefront(a, _, b_bot, b_prev, b_cur, b_next, i) if i >= 255 then (
+  a1 = jac_opt_stencil_rows_to_a(b_prev, b_cur, b_bot, a, 254 << 8, 1)
+  (a1, b_prev, b_cur, b_next)
+)
+jac_opt_wavefront(a, init_b, b_bot, b_prev, b_cur, b_next, i) -> (
+  r = i << 8
+  bn0 = b_next.set(0, at_f64(init_b, r)).set(255, at_f64(init_b, r + 255))
+  bn1 = jac_opt_stencil_a_to_row(a, r, bn0, 1)
+  a1 = jac_opt_stencil_rows_to_a(b_prev, b_cur, bn1, a, (i - 1) << 8, 1)
+  jac_opt_wavefront(a1, init_b, b_bot, b_cur, bn1, b_prev, i + 1)
+)
+
+jac_opt_steps : (List(F64), List(F64), List(F64), List(F64), List(F64), List(F64), List(F64), Nat) -> List(F64)
+jac_opt_steps(a, _, _, _, _, _, _, 0) -> a
+jac_opt_steps(a, init_b, b_top, b_bot, b_prev, b_cur, b_next, rem) -> (
+  bp1 = jac_opt_copy_row(b_top, 0, b_prev, 0)
+  bc0 = b_cur.set(0, at_f64(init_b, 256)).set(255, at_f64(init_b, 511))
+  bc1 = jac_opt_stencil_a_to_row(a, 256, bc0, 1)
+  (a1, bp2, bc2, bn2) = jac_opt_wavefront(a, init_b, b_bot, bp1, bc1, b_next, 2)
+  jac_opt_steps(a1, init_b, b_top, b_bot, bp2, bc2, bn2, rem - 1)
+)
+
+bench_jacobi_2d_optimized : (List(F64), List(F64), U64) -> U64
+bench_jacobi_2d_optimized(init_a, init_b, seed) -> (
+  steps = seed_u32(30, seed).to_nat()
+  zero = seed_f64(0.0, seed)
+  a = copy_f64_4x(init_a, List.repeat(zero, jac_cells), 0, jac_cells)
+  b_top = jac_opt_copy_row(init_b, 0, List.repeat(zero, jac_n), 0)
+  b_bot = jac_opt_copy_row(init_b, 255 << 8, List.repeat(zero, jac_n), 0)
+  b_prev = List.repeat(zero, jac_n)
+  b_cur = List.repeat(zero, jac_n)
+  b_next = List.repeat(zero, jac_n)
+  a_final = jac_opt_steps(a, init_b, b_top, b_bot, b_prev, b_cur, b_next, steps)
+  jac_checksum(a_final)
+)
+
+# ============================================================================
+# Entry Point
+# ============================================================================
+
+main! : Host => []
+main!(host) -> (
+  bg_img = bg_init_loop(0, bg_n * bg_n, 42, [])
+  cp_raw = cp_init_raw(0, cp_n * cp_n, 0, [])
+  cb = 2.0 - F64.sqrt(2.0)
+  ca = 2.0 - 2.0 * cb
+  cp_curve = cp_init_curve(0, ca, cb, [])
+  nl_img = nl_init_img(0, nl_n * nl_n, 42, [])
+  nl_pad_buf = nl_init_pad(nl_img, 0, nl_pad * nl_pad, [])
+  (jac_a, jac_b) = jac_init_loop(0, [], [])
+
+  bench_run!(host, "bilateral_grid", "idiomatic", |seed| bench_bilateral_grid_idiomatic(bg_img, seed), 15000000, 15)
+  bench_run!(host, "bilateral_grid", "optimized", |seed| bench_bilateral_grid_optimized(bg_img, seed), 15000000, 15)
+  bench_run!(host, "camera_pipe", "idiomatic", |seed| bench_camera_pipe_idiomatic(cp_raw, cp_curve, seed), 15000000, 15)
+  bench_run!(host, "camera_pipe", "optimized", |seed| bench_camera_pipe_optimized(cp_raw, cp_curve, seed), 15000000, 15)
+  bench_run!(host, "nl_means", "idiomatic", |seed| bench_nl_means_idiomatic(nl_img, seed), 15000000, 15)
+  bench_run!(host, "nl_means", "optimized", |seed| bench_nl_means_optimized(nl_img, nl_pad_buf, seed), 15000000, 15)
+  bench_run!(host, "jacobi_2d", "idiomatic", |seed| bench_jacobi_2d_idiomatic(jac_a, jac_b, seed), 15000000, 15)
+  bench_run!(host, "jacobi_2d", "optimized", |seed| bench_jacobi_2d_optimized(jac_a, jac_b, seed), 15000000, 15)
+  host.exit!(0)
+)

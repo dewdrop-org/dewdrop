@@ -243,7 +243,7 @@ fn test_target_profiles() -> U32 {
         return 103u32;
     }
     if target_profile_vec_width_bits(p_neon) != 128u32 || !target_profile_has_neon(p_neon) ||
-        !target_profile_has_fma(p_neon) || target_profile_has_gather(p_neon) ||
+        !target_profile_has_fma(p_neon) || !target_profile_has_gather(p_neon) ||
         target_profile_lanes(p_neon, 0u32) != 16u32 || target_profile_lanes(p_neon, 2u32) != 4u32 ||
         target_profile_lanes(p_neon, 3u32) != 2u32 || target_profile_vec_reg_budget(p_neon) != 14u32 {
         return 104u32;
@@ -262,9 +262,10 @@ fn test_target_profiles() -> U32 {
         target_profile_lanes(p_wasm, 2u32) != 4u32 || target_profile_vec_enabled(p_wasm_off) {
         return 107u32;
     }
-    // Cost hooks: FMA illegal on Wasm/SSE2, gather illegal on NEON/Wasm/SSE2
+    // Cost hooks: FMA illegal on Wasm/SSE2, gather illegal on Wasm/SSE2, legal on NEON/RVV
     if target_profile_vector_op_cost(p_wasm, VEC_PLAN_FMA, 0u32, 3u32) != U32_MAX { return 108u32; }
-    if target_profile_vector_op_cost(p_neon, VEC_PLAN_GATHER, 0u32, 3u32) != U32_MAX { return 109u32; }
+    if target_profile_vector_op_cost(p_wasm, VEC_PLAN_GATHER, 0u32, 3u32) != U32_MAX ||
+        target_profile_vector_op_cost(p_neon, VEC_PLAN_GATHER, 0u32, 3u32) == U32_MAX { return 109u32; }
     if target_profile_vector_op_cost(p_rvv, VEC_PLAN_GATHER, 0u32, 3u32) == U32_MAX { return 110u32; }
     if target_profile_vector_op_cost(p_rv_scalar, VEC_PLAN_LOAD, 0u32, 2u32) != U32_MAX { return 111u32; }
     0u32
@@ -793,7 +794,11 @@ fn test_pred_map() -> U32 {
     let vp_w: Array<U32> = [];
     if run_plan(&t, target_profile_wasm32(true), &vp_w) != 1u32 { return 903u32; }
     let vp_r: Array<U32> = [];
-    if run_plan(&t, target_profile_rv64(), &vp_r) != 0u32 { return 904u32; }
+    if run_plan(&t, target_profile_rv64(), &vp_r) != 1u32 { return 904u32; }
+    let pr_off = vec_plan_find(&vp_r, hdr);
+    if pr_off == 0u32 || vp_r[pr_off + VPLAN_F_FAMILY] != VPK_SKIP_SCAN { return 905u32; }
+    let vp_nosimd: Array<U32> = [];
+    if run_plan(&t, target_profile_x86_cfg(true, true, true), &vp_nosimd) != 0u32 { return 906u32; }
     0u32
 }
 
