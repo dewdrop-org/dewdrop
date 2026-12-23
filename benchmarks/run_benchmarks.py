@@ -59,20 +59,27 @@ CLANG = _find_tool("CC", "clang", fallback="gcc")
 ZIG = _find_tool("ZIG", "zig")
 GOOSE = _find_tool("GOOSE", "goose")
 FAUN = os.environ.get("FAUN") or shutil.which("faun") or (str(Path.home() / ".local" / "bin" / "faun") if (Path.home() / ".local" / "bin" / "faun").is_file() else "faun")
+BLOOD = os.environ.get("BLOOD") or shutil.which("blood") or (str(Path.home() / ".local" / "bin" / "blood") if (Path.home() / ".local" / "bin" / "blood").is_file() else "blood")
+ULTRAC = os.environ.get("ULTRAC") or shutil.which("ultrac") or (str(Path.home() / ".local" / "bin" / "ultrac") if (Path.home() / ".local" / "bin" / "ultrac").is_file() else "ultrac")
+ULTRA_LIB_DIR = os.environ.get("ULTRA_LIB_PATH") or str(Path.home() / ".local" / "ultralang" / "ultralang-linux-x86_64-glibc" / "lib")
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 DEWLINK = ROOT / "build" / "dewlink"
 DEW_CLI = ROOT / "build" / "dew"
-ALL_LANGS = ["c", "rust", "zig", "goose", "faun", "dew", "dew_cc"]
+ALL_LANGS = ["c", "rust", "zig", "goose", "faun", "blood", "ultra", "dew", "dew_cc"]
 LANG_LABELS = {
     "c": "C",
     "rust": "Rust",
     "zig": "Zig",
     "goose": "Goose",
     "faun": "Faun",
+    "blood": "Blood",
+    "ultra": "UltraLang",
     "dew": "Dewdrop",
     "dew_cc": "Dewdrop C",
 }
 FAUN_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64"}
+BLOOD_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64", "aarch64"}
+ULTRA_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64", "aarch64", "riscv64"}
 REPORT_MD_BY_TARGET = {
     "x86_64": "RESULTS.md",
     "aarch64": "RESULTS_AARCH64.md",
@@ -390,6 +397,76 @@ def build_faun(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]
     return out, ms, out.stat().st_size
 
 
+def _blood_clean_env(target: str) -> dict[str, str]:
+    env = os.environ.copy()
+    # Strip unset mise shims (clang-24 / ld.lld) so Blood uses system clang + linker cleanly.
+    clean_dirs = [str(Path.home() / ".local" / "bin"), "/usr/local/bin", "/usr/bin", "/bin"]
+    env["PATH"] = ":".join(clean_dirs)
+    env["BLOOD_CC"] = os.environ.get("BLOOD_CC", "/usr/bin/clang")
+    if target == "x86_64":
+        env["BLOOD_CPU"] = os.environ.get("BLOOD_CPU", "x86-64-v3")
+    return env
+
+
+def build_blood(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
+    if target not in BLOOD_SUPPORTED_TARGETS:
+        raise RuntimeError(f"Blood does not support target {target!r} (supported: {sorted(BLOOD_SUPPORTED_TARGETS)})")
+    src = BENCH_DIR / "blood" / f"{suite_id}.blood"
+    common = BENCH_DIR / "blood" / "bench_common.blood"
+    base = (BUILD_DIR / target / "blood") if target != "x86_64" else (BUILD_DIR / "blood")
+    pkg_dir = base / f"{suite_id}_pkg"
+    out = base / suite_id
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "package.blood").write_text(
+        'Package {\n    name: "bench"\n    src: "."\n    entry: "bench.main"\n    ffi: Ffi {}\n}\n',
+        encoding="utf-8",
+    )
+    shutil.copy2(common, pkg_dir / "bench_common.blood")
+    shutil.copy2(src, pkg_dir / f"{suite_id}.blood")
+    env = _blood_clean_env(target)
+    t0 = time.perf_counter()
+    p_load = subprocess.run([BLOOD, "load", "."], cwd=pkg_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if p_load.returncode != 0:
+        raise RuntimeError(
+            f"Blood load failed for {suite_id} ({target}):\n"
+            f"{p_load.stdout.decode('utf-8', errors='replace')}\n"
+            f"{p_load.stderr.decode('utf-8', errors='replace')}"
+        )
+    cmd = [BLOOD, "build", "--release", "--opt", "3", "bench.main", "-o", str(out)]
+    if target == "aarch64":
+        cmd.extend(["--target", "aarch64-unknown-linux-gnu"])
+    p_build = subprocess.run(cmd, cwd=pkg_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ms = (time.perf_counter() - t0) * 1000.0
+    if p_build.returncode != 0:
+        raise RuntimeError(
+            f"Blood build failed for {suite_id} ({target}):\n"
+            f"{p_build.stdout.decode('utf-8', errors='replace')}\n"
+            f"{p_build.stderr.decode('utf-8', errors='replace')}"
+        )
+    return out, ms, out.stat().st_size
+
+
+def build_ultra(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
+    if target not in ULTRA_SUPPORTED_TARGETS:
+        raise RuntimeError(f"UltraLang does not support target {target!r} (supported: {sorted(ULTRA_SUPPORTED_TARGETS)})")
+    src = BENCH_DIR / "ultra" / f"{suite_id}.ultra"
+    out = (BUILD_DIR / target / "ultra" / suite_id) if target != "x86_64" else (BUILD_DIR / "ultra" / suite_id)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists():
+        out.unlink()
+    ultra_target = {
+        "x86_64": "linux-x86_64",
+        "macos-aarch64": "macos-arm64",
+        "aarch64": "linux-arm64",
+        "riscv64": "linux-riscv64",
+    }[target]
+    cmd = [ULTRAC, "build", "--native", "--target", ultra_target, "--lib-dir", ULTRA_LIB_DIR, str(src), "-o", str(out)]
+    rc, out_txt, err, ms = run_cmd(cmd)
+    if rc != 0:
+        raise RuntimeError(f"UltraLang build failed for {suite_id} ({target}):\n{out_txt}\n{err}")
+    return out, ms, out.stat().st_size
+
+
 def build_dew(suite_id: str, extra_stdlib: list[str], target: str = "x86_64") -> tuple[Path, float, int]:
     src = BENCH_DIR / "dew" / f"{suite_id}.dew"
     base = (BUILD_DIR / target / "dew") if target != "x86_64" else (BUILD_DIR / "dew")
@@ -567,6 +644,8 @@ def generate_markdown(data: dict) -> str:
             "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -target aarch64-macos -OReleaseFast -lc`)",
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2` via `zig cc -target aarch64-macos`, upstream release)",
             "faun": f"**Faun**: `{data['meta'].get('faun_version', 'unknown')}` (`faun build --target=aarch64-macos`)",
+            "blood": f"**Blood**: `{data['meta'].get('blood_version', 'unknown')}` (`blood build --release --opt 3`, native aarch64-apple-darwin)",
+            "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target macos-arm64`, zero-libc Mach-O)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=macos` (128-bit NEON, Mach-O arm64 `-nostdlib -lSystem`)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=macos` (direct-to-SSA C99 + pure-Dew libc, Mach-O arm64 `-nostdlib -lSystem`)",
         }
@@ -577,6 +656,8 @@ def generate_markdown(data: dict) -> str:
             "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -target aarch64-linux-musl -OReleaseFast`)",
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2` via `zig cc -target aarch64-linux-musl`, upstream release)",
             "faun": f"**Faun**: `{data['meta'].get('faun_version', 'unknown')}` (unsupported on Linux aarch64)",
+            "blood": f"**Blood**: `{data['meta'].get('blood_version', 'unknown')}` (`blood build --release --opt 3 --target aarch64-unknown-linux-gnu`)",
+            "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target linux-arm64`, static zero-libc)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=linux` (128-bit NEON, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -587,6 +668,8 @@ def generate_markdown(data: dict) -> str:
             "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -target riscv64-linux-musl -OReleaseFast`)",
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2` via `zig cc -target riscv64-linux-musl`, upstream release)",
             "faun": f"**Faun**: `{data['meta'].get('faun_version', 'unknown')}` (unsupported on riscv64)",
+            "blood": f"**Blood**: `{data['meta'].get('blood_version', 'unknown')}` (unsupported on riscv64)",
+            "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target linux-riscv64`, static zero-libc RV64)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=riscv64 --os=linux` (RV64GC, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=riscv64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -597,6 +680,8 @@ def generate_markdown(data: dict) -> str:
             "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -OReleaseFast -mcpu=x86_64_v3`)",
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2`, upstream release)",
             "faun": f"**Faun**: `{data['meta'].get('faun_version', 'unknown')}` (`faun build --target=x86_64-linux --level=x86-64-v3`)",
+            "blood": f"**Blood**: `{data['meta'].get('blood_version', 'unknown')}` (`blood build --release --opt 3`, `BLOOD_CPU=x86-64-v3`)",
+            "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target linux-x86_64`, zero-libc, soft-float `std/float64`)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=x86_64` (x86-64-v3, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=x86_64 --os=linux` (C99 + `<immintrin.h>` AVX2/FMA direct-to-SSA + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -630,7 +715,7 @@ def generate_markdown(data: dict) -> str:
                       "A ratio below 1 means Dew was faster. Each case has equal weight in the geometric mean.", "",
                       "| Competitor | Cases | Dew / competitor | Dew wins |",
                       "| --- | ---: | ---: | ---: |"])
-        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("faun", "Faun"), ("dew_cc", "Dewdrop C (`dew cc`)")):
+        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("faun", "Faun"), ("blood", "Blood"), ("ultra", "UltraLang"), ("dew_cc", "Dewdrop C (`dew cc`)")):
             if lang in langs and order:
                 ratios = []
                 for key in order:
@@ -705,38 +790,24 @@ def generate_markdown(data: dict) -> str:
         suite_keys = [k for k in order if k[0] == sid]
         if not suite_keys:
             continue
+        col_langs = [l for l in langs]
+        comp_langs = [l for l in langs if l != "dew"]
+        hdr_cols = " | ".join(LANG_LABELS[l] for l in col_langs)
+        ratio_cols = " | ".join(f"Dew / {LANG_LABELS[l]}" for l in comp_langs)
+        align_cols = " | ".join("---:" for _ in range(len(col_langs) + len(comp_langs)))
         lines.extend([
             "",
             f"## {suite['title']} (`{sid}`)",
             "",
-            "| Benchmark | Variant | C | Rust | Zig | Goose | Faun | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Dew C |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            f"| Benchmark | Variant | {hdr_cols} | {ratio_cols} |",
+            f"| --- | --- | {align_cols} |",
         ])
         for _, name, variant in suite_keys:
             row = table[(sid, name, variant)]
-            c_ns = row.get("c", {}).get("median_ns", 0)
-            r_ns = row.get("rust", {}).get("median_ns", 0)
-            z_ns = row.get("zig", {}).get("median_ns", 0)
-            g_ns = row.get("goose", {}).get("median_ns", 0)
-            f_ns = row.get("faun", {}).get("median_ns", 0)
             d_ns = row.get("dew", {}).get("median_ns", 0)
-            dc_ns = row.get("dew_cc", {}).get("median_ns", 0)
-            dc = f"{d_ns / c_ns:.2f}x" if c_ns and d_ns else "—"
-            dr = f"{d_ns / r_ns:.2f}x" if r_ns and d_ns else "—"
-            dz = f"{d_ns / z_ns:.2f}x" if z_ns and d_ns else "—"
-            dg = f"{d_ns / g_ns:.2f}x" if g_ns and d_ns else "—"
-            df = f"{d_ns / f_ns:.2f}x" if f_ns and d_ns else "—"
-            ddc = f"{d_ns / dc_ns:.2f}x" if dc_ns and d_ns else "—"
-            lines.append(
-                f"| `{name}` | `{variant}` | "
-                f"{fmt_time(c_ns) if c_ns else '—'} | "
-                f"{fmt_time(r_ns) if r_ns else '—'} | "
-                f"{fmt_time(z_ns) if z_ns else '—'} | "
-                f"{fmt_time(g_ns) if g_ns else '—'} | "
-                f"{fmt_time(f_ns) if f_ns else '—'} | "
-                f"{fmt_time(d_ns) if d_ns else '—'} | "
-                f"{fmt_time(dc_ns) if dc_ns else '—'} | {dc} | {dr} | {dz} | {dg} | {df} | {ddc} |"
-            )
+            time_cells = [fmt_time(row.get(l, {}).get("median_ns", 0)) if row.get(l, {}).get("median_ns", 0) else "—" for l in col_langs]
+            ratio_cells = [f"{d_ns / row[l]['median_ns']:.2f}x" if (d_ns and row.get(l, {}).get("median_ns", 0)) else "—" for l in comp_langs]
+            lines.append(f"| `{name}` | `{variant}` | {' | '.join(time_cells)} | {' | '.join(ratio_cells)} |")
 
     # Checksum status
     lines.extend(["", "## Checksum Verification", ""])
@@ -814,8 +885,8 @@ def generate_html_report(data: dict) -> str:
 </div>
 <script>
 const DATA = {payload};
-const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
-const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', dew: 'Dew', dew_cc: 'Dew C' }};
+const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
+const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', dew: 'Dew', dew_cc: 'Dew C' }};
 const LANGS = DATA.meta.languages;
 
 function geomean(arr) {{
@@ -1103,8 +1174,15 @@ def run_remote_macos_suites(
         shutil.copytree(BENCH_DIR / "rust", rust_src_dir)
         tar_cmd.extend(["-C", str(stage), "rust_src"])
 
+    if "blood" in selected_langs:
+        blood_src_dir = stage / "blood_src"
+        if blood_src_dir.exists():
+            shutil.rmtree(blood_src_dir)
+        shutil.copytree(BENCH_DIR / "blood", blood_src_dir)
+        tar_cmd.extend(["-C", str(stage), "blood_src"])
+
     for lang in selected_langs:
-        if lang == "rust":
+        if lang in ("rust", "blood"):
             continue
         for sid in suite_ids:
             art = binaries[(lang, sid)]
@@ -1118,9 +1196,12 @@ def run_remote_macos_suites(
         'SDK=$(xcrun --sdk macosx --show-sdk-path)',
         'RUSTC_BIN=$(command -v rustc || echo "$HOME/.cargo/bin/rustc")',
         'if [ -x "$RUSTC_BIN" ]; then echo "REMOTE_RUST $("$RUSTC_BIN" --version | head -n 1)"; fi',
-        'mkdir -p rust',
+        'BLOOD_BIN=$(command -v blood || echo "$HOME/.local/bin/blood")',
+        'if [ ! -x "$BLOOD_BIN" ] && [ -x "$HOME/.blood/bin/blood" ]; then BLOOD_BIN="$HOME/.blood/bin/blood"; fi',
+        'if [ -x "$BLOOD_BIN" ]; then echo "REMOTE_BLOOD $("$BLOOD_BIN" --version | head -n 1)"; fi',
+        'mkdir -p rust blood',
     ]
-    for lang in ("c", "zig", "goose", "faun"):
+    for lang in ("c", "zig", "goose", "faun", "ultra"):
         if lang in selected_langs:
             build_lines.append(f'chmod +x {lang}/*')
 
@@ -1146,6 +1227,20 @@ def run_remote_macos_suites(
                 f'ms=(time.perf_counter()-t0)*1000.0; '
                 f'sz=os.path.getsize("rust/{sid}"); '
                 f'print(f"BUILD rust {sid} {{ms:.2f}} {{sz}}", flush=True)\' "$RUSTC_BIN"'
+            )
+        if "blood" in selected_langs:
+            build_lines.append(
+                f'python3 -c \'import subprocess, time, os, sys, shutil; '
+                f'pkg="blood/{sid}_pkg"; os.makedirs(pkg, exist_ok=True); '
+                f'open(f"{{pkg}}/package.blood","w").write("Package {{\\n    name: \\"bench\\"\\n    src: \\".\\"\\n    entry: \\"bench.main\\"\\n    ffi: Ffi {{}}\\n}}\\n"); '
+                f'shutil.copy2("blood_src/bench_common.blood", f"{{pkg}}/bench_common.blood"); '
+                f'shutil.copy2("blood_src/{sid}.blood", f"{{pkg}}/{sid}.blood"); '
+                f't0=time.perf_counter(); '
+                f'subprocess.run([sys.argv[1],"load","."], cwd=pkg, check=True); '
+                f'subprocess.run([sys.argv[1],"build","--release","--opt","3","bench.main","-o",os.path.abspath("blood/{sid}")], cwd=pkg, check=True); '
+                f'ms=(time.perf_counter()-t0)*1000.0; '
+                f'sz=os.path.getsize("blood/{sid}"); '
+                f'print(f"BUILD blood {sid} {{ms:.2f}} {{sz}}", flush=True)\' "$BLOOD_BIN"'
             )
 
     run_lines = []
@@ -1259,10 +1354,17 @@ def main():
     if args.lang:
         selected_langs = list(dict.fromkeys(args.lang))
     else:
-        selected_langs = [l for l in ALL_LANGS if l != "faun" or args.target in FAUN_SUPPORTED_TARGETS]
+        selected_langs = [
+            l for l in ALL_LANGS
+            if (l != "faun" or args.target in FAUN_SUPPORTED_TARGETS)
+            and (l != "blood" or args.target in BLOOD_SUPPORTED_TARGETS)
+            and (l != "ultra" or args.target in ULTRA_SUPPORTED_TARGETS)
+        ]
 
     goose_version = get_tool_version([GOOSE, "--version"])
     faun_version = get_tool_version([FAUN, "--version"]) if "faun" in selected_langs else "unknown"
+    blood_version = get_tool_version([BLOOD, "--version"]) if "blood" in selected_langs else "unknown"
+    ultra_version = "ultralang v0.83.0" if "ultra" in selected_langs else "unknown"
     if "goose" in selected_langs:
         with (ROOT / ".mise.toml").open("rb") as config:
             release = tomllib.load(config).get("tools", {}).get("github:aardappel/goose")
@@ -1281,6 +1383,8 @@ def main():
             "zig_version": get_tool_version([ZIG, "version"]),
             "goose_version": goose_version,
             "faun_version": faun_version,
+            "blood_version": blood_version,
+            "ultra_version": ultra_version,
             "languages": selected_langs,
             "suites": selected_suites,
         },
@@ -1297,7 +1401,7 @@ def main():
         sid = suite["id"]
         print(f"\n=== Building suite: {sid} ({suite['title']}) [target={args.target}] ===", flush=True)
         for lang in selected_langs:
-            if is_remote_macos and lang == "rust":
+            if is_remote_macos and lang in ("rust", "blood"):
                 print(f"  [DEFER] {lang:6s}: will compile natively on {args.remote}", flush=True)
                 continue
             try:
@@ -1311,6 +1415,10 @@ def main():
                     exe, ms, sz = build_goose(sid, args.target)
                 elif lang == "faun":
                     exe, ms, sz = build_faun(sid, args.target)
+                elif lang == "blood":
+                    exe, ms, sz = build_blood(sid, args.target)
+                elif lang == "ultra":
+                    exe, ms, sz = build_ultra(sid, args.target)
                 elif lang == "dew_cc":
                     exe, ms, sz = build_dew_cc(sid, args.target)
                 else:
