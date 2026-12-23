@@ -3572,6 +3572,129 @@ fn arm_ve_emit_idiom_bitset_query(ctx: ArmVecCtx) -> U32 {
     1u32
 }
 
+// Emit GP-native 64-bit bitscan fast path for `VEC_IDIOM_BITSCAN`
+// (`for b in 0..lim { if ((x >> b) & 1) != 0 { pop += 1; sum += base + b; } }`).
+// Uses only volatile scratch GP regs x0..x5 (+ x16 via helpers, v0 via popcnt64 when
+// popcount-only), touching zero callee-saved registers and allocating zero stack frame.
+fn arm_ve_emit_idiom_bitscan(ctx: ArmVecCtx) -> U32 {
+    returns(r => r <= 1u32)
+    let vp = ctx.vplans;
+    let po = ctx.plan_off;
+    let tape = ctx.tape;
+    let code = ctx.code;
+    let n_off = vp[po + VPLAN_F_NODES_OFF];
+    let bflags = vp[n_off + 1];
+    let lim_val = vp[n_off + 3];
+    if lim_val == 0u32 || lim_val > 64u32 { return 0u32; }
+    let idx_phi = vp[po + VPLAN_F_IDX_PHI];
+    let idx_home = tape[idx_phi + 5];
+    let inv_off = vp[po + VPLAN_F_INVS_OFF];
+    let acc_off = vp[po + VPLAN_F_ACCS_OFF];
+    let x_row = vp[inv_off];
+    let has_pop = (bflags & 1u32) != 0u32;
+    let has_sum = (bflags & 2u32) != 0u32;
+    let has_base = (bflags & 4u32) != 0u32;
+    if !has_pop && !has_sum { return 0u32; }
+    if idx_home == 0u32 || idx_home >= HOME_XMM_TAG || !arm_ve_gp_readable(tape, x_row) { return 0u32; }
+    let base_row = if has_base { vp[inv_off + VPLAN_INV_STRIDE] } else { 0u32 };
+    if has_base && !arm_ve_gp_readable(tape, base_row) { return 0u32; }
+    var pop_home = 0u32;
+    var sum_home = 0u32;
+    var cur_ai = 0u32;
+    if has_pop {
+        let pphi = vp[acc_off + cur_ai * VPLAN_ACC_STRIDE];
+        if !arm_ve_gp_readable(tape, pphi) { return 0u32; }
+        pop_home = tape[pphi + 5];
+        cur_ai = cur_ai + 1u32;
+    }
+    if has_sum {
+        let sphi = vp[acc_off + cur_ai * VPLAN_ACC_STRIDE];
+        if !arm_ve_gp_readable(tape, sphi) { return 0u32; }
+        sum_home = tape[sphi + 5];
+    }
+    prove lim_val >= 1u32 && lim_val <= 64u32;
+
+    let exits_buf: Array<U32> = [];
+    let exits = &exits_buf;
+
+    // Guard: idx must start at 0, else bail to scalar loop.
+    arm_ve_load_home(code, idx_home, 0u32, false);
+    arm_cmp_imm(code, false, 0u32, 0u32);
+    exits.push(arm_b_cond(code, 1u32, 0u32)); // b.ne bail
+
+    // Guard: if base + b is computed in 32-bit before extending to 64-bit, bail on wrap.
+    if has_base && (bflags & 24u32) != 0u32 {
+        arm_ve_read_gp(code, tape, base_row, 1u32, false);
+        if (bflags & 8u32) != 0u32 {
+            let max_b = 0x7FFF_FFFFu32 - (lim_val - 1u32);
+            arm_immediate(code, 2u32, u32_pair(max_b, 0u32), false);
+            arm_cmp_regs(code, false, 1u32, 2u32);
+            exits.push(arm_b_cond(code, 12u32, 0u32)); // b.gt bail
+        } else {
+            let max_b = 0xFFFF_FFFFu32 - (lim_val - 1u32);
+            arm_immediate(code, 2u32, u32_pair(max_b, 0u32), false);
+            arm_cmp_regs(code, false, 1u32, 2u32);
+            exits.push(arm_b_cond(code, 8u32, 0u32)); // b.hi bail
+        }
+    }
+
+    // Load x into x0 and mask to [0, lim_val) bits if lim_val < 64.
+    arm_ve_read_gp(code, tape, x_row, 0u32, true);
+    if lim_val < 64u32 {
+        let mask64 = (1u64 << u32_pair(lim_val, 0u32)) - 1u64;
+        arm_immediate(code, 2u32, mask64, true);
+        arm_alu_reg(code, OP_I32_AND, true, 0u32, 0u32, 2u32);
+    }
+
+    // Load base into x1 (with proper 32->64 sign/zero extension if needed).
+    if has_base {
+        if (bflags & 8u32) != 0u32 {
+            arm_ve_read_gp(code, tape, base_row, 1u32, false);
+            let _ = arm_word(code, 0x9340_7C21u32); // sxtw x1, w1
+        } else if (bflags & 16u32) != 0u32 {
+            arm_ve_read_gp(code, tape, base_row, 1u32, false);
+        } else {
+            arm_ve_read_gp(code, tape, base_row, 1u32, true);
+        }
+    }
+
+    if has_sum {
+        arm_immediate(code, 2u32, 0u64, true); // x2 = pop
+        arm_immediate(code, 3u32, 0u64, true); // x3 = sum(tzcnt)
+        arm_cmp_imm(code, true, 0u32, 0u32);
+        let j_z = arm_b_cond(code, 0u32, 0u32); // b.eq done
+        let blp = code[0];
+        let _ = arm_rbit_reg(code, true, 4u32, 0u32);
+        let _ = arm_clz_reg(code, true, 4u32, 4u32);
+        arm_alu_reg(code, OP_I32_ADD, true, 3u32, 3u32, 4u32);
+        arm_ve_add_x_imm(code, 2u32, 2u32, 1u32);
+        let _ = arm_word(code, 0xD100_0405u32); // sub x5, x0, #1
+        let _ = arm_word(code, 0xEA05_0000u32); // ands x0, x0, x5
+        let _ = arm_b_cond(code, 1u32, blp - code[0]); // b.ne blp
+        let _ = arm_patch_jump(code, j_z, code[0]);
+        if has_base {
+            let _ = arm_madd(code, true, 3u32, 2u32, 1u32, 3u32); // x3 = x2 * x1 + x3
+        }
+    } else {
+        let _ = arm_popcnt64_reg(code, 2u32, 0u32); // x2 = popcnt64(x0)
+    }
+
+    if has_pop {
+        arm_ve_load_home(code, pop_home, 4u32, true);
+        arm_alu_reg(code, OP_I32_ADD, true, 4u32, 4u32, 2u32);
+        arm_ve_store_home(code, 4u32, pop_home, true);
+    }
+    if has_sum {
+        arm_ve_load_home(code, sum_home, 4u32, true);
+        arm_alu_reg(code, OP_I32_ADD, true, 4u32, 4u32, 3u32);
+        arm_ve_store_home(code, 4u32, sum_home, true);
+    }
+    arm_immediate(code, 0u32, u32_pair(lim_val, 0u32), false);
+    arm_ve_store_home(code, 0u32, idx_home, false);
+    arm_ve_patch_exits(code, exits);
+    1u32
+}
+
 fn arm_ve_emit_idiom_byte_lut(ctx: ArmVecCtx) -> U32 {
     returns(r => r <= 1u32)
     let vp = ctx.vplans;
@@ -3636,6 +3759,9 @@ fn arm_emit_vec_plan(
             }
             if ik == VEC_IDIOM_BITSET_QUERY {
                 return arm_ve_emit_idiom_bitset_query(ctx);
+            }
+            if ik == VEC_IDIOM_BITSCAN {
+                return arm_ve_emit_idiom_bitscan(ctx);
             }
         }
     }
