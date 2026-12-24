@@ -194,6 +194,7 @@ SYNTHETIC_UNIT_HARNESS = r"""
 type Words = &Array<U32>
 
 fn module_info(module: Words) -> U32 { module[0] + module[1] }
+fn row_index(row: U32) -> U32 { row / TAPE_STRIDE }
 fn compiler_phase(tag: U32) -> U32 { let _ = tag; 0 }
 fn pure_instruction(op: U32) -> Bool { op >= 65 && op < 582 }
 fn packed_mem_op(op: U32) -> Bool { op >= OP_PACKED_MEM_FIRST && op <= 594 }
@@ -1283,6 +1284,7 @@ def check_synthetic_unit_tests(compiler: Path, work: Path):
         f"--target={arch}",
         f"--os={os_name}",
         str(SELF_HOST_DIR / "00_schema" / "ir_opcodes.dew"),
+        str(SELF_HOST_DIR / "00_schema" / "instruction_tape.dew"),
         str(SELF_HOST_DIR / "00_schema" / "tape_normalize.dew"),
         str(SELF_HOST_DIR / "00_schema" / "verify_ir.dew"),
         str(harness_src),
