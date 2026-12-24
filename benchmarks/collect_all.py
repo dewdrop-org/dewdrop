@@ -224,9 +224,9 @@ def write_combined_html(summaries: list[dict], out_path: Path) -> None:
 </div>
 <script>
 const SUMMARIES = {payload};
-const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
-const LABELS = {{ c: 'C (Clang)', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', dew: 'Dewdrop', dew_cc: 'Dewdrop C' }};
-const ALL = ['c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'dew', 'dew_cc'];
+const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', kujo: '#f59e0b', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
+const LABELS = {{ c: 'C (Clang)', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', kujo: 'Kujo', dew: 'Dewdrop', dew_cc: 'Dewdrop C' }};
+const ALL = ['c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'kujo', 'dew', 'dew_cc'];
 const langs = ALL.filter(l => SUMMARIES.some(s => s.languages.includes(l)));
 document.getElementById('legend').innerHTML = langs.map(l => `<span class="leg-item"><span class="dot" style="background:${{COLORS[l]}}"></span>${{LABELS[l]}}</span>`).join('');
 const maxV = Math.max(2.0, ...SUMMARIES.flatMap(s => langs.map(l => s.vs_c_geomean[l] || 0))) * 1.15;
@@ -259,7 +259,7 @@ bt.innerHTML = `<thead><tr><th>Target</th>${{langs.map(l => `<th>${{LABELS[l]}}<
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Orchestrate Dewdrop 6-column benchmark collection across local x86-64 Linux, RISC-V Linux, Apple Silicon macOS, and optional Linux AArch64.",
+        description="Orchestrate Dewdrop 10-language algorithmic, native CLI, and ELF64 linker benchmark collection.",
     )
     parser.add_argument("--x86", dest="run_x86", action="store_true", default=True, help="Run local x86-64 Linux benchmarks (default: enabled)")
     parser.add_argument("--no-x86", dest="run_x86", action="store_false", help="Skip local x86-64 Linux benchmarks")
@@ -284,8 +284,11 @@ def main() -> int:
     parser.add_argument("--aarch64-cpu", type=int, default=7, help="Logical CPU to pin Linux AArch64 remote runs (default: 7)")
     parser.add_argument("--aarch64-cpu-label", default=None, help="Optional CPU label override for Linux AArch64 report")
 
-    parser.add_argument("--lang", action="append", choices=rb.ALL_LANGS, help="Filter languages (repeatable; default: all 6)")
-    parser.add_argument("--suite", action="append", choices=[s["id"] for s in rb.SUITES], help="Filter suites (repeatable; default: all 12)")
+    parser.add_argument("--lang", action="append", choices=rb.ALL_LANGS, help="Filter languages (repeatable; default: all supported)")
+    parser.add_argument("--suite", action="append", choices=[s["id"] for s in rb.SUITES], help="Filter suites (repeatable; default: all 16)")
+    parser.add_argument("--with-cli", action="store_true", help="Also run the native CLI benchmark suite (dw*, b*, ultra*, kujo-* vs system rivals)")
+    parser.add_argument("--with-linker", action="store_true", help="Also run the ELF64 linker benchmark suite (dewlink vs mold vs ld.lld vs ld.bfd)")
+    parser.add_argument("--all-suites", action="store_true", help="Run algorithmic + native CLI + linker benchmark suites")
     parser.add_argument("--skip-build", action="store_true", help="Skip rebuilding self-host, dewlink, and dew before benchmarking")
     parser.add_argument("--sequential", action="store_true", help="Run remote targets sequentially instead of in parallel")
     parser.add_argument("--allow-checksum-warnings", action="store_true", help="Allow checksum warnings and still write reports (default: fail strictly on checksum mismatches)")
@@ -346,8 +349,12 @@ def main() -> int:
     add_remote("macos-aarch64", "macos-aarch64", args.mac_ssh, args.mac_ssh_key, args.mac_ssh_port, None, args.mac_cpu_label)
     add_remote("aarch64", "aarch64", args.aarch64_ssh, args.aarch64_ssh_key, args.aarch64_ssh_port, args.aarch64_cpu, args.aarch64_cpu_label)
 
-    if local_job is None and not remote_jobs:
-        parser.error("No targets selected (enable --x86 or pass at least one of --riscv-ssh, --mac-ssh, --aarch64-ssh)")
+    if args.all_suites:
+        args.with_cli = True
+        args.with_linker = True
+
+    if local_job is None and not remote_jobs and not args.with_cli and not args.with_linker:
+        parser.error("No targets selected (enable --x86 or pass at least one of --riscv-ssh, --mac-ssh, --aarch64-ssh, --with-cli, --with-linker)")
 
     if not args.skip_build:
         ensure_compiler_tools(args.dry_run)
@@ -356,6 +363,25 @@ def main() -> int:
     if local_job is not None:
         # Always run local x86-64 isolated first so remote cross-builds never perturb local timings.
         outcomes.append(run_job(local_job, args.dry_run))
+
+    extra_rc = 0
+    if args.with_cli:
+        cli_cmd = [sys.executable, str(BENCH_DIR / "cli" / "run_cli_benchmarks.py"), "--build-external"]
+        if args.x86_cpu is not None:
+            cli_cmd.extend(["--cpu", str(args.x86_cpu)])
+        print(f"\n[cli] $ {' '.join(shlex.quote(c) for c in cli_cmd)}", flush=True)
+        if not args.dry_run:
+            res = subprocess.run(cli_cmd, cwd=ROOT)
+            if res.returncode != 0:
+                extra_rc = 1
+
+    if args.with_linker:
+        lk_cmd = [sys.executable, str(BENCH_DIR / "linker" / "run_linker_benchmarks.py")]
+        print(f"\n[linker] $ {' '.join(shlex.quote(c) for c in lk_cmd)}", flush=True)
+        if not args.dry_run:
+            res = subprocess.run(lk_cmd, cwd=ROOT)
+            if res.returncode != 0:
+                extra_rc = 1
 
     if remote_jobs:
         if args.sequential or args.dry_run or len(remote_jobs) == 1:
@@ -406,7 +432,7 @@ def main() -> int:
         print(f"\nSaved combined summary JSON to {summary_json.relative_to(ROOT)}")
         print(f"Saved combined summary HTML to {summary_html.relative_to(ROOT)}")
 
-    return 1 if had_failure else 0
+    return 1 if (had_failure or extra_rc != 0) else 0
 
 
 if __name__ == "__main__":

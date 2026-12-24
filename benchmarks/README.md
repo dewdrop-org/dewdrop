@@ -1,10 +1,11 @@
-# Dewdrop vs C vs Rust vs Zig vs Goose vs Faun vs Blood vs UltraLang vs Dewdrop C — Algorithmic Benchmark Suite
+# Dewdrop vs C vs Rust vs Zig vs Goose vs Faun vs Blood vs UltraLang vs Kujo vs Dewdrop C — Algorithmic Benchmark Suite
 
-A comprehensive, checksum-verified 9-column benchmark suite comparing **Dewdrop** (self-hosted `build/dewdrop-dew`, direct-to-SSA static zero-libc native binaries) and **Dewdrop C (`dew_cc`)** (self-hosted `build/dew cc -O3` compiling the `benchmarks/c/*.c` C99 corpus direct-to-SSA with pure-Dew libc) against **C** (`clang -O3 -march=x86-64-v3 -fno-math-errno -lm` on x86-64; `zig cc -O3 -mcpu=apple_m1` on Apple M1; `zig cc -O3` on RISC-V 64), **Rust** (`rustc -C opt-level=3 -C lto=fat -C codegen-units=1`, with explicit AVX2 on x86-64 and 128-bit NEON on AArch64), **Zig** (`zig build-exe -OReleaseFast`, portable `@Vector`), **upstream Goose** (`goose build -O2` with `-march=x86-64-v3` on x86-64 and `-mcpu=apple_m1` on Apple M1), **Faun** (`faun build --target=x86_64-linux --level=x86-64-v3` on Linux x86-64; `--target=aarch64-macos` on Apple M1), **Blood** (`v0.0.19`, `blood build --release --opt 3`, `BLOOD_CPU=x86-64-v3` / `apple-m1`), and **UltraLang** (`v0.83.0`, `ultrac build --native`, zero-libc native binaries with software IEEE-754 `std/float64`).
+A comprehensive, checksum-verified 10-column benchmark suite comparing **Dewdrop** (self-hosted `build/dewdrop-dew`, direct-to-SSA static zero-libc native binaries) and **Dewdrop C (`dew_cc`)** (self-hosted `build/dew cc -O3` compiling the `benchmarks/c/*.c` C99 corpus direct-to-SSA with pure-Dew libc) against **C** (`clang -O3 -march=x86-64-v3 -fno-math-errno -lm` on x86-64; `zig cc -O3 -mcpu=apple_m1` on Apple M1; `zig cc -O3` on RISC-V 64), **Rust** (`rustc -C opt-level=3 -C lto=fat -C codegen-units=1`, with explicit AVX2 on x86-64 and 128-bit NEON on AArch64), **Zig** (`zig build-exe -OReleaseFast`, portable `@Vector`), **upstream Goose** (`goose build -O2` with `-march=x86-64-v3` on x86-64 and `-mcpu=apple_m1` on Apple M1), **Faun** (`faun build --target=x86_64-linux --level=x86-64-v3` on Linux x86-64; `--target=aarch64-macos` on Apple M1), **Blood** (`v0.0.19`, `blood build --release --opt 3`, `BLOOD_CPU=x86-64-v3` / `apple-m1`), **UltraLang** (`v0.83.0`, `ultrac build --native`, zero-libc native binaries with software IEEE-754 `std/float64`), and **Kujo** (`v1.11.0`, `kujo run` bytecode VM on Linux x86-64).
 
-Across **16 suites**, the benchmark covers **67 algorithms** and **131 distinct cases** (both **idiomatic** and **best-case optimized** implementations, plus 3 **stdlib** collection benchmarks) × 9 columns = **1,179 native benchmark results per full run** on `x86_64` and `macos-aarch64` (7 columns / 917 results on `riscv64`, where **Blood** and **Faun** do not ship a RISC-V 64 target).
+Across **16 suites**, the benchmark covers **67 algorithms** and **131 distinct cases** (both **idiomatic** and **best-case optimized** implementations, plus 3 **stdlib** collection benchmarks) × 10 columns = **1,310 benchmark results per full run** on `x86_64` (9 columns / 1,179 results on `macos-aarch64`, 7 columns / 917 results on `riscv64`).
 
-For the 10-tool pure-Dew CLI utilities benchmark suite (`dwgrep`, `dwfd`, `dwjq`, `dwdiff`, `dwwc`, `dwsed`, `dwsort`, `dwdu`, `dwhash`, `dwawk`) against system rivals, Blood (`b*`), and UltraLang (`ultra*`), see [`benchmarks/cli/RESULTS.md`](cli/RESULTS.md).
+- For the 10-tool native CLI utilities benchmark suite (`dw*`, Blood `b*`, UltraLang `ultra*`, and Kujo `kujo-*` against system rivals), see [`benchmarks/cli/RESULTS.md`](cli/RESULTS.md).
+- For the ELF64 static linker benchmark suite (`dewlink` vs `mold v3.1.0` vs `ld.lld` vs GNU `ld.bfd` on small, medium, and large workloads), see [`benchmarks/linker/RESULTS.md`](linker/RESULTS.md).
 
 ## Suites & Benchmark Catalog
 
@@ -47,8 +48,17 @@ mise trust benchmarks/.mise.toml && mise -C benchmarks install
 git clone --depth 1 https://github.com/faun-lang/faun.git /tmp/faun-src
 (cd /tmp/faun-src && mise -C "$PWD" x rust@1.100.1 -- cargo build --release --bin faun && install -Dm755 target/release/faun ~/.local/bin/faun)
 
-# Run all 16 suites across all 7 columns locally and regenerate benchmarks/RESULTS.md + build/benchmarks/report.html
-python3 benchmarks/run_benchmarks.py --cpu 4
+# Run all 16 suites across all installed languages (including Kujo) locally and regenerate benchmarks/RESULTS.md + build/benchmarks/report.html
+just bench-algo --cpu 4
+
+# Build/benchmark all native CLI tools (Dewdrop dw*, Blood b*, UltraLang ultra*, Kujo kujo-* vs system rivals)
+just bench-cli --cpu 4
+
+# Benchmark dewlink vs mold v3.1.0 vs ld.lld vs GNU ld.bfd on small, medium, and large ELF64 workloads
+just bench-linker
+
+# Run algorithmic + native CLI + linker suites in one command
+just bench-all --x86-cpu 4
 
 # Orchestrate multi-machine collection (local x86-64 Linux + remote RISC-V + remote Apple Silicon macOS)
 python3 benchmarks/collect_all.py \

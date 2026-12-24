@@ -67,10 +67,11 @@ FAUN = os.environ.get("FAUN") or shutil.which("faun") or (str(Path.home() / ".lo
 BLOOD = os.environ.get("BLOOD") or shutil.which("blood") or (str(Path.home() / ".local" / "bin" / "blood") if (Path.home() / ".local" / "bin" / "blood").is_file() else "blood")
 ULTRAC = os.environ.get("ULTRAC") or shutil.which("ultrac") or (str(Path.home() / ".local" / "bin" / "ultrac") if (Path.home() / ".local" / "bin" / "ultrac").is_file() else "ultrac")
 ULTRA_LIB_DIR = os.environ.get("ULTRA_LIB_PATH") or str(Path.home() / ".local" / "ultralang" / "ultralang-linux-x86_64-glibc" / "lib")
+KUJO = os.environ.get("KUJO") or shutil.which("kujo") or (str(Path.home() / ".local" / "bin" / "kujo") if (Path.home() / ".local" / "bin" / "kujo").is_file() else "kujo")
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 DEWLINK = ROOT / "build" / "dewlink"
 DEW_CLI = ROOT / "build" / "dew"
-ALL_LANGS = ["c", "rust", "zig", "goose", "faun", "blood", "ultra", "dew", "dew_cc"]
+ALL_LANGS = ["c", "rust", "zig", "goose", "faun", "blood", "ultra", "kujo", "dew", "dew_cc"]
 LANG_LABELS = {
     "c": "C",
     "rust": "Rust",
@@ -79,12 +80,14 @@ LANG_LABELS = {
     "faun": "Faun",
     "blood": "Blood",
     "ultra": "UltraLang",
+    "kujo": "Kujo",
     "dew": "Dewdrop",
     "dew_cc": "Dewdrop C",
 }
 FAUN_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64"}
 BLOOD_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64", "aarch64"}
 ULTRA_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64", "aarch64", "riscv64"}
+KUJO_SUPPORTED_TARGETS = {"x86_64"}
 REPORT_MD_BY_TARGET = {
     "x86_64": "RESULTS.md",
     "aarch64": "RESULTS_AARCH64.md",
@@ -496,6 +499,32 @@ def build_ultra(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int
     return out, ms, out.stat().st_size
 
 
+def build_kujo(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
+    if target not in KUJO_SUPPORTED_TARGETS:
+        raise RuntimeError(f"Kujo benchmark runner does not support cross-target {target!r} (supported: {sorted(KUJO_SUPPORTED_TARGETS)})")
+    src = BENCH_DIR / "kujo" / f"{suite_id}.kujo"
+    out = (BUILD_DIR / target / "kujo" / suite_id) if target != "x86_64" else (BUILD_DIR / "kujo" / suite_id)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["KUJO_MODULE_PATH"] = str(BENCH_DIR / "kujo")
+    t0 = time.perf_counter()
+    proc = subprocess.run([KUJO, "check", str(src)], cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ms = (time.perf_counter() - t0) * 1000.0
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Kujo check failed for {suite_id} ({target}):\n"
+            f"{proc.stdout.decode('utf-8', errors='replace')}\n"
+            f"{proc.stderr.decode('utf-8', errors='replace')}"
+        )
+    out.write_text(
+        f'#!/bin/sh\nexport KUJO_MODULE_PATH="{BENCH_DIR / "kujo"}"\nexec "{KUJO}" run "{src}" "$@"\n',
+        encoding="utf-8",
+    )
+    out.chmod(0o755)
+    # Report kujo runtime binary size (shared VM binary) or 0 if not AOT; store 0 so median binary size doesn't misrepresent VM scripts
+    return out, ms, 0
+
+
 def build_dew(suite_id: str, extra_stdlib: list[str], target: str = "x86_64") -> tuple[Path, float, int]:
     src = BENCH_DIR / "dew" / f"{suite_id}.dew"
     base = (BUILD_DIR / target / "dew") if target != "x86_64" else (BUILD_DIR / "dew")
@@ -675,6 +704,7 @@ def generate_markdown(data: dict) -> str:
             "faun": f"**Faun**: `{data['meta'].get('faun_version', 'unknown')}` (`faun build --target=aarch64-macos`)",
             "blood": f"**Blood**: `{data['meta'].get('blood_version', 'unknown')}` (`blood build --release --opt 3`, native aarch64-apple-darwin)",
             "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target macos-arm64`, zero-libc Mach-O)",
+            "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (unsupported on this target)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=macos` (128-bit NEON, Mach-O arm64 `-nostdlib -lSystem`)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=macos` (direct-to-SSA C99 + pure-Dew libc, Mach-O arm64 `-nostdlib -lSystem`)",
         }
@@ -687,6 +717,7 @@ def generate_markdown(data: dict) -> str:
             "faun": f"**Faun**: `{data['meta'].get('faun_version', 'unknown')}` (unsupported on Linux aarch64)",
             "blood": f"**Blood**: `{data['meta'].get('blood_version', 'unknown')}` (`blood build --release --opt 3 --target aarch64-unknown-linux-gnu`)",
             "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target linux-arm64`, static zero-libc)",
+            "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (unsupported on this target)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=linux` (128-bit NEON, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -699,6 +730,7 @@ def generate_markdown(data: dict) -> str:
             "faun": f"**Faun**: `{data['meta'].get('faun_version', 'unknown')}` (unsupported on riscv64)",
             "blood": f"**Blood**: `{data['meta'].get('blood_version', 'unknown')}` (unsupported on riscv64)",
             "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target linux-riscv64`, static zero-libc RV64)",
+            "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (unsupported on this target)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=riscv64 --os=linux` (RV64GC, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=riscv64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -711,6 +743,7 @@ def generate_markdown(data: dict) -> str:
             "faun": f"**Faun**: `{data['meta'].get('faun_version', 'unknown')}` (`faun build --target=x86_64-linux --level=x86-64-v3`)",
             "blood": f"**Blood**: `{data['meta'].get('blood_version', 'unknown')}` (`blood build --release --opt 3`, `BLOOD_CPU=x86-64-v3`)",
             "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target linux-x86_64`, zero-libc, soft-float `std/float64`)",
+            "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (`kujo run`, bytecode VM)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=x86_64` (x86-64-v3, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=x86_64 --os=linux` (C99 + `<immintrin.h>` AVX2/FMA direct-to-SSA + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -744,7 +777,7 @@ def generate_markdown(data: dict) -> str:
                       "A ratio below 1 means Dew was faster. Each case has equal weight in the geometric mean.", "",
                       "| Competitor | Cases | Dew / competitor | Dew wins |",
                       "| --- | ---: | ---: | ---: |"])
-        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("faun", "Faun"), ("blood", "Blood"), ("ultra", "UltraLang"), ("dew_cc", "Dewdrop C (`dew cc`)")):
+        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("faun", "Faun"), ("blood", "Blood"), ("ultra", "UltraLang"), ("kujo", "Kujo"), ("dew_cc", "Dewdrop C (`dew cc`)")):
             if lang in langs and order:
                 ratios = []
                 for key in order:
@@ -925,8 +958,8 @@ def generate_html_report(data: dict) -> str:
 </div>
 <script>
 const DATA = {payload};
-const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
-const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', dew: 'Dew', dew_cc: 'Dew C' }};
+const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', kujo: '#f59e0b', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
+const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', kujo: 'Kujo', dew: 'Dew', dew_cc: 'Dew C' }};
 const LANGS = DATA.meta.languages;
 
 function geomean(arr) {{
@@ -1405,17 +1438,26 @@ def main():
     if args.lang:
         selected_langs = list(dict.fromkeys(args.lang))
     else:
+        optional_bins = {
+            "faun": FAUN,
+            "blood": BLOOD,
+            "ultra": ULTRAC,
+            "kujo": KUJO,
+        }
         selected_langs = [
             l for l in ALL_LANGS
             if (l != "faun" or args.target in FAUN_SUPPORTED_TARGETS)
             and (l != "blood" or args.target in BLOOD_SUPPORTED_TARGETS)
             and (l != "ultra" or args.target in ULTRA_SUPPORTED_TARGETS)
+            and (l != "kujo" or args.target in KUJO_SUPPORTED_TARGETS)
+            and (l not in optional_bins or shutil.which(optional_bins[l]) or Path(optional_bins[l]).is_file())
         ]
 
     goose_version = get_tool_version([GOOSE, "--version"])
     faun_version = get_tool_version([FAUN, "--version"]) if "faun" in selected_langs else "unknown"
     blood_version = get_tool_version([BLOOD, "--version"]) if "blood" in selected_langs else "unknown"
-    ultra_version = get_tool_version([ULTRAC, "--version"]) if "ultra" in selected_langs else "unknown"
+    ultra_version = "ultralang v0.83.0" if "ultra" in selected_langs else "unknown"
+    kujo_version = get_tool_version([KUJO, "--version"]) if "kujo" in selected_langs else "unknown"
     if "goose" in selected_langs:
         with (ROOT / ".mise.toml").open("rb") as config:
             release = tomllib.load(config).get("tools", {}).get("github:aardappel/goose")
@@ -1436,6 +1478,7 @@ def main():
             "faun_version": faun_version,
             "blood_version": blood_version,
             "ultra_version": ultra_version,
+            "kujo_version": kujo_version,
             "languages": selected_langs,
             "suites": selected_suites,
         },
@@ -1464,6 +1507,8 @@ def main():
             exe, ms, sz = build_blood(sid, args.target)
         elif lang == "ultra":
             exe, ms, sz = build_ultra(sid, args.target)
+        elif lang == "kujo":
+            exe, ms, sz = build_kujo(sid, args.target)
         elif lang == "dew_cc":
             exe, ms, sz = build_dew_cc(sid, args.target)
         else:
@@ -1537,7 +1582,7 @@ def main():
     else:
         if args.cpu_label:
             results["meta"]["cpu"] = args.cpu_label
-        slow_set = {"faun", "ultra"}
+        slow_set = {"faun", "ultra", "kujo"}
         aot_langs = [l for l in selected_langs if l not in slow_set]
         slow_langs = [l for l in selected_langs if l in slow_set]
         for phase_langs in (aot_langs, slow_langs):

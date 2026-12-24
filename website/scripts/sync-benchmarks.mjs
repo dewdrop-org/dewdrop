@@ -20,7 +20,7 @@ const benchDir = path.join(repoRoot, 'benchmarks');
 const buildBenchDir = path.join(repoRoot, 'build', 'benchmarks');
 const outTs = path.join(websiteRoot, 'src', 'data', 'benchmarks.ts');
 
-const ALL_LANGS = ['dew', 'dew_cc', 'c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra'];
+const ALL_LANGS = ['dew', 'dew_cc', 'c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'kujo'];
 
 const HEADER_TO_LANG = {
   'c': 'c',
@@ -30,6 +30,7 @@ const HEADER_TO_LANG = {
   'faun': 'faun',
   'blood': 'blood',
   'ultralang': 'ultra',
+  'kujo': 'kujo',
   'dewdrop': 'dew',
   'dewdrop c': 'dew_cc',
 };
@@ -452,7 +453,8 @@ function loadCliSummary(meta) {
         names.find((n) => n === `ultra${toolKey}`) ||
         names.find((n) => n.startsWith('ultra')) ||
         null;
-      const ref = names.find((n) => n !== dw && n !== bl && n !== ul) || null;
+      const kj = names.find((n) => n.startsWith('kujo-')) || null;
+      const ref = names.find((n) => n !== dw && n !== bl && n !== ul && n !== kj) || null;
       rows.push({
         tool: w.tool,
         id: w.id,
@@ -464,6 +466,8 @@ function loadCliSummary(meta) {
         bloodMs: bl && tm[bl] ? tm[bl].median_ms : null,
         ultraName: ul,
         ultraMs: ul && tm[ul] ? tm[ul].median_ms : null,
+        kujoName: kj,
+        kujoMs: kj && tm[kj] ? tm[kj].median_ms : null,
       });
     }
   } else if (fs.existsSync(mdPath)) {
@@ -485,6 +489,7 @@ function loadCliSummary(meta) {
       const mRival = (cols[2] || '').match(/([0-9.]+)\s*ms\s*\(([^)]+)\)/);
       const rivalMs = mRival ? Number(parseFloat(mRival[1]).toFixed(2)) : null;
       const rivalName = mRival && mRival[2] !== '—' ? mRival[2].trim() : null;
+      const kujoCol = cols.length >= 9 ? parseMsCell(cols[6] || '') : null;
       rows.push({
         tool,
         id,
@@ -496,6 +501,8 @@ function loadCliSummary(meta) {
         bloodMs: parseMsCell(cols[4] || ''),
         ultraName: parseMsCell(cols[5] || '') != null ? `ultra${tool}` : null,
         ultraMs: parseMsCell(cols[5] || ''),
+        kujoName: kujoCol != null ? `kujo-${tool === 'grep' ? 'rg' : tool}` : null,
+        kujoMs: kujoCol,
       });
     }
   } else {
@@ -690,10 +697,13 @@ function main() {
   const x86 = loadTargetDataset('results.json', 'RESULTS.md', {
     cpuLabel: 'Ryzen 7 8845HS (Linux x86-64)',
     resultsFile: 'RESULTS.md',
-    unsupportedLangs: {},
+    unsupportedLangs: {
+      kujo: 'Not benchmarked on macOS arm64',
+    },
     notes: [
-      'x86-64-v3 (AVX2/FMA) across all compilers; Blood cold compile time measured with isolated cache',
+      'x86-64-v3 (AVX2/FMA) across all AOT compilers; Blood cold compile time measured with isolated cache',
       'UltraLang v0.83.0 uses software IEEE-754 floats (std/float64)',
+      'Kujo v1.11.0 runs on its bytecode VM (kujo run)',
     ],
     peakRss: meta.x86PeakRssMiB || null,
     compileMsOverrides: meta.x86ColdCompileMsOverrides || { blood: 437.2 },
@@ -703,7 +713,9 @@ function main() {
   const m1 = loadTargetDataset('results_macos_aarch64.json', 'RESULTS_MACOS_AARCH64.md', {
     cpuLabel: 'Apple M1 (macOS arm64)',
     resultsFile: 'RESULTS_MACOS_AARCH64.md',
-    unsupportedLangs: {},
+    unsupportedLangs: {
+      kujo: 'Not benchmarked on macOS arm64',
+    },
     notes: [
       'Apple M1 native arm64 (128-bit NEON across C, Rust, Zig, Goose, Dewdrop, Dewdrop C, Blood)',
       'UltraLang v0.83.0 uses software IEEE-754 floats (std/float64)',
@@ -717,6 +729,7 @@ function main() {
     unsupportedLangs: {
       blood: 'No RISC-V 64 target',
       faun: 'No RISC-V 64 target',
+      kujo: 'No RISC-V 64 binary',
     },
     notes: [
       'VisionFive 2 (SiFive U74) is scalar RV64GC with no RVV vector unit',
@@ -733,7 +746,7 @@ function main() {
 // Sources: benchmarks/RESULTS*.md, benchmarks/cli/RESULTS.md, benchmarks/formal/RESULTS.md,
 // benchmarks/meta.json (plus build/benchmarks/*.json when present locally), and live repo file counts.
 
-export type BenchLang = 'dew' | 'dew_cc' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra';
+export type BenchLang = 'dew' | 'dew_cc' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra' | 'kujo';
 export type BenchScope = 'all' | 'idiomatic' | 'optimized';
 export type BenchArch = 'x86_64' | 'aarch64' | 'riscv64';
 
@@ -788,6 +801,8 @@ export interface CliBenchWorkload {
   bloodMs: number | null;
   ultraName: string | null;
   ultraMs: number | null;
+  kujoName: string | null;
+  kujoMs: number | null;
 }
 
 export interface CliBenchSummary {

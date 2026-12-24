@@ -2,7 +2,7 @@
 // Sources: benchmarks/RESULTS*.md, benchmarks/cli/RESULTS.md, benchmarks/formal/RESULTS.md,
 // benchmarks/meta.json (plus build/benchmarks/*.json when present locally), and live repo file counts.
 
-export type BenchLang = 'dew' | 'dew_cc' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra';
+export type BenchLang = 'dew' | 'dew_cc' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra' | 'kujo';
 export type BenchScope = 'all' | 'idiomatic' | 'optimized';
 export type BenchArch = 'x86_64' | 'aarch64' | 'riscv64';
 
@@ -57,6 +57,8 @@ export interface CliBenchWorkload {
   bloodMs: number | null;
   ultraName: string | null;
   ultraMs: number | null;
+  kujoName: string | null;
+  kujoMs: number | null;
 }
 
 export interface CliBenchSummary {
@@ -105,57 +107,64 @@ export const BENCHMARKS: BenchmarkDataset = {
   "totalCases": 131,
   "idiomaticCases": 67,
   "optimizedCases": 64,
-  "unsupportedLangs": {},
+  "unsupportedLangs": {
+    "kujo": "Not benchmarked on macOS arm64"
+  },
   "notes": [
-    "x86-64-v3 (AVX2/FMA) across all compilers; Blood cold compile time measured with isolated cache",
-    "UltraLang v0.83.0 uses software IEEE-754 floats (std/float64)"
+    "x86-64-v3 (AVX2/FMA) across all AOT compilers; Blood cold compile time measured with isolated cache",
+    "UltraLang v0.83.0 uses software IEEE-754 floats (std/float64)",
+    "Kujo v1.11.0 runs on its bytecode VM (kujo run)"
   ],
   "summary": {
     "all": {
-      "dew": 0.9602,
-      "dew_cc": 1.0602,
+      "dew": 0.959,
+      "dew_cc": 1.0611,
       "c": 1,
-      "rust": 1.0475,
-      "zig": 1.1015,
-      "goose": 1.2238,
-      "faun": 2.2726,
-      "blood": 1.0801,
-      "ultra": 5.9613
+      "rust": 1.0489,
+      "zig": 1.1026,
+      "goose": 1.222,
+      "faun": 2.2884,
+      "blood": 1.0841,
+      "ultra": 5.9398,
+      "kujo": 1019.2271
     },
     "idiomatic": {
-      "dew": 0.8932,
-      "dew_cc": 0.9356,
+      "dew": 0.8927,
+      "dew_cc": 0.936,
       "c": 1,
-      "rust": 1.0831,
-      "zig": 1.1939,
-      "goose": 1.0783,
-      "faun": 2.1167,
-      "blood": 1.0098,
-      "ultra": 5.405
+      "rust": 1.0737,
+      "zig": 1.1918,
+      "goose": 1.0772,
+      "faun": 2.1158,
+      "blood": 1.0099,
+      "ultra": 5.3706,
+      "kujo": 859.5927
     },
     "optimized": {
-      "dew": 1.0357,
-      "dew_cc": 1.2083,
+      "dew": 1.0337,
+      "dew_cc": 1.2098,
       "c": 1,
-      "rust": 1.0115,
-      "zig": 1.0124,
-      "goose": 1.3972,
-      "faun": 2.4482,
-      "blood": 1.1591,
-      "ultra": 6.6052
+      "rust": 1.0235,
+      "zig": 1.0163,
+      "goose": 1.3944,
+      "faun": 2.4841,
+      "blood": 1.1677,
+      "ultra": 6.6004,
+      "kujo": 1218.1954
     }
   },
   "buildSummary": {
     "medianCompileMs": {
       "dew": 21.6,
-      "dew_cc": 31.1,
-      "c": 404.1,
-      "rust": 2229.4,
-      "zig": 781.5,
-      "goose": 637.1,
-      "faun": 214.6,
+      "dew_cc": 31.4,
+      "c": 395.9,
+      "rust": 2265.2,
+      "zig": 800.6,
+      "goose": 660,
+      "faun": 213.4,
       "blood": 437.2,
-      "ultra": 7.5
+      "ultra": 7.3,
+      "kujo": 26.3
     },
     "medianBinKiB": {
       "dew": 230.1,
@@ -166,7 +175,8 @@ export const BENCHMARKS: BenchmarkDataset = {
       "goose": 99.5,
       "faun": 70.4,
       "blood": 174.2,
-      "ultra": 67.4
+      "ultra": 67.4,
+      "kujo": null
     },
     "selfHost": [
       {
@@ -204,7 +214,8 @@ export const BENCHMARKS: BenchmarkDataset = {
       "goose": 80.4,
       "faun": 51.8,
       "blood": 145.3,
-      "ultra": 3.6
+      "ultra": 3.6,
+      "kujo": 11.8
     }
   },
   "suites": [
@@ -216,308 +227,332 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "nbody",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2562351,
-            "dew_cc": 2408825,
-            "c": 1580457,
-            "rust": 1944723,
-            "zig": 1416472,
-            "goose": 2388916,
-            "faun": 2583984,
-            "blood": 1486070,
-            "ultra": 755896220
+            "dew": 2559277,
+            "dew_cc": 2401850,
+            "c": 1579033,
+            "rust": 1944073,
+            "zig": 1410688,
+            "goose": 2388080,
+            "faun": 2579076,
+            "blood": 1478104,
+            "ultra": 752417123,
+            "kujo": 966745948
           },
           "ratios": {
-            "dew": 1.6213,
-            "dew_cc": 1.5241,
+            "dew": 1.6208,
+            "dew_cc": 1.5211,
             "c": 1,
-            "rust": 1.2305,
-            "zig": 0.8962,
-            "goose": 1.5115,
-            "faun": 1.635,
-            "blood": 0.9403,
-            "ultra": 478.277
+            "rust": 1.2312,
+            "zig": 0.8934,
+            "goose": 1.5124,
+            "faun": 1.6333,
+            "blood": 0.9361,
+            "ultra": 476.505,
+            "kujo": 612.2392
           }
         },
         {
           "name": "nbody",
           "variant": "optimized",
           "ns": {
-            "dew": 1083665,
-            "dew_cc": 1230995,
-            "c": 1033324,
-            "rust": 1044794,
-            "zig": 1068811,
-            "goose": 2129387,
-            "faun": 2198977,
-            "blood": 974208,
-            "ultra": 743818278
+            "dew": 1084648,
+            "dew_cc": 1226232,
+            "c": 1048073,
+            "rust": 1044581,
+            "zig": 1064413,
+            "goose": 2114900,
+            "faun": 2190050,
+            "blood": 969329,
+            "ultra": 740804709,
+            "kujo": 609702010
           },
           "ratios": {
-            "dew": 1.0487,
-            "dew_cc": 1.1913,
+            "dew": 1.0349,
+            "dew_cc": 1.17,
             "c": 1,
-            "rust": 1.0111,
-            "zig": 1.0343,
-            "goose": 2.0607,
-            "faun": 2.1281,
-            "blood": 0.9428,
-            "ultra": 719.8306
+            "rust": 0.9967,
+            "zig": 1.0156,
+            "goose": 2.0179,
+            "faun": 2.0896,
+            "blood": 0.9249,
+            "ultra": 706.8255,
+            "kujo": 581.7362
           }
         },
         {
           "name": "mandelbrot",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2260865,
-            "dew_cc": 2264463,
-            "c": 8063103,
-            "rust": 9457172,
-            "zig": 9484404,
-            "goose": 9050778,
-            "faun": 8736648,
-            "blood": 9453766,
-            "ultra": 523870283
+            "dew": 2260267,
+            "dew_cc": 2261972,
+            "c": 8077099,
+            "rust": 9441584,
+            "zig": 9449368,
+            "goose": 9061669,
+            "faun": 8735987,
+            "blood": 9442245,
+            "ultra": 515963498,
+            "kujo": 1631393612
           },
           "ratios": {
-            "dew": 0.2804,
-            "dew_cc": 0.2808,
+            "dew": 0.2798,
+            "dew_cc": 0.28,
             "c": 1,
-            "rust": 1.1729,
-            "zig": 1.1763,
-            "goose": 1.1225,
-            "faun": 1.0835,
-            "blood": 1.1725,
-            "ultra": 64.9713
+            "rust": 1.1689,
+            "zig": 1.1699,
+            "goose": 1.1219,
+            "faun": 1.0816,
+            "blood": 1.169,
+            "ultra": 63.8798,
+            "kujo": 201.9777
           }
         },
         {
           "name": "mandelbrot",
           "variant": "optimized",
           "ns": {
-            "dew": 314602,
-            "dew_cc": 356409,
-            "c": 302989,
-            "rust": 328069,
-            "zig": 357948,
-            "goose": 737069,
-            "faun": 558301,
-            "blood": 367417,
-            "ultra": 53339597
+            "dew": 313183,
+            "dew_cc": 356489,
+            "c": 301294,
+            "rust": 327623,
+            "zig": 357222,
+            "goose": 733701,
+            "faun": 557177,
+            "blood": 367167,
+            "ultra": 52955987,
+            "kujo": 90116109
           },
           "ratios": {
-            "dew": 1.0383,
-            "dew_cc": 1.1763,
+            "dew": 1.0395,
+            "dew_cc": 1.1832,
             "c": 1,
-            "rust": 1.0828,
-            "zig": 1.1814,
-            "goose": 2.4327,
-            "faun": 1.8426,
-            "blood": 1.2126,
-            "ultra": 176.0447
+            "rust": 1.0874,
+            "zig": 1.1856,
+            "goose": 2.4352,
+            "faun": 1.8493,
+            "blood": 1.2186,
+            "ultra": 175.7618,
+            "kujo": 299.0969
           }
         },
         {
           "name": "matmul",
           "variant": "idiomatic",
           "ns": {
-            "dew": 188657,
-            "dew_cc": 192092,
-            "c": 1487274,
-            "rust": 1475514,
-            "zig": 1503207,
-            "goose": 1549163,
-            "faun": 1901663,
-            "blood": 1583762,
-            "ultra": 55384492
+            "dew": 191047,
+            "dew_cc": 190254,
+            "c": 1484898,
+            "rust": 1473757,
+            "zig": 1490364,
+            "goose": 1542164,
+            "faun": 1873818,
+            "blood": 1555289,
+            "ultra": 54980491,
+            "kujo": 860437669
           },
           "ratios": {
-            "dew": 0.1268,
-            "dew_cc": 0.1292,
+            "dew": 0.1287,
+            "dew_cc": 0.1281,
             "c": 1,
-            "rust": 0.9921,
-            "zig": 1.0107,
-            "goose": 1.0416,
-            "faun": 1.2786,
-            "blood": 1.0649,
-            "ultra": 37.2389
+            "rust": 0.9925,
+            "zig": 1.0037,
+            "goose": 1.0386,
+            "faun": 1.2619,
+            "blood": 1.0474,
+            "ultra": 37.0264,
+            "kujo": 579.4591
           }
         },
         {
           "name": "matmul",
           "variant": "optimized",
           "ns": {
-            "dew": 67520,
-            "dew_cc": 80195,
-            "c": 67406,
-            "rust": 72564,
-            "zig": 70442,
-            "goose": 84120,
-            "faun": 357246,
-            "blood": 98439,
-            "ultra": 51692188
+            "dew": 67234,
+            "dew_cc": 79885,
+            "c": 66967,
+            "rust": 72420,
+            "zig": 70171,
+            "goose": 77990,
+            "faun": 354250,
+            "blood": 98151,
+            "ultra": 51840280,
+            "kujo": 332617975
           },
           "ratios": {
-            "dew": 1.0017,
-            "dew_cc": 1.1897,
+            "dew": 1.004,
+            "dew_cc": 1.1929,
             "c": 1,
-            "rust": 1.0765,
-            "zig": 1.045,
-            "goose": 1.248,
-            "faun": 5.2999,
-            "blood": 1.4604,
-            "ultra": 766.8781
+            "rust": 1.0814,
+            "zig": 1.0478,
+            "goose": 1.1646,
+            "faun": 5.2899,
+            "blood": 1.4657,
+            "ultra": 774.1168,
+            "kujo": 4966.8938
           }
         },
         {
           "name": "spectral_norm",
           "variant": "idiomatic",
           "ns": {
-            "dew": 5719994,
-            "dew_cc": 5735884,
-            "c": 6206664,
-            "rust": 6297780,
-            "zig": 6366294,
-            "goose": 6691620,
-            "faun": 6545911,
-            "blood": 6320087,
-            "ultra": 1112352642
+            "dew": 5720746,
+            "dew_cc": 5695533,
+            "c": 6234942,
+            "rust": 6292856,
+            "zig": 6342599,
+            "goose": 6686190,
+            "faun": 6595424,
+            "blood": 6308410,
+            "ultra": 1095203656,
+            "kujo": 6496394884
           },
           "ratios": {
-            "dew": 0.9216,
-            "dew_cc": 0.9241,
+            "dew": 0.9175,
+            "dew_cc": 0.9135,
             "c": 1,
-            "rust": 1.0147,
-            "zig": 1.0257,
-            "goose": 1.0781,
-            "faun": 1.0547,
-            "blood": 1.0183,
-            "ultra": 179.2191
+            "rust": 1.0093,
+            "zig": 1.0173,
+            "goose": 1.0724,
+            "faun": 1.0578,
+            "blood": 1.0118,
+            "ultra": 175.6558,
+            "kujo": 1041.9335
           }
         },
         {
           "name": "spectral_norm",
           "variant": "optimized",
           "ns": {
-            "dew": 1589202,
-            "dew_cc": 1553251,
-            "c": 1517449,
-            "rust": 1527250,
-            "zig": 1524687,
-            "goose": 1531366,
-            "faun": 2219544,
-            "blood": 1522952,
-            "ultra": 1054070732
+            "dew": 1579904,
+            "dew_cc": 1539906,
+            "c": 1529211,
+            "rust": 1519330,
+            "zig": 1519408,
+            "goose": 1523713,
+            "faun": 2211708,
+            "blood": 1516709,
+            "ultra": 1037740063,
+            "kujo": 2302155882
           },
           "ratios": {
-            "dew": 1.0473,
-            "dew_cc": 1.0236,
+            "dew": 1.0331,
+            "dew_cc": 1.007,
             "c": 1,
-            "rust": 1.0065,
-            "zig": 1.0048,
-            "goose": 1.0092,
-            "faun": 1.4627,
-            "blood": 1.0036,
-            "ultra": 694.6334
+            "rust": 0.9935,
+            "zig": 0.9936,
+            "goose": 0.9964,
+            "faun": 1.4463,
+            "blood": 0.9918,
+            "ultra": 678.6114,
+            "kujo": 1505.4534
           }
         },
         {
           "name": "raytrace_spheres",
           "variant": "idiomatic",
           "ns": {
-            "dew": 523735,
-            "dew_cc": 611464,
-            "c": 477243,
-            "rust": 524769,
-            "zig": 529993,
-            "goose": 596218,
-            "faun": 722493,
-            "blood": 538392,
-            "ultra": 109077273
+            "dew": 521280,
+            "dew_cc": 610202,
+            "c": 477894,
+            "rust": 519667,
+            "zig": 527028,
+            "goose": 593577,
+            "faun": 719647,
+            "blood": 538346,
+            "ultra": 108327122,
+            "kujo": 560616715
           },
           "ratios": {
-            "dew": 1.0974,
-            "dew_cc": 1.2812,
+            "dew": 1.0908,
+            "dew_cc": 1.2769,
             "c": 1,
-            "rust": 1.0996,
-            "zig": 1.1105,
-            "goose": 1.2493,
-            "faun": 1.5139,
-            "blood": 1.1281,
-            "ultra": 228.5571
+            "rust": 1.0874,
+            "zig": 1.1028,
+            "goose": 1.2421,
+            "faun": 1.5059,
+            "blood": 1.1265,
+            "ultra": 226.676,
+            "kujo": 1173.0985
           }
         },
         {
           "name": "raytrace_spheres",
           "variant": "optimized",
           "ns": {
-            "dew": 128071,
-            "dew_cc": 173685,
-            "c": 141300,
-            "rust": 128891,
-            "zig": 126272,
-            "goose": 236311,
-            "faun": 361047,
-            "blood": 137973,
-            "ultra": 62361958
+            "dew": 125177,
+            "dew_cc": 172619,
+            "c": 138581,
+            "rust": 128276,
+            "zig": 126017,
+            "goose": 234533,
+            "faun": 352240,
+            "blood": 137817,
+            "ultra": 62044847,
+            "kujo": 136696563
           },
           "ratios": {
-            "dew": 0.9064,
-            "dew_cc": 1.2292,
+            "dew": 0.9033,
+            "dew_cc": 1.2456,
             "c": 1,
-            "rust": 0.9122,
-            "zig": 0.8936,
-            "goose": 1.6724,
-            "faun": 2.5552,
-            "blood": 0.9765,
-            "ultra": 441.3444
+            "rust": 0.9256,
+            "zig": 0.9093,
+            "goose": 1.6924,
+            "faun": 2.5418,
+            "blood": 0.9945,
+            "ultra": 447.7154,
+            "kujo": 986.4019
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 0.7552,
-          "dew_cc": 0.8199,
+          "dew": 0.7533,
+          "dew_cc": 0.8166,
           "c": 1,
-          "rust": 1.0563,
-          "zig": 1.0336,
-          "goose": 1.3805,
-          "faun": 1.7573,
-          "blood": 1.0824,
-          "ultra": 260.0094
+          "rust": 1.0538,
+          "zig": 1.0298,
+          "goose": 1.3662,
+          "faun": 1.7483,
+          "blood": 1.0785,
+          "ultra": 258.0879,
+          "kujo": 803.6678
         },
         "idiomatic": {
-          "dew": 0.5664,
-          "dew_cc": 0.5797,
+          "dew": 0.5666,
+          "dew_cc": 0.5764,
           "c": 1,
-          "rust": 1.0982,
-          "zig": 1.0395,
-          "goose": 1.1894,
-          "faun": 1.2932,
-          "blood": 1.0617,
-          "ultra": 136.5071
+          "rust": 1.0941,
+          "zig": 1.0331,
+          "goose": 1.1861,
+          "faun": 1.2885,
+          "blood": 1.0549,
+          "ultra": 135.0212,
+          "kujo": 614.4469
         },
         "optimized": {
-          "dew": 1.007,
-          "dew_cc": 1.1597,
+          "dew": 1.0016,
+          "dew_cc": 1.1568,
           "c": 1,
-          "rust": 1.0159,
-          "zig": 1.0277,
-          "goose": 1.6022,
-          "faun": 2.3881,
-          "blood": 1.1035,
-          "ultra": 495.2478
+          "rust": 1.0151,
+          "zig": 1.0265,
+          "goose": 1.5737,
+          "faun": 2.3724,
+          "blood": 1.1026,
+          "ultra": 493.3252,
+          "kujo": 1051.16
         }
       },
       "buildMs": {
-        "dew": 54.4,
-        "dew_cc": 48.7,
-        "c": 404,
-        "rust": 2353.3,
-        "zig": 828.5,
-        "goose": 1547.4,
-        "faun": 282.7,
-        "blood": 442.1,
-        "ultra": 14.3
+        "dew": 17.1,
+        "dew_cc": 46.8,
+        "c": 402,
+        "rust": 2289,
+        "zig": 787.1,
+        "goose": 1522.5,
+        "faun": 295.8,
+        "blood": 424.8,
+        "ultra": 15,
+        "kujo": 25.9
       },
       "binKiB": {
         "dew": 226.1,
@@ -528,7 +563,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "goose": 111.5,
         "faun": 65,
         "blood": 158.5,
-        "ultra": 112.1
+        "ultra": 112.1,
+        "kujo": 0
       }
     },
     {
@@ -539,256 +575,276 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "sieve",
           "variant": "idiomatic",
           "ns": {
-            "dew": 563357,
-            "dew_cc": 489408,
-            "c": 694133,
-            "rust": 744888,
-            "zig": 1577841,
-            "goose": 1056667,
-            "faun": 1932057,
-            "blood": 1344633,
-            "ultra": 2191096
+            "dew": 559412,
+            "dew_cc": 549187,
+            "c": 691595,
+            "rust": 742386,
+            "zig": 1582527,
+            "goose": 1053474,
+            "faun": 1931728,
+            "blood": 1341876,
+            "ultra": 2309556,
+            "kujo": 811416385
           },
           "ratios": {
-            "dew": 0.8116,
-            "dew_cc": 0.7051,
+            "dew": 0.8089,
+            "dew_cc": 0.7941,
             "c": 1,
-            "rust": 1.0731,
-            "zig": 2.2731,
-            "goose": 1.5223,
-            "faun": 2.7834,
-            "blood": 1.9371,
-            "ultra": 3.1566
+            "rust": 1.0734,
+            "zig": 2.2882,
+            "goose": 1.5233,
+            "faun": 2.7931,
+            "blood": 1.9403,
+            "ultra": 3.3395,
+            "kujo": 1173.2537
           }
         },
         {
           "name": "sieve",
           "variant": "optimized",
           "ns": {
-            "dew": 149651,
-            "dew_cc": 160241,
-            "c": 137341,
-            "rust": 134042,
-            "zig": 136548,
-            "goose": 261245,
-            "faun": 339291,
-            "blood": 204066,
-            "ultra": 833473
+            "dew": 149235,
+            "dew_cc": 162466,
+            "c": 137689,
+            "rust": 134232,
+            "zig": 135962,
+            "goose": 260044,
+            "faun": 337194,
+            "blood": 204110,
+            "ultra": 840608,
+            "kujo": 68197088
           },
           "ratios": {
-            "dew": 1.0896,
-            "dew_cc": 1.1667,
+            "dew": 1.0839,
+            "dew_cc": 1.1799,
             "c": 1,
-            "rust": 0.976,
-            "zig": 0.9942,
-            "goose": 1.9022,
-            "faun": 2.4704,
-            "blood": 1.4858,
-            "ultra": 6.0686
+            "rust": 0.9749,
+            "zig": 0.9875,
+            "goose": 1.8886,
+            "faun": 2.449,
+            "blood": 1.4824,
+            "ultra": 6.1051,
+            "kujo": 495.298
           }
         },
         {
           "name": "sha256",
           "variant": "idiomatic",
           "ns": {
-            "dew": 737787,
-            "dew_cc": 871931,
-            "c": 717253,
-            "rust": 717299,
-            "zig": 694383,
-            "goose": 632685,
-            "faun": 926768,
-            "blood": 751069,
-            "ultra": 3442761
+            "dew": 737205,
+            "dew_cc": 873654,
+            "c": 714003,
+            "rust": 714616,
+            "zig": 693763,
+            "goose": 633456,
+            "faun": 921467,
+            "blood": 748617,
+            "ultra": 3422183,
+            "kujo": 12372064235
           },
           "ratios": {
-            "dew": 1.0286,
-            "dew_cc": 1.2157,
+            "dew": 1.0325,
+            "dew_cc": 1.2236,
             "c": 1,
-            "rust": 1.0001,
-            "zig": 0.9681,
-            "goose": 0.8821,
-            "faun": 1.2921,
-            "blood": 1.0471,
-            "ultra": 4.7999
+            "rust": 1.0009,
+            "zig": 0.9717,
+            "goose": 0.8872,
+            "faun": 1.2906,
+            "blood": 1.0485,
+            "ultra": 4.793,
+            "kujo": 17327.7483
           }
         },
         {
           "name": "sha256",
           "variant": "optimized",
           "ns": {
-            "dew": 628791,
-            "dew_cc": 1224723,
-            "c": 625200,
-            "rust": 635604,
-            "zig": 592274,
-            "goose": 649540,
-            "faun": 815451,
-            "blood": 624589,
-            "ultra": 1959434
+            "dew": 628096,
+            "dew_cc": 1223980,
+            "c": 623273,
+            "rust": 635368,
+            "zig": 587083,
+            "goose": 646252,
+            "faun": 809596,
+            "blood": 625162,
+            "ultra": 1946954,
+            "kujo": 3171568315
           },
           "ratios": {
-            "dew": 1.0057,
-            "dew_cc": 1.9589,
+            "dew": 1.0077,
+            "dew_cc": 1.9638,
             "c": 1,
-            "rust": 1.0166,
-            "zig": 0.9473,
-            "goose": 1.0389,
-            "faun": 1.3043,
-            "blood": 0.999,
-            "ultra": 3.1341
+            "rust": 1.0194,
+            "zig": 0.9419,
+            "goose": 1.0369,
+            "faun": 1.2989,
+            "blood": 1.003,
+            "ultra": 3.1238,
+            "kujo": 5088.57
           }
         },
         {
           "name": "chacha20",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1535673,
-            "dew_cc": 1451513,
-            "c": 1240479,
-            "rust": 1215330,
-            "zig": 1184951,
-            "goose": 1589785,
-            "faun": 3305834,
-            "blood": 1209686,
-            "ultra": 10394616
+            "dew": 1537174,
+            "dew_cc": 1449443,
+            "c": 1240037,
+            "rust": 1215981,
+            "zig": 1180326,
+            "goose": 1580496,
+            "faun": 3292587,
+            "blood": 1208315,
+            "ultra": 10318090,
+            "kujo": 27105031780
           },
           "ratios": {
-            "dew": 1.238,
-            "dew_cc": 1.1701,
+            "dew": 1.2396,
+            "dew_cc": 1.1689,
             "c": 1,
-            "rust": 0.9797,
-            "zig": 0.9552,
-            "goose": 1.2816,
-            "faun": 2.665,
-            "blood": 0.9752,
-            "ultra": 8.3795
+            "rust": 0.9806,
+            "zig": 0.9518,
+            "goose": 1.2746,
+            "faun": 2.6552,
+            "blood": 0.9744,
+            "ultra": 8.3208,
+            "kujo": 21858.2444
           }
         },
         {
           "name": "chacha20",
           "variant": "optimized",
           "ns": {
-            "dew": 294476,
-            "dew_cc": 313786,
-            "c": 252341,
-            "rust": 251022,
-            "zig": 249356,
-            "goose": 274377,
-            "faun": 1357738,
-            "blood": 254473,
-            "ultra": 3654920
+            "dew": 270085,
+            "dew_cc": 322249,
+            "c": 250001,
+            "rust": 250359,
+            "zig": 248244,
+            "goose": 274268,
+            "faun": 1349612,
+            "blood": 253140,
+            "ultra": 3629292,
+            "kujo": 7036608703
           },
           "ratios": {
-            "dew": 1.167,
-            "dew_cc": 1.2435,
+            "dew": 1.0803,
+            "dew_cc": 1.289,
             "c": 1,
-            "rust": 0.9948,
-            "zig": 0.9882,
-            "goose": 1.0873,
-            "faun": 5.3806,
-            "blood": 1.0084,
-            "ultra": 14.4841
+            "rust": 1.0014,
+            "zig": 0.993,
+            "goose": 1.0971,
+            "faun": 5.3984,
+            "blood": 1.0126,
+            "ultra": 14.5171,
+            "kujo": 28146.3222
           }
         },
         {
           "name": "fft",
           "variant": "idiomatic",
           "ns": {
-            "dew": 131318,
-            "dew_cc": 135268,
-            "c": 127193,
-            "rust": 131861,
-            "zig": 133119,
-            "goose": 122341,
-            "faun": 208685,
-            "blood": 151216,
-            "ultra": 7978032
+            "dew": 129892,
+            "dew_cc": 138883,
+            "c": 131777,
+            "rust": 130921,
+            "zig": 135653,
+            "goose": 121881,
+            "faun": 208295,
+            "blood": 152263,
+            "ultra": 7932427,
+            "kujo": 88858194
           },
           "ratios": {
-            "dew": 1.0324,
-            "dew_cc": 1.0635,
+            "dew": 0.9857,
+            "dew_cc": 1.0539,
             "c": 1,
-            "rust": 1.0367,
-            "zig": 1.0466,
-            "goose": 0.9619,
-            "faun": 1.6407,
-            "blood": 1.1889,
-            "ultra": 62.7238
+            "rust": 0.9935,
+            "zig": 1.0294,
+            "goose": 0.9249,
+            "faun": 1.5807,
+            "blood": 1.1555,
+            "ultra": 60.1958,
+            "kujo": 674.3073
           }
         },
         {
           "name": "fft",
           "variant": "optimized",
           "ns": {
-            "dew": 59383,
-            "dew_cc": 57169,
-            "c": 53819,
-            "rust": 51088,
-            "zig": 57350,
-            "goose": 85520,
-            "faun": 114742,
-            "blood": 66418,
-            "ultra": 3773876
+            "dew": 58180,
+            "dew_cc": 55577,
+            "c": 58835,
+            "rust": 49694,
+            "zig": 59890,
+            "goose": 84933,
+            "faun": 114058,
+            "blood": 70103,
+            "ultra": 3745405,
+            "kujo": 65357360
           },
           "ratios": {
-            "dew": 1.1034,
-            "dew_cc": 1.0622,
+            "dew": 0.9889,
+            "dew_cc": 0.9446,
             "c": 1,
-            "rust": 0.9493,
-            "zig": 1.0656,
-            "goose": 1.589,
-            "faun": 2.132,
-            "blood": 1.2341,
-            "ultra": 70.1216
+            "rust": 0.8446,
+            "zig": 1.0179,
+            "goose": 1.4436,
+            "faun": 1.9386,
+            "blood": 1.1915,
+            "ultra": 63.6595,
+            "kujo": 1110.8585
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 1.0525,
-          "dew_cc": 1.1574,
+          "dew": 1.0221,
+          "dew_cc": 1.1643,
           "c": 1,
-          "rust": 1.0026,
-          "zig": 1.1024,
-          "goose": 1.2417,
-          "faun": 2.2159,
-          "blood": 1.2015,
-          "ultra": 10.5531
+          "rust": 0.9841,
+          "zig": 1.0938,
+          "goose": 1.221,
+          "faun": 2.1765,
+          "blood": 1.1932,
+          "ultra": 10.4416,
+          "kujo": 3520.8193
         },
         "idiomatic": {
-          "dew": 1.0163,
-          "dew_cc": 1.0163,
+          "dew": 1.0051,
+          "dew_cc": 1.046,
           "c": 1,
-          "rust": 1.0218,
-          "zig": 1.2179,
-          "goose": 1.1343,
-          "faun": 1.9914,
-          "blood": 1.2384,
-          "ultra": 9.4466
+          "rust": 1.0115,
+          "zig": 1.2149,
+          "goose": 1.1235,
+          "faun": 1.9722,
+          "blood": 1.2302,
+          "ultra": 9.4625,
+          "kujo": 4160.5601
         },
         "optimized": {
-          "dew": 1.0899,
-          "dew_cc": 1.3181,
+          "dew": 1.0393,
+          "dew_cc": 1.296,
           "c": 1,
-          "rust": 0.9839,
-          "zig": 0.9979,
-          "goose": 1.3593,
-          "faun": 2.4657,
-          "blood": 1.1658,
-          "ultra": 11.7892
+          "rust": 0.9575,
+          "zig": 0.9847,
+          "goose": 1.3271,
+          "faun": 2.402,
+          "blood": 1.1573,
+          "ultra": 11.5221,
+          "kujo": 2979.4471
         }
       },
       "buildMs": {
-        "dew": 19.9,
-        "dew_cc": 39.6,
-        "c": 455.9,
-        "rust": 2273.5,
-        "zig": 727.3,
-        "goose": 510.9,
-        "faun": 308.8,
-        "blood": 434.8,
-        "ultra": 14.6
+        "dew": 22.1,
+        "dew_cc": 40.1,
+        "c": 450.1,
+        "rust": 2262.9,
+        "zig": 717.4,
+        "goose": 531.9,
+        "faun": 336.6,
+        "blood": 400,
+        "ultra": 15,
+        "kujo": 25.7
       },
       "binKiB": {
         "dew": 206.1,
@@ -799,7 +855,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "goose": 99.3,
         "faun": 76.9,
         "blood": 156.3,
-        "ultra": 114.9
+        "ultra": 114.9,
+        "kujo": 0
       }
     },
     {
@@ -810,308 +867,332 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "json_parse",
           "variant": "idiomatic",
           "ns": {
-            "dew": 109471,
-            "dew_cc": 108386,
-            "c": 117903,
-            "rust": 58705,
-            "zig": 67274,
-            "goose": 66184,
-            "faun": 146915,
-            "blood": 88414,
-            "ultra": 191156
+            "dew": 109983,
+            "dew_cc": 108615,
+            "c": 117010,
+            "rust": 58551,
+            "zig": 63648,
+            "goose": 66995,
+            "faun": 147653,
+            "blood": 88592,
+            "ultra": 193578,
+            "kujo": 86256706
           },
           "ratios": {
-            "dew": 0.9285,
-            "dew_cc": 0.9193,
+            "dew": 0.9399,
+            "dew_cc": 0.9283,
             "c": 1,
-            "rust": 0.4979,
-            "zig": 0.5706,
-            "goose": 0.5613,
-            "faun": 1.2461,
-            "blood": 0.7499,
-            "ultra": 1.6213
+            "rust": 0.5004,
+            "zig": 0.544,
+            "goose": 0.5726,
+            "faun": 1.2619,
+            "blood": 0.7571,
+            "ultra": 1.6544,
+            "kujo": 737.1738
           }
         },
         {
           "name": "json_parse",
           "variant": "optimized",
           "ns": {
-            "dew": 78267,
-            "dew_cc": 70192,
-            "c": 54319,
-            "rust": 52188,
-            "zig": 50572,
-            "goose": 58302,
-            "faun": 101326,
-            "blood": 57213,
-            "ultra": 150613
+            "dew": 78205,
+            "dew_cc": 70113,
+            "c": 54283,
+            "rust": 52337,
+            "zig": 50291,
+            "goose": 59133,
+            "faun": 100902,
+            "blood": 56847,
+            "ultra": 153728,
+            "kujo": 28560502
           },
           "ratios": {
-            "dew": 1.4409,
-            "dew_cc": 1.2922,
+            "dew": 1.4407,
+            "dew_cc": 1.2916,
             "c": 1,
-            "rust": 0.9608,
-            "zig": 0.931,
-            "goose": 1.0733,
-            "faun": 1.8654,
-            "blood": 1.0533,
-            "ultra": 2.7727
+            "rust": 0.9642,
+            "zig": 0.9265,
+            "goose": 1.0893,
+            "faun": 1.8588,
+            "blood": 1.0472,
+            "ultra": 2.832,
+            "kujo": 526.1408
           }
         },
         {
           "name": "csv_parse",
           "variant": "idiomatic",
           "ns": {
-            "dew": 368719,
-            "dew_cc": 430865,
-            "c": 411098,
-            "rust": 598070,
-            "zig": 433818,
-            "goose": 390130,
-            "faun": 694649,
-            "blood": 612049,
-            "ultra": 773023
+            "dew": 367559,
+            "dew_cc": 431410,
+            "c": 393907,
+            "rust": 595960,
+            "zig": 443041,
+            "goose": 392312,
+            "faun": 701721,
+            "blood": 610369,
+            "ultra": 783626,
+            "kujo": 354612905
           },
           "ratios": {
-            "dew": 0.8969,
-            "dew_cc": 1.0481,
+            "dew": 0.9331,
+            "dew_cc": 1.0952,
             "c": 1,
-            "rust": 1.4548,
-            "zig": 1.0553,
-            "goose": 0.949,
-            "faun": 1.6897,
-            "blood": 1.4888,
-            "ultra": 1.8804
+            "rust": 1.5129,
+            "zig": 1.1247,
+            "goose": 0.996,
+            "faun": 1.7814,
+            "blood": 1.5495,
+            "ultra": 1.9894,
+            "kujo": 900.2452
           }
         },
         {
           "name": "csv_parse",
           "variant": "optimized",
           "ns": {
-            "dew": 248774,
-            "dew_cc": 215635,
-            "c": 217949,
-            "rust": 212385,
-            "zig": 264798,
-            "goose": 373971,
-            "faun": 462316,
-            "blood": 255375,
-            "ultra": 715849
+            "dew": 248442,
+            "dew_cc": 216110,
+            "c": 218168,
+            "rust": 212124,
+            "zig": 263739,
+            "goose": 376034,
+            "faun": 464254,
+            "blood": 255138,
+            "ultra": 727274,
+            "kujo": 187201943
           },
           "ratios": {
-            "dew": 1.1414,
-            "dew_cc": 0.9894,
+            "dew": 1.1388,
+            "dew_cc": 0.9906,
             "c": 1,
-            "rust": 0.9745,
-            "zig": 1.215,
-            "goose": 1.7159,
-            "faun": 2.1212,
-            "blood": 1.1717,
-            "ultra": 3.2845
+            "rust": 0.9723,
+            "zig": 1.2089,
+            "goose": 1.7236,
+            "faun": 2.128,
+            "blood": 1.1695,
+            "ultra": 3.3336,
+            "kujo": 858.0632
           }
         },
         {
           "name": "base64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 283428,
-            "dew_cc": 207875,
-            "c": 219893,
-            "rust": 274105,
-            "zig": 213660,
-            "goose": 247505,
-            "faun": 453361,
-            "blood": 291402,
-            "ultra": 464669
+            "dew": 283387,
+            "dew_cc": 207478,
+            "c": 218757,
+            "rust": 274175,
+            "zig": 214048,
+            "goose": 246773,
+            "faun": 457852,
+            "blood": 290185,
+            "ultra": 465613,
+            "kujo": 408999900
           },
           "ratios": {
-            "dew": 1.2889,
-            "dew_cc": 0.9453,
+            "dew": 1.2954,
+            "dew_cc": 0.9484,
             "c": 1,
-            "rust": 1.2465,
-            "zig": 0.9717,
-            "goose": 1.1256,
-            "faun": 2.0617,
-            "blood": 1.3252,
-            "ultra": 2.1132
+            "rust": 1.2533,
+            "zig": 0.9785,
+            "goose": 1.1281,
+            "faun": 2.093,
+            "blood": 1.3265,
+            "ultra": 2.1284,
+            "kujo": 1869.654
           }
         },
         {
           "name": "base64",
           "variant": "optimized",
           "ns": {
-            "dew": 131658,
-            "dew_cc": 198546,
-            "c": 196829,
-            "rust": 197760,
-            "zig": 192197,
-            "goose": 181360,
-            "faun": 355394,
-            "blood": 213877,
-            "ultra": 309710
+            "dew": 131588,
+            "dew_cc": 198240,
+            "c": 198942,
+            "rust": 250026,
+            "zig": 191766,
+            "goose": 182002,
+            "faun": 362032,
+            "blood": 213019,
+            "ultra": 310119,
+            "kujo": 324081641
           },
           "ratios": {
-            "dew": 0.6689,
-            "dew_cc": 1.0087,
+            "dew": 0.6614,
+            "dew_cc": 0.9965,
             "c": 1,
-            "rust": 1.0047,
-            "zig": 0.9765,
-            "goose": 0.9214,
-            "faun": 1.8056,
-            "blood": 1.0866,
-            "ultra": 1.5735
+            "rust": 1.2568,
+            "zig": 0.9639,
+            "goose": 0.9148,
+            "faun": 1.8198,
+            "blood": 1.0708,
+            "ultra": 1.5588,
+            "kujo": 1629.0258
           }
         },
         {
           "name": "lz_compress",
           "variant": "idiomatic",
           "ns": {
-            "dew": 259836,
-            "dew_cc": 463169,
-            "c": 189992,
-            "rust": 253215,
-            "zig": 195871,
-            "goose": 266214,
-            "faun": 467588,
-            "blood": 278129,
-            "ultra": 479518
+            "dew": 259831,
+            "dew_cc": 463279,
+            "c": 188811,
+            "rust": 252901,
+            "zig": 199014,
+            "goose": 264809,
+            "faun": 477273,
+            "blood": 276930,
+            "ultra": 476148,
+            "kujo": 255863183
           },
           "ratios": {
-            "dew": 1.3676,
-            "dew_cc": 2.4378,
+            "dew": 1.3761,
+            "dew_cc": 2.4537,
             "c": 1,
-            "rust": 1.3328,
-            "zig": 1.0309,
-            "goose": 1.4012,
-            "faun": 2.4611,
-            "blood": 1.4639,
-            "ultra": 2.5239
+            "rust": 1.3394,
+            "zig": 1.054,
+            "goose": 1.4025,
+            "faun": 2.5278,
+            "blood": 1.4667,
+            "ultra": 2.5218,
+            "kujo": 1355.1286
           }
         },
         {
           "name": "lz_compress",
           "variant": "optimized",
           "ns": {
-            "dew": 187920,
-            "dew_cc": 350783,
-            "c": 169012,
-            "rust": 166756,
-            "zig": 165527,
-            "goose": 215564,
-            "faun": 362234,
-            "blood": 178515,
-            "ultra": 215750
+            "dew": 188062,
+            "dew_cc": 350060,
+            "c": 168147,
+            "rust": 166560,
+            "zig": 165120,
+            "goose": 213953,
+            "faun": 373342,
+            "blood": 178330,
+            "ultra": 214002,
+            "kujo": 219796275
           },
           "ratios": {
-            "dew": 1.1119,
-            "dew_cc": 2.0755,
+            "dew": 1.1184,
+            "dew_cc": 2.0819,
             "c": 1,
-            "rust": 0.9867,
-            "zig": 0.9794,
-            "goose": 1.2754,
-            "faun": 2.1432,
-            "blood": 1.0562,
-            "ultra": 1.2765
+            "rust": 0.9906,
+            "zig": 0.982,
+            "goose": 1.2724,
+            "faun": 2.2203,
+            "blood": 1.0606,
+            "ultra": 1.2727,
+            "kujo": 1307.1674
           }
         },
         {
           "name": "expr_eval",
           "variant": "idiomatic",
           "ns": {
-            "dew": 356526,
-            "dew_cc": 380423,
-            "c": 249676,
-            "rust": 255797,
-            "zig": 236991,
-            "goose": 331062,
-            "faun": 737300,
-            "blood": 343303,
-            "ultra": 551007
+            "dew": 353512,
+            "dew_cc": 379866,
+            "c": 248312,
+            "rust": 256177,
+            "zig": 236251,
+            "goose": 331023,
+            "faun": 744509,
+            "blood": 343052,
+            "ultra": 550820,
+            "kujo": 261471883
           },
           "ratios": {
-            "dew": 1.428,
-            "dew_cc": 1.5237,
+            "dew": 1.4237,
+            "dew_cc": 1.5298,
             "c": 1,
-            "rust": 1.0245,
-            "zig": 0.9492,
-            "goose": 1.326,
-            "faun": 2.953,
-            "blood": 1.375,
-            "ultra": 2.2069
+            "rust": 1.0317,
+            "zig": 0.9514,
+            "goose": 1.3331,
+            "faun": 2.9983,
+            "blood": 1.3815,
+            "ultra": 2.2183,
+            "kujo": 1052.9974
           }
         },
         {
           "name": "expr_eval",
           "variant": "optimized",
           "ns": {
-            "dew": 246466,
-            "dew_cc": 315719,
-            "c": 197287,
-            "rust": 243591,
-            "zig": 216803,
-            "goose": 272079,
-            "faun": 424416,
-            "blood": 271330,
-            "ultra": 488953
+            "dew": 245011,
+            "dew_cc": 318487,
+            "c": 195912,
+            "rust": 242116,
+            "zig": 210137,
+            "goose": 270194,
+            "faun": 430906,
+            "blood": 276143,
+            "ultra": 485459,
+            "kujo": 139410081
           },
           "ratios": {
-            "dew": 1.2493,
-            "dew_cc": 1.6003,
+            "dew": 1.2506,
+            "dew_cc": 1.6257,
             "c": 1,
-            "rust": 1.2347,
-            "zig": 1.0989,
-            "goose": 1.3791,
-            "faun": 2.1513,
-            "blood": 1.3753,
-            "ultra": 2.4784
+            "rust": 1.2358,
+            "zig": 1.0726,
+            "goose": 1.3792,
+            "faun": 2.1995,
+            "blood": 1.4095,
+            "ultra": 2.4779,
+            "kujo": 711.5954
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 1.1235,
-          "dew_cc": 1.3065,
+          "dew": 1.1295,
+          "dew_cc": 1.3163,
           "c": 1,
-          "rust": 1.0352,
-          "zig": 0.9623,
-          "goose": 1.1277,
-          "faun": 2.003,
-          "blood": 1.1922,
-          "ultra": 2.0948
+          "rust": 1.0658,
+          "zig": 0.9625,
+          "goose": 1.1375,
+          "faun": 2.0409,
+          "blood": 1.1998,
+          "ultra": 2.1182,
+          "kujo": 1019.3453
         },
         "idiomatic": {
-          "dew": 1.1595,
-          "dew_cc": 1.276,
+          "dew": 1.1735,
+          "dew_cc": 1.2934,
           "c": 1,
-          "rust": 1.0428,
-          "zig": 0.8945,
-          "goose": 1.0218,
-          "faun": 1.9943,
-          "blood": 1.2439,
-          "ultra": 2.0464
+          "rust": 1.0557,
+          "zig": 0.903,
+          "goose": 1.0376,
+          "faun": 2.0438,
+          "blood": 1.2582,
+          "ultra": 2.0827,
+          "kujo": 1121.037
         },
         "optimized": {
-          "dew": 1.0885,
-          "dew_cc": 1.3377,
+          "dew": 1.087,
+          "dew_cc": 1.3397,
           "c": 1,
-          "rust": 1.0276,
-          "zig": 1.0352,
-          "goose": 1.2445,
-          "faun": 2.0116,
-          "blood": 1.1427,
-          "ultra": 2.1443
+          "rust": 1.076,
+          "zig": 1.026,
+          "goose": 1.2469,
+          "faun": 2.0379,
+          "blood": 1.1441,
+          "ultra": 2.1544,
+          "kujo": 926.8783
         }
       },
       "buildMs": {
-        "dew": 27.3,
-        "dew_cc": 33.2,
-        "c": 404.3,
-        "rust": 2270.1,
-        "zig": 1411.8,
-        "goose": 636.6,
-        "faun": 246.7,
-        "blood": 415.4,
-        "ultra": 6.9
+        "dew": 29.3,
+        "dew_cc": 31.8,
+        "c": 415,
+        "rust": 2471.2,
+        "zig": 1453.7,
+        "goose": 661,
+        "faun": 235.3,
+        "blood": 409.2,
+        "ultra": 6.8,
+        "kujo": 27.7
       },
       "binKiB": {
         "dew": 246.1,
@@ -1122,7 +1203,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "goose": 99.5,
         "faun": 82.7,
         "blood": 180.9,
-        "ultra": 68.1
+        "ultra": 68.1,
+        "kujo": 0
       }
     },
     {
@@ -1133,256 +1215,276 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "sort_u64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 995181,
-            "dew_cc": 3944305,
-            "c": 3820767,
-            "rust": 941455,
-            "zig": 3843640,
-            "goose": 1336387,
-            "faun": 4922376,
-            "blood": 765797,
-            "ultra": 5190485
+            "dew": 997153,
+            "dew_cc": 3950968,
+            "c": 3827509,
+            "rust": 940712,
+            "zig": 3845824,
+            "goose": 1336321,
+            "faun": 4907803,
+            "blood": 765465,
+            "ultra": 5160207,
+            "kujo": 757946375
           },
           "ratios": {
             "dew": 0.2605,
             "dew_cc": 1.0323,
             "c": 1,
-            "rust": 0.2464,
-            "zig": 1.006,
-            "goose": 0.3498,
-            "faun": 1.2883,
-            "blood": 0.2004,
-            "ultra": 1.3585
+            "rust": 0.2458,
+            "zig": 1.0048,
+            "goose": 0.3491,
+            "faun": 1.2822,
+            "blood": 0.2,
+            "ultra": 1.3482,
+            "kujo": 198.026
           }
         },
         {
           "name": "sort_u64",
           "variant": "optimized",
           "ns": {
-            "dew": 378231,
-            "dew_cc": 623226,
-            "c": 476252,
-            "rust": 494549,
-            "zig": 477848,
-            "goose": 566814,
-            "faun": 1248737,
-            "blood": 575046,
-            "ultra": 1097791
+            "dew": 382415,
+            "dew_cc": 614331,
+            "c": 470489,
+            "rust": 493888,
+            "zig": 473568,
+            "goose": 563993,
+            "faun": 1249880,
+            "blood": 574007,
+            "ultra": 1103877,
+            "kujo": 374538378
           },
           "ratios": {
-            "dew": 0.7942,
-            "dew_cc": 1.3086,
+            "dew": 0.8128,
+            "dew_cc": 1.3057,
             "c": 1,
-            "rust": 1.0384,
-            "zig": 1.0034,
-            "goose": 1.1902,
-            "faun": 2.622,
-            "blood": 1.2074,
-            "ultra": 2.3051
+            "rust": 1.0497,
+            "zig": 1.0065,
+            "goose": 1.1987,
+            "faun": 2.6566,
+            "blood": 1.22,
+            "ultra": 2.3462,
+            "kujo": 796.0619
           }
         },
         {
           "name": "sort_u32",
           "variant": "idiomatic",
           "ns": {
-            "dew": 914133,
-            "dew_cc": 3944042,
-            "c": 3769393,
-            "rust": 931519,
-            "zig": 3507027,
-            "goose": 1332373,
-            "faun": 4544903,
-            "blood": 476085,
-            "ultra": 5399839
+            "dew": 912275,
+            "dew_cc": 3953937,
+            "c": 3769694,
+            "rust": 930451,
+            "zig": 3508924,
+            "goose": 1328206,
+            "faun": 4522355,
+            "blood": 477344,
+            "ultra": 5396110,
+            "kujo": 322078705
           },
           "ratios": {
-            "dew": 0.2425,
-            "dew_cc": 1.0463,
+            "dew": 0.242,
+            "dew_cc": 1.0489,
             "c": 1,
-            "rust": 0.2471,
-            "zig": 0.9304,
-            "goose": 0.3535,
-            "faun": 1.2057,
-            "blood": 0.1263,
-            "ultra": 1.4325
+            "rust": 0.2468,
+            "zig": 0.9308,
+            "goose": 0.3523,
+            "faun": 1.1997,
+            "blood": 0.1266,
+            "ultra": 1.4314,
+            "kujo": 85.439
           }
         },
         {
           "name": "sort_u32",
           "variant": "optimized",
           "ns": {
-            "dew": 322509,
-            "dew_cc": 474604,
-            "c": 303035,
-            "rust": 298989,
-            "zig": 304846,
-            "goose": 371885,
-            "faun": 825773,
-            "blood": 341672,
-            "ultra": 940451
+            "dew": 325152,
+            "dew_cc": 479484,
+            "c": 310591,
+            "rust": 305880,
+            "zig": 318335,
+            "goose": 369524,
+            "faun": 823405,
+            "blood": 344482,
+            "ultra": 941253,
+            "kujo": 429061679
           },
           "ratios": {
-            "dew": 1.0643,
-            "dew_cc": 1.5662,
+            "dew": 1.0469,
+            "dew_cc": 1.5438,
             "c": 1,
-            "rust": 0.9866,
-            "zig": 1.006,
-            "goose": 1.2272,
-            "faun": 2.725,
-            "blood": 1.1275,
-            "ultra": 3.1034
+            "rust": 0.9848,
+            "zig": 1.0249,
+            "goose": 1.1897,
+            "faun": 2.6511,
+            "blood": 1.1091,
+            "ultra": 3.0305,
+            "kujo": 1381.4363
           }
         },
         {
           "name": "binary_search",
           "variant": "idiomatic",
           "ns": {
-            "dew": 6555554,
-            "dew_cc": 7182803,
-            "c": 6377395,
-            "rust": 6326033,
-            "zig": 6557418,
-            "goose": 6494169,
-            "faun": 10856575,
-            "blood": 6395789,
-            "ultra": 7124277
+            "dew": 6601175,
+            "dew_cc": 7201153,
+            "c": 6387043,
+            "rust": 6285632,
+            "zig": 6579554,
+            "goose": 6460115,
+            "faun": 10625017,
+            "blood": 6433199,
+            "ultra": 7021615,
+            "kujo": 5790209405
           },
           "ratios": {
-            "dew": 1.0279,
-            "dew_cc": 1.1263,
+            "dew": 1.0335,
+            "dew_cc": 1.1275,
             "c": 1,
-            "rust": 0.9919,
-            "zig": 1.0282,
-            "goose": 1.0183,
-            "faun": 1.7024,
-            "blood": 1.0029,
-            "ultra": 1.1171
+            "rust": 0.9841,
+            "zig": 1.0301,
+            "goose": 1.0114,
+            "faun": 1.6635,
+            "blood": 1.0072,
+            "ultra": 1.0994,
+            "kujo": 906.5556
           }
         },
         {
           "name": "binary_search",
           "variant": "optimized",
           "ns": {
-            "dew": 1883680,
-            "dew_cc": 1889548,
-            "c": 1845271,
-            "rust": 1799134,
-            "zig": 1844804,
-            "goose": 2020668,
-            "faun": 2867285,
-            "blood": 6436265,
-            "ultra": 7429310
+            "dew": 1937744,
+            "dew_cc": 1911281,
+            "c": 1844290,
+            "rust": 1814131,
+            "zig": 1857462,
+            "goose": 2013368,
+            "faun": 2785005,
+            "blood": 6415521,
+            "ultra": 7326368,
+            "kujo": 1041950147
           },
           "ratios": {
-            "dew": 1.0208,
-            "dew_cc": 1.024,
+            "dew": 1.0507,
+            "dew_cc": 1.0363,
             "c": 1,
-            "rust": 0.975,
-            "zig": 0.9997,
-            "goose": 1.0951,
-            "faun": 1.5539,
-            "blood": 3.488,
-            "ultra": 4.0261
+            "rust": 0.9836,
+            "zig": 1.0071,
+            "goose": 1.0917,
+            "faun": 1.5101,
+            "blood": 3.4786,
+            "ultra": 3.9725,
+            "kujo": 564.96
           }
         },
         {
           "name": "string_search",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1369780,
-            "dew_cc": 7764832,
-            "c": 2715119,
-            "rust": 3919290,
-            "zig": 2637659,
-            "goose": 2407616,
-            "faun": 5271372,
-            "blood": 3072140,
-            "ultra": 6314418
+            "dew": 1365423,
+            "dew_cc": 7744985,
+            "c": 2712321,
+            "rust": 3900407,
+            "zig": 2638717,
+            "goose": 2409882,
+            "faun": 5270469,
+            "blood": 3063457,
+            "ultra": 6371613,
+            "kujo": 1154758779
           },
           "ratios": {
-            "dew": 0.5045,
-            "dew_cc": 2.8598,
+            "dew": 0.5034,
+            "dew_cc": 2.8555,
             "c": 1,
-            "rust": 1.4435,
-            "zig": 0.9715,
-            "goose": 0.8867,
-            "faun": 1.9415,
-            "blood": 1.1315,
-            "ultra": 2.3257
+            "rust": 1.438,
+            "zig": 0.9729,
+            "goose": 0.8885,
+            "faun": 1.9432,
+            "blood": 1.1295,
+            "ultra": 2.3491,
+            "kujo": 425.7456
           }
         },
         {
           "name": "string_search",
           "variant": "optimized",
           "ns": {
-            "dew": 137695,
-            "dew_cc": 409291,
-            "c": 246256,
-            "rust": 247762,
-            "zig": 247138,
-            "goose": 2058213,
-            "faun": 2494647,
-            "blood": 331374,
-            "ultra": 5918639
+            "dew": 137689,
+            "dew_cc": 406314,
+            "c": 233445,
+            "rust": 260301,
+            "zig": 247497,
+            "goose": 2054735,
+            "faun": 2481762,
+            "blood": 329140,
+            "ultra": 5893891,
+            "kujo": 327474564
           },
           "ratios": {
-            "dew": 0.5592,
-            "dew_cc": 1.6621,
+            "dew": 0.5898,
+            "dew_cc": 1.7405,
             "c": 1,
-            "rust": 1.0061,
-            "zig": 1.0036,
-            "goose": 8.358,
-            "faun": 10.1303,
-            "blood": 1.3456,
-            "ultra": 24.0345
+            "rust": 1.115,
+            "zig": 1.0602,
+            "goose": 8.8018,
+            "faun": 10.631,
+            "blood": 1.4099,
+            "ultra": 25.2475,
+            "kujo": 1402.7911
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 0.5955,
-          "dew_cc": 1.3662,
+          "dew": 0.6022,
+          "dew_cc": 1.3736,
           "c": 1,
-          "rust": 0.7376,
-          "zig": 0.9932,
-          "goose": 1.0513,
-          "faun": 2.2141,
-          "blood": 0.809,
-          "ultra": 2.7734
+          "rust": 0.7474,
+          "zig": 1.004,
+          "goose": 1.0533,
+          "faun": 2.2067,
+          "blood": 0.8132,
+          "ultra": 2.7787,
+          "kujo": 524.0846
         },
         "idiomatic": {
-          "dew": 0.4254,
-          "dew_cc": 1.3657,
+          "dew": 0.4256,
+          "dew_cc": 1.3664,
           "c": 1,
-          "rust": 0.5434,
-          "zig": 0.9833,
-          "goose": 0.5781,
-          "faun": 1.5053,
-          "blood": 0.4117,
-          "ultra": 1.4995
+          "rust": 0.5413,
+          "zig": 0.9839,
+          "goose": 0.5766,
+          "faun": 1.4933,
+          "blood": 0.412,
+          "ultra": 1.4941,
+          "kujo": 284.2698
         },
         "optimized": {
-          "dew": 0.8334,
-          "dew_cc": 1.3666,
+          "dew": 0.8522,
+          "dew_cc": 1.3809,
           "c": 1,
-          "rust": 1.0012,
-          "zig": 1.0032,
-          "goose": 1.9122,
-          "faun": 3.2566,
-          "blood": 1.5899,
-          "ultra": 5.1293
+          "rust": 1.0319,
+          "zig": 1.0244,
+          "goose": 1.924,
+          "faun": 3.2609,
+          "blood": 1.605,
+          "ultra": 5.1676,
+          "kujo": 966.2113
         }
       },
       "buildMs": {
-        "dew": 107.3,
-        "dew_cc": 29,
-        "c": 365.4,
-        "rust": 2117.5,
-        "zig": 1001.2,
-        "goose": 531.5,
-        "faun": 165.9,
-        "blood": 467.4,
-        "ultra": 5
+        "dew": 104.7,
+        "dew_cc": 27.1,
+        "c": 369.8,
+        "rust": 2264.1,
+        "zig": 954.6,
+        "goose": 506.6,
+        "faun": 152.8,
+        "blood": 494,
+        "ultra": 5,
+        "kujo": 29.2
       },
       "binKiB": {
         "dew": 437.2,
@@ -1393,7 +1495,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "goose": 95.8,
         "faun": 64.3,
         "blood": 216.9,
-        "ultra": 51.2
+        "ultra": 51.2,
+        "kujo": 0
       }
     },
     {
@@ -1404,204 +1507,220 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "dijkstra",
           "variant": "idiomatic",
           "ns": {
-            "dew": 773919,
-            "dew_cc": 897888,
-            "c": 487401,
-            "rust": 700984,
-            "zig": 847023,
-            "goose": 825537,
-            "faun": 1118173,
-            "blood": 525873,
-            "ultra": 1514211
+            "dew": 775452,
+            "dew_cc": 896932,
+            "c": 486955,
+            "rust": 696554,
+            "zig": 845596,
+            "goose": 830041,
+            "faun": 1108852,
+            "blood": 526362,
+            "ultra": 1528135,
+            "kujo": 190581613
           },
           "ratios": {
-            "dew": 1.5878,
-            "dew_cc": 1.8422,
+            "dew": 1.5925,
+            "dew_cc": 1.8419,
             "c": 1,
-            "rust": 1.4382,
-            "zig": 1.7378,
-            "goose": 1.6938,
-            "faun": 2.2942,
-            "blood": 1.0789,
-            "ultra": 3.1067
+            "rust": 1.4304,
+            "zig": 1.7365,
+            "goose": 1.7046,
+            "faun": 2.2771,
+            "blood": 1.0809,
+            "ultra": 3.1381,
+            "kujo": 391.3742
           }
         },
         {
           "name": "dijkstra",
           "variant": "optimized",
           "ns": {
-            "dew": 362645,
-            "dew_cc": 416566,
-            "c": 363711,
-            "rust": 360908,
-            "zig": 363988,
-            "goose": 393945,
-            "faun": 929149,
-            "blood": 434240,
-            "ultra": 1051228
+            "dew": 368471,
+            "dew_cc": 413308,
+            "c": 362114,
+            "rust": 362121,
+            "zig": 360233,
+            "goose": 392746,
+            "faun": 924730,
+            "blood": 429213,
+            "ultra": 1041836,
+            "kujo": 80519353
           },
           "ratios": {
-            "dew": 0.9971,
-            "dew_cc": 1.1453,
+            "dew": 1.0176,
+            "dew_cc": 1.1414,
             "c": 1,
-            "rust": 0.9923,
-            "zig": 1.0008,
-            "goose": 1.0831,
-            "faun": 2.5546,
-            "blood": 1.1939,
-            "ultra": 2.8903
+            "rust": 1,
+            "zig": 0.9948,
+            "goose": 1.0846,
+            "faun": 2.5537,
+            "blood": 1.1853,
+            "ultra": 2.8771,
+            "kujo": 222.3591
           }
         },
         {
           "name": "kruskal_mst",
           "variant": "idiomatic",
           "ns": {
-            "dew": 744998,
-            "dew_cc": 2488600,
-            "c": 2382669,
-            "rust": 680637,
-            "zig": 2405522,
-            "goose": 935258,
-            "faun": 4072942,
-            "blood": 2128620,
-            "ultra": 3452301
+            "dew": 764371,
+            "dew_cc": 2494866,
+            "c": 2381291,
+            "rust": 684036,
+            "zig": 2400134,
+            "goose": 934631,
+            "faun": 4056897,
+            "blood": 2180476,
+            "ultra": 3481693,
+            "kujo": 255205666
           },
           "ratios": {
-            "dew": 0.3127,
-            "dew_cc": 1.0445,
+            "dew": 0.321,
+            "dew_cc": 1.0477,
             "c": 1,
-            "rust": 0.2857,
-            "zig": 1.0096,
+            "rust": 0.2873,
+            "zig": 1.0079,
             "goose": 0.3925,
-            "faun": 1.7094,
-            "blood": 0.8934,
-            "ultra": 1.4489
+            "faun": 1.7037,
+            "blood": 0.9157,
+            "ultra": 1.4621,
+            "kujo": 107.1711
           }
         },
         {
           "name": "kruskal_mst",
           "variant": "optimized",
           "ns": {
-            "dew": 219465,
-            "dew_cc": 267815,
-            "c": 197214,
-            "rust": 193853,
-            "zig": 204407,
-            "goose": 217858,
-            "faun": 730454,
-            "blood": 257262,
-            "ultra": 495403
+            "dew": 223772,
+            "dew_cc": 267247,
+            "c": 198835,
+            "rust": 195217,
+            "zig": 205630,
+            "goose": 217073,
+            "faun": 733604,
+            "blood": 251581,
+            "ultra": 490260,
+            "kujo": 148735556
           },
           "ratios": {
-            "dew": 1.1128,
-            "dew_cc": 1.358,
+            "dew": 1.1254,
+            "dew_cc": 1.3441,
             "c": 1,
-            "rust": 0.983,
-            "zig": 1.0365,
-            "goose": 1.1047,
-            "faun": 3.7039,
-            "blood": 1.3045,
-            "ultra": 2.512
+            "rust": 0.9818,
+            "zig": 1.0342,
+            "goose": 1.0917,
+            "faun": 3.6895,
+            "blood": 1.2653,
+            "ultra": 2.4657,
+            "kujo": 748.0351
           }
         },
         {
           "name": "graph_scc_bfs",
           "variant": "idiomatic",
           "ns": {
-            "dew": 564833,
-            "dew_cc": 471090,
-            "c": 263381,
-            "rust": 367526,
-            "zig": 472728,
-            "goose": 398743,
-            "faun": 773042,
-            "blood": 375855,
-            "ultra": 1042748
+            "dew": 569372,
+            "dew_cc": 472331,
+            "c": 270247,
+            "rust": 365475,
+            "zig": 471254,
+            "goose": 399522,
+            "faun": 776048,
+            "blood": 378299,
+            "ultra": 1142225,
+            "kujo": 114214824
           },
           "ratios": {
-            "dew": 2.1445,
-            "dew_cc": 1.7886,
+            "dew": 2.1069,
+            "dew_cc": 1.7478,
             "c": 1,
-            "rust": 1.3954,
-            "zig": 1.7948,
-            "goose": 1.5139,
-            "faun": 2.9351,
-            "blood": 1.427,
-            "ultra": 3.9591
+            "rust": 1.3524,
+            "zig": 1.7438,
+            "goose": 1.4784,
+            "faun": 2.8716,
+            "blood": 1.3998,
+            "ultra": 4.2266,
+            "kujo": 422.6312
           }
         },
         {
           "name": "graph_scc_bfs",
           "variant": "optimized",
           "ns": {
-            "dew": 116583,
-            "dew_cc": 250063,
-            "c": 106242,
-            "rust": 165965,
-            "zig": 98877,
-            "goose": 206110,
-            "faun": 425820,
-            "blood": 142343,
-            "ultra": 475761
+            "dew": 116749,
+            "dew_cc": 250250,
+            "c": 107453,
+            "rust": 142511,
+            "zig": 98851,
+            "goose": 164086,
+            "faun": 422160,
+            "blood": 156939,
+            "ultra": 483765,
+            "kujo": 42591969
           },
           "ratios": {
-            "dew": 1.0973,
-            "dew_cc": 2.3537,
+            "dew": 1.0865,
+            "dew_cc": 2.3289,
             "c": 1,
-            "rust": 1.5621,
-            "zig": 0.9307,
-            "goose": 1.94,
-            "faun": 4.008,
-            "blood": 1.3398,
-            "ultra": 4.4781
+            "rust": 1.3263,
+            "zig": 0.9199,
+            "goose": 1.527,
+            "faun": 3.9288,
+            "blood": 1.4605,
+            "ultra": 4.5021,
+            "kujo": 396.3777
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 1.0442,
-          "dew_cc": 1.5254,
+          "dew": 1.05,
+          "dew_cc": 1.5142,
           "c": 1,
-          "rust": 0.9777,
-          "zig": 1.2036,
-          "goose": 1.1519,
-          "faun": 2.7542,
-          "blood": 1.1921,
-          "ultra": 2.8873
+          "rust": 0.9475,
+          "zig": 1.1934,
+          "goose": 1.1017,
+          "faun": 2.7282,
+          "blood": 1.2032,
+          "ultra": 2.9196,
+          "kujo": 324.5535
         },
         "idiomatic": {
-          "dew": 1.0211,
-          "dew_cc": 1.5098,
+          "dew": 1.025,
+          "dew_cc": 1.4997,
           "c": 1,
-          "rust": 0.8308,
-          "zig": 1.4657,
-          "goose": 1.0022,
-          "faun": 2.2579,
-          "blood": 1.1121,
-          "ultra": 2.612
+          "rust": 0.8222,
+          "zig": 1.4505,
+          "goose": 0.9964,
+          "faun": 2.2334,
+          "blood": 1.1148,
+          "ultra": 2.6867,
+          "kujo": 260.7417
         },
         "optimized": {
-          "dew": 1.0678,
-          "dew_cc": 1.5412,
+          "dew": 1.0756,
+          "dew_cc": 1.5288,
           "c": 1,
-          "rust": 1.1507,
-          "zig": 0.9883,
-          "goose": 1.3241,
-          "faun": 3.3597,
-          "blood": 1.2779,
-          "ultra": 3.1917
+          "rust": 1.092,
+          "zig": 0.9818,
+          "goose": 1.2183,
+          "faun": 3.3327,
+          "blood": 1.2987,
+          "ultra": 3.1728,
+          "kujo": 403.982
         }
       },
       "buildMs": {
-        "dew": 28.2,
-        "dew_cc": 27.7,
-        "c": 221.6,
-        "rust": 2208.4,
-        "zig": 760.5,
-        "goose": 607.9,
-        "faun": 144.8,
-        "blood": 467.6,
-        "ultra": 5.2
+        "dew": 28.6,
+        "dew_cc": 27.6,
+        "c": 205.1,
+        "rust": 2266.3,
+        "zig": 813.1,
+        "goose": 595.6,
+        "faun": 143.7,
+        "blood": 459.4,
+        "ultra": 4.9,
+        "kujo": 25.9
       },
       "binKiB": {
         "dew": 270.1,
@@ -1612,7 +1731,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "goose": 95,
         "faun": 59.4,
         "blood": 172.6,
-        "ultra": 46.3
+        "ultra": 46.3,
+        "kujo": 0
       }
     },
     {
@@ -1623,282 +1743,304 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "hashmap_u64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2564547,
-            "dew_cc": 3182464,
-            "c": 3274010,
-            "rust": 1822788,
-            "zig": 4467732,
-            "goose": 2312347,
-            "faun": 5480406,
-            "blood": 1381756,
-            "ultra": 4135593
+            "dew": 2572279,
+            "dew_cc": 3170581,
+            "c": 3230491,
+            "rust": 1875948,
+            "zig": 4485018,
+            "goose": 2300740,
+            "faun": 5480560,
+            "blood": 1384051,
+            "ultra": 4171669,
+            "kujo": 612364713
           },
           "ratios": {
-            "dew": 0.7833,
-            "dew_cc": 0.972,
+            "dew": 0.7963,
+            "dew_cc": 0.9815,
             "c": 1,
-            "rust": 0.5567,
-            "zig": 1.3646,
-            "goose": 0.7063,
-            "faun": 1.6739,
-            "blood": 0.422,
-            "ultra": 1.2632
+            "rust": 0.5807,
+            "zig": 1.3883,
+            "goose": 0.7122,
+            "faun": 1.6965,
+            "blood": 0.4284,
+            "ultra": 1.2913,
+            "kujo": 189.5578
           }
         },
         {
           "name": "hashmap_u64",
           "variant": "optimized",
           "ns": {
-            "dew": 1103101,
-            "dew_cc": 1243356,
-            "c": 1043613,
-            "rust": 1063792,
-            "zig": 1051191,
-            "goose": 1097823,
-            "faun": 3045542,
-            "blood": 1235967,
-            "ultra": 1632724
+            "dew": 1097555,
+            "dew_cc": 1246773,
+            "c": 1047824,
+            "rust": 1062574,
+            "zig": 1043731,
+            "goose": 1100708,
+            "faun": 3047682,
+            "blood": 1234317,
+            "ultra": 1635085,
+            "kujo": 412200422
           },
           "ratios": {
-            "dew": 1.057,
-            "dew_cc": 1.1914,
+            "dew": 1.0475,
+            "dew_cc": 1.1899,
             "c": 1,
-            "rust": 1.0193,
-            "zig": 1.0073,
-            "goose": 1.0519,
-            "faun": 2.9183,
-            "blood": 1.1843,
-            "ultra": 1.5645
+            "rust": 1.0141,
+            "zig": 0.9961,
+            "goose": 1.0505,
+            "faun": 2.9086,
+            "blood": 1.178,
+            "ultra": 1.5605,
+            "kujo": 393.3871
           }
         },
         {
           "name": "hashmap_str",
           "variant": "idiomatic",
           "ns": {
-            "dew": 443867,
-            "dew_cc": 621880,
-            "c": 368117,
-            "rust": 1674019,
-            "zig": 324584,
-            "goose": 280843,
-            "faun": 2066195,
-            "blood": 454002,
-            "ultra": 1382239
+            "dew": 447556,
+            "dew_cc": 614198,
+            "c": 370028,
+            "rust": 1678454,
+            "zig": 327181,
+            "goose": 280134,
+            "faun": 2076429,
+            "blood": 468418,
+            "ultra": 1384860,
+            "kujo": 731530630
           },
           "ratios": {
-            "dew": 1.2058,
-            "dew_cc": 1.6894,
+            "dew": 1.2095,
+            "dew_cc": 1.6599,
             "c": 1,
-            "rust": 4.5475,
-            "zig": 0.8817,
-            "goose": 0.7629,
-            "faun": 5.6129,
-            "blood": 1.2333,
-            "ultra": 3.7549
+            "rust": 4.536,
+            "zig": 0.8842,
+            "goose": 0.7571,
+            "faun": 5.6115,
+            "blood": 1.2659,
+            "ultra": 3.7426,
+            "kujo": 1976.9602
           }
         },
         {
           "name": "hashmap_str",
           "variant": "optimized",
           "ns": {
-            "dew": 154378,
-            "dew_cc": 168716,
-            "c": 166099,
-            "rust": 156050,
-            "zig": 149562,
-            "goose": 241643,
-            "faun": 340459,
-            "blood": 162293,
-            "ultra": 296482
+            "dew": 152486,
+            "dew_cc": 169056,
+            "c": 166668,
+            "rust": 157267,
+            "zig": 145632,
+            "goose": 242834,
+            "faun": 345189,
+            "blood": 161838,
+            "ultra": 294677,
+            "kujo": 409268151
           },
           "ratios": {
-            "dew": 0.9294,
-            "dew_cc": 1.0158,
+            "dew": 0.9149,
+            "dew_cc": 1.0143,
             "c": 1,
-            "rust": 0.9395,
-            "zig": 0.9004,
-            "goose": 1.4548,
-            "faun": 2.0497,
-            "blood": 0.9771,
-            "ultra": 1.785
+            "rust": 0.9436,
+            "zig": 0.8738,
+            "goose": 1.457,
+            "faun": 2.0711,
+            "blood": 0.971,
+            "ultra": 1.768,
+            "kujo": 2455.5893
           }
         },
         {
           "name": "btree_ordered",
           "variant": "stdlib",
           "ns": {
-            "dew": 3677898,
-            "dew_cc": 4681272,
-            "c": 4181137,
-            "rust": 3588573,
-            "zig": 4323856,
-            "goose": 4123063,
-            "faun": 8568011,
-            "blood": 4741094,
-            "ultra": 6978152
+            "dew": 3757708,
+            "dew_cc": 4657432,
+            "c": 4155318,
+            "rust": 3583427,
+            "zig": 4331430,
+            "goose": 4097269,
+            "faun": 8426475,
+            "blood": 4862363,
+            "ultra": 7194415,
+            "kujo": 1173442777
           },
           "ratios": {
-            "dew": 0.8796,
-            "dew_cc": 1.1196,
+            "dew": 0.9043,
+            "dew_cc": 1.1208,
             "c": 1,
-            "rust": 0.8583,
-            "zig": 1.0341,
-            "goose": 0.9861,
-            "faun": 2.0492,
-            "blood": 1.1339,
-            "ultra": 1.669
+            "rust": 0.8624,
+            "zig": 1.0424,
+            "goose": 0.986,
+            "faun": 2.0279,
+            "blood": 1.1702,
+            "ultra": 1.7314,
+            "kujo": 282.3954
           }
         },
         {
           "name": "bitset_ops",
           "variant": "idiomatic",
           "ns": {
-            "dew": 543140,
-            "dew_cc": 575104,
-            "c": 735496,
-            "rust": 1158413,
-            "zig": 2131103,
-            "goose": 2913763,
-            "faun": 4633609,
-            "blood": 756866,
-            "ultra": 4094456
+            "dew": 542647,
+            "dew_cc": 573543,
+            "c": 735126,
+            "rust": 750215,
+            "zig": 2123330,
+            "goose": 2914124,
+            "faun": 4622991,
+            "blood": 764769,
+            "ultra": 4078788,
+            "kujo": 2323429833
           },
           "ratios": {
-            "dew": 0.7385,
-            "dew_cc": 0.7819,
+            "dew": 0.7382,
+            "dew_cc": 0.7802,
             "c": 1,
-            "rust": 1.575,
-            "zig": 2.8975,
-            "goose": 3.9616,
-            "faun": 6.3,
-            "blood": 1.0291,
-            "ultra": 5.5669
+            "rust": 1.0205,
+            "zig": 2.8884,
+            "goose": 3.9641,
+            "faun": 6.2887,
+            "blood": 1.0403,
+            "ultra": 5.5484,
+            "kujo": 3160.5872
           }
         },
         {
           "name": "bitset_ops",
           "variant": "optimized",
           "ns": {
-            "dew": 455666,
-            "dew_cc": 570174,
-            "c": 563996,
-            "rust": 559938,
-            "zig": 564887,
-            "goose": 467812,
-            "faun": 600642,
-            "blood": 423822,
-            "ultra": 683951
+            "dew": 455289,
+            "dew_cc": 568521,
+            "c": 563962,
+            "rust": 553809,
+            "zig": 564893,
+            "goose": 468847,
+            "faun": 601053,
+            "blood": 422480,
+            "ultra": 680424,
+            "kujo": 356319719
           },
           "ratios": {
-            "dew": 0.8079,
-            "dew_cc": 1.011,
+            "dew": 0.8073,
+            "dew_cc": 1.0081,
             "c": 1,
-            "rust": 0.9928,
-            "zig": 1.0016,
-            "goose": 0.8295,
-            "faun": 1.065,
-            "blood": 0.7515,
-            "ultra": 1.2127
+            "rust": 0.982,
+            "zig": 1.0017,
+            "goose": 0.8313,
+            "faun": 1.0658,
+            "blood": 0.7491,
+            "ultra": 1.2065,
+            "kujo": 631.8151
           }
         },
         {
           "name": "lru_cache",
           "variant": "stdlib",
           "ns": {
-            "dew": 1199724,
-            "dew_cc": 882679,
-            "c": 600205,
-            "rust": 700079,
-            "zig": 2638785,
-            "goose": 909116,
-            "faun": 1001564,
-            "blood": 852740,
-            "ultra": 1214127
+            "dew": 1227202,
+            "dew_cc": 831621,
+            "c": 598718,
+            "rust": 669945,
+            "zig": 2624470,
+            "goose": 918068,
+            "faun": 994818,
+            "blood": 879961,
+            "ultra": 1213985,
+            "kujo": 285700041
           },
           "ratios": {
-            "dew": 1.9989,
-            "dew_cc": 1.4706,
+            "dew": 2.0497,
+            "dew_cc": 1.389,
             "c": 1,
-            "rust": 1.1664,
-            "zig": 4.3965,
-            "goose": 1.5147,
-            "faun": 1.6687,
-            "blood": 1.4207,
-            "ultra": 2.0229
+            "rust": 1.119,
+            "zig": 4.3835,
+            "goose": 1.5334,
+            "faun": 1.6616,
+            "blood": 1.4697,
+            "ultra": 2.0276,
+            "kujo": 477.1863
           }
         },
         {
           "name": "fenwick_tree",
           "variant": "stdlib",
           "ns": {
-            "dew": 2805031,
-            "dew_cc": 2544608,
-            "c": 3722038,
-            "rust": 2735185,
-            "zig": 3710623,
-            "goose": 3666594,
-            "faun": 2879586,
-            "blood": 2883476,
-            "ultra": 2852337
+            "dew": 2779283,
+            "dew_cc": 2517541,
+            "c": 3625570,
+            "rust": 2682729,
+            "zig": 3699108,
+            "goose": 3658932,
+            "faun": 2837457,
+            "blood": 2945553,
+            "ultra": 2874742,
+            "kujo": 985915091
           },
           "ratios": {
-            "dew": 0.7536,
-            "dew_cc": 0.6837,
+            "dew": 0.7666,
+            "dew_cc": 0.6944,
             "c": 1,
-            "rust": 0.7349,
-            "zig": 0.9969,
-            "goose": 0.9851,
-            "faun": 0.7737,
-            "blood": 0.7747,
-            "ultra": 0.7663
+            "rust": 0.7399,
+            "zig": 1.0203,
+            "goose": 1.0092,
+            "faun": 0.7826,
+            "blood": 0.8124,
+            "ultra": 0.7929,
+            "kujo": 271.9338
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 0.9662,
-          "dew_cc": 1.0654,
+          "dew": 0.973,
+          "dew_cc": 1.0588,
           "c": 1,
-          "rust": 1.1207,
-          "zig": 1.3445,
-          "goose": 1.1661,
-          "faun": 2.1539,
-          "blood": 0.9415,
-          "ultra": 1.831
+          "rust": 1.0677,
+          "zig": 1.3451,
+          "goose": 1.1713,
+          "faun": 2.1577,
+          "blood": 0.9573,
+          "ultra": 1.8456,
+          "kujo": 668.016
         },
         "idiomatic": {
-          "dew": 0.987,
-          "dew_cc": 1.0633,
+          "dew": 1.0017,
+          "dew_cc": 1.0544,
           "c": 1,
-          "rust": 1.1965,
-          "zig": 1.5841,
-          "goose": 1.2102,
-          "faun": 2.3217,
-          "blood": 0.9351,
-          "ultra": 2.0219
+          "rust": 1.1148,
+          "zig": 1.596,
+          "goose": 1.2178,
+          "faun": 2.3248,
+          "blood": 0.9611,
+          "ultra": 2.0519,
+          "kujo": 592.8152
         },
         "optimized": {
-          "dew": 0.9259,
-          "dew_cc": 1.0696,
+          "dew": 0.918,
+          "dew_cc": 1.0676,
           "c": 1,
-          "rust": 0.9833,
-          "zig": 0.9685,
-          "goose": 1.0828,
-          "faun": 1.8538,
-          "blood": 0.9545,
-          "ultra": 1.5017
+          "rust": 0.9795,
+          "zig": 0.9553,
+          "goose": 1.0836,
+          "faun": 1.8586,
+          "blood": 0.9498,
+          "ultra": 1.4931,
+          "kujo": 848.2463
         }
       },
       "buildMs": {
-        "dew": 21.9,
-        "dew_cc": 33.4,
-        "c": 431.5,
-        "rust": 2346.9,
-        "zig": 981.5,
-        "goose": 655.7,
-        "faun": 224.5,
-        "blood": 490.1,
-        "ultra": 7
+        "dew": 21.6,
+        "dew_cc": 33.6,
+        "c": 419.9,
+        "rust": 2581.5,
+        "zig": 990.2,
+        "goose": 669.7,
+        "faun": 222.4,
+        "blood": 449.9,
+        "ultra": 6.2,
+        "kujo": 28.4
       },
       "binKiB": {
         "dew": 234.1,
@@ -1909,7 +2051,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "goose": 99.5,
         "faun": 106.5,
         "blood": 193.5,
-        "ultra": 63.6
+        "ultra": 63.6,
+        "kujo": 0
       }
     },
     {
@@ -1920,256 +2063,276 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "lu_solve",
           "variant": "idiomatic",
           "ns": {
-            "dew": 154862,
-            "dew_cc": 166059,
-            "c": 107049,
-            "rust": 351860,
-            "zig": 230491,
-            "goose": 184617,
-            "faun": 401375,
-            "blood": 102406,
-            "ultra": 26033563
+            "dew": 154032,
+            "dew_cc": 165583,
+            "c": 110463,
+            "rust": 351662,
+            "zig": 230944,
+            "goose": 184472,
+            "faun": 400232,
+            "blood": 102537,
+            "ultra": 26008305,
+            "kujo": 188304904
           },
           "ratios": {
-            "dew": 1.4466,
-            "dew_cc": 1.5512,
+            "dew": 1.3944,
+            "dew_cc": 1.499,
             "c": 1,
-            "rust": 3.2869,
-            "zig": 2.1531,
-            "goose": 1.7246,
-            "faun": 3.7495,
-            "blood": 0.9566,
-            "ultra": 243.193
+            "rust": 3.1835,
+            "zig": 2.0907,
+            "goose": 1.67,
+            "faun": 3.6232,
+            "blood": 0.9282,
+            "ultra": 235.4481,
+            "kujo": 1704.6876
           }
         },
         {
           "name": "lu_solve",
           "variant": "optimized",
           "ns": {
-            "dew": 94006,
-            "dew_cc": 97251,
-            "c": 85741,
-            "rust": 79174,
-            "zig": 69065,
-            "goose": 174326,
-            "faun": 297615,
-            "blood": 83604,
-            "ultra": 23841572
+            "dew": 93384,
+            "dew_cc": 97547,
+            "c": 85864,
+            "rust": 79039,
+            "zig": 68982,
+            "goose": 173656,
+            "faun": 294937,
+            "blood": 84865,
+            "ultra": 23781581,
+            "kujo": 141162133
           },
           "ratios": {
-            "dew": 1.0964,
-            "dew_cc": 1.1342,
+            "dew": 1.0876,
+            "dew_cc": 1.1361,
             "c": 1,
-            "rust": 0.9234,
-            "zig": 0.8055,
-            "goose": 2.0332,
-            "faun": 3.4711,
-            "blood": 0.9751,
-            "ultra": 278.065
+            "rust": 0.9205,
+            "zig": 0.8034,
+            "goose": 2.0225,
+            "faun": 3.4349,
+            "blood": 0.9884,
+            "ultra": 276.968,
+            "kujo": 1644.02
           }
         },
         {
           "name": "conv2d_blur",
           "variant": "idiomatic",
           "ns": {
-            "dew": 172680,
-            "dew_cc": 177404,
-            "c": 259768,
-            "rust": 263488,
-            "zig": 841937,
-            "goose": 554898,
-            "faun": 2018268,
-            "blood": 160064,
-            "ultra": 4484078
+            "dew": 171755,
+            "dew_cc": 178567,
+            "c": 261017,
+            "rust": 264163,
+            "zig": 844473,
+            "goose": 557147,
+            "faun": 1997045,
+            "blood": 154177,
+            "ultra": 3001187,
+            "kujo": 1124514036
           },
           "ratios": {
-            "dew": 0.6647,
-            "dew_cc": 0.6829,
+            "dew": 0.658,
+            "dew_cc": 0.6841,
             "c": 1,
-            "rust": 1.0143,
-            "zig": 3.2411,
-            "goose": 2.1361,
-            "faun": 7.7695,
-            "blood": 0.6162,
-            "ultra": 17.2619
+            "rust": 1.0121,
+            "zig": 3.2353,
+            "goose": 2.1345,
+            "faun": 7.651,
+            "blood": 0.5907,
+            "ultra": 11.4981,
+            "kujo": 4308.2023
           }
         },
         {
           "name": "conv2d_blur",
           "variant": "optimized",
           "ns": {
-            "dew": 94967,
-            "dew_cc": 131633,
-            "c": 112702,
-            "rust": 111365,
-            "zig": 112348,
-            "goose": 123577,
-            "faun": 427857,
-            "blood": 147758,
-            "ultra": 1916650
+            "dew": 95368,
+            "dew_cc": 133080,
+            "c": 112895,
+            "rust": 103955,
+            "zig": 109038,
+            "goose": 124517,
+            "faun": 421375,
+            "blood": 148298,
+            "ultra": 1905854,
+            "kujo": 550669732
           },
           "ratios": {
-            "dew": 0.8426,
-            "dew_cc": 1.168,
+            "dew": 0.8447,
+            "dew_cc": 1.1788,
             "c": 1,
-            "rust": 0.9881,
-            "zig": 0.9969,
-            "goose": 1.0965,
-            "faun": 3.7964,
-            "blood": 1.3111,
-            "ultra": 17.0064
+            "rust": 0.9208,
+            "zig": 0.9658,
+            "goose": 1.1029,
+            "faun": 3.7325,
+            "blood": 1.3136,
+            "ultra": 16.8817,
+            "kujo": 4877.7159
           }
         },
         {
           "name": "prefix_hist",
           "variant": "idiomatic",
           "ns": {
-            "dew": 97655,
-            "dew_cc": 181150,
-            "c": 123016,
-            "rust": 137397,
-            "zig": 696615,
-            "goose": 136955,
-            "faun": 792919,
-            "blood": 135776,
-            "ultra": 1062458
+            "dew": 98290,
+            "dew_cc": 176986,
+            "c": 123579,
+            "rust": 138159,
+            "zig": 710964,
+            "goose": 138274,
+            "faun": 783341,
+            "blood": 136894,
+            "ultra": 1059898,
+            "kujo": 283186185
           },
           "ratios": {
-            "dew": 0.7938,
-            "dew_cc": 1.4726,
+            "dew": 0.7954,
+            "dew_cc": 1.4322,
             "c": 1,
-            "rust": 1.1169,
-            "zig": 5.6628,
-            "goose": 1.1133,
-            "faun": 6.4457,
-            "blood": 1.1037,
-            "ultra": 8.6367
+            "rust": 1.118,
+            "zig": 5.7531,
+            "goose": 1.1189,
+            "faun": 6.3388,
+            "blood": 1.1077,
+            "ultra": 8.5767,
+            "kujo": 2291.5397
           }
         },
         {
           "name": "prefix_hist",
           "variant": "optimized",
           "ns": {
-            "dew": 119877,
-            "dew_cc": 126991,
-            "c": 94072,
-            "rust": 94791,
-            "zig": 102604,
-            "goose": 89361,
-            "faun": 240407,
-            "blood": 128630,
-            "ultra": 332833
+            "dew": 118580,
+            "dew_cc": 126520,
+            "c": 93989,
+            "rust": 96084,
+            "zig": 102826,
+            "goose": 88732,
+            "faun": 243753,
+            "blood": 128683,
+            "ultra": 336389,
+            "kujo": 139881536
           },
           "ratios": {
-            "dew": 1.2743,
-            "dew_cc": 1.3499,
+            "dew": 1.2616,
+            "dew_cc": 1.3461,
             "c": 1,
-            "rust": 1.0076,
-            "zig": 1.0907,
-            "goose": 0.9499,
-            "faun": 2.5556,
-            "blood": 1.3674,
-            "ultra": 3.5381
+            "rust": 1.0223,
+            "zig": 1.094,
+            "goose": 0.9441,
+            "faun": 2.5934,
+            "blood": 1.3691,
+            "ultra": 3.579,
+            "kujo": 1488.2756
           }
         },
         {
           "name": "monte_carlo_pi",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1213340,
-            "dew_cc": 4275134,
-            "c": 3791658,
-            "rust": 3159880,
-            "zig": 3136789,
-            "goose": 3660626,
-            "faun": 8993742,
-            "blood": 3158711,
-            "ultra": 179819672
+            "dew": 1206267,
+            "dew_cc": 4272569,
+            "c": 3783223,
+            "rust": 3144940,
+            "zig": 3147480,
+            "goose": 3684120,
+            "faun": 8975757,
+            "blood": 3153526,
+            "ultra": 178671291,
+            "kujo": 7169896578
           },
           "ratios": {
-            "dew": 0.32,
-            "dew_cc": 1.1275,
+            "dew": 0.3188,
+            "dew_cc": 1.1293,
             "c": 1,
-            "rust": 0.8334,
-            "zig": 0.8273,
-            "goose": 0.9654,
-            "faun": 2.372,
-            "blood": 0.8331,
-            "ultra": 47.4251
+            "rust": 0.8313,
+            "zig": 0.832,
+            "goose": 0.9738,
+            "faun": 2.3725,
+            "blood": 0.8336,
+            "ultra": 47.2273,
+            "kujo": 1895.1821
           }
         },
         {
           "name": "monte_carlo_pi",
           "variant": "optimized",
           "ns": {
-            "dew": 1047348,
-            "dew_cc": 1562442,
-            "c": 1331278,
-            "rust": 1336121,
-            "zig": 1336320,
-            "goose": 2420295,
-            "faun": 2741575,
-            "blood": 1207293,
-            "ultra": 6009380
+            "dew": 1047340,
+            "dew_cc": 1560525,
+            "c": 1333681,
+            "rust": 1329873,
+            "zig": 1333725,
+            "goose": 2420341,
+            "faun": 2739772,
+            "blood": 1204517,
+            "ultra": 6003867,
+            "kujo": 7524906770
           },
           "ratios": {
-            "dew": 0.7867,
-            "dew_cc": 1.1736,
+            "dew": 0.7853,
+            "dew_cc": 1.1701,
             "c": 1,
-            "rust": 1.0036,
-            "zig": 1.0038,
-            "goose": 1.818,
-            "faun": 2.0594,
-            "blood": 0.9069,
-            "ultra": 4.514
+            "rust": 0.9971,
+            "zig": 1,
+            "goose": 1.8148,
+            "faun": 2.0543,
+            "blood": 0.9032,
+            "ultra": 4.5017,
+            "kujo": 5642.2089
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 0.8304,
-          "dew_cc": 1.1773,
+          "dew": 0.8236,
+          "dew_cc": 1.1695,
           "c": 1,
-          "rust": 1.1405,
-          "zig": 1.5217,
-          "goose": 1.4057,
-          "faun": 3.6411,
-          "blood": 0.9812,
-          "ultra": 24.5011
+          "rust": 1.1262,
+          "zig": 1.5132,
+          "goose": 1.401,
+          "faun": 3.6042,
+          "blood": 0.9744,
+          "ultra": 23.1541,
+          "kujo": 2609.1372
         },
         "idiomatic": {
-          "dew": 0.703,
-          "dew_cc": 1.1516,
+          "dew": 0.6945,
+          "dew_cc": 1.1348,
           "c": 1,
-          "rust": 1.3273,
-          "zig": 2.3912,
-          "goose": 1.4106,
-          "faun": 4.594,
-          "blood": 0.858,
-          "ultra": 36.2117
+          "rust": 1.3155,
+          "zig": 2.3854,
+          "goose": 1.4038,
+          "faun": 4.5186,
+          "blood": 0.8435,
+          "ultra": 32.36,
+          "kujo": 2376.4562
         },
         "optimized": {
-          "dew": 0.981,
-          "dew_cc": 1.2036,
+          "dew": 0.9767,
+          "dew_cc": 1.2051,
           "c": 1,
-          "rust": 0.9801,
-          "zig": 0.9683,
-          "goose": 1.4008,
-          "faun": 2.8858,
-          "blood": 1.1221,
-          "ultra": 16.5776
+          "rust": 0.9641,
+          "zig": 0.9599,
+          "goose": 1.3982,
+          "faun": 2.8748,
+          "blood": 1.1257,
+          "ultra": 16.5671,
+          "kujo": 2864.6003
         }
       },
       "buildMs": {
-        "dew": 16.9,
-        "dew_cc": 27.7,
-        "c": 378.7,
-        "rust": 2224,
-        "zig": 712.7,
-        "goose": 450.4,
-        "faun": 198.4,
-        "blood": 463.8,
-        "ultra": 12.1
+        "dew": 16.1,
+        "dew_cc": 28.6,
+        "c": 372,
+        "rust": 2169.1,
+        "zig": 722.3,
+        "goose": 441.6,
+        "faun": 196.9,
+        "blood": 441.4,
+        "ultra": 11.9,
+        "kujo": 22.9
       },
       "binKiB": {
         "dew": 202.1,
@@ -2180,7 +2343,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "goose": 95.3,
         "faun": 49.9,
         "blood": 157.8,
-        "ultra": 83.4
+        "ultra": 83.4,
+        "kujo": 0
       }
     },
     {
@@ -2191,256 +2355,276 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "crc32",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1767984,
-            "dew_cc": 1778635,
-            "c": 1760529,
-            "rust": 1758187,
-            "zig": 1758176,
-            "goose": 1758981,
-            "faun": 1988507,
-            "blood": 1768058,
-            "ultra": 2009365
+            "dew": 1760548,
+            "dew_cc": 1777368,
+            "c": 1759028,
+            "rust": 1758965,
+            "zig": 1760246,
+            "goose": 1758146,
+            "faun": 2037129,
+            "blood": 1769702,
+            "ultra": 2035847,
+            "kujo": 1167865377
           },
           "ratios": {
-            "dew": 1.0042,
-            "dew_cc": 1.0103,
+            "dew": 1.0009,
+            "dew_cc": 1.0104,
             "c": 1,
-            "rust": 0.9987,
-            "zig": 0.9987,
-            "goose": 0.9991,
-            "faun": 1.1295,
-            "blood": 1.0043,
-            "ultra": 1.1413
+            "rust": 1,
+            "zig": 1.0007,
+            "goose": 0.9995,
+            "faun": 1.1581,
+            "blood": 1.0061,
+            "ultra": 1.1574,
+            "kujo": 663.9265
           }
         },
         {
           "name": "crc32",
           "variant": "optimized",
           "ns": {
-            "dew": 322789,
-            "dew_cc": 363124,
-            "c": 317799,
-            "rust": 492479,
-            "zig": 312351,
-            "goose": 289825,
-            "faun": 413598,
-            "blood": 327262,
-            "ultra": 625474
+            "dew": 322748,
+            "dew_cc": 361779,
+            "c": 318636,
+            "rust": 492268,
+            "zig": 310697,
+            "goose": 289749,
+            "faun": 422869,
+            "blood": 326540,
+            "ultra": 628075,
+            "kujo": 554769977
           },
           "ratios": {
-            "dew": 1.0157,
-            "dew_cc": 1.1426,
+            "dew": 1.0129,
+            "dew_cc": 1.1354,
             "c": 1,
-            "rust": 1.5497,
-            "zig": 0.9829,
-            "goose": 0.912,
-            "faun": 1.3014,
-            "blood": 1.0298,
-            "ultra": 1.9681
+            "rust": 1.5449,
+            "zig": 0.9751,
+            "goose": 0.9093,
+            "faun": 1.3271,
+            "blood": 1.0248,
+            "ultra": 1.9711,
+            "kujo": 1741.0775
           }
         },
         {
           "name": "xxhash64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 56305,
-            "dew_cc": 57126,
-            "c": 56386,
-            "rust": 228626,
-            "zig": 56367,
-            "goose": 196600,
-            "faun": 396272,
-            "blood": 235701,
-            "ultra": 649108
+            "dew": 56283,
+            "dew_cc": 59154,
+            "c": 56154,
+            "rust": 228357,
+            "zig": 56274,
+            "goose": 196572,
+            "faun": 399601,
+            "blood": 235517,
+            "ultra": 650461,
+            "kujo": 1340187556
           },
           "ratios": {
-            "dew": 0.9986,
-            "dew_cc": 1.0131,
+            "dew": 1.0023,
+            "dew_cc": 1.0534,
             "c": 1,
-            "rust": 4.0547,
-            "zig": 0.9997,
-            "goose": 3.4867,
-            "faun": 7.0278,
-            "blood": 4.1801,
-            "ultra": 11.5119
+            "rust": 4.0666,
+            "zig": 1.0021,
+            "goose": 3.5006,
+            "faun": 7.1162,
+            "blood": 4.1941,
+            "ultra": 11.5835,
+            "kujo": 23866.2883
           }
         },
         {
           "name": "xxhash64",
           "variant": "optimized",
           "ns": {
-            "dew": 56728,
-            "dew_cc": 57014,
-            "c": 56285,
-            "rust": 56698,
-            "zig": 56412,
-            "goose": 185705,
-            "faun": 95039,
-            "blood": 71981,
-            "ultra": 108687
+            "dew": 56519,
+            "dew_cc": 57144,
+            "c": 56127,
+            "rust": 56244,
+            "zig": 56241,
+            "goose": 184455,
+            "faun": 96467,
+            "blood": 72157,
+            "ultra": 108833,
+            "kujo": 692796185
           },
           "ratios": {
-            "dew": 1.0079,
-            "dew_cc": 1.013,
+            "dew": 1.007,
+            "dew_cc": 1.0181,
             "c": 1,
-            "rust": 1.0073,
-            "zig": 1.0023,
-            "goose": 3.2994,
-            "faun": 1.6885,
-            "blood": 1.2789,
-            "ultra": 1.931
+            "rust": 1.0021,
+            "zig": 1.002,
+            "goose": 3.2864,
+            "faun": 1.7187,
+            "blood": 1.2856,
+            "ultra": 1.939,
+            "kujo": 12343.3675
           }
         },
         {
           "name": "varint_codec",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1257646,
-            "dew_cc": 1202041,
-            "c": 1078255,
-            "rust": 1223969,
-            "zig": 1116634,
-            "goose": 1250853,
-            "faun": 1883919,
-            "blood": 1255455,
-            "ultra": 1484227
+            "dew": 1258013,
+            "dew_cc": 1198685,
+            "c": 1080335,
+            "rust": 1219472,
+            "zig": 1116919,
+            "goose": 1250461,
+            "faun": 1924483,
+            "blood": 1255870,
+            "ultra": 1498537,
+            "kujo": 860947556
           },
           "ratios": {
-            "dew": 1.1664,
-            "dew_cc": 1.1148,
+            "dew": 1.1645,
+            "dew_cc": 1.1095,
             "c": 1,
-            "rust": 1.1351,
-            "zig": 1.0356,
-            "goose": 1.1601,
-            "faun": 1.7472,
-            "blood": 1.1643,
-            "ultra": 1.3765
+            "rust": 1.1288,
+            "zig": 1.0339,
+            "goose": 1.1575,
+            "faun": 1.7814,
+            "blood": 1.1625,
+            "ultra": 1.3871,
+            "kujo": 796.9265
           }
         },
         {
           "name": "varint_codec",
           "variant": "optimized",
           "ns": {
-            "dew": 895929,
-            "dew_cc": 818731,
-            "c": 843534,
-            "rust": 853353,
-            "zig": 855774,
-            "goose": 755455,
-            "faun": 1492889,
-            "blood": 865442,
-            "ultra": 1362919
+            "dew": 896214,
+            "dew_cc": 818796,
+            "c": 842829,
+            "rust": 854128,
+            "zig": 856827,
+            "goose": 756325,
+            "faun": 1563635,
+            "blood": 862746,
+            "ultra": 1363573,
+            "kujo": 468022489
           },
           "ratios": {
-            "dew": 1.0621,
-            "dew_cc": 0.9706,
+            "dew": 1.0633,
+            "dew_cc": 0.9715,
             "c": 1,
-            "rust": 1.0116,
-            "zig": 1.0145,
-            "goose": 0.8956,
-            "faun": 1.7698,
-            "blood": 1.026,
-            "ultra": 1.6157
+            "rust": 1.0134,
+            "zig": 1.0166,
+            "goose": 0.8974,
+            "faun": 1.8552,
+            "blood": 1.0236,
+            "ultra": 1.6179,
+            "kujo": 555.2995
           }
         },
         {
           "name": "utf8_count",
           "variant": "idiomatic",
           "ns": {
-            "dew": 153022,
-            "dew_cc": 147958,
-            "c": 158202,
-            "rust": 183939,
-            "zig": 179257,
-            "goose": 127769,
-            "faun": 454407,
-            "blood": 179013,
-            "ultra": 335600
+            "dew": 153120,
+            "dew_cc": 147557,
+            "c": 158413,
+            "rust": 184254,
+            "zig": 179157,
+            "goose": 128505,
+            "faun": 459728,
+            "blood": 178849,
+            "ultra": 336602,
+            "kujo": 138745321
           },
           "ratios": {
-            "dew": 0.9673,
-            "dew_cc": 0.9352,
+            "dew": 0.9666,
+            "dew_cc": 0.9315,
             "c": 1,
-            "rust": 1.1627,
-            "zig": 1.1331,
-            "goose": 0.8076,
-            "faun": 2.8723,
-            "blood": 1.1315,
-            "ultra": 2.1213
+            "rust": 1.1631,
+            "zig": 1.1309,
+            "goose": 0.8112,
+            "faun": 2.9021,
+            "blood": 1.129,
+            "ultra": 2.1248,
+            "kujo": 875.8455
           }
         },
         {
           "name": "utf8_count",
           "variant": "optimized",
           "ns": {
-            "dew": 25084,
-            "dew_cc": 27012,
-            "c": 23182,
-            "rust": 22289,
-            "zig": 22843,
-            "goose": 49339,
-            "faun": 110244,
-            "blood": 26411,
-            "ultra": 204717
+            "dew": 25116,
+            "dew_cc": 27054,
+            "c": 23139,
+            "rust": 22255,
+            "zig": 22825,
+            "goose": 50535,
+            "faun": 195379,
+            "blood": 26367,
+            "ultra": 204857,
+            "kujo": 96513598
           },
           "ratios": {
-            "dew": 1.082,
-            "dew_cc": 1.1652,
+            "dew": 1.0854,
+            "dew_cc": 1.1692,
             "c": 1,
-            "rust": 0.9615,
-            "zig": 0.9854,
-            "goose": 2.1283,
-            "faun": 4.7556,
-            "blood": 1.1393,
-            "ultra": 8.8309
+            "rust": 0.9618,
+            "zig": 0.9864,
+            "goose": 2.184,
+            "faun": 8.4437,
+            "blood": 1.1395,
+            "ultra": 8.8533,
+            "kujo": 4171.0358
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 1.0364,
-          "dew_cc": 1.0427,
+          "dew": 1.0362,
+          "dew_cc": 1.047,
           "c": 1,
-          "rust": 1.2991,
-          "zig": 1.018,
-          "goose": 1.4422,
-          "faun": 2.2825,
-          "blood": 1.307,
-          "ultra": 2.5988
+          "rust": 1.298,
+          "zig": 1.0175,
+          "goose": 1.4472,
+          "faun": 2.4993,
+          "blood": 1.3069,
+          "ultra": 2.6115,
+          "kujo": 2200.8817
         },
         "idiomatic": {
-          "dew": 1.0313,
-          "dew_cc": 1.0164,
+          "dew": 1.0308,
+          "dew_cc": 1.0241,
           "c": 1,
-          "rust": 1.5205,
-          "zig": 1.0404,
-          "goose": 1.3441,
-          "faun": 2.5123,
-          "blood": 1.5335,
-          "ultra": 2.4888
+          "rust": 1.5201,
+          "zig": 1.0406,
+          "goose": 1.3463,
+          "faun": 2.5549,
+          "blood": 1.5341,
+          "ultra": 2.5072,
+          "kujo": 1823.6339
         },
         "optimized": {
-          "dew": 1.0415,
-          "dew_cc": 1.0696,
+          "dew": 1.0416,
+          "dew_cc": 1.0705,
           "c": 1,
-          "rust": 1.11,
-          "zig": 0.9962,
-          "goose": 1.5475,
-          "faun": 2.0738,
-          "blood": 1.1139,
-          "ultra": 2.7136
+          "rust": 1.1083,
+          "zig": 0.9949,
+          "goose": 1.5557,
+          "faun": 2.4449,
+          "blood": 1.1134,
+          "ultra": 2.7201,
+          "kujo": 2656.1692
         }
       },
       "buildMs": {
-        "dew": 13.8,
-        "dew_cc": 27.3,
-        "c": 331,
-        "rust": 2088.2,
-        "zig": 601,
-        "goose": 385.1,
-        "faun": 147.5,
-        "blood": 420,
-        "ultra": 5.9
+        "dew": 14.1,
+        "dew_cc": 27.1,
+        "c": 337.8,
+        "rust": 2162.5,
+        "zig": 575.6,
+        "goose": 403.1,
+        "faun": 146,
+        "blood": 419.6,
+        "ultra": 5.2,
+        "kujo": 27.6
       },
       "binKiB": {
         "dew": 186.1,
@@ -2451,7 +2635,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "goose": 87.1,
         "faun": 45.5,
         "blood": 150,
-        "ultra": 47.2
+        "ultra": 47.2,
+        "kujo": 0
       }
     },
     {
@@ -2462,256 +2647,276 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "knapsack_dp",
           "variant": "idiomatic",
           "ns": {
-            "dew": 51607,
-            "dew_cc": 49346,
-            "c": 280343,
-            "rust": 293848,
-            "zig": 310376,
-            "goose": 264603,
-            "faun": 781704,
-            "blood": 354343,
-            "ultra": 629697
+            "dew": 51626,
+            "dew_cc": 49777,
+            "c": 280641,
+            "rust": 293619,
+            "zig": 309470,
+            "goose": 255166,
+            "faun": 782768,
+            "blood": 352915,
+            "ultra": 630934,
+            "kujo": 169778288
           },
           "ratios": {
-            "dew": 0.1841,
-            "dew_cc": 0.176,
+            "dew": 0.184,
+            "dew_cc": 0.1774,
             "c": 1,
-            "rust": 1.0482,
-            "zig": 1.1071,
-            "goose": 0.9439,
-            "faun": 2.7884,
-            "blood": 1.264,
-            "ultra": 2.2462
+            "rust": 1.0462,
+            "zig": 1.1027,
+            "goose": 0.9092,
+            "faun": 2.7892,
+            "blood": 1.2575,
+            "ultra": 2.2482,
+            "kujo": 604.9661
           }
         },
         {
           "name": "knapsack_dp",
           "variant": "optimized",
           "ns": {
-            "dew": 44342,
-            "dew_cc": 41353,
-            "c": 40638,
-            "rust": 42583,
-            "zig": 40621,
-            "goose": 149417,
-            "faun": 533411,
-            "blood": 52819,
-            "ultra": 451541
+            "dew": 44351,
+            "dew_cc": 41344,
+            "c": 40556,
+            "rust": 42267,
+            "zig": 40630,
+            "goose": 150708,
+            "faun": 532674,
+            "blood": 52714,
+            "ultra": 450550,
+            "kujo": 174267715
           },
           "ratios": {
-            "dew": 1.0911,
-            "dew_cc": 1.0176,
+            "dew": 1.0936,
+            "dew_cc": 1.0194,
             "c": 1,
-            "rust": 1.0479,
-            "zig": 0.9996,
-            "goose": 3.6768,
-            "faun": 13.1259,
-            "blood": 1.2997,
-            "ultra": 11.1113
+            "rust": 1.0422,
+            "zig": 1.0018,
+            "goose": 3.716,
+            "faun": 13.1343,
+            "blood": 1.2998,
+            "ultra": 11.1093,
+            "kujo": 4296.9651
           }
         },
         {
           "name": "edit_distance",
           "variant": "idiomatic",
           "ns": {
-            "dew": 297358,
-            "dew_cc": 286310,
-            "c": 550357,
-            "rust": 567874,
-            "zig": 517068,
-            "goose": 263193,
-            "faun": 430968,
-            "blood": 587511,
-            "ultra": 1159745
+            "dew": 288323,
+            "dew_cc": 285968,
+            "c": 550308,
+            "rust": 540738,
+            "zig": 517271,
+            "goose": 262367,
+            "faun": 430308,
+            "blood": 588653,
+            "ultra": 1159633,
+            "kujo": 237800034
           },
           "ratios": {
-            "dew": 0.5403,
-            "dew_cc": 0.5202,
+            "dew": 0.5239,
+            "dew_cc": 0.5197,
             "c": 1,
-            "rust": 1.0318,
-            "zig": 0.9395,
-            "goose": 0.4782,
-            "faun": 0.7831,
-            "blood": 1.0675,
-            "ultra": 2.1073
+            "rust": 0.9826,
+            "zig": 0.94,
+            "goose": 0.4768,
+            "faun": 0.7819,
+            "blood": 1.0697,
+            "ultra": 2.1072,
+            "kujo": 432.1217
           }
         },
         {
           "name": "edit_distance",
           "variant": "optimized",
           "ns": {
-            "dew": 13206,
-            "dew_cc": 13230,
-            "c": 12238,
-            "rust": 12033,
-            "zig": 12597,
-            "goose": 12415,
-            "faun": 15468,
-            "blood": 12310,
-            "ultra": 18166
+            "dew": 13729,
+            "dew_cc": 13204,
+            "c": 12062,
+            "rust": 11808,
+            "zig": 12264,
+            "goose": 12149,
+            "faun": 15461,
+            "blood": 12311,
+            "ultra": 18052,
+            "kujo": 29495137
           },
           "ratios": {
-            "dew": 1.0791,
-            "dew_cc": 1.0811,
+            "dew": 1.1382,
+            "dew_cc": 1.0947,
             "c": 1,
-            "rust": 0.9832,
-            "zig": 1.0293,
-            "goose": 1.0145,
-            "faun": 1.2639,
-            "blood": 1.0059,
-            "ultra": 1.4844
+            "rust": 0.9789,
+            "zig": 1.0167,
+            "goose": 1.0072,
+            "faun": 1.2818,
+            "blood": 1.0206,
+            "ultra": 1.4966,
+            "kujo": 2445.2941
           }
         },
         {
           "name": "nqueens_bt",
           "variant": "idiomatic",
           "ns": {
-            "dew": 35426966,
-            "dew_cc": 36259321,
-            "c": 27133901,
-            "rust": 28649069,
-            "zig": 27762002,
-            "goose": 28008795,
-            "faun": 41483685,
-            "blood": 27556706,
-            "ultra": 40492341
+            "dew": 35188308,
+            "dew_cc": 36152109,
+            "c": 27181511,
+            "rust": 28722958,
+            "zig": 27732567,
+            "goose": 27945206,
+            "faun": 41478658,
+            "blood": 27556256,
+            "ultra": 40522039,
+            "kujo": 6942706121
           },
           "ratios": {
-            "dew": 1.3056,
-            "dew_cc": 1.3363,
+            "dew": 1.2946,
+            "dew_cc": 1.33,
             "c": 1,
-            "rust": 1.0558,
-            "zig": 1.0231,
-            "goose": 1.0322,
-            "faun": 1.5289,
-            "blood": 1.0156,
-            "ultra": 1.4923
+            "rust": 1.0567,
+            "zig": 1.0203,
+            "goose": 1.0281,
+            "faun": 1.526,
+            "blood": 1.0138,
+            "ultra": 1.4908,
+            "kujo": 255.4202
           }
         },
         {
           "name": "nqueens_bt",
           "variant": "optimized",
           "ns": {
-            "dew": 2043823,
-            "dew_cc": 2070117,
-            "c": 1708300,
-            "rust": 1716150,
-            "zig": 1894321,
-            "goose": 1617542,
-            "faun": 1834237,
-            "blood": 1822466,
-            "ultra": 2542186
+            "dew": 2054379,
+            "dew_cc": 2073654,
+            "c": 1711032,
+            "rust": 1713190,
+            "zig": 1895200,
+            "goose": 1614181,
+            "faun": 1832155,
+            "blood": 1822864,
+            "ultra": 2540866,
+            "kujo": 1327803220
           },
           "ratios": {
-            "dew": 1.1964,
-            "dew_cc": 1.2118,
+            "dew": 1.2007,
+            "dew_cc": 1.2119,
             "c": 1,
-            "rust": 1.0046,
-            "zig": 1.1089,
-            "goose": 0.9469,
-            "faun": 1.0737,
-            "blood": 1.0668,
-            "ultra": 1.4881
+            "rust": 1.0013,
+            "zig": 1.1076,
+            "goose": 0.9434,
+            "faun": 1.0708,
+            "blood": 1.0654,
+            "ultra": 1.485,
+            "kujo": 776.0248
           }
         },
         {
           "name": "astar_grid",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1461018,
-            "dew_cc": 2024022,
-            "c": 1481204,
-            "rust": 1055939,
-            "zig": 1644910,
-            "goose": 1355262,
-            "faun": 1843649,
-            "blood": 1490663,
-            "ultra": 5010196
+            "dew": 1446210,
+            "dew_cc": 2023452,
+            "c": 1483454,
+            "rust": 1059315,
+            "zig": 1644922,
+            "goose": 1349855,
+            "faun": 1843857,
+            "blood": 1489801,
+            "ultra": 5009794,
+            "kujo": 552358373
           },
           "ratios": {
-            "dew": 0.9864,
-            "dew_cc": 1.3665,
+            "dew": 0.9749,
+            "dew_cc": 1.364,
             "c": 1,
-            "rust": 0.7129,
-            "zig": 1.1105,
-            "goose": 0.915,
-            "faun": 1.2447,
-            "blood": 1.0064,
-            "ultra": 3.3825
+            "rust": 0.7141,
+            "zig": 1.1088,
+            "goose": 0.9099,
+            "faun": 1.2429,
+            "blood": 1.0043,
+            "ultra": 3.3771,
+            "kujo": 372.3461
           }
         },
         {
           "name": "astar_grid",
           "variant": "optimized",
           "ns": {
-            "dew": 1059168,
-            "dew_cc": 977080,
-            "c": 890368,
-            "rust": 849934,
-            "zig": 833416,
-            "goose": 947319,
-            "faun": 1910558,
-            "blood": 970265,
-            "ultra": 2031059
+            "dew": 1026761,
+            "dew_cc": 971733,
+            "c": 891395,
+            "rust": 848865,
+            "zig": 833182,
+            "goose": 947731,
+            "faun": 1916621,
+            "blood": 974025,
+            "ultra": 2031763,
+            "kujo": 308812681
           },
           "ratios": {
-            "dew": 1.1896,
-            "dew_cc": 1.0974,
+            "dew": 1.1519,
+            "dew_cc": 1.0901,
             "c": 1,
-            "rust": 0.9546,
-            "zig": 0.936,
-            "goose": 1.064,
-            "faun": 2.1458,
-            "blood": 1.0897,
-            "ultra": 2.2811
+            "rust": 0.9523,
+            "zig": 0.9347,
+            "goose": 1.0632,
+            "faun": 2.1501,
+            "blood": 1.0927,
+            "ultra": 2.2793,
+            "kujo": 346.4375
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 0.825,
-          "dew_cc": 0.8386,
+          "dew": 0.8225,
+          "dew_cc": 0.8394,
           "c": 1,
-          "rust": 0.9731,
-          "zig": 1.0295,
-          "goose": 1.0607,
-          "faun": 1.8842,
-          "blood": 1.0969,
-          "ultra": 2.4592
+          "rust": 0.9654,
+          "zig": 1.0269,
+          "goose": 1.0539,
+          "faun": 1.8864,
+          "blood": 1.0982,
+          "ultra": 2.4602,
+          "kujo": 717.4912
         },
         "idiomatic": {
-          "dew": 0.5983,
-          "dew_cc": 0.6394,
+          "dew": 0.5906,
+          "dew_cc": 0.6395,
           "c": 1,
-          "rust": 0.9499,
-          "zig": 1.0426,
-          "goose": 0.808,
-          "faun": 1.4278,
-          "blood": 1.0837,
-          "ultra": 2.2109
+          "rust": 0.9385,
+          "zig": 1.0406,
+          "goose": 0.798,
+          "faun": 1.4261,
+          "blood": 1.0818,
+          "ultra": 2.2099,
+          "kujo": 397.0862
         },
         "optimized": {
-          "dew": 1.1378,
-          "dew_cc": 1.0998,
+          "dew": 1.1455,
+          "dew_cc": 1.1019,
           "c": 1,
-          "rust": 0.997,
-          "zig": 1.0166,
-          "goose": 1.3923,
-          "faun": 2.4864,
-          "blood": 1.1103,
-          "ultra": 2.7354
+          "rust": 0.9931,
+          "zig": 1.0133,
+          "goose": 1.392,
+          "faun": 2.4952,
+          "blood": 1.1148,
+          "ultra": 2.7389,
+          "kujo": 1296.4279
         }
       },
       "buildMs": {
-        "dew": 16,
-        "dew_cc": 26.9,
-        "c": 346.4,
-        "rust": 2051,
-        "zig": 621.4,
-        "goose": 434.3,
-        "faun": 178.7,
-        "blood": 381.9,
-        "ultra": 5.3
+        "dew": 15.4,
+        "dew_cc": 29,
+        "c": 349.4,
+        "rust": 2187.3,
+        "zig": 657.9,
+        "goose": 437.9,
+        "faun": 180.9,
+        "blood": 405.9,
+        "ultra": 4.9,
+        "kujo": 24.8
       },
       "binKiB": {
         "dew": 190.1,
@@ -2722,7 +2927,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "goose": 91.2,
         "faun": 60.8,
         "blood": 147.4,
-        "ultra": 45.3
+        "ultra": 45.3,
+        "kujo": 0
       }
     },
     {
@@ -2733,256 +2939,276 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "huffman_codec",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2622073,
-            "dew_cc": 2728042,
-            "c": 2363181,
-            "rust": 2497992,
-            "zig": 2295438,
-            "goose": 2345309,
-            "faun": 4086674,
-            "blood": 2399718,
-            "ultra": 3164595
+            "dew": 2621394,
+            "dew_cc": 2712764,
+            "c": 2359702,
+            "rust": 2501185,
+            "zig": 2294355,
+            "goose": 2350639,
+            "faun": 4075882,
+            "blood": 2405675,
+            "ultra": 3163304,
+            "kujo": 1659348908
           },
           "ratios": {
-            "dew": 1.1096,
-            "dew_cc": 1.1544,
+            "dew": 1.1109,
+            "dew_cc": 1.1496,
             "c": 1,
-            "rust": 1.057,
-            "zig": 0.9713,
-            "goose": 0.9924,
-            "faun": 1.7293,
-            "blood": 1.0155,
-            "ultra": 1.3391
+            "rust": 1.06,
+            "zig": 0.9723,
+            "goose": 0.9962,
+            "faun": 1.7273,
+            "blood": 1.0195,
+            "ultra": 1.3406,
+            "kujo": 703.2027
           }
         },
         {
           "name": "huffman_codec",
           "variant": "optimized",
           "ns": {
-            "dew": 385898,
-            "dew_cc": 509972,
-            "c": 379299,
-            "rust": 431232,
-            "zig": 412166,
-            "goose": 447233,
-            "faun": 594143,
-            "blood": 453645,
-            "ultra": 677044
+            "dew": 384943,
+            "dew_cc": 508812,
+            "c": 380711,
+            "rust": 432426,
+            "zig": 413297,
+            "goose": 448691,
+            "faun": 592289,
+            "blood": 453200,
+            "ultra": 674707,
+            "kujo": 543224747
           },
           "ratios": {
-            "dew": 1.0174,
-            "dew_cc": 1.3445,
+            "dew": 1.0111,
+            "dew_cc": 1.3365,
             "c": 1,
-            "rust": 1.1369,
-            "zig": 1.0867,
-            "goose": 1.1791,
-            "faun": 1.5664,
-            "blood": 1.196,
-            "ultra": 1.785
+            "rust": 1.1358,
+            "zig": 1.0856,
+            "goose": 1.1786,
+            "faun": 1.5557,
+            "blood": 1.1904,
+            "ultra": 1.7722,
+            "kujo": 1426.8691
           }
         },
         {
           "name": "hex_codec",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1775266,
-            "dew_cc": 216767,
-            "c": 3219032,
-            "rust": 3759101,
-            "zig": 3506790,
-            "goose": 3166400,
-            "faun": 4762410,
-            "blood": 348667,
-            "ultra": 4732024
+            "dew": 1759740,
+            "dew_cc": 215688,
+            "c": 3303418,
+            "rust": 3678610,
+            "zig": 3497169,
+            "goose": 3162077,
+            "faun": 4764864,
+            "blood": 347490,
+            "ultra": 4717455,
+            "kujo": 3913620153
           },
           "ratios": {
-            "dew": 0.5515,
-            "dew_cc": 0.0673,
+            "dew": 0.5327,
+            "dew_cc": 0.0653,
             "c": 1,
-            "rust": 1.1678,
-            "zig": 1.0894,
-            "goose": 0.9836,
-            "faun": 1.4795,
-            "blood": 0.1083,
-            "ultra": 1.47
+            "rust": 1.1136,
+            "zig": 1.0587,
+            "goose": 0.9572,
+            "faun": 1.4424,
+            "blood": 0.1052,
+            "ultra": 1.4281,
+            "kujo": 1184.7184
           }
         },
         {
           "name": "hex_codec",
           "variant": "optimized",
           "ns": {
-            "dew": 157557,
-            "dew_cc": 233822,
-            "c": 389626,
-            "rust": 408621,
-            "zig": 454770,
-            "goose": 414909,
-            "faun": 1263870,
-            "blood": 400040,
-            "ultra": 1090828
+            "dew": 156811,
+            "dew_cc": 234212,
+            "c": 389928,
+            "rust": 408267,
+            "zig": 455151,
+            "goose": 415103,
+            "faun": 1259165,
+            "blood": 399219,
+            "ultra": 1088751,
+            "kujo": 1596628012
           },
           "ratios": {
-            "dew": 0.4044,
-            "dew_cc": 0.6001,
+            "dew": 0.4022,
+            "dew_cc": 0.6007,
             "c": 1,
-            "rust": 1.0488,
-            "zig": 1.1672,
-            "goose": 1.0649,
-            "faun": 3.2438,
-            "blood": 1.0267,
-            "ultra": 2.7997
+            "rust": 1.047,
+            "zig": 1.1673,
+            "goose": 1.0646,
+            "faun": 3.2292,
+            "blood": 1.0238,
+            "ultra": 2.7922,
+            "kujo": 4094.6739
           }
         },
         {
           "name": "glob_match",
           "variant": "idiomatic",
           "ns": {
-            "dew": 36782704,
-            "dew_cc": 32666910,
-            "c": 81332103,
-            "rust": 99854522,
-            "zig": 65200248,
-            "goose": 73127696,
-            "faun": 154870964,
-            "blood": 109193693,
-            "ultra": 124156871
+            "dew": 36644154,
+            "dew_cc": 32544209,
+            "c": 81550274,
+            "rust": 99713377,
+            "zig": 65706219,
+            "goose": 73620431,
+            "faun": 154623048,
+            "blood": 109266099,
+            "ultra": 124087927,
+            "kujo": 39958979362
           },
           "ratios": {
-            "dew": 0.4523,
-            "dew_cc": 0.4016,
+            "dew": 0.4493,
+            "dew_cc": 0.3991,
             "c": 1,
-            "rust": 1.2277,
-            "zig": 0.8017,
-            "goose": 0.8991,
-            "faun": 1.9042,
-            "blood": 1.3426,
-            "ultra": 1.5265
+            "rust": 1.2227,
+            "zig": 0.8057,
+            "goose": 0.9028,
+            "faun": 1.896,
+            "blood": 1.3399,
+            "ultra": 1.5216,
+            "kujo": 489.992
           }
         },
         {
           "name": "glob_match",
           "variant": "optimized",
           "ns": {
-            "dew": 1556859,
-            "dew_cc": 1558623,
-            "c": 1507307,
-            "rust": 1482939,
-            "zig": 1121948,
-            "goose": 1292410,
-            "faun": 2584383,
-            "blood": 1434716,
-            "ultra": 1975676
+            "dew": 1560301,
+            "dew_cc": 1558383,
+            "c": 1494293,
+            "rust": 1478027,
+            "zig": 1367689,
+            "goose": 1288735,
+            "faun": 2584374,
+            "blood": 1431262,
+            "ultra": 1980868,
+            "kujo": 964564205
           },
           "ratios": {
-            "dew": 1.0329,
-            "dew_cc": 1.034,
+            "dew": 1.0442,
+            "dew_cc": 1.0429,
             "c": 1,
-            "rust": 0.9838,
-            "zig": 0.7443,
-            "goose": 0.8574,
-            "faun": 1.7146,
-            "blood": 0.9518,
-            "ultra": 1.3107
+            "rust": 0.9891,
+            "zig": 0.9153,
+            "goose": 0.8624,
+            "faun": 1.7295,
+            "blood": 0.9578,
+            "ultra": 1.3256,
+            "kujo": 645.4987
           }
         },
         {
           "name": "ip_cidr_match",
           "variant": "idiomatic",
           "ns": {
-            "dew": 3660519,
-            "dew_cc": 3627670,
-            "c": 3062645,
-            "rust": 3314010,
-            "zig": 3366286,
-            "goose": 4735081,
-            "faun": 6457397,
-            "blood": 4651795,
-            "ultra": 6447568
+            "dew": 3658465,
+            "dew_cc": 3612041,
+            "c": 3061290,
+            "rust": 3330874,
+            "zig": 3367936,
+            "goose": 4924524,
+            "faun": 6475007,
+            "blood": 4869370,
+            "ultra": 6472748,
+            "kujo": 2001139122
           },
           "ratios": {
-            "dew": 1.1952,
-            "dew_cc": 1.1845,
+            "dew": 1.1951,
+            "dew_cc": 1.1799,
             "c": 1,
-            "rust": 1.0821,
-            "zig": 1.0991,
-            "goose": 1.5461,
-            "faun": 2.1084,
-            "blood": 1.5189,
-            "ultra": 2.1052
+            "rust": 1.0881,
+            "zig": 1.1002,
+            "goose": 1.6086,
+            "faun": 2.1151,
+            "blood": 1.5906,
+            "ultra": 2.1144,
+            "kujo": 653.6915
           }
         },
         {
           "name": "ip_cidr_match",
           "variant": "optimized",
           "ns": {
-            "dew": 107096,
-            "dew_cc": 133372,
-            "c": 105832,
-            "rust": 126598,
-            "zig": 108386,
-            "goose": 101845,
-            "faun": 295884,
-            "blood": 265933,
-            "ultra": 365852
+            "dew": 112523,
+            "dew_cc": 133914,
+            "c": 105818,
+            "rust": 203906,
+            "zig": 108284,
+            "goose": 103330,
+            "faun": 296747,
+            "blood": 302707,
+            "ultra": 369466,
+            "kujo": 207191343
           },
           "ratios": {
-            "dew": 1.0119,
-            "dew_cc": 1.2602,
+            "dew": 1.0634,
+            "dew_cc": 1.2655,
             "c": 1,
-            "rust": 1.1962,
-            "zig": 1.0241,
-            "goose": 0.9623,
-            "faun": 2.7958,
-            "blood": 2.5128,
-            "ultra": 3.4569
+            "rust": 1.927,
+            "zig": 1.0233,
+            "goose": 0.9765,
+            "faun": 2.8043,
+            "blood": 2.8606,
+            "ultra": 3.4915,
+            "kujo": 1957.9972
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 0.7837,
-          "dew_cc": 0.6663,
+          "dew": 0.7845,
+          "dew_cc": 0.6633,
           "c": 1,
-          "rust": 1.1098,
-          "zig": 0.9871,
-          "goose": 1.0435,
-          "faun": 1.9943,
-          "blood": 0.9491,
-          "ultra": 1.86
+          "rust": 1.172,
+          "zig": 1.01,
+          "goose": 1.0487,
+          "faun": 1.9875,
+          "blood": 0.9668,
+          "ultra": 1.8564,
+          "kujo": 1088.4815
         },
         "idiomatic": {
-          "dew": 0.7584,
-          "dew_cc": 0.4385,
+          "dew": 0.7508,
+          "dew_cc": 0.4336,
           "c": 1,
-          "rust": 1.1316,
-          "zig": 0.9826,
-          "goose": 1.0793,
-          "faun": 1.7902,
-          "blood": 0.6882,
-          "ultra": 1.5859
+          "rust": 1.1195,
+          "zig": 0.9774,
+          "goose": 1.0848,
+          "faun": 1.7779,
+          "blood": 0.6914,
+          "ultra": 1.5754,
+          "kujo": 718.7277
         },
         "optimized": {
-          "dew": 0.8098,
-          "dew_cc": 1.0126,
+          "dew": 0.8197,
+          "dew_cc": 1.0146,
           "c": 1,
-          "rust": 1.0884,
-          "zig": 0.9916,
-          "goose": 1.0089,
-          "faun": 2.2216,
-          "blood": 1.3091,
-          "ultra": 2.1814
+          "rust": 1.227,
+          "zig": 1.0438,
+          "goose": 1.0139,
+          "faun": 2.2217,
+          "blood": 1.3518,
+          "ultra": 2.1876,
+          "kujo": 1648.4574
         }
       },
       "buildMs": {
-        "dew": 19,
-        "dew_cc": 30.4,
-        "c": 274.9,
-        "rust": 2234.8,
-        "zig": 802.4,
-        "goose": 637.6,
-        "faun": 204.6,
-        "blood": 454.3,
-        "ultra": 7.5
+        "dew": 17.6,
+        "dew_cc": 29.2,
+        "c": 269.4,
+        "rust": 2324.8,
+        "zig": 847.3,
+        "goose": 658.9,
+        "faun": 202.9,
+        "blood": 414.6,
+        "ultra": 7.4,
+        "kujo": 29.1
       },
       "binKiB": {
         "dew": 214.1,
@@ -2993,7 +3219,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "goose": 107.9,
         "faun": 74.4,
         "blood": 180.3,
-        "ultra": 66
+        "ultra": 66,
+        "kujo": 0
       }
     },
     {
@@ -3004,256 +3231,276 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "convex_hull",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1552397,
-            "dew_cc": 3411864,
-            "c": 3386128,
-            "rust": 1461857,
-            "zig": 3347265,
-            "goose": 1699852,
-            "faun": 4690867,
-            "blood": 3609636,
-            "ultra": 4415225
+            "dew": 1551189,
+            "dew_cc": 3389567,
+            "c": 3377382,
+            "rust": 1455598,
+            "zig": 3339170,
+            "goose": 1705661,
+            "faun": 4694168,
+            "blood": 3606854,
+            "ultra": 4428408,
+            "kujo": 1521897321
           },
           "ratios": {
-            "dew": 0.4585,
-            "dew_cc": 1.0076,
+            "dew": 0.4593,
+            "dew_cc": 1.0036,
             "c": 1,
-            "rust": 0.4317,
-            "zig": 0.9885,
-            "goose": 0.502,
-            "faun": 1.3853,
-            "blood": 1.066,
-            "ultra": 1.3039
+            "rust": 0.431,
+            "zig": 0.9887,
+            "goose": 0.505,
+            "faun": 1.3899,
+            "blood": 1.0679,
+            "ultra": 1.3112,
+            "kujo": 450.6145
           }
         },
         {
           "name": "convex_hull",
           "variant": "optimized",
           "ns": {
-            "dew": 51047,
-            "dew_cc": 265274,
-            "c": 211589,
-            "rust": 205963,
-            "zig": 239855,
-            "goose": 230343,
-            "faun": 300067,
-            "blood": 217658,
-            "ultra": 276334
+            "dew": 51161,
+            "dew_cc": 263991,
+            "c": 210208,
+            "rust": 206413,
+            "zig": 238540,
+            "goose": 228995,
+            "faun": 299953,
+            "blood": 216495,
+            "ultra": 278256,
+            "kujo": 206314525
           },
           "ratios": {
-            "dew": 0.2413,
-            "dew_cc": 1.2537,
+            "dew": 0.2434,
+            "dew_cc": 1.2559,
             "c": 1,
-            "rust": 0.9734,
-            "zig": 1.1336,
-            "goose": 1.0886,
-            "faun": 1.4182,
-            "blood": 1.0287,
-            "ultra": 1.306
+            "rust": 0.9819,
+            "zig": 1.1348,
+            "goose": 1.0894,
+            "faun": 1.4269,
+            "blood": 1.0299,
+            "ultra": 1.3237,
+            "kujo": 981.478
           }
         },
         {
           "name": "aabb_broadphase",
           "variant": "idiomatic",
           "ns": {
-            "dew": 272197,
-            "dew_cc": 322836,
-            "c": 1569645,
-            "rust": 2258644,
-            "zig": 1830355,
-            "goose": 1887196,
-            "faun": 2522966,
-            "blood": 2399808,
-            "ultra": 5098317
+            "dew": 273520,
+            "dew_cc": 322476,
+            "c": 1556016,
+            "rust": 2249281,
+            "zig": 1794794,
+            "goose": 1882814,
+            "faun": 2524700,
+            "blood": 2405228,
+            "ultra": 5134298,
+            "kujo": 809873169
           },
           "ratios": {
-            "dew": 0.1734,
-            "dew_cc": 0.2057,
+            "dew": 0.1758,
+            "dew_cc": 0.2072,
             "c": 1,
-            "rust": 1.439,
-            "zig": 1.1661,
-            "goose": 1.2023,
-            "faun": 1.6073,
-            "blood": 1.5289,
-            "ultra": 3.2481
+            "rust": 1.4455,
+            "zig": 1.1535,
+            "goose": 1.21,
+            "faun": 1.6225,
+            "blood": 1.5458,
+            "ultra": 3.2996,
+            "kujo": 520.4787
           }
         },
         {
           "name": "aabb_broadphase",
           "variant": "optimized",
           "ns": {
-            "dew": 17548,
-            "dew_cc": 25470,
-            "c": 20679,
-            "rust": 20057,
-            "zig": 19831,
-            "goose": 20198,
-            "faun": 28431,
-            "blood": 18891,
-            "ultra": 40020
+            "dew": 19137,
+            "dew_cc": 25078,
+            "c": 17139,
+            "rust": 20351,
+            "zig": 19691,
+            "goose": 20277,
+            "faun": 28412,
+            "blood": 19079,
+            "ultra": 39488,
+            "kujo": 25981705
           },
           "ratios": {
-            "dew": 0.8486,
-            "dew_cc": 1.2317,
+            "dew": 1.1166,
+            "dew_cc": 1.4632,
             "c": 1,
-            "rust": 0.9699,
-            "zig": 0.959,
-            "goose": 0.9767,
-            "faun": 1.3749,
-            "blood": 0.9135,
-            "ultra": 1.9353
+            "rust": 1.1874,
+            "zig": 1.1489,
+            "goose": 1.1831,
+            "faun": 1.6577,
+            "blood": 1.1132,
+            "ultra": 2.304,
+            "kujo": 1515.9405
           }
         },
         {
           "name": "kdtree_nn",
           "variant": "idiomatic",
           "ns": {
-            "dew": 37157709,
-            "dew_cc": 33768680,
-            "c": 30819417,
-            "rust": 34006287,
-            "zig": 30386734,
-            "goose": 28316393,
-            "faun": 48851959,
-            "blood": 30829296,
-            "ultra": 51596339
+            "dew": 37562870,
+            "dew_cc": 34392973,
+            "c": 29791265,
+            "rust": 34033748,
+            "zig": 30000578,
+            "goose": 28277962,
+            "faun": 48869104,
+            "blood": 30892725,
+            "ultra": 51053791,
+            "kujo": 13774838370
           },
           "ratios": {
-            "dew": 1.2057,
-            "dew_cc": 1.0957,
+            "dew": 1.2609,
+            "dew_cc": 1.1545,
             "c": 1,
-            "rust": 1.1034,
-            "zig": 0.986,
-            "goose": 0.9188,
-            "faun": 1.5851,
-            "blood": 1.0003,
-            "ultra": 1.6742
+            "rust": 1.1424,
+            "zig": 1.007,
+            "goose": 0.9492,
+            "faun": 1.6404,
+            "blood": 1.037,
+            "ultra": 1.7137,
+            "kujo": 462.3784
           }
         },
         {
           "name": "kdtree_nn",
           "variant": "optimized",
           "ns": {
-            "dew": 1460594,
-            "dew_cc": 1507472,
-            "c": 1521856,
-            "rust": 1416237,
-            "zig": 1549134,
-            "goose": 1474299,
-            "faun": 2578630,
-            "blood": 1371474,
-            "ultra": 2551942
+            "dew": 1484219,
+            "dew_cc": 1505342,
+            "c": 1522454,
+            "rust": 1413872,
+            "zig": 1548159,
+            "goose": 1474592,
+            "faun": 2575642,
+            "blood": 1373475,
+            "ultra": 2554344,
+            "kujo": 693293813
           },
           "ratios": {
-            "dew": 0.9597,
-            "dew_cc": 0.9905,
+            "dew": 0.9749,
+            "dew_cc": 0.9888,
             "c": 1,
-            "rust": 0.9306,
-            "zig": 1.0179,
-            "goose": 0.9688,
-            "faun": 1.6944,
-            "blood": 0.9012,
-            "ultra": 1.6769
+            "rust": 0.9287,
+            "zig": 1.0169,
+            "goose": 0.9686,
+            "faun": 1.6918,
+            "blood": 0.9021,
+            "ultra": 1.6778,
+            "kujo": 455.3792
           }
         },
         {
           "name": "triangle_raster",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1010129,
-            "dew_cc": 1015814,
-            "c": 1002261,
-            "rust": 1649264,
-            "zig": 1724151,
-            "goose": 1073256,
-            "faun": 5425431,
-            "blood": 1765113,
-            "ultra": 6176348
+            "dew": 1016638,
+            "dew_cc": 1005887,
+            "c": 996812,
+            "rust": 1652144,
+            "zig": 1720874,
+            "goose": 1071753,
+            "faun": 5436561,
+            "blood": 1759030,
+            "ultra": 6210225,
+            "kujo": 3066000016
           },
           "ratios": {
-            "dew": 1.0079,
-            "dew_cc": 1.0135,
+            "dew": 1.0199,
+            "dew_cc": 1.0091,
             "c": 1,
-            "rust": 1.6455,
-            "zig": 1.7203,
-            "goose": 1.0708,
-            "faun": 5.4132,
-            "blood": 1.7611,
-            "ultra": 6.1624
+            "rust": 1.6574,
+            "zig": 1.7264,
+            "goose": 1.0752,
+            "faun": 5.4539,
+            "blood": 1.7647,
+            "ultra": 6.2301,
+            "kujo": 3075.8057
           }
         },
         {
           "name": "triangle_raster",
           "variant": "optimized",
           "ns": {
-            "dew": 328610,
-            "dew_cc": 369002,
-            "c": 316550,
-            "rust": 320036,
-            "zig": 308287,
-            "goose": 802808,
-            "faun": 1286883,
-            "blood": 341207,
-            "ultra": 2429085
+            "dew": 328820,
+            "dew_cc": 367313,
+            "c": 316421,
+            "rust": 317135,
+            "zig": 307379,
+            "goose": 799708,
+            "faun": 1262720,
+            "blood": 341187,
+            "ultra": 2417556,
+            "kujo": 369857143
           },
           "ratios": {
-            "dew": 1.0381,
-            "dew_cc": 1.1657,
+            "dew": 1.0392,
+            "dew_cc": 1.1608,
             "c": 1,
-            "rust": 1.011,
-            "zig": 0.9739,
-            "goose": 2.5361,
-            "faun": 4.0653,
-            "blood": 1.0779,
-            "ultra": 7.6736
+            "rust": 1.0023,
+            "zig": 0.9714,
+            "goose": 2.5274,
+            "faun": 3.9906,
+            "blood": 1.0783,
+            "ultra": 7.6403,
+            "kujo": 1168.8767
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 0.6121,
-          "dew_cc": 0.8946,
+          "dew": 0.6413,
+          "dew_cc": 0.9195,
           "c": 1,
-          "rust": 1.0002,
-          "zig": 1.0976,
-          "goose": 1.0564,
-          "faun": 2.0006,
-          "blood": 1.128,
-          "ultra": 2.4779
+          "rust": 1.0314,
+          "zig": 1.1243,
+          "goose": 1.0883,
+          "faun": 2.0583,
+          "blood": 1.164,
+          "ultra": 2.5532,
+          "kujo": 846.708
         },
         "idiomatic": {
-          "dew": 0.5575,
-          "dew_cc": 0.6926,
+          "dew": 0.5677,
+          "dew_cc": 0.7016,
           "c": 1,
-          "rust": 1.0305,
-          "zig": 1.1825,
-          "goose": 0.8778,
-          "faun": 2.0907,
-          "blood": 1.3017,
-          "ultra": 2.571
+          "rust": 1.0422,
+          "zig": 1.1866,
+          "goose": 0.8887,
+          "faun": 2.1194,
+          "blood": 1.3184,
+          "ultra": 2.607,
+          "kujo": 759.9607
         },
         "optimized": {
-          "dew": 0.6721,
-          "dew_cc": 1.1555,
+          "dew": 0.7244,
+          "dew_cc": 1.2051,
           "c": 1,
-          "rust": 0.9708,
-          "zig": 1.0189,
-          "goose": 1.2713,
-          "faun": 1.9144,
-          "blood": 0.9775,
-          "ultra": 2.3881
+          "rust": 1.0207,
+          "zig": 1.0653,
+          "goose": 1.3328,
+          "faun": 1.999,
+          "blood": 1.0276,
+          "ultra": 2.5005,
+          "kujo": 943.3572
         }
       },
       "buildMs": {
-        "dew": 32.6,
-        "dew_cc": 30.3,
-        "c": 410.1,
-        "rust": 2415,
-        "zig": 10332.6,
-        "goose": 703.4,
-        "faun": 191.8,
-        "blood": 418.8,
-        "ultra": 7.4
+        "dew": 34.3,
+        "dew_cc": 29.6,
+        "c": 389.8,
+        "rust": 2194.5,
+        "zig": 11002.6,
+        "goose": 711.8,
+        "faun": 188,
+        "blood": 387.2,
+        "ultra": 6.9,
+        "kujo": 26.4
       },
       "binKiB": {
         "dew": 298.1,
@@ -3264,7 +3511,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "goose": 107.5,
         "faun": 66.4,
         "blood": 186.5,
-        "ultra": 61.2
+        "ultra": 61.2,
+        "kujo": 0
       }
     },
     {
@@ -3275,256 +3523,276 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "bigint_mul",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1132989,
-            "dew_cc": 1262550,
-            "c": 1003154,
-            "rust": 1070023,
-            "zig": 1006583,
-            "goose": 1082454,
-            "faun": 1833706,
-            "blood": 1161739,
-            "ultra": 4261640
+            "dew": 1131010,
+            "dew_cc": 1259851,
+            "c": 1000395,
+            "rust": 1067247,
+            "zig": 1005696,
+            "goose": 1075531,
+            "faun": 1839410,
+            "blood": 1156349,
+            "ultra": 4271957,
+            "kujo": 7979557444
           },
           "ratios": {
-            "dew": 1.1294,
-            "dew_cc": 1.2586,
+            "dew": 1.1306,
+            "dew_cc": 1.2594,
             "c": 1,
-            "rust": 1.0667,
-            "zig": 1.0034,
-            "goose": 1.0791,
-            "faun": 1.8279,
-            "blood": 1.1581,
-            "ultra": 4.2482
+            "rust": 1.0668,
+            "zig": 1.0053,
+            "goose": 1.0751,
+            "faun": 1.8387,
+            "blood": 1.1559,
+            "ultra": 4.2703,
+            "kujo": 7976.4068
           }
         },
         {
           "name": "bigint_mul",
           "variant": "optimized",
           "ns": {
-            "dew": 294977,
-            "dew_cc": 291811,
-            "c": 352962,
-            "rust": 349598,
-            "zig": 314433,
-            "goose": 517951,
-            "faun": 985292,
-            "blood": 767587,
-            "ultra": 1830583
+            "dew": 301281,
+            "dew_cc": 290853,
+            "c": 352593,
+            "rust": 347745,
+            "zig": 313561,
+            "goose": 516670,
+            "faun": 989853,
+            "blood": 765595,
+            "ultra": 1838839,
+            "kujo": 5681338824
           },
           "ratios": {
-            "dew": 0.8357,
-            "dew_cc": 0.8267,
+            "dew": 0.8545,
+            "dew_cc": 0.8249,
             "c": 1,
-            "rust": 0.9905,
-            "zig": 0.8908,
-            "goose": 1.4674,
-            "faun": 2.7915,
-            "blood": 2.1747,
-            "ultra": 5.1863
+            "rust": 0.9863,
+            "zig": 0.8893,
+            "goose": 1.4653,
+            "faun": 2.8074,
+            "blood": 2.1713,
+            "ultra": 5.2152,
+            "kujo": 16113.0222
           }
         },
         {
           "name": "game_of_life",
           "variant": "idiomatic",
           "ns": {
-            "dew": 14598034,
-            "dew_cc": 581604,
-            "c": 13352572,
-            "rust": 25854907,
-            "zig": 17577142,
-            "goose": 13250531,
-            "faun": 24112389,
-            "blood": 13826664,
-            "ultra": 42589714
+            "dew": 14597673,
+            "dew_cc": 584028,
+            "c": 13294142,
+            "rust": 25673717,
+            "zig": 17641593,
+            "goose": 13231485,
+            "faun": 24183641,
+            "blood": 13799603,
+            "ultra": 42719961,
+            "kujo": 10393198046
           },
           "ratios": {
-            "dew": 1.0933,
-            "dew_cc": 0.0436,
+            "dew": 1.0981,
+            "dew_cc": 0.0439,
             "c": 1,
-            "rust": 1.9363,
-            "zig": 1.3164,
-            "goose": 0.9924,
-            "faun": 1.8058,
-            "blood": 1.0355,
-            "ultra": 3.1896
+            "rust": 1.9312,
+            "zig": 1.327,
+            "goose": 0.9953,
+            "faun": 1.8191,
+            "blood": 1.038,
+            "ultra": 3.2134,
+            "kujo": 781.7878
           }
         },
         {
           "name": "game_of_life",
           "variant": "optimized",
           "ns": {
-            "dew": 55863,
-            "dew_cc": 56091,
-            "c": 99591,
-            "rust": 94368,
-            "zig": 95678,
-            "goose": 439886,
-            "faun": 355615,
-            "blood": 94579,
-            "ultra": 827790
+            "dew": 55859,
+            "dew_cc": 55934,
+            "c": 99409,
+            "rust": 94133,
+            "zig": 95474,
+            "goose": 437269,
+            "faun": 357802,
+            "blood": 94138,
+            "ultra": 828480,
+            "kujo": 1696691292
           },
           "ratios": {
-            "dew": 0.5609,
-            "dew_cc": 0.5632,
+            "dew": 0.5619,
+            "dew_cc": 0.5627,
             "c": 1,
-            "rust": 0.9476,
-            "zig": 0.9607,
-            "goose": 4.4169,
-            "faun": 3.5708,
-            "blood": 0.9497,
-            "ultra": 8.3119
+            "rust": 0.9469,
+            "zig": 0.9604,
+            "goose": 4.3987,
+            "faun": 3.5993,
+            "blood": 0.947,
+            "ultra": 8.3341,
+            "kujo": 17067.7835
           }
         },
         {
           "name": "sparse_spmv",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2588682,
-            "dew_cc": 2133062,
-            "c": 1684318,
-            "rust": 2796580,
-            "zig": 1882320,
-            "goose": 3865424,
-            "faun": 6266012,
-            "blood": 2450248,
-            "ultra": 192570839
+            "dew": 2544621,
+            "dew_cc": 2134441,
+            "c": 1677234,
+            "rust": 2784122,
+            "zig": 1879002,
+            "goose": 3773798,
+            "faun": 6308703,
+            "blood": 2432822,
+            "ultra": 193324435,
+            "kujo": 3773371300
           },
           "ratios": {
-            "dew": 1.5369,
-            "dew_cc": 1.2664,
+            "dew": 1.5172,
+            "dew_cc": 1.2726,
             "c": 1,
-            "rust": 1.6604,
-            "zig": 1.1176,
-            "goose": 2.2949,
-            "faun": 3.7202,
-            "blood": 1.4547,
-            "ultra": 114.3316
+            "rust": 1.6599,
+            "zig": 1.1203,
+            "goose": 2.25,
+            "faun": 3.7614,
+            "blood": 1.4505,
+            "ultra": 115.2638,
+            "kujo": 2249.7584
           }
         },
         {
           "name": "sparse_spmv",
           "variant": "optimized",
           "ns": {
-            "dew": 572543,
-            "dew_cc": 693286,
-            "c": 548307,
-            "rust": 555282,
-            "zig": 547867,
-            "goose": 988160,
-            "faun": 2761220,
-            "blood": 922213,
-            "ultra": 173508064
+            "dew": 569701,
+            "dew_cc": 691693,
+            "c": 545060,
+            "rust": 554271,
+            "zig": 557215,
+            "goose": 984581,
+            "faun": 2764443,
+            "blood": 921384,
+            "ultra": 174192448,
+            "kujo": 1684286761
           },
           "ratios": {
-            "dew": 1.0442,
-            "dew_cc": 1.2644,
+            "dew": 1.0452,
+            "dew_cc": 1.269,
             "c": 1,
-            "rust": 1.0127,
-            "zig": 0.9992,
-            "goose": 1.8022,
-            "faun": 5.0359,
-            "blood": 1.6819,
-            "ultra": 316.4433
+            "rust": 1.0169,
+            "zig": 1.0223,
+            "goose": 1.8064,
+            "faun": 5.0718,
+            "blood": 1.6904,
+            "ultra": 319.584,
+            "kujo": 3090.0942
           }
         },
         {
           "name": "bloom_filter",
           "variant": "idiomatic",
           "ns": {
-            "dew": 639804,
-            "dew_cc": 670753,
-            "c": 1244905,
-            "rust": 1286076,
-            "zig": 1232410,
-            "goose": 1322953,
-            "faun": 2372676,
-            "blood": 1395494,
-            "ultra": 2253634
+            "dew": 640904,
+            "dew_cc": 662179,
+            "c": 1245234,
+            "rust": 1285048,
+            "zig": 1210008,
+            "goose": 1317845,
+            "faun": 2382257,
+            "blood": 1391418,
+            "ultra": 2255522,
+            "kujo": 4398230786
           },
           "ratios": {
-            "dew": 0.5139,
-            "dew_cc": 0.5388,
+            "dew": 0.5147,
+            "dew_cc": 0.5318,
             "c": 1,
-            "rust": 1.0331,
-            "zig": 0.99,
-            "goose": 1.0627,
-            "faun": 1.9059,
-            "blood": 1.121,
-            "ultra": 1.8103
+            "rust": 1.032,
+            "zig": 0.9717,
+            "goose": 1.0583,
+            "faun": 1.9131,
+            "blood": 1.1174,
+            "ultra": 1.8113,
+            "kujo": 3532.0516
           }
         },
         {
           "name": "bloom_filter",
           "variant": "optimized",
           "ns": {
-            "dew": 648456,
-            "dew_cc": 790719,
-            "c": 562517,
-            "rust": 556624,
-            "zig": 679961,
-            "goose": 735701,
-            "faun": 886176,
-            "blood": 644813,
-            "ultra": 1453819
+            "dew": 645084,
+            "dew_cc": 793029,
+            "c": 563286,
+            "rust": 560275,
+            "zig": 676002,
+            "goose": 749093,
+            "faun": 890841,
+            "blood": 642786,
+            "ultra": 1454881,
+            "kujo": 1456456639
           },
           "ratios": {
-            "dew": 1.1528,
-            "dew_cc": 1.4057,
+            "dew": 1.1452,
+            "dew_cc": 1.4079,
             "c": 1,
-            "rust": 0.9895,
-            "zig": 1.2088,
-            "goose": 1.3079,
-            "faun": 1.5754,
-            "blood": 1.1463,
-            "ultra": 2.5845
+            "rust": 0.9947,
+            "zig": 1.2001,
+            "goose": 1.3299,
+            "faun": 1.5815,
+            "blood": 1.1411,
+            "ultra": 2.5828,
+            "kujo": 2585.6432
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 0.9281,
-          "dew_cc": 0.6477,
+          "dew": 0.9295,
+          "dew_cc": 0.6478,
           "c": 1,
           "rust": 1.1624,
-          "zig": 1.0529,
-          "goose": 1.5853,
-          "faun": 2.5611,
-          "blood": 1.2925,
-          "ultra": 9.9859
+          "zig": 1.0539,
+          "goose": 1.5831,
+          "faun": 2.578,
+          "blood": 1.2909,
+          "ultra": 10.0343,
+          "kujo": 4262.0564
         },
         "idiomatic": {
-          "dew": 0.9938,
-          "dew_cc": 0.4399,
+          "dew": 0.9923,
+          "dew_cc": 0.4398,
           "c": 1,
-          "rust": 1.372,
-          "zig": 1.0995,
-          "goose": 1.2712,
-          "faun": 2.1995,
-          "blood": 1.1825,
-          "ultra": 7.2772
+          "rust": 1.3706,
+          "zig": 1.0978,
+          "goose": 1.2634,
+          "faun": 2.2149,
+          "blood": 1.1809,
+          "ultra": 7.316,
+          "kujo": 2653.1682
         },
         "optimized": {
-          "dew": 0.8667,
-          "dew_cc": 0.9538,
+          "dew": 0.8707,
+          "dew_cc": 0.9543,
           "c": 1,
-          "rust": 0.9848,
-          "zig": 1.0083,
-          "goose": 1.977,
-          "faun": 2.9821,
-          "blood": 1.4126,
-          "ultra": 13.7027
+          "rust": 0.9859,
+          "zig": 1.0118,
+          "goose": 1.9837,
+          "faun": 3.0005,
+          "blood": 1.4112,
+          "ultra": 13.7626,
+          "kujo": 6846.5788
         }
       },
       "buildMs": {
-        "dew": 15.6,
-        "dew_cc": 31.9,
-        "c": 466.7,
-        "rust": 2133.8,
-        "zig": 743.4,
-        "goose": 426.6,
-        "faun": 191.6,
-        "blood": 396.6,
-        "ultra": 13.2
+        "dew": 16.6,
+        "dew_cc": 31.6,
+        "c": 478.6,
+        "rust": 2226.5,
+        "zig": 788.1,
+        "goose": 445,
+        "faun": 204.4,
+        "blood": 408.3,
+        "ultra": 13.9,
+        "kujo": 25.1
       },
       "binKiB": {
         "dew": 202.1,
@@ -3535,7 +3803,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "goose": 95.2,
         "faun": 65.6,
         "blood": 160.6,
-        "ultra": 95.2
+        "ultra": 95.2,
+        "kujo": 0
       }
     },
     {
@@ -3546,256 +3815,276 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "aho_corasick",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1013852,
-            "dew_cc": 1015042,
-            "c": 831861,
-            "rust": 793400,
-            "zig": 997565,
-            "goose": 780457,
-            "faun": 1645497,
-            "blood": 801780,
-            "ultra": 1381967
+            "dew": 1032550,
+            "dew_cc": 1011589,
+            "c": 827389,
+            "rust": 791283,
+            "zig": 998417,
+            "goose": 781674,
+            "faun": 1663335,
+            "blood": 796703,
+            "ultra": 1374570,
+            "kujo": 213654018
           },
           "ratios": {
-            "dew": 1.2188,
-            "dew_cc": 1.2202,
+            "dew": 1.248,
+            "dew_cc": 1.2226,
             "c": 1,
-            "rust": 0.9538,
-            "zig": 1.1992,
-            "goose": 0.9382,
-            "faun": 1.9781,
-            "blood": 0.9638,
-            "ultra": 1.6613
+            "rust": 0.9564,
+            "zig": 1.2067,
+            "goose": 0.9447,
+            "faun": 2.0103,
+            "blood": 0.9629,
+            "ultra": 1.6613,
+            "kujo": 258.2268
           }
         },
         {
           "name": "aho_corasick",
           "variant": "optimized",
           "ns": {
-            "dew": 355109,
-            "dew_cc": 416894,
-            "c": 331687,
-            "rust": 331900,
-            "zig": 312001,
-            "goose": 323372,
-            "faun": 644448,
-            "blood": 316806,
-            "ultra": 472714
+            "dew": 357258,
+            "dew_cc": 416143,
+            "c": 329521,
+            "rust": 341951,
+            "zig": 310498,
+            "goose": 321265,
+            "faun": 651377,
+            "blood": 315118,
+            "ultra": 475561,
+            "kujo": 71581007
           },
           "ratios": {
-            "dew": 1.0706,
-            "dew_cc": 1.2569,
+            "dew": 1.0842,
+            "dew_cc": 1.2629,
             "c": 1,
-            "rust": 1.0006,
-            "zig": 0.9406,
+            "rust": 1.0377,
+            "zig": 0.9423,
             "goose": 0.9749,
-            "faun": 1.9429,
-            "blood": 0.9551,
-            "ultra": 1.4252
+            "faun": 1.9767,
+            "blood": 0.9563,
+            "ultra": 1.4432,
+            "kujo": 217.2275
           }
         },
         {
           "name": "suffix_array",
           "variant": "idiomatic",
           "ns": {
-            "dew": 817727,
-            "dew_cc": 786893,
-            "c": 525035,
-            "rust": 636518,
-            "zig": 659940,
-            "goose": 591281,
-            "faun": 1146522,
-            "blood": 558929,
-            "ultra": 2738028
+            "dew": 824137,
+            "dew_cc": 786753,
+            "c": 527635,
+            "rust": 637190,
+            "zig": 653890,
+            "goose": 591086,
+            "faun": 1146292,
+            "blood": 552575,
+            "ultra": 1941961,
+            "kujo": 345402355
           },
           "ratios": {
-            "dew": 1.5575,
-            "dew_cc": 1.4987,
+            "dew": 1.5619,
+            "dew_cc": 1.4911,
             "c": 1,
-            "rust": 1.2123,
-            "zig": 1.2569,
-            "goose": 1.1262,
-            "faun": 2.1837,
-            "blood": 1.0646,
-            "ultra": 5.2149
+            "rust": 1.2076,
+            "zig": 1.2393,
+            "goose": 1.1203,
+            "faun": 2.1725,
+            "blood": 1.0473,
+            "ultra": 3.6805,
+            "kujo": 654.6237
           }
         },
         {
           "name": "suffix_array",
           "variant": "optimized",
           "ns": {
-            "dew": 514324,
-            "dew_cc": 564359,
-            "c": 415156,
-            "rust": 405836,
-            "zig": 425801,
-            "goose": 436512,
-            "faun": 1028755,
-            "blood": 457595,
-            "ultra": 1523019
+            "dew": 505105,
+            "dew_cc": 554076,
+            "c": 414639,
+            "rust": 412191,
+            "zig": 424221,
+            "goose": 434092,
+            "faun": 1042335,
+            "blood": 454670,
+            "ultra": 1115624,
+            "kujo": 221579810
           },
           "ratios": {
-            "dew": 1.2389,
-            "dew_cc": 1.3594,
+            "dew": 1.2182,
+            "dew_cc": 1.3363,
             "c": 1,
-            "rust": 0.9776,
-            "zig": 1.0256,
-            "goose": 1.0514,
-            "faun": 2.478,
-            "blood": 1.1022,
-            "ultra": 3.6685
+            "rust": 0.9941,
+            "zig": 1.0231,
+            "goose": 1.0469,
+            "faun": 2.5138,
+            "blood": 1.0965,
+            "ultra": 2.6906,
+            "kujo": 534.3921
           }
         },
         {
           "name": "regex_nfa",
           "variant": "idiomatic",
           "ns": {
-            "dew": 5775418,
-            "dew_cc": 3192476,
-            "c": 3300873,
-            "rust": 3319563,
-            "zig": 2413296,
-            "goose": 3040185,
-            "faun": 6808617,
-            "blood": 2518210,
-            "ultra": 5349078
+            "dew": 5757725,
+            "dew_cc": 3175575,
+            "c": 3307661,
+            "rust": 3710440,
+            "zig": 2465131,
+            "goose": 3028065,
+            "faun": 6820820,
+            "blood": 2478477,
+            "ultra": 5352268,
+            "kujo": 951420368
           },
           "ratios": {
-            "dew": 1.7497,
-            "dew_cc": 0.9672,
+            "dew": 1.7407,
+            "dew_cc": 0.9601,
             "c": 1,
-            "rust": 1.0057,
-            "zig": 0.7311,
-            "goose": 0.921,
-            "faun": 2.0627,
-            "blood": 0.7629,
-            "ultra": 1.6205
+            "rust": 1.1218,
+            "zig": 0.7453,
+            "goose": 0.9155,
+            "faun": 2.0621,
+            "blood": 0.7493,
+            "ultra": 1.6181,
+            "kujo": 287.6414
           }
         },
         {
           "name": "regex_nfa",
           "variant": "optimized",
           "ns": {
-            "dew": 508707,
-            "dew_cc": 487212,
-            "c": 509118,
-            "rust": 504317,
-            "zig": 487946,
-            "goose": 466553,
-            "faun": 596615,
-            "blood": 516754,
-            "ultra": 641744
+            "dew": 508642,
+            "dew_cc": 484484,
+            "c": 509615,
+            "rust": 508195,
+            "zig": 489746,
+            "goose": 452495,
+            "faun": 597368,
+            "blood": 516603,
+            "ultra": 642283,
+            "kujo": 427280032
           },
           "ratios": {
-            "dew": 0.9992,
-            "dew_cc": 0.957,
+            "dew": 0.9981,
+            "dew_cc": 0.9507,
             "c": 1,
-            "rust": 0.9906,
-            "zig": 0.9584,
-            "goose": 0.9164,
-            "faun": 1.1719,
-            "blood": 1.015,
-            "ultra": 1.2605
+            "rust": 0.9972,
+            "zig": 0.961,
+            "goose": 0.8879,
+            "faun": 1.1722,
+            "blood": 1.0137,
+            "ultra": 1.2603,
+            "kujo": 838.4369
           }
         },
         {
           "name": "sat_dpll",
           "variant": "idiomatic",
           "ns": {
-            "dew": 5939101,
-            "dew_cc": 5850610,
-            "c": 5754063,
-            "rust": 5683581,
-            "zig": 5795937,
-            "goose": 5379885,
-            "faun": 8733632,
-            "blood": 6346136,
-            "ultra": 10848960
+            "dew": 5897202,
+            "dew_cc": 5945342,
+            "c": 5744335,
+            "rust": 5550606,
+            "zig": 5778133,
+            "goose": 5370913,
+            "faun": 8877066,
+            "blood": 6317452,
+            "ultra": 10879305,
+            "kujo": 1313841933
           },
           "ratios": {
-            "dew": 1.0322,
-            "dew_cc": 1.0168,
+            "dew": 1.0266,
+            "dew_cc": 1.035,
             "c": 1,
-            "rust": 0.9878,
-            "zig": 1.0073,
+            "rust": 0.9663,
+            "zig": 1.0059,
             "goose": 0.935,
-            "faun": 1.5178,
-            "blood": 1.1029,
-            "ultra": 1.8854
+            "faun": 1.5454,
+            "blood": 1.0998,
+            "ultra": 1.8939,
+            "kujo": 228.7196
           }
         },
         {
           "name": "sat_dpll",
           "variant": "optimized",
           "ns": {
-            "dew": 1216002,
-            "dew_cc": 1124080,
-            "c": 1011565,
-            "rust": 997324,
-            "zig": 947029,
-            "goose": 1078882,
-            "faun": 1592980,
-            "blood": 1067123,
-            "ultra": 1466251
+            "dew": 1216981,
+            "dew_cc": 1122180,
+            "c": 1007886,
+            "rust": 996494,
+            "zig": 944236,
+            "goose": 1056103,
+            "faun": 1605321,
+            "blood": 1082928,
+            "ultra": 1464639,
+            "kujo": 131614219
           },
           "ratios": {
-            "dew": 1.2021,
-            "dew_cc": 1.1112,
+            "dew": 1.2075,
+            "dew_cc": 1.1134,
             "c": 1,
-            "rust": 0.9859,
-            "zig": 0.9362,
-            "goose": 1.0665,
-            "faun": 1.5748,
-            "blood": 1.0549,
-            "ultra": 1.4495
+            "rust": 0.9887,
+            "zig": 0.9368,
+            "goose": 1.0478,
+            "faun": 1.5928,
+            "blood": 1.0745,
+            "ultra": 1.4532,
+            "kujo": 130.5844
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 1.2364,
-          "dew_cc": 1.1595,
+          "dew": 1.2388,
+          "dew_cc": 1.1581,
           "c": 1,
-          "rust": 1.0117,
-          "zig": 0.995,
-          "goose": 0.9885,
-          "faun": 1.8196,
-          "blood": 0.9966,
-          "ultra": 1.9969
+          "rust": 1.0307,
+          "zig": 0.9966,
+          "goose": 0.9814,
+          "faun": 1.836,
+          "blood": 0.9935,
+          "ultra": 1.8433,
+          "kujo": 330.2064
         },
         "idiomatic": {
-          "dew": 1.3607,
-          "dew_cc": 1.158,
+          "dew": 1.3661,
+          "dew_cc": 1.1601,
           "c": 1,
-          "rust": 1.0353,
-          "zig": 1.0264,
-          "goose": 0.9767,
-          "faun": 1.9177,
-          "blood": 0.9639,
-          "ultra": 2.2682
+          "rust": 1.0578,
+          "zig": 1.029,
+          "goose": 0.9756,
+          "faun": 1.9315,
+          "blood": 0.9548,
+          "ultra": 2.0806,
+          "kujo": 324.7409
         },
         "optimized": {
-          "dew": 1.1235,
-          "dew_cc": 1.161,
+          "dew": 1.1232,
+          "dew_cc": 1.1561,
           "c": 1,
-          "rust": 0.9886,
-          "zig": 0.9645,
-          "goose": 1.0004,
-          "faun": 1.7265,
-          "blood": 1.0304,
-          "ultra": 1.7581
+          "rust": 1.0042,
+          "zig": 0.9652,
+          "goose": 0.9871,
+          "faun": 1.7453,
+          "blood": 1.0338,
+          "ultra": 1.633,
+          "kujo": 335.764
         }
       },
       "buildMs": {
-        "dew": 17.7,
-        "dew_cc": 30.1,
-        "c": 290.6,
-        "rust": 2156.6,
-        "zig": 655.5,
-        "goose": 806.4,
-        "faun": 280.7,
-        "blood": 444.8,
-        "ultra": 6.4
+        "dew": 19,
+        "dew_cc": 31.2,
+        "c": 303.7,
+        "rust": 2398.9,
+        "zig": 698.1,
+        "goose": 835.7,
+        "faun": 277.1,
+        "blood": 426.7,
+        "ultra": 7.2,
+        "kujo": 25.9
       },
       "binKiB": {
         "dew": 222.1,
@@ -3806,7 +4095,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "goose": 103.2,
         "faun": 114.5,
         "blood": 175.8,
-        "ultra": 66.7
+        "ultra": 66.7,
+        "kujo": 0
       }
     },
     {
@@ -3817,256 +4107,276 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "bilateral_grid",
           "variant": "idiomatic",
           "ns": {
-            "dew": 759348,
-            "dew_cc": 820201,
-            "c": 577718,
-            "rust": 650850,
-            "zig": 651020,
-            "goose": 993403,
-            "faun": 1988476,
-            "blood": 618650,
-            "ultra": 71974766
+            "dew": 758510,
+            "dew_cc": 822550,
+            "c": 578597,
+            "rust": 655101,
+            "zig": 646238,
+            "goose": 998924,
+            "faun": 2003184,
+            "blood": 617549,
+            "ultra": 72258663,
+            "kujo": 1157002545
           },
           "ratios": {
-            "dew": 1.3144,
-            "dew_cc": 1.4197,
+            "dew": 1.3109,
+            "dew_cc": 1.4216,
             "c": 1,
-            "rust": 1.1266,
-            "zig": 1.1269,
-            "goose": 1.7195,
-            "faun": 3.4419,
-            "blood": 1.0709,
-            "ultra": 124.5846
+            "rust": 1.1322,
+            "zig": 1.1169,
+            "goose": 1.7265,
+            "faun": 3.4621,
+            "blood": 1.0673,
+            "ultra": 124.886,
+            "kujo": 1999.6691
           }
         },
         {
           "name": "bilateral_grid",
           "variant": "optimized",
           "ns": {
-            "dew": 751776,
-            "dew_cc": 769947,
-            "c": 401755,
-            "rust": 421405,
-            "zig": 710459,
-            "goose": 743219,
-            "faun": 1538982,
-            "blood": 465900,
-            "ultra": 1411003
+            "dew": 741261,
+            "dew_cc": 767585,
+            "c": 401443,
+            "rust": 420379,
+            "zig": 706795,
+            "goose": 741140,
+            "faun": 1542378,
+            "blood": 463451,
+            "ultra": 1416429,
+            "kujo": 354326329
           },
           "ratios": {
-            "dew": 1.8712,
-            "dew_cc": 1.9165,
+            "dew": 1.8465,
+            "dew_cc": 1.9121,
             "c": 1,
-            "rust": 1.0489,
-            "zig": 1.7684,
-            "goose": 1.8499,
-            "faun": 3.8306,
-            "blood": 1.1597,
-            "ultra": 3.5121
+            "rust": 1.0472,
+            "zig": 1.7606,
+            "goose": 1.8462,
+            "faun": 3.8421,
+            "blood": 1.1545,
+            "ultra": 3.5283,
+            "kujo": 882.6317
           }
         },
         {
           "name": "camera_pipe",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2496381,
-            "dew_cc": 3014302,
-            "c": 2102988,
-            "rust": 1504919,
-            "zig": 1996812,
-            "goose": 1977718,
-            "faun": 5725155,
-            "blood": 1426061,
-            "ultra": 7626891
+            "dew": 2466789,
+            "dew_cc": 3000012,
+            "c": 2179961,
+            "rust": 1492750,
+            "zig": 1983541,
+            "goose": 1977528,
+            "faun": 5739516,
+            "blood": 1436438,
+            "ultra": 7718230,
+            "kujo": 2190903880
           },
           "ratios": {
-            "dew": 1.1871,
-            "dew_cc": 1.4333,
+            "dew": 1.1316,
+            "dew_cc": 1.3762,
             "c": 1,
-            "rust": 0.7156,
-            "zig": 0.9495,
-            "goose": 0.9404,
-            "faun": 2.7224,
-            "blood": 0.6781,
-            "ultra": 3.6267
+            "rust": 0.6848,
+            "zig": 0.9099,
+            "goose": 0.9071,
+            "faun": 2.6329,
+            "blood": 0.6589,
+            "ultra": 3.5405,
+            "kujo": 1005.0198
           }
         },
         {
           "name": "camera_pipe",
           "variant": "optimized",
           "ns": {
-            "dew": 1890008,
-            "dew_cc": 1741663,
-            "c": 910567,
-            "rust": 874562,
-            "zig": 1662044,
-            "goose": 1664083,
-            "faun": 4980054,
-            "blood": 1452497,
-            "ultra": 5830262
+            "dew": 1864345,
+            "dew_cc": 1735435,
+            "c": 877076,
+            "rust": 863939,
+            "zig": 1660462,
+            "goose": 1686012,
+            "faun": 5023940,
+            "blood": 1443811,
+            "ultra": 5852723,
+            "kujo": 1234681295
           },
           "ratios": {
-            "dew": 2.0756,
-            "dew_cc": 1.9127,
+            "dew": 2.1256,
+            "dew_cc": 1.9787,
             "c": 1,
-            "rust": 0.9605,
-            "zig": 1.8253,
-            "goose": 1.8275,
-            "faun": 5.4692,
-            "blood": 1.5952,
-            "ultra": 6.4029
+            "rust": 0.985,
+            "zig": 1.8932,
+            "goose": 1.9223,
+            "faun": 5.7281,
+            "blood": 1.6462,
+            "ultra": 6.673,
+            "kujo": 1407.7244
           }
         },
         {
           "name": "nl_means",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1289678,
-            "dew_cc": 1192504,
-            "c": 707256,
-            "rust": 1887541,
-            "zig": 2221060,
-            "goose": 2285693,
-            "faun": 5238920,
-            "blood": 1904959,
-            "ultra": 237755366
+            "dew": 1287129,
+            "dew_cc": 1189280,
+            "c": 722479,
+            "rust": 1885905,
+            "zig": 2217665,
+            "goose": 2290561,
+            "faun": 5240830,
+            "blood": 1901295,
+            "ultra": 238056473,
+            "kujo": 5286874347
           },
           "ratios": {
-            "dew": 1.8235,
-            "dew_cc": 1.6861,
+            "dew": 1.7815,
+            "dew_cc": 1.6461,
             "c": 1,
-            "rust": 2.6688,
-            "zig": 3.1404,
-            "goose": 3.2318,
-            "faun": 7.4074,
-            "blood": 2.6935,
-            "ultra": 336.1659
+            "rust": 2.6103,
+            "zig": 3.0695,
+            "goose": 3.1704,
+            "faun": 7.254,
+            "blood": 2.6316,
+            "ultra": 329.4995,
+            "kujo": 7317.6858
           }
         },
         {
           "name": "nl_means",
           "variant": "optimized",
           "ns": {
-            "dew": 744915,
-            "dew_cc": 692718,
-            "c": 570314,
-            "rust": 556173,
-            "zig": 564630,
-            "goose": 1406636,
-            "faun": 1503079,
-            "blood": 712353,
-            "ultra": 165272464
+            "dew": 748060,
+            "dew_cc": 699442,
+            "c": 562658,
+            "rust": 556827,
+            "zig": 570424,
+            "goose": 1404942,
+            "faun": 1509223,
+            "blood": 719002,
+            "ultra": 166066206,
+            "kujo": 887323831
           },
           "ratios": {
-            "dew": 1.3061,
-            "dew_cc": 1.2146,
+            "dew": 1.3295,
+            "dew_cc": 1.2431,
             "c": 1,
-            "rust": 0.9752,
-            "zig": 0.99,
-            "goose": 2.4664,
-            "faun": 2.6355,
-            "blood": 1.2491,
-            "ultra": 289.7921
+            "rust": 0.9896,
+            "zig": 1.0138,
+            "goose": 2.497,
+            "faun": 2.6823,
+            "blood": 1.2779,
+            "ultra": 295.1459,
+            "kujo": 1577.0216
           }
         },
         {
           "name": "jacobi_2d",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1021409,
-            "dew_cc": 1073040,
-            "c": 1218325,
-            "rust": 1265341,
-            "zig": 2545339,
-            "goose": 2347868,
-            "faun": 4208042,
-            "blood": 1003465,
-            "ultra": 258043550
+            "dew": 1011414,
+            "dew_cc": 1094868,
+            "c": 1222348,
+            "rust": 1263413,
+            "zig": 2532094,
+            "goose": 2319007,
+            "faun": 4202090,
+            "blood": 985196,
+            "ultra": 258842814,
+            "kujo": 3954385617
           },
           "ratios": {
-            "dew": 0.8384,
-            "dew_cc": 0.8808,
+            "dew": 0.8274,
+            "dew_cc": 0.8957,
             "c": 1,
-            "rust": 1.0386,
-            "zig": 2.0892,
-            "goose": 1.9271,
-            "faun": 3.454,
-            "blood": 0.8236,
-            "ultra": 211.8019
+            "rust": 1.0336,
+            "zig": 2.0715,
+            "goose": 1.8972,
+            "faun": 3.4377,
+            "blood": 0.806,
+            "ultra": 211.7587,
+            "kujo": 3235.0735
           }
         },
         {
           "name": "jacobi_2d",
           "variant": "optimized",
           "ns": {
-            "dew": 954768,
-            "dew_cc": 1271852,
-            "c": 918944,
-            "rust": 884301,
-            "zig": 891807,
-            "goose": 2266143,
-            "faun": 3392734,
-            "blood": 953066,
-            "ultra": 257648336
+            "dew": 964922,
+            "dew_cc": 1188167,
+            "c": 924062,
+            "rust": 879552,
+            "zig": 880446,
+            "goose": 2267250,
+            "faun": 3211715,
+            "blood": 956869,
+            "ultra": 258145918,
+            "kujo": 2675828818
           },
           "ratios": {
-            "dew": 1.039,
-            "dew_cc": 1.384,
+            "dew": 1.0442,
+            "dew_cc": 1.2858,
             "c": 1,
-            "rust": 0.9623,
-            "zig": 0.9705,
-            "goose": 2.466,
-            "faun": 3.692,
-            "blood": 1.0371,
-            "ultra": 280.3744
+            "rust": 0.9518,
+            "zig": 0.9528,
+            "goose": 2.4536,
+            "faun": 3.4756,
+            "blood": 1.0355,
+            "ultra": 279.36,
+            "kujo": 2895.7243
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 1.3722,
-          "dew_cc": 1.4413,
+          "dew": 1.363,
+          "dew_cc": 1.4296,
           "c": 1,
-          "rust": 1.098,
-          "zig": 1.4697,
-          "goose": 1.9477,
-          "faun": 3.856,
-          "blood": 1.1839,
-          "ultra": 52.6203
+          "rust": 1.0927,
+          "zig": 1.4614,
+          "goose": 1.945,
+          "faun": 3.8335,
+          "blood": 1.1797,
+          "ultra": 52.7437,
+          "kujo": 2013.3085
         },
         "idiomatic": {
-          "dew": 1.2428,
-          "dew_cc": 1.3185,
+          "dew": 1.216,
+          "dew_cc": 1.3032,
           "c": 1,
-          "rust": 1.2226,
-          "zig": 1.6277,
-          "goose": 1.7814,
-          "faun": 3.9349,
-          "blood": 1.1266,
-          "ultra": 75.3121
+          "rust": 1.2026,
+          "zig": 1.5944,
+          "goose": 1.7519,
+          "faun": 3.8829,
+          "blood": 1.1051,
+          "ultra": 74.5279,
+          "kujo": 2626.3202
         },
         "optimized": {
-          "dew": 1.5152,
-          "dew_cc": 1.5755,
+          "dew": 1.5278,
+          "dew_cc": 1.5682,
           "c": 1,
-          "rust": 0.9861,
-          "zig": 1.327,
-          "goose": 2.1294,
-          "faun": 3.7786,
-          "blood": 1.2442,
-          "ultra": 36.7656
+          "rust": 0.9928,
+          "zig": 1.3395,
+          "goose": 2.1594,
+          "faun": 3.7847,
+          "blood": 1.2593,
+          "ultra": 37.3269,
+          "kujo": 1543.3805
         }
       },
       "buildMs": {
-        "dew": 22.4,
-        "dew_cc": 35.8,
-        "c": 824,
-        "rust": 2289.5,
-        "zig": 738.2,
-        "goose": 813.9,
-        "faun": 356.6,
-        "blood": 453.1,
-        "ultra": 15.3
+        "dew": 23.4,
+        "dew_cc": 39.1,
+        "c": 817.9,
+        "rust": 2383.4,
+        "zig": 744.8,
+        "goose": 843.3,
+        "faun": 377.2,
+        "blood": 426.2,
+        "ultra": 16,
+        "kujo": 28
       },
       "binKiB": {
         "dew": 238.1,
@@ -4077,7 +4387,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "goose": 111.8,
         "faun": 110,
         "blood": 209.9,
-        "ultra": 112.4
+        "ultra": 112.4,
+        "kujo": 0
       }
     },
     {
@@ -4088,256 +4399,276 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "blake3",
           "variant": "idiomatic",
           "ns": {
-            "dew": 637708,
-            "dew_cc": 392045,
-            "c": 289770,
-            "rust": 324419,
-            "zig": 318424,
-            "goose": 496685,
-            "faun": 1205873,
-            "blood": 353166,
-            "ultra": 2404170
+            "dew": 640673,
+            "dew_cc": 394176,
+            "c": 289240,
+            "rust": 324802,
+            "zig": 320915,
+            "goose": 497465,
+            "faun": 1203085,
+            "blood": 350722,
+            "ultra": 2420693,
+            "kujo": 6789257173
           },
           "ratios": {
-            "dew": 2.2007,
-            "dew_cc": 1.353,
+            "dew": 2.215,
+            "dew_cc": 1.3628,
             "c": 1,
-            "rust": 1.1196,
-            "zig": 1.0989,
-            "goose": 1.7141,
-            "faun": 4.1615,
-            "blood": 1.2188,
-            "ultra": 8.2968
+            "rust": 1.1229,
+            "zig": 1.1095,
+            "goose": 1.7199,
+            "faun": 4.1595,
+            "blood": 1.2126,
+            "ultra": 8.3692,
+            "kujo": 23472.7464
           }
         },
         {
           "name": "blake3",
           "variant": "optimized",
           "ns": {
-            "dew": 107434,
-            "dew_cc": 117798,
-            "c": 72688,
-            "rust": 73739,
-            "zig": 67387,
-            "goose": 292381,
-            "faun": 1120939,
-            "blood": 105772,
-            "ultra": 1279711
+            "dew": 107407,
+            "dew_cc": 116218,
+            "c": 72556,
+            "rust": 73494,
+            "zig": 66681,
+            "goose": 290300,
+            "faun": 1123059,
+            "blood": 105575,
+            "ultra": 1279912,
+            "kujo": 1424633920
           },
           "ratios": {
-            "dew": 1.478,
-            "dew_cc": 1.6206,
+            "dew": 1.4803,
+            "dew_cc": 1.6018,
             "c": 1,
-            "rust": 1.0145,
-            "zig": 0.9271,
-            "goose": 4.0224,
-            "faun": 15.4212,
-            "blood": 1.4552,
-            "ultra": 17.6055
+            "rust": 1.0129,
+            "zig": 0.919,
+            "goose": 4.001,
+            "faun": 15.4785,
+            "blood": 1.4551,
+            "ultra": 17.6403,
+            "kujo": 19634.9567
           }
         },
         {
           "name": "bedcov",
           "variant": "idiomatic",
           "ns": {
-            "dew": 7237746,
-            "dew_cc": 5945152,
-            "c": 4118403,
-            "rust": 4305404,
-            "zig": 4268999,
-            "goose": 3931468,
-            "faun": 5622471,
-            "blood": 4628521,
-            "ultra": 9070706
+            "dew": 7214207,
+            "dew_cc": 5949455,
+            "c": 4148320,
+            "rust": 4366786,
+            "zig": 4239694,
+            "goose": 3861867,
+            "faun": 5594991,
+            "blood": 4591435,
+            "ultra": 9160491,
+            "kujo": 1189400434
           },
           "ratios": {
-            "dew": 1.7574,
-            "dew_cc": 1.4436,
+            "dew": 1.7391,
+            "dew_cc": 1.4342,
             "c": 1,
-            "rust": 1.0454,
-            "zig": 1.0366,
-            "goose": 0.9546,
-            "faun": 1.3652,
-            "blood": 1.1239,
-            "ultra": 2.2025
+            "rust": 1.0527,
+            "zig": 1.022,
+            "goose": 0.9309,
+            "faun": 1.3487,
+            "blood": 1.1068,
+            "ultra": 2.2082,
+            "kujo": 286.7186
           }
         },
         {
           "name": "bedcov",
           "variant": "optimized",
           "ns": {
-            "dew": 4118569,
-            "dew_cc": 4598064,
-            "c": 3518845,
-            "rust": 3465235,
-            "zig": 3466542,
-            "goose": 3156391,
-            "faun": 5453729,
-            "blood": 3331320,
-            "ultra": 6091042
+            "dew": 4096715,
+            "dew_cc": 4591381,
+            "c": 3495646,
+            "rust": 3458815,
+            "zig": 3402218,
+            "goose": 3151662,
+            "faun": 5410068,
+            "blood": 3317163,
+            "ultra": 6095455,
+            "kujo": 575030406
           },
           "ratios": {
-            "dew": 1.1704,
-            "dew_cc": 1.3067,
+            "dew": 1.1719,
+            "dew_cc": 1.3135,
             "c": 1,
-            "rust": 0.9848,
-            "zig": 0.9851,
-            "goose": 0.897,
-            "faun": 1.5499,
-            "blood": 0.9467,
-            "ultra": 1.731
+            "rust": 0.9895,
+            "zig": 0.9733,
+            "goose": 0.9016,
+            "faun": 1.5477,
+            "blood": 0.9489,
+            "ultra": 1.7437,
+            "kujo": 164.499
           }
         },
         {
           "name": "gorilla",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1368062,
-            "dew_cc": 1481026,
-            "c": 1262104,
-            "rust": 1325501,
-            "zig": 1478794,
-            "goose": 999419,
-            "faun": 2561845,
-            "blood": 1030442,
-            "ultra": 4210707
+            "dew": 1348732,
+            "dew_cc": 1475313,
+            "c": 1260225,
+            "rust": 1329311,
+            "zig": 1482605,
+            "goose": 997956,
+            "faun": 2565295,
+            "blood": 1030250,
+            "ultra": 4258149,
+            "kujo": 2652675857
           },
           "ratios": {
-            "dew": 1.084,
-            "dew_cc": 1.1735,
+            "dew": 1.0702,
+            "dew_cc": 1.1707,
             "c": 1,
-            "rust": 1.0502,
-            "zig": 1.1717,
+            "rust": 1.0548,
+            "zig": 1.1765,
             "goose": 0.7919,
-            "faun": 2.0298,
-            "blood": 0.8164,
-            "ultra": 3.3363
+            "faun": 2.0356,
+            "blood": 0.8175,
+            "ultra": 3.3789,
+            "kujo": 2104.9224
           }
         },
         {
           "name": "gorilla",
           "variant": "optimized",
           "ns": {
-            "dew": 1020989,
-            "dew_cc": 1044191,
-            "c": 833781,
-            "rust": 869741,
-            "zig": 787767,
-            "goose": 867931,
-            "faun": 1925672,
-            "blood": 874125,
-            "ultra": 2857094
+            "dew": 1016014,
+            "dew_cc": 1042759,
+            "c": 832941,
+            "rust": 864783,
+            "zig": 786383,
+            "goose": 867188,
+            "faun": 1922149,
+            "blood": 867543,
+            "ultra": 2866468,
+            "kujo": 2449477231
           },
           "ratios": {
-            "dew": 1.2245,
-            "dew_cc": 1.2524,
+            "dew": 1.2198,
+            "dew_cc": 1.2519,
             "c": 1,
-            "rust": 1.0431,
-            "zig": 0.9448,
-            "goose": 1.041,
-            "faun": 2.3096,
-            "blood": 1.0484,
-            "ultra": 3.4267
+            "rust": 1.0382,
+            "zig": 0.9441,
+            "goose": 1.0411,
+            "faun": 2.3077,
+            "blood": 1.0415,
+            "ultra": 3.4414,
+            "kujo": 2940.7572
           }
         },
         {
           "name": "fannkuch_redux",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1298906,
-            "dew_cc": 1378097,
-            "c": 1456639,
-            "rust": 1215474,
-            "zig": 1509037,
-            "goose": 1153886,
-            "faun": 1740977,
-            "blood": 817001,
-            "ultra": 1672878
+            "dew": 1296757,
+            "dew_cc": 1376227,
+            "c": 1439743,
+            "rust": 1236551,
+            "zig": 1481032,
+            "goose": 1153656,
+            "faun": 1741250,
+            "blood": 816549,
+            "ultra": 1671483,
+            "kujo": 170651865
           },
           "ratios": {
-            "dew": 0.8917,
-            "dew_cc": 0.9461,
+            "dew": 0.9007,
+            "dew_cc": 0.9559,
             "c": 1,
-            "rust": 0.8344,
-            "zig": 1.036,
-            "goose": 0.7922,
-            "faun": 1.1952,
-            "blood": 0.5609,
-            "ultra": 1.1485
+            "rust": 0.8589,
+            "zig": 1.0287,
+            "goose": 0.8013,
+            "faun": 1.2094,
+            "blood": 0.5671,
+            "ultra": 1.161,
+            "kujo": 118.5294
           }
         },
         {
           "name": "fannkuch_redux",
           "variant": "optimized",
           "ns": {
-            "dew": 890497,
-            "dew_cc": 840729,
-            "c": 882174,
-            "rust": 849013,
-            "zig": 793234,
-            "goose": 822987,
-            "faun": 849570,
-            "blood": 739457,
-            "ultra": 1035610
+            "dew": 887965,
+            "dew_cc": 839143,
+            "c": 875978,
+            "rust": 848172,
+            "zig": 793335,
+            "goose": 826433,
+            "faun": 855870,
+            "blood": 736893,
+            "ultra": 1034555,
+            "kujo": 129296792
           },
           "ratios": {
-            "dew": 1.0094,
-            "dew_cc": 0.953,
+            "dew": 1.0137,
+            "dew_cc": 0.9579,
             "c": 1,
-            "rust": 0.9624,
-            "zig": 0.8992,
-            "goose": 0.9329,
-            "faun": 0.963,
-            "blood": 0.8382,
-            "ultra": 1.1739
+            "rust": 0.9683,
+            "zig": 0.9057,
+            "goose": 0.9434,
+            "faun": 0.977,
+            "blood": 0.8412,
+            "ultra": 1.181,
+            "kujo": 147.6028
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 1.2967,
-          "dew_cc": 1.237,
+          "dew": 1.2961,
+          "dew_cc": 1.238,
           "c": 1,
-          "rust": 1.0035,
-          "zig": 1.0088,
-          "goose": 1.1735,
-          "faun": 2.2809,
-          "blood": 0.9662,
-          "ultra": 3.1025
+          "rust": 1.0096,
+          "zig": 1.0061,
+          "goose": 1.1736,
+          "faun": 2.2861,
+          "blood": 0.9651,
+          "ultra": 3.1236,
+          "kujo": 1112.9576
         },
         "idiomatic": {
-          "dew": 1.3905,
-          "dew_cc": 1.2135,
+          "dew": 1.3881,
+          "dew_cc": 1.2161,
           "c": 1,
-          "rust": 1.0063,
-          "zig": 1.0844,
-          "goose": 1.0066,
-          "faun": 1.9268,
-          "blood": 0.8899,
-          "ultra": 2.8927
+          "rust": 1.0173,
+          "zig": 1.0823,
+          "goose": 1.004,
+          "faun": 1.9278,
+          "blood": 0.8881,
+          "ultra": 2.918,
+          "kujo": 1138.336
         },
         "optimized": {
-          "dew": 1.2092,
-          "dew_cc": 1.2609,
+          "dew": 1.2102,
+          "dew_cc": 1.2603,
           "c": 1,
-          "rust": 1.0007,
-          "zig": 0.9385,
-          "goose": 1.3682,
-          "faun": 2.7002,
-          "blood": 1.0489,
-          "ultra": 3.3275
+          "rust": 1.0019,
+          "zig": 0.9352,
+          "goose": 1.372,
+          "faun": 2.711,
+          "blood": 1.0487,
+          "ultra": 3.3438,
+          "kujo": 1088.1449
         }
       },
       "buildMs": {
-        "dew": 22.3,
-        "dew_cc": 40.3,
-        "c": 471,
-        "rust": 2181.9,
-        "zig": 971,
-        "goose": 988.7,
-        "faun": 335.4,
-        "blood": 418.5,
-        "ultra": 15.5
+        "dew": 21.5,
+        "dew_cc": 36.5,
+        "c": 470,
+        "rust": 2226.7,
+        "zig": 996,
+        "goose": 996.3,
+        "faun": 374.4,
+        "blood": 421.4,
+        "ultra": 15.5,
+        "kujo": 28.5
       },
       "binKiB": {
         "dew": 238.1,
@@ -4348,7 +4679,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "goose": 111.2,
         "faun": 105.4,
         "blood": 169.1,
-        "ultra": 115.3
+        "ultra": 115.3,
+        "kujo": 0
       }
     },
     {
@@ -4359,256 +4691,276 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "richards",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1202582,
-            "dew_cc": 1027790,
-            "c": 763424,
-            "rust": 1241089,
-            "zig": 804356,
-            "goose": 872244,
-            "faun": 4125193,
-            "blood": 946760,
-            "ultra": 3563235
+            "dew": 1205681,
+            "dew_cc": 1019599,
+            "c": 771267,
+            "rust": 1242879,
+            "zig": 796355,
+            "goose": 871184,
+            "faun": 4132296,
+            "blood": 924631,
+            "ultra": 3551541,
+            "kujo": 452929868
           },
           "ratios": {
-            "dew": 1.5752,
-            "dew_cc": 1.3463,
+            "dew": 1.5632,
+            "dew_cc": 1.322,
             "c": 1,
-            "rust": 1.6257,
-            "zig": 1.0536,
-            "goose": 1.1425,
-            "faun": 5.4035,
-            "blood": 1.2401,
-            "ultra": 4.6674
+            "rust": 1.6115,
+            "zig": 1.0325,
+            "goose": 1.1295,
+            "faun": 5.3578,
+            "blood": 1.1988,
+            "ultra": 4.6048,
+            "kujo": 587.2543
           }
         },
         {
           "name": "richards",
           "variant": "optimized",
           "ns": {
-            "dew": 1225878,
-            "dew_cc": 939327,
-            "c": 693925,
-            "rust": 633302,
-            "zig": 578915,
-            "goose": 698516,
-            "faun": 1227179,
-            "blood": 790326,
-            "ultra": 1446590
+            "dew": 1217782,
+            "dew_cc": 955335,
+            "c": 692608,
+            "rust": 630773,
+            "zig": 583788,
+            "goose": 699696,
+            "faun": 1241044,
+            "blood": 789841,
+            "ultra": 1454841,
+            "kujo": 365745168
           },
           "ratios": {
-            "dew": 1.7666,
-            "dew_cc": 1.3536,
+            "dew": 1.7583,
+            "dew_cc": 1.3793,
             "c": 1,
-            "rust": 0.9126,
-            "zig": 0.8343,
-            "goose": 1.0066,
-            "faun": 1.7685,
-            "blood": 1.1389,
-            "ultra": 2.0846
+            "rust": 0.9107,
+            "zig": 0.8429,
+            "goose": 1.0102,
+            "faun": 1.7918,
+            "blood": 1.1404,
+            "ultra": 2.1005,
+            "kujo": 528.0695
           }
         },
         {
           "name": "havlak",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1217918,
-            "dew_cc": 908617,
-            "c": 784952,
-            "rust": 1062807,
-            "zig": 1006765,
-            "goose": 358629,
-            "faun": 1466001,
-            "blood": 865152,
-            "ultra": 3115127
+            "dew": 1207739,
+            "dew_cc": 918786,
+            "c": 787091,
+            "rust": 965041,
+            "zig": 992097,
+            "goose": 360167,
+            "faun": 1364622,
+            "blood": 859817,
+            "ultra": 3433176,
+            "kujo": 120958360
           },
           "ratios": {
-            "dew": 1.5516,
-            "dew_cc": 1.1575,
+            "dew": 1.5344,
+            "dew_cc": 1.1673,
             "c": 1,
-            "rust": 1.354,
-            "zig": 1.2826,
-            "goose": 0.4569,
-            "faun": 1.8676,
-            "blood": 1.1022,
-            "ultra": 3.9686
+            "rust": 1.2261,
+            "zig": 1.2605,
+            "goose": 0.4576,
+            "faun": 1.7338,
+            "blood": 1.0924,
+            "ultra": 4.3619,
+            "kujo": 153.6777
           }
         },
         {
           "name": "havlak",
           "variant": "optimized",
           "ns": {
-            "dew": 959221,
-            "dew_cc": 523080,
-            "c": 368206,
-            "rust": 338754,
-            "zig": 394233,
-            "goose": 376478,
-            "faun": 1185934,
-            "blood": 410437,
-            "ultra": 689459
+            "dew": 633996,
+            "dew_cc": 505552,
+            "c": 369615,
+            "rust": 338024,
+            "zig": 376204,
+            "goose": 378115,
+            "faun": 1181895,
+            "blood": 411891,
+            "ultra": 690282,
+            "kujo": 96348739
           },
           "ratios": {
-            "dew": 2.6051,
-            "dew_cc": 1.4206,
+            "dew": 1.7153,
+            "dew_cc": 1.3678,
             "c": 1,
-            "rust": 0.92,
-            "zig": 1.0707,
-            "goose": 1.0225,
-            "faun": 3.2208,
-            "blood": 1.1147,
-            "ultra": 1.8725
+            "rust": 0.9145,
+            "zig": 1.0178,
+            "goose": 1.023,
+            "faun": 3.1976,
+            "blood": 1.1144,
+            "ultra": 1.8676,
+            "kujo": 260.6732
           }
         },
         {
           "name": "conjugate_gradient",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1783149,
-            "dew_cc": 1820165,
-            "c": 1338899,
-            "rust": 1714572,
-            "zig": 1520364,
-            "goose": 2090366,
-            "faun": 3335333,
-            "blood": 1633972,
-            "ultra": 139475193
+            "dew": 1783279,
+            "dew_cc": 1809874,
+            "c": 1318095,
+            "rust": 1723322,
+            "zig": 1515887,
+            "goose": 2083029,
+            "faun": 3348287,
+            "blood": 1631918,
+            "ultra": 140511112,
+            "kujo": 1186454564
           },
           "ratios": {
-            "dew": 1.3318,
-            "dew_cc": 1.3594,
+            "dew": 1.3529,
+            "dew_cc": 1.3731,
             "c": 1,
-            "rust": 1.2806,
-            "zig": 1.1355,
-            "goose": 1.5613,
-            "faun": 2.4911,
-            "blood": 1.2204,
-            "ultra": 104.1716
+            "rust": 1.3074,
+            "zig": 1.1501,
+            "goose": 1.5803,
+            "faun": 2.5402,
+            "blood": 1.2381,
+            "ultra": 106.6017,
+            "kujo": 900.1283
           }
         },
         {
           "name": "conjugate_gradient",
           "variant": "optimized",
           "ns": {
-            "dew": 1156971,
-            "dew_cc": 1046462,
-            "c": 955049,
-            "rust": 932732,
-            "zig": 943820,
-            "goose": 1254018,
-            "faun": 3070175,
-            "blood": 1074409,
-            "ultra": 154486478
+            "dew": 1169846,
+            "dew_cc": 1038404,
+            "c": 940768,
+            "rust": 916583,
+            "zig": 931291,
+            "goose": 1253550,
+            "faun": 3289176,
+            "blood": 1076978,
+            "ultra": 156610202,
+            "kujo": 1143765539
           },
           "ratios": {
-            "dew": 1.2114,
-            "dew_cc": 1.0957,
+            "dew": 1.2435,
+            "dew_cc": 1.1038,
             "c": 1,
-            "rust": 0.9766,
-            "zig": 0.9882,
-            "goose": 1.313,
-            "faun": 3.2147,
-            "blood": 1.125,
-            "ultra": 161.7576
+            "rust": 0.9743,
+            "zig": 0.9899,
+            "goose": 1.3325,
+            "faun": 3.4963,
+            "blood": 1.1448,
+            "ultra": 166.4706,
+            "kujo": 1215.7785
           }
         },
         {
           "name": "factor_rho",
           "variant": "idiomatic",
           "ns": {
-            "dew": 3294273,
-            "dew_cc": 3336132,
-            "c": 2937084,
-            "rust": 2988493,
-            "zig": 2974344,
-            "goose": 3320903,
-            "faun": 3064294,
-            "blood": 2985866,
-            "ultra": 3136790
+            "dew": 3292229,
+            "dew_cc": 3330386,
+            "c": 2944150,
+            "rust": 2986024,
+            "zig": 2958875,
+            "goose": 3318210,
+            "faun": 3068767,
+            "blood": 2970692,
+            "ultra": 3123943,
+            "kujo": 178863145
           },
           "ratios": {
-            "dew": 1.1216,
-            "dew_cc": 1.1359,
+            "dew": 1.1182,
+            "dew_cc": 1.1312,
             "c": 1,
-            "rust": 1.0175,
-            "zig": 1.0127,
-            "goose": 1.1307,
-            "faun": 1.0433,
-            "blood": 1.0166,
-            "ultra": 1.068
+            "rust": 1.0142,
+            "zig": 1.005,
+            "goose": 1.1271,
+            "faun": 1.0423,
+            "blood": 1.009,
+            "ultra": 1.0611,
+            "kujo": 60.752
           }
         },
         {
           "name": "factor_rho",
           "variant": "optimized",
           "ns": {
-            "dew": 1082767,
-            "dew_cc": 1244738,
-            "c": 1079631,
-            "rust": 1101090,
-            "zig": 1083085,
-            "goose": 1504141,
-            "faun": 1443778,
-            "blood": 1083539,
-            "ultra": 2003879
+            "dew": 1081937,
+            "dew_cc": 1241545,
+            "c": 1078338,
+            "rust": 1105298,
+            "zig": 1075709,
+            "goose": 1510650,
+            "faun": 1452000,
+            "blood": 1081590,
+            "ultra": 2008220,
+            "kujo": 66084512
           },
           "ratios": {
-            "dew": 1.0029,
-            "dew_cc": 1.1529,
+            "dew": 1.0033,
+            "dew_cc": 1.1514,
             "c": 1,
-            "rust": 1.0199,
-            "zig": 1.0032,
-            "goose": 1.3932,
-            "faun": 1.3373,
-            "blood": 1.0036,
-            "ultra": 1.8561
+            "rust": 1.025,
+            "zig": 0.9976,
+            "goose": 1.4009,
+            "faun": 1.3465,
+            "blood": 1.003,
+            "ultra": 1.8623,
+            "kujo": 61.2837
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 1.4579,
-          "dew_cc": 1.247,
+          "dew": 1.3865,
+          "dew_cc": 1.2443,
           "c": 1,
-          "rust": 1.1156,
-          "zig": 1.0407,
-          "goose": 1.0713,
-          "faun": 2.2437,
-          "blood": 1.1174,
-          "ultra": 6.2787
+          "rust": 1.1023,
+          "zig": 1.0308,
+          "goose": 1.0744,
+          "faun": 2.2528,
+          "blood": 1.1149,
+          "ultra": 6.3852,
+          "kujo": 290.4264
         },
         "idiomatic": {
-          "dew": 1.3823,
-          "dew_cc": 1.2455,
+          "dew": 1.3802,
+          "dew_cc": 1.2443,
           "c": 1,
-          "rust": 1.3014,
-          "zig": 1.1165,
-          "goose": 0.9798,
-          "faun": 2.263,
-          "blood": 1.1411,
-          "ultra": 6.7376
+          "rust": 1.2722,
+          "zig": 1.1075,
+          "goose": 0.9795,
+          "faun": 2.227,
+          "blood": 1.131,
+          "ultra": 6.904,
+          "kujo": 265.0486
         },
         "optimized": {
-          "dew": 1.5377,
-          "dew_cc": 1.2484,
+          "dew": 1.3928,
+          "dew_cc": 1.2444,
           "c": 1,
-          "rust": 0.9563,
-          "zig": 0.9701,
-          "goose": 1.1714,
-          "faun": 2.2245,
-          "blood": 1.0942,
-          "ultra": 5.851
+          "rust": 0.955,
+          "zig": 0.9594,
+          "goose": 1.1785,
+          "faun": 2.2789,
+          "blood": 1.0991,
+          "ultra": 5.9054,
+          "kujo": 318.2341
         }
       },
       "buildMs": {
-        "dew": 21.4,
-        "dew_cc": 38.2,
-        "c": 485,
-        "rust": 2320.1,
-        "zig": 1015.5,
-        "goose": 1048.9,
-        "faun": 325.9,
-        "blood": 450.8,
-        "ultra": 16.4
+        "dew": 22.3,
+        "dew_cc": 37.4,
+        "c": 485.1,
+        "rust": 2651.2,
+        "zig": 1018.5,
+        "goose": 1069.3,
+        "faun": 317.6,
+        "blood": 442,
+        "ultra": 15.3,
+        "kujo": 26.2
       },
       "binKiB": {
         "dew": 278.1,
@@ -4619,7 +4971,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "goose": 123.6,
         "faun": 110,
         "blood": 182,
-        "ultra": 129.3
+        "ultra": 129.3,
+        "kujo": 0
       }
     }
   ]
@@ -4631,7 +4984,9 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
   "totalCases": 131,
   "idiomaticCases": 67,
   "optimizedCases": 64,
-  "unsupportedLangs": {},
+  "unsupportedLangs": {
+    "kujo": "Not benchmarked on macOS arm64"
+  },
   "notes": [
     "Apple M1 native arm64 (128-bit NEON across C, Rust, Zig, Goose, Dewdrop, Dewdrop C, Blood)",
     "UltraLang v0.83.0 uses software IEEE-754 floats (std/float64)"
@@ -4646,7 +5001,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
       "goose": 1.0421,
       "faun": 1.986,
       "blood": 1.0538,
-      "ultra": 4.3579
+      "ultra": 4.3579,
+      "kujo": null
     },
     "idiomatic": {
       "dew": 0.999,
@@ -4657,31 +5013,34 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
       "goose": 0.9637,
       "faun": 2.0208,
       "blood": 1.0188,
-      "ultra": 4.1385
+      "ultra": 4.1386,
+      "kujo": null
     },
     "optimized": {
       "dew": 1.1071,
       "dew_cc": 1.4668,
       "c": 1,
-      "rust": 1.0205,
+      "rust": 1.0206,
       "zig": 1.0074,
       "goose": 1.134,
       "faun": 1.9502,
       "blood": 1.0917,
-      "ultra": 4.6
+      "ultra": 4.6,
+      "kujo": null
     }
   },
   "buildSummary": {
     "medianCompileMs": {
-      "dew": 398.9,
-      "dew_cc": 424.4,
-      "c": 392.1,
-      "rust": 2323.4,
-      "zig": 691.2,
-      "goose": 581.7,
-      "faun": 236.1,
+      "dew": 398.5,
+      "dew_cc": 424.5,
+      "c": 392.5,
+      "rust": 2323.5,
+      "zig": 691.5,
+      "goose": 581.5,
+      "faun": 236.5,
       "blood": 489,
-      "ultra": 7.9
+      "ultra": 8,
+      "kujo": null
     },
     "medianBinKiB": {
       "dew": 508.2,
@@ -4692,7 +5051,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
       "goose": 83.1,
       "faun": 80.7,
       "blood": 213.7,
-      "ultra": 65.8
+      "ultra": 65.8,
+      "kujo": null
     },
     "selfHost": [
       {
@@ -4731,67 +5091,72 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "name": "nbody",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2543500,
-            "dew_cc": 2585666,
+            "dew": 2543000,
+            "dew_cc": 2586000,
             "c": 2591000,
-            "rust": 1491819,
-            "zig": 2118500,
-            "goose": 2507500,
-            "faun": 2788805,
-            "blood": 1379857,
-            "ultra": 912499666
+            "rust": 1492000,
+            "zig": 2119000,
+            "goose": 2507000,
+            "faun": 2789000,
+            "blood": 1380000,
+            "ultra": 912500000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.9817,
-            "dew_cc": 0.9979,
+            "dew": 0.9815,
+            "dew_cc": 0.9981,
             "c": 1,
             "rust": 0.5758,
-            "zig": 0.8176,
-            "goose": 0.9678,
-            "faun": 1.0763,
+            "zig": 0.8178,
+            "goose": 0.9676,
+            "faun": 1.0764,
             "blood": 0.5326,
-            "ultra": 352.1805
+            "ultra": 352.1806,
+            "kujo": null
           }
         },
         {
           "name": "nbody",
           "variant": "optimized",
           "ns": {
-            "dew": 2229333,
-            "dew_cc": 2556200,
-            "c": 1194166,
-            "rust": 1227795,
-            "zig": 1273636,
-            "goose": 1229083,
-            "faun": 1350147,
-            "blood": 1198548,
-            "ultra": 890587458
+            "dew": 2229000,
+            "dew_cc": 2556000,
+            "c": 1194000,
+            "rust": 1228000,
+            "zig": 1274000,
+            "goose": 1229000,
+            "faun": 1350000,
+            "blood": 1199000,
+            "ultra": 890587000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.8669,
-            "dew_cc": 2.1406,
+            "dew": 1.8668,
+            "dew_cc": 2.1407,
             "c": 1,
-            "rust": 1.0282,
-            "zig": 1.0665,
-            "goose": 1.0292,
-            "faun": 1.1306,
-            "blood": 1.0037,
-            "ultra": 745.782
+            "rust": 1.0285,
+            "zig": 1.067,
+            "goose": 1.0293,
+            "faun": 1.1307,
+            "blood": 1.0042,
+            "ultra": 745.8853,
+            "kujo": null
           }
         },
         {
           "name": "mandelbrot",
           "variant": "idiomatic",
           "ns": {
-            "dew": 6820500,
+            "dew": 6821000,
             "dew_cc": 6830000,
             "c": 12975000,
-            "rust": 13773708,
+            "rust": 13774000,
             "zig": 13796000,
             "goose": 13790000,
-            "faun": 15764625,
-            "blood": 13758166,
-            "ultra": 604273625
+            "faun": 15765000,
+            "blood": 13758000,
+            "ultra": 604274000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.5257,
@@ -4801,86 +5166,93 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "zig": 1.0633,
             "goose": 1.0628,
             "faun": 1.215,
-            "blood": 1.0604,
-            "ultra": 46.5721
+            "blood": 1.0603,
+            "ultra": 46.5722,
+            "kujo": null
           }
         },
         {
           "name": "mandelbrot",
           "variant": "optimized",
           "ns": {
-            "dew": 775222,
-            "dew_cc": 1120153,
-            "c": 512192,
-            "rust": 542393,
-            "zig": 549076,
-            "goose": 582791,
-            "faun": 832083,
+            "dew": 775220,
+            "dew_cc": 1120000,
+            "c": 512190,
+            "rust": 542390,
+            "zig": 549080,
+            "goose": 582790,
+            "faun": 832080,
             "blood": 569820,
-            "ultra": 63427458
+            "ultra": 63427000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.5135,
-            "dew_cc": 2.187,
+            "dew_cc": 2.1867,
             "c": 1,
             "rust": 1.059,
             "zig": 1.072,
             "goose": 1.1378,
             "faun": 1.6246,
             "blood": 1.1125,
-            "ultra": 123.8353
+            "ultra": 123.8349,
+            "kujo": null
           }
         },
         {
           "name": "matmul",
           "variant": "idiomatic",
           "ns": {
-            "dew": 783555,
-            "dew_cc": 785411,
+            "dew": 783550,
+            "dew_cc": 785410,
             "c": 1562000,
-            "rust": 1247765,
+            "rust": 1248000,
             "zig": 1252000,
-            "goose": 1151666,
-            "faun": 2089821,
-            "blood": 1923779,
-            "ultra": 59288042
+            "goose": 1152000,
+            "faun": 2090000,
+            "blood": 1924000,
+            "ultra": 59288000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.5016,
             "dew_cc": 0.5028,
             "c": 1,
-            "rust": 0.7988,
+            "rust": 0.799,
             "zig": 0.8015,
-            "goose": 0.7373,
-            "faun": 1.3379,
-            "blood": 1.2316,
-            "ultra": 37.9565
+            "goose": 0.7375,
+            "faun": 1.338,
+            "blood": 1.2318,
+            "ultra": 37.9565,
+            "kujo": null
           }
         },
         {
           "name": "matmul",
           "variant": "optimized",
           "ns": {
-            "dew": 331931,
-            "dew_cc": 785333,
-            "c": 105167,
-            "rust": 98624,
-            "zig": 103514,
-            "goose": 175831,
-            "faun": 354726,
-            "blood": 143679,
-            "ultra": 53360000
+            "dew": 331930,
+            "dew_cc": 785330,
+            "c": 105170,
+            "rust": 98620,
+            "zig": 103510,
+            "goose": 175830,
+            "faun": 354730,
+            "blood": 143680,
+            "ultra": 53360000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 3.1562,
-            "dew_cc": 7.4675,
+            "dew": 3.1561,
+            "dew_cc": 7.4672,
             "c": 1,
-            "rust": 0.9378,
-            "zig": 0.9843,
+            "rust": 0.9377,
+            "zig": 0.9842,
             "goose": 1.6719,
-            "faun": 3.373,
+            "faun": 3.3729,
             "blood": 1.3662,
-            "ultra": 507.3835
+            "ultra": 507.369,
+            "kujo": null
           }
         },
         {
@@ -4889,65 +5261,70 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ns": {
             "dew": 7402000,
             "dew_cc": 7635000,
-            "c": 7217500,
-            "rust": 5487187,
-            "zig": 5425500,
-            "goose": 5532500,
-            "faun": 5763562,
-            "blood": 5449437,
-            "ultra": 1346628208
+            "c": 7218000,
+            "rust": 5487000,
+            "zig": 5426000,
+            "goose": 5532000,
+            "faun": 5764000,
+            "blood": 5449000,
+            "ultra": 1347000000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.0256,
+            "dew": 1.0255,
             "dew_cc": 1.0578,
             "c": 1,
-            "rust": 0.7603,
+            "rust": 0.7602,
             "zig": 0.7517,
-            "goose": 0.7665,
+            "goose": 0.7664,
             "faun": 0.7986,
-            "blood": 0.755,
-            "ultra": 186.5782
+            "blood": 0.7549,
+            "ultra": 186.6168,
+            "kujo": null
           }
         },
         {
           "name": "spectral_norm",
           "variant": "optimized",
           "ns": {
-            "dew": 2491600,
+            "dew": 2492000,
             "dew_cc": 7635000,
-            "c": 1307636,
-            "rust": 1292106,
-            "zig": 1303818,
-            "goose": 1346090,
+            "c": 1308000,
+            "rust": 1292000,
+            "zig": 1304000,
+            "goose": 1346000,
             "faun": 2956000,
-            "blood": 1305477,
-            "ultra": 1245828292
+            "blood": 1305000,
+            "ultra": 1246000000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.9054,
-            "dew_cc": 5.8388,
+            "dew": 1.9052,
+            "dew_cc": 5.8372,
             "c": 1,
-            "rust": 0.9881,
-            "zig": 0.9971,
-            "goose": 1.0294,
-            "faun": 2.2606,
-            "blood": 0.9983,
-            "ultra": 952.7332
+            "rust": 0.9878,
+            "zig": 0.9969,
+            "goose": 1.0291,
+            "faun": 2.2599,
+            "blood": 0.9977,
+            "ultra": 952.5994,
+            "kujo": null
           }
         },
         {
           "name": "raytrace_spheres",
           "variant": "idiomatic",
           "ns": {
-            "dew": 458096,
-            "dew_cc": 499241,
-            "c": 483233,
-            "rust": 564525,
+            "dew": 458100,
+            "dew_cc": 499240,
+            "c": 483230,
+            "rust": 564520,
             "zig": 565880,
-            "goose": 629913,
-            "faun": 689289,
-            "blood": 603501,
-            "ultra": 130432583
+            "goose": 629910,
+            "faun": 689290,
+            "blood": 603500,
+            "ultra": 130433000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.948,
@@ -4958,22 +5335,24 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 1.3035,
             "faun": 1.4264,
             "blood": 1.2489,
-            "ultra": 269.9165
+            "ultra": 269.9191,
+            "kujo": null
           }
         },
         {
           "name": "raytrace_spheres",
           "variant": "optimized",
           "ns": {
-            "dew": 398611,
+            "dew": 398610,
             "dew_cc": 499310,
-            "c": 272705,
-            "rust": 276062,
-            "zig": 186041,
-            "goose": 248132,
+            "c": 272700,
+            "rust": 276060,
+            "zig": 186040,
+            "goose": 248130,
             "faun": 361070,
-            "blood": 205637,
-            "ultra": 74798208
+            "blood": 205640,
+            "ultra": 74798000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.4617,
@@ -4982,26 +5361,28 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "rust": 1.0123,
             "zig": 0.6822,
             "goose": 0.9099,
-            "faun": 1.324,
+            "faun": 1.3241,
             "blood": 0.7541,
-            "ultra": 274.2825
+            "ultra": 274.2868,
+            "kujo": null
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 1.2012,
-          "dew_cc": 1.597,
+          "dew": 1.2011,
+          "dew_cc": 1.5969,
           "c": 1,
           "rust": 0.9218,
           "zig": 0.9272,
           "goose": 1.0334,
           "faun": 1.4347,
-          "blood": 0.9721,
-          "ultra": 228.2564
+          "blood": 0.972,
+          "ultra": 228.261,
+          "kujo": null
         },
         "idiomatic": {
-          "dew": 0.7589,
+          "dew": 0.7588,
           "dew_cc": 0.78,
           "c": 1,
           "rust": 0.8461,
@@ -5009,30 +5390,33 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "goose": 0.946,
           "faun": 1.1479,
           "blood": 0.9191,
-          "ultra": 125.6763
+          "ultra": 125.6818,
+          "kujo": null
         },
         "optimized": {
-          "dew": 1.9012,
-          "dew_cc": 3.2697,
+          "dew": 1.9011,
+          "dew_cc": 3.2695,
           "c": 1,
           "rust": 1.0042,
           "zig": 0.948,
           "goose": 1.1289,
           "faun": 1.7932,
-          "blood": 1.0281,
-          "ultra": 414.5648
+          "blood": 1.028,
+          "ultra": 414.5633,
+          "kujo": null
         }
       },
       "buildMs": {
         "dew": 647,
-        "dew_cc": 416.6,
-        "c": 431.9,
-        "rust": 2974.9,
-        "zig": 648.2,
-        "goose": 1501.3,
-        "faun": 305.3,
+        "dew_cc": 417,
+        "c": 432,
+        "rust": 2975,
+        "zig": 648,
+        "goose": 1501,
+        "faun": 305,
         "blood": 733,
-        "ultra": 15.7
+        "ultra": 16,
+        "kujo": null
       },
       "binKiB": {
         "dew": 484.1,
@@ -5043,7 +5427,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "goose": 74.9,
         "faun": 80.7,
         "blood": 197.6,
-        "ultra": 114.2
+        "ultra": 114.2,
+        "kujo": null
       }
     },
     {
@@ -5054,156 +5439,168 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "name": "sieve",
           "variant": "idiomatic",
           "ns": {
-            "dew": 755833,
-            "dew_cc": 752636,
-            "c": 1033888,
-            "rust": 1179363,
-            "zig": 1249250,
-            "goose": 825272,
-            "faun": 2280125,
-            "blood": 1745125,
-            "ultra": 1940433
+            "dew": 755830,
+            "dew_cc": 752640,
+            "c": 1034000,
+            "rust": 1179000,
+            "zig": 1249000,
+            "goose": 825270,
+            "faun": 2280000,
+            "blood": 1745000,
+            "ultra": 1940000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.7311,
-            "dew_cc": 0.728,
+            "dew": 0.731,
+            "dew_cc": 0.7279,
             "c": 1,
-            "rust": 1.1407,
-            "zig": 1.2083,
-            "goose": 0.7982,
-            "faun": 2.2054,
-            "blood": 1.6879,
-            "ultra": 1.8768
+            "rust": 1.1402,
+            "zig": 1.2079,
+            "goose": 0.7981,
+            "faun": 2.205,
+            "blood": 1.6876,
+            "ultra": 1.8762,
+            "kujo": null
           }
         },
         {
           "name": "sieve",
           "variant": "optimized",
           "ns": {
-            "dew": 234066,
-            "dew_cc": 166048,
-            "c": 314813,
-            "rust": 313584,
-            "zig": 315395,
+            "dew": 234070,
+            "dew_cc": 166050,
+            "c": 314810,
+            "rust": 313580,
+            "zig": 315390,
             "goose": 470000,
-            "faun": 837161,
+            "faun": 837160,
             "blood": 352260,
-            "ultra": 762419
+            "ultra": 762420,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.7435,
-            "dew_cc": 0.5274,
+            "dew_cc": 0.5275,
             "c": 1,
             "rust": 0.9961,
             "zig": 1.0018,
-            "goose": 1.4929,
-            "faun": 2.6592,
-            "blood": 1.1189,
-            "ultra": 2.4218
+            "goose": 1.493,
+            "faun": 2.6593,
+            "blood": 1.119,
+            "ultra": 2.4218,
+            "kujo": null
           }
         },
         {
           "name": "sha256",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1074692,
-            "dew_cc": 1187416,
-            "c": 1193833,
-            "rust": 1218666,
-            "zig": 1175416,
-            "goose": 1246818,
-            "faun": 1656634,
-            "blood": 1250132,
-            "ultra": 2184520
+            "dew": 1075000,
+            "dew_cc": 1187000,
+            "c": 1194000,
+            "rust": 1219000,
+            "zig": 1175000,
+            "goose": 1247000,
+            "faun": 1657000,
+            "blood": 1250000,
+            "ultra": 2185000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.9002,
-            "dew_cc": 0.9946,
+            "dew": 0.9003,
+            "dew_cc": 0.9941,
             "c": 1,
-            "rust": 1.0208,
-            "zig": 0.9846,
+            "rust": 1.0209,
+            "zig": 0.9841,
             "goose": 1.0444,
-            "faun": 1.3877,
-            "blood": 1.0472,
-            "ultra": 1.8298
+            "faun": 1.3878,
+            "blood": 1.0469,
+            "ultra": 1.83,
+            "kujo": null
           }
         },
         {
           "name": "sha256",
           "variant": "optimized",
           "ns": {
-            "dew": 1022214,
+            "dew": 1022000,
             "dew_cc": 940800,
             "c": 734050,
-            "rust": 1261871,
-            "zig": 765157,
-            "goose": 764368,
-            "faun": 1190493,
-            "blood": 731954,
-            "ultra": 1318022
+            "rust": 1262000,
+            "zig": 765160,
+            "goose": 764370,
+            "faun": 1190000,
+            "blood": 731950,
+            "ultra": 1318000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.3926,
+            "dew": 1.3923,
             "dew_cc": 1.2817,
             "c": 1,
-            "rust": 1.7191,
+            "rust": 1.7192,
             "zig": 1.0424,
             "goose": 1.0413,
-            "faun": 1.6218,
+            "faun": 1.6211,
             "blood": 0.9971,
-            "ultra": 1.7955
+            "ultra": 1.7955,
+            "kujo": null
           }
         },
         {
           "name": "chacha20",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2017714,
-            "dew_cc": 1862875,
-            "c": 1591666,
-            "rust": 1590652,
+            "dew": 2018000,
+            "dew_cc": 1863000,
+            "c": 1592000,
+            "rust": 1591000,
             "zig": 1592000,
-            "goose": 1591222,
-            "faun": 3349416,
-            "blood": 1593578,
-            "ultra": 7074708
+            "goose": 1591000,
+            "faun": 3349000,
+            "blood": 1594000,
+            "ultra": 7075000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.2677,
-            "dew_cc": 1.1704,
+            "dew": 1.2676,
+            "dew_cc": 1.1702,
             "c": 1,
             "rust": 0.9994,
-            "zig": 1.0002,
-            "goose": 0.9997,
-            "faun": 2.1043,
-            "blood": 1.0012,
-            "ultra": 4.4448
+            "zig": 1,
+            "goose": 0.9994,
+            "faun": 2.1036,
+            "blood": 1.0013,
+            "ultra": 4.4441,
+            "kujo": null
           }
         },
         {
           "name": "chacha20",
           "variant": "optimized",
           "ns": {
-            "dew": 1820375,
-            "dew_cc": 1893875,
-            "c": 764368,
-            "rust": 835022,
-            "zig": 504034,
-            "goose": 620375,
-            "faun": 2177944,
-            "blood": 504182,
-            "ultra": 3369479
+            "dew": 1820000,
+            "dew_cc": 1894000,
+            "c": 764370,
+            "rust": 835020,
+            "zig": 504030,
+            "goose": 620380,
+            "faun": 2178000,
+            "blood": 504180,
+            "ultra": 3369000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 2.3815,
-            "dew_cc": 2.4777,
+            "dew": 2.381,
+            "dew_cc": 2.4779,
             "c": 1,
             "rust": 1.0924,
             "zig": 0.6594,
             "goose": 0.8116,
-            "faun": 2.8493,
+            "faun": 2.8494,
             "blood": 0.6596,
-            "ultra": 4.4082
+            "ultra": 4.4076,
+            "kujo": null
           }
         },
         {
@@ -5211,14 +5608,15 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "variant": "idiomatic",
           "ns": {
             "dew": 165170,
-            "dew_cc": 165986,
+            "dew_cc": 165990,
             "c": 136200,
-            "rust": 147649,
-            "zig": 144465,
+            "rust": 147650,
+            "zig": 144470,
             "goose": 146670,
-            "faun": 251888,
-            "blood": 152218,
-            "ultra": 9373833
+            "faun": 251890,
+            "blood": 152220,
+            "ultra": 9374000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.2127,
@@ -5229,7 +5627,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 1.0769,
             "faun": 1.8494,
             "blood": 1.1176,
-            "ultra": 68.824
+            "ultra": 68.8253,
+            "kujo": null
           }
         },
         {
@@ -5237,14 +5636,15 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "variant": "optimized",
           "ns": {
             "dew": 72370,
-            "dew_cc": 96101,
-            "c": 76472,
-            "rust": 52881,
-            "zig": 58072,
-            "goose": 80863,
-            "faun": 94244,
-            "blood": 65635,
-            "ultra": 3978527
+            "dew_cc": 96100,
+            "c": 76470,
+            "rust": 52880,
+            "zig": 58070,
+            "goose": 80860,
+            "faun": 94240,
+            "blood": 65640,
+            "ultra": 3979000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.9464,
@@ -5254,56 +5654,61 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "zig": 0.7594,
             "goose": 1.0574,
             "faun": 1.2324,
-            "blood": 0.8583,
-            "ultra": 52.0259
+            "blood": 0.8584,
+            "ultra": 52.0335,
+            "kujo": null
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 1.1134,
+          "dew": 1.1133,
           "dew_cc": 1.1019,
           "c": 1,
           "rust": 1.0631,
-          "zig": 0.9494,
-          "goose": 1.0228,
-          "faun": 1.9143,
+          "zig": 0.9493,
+          "goose": 1.0227,
+          "faun": 1.9142,
           "blood": 1.0282,
-          "ultra": 5.6562
+          "ultra": 5.656,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 1.0029,
-          "dew_cc": 1.0081,
+          "dew_cc": 1.0079,
           "c": 1,
-          "rust": 1.0598,
-          "zig": 1.0599,
-          "goose": 0.9733,
-          "faun": 1.8577,
-          "blood": 1.1859,
-          "ultra": 5.6932
+          "rust": 1.0597,
+          "zig": 1.0597,
+          "goose": 0.9732,
+          "faun": 1.8575,
+          "blood": 1.1858,
+          "ultra": 5.6927,
+          "kujo": null
         },
         "optimized": {
-          "dew": 1.236,
-          "dew_cc": 1.2045,
+          "dew": 1.2358,
+          "dew_cc": 1.2046,
           "c": 1,
           "rust": 1.0665,
           "zig": 0.8504,
           "goose": 1.0747,
-          "faun": 1.9727,
+          "faun": 1.9725,
           "blood": 0.8915,
-          "ultra": 5.6195
+          "ultra": 5.6196,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 379.4,
-        "dew_cc": 427.6,
-        "c": 463.7,
-        "rust": 2355.6,
-        "zig": 638.6,
-        "goose": 529.6,
-        "faun": 318.6,
-        "blood": 476.2,
-        "ultra": 16.1
+        "dew": 379,
+        "dew_cc": 428,
+        "c": 464,
+        "rust": 2356,
+        "zig": 639,
+        "goose": 530,
+        "faun": 319,
+        "blood": 476,
+        "ultra": 16,
+        "kujo": null
       },
       "binKiB": {
         "dew": 467.7,
@@ -5314,7 +5719,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "goose": 74.5,
         "faun": 96.8,
         "blood": 197.6,
-        "ultra": 114
+        "ultra": 114,
+        "kujo": null
       }
     },
     {
@@ -5325,52 +5731,56 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "name": "json_parse",
           "variant": "idiomatic",
           "ns": {
-            "dew": 160941,
-            "dew_cc": 172026,
-            "c": 149253,
-            "rust": 87466,
-            "zig": 83953,
+            "dew": 160940,
+            "dew_cc": 172030,
+            "c": 149250,
+            "rust": 87470,
+            "zig": 83950,
             "goose": 201140,
-            "faun": 181496,
-            "blood": 110732,
-            "ultra": 206318
+            "faun": 181500,
+            "blood": 110730,
+            "ultra": 206320,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.0783,
             "dew_cc": 1.1526,
             "c": 1,
-            "rust": 0.586,
+            "rust": 0.5861,
             "zig": 0.5625,
-            "goose": 1.3476,
-            "faun": 1.216,
+            "goose": 1.3477,
+            "faun": 1.2161,
             "blood": 0.7419,
-            "ultra": 1.3823
+            "ultra": 1.3824,
+            "kujo": null
           }
         },
         {
           "name": "json_parse",
           "variant": "optimized",
           "ns": {
-            "dew": 140079,
-            "dew_cc": 172011,
-            "c": 77982,
-            "rust": 76906,
-            "zig": 72078,
-            "goose": 67629,
-            "faun": 149101,
-            "blood": 71988,
-            "ultra": 175212
+            "dew": 140080,
+            "dew_cc": 172010,
+            "c": 77980,
+            "rust": 76910,
+            "zig": 72080,
+            "goose": 67630,
+            "faun": 149100,
+            "blood": 71990,
+            "ultra": 175210,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.7963,
+            "dew": 1.7964,
             "dew_cc": 2.2058,
             "c": 1,
-            "rust": 0.9862,
+            "rust": 0.9863,
             "zig": 0.9243,
-            "goose": 0.8672,
+            "goose": 0.8673,
             "faun": 1.912,
-            "blood": 0.9231,
-            "ultra": 2.2468
+            "blood": 0.9232,
+            "ultra": 2.2469,
+            "kujo": null
           }
         },
         {
@@ -5378,14 +5788,15 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "variant": "idiomatic",
           "ns": {
             "dew": 725900,
-            "dew_cc": 516428,
-            "c": 456375,
-            "rust": 628538,
-            "zig": 505107,
-            "goose": 593208,
-            "faun": 974383,
-            "blood": 879335,
-            "ultra": 875473
+            "dew_cc": 516430,
+            "c": 456380,
+            "rust": 628540,
+            "zig": 505110,
+            "goose": 593210,
+            "faun": 974380,
+            "blood": 879340,
+            "ultra": 875470,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.5906,
@@ -5396,100 +5807,108 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 1.2998,
             "faun": 2.135,
             "blood": 1.9268,
-            "ultra": 1.9183
+            "ultra": 1.9183,
+            "kujo": null
           }
         },
         {
           "name": "csv_parse",
           "variant": "optimized",
           "ns": {
-            "dew": 629478,
-            "dew_cc": 516607,
-            "c": 426371,
-            "rust": 429286,
-            "zig": 439484,
+            "dew": 629480,
+            "dew_cc": 516610,
+            "c": 426370,
+            "rust": 429290,
+            "zig": 439480,
             "goose": 472870,
-            "faun": 582186,
-            "blood": 415409,
-            "ultra": 700680
+            "faun": 582190,
+            "blood": 415410,
+            "ultra": 700680,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.4764,
             "dew_cc": 1.2116,
             "c": 1,
             "rust": 1.0068,
-            "zig": 1.0308,
+            "zig": 1.0307,
             "goose": 1.1091,
-            "faun": 1.3654,
+            "faun": 1.3655,
             "blood": 0.9743,
-            "ultra": 1.6434
+            "ultra": 1.6434,
+            "kujo": null
           }
         },
         {
           "name": "base64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 308916,
-            "dew_cc": 315744,
-            "c": 266604,
-            "rust": 329382,
-            "zig": 279866,
-            "goose": 305391,
-            "faun": 431025,
-            "blood": 353391,
-            "ultra": 426733
+            "dew": 308920,
+            "dew_cc": 315740,
+            "c": 266600,
+            "rust": 329380,
+            "zig": 279870,
+            "goose": 305390,
+            "faun": 431020,
+            "blood": 353390,
+            "ultra": 426730,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.1587,
             "dew_cc": 1.1843,
             "c": 1,
             "rust": 1.2355,
-            "zig": 1.0497,
+            "zig": 1.0498,
             "goose": 1.1455,
             "faun": 1.6167,
             "blood": 1.3255,
-            "ultra": 1.6006
+            "ultra": 1.6006,
+            "kujo": null
           }
         },
         {
           "name": "base64",
           "variant": "optimized",
           "ns": {
-            "dew": 240101,
-            "dew_cc": 269924,
-            "c": 235746,
+            "dew": 240100,
+            "dew_cc": 269920,
+            "c": 235750,
             "rust": 238040,
-            "zig": 247807,
-            "goose": 247578,
-            "faun": 301537,
-            "blood": 249822,
-            "ultra": 286195
+            "zig": 247810,
+            "goose": 247580,
+            "faun": 301540,
+            "blood": 249820,
+            "ultra": 286190,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.0185,
-            "dew_cc": 1.145,
+            "dew_cc": 1.1449,
             "c": 1,
             "rust": 1.0097,
             "zig": 1.0512,
             "goose": 1.0502,
             "faun": 1.2791,
             "blood": 1.0597,
-            "ultra": 1.214
+            "ultra": 1.214,
+            "kujo": null
           }
         },
         {
           "name": "lz_compress",
           "variant": "idiomatic",
           "ns": {
-            "dew": 364525,
-            "dew_cc": 368864,
-            "c": 301777,
-            "rust": 332475,
-            "zig": 303534,
-            "goose": 345973,
-            "faun": 537126,
-            "blood": 384569,
-            "ultra": 464475
+            "dew": 364520,
+            "dew_cc": 368860,
+            "c": 301780,
+            "rust": 332480,
+            "zig": 303530,
+            "goose": 345970,
+            "faun": 537130,
+            "blood": 384570,
+            "ultra": 464480,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.2079,
@@ -5497,25 +5916,27 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "c": 1,
             "rust": 1.1017,
             "zig": 1.0058,
-            "goose": 1.1465,
+            "goose": 1.1464,
             "faun": 1.7799,
             "blood": 1.2743,
-            "ultra": 1.5391
+            "ultra": 1.5391,
+            "kujo": null
           }
         },
         {
           "name": "lz_compress",
           "variant": "optimized",
           "ns": {
-            "dew": 309847,
-            "dew_cc": 267574,
-            "c": 243534,
-            "rust": 249924,
+            "dew": 309850,
+            "dew_cc": 267570,
+            "c": 243530,
+            "rust": 249920,
             "zig": 245500,
-            "goose": 301543,
-            "faun": 441575,
-            "blood": 256626,
-            "ultra": 272996
+            "goose": 301540,
+            "faun": 441570,
+            "blood": 256630,
+            "ultra": 273000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.2723,
@@ -5526,22 +5947,24 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 1.2382,
             "faun": 1.8132,
             "blood": 1.0538,
-            "ultra": 1.121
+            "ultra": 1.121,
+            "kujo": null
           }
         },
         {
           "name": "expr_eval",
           "variant": "idiomatic",
           "ns": {
-            "dew": 571884,
-            "dew_cc": 485758,
-            "c": 496833,
-            "rust": 457962,
-            "zig": 443468,
+            "dew": 571880,
+            "dew_cc": 485760,
+            "c": 496830,
+            "rust": 457960,
+            "zig": 443470,
             "goose": 405250,
-            "faun": 822269,
-            "blood": 413763,
-            "ultra": 699365
+            "faun": 822270,
+            "blood": 413760,
+            "ultra": 699370,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.1511,
@@ -5552,22 +5975,24 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 0.8157,
             "faun": 1.655,
             "blood": 0.8328,
-            "ultra": 1.4076
+            "ultra": 1.4077,
+            "kujo": null
           }
         },
         {
           "name": "expr_eval",
           "variant": "optimized",
           "ns": {
-            "dew": 455375,
+            "dew": 455380,
             "dew_cc": 486800,
-            "c": 375666,
-            "rust": 408591,
-            "zig": 379461,
-            "goose": 414685,
-            "faun": 640719,
-            "blood": 420784,
-            "ultra": 587245
+            "c": 375670,
+            "rust": 408590,
+            "zig": 379460,
+            "goose": 414690,
+            "faun": 640720,
+            "blood": 420780,
+            "ultra": 587250,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.2122,
@@ -5576,9 +6001,10 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "rust": 1.0876,
             "zig": 1.0101,
             "goose": 1.1039,
-            "faun": 1.7056,
+            "faun": 1.7055,
             "blood": 1.1201,
-            "ultra": 1.5632
+            "ultra": 1.5632,
+            "kujo": null
           }
         }
       ],
@@ -5592,18 +6018,20 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "goose": 1.0999,
           "faun": 1.6241,
           "blood": 1.0851,
-          "ultra": 1.5342
+          "ultra": 1.5342,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 1.2254,
           "dew_cc": 1.1304,
           "c": 1,
           "rust": 1.0025,
-          "zig": 0.8988,
+          "zig": 0.8989,
           "goose": 1.1341,
           "faun": 1.6536,
           "blood": 1.1499,
-          "ultra": 1.5585
+          "ultra": 1.5586,
+          "kujo": null
         },
         "optimized": {
           "dew": 1.3303,
@@ -5611,22 +6039,24 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "c": 1,
           "rust": 1.0227,
           "zig": 1.0039,
-          "goose": 1.0666,
+          "goose": 1.0667,
           "faun": 1.5951,
-          "blood": 1.0238,
-          "ultra": 1.5102
+          "blood": 1.0239,
+          "ultra": 1.5102,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 399.3,
-        "dew_cc": 438.9,
-        "c": 383.9,
-        "rust": 2386.7,
-        "zig": 1418.5,
-        "goose": 528.6,
-        "faun": 253.6,
-        "blood": 485.9,
-        "ultra": 7.8
+        "dew": 399,
+        "dew_cc": 439,
+        "c": 384,
+        "rust": 2387,
+        "zig": 1418,
+        "goose": 529,
+        "faun": 254,
+        "blood": 486,
+        "ultra": 8,
+        "kujo": null
       },
       "binKiB": {
         "dew": 516.5,
@@ -5637,7 +6067,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "goose": 91.5,
         "faun": 96.8,
         "blood": 213.7,
-        "ultra": 65.5
+        "ultra": 65.5,
+        "kujo": null
       }
     },
     {
@@ -5649,43 +6080,46 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "variant": "idiomatic",
           "ns": {
             "dew": 1160000,
-            "dew_cc": 4718500,
-            "c": 4443500,
-            "rust": 1017796,
-            "zig": 2744666,
-            "goose": 1429857,
-            "faun": 5518750,
-            "blood": 851481,
-            "ultra": 5441834
+            "dew_cc": 4718000,
+            "c": 4444000,
+            "rust": 1018000,
+            "zig": 2745000,
+            "goose": 1430000,
+            "faun": 5519000,
+            "blood": 851480,
+            "ultra": 5442000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.2611,
-            "dew_cc": 1.0619,
+            "dew": 0.261,
+            "dew_cc": 1.0617,
             "c": 1,
             "rust": 0.2291,
             "zig": 0.6177,
             "goose": 0.3218,
-            "faun": 1.242,
+            "faun": 1.2419,
             "blood": 0.1916,
-            "ultra": 1.2247
+            "ultra": 1.2246,
+            "kujo": null
           }
         },
         {
           "name": "sort_u64",
           "variant": "optimized",
           "ns": {
-            "dew": 1109666,
+            "dew": 1110000,
             "dew_cc": 703000,
             "c": 563520,
-            "rust": 506274,
+            "rust": 506270,
             "zig": 565000,
             "goose": 545960,
-            "faun": 887633,
-            "blood": 592661,
-            "ultra": 825335
+            "faun": 887630,
+            "blood": 592660,
+            "ultra": 825340,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.9692,
+            "dew": 1.9698,
             "dew_cc": 1.2475,
             "c": 1,
             "rust": 0.8984,
@@ -5693,25 +6127,27 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 0.9688,
             "faun": 1.5752,
             "blood": 1.0517,
-            "ultra": 1.4646
+            "ultra": 1.4646,
+            "kujo": null
           }
         },
         {
           "name": "sort_u32",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1004500,
-            "dew_cc": 4724333,
-            "c": 4392333,
-            "rust": 972315,
-            "zig": 2605200,
-            "goose": 1397300,
-            "faun": 5336166,
-            "blood": 525438,
-            "ultra": 5397437
+            "dew": 1004000,
+            "dew_cc": 4724000,
+            "c": 4392000,
+            "rust": 972320,
+            "zig": 2605000,
+            "goose": 1397000,
+            "faun": 5336000,
+            "blood": 525440,
+            "ultra": 5397000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.2287,
+            "dew": 0.2286,
             "dew_cc": 1.0756,
             "c": 1,
             "rust": 0.2214,
@@ -5719,22 +6155,24 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 0.3181,
             "faun": 1.2149,
             "blood": 0.1196,
-            "ultra": 1.2288
+            "ultra": 1.2288,
+            "kujo": null
           }
         },
         {
           "name": "sort_u32",
           "variant": "optimized",
           "ns": {
-            "dew": 764526,
-            "dew_cc": 392676,
-            "c": 369583,
-            "rust": 307387,
-            "zig": 367972,
+            "dew": 764530,
+            "dew_cc": 392680,
+            "c": 369580,
+            "rust": 307390,
+            "zig": 367970,
             "goose": 335000,
-            "faun": 526488,
-            "blood": 333256,
-            "ultra": 499973
+            "faun": 526490,
+            "blood": 333260,
+            "ultra": 499970,
+            "kujo": null
           },
           "ratios": {
             "dew": 2.0686,
@@ -5743,9 +6181,10 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "rust": 0.8317,
             "zig": 0.9956,
             "goose": 0.9064,
-            "faun": 1.4245,
+            "faun": 1.4246,
             "blood": 0.9017,
-            "ultra": 1.3528
+            "ultra": 1.3528,
+            "kujo": null
           }
         },
         {
@@ -5755,12 +6194,13 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "dew": 8266000,
             "dew_cc": 9030000,
             "c": 7849000,
-            "rust": 7851167,
+            "rust": 7851000,
             "zig": 7888000,
             "goose": 7804000,
-            "faun": 13047166,
-            "blood": 7751334,
-            "ultra": 8253459
+            "faun": 13047000,
+            "blood": 7751000,
+            "ultra": 8253000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.0531,
@@ -5769,35 +6209,38 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "rust": 1.0003,
             "zig": 1.005,
             "goose": 0.9943,
-            "faun": 1.6623,
-            "blood": 0.9876,
-            "ultra": 1.0515
+            "faun": 1.6622,
+            "blood": 0.9875,
+            "ultra": 1.0515,
+            "kujo": null
           }
         },
         {
           "name": "binary_search",
           "variant": "optimized",
           "ns": {
-            "dew": 873187,
-            "dew_cc": 1627111,
+            "dew": 873190,
+            "dew_cc": 1627000,
             "c": 1598000,
-            "rust": 1589953,
-            "zig": 1574777,
-            "goose": 1471700,
-            "faun": 9346083,
-            "blood": 2281902,
-            "ultra": 8408375
+            "rust": 1590000,
+            "zig": 1575000,
+            "goose": 1472000,
+            "faun": 9346000,
+            "blood": 2282000,
+            "ultra": 8408000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.5464,
-            "dew_cc": 1.0182,
+            "dew_cc": 1.0181,
             "c": 1,
             "rust": 0.995,
-            "zig": 0.9855,
-            "goose": 0.921,
+            "zig": 0.9856,
+            "goose": 0.9212,
             "faun": 5.8486,
             "blood": 1.428,
-            "ultra": 5.2618
+            "ultra": 5.2616,
+            "kujo": null
           }
         },
         {
@@ -5806,50 +6249,54 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ns": {
             "dew": 2483000,
             "dew_cc": 9176000,
-            "c": 3308500,
-            "rust": 4449250,
-            "zig": 4875333,
+            "c": 3308000,
+            "rust": 4449000,
+            "zig": 4875000,
             "goose": 3551000,
-            "faun": 7473562,
-            "blood": 4430764,
-            "ultra": 6834604
+            "faun": 7474000,
+            "blood": 4431000,
+            "ultra": 6835000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.7505,
-            "dew_cc": 2.7735,
+            "dew": 0.7506,
+            "dew_cc": 2.7739,
             "c": 1,
-            "rust": 1.3448,
-            "zig": 1.4736,
-            "goose": 1.0733,
-            "faun": 2.2589,
-            "blood": 1.3392,
-            "ultra": 2.0658
+            "rust": 1.3449,
+            "zig": 1.4737,
+            "goose": 1.0735,
+            "faun": 2.2594,
+            "blood": 1.3395,
+            "ultra": 2.0662,
+            "kujo": null
           }
         },
         {
           "name": "string_search",
           "variant": "optimized",
           "ns": {
-            "dew": 1382333,
+            "dew": 1382000,
             "dew_cc": 9176000,
-            "c": 446419,
-            "rust": 401974,
-            "zig": 1194916,
-            "goose": 6352500,
-            "faun": 2041404,
-            "blood": 2632958,
-            "ultra": 6864542
+            "c": 446420,
+            "rust": 401970,
+            "zig": 1195000,
+            "goose": 6353000,
+            "faun": 2041000,
+            "blood": 2633000,
+            "ultra": 6865000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 3.0965,
-            "dew_cc": 20.5547,
+            "dew": 3.0957,
+            "dew_cc": 20.5546,
             "c": 1,
             "rust": 0.9004,
-            "zig": 2.6767,
-            "goose": 14.2299,
-            "faun": 4.5728,
+            "zig": 2.6769,
+            "goose": 14.231,
+            "faun": 4.5719,
             "blood": 5.898,
-            "ultra": 15.3769
+            "ultra": 15.3779,
+            "kujo": null
           }
         }
       ],
@@ -5860,44 +6307,48 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "c": 1,
           "rust": 0.6799,
           "zig": 1.0456,
-          "goose": 1.029,
+          "goose": 1.0291,
           "faun": 2.0722,
           "blood": 0.8375,
-          "ultra": 2.1874
+          "ultra": 2.1874,
+          "kujo": null
         },
         "idiomatic": {
-          "dew": 0.4661,
+          "dew": 0.466,
           "dew_cc": 1.3817,
           "c": 1,
           "rust": 0.5111,
-          "zig": 0.8582,
+          "zig": 0.8583,
           "goose": 0.5749,
-          "faun": 1.5428,
-          "blood": 0.4172,
-          "ultra": 1.3446
+          "faun": 1.5429,
+          "blood": 0.4173,
+          "ultra": 1.3447,
+          "kujo": null
         },
         "optimized": {
           "dew": 1.6203,
-          "dew_cc": 2.295,
+          "dew_cc": 2.2949,
           "c": 1,
           "rust": 0.9045,
-          "zig": 1.2738,
-          "goose": 1.8418,
-          "faun": 2.7833,
+          "zig": 1.2739,
+          "goose": 1.842,
+          "faun": 2.7832,
           "blood": 1.6811,
-          "ultra": 3.5583
+          "ultra": 3.5583,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 440.6,
-        "dew_cc": 419.9,
-        "c": 343.9,
-        "rust": 2292.7,
-        "zig": 919.6,
+        "dew": 441,
+        "dew_cc": 420,
+        "c": 344,
+        "rust": 2293,
+        "zig": 920,
         "goose": 549,
-        "faun": 168.8,
-        "blood": 581.2,
-        "ultra": 5.8
+        "faun": 169,
+        "blood": 581,
+        "ultra": 6,
+        "kujo": null
       },
       "binKiB": {
         "dew": 598.3,
@@ -5908,7 +6359,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "goose": 75.6,
         "faun": 80.7,
         "blood": 246.2,
-        "ultra": 65.8
+        "ultra": 65.8,
+        "kujo": null
       }
     },
     {
@@ -5919,41 +6371,44 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "name": "dijkstra",
           "variant": "idiomatic",
           "ns": {
-            "dew": 803166,
-            "dew_cc": 1033625,
-            "c": 609571,
-            "rust": 776666,
-            "zig": 644785,
-            "goose": 739818,
-            "faun": 1173380,
-            "blood": 676086,
-            "ultra": 1255613
+            "dew": 803170,
+            "dew_cc": 1034000,
+            "c": 609570,
+            "rust": 776670,
+            "zig": 644780,
+            "goose": 739820,
+            "faun": 1173000,
+            "blood": 676090,
+            "ultra": 1256000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.3176,
-            "dew_cc": 1.6957,
+            "dew_cc": 1.6963,
             "c": 1,
             "rust": 1.2741,
             "zig": 1.0578,
             "goose": 1.2137,
-            "faun": 1.9249,
+            "faun": 1.9243,
             "blood": 1.1091,
-            "ultra": 2.0598
+            "ultra": 2.0605,
+            "kujo": null
           }
         },
         {
           "name": "dijkstra",
           "variant": "optimized",
           "ns": {
-            "dew": 251807,
+            "dew": 251810,
             "dew_cc": 663900,
-            "c": 421419,
-            "rust": 430068,
-            "zig": 413787,
-            "goose": 444933,
-            "faun": 1035726,
-            "blood": 473468,
-            "ultra": 1030987
+            "c": 421420,
+            "rust": 430070,
+            "zig": 413790,
+            "goose": 444930,
+            "faun": 1036000,
+            "blood": 473470,
+            "ultra": 1031000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.5975,
@@ -5962,50 +6417,54 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "rust": 1.0205,
             "zig": 0.9819,
             "goose": 1.0558,
-            "faun": 2.4577,
+            "faun": 2.4584,
             "blood": 1.1235,
-            "ultra": 2.4465
+            "ultra": 2.4465,
+            "kujo": null
           }
         },
         {
           "name": "kruskal_mst",
           "variant": "idiomatic",
           "ns": {
-            "dew": 949266,
-            "dew_cc": 2913200,
-            "c": 2661400,
-            "rust": 739349,
+            "dew": 949270,
+            "dew_cc": 2913000,
+            "c": 2661000,
+            "rust": 739350,
             "zig": 1778000,
-            "goose": 997071,
-            "faun": 4384764,
-            "blood": 2381916,
-            "ultra": 3291510
+            "goose": 997070,
+            "faun": 4385000,
+            "blood": 2382000,
+            "ultra": 3292000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.3567,
-            "dew_cc": 1.0946,
+            "dew_cc": 1.0947,
             "c": 1,
             "rust": 0.2778,
-            "zig": 0.6681,
-            "goose": 0.3746,
-            "faun": 1.6475,
-            "blood": 0.895,
-            "ultra": 1.2368
+            "zig": 0.6682,
+            "goose": 0.3747,
+            "faun": 1.6479,
+            "blood": 0.8952,
+            "ultra": 1.2371,
+            "kujo": null
           }
         },
         {
           "name": "kruskal_mst",
           "variant": "optimized",
           "ns": {
-            "dew": 313733,
-            "dew_cc": 328891,
+            "dew": 313730,
+            "dew_cc": 328890,
             "c": 246130,
-            "rust": 224464,
-            "zig": 249666,
-            "goose": 262153,
-            "faun": 602175,
-            "blood": 285128,
-            "ultra": 384919
+            "rust": 224460,
+            "zig": 249670,
+            "goose": 262150,
+            "faun": 602170,
+            "blood": 285130,
+            "ultra": 384920,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.2747,
@@ -6015,23 +6474,25 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "zig": 1.0144,
             "goose": 1.0651,
             "faun": 2.4466,
-            "blood": 1.1584,
-            "ultra": 1.5639
+            "blood": 1.1585,
+            "ultra": 1.5639,
+            "kujo": null
           }
         },
         {
           "name": "graph_scc_bfs",
           "variant": "idiomatic",
           "ns": {
-            "dew": 597818,
-            "dew_cc": 614619,
-            "c": 416392,
-            "rust": 486641,
-            "zig": 461913,
+            "dew": 597820,
+            "dew_cc": 614620,
+            "c": 416390,
+            "rust": 486640,
+            "zig": 461910,
             "goose": 451360,
-            "faun": 863106,
-            "blood": 478383,
-            "ultra": 799833
+            "faun": 863110,
+            "blood": 478380,
+            "ultra": 799830,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.4357,
@@ -6042,22 +6503,24 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 1.084,
             "faun": 2.0728,
             "blood": 1.1489,
-            "ultra": 1.9209
+            "ultra": 1.9209,
+            "kujo": null
           }
         },
         {
           "name": "graph_scc_bfs",
           "variant": "optimized",
           "ns": {
-            "dew": 392588,
-            "dew_cc": 425354,
-            "c": 321657,
+            "dew": 392590,
+            "dew_cc": 425350,
+            "c": 321660,
             "rust": 339280,
-            "zig": 359945,
-            "goose": 366527,
-            "faun": 578057,
-            "blood": 375036,
-            "ultra": 577196
+            "zig": 359940,
+            "goose": 366530,
+            "faun": 578060,
+            "blood": 375040,
+            "ultra": 577200,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.2205,
@@ -6068,32 +6531,35 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 1.1395,
             "faun": 1.7971,
             "blood": 1.166,
-            "ultra": 1.7944
+            "ultra": 1.7944,
+            "kujo": null
           }
         }
       ],
       "geomean": {
         "all": {
           "dew": 0.9252,
-          "dew_cc": 1.403,
+          "dew_cc": 1.4031,
           "c": 1,
           "rust": 0.8605,
           "zig": 0.9778,
           "goose": 0.9263,
           "faun": 2.0351,
-          "blood": 1.0957,
-          "ultra": 1.7963
+          "blood": 1.0958,
+          "ultra": 1.7965,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 0.8771,
-          "dew_cc": 1.3993,
+          "dew_cc": 1.3995,
           "c": 1,
           "rust": 0.7451,
           "zig": 0.9221,
-          "goose": 0.7899,
-          "faun": 1.8733,
-          "blood": 1.0448,
-          "ultra": 1.6978
+          "goose": 0.79,
+          "faun": 1.8732,
+          "blood": 1.0449,
+          "ultra": 1.6981,
+          "kujo": null
         },
         "optimized": {
           "dew": 0.976,
@@ -6102,21 +6568,23 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "rust": 0.9939,
           "zig": 1.0368,
           "goose": 1.0862,
-          "faun": 2.2108,
+          "faun": 2.211,
           "blood": 1.1492,
-          "ultra": 1.9006
+          "ultra": 1.9006,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 410.4,
-        "dew_cc": 418.9,
-        "c": 176.1,
-        "rust": 2150.2,
-        "zig": 792.9,
-        "goose": 586.3,
-        "faun": 164.2,
-        "blood": 515.9,
-        "ultra": 6.6
+        "dew": 410,
+        "dew_cc": 419,
+        "c": 176,
+        "rust": 2150,
+        "zig": 793,
+        "goose": 586,
+        "faun": 164,
+        "blood": 516,
+        "ultra": 7,
+        "kujo": null
       },
       "binKiB": {
         "dew": 532.9,
@@ -6127,7 +6595,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "goose": 74.5,
         "faun": 80.7,
         "blood": 213.7,
-        "ultra": 49.3
+        "ultra": 49.3,
+        "kujo": null
       }
     },
     {
@@ -6138,26 +6607,28 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "name": "hashmap_u64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 3226333,
+            "dew": 3226000,
             "dew_cc": 3522000,
-            "c": 2187500,
-            "rust": 1609458,
-            "zig": 4626500,
+            "c": 2188000,
+            "rust": 1609000,
+            "zig": 4627000,
             "goose": 2571000,
-            "faun": 4133417,
-            "blood": 959552,
-            "ultra": 3247944
+            "faun": 4133000,
+            "blood": 959550,
+            "ultra": 3248000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.4749,
-            "dew_cc": 1.6101,
+            "dew": 1.4744,
+            "dew_cc": 1.6097,
             "c": 1,
-            "rust": 0.7358,
-            "zig": 2.115,
-            "goose": 1.1753,
-            "faun": 1.8896,
-            "blood": 0.4387,
-            "ultra": 1.4848
+            "rust": 0.7354,
+            "zig": 2.1147,
+            "goose": 1.175,
+            "faun": 1.8889,
+            "blood": 0.4386,
+            "ultra": 1.4845,
+            "kujo": null
           }
         },
         {
@@ -6165,40 +6636,43 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "variant": "optimized",
           "ns": {
             "dew": 2567000,
-            "dew_cc": 1327800,
+            "dew_cc": 1328000,
             "c": 1188000,
-            "rust": 1137098,
-            "zig": 1198545,
-            "goose": 1130416,
-            "faun": 2025148,
-            "blood": 1279745,
-            "ultra": 1442865
+            "rust": 1137000,
+            "zig": 1199000,
+            "goose": 1130000,
+            "faun": 2025000,
+            "blood": 1280000,
+            "ultra": 1443000,
+            "kujo": null
           },
           "ratios": {
             "dew": 2.1608,
-            "dew_cc": 1.1177,
+            "dew_cc": 1.1178,
             "c": 1,
-            "rust": 0.9572,
-            "zig": 1.0089,
-            "goose": 0.9515,
-            "faun": 1.7047,
-            "blood": 1.0772,
-            "ultra": 1.2145
+            "rust": 0.9571,
+            "zig": 1.0093,
+            "goose": 0.9512,
+            "faun": 1.7045,
+            "blood": 1.0774,
+            "ultra": 1.2146,
+            "kujo": null
           }
         },
         {
           "name": "hashmap_str",
           "variant": "idiomatic",
           "ns": {
-            "dew": 746526,
-            "dew_cc": 781388,
-            "c": 412562,
-            "rust": 2214034,
-            "zig": 420848,
-            "goose": 300755,
-            "faun": 2003303,
-            "blood": 479201,
-            "ultra": 1203739
+            "dew": 746530,
+            "dew_cc": 781390,
+            "c": 412560,
+            "rust": 2214000,
+            "zig": 420850,
+            "goose": 300750,
+            "faun": 2003000,
+            "blood": 479200,
+            "ultra": 1204000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.8095,
@@ -6207,35 +6681,38 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "rust": 5.3665,
             "zig": 1.0201,
             "goose": 0.729,
-            "faun": 4.8558,
+            "faun": 4.8551,
             "blood": 1.1615,
-            "ultra": 2.9177
+            "ultra": 2.9184,
+            "kujo": null
           }
         },
         {
           "name": "hashmap_str",
           "variant": "optimized",
           "ns": {
-            "dew": 175788,
-            "dew_cc": 212333,
-            "c": 197074,
-            "rust": 177258,
-            "zig": 176704,
-            "goose": 201867,
-            "faun": 355791,
-            "blood": 182875,
-            "ultra": 255991
+            "dew": 175790,
+            "dew_cc": 212330,
+            "c": 197070,
+            "rust": 177260,
+            "zig": 176700,
+            "goose": 201870,
+            "faun": 355790,
+            "blood": 182880,
+            "ultra": 255990,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.892,
             "dew_cc": 1.0774,
             "c": 1,
-            "rust": 0.8994,
+            "rust": 0.8995,
             "zig": 0.8966,
-            "goose": 1.0243,
+            "goose": 1.0244,
             "faun": 1.8054,
             "blood": 0.928,
-            "ultra": 1.299
+            "ultra": 1.299,
+            "kujo": null
           }
         },
         {
@@ -6243,66 +6720,71 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "variant": "stdlib",
           "ns": {
             "dew": 5669000,
-            "dew_cc": 6018500,
-            "c": 4227666,
-            "rust": 4431264,
-            "zig": 4592333,
-            "goose": 4518666,
+            "dew_cc": 6019000,
+            "c": 4228000,
+            "rust": 4431000,
+            "zig": 4592000,
+            "goose": 4519000,
             "faun": 8537000,
-            "blood": 3727777,
-            "ultra": 5780312
+            "blood": 3728000,
+            "ultra": 5780000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.3409,
+            "dew": 1.3408,
             "dew_cc": 1.4236,
             "c": 1,
-            "rust": 1.0482,
-            "zig": 1.0863,
+            "rust": 1.048,
+            "zig": 1.0861,
             "goose": 1.0688,
-            "faun": 2.0193,
-            "blood": 0.8818,
-            "ultra": 1.3673
+            "faun": 2.0192,
+            "blood": 0.8817,
+            "ultra": 1.3671,
+            "kujo": null
           }
         },
         {
           "name": "bitset_ops",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1093692,
-            "dew_cc": 1088230,
-            "c": 2100142,
-            "rust": 1604546,
+            "dew": 1094000,
+            "dew_cc": 1088000,
+            "c": 2100000,
+            "rust": 1605000,
             "zig": 3080000,
             "goose": 2109000,
-            "faun": 4170666,
-            "blood": 1613092,
-            "ultra": 4069194
+            "faun": 4171000,
+            "blood": 1613000,
+            "ultra": 4069000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.5208,
-            "dew_cc": 0.5182,
+            "dew": 0.521,
+            "dew_cc": 0.5181,
             "c": 1,
-            "rust": 0.764,
-            "zig": 1.4666,
-            "goose": 1.0042,
-            "faun": 1.9859,
+            "rust": 0.7643,
+            "zig": 1.4667,
+            "goose": 1.0043,
+            "faun": 1.9862,
             "blood": 0.7681,
-            "ultra": 1.9376
+            "ultra": 1.9376,
+            "kujo": null
           }
         },
         {
           "name": "bitset_ops",
           "variant": "optimized",
           "ns": {
-            "dew": 6742,
-            "dew_cc": 751789,
+            "dew": 6740,
+            "dew_cc": 751790,
             "c": 669950,
             "rust": 675720,
             "zig": 630500,
-            "goose": 641619,
-            "faun": 646441,
-            "blood": 558963,
-            "ultra": 727364
+            "goose": 641620,
+            "faun": 646440,
+            "blood": 558960,
+            "ultra": 727360,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.0101,
@@ -6313,59 +6795,64 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 0.9577,
             "faun": 0.9649,
             "blood": 0.8343,
-            "ultra": 1.0857
+            "ultra": 1.0857,
+            "kujo": null
           }
         },
         {
           "name": "lru_cache",
           "variant": "stdlib",
           "ns": {
-            "dew": 1079500,
+            "dew": 1079000,
             "dew_cc": 919800,
-            "c": 526291,
-            "rust": 838245,
-            "zig": 2902800,
-            "goose": 887266,
-            "faun": 992904,
-            "blood": 838986,
-            "ultra": 1242950
+            "c": 526290,
+            "rust": 838250,
+            "zig": 2903000,
+            "goose": 887270,
+            "faun": 992900,
+            "blood": 838990,
+            "ultra": 1243000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 2.0511,
+            "dew": 2.0502,
             "dew_cc": 1.7477,
             "c": 1,
-            "rust": 1.5927,
-            "zig": 5.5156,
+            "rust": 1.5928,
+            "zig": 5.516,
             "goose": 1.6859,
             "faun": 1.8866,
-            "blood": 1.5941,
-            "ultra": 2.3617
+            "blood": 1.5942,
+            "ultra": 2.3618,
+            "kujo": null
           }
         },
         {
           "name": "fenwick_tree",
           "variant": "stdlib",
           "ns": {
-            "dew": 3934333,
-            "dew_cc": 3405750,
-            "c": 2401333,
-            "rust": 2421555,
+            "dew": 3934000,
+            "dew_cc": 3406000,
+            "c": 2401000,
+            "rust": 2422000,
             "zig": 2447000,
-            "goose": 2460500,
-            "faun": 3068666,
-            "blood": 2410229,
-            "ultra": 2826066
+            "goose": 2461000,
+            "faun": 3069000,
+            "blood": 2410000,
+            "ultra": 2826000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.6384,
-            "dew_cc": 1.4183,
+            "dew": 1.6385,
+            "dew_cc": 1.4186,
             "c": 1,
-            "rust": 1.0084,
-            "zig": 1.019,
-            "goose": 1.0246,
-            "faun": 1.2779,
+            "rust": 1.0087,
+            "zig": 1.0192,
+            "goose": 1.025,
+            "faun": 1.2782,
             "blood": 1.0037,
-            "ultra": 1.1769
+            "ultra": 1.177,
+            "kujo": null
           }
         }
       ],
@@ -6378,42 +6865,46 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "zig": 1.365,
           "goose": 1.0447,
           "faun": 1.8576,
-          "blood": 0.9175,
-          "ultra": 1.5598
+          "blood": 0.9174,
+          "ultra": 1.5598,
+          "kujo": null
         },
         "idiomatic": {
-          "dew": 1.3577,
-          "dew_cc": 1.3317,
+          "dew": 1.3576,
+          "dew_cc": 1.3316,
           "c": 1,
           "rust": 1.3111,
           "zig": 1.6381,
           "goose": 1.0802,
           "faun": 2.1118,
-          "blood": 0.9058,
-          "ultra": 1.7809
+          "blood": 0.9057,
+          "ultra": 1.7809,
+          "kujo": null
         },
         "optimized": {
           "dew": 0.269,
           "dew_cc": 1.1056,
           "c": 1,
           "rust": 0.954,
-          "zig": 0.9478,
-          "goose": 0.9773,
-          "faun": 1.4374,
+          "zig": 0.9479,
+          "goose": 0.9772,
+          "faun": 1.4373,
           "blood": 0.9413,
-          "ultra": 1.1965
+          "ultra": 1.1965,
+          "kujo": null
         }
       },
       "buildMs": {
         "dew": 403,
-        "dew_cc": 442.9,
-        "c": 423.1,
+        "dew_cc": 443,
+        "c": 423,
         "rust": 2598,
-        "zig": 883.7,
-        "goose": 566.1,
-        "faun": 269.9,
-        "blood": 525.9,
-        "ultra": 7.4
+        "zig": 884,
+        "goose": 566,
+        "faun": 270,
+        "blood": 526,
+        "ultra": 7,
+        "kujo": null
       },
       "binKiB": {
         "dew": 516.9,
@@ -6424,7 +6915,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "goose": 91.3,
         "faun": 129.1,
         "blood": 229.3,
-        "ultra": 65.7
+        "ultra": 65.7,
+        "kujo": null
       }
     },
     {
@@ -6436,25 +6928,27 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "variant": "idiomatic",
           "ns": {
             "dew": 210200,
-            "dew_cc": 216368,
-            "c": 138238,
-            "rust": 481659,
-            "zig": 305968,
-            "goose": 141375,
-            "faun": 1766341,
+            "dew_cc": 216370,
+            "c": 138240,
+            "rust": 481660,
+            "zig": 305970,
+            "goose": 141380,
+            "faun": 1766000,
             "blood": 139860,
-            "ultra": 31556708
+            "ultra": 31557000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.5206,
+            "dew": 1.5205,
             "dew_cc": 1.5652,
             "c": 1,
-            "rust": 3.4843,
+            "rust": 3.4842,
             "zig": 2.2133,
             "goose": 1.0227,
-            "faun": 12.7775,
+            "faun": 12.7749,
             "blood": 1.0117,
-            "ultra": 228.2781
+            "ultra": 228.2769,
+            "kujo": null
           }
         },
         {
@@ -6462,40 +6956,43 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "variant": "optimized",
           "ns": {
             "dew": 241550,
-            "dew_cc": 178961,
-            "c": 129384,
-            "rust": 121212,
-            "zig": 129568,
-            "goose": 133766,
-            "faun": 233899,
-            "blood": 121303,
-            "ultra": 29532625
+            "dew_cc": 178960,
+            "c": 129380,
+            "rust": 121210,
+            "zig": 129570,
+            "goose": 133770,
+            "faun": 233900,
+            "blood": 121300,
+            "ultra": 29533000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.8669,
+            "dew": 1.867,
             "dew_cc": 1.3832,
             "c": 1,
-            "rust": 0.9368,
-            "zig": 1.0014,
+            "rust": 0.9369,
+            "zig": 1.0015,
             "goose": 1.0339,
-            "faun": 1.8078,
+            "faun": 1.8079,
             "blood": 0.9375,
-            "ultra": 228.2556
+            "ultra": 228.2656,
+            "kujo": null
           }
         },
         {
           "name": "conv2d_blur",
           "variant": "idiomatic",
           "ns": {
-            "dew": 276615,
-            "dew_cc": 278674,
-            "c": 268645,
-            "rust": 261976,
+            "dew": 276620,
+            "dew_cc": 278670,
+            "c": 268640,
+            "rust": 261980,
             "zig": 788470,
-            "goose": 281183,
-            "faun": 1915363,
-            "blood": 272399,
-            "ultra": 1808244
+            "goose": 281180,
+            "faun": 1915000,
+            "blood": 272400,
+            "ultra": 1808000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.0297,
@@ -6504,50 +7001,54 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "rust": 0.9752,
             "zig": 2.935,
             "goose": 1.0467,
-            "faun": 7.1297,
+            "faun": 7.1285,
             "blood": 1.014,
-            "ultra": 6.731
+            "ultra": 6.7302,
+            "kujo": null
           }
         },
         {
           "name": "conv2d_blur",
           "variant": "optimized",
           "ns": {
-            "dew": 208227,
-            "dew_cc": 230019,
-            "c": 196135,
-            "rust": 195818,
-            "zig": 191216,
+            "dew": 208230,
+            "dew_cc": 230020,
+            "c": 196130,
+            "rust": 195820,
+            "zig": 191220,
             "goose": 181930,
-            "faun": 278123,
-            "blood": 247388,
-            "ultra": 1273022
+            "faun": 278120,
+            "blood": 247390,
+            "ultra": 1273000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.0617,
             "dew_cc": 1.1728,
             "c": 1,
             "rust": 0.9984,
-            "zig": 0.9749,
+            "zig": 0.975,
             "goose": 0.9276,
             "faun": 1.418,
-            "blood": 1.2613,
-            "ultra": 6.4905
+            "blood": 1.2614,
+            "ultra": 6.4906,
+            "kujo": null
           }
         },
         {
           "name": "prefix_hist",
           "variant": "idiomatic",
           "ns": {
-            "dew": 173513,
-            "dew_cc": 398558,
-            "c": 451363,
-            "rust": 296743,
-            "zig": 610777,
-            "goose": 497619,
-            "faun": 955325,
+            "dew": 173510,
+            "dew_cc": 398560,
+            "c": 451360,
+            "rust": 296740,
+            "zig": 610780,
+            "goose": 497620,
+            "faun": 955330,
             "blood": 331530,
-            "ultra": 409842
+            "ultra": 409840,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.3844,
@@ -6556,135 +7057,146 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "rust": 0.6574,
             "zig": 1.3532,
             "goose": 1.1025,
-            "faun": 2.1165,
+            "faun": 2.1166,
             "blood": 0.7345,
-            "ultra": 0.908
+            "ultra": 0.908,
+            "kujo": null
           }
         },
         {
           "name": "prefix_hist",
           "variant": "optimized",
           "ns": {
-            "dew": 121992,
-            "dew_cc": 135541,
-            "c": 122235,
-            "rust": 115931,
-            "zig": 148827,
-            "goose": 132418,
-            "faun": 851448,
-            "blood": 151701,
-            "ultra": 206778
+            "dew": 121990,
+            "dew_cc": 135540,
+            "c": 122230,
+            "rust": 115930,
+            "zig": 148830,
+            "goose": 132420,
+            "faun": 851450,
+            "blood": 151700,
+            "ultra": 206780,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.998,
             "dew_cc": 1.1089,
             "c": 1,
-            "rust": 0.9484,
-            "zig": 1.2175,
-            "goose": 1.0833,
-            "faun": 6.9657,
+            "rust": 0.9485,
+            "zig": 1.2176,
+            "goose": 1.0834,
+            "faun": 6.966,
             "blood": 1.2411,
-            "ultra": 1.6916
+            "ultra": 1.6917,
+            "kujo": null
           }
         },
         {
           "name": "monte_carlo_pi",
           "variant": "idiomatic",
           "ns": {
-            "dew": 4468666,
-            "dew_cc": 4726333,
+            "dew": 4469000,
+            "dew_cc": 4726000,
             "c": 4279000,
-            "rust": 4341388,
-            "zig": 4341333,
-            "goose": 4341666,
-            "faun": 12121667,
-            "blood": 4342222,
-            "ultra": 196714542
+            "rust": 4341000,
+            "zig": 4341000,
+            "goose": 4342000,
+            "faun": 12122000,
+            "blood": 4342000,
+            "ultra": 196715000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.0443,
+            "dew": 1.0444,
             "dew_cc": 1.1045,
             "c": 1,
-            "rust": 1.0146,
-            "zig": 1.0146,
-            "goose": 1.0146,
-            "faun": 2.8328,
-            "blood": 1.0148,
-            "ultra": 45.9721
+            "rust": 1.0145,
+            "zig": 1.0145,
+            "goose": 1.0147,
+            "faun": 2.8329,
+            "blood": 1.0147,
+            "ultra": 45.9722,
+            "kujo": null
           }
         },
         {
           "name": "monte_carlo_pi",
           "variant": "optimized",
           "ns": {
-            "dew": 2124142,
-            "dew_cc": 4727666,
-            "c": 1299090,
-            "rust": 2286611,
-            "zig": 1290272,
+            "dew": 2124000,
+            "dew_cc": 4728000,
+            "c": 1299000,
+            "rust": 2287000,
+            "zig": 1290000,
             "goose": null,
-            "faun": 2299979,
-            "blood": 2234138,
-            "ultra": 6613167
+            "faun": 2300000,
+            "blood": 2234000,
+            "ultra": 6613000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.6351,
-            "dew_cc": 3.6392,
+            "dew_cc": 3.6397,
             "c": 1,
-            "rust": 1.7602,
-            "zig": 0.9932,
+            "rust": 1.7606,
+            "zig": 0.9931,
             "goose": null,
-            "faun": 1.7705,
+            "faun": 1.7706,
             "blood": 1.7198,
-            "ultra": 5.0906
+            "ultra": 5.0908,
+            "kujo": null
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 1.0927,
+          "dew": 1.0928,
           "dew_cc": 1.3395,
           "c": 1,
-          "rust": 1.1711,
-          "zig": 1.3421,
+          "rust": 1.1712,
+          "zig": 1.3422,
           "goose": 1.0317,
           "faun": 3.3857,
           "blood": 1.0857,
-          "ultra": 13.005
+          "ultra": 13.0051,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 0.8904,
           "dew_cc": 1.1218,
           "c": 1,
-          "rust": 1.227,
+          "rust": 1.2269,
           "zig": 1.7281,
           "goose": 1.0461,
-          "faun": 4.8343,
+          "faun": 4.834,
           "blood": 0.9351,
-          "ultra": 15.9141
+          "ultra": 15.9136,
+          "kujo": null
         },
         "optimized": {
           "dew": 1.3411,
           "dew_cc": 1.5996,
           "c": 1,
-          "rust": 1.1178,
+          "rust": 1.118,
           "zig": 1.0424,
           "goose": 1.0128,
-          "faun": 2.3712,
-          "blood": 1.2604,
-          "ultra": 10.6278
+          "faun": 2.3713,
+          "blood": 1.2605,
+          "ultra": 10.6282,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 371.2,
-        "dew_cc": 422.7,
-        "c": 424.1,
-        "rust": 2237.4,
-        "zig": 559.3,
-        "goose": 577.1,
-        "faun": 195.5,
-        "blood": 468.1,
-        "ultra": 12.1
+        "dew": 371,
+        "dew_cc": 423,
+        "c": 424,
+        "rust": 2237,
+        "zig": 559,
+        "goose": 577,
+        "faun": 195,
+        "blood": 468,
+        "ultra": 12,
+        "kujo": null
       },
       "binKiB": {
         "dew": 467.7,
@@ -6695,7 +7207,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "goose": 74.2,
         "faun": 64.6,
         "blood": 197.5,
-        "ultra": 81.7
+        "ultra": 81.7,
+        "kujo": null
       }
     },
     {
@@ -6707,40 +7220,43 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "variant": "idiomatic",
           "ns": {
             "dew": 2510000,
-            "dew_cc": 2319666,
-            "c": 2621666,
-            "rust": 2620819,
-            "zig": 2620666,
-            "goose": 2620666,
-            "faun": 2622864,
-            "blood": 2621448,
-            "ultra": 2648458
+            "dew_cc": 2320000,
+            "c": 2622000,
+            "rust": 2621000,
+            "zig": 2621000,
+            "goose": 2621000,
+            "faun": 2623000,
+            "blood": 2621000,
+            "ultra": 2648000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.9574,
+            "dew": 0.9573,
             "dew_cc": 0.8848,
             "c": 1,
-            "rust": 0.9997,
+            "rust": 0.9996,
             "zig": 0.9996,
             "goose": 0.9996,
-            "faun": 1.0005,
-            "blood": 0.9999,
-            "ultra": 1.0102
+            "faun": 1.0004,
+            "blood": 0.9996,
+            "ultra": 1.0099,
+            "kujo": null
           }
         },
         {
           "name": "crc32",
           "variant": "optimized",
           "ns": {
-            "dew": 334707,
+            "dew": 334710,
             "dew_cc": 485000,
-            "c": 321444,
-            "rust": 605306,
-            "zig": 322108,
-            "goose": 331409,
-            "faun": 401878,
-            "blood": 289697,
-            "ultra": 482729
+            "c": 321440,
+            "rust": 605310,
+            "zig": 322110,
+            "goose": 331410,
+            "faun": 401880,
+            "blood": 289700,
+            "ultra": 482730,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.0413,
@@ -6750,127 +7266,137 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "zig": 1.0021,
             "goose": 1.031,
             "faun": 1.2502,
-            "blood": 0.9012,
-            "ultra": 1.5018
+            "blood": 0.9013,
+            "ultra": 1.5018,
+            "kujo": null
           }
         },
         {
           "name": "xxhash64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 71794,
-            "dew_cc": 71755,
-            "c": 71772,
-            "rust": 340324,
-            "zig": 71742,
+            "dew": 71790,
+            "dew_cc": 71750,
+            "c": 71770,
+            "rust": 340320,
+            "zig": 71740,
             "goose": 71840,
-            "faun": 378698,
-            "blood": 301234,
-            "ultra": 375306
+            "faun": 378700,
+            "blood": 301230,
+            "ultra": 375310,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.0003,
-            "dew_cc": 0.9998,
+            "dew_cc": 0.9997,
             "c": 1,
-            "rust": 4.7417,
+            "rust": 4.7418,
             "zig": 0.9996,
-            "goose": 1.0009,
-            "faun": 5.2764,
-            "blood": 4.1971,
-            "ultra": 5.2291
+            "goose": 1.001,
+            "faun": 5.2766,
+            "blood": 4.1972,
+            "ultra": 5.2293,
+            "kujo": null
           }
         },
         {
           "name": "xxhash64",
           "variant": "optimized",
           "ns": {
-            "dew": 71842,
-            "dew_cc": 73726,
+            "dew": 71840,
+            "dew_cc": 73730,
             "c": 71660,
-            "rust": 71648,
+            "rust": 71650,
             "zig": 71710,
-            "goose": 71871,
-            "faun": 63687,
-            "blood": 71811,
-            "ultra": 118343
+            "goose": 71870,
+            "faun": 63690,
+            "blood": 71810,
+            "ultra": 118340,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.0025,
-            "dew_cc": 1.0288,
+            "dew_cc": 1.0289,
             "c": 1,
-            "rust": 0.9998,
+            "rust": 0.9999,
             "zig": 1.0007,
             "goose": 1.0029,
-            "faun": 0.8887,
+            "faun": 0.8888,
             "blood": 1.0021,
-            "ultra": 1.6515
+            "ultra": 1.6514,
+            "kujo": null
           }
         },
         {
           "name": "varint_codec",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1615888,
+            "dew": 1616000,
             "dew_cc": 1448000,
-            "c": 1281454,
-            "rust": 1311095,
-            "zig": 1268700,
-            "goose": 1379700,
-            "faun": 1889708,
-            "blood": 1480805,
-            "ultra": 1451578
+            "c": 1281000,
+            "rust": 1311000,
+            "zig": 1269000,
+            "goose": 1380000,
+            "faun": 1890000,
+            "blood": 1481000,
+            "ultra": 1452000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.261,
-            "dew_cc": 1.13,
+            "dew": 1.2615,
+            "dew_cc": 1.1304,
             "c": 1,
-            "rust": 1.0231,
-            "zig": 0.99,
-            "goose": 1.0767,
-            "faun": 1.4747,
-            "blood": 1.1556,
-            "ultra": 1.1328
+            "rust": 1.0234,
+            "zig": 0.9906,
+            "goose": 1.0773,
+            "faun": 1.4754,
+            "blood": 1.1561,
+            "ultra": 1.1335,
+            "kujo": null
           }
         },
         {
           "name": "varint_codec",
           "variant": "optimized",
           "ns": {
-            "dew": 1192333,
+            "dew": 1192000,
             "dew_cc": 1311000,
-            "c": 935533,
-            "rust": 912695,
-            "zig": 997071,
-            "goose": 1101846,
-            "faun": 1683489,
-            "blood": 953438,
-            "ultra": 1357825
+            "c": 935530,
+            "rust": 912700,
+            "zig": 997070,
+            "goose": 1102000,
+            "faun": 1683000,
+            "blood": 953440,
+            "ultra": 1358000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.2745,
+            "dew": 1.2741,
             "dew_cc": 1.4013,
             "c": 1,
             "rust": 0.9756,
             "zig": 1.0658,
-            "goose": 1.1778,
-            "faun": 1.7995,
+            "goose": 1.1779,
+            "faun": 1.799,
             "blood": 1.0191,
-            "ultra": 1.4514
+            "ultra": 1.4516,
+            "kujo": null
           }
         },
         {
           "name": "utf8_count",
           "variant": "idiomatic",
           "ns": {
-            "dew": 308478,
-            "dew_cc": 281096,
-            "c": 219696,
-            "rust": 211457,
-            "zig": 216121,
-            "goose": 215567,
-            "faun": 384858,
-            "blood": 266589,
-            "ultra": 343055
+            "dew": 308480,
+            "dew_cc": 281100,
+            "c": 219700,
+            "rust": 211460,
+            "zig": 216120,
+            "goose": 215570,
+            "faun": 384860,
+            "blood": 266590,
+            "ultra": 343060,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.4041,
@@ -6881,33 +7407,36 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 0.9812,
             "faun": 1.7518,
             "blood": 1.2134,
-            "ultra": 1.5615
+            "ultra": 1.5615,
+            "kujo": null
           }
         },
         {
           "name": "utf8_count",
           "variant": "optimized",
           "ns": {
-            "dew": 147422,
-            "dew_cc": 281094,
-            "c": 72005,
-            "rust": 65818,
-            "zig": 57926,
-            "goose": 80348,
-            "faun": 177541,
-            "blood": 44676,
-            "ultra": 199126
+            "dew": 147420,
+            "dew_cc": 281090,
+            "c": 72000,
+            "rust": 65820,
+            "zig": 57930,
+            "goose": 80350,
+            "faun": 177540,
+            "blood": 44680,
+            "ultra": 199130,
+            "kujo": null
           },
           "ratios": {
-            "dew": 2.0474,
-            "dew_cc": 3.9038,
+            "dew": 2.0475,
+            "dew_cc": 3.904,
             "c": 1,
-            "rust": 0.9141,
-            "zig": 0.8045,
-            "goose": 1.1159,
-            "faun": 2.4657,
-            "blood": 0.6205,
-            "ultra": 2.7654
+            "rust": 0.9142,
+            "zig": 0.8046,
+            "goose": 1.116,
+            "faun": 2.4658,
+            "blood": 0.6206,
+            "ultra": 2.7657,
+            "kujo": null
           }
         }
       ],
@@ -6916,46 +7445,50 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "dew": 1.2108,
           "dew_cc": 1.3474,
           "c": 1,
-          "rust": 1.2935,
+          "rust": 1.2936,
           "zig": 0.978,
-          "goose": 1.0463,
+          "goose": 1.0464,
           "faun": 1.6922,
-          "blood": 1.1636,
-          "ultra": 1.7623
+          "blood": 1.1637,
+          "ultra": 1.7624,
+          "kujo": null
         },
         "idiomatic": {
-          "dew": 1.1411,
+          "dew": 1.1412,
           "dew_cc": 1.0635,
           "c": 1,
-          "rust": 1.4699,
-          "zig": 0.9932,
-          "goose": 1.014,
-          "faun": 1.9217,
-          "blood": 1.5575,
-          "ultra": 1.7484
+          "rust": 1.47,
+          "zig": 0.9934,
+          "goose": 1.0141,
+          "faun": 1.9219,
+          "blood": 1.5576,
+          "ultra": 1.7485,
+          "kujo": null
         },
         "optimized": {
-          "dew": 1.2847,
-          "dew_cc": 1.707,
+          "dew": 1.2846,
+          "dew_cc": 1.7071,
           "c": 1,
-          "rust": 1.1383,
+          "rust": 1.1384,
           "zig": 0.963,
           "goose": 1.0797,
-          "faun": 1.4901,
-          "blood": 0.8693,
-          "ultra": 1.7763
+          "faun": 1.49,
+          "blood": 0.8694,
+          "ultra": 1.7764,
+          "kujo": null
         }
       },
       "buildMs": {
         "dew": 377,
-        "dew_cc": 416.6,
-        "c": 317.9,
-        "rust": 2188.7,
-        "zig": 495.9,
-        "goose": 514.4,
-        "faun": 162.8,
-        "blood": 470.3,
-        "ultra": 5.3
+        "dew_cc": 417,
+        "c": 318,
+        "rust": 2189,
+        "zig": 496,
+        "goose": 514,
+        "faun": 163,
+        "blood": 470,
+        "ultra": 5,
+        "kujo": null
       },
       "binKiB": {
         "dew": 467.8,
@@ -6966,7 +7499,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "goose": 74.4,
         "faun": 64.6,
         "blood": 197.5,
-        "ultra": 49.3
+        "ultra": 49.3,
+        "kujo": null
       }
     },
     {
@@ -6977,18 +7511,19 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "name": "knapsack_dp",
           "variant": "idiomatic",
           "ns": {
-            "dew": 60973,
+            "dew": 60970,
             "dew_cc": 57430,
-            "c": 370538,
-            "rust": 435806,
+            "c": 370540,
+            "rust": 435810,
             "zig": 374200,
-            "goose": 196238,
-            "faun": 972591,
-            "blood": 432422,
-            "ultra": 501737
+            "goose": 196240,
+            "faun": 972590,
+            "blood": 432420,
+            "ultra": 501740,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.1646,
+            "dew": 0.1645,
             "dew_cc": 0.155,
             "c": 1,
             "rust": 1.1761,
@@ -6996,48 +7531,52 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 0.5296,
             "faun": 2.6248,
             "blood": 1.167,
-            "ultra": 1.3541
+            "ultra": 1.3541,
+            "kujo": null
           }
         },
         {
           "name": "knapsack_dp",
           "variant": "optimized",
           "ns": {
-            "dew": 178723,
-            "dew_cc": 49522,
-            "c": 64084,
-            "rust": 53829,
-            "zig": 63923,
-            "goose": 178582,
-            "faun": 640914,
-            "blood": 80664,
-            "ultra": 357384
+            "dew": 178720,
+            "dew_cc": 49520,
+            "c": 64080,
+            "rust": 53830,
+            "zig": 63920,
+            "goose": 178580,
+            "faun": 640910,
+            "blood": 80660,
+            "ultra": 357380,
+            "kujo": null
           },
           "ratios": {
-            "dew": 2.7889,
+            "dew": 2.789,
             "dew_cc": 0.7728,
             "c": 1,
             "rust": 0.84,
             "zig": 0.9975,
-            "goose": 2.7867,
-            "faun": 10.0012,
+            "goose": 2.7868,
+            "faun": 10.0017,
             "blood": 1.2587,
-            "ultra": 5.5768
+            "ultra": 5.5771,
+            "kujo": null
           }
         },
         {
           "name": "edit_distance",
           "variant": "idiomatic",
           "ns": {
-            "dew": 373358,
-            "dew_cc": 385657,
-            "c": 363675,
-            "rust": 362471,
+            "dew": 373360,
+            "dew_cc": 385660,
+            "c": 363680,
+            "rust": 362470,
             "zig": 363200,
             "goose": 362800,
-            "faun": 1016017,
-            "blood": 382469,
-            "ultra": 1140185
+            "faun": 1016000,
+            "blood": 382470,
+            "ultra": 1140000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.0266,
@@ -7048,33 +7587,36 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 0.9976,
             "faun": 2.7937,
             "blood": 1.0517,
-            "ultra": 3.1352
+            "ultra": 3.1346,
+            "kujo": null
           }
         },
         {
           "name": "edit_distance",
           "variant": "optimized",
           "ns": {
-            "dew": 17324,
-            "dew_cc": 17352,
-            "c": 18645,
-            "rust": 19251,
-            "zig": 19073,
-            "goose": 19054,
-            "faun": 20977,
-            "blood": 18626,
-            "ultra": 20158
+            "dew": 17320,
+            "dew_cc": 17350,
+            "c": 18640,
+            "rust": 19250,
+            "zig": 19070,
+            "goose": 19050,
+            "faun": 20980,
+            "blood": 18630,
+            "ultra": 20160,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.9291,
-            "dew_cc": 0.9307,
+            "dew": 0.9292,
+            "dew_cc": 0.9308,
             "c": 1,
-            "rust": 1.0325,
-            "zig": 1.023,
-            "goose": 1.0219,
-            "faun": 1.1251,
-            "blood": 0.999,
-            "ultra": 1.0811
+            "rust": 1.0327,
+            "zig": 1.0231,
+            "goose": 1.022,
+            "faun": 1.1255,
+            "blood": 0.9995,
+            "ultra": 1.0815,
+            "kujo": null
           }
         },
         {
@@ -7084,12 +7626,13 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "dew": 43785000,
             "dew_cc": 41085000,
             "c": 33516000,
-            "rust": 33784208,
+            "rust": 33784000,
             "zig": 33867000,
             "goose": 33624000,
-            "faun": 48018459,
-            "blood": 33749584,
-            "ultra": 44089334
+            "faun": 48018000,
+            "blood": 33750000,
+            "ultra": 44089000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.3064,
@@ -7100,133 +7643,144 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 1.0032,
             "faun": 1.4327,
             "blood": 1.007,
-            "ultra": 1.3155
+            "ultra": 1.3155,
+            "kujo": null
           }
         },
         {
           "name": "nqueens_bt",
           "variant": "optimized",
           "ns": {
-            "dew": 2402666,
-            "dew_cc": 2725800,
-            "c": 2122166,
-            "rust": 2162652,
-            "zig": 2166333,
+            "dew": 2403000,
+            "dew_cc": 2726000,
+            "c": 2122000,
+            "rust": 2163000,
+            "zig": 2166000,
             "goose": null,
-            "faun": 2233840,
-            "blood": 2194916,
-            "ultra": 2640191
+            "faun": 2234000,
+            "blood": 2195000,
+            "ultra": 2640000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.1322,
-            "dew_cc": 1.2844,
+            "dew": 1.1324,
+            "dew_cc": 1.2846,
             "c": 1,
-            "rust": 1.0191,
-            "zig": 1.0208,
+            "rust": 1.0193,
+            "zig": 1.0207,
             "goose": null,
-            "faun": 1.0526,
-            "blood": 1.0343,
-            "ultra": 1.2441
+            "faun": 1.0528,
+            "blood": 1.0344,
+            "ultra": 1.2441,
+            "kujo": null
           }
         },
         {
           "name": "astar_grid",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2040571,
-            "dew_cc": 2274166,
+            "dew": 2041000,
+            "dew_cc": 2274000,
             "c": 1487000,
-            "rust": 1189731,
-            "zig": 1483111,
-            "goose": 1544111,
-            "faun": 2066541,
-            "blood": 1380037,
-            "ultra": 3390760
+            "rust": 1190000,
+            "zig": 1483000,
+            "goose": 1544000,
+            "faun": 2067000,
+            "blood": 1380000,
+            "ultra": 3391000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.3723,
-            "dew_cc": 1.5294,
+            "dew": 1.3726,
+            "dew_cc": 1.5293,
             "c": 1,
-            "rust": 0.8001,
-            "zig": 0.9974,
-            "goose": 1.0384,
-            "faun": 1.3897,
-            "blood": 0.9281,
-            "ultra": 2.2803
+            "rust": 0.8003,
+            "zig": 0.9973,
+            "goose": 1.0383,
+            "faun": 1.39,
+            "blood": 0.928,
+            "ultra": 2.2804,
+            "kujo": null
           }
         },
         {
           "name": "astar_grid",
           "variant": "optimized",
           "ns": {
-            "dew": 643904,
-            "dew_cc": 1353600,
+            "dew": 643900,
+            "dew_cc": 1354000,
             "c": 954500,
-            "rust": 931556,
+            "rust": 931560,
             "zig": 929000,
-            "goose": 997142,
-            "faun": 2087172,
-            "blood": 1007865,
-            "ultra": 2221979
+            "goose": 997140,
+            "faun": 2087000,
+            "blood": 1008000,
+            "ultra": 2222000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.6746,
-            "dew_cc": 1.4181,
+            "dew_cc": 1.4185,
             "c": 1,
             "rust": 0.976,
             "zig": 0.9733,
             "goose": 1.0447,
-            "faun": 2.1867,
-            "blood": 1.0559,
-            "ultra": 2.3279
+            "faun": 2.1865,
+            "blood": 1.0561,
+            "ultra": 2.3279,
+            "kujo": null
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 0.9381,
-          "dew_cc": 0.8928,
+          "dew": 0.938,
+          "dew_cc": 0.8929,
           "c": 1,
-          "rust": 0.9748,
+          "rust": 0.9749,
           "zig": 1.0038,
           "goose": 1.073,
-          "faun": 2.0999,
-          "blood": 1.0584,
-          "ultra": 1.9651
+          "faun": 2.1001,
+          "blood": 1.0585,
+          "ultra": 1.9652,
+          "kujo": null
         },
         "idiomatic": {
-          "dew": 0.7419,
-          "dew_cc": 0.7451,
+          "dew": 0.7418,
+          "dew_cc": 0.745,
           "c": 1,
           "rust": 0.9861,
           "zig": 1.0041,
           "goose": 0.8613,
-          "faun": 1.9547,
+          "faun": 1.9548,
           "blood": 1.0349,
-          "ultra": 1.8891
+          "ultra": 1.889,
+          "kujo": null
         },
         "optimized": {
-          "dew": 1.1861,
-          "dew_cc": 1.0698,
+          "dew": 1.1862,
+          "dew_cc": 1.07,
           "c": 1,
-          "rust": 0.9637,
+          "rust": 0.9638,
           "zig": 1.0034,
-          "goose": 1.4382,
-          "faun": 2.2559,
-          "blood": 1.0825,
-          "ultra": 2.0442
+          "goose": 1.4383,
+          "faun": 2.2562,
+          "blood": 1.0827,
+          "ultra": 2.0444,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 369.4,
-        "dew_cc": 423.2,
-        "c": 358.9,
-        "rust": 2179.2,
-        "zig": 527.7,
-        "goose": 544.1,
-        "faun": 190.2,
+        "dew": 369,
+        "dew_cc": 423,
+        "c": 359,
+        "rust": 2179,
+        "zig": 528,
+        "goose": 544,
+        "faun": 190,
         "blood": 469,
-        "ultra": 6
+        "ultra": 6,
+        "kujo": null
       },
       "binKiB": {
         "dew": 467.8,
@@ -7237,7 +7791,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "goose": 74.2,
         "faun": 80.7,
         "blood": 197.6,
-        "ultra": 49.4
+        "ultra": 49.4,
+        "kujo": null
       }
     },
     {
@@ -7250,39 +7805,42 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ns": {
             "dew": 3405000,
             "dew_cc": 3284000,
-            "c": 3014666,
+            "c": 3015000,
             "rust": 3141000,
-            "zig": 2854333,
-            "goose": 3075666,
-            "faun": 4161250,
-            "blood": 2845139,
-            "ultra": 3637180
+            "zig": 2854000,
+            "goose": 3076000,
+            "faun": 4161000,
+            "blood": 2845000,
+            "ultra": 3637000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.1295,
-            "dew_cc": 1.0893,
+            "dew": 1.1294,
+            "dew_cc": 1.0892,
             "c": 1,
-            "rust": 1.0419,
-            "zig": 0.9468,
+            "rust": 1.0418,
+            "zig": 0.9466,
             "goose": 1.0202,
-            "faun": 1.3803,
-            "blood": 0.9438,
-            "ultra": 1.2065
+            "faun": 1.3801,
+            "blood": 0.9436,
+            "ultra": 1.2063,
+            "kujo": null
           }
         },
         {
           "name": "huffman_codec",
           "variant": "optimized",
           "ns": {
-            "dew": 522777,
-            "dew_cc": 617434,
+            "dew": 522780,
+            "dew_cc": 617430,
             "c": 578000,
-            "rust": 568701,
+            "rust": 568700,
             "zig": 599000,
             "goose": 583120,
             "faun": 741190,
-            "blood": 581811,
-            "ultra": 841904
+            "blood": 581810,
+            "ultra": 841900,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.9045,
@@ -7293,48 +7851,52 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 1.0089,
             "faun": 1.2823,
             "blood": 1.0066,
-            "ultra": 1.4566
+            "ultra": 1.4566,
+            "kujo": null
           }
         },
         {
           "name": "hex_codec",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2121833,
-            "dew_cc": 211282,
+            "dew": 2122000,
+            "dew_cc": 211280,
             "c": 1301000,
-            "rust": 1747440,
-            "zig": 1641500,
-            "goose": 457967,
-            "faun": 5180333,
-            "blood": 462156,
-            "ultra": 4630229
+            "rust": 1747000,
+            "zig": 1641000,
+            "goose": 457970,
+            "faun": 5180000,
+            "blood": 462160,
+            "ultra": 4630000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.6309,
+            "dew": 1.6311,
             "dew_cc": 0.1624,
             "c": 1,
-            "rust": 1.3432,
-            "zig": 1.2617,
+            "rust": 1.3428,
+            "zig": 1.2613,
             "goose": 0.352,
-            "faun": 3.9818,
+            "faun": 3.9816,
             "blood": 0.3552,
-            "ultra": 3.559
+            "ultra": 3.5588,
+            "kujo": null
           }
         },
         {
           "name": "hex_codec",
           "variant": "optimized",
           "ns": {
-            "dew": 197274,
-            "dew_cc": 211528,
-            "c": 336318,
+            "dew": 197270,
+            "dew_cc": 211530,
+            "c": 336320,
             "rust": 391350,
-            "zig": 413028,
-            "goose": 330488,
-            "faun": 1074572,
-            "blood": 334291,
-            "ultra": 678316
+            "zig": 413030,
+            "goose": 330490,
+            "faun": 1075000,
+            "blood": 334290,
+            "ultra": 678320,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.5866,
@@ -7343,9 +7905,10 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "rust": 1.1636,
             "zig": 1.2281,
             "goose": 0.9827,
-            "faun": 3.1951,
+            "faun": 3.1964,
             "blood": 0.994,
-            "ultra": 2.0169
+            "ultra": 2.0169,
+            "kujo": null
           }
         },
         {
@@ -7355,12 +7918,13 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "dew": 61443000,
             "dew_cc": 68359000,
             "c": 83291000,
-            "rust": 110743042,
+            "rust": 110743000,
             "zig": 96418000,
             "goose": 125002000,
-            "faun": 188333167,
+            "faun": 188333000,
             "blood": 120163000,
-            "ultra": 135334208
+            "ultra": 135334000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.7377,
@@ -7371,74 +7935,80 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 1.5008,
             "faun": 2.2611,
             "blood": 1.4427,
-            "ultra": 1.6248
+            "ultra": 1.6248,
+            "kujo": null
           }
         },
         {
           "name": "glob_match",
           "variant": "optimized",
           "ns": {
-            "dew": 390628,
+            "dew": 390630,
             "dew_cc": 1990000,
-            "c": 1409500,
-            "rust": 1470066,
-            "zig": 1428900,
-            "goose": 1837625,
-            "faun": 2110750,
-            "blood": 1762182,
-            "ultra": 2310666
+            "c": 1409000,
+            "rust": 1470000,
+            "zig": 1429000,
+            "goose": 1838000,
+            "faun": 2111000,
+            "blood": 1762000,
+            "ultra": 2311000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.2771,
-            "dew_cc": 1.4118,
+            "dew": 0.2772,
+            "dew_cc": 1.4123,
             "c": 1,
-            "rust": 1.043,
-            "zig": 1.0138,
-            "goose": 1.3037,
-            "faun": 1.4975,
-            "blood": 1.2502,
-            "ultra": 1.6394
+            "rust": 1.0433,
+            "zig": 1.0142,
+            "goose": 1.3045,
+            "faun": 1.4982,
+            "blood": 1.2505,
+            "ultra": 1.6402,
+            "kujo": null
           }
         },
         {
           "name": "ip_cidr_match",
           "variant": "idiomatic",
           "ns": {
-            "dew": 6019500,
+            "dew": 6019000,
             "dew_cc": 5487000,
             "c": 3117000,
-            "rust": 5920812,
+            "rust": 5921000,
             "zig": 5545000,
-            "goose": 5762500,
-            "faun": 8674167,
-            "blood": 6796583,
-            "ultra": 7313396
+            "goose": 5763000,
+            "faun": 8674000,
+            "blood": 6797000,
+            "ultra": 7313000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.9312,
+            "dew": 1.931,
             "dew_cc": 1.7603,
             "c": 1,
-            "rust": 1.8995,
+            "rust": 1.8996,
             "zig": 1.779,
-            "goose": 1.8487,
-            "faun": 2.7829,
-            "blood": 2.1805,
-            "ultra": 2.3463
+            "goose": 1.8489,
+            "faun": 2.7828,
+            "blood": 2.1806,
+            "ultra": 2.3462,
+            "kujo": null
           }
         },
         {
           "name": "ip_cidr_match",
           "variant": "optimized",
           "ns": {
-            "dew": 249489,
-            "dew_cc": 297025,
-            "c": 250547,
-            "rust": 269581,
-            "zig": 279209,
-            "goose": 258704,
-            "faun": 320837,
-            "blood": 279777,
-            "ultra": 381604
+            "dew": 249490,
+            "dew_cc": 297020,
+            "c": 250550,
+            "rust": 269580,
+            "zig": 279210,
+            "goose": 258700,
+            "faun": 320840,
+            "blood": 279780,
+            "ultra": 381600,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.9958,
@@ -7446,10 +8016,11 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "c": 1,
             "rust": 1.076,
             "zig": 1.1144,
-            "goose": 1.0326,
+            "goose": 1.0325,
             "faun": 1.2805,
             "blood": 1.1167,
-            "ultra": 1.5231
+            "ultra": 1.523,
+            "kujo": null
           }
         }
       ],
@@ -7459,45 +8030,49 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "dew_cc": 0.8557,
           "c": 1,
           "rust": 1.2082,
-          "zig": 1.1711,
-          "goose": 1.0363,
-          "faun": 2.0149,
+          "zig": 1.171,
+          "goose": 1.0364,
+          "faun": 2.0151,
           "blood": 1.0496,
-          "ultra": 1.8194
+          "ultra": 1.8195,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 1.2728,
           "dew_cc": 0.711,
           "c": 1,
-          "rust": 1.3711,
-          "zig": 1.2524,
+          "rust": 1.371,
+          "zig": 1.2522,
           "goose": 0.9991,
-          "faun": 2.425,
-          "blood": 1.0134,
-          "ultra": 2.0115
+          "faun": 2.4249,
+          "blood": 1.0133,
+          "ultra": 2.0113,
+          "kujo": null
         },
         "optimized": {
           "dew": 0.6186,
-          "dew_cc": 1.0298,
+          "dew_cc": 1.0299,
           "c": 1,
           "rust": 1.0647,
-          "zig": 1.095,
-          "goose": 1.0748,
-          "faun": 1.6742,
+          "zig": 1.0951,
+          "goose": 1.075,
+          "faun": 1.6746,
           "blood": 1.0872,
-          "ultra": 1.6457
+          "ultra": 1.6459,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 384.7,
-        "dew_cc": 418.3,
-        "c": 210.6,
-        "rust": 2334.6,
-        "zig": 645.6,
-        "goose": 982.8,
-        "faun": 218.6,
-        "blood": 476.5,
-        "ultra": 7.2
+        "dew": 385,
+        "dew_cc": 418,
+        "c": 211,
+        "rust": 2335,
+        "zig": 646,
+        "goose": 983,
+        "faun": 219,
+        "blood": 476,
+        "ultra": 7,
+        "kujo": null
       },
       "binKiB": {
         "dew": 500.3,
@@ -7508,7 +8083,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "goose": 91.4,
         "faun": 80.7,
         "blood": 213.7,
-        "ultra": 65.7
+        "ultra": 65.7,
+        "kujo": null
       }
     },
     {
@@ -7519,41 +8095,44 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "name": "convex_hull",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1865200,
-            "dew_cc": 4102500,
+            "dew": 1865000,
+            "dew_cc": 4103000,
             "c": 3821000,
-            "rust": 1643716,
-            "zig": 2818666,
+            "rust": 1644000,
+            "zig": 2819000,
             "goose": 1907000,
-            "faun": 5216916,
-            "blood": 4018833,
-            "ultra": 4711354
+            "faun": 5217000,
+            "blood": 4019000,
+            "ultra": 4711000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.4881,
-            "dew_cc": 1.0737,
+            "dew_cc": 1.0738,
             "c": 1,
-            "rust": 0.4302,
-            "zig": 0.7377,
+            "rust": 0.4303,
+            "zig": 0.7378,
             "goose": 0.4991,
             "faun": 1.3653,
             "blood": 1.0518,
-            "ultra": 1.233
+            "ultra": 1.2329,
+            "kujo": null
           }
         },
         {
           "name": "convex_hull",
           "variant": "optimized",
           "ns": {
-            "dew": 123594,
-            "dew_cc": 301291,
-            "c": 209632,
-            "rust": 209547,
-            "zig": 209701,
-            "goose": 210159,
-            "faun": 221515,
-            "blood": 212453,
-            "ultra": 247573
+            "dew": 123590,
+            "dew_cc": 301290,
+            "c": 209630,
+            "rust": 209550,
+            "zig": 209700,
+            "goose": 210160,
+            "faun": 221510,
+            "blood": 212450,
+            "ultra": 247570,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.5896,
@@ -7564,59 +8143,64 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 1.0025,
             "faun": 1.0567,
             "blood": 1.0135,
-            "ultra": 1.181
+            "ultra": 1.181,
+            "kujo": null
           }
         },
         {
           "name": "aabb_broadphase",
           "variant": "idiomatic",
           "ns": {
-            "dew": 512321,
-            "dew_cc": 505137,
-            "c": 2543600,
-            "rust": 2734041,
-            "zig": 2570800,
-            "goose": 2523800,
-            "faun": 4783833,
-            "blood": 2692266,
-            "ultra": 8005250
+            "dew": 512320,
+            "dew_cc": 505140,
+            "c": 2544000,
+            "rust": 2734000,
+            "zig": 2571000,
+            "goose": 2524000,
+            "faun": 4784000,
+            "blood": 2692000,
+            "ultra": 8005000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.2014,
             "dew_cc": 0.1986,
             "c": 1,
-            "rust": 1.0749,
-            "zig": 1.0107,
-            "goose": 0.9922,
-            "faun": 1.8807,
-            "blood": 1.0584,
-            "ultra": 3.1472
+            "rust": 1.0747,
+            "zig": 1.0106,
+            "goose": 0.9921,
+            "faun": 1.8805,
+            "blood": 1.0582,
+            "ultra": 3.1466,
+            "kujo": null
           }
         },
         {
           "name": "aabb_broadphase",
           "variant": "optimized",
           "ns": {
-            "dew": 21822,
-            "dew_cc": 51327,
-            "c": 29173,
-            "rust": 47329,
-            "zig": 29417,
-            "goose": 28759,
-            "faun": 59426,
-            "blood": 47379,
-            "ultra": 70583
+            "dew": 21820,
+            "dew_cc": 51330,
+            "c": 29170,
+            "rust": 47330,
+            "zig": 29420,
+            "goose": 28760,
+            "faun": 59430,
+            "blood": 47380,
+            "ultra": 70580,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.748,
-            "dew_cc": 1.7594,
+            "dew_cc": 1.7597,
             "c": 1,
-            "rust": 1.6224,
-            "zig": 1.0084,
-            "goose": 0.9858,
-            "faun": 2.037,
-            "blood": 1.6241,
-            "ultra": 2.4195
+            "rust": 1.6226,
+            "zig": 1.0086,
+            "goose": 0.9859,
+            "faun": 2.0374,
+            "blood": 1.6243,
+            "ultra": 2.4196,
+            "kujo": null
           }
         },
         {
@@ -7626,12 +8210,13 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "dew": 43478000,
             "dew_cc": 43841000,
             "c": 33554000,
-            "rust": 41616208,
+            "rust": 41616000,
             "zig": 41654000,
             "goose": 31687000,
-            "faun": 60490792,
-            "blood": 40822167,
-            "ultra": 53875500
+            "faun": 60491000,
+            "blood": 40822000,
+            "ultra": 53876000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.2958,
@@ -7642,91 +8227,98 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 0.9444,
             "faun": 1.8028,
             "blood": 1.2166,
-            "ultra": 1.6056
+            "ultra": 1.6057,
+            "kujo": null
           }
         },
         {
           "name": "kdtree_nn",
           "variant": "optimized",
           "ns": {
-            "dew": 770611,
+            "dew": 770610,
             "dew_cc": 2045000,
-            "c": 1531555,
-            "rust": 1504319,
-            "zig": 1474777,
-            "goose": 1596250,
-            "faun": 2967020,
-            "blood": 1554824,
-            "ultra": 2935291
+            "c": 1532000,
+            "rust": 1504000,
+            "zig": 1475000,
+            "goose": 1596000,
+            "faun": 2967000,
+            "blood": 1555000,
+            "ultra": 2935000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.5032,
-            "dew_cc": 1.3352,
+            "dew": 0.503,
+            "dew_cc": 1.3349,
             "c": 1,
-            "rust": 0.9822,
-            "zig": 0.9629,
-            "goose": 1.0422,
-            "faun": 1.9373,
-            "blood": 1.0152,
-            "ultra": 1.9165
+            "rust": 0.9817,
+            "zig": 0.9628,
+            "goose": 1.0418,
+            "faun": 1.9367,
+            "blood": 1.015,
+            "ultra": 1.9158,
+            "kujo": null
           }
         },
         {
           "name": "triangle_raster",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2348333,
-            "dew_cc": 2401666,
-            "c": 2038428,
-            "rust": 2024625,
-            "zig": 2046500,
-            "goose": 2010857,
-            "faun": 4955278,
-            "blood": 1945357,
-            "ultra": 4901944
+            "dew": 2348000,
+            "dew_cc": 2402000,
+            "c": 2038000,
+            "rust": 2025000,
+            "zig": 2046000,
+            "goose": 2011000,
+            "faun": 4955000,
+            "blood": 1945000,
+            "ultra": 4902000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.152,
-            "dew_cc": 1.1782,
+            "dew": 1.1521,
+            "dew_cc": 1.1786,
             "c": 1,
-            "rust": 0.9932,
-            "zig": 1.004,
-            "goose": 0.9865,
-            "faun": 2.4309,
-            "blood": 0.9543,
-            "ultra": 2.4048
+            "rust": 0.9936,
+            "zig": 1.0039,
+            "goose": 0.9868,
+            "faun": 2.4313,
+            "blood": 0.9544,
+            "ultra": 2.4053,
+            "kujo": null
           }
         },
         {
           "name": "triangle_raster",
           "variant": "optimized",
           "ns": {
-            "dew": 973428,
-            "dew_cc": 2370166,
+            "dew": 973430,
+            "dew_cc": 2370000,
             "c": 495000,
-            "rust": 485454,
+            "rust": 485450,
             "zig": 542560,
-            "goose": 701571,
-            "faun": 1423041,
-            "blood": 537335,
-            "ultra": 2304715
+            "goose": 701570,
+            "faun": 1423000,
+            "blood": 537340,
+            "ultra": 2305000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.9665,
-            "dew_cc": 4.7882,
+            "dew_cc": 4.7879,
             "c": 1,
             "rust": 0.9807,
             "zig": 1.0961,
             "goose": 1.4173,
-            "faun": 2.8748,
+            "faun": 2.8747,
             "blood": 1.0855,
-            "ultra": 4.656
+            "ultra": 4.6566,
+            "kujo": null
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 0.7093,
+          "dew": 0.7092,
           "dew_cc": 1.232,
           "c": 1,
           "rust": 0.9855,
@@ -7734,41 +8326,45 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "goose": 0.9518,
           "faun": 1.8461,
           "blood": 1.1124,
-          "ultra": 2.1026
+          "ultra": 2.1026,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 0.6189,
-          "dew_cc": 0.7569,
+          "dew_cc": 0.757,
           "c": 1,
-          "rust": 0.8688,
+          "rust": 0.8689,
           "zig": 0.9818,
           "goose": 0.8242,
-          "faun": 1.8315,
+          "faun": 1.8316,
           "blood": 1.0662,
-          "ultra": 1.9674
+          "ultra": 1.9674,
+          "kujo": null
         },
         "optimized": {
-          "dew": 0.8128,
-          "dew_cc": 2.0052,
+          "dew": 0.8127,
+          "dew_cc": 2.0051,
           "c": 1,
-          "rust": 1.118,
+          "rust": 1.1179,
           "zig": 1.0158,
-          "goose": 1.0992,
+          "goose": 1.0991,
           "faun": 1.8607,
           "blood": 1.1605,
-          "ultra": 2.2471
+          "ultra": 2.247,
+          "kujo": null
         }
       },
       "buildMs": {
         "dew": 413,
-        "dew_cc": 427.9,
-        "c": 389.5,
-        "rust": 2298.2,
-        "zig": 8232.1,
-        "goose": 766.8,
-        "faun": 216.1,
-        "blood": 481.2,
-        "ultra": 6.6
+        "dew_cc": 428,
+        "c": 390,
+        "rust": 2298,
+        "zig": 8232,
+        "goose": 767,
+        "faun": 216,
+        "blood": 481,
+        "ultra": 7,
+        "kujo": null
       },
       "binKiB": {
         "dew": 565.4,
@@ -7779,7 +8375,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "goose": 91.2,
         "faun": 80.7,
         "blood": 213.7,
-        "ultra": 65.7
+        "ultra": 65.7,
+        "kujo": null
       }
     },
     {
@@ -7790,41 +8387,44 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "name": "bigint_mul",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1533800,
-            "dew_cc": 2257250,
-            "c": 3025333,
-            "rust": 3037319,
-            "zig": 3036333,
-            "goose": 3036333,
-            "faun": 1650675,
-            "blood": 3018861,
-            "ultra": 2154050
+            "dew": 1534000,
+            "dew_cc": 2257000,
+            "c": 3025000,
+            "rust": 3037000,
+            "zig": 3036000,
+            "goose": 3036000,
+            "faun": 1651000,
+            "blood": 3019000,
+            "ultra": 2154000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.507,
+            "dew": 0.5071,
             "dew_cc": 0.7461,
             "c": 1,
             "rust": 1.004,
             "zig": 1.0036,
             "goose": 1.0036,
-            "faun": 0.5456,
-            "blood": 0.9979,
-            "ultra": 0.712
+            "faun": 0.5458,
+            "blood": 0.998,
+            "ultra": 0.7121,
+            "kujo": null
           }
         },
         {
           "name": "bigint_mul",
           "variant": "optimized",
           "ns": {
-            "dew": 454375,
-            "dew_cc": 465406,
+            "dew": 454380,
+            "dew_cc": 465410,
             "c": 569720,
-            "rust": 573365,
+            "rust": 573370,
             "zig": 576160,
-            "goose": 556576,
-            "faun": 898718,
-            "blood": 889138,
-            "ultra": 1082394
+            "goose": 556580,
+            "faun": 898720,
+            "blood": 889140,
+            "ultra": 1082000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.7975,
@@ -7835,7 +8435,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 0.9769,
             "faun": 1.5775,
             "blood": 1.5607,
-            "ultra": 1.8999
+            "ultra": 1.8992,
+            "kujo": null
           }
         },
         {
@@ -7843,14 +8444,15 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "variant": "idiomatic",
           "ns": {
             "dew": 15994000,
-            "dew_cc": 997928,
+            "dew_cc": 997930,
             "c": 15515000,
-            "rust": 30812666,
+            "rust": 30813000,
             "zig": 22861000,
             "goose": 8177000,
-            "faun": 27891916,
-            "blood": 17080292,
-            "ultra": 34966209
+            "faun": 27892000,
+            "blood": 17080000,
+            "ultra": 34966000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.0309,
@@ -7861,59 +8463,64 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 0.527,
             "faun": 1.7977,
             "blood": 1.1009,
-            "ultra": 2.2537
+            "ultra": 2.2537,
+            "kujo": null
           }
         },
         {
           "name": "game_of_life",
           "variant": "optimized",
           "ns": {
-            "dew": 138752,
-            "dew_cc": 143966,
+            "dew": 138750,
+            "dew_cc": 143970,
             "c": 265000,
-            "rust": 247865,
-            "zig": 260943,
-            "goose": 284365,
-            "faun": 309117,
-            "blood": 294331,
-            "ultra": 517308
+            "rust": 247870,
+            "zig": 260940,
+            "goose": 284370,
+            "faun": 309120,
+            "blood": 294330,
+            "ultra": 517310,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.5236,
             "dew_cc": 0.5433,
             "c": 1,
-            "rust": 0.9353,
+            "rust": 0.9354,
             "zig": 0.9847,
             "goose": 1.0731,
             "faun": 1.1665,
             "blood": 1.1107,
-            "ultra": 1.9521
+            "ultra": 1.9521,
+            "kujo": null
           }
         },
         {
           "name": "sparse_spmv",
           "variant": "idiomatic",
           "ns": {
-            "dew": 3502750,
+            "dew": 3503000,
             "dew_cc": 2946000,
-            "c": 2649800,
-            "rust": 3723972,
-            "zig": 2645400,
+            "c": 2650000,
+            "rust": 3724000,
+            "zig": 2645000,
             "goose": 2675000,
-            "faun": 7009854,
-            "blood": 3180562,
-            "ultra": 209203917
+            "faun": 7010000,
+            "blood": 3181000,
+            "ultra": 209204000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.3219,
-            "dew_cc": 1.1118,
+            "dew_cc": 1.1117,
             "c": 1,
-            "rust": 1.4054,
-            "zig": 0.9983,
-            "goose": 1.0095,
-            "faun": 2.6454,
-            "blood": 1.2003,
-            "ultra": 78.9508
+            "rust": 1.4053,
+            "zig": 0.9981,
+            "goose": 1.0094,
+            "faun": 2.6453,
+            "blood": 1.2004,
+            "ultra": 78.9449,
+            "kujo": null
           }
         },
         {
@@ -7921,66 +8528,71 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "variant": "optimized",
           "ns": {
             "dew": 180390,
-            "dew_cc": 1253363,
-            "c": 894375,
-            "rust": 830078,
-            "zig": 832411,
-            "goose": 934875,
-            "faun": 2737850,
-            "blood": 1092984,
-            "ultra": 189790959
+            "dew_cc": 1253000,
+            "c": 894380,
+            "rust": 830080,
+            "zig": 832410,
+            "goose": 934880,
+            "faun": 2738000,
+            "blood": 1093000,
+            "ultra": 189791000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.2017,
-            "dew_cc": 1.4014,
+            "dew_cc": 1.401,
             "c": 1,
             "rust": 0.9281,
             "zig": 0.9307,
             "goose": 1.0453,
-            "faun": 3.0612,
+            "faun": 3.0613,
             "blood": 1.2221,
-            "ultra": 212.2051
+            "ultra": 212.204,
+            "kujo": null
           }
         },
         {
           "name": "bloom_filter",
           "variant": "idiomatic",
           "ns": {
-            "dew": 797111,
-            "dew_cc": 806611,
-            "c": 1530666,
-            "rust": 1747750,
-            "zig": 1815857,
-            "goose": 1832428,
-            "faun": 2677716,
-            "blood": 1499194,
-            "ultra": 2505166
+            "dew": 797110,
+            "dew_cc": 806610,
+            "c": 1531000,
+            "rust": 1748000,
+            "zig": 1816000,
+            "goose": 1832000,
+            "faun": 2678000,
+            "blood": 1499000,
+            "ultra": 2505000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.5208,
-            "dew_cc": 0.527,
+            "dew": 0.5206,
+            "dew_cc": 0.5269,
             "c": 1,
-            "rust": 1.1418,
-            "zig": 1.1863,
-            "goose": 1.1971,
-            "faun": 1.7494,
-            "blood": 0.9794,
-            "ultra": 1.6367
+            "rust": 1.1417,
+            "zig": 1.1862,
+            "goose": 1.1966,
+            "faun": 1.7492,
+            "blood": 0.9791,
+            "ultra": 1.6362,
+            "kujo": null
           }
         },
         {
           "name": "bloom_filter",
           "variant": "optimized",
           "ns": {
-            "dew": 795555,
+            "dew": 795550,
             "dew_cc": 861000,
-            "c": 595833,
-            "rust": 568134,
-            "zig": 557538,
+            "c": 595830,
+            "rust": 568130,
+            "zig": 557540,
             "goose": 548230,
-            "faun": 799974,
-            "blood": 592205,
-            "ultra": 1165364
+            "faun": 799970,
+            "blood": 592210,
+            "ultra": 1165000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.3352,
@@ -7991,7 +8603,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 0.9201,
             "faun": 1.3426,
             "blood": 0.9939,
-            "ultra": 1.9559
+            "ultra": 1.9553,
+            "kujo": null
           }
         }
       ],
@@ -8002,44 +8615,48 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "c": 1,
           "rust": 1.1304,
           "zig": 1.0536,
-          "goose": 0.9466,
-          "faun": 1.5558,
+          "goose": 0.9465,
+          "faun": 1.5559,
           "blood": 1.1332,
-          "ultra": 4.8753
+          "ultra": 4.8748,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 0.7745,
-          "dew_cc": 0.4095,
+          "dew_cc": 0.4094,
           "c": 1,
           "rust": 1.3374,
-          "zig": 1.1504,
-          "goose": 0.8941,
-          "faun": 1.4596,
+          "zig": 1.1503,
+          "goose": 0.894,
+          "faun": 1.4597,
           "blood": 1.066,
-          "ultra": 3.7947
+          "ultra": 3.7945,
+          "kujo": null
         },
         "optimized": {
           "dew": 0.5791,
-          "dew_cc": 0.9737,
+          "dew_cc": 0.9736,
           "c": 1,
-          "rust": 0.9553,
+          "rust": 0.9554,
           "zig": 0.965,
           "goose": 1.0021,
-          "faun": 1.6583,
+          "faun": 1.6584,
           "blood": 1.2046,
-          "ultra": 6.2637
+          "ultra": 6.2627,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 377.8,
-        "dew_cc": 421.1,
-        "c": 394.6,
-        "rust": 2309.7,
-        "zig": 720.7,
-        "goose": 436.7,
-        "faun": 217.1,
-        "blood": 471.4,
-        "ultra": 15.1
+        "dew": 378,
+        "dew_cc": 421,
+        "c": 395,
+        "rust": 2310,
+        "zig": 721,
+        "goose": 437,
+        "faun": 217,
+        "blood": 471,
+        "ultra": 15,
+        "kujo": null
       },
       "binKiB": {
         "dew": 467.7,
@@ -8050,7 +8667,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "goose": 74.5,
         "faun": 80.7,
         "blood": 197.5,
-        "ultra": 97.9
+        "ultra": 97.9,
+        "kujo": null
       }
     },
     {
@@ -8064,12 +8682,13 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "dew": 990750,
             "dew_cc": 1121000,
             "c": 950000,
-            "rust": 927407,
+            "rust": 927410,
             "zig": 950300,
             "goose": 934000,
-            "faun": 1462923,
-            "blood": 980058,
-            "ultra": 965837
+            "faun": 1463000,
+            "blood": 980060,
+            "ultra": 965840,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.0429,
@@ -8078,24 +8697,26 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "rust": 0.9762,
             "zig": 1.0003,
             "goose": 0.9832,
-            "faun": 1.5399,
+            "faun": 1.54,
             "blood": 1.0316,
-            "ultra": 1.0167
+            "ultra": 1.0167,
+            "kujo": null
           }
         },
         {
           "name": "aho_corasick",
           "variant": "optimized",
           "ns": {
-            "dew": 327348,
-            "dew_cc": 309159,
+            "dew": 327350,
+            "dew_cc": 309160,
             "c": 271000,
-            "rust": 326743,
-            "zig": 304931,
-            "goose": 307577,
-            "faun": 560526,
-            "blood": 315594,
-            "ultra": 308411
+            "rust": 326740,
+            "zig": 304930,
+            "goose": 307580,
+            "faun": 560530,
+            "blood": 315590,
+            "ultra": 308410,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.2079,
@@ -8105,8 +8726,9 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "zig": 1.1252,
             "goose": 1.135,
             "faun": 2.0684,
-            "blood": 1.1646,
-            "ultra": 1.138
+            "blood": 1.1645,
+            "ultra": 1.138,
+            "kujo": null
           }
         },
         {
@@ -8114,40 +8736,43 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "variant": "idiomatic",
           "ns": {
             "dew": 913400,
-            "dew_cc": 1023071,
-            "c": 623045,
-            "rust": 750929,
-            "zig": 664227,
-            "goose": 824058,
-            "faun": 1376950,
-            "blood": 796428,
-            "ultra": 1512564
+            "dew_cc": 1023000,
+            "c": 623040,
+            "rust": 750930,
+            "zig": 664230,
+            "goose": 824060,
+            "faun": 1377000,
+            "blood": 796430,
+            "ultra": 1513000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.466,
-            "dew_cc": 1.642,
+            "dew_cc": 1.6419,
             "c": 1,
             "rust": 1.2053,
             "zig": 1.0661,
             "goose": 1.3226,
-            "faun": 2.21,
+            "faun": 2.2101,
             "blood": 1.2783,
-            "ultra": 2.4277
+            "ultra": 2.4284,
+            "kujo": null
           }
         },
         {
           "name": "suffix_array",
           "variant": "optimized",
           "ns": {
-            "dew": 656681,
-            "dew_cc": 770333,
-            "c": 500777,
-            "rust": 517069,
-            "zig": 522185,
-            "goose": 500607,
-            "faun": 1099035,
-            "blood": 556906,
-            "ultra": 1036323
+            "dew": 656680,
+            "dew_cc": 770330,
+            "c": 500780,
+            "rust": 517070,
+            "zig": 522180,
+            "goose": 500610,
+            "faun": 1099000,
+            "blood": 556910,
+            "ultra": 1036000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.3113,
@@ -8156,9 +8781,10 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "rust": 1.0325,
             "zig": 1.0427,
             "goose": 0.9997,
-            "faun": 2.1947,
+            "faun": 2.1946,
             "blood": 1.1121,
-            "ultra": 2.0694
+            "ultra": 2.0688,
+            "kujo": null
           }
         },
         {
@@ -8167,24 +8793,26 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ns": {
             "dew": 7980000,
             "dew_cc": 5878000,
-            "c": 3911666,
-            "rust": 3887944,
+            "c": 3912000,
+            "rust": 3888000,
             "zig": 3920000,
-            "goose": 4460666,
-            "faun": 9146458,
-            "blood": 3684718,
-            "ultra": 5569750
+            "goose": 4461000,
+            "faun": 9146000,
+            "blood": 3685000,
+            "ultra": 5570000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 2.0401,
-            "dew_cc": 1.5027,
+            "dew": 2.0399,
+            "dew_cc": 1.5026,
             "c": 1,
             "rust": 0.9939,
-            "zig": 1.0021,
+            "zig": 1.002,
             "goose": 1.1403,
-            "faun": 2.3383,
+            "faun": 2.3379,
             "blood": 0.942,
-            "ultra": 1.4239
+            "ultra": 1.4238,
+            "kujo": null
           }
         },
         {
@@ -8192,14 +8820,15 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "variant": "optimized",
           "ns": {
             "dew": 574440,
-            "dew_cc": 614391,
+            "dew_cc": 614390,
             "c": 615250,
-            "rust": 619048,
-            "zig": 615583,
-            "goose": 600583,
-            "faun": 743391,
-            "blood": 700654,
-            "ultra": 803863
+            "rust": 619050,
+            "zig": 615580,
+            "goose": 600580,
+            "faun": 743390,
+            "blood": 700650,
+            "ultra": 803860,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.9337,
@@ -8210,7 +8839,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "goose": 0.9762,
             "faun": 1.2083,
             "blood": 1.1388,
-            "ultra": 1.3066
+            "ultra": 1.3066,
+            "kujo": null
           }
         },
         {
@@ -8219,50 +8849,54 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ns": {
             "dew": 7666000,
             "dew_cc": 7589000,
-            "c": 6719500,
-            "rust": 6422833,
-            "zig": 6596500,
-            "goose": 6585500,
-            "faun": 10946541,
-            "blood": 7747167,
-            "ultra": 9605208
+            "c": 6720000,
+            "rust": 6423000,
+            "zig": 6596000,
+            "goose": 6585000,
+            "faun": 10947000,
+            "blood": 7747000,
+            "ultra": 9605000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.1409,
-            "dew_cc": 1.1294,
+            "dew": 1.1408,
+            "dew_cc": 1.1293,
             "c": 1,
             "rust": 0.9558,
-            "zig": 0.9817,
-            "goose": 0.9801,
-            "faun": 1.6291,
-            "blood": 1.1529,
-            "ultra": 1.4295
+            "zig": 0.9815,
+            "goose": 0.9799,
+            "faun": 1.629,
+            "blood": 1.1528,
+            "ultra": 1.4293,
+            "kujo": null
           }
         },
         {
           "name": "sat_dpll",
           "variant": "optimized",
           "ns": {
-            "dew": 1438888,
-            "dew_cc": 1425888,
-            "c": 1191272,
-            "rust": 1162513,
-            "zig": 1184181,
-            "goose": 1300100,
-            "faun": 1726520,
-            "blood": 1225882,
-            "ultra": 1357700
+            "dew": 1439000,
+            "dew_cc": 1426000,
+            "c": 1191000,
+            "rust": 1163000,
+            "zig": 1184000,
+            "goose": 1300000,
+            "faun": 1727000,
+            "blood": 1226000,
+            "ultra": 1358000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.2079,
-            "dew_cc": 1.1969,
+            "dew": 1.2082,
+            "dew_cc": 1.1973,
             "c": 1,
-            "rust": 0.9759,
-            "zig": 0.994,
-            "goose": 1.0914,
-            "faun": 1.4493,
-            "blood": 1.0291,
-            "ultra": 1.1397
+            "rust": 0.9765,
+            "zig": 0.9941,
+            "goose": 1.0915,
+            "faun": 1.45,
+            "blood": 1.0294,
+            "ultra": 1.1402,
+            "kujo": null
           }
         }
       ],
@@ -8271,46 +8905,50 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "dew": 1.2601,
           "dew_cc": 1.273,
           "c": 1,
-          "rust": 1.0398,
+          "rust": 1.0399,
           "zig": 1.0256,
           "goose": 1.073,
-          "faun": 1.785,
+          "faun": 1.7851,
           "blood": 1.1019,
-          "ultra": 1.4314
+          "ultra": 1.4314,
+          "kujo": null
         },
         "idiomatic": {
-          "dew": 1.3735,
-          "dew_cc": 1.3466,
+          "dew": 1.3734,
+          "dew_cc": 1.3465,
           "c": 1,
           "rust": 1.0282,
-          "zig": 1.0121,
-          "goose": 1.098,
-          "faun": 1.8975,
+          "zig": 1.012,
+          "goose": 1.0979,
+          "faun": 1.8974,
           "blood": 1.0939,
-          "ultra": 1.4971
+          "ultra": 1.4972,
+          "kujo": null
         },
         "optimized": {
-          "dew": 1.1561,
-          "dew_cc": 1.2034,
+          "dew": 1.1562,
+          "dew_cc": 1.2035,
           "c": 1,
-          "rust": 1.0515,
+          "rust": 1.0517,
           "zig": 1.0393,
           "goose": 1.0486,
-          "faun": 1.6791,
+          "faun": 1.6793,
           "blood": 1.11,
-          "ultra": 1.3685
+          "ultra": 1.3685,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 386.6,
-        "dew_cc": 425.5,
-        "c": 263.8,
-        "rust": 2312.2,
-        "zig": 559.2,
-        "goose": 924.1,
-        "faun": 333.4,
-        "blood": 492.1,
-        "ultra": 8
+        "dew": 387,
+        "dew_cc": 426,
+        "c": 264,
+        "rust": 2312,
+        "zig": 559,
+        "goose": 924,
+        "faun": 333,
+        "blood": 492,
+        "ultra": 8,
+        "kujo": null
       },
       "binKiB": {
         "dew": 500.1,
@@ -8321,7 +8959,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "goose": 90.6,
         "faun": 129.1,
         "blood": 213.8,
-        "ultra": 65.6
+        "ultra": 65.6,
+        "kujo": null
       }
     },
     {
@@ -8332,15 +8971,16 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "name": "bilateral_grid",
           "variant": "idiomatic",
           "ns": {
-            "dew": 750272,
+            "dew": 750270,
             "dew_cc": 894000,
-            "c": 434333,
-            "rust": 513048,
-            "zig": 528052,
-            "goose": 668142,
-            "faun": 2245354,
-            "blood": 682432,
-            "ultra": 80773875
+            "c": 434330,
+            "rust": 513050,
+            "zig": 528050,
+            "goose": 668140,
+            "faun": 2245000,
+            "blood": 682430,
+            "ultra": 80774000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.7274,
@@ -8349,24 +8989,26 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "rust": 1.1812,
             "zig": 1.2158,
             "goose": 1.5383,
-            "faun": 5.1697,
+            "faun": 5.1689,
             "blood": 1.5712,
-            "ultra": 185.9722
+            "ultra": 185.9738,
+            "kujo": null
           }
         },
         {
           "name": "bilateral_grid",
           "variant": "optimized",
           "ns": {
-            "dew": 741157,
-            "dew_cc": 841823,
-            "c": 446366,
-            "rust": 438361,
-            "zig": 447903,
-            "goose": 422176,
-            "faun": 1994916,
-            "blood": 491112,
-            "ultra": 1275212
+            "dew": 741160,
+            "dew_cc": 841820,
+            "c": 446370,
+            "rust": 438360,
+            "zig": 447900,
+            "goose": 422180,
+            "faun": 1995000,
+            "blood": 491110,
+            "ultra": 1275000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.6604,
@@ -8375,87 +9017,94 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "rust": 0.9821,
             "zig": 1.0034,
             "goose": 0.9458,
-            "faun": 4.4692,
+            "faun": 4.4694,
             "blood": 1.1002,
-            "ultra": 2.8569
+            "ultra": 2.8564,
+            "kujo": null
           }
         },
         {
           "name": "camera_pipe",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2821600,
-            "dew_cc": 2542800,
-            "c": 1164333,
-            "rust": 1312358,
-            "zig": 1581625,
-            "goose": 1813285,
-            "faun": 6891604,
-            "blood": 1558148,
-            "ultra": 6609333
+            "dew": 2822000,
+            "dew_cc": 2543000,
+            "c": 1164000,
+            "rust": 1312000,
+            "zig": 1582000,
+            "goose": 1813000,
+            "faun": 6892000,
+            "blood": 1558000,
+            "ultra": 6609000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 2.4234,
-            "dew_cc": 2.1839,
+            "dew": 2.4244,
+            "dew_cc": 2.1847,
             "c": 1,
             "rust": 1.1271,
-            "zig": 1.3584,
-            "goose": 1.5574,
-            "faun": 5.9189,
-            "blood": 1.3382,
-            "ultra": 5.6765
+            "zig": 1.3591,
+            "goose": 1.5576,
+            "faun": 5.921,
+            "blood": 1.3385,
+            "ultra": 5.6778,
+            "kujo": null
           }
         },
         {
           "name": "camera_pipe",
           "variant": "optimized",
           "ns": {
-            "dew": 2028285,
-            "dew_cc": 1604666,
-            "c": 1146750,
-            "rust": 1104169,
-            "zig": 1585111,
+            "dew": 2028000,
+            "dew_cc": 1605000,
+            "c": 1147000,
+            "rust": 1104000,
+            "zig": 1585000,
             "goose": 1582000,
-            "faun": 6023812,
-            "blood": 1324681,
-            "ultra": 5503833
+            "faun": 6024000,
+            "blood": 1325000,
+            "ultra": 5504000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.7687,
+            "dew": 1.7681,
             "dew_cc": 1.3993,
             "c": 1,
-            "rust": 0.9629,
-            "zig": 1.3823,
-            "goose": 1.3796,
-            "faun": 5.2529,
+            "rust": 0.9625,
+            "zig": 1.3819,
+            "goose": 1.3793,
+            "faun": 5.252,
             "blood": 1.1552,
-            "ultra": 4.7995
+            "ultra": 4.7986,
+            "kujo": null
           }
         },
         {
           "name": "nl_means",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1593555,
-            "dew_cc": 1433700,
-            "c": 1283363,
-            "rust": 1761666,
-            "zig": 1847875,
-            "goose": 1840375,
-            "faun": 4260611,
-            "blood": 1776463,
-            "ultra": 277013042
+            "dew": 1594000,
+            "dew_cc": 1434000,
+            "c": 1283000,
+            "rust": 1762000,
+            "zig": 1848000,
+            "goose": 1840000,
+            "faun": 4261000,
+            "blood": 1776000,
+            "ultra": 277013000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.2417,
-            "dew_cc": 1.1171,
+            "dew": 1.2424,
+            "dew_cc": 1.1177,
             "c": 1,
-            "rust": 1.3727,
-            "zig": 1.4399,
-            "goose": 1.434,
-            "faun": 3.3199,
-            "blood": 1.3842,
-            "ultra": 215.8493
+            "rust": 1.3733,
+            "zig": 1.4404,
+            "goose": 1.4341,
+            "faun": 3.3211,
+            "blood": 1.3843,
+            "ultra": 215.9104,
+            "kujo": null
           }
         },
         {
@@ -8463,25 +9112,27 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "variant": "optimized",
           "ns": {
             "dew": 918750,
-            "dew_cc": 926666,
-            "c": 866562,
-            "rust": 856401,
-            "zig": 880125,
-            "goose": 892125,
-            "faun": 1593564,
-            "blood": 1006032,
-            "ultra": 197072125
+            "dew_cc": 926670,
+            "c": 866560,
+            "rust": 856400,
+            "zig": 880120,
+            "goose": 892120,
+            "faun": 1594000,
+            "blood": 1006000,
+            "ultra": 197072000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.0602,
             "dew_cc": 1.0694,
             "c": 1,
             "rust": 0.9883,
-            "zig": 1.0157,
+            "zig": 1.0156,
             "goose": 1.0295,
-            "faun": 1.8389,
+            "faun": 1.8395,
             "blood": 1.1609,
-            "ultra": 227.4184
+            "ultra": 227.4188,
+            "kujo": null
           }
         },
         {
@@ -8489,99 +9140,107 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "variant": "idiomatic",
           "ns": {
             "dew": 1621000,
-            "dew_cc": 1557555,
-            "c": 1490666,
-            "rust": 1553745,
+            "dew_cc": 1558000,
+            "c": 1491000,
+            "rust": 1554000,
             "zig": 2616000,
-            "goose": 1555333,
-            "faun": 4246541,
-            "blood": 1553138,
-            "ultra": 269715625
+            "goose": 1555000,
+            "faun": 4247000,
+            "blood": 1553000,
+            "ultra": 269716000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.0874,
+            "dew": 1.0872,
             "dew_cc": 1.0449,
             "c": 1,
             "rust": 1.0423,
-            "zig": 1.7549,
-            "goose": 1.0434,
-            "faun": 2.8488,
-            "blood": 1.0419,
-            "ultra": 180.9363
+            "zig": 1.7545,
+            "goose": 1.0429,
+            "faun": 2.8484,
+            "blood": 1.0416,
+            "ultra": 180.896,
+            "kujo": null
           }
         },
         {
           "name": "jacobi_2d",
           "variant": "optimized",
           "ns": {
-            "dew": 1605333,
-            "dew_cc": 1620125,
-            "c": 1422600,
-            "rust": 1367154,
-            "zig": 1351500,
-            "goose": 1288545,
-            "faun": 3080489,
-            "blood": 1238746,
-            "ultra": 269034250
+            "dew": 1605000,
+            "dew_cc": 1620000,
+            "c": 1423000,
+            "rust": 1367000,
+            "zig": 1351000,
+            "goose": 1289000,
+            "faun": 3080000,
+            "blood": 1239000,
+            "ultra": 269034000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.1285,
-            "dew_cc": 1.1388,
+            "dew": 1.1279,
+            "dew_cc": 1.1384,
             "c": 1,
-            "rust": 0.961,
-            "zig": 0.95,
+            "rust": 0.9606,
+            "zig": 0.9494,
             "goose": 0.9058,
-            "faun": 2.1654,
-            "blood": 0.8708,
-            "ultra": 189.1145
+            "faun": 2.1644,
+            "blood": 0.8707,
+            "ultra": 189.0611,
+            "kujo": null
           }
         }
       ],
       "geomean": {
         "all": {
           "dew": 1.4529,
-          "dew_cc": 1.4235,
+          "dew_cc": 1.4236,
           "c": 1,
           "rust": 1.0694,
-          "zig": 1.2399,
+          "zig": 1.2398,
           "goose": 1.2021,
-          "faun": 3.5812,
+          "faun": 3.5813,
           "blood": 1.1853,
-          "ultra": 47.1228
+          "ultra": 47.1207,
+          "kujo": null
         },
         "idiomatic": {
-          "dew": 1.5419,
-          "dew_cc": 1.5135,
+          "dew": 1.5422,
+          "dew_cc": 1.5138,
           "c": 1,
-          "rust": 1.1748,
-          "zig": 1.4293,
-          "goose": 1.376,
-          "faun": 4.1245,
+          "rust": 1.1749,
+          "zig": 1.4295,
+          "goose": 1.3759,
+          "faun": 4.125,
           "blood": 1.3196,
-          "ultra": 80.1311
+          "ultra": 80.1371,
+          "kujo": null
         },
         "optimized": {
-          "dew": 1.3691,
-          "dew_cc": 1.3389,
+          "dew": 1.3688,
+          "dew_cc": 1.3388,
           "c": 1,
-          "rust": 0.9735,
-          "zig": 1.0756,
-          "goose": 1.0503,
-          "faun": 3.1094,
-          "blood": 1.0647,
-          "ultra": 27.7115
+          "rust": 0.9733,
+          "zig": 1.0753,
+          "goose": 1.0502,
+          "faun": 3.1092,
+          "blood": 1.0646,
+          "ultra": 27.7071,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 398.5,
-        "dew_cc": 430.2,
-        "c": 633.4,
-        "rust": 2533.9,
-        "zig": 661.7,
+        "dew": 398,
+        "dew_cc": 430,
+        "c": 633,
+        "rust": 2534,
+        "zig": 662,
         "goose": 852,
-        "faun": 412.6,
-        "blood": 497.5,
-        "ultra": 15.8
+        "faun": 413,
+        "blood": 497,
+        "ultra": 16,
+        "kujo": null
       },
       "binKiB": {
         "dew": 516.2,
@@ -8592,7 +9251,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "goose": 91.3,
         "faun": 129.1,
         "blood": 229.8,
-        "ultra": 114.5
+        "ultra": 114.5,
+        "kujo": null
       }
     },
     {
@@ -8603,26 +9263,28 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "name": "blake3",
           "variant": "idiomatic",
           "ns": {
-            "dew": 643769,
-            "dew_cc": 411095,
-            "c": 324064,
-            "rust": 328194,
-            "zig": 327692,
-            "goose": 359107,
-            "faun": 1420904,
-            "blood": 389706,
-            "ultra": 1608027
+            "dew": 643770,
+            "dew_cc": 411100,
+            "c": 324060,
+            "rust": 328190,
+            "zig": 327690,
+            "goose": 359110,
+            "faun": 1421000,
+            "blood": 389710,
+            "ultra": 1608000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.9865,
+            "dew": 1.9866,
             "dew_cc": 1.2686,
             "c": 1,
             "rust": 1.0127,
             "zig": 1.0112,
-            "goose": 1.1081,
-            "faun": 4.3846,
+            "goose": 1.1082,
+            "faun": 4.385,
             "blood": 1.2026,
-            "ultra": 4.9621
+            "ultra": 4.962,
+            "kujo": null
           }
         },
         {
@@ -8630,25 +9292,27 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "variant": "optimized",
           "ns": {
             "dew": 540740,
-            "dew_cc": 409138,
-            "c": 155138,
-            "rust": 164677,
-            "zig": 114765,
-            "goose": 320282,
-            "faun": 924171,
-            "blood": 163972,
-            "ultra": 863514
+            "dew_cc": 409140,
+            "c": 155140,
+            "rust": 164680,
+            "zig": 114770,
+            "goose": 320280,
+            "faun": 924170,
+            "blood": 163970,
+            "ultra": 863510,
+            "kujo": null
           },
           "ratios": {
             "dew": 3.4855,
-            "dew_cc": 2.6373,
+            "dew_cc": 2.6372,
             "c": 1,
             "rust": 1.0615,
             "zig": 0.7398,
             "goose": 2.0645,
-            "faun": 5.9571,
+            "faun": 5.957,
             "blood": 1.0569,
-            "ultra": 5.5661
+            "ultra": 5.566,
+            "kujo": null
           }
         },
         {
@@ -8658,23 +9322,25 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "dew": 6673000,
             "dew_cc": 9554000,
             "c": 5479000,
-            "rust": 5735854,
-            "zig": 5675500,
-            "goose": 5549500,
-            "faun": 6353062,
-            "blood": 5721708,
-            "ultra": 8849917
+            "rust": 5736000,
+            "zig": 5676000,
+            "goose": 5550000,
+            "faun": 6353000,
+            "blood": 5722000,
+            "ultra": 8850000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.2179,
             "dew_cc": 1.7437,
             "c": 1,
             "rust": 1.0469,
-            "zig": 1.0359,
-            "goose": 1.0129,
+            "zig": 1.036,
+            "goose": 1.013,
             "faun": 1.1595,
-            "blood": 1.0443,
-            "ultra": 1.6152
+            "blood": 1.0444,
+            "ultra": 1.6153,
+            "kujo": null
           }
         },
         {
@@ -8683,176 +9349,190 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ns": {
             "dew": 5217000,
             "dew_cc": 5451000,
-            "c": 3997333,
-            "rust": 4262138,
-            "zig": 4197666,
-            "goose": 4181666,
-            "faun": 5422104,
-            "blood": 4163375,
-            "ultra": 6169917
+            "c": 3997000,
+            "rust": 4262000,
+            "zig": 4198000,
+            "goose": 4182000,
+            "faun": 5422000,
+            "blood": 4163000,
+            "ultra": 6170000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.3051,
-            "dew_cc": 1.3637,
+            "dew": 1.3052,
+            "dew_cc": 1.3638,
             "c": 1,
-            "rust": 1.0662,
-            "zig": 1.0501,
-            "goose": 1.0461,
-            "faun": 1.3564,
+            "rust": 1.0663,
+            "zig": 1.0503,
+            "goose": 1.0463,
+            "faun": 1.3565,
             "blood": 1.0415,
-            "ultra": 1.5435
+            "ultra": 1.5437,
+            "kujo": null
           }
         },
         {
           "name": "gorilla",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1655500,
-            "dew_cc": 1516555,
-            "c": 1002076,
-            "rust": 1035679,
-            "zig": 1078500,
-            "goose": 1022538,
-            "faun": 2625883,
-            "blood": 1057429,
-            "ultra": 4596250
+            "dew": 1655000,
+            "dew_cc": 1517000,
+            "c": 1002000,
+            "rust": 1036000,
+            "zig": 1079000,
+            "goose": 1023000,
+            "faun": 2626000,
+            "blood": 1057000,
+            "ultra": 4596000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.6521,
-            "dew_cc": 1.5134,
+            "dew": 1.6517,
+            "dew_cc": 1.514,
             "c": 1,
-            "rust": 1.0335,
-            "zig": 1.0763,
-            "goose": 1.0204,
-            "faun": 2.6204,
-            "blood": 1.0552,
-            "ultra": 4.5867
+            "rust": 1.0339,
+            "zig": 1.0768,
+            "goose": 1.021,
+            "faun": 2.6208,
+            "blood": 1.0549,
+            "ultra": 4.5868,
+            "kujo": null
           }
         },
         {
           "name": "gorilla",
           "variant": "optimized",
           "ns": {
-            "dew": 1068923,
-            "dew_cc": 1087461,
-            "c": 819687,
+            "dew": 1069000,
+            "dew_cc": 1087000,
+            "c": 819690,
             "rust": 829640,
-            "zig": 802058,
-            "goose": 864933,
-            "faun": 1862648,
-            "blood": 836987,
-            "ultra": 3006604
+            "zig": 802060,
+            "goose": 864930,
+            "faun": 1863000,
+            "blood": 836990,
+            "ultra": 3007000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.3041,
-            "dew_cc": 1.3267,
+            "dew": 1.3042,
+            "dew_cc": 1.3261,
             "c": 1,
             "rust": 1.0121,
             "zig": 0.9785,
             "goose": 1.0552,
-            "faun": 2.2724,
+            "faun": 2.2728,
             "blood": 1.0211,
-            "ultra": 3.668
+            "ultra": 3.6685,
+            "kujo": null
           }
         },
         {
           "name": "fannkuch_redux",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1437600,
-            "dew_cc": 1510111,
-            "c": 1565333,
-            "rust": 1319738,
-            "zig": 1473700,
-            "goose": 1278181,
-            "faun": 2084565,
-            "blood": 1039005,
-            "ultra": 1592185
+            "dew": 1438000,
+            "dew_cc": 1510000,
+            "c": 1565000,
+            "rust": 1320000,
+            "zig": 1474000,
+            "goose": 1278000,
+            "faun": 2085000,
+            "blood": 1039000,
+            "ultra": 1592000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.9184,
-            "dew_cc": 0.9647,
+            "dew": 0.9188,
+            "dew_cc": 0.9649,
             "c": 1,
-            "rust": 0.8431,
-            "zig": 0.9415,
+            "rust": 0.8435,
+            "zig": 0.9419,
             "goose": 0.8166,
-            "faun": 1.3317,
-            "blood": 0.6638,
-            "ultra": 1.0172
+            "faun": 1.3323,
+            "blood": 0.6639,
+            "ultra": 1.0173,
+            "kujo": null
           }
         },
         {
           "name": "fannkuch_redux",
           "variant": "optimized",
           "ns": {
-            "dew": 1109538,
-            "dew_cc": 985071,
-            "c": 913812,
-            "rust": 898046,
-            "zig": 892812,
-            "goose": 839875,
-            "faun": 1049815,
+            "dew": 1110000,
+            "dew_cc": 985070,
+            "c": 913810,
+            "rust": 898050,
+            "zig": 892810,
+            "goose": 839880,
+            "faun": 1050000,
             "blood": 872950,
-            "ultra": 1075759
+            "ultra": 1076000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.2142,
+            "dew": 1.2147,
             "dew_cc": 1.078,
             "c": 1,
-            "rust": 0.9827,
+            "rust": 0.9828,
             "zig": 0.977,
             "goose": 0.9191,
-            "faun": 1.1488,
+            "faun": 1.149,
             "blood": 0.9553,
-            "ultra": 1.1772
+            "ultra": 1.1775,
+            "kujo": null
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 1.5059,
+          "dew": 1.506,
           "dew_cc": 1.4209,
           "c": 1,
-          "rust": 1.0049,
-          "zig": 0.9707,
-          "goose": 1.0877,
-          "faun": 2.0972,
+          "rust": 1.005,
+          "zig": 0.9709,
+          "goose": 1.0878,
+          "faun": 2.0975,
           "blood": 0.9929,
-          "ultra": 2.4704
+          "ultra": 2.4706,
+          "kujo": null
         },
         "idiomatic": {
-          "dew": 1.3842,
-          "dew_cc": 1.3406,
+          "dew": 1.3843,
+          "dew_cc": 1.3408,
           "c": 1,
-          "rust": 0.9804,
-          "zig": 1.015,
-          "goose": 0.9834,
-          "faun": 2.0523,
-          "blood": 0.9685,
-          "ultra": 2.4729
+          "rust": 0.9806,
+          "zig": 1.0153,
+          "goose": 0.9836,
+          "faun": 2.0527,
+          "blood": 0.9684,
+          "ultra": 2.473,
+          "kujo": null
         },
         "optimized": {
-          "dew": 1.6382,
-          "dew_cc": 1.506,
+          "dew": 1.6385,
+          "dew_cc": 1.5058,
           "c": 1,
-          "rust": 1.03,
-          "zig": 0.9283,
-          "goose": 1.203,
-          "faun": 2.1431,
+          "rust": 1.0301,
+          "zig": 0.9284,
+          "goose": 1.2031,
+          "faun": 2.1433,
           "blood": 1.0179,
-          "ultra": 2.4679
+          "ultra": 2.4682,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 401.4,
-        "dew_cc": 430.1,
-        "c": 502.6,
-        "rust": 2346.9,
-        "zig": 948.8,
-        "goose": 876.2,
-        "faun": 401.3,
-        "blood": 495.8,
-        "ultra": 16.7
+        "dew": 401,
+        "dew_cc": 430,
+        "c": 503,
+        "rust": 2347,
+        "zig": 949,
+        "goose": 876,
+        "faun": 401,
+        "blood": 496,
+        "ultra": 17,
+        "kujo": null
       },
       "binKiB": {
         "dew": 516.1,
@@ -8863,7 +9543,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "goose": 90.7,
         "faun": 129.1,
         "blood": 213.8,
-        "ultra": 114.2
+        "ultra": 114.2,
+        "kujo": null
       }
     },
     {
@@ -8874,78 +9555,84 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "name": "richards",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1947250,
-            "dew_cc": 1481166,
-            "c": 1030444,
-            "rust": 1383764,
-            "zig": 1001700,
-            "goose": 1239500,
-            "faun": 5660333,
-            "blood": 1326130,
-            "ultra": 4536437
+            "dew": 1947000,
+            "dew_cc": 1481000,
+            "c": 1030000,
+            "rust": 1384000,
+            "zig": 1002000,
+            "goose": 1240000,
+            "faun": 5660000,
+            "blood": 1326000,
+            "ultra": 4536000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.8897,
-            "dew_cc": 1.4374,
+            "dew": 1.8903,
+            "dew_cc": 1.4379,
             "c": 1,
-            "rust": 1.3429,
-            "zig": 0.9721,
-            "goose": 1.2029,
-            "faun": 5.4931,
-            "blood": 1.287,
-            "ultra": 4.4024
+            "rust": 1.3437,
+            "zig": 0.9728,
+            "goose": 1.2039,
+            "faun": 5.4951,
+            "blood": 1.2874,
+            "ultra": 4.4039,
+            "kujo": null
           }
         },
         {
           "name": "richards",
           "variant": "optimized",
           "ns": {
-            "dew": 1512444,
-            "dew_cc": 1285090,
-            "c": 914125,
-            "rust": 923575,
-            "zig": 864588,
-            "goose": 1015857,
-            "faun": 1453383,
-            "blood": 920974,
-            "ultra": 1332912
+            "dew": 1512000,
+            "dew_cc": 1285000,
+            "c": 914120,
+            "rust": 923580,
+            "zig": 864590,
+            "goose": 1016000,
+            "faun": 1453000,
+            "blood": 920970,
+            "ultra": 1333000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.6545,
-            "dew_cc": 1.4058,
+            "dew": 1.654,
+            "dew_cc": 1.4057,
             "c": 1,
             "rust": 1.0103,
             "zig": 0.9458,
-            "goose": 1.1113,
-            "faun": 1.5899,
+            "goose": 1.1115,
+            "faun": 1.5895,
             "blood": 1.0075,
-            "ultra": 1.4581
+            "ultra": 1.4582,
+            "kujo": null
           }
         },
         {
           "name": "havlak",
           "variant": "idiomatic",
           "ns": {
-            "dew": 836692,
-            "dew_cc": 1284300,
+            "dew": 836690,
+            "dew_cc": 1284000,
             "c": 888250,
-            "rust": 1049121,
-            "zig": 1008846,
-            "goose": 432148,
-            "faun": 1596005,
-            "blood": 1213545,
-            "ultra": 1369473
+            "rust": 1049000,
+            "zig": 1009000,
+            "goose": 432150,
+            "faun": 1596000,
+            "blood": 1214000,
+            "ultra": 1369000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.942,
-            "dew_cc": 1.4459,
+            "dew_cc": 1.4455,
             "c": 1,
-            "rust": 1.1811,
-            "zig": 1.1358,
+            "rust": 1.181,
+            "zig": 1.1359,
             "goose": 0.4865,
             "faun": 1.7968,
-            "blood": 1.3662,
-            "ultra": 1.5418
+            "blood": 1.3667,
+            "ultra": 1.5412,
+            "kujo": null
           }
         },
         {
@@ -8953,14 +9640,15 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "variant": "optimized",
           "ns": {
             "dew": 672190,
-            "dew_cc": 603739,
-            "c": 381888,
-            "rust": 367275,
-            "zig": 384939,
-            "goose": 457935,
-            "faun": 1335147,
-            "blood": 457138,
-            "ultra": 686472
+            "dew_cc": 603740,
+            "c": 381890,
+            "rust": 367270,
+            "zig": 384940,
+            "goose": 457940,
+            "faun": 1335000,
+            "blood": 457140,
+            "ultra": 686470,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.7602,
@@ -8969,161 +9657,174 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "rust": 0.9617,
             "zig": 1.008,
             "goose": 1.1991,
-            "faun": 3.4962,
+            "faun": 3.4958,
             "blood": 1.197,
-            "ultra": 1.7976
+            "ultra": 1.7976,
+            "kujo": null
           }
         },
         {
           "name": "conjugate_gradient",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2926200,
-            "dew_cc": 2896200,
-            "c": 2768800,
-            "rust": 3455614,
-            "zig": 2836200,
-            "goose": 3074750,
-            "faun": 6073916,
-            "blood": 3111708,
-            "ultra": 160396958
+            "dew": 2926000,
+            "dew_cc": 2896000,
+            "c": 2769000,
+            "rust": 3456000,
+            "zig": 2836000,
+            "goose": 3075000,
+            "faun": 6074000,
+            "blood": 3112000,
+            "ultra": 160397000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.0568,
-            "dew_cc": 1.046,
+            "dew": 1.0567,
+            "dew_cc": 1.0459,
             "c": 1,
             "rust": 1.2481,
-            "zig": 1.0243,
+            "zig": 1.0242,
             "goose": 1.1105,
-            "faun": 2.1937,
-            "blood": 1.1238,
-            "ultra": 57.9301
+            "faun": 2.1936,
+            "blood": 1.1239,
+            "ultra": 57.926,
+            "kujo": null
           }
         },
         {
           "name": "conjugate_gradient",
           "variant": "optimized",
           "ns": {
-            "dew": 2665800,
-            "dew_cc": 2623200,
+            "dew": 2666000,
+            "dew_cc": 2623000,
             "c": 2359000,
-            "rust": 2283548,
-            "zig": 2493600,
-            "goose": 2953400,
-            "faun": 4805986,
-            "blood": 2941458,
-            "ultra": 167727209
+            "rust": 2284000,
+            "zig": 2494000,
+            "goose": 2953000,
+            "faun": 4806000,
+            "blood": 2941000,
+            "ultra": 167727000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.1301,
-            "dew_cc": 1.112,
+            "dew_cc": 1.1119,
             "c": 1,
-            "rust": 0.968,
-            "zig": 1.0571,
-            "goose": 1.252,
+            "rust": 0.9682,
+            "zig": 1.0572,
+            "goose": 1.2518,
             "faun": 2.0373,
-            "blood": 1.2469,
-            "ultra": 71.101
+            "blood": 1.2467,
+            "ultra": 71.1009,
+            "kujo": null
           }
         },
         {
           "name": "factor_rho",
           "variant": "idiomatic",
           "ns": {
-            "dew": 3867333,
+            "dew": 3867000,
             "dew_cc": 3951000,
             "c": 3615000,
-            "rust": 3694027,
-            "zig": 3669666,
-            "goose": 4297333,
-            "faun": 3972319,
-            "blood": 3686347,
-            "ultra": 4217041
+            "rust": 3694000,
+            "zig": 3670000,
+            "goose": 4297000,
+            "faun": 3972000,
+            "blood": 3686000,
+            "ultra": 4217000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.0698,
+            "dew": 1.0697,
             "dew_cc": 1.0929,
             "c": 1,
             "rust": 1.0219,
-            "zig": 1.0151,
-            "goose": 1.1888,
+            "zig": 1.0152,
+            "goose": 1.1887,
             "faun": 1.0988,
-            "blood": 1.0197,
-            "ultra": 1.1665
+            "blood": 1.0196,
+            "ultra": 1.1665,
+            "kujo": null
           }
         },
         {
           "name": "factor_rho",
           "variant": "optimized",
           "ns": {
-            "dew": 1855571,
-            "dew_cc": 1888428,
-            "c": 1548888,
-            "rust": 1535726,
-            "zig": 1520555,
-            "goose": 1912571,
-            "faun": 1994059,
-            "blood": 1548060,
-            "ultra": 2448361
+            "dew": 1856000,
+            "dew_cc": 1888000,
+            "c": 1549000,
+            "rust": 1536000,
+            "zig": 1521000,
+            "goose": 1913000,
+            "faun": 1994000,
+            "blood": 1548000,
+            "ultra": 2448000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.198,
-            "dew_cc": 1.2192,
+            "dew": 1.1982,
+            "dew_cc": 1.2189,
             "c": 1,
-            "rust": 0.9915,
-            "zig": 0.9817,
-            "goose": 1.2348,
-            "faun": 1.2874,
-            "blood": 0.9995,
-            "ultra": 1.5807
+            "rust": 0.9916,
+            "zig": 0.9819,
+            "goose": 1.235,
+            "faun": 1.2873,
+            "blood": 0.9994,
+            "ultra": 1.5804,
+            "kujo": null
           }
         }
       ],
       "geomean": {
         "all": {
           "dew": 1.2955,
-          "dew_cc": 1.279,
+          "dew_cc": 1.2789,
           "c": 1,
-          "rust": 1.0826,
-          "zig": 1.016,
-          "goose": 1.0598,
+          "rust": 1.0827,
+          "zig": 1.0162,
+          "goose": 1.0599,
           "faun": 2.0774,
           "blood": 1.1486,
-          "ultra": 4.3786
+          "ultra": 4.3785,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 1.1911,
           "dew_cc": 1.2415,
           "c": 1,
-          "rust": 1.1926,
-          "zig": 1.0351,
-          "goose": 0.9375,
-          "faun": 2.2085,
-          "blood": 1.1914,
-          "ultra": 4.6278
+          "rust": 1.1928,
+          "zig": 1.0353,
+          "goose": 0.9377,
+          "faun": 2.2087,
+          "blood": 1.1916,
+          "ultra": 4.6277,
+          "kujo": null
         },
         "optimized": {
           "dew": 1.4091,
-          "dew_cc": 1.3175,
+          "dew_cc": 1.3174,
           "c": 1,
-          "rust": 0.9827,
-          "zig": 0.9973,
-          "goose": 1.198,
-          "faun": 1.954,
+          "rust": 0.9828,
+          "zig": 0.9974,
+          "goose": 1.1981,
+          "faun": 1.9538,
           "blood": 1.1072,
-          "ultra": 4.1429
+          "ultra": 4.1427,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 402.5,
-        "dew_cc": 438.3,
+        "dew": 403,
+        "dew_cc": 438,
         "c": 507,
-        "rust": 2518.8,
-        "zig": 915.7,
-        "goose": 1622.8,
-        "faun": 352.2,
-        "blood": 501.9,
-        "ultra": 17.7
+        "rust": 2519,
+        "zig": 916,
+        "goose": 1623,
+        "faun": 352,
+        "blood": 502,
+        "ultra": 18,
+        "kujo": null
       },
       "binKiB": {
         "dew": 580.8,
@@ -9134,7 +9835,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "goose": 107.5,
         "faun": 129.1,
         "blood": 213.8,
-        "ultra": 130.8
+        "ultra": 130.8,
+        "kujo": null
       }
     }
   ]
@@ -9148,7 +9850,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
   "optimizedCases": 64,
   "unsupportedLangs": {
     "blood": "No RISC-V 64 target",
-    "faun": "No RISC-V 64 target"
+    "faun": "No RISC-V 64 target",
+    "kujo": "No RISC-V 64 binary"
   },
   "notes": [
     "VisionFive 2 (SiFive U74) is scalar RV64GC with no RVV vector unit",
@@ -9160,11 +9863,12 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       "dew_cc": 1.0828,
       "c": 1,
       "rust": 1.0777,
-      "zig": 1.0354,
-      "goose": 1.5363,
+      "zig": 1.0353,
+      "goose": 1.5362,
       "faun": null,
       "blood": null,
-      "ultra": 8.3142
+      "ultra": 8.3142,
+      "kujo": null
     },
     "idiomatic": {
       "dew": 1.1075,
@@ -9172,34 +9876,37 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       "c": 1,
       "rust": 1.0725,
       "zig": 1.0649,
-      "goose": 1.6927,
+      "goose": 1.6926,
       "faun": null,
       "blood": null,
-      "ultra": 8.2625
+      "ultra": 8.2625,
+      "kujo": null
     },
     "optimized": {
       "dew": 0.7381,
       "dew_cc": 1.0656,
       "c": 1,
-      "rust": 1.0832,
+      "rust": 1.0831,
       "zig": 1.0053,
       "goose": 1.3858,
       "faun": null,
       "blood": null,
-      "ultra": 8.3687
+      "ultra": 8.3686,
+      "kujo": null
     }
   },
   "buildSummary": {
     "medianCompileMs": {
-      "dew": 19.7,
-      "dew_cc": 29.4,
-      "c": 196.7,
-      "rust": 2075.3,
-      "zig": 771.3,
+      "dew": 19.5,
+      "dew_cc": 29,
+      "c": 196.5,
+      "rust": 2075,
+      "zig": 771.5,
       "goose": 649.5,
       "faun": null,
       "blood": null,
-      "ultra": 6.7
+      "ultra": 6.5,
+      "kujo": null
     },
     "medianBinKiB": {
       "dew": 272,
@@ -9210,7 +9917,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       "goose": 2504.7,
       "faun": null,
       "blood": null,
-      "ultra": 92.4
+      "ultra": 92.4,
+      "kujo": null
     },
     "selfHost": [
       {
@@ -9249,41 +9957,44 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "nbody",
           "variant": "idiomatic",
           "ns": {
-            "dew": 87563222,
-            "dew_cc": 83309102,
-            "c": 69659457,
-            "rust": 61615481,
-            "zig": 67820655,
-            "goose": 77668682,
+            "dew": 87563000,
+            "dew_cc": 83309000,
+            "c": 69659000,
+            "rust": 61615000,
+            "zig": 67821000,
+            "goose": 77669000,
             "faun": null,
             "blood": null,
-            "ultra": 15318070643
+            "ultra": 15318000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.257,
-            "dew_cc": 1.1959,
+            "dew_cc": 1.196,
             "c": 1,
             "rust": 0.8845,
             "zig": 0.9736,
             "goose": 1.115,
             "faun": null,
             "blood": null,
-            "ultra": 219.8994
+            "ultra": 219.8998,
+            "kujo": null
           }
         },
         {
           "name": "nbody",
           "variant": "optimized",
           "ns": {
-            "dew": 39511616,
-            "dew_cc": 83304851,
-            "c": 69776211,
-            "rust": 61610481,
-            "zig": 68442173,
-            "goose": 62816015,
+            "dew": 39512000,
+            "dew_cc": 83305000,
+            "c": 69776000,
+            "rust": 61610000,
+            "zig": 68442000,
+            "goose": 62816000,
             "faun": null,
             "blood": null,
-            "ultra": 15269911966
+            "ultra": 15270000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.5663,
@@ -9291,25 +10002,27 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "c": 1,
             "rust": 0.883,
             "zig": 0.9809,
-            "goose": 0.9002,
+            "goose": 0.9003,
             "faun": null,
             "blood": null,
-            "ultra": 218.8412
+            "ultra": 218.8432,
+            "kujo": null
           }
         },
         {
           "name": "mandelbrot",
           "variant": "idiomatic",
           "ns": {
-            "dew": 98464279,
-            "dew_cc": 98494030,
-            "c": 98676272,
-            "rust": 119440605,
-            "zig": 119441105,
-            "goose": 119431355,
+            "dew": 98464000,
+            "dew_cc": 98494000,
+            "c": 98676000,
+            "rust": 119441000,
+            "zig": 119441000,
+            "goose": 119431000,
             "faun": null,
             "blood": null,
-            "ultra": 15814881803
+            "ultra": 15815000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.9979,
@@ -9320,48 +10033,52 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 1.2103,
             "faun": null,
             "blood": null,
-            "ultra": 160.2704
+            "ultra": 160.272,
+            "kujo": null
           }
         },
         {
           "name": "mandelbrot",
           "variant": "optimized",
           "ns": {
-            "dew": 7623715,
-            "dew_cc": 10702052,
-            "c": 9767525,
-            "rust": 10958808,
-            "zig": 7036197,
-            "goose": 6386679,
+            "dew": 7624000,
+            "dew_cc": 10702000,
+            "c": 9768000,
+            "rust": 10959000,
+            "zig": 7036000,
+            "goose": 6387000,
             "faun": null,
             "blood": null,
-            "ultra": 1451954537
+            "ultra": 1452000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.7805,
-            "dew_cc": 1.0957,
+            "dew_cc": 1.0956,
             "c": 1,
-            "rust": 1.122,
-            "zig": 0.7204,
+            "rust": 1.1219,
+            "zig": 0.7203,
             "goose": 0.6539,
             "faun": null,
             "blood": null,
-            "ultra": 148.6512
+            "ultra": 148.6486,
+            "kujo": null
           }
         },
         {
           "name": "matmul",
           "variant": "idiomatic",
           "ns": {
-            "dew": 30082599,
-            "dew_cc": 37220800,
-            "c": 31863645,
-            "rust": 41511417,
-            "zig": 40639391,
-            "goose": 138122880,
+            "dew": 30083000,
+            "dew_cc": 37221000,
+            "c": 31864000,
+            "rust": 41511000,
+            "zig": 40639000,
+            "goose": 138123000,
             "faun": null,
             "blood": null,
-            "ultra": 1774621489
+            "ultra": 1775000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.9441,
@@ -9372,22 +10089,24 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 4.3348,
             "faun": null,
             "blood": null,
-            "ultra": 55.6942
+            "ultra": 55.7055,
+            "kujo": null
           }
         },
         {
           "name": "matmul",
           "variant": "optimized",
           "ns": {
-            "dew": 5515155,
-            "dew_cc": 37518059,
-            "c": 31883896,
-            "rust": 41433914,
-            "zig": 9369013,
-            "goose": 34537721,
+            "dew": 5515000,
+            "dew_cc": 37518000,
+            "c": 31884000,
+            "rust": 41434000,
+            "zig": 9369000,
+            "goose": 34538000,
             "faun": null,
             "blood": null,
-            "ultra": 1774101135
+            "ultra": 1774000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.173,
@@ -9398,22 +10117,24 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 1.0832,
             "faun": null,
             "blood": null,
-            "ultra": 55.6425
+            "ultra": 55.6392,
+            "kujo": null
           }
         },
         {
           "name": "spectral_norm",
           "variant": "idiomatic",
           "ns": {
-            "dew": 267068789,
-            "dew_cc": 299078942,
-            "c": 273473683,
-            "rust": 309740201,
-            "zig": 303346521,
-            "goose": 321465030,
+            "dew": 267069000,
+            "dew_cc": 299079000,
+            "c": 273474000,
+            "rust": 309740000,
+            "zig": 303347000,
+            "goose": 321465000,
             "faun": null,
             "blood": null,
-            "ultra": 17845909869
+            "ultra": 17846000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.9766,
@@ -9424,22 +10145,24 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 1.1755,
             "faun": null,
             "blood": null,
-            "ultra": 65.2564
+            "ultra": 65.2567,
+            "kujo": null
           }
         },
         {
           "name": "spectral_norm",
           "variant": "optimized",
           "ns": {
-            "dew": 55986831,
-            "dew_cc": 299079442,
-            "c": 273454932,
-            "rust": 309729701,
-            "zig": 259237532,
-            "goose": 297808365,
+            "dew": 55987000,
+            "dew_cc": 299079000,
+            "c": 273455000,
+            "rust": 309730000,
+            "zig": 259238000,
+            "goose": 297808000,
             "faun": null,
             "blood": null,
-            "ultra": 14685241119
+            "ultra": 14685000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.2047,
@@ -9450,22 +10173,24 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 1.0891,
             "faun": null,
             "blood": null,
-            "ultra": 53.7026
+            "ultra": 53.7017,
+            "kujo": null
           }
         },
         {
           "name": "raytrace_spheres",
           "variant": "idiomatic",
           "ns": {
-            "dew": 11980838,
-            "dew_cc": 12819112,
-            "c": 12097090,
-            "rust": 10919057,
-            "zig": 11084811,
-            "goose": 13783888,
+            "dew": 11981000,
+            "dew_cc": 12819000,
+            "c": 12097000,
+            "rust": 10919000,
+            "zig": 11085000,
+            "goose": 13784000,
             "faun": null,
             "blood": null,
-            "ultra": 2656515780
+            "ultra": 2657000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.9904,
@@ -9473,36 +10198,39 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "c": 1,
             "rust": 0.9026,
             "zig": 0.9163,
-            "goose": 1.1394,
+            "goose": 1.1395,
             "faun": null,
             "blood": null,
-            "ultra": 219.5996
+            "ultra": 219.6412,
+            "kujo": null
           }
         },
         {
           "name": "raytrace_spheres",
           "variant": "optimized",
           "ns": {
-            "dew": 9907030,
-            "dew_cc": 12816611,
-            "c": 12098840,
-            "rust": 10916556,
-            "zig": 5128394,
-            "goose": 7581462,
+            "dew": 9907000,
+            "dew_cc": 12817000,
+            "c": 12099000,
+            "rust": 10917000,
+            "zig": 5128000,
+            "goose": 7581000,
             "faun": null,
             "blood": null,
-            "ultra": 1426420524
+            "ultra": 1426000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.8188,
             "dew_cc": 1.0593,
             "c": 1,
             "rust": 0.9023,
-            "zig": 0.4239,
+            "zig": 0.4238,
             "goose": 0.6266,
             "faun": null,
             "blood": null,
-            "ultra": 117.8973
+            "ultra": 117.861,
+            "kujo": null
           }
         }
       ],
@@ -9516,41 +10244,45 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "goose": 1.1305,
           "faun": null,
           "blood": null,
-          "ultra": 112.4177
+          "ultra": 112.4178,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 1.0275,
-          "dew_cc": 1.1007,
+          "dew_cc": 1.1008,
           "c": 1,
           "rust": 1.0735,
           "zig": 1.0884,
           "goose": 1.5094,
           "faun": null,
           "blood": null,
-          "ultra": 122.9783
+          "ultra": 122.9883,
+          "kujo": null
         },
         "optimized": {
           "dew": 0.4184,
-          "dew_cc": 1.1227,
+          "dew_cc": 1.1226,
           "c": 1,
           "rust": 1.0564,
           "zig": 0.6085,
           "goose": 0.8467,
           "faun": null,
           "blood": null,
-          "ultra": 102.7639
+          "ultra": 102.7559,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 47.1,
-        "dew_cc": 41.6,
-        "c": 136.3,
-        "rust": 1983.5,
-        "zig": 755.9,
-        "goose": 1170.3,
+        "dew": 47,
+        "dew_cc": 42,
+        "c": 136,
+        "rust": 1983,
+        "zig": 756,
+        "goose": 1170,
         "faun": null,
         "blood": null,
-        "ultra": 14.8
+        "ultra": 15,
+        "kujo": null
       },
       "binKiB": {
         "dew": 258,
@@ -9561,7 +10293,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "goose": 2488.3,
         "faun": null,
         "blood": null,
-        "ultra": 134.5
+        "ultra": 134.5,
+        "kujo": null
       }
     },
     {
@@ -9572,256 +10305,276 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "sieve",
           "variant": "idiomatic",
           "ns": {
-            "dew": 17665498,
-            "dew_cc": 21637861,
-            "c": 20937841,
-            "rust": 23225406,
-            "zig": 18995036,
-            "goose": 17916256,
+            "dew": 17665000,
+            "dew_cc": 21638000,
+            "c": 20938000,
+            "rust": 23225000,
+            "zig": 18995000,
+            "goose": 17916000,
             "faun": null,
             "blood": null,
-            "ultra": 38114576
+            "ultra": 38115000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.8437,
             "dew_cc": 1.0334,
             "c": 1,
-            "rust": 1.1093,
+            "rust": 1.1092,
             "zig": 0.9072,
             "goose": 0.8557,
             "faun": null,
             "blood": null,
-            "ultra": 1.8204
+            "ultra": 1.8204,
+            "kujo": null
           }
         },
         {
           "name": "sieve",
           "variant": "optimized",
           "ns": {
-            "dew": 2291231,
-            "dew_cc": 8258483,
-            "c": 5366151,
-            "rust": 23375409,
-            "zig": 4615797,
-            "goose": 4619963,
+            "dew": 2291000,
+            "dew_cc": 8258000,
+            "c": 5366000,
+            "rust": 23375000,
+            "zig": 4616000,
+            "goose": 4620000,
             "faun": null,
             "blood": null,
-            "ultra": 41810180
+            "ultra": 41810000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.427,
-            "dew_cc": 1.539,
+            "dew": 0.4269,
+            "dew_cc": 1.5389,
             "c": 1,
             "rust": 4.3561,
             "zig": 0.8602,
-            "goose": 0.8609,
+            "goose": 0.861,
             "faun": null,
             "blood": null,
-            "ultra": 7.7915
+            "ultra": 7.7917,
+            "kujo": null
           }
         },
         {
           "name": "sha256",
           "variant": "idiomatic",
           "ns": {
-            "dew": 6191549,
-            "dew_cc": 6851943,
-            "c": 8208232,
-            "rust": 7899223,
-            "zig": 7841722,
-            "goose": 7865471,
+            "dew": 6192000,
+            "dew_cc": 6852000,
+            "c": 8208000,
+            "rust": 7899000,
+            "zig": 7842000,
+            "goose": 7865000,
             "faun": null,
             "blood": null,
-            "ultra": 117946078
+            "ultra": 117946000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.7543,
+            "dew": 0.7544,
             "dew_cc": 0.8348,
             "c": 1,
             "rust": 0.9624,
-            "zig": 0.9553,
+            "zig": 0.9554,
             "goose": 0.9582,
             "faun": null,
             "blood": null,
-            "ultra": 14.3692
+            "ultra": 14.3696,
+            "kujo": null
           }
         },
         {
           "name": "sha256",
           "variant": "optimized",
           "ns": {
-            "dew": 6273177,
-            "dew_cc": 7930474,
-            "c": 7607965,
-            "rust": 6858694,
-            "zig": 7934974,
-            "goose": 8111229,
+            "dew": 6273000,
+            "dew_cc": 7930000,
+            "c": 7608000,
+            "rust": 6859000,
+            "zig": 7935000,
+            "goose": 8111000,
             "faun": null,
             "blood": null,
-            "ultra": 192378180
+            "ultra": 192378000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.8246,
-            "dew_cc": 1.0424,
+            "dew": 0.8245,
+            "dew_cc": 1.0423,
             "c": 1,
-            "rust": 0.9015,
+            "rust": 0.9016,
             "zig": 1.043,
             "goose": 1.0661,
             "faun": null,
             "blood": null,
-            "ultra": 25.2864
+            "ultra": 25.2863,
+            "kujo": null
           }
         },
         {
           "name": "chacha20",
           "variant": "idiomatic",
           "ns": {
-            "dew": 8290734,
-            "dew_cc": 9918280,
-            "c": 11313319,
-            "rust": 10803055,
-            "zig": 11325570,
-            "goose": 11324820,
+            "dew": 8291000,
+            "dew_cc": 9918000,
+            "c": 11313000,
+            "rust": 10803000,
+            "zig": 11326000,
+            "goose": 11325000,
             "faun": null,
             "blood": null,
-            "ultra": 288315886
+            "ultra": 288316000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.7328,
+            "dew": 0.7329,
             "dew_cc": 0.8767,
             "c": 1,
             "rust": 0.9549,
             "zig": 1.0011,
-            "goose": 1.001,
+            "goose": 1.0011,
             "faun": null,
             "blood": null,
-            "ultra": 25.4846
+            "ultra": 25.4854,
+            "kujo": null
           }
         },
         {
           "name": "chacha20",
           "variant": "optimized",
           "ns": {
-            "dew": 7128576,
-            "dew_cc": 9916530,
-            "c": 11315069,
-            "rust": 10804055,
-            "zig": 43334724,
-            "goose": 24131431,
+            "dew": 7129000,
+            "dew_cc": 9917000,
+            "c": 11315000,
+            "rust": 10804000,
+            "zig": 43335000,
+            "goose": 24131000,
             "faun": null,
             "blood": null,
-            "ultra": 138532409
+            "ultra": 138532000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.63,
             "dew_cc": 0.8764,
             "c": 1,
             "rust": 0.9548,
-            "zig": 3.8298,
+            "zig": 3.8299,
             "goose": 2.1327,
             "faun": null,
             "blood": null,
-            "ultra": 12.2432
+            "ultra": 12.2432,
+            "kujo": null
           }
         },
         {
           "name": "fft",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2922882,
-            "dew_cc": 3845358,
-            "c": 2528571,
-            "rust": 2154769,
-            "zig": 3004584,
-            "goose": 9566270,
+            "dew": 2923000,
+            "dew_cc": 3845000,
+            "c": 2529000,
+            "rust": 2155000,
+            "zig": 3005000,
+            "goose": 9566000,
             "faun": null,
             "blood": null,
-            "ultra": 247609987
+            "ultra": 247610000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.1559,
-            "dew_cc": 1.5208,
+            "dew": 1.1558,
+            "dew_cc": 1.5204,
             "c": 1,
-            "rust": 0.8522,
-            "zig": 1.1883,
-            "goose": 3.7833,
+            "rust": 0.8521,
+            "zig": 1.1882,
+            "goose": 3.7825,
             "faun": null,
             "blood": null,
-            "ultra": 97.9249
+            "ultra": 97.9083,
+            "kujo": null
           }
         },
         {
           "name": "fft",
           "variant": "optimized",
           "ns": {
-            "dew": 2456119,
-            "dew_cc": 3571434,
-            "c": 3334031,
-            "rust": 2155435,
-            "zig": 1689047,
-            "goose": 9374514,
+            "dew": 2456000,
+            "dew_cc": 3571000,
+            "c": 3334000,
+            "rust": 2155000,
+            "zig": 1689000,
+            "goose": 9375000,
             "faun": null,
             "blood": null,
-            "ultra": 102365889
+            "ultra": 102366000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.7367,
-            "dew_cc": 1.0712,
+            "dew_cc": 1.0711,
             "c": 1,
-            "rust": 0.6465,
+            "rust": 0.6464,
             "zig": 0.5066,
-            "goose": 2.8118,
+            "goose": 2.8119,
             "faun": null,
             "blood": null,
-            "ultra": 30.7033
+            "ultra": 30.7037,
+            "kujo": null
           }
         }
       ],
       "geomean": {
         "all": {
           "dew": 0.7381,
-          "dew_cc": 1.0711,
+          "dew_cc": 1.071,
           "c": 1,
-          "rust": 1.0976,
+          "rust": 1.0975,
           "zig": 1.0758,
           "goose": 1.4259,
           "faun": null,
           "blood": null,
-          "ultra": 16.2385
+          "ultra": 16.2383,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 0.8569,
-          "dew_cc": 1.0356,
+          "dew_cc": 1.0355,
           "c": 1,
           "rust": 0.9654,
           "zig": 1.0077,
-          "goose": 1.3275,
+          "goose": 1.3274,
           "faun": null,
           "blood": null,
-          "ultra": 15.9843
+          "ultra": 15.9838,
+          "kujo": null
         },
         "optimized": {
           "dew": 0.6358,
-          "dew_cc": 1.1078,
+          "dew_cc": 1.1077,
           "c": 1,
           "rust": 1.2478,
           "zig": 1.1486,
           "goose": 1.5317,
           "faun": null,
           "blood": null,
-          "ultra": 16.4967
+          "ultra": 16.4968,
+          "kujo": null
         }
       },
       "buildMs": {
         "dew": 18,
-        "dew_cc": 36.6,
-        "c": 218.3,
-        "rust": 1965.6,
-        "zig": 830.5,
-        "goose": 575.3,
+        "dew_cc": 37,
+        "c": 218,
+        "rust": 1966,
+        "zig": 830,
+        "goose": 575,
         "faun": null,
         "blood": null,
-        "ultra": 14.5
+        "ultra": 15,
+        "kujo": null
       },
       "binKiB": {
         "dew": 222,
@@ -9832,7 +10585,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "goose": 2499.6,
         "faun": null,
         "blood": null,
-        "ultra": 175.5
+        "ultra": 175.5,
+        "kujo": null
       }
     },
     {
@@ -9843,260 +10597,280 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "json_parse",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1088453,
-            "dew_cc": 1016332,
+            "dew": 1088000,
+            "dew_cc": 1016000,
             "c": 977420,
-            "rust": 1156074,
-            "zig": 672394,
-            "goose": 1110114,
+            "rust": 1156000,
+            "zig": 672390,
+            "goose": 1110000,
             "faun": null,
             "blood": null,
-            "ultra": 6881194
+            "ultra": 6881000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.1136,
-            "dew_cc": 1.0398,
+            "dew": 1.1131,
+            "dew_cc": 1.0395,
             "c": 1,
-            "rust": 1.1828,
+            "rust": 1.1827,
             "zig": 0.6879,
-            "goose": 1.1358,
+            "goose": 1.1356,
             "faun": null,
             "blood": null,
-            "ultra": 7.0402
+            "ultra": 7.04,
+            "kujo": null
           }
         },
         {
           "name": "json_parse",
           "variant": "optimized",
           "ns": {
-            "dew": 717507,
-            "dew_cc": 1016921,
-            "c": 977813,
-            "rust": 1158386,
-            "zig": 3003459,
+            "dew": 717510,
+            "dew_cc": 1017000,
+            "c": 977810,
+            "rust": 1158000,
+            "zig": 3003000,
             "goose": 622800,
             "faun": null,
             "blood": null,
-            "ultra": 5048017
+            "ultra": 5048000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.7338,
-            "dew_cc": 1.04,
+            "dew_cc": 1.0401,
             "c": 1,
-            "rust": 1.1847,
-            "zig": 3.0716,
+            "rust": 1.1843,
+            "zig": 3.0711,
             "goose": 0.6369,
             "faun": null,
             "blood": null,
-            "ultra": 5.1626
+            "ultra": 5.1626,
+            "kujo": null
           }
         },
         {
           "name": "csv_parse",
           "variant": "idiomatic",
           "ns": {
-            "dew": 4657214,
-            "dew_cc": 4730800,
-            "c": 5933167,
-            "rust": 5958168,
-            "zig": 5022767,
-            "goose": 5433903,
+            "dew": 4657000,
+            "dew_cc": 4731000,
+            "c": 5933000,
+            "rust": 5958000,
+            "zig": 5023000,
+            "goose": 5434000,
             "faun": null,
             "blood": null,
-            "ultra": 29117822
+            "ultra": 29118000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.7849,
-            "dew_cc": 0.7973,
+            "dew_cc": 0.7974,
             "c": 1,
             "rust": 1.0042,
             "zig": 0.8466,
             "goose": 0.9159,
             "faun": null,
             "blood": null,
-            "ultra": 4.9076
+            "ultra": 4.9078,
+            "kujo": null
           }
         },
         {
           "name": "csv_parse",
           "variant": "optimized",
           "ns": {
-            "dew": 4690299,
-            "dew_cc": 4730717,
-            "c": 5932667,
-            "rust": 5454904,
-            "zig": 10315041,
-            "goose": 4091782,
+            "dew": 4690000,
+            "dew_cc": 4731000,
+            "c": 5933000,
+            "rust": 5455000,
+            "zig": 10315000,
+            "goose": 4092000,
             "faun": null,
             "blood": null,
-            "ultra": 17735001
+            "ultra": 17735000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.7906,
+            "dew": 0.7905,
             "dew_cc": 0.7974,
             "c": 1,
-            "rust": 0.9195,
-            "zig": 1.7387,
+            "rust": 0.9194,
+            "zig": 1.7386,
             "goose": 0.6897,
             "faun": null,
             "blood": null,
-            "ultra": 2.9894
+            "ultra": 2.9892,
+            "kujo": null
           }
         },
         {
           "name": "base64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2765828,
-            "dew_cc": 3188840,
-            "c": 2343666,
-            "rust": 2606198,
-            "zig": 2312665,
-            "goose": 3101837,
+            "dew": 2766000,
+            "dew_cc": 3189000,
+            "c": 2344000,
+            "rust": 2606000,
+            "zig": 2313000,
+            "goose": 3102000,
             "faun": null,
             "blood": null,
-            "ultra": 14831169
+            "ultra": 14831000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.1801,
-            "dew_cc": 1.3606,
+            "dew": 1.18,
+            "dew_cc": 1.3605,
             "c": 1,
-            "rust": 1.112,
+            "rust": 1.1118,
             "zig": 0.9868,
-            "goose": 1.3235,
+            "goose": 1.3234,
             "faun": null,
             "blood": null,
-            "ultra": 6.3282
+            "ultra": 6.3272,
+            "kujo": null
           }
         },
         {
           "name": "base64",
           "variant": "optimized",
           "ns": {
-            "dew": 1577905,
-            "dew_cc": 1903553,
-            "c": 2283397,
-            "rust": 2120393,
-            "zig": 2337440,
-            "goose": 2741227,
+            "dew": 1578000,
+            "dew_cc": 1904000,
+            "c": 2283000,
+            "rust": 2120000,
+            "zig": 2337000,
+            "goose": 2741000,
             "faun": null,
             "blood": null,
-            "ultra": 14304903
+            "ultra": 14305000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.691,
-            "dew_cc": 0.8336,
+            "dew": 0.6912,
+            "dew_cc": 0.834,
             "c": 1,
             "rust": 0.9286,
             "zig": 1.0237,
-            "goose": 1.2005,
+            "goose": 1.2006,
             "faun": null,
             "blood": null,
-            "ultra": 6.2647
+            "ultra": 6.2659,
+            "kujo": null
           }
         },
         {
           "name": "lz_compress",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2319232,
-            "dew_cc": 3182402,
-            "c": 1746727,
-            "rust": 2429668,
-            "zig": 1866802,
-            "goose": 2505170,
+            "dew": 2319000,
+            "dew_cc": 3182000,
+            "c": 1747000,
+            "rust": 2430000,
+            "zig": 1867000,
+            "goose": 2505000,
             "faun": null,
             "blood": null,
-            "ultra": 13418878
+            "ultra": 13419000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.3278,
-            "dew_cc": 1.8219,
+            "dew": 1.3274,
+            "dew_cc": 1.8214,
             "c": 1,
             "rust": 1.391,
             "zig": 1.0687,
-            "goose": 1.4342,
+            "goose": 1.4339,
             "faun": null,
             "blood": null,
-            "ultra": 7.6823
+            "ultra": 7.6812,
+            "kujo": null
           }
         },
         {
           "name": "lz_compress",
           "variant": "optimized",
           "ns": {
-            "dew": 2141560,
-            "dew_cc": 2113202,
-            "c": 1888089,
-            "rust": 1977555,
-            "zig": 1847083,
-            "goose": 1890410,
+            "dew": 2142000,
+            "dew_cc": 2113000,
+            "c": 1888000,
+            "rust": 1978000,
+            "zig": 1847000,
+            "goose": 1890000,
             "faun": null,
             "blood": null,
-            "ultra": 37467807
+            "ultra": 37468000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.1342,
+            "dew": 1.1345,
             "dew_cc": 1.1192,
             "c": 1,
-            "rust": 1.0474,
+            "rust": 1.0477,
             "zig": 0.9783,
-            "goose": 1.0012,
+            "goose": 1.0011,
             "faun": null,
             "blood": null,
-            "ultra": 19.8443
+            "ultra": 19.8453,
+            "kujo": null
           }
         },
         {
           "name": "expr_eval",
           "variant": "idiomatic",
           "ns": {
-            "dew": 4403541,
-            "dew_cc": 5433403,
-            "c": 3822774,
-            "rust": 3770773,
-            "zig": 3666978,
-            "goose": 9435516,
+            "dew": 4404000,
+            "dew_cc": 5433000,
+            "c": 3823000,
+            "rust": 3771000,
+            "zig": 3667000,
+            "goose": 9436000,
             "faun": null,
             "blood": null,
-            "ultra": 15570690
+            "ultra": 15571000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.1519,
-            "dew_cc": 1.4213,
+            "dew": 1.152,
+            "dew_cc": 1.4211,
             "c": 1,
             "rust": 0.9864,
             "zig": 0.9592,
             "goose": 2.4682,
             "faun": null,
             "blood": null,
-            "ultra": 4.0731
+            "ultra": 4.073,
+            "kujo": null
           }
         },
         {
           "name": "expr_eval",
           "variant": "optimized",
           "ns": {
-            "dew": 3003784,
-            "dew_cc": 3300280,
-            "c": 2575822,
-            "rust": 2492820,
-            "zig": 2802479,
-            "goose": 2518721,
+            "dew": 3004000,
+            "dew_cc": 3300000,
+            "c": 2576000,
+            "rust": 2493000,
+            "zig": 2802000,
+            "goose": 2519000,
             "faun": null,
             "blood": null,
-            "ultra": 16565967
+            "ultra": 16566000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.1661,
-            "dew_cc": 1.2813,
+            "dew_cc": 1.2811,
             "c": 1,
             "rust": 0.9678,
-            "zig": 1.088,
-            "goose": 0.9778,
+            "zig": 1.0877,
+            "goose": 0.9779,
             "faun": null,
             "blood": null,
-            "ultra": 6.4313
+            "ultra": 6.4309,
+            "kujo": null
           }
         }
       ],
@@ -10107,44 +10881,48 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "c": 1,
           "rust": 1.0639,
           "zig": 1.1311,
-          "goose": 1.0967,
+          "goose": 1.0966,
           "faun": null,
           "blood": null,
-          "ultra": 6.2036
+          "ultra": 6.2035,
+          "kujo": null
         },
         "idiomatic": {
-          "dew": 1.0955,
-          "dew_cc": 1.2391,
+          "dew": 1.0953,
+          "dew_cc": 1.2389,
           "c": 1,
-          "rust": 1.1263,
+          "rust": 1.1262,
           "zig": 0.8996,
-          "goose": 1.3727,
+          "goose": 1.3726,
           "faun": null,
           "blood": null,
-          "ultra": 5.8483
+          "ultra": 5.8479,
+          "kujo": null
         },
         "optimized": {
-          "dew": 0.8808,
+          "dew": 0.8809,
           "dew_cc": 0.9983,
           "c": 1,
           "rust": 1.005,
-          "zig": 1.4222,
-          "goose": 0.8761,
+          "zig": 1.4221,
+          "goose": 0.8762,
           "faun": null,
           "blood": null,
-          "ultra": 6.5805
+          "ultra": 6.5806,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 25.7,
-        "dew_cc": 29.4,
-        "c": 189.9,
-        "rust": 2079.3,
-        "zig": 1819.2,
-        "goose": 487.7,
+        "dew": 26,
+        "dew_cc": 29,
+        "c": 190,
+        "rust": 2079,
+        "zig": 1819,
+        "goose": 488,
         "faun": null,
         "blood": null,
-        "ultra": 6.4
+        "ultra": 6,
+        "kujo": null
       },
       "binKiB": {
         "dew": 274,
@@ -10155,7 +10933,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "goose": 2476.8,
         "faun": null,
         "blood": null,
-        "ultra": 99.5
+        "ultra": 99.5,
+        "kujo": null
       }
     },
     {
@@ -10166,41 +10945,44 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "sort_u64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 12075091,
-            "dew_cc": 13545132,
-            "c": 11966588,
-            "rust": 11307569,
-            "zig": 41565672,
-            "goose": 61633739,
+            "dew": 12075000,
+            "dew_cc": 13545000,
+            "c": 11967000,
+            "rust": 11308000,
+            "zig": 41566000,
+            "goose": 61634000,
             "faun": null,
             "blood": null,
-            "ultra": 53523260
+            "ultra": 53523000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.0091,
+            "dew": 1.009,
             "dew_cc": 1.1319,
             "c": 1,
             "rust": 0.9449,
-            "zig": 3.4735,
-            "goose": 5.1505,
+            "zig": 3.4734,
+            "goose": 5.1503,
             "faun": null,
             "blood": null,
-            "ultra": 4.4727
+            "ultra": 4.4725,
+            "kujo": null
           }
         },
         {
           "name": "sort_u64",
           "variant": "optimized",
           "ns": {
-            "dew": 10100535,
-            "dew_cc": 8437988,
-            "c": 7985975,
-            "rust": 7501212,
-            "zig": 8101728,
-            "goose": 15197679,
+            "dew": 10101000,
+            "dew_cc": 8438000,
+            "c": 7986000,
+            "rust": 7501000,
+            "zig": 8102000,
+            "goose": 15198000,
             "faun": null,
             "blood": null,
-            "ultra": 26258990
+            "ultra": 26259000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.2648,
@@ -10208,166 +10990,179 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "c": 1,
             "rust": 0.9393,
             "zig": 1.0145,
-            "goose": 1.903,
+            "goose": 1.9031,
             "faun": null,
             "blood": null,
-            "ultra": 3.2881
+            "ultra": 3.2881,
+            "kujo": null
           }
         },
         {
           "name": "sort_u32",
           "variant": "idiomatic",
           "ns": {
-            "dew": 10022033,
-            "dew_cc": 12797861,
-            "c": 10134286,
-            "rust": 9935280,
-            "zig": 24108930,
-            "goose": 31451887,
+            "dew": 10022000,
+            "dew_cc": 12798000,
+            "c": 10134000,
+            "rust": 9935000,
+            "zig": 24109000,
+            "goose": 31452000,
             "faun": null,
             "blood": null,
-            "ultra": 57121862
+            "ultra": 57122000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.9889,
-            "dew_cc": 1.2628,
+            "dew_cc": 1.2629,
             "c": 1,
             "rust": 0.9804,
-            "zig": 2.3789,
-            "goose": 3.1035,
+            "zig": 2.379,
+            "goose": 3.1036,
             "faun": null,
             "blood": null,
-            "ultra": 5.6365
+            "ultra": 5.6367,
+            "kujo": null
           }
         },
         {
           "name": "sort_u32",
           "variant": "optimized",
           "ns": {
-            "dew": 6913195,
-            "dew_cc": 8701995,
-            "c": 8697995,
-            "rust": 8331485,
-            "zig": 8655495,
-            "goose": 11499075,
+            "dew": 6913000,
+            "dew_cc": 8702000,
+            "c": 8698000,
+            "rust": 8331000,
+            "zig": 8655000,
+            "goose": 11499000,
             "faun": null,
             "blood": null,
-            "ultra": 29798841
+            "ultra": 29799000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.7948,
             "dew_cc": 1.0005,
             "c": 1,
-            "rust": 0.9579,
+            "rust": 0.9578,
             "zig": 0.9951,
             "goose": 1.322,
             "faun": null,
             "blood": null,
-            "ultra": 3.4259
+            "ultra": 3.426,
+            "kujo": null
           }
         },
         {
           "name": "binary_search",
           "variant": "idiomatic",
           "ns": {
-            "dew": 25105958,
-            "dew_cc": 26227740,
-            "c": 24205433,
-            "rust": 23006649,
-            "zig": 22736392,
-            "goose": 40451891,
+            "dew": 25106000,
+            "dew_cc": 26228000,
+            "c": 24205000,
+            "rust": 23007000,
+            "zig": 22736000,
+            "goose": 40452000,
             "faun": null,
             "blood": null,
-            "ultra": 40706649
+            "ultra": 40707000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.0372,
-            "dew_cc": 1.0835,
+            "dew_cc": 1.0836,
             "c": 1,
             "rust": 0.9505,
             "zig": 0.9393,
             "goose": 1.6712,
             "faun": null,
             "blood": null,
-            "ultra": 1.6817
+            "ultra": 1.6818,
+            "kujo": null
           }
         },
         {
           "name": "binary_search",
           "variant": "optimized",
           "ns": {
-            "dew": 8239982,
-            "dew_cc": 24327186,
-            "c": 22293628,
-            "rust": 22187876,
-            "zig": 22860395,
-            "goose": 41805930,
+            "dew": 8240000,
+            "dew_cc": 24327000,
+            "c": 22294000,
+            "rust": 22188000,
+            "zig": 22860000,
+            "goose": 41806000,
             "faun": null,
             "blood": null,
-            "ultra": 37278802
+            "ultra": 37279000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.3696,
             "dew_cc": 1.0912,
             "c": 1,
-            "rust": 0.9953,
+            "rust": 0.9952,
             "zig": 1.0254,
             "goose": 1.8752,
             "faun": null,
             "blood": null,
-            "ultra": 1.6722
+            "ultra": 1.6722,
+            "kujo": null
           }
         },
         {
           "name": "string_search",
           "variant": "idiomatic",
           "ns": {
-            "dew": 34386720,
-            "dew_cc": 61727491,
-            "c": 31392886,
-            "rust": 37303552,
-            "zig": 29853092,
-            "goose": 29993096,
+            "dew": 34387000,
+            "dew_cc": 61727000,
+            "c": 31393000,
+            "rust": 37304000,
+            "zig": 29853000,
+            "goose": 29993000,
             "faun": null,
             "blood": null,
-            "ultra": 94493916
+            "ultra": 94494000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.0954,
             "dew_cc": 1.9663,
             "c": 1,
             "rust": 1.1883,
-            "zig": 0.951,
+            "zig": 0.9509,
             "goose": 0.9554,
             "faun": null,
             "blood": null,
-            "ultra": 3.01
+            "ultra": 3.01,
+            "kujo": null
           }
         },
         {
           "name": "string_search",
           "variant": "optimized",
           "ns": {
-            "dew": 6775816,
-            "dew_cc": 61725242,
-            "c": 31087377,
-            "rust": 37386805,
-            "zig": 65389094,
-            "goose": 52279224,
+            "dew": 6776000,
+            "dew_cc": 61725000,
+            "c": 31087000,
+            "rust": 37387000,
+            "zig": 65389000,
+            "goose": 52279000,
             "faun": null,
             "blood": null,
-            "ultra": 31302633
+            "ultra": 31303000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.218,
-            "dew_cc": 1.9855,
+            "dew_cc": 1.9856,
             "c": 1,
-            "rust": 1.2026,
+            "rust": 1.2027,
             "zig": 2.1034,
             "goose": 1.6817,
             "faun": null,
             "blood": null,
-            "ultra": 1.0069
+            "ultra": 1.0069,
+            "kujo": null
           }
         }
       ],
@@ -10381,18 +11176,20 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "goose": 1.9422,
           "faun": null,
           "blood": null,
-          "ultra": 2.6484
+          "ultra": 2.6484,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 1.0319,
-          "dew_cc": 1.321,
+          "dew_cc": 1.3211,
           "c": 1,
           "rust": 1.0114,
-          "zig": 1.6483,
-          "goose": 2.2477,
+          "zig": 1.6482,
+          "goose": 2.2476,
           "faun": null,
           "blood": null,
-          "ultra": 3.361
+          "ultra": 3.3611,
+          "kujo": null
         },
         "optimized": {
           "dew": 0.5335,
@@ -10403,19 +11200,21 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "goose": 1.6783,
           "faun": null,
           "blood": null,
-          "ultra": 2.0869
+          "ultra": 2.0869,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 104.3,
-        "dew_cc": 25.4,
-        "c": 146.6,
-        "rust": 2269.4,
-        "zig": 960.5,
-        "goose": 570.3,
+        "dew": 104,
+        "dew_cc": 25,
+        "c": 147,
+        "rust": 2269,
+        "zig": 960,
+        "goose": 570,
         "faun": null,
         "blood": null,
-        "ultra": 4.5
+        "ultra": 4,
+        "kujo": null
       },
       "binKiB": {
         "dew": 473.1,
@@ -10426,7 +11225,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "goose": 2511.5,
         "faun": null,
         "blood": null,
-        "ultra": 63.1
+        "ultra": 63.1,
+        "kujo": null
       }
     },
     {
@@ -10437,170 +11237,183 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "dijkstra",
           "variant": "idiomatic",
           "ns": {
-            "dew": 6835193,
-            "dew_cc": 4595004,
-            "c": 4486001,
-            "rust": 5490280,
-            "zig": 4435750,
-            "goose": 17592246,
+            "dew": 6835000,
+            "dew_cc": 4595000,
+            "c": 4486000,
+            "rust": 5490000,
+            "zig": 4436000,
+            "goose": 17592000,
             "faun": null,
             "blood": null,
-            "ultra": 15887698
+            "ultra": 15888000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.5237,
+            "dew": 1.5236,
             "dew_cc": 1.0243,
             "c": 1,
-            "rust": 1.2239,
-            "zig": 0.9888,
-            "goose": 3.9216,
+            "rust": 1.2238,
+            "zig": 0.9889,
+            "goose": 3.9215,
             "faun": null,
             "blood": null,
-            "ultra": 3.5416
+            "ultra": 3.5417,
+            "kujo": null
           }
         },
         {
           "name": "dijkstra",
           "variant": "optimized",
           "ns": {
-            "dew": 2295114,
-            "dew_cc": 4015363,
-            "c": 3640769,
-            "rust": 3584434,
-            "zig": 3584767,
-            "goose": 9539519,
+            "dew": 2295000,
+            "dew_cc": 4015000,
+            "c": 3641000,
+            "rust": 3584000,
+            "zig": 3585000,
+            "goose": 9540000,
             "faun": null,
             "blood": null,
-            "ultra": 11189316
+            "ultra": 11189000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.6304,
-            "dew_cc": 1.1029,
+            "dew": 0.6303,
+            "dew_cc": 1.1027,
             "c": 1,
-            "rust": 0.9845,
+            "rust": 0.9843,
             "zig": 0.9846,
             "goose": 2.6202,
             "faun": null,
             "blood": null,
-            "ultra": 3.0733
+            "ultra": 3.0731,
+            "kujo": null
           }
         },
         {
           "name": "kruskal_mst",
           "variant": "idiomatic",
           "ns": {
-            "dew": 9625522,
-            "dew_cc": 9924530,
-            "c": 8287234,
-            "rust": 8586492,
-            "zig": 26460997,
-            "goose": 39255107,
+            "dew": 9626000,
+            "dew_cc": 9925000,
+            "c": 8287000,
+            "rust": 8586000,
+            "zig": 26461000,
+            "goose": 39255000,
             "faun": null,
             "blood": null,
-            "ultra": 33072183
+            "ultra": 33072000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.1615,
-            "dew_cc": 1.1976,
+            "dew": 1.1616,
+            "dew_cc": 1.1977,
             "c": 1,
             "rust": 1.0361,
-            "zig": 3.193,
-            "goose": 4.7368,
+            "zig": 3.1931,
+            "goose": 4.7369,
             "faun": null,
             "blood": null,
-            "ultra": 3.9907
+            "ultra": 3.9908,
+            "kujo": null
           }
         },
         {
           "name": "kruskal_mst",
           "variant": "optimized",
           "ns": {
-            "dew": 4287371,
-            "dew_cc": 4945014,
-            "c": 4783135,
-            "rust": 4843887,
-            "zig": 5055267,
-            "goose": 9385265,
+            "dew": 4287000,
+            "dew_cc": 4945000,
+            "c": 4783000,
+            "rust": 4844000,
+            "zig": 5055000,
+            "goose": 9385000,
             "faun": null,
             "blood": null,
-            "ultra": 16054702
+            "ultra": 16055000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.8964,
-            "dew_cc": 1.0338,
+            "dew": 0.8963,
+            "dew_cc": 1.0339,
             "c": 1,
-            "rust": 1.0127,
+            "rust": 1.0128,
             "zig": 1.0569,
             "goose": 1.9622,
             "faun": null,
             "blood": null,
-            "ultra": 3.3565
+            "ultra": 3.3567,
+            "kujo": null
           }
         },
         {
           "name": "graph_scc_bfs",
           "variant": "idiomatic",
           "ns": {
-            "dew": 4546253,
-            "dew_cc": 3713729,
-            "c": 4280621,
-            "rust": 4676257,
-            "zig": 3362178,
-            "goose": 5270273,
+            "dew": 4546000,
+            "dew_cc": 3714000,
+            "c": 4281000,
+            "rust": 4676000,
+            "zig": 3362000,
+            "goose": 5270000,
             "faun": null,
             "blood": null,
-            "ultra": 14584162
+            "ultra": 14584000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.0621,
+            "dew": 1.0619,
             "dew_cc": 0.8676,
             "c": 1,
-            "rust": 1.0924,
-            "zig": 0.7854,
-            "goose": 1.2312,
+            "rust": 1.0923,
+            "zig": 0.7853,
+            "goose": 1.231,
             "faun": null,
             "blood": null,
-            "ultra": 3.407
+            "ultra": 3.4067,
+            "kujo": null
           }
         },
         {
           "name": "graph_scc_bfs",
           "variant": "optimized",
           "ns": {
-            "dew": 2057016,
-            "dew_cc": 2221312,
-            "c": 2151310,
-            "rust": 2087225,
-            "zig": 2003473,
-            "goose": 3762106,
+            "dew": 2057000,
+            "dew_cc": 2221000,
+            "c": 2151000,
+            "rust": 2087000,
+            "zig": 2003000,
+            "goose": 3762000,
             "faun": null,
             "blood": null,
-            "ultra": 8298984
+            "ultra": 8299000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.9562,
+            "dew": 0.9563,
             "dew_cc": 1.0325,
             "c": 1,
             "rust": 0.9702,
-            "zig": 0.9313,
-            "goose": 1.7488,
+            "zig": 0.9312,
+            "goose": 1.749,
             "faun": null,
             "blood": null,
-            "ultra": 3.8576
+            "ultra": 3.8582,
+            "kujo": null
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 1.0026,
+          "dew": 1.0025,
           "dew_cc": 1.0383,
           "c": 1,
-          "rust": 1.05,
+          "rust": 1.0499,
           "zig": 1.1573,
           "goose": 2.4295,
           "faun": null,
           "blood": null,
-          "ultra": 3.5243
+          "ultra": 3.5244,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 1.2341,
@@ -10608,33 +11421,36 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "c": 1,
           "rust": 1.1147,
           "zig": 1.3535,
-          "goose": 2.8385,
+          "goose": 2.8384,
           "faun": null,
           "blood": null,
-          "ultra": 3.6381
+          "ultra": 3.638,
+          "kujo": null
         },
         "optimized": {
           "dew": 0.8145,
           "dew_cc": 1.0559,
           "c": 1,
-          "rust": 0.989,
+          "rust": 0.9889,
           "zig": 0.9896,
-          "goose": 2.0794,
+          "goose": 2.0795,
           "faun": null,
           "blood": null,
-          "ultra": 3.414
+          "ultra": 3.4142,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 31.6,
-        "dew_cc": 27.6,
-        "c": 153.6,
-        "rust": 2018.7,
-        "zig": 786.7,
-        "goose": 616.2,
+        "dew": 32,
+        "dew_cc": 28,
+        "c": 154,
+        "rust": 2019,
+        "zig": 787,
+        "goose": 616,
         "faun": null,
         "blood": null,
-        "ultra": 3.6
+        "ultra": 4,
+        "kujo": null
       },
       "binKiB": {
         "dew": 290,
@@ -10645,7 +11461,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "goose": 2483.6,
         "faun": null,
         "blood": null,
-        "ultra": 53.6
+        "ultra": 53.6,
+        "kujo": null
       }
     },
     {
@@ -10656,15 +11473,16 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "hashmap_u64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 27494026,
-            "dew_cc": 34338219,
-            "c": 39507115,
-            "rust": 28505554,
-            "zig": 31852398,
-            "goose": 44673010,
+            "dew": 27494000,
+            "dew_cc": 34338000,
+            "c": 39507000,
+            "rust": 28506000,
+            "zig": 31852000,
+            "goose": 44673000,
             "faun": null,
             "blood": null,
-            "ultra": 58676155
+            "ultra": 58676000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.6959,
@@ -10675,22 +11493,24 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 1.1308,
             "faun": null,
             "blood": null,
-            "ultra": 1.4852
+            "ultra": 1.4852,
+            "kujo": null
           }
         },
         {
           "name": "hashmap_u64",
           "variant": "optimized",
           "ns": {
-            "dew": 14226901,
-            "dew_cc": 22566137,
-            "c": 23066901,
-            "rust": 22336130,
-            "zig": 23051400,
-            "goose": 30433858,
+            "dew": 14227000,
+            "dew_cc": 22566000,
+            "c": 23067000,
+            "rust": 22336000,
+            "zig": 23051000,
+            "goose": 30434000,
             "faun": null,
             "blood": null,
-            "ultra": 35814760
+            "ultra": 35815000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.6168,
@@ -10701,100 +11521,108 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 1.3194,
             "faun": null,
             "blood": null,
-            "ultra": 1.5526
+            "ultra": 1.5527,
+            "kujo": null
           }
         },
         {
           "name": "hashmap_str",
           "variant": "idiomatic",
           "ns": {
-            "dew": 7577964,
-            "dew_cc": 7703467,
-            "c": 6822192,
-            "rust": 24487191,
-            "zig": 7146702,
-            "goose": 8976503,
+            "dew": 7578000,
+            "dew_cc": 7703000,
+            "c": 6822000,
+            "rust": 24487000,
+            "zig": 7147000,
+            "goose": 8977000,
             "faun": null,
             "blood": null,
-            "ultra": 13954894
+            "ultra": 13955000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.1108,
-            "dew_cc": 1.1292,
+            "dew_cc": 1.1291,
             "c": 1,
-            "rust": 3.5893,
+            "rust": 3.5894,
             "zig": 1.0476,
-            "goose": 1.3158,
+            "goose": 1.3159,
             "faun": null,
             "blood": null,
-            "ultra": 2.0455
+            "ultra": 2.0456,
+            "kujo": null
           }
         },
         {
           "name": "hashmap_str",
           "variant": "optimized",
           "ns": {
-            "dew": 1503848,
-            "dew_cc": 1784019,
-            "c": 2329965,
-            "rust": 2213854,
-            "zig": 2250563,
-            "goose": 4748634,
+            "dew": 1504000,
+            "dew_cc": 1784000,
+            "c": 2330000,
+            "rust": 2214000,
+            "zig": 2251000,
+            "goose": 4749000,
             "faun": null,
             "blood": null,
-            "ultra": 7023948
+            "ultra": 7024000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.6454,
+            "dew": 0.6455,
             "dew_cc": 0.7657,
             "c": 1,
             "rust": 0.9502,
-            "zig": 0.9659,
-            "goose": 2.0381,
+            "zig": 0.9661,
+            "goose": 2.0382,
             "faun": null,
             "blood": null,
-            "ultra": 3.0146
+            "ultra": 3.0146,
+            "kujo": null
           }
         },
         {
           "name": "btree_ordered",
           "variant": "stdlib",
           "ns": {
-            "dew": 36166270,
-            "dew_cc": 30441358,
-            "c": 21501606,
-            "rust": 25371465,
-            "zig": 20174819,
-            "goose": 51978716,
+            "dew": 36166000,
+            "dew_cc": 30441000,
+            "c": 21502000,
+            "rust": 25371000,
+            "zig": 20175000,
+            "goose": 51979000,
             "faun": null,
             "blood": null,
-            "ultra": 75747137
+            "ultra": 75747000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.682,
-            "dew_cc": 1.4158,
+            "dew_cc": 1.4157,
             "c": 1,
-            "rust": 1.18,
+            "rust": 1.1799,
             "zig": 0.9383,
             "goose": 2.4174,
             "faun": null,
             "blood": null,
-            "ultra": 3.5229
+            "ultra": 3.5228,
+            "kujo": null
           }
         },
         {
           "name": "bitset_ops",
           "variant": "idiomatic",
           "ns": {
-            "dew": 16937978,
-            "dew_cc": 28146044,
-            "c": 21638860,
-            "rust": 24136181,
-            "zig": 21532107,
-            "goose": 36473028,
+            "dew": 16938000,
+            "dew_cc": 28146000,
+            "c": 21639000,
+            "rust": 24136000,
+            "zig": 21532000,
+            "goose": 36473000,
             "faun": null,
             "blood": null,
-            "ultra": 59125167
+            "ultra": 59125000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.7828,
@@ -10805,74 +11633,80 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 1.6855,
             "faun": null,
             "blood": null,
-            "ultra": 2.7324
+            "ultra": 2.7323,
+            "kujo": null
           }
         },
         {
           "name": "bitset_ops",
           "variant": "optimized",
           "ns": {
-            "dew": 95601,
-            "dew_cc": 2841380,
-            "c": 2252605,
-            "rust": 24064429,
-            "zig": 1932090,
-            "goose": 8637243,
+            "dew": 95600,
+            "dew_cc": 2841000,
+            "c": 2253000,
+            "rust": 24064000,
+            "zig": 1932000,
+            "goose": 8637000,
             "faun": null,
             "blood": null,
-            "ultra": 11625328
+            "ultra": 11625000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.0424,
-            "dew_cc": 1.2614,
+            "dew_cc": 1.261,
             "c": 1,
-            "rust": 10.6829,
-            "zig": 0.8577,
-            "goose": 3.8343,
+            "rust": 10.6809,
+            "zig": 0.8575,
+            "goose": 3.8336,
             "faun": null,
             "blood": null,
-            "ultra": 5.1608
+            "ultra": 5.1598,
+            "kujo": null
           }
         },
         {
           "name": "lru_cache",
           "variant": "stdlib",
           "ns": {
-            "dew": 14223152,
-            "dew_cc": 9437766,
-            "c": 7509962,
-            "rust": 12835612,
-            "zig": 17310238,
-            "goose": 16473964,
+            "dew": 14223000,
+            "dew_cc": 9438000,
+            "c": 7510000,
+            "rust": 12836000,
+            "zig": 17310000,
+            "goose": 16474000,
             "faun": null,
             "blood": null,
-            "ultra": 24618195
+            "ultra": 24618000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.8939,
             "dew_cc": 1.2567,
             "c": 1,
-            "rust": 1.7091,
-            "zig": 2.305,
+            "rust": 1.7092,
+            "zig": 2.3049,
             "goose": 2.1936,
             "faun": null,
             "blood": null,
-            "ultra": 3.2781
+            "ultra": 3.278,
+            "kujo": null
           }
         },
         {
           "name": "fenwick_tree",
           "variant": "stdlib",
           "ns": {
-            "dew": 43965240,
-            "dew_cc": 27772783,
-            "c": 27457275,
-            "rust": 27116765,
-            "zig": 26957760,
-            "goose": 58896661,
+            "dew": 43965000,
+            "dew_cc": 27773000,
+            "c": 27457000,
+            "rust": 27117000,
+            "zig": 26958000,
+            "goose": 58897000,
             "faun": null,
             "blood": null,
-            "ultra": 51326947
+            "ultra": 51327000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.6012,
@@ -10880,16 +11714,17 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "c": 1,
             "rust": 0.9876,
             "zig": 0.9818,
-            "goose": 2.145,
+            "goose": 2.1451,
             "faun": null,
             "blood": null,
-            "ultra": 1.8693
+            "ultra": 1.8694,
+            "kujo": null
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 0.7201,
+          "dew": 0.7202,
           "dew_cc": 1.0899,
           "c": 1,
           "rust": 1.5657,
@@ -10897,7 +11732,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "goose": 1.8805,
           "faun": null,
           "blood": null,
-          "ultra": 2.5353
+          "ultra": 2.5353,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 1.2066,
@@ -10908,30 +11744,33 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "goose": 1.748,
           "faun": null,
           "blood": null,
-          "ultra": 2.3744
+          "ultra": 2.3744,
+          "kujo": null
         },
         "optimized": {
           "dew": 0.2565,
-          "dew_cc": 0.9813,
+          "dew_cc": 0.9812,
           "c": 1,
-          "rust": 2.1421,
+          "rust": 2.142,
           "zig": 0.939,
-          "goose": 2.1765,
+          "goose": 2.1764,
           "faun": null,
           "blood": null,
-          "ultra": 2.8907
+          "ultra": 2.8906,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 20.4,
-        "dew_cc": 32.3,
-        "c": 217.7,
-        "rust": 2278.4,
-        "zig": 994.3,
-        "goose": 682.8,
+        "dew": 20,
+        "dew_cc": 32,
+        "c": 218,
+        "rust": 2278,
+        "zig": 994,
+        "goose": 683,
         "faun": null,
         "blood": null,
-        "ultra": 6
+        "ultra": 6,
+        "kujo": null
       },
       "binKiB": {
         "dew": 286,
@@ -10942,7 +11781,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "goose": 2509.8,
         "faun": null,
         "blood": null,
-        "ultra": 76.7
+        "ultra": 76.7,
+        "kujo": null
       }
     },
     {
@@ -10953,171 +11793,184 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "lu_solve",
           "variant": "idiomatic",
           "ns": {
-            "dew": 8328985,
-            "dew_cc": 11684580,
-            "c": 8501240,
-            "rust": 11606327,
-            "zig": 11260817,
-            "goose": 32500416,
+            "dew": 8329000,
+            "dew_cc": 11685000,
+            "c": 8501000,
+            "rust": 11606000,
+            "zig": 11261000,
+            "goose": 32500000,
             "faun": null,
             "blood": null,
-            "ultra": 670899918
+            "ultra": 670900000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.9797,
+            "dew": 0.9798,
             "dew_cc": 1.3745,
             "c": 1,
             "rust": 1.3653,
-            "zig": 1.3246,
-            "goose": 3.823,
+            "zig": 1.3247,
+            "goose": 3.8231,
             "faun": null,
             "blood": null,
-            "ultra": 78.9179
+            "ultra": 78.9201,
+            "kujo": null
           }
         },
         {
           "name": "lu_solve",
           "variant": "optimized",
           "ns": {
-            "dew": 5838915,
-            "dew_cc": 9073006,
-            "c": 7870472,
-            "rust": 11602577,
-            "zig": 3790107,
-            "goose": 25906981,
+            "dew": 5839000,
+            "dew_cc": 9073000,
+            "c": 7870000,
+            "rust": 11603000,
+            "zig": 3790000,
+            "goose": 25907000,
             "faun": null,
             "blood": null,
-            "ultra": 642387862
+            "ultra": 642388000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.7419,
-            "dew_cc": 1.1528,
+            "dew_cc": 1.1529,
             "c": 1,
-            "rust": 1.4742,
+            "rust": 1.4743,
             "zig": 0.4816,
-            "goose": 3.2917,
+            "goose": 3.2919,
             "faun": null,
             "blood": null,
-            "ultra": 81.62
+            "ultra": 81.6249,
+            "kujo": null
           }
         },
         {
           "name": "conv2d_blur",
           "variant": "idiomatic",
           "ns": {
-            "dew": 9187009,
-            "dew_cc": 11099063,
-            "c": 10328541,
-            "rust": 9858528,
-            "zig": 10747053,
-            "goose": 34883234,
+            "dew": 9187000,
+            "dew_cc": 11099000,
+            "c": 10329000,
+            "rust": 9859000,
+            "zig": 10747000,
+            "goose": 34883000,
             "faun": null,
             "blood": null,
-            "ultra": 89932785
+            "ultra": 89933000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.8895,
-            "dew_cc": 1.0746,
+            "dew": 0.8894,
+            "dew_cc": 1.0745,
             "c": 1,
             "rust": 0.9545,
             "zig": 1.0405,
-            "goose": 3.3774,
+            "goose": 3.3772,
             "faun": null,
             "blood": null,
-            "ultra": 8.7072
+            "ultra": 8.7068,
+            "kujo": null
           }
         },
         {
           "name": "conv2d_blur",
           "variant": "optimized",
           "ns": {
-            "dew": 10356792,
-            "dew_cc": 9334763,
-            "c": 8172481,
-            "rust": 9848528,
-            "zig": 5910541,
-            "goose": 19374797,
+            "dew": 10357000,
+            "dew_cc": 9335000,
+            "c": 8172000,
+            "rust": 9849000,
+            "zig": 5911000,
+            "goose": 19375000,
             "faun": null,
             "blood": null,
-            "ultra": 41084658
+            "ultra": 41085000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.2673,
-            "dew_cc": 1.1422,
+            "dew": 1.2674,
+            "dew_cc": 1.1423,
             "c": 1,
-            "rust": 1.2051,
-            "zig": 0.7232,
-            "goose": 2.3707,
+            "rust": 1.2052,
+            "zig": 0.7233,
+            "goose": 2.3709,
             "faun": null,
             "blood": null,
-            "ultra": 5.0272
+            "ultra": 5.0275,
+            "kujo": null
           }
         },
         {
           "name": "prefix_hist",
           "variant": "idiomatic",
           "ns": {
-            "dew": 4389874,
-            "dew_cc": 4133741,
-            "c": 11849084,
-            "rust": 5809164,
-            "zig": 6798442,
-            "goose": 7055949,
+            "dew": 4390000,
+            "dew_cc": 4134000,
+            "c": 11849000,
+            "rust": 5809000,
+            "zig": 6798000,
+            "goose": 7056000,
             "faun": null,
             "blood": null,
-            "ultra": 10084784
+            "ultra": 10085000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.3705,
             "dew_cc": 0.3489,
             "c": 1,
             "rust": 0.4903,
-            "zig": 0.5738,
+            "zig": 0.5737,
             "goose": 0.5955,
             "faun": null,
             "blood": null,
-            "ultra": 0.8511
+            "ultra": 0.8511,
+            "kujo": null
           }
         },
         {
           "name": "prefix_hist",
           "variant": "optimized",
           "ns": {
-            "dew": 2697701,
-            "dew_cc": 2323815,
-            "c": 2113893,
-            "rust": 5814039,
-            "zig": 2273939,
-            "goose": 5391027,
+            "dew": 2698000,
+            "dew_cc": 2324000,
+            "c": 2114000,
+            "rust": 5814000,
+            "zig": 2274000,
+            "goose": 5391000,
             "faun": null,
             "blood": null,
-            "ultra": 10297040
+            "ultra": 10297000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.2762,
+            "dew": 1.2763,
             "dew_cc": 1.0993,
             "c": 1,
-            "rust": 2.7504,
+            "rust": 2.7502,
             "zig": 1.0757,
-            "goose": 2.5503,
+            "goose": 2.5501,
             "faun": null,
             "blood": null,
-            "ultra": 4.8711
+            "ultra": 4.8709,
+            "kujo": null
           }
         },
         {
           "name": "monte_carlo_pi",
           "variant": "idiomatic",
           "ns": {
-            "dew": 24689945,
-            "dew_cc": 49208138,
-            "c": 52043468,
-            "rust": 49374393,
-            "zig": 52044468,
-            "goose": 52046217,
+            "dew": 24690000,
+            "dew_cc": 49208000,
+            "c": 52043000,
+            "rust": 49374000,
+            "zig": 52044000,
+            "goose": 52046000,
             "faun": null,
             "blood": null,
-            "ultra": 5721026228
+            "ultra": 5721000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.4744,
@@ -11128,22 +11981,24 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 1.0001,
             "faun": null,
             "blood": null,
-            "ultra": 109.9278
+            "ultra": 109.9283,
+            "kujo": null
           }
         },
         {
           "name": "monte_carlo_pi",
           "variant": "optimized",
           "ns": {
-            "dew": 17351239,
-            "dew_cc": 49208888,
-            "c": 52041217,
-            "rust": 49379143,
-            "zig": 31859648,
+            "dew": 17351000,
+            "dew_cc": 49209000,
+            "c": 52041000,
+            "rust": 49379000,
+            "zig": 31860000,
             "goose": 750,
             "faun": null,
             "blood": null,
-            "ultra": 143312539
+            "ultra": 143313000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.3334,
@@ -11154,7 +12009,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 0,
             "faun": null,
             "blood": null,
-            "ultra": 2.7538
+            "ultra": 2.7538,
+            "kujo": null
           }
         }
       ],
@@ -11168,7 +12024,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "goose": 2.0517,
           "faun": null,
           "blood": null,
-          "ultra": 11.7112
+          "ultra": 11.7113,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 0.6256,
@@ -11179,30 +12036,33 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "goose": 1.6652,
           "faun": null,
           "blood": null,
-          "ultra": 15.9234
+          "ultra": 15.9233,
+          "kujo": null
         },
         "optimized": {
           "dew": 0.7953,
-          "dew_cc": 1.0816,
+          "dew_cc": 1.0817,
           "c": 1,
           "rust": 1.4674,
-          "zig": 0.692,
+          "zig": 0.6921,
           "goose": 2.71,
           "faun": null,
           "blood": null,
-          "ultra": 8.6133
+          "ultra": 8.6135,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 12.2,
-        "dew_cc": 24.8,
-        "c": 139.6,
-        "rust": 1871.7,
-        "zig": 576.9,
-        "goose": 559.7,
+        "dew": 12,
+        "dew_cc": 25,
+        "c": 140,
+        "rust": 1872,
+        "zig": 577,
+        "goose": 560,
         "faun": null,
         "blood": null,
-        "ultra": 11.5
+        "ultra": 11,
+        "kujo": null
       },
       "binKiB": {
         "dew": 218,
@@ -11213,7 +12073,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "goose": 2470.1,
         "faun": null,
         "blood": null,
-        "ultra": 95.6
+        "ultra": 95.6,
+        "kujo": null
       }
     },
     {
@@ -11224,15 +12085,16 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "crc32",
           "variant": "idiomatic",
           "ns": {
-            "dew": 6833817,
-            "dew_cc": 6478307,
-            "c": 6480057,
-            "rust": 6478557,
-            "zig": 6478682,
-            "goose": 11379571,
+            "dew": 6834000,
+            "dew_cc": 6478000,
+            "c": 6480000,
+            "rust": 6479000,
+            "zig": 6479000,
+            "goose": 11380000,
             "faun": null,
             "blood": null,
-            "ultra": 13481630
+            "ultra": 13482000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.0546,
@@ -11240,192 +12102,207 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "c": 1,
             "rust": 0.9998,
             "zig": 0.9998,
-            "goose": 1.7561,
+            "goose": 1.7562,
             "faun": null,
             "blood": null,
-            "ultra": 2.0805
+            "ultra": 2.0806,
+            "kujo": null
           }
         },
         {
           "name": "crc32",
           "variant": "optimized",
           "ns": {
-            "dew": 3257716,
-            "dew_cc": 3463410,
-            "c": 2976646,
-            "rust": 2626824,
-            "zig": 2976833,
-            "goose": 7621965,
+            "dew": 3258000,
+            "dew_cc": 3463000,
+            "c": 2977000,
+            "rust": 2627000,
+            "zig": 2977000,
+            "goose": 7622000,
             "faun": null,
             "blood": null,
-            "ultra": 28850813
+            "ultra": 28851000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.0944,
-            "dew_cc": 1.1635,
+            "dew_cc": 1.1633,
             "c": 1,
-            "rust": 0.8825,
-            "zig": 1.0001,
-            "goose": 2.5606,
+            "rust": 0.8824,
+            "zig": 1,
+            "goose": 2.5603,
             "faun": null,
             "blood": null,
-            "ultra": 9.6924
+            "ultra": 9.6913,
+            "kujo": null
           }
         },
         {
           "name": "xxhash64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2976771,
-            "dew_cc": 2474569,
-            "c": 2080987,
-            "rust": 3545975,
-            "zig": 1991770,
-            "goose": 2080094,
+            "dew": 2977000,
+            "dew_cc": 2475000,
+            "c": 2081000,
+            "rust": 3546000,
+            "zig": 1992000,
+            "goose": 2080000,
             "faun": null,
             "blood": null,
-            "ultra": 22820643
+            "ultra": 22821000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.4305,
-            "dew_cc": 1.1891,
+            "dew": 1.4306,
+            "dew_cc": 1.1893,
             "c": 1,
             "rust": 1.704,
-            "zig": 0.9571,
-            "goose": 0.9996,
+            "zig": 0.9572,
+            "goose": 0.9995,
             "faun": null,
             "blood": null,
-            "ultra": 10.9663
+            "ultra": 10.9664,
+            "kujo": null
           }
         },
         {
           "name": "xxhash64",
           "variant": "optimized",
           "ns": {
-            "dew": 1162074,
-            "dew_cc": 1532876,
-            "c": 2188811,
-            "rust": 1752236,
-            "zig": 2210604,
-            "goose": 2539771,
+            "dew": 1162000,
+            "dew_cc": 1533000,
+            "c": 2189000,
+            "rust": 1752000,
+            "zig": 2211000,
+            "goose": 2540000,
             "faun": null,
             "blood": null,
-            "ultra": 5032267
+            "ultra": 5032000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.5309,
+            "dew": 0.5308,
             "dew_cc": 0.7003,
             "c": 1,
-            "rust": 0.8005,
-            "zig": 1.01,
+            "rust": 0.8004,
+            "zig": 1.0101,
             "goose": 1.1603,
             "faun": null,
             "blood": null,
-            "ultra": 2.2991
+            "ultra": 2.2988,
+            "kujo": null
           }
         },
         {
           "name": "varint_codec",
           "variant": "idiomatic",
           "ns": {
-            "dew": 5823164,
-            "dew_cc": 5453528,
-            "c": 4556128,
-            "rust": 6596435,
-            "zig": 4684757,
-            "goose": 8279733,
+            "dew": 5823000,
+            "dew_cc": 5454000,
+            "c": 4556000,
+            "rust": 6596000,
+            "zig": 4685000,
+            "goose": 8280000,
             "faun": null,
             "blood": null,
-            "ultra": 23070400
+            "ultra": 23070000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.2781,
-            "dew_cc": 1.197,
+            "dew_cc": 1.1971,
             "c": 1,
             "rust": 1.4478,
-            "zig": 1.0282,
-            "goose": 1.8173,
+            "zig": 1.0283,
+            "goose": 1.8174,
             "faun": null,
             "blood": null,
-            "ultra": 5.0636
+            "ultra": 5.0637,
+            "kujo": null
           }
         },
         {
           "name": "varint_codec",
           "variant": "optimized",
           "ns": {
-            "dew": 8967003,
-            "dew_cc": 9208760,
-            "c": 7864472,
-            "rust": 8248732,
-            "zig": 7869721,
-            "goose": 8240482,
+            "dew": 8967000,
+            "dew_cc": 9209000,
+            "c": 7864000,
+            "rust": 8249000,
+            "zig": 7870000,
+            "goose": 8240000,
             "faun": null,
             "blood": null,
-            "ultra": 25297463
+            "ultra": 25297000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.1402,
-            "dew_cc": 1.1709,
+            "dew": 1.1403,
+            "dew_cc": 1.171,
             "c": 1,
-            "rust": 1.0489,
-            "zig": 1.0007,
+            "rust": 1.049,
+            "zig": 1.0008,
             "goose": 1.0478,
             "faun": null,
             "blood": null,
-            "ultra": 3.2167
+            "ultra": 3.2168,
+            "kujo": null
           }
         },
         {
           "name": "utf8_count",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1869266,
-            "dew_cc": 1302611,
-            "c": 1667609,
-            "rust": 1662359,
-            "zig": 1668078,
-            "goose": 1676453,
+            "dew": 1869000,
+            "dew_cc": 1303000,
+            "c": 1668000,
+            "rust": 1662000,
+            "zig": 1668000,
+            "goose": 1676000,
             "faun": null,
             "blood": null,
-            "ultra": 12699857
+            "ultra": 12700000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.1209,
-            "dew_cc": 0.7811,
+            "dew": 1.1205,
+            "dew_cc": 0.7812,
             "c": 1,
-            "rust": 0.9969,
-            "zig": 1.0003,
-            "goose": 1.0053,
+            "rust": 0.9964,
+            "zig": 1,
+            "goose": 1.0048,
             "faun": null,
             "blood": null,
-            "ultra": 7.6156
+            "ultra": 7.6139,
+            "kujo": null
           }
         },
         {
           "name": "utf8_count",
           "variant": "optimized",
           "ns": {
-            "dew": 1178806,
-            "dew_cc": 1303514,
-            "c": 1655824,
-            "rust": 1661324,
-            "zig": 4807052,
-            "goose": 1029957,
+            "dew": 1179000,
+            "dew_cc": 1304000,
+            "c": 1656000,
+            "rust": 1661000,
+            "zig": 4807000,
+            "goose": 1030000,
             "faun": null,
             "blood": null,
-            "ultra": 101818369
+            "ultra": 101818000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.7119,
-            "dew_cc": 0.7872,
+            "dew": 0.712,
+            "dew_cc": 0.7874,
             "c": 1,
-            "rust": 1.0033,
-            "zig": 2.9031,
+            "rust": 1.003,
+            "zig": 2.9028,
             "goose": 0.622,
             "faun": null,
             "blood": null,
-            "ultra": 61.4911
+            "ultra": 61.4843,
+            "kujo": null
           }
         }
       ],
@@ -11434,46 +12311,50 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "dew": 1.0024,
           "dew_cc": 0.9777,
           "c": 1,
-          "rust": 1.0783,
-          "zig": 1.1418,
-          "goose": 1.2564,
+          "rust": 1.0782,
+          "zig": 1.1417,
+          "goose": 1.2563,
           "faun": null,
           "blood": null,
-          "ultra": 6.6616
+          "ultra": 6.6612,
+          "kujo": null
         },
         "idiomatic": {
-          "dew": 1.2125,
-          "dew_cc": 1.0268,
+          "dew": 1.2124,
+          "dew_cc": 1.0269,
           "c": 1,
-          "rust": 1.2522,
+          "rust": 1.2521,
           "zig": 0.996,
-          "goose": 1.3382,
+          "goose": 1.338,
           "faun": null,
           "blood": null,
-          "ultra": 5.4463
+          "ultra": 5.4461,
+          "kujo": null
         },
         "optimized": {
           "dew": 0.8287,
-          "dew_cc": 0.9309,
+          "dew_cc": 0.931,
           "c": 1,
-          "rust": 0.9286,
+          "rust": 0.9285,
           "zig": 1.3088,
           "goose": 1.1796,
           "faun": null,
           "blood": null,
-          "ultra": 8.148
+          "ultra": 8.1474,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 13.7,
-        "dew_cc": 25.8,
-        "c": 138.8,
-        "rust": 2071.2,
-        "zig": 586.3,
-        "goose": 545.8,
+        "dew": 14,
+        "dew_cc": 26,
+        "c": 139,
+        "rust": 2071,
+        "zig": 586,
+        "goose": 546,
         "faun": null,
         "blood": null,
-        "ultra": 4.2
+        "ultra": 4,
+        "kujo": null
       },
       "binKiB": {
         "dew": 214,
@@ -11484,7 +12365,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "goose": 2473,
         "faun": null,
         "blood": null,
-        "ultra": 58.2
+        "ultra": 58.2,
+        "kujo": null
       }
     },
     {
@@ -11495,119 +12377,128 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "knapsack_dp",
           "variant": "idiomatic",
           "ns": {
-            "dew": 3179339,
-            "dew_cc": 3154026,
-            "c": 3700604,
-            "rust": 4246703,
-            "zig": 3077399,
-            "goose": 9013003,
+            "dew": 3179000,
+            "dew_cc": 3154000,
+            "c": 3701000,
+            "rust": 4247000,
+            "zig": 3077000,
+            "goose": 9013000,
             "faun": null,
             "blood": null,
-            "ultra": 7246579
+            "ultra": 7247000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.8591,
-            "dew_cc": 0.8523,
+            "dew": 0.859,
+            "dew_cc": 0.8522,
             "c": 1,
-            "rust": 1.1476,
-            "zig": 0.8316,
-            "goose": 2.4355,
+            "rust": 1.1475,
+            "zig": 0.8314,
+            "goose": 2.4353,
             "faun": null,
             "blood": null,
-            "ultra": 1.9582
+            "ultra": 1.9581,
+            "kujo": null
           }
         },
         {
           "name": "knapsack_dp",
           "variant": "optimized",
           "ns": {
-            "dew": 1880874,
-            "dew_cc": 2433026,
-            "c": 2948333,
-            "rust": 4247786,
-            "zig": 1426234,
-            "goose": 6559434,
+            "dew": 1881000,
+            "dew_cc": 2433000,
+            "c": 2948000,
+            "rust": 4248000,
+            "zig": 1426000,
+            "goose": 6559000,
             "faun": null,
             "blood": null,
-            "ultra": 12834362
+            "ultra": 12834000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.6379,
-            "dew_cc": 0.8252,
+            "dew": 0.6381,
+            "dew_cc": 0.8253,
             "c": 1,
-            "rust": 1.4407,
+            "rust": 1.441,
             "zig": 0.4837,
-            "goose": 2.2248,
+            "goose": 2.2249,
             "faun": null,
             "blood": null,
-            "ultra": 4.3531
+            "ultra": 4.3535,
+            "kujo": null
           }
         },
         {
           "name": "edit_distance",
           "variant": "idiomatic",
           "ns": {
-            "dew": 3062211,
-            "dew_cc": 2866680,
-            "c": 4017030,
-            "rust": 2811329,
-            "zig": 3957278,
-            "goose": 3941527,
+            "dew": 3062000,
+            "dew_cc": 2867000,
+            "c": 4017000,
+            "rust": 2811000,
+            "zig": 3957000,
+            "goose": 3942000,
             "faun": null,
             "blood": null,
-            "ultra": 19613303
+            "ultra": 19613000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.7623,
-            "dew_cc": 0.7136,
+            "dew_cc": 0.7137,
             "c": 1,
-            "rust": 0.6999,
+            "rust": 0.6998,
             "zig": 0.9851,
-            "goose": 0.9812,
+            "goose": 0.9813,
             "faun": null,
             "blood": null,
-            "ultra": 4.8825
+            "ultra": 4.8825,
+            "kujo": null
           }
         },
         {
           "name": "edit_distance",
           "variant": "optimized",
           "ns": {
-            "dew": 75168,
-            "dew_cc": 94555,
-            "c": 101037,
-            "rust": 92689,
+            "dew": 75170,
+            "dew_cc": 94560,
+            "c": 101040,
+            "rust": 92690,
             "zig": 100860,
-            "goose": 100311,
+            "goose": 100310,
             "faun": null,
             "blood": null,
-            "ultra": 532488
+            "ultra": 532490,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.744,
-            "dew_cc": 0.9358,
+            "dew_cc": 0.9359,
             "c": 1,
             "rust": 0.9174,
             "zig": 0.9982,
             "goose": 0.9928,
             "faun": null,
             "blood": null,
-            "ultra": 5.2702
+            "ultra": 5.2701,
+            "kujo": null
           }
         },
         {
           "name": "nqueens_bt",
           "variant": "idiomatic",
           "ns": {
-            "dew": 118921850,
-            "dew_cc": 187491533,
-            "c": 102836397,
-            "rust": 104551196,
-            "zig": 85625413,
-            "goose": 93808893,
+            "dew": 118922000,
+            "dew_cc": 187492000,
+            "c": 102836000,
+            "rust": 104551000,
+            "zig": 85625000,
+            "goose": 93809000,
             "faun": null,
             "blood": null,
-            "ultra": 399793515
+            "ultra": 399794000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.1564,
@@ -11618,85 +12509,92 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 0.9122,
             "faun": null,
             "blood": null,
-            "ultra": 3.8877
+            "ultra": 3.8877,
+            "kujo": null
           }
         },
         {
           "name": "nqueens_bt",
           "variant": "optimized",
           "ns": {
-            "dew": 9210509,
-            "dew_cc": 12243095,
-            "c": 9980281,
-            "rust": 9329762,
-            "zig": 10203037,
+            "dew": 9211000,
+            "dew_cc": 12243000,
+            "c": 9980000,
+            "rust": 9330000,
+            "zig": 10203000,
             "goose": 750,
             "faun": null,
             "blood": null,
-            "ultra": 32797675
+            "ultra": 32798000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.9229,
-            "dew_cc": 1.2267,
+            "dew_cc": 1.2268,
             "c": 1,
-            "rust": 0.9348,
+            "rust": 0.9349,
             "zig": 1.0223,
             "goose": 0.0001,
             "faun": null,
             "blood": null,
-            "ultra": 3.2862
+            "ultra": 3.2864,
+            "kujo": null
           }
         },
         {
           "name": "astar_grid",
           "variant": "idiomatic",
           "ns": {
-            "dew": 11782082,
-            "dew_cc": 9872528,
-            "c": 7621465,
-            "rust": 6018420,
-            "zig": 7392708,
-            "goose": 23523663,
+            "dew": 11782000,
+            "dew_cc": 9873000,
+            "c": 7621000,
+            "rust": 6018000,
+            "zig": 7393000,
+            "goose": 23524000,
             "faun": null,
             "blood": null,
-            "ultra": 57891381
+            "ultra": 57891000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.5459,
-            "dew_cc": 1.2954,
+            "dew": 1.546,
+            "dew_cc": 1.2955,
             "c": 1,
             "rust": 0.7897,
-            "zig": 0.97,
-            "goose": 3.0865,
+            "zig": 0.9701,
+            "goose": 3.0867,
             "faun": null,
             "blood": null,
-            "ultra": 7.5958
+            "ultra": 7.5962,
+            "kujo": null
           }
         },
         {
           "name": "astar_grid",
           "variant": "optimized",
           "ns": {
-            "dew": 2669625,
-            "dew_cc": 7147451,
-            "c": 5586532,
-            "rust": 5336525,
-            "zig": 5605908,
-            "goose": 15132427,
+            "dew": 2670000,
+            "dew_cc": 7147000,
+            "c": 5587000,
+            "rust": 5337000,
+            "zig": 5606000,
+            "goose": 15132000,
             "faun": null,
             "blood": null,
-            "ultra": 28179044
+            "ultra": 28179000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.4779,
-            "dew_cc": 1.2794,
+            "dew_cc": 1.2792,
             "c": 1,
-            "rust": 0.9552,
-            "zig": 1.0035,
-            "goose": 2.7087,
+            "rust": 0.9553,
+            "zig": 1.0034,
+            "goose": 2.7084,
             "faun": null,
             "blood": null,
-            "ultra": 5.0441
+            "ultra": 5.0437,
+            "kujo": null
           }
         }
       ],
@@ -11705,12 +12603,13 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "dew": 0.8388,
           "dew_cc": 1.0718,
           "c": 1,
-          "rust": 0.9664,
+          "rust": 0.9665,
           "zig": 0.8698,
           "goose": 0.5019,
           "faun": null,
           "blood": null,
-          "ultra": 4.2546
+          "ultra": 4.2546,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 1.0402,
@@ -11721,30 +12620,33 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "goose": 1.6106,
           "faun": null,
           "blood": null,
-          "ultra": 4.0991
+          "ultra": 4.0991,
+          "kujo": null
         },
         "optimized": {
-          "dew": 0.6764,
-          "dew_cc": 1.0492,
+          "dew": 0.6765,
+          "dew_cc": 1.0493,
           "c": 1,
-          "rust": 1.0423,
+          "rust": 1.0424,
           "zig": 0.8389,
           "goose": 0.1564,
           "faun": null,
           "blood": null,
-          "ultra": 4.416
+          "ultra": 4.416,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 13.3,
-        "dew_cc": 25.3,
-        "c": 144.3,
-        "rust": 2063.1,
-        "zig": 657.3,
-        "goose": 591.6,
+        "dew": 13,
+        "dew_cc": 25,
+        "c": 144,
+        "rust": 2063,
+        "zig": 657,
+        "goose": 592,
         "faun": null,
         "blood": null,
-        "ultra": 4.1
+        "ultra": 4,
+        "kujo": null
       },
       "binKiB": {
         "dew": 218,
@@ -11755,7 +12657,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "goose": 2492.1,
         "faun": null,
         "blood": null,
-        "ultra": 54.4
+        "ultra": 54.4,
+        "kujo": null
       }
     },
     {
@@ -11766,70 +12669,75 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "huffman_codec",
           "variant": "idiomatic",
           "ns": {
-            "dew": 12052839,
-            "dew_cc": 9894278,
-            "c": 10156536,
-            "rust": 10088284,
-            "zig": 9310762,
-            "goose": 16361961,
+            "dew": 12053000,
+            "dew_cc": 9894000,
+            "c": 10157000,
+            "rust": 10088000,
+            "zig": 9311000,
+            "goose": 16362000,
             "faun": null,
             "blood": null,
-            "ultra": 58170138
+            "ultra": 58170000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.1867,
-            "dew_cc": 0.9742,
+            "dew_cc": 0.9741,
             "c": 1,
-            "rust": 0.9933,
+            "rust": 0.9932,
             "zig": 0.9167,
-            "goose": 1.611,
+            "goose": 1.6109,
             "faun": null,
             "blood": null,
-            "ultra": 5.7274
+            "ultra": 5.7271,
+            "kujo": null
           }
         },
         {
           "name": "huffman_codec",
           "variant": "optimized",
           "ns": {
-            "dew": 1761768,
-            "dew_cc": 2726176,
-            "c": 2312190,
-            "rust": 2308565,
-            "zig": 2305981,
-            "goose": 4581462,
+            "dew": 1762000,
+            "dew_cc": 2726000,
+            "c": 2312000,
+            "rust": 2309000,
+            "zig": 2306000,
+            "goose": 4581000,
             "faun": null,
             "blood": null,
-            "ultra": 15007923
+            "ultra": 15008000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.7619,
-            "dew_cc": 1.179,
+            "dew": 0.7621,
+            "dew_cc": 1.1791,
             "c": 1,
-            "rust": 0.9984,
-            "zig": 0.9973,
+            "rust": 0.9987,
+            "zig": 0.9974,
             "goose": 1.9814,
             "faun": null,
             "blood": null,
-            "ultra": 6.4908
+            "ultra": 6.4913,
+            "kujo": null
           }
         },
         {
           "name": "hex_codec",
           "variant": "idiomatic",
           "ns": {
-            "dew": 20936090,
-            "dew_cc": 19109288,
-            "c": 22874645,
-            "rust": 21340851,
-            "zig": 21410853,
-            "goose": 16033452,
+            "dew": 20936000,
+            "dew_cc": 19109000,
+            "c": 22875000,
+            "rust": 21341000,
+            "zig": 21411000,
+            "goose": 16033000,
             "faun": null,
             "blood": null,
-            "ultra": 92136345
+            "ultra": 92136000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.9153,
+            "dew": 0.9152,
             "dew_cc": 0.8354,
             "c": 1,
             "rust": 0.9329,
@@ -11837,48 +12745,52 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 0.7009,
             "faun": null,
             "blood": null,
-            "ultra": 4.0279
+            "ultra": 4.0278,
+            "kujo": null
           }
         },
         {
           "name": "hex_codec",
           "variant": "optimized",
           "ns": {
-            "dew": 3526286,
-            "dew_cc": 7591213,
-            "c": 9614270,
-            "rust": 9278011,
-            "zig": 9698524,
-            "goose": 15790945,
+            "dew": 3526000,
+            "dew_cc": 7591000,
+            "c": 9614000,
+            "rust": 9278000,
+            "zig": 9699000,
+            "goose": 15791000,
             "faun": null,
             "blood": null,
-            "ultra": 44663008
+            "ultra": 44663000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.3668,
             "dew_cc": 0.7896,
             "c": 1,
-            "rust": 0.965,
+            "rust": 0.9651,
             "zig": 1.0088,
-            "goose": 1.6424,
+            "goose": 1.6425,
             "faun": null,
             "blood": null,
-            "ultra": 4.6455
+            "ultra": 4.6456,
+            "kujo": null
           }
         },
         {
           "name": "glob_match",
           "variant": "idiomatic",
           "ns": {
-            "dew": 957921226,
-            "dew_cc": 901652139,
-            "c": 594554741,
-            "rust": 925589561,
-            "zig": 853713300,
-            "goose": 1242264993,
+            "dew": 957921000,
+            "dew_cc": 901652000,
+            "c": 594555000,
+            "rust": 925590000,
+            "zig": 853713000,
+            "goose": 1242000000,
             "faun": null,
             "blood": null,
-            "ultra": 3392212542
+            "ultra": 3392000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.6112,
@@ -11886,102 +12798,110 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "c": 1,
             "rust": 1.5568,
             "zig": 1.4359,
-            "goose": 2.0894,
+            "goose": 2.089,
             "faun": null,
             "blood": null,
-            "ultra": 5.7055
+            "ultra": 5.7051,
+            "kujo": null
           }
         },
         {
           "name": "glob_match",
           "variant": "optimized",
           "ns": {
-            "dew": 2682325,
-            "dew_cc": 13219622,
-            "c": 14493408,
-            "rust": 10778554,
-            "zig": 11879585,
-            "goose": 14293402,
+            "dew": 2682000,
+            "dew_cc": 13220000,
+            "c": 14493000,
+            "rust": 10779000,
+            "zig": 11880000,
+            "goose": 14293000,
             "faun": null,
             "blood": null,
-            "ultra": 56743848
+            "ultra": 56744000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.1851,
-            "dew_cc": 0.9121,
+            "dew_cc": 0.9122,
             "c": 1,
             "rust": 0.7437,
             "zig": 0.8197,
             "goose": 0.9862,
             "faun": null,
             "blood": null,
-            "ultra": 3.9151
+            "ultra": 3.9153,
+            "kujo": null
           }
         },
         {
           "name": "ip_cidr_match",
           "variant": "idiomatic",
           "ns": {
-            "dew": 27388021,
-            "dew_cc": 25509469,
-            "c": 22468633,
-            "rust": 24336436,
-            "zig": 23555414,
-            "goose": 45609535,
+            "dew": 27388000,
+            "dew_cc": 25509000,
+            "c": 22469000,
+            "rust": 24336000,
+            "zig": 23555000,
+            "goose": 45610000,
             "faun": null,
             "blood": null,
-            "ultra": 110750369
+            "ultra": 110750000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.2189,
             "dew_cc": 1.1353,
             "c": 1,
             "rust": 1.0831,
-            "zig": 1.0484,
+            "zig": 1.0483,
             "goose": 2.0299,
             "faun": null,
             "blood": null,
-            "ultra": 4.9291
+            "ultra": 4.929,
+            "kujo": null
           }
         },
         {
           "name": "ip_cidr_match",
           "variant": "optimized",
           "ns": {
-            "dew": 3201257,
-            "dew_cc": 3224924,
-            "c": 3679603,
-            "rust": 3577476,
-            "zig": 3413346,
-            "goose": 4569254,
+            "dew": 3201000,
+            "dew_cc": 3225000,
+            "c": 3680000,
+            "rust": 3577000,
+            "zig": 3413000,
+            "goose": 4569000,
             "faun": null,
             "blood": null,
-            "ultra": 10904807
+            "ultra": 10905000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.87,
+            "dew": 0.8698,
             "dew_cc": 0.8764,
             "c": 1,
-            "rust": 0.9722,
-            "zig": 0.9276,
-            "goose": 1.2418,
+            "rust": 0.972,
+            "zig": 0.9274,
+            "goose": 1.2416,
             "faun": null,
             "blood": null,
-            "ultra": 2.9636
+            "ultra": 2.9633,
+            "kujo": null
           }
         }
       ],
       "geomean": {
         "all": {
           "dew": 0.7461,
-          "dew_cc": 1.0052,
+          "dew_cc": 1.0053,
           "c": 1,
-          "rust": 1.0106,
+          "rust": 1.0107,
           "zig": 0.9985,
           "goose": 1.4457,
           "faun": null,
           "blood": null,
-          "ultra": 4.672
+          "ultra": 4.6719,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 1.2085,
@@ -11989,10 +12909,11 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "c": 1,
           "rust": 1.118,
           "zig": 1.0661,
-          "goose": 1.4793,
+          "goose": 1.4792,
           "faun": null,
           "blood": null,
-          "ultra": 5.0469
+          "ultra": 5.0467,
+          "kujo": null
         },
         "optimized": {
           "dew": 0.4606,
@@ -12003,19 +12924,21 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "goose": 1.4129,
           "faun": null,
           "blood": null,
-          "ultra": 4.3249
+          "ultra": 4.3249,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 18.5,
-        "dew_cc": 28.7,
-        "c": 199.3,
-        "rust": 2180.5,
-        "zig": 725.7,
-        "goose": 1087.8,
+        "dew": 18,
+        "dew_cc": 29,
+        "c": 199,
+        "rust": 2180,
+        "zig": 726,
+        "goose": 1088,
         "faun": null,
         "blood": null,
-        "ultra": 7
+        "ultra": 7,
+        "kujo": null
       },
       "binKiB": {
         "dew": 262,
@@ -12026,7 +12949,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "goose": 2590.9,
         "faun": null,
         "blood": null,
-        "ultra": 89.2
+        "ultra": 89.2,
+        "kujo": null
       }
     },
     {
@@ -12037,119 +12961,128 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "convex_hull",
           "variant": "idiomatic",
           "ns": {
-            "dew": 12699358,
-            "dew_cc": 13006616,
-            "c": 11092312,
-            "rust": 11122313,
-            "zig": 30184850,
-            "goose": 51043438,
+            "dew": 12699000,
+            "dew_cc": 13007000,
+            "c": 11092000,
+            "rust": 11122000,
+            "zig": 30185000,
+            "goose": 51043000,
             "faun": null,
             "blood": null,
-            "ultra": 64732573
+            "ultra": 64733000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.1449,
             "dew_cc": 1.1726,
             "c": 1,
             "rust": 1.0027,
-            "zig": 2.7212,
-            "goose": 4.6017,
+            "zig": 2.7213,
+            "goose": 4.6018,
             "faun": null,
             "blood": null,
-            "ultra": 5.8358
+            "ultra": 5.836,
+            "kujo": null
           }
         },
         {
           "name": "convex_hull",
           "variant": "optimized",
           "ns": {
-            "dew": 1507292,
-            "dew_cc": 1973841,
-            "c": 2270522,
-            "rust": 2309106,
-            "zig": 2662625,
-            "goose": 3848525,
+            "dew": 1507000,
+            "dew_cc": 1974000,
+            "c": 2271000,
+            "rust": 2309000,
+            "zig": 2663000,
+            "goose": 3849000,
             "faun": null,
             "blood": null,
-            "ultra": 10935558
+            "ultra": 10936000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.6639,
-            "dew_cc": 0.8693,
+            "dew": 0.6636,
+            "dew_cc": 0.8692,
             "c": 1,
-            "rust": 1.017,
-            "zig": 1.1727,
-            "goose": 1.695,
+            "rust": 1.0167,
+            "zig": 1.1726,
+            "goose": 1.6948,
             "faun": null,
             "blood": null,
-            "ultra": 4.8163
+            "ultra": 4.8155,
+            "kujo": null
           }
         },
         {
           "name": "aabb_broadphase",
           "variant": "idiomatic",
           "ns": {
-            "dew": 10144286,
-            "dew_cc": 12584354,
-            "c": 11217066,
-            "rust": 12076840,
-            "zig": 10087284,
-            "goose": 23905923,
+            "dew": 10144000,
+            "dew_cc": 12584000,
+            "c": 11217000,
+            "rust": 12077000,
+            "zig": 10087000,
+            "goose": 23906000,
             "faun": null,
             "blood": null,
-            "ultra": 51029187
+            "ultra": 51029000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.9044,
+            "dew": 0.9043,
             "dew_cc": 1.1219,
             "c": 1,
-            "rust": 1.0766,
+            "rust": 1.0767,
             "zig": 0.8993,
             "goose": 2.1312,
             "faun": null,
             "blood": null,
-            "ultra": 4.5492
+            "ultra": 4.5493,
+            "kujo": null
           }
         },
         {
           "name": "aabb_broadphase",
           "variant": "optimized",
           "ns": {
-            "dew": 226325,
+            "dew": 226320,
             "dew_cc": 501680,
-            "c": 442456,
+            "c": 442460,
             "rust": 313580,
             "zig": 419190,
-            "goose": 534438,
+            "goose": 534440,
             "faun": null,
             "blood": null,
-            "ultra": 1549137
+            "ultra": 1549000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.5115,
-            "dew_cc": 1.1339,
+            "dew_cc": 1.1338,
             "c": 1,
             "rust": 0.7087,
             "zig": 0.9474,
             "goose": 1.2079,
             "faun": null,
             "blood": null,
-            "ultra": 3.5012
+            "ultra": 3.5009,
+            "kujo": null
           }
         },
         {
           "name": "kdtree_nn",
           "variant": "idiomatic",
           "ns": {
-            "dew": 590494623,
-            "dew_cc": 329529777,
-            "c": 280734652,
-            "rust": 301918749,
-            "zig": 274790235,
-            "goose": 435384508,
+            "dew": 590495000,
+            "dew_cc": 329530000,
+            "c": 280735000,
+            "rust": 301919000,
+            "zig": 274790000,
+            "goose": 435385000,
             "faun": null,
             "blood": null,
-            "ultra": 1151873928
+            "ultra": 1152000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 2.1034,
@@ -12160,74 +13093,80 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 1.5509,
             "faun": null,
             "blood": null,
-            "ultra": 4.1031
+            "ultra": 4.1035,
+            "kujo": null
           }
         },
         {
           "name": "kdtree_nn",
           "variant": "optimized",
           "ns": {
-            "dew": 4098615,
-            "dew_cc": 7637215,
-            "c": 7438209,
-            "rust": 8273733,
-            "zig": 7331456,
-            "goose": 10635049,
+            "dew": 4099000,
+            "dew_cc": 7637000,
+            "c": 7438000,
+            "rust": 8274000,
+            "zig": 7331000,
+            "goose": 10635000,
             "faun": null,
             "blood": null,
-            "ultra": 39293606
+            "ultra": 39294000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.551,
+            "dew": 0.5511,
             "dew_cc": 1.0268,
             "c": 1,
-            "rust": 1.1123,
+            "rust": 1.1124,
             "zig": 0.9856,
             "goose": 1.4298,
             "faun": null,
             "blood": null,
-            "ultra": 5.2827
+            "ultra": 5.2829,
+            "kujo": null
           }
         },
         {
           "name": "triangle_raster",
           "variant": "idiomatic",
           "ns": {
-            "dew": 12608355,
-            "dew_cc": 12150592,
-            "c": 11230566,
-            "rust": 12720108,
-            "zig": 12145592,
-            "goose": 18960284,
+            "dew": 12608000,
+            "dew_cc": 12151000,
+            "c": 11231000,
+            "rust": 12720000,
+            "zig": 12146000,
+            "goose": 18960000,
             "faun": null,
             "blood": null,
-            "ultra": 185653976
+            "ultra": 185654000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.1227,
+            "dew": 1.1226,
             "dew_cc": 1.0819,
             "c": 1,
             "rust": 1.1326,
             "zig": 1.0815,
-            "goose": 1.6883,
+            "goose": 1.6882,
             "faun": null,
             "blood": null,
-            "ultra": 16.5311
+            "ultra": 16.5305,
+            "kujo": null
           }
         },
         {
           "name": "triangle_raster",
           "variant": "optimized",
           "ns": {
-            "dew": 7594214,
-            "dew_cc": 11949086,
-            "c": 11293067,
-            "rust": 12719358,
-            "zig": 32087653,
-            "goose": 37364052,
+            "dew": 7594000,
+            "dew_cc": 11949000,
+            "c": 11293000,
+            "rust": 12719000,
+            "zig": 32088000,
+            "goose": 37364000,
             "faun": null,
             "blood": null,
-            "ultra": 94877921
+            "ultra": 94878000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.6725,
@@ -12238,7 +13177,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 3.3086,
             "faun": null,
             "blood": null,
-            "ultra": 8.4014
+            "ultra": 8.4015,
+            "kujo": null
           }
         }
       ],
@@ -12248,45 +13188,49 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "dew_cc": 1.0754,
           "c": 1,
           "rust": 1.0217,
-          "zig": 1.2981,
+          "zig": 1.298,
           "goose": 1.9928,
           "faun": null,
           "blood": null,
-          "ultra": 5.8371
+          "ultra": 5.8371,
+          "kujo": null
         },
         "idiomatic": {
-          "dew": 1.2505,
+          "dew": 1.2504,
           "dew_cc": 1.1369,
           "c": 1,
-          "rust": 1.0708,
+          "rust": 1.0709,
           "zig": 1.2687,
           "goose": 2.2511,
           "faun": null,
           "blood": null,
-          "ultra": 6.5142
+          "ultra": 6.5144,
+          "kujo": null
         },
         "optimized": {
           "dew": 0.5956,
-          "dew_cc": 1.0173,
+          "dew_cc": 1.0172,
           "c": 1,
-          "rust": 0.9748,
+          "rust": 0.9747,
           "zig": 1.3281,
           "goose": 1.7641,
           "faun": null,
           "blood": null,
-          "ultra": 5.2304
+          "ultra": 5.2301,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 35.7,
+        "dew": 36,
         "dew_cc": 27,
-        "c": 196.4,
-        "rust": 2111.9,
+        "c": 196,
+        "rust": 2112,
         "zig": 10449,
-        "goose": 844.2,
+        "goose": 844,
         "faun": null,
         "blood": null,
-        "ultra": 6.1
+        "ultra": 6,
+        "kujo": null
       },
       "binKiB": {
         "dew": 330,
@@ -12297,7 +13241,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "goose": 2549.4,
         "faun": null,
         "blood": null,
-        "ultra": 74.3
+        "ultra": 74.3,
+        "kujo": null
       }
     },
     {
@@ -12308,119 +13253,128 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "bigint_mul",
           "variant": "idiomatic",
           "ns": {
-            "dew": 17010478,
-            "dew_cc": 18350766,
-            "c": 11342819,
-            "rust": 12793110,
-            "zig": 11335819,
-            "goose": 35227991,
+            "dew": 17010000,
+            "dew_cc": 18351000,
+            "c": 11343000,
+            "rust": 12793000,
+            "zig": 11336000,
+            "goose": 35228000,
             "faun": null,
             "blood": null,
-            "ultra": 82485322
+            "ultra": 82485000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.4997,
+            "dew": 1.4996,
             "dew_cc": 1.6178,
             "c": 1,
-            "rust": 1.1279,
+            "rust": 1.1278,
             "zig": 0.9994,
-            "goose": 3.1058,
+            "goose": 3.1057,
             "faun": null,
             "blood": null,
-            "ultra": 7.272
+            "ultra": 7.2719,
+            "kujo": null
           }
         },
         {
           "name": "bigint_mul",
           "variant": "optimized",
           "ns": {
-            "dew": 4684048,
-            "dew_cc": 7331331,
-            "c": 5675284,
-            "rust": 5066893,
-            "zig": 5684910,
-            "goose": 40992653,
+            "dew": 4684000,
+            "dew_cc": 7331000,
+            "c": 5675000,
+            "rust": 5067000,
+            "zig": 5685000,
+            "goose": 40993000,
             "faun": null,
             "blood": null,
-            "ultra": 59463174
+            "ultra": 59463000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.8253,
+            "dew": 0.8254,
             "dew_cc": 1.2918,
             "c": 1,
-            "rust": 0.8928,
-            "zig": 1.0017,
-            "goose": 7.223,
+            "rust": 0.8929,
+            "zig": 1.0018,
+            "goose": 7.2234,
             "faun": null,
             "blood": null,
-            "ultra": 10.4776
+            "ultra": 10.4781,
+            "kujo": null
           }
         },
         {
           "name": "game_of_life",
           "variant": "idiomatic",
           "ns": {
-            "dew": 103666917,
-            "dew_cc": 142208001,
-            "c": 120235383,
-            "rust": 161329539,
-            "zig": 104995704,
-            "goose": 108087292,
+            "dew": 103667000,
+            "dew_cc": 142208000,
+            "c": 120235000,
+            "rust": 161330000,
+            "zig": 104996000,
+            "goose": 108087000,
             "faun": null,
             "blood": null,
-            "ultra": 887843741
+            "ultra": 887844000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.8622,
-            "dew_cc": 1.1827,
+            "dew_cc": 1.1828,
             "c": 1,
             "rust": 1.3418,
             "zig": 0.8733,
             "goose": 0.899,
             "faun": null,
             "blood": null,
-            "ultra": 7.3842
+            "ultra": 7.3842,
+            "kujo": null
           }
         },
         {
           "name": "game_of_life",
           "variant": "optimized",
           "ns": {
-            "dew": 2357399,
-            "dew_cc": 2397400,
-            "c": 2525521,
-            "rust": 1935304,
-            "zig": 2525471,
-            "goose": 4412707,
+            "dew": 2357000,
+            "dew_cc": 2397000,
+            "c": 2526000,
+            "rust": 1935000,
+            "zig": 2525000,
+            "goose": 4413000,
             "faun": null,
             "blood": null,
-            "ultra": 24706696
+            "ultra": 24707000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.9334,
-            "dew_cc": 0.9493,
+            "dew": 0.9331,
+            "dew_cc": 0.9489,
             "c": 1,
-            "rust": 0.7663,
-            "zig": 1,
-            "goose": 1.7472,
+            "rust": 0.766,
+            "zig": 0.9996,
+            "goose": 1.747,
             "faun": null,
             "blood": null,
-            "ultra": 9.7828
+            "ultra": 9.7811,
+            "kujo": null
           }
         },
         {
           "name": "sparse_spmv",
           "variant": "idiomatic",
           "ns": {
-            "dew": 140967967,
-            "dew_cc": 113013180,
-            "c": 109754088,
-            "rust": 139792183,
-            "zig": 126933071,
-            "goose": 384646822,
+            "dew": 140968000,
+            "dew_cc": 113013000,
+            "c": 109754000,
+            "rust": 139792000,
+            "zig": 126933000,
+            "goose": 384647000,
             "faun": null,
             "blood": null,
-            "ultra": 4735355784
+            "ultra": 4735000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.2844,
@@ -12431,22 +13385,24 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 3.5046,
             "faun": null,
             "blood": null,
-            "ultra": 43.1451
+            "ultra": 43.1419,
+            "kujo": null
           }
         },
         {
           "name": "sparse_spmv",
           "variant": "optimized",
           "ns": {
-            "dew": 7551213,
-            "dew_cc": 35616003,
-            "c": 34544722,
-            "rust": 139705930,
-            "zig": 33171683,
-            "goose": 122139936,
+            "dew": 7551000,
+            "dew_cc": 35616000,
+            "c": 34545000,
+            "rust": 139706000,
+            "zig": 33172000,
+            "goose": 122140000,
             "faun": null,
             "blood": null,
-            "ultra": 4605215337
+            "ultra": 4605000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.2186,
@@ -12457,107 +13413,116 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 3.5357,
             "faun": null,
             "blood": null,
-            "ultra": 133.3117
+            "ultra": 133.3044,
+            "kujo": null
           }
         },
         {
           "name": "bloom_filter",
           "variant": "idiomatic",
           "ns": {
-            "dew": 9969031,
-            "dew_cc": 11874334,
-            "c": 6986946,
-            "rust": 6735439,
-            "zig": 6748440,
-            "goose": 14249150,
+            "dew": 9969000,
+            "dew_cc": 11874000,
+            "c": 6987000,
+            "rust": 6735000,
+            "zig": 6748000,
+            "goose": 14249000,
             "faun": null,
             "blood": null,
-            "ultra": 64137805
+            "ultra": 64138000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.4268,
-            "dew_cc": 1.6995,
+            "dew_cc": 1.6994,
             "c": 1,
-            "rust": 0.964,
-            "zig": 0.9659,
+            "rust": 0.9639,
+            "zig": 0.9658,
             "goose": 2.0394,
             "faun": null,
             "blood": null,
-            "ultra": 9.1797
+            "ultra": 9.1796,
+            "kujo": null
           }
         },
         {
           "name": "bloom_filter",
           "variant": "optimized",
           "ns": {
-            "dew": 7954224,
-            "dew_cc": 9226509,
-            "c": 5827663,
-            "rust": 4439041,
-            "zig": 5562532,
-            "goose": 22680888,
+            "dew": 7954000,
+            "dew_cc": 9227000,
+            "c": 5828000,
+            "rust": 4439000,
+            "zig": 5563000,
+            "goose": 22681000,
             "faun": null,
             "blood": null,
-            "ultra": 91626578
+            "ultra": 91627000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.3649,
+            "dew": 1.3648,
             "dew_cc": 1.5832,
             "c": 1,
             "rust": 0.7617,
             "zig": 0.9545,
-            "goose": 3.8919,
+            "goose": 3.8917,
             "faun": null,
             "blood": null,
-            "ultra": 15.7227
+            "ultra": 15.7219,
+            "kujo": null
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 0.9269,
-          "dew_cc": 1.2685,
+          "dew": 0.9268,
+          "dew_cc": 1.2684,
           "c": 1,
-          "rust": 1.1861,
-          "zig": 0.9863,
+          "rust": 1.186,
+          "zig": 0.9862,
           "goose": 2.7699,
           "faun": null,
           "blood": null,
-          "ultra": 16.1243
+          "ultra": 16.1236,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 1.2407,
           "dew_cc": 1.3527,
           "c": 1,
-          "rust": 1.1676,
+          "rust": 1.1675,
           "zig": 0.9937,
           "goose": 2.1136,
           "faun": null,
           "blood": null,
-          "ultra": 12.0762
+          "ultra": 12.0759,
+          "kujo": null
         },
         "optimized": {
           "dew": 0.6924,
-          "dew_cc": 1.1895,
+          "dew_cc": 1.1893,
           "c": 1,
-          "rust": 1.2049,
-          "zig": 0.9789,
-          "goose": 3.6301,
+          "rust": 1.2048,
+          "zig": 0.9788,
+          "goose": 3.63,
           "faun": null,
           "blood": null,
-          "ultra": 21.5293
+          "ultra": 21.5281,
+          "kujo": null
         }
       },
       "buildMs": {
         "dew": 15,
-        "dew_cc": 30.3,
-        "c": 196.9,
-        "rust": 2200.4,
-        "zig": 683.3,
+        "dew_cc": 30,
+        "c": 197,
+        "rust": 2200,
+        "zig": 683,
         "goose": 484,
         "faun": null,
         "blood": null,
-        "ultra": 12.1
+        "ultra": 12,
+        "kujo": null
       },
       "binKiB": {
         "dew": 234,
@@ -12568,7 +13533,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "goose": 2482,
         "faun": null,
         "blood": null,
-        "ultra": 118.8
+        "ultra": 118.8,
+        "kujo": null
       }
     },
     {
@@ -12579,67 +13545,72 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "aho_corasick",
           "variant": "idiomatic",
           "ns": {
-            "dew": 6323178,
-            "dew_cc": 5312899,
-            "c": 7615715,
-            "rust": 6128672,
-            "zig": 5790038,
-            "goose": 10277789,
+            "dew": 6323000,
+            "dew_cc": 5313000,
+            "c": 7616000,
+            "rust": 6129000,
+            "zig": 5790000,
+            "goose": 10278000,
             "faun": null,
             "blood": null,
-            "ultra": 22353129
+            "ultra": 22353000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.8303,
+            "dew": 0.8302,
             "dew_cc": 0.6976,
             "c": 1,
-            "rust": 0.8047,
-            "zig": 0.7603,
-            "goose": 1.3496,
+            "rust": 0.8048,
+            "zig": 0.7602,
+            "goose": 1.3495,
             "faun": null,
             "blood": null,
-            "ultra": 2.9351
+            "ultra": 2.935,
+            "kujo": null
           }
         },
         {
           "name": "aho_corasick",
           "variant": "optimized",
           "ns": {
-            "dew": 2896269,
-            "dew_cc": 2826767,
-            "c": 2426818,
-            "rust": 2826892,
-            "zig": 2340365,
-            "goose": 5186521,
+            "dew": 2896000,
+            "dew_cc": 2827000,
+            "c": 2427000,
+            "rust": 2827000,
+            "zig": 2340000,
+            "goose": 5187000,
             "faun": null,
             "blood": null,
-            "ultra": 9435266
+            "ultra": 9435000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.1934,
+            "dew": 1.1932,
             "dew_cc": 1.1648,
             "c": 1,
-            "rust": 1.1649,
-            "zig": 0.9644,
+            "rust": 1.1648,
+            "zig": 0.9642,
             "goose": 2.1372,
             "faun": null,
             "blood": null,
-            "ultra": 3.8879
+            "ultra": 3.8875,
+            "kujo": null
           }
         },
         {
           "name": "suffix_array",
           "variant": "idiomatic",
           "ns": {
-            "dew": 17188734,
-            "dew_cc": 14210400,
-            "c": 15546688,
-            "rust": 15937198,
-            "zig": 15691942,
-            "goose": 28731058,
+            "dew": 17189000,
+            "dew_cc": 14210000,
+            "c": 15547000,
+            "rust": 15937000,
+            "zig": 15692000,
+            "goose": 28731000,
             "faun": null,
             "blood": null,
-            "ultra": 43044211
+            "ultra": 43044000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.1056,
@@ -12647,140 +13618,151 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "c": 1,
             "rust": 1.0251,
             "zig": 1.0093,
-            "goose": 1.8481,
+            "goose": 1.848,
             "faun": null,
             "blood": null,
-            "ultra": 2.7687
+            "ultra": 2.7686,
+            "kujo": null
           }
         },
         {
           "name": "suffix_array",
           "variant": "optimized",
           "ns": {
-            "dew": 10790803,
-            "dew_cc": 10572548,
-            "c": 10504295,
-            "rust": 10313290,
-            "zig": 10348041,
-            "goose": 18193762,
+            "dew": 10791000,
+            "dew_cc": 10573000,
+            "c": 10504000,
+            "rust": 10313000,
+            "zig": 10348000,
+            "goose": 18194000,
             "faun": null,
             "blood": null,
-            "ultra": 26445494
+            "ultra": 26445000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.0273,
-            "dew_cc": 1.0065,
+            "dew_cc": 1.0066,
             "c": 1,
             "rust": 0.9818,
             "zig": 0.9851,
-            "goose": 1.732,
+            "goose": 1.7321,
             "faun": null,
             "blood": null,
-            "ultra": 2.5176
+            "ultra": 2.5176,
+            "kujo": null
           }
         },
         {
           "name": "regex_nfa",
           "variant": "idiomatic",
           "ns": {
-            "dew": 80735771,
-            "dew_cc": 44267245,
-            "c": 36925539,
-            "rust": 43182965,
-            "zig": 33817951,
-            "goose": 78374455,
+            "dew": 80736000,
+            "dew_cc": 44267000,
+            "c": 36926000,
+            "rust": 43183000,
+            "zig": 33818000,
+            "goose": 78374000,
             "faun": null,
             "blood": null,
-            "ultra": 128636620
+            "ultra": 128637000,
+            "kujo": null
           },
           "ratios": {
             "dew": 2.1864,
             "dew_cc": 1.1988,
             "c": 1,
-            "rust": 1.1695,
+            "rust": 1.1694,
             "zig": 0.9158,
             "goose": 2.1225,
             "faun": null,
             "blood": null,
-            "ultra": 3.4837
+            "ultra": 3.4836,
+            "kujo": null
           }
         },
         {
           "name": "regex_nfa",
           "variant": "optimized",
           "ns": {
-            "dew": 2739627,
-            "dew_cc": 2270063,
-            "c": 2416068,
-            "rust": 2364816,
-            "zig": 2413984,
-            "goose": 5408277,
+            "dew": 2740000,
+            "dew_cc": 2270000,
+            "c": 2416000,
+            "rust": 2365000,
+            "zig": 2414000,
+            "goose": 5408000,
             "faun": null,
             "blood": null,
-            "ultra": 14230401
+            "ultra": 14230000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.1339,
+            "dew": 1.1341,
             "dew_cc": 0.9396,
             "c": 1,
-            "rust": 0.9788,
-            "zig": 0.9991,
-            "goose": 2.2385,
+            "rust": 0.9789,
+            "zig": 0.9992,
+            "goose": 2.2384,
             "faun": null,
             "blood": null,
-            "ultra": 5.8899
+            "ultra": 5.8899,
+            "kujo": null
           }
         },
         {
           "name": "sat_dpll",
           "variant": "idiomatic",
           "ns": {
-            "dew": 31468386,
-            "dew_cc": 30050596,
-            "c": 32729421,
-            "rust": 26024733,
-            "zig": 32700170,
-            "goose": 69221448,
+            "dew": 31468000,
+            "dew_cc": 30051000,
+            "c": 32729000,
+            "rust": 26025000,
+            "zig": 32700000,
+            "goose": 69221000,
             "faun": null,
             "blood": null,
-            "ultra": 168678996
+            "ultra": 168679000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.9615,
             "dew_cc": 0.9182,
             "c": 1,
-            "rust": 0.7951,
+            "rust": 0.7952,
             "zig": 0.9991,
             "goose": 2.115,
             "faun": null,
             "blood": null,
-            "ultra": 5.1537
+            "ultra": 5.1538,
+            "kujo": null
           }
         },
         {
           "name": "sat_dpll",
           "variant": "optimized",
           "ns": {
-            "dew": 6612061,
-            "dew_cc": 4235702,
-            "c": 3936110,
-            "rust": 3277342,
-            "zig": 3263716,
-            "goose": 9691023,
+            "dew": 6612000,
+            "dew_cc": 4236000,
+            "c": 3936000,
+            "rust": 3277000,
+            "zig": 3264000,
+            "goose": 9691000,
             "faun": null,
             "blood": null,
-            "ultra": 18578272
+            "ultra": 18578000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.6798,
-            "dew_cc": 1.0761,
+            "dew": 1.6799,
+            "dew_cc": 1.0762,
             "c": 1,
             "rust": 0.8326,
-            "zig": 0.8292,
+            "zig": 0.8293,
             "goose": 2.4621,
             "faun": null,
             "blood": null,
-            "ultra": 4.72
+            "ultra": 4.72,
+            "kujo": null
           }
         }
       ],
@@ -12794,41 +13776,45 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "goose": 1.9717,
           "faun": null,
           "blood": null,
-          "ultra": 3.7571
+          "ultra": 3.757,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 1.1786,
           "dew_cc": 0.9153,
           "c": 1,
-          "rust": 0.9358,
+          "rust": 0.9359,
           "zig": 0.9154,
           "goose": 1.8292,
           "faun": null,
           "blood": null,
-          "ultra": 3.4755
+          "ultra": 3.4754,
+          "kujo": null
         },
         "optimized": {
           "dew": 1.2362,
-          "dew_cc": 1.0434,
+          "dew_cc": 1.0435,
           "c": 1,
           "rust": 0.9826,
           "zig": 0.9419,
           "goose": 2.1253,
           "faun": null,
           "blood": null,
-          "ultra": 4.0615
+          "ultra": 4.0614,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 16.1,
-        "dew_cc": 29.4,
-        "c": 231.8,
-        "rust": 2095.3,
-        "zig": 582.6,
-        "goose": 844.1,
+        "dew": 16,
+        "dew_cc": 29,
+        "c": 232,
+        "rust": 2095,
+        "zig": 583,
+        "goose": 844,
         "faun": null,
         "blood": null,
-        "ultra": 6.1
+        "ultra": 6,
+        "kujo": null
       },
       "binKiB": {
         "dew": 270,
@@ -12839,7 +13825,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "goose": 2607,
         "faun": null,
         "blood": null,
-        "ultra": 80.7
+        "ultra": 80.7,
+        "kujo": null
       }
     },
     {
@@ -12850,67 +13837,72 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "bilateral_grid",
           "variant": "idiomatic",
           "ns": {
-            "dew": 20713595,
-            "dew_cc": 18735027,
-            "c": 15152177,
-            "rust": 17990756,
-            "zig": 16643469,
-            "goose": 44311747,
+            "dew": 20714000,
+            "dew_cc": 18735000,
+            "c": 15152000,
+            "rust": 17991000,
+            "zig": 16643000,
+            "goose": 44312000,
             "faun": null,
             "blood": null,
-            "ultra": 1926979458
+            "ultra": 1927000000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.367,
+            "dew": 1.3671,
             "dew_cc": 1.2365,
             "c": 1,
-            "rust": 1.1873,
+            "rust": 1.1874,
             "zig": 1.0984,
-            "goose": 2.9244,
+            "goose": 2.9245,
             "faun": null,
             "blood": null,
-            "ultra": 127.1751
+            "ultra": 127.1779,
+            "kujo": null
           }
         },
         {
           "name": "bilateral_grid",
           "variant": "optimized",
           "ns": {
-            "dew": 13788396,
-            "dew_cc": 11857333,
-            "c": 7469460,
-            "rust": 7625464,
-            "zig": 8213731,
-            "goose": 17377489,
+            "dew": 13788000,
+            "dew_cc": 11857000,
+            "c": 7469000,
+            "rust": 7625000,
+            "zig": 8214000,
+            "goose": 17377000,
             "faun": null,
             "blood": null,
-            "ultra": 42468195
+            "ultra": 42468000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.846,
-            "dew_cc": 1.5874,
+            "dew_cc": 1.5875,
             "c": 1,
             "rust": 1.0209,
-            "zig": 1.0996,
+            "zig": 1.0997,
             "goose": 2.3265,
             "faun": null,
             "blood": null,
-            "ultra": 5.6856
+            "ultra": 5.6859,
+            "kujo": null
           }
         },
         {
           "name": "camera_pipe",
           "variant": "idiomatic",
           "ns": {
-            "dew": 35742777,
-            "dew_cc": 30519608,
-            "c": 21144845,
-            "rust": 18251514,
-            "zig": 23299156,
-            "goose": 22366629,
+            "dew": 35743000,
+            "dew_cc": 30520000,
+            "c": 21145000,
+            "rust": 18252000,
+            "zig": 23299000,
+            "goose": 22367000,
             "faun": null,
             "blood": null,
-            "ultra": 252656857
+            "ultra": 252657000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.6904,
@@ -12921,48 +13913,52 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 1.0578,
             "faun": null,
             "blood": null,
-            "ultra": 11.9489
+            "ultra": 11.9488,
+            "kujo": null
           }
         },
         {
           "name": "camera_pipe",
           "variant": "optimized",
           "ns": {
-            "dew": 26043498,
-            "dew_cc": 18263764,
-            "c": 16208706,
-            "rust": 16597467,
-            "zig": 16622718,
-            "goose": 21325850,
+            "dew": 26043000,
+            "dew_cc": 18264000,
+            "c": 16209000,
+            "rust": 16597000,
+            "zig": 16623000,
+            "goose": 21326000,
             "faun": null,
             "blood": null,
-            "ultra": 141669485
+            "ultra": 141669000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.6068,
+            "dew": 1.6067,
             "dew_cc": 1.1268,
             "c": 1,
-            "rust": 1.024,
+            "rust": 1.0239,
             "zig": 1.0255,
             "goose": 1.3157,
             "faun": null,
             "blood": null,
-            "ultra": 8.7403
+            "ultra": 8.7401,
+            "kujo": null
           }
         },
         {
           "name": "nl_means",
           "variant": "idiomatic",
           "ns": {
-            "dew": 118696409,
-            "dew_cc": 105410465,
-            "c": 93467629,
-            "rust": 92345348,
-            "zig": 96089953,
-            "goose": 228074166,
+            "dew": 118696000,
+            "dew_cc": 105410000,
+            "c": 93468000,
+            "rust": 92345000,
+            "zig": 96090000,
+            "goose": 228074000,
             "faun": null,
             "blood": null,
-            "ultra": 6192293175
+            "ultra": 6192000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.2699,
@@ -12973,22 +13969,24 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 2.4401,
             "faun": null,
             "blood": null,
-            "ultra": 66.2507
+            "ultra": 66.2473,
+            "kujo": null
           }
         },
         {
           "name": "nl_means",
           "variant": "optimized",
           "ns": {
-            "dew": 70955788,
-            "dew_cc": 69816464,
-            "c": 59969937,
-            "rust": 64792323,
-            "zig": 36635281,
-            "goose": 138464146,
+            "dew": 70956000,
+            "dew_cc": 69816000,
+            "c": 59970000,
+            "rust": 64792000,
+            "zig": 36635000,
+            "goose": 138464000,
             "faun": null,
             "blood": null,
-            "ultra": 4339267795
+            "ultra": 4339000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.1832,
@@ -12999,25 +13997,27 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 2.3089,
             "faun": null,
             "blood": null,
-            "ultra": 72.3574
+            "ultra": 72.3528,
+            "kujo": null
           }
         },
         {
           "name": "jacobi_2d",
           "variant": "idiomatic",
           "ns": {
-            "dew": 132534306,
-            "dew_cc": 120622394,
-            "c": 123132964,
-            "rust": 128512365,
-            "zig": 126334804,
-            "goose": 357807566,
+            "dew": 132534000,
+            "dew_cc": 120622000,
+            "c": 123133000,
+            "rust": 128512000,
+            "zig": 126335000,
+            "goose": 357808000,
             "faun": null,
             "blood": null,
-            "ultra": 8063876933
+            "ultra": 8064000000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.0764,
+            "dew": 1.0763,
             "dew_cc": 0.9796,
             "c": 1,
             "rust": 1.0437,
@@ -13025,22 +14025,24 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 2.9059,
             "faun": null,
             "blood": null,
-            "ultra": 65.4892
+            "ultra": 65.4902,
+            "kujo": null
           }
         },
         {
           "name": "jacobi_2d",
           "variant": "optimized",
           "ns": {
-            "dew": 141978577,
-            "dew_cc": 117504806,
-            "c": 109744337,
-            "rust": 109042068,
-            "zig": 52064714,
-            "goose": 341770865,
+            "dew": 141979000,
+            "dew_cc": 117505000,
+            "c": 109744000,
+            "rust": 109042000,
+            "zig": 52065000,
+            "goose": 341771000,
             "faun": null,
             "blood": null,
-            "ultra": 8058756721
+            "ultra": 8059000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.2937,
@@ -13048,10 +14050,11 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "c": 1,
             "rust": 0.9936,
             "zig": 0.4744,
-            "goose": 3.1142,
+            "goose": 3.1143,
             "faun": null,
             "blood": null,
-            "ultra": 73.4321
+            "ultra": 73.4345,
+            "kujo": null
           }
         }
       ],
@@ -13062,10 +14065,11 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "c": 1,
           "rust": 1.0216,
           "zig": 0.8965,
-          "goose": 2.165,
+          "goose": 2.1651,
           "faun": null,
           "blood": null,
-          "ultra": 33.8918
+          "ultra": 33.8917,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 1.3331,
@@ -13076,7 +14080,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "goose": 2.1641,
           "faun": null,
           "blood": null,
-          "ultra": 50.6725
+          "ultra": 50.6722,
+          "kujo": null
         },
         "optimized": {
           "dew": 1.4597,
@@ -13087,19 +14092,21 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "goose": 2.166,
           "faun": null,
           "blood": null,
-          "ultra": 22.6682
+          "ultra": 22.6682,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 22.1,
-        "dew_cc": 34.8,
-        "c": 270.4,
-        "rust": 2034.5,
-        "zig": 689.2,
-        "goose": 749.7,
+        "dew": 22,
+        "dew_cc": 35,
+        "c": 270,
+        "rust": 2034,
+        "zig": 689,
+        "goose": 750,
         "faun": null,
         "blood": null,
-        "ultra": 13.7
+        "ultra": 14,
+        "kujo": null
       },
       "binKiB": {
         "dew": 302,
@@ -13110,7 +14117,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "goose": 2611.5,
         "faun": null,
         "blood": null,
-        "ultra": 146.6
+        "ultra": 146.6,
+        "kujo": null
       }
     },
     {
@@ -13121,67 +14129,72 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "blake3",
           "variant": "idiomatic",
           "ns": {
-            "dew": 9273016,
-            "dew_cc": 3644438,
-            "c": 3854027,
-            "rust": 3301532,
-            "zig": 3680605,
-            "goose": 7131079,
+            "dew": 9273000,
+            "dew_cc": 3644000,
+            "c": 3854000,
+            "rust": 3302000,
+            "zig": 3681000,
+            "goose": 7131000,
             "faun": null,
             "blood": null,
-            "ultra": 62325789
+            "ultra": 62326000,
+            "kujo": null
           },
           "ratios": {
             "dew": 2.4061,
-            "dew_cc": 0.9456,
+            "dew_cc": 0.9455,
             "c": 1,
-            "rust": 0.8566,
-            "zig": 0.955,
+            "rust": 0.8568,
+            "zig": 0.9551,
             "goose": 1.8503,
             "faun": null,
             "blood": null,
-            "ultra": 16.1716
+            "ultra": 16.1718,
+            "kujo": null
           }
         },
         {
           "name": "blake3",
           "variant": "optimized",
           "ns": {
-            "dew": 6798945,
-            "dew_cc": 2843931,
-            "c": 3567165,
-            "rust": 3267468,
-            "zig": 12148849,
-            "goose": 3525413,
+            "dew": 6799000,
+            "dew_cc": 2844000,
+            "c": 3567000,
+            "rust": 3267000,
+            "zig": 12149000,
+            "goose": 3525000,
             "faun": null,
             "blood": null,
-            "ultra": 52688263
+            "ultra": 52688000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.906,
+            "dew": 1.9061,
             "dew_cc": 0.7973,
             "c": 1,
-            "rust": 0.916,
-            "zig": 3.4057,
-            "goose": 0.9883,
+            "rust": 0.9159,
+            "zig": 3.4059,
+            "goose": 0.9882,
             "faun": null,
             "blood": null,
-            "ultra": 14.7703
+            "ultra": 14.771,
+            "kujo": null
           }
         },
         {
           "name": "bedcov",
           "variant": "idiomatic",
           "ns": {
-            "dew": 59046695,
-            "dew_cc": 53722291,
-            "c": 30051113,
-            "rust": 35327014,
-            "zig": 34222732,
-            "goose": 55282587,
+            "dew": 59047000,
+            "dew_cc": 53722000,
+            "c": 30051000,
+            "rust": 35327000,
+            "zig": 34223000,
+            "goose": 55283000,
             "faun": null,
             "blood": null,
-            "ultra": 173409976
+            "ultra": 173410000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.9649,
@@ -13192,22 +14205,24 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 1.8396,
             "faun": null,
             "blood": null,
-            "ultra": 5.7705
+            "ultra": 5.7705,
+            "kujo": null
           }
         },
         {
           "name": "bedcov",
           "variant": "optimized",
           "ns": {
-            "dew": 37119565,
-            "dew_cc": 34825249,
-            "c": 29808356,
-            "rust": 27587292,
-            "zig": 28745825,
-            "goose": 37922588,
+            "dew": 37120000,
+            "dew_cc": 34825000,
+            "c": 29808000,
+            "rust": 27587000,
+            "zig": 28746000,
+            "goose": 37923000,
             "faun": null,
             "blood": null,
-            "ultra": 93002669
+            "ultra": 93003000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.2453,
@@ -13218,74 +14233,80 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 1.2722,
             "faun": null,
             "blood": null,
-            "ultra": 3.12
+            "ultra": 3.1201,
+            "kujo": null
           }
         },
         {
           "name": "gorilla",
           "variant": "idiomatic",
           "ns": {
-            "dew": 13024124,
-            "dew_cc": 12141848,
-            "c": 12900620,
-            "rust": 8642998,
-            "zig": 10346547,
-            "goose": 20853849,
+            "dew": 13024000,
+            "dew_cc": 12142000,
+            "c": 12901000,
+            "rust": 8643000,
+            "zig": 10347000,
+            "goose": 20854000,
             "faun": null,
             "blood": null,
-            "ultra": 83195138
+            "ultra": 83195000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.0096,
+            "dew": 1.0095,
             "dew_cc": 0.9412,
             "c": 1,
-            "rust": 0.67,
+            "rust": 0.6699,
             "zig": 0.802,
             "goose": 1.6165,
             "faun": null,
             "blood": null,
-            "ultra": 6.4489
+            "ultra": 6.4487,
+            "kujo": null
           }
         },
         {
           "name": "gorilla",
           "variant": "optimized",
           "ns": {
-            "dew": 6091050,
-            "dew_cc": 6244429,
-            "c": 4461794,
-            "rust": 4205287,
-            "zig": 4195120,
-            "goose": 7671720,
+            "dew": 6091000,
+            "dew_cc": 6244000,
+            "c": 4462000,
+            "rust": 4205000,
+            "zig": 4195000,
+            "goose": 7672000,
             "faun": null,
             "blood": null,
-            "ultra": 62018030
+            "ultra": 62018000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 1.3652,
-            "dew_cc": 1.3995,
+            "dew": 1.3651,
+            "dew_cc": 1.3994,
             "c": 1,
-            "rust": 0.9425,
+            "rust": 0.9424,
             "zig": 0.9402,
             "goose": 1.7194,
             "faun": null,
             "blood": null,
-            "ultra": 13.8998
+            "ultra": 13.8991,
+            "kujo": null
           }
         },
         {
           "name": "fannkuch_redux",
           "variant": "idiomatic",
           "ns": {
-            "dew": 6099300,
-            "dew_cc": 5126272,
-            "c": 10805061,
-            "rust": 6413059,
-            "zig": 12391106,
-            "goose": 3456099,
+            "dew": 6099000,
+            "dew_cc": 5126000,
+            "c": 10805000,
+            "rust": 6413000,
+            "zig": 12391000,
+            "goose": 3456000,
             "faun": null,
             "blood": null,
-            "ultra": 24338448
+            "ultra": 24338000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.5645,
@@ -13296,33 +14317,36 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 0.3199,
             "faun": null,
             "blood": null,
-            "ultra": 2.2525
+            "ultra": 2.2525,
+            "kujo": null
           }
         },
         {
           "name": "fannkuch_redux",
           "variant": "optimized",
           "ns": {
-            "dew": 4043032,
-            "dew_cc": 4188453,
-            "c": 4423210,
-            "rust": 3583603,
-            "zig": 4286956,
-            "goose": 2828181,
+            "dew": 4043000,
+            "dew_cc": 4188000,
+            "c": 4423000,
+            "rust": 3584000,
+            "zig": 4287000,
+            "goose": 2828000,
             "faun": null,
             "blood": null,
-            "ultra": 17603005
+            "ultra": 17603000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.914,
+            "dew": 0.9141,
             "dew_cc": 0.9469,
             "c": 1,
-            "rust": 0.8102,
-            "zig": 0.9692,
+            "rust": 0.8103,
+            "zig": 0.9693,
             "goose": 0.6394,
             "faun": null,
             "blood": null,
-            "ultra": 3.9797
+            "ultra": 3.9799,
+            "kujo": null
           }
         }
       ],
@@ -13333,10 +14357,11 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "c": 1,
           "rust": 0.8447,
           "zig": 1.1469,
-          "goose": 1.1176,
+          "goose": 1.1175,
           "faun": null,
           "blood": null,
-          "ultra": 6.5662
+          "ultra": 6.5663,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 1.2812,
@@ -13347,30 +14372,33 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "goose": 1.1518,
           "faun": null,
           "blood": null,
-          "ultra": 6.0678
+          "ultra": 6.0677,
+          "kujo": null
         },
         "optimized": {
           "dew": 1.3119,
-          "dew_cc": 1.0541,
+          "dew_cc": 1.054,
           "c": 1,
           "rust": 0.897,
-          "zig": 1.3153,
+          "zig": 1.3154,
           "goose": 1.0843,
           "faun": null,
           "blood": null,
-          "ultra": 7.1056
+          "ultra": 7.1057,
+          "kujo": null
         }
       },
       "buildMs": {
         "dew": 19,
-        "dew_cc": 32.4,
-        "c": 269.8,
-        "rust": 2068.3,
-        "zig": 1689.4,
-        "goose": 891.1,
+        "dew_cc": 32,
+        "c": 270,
+        "rust": 2068,
+        "zig": 1689,
+        "goose": 891,
         "faun": null,
         "blood": null,
-        "ultra": 14.4
+        "ultra": 14,
+        "kujo": null
       },
       "binKiB": {
         "dew": 286,
@@ -13381,7 +14409,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "goose": 2739,
         "faun": null,
         "blood": null,
-        "ultra": 142.9
+        "ultra": 142.9,
+        "kujo": null
       }
     },
     {
@@ -13392,145 +14421,156 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "richards",
           "variant": "idiomatic",
           "ns": {
-            "dew": 15085432,
-            "dew_cc": 12811867,
-            "c": 6287679,
-            "rust": 12432106,
-            "zig": 7831725,
-            "goose": 17691757,
+            "dew": 15085000,
+            "dew_cc": 12812000,
+            "c": 6288000,
+            "rust": 12432000,
+            "zig": 7832000,
+            "goose": 17692000,
             "faun": null,
             "blood": null,
-            "ultra": 100923394
+            "ultra": 100923000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 2.3992,
-            "dew_cc": 2.0376,
+            "dew": 2.399,
+            "dew_cc": 2.0375,
             "c": 1,
-            "rust": 1.9772,
-            "zig": 1.2456,
-            "goose": 2.8137,
+            "rust": 1.9771,
+            "zig": 1.2455,
+            "goose": 2.8136,
             "faun": null,
             "blood": null,
-            "ultra": 16.051
+            "ultra": 16.0501,
+            "kujo": null
           }
         },
         {
           "name": "richards",
           "variant": "optimized",
           "ns": {
-            "dew": 9824781,
-            "dew_cc": 9281265,
-            "c": 6988824,
-            "rust": 10040538,
-            "zig": 10318546,
+            "dew": 9825000,
+            "dew_cc": 9281000,
+            "c": 6989000,
+            "rust": 10041000,
+            "zig": 10319000,
             "goose": 8716000,
             "faun": null,
             "blood": null,
-            "ultra": 53554786
+            "ultra": 53555000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.4058,
-            "dew_cc": 1.328,
+            "dew_cc": 1.3279,
             "c": 1,
             "rust": 1.4367,
-            "zig": 1.4764,
+            "zig": 1.4765,
             "goose": 1.2471,
             "faun": null,
             "blood": null,
-            "ultra": 7.6629
+            "ultra": 7.6628,
+            "kujo": null
           }
         },
         {
           "name": "havlak",
           "variant": "idiomatic",
           "ns": {
-            "dew": 11138068,
-            "dew_cc": 15017680,
-            "c": 16107460,
-            "rust": 27512039,
-            "zig": 14553418,
-            "goose": 8776002,
+            "dew": 11138000,
+            "dew_cc": 15018000,
+            "c": 16107000,
+            "rust": 27512000,
+            "zig": 14553000,
+            "goose": 8776000,
             "faun": null,
             "blood": null,
-            "ultra": 43075235
+            "ultra": 43075000,
+            "kujo": null
           },
           "ratios": {
             "dew": 0.6915,
-            "dew_cc": 0.9323,
+            "dew_cc": 0.9324,
             "c": 1,
-            "rust": 1.708,
+            "rust": 1.7081,
             "zig": 0.9035,
-            "goose": 0.5448,
+            "goose": 0.5449,
             "faun": null,
             "blood": null,
-            "ultra": 2.6742
+            "ultra": 2.6743,
+            "kujo": null
           }
         },
         {
           "name": "havlak",
           "variant": "optimized",
           "ns": {
-            "dew": 11230321,
-            "dew_cc": 6269804,
-            "c": 6313055,
-            "rust": 4849139,
-            "zig": 6749444,
-            "goose": 10165041,
+            "dew": 11230000,
+            "dew_cc": 6270000,
+            "c": 6313000,
+            "rust": 4849000,
+            "zig": 6749000,
+            "goose": 10165000,
             "faun": null,
             "blood": null,
-            "ultra": 19884320
+            "ultra": 19884000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.7789,
-            "dew_cc": 0.9931,
+            "dew_cc": 0.9932,
             "c": 1,
             "rust": 0.7681,
             "zig": 1.0691,
             "goose": 1.6102,
             "faun": null,
             "blood": null,
-            "ultra": 3.1497
+            "ultra": 3.1497,
+            "kujo": null
           }
         },
         {
           "name": "conjugate_gradient",
           "variant": "idiomatic",
           "ns": {
-            "dew": 47915870,
-            "dew_cc": 51936235,
-            "c": 47303103,
-            "rust": 67974200,
-            "zig": 62314537,
-            "goose": 181203696,
+            "dew": 47916000,
+            "dew_cc": 51936000,
+            "c": 47303000,
+            "rust": 67974000,
+            "zig": 62315000,
+            "goose": 181204000,
             "faun": null,
             "blood": null,
-            "ultra": 3006624635
+            "ultra": 3007000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.013,
             "dew_cc": 1.0979,
             "c": 1,
             "rust": 1.437,
-            "zig": 1.3173,
+            "zig": 1.3174,
             "goose": 3.8307,
             "faun": null,
             "blood": null,
-            "ultra": 63.5608
+            "ultra": 63.5689,
+            "kujo": null
           }
         },
         {
           "name": "conjugate_gradient",
           "variant": "optimized",
           "ns": {
-            "dew": 47140098,
-            "dew_cc": 42865226,
-            "c": 40292152,
-            "rust": 50261692,
-            "zig": 43526249,
-            "goose": 137121432,
+            "dew": 47140000,
+            "dew_cc": 42865000,
+            "c": 40292000,
+            "rust": 50262000,
+            "zig": 43526000,
+            "goose": 137121000,
             "faun": null,
             "blood": null,
-            "ultra": 3090560627
+            "ultra": 3091000000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.17,
@@ -13541,22 +14581,24 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 3.4032,
             "faun": null,
             "blood": null,
-            "ultra": 76.7038
+            "ultra": 76.715,
+            "kujo": null
           }
         },
         {
           "name": "factor_rho",
           "variant": "idiomatic",
           "ns": {
-            "dew": 17211492,
-            "dew_cc": 16708728,
-            "c": 15556195,
-            "rust": 15652949,
-            "zig": 15536946,
-            "goose": 15710201,
+            "dew": 17211000,
+            "dew_cc": 16709000,
+            "c": 15556000,
+            "rust": 15653000,
+            "zig": 15537000,
+            "goose": 15710000,
             "faun": null,
             "blood": null,
-            "ultra": 22273387
+            "ultra": 22273000,
+            "kujo": null
           },
           "ratios": {
             "dew": 1.1064,
@@ -13567,33 +14609,36 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "goose": 1.0099,
             "faun": null,
             "blood": null,
-            "ultra": 1.4318
+            "ultra": 1.4318,
+            "kujo": null
           }
         },
         {
           "name": "factor_rho",
           "variant": "optimized",
           "ns": {
-            "dew": 7562966,
-            "dew_cc": 7617468,
-            "c": 8050480,
-            "rust": 7940227,
-            "zig": 7989730,
-            "goose": 11401827,
+            "dew": 7563000,
+            "dew_cc": 7617000,
+            "c": 8050000,
+            "rust": 7940000,
+            "zig": 7990000,
+            "goose": 11402000,
             "faun": null,
             "blood": null,
-            "ultra": 26894519
+            "ultra": 26895000,
+            "kujo": null
           },
           "ratios": {
-            "dew": 0.9394,
+            "dew": 0.9395,
             "dew_cc": 0.9462,
             "c": 1,
             "rust": 0.9863,
             "zig": 0.9925,
-            "goose": 1.4163,
+            "goose": 1.4164,
             "faun": null,
             "blood": null,
-            "ultra": 3.3407
+            "ultra": 3.341,
+            "kujo": null
           }
         }
       ],
@@ -13607,7 +14652,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "goose": 1.6591,
           "faun": null,
           "blood": null,
-          "ultra": 8.3731
+          "ultra": 8.3734,
+          "kujo": null
         },
         "idiomatic": {
           "dew": 1.1677,
@@ -13615,10 +14661,11 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "c": 1,
           "rust": 1.4865,
           "zig": 1.1031,
-          "goose": 1.5605,
+          "goose": 1.5606,
           "faun": null,
           "blood": null,
-          "ultra": 7.9057
+          "ultra": 7.9059,
+          "kujo": null
         },
         "optimized": {
           "dew": 1.2876,
@@ -13626,22 +14673,24 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "c": 1,
           "rust": 1.0794,
           "zig": 1.1406,
-          "goose": 1.7638,
+          "goose": 1.7639,
           "faun": null,
           "blood": null,
-          "ultra": 8.8681
+          "ultra": 8.8686,
+          "kujo": null
         }
       },
       "buildMs": {
-        "dew": 22.7,
-        "dew_cc": 34.9,
-        "c": 301.3,
-        "rust": 2174.3,
-        "zig": 938.3,
-        "goose": 1750.8,
+        "dew": 23,
+        "dew_cc": 35,
+        "c": 301,
+        "rust": 2174,
+        "zig": 938,
+        "goose": 1751,
         "faun": null,
         "blood": null,
-        "ultra": 15.9
+        "ultra": 16,
+        "kujo": null
       },
       "binKiB": {
         "dew": 346,
@@ -13652,7 +14701,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "goose": 2826.9,
         "faun": null,
         "blood": null,
-        "ultra": 155.6
+        "ultra": 155.6,
+        "kujo": null
       }
     }
   ]
@@ -13669,301 +14719,349 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
   "runs": 7,
   "cpu": 4,
   "totalWorkloads": 27,
-  "totalBuildMs": 546.3,
-  "dewVsRivalGeomean": 0.3743,
-  "dewBeatsRival": 23,
+  "totalBuildMs": 686.7,
+  "dewVsRivalGeomean": 0.3609,
+  "dewBeatsRival": 22,
   "rivalTotal": 26,
-  "dewVsBloodGeomean": 1.2574,
-  "dewBeatsBlood": 14,
+  "dewVsBloodGeomean": 1.2295,
+  "dewBeatsBlood": 13,
   "bloodTotal": 27,
   "workloads": [
     {
       "tool": "grep",
       "id": "log_count",
       "rivalName": "rg",
-      "rivalMs": 5.32,
+      "rivalMs": 8.85,
       "dewName": "dwgrep",
-      "dewMs": 11.7,
+      "dewMs": 13.22,
       "bloodName": "bgrep",
-      "bloodMs": 4.12,
+      "bloodMs": 6.73,
       "ultraName": "ultragrep",
-      "ultraMs": 133.59
+      "ultraMs": 150.4,
+      "kujoName": "kujo-rg",
+      "kujoMs": 8.7
     },
     {
       "tool": "grep",
       "id": "tree_count",
       "rivalName": "rg",
-      "rivalMs": 59.69,
+      "rivalMs": 69.01,
       "dewName": "dwgrep",
-      "dewMs": 44.39,
+      "dewMs": 52.99,
       "bloodName": "bgrep",
-      "bloodMs": 34.22,
+      "bloodMs": 41.12,
       "ultraName": null,
-      "ultraMs": null
+      "ultraMs": null,
+      "kujoName": "kujo-rg",
+      "kujoMs": 60.28
     },
     {
       "tool": "fd",
       "id": "tree_ext",
       "rivalName": "fd",
-      "rivalMs": 10.61,
+      "rivalMs": 11.33,
       "dewName": "dwfd",
-      "dewMs": 3.56,
+      "dewMs": 3.49,
       "bloodName": "bfd",
-      "bloodMs": 3.86,
-      "ultraName": null,
-      "ultraMs": null
+      "bloodMs": 3.75,
+      "ultraName": "ultrafind",
+      "ultraMs": 3.88,
+      "kujoName": "kujo-fd",
+      "kujoMs": 4.24
     },
     {
       "tool": "fd",
       "id": "tree_match",
       "rivalName": "fd",
-      "rivalMs": 10.45,
+      "rivalMs": 11.2,
       "dewName": "dwfd",
-      "dewMs": 3.45,
+      "dewMs": 3.43,
       "bloodName": "bfd",
-      "bloodMs": 3.74,
-      "ultraName": null,
-      "ultraMs": null
+      "bloodMs": 3.61,
+      "ultraName": "ultrafind",
+      "ultraMs": 3.78,
+      "kujoName": "kujo-fd",
+      "kujoMs": 3.91
     },
     {
       "tool": "jq",
       "id": "ndjson_levels",
       "rivalName": "jq",
-      "rivalMs": 171.91,
+      "rivalMs": 172.4,
       "dewName": "dwjq",
-      "dewMs": 17.53,
+      "dewMs": 18.41,
       "bloodName": "bjq",
-      "bloodMs": 18.9,
+      "bloodMs": 21.23,
       "ultraName": "ultrajq",
-      "ultraMs": 427.79
+      "ultraMs": 510.34,
+      "kujoName": "kujo-jq",
+      "kujoMs": 1306.08
     },
     {
       "tool": "jq",
       "id": "ndjson_select",
       "rivalName": "jq",
-      "rivalMs": 207.95,
+      "rivalMs": 393.97,
       "dewName": "dwjq",
-      "dewMs": 20.3,
+      "dewMs": 40.64,
       "bloodName": "bjq",
-      "bloodMs": 21.4,
+      "bloodMs": 40.86,
       "ultraName": null,
-      "ultraMs": null
+      "ultraMs": null,
+      "kujoName": "kujo-jq",
+      "kujoMs": 4081.43
     },
     {
       "tool": "jq",
       "id": "json_array_select",
       "rivalName": "jq",
-      "rivalMs": 288.42,
+      "rivalMs": 636.82,
       "dewName": "dwjq",
-      "dewMs": 16.57,
+      "dewMs": 31.55,
       "bloodName": "bjq",
-      "bloodMs": 18.63,
+      "bloodMs": 31.76,
       "ultraName": null,
-      "ultraMs": null
+      "ultraMs": null,
+      "kujoName": "kujo-jq",
+      "kujoMs": null
     },
     {
       "tool": "diff",
       "id": "unified50k",
       "rivalName": "diff",
-      "rivalMs": 7.3,
+      "rivalMs": 13.25,
       "dewName": "dwdiff",
-      "dewMs": 2.94,
+      "dewMs": 4.97,
       "bloodName": "bdiff",
-      "bloodMs": 2.83,
-      "ultraName": null,
-      "ultraMs": null
+      "bloodMs": 4.32,
+      "ultraName": "ultradiff",
+      "ultraMs": 37.79,
+      "kujoName": null,
+      "kujoMs": null
     },
     {
       "tool": "wc",
       "id": "log_lines",
       "rivalName": "wc",
-      "rivalMs": 4.62,
+      "rivalMs": 7.83,
       "dewName": "dwwc",
-      "dewMs": 4.12,
+      "dewMs": 7.72,
       "bloodName": "bwc",
-      "bloodMs": 4.7,
-      "ultraName": null,
-      "ultraMs": null
+      "bloodMs": 8.39,
+      "ultraName": "ultrawc",
+      "ultraMs": null,
+      "kujoName": null,
+      "kujoMs": null
     },
     {
       "tool": "wc",
       "id": "log_chars",
       "rivalName": "wc",
-      "rivalMs": 1,
+      "rivalMs": 1.28,
       "dewName": "dwwc",
-      "dewMs": 0.72,
+      "dewMs": 0.85,
       "bloodName": "bwc",
-      "bloodMs": 1.1,
-      "ultraName": null,
-      "ultraMs": null
+      "bloodMs": 1.33,
+      "ultraName": "ultrawc",
+      "ultraMs": null,
+      "kujoName": null,
+      "kujoMs": null
     },
     {
       "tool": "wc",
       "id": "tsv_words",
       "rivalName": "wc",
-      "rivalMs": 16.93,
+      "rivalMs": 29.35,
       "dewName": "dwwc",
-      "dewMs": 2.22,
+      "dewMs": 3.25,
       "bloodName": "bwc",
-      "bloodMs": 2.63,
-      "ultraName": null,
-      "ultraMs": null
+      "bloodMs": 3.56,
+      "ultraName": "ultrawc",
+      "ultraMs": null,
+      "kujoName": null,
+      "kujoMs": null
     },
     {
       "tool": "sed",
       "id": "log_sub",
       "rivalName": "sed",
-      "rivalMs": 54.86,
+      "rivalMs": 110.09,
       "dewName": "dwsed",
-      "dewMs": 15.2,
+      "dewMs": 25.31,
       "bloodName": "bsed",
-      "bloodMs": 5.97,
+      "bloodMs": 10.42,
       "ultraName": "ultrased",
-      "ultraMs": 237.35
+      "ultraMs": 424.75,
+      "kujoName": null,
+      "kujoMs": null
     },
     {
       "tool": "sed",
       "id": "log_delete",
       "rivalName": "sed",
-      "rivalMs": 52.58,
+      "rivalMs": 100.92,
       "dewName": "dwsed",
-      "dewMs": 13.43,
+      "dewMs": 24.13,
       "bloodName": "bsed",
-      "bloodMs": 6.31,
+      "bloodMs": 9.85,
       "ultraName": "ultrased",
-      "ultraMs": 233.77
+      "ultraMs": 419.68,
+      "kujoName": null,
+      "kujoMs": null
     },
     {
       "tool": "sed",
       "id": "log_filter",
       "rivalName": "sed",
-      "rivalMs": 40.58,
+      "rivalMs": 50.11,
       "dewName": "dwsed",
-      "dewMs": 12.59,
+      "dewMs": 17.06,
       "bloodName": "bsed",
-      "bloodMs": 6.23,
+      "bloodMs": 10.42,
       "ultraName": "ultrased",
-      "ultraMs": 140.64
+      "ultraMs": 163.04,
+      "kujoName": null,
+      "kujoMs": null
     },
     {
       "tool": "sed",
       "id": "log_ere_multi",
       "rivalName": "sed",
-      "rivalMs": 301.16,
+      "rivalMs": 306.55,
       "dewName": "dwsed",
-      "dewMs": 44.55,
+      "dewMs": 48.62,
       "bloodName": "bsed",
-      "bloodMs": 54.45,
-      "ultraName": null,
-      "ultraMs": null
+      "bloodMs": 57.47,
+      "ultraName": "ultrased",
+      "ultraMs": 1502.15,
+      "kujoName": null,
+      "kujoMs": null
     },
     {
       "tool": "sort",
       "id": "lex_1t",
       "rivalName": "sort",
-      "rivalMs": 137.72,
+      "rivalMs": 163.74,
       "dewName": "dwsort",
-      "dewMs": 133.66,
+      "dewMs": 175.31,
       "bloodName": "bsort",
-      "bloodMs": 44.64,
+      "bloodMs": 62.86,
       "ultraName": "ultrasort",
-      "ultraMs": 28751.57
+      "ultraMs": 29419.23,
+      "kujoName": null,
+      "kujoMs": null
     },
     {
       "tool": "sort",
       "id": "numeric_1t",
       "rivalName": "sort",
-      "rivalMs": 179.81,
+      "rivalMs": 184.6,
       "dewName": "dwsort",
-      "dewMs": 20.06,
+      "dewMs": 21.23,
       "bloodName": "bsort",
-      "bloodMs": 15.79,
+      "bloodMs": 17.74,
       "ultraName": "ultrasort",
-      "ultraMs": 28358.81
+      "ultraMs": 28298.86,
+      "kujoName": null,
+      "kujoMs": null
     },
     {
       "tool": "sort",
       "id": "unique_1t",
       "rivalName": "sort",
-      "rivalMs": 101.57,
+      "rivalMs": 101.03,
       "dewName": "dwsort",
-      "dewMs": 18.42,
+      "dewMs": 21.23,
       "bloodName": "bsort",
-      "bloodMs": 15.67,
+      "bloodMs": 17.39,
       "ultraName": "ultrasort",
-      "ultraMs": 28263.52
+      "ultraMs": 27761.86,
+      "kujoName": null,
+      "kujoMs": null
     },
     {
       "tool": "sort",
       "id": "reverse_1t",
       "rivalName": "sort",
-      "rivalMs": 102.78,
+      "rivalMs": 102.87,
       "dewName": "dwsort",
-      "dewMs": 19.72,
+      "dewMs": 20.66,
       "bloodName": "bsort",
-      "bloodMs": 14.06,
+      "bloodMs": 18.1,
       "ultraName": "ultrasort",
-      "ultraMs": 28352.61
+      "ultraMs": 27532.15,
+      "kujoName": null,
+      "kujoMs": null
     },
     {
       "tool": "du",
       "id": "tree_sb_1t",
       "rivalName": "du",
-      "rivalMs": 12.87,
+      "rivalMs": 16.8,
       "dewName": "dwdu",
-      "dewMs": 12.64,
+      "dewMs": 12.98,
       "bloodName": "bdu",
-      "bloodMs": 13.13,
+      "bloodMs": 14.05,
       "ultraName": null,
-      "ultraMs": null
+      "ultraMs": null,
+      "kujoName": "kujo-du",
+      "kujoMs": 14.27
     },
     {
       "tool": "du",
       "id": "tree_sk_1t",
       "rivalName": "du",
-      "rivalMs": 13.02,
+      "rivalMs": 14.24,
       "dewName": "dwdu",
-      "dewMs": 11.77,
+      "dewMs": 13.08,
       "bloodName": "bdu",
-      "bloodMs": 12.92,
+      "bloodMs": 12.76,
       "ultraName": null,
-      "ultraMs": null
+      "ultraMs": null,
+      "kujoName": "kujo-du",
+      "kujoMs": 15.14
     },
     {
       "tool": "du",
       "id": "tree_b_1t",
       "rivalName": "du",
-      "rivalMs": 12.97,
+      "rivalMs": 13.28,
       "dewName": "dwdu",
-      "dewMs": 11.75,
+      "dewMs": 12.73,
       "bloodName": "bdu",
-      "bloodMs": 13.08,
+      "bloodMs": 14.28,
       "ultraName": null,
-      "ultraMs": null
+      "ultraMs": null,
+      "kujoName": "kujo-du",
+      "kujoMs": 13.95
     },
     {
       "tool": "hash",
       "id": "sha256_log50m",
       "rivalName": "sha256sum",
-      "rivalMs": 27.78,
+      "rivalMs": 31.66,
       "dewName": "dwhash",
-      "dewMs": 142.77,
+      "dewMs": 141.05,
       "bloodName": "bhash",
-      "bloodMs": 24.4,
-      "ultraName": "ultrahash",
-      "ultraMs": 324.46
+      "bloodMs": 25.88,
+      "ultraName": "ultrashasum",
+      "ultraMs": 327.69,
+      "kujoName": null,
+      "kujoMs": null
     },
     {
       "tool": "hash",
       "id": "sha256_batch",
       "rivalName": "sha256sum",
-      "rivalMs": 59.46,
+      "rivalMs": 65,
       "dewName": "dwhash",
-      "dewMs": 321.94,
+      "dewMs": 319.42,
       "bloodName": "bhash",
-      "bloodMs": 53.33,
-      "ultraName": "ultrahash",
-      "ultraMs": 713.22
+      "bloodMs": 55.44,
+      "ultraName": "ultrashasum",
+      "ultraMs": 716.4,
+      "kujoName": null,
+      "kujoMs": null
     },
     {
       "tool": "hash",
@@ -13971,35 +15069,41 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "rivalName": null,
       "rivalMs": null,
       "dewName": "dwhash",
-      "dewMs": 45.27,
+      "dewMs": 49.25,
       "bloodName": "bhash",
-      "bloodMs": 14.14,
+      "bloodMs": 18.41,
       "ultraName": null,
-      "ultraMs": null
+      "ultraMs": null,
+      "kujoName": null,
+      "kujoMs": null
     },
     {
       "tool": "awk",
       "id": "tsv_sum",
       "rivalName": "gawk",
-      "rivalMs": 64.08,
+      "rivalMs": 66.1,
       "dewName": "dwawk",
-      "dewMs": 7.81,
+      "dewMs": 8.05,
       "bloodName": "bawk",
       "bloodMs": 18.83,
       "ultraName": "ultraawk",
-      "ultraMs": 81.32
+      "ultraMs": 82.73,
+      "kujoName": "kujo-awk",
+      "kujoMs": 25813.22
     },
     {
       "tool": "awk",
       "id": "csv_errors",
       "rivalName": "gawk",
-      "rivalMs": 86.95,
+      "rivalMs": 85.7,
       "dewName": "dwawk",
-      "dewMs": 5.92,
+      "dewMs": 5.94,
       "bloodName": "bawk",
-      "bloodMs": 31.28,
+      "bloodMs": 30.89,
       "ultraName": "ultraawk",
-      "ultraMs": 158.64
+      "ultraMs": 155.56,
+      "kujoName": "kujo-awk",
+      "kujoMs": 48133.35
     }
   ]
 };
