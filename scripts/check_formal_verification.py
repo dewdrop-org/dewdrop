@@ -394,6 +394,63 @@ fn run_case_forged_arith_noprem(atape: Words, err: Words) -> U32 {
     0u32
 }
 
+fn run_case_unary_bitcount_kcore(err: Words) -> U32 {
+    let t_clz: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_CLZ, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    // 1. Valid CLZ [0..32] for full U32 input.
+    let ft1: Array<U32> = [];
+    let pt1: Array<U32> = [];
+    let p0 = mk_fact(&ft1, PFACT_UINTERVAL, 7u32, 0u32, 0u32, U32_MAX);
+    let r0 = mk_fact(&ft1, PFACT_UINTERVAL, 14u32, 0u32, 0u32, 32u32);
+    push_step(&pt1, PF_ASSUME_PRE, p0, U32_MAX, U32_MAX);
+    push_step(&pt1, PF_ARITH_TRANSFER, r0, p0, U32_MAX);
+    push_step(&pt1, PF_DISCHARGE, 0u32, r0, U32_MAX);
+    if !proof_check_tape(&pt1, &ft1, 1u32, &t_clz, err) || err[0] != PCHK_OK { return 241u32; }
+    // 2. Forged CLZ [0..31] when input can be 0 MUST fail with PCHK_ERR_BAD_ARITH.
+    let ft2: Array<U32> = [];
+    let pt2: Array<U32> = [];
+    let p1 = mk_fact(&ft2, PFACT_UINTERVAL, 7u32, 0u32, 0u32, U32_MAX);
+    let r1 = mk_fact(&ft2, PFACT_UINTERVAL, 14u32, 0u32, 0u32, 31u32);
+    push_step(&pt2, PF_ASSUME_PRE, p1, U32_MAX, U32_MAX);
+    push_step(&pt2, PF_ARITH_TRANSFER, r1, p1, U32_MAX);
+    push_step(&pt2, PF_DISCHARGE, 0u32, r1, U32_MAX);
+    if proof_check_tape(&pt2, &ft2, 1u32, &t_clz, err) || err[0] != PCHK_ERR_BAD_ARITH { return 242u32; }
+    // 3. Valid CLZ [0..31] when input is [1..U32_MAX].
+    let ft3: Array<U32> = [];
+    let pt3: Array<U32> = [];
+    let p2 = mk_fact(&ft3, PFACT_UINTERVAL, 7u32, 0u32, 1u32, U32_MAX);
+    let r2 = mk_fact(&ft3, PFACT_UINTERVAL, 14u32, 0u32, 0u32, 31u32);
+    push_step(&pt3, PF_ASSUME_PRE, p2, U32_MAX, U32_MAX);
+    push_step(&pt3, PF_ARITH_TRANSFER, r2, p2, U32_MAX);
+    push_step(&pt3, PF_DISCHARGE, 0u32, r2, U32_MAX);
+    if !proof_check_tape(&pt3, &ft3, 1u32, &t_clz, err) || err[0] != PCHK_OK { return 243u32; }
+    // 4. Forged POPCNT [1..32] when input can be 0 MUST fail with PCHK_ERR_BAD_ARITH.
+    let t_pop: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_POPCNT, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let ft4: Array<U32> = [];
+    let pt4: Array<U32> = [];
+    let p3 = mk_fact(&ft4, PFACT_UINTERVAL, 7u32, 0u32, 0u32, U32_MAX);
+    let r3 = mk_fact(&ft4, PFACT_UINTERVAL, 14u32, 0u32, 1u32, 32u32);
+    push_step(&pt4, PF_ASSUME_PRE, p3, U32_MAX, U32_MAX);
+    push_step(&pt4, PF_ARITH_TRANSFER, r3, p3, U32_MAX);
+    push_step(&pt4, PF_DISCHARGE, 0u32, r3, U32_MAX);
+    if proof_check_tape(&pt4, &ft4, 1u32, &t_pop, err) || err[0] != PCHK_ERR_BAD_ARITH { return 244u32; }
+    // 5. Forged CTZ [0..31] when input can be 0 MUST fail with PCHK_ERR_BAD_ARITH.
+    let t_ctz: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_CTZ, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    if proof_check_tape(&pt2, &ft2, 1u32, &t_ctz, err) || err[0] != PCHK_ERR_BAD_ARITH { return 245u32; }
+    0u32
+}
+
 fn run_case_forged_arith_tight(atape: Words, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -3703,6 +3760,7 @@ export fn main() -> U32 {
     r = run_case_forged_weaken_rel_swap(&atape, &err); if r != 0 { return r; }
     r = run_case_forged_join_narrow(&atape, &err); if r != 0 { return r; }
     r = run_case_forged_arith_noprem(&atape, &err); if r != 0 { return r; }
+    r = run_case_unary_bitcount_kcore(&err); if r != 0 { return r; }
     r = run_case_forged_arith_tight(&atape, &err); if r != 0 { return r; }
     r = run_case_forged_arith_overflow(&atape, &err); if r != 0 { return r; }
     r = run_case_forged_induct_phase(&atape, &err); if r != 0 { return r; }
@@ -10250,6 +10308,487 @@ fn bad(buf: &Array<U32>, off: U32, stride: U32) -> U32 {
     print("  [ok] Wave 4 scratch { ... }, --warn-loop-alloc, and checked_math prover checks passed (600-iter reclaim + 3 escape rejects + checked_math wasm/x86_64 + spoof reject)")
 
 
+def check_prove_length_and_bitcount_regressions(compiler: Path, tmp: Path) -> None:
+    """Regressions for duplicate arr.length reads, relational param.length returns, and CLZ/CTZ/POPCNT bounds."""
+    pos_cases = [
+        (
+            "p1_prec_call",
+            """
+local fn get_end(tokens: &Array<U32>, idx: U32) -> U32 {
+    returns(r => r >= 0u32)
+    if idx < tokens.length { tokens[idx] } else { 0u32 }
+}
+pub fn f(input: &Array<U8>, tokens: &Array<U32>, s: U32, idx: U32) -> U32 {
+    let e = get_end(tokens, idx);
+    if s >= e || e > input.length { return 0u32; }
+    prove s < e && e <= input.length;
+    1u32
+}
+""",
+        ),
+        (
+            "p1_len_eq_and_sub_post_mut",
+            """
+pub fn f_eq(input: &Array<U8>, s: U32, e: U32) -> U32 {
+    let n = input.length;
+    if s >= e || e > n { return 0u32; }
+    prove n == input.length && s < e && e <= input.length;
+    input.push(0u8);
+    1u32
+}
+pub fn f_sub(input: &Array<U8>, e: U32) -> U32 {
+    let n = input.length;
+    if n == 0u32 || e >= n { return 0u32; }
+    let lim = n - 1u32;
+    prove lim < input.length;
+    input.push(0u8);
+    1u32
+}
+pub fn f_push_before_guard(input: &Array<U8>, s: U32, e: U32) -> U32 {
+    input.push(0u8);
+    if s >= e || e > input.length { return 0u32; }
+    let n2 = input.length;
+    prove s < e && e <= input.length && e <= n2;
+    1u32
+}
+pub fn f_push_between_le(input: &Array<U8>, s: U32, e: U32) -> U32 {
+    if s >= e || e > input.length { return 0u32; }
+    input.push(0u8);
+    prove s < e && e <= input.length;
+    1u32
+}
+""",
+        ),
+        (
+            "p2_rel_param_len",
+            """
+local fn eff_len(a: &Array<U32>) -> U32 {
+    returns(r => r <= a.length)
+    var n = a.length;
+    while n > 0u32 && a[n - 1u32] == 0u32 {
+        invariant n <= a.length
+        decreases n
+        n = n - 1u32;
+    }
+    n
+}
+local fn exact_len(a: &Array<U32>) -> U32 {
+    returns(r => r == a.length)
+    a.length
+}
+local fn last_idx(a: &Array<U32>) -> U32 {
+    requires a.length > 0u32
+    returns(r => r < a.length)
+    a.length - 1u32
+}
+pub fn caller_basic(b: &Array<U32>) -> Unit {
+    let nb = eff_len(b);
+    prove nb <= b.length;
+}
+pub fn caller_bitlen(b: &Array<U32>) -> U32 {
+    let nb = eff_len(b);
+    if nb == 0u32 { return 0u32; }
+    prove nb >= 1u32 && nb - 1u32 < b.length;
+    b[nb - 1u32]
+}
+pub fn caller_loop(b: &Array<U32>) -> U32 {
+    let nb = eff_len(b);
+    var s = 0u32;
+    var i = 0u32;
+    while i < nb {
+        invariant i <= nb
+        decreases nb - i
+        prove i < b.length;
+        s = s + b[i];
+        i = i + 1u32;
+    }
+    s
+}
+pub fn caller_push_preserves_le(b: &Array<U32>) -> Unit {
+    let nb = eff_len(b);
+    b.push(42u32);
+    prove nb <= b.length;
+}
+pub fn caller_exact(b: &Array<U32>) -> Unit {
+    let nb = exact_len(b);
+    prove nb == b.length;
+}
+pub fn caller_lt(b: &Array<U32>) -> U32 {
+    if b.length == 0u32 { return 0u32; }
+    let idx = last_idx(b);
+    prove idx < b.length;
+    b[idx]
+}
+""",
+        ),
+        (
+            "p3_bitcount_all6",
+            """
+pub fn popcnt32(x: U32) -> U32 {
+    returns(r => r <= 32u32)
+    var v = x - ((x >> 1u32) & 0x5555_5555u32);
+    v = (v & 0x3333_3333u32) + ((v >> 2u32) & 0x3333_3333u32);
+    v = (v + (v >> 4u32)) & 0x0F0F_0F0Fu32;
+    (v * 0x0101_0101u32) >> 24u32
+}
+pub fn popcnt32_nz(x: U32) -> U32 {
+    requires x != 0u32
+    returns(r => r >= 1u32 && r <= 32u32)
+    var v = x - ((x >> 1u32) & 0x5555_5555u32);
+    v = (v & 0x3333_3333u32) + ((v >> 2u32) & 0x3333_3333u32);
+    v = (v + (v >> 4u32)) & 0x0F0F_0F0Fu32;
+    (v * 0x0101_0101u32) >> 24u32
+}
+pub fn clz32(x: U32) -> U32 {
+    returns(r => r <= 32u32)
+    var v = x;
+    v = v | (v >> 1u32);
+    v = v | (v >> 2u32);
+    v = v | (v >> 4u32);
+    v = v | (v >> 8u32);
+    v = v | (v >> 16u32);
+    let inv = v ^ 0xFFFF_FFFFu32;
+    var p = inv - ((inv >> 1u32) & 0x5555_5555u32);
+    p = (p & 0x3333_3333u32) + ((p >> 2u32) & 0x3333_3333u32);
+    p = (p + (p >> 4u32)) & 0x0F0F_0F0Fu32;
+    (p * 0x0101_0101u32) >> 24u32
+}
+pub fn clz32_nz(x: U32) -> U32 {
+    requires x != 0u32
+    returns(r => r <= 31u32)
+    var v = x;
+    v = v | (v >> 1u32);
+    v = v | (v >> 2u32);
+    v = v | (v >> 4u32);
+    v = v | (v >> 8u32);
+    v = v | (v >> 16u32);
+    let inv = v ^ 0xFFFF_FFFFu32;
+    var p = inv - ((inv >> 1u32) & 0x5555_5555u32);
+    p = (p & 0x3333_3333u32) + ((p >> 2u32) & 0x3333_3333u32);
+    p = (p + (p >> 4u32)) & 0x0F0F_0F0Fu32;
+    (p * 0x0101_0101u32) >> 24u32
+}
+pub fn ctz32(x: U32) -> U32 {
+    returns(r => r <= 32u32)
+    let low = (x & (0u32 - x)) - 1u32;
+    var p = low - ((low >> 1u32) & 0x5555_5555u32);
+    p = (p & 0x3333_3333u32) + ((p >> 2u32) & 0x3333_3333u32);
+    p = (p + (p >> 4u32)) & 0x0F0F_0F0Fu32;
+    (p * 0x0101_0101u32) >> 24u32
+}
+pub fn ctz32_nz(x: U32) -> U32 {
+    requires x != 0u32
+    returns(r => r <= 31u32)
+    let low = (x & (0u32 - x)) - 1u32;
+    var p = low - ((low >> 1u32) & 0x5555_5555u32);
+    p = (p & 0x3333_3333u32) + ((p >> 2u32) & 0x3333_3333u32);
+    p = (p + (p >> 4u32)) & 0x0F0F_0F0Fu32;
+    (p * 0x0101_0101u32) >> 24u32
+}
+pub fn popcnt64(x: U64) -> U64 {
+    returns(r => r <= 64u64)
+    var v = x - ((x >> 1u64) & 0x5555_5555_5555_5555u64);
+    v = (v & 0x3333_3333_3333_3333u64) + ((v >> 2u64) & 0x3333_3333_3333_3333u64);
+    v = (v + (v >> 4u64)) & 0x0F0F_0F0F_0F0F_0F0Fu64;
+    (v * 0x0101_0101_0101_0101u64) >> 56u64
+}
+pub fn popcnt64_nz(x: U64) -> U64 {
+    requires x != 0u64
+    returns(r => r >= 1u64 && r <= 64u64)
+    var v = x - ((x >> 1u64) & 0x5555_5555_5555_5555u64);
+    v = (v & 0x3333_3333_3333_3333u64) + ((v >> 2u64) & 0x3333_3333_3333_3333u64);
+    v = (v + (v >> 4u64)) & 0x0F0F_0F0F_0F0F_0F0Fu64;
+    (v * 0x0101_0101_0101_0101u64) >> 56u64
+}
+pub fn clz64(x: U64) -> U64 {
+    returns(r => r <= 64u64)
+    var v = x;
+    v = v | (v >> 1u64);
+    v = v | (v >> 2u64);
+    v = v | (v >> 4u64);
+    v = v | (v >> 8u64);
+    v = v | (v >> 16u64);
+    v = v | (v >> 32u64);
+    let inv = v ^ 0xFFFF_FFFF_FFFF_FFFFu64;
+    var p = inv - ((inv >> 1u64) & 0x5555_5555_5555_5555u64);
+    p = (p & 0x3333_3333_3333_3333u64) + ((p >> 2u64) & 0x3333_3333_3333_3333u64);
+    p = (p + (p >> 4u64)) & 0x0F0F_0F0F_0F0F_0F0Fu64;
+    (p * 0x0101_0101_0101_0101u64) >> 56u64
+}
+pub fn clz64_nz(x: U64) -> U64 {
+    requires x != 0u64
+    returns(r => r <= 63u64)
+    var v = x;
+    v = v | (v >> 1u64);
+    v = v | (v >> 2u64);
+    v = v | (v >> 4u64);
+    v = v | (v >> 8u64);
+    v = v | (v >> 16u64);
+    v = v | (v >> 32u64);
+    let inv = v ^ 0xFFFF_FFFF_FFFF_FFFFu64;
+    var p = inv - ((inv >> 1u64) & 0x5555_5555_5555_5555u64);
+    p = (p & 0x3333_3333_3333_3333u64) + ((p >> 2u64) & 0x3333_3333_3333_3333u64);
+    p = (p + (p >> 4u64)) & 0x0F0F_0F0F_0F0F_0F0Fu64;
+    (p * 0x0101_0101_0101_0101u64) >> 56u64
+}
+pub fn ctz64(x: U64) -> U64 {
+    returns(r => r <= 64u64)
+    let low = (x & (0u64 - x)) - 1u64;
+    var p = low - ((low >> 1u64) & 0x5555_5555_5555_5555u64);
+    p = (p & 0x3333_3333_3333_3333u64) + ((p >> 2u64) & 0x3333_3333_3333_3333u64);
+    p = (p + (p >> 4u64)) & 0x0F0F_0F0F_0F0F_0F0Fu64;
+    (p * 0x0101_0101_0101_0101u64) >> 56u64
+}
+pub fn ctz64_nz(x: U64) -> U64 {
+    requires x != 0u64
+    returns(r => r <= 63u64)
+    let low = (x & (0u64 - x)) - 1u64;
+    var p = low - ((low >> 1u64) & 0x5555_5555_5555_5555u64);
+    p = (p & 0x3333_3333_3333_3333u64) + ((p >> 2u64) & 0x3333_3333_3333_3333u64);
+    p = (p + (p >> 4u64)) & 0x0F0F_0F0F_0F0F_0F0Fu64;
+    (p * 0x0101_0101_0101_0101u64) >> 56u64
+}
+""",
+        ),
+    ]
+    for name, src in pos_cases:
+        p = tmp / f"plb_pos_{name}.dew"
+        p.write_text(src)
+        for tgt_flags in ([], ["--target=x86_64"]):
+            r = run([str(compiler)] + tgt_flags + ["--prove-only", "--prove-strict", str(p)], check=False)
+            if r.returncode != 0:
+                raise RuntimeError(
+                    f"Positive regression `{name}` ({tgt_flags}) failed with rc={r.returncode}:\n{r.stderr}"
+                )
+
+    neg_cases = [
+        (
+            "p1_trunc_between",
+            """
+pub fn f(input: &Array<U8>, s: U32, e: U32) -> U32 {
+    if s >= e || e > input.length { return 0u32; }
+    input.truncate(0u32);
+    prove s < e && e <= input.length;
+    1u32
+}
+""",
+        ),
+        (
+            "p1_push_between_eq",
+            """
+pub fn f(input: &Array<U8>) -> U32 {
+    let n = input.length;
+    input.push(1u8);
+    prove n == input.length;
+    1u32
+}
+""",
+        ),
+        (
+            "p1_helper_mut_between",
+            """
+local fn shrinker(xs: &Array<U8>) -> Unit {
+    xs.truncate(0u32);
+    let n = xs.length;
+    prove n == n;
+}
+pub fn f(input: &Array<U8>, s: U32, e: U32) -> U32 {
+    if s >= e || e > input.length { return 0u32; }
+    shrinker(input);
+    prove s < e && e <= input.length;
+    1u32
+}
+""",
+        ),
+        (
+            "p1_alias_trunc_between",
+            """
+pub fn f(input: &Array<U8>, alias: &Array<U8>, s: U32, e: U32) -> U32 {
+    if s >= e || e > input.length { return 0u32; }
+    alias.truncate(0u32);
+    prove s < e && e <= input.length;
+    1u32
+}
+""",
+        ),
+        (
+            "p1_loop_backedge_trunc",
+            """
+pub fn f(input: &Array<U8>, e: U32, k: U32) -> U32 {
+    if e > input.length { return 0u32; }
+    var i = 0u32;
+    while i < k {
+        invariant i <= k
+        decreases k - i
+        prove e <= input.length;
+        input.truncate(0u32);
+        i = i + 1u32;
+    }
+    1u32
+}
+""",
+        ),
+        (
+            "p2_trunc_after_call",
+            """
+local fn eff_len(a: &Array<U32>) -> U32 {
+    returns(r => r <= a.length)
+    a.length
+}
+pub fn caller_bad(b: &Array<U32>) -> Unit {
+    let nb = eff_len(b);
+    b.truncate(0u32);
+    prove nb <= b.length;
+}
+""",
+        ),
+        (
+            "p2_push_after_eq_call",
+            """
+local fn exact_len(a: &Array<U32>) -> U32 {
+    returns(r => r == a.length)
+    a.length
+}
+pub fn caller_bad(b: &Array<U32>) -> Unit {
+    let nb = exact_len(b);
+    b.push(1u32);
+    prove nb == b.length;
+}
+""",
+        ),
+        (
+            "p2_pre_call_len_grow",
+            """
+local fn grow_and_len(a: &Array<U32>) -> U32 {
+    returns(r => r <= a.length)
+    a.push(1u32);
+    a.length
+}
+pub fn caller_bad(b: &Array<U32>) -> Unit {
+    let old_n = b.length;
+    let nb = grow_and_len(b);
+    prove nb <= old_n;
+}
+""",
+        ),
+        (
+            "p2_helper_mut_after_call",
+            """
+local fn eff_len(a: &Array<U32>) -> U32 {
+    returns(r => r <= a.length)
+    a.length
+}
+local fn shrink(x: &Array<U32>) -> Unit {
+    x.truncate(0u32);
+    let n = x.length;
+    prove n == n;
+}
+pub fn caller_bad(b: &Array<U32>) -> Unit {
+    let nb = eff_len(b);
+    shrink(b);
+    prove nb <= b.length;
+}
+""",
+        ),
+        (
+            "p2_loop_backedge_trunc_after_call",
+            """
+local fn eff_len(a: &Array<U32>) -> U32 {
+    returns(r => r <= a.length)
+    a.length
+}
+pub fn caller_bad(b: &Array<U32>, k: U32) -> Unit {
+    let nb = eff_len(b);
+    var i = 0u32;
+    while i < k {
+        invariant i <= k
+        decreases k - i
+        prove nb <= b.length;
+        b.truncate(0u32);
+        i = i + 1u32;
+    }
+}
+""",
+        ),
+        (
+            "p3_clz32_too_tight",
+            """
+pub fn clz32_bad(x: U32) -> U32 {
+    returns(r => r <= 31u32)
+    var v = x;
+    v = v | (v >> 1u32);
+    v = v | (v >> 2u32);
+    v = v | (v >> 4u32);
+    v = v | (v >> 8u32);
+    v = v | (v >> 16u32);
+    let inv = v ^ 0xFFFF_FFFFu32;
+    var p = inv - ((inv >> 1u32) & 0x5555_5555u32);
+    p = (p & 0x3333_3333u32) + ((p >> 2u32) & 0x3333_3333u32);
+    p = (p + (p >> 4u32)) & 0x0F0F_0F0Fu32;
+    (p * 0x0101_0101u32) >> 24u32
+}
+""",
+        ),
+        (
+            "p3_clz64_too_tight",
+            """
+pub fn clz64_bad(x: U64) -> U64 {
+    returns(r => r <= 63u64)
+    var v = x;
+    v = v | (v >> 1u64);
+    v = v | (v >> 2u64);
+    v = v | (v >> 4u64);
+    v = v | (v >> 8u64);
+    v = v | (v >> 16u64);
+    v = v | (v >> 32u64);
+    let inv = v ^ 0xFFFF_FFFF_FFFF_FFFFu64;
+    var p = inv - ((inv >> 1u64) & 0x5555_5555_5555_5555u64);
+    p = (p & 0x3333_3333_3333_3333u64) + ((p >> 2u64) & 0x3333_3333_3333_3333u64);
+    p = (p + (p >> 4u64)) & 0x0F0F_0F0F_0F0F_0F0Fu64;
+    (p * 0x0101_0101_0101_0101u64) >> 56u64
+}
+""",
+        ),
+        (
+            "p3_popcnt32_too_tight",
+            """
+pub fn popcnt32_bad(x: U32) -> U32 {
+    returns(r => r >= 1u32)
+    var v = x - ((x >> 1u32) & 0x5555_5555u32);
+    v = (v & 0x3333_3333u32) + ((v >> 2u32) & 0x3333_3333u32);
+    v = (v + (v >> 4u32)) & 0x0F0F_0F0Fu32;
+    (v * 0x0101_0101u32) >> 24u32
+}
+""",
+        ),
+        (
+            "p3_ctz64_too_tight",
+            """
+pub fn ctz64_bad(x: U64) -> U64 {
+    returns(r => r <= 63u64)
+    let low = (x & (0u64 - x)) - 1u64;
+    var p = low - ((low >> 1u64) & 0x5555_5555_5555_5555u64);
+    p = (p & 0x3333_3333_3333_3333u64) + ((p >> 2u64) & 0x3333_3333_3333_3333u64);
+    p = (p + (p >> 4u64)) & 0x0F0F_0F0F_0F0F_0F0Fu64;
+    (p * 0x0101_0101_0101_0101u64) >> 56u64
+}
+""",
+        ),
+    ]
+    for name, src in neg_cases:
+        p = tmp / f"plb_neg_{name}.dew"
+        p.write_text(src)
+        r = run([str(compiler), "--prove-only", "--prove-strict", str(p)], check=False)
+        if r.returncode != 4 or ("[UNDECIDED]" not in r.stderr and "[REFUTED]" not in r.stderr):
+            raise RuntimeError(
+                f"Adversarial negative `{name}` must fail closed with exit 4, got rc={r.returncode}:\n{r.stderr}"
+            )
+    print(
+        f"  [ok] arr.length, relational param.length returns, and CLZ/CTZ/POPCNT regressions passed "
+        f"({len(pos_cases)} positive x2 targets + {len(neg_cases)} adversarial fail-closed negatives)"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
@@ -10291,6 +10830,7 @@ def main() -> int:
             check_prover_regressions(compiler, dew_cli, tmp)
             check_wave3_prover_ergonomics(compiler, dew_cli, tmp)
             check_wave4_scratch_and_checked_math(compiler, dew_cli, tmp)
+            check_prove_length_and_bitcount_regressions(compiler, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)
             check_runtime_prove(compiler, tmp)
