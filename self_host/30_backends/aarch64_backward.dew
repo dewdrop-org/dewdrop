@@ -2053,6 +2053,7 @@ fn a64_bw_can_simple_call(tape: Words, row: U32, module: Words, code: Words) -> 
     let is_vl = arm_volatile_leaf(code);
     if is_vl { return false; }
     let callee = tape[row + 1];
+    if native_call_has_results(tape, row) { return false; }
     let is_var = is_variadic_fn(module, callee);
     if is_var { return false; }
     if module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN { return false; }
@@ -2544,12 +2545,26 @@ fn a64_bw_phase1_plan_rows(env: A64BwEnv, tbl: A64BwTables, pre: A64BwPre) -> Un
         if op == OP_RETURN {
             let rv = unalias(tape, tape[fwd_row + 1]);
             bw_rows[rb + A64_BW_F_PLAN] = A64_BW_PLAN_NORMAL;
-            if rv != 0 {
+            if tape[fwd_row + 2] != 0 {
+                if rv != 0 { a64_bw_mark_val_escapes(tape, rv, bw_rows); }
+                var rlink = tape[fwd_row + 2];
+                while rlink != 0 {
+                    a64_bw_mark_val_escapes(tape, unalias(tape, tape[rlink + 1]), bw_rows);
+                    rlink = tape[rlink + 2];
+                }
+            } else if rv != 0 {
                 a64_bw_touch_row_use(tape, rv, cur_seg, bw_rows);
                 let r0 = a64_bw_record_read_belady(code, tape, rv, u32_pair(cur_seg, ri), h_stamp);
                 a64_bw_record_belady_slot(bw_uses, ri, 0, r0);
                 if (r0 & 1) != 0 { bw_rows[rb + A64_BW_F_KEEP] = A64_BW_KEEP_L; }
             }
+            cur_seg = cur_seg + 1;
+            fwd_row = fwd_row + 7;
+            continue;
+        }
+        if op == OP_CALL_RESULT {
+            bw_rows[rb + A64_BW_F_PLAN] = A64_BW_PLAN_NORMAL;
+            bw_rows[rb + A64_BW_F_ESCAPES] = A64_BW_ESC_HARD;
             cur_seg = cur_seg + 1;
             fwd_row = fwd_row + 7;
             continue;
@@ -6361,8 +6376,44 @@ fn a64_bw_phase2_emit_row(em: A64BwEmit, env: A64BwEnv, tbl: A64BwTables, pre: A
     }
 
     if op == OP_RETURN {
+        if tape[brow + 2] != 0 {
+            a64_bw_flush_all(em.bcode, em.aux_ins, st, em.spilled);
+            native_bw_mark_val_spilled(em.bcode, tape, em.spilled, tape[brow + 1]);
+            var rlink_sp = tape[brow + 2];
+            while rlink_sp != 0 {
+                native_bw_mark_val_spilled(em.bcode, tape, em.spilled, tape[rlink_sp + 1]);
+                rlink_sp = tape[rlink_sp + 2];
+            }
+            a64_bw_reset_ins(ins, em.bcode[1]);
+            let _ = reset_words(ins_fix, 0);
+            let g0 = em.guard_exits.length;
+            if inline_recur {
+                if recur_fast { arm_emit_inline_recur_leave_fast(ins, ins_fix, flags); }
+                else { arm_emit_inline_recur_leave(ins, ins_fix, flags, em.guard_exits); }
+            }
+            let ep_nodbg = u32_pair(u32_low(epilogue_restore), u32_high(epilogue_restore) | U32_SIGN_BIT);
+            let _ = native_epilogue_multi(ins, tape, brow, ins_fix, flags, ep_nodbg);
+            let count_mr = (u32_high(epilogue_restore) >> 2) & 15u32;
+            let win_stk_mr = if !arm_win(em.bcode) { 0u32 } else { ((u32_high(epilogue_restore) & U32_LOW31_MASK) >> 6) << 4 };
+            let rlen = a64_bw_return_len(ins, count_mr, win_stk_mr);
+            let ret_off = if ins[0] >= rlen { ins[0] - rlen } else { 0u32 };
+            let f0 = env.fixups.length;
+            let r1 = a64_bw_commit_chunk(em.bcode, ins, ins_fix, env.fixups);
+            var gi = g0;
+            while gi < em.guard_exits.length { em.guard_exits[gi] = r1 - em.guard_exits[gi]; gi = gi + 2; }
+            if check_clobbers && env.fixups.length != f0 {
+                native_clobber_record_calls(em.clobber_calls, env.fixups, f0, u32_pair(brow, 1), foreign_calls);
+            }
+            if debugging { em.dbg_ev.push(A64_DBG_RETURN); em.dbg_ev.push(0); em.dbg_ev.push(r1 - ret_off); }
+            return;
+        }
         let ret_rev = a64_bw_emit_epilogue(em, env, tape[brow + 1], bw_rows[rb + A64_BW_F_KEEP], epilogue_restore);
         if debugging { em.dbg_ev.push(A64_DBG_RETURN); em.dbg_ev.push(0); em.dbg_ev.push(ret_rev); }
+        return;
+    }
+
+    if op == OP_CALL_RESULT {
+        a64_bw_flush_all(em.bcode, em.aux_ins, st, em.spilled);
         return;
     }
 
@@ -6431,7 +6482,7 @@ fn a64_bw_phase2_emit_row(em: A64BwEmit, env: A64BwEnv, tbl: A64BwTables, pre: A
         var is_vleaf_call = false;
         if !handled {
             let cwc_save = env.plan[A64_NPLAN_CWC_SAVE];
-            if op == OP_CALL && arm_volatile_leaf(ins) && module[tape[brow + 1] + MOD_FN_KIND] != MOD_KIND_EXTERN &&
+            if op == OP_CALL && arm_volatile_leaf(ins) && !native_call_has_results(tape, brow) && module[tape[brow + 1] + MOD_FN_KIND] != MOD_KIND_EXTERN &&
                 !is_variadic_fn(module, tape[brow + 1]) &&
                 (module[tape[brow + 1] + MOD_FN_EFFECTS] & MOD_EFFECT_NORETURN) == 0 {
                 is_vleaf_call = true;
@@ -6526,7 +6577,9 @@ fn a64_bw_phase2_emit_row(em: A64BwEmit, env: A64BwEnv, tbl: A64BwTables, pre: A
         a64_bw_reset_ins(ins, em.bcode[1]);
         let _ = reset_words(ins_fix, 0);
         emit_native_effect_op(ins, tape, brow, ins_fix, module, env.alloca_homes);
-        if tape[brow + 3] != 0 && tape[brow + 6] != TY_UNIT {
+        if op == OP_CALL_INDIRECT && native_call_has_results(tape, brow) {
+            native_unpack_call_results(ins, tape, brow);
+        } else if tape[brow + 3] != 0 && tape[brow + 6] != TY_UNIT {
             let rty = repr_type(module, tape[brow + 6]);
             let dhome = tape[brow + 5];
             if dhome != 0 {

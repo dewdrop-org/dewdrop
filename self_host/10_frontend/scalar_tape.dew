@@ -2397,7 +2397,8 @@ fn native_fp_effect(tape: Words, row: U32, op: U32, target: U32) -> Bool {
 }
 
 fn is_instruction(op: U32) -> Bool {
-    returns(r => (op < OP_SCALAR_BIN_FIRST || op >= OP_PROOF_FIRST || r) && (!r || op < OP_PROOF_FIRST))
+    returns(r => (op < OP_SCALAR_BIN_FIRST || op >= OP_PROOF_FIRST || r) && (!r || op < OP_PROOF_FIRST || op == OP_CALL_RESULT))
+    if op == OP_CALL_RESULT { return true; }
     if op >= OP_PROOF_FIRST { return false; }
     if op >= OP_SCALAR_BIN_FIRST { return true; }
     ((IS_INSTRUCTION_LOW_MASK >> u32_pair(op, 0)) & 1) != 0
@@ -3682,6 +3683,26 @@ fn prune_dead_values_with_proof(tape: Words, result: U32, target: U32, module: W
         var in3 = 0u32;
         if op == OP_PARAM || op == OP_PARAM_U8 {
             parameters = parameters | (1u32 << tape[row + 1]);
+        } else if op == OP_RETURN {
+            in1 = tape[row + 1];
+            var rarg = tape[row + 2];
+            while rarg != 0 {
+                marks[row_index(rarg)] = 1;
+                let av = tape[rarg + 1];
+                if av > 1 {
+                    let aop = tape[av];
+                    let ar = if aop == OP_ALIAS || aop == OP_BOOL_PROOF || aop == OP_CALL {
+                        unalias(tape, av)
+                    } else { av };
+                    if ar > 1 {
+                        let aidx = row_index(ar);
+                        if marks[aidx] == 0 { marks[aidx] = 1; pending.push(ar); }
+                    }
+                }
+                rarg = tape[rarg + 2];
+            }
+        } else if op == OP_CALL_RESULT {
+            in1 = tape[row + 1];
         } else if op == OP_CALL || op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_arg_link_op(op) || op == OP_VEC_SELECT {
             var argument = tape[row + 2];
             while argument != 0 {
@@ -3779,7 +3800,7 @@ fn prune_dead_values_with_proof(tape: Words, result: U32, target: U32, module: W
                 op == OP_BYTES_LOAD8 || op == OP_BYTES_IS_NULL || op == OP_DEFERRED_LOAD ||
                 op == OP_DEFERRED_SLICE || op == OP_U32_LOW || op == OP_U32_HIGH || op == OP_U32_PAIR ||
                 op == OP_OBJECT_LOAD || op == OP_U8_SHR_IMM || op == OP_OBJECT_SLICE ||
-                op == OP_U32_FROM_U8 || op == OP_REBRAND || op == OP_VEC_SELECT ||
+                op == OP_U32_FROM_U8 || op == OP_REBRAND || op == OP_VEC_SELECT || op == OP_CALL_RESULT ||
                 (native_effect_op(op) && !native_effect_pinned(tape, row, op)) {
                 if op == OP_DEFERRED_SLICE && (tape[row + 2] >> 18) != 0 && row + TAPE_STRIDE < end &&
                     tape[row + TAPE_STRIDE] == OP_PLANNER_BARRIER {
@@ -5457,7 +5478,7 @@ fn native_forward_consumer(tape: Words, pair: U64, bounds: U64, target: U32, mod
     }
     if cop == OP_VEC_SPLAT { return tape[consumer + 1] == row; }
     if cop == OP_VEC_REPLACE { return tape[consumer + 2] == row; }
-    if cop == 25 { return no_epilogue_calls && tape[consumer + 1] == row; }
+    if cop == 25 { return no_epilogue_calls && tape[consumer + 2] == 0 && tape[consumer + 1] == row; }
     if cop == 22 { return tape[consumer + 1] == row; }
     if cop == OP_SELECT { return tape[consumer + 1] == row && !vector_type(tape[consumer + 6]); }
     if cop == 30 || cop == 32 || (cop >= 40 && cop <= 42) { return tape[consumer + 1] == row; }
@@ -6097,6 +6118,15 @@ fn x86_compute_obj_escapes(tape: Words, result_node: U32, esc: Words, sroa_mode:
             let v1 = unalias(tape, tape[row + 1]);
             let i1 = row_index(v1);
             if i1 < n_rows { esc[i1] = 1; }
+            if op == OP_RETURN {
+                var rarg = tape[row + 2];
+                while rarg != 0 {
+                    let rav = unalias(tape, tape[rarg + 1]);
+                    let ravi = row_index(rav);
+                    if ravi < n_rows { esc[ravi] = 1; }
+                    rarg = tape[rarg + 2];
+                }
+            }
             if binary_instruction(op) || op == OP_MATCH_TABLE || op == OP_OBJECT_REGION || op == OP_OBJECT_REPLACE {
                 let v2 = unalias(tape, tape[row + 2]);
                 let i2 = row_index(v2);
@@ -6174,9 +6204,401 @@ fn x86_elim_dead_struct_stores_with_esc(tape: Words, result_node: U32, esc: Word
     any_changed
 }
 
+fn sroa_mret_edge_check(
+    tape: Words,
+    edge_row: U32,
+    phi_row: U32,
+    slot_info: Words,
+    out_meta: Words,
+    out_dead: Words
+) -> Bool {
+    // `slot_info` has 3*k entries: [kind(1=word,2=pair), off, slot_ty].
+    // `out_meta` receives: [src_alloc, mv_row, max_src, need_const, need_tail, s0..s3, op0..op3].
+    let end = tape.length;
+    let k = slot_info.length / 3u32;
+    if k < 2u32 || k > 4u32 || edge_row < TAPE_FIRST_ROW || edge_row >= end || end - edge_row < TAPE_STRIDE {
+        return false;
+    }
+    let _ = reset_words(out_meta, 0u32);
+    let _ = reset_words(out_dead, 0u32);
+    // Find the single live OP_EDGE_MOVE on this edge; must target phi_row and nothing else.
+    let mv = tape[edge_row + 3];
+    if mv < TAPE_FIRST_ROW || mv >= end || end - mv < TAPE_STRIDE || tape[mv] != OP_EDGE_MOVE { return false; }
+    if tape[mv + 2] != 0u32 || tape[mv + 6] != phi_row { return false; }
+    let src_alloc = unalias(tape, tape[mv + 1]);
+    if src_alloc < TAPE_FIRST_ROW || src_alloc >= edge_row || edge_row - src_alloc < TAPE_STRIDE || end - src_alloc < TAPE_STRIDE { return false; }
+    if tape[src_alloc] != OP_OBJECT_ALLOC || (tape[src_alloc + 1] & 512u32) != 0u32 { return false; }
+    let words = tape[src_alloc + 1] & 511u32;
+    if words == 0u32 || words > 8u32 { return false; }
+
+    // Verify src_alloc is in the same block as edge_row, has no loads, and collect its stores.
+    let wvals: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    var wmask = 0u32;
+    out_dead.push(src_alloc);
+    var scan = src_alloc + TAPE_STRIDE;
+    while scan <= edge_row && edge_row - scan >= TAPE_STRIDE && end - scan >= TAPE_STRIDE {
+        invariant scan <= edge_row
+        decreases edge_row - scan
+        let sop = tape[scan];
+        if sop == OP_BLOCK || sop == OP_BRANCH || sop == OP_EDGE || sop == OP_RETURN { return false; }
+        if sop == OP_OBJECT_STORE {
+            if unalias(tape, tape[scan + 1]) == src_alloc {
+                let off = tape[scan + 6];
+                if off >= words { return false; }
+                let sv = unalias(tape, tape[scan + 2]);
+                if sv < TAPE_FIRST_ROW || sv >= scan || end - sv < TAPE_STRIDE { return false; }
+                let sv_ty = tape[sv + 6];
+                if vector_type(sv_ty) { return false; }
+                if is_wide(sv_ty) {
+                    if off + 1u32 >= words { return false; }
+                    wvals[off] = sv;
+                    wvals[off + 1u32] = 0u32;
+                    wmask = wmask | (3u32 << off);
+                } else {
+                    wvals[off] = sv;
+                    wmask = wmask | (1u32 << off);
+                }
+                out_dead.push(scan);
+            }
+        }
+        scan = scan + TAPE_STRIDE;
+    }
+    out_dead.push(edge_row);
+
+    // Ensure src_alloc never escapes anywhere else in tape (only its stores in [src_alloc, edge_row) and mv).
+    var check = TAPE_FIRST_ROW;
+    while end - check >= TAPE_STRIDE {
+        invariant check <= end
+        decreases end - check
+        let cop = tape[check];
+        if check != src_alloc && check != mv && cop != OP_TOMBSTONE && cop != OP_DEBUG {
+            if cop == OP_OBJECT_STORE && check > src_alloc && check < edge_row && unalias(tape, tape[check + 1]) == src_alloc {
+                if unalias(tape, tape[check + 2]) == src_alloc { return false; }
+            } else if !(cop == OP_EDGE && check == edge_row) {
+                let lmask = norm_link_mask(tape, check, cop, false);
+                if (lmask & 2u32) != 0u32 && tape[check + 1] >= TAPE_FIRST_ROW && unalias(tape, tape[check + 1]) == src_alloc { return false; }
+                if (lmask & 4u32) != 0u32 && tape[check + 2] >= TAPE_FIRST_ROW && unalias(tape, tape[check + 2]) == src_alloc { return false; }
+                if (lmask & 64u32) != 0u32 && tape[check + 6] >= TAPE_FIRST_ROW && unalias(tape, tape[check + 6]) == src_alloc { return false; }
+            }
+        }
+        check = check + TAPE_STRIDE;
+    }
+
+    // Resolve each return slot value and conversion opcode (0=direct, 1=const0, OP_REBRAND/OP_F*_REINTERPRET_*).
+    let svals: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let sops: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    var max_src = 0u32;
+    var need_const = 0u32;
+    var need_conv = 0u32;
+    var si = 0u32;
+    while si < k {
+        invariant si <= k
+        decreases k - si
+        let kind = slot_info[si * 3u32];
+        let off = slot_info[si * 3u32 + 1u32];
+        let sty = slot_info[si * 3u32 + 2u32];
+        if kind == 1u32 {
+            if off >= words { return false; }
+            if (wmask & (1u32 << off)) == 0u32 {
+                sops[si] = 1u32;
+                need_const = need_const + 1u32;
+            } else {
+                let sv = wvals[off];
+                if sv == 0u32 || is_wide(tape[sv + 6]) { return false; }
+                svals[si] = sv;
+                if sv > max_src { max_src = sv; }
+                let sv_ty = tape[sv + 6];
+                if sv_ty != sty {
+                    if float_type(sty) && !float_type(sv_ty) { sops[si] = OP_F32_REINTERPRET_I32; }
+                    else if !float_type(sty) && float_type(sv_ty) { sops[si] = OP_I32_REINTERPRET_F32; }
+                    else { sops[si] = OP_REBRAND; }
+                    need_conv = need_conv + 1u32;
+                }
+            }
+        } else {
+            if off + 1u32 >= words { return false; }
+            let bits = (wmask >> off) & 3u32;
+            if bits == 0u32 {
+                sops[si] = 1u32;
+                need_const = need_const + 1u32;
+            } else {
+                var orig = 0u32;
+                let w0 = wvals[off];
+                let w1 = wvals[off + 1u32];
+                if w0 != 0u32 && is_wide(tape[w0 + 6]) {
+                    orig = w0;
+                } else if w0 != 0u32 && w1 != 0u32 &&
+                    tape[w0] == OP_U32_LOW && tape[w1] == OP_U32_HIGH &&
+                    unalias(tape, tape[w0 + 1]) == unalias(tape, tape[w1 + 1]) {
+                    orig = unalias(tape, tape[w0 + 1]);
+                } else {
+                    return false;
+                }
+                if orig < TAPE_FIRST_ROW || orig >= edge_row || end - orig < TAPE_STRIDE || !is_wide(tape[orig + 6]) {
+                    return false;
+                }
+                svals[si] = orig;
+                if orig > max_src { max_src = orig; }
+                let oty = tape[orig + 6];
+                if oty != sty {
+                    if float_type(sty) && !float_type(oty) { sops[si] = OP_F64_REINTERPRET_I64; }
+                    else if !float_type(sty) && float_type(oty) { sops[si] = OP_I64_REINTERPRET_F64; }
+                    else { sops[si] = OP_REBRAND; }
+                    need_conv = need_conv + 1u32;
+                }
+            }
+        }
+        si = si + 1u32;
+    }
+
+    // Check slot capacity: `need_tail` slots strictly after `max_src`, and total >= need_const + need_tail.
+    let need_tail = need_conv + k; // (k - 1) OP_ARG_LINK + 1 OP_RETURN + need_conv
+    let dlen = out_dead.length;
+    if dlen < need_const + need_tail { return false; }
+    var tail_avail = 0u32;
+    var di = 0u32;
+    while di < dlen {
+        invariant di <= dlen
+        decreases dlen - di
+        if out_dead[di] > max_src { tail_avail = tail_avail + 1u32; }
+        di = di + 1u32;
+    }
+    if tail_avail < need_tail { return false; }
+
+    out_meta.push(src_alloc);
+    out_meta.push(mv);
+    out_meta.push(max_src);
+    out_meta.push(need_const);
+    out_meta.push(need_tail);
+    out_meta.push(svals[0]); out_meta.push(svals[1]); out_meta.push(svals[2]); out_meta.push(svals[3]);
+    out_meta.push(sops[0]); out_meta.push(sops[1]); out_meta.push(sops[2]); out_meta.push(sops[3]);
+    true
+}
+
+fn sroa_try_push_mret_block(
+    tape: Words,
+    cur_blk: U32,
+    row: U32,
+    slot_info: Words,
+    edges: Words,
+    emeta: Words
+) -> Bool {
+    let end = tape.length;
+    if cur_blk < TAPE_FIRST_ROW || cur_blk >= row || row - cur_blk < TAPE_STRIDE || row >= end || end - row < TAPE_STRIDE {
+        return false;
+    }
+    // Check cur_blk has exactly one OP_PHI and only pure unpack ops up to `row`.
+    var phi_row = 0u32;
+    var scan = cur_blk + TAPE_STRIDE;
+    while row - scan >= TAPE_STRIDE {
+        invariant scan <= row
+        decreases row - scan
+        let sop = tape[scan];
+        if sop == OP_PHI {
+            if phi_row != 0u32 { return false; }
+            phi_row = scan;
+        } else if sop == OP_OBJECT_LOAD {
+            if unalias(tape, tape[scan + 1]) != phi_row { return false; }
+        } else if sop != OP_U32_PAIR && sop != OP_REBRAND && sop != OP_ARG_LINK &&
+            sop != OP_EDGE_MOVE && sop != OP_ALIAS && sop != OP_BINDING &&
+            sop != OP_F64_REINTERPRET_I64 && sop != OP_F32_REINTERPRET_I32 &&
+            sop != OP_I64_REINTERPRET_F64 && sop != OP_I32_REINTERPRET_F32 &&
+            sop != OP_TOMBSTONE && sop != OP_DEBUG && sop != OP_PLANNER_BARRIER {
+            return false;
+        }
+        scan = scan + TAPE_STRIDE;
+    }
+    if phi_row == 0u32 { return false; }
+
+    // Ensure no OP_BRANCH targets cur_blk directly and collect all OP_EDGEs targeting cur_blk.
+    let _ = reset_words(edges, 0u32);
+    var escan = TAPE_FIRST_ROW;
+    while end - escan >= TAPE_STRIDE {
+        invariant escan <= end
+        decreases end - escan
+        let eop = tape[escan];
+        if eop == OP_BRANCH && (tape[escan + 2] == cur_blk || tape[escan + 6] == cur_blk) { return false; }
+        if eop == OP_EDGE && tape[escan + 2] == cur_blk { edges.push(escan); }
+        escan = escan + TAPE_STRIDE;
+    }
+    if edges.length == 0u32 { return false; }
+
+    // Decode the 2..4 return slot recipes from `row`.
+    let _ = reset_words(slot_info, 0u32);
+    var snode = unalias(tape, tape[row + 1]);
+    var rlink = tape[row + 2];
+    var scnt = 0u32;
+    while scnt < 4u32 && snode != 0u32 {
+        invariant scnt <= 4u32
+        decreases 4u32 - scnt
+        if snode < TAPE_FIRST_ROW || snode >= end || end - snode < TAPE_STRIDE { return false; }
+        let sty = tape[snode + 6];
+        var inner = snode;
+        if tape[inner] == OP_REBRAND || tape[inner] == OP_F64_REINTERPRET_I64 ||
+            tape[inner] == OP_F32_REINTERPRET_I32 || tape[inner] == OP_I64_REINTERPRET_F64 ||
+            tape[inner] == OP_I32_REINTERPRET_F32 {
+            inner = unalias(tape, tape[inner + 1]);
+        }
+        if inner < TAPE_FIRST_ROW || inner >= end || end - inner < TAPE_STRIDE { return false; }
+        if tape[inner] == OP_OBJECT_LOAD && unalias(tape, tape[inner + 1]) == phi_row {
+            slot_info.push(1u32);
+            slot_info.push(tape[inner + 2]);
+            slot_info.push(sty);
+        } else if tape[inner] == OP_U32_PAIR {
+            let lo = unalias(tape, tape[inner + 1]);
+            let hi = unalias(tape, tape[inner + 2]);
+            if lo >= TAPE_FIRST_ROW && lo < end && end - lo >= TAPE_STRIDE &&
+                hi >= TAPE_FIRST_ROW && hi < end && end - hi >= TAPE_STRIDE &&
+                tape[lo] == OP_OBJECT_LOAD && tape[hi] == OP_OBJECT_LOAD &&
+                unalias(tape, tape[lo + 1]) == phi_row && unalias(tape, tape[hi + 1]) == phi_row &&
+                tape[hi + 2] == tape[lo + 2] + 1u32 {
+                slot_info.push(2u32);
+                slot_info.push(tape[lo + 2]);
+                slot_info.push(sty);
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        scnt = scnt + 1u32;
+        if rlink == 0u32 { snode = 0u32; }
+        else if rlink < TAPE_FIRST_ROW || rlink >= end || end - rlink < TAPE_STRIDE || tape[rlink] != OP_ARG_LINK {
+            return false;
+        } else {
+            snode = unalias(tape, tape[rlink + 1]);
+            rlink = tape[rlink + 2];
+        }
+    }
+    if rlink != 0u32 || scnt < 2u32 { return false; }
+
+    let edead_buf: Array<U32> = [];
+    let edead = &edead_buf;
+    let rnodes: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+
+    // Pass 1: validate ALL incoming edges before mutating anything.
+    let elen = edges.length;
+    var ei = 0u32;
+    while ei < elen {
+        invariant ei <= elen
+        decreases elen - ei
+        if !sroa_mret_edge_check(tape, edges[ei], phi_row, slot_info, emeta, edead) { return false; }
+        ei = ei + 1u32;
+    }
+
+    // Pass 2: rewrite each incoming edge in place.
+    ei = 0u32;
+    while ei < elen {
+        invariant ei <= elen
+        decreases elen - ei
+        if sroa_mret_edge_check(tape, edges[ei], phi_row, slot_info, emeta, edead) {
+            let mv = emeta[1];
+            let need_tail = emeta[4];
+            let dlen = edead.length;
+            var di = 0u32;
+            while di < dlen {
+                invariant di <= dlen
+                decreases dlen - di
+                let dr = edead[di];
+                tape[dr] = OP_TOMBSTONE; tape[dr + 1] = 0u32; tape[dr + 2] = 0u32;
+                tape[dr + 3] = 0u32; tape[dr + 4] = 0u32; tape[dr + 5] = 0u32; tape[dr + 6] = 0u32;
+                di = di + 1u32;
+            }
+            tape[mv] = OP_TOMBSTONE; tape[mv + 1] = 0u32; tape[mv + 2] = 0u32;
+            tape[mv + 3] = 0u32; tape[mv + 4] = 0u32; tape[mv + 5] = 0u32; tape[mv + 6] = 0u32;
+
+            var cpos = 0u32;
+            var tpos = dlen - need_tail;
+            rnodes[0] = 0u32; rnodes[1] = 0u32; rnodes[2] = 0u32; rnodes[3] = 0u32;
+            var si = 0u32;
+            while si < scnt {
+                invariant si <= scnt
+                decreases scnt - si
+                let sv = emeta[5u32 + si];
+                let sop = emeta[9u32 + si];
+                let sty = slot_info[si * 3u32 + 2u32];
+                if sop == 0u32 {
+                    rnodes[si] = sv;
+                } else if sop == 1u32 {
+                    let cr = edead[cpos];
+                    cpos = cpos + 1u32;
+                    tape[cr] = OP_CONST; tape[cr + 1] = 0u32; tape[cr + 2] = 0u32;
+                    tape[cr + 3] = 0u32; tape[cr + 4] = 0u32; tape[cr + 5] = 0u32; tape[cr + 6] = sty;
+                    rnodes[si] = cr;
+                } else {
+                    let rr = edead[tpos];
+                    tpos = tpos + 1u32;
+                    tape[rr] = sop; tape[rr + 1] = sv; tape[rr + 2] = 0u32;
+                    tape[rr + 3] = 0u32; tape[rr + 4] = 0u32; tape[rr + 5] = 0u32; tape[rr + 6] = sty;
+                    rnodes[si] = rr;
+                }
+                si = si + 1u32;
+            }
+            var lhead = 0u32;
+            var ltail = 0u32;
+            si = 1u32;
+            while si < scnt {
+                invariant si <= scnt
+                decreases scnt - si
+                let lr = edead[tpos];
+                tpos = tpos + 1u32;
+                tape[lr] = OP_ARG_LINK; tape[lr + 1] = rnodes[si]; tape[lr + 2] = 0u32;
+                tape[lr + 3] = 0u32; tape[lr + 4] = 0u32; tape[lr + 5] = 0u32; tape[lr + 6] = 0u32;
+                if lhead == 0u32 { lhead = lr; } else { tape[ltail + 2] = lr; }
+                ltail = lr;
+                si = si + 1u32;
+            }
+            let ret_slot = edead[tpos];
+            tape[ret_slot] = OP_RETURN; tape[ret_slot + 1] = rnodes[0]; tape[ret_slot + 2] = lhead;
+            tape[ret_slot + 3] = 0u32; tape[ret_slot + 4] = 0u32; tape[ret_slot + 5] = 0u32; tape[ret_slot + 6] = 0u32;
+        }
+        ei = ei + 1u32;
+    }
+
+    // Tombstone the now-unreachable join block `cur_blk .. row` (preserving OP_DEBUG).
+    let stop_r = row + TAPE_STRIDE;
+    var dead_r = cur_blk;
+    while stop_r - dead_r >= TAPE_STRIDE {
+        invariant dead_r <= stop_r
+        decreases stop_r - dead_r
+        if tape[dead_r] != OP_DEBUG {
+            tape[dead_r] = OP_TOMBSTONE; tape[dead_r + 1] = 0u32; tape[dead_r + 2] = 0u32;
+            tape[dead_r + 3] = 0u32; tape[dead_r + 4] = 0u32; tape[dead_r + 5] = 0u32; tape[dead_r + 6] = 0u32;
+        }
+        dead_r = dead_r + TAPE_STRIDE;
+    }
+    true
+}
+
+fn sroa_push_multi_ret_phi(tape: Words) -> Bool {
+    let end = tape.length;
+    if end < TAPE_FIRST_ROW { return false; }
+    var changed = false;
+    let slot_info_buf: Array<U32> = [];
+    let edges_buf: Array<U32> = [];
+    let emeta_buf: Array<U32> = [];
+    var cur_blk = 0u32;
+    var row = TAPE_FIRST_ROW;
+    while end - row >= TAPE_STRIDE {
+        invariant row <= end
+        decreases end - row
+        let op = tape[row];
+        if op == OP_BLOCK {
+            cur_blk = row;
+        } else if op == OP_RETURN && tape[row + 2] != 0u32 && cur_blk >= TAPE_FIRST_ROW {
+            if sroa_try_push_mret_block(tape, cur_blk, row, &slot_info_buf, &edges_buf, &emeta_buf) {
+                changed = true;
+            }
+        }
+        row = row + TAPE_STRIDE;
+    }
+    changed
+}
+
 fn x86_sroa_local_structs(tape: Words, result_node: U32) -> Bool {
     let end = tape.length;
     if end < TAPE_FIRST_ROW { return false; }
+    let pushed_mret = sroa_push_multi_ret_phi(tape);
     var has_obj = false;
     var row = TAPE_FIRST_ROW;
     while end - row >= TAPE_STRIDE {
@@ -6188,7 +6610,7 @@ fn x86_sroa_local_structs(tape: Words, result_node: U32) -> Bool {
         }
         row = row + TAPE_STRIDE;
     }
-    if !has_obj { return false; }
+    if !has_obj { return pushed_mret; }
     let n_rows = row_index(end);
     let esc_buf: Array<U32> = [];
     let esc = &esc_buf;
@@ -6263,11 +6685,14 @@ fn x86_sroa_local_structs(tape: Words, result_node: U32) -> Bool {
                                     let sv_w = if vector_type(sv_ty) { 4u32 } else if is_wide(sv_ty) { 2u32 } else { 1u32 };
                                     let base = k * SROA_MAX_WORDS;
                                     cvals[base + off] = sv;
+                                    var wmask = 1u32 << (16u32 + off);
                                     var cl = 1u32;
                                     while cl < sv_w && off + cl < cmeta[kb + 1] {
                                         cvals[base + off + cl] = 0;
+                                        wmask = wmask | (1u32 << (16u32 + off + cl));
                                         cl = cl + 1;
                                     }
+                                    cmeta[kb + 4] = cmeta[kb + 4] | wmask;
                                     var p = if off >= 3 { off - 3 } else { 0u32 };
                                     while p < off {
                                         let prev = cvals[base + p];
@@ -6323,13 +6748,19 @@ fn x86_sroa_local_structs(tape: Words, result_node: U32) -> Bool {
                                     }
                                     p = p + 1;
                                 }
+                                let smask = cmeta[(s_sid - 1) * SROA_META_STRIDE + 4] >> 16;
+                                var dmask = 0u32;
                                 var j = 0u32;
                                 while j < cnt {
                                     invariant j <= cnt
                                     decreases cnt - j
                                     cvals[dbase + to_off + j] = 0;
+                                    if (smask & (1u32 << (from_off + j))) != 0u32 {
+                                        dmask = dmask | (1u32 << (16u32 + to_off + j));
+                                    }
                                     j = j + 1;
                                 }
+                                cmeta[dkb + 4] = cmeta[dkb + 4] | dmask;
                                 j = 0u32;
                                 while j < cnt {
                                     invariant j <= cnt
@@ -6393,7 +6824,7 @@ fn x86_sroa_local_structs(tape: Words, result_node: U32) -> Bool {
             var ck = 0u32;
             while ck < n_cands {
                 let kb = ck * SROA_META_STRIDE;
-                if (cmeta[kb + 4] & 2) == 0 && (cmeta[kb + 4] & 1) != 0 && cmeta[kb + 3] != 0 {
+                if (cmeta[kb + 4] & 2) == 0 && (cmeta[kb + 4] & 1) != 0 {
                     any_valid = true;
                     break;
                 }
@@ -6411,13 +6842,30 @@ fn x86_sroa_local_structs(tape: Words, result_node: U32) -> Bool {
                                 let k = osid - 1;
                                 let kb = k * SROA_META_STRIDE;
                                 if (cmeta[kb + 4] & 2) == 0 && (cmeta[kb + 4] & 1) != 0 &&
-                                    cmeta[kb + 3] != 0 && scan > cmeta[kb + 3] {
+                                    scan > cmeta[kb] && (cmeta[kb + 3] == 0 || scan > cmeta[kb + 3]) {
                                     let off = tape[scan + 2];
                                     if off < cmeta[kb + 1] {
+                                        let lty = tape[scan + 6];
                                         let fv = unalias(tape, cvals[k * SROA_MAX_WORDS + off]);
-                                        if fv != 0 && tape[fv + 6] == tape[scan + 6] {
+                                        if fv != 0 && tape[fv + 6] == lty {
                                             tape[scan] = OP_ALIAS;
                                             tape[scan + 1] = fv;
+                                            changed = true;
+                                        } else if fv != 0 {
+                                            let fty = tape[fv + 6];
+                                            if !is_wide(fty) && !float_type(fty) && !vector_type(fty) && fty != TY_UNIT &&
+                                                !is_wide(lty) && !float_type(lty) && !vector_type(lty) && lty != TY_UNIT {
+                                                tape[scan] = OP_REBRAND;
+                                                tape[scan + 1] = fv;
+                                                tape[scan + 2] = 0u32;
+                                                changed = true;
+                                            }
+                                        } else if (cmeta[kb + 4] & (1u32 << (16u32 + off))) == 0u32 &&
+                                            !is_wide(lty) && !vector_type(lty) &&
+                                            (integer_type(lty) || float_type(lty) || lty == TY_BOOL || lty == TY_UNIT) {
+                                            tape[scan] = OP_CONST;
+                                            tape[scan + 1] = 0u32;
+                                            tape[scan + 2] = 0u32;
                                             changed = true;
                                         }
                                     }
@@ -6434,7 +6882,7 @@ fn x86_sroa_local_structs(tape: Words, result_node: U32) -> Bool {
         if !x86_elim_dead_struct_stores_with_esc(tape, result_node, esc) { break; }
         pass = pass + 1;
     }
-    any_changed
+    any_changed || pushed_mret
 }
 
 fn x86_elim_dead_struct_stores(tape: Words, result_node: U32) -> Unit {

@@ -610,7 +610,11 @@ fn c_make_func(pool: Words, c_base: U32, ret_cty: U32, params: Words, is_variadi
         pool.push(params[i]);
         i = i + 1;
     }
-    let ret_sret = c_ty_is_record(pool, c_base, ret_cty) && c_ty_size(pool, c_base, ret_cty) > 8u32;
+    let mr_tys: Array<U32> = [];
+    let mr_offs: Array<U32> = [];
+    let mr_szs: Array<U32> = [];
+    let mr_cnt = c_record_multi_ret_plan(pool, c_base, ret_cty, &mr_tys, &mr_offs, &mr_szs);
+    let ret_sret = c_ty_is_record(pool, c_base, ret_cty) && c_ty_size(pool, c_base, ret_cty) > 8u32 && mr_cnt == 0u32;
     let flags = (if is_variadic { 1u32 } else { 0u32 }) | (if ret_sret { 2u32 } else { 0u32 });
     let plen = pool.length;
     if plen < c_base { return CTY_NONE; }
@@ -708,7 +712,11 @@ fn c_func_to_dew_fnptr_ty(module: Words, c_base: U32, fn_cty: U32) -> U32 {
         pbuf.push(c_ty_to_dew_ty(module, c_base, pty));
         i = i + 1;
     }
-    let dew_ret = if sret { TY_UNIT } else { c_ty_to_dew_ty(module, c_base, ret_cty) };
+    let mr_tys: Array<U32> = [];
+    let mr_offs: Array<U32> = [];
+    let mr_szs: Array<U32> = [];
+    let mr_cnt = c_record_multi_ret_plan(module, c_base, ret_cty, &mr_tys, &mr_offs, &mr_szs);
+    let dew_ret = if sret || mr_cnt != 0u32 { TY_UNIT } else { c_ty_to_dew_ty(module, c_base, ret_cty) };
     let fflags = if c_func_is_variadic(module, c_base, fn_cty) { 2u32 } else { 0u32 };
     let fty = intern_fnptr_type(module, dew_ret, fflags, &pbuf);
     let fbase = c_base + fn_cty;
@@ -1244,6 +1252,213 @@ fn c_find_fn_meta(module: Words, c_base: U32, decl_row: U32) -> U32 {
         cur = module[c_base + cur + 7];
     }
     0u32
+}
+
+// --- MV-03: LP64 9..16-byte C struct register-return classification ---
+// SysV x86-64 eightbyte class: 0=NO_CLASS, 1=SSE, 2=INTEGER (INTEGER dominates SSE).
+recursive fn c_sysv_classify_ty(pool: Words, c_base: U32, cty: U32, boff: U32, depth: U32, cls: Words) -> Bool {
+    returns(r => !r || depth < 8u32)
+    if depth >= 8u32 || cls.length < 2u32 { return false; }
+    if c_ty_is_record(pool, c_base, cty) {
+        var f = pool[c_base + cty + CTY_REC_OFF_FIELDS_HEAD];
+        var steps = 0u32;
+        while f != 0u32 && steps < 64u32 {
+            invariant steps <= 64u32
+            decreases 64u32 - steps
+            let fb = c_base + f;
+            let fty = pool[fb + CFLD_OFF_CTY];
+            let foff = boff + pool[fb + CFLD_OFF_BYTE_OFF];
+            if pool[fb + CFLD_OFF_BIT_WIDTH] != 0u32 {
+                let eb = foff >> 3;
+                if eb < 2u32 { cls[eb] = 2u32; }
+                let end_b = foff + c_ty_size(pool, c_base, fty);
+                if end_b > 8u32 { cls[1] = 2u32; }
+            } else {
+                if !c_sysv_classify_ty(pool, c_base, fty, foff, depth + 1u32, cls) { return false; }
+            }
+            f = pool[fb + CFLD_OFF_NEXT];
+            steps = steps + 1u32;
+        }
+        return steps < 64u32;
+    }
+    if c_ty_is_array(pool, c_base, cty) {
+        let elem = pool[c_base + cty + CTY_ARR_OFF_ELEM];
+        let cnt = pool[c_base + cty + CTY_ARR_OFF_COUNT];
+        let esz = c_ty_size(pool, c_base, elem);
+        if esz == 0u32 || cnt > 16u32 { return false; }
+        var i = 0u32;
+        while i < cnt {
+            invariant i <= cnt
+            decreases cnt - i
+            if !c_sysv_classify_ty(pool, c_base, elem, boff + i * esz, depth + 1u32, cls) { return false; }
+            i = i + 1u32;
+        }
+        return true;
+    }
+    if c_ty_is_vec(pool, c_base, cty) { return false; }
+    let sz = c_ty_size(pool, c_base, cty);
+    if sz == 0u32 || boff + sz > 16u32 { return false; }
+    let k = if cty == CTY_FLOAT || cty == CTY_DOUBLE { 1u32 } else { 2u32 };
+    let eb0 = boff >> 3;
+    let eb1 = (boff + sz - 1u32) >> 3;
+    if eb0 < 2u32 && k > cls[eb0] { cls[eb0] = k; }
+    if eb1 < 2u32 && k > cls[eb1] { cls[eb1] = k; }
+    true
+}
+
+// AAPCS64 HFA check: fills `out_elem[0]` with CTY_FLOAT or CTY_DOUBLE and `out_elem[1]` with count.
+recursive fn c_aapcs_hfa_scan(pool: Words, c_base: U32, cty: U32, depth: U32, out_elem: Words) -> Bool {
+    returns(r => !r || depth < 8u32)
+    if depth >= 8u32 || out_elem.length < 2u32 { return false; }
+    if c_ty_is_record(pool, c_base, cty) {
+        if c_ty_kind(pool, c_base, cty) == CTY_KIND_UNION { return false; }
+        var f = pool[c_base + cty + CTY_REC_OFF_FIELDS_HEAD];
+        var steps = 0u32;
+        while f != 0u32 && steps < 16u32 {
+            invariant steps <= 16u32
+            decreases 16u32 - steps
+            let fb = c_base + f;
+            if pool[fb + CFLD_OFF_BIT_WIDTH] != 0u32 { return false; }
+            if !c_aapcs_hfa_scan(pool, c_base, pool[fb + CFLD_OFF_CTY], depth + 1u32, out_elem) { return false; }
+            f = pool[fb + CFLD_OFF_NEXT];
+            steps = steps + 1u32;
+        }
+        return steps < 16u32 && out_elem[1] <= 4u32;
+    }
+    if c_ty_is_array(pool, c_base, cty) {
+        let elem = pool[c_base + cty + CTY_ARR_OFF_ELEM];
+        let cnt = pool[c_base + cty + CTY_ARR_OFF_COUNT];
+        if cnt == 0u32 || cnt > 4u32 { return false; }
+        var i = 0u32;
+        while i < cnt {
+            invariant i <= cnt
+            decreases cnt - i
+            if !c_aapcs_hfa_scan(pool, c_base, elem, depth + 1u32, out_elem) { return false; }
+            i = i + 1u32;
+        }
+        return out_elem[1] <= 4u32;
+    }
+    if cty != CTY_FLOAT && cty != CTY_DOUBLE { return false; }
+    if out_elem[0] == 0u32 { out_elem[0] = cty; }
+    else if out_elem[0] != cty { return false; }
+    out_elem[1] = out_elem[1] + 1u32;
+    out_elem[1] <= 4u32
+}
+
+// LP64D flattened 2-field hardware-FP struct check (at most 2 leaf scalar fields).
+// `boff_depth` packs `u32_pair(boff, depth)`.
+recursive fn c_rv64_flat_scan(pool: Words, c_base: U32, cty: U32, boff_depth: U64, out_ctys: Words, out_offs: Words) -> Bool {
+    let boff = u32_low(boff_depth);
+    let depth = u32_high(boff_depth);
+    if depth >= 8u32 { return false; }
+    if c_ty_is_record(pool, c_base, cty) {
+        if c_ty_kind(pool, c_base, cty) == CTY_KIND_UNION { return false; }
+        var f = pool[c_base + cty + CTY_REC_OFF_FIELDS_HEAD];
+        var steps = 0u32;
+        while f != 0u32 && steps < 16u32 {
+            invariant steps <= 16u32
+            decreases 16u32 - steps
+            let fb = c_base + f;
+            if pool[fb + CFLD_OFF_BIT_WIDTH] != 0u32 { return false; }
+            if !c_rv64_flat_scan(pool, c_base, pool[fb + CFLD_OFF_CTY], u32_pair(boff + pool[fb + CFLD_OFF_BYTE_OFF], depth + 1u32), out_ctys, out_offs) {
+                return false;
+            }
+            f = pool[fb + CFLD_OFF_NEXT];
+            steps = steps + 1u32;
+        }
+        return steps < 16u32 && out_ctys.length <= 2u32;
+    }
+    if c_ty_is_array(pool, c_base, cty) || c_ty_is_vec(pool, c_base, cty) { return false; }
+    if out_ctys.length >= 2u32 { return false; }
+    let sz = c_ty_size(pool, c_base, cty);
+    if sz == 0u32 || sz > 8u32 { return false; }
+    out_ctys.push(cty);
+    out_offs.push(boff);
+    true
+}
+
+// Classify 9..16-byte LP64 C structs into 2..4 register return slots (`out_tys`, `out_boffs`, `out_szs`).
+// Returns slot count (2..4) or 0 if not eligible (<= 8B single-reg, > 16B sret, Win64, or Wasm32).
+fn c_record_multi_ret_plan(pool: Words, c_base: U32, ret_cty: U32, out_tys: Words, out_boffs: Words, out_szs: Words) -> U32 {
+    returns(n => n <= 4u32)
+    let _ = reset_words(out_tys, 0u32);
+    let _ = reset_words(out_boffs, 0u32);
+    let _ = reset_words(out_szs, 0u32);
+    if !c_is_lp64(pool, c_base) { return 0u32; }
+    if !c_ty_is_record(pool, c_base, ret_cty) { return 0u32; }
+    if pool[c_base + ret_cty + CTY_REC_OFF_COMPLETE] == 0u32 { return 0u32; }
+    let rsz = c_ty_size(pool, c_base, ret_cty);
+    if rsz < 9u32 || rsz > 16u32 { return 0u32; }
+    let arch = pool[c_base + CS_TARGET_FLAGS] & TARGET_ARCH_MASK;
+    if arch == TARGET_ARCH_X86_64 {
+        let cls_buf: Array<U32> = [0u32, 0u32];
+        if !c_sysv_classify_ty(pool, c_base, ret_cty, 0u32, 0u32, &cls_buf) { return 0u32; }
+        let t0 = if cls_buf[0] == 1u32 { TY_F64 } else { TY_U64 };
+        let t1 = if cls_buf[1] == 1u32 { if rsz <= 12u32 { TY_F32 } else { TY_F64 } } else { TY_U64 };
+        out_tys.push(t0); out_boffs.push(0u32); out_szs.push(8u32);
+        out_tys.push(t1); out_boffs.push(8u32); out_szs.push(if t1 == TY_F32 { 4u32 } else { 8u32 });
+        return 2u32;
+    }
+    if arch == TARGET_ARCH_AARCH64 {
+        let hfa_buf: Array<U32> = [0u32, 0u32];
+        if c_aapcs_hfa_scan(pool, c_base, ret_cty, 0u32, &hfa_buf) {
+            let cnt = hfa_buf[1];
+            if cnt >= 2u32 && cnt <= 4u32 {
+                let ety = hfa_buf[0];
+                let esz = if ety == CTY_DOUBLE { 8u32 } else { 4u32 };
+                let dty = if ety == CTY_DOUBLE { TY_F64 } else { TY_F32 };
+                if cnt * esz == rsz {
+                    var i = 0u32;
+                    while i < cnt {
+                        invariant i <= cnt
+                        decreases cnt - i
+                        out_tys.push(dty);
+                        out_boffs.push(i * esz);
+                        out_szs.push(esz);
+                        i = i + 1u32;
+                    }
+                    return cnt;
+                }
+            }
+        }
+        out_tys.push(TY_U64); out_boffs.push(0u32); out_szs.push(8u32);
+        out_tys.push(TY_U64); out_boffs.push(8u32); out_szs.push(8u32);
+        return 2u32;
+    }
+    if arch == TARGET_ARCH_RISCV64 {
+        let fctys: Array<U32> = [];
+        let foffs: Array<U32> = [];
+        if c_rv64_flat_scan(pool, c_base, ret_cty, 0u64, &fctys, &foffs) && fctys.length == 2u32 {
+            let c0 = fctys[0];
+            let c1 = fctys[1];
+            let f0 = c0 == CTY_FLOAT || c0 == CTY_DOUBLE;
+            let f1 = c1 == CTY_FLOAT || c1 == CTY_DOUBLE;
+            if f0 || f1 {
+                out_tys.push(c_ty_to_dew_ty(pool, c_base, c0));
+                out_boffs.push(foffs[0]);
+                out_szs.push(c_ty_size(pool, c_base, c0));
+                out_tys.push(c_ty_to_dew_ty(pool, c_base, c1));
+                out_boffs.push(foffs[1]);
+                out_szs.push(c_ty_size(pool, c_base, c1));
+                return 2u32;
+            }
+        }
+        out_tys.push(TY_U64); out_boffs.push(0u32); out_szs.push(8u32);
+        out_tys.push(TY_U64); out_boffs.push(8u32); out_szs.push(8u32);
+        return 2u32;
+    }
+    0u32
+}
+
+fn c_fn_multi_ret_plan(module: Words, decl_row: U32, out_tys: Words, out_boffs: Words, out_szs: Words) -> U32 {
+    returns(n => n <= 4u32)
+    let c_base = c_base_of(module);
+    if c_base == 0u32 { return 0u32; }
+    let fmeta = c_find_fn_meta(module, c_base, decl_row);
+    if fmeta == 0u32 { return 0u32; }
+    let fn_cty = module[c_base + fmeta + 1u32];
+    let ret_cty = c_func_ret(module, c_base, fn_cty);
+    c_record_multi_ret_plan(module, c_base, ret_cty, out_tys, out_boffs, out_szs)
 }
 
 // global_meta (9 words): [decl_row, cty, init_start, init_end, flags, next, row_bucket_prev, name_bucket_prev, file_start]
