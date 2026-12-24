@@ -6,6 +6,29 @@ Dewdrop follows `0.x` pre-1.0 versioning: minor releases (`0.x.0`) may refine sy
 
 ---
 
+## [0.6.0] — 2026-12-24
+
+Major formal verification, optimizer, C99 (`dew cc`), stdlib, and reliability release: Lean-style Phases 1–6 verification parity, 38×–53× faster prover with preserved post-proof inlining/folding, Waves C1–C33 optimizer & SWAR/Eisel-Lemire parser wins, 10 structural soundness/ergonomics upgrades, 10x/8x codebase hardening sweeps, and native RISC-V 64 self-compilation fix.
+
+### Highlights
+
+- **Lean-style formal verification parity (Phases 1–6), 38×–53× faster prover & `--prove` codegen parity (`#217`, `#219`, `#220`, `#222`, `#226`, `#227`)**:
+  - Added compositional and inductive lemmas (`cases`, `calc`, `rw`), quantifiers & `old()`, unbounded math types (`MathNat`, `MathInt`), proof tactics, `spec enum`, proof stdlib modules, LSP Proof Infoview, and interactive playground `--prove` / `--prove-strict` toggles with 6 proof examples and 6 datatype tutorials (`#217`, `#219`, `#222`).
+  - Cut prover latency by **38×–53×** (`#220`), verifying **371/371 `.dew` files** (100% of the repository, `0` assumes; full 100-file `self_host/` in **2.74 s / 35.4 MiB RAM**).
+  - Preserved inlining, constant folding, and unused `pub` pruning after formal verification so `--prove` matches or improves emitted codegen instead of regressing it (`#227`), plus branch-safe `arr.length` tracking, relational `param.length` return propagation, and `CLZ`/`CTZ`/`POPCNT` bounds (`#226`).
+- **10 structural soundness/ergonomics upgrades, post-emit clobber verifiers & RISC-V 64 self-compile fix (`#220`, `#221`, `#223`, `#228`)**:
+  - Shipped 10 structural soundness and language/compiler ergonomics upgrades (Waves 1–6: `scratch { ... }`, `--warn-loop-alloc`, `checked_math`, non-reentrant `extern "rt"` leaf & counted-loop prover ergonomics) (`#223`).
+  - Added post-emit register-clobber verifiers and hardened compiler, prover, backends, stdlib, and tooling across full-codebase 8x/10x audit sweeps (`#220`, `#221`).
+  - Fixed the RISC-V (`riscv64`) `rv_try_cmov_diamond` and branch-helper fused-boolean miscompilation (`#228`), restoring byte-identical native self-compilation on StarFive VisionFive 2 hardware (`56.84 s`).
+- **Optimizer waves C1–C33, `dew cc` C99 speedup, SWAR/Eisel-Lemire parsers & 9-language multi-device benchmarks (`#218`, `#220`, `#224`, `#225`)**:
+  - Overhauled `dew cc` C99 optimization (`1.48× → 0.96×` on the 99-case C suite, `#218`) and landed Waves C1–C33 mid-end/backend/vectorization wins plus SWAR + Eisel-Lemire float/int parsing and 0-ULP C `strtod`/`strtof` (`#220`, `#224`, `#225`).
+  - Added 10 pure-Dew CLI utilities (`27` workloads) and refreshed the 9-language, 16-suite, **131-case** multi-device benchmark suite (`0` checksum warnings across all 3 platforms) with auto-synced Astro website data:
+    - **Linux x86-64** (`Ryzen 7 8845HS`): **0.96×** Dewdrop, **1.06×** Dewdrop C (vs Clang 23 `1.00×`, Rust `1.05×`, Blood `1.08×`, Zig `1.10×`, Goose `1.22×`, Faun `2.27×`, UltraLang `5.96×`)
+    - **macOS arm64** (`Apple M1`): **1.05×** Dewdrop, **1.22×** Dewdrop C (vs Clang `1.00×`, Rust `1.03×`, Goose `1.04×`, Blood `1.05×`, Zig `1.06×`, Faun `1.99×`, UltraLang `4.36×`)
+    - **Linux RISC-V 64** (`VisionFive 2`, SiFive U74): **0.91×** Dewdrop, **1.08×** Dewdrop C (vs Clang `1.00×`, Zig `1.04×`, Rust `1.08×`, Goose `1.40×`, UltraLang `8.31×`)
+
+---
+
 ## [0.5.2] — 2026-12-21
 
 **100% self-verified Dewdrop**: every single `.dew` file in the entire repository (**363/363 files** across compiler, checked runtime, stdlib, CLI/LSP tooling, `dewbug`, and verification scripts) is now formally verified natively by Dewdrop's own `--prove-strict` engine with **zero `assume` statements** and **zero external proof assistants**.
