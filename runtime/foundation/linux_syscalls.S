@@ -20,6 +20,7 @@
 .endm
 
 linux_call ddf_clock_gettime, 228, 113
+linux_call ddf_nanosleep, 35, 101
 linux_call ddf_getrandom, 318, 278
 linux_call ddf_socket, 41, 198
 linux_call ddf_bind, 49, 200

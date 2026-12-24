@@ -2578,77 +2578,284 @@ fn inline_row_uses_target(tape: Words, row: U32, target: U32) -> Bool {
     false
 }
 
-fn inline_borrow_dead(tape: Words, borrow_row: U32, first: U32, body_start: U32, ret_val: U32) -> Bool {
+local fn inline_borrow_eligible(tape: Words, borrow_row: U32, body_start: U32) -> Bool {
     returns(r => !r || borrow_row >= TAPE_FIRST_ROW)
-    if borrow_row < TAPE_FIRST_ROW { return false; }
+    if borrow_row < TAPE_FIRST_ROW || borrow_row >= tape.length { return false; }
     if tape[2] == borrow_row { return false; }
     let bop = tape[borrow_row];
-    let is_add = bop == OP_I64_ADD && borrow_row >= body_start;
-    let is_rt = bop == OP_RUNTIME_CALL && borrow_row < body_start &&
+    if bop == OP_TOMBSTONE { return false; }
+    if bop == OP_I64_ADD && borrow_row >= body_start { return true; }
+    bop == OP_RUNTIME_CALL && borrow_row < body_start &&
         ((tape[borrow_row + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_BORROW ||
-         (tape[borrow_row + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_REF);
-    if !is_add && !is_rt { return false; }
-    if ret_val >= TAPE_FIRST_ROW && unalias(tape, ret_val) == borrow_row { return false; }
-    var binding = tape[1];
-    while binding != 0 {
-        if tape[binding] == OP_BINDING && unalias(tape, tape[binding + 3]) == borrow_row { return false; }
-        binding = tape[binding + 4];
-    }
-    var r = borrow_row + TAPE_STRIDE;
-    while r < tape.length {
-        let op = tape[r];
-        if is_rt && r < body_start && (op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE ||
-            op == OP_RETURN || op == OP_MUTABLE_SNAPSHOT) { return false; }
-        if op == OP_DEBUG {
-            // Debug metadata must not keep an otherwise-dead borrow alive under --debug-info=full.
-        } else if op == OP_ARG_LINK && inline_in_arg_list(tape, first, r) {
-            // This call's own argument link becomes dead once inlining returns.
-        } else if inline_row_uses_target(tape, r, borrow_row) {
-            return false;
+         (tape[borrow_row + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_REF)
+}
+
+local fn inline_retire_dec_target(
+    tgt_user: U64,
+    bounds: U64,
+    row_to_cand: Words,
+    cands: Words,
+    work: Words
+) -> Unit {
+    let target = u32_low(tgt_user);
+    let user_row = u32_high(tgt_user);
+    let min_b = u32_low(bounds);
+    let max_b = u32_high(bounds);
+    if target < min_b || target > max_b || target >= user_row { return; }
+    prove target >= min_b && target <= max_b
+    let cid1 = row_to_cand[(target - min_b) / TAPE_STRIDE];
+    if cid1 == 0u32 { return; }
+    let cid = cid1 - 1u32;
+    let cbase = cid * 3u32;
+    if cands[cbase] != target { return; }
+    if cands[cbase + 1u32] > 0u32 {
+        cands[cbase + 1u32] = cands[cbase + 1u32] - 1u32;
+        if cands[cbase + 1u32] == 0u32 && cands[cbase + 2u32] == 0u32 {
+            work.push(cid);
         }
-        r = r + TAPE_STRIDE;
     }
-    true
 }
 
 fn inline_retire_dead_borrows(tape: Words, borrows: Words, first: U32, body_start: U32, ret_val: U32) -> Unit {
-    let has_dbg = (tape[6] & TAPE_FLAG_DEBUG) != 0u32;
-    var retired = false;
-    var pass_retired = true;
-    while pass_retired {
-        pass_retired = false;
-        var rem = borrows.length;
-        while rem > 0u32 {
-            decreases rem;
-            rem = rem - 1u32;
-            let borrow_row = borrows[rem];
-            if tape[borrow_row] != OP_TOMBSTONE && inline_borrow_dead(tape, borrow_row, first, body_start, ret_val) {
-                if tape[borrow_row] == OP_RUNTIME_CALL {
-                    var arg_link = tape[borrow_row + 2];
-                    while arg_link >= TAPE_FIRST_ROW && arg_link < borrow_row && tape[arg_link] == OP_ARG_LINK {
-                        let next_al = tape[arg_link + 2];
-                        tape_tombstone_row(tape, arg_link);
-                        arg_link = next_al;
-                    }
-                }
-                if has_dbg {
-                    var dr = borrow_row + TAPE_STRIDE;
-                    while dr < tape.length {
-                        if tape[dr] == OP_DEBUG && inline_row_uses_target(tape, dr, borrow_row) {
-                            tape_tombstone_row(tape, dr);
-                        }
-                        dr = dr + TAPE_STRIDE;
-                    }
-                }
-                tape_tombstone_row(tape, borrow_row);
-                pass_retired = true;
-                retired = true;
+    let end = tape.length;
+    let b_len = borrows.length;
+    if b_len == 0u32 || end <= TAPE_FIRST_ROW { return; }
+    var min_b = U32_MAX;
+    var max_b = 0u32;
+    var bi = 0u32;
+    while bi < b_len {
+        invariant bi <= b_len
+        decreases b_len - bi
+        let brow = borrows[bi];
+        if inline_borrow_eligible(tape, brow, body_start) {
+            if brow < min_b { min_b = brow; }
+            if brow > max_b { max_b = brow; }
+        }
+        bi = bi + 1u32;
+    }
+    if min_b == U32_MAX || min_b > max_b { return; }
+    prove min_b <= max_b
+    let span = (max_b - min_b) / TAPE_STRIDE + 1u32;
+    let r2c_buf: Array<U32> = [];
+    let row_to_cand = &r2c_buf;
+    append_zero_words(row_to_cand, span);
+    // Stride-3 candidate table: [borrow_row, use_count, flags (bit0=pinned, bit1=retired)]
+    let cands_buf: Array<U32> = [];
+    let cands = &cands_buf;
+    bi = 0u32;
+    while bi < b_len {
+        invariant bi <= b_len
+        decreases b_len - bi
+        let brow = borrows[bi];
+        if inline_borrow_eligible(tape, brow, body_start) {
+            let slot = (brow - min_b) / TAPE_STRIDE;
+            if row_to_cand[slot] == 0u32 {
+                let cid1 = cands.length / 3u32 + 1u32;
+                cands.push(brow);
+                cands.push(0u32);
+                cands.push(0u32);
+                row_to_cand[slot] = cid1;
+            }
+        }
+        bi = bi + 1u32;
+    }
+    let n_cands = cands.length / 3u32;
+    if n_cands == 0u32 { return; }
+
+    // Pin borrows referenced by ret_val or active OP_BINDINGs.
+    if ret_val >= TAPE_FIRST_ROW {
+        let rv = unalias(tape, ret_val);
+        if rv >= min_b && rv <= max_b {
+            let cid1 = row_to_cand[(rv - min_b) / TAPE_STRIDE];
+            if cid1 != 0u32 {
+                let cbase = (cid1 - 1u32) * 3u32;
+                if cands[cbase] == rv { cands[cbase + 2u32] = cands[cbase + 2u32] | 1u32; }
             }
         }
     }
+    var binding = tape[1];
+    while binding != 0u32 {
+        if tape[binding] == OP_BINDING {
+            let bv = unalias(tape, tape[binding + 3]);
+            if bv >= min_b && bv <= max_b {
+                let cid1 = row_to_cand[(bv - min_b) / TAPE_STRIDE];
+                if cid1 != 0u32 {
+                    let cbase = (cid1 - 1u32) * 3u32;
+                    if cands[cbase] == bv { cands[cbase + 2u32] = cands[cbase + 2u32] | 1u32; }
+                }
+            }
+        }
+        binding = tape[binding + 4];
+    }
+
+    // Track min/max row of `first` call arg-link chain for O(1) rejection on non-call OP_ARG_LINK rows.
+    var min_arg = U32_MAX;
+    var max_arg = 0u32;
+    var al = first;
+    while al != 0u32 {
+        if al < min_arg { min_arg = al; }
+        if al > max_arg { max_arg = al; }
+        al = tape[al + 2];
+    }
+
+    // Single forward scan over [min_b + TAPE_STRIDE .. end) to count per-borrow uses and last pre-body ctrl row.
+    var last_ctrl_before_body = 0u32;
+    if end > min_b && end - min_b >= TAPE_STRIDE {
+        var r = min_b + TAPE_STRIDE;
+        while end - r >= TAPE_STRIDE {
+            invariant r <= end
+            decreases end - r
+            let op = tape[r];
+            if r < body_start && (op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE ||
+                op == OP_RETURN || op == OP_MUTABLE_SNAPSHOT) {
+                last_ctrl_before_body = r;
+            }
+            if op == OP_TOMBSTONE || op == OP_DEBUG {
+                // Debug metadata must not keep an otherwise-dead borrow alive under --debug-info=full.
+            } else if op == OP_ARG_LINK && r >= min_arg && r <= max_arg && inline_in_arg_list(tape, first, r) {
+                // This call's own argument link becomes dead once inlining returns.
+            } else if op == OP_BINDING {
+                let tgt = tape[r + 3];
+                if tgt >= min_b && tgt <= max_b && tgt < r {
+                    let cid1 = row_to_cand[(tgt - min_b) / TAPE_STRIDE];
+                    if cid1 != 0u32 {
+                        let cbase = (cid1 - 1u32) * 3u32;
+                        if cands[cbase] == tgt { cands[cbase + 1u32] = cands[cbase + 1u32] + 1u32; }
+                    }
+                }
+            } else if op == OP_MUTABLE_SNAPSHOT {
+                let t3 = tape[r + 3];
+                if t3 >= min_b && t3 <= max_b && t3 < r {
+                    let cid1 = row_to_cand[(t3 - min_b) / TAPE_STRIDE];
+                    if cid1 != 0u32 {
+                        let cbase = (cid1 - 1u32) * 3u32;
+                        if cands[cbase] == t3 { cands[cbase + 1u32] = cands[cbase + 1u32] + 1u32; }
+                    }
+                }
+                let t4 = tape[r + 4];
+                if t4 >= min_b && t4 <= max_b && t4 < r {
+                    let cid1 = row_to_cand[(t4 - min_b) / TAPE_STRIDE];
+                    if cid1 != 0u32 {
+                        let cbase = (cid1 - 1u32) * 3u32;
+                        if cands[cbase] == t4 { cands[cbase + 1u32] = cands[cbase + 1u32] + 1u32; }
+                    }
+                }
+            } else {
+                let links = cached_link_mask(op);
+                var field = 1u32;
+                while field < 32u32 {
+                    invariant field >= 1u32 && field <= 32u32
+                    decreases 32u32 - field
+                    if (links >> field) == 0u32 { break; }
+                    if (links & (1u32 << field)) != 0u32 {
+                        let tgt = tape[r + field];
+                        if tgt >= min_b && tgt <= max_b && tgt < r {
+                            let cid1 = row_to_cand[(tgt - min_b) / TAPE_STRIDE];
+                            if cid1 != 0u32 {
+                                let cbase = (cid1 - 1u32) * 3u32;
+                                if cands[cbase] == tgt { cands[cbase + 1u32] = cands[cbase + 1u32] + 1u32; }
+                            }
+                        }
+                    }
+                    field = field + 1u32;
+                }
+            }
+            r = r + TAPE_STRIDE;
+        }
+    }
+
+    // Pin any pre-body runtime borrow that has a control-flow row before body_start, and seed worklist.
+    let wbuf: Array<U32> = [];
+    let work = &wbuf;
+    var rem = n_cands;
+    while rem > 0u32 {
+        invariant rem <= n_cands
+        decreases rem
+        rem = rem - 1u32;
+        let cbase = rem * 3u32;
+        let brow = cands[cbase];
+        if brow < body_start && brow < last_ctrl_before_body {
+            cands[cbase + 2u32] = cands[cbase + 2u32] | 1u32;
+        }
+        if cands[cbase + 2u32] == 0u32 && cands[cbase + 1u32] == 0u32 {
+            work.push(rem);
+        }
+    }
+
+    // Retire dead borrows in O(B) via worklist propagation.
+    let bounds = u32_pair(min_b, max_b);
+    var retired = false;
+    var min_retired = U32_MAX;
+    while work.length != 0u32 {
+        let wlast = work.length - 1u32;
+        let cid = work[wlast];
+        let _ = work.truncate(wlast);
+        let cbase = cid * 3u32;
+        if (cands[cbase + 2u32] & 2u32) != 0u32 { continue; }
+        let borrow_row = cands[cbase];
+        let bop = tape[borrow_row];
+        if bop == OP_TOMBSTONE { continue; }
+        cands[cbase + 2u32] = cands[cbase + 2u32] | 2u32;
+        retired = true;
+        if borrow_row < min_retired { min_retired = borrow_row; }
+        if bop == OP_RUNTIME_CALL {
+            var arg_link = tape[borrow_row + 2];
+            while arg_link >= TAPE_FIRST_ROW && arg_link < borrow_row && tape[arg_link] == OP_ARG_LINK {
+                let next_al = tape[arg_link + 2];
+                inline_retire_dec_target(u32_pair(tape[arg_link + 1], arg_link), bounds, row_to_cand, cands, work);
+                tape_tombstone_row(tape, arg_link);
+                arg_link = next_al;
+            }
+        }
+        let blks = cached_link_mask(bop);
+        var bf = 1u32;
+        while bf < 32u32 {
+            invariant bf >= 1u32 && bf <= 32u32
+            decreases 32u32 - bf
+            if (blks >> bf) == 0u32 { break; }
+            if (blks & (1u32 << bf)) != 0u32 {
+                inline_retire_dec_target(u32_pair(tape[borrow_row + bf], borrow_row), bounds, row_to_cand, cands, work);
+            }
+            bf = bf + 1u32;
+        }
+        tape_tombstone_row(tape, borrow_row);
+    }
+
     if retired {
+        let has_dbg = (tape[6] & TAPE_FLAG_DEBUG) != 0u32;
+        if has_dbg && min_retired != U32_MAX && end > min_retired && end - min_retired >= TAPE_STRIDE {
+            var dr = min_retired + TAPE_STRIDE;
+            while end - dr >= TAPE_STRIDE {
+                invariant dr <= end
+                decreases end - dr
+                if tape[dr] == OP_DEBUG {
+                    let dlinks = debug_tape_link_mask(tape[dr + 1]);
+                    var df = 1u32;
+                    while df < 32u32 {
+                        invariant df >= 1u32 && df <= 32u32
+                        decreases 32u32 - df
+                        if (dlinks >> df) == 0u32 { break; }
+                        if (dlinks & (1u32 << df)) != 0u32 {
+                            let tgt = tape[dr + df];
+                            if tgt >= min_b && tgt <= max_b && tgt < dr {
+                                let cid1 = row_to_cand[(tgt - min_b) / TAPE_STRIDE];
+                                if cid1 != 0u32 {
+                                    let cbase = (cid1 - 1u32) * 3u32;
+                                    if cands[cbase] == tgt && (cands[cbase + 2u32] & 2u32) != 0u32 {
+                                        tape_tombstone_row(tape, dr);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        df = df + 1u32;
+                    }
+                }
+                dr = dr + TAPE_STRIDE;
+            }
+        }
         var link = first;
-        while link != 0 {
+        while link != 0u32 {
             let next = tape[link + 2];
             let arg = tape[link + 1];
             if arg >= TAPE_FIRST_ROW && tape[arg] == OP_TOMBSTONE {

@@ -34,7 +34,7 @@ def demand_groups_for_symbols(undef_symbols, *, host_tls=False, debugger_host=Fa
         needed.add("fs_net_streams_tls")
     core_prefixes = ("ds_compiler_", "ds_utf8_", "ds_ll_", "ds_bytes_", "ds_bench_")
     prefix_map = (
-        (("ds_file_", "ds_epoch_", "ds_monotonic_"), "io_files"),
+        (("ds_file_", "ds_epoch_", "ds_monotonic_", "ds_time_sleep_"), "io_files"),
         (("ds_args_", "ds_env_", "ds_proc_"), "proc"),
         (("ds_json_",), "json"),
         (("ds_base64_", "ds_hex_"), "codecs"),

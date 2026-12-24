@@ -1382,17 +1382,306 @@ fn promote_scratch_join(tape: Words, phi: U32, result: U32) -> U32 {
     0
 }
 
+local fn psj_register_watch(index: Words, row: U32) -> U32 {
+    let slot = (row / TAPE_STRIDE) * 3u32;
+    let existing = index[slot];
+    if existing != 0u32 { return existing; }
+    let hpos = index.length;
+    index.push(0u32);
+    index.push(0u32);
+    index[slot] = hpos;
+    prove index[slot] == hpos
+    hpos
+}
+
+local fn psj_record_use(index: Words, use_pool: Words, u_row: U32, owner_row: U32) -> Unit {
+    if owner_row < TAPE_FIRST_ROW || owner_row >= u_row { return; }
+    prove owner_row >= TAPE_FIRST_ROW && owner_row < u_row
+    let hpos = index[(owner_row / TAPE_STRIDE) * 3u32];
+    if hpos == 0u32 { return; }
+    let tail = index[hpos + 1u32];
+    if tail != 0u32 && use_pool[tail] == u_row { return; }
+    let node = use_pool.length;
+    use_pool.push(u_row);
+    use_pool.push(0u32);
+    if tail != 0u32 { use_pool[tail + 1u32] = node; }
+    else { index[hpos] = node; }
+    index[hpos + 1u32] = node;
+}
+
+local fn psj_collect_owner_inputs(
+    tape: Words,
+    index: Words,
+    use_pool: Words,
+    edge_owner: U64,
+    fields: Words,
+    inputs: Words
+) -> Bool {
+    let edge = u32_low(edge_owner);
+    let owner = u32_high(edge_owner);
+    if owner <= 1u32 || owner >= edge { return false; }
+    if tape[owner] != OP_OBJECT_ALLOC || (tape[owner + 1] & 512u32) != 0u32 { return false; }
+    let eri = edge / TAPE_STRIDE;
+    let ori = owner / TAPE_STRIDE;
+    if eri == 0u32 { return false; }
+    prove eri >= 1u32
+    if index[(eri - 1u32) * 3u32 + 2u32] != index[ori * 3u32 + 2u32] { return false; }
+    let flen = fields.length;
+    var field = 0u32;
+    while flen - field >= 2u32 {
+        invariant field <= flen
+        decreases flen - field
+        inputs.push(0u32);
+        field = field + 2u32;
+    }
+    let hpos = index[ori * 3u32];
+    var cur = if hpos != 0u32 { index[hpos] } else { 0u32 };
+    while cur != 0u32 {
+        let row = use_pool[cur];
+        let op = tape[row];
+        if op != OP_EDGE_MOVE && row != edge && uses_scratch_owner(tape, row, owner) {
+            if row >= edge || op != OP_OBJECT_STORE || tape[row + 1] != owner || tape[row + 2] == owner {
+                return false;
+            }
+            field = projection_slot(fields, tape[row + 6]);
+            if field < flen { inputs[field / 2u32] = tape[row + 2]; }
+        }
+        cur = use_pool[cur + 1u32];
+    }
+    field = 0u32;
+    while flen - field >= 2u32 {
+        invariant field <= flen
+        decreases flen - field
+        let input = inputs[field / 2u32];
+        if input == 0u32 || tape[input + 6] != tape[fields[field] + 6] { return false; }
+        field = field + 2u32;
+    }
+    true
+}
+
+local fn psj_remove_input_indexed(
+    tape: Words,
+    index: Words,
+    use_pool: Words,
+    edge_mv: U64,
+    owner_vec: U64
+) -> Unit {
+    let edge = u32_low(edge_mv);
+    let mv = u32_high(edge_mv);
+    let owner = u32_low(owner_vec);
+    let vector = u32_high(owner_vec) != 0u32;
+    if !vector {
+        let hpos = index[(owner / TAPE_STRIDE) * 3u32];
+        var cur = if hpos != 0u32 { index[hpos] } else { 0u32 };
+        while cur != 0u32 {
+            let row = use_pool[cur];
+            if row >= edge { break; }
+            if tape[row] == OP_OBJECT_STORE && tape[row + 1] == owner { tape[row] = OP_TOMBSTONE; }
+            cur = use_pool[cur + 1u32];
+        }
+    }
+    let prev = tape[mv + 3];
+    let next = tape[mv + 2];
+    if prev != 0u32 { tape[prev + 2] = next; } else { tape[edge + 3] = next; }
+    if next != 0u32 { tape[next + 3] = prev; } else { tape[edge + 5] = prev; }
+    tape[mv] = OP_TOMBSTONE;
+    tape[mv + 2] = 0u32;
+    tape[mv + 3] = 0u32;
+    tape[mv + 4] = 0u32;
+    prove tape[mv] == OP_TOMBSTONE && tape[mv + 4] == 0u32
+}
+
 fn promote_scratch_joins(tape: Words, result: U32) -> U32 {
     returns(r => r == 0u32)
     let end = tape.length;
     if end < 7u32 { return 0; }
+    let cands_buf: Array<U32> = [];
+    let cands = &cands_buf;
     var row = 7u32;
     while end - row >= 7u32 {
         invariant row <= end
         decreases end - row
         let ty = tape[row + 6];
-        if tape[row] == OP_PHI && (inline_aggregate(ty) || integer_lane_direct(ty)) { promote_scratch_join(tape, row, result); }
-        row = row + 7;
+        if tape[row] == OP_PHI && row != result && (inline_aggregate(ty) || integer_lane_direct(ty)) {
+            let block = tape[row + 2];
+            if block != 0u32 && tape[block] == OP_BLOCK && tape[block + 2] == 0u32 {
+                var ymv = 0u32;
+                var nmv = 0u32;
+                var ok = true;
+                var pm = tape[row + 1];
+                while pm != 0u32 {
+                    let pe = tape[pm + 4];
+                    if pe != 0u32 && tape[pe] == OP_EDGE {
+                        if ymv == 0u32 { ymv = pm; }
+                        else if nmv == 0u32 { nmv = pm; }
+                        else { ok = false; break; }
+                    }
+                    pm = tape[pm + 5];
+                }
+                if ok && ymv != 0u32 && nmv != 0u32 {
+                    let yes = tape[ymv + 4];
+                    let no = tape[nmv + 4];
+                    if yes != no && tape[yes + 2] == block && tape[no + 2] == block && yes < block && no < block {
+                        let yv = unalias(tape, tape[ymv + 1]);
+                        let nv = unalias(tape, tape[nmv + 1]);
+                        if result != yv && result != nv {
+                            let vec = vector_type(ty);
+                            let owners_ok = vec || (
+                                yv > 1u32 && yv < yes && tape[yv] == OP_OBJECT_ALLOC &&
+                                (tape[yv + 1] & 512u32) == 0u32 && tape[yv + 6] == ty &&
+                                nv > 1u32 && nv < no && tape[nv] == OP_OBJECT_ALLOC &&
+                                (tape[nv + 1] & 512u32) == 0u32 && tape[nv + 6] == ty
+                            );
+                            if owners_ok {
+                                cands.push(row);
+                                cands.push(ymv);
+                                cands.push(nmv);
+                                cands.push(yv);
+                                cands.push(nv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        row = row + 7u32;
+    }
+    let clen = cands.length;
+    if clen == 0u32 { return 0; }
+    if clen == 5u32 {
+        let _ = promote_scratch_join(tape, cands[0], result);
+        return 0;
+    }
+
+    // Multi-candidate O(N) path: single pass builds prefix block/ctrl counts and exact use-lists.
+    let n_rows = end / TAPE_STRIDE;
+    let idx_buf: Array<U32> = [];
+    let up_buf: Array<U32> = [0u32, 0u32];
+    let index = &idx_buf;
+    let use_pool = &up_buf;
+    append_zero_words(index, n_rows * 3u32);
+
+    var ci = 0u32;
+    while clen - ci >= 5u32 {
+        invariant ci <= clen
+        decreases clen - ci
+        let phi = cands[ci];
+        let _ = psj_register_watch(index, phi);
+        if !vector_type(tape[phi + 6]) {
+            let _ = psj_register_watch(index, cands[ci + 3u32]);
+            let _ = psj_register_watch(index, cands[ci + 4u32]);
+        }
+        ci = ci + 5u32;
+    }
+
+    var bc = 0u32;
+    var cc = 0u32;
+    var ri = 1u32;
+    row = TAPE_FIRST_ROW;
+    while end - row >= TAPE_STRIDE {
+        invariant row <= end
+        decreases end - row
+        let op = tape[row];
+        if op == OP_BLOCK { bc = bc + 1u32; cc = cc + 1u32; }
+        else if op == OP_BRANCH || op == OP_EDGE || op == OP_RETURN { cc = cc + 1u32; }
+        let base = ri * 3u32;
+        index[base + 1u32] = bc;
+        index[base + 2u32] = cc;
+        let mask = cached_link_mask(op);
+        if mask != 0u32 {
+            if (mask & 2u32) != 0u32 { psj_record_use(index, use_pool, row, tape[row + 1]); }
+            if (mask & 4u32) != 0u32 { psj_record_use(index, use_pool, row, tape[row + 2]); }
+            if op == OP_SELECT { psj_record_use(index, use_pool, row, tape[row + 3]); }
+        }
+        row = row + TAPE_STRIDE;
+        ri = ri + 1u32;
+    }
+
+    let fields_buf: Array<U32> = [];
+    let left_buf: Array<U32> = [];
+    let right_buf: Array<U32> = [];
+    let slots = &fields_buf;
+    let left = &left_buf;
+    let right = &right_buf;
+
+    ci = 0u32;
+    while clen - ci >= 5u32 {
+        invariant ci <= clen
+        decreases clen - ci
+        let phi = cands[ci];
+        let ymv = cands[ci + 1u32];
+        let nmv = cands[ci + 2u32];
+        let yv = cands[ci + 3u32];
+        let nv = cands[ci + 4u32];
+        let block = tape[phi + 2];
+        let yes = tape[ymv + 4];
+        let no = tape[nmv + 4];
+        let vector = vector_type(tape[phi + 6]);
+        let _ = slots.truncate(0u32);
+        let phi_ri = phi / TAPE_STRIDE;
+        let phi_bc = index[phi_ri * 3u32 + 1u32];
+        let phi_hpos = index[phi_ri * 3u32];
+        var reads_ok = true;
+        var ucur = if phi_hpos != 0u32 { index[phi_hpos] } else { 0u32 };
+        while ucur != 0u32 {
+            let urow = use_pool[ucur];
+            if uses_scratch_owner(tape, urow, phi) {
+                let uop = tape[urow];
+                let joined = index[(urow / TAPE_STRIDE) * 3u32 + 1u32] == phi_bc;
+                if !joined || !promoted_projection(uop, vector) || tape[urow + 1] != phi || aggregate_type(tape[urow + 6]) {
+                    reads_ok = false;
+                    break;
+                }
+                let slot = tape[urow + 2];
+                let field = projection_slot(slots, slot);
+                if field < slots.length {
+                    if tape[slots[field] + 6] != tape[urow + 6] { reads_ok = false; break; }
+                } else {
+                    if slots.length == 16u32 { reads_ok = false; break; }
+                    slots.push(urow);
+                    slots.push(slot);
+                }
+            }
+            ucur = use_pool[ucur + 1u32];
+        }
+        if reads_ok && slots.length != 0u32 {
+            let _ = left.truncate(0u32);
+            let _ = right.truncate(0u32);
+            let inputs_ok = if vector {
+                collect_vector_inputs(tape, yv, slots, left) &&
+                collect_vector_inputs(tape, nv, slots, right)
+            } else {
+                psj_collect_owner_inputs(tape, index, use_pool, u32_pair(yes, yv), slots, left) &&
+                psj_collect_owner_inputs(tape, index, use_pool, u32_pair(no, nv), slots, right)
+            };
+            if inputs_ok {
+                let vec_flag = if vector { 1u32 } else { 0u32 };
+                psj_remove_input_indexed(tape, index, use_pool, u32_pair(yes, ymv), u32_pair(yv, vec_flag));
+                psj_remove_input_indexed(tape, index, use_pool, u32_pair(no, nmv), u32_pair(nv, vec_flag));
+                tape[phi] = OP_TOMBSTONE;
+                ucur = index[phi_hpos];
+                while ucur != 0u32 {
+                    let urow = use_pool[ucur];
+                    let uop = tape[urow];
+                    if promoted_projection(uop, vector) && tape[urow + 1] == phi {
+                        let slot = tape[urow + 2];
+                        let field = projection_slot(slots, slot);
+                        if urow == slots[field] {
+                            tape[urow] = OP_PHI;
+                            tape[urow + 1] = 0u32;
+                            tape[urow + 2] = block;
+                            edge_move(tape, yes, urow, left[field / 2u32]);
+                            edge_move(tape, no, urow, right[field / 2u32]);
+                        } else {
+                            tape[urow] = OP_ALIAS;
+                            tape[urow + 1] = slots[field];
+                        }
+                    }
+                    ucur = use_pool[ucur + 1u32];
+                }
+            }
+        }
+        ci = ci + 5u32;
     }
     0
 }
