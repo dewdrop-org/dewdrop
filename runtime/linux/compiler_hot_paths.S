@@ -859,6 +859,98 @@ fast_entry ds_compiler_append_tape_row
 slow_tail ds_compiler_append_tape_row
 
 .p2align 4
+fast_entry ds_compiler_append_tape_item
+    slot .Lslow_ds_compiler_append_tape_item
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_ds_compiler_append_tape_item
+    mov (%r10), %eax
+    test $7, %eax
+    jnz .Lslow_ds_compiler_append_tape_item
+    mov %eax, %r9d
+    add $8, %r9d
+    jc .Lslow_ds_compiler_append_tape_item
+    cmp 12(%r10), %r9d
+    ja .Lslow_ds_compiler_append_tape_item
+    mov 16(%r10), %r11
+    lea (%r11,%rax,4), %r11
+    mov %rsi, (%r11)
+    mov %rdx, 8(%r11)
+    mov %rcx, 16(%r11)
+    mov %r8, 24(%r11)
+    mov %r9d, (%r10)
+    shr $3, %eax
+    ret
+slow_tail ds_compiler_append_tape_item
+
+.p2align 4
+fast_entry ds_compiler_unalias_item
+    slot .Lslow_ds_compiler_unalias_item
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_ds_compiler_unalias_item
+    mov (%r10), %ecx
+    test $7, %ecx
+    jnz .Lslow_ds_compiler_unalias_item
+    shr $3, %ecx
+    mov 16(%r10), %r8
+    mov %esi, %eax
+    cmp %ecx, %eax
+    jae .Lslow_ds_compiler_unalias_item
+    test %eax, %eax
+    jz .Lunai_done
+    mov %rax, %r9
+    shl $5, %r9
+    mov (%r8,%r9), %edx
+    cmp $3, %edx
+    je .Lunai_enter
+    cmp $51, %edx
+    je .Lunai_enter
+    cmp $4, %edx
+    je .Lunai_enter
+    ret
+.Lunai_enter:
+    mov %ecx, %r11d
+.Lunai_loop:
+    cmp $3, %edx
+    je .Lunai_alias
+    cmp $51, %edx
+    je .Lunai_alias
+    cmp $4, %edx
+    jne .Lunai_done
+    mov 20(%r8,%r9), %edx
+    test %edx, %edx
+    jns .Lunai_done
+    mov 28(%r8,%r9), %r10d
+    sub $32, %r10d
+    cmp $16, %r10d
+    jbe .Lunai_done
+    sub $1, %r11d
+    jb .Lslow_ds_compiler_unalias_item
+    and $0x7fffffff, %edx
+    mov %edx, %eax
+    jmp .Lunai_next
+.Lunai_alias:
+    sub $1, %r11d
+    jb .Lslow_ds_compiler_unalias_item
+    mov 4(%r8,%r9), %eax
+.Lunai_next:
+    cmp %ecx, %eax
+    jae .Lslow_ds_compiler_unalias_item
+    test %eax, %eax
+    jz .Lunai_done
+    mov %rax, %r9
+    shl $5, %r9
+    mov (%r8,%r9), %edx
+    jmp .Lunai_loop
+.Lunai_done:
+    ret
+slow_tail ds_compiler_unalias_item
+
+.p2align 4
+fast_entry ds_compiler_item_mask
+    jmp .Lslow_ds_compiler_item_mask
+slow_tail ds_compiler_item_mask
+
+.p2align 4
 fast_entry ds_compiler_append_code
     slot .Lslow_ds_compiler_append_code
     testl $0x20000000, 4(%r10)

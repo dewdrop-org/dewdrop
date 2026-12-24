@@ -567,6 +567,38 @@ class Host:
             trap("array storage exhausted")
         return start
 
+    def rt_ds_compiler_append_tape_item(self, caller, reference, w0, w1, w2, w3):
+        words = self.slot(self.rt_open_array(caller, reference)).words
+        start = len(words)
+        if (start & 7) != 0 or start > U32_MAX - 8:
+            trap("invalid compiler word range")
+        try:
+            for pair in (w0, w1, w2, w3):
+                words.extend((pair & U32_MAX, pair >> 32))
+        except (MemoryError, OverflowError):
+            del words[start:]
+            trap("array storage exhausted")
+        return start >> 3
+
+    def rt_ds_compiler_item_mask(self, caller, reference, first_id, low, high, above):
+        words = self.slot(self.rt_open_array(caller, reference)).words
+        if (len(words) & 7) != 0:
+            trap("invalid compiler word range")
+        first = (first_id & U32_MAX) << 3
+        if first > len(words):
+            trap("array index out of bounds")
+        mask = 0
+        for bit, op in enumerate(words[first:first + 32 * 8:8]):
+            if op < 64:
+                selected = (low >> op) & 1
+            elif op < 128:
+                selected = (high >> (op - 64)) & 1
+            else:
+                selected = op >= above
+            if selected:
+                mask |= 1 << bit
+        return mask
+
     def rt_ds_compiler_row_mask(self, caller, reference, first, low, high, above):
         words = self.slot(self.rt_open_array(caller, reference)).words
         if first > len(words):
