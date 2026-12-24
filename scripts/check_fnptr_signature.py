@@ -94,10 +94,10 @@ fn report_fnptr_table(module: Words) -> Unit {
 CALL_REPORT = """
     if op == 609 {
         ir_text(";; fnptr.call "); ir_u32(left); ir_byte(32); ir_u32(ty);
-        var link = tape[tape[row + 2] + 2];
-        while link != 0 {
-            ir_byte(32); ir_u32(tape[tape[link + 1] + 6]);
-            link = tape[link + 2];
+        var link = tape.arg_link_get_next(tape.call_indirect_get_args(id));
+        while link.raw() != 0u32 {
+            ir_byte(32); ir_u32(tape.node_get_type(tape.arg_link_get_value(link)).raw());
+            link = tape.arg_link_get_next(link);
         }
         ir_byte(10);
     }
