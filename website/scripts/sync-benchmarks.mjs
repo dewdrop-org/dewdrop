@@ -547,8 +547,8 @@ function loadCliSummary(meta) {
 function loadFormalSummary(meta) {
   const mdPath = path.join(benchDir, 'formal', 'RESULTS.md');
   const ratios = {};
-  const medians = { dew: [], cbmc: [], lean: [], verus: [], dafny: [] };
-  const rssVals = { dew: [], cbmc: [], lean: [], verus: [], dafny: [] };
+  const medians = { dew: [], cbmc: [], bee_lean: [], lean: [], verus: [], dafny: [] };
+  const rssVals = { dew: [], cbmc: [], bee_lean: [], lean: [], verus: [], dafny: [] };
 
   const FORMAL_HEADER_TO_KEY = {
     'dewdrop (`--prove-only`)': 'dew',
@@ -557,6 +557,7 @@ function loadFormalSummary(meta) {
     'verus (rust)': 'verus',
     'kani (rust)': 'kani',
     'lean 4': 'lean',
+    'bee-lean (lean 4)': 'bee_lean',
     'cbmc (c)': 'cbmc',
     'frama-c / wp (c)': 'frama_c',
   };
@@ -624,6 +625,7 @@ function loadFormalSummary(meta) {
   const rows = [
     { name: 'Dewdrop', ratio: '1.0×', detail: fmtDetail('dew', '~1.2 ms · 2.5 MiB'), pct: 4, highlight: true },
     { name: 'CBMC (C)', ratio: `${(ratios['CBMC (C)'] ?? 25.8).toFixed(1)}× slower`, detail: fmtDetail('cbmc', '33 ms · 23 MiB'), pct: logPct(ratios['CBMC (C)'] ?? 25.8), highlight: false },
+    { name: 'bee-lean (Lean 4)', ratio: `${(ratios['bee-lean (Lean 4)'] ?? 70.0).toFixed(1)}× slower`, detail: fmtDetail('bee_lean', '118 ms · 154 MiB'), pct: logPct(ratios['bee-lean (Lean 4)'] ?? 70.0), highlight: false },
     { name: 'Lean 4', ratio: `${(ratios['Lean 4'] ?? 108.0).toFixed(1)}× slower`, detail: fmtDetail('lean', '139 ms · 330 MiB'), pct: logPct(ratios['Lean 4'] ?? 108.0), highlight: false },
     { name: 'Verus (Rust)', ratio: `${(ratios['Verus (Rust)'] ?? 327.3).toFixed(1)}× slower`, detail: fmtDetail('verus', '506 ms · 335 MiB'), pct: logPct(ratios['Verus (Rust)'] ?? 327.3), highlight: false },
     { name: 'Dafny', ratio: `${(ratios['Dafny'] ?? 430.3).toFixed(1)}× slower`, detail: fmtDetail('dafny', '668 ms · 96 MiB'), pct: 100, highlight: false },

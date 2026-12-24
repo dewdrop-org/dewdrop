@@ -24,6 +24,7 @@ Cross-language benchmark suite comparing Dewdrop's first-class prove-only verifi
 | `verus/` | Verus (Rust) | `verus <file.rs>` |
 | `kani/` | Kani (Rust) | `kani <file.rs>` |
 | `lean/` | Lean 4 | `lean <file.lean>` |
+| `bee_lean/` | [bee-lean](https://github.com/ma4ypic4y/bee-lean) (Lean 4 kernel export checker) | `bee-lean <build/benchmarks/formal/bee_lean/file.ndjson>` (auto-exported via `leanexport` from `lean/`) |
 | `cbmc/` | CBMC (C) | `cbmc --bounds-check --div-by-zero-check [--unwind N --unwinding-assertions] <file.c>` |
 | `frama_c/` | Frama-C / WP (C + ACSL) | `frama-c -wp -wp-rte -wp-prover alt-ergo,z3 <file.c>` |
 
@@ -33,18 +34,18 @@ Cross-language benchmark suite comparing Dewdrop's first-class prove-only verifi
 # List all benchmarks and detected verifiers on this machine
 python3 benchmarks/formal/run_formal_benchmarks.py --list
 
-# Run all installed verifiers + full 98-file self_host --prove-only and write RESULTS.md
+# Run all installed verifiers + full self_host --prove-only --prove-strict and write RESULTS.md
 just bench-formal
 
-# Compare specific installed verifiers (e.g., Dewdrop vs Dafny vs Verus vs Lean 4 vs CBMC)
+# Compare specific installed verifiers (e.g., Dewdrop vs Dafny vs Verus vs Lean 4 vs bee-lean vs CBMC)
 python3 benchmarks/formal/run_formal_benchmarks.py \
-    --lang dew --lang dafny --lang verus --lang lean --lang cbmc \
+    --lang dew --lang dafny --lang verus --lang lean --lang bee_lean --lang cbmc \
     --runs 7 --warmup 1 --include-self-host --report
 ```
 
 ## Methodology Notes
 
-- **Cold prove-only latency:** Every run spawns a fresh verifier process with zero codegen where supported (`dewdrop-dew --prove-only`, `dew prove`, `dafny verify`, `verus`, `kani`, `lean`, `cbmc`, `frama-c -wp`).
+- **Cold prove-only latency:** Every run spawns a fresh verifier process with zero codegen where supported (`dewdrop-dew --prove-only`, `dew prove`, `dafny verify`, `verus`, `kani`, `lean`, `bee-lean`, `cbmc`, `frama-c -wp`).
 - **Peak RSS:** Measured per process with `/usr/bin/time -f %M`.
-- **Verdict enforcement:** Positive cases (`01`–`09`) must pass verification; negative case (`10_neg_bad_postcondition`) must fail verification (and for Dewdrop, exit `4` with `[REFUTED]`).
-- **Verification class transparency:** Dewdrop `--prove-only` runs an in-process interval/relational/inductive abstract engine + bounded model checker / W^X JIT + linear TCB proof-tape checker (`proof_check.dew`) with zero external SMT solver startup. SMT/ITP verifiers (Dafny, Verus, Lean 4, Frama-C/WP) support broader unbounded/higher-order theories at the cost of solver/kernel startup and search time, whereas bounded model checkers (Kani, CBMC) unwind loops up to a fixed bound.
+- **Verdict enforcement:** Positive cases (`01`–`09`) must pass verification; negative case (`10_neg_bad_postcondition`) must fail verification (for Dewdrop: exit `4` with `[REFUTED]`; for `bee-lean`: exit `1` with `reject:`).
+- **Verification class transparency:** Dewdrop `--prove-only` runs an in-process interval/relational/inductive abstract engine + bounded model checker / W^X JIT + linear TCB proof-tape checker (`proof_check.dew`) with zero external SMT solver startup. SMT/ITP verifiers (Dafny, Verus, Lean 4, Frama-C/WP) support broader unbounded/higher-order theories at the cost of solver/kernel startup and search time; `bee-lean` measures standalone Lean 4 kernel re-checking of pre-exported `.ndjson` proof terms (excluding Lean elaboration/tactic search); bounded model checkers (Kani, CBMC) unwind loops up to a fixed bound.

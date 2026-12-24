@@ -15113,34 +15113,41 @@ export const FORMAL_BENCHMARKS: FormalBenchSummary = {
     {
       "name": "Dewdrop",
       "ratio": "1.0×",
-      "detail": "~1.2 ms · 2.5 MiB",
+      "detail": "~1.4 ms · 3.8 MiB",
       "pct": 4,
       "highlight": true
     },
     {
       "name": "CBMC (C)",
-      "ratio": "25.8× slower",
+      "ratio": "21.5× slower",
       "detail": "33 ms · 23 MiB",
-      "pct": 55,
+      "pct": 54,
+      "highlight": false
+    },
+    {
+      "name": "bee-lean (Lean 4)",
+      "ratio": "52.8× slower",
+      "detail": "123 ms · 154 MiB",
+      "pct": 69,
       "highlight": false
     },
     {
       "name": "Lean 4",
-      "ratio": "108.0× slower",
-      "detail": "130 ms · 330 MiB",
+      "ratio": "95.7× slower",
+      "detail": "141 ms · 327 MiB",
       "pct": 78,
       "highlight": false
     },
     {
       "name": "Verus (Rust)",
-      "ratio": "327.3× slower",
+      "ratio": "272.7× slower",
       "detail": "507 ms · 334 MiB",
       "pct": 96,
       "highlight": false
     },
     {
       "name": "Dafny",
-      "ratio": "430.3× slower",
+      "ratio": "358.5× slower",
       "detail": "669 ms · 96 MiB",
       "pct": 100,
       "highlight": false
