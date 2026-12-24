@@ -2,7 +2,7 @@
 // Sources: benchmarks/RESULTS*.md, benchmarks/cli/RESULTS.md, benchmarks/formal/RESULTS.md,
 // benchmarks/meta.json (plus build/benchmarks/*.json when present locally), and live repo file counts.
 
-export type BenchLang = 'dew' | 'dew_cc' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra' | 'kujo';
+export type BenchLang = 'dew' | 'dew_cc' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra' | 'kujo' | 'k1';
 export type BenchScope = 'all' | 'idiomatic' | 'optimized';
 export type BenchArch = 'x86_64' | 'aarch64' | 'riscv64';
 
@@ -107,17 +107,16 @@ export const BENCHMARKS: BenchmarkDataset = {
   "totalCases": 131,
   "idiomaticCases": 67,
   "optimizedCases": 64,
-  "unsupportedLangs": {
-    "kujo": "Not benchmarked on macOS arm64"
-  },
+  "unsupportedLangs": {},
   "notes": [
     "x86-64-v3 (AVX2/FMA) across all AOT compilers; Blood cold compile time measured with isolated cache",
     "UltraLang v0.83.0 uses software IEEE-754 floats (std/float64)",
-    "Kujo v1.11.0 runs on its bytecode VM (kujo run)"
+    "Kujo v1.11.0 runs on its bytecode VM (kujo run)",
+    "k1 v0.1.0 (v2026.12.02) compiles via LLVM (--optimize, cpu=x86-64-v3)"
   ],
   "summary": {
     "all": {
-      "dew": 0.9509,
+      "dew": 0.951,
       "dew_cc": 1.0529,
       "c": 1,
       "rust": 1.0343,
@@ -125,8 +124,9 @@ export const BENCHMARKS: BenchmarkDataset = {
       "goose": 1.2161,
       "faun": 2.2465,
       "blood": 1.0714,
-      "ultra": 5.8437,
-      "kujo": 995.9657
+      "ultra": 5.8438,
+      "kujo": 995.9632,
+      "k1": 1.0149
     },
     "idiomatic": {
       "dew": 0.8862,
@@ -137,8 +137,9 @@ export const BENCHMARKS: BenchmarkDataset = {
       "goose": 1.0644,
       "faun": 2.0974,
       "blood": 1.0018,
-      "ultra": 5.3223,
-      "kujo": 846.6729
+      "ultra": 5.3225,
+      "kujo": 846.6699,
+      "k1": 0.9988
     },
     "optimized": {
       "dew": 1.0238,
@@ -149,22 +150,24 @@ export const BENCHMARKS: BenchmarkDataset = {
       "goose": 1.3981,
       "faun": 2.4139,
       "blood": 1.1493,
-      "ultra": 6.4443,
-      "kujo": 1180.5358
+      "ultra": 6.4444,
+      "kujo": 1180.534,
+      "k1": 1.032
     }
   },
   "buildSummary": {
     "medianCompileMs": {
-      "dew": 32.3,
-      "dew_cc": 45.3,
-      "c": 509.9,
-      "rust": 2277.7,
-      "zig": 800.6,
-      "goose": 665.4,
-      "faun": 213.4,
+      "dew": 32.5,
+      "dew_cc": 45.5,
+      "c": 510,
+      "rust": 2277.5,
+      "zig": 800.5,
+      "goose": 665.5,
+      "faun": 213,
       "blood": 437.2,
-      "ultra": 7.3,
-      "kujo": 26.3
+      "ultra": 7,
+      "kujo": 26,
+      "k1": 447
     },
     "medianBinKiB": {
       "dew": 230.1,
@@ -176,7 +179,8 @@ export const BENCHMARKS: BenchmarkDataset = {
       "faun": 70.4,
       "blood": 174.2,
       "ultra": 67.4,
-      "kujo": null
+      "kujo": null,
+      "k1": 175.1
     },
     "selfHost": [
       {
@@ -215,7 +219,8 @@ export const BENCHMARKS: BenchmarkDataset = {
       "faun": 51.8,
       "blood": 145.3,
       "ultra": 3.6,
-      "kujo": 11.8
+      "kujo": 11.8,
+      "k1": 118
     }
   },
   "suites": [
@@ -227,100 +232,107 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "nbody",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2566126,
-            "dew_cc": 2430008,
-            "c": 1579167,
-            "rust": 1944073,
-            "zig": 1410688,
-            "goose": 2388080,
-            "faun": 2579076,
-            "blood": 1478104,
-            "ultra": 752417123,
-            "kujo": 966745948
+            "dew": 2566000,
+            "dew_cc": 2430000,
+            "c": 1579000,
+            "rust": 1944000,
+            "zig": 1411000,
+            "goose": 2388000,
+            "faun": 2579000,
+            "blood": 1478000,
+            "ultra": 752417000,
+            "kujo": 966746000,
+            "k1": 1743000
           },
           "ratios": {
-            "dew": 1.625,
-            "dew_cc": 1.5388,
+            "dew": 1.6251,
+            "dew_cc": 1.5389,
             "c": 1,
-            "rust": 1.2311,
-            "zig": 0.8933,
-            "goose": 1.5122,
-            "faun": 1.6332,
+            "rust": 1.2312,
+            "zig": 0.8936,
+            "goose": 1.5123,
+            "faun": 1.6333,
             "blood": 0.936,
-            "ultra": 476.4646,
-            "kujo": 612.1873
+            "ultra": 476.5149,
+            "kujo": 612.2521,
+            "k1": 1.1039
           }
         },
         {
           "name": "nbody",
           "variant": "optimized",
           "ns": {
-            "dew": 1087536,
-            "dew_cc": 1231917,
-            "c": 1037804,
-            "rust": 1044581,
-            "zig": 1064413,
-            "goose": 2114900,
-            "faun": 2190050,
-            "blood": 969329,
-            "ultra": 740804709,
-            "kujo": 609702010
+            "dew": 1088000,
+            "dew_cc": 1232000,
+            "c": 1038000,
+            "rust": 1045000,
+            "zig": 1064000,
+            "goose": 2115000,
+            "faun": 2190000,
+            "blood": 969330,
+            "ultra": 740805000,
+            "kujo": 609702000,
+            "k1": 1024000
           },
           "ratios": {
-            "dew": 1.0479,
-            "dew_cc": 1.187,
+            "dew": 1.0482,
+            "dew_cc": 1.1869,
             "c": 1,
-            "rust": 1.0065,
-            "zig": 1.0256,
-            "goose": 2.0379,
-            "faun": 2.1103,
-            "blood": 0.934,
-            "ultra": 713.8195,
-            "kujo": 587.4924
+            "rust": 1.0067,
+            "zig": 1.025,
+            "goose": 2.0376,
+            "faun": 2.1098,
+            "blood": 0.9338,
+            "ultra": 713.685,
+            "kujo": 587.3815,
+            "k1": 0.9865
           }
         },
         {
           "name": "mandelbrot",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2275668,
-            "dew_cc": 2273986,
-            "c": 8055169,
-            "rust": 9441584,
-            "zig": 9449368,
-            "goose": 9061669,
-            "faun": 8735987,
-            "blood": 9442245,
-            "ultra": 515963498,
-            "kujo": 1631393612
+            "dew": 2276000,
+            "dew_cc": 2274000,
+            "c": 8055000,
+            "rust": 9442000,
+            "zig": 9449000,
+            "goose": 9062000,
+            "faun": 8736000,
+            "blood": 9442000,
+            "ultra": 515963000,
+            "kujo": 1631000000,
+            "k1": 9694000
           },
           "ratios": {
-            "dew": 0.2825,
+            "dew": 0.2826,
             "dew_cc": 0.2823,
             "c": 1,
-            "rust": 1.1721,
+            "rust": 1.1722,
             "zig": 1.1731,
             "goose": 1.125,
             "faun": 1.0845,
             "blood": 1.1722,
-            "ultra": 64.0537,
-            "kujo": 202.5275
+            "ultra": 64.055,
+            "kujo": 202.4829,
+            "k1": 1.2035
           }
         },
         {
           "name": "mandelbrot",
           "variant": "optimized",
           "ns": {
-            "dew": 314812,
-            "dew_cc": 356565,
-            "c": 302913,
-            "rust": 327623,
-            "zig": 357222,
-            "goose": 733701,
-            "faun": 557177,
-            "blood": 367167,
-            "ultra": 52955987,
-            "kujo": 90116109
+            "dew": 314810,
+            "dew_cc": 356560,
+            "c": 302910,
+            "rust": 327620,
+            "zig": 357220,
+            "goose": 733700,
+            "faun": 557180,
+            "blood": 367170,
+            "ultra": 52956000,
+            "kujo": 90116000,
+            "k1": 326530
           },
           "ratios": {
             "dew": 1.0393,
@@ -331,136 +343,146 @@ export const BENCHMARKS: BenchmarkDataset = {
             "goose": 2.4222,
             "faun": 1.8394,
             "blood": 1.2121,
-            "ultra": 174.8224,
-            "kujo": 297.4983
+            "ultra": 174.8242,
+            "kujo": 297.5009,
+            "k1": 1.078
           }
         },
         {
           "name": "matmul",
           "variant": "idiomatic",
           "ns": {
-            "dew": 192304,
-            "dew_cc": 189978,
-            "c": 1499581,
-            "rust": 1473757,
-            "zig": 1490364,
-            "goose": 1542164,
-            "faun": 1873818,
-            "blood": 1555289,
-            "ultra": 54980491,
-            "kujo": 860437669
+            "dew": 192300,
+            "dew_cc": 189980,
+            "c": 1500000,
+            "rust": 1474000,
+            "zig": 1490000,
+            "goose": 1542000,
+            "faun": 1874000,
+            "blood": 1555000,
+            "ultra": 54980000,
+            "kujo": 860438000,
+            "k1": 1493000
           },
           "ratios": {
             "dew": 0.1282,
             "dew_cc": 0.1267,
             "c": 1,
-            "rust": 0.9828,
-            "zig": 0.9939,
-            "goose": 1.0284,
-            "faun": 1.2496,
-            "blood": 1.0371,
-            "ultra": 36.6639,
-            "kujo": 573.7854
+            "rust": 0.9827,
+            "zig": 0.9933,
+            "goose": 1.028,
+            "faun": 1.2493,
+            "blood": 1.0367,
+            "ultra": 36.6533,
+            "kujo": 573.6253,
+            "k1": 0.9953
           }
         },
         {
           "name": "matmul",
           "variant": "optimized",
           "ns": {
-            "dew": 67627,
-            "dew_cc": 80477,
-            "c": 67473,
+            "dew": 67630,
+            "dew_cc": 80480,
+            "c": 67470,
             "rust": 72420,
-            "zig": 70171,
+            "zig": 70170,
             "goose": 77990,
             "faun": 354250,
-            "blood": 98151,
-            "ultra": 51840280,
-            "kujo": 332617975
+            "blood": 98150,
+            "ultra": 51840000,
+            "kujo": 332618000,
+            "k1": 93730
           },
           "ratios": {
-            "dew": 1.0023,
-            "dew_cc": 1.1927,
+            "dew": 1.0024,
+            "dew_cc": 1.1928,
             "c": 1,
-            "rust": 1.0733,
+            "rust": 1.0734,
             "zig": 1.04,
             "goose": 1.1559,
-            "faun": 5.2502,
+            "faun": 5.2505,
             "blood": 1.4547,
-            "ultra": 768.3115,
-            "kujo": 4929.6456
+            "ultra": 768.3415,
+            "kujo": 4929.8651,
+            "k1": 1.3892
           }
         },
         {
           "name": "spectral_norm",
           "variant": "idiomatic",
           "ns": {
-            "dew": 5727569,
-            "dew_cc": 5731195,
-            "c": 6209545,
-            "rust": 6292856,
-            "zig": 6342599,
-            "goose": 6686190,
-            "faun": 6595424,
-            "blood": 6308410,
-            "ultra": 1095203656,
-            "kujo": 6496394884
+            "dew": 5728000,
+            "dew_cc": 5731000,
+            "c": 6210000,
+            "rust": 6293000,
+            "zig": 6343000,
+            "goose": 6686000,
+            "faun": 6595000,
+            "blood": 6308000,
+            "ultra": 1095000000,
+            "kujo": 6496000000,
+            "k1": 6490000
           },
           "ratios": {
             "dew": 0.9224,
-            "dew_cc": 0.923,
+            "dew_cc": 0.9229,
             "c": 1,
             "rust": 1.0134,
             "zig": 1.0214,
-            "goose": 1.0768,
-            "faun": 1.0621,
-            "blood": 1.0159,
-            "ultra": 176.3742,
-            "kujo": 1046.195
+            "goose": 1.0767,
+            "faun": 1.062,
+            "blood": 1.0158,
+            "ultra": 176.3285,
+            "kujo": 1046.0548,
+            "k1": 1.0451
           }
         },
         {
           "name": "spectral_norm",
           "variant": "optimized",
           "ns": {
-            "dew": 1575915,
-            "dew_cc": 1547837,
-            "c": 1525458,
-            "rust": 1519330,
-            "zig": 1519408,
-            "goose": 1523713,
-            "faun": 2211708,
-            "blood": 1516709,
-            "ultra": 1037740063,
-            "kujo": 2302155882
+            "dew": 1576000,
+            "dew_cc": 1548000,
+            "c": 1525000,
+            "rust": 1519000,
+            "zig": 1519000,
+            "goose": 1524000,
+            "faun": 2212000,
+            "blood": 1517000,
+            "ultra": 1038000000,
+            "kujo": 2302000000,
+            "k1": 1549000
           },
           "ratios": {
-            "dew": 1.0331,
-            "dew_cc": 1.0147,
+            "dew": 1.0334,
+            "dew_cc": 1.0151,
             "c": 1,
-            "rust": 0.996,
-            "zig": 0.996,
-            "goose": 0.9989,
-            "faun": 1.4499,
-            "blood": 0.9943,
-            "ultra": 680.281,
-            "kujo": 1509.1572
+            "rust": 0.9961,
+            "zig": 0.9961,
+            "goose": 0.9993,
+            "faun": 1.4505,
+            "blood": 0.9948,
+            "ultra": 680.6557,
+            "kujo": 1509.5082,
+            "k1": 1.0157
           }
         },
         {
           "name": "raytrace_spheres",
           "variant": "idiomatic",
           "ns": {
-            "dew": 525417,
-            "dew_cc": 612748,
-            "c": 477191,
-            "rust": 519667,
-            "zig": 527028,
-            "goose": 593577,
-            "faun": 719647,
-            "blood": 538346,
-            "ultra": 108327122,
-            "kujo": 560616715
+            "dew": 525420,
+            "dew_cc": 612750,
+            "c": 477190,
+            "rust": 519670,
+            "zig": 527030,
+            "goose": 593580,
+            "faun": 719650,
+            "blood": 538350,
+            "ultra": 108327000,
+            "kujo": 560617000,
+            "k1": 526800
           },
           "ratios": {
             "dew": 1.1011,
@@ -471,88 +493,95 @@ export const BENCHMARKS: BenchmarkDataset = {
             "goose": 1.2439,
             "faun": 1.5081,
             "blood": 1.1282,
-            "ultra": 227.01,
-            "kujo": 1174.8267
+            "ultra": 227.0102,
+            "kujo": 1174.8297,
+            "k1": 1.104
           }
         },
         {
           "name": "raytrace_spheres",
           "variant": "optimized",
           "ns": {
-            "dew": 126737,
-            "dew_cc": 176658,
-            "c": 140113,
-            "rust": 128276,
-            "zig": 126017,
-            "goose": 234533,
+            "dew": 126740,
+            "dew_cc": 176660,
+            "c": 140110,
+            "rust": 128280,
+            "zig": 126020,
+            "goose": 234530,
             "faun": 352240,
-            "blood": 137817,
-            "ultra": 62044847,
-            "kujo": 136696563
+            "blood": 137820,
+            "ultra": 62045000,
+            "kujo": 136697000,
+            "k1": 135310
           },
           "ratios": {
-            "dew": 0.9045,
-            "dew_cc": 1.2608,
+            "dew": 0.9046,
+            "dew_cc": 1.2609,
             "c": 1,
-            "rust": 0.9155,
+            "rust": 0.9156,
             "zig": 0.8994,
             "goose": 1.6739,
             "faun": 2.514,
-            "blood": 0.9836,
-            "ultra": 442.8201,
-            "kujo": 975.6166
+            "blood": 0.9837,
+            "ultra": 442.8306,
+            "kujo": 975.6406,
+            "k1": 0.9657
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 0.756,
+          "dew": 0.7561,
           "dew_cc": 0.821,
           "c": 1,
           "rust": 1.0525,
-          "zig": 1.0285,
+          "zig": 1.0284,
           "goose": 1.3644,
           "faun": 1.746,
           "blood": 1.077,
-          "ultra": 257.7468,
-          "kujo": 802.6053
+          "ultra": 257.7471,
+          "kujo": 802.573,
+          "k1": 1.0826
         },
         "idiomatic": {
-          "dew": 0.5692,
+          "dew": 0.5693,
           "dew_cc": 0.5793,
           "c": 1,
           "rust": 1.0937,
-          "zig": 1.0328,
-          "goose": 1.1857,
+          "zig": 1.0327,
+          "goose": 1.1856,
           "faun": 1.288,
-          "blood": 1.0545,
-          "ultra": 134.9767,
-          "kujo": 614.2439
+          "blood": 1.0544,
+          "ultra": 134.9653,
+          "kujo": 614.1794,
+          "k1": 1.0882
         },
         "optimized": {
-          "dew": 1.004,
-          "dew_cc": 1.1635,
+          "dew": 1.0041,
+          "dew_cc": 1.1636,
           "c": 1,
-          "rust": 1.0128,
-          "zig": 1.0242,
-          "goose": 1.57,
-          "faun": 2.3669,
-          "blood": 1.1,
-          "ultra": 492.1842,
-          "kujo": 1048.7289
+          "rust": 1.0129,
+          "zig": 1.0241,
+          "goose": 1.5701,
+          "faun": 2.367,
+          "blood": 1.1001,
+          "ultra": 492.2271,
+          "kujo": 1048.7544,
+          "k1": 1.077
         }
       },
       "buildMs": {
-        "dew": 110.7,
-        "dew_cc": 88.5,
-        "c": 532.9,
+        "dew": 111,
+        "dew_cc": 88,
+        "c": 533,
         "rust": 2289,
-        "zig": 787.1,
-        "goose": 1522.5,
-        "faun": 295.8,
-        "blood": 424.8,
+        "zig": 787,
+        "goose": 1523,
+        "faun": 296,
+        "blood": 425,
         "ultra": 15,
-        "kujo": 25.9
+        "kujo": 26,
+        "k1": 358
       },
       "binKiB": {
         "dew": 226.1,
@@ -564,7 +593,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "faun": 65,
         "blood": 158.5,
         "ultra": 112.1,
-        "kujo": 0
+        "kujo": 0,
+        "k1": 175.7
       }
     },
     {
@@ -575,44 +605,47 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "sieve",
           "variant": "idiomatic",
           "ns": {
-            "dew": 568184,
-            "dew_cc": 500503,
-            "c": 698218,
-            "rust": 742386,
-            "zig": 1582527,
-            "goose": 1053474,
-            "faun": 1931728,
-            "blood": 1341876,
-            "ultra": 2309556,
-            "kujo": 811416385
+            "dew": 568180,
+            "dew_cc": 500500,
+            "c": 698220,
+            "rust": 742390,
+            "zig": 1583000,
+            "goose": 1053000,
+            "faun": 1932000,
+            "blood": 1342000,
+            "ultra": 2310000,
+            "kujo": 811416000,
+            "k1": 703100
           },
           "ratios": {
             "dew": 0.8138,
             "dew_cc": 0.7168,
             "c": 1,
             "rust": 1.0633,
-            "zig": 2.2665,
-            "goose": 1.5088,
-            "faun": 2.7667,
-            "blood": 1.9219,
-            "ultra": 3.3078,
-            "kujo": 1162.1247
+            "zig": 2.2672,
+            "goose": 1.5081,
+            "faun": 2.767,
+            "blood": 1.922,
+            "ultra": 3.3084,
+            "kujo": 1162.1208,
+            "k1": 1.007
           }
         },
         {
           "name": "sieve",
           "variant": "optimized",
           "ns": {
-            "dew": 149937,
-            "dew_cc": 161272,
-            "c": 137683,
-            "rust": 134232,
-            "zig": 135962,
-            "goose": 260044,
-            "faun": 337194,
+            "dew": 149940,
+            "dew_cc": 161270,
+            "c": 137680,
+            "rust": 134230,
+            "zig": 135960,
+            "goose": 260040,
+            "faun": 337190,
             "blood": 204110,
-            "ultra": 840608,
-            "kujo": 68197088
+            "ultra": 840610,
+            "kujo": 68197000,
+            "k1": 144780
           },
           "ratios": {
             "dew": 1.089,
@@ -623,8 +656,9 @@ export const BENCHMARKS: BenchmarkDataset = {
             "goose": 1.8887,
             "faun": 2.4491,
             "blood": 1.4825,
-            "ultra": 6.1054,
-            "kujo": 495.3196
+            "ultra": 6.1055,
+            "kujo": 495.3298,
+            "k1": 1.0516
           }
         },
         {
@@ -632,15 +666,16 @@ export const BENCHMARKS: BenchmarkDataset = {
           "variant": "idiomatic",
           "ns": {
             "dew": 741050,
-            "dew_cc": 878024,
-            "c": 718093,
-            "rust": 714616,
-            "zig": 693763,
-            "goose": 633456,
-            "faun": 921467,
-            "blood": 748617,
-            "ultra": 3422183,
-            "kujo": 12372064235
+            "dew_cc": 878020,
+            "c": 718090,
+            "rust": 714620,
+            "zig": 693760,
+            "goose": 633460,
+            "faun": 921470,
+            "blood": 748620,
+            "ultra": 3422000,
+            "kujo": 12372000000,
+            "k1": 703160
           },
           "ratios": {
             "dew": 1.032,
@@ -651,108 +686,116 @@ export const BENCHMARKS: BenchmarkDataset = {
             "goose": 0.8821,
             "faun": 1.2832,
             "blood": 1.0425,
-            "ultra": 4.7657,
-            "kujo": 17229.0556
+            "ultra": 4.7654,
+            "kujo": 17229.0381,
+            "k1": 0.9792
           }
         },
         {
           "name": "sha256",
           "variant": "optimized",
           "ns": {
-            "dew": 630804,
-            "dew_cc": 1233765,
+            "dew": 630800,
+            "dew_cc": 1234000,
             "c": 624790,
-            "rust": 635368,
-            "zig": 587083,
-            "goose": 646252,
-            "faun": 809596,
-            "blood": 625162,
-            "ultra": 1946954,
-            "kujo": 3171568315
+            "rust": 635370,
+            "zig": 587080,
+            "goose": 646250,
+            "faun": 809600,
+            "blood": 625160,
+            "ultra": 1947000,
+            "kujo": 3172000000,
+            "k1": 633140
           },
           "ratios": {
             "dew": 1.0096,
-            "dew_cc": 1.9747,
+            "dew_cc": 1.9751,
             "c": 1,
             "rust": 1.0169,
             "zig": 0.9396,
-            "goose": 1.0344,
+            "goose": 1.0343,
             "faun": 1.2958,
             "blood": 1.0006,
             "ultra": 3.1162,
-            "kujo": 5076.2149
+            "kujo": 5076.9058,
+            "k1": 1.0134
           }
         },
         {
           "name": "chacha20",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1388251,
-            "dew_cc": 1452044,
-            "c": 1244177,
-            "rust": 1215981,
-            "zig": 1180326,
-            "goose": 1580496,
-            "faun": 3292587,
-            "blood": 1208315,
-            "ultra": 10318090,
-            "kujo": 27105031780
+            "dew": 1388000,
+            "dew_cc": 1452000,
+            "c": 1244000,
+            "rust": 1216000,
+            "zig": 1180000,
+            "goose": 1580000,
+            "faun": 3293000,
+            "blood": 1208000,
+            "ultra": 10318000,
+            "kujo": 27105000000,
+            "k1": 1290000
           },
           "ratios": {
             "dew": 1.1158,
-            "dew_cc": 1.1671,
+            "dew_cc": 1.1672,
             "c": 1,
-            "rust": 0.9773,
-            "zig": 0.9487,
-            "goose": 1.2703,
-            "faun": 2.6464,
-            "blood": 0.9712,
-            "ultra": 8.2931,
-            "kujo": 21785.511
+            "rust": 0.9775,
+            "zig": 0.9486,
+            "goose": 1.2701,
+            "faun": 2.6471,
+            "blood": 0.9711,
+            "ultra": 8.2942,
+            "kujo": 21788.5852,
+            "k1": 1.037
           }
         },
         {
           "name": "chacha20",
           "variant": "optimized",
           "ns": {
-            "dew": 270922,
-            "dew_cc": 323981,
-            "c": 253577,
-            "rust": 250359,
-            "zig": 248244,
-            "goose": 274268,
-            "faun": 1349612,
+            "dew": 270920,
+            "dew_cc": 323980,
+            "c": 253580,
+            "rust": 250360,
+            "zig": 248240,
+            "goose": 274270,
+            "faun": 1350000,
             "blood": 253140,
-            "ultra": 3629292,
-            "kujo": 7036608703
+            "ultra": 3629000,
+            "kujo": 7037000000,
+            "k1": 257630
           },
           "ratios": {
             "dew": 1.0684,
             "dew_cc": 1.2776,
             "c": 1,
             "rust": 0.9873,
-            "zig": 0.979,
+            "zig": 0.9789,
             "goose": 1.0816,
-            "faun": 5.3223,
+            "faun": 5.3238,
             "blood": 0.9983,
-            "ultra": 14.3124,
-            "kujo": 27749.3964
+            "ultra": 14.3111,
+            "kujo": 27750.6112,
+            "k1": 1.016
           }
         },
         {
           "name": "fft",
           "variant": "idiomatic",
           "ns": {
-            "dew": 131721,
-            "dew_cc": 135016,
-            "c": 126208,
-            "rust": 130921,
-            "zig": 135653,
-            "goose": 121881,
-            "faun": 208295,
-            "blood": 152263,
-            "ultra": 7932427,
-            "kujo": 88858194
+            "dew": 131720,
+            "dew_cc": 135020,
+            "c": 126210,
+            "rust": 130920,
+            "zig": 135650,
+            "goose": 121880,
+            "faun": 208290,
+            "blood": 152260,
+            "ultra": 7932000,
+            "kujo": 88858000,
+            "k1": 139630
           },
           "ratios": {
             "dew": 1.0437,
@@ -761,38 +804,41 @@ export const BENCHMARKS: BenchmarkDataset = {
             "rust": 1.0373,
             "zig": 1.0748,
             "goose": 0.9657,
-            "faun": 1.6504,
+            "faun": 1.6503,
             "blood": 1.2064,
-            "ultra": 62.852,
-            "kujo": 704.0615
+            "ultra": 62.8476,
+            "kujo": 704.0488,
+            "k1": 1.1063
           }
         },
         {
           "name": "fft",
           "variant": "optimized",
           "ns": {
-            "dew": 59134,
-            "dew_cc": 57771,
-            "c": 52522,
-            "rust": 49694,
+            "dew": 59130,
+            "dew_cc": 57770,
+            "c": 52520,
+            "rust": 49690,
             "zig": 59890,
-            "goose": 84933,
-            "faun": 114058,
-            "blood": 70103,
-            "ultra": 3745405,
-            "kujo": 65357360
+            "goose": 84930,
+            "faun": 114060,
+            "blood": 70100,
+            "ultra": 3745000,
+            "kujo": 65357000,
+            "k1": 59450
           },
           "ratios": {
             "dew": 1.1259,
-            "dew_cc": 1.0999,
+            "dew_cc": 1.1,
             "c": 1,
-            "rust": 0.9462,
+            "rust": 0.9461,
             "zig": 1.1403,
             "goose": 1.6171,
-            "faun": 2.1716,
+            "faun": 2.1717,
             "blood": 1.3347,
-            "ultra": 71.3112,
-            "kujo": 1244.3806
+            "ultra": 71.3062,
+            "kujo": 1244.4212,
+            "k1": 1.1319
           }
         }
       ],
@@ -803,48 +849,52 @@ export const BENCHMARKS: BenchmarkDataset = {
           "c": 1,
           "rust": 0.9992,
           "zig": 1.1105,
-          "goose": 1.2397,
-          "faun": 2.2099,
+          "goose": 1.2396,
+          "faun": 2.21,
           "blood": 1.2115,
-          "ultra": 10.6014,
-          "kujo": 3574.7083
+          "ultra": 10.6015,
+          "kujo": 3574.8655,
+          "k1": 1.0417
         },
         "idiomatic": {
           "dew": 0.9945,
           "dew_cc": 1.0228,
           "c": 1,
-          "rust": 1.0177,
+          "rust": 1.0178,
           "zig": 1.2224,
-          "goose": 1.1304,
-          "faun": 1.9844,
+          "goose": 1.1302,
+          "faun": 1.9845,
           "blood": 1.2378,
-          "ultra": 9.5208,
-          "kujo": 4186.2305
+          "ultra": 9.5213,
+          "kujo": 4186.3547,
+          "k1": 1.0313
         },
         "optimized": {
           "dew": 1.0724,
-          "dew_cc": 1.3427,
+          "dew_cc": 1.3428,
           "c": 1,
           "rust": 0.981,
           "zig": 1.0088,
           "goose": 1.3596,
-          "faun": 2.461,
+          "faun": 2.4612,
           "blood": 1.1857,
-          "ultra": 11.8046,
-          "kujo": 3052.5169
+          "ultra": 11.8042,
+          "kujo": 3052.6947,
+          "k1": 1.0522
         }
       },
       "buildMs": {
-        "dew": 106.1,
-        "dew_cc": 96.7,
-        "c": 605.9,
-        "rust": 2262.9,
-        "zig": 717.4,
-        "goose": 531.9,
-        "faun": 336.6,
+        "dew": 106,
+        "dew_cc": 97,
+        "c": 606,
+        "rust": 2263,
+        "zig": 717,
+        "goose": 532,
+        "faun": 337,
         "blood": 400,
         "ultra": 15,
-        "kujo": 25.7
+        "kujo": 26,
+        "k1": 464
       },
       "binKiB": {
         "dew": 206.1,
@@ -852,11 +902,12 @@ export const BENCHMARKS: BenchmarkDataset = {
         "c": 33.3,
         "rust": 1971.9,
         "zig": 1191.1,
-        "goose": 99.3,
+        "goose": 99.2,
         "faun": 76.9,
         "blood": 156.3,
         "ultra": 114.9,
-        "kujo": 0
+        "kujo": 0,
+        "k1": 162.3
       }
     },
     {
@@ -867,84 +918,90 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "json_parse",
           "variant": "idiomatic",
           "ns": {
-            "dew": 109304,
-            "dew_cc": 108177,
-            "c": 117736,
-            "rust": 58551,
-            "zig": 63648,
-            "goose": 66995,
-            "faun": 147653,
-            "blood": 88592,
-            "ultra": 193578,
-            "kujo": 86256706
+            "dew": 109300,
+            "dew_cc": 108180,
+            "c": 117740,
+            "rust": 58550,
+            "zig": 63650,
+            "goose": 67000,
+            "faun": 147650,
+            "blood": 88590,
+            "ultra": 193580,
+            "kujo": 86257000,
+            "k1": 79390
           },
           "ratios": {
-            "dew": 0.9284,
+            "dew": 0.9283,
             "dew_cc": 0.9188,
             "c": 1,
             "rust": 0.4973,
             "zig": 0.5406,
-            "goose": 0.569,
-            "faun": 1.2541,
-            "blood": 0.7525,
-            "ultra": 1.6442,
-            "kujo": 732.6281
+            "goose": 0.5691,
+            "faun": 1.254,
+            "blood": 0.7524,
+            "ultra": 1.6441,
+            "kujo": 732.6057,
+            "k1": 0.6743
           }
         },
         {
           "name": "json_parse",
           "variant": "optimized",
           "ns": {
-            "dew": 78547,
-            "dew_cc": 70365,
-            "c": 54561,
-            "rust": 52337,
-            "zig": 50291,
-            "goose": 59133,
-            "faun": 100902,
-            "blood": 56847,
-            "ultra": 153728,
-            "kujo": 28560502
+            "dew": 78550,
+            "dew_cc": 70360,
+            "c": 54560,
+            "rust": 52340,
+            "zig": 50290,
+            "goose": 59130,
+            "faun": 100900,
+            "blood": 56850,
+            "ultra": 153730,
+            "kujo": 28561000,
+            "k1": 54410
           },
           "ratios": {
-            "dew": 1.4396,
-            "dew_cc": 1.2897,
+            "dew": 1.4397,
+            "dew_cc": 1.2896,
             "c": 1,
-            "rust": 0.9592,
+            "rust": 0.9593,
             "zig": 0.9217,
             "goose": 1.0838,
             "faun": 1.8493,
-            "blood": 1.0419,
-            "ultra": 2.8175,
-            "kujo": 523.46
+            "blood": 1.042,
+            "ultra": 2.8176,
+            "kujo": 523.4787,
+            "k1": 0.9973
           }
         },
         {
           "name": "csv_parse",
           "variant": "idiomatic",
           "ns": {
-            "dew": 372447,
-            "dew_cc": 433778,
-            "c": 395922,
+            "dew": 372450,
+            "dew_cc": 433780,
+            "c": 395920,
             "rust": 595960,
-            "zig": 443041,
-            "goose": 392312,
-            "faun": 701721,
-            "blood": 610369,
-            "ultra": 783626,
-            "kujo": 354612905
+            "zig": 443040,
+            "goose": 392310,
+            "faun": 701720,
+            "blood": 610370,
+            "ultra": 783630,
+            "kujo": 354613000,
+            "k1": 463560
           },
           "ratios": {
             "dew": 0.9407,
             "dew_cc": 1.0956,
             "c": 1,
-            "rust": 1.5052,
+            "rust": 1.5053,
             "zig": 1.119,
             "goose": 0.9909,
             "faun": 1.7724,
             "blood": 1.5416,
-            "ultra": 1.9792,
-            "kujo": 895.6636
+            "ultra": 1.9793,
+            "kujo": 895.6683,
+            "k1": 1.1708
           }
         },
         {
@@ -952,15 +1009,16 @@ export const BENCHMARKS: BenchmarkDataset = {
           "variant": "optimized",
           "ns": {
             "dew": 249880,
-            "dew_cc": 216608,
-            "c": 218998,
-            "rust": 212124,
-            "zig": 263739,
-            "goose": 376034,
-            "faun": 464254,
-            "blood": 255138,
-            "ultra": 727274,
-            "kujo": 187201943
+            "dew_cc": 216610,
+            "c": 219000,
+            "rust": 212120,
+            "zig": 263740,
+            "goose": 376030,
+            "faun": 464250,
+            "blood": 255140,
+            "ultra": 727270,
+            "kujo": 187202000,
+            "k1": 216540
           },
           "ratios": {
             "dew": 1.141,
@@ -968,27 +1026,29 @@ export const BENCHMARKS: BenchmarkDataset = {
             "c": 1,
             "rust": 0.9686,
             "zig": 1.2043,
-            "goose": 1.7171,
+            "goose": 1.717,
             "faun": 2.1199,
             "blood": 1.165,
             "ultra": 3.3209,
-            "kujo": 854.8112
+            "kujo": 854.8037,
+            "k1": 0.9888
           }
         },
         {
           "name": "base64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 284513,
-            "dew_cc": 207872,
-            "c": 219906,
-            "rust": 274175,
-            "zig": 214048,
-            "goose": 246773,
-            "faun": 457852,
-            "blood": 290185,
-            "ultra": 465613,
-            "kujo": 408999900
+            "dew": 284510,
+            "dew_cc": 207870,
+            "c": 219910,
+            "rust": 274180,
+            "zig": 214050,
+            "goose": 246770,
+            "faun": 457850,
+            "blood": 290190,
+            "ultra": 465610,
+            "kujo": 409000000,
+            "k1": 227410
           },
           "ratios": {
             "dew": 1.2938,
@@ -996,59 +1056,63 @@ export const BENCHMARKS: BenchmarkDataset = {
             "c": 1,
             "rust": 1.2468,
             "zig": 0.9734,
-            "goose": 1.1222,
+            "goose": 1.1221,
             "faun": 2.082,
             "blood": 1.3196,
             "ultra": 2.1173,
-            "kujo": 1859.8851
+            "kujo": 1859.8518,
+            "k1": 1.0341
           }
         },
         {
           "name": "base64",
           "variant": "optimized",
           "ns": {
-            "dew": 131786,
-            "dew_cc": 195827,
+            "dew": 131790,
+            "dew_cc": 195830,
             "c": 197470,
-            "rust": 250026,
-            "zig": 191766,
-            "goose": 182002,
-            "faun": 362032,
-            "blood": 213019,
-            "ultra": 310119,
-            "kujo": 324081641
+            "rust": 250030,
+            "zig": 191770,
+            "goose": 182000,
+            "faun": 362030,
+            "blood": 213020,
+            "ultra": 310120,
+            "kujo": 324082000,
+            "k1": 194160
           },
           "ratios": {
             "dew": 0.6674,
             "dew_cc": 0.9917,
             "c": 1,
-            "rust": 1.2661,
+            "rust": 1.2662,
             "zig": 0.9711,
             "goose": 0.9217,
-            "faun": 1.8334,
+            "faun": 1.8333,
             "blood": 1.0787,
             "ultra": 1.5705,
-            "kujo": 1641.169
+            "kujo": 1641.1708,
+            "k1": 0.9832
           }
         },
         {
           "name": "lz_compress",
           "variant": "idiomatic",
           "ns": {
-            "dew": 261483,
-            "dew_cc": 465652,
+            "dew": 261480,
+            "dew_cc": 465650,
             "c": 189070,
-            "rust": 252901,
-            "zig": 199014,
-            "goose": 264809,
-            "faun": 477273,
+            "rust": 252900,
+            "zig": 199010,
+            "goose": 264810,
+            "faun": 477270,
             "blood": 276930,
-            "ultra": 476148,
-            "kujo": 255863183
+            "ultra": 476150,
+            "kujo": 255863000,
+            "k1": 195280
           },
           "ratios": {
             "dew": 1.383,
-            "dew_cc": 2.4629,
+            "dew_cc": 2.4628,
             "c": 1,
             "rust": 1.3376,
             "zig": 1.0526,
@@ -1056,51 +1120,55 @@ export const BENCHMARKS: BenchmarkDataset = {
             "faun": 2.5243,
             "blood": 1.4647,
             "ultra": 2.5184,
-            "kujo": 1353.2722
+            "kujo": 1353.2713,
+            "k1": 1.0328
           }
         },
         {
           "name": "lz_compress",
           "variant": "optimized",
           "ns": {
-            "dew": 190385,
-            "dew_cc": 352585,
-            "c": 169638,
+            "dew": 190380,
+            "dew_cc": 352580,
+            "c": 169640,
             "rust": 166560,
             "zig": 165120,
-            "goose": 213953,
-            "faun": 373342,
+            "goose": 213950,
+            "faun": 373340,
             "blood": 178330,
-            "ultra": 214002,
-            "kujo": 219796275
+            "ultra": 214000,
+            "kujo": 219796000,
+            "k1": 173240
           },
           "ratios": {
             "dew": 1.1223,
-            "dew_cc": 2.0785,
+            "dew_cc": 2.0784,
             "c": 1,
-            "rust": 0.9819,
+            "rust": 0.9818,
             "zig": 0.9734,
             "goose": 1.2612,
             "faun": 2.2008,
             "blood": 1.0512,
             "ultra": 1.2615,
-            "kujo": 1295.6783
+            "kujo": 1295.6614,
+            "k1": 1.0212
           }
         },
         {
           "name": "expr_eval",
           "variant": "idiomatic",
           "ns": {
-            "dew": 354855,
-            "dew_cc": 381388,
-            "c": 253742,
-            "rust": 256177,
-            "zig": 236251,
-            "goose": 331023,
-            "faun": 744509,
-            "blood": 343052,
+            "dew": 354860,
+            "dew_cc": 381390,
+            "c": 253740,
+            "rust": 256180,
+            "zig": 236250,
+            "goose": 331020,
+            "faun": 744510,
+            "blood": 343050,
             "ultra": 550820,
-            "kujo": 261471883
+            "kujo": 261472000,
+            "k1": 249670
           },
           "ratios": {
             "dew": 1.3985,
@@ -1112,87 +1180,94 @@ export const BENCHMARKS: BenchmarkDataset = {
             "faun": 2.9341,
             "blood": 1.352,
             "ultra": 2.1708,
-            "kujo": 1030.4636
+            "kujo": 1030.4721,
+            "k1": 0.984
           }
         },
         {
           "name": "expr_eval",
           "variant": "optimized",
           "ns": {
-            "dew": 243954,
-            "dew_cc": 317896,
+            "dew": 243950,
+            "dew_cc": 317900,
             "c": 201420,
-            "rust": 242116,
-            "zig": 210137,
-            "goose": 270194,
-            "faun": 430906,
-            "blood": 276143,
-            "ultra": 485459,
-            "kujo": 139410081
+            "rust": 242120,
+            "zig": 210140,
+            "goose": 270190,
+            "faun": 430910,
+            "blood": 276140,
+            "ultra": 485460,
+            "kujo": 139410000,
+            "k1": 254820
           },
           "ratios": {
             "dew": 1.2112,
             "dew_cc": 1.5783,
             "c": 1,
-            "rust": 1.202,
+            "rust": 1.2021,
             "zig": 1.0433,
             "goose": 1.3414,
-            "faun": 2.1393,
+            "faun": 2.1394,
             "blood": 1.371,
             "ultra": 2.4102,
-            "kujo": 692.1362
+            "kujo": 692.1358,
+            "k1": 1.2651
           }
         }
       ],
       "geomean": {
         "all": {
           "dew": 1.1253,
-          "dew_cc": 1.3077,
+          "dew_cc": 1.3076,
           "c": 1,
-          "rust": 1.0575,
+          "rust": 1.0576,
           "zig": 0.9551,
           "goose": 1.1287,
           "faun": 2.0251,
           "blood": 1.1905,
           "ultra": 2.1019,
-          "kujo": 1011.4696
+          "kujo": 1011.4674,
+          "k1": 1.0039
         },
         "idiomatic": {
-          "dew": 1.1693,
+          "dew": 1.1692,
           "dew_cc": 1.2864,
           "c": 1,
           "rust": 1.0474,
           "zig": 0.8959,
-          "goose": 1.0294,
-          "faun": 2.0277,
+          "goose": 1.0295,
+          "faun": 2.0276,
           "blood": 1.2483,
           "ultra": 2.0663,
-          "kujo": 1112.2092
+          "kujo": 1112.2013,
+          "k1": 0.9633
         },
         "optimized": {
-          "dew": 1.083,
-          "dew_cc": 1.3293,
+          "dew": 1.0831,
+          "dew_cc": 1.3292,
           "c": 1,
-          "rust": 1.0678,
+          "rust": 1.0679,
           "zig": 1.0183,
           "goose": 1.2375,
           "faun": 2.0225,
           "blood": 1.1354,
           "ultra": 2.1381,
-          "kujo": 919.8545
+          "kujo": 919.8572,
+          "k1": 1.0461
         }
       },
       "buildMs": {
-        "dew": 116.3,
-        "dew_cc": 59.4,
-        "c": 548.8,
-        "rust": 2471.2,
-        "zig": 1453.7,
+        "dew": 116,
+        "dew_cc": 59,
+        "c": 549,
+        "rust": 2471,
+        "zig": 1454,
         "goose": 661,
-        "faun": 235.3,
-        "blood": 409.2,
-        "ultra": 6.8,
-        "kujo": 27.7
+        "faun": 235,
+        "blood": 409,
+        "ultra": 7,
+        "kujo": 28,
+        "k1": 726
       },
       "binKiB": {
         "dew": 238.1,
@@ -1204,7 +1279,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "faun": 82.7,
         "blood": 180.9,
         "ultra": 68.1,
-        "kujo": 0
+        "kujo": 0,
+        "k1": 185.6
       }
     },
     {
@@ -1215,16 +1291,17 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "sort_u64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 11957351,
-            "dew_cc": 47797583,
-            "c": 49289828,
-            "rust": 11267985,
-            "zig": 40831863,
-            "goose": 16204513,
-            "faun": 54604094,
-            "blood": 8161057,
-            "ultra": 61697915,
-            "kujo": 9586203981
+            "dew": 11957000,
+            "dew_cc": 47798000,
+            "c": 49290000,
+            "rust": 11268000,
+            "zig": 40832000,
+            "goose": 16205000,
+            "faun": 54604000,
+            "blood": 8161000,
+            "ultra": 61698000,
+            "kujo": 9586000000,
+            "k1": 46568000
           },
           "ratios": {
             "dew": 0.2426,
@@ -1236,23 +1313,25 @@ export const BENCHMARKS: BenchmarkDataset = {
             "faun": 1.1078,
             "blood": 0.1656,
             "ultra": 1.2517,
-            "kujo": 194.4865
+            "kujo": 194.4816,
+            "k1": 0.9448
           }
         },
         {
           "name": "sort_u64",
           "variant": "optimized",
           "ns": {
-            "dew": 10309364,
-            "dew_cc": 15664267,
-            "c": 14748486,
-            "rust": 10581355,
-            "zig": 9565686,
-            "goose": 9993661,
-            "faun": 16774203,
-            "blood": 14271991,
-            "ultra": 20425254,
-            "kujo": 4402133849
+            "dew": 10309000,
+            "dew_cc": 15664000,
+            "c": 14748000,
+            "rust": 10581000,
+            "zig": 9566000,
+            "goose": 9994000,
+            "faun": 16774000,
+            "blood": 14272000,
+            "ultra": 20425000,
+            "kujo": 4402000000,
+            "k1": 9816000
           },
           "ratios": {
             "dew": 0.699,
@@ -1260,27 +1339,29 @@ export const BENCHMARKS: BenchmarkDataset = {
             "c": 1,
             "rust": 0.7175,
             "zig": 0.6486,
-            "goose": 0.6776,
+            "goose": 0.6777,
             "faun": 1.1374,
             "blood": 0.9677,
             "ultra": 1.3849,
-            "kujo": 298.4804
+            "kujo": 298.4811,
+            "k1": 0.6656
           }
         },
         {
           "name": "sort_u32",
           "variant": "idiomatic",
           "ns": {
-            "dew": 10847976,
-            "dew_cc": 48472942,
-            "c": 46664164,
-            "rust": 11092475,
-            "zig": 37040148,
-            "goose": 15208089,
-            "faun": 54188283,
-            "blood": 6921487,
-            "ultra": 65483219,
-            "kujo": 4467845686
+            "dew": 10848000,
+            "dew_cc": 48473000,
+            "c": 46664000,
+            "rust": 11092000,
+            "zig": 37040000,
+            "goose": 15208000,
+            "faun": 54188000,
+            "blood": 6921000,
+            "ultra": 65483000,
+            "kujo": 4468000000,
+            "k1": 46078000
           },
           "ratios": {
             "dew": 0.2325,
@@ -1292,147 +1373,158 @@ export const BENCHMARKS: BenchmarkDataset = {
             "faun": 1.1612,
             "blood": 0.1483,
             "ultra": 1.4033,
-            "kujo": 95.7447
+            "kujo": 95.7483,
+            "k1": 0.9874
           }
         },
         {
           "name": "sort_u32",
           "variant": "optimized",
           "ns": {
-            "dew": 3454702,
-            "dew_cc": 4958338,
-            "c": 3741992,
-            "rust": 3303067,
-            "zig": 3379945,
-            "goose": 3295823,
-            "faun": 7167635,
-            "blood": 4237949,
-            "ultra": 9606242,
-            "kujo": 4881322141
+            "dew": 3455000,
+            "dew_cc": 4958000,
+            "c": 3742000,
+            "rust": 3303000,
+            "zig": 3380000,
+            "goose": 3296000,
+            "faun": 7168000,
+            "blood": 4238000,
+            "ultra": 9606000,
+            "kujo": 4881000000,
+            "k1": 4644000
           },
           "ratios": {
-            "dew": 0.9232,
-            "dew_cc": 1.3251,
+            "dew": 0.9233,
+            "dew_cc": 1.325,
             "c": 1,
             "rust": 0.8827,
-            "zig": 0.9032,
+            "zig": 0.9033,
             "goose": 0.8808,
-            "faun": 1.9155,
+            "faun": 1.9156,
             "blood": 1.1325,
             "ultra": 2.5671,
-            "kujo": 1304.4716
+            "kujo": 1304.3827,
+            "k1": 1.241
           }
         },
         {
           "name": "binary_search",
           "variant": "idiomatic",
           "ns": {
-            "dew": 10627682,
-            "dew_cc": 11304654,
-            "c": 10141699,
-            "rust": 10795477,
-            "zig": 10571767,
-            "goose": 10202213,
-            "faun": 15041096,
-            "blood": 10573911,
-            "ultra": 11232319,
-            "kujo": 7078308110
+            "dew": 10628000,
+            "dew_cc": 11305000,
+            "c": 10142000,
+            "rust": 10795000,
+            "zig": 10572000,
+            "goose": 10202000,
+            "faun": 15041000,
+            "blood": 10574000,
+            "ultra": 11232000,
+            "kujo": 7078000000,
+            "k1": 13690000
           },
           "ratios": {
             "dew": 1.0479,
             "dew_cc": 1.1147,
             "c": 1,
-            "rust": 1.0645,
+            "rust": 1.0644,
             "zig": 1.0424,
-            "goose": 1.006,
-            "faun": 1.4831,
+            "goose": 1.0059,
+            "faun": 1.483,
             "blood": 1.0426,
             "ultra": 1.1075,
-            "kujo": 697.9411
+            "kujo": 697.89,
+            "k1": 1.3498
           }
         },
         {
           "name": "binary_search",
           "variant": "optimized",
           "ns": {
-            "dew": 4222445,
-            "dew_cc": 4036398,
-            "c": 3949098,
-            "rust": 4026296,
-            "zig": 4183712,
-            "goose": 9993540,
-            "faun": 5395314,
-            "blood": 10124276,
-            "ultra": 11353186,
-            "kujo": 1281491562
+            "dew": 4222000,
+            "dew_cc": 4036000,
+            "c": 3949000,
+            "rust": 4026000,
+            "zig": 4184000,
+            "goose": 9994000,
+            "faun": 5395000,
+            "blood": 10124000,
+            "ultra": 11353000,
+            "kujo": 1281000000,
+            "k1": 10407000
           },
           "ratios": {
-            "dew": 1.0692,
-            "dew_cc": 1.0221,
+            "dew": 1.0691,
+            "dew_cc": 1.022,
             "c": 1,
             "rust": 1.0195,
-            "zig": 1.0594,
-            "goose": 2.5306,
+            "zig": 1.0595,
+            "goose": 2.5308,
             "faun": 1.3662,
             "blood": 2.5637,
             "ultra": 2.8749,
-            "kujo": 324.5023
+            "kujo": 324.3859,
+            "k1": 2.6354
           }
         },
         {
           "name": "string_search",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1372602,
-            "dew_cc": 7783668,
-            "c": 2728427,
-            "rust": 3066330,
-            "zig": 2621441,
-            "goose": 2151601,
-            "faun": 6769546,
-            "blood": 3074312,
-            "ultra": 6527065,
-            "kujo": 849724450
+            "dew": 1373000,
+            "dew_cc": 7784000,
+            "c": 2728000,
+            "rust": 3066000,
+            "zig": 2621000,
+            "goose": 2152000,
+            "faun": 6770000,
+            "blood": 3074000,
+            "ultra": 6527000,
+            "kujo": 849724000,
+            "k1": 2484000
           },
           "ratios": {
-            "dew": 0.5031,
-            "dew_cc": 2.8528,
+            "dew": 0.5033,
+            "dew_cc": 2.8534,
             "c": 1,
-            "rust": 1.1238,
+            "rust": 1.1239,
             "zig": 0.9608,
-            "goose": 0.7886,
-            "faun": 2.4811,
+            "goose": 0.7889,
+            "faun": 2.4817,
             "blood": 1.1268,
-            "ultra": 2.3922,
-            "kujo": 311.4338
+            "ultra": 2.3926,
+            "kujo": 311.4824,
+            "k1": 0.9106
           }
         },
         {
           "name": "string_search",
           "variant": "optimized",
           "ns": {
-            "dew": 138035,
-            "dew_cc": 412077,
-            "c": 239156,
+            "dew": 138030,
+            "dew_cc": 412080,
+            "c": 239160,
             "rust": 249900,
-            "zig": 247359,
-            "goose": 4242332,
-            "faun": 2392255,
-            "blood": 337836,
-            "ultra": 5948118,
-            "kujo": 364915161
+            "zig": 247360,
+            "goose": 4242000,
+            "faun": 2392000,
+            "blood": 337840,
+            "ultra": 5948000,
+            "kujo": 364915000,
+            "k1": 230460
           },
           "ratios": {
-            "dew": 0.5772,
+            "dew": 0.5771,
             "dew_cc": 1.723,
             "c": 1,
             "rust": 1.0449,
             "zig": 1.0343,
-            "goose": 17.7388,
-            "faun": 10.0029,
+            "goose": 17.7371,
+            "faun": 10.0017,
             "blood": 1.4126,
-            "ultra": 24.8713,
-            "kujo": 1525.8457
+            "ultra": 24.8704,
+            "kujo": 1525.8195,
+            "k1": 0.9636
           }
         }
       ],
@@ -1447,19 +1539,21 @@ export const BENCHMARKS: BenchmarkDataset = {
           "faun": 1.8562,
           "blood": 0.7627,
           "ultra": 2.4217,
-          "kujo": 408.8212
+          "kujo": 408.8035,
+          "k1": 1.116
         },
         "idiomatic": {
           "dew": 0.4153,
-          "dew_cc": 1.3378,
+          "dew_cc": 1.3379,
           "c": 1,
           "rust": 0.5049,
           "zig": 0.9009,
           "goose": 0.54,
-          "faun": 1.475,
+          "faun": 1.4751,
           "blood": 0.4121,
           "ultra": 1.4688,
-          "kujo": 252.2303
+          "kujo": 252.2363,
+          "k1": 1.0348
         },
         "optimized": {
           "dew": 0.7944,
@@ -1467,24 +1561,26 @@ export const BENCHMARKS: BenchmarkDataset = {
           "c": 1,
           "rust": 0.9063,
           "zig": 0.8951,
-          "goose": 2.2751,
+          "goose": 2.2752,
           "faun": 2.3359,
           "blood": 1.4115,
-          "ultra": 3.993,
-          "kujo": 662.6279
+          "ultra": 3.9929,
+          "kujo": 662.5547,
+          "k1": 1.2035
         }
       },
       "buildMs": {
-        "dew": 60.2,
-        "dew_cc": 38.5,
-        "c": 443.7,
+        "dew": 60,
+        "dew_cc": 38,
+        "c": 444,
         "rust": 2334,
-        "zig": 1171.8,
-        "goose": 1301.3,
-        "faun": 203.3,
-        "blood": 1005.9,
+        "zig": 1172,
+        "goose": 1301,
+        "faun": 203,
+        "blood": 1006,
         "ultra": 6,
-        "kujo": 33.5
+        "kujo": 34,
+        "k1": 373
       },
       "binKiB": {
         "dew": 437.3,
@@ -1496,7 +1592,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "faun": 64.6,
         "blood": 217.2,
         "ultra": 51.3,
-        "kujo": 0
+        "kujo": 0,
+        "k1": 173.4
       }
     },
     {
@@ -1508,43 +1605,46 @@ export const BENCHMARKS: BenchmarkDataset = {
           "variant": "idiomatic",
           "ns": {
             "dew": 775670,
-            "dew_cc": 900338,
-            "c": 496028,
-            "rust": 696554,
-            "zig": 845596,
-            "goose": 830041,
-            "faun": 1108852,
-            "blood": 526362,
-            "ultra": 1528135,
-            "kujo": 190581613
+            "dew_cc": 900340,
+            "c": 496030,
+            "rust": 696550,
+            "zig": 845600,
+            "goose": 830040,
+            "faun": 1109000,
+            "blood": 526360,
+            "ultra": 1528000,
+            "kujo": 190582000,
+            "k1": 511200
           },
           "ratios": {
             "dew": 1.5638,
             "dew_cc": 1.8151,
             "c": 1,
-            "rust": 1.4043,
+            "rust": 1.4042,
             "zig": 1.7047,
             "goose": 1.6734,
-            "faun": 2.2355,
-            "blood": 1.0612,
-            "ultra": 3.0807,
-            "kujo": 384.2154
+            "faun": 2.2358,
+            "blood": 1.0611,
+            "ultra": 3.0805,
+            "kujo": 384.2147,
+            "k1": 1.0306
           }
         },
         {
           "name": "dijkstra",
           "variant": "optimized",
           "ns": {
-            "dew": 365852,
-            "dew_cc": 415067,
+            "dew": 365850,
+            "dew_cc": 415070,
             "c": 365120,
-            "rust": 362121,
-            "zig": 360233,
-            "goose": 392746,
+            "rust": 362120,
+            "zig": 360230,
+            "goose": 392750,
             "faun": 924730,
-            "blood": 429213,
-            "ultra": 1041836,
-            "kujo": 80519353
+            "blood": 429210,
+            "ultra": 1042000,
+            "kujo": 80519000,
+            "k1": 367830
           },
           "ratios": {
             "dew": 1.002,
@@ -1555,80 +1655,86 @@ export const BENCHMARKS: BenchmarkDataset = {
             "goose": 1.0757,
             "faun": 2.5327,
             "blood": 1.1755,
-            "ultra": 2.8534,
-            "kujo": 220.5285
+            "ultra": 2.8539,
+            "kujo": 220.5275,
+            "k1": 1.0074
           }
         },
         {
           "name": "kruskal_mst",
           "variant": "idiomatic",
           "ns": {
-            "dew": 746543,
-            "dew_cc": 2474290,
-            "c": 2398723,
-            "rust": 684036,
-            "zig": 2400134,
-            "goose": 934631,
-            "faun": 4056897,
-            "blood": 2180476,
-            "ultra": 3481693,
-            "kujo": 255205666
+            "dew": 746540,
+            "dew_cc": 2474000,
+            "c": 2399000,
+            "rust": 684040,
+            "zig": 2400000,
+            "goose": 934630,
+            "faun": 4057000,
+            "blood": 2180000,
+            "ultra": 3482000,
+            "kujo": 255206000,
+            "k1": 2415000
           },
           "ratios": {
             "dew": 0.3112,
-            "dew_cc": 1.0315,
+            "dew_cc": 1.0313,
             "c": 1,
-            "rust": 0.2852,
-            "zig": 1.0006,
+            "rust": 0.2851,
+            "zig": 1.0004,
             "goose": 0.3896,
-            "faun": 1.6913,
-            "blood": 0.909,
-            "ultra": 1.4515,
-            "kujo": 106.3923
+            "faun": 1.6911,
+            "blood": 0.9087,
+            "ultra": 1.4514,
+            "kujo": 106.3802,
+            "k1": 1.0067
           }
         },
         {
           "name": "kruskal_mst",
           "variant": "optimized",
           "ns": {
-            "dew": 237089,
-            "dew_cc": 266078,
-            "c": 198127,
-            "rust": 195217,
+            "dew": 237090,
+            "dew_cc": 266080,
+            "c": 198130,
+            "rust": 195220,
             "zig": 205630,
-            "goose": 217073,
-            "faun": 733604,
-            "blood": 251581,
+            "goose": 217070,
+            "faun": 733600,
+            "blood": 251580,
             "ultra": 490260,
-            "kujo": 148735556
+            "kujo": 148736000,
+            "k1": 198830
           },
           "ratios": {
-            "dew": 1.1967,
+            "dew": 1.1966,
             "dew_cc": 1.343,
             "c": 1,
             "rust": 0.9853,
             "zig": 1.0379,
             "goose": 1.0956,
-            "faun": 3.7027,
+            "faun": 3.7026,
             "blood": 1.2698,
-            "ultra": 2.4745,
-            "kujo": 750.7082
+            "ultra": 2.4744,
+            "kujo": 750.699,
+            "k1": 1.0035
           }
         },
         {
           "name": "graph_scc_bfs",
           "variant": "idiomatic",
           "ns": {
-            "dew": 562704,
-            "dew_cc": 474001,
-            "c": 269998,
-            "rust": 365475,
-            "zig": 471254,
-            "goose": 399522,
-            "faun": 776048,
-            "blood": 378299,
-            "ultra": 1142225,
-            "kujo": 114214824
+            "dew": 562700,
+            "dew_cc": 474000,
+            "c": 270000,
+            "rust": 365480,
+            "zig": 471250,
+            "goose": 399520,
+            "faun": 776050,
+            "blood": 378300,
+            "ultra": 1142000,
+            "kujo": 114215000,
+            "k1": 164280
           },
           "ratios": {
             "dew": 2.0841,
@@ -1639,36 +1745,39 @@ export const BENCHMARKS: BenchmarkDataset = {
             "goose": 1.4797,
             "faun": 2.8743,
             "blood": 1.4011,
-            "ultra": 4.2305,
-            "kujo": 423.021
+            "ultra": 4.2296,
+            "kujo": 423.0185,
+            "k1": 0.6084
           }
         },
         {
           "name": "graph_scc_bfs",
           "variant": "optimized",
           "ns": {
-            "dew": 153488,
-            "dew_cc": 248783,
-            "c": 108895,
-            "rust": 142511,
-            "zig": 98851,
-            "goose": 164086,
+            "dew": 153490,
+            "dew_cc": 248780,
+            "c": 108890,
+            "rust": 142510,
+            "zig": 98850,
+            "goose": 164090,
             "faun": 422160,
-            "blood": 156939,
-            "ultra": 483765,
-            "kujo": 42591969
+            "blood": 156940,
+            "ultra": 483760,
+            "kujo": 42592000,
+            "k1": 112150
           },
           "ratios": {
-            "dew": 1.4095,
-            "dew_cc": 2.2846,
+            "dew": 1.4096,
+            "dew_cc": 2.2847,
             "c": 1,
-            "rust": 1.3087,
+            "rust": 1.3088,
             "zig": 0.9078,
-            "goose": 1.5068,
-            "faun": 3.8768,
-            "blood": 1.4412,
-            "ultra": 4.4425,
-            "kujo": 391.1288
+            "goose": 1.5069,
+            "faun": 3.8769,
+            "blood": 1.4413,
+            "ultra": 4.4426,
+            "kujo": 391.147,
+            "k1": 1.0299
           }
         }
       ],
@@ -1677,25 +1786,27 @@ export const BENCHMARKS: BenchmarkDataset = {
           "dew": 1.094,
           "dew_cc": 1.5016,
           "c": 1,
-          "rust": 0.9408,
+          "rust": 0.9407,
           "zig": 1.1849,
           "goose": 1.0939,
           "faun": 2.7088,
-          "blood": 1.1947,
-          "ultra": 2.8988,
-          "kujo": 322.2432
+          "blood": 1.1946,
+          "ultra": 2.8987,
+          "kujo": 322.2383,
+          "k1": 0.9324
         },
         "idiomatic": {
           "dew": 1.0047,
-          "dew_cc": 1.4868,
+          "dew_cc": 1.4867,
           "c": 1,
-          "rust": 0.8154,
-          "zig": 1.4386,
+          "rust": 0.8153,
+          "zig": 1.4385,
           "goose": 0.9881,
           "faun": 2.215,
-          "blood": 1.1056,
-          "ultra": 2.6645,
-          "kujo": 258.5923
+          "blood": 1.1055,
+          "ultra": 2.6642,
+          "kujo": 258.5819,
+          "k1": 0.8578
         },
         "optimized": {
           "dew": 1.1912,
@@ -1706,21 +1817,23 @@ export const BENCHMARKS: BenchmarkDataset = {
           "goose": 1.211,
           "faun": 3.3128,
           "blood": 1.2909,
-          "ultra": 3.1537,
-          "kujo": 401.5613
+          "ultra": 3.1539,
+          "kujo": 401.5653,
+          "k1": 1.0135
         }
       },
       "buildMs": {
-        "dew": 49.8,
-        "dew_cc": 43.6,
+        "dew": 50,
+        "dew_cc": 44,
         "c": 279,
-        "rust": 2266.3,
-        "zig": 813.1,
-        "goose": 595.6,
-        "faun": 143.7,
-        "blood": 459.4,
-        "ultra": 4.9,
-        "kujo": 25.9
+        "rust": 2266,
+        "zig": 813,
+        "goose": 596,
+        "faun": 144,
+        "blood": 459,
+        "ultra": 5,
+        "kujo": 26,
+        "k1": 536
       },
       "binKiB": {
         "dew": 270.1,
@@ -1732,7 +1845,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "faun": 59.4,
         "blood": 172.6,
         "ultra": 46.3,
-        "kujo": 0
+        "kujo": 0,
+        "k1": 162.3
       }
     },
     {
@@ -1743,100 +1857,107 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "hashmap_u64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2647826,
-            "dew_cc": 3180330,
-            "c": 3283815,
-            "rust": 1875948,
-            "zig": 4485018,
-            "goose": 2300740,
-            "faun": 5480560,
-            "blood": 1384051,
-            "ultra": 4171669,
-            "kujo": 612364713
+            "dew": 2648000,
+            "dew_cc": 3180000,
+            "c": 3284000,
+            "rust": 1876000,
+            "zig": 4485000,
+            "goose": 2301000,
+            "faun": 5481000,
+            "blood": 1384000,
+            "ultra": 4172000,
+            "kujo": 612365000,
+            "k1": 2242000
           },
           "ratios": {
             "dew": 0.8063,
-            "dew_cc": 0.9685,
+            "dew_cc": 0.9683,
             "c": 1,
             "rust": 0.5713,
-            "zig": 1.3658,
-            "goose": 0.7006,
+            "zig": 1.3657,
+            "goose": 0.7007,
             "faun": 1.669,
-            "blood": 0.4215,
+            "blood": 0.4214,
             "ultra": 1.2704,
-            "kujo": 186.4797
+            "kujo": 186.4692,
+            "k1": 0.6827
           }
         },
         {
           "name": "hashmap_u64",
           "variant": "optimized",
           "ns": {
-            "dew": 1106544,
-            "dew_cc": 1248914,
-            "c": 1050683,
-            "rust": 1062574,
-            "zig": 1043731,
-            "goose": 1100708,
-            "faun": 3047682,
-            "blood": 1234317,
-            "ultra": 1635085,
-            "kujo": 412200422
+            "dew": 1107000,
+            "dew_cc": 1249000,
+            "c": 1051000,
+            "rust": 1063000,
+            "zig": 1044000,
+            "goose": 1101000,
+            "faun": 3048000,
+            "blood": 1234000,
+            "ultra": 1635000,
+            "kujo": 412200000,
+            "k1": 1067000
           },
           "ratios": {
-            "dew": 1.0532,
-            "dew_cc": 1.1887,
+            "dew": 1.0533,
+            "dew_cc": 1.1884,
             "c": 1,
-            "rust": 1.0113,
-            "zig": 0.9934,
+            "rust": 1.0114,
+            "zig": 0.9933,
             "goose": 1.0476,
-            "faun": 2.9007,
-            "blood": 1.1748,
-            "ultra": 1.5562,
-            "kujo": 392.3166
+            "faun": 2.9001,
+            "blood": 1.1741,
+            "ultra": 1.5557,
+            "kujo": 392.1979,
+            "k1": 1.0152
           }
         },
         {
           "name": "hashmap_str",
           "variant": "idiomatic",
           "ns": {
-            "dew": 446324,
+            "dew": 446320,
             "dew_cc": 617270,
-            "c": 372132,
-            "rust": 1678454,
-            "zig": 327181,
-            "goose": 280134,
-            "faun": 2076429,
-            "blood": 468418,
-            "ultra": 1384860,
-            "kujo": 731530630
+            "c": 372130,
+            "rust": 1678000,
+            "zig": 327180,
+            "goose": 280130,
+            "faun": 2076000,
+            "blood": 468420,
+            "ultra": 1385000,
+            "kujo": 731531000,
+            "k1": 435150
           },
           "ratios": {
             "dew": 1.1994,
             "dew_cc": 1.6587,
             "c": 1,
-            "rust": 4.5104,
+            "rust": 4.5092,
             "zig": 0.8792,
             "goose": 0.7528,
-            "faun": 5.5798,
-            "blood": 1.2587,
-            "ultra": 3.7214,
-            "kujo": 1965.7827
+            "faun": 5.5787,
+            "blood": 1.2588,
+            "ultra": 3.7218,
+            "kujo": 1965.7942,
+            "k1": 1.1693
           }
         },
         {
           "name": "hashmap_str",
           "variant": "optimized",
           "ns": {
-            "dew": 153847,
-            "dew_cc": 169703,
-            "c": 166679,
-            "rust": 157267,
-            "zig": 145632,
-            "goose": 242834,
-            "faun": 345189,
-            "blood": 161838,
-            "ultra": 294677,
-            "kujo": 409268151
+            "dew": 153850,
+            "dew_cc": 169700,
+            "c": 166680,
+            "rust": 157270,
+            "zig": 145630,
+            "goose": 242830,
+            "faun": 345190,
+            "blood": 161840,
+            "ultra": 294680,
+            "kujo": 409268000,
+            "k1": 150410
           },
           "ratios": {
             "dew": 0.923,
@@ -1848,79 +1969,85 @@ export const BENCHMARKS: BenchmarkDataset = {
             "faun": 2.071,
             "blood": 0.971,
             "ultra": 1.7679,
-            "kujo": 2455.4272
+            "kujo": 2455.4116,
+            "k1": 0.9024
           }
         },
         {
           "name": "btree_ordered",
           "variant": "stdlib",
           "ns": {
-            "dew": 4102937,
-            "dew_cc": 4686828,
-            "c": 4179164,
-            "rust": 3583427,
-            "zig": 4331430,
-            "goose": 4097269,
-            "faun": 8426475,
-            "blood": 4862363,
-            "ultra": 7194415,
-            "kujo": 1173442777
+            "dew": 4103000,
+            "dew_cc": 4687000,
+            "c": 4179000,
+            "rust": 3583000,
+            "zig": 4331000,
+            "goose": 4097000,
+            "faun": 8426000,
+            "blood": 4862000,
+            "ultra": 7194000,
+            "kujo": 1173000000,
+            "k1": 4951000
           },
           "ratios": {
             "dew": 0.9818,
-            "dew_cc": 1.1215,
+            "dew_cc": 1.1216,
             "c": 1,
-            "rust": 0.8575,
+            "rust": 0.8574,
             "zig": 1.0364,
             "goose": 0.9804,
             "faun": 2.0163,
-            "blood": 1.1635,
+            "blood": 1.1634,
             "ultra": 1.7215,
-            "kujo": 280.7841
+            "kujo": 280.6892,
+            "k1": 1.1847
           }
         },
         {
           "name": "bitset_ops",
           "variant": "idiomatic",
           "ns": {
-            "dew": 542663,
-            "dew_cc": 575798,
-            "c": 739825,
-            "rust": 750215,
-            "zig": 2123330,
-            "goose": 2914124,
-            "faun": 4622991,
-            "blood": 764769,
-            "ultra": 4078788,
-            "kujo": 2323429833
+            "dew": 542660,
+            "dew_cc": 575800,
+            "c": 739830,
+            "rust": 750220,
+            "zig": 2123000,
+            "goose": 2914000,
+            "faun": 4623000,
+            "blood": 764770,
+            "ultra": 4079000,
+            "kujo": 2323000000,
+            "k1": 756630
           },
           "ratios": {
             "dew": 0.7335,
             "dew_cc": 0.7783,
             "c": 1,
             "rust": 1.014,
-            "zig": 2.87,
-            "goose": 3.9389,
-            "faun": 6.2488,
+            "zig": 2.8696,
+            "goose": 3.9387,
+            "faun": 6.2487,
             "blood": 1.0337,
-            "ultra": 5.5132,
-            "kujo": 3140.5127
+            "ultra": 5.5134,
+            "kujo": 3139.9105,
+            "k1": 1.0227
           }
         },
         {
           "name": "bitset_ops",
           "variant": "optimized",
           "ns": {
-            "dew": 456674,
-            "dew_cc": 569957,
-            "c": 567713,
-            "rust": 553809,
-            "zig": 564893,
-            "goose": 468847,
-            "faun": 601053,
+            "dew": 456670,
+            "dew_cc": 569960,
+            "c": 567710,
+            "rust": 553810,
+            "zig": 564890,
+            "goose": 468850,
+            "faun": 601050,
             "blood": 422480,
-            "ultra": 680424,
-            "kujo": 356319719
+            "ultra": 680420,
+            "kujo": 356320000,
+            "k1": 572460
           },
           "ratios": {
             "dew": 0.8044,
@@ -1932,115 +2059,124 @@ export const BENCHMARKS: BenchmarkDataset = {
             "faun": 1.0587,
             "blood": 0.7442,
             "ultra": 1.1985,
-            "kujo": 627.6406
+            "kujo": 627.6444,
+            "k1": 1.0084
           }
         },
         {
           "name": "lru_cache",
           "variant": "stdlib",
           "ns": {
-            "dew": 1202410,
-            "dew_cc": 837121,
-            "c": 601432,
-            "rust": 669945,
-            "zig": 2624470,
-            "goose": 918068,
-            "faun": 994818,
-            "blood": 879961,
-            "ultra": 1213985,
-            "kujo": 285700041
+            "dew": 1202000,
+            "dew_cc": 837120,
+            "c": 601430,
+            "rust": 669950,
+            "zig": 2624000,
+            "goose": 918070,
+            "faun": 994820,
+            "blood": 879960,
+            "ultra": 1214000,
+            "kujo": 285700000,
+            "k1": 667260
           },
           "ratios": {
-            "dew": 1.9992,
+            "dew": 1.9986,
             "dew_cc": 1.3919,
             "c": 1,
             "rust": 1.1139,
-            "zig": 4.3637,
+            "zig": 4.3629,
             "goose": 1.5265,
             "faun": 1.6541,
             "blood": 1.4631,
             "ultra": 2.0185,
-            "kujo": 475.033
+            "kujo": 475.0345,
+            "k1": 1.1095
           }
         },
         {
           "name": "fenwick_tree",
           "variant": "stdlib",
           "ns": {
-            "dew": 2726629,
-            "dew_cc": 2539398,
-            "c": 3709524,
-            "rust": 2682729,
-            "zig": 3699108,
-            "goose": 3658932,
-            "faun": 2837457,
-            "blood": 2945553,
-            "ultra": 2874742,
-            "kujo": 985915091
+            "dew": 2727000,
+            "dew_cc": 2539000,
+            "c": 3710000,
+            "rust": 2683000,
+            "zig": 3699000,
+            "goose": 3659000,
+            "faun": 2837000,
+            "blood": 2946000,
+            "ultra": 2875000,
+            "kujo": 985915000,
+            "k1": 3842000
           },
           "ratios": {
             "dew": 0.735,
-            "dew_cc": 0.6846,
+            "dew_cc": 0.6844,
             "c": 1,
             "rust": 0.7232,
-            "zig": 0.9972,
-            "goose": 0.9864,
-            "faun": 0.7649,
+            "zig": 0.997,
+            "goose": 0.9863,
+            "faun": 0.7647,
             "blood": 0.7941,
-            "ultra": 0.775,
-            "kujo": 265.7794
+            "ultra": 0.7749,
+            "kujo": 265.7453,
+            "k1": 1.0356
           }
         }
       ],
       "geomean": {
         "all": {
           "dew": 0.9755,
-          "dew_cc": 1.0553,
+          "dew_cc": 1.0552,
           "c": 1,
           "rust": 1.0593,
-          "zig": 1.3345,
+          "zig": 1.3344,
           "goose": 1.1621,
-          "faun": 2.1407,
-          "blood": 0.9499,
+          "faun": 2.1406,
+          "blood": 0.9498,
           "ultra": 1.8311,
-          "kujo": 662.7691
+          "kujo": 662.6948,
+          "k1": 1.0029
         },
         "idiomatic": {
-          "dew": 1.0039,
-          "dew_cc": 1.0495,
+          "dew": 1.0038,
+          "dew_cc": 1.0494,
           "c": 1,
           "rust": 1.1034,
-          "zig": 1.5797,
+          "zig": 1.5796,
           "goose": 1.2053,
-          "faun": 2.3011,
+          "faun": 2.3009,
           "blood": 0.9513,
           "ultra": 2.031,
-          "kujo": 586.765
+          "kujo": 586.696,
+          "k1": 1.0177
         },
         "optimized": {
           "dew": 0.9213,
-          "dew_cc": 1.0671,
+          "dew_cc": 1.067,
           "c": 1,
           "rust": 0.9764,
           "zig": 0.9523,
           "goose": 1.0802,
-          "faun": 1.8528,
-          "blood": 0.9469,
-          "ultra": 1.4884,
-          "kujo": 845.5869
+          "faun": 1.8526,
+          "blood": 0.9467,
+          "ultra": 1.4882,
+          "kujo": 845.5016,
+          "k1": 0.9739
         }
       },
       "buildMs": {
-        "dew": 31.6,
+        "dew": 32,
         "dew_cc": 67,
         "c": 561,
-        "rust": 2581.5,
-        "zig": 990.2,
-        "goose": 669.7,
-        "faun": 222.4,
-        "blood": 449.9,
-        "ultra": 6.2,
-        "kujo": 28.4
+        "rust": 2582,
+        "zig": 990,
+        "goose": 670,
+        "faun": 222,
+        "blood": 450,
+        "ultra": 6,
+        "kujo": 28,
+        "k1": 442
       },
       "binKiB": {
         "dew": 234.1,
@@ -2052,7 +2188,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "faun": 106.5,
         "blood": 193.5,
         "ultra": 63.6,
-        "kujo": 0
+        "kujo": 0,
+        "k1": 188.6
       }
     },
     {
@@ -2063,16 +2200,17 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "lu_solve",
           "variant": "idiomatic",
           "ns": {
-            "dew": 154942,
-            "dew_cc": 166672,
-            "c": 106192,
-            "rust": 351662,
-            "zig": 230944,
-            "goose": 184472,
-            "faun": 400232,
-            "blood": 102537,
-            "ultra": 26008305,
-            "kujo": 188304904
+            "dew": 154940,
+            "dew_cc": 166670,
+            "c": 106190,
+            "rust": 351660,
+            "zig": 230940,
+            "goose": 184470,
+            "faun": 400230,
+            "blood": 102540,
+            "ultra": 26008000,
+            "kujo": 188305000,
+            "k1": 110580
           },
           "ratios": {
             "dew": 1.4591,
@@ -2081,26 +2219,28 @@ export const BENCHMARKS: BenchmarkDataset = {
             "rust": 3.3116,
             "zig": 2.1748,
             "goose": 1.7372,
-            "faun": 3.7689,
+            "faun": 3.769,
             "blood": 0.9656,
-            "ultra": 244.9177,
-            "kujo": 1773.2494
+            "ultra": 244.9195,
+            "kujo": 1773.2837,
+            "k1": 1.0413
           }
         },
         {
           "name": "lu_solve",
           "variant": "optimized",
           "ns": {
-            "dew": 94008,
-            "dew_cc": 98066,
-            "c": 85939,
-            "rust": 79039,
-            "zig": 68982,
-            "goose": 173656,
-            "faun": 294937,
-            "blood": 84865,
-            "ultra": 23781581,
-            "kujo": 141162133
+            "dew": 94010,
+            "dew_cc": 98070,
+            "c": 85940,
+            "rust": 79040,
+            "zig": 68980,
+            "goose": 173660,
+            "faun": 294940,
+            "blood": 84860,
+            "ultra": 23782000,
+            "kujo": 141162000,
+            "k1": 87050
           },
           "ratios": {
             "dew": 1.0939,
@@ -2110,81 +2250,87 @@ export const BENCHMARKS: BenchmarkDataset = {
             "zig": 0.8027,
             "goose": 2.0207,
             "faun": 3.4319,
-            "blood": 0.9875,
-            "ultra": 276.7263,
-            "kujo": 1642.5852
+            "blood": 0.9874,
+            "ultra": 276.7279,
+            "kujo": 1642.5646,
+            "k1": 1.0129
           }
         },
         {
           "name": "conv2d_blur",
           "variant": "idiomatic",
           "ns": {
-            "dew": 173897,
-            "dew_cc": 178136,
-            "c": 262059,
-            "rust": 264163,
-            "zig": 844473,
-            "goose": 557147,
-            "faun": 1997045,
-            "blood": 154177,
-            "ultra": 3001187,
-            "kujo": 1124514036
+            "dew": 173900,
+            "dew_cc": 178140,
+            "c": 262060,
+            "rust": 264160,
+            "zig": 844470,
+            "goose": 557150,
+            "faun": 1997000,
+            "blood": 154180,
+            "ultra": 3001000,
+            "kujo": 1125000000,
+            "k1": 259200
           },
           "ratios": {
             "dew": 0.6636,
             "dew_cc": 0.6798,
             "c": 1,
             "rust": 1.008,
-            "zig": 3.2225,
+            "zig": 3.2224,
             "goose": 2.126,
-            "faun": 7.6206,
+            "faun": 7.6204,
             "blood": 0.5883,
-            "ultra": 11.4523,
-            "kujo": 4291.072
+            "ultra": 11.4516,
+            "kujo": 4292.91,
+            "k1": 0.9891
           }
         },
         {
           "name": "conv2d_blur",
           "variant": "optimized",
           "ns": {
-            "dew": 95106,
-            "dew_cc": 130463,
-            "c": 124355,
-            "rust": 103955,
-            "zig": 109038,
-            "goose": 124517,
-            "faun": 421375,
-            "blood": 148298,
-            "ultra": 1905854,
-            "kujo": 550669732
+            "dew": 95110,
+            "dew_cc": 130460,
+            "c": 124360,
+            "rust": 103950,
+            "zig": 109040,
+            "goose": 124520,
+            "faun": 421380,
+            "blood": 148300,
+            "ultra": 1906000,
+            "kujo": 550670000,
+            "k1": 111520
           },
           "ratios": {
             "dew": 0.7648,
             "dew_cc": 1.0491,
             "c": 1,
-            "rust": 0.836,
+            "rust": 0.8359,
             "zig": 0.8768,
             "goose": 1.0013,
-            "faun": 3.3885,
+            "faun": 3.3884,
             "blood": 1.1925,
-            "ultra": 15.3259,
-            "kujo": 4428.2074
+            "ultra": 15.3265,
+            "kujo": 4428.0315,
+            "k1": 0.8968
           }
         },
         {
           "name": "prefix_hist",
           "variant": "idiomatic",
           "ns": {
-            "dew": 97725,
-            "dew_cc": 177687,
-            "c": 167333,
-            "rust": 138159,
-            "zig": 710964,
-            "goose": 138274,
-            "faun": 783341,
-            "blood": 136894,
-            "ultra": 1059898,
-            "kujo": 283186185
+            "dew": 97720,
+            "dew_cc": 177690,
+            "c": 167330,
+            "rust": 138160,
+            "zig": 710960,
+            "goose": 138270,
+            "faun": 783340,
+            "blood": 136890,
+            "ultra": 1060000,
+            "kujo": 283186000,
+            "k1": 137210
           },
           "ratios": {
             "dew": 0.584,
@@ -2193,26 +2339,28 @@ export const BENCHMARKS: BenchmarkDataset = {
             "rust": 0.8257,
             "zig": 4.2488,
             "goose": 0.8263,
-            "faun": 4.6813,
+            "faun": 4.6814,
             "blood": 0.8181,
-            "ultra": 6.3341,
-            "kujo": 1692.3511
+            "ultra": 6.3348,
+            "kujo": 1692.3803,
+            "k1": 0.82
           }
         },
         {
           "name": "prefix_hist",
           "variant": "optimized",
           "ns": {
-            "dew": 118671,
+            "dew": 118670,
             "dew_cc": 127130,
             "c": 118170,
-            "rust": 96084,
-            "zig": 102826,
-            "goose": 88732,
-            "faun": 243753,
-            "blood": 128683,
-            "ultra": 336389,
-            "kujo": 139881536
+            "rust": 96080,
+            "zig": 102830,
+            "goose": 88730,
+            "faun": 243750,
+            "blood": 128680,
+            "ultra": 336390,
+            "kujo": 139882000,
+            "k1": 105900
           },
           "ratios": {
             "dew": 1.0042,
@@ -2222,65 +2370,70 @@ export const BENCHMARKS: BenchmarkDataset = {
             "zig": 0.8702,
             "goose": 0.7509,
             "faun": 2.0627,
-            "blood": 1.089,
+            "blood": 1.0889,
             "ultra": 2.8467,
-            "kujo": 1183.7314
+            "kujo": 1183.7353,
+            "k1": 0.8962
           }
         },
         {
           "name": "monte_carlo_pi",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1209896,
-            "dew_cc": 4294374,
-            "c": 3870200,
-            "rust": 3144940,
-            "zig": 3147480,
-            "goose": 3684120,
-            "faun": 8975757,
-            "blood": 3153526,
-            "ultra": 178671291,
-            "kujo": 7169896578
+            "dew": 1210000,
+            "dew_cc": 4294000,
+            "c": 3870000,
+            "rust": 3145000,
+            "zig": 3147000,
+            "goose": 3684000,
+            "faun": 8976000,
+            "blood": 3154000,
+            "ultra": 178671000,
+            "kujo": 7170000000,
+            "k1": 3197000
           },
           "ratios": {
-            "dew": 0.3126,
+            "dew": 0.3127,
             "dew_cc": 1.1096,
             "c": 1,
-            "rust": 0.8126,
-            "zig": 0.8133,
+            "rust": 0.8127,
+            "zig": 0.8132,
             "goose": 0.9519,
-            "faun": 2.3192,
-            "blood": 0.8148,
-            "ultra": 46.1659,
-            "kujo": 1852.5907
+            "faun": 2.3194,
+            "blood": 0.815,
+            "ultra": 46.1682,
+            "kujo": 1852.7132,
+            "k1": 0.8261
           }
         },
         {
           "name": "monte_carlo_pi",
           "variant": "optimized",
           "ns": {
-            "dew": 1052130,
-            "dew_cc": 1569557,
-            "c": 1354711,
-            "rust": 1329873,
-            "zig": 1333725,
-            "goose": 2420341,
-            "faun": 2739772,
-            "blood": 1204517,
-            "ultra": 6003867,
-            "kujo": 7524906770
+            "dew": 1052000,
+            "dew_cc": 1570000,
+            "c": 1355000,
+            "rust": 1330000,
+            "zig": 1334000,
+            "goose": 2420000,
+            "faun": 2740000,
+            "blood": 1205000,
+            "ultra": 6004000,
+            "kujo": 7525000000,
+            "k1": 1294000
           },
           "ratios": {
-            "dew": 0.7766,
-            "dew_cc": 1.1586,
+            "dew": 0.7764,
+            "dew_cc": 1.1587,
             "c": 1,
-            "rust": 0.9817,
+            "rust": 0.9815,
             "zig": 0.9845,
-            "goose": 1.7866,
-            "faun": 2.0224,
-            "blood": 0.8891,
-            "ultra": 4.4318,
-            "kujo": 5554.6214
+            "goose": 1.786,
+            "faun": 2.0221,
+            "blood": 0.8893,
+            "ultra": 4.431,
+            "kujo": 5553.5055,
+            "k1": 0.955
           }
         }
       ],
@@ -2289,50 +2442,54 @@ export const BENCHMARKS: BenchmarkDataset = {
           "dew": 0.7634,
           "dew_cc": 1.0818,
           "c": 1,
-          "rust": 1.0406,
+          "rust": 1.0405,
           "zig": 1.3981,
-          "goose": 1.2945,
+          "goose": 1.2944,
           "faun": 3.3302,
-          "blood": 0.9003,
-          "ultra": 21.3939,
-          "kujo": 2410.7858
+          "blood": 0.9004,
+          "ultra": 21.3938,
+          "kujo": 2410.8705,
+          "k1": 0.9264
         },
         "idiomatic": {
-          "dew": 0.6484,
+          "dew": 0.6485,
           "dew_cc": 1.0589,
           "c": 1,
-          "rust": 1.2233,
-          "zig": 2.2184,
+          "rust": 1.2234,
+          "zig": 2.2183,
           "goose": 1.3055,
-          "faun": 4.2022,
-          "blood": 0.7844,
-          "ultra": 30.094,
-          "kujo": 2210.0464
+          "faun": 4.2023,
+          "blood": 0.7845,
+          "ultra": 30.0948,
+          "kujo": 2210.3398,
+          "k1": 0.9139
         },
         "optimized": {
           "dew": 0.8987,
-          "dew_cc": 1.1052,
+          "dew_cc": 1.1053,
           "c": 1,
-          "rust": 0.8851,
+          "rust": 0.885,
           "zig": 0.8812,
-          "goose": 1.2836,
-          "faun": 2.6391,
+          "goose": 1.2835,
+          "faun": 2.639,
           "blood": 1.0333,
-          "ultra": 15.209,
-          "kujo": 2629.7585
+          "ultra": 15.2084,
+          "kujo": 2629.5942,
+          "k1": 0.939
         }
       },
       "buildMs": {
-        "dew": 17.6,
-        "dew_cc": 33.9,
-        "c": 462.4,
-        "rust": 2169.1,
-        "zig": 722.3,
-        "goose": 441.6,
-        "faun": 196.9,
-        "blood": 441.4,
-        "ultra": 11.9,
-        "kujo": 22.9
+        "dew": 18,
+        "dew_cc": 34,
+        "c": 462,
+        "rust": 2169,
+        "zig": 722,
+        "goose": 442,
+        "faun": 197,
+        "blood": 441,
+        "ultra": 12,
+        "kujo": 23,
+        "k1": 492
       },
       "binKiB": {
         "dew": 202.1,
@@ -2344,7 +2501,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "faun": 49.9,
         "blood": 157.8,
         "ultra": 83.4,
-        "kujo": 0
+        "kujo": 0,
+        "k1": 158.5
       }
     },
     {
@@ -2355,28 +2513,30 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "crc32",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1770590,
-            "dew_cc": 1778274,
-            "c": 1768120,
-            "rust": 1758965,
-            "zig": 1760246,
-            "goose": 1758146,
-            "faun": 2037129,
-            "blood": 1769702,
-            "ultra": 2035847,
-            "kujo": 1167865377
+            "dew": 1771000,
+            "dew_cc": 1778000,
+            "c": 1768000,
+            "rust": 1759000,
+            "zig": 1760000,
+            "goose": 1758000,
+            "faun": 2037000,
+            "blood": 1770000,
+            "ultra": 2036000,
+            "kujo": 1168000000,
+            "k1": 1839000
           },
           "ratios": {
-            "dew": 1.0014,
+            "dew": 1.0017,
             "dew_cc": 1.0057,
             "c": 1,
-            "rust": 0.9948,
+            "rust": 0.9949,
             "zig": 0.9955,
-            "goose": 0.9944,
+            "goose": 0.9943,
             "faun": 1.1521,
-            "blood": 1.0009,
-            "ultra": 1.1514,
-            "kujo": 660.5125
+            "blood": 1.0011,
+            "ultra": 1.1516,
+            "kujo": 660.6335,
+            "k1": 1.0402
           }
         },
         {
@@ -2384,27 +2544,29 @@ export const BENCHMARKS: BenchmarkDataset = {
           "variant": "optimized",
           "ns": {
             "dew": 324610,
-            "dew_cc": 360872,
-            "c": 319864,
-            "rust": 492268,
-            "zig": 310697,
-            "goose": 289749,
-            "faun": 422869,
+            "dew_cc": 360870,
+            "c": 319860,
+            "rust": 492270,
+            "zig": 310700,
+            "goose": 289750,
+            "faun": 422870,
             "blood": 326540,
-            "ultra": 628075,
-            "kujo": 554769977
+            "ultra": 628080,
+            "kujo": 554770000,
+            "k1": 325460
           },
           "ratios": {
-            "dew": 1.0148,
+            "dew": 1.0149,
             "dew_cc": 1.1282,
             "c": 1,
             "rust": 1.539,
-            "zig": 0.9713,
+            "zig": 0.9714,
             "goose": 0.9059,
             "faun": 1.322,
             "blood": 1.0209,
             "ultra": 1.9636,
-            "kujo": 1734.3933
+            "kujo": 1734.4151,
+            "k1": 1.0175
           }
         },
         {
@@ -2412,27 +2574,29 @@ export const BENCHMARKS: BenchmarkDataset = {
           "variant": "idiomatic",
           "ns": {
             "dew": 56540,
-            "dew_cc": 57381,
-            "c": 56957,
-            "rust": 228357,
-            "zig": 56274,
-            "goose": 196572,
-            "faun": 399601,
-            "blood": 235517,
-            "ultra": 650461,
-            "kujo": 1340187556
+            "dew_cc": 57380,
+            "c": 56960,
+            "rust": 228360,
+            "zig": 56270,
+            "goose": 196570,
+            "faun": 399600,
+            "blood": 235520,
+            "ultra": 650460,
+            "kujo": 1340000000,
+            "k1": 58250
           },
           "ratios": {
-            "dew": 0.9927,
+            "dew": 0.9926,
             "dew_cc": 1.0074,
             "c": 1,
-            "rust": 4.0093,
-            "zig": 0.988,
-            "goose": 3.4512,
-            "faun": 7.0158,
-            "blood": 4.135,
-            "ultra": 11.4202,
-            "kujo": 23529.8129
+            "rust": 4.0091,
+            "zig": 0.9879,
+            "goose": 3.451,
+            "faun": 7.0154,
+            "blood": 4.1348,
+            "ultra": 11.4196,
+            "kujo": 23525.2809,
+            "k1": 1.0226
           }
         },
         {
@@ -2440,55 +2604,59 @@ export const BENCHMARKS: BenchmarkDataset = {
           "variant": "optimized",
           "ns": {
             "dew": 56990,
-            "dew_cc": 57324,
-            "c": 57021,
-            "rust": 56244,
-            "zig": 56241,
-            "goose": 184455,
-            "faun": 96467,
-            "blood": 72157,
-            "ultra": 108833,
-            "kujo": 692796185
+            "dew_cc": 57320,
+            "c": 57020,
+            "rust": 56240,
+            "zig": 56240,
+            "goose": 184460,
+            "faun": 96470,
+            "blood": 72160,
+            "ultra": 108830,
+            "kujo": 692796000,
+            "k1": 58170
           },
           "ratios": {
             "dew": 0.9995,
             "dew_cc": 1.0053,
             "c": 1,
-            "rust": 0.9864,
+            "rust": 0.9863,
             "zig": 0.9863,
-            "goose": 3.2349,
-            "faun": 1.6918,
-            "blood": 1.2654,
+            "goose": 3.235,
+            "faun": 1.6919,
+            "blood": 1.2655,
             "ultra": 1.9086,
-            "kujo": 12149.8428
+            "kujo": 12150.0526,
+            "k1": 1.0202
           }
         },
         {
           "name": "varint_codec",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1264593,
-            "dew_cc": 1205580,
-            "c": 1083659,
-            "rust": 1219472,
-            "zig": 1116919,
-            "goose": 1250461,
-            "faun": 1924483,
-            "blood": 1255870,
-            "ultra": 1498537,
-            "kujo": 860947556
+            "dew": 1265000,
+            "dew_cc": 1206000,
+            "c": 1084000,
+            "rust": 1219000,
+            "zig": 1117000,
+            "goose": 1250000,
+            "faun": 1924000,
+            "blood": 1256000,
+            "ultra": 1499000,
+            "kujo": 860948000,
+            "k1": 1100000
           },
           "ratios": {
             "dew": 1.167,
             "dew_cc": 1.1125,
             "c": 1,
-            "rust": 1.1253,
-            "zig": 1.0307,
-            "goose": 1.1539,
-            "faun": 1.7759,
-            "blood": 1.1589,
+            "rust": 1.1245,
+            "zig": 1.0304,
+            "goose": 1.1531,
+            "faun": 1.7749,
+            "blood": 1.1587,
             "ultra": 1.3828,
-            "kujo": 794.482
+            "kujo": 794.2325,
+            "k1": 1.0148
           }
         },
         {
@@ -2496,43 +2664,46 @@ export const BENCHMARKS: BenchmarkDataset = {
           "variant": "optimized",
           "ns": {
             "dew": 898410,
-            "dew_cc": 821227,
-            "c": 847105,
-            "rust": 854128,
-            "zig": 856827,
-            "goose": 756325,
-            "faun": 1563635,
-            "blood": 862746,
-            "ultra": 1363573,
-            "kujo": 468022489
+            "dew_cc": 821230,
+            "c": 847110,
+            "rust": 854130,
+            "zig": 856830,
+            "goose": 756330,
+            "faun": 1564000,
+            "blood": 862750,
+            "ultra": 1364000,
+            "kujo": 468022000,
+            "k1": 825940
           },
           "ratios": {
             "dew": 1.0606,
-            "dew_cc": 0.9695,
+            "dew_cc": 0.9694,
             "c": 1,
             "rust": 1.0083,
             "zig": 1.0115,
             "goose": 0.8928,
-            "faun": 1.8459,
+            "faun": 1.8463,
             "blood": 1.0185,
-            "ultra": 1.6097,
-            "kujo": 552.4964
+            "ultra": 1.6102,
+            "kujo": 552.4926,
+            "k1": 0.975
           }
         },
         {
           "name": "utf8_count",
           "variant": "idiomatic",
           "ns": {
-            "dew": 153794,
-            "dew_cc": 148112,
-            "c": 159352,
-            "rust": 184254,
-            "zig": 179157,
-            "goose": 128505,
-            "faun": 459728,
-            "blood": 178849,
-            "ultra": 336602,
-            "kujo": 138745321
+            "dew": 153790,
+            "dew_cc": 148110,
+            "c": 159350,
+            "rust": 184250,
+            "zig": 179160,
+            "goose": 128500,
+            "faun": 459730,
+            "blood": 178850,
+            "ultra": 336600,
+            "kujo": 138745000,
+            "k1": 221600
           },
           "ratios": {
             "dew": 0.9651,
@@ -2544,87 +2715,94 @@ export const BENCHMARKS: BenchmarkDataset = {
             "faun": 2.885,
             "blood": 1.1224,
             "ultra": 2.1123,
-            "kujo": 870.6845
+            "kujo": 870.6934,
+            "k1": 1.3906
           }
         },
         {
           "name": "utf8_count",
           "variant": "optimized",
           "ns": {
-            "dew": 25231,
-            "dew_cc": 27102,
-            "c": 23196,
-            "rust": 22255,
-            "zig": 22825,
-            "goose": 50535,
-            "faun": 195379,
-            "blood": 26367,
-            "ultra": 204857,
-            "kujo": 96513598
+            "dew": 25230,
+            "dew_cc": 27100,
+            "c": 23200,
+            "rust": 22250,
+            "zig": 22820,
+            "goose": 50530,
+            "faun": 195380,
+            "blood": 26370,
+            "ultra": 204860,
+            "kujo": 96514000,
+            "k1": 24700
           },
           "ratios": {
-            "dew": 1.0877,
-            "dew_cc": 1.1684,
+            "dew": 1.0875,
+            "dew_cc": 1.1681,
             "c": 1,
-            "rust": 0.9594,
-            "zig": 0.984,
-            "goose": 2.1786,
-            "faun": 8.423,
-            "blood": 1.1367,
-            "ultra": 8.8316,
-            "kujo": 4160.7863
+            "rust": 0.9591,
+            "zig": 0.9836,
+            "goose": 2.178,
+            "faun": 8.4216,
+            "blood": 1.1366,
+            "ultra": 8.8302,
+            "kujo": 4160.0862,
+            "k1": 1.0647
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 1.0343,
+          "dew": 1.0344,
           "dew_cc": 1.0378,
           "c": 1,
-          "rust": 1.289,
-          "zig": 1.0105,
-          "goose": 1.4372,
-          "faun": 2.482,
+          "rust": 1.2888,
+          "zig": 1.0104,
+          "goose": 1.437,
+          "faun": 2.4818,
           "blood": 1.2979,
-          "ultra": 2.5934,
-          "kujo": 2185.6642
+          "ultra": 2.5935,
+          "kujo": 2185.5389,
+          "k1": 1.062
         },
         "idiomatic": {
-          "dew": 1.0286,
+          "dew": 1.0287,
           "dew_cc": 1.0117,
           "c": 1,
-          "rust": 1.5093,
-          "zig": 1.0332,
-          "goose": 1.3368,
-          "faun": 2.5368,
+          "rust": 1.5091,
+          "zig": 1.0331,
+          "goose": 1.3365,
+          "faun": 2.5364,
           "blood": 1.5232,
           "ultra": 2.4895,
-          "kujo": 1810.7609
+          "kujo": 1810.619,
+          "k1": 1.1069
         },
         "optimized": {
-          "dew": 1.0401,
+          "dew": 1.04,
           "dew_cc": 1.0646,
           "c": 1,
-          "rust": 1.1008,
-          "zig": 0.9882,
-          "goose": 1.5451,
+          "rust": 1.1007,
+          "zig": 0.9881,
+          "goose": 1.545,
           "faun": 2.4284,
           "blood": 1.1059,
-          "ultra": 2.7017,
-          "kujo": 2638.1882
+          "ultra": 2.7018,
+          "kujo": 2638.0924,
+          "k1": 1.0189
         }
       },
       "buildMs": {
-        "dew": 18.9,
-        "dew_cc": 33.9,
-        "c": 408.5,
-        "rust": 2162.5,
-        "zig": 575.6,
-        "goose": 403.1,
+        "dew": 19,
+        "dew_cc": 34,
+        "c": 408,
+        "rust": 2163,
+        "zig": 576,
+        "goose": 403,
         "faun": 146,
-        "blood": 419.6,
-        "ultra": 5.2,
-        "kujo": 27.6
+        "blood": 420,
+        "ultra": 5,
+        "kujo": 28,
+        "k1": 469
       },
       "binKiB": {
         "dew": 186.1,
@@ -2636,7 +2814,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "faun": 45.5,
         "blood": 150,
         "ultra": 47.2,
-        "kujo": 0
+        "kujo": 0,
+        "k1": 150.9
       }
     },
     {
@@ -2647,16 +2826,17 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "knapsack_dp",
           "variant": "idiomatic",
           "ns": {
-            "dew": 51933,
-            "dew_cc": 49592,
-            "c": 281975,
-            "rust": 293619,
+            "dew": 51930,
+            "dew_cc": 49590,
+            "c": 281980,
+            "rust": 293620,
             "zig": 309470,
-            "goose": 255166,
-            "faun": 782768,
-            "blood": 352915,
-            "ultra": 630934,
-            "kujo": 169778288
+            "goose": 255170,
+            "faun": 782770,
+            "blood": 352920,
+            "ultra": 630930,
+            "kujo": 169778000,
+            "k1": 218060
           },
           "ratios": {
             "dew": 0.1842,
@@ -2667,36 +2847,39 @@ export const BENCHMARKS: BenchmarkDataset = {
             "goose": 0.9049,
             "faun": 2.776,
             "blood": 1.2516,
-            "ultra": 2.2376,
-            "kujo": 602.104
+            "ultra": 2.2375,
+            "kujo": 602.0923,
+            "k1": 0.7733
           }
         },
         {
           "name": "knapsack_dp",
           "variant": "optimized",
           "ns": {
-            "dew": 44485,
+            "dew": 44480,
             "dew_cc": 41160,
-            "c": 40898,
-            "rust": 42267,
+            "c": 40900,
+            "rust": 42270,
             "zig": 40630,
-            "goose": 150708,
-            "faun": 532674,
-            "blood": 52714,
+            "goose": 150710,
+            "faun": 532670,
+            "blood": 52710,
             "ultra": 450550,
-            "kujo": 174267715
+            "kujo": 174268000,
+            "k1": 38400
           },
           "ratios": {
-            "dew": 1.0877,
+            "dew": 1.0875,
             "dew_cc": 1.0064,
             "c": 1,
             "rust": 1.0335,
             "zig": 0.9934,
-            "goose": 3.685,
-            "faun": 13.0245,
-            "blood": 1.2889,
-            "ultra": 11.0164,
-            "kujo": 4261.0327
+            "goose": 3.6848,
+            "faun": 13.0237,
+            "blood": 1.2888,
+            "ultra": 11.0159,
+            "kujo": 4260.8313,
+            "k1": 0.9389
           }
         },
         {
@@ -2704,15 +2887,16 @@ export const BENCHMARKS: BenchmarkDataset = {
           "variant": "idiomatic",
           "ns": {
             "dew": 289890,
-            "dew_cc": 287378,
-            "c": 552661,
-            "rust": 540738,
-            "zig": 517271,
-            "goose": 262367,
-            "faun": 430308,
-            "blood": 588653,
-            "ultra": 1159633,
-            "kujo": 237800034
+            "dew_cc": 287380,
+            "c": 552660,
+            "rust": 540740,
+            "zig": 517270,
+            "goose": 262370,
+            "faun": 430310,
+            "blood": 588650,
+            "ultra": 1160000,
+            "kujo": 237800000,
+            "k1": 542270
           },
           "ratios": {
             "dew": 0.5245,
@@ -2723,8 +2907,9 @@ export const BENCHMARKS: BenchmarkDataset = {
             "goose": 0.4747,
             "faun": 0.7786,
             "blood": 1.0651,
-            "ultra": 2.0983,
-            "kujo": 430.2819
+            "ultra": 2.0989,
+            "kujo": 430.2826,
+            "k1": 0.9812
           }
         },
         {
@@ -2732,139 +2917,149 @@ export const BENCHMARKS: BenchmarkDataset = {
           "variant": "optimized",
           "ns": {
             "dew": 13300,
-            "dew_cc": 13295,
-            "c": 12111,
-            "rust": 11808,
-            "zig": 12264,
-            "goose": 12149,
-            "faun": 15461,
-            "blood": 12311,
-            "ultra": 18052,
-            "kujo": 29495137
+            "dew_cc": 13290,
+            "c": 12110,
+            "rust": 11810,
+            "zig": 12260,
+            "goose": 12150,
+            "faun": 15460,
+            "blood": 12310,
+            "ultra": 18050,
+            "kujo": 29495000,
+            "k1": 12270
           },
           "ratios": {
-            "dew": 1.0982,
-            "dew_cc": 1.0978,
+            "dew": 1.0983,
+            "dew_cc": 1.0974,
             "c": 1,
-            "rust": 0.975,
-            "zig": 1.0126,
-            "goose": 1.0031,
+            "rust": 0.9752,
+            "zig": 1.0124,
+            "goose": 1.0033,
             "faun": 1.2766,
             "blood": 1.0165,
             "ultra": 1.4905,
-            "kujo": 2435.4006
+            "kujo": 2435.5904,
+            "k1": 1.0132
           }
         },
         {
           "name": "nqueens_bt",
           "variant": "idiomatic",
           "ns": {
-            "dew": 35237844,
-            "dew_cc": 36379749,
-            "c": 27193084,
-            "rust": 28722958,
-            "zig": 27732567,
-            "goose": 27945206,
-            "faun": 41478658,
-            "blood": 27556256,
-            "ultra": 40522039,
-            "kujo": 6942706121
+            "dew": 35238000,
+            "dew_cc": 36380000,
+            "c": 27193000,
+            "rust": 28723000,
+            "zig": 27733000,
+            "goose": 27945000,
+            "faun": 41479000,
+            "blood": 27556000,
+            "ultra": 40522000,
+            "kujo": 6943000000,
+            "k1": 27651000
           },
           "ratios": {
             "dew": 1.2958,
             "dew_cc": 1.3378,
             "c": 1,
             "rust": 1.0563,
-            "zig": 1.0198,
+            "zig": 1.0199,
             "goose": 1.0277,
-            "faun": 1.5253,
-            "blood": 1.0134,
+            "faun": 1.5254,
+            "blood": 1.0133,
             "ultra": 1.4902,
-            "kujo": 255.3115
+            "kujo": 255.3231,
+            "k1": 1.0168
           }
         },
         {
           "name": "nqueens_bt",
           "variant": "optimized",
           "ns": {
-            "dew": 2103556,
-            "dew_cc": 2081673,
-            "c": 1714369,
-            "rust": 1713190,
-            "zig": 1895200,
-            "goose": 1614181,
-            "faun": 1832155,
-            "blood": 1822864,
-            "ultra": 2540866,
-            "kujo": 1327803220
+            "dew": 2104000,
+            "dew_cc": 2082000,
+            "c": 1714000,
+            "rust": 1713000,
+            "zig": 1895000,
+            "goose": 1614000,
+            "faun": 1832000,
+            "blood": 1823000,
+            "ultra": 2541000,
+            "kujo": 1328000000,
+            "k1": 1918000
           },
           "ratios": {
-            "dew": 1.227,
-            "dew_cc": 1.2143,
+            "dew": 1.2275,
+            "dew_cc": 1.2147,
             "c": 1,
-            "rust": 0.9993,
-            "zig": 1.1055,
-            "goose": 0.9416,
-            "faun": 1.0687,
-            "blood": 1.0633,
-            "ultra": 1.4821,
-            "kujo": 774.5142
+            "rust": 0.9994,
+            "zig": 1.1056,
+            "goose": 0.9417,
+            "faun": 1.0688,
+            "blood": 1.0636,
+            "ultra": 1.4825,
+            "kujo": 774.7958,
+            "k1": 1.119
           }
         },
         {
           "name": "astar_grid",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1479551,
-            "dew_cc": 2035420,
-            "c": 1491216,
-            "rust": 1059315,
-            "zig": 1644922,
-            "goose": 1349855,
-            "faun": 1843857,
-            "blood": 1489801,
-            "ultra": 5009794,
-            "kujo": 552358373
+            "dew": 1480000,
+            "dew_cc": 2035000,
+            "c": 1491000,
+            "rust": 1059000,
+            "zig": 1645000,
+            "goose": 1350000,
+            "faun": 1844000,
+            "blood": 1490000,
+            "ultra": 5010000,
+            "kujo": 552358000,
+            "k1": 1734000
           },
           "ratios": {
-            "dew": 0.9922,
+            "dew": 0.9926,
             "dew_cc": 1.3649,
             "c": 1,
-            "rust": 0.7104,
-            "zig": 1.1031,
-            "goose": 0.9052,
-            "faun": 1.2365,
-            "blood": 0.9991,
-            "ultra": 3.3595,
-            "kujo": 370.408
+            "rust": 0.7103,
+            "zig": 1.1033,
+            "goose": 0.9054,
+            "faun": 1.2368,
+            "blood": 0.9993,
+            "ultra": 3.3602,
+            "kujo": 370.4614,
+            "k1": 1.163
           }
         },
         {
           "name": "astar_grid",
           "variant": "optimized",
           "ns": {
-            "dew": 1027447,
+            "dew": 1027000,
             "dew_cc": 978120,
             "c": 891370,
-            "rust": 848865,
-            "zig": 833182,
-            "goose": 947731,
-            "faun": 1916621,
-            "blood": 974025,
-            "ultra": 2031763,
-            "kujo": 308812681
+            "rust": 848870,
+            "zig": 833180,
+            "goose": 947730,
+            "faun": 1917000,
+            "blood": 974020,
+            "ultra": 2032000,
+            "kujo": 308813000,
+            "k1": 914870
           },
           "ratios": {
-            "dew": 1.1527,
+            "dew": 1.1522,
             "dew_cc": 1.0973,
             "c": 1,
             "rust": 0.9523,
             "zig": 0.9347,
             "goose": 1.0632,
-            "faun": 2.1502,
+            "faun": 2.1506,
             "blood": 1.0927,
-            "ultra": 2.2794,
-            "kujo": 346.4472
+            "ultra": 2.2796,
+            "kujo": 346.4476,
+            "k1": 1.0264
           }
         }
       ],
@@ -2873,25 +3068,27 @@ export const BENCHMARKS: BenchmarkDataset = {
           "dew": 0.8227,
           "dew_cc": 0.8391,
           "c": 1,
-          "rust": 0.9619,
+          "rust": 0.962,
           "zig": 1.0232,
-          "goose": 1.0501,
-          "faun": 1.8796,
+          "goose": 1.0502,
+          "faun": 1.8797,
           "blood": 1.0942,
-          "ultra": 2.4513,
-          "kujo": 714.8927
+          "ultra": 2.4516,
+          "kujo": 714.9434,
+          "k1": 0.9975
         },
         "idiomatic": {
           "dew": 0.5937,
           "dew_cc": 0.6393,
           "c": 1,
-          "rust": 0.9351,
-          "zig": 1.0368,
+          "rust": 0.935,
+          "zig": 1.0369,
           "goose": 0.7951,
-          "faun": 1.4209,
+          "faun": 1.421,
           "blood": 1.0779,
-          "ultra": 2.2019,
-          "kujo": 395.6342
+          "ultra": 2.2021,
+          "kujo": 395.6512,
+          "k1": 0.9733
         },
         "optimized": {
           "dew": 1.1401,
@@ -2899,24 +3096,26 @@ export const BENCHMARKS: BenchmarkDataset = {
           "c": 1,
           "rust": 0.9896,
           "zig": 1.0097,
-          "goose": 1.387,
-          "faun": 2.4862,
+          "goose": 1.3871,
+          "faun": 2.4863,
           "blood": 1.1108,
-          "ultra": 2.7291,
-          "kujo": 1291.7781
+          "ultra": 2.7293,
+          "kujo": 1291.9058,
+          "k1": 1.0224
         }
       },
       "buildMs": {
-        "dew": 18.9,
-        "dew_cc": 33.1,
-        "c": 458.4,
-        "rust": 2187.3,
-        "zig": 657.9,
-        "goose": 437.9,
-        "faun": 180.9,
-        "blood": 405.9,
-        "ultra": 4.9,
-        "kujo": 24.8
+        "dew": 19,
+        "dew_cc": 33,
+        "c": 458,
+        "rust": 2187,
+        "zig": 658,
+        "goose": 438,
+        "faun": 181,
+        "blood": 406,
+        "ultra": 5,
+        "kujo": 25,
+        "k1": 467
       },
       "binKiB": {
         "dew": 190.1,
@@ -2928,7 +3127,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "faun": 60.8,
         "blood": 147.4,
         "ultra": 45.3,
-        "kujo": 0
+        "kujo": 0,
+        "k1": 160.7
       }
     },
     {
@@ -2939,44 +3139,47 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "huffman_codec",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2644229,
-            "dew_cc": 2731369,
-            "c": 2374011,
-            "rust": 2501185,
-            "zig": 2294355,
-            "goose": 2350639,
-            "faun": 4075882,
-            "blood": 2405675,
-            "ultra": 3163304,
-            "kujo": 1659348908
+            "dew": 2644000,
+            "dew_cc": 2731000,
+            "c": 2374000,
+            "rust": 2501000,
+            "zig": 2294000,
+            "goose": 2351000,
+            "faun": 4076000,
+            "blood": 2406000,
+            "ultra": 3163000,
+            "kujo": 1659000000,
+            "k1": 2999000
           },
           "ratios": {
-            "dew": 1.1138,
-            "dew_cc": 1.1505,
+            "dew": 1.1137,
+            "dew_cc": 1.1504,
             "c": 1,
-            "rust": 1.0536,
-            "zig": 0.9664,
-            "goose": 0.9902,
+            "rust": 1.0535,
+            "zig": 0.9663,
+            "goose": 0.9903,
             "faun": 1.7169,
-            "blood": 1.0133,
-            "ultra": 1.3325,
-            "kujo": 698.9643
+            "blood": 1.0135,
+            "ultra": 1.3324,
+            "kujo": 698.8206,
+            "k1": 1.2633
           }
         },
         {
           "name": "huffman_codec",
           "variant": "optimized",
           "ns": {
-            "dew": 384769,
-            "dew_cc": 511571,
-            "c": 382201,
-            "rust": 432426,
-            "zig": 413297,
-            "goose": 448691,
-            "faun": 592289,
+            "dew": 384770,
+            "dew_cc": 511570,
+            "c": 382200,
+            "rust": 432430,
+            "zig": 413300,
+            "goose": 448690,
+            "faun": 592290,
             "blood": 453200,
-            "ultra": 674707,
-            "kujo": 543224747
+            "ultra": 674710,
+            "kujo": 543225000,
+            "k1": 430550
           },
           "ratios": {
             "dew": 1.0067,
@@ -2988,51 +3191,55 @@ export const BENCHMARKS: BenchmarkDataset = {
             "faun": 1.5497,
             "blood": 1.1858,
             "ultra": 1.7653,
-            "kujo": 1421.3065
+            "kujo": 1421.3108,
+            "k1": 1.1265
           }
         },
         {
           "name": "hex_codec",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1768055,
-            "dew_cc": 217078,
-            "c": 3237371,
-            "rust": 3678610,
-            "zig": 3497169,
-            "goose": 3162077,
-            "faun": 4764864,
+            "dew": 1768000,
+            "dew_cc": 217080,
+            "c": 3237000,
+            "rust": 3679000,
+            "zig": 3497000,
+            "goose": 3162000,
+            "faun": 4765000,
             "blood": 347490,
-            "ultra": 4717455,
-            "kujo": 3913620153
+            "ultra": 4717000,
+            "kujo": 3914000000,
+            "k1": 3322000
           },
           "ratios": {
-            "dew": 0.5461,
+            "dew": 0.5462,
             "dew_cc": 0.0671,
             "c": 1,
-            "rust": 1.1363,
-            "zig": 1.0802,
-            "goose": 0.9767,
-            "faun": 1.4718,
+            "rust": 1.1365,
+            "zig": 1.0803,
+            "goose": 0.9768,
+            "faun": 1.472,
             "blood": 0.1073,
             "ultra": 1.4572,
-            "kujo": 1208.8884
+            "kujo": 1209.1443,
+            "k1": 1.0263
           }
         },
         {
           "name": "hex_codec",
           "variant": "optimized",
           "ns": {
-            "dew": 157877,
-            "dew_cc": 235209,
-            "c": 393329,
-            "rust": 408267,
-            "zig": 455151,
-            "goose": 415103,
-            "faun": 1259165,
-            "blood": 399219,
-            "ultra": 1088751,
-            "kujo": 1596628012
+            "dew": 157880,
+            "dew_cc": 235210,
+            "c": 393330,
+            "rust": 408270,
+            "zig": 455150,
+            "goose": 415100,
+            "faun": 1259000,
+            "blood": 399220,
+            "ultra": 1089000,
+            "kujo": 1597000000,
+            "k1": 429670
           },
           "ratios": {
             "dew": 0.4014,
@@ -3040,27 +3247,29 @@ export const BENCHMARKS: BenchmarkDataset = {
             "c": 1,
             "rust": 1.038,
             "zig": 1.1572,
-            "goose": 1.0554,
-            "faun": 3.2013,
+            "goose": 1.0553,
+            "faun": 3.2009,
             "blood": 1.015,
-            "ultra": 2.768,
-            "kujo": 4059.2685
+            "ultra": 2.7687,
+            "kujo": 4060.2039,
+            "k1": 1.0924
           }
         },
         {
           "name": "glob_match",
           "variant": "idiomatic",
           "ns": {
-            "dew": 36893224,
-            "dew_cc": 32702900,
-            "c": 81930854,
-            "rust": 99713377,
-            "zig": 65706219,
-            "goose": 73620431,
-            "faun": 154623048,
-            "blood": 109266099,
-            "ultra": 124087927,
-            "kujo": 39958979362
+            "dew": 36893000,
+            "dew_cc": 32703000,
+            "c": 81931000,
+            "rust": 99713000,
+            "zig": 65706000,
+            "goose": 73620000,
+            "faun": 154623000,
+            "blood": 109266000,
+            "ultra": 124088000,
+            "kujo": 39959000000,
+            "k1": 64541000
           },
           "ratios": {
             "dew": 0.4503,
@@ -3072,91 +3281,98 @@ export const BENCHMARKS: BenchmarkDataset = {
             "faun": 1.8872,
             "blood": 1.3336,
             "ultra": 1.5145,
-            "kujo": 487.7159
+            "kujo": 487.7153,
+            "k1": 0.7877
           }
         },
         {
           "name": "glob_match",
           "variant": "optimized",
           "ns": {
-            "dew": 1408766,
-            "dew_cc": 1569223,
-            "c": 1516157,
-            "rust": 1478027,
-            "zig": 1367689,
-            "goose": 1288735,
-            "faun": 2584374,
-            "blood": 1431262,
-            "ultra": 1980868,
-            "kujo": 964564205
+            "dew": 1409000,
+            "dew_cc": 1569000,
+            "c": 1516000,
+            "rust": 1478000,
+            "zig": 1368000,
+            "goose": 1289000,
+            "faun": 2584000,
+            "blood": 1431000,
+            "ultra": 1981000,
+            "kujo": 964564000,
+            "k1": 1326000
           },
           "ratios": {
-            "dew": 0.9292,
+            "dew": 0.9294,
             "dew_cc": 1.035,
             "c": 1,
             "rust": 0.9749,
-            "zig": 0.9021,
-            "goose": 0.85,
-            "faun": 1.7046,
-            "blood": 0.944,
-            "ultra": 1.3065,
-            "kujo": 636.1902
+            "zig": 0.9024,
+            "goose": 0.8503,
+            "faun": 1.7045,
+            "blood": 0.9439,
+            "ultra": 1.3067,
+            "kujo": 636.2559,
+            "k1": 0.8747
           }
         },
         {
           "name": "ip_cidr_match",
           "variant": "idiomatic",
           "ns": {
-            "dew": 3667309,
-            "dew_cc": 3633268,
-            "c": 3080188,
-            "rust": 3330874,
-            "zig": 3367936,
-            "goose": 4924524,
-            "faun": 6475007,
-            "blood": 4869370,
-            "ultra": 6472748,
-            "kujo": 2001139122
+            "dew": 3667000,
+            "dew_cc": 3633000,
+            "c": 3080000,
+            "rust": 3331000,
+            "zig": 3368000,
+            "goose": 4925000,
+            "faun": 6475000,
+            "blood": 4869000,
+            "ultra": 6473000,
+            "kujo": 2001000000,
+            "k1": 3446000
           },
           "ratios": {
             "dew": 1.1906,
-            "dew_cc": 1.1796,
+            "dew_cc": 1.1795,
             "c": 1,
-            "rust": 1.0814,
-            "zig": 1.0934,
-            "goose": 1.5988,
-            "faun": 2.1021,
-            "blood": 1.5809,
-            "ultra": 2.1014,
-            "kujo": 649.6808
+            "rust": 1.0815,
+            "zig": 1.0935,
+            "goose": 1.599,
+            "faun": 2.1023,
+            "blood": 1.5808,
+            "ultra": 2.1016,
+            "kujo": 649.6753,
+            "k1": 1.1188
           }
         },
         {
           "name": "ip_cidr_match",
           "variant": "optimized",
           "ns": {
-            "dew": 106122,
-            "dew_cc": 134983,
-            "c": 105388,
-            "rust": 203906,
-            "zig": 108284,
+            "dew": 106120,
+            "dew_cc": 134980,
+            "c": 105390,
+            "rust": 203910,
+            "zig": 108280,
             "goose": 103330,
-            "faun": 296747,
-            "blood": 302707,
-            "ultra": 369466,
-            "kujo": 207191343
+            "faun": 296750,
+            "blood": 302710,
+            "ultra": 369470,
+            "kujo": 207191000,
+            "k1": 101540
           },
           "ratios": {
-            "dew": 1.007,
+            "dew": 1.0069,
             "dew_cc": 1.2808,
             "c": 1,
             "rust": 1.9348,
-            "zig": 1.0275,
+            "zig": 1.0274,
             "goose": 0.9805,
-            "faun": 2.8158,
+            "faun": 2.8157,
             "blood": 2.8723,
-            "ultra": 3.5058,
-            "kujo": 1965.9861
+            "ultra": 3.5057,
+            "kujo": 1965.9455,
+            "k1": 0.9635
           }
         }
       ],
@@ -3166,24 +3382,26 @@ export const BENCHMARKS: BenchmarkDataset = {
           "dew_cc": 0.6657,
           "c": 1,
           "rust": 1.1691,
-          "zig": 1.0075,
+          "zig": 1.0076,
           "goose": 1.0462,
           "faun": 1.9826,
           "blood": 0.9644,
-          "ultra": 1.8518,
-          "kujo": 1085.8039
+          "ultra": 1.8519,
+          "kujo": 1085.8463,
+          "k1": 1.0214
         },
         "idiomatic": {
           "dew": 0.7557,
-          "dew_cc": 0.4367,
+          "dew_cc": 0.4366,
           "c": 1,
           "rust": 1.1204,
-          "zig": 0.9781,
-          "goose": 1.0857,
-          "faun": 1.7794,
-          "blood": 0.6919,
+          "zig": 0.9782,
+          "goose": 1.0858,
+          "faun": 1.7795,
+          "blood": 0.692,
           "ultra": 1.5767,
-          "kujo": 719.3281
+          "kujo": 719.3275,
+          "k1": 1.0339
         },
         "optimized": {
           "dew": 0.7842,
@@ -3192,23 +3410,25 @@ export const BENCHMARKS: BenchmarkDataset = {
           "rust": 1.22,
           "zig": 1.0378,
           "goose": 1.0081,
-          "faun": 2.209,
-          "blood": 1.3441,
-          "ultra": 2.1751,
-          "kujo": 1638.9879
+          "faun": 2.2089,
+          "blood": 1.344,
+          "ultra": 2.1753,
+          "kujo": 1639.1174,
+          "k1": 1.0092
         }
       },
       "buildMs": {
-        "dew": 25.9,
-        "dew_cc": 40.9,
-        "c": 372.9,
-        "rust": 2324.8,
-        "zig": 847.3,
-        "goose": 658.9,
-        "faun": 202.9,
-        "blood": 414.6,
-        "ultra": 7.4,
-        "kujo": 29.1
+        "dew": 26,
+        "dew_cc": 41,
+        "c": 373,
+        "rust": 2325,
+        "zig": 847,
+        "goose": 659,
+        "faun": 203,
+        "blood": 415,
+        "ultra": 7,
+        "kujo": 29,
+        "k1": 440
       },
       "binKiB": {
         "dew": 214.1,
@@ -3220,7 +3440,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "faun": 74.4,
         "blood": 180.3,
         "ultra": 66,
-        "kujo": 0
+        "kujo": 0,
+        "k1": 176.4
       }
     },
     {
@@ -3231,128 +3452,137 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "convex_hull",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1563236,
-            "dew_cc": 3400072,
-            "c": 3402246,
-            "rust": 1455598,
-            "zig": 3339170,
-            "goose": 1705661,
-            "faun": 4694168,
-            "blood": 3606854,
-            "ultra": 4428408,
-            "kujo": 1521897321
+            "dew": 1563000,
+            "dew_cc": 3400000,
+            "c": 3402000,
+            "rust": 1456000,
+            "zig": 3339000,
+            "goose": 1706000,
+            "faun": 4694000,
+            "blood": 3607000,
+            "ultra": 4428000,
+            "kujo": 1522000000,
+            "k1": 3289000
           },
           "ratios": {
-            "dew": 0.4595,
+            "dew": 0.4594,
             "dew_cc": 0.9994,
             "c": 1,
-            "rust": 0.4278,
+            "rust": 0.428,
             "zig": 0.9815,
-            "goose": 0.5013,
-            "faun": 1.3797,
-            "blood": 1.0601,
+            "goose": 0.5015,
+            "faun": 1.3798,
+            "blood": 1.0603,
             "ultra": 1.3016,
-            "kujo": 447.3214
+            "kujo": 447.3839,
+            "k1": 0.9668
           }
         },
         {
           "name": "convex_hull",
           "variant": "optimized",
           "ns": {
-            "dew": 51602,
-            "dew_cc": 264527,
-            "c": 211866,
-            "rust": 206413,
+            "dew": 51600,
+            "dew_cc": 264530,
+            "c": 211870,
+            "rust": 206410,
             "zig": 238540,
-            "goose": 228995,
-            "faun": 299953,
-            "blood": 216495,
-            "ultra": 278256,
-            "kujo": 206314525
+            "goose": 229000,
+            "faun": 299950,
+            "blood": 216500,
+            "ultra": 278260,
+            "kujo": 206315000,
+            "k1": 215050
           },
           "ratios": {
-            "dew": 0.2436,
-            "dew_cc": 1.2486,
+            "dew": 0.2435,
+            "dew_cc": 1.2485,
             "c": 1,
-            "rust": 0.9743,
+            "rust": 0.9742,
             "zig": 1.1259,
-            "goose": 1.0808,
-            "faun": 1.4158,
-            "blood": 1.0218,
+            "goose": 1.0809,
+            "faun": 1.4157,
+            "blood": 1.0219,
             "ultra": 1.3134,
-            "kujo": 973.7972
+            "kujo": 973.7811,
+            "k1": 1.015
           }
         },
         {
           "name": "aabb_broadphase",
           "variant": "idiomatic",
           "ns": {
-            "dew": 274101,
-            "dew_cc": 324519,
-            "c": 1566086,
-            "rust": 2249281,
-            "zig": 1794794,
-            "goose": 1882814,
-            "faun": 2524700,
-            "blood": 2405228,
-            "ultra": 5134298,
-            "kujo": 809873169
+            "dew": 274100,
+            "dew_cc": 324520,
+            "c": 1566000,
+            "rust": 2249000,
+            "zig": 1795000,
+            "goose": 1883000,
+            "faun": 2525000,
+            "blood": 2405000,
+            "ultra": 5134000,
+            "kujo": 809873000,
+            "k1": 1476000
           },
           "ratios": {
             "dew": 0.175,
             "dew_cc": 0.2072,
             "c": 1,
-            "rust": 1.4362,
-            "zig": 1.146,
-            "goose": 1.2022,
-            "faun": 1.6121,
+            "rust": 1.4361,
+            "zig": 1.1462,
+            "goose": 1.2024,
+            "faun": 1.6124,
             "blood": 1.5358,
             "ultra": 3.2784,
-            "kujo": 517.132
+            "kujo": 517.1603,
+            "k1": 0.9425
           }
         },
         {
           "name": "aabb_broadphase",
           "variant": "optimized",
           "ns": {
-            "dew": 17597,
-            "dew_cc": 28308,
-            "c": 17584,
-            "rust": 20351,
-            "zig": 19691,
-            "goose": 20277,
-            "faun": 28412,
-            "blood": 19079,
-            "ultra": 39488,
-            "kujo": 25981705
+            "dew": 17600,
+            "dew_cc": 28310,
+            "c": 17580,
+            "rust": 20350,
+            "zig": 19690,
+            "goose": 20280,
+            "faun": 28410,
+            "blood": 19080,
+            "ultra": 39490,
+            "kujo": 25982000,
+            "k1": 18540
           },
           "ratios": {
-            "dew": 1.0007,
-            "dew_cc": 1.6099,
+            "dew": 1.0011,
+            "dew_cc": 1.6104,
             "c": 1,
-            "rust": 1.1574,
-            "zig": 1.1198,
-            "goose": 1.1532,
-            "faun": 1.6158,
-            "blood": 1.085,
-            "ultra": 2.2457,
-            "kujo": 1477.5765
+            "rust": 1.1576,
+            "zig": 1.12,
+            "goose": 1.1536,
+            "faun": 1.616,
+            "blood": 1.0853,
+            "ultra": 2.2463,
+            "kujo": 1477.9295,
+            "k1": 1.0546
           }
         },
         {
           "name": "kdtree_nn",
           "variant": "idiomatic",
           "ns": {
-            "dew": 37496388,
-            "dew_cc": 34774863,
-            "c": 30206998,
-            "rust": 34033748,
-            "zig": 30000578,
-            "goose": 28277962,
-            "faun": 48869104,
-            "blood": 30892725,
-            "ultra": 51053791,
-            "kujo": 13774838370
+            "dew": 37496000,
+            "dew_cc": 34775000,
+            "c": 30207000,
+            "rust": 34034000,
+            "zig": 30001000,
+            "goose": 28278000,
+            "faun": 48869000,
+            "blood": 30893000,
+            "ultra": 51054000,
+            "kujo": 13775000000,
+            "k1": 30364000
           },
           "ratios": {
             "dew": 1.2413,
@@ -3364,91 +3594,98 @@ export const BENCHMARKS: BenchmarkDataset = {
             "faun": 1.6178,
             "blood": 1.0227,
             "ultra": 1.6901,
-            "kujo": 456.0148
+            "kujo": 456.0201,
+            "k1": 1.0052
           }
         },
         {
           "name": "kdtree_nn",
           "variant": "optimized",
           "ns": {
-            "dew": 1470864,
-            "dew_cc": 1513088,
-            "c": 1532856,
-            "rust": 1413872,
-            "zig": 1548159,
-            "goose": 1474592,
-            "faun": 2575642,
-            "blood": 1373475,
-            "ultra": 2554344,
-            "kujo": 693293813
+            "dew": 1471000,
+            "dew_cc": 1513000,
+            "c": 1533000,
+            "rust": 1414000,
+            "zig": 1548000,
+            "goose": 1475000,
+            "faun": 2576000,
+            "blood": 1373000,
+            "ultra": 2554000,
+            "kujo": 693294000,
+            "k1": 1565000
           },
           "ratios": {
             "dew": 0.9596,
-            "dew_cc": 0.9871,
+            "dew_cc": 0.987,
             "c": 1,
             "rust": 0.9224,
-            "zig": 1.01,
-            "goose": 0.962,
-            "faun": 1.6803,
-            "blood": 0.896,
-            "ultra": 1.6664,
-            "kujo": 452.2889
+            "zig": 1.0098,
+            "goose": 0.9622,
+            "faun": 1.6804,
+            "blood": 0.8956,
+            "ultra": 1.666,
+            "kujo": 452.2466,
+            "k1": 1.0209
           }
         },
         {
           "name": "triangle_raster",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1011750,
-            "dew_cc": 1014767,
-            "c": 1003153,
-            "rust": 1652144,
-            "zig": 1720874,
-            "goose": 1071753,
-            "faun": 5436561,
-            "blood": 1759030,
-            "ultra": 6210225,
-            "kujo": 3066000016
+            "dew": 1012000,
+            "dew_cc": 1015000,
+            "c": 1003000,
+            "rust": 1652000,
+            "zig": 1721000,
+            "goose": 1072000,
+            "faun": 5437000,
+            "blood": 1759000,
+            "ultra": 6210000,
+            "kujo": 3066000000,
+            "k1": 995640
           },
           "ratios": {
-            "dew": 1.0086,
-            "dew_cc": 1.0116,
+            "dew": 1.009,
+            "dew_cc": 1.012,
             "c": 1,
-            "rust": 1.647,
-            "zig": 1.7155,
-            "goose": 1.0684,
-            "faun": 5.4195,
-            "blood": 1.7535,
-            "ultra": 6.1907,
-            "kujo": 3056.3633
+            "rust": 1.6471,
+            "zig": 1.7159,
+            "goose": 1.0688,
+            "faun": 5.4207,
+            "blood": 1.7537,
+            "ultra": 6.1914,
+            "kujo": 3056.8295,
+            "k1": 0.9927
           }
         },
         {
           "name": "triangle_raster",
           "variant": "optimized",
           "ns": {
-            "dew": 332402,
-            "dew_cc": 361784,
-            "c": 318149,
-            "rust": 317135,
-            "zig": 307379,
-            "goose": 799708,
-            "faun": 1262720,
-            "blood": 341187,
-            "ultra": 2417556,
-            "kujo": 369857143
+            "dew": 332400,
+            "dew_cc": 361780,
+            "c": 318150,
+            "rust": 317130,
+            "zig": 307380,
+            "goose": 799710,
+            "faun": 1263000,
+            "blood": 341190,
+            "ultra": 2418000,
+            "kujo": 369857000,
+            "k1": 302390
           },
           "ratios": {
             "dew": 1.0448,
-            "dew_cc": 1.1372,
+            "dew_cc": 1.1371,
             "c": 1,
             "rust": 0.9968,
             "zig": 0.9661,
             "goose": 2.5136,
-            "faun": 3.969,
+            "faun": 3.9698,
             "blood": 1.0724,
-            "ultra": 7.5988,
-            "kujo": 1162.5281
+            "ultra": 7.6002,
+            "kujo": 1162.524,
+            "k1": 0.9505
           }
         }
       ],
@@ -3457,25 +3694,27 @@ export const BENCHMARKS: BenchmarkDataset = {
           "dew": 0.6293,
           "dew_cc": 0.9268,
           "c": 1,
-          "rust": 1.0211,
+          "rust": 1.0212,
           "zig": 1.1132,
-          "goose": 1.0775,
-          "faun": 2.0379,
+          "goose": 1.0777,
+          "faun": 2.0381,
           "blood": 1.1524,
-          "ultra": 2.5279,
-          "kujo": 838.3114
+          "ultra": 2.528,
+          "kujo": 838.3621,
+          "k1": 0.9929
         },
         "idiomatic": {
           "dew": 0.5633,
           "dew_cc": 0.7008,
           "c": 1,
-          "rust": 1.0333,
-          "zig": 1.1766,
-          "goose": 0.8811,
-          "faun": 2.1014,
-          "blood": 1.3072,
-          "ultra": 2.5849,
-          "kujo": 753.5312
+          "rust": 1.0334,
+          "zig": 1.1767,
+          "goose": 0.8813,
+          "faun": 2.1017,
+          "blood": 1.3073,
+          "ultra": 2.585,
+          "kujo": 753.5988,
+          "k1": 0.9765
         },
         "optimized": {
           "dew": 0.7031,
@@ -3483,24 +3722,26 @@ export const BENCHMARKS: BenchmarkDataset = {
           "c": 1,
           "rust": 1.0091,
           "zig": 1.0532,
-          "goose": 1.3176,
-          "faun": 1.9764,
+          "goose": 1.3178,
+          "faun": 1.9765,
           "blood": 1.0159,
-          "ultra": 2.4721,
-          "kujo": 932.6302
+          "ultra": 2.4722,
+          "kujo": 932.6594,
+          "k1": 1.0095
         }
       },
       "buildMs": {
-        "dew": 51.2,
-        "dew_cc": 41.3,
-        "c": 496.6,
-        "rust": 2194.5,
-        "zig": 11002.6,
-        "goose": 711.8,
+        "dew": 51,
+        "dew_cc": 41,
+        "c": 497,
+        "rust": 2194,
+        "zig": 11003,
+        "goose": 712,
         "faun": 188,
-        "blood": 387.2,
-        "ultra": 6.9,
-        "kujo": 26.4
+        "blood": 387,
+        "ultra": 7,
+        "kujo": 26,
+        "k1": 415
       },
       "binKiB": {
         "dew": 298.1,
@@ -3512,7 +3753,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "faun": 66.4,
         "blood": 186.5,
         "ultra": 61.2,
-        "kujo": 0
+        "kujo": 0,
+        "k1": 170.7
       }
     },
     {
@@ -3523,28 +3765,30 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "bigint_mul",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1137836,
-            "dew_cc": 1266671,
-            "c": 1006251,
-            "rust": 1067247,
-            "zig": 1005696,
-            "goose": 1075531,
-            "faun": 1839410,
-            "blood": 1156349,
-            "ultra": 4271957,
-            "kujo": 7979557444
+            "dew": 1138000,
+            "dew_cc": 1267000,
+            "c": 1006000,
+            "rust": 1067000,
+            "zig": 1006000,
+            "goose": 1076000,
+            "faun": 1839000,
+            "blood": 1156000,
+            "ultra": 4272000,
+            "kujo": 7980000000,
+            "k1": 1013000
           },
           "ratios": {
-            "dew": 1.1308,
-            "dew_cc": 1.2588,
+            "dew": 1.1312,
+            "dew_cc": 1.2594,
             "c": 1,
             "rust": 1.0606,
-            "zig": 0.9994,
-            "goose": 1.0688,
+            "zig": 1,
+            "goose": 1.0696,
             "faun": 1.828,
-            "blood": 1.1492,
-            "ultra": 4.2454,
-            "kujo": 7929.9871
+            "blood": 1.1491,
+            "ultra": 4.2465,
+            "kujo": 7932.4056,
+            "k1": 1.007
           }
         },
         {
@@ -3552,18 +3796,19 @@ export const BENCHMARKS: BenchmarkDataset = {
           "variant": "optimized",
           "ns": {
             "dew": 292210,
-            "dew_cc": 292282,
-            "c": 353573,
-            "rust": 347745,
-            "zig": 313561,
+            "dew_cc": 292280,
+            "c": 353570,
+            "rust": 347750,
+            "zig": 313560,
             "goose": 516670,
-            "faun": 989853,
-            "blood": 765595,
-            "ultra": 1838839,
-            "kujo": 5681338824
+            "faun": 989850,
+            "blood": 765600,
+            "ultra": 1839000,
+            "kujo": 5681000000,
+            "k1": 353080
           },
           "ratios": {
-            "dew": 0.8264,
+            "dew": 0.8265,
             "dew_cc": 0.8267,
             "c": 1,
             "rust": 0.9835,
@@ -3571,24 +3816,26 @@ export const BENCHMARKS: BenchmarkDataset = {
             "goose": 1.4613,
             "faun": 2.7996,
             "blood": 2.1653,
-            "ultra": 5.2007,
-            "kujo": 16068.3616
+            "ultra": 5.2012,
+            "kujo": 16067.5397,
+            "k1": 0.9986
           }
         },
         {
           "name": "game_of_life",
           "variant": "idiomatic",
           "ns": {
-            "dew": 14587674,
+            "dew": 14588000,
             "dew_cc": 585890,
-            "c": 13382359,
-            "rust": 25673717,
-            "zig": 17641593,
-            "goose": 13231485,
-            "faun": 24183641,
-            "blood": 13799603,
-            "ultra": 42719961,
-            "kujo": 10393198046
+            "c": 13382000,
+            "rust": 25674000,
+            "zig": 17642000,
+            "goose": 13231000,
+            "faun": 24184000,
+            "blood": 13800000,
+            "ultra": 42720000,
+            "kujo": 10393000000,
+            "k1": 16391000
           },
           "ratios": {
             "dew": 1.0901,
@@ -3597,26 +3844,28 @@ export const BENCHMARKS: BenchmarkDataset = {
             "rust": 1.9185,
             "zig": 1.3183,
             "goose": 0.9887,
-            "faun": 1.8071,
+            "faun": 1.8072,
             "blood": 1.0312,
             "ultra": 3.1923,
-            "kujo": 776.6342
+            "kujo": 776.6403,
+            "k1": 1.2249
           }
         },
         {
           "name": "game_of_life",
           "variant": "optimized",
           "ns": {
-            "dew": 55959,
-            "dew_cc": 56116,
-            "c": 99894,
-            "rust": 94133,
-            "zig": 95474,
-            "goose": 437269,
-            "faun": 357802,
-            "blood": 94138,
+            "dew": 55960,
+            "dew_cc": 56120,
+            "c": 99890,
+            "rust": 94130,
+            "zig": 95470,
+            "goose": 437270,
+            "faun": 357800,
+            "blood": 94140,
             "ultra": 828480,
-            "kujo": 1696691292
+            "kujo": 1697000000,
+            "k1": 124830
           },
           "ratios": {
             "dew": 0.5602,
@@ -3624,39 +3873,42 @@ export const BENCHMARKS: BenchmarkDataset = {
             "c": 1,
             "rust": 0.9423,
             "zig": 0.9558,
-            "goose": 4.3773,
-            "faun": 3.5818,
+            "goose": 4.3775,
+            "faun": 3.5819,
             "blood": 0.9424,
-            "ultra": 8.2936,
-            "kujo": 16984.9169
+            "ultra": 8.2939,
+            "kujo": 16988.6876,
+            "k1": 1.2497
           }
         },
         {
           "name": "sparse_spmv",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2583421,
-            "dew_cc": 2158635,
-            "c": 1705353,
-            "rust": 2784122,
-            "zig": 1879002,
-            "goose": 3773798,
-            "faun": 6308703,
-            "blood": 2432822,
-            "ultra": 193324435,
-            "kujo": 3773371300
+            "dew": 2583000,
+            "dew_cc": 2159000,
+            "c": 1705000,
+            "rust": 2784000,
+            "zig": 1879000,
+            "goose": 3774000,
+            "faun": 6309000,
+            "blood": 2433000,
+            "ultra": 193324000,
+            "kujo": 3773000000,
+            "k1": 1727000
           },
           "ratios": {
-            "dew": 1.5149,
-            "dew_cc": 1.2658,
+            "dew": 1.515,
+            "dew_cc": 1.2663,
             "c": 1,
-            "rust": 1.6326,
-            "zig": 1.1018,
-            "goose": 2.2129,
-            "faun": 3.6994,
-            "blood": 1.4266,
-            "ultra": 113.3633,
-            "kujo": 2212.6629
+            "rust": 1.6328,
+            "zig": 1.1021,
+            "goose": 2.2135,
+            "faun": 3.7003,
+            "blood": 1.427,
+            "ultra": 113.3865,
+            "kujo": 2212.9032,
+            "k1": 1.0129
           }
         },
         {
@@ -3664,15 +3916,16 @@ export const BENCHMARKS: BenchmarkDataset = {
           "variant": "optimized",
           "ns": {
             "dew": 575470,
-            "dew_cc": 697285,
-            "c": 551881,
-            "rust": 554271,
-            "zig": 557215,
-            "goose": 984581,
-            "faun": 2764443,
-            "blood": 921384,
-            "ultra": 174192448,
-            "kujo": 1684286761
+            "dew_cc": 697280,
+            "c": 551880,
+            "rust": 554270,
+            "zig": 557220,
+            "goose": 984580,
+            "faun": 2764000,
+            "blood": 921380,
+            "ultra": 174192000,
+            "kujo": 1684000000,
+            "k1": 606210
           },
           "ratios": {
             "dew": 1.0427,
@@ -3681,118 +3934,127 @@ export const BENCHMARKS: BenchmarkDataset = {
             "rust": 1.0043,
             "zig": 1.0097,
             "goose": 1.784,
-            "faun": 5.0091,
+            "faun": 5.0083,
             "blood": 1.6695,
-            "ultra": 315.6341,
-            "kujo": 3051.9021
+            "ultra": 315.6338,
+            "kujo": 3051.388,
+            "k1": 1.0984
           }
         },
         {
           "name": "bloom_filter",
           "variant": "idiomatic",
           "ns": {
-            "dew": 641327,
-            "dew_cc": 666539,
-            "c": 1250435,
-            "rust": 1285048,
-            "zig": 1210008,
-            "goose": 1317845,
-            "faun": 2382257,
-            "blood": 1391418,
-            "ultra": 2255522,
-            "kujo": 4398230786
+            "dew": 641330,
+            "dew_cc": 666540,
+            "c": 1250000,
+            "rust": 1285000,
+            "zig": 1210000,
+            "goose": 1318000,
+            "faun": 2382000,
+            "blood": 1391000,
+            "ultra": 2256000,
+            "kujo": 4398000000,
+            "k1": 1292000
           },
           "ratios": {
-            "dew": 0.5129,
-            "dew_cc": 0.533,
+            "dew": 0.5131,
+            "dew_cc": 0.5332,
             "c": 1,
-            "rust": 1.0277,
-            "zig": 0.9677,
-            "goose": 1.0539,
-            "faun": 1.9051,
-            "blood": 1.1127,
-            "ultra": 1.8038,
-            "kujo": 3517.3606
+            "rust": 1.028,
+            "zig": 0.968,
+            "goose": 1.0544,
+            "faun": 1.9056,
+            "blood": 1.1128,
+            "ultra": 1.8048,
+            "kujo": 3518.4,
+            "k1": 1.0336
           }
         },
         {
           "name": "bloom_filter",
           "variant": "optimized",
           "ns": {
-            "dew": 642814,
-            "dew_cc": 794039,
-            "c": 563454,
-            "rust": 560275,
-            "zig": 676002,
-            "goose": 749093,
-            "faun": 890841,
-            "blood": 642786,
-            "ultra": 1454881,
-            "kujo": 1456456639
+            "dew": 642810,
+            "dew_cc": 794040,
+            "c": 563450,
+            "rust": 560270,
+            "zig": 676000,
+            "goose": 749090,
+            "faun": 890840,
+            "blood": 642790,
+            "ultra": 1455000,
+            "kujo": 1456000000,
+            "k1": 567320
           },
           "ratios": {
             "dew": 1.1408,
             "dew_cc": 1.4092,
             "c": 1,
             "rust": 0.9944,
-            "zig": 1.1997,
+            "zig": 1.1998,
             "goose": 1.3295,
             "faun": 1.581,
             "blood": 1.1408,
-            "ultra": 2.5821,
-            "kujo": 2584.8723
+            "ultra": 2.5823,
+            "kujo": 2584.0802,
+            "k1": 1.0069
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 0.9231,
-          "dew_cc": 0.6471,
+          "dew": 0.9233,
+          "dew_cc": 0.6472,
           "c": 1,
           "rust": 1.1547,
-          "zig": 1.0468,
-          "goose": 1.5725,
-          "faun": 2.5607,
-          "blood": 1.2823,
-          "ultra": 9.9674,
-          "kujo": 4233.5845
+          "zig": 1.047,
+          "goose": 1.5728,
+          "faun": 2.5609,
+          "blood": 1.2824,
+          "ultra": 9.9689,
+          "kujo": 4233.8029,
+          "k1": 1.0749
         },
         "idiomatic": {
-          "dew": 0.9893,
-          "dew_cc": 0.4392,
+          "dew": 0.9895,
+          "dew_cc": 0.4393,
           "c": 1,
-          "rust": 1.3593,
-          "zig": 1.0887,
-          "goose": 1.2529,
-          "faun": 2.1966,
-          "blood": 1.1711,
-          "ultra": 7.2556,
-          "kujo": 2631.2086
+          "rust": 1.3594,
+          "zig": 1.089,
+          "goose": 1.2534,
+          "faun": 2.1969,
+          "blood": 1.1712,
+          "ultra": 7.2574,
+          "kujo": 2631.6802,
+          "k1": 1.066
         },
         "optimized": {
-          "dew": 0.8614,
+          "dew": 0.8615,
           "dew_cc": 0.9536,
           "c": 1,
           "rust": 0.9808,
           "zig": 1.0066,
           "goose": 1.9736,
-          "faun": 2.9852,
+          "faun": 2.9851,
           "blood": 1.4041,
-          "ultra": 13.6927,
-          "kujo": 6811.7889
+          "ultra": 13.6935,
+          "kujo": 6811.271,
+          "k1": 1.0839
         }
       },
       "buildMs": {
-        "dew": 22.2,
-        "dew_cc": 41.4,
-        "c": 564.7,
-        "rust": 2226.5,
-        "zig": 788.1,
+        "dew": 22,
+        "dew_cc": 41,
+        "c": 565,
+        "rust": 2227,
+        "zig": 788,
         "goose": 445,
-        "faun": 204.4,
-        "blood": 408.3,
-        "ultra": 13.9,
-        "kujo": 25.1
+        "faun": 204,
+        "blood": 408,
+        "ultra": 14,
+        "kujo": 25,
+        "k1": 416
       },
       "binKiB": {
         "dew": 202.1,
@@ -3804,7 +4066,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "faun": 65.6,
         "blood": 160.6,
         "ultra": 95.2,
-        "kujo": 0
+        "kujo": 0,
+        "k1": 174.5
       }
     },
     {
@@ -3815,44 +4078,47 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "aho_corasick",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1010024,
-            "dew_cc": 1023733,
-            "c": 830034,
-            "rust": 791283,
-            "zig": 998417,
-            "goose": 781674,
-            "faun": 1663335,
-            "blood": 796703,
-            "ultra": 1374570,
-            "kujo": 213654018
+            "dew": 1010000,
+            "dew_cc": 1024000,
+            "c": 830030,
+            "rust": 791280,
+            "zig": 998420,
+            "goose": 781670,
+            "faun": 1663000,
+            "blood": 796700,
+            "ultra": 1375000,
+            "kujo": 213654000,
+            "k1": 787600
           },
           "ratios": {
             "dew": 1.2168,
-            "dew_cc": 1.2334,
+            "dew_cc": 1.2337,
             "c": 1,
             "rust": 0.9533,
             "zig": 1.2029,
             "goose": 0.9417,
-            "faun": 2.0039,
+            "faun": 2.0035,
             "blood": 0.9598,
-            "ultra": 1.656,
-            "kujo": 257.4039
+            "ultra": 1.6566,
+            "kujo": 257.4052,
+            "k1": 0.9489
           }
         },
         {
           "name": "aho_corasick",
           "variant": "optimized",
           "ns": {
-            "dew": 356936,
-            "dew_cc": 419812,
-            "c": 330039,
-            "rust": 341951,
-            "zig": 310498,
-            "goose": 321265,
-            "faun": 651377,
-            "blood": 315118,
-            "ultra": 475561,
-            "kujo": 71581007
+            "dew": 356940,
+            "dew_cc": 419810,
+            "c": 330040,
+            "rust": 341950,
+            "zig": 310500,
+            "goose": 321260,
+            "faun": 651380,
+            "blood": 315120,
+            "ultra": 475560,
+            "kujo": 71581000,
+            "k1": 358920
           },
           "ratios": {
             "dew": 1.0815,
@@ -3864,107 +4130,115 @@ export const BENCHMARKS: BenchmarkDataset = {
             "faun": 1.9736,
             "blood": 0.9548,
             "ultra": 1.4409,
-            "kujo": 216.8865
+            "kujo": 216.8858,
+            "k1": 1.0875
           }
         },
         {
           "name": "suffix_array",
           "variant": "idiomatic",
           "ns": {
-            "dew": 828994,
-            "dew_cc": 788593,
-            "c": 530375,
+            "dew": 828990,
+            "dew_cc": 788590,
+            "c": 530380,
             "rust": 637190,
             "zig": 653890,
-            "goose": 591086,
-            "faun": 1146292,
-            "blood": 552575,
-            "ultra": 1941961,
-            "kujo": 345402355
+            "goose": 591090,
+            "faun": 1146000,
+            "blood": 552580,
+            "ultra": 1942000,
+            "kujo": 345402000,
+            "k1": 532740
           },
           "ratios": {
             "dew": 1.563,
-            "dew_cc": 1.4869,
+            "dew_cc": 1.4868,
             "c": 1,
             "rust": 1.2014,
             "zig": 1.2329,
             "goose": 1.1145,
-            "faun": 2.1613,
+            "faun": 2.1607,
             "blood": 1.0419,
             "ultra": 3.6615,
-            "kujo": 651.2418
+            "kujo": 651.235,
+            "k1": 1.0044
           }
         },
         {
           "name": "suffix_array",
           "variant": "optimized",
           "ns": {
-            "dew": 514241,
-            "dew_cc": 562248,
-            "c": 414366,
-            "rust": 412191,
-            "zig": 424221,
-            "goose": 434092,
-            "faun": 1042335,
+            "dew": 514240,
+            "dew_cc": 562250,
+            "c": 414370,
+            "rust": 412190,
+            "zig": 424220,
+            "goose": 434090,
+            "faun": 1042000,
             "blood": 454670,
-            "ultra": 1115624,
-            "kujo": 221579810
+            "ultra": 1116000,
+            "kujo": 221580000,
+            "k1": 409800
           },
           "ratios": {
             "dew": 1.241,
             "dew_cc": 1.3569,
             "c": 1,
-            "rust": 0.9948,
+            "rust": 0.9947,
             "zig": 1.0238,
             "goose": 1.0476,
-            "faun": 2.5155,
+            "faun": 2.5147,
             "blood": 1.0973,
-            "ultra": 2.6924,
-            "kujo": 534.7442
+            "ultra": 2.6932,
+            "kujo": 534.7395,
+            "k1": 0.989
           }
         },
         {
           "name": "regex_nfa",
           "variant": "idiomatic",
           "ns": {
-            "dew": 5763972,
-            "dew_cc": 3192604,
-            "c": 3322010,
-            "rust": 3710440,
-            "zig": 2465131,
-            "goose": 3028065,
-            "faun": 6820820,
-            "blood": 2478477,
-            "ultra": 5352268,
-            "kujo": 951420368
+            "dew": 5764000,
+            "dew_cc": 3193000,
+            "c": 3322000,
+            "rust": 3710000,
+            "zig": 2465000,
+            "goose": 3028000,
+            "faun": 6821000,
+            "blood": 2478000,
+            "ultra": 5352000,
+            "kujo": 951420000,
+            "k1": 2293000
           },
           "ratios": {
             "dew": 1.7351,
-            "dew_cc": 0.961,
+            "dew_cc": 0.9612,
             "c": 1,
-            "rust": 1.1169,
-            "zig": 0.7421,
+            "rust": 1.1168,
+            "zig": 0.742,
             "goose": 0.9115,
-            "faun": 2.0532,
-            "blood": 0.7461,
-            "ultra": 1.6112,
-            "kujo": 286.399
+            "faun": 2.0533,
+            "blood": 0.7459,
+            "ultra": 1.6111,
+            "kujo": 286.3998,
+            "k1": 0.6902
           }
         },
         {
           "name": "regex_nfa",
           "variant": "optimized",
           "ns": {
-            "dew": 510989,
-            "dew_cc": 489728,
-            "c": 506512,
-            "rust": 508195,
-            "zig": 489746,
-            "goose": 452495,
-            "faun": 597368,
-            "blood": 516603,
-            "ultra": 642283,
-            "kujo": 427280032
+            "dew": 510990,
+            "dew_cc": 489730,
+            "c": 506510,
+            "rust": 508190,
+            "zig": 489750,
+            "goose": 452500,
+            "faun": 597370,
+            "blood": 516600,
+            "ultra": 642280,
+            "kujo": 427280000,
+            "k1": 513000
           },
           "ratios": {
             "dew": 1.0088,
@@ -3975,64 +4249,69 @@ export const BENCHMARKS: BenchmarkDataset = {
             "goose": 0.8934,
             "faun": 1.1794,
             "blood": 1.0199,
-            "ultra": 1.2681,
-            "kujo": 843.5734
+            "ultra": 1.268,
+            "kujo": 843.5766,
+            "k1": 1.0128
           }
         },
         {
           "name": "sat_dpll",
           "variant": "idiomatic",
           "ns": {
-            "dew": 5935038,
-            "dew_cc": 5855364,
-            "c": 5757475,
-            "rust": 5550606,
-            "zig": 5778133,
-            "goose": 5370913,
-            "faun": 8877066,
-            "blood": 6317452,
-            "ultra": 10879305,
-            "kujo": 1313841933
+            "dew": 5935000,
+            "dew_cc": 5855000,
+            "c": 5757000,
+            "rust": 5551000,
+            "zig": 5778000,
+            "goose": 5371000,
+            "faun": 8877000,
+            "blood": 6317000,
+            "ultra": 10879000,
+            "kujo": 1314000000,
+            "k1": 6227000
           },
           "ratios": {
-            "dew": 1.0308,
+            "dew": 1.0309,
             "dew_cc": 1.017,
             "c": 1,
-            "rust": 0.9641,
+            "rust": 0.9642,
             "zig": 1.0036,
-            "goose": 0.9329,
-            "faun": 1.5418,
+            "goose": 0.933,
+            "faun": 1.5419,
             "blood": 1.0973,
-            "ultra": 1.8896,
-            "kujo": 228.1976
+            "ultra": 1.8897,
+            "kujo": 228.2439,
+            "k1": 1.0816
           }
         },
         {
           "name": "sat_dpll",
           "variant": "optimized",
           "ns": {
-            "dew": 1212016,
-            "dew_cc": 1137223,
-            "c": 1008914,
-            "rust": 996494,
-            "zig": 944236,
-            "goose": 1056103,
-            "faun": 1605321,
-            "blood": 1082928,
-            "ultra": 1464639,
-            "kujo": 131614219
+            "dew": 1212000,
+            "dew_cc": 1137000,
+            "c": 1009000,
+            "rust": 996490,
+            "zig": 944240,
+            "goose": 1056000,
+            "faun": 1605000,
+            "blood": 1083000,
+            "ultra": 1465000,
+            "kujo": 131614000,
+            "k1": 1013000
           },
           "ratios": {
-            "dew": 1.2013,
-            "dew_cc": 1.1272,
+            "dew": 1.2012,
+            "dew_cc": 1.1269,
             "c": 1,
-            "rust": 0.9877,
-            "zig": 0.9359,
-            "goose": 1.0468,
-            "faun": 1.5911,
-            "blood": 1.0734,
-            "ultra": 1.4517,
-            "kujo": 130.4514
+            "rust": 0.9876,
+            "zig": 0.9358,
+            "goose": 1.0466,
+            "faun": 1.5907,
+            "blood": 1.0733,
+            "ultra": 1.4519,
+            "kujo": 130.44,
+            "k1": 1.004
           }
         }
       ],
@@ -4041,25 +4320,27 @@ export const BENCHMARKS: BenchmarkDataset = {
           "dew": 1.2384,
           "dew_cc": 1.1641,
           "c": 1,
-          "rust": 1.0293,
-          "zig": 0.9953,
+          "rust": 1.0292,
+          "zig": 0.9952,
           "goose": 0.98,
-          "faun": 1.8335,
-          "blood": 0.9922,
-          "ultra": 1.8408,
-          "kujo": 329.7606
+          "faun": 1.8333,
+          "blood": 0.9921,
+          "ultra": 1.841,
+          "kujo": 329.7649,
+          "k1": 0.9691
         },
         "idiomatic": {
           "dew": 1.3581,
-          "dew_cc": 1.1571,
+          "dew_cc": 1.1572,
           "c": 1,
           "rust": 1.0538,
-          "zig": 1.0252,
+          "zig": 1.0251,
           "goose": 0.972,
-          "faun": 1.9243,
+          "faun": 1.9241,
           "blood": 0.9512,
-          "ultra": 2.0728,
-          "kujo": 323.5266
+          "ultra": 2.073,
+          "kujo": 323.5428,
+          "k1": 0.9184
         },
         "optimized": {
           "dew": 1.1293,
@@ -4068,23 +4349,25 @@ export const BENCHMARKS: BenchmarkDataset = {
           "rust": 1.0053,
           "zig": 0.9662,
           "goose": 0.9882,
-          "faun": 1.7471,
+          "faun": 1.7468,
           "blood": 1.0349,
-          "ultra": 1.6347,
-          "kujo": 336.1147
+          "ultra": 1.6349,
+          "kujo": 336.1067,
+          "k1": 1.0226
         }
       },
       "buildMs": {
-        "dew": 24.7,
+        "dew": 25,
         "dew_cc": 47,
-        "c": 371.4,
-        "rust": 2398.9,
-        "zig": 698.1,
-        "goose": 835.7,
-        "faun": 277.1,
-        "blood": 426.7,
-        "ultra": 7.2,
-        "kujo": 25.9
+        "c": 371,
+        "rust": 2399,
+        "zig": 698,
+        "goose": 836,
+        "faun": 277,
+        "blood": 427,
+        "ultra": 7,
+        "kujo": 26,
+        "k1": 553
       },
       "binKiB": {
         "dew": 222.1,
@@ -4096,7 +4379,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "faun": 114.5,
         "blood": 175.8,
         "ultra": 66.7,
-        "kujo": 0
+        "kujo": 0,
+        "k1": 187.2
       }
     },
     {
@@ -4107,156 +4391,167 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "bilateral_grid",
           "variant": "idiomatic",
           "ns": {
-            "dew": 759856,
-            "dew_cc": 828502,
-            "c": 581444,
-            "rust": 655101,
-            "zig": 646238,
-            "goose": 998924,
-            "faun": 2003184,
-            "blood": 617549,
-            "ultra": 72258663,
-            "kujo": 1157002545
+            "dew": 759860,
+            "dew_cc": 828500,
+            "c": 581440,
+            "rust": 655100,
+            "zig": 646240,
+            "goose": 998920,
+            "faun": 2003000,
+            "blood": 617550,
+            "ultra": 72259000,
+            "kujo": 1157000000,
+            "k1": 862370
           },
           "ratios": {
-            "dew": 1.3068,
+            "dew": 1.3069,
             "dew_cc": 1.4249,
             "c": 1,
             "rust": 1.1267,
             "zig": 1.1114,
             "goose": 1.718,
-            "faun": 3.4452,
+            "faun": 3.4449,
             "blood": 1.0621,
-            "ultra": 124.2745,
-            "kujo": 1989.8779
+            "ultra": 124.2759,
+            "kujo": 1989.8872,
+            "k1": 1.4832
           }
         },
         {
           "name": "bilateral_grid",
           "variant": "optimized",
           "ns": {
-            "dew": 752634,
-            "dew_cc": 777017,
-            "c": 403093,
-            "rust": 420379,
-            "zig": 706795,
+            "dew": 752630,
+            "dew_cc": 777020,
+            "c": 403090,
+            "rust": 420380,
+            "zig": 706790,
             "goose": 741140,
-            "faun": 1542378,
-            "blood": 463451,
-            "ultra": 1416429,
-            "kujo": 354326329
+            "faun": 1542000,
+            "blood": 463450,
+            "ultra": 1416000,
+            "kujo": 354326000,
+            "k1": 446020
           },
           "ratios": {
-            "dew": 1.8671,
-            "dew_cc": 1.9276,
+            "dew": 1.8672,
+            "dew_cc": 1.9277,
             "c": 1,
             "rust": 1.0429,
             "zig": 1.7534,
             "goose": 1.8386,
-            "faun": 3.8264,
+            "faun": 3.8254,
             "blood": 1.1497,
-            "ultra": 3.5139,
-            "kujo": 879.0188
+            "ultra": 3.5129,
+            "kujo": 879.0245,
+            "k1": 1.1065
           }
         },
         {
           "name": "camera_pipe",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2481014,
-            "dew_cc": 2996686,
-            "c": 2160184,
-            "rust": 1492750,
-            "zig": 1983541,
-            "goose": 1977528,
-            "faun": 5739516,
-            "blood": 1436438,
-            "ultra": 7718230,
-            "kujo": 2190903880
+            "dew": 2481000,
+            "dew_cc": 2997000,
+            "c": 2160000,
+            "rust": 1493000,
+            "zig": 1984000,
+            "goose": 1978000,
+            "faun": 5740000,
+            "blood": 1436000,
+            "ultra": 7718000,
+            "kujo": 2191000000,
+            "k1": 1597000
           },
           "ratios": {
-            "dew": 1.1485,
-            "dew_cc": 1.3872,
+            "dew": 1.1486,
+            "dew_cc": 1.3875,
             "c": 1,
-            "rust": 0.691,
-            "zig": 0.9182,
-            "goose": 0.9154,
-            "faun": 2.657,
-            "blood": 0.665,
-            "ultra": 3.573,
-            "kujo": 1014.221
+            "rust": 0.6912,
+            "zig": 0.9185,
+            "goose": 0.9157,
+            "faun": 2.6574,
+            "blood": 0.6648,
+            "ultra": 3.5731,
+            "kujo": 1014.3519,
+            "k1": 0.7394
           }
         },
         {
           "name": "camera_pipe",
           "variant": "optimized",
           "ns": {
-            "dew": 1881567,
-            "dew_cc": 1753454,
-            "c": 885514,
-            "rust": 863939,
-            "zig": 1660462,
-            "goose": 1686012,
-            "faun": 5023940,
-            "blood": 1443811,
-            "ultra": 5852723,
-            "kujo": 1234681295
+            "dew": 1882000,
+            "dew_cc": 1753000,
+            "c": 885510,
+            "rust": 863940,
+            "zig": 1660000,
+            "goose": 1686000,
+            "faun": 5024000,
+            "blood": 1444000,
+            "ultra": 5853000,
+            "kujo": 1235000000,
+            "k1": 986520
           },
           "ratios": {
-            "dew": 2.1248,
-            "dew_cc": 1.9802,
+            "dew": 2.1253,
+            "dew_cc": 1.9797,
             "c": 1,
             "rust": 0.9756,
-            "zig": 1.8751,
+            "zig": 1.8746,
             "goose": 1.904,
-            "faun": 5.6735,
-            "blood": 1.6305,
-            "ultra": 6.6094,
-            "kujo": 1394.3103
+            "faun": 5.6736,
+            "blood": 1.6307,
+            "ultra": 6.6098,
+            "kujo": 1394.6765,
+            "k1": 1.1141
           }
         },
         {
           "name": "nl_means",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1284296,
-            "dew_cc": 1193911,
-            "c": 713618,
-            "rust": 1885905,
-            "zig": 2217665,
-            "goose": 2290561,
-            "faun": 5240830,
-            "blood": 1901295,
-            "ultra": 238056473,
-            "kujo": 5286874347
+            "dew": 1284000,
+            "dew_cc": 1194000,
+            "c": 713620,
+            "rust": 1886000,
+            "zig": 2218000,
+            "goose": 2291000,
+            "faun": 5241000,
+            "blood": 1901000,
+            "ultra": 238056000,
+            "kujo": 5287000000,
+            "k1": 753040
           },
           "ratios": {
-            "dew": 1.7997,
-            "dew_cc": 1.673,
+            "dew": 1.7993,
+            "dew_cc": 1.6732,
             "c": 1,
-            "rust": 2.6427,
-            "zig": 3.1076,
-            "goose": 3.2098,
-            "faun": 7.344,
-            "blood": 2.6643,
-            "ultra": 333.5909,
-            "kujo": 7408.5496
+            "rust": 2.6429,
+            "zig": 3.1081,
+            "goose": 3.2104,
+            "faun": 7.3442,
+            "blood": 2.6639,
+            "ultra": 333.5893,
+            "kujo": 7408.7049,
+            "k1": 1.0552
           }
         },
         {
           "name": "nl_means",
           "variant": "optimized",
           "ns": {
-            "dew": 755995,
-            "dew_cc": 714803,
-            "c": 562753,
-            "rust": 556827,
-            "zig": 570424,
-            "goose": 1404942,
-            "faun": 1509223,
-            "blood": 719002,
-            "ultra": 166066206,
-            "kujo": 887323831
+            "dew": 756000,
+            "dew_cc": 714800,
+            "c": 562750,
+            "rust": 556830,
+            "zig": 570420,
+            "goose": 1405000,
+            "faun": 1509000,
+            "blood": 719000,
+            "ultra": 166066000,
+            "kujo": 887324000,
+            "k1": 545260
           },
           "ratios": {
             "dew": 1.3434,
@@ -4264,67 +4559,72 @@ export const BENCHMARKS: BenchmarkDataset = {
             "c": 1,
             "rust": 0.9895,
             "zig": 1.0136,
-            "goose": 2.4966,
-            "faun": 2.6819,
+            "goose": 2.4967,
+            "faun": 2.6815,
             "blood": 1.2777,
-            "ultra": 295.0961,
-            "kujo": 1576.7554
+            "ultra": 295.0973,
+            "kujo": 1576.7641,
+            "k1": 0.9689
           }
         },
         {
           "name": "jacobi_2d",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1027037,
-            "dew_cc": 1095222,
-            "c": 1217326,
-            "rust": 1263413,
-            "zig": 2532094,
-            "goose": 2319007,
-            "faun": 4202090,
-            "blood": 985196,
-            "ultra": 258842814,
-            "kujo": 3954385617
+            "dew": 1027000,
+            "dew_cc": 1095000,
+            "c": 1217000,
+            "rust": 1263000,
+            "zig": 2532000,
+            "goose": 2319000,
+            "faun": 4202000,
+            "blood": 985200,
+            "ultra": 258843000,
+            "kujo": 3954000000,
+            "k1": 1276000
           },
           "ratios": {
-            "dew": 0.8437,
-            "dew_cc": 0.8997,
+            "dew": 0.8439,
+            "dew_cc": 0.8998,
             "c": 1,
-            "rust": 1.0379,
-            "zig": 2.08,
-            "goose": 1.905,
-            "faun": 3.4519,
-            "blood": 0.8093,
-            "ultra": 212.6323,
-            "kujo": 3248.4196
+            "rust": 1.0378,
+            "zig": 2.0805,
+            "goose": 1.9055,
+            "faun": 3.4528,
+            "blood": 0.8095,
+            "ultra": 212.6894,
+            "kujo": 3248.9729,
+            "k1": 1.0485
           }
         },
         {
           "name": "jacobi_2d",
           "variant": "optimized",
           "ns": {
-            "dew": 953081,
-            "dew_cc": 1200839,
+            "dew": 953080,
+            "dew_cc": 1201000,
             "c": 920620,
-            "rust": 879552,
-            "zig": 880446,
-            "goose": 2267250,
-            "faun": 3211715,
-            "blood": 956869,
-            "ultra": 258145918,
-            "kujo": 2675828818
+            "rust": 879550,
+            "zig": 880450,
+            "goose": 2267000,
+            "faun": 3212000,
+            "blood": 956870,
+            "ultra": 258146000,
+            "kujo": 2676000000,
+            "k1": 885450
           },
           "ratios": {
             "dew": 1.0353,
-            "dew_cc": 1.3044,
+            "dew_cc": 1.3046,
             "c": 1,
             "rust": 0.9554,
             "zig": 0.9564,
-            "goose": 2.4627,
-            "faun": 3.4886,
+            "goose": 2.4625,
+            "faun": 3.489,
             "blood": 1.0394,
-            "ultra": 280.4044,
-            "kujo": 2906.5508
+            "ultra": 280.4045,
+            "kujo": 2906.7368,
+            "k1": 0.9618
           }
         }
       ],
@@ -4333,50 +4633,54 @@ export const BENCHMARKS: BenchmarkDataset = {
           "dew": 1.3723,
           "dew_cc": 1.4432,
           "c": 1,
-          "rust": 1.0941,
-          "zig": 1.4633,
-          "goose": 1.9476,
-          "faun": 3.8385,
+          "rust": 1.0942,
+          "zig": 1.4634,
+          "goose": 1.9477,
+          "faun": 3.8386,
           "blood": 1.1813,
-          "ultra": 52.8135,
-          "kujo": 2015.9652
+          "ultra": 52.814,
+          "kujo": 2016.1324,
+          "k1": 1.0424
         },
         "idiomatic": {
           "dew": 1.2287,
-          "dew_cc": 1.3133,
+          "dew_cc": 1.3135,
           "c": 1,
           "rust": 1.2089,
-          "zig": 1.6026,
-          "goose": 1.761,
-          "faun": 3.903,
-          "blood": 1.1109,
-          "ultra": 74.9143,
-          "kujo": 2639.9219
+          "zig": 1.6029,
+          "goose": 1.7613,
+          "faun": 3.9033,
+          "blood": 1.1108,
+          "ultra": 74.92,
+          "kujo": 2640.1364,
+          "k1": 1.0495
         },
         "optimized": {
-          "dew": 1.5326,
+          "dew": 1.5327,
           "dew_cc": 1.5858,
           "c": 1,
           "rust": 0.9903,
           "zig": 1.3361,
           "goose": 2.1539,
-          "faun": 3.7751,
-          "blood": 1.2561,
-          "ultra": 37.2327,
-          "kujo": 1539.4832
+          "faun": 3.7749,
+          "blood": 1.2562,
+          "ultra": 37.2307,
+          "kujo": 1539.6135,
+          "k1": 1.0353
         }
       },
       "buildMs": {
-        "dew": 33.3,
-        "dew_cc": 50.4,
-        "c": 917.5,
-        "rust": 2383.4,
-        "zig": 744.8,
-        "goose": 843.3,
-        "faun": 377.2,
-        "blood": 426.2,
+        "dew": 33,
+        "dew_cc": 50,
+        "c": 918,
+        "rust": 2383,
+        "zig": 745,
+        "goose": 843,
+        "faun": 377,
+        "blood": 426,
         "ultra": 16,
-        "kujo": 28
+        "kujo": 28,
+        "k1": 452
       },
       "binKiB": {
         "dew": 238.1,
@@ -4388,7 +4692,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "faun": 110,
         "blood": 209.9,
         "ultra": 112.4,
-        "kujo": 0
+        "kujo": 0,
+        "k1": 207.7
       }
     },
     {
@@ -4399,212 +4704,227 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "blake3",
           "variant": "idiomatic",
           "ns": {
-            "dew": 639925,
-            "dew_cc": 394012,
-            "c": 294289,
-            "rust": 324802,
-            "zig": 320915,
-            "goose": 497465,
-            "faun": 1203085,
-            "blood": 350722,
-            "ultra": 2420693,
-            "kujo": 6789257173
+            "dew": 639920,
+            "dew_cc": 394010,
+            "c": 294290,
+            "rust": 324800,
+            "zig": 320920,
+            "goose": 497460,
+            "faun": 1203000,
+            "blood": 350720,
+            "ultra": 2421000,
+            "kujo": 6789000000,
+            "k1": 303450
           },
           "ratios": {
             "dew": 2.1745,
-            "dew_cc": 1.3389,
+            "dew_cc": 1.3388,
             "c": 1,
             "rust": 1.1037,
             "zig": 1.0905,
             "goose": 1.6904,
-            "faun": 4.0881,
-            "blood": 1.1918,
-            "ultra": 8.2256,
-            "kujo": 23070.0338
+            "faun": 4.0878,
+            "blood": 1.1917,
+            "ultra": 8.2266,
+            "kujo": 23069.0815,
+            "k1": 1.0311
           }
         },
         {
           "name": "blake3",
           "variant": "optimized",
           "ns": {
-            "dew": 106625,
-            "dew_cc": 115525,
-            "c": 72858,
-            "rust": 73494,
-            "zig": 66681,
+            "dew": 106620,
+            "dew_cc": 115530,
+            "c": 72860,
+            "rust": 73490,
+            "zig": 66680,
             "goose": 290300,
-            "faun": 1123059,
-            "blood": 105575,
-            "ultra": 1279912,
-            "kujo": 1424633920
+            "faun": 1123000,
+            "blood": 105580,
+            "ultra": 1280000,
+            "kujo": 1425000000,
+            "k1": 84960
           },
           "ratios": {
-            "dew": 1.4635,
+            "dew": 1.4634,
             "dew_cc": 1.5856,
             "c": 1,
-            "rust": 1.0087,
+            "rust": 1.0086,
             "zig": 0.9152,
-            "goose": 3.9845,
-            "faun": 15.4144,
+            "goose": 3.9844,
+            "faun": 15.4131,
             "blood": 1.4491,
-            "ultra": 17.5672,
-            "kujo": 19553.5689
+            "ultra": 17.5679,
+            "kujo": 19558.0565,
+            "k1": 1.1661
           }
         },
         {
           "name": "bedcov",
           "variant": "idiomatic",
           "ns": {
-            "dew": 7261196,
-            "dew_cc": 5964865,
-            "c": 4137135,
-            "rust": 4366786,
-            "zig": 4239694,
-            "goose": 3861867,
-            "faun": 5594991,
-            "blood": 4591435,
-            "ultra": 9160491,
-            "kujo": 1189400434
+            "dew": 7261000,
+            "dew_cc": 5965000,
+            "c": 4137000,
+            "rust": 4367000,
+            "zig": 4240000,
+            "goose": 3862000,
+            "faun": 5595000,
+            "blood": 4591000,
+            "ultra": 9160000,
+            "kujo": 1189000000,
+            "k1": 4078000
           },
           "ratios": {
             "dew": 1.7551,
-            "dew_cc": 1.4418,
+            "dew_cc": 1.4419,
             "c": 1,
-            "rust": 1.0555,
-            "zig": 1.0248,
+            "rust": 1.0556,
+            "zig": 1.0249,
             "goose": 0.9335,
             "faun": 1.3524,
-            "blood": 1.1098,
+            "blood": 1.1097,
             "ultra": 2.2142,
-            "kujo": 287.4937
+            "kujo": 287.4063,
+            "k1": 0.9857
           }
         },
         {
           "name": "bedcov",
           "variant": "optimized",
           "ns": {
-            "dew": 4152841,
-            "dew_cc": 4606457,
-            "c": 3512118,
-            "rust": 3458815,
-            "zig": 3402218,
-            "goose": 3151662,
-            "faun": 5410068,
-            "blood": 3317163,
-            "ultra": 6095455,
-            "kujo": 575030406
+            "dew": 4153000,
+            "dew_cc": 4606000,
+            "c": 3512000,
+            "rust": 3459000,
+            "zig": 3402000,
+            "goose": 3152000,
+            "faun": 5410000,
+            "blood": 3317000,
+            "ultra": 6095000,
+            "kujo": 575030000,
+            "k1": 3543000
           },
           "ratios": {
-            "dew": 1.1824,
-            "dew_cc": 1.3116,
+            "dew": 1.1825,
+            "dew_cc": 1.3115,
             "c": 1,
-            "rust": 0.9848,
+            "rust": 0.9849,
             "zig": 0.9687,
-            "goose": 0.8974,
+            "goose": 0.8975,
             "faun": 1.5404,
             "blood": 0.9445,
             "ultra": 1.7355,
-            "kujo": 163.7275
+            "kujo": 163.7329,
+            "k1": 1.0088
           }
         },
         {
           "name": "gorilla",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1356659,
-            "dew_cc": 1485951,
-            "c": 1248757,
-            "rust": 1329311,
-            "zig": 1482605,
-            "goose": 997956,
-            "faun": 2565295,
-            "blood": 1030250,
-            "ultra": 4258149,
-            "kujo": 2652675857
+            "dew": 1357000,
+            "dew_cc": 1486000,
+            "c": 1249000,
+            "rust": 1329000,
+            "zig": 1483000,
+            "goose": 997960,
+            "faun": 2565000,
+            "blood": 1030000,
+            "ultra": 4258000,
+            "kujo": 2653000000,
+            "k1": 1293000
           },
           "ratios": {
-            "dew": 1.0864,
-            "dew_cc": 1.1899,
+            "dew": 1.0865,
+            "dew_cc": 1.1898,
             "c": 1,
-            "rust": 1.0645,
+            "rust": 1.0641,
             "zig": 1.1873,
-            "goose": 0.7992,
-            "faun": 2.0543,
-            "blood": 0.825,
-            "ultra": 3.4099,
-            "kujo": 2124.253
+            "goose": 0.799,
+            "faun": 2.0536,
+            "blood": 0.8247,
+            "ultra": 3.4091,
+            "kujo": 2124.0993,
+            "k1": 1.0352
           }
         },
         {
           "name": "gorilla",
           "variant": "optimized",
           "ns": {
-            "dew": 1029922,
-            "dew_cc": 1046281,
-            "c": 833149,
-            "rust": 864783,
-            "zig": 786383,
-            "goose": 867188,
-            "faun": 1922149,
-            "blood": 867543,
-            "ultra": 2866468,
-            "kujo": 2449477231
+            "dew": 1030000,
+            "dew_cc": 1046000,
+            "c": 833150,
+            "rust": 864780,
+            "zig": 786380,
+            "goose": 867190,
+            "faun": 1922000,
+            "blood": 867540,
+            "ultra": 2866000,
+            "kujo": 2449000000,
+            "k1": 840360
           },
           "ratios": {
-            "dew": 1.2362,
-            "dew_cc": 1.2558,
+            "dew": 1.2363,
+            "dew_cc": 1.2555,
             "c": 1,
             "rust": 1.038,
             "zig": 0.9439,
             "goose": 1.0409,
-            "faun": 2.3071,
+            "faun": 2.3069,
             "blood": 1.0413,
-            "ultra": 3.4405,
-            "kujo": 2940.023
+            "ultra": 3.44,
+            "kujo": 2939.4467,
+            "k1": 1.0087
           }
         },
         {
           "name": "fannkuch_redux",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1313596,
-            "dew_cc": 1392488,
-            "c": 1446666,
-            "rust": 1236551,
-            "zig": 1481032,
-            "goose": 1153656,
-            "faun": 1741250,
-            "blood": 816549,
-            "ultra": 1671483,
-            "kujo": 170651865
+            "dew": 1314000,
+            "dew_cc": 1392000,
+            "c": 1447000,
+            "rust": 1237000,
+            "zig": 1481000,
+            "goose": 1154000,
+            "faun": 1741000,
+            "blood": 816550,
+            "ultra": 1671000,
+            "kujo": 170652000,
+            "k1": 790490
           },
           "ratios": {
-            "dew": 0.908,
-            "dew_cc": 0.9625,
+            "dew": 0.9081,
+            "dew_cc": 0.962,
             "c": 1,
-            "rust": 0.8548,
-            "zig": 1.0238,
+            "rust": 0.8549,
+            "zig": 1.0235,
             "goose": 0.7975,
-            "faun": 1.2036,
-            "blood": 0.5644,
-            "ultra": 1.1554,
-            "kujo": 117.9622
+            "faun": 1.2032,
+            "blood": 0.5643,
+            "ultra": 1.1548,
+            "kujo": 117.935,
+            "k1": 0.5463
           }
         },
         {
           "name": "fannkuch_redux",
           "variant": "optimized",
           "ns": {
-            "dew": 880186,
-            "dew_cc": 846447,
-            "c": 883082,
-            "rust": 848172,
-            "zig": 793335,
-            "goose": 826433,
+            "dew": 880190,
+            "dew_cc": 846450,
+            "c": 883080,
+            "rust": 848170,
+            "zig": 793340,
+            "goose": 826430,
             "faun": 855870,
-            "blood": 736893,
-            "ultra": 1034555,
-            "kujo": 129296792
+            "blood": 736890,
+            "ultra": 1035000,
+            "kujo": 129297000,
+            "k1": 711440
           },
           "ratios": {
             "dew": 0.9967,
@@ -4612,63 +4932,68 @@ export const BENCHMARKS: BenchmarkDataset = {
             "c": 1,
             "rust": 0.9605,
             "zig": 0.8984,
-            "goose": 0.9359,
+            "goose": 0.9358,
             "faun": 0.9692,
             "blood": 0.8345,
-            "ultra": 1.1715,
-            "kujo": 146.4154
+            "ultra": 1.172,
+            "kujo": 146.416,
+            "k1": 0.8056
           }
         }
       ],
       "geomean": {
         "all": {
           "dew": 1.2974,
-          "dew_cc": 1.2385,
+          "dew_cc": 1.2383,
           "c": 1,
           "rust": 1.0061,
           "zig": 1.0026,
-          "goose": 1.1697,
-          "faun": 2.2783,
-          "blood": 0.9618,
-          "ultra": 3.1129,
-          "kujo": 1109.1463
+          "goose": 1.1696,
+          "faun": 2.278,
+          "blood": 0.9617,
+          "ultra": 3.1128,
+          "kujo": 1109.0662,
+          "k1": 0.9279
         },
         "idiomatic": {
-          "dew": 1.3929,
-          "dew_cc": 1.2194,
+          "dew": 1.393,
+          "dew_cc": 1.2192,
           "c": 1,
-          "rust": 1.0147,
-          "zig": 1.0796,
+          "rust": 1.0146,
+          "zig": 1.0795,
           "goose": 1.0014,
-          "faun": 1.9228,
-          "blood": 0.8859,
-          "ultra": 2.9105,
-          "kujo": 1135.4197
+          "faun": 1.9225,
+          "blood": 0.8857,
+          "ultra": 2.91,
+          "kujo": 1135.2357,
+          "k1": 0.8707
         },
         "optimized": {
           "dew": 1.2084,
-          "dew_cc": 1.2578,
+          "dew_cc": 1.2577,
           "c": 1,
           "rust": 0.9976,
           "zig": 0.9312,
-          "goose": 1.3662,
-          "faun": 2.6994,
+          "goose": 1.3661,
+          "faun": 2.6992,
           "blood": 1.0443,
-          "ultra": 3.3295,
-          "kujo": 1083.481
+          "ultra": 3.3297,
+          "kujo": 1083.5001,
+          "k1": 0.9888
         }
       },
       "buildMs": {
-        "dew": 31.8,
-        "dew_cc": 53.7,
-        "c": 547.6,
-        "rust": 2226.7,
+        "dew": 32,
+        "dew_cc": 54,
+        "c": 548,
+        "rust": 2227,
         "zig": 996,
-        "goose": 996.3,
-        "faun": 374.4,
-        "blood": 421.4,
-        "ultra": 15.5,
-        "kujo": 28.5
+        "goose": 996,
+        "faun": 374,
+        "blood": 421,
+        "ultra": 15,
+        "kujo": 28,
+        "k1": 420
       },
       "binKiB": {
         "dew": 234.1,
@@ -4680,7 +5005,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "faun": 105.4,
         "blood": 169.1,
         "ultra": 115.3,
-        "kujo": 0
+        "kujo": 0,
+        "k1": 178
       }
     },
     {
@@ -4691,47 +5017,50 @@ export const BENCHMARKS: BenchmarkDataset = {
           "name": "richards",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1202445,
-            "dew_cc": 1036563,
-            "c": 768982,
-            "rust": 1242879,
-            "zig": 796355,
-            "goose": 871184,
-            "faun": 4132296,
-            "blood": 924631,
-            "ultra": 3551541,
-            "kujo": 452929868
+            "dew": 1202000,
+            "dew_cc": 1037000,
+            "c": 768980,
+            "rust": 1243000,
+            "zig": 796360,
+            "goose": 871180,
+            "faun": 4132000,
+            "blood": 924630,
+            "ultra": 3552000,
+            "kujo": 452930000,
+            "k1": 827800
           },
           "ratios": {
-            "dew": 1.5637,
-            "dew_cc": 1.348,
+            "dew": 1.5631,
+            "dew_cc": 1.3485,
             "c": 1,
-            "rust": 1.6163,
+            "rust": 1.6164,
             "zig": 1.0356,
             "goose": 1.1329,
-            "faun": 5.3737,
+            "faun": 5.3734,
             "blood": 1.2024,
-            "ultra": 4.6185,
-            "kujo": 588.9993
+            "ultra": 4.6191,
+            "kujo": 589.001,
+            "k1": 1.0765
           }
         },
         {
           "name": "richards",
           "variant": "optimized",
           "ns": {
-            "dew": 1244897,
-            "dew_cc": 935193,
+            "dew": 1245000,
+            "dew_cc": 935190,
             "c": 694320,
-            "rust": 630773,
-            "zig": 583788,
-            "goose": 699696,
-            "faun": 1241044,
-            "blood": 789841,
-            "ultra": 1454841,
-            "kujo": 365745168
+            "rust": 630770,
+            "zig": 583790,
+            "goose": 699700,
+            "faun": 1241000,
+            "blood": 789840,
+            "ultra": 1455000,
+            "kujo": 365745000,
+            "k1": 718350
           },
           "ratios": {
-            "dew": 1.793,
+            "dew": 1.7931,
             "dew_cc": 1.3469,
             "c": 1,
             "rust": 0.9085,
@@ -4739,52 +5068,56 @@ export const BENCHMARKS: BenchmarkDataset = {
             "goose": 1.0077,
             "faun": 1.7874,
             "blood": 1.1376,
-            "ultra": 2.0953,
-            "kujo": 526.7674
+            "ultra": 2.0956,
+            "kujo": 526.7672,
+            "k1": 1.0346
           }
         },
         {
           "name": "havlak",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1199843,
-            "dew_cc": 919775,
-            "c": 801403,
-            "rust": 965041,
-            "zig": 992097,
-            "goose": 360167,
-            "faun": 1364622,
-            "blood": 859817,
-            "ultra": 3433176,
-            "kujo": 120958360
+            "dew": 1200000,
+            "dew_cc": 919770,
+            "c": 801400,
+            "rust": 965040,
+            "zig": 992100,
+            "goose": 360170,
+            "faun": 1365000,
+            "blood": 859820,
+            "ultra": 3433000,
+            "kujo": 120958000,
+            "k1": 990430
           },
           "ratios": {
-            "dew": 1.4972,
+            "dew": 1.4974,
             "dew_cc": 1.1477,
             "c": 1,
             "rust": 1.2042,
             "zig": 1.238,
             "goose": 0.4494,
-            "faun": 1.7028,
+            "faun": 1.7033,
             "blood": 1.0729,
-            "ultra": 4.284,
-            "kujo": 150.9333
+            "ultra": 4.2838,
+            "kujo": 150.9334,
+            "k1": 1.2359
           }
         },
         {
           "name": "havlak",
           "variant": "optimized",
           "ns": {
-            "dew": 573218,
-            "dew_cc": 524572,
-            "c": 371301,
-            "rust": 338024,
-            "zig": 376204,
-            "goose": 378115,
-            "faun": 1181895,
-            "blood": 411891,
-            "ultra": 690282,
-            "kujo": 96348739
+            "dew": 573220,
+            "dew_cc": 524570,
+            "c": 371300,
+            "rust": 338020,
+            "zig": 376200,
+            "goose": 378120,
+            "faun": 1182000,
+            "blood": 411890,
+            "ultra": 690280,
+            "kujo": 96349000,
+            "k1": 370150
           },
           "ratios": {
             "dew": 1.5438,
@@ -4793,174 +5126,187 @@ export const BENCHMARKS: BenchmarkDataset = {
             "rust": 0.9104,
             "zig": 1.0132,
             "goose": 1.0184,
-            "faun": 3.1831,
+            "faun": 3.1834,
             "blood": 1.1093,
             "ultra": 1.8591,
-            "kujo": 259.4896
+            "kujo": 259.491,
+            "k1": 0.9969
           }
         },
         {
           "name": "conjugate_gradient",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1741024,
-            "dew_cc": 1830308,
-            "c": 1335842,
-            "rust": 1723322,
-            "zig": 1515887,
-            "goose": 2083029,
-            "faun": 3348287,
-            "blood": 1631918,
-            "ultra": 140511112,
-            "kujo": 1186454564
+            "dew": 1741000,
+            "dew_cc": 1830000,
+            "c": 1336000,
+            "rust": 1723000,
+            "zig": 1516000,
+            "goose": 2083000,
+            "faun": 3348000,
+            "blood": 1632000,
+            "ultra": 140511000,
+            "kujo": 1186000000,
+            "k1": 1260000
           },
           "ratios": {
-            "dew": 1.3033,
-            "dew_cc": 1.3702,
+            "dew": 1.3031,
+            "dew_cc": 1.3698,
             "c": 1,
-            "rust": 1.2901,
-            "zig": 1.1348,
-            "goose": 1.5593,
-            "faun": 2.5065,
+            "rust": 1.2897,
+            "zig": 1.1347,
+            "goose": 1.5591,
+            "faun": 2.506,
             "blood": 1.2216,
-            "ultra": 105.1854,
-            "kujo": 888.1698
+            "ultra": 105.1729,
+            "kujo": 887.7246,
+            "k1": 0.9431
           }
         },
         {
           "name": "conjugate_gradient",
           "variant": "optimized",
           "ns": {
-            "dew": 1165215,
-            "dew_cc": 1035154,
+            "dew": 1165000,
+            "dew_cc": 1035000,
             "c": 952300,
-            "rust": 916583,
-            "zig": 931291,
-            "goose": 1253550,
-            "faun": 3289176,
-            "blood": 1076978,
-            "ultra": 156610202,
-            "kujo": 1143765539
+            "rust": 916580,
+            "zig": 931290,
+            "goose": 1254000,
+            "faun": 3289000,
+            "blood": 1077000,
+            "ultra": 156610000,
+            "kujo": 1144000000,
+            "k1": 935970
           },
           "ratios": {
-            "dew": 1.2236,
-            "dew_cc": 1.087,
+            "dew": 1.2234,
+            "dew_cc": 1.0868,
             "c": 1,
             "rust": 0.9625,
             "zig": 0.9779,
-            "goose": 1.3163,
-            "faun": 3.4539,
+            "goose": 1.3168,
+            "faun": 3.4537,
             "blood": 1.1309,
-            "ultra": 164.4547,
-            "kujo": 1201.0559
+            "ultra": 164.4545,
+            "kujo": 1201.3021,
+            "k1": 0.9829
           }
         },
         {
           "name": "factor_rho",
           "variant": "idiomatic",
           "ns": {
-            "dew": 3312009,
-            "dew_cc": 3346469,
-            "c": 2953307,
-            "rust": 2986024,
-            "zig": 2958875,
-            "goose": 3318210,
-            "faun": 3068767,
-            "blood": 2970692,
-            "ultra": 3123943,
-            "kujo": 178863145
+            "dew": 3312000,
+            "dew_cc": 3346000,
+            "c": 2953000,
+            "rust": 2986000,
+            "zig": 2959000,
+            "goose": 3318000,
+            "faun": 3069000,
+            "blood": 2971000,
+            "ultra": 3124000,
+            "kujo": 178863000,
+            "k1": 3022000
           },
           "ratios": {
-            "dew": 1.1215,
+            "dew": 1.1216,
             "dew_cc": 1.1331,
             "c": 1,
-            "rust": 1.0111,
-            "zig": 1.0019,
+            "rust": 1.0112,
+            "zig": 1.002,
             "goose": 1.1236,
-            "faun": 1.0391,
-            "blood": 1.0059,
-            "ultra": 1.0578,
-            "kujo": 60.5637
+            "faun": 1.0393,
+            "blood": 1.0061,
+            "ultra": 1.0579,
+            "kujo": 60.5699,
+            "k1": 1.0234
           }
         },
         {
           "name": "factor_rho",
           "variant": "optimized",
           "ns": {
-            "dew": 1086712,
-            "dew_cc": 1247503,
-            "c": 1084545,
-            "rust": 1105298,
-            "zig": 1075709,
-            "goose": 1510650,
+            "dew": 1087000,
+            "dew_cc": 1248000,
+            "c": 1085000,
+            "rust": 1105000,
+            "zig": 1076000,
+            "goose": 1511000,
             "faun": 1452000,
-            "blood": 1081590,
-            "ultra": 2008220,
-            "kujo": 66084512
+            "blood": 1082000,
+            "ultra": 2008000,
+            "kujo": 66085000,
+            "k1": 1096000
           },
           "ratios": {
-            "dew": 1.002,
-            "dew_cc": 1.1503,
+            "dew": 1.0018,
+            "dew_cc": 1.1502,
             "c": 1,
-            "rust": 1.0191,
-            "zig": 0.9919,
-            "goose": 1.3929,
-            "faun": 1.3388,
-            "blood": 0.9973,
-            "ultra": 1.8517,
-            "kujo": 60.9329
+            "rust": 1.0184,
+            "zig": 0.9917,
+            "goose": 1.3926,
+            "faun": 1.3382,
+            "blood": 0.9972,
+            "ultra": 1.8507,
+            "kujo": 60.9078,
+            "k1": 1.0101
           }
         }
       ],
       "geomean": {
         "all": {
-          "dew": 1.3587,
-          "dew_cc": 1.2435,
+          "dew": 1.3586,
+          "dew_cc": 1.2434,
           "c": 1,
-          "rust": 1.0945,
+          "rust": 1.0944,
           "zig": 1.0235,
           "goose": 1.0669,
-          "faun": 2.237,
+          "faun": 2.2369,
           "blood": 1.1071,
-          "ultra": 6.3403,
-          "kujo": 288.3834
+          "ultra": 6.34,
+          "kujo": 288.3619,
+          "k1": 1.0348
         },
         "idiomatic": {
-          "dew": 1.3601,
+          "dew": 1.36,
           "dew_cc": 1.2449,
           "c": 1,
-          "rust": 1.2623,
+          "rust": 1.2622,
           "zig": 1.0988,
           "goose": 0.9718,
-          "faun": 2.2095,
+          "faun": 2.2096,
           "blood": 1.1221,
-          "ultra": 6.8498,
-          "kujo": 262.9675
+          "ultra": 6.8499,
+          "kujo": 262.9415,
+          "k1": 1.0645
         },
         "optimized": {
-          "dew": 1.3573,
-          "dew_cc": 1.242,
+          "dew": 1.3572,
+          "dew_cc": 1.2419,
           "c": 1,
-          "rust": 0.9491,
+          "rust": 0.9489,
           "zig": 0.9534,
           "goose": 1.1712,
-          "faun": 2.2648,
-          "blood": 1.0923,
-          "ultra": 5.8687,
-          "kujo": 316.2558
+          "faun": 2.2645,
+          "blood": 1.0922,
+          "ultra": 5.8681,
+          "kujo": 316.2398,
+          "k1": 1.0059
         }
       },
       "buildMs": {
-        "dew": 32.7,
-        "dew_cc": 51.5,
-        "c": 523.3,
-        "rust": 2651.2,
-        "zig": 1018.5,
-        "goose": 1069.3,
-        "faun": 317.6,
+        "dew": 33,
+        "dew_cc": 51,
+        "c": 523,
+        "rust": 2651,
+        "zig": 1019,
+        "goose": 1069,
+        "faun": 318,
         "blood": 442,
-        "ultra": 15.3,
-        "kujo": 26.2
+        "ultra": 15,
+        "kujo": 26,
+        "k1": 346
       },
       "binKiB": {
         "dew": 278.1,
@@ -4972,7 +5318,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "faun": 110,
         "blood": 182,
         "ultra": 129.3,
-        "kujo": 0
+        "kujo": 0,
+        "k1": 188.7
       }
     }
   ]
@@ -4985,7 +5332,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
   "idiomaticCases": 67,
   "optimizedCases": 64,
   "unsupportedLangs": {
-    "kujo": "Not benchmarked on macOS arm64"
+    "kujo": "Not benchmarked on macOS arm64",
+    "k1": "Not benchmarked on macOS arm64"
   },
   "notes": [
     "Apple M1 native arm64 (128-bit NEON across C, Rust, Zig, Goose, Dewdrop, Dewdrop C, Blood)",
@@ -5002,7 +5350,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
       "faun": 1.986,
       "blood": 1.0538,
       "ultra": 4.3579,
-      "kujo": null
+      "kujo": null,
+      "k1": null
     },
     "idiomatic": {
       "dew": 0.999,
@@ -5014,7 +5363,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
       "faun": 2.0208,
       "blood": 1.0188,
       "ultra": 4.1386,
-      "kujo": null
+      "kujo": null,
+      "k1": null
     },
     "optimized": {
       "dew": 1.1071,
@@ -5026,7 +5376,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
       "faun": 1.9502,
       "blood": 1.0917,
       "ultra": 4.6,
-      "kujo": null
+      "kujo": null,
+      "k1": null
     }
   },
   "buildSummary": {
@@ -5040,7 +5391,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
       "faun": 236.5,
       "blood": 489,
       "ultra": 8,
-      "kujo": null
+      "kujo": null,
+      "k1": null
     },
     "medianBinKiB": {
       "dew": 508.2,
@@ -5052,7 +5404,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
       "faun": 80.7,
       "blood": 213.7,
       "ultra": 65.8,
-      "kujo": null
+      "kujo": null,
+      "k1": null
     },
     "selfHost": [
       {
@@ -5100,7 +5453,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2789000,
             "blood": 1380000,
             "ultra": 912500000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9815,
@@ -5112,7 +5466,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.0764,
             "blood": 0.5326,
             "ultra": 352.1806,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5128,7 +5483,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1350000,
             "blood": 1199000,
             "ultra": 890587000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.8668,
@@ -5140,7 +5496,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.1307,
             "blood": 1.0042,
             "ultra": 745.8853,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5156,7 +5513,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 15765000,
             "blood": 13758000,
             "ultra": 604274000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.5257,
@@ -5168,7 +5526,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.215,
             "blood": 1.0603,
             "ultra": 46.5722,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5184,7 +5543,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 832080,
             "blood": 569820,
             "ultra": 63427000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.5135,
@@ -5196,7 +5556,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.6246,
             "blood": 1.1125,
             "ultra": 123.8349,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5212,7 +5573,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2090000,
             "blood": 1924000,
             "ultra": 59288000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.5016,
@@ -5224,7 +5586,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.338,
             "blood": 1.2318,
             "ultra": 37.9565,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5240,7 +5603,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 354730,
             "blood": 143680,
             "ultra": 53360000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 3.1561,
@@ -5252,7 +5616,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 3.3729,
             "blood": 1.3662,
             "ultra": 507.369,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5268,7 +5633,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 5764000,
             "blood": 5449000,
             "ultra": 1347000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0255,
@@ -5280,7 +5646,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 0.7986,
             "blood": 0.7549,
             "ultra": 186.6168,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5296,7 +5663,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2956000,
             "blood": 1305000,
             "ultra": 1246000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.9052,
@@ -5308,7 +5676,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.2599,
             "blood": 0.9977,
             "ultra": 952.5994,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5324,7 +5693,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 689290,
             "blood": 603500,
             "ultra": 130433000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.948,
@@ -5336,7 +5706,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.4264,
             "blood": 1.2489,
             "ultra": 269.9191,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5352,7 +5723,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 361070,
             "blood": 205640,
             "ultra": 74798000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.4617,
@@ -5364,7 +5736,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.3241,
             "blood": 0.7541,
             "ultra": 274.2868,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -5379,7 +5752,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.4347,
           "blood": 0.972,
           "ultra": 228.261,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 0.7588,
@@ -5391,7 +5765,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.1479,
           "blood": 0.9191,
           "ultra": 125.6818,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 1.9011,
@@ -5403,7 +5778,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.7932,
           "blood": 1.028,
           "ultra": 414.5633,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -5416,7 +5792,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 305,
         "blood": 733,
         "ultra": 16,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 484.1,
@@ -5428,7 +5805,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 80.7,
         "blood": 197.6,
         "ultra": 114.2,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -5448,7 +5826,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2280000,
             "blood": 1745000,
             "ultra": 1940000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.731,
@@ -5460,7 +5839,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.205,
             "blood": 1.6876,
             "ultra": 1.8762,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5476,7 +5856,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 837160,
             "blood": 352260,
             "ultra": 762420,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.7435,
@@ -5488,7 +5869,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.6593,
             "blood": 1.119,
             "ultra": 2.4218,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5504,7 +5886,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1657000,
             "blood": 1250000,
             "ultra": 2185000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9003,
@@ -5516,7 +5899,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.3878,
             "blood": 1.0469,
             "ultra": 1.83,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5532,7 +5916,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1190000,
             "blood": 731950,
             "ultra": 1318000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.3923,
@@ -5544,7 +5929,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.6211,
             "blood": 0.9971,
             "ultra": 1.7955,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5560,7 +5946,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 3349000,
             "blood": 1594000,
             "ultra": 7075000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2676,
@@ -5572,7 +5959,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.1036,
             "blood": 1.0013,
             "ultra": 4.4441,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5588,7 +5976,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2178000,
             "blood": 504180,
             "ultra": 3369000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 2.381,
@@ -5600,7 +5989,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.8494,
             "blood": 0.6596,
             "ultra": 4.4076,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5616,7 +6006,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 251890,
             "blood": 152220,
             "ultra": 9374000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2127,
@@ -5628,7 +6019,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.8494,
             "blood": 1.1176,
             "ultra": 68.8253,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5644,7 +6036,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 94240,
             "blood": 65640,
             "ultra": 3979000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9464,
@@ -5656,7 +6049,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.2324,
             "blood": 0.8584,
             "ultra": 52.0335,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -5671,7 +6065,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.9142,
           "blood": 1.0282,
           "ultra": 5.656,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.0029,
@@ -5683,7 +6078,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.8575,
           "blood": 1.1858,
           "ultra": 5.6927,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 1.2358,
@@ -5695,7 +6091,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.9725,
           "blood": 0.8915,
           "ultra": 5.6196,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -5708,7 +6105,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 319,
         "blood": 476,
         "ultra": 16,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 467.7,
@@ -5720,7 +6118,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 96.8,
         "blood": 197.6,
         "ultra": 114,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -5740,7 +6139,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 181500,
             "blood": 110730,
             "ultra": 206320,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0783,
@@ -5752,7 +6152,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.2161,
             "blood": 0.7419,
             "ultra": 1.3824,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5768,7 +6169,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 149100,
             "blood": 71990,
             "ultra": 175210,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.7964,
@@ -5780,7 +6182,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.912,
             "blood": 0.9232,
             "ultra": 2.2469,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5796,7 +6199,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 974380,
             "blood": 879340,
             "ultra": 875470,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.5906,
@@ -5808,7 +6212,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.135,
             "blood": 1.9268,
             "ultra": 1.9183,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5824,7 +6229,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 582190,
             "blood": 415410,
             "ultra": 700680,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.4764,
@@ -5836,7 +6242,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.3655,
             "blood": 0.9743,
             "ultra": 1.6434,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5852,7 +6259,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 431020,
             "blood": 353390,
             "ultra": 426730,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1587,
@@ -5864,7 +6272,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.6167,
             "blood": 1.3255,
             "ultra": 1.6006,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5880,7 +6289,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 301540,
             "blood": 249820,
             "ultra": 286190,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0185,
@@ -5892,7 +6302,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.2791,
             "blood": 1.0597,
             "ultra": 1.214,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5908,7 +6319,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 537130,
             "blood": 384570,
             "ultra": 464480,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2079,
@@ -5920,7 +6332,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.7799,
             "blood": 1.2743,
             "ultra": 1.5391,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5936,7 +6349,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 441570,
             "blood": 256630,
             "ultra": 273000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2723,
@@ -5948,7 +6362,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.8132,
             "blood": 1.0538,
             "ultra": 1.121,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5964,7 +6379,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 822270,
             "blood": 413760,
             "ultra": 699370,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1511,
@@ -5976,7 +6392,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.655,
             "blood": 0.8328,
             "ultra": 1.4077,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -5992,7 +6409,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 640720,
             "blood": 420780,
             "ultra": 587250,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2122,
@@ -6004,7 +6422,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.7055,
             "blood": 1.1201,
             "ultra": 1.5632,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -6019,7 +6438,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.6241,
           "blood": 1.0851,
           "ultra": 1.5342,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.2254,
@@ -6031,7 +6451,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.6536,
           "blood": 1.1499,
           "ultra": 1.5586,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 1.3303,
@@ -6043,7 +6464,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.5951,
           "blood": 1.0239,
           "ultra": 1.5102,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -6056,7 +6478,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 254,
         "blood": 486,
         "ultra": 8,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 516.5,
@@ -6068,7 +6491,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 96.8,
         "blood": 213.7,
         "ultra": 65.5,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -6088,7 +6512,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 5519000,
             "blood": 851480,
             "ultra": 5442000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.261,
@@ -6100,7 +6525,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.2419,
             "blood": 0.1916,
             "ultra": 1.2246,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6116,7 +6542,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 887630,
             "blood": 592660,
             "ultra": 825340,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.9698,
@@ -6128,7 +6555,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.5752,
             "blood": 1.0517,
             "ultra": 1.4646,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6144,7 +6572,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 5336000,
             "blood": 525440,
             "ultra": 5397000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.2286,
@@ -6156,7 +6585,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.2149,
             "blood": 0.1196,
             "ultra": 1.2288,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6172,7 +6602,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 526490,
             "blood": 333260,
             "ultra": 499970,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 2.0686,
@@ -6184,7 +6615,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.4246,
             "blood": 0.9017,
             "ultra": 1.3528,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6200,7 +6632,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 13047000,
             "blood": 7751000,
             "ultra": 8253000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0531,
@@ -6212,7 +6645,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.6622,
             "blood": 0.9875,
             "ultra": 1.0515,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6228,7 +6662,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 9346000,
             "blood": 2282000,
             "ultra": 8408000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.5464,
@@ -6240,7 +6675,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 5.8486,
             "blood": 1.428,
             "ultra": 5.2616,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6256,7 +6692,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 7474000,
             "blood": 4431000,
             "ultra": 6835000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.7506,
@@ -6268,7 +6705,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.2594,
             "blood": 1.3395,
             "ultra": 2.0662,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6284,7 +6722,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2041000,
             "blood": 2633000,
             "ultra": 6865000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 3.0957,
@@ -6296,7 +6735,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 4.5719,
             "blood": 5.898,
             "ultra": 15.3779,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -6311,7 +6751,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 2.0722,
           "blood": 0.8375,
           "ultra": 2.1874,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 0.466,
@@ -6323,7 +6764,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.5429,
           "blood": 0.4173,
           "ultra": 1.3447,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 1.6203,
@@ -6335,7 +6777,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 2.7832,
           "blood": 1.6811,
           "ultra": 3.5583,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -6348,7 +6791,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 169,
         "blood": 581,
         "ultra": 6,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 598.3,
@@ -6360,7 +6804,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 80.7,
         "blood": 246.2,
         "ultra": 65.8,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -6380,7 +6825,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1173000,
             "blood": 676090,
             "ultra": 1256000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.3176,
@@ -6392,7 +6838,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.9243,
             "blood": 1.1091,
             "ultra": 2.0605,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6408,7 +6855,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1036000,
             "blood": 473470,
             "ultra": 1031000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.5975,
@@ -6420,7 +6868,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.4584,
             "blood": 1.1235,
             "ultra": 2.4465,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6436,7 +6885,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 4385000,
             "blood": 2382000,
             "ultra": 3292000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.3567,
@@ -6448,7 +6898,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.6479,
             "blood": 0.8952,
             "ultra": 1.2371,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6464,7 +6915,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 602170,
             "blood": 285130,
             "ultra": 384920,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2747,
@@ -6476,7 +6928,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.4466,
             "blood": 1.1585,
             "ultra": 1.5639,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6492,7 +6945,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 863110,
             "blood": 478380,
             "ultra": 799830,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.4357,
@@ -6504,7 +6958,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.0728,
             "blood": 1.1489,
             "ultra": 1.9209,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6520,7 +6975,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 578060,
             "blood": 375040,
             "ultra": 577200,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2205,
@@ -6532,7 +6988,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.7971,
             "blood": 1.166,
             "ultra": 1.7944,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -6547,7 +7004,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 2.0351,
           "blood": 1.0958,
           "ultra": 1.7965,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 0.8771,
@@ -6559,7 +7017,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.8732,
           "blood": 1.0449,
           "ultra": 1.6981,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 0.976,
@@ -6571,7 +7030,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 2.211,
           "blood": 1.1492,
           "ultra": 1.9006,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -6584,7 +7044,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 164,
         "blood": 516,
         "ultra": 7,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 532.9,
@@ -6596,7 +7057,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 80.7,
         "blood": 213.7,
         "ultra": 49.3,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -6616,7 +7078,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 4133000,
             "blood": 959550,
             "ultra": 3248000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.4744,
@@ -6628,7 +7091,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.8889,
             "blood": 0.4386,
             "ultra": 1.4845,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6644,7 +7108,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2025000,
             "blood": 1280000,
             "ultra": 1443000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 2.1608,
@@ -6656,7 +7121,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.7045,
             "blood": 1.0774,
             "ultra": 1.2146,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6672,7 +7138,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2003000,
             "blood": 479200,
             "ultra": 1204000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.8095,
@@ -6684,7 +7151,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 4.8551,
             "blood": 1.1615,
             "ultra": 2.9184,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6700,7 +7168,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 355790,
             "blood": 182880,
             "ultra": 255990,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.892,
@@ -6712,7 +7181,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.8054,
             "blood": 0.928,
             "ultra": 1.299,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6728,7 +7198,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 8537000,
             "blood": 3728000,
             "ultra": 5780000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.3408,
@@ -6740,7 +7211,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.0192,
             "blood": 0.8817,
             "ultra": 1.3671,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6756,7 +7228,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 4171000,
             "blood": 1613000,
             "ultra": 4069000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.521,
@@ -6768,7 +7241,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.9862,
             "blood": 0.7681,
             "ultra": 1.9376,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6784,7 +7258,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 646440,
             "blood": 558960,
             "ultra": 727360,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.0101,
@@ -6796,7 +7271,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 0.9649,
             "blood": 0.8343,
             "ultra": 1.0857,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6812,7 +7288,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 992900,
             "blood": 838990,
             "ultra": 1243000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 2.0502,
@@ -6824,7 +7301,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.8866,
             "blood": 1.5942,
             "ultra": 2.3618,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6840,7 +7318,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 3069000,
             "blood": 2410000,
             "ultra": 2826000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.6385,
@@ -6852,7 +7331,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.2782,
             "blood": 1.0037,
             "ultra": 1.177,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -6867,7 +7347,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.8576,
           "blood": 0.9174,
           "ultra": 1.5598,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.3576,
@@ -6879,7 +7360,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 2.1118,
           "blood": 0.9057,
           "ultra": 1.7809,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 0.269,
@@ -6891,7 +7373,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.4373,
           "blood": 0.9413,
           "ultra": 1.1965,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -6904,7 +7387,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 270,
         "blood": 526,
         "ultra": 7,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 516.9,
@@ -6916,7 +7400,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 129.1,
         "blood": 229.3,
         "ultra": 65.7,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -6936,7 +7421,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1766000,
             "blood": 139860,
             "ultra": 31557000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.5205,
@@ -6948,7 +7434,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 12.7749,
             "blood": 1.0117,
             "ultra": 228.2769,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6964,7 +7451,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 233900,
             "blood": 121300,
             "ultra": 29533000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.867,
@@ -6976,7 +7464,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.8079,
             "blood": 0.9375,
             "ultra": 228.2656,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -6992,7 +7481,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1915000,
             "blood": 272400,
             "ultra": 1808000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0297,
@@ -7004,7 +7494,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 7.1285,
             "blood": 1.014,
             "ultra": 6.7302,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7020,7 +7511,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 278120,
             "blood": 247390,
             "ultra": 1273000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0617,
@@ -7032,7 +7524,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.418,
             "blood": 1.2614,
             "ultra": 6.4906,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7048,7 +7541,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 955330,
             "blood": 331530,
             "ultra": 409840,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.3844,
@@ -7060,7 +7554,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.1166,
             "blood": 0.7345,
             "ultra": 0.908,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7076,7 +7571,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 851450,
             "blood": 151700,
             "ultra": 206780,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.998,
@@ -7088,7 +7584,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 6.966,
             "blood": 1.2411,
             "ultra": 1.6917,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7104,7 +7601,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 12122000,
             "blood": 4342000,
             "ultra": 196715000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0444,
@@ -7116,7 +7614,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.8329,
             "blood": 1.0147,
             "ultra": 45.9722,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7132,7 +7631,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2300000,
             "blood": 2234000,
             "ultra": 6613000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.6351,
@@ -7144,7 +7644,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.7706,
             "blood": 1.7198,
             "ultra": 5.0908,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -7159,7 +7660,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 3.3857,
           "blood": 1.0857,
           "ultra": 13.0051,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 0.8904,
@@ -7171,7 +7673,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 4.834,
           "blood": 0.9351,
           "ultra": 15.9136,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 1.3411,
@@ -7183,7 +7686,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 2.3713,
           "blood": 1.2605,
           "ultra": 10.6282,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -7196,7 +7700,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 195,
         "blood": 468,
         "ultra": 12,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 467.7,
@@ -7208,7 +7713,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 64.6,
         "blood": 197.5,
         "ultra": 81.7,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -7228,7 +7734,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2623000,
             "blood": 2621000,
             "ultra": 2648000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9573,
@@ -7240,7 +7747,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.0004,
             "blood": 0.9996,
             "ultra": 1.0099,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7256,7 +7764,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 401880,
             "blood": 289700,
             "ultra": 482730,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0413,
@@ -7268,7 +7777,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.2502,
             "blood": 0.9013,
             "ultra": 1.5018,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7284,7 +7794,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 378700,
             "blood": 301230,
             "ultra": 375310,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0003,
@@ -7296,7 +7807,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 5.2766,
             "blood": 4.1972,
             "ultra": 5.2293,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7312,7 +7824,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 63690,
             "blood": 71810,
             "ultra": 118340,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0025,
@@ -7324,7 +7837,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 0.8888,
             "blood": 1.0021,
             "ultra": 1.6514,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7340,7 +7854,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1890000,
             "blood": 1481000,
             "ultra": 1452000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2615,
@@ -7352,7 +7867,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.4754,
             "blood": 1.1561,
             "ultra": 1.1335,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7368,7 +7884,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1683000,
             "blood": 953440,
             "ultra": 1358000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2741,
@@ -7380,7 +7897,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.799,
             "blood": 1.0191,
             "ultra": 1.4516,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7396,7 +7914,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 384860,
             "blood": 266590,
             "ultra": 343060,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.4041,
@@ -7408,7 +7927,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.7518,
             "blood": 1.2134,
             "ultra": 1.5615,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7424,7 +7944,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 177540,
             "blood": 44680,
             "ultra": 199130,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 2.0475,
@@ -7436,7 +7957,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.4658,
             "blood": 0.6206,
             "ultra": 2.7657,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -7451,7 +7973,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.6922,
           "blood": 1.1637,
           "ultra": 1.7624,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.1412,
@@ -7463,7 +7986,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.9219,
           "blood": 1.5576,
           "ultra": 1.7485,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 1.2846,
@@ -7475,7 +7999,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.49,
           "blood": 0.8694,
           "ultra": 1.7764,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -7488,7 +8013,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 163,
         "blood": 470,
         "ultra": 5,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 467.8,
@@ -7500,7 +8026,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 64.6,
         "blood": 197.5,
         "ultra": 49.3,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -7520,7 +8047,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 972590,
             "blood": 432420,
             "ultra": 501740,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.1645,
@@ -7532,7 +8060,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.6248,
             "blood": 1.167,
             "ultra": 1.3541,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7548,7 +8077,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 640910,
             "blood": 80660,
             "ultra": 357380,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 2.789,
@@ -7560,7 +8090,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 10.0017,
             "blood": 1.2587,
             "ultra": 5.5771,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7576,7 +8107,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1016000,
             "blood": 382470,
             "ultra": 1140000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0266,
@@ -7588,7 +8120,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.7937,
             "blood": 1.0517,
             "ultra": 3.1346,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7604,7 +8137,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 20980,
             "blood": 18630,
             "ultra": 20160,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9292,
@@ -7616,7 +8150,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.1255,
             "blood": 0.9995,
             "ultra": 1.0815,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7632,7 +8167,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 48018000,
             "blood": 33750000,
             "ultra": 44089000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.3064,
@@ -7644,7 +8180,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.4327,
             "blood": 1.007,
             "ultra": 1.3155,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7660,7 +8197,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2234000,
             "blood": 2195000,
             "ultra": 2640000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1324,
@@ -7672,7 +8210,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.0528,
             "blood": 1.0344,
             "ultra": 1.2441,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7688,7 +8227,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2067000,
             "blood": 1380000,
             "ultra": 3391000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.3726,
@@ -7700,7 +8240,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.39,
             "blood": 0.928,
             "ultra": 2.2804,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7716,7 +8257,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2087000,
             "blood": 1008000,
             "ultra": 2222000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.6746,
@@ -7728,7 +8270,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.1865,
             "blood": 1.0561,
             "ultra": 2.3279,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -7743,7 +8286,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 2.1001,
           "blood": 1.0585,
           "ultra": 1.9652,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 0.7418,
@@ -7755,7 +8299,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.9548,
           "blood": 1.0349,
           "ultra": 1.889,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 1.1862,
@@ -7767,7 +8312,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 2.2562,
           "blood": 1.0827,
           "ultra": 2.0444,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -7780,7 +8326,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 190,
         "blood": 469,
         "ultra": 6,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 467.8,
@@ -7792,7 +8339,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 80.7,
         "blood": 197.6,
         "ultra": 49.4,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -7812,7 +8360,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 4161000,
             "blood": 2845000,
             "ultra": 3637000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1294,
@@ -7824,7 +8373,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.3801,
             "blood": 0.9436,
             "ultra": 1.2063,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7840,7 +8390,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 741190,
             "blood": 581810,
             "ultra": 841900,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9045,
@@ -7852,7 +8403,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.2823,
             "blood": 1.0066,
             "ultra": 1.4566,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7868,7 +8420,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 5180000,
             "blood": 462160,
             "ultra": 4630000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.6311,
@@ -7880,7 +8433,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 3.9816,
             "blood": 0.3552,
             "ultra": 3.5588,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7896,7 +8450,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1075000,
             "blood": 334290,
             "ultra": 678320,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.5866,
@@ -7908,7 +8463,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 3.1964,
             "blood": 0.994,
             "ultra": 2.0169,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7924,7 +8480,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 188333000,
             "blood": 120163000,
             "ultra": 135334000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.7377,
@@ -7936,7 +8493,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.2611,
             "blood": 1.4427,
             "ultra": 1.6248,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7952,7 +8510,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2111000,
             "blood": 1762000,
             "ultra": 2311000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.2772,
@@ -7964,7 +8523,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.4982,
             "blood": 1.2505,
             "ultra": 1.6402,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -7980,7 +8540,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 8674000,
             "blood": 6797000,
             "ultra": 7313000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.931,
@@ -7992,7 +8553,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.7828,
             "blood": 2.1806,
             "ultra": 2.3462,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8008,7 +8570,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 320840,
             "blood": 279780,
             "ultra": 381600,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9958,
@@ -8020,7 +8583,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.2805,
             "blood": 1.1167,
             "ultra": 1.523,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -8035,7 +8599,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 2.0151,
           "blood": 1.0496,
           "ultra": 1.8195,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.2728,
@@ -8047,7 +8612,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 2.4249,
           "blood": 1.0133,
           "ultra": 2.0113,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 0.6186,
@@ -8059,7 +8625,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.6746,
           "blood": 1.0872,
           "ultra": 1.6459,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -8072,7 +8639,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 219,
         "blood": 476,
         "ultra": 7,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 500.3,
@@ -8084,7 +8652,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 80.7,
         "blood": 213.7,
         "ultra": 65.7,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -8104,7 +8673,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 5217000,
             "blood": 4019000,
             "ultra": 4711000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.4881,
@@ -8116,7 +8686,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.3653,
             "blood": 1.0518,
             "ultra": 1.2329,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8132,7 +8703,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 221510,
             "blood": 212450,
             "ultra": 247570,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.5896,
@@ -8144,7 +8716,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.0567,
             "blood": 1.0135,
             "ultra": 1.181,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8160,7 +8733,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 4784000,
             "blood": 2692000,
             "ultra": 8005000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.2014,
@@ -8172,7 +8746,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.8805,
             "blood": 1.0582,
             "ultra": 3.1466,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8188,7 +8763,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 59430,
             "blood": 47380,
             "ultra": 70580,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.748,
@@ -8200,7 +8776,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.0374,
             "blood": 1.6243,
             "ultra": 2.4196,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8216,7 +8793,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 60491000,
             "blood": 40822000,
             "ultra": 53876000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2958,
@@ -8228,7 +8806,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.8028,
             "blood": 1.2166,
             "ultra": 1.6057,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8244,7 +8823,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2967000,
             "blood": 1555000,
             "ultra": 2935000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.503,
@@ -8256,7 +8836,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.9367,
             "blood": 1.015,
             "ultra": 1.9158,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8272,7 +8853,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 4955000,
             "blood": 1945000,
             "ultra": 4902000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1521,
@@ -8284,7 +8866,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.4313,
             "blood": 0.9544,
             "ultra": 2.4053,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8300,7 +8883,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1423000,
             "blood": 537340,
             "ultra": 2305000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.9665,
@@ -8312,7 +8896,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.8747,
             "blood": 1.0855,
             "ultra": 4.6566,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -8327,7 +8912,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.8461,
           "blood": 1.1124,
           "ultra": 2.1026,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 0.6189,
@@ -8339,7 +8925,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.8316,
           "blood": 1.0662,
           "ultra": 1.9674,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 0.8127,
@@ -8351,7 +8938,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.8607,
           "blood": 1.1605,
           "ultra": 2.247,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -8364,7 +8952,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 216,
         "blood": 481,
         "ultra": 7,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 565.4,
@@ -8376,7 +8965,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 80.7,
         "blood": 213.7,
         "ultra": 65.7,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -8396,7 +8986,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1651000,
             "blood": 3019000,
             "ultra": 2154000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.5071,
@@ -8408,7 +8999,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 0.5458,
             "blood": 0.998,
             "ultra": 0.7121,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8424,7 +9016,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 898720,
             "blood": 889140,
             "ultra": 1082000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.7975,
@@ -8436,7 +9029,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.5775,
             "blood": 1.5607,
             "ultra": 1.8992,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8452,7 +9046,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 27892000,
             "blood": 17080000,
             "ultra": 34966000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0309,
@@ -8464,7 +9059,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.7977,
             "blood": 1.1009,
             "ultra": 2.2537,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8480,7 +9076,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 309120,
             "blood": 294330,
             "ultra": 517310,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.5236,
@@ -8492,7 +9089,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.1665,
             "blood": 1.1107,
             "ultra": 1.9521,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8508,7 +9106,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 7010000,
             "blood": 3181000,
             "ultra": 209204000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.3219,
@@ -8520,7 +9119,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.6453,
             "blood": 1.2004,
             "ultra": 78.9449,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8536,7 +9136,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2738000,
             "blood": 1093000,
             "ultra": 189791000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.2017,
@@ -8548,7 +9149,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 3.0613,
             "blood": 1.2221,
             "ultra": 212.204,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8564,7 +9166,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2678000,
             "blood": 1499000,
             "ultra": 2505000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.5206,
@@ -8576,7 +9179,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.7492,
             "blood": 0.9791,
             "ultra": 1.6362,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8592,7 +9196,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 799970,
             "blood": 592210,
             "ultra": 1165000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.3352,
@@ -8604,7 +9209,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.3426,
             "blood": 0.9939,
             "ultra": 1.9553,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -8619,7 +9225,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.5559,
           "blood": 1.1332,
           "ultra": 4.8748,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 0.7745,
@@ -8631,7 +9238,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.4597,
           "blood": 1.066,
           "ultra": 3.7945,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 0.5791,
@@ -8643,7 +9251,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.6584,
           "blood": 1.2046,
           "ultra": 6.2627,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -8656,7 +9265,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 217,
         "blood": 471,
         "ultra": 15,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 467.7,
@@ -8668,7 +9278,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 80.7,
         "blood": 197.5,
         "ultra": 97.9,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -8688,7 +9299,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1463000,
             "blood": 980060,
             "ultra": 965840,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0429,
@@ -8700,7 +9312,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.54,
             "blood": 1.0316,
             "ultra": 1.0167,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8716,7 +9329,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 560530,
             "blood": 315590,
             "ultra": 308410,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2079,
@@ -8728,7 +9342,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.0684,
             "blood": 1.1645,
             "ultra": 1.138,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8744,7 +9359,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1377000,
             "blood": 796430,
             "ultra": 1513000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.466,
@@ -8756,7 +9372,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.2101,
             "blood": 1.2783,
             "ultra": 2.4284,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8772,7 +9389,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1099000,
             "blood": 556910,
             "ultra": 1036000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.3113,
@@ -8784,7 +9402,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.1946,
             "blood": 1.1121,
             "ultra": 2.0688,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8800,7 +9419,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 9146000,
             "blood": 3685000,
             "ultra": 5570000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 2.0399,
@@ -8812,7 +9432,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.3379,
             "blood": 0.942,
             "ultra": 1.4238,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8828,7 +9449,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 743390,
             "blood": 700650,
             "ultra": 803860,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9337,
@@ -8840,7 +9462,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.2083,
             "blood": 1.1388,
             "ultra": 1.3066,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8856,7 +9479,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 10947000,
             "blood": 7747000,
             "ultra": 9605000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1408,
@@ -8868,7 +9492,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.629,
             "blood": 1.1528,
             "ultra": 1.4293,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -8884,7 +9509,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1727000,
             "blood": 1226000,
             "ultra": 1358000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2082,
@@ -8896,7 +9522,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.45,
             "blood": 1.0294,
             "ultra": 1.1402,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -8911,7 +9538,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.7851,
           "blood": 1.1019,
           "ultra": 1.4314,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.3734,
@@ -8923,7 +9551,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.8974,
           "blood": 1.0939,
           "ultra": 1.4972,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 1.1562,
@@ -8935,7 +9564,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.6793,
           "blood": 1.11,
           "ultra": 1.3685,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -8948,7 +9578,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 333,
         "blood": 492,
         "ultra": 8,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 500.1,
@@ -8960,7 +9591,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 129.1,
         "blood": 213.8,
         "ultra": 65.6,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -8980,7 +9612,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2245000,
             "blood": 682430,
             "ultra": 80774000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.7274,
@@ -8992,7 +9625,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 5.1689,
             "blood": 1.5712,
             "ultra": 185.9738,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9008,7 +9642,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1995000,
             "blood": 491110,
             "ultra": 1275000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.6604,
@@ -9020,7 +9655,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 4.4694,
             "blood": 1.1002,
             "ultra": 2.8564,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9036,7 +9672,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 6892000,
             "blood": 1558000,
             "ultra": 6609000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 2.4244,
@@ -9048,7 +9685,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 5.921,
             "blood": 1.3385,
             "ultra": 5.6778,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9064,7 +9702,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 6024000,
             "blood": 1325000,
             "ultra": 5504000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.7681,
@@ -9076,7 +9715,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 5.252,
             "blood": 1.1552,
             "ultra": 4.7986,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9092,7 +9732,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 4261000,
             "blood": 1776000,
             "ultra": 277013000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2424,
@@ -9104,7 +9745,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 3.3211,
             "blood": 1.3843,
             "ultra": 215.9104,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9120,7 +9762,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1594000,
             "blood": 1006000,
             "ultra": 197072000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0602,
@@ -9132,7 +9775,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.8395,
             "blood": 1.1609,
             "ultra": 227.4188,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9148,7 +9792,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 4247000,
             "blood": 1553000,
             "ultra": 269716000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0872,
@@ -9160,7 +9805,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.8484,
             "blood": 1.0416,
             "ultra": 180.896,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9176,7 +9822,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 3080000,
             "blood": 1239000,
             "ultra": 269034000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1279,
@@ -9188,7 +9835,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.1644,
             "blood": 0.8707,
             "ultra": 189.0611,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -9203,7 +9851,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 3.5813,
           "blood": 1.1853,
           "ultra": 47.1207,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.5422,
@@ -9215,7 +9864,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 4.125,
           "blood": 1.3196,
           "ultra": 80.1371,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 1.3688,
@@ -9227,7 +9877,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 3.1092,
           "blood": 1.0646,
           "ultra": 27.7071,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -9240,7 +9891,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 413,
         "blood": 497,
         "ultra": 16,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 516.2,
@@ -9252,7 +9904,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 129.1,
         "blood": 229.8,
         "ultra": 114.5,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -9272,7 +9925,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1421000,
             "blood": 389710,
             "ultra": 1608000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.9866,
@@ -9284,7 +9938,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 4.385,
             "blood": 1.2026,
             "ultra": 4.962,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9300,7 +9955,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 924170,
             "blood": 163970,
             "ultra": 863510,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 3.4855,
@@ -9312,7 +9968,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 5.957,
             "blood": 1.0569,
             "ultra": 5.566,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9328,7 +9985,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 6353000,
             "blood": 5722000,
             "ultra": 8850000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2179,
@@ -9340,7 +9998,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.1595,
             "blood": 1.0444,
             "ultra": 1.6153,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9356,7 +10015,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 5422000,
             "blood": 4163000,
             "ultra": 6170000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.3052,
@@ -9368,7 +10028,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.3565,
             "blood": 1.0415,
             "ultra": 1.5437,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9384,7 +10045,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2626000,
             "blood": 1057000,
             "ultra": 4596000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.6517,
@@ -9396,7 +10058,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.6208,
             "blood": 1.0549,
             "ultra": 4.5868,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9412,7 +10075,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1863000,
             "blood": 836990,
             "ultra": 3007000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.3042,
@@ -9424,7 +10088,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.2728,
             "blood": 1.0211,
             "ultra": 3.6685,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9440,7 +10105,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2085000,
             "blood": 1039000,
             "ultra": 1592000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9188,
@@ -9452,7 +10118,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.3323,
             "blood": 0.6639,
             "ultra": 1.0173,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9468,7 +10135,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1050000,
             "blood": 872950,
             "ultra": 1076000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2147,
@@ -9480,7 +10148,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.149,
             "blood": 0.9553,
             "ultra": 1.1775,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -9495,7 +10164,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 2.0975,
           "blood": 0.9929,
           "ultra": 2.4706,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.3843,
@@ -9507,7 +10177,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 2.0527,
           "blood": 0.9684,
           "ultra": 2.473,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 1.6385,
@@ -9519,7 +10190,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 2.1433,
           "blood": 1.0179,
           "ultra": 2.4682,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -9532,7 +10204,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 401,
         "blood": 496,
         "ultra": 17,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 516.1,
@@ -9544,7 +10217,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 129.1,
         "blood": 213.8,
         "ultra": 114.2,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -9564,7 +10238,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 5660000,
             "blood": 1326000,
             "ultra": 4536000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.8903,
@@ -9576,7 +10251,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 5.4951,
             "blood": 1.2874,
             "ultra": 4.4039,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9592,7 +10268,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1453000,
             "blood": 920970,
             "ultra": 1333000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.654,
@@ -9604,7 +10281,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.5895,
             "blood": 1.0075,
             "ultra": 1.4582,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9620,7 +10298,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1596000,
             "blood": 1214000,
             "ultra": 1369000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.942,
@@ -9632,7 +10311,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.7968,
             "blood": 1.3667,
             "ultra": 1.5412,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9648,7 +10328,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1335000,
             "blood": 457140,
             "ultra": 686470,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.7602,
@@ -9660,7 +10341,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 3.4958,
             "blood": 1.197,
             "ultra": 1.7976,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9676,7 +10358,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 6074000,
             "blood": 3112000,
             "ultra": 160397000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0567,
@@ -9688,7 +10371,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.1936,
             "blood": 1.1239,
             "ultra": 57.926,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9704,7 +10388,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 4806000,
             "blood": 2941000,
             "ultra": 167727000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1301,
@@ -9716,7 +10401,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 2.0373,
             "blood": 1.2467,
             "ultra": 71.1009,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9732,7 +10418,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 3972000,
             "blood": 3686000,
             "ultra": 4217000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0697,
@@ -9744,7 +10431,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.0988,
             "blood": 1.0196,
             "ultra": 1.1665,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9760,7 +10448,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1994000,
             "blood": 1548000,
             "ultra": 2448000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1982,
@@ -9772,7 +10461,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "faun": 1.2873,
             "blood": 0.9994,
             "ultra": 1.5804,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -9787,7 +10477,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 2.0774,
           "blood": 1.1486,
           "ultra": 4.3785,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.1911,
@@ -9799,7 +10490,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 2.2087,
           "blood": 1.1916,
           "ultra": 4.6277,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 1.4091,
@@ -9811,7 +10503,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "faun": 1.9538,
           "blood": 1.1072,
           "ultra": 4.1427,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -9824,7 +10517,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 352,
         "blood": 502,
         "ultra": 18,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 580.8,
@@ -9836,7 +10530,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "faun": 129.1,
         "blood": 213.8,
         "ultra": 130.8,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     }
   ]
@@ -9851,7 +10546,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
   "unsupportedLangs": {
     "blood": "No RISC-V 64 target",
     "faun": "No RISC-V 64 target",
-    "kujo": "No RISC-V 64 binary"
+    "kujo": "No RISC-V 64 binary",
+    "k1": "No RISC-V 64 target"
   },
   "notes": [
     "VisionFive 2 (SiFive U74) is scalar RV64GC with no RVV vector unit",
@@ -9868,7 +10564,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       "faun": null,
       "blood": null,
       "ultra": 8.3142,
-      "kujo": null
+      "kujo": null,
+      "k1": null
     },
     "idiomatic": {
       "dew": 1.1075,
@@ -9880,7 +10577,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       "faun": null,
       "blood": null,
       "ultra": 8.2625,
-      "kujo": null
+      "kujo": null,
+      "k1": null
     },
     "optimized": {
       "dew": 0.7381,
@@ -9892,7 +10590,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       "faun": null,
       "blood": null,
       "ultra": 8.3686,
-      "kujo": null
+      "kujo": null,
+      "k1": null
     }
   },
   "buildSummary": {
@@ -9906,7 +10605,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       "faun": null,
       "blood": null,
       "ultra": 6.5,
-      "kujo": null
+      "kujo": null,
+      "k1": null
     },
     "medianBinKiB": {
       "dew": 272,
@@ -9918,7 +10618,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       "faun": null,
       "blood": null,
       "ultra": 92.4,
-      "kujo": null
+      "kujo": null,
+      "k1": null
     },
     "selfHost": [
       {
@@ -9966,7 +10667,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 15318000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.257,
@@ -9978,7 +10680,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 219.8998,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -9994,7 +10697,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 15270000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.5663,
@@ -10006,7 +10710,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 218.8432,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10022,7 +10727,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 15815000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9979,
@@ -10034,7 +10740,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 160.272,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10050,7 +10757,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 1452000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.7805,
@@ -10062,7 +10770,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 148.6486,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10078,7 +10787,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 1775000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9441,
@@ -10090,7 +10800,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 55.7055,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10106,7 +10817,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 1774000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.173,
@@ -10118,7 +10830,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 55.6392,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10134,7 +10847,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 17846000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9766,
@@ -10146,7 +10860,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 65.2567,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10162,7 +10877,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 14685000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.2047,
@@ -10174,7 +10890,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 53.7017,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10190,7 +10907,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 2657000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9904,
@@ -10202,7 +10920,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 219.6412,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10218,7 +10937,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 1426000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.8188,
@@ -10230,7 +10950,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 117.861,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -10245,7 +10966,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 112.4178,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.0275,
@@ -10257,7 +10979,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 122.9883,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 0.4184,
@@ -10269,7 +10992,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 102.7559,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -10282,7 +11006,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 15,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 258,
@@ -10294,7 +11019,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 134.5,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -10314,7 +11040,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 38115000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.8437,
@@ -10326,7 +11053,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 1.8204,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10342,7 +11070,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 41810000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.4269,
@@ -10354,7 +11083,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 7.7917,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10370,7 +11100,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 117946000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.7544,
@@ -10382,7 +11113,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 14.3696,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10398,7 +11130,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 192378000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.8245,
@@ -10410,7 +11143,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 25.2863,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10426,7 +11160,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 288316000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.7329,
@@ -10438,7 +11173,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 25.4854,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10454,7 +11190,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 138532000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.63,
@@ -10466,7 +11203,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 12.2432,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10482,7 +11220,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 247610000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1558,
@@ -10494,7 +11233,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 97.9083,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10510,7 +11250,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 102366000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.7367,
@@ -10522,7 +11263,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 30.7037,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -10537,7 +11279,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 16.2383,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 0.8569,
@@ -10549,7 +11292,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 15.9838,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 0.6358,
@@ -10561,7 +11305,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 16.4968,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -10574,7 +11319,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 15,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 222,
@@ -10586,7 +11332,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 175.5,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -10606,7 +11353,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 6881000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1131,
@@ -10618,7 +11366,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 7.04,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10634,7 +11383,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5048000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.7338,
@@ -10646,7 +11396,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5.1626,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10662,7 +11413,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 29118000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.7849,
@@ -10674,7 +11426,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 4.9078,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10690,7 +11443,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 17735000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.7905,
@@ -10702,7 +11456,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 2.9892,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10718,7 +11473,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 14831000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.18,
@@ -10730,7 +11486,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 6.3272,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10746,7 +11503,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 14305000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.6912,
@@ -10758,7 +11516,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 6.2659,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10774,7 +11533,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 13419000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.3274,
@@ -10786,7 +11546,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 7.6812,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10802,7 +11563,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 37468000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1345,
@@ -10814,7 +11576,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 19.8453,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10830,7 +11593,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 15571000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.152,
@@ -10842,7 +11606,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 4.073,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10858,7 +11623,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 16566000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1661,
@@ -10870,7 +11636,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 6.4309,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -10885,7 +11652,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 6.2035,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.0953,
@@ -10897,7 +11665,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 5.8479,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 0.8809,
@@ -10909,7 +11678,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 6.5806,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -10922,7 +11692,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 6,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 274,
@@ -10934,7 +11705,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 99.5,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -10954,7 +11726,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 53523000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.009,
@@ -10966,7 +11739,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 4.4725,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -10982,7 +11756,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 26259000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2648,
@@ -10994,7 +11769,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.2881,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11010,7 +11786,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 57122000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9889,
@@ -11022,7 +11799,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5.6367,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11038,7 +11816,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 29799000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.7948,
@@ -11050,7 +11829,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.426,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11066,7 +11846,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 40707000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0372,
@@ -11078,7 +11859,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 1.6818,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11094,7 +11876,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 37279000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.3696,
@@ -11106,7 +11889,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 1.6722,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11122,7 +11906,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 94494000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0954,
@@ -11134,7 +11919,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.01,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11150,7 +11936,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 31303000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.218,
@@ -11162,7 +11949,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 1.0069,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -11177,7 +11965,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 2.6484,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.0319,
@@ -11189,7 +11978,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 3.3611,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 0.5335,
@@ -11201,7 +11991,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 2.0869,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -11214,7 +12005,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 4,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 473.1,
@@ -11226,7 +12018,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 63.1,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -11246,7 +12039,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 15888000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.5236,
@@ -11258,7 +12052,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.5417,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11274,7 +12069,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 11189000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.6303,
@@ -11286,7 +12082,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.0731,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11302,7 +12099,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 33072000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1616,
@@ -11314,7 +12112,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.9908,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11330,7 +12129,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 16055000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.8963,
@@ -11342,7 +12142,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.3567,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11358,7 +12159,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 14584000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0619,
@@ -11370,7 +12172,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.4067,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11386,7 +12189,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 8299000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9563,
@@ -11398,7 +12202,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.8582,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -11413,7 +12218,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 3.5244,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.2341,
@@ -11425,7 +12231,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 3.638,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 0.8145,
@@ -11437,7 +12244,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 3.4142,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -11450,7 +12258,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 4,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 290,
@@ -11462,7 +12271,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 53.6,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -11482,7 +12292,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 58676000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.6959,
@@ -11494,7 +12305,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 1.4852,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11510,7 +12322,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 35815000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.6168,
@@ -11522,7 +12335,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 1.5527,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11538,7 +12352,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 13955000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1108,
@@ -11550,7 +12365,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 2.0456,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11566,7 +12382,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 7024000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.6455,
@@ -11578,7 +12395,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.0146,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11594,7 +12412,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 75747000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.682,
@@ -11606,7 +12425,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.5228,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11622,7 +12442,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 59125000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.7828,
@@ -11634,7 +12455,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 2.7323,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11650,7 +12472,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 11625000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.0424,
@@ -11662,7 +12485,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5.1598,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11678,7 +12502,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 24618000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.8939,
@@ -11690,7 +12515,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.278,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11706,7 +12532,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 51327000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.6012,
@@ -11718,7 +12545,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 1.8694,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -11733,7 +12561,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 2.5353,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.2066,
@@ -11745,7 +12574,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 2.3744,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 0.2565,
@@ -11757,7 +12587,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 2.8906,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -11770,7 +12601,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 6,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 286,
@@ -11782,7 +12614,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 76.7,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -11802,7 +12635,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 670900000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9798,
@@ -11814,7 +12648,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 78.9201,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11830,7 +12665,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 642388000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.7419,
@@ -11842,7 +12678,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 81.6249,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11858,7 +12695,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 89933000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.8894,
@@ -11870,7 +12708,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 8.7068,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11886,7 +12725,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 41085000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2674,
@@ -11898,7 +12738,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5.0275,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11914,7 +12755,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 10085000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.3705,
@@ -11926,7 +12768,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 0.8511,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11942,7 +12785,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 10297000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2763,
@@ -11954,7 +12798,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 4.8709,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11970,7 +12815,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5721000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.4744,
@@ -11982,7 +12828,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 109.9283,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -11998,7 +12845,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 143313000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.3334,
@@ -12010,7 +12858,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 2.7538,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -12025,7 +12874,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 11.7113,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 0.6256,
@@ -12037,7 +12887,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 15.9233,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 0.7953,
@@ -12049,7 +12900,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 8.6135,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -12062,7 +12914,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 11,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 218,
@@ -12074,7 +12927,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 95.6,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -12094,7 +12948,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 13482000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0546,
@@ -12106,7 +12961,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 2.0806,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12122,7 +12978,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 28851000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0944,
@@ -12134,7 +12991,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 9.6913,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12150,7 +13008,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 22821000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.4306,
@@ -12162,7 +13021,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 10.9664,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12178,7 +13038,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5032000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.5308,
@@ -12190,7 +13051,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 2.2988,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12206,7 +13068,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 23070000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2781,
@@ -12218,7 +13081,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5.0637,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12234,7 +13098,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 25297000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1403,
@@ -12246,7 +13111,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.2168,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12262,7 +13128,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 12700000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1205,
@@ -12274,7 +13141,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 7.6139,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12290,7 +13158,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 101818000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.712,
@@ -12302,7 +13171,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 61.4843,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -12317,7 +13187,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 6.6612,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.2124,
@@ -12329,7 +13200,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 5.4461,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 0.8287,
@@ -12341,7 +13213,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 8.1474,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -12354,7 +13227,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 4,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 214,
@@ -12366,7 +13240,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 58.2,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -12386,7 +13261,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 7247000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.859,
@@ -12398,7 +13274,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 1.9581,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12414,7 +13291,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 12834000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.6381,
@@ -12426,7 +13304,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 4.3535,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12442,7 +13321,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 19613000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.7623,
@@ -12454,7 +13334,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 4.8825,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12470,7 +13351,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 532490,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.744,
@@ -12482,7 +13364,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5.2701,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12498,7 +13381,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 399794000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1564,
@@ -12510,7 +13394,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.8877,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12526,7 +13411,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 32798000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9229,
@@ -12538,7 +13424,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.2864,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12554,7 +13441,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 57891000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.546,
@@ -12566,7 +13454,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 7.5962,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12582,7 +13471,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 28179000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.4779,
@@ -12594,7 +13484,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5.0437,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -12609,7 +13500,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 4.2546,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.0402,
@@ -12621,7 +13513,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 4.0991,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 0.6765,
@@ -12633,7 +13526,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 4.416,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -12646,7 +13540,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 4,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 218,
@@ -12658,7 +13553,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 54.4,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -12678,7 +13574,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 58170000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1867,
@@ -12690,7 +13587,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5.7271,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12706,7 +13604,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 15008000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.7621,
@@ -12718,7 +13617,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 6.4913,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12734,7 +13634,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 92136000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9152,
@@ -12746,7 +13647,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 4.0278,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12762,7 +13664,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 44663000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.3668,
@@ -12774,7 +13677,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 4.6456,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12790,7 +13694,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3392000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.6112,
@@ -12802,7 +13707,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5.7051,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12818,7 +13724,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 56744000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.1851,
@@ -12830,7 +13737,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.9153,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12846,7 +13754,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 110750000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2189,
@@ -12858,7 +13767,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 4.929,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12874,7 +13784,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 10905000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.8698,
@@ -12886,7 +13797,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 2.9633,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -12901,7 +13813,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 4.6719,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.2085,
@@ -12913,7 +13826,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 5.0467,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 0.4606,
@@ -12925,7 +13839,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 4.3249,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -12938,7 +13853,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 7,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 262,
@@ -12950,7 +13866,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 89.2,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -12970,7 +13887,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 64733000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1449,
@@ -12982,7 +13900,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5.836,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -12998,7 +13917,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 10936000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.6636,
@@ -13010,7 +13930,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 4.8155,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13026,7 +13947,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 51029000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9043,
@@ -13038,7 +13960,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 4.5493,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13054,7 +13977,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 1549000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.5115,
@@ -13066,7 +13990,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.5009,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13082,7 +14007,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 1152000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 2.1034,
@@ -13094,7 +14020,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 4.1035,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13110,7 +14037,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 39294000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.5511,
@@ -13122,7 +14050,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5.2829,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13138,7 +14067,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 185654000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1226,
@@ -13150,7 +14080,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 16.5305,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13166,7 +14097,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 94878000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.6725,
@@ -13178,7 +14110,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 8.4015,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -13193,7 +14126,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 5.8371,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.2504,
@@ -13205,7 +14139,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 6.5144,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 0.5956,
@@ -13217,7 +14152,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 5.2301,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -13230,7 +14166,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 6,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 330,
@@ -13242,7 +14179,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 74.3,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -13262,7 +14200,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 82485000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.4996,
@@ -13274,7 +14213,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 7.2719,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13290,7 +14230,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 59463000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.8254,
@@ -13302,7 +14243,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 10.4781,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13318,7 +14260,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 887844000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.8622,
@@ -13330,7 +14273,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 7.3842,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13346,7 +14290,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 24707000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9331,
@@ -13358,7 +14303,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 9.7811,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13374,7 +14320,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 4735000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2844,
@@ -13386,7 +14333,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 43.1419,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13402,7 +14350,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 4605000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.2186,
@@ -13414,7 +14363,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 133.3044,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13430,7 +14380,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 64138000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.4268,
@@ -13442,7 +14393,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 9.1796,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13458,7 +14410,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 91627000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.3648,
@@ -13470,7 +14423,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 15.7219,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -13485,7 +14439,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 16.1236,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.2407,
@@ -13497,7 +14452,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 12.0759,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 0.6924,
@@ -13509,7 +14465,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 21.5281,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -13522,7 +14479,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 12,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 234,
@@ -13534,7 +14492,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 118.8,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -13554,7 +14513,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 22353000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.8302,
@@ -13566,7 +14526,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 2.935,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13582,7 +14543,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 9435000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1932,
@@ -13594,7 +14556,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.8875,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13610,7 +14573,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 43044000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1056,
@@ -13622,7 +14586,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 2.7686,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13638,7 +14603,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 26445000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0273,
@@ -13650,7 +14616,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 2.5176,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13666,7 +14633,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 128637000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 2.1864,
@@ -13678,7 +14646,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.4836,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13694,7 +14663,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 14230000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1341,
@@ -13706,7 +14676,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5.8899,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13722,7 +14693,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 168679000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9615,
@@ -13734,7 +14706,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5.1538,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13750,7 +14723,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 18578000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.6799,
@@ -13762,7 +14736,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 4.72,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -13777,7 +14752,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 3.757,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.1786,
@@ -13789,7 +14765,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 3.4754,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 1.2362,
@@ -13801,7 +14778,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 4.0614,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -13814,7 +14792,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 6,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 270,
@@ -13826,7 +14805,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 80.7,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -13846,7 +14826,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 1927000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.3671,
@@ -13858,7 +14839,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 127.1779,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13874,7 +14856,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 42468000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.846,
@@ -13886,7 +14869,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5.6859,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13902,7 +14886,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 252657000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.6904,
@@ -13914,7 +14899,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 11.9488,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13930,7 +14916,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 141669000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.6067,
@@ -13942,7 +14929,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 8.7401,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13958,7 +14946,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 6192000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2699,
@@ -13970,7 +14959,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 66.2473,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -13986,7 +14976,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 4339000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1832,
@@ -13998,7 +14989,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 72.3528,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -14014,7 +15006,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 8064000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0763,
@@ -14026,7 +15019,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 65.4902,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -14042,7 +15036,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 8059000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2937,
@@ -14054,7 +15049,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 73.4345,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -14069,7 +15065,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 33.8917,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.3331,
@@ -14081,7 +15078,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 50.6722,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 1.4597,
@@ -14093,7 +15091,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 22.6682,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -14106,7 +15105,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 14,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 302,
@@ -14118,7 +15118,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 146.6,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -14138,7 +15139,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 62326000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 2.4061,
@@ -14150,7 +15152,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 16.1718,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -14166,7 +15169,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 52688000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.9061,
@@ -14178,7 +15182,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 14.771,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -14194,7 +15199,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 173410000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.9649,
@@ -14206,7 +15212,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 5.7705,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -14222,7 +15229,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 93003000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.2453,
@@ -14234,7 +15242,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.1201,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -14250,7 +15259,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 83195000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.0095,
@@ -14262,7 +15272,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 6.4487,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -14278,7 +15289,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 62018000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.3651,
@@ -14290,7 +15302,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 13.8991,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -14306,7 +15319,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 24338000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.5645,
@@ -14318,7 +15332,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 2.2525,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -14334,7 +15349,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 17603000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9141,
@@ -14346,7 +15362,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.9799,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -14361,7 +15378,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 6.5663,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.2812,
@@ -14373,7 +15391,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 6.0677,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 1.3119,
@@ -14385,7 +15404,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 7.1057,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -14398,7 +15418,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 14,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 286,
@@ -14410,7 +15431,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 142.9,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     },
     {
@@ -14430,7 +15452,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 100923000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 2.399,
@@ -14442,7 +15465,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 16.0501,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -14458,7 +15482,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 53555000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.4058,
@@ -14470,7 +15495,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 7.6628,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -14486,7 +15512,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 43075000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.6915,
@@ -14498,7 +15525,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 2.6743,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -14514,7 +15542,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 19884000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.7789,
@@ -14526,7 +15555,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.1497,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -14542,7 +15572,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3007000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.013,
@@ -14554,7 +15585,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 63.5689,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -14570,7 +15602,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3091000000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.17,
@@ -14582,7 +15615,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 76.715,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -14598,7 +15632,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 22273000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 1.1064,
@@ -14610,7 +15645,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 1.4318,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         },
         {
@@ -14626,7 +15662,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 26895000,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           },
           "ratios": {
             "dew": 0.9395,
@@ -14638,7 +15675,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "faun": null,
             "blood": null,
             "ultra": 3.341,
-            "kujo": null
+            "kujo": null,
+            "k1": null
           }
         }
       ],
@@ -14653,7 +15691,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 8.3734,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "idiomatic": {
           "dew": 1.1677,
@@ -14665,7 +15704,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 7.9059,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         },
         "optimized": {
           "dew": 1.2876,
@@ -14677,7 +15717,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "faun": null,
           "blood": null,
           "ultra": 8.8686,
-          "kujo": null
+          "kujo": null,
+          "k1": null
         }
       },
       "buildMs": {
@@ -14690,7 +15731,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 16,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       },
       "binKiB": {
         "dew": 346,
@@ -14702,7 +15744,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "faun": null,
         "blood": null,
         "ultra": 155.6,
-        "kujo": null
+        "kujo": null,
+        "k1": null
       }
     }
   ]
@@ -14764,7 +15807,7 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "dewMs": 3.31,
       "bloodName": "bfd",
       "bloodMs": 3.56,
-      "ultraName": "ultrafind",
+      "ultraName": "ultrafd",
       "ultraMs": 3.83,
       "kujoName": "kujo-fd",
       "kujoMs": 4.06
@@ -14778,7 +15821,7 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "dewMs": 3.21,
       "bloodName": "bfd",
       "bloodMs": 3.43,
-      "ultraName": "ultrafind",
+      "ultraName": "ultrafd",
       "ultraMs": 3.72,
       "kujoName": "kujo-fd",
       "kujoMs": 3.78
@@ -14822,7 +15865,7 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "bloodMs": 17.97,
       "ultraName": null,
       "ultraMs": null,
-      "kujoName": "kujo-jq",
+      "kujoName": null,
       "kujoMs": null
     },
     {
@@ -14848,7 +15891,7 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "dewMs": 4.32,
       "bloodName": "bwc",
       "bloodMs": 4.96,
-      "ultraName": "ultrawc",
+      "ultraName": null,
       "ultraMs": null,
       "kujoName": null,
       "kujoMs": null
@@ -14862,7 +15905,7 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "dewMs": 0.68,
       "bloodName": "bwc",
       "bloodMs": 1.03,
-      "ultraName": "ultrawc",
+      "ultraName": null,
       "ultraMs": null,
       "kujoName": null,
       "kujoMs": null
@@ -14876,7 +15919,7 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "dewMs": 1.92,
       "bloodName": "bwc",
       "bloodMs": 2.41,
-      "ultraName": "ultrawc",
+      "ultraName": null,
       "ultraMs": null,
       "kujoName": null,
       "kujoMs": null
@@ -15044,7 +16087,7 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "dewMs": 141.22,
       "bloodName": "bhash",
       "bloodMs": 24.55,
-      "ultraName": "ultrashasum",
+      "ultraName": "ultrahash",
       "ultraMs": 333.41,
       "kujoName": null,
       "kujoMs": null
@@ -15058,7 +16101,7 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "dewMs": 316.35,
       "bloodName": "bhash",
       "bloodMs": 55.79,
-      "ultraName": "ultrashasum",
+      "ultraName": "ultrahash",
       "ultraMs": 701.95,
       "kujoName": null,
       "kujoMs": null

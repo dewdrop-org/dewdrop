@@ -224,9 +224,9 @@ def write_combined_html(summaries: list[dict], out_path: Path) -> None:
 </div>
 <script>
 const SUMMARIES = {payload};
-const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', kujo: '#f59e0b', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
-const LABELS = {{ c: 'C (Clang)', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', kujo: 'Kujo', dew: 'Dewdrop', dew_cc: 'Dewdrop C' }};
-const ALL = ['c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'kujo', 'dew', 'dew_cc'];
+const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', kujo: '#f59e0b', k1: '#38bdf8', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
+const LABELS = {{ c: 'C (Clang)', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', kujo: 'Kujo', k1: 'k1', dew: 'Dewdrop', dew_cc: 'Dewdrop C' }};
+const ALL = ['c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'kujo', 'k1', 'dew', 'dew_cc'];
 const langs = ALL.filter(l => SUMMARIES.some(s => s.languages.includes(l)));
 document.getElementById('legend').innerHTML = langs.map(l => `<span class="leg-item"><span class="dot" style="background:${{COLORS[l]}}"></span>${{LABELS[l]}}</span>`).join('');
 const maxV = Math.max(2.0, ...SUMMARIES.flatMap(s => langs.map(l => s.vs_c_geomean[l] || 0))) * 1.15;
@@ -259,7 +259,7 @@ bt.innerHTML = `<thead><tr><th>Target</th>${{langs.map(l => `<th>${{LABELS[l]}}<
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Orchestrate Dewdrop 10-language algorithmic, native CLI, and ELF64 linker benchmark collection.",
+        description="Orchestrate Dewdrop 11-language algorithmic, native CLI, and ELF64 linker benchmark collection.",
     )
     parser.add_argument("--x86", dest="run_x86", action="store_true", default=True, help="Run local x86-64 Linux benchmarks (default: enabled)")
     parser.add_argument("--no-x86", dest="run_x86", action="store_false", help="Skip local x86-64 Linux benchmarks")

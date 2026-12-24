@@ -1,0 +1,1043 @@
+// Suite 03: Parsing, SIMD JSON, Text & Codecs
+// Benchmarks: json_parse, csv_parse, base64, lz_compress, expr_eval
+
+// Helper: append string / decimal integer to byte buffer
+fn buf_push_str(dst: ptr, pos: *size, s: string) {
+  let n = s.len()
+  mem/copy(dst = dst.add-bytes(pos.*), src = s.data-ptr(), count = n)
+  pos.* = pos.* + n
+}
+
+fn buf_push_int(dst: ptr, pos: *size, val: size) {
+  let tmp: array[u8, 32] = uninit
+  let k: size = 0
+  let v = val
+  if v == 0 {
+    dst.ref-at[u8](pos.*).* = 48
+    pos.* = pos.* + 1
+    return
+  }
+  while v > 0 {
+    tmp.[k] = (48 + (v % 10)).low[u8]
+    v = v / 10
+    k = k + 1
+  }
+  while k > 0 {
+    k = k - 1
+    dst.ref-at[u8](pos.*).* = tmp.[k]
+    pos.* = pos.* + 1
+  }
+}
+
+fn buf_push_int_pad(dst: ptr, pos: *size, val: size, width: size) {
+  let tmp: array[u8, 16] = uninit
+  let v = val
+  let i = width
+  while i > 0 {
+    i = i - 1
+    tmp.[i] = (48 + (v % 10)).low[u8]
+    v = v / 10
+  }
+  let j: size = 0
+  while j < width {
+    dst.ref-at[u8](pos.*).* = tmp.[j]
+    pos.* = pos.* + 1
+    j = j + 1
+  }
+}
+
+// ============================================================================
+// 1. JSON Parsing (Idiomatic Scanner vs AVX2 SIMD Structural Indexer)
+// ============================================================================
+let(mutable) g_json_buf: buffer[u8] = .0
+let(mutable) g_json_len: size = 0
+
+fn build_json_dataset() {
+  let cap: size = 256 * 1024
+  g_json_buf = buffer/allocate-in[u8, heap](heap, cap)
+  let p = g_json_buf.data-ptr()
+  let pos: size = 0
+  p.ref-at[u8](pos).* = '['.as-u8(); pos = pos + 1
+  let i: size = 0
+  while i < 1000 {
+    if i > 0 { p.ref-at[u8](pos).* = ','.as-u8(); pos = pos + 1 }
+    buf_push_str(p, pos.&, "{\"id\":")
+    buf_push_int(p, pos.&, i * 17 + 3)
+    buf_push_str(p, pos.&, ",\"name\":\"user_")
+    buf_push_int(p, pos.&, i)
+    buf_push_str(p, pos.&, "_\\\"ok\\\"\",\"active\":")
+    buf_push_str(p, pos.&, if (i & 1) == 0 { "true" } else { "false" })
+    buf_push_str(p, pos.&, ",\"score\":")
+    buf_push_int(p, pos.&, i % 100)
+    p.ref-at[u8](pos).* = '.'.as-u8(); pos = pos + 1
+    buf_push_int(p, pos.&, i % 10)
+    buf_push_str(p, pos.&, ",\"tags\":[")
+    buf_push_int(p, pos.&, i)
+    p.ref-at[u8](pos).* = ','.as-u8(); pos = pos + 1
+    buf_push_int(p, pos.&, i + 1)
+    p.ref-at[u8](pos).* = ','.as-u8(); pos = pos + 1
+    buf_push_int(p, pos.&, i + 2)
+    buf_push_str(p, pos.&, "],\"meta\":{\"k\":")
+    buf_push_int(p, pos.&, i % 7)
+    buf_push_str(p, pos.&, ",\"nil\":null}}")
+    i = i + 1
+  }
+  p.ref-at[u8](pos).* = ']'.as-u8(); pos = pos + 1
+  mem/set(dst = p.add-bytes(pos), value = 0, count = 64)
+  g_json_len = pos
+}
+
+fn(inline) json_tok_hash(chk: u64, kind: u32, start: u32, end: u32): u64 {
+  chk * 1315423911u64 + kind.as[u64] * 1000003u64 + start.as[u64] * 31u64 + end.as[u64]
+}
+
+fn bench_json_idiomatic(): u64 {
+  let buf = g_json_buf.data-ptr()
+  let n = bench_black_box_u64(g_json_len.u()).i()
+  let chk: u64 = 0
+  let i: size = 0
+  while i < n {
+    let c = buf.ref-at[u8](i).*
+    if c == 32 or c == 9 or c == 10 or c == 13 or c == 58 or c == 44 {
+      i = i + 1
+      continue
+    }
+    let start = i.low[u32]
+    let kind: u32 = 0
+    if c == 123 { kind = 1; i = i + 1 }
+    else if c == 125 { kind = 2; i = i + 1 }
+    else if c == 91 { kind = 3; i = i + 1 }
+    else if c == 93 { kind = 4; i = i + 1 }
+    else if c == 34 {
+      kind = 5
+      i = i + 1
+      while i < n {
+        let sc = buf.ref-at[u8](i).*
+        if sc == 92 { i = i + 2; continue }
+        i = i + 1
+        if sc == 34 { break }
+      }
+    } else if c == 45 or (c >= 48 and c <= 57) {
+      kind = 6
+      i = i + 1
+      while i < n {
+        let nc = buf.ref-at[u8](i).*
+        if (nc >= 48 and nc <= 57) or nc == 46 or nc == 101 or nc == 69 or nc == 43 or nc == 45 {
+          i = i + 1
+        } else {
+          break
+        }
+      }
+    } else if c == 116 { kind = 7; i = i + 4 }
+    else if c == 102 { kind = 8; i = i + 5 }
+    else if c == 110 { kind = 9; i = i + 4 }
+    else { i = i + 1; continue }
+    chk = json_tok_hash(chk, kind, start, i.low[u32])
+  }
+  chk
+}
+
+fn bench_json_optimized(): u64 {
+  let buf = g_json_buf.data-ptr()
+  let n = bench_black_box_u64(g_json_len.u()).i()
+  let chk: u64 = 0
+
+  let v_quote = vector/splat[u8, 32](34u8)
+  let v_bs    = vector/splat[u8, 32](92u8)
+  let v_lbr   = vector/splat[u8, 32](123u8)
+  let v_rbr   = vector/splat[u8, 32](125u8)
+  let v_lsq   = vector/splat[u8, 32](91u8)
+  let v_rsq   = vector/splat[u8, 32](93u8)
+  let v_col   = vector/splat[u8, 32](58u8)
+  let v_com   = vector/splat[u8, 32](44u8)
+  let v_sp1   = vector/splat[u8, 32](33u8)
+
+  let prev_escaped: u32 = 0
+  let prev_in_str: u32 = 0
+  let prev_scalar_bit: u32 = 0
+  let pending_str: u32 = 0
+  let pending_num: u32 = 0
+  let tok_start: u32 = 0
+
+  let base: size = 0
+  while base < n {
+    let chunk = vector/load-unchecked[u8, 32](buf.add-bytes(base))
+    let valid_mask: u32 = if base + 32 <= n { 0xFFFFFFFFu32 } else { (1u32 << (n - base)) - 1u32 }
+
+    let quotes = chunk.eq-lanes(v_quote).to-mask().low[u32] & valid_mask
+    let bs = chunk.eq-lanes(v_bs).to-mask().low[u32] & valid_mask
+
+    let escaped: u32 = 0
+    if (bs | prev_escaped) != 0 {
+      let starts = bs & (bs << 1).bit-not()
+      if prev_escaped != 0 { starts = starts & (1u32).bit-not() }
+      let odd_mask: u32 = 0x55555555u32
+      let even_starts = starts & odd_mask
+      let odd_starts = starts & odd_mask.bit-not()
+      let even_end = (even_starts + bs) & bs.bit-not()
+      let odd_end = (odd_starts + bs) & bs.bit-not()
+      let odd_run_ends = (even_end & odd_mask.bit-not()) | (odd_end & odd_mask)
+      escaped = odd_run_ends | prev_escaped
+      prev_escaped = if (bs & 0x80000000u32) != 0 and (escaped & 0x80000000u32) == 0 { 1u32 } else { 0u32 }
+    }
+    let unescaped_quotes = quotes & escaped.bit-not()
+
+    let str_mask = unescaped_quotes
+    str_mask = str_mask ^ (str_mask << 1)
+    str_mask = str_mask ^ (str_mask << 2)
+    str_mask = str_mask ^ (str_mask << 4)
+    str_mask = str_mask ^ (str_mask << 8)
+    str_mask = str_mask ^ (str_mask << 16)
+    str_mask = str_mask ^ prev_in_str
+    prev_in_str = (str_mask.i() >> 31).u()
+
+    let outside = str_mask.bit-not()
+    let open_quotes = unescaped_quotes & str_mask
+    let close_quotes = unescaped_quotes & outside
+
+    let s_mask = (chunk.eq-lanes(v_lbr) | chunk.eq-lanes(v_rbr))
+               | (chunk.eq-lanes(v_lsq) | chunk.eq-lanes(v_rsq))
+    let d_mask = (chunk.eq-lanes(v_col) | chunk.eq-lanes(v_com))
+               | vector/lt-lanes[u8, 32](chunk, v_sp1)
+
+    let structs = s_mask.to-mask().low[u32] & outside & valid_mask
+    let delims = d_mask.to-mask().low[u32] & outside & valid_mask
+
+    let scalar_bytes = outside & (structs | delims | unescaped_quotes).bit-not() & valid_mask
+    let non_scalar = scalar_bytes.bit-not()
+    let scalar_starts = scalar_bytes & ((scalar_bytes << 1) | prev_scalar_bit).bit-not()
+    prev_scalar_bit = (scalar_bytes >> 31) & 1u32
+
+    if pending_str != 0 {
+      if close_quotes != 0 {
+        let eb = close_quotes.trailing-zeros().low[u32]
+        chk = json_tok_hash(chk, 5u32, tok_start, base.low[u32] + eb + 1u32)
+        pending_str = 0
+      }
+    } else if pending_num != 0 {
+      if non_scalar != 0 {
+        let eb = non_scalar.trailing-zeros().low[u32]
+        chk = json_tok_hash(chk, 6u32, tok_start, base.low[u32] + eb)
+        pending_num = 0
+      }
+    }
+
+    let tokens = (open_quotes | structs | scalar_starts) & valid_mask
+    while tokens != 0 {
+      let bit = tokens.trailing-zeros().low[u32]
+      let bm = 1u32 << bit.as-size()
+      tokens = tokens & (tokens - 1u32)
+      let pos = base.low[u32] + bit
+      let ch = buf.ref-at[u8](pos.as-size()).*
+      if ch == 34 {
+        let cq = close_quotes & (0u32 - bm)
+        if cq != 0 {
+          chk = json_tok_hash(chk, 5u32, pos, base.low[u32] + cq.trailing-zeros().low[u32] + 1u32)
+        } else {
+          tok_start = pos
+          pending_str = 1
+        }
+      } else if (ch - 48u8) <= 9u8 or ch == 45 {
+        let nsc = non_scalar & (0u32 - bm)
+        if nsc != 0 {
+          chk = json_tok_hash(chk, 6u32, pos, base.low[u32] + nsc.trailing-zeros().low[u32])
+        } else {
+          tok_start = pos
+          pending_num = 1
+        }
+      } else if ch == 123 { chk = json_tok_hash(chk, 1u32, pos, pos + 1u32) }
+      else if ch == 125 { chk = json_tok_hash(chk, 2u32, pos, pos + 1u32) }
+      else if ch == 91 { chk = json_tok_hash(chk, 3u32, pos, pos + 1u32) }
+      else if ch == 93 { chk = json_tok_hash(chk, 4u32, pos, pos + 1u32) }
+      else if ch == 116 { chk = json_tok_hash(chk, 7u32, pos, pos + 4u32) }
+      else if ch == 102 { chk = json_tok_hash(chk, 8u32, pos, pos + 5u32) }
+      else if ch == 110 { chk = json_tok_hash(chk, 9u32, pos, pos + 4u32) }
+    }
+    base = base + 32
+  }
+  if pending_num != 0 {
+    chk = json_tok_hash(chk, 6u32, tok_start, n.low[u32])
+  }
+  chk
+}
+
+// ============================================================================
+// 2. CSV Parsing & Aggregation (20,000 rows x 6 columns)
+// ============================================================================
+let(mutable) g_csv_buf: buffer[u8] = .0
+let(mutable) g_csv_len: size = 0
+
+fn build_csv_dataset() {
+  let cap: size = 1536 * 1024
+  g_csv_buf = buffer/allocate-in[u8, heap](heap, cap)
+  let p = g_csv_buf.data-ptr()
+  let pos: size = 0
+  let i: size = 0
+  while i < 20000 {
+    buf_push_int(p, pos.&, i + 1)
+    p.ref-at[u8](pos).* = 44; pos = pos + 1
+    buf_push_int(p, pos.&, 1000 + (i % 900))
+    buf_push_str(p, pos.&, ",\"item_")
+    buf_push_int(p, pos.&, i)
+    buf_push_str(p, pos.&, ", tag_")
+    buf_push_int(p, pos.&, i % 13)
+    buf_push_str(p, pos.&, "\",")
+    buf_push_int(p, pos.&, i * 7 + 1)
+    p.ref-at[u8](pos).* = 44; pos = pos + 1
+    buf_push_int(p, pos.&, i * 13 + 2)
+    p.ref-at[u8](pos).* = 44; pos = pos + 1
+    buf_push_int(p, pos.&, i * 29 + 3)
+    p.ref-at[u8](pos).* = 10; pos = pos + 1
+    i = i + 1
+  }
+  mem/set(dst = p.add-bytes(pos), value = 0, count = 64)
+  g_csv_len = pos
+}
+
+fn bench_csv_idiomatic(): u64 {
+  let buf = g_csv_buf.data-ptr()
+  let n = bench_black_box_u64(g_csv_len.u()).i()
+  let sum: u64 = 0
+  let i: size = 0
+  while i < n {
+    if buf.ref-at[u8](i).* == 34 {
+      i = i + 1
+      let start = i
+      while i < n and buf.ref-at[u8](i).* != 34 { i = i + 1 }
+      sum = sum + (i - start).u()
+      if i < n { i = i + 1 }
+      if i < n and (buf.ref-at[u8](i).* == 44 or buf.ref-at[u8](i).* == 10) {
+        i = i + 1
+      }
+    } else {
+      let val: u64 = 0
+      while i < n and buf.ref-at[u8](i).* != 44 and buf.ref-at[u8](i).* != 10 {
+        val = val * 10 + (buf.ref-at[u8](i).* - 48u8).as[u64]
+        i = i + 1
+      }
+      sum = sum + val
+      if i < n { i = i + 1 }
+    }
+  }
+  sum
+}
+
+fn(inline) csv_eight_digits(word: u64): u64 {
+  let digits = word & 0x0f0f0f0f0f0f0f0fu64
+  let pairs = ((digits * 2561u64) >> 8) & 0x00ff00ff00ff00ffu64
+  let quads = ((pairs * 6553601u64) >> 16) & 0x0000ffff0000ffffu64
+  (quads * 42949672960001u64) >> 32
+}
+
+fn bench_csv_optimized(): u64 {
+  let buf = g_csv_buf.data-ptr()
+  let n = bench_black_box_u64(g_csv_len.u()).i()
+  let sum: u64 = 0
+  let v_quote = vector/splat[u8, 32](34u8)
+  let v_comma = vector/splat[u8, 32](44u8)
+  let v_nl    = vector/splat[u8, 32](10u8)
+
+  let i: size = 0
+  while i < n {
+    let c0 = vector/load-unchecked[u8, 32](buf.add-bytes(i))
+    let qm0 = c0.eq-lanes(v_quote).to-mask().low[u32]
+    let cm0 = c0.eq-lanes(v_comma).to-mask().low[u32]
+    let nm0 = c0.eq-lanes(v_nl).to-mask().low[u32]
+    if qm0 != 0 and cm0 != 0 {
+      let p0 = cm0.trailing-zeros()
+      let cm1 = cm0 & (cm0 - 1u32)
+      let q0 = qm0.trailing-zeros()
+      let qm1 = qm0 & (qm0 - 1u32)
+      if p0 > 0 and p0 <= 8 and cm1 != 0 and qm1 != 0 {
+        let p1 = cm1.trailing-zeros()
+        if q0 == p1 + 1 and (nm0 == 0 or nm0.trailing-zeros() > q0) {
+          let d1 = p1 - p0 - 1
+          let q1 = qm1.trailing-zeros()
+          if d1 > 0 and d1 <= 8 {
+            let w0 = ptr/read-unaligned[u64](buf.add-bytes(i))
+            let w1 = ptr/read-unaligned[u64](buf.add-bytes(i + p0 + 1))
+            let v0 = csv_eight_digits(w0 << ((8 - p0) << 3))
+            let v1 = csv_eight_digits(w1 << ((8 - d1) << 3))
+            let slen = (q1 - q0 - 1).u()
+            let rest = i + q1 + 2
+            let c1 = vector/load-unchecked[u8, 32](buf.add-bytes(rest))
+            let sep = (c1.eq-lanes(v_comma) | c1.eq-lanes(v_nl)).to-mask().low[u32]
+            let sep1 = sep & (sep - 1u32)
+            let sep2 = sep1 & (sep1 - 1u32)
+            if sep != 0 and sep1 != 0 and sep2 != 0 {
+              let r0 = sep.trailing-zeros()
+              let r1 = sep1.trailing-zeros()
+              let r2 = sep2.trailing-zeros()
+              let d4 = r1 - r0 - 1
+              let d5 = r2 - r1 - 1
+              if r0 > 0 and r0 <= 8 and d4 > 0 and d4 <= 8 and d5 > 0 and d5 <= 8 {
+                let w3 = ptr/read-unaligned[u64](buf.add-bytes(rest))
+                let w4 = ptr/read-unaligned[u64](buf.add-bytes(rest + r0 + 1))
+                let w5 = ptr/read-unaligned[u64](buf.add-bytes(rest + r1 + 1))
+                let v3 = csv_eight_digits(w3 << ((8 - r0) << 3))
+                let v4 = csv_eight_digits(w4 << ((8 - d4) << 3))
+                let v5 = csv_eight_digits(w5 << ((8 - d5) << 3))
+                sum = sum + v0 + v1 + slen + v3 + v4 + v5
+                i = rest + r2 + 1
+                continue
+              }
+            }
+          }
+        }
+      }
+    }
+    if buf.ref-at[u8](i).* == 34 {
+      i = i + 1
+      let start = i
+      while i < n and buf.ref-at[u8](i).* != 34 { i = i + 1 }
+      sum = sum + (i - start).u()
+      if i < n { i = i + 1 }
+    } else {
+      let val: u64 = 0
+      while i < n {
+        let d = buf.ref-at[u8](i).* - 48u8
+        if d > 9u8 { break }
+        val = val * 10 + d.as[u64]
+        i = i + 1
+      }
+      sum = sum + val
+    }
+    if i < n { i = i + 1 }
+  }
+  sum
+}
+
+// ============================================================================
+// 3. Base64 Encode + Decode Roundtrip (128 KiB)
+// ============================================================================
+let B64_LEN: size = 131072
+let B64_ENC_STR: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+let(mutable) g_b64_src: buffer[u8] = .0
+let(mutable) g_b64_enc: buffer[u8] = .0
+let(mutable) g_b64_dec: buffer[u8] = .0
+let(mutable) g_b64_dec_tbl: array[u8, 256] = .0
+let(mutable) g_b64_enc12: buffer[u32] = .0
+let(mutable) g_b64_dec4: buffer[u32] = .0
+
+fn b64_init() {
+  g_b64_src = buffer/allocate-in[u8, heap](heap, B64_LEN + 32)
+  g_b64_enc = buffer/allocate-in[u8, heap](heap, (B64_LEN / 3 + 2) * 4 + 32)
+  g_b64_dec = buffer/allocate-in[u8, heap](heap, B64_LEN + 32)
+  g_b64_enc12 = buffer/allocate-in[u32, heap](heap, 4096)
+  g_b64_dec4 = buffer/allocate-in[u32, heap](heap, 1024)
+  let src = g_b64_src.data-ptr()
+  let i: size = 0
+  while i < B64_LEN {
+    src.ref-at[u8](i).* = (((i * 131 + 17) ^ (i >> 4)) & 255).low[u8]
+    i = i + 1
+  }
+  let enc_p = B64_ENC_STR.data-ptr()
+  i = 0
+  while i < 64 {
+    g_b64_dec_tbl.[enc_p.ref-at[u8](i).*.as-size()] = i.low[u8]
+    i = i + 1
+  }
+  let e12 = g_b64_enc12.data-ptr()
+  i = 0
+  while i < 4096 {
+    let c0 = enc_p.ref-at[u8](i >> 6).*.as[u32]
+    let c1 = enc_p.ref-at[u8](i & 63).*.as[u32]
+    e12.ref-at[u32](i).* = c0 | (c1 << 8)
+    i = i + 1
+  }
+  let d4 = g_b64_dec4.data-ptr()
+  i = 0
+  while i < 256 {
+    let v = g_b64_dec_tbl.[i].as[u32]
+    d4.ref-at[u32](i).*       = v << 2
+    d4.ref-at[u32](256 + i).* = (v >> 4) | ((v & 15u32) << 12)
+    d4.ref-at[u32](512 + i).* = ((v >> 2) << 8) | ((v & 3u32) << 22)
+    d4.ref-at[u32](768 + i).* = v << 16
+    i = i + 1
+  }
+}
+
+fn fnv_bytes(b: ptr, n: size): u64 {
+  let h: u64 = 14695981039346656037u64
+  let i: size = 0
+  while i < n {
+    h = (h ^ b.ref-at[u8](i).*.as[u64]) * 1099511628211u64
+    i = i + 1
+  }
+  h
+}
+
+fn bench_base64_idiomatic(): u64 {
+  let n = bench_black_box_u64(B64_LEN.u()).i()
+  let src = g_b64_src.data-ptr()
+  let enc = g_b64_enc.data-ptr()
+  let dec = g_b64_dec.data-ptr()
+  let enc_tbl = B64_ENC_STR.data-ptr()
+  let j: size = 0
+  let i: size = 0
+  while i + 3 <= n {
+    let v = (src.ref-at[u8](i).*.as[u32] << 16) | (src.ref-at[u8](i + 1).*.as[u32] << 8) | src.ref-at[u8](i + 2).*.as[u32]
+    enc.ref-at[u8](j).*     = enc_tbl.ref-at[u8](((v >> 18) & 63u32).as-size()).*
+    enc.ref-at[u8](j + 1).* = enc_tbl.ref-at[u8](((v >> 12) & 63u32).as-size()).*
+    enc.ref-at[u8](j + 2).* = enc_tbl.ref-at[u8](((v >> 6) & 63u32).as-size()).*
+    enc.ref-at[u8](j + 3).* = enc_tbl.ref-at[u8]((v & 63u32).as-size()).*
+    j = j + 4
+    i = i + 3
+  }
+  if i < n {
+    let b0 = src.ref-at[u8](i).*.as[u32]
+    let b1 = if i + 1 < n { src.ref-at[u8](i + 1).*.as[u32] } else { 0u32 }
+    enc.ref-at[u8](j).*     = enc_tbl.ref-at[u8]((b0 >> 2).as-size()).*
+    enc.ref-at[u8](j + 1).* = enc_tbl.ref-at[u8]((((b0 & 3u32) << 4) | (b1 >> 4)).as-size()).*
+    enc.ref-at[u8](j + 2).* = if i + 1 < n { enc_tbl.ref-at[u8](((b1 & 15u32) << 2).as-size()).* } else { 61u8 }
+    enc.ref-at[u8](j + 3).* = 61u8
+    j = j + 4
+  }
+  let enc_len = j
+  let d: size = 0
+  let k: size = 0
+  while k < enc_len {
+    let a = g_b64_dec_tbl.[enc.ref-at[u8](k).*.as-size()].as[u32]
+    let b = g_b64_dec_tbl.[enc.ref-at[u8](k + 1).*.as-size()].as[u32]
+    let c2 = enc.ref-at[u8](k + 2).*
+    let c3 = enc.ref-at[u8](k + 3).*
+    let c = if c2 == 61 { 0u32 } else { g_b64_dec_tbl.[c2.as-size()].as[u32] }
+    let e = if c3 == 61 { 0u32 } else { g_b64_dec_tbl.[c3.as-size()].as[u32] }
+    dec.ref-at[u8](d).* = ((a << 2) | (b >> 4)).low[u8]; d = d + 1
+    if c2 != 61 { dec.ref-at[u8](d).* = (((b & 15u32) << 4) | (c >> 2)).low[u8]; d = d + 1 }
+    if c3 != 61 { dec.ref-at[u8](d).* = (((c & 3u32) << 6) | e).low[u8]; d = d + 1 }
+    k = k + 4
+  }
+  fnv_bytes(dec, d) ^ enc_len.u()
+}
+
+fn bench_base64_optimized(): u64 {
+  let n = bench_black_box_u64(B64_LEN.u()).i()
+  let s = g_b64_src.data-ptr()
+  let o = g_b64_enc.data-ptr()
+  let dst = g_b64_dec.data-ptr()
+  let e12 = g_b64_enc12.data-ptr()
+  let d4 = g_b64_dec4.data-ptr()
+
+  let full_blocks = n / 24
+  let i: size = 0
+  let j: size = 0
+  let b: size = 0
+  while b < full_blocks {
+    let w0 = ptr/read-unaligned[u64](s.add-bytes(i))
+    let w1 = ptr/read-unaligned[u64](s.add-bytes(i + 8))
+    let w2 = ptr/read-unaligned[u64](s.add-bytes(i + 16))
+
+    let a0 = w0.low[u32]
+    let t0 = ((a0 & 255u32) << 16) | (a0 & 65280u32) | ((a0 >> 16) & 255u32)
+    let e0 = e12.ref-at[u32](((t0 >> 12) & 4095u32).as-size()).* | (e12.ref-at[u32]((t0 & 4095u32).as-size()).* << 16)
+    let a1 = (w0 >> 24).low[u32]
+    let t1 = ((a1 & 255u32) << 16) | (a1 & 65280u32) | ((a1 >> 16) & 255u32)
+    let e1 = e12.ref-at[u32](((t1 >> 12) & 4095u32).as-size()).* | (e12.ref-at[u32]((t1 & 4095u32).as-size()).* << 16)
+    ptr/write-unaligned[u64](o.add-bytes(j), e0.as[u64] | (e1.as[u64] << 32))
+
+    let a2 = ((w0 >> 48) | (w1 << 16)).low[u32]
+    let t2 = ((a2 & 255u32) << 16) | (a2 & 65280u32) | ((a2 >> 16) & 255u32)
+    let e2 = e12.ref-at[u32](((t2 >> 12) & 4095u32).as-size()).* | (e12.ref-at[u32]((t2 & 4095u32).as-size()).* << 16)
+    let a3 = (w1 >> 8).low[u32]
+    let t3 = ((a3 & 255u32) << 16) | (a3 & 65280u32) | ((a3 >> 16) & 255u32)
+    let e3 = e12.ref-at[u32](((t3 >> 12) & 4095u32).as-size()).* | (e12.ref-at[u32]((t3 & 4095u32).as-size()).* << 16)
+    ptr/write-unaligned[u64](o.add-bytes(j + 8), e2.as[u64] | (e3.as[u64] << 32))
+
+    let a4 = (w1 >> 32).low[u32]
+    let t4 = ((a4 & 255u32) << 16) | (a4 & 65280u32) | ((a4 >> 16) & 255u32)
+    let e4 = e12.ref-at[u32](((t4 >> 12) & 4095u32).as-size()).* | (e12.ref-at[u32]((t4 & 4095u32).as-size()).* << 16)
+    let a5 = ((w1 >> 56) | (w2 << 8)).low[u32]
+    let t5 = ((a5 & 255u32) << 16) | (a5 & 65280u32) | ((a5 >> 16) & 255u32)
+    let e5 = e12.ref-at[u32](((t5 >> 12) & 4095u32).as-size()).* | (e12.ref-at[u32]((t5 & 4095u32).as-size()).* << 16)
+    ptr/write-unaligned[u64](o.add-bytes(j + 16), e4.as[u64] | (e5.as[u64] << 32))
+
+    let a6 = (w2 >> 16).low[u32]
+    let t6 = ((a6 & 255u32) << 16) | (a6 & 65280u32) | ((a6 >> 16) & 255u32)
+    let e6 = e12.ref-at[u32](((t6 >> 12) & 4095u32).as-size()).* | (e12.ref-at[u32]((t6 & 4095u32).as-size()).* << 16)
+    let a7 = (w2 >> 40).low[u32]
+    let t7 = ((a7 & 255u32) << 16) | (a7 & 65280u32) | ((a7 >> 16) & 255u32)
+    let e7 = e12.ref-at[u32](((t7 >> 12) & 4095u32).as-size()).* | (e12.ref-at[u32]((t7 & 4095u32).as-size()).* << 16)
+    ptr/write-unaligned[u64](o.add-bytes(j + 24), e6.as[u64] | (e7.as[u64] << 32))
+
+    i = i + 24; j = j + 32; b = b + 1
+  }
+  while i + 3 <= n {
+    let r = ptr/read-unaligned[u32](s.add-bytes(i))
+    let v = ((r & 255u32) << 16) | (r & 65280u32) | ((r >> 16) & 255u32)
+    let e = e12.ref-at[u32](((v >> 12) & 4095u32).as-size()).* | (e12.ref-at[u32]((v & 4095u32).as-size()).* << 16)
+    ptr/write-unaligned[u32](o.add-bytes(j), e)
+    i = i + 3; j = j + 4
+  }
+  if i < n {
+    let b0 = s.ref-at[u8](i).*.as[u32]
+    let b1 = if i + 1 < n { s.ref-at[u8](i + 1).*.as[u32] } else { 0u32 }
+    let lo0 = e12.ref-at[u32]((((b0 << 4) | (b1 >> 4)) & 4095u32).as-size()).*
+    let c2 = if i + 1 < n { e12.ref-at[u32](((b1 & 15u32) << 2).as-size()).* >> 8 } else { 61u32 }
+    let e = lo0 | (c2 << 16) | (61u32 << 24)
+    ptr/write-unaligned[u32](o.add-bytes(j), e)
+    j = j + 4
+  }
+  let enc_len = j
+  let body = if enc_len >= 4 { enc_len - 4 } else { 0 }
+  let dec_blocks = body >> 5
+  let d: size = 0
+  let k: size = 0
+  b = 0
+  while b < dec_blocks {
+    let ew0 = ptr/read-unaligned[u64](o.add-bytes(k))
+    let ew1 = ptr/read-unaligned[u64](o.add-bytes(k + 8))
+    let ew2 = ptr/read-unaligned[u64](o.add-bytes(k + 16))
+    let ew3 = ptr/read-unaligned[u64](o.add-bytes(k + 24))
+    let q0 = ew0.low[u32]; let q1 = (ew0 >> 32).low[u32]
+    let q2 = ew1.low[u32]; let q3 = (ew1 >> 32).low[u32]
+    let q4 = ew2.low[u32]; let q5 = (ew2 >> 32).low[u32]
+    let q6 = ew3.low[u32]; let q7 = (ew3 >> 32).low[u32]
+    let dec0 = d4.ref-at[u32]((q0 & 255u32).as-size()).* | d4.ref-at[u32](256 + ((q0 >> 8) & 255u32).as-size()).* | d4.ref-at[u32](512 + ((q0 >> 16) & 255u32).as-size()).* | d4.ref-at[u32](768 + (q0 >> 24).as-size()).*
+    let dec1 = d4.ref-at[u32]((q1 & 255u32).as-size()).* | d4.ref-at[u32](256 + ((q1 >> 8) & 255u32).as-size()).* | d4.ref-at[u32](512 + ((q1 >> 16) & 255u32).as-size()).* | d4.ref-at[u32](768 + (q1 >> 24).as-size()).*
+    let dec2 = d4.ref-at[u32]((q2 & 255u32).as-size()).* | d4.ref-at[u32](256 + ((q2 >> 8) & 255u32).as-size()).* | d4.ref-at[u32](512 + ((q2 >> 16) & 255u32).as-size()).* | d4.ref-at[u32](768 + (q2 >> 24).as-size()).*
+    let dw0 = (dec0 | (dec1 << 24)).as[u64] | (((dec1 >> 8) | (dec2 << 16)).as[u64] << 32)
+    ptr/write-unaligned[u64](dst.add-bytes(d), dw0)
+    let dec3 = d4.ref-at[u32]((q3 & 255u32).as-size()).* | d4.ref-at[u32](256 + ((q3 >> 8) & 255u32).as-size()).* | d4.ref-at[u32](512 + ((q3 >> 16) & 255u32).as-size()).* | d4.ref-at[u32](768 + (q3 >> 24).as-size()).*
+    let dec4 = d4.ref-at[u32]((q4 & 255u32).as-size()).* | d4.ref-at[u32](256 + ((q4 >> 8) & 255u32).as-size()).* | d4.ref-at[u32](512 + ((q4 >> 16) & 255u32).as-size()).* | d4.ref-at[u32](768 + (q4 >> 24).as-size()).*
+    let dec5 = d4.ref-at[u32]((q5 & 255u32).as-size()).* | d4.ref-at[u32](256 + ((q5 >> 8) & 255u32).as-size()).* | d4.ref-at[u32](512 + ((q5 >> 16) & 255u32).as-size()).* | d4.ref-at[u32](768 + (q5 >> 24).as-size()).*
+    let dw1 = ((dec2 >> 16) | (dec3 << 8)).as[u64] | ((dec4 | (dec5 << 24)).as[u64] << 32)
+    ptr/write-unaligned[u64](dst.add-bytes(d + 8), dw1)
+    let dec6 = d4.ref-at[u32]((q6 & 255u32).as-size()).* | d4.ref-at[u32](256 + ((q6 >> 8) & 255u32).as-size()).* | d4.ref-at[u32](512 + ((q6 >> 16) & 255u32).as-size()).* | d4.ref-at[u32](768 + (q6 >> 24).as-size()).*
+    let dec7 = d4.ref-at[u32]((q7 & 255u32).as-size()).* | d4.ref-at[u32](256 + ((q7 >> 8) & 255u32).as-size()).* | d4.ref-at[u32](512 + ((q7 >> 16) & 255u32).as-size()).* | d4.ref-at[u32](768 + (q7 >> 24).as-size()).*
+    let dw2 = ((dec5 >> 8) | (dec6 << 16)).as[u64] | (((dec6 >> 16) | (dec7 << 8)).as[u64] << 32)
+    ptr/write-unaligned[u64](dst.add-bytes(d + 16), dw2)
+    k = k + 32; d = d + 24; b = b + 1
+  }
+  while k < enc_len {
+    let q = ptr/read-unaligned[u32](o.add-bytes(k))
+    let c2 = (q >> 16) & 255u32
+    let c3 = q >> 24
+    let out3 = d4.ref-at[u32]((q & 255u32).as-size()).* | d4.ref-at[u32](256 + ((q >> 8) & 255u32).as-size()).* | d4.ref-at[u32](512 + c2.as-size()).* | d4.ref-at[u32](768 + c3.as-size()).*
+    ptr/write-unaligned[u32](dst.add-bytes(d), out3)
+    d = d + 1
+    if c2 != 61u32 { d = d + 1 }
+    if c3 != 61u32 { d = d + 1 }
+    k = k + 4
+  }
+  fnv_bytes(dst, d) ^ enc_len.u()
+}
+
+// ============================================================================
+// 4. LZ77-style Hash Compression + Decompression (128 KiB structured text)
+// ============================================================================
+let LZ_LEN: size = 131072
+let(mutable) g_lz_src: buffer[u8] = .0
+let(mutable) g_lz_cmp: buffer[u8] = .0
+let(mutable) g_lz_dec: buffer[u8] = .0
+
+fn lz_init() {
+  g_lz_src = buffer/allocate-in[u8, heap](heap, LZ_LEN + 32)
+  g_lz_cmp = buffer/allocate-in[u8, heap](heap, LZ_LEN * 2 + 32)
+  g_lz_dec = buffer/allocate-in[u8, heap](heap, LZ_LEN + 32)
+  let p = g_lz_src.data-ptr()
+  let line: array[u8, 128] = uninit
+  let lp = line.&.as[ptr]
+  let pos: size = 0
+  let id: size = 0
+  while pos < LZ_LEN {
+    let lpos: size = 0
+    buf_push_str(lp, lpos.&, "2026-12-03 INFO worker=")
+    buf_push_int_pad(lp, lpos.&, id % 16, 2)
+    buf_push_str(lp, lpos.&, " status=ok latency=")
+    buf_push_int_pad(lp, lpos.&, (id * 37) % 250, 3)
+    buf_push_str(lp, lpos.&, "ms req=")
+    buf_push_int_pad(lp, lpos.&, id % 1000, 4)
+    lp.ref-at[u8](lpos).* = 10; lpos = lpos + 1
+    let k: size = 0
+    while k < lpos and pos < LZ_LEN {
+      p.ref-at[u8](pos).* = lp.ref-at[u8](k).*
+      pos = pos + 1
+      k = k + 1
+    }
+    id = id + 1
+  }
+}
+
+fn(inline) lz_hash4(p: ptr): size {
+  let v = p.ref-at[u8](0).*.as[u32] | (p.ref-at[u8](1).*.as[u32] << 8)
+        | (p.ref-at[u8](2).*.as[u32] << 16) | (p.ref-at[u8](3).*.as[u32] << 24)
+  ((v * 2654435761u32) >> 20).as-size()
+}
+
+fn bench_lz_idiomatic(): u64 {
+  let n = bench_black_box_u64(LZ_LEN.u()).i()
+  let src = g_lz_src.data-ptr()
+  let cmp = g_lz_cmp.data-ptr()
+  let dec = g_lz_dec.data-ptr()
+  let htab: array[i32, 4096] = uninit
+  mem/set(dst = htab.&.as[ptr], value = 255, count = 4096 * 4)
+
+  let out: size = 0
+  let i: size = 0
+  let lit_start: size = 0
+  while i + 4 <= n {
+    let h = lz_hash4(src.add-bytes(i))
+    let prev = htab.[h].as-size()
+    htab.[h] = i.low[i32]
+    if prev >= 0 and (i - prev) <= 65535
+       and src.ref-at[u8](prev).* == src.ref-at[u8](i).*
+       and src.ref-at[u8](prev + 1).* == src.ref-at[u8](i + 1).*
+       and src.ref-at[u8](prev + 2).* == src.ref-at[u8](i + 2).*
+       and src.ref-at[u8](prev + 3).* == src.ref-at[u8](i + 3).* {
+      while lit_start < i {
+        let run = i - lit_start
+        if run > 128 { run = 128 }
+        cmp.ref-at[u8](out).* = (run - 1).low[u8]; out = out + 1
+        let k: size = 0
+        while k < run {
+          cmp.ref-at[u8](out).* = src.ref-at[u8](lit_start + k).*
+          out = out + 1
+          k = k + 1
+        }
+        lit_start = lit_start + run
+      }
+      let mlen: size = 4
+      while mlen < 131 and i + mlen < n and src.ref-at[u8](prev + mlen).* == src.ref-at[u8](i + mlen).* {
+        mlen = mlen + 1
+      }
+      let dist = i - prev
+      cmp.ref-at[u8](out).* = (128 + (mlen - 4)).low[u8]; out = out + 1
+      cmp.ref-at[u8](out).* = (dist & 255).low[u8]; out = out + 1
+      cmp.ref-at[u8](out).* = ((dist >> 8) & 255).low[u8]; out = out + 1
+      i = i + mlen
+      lit_start = i
+    } else {
+      i = i + 1
+    }
+  }
+  while lit_start < n {
+    let run = n - lit_start
+    if run > 128 { run = 128 }
+    cmp.ref-at[u8](out).* = (run - 1).low[u8]; out = out + 1
+    let k: size = 0
+    while k < run {
+      cmp.ref-at[u8](out).* = src.ref-at[u8](lit_start + k).*
+      out = out + 1
+      k = k + 1
+    }
+    lit_start = lit_start + run
+  }
+  let d: size = 0
+  let p: size = 0
+  while p < out {
+    let tag = cmp.ref-at[u8](p).*; p = p + 1
+    if tag < 128 {
+      let run = tag.as-size() + 1
+      let k: size = 0
+      while k < run {
+        dec.ref-at[u8](d).* = cmp.ref-at[u8](p).*
+        d = d + 1; p = p + 1; k = k + 1
+      }
+    } else {
+      let mlen = (tag - 128).as-size() + 4
+      let dist = cmp.ref-at[u8](p).*.as-size() | (cmp.ref-at[u8](p + 1).*.as-size() << 8)
+      p = p + 2
+      let msrc = d - dist
+      let k: size = 0
+      while k < mlen {
+        dec.ref-at[u8](d).* = dec.ref-at[u8](msrc + k).*
+        d = d + 1; k = k + 1
+      }
+    }
+  }
+  (out.u() * 1000003u64) ^ fnv_bytes(dec, d)
+}
+
+fn bench_lz_optimized(): u64 {
+  let n = bench_black_box_u64(LZ_LEN.u()).i()
+  let src = g_lz_src.data-ptr()
+  let cmp = g_lz_cmp.data-ptr()
+  let dec = g_lz_dec.data-ptr()
+  let htab: array[i32, 4096] = uninit
+  mem/set(dst = htab.&.as[ptr], value = 255, count = 4096 * 4)
+
+  let out: size = 0
+  let i: size = 0
+  let lit_start: size = 0
+  while i + 4 <= n {
+    let v = ptr/read-unaligned[u32](src.add-bytes(i))
+    let h = ((v * 2654435761u32) >> 20).as-size()
+    let prev = htab.[h].as-size()
+    htab.[h] = i.low[i32]
+    let matched = false
+    if prev >= 0 and (i - prev) <= 65535 {
+      if ptr/read-unaligned[u32](src.add-bytes(prev)) == v {
+        matched = true
+      }
+    }
+    if matched {
+      while lit_start < i {
+        let run = i - lit_start
+        if run > 128 { run = 128 }
+        cmp.ref-at[u8](out).* = (run - 1).low[u8]; out = out + 1
+        mem/copy(dst = cmp.add-bytes(out), src = src.add-bytes(lit_start), count = run)
+        out = out + run
+        lit_start = lit_start + run
+      }
+      let mlen: size = 4
+      let max_len = n - i
+      if max_len > 131 { max_len = 131 }
+      let broke = false
+      while mlen + 8 <= max_len {
+        let a = ptr/read-unaligned[u64](src.add-bytes(prev + mlen))
+        let b = ptr/read-unaligned[u64](src.add-bytes(i + mlen))
+        if a != b {
+          mlen = mlen + ((a ^ b).trailing-zeros() >> 3)
+          broke = true
+          break
+        }
+        mlen = mlen + 8
+      }
+      if not broke {
+        while mlen < max_len and src.ref-at[u8](prev + mlen).* == src.ref-at[u8](i + mlen).* {
+          mlen = mlen + 1
+        }
+      }
+      let dist = i - prev
+      cmp.ref-at[u8](out).* = (128 + (mlen - 4)).low[u8]; out = out + 1
+      cmp.ref-at[u8](out).* = (dist & 255).low[u8]; out = out + 1
+      cmp.ref-at[u8](out).* = ((dist >> 8) & 255).low[u8]; out = out + 1
+      i = i + mlen
+      lit_start = i
+    } else {
+      i = i + 1
+    }
+  }
+  while lit_start < n {
+    let run = n - lit_start
+    if run > 128 { run = 128 }
+    cmp.ref-at[u8](out).* = (run - 1).low[u8]; out = out + 1
+    mem/copy(dst = cmp.add-bytes(out), src = src.add-bytes(lit_start), count = run)
+    out = out + run
+    lit_start = lit_start + run
+  }
+
+  let d: size = 0
+  let p: size = 0
+  while p < out {
+    let tag = cmp.ref-at[u8](p).*; p = p + 1
+    if tag < 128 {
+      let run = tag.as-size() + 1
+      let k: size = 0
+      while k < run {
+        let w = ptr/read-unaligned[u64](cmp.add-bytes(p + k))
+        ptr/write-unaligned[u64](dec.add-bytes(d + k), w)
+        k = k + 8
+      }
+      d = d + run; p = p + run
+    } else {
+      let mlen = (tag - 128).as-size() + 4
+      let dist = ptr/read-unaligned[u16](cmp.add-bytes(p)).as-size()
+      p = p + 2
+      let msrc = d - dist
+      if dist >= 8 {
+        let k: size = 0
+        while k < mlen {
+          let w = ptr/read-unaligned[u64](dec.add-bytes(msrc + k))
+          ptr/write-unaligned[u64](dec.add-bytes(d + k), w)
+          k = k + 8
+        }
+        d = d + mlen
+      } else {
+        let k: size = 0
+        while k < mlen {
+          dec.ref-at[u8](d).* = dec.ref-at[u8](msrc + k).*
+          d = d + 1; k = k + 1
+        }
+      }
+    }
+  }
+  (out.u() * 1000003u64) ^ fnv_bytes(dec, d)
+}
+
+// ============================================================================
+// 5. Arithmetic Expression Parser + Evaluator (5,000 expressions)
+// ============================================================================
+let(mutable) g_expr_buf: buffer[u8] = .0
+let(mutable) g_expr_len: size = 0
+
+fn build_expr_dataset() {
+  let cap: size = 512 * 1024
+  g_expr_buf = buffer/allocate-in[u8, heap](heap, cap)
+  let p = g_expr_buf.data-ptr()
+  let pos: size = 0
+  let i: size = 0
+  while i < 5000 {
+    let a = 10 + (i % 89); let b = 3 + (i % 19); let c = 1 + (i % 47); let d = 2 + (i % 7)
+    let e = 50 + (i % 50); let f = 1 + (i % 29); let g = 2 + (i % 13); let h = 11 + (i % 37)
+    buf_push_str(p, pos.&, "((")
+    buf_push_int(p, pos.&, a)
+    p.ref-at[u8](pos).* = 42; pos = pos + 1
+    buf_push_int(p, pos.&, b)
+    p.ref-at[u8](pos).* = 45; pos = pos + 1
+    buf_push_int(p, pos.&, c)
+    buf_push_str(p, pos.&, ")/")
+    buf_push_int(p, pos.&, d)
+    buf_push_str(p, pos.&, "+(")
+    buf_push_int(p, pos.&, e)
+    p.ref-at[u8](pos).* = 45; pos = pos + 1
+    buf_push_int(p, pos.&, f)
+    buf_push_str(p, pos.&, ")*")
+    buf_push_int(p, pos.&, g)
+    buf_push_str(p, pos.&, ")-(")
+    buf_push_int(p, pos.&, h)
+    p.ref-at[u8](pos).* = 43; pos = pos + 1
+    buf_push_int(p, pos.&, a)
+    buf_push_str(p, pos.&, ")/(")
+    buf_push_int(p, pos.&, d)
+    buf_push_str(p, pos.&, "+1)\n")
+    i = i + 1
+  }
+  g_expr_len = pos
+}
+
+type Parser = { s: ptr, pos: size, len: size }
+
+fn parse_factor(p: *Parser): i64 {
+  let ch = p.s.ref-at[u8](p.pos).*
+  if ch == 40 {
+    p.pos = p.pos + 1
+    let v = parse_expr(p)
+    if p.pos < p.len and p.s.ref-at[u8](p.pos).* == 41 { p.pos = p.pos + 1 }
+    return v
+  }
+  if ch == 45 {
+    p.pos = p.pos + 1
+    return 0 - parse_factor(p)
+  }
+  let v: i64 = 0
+  while p.pos < p.len {
+    let dc = p.s.ref-at[u8](p.pos).*
+    if dc >= 48 and dc <= 57 {
+      v = v * 10 + (dc - 48u8).as[i64]
+      p.pos = p.pos + 1
+    } else {
+      break
+    }
+  }
+  v
+}
+
+fn parse_term(p: *Parser): i64 {
+  let v = parse_factor(p)
+  while p.pos < p.len {
+    let op = p.s.ref-at[u8](p.pos).*
+    if op == 42 { p.pos = p.pos + 1; v = v * parse_factor(p) }
+    else if op == 47 { p.pos = p.pos + 1; v = v / parse_factor(p) }
+    else { break }
+  }
+  v
+}
+
+fn parse_expr(p: *Parser): i64 {
+  let v = parse_term(p)
+  while p.pos < p.len {
+    let op = p.s.ref-at[u8](p.pos).*
+    if op == 43 { p.pos = p.pos + 1; v = v + parse_term(p) }
+    else if op == 45 { p.pos = p.pos + 1; v = v - parse_term(p) }
+    else { break }
+  }
+  v
+}
+
+fn bench_expr_idiomatic(): u64 {
+  let p: Parser = .{ s = g_expr_buf.data-ptr(), pos = 0, len = bench_black_box_u64(g_expr_len.u()).i() }
+  let sum: i64 = 0
+  while p.pos < p.len {
+    sum = sum + parse_expr(p.&) + 100000
+    if p.pos < p.len and p.s.ref-at[u8](p.pos).* == 10 { p.pos = p.pos + 1 }
+  }
+  sum.u()
+}
+
+fn bench_expr_optimized(): u64 {
+  let buf = g_expr_buf.data-ptr()
+  let n = bench_black_box_u64(g_expr_len.u()).i()
+  let vals: array[i64, 32] = .0
+  let ops: array[u32, 32] = .0
+  let i: size = 0
+  let sum: i64 = 0
+  let value: i64 = 0
+  let depth: u32 = 0
+  let top: u32 = 0
+  while i < n {
+    let c = buf.ref-at[u8](i).*.as[u32]; i = i + 1
+    let d0 = c - 48u32
+    if d0 <= 9u32 {
+      value = d0.as[i64]
+      while i < n {
+        c = buf.ref-at[u8](i).*.as[u32]; i = i + 1
+        let digit = c - 48u32
+        if digit > 9u32 { break }
+        value = value * 10 + digit.as[i64]
+      }
+      if c - 48u32 <= 9u32 { c = 10u32 }
+    }
+    if c == 40u32 {
+      let slot = (depth & 31u32).as-size()
+      vals.[slot] = value
+      ops.[slot] = top
+      depth = depth + 1u32
+      top = 40u32
+      value = 0
+      continue
+    }
+    let high = (c == 42u32 or c == 47u32)
+    while top != 0u32 and top != 40u32 {
+      if high and top != 42u32 and top != 47u32 { break }
+      depth = depth - 1u32
+      let slot = (depth & 31u32).as-size()
+      let lhs = vals.[slot]
+      value = if top == 43u32 { lhs + value }
+              else if top == 45u32 { lhs - value }
+              else if top == 42u32 { lhs * value }
+              else { lhs / value }
+      top = ops.[slot]
+    }
+    if c == 41u32 {
+      depth = depth - 1u32
+      top = ops.[(depth & 31u32).as-size()]
+      continue
+    }
+    if c == 10u32 {
+      sum = sum + value + 100000
+      value = 0
+      depth = 0u32
+      top = 0u32
+      continue
+    }
+    let slot = (depth & 31u32).as-size()
+    vals.[slot] = value
+    ops.[slot] = top
+    depth = depth + 1u32
+    top = c
+    value = 0
+  }
+  sum.u()
+}
+
+fn main(): i32 {
+  build_json_dataset()
+  build_csv_dataset()
+  b64_init()
+  lz_init()
+  build_expr_dataset()
+  bench_run("json_parse", "idiomatic", bench_json_idiomatic.&, 15000000, 15)
+  bench_run("json_parse", "optimized", bench_json_optimized.&, 15000000, 15)
+  bench_run("csv_parse", "idiomatic", bench_csv_idiomatic.&, 15000000, 15)
+  bench_run("csv_parse", "optimized", bench_csv_optimized.&, 15000000, 15)
+  bench_run("base64", "idiomatic", bench_base64_idiomatic.&, 15000000, 15)
+  bench_run("base64", "optimized", bench_base64_optimized.&, 15000000, 15)
+  bench_run("lz_compress", "idiomatic", bench_lz_idiomatic.&, 15000000, 15)
+  bench_run("lz_compress", "optimized", bench_lz_optimized.&, 15000000, 15)
+  bench_run("expr_eval", "idiomatic", bench_expr_idiomatic.&, 15000000, 15)
+  bench_run("expr_eval", "optimized", bench_expr_optimized.&, 15000000, 15)
+  0
+}

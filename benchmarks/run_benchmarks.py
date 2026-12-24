@@ -68,10 +68,11 @@ BLOOD = os.environ.get("BLOOD") or shutil.which("blood") or (str(Path.home() / "
 ULTRAC = os.environ.get("ULTRAC") or shutil.which("ultrac") or (str(Path.home() / ".local" / "bin" / "ultrac") if (Path.home() / ".local" / "bin" / "ultrac").is_file() else "ultrac")
 ULTRA_LIB_DIR = os.environ.get("ULTRA_LIB_PATH") or str(Path.home() / ".local" / "ultralang" / "ultralang-linux-x86_64-glibc" / "lib")
 KUJO = os.environ.get("KUJO") or shutil.which("kujo") or (str(Path.home() / ".local" / "bin" / "kujo") if (Path.home() / ".local" / "bin" / "kujo").is_file() else "kujo")
+K1 = os.environ.get("K1") or shutil.which("k1") or (str(Path.home() / ".local" / "bin" / "k1") if (Path.home() / ".local" / "bin" / "k1").is_file() else "k1")
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 DEWLINK = ROOT / "build" / "dewlink"
 DEW_CLI = ROOT / "build" / "dew"
-ALL_LANGS = ["c", "rust", "zig", "goose", "faun", "blood", "ultra", "kujo", "dew", "dew_cc"]
+ALL_LANGS = ["c", "rust", "zig", "goose", "faun", "blood", "ultra", "kujo", "k1", "dew", "dew_cc"]
 LANG_LABELS = {
     "c": "C",
     "rust": "Rust",
@@ -81,6 +82,7 @@ LANG_LABELS = {
     "blood": "Blood",
     "ultra": "UltraLang",
     "kujo": "Kujo",
+    "k1": "k1",
     "dew": "Dewdrop",
     "dew_cc": "Dewdrop C",
 }
@@ -88,6 +90,7 @@ FAUN_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64"}
 BLOOD_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64", "aarch64"}
 ULTRA_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64", "aarch64", "riscv64"}
 KUJO_SUPPORTED_TARGETS = {"x86_64"}
+K1_SUPPORTED_TARGETS = {"x86_64"}
 REPORT_MD_BY_TARGET = {
     "x86_64": "RESULTS.md",
     "aarch64": "RESULTS_AARCH64.md",
@@ -525,6 +528,32 @@ def build_kujo(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]
     return out, ms, 0
 
 
+def build_k1(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
+    if target not in K1_SUPPORTED_TARGETS:
+        raise RuntimeError(f"k1 benchmark runner does not support target {target!r} (supported: {sorted(K1_SUPPORTED_TARGETS)})")
+    src = BENCH_DIR / "k1" / f"{suite_id}.k1"
+    common = BENCH_DIR / "k1" / "bench_common.k1"
+    base = (BUILD_DIR / target / "k1") if target != "x86_64" else (BUILD_DIR / "k1")
+    pkg_dir = base / f"{suite_id}_pkg"
+    out = base / suite_id
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    cpu = "x86-64-v3" if target == "x86_64" else "native"
+    (pkg_dir / "build.k1").write_text(
+        f'fn build(req: k1/build-request): k1/build-config {{\n  req.default | .{{ cpu = "{cpu}" }}\n}}\n',
+        encoding="utf-8",
+    )
+    shutil.copy2(common, pkg_dir / "bench_common.k1")
+    shutil.copy2(src, pkg_dir / f"{suite_id}.k1")
+    cmd = [K1, "build", "--optimize", "--no-cache", str(pkg_dir)]
+    rc, out_txt, err, ms = run_cmd(cmd)
+    if rc != 0:
+        raise RuntimeError(f"k1 build failed for {suite_id} ({target}):\n{out_txt}\n{err}")
+    built = pkg_dir / ".k1-out" / pkg_dir.name
+    shutil.copy2(built, out)
+    out.chmod(0o755)
+    return out, ms, out.stat().st_size
+
+
 def build_dew(suite_id: str, extra_stdlib: list[str], target: str = "x86_64") -> tuple[Path, float, int]:
     src = BENCH_DIR / "dew" / f"{suite_id}.dew"
     base = (BUILD_DIR / target / "dew") if target != "x86_64" else (BUILD_DIR / "dew")
@@ -705,6 +734,7 @@ def generate_markdown(data: dict) -> str:
             "blood": f"**Blood**: `{data['meta'].get('blood_version', 'unknown')}` (`blood build --release --opt 3`, native aarch64-apple-darwin)",
             "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target macos-arm64`, zero-libc Mach-O)",
             "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (unsupported on this target)",
+            "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (unsupported on this target)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=macos` (128-bit NEON, Mach-O arm64 `-nostdlib -lSystem`)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=macos` (direct-to-SSA C99 + pure-Dew libc, Mach-O arm64 `-nostdlib -lSystem`)",
         }
@@ -718,6 +748,7 @@ def generate_markdown(data: dict) -> str:
             "blood": f"**Blood**: `{data['meta'].get('blood_version', 'unknown')}` (`blood build --release --opt 3 --target aarch64-unknown-linux-gnu`)",
             "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target linux-arm64`, static zero-libc)",
             "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (unsupported on this target)",
+            "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (unsupported on this target)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=linux` (128-bit NEON, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -731,6 +762,7 @@ def generate_markdown(data: dict) -> str:
             "blood": f"**Blood**: `{data['meta'].get('blood_version', 'unknown')}` (unsupported on riscv64)",
             "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target linux-riscv64`, static zero-libc RV64)",
             "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (unsupported on this target)",
+            "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (unsupported on this target)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=riscv64 --os=linux` (RV64GC, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=riscv64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -744,6 +776,7 @@ def generate_markdown(data: dict) -> str:
             "blood": f"**Blood**: `{data['meta'].get('blood_version', 'unknown')}` (`blood build --release --opt 3`, `BLOOD_CPU=x86-64-v3`)",
             "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target linux-x86_64`, zero-libc, soft-float `std/float64`)",
             "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (`kujo run`, bytecode VM)",
+            "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (`k1 build --optimize`, `cpu = \"x86-64-v3\"`, LLVM)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=x86_64` (x86-64-v3, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=x86_64 --os=linux` (C99 + `<immintrin.h>` AVX2/FMA direct-to-SSA + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -777,7 +810,7 @@ def generate_markdown(data: dict) -> str:
                       "A ratio below 1 means Dew was faster. Each case has equal weight in the geometric mean.", "",
                       "| Competitor | Cases | Dew / competitor | Dew wins |",
                       "| --- | ---: | ---: | ---: |"])
-        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("faun", "Faun"), ("blood", "Blood"), ("ultra", "UltraLang"), ("kujo", "Kujo"), ("dew_cc", "Dewdrop C (`dew cc`)")):
+        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("faun", "Faun"), ("blood", "Blood"), ("ultra", "UltraLang"), ("kujo", "Kujo"), ("k1", "k1"), ("dew_cc", "Dewdrop C (`dew cc`)")):
             if lang in langs and order:
                 ratios = []
                 for key in order:
@@ -958,8 +991,8 @@ def generate_html_report(data: dict) -> str:
 </div>
 <script>
 const DATA = {payload};
-const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', kujo: '#f59e0b', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
-const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', kujo: 'Kujo', dew: 'Dew', dew_cc: 'Dew C' }};
+const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', kujo: '#f59e0b', k1: '#38bdf8', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
+const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', kujo: 'Kujo', k1: 'k1', dew: 'Dew', dew_cc: 'Dew C' }};
 const LANGS = DATA.meta.languages;
 
 function geomean(arr) {{
@@ -1443,6 +1476,7 @@ def main():
             "blood": BLOOD,
             "ultra": ULTRAC,
             "kujo": KUJO,
+            "k1": K1,
         }
         selected_langs = [
             l for l in ALL_LANGS
@@ -1450,6 +1484,7 @@ def main():
             and (l != "blood" or args.target in BLOOD_SUPPORTED_TARGETS)
             and (l != "ultra" or args.target in ULTRA_SUPPORTED_TARGETS)
             and (l != "kujo" or args.target in KUJO_SUPPORTED_TARGETS)
+            and (l != "k1" or args.target in K1_SUPPORTED_TARGETS)
             and (l not in optional_bins or shutil.which(optional_bins[l]) or Path(optional_bins[l]).is_file())
         ]
 
@@ -1458,6 +1493,7 @@ def main():
     blood_version = get_tool_version([BLOOD, "--version"]) if "blood" in selected_langs else "unknown"
     ultra_version = "ultralang v0.83.0" if "ultra" in selected_langs else "unknown"
     kujo_version = get_tool_version([KUJO, "--version"]) if "kujo" in selected_langs else "unknown"
+    k1_version = get_tool_version([K1, "--version"]) if "k1" in selected_langs else "unknown"
     if "goose" in selected_langs:
         with (ROOT / ".mise.toml").open("rb") as config:
             release = tomllib.load(config).get("tools", {}).get("github:aardappel/goose")
@@ -1479,6 +1515,7 @@ def main():
             "blood_version": blood_version,
             "ultra_version": ultra_version,
             "kujo_version": kujo_version,
+            "k1_version": k1_version,
             "languages": selected_langs,
             "suites": selected_suites,
         },
@@ -1509,6 +1546,8 @@ def main():
             exe, ms, sz = build_ultra(sid, args.target)
         elif lang == "kujo":
             exe, ms, sz = build_kujo(sid, args.target)
+        elif lang == "k1":
+            exe, ms, sz = build_k1(sid, args.target)
         elif lang == "dew_cc":
             exe, ms, sz = build_dew_cc(sid, args.target)
         else:
