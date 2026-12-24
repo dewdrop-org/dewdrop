@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible CLI tools benchmark suite comparing Dewdrop (dw*), Blood (b*),
-UltraLang (ultra*), and system rivals (rg, fd, jq, diff, wc, sed, sort, du,
-sha256sum, gawk) on the exact deterministic cli-suite-corpus-v3 corpus.
+UltraLang (ultra*), Kujo (kujo-*), and system rivals (rg, fd, jq, diff, wc, sed,
+sort, du, sha256sum, gawk) on the exact deterministic cli-suite-corpus-v3 corpus.
 
 Every workload enforces an upfront SHA-256 stdout + exit-code parity gate against
 the reference system tool before recording pinned, rotated timings and peak RSS.
@@ -29,6 +29,8 @@ CORPUS_DIR = BUILD_CLI_DIR / "corpus"
 DEW_BIN_DIR = BUILD_CLI_DIR / "dew"
 BLOOD_BIN_DIR = BUILD_CLI_DIR / "blood"
 ULTRA_BIN_DIR = BUILD_CLI_DIR / "ultra"
+KUJO_BIN_DIR = BUILD_CLI_DIR / "kujo"
+EXT_CACHE_DIR = Path(os.environ.get("DEW_BENCH_EXT_DIR", str(Path.home() / ".cache" / "dewdrop-bench-ext")))
 DEW_TOOL = ROOT / "build" / "dew"
 MEASURE_BIN = ROOT / "build" / "measure_process"
 CORPUS_VERSION = "cli-suite-corpus-v3"
@@ -214,6 +216,94 @@ def build_dew_cli(tool: str) -> tuple[Path, float, int]:
     return out, ms, out.stat().st_size
 
 
+def build_external_clis(force: bool = False) -> None:
+    """Build native CLI binaries for Blood, UltraLang, and Kujo when their sources live in EXT_CACHE_DIR."""
+    # 1. Blood native CLI apps (bgrep, bfd, bjq, bdiff, bwc, bsed, bsort, bdu, bhash, bawk)
+    blood_src = EXT_CACHE_DIR / "blood-src"
+    blood_bin = shutil.which("blood") or str(Path.home() / ".local" / "bin" / "blood")
+    if blood_src.is_dir() and Path(blood_bin).is_file():
+        BLOOD_BIN_DIR.mkdir(parents=True, exist_ok=True)
+        b_env = os.environ.copy()
+        b_env["PATH"] = ":".join([str(Path.home() / ".local" / "bin"), "/usr/local/bin", "/usr/bin", "/bin"])
+        b_env["BLOOD_CC"] = os.environ.get("BLOOD_CC", "/usr/bin/clang")
+        b_env["BLOOD_CPU"] = os.environ.get("BLOOD_CPU", "x86-64-v3")
+        blood_apps = [
+            ("bgrep", "bgrep", "bgrep.main"),
+            ("bfd", "bfd", "bfd.main"),
+            ("bjq", "bjq", "bjq.main"),
+            ("bdiff", "bdiff", "bdiff.main"),
+            ("bwc", "bwc", "bwc.main"),
+            ("bsed", "bsed", "bsed.main"),
+            ("bsort", "bsort", "bsort.main"),
+            ("bdu", "bdu", "bdu.main"),
+            ("bhash", "bhash", "bhash.main"),
+            ("bawk2", "bawk", "bawk2.main"),
+        ]
+        loaded = False
+        for app_dir, out_name, entry in blood_apps:
+            out_path = BLOOD_BIN_DIR / out_name
+            if not force and out_path.is_file():
+                continue
+            if not loaded:
+                subprocess.run([blood_bin, "load", "."], cwd=blood_src, env=b_env, check=False)
+                loaded = True
+            res = subprocess.run(
+                [blood_bin, "build", "--release", "--opt", "3", entry, "-o", str(out_path)],
+                cwd=blood_src, env=b_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            if res.returncode == 0:
+                print(f"[ext-build] {out_name}: {out_path.stat().st_size / 1024:.1f} KiB", flush=True)
+            else:
+                print(f"[ext-build] {out_name} failed: {res.stderr.decode('utf-8', errors='replace')[:200]}", file=sys.stderr, flush=True)
+
+    # 2. UltraLang native CLI examples
+    ultra_src = EXT_CACHE_DIR / "ultra-src" / "examples"
+    ultrac_bin = shutil.which("ultrac") or str(Path.home() / ".local" / "bin" / "ultrac")
+    ultra_lib = os.environ.get("ULTRA_LIB_PATH") or str(Path.home() / ".local" / "ultralang" / "ultralang-linux-x86_64-glibc" / "lib")
+    if ultra_src.is_dir() and Path(ultrac_bin).is_file():
+        ULTRA_BIN_DIR.mkdir(parents=True, exist_ok=True)
+        for name in ("ultragrep", "ultrafind", "ultrajq", "ultradiff", "ultrawc", "ultrased", "ultrasort", "ultrashasum", "ultraawk"):
+            src_dir = ultra_src / name
+            out_path = ULTRA_BIN_DIR / name
+            if not src_dir.is_dir() or (not force and out_path.is_file()):
+                continue
+            res = subprocess.run(
+                [ultrac_bin, "build", "--native", "--target", "linux-x86_64", "--lib-dir", ultra_lib, str(src_dir), "-o", str(out_path)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            if res.returncode == 0:
+                print(f"[ext-build] {name}: {out_path.stat().st_size / 1024:.1f} KiB", flush=True)
+            else:
+                print(f"[ext-build] {name} failed: {res.stderr.decode('utf-8', errors='replace')[:200]}", file=sys.stderr, flush=True)
+
+    # 3. Kujo native CLI binaries (rg, fd, du, awk, jq)
+    kujo_src = EXT_CACHE_DIR / "kujo-src"
+    kujo_bins = ("rg", "fd", "du", "awk", "jq")
+    if kujo_src.is_dir() and (force or any(not (KUJO_BIN_DIR / f"kujo-{b}").is_file() for b in kujo_bins)):
+        KUJO_BIN_DIR.mkdir(parents=True, exist_ok=True)
+        kujo_target = EXT_CACHE_DIR / "kujo-target"
+        k_env = os.environ.copy()
+        k_env["CARGO_TARGET_DIR"] = str(kujo_target)
+        mise = shutil.which("mise")
+        cargo_cmd = (
+            [mise, "x", "rust@1.100.1", "--", "cargo"] if mise else ["cargo"]
+        ) + [
+            "build", "--locked", "--release", "--no-default-features",
+            "--features", "runtime-network,utility-tools,search-rg,find-fd",
+            "--bin", "rg", "--bin", "fd", "--bin", "du", "--bin", "awk", "--bin", "jq",
+        ]
+        res = subprocess.run(cargo_cmd, cwd=kujo_src, env=k_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if res.returncode == 0:
+            for b in kujo_bins:
+                src_b = kujo_target / "release" / b
+                dst_b = KUJO_BIN_DIR / f"kujo-{b}"
+                if src_b.is_file():
+                    shutil.copy2(src_b, dst_b)
+                    print(f"[ext-build] kujo-{b}: {dst_b.stat().st_size / 1024:.1f} KiB", flush=True)
+        else:
+            print(f"[ext-build] kujo CLIs failed: {res.stderr.decode('utf-8', errors='replace')[-300:]}", file=sys.stderr, flush=True)
+
+
 def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
     """Define all 10 CLI tool lanes and their exact workloads + candidates."""
     log = str(corpus / "log50m.txt")
@@ -235,6 +325,10 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
         p = ULTRA_BIN_DIR / name
         return str(p) if p.is_file() else None
 
+    def k(name: str) -> str | None:
+        p = KUJO_BIN_DIR / name
+        return str(p) if p.is_file() else None
+
     def d(tool: str) -> str | None:
         p = dew_bins.get(tool)
         return str(p) if p and p.is_file() else None
@@ -254,6 +348,7 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
                 ("dwgrep", d("grep"), ["-c", "ERROR", log]),
                 ("bgrep", b("bgrep"), ["-c", "ERROR", log]),
                 ("ultragrep", u("ultragrep"), ["-c", "ERROR", log]),
+                ("kujo-rg", k("kujo-rg"), ["-c", "ERROR", log]),
             ]),
         },
         {
@@ -262,6 +357,7 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
                 ("rg", sys_bin("rg"), ["-c", "--sort", "path", "NEEDLE_A", tree]),
                 ("dwgrep", d("grep"), ["-c", "--sort", "path", "NEEDLE_A", tree]),
                 ("bgrep", b("bgrep"), ["-c", "--sort", "path", "NEEDLE_A", tree]),
+                ("kujo-rg", k("kujo-rg"), ["-c", "--sort", "path", "NEEDLE_A", tree]),
             ]),
         },
         # 2. fd
@@ -271,6 +367,8 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
                 ("fd", sys_bin("fd"), ["-t", "f", "-e", "log", ".", tree]),
                 ("dwfd", d("fd"), ["-t", "f", "-e", "log", ".", tree]),
                 ("bfd", b("bfd"), ["-t", "f", "-e", "log", ".", tree]),
+                ("ultrafind", u("ultrafind"), [tree, "-type", "f", "-name", "*.log"]),
+                ("kujo-fd", k("kujo-fd"), ["-t", "f", "-e", "log", ".", tree]),
             ]),
         },
         {
@@ -279,6 +377,8 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
                 ("fd", sys_bin("fd"), ["-t", "f", "file_07", tree]),
                 ("dwfd", d("fd"), ["-t", "f", "file_07", tree]),
                 ("bfd", b("bfd"), ["-t", "f", "file_07", tree]),
+                ("ultrafind", u("ultrafind"), [tree, "-type", "f", "-name", "*file_07*"]),
+                ("kujo-fd", k("kujo-fd"), ["-t", "f", "file_07", tree]),
             ]),
         },
         # 3. jq
@@ -289,6 +389,7 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
                 ("dwjq", d("jq"), ["-r", ".level", nd]),
                 ("bjq", b("bjq"), ["-r", ".level", nd]),
                 ("ultrajq", u("ultrajq"), ["-r", ".level", nd]),
+                ("kujo-jq", k("kujo-jq"), ["-r", ".level", nd]),
             ]),
         },
         {
@@ -297,6 +398,7 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
                 ("jq", sys_bin("jq"), ["-c", "select(.status >= 400) | {id, level, ms}", nd]),
                 ("dwjq", d("jq"), ["-c", "select(.status >= 400) | {id, level, ms}", nd]),
                 ("bjq", b("bjq"), ["-c", "select(.status >= 400) | {id, level, ms}", nd]),
+                ("kujo-jq", k("kujo-jq"), ["-c", "select(.status >= 400) | {id, level, ms}", nd]),
             ]),
         },
         {
@@ -305,6 +407,7 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
                 ("jq", sys_bin("jq"), ["-r", ".[] | select(.status >= 500) | .id", arr]),
                 ("dwjq", d("jq"), ["-r", ".[] | select(.status >= 500) | .id", arr]),
                 ("bjq", b("bjq"), ["-r", ".[] | select(.status >= 500) | .id", arr]),
+                ("kujo-jq", k("kujo-jq"), ["-r", ".[] | select(.status >= 500) | .id", arr]),
             ]),
         },
         # 4. diff
@@ -314,7 +417,7 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
                 ("diff", sys_bin("diff"), ["-u", "--label", "old", "--label", "new", old50k, new50k]),
                 ("dwdiff", d("diff"), ["-u", "--label", "old", "--label", "new", old50k, new50k]),
                 ("bdiff", b("bdiff"), ["-u", "--label", "old", "--label", "new", old50k, new50k]),
-                ("ultradiff", u("ultradiff"), ["-u", "--label", "old", "--label", "new", old50k, new50k]),
+                ("ultradiff", u("ultradiff"), ["-u", "-L", "old", "-L", "new", old50k, new50k]),
             ]),
         },
         # 5. wc
@@ -379,6 +482,7 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
                 ("sed", sys_bin("sed"), ["-E", "-e", r"s/svc-([0-9]+)/S\1/", "-e", "1,250000s/INFO/OK/", "-e", "/DEBUG/d", log]),
                 ("dwsed", d("sed"), ["-E", "-e", r"s/svc-([0-9]+)/S\1/", "-e", "1,250000s/INFO/OK/", "-e", "/DEBUG/d", log]),
                 ("bsed", b("bsed"), ["-E", "-e", r"s/svc-([0-9]+)/S\1/", "-e", "1,250000s/INFO/OK/", "-e", "/DEBUG/d", log]),
+                ("ultrased", u("ultrased"), ["-E", "-e", r"s/svc-([0-9]+)/S\1/", "-e", "1,250000s/INFO/OK/", "-e", "/DEBUG/d", log]),
             ]),
         },
         # 7. sort
@@ -425,6 +529,7 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
                 ("du", sys_bin("du"), ["-sb", tree]),
                 ("dwdu", d("du"), ["-j", "1", "-sb", tree]),
                 ("bdu", b("bdu"), ["-j", "1", "-sb", tree]),
+                ("kujo-du", k("kujo-du"), ["-sb", tree]),
             ]),
         },
         {
@@ -433,6 +538,7 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
                 ("du", sys_bin("du"), ["-sk", tree]),
                 ("dwdu", d("du"), ["-j", "1", "-sk", tree]),
                 ("bdu", b("bdu"), ["-j", "1", "-sk", tree]),
+                ("kujo-du", k("kujo-du"), ["-sk", tree]),
             ]),
         },
         {
@@ -441,6 +547,7 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
                 ("du", sys_bin("du"), ["-b", tree]),
                 ("dwdu", d("du"), ["-j", "1", "-b", tree]),
                 ("bdu", b("bdu"), ["-j", "1", "-b", tree]),
+                ("kujo-du", k("kujo-du"), ["-b", tree]),
             ]),
         },
         # 9. hash
@@ -477,6 +584,7 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
                 ("dwawk", d("awk"), ["-F", "\t", '{s+=$3} END{printf "%.0f\\n", s}', tsv]),
                 ("bawk", b("bawk"), ["-F", "\t", '{s+=$3} END{printf "%.0f\\n", s}', tsv]),
                 ("ultraawk", u("ultraawk"), ["-F", "\t", '{s+=$3} END{printf "%.0f\\n", s}', tsv]),
+                ("kujo-awk", k("kujo-awk"), ["-F", "\t", '{s+=$3} END{printf "%.0f\\n", s}', tsv]),
             ]),
         },
         {
@@ -486,6 +594,7 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
                 ("dwawk", d("awk"), ["-F,", "NR>1 && $5==500 {n++} END{print n}", csv]),
                 ("bawk", b("bawk"), ["-F,", "NR>1 && $5==500 {n++} END{print n}", csv]),
                 ("ultraawk", u("ultraawk"), ["-F,", "NR>1 && $5==500 {n++} END{print n}", csv]),
+                ("kujo-awk", k("kujo-awk"), ["-F,", "NR>1 && $5==500 {n++} END{print n}", csv]),
             ]),
         },
     ]
@@ -529,6 +638,8 @@ def main() -> None:
     ap.add_argument("--cpu", type=int, default=None, help="Pin timed runs to this logical CPU via taskset")
     ap.add_argument("--verify-only", action="store_true", help="Only run parity verification without timing")
     ap.add_argument("--skip-build", action="store_true", help="Reuse prebuilt build/benchmarks/cli/dew/dw* binaries")
+    ap.add_argument("--build-external", action="store_true", help="Build missing Blood/UltraLang/Kujo native CLI binaries from DEW_BENCH_EXT_DIR")
+    ap.add_argument("--rebuild-external", action="store_true", help="Force rebuild Blood/UltraLang/Kujo native CLI binaries from DEW_BENCH_EXT_DIR")
     ap.add_argument("--out-json", type=Path, default=BUILD_CLI_DIR / "cli_results.json")
     ap.add_argument("--out-md", type=Path, default=CLI_DIR / "RESULTS.md")
     args = ap.parse_args()
@@ -536,6 +647,9 @@ def main() -> None:
     generate_corpus(CORPUS_DIR)
     if args.generate_corpus:
         return
+
+    if args.build_external or args.rebuild_external:
+        build_external_clis(force=args.rebuild_external)
 
     selected_tools = args.tool or ALL_TOOLS
     dew_bins: dict[str, Path] = {}
@@ -650,24 +764,25 @@ def main() -> None:
             "",
             f"Corpus: `{CORPUS_VERSION}` · Runs: `{args.runs}` (pinned CPU `{args.cpu}`), `LC_ALL=C`, upfront SHA-256 stdout + exit-code parity gate · Total Dewdrop build: `{total_build_ms:.1f} ms`.",
             "",
-            "| Lane | Workload | System Rival | Dewdrop (`dw*`) | Blood (`b*`) | UltraLang (`ultra*`) | Dew / Rival | Dew / Blood |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Lane | Workload | System Rival | Dewdrop (`dw*`) | Blood (`b*`) | UltraLang (`ultra*`) | Kujo (`kujo-*`) | Dew / Rival | Dew / Blood |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
         for w in results["workloads"]:
             tm = w["timings"]
             if not tm:
                 continue
-            ref_name = next((n for n in w["parity"] if not n.startswith(("dw", "b", "ultra"))), None)
+            ref_name = next((n for n in w["parity"] if not n.startswith(("dw", "b", "ultra", "kujo-"))), None)
             dw_name = next((n for n in w["parity"] if n.startswith("dw")), None)
             bl_name = next((n for n in w["parity"] if n.startswith("b")), None)
             ul_name = next((n for n in w["parity"] if n.startswith("ultra")), None)
+            kj_name = next((n for n in w["parity"] if n.startswith("kujo-")), None)
             fmt = lambda n: f"{tm[n]['median_ms']:.2f} ms" if (n and n in tm) else "—"
             r_ms = tm[ref_name]["median_ms"] if (ref_name and ref_name in tm) else None
             d_ms = tm[dw_name]["median_ms"] if (dw_name and dw_name in tm) else None
             b_ms = tm[bl_name]["median_ms"] if (bl_name and bl_name in tm) else None
             dr = f"{d_ms / r_ms:.2f}×" if (d_ms and r_ms) else "—"
             db = f"{d_ms / b_ms:.2f}×" if (d_ms and b_ms) else "—"
-            lines.append(f"| `{w['tool']}` | `{w['id']}` | {fmt(ref_name)} ({ref_name or '—'}) | {fmt(dw_name)} | {fmt(bl_name)} | {fmt(ul_name)} | {dr} | {db} |")
+            lines.append(f"| `{w['tool']}` | `{w['id']}` | {fmt(ref_name)} ({ref_name or '—'}) | {fmt(dw_name)} | {fmt(bl_name)} | {fmt(ul_name)} | {fmt(kj_name)} | {dr} | {db} |")
         args.out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
         print(f"\nSaved {args.out_json} and {args.out_md}", flush=True)
 

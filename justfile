@@ -1112,14 +1112,32 @@ ci-nightly-fuzz minutes="10": dewfuzz dewtapefuzz
     {{ quote(just_executable()) }} check-tape-fuzz --minutes "$half" --jobs 4 --require-all-targets
     {{ quote(just_executable()) }} check-prove-fuzz --seeds 60 --false-seeds 24 --jobs 4
 
+# Run the 10-language algorithmic benchmark suite (including Kujo when installed).
+bench-algo *args: self-host dewlink dew
+    {{ quote(PYTHON) }} benchmarks/run_benchmarks.py {{ args }}
+
+# Run the native CLI tools benchmark suite (dw*, b*, ultra*, kujo-* vs system rivals).
+bench-cli *args: dew dewlink
+    {{ quote(PYTHON) }} benchmarks/cli/run_cli_benchmarks.py --build-external {{ args }}
+
+# Run the ELF64 static linker benchmark suite (dewlink vs mold vs ld.lld vs ld.bfd).
+bench-linker *args: self-host dewlink
+    {{ quote(PYTHON) }} benchmarks/linker/run_linker_benchmarks.py {{ args }}
+
+# Run all local benchmark suites (algorithmic + native CLI + linker) and regenerate reports.
+bench-all *args: self-host dewlink dew
+    {{ quote(PYTHON) }} benchmarks/collect_all.py --all-suites {{ args }}
+
 # CI Nightly / Release: Full benchmark suite + compile-time & peak RSS regression tracking.
-ci-nightly-benchmarks: self-host dewlink dewtest
+ci-nightly-benchmarks: self-host dewlink dew dewtest
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p build
     {{ quote(just_executable()) }} check-compile-budget --samples 5 | tee build/nightly-compile-budget.txt
     {{ quote(just_executable()) }} check-self-host-native
     {{ quote(PYTHON) }} benchmarks/run_benchmarks.py --lang dew --lang c --target x86_64
+    {{ quote(PYTHON) }} benchmarks/cli/run_cli_benchmarks.py --verify-only
+    {{ quote(PYTHON) }} benchmarks/linker/run_linker_benchmarks.py --runs 5 --warmup 1 --no-report
 
 # Run the CI-critical local pre-PR verification gates in one command.
 # Note: invoke variadic `*args` recipes (check, check-foundation, check-checked-runtime,

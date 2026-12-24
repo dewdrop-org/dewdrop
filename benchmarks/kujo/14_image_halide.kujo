@@ -1,0 +1,1315 @@
+# Suite 14: Halide Image Pipelines & 2D Stencils
+# 1. bilateral_grid (256x256 u8 -> 34x34x17 3D grid)
+# 2. camera_pipe    (384x384 Bayer raw -> 370x370 sharpened RGB)
+# 3. nl_means       (96x96 dyadic f64, 7x7 search x 7x7 patch)
+# 4. jacobi_2d      (256x256 f64 x 30 steps)
+
+from bench_common import u64_shr, splitmix64_step, splitmix64_mix, make_arr, bench_run
+
+# ============================================================================
+# 1. Bilateral Grid (256x256 image, cell=8, levels=16, depth=17, width=34)
+# ============================================================================
+let BG_N := 256
+let BG_CELL := 8
+let BG_LEVELS := 16
+let BG_DEPTH := 17
+let BG_W := 34
+let BG_CELLS := 19652
+
+func bg_init() {
+    mut seed := 42
+    mut img := make_arr(BG_N * BG_N, 0)
+    mut y := 0
+    while y < BG_N {
+        let yrow := y * BG_N
+        let y32 := y / 32
+        mut x := 0
+        while x < BG_N {
+            let square := (((x / 32) + y32) % 2) * 128
+            seed = splitmix64_step(seed)
+            let noise := u64_shr(splitmix64_mix(seed), 59)
+            mut value := ((x + y) * 96) / BG_N + square + noise - 16
+            if value < 0 {
+                value = 0
+            }
+            if value > 255 {
+                value = 255
+            }
+            img[yrow + x] = value
+            x += 1
+        }
+        y += 1
+    }
+    return img
+}
+
+let g_bg_image := bg_init()
+
+func bg_blur_idi(src, stride, extent) {
+    let weights := [1.0, 4.0, 6.0, 4.0, 1.0]
+    mut dst := make_arr(BG_CELLS, 0.0)
+    mut i := 0
+    while i < BG_CELLS {
+        let at := (i / stride) % extent
+        mut sum := 0.0
+        mut k := -2
+        while k <= 2 {
+            let ak := at + k
+            if ak >= 0 && ak < extent {
+                sum += weights[k + 2] * src[i + k * stride]
+            }
+            k += 1
+        }
+        dst[i] = sum
+        i += 1
+    }
+    return dst
+}
+
+func bg_blur_grid_idi(grid) {
+    let b1 := bg_blur_idi(grid, 1, BG_DEPTH)
+    let b2 := bg_blur_idi(b1, BG_DEPTH, BG_W)
+    return bg_blur_idi(b2, BG_DEPTH * BG_W, BG_W)
+}
+
+func bg_lerp(a, b, t) {
+    return a + (b - a) * t
+}
+
+func bg_sample_idi(grid, x, y, k) {
+    let i := ((y / BG_CELL) * BG_W + (x / BG_CELL)) * BG_DEPTH + (k / BG_LEVELS)
+    let across := BG_DEPTH
+    let down := BG_W * BG_DEPTH
+    let tx := to_float(x % BG_CELL) / 8.0
+    let ty := to_float(y % BG_CELL) / 8.0
+    let tz := to_float(k % BG_LEVELS) / 16.0
+    let low := bg_lerp(
+        bg_lerp(grid[i], grid[i + across], tx),
+        bg_lerp(grid[i + down], grid[i + down + across], tx),
+        ty
+    )
+    let i1 := i + 1
+    let high := bg_lerp(
+        bg_lerp(grid[i1], grid[i1 + across], tx),
+        bg_lerp(grid[i1 + down], grid[i1 + down + across], tx),
+        ty
+    )
+    return bg_lerp(low, high, tz)
+}
+
+func bench_bilateral_grid_idiomatic() {
+    let img := g_bg_image
+    mut sums := make_arr(BG_CELLS, 0.0)
+    mut counts := make_arr(BG_CELLS, 0.0)
+
+    mut y := 0
+    while y < BG_N {
+        let yrow := y * BG_N
+        let gy := (y + 4) / BG_CELL
+        mut x := 0
+        while x < BG_N {
+            let k := img[yrow + x]
+            let idx := (gy * BG_W + (x + 4) / BG_CELL) * BG_DEPTH + (k + 8) / BG_LEVELS
+            sums[idx] = sums[idx] + to_float(k)
+            counts[idx] = counts[idx] + 1.0
+            x += 1
+        }
+        y += 1
+    }
+
+    let blurred_sums := bg_blur_grid_idi(sums)
+    let blurred_counts := bg_blur_grid_idi(counts)
+
+    mut total := 0
+    mut change := 0
+    y = 0
+    while y < BG_N {
+        let yrow := y * BG_N
+        mut x := 0
+        while x < BG_N {
+            let k := img[yrow + x]
+            let smoothed := bg_sample_idi(blurred_sums, x, y, k) / bg_sample_idi(blurred_counts, x, y, k)
+            let rounded := to_int(smoothed + 0.5)
+            total += rounded
+            let diff := rounded - k
+            if diff < 0 {
+                change -= diff
+            } else {
+                change += diff
+            }
+            x += 1
+        }
+        y += 1
+    }
+    return bit_xor(bit_shl(total, 32), change)
+}
+
+func bg_blur_int_opt(grid) {
+    mut tmp := make_arr(BG_CELLS, 0)
+    # Pass 1: Z axis (stride 1, extent 17)
+    let n_xy := BG_W * BG_W
+    mut xy := 0
+    while xy < n_xy {
+        let b := xy * BG_DEPTH
+        tmp[b] = 6 * grid[b] + 4 * grid[b + 1] + grid[b + 2]
+        tmp[b + 1] = 4 * grid[b] + 6 * grid[b + 1] + 4 * grid[b + 2] + grid[b + 3]
+        mut z := 2
+        while z < 15 {
+            let p := b + z
+            tmp[p] = grid[p - 2] + 4 * (grid[p - 1] + grid[p + 1]) + 6 * grid[p] + grid[p + 2]
+            z += 1
+        }
+        tmp[b + 15] = grid[b + 13] + 4 * grid[b + 14] + 6 * grid[b + 15] + 4 * grid[b + 16]
+        tmp[b + 16] = grid[b + 14] + 4 * grid[b + 15] + 6 * grid[b + 16]
+        xy += 1
+    }
+
+    # Pass 2: X axis (stride 17, extent 34)
+    mut g2 := make_arr(BG_CELLS, 0)
+    let row_stride := BG_W * BG_DEPTH
+    let d1 := BG_DEPTH
+    let d2 := BG_DEPTH * 2
+    let d3 := BG_DEPTH * 3
+    mut gy := 0
+    while gy < BG_W {
+        let r := gy * row_stride
+        mut z := 0
+        while z < BG_DEPTH {
+            g2[r + z] = 6 * tmp[r + z] + 4 * tmp[r + d1 + z] + tmp[r + d2 + z]
+            g2[r + d1 + z] = 4 * tmp[r + z] + 6 * tmp[r + d1 + z] + 4 * tmp[r + d2 + z] + tmp[r + d3 + z]
+            z += 1
+        }
+        mut gx := 2
+        while gx < BG_W - 2 {
+            let base := r + gx * BG_DEPTH
+            z = 0
+            while z < BG_DEPTH {
+                let p := base + z
+                g2[p] = tmp[p - d2] + 4 * (tmp[p - d1] + tmp[p + d1]) + 6 * tmp[p] + tmp[p + d2]
+                z += 1
+            }
+            gx += 1
+        }
+        let be := r + (BG_W - 2) * BG_DEPTH
+        z = 0
+        while z < BG_DEPTH {
+            let p := be + z
+            g2[p] = tmp[p - d2] + 4 * tmp[p - d1] + 6 * tmp[p] + 4 * tmp[p + d1]
+            g2[p + d1] = tmp[p - d1] + 4 * tmp[p] + 6 * tmp[p + d1]
+            z += 1
+        }
+        gy += 1
+    }
+
+    # Pass 3: Y axis (stride 578, extent 34)
+    let r2 := row_stride * 2
+    let r3 := row_stride * 3
+    mut i := 0
+    while i < row_stride {
+        tmp[i] = 6 * g2[i] + 4 * g2[row_stride + i] + g2[r2 + i]
+        tmp[row_stride + i] = 4 * g2[i] + 6 * g2[row_stride + i] + 4 * g2[r2 + i] + g2[r3 + i]
+        i += 1
+    }
+    gy = 2
+    while gy < BG_W - 2 {
+        let base := gy * row_stride
+        i = 0
+        while i < row_stride {
+            let p := base + i
+            tmp[p] = g2[p - r2] + 4 * (g2[p - row_stride] + g2[p + row_stride]) + 6 * g2[p] + g2[p + r2]
+            i += 1
+        }
+        gy += 1
+    }
+    let by := (BG_W - 2) * row_stride
+    i = 0
+    while i < row_stride {
+        let p := by + i
+        tmp[p] = g2[p - r2] + 4 * g2[p - row_stride] + 6 * g2[p] + 4 * g2[p + row_stride]
+        tmp[p + row_stride] = g2[p - row_stride] + 4 * g2[p] + 6 * g2[p + row_stride]
+        i += 1
+    }
+    return tmp
+}
+
+func bench_bilateral_grid_optimized() {
+    let img := g_bg_image
+    mut sums := make_arr(BG_CELLS, 0)
+    mut counts := make_arr(BG_CELLS, 0)
+
+    mut y := 0
+    while y < BG_N {
+        let yrow := y * BG_N
+        let gy_base := ((y + 4) / 8) * BG_W
+        mut x := 0
+        while x < BG_N {
+            let k := img[yrow + x]
+            let idx := (gy_base + (x + 4) / 8) * BG_DEPTH + (k + 8) / 16
+            sums[idx] = sums[idx] + k
+            counts[idx] = counts[idx] + 1
+            x += 1
+        }
+        y += 1
+    }
+
+    let bs := bg_blur_int_opt(sums)
+    let bc := bg_blur_int_opt(counts)
+
+    let across := BG_DEPTH
+    let down := BG_W * BG_DEPTH
+    mut total := 0
+    mut change := 0
+
+    y = 0
+    while y < BG_N {
+        let yrow := y * BG_N
+        let gy_base := (y / 8) * BG_W
+        let fy := y % 8
+        let iy := 8 - fy
+        mut x := 0
+        while x < BG_N {
+            let k := img[yrow + x]
+            let fx := x % 8
+            let ix := 8 - fx
+            let fz := k % 16
+            let iz := 16 - fz
+            let idx := (gy_base + x / 8) * BG_DEPTH + k / 16
+            let ia := idx + across
+            let id := idx + down
+            let ida := id + across
+
+            let s_low := (bs[idx] * ix + bs[ia] * fx) * iy + (bs[id] * ix + bs[ida] * fx) * fy
+            let s_hi := (bs[idx + 1] * ix + bs[ia + 1] * fx) * iy + (bs[id + 1] * ix + bs[ida + 1] * fx) * fy
+            let s_val := s_low * iz + s_hi * fz
+
+            let c_low := (bc[idx] * ix + bc[ia] * fx) * iy + (bc[id] * ix + bc[ida] * fx) * fy
+            let c_hi := (bc[idx + 1] * ix + bc[ia + 1] * fx) * iy + (bc[id + 1] * ix + bc[ida + 1] * fx) * fy
+            let c_val := c_low * iz + c_hi * fz
+
+            let rounded := to_int(to_float(s_val) / to_float(c_val) + 0.5)
+            total += rounded
+            let diff := rounded - k
+            if diff < 0 {
+                change -= diff
+            } else {
+                change += diff
+            }
+            x += 1
+        }
+        y += 1
+    }
+    return bit_xor(bit_shl(total, 32), change)
+}
+
+# ============================================================================
+# 2. Camera Pipe (384x384 Bayer raw -> 370x370 sharpened RGB)
+# ============================================================================
+let CP_N := 384
+let CP_P := 190
+let CP_M := 372
+
+func cp_init() {
+    mut state := 0
+    mut raw := make_arr(CP_N * CP_N, 0)
+    mut y := 0
+    while y < CP_N {
+        let yrow := y * CP_N
+        let y1 := y % 2
+        let y32 := y / 32
+        mut x := 0
+        while x < CP_N {
+            mut base := 0
+            if (x % 2) == y1 {
+                base = 32 + (768 * y) / CP_N
+            } else if y1 == 0 {
+                base = 32 + (768 * x) / CP_N
+            } else {
+                base = 32 + (384 * (x + y)) / CP_N
+            }
+            if (((x / 32) + y32) % 2) == 1 {
+                base += 160
+            }
+            state = splitmix64_step(state)
+            let r := splitmix64_mix(state)
+            if u64_shr(r, 54) == 0 {
+                raw[yrow + x] = 1023
+            } else {
+                raw[yrow + x] = base + bit_and(r, 63)
+            }
+            x += 1
+        }
+        y += 1
+    }
+
+    mut curve := make_arr(1024, 0)
+    let b := 2.0 - sqrt(2.0)
+    let a := 2.0 - 2.0 * b
+    mut v := 0
+    while v < 1024 {
+        if v <= 25 {
+            curve[v] = 0
+        } else {
+            let g := sqrt(to_float(v - 25) / 998.0)
+            mut z := 0.0
+            if g > 0.5 {
+                let h := 1.0 - g
+                z = 1.0 - (a * h * h + b * h)
+            } else {
+                z = a * g * g + b * g
+            }
+            curve[v] = to_int(z * 255.0 + 0.5)
+        }
+        v += 1
+    }
+    return [raw, curve]
+}
+
+let CP_DATA := cp_init()
+let g_cp_raw := CP_DATA[0]
+let g_cp_curve := CP_DATA[1]
+
+func cp_max(a, b) {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+func cp_min(a, b) {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+func cp_abs(a) {
+    if a < 0 {
+        return -a
+    }
+    return a
+}
+
+func cp_suppressed(raw, x, y) {
+    let i := y * CP_N + x
+    let brightest := cp_max(
+        cp_max(raw[i - 2], raw[i + 2]),
+        cp_max(raw[i - 2 * CP_N], raw[i + 2 * CP_N])
+    )
+    return cp_min(raw[i], brightest)
+}
+
+func cp_green(along, along_next, across, across_next) {
+    if cp_abs(across - across_next) < cp_abs(along - along_next) {
+        return (across + across_next + 1) / 2
+    }
+    return (along + along_next + 1) / 2
+}
+
+func bench_camera_pipe_idiomatic() {
+    let raw := g_cp_raw
+    let curve := g_cp_curve
+    let plane_sz := CP_P * CP_P
+    mut gr := make_arr(plane_sz, 0)
+    mut rr := make_arr(plane_sz, 0)
+    mut bb := make_arr(plane_sz, 0)
+    mut gb := make_arr(plane_sz, 0)
+
+    mut y := 0
+    while y < CP_P {
+        let ry := 2 * y + 2
+        let prow := y * CP_P
+        mut x := 0
+        while x < CP_P {
+            let i := prow + x
+            let rx := 2 * x + 2
+            gr[i] = cp_suppressed(raw, rx, ry)
+            rr[i] = cp_suppressed(raw, rx + 1, ry)
+            bb[i] = cp_suppressed(raw, rx, ry + 1)
+            gb[i] = cp_suppressed(raw, rx + 1, ry + 1)
+            x += 1
+        }
+        y += 1
+    }
+
+    mut g_r := make_arr(plane_sz, 0)
+    mut g_b := make_arr(plane_sz, 0)
+    y = 1
+    while y < CP_P - 1 {
+        let prow := y * CP_P
+        mut x := 1
+        while x < CP_P - 1 {
+            let i := prow + x
+            g_r[i] = cp_green(gb[i - CP_P], gb[i], gr[i + 1], gr[i])
+            g_b[i] = cp_green(gr[i + CP_P], gr[i], gb[i - 1], gb[i])
+            x += 1
+        }
+        y += 1
+    }
+
+    mut image := make_arr(CP_M * CP_M * 3, 0)
+    y = 2
+    while y < CP_P - 2 {
+        let prow := y * CP_P
+        let out_y0 := (2 * y - 4) * CP_M
+        let out_y1 := out_y0 + CP_M
+        mut x := 2
+        while x < CP_P - 2 {
+            let i := prow + x
+            let r_gr := gr[i] - (g_r[i] + g_r[i - 1] + 1) / 2 + (rr[i - 1] + rr[i] + 1) / 2
+            let b_gr := gr[i] - (g_b[i] + g_b[i - CP_P] + 1) / 2 + (bb[i] + bb[i - CP_P] + 1) / 2
+            let r_gb := gb[i] - (g_r[i] + g_r[i + CP_P] + 1) / 2 + (rr[i] + rr[i + CP_P] + 1) / 2
+            let b_gb := gb[i] - (g_b[i] + g_b[i + 1] + 1) / 2 + (bb[i] + bb[i + 1] + 1) / 2
+
+            let down_left := i + CP_P - 1
+            mut r_b := g_b[i] - (g_r[i] + g_r[down_left] + 1) / 2 + (rr[i] + rr[down_left] + 1) / 2
+            if cp_abs(rr[i] - rr[down_left]) >= cp_abs(rr[i - 1] - rr[i + CP_P]) {
+                r_b = g_b[i] - (g_r[i - 1] + g_r[i + CP_P] + 1) / 2 + (rr[i - 1] + rr[i + CP_P] + 1) / 2
+            }
+            let up_right := i - CP_P + 1
+            mut b_r := g_r[i] - (g_b[i] + g_b[up_right] + 1) / 2 + (bb[i] + bb[up_right] + 1) / 2
+            if cp_abs(bb[i] - bb[up_right]) >= cp_abs(bb[i + 1] - bb[i - CP_P]) {
+                b_r = g_r[i] - (g_b[i + 1] + g_b[i - CP_P] + 1) / 2 + (bb[i + 1] + bb[i - CP_P] + 1) / 2
+            }
+
+            let ox := 2 * x - 4
+            let o0 := (out_y0 + ox) * 3
+            let o1 := o0 + 3
+            let o2 := (out_y1 + ox) * 3
+            let o3 := o2 + 3
+
+            # Pixel 0: (r_gr, gr[i], b_gr)
+            let p0g := gr[i]
+            mut c0 := (-10220 + 548 * r_gr - 103 * p0g + 7 * b_gr) / 256
+            mut c1 := (-7254 - 96 * r_gr + 373 * p0g + 61 * b_gr) / 256
+            mut c2 := (-5562 - 30 * r_gr - 260 * p0g + 882 * b_gr) / 256
+            if c0 < 0 { c0 = 0 } else if c0 > 1023 { c0 = 1023 }
+            if c1 < 0 { c1 = 0 } else if c1 > 1023 { c1 = 1023 }
+            if c2 < 0 { c2 = 0 } else if c2 > 1023 { c2 = 1023 }
+            image[o0] = curve[c0]
+            image[o0 + 1] = curve[c1]
+            image[o0 + 2] = curve[c2]
+
+            # Pixel 1: (rr[i], g_r[i], b_r)
+            let p1r := rr[i]
+            let p1g := g_r[i]
+            c0 = (-10220 + 548 * p1r - 103 * p1g + 7 * b_r) / 256
+            c1 = (-7254 - 96 * p1r + 373 * p1g + 61 * b_r) / 256
+            c2 = (-5562 - 30 * p1r - 260 * p1g + 882 * b_r) / 256
+            if c0 < 0 { c0 = 0 } else if c0 > 1023 { c0 = 1023 }
+            if c1 < 0 { c1 = 0 } else if c1 > 1023 { c1 = 1023 }
+            if c2 < 0 { c2 = 0 } else if c2 > 1023 { c2 = 1023 }
+            image[o1] = curve[c0]
+            image[o1 + 1] = curve[c1]
+            image[o1 + 2] = curve[c2]
+
+            # Pixel 2: (r_b, g_b[i], bb[i])
+            let p2g := g_b[i]
+            let p2b := bb[i]
+            c0 = (-10220 + 548 * r_b - 103 * p2g + 7 * p2b) / 256
+            c1 = (-7254 - 96 * r_b + 373 * p2g + 61 * p2b) / 256
+            c2 = (-5562 - 30 * r_b - 260 * p2g + 882 * p2b) / 256
+            if c0 < 0 { c0 = 0 } else if c0 > 1023 { c0 = 1023 }
+            if c1 < 0 { c1 = 0 } else if c1 > 1023 { c1 = 1023 }
+            if c2 < 0 { c2 = 0 } else if c2 > 1023 { c2 = 1023 }
+            image[o2] = curve[c0]
+            image[o2 + 1] = curve[c1]
+            image[o2 + 2] = curve[c2]
+
+            # Pixel 3: (r_gb, gb[i], b_gb)
+            let p3g := gb[i]
+            c0 = (-10220 + 548 * r_gb - 103 * p3g + 7 * b_gb) / 256
+            c1 = (-7254 - 96 * r_gb + 373 * p3g + 61 * b_gb) / 256
+            c2 = (-5562 - 30 * r_gb - 260 * p3g + 882 * b_gb) / 256
+            if c0 < 0 { c0 = 0 } else if c0 > 1023 { c0 = 1023 }
+            if c1 < 0 { c1 = 0 } else if c1 > 1023 { c1 = 1023 }
+            if c2 < 0 { c2 = 0 } else if c2 > 1023 { c2 = 1023 }
+            image[o3] = curve[c0]
+            image[o3 + 1] = curve[c1]
+            image[o3 + 2] = curve[c2]
+
+            x += 1
+        }
+        y += 1
+    }
+
+    mut s0 := 0
+    mut s1 := 0
+    mut s2 := 0
+    mut hash := -3750763034362895579
+    let row3 := CP_M * 3
+    y = 1
+    while y < CP_M - 1 {
+        let rbase := y * row3
+        mut x := 1
+        while x < CP_M - 1 {
+            let pbase := rbase + x * 3
+            mut c := 0
+            while c < 3 {
+                let at := pbase + c
+                let b0 := (((image[at - 3 - row3] + image[at - 3 + row3] + 1) / 2) + image[at - 3] + 1) / 2
+                let b1 := (((image[at - row3] + image[at + row3] + 1) / 2) + image[at] + 1) / 2
+                let b2 := (((image[at + 3 - row3] + image[at + 3 + row3] + 1) / 2) + image[at + 3] + 1) / 2
+                let unsharp := (((b0 + b2 + 1) / 2) + b1 + 1) / 2
+                mut v := 2 * image[at] - unsharp
+                if v < 0 { v = 0 } else if v > 255 { v = 255 }
+                if c == 0 {
+                    s0 += v
+                } else if c == 1 {
+                    s1 += v
+                } else {
+                    s2 += v
+                }
+                hash = wrapping_mul(bit_xor(hash, v), 1099511628211)
+                c += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    return bit_xor(hash, wrapping_add(wrapping_add(s0, bit_shl(s1, 16)), bit_shl(s2, 32)))
+}
+
+func bench_camera_pipe_optimized() {
+    let raw := g_cp_raw
+    let curve := g_cp_curve
+    let row3 := CP_M * 3
+    let n2 := 2 * CP_N
+
+    # L1 rolling-row ring buffers (4 rows each)
+    mut gr := make_arr(4 * CP_P, 0)
+    mut rr := make_arr(4 * CP_P, 0)
+    mut bb := make_arr(4 * CP_P, 0)
+    mut gb := make_arr(4 * CP_P, 0)
+    mut g_r := make_arr(4 * CP_P, 0)
+    mut g_b := make_arr(4 * CP_P, 0)
+    mut rgb := make_arr(4 * row3, 0)
+    mut vb := make_arr(row3, 0)
+
+    # Prime stage 1 rows 0..3
+    mut py := 0
+    while py < 4 {
+        let sb := (py % 4) * CP_P
+        let r0 := (2 * py + 2) * CP_N
+        let r1 := r0 + CP_N
+        mut x := 0
+        while x < CP_P {
+            let rx := 2 * x + 2
+            let i0 := r0 + rx
+            mut m0 := raw[i0 - 2]
+            if raw[i0 + 2] > m0 { m0 = raw[i0 + 2] }
+            if raw[i0 - n2] > m0 { m0 = raw[i0 - n2] }
+            if raw[i0 + n2] > m0 { m0 = raw[i0 + n2] }
+            if raw[i0] < m0 { gr[sb + x] = raw[i0] } else { gr[sb + x] = m0 }
+
+            let i1 := i0 + 1
+            mut m1 := raw[i1 - 2]
+            if raw[i1 + 2] > m1 { m1 = raw[i1 + 2] }
+            if raw[i1 - n2] > m1 { m1 = raw[i1 - n2] }
+            if raw[i1 + n2] > m1 { m1 = raw[i1 + n2] }
+            if raw[i1] < m1 { rr[sb + x] = raw[i1] } else { rr[sb + x] = m1 }
+
+            let i2 := r1 + rx
+            mut m2 := raw[i2 - 2]
+            if raw[i2 + 2] > m2 { m2 = raw[i2 + 2] }
+            if raw[i2 - n2] > m2 { m2 = raw[i2 - n2] }
+            if raw[i2 + n2] > m2 { m2 = raw[i2 + n2] }
+            if raw[i2] < m2 { bb[sb + x] = raw[i2] } else { bb[sb + x] = m2 }
+
+            let i3 := i2 + 1
+            mut m3 := raw[i3 - 2]
+            if raw[i3 + 2] > m3 { m3 = raw[i3 + 2] }
+            if raw[i3 - n2] > m3 { m3 = raw[i3 - n2] }
+            if raw[i3 + n2] > m3 { m3 = raw[i3 + n2] }
+            if raw[i3] < m3 { gb[sb + x] = raw[i3] } else { gb[sb + x] = m3 }
+            x += 1
+        }
+        py += 1
+    }
+
+    # Prime stage 2 rows 1..2
+    py = 1
+    while py <= 2 {
+        let bm := ((py - 1) % 4) * CP_P
+        let b0 := (py % 4) * CP_P
+        let bp := ((py + 1) % 4) * CP_P
+        mut x := 1
+        while x < CP_P - 1 {
+            let a0 := gb[bm + x]
+            let a1 := gb[b0 + x]
+            let c0 := gr[b0 + x + 1]
+            let c1 := gr[b0 + x]
+            mut da := a0 - a1
+            if da < 0 { da = -da }
+            mut dc := c0 - c1
+            if dc < 0 { dc = -dc }
+            if dc < da { g_r[b0 + x] = (c0 + c1 + 1) / 2 } else { g_r[b0 + x] = (a0 + a1 + 1) / 2 }
+
+            let d0 := gr[bp + x]
+            let d1 := c1
+            let e0 := gb[b0 + x - 1]
+            let e1 := a1
+            mut dd := d0 - d1
+            if dd < 0 { dd = -dd }
+            mut de := e0 - e1
+            if de < 0 { de = -de }
+            if de < dd { g_b[b0 + x] = (e0 + e1 + 1) / 2 } else { g_b[b0 + x] = (d0 + d1 + 1) / 2 }
+            x += 1
+        }
+        py += 1
+    }
+
+    mut s0 := 0
+    mut s1 := 0
+    mut s2 := 0
+    mut hash := -3750763034362895579
+
+    mut y := 2
+    while y < CP_P - 2 {
+        # Stage 1 for row y + 2
+        let py1 := y + 2
+        let sb1 := (py1 % 4) * CP_P
+        let r0 := (2 * py1 + 2) * CP_N
+        let r1 := r0 + CP_N
+        mut x := 0
+        while x < CP_P {
+            let rx := 2 * x + 2
+            let i0 := r0 + rx
+            mut m0 := raw[i0 - 2]
+            if raw[i0 + 2] > m0 { m0 = raw[i0 + 2] }
+            if raw[i0 - n2] > m0 { m0 = raw[i0 - n2] }
+            if raw[i0 + n2] > m0 { m0 = raw[i0 + n2] }
+            if raw[i0] < m0 { gr[sb1 + x] = raw[i0] } else { gr[sb1 + x] = m0 }
+
+            let i1 := i0 + 1
+            mut m1 := raw[i1 - 2]
+            if raw[i1 + 2] > m1 { m1 = raw[i1 + 2] }
+            if raw[i1 - n2] > m1 { m1 = raw[i1 - n2] }
+            if raw[i1 + n2] > m1 { m1 = raw[i1 + n2] }
+            if raw[i1] < m1 { rr[sb1 + x] = raw[i1] } else { rr[sb1 + x] = m1 }
+
+            let i2 := r1 + rx
+            mut m2 := raw[i2 - 2]
+            if raw[i2 + 2] > m2 { m2 = raw[i2 + 2] }
+            if raw[i2 - n2] > m2 { m2 = raw[i2 - n2] }
+            if raw[i2 + n2] > m2 { m2 = raw[i2 + n2] }
+            if raw[i2] < m2 { bb[sb1 + x] = raw[i2] } else { bb[sb1 + x] = m2 }
+
+            let i3 := i2 + 1
+            mut m3 := raw[i3 - 2]
+            if raw[i3 + 2] > m3 { m3 = raw[i3 + 2] }
+            if raw[i3 - n2] > m3 { m3 = raw[i3 - n2] }
+            if raw[i3 + n2] > m3 { m3 = raw[i3 + n2] }
+            if raw[i3] < m3 { gb[sb1 + x] = raw[i3] } else { gb[sb1 + x] = m3 }
+            x += 1
+        }
+
+        # Stage 2 for row y + 1
+        let py2 := y + 1
+        let bm2 := (y % 4) * CP_P
+        let b02 := (py2 % 4) * CP_P
+        let bp2 := (py1 % 4) * CP_P
+        x = 1
+        while x < CP_P - 1 {
+            let a0 := gb[bm2 + x]
+            let a1 := gb[b02 + x]
+            let c0 := gr[b02 + x + 1]
+            let c1 := gr[b02 + x]
+            mut da := a0 - a1
+            if da < 0 { da = -da }
+            mut dc := c0 - c1
+            if dc < 0 { dc = -dc }
+            if dc < da { g_r[b02 + x] = (c0 + c1 + 1) / 2 } else { g_r[b02 + x] = (a0 + a1 + 1) / 2 }
+
+            let d0 := gr[bp2 + x]
+            let d1 := c1
+            let e0 := gb[b02 + x - 1]
+            let e1 := a1
+            mut dd := d0 - d1
+            if dd < 0 { dd = -dd }
+            mut de := e0 - e1
+            if de < 0 { de = -de }
+            if de < dd { g_b[b02 + x] = (e0 + e1 + 1) / 2 } else { g_b[b02 + x] = (d0 + d1 + 1) / 2 }
+            x += 1
+        }
+
+        # Stage 3: Demosaic + color matrix + tone curve into rgb ring
+        let sm := ((y - 1) % 4) * CP_P
+        let sc := (y % 4) * CP_P
+        let sp := ((y + 1) % 4) * CP_P
+
+        let ry0 := 2 * y - 4
+        let ry1 := ry0 + 1
+        let out0 := (ry0 % 4) * row3
+        let out1 := (ry1 % 4) * row3
+
+        x = 2
+        while x < CP_P - 2 {
+            let grv := gr[sc + x]
+            let rrv := rr[sc + x]
+            let bbv := bb[sc + x]
+            let gbv := gb[sc + x]
+            let gr_v := g_r[sc + x]
+            let gb_v := g_b[sc + x]
+
+            let r_gr := grv - (gr_v + g_r[sc + x - 1] + 1) / 2 + (rr[sc + x - 1] + rrv + 1) / 2
+            let b_gr := grv - (gb_v + g_b[sm + x] + 1) / 2 + (bbv + bb[sm + x] + 1) / 2
+            let r_gb := gbv - (gr_v + g_r[sp + x] + 1) / 2 + (rrv + rr[sp + x] + 1) / 2
+            let b_gb := gbv - (gb_v + g_b[sc + x + 1] + 1) / 2 + (bbv + bb[sc + x + 1] + 1) / 2
+
+            mut dr1 := rrv - rr[sp + x - 1]
+            if dr1 < 0 { dr1 = -dr1 }
+            mut dr2 := rr[sc + x - 1] - rr[sp + x]
+            if dr2 < 0 { dr2 = -dr2 }
+            mut r_b := 0
+            if dr1 < dr2 {
+                r_b = gb_v - (gr_v + g_r[sp + x - 1] + 1) / 2 + (rrv + rr[sp + x - 1] + 1) / 2
+            } else {
+                r_b = gb_v - (g_r[sc + x - 1] + g_r[sp + x] + 1) / 2 + (rr[sc + x - 1] + rr[sp + x] + 1) / 2
+            }
+
+            mut db1 := bbv - bb[sm + x + 1]
+            if db1 < 0 { db1 = -db1 }
+            mut db2 := bb[sc + x + 1] - bb[sm + x]
+            if db2 < 0 { db2 = -db2 }
+            mut b_r := 0
+            if db1 < db2 {
+                b_r = gr_v - (gb_v + g_b[sm + x + 1] + 1) / 2 + (bbv + bb[sm + x + 1] + 1) / 2
+            } else {
+                b_r = gr_v - (g_b[sc + x + 1] + g_b[sm + x] + 1) / 2 + (bb[sc + x + 1] + bb[sm + x] + 1) / 2
+            }
+
+            let ox := (2 * x - 4) * 3
+            let o0 := out0 + ox
+            let o1 := o0 + 3
+            let o2 := out1 + ox
+            let o3 := o2 + 3
+
+            mut c0 := (-10220 + 548 * r_gr - 103 * grv + 7 * b_gr) / 256
+            mut c1 := (-7254 - 96 * r_gr + 373 * grv + 61 * b_gr) / 256
+            mut c2 := (-5562 - 30 * r_gr - 260 * grv + 882 * b_gr) / 256
+            if c0 < 0 { c0 = 0 } else if c0 > 1023 { c0 = 1023 }
+            if c1 < 0 { c1 = 0 } else if c1 > 1023 { c1 = 1023 }
+            if c2 < 0 { c2 = 0 } else if c2 > 1023 { c2 = 1023 }
+            rgb[o0] = curve[c0]
+            rgb[o0 + 1] = curve[c1]
+            rgb[o0 + 2] = curve[c2]
+
+            c0 = (-10220 + 548 * rrv - 103 * gr_v + 7 * b_r) / 256
+            c1 = (-7254 - 96 * rrv + 373 * gr_v + 61 * b_r) / 256
+            c2 = (-5562 - 30 * rrv - 260 * gr_v + 882 * b_r) / 256
+            if c0 < 0 { c0 = 0 } else if c0 > 1023 { c0 = 1023 }
+            if c1 < 0 { c1 = 0 } else if c1 > 1023 { c1 = 1023 }
+            if c2 < 0 { c2 = 0 } else if c2 > 1023 { c2 = 1023 }
+            rgb[o1] = curve[c0]
+            rgb[o1 + 1] = curve[c1]
+            rgb[o1 + 2] = curve[c2]
+
+            c0 = (-10220 + 548 * r_b - 103 * gb_v + 7 * bbv) / 256
+            c1 = (-7254 - 96 * r_b + 373 * gb_v + 61 * bbv) / 256
+            c2 = (-5562 - 30 * r_b - 260 * gb_v + 882 * bbv) / 256
+            if c0 < 0 { c0 = 0 } else if c0 > 1023 { c0 = 1023 }
+            if c1 < 0 { c1 = 0 } else if c1 > 1023 { c1 = 1023 }
+            if c2 < 0 { c2 = 0 } else if c2 > 1023 { c2 = 1023 }
+            rgb[o2] = curve[c0]
+            rgb[o2 + 1] = curve[c1]
+            rgb[o2 + 2] = curve[c2]
+
+            c0 = (-10220 + 548 * r_gb - 103 * gbv + 7 * b_gb) / 256
+            c1 = (-7254 - 96 * r_gb + 373 * gbv + 61 * b_gb) / 256
+            c2 = (-5562 - 30 * r_gb - 260 * gbv + 882 * b_gb) / 256
+            if c0 < 0 { c0 = 0 } else if c0 > 1023 { c0 = 1023 }
+            if c1 < 0 { c1 = 0 } else if c1 > 1023 { c1 = 1023 }
+            if c2 < 0 { c2 = 0 } else if c2 > 1023 { c2 = 1023 }
+            rgb[o3] = curve[c0]
+            rgb[o3 + 1] = curve[c1]
+            rgb[o3 + 2] = curve[c2]
+            x += 1
+        }
+
+        # Stage 4: Sharpen ry0 - 1 (when ry0 >= 2) and ry1 - 1 (when ry1 >= 2)
+        if ry0 >= 2 {
+            let p_row := ((ry0 - 2) % 4) * row3
+            let c_row := ((ry0 - 1) % 4) * row3
+            let n_row := out0
+            mut k := 0
+            while k < row3 {
+                vb[k] = (((rgb[p_row + k] + rgb[n_row + k] + 1) / 2) + rgb[c_row + k] + 1) / 2
+                k += 1
+            }
+            x = 1
+            while x < CP_M - 1 {
+                let o := x * 3
+                let u0 := (((vb[o - 3] + vb[o + 3] + 1) / 2) + vb[o] + 1) / 2
+                mut v0 := 2 * rgb[c_row + o] - u0
+                if v0 < 0 { v0 = 0 } else if v0 > 255 { v0 = 255 }
+                let u1 := (((vb[o - 2] + vb[o + 4] + 1) / 2) + vb[o + 1] + 1) / 2
+                mut v1 := 2 * rgb[c_row + o + 1] - u1
+                if v1 < 0 { v1 = 0 } else if v1 > 255 { v1 = 255 }
+                let u2 := (((vb[o - 1] + vb[o + 5] + 1) / 2) + vb[o + 2] + 1) / 2
+                mut v2 := 2 * rgb[c_row + o + 2] - u2
+                if v2 < 0 { v2 = 0 } else if v2 > 255 { v2 = 255 }
+                s0 += v0
+                s1 += v1
+                s2 += v2
+                hash = wrapping_mul(bit_xor(hash, v0), 1099511628211)
+                hash = wrapping_mul(bit_xor(hash, v1), 1099511628211)
+                hash = wrapping_mul(bit_xor(hash, v2), 1099511628211)
+                x += 1
+            }
+        }
+        if ry1 >= 2 {
+            let p_row := ((ry1 - 2) % 4) * row3
+            let c_row := ((ry1 - 1) % 4) * row3
+            let n_row := out1
+            mut k := 0
+            while k < row3 {
+                vb[k] = (((rgb[p_row + k] + rgb[n_row + k] + 1) / 2) + rgb[c_row + k] + 1) / 2
+                k += 1
+            }
+            x = 1
+            while x < CP_M - 1 {
+                let o := x * 3
+                let u0 := (((vb[o - 3] + vb[o + 3] + 1) / 2) + vb[o] + 1) / 2
+                mut v0 := 2 * rgb[c_row + o] - u0
+                if v0 < 0 { v0 = 0 } else if v0 > 255 { v0 = 255 }
+                let u1 := (((vb[o - 2] + vb[o + 4] + 1) / 2) + vb[o + 1] + 1) / 2
+                mut v1 := 2 * rgb[c_row + o + 1] - u1
+                if v1 < 0 { v1 = 0 } else if v1 > 255 { v1 = 255 }
+                let u2 := (((vb[o - 1] + vb[o + 5] + 1) / 2) + vb[o + 2] + 1) / 2
+                mut v2 := 2 * rgb[c_row + o + 2] - u2
+                if v2 < 0 { v2 = 0 } else if v2 > 255 { v2 = 255 }
+                s0 += v0
+                s1 += v1
+                s2 += v2
+                hash = wrapping_mul(bit_xor(hash, v0), 1099511628211)
+                hash = wrapping_mul(bit_xor(hash, v1), 1099511628211)
+                hash = wrapping_mul(bit_xor(hash, v2), 1099511628211)
+                x += 1
+            }
+        }
+        y += 1
+    }
+
+    return bit_xor(hash, wrapping_add(wrapping_add(s0, bit_shl(s1, 16)), bit_shl(s2, 32)))
+}
+
+# ============================================================================
+# 3. Non-Local Means Denoiser (96x96 dyadic f64, radius=3 -> 7x7 search x 7x7 patch)
+# ============================================================================
+let NL_N := 96
+let NL_RADIUS := 3
+let NL_SIDE := 7
+let NL_P := 102
+let NL_PAD := 108
+
+func nl_clamp(i, n) {
+    if i < 0 {
+        return 0
+    }
+    if i >= n {
+        return n - 1
+    }
+    return i
+}
+
+func nl_init() {
+    mut seed := 42
+    mut img := make_arr(NL_N * NL_N, 0.0)
+    mut y := 0
+    while y < NL_N {
+        let yrow := y * NL_N
+        mut x := 0
+        while x < NL_N {
+            let grad := (768 * (x + y)) / (2 * NL_N)
+            seed = splitmix64_step(seed)
+            let noise := u64_shr(splitmix64_mix(seed), 56)
+            img[yrow + x] = to_float(grad + noise) * (1.0 / 1024.0)
+            x += 1
+        }
+        y += 1
+    }
+    mut padded := make_arr(NL_PAD * NL_PAD, 0.0)
+    y = 0
+    while y < NL_PAD {
+        let sy := nl_clamp(y - 2 * NL_RADIUS, NL_N) * NL_N
+        let prow := y * NL_PAD
+        mut x := 0
+        while x < NL_PAD {
+            let sx := nl_clamp(x - 2 * NL_RADIUS, NL_N)
+            padded[prow + x] = img[sy + sx]
+            x += 1
+        }
+        y += 1
+    }
+    return [img, padded]
+}
+
+let NL_DATA := nl_init()
+let g_nl_image := NL_DATA[0]
+let g_nl_padded := NL_DATA[1]
+
+func nl_pixel(img, x, y) {
+    return img[nl_clamp(y, NL_N) * NL_N + nl_clamp(x, NL_N)]
+}
+
+func nl_weight(dist) {
+    mut w := 1.0 - dist / 180.0
+    if w < 0.0 {
+        return 0.0
+    }
+    w = w * w
+    w = w * w
+    w = w * w
+    w = w * w
+    w = w * w
+    w = w * w
+    w = w * w
+    w = w * w
+    return w
+}
+
+func bench_nl_means_idiomatic() {
+    let img := g_nl_image
+    mut differences := make_arr(NL_P * NL_P, 0.0)
+    mut columns := make_arr(NL_N * NL_P, 0.0)
+    mut sums := make_arr(NL_N * NL_N, 0.0)
+    mut weights := make_arr(NL_N * NL_N, 0.0)
+
+    mut dy := -NL_RADIUS
+    while dy <= NL_RADIUS {
+        mut dx := -NL_RADIUS
+        while dx <= NL_RADIUS {
+            mut y := 0
+            while y < NL_P {
+                let drow := y * NL_P
+                mut x := 0
+                while x < NL_P {
+                    let d := nl_pixel(img, x - NL_RADIUS, y - NL_RADIUS) - nl_pixel(img, x - NL_RADIUS + dx, y - NL_RADIUS + dy)
+                    differences[drow + x] = d * d
+                    x += 1
+                }
+                y += 1
+            }
+            y = 0
+            while y < NL_N {
+                let crow := y * NL_P
+                mut x := 0
+                while x < NL_P {
+                    mut s := 0.0
+                    mut t := 0
+                    while t < NL_SIDE {
+                        s += differences[(y + t) * NL_P + x]
+                        t += 1
+                    }
+                    columns[crow + x] = s
+                    x += 1
+                }
+                y += 1
+            }
+            y = 0
+            while y < NL_N {
+                let crow := y * NL_P
+                let srow := y * NL_N
+                mut x := 0
+                while x < NL_N {
+                    mut dist := 0.0
+                    mut t := 0
+                    while t < NL_SIDE {
+                        dist += columns[crow + x + t]
+                        t += 1
+                    }
+                    let w := nl_weight(dist)
+                    sums[srow + x] = sums[srow + x] + w * nl_pixel(img, x + dx, y + dy)
+                    weights[srow + x] = weights[srow + x] + w
+                    x += 1
+                }
+                y += 1
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+
+    mut sum := 0
+    mut i := 0
+    while i < NL_N * NL_N {
+        sum += to_int((sums[i] / weights[i]) * 255.0 + 0.5)
+        i += 1
+    }
+    return sum
+}
+
+func bench_nl_means_optimized() {
+    let img := g_nl_image
+    let pad := g_nl_padded
+    mut sums := make_arr(NL_N * NL_N, 0.0)
+    mut weights := make_arr(NL_N * NL_N, 0.0)
+    mut diff_ring := make_arr(8 * NL_P, 0.0)
+    mut col_sum := make_arr(NL_P, 0.0)
+    mut pref := make_arr(NL_P + 1, 0.0)
+
+    mut dy := -NL_RADIUS
+    while dy <= NL_RADIUS {
+        mut dx := -NL_RADIUS
+        while dx <= NL_RADIUS {
+            if dx == 0 && dy == 0 {
+                mut i := 0
+                while i < NL_N * NL_N {
+                    sums[i] = sums[i] + img[i]
+                    weights[i] = weights[i] + 1.0
+                    i += 1
+                }
+                dx += 1
+                continue
+            }
+
+            mut x := 0
+            while x < NL_P {
+                col_sum[x] = 0.0
+                x += 1
+            }
+
+            # Prime first 7 diff rows into ring buffer
+            mut ry := 0
+            while ry < NL_SIDE {
+                let a_base := (ry + NL_RADIUS) * NL_PAD + NL_RADIUS
+                let b_base := (ry + NL_RADIUS + dy) * NL_PAD + (NL_RADIUS + dx)
+                let dr_base := (ry % 8) * NL_P
+                x = 0
+                while x < NL_P {
+                    let d := pad[a_base + x] - pad[b_base + x]
+                    let d2 := d * d
+                    diff_ring[dr_base + x] = d2
+                    col_sum[x] = col_sum[x] + d2
+                    x += 1
+                }
+                ry += 1
+            }
+
+            mut y := 0
+            while y < NL_N {
+                if y > 0 {
+                    let add_y := y + NL_SIDE - 1
+                    let a_base := (add_y + NL_RADIUS) * NL_PAD + NL_RADIUS
+                    let b_base := (add_y + NL_RADIUS + dy) * NL_PAD + (NL_RADIUS + dx)
+                    let dr_new := (add_y % 8) * NL_P
+                    let dr_old := ((y - 1) % 8) * NL_P
+                    x = 0
+                    while x < NL_P {
+                        let d := pad[a_base + x] - pad[b_base + x]
+                        let d2 := d * d
+                        let old := diff_ring[dr_old + x]
+                        diff_ring[dr_new + x] = d2
+                        col_sum[x] = (col_sum[x] - old) + d2
+                        x += 1
+                    }
+                }
+
+                mut acc := 0.0
+                pref[0] = 0.0
+                mut px := 0
+                while px < NL_P {
+                    acc += col_sum[px]
+                    pref[px + 1] = acc
+                    px += 1
+                }
+
+                let s_base := y * NL_N
+                let nbr_base := (y + 2 * NL_RADIUS + dy) * NL_PAD + (2 * NL_RADIUS + dx)
+                x = 0
+                while x < NL_N {
+                    let dist := pref[x + NL_SIDE] - pref[x]
+                    mut w := 1.0 - dist / 180.0
+                    if w > 0.0 {
+                        w = w * w
+                        w = w * w
+                        w = w * w
+                        w = w * w
+                        w = w * w
+                        w = w * w
+                        w = w * w
+                        w = w * w
+                        sums[s_base + x] = sums[s_base + x] + w * pad[nbr_base + x]
+                        weights[s_base + x] = weights[s_base + x] + w
+                    }
+                    x += 1
+                }
+                y += 1
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+
+    mut sum := 0
+    mut i := 0
+    while i < NL_N * NL_N {
+        sum += to_int((sums[i] / weights[i]) * 255.0 + 0.5)
+        i += 1
+    }
+    return sum
+}
+
+# ============================================================================
+# 4. Jacobi-2D 5-Point Stencil (256x256 f64 x 30 full ping-pong steps)
+# ============================================================================
+let JAC_N := 256
+let JAC_STEPS := 30
+
+func jac_init() {
+    let inv_n := 1.0 / 256.0
+    mut init_a := make_arr(JAC_N * JAC_N, 0.0)
+    mut init_b := make_arr(JAC_N * JAC_N, 0.0)
+    mut i := 0
+    while i < JAC_N {
+        let r := i * JAC_N
+        mut j := 0
+        while j < JAC_N {
+            init_a[r + j] = to_float(i * (j + 2) + 2) * inv_n
+            init_b[r + j] = to_float(i * (j + 3) + 3) * inv_n
+            j += 1
+        }
+        i += 1
+    }
+    return [init_a, init_b]
+}
+
+let JAC_DATA := jac_init()
+let g_jac_init_a := JAC_DATA[0]
+let g_jac_init_b := JAC_DATA[1]
+
+func bench_jacobi_2d_idiomatic() {
+    let total_sz := JAC_N * JAC_N
+    mut a := make_arr(total_sz, 0.0)
+    mut b := make_arr(total_sz, 0.0)
+    mut idx := 0
+    while idx < total_sz {
+        a[idx] = g_jac_init_a[idx]
+        b[idx] = g_jac_init_b[idx]
+        idx += 1
+    }
+
+    mut t := 0
+    while t < JAC_STEPS {
+        mut i := 1
+        while i < JAC_N - 1 {
+            let r := i * JAC_N
+            mut j := 1
+            while j < JAC_N - 1 {
+                b[r + j] = 0.2 * ((((a[r + j] + a[r + j - 1]) + a[r + j + 1]) + a[r + JAC_N + j]) + a[r - JAC_N + j])
+                j += 1
+            }
+            i += 1
+        }
+        i = 1
+        while i < JAC_N - 1 {
+            let r := i * JAC_N
+            mut j := 1
+            while j < JAC_N - 1 {
+                a[r + j] = 0.2 * ((((b[r + j] + b[r + j - 1]) + b[r + j + 1]) + b[r + JAC_N + j]) + b[r - JAC_N + j])
+                j += 1
+            }
+            i += 1
+        }
+        t += 1
+    }
+
+    mut sum := 0.0
+    idx = 0
+    while idx < total_sz {
+        let v := a[idx]
+        sum = sum + v
+        idx += 1
+    }
+    return to_int((sum / to_float(total_sz)) * 1000000.0 + 0.5)
+}
+
+func bench_jacobi_2d_optimized() {
+    let total_sz := JAC_N * JAC_N
+    let init_a := g_jac_init_a
+    let init_b := g_jac_init_b
+    mut a := make_arr(total_sz, 0.0)
+    mut idx := 0
+    while idx < total_sz {
+        a[idx] = init_a[idx]
+        idx += 1
+    }
+
+    mut b_prev := make_arr(JAC_N, 0.0)
+    mut b_cur := make_arr(JAC_N, 0.0)
+    mut b_next := make_arr(JAC_N, 0.0)
+    let bot_off := (JAC_N - 1) * JAC_N
+
+    mut t := 0
+    while t < JAC_STEPS {
+        mut j := 0
+        while j < JAC_N {
+            b_prev[j] = init_b[j]
+            j += 1
+        }
+        b_cur[0] = init_b[JAC_N]
+        b_cur[JAC_N - 1] = init_b[2 * JAC_N - 1]
+        j = 1
+        while j < JAC_N - 1 {
+            b_cur[j] = 0.2 * ((((a[JAC_N + j] + a[JAC_N + j - 1]) + a[JAC_N + j + 1]) + a[2 * JAC_N + j]) + a[j])
+            j += 1
+        }
+
+        mut i := 2
+        while i < JAC_N - 1 {
+            let r_up := (i - 1) * JAC_N
+            let r_mid := i * JAC_N
+            let r_dn := (i + 1) * JAC_N
+            b_next[0] = init_b[r_mid]
+            b_next[JAC_N - 1] = init_b[r_mid + JAC_N - 1]
+            j = 1
+            while j < JAC_N - 1 {
+                b_next[j] = 0.2 * ((((a[r_mid + j] + a[r_mid + j - 1]) + a[r_mid + j + 1]) + a[r_dn + j]) + a[r_up + j])
+                j += 1
+            }
+            j = 1
+            while j < JAC_N - 1 {
+                a[r_up + j] = 0.2 * ((((b_cur[j] + b_cur[j - 1]) + b_cur[j + 1]) + b_next[j]) + b_prev[j])
+                j += 1
+            }
+            mut tmp := b_prev
+            b_prev = b_cur
+            b_cur = b_next
+            b_next = tmp
+            tmp = 0
+            i += 1
+        }
+
+        let r_last := (JAC_N - 2) * JAC_N
+        j = 1
+        while j < JAC_N - 1 {
+            a[r_last + j] = 0.2 * ((((b_cur[j] + b_cur[j - 1]) + b_cur[j + 1]) + init_b[bot_off + j]) + b_prev[j])
+            j += 1
+        }
+        t += 1
+    }
+
+    mut s0 := 0.0
+    mut s1 := 0.0
+    mut s2 := 0.0
+    mut s3 := 0.0
+    idx = 0
+    while idx < total_sz {
+        s0 = s0 + a[idx]
+        s1 = s1 + a[idx + 1]
+        s2 = s2 + a[idx + 2]
+        s3 = s3 + a[idx + 3]
+        idx += 4
+    }
+    let sum := (s0 + s1) + (s2 + s3)
+    return to_int((sum / to_float(total_sz)) * 1000000.0 + 0.5)
+}
+
+bench_run("bilateral_grid", "idiomatic", bench_bilateral_grid_idiomatic, 10000000, 5)
+bench_run("bilateral_grid", "optimized", bench_bilateral_grid_optimized, 10000000, 5)
+bench_run("camera_pipe", "idiomatic", bench_camera_pipe_idiomatic, 10000000, 5)
+bench_run("camera_pipe", "optimized", bench_camera_pipe_optimized, 10000000, 5)
+bench_run("nl_means", "idiomatic", bench_nl_means_idiomatic, 10000000, 5)
+bench_run("nl_means", "optimized", bench_nl_means_optimized, 10000000, 5)
+bench_run("jacobi_2d", "idiomatic", bench_jacobi_2d_idiomatic, 10000000, 5)
+bench_run("jacobi_2d", "optimized", bench_jacobi_2d_optimized, 10000000, 5)

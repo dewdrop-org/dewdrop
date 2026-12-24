@@ -4,7 +4,8 @@ use bench_common::{bench_run, splitmix64_next};
 use std::fmt::Write as _;
 use std::hint::black_box;
 
-const SORT_N: usize = 100_000;
+const SORT_N: usize = 1_000_000;
+const QUERY_N: usize = 100_000;
 const TEXT_LEN: usize = 524_288;
 
 fn hash_u64_arr(a: &[u64]) -> u64 {
@@ -470,8 +471,8 @@ fn main() {
     let mut sorted_u64 = src_u64.clone();
     sorted_u64.sort_unstable();
     let mut qst = 0xCAFEBABE12345678u64;
-    let mut queries = Vec::with_capacity(SORT_N);
-    for i in 0..SORT_N {
+    let mut queries = Vec::with_capacity(QUERY_N);
+    for i in 0..QUERY_N {
         let r = splitmix64_next(&mut qst);
         if (i & 1) == 0 {
             queries.push(sorted_u64[(r as usize) % SORT_N]);

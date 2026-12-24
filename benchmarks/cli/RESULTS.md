@@ -1,33 +1,33 @@
 # Dewdrop CLI Tools Benchmark Results
 
-Corpus: `cli-suite-corpus-v3` · Runs: `7` (pinned CPU `4`), `LC_ALL=C`, upfront SHA-256 stdout + exit-code parity gate · Total Dewdrop build: `546.3 ms`.
+Corpus: `cli-suite-corpus-v3` · Runs: `7` (pinned CPU `4`), `LC_ALL=C`, upfront SHA-256 stdout + exit-code parity gate · Total Dewdrop build: `787.3 ms`.
 
-| Lane | Workload | System Rival | Dewdrop (`dw*`) | Blood (`b*`) | UltraLang (`ultra*`) | Dew / Rival | Dew / Blood |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `grep` | `log_count` | 5.32 ms (rg) | 11.70 ms | 4.12 ms | 133.59 ms | 2.20× | 2.84× |
-| `grep` | `tree_count` | 59.69 ms (rg) | 44.39 ms | 34.22 ms | — | 0.74× | 1.30× |
-| `fd` | `tree_ext` | 10.61 ms (fd) | 3.56 ms | 3.86 ms | — | 0.34× | 0.92× |
-| `fd` | `tree_match` | 10.45 ms (fd) | 3.45 ms | 3.74 ms | — | 0.33× | 0.92× |
-| `jq` | `ndjson_levels` | 171.91 ms (jq) | 17.53 ms | 18.90 ms | 427.79 ms | 0.10× | 0.93× |
-| `jq` | `ndjson_select` | 207.95 ms (jq) | 20.30 ms | 21.40 ms | — | 0.10× | 0.95× |
-| `jq` | `json_array_select` | 288.42 ms (jq) | 16.57 ms | 18.63 ms | — | 0.06× | 0.89× |
-| `diff` | `unified50k` | 7.30 ms (diff) | 2.94 ms | 2.83 ms | — | 0.40× | 1.04× |
-| `wc` | `log_lines` | 4.62 ms (wc) | 4.12 ms | 4.70 ms | — | 0.89× | 0.88× |
-| `wc` | `log_chars` | 1.00 ms (wc) | 0.72 ms | 1.10 ms | — | 0.72× | 0.65× |
-| `wc` | `tsv_words` | 16.93 ms (wc) | 2.22 ms | 2.63 ms | — | 0.13× | 0.84× |
-| `sed` | `log_sub` | 54.86 ms (sed) | 15.20 ms | 5.97 ms | 237.35 ms | 0.28× | 2.55× |
-| `sed` | `log_delete` | 52.58 ms (sed) | 13.43 ms | 6.31 ms | 233.77 ms | 0.26× | 2.13× |
-| `sed` | `log_filter` | 40.58 ms (sed) | 12.59 ms | 6.23 ms | 140.64 ms | 0.31× | 2.02× |
-| `sed` | `log_ere_multi` | 301.16 ms (sed) | 44.55 ms | 54.45 ms | — | 0.15× | 0.82× |
-| `sort` | `lex_1t` | 137.72 ms (sort) | 133.66 ms | 44.64 ms | 28751.57 ms | 0.97× | 2.99× |
-| `sort` | `numeric_1t` | 179.81 ms (sort) | 20.06 ms | 15.79 ms | 28358.81 ms | 0.11× | 1.27× |
-| `sort` | `unique_1t` | 101.57 ms (sort) | 18.42 ms | 15.67 ms | 28263.52 ms | 0.18× | 1.18× |
-| `sort` | `reverse_1t` | 102.78 ms (sort) | 19.72 ms | 14.06 ms | 28352.61 ms | 0.19× | 1.40× |
-| `du` | `tree_sb_1t` | 12.87 ms (du) | 12.64 ms | 13.13 ms | — | 0.98× | 0.96× |
-| `du` | `tree_sk_1t` | 13.02 ms (du) | 11.77 ms | 12.92 ms | — | 0.90× | 0.91× |
-| `du` | `tree_b_1t` | 12.97 ms (du) | 11.75 ms | 13.08 ms | — | 0.91× | 0.90× |
-| `hash` | `sha256_log50m` | 27.78 ms (sha256sum) | 142.77 ms | 24.40 ms | 324.46 ms | 5.14× | 5.85× |
-| `hash` | `sha256_batch` | 59.46 ms (sha256sum) | 321.94 ms | 53.33 ms | 713.22 ms | 5.41× | 6.04× |
-| `hash` | `blake3_log50m` | — (—) | 45.27 ms | 14.14 ms | — | — | 3.20× |
-| `awk` | `tsv_sum` | 64.08 ms (gawk) | 7.81 ms | 18.83 ms | 81.32 ms | 0.12× | 0.41× |
-| `awk` | `csv_errors` | 86.95 ms (gawk) | 5.92 ms | 31.28 ms | 158.64 ms | 0.07× | 0.19× |
+| Lane | Workload | System Rival | Dewdrop (`dw*`) | Blood (`b*`) | UltraLang (`ultra*`) | Kujo (`kujo-*`) | Dew / Rival | Dew / Blood |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `grep` | `log_count` | 5.39 ms (rg) | 11.61 ms | 4.10 ms | 129.10 ms | 6.41 ms | 2.15× | 2.83× |
+| `grep` | `tree_count` | 60.00 ms (rg) | 44.35 ms | 34.41 ms | — | 52.18 ms | 0.74× | 1.29× |
+| `fd` | `tree_ext` | 9.97 ms (fd) | 3.31 ms | 3.56 ms | 3.83 ms | 4.06 ms | 0.33× | 0.93× |
+| `fd` | `tree_match` | 10.11 ms (fd) | 3.21 ms | 3.43 ms | 3.72 ms | 3.78 ms | 0.32× | 0.94× |
+| `jq` | `ndjson_levels` | 168.36 ms (jq) | 17.50 ms | 19.41 ms | 432.61 ms | 1303.17 ms | 0.10× | 0.90× |
+| `jq` | `ndjson_select` | 202.50 ms (jq) | 20.23 ms | 21.61 ms | — | 3564.44 ms | 0.10× | 0.94× |
+| `jq` | `json_array_select` | 286.94 ms (jq) | 16.71 ms | 17.97 ms | — | — | 0.06× | 0.93× |
+| `diff` | `unified50k` | 7.14 ms (diff) | 2.83 ms | 2.79 ms | 18.95 ms | — | 0.40× | 1.01× |
+| `wc` | `log_lines` | 4.60 ms (wc) | 4.32 ms | 4.96 ms | — | — | 0.94× | 0.87× |
+| `wc` | `log_chars` | 0.99 ms (wc) | 0.68 ms | 1.03 ms | — | — | 0.69× | 0.66× |
+| `wc` | `tsv_words` | 16.59 ms (wc) | 1.92 ms | 2.41 ms | — | — | 0.12× | 0.80× |
+| `sed` | `log_sub` | 55.21 ms (sed) | 14.10 ms | 5.97 ms | 237.01 ms | — | 0.26× | 2.36× |
+| `sed` | `log_delete` | 55.99 ms (sed) | 16.43 ms | 8.83 ms | 261.90 ms | — | 0.29× | 1.86× |
+| `sed` | `log_filter` | 46.58 ms (sed) | 16.76 ms | 9.20 ms | 156.59 ms | — | 0.36× | 1.82× |
+| `sed` | `log_ere_multi` | 295.92 ms (sed) | 43.38 ms | 53.27 ms | 1404.55 ms | — | 0.15× | 0.81× |
+| `sort` | `lex_1t` | 134.07 ms (sort) | 138.51 ms | 44.87 ms | 27427.22 ms | — | 1.03× | 3.09× |
+| `sort` | `numeric_1t` | 173.78 ms (sort) | 19.71 ms | 14.97 ms | 27487.97 ms | — | 0.11× | 1.32× |
+| `sort` | `unique_1t` | 96.95 ms (sort) | 18.67 ms | 15.60 ms | 27346.25 ms | — | 0.19× | 1.20× |
+| `sort` | `reverse_1t` | 99.68 ms (sort) | 20.27 ms | 16.24 ms | 27351.86 ms | — | 0.20× | 1.25× |
+| `du` | `tree_sb_1t` | 11.76 ms (du) | 11.85 ms | 12.27 ms | — | 11.77 ms | 1.01× | 0.97× |
+| `du` | `tree_sk_1t` | 11.80 ms (du) | 11.65 ms | 13.09 ms | — | 11.95 ms | 0.99× | 0.89× |
+| `du` | `tree_b_1t` | 12.76 ms (du) | 10.47 ms | 11.92 ms | — | 11.94 ms | 0.82× | 0.88× |
+| `hash` | `sha256_log50m` | 31.18 ms (sha256sum) | 141.22 ms | 24.55 ms | 333.41 ms | — | 4.53× | 5.75× |
+| `hash` | `sha256_batch` | 60.60 ms (sha256sum) | 316.35 ms | 55.79 ms | 701.95 ms | — | 5.22× | 5.67× |
+| `hash` | `blake3_log50m` | — (—) | 45.71 ms | 15.25 ms | — | — | — | 3.00× |
+| `awk` | `tsv_sum` | 65.30 ms (gawk) | 8.19 ms | 17.92 ms | 79.45 ms | 25970.92 ms | 0.13× | 0.46× |
+| `awk` | `csv_errors` | 84.29 ms (gawk) | 6.15 ms | 30.68 ms | 154.23 ms | 48693.70 ms | 0.07× | 0.20× |

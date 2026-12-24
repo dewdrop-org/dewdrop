@@ -1,0 +1,985 @@
+from bench_common import bench_run, make_arr, splitmix64_step, splitmix64_mix, u64_shr
+
+func u64_mod(v, m) {
+    if v >= 0 {
+        return v % m
+    }
+    let low := bit_and(v, 9223372036854775807)
+    return ((9223372036854775807 % m) + 1 + (low % m)) % m
+}
+
+let FNV_OFFSET := -3750763034362895579
+let FNV_PRIME := 1099511628211
+
+# ============================================================================
+# 1. Canonical Huffman Codec (128 KiB, 64 symbols, code lengths 1..10 bits)
+# ============================================================================
+let HUFF_N := 131072
+let HUFF_SYMS := 64
+let HUFF_MAX_BITS := 10
+let HUFF_LUT_SIZE := 1024
+let HUFF_ENC_WORDS := 20512
+let HUFF_ENC_BYTES := 164096
+
+mut g_huff_in := make_arr(HUFF_N, 0)
+mut g_huff_enc_bytes := make_arr(HUFF_ENC_BYTES, 0)
+mut g_huff_enc_words := make_arr(HUFF_ENC_WORDS, 0)
+mut g_huff_dec := make_arr(HUFF_N, 0)
+mut g_huff_dec_words := make_arr(HUFF_N / 4, 0)
+
+mut g_huff_len := make_arr(HUFF_SYMS, 0)
+mut g_huff_rev_code := make_arr(HUFF_SYMS, 0)
+mut g_huff_lut := make_arr(HUFF_LUT_SIZE, 0)
+
+mut g_huff_left := make_arr(256, -1)
+mut g_huff_right := make_arr(256, -1)
+mut g_huff_sym := make_arr(256, -1)
+
+func reverse_bits(v_in, nbits) {
+    mut v := v_in
+    mut r := 0
+    mut i := 0
+    while i < nbits {
+        r = bit_or(bit_shl(r, 1), bit_and(v, 1))
+        v = bit_shr(v, 1)
+        i += 1
+    }
+    return r
+}
+
+func init_huffman() {
+    mut s := 0
+    while s < HUFF_SYMS {
+        mut l := 10
+        if s == 0 { l = 1 }
+        else if s == 1 { l = 3 }
+        else if s <= 3 { l = 4 }
+        else if s <= 5 { l = 5 }
+        else if s <= 9 { l = 6 }
+        else if s <= 15 { l = 7 }
+        else if s <= 21 { l = 8 }
+        else if s <= 35 { l = 9 }
+        g_huff_len[s] = l
+        s += 1
+    }
+
+    mut code := 0
+    mut prev_len := 0
+    s = 0
+    while s < HUFF_SYMS {
+        let l := g_huff_len[s]
+        code = bit_shl(code, l - prev_len)
+        g_huff_rev_code[s] = reverse_bits(code, l)
+        code += 1
+        prev_len = l
+        s += 1
+    }
+
+    s = 0
+    while s < HUFF_SYMS {
+        let l := g_huff_len[s]
+        let rc := g_huff_rev_code[s]
+        let entry := bit_or(s, bit_shl(l, 8))
+        let reps := bit_shl(1, HUFF_MAX_BITS - l)
+        mut hi := 0
+        while hi < reps {
+            g_huff_lut[bit_or(rc, bit_shl(hi, l))] = entry
+            hi += 1
+        }
+        s += 1
+    }
+
+    g_huff_left[0] = -1
+    g_huff_right[0] = -1
+    g_huff_sym[0] = -1
+    mut node_count := 1
+    s = 0
+    while s < HUFF_SYMS {
+        let l := g_huff_len[s]
+        let rc := g_huff_rev_code[s]
+        mut cur := 0
+        mut k := 0
+        while k < l {
+            let bit := bit_and(bit_shr(rc, k), 1)
+            mut nxt := g_huff_left[cur]
+            if bit != 0 { nxt = g_huff_right[cur] }
+            if nxt < 0 {
+                nxt = node_count
+                node_count += 1
+                g_huff_left[nxt] = -1
+                g_huff_right[nxt] = -1
+                g_huff_sym[nxt] = -1
+                if bit == 0 {
+                    g_huff_left[cur] = nxt
+                } else {
+                    g_huff_right[cur] = nxt
+                }
+            }
+            cur = nxt
+            k += 1
+        }
+        g_huff_sym[cur] = s
+        s += 1
+    }
+
+    mut state := 5871781006564002453
+    mut i := 0
+    while i < HUFF_N {
+        state = splitmix64_step(state)
+        let r := splitmix64_mix(state)
+        let u := bit_and(r, 1023)
+        let p := bit_and(u64_shr(r, 10), 4294967295)
+        mut sym := 0
+        if u < 512 { sym = 0 }
+        else if u < 640 { sym = 1 }
+        else if u < 768 { sym = 2 + bit_and(p, 1) }
+        else if u < 832 { sym = 4 + bit_and(p, 1) }
+        else if u < 896 { sym = 6 + bit_and(p, 3) }
+        else if u < 944 { sym = 10 + (p % 6) }
+        else if u < 968 { sym = 16 + (p % 6) }
+        else if u < 996 { sym = 22 + (p % 14) }
+        else { sym = 36 + (p % 28) }
+        g_huff_in[i] = sym
+        i += 1
+    }
+}
+
+func bench_huffman_idiomatic() {
+    let n := HUFF_N
+    mut bit_pos := 0
+    mut i := 0
+    while i < n {
+        let s := g_huff_in[i]
+        let rc := g_huff_rev_code[s]
+        let l := g_huff_len[s]
+        mut k := 0
+        while k < l {
+            let byte_i := bit_shr(bit_pos, 3)
+            let bit_o := bit_and(bit_pos, 7)
+            if bit_o == 0 {
+                g_huff_enc_bytes[byte_i] = 0
+            }
+            g_huff_enc_bytes[byte_i] = bit_or(g_huff_enc_bytes[byte_i], bit_shl(bit_and(bit_shr(rc, k), 1), bit_o))
+            bit_pos += 1
+            k += 1
+        }
+        i += 1
+    }
+    let total_bits := bit_pos
+
+    mut rpos := 0
+    i = 0
+    while i < n {
+        mut node := 0
+        while g_huff_sym[node] < 0 {
+            let bit := bit_and(bit_shr(g_huff_enc_bytes[bit_shr(rpos, 3)], bit_and(rpos, 7)), 1)
+            rpos += 1
+            if bit == 0 {
+                node = g_huff_left[node]
+            } else {
+                node = g_huff_right[node]
+            }
+        }
+        g_huff_dec[i] = g_huff_sym[node]
+        i += 1
+    }
+
+    mut h := FNV_OFFSET
+    i = 0
+    while i < n {
+        let w := bit_or(bit_or(g_huff_dec[i], bit_shl(g_huff_dec[i + 1], 8)), bit_or(bit_shl(g_huff_dec[i + 2], 16), bit_shl(g_huff_dec[i + 3], 24)))
+        h = wrapping_mul(bit_xor(h, w), FNV_PRIME)
+        i += 4
+    }
+    return bit_xor(wrapping_mul(total_bits, 1000003), h)
+}
+
+func bench_huffman_optimized() {
+    let n := HUFF_N
+    mut bitbuf := 0
+    mut bits := 0
+    mut wi := 0
+    mut i := 0
+    while i < n {
+        let s := g_huff_in[i]
+        let rc := g_huff_rev_code[s]
+        let l := g_huff_len[s]
+        bitbuf = bit_or(bitbuf, bit_shl(rc, bits))
+        let nb := bits + l
+        if nb >= 64 {
+            g_huff_enc_words[wi] = bitbuf
+            wi += 1
+            bitbuf = bit_shr(rc, 64 - bits)
+            bits = nb - 64
+        } else {
+            bits = nb
+        }
+        i += 1
+    }
+    let total_bits := wi * 64 + bits
+    g_huff_enc_words[wi] = bitbuf
+    g_huff_enc_words[wi + 1] = 0
+    g_huff_enc_words[wi + 2] = 0
+
+    mut bit_pos := 0
+    mut dw := 0
+    let n_words := n / 4
+    while dw < n_words {
+        let widx := bit_shr(bit_pos, 6)
+        let bo := bit_and(bit_pos, 63)
+        mut w := g_huff_enc_words[widx]
+        if bo != 0 {
+            w = bit_or(u64_shr(w, bo), bit_shl(g_huff_enc_words[widx + 1], 64 - bo))
+        }
+
+        let e0 := g_huff_lut[bit_and(w, 1023)]
+        let l0 := bit_shr(e0, 8)
+        w = u64_shr(w, l0)
+
+        let e1 := g_huff_lut[bit_and(w, 1023)]
+        let l1 := bit_shr(e1, 8)
+        w = bit_shr(w, l1)
+
+        let e2 := g_huff_lut[bit_and(w, 1023)]
+        let l2 := bit_shr(e2, 8)
+        w = bit_shr(w, l2)
+
+        let e3 := g_huff_lut[bit_and(w, 1023)]
+        let l3 := bit_shr(e3, 8)
+
+        bit_pos += l0 + l1 + l2 + l3
+        g_huff_dec_words[dw] = bit_or(bit_or(bit_and(e0, 255), bit_shl(bit_and(e1, 255), 8)), bit_or(bit_shl(bit_and(e2, 255), 16), bit_shl(bit_and(e3, 255), 24)))
+        dw += 1
+    }
+
+    mut h := FNV_OFFSET
+    mut k := 0
+    while k < n_words {
+        h = wrapping_mul(bit_xor(h, g_huff_dec_words[k]), FNV_PRIME)
+        k += 1
+    }
+    return bit_xor(wrapping_mul(total_bits, 1000003), h)
+}
+
+# ============================================================================
+# 2. Hexadecimal Codec (512 KiB encode + decode)
+# ============================================================================
+let HEX_N := 524288
+let HEX_WORDS := 65536
+let HEX_ENC_N := 1048576
+let HEX_ENC_WORDS := 131072
+
+mut g_hex_in := make_arr(HEX_N, 0)
+mut g_hex_enc := make_arr(HEX_ENC_N, 0)
+mut g_hex_dec := make_arr(HEX_N, 0)
+
+mut g_hex_in_words := make_arr(HEX_WORDS, 0)
+mut g_hex_enc_words := make_arr(HEX_ENC_WORDS, 0)
+mut g_hex_dec_words := make_arr(HEX_WORDS, 0)
+
+let HEX_ALPHA := [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+mut g_hex_enc_lut := make_arr(256, 0)
+mut g_hex_dec_hi := make_arr(256, 0)
+mut g_hex_dec_lo := make_arr(256, 0)
+
+func init_hex() {
+    mut state := -6884282663029611473
+    mut wi := 0
+    while wi < HEX_WORDS {
+        state = splitmix64_step(state)
+        let r := splitmix64_mix(state)
+        g_hex_in_words[wi] = r
+        let base := bit_shl(wi, 3)
+        g_hex_in[base] = bit_and(r, 255)
+        g_hex_in[base + 1] = bit_and(bit_shr(r, 8), 255)
+        g_hex_in[base + 2] = bit_and(bit_shr(r, 16), 255)
+        g_hex_in[base + 3] = bit_and(bit_shr(r, 24), 255)
+        g_hex_in[base + 4] = bit_and(bit_shr(r, 32), 255)
+        g_hex_in[base + 5] = bit_and(bit_shr(r, 40), 255)
+        g_hex_in[base + 6] = bit_and(bit_shr(r, 48), 255)
+        g_hex_in[base + 7] = bit_and(bit_shr(r, 56), 255)
+        wi += 1
+    }
+    mut b := 0
+    while b < 256 {
+        g_hex_enc_lut[b] = bit_or(HEX_ALPHA[bit_shr(b, 4)], bit_shl(HEX_ALPHA[bit_and(b, 15)], 8))
+        b += 1
+    }
+    mut c := 0
+    while c < 10 {
+        g_hex_dec_lo[48 + c] = c
+        g_hex_dec_hi[48 + c] = bit_shl(c, 4)
+        c += 1
+    }
+    c = 0
+    while c < 6 {
+        g_hex_dec_lo[97 + c] = 10 + c
+        g_hex_dec_hi[97 + c] = bit_shl(10 + c, 4)
+        g_hex_dec_lo[65 + c] = 10 + c
+        g_hex_dec_hi[65 + c] = bit_shl(10 + c, 4)
+        c += 1
+    }
+}
+
+func hex_val(c) {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return 0
+}
+
+func bench_hex_idiomatic() {
+    let n := HEX_N
+    mut i := 0
+    while i < n {
+        let b := g_hex_in[i]
+        let p := bit_shl(i, 1)
+        g_hex_enc[p] = HEX_ALPHA[bit_shr(b, 4)]
+        g_hex_enc[p + 1] = HEX_ALPHA[bit_and(b, 15)]
+        i += 1
+    }
+    i = 0
+    while i < n {
+        let p := bit_shl(i, 1)
+        let hi := hex_val(g_hex_enc[p])
+        let lo := hex_val(g_hex_enc[p + 1])
+        g_hex_dec[i] = bit_or(bit_shl(hi, 4), lo)
+        i += 1
+    }
+
+    mut esum := 0
+    mut exor := 0
+    mut k := 0
+    while k < HEX_ENC_WORDS {
+        let off := bit_shl(k, 3)
+        let w := bit_or(
+            bit_or(bit_or(g_hex_enc[off], bit_shl(g_hex_enc[off + 1], 8)), bit_or(bit_shl(g_hex_enc[off + 2], 16), bit_shl(g_hex_enc[off + 3], 24))),
+            bit_or(bit_or(bit_shl(g_hex_enc[off + 4], 32), bit_shl(g_hex_enc[off + 5], 40)), bit_or(bit_shl(g_hex_enc[off + 6], 48), bit_shl(g_hex_enc[off + 7], 56)))
+        )
+        let idx := k + 1
+        esum = wrapping_add(esum, wrapping_mul(w, idx))
+        exor = bit_xor(exor, bit_xor(w, idx))
+        k += 1
+    }
+
+    mut dsum := 0
+    mut dxor := 0
+    k = 0
+    while k < HEX_WORDS {
+        let off := bit_shl(k, 3)
+        let w := bit_or(
+            bit_or(bit_or(g_hex_dec[off], bit_shl(g_hex_dec[off + 1], 8)), bit_or(bit_shl(g_hex_dec[off + 2], 16), bit_shl(g_hex_dec[off + 3], 24))),
+            bit_or(bit_or(bit_shl(g_hex_dec[off + 4], 32), bit_shl(g_hex_dec[off + 5], 40)), bit_or(bit_shl(g_hex_dec[off + 6], 48), bit_shl(g_hex_dec[off + 7], 56)))
+        )
+        let idx := k + 1
+        dsum = wrapping_add(dsum, wrapping_mul(w, idx))
+        dxor = bit_xor(dxor, bit_xor(w, idx))
+        k += 1
+    }
+    return bit_xor(bit_xor(esum, exor), wrapping_mul(bit_xor(dsum, dxor), 1000003))
+}
+
+func bench_hex_optimized() {
+    mut wi := 0
+    while wi < HEX_WORDS {
+        let w := g_hex_in_words[wi]
+        let o0 := bit_or(
+            bit_or(g_hex_enc_lut[bit_and(w, 255)], bit_shl(g_hex_enc_lut[bit_and(bit_shr(w, 8), 255)], 16)),
+            bit_or(bit_shl(g_hex_enc_lut[bit_and(bit_shr(w, 16), 255)], 32), bit_shl(g_hex_enc_lut[bit_and(bit_shr(w, 24), 255)], 48))
+        )
+        let o1 := bit_or(
+            bit_or(g_hex_enc_lut[bit_and(bit_shr(w, 32), 255)], bit_shl(g_hex_enc_lut[bit_and(bit_shr(w, 40), 255)], 16)),
+            bit_or(bit_shl(g_hex_enc_lut[bit_and(bit_shr(w, 48), 255)], 32), bit_shl(g_hex_enc_lut[bit_and(bit_shr(w, 56), 255)], 48))
+        )
+        let ew := bit_shl(wi, 1)
+        g_hex_enc_words[ew] = o0
+        g_hex_enc_words[ew + 1] = o1
+        wi += 1
+    }
+
+    wi = 0
+    while wi < HEX_WORDS {
+        let ew := bit_shl(wi, 1)
+        let e0 := g_hex_enc_words[ew]
+        let e1 := g_hex_enc_words[ew + 1]
+        let b0 := bit_or(g_hex_dec_hi[bit_and(e0, 255)], g_hex_dec_lo[bit_and(bit_shr(e0, 8), 255)])
+        let b1 := bit_or(g_hex_dec_hi[bit_and(bit_shr(e0, 16), 255)], g_hex_dec_lo[bit_and(bit_shr(e0, 24), 255)])
+        let b2 := bit_or(g_hex_dec_hi[bit_and(bit_shr(e0, 32), 255)], g_hex_dec_lo[bit_and(bit_shr(e0, 40), 255)])
+        let b3 := bit_or(g_hex_dec_hi[bit_and(bit_shr(e0, 48), 255)], g_hex_dec_lo[bit_and(bit_shr(e0, 56), 255)])
+        let b4 := bit_or(g_hex_dec_hi[bit_and(e1, 255)], g_hex_dec_lo[bit_and(bit_shr(e1, 8), 255)])
+        let b5 := bit_or(g_hex_dec_hi[bit_and(bit_shr(e1, 16), 255)], g_hex_dec_lo[bit_and(bit_shr(e1, 24), 255)])
+        let b6 := bit_or(g_hex_dec_hi[bit_and(bit_shr(e1, 32), 255)], g_hex_dec_lo[bit_and(bit_shr(e1, 40), 255)])
+        let b7 := bit_or(g_hex_dec_hi[bit_and(bit_shr(e1, 48), 255)], g_hex_dec_lo[bit_and(bit_shr(e1, 56), 255)])
+        g_hex_dec_words[wi] = bit_or(
+            bit_or(bit_or(b0, bit_shl(b1, 8)), bit_or(bit_shl(b2, 16), bit_shl(b3, 24))),
+            bit_or(bit_or(bit_shl(b4, 32), bit_shl(b5, 40)), bit_or(bit_shl(b6, 48), bit_shl(b7, 56)))
+        )
+        wi += 1
+    }
+
+    mut esum := 0
+    mut exor := 0
+    mut k := 0
+    while k < HEX_ENC_WORDS {
+        let w := g_hex_enc_words[k]
+        let idx := k + 1
+        esum = wrapping_add(esum, wrapping_mul(w, idx))
+        exor = bit_xor(exor, bit_xor(w, idx))
+        k += 1
+    }
+    mut dsum := 0
+    mut dxor := 0
+    k = 0
+    while k < HEX_WORDS {
+        let w := g_hex_dec_words[k]
+        let idx := k + 1
+        dsum = wrapping_add(dsum, wrapping_mul(w, idx))
+        dxor = bit_xor(dxor, bit_xor(w, idx))
+        k += 1
+    }
+    return bit_xor(bit_xor(esum, exor), wrapping_mul(bit_xor(dsum, dxor), 1000003))
+}
+
+# ============================================================================
+# 3. Glob Wildcard Matching (4,096 file paths x 16 patterns)
+# ============================================================================
+let GLOB_N_PATHS := 4096
+let GLOB_N_PATS := 16
+
+mut g_paths_buf := make_arr(GLOB_N_PATHS * 80, 0)
+mut g_path_off := make_arr(GLOB_N_PATHS, 0)
+mut g_path_len := make_arr(GLOB_N_PATHS, 0)
+
+mut g_pats_buf := make_arr(1024, 0)
+mut g_pat_off := make_arr(GLOB_N_PATS, 0)
+mut g_pat_len := make_arr(GLOB_N_PATS, 0)
+mut g_pat_pfx := make_arr(GLOB_N_PATS, 0)
+
+let ASCII_CHARS := "0123456789abcdefghijklmnopqrstuvwxyz/_.*?-"
+let ASCII_CODES := [
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
+    97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+    110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
+    47, 95, 46, 42, 63, 45
+]
+
+func char_to_code(ch) {
+    mut i := 0
+    let n := len(ASCII_CHARS)
+    while i < n {
+        if ASCII_CHARS[i] == ch {
+            return ASCII_CODES[i]
+        }
+        i += 1
+    }
+    return 0
+}
+
+func str_to_codes(s) {
+    let n := len(s)
+    mut out := make_arr(n, 0)
+    mut i := 0
+    while i < n {
+        out[i] = char_to_code(s[i])
+        i += 1
+    }
+    return out
+}
+
+func append_path_codes(pos_in, codes) {
+    mut pos := pos_in
+    let n := len(codes)
+    mut i := 0
+    while i < n {
+        g_paths_buf[pos] = codes[i]
+        pos += 1
+        i += 1
+    }
+    return pos
+}
+
+func init_glob() {
+    let ROOTS_S := ["src", "lib", "pkg", "app", "bin", "opt", "var", "usr"]
+    let PKGS_S := ["compiler", "runtime", "network", "storage", "metrics", "planner", "encoder", "service"]
+    let SUBS_S := ["internal", "frontend", "handlers", "adapters", "pipeline", "backends", "fixtures", "protocol"]
+    let TIERS_S := ["v1", "v2", "test", "impl", "core", "fast", "safe", "util"]
+    let MODS_S := [
+        "parser", "lexer", "router", "socket", "buffer", "stream", "cipher", "huffman",
+        "matcher", "decoder", "planner", "scanner", "checker", "emitter", "builder", "session"
+    ]
+    let EXTS_S := ["dew", "zig", "rs", "c", "h", "json", "toml", "wasm"]
+
+    mut ROOTS := make_arr(8, [])
+    mut PKGS := make_arr(8, [])
+    mut SUBS := make_arr(8, [])
+    mut TIERS := make_arr(8, [])
+    mut EXTS := make_arr(8, [])
+    mut i := 0
+    while i < 8 {
+        ROOTS[i] = str_to_codes(ROOTS_S[i])
+        PKGS[i] = str_to_codes(PKGS_S[i])
+        SUBS[i] = str_to_codes(SUBS_S[i])
+        TIERS[i] = str_to_codes(TIERS_S[i])
+        EXTS[i] = str_to_codes(EXTS_S[i])
+        i += 1
+    }
+    mut MODS := make_arr(16, [])
+    i = 0
+    while i < 16 {
+        MODS[i] = str_to_codes(MODS_S[i])
+        i += 1
+    }
+
+    mut state := 2685821657736338717
+    mut pos := 0
+    i = 0
+    while i < GLOB_N_PATHS {
+        state = splitmix64_step(state)
+        let r1 := splitmix64_mix(state)
+        state = splitmix64_step(state)
+        let r2 := splitmix64_mix(state)
+        g_path_off[i] = pos
+        pos = append_path_codes(pos, ROOTS[bit_and(r1, 7)])
+        g_paths_buf[pos] = 47
+        pos += 1
+        pos = append_path_codes(pos, PKGS[bit_and(bit_shr(r1, 3), 7)])
+        g_paths_buf[pos] = 47
+        pos += 1
+        pos = append_path_codes(pos, SUBS[bit_and(bit_shr(r1, 6), 7)])
+        g_paths_buf[pos] = 47
+        pos += 1
+        pos = append_path_codes(pos, TIERS[bit_and(bit_shr(r1, 9), 7)])
+        g_paths_buf[pos] = 47
+        pos += 1
+        pos = append_path_codes(pos, MODS[bit_and(bit_shr(r1, 12), 15)])
+        g_paths_buf[pos] = 95
+        pos += 1
+        let id := u64_mod(r2, 10000)
+        g_paths_buf[pos] = 48 + ((id / 1000) % 10)
+        g_paths_buf[pos + 1] = 48 + ((id / 100) % 10)
+        g_paths_buf[pos + 2] = 48 + ((id / 10) % 10)
+        g_paths_buf[pos + 3] = 48 + (id % 10)
+        g_paths_buf[pos + 4] = 95
+        pos += 5
+        pos = append_path_codes(pos, MODS[bit_and(bit_shr(r1, 16), 15)])
+        g_paths_buf[pos] = 46
+        pos += 1
+        pos = append_path_codes(pos, EXTS[bit_and(bit_shr(r1, 20), 7)])
+        g_path_len[i] = pos - g_path_off[i]
+        i += 1
+    }
+
+    let PATS := [
+        "src/compiler/*/parser_*.dew",
+        "lib/runtime/internal/v?/buffer_*_stream.rs",
+        "*/network/*/*_0???_*.c",
+        "pkg/*/handlers/core/*encoder*.json",
+        "app/service/frontend/fast/router_????_*.zig",
+        "*.wasm",
+        "src/*/*/*/lexer_*_*.dew",
+        "???/storage/adapters/*/socket_*_buffer.?",
+        "opt/metrics/pipeline/safe/*_12*_*.toml",
+        "*/*/*/*/*huffman*.*",
+        "usr/planner/backends/util/matcher_????_checker.h",
+        "var/encoder/fixtures/test/*decoder*_*.*",
+        "*/compiler/frontend/*/*_??0?_*.dew",
+        "lib/*/pipeline/*/*scanner*.rs",
+        "bin/network/*/impl/*_*_*.c",
+        "*/*/*/*/*_00*_*.*"
+    ]
+
+    mut ppos := 0
+    mut p := 0
+    while p < GLOB_N_PATS {
+        g_pat_off[p] = ppos
+        let codes := str_to_codes(PATS[p])
+        let plen := len(codes)
+        mut k := 0
+        while k < plen {
+            g_pats_buf[ppos] = codes[k]
+            ppos += 1
+            k += 1
+        }
+        g_pat_len[p] = plen
+        mut pfx := 0
+        let po := g_pat_off[p]
+        while pfx < plen && g_pats_buf[po + pfx] != 42 && g_pats_buf[po + pfx] != 63 {
+            pfx += 1
+        }
+        g_pat_pfx[p] = pfx
+        p += 1
+    }
+}
+
+func bench_glob_idiomatic() {
+    mut matched := 0
+    mut whash := 0
+    mut prev := make_arr(64, 0)
+    mut curr := make_arr(64, 0)
+    mut i := 0
+    while i < GLOB_N_PATHS {
+        let soff := g_path_off[i]
+        let slen := g_path_len[i]
+        mut p := 0
+        while p < GLOB_N_PATS {
+            let poff := g_pat_off[p]
+            let plen := g_pat_len[p]
+
+            prev[0] = 1
+            mut j := 1
+            while j <= plen {
+                if g_pats_buf[poff + j - 1] == 42 {
+                    prev[j] = prev[j - 1]
+                } else {
+                    prev[j] = 0
+                }
+                j += 1
+            }
+            mut si := 0
+            while si < slen {
+                let sc := g_paths_buf[soff + si]
+                curr[0] = 0
+                j = 1
+                while j <= plen {
+                    let pc := g_pats_buf[poff + j - 1]
+                    if pc == 42 {
+                        curr[j] = bit_or(prev[j], curr[j - 1])
+                    } else if pc == 63 || pc == sc {
+                        curr[j] = prev[j - 1]
+                    } else {
+                        curr[j] = 0
+                    }
+                    j += 1
+                }
+                mut tmp := prev
+                prev = curr
+                curr = tmp
+                tmp = 0
+                si += 1
+            }
+            if prev[plen] != 0 {
+                matched += 1
+                let id := i * 16 + p + 1
+                whash = bit_xor(wrapping_mul(whash, 1315423911), wrapping_mul(id, 2654435761))
+            }
+            p += 1
+        }
+        i += 1
+    }
+    return bit_xor(bit_shl(matched, 32), whash)
+}
+
+func bench_glob_optimized() {
+    mut matched := 0
+    mut whash := 0
+    mut i := 0
+    while i < GLOB_N_PATHS {
+        let soff := g_path_off[i]
+        let slen := g_path_len[i]
+        mut p := 0
+        while p < GLOB_N_PATS {
+            let poff := g_pat_off[p]
+            let plen := g_pat_len[p]
+            let pfx_len := g_pat_pfx[p]
+            mut ok := true
+            if pfx_len > 0 {
+                if slen < pfx_len || g_paths_buf[soff] != g_pats_buf[poff] {
+                    ok = false
+                } else {
+                    mut k := 1
+                    while k < pfx_len {
+                        if g_paths_buf[soff + k] != g_pats_buf[poff + k] {
+                            ok = false
+                            break
+                        }
+                        k += 1
+                    }
+                }
+            }
+            if ok {
+                mut si := pfx_len
+                mut pi := pfx_len
+                mut star_p := -1
+                mut star_s := 0
+                while si < slen {
+                    if pi < plen && (g_pats_buf[poff + pi] == 63 || g_pats_buf[poff + pi] == g_paths_buf[soff + si]) {
+                        si += 1
+                        pi += 1
+                    } else if pi < plen && g_pats_buf[poff + pi] == 42 {
+                        star_p = pi
+                        star_s = si
+                        pi += 1
+                    } else if star_p >= 0 {
+                        pi = star_p + 1
+                        star_s += 1
+                        si = star_s
+                    } else {
+                        ok = false
+                        break
+                    }
+                }
+                if ok {
+                    while pi < plen && g_pats_buf[poff + pi] == 42 {
+                        pi += 1
+                    }
+                    ok = (pi == plen)
+                }
+            }
+            if ok {
+                matched += 1
+                let id := i * 16 + p + 1
+                whash = bit_xor(wrapping_mul(whash, 1315423911), wrapping_mul(id, 2654435761))
+            }
+            p += 1
+        }
+        i += 1
+    }
+    return bit_xor(bit_shl(matched, 32), whash)
+}
+
+# ============================================================================
+# 4. IPv4 CIDR Longest-Prefix Match (2,048 routes /8../24, 100,000 lookups)
+# ============================================================================
+let CIDR_N_ROUTES := 2048
+let CIDR_N_LOOKUPS := 100000
+let TRIE_MAX_NODES := 50000
+let DIR24_MAX_BLKS := 2048
+
+mut g_route_ip := make_arr(CIDR_N_ROUTES, 0)
+mut g_route_len := make_arr(CIDR_N_ROUTES, 0)
+mut g_route_nh := make_arr(CIDR_N_ROUTES, 0)
+mut g_lookups := make_arr(CIDR_N_LOOKUPS, 0)
+
+mut g_trie_left := make_arr(TRIE_MAX_NODES, 0)
+mut g_trie_right := make_arr(TRIE_MAX_NODES, 0)
+mut g_trie_nh := make_arr(TRIE_MAX_NODES, 0)
+
+mut g_tbl16 := make_arr(65536, 0)
+mut g_tbl24 := make_arr(DIR24_MAX_BLKS * 256, 0)
+
+func init_ip_cidr() {
+    mut state := -7046029254386353131
+
+    mut i := 0
+    while i < CIDR_N_ROUTES {
+        state = splitmix64_step(state)
+        let r := splitmix64_mix(state)
+        mut ip := 0
+        mut plen := 8
+        if i < 32 {
+            ip = bit_shl(bit_and(i * 7 + 10, 255), 24)
+            plen = 8
+        } else if i < 288 {
+            mut oct0 := bit_and(bit_shr(r, 16), 255)
+            if bit_and(r, 3) < 3 {
+                oct0 = bit_shr(g_route_ip[bit_and(bit_shr(r, 2), 31)], 24)
+            }
+            let oct1 := bit_and(bit_shr(r, 24), 255)
+            ip = bit_or(bit_shl(oct0, 24), bit_shl(oct1, 16))
+            plen = 12 + (u64_shr(r, 8) % 5)
+        } else {
+            mut top16 := bit_and(bit_shr(r, 16), 65535)
+            if bit_and(r, 3) < 3 {
+                top16 = bit_shr(g_route_ip[32 + bit_and(bit_shr(r, 2), 255)], 16)
+            }
+            let oct2 := bit_and(bit_shr(r, 32), 255)
+            ip = bit_or(bit_shl(top16, 16), bit_shl(oct2, 8))
+            plen = 17 + bit_and(bit_shr(r, 40), 7)
+        }
+        let mask := bit_and(bit_shl(4294967295, 32 - plen), 4294967295)
+        g_route_ip[i] = bit_and(ip, mask)
+        g_route_len[i] = plen
+        g_route_nh[i] = bit_and(i * 37 + 1, 32767) + 1
+        i += 1
+    }
+
+    i = 0
+    while i < CIDR_N_LOOKUPS {
+        state = splitmix64_step(state)
+        let r := splitmix64_mix(state)
+        let bucket := bit_and(r, 15)
+        if bucket < 12 {
+            let idx := bit_and(bit_shr(r, 4), 2047)
+            let host_mask := bit_shl(1, 32 - g_route_len[idx]) - 1
+            g_lookups[i] = bit_or(g_route_ip[idx], bit_and(bit_and(bit_shr(r, 16), 4294967295), host_mask))
+        } else if bucket < 14 {
+            let base := g_route_ip[bit_and(bit_shr(r, 4), 31)]
+            g_lookups[i] = bit_or(base, bit_and(bit_shr(r, 16), 16777215))
+        } else {
+            g_lookups[i] = u64_shr(r, 32)
+        }
+        i += 1
+    }
+
+    g_trie_left[0] = 0
+    g_trie_right[0] = 0
+    g_trie_nh[0] = 0
+    mut trie_count := 1
+    i = 0
+    while i < CIDR_N_ROUTES {
+        let ip := g_route_ip[i]
+        let plen := g_route_len[i]
+        mut cur := 0
+        mut b := 0
+        while b < plen {
+            let bit := bit_and(bit_shr(ip, 31 - b), 1)
+            mut nxt := g_trie_left[cur]
+            if bit != 0 { nxt = g_trie_right[cur] }
+            if nxt == 0 {
+                nxt = trie_count
+                trie_count += 1
+                g_trie_left[nxt] = 0
+                g_trie_right[nxt] = 0
+                g_trie_nh[nxt] = 0
+                if bit == 0 {
+                    g_trie_left[cur] = nxt
+                } else {
+                    g_trie_right[cur] = nxt
+                }
+            }
+            cur = nxt
+            b += 1
+        }
+        g_trie_nh[cur] = g_route_nh[i]
+        i += 1
+    }
+
+    mut blk_count := 0
+    mut plen := 8
+    while plen <= 16 {
+        let span := bit_shl(1, 16 - plen)
+        i = 0
+        while i < CIDR_N_ROUTES {
+            if g_route_len[i] == plen {
+                let start := bit_shr(g_route_ip[i], 16)
+                let nh := g_route_nh[i]
+                mut k := 0
+                while k < span {
+                    g_tbl16[start + k] = nh
+                    k += 1
+                }
+            }
+            i += 1
+        }
+        plen += 1
+    }
+    plen = 17
+    while plen <= 24 {
+        let span := bit_shl(1, 24 - plen)
+        i = 0
+        while i < CIDR_N_ROUTES {
+            if g_route_len[i] == plen {
+                let top16 := bit_shr(g_route_ip[i], 16)
+                let entry := g_tbl16[top16]
+                mut blk_idx := 0
+                if bit_and(entry, 2147483648) == 0 {
+                    blk_idx = blk_count
+                    blk_count += 1
+                    let base := bit_shl(blk_idx, 8)
+                    mut c := 0
+                    while c < 256 {
+                        g_tbl24[base + c] = entry
+                        c += 1
+                    }
+                    g_tbl16[top16] = bit_or(2147483648, blk_idx)
+                } else {
+                    blk_idx = bit_and(entry, 2147483647)
+                }
+                let base := bit_shl(blk_idx, 8)
+                let start := bit_and(bit_shr(g_route_ip[i], 8), 255)
+                let nh := g_route_nh[i]
+                mut k := 0
+                while k < span {
+                    g_tbl24[base + start + k] = nh
+                    k += 1
+                }
+            }
+            i += 1
+        }
+        plen += 1
+    }
+}
+
+func bench_ip_cidr_idiomatic() {
+    mut sum := 0
+    mut wsum := 0
+    mut i := 0
+    while i < CIDR_N_LOOKUPS {
+        let ip := g_lookups[i]
+        mut cur := 0
+        mut best := 0
+        mut step := 0
+        while step < 32 {
+            let bit := bit_and(bit_shr(ip, 31 - step), 1)
+            mut nxt := g_trie_left[cur]
+            if bit != 0 { nxt = g_trie_right[cur] }
+            if nxt == 0 { break }
+            cur = nxt
+            let nh := g_trie_nh[cur]
+            if nh != 0 { best = nh }
+            step += 1
+        }
+        sum = wrapping_add(sum, best)
+        wsum = wrapping_add(wsum, wrapping_mul(best, i + 1))
+        i += 1
+    }
+    return bit_xor(wsum, wrapping_mul(sum, 1000003))
+}
+
+func bench_ip_cidr_optimized() {
+    mut sum := 0
+    mut wsum := 0
+    mut i := 0
+    while i + 4 <= CIDR_N_LOOKUPS {
+        let ip0 := g_lookups[i]
+        let ip1 := g_lookups[i + 1]
+        let ip2 := g_lookups[i + 2]
+        let ip3 := g_lookups[i + 3]
+
+        let e0 := g_tbl16[bit_shr(ip0, 16)]
+        mut nh0 := e0
+        if bit_and(e0, 2147483648) != 0 {
+            nh0 = g_tbl24[bit_or(bit_shl(bit_and(e0, 2147483647), 8), bit_and(bit_shr(ip0, 8), 255))]
+        }
+
+        let e1 := g_tbl16[bit_shr(ip1, 16)]
+        mut nh1 := e1
+        if bit_and(e1, 2147483648) != 0 {
+            nh1 = g_tbl24[bit_or(bit_shl(bit_and(e1, 2147483647), 8), bit_and(bit_shr(ip1, 8), 255))]
+        }
+
+        let e2 := g_tbl16[bit_shr(ip2, 16)]
+        mut nh2 := e2
+        if bit_and(e2, 2147483648) != 0 {
+            nh2 = g_tbl24[bit_or(bit_shl(bit_and(e2, 2147483647), 8), bit_and(bit_shr(ip2, 8), 255))]
+        }
+
+        let e3 := g_tbl16[bit_shr(ip3, 16)]
+        mut nh3 := e3
+        if bit_and(e3, 2147483648) != 0 {
+            nh3 = g_tbl24[bit_or(bit_shl(bit_and(e3, 2147483647), 8), bit_and(bit_shr(ip3, 8), 255))]
+        }
+
+        sum = wrapping_add(sum, nh0 + nh1 + nh2 + nh3)
+        wsum = wrapping_add(wsum, wrapping_add(
+            wrapping_add(wrapping_mul(nh0, i + 1), wrapping_mul(nh1, i + 2)),
+            wrapping_add(wrapping_mul(nh2, i + 3), wrapping_mul(nh3, i + 4))
+        ))
+        i += 4
+    }
+    return bit_xor(wsum, wrapping_mul(sum, 1000003))
+}
+
+init_huffman()
+init_hex()
+init_glob()
+init_ip_cidr()
+
+bench_run("huffman_codec", "idiomatic", bench_huffman_idiomatic, 10000000, 5)
+bench_run("huffman_codec", "optimized", bench_huffman_optimized, 10000000, 5)
+bench_run("hex_codec", "idiomatic", bench_hex_idiomatic, 10000000, 5)
+bench_run("hex_codec", "optimized", bench_hex_optimized, 10000000, 5)
+bench_run("glob_match", "idiomatic", bench_glob_idiomatic, 10000000, 5)
+bench_run("glob_match", "optimized", bench_glob_optimized, 10000000, 5)
+bench_run("ip_cidr_match", "idiomatic", bench_ip_cidr_idiomatic, 10000000, 5)
+bench_run("ip_cidr_match", "optimized", bench_ip_cidr_optimized, 10000000, 5)
