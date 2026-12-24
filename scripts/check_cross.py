@@ -564,6 +564,57 @@ def check_rv64_backward(args, work, shared, qemu, extra_objdump):
     if out or err:
         raise AssertionError(f"rv64 disp-fold bytes literal regression produced {out!r} {err!r}")
 
+    # Regression: rv_try_cmov_diamond / rv_try_empty_trampoline_branch must not
+    # consume a skipped native_fused_bool_branch (`(a == c1) || (a == c2)`) or
+    # unforwarded predicate row, and RV_BW_PLAN_BRANCH_COLD must mark fused-bool
+    # operands escaping.
+    fbool_src = work / "rv64_fused_bool_cmov_diamond.dew"
+    fbool_src.write_text(
+        "fn classify_svc(svc: U32) -> U32 {\n"
+        "    if svc == 9u32 || svc == 13u32 { return 10u32; }\n"
+        "    if svc == 10u32 || svc == 14u32 { return 11u32; }\n"
+        "    if svc == 22u32 || svc == 24u32 { return 20u32; }\n"
+        "    0u32\n"
+        "}\n"
+        "fn eval_fused_bool(arr: &Array<U32>, n: U32) -> U32 {\n"
+        "    var acc = 0u32;\n"
+        "    var i = 0u32;\n"
+        "    while i < n {\n"
+        "        let v = arr[i];\n"
+        "        let a = if v == 22u32 || v == 24u32 { 20u32 } else { 0u32 };\n"
+        "        let b = if v >= 10u32 && v <= 14u32 { 7u32 } else { 3u32 };\n"
+        "        let c = classify_svc(v);\n"
+        "        if v == 999u32 || v == 1000u32 {\n"
+        "            return 99u32;\n"
+        "        }\n"
+        "        acc = acc + a + b + c;\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn main() -> U32 {\n"
+        "    let arr: Array<U32> = [0u32, 8u32, 9u32, 10u32, 13u32, 14u32, 22u32, 24u32, 25u32];\n"
+        "    let got = eval_fused_bool(&arr, arr.length);\n"
+        "    if got == 161u32 { 42u32 } else { got }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    fbool_obj = work / "rv64_fused_bool_cmov_diamond.o"
+    fbool_dbg = work / "rv64_fused_bool_cmov_diamond_dbg.o"
+    fbool_exe = work / "rv64_fused_bool_cmov_diamond"
+    compile_dew(args.compiler, "riscv64", fbool_src, fbool_obj, ("--opt=release", "--verify-ir"))
+    compile_dew(args.compiler, "riscv64", fbool_src, fbool_dbg, ("--opt=release", "--debug-info=full"))
+    fbool_rel_bin = work / "rv64_fused_bool_rel.bin"
+    fbool_dbg_bin = work / "rv64_fused_bool_dbg.bin"
+    run(args.objcopy, "--only-section=.text", "-O", "binary", fbool_obj, fbool_rel_bin)
+    run(args.objcopy, "--only-section=.text", "-O", "binary", fbool_dbg, fbool_dbg_bin)
+    if fbool_rel_bin.read_bytes() != fbool_dbg_bin.read_bytes():
+        raise AssertionError("rv64 fused-bool cmov-diamond .text mismatch under --opt=release --debug-info=full")
+    link_program(args, work, "riscv64", shared, fbool_obj, fbool_exe)
+    out, err = run(qemu, "-cpu", "rv64,v=false", fbool_exe, status=42)
+    if out or err:
+        raise AssertionError(f"rv64 fused-bool cmov-diamond regression produced {out!r} {err!r}")
+
 
 def check_aarch64_backward_emitter(args, work, shared, qemu):
     """Verify AArch64 backward emitter invariants: volatile-pool spill drop, >1 MiB branch relaxation,
