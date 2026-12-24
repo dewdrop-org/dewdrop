@@ -524,7 +524,61 @@ fn bench_sparse_spmv_optimized(row_ptr: &[u32], cols: &[u32], vals: &[f64], x: &
     chk
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn bench_sparse_spmv_optimized(row_ptr: &[u32], cols: &[u32], vals: &[f64], x: &[f64], y: &mut [f64]) -> u64 {
+    use std::arch::aarch64::*;
+
+    y.fill(0.0);
+    unsafe {
+        let rpp = row_ptr.as_ptr();
+        let cp = cols.as_ptr();
+        let vp = vals.as_ptr();
+        let xp = x.as_ptr();
+        let yp = y.as_mut_ptr();
+
+        let mut iter = 0usize;
+        while iter < SPMV_ITERS {
+            let xb = xp.add(iter);
+            for r in 0..SPMV_N {
+                let mut k = *rpp.add(r) as usize;
+                let end = *rpp.add(r + 1) as usize;
+                let mut acc0_lo = vdupq_n_f64(0.0);
+                let mut acc0_hi = vdupq_n_f64(0.0);
+                let mut acc1_lo = vdupq_n_f64(0.0);
+                let mut acc1_hi = vdupq_n_f64(0.0);
+                while k + 2 <= end {
+                    let v0 = vdupq_n_f64(*vp.add(k));
+                    let x0p = xb.add(*cp.add(k) as usize);
+                    acc0_lo = vfmaq_f64(acc0_lo, v0, vld1q_f64(x0p));
+                    acc0_hi = vfmaq_f64(acc0_hi, v0, vld1q_f64(x0p.add(2)));
+                    let v1 = vdupq_n_f64(*vp.add(k + 1));
+                    let x1p = xb.add(*cp.add(k + 1) as usize);
+                    acc1_lo = vfmaq_f64(acc1_lo, v1, vld1q_f64(x1p));
+                    acc1_hi = vfmaq_f64(acc1_hi, v1, vld1q_f64(x1p.add(2)));
+                    k += 2;
+                }
+                while k < end {
+                    let v0 = vdupq_n_f64(*vp.add(k));
+                    let x0p = xb.add(*cp.add(k) as usize);
+                    acc0_lo = vfmaq_f64(acc0_lo, v0, vld1q_f64(x0p));
+                    acc0_hi = vfmaq_f64(acc0_hi, v0, vld1q_f64(x0p.add(2)));
+                    k += 1;
+                }
+                let s = vaddq_f64(vaddq_f64(acc0_lo, acc0_hi), vaddq_f64(acc1_lo, acc1_hi));
+                *yp.add(r) += vaddvq_f64(s);
+            }
+            iter += 4;
+        }
+    }
+    let mut chk = 0u64;
+    for r in 0..SPMV_N {
+        let iv = (y[r] * 32.0 + 1048576.0) as i64 as u64;
+        chk = (chk ^ iv).wrapping_mul(11400714819323198485).wrapping_add(r as u64);
+    }
+    chk
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn bench_sparse_spmv_optimized(row_ptr: &[u32], cols: &[u32], vals: &[f64], x: &[f64], _y: &mut [f64]) -> u64 {
     bench_sparse_spmv_idiomatic(row_ptr, cols, vals, x)
 }

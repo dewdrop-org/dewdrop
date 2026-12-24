@@ -969,7 +969,29 @@ fn bench_cg_optimized(d: &CgData, w: &mut CgWork) -> u64 {
             }
             rr = cg_hsum256(vrr);
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            let mut vrr0 = vdupq_n_f64(0.0);
+            let mut vrr1 = vdupq_n_f64(0.0);
+            let vzero = vdupq_n_f64(0.0);
+            let mut i = 0usize;
+            while i < CG_N {
+                let vb0 = vld1q_f64(bp.add(i));
+                let vb1 = vld1q_f64(bp.add(i + 2));
+                vst1q_f64(xp.add(i), vzero);
+                vst1q_f64(xp.add(i + 2), vzero);
+                vst1q_f64(rp.add(i), vb0);
+                vst1q_f64(rp.add(i + 2), vb1);
+                vst1q_f64(pp.add(i), vb0);
+                vst1q_f64(pp.add(i + 2), vb1);
+                vrr0 = vfmaq_f64(vrr0, vb0, vb0);
+                vrr1 = vfmaq_f64(vrr1, vb1, vb1);
+                i += 4;
+            }
+            rr = vaddvq_f64(vaddq_f64(vrr0, vrr1));
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let (mut rr0, mut rr1, mut rr2, mut rr3) = (0.0, 0.0, 0.0, 0.0);
             let mut i = 0usize;
@@ -1042,7 +1064,55 @@ fn bench_cg_optimized(d: &CgData, w: &mut CgWork) -> u64 {
                     i += 8;
                 }
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::arch::aarch64::*;
+                let va = vdupq_n_f64(alpha);
+                let mut vnrr0 = vdupq_n_f64(0.0);
+                let mut vnrr1 = vdupq_n_f64(0.0);
+                let mut vnrr2 = vdupq_n_f64(0.0);
+                let mut vnrr3 = vdupq_n_f64(0.0);
+                let mut i = 0usize;
+                while i < CG_N {
+                    let vx0 = vfmaq_f64(vld1q_f64(xp.add(i)), va, vld1q_f64(pp.add(i)));
+                    let vr0 = vfmsq_f64(vld1q_f64(rp.add(i)), va, vld1q_f64(qp.add(i)));
+                    vst1q_f64(xp.add(i), vx0);
+                    vst1q_f64(rp.add(i), vr0);
+                    vnrr0 = vfmaq_f64(vnrr0, vr0, vr0);
+
+                    let vx1 = vfmaq_f64(vld1q_f64(xp.add(i + 2)), va, vld1q_f64(pp.add(i + 2)));
+                    let vr1 = vfmsq_f64(vld1q_f64(rp.add(i + 2)), va, vld1q_f64(qp.add(i + 2)));
+                    vst1q_f64(xp.add(i + 2), vx1);
+                    vst1q_f64(rp.add(i + 2), vr1);
+                    vnrr1 = vfmaq_f64(vnrr1, vr1, vr1);
+
+                    let vx2 = vfmaq_f64(vld1q_f64(xp.add(i + 4)), va, vld1q_f64(pp.add(i + 4)));
+                    let vr2 = vfmsq_f64(vld1q_f64(rp.add(i + 4)), va, vld1q_f64(qp.add(i + 4)));
+                    vst1q_f64(xp.add(i + 4), vx2);
+                    vst1q_f64(rp.add(i + 4), vr2);
+                    vnrr2 = vfmaq_f64(vnrr2, vr2, vr2);
+
+                    let vx3 = vfmaq_f64(vld1q_f64(xp.add(i + 6)), va, vld1q_f64(pp.add(i + 6)));
+                    let vr3 = vfmsq_f64(vld1q_f64(rp.add(i + 6)), va, vld1q_f64(qp.add(i + 6)));
+                    vst1q_f64(xp.add(i + 6), vx3);
+                    vst1q_f64(rp.add(i + 6), vr3);
+                    vnrr3 = vfmaq_f64(vnrr3, vr3, vr3);
+                    i += 8;
+                }
+                next_rr = vaddvq_f64(vaddq_f64(vaddq_f64(vnrr0, vnrr1), vaddq_f64(vnrr2, vnrr3)));
+
+                let beta = next_rr / rr;
+                let vb = vdupq_n_f64(beta);
+                let mut i = 0usize;
+                while i < CG_N {
+                    vst1q_f64(pp.add(i), vfmaq_f64(vld1q_f64(rp.add(i)), vb, vld1q_f64(pp.add(i))));
+                    vst1q_f64(pp.add(i + 2), vfmaq_f64(vld1q_f64(rp.add(i + 2)), vb, vld1q_f64(pp.add(i + 2))));
+                    vst1q_f64(pp.add(i + 4), vfmaq_f64(vld1q_f64(rp.add(i + 4)), vb, vld1q_f64(pp.add(i + 4))));
+                    vst1q_f64(pp.add(i + 6), vfmaq_f64(vld1q_f64(rp.add(i + 6)), vb, vld1q_f64(pp.add(i + 6))));
+                    i += 8;
+                }
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             {
                 let (mut nr0, mut nr1, mut nr2, mut nr3) = (0.0, 0.0, 0.0, 0.0);
                 let mut i = 0usize;

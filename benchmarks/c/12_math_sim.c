@@ -1,6 +1,8 @@
 #include "bench_common.h"
 #ifdef __x86_64__
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 // Suite 12: Multi-Precision Math, Cellular Automata, Sparse Linear Algebra & Bloom Filters
@@ -503,6 +505,31 @@ static uint64_t bench_sparse_spmv_optimized(void) {
             __m128d s2 = _mm_add_pd(lo, hi);
             __m128d sh = _mm_unpackhi_pd(s2, s2);
             y[r] += _mm_cvtsd_f64(_mm_add_sd(s2, sh));
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+            float64x2_t acc0_lo = vdupq_n_f64(0.0);
+            float64x2_t acc0_hi = vdupq_n_f64(0.0);
+            float64x2_t acc1_lo = vdupq_n_f64(0.0);
+            float64x2_t acc1_hi = vdupq_n_f64(0.0);
+            while (k + 2u <= end) {
+                float64x2_t v0 = vdupq_n_f64(vals[k]);
+                const double *x0p = xb + cols[k];
+                acc0_lo = vfmaq_f64(acc0_lo, v0, vld1q_f64(x0p));
+                acc0_hi = vfmaq_f64(acc0_hi, v0, vld1q_f64(x0p + 2));
+                float64x2_t v1 = vdupq_n_f64(vals[k + 1u]);
+                const double *x1p = xb + cols[k + 1u];
+                acc1_lo = vfmaq_f64(acc1_lo, v1, vld1q_f64(x1p));
+                acc1_hi = vfmaq_f64(acc1_hi, v1, vld1q_f64(x1p + 2));
+                k += 2u;
+            }
+            while (k < end) {
+                float64x2_t v0 = vdupq_n_f64(vals[k]);
+                const double *x0p = xb + cols[k];
+                acc0_lo = vfmaq_f64(acc0_lo, v0, vld1q_f64(x0p));
+                acc0_hi = vfmaq_f64(acc0_hi, v0, vld1q_f64(x0p + 2));
+                k++;
+            }
+            float64x2_t s = vaddq_f64(vaddq_f64(acc0_lo, acc0_hi), vaddq_f64(acc1_lo, acc1_hi));
+            y[r] += vaddvq_f64(s);
 #else
             double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
             for (; k < end; k++) {

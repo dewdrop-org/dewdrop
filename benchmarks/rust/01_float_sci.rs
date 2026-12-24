@@ -3,6 +3,8 @@ mod bench_common;
 use bench_common::bench_run;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
@@ -206,7 +208,147 @@ fn bench_nbody_optimized() -> u64 {
     (nbody_energy(&b).abs() * 100_000_000.0).round() as u64
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn bench_nbody_optimized() -> u64 {
+    let mut b = nbody_init();
+    let dt = std::hint::black_box(0.01f64);
+    unsafe {
+        let vdt = vdupq_n_f64(dt);
+        let sm = b[0].mass;
+        let vsm = vdupq_n_f64(sm);
+        let pm0 = vld1q_f64([b[1].mass, b[2].mass].as_ptr());
+        let pm1 = vld1q_f64([b[3].mass, b[4].mass].as_ptr());
+        let pm_rot1_0 = vextq_f64(pm0, pm1, 1); // [m2, m3]
+        let pm_rot1_1 = vextq_f64(pm1, pm0, 1); // [m4, m1]
+
+        let (mut sx, mut sy, mut sz) = (b[0].x, b[0].y, b[0].z);
+        let (mut svx, mut svy, mut svz) = (b[0].vx, b[0].vy, b[0].vz);
+        let mut px0 = vld1q_f64([b[1].x, b[2].x].as_ptr());
+        let mut px1 = vld1q_f64([b[3].x, b[4].x].as_ptr());
+        let mut py0 = vld1q_f64([b[1].y, b[2].y].as_ptr());
+        let mut py1 = vld1q_f64([b[3].y, b[4].y].as_ptr());
+        let mut pz0 = vld1q_f64([b[1].z, b[2].z].as_ptr());
+        let mut pz1 = vld1q_f64([b[3].z, b[4].z].as_ptr());
+        let mut pvx0 = vld1q_f64([b[1].vx, b[2].vx].as_ptr());
+        let mut pvx1 = vld1q_f64([b[3].vx, b[4].vx].as_ptr());
+        let mut pvy0 = vld1q_f64([b[1].vy, b[2].vy].as_ptr());
+        let mut pvy1 = vld1q_f64([b[3].vy, b[4].vy].as_ptr());
+        let mut pvz0 = vld1q_f64([b[1].vz, b[2].vz].as_ptr());
+        let mut pvz1 = vld1q_f64([b[3].vz, b[4].vz].as_ptr());
+
+        for _ in 0..NBODY_STEPS {
+            // Batch 0: Sun (0) vs planets (1,2) and (3,4)
+            let vsx = vdupq_n_f64(sx);
+            let vsy = vdupq_n_f64(sy);
+            let vsz = vdupq_n_f64(sz);
+            let dx0_a = vsubq_f64(vsx, px0);
+            let dy0_a = vsubq_f64(vsy, py0);
+            let dz0_a = vsubq_f64(vsz, pz0);
+            let dx0_b = vsubq_f64(vsx, px1);
+            let dy0_b = vsubq_f64(vsy, py1);
+            let dz0_b = vsubq_f64(vsz, pz1);
+            let d2_0a = vfmaq_f64(vfmaq_f64(vmulq_f64(dz0_a, dz0_a), dy0_a, dy0_a), dx0_a, dx0_a);
+            let d2_0b = vfmaq_f64(vfmaq_f64(vmulq_f64(dz0_b, dz0_b), dy0_b, dy0_b), dx0_b, dx0_b);
+            let mag0_a = vdivq_f64(vdt, vmulq_f64(d2_0a, vsqrtq_f64(d2_0a)));
+            let mag0_b = vdivq_f64(vdt, vmulq_f64(d2_0b, vsqrtq_f64(d2_0b)));
+            let smag0_a = vmulq_f64(pm0, mag0_a);
+            let smag0_b = vmulq_f64(pm1, mag0_b);
+            let pmag0_a = vmulq_f64(vsm, mag0_a);
+            let pmag0_b = vmulq_f64(vsm, mag0_b);
+            svx -= vaddvq_f64(vaddq_f64(vmulq_f64(dx0_a, smag0_a), vmulq_f64(dx0_b, smag0_b)));
+            svy -= vaddvq_f64(vaddq_f64(vmulq_f64(dy0_a, smag0_a), vmulq_f64(dy0_b, smag0_b)));
+            svz -= vaddvq_f64(vaddq_f64(vmulq_f64(dz0_a, smag0_a), vmulq_f64(dz0_b, smag0_b)));
+            pvx0 = vfmaq_f64(pvx0, dx0_a, pmag0_a);
+            pvy0 = vfmaq_f64(pvy0, dy0_a, pmag0_a);
+            pvz0 = vfmaq_f64(pvz0, dz0_a, pmag0_a);
+            pvx1 = vfmaq_f64(pvx1, dx0_b, pmag0_b);
+            pvy1 = vfmaq_f64(pvy1, dy0_b, pmag0_b);
+            pvz1 = vfmaq_f64(pvz1, dz0_b, pmag0_b);
+
+            // Batch 1: planets (1,2,3,4) vs rot1 (2,3,4,1)
+            let dx1_a = vsubq_f64(px0, vextq_f64(px0, px1, 1));
+            let dy1_a = vsubq_f64(py0, vextq_f64(py0, py1, 1));
+            let dz1_a = vsubq_f64(pz0, vextq_f64(pz0, pz1, 1));
+            let dx1_b = vsubq_f64(px1, vextq_f64(px1, px0, 1));
+            let dy1_b = vsubq_f64(py1, vextq_f64(py1, py0, 1));
+            let dz1_b = vsubq_f64(pz1, vextq_f64(pz1, pz0, 1));
+            let d2_1a = vfmaq_f64(vfmaq_f64(vmulq_f64(dz1_a, dz1_a), dy1_a, dy1_a), dx1_a, dx1_a);
+            let d2_1b = vfmaq_f64(vfmaq_f64(vmulq_f64(dz1_b, dz1_b), dy1_b, dy1_b), dx1_b, dx1_b);
+            let mag1_a = vdivq_f64(vdt, vmulq_f64(d2_1a, vsqrtq_f64(d2_1a)));
+            let mag1_b = vdivq_f64(vdt, vmulq_f64(d2_1b, vsqrtq_f64(d2_1b)));
+            let f1a_a = vmulq_f64(pm_rot1_0, mag1_a);
+            let f1a_b = vmulq_f64(pm_rot1_1, mag1_b);
+            let f1b_a = vmulq_f64(pm0, mag1_a);
+            let f1b_b = vmulq_f64(pm1, mag1_b);
+            pvx0 = vfmsq_f64(pvx0, dx1_a, f1a_a);
+            pvy0 = vfmsq_f64(pvy0, dy1_a, f1a_a);
+            pvz0 = vfmsq_f64(pvz0, dz1_a, f1a_a);
+            pvx1 = vfmsq_f64(pvx1, dx1_b, f1a_b);
+            pvy1 = vfmsq_f64(pvy1, dy1_b, f1a_b);
+            pvz1 = vfmsq_f64(pvz1, dz1_b, f1a_b);
+            let rx_a = vmulq_f64(dx1_a, f1b_a);
+            let rx_b = vmulq_f64(dx1_b, f1b_b);
+            let ry_a = vmulq_f64(dy1_a, f1b_a);
+            let ry_b = vmulq_f64(dy1_b, f1b_b);
+            let rz_a = vmulq_f64(dz1_a, f1b_a);
+            let rz_b = vmulq_f64(dz1_b, f1b_b);
+            pvx0 = vaddq_f64(pvx0, vextq_f64(rx_b, rx_a, 1));
+            pvy0 = vaddq_f64(pvy0, vextq_f64(ry_b, ry_a, 1));
+            pvz0 = vaddq_f64(pvz0, vextq_f64(rz_b, rz_a, 1));
+            pvx1 = vaddq_f64(pvx1, vextq_f64(rx_a, rx_b, 1));
+            pvy1 = vaddq_f64(pvy1, vextq_f64(ry_a, ry_b, 1));
+            pvz1 = vaddq_f64(pvz1, vextq_f64(rz_a, rz_b, 1));
+
+            // Batch 2: pairs (1,3) and (2,4) in a single float64x2_t
+            let dx2 = vsubq_f64(px0, px1);
+            let dy2 = vsubq_f64(py0, py1);
+            let dz2 = vsubq_f64(pz0, pz1);
+            let d2_2 = vfmaq_f64(vfmaq_f64(vmulq_f64(dz2, dz2), dy2, dy2), dx2, dx2);
+            let mag2 = vdivq_f64(vdt, vmulq_f64(d2_2, vsqrtq_f64(d2_2)));
+            let f2_0 = vmulq_f64(pm1, mag2);
+            let f2_1 = vmulq_f64(pm0, mag2);
+            pvx0 = vfmsq_f64(pvx0, dx2, f2_0);
+            pvy0 = vfmsq_f64(pvy0, dy2, f2_0);
+            pvz0 = vfmsq_f64(pvz0, dz2, f2_0);
+            pvx1 = vfmaq_f64(pvx1, dx2, f2_1);
+            pvy1 = vfmaq_f64(pvy1, dy2, f2_1);
+            pvz1 = vfmaq_f64(pvz1, dz2, f2_1);
+
+            // Advance positions
+            sx += dt * svx; sy += dt * svy; sz += dt * svz;
+            px0 = vfmaq_f64(px0, vdt, pvx0);
+            py0 = vfmaq_f64(py0, vdt, pvy0);
+            pz0 = vfmaq_f64(pz0, vdt, pvz0);
+            px1 = vfmaq_f64(px1, vdt, pvx1);
+            py1 = vfmaq_f64(py1, vdt, pvy1);
+            pz1 = vfmaq_f64(pz1, vdt, pvz1);
+        }
+
+        b[0].x = sx; b[0].y = sy; b[0].z = sz;
+        b[0].vx = svx; b[0].vy = svy; b[0].vz = svz;
+        let (mut tx, mut ty, mut tz) = ([0.0f64; 4], [0.0f64; 4], [0.0f64; 4]);
+        let (mut tvx, mut tvy, mut tvz) = ([0.0f64; 4], [0.0f64; 4], [0.0f64; 4]);
+        vst1q_f64(tx.as_mut_ptr(), px0);
+        vst1q_f64(tx.as_mut_ptr().add(2), px1);
+        vst1q_f64(ty.as_mut_ptr(), py0);
+        vst1q_f64(ty.as_mut_ptr().add(2), py1);
+        vst1q_f64(tz.as_mut_ptr(), pz0);
+        vst1q_f64(tz.as_mut_ptr().add(2), pz1);
+        vst1q_f64(tvx.as_mut_ptr(), pvx0);
+        vst1q_f64(tvx.as_mut_ptr().add(2), pvx1);
+        vst1q_f64(tvy.as_mut_ptr(), pvy0);
+        vst1q_f64(tvy.as_mut_ptr().add(2), pvy1);
+        vst1q_f64(tvz.as_mut_ptr(), pvz0);
+        vst1q_f64(tvz.as_mut_ptr().add(2), pvz1);
+        for i in 0..4 {
+            b[i + 1].x = tx[i]; b[i + 1].y = ty[i]; b[i + 1].z = tz[i];
+            b[i + 1].vx = tvx[i]; b[i + 1].vy = tvy[i]; b[i + 1].vz = tvz[i];
+        }
+    }
+    (nbody_energy(&b).abs() * 100_000_000.0).round() as u64
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn bench_nbody_optimized() -> u64 {
     bench_nbody_idiomatic()
 }
@@ -291,7 +433,92 @@ unsafe fn mandel_vec4(cx0: f64, dx: f64, cy: f64) -> u64 {
     cnts[0] + cnts[1] + cnts[2] + cnts[3]
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn mandel_vec2_finish(
+    mut vzr: float64x2_t,
+    mut vzi: float64x2_t,
+    vcx: float64x2_t,
+    vcy: float64x2_t,
+    v4: float64x2_t,
+    mut alive: uint64x2_t,
+    mut vcounts: uint64x2_t,
+    rem: usize,
+) -> u64 {
+    for _ in 0..rem {
+        let vzr2 = vmulq_f64(vzr, vzr);
+        let vzi2 = vmulq_f64(vzi, vzi);
+        let vmag = vaddq_f64(vzr2, vzi2);
+        let le4 = vcleq_f64(vmag, v4);
+        alive = vandq_u64(alive, le4);
+        if vmaxvq_u32(vreinterpretq_u32_u64(alive)) == 0 {
+            break;
+        }
+        vcounts = vsubq_u64(vcounts, alive);
+        vzi = vfmaq_f64(vcy, vaddq_f64(vzr, vzr), vzi);
+        vzr = vaddq_f64(vsubq_f64(vzr2, vzi2), vcx);
+    }
+    vaddvq_u64(vcounts)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn mandel_vec4(cx0: f64, dx: f64, cy: f64) -> u64 {
+    let cx_lo = [cx0, cx0 + dx];
+    let cx_hi = [cx0 + 2.0 * dx, cx0 + 3.0 * dx];
+    let vcx0 = vld1q_f64(cx_lo.as_ptr());
+    let vcx1 = vld1q_f64(cx_hi.as_ptr());
+    let vcy = vdupq_n_f64(cy);
+    let v4 = vdupq_n_f64(4.0);
+    let mut alive0: uint64x2_t = vdupq_n_u64(!0u64);
+    let mut alive1: uint64x2_t = vdupq_n_u64(!0u64);
+    let mut cnt0: uint64x2_t = vdupq_n_u64(0);
+    let mut cnt1: uint64x2_t = vdupq_n_u64(0);
+    let mut vzr0 = vdupq_n_f64(0.0);
+    let mut vzi0 = vdupq_n_f64(0.0);
+    let mut vzr1 = vdupq_n_f64(0.0);
+    let mut vzi1 = vdupq_n_f64(0.0);
+    let mut iter = 0usize;
+    while iter < MANDEL_MAX {
+        let vzr0_2 = vmulq_f64(vzr0, vzr0);
+        let vzi0_2 = vmulq_f64(vzi0, vzi0);
+        let vzr1_2 = vmulq_f64(vzr1, vzr1);
+        let vzi1_2 = vmulq_f64(vzi1, vzi1);
+        let vmag0 = vaddq_f64(vzr0_2, vzi0_2);
+        let vmag1 = vaddq_f64(vzr1_2, vzi1_2);
+        alive0 = vandq_u64(alive0, vcleq_f64(vmag0, v4));
+        alive1 = vandq_u64(alive1, vcleq_f64(vmag1, v4));
+        let a0 = vmaxvq_u32(vreinterpretq_u32_u64(alive0));
+        let a1 = vmaxvq_u32(vreinterpretq_u32_u64(alive1));
+        if (a0 == 0) | (a1 == 0) {
+            if a0 != 0 {
+                cnt0 = vsubq_u64(cnt0, alive0);
+                vzi0 = vfmaq_f64(vcy, vaddq_f64(vzr0, vzr0), vzi0);
+                vzr0 = vaddq_f64(vsubq_f64(vzr0_2, vzi0_2), vcx0);
+                return vaddvq_u64(cnt1)
+                    + mandel_vec2_finish(vzr0, vzi0, vcx0, vcy, v4, alive0, cnt0, MANDEL_MAX - iter - 1);
+            }
+            if a1 != 0 {
+                cnt1 = vsubq_u64(cnt1, alive1);
+                vzi1 = vfmaq_f64(vcy, vaddq_f64(vzr1, vzr1), vzi1);
+                vzr1 = vaddq_f64(vsubq_f64(vzr1_2, vzi1_2), vcx1);
+                return vaddvq_u64(cnt0)
+                    + mandel_vec2_finish(vzr1, vzi1, vcx1, vcy, v4, alive1, cnt1, MANDEL_MAX - iter - 1);
+            }
+            break;
+        }
+        cnt0 = vsubq_u64(cnt0, alive0);
+        cnt1 = vsubq_u64(cnt1, alive1);
+        vzi0 = vfmaq_f64(vcy, vaddq_f64(vzr0, vzr0), vzi0);
+        vzr0 = vaddq_f64(vsubq_f64(vzr0_2, vzi0_2), vcx0);
+        vzi1 = vfmaq_f64(vcy, vaddq_f64(vzr1, vzr1), vzi1);
+        vzr1 = vaddq_f64(vsubq_f64(vzr1_2, vzi1_2), vcx1);
+        iter += 1;
+    }
+    vaddvq_u64(vaddq_u64(cnt0, cnt1))
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline(always)]
 unsafe fn mandel_vec4(cx0: f64, dx: f64, cy: f64) -> u64 {
     mandel_scalar(cx0, cy)
@@ -421,7 +648,83 @@ fn bench_matmul_optimized(a: &[f64], b: &[f64], c: &mut [f64]) -> u64 {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn bench_matmul_optimized(a: &[f64], b: &[f64], c: &mut [f64]) -> u64 {
+    assert!(a.len() >= MAT_N * MAT_N && b.len() >= MAT_N * MAT_N && c.len() >= MAT_N * MAT_N);
+    unsafe {
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        let cp = c.as_mut_ptr();
+        for i in (0..MAT_N).step_by(4) {
+            let a0p = ap.add((i + 0) * MAT_N);
+            let a1p = ap.add((i + 1) * MAT_N);
+            let a2p = ap.add((i + 2) * MAT_N);
+            let a3p = ap.add((i + 3) * MAT_N);
+            let c0p = cp.add((i + 0) * MAT_N);
+            let c1p = cp.add((i + 1) * MAT_N);
+            let c2p = cp.add((i + 2) * MAT_N);
+            let c3p = cp.add((i + 3) * MAT_N);
+            for j in (0..MAT_N).step_by(8) {
+                let (mut c00, mut c01, mut c02, mut c03) = (
+                    vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0),
+                );
+                let (mut c10, mut c11, mut c12, mut c13) = (
+                    vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0),
+                );
+                let (mut c20, mut c21, mut c22, mut c23) = (
+                    vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0),
+                );
+                let (mut c30, mut c31, mut c32, mut c33) = (
+                    vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0),
+                );
+                for k in 0..MAT_N {
+                    let bk = bp.add(k * MAT_N + j);
+                    let b0 = vld1q_f64(bk);
+                    let b1 = vld1q_f64(bk.add(2));
+                    let b2 = vld1q_f64(bk.add(4));
+                    let b3 = vld1q_f64(bk.add(6));
+                    let a0 = *a0p.add(k);
+                    c00 = vfmaq_n_f64(c00, b0, a0);
+                    c01 = vfmaq_n_f64(c01, b1, a0);
+                    c02 = vfmaq_n_f64(c02, b2, a0);
+                    c03 = vfmaq_n_f64(c03, b3, a0);
+                    let a1 = *a1p.add(k);
+                    c10 = vfmaq_n_f64(c10, b0, a1);
+                    c11 = vfmaq_n_f64(c11, b1, a1);
+                    c12 = vfmaq_n_f64(c12, b2, a1);
+                    c13 = vfmaq_n_f64(c13, b3, a1);
+                    let a2 = *a2p.add(k);
+                    c20 = vfmaq_n_f64(c20, b0, a2);
+                    c21 = vfmaq_n_f64(c21, b1, a2);
+                    c22 = vfmaq_n_f64(c22, b2, a2);
+                    c23 = vfmaq_n_f64(c23, b3, a2);
+                    let a3 = *a3p.add(k);
+                    c30 = vfmaq_n_f64(c30, b0, a3);
+                    c31 = vfmaq_n_f64(c31, b1, a3);
+                    c32 = vfmaq_n_f64(c32, b2, a3);
+                    c33 = vfmaq_n_f64(c33, b3, a3);
+                }
+                vst1q_f64(c0p.add(j), c00); vst1q_f64(c0p.add(j + 2), c01);
+                vst1q_f64(c0p.add(j + 4), c02); vst1q_f64(c0p.add(j + 6), c03);
+                vst1q_f64(c1p.add(j), c10); vst1q_f64(c1p.add(j + 2), c11);
+                vst1q_f64(c1p.add(j + 4), c12); vst1q_f64(c1p.add(j + 6), c13);
+                vst1q_f64(c2p.add(j), c20); vst1q_f64(c2p.add(j + 2), c21);
+                vst1q_f64(c2p.add(j + 4), c22); vst1q_f64(c2p.add(j + 6), c23);
+                vst1q_f64(c3p.add(j), c30); vst1q_f64(c3p.add(j + 2), c31);
+                vst1q_f64(c3p.add(j + 4), c32); vst1q_f64(c3p.add(j + 6), c33);
+            }
+        }
+        let mut vtot0 = vdupq_n_f64(0.0);
+        let mut vtot1 = vdupq_n_f64(0.0);
+        for idx in (0..(MAT_N * MAT_N)).step_by(4) {
+            vtot0 = vaddq_f64(vtot0, vld1q_f64(cp.add(idx)));
+            vtot1 = vaddq_f64(vtot1, vld1q_f64(cp.add(idx + 2)));
+        }
+        (vaddvq_f64(vaddq_f64(vtot0, vtot1)) * 4096.0).round() as u64
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn bench_matmul_optimized(a: &[f64], b: &[f64], c: &mut [f64]) -> u64 {
     bench_matmul_idiomatic(a, b, c)
 }
@@ -552,7 +855,85 @@ fn spec_atv_opt(u: &[f64; SPEC_N], out: &mut [f64; SPEC_N]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "aarch64")]
+fn spec_av_opt(u: &[f64; SPEC_N], out: &mut [f64; SPEC_N]) {
+    unsafe {
+        let v64 = vdupq_n_f64(64.0);
+        for i in 0..SPEC_N {
+            let base = (i * (i + 1)) / 2 + i + 1;
+            let s = i + 1;
+            let mut vidx0 = vld1q_f64([base as f64, (base + s) as f64].as_ptr());
+            let mut vidx1 = vld1q_f64([(base + 2 * s + 1) as f64, (base + 3 * s + 3) as f64].as_ptr());
+            let mut vidx2 = vld1q_f64([(base + 4 * s + 6) as f64, (base + 5 * s + 10) as f64].as_ptr());
+            let mut vidx3 = vld1q_f64([(base + 6 * s + 15) as f64, (base + 7 * s + 21) as f64].as_ptr());
+            let mut vinc0 = vld1q_f64([(8 * s + 28) as f64, (8 * s + 36) as f64].as_ptr());
+            let mut vinc1 = vld1q_f64([(8 * s + 44) as f64, (8 * s + 52) as f64].as_ptr());
+            let mut vinc2 = vld1q_f64([(8 * s + 60) as f64, (8 * s + 68) as f64].as_ptr());
+            let mut vinc3 = vld1q_f64([(8 * s + 76) as f64, (8 * s + 84) as f64].as_ptr());
+            let mut acc0 = vdupq_n_f64(0.0);
+            let mut acc1 = vdupq_n_f64(0.0);
+            let mut acc2 = vdupq_n_f64(0.0);
+            let mut acc3 = vdupq_n_f64(0.0);
+            for j in (0..SPEC_N).step_by(8) {
+                let up = u.as_ptr().add(j);
+                acc0 = vaddq_f64(acc0, vdivq_f64(vld1q_f64(up), vidx0));
+                acc1 = vaddq_f64(acc1, vdivq_f64(vld1q_f64(up.add(2)), vidx1));
+                acc2 = vaddq_f64(acc2, vdivq_f64(vld1q_f64(up.add(4)), vidx2));
+                acc3 = vaddq_f64(acc3, vdivq_f64(vld1q_f64(up.add(6)), vidx3));
+                vidx0 = vaddq_f64(vidx0, vinc0);
+                vidx1 = vaddq_f64(vidx1, vinc1);
+                vidx2 = vaddq_f64(vidx2, vinc2);
+                vidx3 = vaddq_f64(vidx3, vinc3);
+                vinc0 = vaddq_f64(vinc0, v64);
+                vinc1 = vaddq_f64(vinc1, v64);
+                vinc2 = vaddq_f64(vinc2, v64);
+                vinc3 = vaddq_f64(vinc3, v64);
+            }
+            out[i] = vaddvq_f64(vaddq_f64(vaddq_f64(acc0, acc1), vaddq_f64(acc2, acc3)));
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn spec_atv_opt(u: &[f64; SPEC_N], out: &mut [f64; SPEC_N]) {
+    unsafe {
+        let v64 = vdupq_n_f64(64.0);
+        for i in 0..SPEC_N {
+            let base = (i * (i + 1)) / 2 + 1;
+            let s = i + 2;
+            let mut vidx0 = vld1q_f64([base as f64, (base + s) as f64].as_ptr());
+            let mut vidx1 = vld1q_f64([(base + 2 * s + 1) as f64, (base + 3 * s + 3) as f64].as_ptr());
+            let mut vidx2 = vld1q_f64([(base + 4 * s + 6) as f64, (base + 5 * s + 10) as f64].as_ptr());
+            let mut vidx3 = vld1q_f64([(base + 6 * s + 15) as f64, (base + 7 * s + 21) as f64].as_ptr());
+            let mut vinc0 = vld1q_f64([(8 * s + 28) as f64, (8 * s + 36) as f64].as_ptr());
+            let mut vinc1 = vld1q_f64([(8 * s + 44) as f64, (8 * s + 52) as f64].as_ptr());
+            let mut vinc2 = vld1q_f64([(8 * s + 60) as f64, (8 * s + 68) as f64].as_ptr());
+            let mut vinc3 = vld1q_f64([(8 * s + 76) as f64, (8 * s + 84) as f64].as_ptr());
+            let mut acc0 = vdupq_n_f64(0.0);
+            let mut acc1 = vdupq_n_f64(0.0);
+            let mut acc2 = vdupq_n_f64(0.0);
+            let mut acc3 = vdupq_n_f64(0.0);
+            for j in (0..SPEC_N).step_by(8) {
+                let up = u.as_ptr().add(j);
+                acc0 = vaddq_f64(acc0, vdivq_f64(vld1q_f64(up), vidx0));
+                acc1 = vaddq_f64(acc1, vdivq_f64(vld1q_f64(up.add(2)), vidx1));
+                acc2 = vaddq_f64(acc2, vdivq_f64(vld1q_f64(up.add(4)), vidx2));
+                acc3 = vaddq_f64(acc3, vdivq_f64(vld1q_f64(up.add(6)), vidx3));
+                vidx0 = vaddq_f64(vidx0, vinc0);
+                vidx1 = vaddq_f64(vidx1, vinc1);
+                vidx2 = vaddq_f64(vidx2, vinc2);
+                vidx3 = vaddq_f64(vidx3, vinc3);
+                vinc0 = vaddq_f64(vinc0, v64);
+                vinc1 = vaddq_f64(vinc1, v64);
+                vinc2 = vaddq_f64(vinc2, v64);
+                vinc3 = vaddq_f64(vinc3, v64);
+            }
+            out[i] = vaddvq_f64(vaddq_f64(vaddq_f64(acc0, acc1), vaddq_f64(acc2, acc3)));
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn bench_spectral_optimized() -> u64 {
     let init_v = std::hint::black_box(1.0f64);
     let mut u = [init_v; SPEC_N];
@@ -572,7 +953,7 @@ fn bench_spectral_optimized() -> u64 {
     ((vbv / vv).sqrt() * 1_000_000_000.0).round() as u64
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn bench_spectral_optimized() -> u64 {
     bench_spectral_idiomatic()
 }
@@ -662,7 +1043,7 @@ fn bench_raytrace_idiomatic() -> u64 {
     checksum
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 fn rt_shade_one(
     dx: f64, dy: f64, dz: f64, best_t: f64, hit: i32, camy: f64,
@@ -849,7 +1230,156 @@ fn bench_raytrace_optimized() -> u64 {
     checksum
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn bench_raytrace_optimized() -> u64 {
+    let spheres = rt_spheres();
+    let (mut sx, mut sy, mut sz, mut sr2, mut sinvr, mut salb) =
+        ([0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8]);
+    let (mut ocx0, mut ocy0, mut ocz0, mut c0) = ([0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8]);
+    let camy = std::hint::black_box(0.35f64);
+    for i in 0..8 {
+        sx[i] = spheres[i].c.x; sy[i] = spheres[i].c.y; sz[i] = spheres[i].c.z;
+        sr2[i] = spheres[i].r * spheres[i].r;
+        sinvr[i] = 1.0 / spheres[i].r;
+        salb[i] = spheres[i].albedo;
+        ocx0[i] = -sx[i]; ocy0[i] = camy - sy[i]; ocz0[i] = -sz[i];
+        c0[i] = ocx0[i] * ocx0[i] + ocy0[i] * ocy0[i] + ocz0[i] * ocz0[i] - sr2[i];
+    }
+    let lnorm = 1.0 / (0.6f64 * 0.6 + 0.8 * 0.8 + 0.5 * 0.5).sqrt();
+    let (lx, ly, lz) = (0.6 * lnorm, 0.8 * lnorm, 0.5 * lnorm);
+    let mut checksum = 0u64;
+
+    unsafe {
+        let vlx = vdupq_n_f64(lx);
+        let vly = vdupq_n_f64(ly);
+        let vlz = vdupq_n_f64(lz);
+        let vzero = vdupq_n_f64(0.0);
+        let vone = vdupq_n_f64(1.0);
+        let veps = vdupq_n_f64(1e-4);
+        let vinf = vdupq_n_f64(1e9);
+        let vcamy = vdupq_n_f64(camy);
+        let v255 = vdupq_n_f64(255.0);
+        let v01 = vdupq_n_f64(0.1);
+        let v02 = vdupq_n_f64(0.2);
+        let v05 = vdupq_n_f64(0.5);
+        let v015 = vdupq_n_f64(0.15);
+        let v085 = vdupq_n_f64(0.85);
+        let du = 1.2 / 128.0;
+        let u_start = (0.5 / 128.0 - 0.5) * 1.2;
+        let vu_init = vld1q_f64([u_start, u_start + du].as_ptr());
+        let v2du = vdupq_n_f64(2.0 * du);
+
+        for py in 0..RT_H {
+            let v = (0.5 - (py as f64 + 0.5) / RT_H as f64) * 1.2;
+            let vv = vdupq_n_f64(v);
+            let vv2p1 = vdupq_n_f64(v * v + 1.0);
+            let mut vu = vu_init;
+            for _ in (0..RT_W).step_by(2) {
+                let vinv_l = vdivq_f64(vone, vsqrtq_f64(vfmaq_f64(vv2p1, vu, vu)));
+                let vdx = vmulq_f64(vu, vinv_l);
+                let vdy = vmulq_f64(vv, vinv_l);
+                let vdz = vnegq_f64(vinv_l);
+
+                let mut vbest = vinf;
+                let mut vhit: int64x2_t = vdupq_n_s64(-1);
+                for s in 0..8 {
+                    let vb = vfmaq_f64(
+                        vfmaq_f64(vmulq_f64(vdupq_n_f64(ocz0[s]), vdz), vdupq_n_f64(ocy0[s]), vdy),
+                        vdupq_n_f64(ocx0[s]),
+                        vdx,
+                    );
+                    let vd = vfmaq_f64(vdupq_n_f64(-c0[s]), vb, vb);
+                    let valid_v = vandq_u64(vcltq_f64(vb, vzero), vcltq_f64(vzero, vd));
+                    if vmaxvq_u32(vreinterpretq_u32_u64(valid_v)) != 0 {
+                        let vt = vsubq_f64(vnegq_f64(vb), vsqrtq_f64(vd));
+                        let better_v = vandq_u64(
+                            valid_v,
+                            vandq_u64(vcltq_f64(veps, vt), vcltq_f64(vt, vbest)),
+                        );
+                        vbest = vbslq_f64(better_v, vt, vbest);
+                        vhit = vbslq_s64(better_v, vdupq_n_s64(s as i64), vhit);
+                    }
+                }
+
+                let h0 = vgetq_lane_s64(vhit, 0) as i32;
+                let h1 = vgetq_lane_s64(vhit, 1) as i32;
+                if h0 < 0 && h1 < 0 {
+                    let vlum = vfmaq_f64(v01, v02, vaddq_f64(vdy, v05));
+                    let vlum = vminq_f64(vone, vmaxq_f64(vzero, vlum));
+                    let vr = vrndaq_f64(vmulq_f64(vlum, v255));
+                    checksum += vaddvq_u64(vcvtq_u64_f64(vr));
+                } else if h0 >= 0 && h0 == h1 {
+                    let hu = h0 as usize;
+                    let vpxh = vmulq_f64(vdx, vbest);
+                    let vpyh = vfmaq_f64(vcamy, vdy, vbest);
+                    let vpzh = vmulq_f64(vdz, vbest);
+                    let vhir = vdupq_n_f64(sinvr[hu]);
+                    let vnx = vmulq_f64(vsubq_f64(vpxh, vdupq_n_f64(sx[hu])), vhir);
+                    let vny = vmulq_f64(vsubq_f64(vpyh, vdupq_n_f64(sy[hu])), vhir);
+                    let vnz = vmulq_f64(vsubq_f64(vpzh, vdupq_n_f64(sz[hu])), vhir);
+                    let raw_ndl = vfmaq_f64(
+                        vfmaq_f64(vmulq_f64(vnz, vlz), vny, vly),
+                        vnx,
+                        vlx,
+                    );
+                    let pos_v = vcltq_f64(vzero, raw_ndl);
+                    let mut vndl = vbslq_f64(pos_v, raw_ndl, vzero);
+                    let mut active_v = pos_v;
+                    if vmaxvq_u32(vreinterpretq_u32_u64(active_v)) != 0 {
+                        let vox = vfmaq_f64(vpxh, vnx, veps);
+                        let voy = vfmaq_f64(vpyh, vny, veps);
+                        let voz = vfmaq_f64(vpzh, vnz, veps);
+                        let mut j = 0usize;
+                        while j < 8 && vmaxvq_u32(vreinterpretq_u32_u64(active_v)) != 0 {
+                            let sox = vsubq_f64(vox, vdupq_n_f64(sx[j]));
+                            let soy = vsubq_f64(voy, vdupq_n_f64(sy[j]));
+                            let soz = vsubq_f64(voz, vdupq_n_f64(sz[j]));
+                            let sb = vfmaq_f64(
+                                vfmaq_f64(vmulq_f64(soz, vlz), soy, vly),
+                                sox,
+                                vlx,
+                            );
+                            let sc = vsubq_f64(
+                                vfmaq_f64(vfmaq_f64(vmulq_f64(soz, soz), soy, soy), sox, sox),
+                                vdupq_n_f64(sr2[j]),
+                            );
+                            let sd = vfmaq_f64(vnegq_f64(sc), sb, sb);
+                            let sm_v = vandq_u64(
+                                vandq_u64(vcltq_f64(sb, vzero), vcltq_f64(vzero, sd)),
+                                active_v,
+                            );
+                            if vmaxvq_u32(vreinterpretq_u32_u64(sm_v)) != 0 {
+                                let st = vsubq_f64(vnegq_f64(sb), vsqrtq_f64(sd));
+                                let hit_v = vandq_u64(sm_v, vcltq_f64(veps, st));
+                                if vmaxvq_u32(vreinterpretq_u32_u64(hit_v)) != 0 {
+                                    vndl = vbslq_f64(hit_v, vzero, vndl);
+                                    active_v = vbicq_u64(active_v, hit_v);
+                                }
+                            }
+                            j += 1;
+                        }
+                    }
+                    let vlum = vmulq_f64(vdupq_n_f64(salb[hu]), vfmaq_f64(v015, v085, vndl));
+                    let vlum = vminq_f64(vone, vmaxq_f64(vzero, vlum));
+                    let vr = vrndaq_f64(vmulq_f64(vlum, v255));
+                    checksum += vaddvq_u64(vcvtq_u64_f64(vr));
+                } else {
+                    checksum += rt_shade_one(
+                        vgetq_lane_f64(vdx, 0), vgetq_lane_f64(vdy, 0), vgetq_lane_f64(vdz, 0),
+                        vgetq_lane_f64(vbest, 0), h0, camy, &sx, &sy, &sz, &sr2, &sinvr, &salb, lx, ly, lz,
+                    ) + rt_shade_one(
+                        vgetq_lane_f64(vdx, 1), vgetq_lane_f64(vdy, 1), vgetq_lane_f64(vdz, 1),
+                        vgetq_lane_f64(vbest, 1), h1, camy, &sx, &sy, &sz, &sr2, &sinvr, &salb, lx, ly, lz,
+                    );
+                }
+                vu = vaddq_f64(vu, v2du);
+            }
+        }
+    }
+    checksum
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn bench_raytrace_optimized() -> u64 {
     bench_raytrace_idiomatic()
 }

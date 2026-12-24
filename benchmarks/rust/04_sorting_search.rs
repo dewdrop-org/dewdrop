@@ -355,7 +355,100 @@ fn bench_strsearch_optimized(text: &[u8]) -> u64 {
     total
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn bench_strsearch_optimized(text: &[u8]) -> u64 {
+    use std::arch::aarch64::*;
+    let text = black_box(text);
+    let n = TEXT_LEN;
+    let mut total = 0u64;
+    unsafe {
+        let ptr = text.as_ptr();
+        let bit_mask_arr: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let bit_mask = vld1q_u8(bit_mask_arr.as_ptr());
+        for &pat in &PATTERNS {
+            let m = pat.len();
+            let last_off = m - 1;
+            let vfirst = vdupq_n_u8(pat[0]);
+            let vlast = vdupq_n_u8(pat[last_off]);
+            let mut count = 0u64;
+            let limit = n - m + 1;
+            let mut i = 0usize;
+            while i + 64 <= limit {
+                let e0 = vandq_u8(
+                    vceqq_u8(vld1q_u8(ptr.add(i)), vfirst),
+                    vceqq_u8(vld1q_u8(ptr.add(i + last_off)), vlast),
+                );
+                let e1 = vandq_u8(
+                    vceqq_u8(vld1q_u8(ptr.add(i + 16)), vfirst),
+                    vceqq_u8(vld1q_u8(ptr.add(i + 16 + last_off)), vlast),
+                );
+                let e2 = vandq_u8(
+                    vceqq_u8(vld1q_u8(ptr.add(i + 32)), vfirst),
+                    vceqq_u8(vld1q_u8(ptr.add(i + 32 + last_off)), vlast),
+                );
+                let e3 = vandq_u8(
+                    vceqq_u8(vld1q_u8(ptr.add(i + 48)), vfirst),
+                    vceqq_u8(vld1q_u8(ptr.add(i + 48 + last_off)), vlast),
+                );
+                let any = vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3));
+                if vmaxvq_u32(vreinterpretq_u32_u8(any)) != 0 {
+                    let t0 = vandq_u8(e0, bit_mask);
+                    let t1 = vandq_u8(e1, bit_mask);
+                    let t2 = vandq_u8(e2, bit_mask);
+                    let t3 = vandq_u8(e3, bit_mask);
+                    let p0 = vpaddq_u8(t0, t1);
+                    let p1 = vpaddq_u8(t2, t3);
+                    let p2 = vpaddq_u8(p0, p1);
+                    let p3 = vpaddq_u8(p2, p2);
+                    let mut mask64 = vgetq_lane_u64(vreinterpretq_u64_u8(p3), 0);
+                    while mask64 != 0 {
+                        let bit = mask64.trailing_zeros() as usize;
+                        mask64 &= mask64 - 1;
+                        let pos = i + bit;
+                        if text.get_unchecked(pos + 1..pos + last_off) == pat.get_unchecked(1..last_off) {
+                            count += 1;
+                            total += pos as u64 + 1;
+                        }
+                    }
+                }
+                i += 64;
+            }
+            while i + 16 <= limit {
+                let eq = vandq_u8(
+                    vceqq_u8(vld1q_u8(ptr.add(i)), vfirst),
+                    vceqq_u8(vld1q_u8(ptr.add(i + last_off)), vlast),
+                );
+                if vmaxvq_u32(vreinterpretq_u32_u8(eq)) != 0 {
+                    let t = vandq_u8(eq, bit_mask);
+                    let lo = vaddv_u8(vget_low_u8(t)) as u32;
+                    let hi = vaddv_u8(vget_high_u8(t)) as u32;
+                    let mut mask = lo | (hi << 8);
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let pos = i + bit;
+                        if text.get_unchecked(pos + 1..pos + last_off) == pat.get_unchecked(1..last_off) {
+                            count += 1;
+                            total += pos as u64 + 1;
+                        }
+                    }
+                }
+                i += 16;
+            }
+            while i < limit {
+                if text[i] == pat[0] && &text[i..i + m] == pat {
+                    count += 1;
+                    total += i as u64 + 1;
+                }
+                i += 1;
+            }
+            total += count * 1_000_003;
+        }
+    }
+    total
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn bench_strsearch_optimized(text: &[u8]) -> u64 {
     bench_strsearch_idiomatic(text)
 }

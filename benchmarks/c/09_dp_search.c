@@ -1,6 +1,8 @@
 #include "bench_common.h"
 #ifdef __x86_64__
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 // ============================================================================
@@ -64,6 +66,35 @@ static uint64_t bench_knapsack_optimized(void) {
                 __m256i cand = _mm256_add_epi32(prev, vval);
                 _mm256_storeu_si256((__m256i *)&dp[base], _mm256_max_epu32(cur, cand));
                 w -= 8U;
+            }
+        }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        if (wi >= 8U) {
+            uint32x4_t vval = vdupq_n_u32(vi);
+            uint32_t stop = wi + 7U;
+            while (w >= stop) {
+                uint32_t base = w - 7U;
+                uint32x4_t prev0 = vld1q_u32(&dp[base - wi]);
+                uint32x4_t prev1 = vld1q_u32(&dp[base + 4U - wi]);
+                uint32x4_t cur0 = vld1q_u32(&dp[base]);
+                uint32x4_t cur1 = vld1q_u32(&dp[base + 4U]);
+                uint32x4_t out0 = vmaxq_u32(cur0, vaddq_u32(prev0, vval));
+                uint32x4_t out1 = vmaxq_u32(cur1, vaddq_u32(prev1, vval));
+                vst1q_u32(&dp[base], out0);
+                vst1q_u32(&dp[base + 4U], out1);
+                w -= 8U;
+            }
+        }
+        if (wi >= 4U) {
+            uint32x4_t vval = vdupq_n_u32(vi);
+            uint32_t stop = wi + 3U;
+            while (w >= stop) {
+                uint32_t base = w - 3U;
+                uint32x4_t prev = vld1q_u32(&dp[base - wi]);
+                uint32x4_t cur = vld1q_u32(&dp[base]);
+                uint32x4_t cand = vaddq_u32(prev, vval);
+                vst1q_u32(&dp[base], vmaxq_u32(cur, cand));
+                w -= 4U;
             }
         }
 #endif

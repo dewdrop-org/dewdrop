@@ -1,0 +1,4291 @@
+// dwjq — A fast, faithful jq-style JSON and NDJSON query/filter CLI tool in pure Dew.
+//
+// Architecture:
+//   1. CLI option & argument parser (-r, -c, -e, -s, -n, -j, -S, --, files / stdin)
+//   2. General jq filter lexer + recursive-descent parser (flat arena AST)
+//   3. Compiled FastPlan planner over the parsed AST for direct zero-DOM streaming
+//   4. Single-pass zero-allocation streaming JSON object & array scanner (StrView)
+//   5. Full arena-based JSON parser, general jq evaluator, and exact jq formatter
+//      (fallback for arbitrary queries, pretty-printing, -s slurp, -n null-input,
+//      escaped keys, nested transforms, etc.)
+
+// ============================================================================
+// Constants: Filter AST node kinds, operators, JSON value kinds
+// ============================================================================
+
+const NK_IDENT: U32 = 1u32;        // .
+const NK_FIELD: U32 = 2u32;        // a: base node, b: str_off, c: str_len | (opt << 31)
+const NK_INDEX: U32 = 3u32;        // a: base node, b: idx expr node, c: opt (0/1)
+const NK_ITER: U32 = 4u32;         // a: base node, c: opt (0/1)
+const NK_SLICE: U32 = 5u32;        // a: base node, b: start node (0=none), c: end node (0=none)
+const NK_PIPE: U32 = 6u32;         // a: left, b: right
+const NK_COMMA: U32 = 7u32;        // a: left, b: right
+const NK_BINOP: U32 = 8u32;        // a: left, b: right, c: OP_*
+const NK_UNNEG: U32 = 9u32;        // a: expr
+const NK_LIT_NULL: U32 = 10u32;
+const NK_LIT_BOOL: U32 = 11u32;    // a: 0/1
+const NK_LIT_INT: U32 = 12u32;     // a: idx in i64_pool
+const NK_LIT_FLOAT: U32 = 13u32;   // a: idx in f64_pool
+const NK_LIT_STR: U32 = 14u32;     // a: str_off, b: str_len
+const NK_ARR: U32 = 15u32;         // a: inner expr (0 = empty [])
+const NK_OBJ: U32 = 16u32;         // a: list_off in obj_entries, b: count
+const NK_SELECT: U32 = 17u32;      // a: pred expr
+const NK_BUILTIN0: U32 = 18u32;    // a: BI_*
+const NK_BUILTIN1: U32 = 19u32;    // a: BI_*, b: arg expr
+const NK_IF: U32 = 20u32;          // a: cond, b: then_node, c: else_node
+
+const OP_EQ: U32 = 1u32;
+const OP_NE: U32 = 2u32;
+const OP_LT: U32 = 3u32;
+const OP_LE: U32 = 4u32;
+const OP_GT: U32 = 5u32;
+const OP_GE: U32 = 6u32;
+const OP_AND: U32 = 7u32;
+const OP_OR: U32 = 8u32;
+const OP_ALT: U32 = 9u32;
+const OP_ADD: U32 = 10u32;
+const OP_SUB: U32 = 11u32;
+const OP_MUL: U32 = 12u32;
+const OP_DIV: U32 = 13u32;
+const OP_MOD: U32 = 14u32;
+
+const BI_LENGTH: U32 = 1u32;
+const BI_KEYS: U32 = 2u32;
+const BI_KEYS_UNSORTED: U32 = 3u32;
+const BI_TYPE: U32 = 4u32;
+const BI_EMPTY: U32 = 5u32;
+const BI_NOT: U32 = 6u32;
+const BI_HAS: U32 = 7u32;
+const BI_MAP: U32 = 8u32;
+const BI_TOSTRING: U32 = 9u32;
+const BI_TONUMBER: U32 = 10u32;
+const BI_VALUES: U32 = 11u32;
+const BI_NULLS: U32 = 12u32;
+const BI_BOOLEANS: U32 = 13u32;
+const BI_NUMBERS: U32 = 14u32;
+const BI_STRINGS: U32 = 15u32;
+const BI_ARRAYS: U32 = 16u32;
+const BI_OBJECTS: U32 = 17u32;
+const BI_SCALARS: U32 = 18u32;
+const BI_ITERABLES: U32 = 19u32;
+const BI_REVERSE: U32 = 20u32;
+const BI_ADD: U32 = 21u32;
+const BI_FIRST: U32 = 22u32;
+const BI_LAST: U32 = 23u32;
+
+// Object entry kinds in FilterProg:
+// obj_k_kind: 0 = static string key (obj_k_a = str_off, obj_k_b = str_len), 1 = dynamic expr (obj_k_a = node)
+const OBJ_KEY_STATIC: U32 = 0u32;
+const OBJ_KEY_EXPR: U32 = 1u32;
+
+// General JSON Value kinds
+const V_NULL: U8 = 0u8;
+const V_FALSE: U8 = 1u8;
+const V_TRUE: U8 = 2u8;
+const V_INT: U8 = 3u8;
+const V_FLOAT: U8 = 4u8;
+const V_STR: U8 = 5u8;
+const V_ARR: U8 = 6u8;
+const V_OBJ: U8 = 7u8;
+
+// FastPlan emit kinds
+const FAST_NONE: U32 = 0u32;
+const FAST_EMIT_SINGLE: U32 = 1u32;
+const FAST_EMIT_OBJ: U32 = 2u32;
+const FAST_EMIT_IDENTITY: U32 = 3u32;
+
+// Fast scanner status
+const SCAN_OK: U32 = 0u32;
+const SCAN_NEED_MORE: U32 = 1u32;
+const SCAN_FALLBACK: U32 = 2u32;
+
+// Fast predicate node kinds
+const FP_CMP_INT: U32 = 1u32;      // slot op rhs_i64
+const FP_CMP_FLOAT: U32 = 2u32;    // slot op rhs_f64
+const FP_CMP_STR: U32 = 3u32;      // slot op str_off..str_len
+const FP_CMP_BOOL: U32 = 4u32;     // slot op bool (0/1)
+const FP_CMP_NULL: U32 = 5u32;     // slot op null
+const FP_AND: U32 = 6u32;          // left && right
+const FP_OR: U32 = 7u32;           // left || right
+const FP_NOT: U32 = 8u32;          // !left
+const FP_TRUTHY: U32 = 9u32;       // slot is truthy
+
+const FLAG_RAW: U32 = 1u32;
+const FLAG_COMPACT: U32 = 2u32;
+const FLAG_EXIT_STATUS: U32 = 4u32;
+const FLAG_SLURP: U32 = 8u32;
+const FLAG_NULL_INPUT: U32 = 16u32;
+const FLAG_JOIN: U32 = 32u32;
+const FLAG_SORT_KEYS: U32 = 64u32;
+
+const MAX_FAST_KEYS: U32 = 16u32;
+
+// 256-byte LUT: 1 for bytes that stop a plain JSON string (0x00..0x1F, '"', '\\'), 0 otherwise.
+const STR_STOP: [U8; 256] = [
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+];
+
+// 256-byte LUT: 1 for JSON number continuation bytes ('0'-'9', '.', 'e', 'E', '+', '-').
+const NUM_CONT: [U8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 1u8, 0u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+];
+
+// 256-byte LUT: 1 for JSON whitespace (' ', '\t', '\n', '\r').
+const WS_LUT: [U8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+];
+
+// ============================================================================
+// Data Structures (flat arenas -> O(1) scratch slots)
+// ============================================================================
+
+struct FilterProg {
+    n_kind: Array<U32>
+    n_a: Array<U32>
+    n_b: Array<U32>
+    n_c: Array<U32>
+    i64_pool: Array<I64>
+    f64_pool: Array<F64>
+    str_pool: Array<U8>
+    obj_k_kind: Array<U32>
+    obj_k_a: Array<U32>
+    obj_k_b: Array<U32>
+    obj_v_node: Array<U32>
+    mut root: U32
+    mut err: U32
+}
+
+struct ParserState {
+    mut pos: U32
+    mut len: U32
+    mut err: U32
+}
+
+struct FastPlan {
+    mut kind: U32
+    mut iterate_array: Bool
+    mut n_keys: U32
+    mut key_bloom: U64
+    mut key_len_mask: U64
+    mut key_b0_mask_lo: U64
+    mut key_b0_mask_hi: U64
+    mut last_present: U32
+    mut last_esc: U32
+    mut sl0: U64
+    mut sl1: U64
+    mut sl2: U64
+    mut sl3: U64
+    key_bytes: Array<U8>
+    key_off: Array<U32>
+    key_len: Array<U32>
+    key_b0: Array<U8>
+    mut pred_root: U32
+    fp_kind: Array<U32>
+    fp_op: Array<U32>
+    fp_a: Array<U32>
+    fp_b: Array<U32>
+    fp_i64: Array<I64>
+    fp_f64: Array<F64>
+    mut emit_slot: U32
+    mut emit_count: U32
+    mut e0_slot: U32
+    mut e1_slot: U32
+    mut e2_slot: U32
+    mut e3_slot: U32
+    mut e0_lit: U64
+    mut e1_lit: U64
+    mut e2_lit: U64
+    mut e3_lit: U64
+    emit_slots: Array<U32>
+    emit_lit_bytes: Array<U8>
+    emit_lit_off: Array<U32>
+    emit_lit_len: Array<U32>
+    mut tail_off: U32
+    mut tail_len: U32
+    slot_start: Array<U32>
+    slot_end: Array<U32>
+}
+
+struct ValArena {
+    v_kind: Array<U8>
+    v_a: Array<U32>
+    v_b: Array<U32>
+    v_i64: Array<I64>
+    v_f64: Array<F64>
+    v_str: Array<U8>
+    v_items: Array<U32>
+    v_obj_ks: Array<U32>
+    v_obj_kl: Array<U32>
+    v_obj_val: Array<U32>
+}
+
+struct RunState {
+    flags: U32
+    mut had_output: Bool
+    mut last_truthy: Bool
+    mut runtime_err: Bool
+    mut parse_err: Bool
+    out_buf: Array<U8>
+    in_buf: Array<U8>
+    out_ids: Array<U32>
+    scratch: Array<U32>
+}
+
+// ============================================================================
+// Arena Constructors & Reset Helpers
+// ============================================================================
+
+fn prog_new() -> FilterProg {
+    let nk: Array<U32> = [0u32];
+    let na: Array<U32> = [0u32];
+    let nb: Array<U32> = [0u32];
+    let nc: Array<U32> = [0u32];
+    let ip: Array<I64> = [];
+    let fp: Array<F64> = [];
+    let sp: Array<U8> = [];
+    let okk: Array<U32> = [];
+    let oka: Array<U32> = [];
+    let okb: Array<U32> = [];
+    let ovn: Array<U32> = [];
+    FilterProg::{
+        n_kind: nk
+        n_a: na
+        n_b: nb
+        n_c: nc
+        i64_pool: ip
+        f64_pool: fp
+        str_pool: sp
+        obj_k_kind: okk
+        obj_k_a: oka
+        obj_k_b: okb
+        obj_v_node: ovn
+        root: 0u32
+        err: 0u32
+    }
+}
+
+fn prog_add_node(p: &FilterProg, kind: U32, a: U32, b: U32, c: U32) -> U32 {
+    let idx = p.n_kind.length;
+    p.n_kind.push(kind);
+    p.n_a.push(a);
+    p.n_b.push(b);
+    p.n_c.push(c);
+    idx
+}
+
+fn prog_add_str(p: &FilterProg, src: &Array<U8>, start: U32, end: U32) -> U64 {
+    let off = p.str_pool.length;
+    let _ = bytes_slice_append(&p.str_pool, src, start, end);
+    let len = p.str_pool.length - off;
+    u32_pair(off, len)
+}
+
+fn plan_new() -> FastPlan {
+    let kb: Array<U8> = [];
+    let ko: Array<U32> = [];
+    let kl: Array<U32> = [];
+    let k0: Array<U8> = [];
+    let fpk: Array<U32> = [0u32];
+    let fpo: Array<U32> = [0u32];
+    let fpa: Array<U32> = [0u32];
+    let fpb: Array<U32> = [0u32];
+    let fpi: Array<I64> = [0i64];
+    let fpf: Array<F64> = [0.0];
+    let es: Array<U32> = [];
+    let elb: Array<U8> = [];
+    let elo: Array<U32> = [];
+    let ell: Array<U32> = [];
+    let ss: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let se: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    FastPlan::{
+        kind: FAST_NONE
+        iterate_array: false
+        n_keys: 0u32
+        key_bloom: 0u64
+        key_len_mask: 0u64
+        key_b0_mask_lo: 0u64
+        key_b0_mask_hi: 0u64
+        last_present: 0u32
+        last_esc: 0u32
+        sl0: 0u64
+        sl1: 0u64
+        sl2: 0u64
+        sl3: 0u64
+        key_bytes: kb
+        key_off: ko
+        key_len: kl
+        key_b0: k0
+        pred_root: 0u32
+        fp_kind: fpk
+        fp_op: fpo
+        fp_a: fpa
+        fp_b: fpb
+        fp_i64: fpi
+        fp_f64: fpf
+        emit_slot: 0u32
+        emit_count: 0u32
+        e0_slot: 0u32
+        e1_slot: 0u32
+        e2_slot: 0u32
+        e3_slot: 0u32
+        e0_lit: 0u64
+        e1_lit: 0u64
+        e2_lit: 0u64
+        e3_lit: 0u64
+        emit_slots: es
+        emit_lit_bytes: elb
+        emit_lit_off: elo
+        emit_lit_len: ell
+        tail_off: 0u32
+        tail_len: 0u32
+        slot_start: ss
+        slot_end: se
+    }
+}
+
+fn arena_new() -> ValArena {
+    let vk: Array<U8> = [];
+    let va: Array<U32> = [];
+    let vb: Array<U32> = [];
+    let vi: Array<I64> = [];
+    let vf: Array<F64> = [];
+    let vs: Array<U8> = [];
+    let vit: Array<U32> = [];
+    let voks: Array<U32> = [];
+    let vokl: Array<U32> = [];
+    let vov: Array<U32> = [];
+    ValArena::{
+        v_kind: vk
+        v_a: va
+        v_b: vb
+        v_i64: vi
+        v_f64: vf
+        v_str: vs
+        v_items: vit
+        v_obj_ks: voks
+        v_obj_kl: vokl
+        v_obj_val: vov
+    }
+}
+
+fn arena_reset(a: &ValArena) -> Unit {
+    a.v_kind.clear();
+    a.v_a.clear();
+    a.v_b.clear();
+    a.v_i64.clear();
+    a.v_f64.clear();
+    a.v_str.clear();
+    a.v_items.clear();
+    a.v_obj_ks.clear();
+    a.v_obj_kl.clear();
+    a.v_obj_val.clear();
+}
+
+fn arena_null(a: &ValArena) -> U32 {
+    let id = a.v_kind.length;
+    a.v_kind.push(V_NULL);
+    a.v_a.push(0u32);
+    a.v_b.push(0u32);
+    id
+}
+
+fn arena_bool(a: &ValArena, b: Bool) -> U32 {
+    let id = a.v_kind.length;
+    a.v_kind.push(if b { V_TRUE } else { V_FALSE });
+    a.v_a.push(0u32);
+    a.v_b.push(0u32);
+    id
+}
+
+fn arena_int(a: &ValArena, v: I64) -> U32 {
+    let idx = a.v_i64.length;
+    a.v_i64.push(v);
+    let id = a.v_kind.length;
+    a.v_kind.push(V_INT);
+    a.v_a.push(idx);
+    a.v_b.push(0u32);
+    id
+}
+
+fn arena_float(a: &ValArena, v: F64) -> U32 {
+    let idx = a.v_f64.length;
+    a.v_f64.push(v);
+    let id = a.v_kind.length;
+    a.v_kind.push(V_FLOAT);
+    a.v_a.push(idx);
+    a.v_b.push(0u32);
+    id
+}
+
+fn arena_str_from_slice(a: &ValArena, src: &Array<U8>, start: U32, end: U32) -> U32 {
+    let off = a.v_str.length;
+    let _ = bytes_slice_append(&a.v_str, src, start, end);
+    let len = a.v_str.length - off;
+    let id = a.v_kind.length;
+    a.v_kind.push(V_STR);
+    a.v_a.push(off);
+    a.v_b.push(len);
+    id
+}
+
+fn arena_str_from_lit(a: &ValArena, lit: String) -> U32 {
+    let off = a.v_str.length;
+    let _ = bytes_append_string(&a.v_str, lit);
+    let len = a.v_str.length - off;
+    let id = a.v_kind.length;
+    a.v_kind.push(V_STR);
+    a.v_a.push(off);
+    a.v_b.push(len);
+    id
+}
+
+fn arena_str_raw(a: &ValArena, off: U32, len: U32) -> U32 {
+    let id = a.v_kind.length;
+    a.v_kind.push(V_STR);
+    a.v_a.push(off);
+    a.v_b.push(len);
+    id
+}
+
+fn arena_arr_from_span(a: &ValArena, start: U32, count: U32) -> U32 {
+    let id = a.v_kind.length;
+    a.v_kind.push(V_ARR);
+    a.v_a.push(start);
+    a.v_b.push(count);
+    id
+}
+
+fn arena_obj_from_span(a: &ValArena, start: U32, count: U32) -> U32 {
+    let id = a.v_kind.length;
+    a.v_kind.push(V_OBJ);
+    a.v_a.push(start);
+    a.v_b.push(count);
+    id
+}
+
+fn val_is_truthy(a: &ValArena, vid: U32) -> Bool {
+    let k = a.v_kind[vid];
+    k != V_NULL && k != V_FALSE
+}
+
+fn val_as_f64(a: &ValArena, vid: U32) -> F64 {
+    if a.v_kind[vid] == V_INT {
+        f64_from_i64(a.v_i64[a.v_a[vid]])
+    } else {
+        a.v_f64[a.v_a[vid]]
+    }
+}
+
+// ============================================================================
+// Output Buffer Flushing
+// ============================================================================
+
+fn out_flush_if_large(st: &RunState, w: &Writer) -> Unit {
+    if st.out_buf.length >= 131072u32 {
+        let _ = w.write_all(&st.out_buf);
+        st.out_buf.clear();
+    }
+}
+
+fn out_flush_all(st: &RunState, w: &Writer) -> Unit {
+    if st.out_buf.length > 0u32 {
+        let _ = w.write_all(&st.out_buf);
+        st.out_buf.clear();
+    }
+    let _ = w.flush();
+}
+
+// ============================================================================
+// JSON String Escaping & Unescaping Helpers
+// ============================================================================
+
+fn append_hex_nibble_lower(out: &Array<U8>, nib: U32) -> Unit {
+    let n = nib & 15u32;
+    if n < 10u32 {
+        out.push(u8_from_u32_trunc(48u32 + n));
+    } else {
+        out.push(u8_from_u32_trunc(87u32 + n));
+    }
+}
+
+fn append_json_escaped_str(out: &Array<U8>, src: &Array<U8>, start: U32, len: U32) -> Unit {
+    out.push(b'"');
+    let end = start + len;
+    var seg = start;
+    var i = start;
+    while i < end {
+        let b = src[i];
+        if b == b'"' || b == b'\\' || b < 32u8 {
+            if i > seg {
+                let _ = bytes_slice_append(out, src, seg, i);
+            }
+            if b == b'"' {
+                out.push(b'\\');
+                out.push(b'"');
+            } else if b == b'\\' {
+                out.push(b'\\');
+                out.push(b'\\');
+            } else if b == 8u8 {
+                out.push(b'\\');
+                out.push(b'b');
+            } else if b == 12u8 {
+                out.push(b'\\');
+                out.push(b'f');
+            } else if b == b'\n' {
+                out.push(b'\\');
+                out.push(b'n');
+            } else if b == b'\r' {
+                out.push(b'\\');
+                out.push(b'r');
+            } else if b == b'\t' {
+                out.push(b'\\');
+                out.push(b't');
+            } else {
+                out.push(b'\\');
+                out.push(b'u');
+                out.push(b'0');
+                out.push(b'0');
+                append_hex_nibble_lower(out, u32_from_u8(b) >> 4u32);
+                append_hex_nibble_lower(out, u32_from_u8(b));
+            }
+            i = i + 1u32;
+            seg = i;
+        } else {
+            i = i + 1u32;
+        }
+    }
+    if end > seg {
+        let _ = bytes_slice_append(out, src, seg, end);
+    }
+    out.push(b'"');
+}
+
+fn append_utf8_codepoint(out: &Array<U8>, cp: U32) -> Unit {
+    if cp < 0x80u32 {
+        out.push(u8_from_u32_trunc(cp));
+    } else if cp < 0x800u32 {
+        out.push(u8_from_u32_trunc(0xC0u32 | (cp >> 6u32)));
+        out.push(u8_from_u32_trunc(0x80u32 | (cp & 0x3Fu32)));
+    } else if cp < 0x10000u32 {
+        out.push(u8_from_u32_trunc(0xE0u32 | (cp >> 12u32)));
+        out.push(u8_from_u32_trunc(0x80u32 | ((cp >> 6u32) & 0x3Fu32)));
+        out.push(u8_from_u32_trunc(0x80u32 | (cp & 0x3Fu32)));
+    } else {
+        out.push(u8_from_u32_trunc(0xF0u32 | (cp >> 18u32)));
+        out.push(u8_from_u32_trunc(0x80u32 | ((cp >> 12u32) & 0x3Fu32)));
+        out.push(u8_from_u32_trunc(0x80u32 | ((cp >> 6u32) & 0x3Fu32)));
+        out.push(u8_from_u32_trunc(0x80u32 | (cp & 0x3Fu32)));
+    }
+}
+
+fn hex_val(b: U8) -> U32 {
+    if b >= b'0' && b <= b'9' { u32_from_u8(b - b'0') }
+    else if b >= b'a' && b <= b'f' { u32_from_u8(b - b'a') + 10u32 }
+    else if b >= b'A' && b <= b'F' { u32_from_u8(b - b'A') + 10u32 }
+    else { 16u32 }
+}
+
+fn decode_hex4(src: &Array<U8>, pos: U32, end: U32) -> U32 {
+    if pos + 4u32 > end { return 0xFFFFFFFFu32; }
+    let d0 = hex_val(src[pos]);
+    let d1 = hex_val(src[pos + 1u32]);
+    let d2 = hex_val(src[pos + 2u32]);
+    let d3 = hex_val(src[pos + 3u32]);
+    if (d0 | d1 | d2 | d3) >= 16u32 { return 0xFFFFFFFFu32; }
+    (d0 << 12u32) | (d1 << 8u32) | (d2 << 4u32) | d3
+}
+
+// Decodes JSON quoted string src[start..end) (including outer quotes) into out.
+fn decode_json_string_into(src: &Array<U8>, start: U32, end: U32, out: &Array<U8>) -> Bool {
+    if start + 2u32 > end || src[start] != b'"' || src[end - 1u32] != b'"' {
+        return false;
+    }
+    var i = start + 1u32;
+    let lim = end - 1u32;
+    var seg = i;
+    while i < lim {
+        let b = src[i];
+        if b < 32u8 { return false; }
+        if b == b'\\' {
+            if i > seg {
+                let _ = bytes_slice_append(out, src, seg, i);
+            }
+            i = i + 1u32;
+            if i >= lim { return false; }
+            let e = src[i];
+            if e == b'"' { out.push(b'"'); i = i + 1u32; }
+            else if e == b'\\' { out.push(b'\\'); i = i + 1u32; }
+            else if e == b'/' { out.push(b'/'); i = i + 1u32; }
+            else if e == b'b' { out.push(8u8); i = i + 1u32; }
+            else if e == b'f' { out.push(12u8); i = i + 1u32; }
+            else if e == b'n' { out.push(b'\n'); i = i + 1u32; }
+            else if e == b'r' { out.push(b'\r'); i = i + 1u32; }
+            else if e == b't' { out.push(b'\t'); i = i + 1u32; }
+            else if e == b'u' {
+                let u1 = decode_hex4(src, i + 1u32, lim);
+                if u1 == 0xFFFFFFFFu32 { return false; }
+                i = i + 5u32;
+                if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                    if i + 6u32 <= lim && src[i] == b'\\' && src[i + 1u32] == b'u' {
+                        let u2 = decode_hex4(src, i + 2u32, lim);
+                        if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                            let cp = 0x10000u32 + (((u1 - 0xD800u32) << 10u32) | (u2 - 0xDC00u32));
+                            append_utf8_codepoint(out, cp);
+                            i = i + 6u32;
+                        } else {
+                            append_utf8_codepoint(out, 0xFFFDu32);
+                        }
+                    } else {
+                        append_utf8_codepoint(out, 0xFFFDu32);
+                    }
+                } else if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                    append_utf8_codepoint(out, 0xFFFDu32);
+                } else {
+                    append_utf8_codepoint(out, u1);
+                }
+            } else {
+                return false;
+            }
+            seg = i;
+        } else {
+            i = i + 1u32;
+        }
+    }
+    if lim > seg {
+        let _ = bytes_slice_append(out, src, seg, lim);
+    }
+    true
+}
+
+fn utf8_char_count(buf: &Array<U8>, start: U32, len: U32) -> U32 {
+    var i = start;
+    let end = start + len;
+    var count = 0u32;
+    while i < end {
+        let b = buf[i];
+        if (b & 0xC0u8) != 0x80u8 {
+            count = count + 1u32;
+        }
+        i = i + 1u32;
+    }
+    count
+}
+
+fn append_jq_float(out: &Array<U8>, val: F64) -> Unit {
+    if f64_is_nan(val) {
+        let _ = bytes_append_string(out, "null");
+        return;
+    }
+    if !f64_is_finite(val) {
+        if val < 0.0 {
+            let _ = bytes_append_string(out, "-1.7976931348623157e+308");
+        } else {
+            let _ = bytes_append_string(out, "1.7976931348623157e+308");
+        }
+        return;
+    }
+    if val == 0.0 {
+        out.push(b'0');
+        return;
+    }
+    // If exact integer in safe f64 range, emit without trailing .0 (jq style).
+    if val >= -9007199254740992.0 && val <= 9007199254740992.0 && val == f64_trunc(val) {
+        if val < 0.0 {
+            out.push(b'-');
+            let mag = f64_trunc_u64(0.0 - val);
+            let _ = append_u64_decimal(out, mag);
+        } else {
+            let mag = f64_trunc_u64(val);
+            let _ = append_u64_decimal(out, mag);
+        }
+        return;
+    }
+    let _ = append_f64_decimal(out, val);
+}
+
+// ============================================================================
+// Filter Lexer & Recursive-Descent Parser
+// ============================================================================
+
+fn fp_skip_ws(src: &Array<U8>, ps: &ParserState) -> Unit {
+    let n = ps.len;
+    while ps.pos < n {
+        let b = src[ps.pos];
+        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+            ps.pos = ps.pos + 1u32;
+        } else if b == b'#' {
+            while ps.pos < n && src[ps.pos] != b'\n' {
+                ps.pos = ps.pos + 1u32;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn fp_is_ident_start(b: U8) -> Bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+fn fp_is_ident_cont(b: U8) -> Bool {
+    fp_is_ident_start(b) || (b >= b'0' && b <= b'9')
+}
+
+fn fp_peek_kw(src: &Array<U8>, ps: &ParserState, kw: String) -> Bool {
+    let klen = kw.len;
+    if ps.pos + klen > ps.len { return false; }
+    var i = 0u32;
+    while i < klen {
+        if src[ps.pos + i] != kw[i] { return false; }
+        i = i + 1u32;
+    }
+    if ps.pos + klen < ps.len && fp_is_ident_cont(src[ps.pos + klen]) {
+        return false;
+    }
+    true
+}
+
+fn fp_consume_kw(src: &Array<U8>, ps: &ParserState, kw: String) -> Bool {
+    fp_skip_ws(src, ps);
+    if fp_peek_kw(src, ps, kw) {
+        ps.pos = ps.pos + kw.len;
+        return true;
+    }
+    false
+}
+
+fn fp_parse_ident(src: &Array<U8>, ps: &ParserState) -> U64 {
+    let s = ps.pos;
+    if s >= ps.len || !fp_is_ident_start(src[s]) {
+        return u32_pair(s, s);
+    }
+    var p = s + 1u32;
+    while p < ps.len && fp_is_ident_cont(src[p]) {
+        p = p + 1u32;
+    }
+    ps.pos = p;
+    u32_pair(s, p)
+}
+
+fn fp_parse_quoted_str(src: &Array<U8>, ps: &ParserState, prog: &FilterProg) -> U64 {
+    let s = ps.pos;
+    if s >= ps.len || src[s] != b'"' {
+        ps.err = 1u32;
+        return 0u64;
+    }
+    var p = s + 1u32;
+    while p < ps.len {
+        let b = src[p];
+        if b == b'"' {
+            p = p + 1u32;
+            ps.pos = p;
+            let off = prog.str_pool.length;
+            if !decode_json_string_into(src, s, p, &prog.str_pool) {
+                ps.err = 1u32;
+                return 0u64;
+            }
+            let len = prog.str_pool.length - off;
+            return u32_pair(off, len);
+        }
+        if b == b'\\' {
+            p = p + 2u32;
+        } else {
+            p = p + 1u32;
+        }
+    }
+    ps.err = 1u32;
+    0u64
+}
+
+recursive fn fp_parse_pipe(src: &Array<U8>, ps: &ParserState, prog: &FilterProg) -> U32 {
+    var left = fp_parse_comma(src, ps, prog);
+    if ps.err != 0u32 { return 0u32; }
+    while true {
+        fp_skip_ws(src, ps);
+        if ps.pos < ps.len && src[ps.pos] == b'|' {
+            ps.pos = ps.pos + 1u32;
+            let right = fp_parse_comma(src, ps, prog);
+            if ps.err != 0u32 { return 0u32; }
+            left = prog_add_node(prog, NK_PIPE, left, right, 0u32);
+        } else {
+            break;
+        }
+    }
+    left
+}
+
+recursive fn fp_parse_comma(src: &Array<U8>, ps: &ParserState, prog: &FilterProg) -> U32 {
+    var left = fp_parse_alt(src, ps, prog);
+    if ps.err != 0u32 { return 0u32; }
+    while true {
+        fp_skip_ws(src, ps);
+        if ps.pos < ps.len && src[ps.pos] == b',' {
+            ps.pos = ps.pos + 1u32;
+            let right = fp_parse_alt(src, ps, prog);
+            if ps.err != 0u32 { return 0u32; }
+            left = prog_add_node(prog, NK_COMMA, left, right, 0u32);
+        } else {
+            break;
+        }
+    }
+    left
+}
+
+// Expression without top-level comma or pipe (used inside object values `{k: expr}`)
+recursive fn fp_parse_alt(src: &Array<U8>, ps: &ParserState, prog: &FilterProg) -> U32 {
+    var left = fp_parse_or(src, ps, prog);
+    if ps.err != 0u32 { return 0u32; }
+    while true {
+        fp_skip_ws(src, ps);
+        if ps.pos + 1u32 < ps.len && src[ps.pos] == b'/' && src[ps.pos + 1u32] == b'/' {
+            ps.pos = ps.pos + 2u32;
+            let right = fp_parse_or(src, ps, prog);
+            if ps.err != 0u32 { return 0u32; }
+            left = prog_add_node(prog, NK_BINOP, left, right, OP_ALT);
+        } else {
+            break;
+        }
+    }
+    left
+}
+
+recursive fn fp_parse_or(src: &Array<U8>, ps: &ParserState, prog: &FilterProg) -> U32 {
+    var left = fp_parse_and(src, ps, prog);
+    if ps.err != 0u32 { return 0u32; }
+    while fp_consume_kw(src, ps, "or") {
+        let right = fp_parse_and(src, ps, prog);
+        if ps.err != 0u32 { return 0u32; }
+        left = prog_add_node(prog, NK_BINOP, left, right, OP_OR);
+    }
+    left
+}
+
+recursive fn fp_parse_and(src: &Array<U8>, ps: &ParserState, prog: &FilterProg) -> U32 {
+    var left = fp_parse_cmp(src, ps, prog);
+    if ps.err != 0u32 { return 0u32; }
+    while fp_consume_kw(src, ps, "and") {
+        let right = fp_parse_cmp(src, ps, prog);
+        if ps.err != 0u32 { return 0u32; }
+        left = prog_add_node(prog, NK_BINOP, left, right, OP_AND);
+    }
+    left
+}
+
+recursive fn fp_parse_cmp(src: &Array<U8>, ps: &ParserState, prog: &FilterProg) -> U32 {
+    var left = fp_parse_add(src, ps, prog);
+    if ps.err != 0u32 { return 0u32; }
+    while true {
+        fp_skip_ws(src, ps);
+        var op = 0u32;
+        if ps.pos + 1u32 < ps.len {
+            let b0 = src[ps.pos];
+            let b1 = src[ps.pos + 1u32];
+            if b0 == b'=' && b1 == b'=' { op = OP_EQ; ps.pos = ps.pos + 2u32; }
+            else if b0 == b'!' && b1 == b'=' { op = OP_NE; ps.pos = ps.pos + 2u32; }
+            else if b0 == b'<' && b1 == b'=' { op = OP_LE; ps.pos = ps.pos + 2u32; }
+            else if b0 == b'>' && b1 == b'=' { op = OP_GE; ps.pos = ps.pos + 2u32; }
+        }
+        if op == 0u32 && ps.pos < ps.len {
+            let b0 = src[ps.pos];
+            if b0 == b'<' { op = OP_LT; ps.pos = ps.pos + 1u32; }
+            else if b0 == b'>' { op = OP_GT; ps.pos = ps.pos + 1u32; }
+        }
+        if op == 0u32 { break; }
+        let right = fp_parse_add(src, ps, prog);
+        if ps.err != 0u32 { return 0u32; }
+        left = prog_add_node(prog, NK_BINOP, left, right, op);
+    }
+    left
+}
+
+recursive fn fp_parse_add(src: &Array<U8>, ps: &ParserState, prog: &FilterProg) -> U32 {
+    var left = fp_parse_mul(src, ps, prog);
+    if ps.err != 0u32 { return 0u32; }
+    while true {
+        fp_skip_ws(src, ps);
+        if ps.pos >= ps.len { break; }
+        let b = src[ps.pos];
+        if b == b'+' {
+            ps.pos = ps.pos + 1u32;
+            let right = fp_parse_mul(src, ps, prog);
+            if ps.err != 0u32 { return 0u32; }
+            left = prog_add_node(prog, NK_BINOP, left, right, OP_ADD);
+        } else if b == b'-' {
+            ps.pos = ps.pos + 1u32;
+            let right = fp_parse_mul(src, ps, prog);
+            if ps.err != 0u32 { return 0u32; }
+            left = prog_add_node(prog, NK_BINOP, left, right, OP_SUB);
+        } else {
+            break;
+        }
+    }
+    left
+}
+
+recursive fn fp_parse_mul(src: &Array<U8>, ps: &ParserState, prog: &FilterProg) -> U32 {
+    var left = fp_parse_unary(src, ps, prog);
+    if ps.err != 0u32 { return 0u32; }
+    while true {
+        fp_skip_ws(src, ps);
+        if ps.pos >= ps.len { break; }
+        let b = src[ps.pos];
+        if b == b'*' {
+            ps.pos = ps.pos + 1u32;
+            let right = fp_parse_unary(src, ps, prog);
+            if ps.err != 0u32 { return 0u32; }
+            left = prog_add_node(prog, NK_BINOP, left, right, OP_MUL);
+        } else if b == b'/' && !(ps.pos + 1u32 < ps.len && src[ps.pos + 1u32] == b'/') {
+            ps.pos = ps.pos + 1u32;
+            let right = fp_parse_unary(src, ps, prog);
+            if ps.err != 0u32 { return 0u32; }
+            left = prog_add_node(prog, NK_BINOP, left, right, OP_DIV);
+        } else if b == b'%' {
+            ps.pos = ps.pos + 1u32;
+            let right = fp_parse_unary(src, ps, prog);
+            if ps.err != 0u32 { return 0u32; }
+            left = prog_add_node(prog, NK_BINOP, left, right, OP_MOD);
+        } else {
+            break;
+        }
+    }
+    left
+}
+
+recursive fn fp_parse_unary(src: &Array<U8>, ps: &ParserState, prog: &FilterProg) -> U32 {
+    fp_skip_ws(src, ps);
+    if ps.pos < ps.len && src[ps.pos] == b'-' {
+        ps.pos = ps.pos + 1u32;
+        let inner = fp_parse_unary(src, ps, prog);
+        if ps.err != 0u32 { return 0u32; }
+        // Fold negative literal immediately for fast-path matching
+        if prog.n_kind[inner] == NK_LIT_INT {
+            let idx = prog.n_a[inner];
+            prog.i64_pool[idx] = 0i64 - prog.i64_pool[idx];
+            return inner;
+        }
+        if prog.n_kind[inner] == NK_LIT_FLOAT {
+            let idx = prog.n_a[inner];
+            prog.f64_pool[idx] = 0.0 - prog.f64_pool[idx];
+            return inner;
+        }
+        return prog_add_node(prog, NK_UNNEG, inner, 0u32, 0u32);
+    }
+    fp_parse_postfix(src, ps, prog)
+}
+
+recursive fn fp_parse_postfix(src: &Array<U8>, ps: &ParserState, prog: &FilterProg) -> U32 {
+    var node = fp_parse_primary(src, ps, prog);
+    if ps.err != 0u32 { return 0u32; }
+    while true {
+        fp_skip_ws(src, ps);
+        if ps.pos >= ps.len { break; }
+        let b = src[ps.pos];
+        if b == b'.' {
+            ps.pos = ps.pos + 1u32;
+            fp_skip_ws(src, ps);
+            if ps.pos < ps.len && src[ps.pos] == b'"' {
+                let sp = fp_parse_quoted_str(src, ps, prog);
+                if ps.err != 0u32 { return 0u32; }
+                var opt = 0u32;
+                if ps.pos < ps.len && src[ps.pos] == b'?' { opt = 1u32; ps.pos = ps.pos + 1u32; }
+                node = prog_add_node(prog, NK_FIELD, node, u32_low(sp), u32_high(sp) | (opt << 31u32));
+            } else if ps.pos < ps.len && fp_is_ident_start(src[ps.pos]) {
+                let id = fp_parse_ident(src, ps);
+                let sp = prog_add_str(prog, src, u32_low(id), u32_high(id));
+                var opt = 0u32;
+                if ps.pos < ps.len && src[ps.pos] == b'?' { opt = 1u32; ps.pos = ps.pos + 1u32; }
+                node = prog_add_node(prog, NK_FIELD, node, u32_low(sp), u32_high(sp) | (opt << 31u32));
+            } else if ps.pos < ps.len && src[ps.pos] == b'[' {
+                // Handle `.a.[0]` / `.a.[]`
+                continue;
+            } else {
+                ps.err = 1u32;
+                return 0u32;
+            }
+        } else if b == b'[' {
+            ps.pos = ps.pos + 1u32;
+            fp_skip_ws(src, ps);
+            if ps.pos < ps.len && src[ps.pos] == b']' {
+                ps.pos = ps.pos + 1u32;
+                var opt = 0u32;
+                if ps.pos < ps.len && src[ps.pos] == b'?' { opt = 1u32; ps.pos = ps.pos + 1u32; }
+                node = prog_add_node(prog, NK_ITER, node, 0u32, opt);
+            } else if ps.pos < ps.len && src[ps.pos] == b':' {
+                ps.pos = ps.pos + 1u32;
+                let end_e = fp_parse_pipe(src, ps, prog);
+                if ps.err != 0u32 { return 0u32; }
+                fp_skip_ws(src, ps);
+                if ps.pos >= ps.len || src[ps.pos] != b']' { ps.err = 1u32; return 0u32; }
+                ps.pos = ps.pos + 1u32;
+                node = prog_add_node(prog, NK_SLICE, node, 0u32, end_e);
+            } else {
+                let first_e = fp_parse_pipe(src, ps, prog);
+                if ps.err != 0u32 { return 0u32; }
+                fp_skip_ws(src, ps);
+                if ps.pos < ps.len && src[ps.pos] == b':' {
+                    ps.pos = ps.pos + 1u32;
+                    fp_skip_ws(src, ps);
+                    var end_e = 0u32;
+                    if ps.pos < ps.len && src[ps.pos] != b']' {
+                        end_e = fp_parse_pipe(src, ps, prog);
+                        if ps.err != 0u32 { return 0u32; }
+                    }
+                    fp_skip_ws(src, ps);
+                    if ps.pos >= ps.len || src[ps.pos] != b']' { ps.err = 1u32; return 0u32; }
+                    ps.pos = ps.pos + 1u32;
+                    node = prog_add_node(prog, NK_SLICE, node, first_e, end_e);
+                } else {
+                    if ps.pos >= ps.len || src[ps.pos] != b']' { ps.err = 1u32; return 0u32; }
+                    ps.pos = ps.pos + 1u32;
+                    var opt = 0u32;
+                    if ps.pos < ps.len && src[ps.pos] == b'?' { opt = 1u32; ps.pos = ps.pos + 1u32; }
+                    node = prog_add_node(prog, NK_INDEX, node, first_e, opt);
+                }
+            }
+        } else if b == b'?' {
+            ps.pos = ps.pos + 1u32;
+            // Mark optional on field/index/iter if applicable
+            let k = prog.n_kind[node];
+            if k == NK_FIELD {
+                prog.n_c[node] = prog.n_c[node] | (1u32 << 31u32);
+            } else if k == NK_INDEX || k == NK_ITER {
+                prog.n_c[node] = 1u32;
+            }
+        } else {
+            break;
+        }
+    }
+    node
+}
+
+recursive fn fp_parse_if(src: &Array<U8>, ps: &ParserState, prog: &FilterProg) -> U32 {
+    let cond = fp_parse_pipe(src, ps, prog);
+    if ps.err != 0u32 { return 0u32; }
+    if !fp_consume_kw(src, ps, "then") { ps.err = 1u32; return 0u32; }
+    let then_n = fp_parse_pipe(src, ps, prog);
+    if ps.err != 0u32 { return 0u32; }
+    var else_n = 0u32;
+    if fp_consume_kw(src, ps, "elif") {
+        else_n = fp_parse_if(src, ps, prog);
+    } else if fp_consume_kw(src, ps, "else") {
+        else_n = fp_parse_pipe(src, ps, prog);
+        if ps.err != 0u32 { return 0u32; }
+        if !fp_consume_kw(src, ps, "end") { ps.err = 1u32; return 0u32; }
+    } else if fp_consume_kw(src, ps, "end") {
+        else_n = prog_add_node(prog, NK_IDENT, 0u32, 0u32, 0u32);
+    } else {
+        ps.err = 1u32;
+        return 0u32;
+    }
+    prog_add_node(prog, NK_IF, cond, then_n, else_n)
+}
+
+recursive fn fp_parse_obj(src: &Array<U8>, ps: &ParserState, prog: &FilterProg) -> U32 {
+    // Expects '{' already consumed
+    // Collect entries in temporary local arrays (obj construction nesting is shallow)
+    let kk: Array<U32> = [];
+    let ka: Array<U32> = [];
+    let kb: Array<U32> = [];
+    let vn: Array<U32> = [];
+    fp_skip_ws(src, ps);
+    if ps.pos < ps.len && src[ps.pos] == b'}' {
+        ps.pos = ps.pos + 1u32;
+        return prog_add_node(prog, NK_OBJ, prog.obj_k_kind.length, 0u32, 0u32);
+    }
+    while true {
+        fp_skip_ws(src, ps);
+        if ps.pos >= ps.len { ps.err = 1u32; return 0u32; }
+        let b = src[ps.pos];
+        if b == b'(' {
+            ps.pos = ps.pos + 1u32;
+            let kexpr = fp_parse_pipe(src, ps, prog);
+            if ps.err != 0u32 { return 0u32; }
+            fp_skip_ws(src, ps);
+            if ps.pos >= ps.len || src[ps.pos] != b')' { ps.err = 1u32; return 0u32; }
+            ps.pos = ps.pos + 1u32;
+            fp_skip_ws(src, ps);
+            if ps.pos >= ps.len || src[ps.pos] != b':' { ps.err = 1u32; return 0u32; }
+            ps.pos = ps.pos + 1u32;
+            let vexpr = fp_parse_alt(src, ps, prog);
+            if ps.err != 0u32 { return 0u32; }
+            kk.push(OBJ_KEY_EXPR);
+            ka.push(kexpr);
+            kb.push(0u32);
+            vn.push(vexpr);
+        } else if b == b'"' {
+            let sp = fp_parse_quoted_str(src, ps, prog);
+            if ps.err != 0u32 { return 0u32; }
+            fp_skip_ws(src, ps);
+            var vexpr = 0u32;
+            if ps.pos < ps.len && src[ps.pos] == b':' {
+                ps.pos = ps.pos + 1u32;
+                vexpr = fp_parse_alt(src, ps, prog);
+                if ps.err != 0u32 { return 0u32; }
+            } else {
+                // Shorthand {"a"} -> {"a": .a}
+                let id_node = prog_add_node(prog, NK_IDENT, 0u32, 0u32, 0u32);
+                vexpr = prog_add_node(prog, NK_FIELD, id_node, u32_low(sp), u32_high(sp));
+            }
+            kk.push(OBJ_KEY_STATIC);
+            ka.push(u32_low(sp));
+            kb.push(u32_high(sp));
+            vn.push(vexpr);
+        } else if fp_is_ident_start(b) {
+            let id = fp_parse_ident(src, ps);
+            let sp = prog_add_str(prog, src, u32_low(id), u32_high(id));
+            fp_skip_ws(src, ps);
+            var vexpr = 0u32;
+            if ps.pos < ps.len && src[ps.pos] == b':' {
+                ps.pos = ps.pos + 1u32;
+                vexpr = fp_parse_alt(src, ps, prog);
+                if ps.err != 0u32 { return 0u32; }
+            } else {
+                // Shorthand {id, level, ms} -> {"id": .id, ...}
+                let id_node = prog_add_node(prog, NK_IDENT, 0u32, 0u32, 0u32);
+                vexpr = prog_add_node(prog, NK_FIELD, id_node, u32_low(sp), u32_high(sp));
+            }
+            kk.push(OBJ_KEY_STATIC);
+            ka.push(u32_low(sp));
+            kb.push(u32_high(sp));
+            vn.push(vexpr);
+        } else {
+            ps.err = 1u32;
+            return 0u32;
+        }
+        fp_skip_ws(src, ps);
+        if ps.pos < ps.len && src[ps.pos] == b',' {
+            ps.pos = ps.pos + 1u32;
+            fp_skip_ws(src, ps);
+            if ps.pos < ps.len && src[ps.pos] == b'}' {
+                ps.pos = ps.pos + 1u32;
+                break;
+            }
+        } else if ps.pos < ps.len && src[ps.pos] == b'}' {
+            ps.pos = ps.pos + 1u32;
+            break;
+        } else {
+            ps.err = 1u32;
+            return 0u32;
+        }
+    }
+    let start_idx = prog.obj_k_kind.length;
+    let cnt = kk.length;
+    var i = 0u32;
+    while i < cnt {
+        prog.obj_k_kind.push(kk[i]);
+        prog.obj_k_a.push(ka[i]);
+        prog.obj_k_b.push(kb[i]);
+        prog.obj_v_node.push(vn[i]);
+        i = i + 1u32;
+    }
+    prog_add_node(prog, NK_OBJ, start_idx, cnt, 0u32)
+}
+
+recursive fn fp_parse_primary(src: &Array<U8>, ps: &ParserState, prog: &FilterProg) -> U32 {
+    fp_skip_ws(src, ps);
+    if ps.pos >= ps.len {
+        ps.err = 1u32;
+        return 0u32;
+    }
+    let b = src[ps.pos];
+    if b == b'.' {
+        ps.pos = ps.pos + 1u32;
+        let base = prog_add_node(prog, NK_IDENT, 0u32, 0u32, 0u32);
+        // Check immediate field name `.foo` or `."foo"` (no space allowed before ident in jq, wait: jq allows `. foo` too, but `.` followed by `[` is handled by postfix!)
+        if ps.pos < ps.len && fp_is_ident_start(src[ps.pos]) {
+            let id = fp_parse_ident(src, ps);
+            let sp = prog_add_str(prog, src, u32_low(id), u32_high(id));
+            return prog_add_node(prog, NK_FIELD, base, u32_low(sp), u32_high(sp));
+        }
+        if ps.pos < ps.len && src[ps.pos] == b'"' {
+            let sp = fp_parse_quoted_str(src, ps, prog);
+            if ps.err != 0u32 { return 0u32; }
+            return prog_add_node(prog, NK_FIELD, base, u32_low(sp), u32_high(sp));
+        }
+        return base;
+    }
+    if b == b'(' {
+        ps.pos = ps.pos + 1u32;
+        let inner = fp_parse_pipe(src, ps, prog);
+        if ps.err != 0u32 { return 0u32; }
+        fp_skip_ws(src, ps);
+        if ps.pos >= ps.len || src[ps.pos] != b')' {
+            ps.err = 1u32;
+            return 0u32;
+        }
+        ps.pos = ps.pos + 1u32;
+        return inner;
+    }
+    if b == b'[' {
+        ps.pos = ps.pos + 1u32;
+        fp_skip_ws(src, ps);
+        if ps.pos < ps.len && src[ps.pos] == b']' {
+            ps.pos = ps.pos + 1u32;
+            return prog_add_node(prog, NK_ARR, 0u32, 0u32, 0u32);
+        }
+        let inner = fp_parse_pipe(src, ps, prog);
+        if ps.err != 0u32 { return 0u32; }
+        fp_skip_ws(src, ps);
+        if ps.pos >= ps.len || src[ps.pos] != b']' {
+            ps.err = 1u32;
+            return 0u32;
+        }
+        ps.pos = ps.pos + 1u32;
+        return prog_add_node(prog, NK_ARR, inner, 0u32, 0u32);
+    }
+    if b == b'{' {
+        ps.pos = ps.pos + 1u32;
+        return fp_parse_obj(src, ps, prog);
+    }
+    if b == b'"' {
+        let sp = fp_parse_quoted_str(src, ps, prog);
+        if ps.err != 0u32 { return 0u32; }
+        return prog_add_node(prog, NK_LIT_STR, u32_low(sp), u32_high(sp), 0u32);
+    }
+    if b >= b'0' && b <= b'9' {
+        let s = ps.pos;
+        var p = s;
+        var is_float = false;
+        while p < ps.len && src[p] >= b'0' && src[p] <= b'9' { p = p + 1u32; }
+        if p < ps.len && src[p] == b'.' && p + 1u32 < ps.len && src[p + 1u32] >= b'0' && src[p + 1u32] <= b'9' {
+            is_float = true;
+            p = p + 1u32;
+            while p < ps.len && src[p] >= b'0' && src[p] <= b'9' { p = p + 1u32; }
+        }
+        if p < ps.len && (src[p] == b'e' || src[p] == b'E') {
+            is_float = true;
+            p = p + 1u32;
+            if p < ps.len && (src[p] == b'+' || src[p] == b'-') { p = p + 1u32; }
+            while p < ps.len && src[p] >= b'0' && src[p] <= b'9' { p = p + 1u32; }
+        }
+        ps.pos = p;
+        if !is_float {
+            match parse_i64_decimal_slice(src, s, p) {
+                Some(iv) => {
+                    let idx = prog.i64_pool.length;
+                    prog.i64_pool.push(iv);
+                    return prog_add_node(prog, NK_LIT_INT, idx, 0u32, 0u32);
+                }
+                None => {}
+            }
+        }
+        match parse_f64_slice(src, s, p) {
+            Some(fv) => {
+                let idx = prog.f64_pool.length;
+                prog.f64_pool.push(fv);
+                return prog_add_node(prog, NK_LIT_FLOAT, idx, 0u32, 0u32);
+            }
+            None => {
+                ps.err = 1u32;
+                return 0u32;
+            }
+        }
+    }
+    if fp_is_ident_start(b) {
+        let id = fp_parse_ident(src, ps);
+        let s = u32_low(id);
+        let e = u32_high(id);
+        if bytes_slice_eq_str(src, s, e, "null") { return prog_add_node(prog, NK_LIT_NULL, 0u32, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "true") { return prog_add_node(prog, NK_LIT_BOOL, 1u32, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "false") { return prog_add_node(prog, NK_LIT_BOOL, 0u32, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "if") { return fp_parse_if(src, ps, prog); }
+        if bytes_slice_eq_str(src, s, e, "length") { return prog_add_node(prog, NK_BUILTIN0, BI_LENGTH, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "keys") { return prog_add_node(prog, NK_BUILTIN0, BI_KEYS, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "keys_unsorted") { return prog_add_node(prog, NK_BUILTIN0, BI_KEYS_UNSORTED, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "type") { return prog_add_node(prog, NK_BUILTIN0, BI_TYPE, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "empty") { return prog_add_node(prog, NK_BUILTIN0, BI_EMPTY, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "not") { return prog_add_node(prog, NK_BUILTIN0, BI_NOT, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "tostring") { return prog_add_node(prog, NK_BUILTIN0, BI_TOSTRING, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "tonumber") { return prog_add_node(prog, NK_BUILTIN0, BI_TONUMBER, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "values") { return prog_add_node(prog, NK_BUILTIN0, BI_VALUES, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "nulls") { return prog_add_node(prog, NK_BUILTIN0, BI_NULLS, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "booleans") { return prog_add_node(prog, NK_BUILTIN0, BI_BOOLEANS, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "numbers") { return prog_add_node(prog, NK_BUILTIN0, BI_NUMBERS, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "strings") { return prog_add_node(prog, NK_BUILTIN0, BI_STRINGS, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "arrays") { return prog_add_node(prog, NK_BUILTIN0, BI_ARRAYS, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "objects") { return prog_add_node(prog, NK_BUILTIN0, BI_OBJECTS, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "scalars") { return prog_add_node(prog, NK_BUILTIN0, BI_SCALARS, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "iterables") { return prog_add_node(prog, NK_BUILTIN0, BI_ITERABLES, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "reverse") { return prog_add_node(prog, NK_BUILTIN0, BI_REVERSE, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "add") { return prog_add_node(prog, NK_BUILTIN0, BI_ADD, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "first") { return prog_add_node(prog, NK_BUILTIN0, BI_FIRST, 0u32, 0u32); }
+        if bytes_slice_eq_str(src, s, e, "last") { return prog_add_node(prog, NK_BUILTIN0, BI_LAST, 0u32, 0u32); }
+
+        // 1-arg builtins: select(e), has(e), map(e)
+        var is_select = bytes_slice_eq_str(src, s, e, "select");
+        var bi1 = 0u32;
+        if bytes_slice_eq_str(src, s, e, "has") { bi1 = BI_HAS; }
+        else if bytes_slice_eq_str(src, s, e, "map") { bi1 = BI_MAP; }
+        if is_select || bi1 != 0u32 {
+            fp_skip_ws(src, ps);
+            if ps.pos >= ps.len || src[ps.pos] != b'(' { ps.err = 1u32; return 0u32; }
+            ps.pos = ps.pos + 1u32;
+            let arg = fp_parse_pipe(src, ps, prog);
+            if ps.err != 0u32 { return 0u32; }
+            fp_skip_ws(src, ps);
+            if ps.pos >= ps.len || src[ps.pos] != b')' { ps.err = 1u32; return 0u32; }
+            ps.pos = ps.pos + 1u32;
+            if is_select { return prog_add_node(prog, NK_SELECT, arg, 0u32, 0u32); }
+            return prog_add_node(prog, NK_BUILTIN1, bi1, arg, 0u32);
+        }
+        ps.err = 1u32;
+        return 0u32;
+    }
+    ps.err = 1u32;
+    0u32
+}
+
+fn parse_filter(src: &Array<U8>, prog: &FilterProg) -> Bool {
+    let ps = ParserState::{ pos: 0u32; len: src.length; err: 0u32 };
+    let root = fp_parse_pipe(src, &ps, prog);
+    fp_skip_ws(src, &ps);
+    if ps.err != 0u32 || ps.pos != ps.len {
+        prog.err = 1u32;
+        return false;
+    }
+    prog.root = root;
+    true
+}
+
+// ============================================================================
+// Fast-Path Query Planner (analyzes parsed FilterProg -> FastPlan)
+// ============================================================================
+
+fn plan_intern_key(plan: &FastPlan, pool: &Array<U8>, off: U32, len: U32) -> U32 {
+    var i = 0u32;
+    while i < plan.n_keys {
+        if plan.key_len[i] == len {
+            if bytes_slice_eq(&plan.key_bytes, plan.key_off[i], plan.key_off[i] + len, pool, off, off + len) {
+                return i;
+            }
+        }
+        i = i + 1u32;
+    }
+    if plan.n_keys >= MAX_FAST_KEYS || len == 0u32 || len >= 64u32 {
+        return 0xFFFFFFFFu32;
+    }
+    let slot = plan.n_keys;
+    let dst_off = plan.key_bytes.length;
+    let _ = bytes_slice_append(&plan.key_bytes, pool, off, off + len);
+    plan.key_off.push(dst_off);
+    plan.key_len.push(len);
+    let b0 = pool[off];
+    plan.key_b0.push(b0);
+    let bloom_bit = (u32_from_u8(b0) + len * 13u32) & 63u32;
+    plan.key_bloom = plan.key_bloom | (1u64 << u64_from_u32(bloom_bit));
+    plan.key_len_mask = plan.key_len_mask | (1u64 << u64_from_u32(len));
+    let b0u = u32_from_u8(b0);
+    if b0u < 64u32 {
+        plan.key_b0_mask_lo = plan.key_b0_mask_lo | (1u64 << u64_from_u32(b0u));
+    } else if b0u < 128u32 {
+        plan.key_b0_mask_hi = plan.key_b0_mask_hi | (1u64 << u64_from_u32(b0u - 64u32));
+    } else {
+        return 0xFFFFFFFFu32;
+    }
+    plan.n_keys = slot + 1u32;
+    slot
+}
+
+fn plan_add_fp_i64(plan: &FastPlan, kind: U32, op: U32, a: U32, b: U32, iv: I64) -> U32 {
+    let idx = plan.fp_kind.length;
+    plan.fp_kind.push(kind);
+    plan.fp_op.push(op);
+    plan.fp_a.push(a);
+    plan.fp_b.push(b);
+    plan.fp_i64.push(iv);
+    plan.fp_f64.push(f64_from_i64(iv));
+    idx
+}
+
+fn plan_add_fp_f64(plan: &FastPlan, kind: U32, op: U32, a: U32, b: U32, fv: F64) -> U32 {
+    let idx = plan.fp_kind.length;
+    plan.fp_kind.push(kind);
+    plan.fp_op.push(op);
+    plan.fp_a.push(a);
+    plan.fp_b.push(b);
+    plan.fp_i64.push(0i64);
+    plan.fp_f64.push(fv);
+    idx
+}
+
+// Checks if AST node is a direct top-level field access `.foo` (without optional or chained access)
+fn ast_is_top_field(prog: &FilterProg, node: U32) -> Bool {
+    if node == 0u32 || prog.n_kind[node] != NK_FIELD { return false; }
+    let base = prog.n_a[node];
+    base != 0u32 && prog.n_kind[base] == NK_IDENT
+}
+
+fn flip_cmp_op(op: U32) -> U32 {
+    if op == OP_LT { OP_GT }
+    else if op == OP_LE { OP_GE }
+    else if op == OP_GT { OP_LT }
+    else if op == OP_GE { OP_LE }
+    else { op }
+}
+
+recursive fn compile_fast_pred(prog: &FilterProg, node: U32, plan: &FastPlan) -> U32 {
+    if node == 0u32 { return 0u32; }
+    let k = prog.n_kind[node];
+    if ast_is_top_field(prog, node) {
+        let off = prog.n_b[node];
+        let len = prog.n_c[node] & 0x7FFFFFFFu32;
+        let slot = plan_intern_key(plan, &prog.str_pool, off, len);
+        if slot == 0xFFFFFFFFu32 { return 0u32; }
+        return plan_add_fp_i64(plan, FP_TRUTHY, 0u32, slot, 0u32, 0i64);
+    }
+    if k == NK_PIPE {
+        // Support `.field | not`
+        let rhs = prog.n_b[node];
+        if prog.n_kind[rhs] == NK_BUILTIN0 && prog.n_a[rhs] == BI_NOT {
+            let sub = compile_fast_pred(prog, prog.n_a[node], plan);
+            if sub == 0u32 { return 0u32; }
+            return plan_add_fp_i64(plan, FP_NOT, 0u32, sub, 0u32, 0i64);
+        }
+        return 0u32;
+    }
+    if k == NK_BINOP {
+        let op = prog.n_c[node];
+        let lhs = prog.n_a[node];
+        let rhs = prog.n_b[node];
+        if op == OP_AND {
+            let pl = compile_fast_pred(prog, lhs, plan);
+            if pl == 0u32 { return 0u32; }
+            let pr = compile_fast_pred(prog, rhs, plan);
+            if pr == 0u32 { return 0u32; }
+            return plan_add_fp_i64(plan, FP_AND, 0u32, pl, pr, 0i64);
+        }
+        if op == OP_OR {
+            let pl = compile_fast_pred(prog, lhs, plan);
+            if pl == 0u32 { return 0u32; }
+            let pr = compile_fast_pred(prog, rhs, plan);
+            if pr == 0u32 { return 0u32; }
+            return plan_add_fp_i64(plan, FP_OR, 0u32, pl, pr, 0i64);
+        }
+        if op >= OP_EQ && op <= OP_GE {
+            var fld = 0u32;
+            var lit = 0u32;
+            var eff_op = op;
+            if ast_is_top_field(prog, lhs) {
+                fld = lhs;
+                lit = rhs;
+            } else if ast_is_top_field(prog, rhs) {
+                fld = rhs;
+                lit = lhs;
+                eff_op = flip_cmp_op(op);
+            } else {
+                return 0u32;
+            }
+            let off = prog.n_b[fld];
+            let len = prog.n_c[fld] & 0x7FFFFFFFu32;
+            let slot = plan_intern_key(plan, &prog.str_pool, off, len);
+            if slot == 0xFFFFFFFFu32 { return 0u32; }
+            let lk = prog.n_kind[lit];
+            if lk == NK_LIT_INT {
+                let iv = prog.i64_pool[prog.n_a[lit]];
+                return plan_add_fp_i64(plan, FP_CMP_INT, eff_op, slot, 0u32, iv);
+            }
+            if lk == NK_LIT_FLOAT {
+                let fv = prog.f64_pool[prog.n_a[lit]];
+                return plan_add_fp_f64(plan, FP_CMP_FLOAT, eff_op, slot, 0u32, fv);
+            }
+            if lk == NK_LIT_STR {
+                return plan_add_fp_i64(plan, FP_CMP_STR, eff_op, slot, lit, 0i64);
+            }
+            if lk == NK_LIT_BOOL {
+                return plan_add_fp_i64(plan, FP_CMP_BOOL, eff_op, slot, prog.n_a[lit], 0i64);
+            }
+            if lk == NK_LIT_NULL {
+                return plan_add_fp_i64(plan, FP_CMP_NULL, eff_op, slot, 0u32, 0i64);
+            }
+        }
+    }
+    0u32
+}
+
+recursive fn flatten_pipe(prog: &FilterProg, node: U32, stages: &Array<U32>) -> Unit {
+    if node != 0u32 && prog.n_kind[node] == NK_PIPE {
+        flatten_pipe(prog, prog.n_a[node], stages);
+        flatten_pipe(prog, prog.n_b[node], stages);
+    } else if node != 0u32 {
+        stages.push(node);
+    }
+}
+
+fn compile_fast_plan(prog: &FilterProg, flags: U32, plan: &FastPlan) -> Bool {
+    // Don't use fast path with -s (slurp) or -n (null-input) or -S (sort-keys on objects)
+    if (flags & (FLAG_SLURP | FLAG_NULL_INPUT)) != 0u32 { return false; }
+    let stages: Array<U32> = [];
+    flatten_pipe(prog, prog.root, &stages);
+    if stages.length == 0u32 { return false; }
+
+    var idx = 0u32;
+    // Check leading `.[]`
+    let s0 = stages[0u32];
+    if prog.n_kind[s0] == NK_ITER && prog.n_kind[prog.n_a[s0]] == NK_IDENT {
+        plan.iterate_array = true;
+        idx = 1u32;
+    }
+
+    // Consume zero or more `select(...)` stages
+    var pred_root = 0u32;
+    while idx < stages.length {
+        let st = stages[idx];
+        if prog.n_kind[st] == NK_SELECT {
+            let p = compile_fast_pred(prog, prog.n_a[st], plan);
+            if p == 0u32 { return false; }
+            if pred_root == 0u32 {
+                pred_root = p;
+            } else {
+                pred_root = plan_add_fp_i64(plan, FP_AND, 0u32, pred_root, p, 0i64);
+            }
+            idx = idx + 1u32;
+        } else {
+            break;
+        }
+    }
+    plan.pred_root = pred_root;
+
+    // Must have 0 or 1 final projection stage
+    if idx == stages.length {
+        // Identity projection (only compact mode without sort-keys)
+        if (flags & FLAG_COMPACT) == 0u32 || (flags & FLAG_SORT_KEYS) != 0u32 { return false; }
+        plan.kind = FAST_EMIT_IDENTITY;
+        return true;
+    }
+    if idx + 1u32 != stages.length { return false; }
+
+    let last = stages[idx];
+    let lk = prog.n_kind[last];
+    if lk == NK_IDENT {
+        if (flags & FLAG_COMPACT) == 0u32 || (flags & FLAG_SORT_KEYS) != 0u32 { return false; }
+        plan.kind = FAST_EMIT_IDENTITY;
+        return true;
+    }
+    if ast_is_top_field(prog, last) {
+        let off = prog.n_b[last];
+        let len = prog.n_c[last] & 0x7FFFFFFFu32;
+        let slot = plan_intern_key(plan, &prog.str_pool, off, len);
+        if slot == 0xFFFFFFFFu32 { return false; }
+        plan.emit_slot = slot;
+        plan.kind = FAST_EMIT_SINGLE;
+        return true;
+    }
+    if lk == NK_OBJ {
+        // Only fast-path compact object construction without -S (since -S reorders keys)
+        if (flags & FLAG_COMPACT) == 0u32 || (flags & FLAG_SORT_KEYS) != 0u32 { return false; }
+        let start = prog.n_a[last];
+        let cnt = prog.n_b[last];
+        if cnt == 0u32 || cnt > MAX_FAST_KEYS { return false; }
+        var i = 0u32;
+        while i < cnt {
+            let eidx = start + i;
+            if prog.obj_k_kind[eidx] != OBJ_KEY_STATIC { return false; }
+            let vn = prog.obj_v_node[eidx];
+            if !ast_is_top_field(prog, vn) { return false; }
+            let foff = prog.n_b[vn];
+            let flen = prog.n_c[vn] & 0x7FFFFFFFu32;
+            let slot = plan_intern_key(plan, &prog.str_pool, foff, flen);
+            if slot == 0xFFFFFFFFu32 { return false; }
+            plan.emit_slots.push(slot);
+            // Pre-build literal prefix: `{"k":` for i==0, `,"k":` for i>0
+            let lit_off = plan.emit_lit_bytes.length;
+            plan.emit_lit_bytes.push(if i == 0u32 { b'{' } else { b',' });
+            append_json_escaped_str(&plan.emit_lit_bytes, &prog.str_pool, prog.obj_k_a[eidx], prog.obj_k_b[eidx]);
+            plan.emit_lit_bytes.push(b':');
+            let lit_end = plan.emit_lit_bytes.length;
+            let lit_span = u32_pair(lit_off, lit_end);
+            plan.emit_lit_off.push(lit_off);
+            plan.emit_lit_len.push(lit_end - lit_off);
+            if i == 0u32 { plan.e0_slot = slot; plan.e0_lit = lit_span; }
+            else if i == 1u32 { plan.e1_slot = slot; plan.e1_lit = lit_span; }
+            else if i == 2u32 { plan.e2_slot = slot; plan.e2_lit = lit_span; }
+            else if i == 3u32 { plan.e3_slot = slot; plan.e3_lit = lit_span; }
+            i = i + 1u32;
+        }
+        let toff = plan.emit_lit_bytes.length;
+        plan.emit_lit_bytes.push(b'}');
+        if (flags & FLAG_JOIN) == 0u32 {
+            plan.emit_lit_bytes.push(b'\n');
+        }
+        plan.tail_off = toff;
+        plan.tail_len = plan.emit_lit_bytes.length - toff;
+        plan.emit_count = cnt;
+        plan.kind = FAST_EMIT_OBJ;
+        return true;
+    }
+    false
+}
+
+// ============================================================================
+// Fast-Path Predicate Evaluator & Emitter (Zero-Allocation)
+// ============================================================================
+
+fn fast_eval_cmp_ord(cmp: I32, op: U32) -> Bool {
+    if op == OP_EQ { cmp == 0 }
+    else if op == OP_NE { cmp != 0 }
+    else if op == OP_LT { cmp < 0 }
+    else if op == OP_LE { cmp <= 0 }
+    else if op == OP_GT { cmp > 0 }
+    else { cmp >= 0 }
+}
+
+// JSON type rank in jq total order: null(0) < false(1) < true(2) < num(3) < str(4) < arr(5) < obj(6)
+fn fast_byte_type_rank(b: U8) -> U32 {
+    if b == b'n' { 0u32 }
+    else if b == b'f' { 1u32 }
+    else if b == b't' { 2u32 }
+    else if b == b'"' { 4u32 }
+    else if b == b'[' { 5u32 }
+    else if b == b'{' { 6u32 }
+    else { 3u32 }
+}
+
+// Returns 0=false, 1=true, 2=fallback
+recursive fn fast_eval_pred(
+    data: &Array<U8>,
+    view: StrView,
+    prog: &FilterProg,
+    plan: &FastPlan,
+    fp_idx: U32
+) -> U32 {
+    let present_mask = plan.last_present;
+    let esc_mask = plan.last_esc;
+    let fk = plan.fp_kind[fp_idx];
+    if fk == FP_AND {
+        let l = fast_eval_pred(data, view, prog, plan, plan.fp_a[fp_idx]);
+        if l == 2u32 { return 2u32; }
+        if l == 0u32 { return 0u32; }
+        return fast_eval_pred(data, view, prog, plan, plan.fp_b[fp_idx]);
+    }
+    if fk == FP_OR {
+        let l = fast_eval_pred(data, view, prog, plan, plan.fp_a[fp_idx]);
+        if l == 2u32 { return 2u32; }
+        if l == 1u32 { return 1u32; }
+        return fast_eval_pred(data, view, prog, plan, plan.fp_b[fp_idx]);
+    }
+    if fk == FP_NOT {
+        let sub = fast_eval_pred(data, view, prog, plan, plan.fp_a[fp_idx]);
+        if sub == 2u32 { return 2u32; }
+        return if sub == 0u32 { 1u32 } else { 0u32 };
+    }
+    let slot = plan.fp_a[fp_idx];
+    let bit = 1u32 << slot;
+    let is_present = (present_mask & bit) != 0u32;
+    if fk == FP_TRUTHY {
+        if !is_present { return 0u32; }
+        let b0 = view[plan.slot_start[slot]];
+        return if b0 == b'n' || b0 == b'f' { 0u32 } else { 1u32 };
+    }
+    let op = plan.fp_op[fp_idx];
+    if fk == FP_CMP_INT {
+        if !is_present {
+            // null vs number: null < number (cmp = -1)
+            return if fast_eval_cmp_ord(-1, op) { 1u32 } else { 0u32 };
+        }
+        let vs = plan.slot_start[slot];
+        let ve = plan.slot_end[slot];
+        let b0 = view[vs];
+        if (b0 >= b'0' && b0 <= b'9') || b0 == b'-' {
+            // Ultra-fast inline integer parse for the 99.9% case
+            var neg = false;
+            var p = vs;
+            if b0 == b'-' { neg = true; p = p + 1u32; }
+            var acc = 0i64;
+            var simple = true;
+            if ve - p > 18u32 || p >= ve {
+                simple = false;
+            } else {
+                while p < ve {
+                    let ch = view[p];
+                    if ch >= b'0' && ch <= b'9' {
+                        acc = acc * 10i64 + i64_from_i32(reinterpret::<I32>(u32_from_u8(ch - b'0')));
+                        p = p + 1u32;
+                    } else {
+                        simple = false;
+                        break;
+                    }
+                }
+            }
+            if simple {
+                if neg { acc = 0i64 - acc; }
+                let rhs = plan.fp_i64[fp_idx];
+                let ok = if op == OP_GE { acc >= rhs }
+                    else if op == OP_GT { acc > rhs }
+                    else if op == OP_LE { acc <= rhs }
+                    else if op == OP_LT { acc < rhs }
+                    else if op == OP_EQ { acc == rhs }
+                    else { acc != rhs };
+                return if ok { 1u32 } else { 0u32 };
+            }
+            // Float fallback
+            match parse_f64_slice(data, vs, ve) {
+                Some(fv) => {
+                    let rhsf = plan.fp_f64[fp_idx];
+                    let ok = if op == OP_GE { fv >= rhsf }
+                        else if op == OP_GT { fv > rhsf }
+                        else if op == OP_LE { fv <= rhsf }
+                        else if op == OP_LT { fv < rhsf }
+                        else if op == OP_EQ { fv == rhsf }
+                        else { fv != rhsf };
+                    return if ok { 1u32 } else { 0u32 };
+                }
+                None => { return 2u32; }
+            }
+        }
+        let rk = fast_byte_type_rank(b0);
+        let cmp = if rk < 3u32 { -1 } else { 1 };
+        return if fast_eval_cmp_ord(cmp, op) { 1u32 } else { 0u32 };
+    }
+    if fk == FP_CMP_FLOAT {
+        if !is_present { return if fast_eval_cmp_ord(-1, op) { 1u32 } else { 0u32 }; }
+        let vs = plan.slot_start[slot];
+        let ve = plan.slot_end[slot];
+        let b0 = view[vs];
+        if (b0 >= b'0' && b0 <= b'9') || b0 == b'-' {
+            match parse_f64_slice(data, vs, ve) {
+                Some(fv) => {
+                    let rhsf = plan.fp_f64[fp_idx];
+                    let ok = if op == OP_GE { fv >= rhsf }
+                        else if op == OP_GT { fv > rhsf }
+                        else if op == OP_LE { fv <= rhsf }
+                        else if op == OP_LT { fv < rhsf }
+                        else if op == OP_EQ { fv == rhsf }
+                        else { fv != rhsf };
+                    return if ok { 1u32 } else { 0u32 };
+                }
+                None => { return 2u32; }
+            }
+        }
+        let rk = fast_byte_type_rank(b0);
+        let cmp = if rk < 3u32 { -1 } else { 1 };
+        return if fast_eval_cmp_ord(cmp, op) { 1u32 } else { 0u32 };
+    }
+    if fk == FP_CMP_STR {
+        if !is_present { return if fast_eval_cmp_ord(-1, op) { 1u32 } else { 0u32 }; }
+        let vs = plan.slot_start[slot];
+        let ve = plan.slot_end[slot];
+        let b0 = view[vs];
+        if b0 != b'"' {
+            let rk = fast_byte_type_rank(b0);
+            let cmp = if rk < 4u32 { -1 } else { 1 };
+            return if fast_eval_cmp_ord(cmp, op) { 1u32 } else { 0u32 };
+        }
+        if (esc_mask & bit) != 0u32 { return 2u32; }
+        let lit = plan.fp_b[fp_idx];
+        let loff = prog.n_a[lit];
+        let llen = prog.n_b[lit];
+        let vlen = ve - vs - 2u32;
+        if op == OP_EQ || op == OP_NE {
+            let eq = vlen == llen && bytes_slice_eq(data, vs + 1u32, ve - 1u32, &prog.str_pool, loff, loff + llen);
+            return if (op == OP_EQ) == eq { 1u32 } else { 0u32 };
+        }
+        let cmp = rt_bytes_compare(data, vs + 1u32, vlen, &prog.str_pool, loff, llen);
+        return if fast_eval_cmp_ord(cmp, op) { 1u32 } else { 0u32 };
+    }
+    if fk == FP_CMP_BOOL {
+        let rhs_rank = if plan.fp_b[fp_idx] != 0u32 { 2u32 } else { 1u32 };
+        let lhs_rank = if !is_present { 0u32 } else { fast_byte_type_rank(view[plan.slot_start[slot]]) };
+        let cmp = if lhs_rank < rhs_rank { -1 } else if lhs_rank > rhs_rank { 1 } else { 0 };
+        return if fast_eval_cmp_ord(cmp, op) { 1u32 } else { 0u32 };
+    }
+    if fk == FP_CMP_NULL {
+        let lhs_rank = if !is_present { 0u32 } else { fast_byte_type_rank(view[plan.slot_start[slot]]) };
+        let cmp = if lhs_rank == 0u32 { 0 } else { 1 };
+        return if fast_eval_cmp_ord(cmp, op) { 1u32 } else { 0u32 };
+    }
+    2u32
+}
+
+const SCAN_ARRAY_END: U32 = 3u32;
+const SCAN_SYNTAX_ERR: U32 = 4u32;
+
+// Cold helper: skips a balanced `{...}` or `[...]` container starting at `start_p`.
+// Returns u32_pair(end_pos, status) where status is SCAN_OK, SCAN_NEED_MORE, or SCAN_FALLBACK.
+fn fast_skip_container(view: StrView, start_p: U32) -> U64 {
+    let n = view.len;
+    var depth = 1u32;
+    var p = start_p + 1u32;
+    while p < n && depth > 0u32 {
+        let c = view[p];
+        if c == b'"' {
+            p = p + 1u32;
+            while p < n {
+                while p < n && STR_STOP[u32_from_u8(view[p])] == 0u8 { p = p + 1u32; }
+                if p >= n { return u32_pair(start_p, SCAN_NEED_MORE); }
+                let sc = view[p];
+                if sc == b'"' { p = p + 1u32; break; }
+                if sc == b'\\' {
+                    p = p + 2u32;
+                    if p > n { return u32_pair(start_p, SCAN_NEED_MORE); }
+                } else {
+                    return u32_pair(start_p, SCAN_FALLBACK);
+                }
+            }
+        } else if c == b'{' || c == b'[' {
+            depth = depth + 1u32;
+            p = p + 1u32;
+        } else if c == b'}' || c == b']' {
+            depth = depth - 1u32;
+            p = p + 1u32;
+        } else {
+            p = p + 1u32;
+        }
+    }
+    if depth != 0u32 { return u32_pair(start_p, SCAN_NEED_MORE); }
+    u32_pair(p, SCAN_OK)
+}
+
+fn fast_slot4_get(plan: &FastPlan, slot: U32) -> U64 {
+    if slot == 0u32 { plan.sl0 }
+    else if slot == 1u32 { plan.sl1 }
+    else if slot == 2u32 { plan.sl2 }
+    else { plan.sl3 }
+}
+
+fn fast_emit_one_field4(
+    data: &Array<U8>,
+    plan: &FastPlan,
+    slot: U32,
+    lit_span: U64,
+    out_buf: &Array<U8>
+) -> Bool {
+    let bit = 1u32 << slot;
+    if (plan.last_present & bit) != 0u32 {
+        let sp = fast_slot4_get(plan, slot);
+        let vs = u32_low(sp);
+        let vb = data[vs];
+        if vb == b'{' || vb == b'[' || (vb == b'"' && (plan.last_esc & bit) != 0u32) {
+            return false;
+        }
+        let _ = bytes_slice_append(out_buf, &plan.emit_lit_bytes, u32_low(lit_span), u32_high(lit_span));
+        let _ = bytes_slice_append(out_buf, data, vs, u32_high(sp));
+    } else {
+        let _ = bytes_slice_append(out_buf, &plan.emit_lit_bytes, u32_low(lit_span), u32_high(lit_span));
+        let _ = bytes_append_string(out_buf, "null");
+    }
+    true
+}
+
+// Fast zero-array-lookup emitter for FAST_EMIT_OBJ when n_keys <= 4 and emit_count <= 4.
+fn fast_emit_obj4(
+    data: &Array<U8>,
+    plan: &FastPlan,
+    st: &RunState,
+    w: &Writer
+) -> Bool {
+    let cnt = plan.emit_count;
+    let saved_len = st.out_buf.length;
+    if cnt >= 1u32 && !fast_emit_one_field4(data, plan, plan.e0_slot, plan.e0_lit, &st.out_buf) {
+        let _ = bytes_buf_truncate(&st.out_buf, saved_len);
+        return false;
+    }
+    if cnt >= 2u32 && !fast_emit_one_field4(data, plan, plan.e1_slot, plan.e1_lit, &st.out_buf) {
+        let _ = bytes_buf_truncate(&st.out_buf, saved_len);
+        return false;
+    }
+    if cnt >= 3u32 && !fast_emit_one_field4(data, plan, plan.e2_slot, plan.e2_lit, &st.out_buf) {
+        let _ = bytes_buf_truncate(&st.out_buf, saved_len);
+        return false;
+    }
+    if cnt >= 4u32 && !fast_emit_one_field4(data, plan, plan.e3_slot, plan.e3_lit, &st.out_buf) {
+        let _ = bytes_buf_truncate(&st.out_buf, saved_len);
+        return false;
+    }
+    let _ = bytes_slice_append(&st.out_buf, &plan.emit_lit_bytes, plan.tail_off, plan.tail_off + plan.tail_len);
+    st.had_output = true;
+    st.last_truthy = true;
+    if st.out_buf.length >= 200000u32 {
+        let _ = w.write_all(&st.out_buf);
+        st.out_buf.clear();
+    }
+    true
+}
+
+// Cold helper: emits a matched object for FAST_EMIT_OBJ when n_keys > 4 or emit_count > 4.
+fn fast_emit_obj_matched(
+    data: &Array<U8>,
+    plan: &FastPlan,
+    present_mask: U32,
+    esc_mask: U32,
+    st: &RunState,
+    w: &Writer
+) -> Bool {
+    let view: StrView = data;
+    let cnt = plan.emit_count;
+    var i = 0u32;
+    while i < cnt {
+        let slot = plan.emit_slots[i];
+        let bit = 1u32 << slot;
+        if (present_mask & bit) != 0u32 {
+            let vb = view[plan.slot_start[slot]];
+            if vb == b'{' || vb == b'[' || (vb == b'"' && (esc_mask & bit) != 0u32) {
+                return false;
+            }
+        }
+        i = i + 1u32;
+    }
+    i = 0u32;
+    while i < cnt {
+        let lo = plan.emit_lit_off[i];
+        let ll = plan.emit_lit_len[i];
+        let _ = bytes_slice_append(&st.out_buf, &plan.emit_lit_bytes, lo, lo + ll);
+        let slot = plan.emit_slots[i];
+        let bit = 1u32 << slot;
+        if (present_mask & bit) == 0u32 {
+            let _ = bytes_append_string(&st.out_buf, "null");
+        } else {
+            let _ = bytes_slice_append(&st.out_buf, data, plan.slot_start[slot], plan.slot_end[slot]);
+        }
+        i = i + 1u32;
+    }
+    let _ = bytes_slice_append(&st.out_buf, &plan.emit_lit_bytes, plan.tail_off, plan.tail_off + plan.tail_len);
+    st.had_output = true;
+    st.last_truthy = true;
+    if st.out_buf.length >= 200000u32 {
+        let _ = w.write_all(&st.out_buf);
+        st.out_buf.clear();
+    }
+    true
+}
+
+// Cold helper: matches key against plan when n_keys > 4.
+fn fast_match_key_many(view: StrView, ks: U32, klen: U32, plan: &FastPlan) -> U32 {
+    if klen == 0u32 || klen >= 64u32 { return 0xFFFFFFFFu32; }
+    if (plan.key_len_mask & (1u64 << u64_from_u32(klen))) == 0u64 { return 0xFFFFFFFFu32; }
+    let kb0 = view[ks];
+    let kview: StrView = &plan.key_bytes;
+    let n_keys = plan.n_keys;
+    var ki = 0u32;
+    while ki < n_keys {
+        if plan.key_len[ki] == klen && plan.key_b0[ki] == kb0 {
+            let koff = plan.key_off[ki];
+            var ci = 1u32;
+            while ci < klen && view[ks + ci] == kview[koff + ci] { ci = ci + 1u32; }
+            if ci == klen { return ki; }
+        }
+        ki = ki + 1u32;
+    }
+    0xFFFFFFFFu32
+}
+
+// Hoisted chunk-level fast scanner & emitter (6 params -> all in registers on x86-64).
+// Uses packed U64 slot pairs (s0..s3) and single-register bloom filter to keep hot-loop
+// register pressure minimal while avoiding any per-object function calls.
+fn fast_process_chunk(
+    data: &Array<U8>,
+    start_pos: U32,
+    prog: &FilterProg,
+    plan: &FastPlan,
+    st: &RunState,
+    w: &Writer
+) -> U64 {
+    let view: StrView = data;
+    let n = view.len;
+    let is_arr = plan.iterate_array;
+    let n_keys = plan.n_keys;
+    let k_bloom = plan.key_bloom;
+    let kview: StrView = &plan.key_bytes;
+
+    // Pack up to 4 target keys into 4 U64 registers: low32 = (len << 8 | b0), high32 = k_off
+    let k0 = if n_keys > 0u32 { u32_pair(u32_from_u8(plan.key_b0[0u32]) | (plan.key_len[0u32] << 8u32), plan.key_off[0u32]) } else { 0u64 };
+    let k1 = if n_keys > 1u32 { u32_pair(u32_from_u8(plan.key_b0[1u32]) | (plan.key_len[1u32] << 8u32), plan.key_off[1u32]) } else { 0u64 };
+    let k2 = if n_keys > 2u32 { u32_pair(u32_from_u8(plan.key_b0[2u32]) | (plan.key_len[2u32] << 8u32), plan.key_off[2u32]) } else { 0u64 };
+    let k3 = if n_keys > 3u32 { u32_pair(u32_from_u8(plan.key_b0[3u32]) | (plan.key_len[3u32] << 8u32), plan.key_off[3u32]) } else { 0u64 };
+
+    let pred_root = plan.pred_root;
+    let simple_int_pred = pred_root != 0u32 && plan.fp_kind[pred_root] == FP_CMP_INT;
+    let pred_slot = if simple_int_pred { plan.fp_a[pred_root] } else { 0u32 };
+    let pred_op = if simple_int_pred { plan.fp_op[pred_root] } else { 0u32 };
+    let pred_rhs = if simple_int_pred { plan.fp_i64[pred_root] } else { 0i64 };
+
+    let ek = plan.kind;
+    let emit_slot = plan.emit_slot;
+    let flags = st.flags;
+    let is_raw = (flags & FLAG_RAW) != 0u32;
+    let no_nl = (flags & FLAG_JOIN) != 0u32;
+
+    var pos = start_pos;
+    // Packed (start | end << 32) slot spans in 4 U64 registers
+    var s0 = 0u64;
+    var s1 = 0u64;
+    var s2 = 0u64;
+    var s3 = 0u64;
+
+    while pos < n {
+        var ch0 = view[pos];
+        if ch0 <= 32u8 {
+            while pos < n && WS_LUT[u32_from_u8(view[pos])] != 0u8 { pos = pos + 1u32; }
+            if pos >= n { return u32_pair(pos, SCAN_OK); }
+            ch0 = view[pos];
+        }
+        if is_arr {
+            if ch0 == b']' { return u32_pair(pos + 1u32, SCAN_ARRAY_END); }
+            if ch0 == b',' { pos = pos + 1u32; continue; }
+        }
+        if ch0 != b'{' { return u32_pair(pos, SCAN_FALLBACK); }
+
+        let obj_start = pos;
+        var p = pos + 1u32;
+        var present_mask = 0u32;
+        var esc_mask = 0u32;
+
+        if p >= n { return u32_pair(obj_start, SCAN_NEED_MORE); }
+        if view[p] <= 32u8 {
+            while p < n && WS_LUT[u32_from_u8(view[p])] != 0u8 { p = p + 1u32; }
+            if p >= n { return u32_pair(obj_start, SCAN_NEED_MORE); }
+        }
+        if view[p] == b'}' {
+            p = p + 1u32;
+        } else {
+            while true {
+                if p >= n { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                if view[p] != b'"' {
+                    if view[p] <= 32u8 {
+                        while p < n && WS_LUT[u32_from_u8(view[p])] != 0u8 { p = p + 1u32; }
+                        if p >= n { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                    }
+                    if view[p] != b'"' { return u32_pair(obj_start, SCAN_FALLBACK); }
+                }
+                p = p + 1u32;
+                let ks = p;
+                var kp = p;
+                while kp < n && STR_STOP[u32_from_u8(view[kp])] == 0u8 {
+                    kp = kp + 1u32;
+                }
+                p = kp;
+                if p >= n { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                if view[p] != b'"' { return u32_pair(obj_start, SCAN_FALLBACK); }
+                let klen = p - ks;
+                p = p + 1u32; // past '"'
+
+                // Match key against plan slots (direct packed-tag compares for n_keys <= 4)
+                var matched_slot = 0xFFFFFFFFu32;
+                if klen > 0u32 {
+                    let kb0 = view[ks];
+                    if n_keys <= 4u32 {
+                        let ktag = u32_from_u8(kb0) | (klen << 8u32);
+                        if ktag == u32_low(k0) {
+                            let koff = u32_high(k0);
+                            var ci = 1u32;
+                            while ci < klen && view[ks + ci] == kview[koff + ci] { ci = ci + 1u32; }
+                            if ci == klen { matched_slot = 0u32; }
+                        } else if ktag == u32_low(k1) {
+                            let koff = u32_high(k1);
+                            var ci = 1u32;
+                            while ci < klen && view[ks + ci] == kview[koff + ci] { ci = ci + 1u32; }
+                            if ci == klen { matched_slot = 1u32; }
+                        } else if ktag == u32_low(k2) {
+                            let koff = u32_high(k2);
+                            var ci = 1u32;
+                            while ci < klen && view[ks + ci] == kview[koff + ci] { ci = ci + 1u32; }
+                            if ci == klen { matched_slot = 2u32; }
+                        } else if ktag == u32_low(k3) {
+                            let koff = u32_high(k3);
+                            var ci = 1u32;
+                            while ci < klen && view[ks + ci] == kview[koff + ci] { ci = ci + 1u32; }
+                            if ci == klen { matched_slot = 3u32; }
+                        }
+                    } else if (k_bloom & (1u64 << u64_from_u32((u32_from_u8(kb0) + klen * 13u32) & 63u32))) != 0u64 {
+                        matched_slot = fast_match_key_many(view, ks, klen, plan);
+                    }
+                }
+
+                // Expect ':' (fast path: immediate ':' with no whitespace)
+                if p >= n { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                if view[p] != b':' {
+                    while p < n && WS_LUT[u32_from_u8(view[p])] != 0u8 { p = p + 1u32; }
+                    if p >= n { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                    if view[p] != b':' { return u32_pair(obj_start, SCAN_FALLBACK); }
+                }
+                p = p + 1u32;
+                if p >= n { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                var vb = view[p];
+                if vb <= 32u8 {
+                    while p < n && WS_LUT[u32_from_u8(view[p])] != 0u8 { p = p + 1u32; }
+                    if p >= n { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                    vb = view[p];
+                }
+
+                // Scan value
+                let vs = p;
+                var val_has_esc = false;
+                if vb == b'"' {
+                    var sp = p + 1u32;
+                    while true {
+                        while sp + 4u32 <= n {
+                            let m = STR_STOP[u32_from_u8(view[sp])] |
+                                STR_STOP[u32_from_u8(view[sp + 1u32])] |
+                                STR_STOP[u32_from_u8(view[sp + 2u32])] |
+                                STR_STOP[u32_from_u8(view[sp + 3u32])];
+                            if m != 0u8 { break; }
+                            sp = sp + 4u32;
+                        }
+                        while sp < n && STR_STOP[u32_from_u8(view[sp])] == 0u8 {
+                            sp = sp + 1u32;
+                        }
+                        if sp >= n { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                        let c = view[sp];
+                        if c == b'"' { sp = sp + 1u32; break; }
+                        if c == b'\\' {
+                            val_has_esc = true;
+                            sp = sp + 2u32;
+                            if sp > n { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                        } else {
+                            return u32_pair(obj_start, SCAN_FALLBACK);
+                        }
+                    }
+                    p = sp;
+                } else if (vb >= b'0' && vb <= b'9') || vb == b'-' {
+                    var np = p + 1u32;
+                    while np < n && NUM_CONT[u32_from_u8(view[np])] != 0u8 {
+                        np = np + 1u32;
+                    }
+                    p = np;
+                    if p >= n { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                } else if vb == b't' {
+                    if p + 4u32 > n { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                    if view[p + 1u32] != b'r' || view[p + 2u32] != b'u' || view[p + 3u32] != b'e' {
+                        return u32_pair(obj_start, SCAN_FALLBACK);
+                    }
+                    p = p + 4u32;
+                } else if vb == b'f' {
+                    if p + 5u32 > n { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                    if view[p + 1u32] != b'a' || view[p + 2u32] != b'l' || view[p + 3u32] != b's' || view[p + 4u32] != b'e' {
+                        return u32_pair(obj_start, SCAN_FALLBACK);
+                    }
+                    p = p + 5u32;
+                } else if vb == b'n' {
+                    if p + 4u32 > n { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                    if view[p + 1u32] != b'u' || view[p + 2u32] != b'l' || view[p + 3u32] != b'l' {
+                        return u32_pair(obj_start, SCAN_FALLBACK);
+                    }
+                    p = p + 4u32;
+                } else if vb == b'{' || vb == b'[' {
+                    let sr = fast_skip_container(view, p);
+                    let sstat = u32_high(sr);
+                    if sstat != SCAN_OK { return u32_pair(obj_start, sstat); }
+                    p = u32_low(sr);
+                } else {
+                    return u32_pair(obj_start, SCAN_FALLBACK);
+                }
+
+                if matched_slot != 0xFFFFFFFFu32 {
+                    let span = u32_pair(vs, p);
+                    if matched_slot == 0u32 { s0 = span; }
+                    else if matched_slot == 1u32 { s1 = span; }
+                    else if matched_slot == 2u32 { s2 = span; }
+                    else if matched_slot == 3u32 { s3 = span; }
+                    else {
+                        plan.slot_start[matched_slot] = vs;
+                        plan.slot_end[matched_slot] = p;
+                    }
+                    let bit = 1u32 << matched_slot;
+                    present_mask = present_mask | bit;
+                    if val_has_esc {
+                        esc_mask = esc_mask | bit;
+                    } else {
+                        esc_mask = esc_mask & (0xFFFFFFFFu32 ^ bit);
+                    }
+                }
+
+                // Expect ',' or '}' (fast path: immediate ',' or '}' without whitespace)
+                if p >= n { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                var sep = view[p];
+                if sep == b',' {
+                    p = p + 1u32;
+                } else if sep == b'}' {
+                    p = p + 1u32;
+                    break;
+                } else {
+                    while p < n && WS_LUT[u32_from_u8(view[p])] != 0u8 { p = p + 1u32; }
+                    if p >= n { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                    sep = view[p];
+                    if sep == b',' {
+                        p = p + 1u32;
+                    } else if sep == b'}' {
+                        p = p + 1u32;
+                        break;
+                    } else {
+                        return u32_pair(obj_start, SCAN_FALLBACK);
+                    }
+                }
+            }
+        }
+
+        // Evaluate predicate
+        var passed = true;
+        if simple_int_pred {
+            let pbit = 1u32 << pred_slot;
+            if (present_mask & pbit) == 0u32 {
+                passed = fast_eval_cmp_ord(-1, pred_op);
+            } else {
+                let pspan = if pred_slot == 0u32 { s0 }
+                    else if pred_slot == 1u32 { s1 }
+                    else if pred_slot == 2u32 { s2 }
+                    else if pred_slot == 3u32 { s3 }
+                    else { u32_pair(plan.slot_start[pred_slot], plan.slot_end[pred_slot]) };
+                let pvs = u32_low(pspan);
+                let pve = u32_high(pspan);
+                let pb0 = view[pvs];
+                if pb0 >= b'0' && pb0 <= b'9' && pve - pvs <= 18u32 {
+                    var q = pvs;
+                    var acc = 0i64;
+                    var is_int = true;
+                    while q < pve {
+                        let dc = view[q];
+                        if dc >= b'0' && dc <= b'9' {
+                            acc = acc * 10i64 + i64_from_i32(reinterpret::<I32>(u32_from_u8(dc - b'0')));
+                            q = q + 1u32;
+                        } else {
+                            is_int = false;
+                            break;
+                        }
+                    }
+                    if is_int {
+                        passed = if pred_op == OP_GE { acc >= pred_rhs }
+                            else if pred_op == OP_GT { acc > pred_rhs }
+                            else if pred_op == OP_LE { acc <= pred_rhs }
+                            else if pred_op == OP_LT { acc < pred_rhs }
+                            else if pred_op == OP_EQ { acc == pred_rhs }
+                            else { acc != pred_rhs };
+                    } else {
+                        plan.slot_start[0u32] = u32_low(s0); plan.slot_end[0u32] = u32_high(s0);
+                        plan.slot_start[1u32] = u32_low(s1); plan.slot_end[1u32] = u32_high(s1);
+                        plan.slot_start[2u32] = u32_low(s2); plan.slot_end[2u32] = u32_high(s2);
+                        plan.slot_start[3u32] = u32_low(s3); plan.slot_end[3u32] = u32_high(s3);
+                        plan.last_present = present_mask; plan.last_esc = esc_mask;
+                        let pr = fast_eval_pred(data, view, prog, plan, pred_root);
+                        if pr == 2u32 { return u32_pair(obj_start, SCAN_FALLBACK); }
+                        passed = pr != 0u32;
+                    }
+                } else {
+                    plan.slot_start[0u32] = u32_low(s0); plan.slot_end[0u32] = u32_high(s0);
+                    plan.slot_start[1u32] = u32_low(s1); plan.slot_end[1u32] = u32_high(s1);
+                    plan.slot_start[2u32] = u32_low(s2); plan.slot_end[2u32] = u32_high(s2);
+                    plan.slot_start[3u32] = u32_low(s3); plan.slot_end[3u32] = u32_high(s3);
+                    plan.last_present = present_mask; plan.last_esc = esc_mask;
+                    let pr = fast_eval_pred(data, view, prog, plan, pred_root);
+                    if pr == 2u32 { return u32_pair(obj_start, SCAN_FALLBACK); }
+                    passed = pr != 0u32;
+                }
+            }
+        } else if pred_root != 0u32 {
+            plan.slot_start[0u32] = u32_low(s0); plan.slot_end[0u32] = u32_high(s0);
+            plan.slot_start[1u32] = u32_low(s1); plan.slot_end[1u32] = u32_high(s1);
+            plan.slot_start[2u32] = u32_low(s2); plan.slot_end[2u32] = u32_high(s2);
+            plan.slot_start[3u32] = u32_low(s3); plan.slot_end[3u32] = u32_high(s3);
+            plan.last_present = present_mask; plan.last_esc = esc_mask;
+            let pr = fast_eval_pred(data, view, prog, plan, pred_root);
+            if pr == 2u32 { return u32_pair(obj_start, SCAN_FALLBACK); }
+            passed = pr != 0u32;
+        }
+
+        if passed {
+            if ek == FAST_EMIT_SINGLE {
+                let bit = 1u32 << emit_slot;
+                if (present_mask & bit) == 0u32 {
+                    let _ = bytes_append_string(&st.out_buf, "null");
+                    if !no_nl { st.out_buf.push(b'\n'); }
+                    st.had_output = true;
+                    st.last_truthy = false;
+                } else {
+                    let espan = if emit_slot == 0u32 { s0 }
+                        else if emit_slot == 1u32 { s1 }
+                        else if emit_slot == 2u32 { s2 }
+                        else if emit_slot == 3u32 { s3 }
+                        else { u32_pair(plan.slot_start[emit_slot], plan.slot_end[emit_slot]) };
+                    let vs = u32_low(espan);
+                    let ve = u32_high(espan);
+                    let vb = view[vs];
+                    if vb == b'{' || vb == b'[' { return u32_pair(obj_start, SCAN_FALLBACK); }
+                    if vb == b'"' {
+                        if is_raw {
+                            if (esc_mask & bit) == 0u32 {
+                                let _ = bytes_slice_append(&st.out_buf, data, vs + 1u32, ve - 1u32);
+                            } else {
+                                if !decode_json_string_into(data, vs, ve, &st.out_buf) {
+                                    return u32_pair(obj_start, SCAN_FALLBACK);
+                                }
+                            }
+                        } else {
+                            if (esc_mask & bit) != 0u32 { return u32_pair(obj_start, SCAN_FALLBACK); }
+                            let _ = bytes_slice_append(&st.out_buf, data, vs, ve);
+                        }
+                        st.last_truthy = true;
+                    } else {
+                        let _ = bytes_slice_append(&st.out_buf, data, vs, ve);
+                        st.last_truthy = vb != b'n' && vb != b'f';
+                    }
+                    if !no_nl { st.out_buf.push(b'\n'); }
+                    st.had_output = true;
+                }
+                if st.out_buf.length >= 200000u32 {
+                    let _ = w.write_all(&st.out_buf);
+                    st.out_buf.clear();
+                }
+            } else if ek == FAST_EMIT_OBJ {
+                if n_keys <= 4u32 && plan.emit_count <= 4u32 {
+                    plan.sl0 = s0;
+                    plan.sl1 = s1;
+                    plan.sl2 = s2;
+                    plan.sl3 = s3;
+                    plan.last_present = present_mask;
+                    plan.last_esc = esc_mask;
+                    if !fast_emit_obj4(data, plan, st, w) {
+                        return u32_pair(obj_start, SCAN_FALLBACK);
+                    }
+                } else {
+                    if n_keys <= 4u32 {
+                        plan.slot_start[0u32] = u32_low(s0); plan.slot_end[0u32] = u32_high(s0);
+                        plan.slot_start[1u32] = u32_low(s1); plan.slot_end[1u32] = u32_high(s1);
+                        plan.slot_start[2u32] = u32_low(s2); plan.slot_end[2u32] = u32_high(s2);
+                        plan.slot_start[3u32] = u32_low(s3); plan.slot_end[3u32] = u32_high(s3);
+                    }
+                    if !fast_emit_obj_matched(data, plan, present_mask, esc_mask, st, w) {
+                        return u32_pair(obj_start, SCAN_FALLBACK);
+                    }
+                }
+            } else {
+                return u32_pair(obj_start, SCAN_FALLBACK);
+            }
+        }
+
+        pos = p;
+        if is_arr {
+            if pos >= n { return u32_pair(pos, SCAN_OK); }
+            var asep = view[pos];
+            if asep == b',' {
+                pos = pos + 1u32;
+            } else if asep == b']' {
+                return u32_pair(pos + 1u32, SCAN_ARRAY_END);
+            } else {
+                while pos < n && WS_LUT[u32_from_u8(view[pos])] != 0u8 { pos = pos + 1u32; }
+                if pos >= n { return u32_pair(pos, SCAN_OK); }
+                asep = view[pos];
+                if asep == b',' {
+                    pos = pos + 1u32;
+                } else if asep == b']' {
+                    return u32_pair(pos + 1u32, SCAN_ARRAY_END);
+                } else {
+                    return u32_pair(pos, SCAN_SYNTAX_ERR);
+                }
+            }
+        }
+    }
+    u32_pair(pos, SCAN_OK)
+}
+
+// ============================================================================
+// General JSON Parser (into ValArena)
+// ============================================================================
+
+fn jp_skip_ws(data: &Array<U8>, pos: U32, len: U32) -> U32 {
+    var p = pos;
+    while p < len {
+        let b = data[p];
+        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+            p = p + 1u32;
+        } else {
+            break;
+        }
+    }
+    p
+}
+
+// Returns packed (val_id << 32) | new_pos, or (0xFFFFFFFF << 32) | err_kind
+// err_kind: 1 = need more input (EOF), 2 = syntax error
+recursive fn jp_parse_value(data: &Array<U8>, start: U32, len: U32, a: &ValArena) -> U64 {
+    let p0 = jp_skip_ws(data, start, len);
+    if p0 >= len { return u32_pair(1u32, 0xFFFFFFFFu32); }
+    let b = data[p0];
+    if b == b'n' {
+        if p0 + 4u32 > len { return u32_pair(1u32, 0xFFFFFFFFu32); }
+        if data[p0 + 1u32] == b'u' && data[p0 + 2u32] == b'l' && data[p0 + 3u32] == b'l' {
+            return u32_pair(p0 + 4u32, arena_null(a));
+        }
+        return u32_pair(2u32, 0xFFFFFFFFu32);
+    }
+    if b == b't' {
+        if p0 + 4u32 > len { return u32_pair(1u32, 0xFFFFFFFFu32); }
+        if data[p0 + 1u32] == b'r' && data[p0 + 2u32] == b'u' && data[p0 + 3u32] == b'e' {
+            return u32_pair(p0 + 4u32, arena_bool(a, true));
+        }
+        return u32_pair(2u32, 0xFFFFFFFFu32);
+    }
+    if b == b'f' {
+        if p0 + 5u32 > len { return u32_pair(1u32, 0xFFFFFFFFu32); }
+        if data[p0 + 1u32] == b'a' && data[p0 + 2u32] == b'l' && data[p0 + 3u32] == b's' && data[p0 + 4u32] == b'e' {
+            return u32_pair(p0 + 5u32, arena_bool(a, false));
+        }
+        return u32_pair(2u32, 0xFFFFFFFFu32);
+    }
+    if b == b'"' {
+        var p = p0 + 1u32;
+        var has_esc = false;
+        while p < len {
+            let c = data[p];
+            if c == b'"' {
+                p = p + 1u32;
+                if !has_esc {
+                    let vid = arena_str_from_slice(a, data, p0 + 1u32, p - 1u32);
+                    return u32_pair(p, vid);
+                }
+                let off = a.v_str.length;
+                if !decode_json_string_into(data, p0, p, &a.v_str) {
+                    return u32_pair(2u32, 0xFFFFFFFFu32);
+                }
+                let vid = arena_str_raw(a, off, a.v_str.length - off);
+                return u32_pair(p, vid);
+            }
+            if c == b'\\' {
+                has_esc = true;
+                p = p + 2u32;
+                if p > len { return u32_pair(1u32, 0xFFFFFFFFu32); }
+            } else if c < 32u8 {
+                return u32_pair(2u32, 0xFFFFFFFFu32);
+            } else {
+                p = p + 1u32;
+            }
+        }
+        return u32_pair(1u32, 0xFFFFFFFFu32);
+    }
+    if (b >= b'0' && b <= b'9') || b == b'-' {
+        var p = p0;
+        var is_float = false;
+        if data[p] == b'-' { p = p + 1u32; }
+        if p >= len { return u32_pair(1u32, 0xFFFFFFFFu32); }
+        if data[p] == b'0' {
+            p = p + 1u32;
+        } else if data[p] >= b'1' && data[p] <= b'9' {
+            while p < len && data[p] >= b'0' && data[p] <= b'9' { p = p + 1u32; }
+        } else {
+            return u32_pair(2u32, 0xFFFFFFFFu32);
+        }
+        if p < len && data[p] == b'.' {
+            is_float = true;
+            p = p + 1u32;
+            if p >= len || data[p] < b'0' || data[p] > b'9' {
+                return u32_pair(if p >= len { 1u32 } else { 2u32 }, 0xFFFFFFFFu32);
+            }
+            while p < len && data[p] >= b'0' && data[p] <= b'9' { p = p + 1u32; }
+        }
+        if p < len && (data[p] == b'e' || data[p] == b'E') {
+            is_float = true;
+            p = p + 1u32;
+            if p < len && (data[p] == b'+' || data[p] == b'-') { p = p + 1u32; }
+            if p >= len || data[p] < b'0' || data[p] > b'9' {
+                return u32_pair(if p >= len { 1u32 } else { 2u32 }, 0xFFFFFFFFu32);
+            }
+            while p < len && data[p] >= b'0' && data[p] <= b'9' { p = p + 1u32; }
+        }
+        if !is_float {
+            match parse_i64_decimal_slice(data, p0, p) {
+                Some(iv) => { return u32_pair(p, arena_int(a, iv)); }
+                None => {}
+            }
+        }
+        match parse_f64_slice(data, p0, p) {
+            Some(fv) => { return u32_pair(p, arena_float(a, fv)); }
+            None => { return u32_pair(2u32, 0xFFFFFFFFu32); }
+        }
+    }
+    if b == b'[' {
+        var p = jp_skip_ws(data, p0 + 1u32, len);
+        if p >= len { return u32_pair(1u32, 0xFFFFFFFFu32); }
+        if data[p] == b']' {
+            return u32_pair(p + 1u32, arena_arr_from_span(a, a.v_items.length, 0u32));
+        }
+        let elems: Array<U32> = [];
+        while true {
+            let r = jp_parse_value(data, p, len, a);
+            if u32_high(r) == 0xFFFFFFFFu32 { return r; }
+            elems.push(u32_high(r));
+            p = jp_skip_ws(data, u32_low(r), len);
+            if p >= len { return u32_pair(1u32, 0xFFFFFFFFu32); }
+            if data[p] == b',' {
+                p = p + 1u32;
+            } else if data[p] == b']' {
+                p = p + 1u32;
+                break;
+            } else {
+                return u32_pair(2u32, 0xFFFFFFFFu32);
+            }
+        }
+        let span_start = a.v_items.length;
+        let cnt = elems.length;
+        var i = 0u32;
+        while i < cnt {
+            a.v_items.push(elems[i]);
+            i = i + 1u32;
+        }
+        return u32_pair(p, arena_arr_from_span(a, span_start, cnt));
+    }
+    if b == b'{' {
+        var p = jp_skip_ws(data, p0 + 1u32, len);
+        if p >= len { return u32_pair(1u32, 0xFFFFFFFFu32); }
+        if data[p] == b'}' {
+            return u32_pair(p + 1u32, arena_obj_from_span(a, a.v_obj_ks.length, 0u32));
+        }
+        let ks_arr: Array<U32> = [];
+        let kl_arr: Array<U32> = [];
+        let val_arr: Array<U32> = [];
+        while true {
+            p = jp_skip_ws(data, p, len);
+            if p >= len { return u32_pair(1u32, 0xFFFFFFFFu32); }
+            if data[p] != b'"' { return u32_pair(2u32, 0xFFFFFFFFu32); }
+            let kr = jp_parse_value(data, p, len, a);
+            if u32_high(kr) == 0xFFFFFFFFu32 { return kr; }
+            let kvid = u32_high(kr);
+            let k_off = a.v_a[kvid];
+            let k_len = a.v_b[kvid];
+            p = jp_skip_ws(data, u32_low(kr), len);
+            if p >= len { return u32_pair(1u32, 0xFFFFFFFFu32); }
+            if data[p] != b':' { return u32_pair(2u32, 0xFFFFFFFFu32); }
+            p = p + 1u32;
+            let vr = jp_parse_value(data, p, len, a);
+            if u32_high(vr) == 0xFFFFFFFFu32 { return vr; }
+            let vvid = u32_high(vr);
+
+            // Deduplicate keys (last value wins, preserving first key position like jq)
+            var dup = false;
+            var di = 0u32;
+            while di < ks_arr.length {
+                if kl_arr[di] == k_len && bytes_slice_eq(&a.v_str, ks_arr[di], ks_arr[di] + k_len, &a.v_str, k_off, k_off + k_len) {
+                    val_arr[di] = vvid;
+                    dup = true;
+                    break;
+                }
+                di = di + 1u32;
+            }
+            if !dup {
+                ks_arr.push(k_off);
+                kl_arr.push(k_len);
+                val_arr.push(vvid);
+            }
+
+            p = jp_skip_ws(data, u32_low(vr), len);
+            if p >= len { return u32_pair(1u32, 0xFFFFFFFFu32); }
+            if data[p] == b',' {
+                p = p + 1u32;
+            } else if data[p] == b'}' {
+                p = p + 1u32;
+                break;
+            } else {
+                return u32_pair(2u32, 0xFFFFFFFFu32);
+            }
+        }
+        let span_start = a.v_obj_ks.length;
+        let cnt = ks_arr.length;
+        var i = 0u32;
+        while i < cnt {
+            a.v_obj_ks.push(ks_arr[i]);
+            a.v_obj_kl.push(kl_arr[i]);
+            a.v_obj_val.push(val_arr[i]);
+            i = i + 1u32;
+        }
+        return u32_pair(p, arena_obj_from_span(a, span_start, cnt));
+    }
+    u32_pair(2u32, 0xFFFFFFFFu32)
+}
+
+// ============================================================================
+// General JSON Value Comparison (exact jq total order)
+// ============================================================================
+
+fn val_type_rank(k: U8) -> U32 {
+    if k == V_NULL { 0u32 }
+    else if k == V_FALSE { 1u32 }
+    else if k == V_TRUE { 2u32 }
+    else if k == V_INT || k == V_FLOAT { 3u32 }
+    else if k == V_STR { 4u32 }
+    else if k == V_ARR { 5u32 }
+    else { 6u32 }
+}
+
+recursive fn val_compare(a: &ValArena, x: U32, y: U32) -> I32 {
+    let kx = a.v_kind[x];
+    let ky = a.v_kind[y];
+    let rx = val_type_rank(kx);
+    let ry = val_type_rank(ky);
+    if rx != ry {
+        return if rx < ry { -1 } else { 1 };
+    }
+    if rx <= 2u32 { return 0; }
+    if rx == 3u32 {
+        if kx == V_INT && ky == V_INT {
+            let ix = a.v_i64[a.v_a[x]];
+            let iy = a.v_i64[a.v_a[y]];
+            return if ix < iy { -1 } else if ix > iy { 1 } else { 0 };
+        }
+        let fx = val_as_f64(a, x);
+        let fy = val_as_f64(a, y);
+        return if fx < fy { -1 } else if fx > fy { 1 } else { 0 };
+    }
+    if rx == 4u32 {
+        return rt_bytes_compare(&a.v_str, a.v_a[x], a.v_b[x], &a.v_str, a.v_a[y], a.v_b[y]);
+    }
+    if rx == 5u32 {
+        let sx = a.v_a[x];
+        let lx = a.v_b[x];
+        let sy = a.v_a[y];
+        let ly = a.v_b[y];
+        let n = if lx < ly { lx } else { ly };
+        var i = 0u32;
+        while i < n {
+            let c = val_compare(a, a.v_items[sx + i], a.v_items[sy + i]);
+            if c != 0 { return c; }
+            i = i + 1u32;
+        }
+        return if lx < ly { -1 } else if lx > ly { 1 } else { 0 };
+    }
+    // Objects: compare sorted keys, then values
+    let sx = a.v_a[x];
+    let lx = a.v_b[x];
+    let sy = a.v_a[y];
+    let ly = a.v_b[y];
+    if lx != ly { return if lx < ly { -1 } else { 1 }; }
+    var i = 0u32;
+    while i < lx {
+        let kcmp = rt_bytes_compare(&a.v_str, a.v_obj_ks[sx + i], a.v_obj_kl[sx + i], &a.v_str, a.v_obj_ks[sy + i], a.v_obj_kl[sy + i]);
+        if kcmp != 0 { return kcmp; }
+        let vcmp = val_compare(a, a.v_obj_val[sx + i], a.v_obj_val[sy + i]);
+        if vcmp != 0 { return vcmp; }
+        i = i + 1u32;
+    }
+    0
+}
+
+// ============================================================================
+// General JSON Formatter (Pretty 2-space, Compact -c, Raw -r, Sort-keys -S)
+// ============================================================================
+
+fn sort_key_indices(a: &ValArena, start: U32, count: U32, order: &Array<U32>) -> Unit {
+    order.clear();
+    var i = 0u32;
+    while i < count {
+        order.push(i);
+        i = i + 1u32;
+    }
+    // Insertion sort (small key counts) / shell sort for larger objects
+    var gap = count >> 1u32;
+    while gap > 0u32 {
+        var j = gap;
+        while j < count {
+            let key_idx = order[j];
+            let ks = a.v_obj_ks[start + key_idx];
+            let kl = a.v_obj_kl[start + key_idx];
+            var k = j;
+            while k >= gap {
+                let prev_idx = order[k - gap];
+                let pks = a.v_obj_ks[start + prev_idx];
+                let pkl = a.v_obj_kl[start + prev_idx];
+                if rt_bytes_compare(&a.v_str, pks, pkl, &a.v_str, ks, kl) > 0 {
+                    order[k] = prev_idx;
+                    k = k - gap;
+                } else {
+                    break;
+                }
+            }
+            order[k] = key_idx;
+            j = j + 1u32;
+        }
+        gap = gap >> 1u32;
+    }
+}
+
+fn push_indent_spaces(out: &Array<U8>, depth: U32) -> Unit {
+    var n = depth * 2u32;
+    while n > 0u32 {
+        out.push(b' ');
+        n = n - 1u32;
+    }
+}
+
+recursive fn format_json_value(a: &ValArena, vid: U32, out: &Array<U8>, compact: Bool, sort_keys: Bool, depth: U32) -> Unit {
+    let k = a.v_kind[vid];
+    if k == V_NULL {
+        let _ = bytes_append_string(out, "null");
+    } else if k == V_FALSE {
+        let _ = bytes_append_string(out, "false");
+    } else if k == V_TRUE {
+        let _ = bytes_append_string(out, "true");
+    } else if k == V_INT {
+        let _ = append_i64_decimal(out, a.v_i64[a.v_a[vid]]);
+    } else if k == V_FLOAT {
+        append_jq_float(out, a.v_f64[a.v_a[vid]]);
+    } else if k == V_STR {
+        append_json_escaped_str(out, &a.v_str, a.v_a[vid], a.v_b[vid]);
+    } else if k == V_ARR {
+        let start = a.v_a[vid];
+        let cnt = a.v_b[vid];
+        if cnt == 0u32 {
+            out.push(b'[');
+            out.push(b']');
+            return;
+        }
+        out.push(b'[');
+        if !compact { out.push(b'\n'); }
+        var i = 0u32;
+        while i < cnt {
+            if i > 0u32 {
+                out.push(b',');
+                if !compact { out.push(b'\n'); }
+            }
+            if !compact { push_indent_spaces(out, depth + 1u32); }
+            format_json_value(a, a.v_items[start + i], out, compact, sort_keys, depth + 1u32);
+            i = i + 1u32;
+        }
+        if !compact {
+            out.push(b'\n');
+            push_indent_spaces(out, depth);
+        }
+        out.push(b']');
+    } else if k == V_OBJ {
+        let start = a.v_a[vid];
+        let cnt = a.v_b[vid];
+        if cnt == 0u32 {
+            out.push(b'{');
+            out.push(b'}');
+            return;
+        }
+        out.push(b'{');
+        if !compact { out.push(b'\n'); }
+        if sort_keys {
+            let order: Array<U32> = [];
+            sort_key_indices(a, start, cnt, &order);
+            var i = 0u32;
+            while i < cnt {
+                if i > 0u32 {
+                    out.push(b',');
+                    if !compact { out.push(b'\n'); }
+                }
+                if !compact { push_indent_spaces(out, depth + 1u32); }
+                let oi = order[i];
+                append_json_escaped_str(out, &a.v_str, a.v_obj_ks[start + oi], a.v_obj_kl[start + oi]);
+                out.push(b':');
+                if !compact { out.push(b' '); }
+                format_json_value(a, a.v_obj_val[start + oi], out, compact, sort_keys, depth + 1u32);
+                i = i + 1u32;
+            }
+        } else {
+            var i = 0u32;
+            while i < cnt {
+                if i > 0u32 {
+                    out.push(b',');
+                    if !compact { out.push(b'\n'); }
+                }
+                if !compact { push_indent_spaces(out, depth + 1u32); }
+                append_json_escaped_str(out, &a.v_str, a.v_obj_ks[start + i], a.v_obj_kl[start + i]);
+                out.push(b':');
+                if !compact { out.push(b' '); }
+                format_json_value(a, a.v_obj_val[start + i], out, compact, sort_keys, depth + 1u32);
+                i = i + 1u32;
+            }
+        }
+        if !compact {
+            out.push(b'\n');
+            push_indent_spaces(out, depth);
+        }
+        out.push(b'}');
+    }
+}
+
+fn emit_general_value(a: &ValArena, vid: U32, st: &RunState, w: &Writer) -> Unit {
+    let flags = st.flags;
+    if (flags & FLAG_RAW) != 0u32 && a.v_kind[vid] == V_STR {
+        let s = a.v_a[vid];
+        let l = a.v_b[vid];
+        let _ = bytes_slice_append(&st.out_buf, &a.v_str, s, s + l);
+    } else {
+        format_json_value(a, vid, &st.out_buf, (flags & FLAG_COMPACT) != 0u32, (flags & FLAG_SORT_KEYS) != 0u32, 0u32);
+    }
+    if (flags & FLAG_JOIN) == 0u32 {
+        st.out_buf.push(b'\n');
+    }
+    st.had_output = true;
+    st.last_truthy = val_is_truthy(a, vid);
+    out_flush_if_large(st, w);
+}
+
+// ============================================================================
+// General jq Filter Evaluator (Zero per-call Array allocation via out_stack)
+// ============================================================================
+
+fn eval_obj_lookup(a: &ValArena, obj_id: U32, kbuf: &Array<U8>, k_off: U32, k_len: U32) -> U32 {
+    let k = a.v_kind[obj_id];
+    if k == V_NULL { return arena_null(a); }
+    if k != V_OBJ { return 0xFFFFFFFFu32; }
+    let start = a.v_a[obj_id];
+    let cnt = a.v_b[obj_id];
+    var i = 0u32;
+    while i < cnt {
+        if a.v_obj_kl[start + i] == k_len {
+            let oks = a.v_obj_ks[start + i];
+            if bytes_slice_eq(&a.v_str, oks, oks + k_len, kbuf, k_off, k_off + k_len) {
+                return a.v_obj_val[start + i];
+            }
+        }
+        i = i + 1u32;
+    }
+    arena_null(a)
+}
+
+fn eval_arr_index(a: &ValArena, arr_id: U32, idx_i64: I64) -> U32 {
+    let k = a.v_kind[arr_id];
+    if k == V_NULL { return arena_null(a); }
+    if k != V_ARR { return 0xFFFFFFFFu32; }
+    let start = a.v_a[arr_id];
+    let cnt = a.v_b[arr_id];
+    let cnt64 = i64_from_i32(reinterpret::<I32>(cnt));
+    var eff = idx_i64;
+    if eff < 0i64 { eff = cnt64 + eff; }
+    if eff < 0i64 || eff >= cnt64 { return arena_null(a); }
+    a.v_items[start + u32_low(reinterpret::<U64>(eff))]
+}
+
+fn eval_arith_add(a: &ValArena, lx: U32, rx: U32) -> U32 {
+    let kl = a.v_kind[lx];
+    let kr = a.v_kind[rx];
+    if kl == V_NULL { return rx; }
+    if kr == V_NULL { return lx; }
+    if (kl == V_INT || kl == V_FLOAT) && (kr == V_INT || kr == V_FLOAT) {
+        if kl == V_INT && kr == V_INT {
+            return arena_int(a, a.v_i64[a.v_a[lx]] + a.v_i64[a.v_a[rx]]);
+        }
+        return arena_float(a, val_as_f64(a, lx) + val_as_f64(a, rx));
+    }
+    if kl == V_STR && kr == V_STR {
+        let off = a.v_str.length;
+        let _ = bytes_slice_append(&a.v_str, &a.v_str, a.v_a[lx], a.v_a[lx] + a.v_b[lx]);
+        let _ = bytes_slice_append(&a.v_str, &a.v_str, a.v_a[rx], a.v_a[rx] + a.v_b[rx]);
+        return arena_str_raw(a, off, a.v_str.length - off);
+    }
+    if kl == V_ARR && kr == V_ARR {
+        let ls = a.v_a[lx];
+        let lc = a.v_b[lx];
+        let rs = a.v_a[rx];
+        let rc = a.v_b[rx];
+        let start = a.v_items.length;
+        var i = 0u32;
+        while i < lc { a.v_items.push(a.v_items[ls + i]); i = i + 1u32; }
+        i = 0u32;
+        while i < rc { a.v_items.push(a.v_items[rs + i]); i = i + 1u32; }
+        return arena_arr_from_span(a, start, lc + rc);
+    }
+    if kl == V_OBJ && kr == V_OBJ {
+        let ls = a.v_a[lx];
+        let lc = a.v_b[lx];
+        let rs = a.v_a[rx];
+        let rc = a.v_b[rx];
+        let start = a.v_obj_ks.length;
+        var i = 0u32;
+        while i < lc {
+            a.v_obj_ks.push(a.v_obj_ks[ls + i]);
+            a.v_obj_kl.push(a.v_obj_kl[ls + i]);
+            a.v_obj_val.push(a.v_obj_val[ls + i]);
+            i = i + 1u32;
+        }
+        var cnt = lc;
+        i = 0u32;
+        while i < rc {
+            let rks = a.v_obj_ks[rs + i];
+            let rkl = a.v_obj_kl[rs + i];
+            let rv = a.v_obj_val[rs + i];
+            var found = false;
+            var j = 0u32;
+            while j < cnt {
+                if a.v_obj_kl[start + j] == rkl && bytes_slice_eq(&a.v_str, a.v_obj_ks[start + j], a.v_obj_ks[start + j] + rkl, &a.v_str, rks, rks + rkl) {
+                    a.v_obj_val[start + j] = rv;
+                    found = true;
+                    break;
+                }
+                j = j + 1u32;
+            }
+            if !found {
+                a.v_obj_ks.push(rks);
+                a.v_obj_kl.push(rkl);
+                a.v_obj_val.push(rv);
+                cnt = cnt + 1u32;
+            }
+            i = i + 1u32;
+        }
+        return arena_obj_from_span(a, start, cnt);
+    }
+    0xFFFFFFFFu32
+}
+
+fn eval_binop_pair(a: &ValArena, op: U32, lx: U32, rx: U32) -> U32 {
+    if op >= OP_EQ && op <= OP_GE {
+        let c = val_compare(a, lx, rx);
+        return arena_bool(a, fast_eval_cmp_ord(c, op));
+    }
+    if op == OP_AND {
+        return arena_bool(a, val_is_truthy(a, lx) && val_is_truthy(a, rx));
+    }
+    if op == OP_OR {
+        return arena_bool(a, val_is_truthy(a, lx) || val_is_truthy(a, rx));
+    }
+    if op == OP_ADD {
+        return eval_arith_add(a, lx, rx);
+    }
+    let kl = a.v_kind[lx];
+    let kr = a.v_kind[rx];
+    if op == OP_SUB {
+        if (kl == V_INT || kl == V_FLOAT) && (kr == V_INT || kr == V_FLOAT) {
+            if kl == V_INT && kr == V_INT {
+                return arena_int(a, a.v_i64[a.v_a[lx]] - a.v_i64[a.v_a[rx]]);
+            }
+            return arena_float(a, val_as_f64(a, lx) - val_as_f64(a, rx));
+        }
+        if kl == V_ARR && kr == V_ARR {
+            let ls = a.v_a[lx];
+            let lc = a.v_b[lx];
+            let rs = a.v_a[rx];
+            let rc = a.v_b[rx];
+            let start = a.v_items.length;
+            var out_c = 0u32;
+            var i = 0u32;
+            while i < lc {
+                let item = a.v_items[ls + i];
+                var drop = false;
+                var j = 0u32;
+                while j < rc {
+                    if val_compare(a, item, a.v_items[rs + j]) == 0 {
+                        drop = true;
+                        break;
+                    }
+                    j = j + 1u32;
+                }
+                if !drop {
+                    a.v_items.push(item);
+                    out_c = out_c + 1u32;
+                }
+                i = i + 1u32;
+            }
+            return arena_arr_from_span(a, start, out_c);
+        }
+        return 0xFFFFFFFFu32;
+    }
+    if op == OP_MUL {
+        if (kl == V_INT || kl == V_FLOAT) && (kr == V_INT || kr == V_FLOAT) {
+            if kl == V_INT && kr == V_INT {
+                return arena_int(a, a.v_i64[a.v_a[lx]] * a.v_i64[a.v_a[rx]]);
+            }
+            return arena_float(a, val_as_f64(a, lx) * val_as_f64(a, rx));
+        }
+        return 0xFFFFFFFFu32;
+    }
+    if op == OP_DIV {
+        if (kl == V_INT || kl == V_FLOAT) && (kr == V_INT || kr == V_FLOAT) {
+            let rf = val_as_f64(a, rx);
+            if rf == 0.0 { return 0xFFFFFFFFu32; }
+            return arena_float(a, val_as_f64(a, lx) / rf);
+        }
+        return 0xFFFFFFFFu32;
+    }
+    if op == OP_MOD {
+        if (kl == V_INT || kl == V_FLOAT) && (kr == V_INT || kr == V_FLOAT) {
+            let li = if kl == V_INT { a.v_i64[a.v_a[lx]] } else { reinterpret::<I64>(f64_trunc_u64(val_as_f64(a, lx))) };
+            let ri = if kr == V_INT { a.v_i64[a.v_a[rx]] } else { reinterpret::<I64>(f64_trunc_u64(val_as_f64(a, rx))) };
+            if ri == 0i64 { return 0xFFFFFFFFu32; }
+            return arena_int(a, li % ri);
+        }
+        return 0xFFFFFFFFu32;
+    }
+    0xFFFFFFFFu32
+}
+
+// Appends evaluated ValArena IDs to `out` (starting at caller's mark).
+// Returns true on success, false on runtime error.
+recursive fn eval_node(
+    prog: &FilterProg,
+    node: U32,
+    input: U32,
+    a: &ValArena,
+    out: &Array<U32>,
+    scratch: &Array<U32>
+) -> Bool {
+    let k = prog.n_kind[node];
+    if k == NK_IDENT {
+        out.push(input);
+        return true;
+    }
+    if k == NK_LIT_NULL {
+        out.push(arena_null(a));
+        return true;
+    }
+    if k == NK_LIT_BOOL {
+        out.push(arena_bool(a, prog.n_a[node] != 0u32));
+        return true;
+    }
+    if k == NK_LIT_INT {
+        out.push(arena_int(a, prog.i64_pool[prog.n_a[node]]));
+        return true;
+    }
+    if k == NK_LIT_FLOAT {
+        out.push(arena_float(a, prog.f64_pool[prog.n_a[node]]));
+        return true;
+    }
+    if k == NK_LIT_STR {
+        let off = prog.n_a[node];
+        let len = prog.n_b[node];
+        out.push(arena_str_from_slice(a, &prog.str_pool, off, off + len));
+        return true;
+    }
+    if k == NK_PIPE {
+        let mark = scratch.length;
+        if !eval_node(prog, prog.n_a[node], input, a, scratch, out) {
+            scratch.truncate(mark);
+            return false;
+        }
+        // Copy intermediate outputs so recursive call can reuse scratch safely
+        let cnt = scratch.length - mark;
+        if cnt == 0u32 { return true; }
+        if cnt == 1u32 {
+            let mid = scratch[mark];
+            scratch.truncate(mark);
+            return eval_node(prog, prog.n_b[node], mid, a, out, scratch);
+        }
+        // Multiple outputs from LHS: iterate indices above mark
+        var i = 0u32;
+        while i < cnt {
+            let mid = scratch[mark + i];
+            if !eval_node(prog, prog.n_b[node], mid, a, out, scratch) {
+                scratch.truncate(mark);
+                return false;
+            }
+            i = i + 1u32;
+        }
+        scratch.truncate(mark);
+        return true;
+    }
+    if k == NK_COMMA {
+        if !eval_node(prog, prog.n_a[node], input, a, out, scratch) { return false; }
+        return eval_node(prog, prog.n_b[node], input, a, out, scratch);
+    }
+    if k == NK_FIELD {
+        let base_node = prog.n_a[node];
+        let k_off = prog.n_b[node];
+        let c = prog.n_c[node];
+        let k_len = c & 0x7FFFFFFFu32;
+        let opt = (c >> 31u32) != 0u32;
+        if prog.n_kind[base_node] == NK_IDENT {
+            let res = eval_obj_lookup(a, input, &prog.str_pool, k_off, k_len);
+            if res == 0xFFFFFFFFu32 { return opt; }
+            out.push(res);
+            return true;
+        }
+        let mark = scratch.length;
+        if !eval_node(prog, base_node, input, a, scratch, out) {
+            scratch.truncate(mark);
+            return false;
+        }
+        let end = scratch.length;
+        var i = mark;
+        while i < end {
+            let res = eval_obj_lookup(a, scratch[i], &prog.str_pool, k_off, k_len);
+            if res == 0xFFFFFFFFu32 {
+                if !opt { scratch.truncate(mark); return false; }
+            } else {
+                out.push(res);
+            }
+            i = i + 1u32;
+        }
+        scratch.truncate(mark);
+        return true;
+    }
+    if k == NK_ITER {
+        let base_node = prog.n_a[node];
+        let opt = prog.n_c[node] != 0u32;
+        let mark = scratch.length;
+        if !eval_node(prog, base_node, input, a, scratch, out) {
+            scratch.truncate(mark);
+            return false;
+        }
+        let end = scratch.length;
+        var i = mark;
+        while i < end {
+            let v = scratch[i];
+            let vk = a.v_kind[v];
+            if vk == V_ARR {
+                let s = a.v_a[v];
+                let cnt = a.v_b[v];
+                var j = 0u32;
+                while j < cnt {
+                    out.push(a.v_items[s + j]);
+                    j = j + 1u32;
+                }
+            } else if vk == V_OBJ {
+                let s = a.v_a[v];
+                let cnt = a.v_b[v];
+                var j = 0u32;
+                while j < cnt {
+                    out.push(a.v_obj_val[s + j]);
+                    j = j + 1u32;
+                }
+            } else {
+                if !opt { scratch.truncate(mark); return false; }
+            }
+            i = i + 1u32;
+        }
+        scratch.truncate(mark);
+        return true;
+    }
+    if k == NK_INDEX {
+        let base_node = prog.n_a[node];
+        let idx_node = prog.n_b[node];
+        let opt = prog.n_c[node] != 0u32;
+        let mark_b = scratch.length;
+        if !eval_node(prog, base_node, input, a, scratch, out) {
+            scratch.truncate(mark_b);
+            return false;
+        }
+        let end_b = scratch.length;
+        let mark_i = scratch.length;
+        if !eval_node(prog, idx_node, input, a, scratch, out) {
+            scratch.truncate(mark_b);
+            return false;
+        }
+        let end_i = scratch.length;
+        var bi = mark_b;
+        while bi < end_b {
+            let bv = scratch[bi];
+            var ii = mark_i;
+            while ii < end_i {
+                let iv = scratch[ii];
+                let ik = a.v_kind[iv];
+                var res = 0xFFFFFFFFu32;
+                if ik == V_INT {
+                    res = eval_arr_index(a, bv, a.v_i64[a.v_a[iv]]);
+                } else if ik == V_FLOAT {
+                    let f = f64_floor(a.v_f64[a.v_a[iv]]);
+                    if f < 0.0 {
+                        res = eval_arr_index(a, bv, 0i64 - reinterpret::<I64>(f64_trunc_u64(0.0 - f)));
+                    } else {
+                        res = eval_arr_index(a, bv, reinterpret::<I64>(f64_trunc_u64(f)));
+                    }
+                } else if ik == V_STR {
+                    res = eval_obj_lookup(a, bv, &a.v_str, a.v_a[iv], a.v_b[iv]);
+                }
+                if res == 0xFFFFFFFFu32 {
+                    if !opt { scratch.truncate(mark_b); return false; }
+                } else {
+                    out.push(res);
+                }
+                ii = ii + 1u32;
+            }
+            bi = bi + 1u32;
+        }
+        scratch.truncate(mark_b);
+        return true;
+    }
+    if k == NK_SLICE {
+        let base_node = prog.n_a[node];
+        let s_node = prog.n_b[node];
+        let e_node = prog.n_c[node];
+        let mark = scratch.length;
+        if !eval_node(prog, base_node, input, a, scratch, out) { scratch.truncate(mark); return false; }
+        let end_b = scratch.length;
+        var start_v = 0i64;
+        var has_s = false;
+        if s_node != 0u32 {
+            let ms = scratch.length;
+            if !eval_node(prog, s_node, input, a, scratch, out) { scratch.truncate(mark); return false; }
+            if scratch.length > ms && a.v_kind[scratch[ms]] == V_INT {
+                start_v = a.v_i64[a.v_a[scratch[ms]]];
+                has_s = true;
+            }
+            scratch.truncate(ms);
+        }
+        var end_v = 0i64;
+        var has_e = false;
+        if e_node != 0u32 {
+            let me = scratch.length;
+            if !eval_node(prog, e_node, input, a, scratch, out) { scratch.truncate(mark); return false; }
+            if scratch.length > me && a.v_kind[scratch[me]] == V_INT {
+                end_v = a.v_i64[a.v_a[scratch[me]]];
+                has_e = true;
+            }
+            scratch.truncate(me);
+        }
+        var bi = mark;
+        while bi < end_b {
+            let bv = scratch[bi];
+            let bk = a.v_kind[bv];
+            if bk == V_ARR {
+                let len64 = i64_from_i32(reinterpret::<I32>(a.v_b[bv]));
+                var sv = if has_s { start_v } else { 0i64 };
+                var ev = if has_e { end_v } else { len64 };
+                if sv < 0i64 { sv = len64 + sv; }
+                if ev < 0i64 { ev = len64 + ev; }
+                if sv < 0i64 { sv = 0i64; }
+                if ev > len64 { ev = len64; }
+                let span_start = a.v_items.length;
+                let bs = a.v_a[bv];
+                var cnt = 0u32;
+                var idx = sv;
+                while idx < ev {
+                    a.v_items.push(a.v_items[bs + u32_low(reinterpret::<U64>(idx))]);
+                    cnt = cnt + 1u32;
+                    idx = idx + 1i64;
+                }
+                out.push(arena_arr_from_span(a, span_start, cnt));
+            } else if bk == V_STR {
+                let len64 = i64_from_i32(reinterpret::<I32>(a.v_b[bv]));
+                var sv = if has_s { start_v } else { 0i64 };
+                var ev = if has_e { end_v } else { len64 };
+                if sv < 0i64 { sv = len64 + sv; }
+                if ev < 0i64 { ev = len64 + ev; }
+                if sv < 0i64 { sv = 0i64; }
+                if ev > len64 { ev = len64; }
+                if sv >= ev {
+                    out.push(arena_str_from_lit(a, ""));
+                } else {
+                    let s0 = a.v_a[bv] + u32_low(reinterpret::<U64>(sv));
+                    let slen = u32_low(reinterpret::<U64>(ev - sv));
+                    out.push(arena_str_raw(a, s0, slen));
+                }
+            } else if bk == V_NULL {
+                out.push(arena_null(a));
+            } else {
+                scratch.truncate(mark);
+                return false;
+            }
+            bi = bi + 1u32;
+        }
+        scratch.truncate(mark);
+        return true;
+    }
+    if k == NK_SELECT {
+        let mark = scratch.length;
+        if !eval_node(prog, prog.n_a[node], input, a, scratch, out) {
+            scratch.truncate(mark);
+            return false;
+        }
+        let end = scratch.length;
+        var i = mark;
+        while i < end {
+            if val_is_truthy(a, scratch[i]) {
+                out.push(input);
+            }
+            i = i + 1u32;
+        }
+        scratch.truncate(mark);
+        return true;
+    }
+    if k == NK_UNNEG {
+        let mark = scratch.length;
+        if !eval_node(prog, prog.n_a[node], input, a, scratch, out) {
+            scratch.truncate(mark);
+            return false;
+        }
+        let end = scratch.length;
+        var i = mark;
+        while i < end {
+            let v = scratch[i];
+            if a.v_kind[v] == V_INT {
+                out.push(arena_int(a, 0i64 - a.v_i64[a.v_a[v]]));
+            } else if a.v_kind[v] == V_FLOAT {
+                out.push(arena_float(a, 0.0 - a.v_f64[a.v_a[v]]));
+            } else {
+                scratch.truncate(mark);
+                return false;
+            }
+            i = i + 1u32;
+        }
+        scratch.truncate(mark);
+        return true;
+    }
+    if k == NK_BINOP {
+        let op = prog.n_c[node];
+        let mark_l = scratch.length;
+        if !eval_node(prog, prog.n_a[node], input, a, scratch, out) {
+            scratch.truncate(mark_l);
+            return false;
+        }
+        let end_l = scratch.length;
+        if op == OP_ALT {
+            var any_truthy = false;
+            var i = mark_l;
+            while i < end_l {
+                if val_is_truthy(a, scratch[i]) {
+                    out.push(scratch[i]);
+                    any_truthy = true;
+                }
+                i = i + 1u32;
+            }
+            scratch.truncate(mark_l);
+            if any_truthy { return true; }
+            return eval_node(prog, prog.n_b[node], input, a, out, scratch);
+        }
+        if op == OP_AND {
+            var i = mark_l;
+            while i < end_l {
+                if !val_is_truthy(a, scratch[i]) {
+                    out.push(arena_bool(a, false));
+                } else {
+                    let mr = scratch.length;
+                    if !eval_node(prog, prog.n_b[node], input, a, scratch, out) {
+                        scratch.truncate(mark_l);
+                        return false;
+                    }
+                    var j = mr;
+                    while j < scratch.length {
+                        out.push(arena_bool(a, val_is_truthy(a, scratch[j])));
+                        j = j + 1u32;
+                    }
+                    scratch.truncate(mr);
+                }
+                i = i + 1u32;
+            }
+            scratch.truncate(mark_l);
+            return true;
+        }
+        if op == OP_OR {
+            var i = mark_l;
+            while i < end_l {
+                if val_is_truthy(a, scratch[i]) {
+                    out.push(arena_bool(a, true));
+                } else {
+                    let mr = scratch.length;
+                    if !eval_node(prog, prog.n_b[node], input, a, scratch, out) {
+                        scratch.truncate(mark_l);
+                        return false;
+                    }
+                    var j = mr;
+                    while j < scratch.length {
+                        out.push(arena_bool(a, val_is_truthy(a, scratch[j])));
+                        j = j + 1u32;
+                    }
+                    scratch.truncate(mr);
+                }
+                i = i + 1u32;
+            }
+            scratch.truncate(mark_l);
+            return true;
+        }
+        let mark_r = scratch.length;
+        if !eval_node(prog, prog.n_b[node], input, a, scratch, out) {
+            scratch.truncate(mark_l);
+            return false;
+        }
+        let end_r = scratch.length;
+        // jq evaluates RHS in outer loop or LHS in outer loop: standard binary ops iterate right then left
+        var ri = mark_r;
+        while ri < end_r {
+            let rv = scratch[ri];
+            var li = mark_l;
+            while li < end_l {
+                let res = eval_binop_pair(a, op, scratch[li], rv);
+                if res == 0xFFFFFFFFu32 {
+                    scratch.truncate(mark_l);
+                    return false;
+                }
+                out.push(res);
+                li = li + 1u32;
+            }
+            ri = ri + 1u32;
+        }
+        scratch.truncate(mark_l);
+        return true;
+    }
+    if k == NK_ARR {
+        let inner = prog.n_a[node];
+        if inner == 0u32 {
+            out.push(arena_arr_from_span(a, a.v_items.length, 0u32));
+            return true;
+        }
+        let mark = scratch.length;
+        if !eval_node(prog, inner, input, a, scratch, out) {
+            scratch.truncate(mark);
+            return false;
+        }
+        let end = scratch.length;
+        let span_start = a.v_items.length;
+        var i = mark;
+        while i < end {
+            a.v_items.push(scratch[i]);
+            i = i + 1u32;
+        }
+        let cnt = end - mark;
+        scratch.truncate(mark);
+        out.push(arena_arr_from_span(a, span_start, cnt));
+        return true;
+    }
+    if k == NK_OBJ {
+        let estart = prog.n_a[node];
+        let cnt = prog.n_b[node];
+        if cnt == 0u32 {
+            out.push(arena_obj_from_span(a, a.v_obj_ks.length, 0u32));
+            return true;
+        }
+        // Evaluate each field in exact declared order
+        let ks_mark = scratch.length;
+        var i = 0u32;
+        while i < cnt {
+            let ei = estart + i;
+            var k_off = 0u32;
+            var k_len = 0u32;
+            if prog.obj_k_kind[ei] == OBJ_KEY_STATIC {
+                let poff = prog.obj_k_a[ei];
+                let plen = prog.obj_k_b[ei];
+                k_off = a.v_str.length;
+                let _ = bytes_slice_append(&a.v_str, &prog.str_pool, poff, poff + plen);
+                k_len = plen;
+            } else {
+                let km = scratch.length;
+                if !eval_node(prog, prog.obj_k_a[ei], input, a, scratch, out) {
+                    scratch.truncate(ks_mark);
+                    return false;
+                }
+                if scratch.length == km || a.v_kind[scratch[km]] != V_STR {
+                    scratch.truncate(ks_mark);
+                    return false;
+                }
+                k_off = a.v_a[scratch[km]];
+                k_len = a.v_b[scratch[km]];
+                scratch.truncate(km);
+            }
+            let vm = scratch.length;
+            if !eval_node(prog, prog.obj_v_node[ei], input, a, scratch, out) {
+                scratch.truncate(ks_mark);
+                return false;
+            }
+            if scratch.length == vm {
+                // Value expression produced empty -> whole object construction produces empty
+                scratch.truncate(ks_mark);
+                return true;
+            }
+            let vvid = scratch[vm];
+            scratch.truncate(vm);
+            scratch.push(k_off);
+            scratch.push(k_len);
+            scratch.push(vvid);
+            i = i + 1u32;
+        }
+        let span_start = a.v_obj_ks.length;
+        var out_cnt = 0u32;
+        i = 0u32;
+        while i < cnt {
+            let base = ks_mark + i * 3u32;
+            let k_off = scratch[base];
+            let k_len = scratch[base + 1u32];
+            let vvid = scratch[base + 2u32];
+            // Deduplicate keys preserving first occurrence order
+            var dup = false;
+            var j = 0u32;
+            while j < out_cnt {
+                if a.v_obj_kl[span_start + j] == k_len && bytes_slice_eq(&a.v_str, a.v_obj_ks[span_start + j], a.v_obj_ks[span_start + j] + k_len, &a.v_str, k_off, k_off + k_len) {
+                    a.v_obj_val[span_start + j] = vvid;
+                    dup = true;
+                    break;
+                }
+                j = j + 1u32;
+            }
+            if !dup {
+                a.v_obj_ks.push(k_off);
+                a.v_obj_kl.push(k_len);
+                a.v_obj_val.push(vvid);
+                out_cnt = out_cnt + 1u32;
+            }
+            i = i + 1u32;
+        }
+        scratch.truncate(ks_mark);
+        out.push(arena_obj_from_span(a, span_start, out_cnt));
+        return true;
+    }
+    if k == NK_IF {
+        let mark = scratch.length;
+        if !eval_node(prog, prog.n_a[node], input, a, scratch, out) {
+            scratch.truncate(mark);
+            return false;
+        }
+        let end = scratch.length;
+        var i = mark;
+        while i < end {
+            let branch = if val_is_truthy(a, scratch[i]) { prog.n_b[node] } else { prog.n_c[node] };
+            if !eval_node(prog, branch, input, a, out, scratch) {
+                scratch.truncate(mark);
+                return false;
+            }
+            i = i + 1u32;
+        }
+        scratch.truncate(mark);
+        return true;
+    }
+    if k == NK_BUILTIN0 {
+        let bi = prog.n_a[node];
+        let vk = a.v_kind[input];
+        if bi == BI_EMPTY {
+            return true;
+        }
+        if bi == BI_NOT {
+            out.push(arena_bool(a, !val_is_truthy(a, input)));
+            return true;
+        }
+        if bi == BI_TYPE {
+            let tstr = if vk == V_NULL { "null" }
+                else if vk == V_FALSE || vk == V_TRUE { "boolean" }
+                else if vk == V_INT || vk == V_FLOAT { "number" }
+                else if vk == V_STR { "string" }
+                else if vk == V_ARR { "array" }
+                else { "object" };
+            out.push(arena_str_from_lit(a, tstr));
+            return true;
+        }
+        if bi == BI_LENGTH {
+            if vk == V_NULL { out.push(arena_int(a, 0i64)); return true; }
+            if vk == V_STR {
+                let cc = utf8_char_count(&a.v_str, a.v_a[input], a.v_b[input]);
+                out.push(arena_int(a, i64_from_i32(reinterpret::<I32>(cc))));
+                return true;
+            }
+            if vk == V_ARR || vk == V_OBJ {
+                out.push(arena_int(a, i64_from_i32(reinterpret::<I32>(a.v_b[input]))));
+                return true;
+            }
+            if vk == V_INT {
+                let iv = a.v_i64[a.v_a[input]];
+                out.push(arena_int(a, if iv < 0i64 { 0i64 - iv } else { iv }));
+                return true;
+            }
+            if vk == V_FLOAT {
+                out.push(arena_float(a, f64_abs(a.v_f64[a.v_a[input]])));
+                return true;
+            }
+            return false;
+        }
+        if bi == BI_KEYS || bi == BI_KEYS_UNSORTED {
+            if vk == V_OBJ {
+                let start = a.v_a[input];
+                let cnt = a.v_b[input];
+                let span_start = a.v_items.length;
+                if bi == BI_KEYS {
+                    let order: Array<U32> = [];
+                    sort_key_indices(a, start, cnt, &order);
+                    var i = 0u32;
+                    while i < cnt {
+                        let oi = order[i];
+                        a.v_items.push(arena_str_raw(a, a.v_obj_ks[start + oi], a.v_obj_kl[start + oi]));
+                        i = i + 1u32;
+                    }
+                } else {
+                    var i = 0u32;
+                    while i < cnt {
+                        a.v_items.push(arena_str_raw(a, a.v_obj_ks[start + i], a.v_obj_kl[start + i]));
+                        i = i + 1u32;
+                    }
+                }
+                out.push(arena_arr_from_span(a, span_start, cnt));
+                return true;
+            }
+            if vk == V_ARR {
+                let cnt = a.v_b[input];
+                let span_start = a.v_items.length;
+                var i = 0u32;
+                while i < cnt {
+                    a.v_items.push(arena_int(a, i64_from_i32(reinterpret::<I32>(i))));
+                    i = i + 1u32;
+                }
+                out.push(arena_arr_from_span(a, span_start, cnt));
+                return true;
+            }
+            return false;
+        }
+        if bi == BI_TOSTRING {
+            if vk == V_STR { out.push(input); return true; }
+            let off = a.v_str.length;
+            format_json_value(a, input, &a.v_str, true, false, 0u32);
+            out.push(arena_str_raw(a, off, a.v_str.length - off));
+            return true;
+        }
+        if bi == BI_TONUMBER {
+            if vk == V_INT || vk == V_FLOAT { out.push(input); return true; }
+            if vk == V_STR {
+                let s = a.v_a[input];
+                let e = s + a.v_b[input];
+                match parse_i64_decimal_slice(&a.v_str, s, e) {
+                    Some(iv) => { out.push(arena_int(a, iv)); return true; }
+                    None => {}
+                }
+                match parse_f64_slice(&a.v_str, s, e) {
+                    Some(fv) => { out.push(arena_float(a, fv)); return true; }
+                    None => { return false; }
+                }
+            }
+            return false;
+        }
+        if bi == BI_VALUES { if vk != V_NULL { out.push(input); } return true; }
+        if bi == BI_NULLS { if vk == V_NULL { out.push(input); } return true; }
+        if bi == BI_BOOLEANS { if vk == V_FALSE || vk == V_TRUE { out.push(input); } return true; }
+        if bi == BI_NUMBERS { if vk == V_INT || vk == V_FLOAT { out.push(input); } return true; }
+        if bi == BI_STRINGS { if vk == V_STR { out.push(input); } return true; }
+        if bi == BI_ARRAYS { if vk == V_ARR { out.push(input); } return true; }
+        if bi == BI_OBJECTS { if vk == V_OBJ { out.push(input); } return true; }
+        if bi == BI_SCALARS { if vk != V_ARR && vk != V_OBJ { out.push(input); } return true; }
+        if bi == BI_ITERABLES { if vk == V_ARR || vk == V_OBJ { out.push(input); } return true; }
+        if bi == BI_REVERSE {
+            if vk != V_ARR { return false; }
+            let s = a.v_a[input];
+            let cnt = a.v_b[input];
+            let span_start = a.v_items.length;
+            var i = cnt;
+            while i > 0u32 {
+                i = i - 1u32;
+                a.v_items.push(a.v_items[s + i]);
+            }
+            out.push(arena_arr_from_span(a, span_start, cnt));
+            return true;
+        }
+        if bi == BI_ADD {
+            if vk != V_ARR { return false; }
+            let s = a.v_a[input];
+            let cnt = a.v_b[input];
+            if cnt == 0u32 { out.push(arena_null(a)); return true; }
+            var acc = a.v_items[s];
+            var i = 1u32;
+            while i < cnt {
+                acc = eval_arith_add(a, acc, a.v_items[s + i]);
+                if acc == 0xFFFFFFFFu32 { return false; }
+                i = i + 1u32;
+            }
+            out.push(acc);
+            return true;
+        }
+        if bi == BI_FIRST {
+            if vk != V_ARR { return false; }
+            if a.v_b[input] == 0u32 { out.push(arena_null(a)); }
+            else { out.push(a.v_items[a.v_a[input]]); }
+            return true;
+        }
+        if bi == BI_LAST {
+            if vk != V_ARR { return false; }
+            let cnt = a.v_b[input];
+            if cnt == 0u32 { out.push(arena_null(a)); }
+            else { out.push(a.v_items[a.v_a[input] + cnt - 1u32]); }
+            return true;
+        }
+        return false;
+    }
+    if k == NK_BUILTIN1 {
+        let bi = prog.n_a[node];
+        let arg = prog.n_b[node];
+        if bi == BI_MAP {
+            let vk = a.v_kind[input];
+            let span_mark = scratch.length;
+            if vk == V_ARR {
+                let s = a.v_a[input];
+                let cnt = a.v_b[input];
+                var i = 0u32;
+                while i < cnt {
+                    if !eval_node(prog, arg, a.v_items[s + i], a, scratch, out) {
+                        scratch.truncate(span_mark);
+                        return false;
+                    }
+                    i = i + 1u32;
+                }
+            } else if vk == V_OBJ {
+                let s = a.v_a[input];
+                let cnt = a.v_b[input];
+                var i = 0u32;
+                while i < cnt {
+                    if !eval_node(prog, arg, a.v_obj_val[s + i], a, scratch, out) {
+                        scratch.truncate(span_mark);
+                        return false;
+                    }
+                    i = i + 1u32;
+                }
+            } else {
+                return false;
+            }
+            let span_start = a.v_items.length;
+            var j = span_mark;
+            while j < scratch.length {
+                a.v_items.push(scratch[j]);
+                j = j + 1u32;
+            }
+            let ocnt = scratch.length - span_mark;
+            scratch.truncate(span_mark);
+            out.push(arena_arr_from_span(a, span_start, ocnt));
+            return true;
+        }
+        if bi == BI_HAS {
+            let mark = scratch.length;
+            if !eval_node(prog, arg, input, a, scratch, out) {
+                scratch.truncate(mark);
+                return false;
+            }
+            let end = scratch.length;
+            let vk = a.v_kind[input];
+            var i = mark;
+            while i < end {
+                let kv = scratch[i];
+                var found = false;
+                if vk == V_OBJ && a.v_kind[kv] == V_STR {
+                    let s = a.v_a[input];
+                    let cnt = a.v_b[input];
+                    let ko = a.v_a[kv];
+                    let kl = a.v_b[kv];
+                    var j = 0u32;
+                    while j < cnt {
+                        if a.v_obj_kl[s + j] == kl && bytes_slice_eq(&a.v_str, a.v_obj_ks[s + j], a.v_obj_ks[s + j] + kl, &a.v_str, ko, ko + kl) {
+                            found = true;
+                            break;
+                        }
+                        j = j + 1u32;
+                    }
+                } else if vk == V_ARR && a.v_kind[kv] == V_INT {
+                    let iv = a.v_i64[a.v_a[kv]];
+                    found = iv >= 0i64 && iv < i64_from_i32(reinterpret::<I32>(a.v_b[input]));
+                } else {
+                    scratch.truncate(mark);
+                    return false;
+                }
+                out.push(arena_bool(a, found));
+                i = i + 1u32;
+            }
+            scratch.truncate(mark);
+            return true;
+        }
+    }
+    false
+}
+
+fn eval_and_emit_value(prog: &FilterProg, input: U32, a: &ValArena, st: &RunState, w: &Writer) -> Unit {
+    st.out_ids.clear();
+    st.scratch.clear();
+    if !eval_node(prog, prog.root, input, a, &st.out_ids, &st.scratch) {
+        st.runtime_err = true;
+        return;
+    }
+    var i = 0u32;
+    while i < st.out_ids.length {
+        emit_general_value(a, st.out_ids[i], st, w);
+        i = i + 1u32;
+    }
+}
+
+// ============================================================================
+// Streaming Reader Driver (Fast-Path + General Fallback)
+// ============================================================================
+
+fn compact_buf_tail(buf: &Array<U8>, consumed: U32) -> Unit {
+    let n = buf.length;
+    if consumed == 0u32 { return; }
+    if consumed >= n {
+        buf.clear();
+        return;
+    }
+    let rem = n - consumed;
+    // Shift remaining bytes to front in-place
+    var i = 0u32;
+    while i < rem {
+        buf[i] = buf[consumed + i];
+        i = i + 1u32;
+    }
+    let _ = bytes_buf_truncate(buf, rem);
+}
+
+fn read_more_chunk(r: &Reader, buf: &Array<U8>, chunk_sz: U32) -> I32 {
+    match r.read_some(buf, chunk_sz) {
+        Ok(n) => reinterpret::<I32>(n)
+        Err(_) => -1
+    }
+}
+
+// Processes a full reader using the compiled FastPlan when possible,
+// falling back transparently per-record or to the general stream when needed.
+fn run_fast_reader(
+    r: &Reader,
+    prog: &FilterProg,
+    plan: &FastPlan,
+    a: &ValArena,
+    st: &RunState,
+    w: &Writer
+) -> Unit {
+    let chunk_sz = 131072u32;
+    st.in_buf.clear();
+    let _ = bytes_buf_reserve(&st.in_buf, 163840u32);
+    var eof = false;
+
+    if plan.iterate_array {
+        while st.in_buf.length == 0u32 && !eof {
+            let got = read_more_chunk(r, &st.in_buf, chunk_sz);
+            if got <= 0 { eof = true; }
+        }
+        var pos = jp_skip_ws(&st.in_buf, 0u32, st.in_buf.length);
+        while pos >= st.in_buf.length && !eof {
+            st.in_buf.clear();
+            let got = read_more_chunk(r, &st.in_buf, chunk_sz);
+            if got <= 0 { eof = true; break; }
+            pos = jp_skip_ws(&st.in_buf, 0u32, st.in_buf.length);
+        }
+        if pos >= st.in_buf.length { return; }
+        if st.in_buf[pos] != b'[' {
+            compact_buf_tail(&st.in_buf, pos);
+            run_general_reader_with_buf(r, prog, a, eof, st, w);
+            return;
+        }
+        var arr_pos = pos + 1u32;
+        var in_array = true;
+        while in_array {
+            if arr_pos >= st.in_buf.length && !eof {
+                st.in_buf.clear();
+                arr_pos = 0u32;
+                let got = read_more_chunk(r, &st.in_buf, chunk_sz);
+                if got <= 0 { eof = true; }
+            }
+            while arr_pos < st.in_buf.length {
+                let res = fast_process_chunk(&st.in_buf, arr_pos, prog, plan, st, w);
+                let status = u32_high(res);
+                arr_pos = u32_low(res);
+                if status == SCAN_ARRAY_END {
+                    in_array = false;
+                    break;
+                }
+                if status == SCAN_OK || status == SCAN_NEED_MORE {
+                    break;
+                }
+                if status == SCAN_SYNTAX_ERR {
+                    st.parse_err = true;
+                    return;
+                }
+                // SCAN_FALLBACK for this single array element
+                let n = st.in_buf.length;
+                arena_reset(a);
+                let pr = jp_parse_value(&st.in_buf, arr_pos, n, a);
+                if u32_high(pr) == 0xFFFFFFFFu32 {
+                    if u32_low(pr) == 1u32 && !eof { break; }
+                    st.parse_err = true;
+                    return;
+                }
+                let elem_id = u32_high(pr);
+                arr_pos = u32_low(pr);
+                let sp_s = a.v_items.length;
+                a.v_items.push(elem_id);
+                let wrap = arena_arr_from_span(a, sp_s, 1u32);
+                eval_and_emit_value(prog, wrap, a, st, w);
+                arr_pos = jp_skip_ws(&st.in_buf, arr_pos, n);
+                if arr_pos >= n { break; }
+                if st.in_buf[arr_pos] == b',' {
+                    arr_pos = arr_pos + 1u32;
+                } else if st.in_buf[arr_pos] == b']' {
+                    arr_pos = arr_pos + 1u32;
+                    in_array = false;
+                    break;
+                } else {
+                    st.parse_err = true;
+                    return;
+                }
+            }
+            if !in_array { break; }
+            compact_buf_tail(&st.in_buf, arr_pos);
+            arr_pos = 0u32;
+            if eof {
+                if st.in_buf.length > 0u32 { st.parse_err = true; }
+                return;
+            }
+            let got = read_more_chunk(r, &st.in_buf, chunk_sz);
+            if got <= 0 { eof = true; }
+        }
+        compact_buf_tail(&st.in_buf, arr_pos);
+        let tail_ws = jp_skip_ws(&st.in_buf, 0u32, st.in_buf.length);
+        if tail_ws < st.in_buf.length || !eof {
+            compact_buf_tail(&st.in_buf, tail_ws);
+            run_general_reader_with_buf(r, prog, a, eof, st, w);
+        }
+        return;
+    }
+
+    // NDJSON / whitespace-separated JSON stream fast path
+    while true {
+        if !eof {
+            let got = read_more_chunk(r, &st.in_buf, chunk_sz);
+            if got <= 0 { eof = true; }
+        }
+        if st.in_buf.length == 0u32 { break; }
+        var pos = 0u32;
+        while pos < st.in_buf.length {
+            let res = fast_process_chunk(&st.in_buf, pos, prog, plan, st, w);
+            let status = u32_high(res);
+            pos = u32_low(res);
+            if status == SCAN_OK {
+                break;
+            }
+            if status == SCAN_NEED_MORE && !eof {
+                break;
+            }
+            // SCAN_FALLBACK or EOF incomplete record -> general parser
+            let n = st.in_buf.length;
+            arena_reset(a);
+            let pr = jp_parse_value(&st.in_buf, pos, n, a);
+            if u32_high(pr) == 0xFFFFFFFFu32 {
+                if u32_low(pr) == 1u32 && !eof { break; }
+                st.parse_err = true;
+                return;
+            }
+            pos = u32_low(pr);
+            eval_and_emit_value(prog, u32_high(pr), a, st, w);
+        }
+        compact_buf_tail(&st.in_buf, pos);
+        if eof {
+            if st.in_buf.length > 0u32 {
+                let ws = jp_skip_ws(&st.in_buf, 0u32, st.in_buf.length);
+                if ws < st.in_buf.length { st.parse_err = true; }
+            }
+            break;
+        }
+    }
+}
+
+fn run_general_reader_with_buf(
+    r: &Reader,
+    prog: &FilterProg,
+    a: &ValArena,
+    eof_in: Bool,
+    st: &RunState,
+    w: &Writer
+) -> Unit {
+    let chunk_sz = 262144u32;
+    var eof = eof_in;
+    while true {
+        if !eof && st.in_buf.length < chunk_sz {
+            let got = read_more_chunk(r, &st.in_buf, chunk_sz);
+            if got <= 0 { eof = true; }
+        }
+        let n = st.in_buf.length;
+        if n == 0u32 {
+            if eof { break; }
+            continue;
+        }
+        var pos = 0u32;
+        var need_more = false;
+        while pos < n {
+            pos = jp_skip_ws(&st.in_buf, pos, n);
+            if pos >= n { break; }
+            arena_reset(a);
+            let pr = jp_parse_value(&st.in_buf, pos, n, a);
+            if u32_high(pr) == 0xFFFFFFFFu32 {
+                if u32_low(pr) == 1u32 && !eof {
+                    need_more = true;
+                    break;
+                }
+                st.parse_err = true;
+                return;
+            }
+            let end_pos = u32_low(pr);
+            // If a number ended right at chunk boundary and not EOF, read more to avoid splitting e.g. `123` + `45`
+            let vk = a.v_kind[u32_high(pr)];
+            if (vk == V_INT || vk == V_FLOAT) && end_pos == n && !eof {
+                need_more = true;
+                break;
+            }
+            pos = end_pos;
+            eval_and_emit_value(prog, u32_high(pr), a, st, w);
+        }
+        compact_buf_tail(&st.in_buf, pos);
+        if need_more {
+            let got = read_more_chunk(r, &st.in_buf, chunk_sz);
+            if got <= 0 { eof = true; }
+        } else if eof {
+            break;
+        }
+    }
+}
+
+fn slurp_reader_into(r: &Reader, a: &ValArena, slurp_ids: &Array<U32>, st: &RunState) -> Unit {
+    st.in_buf.clear();
+    match r.read_all(&st.in_buf, 2147483647u32) {
+        Ok(_) => {}
+        Err(_) => { st.parse_err = true; return; }
+    }
+    let n = st.in_buf.length;
+    var pos = 0u32;
+    while pos < n {
+        pos = jp_skip_ws(&st.in_buf, pos, n);
+        if pos >= n { break; }
+        let pr = jp_parse_value(&st.in_buf, pos, n, a);
+        if u32_high(pr) == 0xFFFFFFFFu32 {
+            st.parse_err = true;
+            return;
+        }
+        slurp_ids.push(u32_high(pr));
+        pos = u32_low(pr);
+    }
+}
+
+// ============================================================================
+// CLI Entry Point
+// ============================================================================
+
+fn print_usage() -> Unit {
+    let _ = write_err_ln("Usage: dwjq [options] [--] FILTER [FILE...]");
+    let _ = write_err_ln("Options:");
+    let _ = write_err_ln("  -r, --raw-output      output strings without quotes");
+    let _ = write_err_ln("  -c, --compact-output  compact JSON output");
+    let _ = write_err_ln("  -e, --exit-status     set exit status based on output");
+    let _ = write_err_ln("  -s, --slurp           read all inputs into an array");
+    let _ = write_err_ln("  -n, --null-input      use null as the single input value");
+    let _ = write_err_ln("  -j, --join-output     raw output without trailing newlines");
+    let _ = write_err_ln("  -S, --sort-keys       sort object keys on output");
+}
+
+pub fn main() -> I32 {
+    let argc = args_count();
+    var flags = 0u32;
+    var end_opts = false;
+    var has_filter = false;
+    let filter_src: Array<U8> = [];
+    let file_bytes: Array<U8> = [];
+    let file_off: Array<U32> = [];
+    let file_len: Array<U32> = [];
+    let arg: Array<U8> = [];
+
+    var i = 1u32;
+    while i < argc {
+        arg.clear();
+        let _ = args_get(i, &arg);
+        if !end_opts && arg.length >= 2u32 && arg[0u32] == b'-' {
+            if bytes_buf_eq_str(&arg, "--") {
+                end_opts = true;
+                i = i + 1u32;
+                continue;
+            }
+            if arg[1u32] == b'-' {
+                if bytes_buf_eq_str(&arg, "--raw-output") { flags = flags | FLAG_RAW; }
+                else if bytes_buf_eq_str(&arg, "--compact-output") { flags = flags | FLAG_COMPACT; }
+                else if bytes_buf_eq_str(&arg, "--exit-status") { flags = flags | FLAG_EXIT_STATUS; }
+                else if bytes_buf_eq_str(&arg, "--slurp") { flags = flags | FLAG_SLURP; }
+                else if bytes_buf_eq_str(&arg, "--null-input") { flags = flags | FLAG_NULL_INPUT; }
+                else if bytes_buf_eq_str(&arg, "--join-output") { flags = flags | FLAG_RAW | FLAG_JOIN; }
+                else if bytes_buf_eq_str(&arg, "--sort-keys") { flags = flags | FLAG_SORT_KEYS; }
+                else if bytes_buf_eq_str(&arg, "--help") { print_usage(); return 0; }
+                else if bytes_buf_eq_str(&arg, "--version") { let _ = write_ln("dwjq 0.1.0"); return 0; }
+                else {
+                    let _ = write_err("dwjq: unknown option: ");
+                    let _ = write_err_ln_bytes(&arg);
+                    return 2;
+                }
+                i = i + 1u32;
+                continue;
+            }
+            // Short option cluster e.g. `-rc`, `-r`, `-ce`
+            var j = 1u32;
+            while j < arg.length {
+                let c = arg[j];
+                if c == b'r' { flags = flags | FLAG_RAW; }
+                else if c == b'c' { flags = flags | FLAG_COMPACT; }
+                else if c == b'e' { flags = flags | FLAG_EXIT_STATUS; }
+                else if c == b's' { flags = flags | FLAG_SLURP; }
+                else if c == b'n' { flags = flags | FLAG_NULL_INPUT; }
+                else if c == b'j' { flags = flags | FLAG_RAW | FLAG_JOIN; }
+                else if c == b'S' { flags = flags | FLAG_SORT_KEYS; }
+                else if c == b'M' || c == b'b' { /* monochrome/binary no-op */ }
+                else if c == b'h' { print_usage(); return 0; }
+                else if c == b'V' { let _ = write_ln("dwjq 0.1.0"); return 0; }
+                else {
+                    let _ = write_err("dwjq: unknown option: -");
+                    let _ = write_err_ln_bytes(&arg);
+                    return 2;
+                }
+                j = j + 1u32;
+            }
+            i = i + 1u32;
+            continue;
+        }
+        if !has_filter {
+            let _ = bytes_append_buf(&filter_src, &arg);
+            has_filter = true;
+        } else {
+            let off = file_bytes.length;
+            let _ = bytes_append_buf(&file_bytes, &arg);
+            file_off.push(off);
+            file_len.push(arg.length);
+        }
+        i = i + 1u32;
+    }
+
+    if !has_filter {
+        let _ = bytes_append_string(&filter_src, ".");
+    }
+
+    let prog = prog_new();
+    if !parse_filter(&filter_src, &prog) {
+        let _ = write_err("dwjq: parse error in filter: ");
+        let _ = write_err_ln_bytes(&filter_src);
+        return 3;
+    }
+
+    let plan = plan_new();
+    let use_fast = compile_fast_plan(&prog, flags, &plan);
+
+    let out_buf: Array<U8> = [];
+    let _ = bytes_buf_reserve(&out_buf, 262144u32);
+    let in_buf: Array<U8> = [];
+    let out_ids: Array<U32> = [];
+    let scratch: Array<U32> = [];
+    let st = RunState::{
+        flags: flags
+        had_output: false
+        last_truthy: false
+        runtime_err: false
+        parse_err: false
+        out_buf: out_buf
+        in_buf: in_buf
+        out_ids: out_ids
+        scratch: scratch
+    };
+    let w = Writer::stdout_with_cap(262144u32);
+    let arena = arena_new();
+
+    if (flags & FLAG_NULL_INPUT) != 0u32 {
+        let nv = arena_null(&arena);
+        eval_and_emit_value(&prog, nv, &arena, &st, &w);
+    } else if (flags & FLAG_SLURP) != 0u32 {
+        let slurp_ids: Array<U32> = [];
+        if file_off.length == 0u32 {
+            let r = Reader::stdin_with_cap(262144u32);
+            slurp_reader_into(&r, &arena, &slurp_ids, &st);
+        } else {
+            let path: Array<U8> = [];
+            var fi = 0u32;
+            while fi < file_off.length {
+                path.clear();
+                let _ = bytes_slice_append(&path, &file_bytes, file_off[fi], file_off[fi] + file_len[fi]);
+                if bytes_buf_eq_str(&path, "-") {
+                    let r = Reader::stdin_with_cap(262144u32);
+                    slurp_reader_into(&r, &arena, &slurp_ids, &st);
+                } else {
+                    match fs_open_read_bytes(&path) {
+                        Ok(f) => {
+                            let r = file_reader_with_cap(f, 262144u32);
+                            slurp_reader_into(&r, &arena, &slurp_ids, &st);
+                            let _ = file_close(f);
+                        }
+                        Err(_) => {
+                            let _ = write_err("dwjq: cannot open file: ");
+                            let _ = write_err_ln_bytes(&path);
+                            out_flush_all(&st, &w);
+                            return 2;
+                        }
+                    }
+                }
+                if st.parse_err { break; }
+                fi = fi + 1u32;
+            }
+        }
+        if !st.parse_err {
+            let sp_s = arena.v_items.length;
+            var si = 0u32;
+            while si < slurp_ids.length {
+                arena.v_items.push(slurp_ids[si]);
+                si = si + 1u32;
+            }
+            let arr_v = arena_arr_from_span(&arena, sp_s, slurp_ids.length);
+            eval_and_emit_value(&prog, arr_v, &arena, &st, &w);
+        }
+    } else if file_off.length == 0u32 {
+        let r = Reader::stdin_with_cap(131072u32);
+        if use_fast {
+            run_fast_reader(&r, &prog, &plan, &arena, &st, &w);
+        } else {
+            run_general_reader_with_buf(&r, &prog, &arena, false, &st, &w);
+        }
+    } else {
+        let path: Array<U8> = [];
+        var fi = 0u32;
+        while fi < file_off.length {
+            path.clear();
+            let _ = bytes_slice_append(&path, &file_bytes, file_off[fi], file_off[fi] + file_len[fi]);
+            if bytes_buf_eq_str(&path, "-") {
+                let r = Reader::stdin_with_cap(131072u32);
+                if use_fast {
+                    run_fast_reader(&r, &prog, &plan, &arena, &st, &w);
+                } else {
+                    run_general_reader_with_buf(&r, &prog, &arena, false, &st, &w);
+                }
+            } else {
+                match fs_open_read_bytes(&path) {
+                    Ok(f) => {
+                        let r = file_reader_with_cap(f, 131072u32);
+                        if use_fast {
+                            run_fast_reader(&r, &prog, &plan, &arena, &st, &w);
+                        } else {
+                            run_general_reader_with_buf(&r, &prog, &arena, false, &st, &w);
+                        }
+                        let _ = file_close(f);
+                    }
+                    Err(_) => {
+                        let _ = write_err("dwjq: cannot open file: ");
+                        let _ = write_err_ln_bytes(&path);
+                        out_flush_all(&st, &w);
+                        return 2;
+                    }
+                }
+            }
+            if st.parse_err { break; }
+            fi = fi + 1u32;
+        }
+    }
+
+    out_flush_all(&st, &w);
+
+    if st.parse_err {
+        let _ = write_err_ln("dwjq: JSON parse error");
+        return 5;
+    }
+    if st.runtime_err {
+        let _ = write_err_ln("dwjq: runtime evaluation error");
+        return 5;
+    }
+    if (flags & FLAG_EXIT_STATUS) != 0u32 {
+        if !st.had_output { return 4; }
+        if !st.last_truthy { return 1; }
+    }
+    0
+}

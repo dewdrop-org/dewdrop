@@ -619,7 +619,153 @@ fn bench_utf8_optimized(buf: &[u8]) -> u64 {
     codepoints * 1_000_003 + multibyte * 131 + valid
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn bench_utf8_optimized(buf: &[u8]) -> u64 {
+    use std::arch::aarch64::*;
+
+    let buf = black_box(buf);
+    let n = buf.len();
+    let mut codepoints = 0u64;
+    let mut multibyte = 0u64;
+    let mut i = 0usize;
+    let bp = buf.as_ptr();
+
+    unsafe {
+        let zero = vdupq_n_u8(0);
+        let v_neg64 = vdupq_n_s8(-64);
+        let v_c0 = vdupq_n_u8(0xC0);
+        let v_e0 = vdupq_n_u8(0xE0);
+        let v_ed = vdupq_n_u8(0xED);
+        let v_f0 = vdupq_n_u8(0xF0);
+        let v_f4 = vdupq_n_u8(0xF4);
+        let v_fe = vdupq_n_u8(0xFE);
+        let v_a0 = vdupq_n_u8(0xA0);
+        let v_90 = vdupq_n_u8(0x90);
+
+        while i + 16 <= n {
+            let bytes = vld1q_u8(bp.add(i));
+            if i + 32 <= n {
+                let b1 = vld1q_u8(bp.add(i + 16));
+                if vmaxvq_u8(vorrq_u8(bytes, b1)) < 0x80 {
+                    i += 32;
+                    codepoints += 32;
+                    continue;
+                }
+            }
+            if vmaxvq_u8(bytes) < 0x80 {
+                i += 16;
+                codepoints += 16;
+                continue;
+            }
+
+            let is_cont = vcltq_s8(vreinterpretq_s8_u8(bytes), v_neg64);
+            let is_lead = vcgeq_u8(bytes, v_c0);
+            let is_3plus = vcgeq_u8(bytes, v_e0);
+            let is_4 = vcgeq_u8(bytes, v_f0);
+
+            let exp1 = vextq_u8::<15>(zero, is_lead);
+            let exp2 = vextq_u8::<14>(zero, is_3plus);
+            let exp3 = vextq_u8::<13>(zero, is_4);
+            let expected = vorrq_u8(vorrq_u8(exp1, exp2), exp3);
+
+            let bad_c0c1 = vceqq_u8(vandq_u8(bytes, v_fe), v_c0);
+            let bad_gt_f4 = vcgtq_u8(bytes, v_f4);
+
+            let prev = vextq_u8::<15>(zero, bytes);
+            let bad_e0 = vandq_u8(vceqq_u8(prev, v_e0), vcltq_u8(bytes, v_a0));
+            let bad_ed = vandq_u8(vceqq_u8(prev, v_ed), vcgeq_u8(bytes, v_a0));
+            let bad_f0 = vandq_u8(vceqq_u8(prev, v_f0), vcltq_u8(bytes, v_90));
+            let bad_f4 = vandq_u8(vceqq_u8(prev, v_f4), vcgeq_u8(bytes, v_90));
+
+            let err = vorrq_u8(
+                vorrq_u8(veorq_u8(expected, is_cont), vorrq_u8(bad_c0c1, bad_gt_f4)),
+                vorrq_u8(vorrq_u8(bad_e0, bad_ed), vorrq_u8(bad_f0, bad_f4)),
+            );
+            if vmaxvq_u8(err) != 0 {
+                break;
+            }
+
+            let tail = if *bp.add(i + 15) >= 0xC0 {
+                1usize
+            } else if *bp.add(i + 14) >= 0xE0 {
+                2usize
+            } else if *bp.add(i + 13) >= 0xF0 {
+                3usize
+            } else {
+                0usize
+            };
+
+            let total_cont = 0u8.wrapping_sub(vaddvq_u8(is_cont)) as u64;
+            let total_lead = 0u8.wrapping_sub(vaddvq_u8(is_lead)) as u64;
+            let count = 16 - tail;
+            let used_cont = total_cont - tail.saturating_sub(1) as u64;
+            let used_lead = total_lead - (tail > 0) as u64;
+            codepoints += count as u64 - used_cont;
+            multibyte += used_lead;
+            i += count;
+        }
+    }
+
+    let mut valid = 1u64;
+    while i < n {
+        let b0 = buf[i];
+        if b0 < 0x80 {
+            codepoints += 1;
+            i += 1;
+        } else if (0xC2..=0xDF).contains(&b0) {
+            if i + 1 >= n || (buf[i + 1] & 0xC0) != 0x80 {
+                valid = 0;
+                break;
+            }
+            codepoints += 1;
+            multibyte += 1;
+            i += 2;
+        } else if (0xE0..=0xEF).contains(&b0) {
+            if i + 2 >= n {
+                valid = 0;
+                break;
+            }
+            let b1 = buf[i + 1];
+            let b2 = buf[i + 2];
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+                valid = 0;
+                break;
+            }
+            if (b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0) {
+                valid = 0;
+                break;
+            }
+            codepoints += 1;
+            multibyte += 1;
+            i += 3;
+        } else if (0xF0..=0xF4).contains(&b0) {
+            if i + 3 >= n {
+                valid = 0;
+                break;
+            }
+            let b1 = buf[i + 1];
+            let b2 = buf[i + 2];
+            let b3 = buf[i + 3];
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+                valid = 0;
+                break;
+            }
+            if (b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 >= 0x90) {
+                valid = 0;
+                break;
+            }
+            codepoints += 1;
+            multibyte += 1;
+            i += 4;
+        } else {
+            valid = 0;
+            break;
+        }
+    }
+    codepoints * 1_000_003 + multibyte * 131 + valid
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn bench_utf8_optimized(buf: &[u8]) -> u64 {
     bench_utf8_idiomatic(buf)
 }

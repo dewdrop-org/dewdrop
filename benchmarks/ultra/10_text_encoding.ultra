@@ -1,0 +1,1122 @@
+use ./bench_common
+
+# Suite 10: Compression, Hex Codecs, Wildcards & IP Routing
+# 1. huffman_codec (128 KiB skewed 64-symbol canonical Huffman encode + decode)
+# 2. hex_codec     (512 KiB hex encode + decode)
+# 3. glob_match    (4,096 paths x 16 glob patterns)
+# 4. ip_cidr_match (2,048 IPv4 /8../24 routes x 100,000 lookups)
+
+io u64_rem (v, d) -> i64
+  if v >= 0; return v % d; end
+  low = v & 0x7FFFFFFFFFFFFFFF
+  ((0x7FFFFFFFFFFFFFFF % d) + 1 + (low % d)) % d
+
+# ============================================================================
+# 1. Canonical Huffman Codec (128 KiB, 64 symbols, code lengths 1..10 bits)
+# ============================================================================
+
+struct HuffState
+  huff_in: i64
+  enc_bytes: i64
+  enc_words: i64
+  huff_dec: i64
+  huff_len: i64
+  rev_code: i64
+  huff_lut: i64
+  huff_left: i64
+  huff_right: i64
+  huff_sym: i64
+end
+
+io reverse_bits (v_in, nbits) -> i64
+  v = v_in
+  r = 0
+  for i 0 nbits
+    r = (r << 1) | (v & 1)
+    v = v >> 1
+  end
+  r
+
+io init_huffman (hs:HuffState) -> i64
+  for s 0 64
+    l = 10
+    if s == 0; l = 1
+    elif s == 1; l = 3
+    elif s <= 3; l = 4
+    elif s <= 5; l = 5
+    elif s <= 9; l = 6
+    elif s <= 15; l = 7
+    elif s <= 21; l = 8
+    elif s <= 35; l = 9
+    end
+    ptr_write_i32 hs.huff_len (s << 2) l
+  end
+
+  code = 0
+  prev_len = 0
+  for s 0 64
+    l = ptr_read_i32 hs.huff_len (s << 2)
+    code = code << (l - prev_len)
+    ptr_write_i32 hs.rev_code (s << 2) (reverse_bits code l)
+    code += 1
+    prev_len = l
+  end
+
+  for s 0 64
+    l = ptr_read_i32 hs.huff_len (s << 2)
+    rc = ptr_read_i32 hs.rev_code (s << 2)
+    entry = s | (l << 8)
+    reps = 1 << (10 - l)
+    for hi 0 reps
+      ptr_write_i32 hs.huff_lut ((rc | (hi << l)) << 2) entry
+    end
+  end
+
+  ptr_write_i32 hs.huff_left 0 -1
+  ptr_write_i32 hs.huff_right 0 -1
+  ptr_write_i32 hs.huff_sym 0 -1
+  node_count = 1
+  for s 0 64
+    l = ptr_read_i32 hs.huff_len (s << 2)
+    rc = ptr_read_i32 hs.rev_code (s << 2)
+    cur = 0
+    for k 0 l
+      bit = (rc >> k) & 1
+      nxt = if bit == 0 then ptr_read_i32 hs.huff_left (cur << 2) else ptr_read_i32 hs.huff_right (cur << 2) end
+      if nxt < 0
+        nxt = node_count
+        node_count += 1
+        ptr_write_i32 hs.huff_left (nxt << 2) -1
+        ptr_write_i32 hs.huff_right (nxt << 2) -1
+        ptr_write_i32 hs.huff_sym (nxt << 2) -1
+        if bit == 0
+          ptr_write_i32 hs.huff_left (cur << 2) nxt
+        else
+          ptr_write_i32 hs.huff_right (cur << 2) nxt
+        end
+      end
+      cur = nxt
+    end
+    ptr_write_i32 hs.huff_sym (cur << 2) s
+  end
+
+  state = 0x517CC1B727220A95
+  for i 0 131072
+    state = splitmix64_step state
+    r = splitmix64_mix state
+    u = r & 1023
+    p = (r >> 10) & 0xFFFFFFFF
+    sym = 0
+    if u < 512
+      sym = 0
+    elif u < 640
+      sym = 1
+    elif u < 768
+      sym = 2 + (p & 1)
+    elif u < 832
+      sym = 4 + (p & 1)
+    elif u < 896
+      sym = 6 + (p & 3)
+    elif u < 944
+      sym = 10 + (p % 6)
+    elif u < 968
+      sym = 16 + (p % 6)
+    elif u < 996
+      sym = 22 + (p % 14)
+    else
+      sym = 36 + (p % 28)
+    end
+    ptr_write_u8 hs.huff_in i sym
+  end
+  0
+
+io bench_huffman_idiomatic (hs:HuffState, z0) -> i64
+  n = 131072 + z0
+  inp = hs.huff_in
+  enc = hs.enc_bytes
+  dec = hs.huff_dec
+  rev_code = hs.rev_code
+  huff_len = hs.huff_len
+  hleft = hs.huff_left
+  hright = hs.huff_right
+  hsym = hs.huff_sym
+
+  bit_pos = 0
+  for i 0 n
+    s = ptr_read_u8 inp i
+    rc = ptr_read_i32 rev_code (s << 2)
+    l = ptr_read_i32 huff_len (s << 2)
+    for k 0 l
+      byte_i = bit_pos >> 3
+      bit_o = bit_pos & 7
+      if bit_o == 0
+        ptr_write_u8 enc byte_i 0
+      end
+      cur_b = ptr_read_u8 enc byte_i
+      ptr_write_u8 enc byte_i (cur_b | (((rc >> k) & 1) << bit_o))
+      bit_pos += 1
+    end
+  end
+  total_bits = bit_pos
+
+  rpos = 0
+  for i 0 n
+    node = 0
+    while (ptr_read_i32 hsym (node << 2)) < 0
+      bit = ((ptr_read_u8 enc (rpos >> 3)) >> (rpos & 7)) & 1
+      rpos += 1
+      node = if bit == 0 then ptr_read_i32 hleft (node << 2) else ptr_read_i32 hright (node << 2) end
+    end
+    ptr_write_u8 dec i (ptr_read_i32 hsym (node << 2))
+  end
+
+  h = 0xCBF29CE484222325
+  i = 0
+  while i < n
+    w = (ptr_read_u8 dec i) | ((ptr_read_u8 dec (i + 1)) << 8) | ((ptr_read_u8 dec (i + 2)) << 16) | ((ptr_read_u8 dec (i + 3)) << 24)
+    h = (h ^ w) * 1099511628211
+    i += 4
+  end
+  (total_bits * 1000003) ^ h
+
+io bench_huffman_optimized (hs:HuffState, z0) -> i64
+  n = 131072 + z0
+  inp = hs.huff_in
+  enc = hs.enc_words
+  dec = hs.huff_dec
+  rev_code = hs.rev_code
+  huff_len = hs.huff_len
+  lut = hs.huff_lut
+
+  bitbuf = 0
+  bits = 0
+  wi = 0
+  for i 0 n
+    s = ptr_read_u8 inp i
+    rc = ptr_read_i32 rev_code (s << 2)
+    l = ptr_read_i32 huff_len (s << 2)
+    bitbuf = bitbuf | (rc << bits)
+    nb = bits + l
+    if nb >= 64
+      ptr_write_i64 enc (wi << 3) bitbuf
+      wi += 1
+      bitbuf = rc >> (64 - bits)
+      bits = nb - 64
+    else
+      bits = nb
+    end
+  end
+  total_bits = (wi << 6) + bits
+  ptr_write_i64 enc (wi << 3) bitbuf
+  ptr_write_i64 enc ((wi + 1) << 3) 0
+  ptr_write_i64 enc ((wi + 2) << 3) 0
+
+  bit_pos = 0
+  i = 0
+  while i + 4 <= n
+    widx = bit_pos >> 6
+    bo = bit_pos & 63
+    lo = ptr_read_i64 enc (widx << 3)
+    hi = ptr_read_i64 enc ((widx + 1) << 3)
+    w = (u64_shr lo bo) | ((hi << (63 - bo)) << 1)
+
+    e0 = ptr_read_i32 lut ((w & 1023) << 2)
+    l0 = e0 >> 8
+    w = w >> l0
+
+    e1 = ptr_read_i32 lut ((w & 1023) << 2)
+    l1 = e1 >> 8
+    w = w >> l1
+
+    e2 = ptr_read_i32 lut ((w & 1023) << 2)
+    l2 = e2 >> 8
+    w = w >> l2
+
+    e3 = ptr_read_i32 lut ((w & 1023) << 2)
+    l3 = e3 >> 8
+
+    bit_pos += l0 + l1 + l2 + l3
+    packed = (e0 & 255) | ((e1 & 255) << 8) | ((e2 & 255) << 16) | ((e3 & 255) << 24)
+    ptr_write_i32 dec i packed
+    i += 4
+  end
+  while i < n
+    widx = bit_pos >> 6
+    bo = bit_pos & 63
+    lo = ptr_read_i64 enc (widx << 3)
+    hi = ptr_read_i64 enc ((widx + 1) << 3)
+    w = (u64_shr lo bo) | ((hi << (63 - bo)) << 1)
+    e = ptr_read_i32 lut ((w & 1023) << 2)
+    ptr_write_u8 dec i (e & 255)
+    bit_pos += e >> 8
+    i += 1
+  end
+
+  h = 0xCBF29CE484222325
+  k = 0
+  while k < n
+    w = (ptr_read_i32 dec k) & 0xFFFFFFFF
+    h = (h ^ w) * 1099511628211
+    k += 4
+  end
+  (total_bits * 1000003) ^ h
+
+# ============================================================================
+# 2. Hexadecimal Codec (512 KiB encode + decode)
+# ============================================================================
+
+const HEX_ALPHA = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+struct HexState
+  hex_in: i64
+  hex_enc: i64
+  hex_dec: i64
+  enc_lut: i64
+  dec_hi: i64
+  dec_lo: i64
+end
+
+io init_hex (hx:HexState) -> i64
+  state = 0xA0761D6478BD642F
+  for wi 0 65536
+    state = splitmix64_step state
+    r = splitmix64_mix state
+    ptr_write_i64 hx.hex_in (wi << 3) r
+  end
+  for b 0 256
+    c0 = const_get HEX_ALPHA (b >> 4)
+    c1 = const_get HEX_ALPHA (b & 15)
+    ptr_write_i32 hx.enc_lut (b << 2) (c0 | (c1 << 8))
+  end
+  mem_set hx.dec_hi 0 256
+  mem_set hx.dec_lo 0 256
+  for c 0 10
+    ptr_write_u8 hx.dec_lo ('0' + c) c
+    ptr_write_u8 hx.dec_hi ('0' + c) (c << 4)
+  end
+  for c 0 6
+    ptr_write_u8 hx.dec_lo ('a' + c) (10 + c)
+    ptr_write_u8 hx.dec_hi ('a' + c) ((10 + c) << 4)
+    ptr_write_u8 hx.dec_lo ('A' + c) (10 + c)
+    ptr_write_u8 hx.dec_hi ('A' + c) ((10 + c) << 4)
+  end
+  0
+
+io hex_val (c) -> i64
+  if c >= '0' && c <= '9'; return c - '0'; end
+  if c >= 'a' && c <= 'f'; return c - 'a' + 10; end
+  if c >= 'A' && c <= 'F'; return c - 'A' + 10; end
+  0
+
+io bench_hex_idiomatic (hx:HexState, z0) -> i64
+  n = 524288 + z0
+  inp = hx.hex_in
+  enc = hx.hex_enc
+  dec = hx.hex_dec
+
+  for i 0 n
+    b = ptr_read_u8 inp i
+    ptr_write_u8 enc (i << 1) (const_get HEX_ALPHA (b >> 4))
+    ptr_write_u8 enc ((i << 1) + 1) (const_get HEX_ALPHA (b & 15))
+  end
+  for i 0 n
+    hi = hex_val (ptr_read_u8 enc (i << 1))
+    lo = hex_val (ptr_read_u8 enc ((i << 1) + 1))
+    ptr_write_u8 dec i ((hi << 4) | lo)
+  end
+
+  esum = 0
+  exor = 0
+  enw = n >> 2
+  for k 0 enw
+    w = ptr_read_i64 enc (k << 3)
+    idx = k + 1
+    esum += w * idx
+    exor = exor ^ (w ^ idx)
+  end
+  dsum = 0
+  dxor = 0
+  nw = n >> 3
+  for k 0 nw
+    w = ptr_read_i64 dec (k << 3)
+    idx = k + 1
+    dsum += w * idx
+    dxor = dxor ^ (w ^ idx)
+  end
+  (esum ^ exor) ^ ((dsum ^ dxor) * 1000003)
+
+io bench_hex_optimized (hx:HexState, z0) -> i64
+  n = 524288 + z0
+  inp = hx.hex_in
+  enc = hx.hex_enc
+  dec = hx.hex_dec
+  elut = hx.enc_lut
+  dhi = hx.dec_hi
+  dlo = hx.dec_lo
+
+  i = 0
+  while i < n
+    w = ptr_read_i64 inp i
+    o0 = (ptr_read_i32 elut ((w & 255) << 2)) | ((ptr_read_i32 elut (((w >> 8) & 255) << 2)) << 16) | ((ptr_read_i32 elut (((w >> 16) & 255) << 2)) << 32) | ((ptr_read_i32 elut (((w >> 24) & 255) << 2)) << 48)
+    o1 = (ptr_read_i32 elut (((w >> 32) & 255) << 2)) | ((ptr_read_i32 elut (((w >> 40) & 255) << 2)) << 16) | ((ptr_read_i32 elut (((w >> 48) & 255) << 2)) << 32) | ((ptr_read_i32 elut (((w >> 56) & 255) << 2)) << 48)
+    ptr_write_i64 enc (i << 1) o0
+    ptr_write_i64 enc ((i << 1) + 8) o1
+    i += 8
+  end
+
+  i = 0
+  while i < n
+    e0 = ptr_read_i64 enc (i << 1)
+    e1 = ptr_read_i64 enc ((i << 1) + 8)
+    b0 = (ptr_read_u8 dhi (e0 & 255)) | (ptr_read_u8 dlo ((e0 >> 8) & 255))
+    b1 = (ptr_read_u8 dhi ((e0 >> 16) & 255)) | (ptr_read_u8 dlo ((e0 >> 24) & 255))
+    b2 = (ptr_read_u8 dhi ((e0 >> 32) & 255)) | (ptr_read_u8 dlo ((e0 >> 40) & 255))
+    b3 = (ptr_read_u8 dhi ((e0 >> 48) & 255)) | (ptr_read_u8 dlo ((e0 >> 56) & 255))
+    b4 = (ptr_read_u8 dhi (e1 & 255)) | (ptr_read_u8 dlo ((e1 >> 8) & 255))
+    b5 = (ptr_read_u8 dhi ((e1 >> 16) & 255)) | (ptr_read_u8 dlo ((e1 >> 24) & 255))
+    b6 = (ptr_read_u8 dhi ((e1 >> 32) & 255)) | (ptr_read_u8 dlo ((e1 >> 40) & 255))
+    b7 = (ptr_read_u8 dhi ((e1 >> 48) & 255)) | (ptr_read_u8 dlo ((e1 >> 56) & 255))
+    out_w = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
+    ptr_write_i64 dec i out_w
+    i += 8
+  end
+
+  esum = 0
+  exor = 0
+  enw = n >> 2
+  for k 0 enw
+    w = ptr_read_i64 enc (k << 3)
+    idx = k + 1
+    esum += w * idx
+    exor = exor ^ (w ^ idx)
+  end
+  dsum = 0
+  dxor = 0
+  nw = n >> 3
+  for k 0 nw
+    w = ptr_read_i64 dec (k << 3)
+    idx = k + 1
+    dsum += w * idx
+    dxor = dxor ^ (w ^ idx)
+  end
+  (esum ^ exor) ^ ((dsum ^ dxor) * 1000003)
+
+# ============================================================================
+# 3. Glob Wildcard Matching (4,096 file paths x 16 patterns)
+# ============================================================================
+
+struct GlobState
+  paths_buf: i64
+  path_off: i64
+  path_len: i64
+  pats_buf: i64
+  pat_off: i64
+  pat_len: i64
+  pat_pfx: i64
+  dp_row_a: i64
+  dp_row_b: i64
+end
+
+io append_cstr (buf, pos_in, s) -> i64
+  pos = pos_in
+  k = 0
+  while 1
+    c = ptr_read_u8 s k
+    if c == 0; break; end
+    ptr_write_u8 buf pos c
+    pos += 1
+    k += 1
+  end
+  pos
+
+io glob_root_str (i) -> i64
+  if i == 0; return "src"; end
+  if i == 1; return "lib"; end
+  if i == 2; return "pkg"; end
+  if i == 3; return "app"; end
+  if i == 4; return "bin"; end
+  if i == 5; return "opt"; end
+  if i == 6; return "var"; end
+  "usr"
+
+io glob_pkg_str (i) -> i64
+  if i == 0; return "compiler"; end
+  if i == 1; return "runtime"; end
+  if i == 2; return "network"; end
+  if i == 3; return "storage"; end
+  if i == 4; return "metrics"; end
+  if i == 5; return "planner"; end
+  if i == 6; return "encoder"; end
+  "service"
+
+io glob_sub_str (i) -> i64
+  if i == 0; return "internal"; end
+  if i == 1; return "frontend"; end
+  if i == 2; return "handlers"; end
+  if i == 3; return "adapters"; end
+  if i == 4; return "pipeline"; end
+  if i == 5; return "backends"; end
+  if i == 6; return "fixtures"; end
+  "protocol"
+
+io glob_tier_str (i) -> i64
+  if i == 0; return "v1"; end
+  if i == 1; return "v2"; end
+  if i == 2; return "test"; end
+  if i == 3; return "impl"; end
+  if i == 4; return "core"; end
+  if i == 5; return "fast"; end
+  if i == 6; return "safe"; end
+  "util"
+
+io glob_mod_str (i) -> i64
+  if i == 0; return "parser"; end
+  if i == 1; return "lexer"; end
+  if i == 2; return "router"; end
+  if i == 3; return "socket"; end
+  if i == 4; return "buffer"; end
+  if i == 5; return "stream"; end
+  if i == 6; return "cipher"; end
+  if i == 7; return "huffman"; end
+  if i == 8; return "matcher"; end
+  if i == 9; return "decoder"; end
+  if i == 10; return "planner"; end
+  if i == 11; return "scanner"; end
+  if i == 12; return "checker"; end
+  if i == 13; return "emitter"; end
+  if i == 14; return "builder"; end
+  "session"
+
+io glob_ext_str (i) -> i64
+  if i == 0; return "dew"; end
+  if i == 1; return "zig"; end
+  if i == 2; return "rs"; end
+  if i == 3; return "c"; end
+  if i == 4; return "h"; end
+  if i == 5; return "json"; end
+  if i == 6; return "toml"; end
+  "wasm"
+
+io glob_pat_str (i) -> i64
+  if i == 0; return "src/compiler/*/parser_*.dew"; end
+  if i == 1; return "lib/runtime/internal/v?/buffer_*_stream.rs"; end
+  if i == 2; return "*/network/*/*_0???_*.c"; end
+  if i == 3; return "pkg/*/handlers/core/*encoder*.json"; end
+  if i == 4; return "app/service/frontend/fast/router_????_*.zig"; end
+  if i == 5; return "*.wasm"; end
+  if i == 6; return "src/*/*/*/lexer_*_*.dew"; end
+  if i == 7; return "???/storage/adapters/*/socket_*_buffer.?"; end
+  if i == 8; return "opt/metrics/pipeline/safe/*_12*_*.toml"; end
+  if i == 9; return "*/*/*/*/*huffman*.*"; end
+  if i == 10; return "usr/planner/backends/util/matcher_????_checker.h"; end
+  if i == 11; return "var/encoder/fixtures/test/*decoder*_*.*"; end
+  if i == 12; return "*/compiler/frontend/*/*_??0?_*.dew"; end
+  if i == 13; return "lib/*/pipeline/*/*scanner*.rs"; end
+  if i == 14; return "bin/network/*/impl/*_*_*.c"; end
+  "*/*/*/*/*_00*_*.*"
+
+io init_glob (gs:GlobState) -> i64
+  state = 0x2545F4914F6CDD1D
+  pbuf = gs.paths_buf
+  pos = 0
+  for i 0 4096
+    state = splitmix64_step state
+    r1 = splitmix64_mix state
+    state = splitmix64_step state
+    r2 = splitmix64_mix state
+    ptr_write_i32 gs.path_off (i << 2) pos
+    pos = append_cstr pbuf pos (glob_root_str (r1 & 7))
+    ptr_write_u8 pbuf pos '/'; pos += 1
+    pos = append_cstr pbuf pos (glob_pkg_str ((r1 >> 3) & 7))
+    ptr_write_u8 pbuf pos '/'; pos += 1
+    pos = append_cstr pbuf pos (glob_sub_str ((r1 >> 6) & 7))
+    ptr_write_u8 pbuf pos '/'; pos += 1
+    pos = append_cstr pbuf pos (glob_tier_str ((r1 >> 9) & 7))
+    ptr_write_u8 pbuf pos '/'; pos += 1
+    pos = append_cstr pbuf pos (glob_mod_str ((r1 >> 12) & 15))
+    ptr_write_u8 pbuf pos '_'; pos += 1
+    id = u64_rem r2 10000
+    ptr_write_u8 pbuf pos ('0' + ((id / 1000) % 10)); pos += 1
+    ptr_write_u8 pbuf pos ('0' + ((id / 100) % 10)); pos += 1
+    ptr_write_u8 pbuf pos ('0' + ((id / 10) % 10)); pos += 1
+    ptr_write_u8 pbuf pos ('0' + (id % 10)); pos += 1
+    ptr_write_u8 pbuf pos '_'; pos += 1
+    pos = append_cstr pbuf pos (glob_mod_str ((r1 >> 16) & 15))
+    ptr_write_u8 pbuf pos '.'; pos += 1
+    pos = append_cstr pbuf pos (glob_ext_str ((r1 >> 20) & 7))
+    ptr_write_i32 gs.path_len (i << 2) (pos - (ptr_read_i32 gs.path_off (i << 2)))
+  end
+
+  patbuf = gs.pats_buf
+  ppos = 0
+  for p 0 16
+    ptr_write_i32 gs.pat_off (p << 2) ppos
+    ppos = append_cstr patbuf ppos (glob_pat_str p)
+    po = ptr_read_i32 gs.pat_off (p << 2)
+    plen = ppos - po
+    ptr_write_i32 gs.pat_len (p << 2) plen
+    pfx = 0
+    while pfx < plen
+      c = ptr_read_u8 patbuf (po + pfx)
+      if c == '*' || c == '?'; break; end
+      pfx += 1
+    end
+    ptr_write_i32 gs.pat_pfx (p << 2) pfx
+  end
+  0
+
+io glob_dp_match (s, slen, p, plen, row_a, row_b) -> i64
+  prev = row_a
+  curr = row_b
+  ptr_write_u8 prev 0 1
+  j = 1
+  while j <= plen
+    v = if (ptr_read_u8 p (j - 1)) == '*' then ptr_read_u8 prev (j - 1) else 0 end
+    ptr_write_u8 prev j v
+    j += 1
+  end
+  for i 0 slen
+    sc = ptr_read_u8 s i
+    ptr_write_u8 curr 0 0
+    j = 1
+    while j <= plen
+      pc = ptr_read_u8 p (j - 1)
+      if pc == '*'
+        ptr_write_u8 curr j ((ptr_read_u8 prev j) | (ptr_read_u8 curr (j - 1)))
+      elif pc == '?' || pc == sc
+        ptr_write_u8 curr j (ptr_read_u8 prev (j - 1))
+      else
+        ptr_write_u8 curr j 0
+      end
+      j += 1
+    end
+    tmp = prev
+    prev = curr
+    curr = tmp
+  end
+  if (ptr_read_u8 prev plen) != 0 then 1 else 0 end
+
+io glob_two_ptr_match (s, slen, p, plen, pfx_len) -> i64
+  if pfx_len > 0
+    if slen < pfx_len; return 0; end
+    if (ptr_read_u8 s 0) != (ptr_read_u8 p 0); return 0; end
+    k = 1
+    while k < pfx_len
+      if (ptr_read_u8 s k) != (ptr_read_u8 p k); return 0; end
+      k += 1
+    end
+  end
+  si = pfx_len
+  pi = pfx_len
+  star_p = -1
+  star_s = 0
+  while si < slen
+    if pi < plen
+      pc = ptr_read_u8 p pi
+      if pc == '?' || pc == (ptr_read_u8 s si)
+        si += 1
+        pi += 1
+        continue
+      elif pc == '*'
+        star_p = pi
+        star_s = si
+        pi += 1
+        continue
+      end
+    end
+    if star_p >= 0
+      pi = star_p + 1
+      star_s += 1
+      si = star_s
+    else
+      return 0
+    end
+  end
+  while pi < plen && (ptr_read_u8 p pi) == '*'
+    pi += 1
+  end
+  if pi == plen then 1 else 0 end
+
+io bench_glob_idiomatic (gs:GlobState, z0) -> i64
+  n_paths = 4096 + z0
+  pbuf = gs.paths_buf
+  poff = gs.path_off
+  plen_arr = gs.path_len
+  patbuf = gs.pats_buf
+  patoff = gs.pat_off
+  patlen = gs.pat_len
+  row_a = gs.dp_row_a
+  row_b = gs.dp_row_b
+  matched = 0
+  whash = 0
+  for i 0 n_paths
+    s = pbuf + (ptr_read_i32 poff (i << 2))
+    slen = ptr_read_i32 plen_arr (i << 2)
+    for p 0 16
+      pat = patbuf + (ptr_read_i32 patoff (p << 2))
+      pl = ptr_read_i32 patlen (p << 2)
+      if (glob_dp_match s slen pat pl row_a row_b) != 0
+        matched += 1
+        id = (i << 4) + p + 1
+        whash = (whash * 1315423911) ^ (id * 2654435761)
+      end
+    end
+  end
+  (matched << 32) ^ whash
+
+io bench_glob_optimized (gs:GlobState, z0) -> i64
+  n_paths = 4096 + z0
+  pbuf = gs.paths_buf
+  poff = gs.path_off
+  plen_arr = gs.path_len
+  patbuf = gs.pats_buf
+  patoff = gs.pat_off
+  patlen = gs.pat_len
+  patpfx = gs.pat_pfx
+  matched = 0
+  whash = 0
+  for i 0 n_paths
+    s = pbuf + (ptr_read_i32 poff (i << 2))
+    slen = ptr_read_i32 plen_arr (i << 2)
+    for p 0 16
+      pat = patbuf + (ptr_read_i32 patoff (p << 2))
+      pl = ptr_read_i32 patlen (p << 2)
+      pfx = ptr_read_i32 patpfx (p << 2)
+      if (glob_two_ptr_match s slen pat pl pfx) != 0
+        matched += 1
+        id = (i << 4) + p + 1
+        whash = (whash * 1315423911) ^ (id * 2654435761)
+      end
+    end
+  end
+  (matched << 32) ^ whash
+
+# ============================================================================
+# 4. IPv4 CIDR Longest-Prefix Match (2,048 routes /8../24, 100,000 lookups)
+# ============================================================================
+
+struct CidrState
+  route_ip: i64
+  route_len: i64
+  route_nh: i64
+  lookups: i64
+  trie_left: i64
+  trie_right: i64
+  trie_nh: i64
+  tbl16: i64
+  tbl24: i64
+end
+
+io init_ip_cidr (cs:CidrState) -> i64
+  state = 0x9E3779B97F4A7C15
+  rip = cs.route_ip
+  rlen = cs.route_len
+  rnh = cs.route_nh
+
+  for i 0 2048
+    state = splitmix64_step state
+    r = splitmix64_mix state
+    ip = 0
+    plen = 8
+    if i < 32
+      ip = ((i * 7 + 10) & 255) << 24
+      plen = 8
+    elif i < 288
+      oct0 = if (r & 3) < 3 then (((ptr_read_i32 rip (((r >> 2) & 31) << 2)) >> 24) & 255) else ((r >> 16) & 255) end
+      oct1 = (r >> 24) & 255
+      ip = (oct0 << 24) | (oct1 << 16)
+      plen = 12 + ((u64_shr r 8) % 5)
+    else
+      top16 = if (r & 3) < 3 then (((ptr_read_i32 rip ((32 + ((r >> 2) & 255)) << 2)) >> 16) & 0xFFFF) else ((r >> 16) & 0xFFFF) end
+      oct2 = (r >> 32) & 255
+      ip = (top16 << 16) | (oct2 << 8)
+      plen = 17 + ((r >> 40) & 7)
+    end
+    mask = (0xFFFFFFFF << (32 - plen)) & 0xFFFFFFFF
+    ptr_write_i32 rip (i << 2) (ip & mask)
+    ptr_write_i32 rlen (i << 2) plen
+    ptr_write_i32 rnh (i << 2) (((i * 37 + 1) & 0x7FFF) + 1)
+  end
+
+  lkp = cs.lookups
+  for i 0 100000
+    state = splitmix64_step state
+    r = splitmix64_mix state
+    bucket = r & 15
+    v = 0
+    if bucket < 12
+      idx = (r >> 4) & 2047
+      host_mask = (1 << (32 - (ptr_read_i32 rlen (idx << 2)))) - 1
+      v = ((ptr_read_i32 rip (idx << 2)) & 0xFFFFFFFF) | (((r >> 16) & 0xFFFFFFFF) & host_mask)
+    elif bucket < 14
+      base = (ptr_read_i32 rip (((r >> 4) & 31) << 2)) & 0xFFFFFFFF
+      v = base | ((r >> 16) & 0x00FFFFFF)
+    else
+      v = (r >> 32) & 0xFFFFFFFF
+    end
+    ptr_write_i32 lkp (i << 2) v
+  end
+
+  tl = cs.trie_left
+  tr = cs.trie_right
+  tnh = cs.trie_nh
+  ptr_write_i32 tl 0 0
+  ptr_write_i32 tr 0 0
+  ptr_write_i32 tnh 0 0
+  trie_count = 1
+  for i 0 2048
+    ip = (ptr_read_i32 rip (i << 2)) & 0xFFFFFFFF
+    plen = ptr_read_i32 rlen (i << 2)
+    cur = 0
+    for b 0 plen
+      bit = (ip >> (31 - b)) & 1
+      nxt = if bit == 0 then ptr_read_i32 tl (cur << 2) else ptr_read_i32 tr (cur << 2) end
+      if nxt == 0
+        nxt = trie_count
+        trie_count += 1
+        ptr_write_i32 tl (nxt << 2) 0
+        ptr_write_i32 tr (nxt << 2) 0
+        ptr_write_i32 tnh (nxt << 2) 0
+        if bit == 0
+          ptr_write_i32 tl (cur << 2) nxt
+        else
+          ptr_write_i32 tr (cur << 2) nxt
+        end
+      end
+      cur = nxt
+    end
+    ptr_write_i32 tnh (cur << 2) (ptr_read_i32 rnh (i << 2))
+  end
+
+  t16 = cs.tbl16
+  t24 = cs.tbl24
+  mem_set t16 0 (65536 * 4)
+  blk_count = 0
+  plen = 8
+  while plen <= 16
+    span = 1 << (16 - plen)
+    for i 0 2048
+      if (ptr_read_i32 rlen (i << 2)) != plen; continue; end
+      start = ((ptr_read_i32 rip (i << 2)) >> 16) & 0xFFFF
+      nh = ptr_read_i32 rnh (i << 2)
+      for k 0 span
+        ptr_write_i32 t16 ((start + k) << 2) nh
+      end
+    end
+    plen += 1
+  end
+  plen = 17
+  while plen <= 24
+    span = 1 << (24 - plen)
+    for i 0 2048
+      if (ptr_read_i32 rlen (i << 2)) != plen; continue; end
+      top16 = ((ptr_read_i32 rip (i << 2)) >> 16) & 0xFFFF
+      entry = ptr_read_i32 t16 (top16 << 2)
+      blk_idx = 0
+      if entry >= 0
+        blk_idx = blk_count
+        blk_count += 1
+        base = blk_idx << 8
+        for c 0 256
+          ptr_write_i32 t24 ((base + c) << 2) entry
+        end
+        ptr_write_i32 t16 (top16 << 2) (0x80000000 | blk_idx)
+      else
+        blk_idx = entry & 0x7FFFFFFF
+      end
+      base = blk_idx << 8
+      start = ((ptr_read_i32 rip (i << 2)) >> 8) & 255
+      nh = ptr_read_i32 rnh (i << 2)
+      for k 0 span
+        ptr_write_i32 t24 ((base + start + k) << 2) nh
+      end
+    end
+    plen += 1
+  end
+  0
+
+io bench_ip_cidr_idiomatic (cs:CidrState, z0) -> i64
+  n = 100000 + z0
+  lkp = cs.lookups
+  tl = cs.trie_left
+  tr = cs.trie_right
+  tnh = cs.trie_nh
+  sum = 0
+  wsum = 0
+  for i 0 n
+    ip = (ptr_read_i32 lkp (i << 2)) & 0xFFFFFFFF
+    cur = 0
+    best = 0
+    for step 0 32
+      bit = (ip >> (31 - step)) & 1
+      nxt = if bit == 0 then ptr_read_i32 tl (cur << 2) else ptr_read_i32 tr (cur << 2) end
+      if nxt == 0; break; end
+      cur = nxt
+      nh = ptr_read_i32 tnh (cur << 2)
+      if nh != 0; best = nh; end
+    end
+    sum += best
+    wsum += best * (i + 1)
+  end
+  wsum ^ (sum * 1000003)
+
+io bench_ip_cidr_optimized (cs:CidrState, z0) -> i64
+  n = 100000 + z0
+  lkp = cs.lookups
+  t16 = cs.tbl16
+  t24 = cs.tbl24
+  sum = 0
+  wsum = 0
+  i = 0
+  while i + 4 <= n
+    ip0 = ptr_read_i32 lkp (i << 2)
+    ip1 = ptr_read_i32 lkp ((i + 1) << 2)
+    ip2 = ptr_read_i32 lkp ((i + 2) << 2)
+    ip3 = ptr_read_i32 lkp ((i + 3) << 2)
+
+    e0 = ptr_read_i32 t16 (((ip0 >> 16) & 0xFFFF) << 2)
+    nh0 = if e0 < 0 then ptr_read_i32 t24 ((((e0 & 0x7FFFFFFF) << 8) | ((ip0 >> 8) & 255)) << 2) else e0 end
+
+    e1 = ptr_read_i32 t16 (((ip1 >> 16) & 0xFFFF) << 2)
+    nh1 = if e1 < 0 then ptr_read_i32 t24 ((((e1 & 0x7FFFFFFF) << 8) | ((ip1 >> 8) & 255)) << 2) else e1 end
+
+    e2 = ptr_read_i32 t16 (((ip2 >> 16) & 0xFFFF) << 2)
+    nh2 = if e2 < 0 then ptr_read_i32 t24 ((((e2 & 0x7FFFFFFF) << 8) | ((ip2 >> 8) & 255)) << 2) else e2 end
+
+    e3 = ptr_read_i32 t16 (((ip3 >> 16) & 0xFFFF) << 2)
+    nh3 = if e3 < 0 then ptr_read_i32 t24 ((((e3 & 0x7FFFFFFF) << 8) | ((ip3 >> 8) & 255)) << 2) else e3 end
+
+    sum += nh0 + nh1 + nh2 + nh3
+    wsum += nh0 * (i + 1) + nh1 * (i + 2) + nh2 * (i + 3) + nh3 * (i + 4)
+    i += 4
+  end
+  while i < n
+    ip = ptr_read_i32 lkp (i << 2)
+    e = ptr_read_i32 t16 (((ip >> 16) & 0xFFFF) << 2)
+    nh = if e < 0 then ptr_read_i32 t24 ((((e & 0x7FFFFFFF) << 8) | ((ip >> 8) & 255)) << 2) else e end
+    sum += nh
+    wsum += nh * (i + 1)
+    i += 1
+  end
+  wsum ^ (sum * 1000003)
+
+io main ()
+  z0 = arg_count
+
+  hs = alloc HuffState
+  hs.huff_in = buf_alloc 131072
+  hs.enc_bytes = buf_alloc (20512 * 8)
+  hs.enc_words = buf_alloc (20512 * 8)
+  hs.huff_dec = buf_alloc 131072
+  hs.huff_len = buf_alloc (64 * 4)
+  hs.rev_code = buf_alloc (64 * 4)
+  hs.huff_lut = buf_alloc (1024 * 4)
+  hs.huff_left = buf_alloc (256 * 4)
+  hs.huff_right = buf_alloc (256 * 4)
+  hs.huff_sym = buf_alloc (256 * 4)
+  init_huffman hs
+
+  hx = alloc HexState
+  hx.hex_in = buf_alloc 524288
+  hx.hex_enc = buf_alloc 1048576
+  hx.hex_dec = buf_alloc 524288
+  hx.enc_lut = buf_alloc (256 * 4)
+  hx.dec_hi = buf_alloc 256
+  hx.dec_lo = buf_alloc 256
+  init_hex hx
+
+  gs = alloc GlobState
+  gs.paths_buf = buf_alloc (4096 * 80)
+  gs.path_off = buf_alloc (4096 * 4)
+  gs.path_len = buf_alloc (4096 * 4)
+  gs.pats_buf = buf_alloc 1024
+  gs.pat_off = buf_alloc (16 * 4)
+  gs.pat_len = buf_alloc (16 * 4)
+  gs.pat_pfx = buf_alloc (16 * 4)
+  gs.dp_row_a = buf_alloc 64
+  gs.dp_row_b = buf_alloc 64
+  init_glob gs
+
+  cs = alloc CidrState
+  cs.route_ip = buf_alloc (2048 * 4)
+  cs.route_len = buf_alloc (2048 * 4)
+  cs.route_nh = buf_alloc (2048 * 4)
+  cs.lookups = buf_alloc (100000 * 4)
+  cs.trie_left = buf_alloc (50000 * 4)
+  cs.trie_right = buf_alloc (50000 * 4)
+  cs.trie_nh = buf_alloc (50000 * 4)
+  cs.tbl16 = buf_alloc (65536 * 4)
+  cs.tbl24 = buf_alloc (2048 * 256 * 4)
+  init_ip_cidr cs
+
+  samples = vec_new 16
+
+  # 1a. huffman_codec idiomatic
+  t0 = clock_ns
+  chk = bench_huffman_idiomatic hs z0
+  dt = clock_ns - t0
+  batch = bench_calibrate dt 15000000
+  for w 0 2
+    chk = bench_huffman_idiomatic hs z0
+  end
+  vec_clear samples
+  for s 0 15
+    st = clock_ns
+    acc = 0
+    for bi 0 batch
+      acc = bench_huffman_idiomatic hs z0
+    end
+    el = clock_ns - st
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "huffman_codec" "idiomatic" chk batch samples
+
+  # 1b. huffman_codec optimized
+  t0 = clock_ns
+  chk = bench_huffman_optimized hs z0
+  dt = clock_ns - t0
+  batch = bench_calibrate dt 15000000
+  for w 0 2
+    chk = bench_huffman_optimized hs z0
+  end
+  vec_clear samples
+  for s 0 15
+    st = clock_ns
+    acc = 0
+    for bi 0 batch
+      acc = bench_huffman_optimized hs z0
+    end
+    el = clock_ns - st
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "huffman_codec" "optimized" chk batch samples
+
+  # 2a. hex_codec idiomatic
+  t0 = clock_ns
+  chk = bench_hex_idiomatic hx z0
+  dt = clock_ns - t0
+  batch = bench_calibrate dt 15000000
+  for w 0 2
+    chk = bench_hex_idiomatic hx z0
+  end
+  vec_clear samples
+  for s 0 15
+    st = clock_ns
+    acc = 0
+    for bi 0 batch
+      acc = bench_hex_idiomatic hx z0
+    end
+    el = clock_ns - st
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "hex_codec" "idiomatic" chk batch samples
+
+  # 2b. hex_codec optimized
+  t0 = clock_ns
+  chk = bench_hex_optimized hx z0
+  dt = clock_ns - t0
+  batch = bench_calibrate dt 15000000
+  for w 0 2
+    chk = bench_hex_optimized hx z0
+  end
+  vec_clear samples
+  for s 0 15
+    st = clock_ns
+    acc = 0
+    for bi 0 batch
+      acc = bench_hex_optimized hx z0
+    end
+    el = clock_ns - st
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "hex_codec" "optimized" chk batch samples
+
+  # 3a. glob_match idiomatic
+  t0 = clock_ns
+  chk = bench_glob_idiomatic gs z0
+  dt = clock_ns - t0
+  batch = bench_calibrate dt 15000000
+  for w 0 2
+    chk = bench_glob_idiomatic gs z0
+  end
+  vec_clear samples
+  for s 0 15
+    st = clock_ns
+    acc = 0
+    for bi 0 batch
+      acc = bench_glob_idiomatic gs z0
+    end
+    el = clock_ns - st
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "glob_match" "idiomatic" chk batch samples
+
+  # 3b. glob_match optimized
+  t0 = clock_ns
+  chk = bench_glob_optimized gs z0
+  dt = clock_ns - t0
+  batch = bench_calibrate dt 15000000
+  for w 0 2
+    chk = bench_glob_optimized gs z0
+  end
+  vec_clear samples
+  for s 0 15
+    st = clock_ns
+    acc = 0
+    for bi 0 batch
+      acc = bench_glob_optimized gs z0
+    end
+    el = clock_ns - st
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "glob_match" "optimized" chk batch samples
+
+  # 4a. ip_cidr_match idiomatic
+  t0 = clock_ns
+  chk = bench_ip_cidr_idiomatic cs z0
+  dt = clock_ns - t0
+  batch = bench_calibrate dt 15000000
+  for w 0 2
+    chk = bench_ip_cidr_idiomatic cs z0
+  end
+  vec_clear samples
+  for s 0 15
+    st = clock_ns
+    acc = 0
+    for bi 0 batch
+      acc = bench_ip_cidr_idiomatic cs z0
+    end
+    el = clock_ns - st
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "ip_cidr_match" "idiomatic" chk batch samples
+
+  # 4b. ip_cidr_match optimized
+  t0 = clock_ns
+  chk = bench_ip_cidr_optimized cs z0
+  dt = clock_ns - t0
+  batch = bench_calibrate dt 15000000
+  for w 0 2
+    chk = bench_ip_cidr_optimized cs z0
+  end
+  vec_clear samples
+  for s 0 15
+    st = clock_ns
+    acc = 0
+    for bi 0 batch
+      acc = bench_ip_cidr_optimized cs z0
+    end
+    el = clock_ns - st
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "ip_cidr_match" "optimized" chk batch samples
+
+  0

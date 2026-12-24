@@ -141,7 +141,128 @@ fn bench_sieve_optimized() -> u64 {
     sum
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn bench_sieve_optimized() -> u64 {
+    use std::arch::aarch64::*;
+    let n = black_box(SIEVE_N);
+    let limit = (n as f64).sqrt() as usize + 1;
+    let mut small = [false; 1024];
+    let mut primes = [0usize; 256];
+    let mut nprimes = 0usize;
+    let mut p = 3;
+    while p <= limit {
+        if !small[p] {
+            if p > 7 {
+                primes[nprimes] = p;
+                nprimes += 1;
+            }
+            let mut m = p * p;
+            while m <= limit {
+                small[m] = true;
+                m += 2 * p;
+            }
+        }
+        p += 2;
+    }
+    let mut wheel = [0u8; 105 + 32];
+    let mut i = 0usize;
+    while i < 105 { wheel[i] = 1; i += 3; }
+    i = 1;
+    while i < 105 { wheel[i] = 1; i += 5; }
+    i = 2;
+    while i < 105 { wheel[i] = 1; i += 7; }
+    wheel.copy_within(0..32, 105);
+
+    const SEG_BYTES: usize = 32_736;
+    let mut seg = [0u8; 32_768];
+    let mut sum = 17u64; // 2 + 3 + 5 + 7
+    let max_odd_idx = (n - 1) >> 1;
+    let mut wpos = 0usize;
+
+    unsafe {
+        let vzero = vdupq_n_u8(0);
+        let bit_mask_arr: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let bit_mask = vld1q_u8(bit_mask_arr.as_ptr());
+        let mut low = 1usize;
+        while low <= max_odd_idx {
+            let high = (low + SEG_BYTES - 1).min(max_odd_idx);
+            let seg_len = high - low + 1;
+            let fill_len = (seg_len + 31) & !31;
+            let mut wp = wpos;
+            let mut off = 0usize;
+            while off < fill_len {
+                let v0 = vld1q_u8(wheel.as_ptr().add(wp));
+                let v1 = vld1q_u8(wheel.as_ptr().add(wp + 16));
+                vst1q_u8(seg.as_mut_ptr().add(off), v0);
+                vst1q_u8(seg.as_mut_ptr().add(off + 16), v1);
+                wp += 32;
+                if wp >= 105 { wp -= 105; }
+                off += 32;
+            }
+            wpos = (wpos + seg_len) % 105;
+
+            let seg_val_lo = (low << 1) + 1;
+            let seg_val_hi = (high << 1) + 1;
+            let seg_ptr = seg.as_mut_ptr();
+            for pi in 0..nprimes {
+                let pr = *primes.get_unchecked(pi);
+                let mut start = pr * pr;
+                if start > seg_val_hi { break; }
+                if start < seg_val_lo {
+                    let rem = seg_val_lo % pr;
+                    start = if rem == 0 { seg_val_lo } else { seg_val_lo + (pr - rem) };
+                    if (start & 1) == 0 { start += pr; }
+                }
+                let mut idx = (start - seg_val_lo) >> 1;
+                let pr2 = pr << 1;
+                let pr3 = pr2 + pr;
+                let pr4 = pr << 2;
+                while idx + pr3 < seg_len {
+                    *seg_ptr.add(idx) = 1;
+                    *seg_ptr.add(idx + pr) = 1;
+                    *seg_ptr.add(idx + pr2) = 1;
+                    *seg_ptr.add(idx + pr3) = 1;
+                    idx += pr4;
+                }
+                while idx < seg_len {
+                    *seg_ptr.add(idx) = 1;
+                    idx += pr;
+                }
+            }
+
+            let full = seg_len & !31;
+            let mut si = 0usize;
+            while si < full {
+                let eq0 = vceqq_u8(vld1q_u8(seg_ptr.add(si)), vzero);
+                let eq1 = vceqq_u8(vld1q_u8(seg_ptr.add(si + 16)), vzero);
+                let t0 = vandq_u8(eq0, bit_mask);
+                let t1 = vandq_u8(eq1, bit_mask);
+                let p0 = vpaddq_u8(t0, t1);
+                let p1 = vpaddq_u8(p0, p0);
+                let p2 = vpaddq_u8(p1, p1);
+                let mut m = vgetq_lane_u32(vreinterpretq_u32_u8(p2), 0);
+                if m != 0 {
+                    let base_val = (seg_val_lo + (si << 1)) as u64;
+                    while m != 0 {
+                        sum += base_val + ((m.trailing_zeros() as u64) << 1);
+                        m &= m - 1;
+                    }
+                }
+                si += 32;
+            }
+            while si < seg_len {
+                if *seg_ptr.add(si) == 0 {
+                    sum += (seg_val_lo + (si << 1)) as u64;
+                }
+                si += 1;
+            }
+            low += SEG_BYTES;
+        }
+    }
+    sum
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn bench_sieve_optimized() -> u64 {
     bench_sieve_idiomatic()
 }
@@ -385,7 +506,95 @@ fn bench_chacha20_optimized() -> u64 {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn bench_chacha20_optimized() -> u64 {
+    use std::arch::aarch64::*;
+    let blocks = black_box(CHACHA_BLOCKS);
+    let base: [u32; 16] = [
+        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+        0x03020100, 0x07060504, 0x0b0a0908, 0x0f0e0d0c,
+        0x13121110, 0x17161514, 0x1b1a1918, 0x1f1e1d1c,
+        0, 0x09000000, 0x4a000000, 0x00000000,
+    ];
+
+    macro_rules! rotl16 {
+        ($x:expr) => {
+            vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32($x)))
+        };
+    }
+    macro_rules! rotl {
+        ($x:expr, $n:expr) => {{
+            let _v = $x;
+            vsriq_n_u32::<{ 32 - $n }>(vshlq_n_u32::<$n>(_v), _v)
+        }};
+    }
+    macro_rules! qr {
+        ($a:expr, $b:expr, $c:expr, $d:expr) => {
+            $a = vaddq_u32($a, $b); $d = rotl16!(veorq_u32($d, $a));
+            $c = vaddq_u32($c, $d); $b = rotl!(veorq_u32($b, $c), 12);
+            $a = vaddq_u32($a, $b); $d = rotl!(veorq_u32($d, $a), 8);
+            $c = vaddq_u32($c, $d); $b = rotl!(veorq_u32($b, $c), 7);
+        };
+    }
+
+    unsafe {
+        let voff = vld1q_u32([0u32, 1, 2, 3].as_ptr());
+        let mut acc_lo = vdupq_n_u32(0);
+        let mut acc_hi = vdupq_n_u32(0);
+        let s0 = vdupq_n_u32(base[0]); let s1 = vdupq_n_u32(base[1]);
+        let s2 = vdupq_n_u32(base[2]); let s3 = vdupq_n_u32(base[3]);
+        let s4 = vdupq_n_u32(base[4]); let s5 = vdupq_n_u32(base[5]);
+        let s6 = vdupq_n_u32(base[6]); let s7 = vdupq_n_u32(base[7]);
+        let s8 = vdupq_n_u32(base[8]); let s9 = vdupq_n_u32(base[9]);
+        let s10 = vdupq_n_u32(base[10]); let s11 = vdupq_n_u32(base[11]);
+        let s13 = vdupq_n_u32(base[13]); let s14 = vdupq_n_u32(base[14]);
+        let s15 = vdupq_n_u32(base[15]);
+
+        for blk in (0..blocks).step_by(4) {
+            let s12 = vaddq_u32(vdupq_n_u32(blk), voff);
+            let (mut x0, mut x1, mut x2, mut x3) = (s0, s1, s2, s3);
+            let (mut x4, mut x5, mut x6, mut x7) = (s4, s5, s6, s7);
+            let (mut x8, mut x9, mut x10, mut x11) = (s8, s9, s10, s11);
+            let (mut x12, mut x13, mut x14, mut x15) = (s12, s13, s14, s15);
+            for _ in 0..10 {
+                qr!(x0, x4, x8, x12);  qr!(x1, x5, x9, x13);
+                qr!(x2, x6, x10, x14); qr!(x3, x7, x11, x15);
+                qr!(x0, x5, x10, x15); qr!(x1, x6, x11, x12);
+                qr!(x2, x7, x8, x13);  qr!(x3, x4, x9, x14);
+            }
+            x0 = vaddq_u32(x0, s0); x1 = vaddq_u32(x1, s1);
+            x2 = vaddq_u32(x2, s2); x3 = vaddq_u32(x3, s3);
+            x4 = vaddq_u32(x4, s4); x5 = vaddq_u32(x5, s5);
+            x6 = vaddq_u32(x6, s6); x7 = vaddq_u32(x7, s7);
+            x8 = vaddq_u32(x8, s8); x9 = vaddq_u32(x9, s9);
+            x10 = vaddq_u32(x10, s10); x11 = vaddq_u32(x11, s11);
+            x12 = vaddq_u32(x12, s12); x13 = vaddq_u32(x13, s13);
+            x14 = vaddq_u32(x14, s14); x15 = vaddq_u32(x15, s15);
+
+            let ev = veorq_u32(
+                veorq_u32(veorq_u32(x0, x2), veorq_u32(x4, x6)),
+                veorq_u32(veorq_u32(x8, x10), veorq_u32(x12, x14)),
+            );
+            let od = veorq_u32(
+                veorq_u32(veorq_u32(x1, x3), veorq_u32(x5, x7)),
+                veorq_u32(veorq_u32(x9, x11), veorq_u32(x13, x15)),
+            );
+            acc_lo = veorq_u32(acc_lo, ev);
+            acc_hi = veorq_u32(acc_hi, od);
+        }
+        let fl = vgetq_lane_u32(acc_lo, 0)
+            ^ vgetq_lane_u32(acc_lo, 1)
+            ^ vgetq_lane_u32(acc_lo, 2)
+            ^ vgetq_lane_u32(acc_lo, 3);
+        let fh = vgetq_lane_u32(acc_hi, 0)
+            ^ vgetq_lane_u32(acc_hi, 1)
+            ^ vgetq_lane_u32(acc_hi, 2)
+            ^ vgetq_lane_u32(acc_hi, 3);
+        (fl as u64) | ((fh as u64) << 32)
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn bench_chacha20_optimized() -> u64 {
     bench_chacha20_idiomatic()
 }
@@ -525,7 +734,84 @@ fn bench_fft_optimized(re: &mut [f64], im: &mut [f64], tw_r: &[f64], tw_i: &[f64
     (acc * 100.0).round() as u64
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn bench_fft_optimized(re: &mut [f64], im: &mut [f64], tw_r: &[f64], tw_i: &[f64]) -> u64 {
+    use std::arch::aarch64::*;
+    let n = black_box(FFT_N);
+    fft_fill_input(re, im);
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while (j & bit) != 0 { j ^= bit; bit >>= 1; }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    for i in (0..n).step_by(4) {
+        let (r0, i0) = (re[i], im[i]);
+        let (r1, i1) = (re[i + 1], im[i + 1]);
+        let (r2, i2) = (re[i + 2], im[i + 2]);
+        let (r3, i3) = (re[i + 3], im[i + 3]);
+        let (a0r, a0i) = (r0 + r1, i0 + i1);
+        let (a1r, a1i) = (r0 - r1, i0 - i1);
+        let (a2r, a2i) = (r2 + r3, i2 + i3);
+        let (a3r, a3i) = (r2 - r3, i2 - i3);
+        re[i] = a0r + a2r; im[i] = a0i + a2i;
+        re[i + 2] = a0r - a2r; im[i + 2] = a0i - a2i;
+        re[i + 1] = a1r + a3i; im[i + 1] = a1i - a3r;
+        re[i + 3] = a1r - a3i; im[i + 3] = a1i + a3r;
+    }
+    unsafe {
+        let mut len = 8;
+        while len <= n {
+            let half = len >> 1;
+            let twr = tw_r.as_ptr().add(half);
+            let twi = tw_i.as_ptr().add(half);
+            let rep = re.as_mut_ptr();
+            let imp = im.as_mut_ptr();
+            for i in (0..n).step_by(len) {
+                for k in (0..half).step_by(4) {
+                    let wr0 = vld1q_f64(twr.add(k));
+                    let wi0 = vld1q_f64(twi.add(k));
+                    let wr1 = vld1q_f64(twr.add(k + 2));
+                    let wi1 = vld1q_f64(twi.add(k + 2));
+                    let ur0 = vld1q_f64(rep.add(i + k));
+                    let ui0 = vld1q_f64(imp.add(i + k));
+                    let vr0 = vld1q_f64(rep.add(i + k + half));
+                    let vi0 = vld1q_f64(imp.add(i + k + half));
+                    let ur1 = vld1q_f64(rep.add(i + k + 2));
+                    let ui1 = vld1q_f64(imp.add(i + k + 2));
+                    let vr1 = vld1q_f64(rep.add(i + k + half + 2));
+                    let vi1 = vld1q_f64(imp.add(i + k + half + 2));
+                    let tr0 = vfmsq_f64(vmulq_f64(vr0, wr0), vi0, wi0);
+                    let ti0 = vfmaq_f64(vmulq_f64(vi0, wr0), vr0, wi0);
+                    let tr1 = vfmsq_f64(vmulq_f64(vr1, wr1), vi1, wi1);
+                    let ti1 = vfmaq_f64(vmulq_f64(vi1, wr1), vr1, wi1);
+                    vst1q_f64(rep.add(i + k), vaddq_f64(ur0, tr0));
+                    vst1q_f64(imp.add(i + k), vaddq_f64(ui0, ti0));
+                    vst1q_f64(rep.add(i + k + half), vsubq_f64(ur0, tr0));
+                    vst1q_f64(imp.add(i + k + half), vsubq_f64(ui0, ti0));
+                    vst1q_f64(rep.add(i + k + 2), vaddq_f64(ur1, tr1));
+                    vst1q_f64(imp.add(i + k + 2), vaddq_f64(ui1, ti1));
+                    vst1q_f64(rep.add(i + k + half + 2), vsubq_f64(ur1, tr1));
+                    vst1q_f64(imp.add(i + k + half + 2), vsubq_f64(ui1, ti1));
+                }
+            }
+            len <<= 1;
+        }
+        let mut acc0 = vdupq_n_f64(0.0);
+        let mut acc1 = vdupq_n_f64(0.0);
+        for i in (0..n).step_by(4) {
+            acc0 = vaddq_f64(acc0, vaddq_f64(vabsq_f64(vld1q_f64(re.as_ptr().add(i))), vabsq_f64(vld1q_f64(im.as_ptr().add(i)))));
+            acc1 = vaddq_f64(acc1, vaddq_f64(vabsq_f64(vld1q_f64(re.as_ptr().add(i + 2))), vabsq_f64(vld1q_f64(im.as_ptr().add(i + 2)))));
+        }
+        (vaddvq_f64(vaddq_f64(acc0, acc1)) * 100.0).round() as u64
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn bench_fft_optimized(re: &mut [f64], im: &mut [f64], _tw_r: &[f64], _tw_i: &[f64]) -> u64 {
     bench_fft_idiomatic(re, im)
 }

@@ -1,0 +1,1867 @@
+// dwsort — Fast, 100% faithful C-locale line sorter CLI tool written in pure Dew.
+//
+// Supported flags:
+//   -n, --numeric-sort     Compare according to string numerical value
+//   -r, --reverse          Reverse the result of comparisons
+//   -u, --unique           Output only the first of an equal run
+//   -f, --ignore-case      Fold lower case to upper case characters
+//   -s, --stable           Stabilize sort by disabling last-resort comparison
+//   -o, --output=FILE      Write result to FILE instead of standard output
+//       --parallel=N       Accept and validate parallelism level N
+//       --                 End of options
+//       --help / --version Display usage or version
+
+extern "rt" {
+    fn dw_find_byte(buf: &Array<U8>, start: U32, end: U32, needle: U32) -> U32 = "ds_bytes_find_byte"
+    fn dw_bytes_equal(a: &Array<U8>, a_off: U32, b: &Array<U8>, b_off: U32, len: U32) -> Bool = "ds_bytes_equal"
+    fn dw_bytes_compare(a: &Array<U8>, a_off: U32, a_cnt: U32, b: &Array<U8>, b_off: U32, b_cnt: U32) -> I32 = "ds_bytes_compare"
+    fn dw_bytes_append_slice(dst: &Array<U8>, src: &Array<U8>, start: U32, end: U32) -> U32 = "ds_bytes_append_slice"
+}
+
+const NOT_FOUND: U32 = 4294967295u32
+const IO_BUF_CAP: U32 = 1048576u32
+const OUT_FLUSH_THRESH: U32 = 65536u32
+const MAX_READ_BYTES: U32 = 2147483647u32
+
+const FLAG_REV: U32 = 1u32
+const FLAG_FOLD: U32 = 2u32
+const FLAG_STABLE: U32 = 4u32
+
+struct SortOpts {
+    mut numeric: Bool
+    mut reverse: Bool
+    mut unique: Bool
+    mut fold_case: Bool
+    mut stable: Bool
+    mut parallel: U32
+    mut has_output: Bool
+    mut show_help: Bool
+    mut show_version: Bool
+}
+
+struct RadixRun {
+    mut lo: U32
+    mut m: U32
+    mut skip: U32
+    mut key_bytes: U32
+    mut key_mask: U64
+    mut idx_mask: U64
+    mut flags: U32
+}
+
+struct RadixWork {
+    ranges: Array<U64>
+    depths: Array<U32>
+}
+
+// ============================================================================
+// Small scalar & byte utilities
+// ============================================================================
+
+local fn fold_upper(b: U8) -> U8 {
+    if b >= b'a' && b <= b'z' { b - 32u8 } else { b }
+}
+
+local fn is_c_blank(b: U8) -> Bool {
+    b == b' ' || b == b'\t'
+}
+
+local fn is_ascii_digit(b: U8) -> Bool {
+    b >= b'0' && b <= b'9'
+}
+
+local fn parse_pos_u32(buf: &Array<U8>, start: U32, end: U32) -> U32 {
+    if start >= end { return 0u32; }
+    var val = 0u64;
+    var i = start;
+    while i < end {
+        let b = buf[i];
+        if b < b'0' || b > b'9' { return 0u32; }
+        val = val * 10u64 + u64_from_u32(u32_from_u8(b - b'0'));
+        if val > 4294967295u64 { return 0u32; }
+        i = i + 1u32;
+    }
+    if val == 0u64 { return 0u32; }
+    u32_low(val)
+}
+
+local fn make_flags(opts: &SortOpts) -> U32 {
+    var f = 0u32;
+    if opts.reverse { f = f | FLAG_REV; }
+    if opts.fold_case { f = f | FLAG_FOLD; }
+    if opts.unique || opts.stable { f = f | FLAG_STABLE; }
+    f
+}
+
+// ============================================================================
+// Argument parsing
+// ============================================================================
+
+local fn push_file_arg(file_paths: &Array<U8>, file_spans: &Array<U64>, arg: &Array<U8>) -> Unit {
+    let st = file_paths.length;
+    let _ = bytes_append_buf(file_paths, arg);
+    file_spans.push(u32_pair(st, arg.length));
+}
+
+local fn err_msg(msg: String) -> I32 {
+    let _ = write_err("dwsort: ");
+    let _ = write_err_ln(msg);
+    2
+}
+
+local fn err_opt(msg: String, arg: &Array<U8>) -> I32 {
+    let _ = write_err("dwsort: ");
+    let _ = write_err(msg);
+    let _ = write_err_ln_bytes(arg);
+    2
+}
+
+// Returns: 0 = ok, 1 = ok & consumed next arg for -o, 2 = error
+local fn parse_short_cluster(
+    opts: &SortOpts,
+    out_path: &Array<U8>,
+    arg: &Array<U8>,
+    next_idx: U32,
+    argc: U32
+) -> I32 {
+    let alen = arg.length;
+    var j = 1u32;
+    while j < alen {
+        let ch = arg[j];
+        if ch == b'n' {
+            opts.numeric = true;
+        } else if ch == b'r' {
+            opts.reverse = true;
+        } else if ch == b'u' {
+            opts.unique = true;
+        } else if ch == b'f' {
+            opts.fold_case = true;
+        } else if ch == b's' {
+            opts.stable = true;
+        } else if ch == b'o' {
+            bytes_buf_clear(out_path);
+            if j + 1u32 < alen {
+                let _ = bytes_slice_append(out_path, arg, j + 1u32, alen);
+                opts.has_output = true;
+                return 0;
+            }
+            if next_idx >= argc { return err_msg("option '-o' requires an argument"); }
+            let _ = args_get(next_idx, out_path);
+            if out_path.length == 0u32 { return err_msg("empty output file path"); }
+            opts.has_output = true;
+            return 1;
+        } else {
+            return err_opt("invalid option ", arg);
+        }
+        j = j + 1u32;
+    }
+    0
+}
+
+local fn parse_cli(
+    opts: &SortOpts,
+    out_path: &Array<U8>,
+    file_paths: &Array<U8>,
+    file_spans: &Array<U64>
+) -> I32 {
+    let argc = args_count();
+    let arg: Array<U8> = [];
+    var end_of_opts = false;
+    var i = 1u32;
+    while i < argc {
+        bytes_buf_clear(&arg);
+        if !args_get(i, &arg) { break; }
+        if end_of_opts || arg.length <= 1u32 || arg[0u32] != b'-' {
+            push_file_arg(file_paths, file_spans, &arg);
+            i = i + 1u32;
+            continue;
+        }
+        if args_buf_eq_str(&arg, "--") {
+            end_of_opts = true;
+            i = i + 1u32;
+            continue;
+        }
+        if arg[1u32] == b'-' {
+            if args_buf_eq_str(&arg, "--numeric-sort") {
+                opts.numeric = true;
+            } else if args_buf_eq_str(&arg, "--reverse") {
+                opts.reverse = true;
+            } else if args_buf_eq_str(&arg, "--unique") {
+                opts.unique = true;
+            } else if args_buf_eq_str(&arg, "--ignore-case") {
+                opts.fold_case = true;
+            } else if args_buf_eq_str(&arg, "--stable") {
+                opts.stable = true;
+            } else if args_buf_eq_str(&arg, "--help") {
+                opts.show_help = true;
+            } else if args_buf_eq_str(&arg, "--version") {
+                opts.show_version = true;
+            } else if args_buf_starts_with(&arg, "--parallel=") {
+                let p = parse_pos_u32(&arg, 11u32, arg.length);
+                if p == 0u32 { return err_opt("invalid number of parallel threads: ", &arg); }
+                opts.parallel = p;
+            } else if args_buf_eq_str(&arg, "--parallel") {
+                i = i + 1u32;
+                if i >= argc { return err_msg("option '--parallel' requires an argument"); }
+                bytes_buf_clear(&arg);
+                let _ = args_get(i, &arg);
+                let p = parse_pos_u32(&arg, 0u32, arg.length);
+                if p == 0u32 { return err_opt("invalid number of parallel threads: ", &arg); }
+                opts.parallel = p;
+            } else if args_buf_starts_with(&arg, "--output=") {
+                bytes_buf_clear(out_path);
+                let _ = bytes_slice_append(out_path, &arg, 9u32, arg.length);
+                if out_path.length == 0u32 { return err_msg("empty output file path"); }
+                opts.has_output = true;
+            } else if args_buf_eq_str(&arg, "--output") {
+                i = i + 1u32;
+                if i >= argc { return err_msg("option '--output' requires an argument"); }
+                bytes_buf_clear(out_path);
+                let _ = args_get(i, out_path);
+                if out_path.length == 0u32 { return err_msg("empty output file path"); }
+                opts.has_output = true;
+            } else {
+                return err_opt("unrecognized option ", &arg);
+            }
+            i = i + 1u32;
+            continue;
+        }
+        let sr = parse_short_cluster(opts, out_path, &arg, i + 1u32, argc);
+        if sr == 2 { return 2; }
+        i = i + 1u32 + (if sr == 1 { 1u32 } else { 0u32 });
+    }
+    0
+}
+
+// ============================================================================
+// Input loading (single flat Array<U8> buffer, every line '\n'-terminated)
+// ============================================================================
+
+local fn read_all_inputs(file_paths: &Array<U8>, file_spans: &Array<U64>, data: &Array<U8>) -> I32 {
+    let nfiles = file_spans.length;
+    if nfiles == 0u32 {
+        let r = Reader::stdin_with_cap(IO_BUF_CAP);
+        match r.read_all(data, MAX_READ_BYTES) {
+            Err(_) => { return err_msg("failed reading stdin"); }
+            Ok(_) => {}
+        }
+        if data.length > 0u32 && data[data.length - 1u32] != b'\n' {
+            data.push(b'\n');
+        }
+        return 0;
+    }
+    let path: Array<U8> = [];
+    var fidx = 0u32;
+    while fidx < nfiles {
+        bytes_buf_clear(&path);
+        let sp = file_spans[fidx];
+        let st = u32_low(sp);
+        let ln = u32_high(sp);
+        let _ = bytes_slice_append(&path, file_paths, st, st + ln);
+        let prev_len = data.length;
+        if path.length == 1u32 && path[0u32] == b'-' {
+            let r = Reader::stdin_with_cap(IO_BUF_CAP);
+            let limit = MAX_READ_BYTES - data.length;
+            match r.read_all(data, limit) {
+                Err(_) => { return err_msg("failed reading stdin"); }
+                Ok(_) => {}
+            }
+        } else {
+            let file = match fs_open_read_bytes(&path) {
+                Ok(f) => f
+                Err(_) => { return err_opt("cannot open: ", &path); }
+            };
+            match file_stat(file) {
+                Ok(st_info) => {
+                    if st_info.size > 0u64 && st_info.size < 2000000000u64 {
+                        let need = data.length + u32_low(st_info.size) + 64u32;
+                        let _ = bytes_buf_reserve(data, need);
+                    }
+                }
+                Err(_) => {}
+            }
+            let r = file_reader_with_cap(file, IO_BUF_CAP);
+            let limit = MAX_READ_BYTES - data.length;
+            let res = r.read_all(data, limit);
+            let _ = file_close(file);
+            match res {
+                Err(_) => { return err_opt("read failed: ", &path); }
+                Ok(_) => {}
+            }
+        }
+        if data.length > prev_len && data[data.length - 1u32] != b'\n' {
+            data.push(b'\n');
+        }
+        fidx = fidx + 1u32;
+    }
+    0
+}
+
+// ============================================================================
+// Output writer helpers
+// ============================================================================
+
+local fn flush_out_buf(w: &Writer, out_buf: &Array<U8>) -> I32 {
+    if out_buf.length == 0u32 { return 0; }
+    match w.write_all(out_buf) {
+        Err(_) => { return err_msg("write failed"); }
+        Ok(_) => {}
+    }
+    bytes_buf_clear(out_buf);
+    0
+}
+
+local fn write_slice_rc(w: &Writer, data: &Array<U8>, start: U32, len: U32) -> I32 {
+    match w.write_slice(data, start, len) {
+        Err(_) => err_msg("write failed")
+        Ok(_) => 0
+    }
+}
+
+local fn sort_u64_insertion(arr: &Array<U64>, lo: U32, hi: U32) -> Unit {
+    guard hi > arr.length panic;
+    guard lo >= hi return;
+    var i = lo + 1u32;
+    while i < hi {
+        let key = arr[i];
+        var j = i;
+        while j > lo {
+            let prev = arr[j - 1u32];
+            if prev <= key { break; }
+            arr[j] = prev;
+            j = j - 1u32;
+        }
+        arr[j] = key;
+        i = i + 1u32;
+    }
+}
+
+// Fast zero-allocation in-place iterative quicksort for sub-buckets (< 4096 items),
+// avoiding ds_sort_u64's per-call mmap/memset/munmap overhead on small buckets.
+local fn sort_u64_inplace(arr: &Array<U64>, n: U32, qs_lo: &Array<U32>, qs_hi: &Array<U32>) -> Unit {
+    if n <= 1u32 { return; }
+    if n <= 24u32 {
+        sort_u64_insertion(arr, 0u32, n);
+        return;
+    }
+    var sp = 0u32;
+    if qs_lo.length == 0u32 {
+        qs_lo.push(0u32);
+        qs_hi.push(n);
+    } else {
+        qs_lo[0u32] = 0u32;
+        qs_hi[0u32] = n;
+    }
+    sp = 1u32;
+    while sp > 0u32 {
+        sp = sp - 1u32;
+        let lo = qs_lo[sp];
+        let hi = qs_hi[sp];
+        let len = hi - lo;
+        if len <= 24u32 {
+            if len > 1u32 { sort_u64_insertion(arr, lo, hi); }
+            continue;
+        }
+        let mid = lo + (len >> 1u32);
+        let last = hi - 1u32;
+        var a = arr[lo];
+        var b = arr[mid];
+        var c = arr[last];
+        if b < a { let t = a; a = b; b = t; }
+        if c < b { let t = b; b = c; c = t; }
+        if b < a { let t = a; a = b; b = t; }
+        arr[lo] = a;
+        arr[mid] = arr[lo + 1u32];
+        arr[lo + 1u32] = b;
+        arr[last] = c;
+        let pivot = b;
+        var i = lo + 1u32;
+        var j = last;
+        while true {
+            i = i + 1u32;
+            while arr[i] < pivot { i = i + 1u32; }
+            j = j - 1u32;
+            while arr[j] > pivot { j = j - 1u32; }
+            if i >= j { break; }
+            let tmp = arr[i];
+            arr[i] = arr[j];
+            arr[j] = tmp;
+        }
+        arr[lo + 1u32] = arr[j];
+        arr[j] = pivot;
+        let left_len = j - lo;
+        let right_lo = j + 1u32;
+        let right_len = hi - right_lo;
+        if left_len > right_len {
+            if left_len > 1u32 {
+                if sp < qs_lo.length { qs_lo[sp] = lo; qs_hi[sp] = j; } else { qs_lo.push(lo); qs_hi.push(j); }
+                sp = sp + 1u32;
+            }
+            if right_len > 1u32 {
+                if sp < qs_lo.length { qs_lo[sp] = right_lo; qs_hi[sp] = hi; } else { qs_lo.push(right_lo); qs_hi.push(hi); }
+                sp = sp + 1u32;
+            }
+        } else {
+            if right_len > 1u32 {
+                if sp < qs_lo.length { qs_lo[sp] = right_lo; qs_hi[sp] = hi; } else { qs_lo.push(right_lo); qs_hi.push(hi); }
+                sp = sp + 1u32;
+            }
+            if left_len > 1u32 {
+                if sp < qs_lo.length { qs_lo[sp] = lo; qs_hi[sp] = j; } else { qs_lo.push(lo); qs_hi.push(j); }
+                sp = sp + 1u32;
+            }
+        }
+    }
+}
+
+local fn append_i32_line(out_buf: &Array<U8>, v: I32) -> Unit {
+    if v == 0 {
+        out_buf.push(b'0');
+        out_buf.push(b'\n');
+        return;
+    }
+    var n: U32 = 0u32;
+    if v < 0 {
+        out_buf.push(b'-');
+        n = 0u32 - reinterpret::<U32>(v);
+    } else {
+        n = reinterpret::<U32>(v);
+    }
+    if n < 10u32 {
+        out_buf.push(u8_from_u32_trunc(48u32 + n));
+        out_buf.push(b'\n');
+        return;
+    }
+    if n < 100u32 {
+        let d1 = (n * 205u32) >> 11u32;
+        let d0 = n - d1 * 10u32;
+        out_buf.push(u8_from_u32_trunc(48u32 + d1));
+        out_buf.push(u8_from_u32_trunc(48u32 + d0));
+        out_buf.push(b'\n');
+        return;
+    }
+    var cur = n;
+    var packed = 0u64;
+    var cnt = 0u32;
+    while cur >= 100u32 {
+        let q = u32_low((u64_from_u32(cur) * 1374389535u64) >> 37u64);
+        let r = cur - q * 100u32;
+        let d1 = (r * 205u32) >> 11u32;
+        let d0 = r - d1 * 10u32;
+        packed = (packed << 16u64) | u64_from_u32((48u32 + d1) | ((48u32 + d0) << 8u32));
+        cnt = cnt + 2u32;
+        cur = q;
+    }
+    if cur >= 10u32 {
+        let d1 = (cur * 205u32) >> 11u32;
+        let d0 = cur - d1 * 10u32;
+        out_buf.push(u8_from_u32_trunc(48u32 + d1));
+        out_buf.push(u8_from_u32_trunc(48u32 + d0));
+    } else {
+        out_buf.push(u8_from_u32_trunc(48u32 + cur));
+    }
+    var k = 0u32;
+    while k < cnt {
+        out_buf.push(u8_from_u32_trunc(u32_low(packed)));
+        packed = packed >> 8u64;
+        k = k + 1u32;
+    }
+    out_buf.push(b'\n');
+}
+
+// ============================================================================
+// Fast Path 1: Canonical I32 numeric sort ([-999_999_999 .. 999_999_999])
+// ============================================================================
+
+local fn try_parse_canonical_i32_lines(data: &Array<U8>, vals: &Array<I32>) -> Bool {
+    guard data.length == 0u32 return true;
+    let n = data.length;
+    let est = (n / 5u32) + 64u32;
+    let _ = vals.reserve(est);
+    var pos = 0u32;
+    while pos < n {
+        var b = data[pos];
+        var neg = false;
+        if b == b'-' {
+            neg = true;
+            pos = pos + 1u32;
+            if pos >= n { return false; }
+            b = data[pos];
+        }
+        if b == b'0' {
+            if neg { return false; }
+            pos = pos + 1u32;
+            if pos >= n || data[pos] != b'\n' { return false; }
+            pos = pos + 1u32;
+            vals.push(0);
+            continue;
+        }
+        if b < b'1' || b > b'9' { return false; }
+        var acc = u32_from_u8(b - b'0');
+        var digits = 1u32;
+        pos = pos + 1u32;
+        while pos < n {
+            let c = data[pos];
+            if c == b'\n' {
+                pos = pos + 1u32;
+                break;
+            }
+            if c < b'0' || c > b'9' || digits >= 9u32 { return false; }
+            acc = acc * 10u32 + u32_from_u8(c - b'0');
+            digits = digits + 1u32;
+            pos = pos + 1u32;
+        }
+        let s = reinterpret::<I32>(acc);
+        vals.push(if neg { 0 - s } else { s });
+    }
+    true
+}
+
+local fn run_canonical_i32_sort(vals: &Array<I32>, opts: &SortOpts, w: &Writer) -> I32 {
+    let _ = fast_sort_i32(vals);
+    if opts.unique {
+        let _ = dedup_i32(vals);
+    }
+    let count = vals.length;
+    let out_buf: Array<U8> = [];
+    let _ = bytes_buf_reserve(&out_buf, OUT_FLUSH_THRESH + 64u32);
+    if opts.reverse {
+        var i = count;
+        while i > 0u32 {
+            i = i - 1u32;
+            append_i32_line(&out_buf, vals[i]);
+            if out_buf.length >= OUT_FLUSH_THRESH {
+                let rc = flush_out_buf(w, &out_buf);
+                if rc != 0 { return rc; }
+            }
+        }
+    } else {
+        var i = 0u32;
+        while i < count {
+            append_i32_line(&out_buf, vals[i]);
+            if out_buf.length >= OUT_FLUSH_THRESH {
+                let rc = flush_out_buf(w, &out_buf);
+                if rc != 0 { return rc; }
+            }
+            i = i + 1u32;
+        }
+    }
+    flush_out_buf(w, &out_buf)
+}
+
+// ============================================================================
+// Fast Path 2: Short-line (<= 7 bytes, no NUL) bijective U64 lexicographic sort
+// ============================================================================
+
+local fn try_pack_short_lines(data: &Array<U8>, keys: &Array<U64>) -> Bool {
+    guard data.length == 0u32 return true;
+    let n = data.length;
+    let first_nl = dw_find_byte(data, 0u32, n, 10u32);
+    if first_nl == NOT_FOUND || first_nl > 7u32 { return false; }
+    let est = (n / 5u32) + 64u32;
+    let _ = keys.reserve(est);
+    var pos = 0u32;
+    while pos < n {
+        var key = 0u64;
+        var shift = 56u64;
+        var len = 0u32;
+        var found_nl = false;
+        while pos < n {
+            let b = data[pos];
+            pos = pos + 1u32;
+            if b == b'\n' {
+                found_nl = true;
+                break;
+            }
+            if b == 0u8 || len >= 7u32 { return false; }
+            key = key | (u64_from_u32(u32_from_u8(b)) << shift);
+            shift = shift - 8u64;
+            len = len + 1u32;
+        }
+        if !found_nl { return false; }
+        keys.push(key | u64_from_u32(len));
+    }
+    true
+}
+
+local fn append_packed_short_line(out_buf: &Array<U8>, key: U64) -> Unit {
+    let len = u32_low(key & 7u64);
+    if len >= 1u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 56u64))); }
+    if len >= 2u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 48u64))); }
+    if len >= 3u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 40u64))); }
+    if len >= 4u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 32u64))); }
+    if len >= 5u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 24u64))); }
+    if len >= 6u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 16u64))); }
+    if len >= 7u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 8u64))); }
+    out_buf.push(b'\n');
+}
+
+local fn run_short_line_lex_sort(keys: &Array<U64>, opts: &SortOpts, w: &Writer) -> I32 {
+    let _ = fast_sort_u64(keys);
+    if opts.unique {
+        let _ = dedup_u64(keys);
+    }
+    let count = keys.length;
+    let out_buf: Array<U8> = [];
+    let _ = bytes_buf_reserve(&out_buf, OUT_FLUSH_THRESH + 64u32);
+    if opts.reverse {
+        var i = count;
+        while i > 0u32 {
+            i = i - 1u32;
+            let key = keys[i];
+            let len = u32_low(key & 7u64);
+            if len >= 1u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 56u64))); }
+            if len >= 2u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 48u64))); }
+            if len >= 3u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 40u64))); }
+            if len >= 4u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 32u64))); }
+            if len >= 5u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 24u64))); }
+            if len >= 6u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 16u64))); }
+            if len >= 7u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 8u64))); }
+            out_buf.push(b'\n');
+            if out_buf.length >= OUT_FLUSH_THRESH {
+                let rc = flush_out_buf(w, &out_buf);
+                if rc != 0 { return rc; }
+            }
+        }
+    } else {
+        var i = 0u32;
+        while i < count {
+            let key = keys[i];
+            let len = u32_low(key & 7u64);
+            if len >= 1u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 56u64))); }
+            if len >= 2u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 48u64))); }
+            if len >= 3u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 40u64))); }
+            if len >= 4u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 32u64))); }
+            if len >= 5u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 24u64))); }
+            if len >= 6u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 16u64))); }
+            if len >= 7u32 { out_buf.push(u8_from_u32_trunc(u32_low(key >> 8u64))); }
+            out_buf.push(b'\n');
+            if out_buf.length >= OUT_FLUSH_THRESH {
+                let rc = flush_out_buf(w, &out_buf);
+                if rc != 0 { return rc; }
+            }
+            i = i + 1u32;
+        }
+    }
+    flush_out_buf(w, &out_buf)
+}
+
+// ============================================================================
+// Line indexing: packed spans Array<U64> (low 32 = start, high 32 = len)
+// ============================================================================
+
+local fn index_lines(data: &Array<U8>, spans: &Array<U64>) -> U32 {
+    guard data.length == 0u32 return 0u32;
+    let n = data.length;
+    let est = (n / 64u32) + 1024u32;
+    let _ = spans.reserve(est);
+    var pos = 0u32;
+    while pos < n {
+        let nl = dw_find_byte(data, pos, n, 10u32);
+        if nl == NOT_FOUND {
+            spans.push(u32_pair(pos, n - pos));
+            break;
+        }
+        spans.push(u32_pair(pos, nl - pos));
+        pos = nl + 1u32;
+    }
+    spans.length
+}
+
+// ============================================================================
+// Exact comparators (bytewise, case-folded, and arbitrary-precision numeric)
+// ============================================================================
+
+local fn cmp_bytes_fold_from(data: &Array<U8>, sp1: U64, sp2: U64, depth: U32) -> I32 {
+    let s1 = u32_low(sp1);
+    let l1 = u32_high(sp1);
+    let s2 = u32_low(sp2);
+    let l2 = u32_high(sp2);
+    let rem1 = if l1 > depth { l1 - depth } else { 0u32 };
+    let rem2 = if l2 > depth { l2 - depth } else { 0u32 };
+    let shared = if rem1 < rem2 { rem1 } else { rem2 };
+    let p1 = s1 + depth;
+    let p2 = s2 + depth;
+    var i = 0u32;
+    while i < shared {
+        let c1 = fold_upper(data[p1 + i]);
+        let c2 = fold_upper(data[p2 + i]);
+        if c1 != c2 {
+            return if c1 < c2 { -1 } else { 1 };
+        }
+        i = i + 1u32;
+    }
+    if rem1 < rem2 { -1 } else if rem1 > rem2 { 1 } else { 0 }
+}
+
+local fn cmp_lex_full(
+    data: &Array<U8>,
+    spans: &Array<U64>,
+    id1: U32,
+    id2: U32,
+    depth: U32,
+    flags: U32
+) -> I32 {
+    let sp1 = spans[id1];
+    let sp2 = spans[id2];
+    let s1 = u32_low(sp1);
+    let l1 = u32_high(sp1);
+    let s2 = u32_low(sp2);
+    let l2 = u32_high(sp2);
+    let rev = (flags & FLAG_REV) != 0u32;
+    let fold_case = (flags & FLAG_FOLD) != 0u32;
+    var c = 0;
+    if fold_case {
+        c = cmp_bytes_fold_from(data, sp1, sp2, depth);
+    } else {
+        let rem1 = if l1 > depth { l1 - depth } else { 0u32 };
+        let rem2 = if l2 > depth { l2 - depth } else { 0u32 };
+        c = dw_bytes_compare(data, s1 + depth, rem1, data, s2 + depth, rem2);
+    }
+    if c != 0 {
+        return if rev { 0 - c } else { c };
+    }
+    if (flags & FLAG_STABLE) != 0u32 {
+        return if id1 < id2 { -1 } else if id1 > id2 { 1 } else { 0 };
+    }
+    if fold_case {
+        let raw = dw_bytes_compare(data, s1, l1, data, s2, l2);
+        return if rev { 0 - raw } else { raw };
+    }
+    0
+}
+
+// Exact arbitrary-precision GNU sort -n comparison (C locale).
+local fn cmp_numeric_exact(data: &Array<U8>, sp1: U64, sp2: U64) -> I32 {
+    let s1 = u32_low(sp1);
+    let l1 = u32_high(sp1);
+    let e1 = s1 + l1;
+    var i1 = s1;
+    while i1 < e1 && is_c_blank(data[i1]) { i1 = i1 + 1u32; }
+    var neg1 = false;
+    if i1 < e1 && data[i1] == b'-' {
+        neg1 = true;
+        i1 = i1 + 1u32;
+    }
+    let raw_i1 = i1;
+    while i1 < e1 && is_ascii_digit(data[i1]) { i1 = i1 + 1u32; }
+    let int_hi1 = i1;
+    var int_lo1 = raw_i1;
+    while int_lo1 < int_hi1 && data[int_lo1] == b'0' { int_lo1 = int_lo1 + 1u32; }
+    var frac_lo1 = i1;
+    var frac_hi1 = i1;
+    if i1 < e1 && data[i1] == b'.' {
+        i1 = i1 + 1u32;
+        frac_lo1 = i1;
+        while i1 < e1 && is_ascii_digit(data[i1]) { i1 = i1 + 1u32; }
+        frac_hi1 = i1;
+        while frac_hi1 > frac_lo1 && data[frac_hi1 - 1u32] == b'0' {
+            frac_hi1 = frac_hi1 - 1u32;
+        }
+    }
+    let ilen1 = int_hi1 - int_lo1;
+    let flen1 = frac_hi1 - frac_lo1;
+    let zero1 = (ilen1 == 0u32 && flen1 == 0u32);
+
+    let s2 = u32_low(sp2);
+    let l2 = u32_high(sp2);
+    let e2 = s2 + l2;
+    var i2 = s2;
+    while i2 < e2 && is_c_blank(data[i2]) { i2 = i2 + 1u32; }
+    var neg2 = false;
+    if i2 < e2 && data[i2] == b'-' {
+        neg2 = true;
+        i2 = i2 + 1u32;
+    }
+    let raw_i2 = i2;
+    while i2 < e2 && is_ascii_digit(data[i2]) { i2 = i2 + 1u32; }
+    let int_hi2 = i2;
+    var int_lo2 = raw_i2;
+    while int_lo2 < int_hi2 && data[int_lo2] == b'0' { int_lo2 = int_lo2 + 1u32; }
+    var frac_lo2 = i2;
+    var frac_hi2 = i2;
+    if i2 < e2 && data[i2] == b'.' {
+        i2 = i2 + 1u32;
+        frac_lo2 = i2;
+        while i2 < e2 && is_ascii_digit(data[i2]) { i2 = i2 + 1u32; }
+        frac_hi2 = i2;
+        while frac_hi2 > frac_lo2 && data[frac_hi2 - 1u32] == b'0' {
+            frac_hi2 = frac_hi2 - 1u32;
+        }
+    }
+    let ilen2 = int_hi2 - int_lo2;
+    let flen2 = frac_hi2 - frac_lo2;
+    let zero2 = (ilen2 == 0u32 && flen2 == 0u32);
+
+    if zero1 && zero2 { return 0; }
+    if zero1 { return if neg2 { 1 } else { -1 }; }
+    if zero2 { return if neg1 { -1 } else { 1 }; }
+    if neg1 != neg2 { return if neg1 { -1 } else { 1 }; }
+
+    var mag = 0;
+    if ilen1 != ilen2 {
+        mag = if ilen1 < ilen2 { -1 } else { 1 };
+    } else {
+        mag = dw_bytes_compare(data, int_lo1, ilen1, data, int_lo2, ilen2);
+        if mag == 0 {
+            mag = dw_bytes_compare(data, frac_lo1, flen1, data, frac_lo2, flen2);
+        }
+    }
+    if neg1 { 0 - mag } else { mag }
+}
+
+local fn cmp_num_full(
+    data: &Array<U8>,
+    spans: &Array<U64>,
+    id1: U32,
+    id2: U32,
+    flags: U32
+) -> I32 {
+    let sp1 = spans[id1];
+    let sp2 = spans[id2];
+    let rev = (flags & FLAG_REV) != 0u32;
+    let c = cmp_numeric_exact(data, sp1, sp2);
+    if c != 0 {
+        return if rev { 0 - c } else { c };
+    }
+    if (flags & FLAG_STABLE) != 0u32 {
+        return if id1 < id2 { -1 } else if id1 > id2 { 1 } else { 0 };
+    }
+    let raw = dw_bytes_compare(data, u32_low(sp1), u32_high(sp1), data, u32_low(sp2), u32_high(sp2));
+    if rev { 0 - raw } else { raw }
+}
+
+// ============================================================================
+// Insertion sort + Heapsort helpers for buckets (all <= 6 params, zero spills)
+// ============================================================================
+
+local fn lex_insertion_sort(
+    data: &Array<U8>,
+    spans: &Array<U64>,
+    order: &Array<U32>,
+    range: U64,
+    depth: U32,
+    flags: U32
+) -> Unit {
+    let lo = u32_low(range);
+    let hi = u32_high(range);
+    if lo >= hi { return; }
+    if flags == 0u32 {
+        var i = lo + 1u32;
+        while i < hi {
+            let key = order[i];
+            let ksp = spans[key];
+            let ks = u32_low(ksp);
+            let kl = u32_high(ksp);
+            let krem = if kl > depth { kl - depth } else { 0u32 };
+            let kp = ks + depth;
+            var j = i;
+            while j > lo {
+                let prev = order[j - 1u32];
+                let psp = spans[prev];
+                let ps = u32_low(psp);
+                let pl = u32_high(psp);
+                let prem = if pl > depth { pl - depth } else { 0u32 };
+                let pp = ps + depth;
+                var c = 0;
+                if prem > 0u32 && krem > 0u32 {
+                    let b1 = data[pp];
+                    let b2 = data[kp];
+                    if b1 != b2 {
+                        c = if b1 < b2 { -1 } else { 1 };
+                    } else {
+                        c = dw_bytes_compare(data, pp + 1u32, prem - 1u32, data, kp + 1u32, krem - 1u32);
+                    }
+                } else {
+                    c = if prem < krem { -1 } else if prem > krem { 1 } else { 0 };
+                }
+                if c <= 0 { break; }
+                order[j] = prev;
+                j = j - 1u32;
+            }
+            order[j] = key;
+            i = i + 1u32;
+        }
+        return;
+    }
+    var i = lo + 1u32;
+    while i < hi {
+        let key = order[i];
+        var j = i;
+        while j > lo {
+            let prev = order[j - 1u32];
+            if cmp_lex_full(data, spans, prev, key, depth, flags) <= 0 {
+                break;
+            }
+            order[j] = prev;
+            j = j - 1u32;
+        }
+        order[j] = key;
+        i = i + 1u32;
+    }
+}
+
+local fn lex_sift_down(
+    data: &Array<U8>,
+    spans: &Array<U64>,
+    order: &Array<U32>,
+    base_len: U64,
+    start: U32,
+    depth_flags: U64
+) -> Unit {
+    let base = u32_low(base_len);
+    let len = u32_high(base_len);
+    let depth = u32_low(depth_flags);
+    let flags = u32_high(depth_flags);
+    var root = start;
+    let val = order[base + root];
+    while true {
+        var child = (root << 1u32) + 1u32;
+        if child >= len { break; }
+        let right = child + 1u32;
+        if right < len {
+            if cmp_lex_full(data, spans, order[base + child], order[base + right], depth, flags) < 0 {
+                child = right;
+            }
+        }
+        if cmp_lex_full(data, spans, val, order[base + child], depth, flags) >= 0 {
+            break;
+        }
+        order[base + root] = order[base + child];
+        root = child;
+    }
+    order[base + root] = val;
+}
+
+local fn lex_heapsort(
+    data: &Array<U8>,
+    spans: &Array<U64>,
+    order: &Array<U32>,
+    range: U64,
+    depth: U32,
+    flags: U32
+) -> Unit {
+    let lo = u32_low(range);
+    let hi = u32_high(range);
+    let len = hi - lo;
+    if len <= 24u32 {
+        lex_insertion_sort(data, spans, order, range, depth, flags);
+        return;
+    }
+    let df = u32_pair(depth, flags);
+    var start = len >> 1u32;
+    while start > 0u32 {
+        start = start - 1u32;
+        lex_sift_down(data, spans, order, u32_pair(lo, len), start, df);
+    }
+    var end = len;
+    while end > 1u32 {
+        end = end - 1u32;
+        let top = order[lo];
+        order[lo] = order[lo + end];
+        order[lo + end] = top;
+        lex_sift_down(data, spans, order, u32_pair(lo, end), 0u32, df);
+    }
+}
+
+local fn num_insertion_sort(
+    data: &Array<U8>,
+    spans: &Array<U64>,
+    order: &Array<U32>,
+    range: U64,
+    flags: U32
+) -> Unit {
+    let lo = u32_low(range);
+    let hi = u32_high(range);
+    if lo >= hi { return; }
+    var i = lo + 1u32;
+    while i < hi {
+        let key = order[i];
+        var j = i;
+        while j > lo {
+            let prev = order[j - 1u32];
+            if cmp_num_full(data, spans, prev, key, flags) <= 0 {
+                break;
+            }
+            order[j] = prev;
+            j = j - 1u32;
+        }
+        order[j] = key;
+        i = i + 1u32;
+    }
+}
+
+local fn num_sift_down(
+    data: &Array<U8>,
+    spans: &Array<U64>,
+    order: &Array<U32>,
+    base_len: U64,
+    start: U32,
+    flags: U32
+) -> Unit {
+    let base = u32_low(base_len);
+    let len = u32_high(base_len);
+    var root = start;
+    let val = order[base + root];
+    while true {
+        var child = (root << 1u32) + 1u32;
+        if child >= len { break; }
+        let right = child + 1u32;
+        if right < len {
+            if cmp_num_full(data, spans, order[base + child], order[base + right], flags) < 0 {
+                child = right;
+            }
+        }
+        if cmp_num_full(data, spans, val, order[base + child], flags) >= 0 {
+            break;
+        }
+        order[base + root] = order[base + child];
+        root = child;
+    }
+    order[base + root] = val;
+}
+
+local fn num_heapsort(
+    data: &Array<U8>,
+    spans: &Array<U64>,
+    order: &Array<U32>,
+    range: U64,
+    flags: U32
+) -> Unit {
+    let lo = u32_low(range);
+    let hi = u32_high(range);
+    let len = hi - lo;
+    if len <= 24u32 {
+        num_insertion_sort(data, spans, order, range, flags);
+        return;
+    }
+    var start = len >> 1u32;
+    while start > 0u32 {
+        start = start - 1u32;
+        num_sift_down(data, spans, order, u32_pair(lo, len), start, flags);
+    }
+    var end = len;
+    while end > 1u32 {
+        end = end - 1u32;
+        let top = order[lo];
+        order[lo] = order[lo + end];
+        order[lo + end] = top;
+        num_sift_down(data, spans, order, u32_pair(lo, end), 0u32, flags);
+    }
+}
+
+// ============================================================================
+// General Numeric Sort: monotonic 32-bit coarse key radix + exact bucket refine
+// ============================================================================
+
+local fn num_coarse_key(data: &Array<U8>, sp: U64) -> U32 {
+    let start = u32_low(sp);
+    let len = u32_high(sp);
+    let e = start + len;
+    var i = start;
+    while i < e && is_c_blank(data[i]) { i = i + 1u32; }
+    var neg = false;
+    if i < e && data[i] == b'-' {
+        neg = true;
+        i = i + 1u32;
+    }
+    let raw_i = i;
+    while i < e && is_ascii_digit(data[i]) { i = i + 1u32; }
+    let int_hi = i;
+    var int_lo = raw_i;
+    while int_lo < int_hi && data[int_lo] == b'0' { int_lo = int_lo + 1u32; }
+    let ilen = int_hi - int_lo;
+
+    var has_nonzero_frac = false;
+    if i < e && data[i] == b'.' {
+        i = i + 1u32;
+        while i < e && is_ascii_digit(data[i]) {
+            if data[i] != b'0' { has_nonzero_frac = true; }
+            i = i + 1u32;
+        }
+    }
+    if ilen == 0u32 && !has_nonzero_frac {
+        return 2147483648u32; // 0x8000_0000
+    }
+    if ilen > 9u32 {
+        return if neg { 0u32 } else { 4294967295u32 };
+    }
+    var int_val = 0u32;
+    var k = int_lo;
+    while k < int_hi {
+        int_val = int_val * 10u32 + u32_from_u8(data[k] - b'0');
+        k = k + 1u32;
+    }
+    if neg {
+        2147483647u32 - int_val
+    } else {
+        2147483649u32 + int_val
+    }
+}
+
+local fn run_general_numeric_sort(
+    data: &Array<U8>,
+    spans: &Array<U64>,
+    opts: &SortOpts,
+    w: &Writer
+) -> I32 {
+    let n = spans.length;
+    let flags = make_flags(opts);
+    let rev_mask = if opts.reverse { 4294967295u32 } else { 0u32 };
+
+    let packed: Array<U64> = [];
+    let _ = packed.reserve(n);
+    var i = 0u32;
+    while i < n {
+        let ck = num_coarse_key(data, spans[i]) ^ rev_mask;
+        packed.push(u32_pair(i, ck));
+        i = i + 1u32;
+    }
+    let _ = fast_sort_u64(&packed);
+
+    let order: Array<U32> = [];
+    let _ = order.reserve(n);
+    i = 0u32;
+    while i < n {
+        order.push(u32_low(packed[i]));
+        i = i + 1u32;
+    }
+
+    i = 0u32;
+    while i < n {
+        let ck = u32_high(packed[i]);
+        var end = i + 1u32;
+        while end < n && u32_high(packed[end]) == ck {
+            end = end + 1u32;
+        }
+        if end - i > 1u32 {
+            num_heapsort(data, spans, &order, u32_pair(i, end), flags);
+        }
+        i = end;
+    }
+
+    if opts.unique {
+        if n > 0u32 {
+            var prev_sp = spans[order[0u32]];
+            let rc0 = write_slice_rc(w, data, u32_low(prev_sp), u32_high(prev_sp) + 1u32);
+            if rc0 != 0 { return rc0; }
+            i = 1u32;
+            while i < n {
+                let cur_sp = spans[order[i]];
+                if cmp_numeric_exact(data, prev_sp, cur_sp) != 0 {
+                    let rc = write_slice_rc(w, data, u32_low(cur_sp), u32_high(cur_sp) + 1u32);
+                    if rc != 0 { return rc; }
+                    prev_sp = cur_sp;
+                }
+                i = i + 1u32;
+            }
+        }
+    } else {
+        i = 0u32;
+        while i < n {
+            let sp = spans[order[i]];
+            let rc = write_slice_rc(w, data, u32_low(sp), u32_high(sp) + 1u32);
+            if rc != 0 { return rc; }
+            i = i + 1u32;
+        }
+    }
+    0
+}
+
+// ============================================================================
+// General Lexicographic / Case-Fold Sort:
+// Adaptive Common-Prefix 5/6-Byte Radix Sort powered by ds_sort_u64
+// ============================================================================
+
+local fn lcp_two(data: &Array<U8>, sp1: U64, sp2: U64, depth: U32, fold_case: Bool) -> U32 {
+    let s1 = u32_low(sp1);
+    let l1 = u32_high(sp1);
+    let s2 = u32_low(sp2);
+    let l2 = u32_high(sp2);
+    let lim = if l1 < l2 { l1 } else { l2 };
+    var k = depth;
+    if fold_case {
+        while k < lim && fold_upper(data[s1 + k]) == fold_upper(data[s2 + k]) {
+            k = k + 1u32;
+        }
+    } else {
+        while k < lim && data[s1 + k] == data[s2 + k] {
+            k = k + 1u32;
+        }
+    }
+    k
+}
+
+local fn find_common_prefix_id(
+    data: &Array<U8>,
+    spans: &Array<U64>,
+    n: U32,
+    fold_case: Bool
+) -> U32 {
+    let sp0 = spans[0u32];
+    let s0 = u32_low(sp0);
+    let l0 = u32_high(sp0);
+    if l0 == 0u32 { return 0u32; }
+    var cand = l0;
+    cand = lcp_two(data, u32_pair(s0, cand), spans[n >> 2u32], 0u32, fold_case);
+    if cand == 0u32 { return 0u32; }
+    cand = lcp_two(data, u32_pair(s0, cand), spans[n >> 1u32], 0u32, fold_case);
+    if cand == 0u32 { return 0u32; }
+    cand = lcp_two(data, u32_pair(s0, cand), spans[n - 1u32 - (n >> 2u32)], 0u32, fold_case);
+    if cand == 0u32 { return 0u32; }
+    cand = lcp_two(data, u32_pair(s0, cand), spans[n - 1u32], 0u32, fold_case);
+    if cand == 0u32 { return 0u32; }
+
+    var idx = 1u32;
+    if !fold_case {
+        while idx < n {
+            let sp = spans[idx];
+            let sl = u32_low(sp);
+            let ll = u32_high(sp);
+            if ll < cand || !dw_bytes_equal(data, s0, data, sl, cand) {
+                cand = lcp_two(data, u32_pair(s0, cand), sp, 0u32, false);
+                if cand == 0u32 { return 0u32; }
+            }
+            idx = idx + 1u32;
+        }
+    } else {
+        while idx < n {
+            cand = lcp_two(data, u32_pair(s0, cand), spans[idx], 0u32, true);
+            if cand == 0u32 { return 0u32; }
+            idx = idx + 1u32;
+        }
+    }
+    cand
+}
+
+local fn find_common_prefix(
+    data: &Array<U8>,
+    spans: &Array<U64>,
+    order: &Array<U32>,
+    range: U64,
+    depth: U32,
+    fold_case: Bool
+) -> U32 {
+    let lo = u32_low(range);
+    let hi = u32_high(range);
+    let m = hi - lo;
+    let sp0 = spans[order[lo]];
+    let s0 = u32_low(sp0);
+    let l0 = u32_high(sp0);
+    if l0 <= depth { return depth; }
+    var cand = l0;
+    cand = lcp_two(data, u32_pair(s0, cand), spans[order[lo + (m >> 2u32)]], depth, fold_case);
+    if cand <= depth { return depth; }
+    cand = lcp_two(data, u32_pair(s0, cand), spans[order[lo + (m >> 1u32)]], depth, fold_case);
+    if cand <= depth { return depth; }
+    cand = lcp_two(data, u32_pair(s0, cand), spans[order[lo + m - 1u32 - (m >> 2u32)]], depth, fold_case);
+    if cand <= depth { return depth; }
+    cand = lcp_two(data, u32_pair(s0, cand), spans[order[hi - 1u32]], depth, fold_case);
+    if cand <= depth { return depth; }
+
+    var idx = lo + 1u32;
+    if !fold_case {
+        while idx < hi {
+            let sp = spans[order[idx]];
+            let sl = u32_low(sp);
+            let ll = u32_high(sp);
+            let span_len = cand - depth;
+            if ll < cand || !dw_bytes_equal(data, s0 + depth, data, sl + depth, span_len) {
+                cand = lcp_two(data, u32_pair(s0, cand), sp, depth, false);
+                if cand <= depth { return depth; }
+            }
+            idx = idx + 1u32;
+        }
+    } else {
+        while idx < hi {
+            cand = lcp_two(data, u32_pair(s0, cand), spans[order[idx]], depth, true);
+            if cand <= depth { return depth; }
+            idx = idx + 1u32;
+        }
+    }
+    cand
+}
+
+// Extract 5 key bytes starting at `skip` into bits 63..24 (zero-padded past len).
+local fn extract_key_5(data: &Array<U8>, sp: U64, skip: U32, fold_case: Bool) -> U64 {
+    let off = u32_low(sp);
+    let len = u32_high(sp);
+    if !fold_case && skip + 5u32 <= len {
+        let p = off + skip;
+        return (u64_from_u32(u32_from_u8(data[p])) << 56u64) |
+            (u64_from_u32(u32_from_u8(data[p + 1u32])) << 48u64) |
+            (u64_from_u32(u32_from_u8(data[p + 2u32])) << 40u64) |
+            (u64_from_u32(u32_from_u8(data[p + 3u32])) << 32u64) |
+            (u64_from_u32(u32_from_u8(data[p + 4u32])) << 24u64);
+    }
+    var k = 0u64;
+    var j = 0u32;
+    while j < 5u32 && skip + j < len {
+        let raw = data[off + skip + j];
+        let b = if fold_case { fold_upper(raw) } else { raw };
+        k = k | (u64_from_u32(u32_from_u8(b)) << u64_from_u32(56u32 - (j << 3u32)));
+        j = j + 1u32;
+    }
+    k
+}
+
+// Extract 6 key bytes starting at `skip` into bits 63..16 (zero-padded past len).
+local fn extract_key_6(data: &Array<U8>, sp: U64, skip: U32, fold_case: Bool) -> U64 {
+    let off = u32_low(sp);
+    let len = u32_high(sp);
+    if !fold_case && skip + 6u32 <= len {
+        let p = off + skip;
+        return (u64_from_u32(u32_from_u8(data[p])) << 56u64) |
+            (u64_from_u32(u32_from_u8(data[p + 1u32])) << 48u64) |
+            (u64_from_u32(u32_from_u8(data[p + 2u32])) << 40u64) |
+            (u64_from_u32(u32_from_u8(data[p + 3u32])) << 32u64) |
+            (u64_from_u32(u32_from_u8(data[p + 4u32])) << 24u64) |
+            (u64_from_u32(u32_from_u8(data[p + 5u32])) << 16u64);
+    }
+    var k = 0u64;
+    var j = 0u32;
+    while j < 6u32 && skip + j < len {
+        let raw = data[off + skip + j];
+        let b = if fold_case { fold_upper(raw) } else { raw };
+        k = k | (u64_from_u32(u32_from_u8(b)) << u64_from_u32(56u32 - (j << 3u32)));
+        j = j + 1u32;
+    }
+    k
+}
+
+// Extract 4 key bytes starting at `skip` into bits 63..32 (zero-padded past len).
+local fn extract_key_4(data: &Array<U8>, sp: U64, skip: U32, fold_case: Bool) -> U64 {
+    let off = u32_low(sp);
+    let len = u32_high(sp);
+    if !fold_case && skip + 4u32 <= len {
+        let p = off + skip;
+        return (u64_from_u32(u32_from_u8(data[p])) << 56u64) |
+            (u64_from_u32(u32_from_u8(data[p + 1u32])) << 48u64) |
+            (u64_from_u32(u32_from_u8(data[p + 2u32])) << 40u64) |
+            (u64_from_u32(u32_from_u8(data[p + 3u32])) << 32u64);
+    }
+    var k = 0u64;
+    var j = 0u32;
+    while j < 4u32 && skip + j < len {
+        let raw = data[off + skip + j];
+        let b = if fold_case { fold_upper(raw) } else { raw };
+        k = k | (u64_from_u32(u32_from_u8(b)) << u64_from_u32(56u32 - (j << 3u32)));
+        j = j + 1u32;
+    }
+    k
+}
+
+local fn first_zero_key_byte(raw_k: U64, key_bytes: U32) -> U32 {
+    var j = 0u32;
+    while j < key_bytes {
+        let shift = u64_from_u32(56u32 - (j << 3u32));
+        if ((raw_k >> shift) & 255u64) == 0u64 {
+            return j;
+        }
+        j = j + 1u32;
+    }
+    key_bytes
+}
+
+local fn dispatch_equal_runs(
+    data: &Array<U8>,
+    spans: &Array<U64>,
+    order: &Array<U32>,
+    keys: &Array<U64>,
+    run: &RadixRun,
+    work: &RadixWork
+) -> Unit {
+    let lo = run.lo;
+    let m = run.m;
+    let skip = run.skip;
+    let key_bytes = run.key_bytes;
+    let key_mask = run.key_mask;
+    let idx_mask = run.idx_mask;
+    let flags = run.flags;
+    let rev = (flags & FLAG_REV) != 0u32;
+    let fold_case = (flags & FLAG_FOLD) != 0u32;
+    let stable_tie = (flags & FLAG_STABLE) != 0u32;
+    let next_depth = skip + key_bytes;
+
+    var i = 0u32;
+    while i < m {
+        let cur_k = keys[i] & key_mask;
+        var end = i + 1u32;
+        while end < m && (keys[end] & key_mask) == cur_k {
+            end = end + 1u32;
+        }
+        let run_len = end - i;
+        if run_len > 1u32 {
+            let rlo = lo + i;
+            let rhi = lo + end;
+            let raw_k = if rev { cur_k ^ key_mask } else { cur_k };
+            if !swar64_has_zero_u8(raw_k | idx_mask) {
+                if run_len == 2u32 {
+                    let a = order[rlo];
+                    let b = order[rlo + 1u32];
+                    if cmp_lex_full(data, spans, a, b, next_depth, flags) > 0 {
+                        order[rlo] = b;
+                        order[rlo + 1u32] = a;
+                    }
+                } else if run_len <= 24u32 {
+                    lex_insertion_sort(data, spans, order, u32_pair(rlo, rhi), next_depth, flags);
+                } else {
+                    work.ranges.push(u32_pair(rlo, rhi));
+                    work.depths.push(next_depth);
+                }
+            } else {
+                let z = first_zero_key_byte(raw_k, key_bytes);
+                let exact_len = skip + z;
+                var all_exact = true;
+                var k = rlo;
+                while k < rhi {
+                    if u32_high(spans[order[k]]) != exact_len {
+                        all_exact = false;
+                        break;
+                    }
+                    k = k + 1u32;
+                }
+                if all_exact {
+                    if fold_case && !stable_tie {
+                        lex_heapsort(data, spans, order, u32_pair(rlo, rhi), exact_len, flags);
+                    }
+                } else {
+                    lex_heapsort(data, spans, order, u32_pair(rlo, rhi), skip, flags);
+                }
+            }
+        }
+        i = end;
+    }
+}
+
+local fn run_general_lex_sort(
+    data: &Array<U8>,
+    spans: &Array<U64>,
+    opts: &SortOpts,
+    w: &Writer
+) -> I32 {
+    let n = spans.length;
+    let flags = make_flags(opts);
+    let rev = opts.reverse;
+    let fold_case = opts.fold_case;
+    let stable_tie = opts.unique || opts.stable;
+
+    let order: Array<U32> = [];
+    let _ = order.reserve(n);
+    var i = 0u32;
+
+    let work = RadixWork::{ ranges: []; depths: [] };
+
+    if n <= 1u32 {
+        if n == 1u32 { order.push(0u32); }
+    } else {
+        let skip0 = find_common_prefix_id(data, spans, n, fold_case);
+        var any_longer = false;
+        i = 0u32;
+        while i < n {
+            if u32_high(spans[i]) > skip0 {
+                any_longer = true;
+                break;
+            }
+            i = i + 1u32;
+        }
+        if !any_longer {
+            i = 0u32;
+            while i < n { order.push(i); i = i + 1u32; }
+            if fold_case && !stable_tie {
+                lex_heapsort(data, spans, &order, u32_pair(0u32, n), skip0, flags);
+            }
+        } else if n <= 24u32 {
+            i = 0u32;
+            while i < n { order.push(i); i = i + 1u32; }
+            lex_insertion_sort(data, spans, &order, u32_pair(0u32, n), skip0, flags);
+        } else {
+            let top_keys: Array<U64> = [];
+            let _ = top_keys.reserve(n);
+            var key_bytes = 5u32;
+            var idx_mask = 16777215u64;
+            var key_mask = 18446744073692774400u64;
+            if n <= 65536u32 {
+                key_bytes = 6u32;
+                idx_mask = 65535u64;
+                key_mask = 18446744073709486080u64;
+            } else if n > 16777216u32 {
+                key_bytes = 4u32;
+                idx_mask = 4294967295u64;
+                key_mask = 18446744069414584320u64;
+            }
+            let rev_mask = if rev { key_mask } else { 0u64 };
+            i = 0u32;
+            if key_bytes == 5u32 && !fold_case {
+                while i < n {
+                    let sp = spans[i];
+                    let off = u32_low(sp);
+                    let ln = u32_high(sp);
+                    var k = 0u64;
+                    if skip0 + 5u32 <= ln {
+                        let p = off + skip0;
+                        k = (u64_from_u32(u32_from_u8(data[p])) << 56u64) |
+                            (u64_from_u32(u32_from_u8(data[p + 1u32])) << 48u64) |
+                            (u64_from_u32(u32_from_u8(data[p + 2u32])) << 40u64) |
+                            (u64_from_u32(u32_from_u8(data[p + 3u32])) << 32u64) |
+                            (u64_from_u32(u32_from_u8(data[p + 4u32])) << 24u64);
+                    } else {
+                        k = extract_key_5(data, sp, skip0, false);
+                    }
+                    top_keys.push((k ^ rev_mask) | u64_from_u32(i));
+                    i = i + 1u32;
+                }
+            } else if key_bytes == 5u32 {
+                while i < n {
+                    let k = extract_key_5(data, spans[i], skip0, fold_case) ^ rev_mask;
+                    top_keys.push(k | u64_from_u32(i));
+                    i = i + 1u32;
+                }
+            } else if key_bytes == 6u32 {
+                while i < n {
+                    let k = extract_key_6(data, spans[i], skip0, fold_case) ^ rev_mask;
+                    top_keys.push(k | u64_from_u32(i));
+                    i = i + 1u32;
+                }
+            } else {
+                while i < n {
+                    let k = extract_key_4(data, spans[i], skip0, fold_case) ^ rev_mask;
+                    top_keys.push(k | u64_from_u32(i));
+                    i = i + 1u32;
+                }
+            }
+            if n >= 4096u32 {
+                let _ = fast_sort_u64(&top_keys);
+            } else {
+                let ql: Array<U32> = [];
+                let qh: Array<U32> = [];
+                sort_u64_inplace(&top_keys, n, &ql, &qh);
+            }
+            i = 0u32;
+            while i < n {
+                order.push(u32_low(top_keys[i] & idx_mask));
+                i = i + 1u32;
+            }
+            let run0 = RadixRun::{
+                lo: 0u32
+                m: n
+                skip: skip0
+                key_bytes: key_bytes
+                key_mask: key_mask
+                idx_mask: idx_mask
+                flags: flags
+            };
+            dispatch_equal_runs(data, spans, &order, &top_keys, &run0, &work);
+        }
+    }
+
+    let sub_keys: Array<U64> = [];
+    let sub_tmp: Array<U32> = [];
+    let qs_lo: Array<U32> = [];
+    let qs_hi: Array<U32> = [];
+    let sub_run = RadixRun::{
+        lo: 0u32
+        m: 0u32
+        skip: 0u32
+        key_bytes: 6u32
+        key_mask: 0u64
+        idx_mask: 0u64
+        flags: flags
+    };
+    while work.ranges.length > 0u32 {
+        let sp = work.ranges.length - 1u32;
+        let rng = work.ranges[sp];
+        let depth = work.depths[sp];
+        let _ = work.ranges.truncate(sp);
+        let _ = work.depths.truncate(sp);
+
+        let lo = u32_low(rng);
+        let hi = u32_high(rng);
+        let m = hi - lo;
+        if m <= 1u32 { continue; }
+        if m <= 24u32 {
+            lex_insertion_sort(data, spans, &order, rng, depth, flags);
+            continue;
+        }
+        let skip = find_common_prefix(data, spans, &order, rng, depth, fold_case);
+        var any_longer = false;
+        var k = lo;
+        while k < hi {
+            if u32_high(spans[order[k]]) > skip {
+                any_longer = true;
+                break;
+            }
+            k = k + 1u32;
+        }
+        if !any_longer {
+            if fold_case && !stable_tie {
+                lex_heapsort(data, spans, &order, rng, skip, flags);
+            }
+            continue;
+        }
+
+        var key_bytes = 6u32;
+        var idx_mask = 65535u64;
+        var key_mask = 18446744073709486080u64;
+        if m > 65536u32 {
+            if m <= 16777216u32 {
+                key_bytes = 5u32;
+                idx_mask = 16777215u64;
+                key_mask = 18446744073692774400u64;
+            } else {
+                key_bytes = 4u32;
+                idx_mask = 4294967295u64;
+                key_mask = 18446744069414584320u64;
+            }
+        }
+        let rev_mask = if rev { key_mask } else { 0u64 };
+
+        // Grow sub_keys/sub_tmp monotonically without truncate(0) zeroing on small buckets.
+        if m >= 4096u32 {
+            let _ = sub_keys.truncate(0u32);
+            let _ = sub_tmp.truncate(0u32);
+            let _ = sub_keys.reserve(m);
+            let _ = sub_tmp.reserve(m);
+        } else {
+            if sub_keys.length < m {
+                let _ = sub_keys.reserve(m);
+                let _ = sub_tmp.reserve(m);
+                while sub_keys.length < m {
+                    sub_keys.push(0u64);
+                    sub_tmp.push(0u32);
+                }
+            }
+        }
+
+        var j = 0u32;
+        if m >= 4096u32 {
+            if key_bytes == 6u32 && !fold_case {
+                while j < m {
+                    let id = order[lo + j];
+                    sub_tmp.push(id);
+                    let kv = extract_key_6(data, spans[id], skip, false) ^ rev_mask;
+                    sub_keys.push(kv | u64_from_u32(j));
+                    j = j + 1u32;
+                }
+            } else if key_bytes == 6u32 {
+                while j < m {
+                    let id = order[lo + j];
+                    sub_tmp.push(id);
+                    let kv = extract_key_6(data, spans[id], skip, fold_case) ^ rev_mask;
+                    sub_keys.push(kv | u64_from_u32(j));
+                    j = j + 1u32;
+                }
+            } else if key_bytes == 5u32 {
+                while j < m {
+                    let id = order[lo + j];
+                    sub_tmp.push(id);
+                    let kv = extract_key_5(data, spans[id], skip, fold_case) ^ rev_mask;
+                    sub_keys.push(kv | u64_from_u32(j));
+                    j = j + 1u32;
+                }
+            } else {
+                while j < m {
+                    let id = order[lo + j];
+                    sub_tmp.push(id);
+                    let kv = extract_key_4(data, spans[id], skip, fold_case) ^ rev_mask;
+                    sub_keys.push(kv | u64_from_u32(j));
+                    j = j + 1u32;
+                }
+            }
+            let _ = fast_sort_u64(&sub_keys);
+        } else {
+            if !fold_case {
+                while j < m {
+                    let id = order[lo + j];
+                    sub_tmp[j] = id;
+                    let sp = spans[id];
+                    let off = u32_low(sp);
+                    let ln = u32_high(sp);
+                    var kv = 0u64;
+                    if skip + 6u32 <= ln {
+                        let p = off + skip;
+                        kv = (u64_from_u32(u32_from_u8(data[p])) << 56u64) |
+                            (u64_from_u32(u32_from_u8(data[p + 1u32])) << 48u64) |
+                            (u64_from_u32(u32_from_u8(data[p + 2u32])) << 40u64) |
+                            (u64_from_u32(u32_from_u8(data[p + 3u32])) << 32u64) |
+                            (u64_from_u32(u32_from_u8(data[p + 4u32])) << 24u64) |
+                            (u64_from_u32(u32_from_u8(data[p + 5u32])) << 16u64);
+                    } else {
+                        kv = extract_key_6(data, sp, skip, false);
+                    }
+                    sub_keys[j] = (kv ^ rev_mask) | u64_from_u32(j);
+                    j = j + 1u32;
+                }
+            } else {
+                while j < m {
+                    let id = order[lo + j];
+                    sub_tmp[j] = id;
+                    let kv = extract_key_6(data, spans[id], skip, true) ^ rev_mask;
+                    sub_keys[j] = kv | u64_from_u32(j);
+                    j = j + 1u32;
+                }
+            }
+            sort_u64_inplace(&sub_keys, m, &qs_lo, &qs_hi);
+        }
+        j = 0u32;
+        while j < m {
+            order[lo + j] = sub_tmp[u32_low(sub_keys[j] & idx_mask)];
+            j = j + 1u32;
+        }
+        sub_run.lo = lo;
+        sub_run.m = m;
+        sub_run.skip = skip;
+        sub_run.key_bytes = key_bytes;
+        sub_run.key_mask = key_mask;
+        sub_run.idx_mask = idx_mask;
+        dispatch_equal_runs(data, spans, &order, &sub_keys, &sub_run, &work);
+    }
+
+    let out_buf: Array<U8> = [];
+    let _ = bytes_buf_reserve(&out_buf, OUT_FLUSH_THRESH + 4096u32);
+    if opts.unique {
+        if n > 0u32 {
+            var prev_sp = spans[order[0u32]];
+            let p0 = u32_low(prev_sp);
+            let _ = dw_bytes_append_slice(&out_buf, data, p0, p0 + u32_high(prev_sp) + 1u32);
+            i = 1u32;
+            while i < n {
+                let cur_sp = spans[order[i]];
+                var same = false;
+                if u32_high(prev_sp) == u32_high(cur_sp) {
+                    if fold_case {
+                        same = cmp_bytes_fold_from(data, prev_sp, cur_sp, 0u32) == 0;
+                    } else {
+                        same = dw_bytes_equal(data, u32_low(prev_sp), data, u32_low(cur_sp), u32_high(prev_sp));
+                    }
+                }
+                if !same {
+                    let s = u32_low(cur_sp);
+                    let _ = dw_bytes_append_slice(&out_buf, data, s, s + u32_high(cur_sp) + 1u32);
+                    if out_buf.length >= OUT_FLUSH_THRESH {
+                        let rc = flush_out_buf(w, &out_buf);
+                        if rc != 0 { return rc; }
+                    }
+                    prev_sp = cur_sp;
+                }
+                i = i + 1u32;
+            }
+        }
+    } else {
+        i = 0u32;
+        while i < n {
+            let sp = spans[order[i]];
+            let s = u32_low(sp);
+            let _ = dw_bytes_append_slice(&out_buf, data, s, s + u32_high(sp) + 1u32);
+            if out_buf.length >= OUT_FLUSH_THRESH {
+                let rc = flush_out_buf(w, &out_buf);
+                if rc != 0 { return rc; }
+            }
+            i = i + 1u32;
+        }
+    }
+    flush_out_buf(w, &out_buf)
+}
+
+// ============================================================================
+// Top-level dispatch & entry point
+// ============================================================================
+
+local fn sort_and_emit(data: &Array<U8>, opts: &SortOpts, w: &Writer) -> I32 {
+    if data.length == 0u32 { return 0; }
+
+    // Fast Path 1: Canonical I32 numeric sort (e.g., nums500k.txt with -n).
+    if opts.numeric {
+        let vals: Array<I32> = [];
+        if try_parse_canonical_i32_lines(data, &vals) {
+            return run_canonical_i32_sort(&vals, opts, w);
+        }
+        let spans: Array<U64> = [];
+        let _ = index_lines(data, &spans);
+        return run_general_numeric_sort(data, &spans, opts, w);
+    }
+
+    // Fast Path 2: Short-line (<= 7 bytes, no NUL) lexicographic sort (e.g., -u / -r on nums500k.txt).
+    if !opts.fold_case {
+        let keys: Array<U64> = [];
+        if try_pack_short_lines(data, &keys) {
+            return run_short_line_lex_sort(&keys, opts, w);
+        }
+    }
+
+    // General Path: Adaptive common-prefix 5/6-byte radix sort (e.g., log50m.txt, arbitrary files).
+    let spans: Array<U64> = [];
+    let _ = index_lines(data, &spans);
+    run_general_lex_sort(data, &spans, opts, w)
+}
+
+pub fn main() -> I32 {
+    let opts = SortOpts::{
+        numeric: false
+        reverse: false
+        unique: false
+        fold_case: false
+        stable: false
+        parallel: 1u32
+        has_output: false
+        show_help: false
+        show_version: false
+    };
+    let out_path: Array<U8> = [];
+    let file_paths: Array<U8> = [];
+    let file_spans: Array<U64> = [];
+
+    let parse_rc = parse_cli(&opts, &out_path, &file_paths, &file_spans);
+    if parse_rc != 0 { return parse_rc; }
+
+    if opts.show_help {
+        let _ = write_ln("Usage: dwsort [OPTION]... [FILE]...");
+        let _ = write_ln("Sort lines of text files in C-locale byte or numeric order.");
+        let _ = write_ln("  -n, --numeric-sort     compare according to string numerical value");
+        let _ = write_ln("  -r, --reverse          reverse the result of comparisons");
+        let _ = write_ln("  -u, --unique           output only the first of an equal run");
+        let _ = write_ln("  -f, --ignore-case      fold lower case to upper case characters");
+        let _ = write_ln("  -s, --stable           stabilize sort by disabling last-resort comparison");
+        let _ = write_ln("  -o, --output=FILE      write result to FILE instead of standard output");
+        let _ = write_ln("      --parallel=N       set parallelism level N");
+        return 0;
+    }
+    if opts.show_version {
+        let _ = write_ln("dwsort (Dewdrop) 0.1.0");
+        return 0;
+    }
+
+    let data: Array<U8> = [];
+    let read_rc = read_all_inputs(&file_paths, &file_spans, &data);
+    if read_rc != 0 { return read_rc; }
+
+    if opts.has_output {
+        let out_file = match fs_create_bytes(&out_path) {
+            Ok(f) => f
+            Err(_) => { return err_opt("cannot create output file: ", &out_path); }
+        };
+        let w = file_writer_with_cap(out_file, IO_BUF_CAP);
+        let rc = sort_and_emit(&data, &opts, &w);
+        let flush_res = w.flush();
+        let close_res = file_close(out_file);
+        if rc != 0 { return rc; }
+        match flush_res {
+            Err(_) => { return err_msg("flush failed"); }
+            Ok(_) => {}
+        }
+        match close_res {
+            Err(_) => { return err_msg("close failed"); }
+            Ok(_) => {}
+        }
+        return 0;
+    }
+
+    let w = Writer::stdout_with_cap(IO_BUF_CAP);
+    let rc = sort_and_emit(&data, &opts, &w);
+    if rc != 0 { return rc; }
+    match w.flush() {
+        Err(_) => { return err_msg("flush failed"); }
+        Ok(_) => {}
+    }
+    0
+}

@@ -170,6 +170,22 @@ fn bg_blur_u32_opt(grid: &mut [u32], tmp: &mut [u32]) {
                         z += 8;
                     }
                 }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    use std::arch::aarch64::*;
+                    while z + 4 <= BG_DEPTH {
+                        let m2 = vld1q_u32(p.sub(2 * BG_DEPTH).add(z));
+                        let m1 = vld1q_u32(p.sub(BG_DEPTH).add(z));
+                        let c0 = vld1q_u32(p.add(z));
+                        let p1 = vld1q_u32(p.add(BG_DEPTH + z));
+                        let p2 = vld1q_u32(p.add(2 * BG_DEPTH + z));
+                        let s1 = vaddq_u32(m2, p2);
+                        let s4 = vshlq_n_u32(vaddq_u32(vaddq_u32(m1, p1), c0), 2);
+                        let s2 = vshlq_n_u32(c0, 1);
+                        vst1q_u32(q.add(z), vaddq_u32(vaddq_u32(s1, s4), s2));
+                        z += 4;
+                    }
+                }
                 while z < BG_DEPTH {
                     *q.add(z) = *p.sub(2 * BG_DEPTH).add(z)
                         + 4 * (*p.sub(BG_DEPTH).add(z) + *p.add(BG_DEPTH + z))
@@ -210,6 +226,44 @@ fn bg_blur_u32_opt(grid: &mut [u32], tmp: &mut [u32]) {
                     let s6 = _mm256_add_epi32(_mm256_slli_epi32(c0, 2), _mm256_slli_epi32(c0, 1));
                     _mm256_storeu_si256(q.add(i) as *mut __m256i, _mm256_add_epi32(_mm256_add_epi32(s1, s4), s6));
                     i += 8;
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::arch::aarch64::*;
+                while i + 8 <= row_stride {
+                    let m2a = vld1q_u32(p.sub(2 * row_stride).add(i));
+                    let m1a = vld1q_u32(p.sub(row_stride).add(i));
+                    let c0a = vld1q_u32(p.add(i));
+                    let p1a = vld1q_u32(p.add(row_stride + i));
+                    let p2a = vld1q_u32(p.add(2 * row_stride + i));
+                    let s1a = vaddq_u32(m2a, p2a);
+                    let s4a = vshlq_n_u32(vaddq_u32(vaddq_u32(m1a, p1a), c0a), 2);
+                    let s2a = vshlq_n_u32(c0a, 1);
+                    vst1q_u32(q.add(i), vaddq_u32(vaddq_u32(s1a, s4a), s2a));
+
+                    let m2b = vld1q_u32(p.sub(2 * row_stride).add(i + 4));
+                    let m1b = vld1q_u32(p.sub(row_stride).add(i + 4));
+                    let c0b = vld1q_u32(p.add(i + 4));
+                    let p1b = vld1q_u32(p.add(row_stride + i + 4));
+                    let p2b = vld1q_u32(p.add(2 * row_stride + i + 4));
+                    let s1b = vaddq_u32(m2b, p2b);
+                    let s4b = vshlq_n_u32(vaddq_u32(vaddq_u32(m1b, p1b), c0b), 2);
+                    let s2b = vshlq_n_u32(c0b, 1);
+                    vst1q_u32(q.add(i + 4), vaddq_u32(vaddq_u32(s1b, s4b), s2b));
+                    i += 8;
+                }
+                while i + 4 <= row_stride {
+                    let m2 = vld1q_u32(p.sub(2 * row_stride).add(i));
+                    let m1 = vld1q_u32(p.sub(row_stride).add(i));
+                    let c0 = vld1q_u32(p.add(i));
+                    let p1 = vld1q_u32(p.add(row_stride + i));
+                    let p2 = vld1q_u32(p.add(2 * row_stride + i));
+                    let s1 = vaddq_u32(m2, p2);
+                    let s4 = vshlq_n_u32(vaddq_u32(vaddq_u32(m1, p1), c0), 2);
+                    let s2 = vshlq_n_u32(c0, 1);
+                    vst1q_u32(q.add(i), vaddq_u32(vaddq_u32(s1, s4), s2));
+                    i += 4;
                 }
             }
             while i < row_stride {
@@ -332,7 +386,7 @@ fn cp_make() -> (Vec<u16>, [u8; 1024]) {
             } else {
                 32 + (384 * (x + y)) / CP_N
             };
-            if (((x / 32 + y / 32) & 1) == 1) {
+            if ((x / 32 + y / 32) & 1) == 1 {
                 base += 160;
             }
             let r = splitmix64_next(&mut state);
@@ -776,6 +830,11 @@ fn bench_nl_means_optimized(img: &[f64], pad: &[f64], w: &mut NlWork) -> u64 {
             use std::arch::x86_64::*;
             (_mm256_set1_pd(1.0), _mm256_setzero_pd(), _mm256_set1_pd(180.0))
         };
+        #[cfg(target_arch = "aarch64")]
+        let (v_one, v_zero, v_180) = {
+            use std::arch::aarch64::*;
+            (vdupq_n_f64(1.0), vdupq_n_f64(0.0), vdupq_n_f64(180.0))
+        };
 
         for dy in -(NL_RADIUS as isize)..=(NL_RADIUS as isize) {
             for dx in -(NL_RADIUS as isize)..=(NL_RADIUS as isize) {
@@ -802,6 +861,28 @@ fn bench_nl_means_optimized(img: &[f64], pad: &[f64], w: &mut NlWork) -> u64 {
                             _mm256_storeu_pd(dr.add(x), d2);
                             _mm256_storeu_pd(csp.add(x), _mm256_add_pd(_mm256_loadu_pd(csp.add(x)), d2));
                             x += 4;
+                        }
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        use std::arch::aarch64::*;
+                        while x + 4 <= NL_P {
+                            let d0 = vsubq_f64(vld1q_f64(a.add(x)), vld1q_f64(b.add(x)));
+                            let d1 = vsubq_f64(vld1q_f64(a.add(x + 2)), vld1q_f64(b.add(x + 2)));
+                            let d2_0 = vmulq_f64(d0, d0);
+                            let d2_1 = vmulq_f64(d1, d1);
+                            vst1q_f64(dr.add(x), d2_0);
+                            vst1q_f64(dr.add(x + 2), d2_1);
+                            vst1q_f64(csp.add(x), vaddq_f64(vld1q_f64(csp.add(x)), d2_0));
+                            vst1q_f64(csp.add(x + 2), vaddq_f64(vld1q_f64(csp.add(x + 2)), d2_1));
+                            x += 4;
+                        }
+                        while x + 2 <= NL_P {
+                            let d0 = vsubq_f64(vld1q_f64(a.add(x)), vld1q_f64(b.add(x)));
+                            let d2_0 = vmulq_f64(d0, d0);
+                            vst1q_f64(dr.add(x), d2_0);
+                            vst1q_f64(csp.add(x), vaddq_f64(vld1q_f64(csp.add(x)), d2_0));
+                            x += 2;
                         }
                     }
                     while x < NL_P {
@@ -831,6 +912,31 @@ fn bench_nl_means_optimized(img: &[f64], pad: &[f64], w: &mut NlWork) -> u64 {
                                 _mm256_storeu_pd(dr_new.add(x), d2);
                                 _mm256_storeu_pd(csp.add(x), _mm256_add_pd(_mm256_sub_pd(_mm256_loadu_pd(csp.add(x)), old), d2));
                                 x += 4;
+                            }
+                        }
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            use std::arch::aarch64::*;
+                            while x + 4 <= NL_P {
+                                let d0 = vsubq_f64(vld1q_f64(a.add(x)), vld1q_f64(b.add(x)));
+                                let d1 = vsubq_f64(vld1q_f64(a.add(x + 2)), vld1q_f64(b.add(x + 2)));
+                                let d2_0 = vmulq_f64(d0, d0);
+                                let d2_1 = vmulq_f64(d1, d1);
+                                let old0 = vld1q_f64(dr_old.add(x));
+                                let old1 = vld1q_f64(dr_old.add(x + 2));
+                                vst1q_f64(dr_new.add(x), d2_0);
+                                vst1q_f64(dr_new.add(x + 2), d2_1);
+                                vst1q_f64(csp.add(x), vaddq_f64(vsubq_f64(vld1q_f64(csp.add(x)), old0), d2_0));
+                                vst1q_f64(csp.add(x + 2), vaddq_f64(vsubq_f64(vld1q_f64(csp.add(x + 2)), old1), d2_1));
+                                x += 4;
+                            }
+                            while x + 2 <= NL_P {
+                                let d0 = vsubq_f64(vld1q_f64(a.add(x)), vld1q_f64(b.add(x)));
+                                let d2_0 = vmulq_f64(d0, d0);
+                                let old0 = vld1q_f64(dr_old.add(x));
+                                vst1q_f64(dr_new.add(x), d2_0);
+                                vst1q_f64(csp.add(x), vaddq_f64(vsubq_f64(vld1q_f64(csp.add(x)), old0), d2_0));
+                                x += 2;
                             }
                         }
                         while x < NL_P {
@@ -875,6 +981,37 @@ fn bench_nl_means_optimized(img: &[f64], pad: &[f64], w: &mut NlWork) -> u64 {
                             _mm256_storeu_pd(w_row.add(x), _mm256_add_pd(_mm256_loadu_pd(w_row.add(x)), vw0));
                             _mm256_storeu_pd(s_row.add(x + 4), _mm256_add_pd(_mm256_loadu_pd(s_row.add(x + 4)), _mm256_mul_pd(vw1, _mm256_loadu_pd(nbr.add(x + 4)))));
                             _mm256_storeu_pd(w_row.add(x + 4), _mm256_add_pd(_mm256_loadu_pd(w_row.add(x + 4)), vw1));
+                            x += 8;
+                        }
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        use std::arch::aarch64::*;
+                        while x + 8 <= NL_N {
+                            let vd0 = vsubq_f64(vld1q_f64(prp.add(x + NL_SIDE)), vld1q_f64(prp.add(x)));
+                            let vd1 = vsubq_f64(vld1q_f64(prp.add(x + 2 + NL_SIDE)), vld1q_f64(prp.add(x + 2)));
+                            let vd2 = vsubq_f64(vld1q_f64(prp.add(x + 4 + NL_SIDE)), vld1q_f64(prp.add(x + 4)));
+                            let vd3 = vsubq_f64(vld1q_f64(prp.add(x + 6 + NL_SIDE)), vld1q_f64(prp.add(x + 6)));
+                            let mut vw0 = vmaxq_f64(vsubq_f64(v_one, vdivq_f64(vd0, v_180)), v_zero);
+                            let mut vw1 = vmaxq_f64(vsubq_f64(v_one, vdivq_f64(vd1, v_180)), v_zero);
+                            let mut vw2 = vmaxq_f64(vsubq_f64(v_one, vdivq_f64(vd2, v_180)), v_zero);
+                            let mut vw3 = vmaxq_f64(vsubq_f64(v_one, vdivq_f64(vd3, v_180)), v_zero);
+                            vw0 = vmulq_f64(vw0, vw0); vw1 = vmulq_f64(vw1, vw1); vw2 = vmulq_f64(vw2, vw2); vw3 = vmulq_f64(vw3, vw3);
+                            vw0 = vmulq_f64(vw0, vw0); vw1 = vmulq_f64(vw1, vw1); vw2 = vmulq_f64(vw2, vw2); vw3 = vmulq_f64(vw3, vw3);
+                            vw0 = vmulq_f64(vw0, vw0); vw1 = vmulq_f64(vw1, vw1); vw2 = vmulq_f64(vw2, vw2); vw3 = vmulq_f64(vw3, vw3);
+                            vw0 = vmulq_f64(vw0, vw0); vw1 = vmulq_f64(vw1, vw1); vw2 = vmulq_f64(vw2, vw2); vw3 = vmulq_f64(vw3, vw3);
+                            vw0 = vmulq_f64(vw0, vw0); vw1 = vmulq_f64(vw1, vw1); vw2 = vmulq_f64(vw2, vw2); vw3 = vmulq_f64(vw3, vw3);
+                            vw0 = vmulq_f64(vw0, vw0); vw1 = vmulq_f64(vw1, vw1); vw2 = vmulq_f64(vw2, vw2); vw3 = vmulq_f64(vw3, vw3);
+                            vw0 = vmulq_f64(vw0, vw0); vw1 = vmulq_f64(vw1, vw1); vw2 = vmulq_f64(vw2, vw2); vw3 = vmulq_f64(vw3, vw3);
+                            vw0 = vmulq_f64(vw0, vw0); vw1 = vmulq_f64(vw1, vw1); vw2 = vmulq_f64(vw2, vw2); vw3 = vmulq_f64(vw3, vw3);
+                            vst1q_f64(s_row.add(x), vaddq_f64(vld1q_f64(s_row.add(x)), vmulq_f64(vw0, vld1q_f64(nbr.add(x)))));
+                            vst1q_f64(w_row.add(x), vaddq_f64(vld1q_f64(w_row.add(x)), vw0));
+                            vst1q_f64(s_row.add(x + 2), vaddq_f64(vld1q_f64(s_row.add(x + 2)), vmulq_f64(vw1, vld1q_f64(nbr.add(x + 2)))));
+                            vst1q_f64(w_row.add(x + 2), vaddq_f64(vld1q_f64(w_row.add(x + 2)), vw1));
+                            vst1q_f64(s_row.add(x + 4), vaddq_f64(vld1q_f64(s_row.add(x + 4)), vmulq_f64(vw2, vld1q_f64(nbr.add(x + 4)))));
+                            vst1q_f64(w_row.add(x + 4), vaddq_f64(vld1q_f64(w_row.add(x + 4)), vw2));
+                            vst1q_f64(s_row.add(x + 6), vaddq_f64(vld1q_f64(s_row.add(x + 6)), vmulq_f64(vw3, vld1q_f64(nbr.add(x + 6)))));
+                            vst1q_f64(w_row.add(x + 6), vaddq_f64(vld1q_f64(w_row.add(x + 6)), vw3));
                             x += 8;
                         }
                     }
@@ -964,6 +1101,48 @@ unsafe fn jac_stencil_row_opt(r_up: *const f64, r_mid: *const f64, r_dn: *const 
             s = _mm256_add_pd(s, vu);
             _mm256_storeu_pd(dst.add(j), _mm256_mul_pd(v02, s));
             j += 4;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let v02 = vdupq_n_f64(0.2);
+        while j + 4 <= JAC_N - 1 {
+            let vc0 = vld1q_f64(r_mid.add(j));
+            let vl0 = vld1q_f64(r_mid.add(j - 1));
+            let vr0 = vld1q_f64(r_mid.add(j + 1));
+            let vd0 = vld1q_f64(r_dn.add(j));
+            let vu0 = vld1q_f64(r_up.add(j));
+            let mut s0 = vaddq_f64(vc0, vl0);
+            s0 = vaddq_f64(s0, vr0);
+            s0 = vaddq_f64(s0, vd0);
+            s0 = vaddq_f64(s0, vu0);
+            vst1q_f64(dst.add(j), vmulq_f64(v02, s0));
+
+            let vc1 = vld1q_f64(r_mid.add(j + 2));
+            let vl1 = vld1q_f64(r_mid.add(j + 1));
+            let vr1 = vld1q_f64(r_mid.add(j + 3));
+            let vd1 = vld1q_f64(r_dn.add(j + 2));
+            let vu1 = vld1q_f64(r_up.add(j + 2));
+            let mut s1 = vaddq_f64(vc1, vl1);
+            s1 = vaddq_f64(s1, vr1);
+            s1 = vaddq_f64(s1, vd1);
+            s1 = vaddq_f64(s1, vu1);
+            vst1q_f64(dst.add(j + 2), vmulq_f64(v02, s1));
+            j += 4;
+        }
+        while j + 2 <= JAC_N - 1 {
+            let vc = vld1q_f64(r_mid.add(j));
+            let vl = vld1q_f64(r_mid.add(j - 1));
+            let vr = vld1q_f64(r_mid.add(j + 1));
+            let vd = vld1q_f64(r_dn.add(j));
+            let vu = vld1q_f64(r_up.add(j));
+            let mut s = vaddq_f64(vc, vl);
+            s = vaddq_f64(s, vr);
+            s = vaddq_f64(s, vd);
+            s = vaddq_f64(s, vu);
+            vst1q_f64(dst.add(j), vmulq_f64(v02, s));
+            j += 2;
         }
     }
     while j < JAC_N - 1 {

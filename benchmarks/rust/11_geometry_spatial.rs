@@ -725,7 +725,112 @@ fn bench_triangle_raster_optimized(tris: &TriData, fb: &mut [u32]) -> u64 {
     fb_checksum(fb)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn bench_triangle_raster_optimized(tris: &TriData, fb: &mut [u32]) -> u64 {
+    use std::arch::aarch64::*;
+
+    fb.fill(0);
+    unsafe {
+        let fb_ptr = fb.as_mut_ptr();
+        let lanes_arr: [i32; 4] = [0, 1, 2, 3];
+        let v_lanes = vld1q_s32(lanes_arr.as_ptr());
+
+        for t in 0..TRI_N {
+            let (x0, y0) = (*tris.x0.get_unchecked(t), *tris.y0.get_unchecked(t));
+            let (x1, y1) = (*tris.x1.get_unchecked(t), *tris.y1.get_unchecked(t));
+            let (x2, y2) = (*tris.x2.get_unchecked(t), *tris.y2.get_unchecked(t));
+            let col = *tris.col.get_unchecked(t);
+
+            let min_x = x0.min(x1).min(x2).max(0);
+            let max_x = x0.max(x1).max(x2).min(FB_W as i32 - 1);
+            let min_y = y0.min(y1).min(y2).max(0);
+            let max_y = y0.max(y1).max(y2).min(FB_H as i32 - 1);
+            if min_x > max_x || min_y > max_y {
+                continue;
+            }
+
+            let (dx0, dy0) = (y0 - y1, x1 - x0);
+            let (dx1, dy1) = (y1 - y2, x2 - x1);
+            let (dx2, dy2) = (y2 - y0, x0 - x2);
+
+            let mut row_e0 = dy0 * (min_y - y0) + dx0 * (min_x - x0);
+            let mut row_e1 = dy1 * (min_y - y1) + dx1 * (min_x - x1);
+            let mut row_e2 = dy2 * (min_y - y2) + dx2 * (min_x - x2);
+
+            let v_init0 = vmulq_s32(vdupq_n_s32(dx0), v_lanes);
+            let v_init1 = vmulq_s32(vdupq_n_s32(dx1), v_lanes);
+            let v_init2 = vmulq_s32(vdupq_n_s32(dx2), v_lanes);
+            let v_step0_4 = vdupq_n_s32(dx0 * 4);
+            let v_step1_4 = vdupq_n_s32(dx1 * 4);
+            let v_step2_4 = vdupq_n_s32(dx2 * 4);
+            let v_step0_8 = vdupq_n_s32(dx0 * 8);
+            let v_step1_8 = vdupq_n_s32(dx1 * 8);
+            let v_step2_8 = vdupq_n_s32(dx2 * 8);
+            let v_col = vdupq_n_u32(col);
+
+            for py in min_y..=max_y {
+                let row_ptr = fb_ptr.add((py as usize) << 8);
+                let mut ve0a = vaddq_s32(vdupq_n_s32(row_e0), v_init0);
+                let mut ve1a = vaddq_s32(vdupq_n_s32(row_e1), v_init1);
+                let mut ve2a = vaddq_s32(vdupq_n_s32(row_e2), v_init2);
+                let mut ve0b = vaddq_s32(ve0a, v_step0_4);
+                let mut ve1b = vaddq_s32(ve1a, v_step1_4);
+                let mut ve2b = vaddq_s32(ve2a, v_step2_4);
+                let mut px = min_x;
+                while px + 7 <= max_x {
+                    let vora = vorrq_s32(vorrq_s32(ve0a, ve1a), ve2a);
+                    let vorb = vorrq_s32(vorrq_s32(ve0b, ve1b), ve2b);
+                    let maska = vcgezq_s32(vora);
+                    let maskb = vcgezq_s32(vorb);
+                    let pa = row_ptr.add(px as usize);
+                    let pb = pa.add(4);
+                    let cura = vld1q_u32(pa);
+                    let curb = vld1q_u32(pb);
+                    vst1q_u32(pa, veorq_u32(cura, vandq_u32(maska, v_col)));
+                    vst1q_u32(pb, veorq_u32(curb, vandq_u32(maskb, v_col)));
+                    ve0a = vaddq_s32(ve0a, v_step0_8);
+                    ve1a = vaddq_s32(ve1a, v_step1_8);
+                    ve2a = vaddq_s32(ve2a, v_step2_8);
+                    ve0b = vaddq_s32(ve0b, v_step0_8);
+                    ve1b = vaddq_s32(ve1b, v_step1_8);
+                    ve2b = vaddq_s32(ve2b, v_step2_8);
+                    px += 8;
+                }
+                if px + 3 <= max_x {
+                    let vora = vorrq_s32(vorrq_s32(ve0a, ve1a), ve2a);
+                    let maska = vcgezq_s32(vora);
+                    let pa = row_ptr.add(px as usize);
+                    let cura = vld1q_u32(pa);
+                    vst1q_u32(pa, veorq_u32(cura, vandq_u32(maska, v_col)));
+                    ve0a = ve0b;
+                    ve1a = ve1b;
+                    ve2a = ve2b;
+                    px += 4;
+                }
+                if px <= max_x {
+                    let mut e0 = vgetq_lane_s32(ve0a, 0);
+                    let mut e1 = vgetq_lane_s32(ve1a, 0);
+                    let mut e2 = vgetq_lane_s32(ve2a, 0);
+                    while px <= max_x {
+                        if (e0 | e1 | e2) >= 0 {
+                            *row_ptr.add(px as usize) ^= col;
+                        }
+                        e0 += dx0;
+                        e1 += dx1;
+                        e2 += dx2;
+                        px += 1;
+                    }
+                }
+                row_e0 += dy0;
+                row_e1 += dy1;
+                row_e2 += dy2;
+            }
+        }
+    }
+    fb_checksum(fb)
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn bench_triangle_raster_optimized(tris: &TriData, fb: &mut [u32]) -> u64 {
     bench_triangle_raster_idiomatic(tris, fb)
 }

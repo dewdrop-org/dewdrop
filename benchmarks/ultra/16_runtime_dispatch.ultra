@@ -1,0 +1,1719 @@
+# Suite 16: Schedulers, Loop Nesting, Conjugate Gradient & Factorization
+# 1. richards           (OS task scheduler simulation: struct+linked-list dispatch vs flat SoA+bitmask scheduler)
+# 2. havlak             (CFG loop-nesting forest finder: adj-list+2-pass UF vs flat CSR+path-halving UF+stamp array)
+# 3. conjugate_gradient (Sparse SPD Conjugate Gradient, N=8192, 30 iters: separate passes vs fused SpMV/dot)
+# 4. factor_rho         (Factor 2000 31-bit odd ints: trial+MR+Floyd rho vs prime-wheel+Montgomery MR+Brent batched rho)
+
+use ./bench_common
+use std/float64
+
+# Unsigned 64-bit remainder v % m for small positive m (< 2^30).
+io u64_rem (v, m) -> i64
+  if v >= 0
+    return v % m
+  end
+  low = v & 0x7FFFFFFFFFFFFFFF
+  (((0x4000000000000000 % m) * 2) + (low % m)) % m
+
+const DEBRUIJN64 = [
+   0,  1, 48,  2, 57, 49, 28,  3,
+  61, 58, 50, 42, 38, 29, 17,  4,
+  62, 55, 59, 36, 53, 51, 43, 22,
+  45, 39, 33, 30, 24, 18, 12,  5,
+  63, 47, 56, 27, 60, 41, 37, 16,
+  54, 35, 52, 21, 44, 32, 23, 11,
+  46, 26, 40, 15, 34, 20, 31, 10,
+  25, 14, 19,  9, 13,  8,  7,  6
+]
+
+io ctz64 (x) -> i64
+  lsb = x & (0 - x)
+  idx = ((lsb * 0x03F79D71B4CB0A89) >> 58) & 63
+  const_get DEBRUIJN64 idx
+
+# ============================================================================
+# 1. Richards (OS task scheduler simulation)
+# ============================================================================
+
+struct RPacket (
+  next,
+  task,
+  is_work,
+  datum,
+  d0,
+  d1,
+  d2,
+  d3
+)
+
+struct RTask (
+  waiting,
+  holding,
+  input,
+  control,
+  count,
+  destination,
+  work_queue,
+  device_queue,
+  pending
+)
+
+struct RSystem (
+  t0,
+  t1,
+  t2,
+  t3,
+  t4,
+  t5,
+  current,
+  queued,
+  held,
+  datum_sum
+)
+
+io r_get_task (sys:RSystem, idx) -> i64
+  if idx == 0; return sys.t0; end
+  if idx == 1; return sys.t1; end
+  if idx == 2; return sys.t2; end
+  if idx == 3; return sys.t3; end
+  if idx == 4; return sys.t4; end
+  sys.t5
+
+io r_append (queue_p, pkt_p) -> i64
+  pkt:RPacket = pkt_p
+  pkt.next = 0
+  if queue_p == 0
+    return pkt_p
+  end
+  last_p = queue_p
+  while 1
+    last:RPacket = last_p
+    if last.next == 0
+      last.next = pkt_p
+      break
+    end
+    last_p = last.next
+  end
+  queue_p
+
+io r_wait (sys:RSystem) -> i64
+  t:RTask = r_get_task sys sys.current
+  t.waiting = 1
+  sys.current
+
+io r_hold (sys:RSystem) -> i64
+  sys.held = sys.held + 1
+  t:RTask = r_get_task sys sys.current
+  t.holding = 1
+  sys.current - 1
+
+io r_release (sys:RSystem, task) -> i64
+  t:RTask = r_get_task sys task
+  t.holding = 0
+  if task > sys.current then task else sys.current end
+
+io r_send (sys:RSystem, pkt_p) -> i64
+  pkt:RPacket = pkt_p
+  task = pkt.task
+  sys.queued = sys.queued + 1
+  pkt.task = sys.current
+  t:RTask = r_get_task sys task
+  had_none = if t.input == 0 then 1 else 0 end
+  t.input = r_append t.input pkt_p
+  if had_none != 0 && task > sys.current then task else sys.current end
+
+io r_idler (sys:RSystem, t:RTask) -> i64
+  t.count = t.count - 1
+  if t.count == 0
+    return r_hold sys
+  end
+  if (t.control & 1) == 0
+    t.control = t.control >> 1
+    return r_release sys 4
+  end
+  t.control = (t.control >> 1) ^ 53256
+  r_release sys 5
+
+io r_worker (sys:RSystem, t:RTask, work_p) -> i64
+  if work_p == 0
+    return r_wait sys
+  end
+  t.destination = if t.destination == 2 then 3 else 2 end
+  work:RPacket = work_p
+  work.task = t.destination
+  work.datum = 0
+  c = t.count
+  c = (c % 26) + 1; work.d0 = 64 + c
+  c = (c % 26) + 1; work.d1 = 64 + c
+  c = (c % 26) + 1; work.d2 = 64 + c
+  c = (c % 26) + 1; work.d3 = 64 + c
+  t.count = c
+  r_send sys work_p
+
+io r_handler (sys:RSystem, t:RTask, pkt_p) -> i64
+  if pkt_p != 0
+    pkt:RPacket = pkt_p
+    if pkt.is_work != 0
+      t.work_queue = r_append t.work_queue pkt_p
+    else
+      t.device_queue = r_append t.device_queue pkt_p
+    end
+  end
+  work_p = t.work_queue
+  if work_p == 0
+    return r_wait sys
+  end
+  work:RPacket = work_p
+  if work.datum == 4
+    t.work_queue = work.next
+    return r_send sys work_p
+  end
+  dev_p = t.device_queue
+  if dev_p == 0
+    return r_wait sys
+  end
+  dev:RPacket = dev_p
+  t.device_queue = dev.next
+  wd = work.datum
+  if wd == 0; dev.datum = work.d0
+  elif wd == 1; dev.datum = work.d1
+  elif wd == 2; dev.datum = work.d2
+  else; dev.datum = work.d3
+  end
+  work.datum = wd + 1
+  r_send sys dev_p
+
+io r_device (sys:RSystem, t:RTask, pkt_p) -> i64
+  if pkt_p != 0
+    t.pending = pkt_p
+    return r_hold sys
+  end
+  if t.pending == 0
+    return r_wait sys
+  end
+  p_p = t.pending
+  t.pending = 0
+  p:RPacket = p_p
+  sys.datum_sum = sys.datum_sum + p.datum
+  r_send sys p_p
+
+io r_run (sys:RSystem, task) -> i64
+  t:RTask = r_get_task sys task
+  pkt_p = 0
+  if t.waiting != 0 && t.input != 0
+    pkt_p = t.input
+    pkt:RPacket = pkt_p
+    t.input = pkt.next
+    t.waiting = 0
+  end
+  sys.current = task
+  if task == 0; return r_idler sys t; end
+  if task == 1; return r_worker sys t pkt_p; end
+  if task == 2 || task == 3; return r_handler sys t pkt_p; end
+  r_device sys t pkt_p
+
+io bench_richards_idiomatic (rcount) -> i64
+  sys = alloc RSystem
+  t0 = alloc RTask; t1 = alloc RTask; t2 = alloc RTask
+  t3 = alloc RTask; t4 = alloc RTask; t5 = alloc RTask
+  sys.t0 = t0; sys.t1 = t1; sys.t2 = t2
+  sys.t3 = t3; sys.t4 = t4; sys.t5 = t5
+  sys.current = 0; sys.queued = 0; sys.held = 0; sys.datum_sum = 0
+
+  t0.control = 1
+  t0.count = rcount
+
+  t1.waiting = 1
+  t1.destination = 2
+  for i 0 2
+    p = alloc RPacket
+    p.task = 1
+    p.is_work = 1
+    t1.input = r_append t1.input p
+  end
+
+  t2.waiting = 1
+  for i 0 3
+    p = alloc RPacket
+    p.task = 4
+    p.is_work = 0
+    t2.input = r_append t2.input p
+  end
+
+  t3.waiting = 1
+  for i 0 3
+    p = alloc RPacket
+    p.task = 5
+    p.is_work = 0
+    t3.input = r_append t3.input p
+  end
+
+  t4.waiting = 1
+  t5.waiting = 1
+
+  task = 5
+  while task >= 0
+    t:RTask = r_get_task sys task
+    if t.holding != 0 || (t.waiting != 0 && t.input == 0)
+      task -= 1
+    else
+      task = r_run sys task
+    end
+  end
+
+  (sys.queued << 32) ^ (sys.held * 2654435761) ^ (sys.datum_sum * 0x9e3779b97f4a7c15) ^ (t0.control & 0xFFFFFFFF)
+
+const R_MSB6 = [
+  -1, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+   4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+   5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+   5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5
+]
+
+io bench_richards_optimized (rcount, pkt_next:i32[], pkt_task:i32[], pkt_work:i32[], pkt_datum:i32[], pkt_data:i64[], in_head:i32[], in_tail:i32[], wk_head:i32[], wk_tail:i32[], dv_head:i32[], dv_tail:i32[], dev_pending:i32[]) -> i64
+  pkt_next[0] = 1; pkt_next[1] = -1; pkt_next[2] = 3; pkt_next[3] = 4
+  pkt_next[4] = -1; pkt_next[5] = 6; pkt_next[6] = 7; pkt_next[7] = -1
+  pkt_task[0] = 1; pkt_task[1] = 1; pkt_task[2] = 4; pkt_task[3] = 4
+  pkt_task[4] = 4; pkt_task[5] = 5; pkt_task[6] = 5; pkt_task[7] = 5
+  pkt_work[0] = 1; pkt_work[1] = 1; pkt_work[2] = 0; pkt_work[3] = 0
+  pkt_work[4] = 0; pkt_work[5] = 0; pkt_work[6] = 0; pkt_work[7] = 0
+  for i 0 8
+    pkt_datum[i] = 0
+    pkt_data[i] = 0
+  end
+
+  in_head[0] = -1; in_head[1] = 0; in_head[2] = 2; in_head[3] = 5; in_head[4] = -1; in_head[5] = -1
+  in_tail[0] = -1; in_tail[1] = 1; in_tail[2] = 4; in_tail[3] = 7; in_tail[4] = -1; in_tail[5] = -1
+  wk_head[0] = -1; wk_head[1] = -1
+  wk_tail[0] = -1; wk_tail[1] = -1
+  dv_head[0] = -1; dv_head[1] = -1
+  dv_tail[0] = -1; dv_tail[1] = -1
+  dev_pending[0] = -1; dev_pending[1] = -1
+
+  waiting_mask = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5)
+  holding_mask = 0
+  runnable_mask = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3)
+
+  idler_control = 1
+  idler_count = rcount
+  worker_dest = 2
+  worker_count = 0
+
+  queued = 0
+  held = 0
+  datum_sum = 0
+
+  while runnable_mask != 0
+    cur = const_get R_MSB6 runnable_mask
+    bit = 1 << cur
+    pkt = -1
+    if (waiting_mask & bit) != 0 && in_head[cur] >= 0
+      pkt = in_head[cur]
+      nxt = pkt_next[pkt]
+      in_head[cur] = nxt
+      if nxt < 0; in_tail[cur] = -1; end
+      waiting_mask = waiting_mask & (63 ^ bit)
+    end
+
+    send_pkt = -1
+    if cur == 0
+      idler_count -= 1
+      if idler_count == 0
+        held += 1
+        holding_mask = holding_mask | bit
+        runnable_mask = runnable_mask & (63 ^ bit)
+      else
+        rel = 0
+        if (idler_control & 1) == 0
+          idler_control = idler_control >> 1
+          rel = 4
+        else
+          idler_control = (idler_control >> 1) ^ 53256
+          rel = 5
+        end
+        rbit = 1 << rel
+        holding_mask = holding_mask & (63 ^ rbit)
+        if (waiting_mask & rbit) == 0 || in_head[rel] >= 0
+          runnable_mask = runnable_mask | rbit
+        end
+      end
+    elif cur == 1
+      if pkt < 0
+        waiting_mask = waiting_mask | bit
+        if in_head[cur] < 0
+          runnable_mask = runnable_mask & (63 ^ bit)
+        end
+      else
+        worker_dest = if worker_dest == 2 then 3 else 2 end
+        pkt_task[pkt] = worker_dest
+        pkt_datum[pkt] = 0
+        packed = 0
+        c = worker_count
+        c = if c == 26 then 1 else c + 1 end; packed = packed | (64 + c)
+        c = if c == 26 then 1 else c + 1 end; packed = packed | ((64 + c) << 8)
+        c = if c == 26 then 1 else c + 1 end; packed = packed | ((64 + c) << 16)
+        c = if c == 26 then 1 else c + 1 end; packed = packed | ((64 + c) << 24)
+        worker_count = c
+        pkt_data[pkt] = packed
+        send_pkt = pkt
+      end
+    elif cur <= 3
+      h = cur - 2
+      if pkt >= 0
+        pkt_next[pkt] = -1
+        if pkt_work[pkt] != 0
+          if wk_head[h] < 0
+            wk_head[h] = pkt
+            wk_tail[h] = pkt
+          else
+            pkt_next[wk_tail[h]] = pkt
+            wk_tail[h] = pkt
+          end
+        else
+          if dv_head[h] < 0
+            dv_head[h] = pkt
+            dv_tail[h] = pkt
+          else
+            pkt_next[dv_tail[h]] = pkt
+            dv_tail[h] = pkt
+          end
+        end
+      end
+      wk = wk_head[h]
+      if wk < 0
+        waiting_mask = waiting_mask | bit
+        if in_head[cur] < 0; runnable_mask = runnable_mask & (63 ^ bit); end
+      elif pkt_datum[wk] == 4
+        wn = pkt_next[wk]
+        wk_head[h] = wn
+        if wn < 0; wk_tail[h] = -1; end
+        send_pkt = wk
+      else
+        dv = dv_head[h]
+        if dv < 0
+          waiting_mask = waiting_mask | bit
+          if in_head[cur] < 0; runnable_mask = runnable_mask & (63 ^ bit); end
+        else
+          dn = pkt_next[dv]
+          dv_head[h] = dn
+          if dn < 0; dv_tail[h] = -1; end
+          d = pkt_datum[wk]
+          pkt_datum[dv] = (pkt_data[wk] >> (d << 3)) & 255
+          pkt_datum[wk] = d + 1
+          send_pkt = dv
+        end
+      end
+    else
+      d = cur - 4
+      if pkt >= 0
+        dev_pending[d] = pkt
+        held += 1
+        holding_mask = holding_mask | bit
+        runnable_mask = runnable_mask & (63 ^ bit)
+      elif dev_pending[d] < 0
+        waiting_mask = waiting_mask | bit
+        if in_head[cur] < 0; runnable_mask = runnable_mask & (63 ^ bit); end
+      else
+        send_pkt = dev_pending[d]
+        dev_pending[d] = -1
+        datum_sum += pkt_datum[send_pkt]
+      end
+    end
+
+    if send_pkt >= 0
+      dst = pkt_task[send_pkt]
+      queued += 1
+      pkt_task[send_pkt] = cur
+      pkt_next[send_pkt] = -1
+      if in_head[dst] < 0
+        in_head[dst] = send_pkt
+        in_tail[dst] = send_pkt
+        dbit = 1 << dst
+        if (holding_mask & dbit) == 0
+          runnable_mask = runnable_mask | dbit
+        end
+      else
+        pkt_next[in_tail[dst]] = send_pkt
+        in_tail[dst] = send_pkt
+      end
+    end
+  end
+
+  (queued << 32) ^ (held * 2654435761) ^ (datum_sum * 0x9e3779b97f4a7c15) ^ (idler_control & 0xFFFFFFFF)
+
+# ============================================================================
+# 2. Havlak (CFG loop-nesting forest finder)
+# ============================================================================
+
+const BASE_LOOP_U = [0, 1, 1, 2, 3, 4, 5, 5, 6, 7, 8, 8, 4, 9, 9]
+const BASE_LOOP_V = [1, 2, 3, 4, 4, 5, 6, 7, 8, 8, 9, 5, 1, 0, 10]
+
+struct HGraph (
+  count,
+  edge_count,
+  succ_vecs,
+  pred_vecs,
+  succ_off,
+  succ_adj,
+  pred_off,
+  pred_adj
+)
+
+struct HavScratch (
+  max_nodes,
+  number,
+  order,
+  last,
+  stk_node,
+  stk_idx,
+  back_cnt,
+  other_cnt,
+  back_off,
+  other_off,
+  back_adj,
+  other_adj,
+  parent,
+  header,
+  pooled_stamp,
+  is_hdr_stamp,
+  pool,
+  depth,
+  stamp
+)
+
+io havlak_nest (links:vec, rng_box:i64[], at_in, depth) -> i64
+  top = at_in
+  at = at_in + 1
+  vec_push links top
+  vec_push links at
+  s = splitmix64_step rng_box[0]
+  rng_box[0] = s
+  children = 1 + (u64_rem (splitmix64_mix s) 6)
+  for c 0 children
+    s2 = splitmix64_step rng_box[0]
+    rng_box[0] = s2
+    r2 = splitmix64_mix s2
+    if (r2 & 3) == 0 && depth < 5
+      at = havlak_nest links rng_box at (depth + 1)
+    else
+      for i 0 15
+        vec_push links (at + (const_get BASE_LOOP_U i))
+        vec_push links (at + (const_get BASE_LOOP_V i))
+      end
+      at += 10
+    end
+  end
+  vec_push links at
+  vec_push links (at + 1)
+  vec_push links at
+  vec_push links top
+  at + 1
+
+io havlak_init (graphs:i64[], sc:HavScratch) -> i64
+  rng_box = array i64 1
+  rng_box[0] = 0
+  links = vec_new 4096
+  max_nodes = 0
+  max_edges = 0
+
+  for g 0 6
+    vec_clear links
+    vec_push links 0
+    vec_push links 2
+    at = 2
+    for i 0 30
+      at = havlak_nest links rng_box at 1
+    end
+    vec_push links at
+    vec_push links 1
+
+    n = at + 1
+    lcnt = vec_len links
+    m = lcnt / 2
+    if n > max_nodes; max_nodes = n; end
+    if m > max_edges; max_edges = m; end
+
+    gr = alloc HGraph
+    gr.count = n
+    gr.edge_count = m
+    sv = array i64 n
+    pv = array i64 n
+    for u 0 n
+      sv[u] = vec_new 4
+      pv[u] = vec_new 4
+    end
+    i = 0
+    while i < lcnt
+      u = links[i]
+      v = links[i + 1]
+      su:vec = sv[u]
+      vec_push su v
+      pvv:vec = pv[v]
+      vec_push pvv u
+      i += 2
+    end
+    gr.succ_vecs = sv
+    gr.pred_vecs = pv
+
+    so = array i32 (n + 1)
+    po = array i32 (n + 1)
+    so[0] = 0
+    po[0] = 0
+    for u 0 n
+      su:vec = sv[u]
+      pu:vec = pv[u]
+      so[u + 1] = so[u] + (vec_len su)
+      po[u + 1] = po[u] + (vec_len pu)
+    end
+    sa = array i32 m
+    pa = array i32 m
+    for u 0 n
+      su:vec = sv[u]
+      sl = vec_len su
+      sbase = so[u]
+      for k 0 sl
+        sa[sbase + k] = su[k]
+      end
+      pu:vec = pv[u]
+      pl = vec_len pu
+      pbase = po[u]
+      for k 0 pl
+        pa[pbase + k] = pu[k]
+      end
+    end
+    gr.succ_off = so
+    gr.succ_adj = sa
+    gr.pred_off = po
+    gr.pred_adj = pa
+    graphs[g] = gr
+  end
+
+  sc.max_nodes = max_nodes
+  sc.number = array i32 max_nodes
+  sc.order = array i32 max_nodes
+  sc.last = array i32 max_nodes
+  sc.stk_node = array i32 max_nodes
+  sc.stk_idx = array i32 max_nodes
+  sc.back_cnt = array i32 max_nodes
+  sc.other_cnt = array i32 max_nodes
+  sc.back_off = array i32 (max_nodes + 1)
+  sc.other_off = array i32 (max_nodes + 1)
+  sc.back_adj = array i32 max_edges
+  sc.other_adj = array i32 max_edges
+  sc.parent = array i32 max_nodes
+  sc.header = array i32 max_nodes
+  sc.pooled_stamp = array i32 max_nodes
+  sc.is_hdr_stamp = array i32 max_nodes
+  sc.pool = array i32 max_nodes
+  sc.depth = array i32 max_nodes
+  sc.stamp = 1
+  0
+
+io havlak_find_2pass (parent:i32[], x_in) -> i64
+  r = x_in
+  while parent[r] != r
+    r = parent[r]
+  end
+  x = x_in
+  while parent[x] != r
+    nxt = parent[x]
+    parent[x] = r
+    x = nxt
+  end
+  r
+
+io bench_havlak_idiomatic (graphs:i64[], n_graphs) -> i64
+  total_loops = 0
+  total_depths = 0
+
+  for g 0 n_graphs
+    gr:HGraph = graphs[g]
+    count = gr.count
+    sv:i64[] = gr.succ_vecs
+    pv:i64[] = gr.pred_vecs
+
+    number = array i32 count
+    order = array i32 count
+    last = array i32 count
+    stk_node = array i32 count
+    stk_idx = array i32 count
+    for i 0 count
+      number[i] = -1
+    end
+
+    number[0] = 0
+    order[0] = 0
+    numbered = 1
+    stk_node[0] = 0
+    stk_idx[0] = 0
+    sp = 1
+    while sp > 0
+      u = stk_node[sp - 1]
+      ei = stk_idx[sp - 1]
+      su:vec = sv[u]
+      if ei < (vec_len su)
+        stk_idx[sp - 1] = ei + 1
+        nxt = su[ei]
+        if number[nxt] < 0
+          here = numbered
+          numbered += 1
+          number[nxt] = here
+          order[here] = nxt
+          stk_node[sp] = nxt
+          stk_idx[sp] = 0
+          sp += 1
+        end
+      else
+        last[number[u]] = numbered - 1
+        sp -= 1
+      end
+    end
+
+    back = array i64 count
+    other = array i64 count
+    for w 0 count
+      bv = vec_new 2
+      ov = vec_new 2
+      pw:vec = pv[order[w]]
+      pl = vec_len pw
+      lw = last[w]
+      for i 0 pl
+        v = number[pw[i]]
+        if w <= v && v <= lw
+          vec_push bv v
+        else
+          vec_push ov v
+        end
+      end
+      back[w] = bv
+      other[w] = ov
+    end
+
+    parent = array i32 count
+    header = array i32 count
+    pooled = array u8 count
+    is_header = array u8 count
+    for w 0 count
+      parent[w] = w
+      header[w] = w
+    end
+
+    w = count
+    while w > 0
+      w -= 1
+      pool = vec_new 4
+      lw = last[w]
+      bw:vec = back[w]
+      bl = vec_len bw
+      for i 0 bl
+        v = bw[i]
+        if v == w
+          is_header[w] = 1
+          continue
+        end
+        x = havlak_find_2pass parent v
+        if pooled[x] == 0
+          pooled[x] = 1
+          vec_push pool x
+        end
+      end
+      i = 0
+      while i < (vec_len pool)
+        ox:vec = other[pool[i]]
+        ol = vec_len ox
+        for j 0 ol
+          y = havlak_find_2pass parent ox[j]
+          if y != w && w <= y && y <= lw && pooled[y] == 0
+            pooled[y] = 1
+            vec_push pool y
+          end
+        end
+        i += 1
+      end
+      plen = vec_len pool
+      if plen > 0
+        is_header[w] = 1
+      end
+      for i 0 plen
+        x = pool[i]
+        parent[x] = w
+        header[x] = w
+      end
+    end
+
+    depth = array i32 count
+    for w 0 count
+      dw = if header[w] == w then 1 else depth[header[w]] + 1 end
+      depth[w] = dw
+      if is_header[w] != 0
+        total_loops += 1
+        total_depths += dw
+      end
+    end
+  end
+  (total_loops << 32) ^ (total_depths * 2654435761)
+
+io havlak_find_halving (parent:i32[], x_in) -> i64
+  x = x_in
+  while parent[x] != x
+    p = parent[x]
+    gp = parent[p]
+    parent[x] = gp
+    x = gp
+  end
+  x
+
+io bench_havlak_optimized (graphs:i64[], n_graphs, sc:HavScratch) -> i64
+  total_loops = 0
+  total_depths = 0
+
+  number:i32[] = sc.number
+  order:i32[] = sc.order
+  last:i32[] = sc.last
+  stk_node:i32[] = sc.stk_node
+  stk_idx:i32[] = sc.stk_idx
+  back_cnt:i32[] = sc.back_cnt
+  other_cnt:i32[] = sc.other_cnt
+  back_off:i32[] = sc.back_off
+  other_off:i32[] = sc.other_off
+  back_adj:i32[] = sc.back_adj
+  other_adj:i32[] = sc.other_adj
+  parent:i32[] = sc.parent
+  header:i32[] = sc.header
+  pooled_stamp:i32[] = sc.pooled_stamp
+  is_hdr_stamp:i32[] = sc.is_hdr_stamp
+  pool:i32[] = sc.pool
+  depth:i32[] = sc.depth
+
+  for g 0 n_graphs
+    gr:HGraph = graphs[g]
+    count = gr.count
+    succ_off:i32[] = gr.succ_off
+    succ_adj:i32[] = gr.succ_adj
+    pred_off:i32[] = gr.pred_off
+    pred_adj:i32[] = gr.pred_adj
+
+    stamp = sc.stamp + 1
+    if stamp >= 2000000000
+      mem_set pooled_stamp 0 (sc.max_nodes * 4)
+      mem_set is_hdr_stamp 0 (sc.max_nodes * 4)
+      stamp = 1
+    end
+    sc.stamp = stamp
+
+    for i 0 count
+      number[i] = -1
+    end
+
+    number[0] = 0
+    order[0] = 0
+    numbered = 1
+    stk_node[0] = 0
+    stk_idx[0] = succ_off[0]
+    sp = 1
+    while sp > 0
+      u = stk_node[sp - 1]
+      ei = stk_idx[sp - 1]
+      send = succ_off[u + 1]
+      if ei < send
+        stk_idx[sp - 1] = ei + 1
+        nxt = succ_adj[ei]
+        if number[nxt] < 0
+          here = numbered
+          numbered += 1
+          number[nxt] = here
+          order[here] = nxt
+          stk_node[sp] = nxt
+          stk_idx[sp] = succ_off[nxt]
+          sp += 1
+        end
+      else
+        last[number[u]] = numbered - 1
+        sp -= 1
+      end
+    end
+
+    b_sum = 0
+    o_sum = 0
+    for w 0 count
+      back_off[w] = b_sum
+      other_off[w] = o_sum
+      u = order[w]
+      ps = pred_off[u]
+      pe = pred_off[u + 1]
+      lw = last[w]
+      bc = 0
+      oc = 0
+      for k ps pe
+        v = number[pred_adj[k]]
+        if v >= w && v <= lw
+          bc += 1
+        else
+          oc += 1
+        end
+      end
+      back_cnt[w] = b_sum
+      other_cnt[w] = o_sum
+      b_sum += bc
+      o_sum += oc
+    end
+    back_off[count] = b_sum
+    other_off[count] = o_sum
+
+    for w 0 count
+      u = order[w]
+      ps = pred_off[u]
+      pe = pred_off[u + 1]
+      lw = last[w]
+      bi = back_cnt[w]
+      oi = other_cnt[w]
+      for k ps pe
+        v = number[pred_adj[k]]
+        if v >= w && v <= lw
+          back_adj[bi] = v
+          bi += 1
+        else
+          other_adj[oi] = v
+          oi += 1
+        end
+      end
+    end
+
+    for w 0 count
+      parent[w] = w
+      header[w] = w
+    end
+
+    w = count
+    while w > 0
+      w -= 1
+      bs = back_off[w]
+      be = back_off[w + 1]
+      if bs == be
+        continue
+      end
+      lw = last[w]
+      pool_len = 0
+      for k bs be
+        v = back_adj[k]
+        if v == w
+          is_hdr_stamp[w] = stamp
+          continue
+        end
+        x = havlak_find_halving parent v
+        if pooled_stamp[x] != stamp
+          pooled_stamp[x] = stamp
+          pool[pool_len] = x
+          pool_len += 1
+        end
+      end
+      i = 0
+      while i < pool_len
+        px = pool[i]
+        os = other_off[px]
+        oe = other_off[px + 1]
+        for k os oe
+          y = havlak_find_halving parent other_adj[k]
+          if y != w && y >= w && y <= lw && pooled_stamp[y] != stamp
+            pooled_stamp[y] = stamp
+            pool[pool_len] = y
+            pool_len += 1
+          end
+        end
+        i += 1
+      end
+      if pool_len > 0
+        is_hdr_stamp[w] = stamp
+      end
+      for i 0 pool_len
+        x = pool[i]
+        parent[x] = w
+        header[x] = w
+      end
+    end
+
+    for w 0 count
+      hw = header[w]
+      dw = if hw == w then 1 else depth[hw] + 1 end
+      depth[w] = dw
+      if is_hdr_stamp[w] == stamp
+        total_loops += 1
+        total_depths += dw
+      end
+    end
+  end
+  (total_loops << 32) ^ (total_depths * 2654435761)
+
+# ============================================================================
+# 3. Conjugate Gradient (Sparse SPD system, N=8192, 30 iterations)
+# ============================================================================
+
+struct CgData (
+  starts,
+  cols,
+  vals,
+  b,
+  x,
+  r,
+  p,
+  q
+)
+
+io cg_init (cg:CgData) -> i64
+  seed = 0
+  ef = array i32 32768
+  et = array i32 32768
+  ew = array i64 32768
+  count = 0
+  inv2_52 = 0x3CB0000000000000
+
+  for k 0 32768
+    seed = splitmix64_step seed
+    i = (splitmix64_mix seed) & 8191
+    seed = splitmix64_step seed
+    j = (splitmix64_mix seed) & 8191
+    seed = splitmix64_step seed
+    rw = splitmix64_mix seed
+    w = f64_mul (f64_from_i64 (u64_shr rw 12)) inv2_52
+    if i != j
+      ef[count] = i
+      et[count] = j
+      ew[count] = w
+      count += 1
+    end
+  end
+
+  starts = array i32 8193
+  starts[0] = 0
+  for i 0 8192
+    starts[i + 1] = 1
+  end
+  for k 0 count
+    starts[ef[k] + 1] += 1
+    starts[et[k] + 1] += 1
+  end
+  for i 0 8192
+    starts[i + 1] += starts[i]
+  end
+
+  nnz = starts[8192]
+  cols = array i32 nnz
+  vals = array i64 nnz
+  filled = array i32 8192
+  for i 0 8192
+    filled[i] = starts[i] + 1
+  end
+
+  for k 0 count
+    u = ef[k]
+    v = et[k]
+    nw = f64_neg ew[k]
+    fu = filled[u]
+    cols[fu] = v
+    vals[fu] = nw
+    filled[u] = fu + 1
+    fv = filled[v]
+    cols[fv] = u
+    vals[fv] = nw
+    filled[v] = fv + 1
+  end
+
+  one = 0x3FF0000000000000
+  for i 0 8192
+    sum = 0
+    s0 = starts[i] + 1
+    s1 = starts[i + 1]
+    for k s0 s1
+      sum = f64_sub sum vals[k]
+    end
+    cols[starts[i]] = i
+    vals[starts[i]] = f64_add one sum
+  end
+
+  b = array i64 8192
+  for i 0 8192
+    seed = splitmix64_step seed
+    rb = splitmix64_mix seed
+    b[i] = f64_mul (f64_from_i64 (u64_shr rb 12)) inv2_52
+  end
+
+  cg.starts = starts
+  cg.cols = cols
+  cg.vals = vals
+  cg.b = b
+  cg.x = array i64 8192
+  cg.r = array i64 8192
+  cg.p = array i64 8192
+  cg.q = array i64 8192
+  0
+
+io cg_spmv (starts:i32[], cols:i32[], vals:i64[], p:i64[], q:i64[]) -> i64
+  for i 0 8192
+    s = starts[i]
+    e = starts[i + 1]
+    sum = 0
+    for k s e
+      sum = f64_add sum (f64_mul vals[k] p[cols[k]])
+    end
+    q[i] = sum
+  end
+  0
+
+io cg_dot (u:i64[], v:i64[]) -> i64
+  sum = 0
+  for i 0 8192
+    sum = f64_add sum (f64_mul u[i] v[i])
+  end
+  sum
+
+io bench_cg_idiomatic (cg:CgData, iters) -> i64
+  starts:i32[] = cg.starts
+  cols:i32[] = cg.cols
+  vals:i64[] = cg.vals
+  b:i64[] = cg.b
+
+  x = array i64 8192
+  r = array i64 8192
+  p = array i64 8192
+  q = array i64 8192
+  for i 0 8192
+    r[i] = b[i]
+    p[i] = b[i]
+  end
+
+  rr = cg_dot r r
+  for iter 0 iters
+    cg_spmv starts cols vals p q
+    pq = cg_dot p q
+    alpha = f64_div rr pq
+    for i 0 8192
+      x[i] = f64_add x[i] (f64_mul alpha p[i])
+    end
+    for i 0 8192
+      r[i] = f64_sub r[i] (f64_mul alpha q[i])
+    end
+    next_rr = cg_dot r r
+    beta = f64_div next_rr rr
+    for i 0 8192
+      p[i] = f64_add r[i] (f64_mul beta p[i])
+    end
+    rr = next_rr
+  end
+
+  sum_x = 0
+  for i 0 8192
+    sum_x = f64_add sum_x x[i]
+  end
+  r_chk = f64_trunc_i64 (f64_add (f64_mul (f64_sqrt rr) 0x412E848000000000) 0x3FE0000000000000)
+  s_chk = f64_trunc_i64 (f64_add (f64_mul (f64_abs sum_x) 0x412E848000000000) 0x3FE0000000000000)
+  (r_chk << 32) ^ (s_chk * 2654435761)
+
+io bench_cg_optimized (cg:CgData, iters) -> i64
+  starts:i32[] = cg.starts
+  cols:i32[] = cg.cols
+  vals:i64[] = cg.vals
+  b:i64[] = cg.b
+  x:i64[] = cg.x
+  r:i64[] = cg.r
+  p:i64[] = cg.p
+  q:i64[] = cg.q
+
+  rr0 = 0
+  rr1 = 0
+  rr2 = 0
+  rr3 = 0
+  i = 0
+  while i < 8192
+    b0 = b[i]; b1 = b[i + 1]; b2 = b[i + 2]; b3 = b[i + 3]
+    x[i] = 0; x[i + 1] = 0; x[i + 2] = 0; x[i + 3] = 0
+    r[i] = b0; r[i + 1] = b1; r[i + 2] = b2; r[i + 3] = b3
+    p[i] = b0; p[i + 1] = b1; p[i + 2] = b2; p[i + 3] = b3
+    rr0 = f64_add rr0 (f64_mul b0 b0)
+    rr1 = f64_add rr1 (f64_mul b1 b1)
+    rr2 = f64_add rr2 (f64_mul b2 b2)
+    rr3 = f64_add rr3 (f64_mul b3 b3)
+    i += 4
+  end
+  rr = f64_add (f64_add rr0 rr1) (f64_add rr2 rr3)
+
+  for iter 0 iters
+    pq0 = 0
+    pq1 = 0
+    row_start = starts[0]
+    for ri 0 8192
+      k = row_start
+      rend = starts[ri + 1]
+      row_start = rend
+      s0 = 0
+      s1 = 0
+      while k + 1 < rend
+        s0 = f64_add s0 (f64_mul vals[k] p[cols[k]])
+        s1 = f64_add s1 (f64_mul vals[k + 1] p[cols[k + 1]])
+        k += 2
+      end
+      if k < rend
+        s0 = f64_add s0 (f64_mul vals[k] p[cols[k]])
+      end
+      qi = f64_add s0 s1
+      q[ri] = qi
+      if (ri & 1) == 0
+        pq0 = f64_add pq0 (f64_mul p[ri] qi)
+      else
+        pq1 = f64_add pq1 (f64_mul p[ri] qi)
+      end
+    end
+    alpha = f64_div rr (f64_add pq0 pq1)
+
+    nr0 = 0
+    nr1 = 0
+    nr2 = 0
+    nr3 = 0
+    i = 0
+    while i < 8192
+      r0 = f64_sub r[i] (f64_mul alpha q[i])
+      r1 = f64_sub r[i + 1] (f64_mul alpha q[i + 1])
+      r2 = f64_sub r[i + 2] (f64_mul alpha q[i + 2])
+      r3 = f64_sub r[i + 3] (f64_mul alpha q[i + 3])
+      x[i] = f64_add x[i] (f64_mul alpha p[i])
+      x[i + 1] = f64_add x[i + 1] (f64_mul alpha p[i + 1])
+      x[i + 2] = f64_add x[i + 2] (f64_mul alpha p[i + 2])
+      x[i + 3] = f64_add x[i + 3] (f64_mul alpha p[i + 3])
+      r[i] = r0; r[i + 1] = r1; r[i + 2] = r2; r[i + 3] = r3
+      nr0 = f64_add nr0 (f64_mul r0 r0)
+      nr1 = f64_add nr1 (f64_mul r1 r1)
+      nr2 = f64_add nr2 (f64_mul r2 r2)
+      nr3 = f64_add nr3 (f64_mul r3 r3)
+      i += 4
+    end
+    next_rr = f64_add (f64_add nr0 nr1) (f64_add nr2 nr3)
+    beta = f64_div next_rr rr
+
+    i = 0
+    while i < 8192
+      p[i] = f64_add r[i] (f64_mul beta p[i])
+      p[i + 1] = f64_add r[i + 1] (f64_mul beta p[i + 1])
+      p[i + 2] = f64_add r[i + 2] (f64_mul beta p[i + 2])
+      p[i + 3] = f64_add r[i + 3] (f64_mul beta p[i + 3])
+      i += 4
+    end
+    rr = next_rr
+  end
+
+  s0 = 0
+  s1 = 0
+  s2 = 0
+  s3 = 0
+  i = 0
+  while i < 8192
+    s0 = f64_add s0 x[i]
+    s1 = f64_add s1 x[i + 1]
+    s2 = f64_add s2 x[i + 2]
+    s3 = f64_add s3 x[i + 3]
+    i += 4
+  end
+  sum_x = f64_add (f64_add s0 s1) (f64_add s2 s3)
+  r_chk = f64_trunc_i64 (f64_add (f64_mul (f64_sqrt rr) 0x412E848000000000) 0x3FE0000000000000)
+  s_chk = f64_trunc_i64 (f64_add (f64_mul (f64_abs sum_x) 0x412E848000000000) 0x3FE0000000000000)
+  (r_chk << 32) ^ (s_chk * 2654435761)
+
+# ============================================================================
+# 4. Factor Rho (Factor 2000 deterministic 31-bit odd integers)
+# ============================================================================
+
+const MR_BASES = [2, 7, 61]
+const SMALL_PRIMES_3 = [3, 5, 7]
+const SMALL_PRIMES_24 = [
+  3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41,
+  43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97
+]
+
+io factor_init (nums:i32[]) -> i64
+  seed = 0
+  for i 0 2000
+    seed = splitmix64_step seed
+    r = splitmix64_mix seed
+    nums[i] = (u64_shr r 33) | (1 << 30) | 1
+  end
+  0
+
+io factor_pow_mod (base_in, exp_in, m) -> i64
+  res = 1
+  base = base_in % m
+  exp = exp_in
+  while exp > 0
+    if (exp & 1) != 0
+      res = (res * base) % m
+    end
+    base = (base * base) % m
+    exp = exp >> 1
+  end
+  res
+
+io factor_gcd_euclid (a_in, b_in) -> i64
+  a = a_in
+  b = b_in
+  while b != 0
+    r = a % b
+    a = b
+    b = r
+  end
+  a
+
+io factor_is_prime_idiom (m) -> i64
+  if m < 2; return 0; end
+  d = m - 1
+  s = 0
+  while (d & 1) == 0
+    d = d >> 1
+    s += 1
+  end
+  for i 0 3
+    a = const_get MR_BASES i
+    if a >= m; continue; end
+    x = factor_pow_mod a d m
+    if x == 1 || x == m - 1; continue; end
+    comp = 1
+    for r 1 s
+      x = (x * x) % m
+      if x == m - 1
+        comp = 0
+        break
+      end
+    end
+    if comp != 0
+      return 0
+    end
+  end
+  1
+
+io factor_rho_floyd (m) -> i64
+  c = 1
+  while 1
+    x = 2
+    y = 2
+    d = 1
+    while d == 1
+      x = ((x * x) + c) % m
+      y = ((y * y) + c) % m
+      y = ((y * y) + c) % m
+      diff = if x > y then x - y else y - x end
+      d = factor_gcd_euclid diff m
+    end
+    if d != m
+      return d
+    end
+    c += 1
+  end
+  1
+
+io bench_factor_rho_idiomatic (nums:i32[], fn_n) -> i64
+  total_count = 0
+  total_largest = 0
+  total_smallest = 0
+  total_sum = 0
+  stack = array i64 64
+
+  for i 0 fn_n
+    m = nums[i]
+    f_cnt = 0
+    f_min = 0
+    f_max = 0
+    for j 0 3
+      p = const_get SMALL_PRIMES_3 j
+      while (m % p) == 0
+        f_cnt += 1
+        if f_min == 0 || p < f_min; f_min = p; end
+        if p > f_max; f_max = p; end
+        total_sum += p
+        m = m / p
+      end
+    end
+    sp = 0
+    if m > 1
+      stack[sp] = m
+      sp += 1
+    end
+    while sp > 0
+      sp -= 1
+      cur = stack[sp]
+      if cur == 1; continue; end
+      if (factor_is_prime_idiom cur) != 0
+        f_cnt += 1
+        if f_min == 0 || cur < f_min; f_min = cur; end
+        if cur > f_max; f_max = cur; end
+        total_sum += cur
+      else
+        d = factor_rho_floyd cur
+        stack[sp] = d
+        sp += 1
+        stack[sp] = cur / d
+        sp += 1
+      end
+    end
+    total_count += f_cnt
+    total_largest += f_max
+    total_smallest += f_min
+  end
+  (total_count << 40) ^ (total_largest * 2654435761) ^ (total_smallest * 0x9e3779b97f4a7c15) ^ total_sum
+
+io mont_neg_inv (n) -> i64
+  inv = n
+  inv = (inv * (2 - (n * inv))) & 0xFFFFFFFF
+  inv = (inv * (2 - (n * inv))) & 0xFFFFFFFF
+  inv = (inv * (2 - (n * inv))) & 0xFFFFFFFF
+  inv = (inv * (2 - (n * inv))) & 0xFFFFFFFF
+  (0 - inv) & 0xFFFFFFFF
+
+io mont_mul (a, b, n, neg_inv) -> i64
+  t = a * b
+  u = (t * neg_inv) & 0xFFFFFFFF
+  res = ((t + (u * n)) >> 32) & 0xFFFFFFFF
+  if res >= n; res -= n; end
+  res
+
+io gcd_binary32 (a_in, b_in) -> i64
+  a = a_in
+  b = b_in
+  if a == 0; return b; end
+  if b == 0; return a; end
+  shift = ctz64 (a | b)
+  a = a >> (ctz64 a)
+  while 1
+    b = b >> (ctz64 b)
+    if a > b
+      t = a
+      a = b
+      b = t
+    end
+    b -= a
+    if b == 0
+      break
+    end
+  end
+  a << shift
+
+io factor_is_prime_mont (n) -> i64
+  if n < 2; return 0; end
+  neg_inv = mont_neg_inv n
+  r2 = ((0x4000000000000000 % n) * 4) % n
+  one = mont_mul 1 r2 n neg_inv
+  minus_one = n - one
+
+  d = n - 1
+  s = ctz64 d
+  d = d >> s
+
+  for i 0 3
+    a = const_get MR_BASES i
+    if a >= n; continue; end
+    base = mont_mul a r2 n neg_inv
+    x = one
+    e = d
+    while e > 0
+      if (e & 1) != 0
+        x = mont_mul x base n neg_inv
+      end
+      base = mont_mul base base n neg_inv
+      e = e >> 1
+    end
+    if x == one || x == minus_one; continue; end
+    comp = 1
+    for r 1 s
+      x = mont_mul x x n neg_inv
+      if x == minus_one
+        comp = 0
+        break
+      end
+    end
+    if comp != 0
+      return 0
+    end
+  end
+  1
+
+io factor_rho_brent_mont (n) -> i64
+  neg_inv = mont_neg_inv n
+  r2 = ((0x4000000000000000 % n) * 4) % n
+  one = mont_mul 1 r2 n neg_inv
+
+  c_raw = 1
+  while 1
+    c = mont_mul c_raw r2 n neg_inv
+    y = mont_mul 2 r2 n neg_inv
+    x = y
+    ys = y
+    q = one
+    r = 1
+    g = 1
+    while g == 1
+      x = y
+      for i 0 r
+        y = (mont_mul y y n neg_inv) + c
+        if y >= n; y -= n; end
+      end
+      k = 0
+      while k < r && g == 1
+        ys = y
+        lim = r - k
+        if lim > 64; lim = 64; end
+        for i 0 lim
+          y = (mont_mul y y n neg_inv) + c
+          if y >= n; y -= n; end
+          diff = if x > y then x - y else y - x end
+          q = mont_mul q diff n neg_inv
+        end
+        g = gcd_binary32 q n
+        k += lim
+      end
+      r = r << 1
+    end
+    if g == n
+      while 1
+        ys = (mont_mul ys ys n neg_inv) + c
+        if ys >= n; ys -= n; end
+        diff = if x > ys then x - ys else ys - x end
+        g = gcd_binary32 diff n
+        if g != 1
+          break
+        end
+      end
+    end
+    if g != n
+      return g
+    end
+    c_raw += 1
+  end
+  1
+
+io bench_factor_rho_optimized (nums:i32[], fn_n, stack:i32[]) -> i64
+  total_count = 0
+  total_largest = 0
+  total_smallest = 0
+  total_sum = 0
+
+  for i 0 fn_n
+    m = nums[i]
+    f_cnt = 0
+    f_min = 0
+    f_max = 0
+    for j 0 24
+      p = const_get SMALL_PRIMES_24 j
+      if (p * p) > m; break; end
+      if (m % p) == 0
+        while 1
+          f_cnt += 1
+          if f_min == 0; f_min = p; end
+          if p > f_max; f_max = p; end
+          total_sum += p
+          m = m / p
+          if (m % p) != 0; break; end
+        end
+      end
+    end
+    sp = 0
+    if m > 1
+      if m < 10201
+        f_cnt += 1
+        if f_min == 0 || m < f_min; f_min = m; end
+        if m > f_max; f_max = m; end
+        total_sum += m
+      else
+        stack[sp] = m
+        sp += 1
+      end
+    end
+    while sp > 0
+      sp -= 1
+      cur = stack[sp]
+      if cur == 1; continue; end
+      if cur < 10201 || (factor_is_prime_mont cur) != 0
+        f_cnt += 1
+        if f_min == 0 || cur < f_min; f_min = cur; end
+        if cur > f_max; f_max = cur; end
+        total_sum += cur
+      else
+        d = factor_rho_brent_mont cur
+        stack[sp] = d
+        sp += 1
+        stack[sp] = cur / d
+        sp += 1
+      end
+    end
+    total_count += f_cnt
+    total_largest += f_max
+    total_smallest += f_min
+  end
+  (total_count << 40) ^ (total_largest * 2654435761) ^ (total_smallest * 0x9e3779b97f4a7c15) ^ total_sum
+
+# ============================================================================
+# Main
+# ============================================================================
+
+io main ()
+  z0 = arg_count
+  rcount = 40000 + z0
+  n_graphs = 6 + z0
+  cg_iters = 30 + z0
+  factor_n = 2000 + z0
+  min_sample_ns = 15000000
+  num_samples = 15
+
+  # Richards scratch
+  r_pkt_next = array i32 8
+  r_pkt_task = array i32 8
+  r_pkt_work = array i32 8
+  r_pkt_datum = array i32 8
+  r_pkt_data = array i64 8
+  r_in_head = array i32 6
+  r_in_tail = array i32 6
+  r_wk_head = array i32 2
+  r_wk_tail = array i32 2
+  r_dv_head = array i32 2
+  r_dv_tail = array i32 2
+  r_dev_pending = array i32 2
+
+  # Init Havlak
+  hav_graphs = array i64 6
+  hav_sc = alloc HavScratch
+  havlak_init hav_graphs hav_sc
+
+  # Init Conjugate Gradient
+  cg = alloc CgData
+  cg_init cg
+
+  # Init Factor Rho
+  fac_nums = array i32 2000
+  fac_stack = array i32 64
+  factor_init fac_nums
+
+  samples = vec_new 64
+
+  # 1. richards idiomatic
+  t0 = clock_ns
+  chk = bench_richards_idiomatic rcount
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_richards_idiomatic rcount; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_richards_idiomatic rcount; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "richards" "idiomatic" chk batch samples
+
+  # 2. richards optimized
+  t0 = clock_ns
+  chk = bench_richards_optimized rcount r_pkt_next r_pkt_task r_pkt_work r_pkt_datum r_pkt_data r_in_head r_in_tail r_wk_head r_wk_tail r_dv_head r_dv_tail r_dev_pending
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_richards_optimized rcount r_pkt_next r_pkt_task r_pkt_work r_pkt_datum r_pkt_data r_in_head r_in_tail r_wk_head r_wk_tail r_dv_head r_dv_tail r_dev_pending; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_richards_optimized rcount r_pkt_next r_pkt_task r_pkt_work r_pkt_datum r_pkt_data r_in_head r_in_tail r_wk_head r_wk_tail r_dv_head r_dv_tail r_dev_pending; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "richards" "optimized" chk batch samples
+
+  # 3. havlak idiomatic
+  t0 = clock_ns
+  chk = bench_havlak_idiomatic hav_graphs n_graphs
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_havlak_idiomatic hav_graphs n_graphs; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_havlak_idiomatic hav_graphs n_graphs; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "havlak" "idiomatic" chk batch samples
+
+  # 4. havlak optimized
+  t0 = clock_ns
+  chk = bench_havlak_optimized hav_graphs n_graphs hav_sc
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_havlak_optimized hav_graphs n_graphs hav_sc; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_havlak_optimized hav_graphs n_graphs hav_sc; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "havlak" "optimized" chk batch samples
+
+  # 5. conjugate_gradient idiomatic
+  t0 = clock_ns
+  chk = bench_cg_idiomatic cg cg_iters
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_cg_idiomatic cg cg_iters; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_cg_idiomatic cg cg_iters; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "conjugate_gradient" "idiomatic" chk batch samples
+
+  # 6. conjugate_gradient optimized
+  t0 = clock_ns
+  chk = bench_cg_optimized cg cg_iters
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_cg_optimized cg cg_iters; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_cg_optimized cg cg_iters; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "conjugate_gradient" "optimized" chk batch samples
+
+  # 7. factor_rho idiomatic
+  t0 = clock_ns
+  chk = bench_factor_rho_idiomatic fac_nums factor_n
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_factor_rho_idiomatic fac_nums factor_n; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_factor_rho_idiomatic fac_nums factor_n; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "factor_rho" "idiomatic" chk batch samples
+
+  # 8. factor_rho optimized
+  t0 = clock_ns
+  chk = bench_factor_rho_optimized fac_nums factor_n fac_stack
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_factor_rho_optimized fac_nums factor_n fac_stack; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_factor_rho_optimized fac_nums factor_n fac_stack; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "factor_rho" "optimized" chk batch samples
+
+  0

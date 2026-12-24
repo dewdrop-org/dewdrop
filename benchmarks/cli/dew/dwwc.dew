@@ -1,0 +1,1253 @@
+// dwwc — fast, streaming GNU-compatible `wc` CLI tool written in pure Dew.
+//
+// Supports:
+//   -l / --lines            newline counts
+//   -w / --words            word counts (GNU wc 9.5+ whitespace rules, C & UTF-8 locales)
+//   -c / --bytes            byte counts (O(1) stat fast path on regular files)
+//   -m / --chars            character counts (O(1) under C/POSIX locale, streaming UTF-8 under UTF-8)
+//   -L / --max-line-length  maximum display width (tabs = 8-col stops, CR/FF/LF reset)
+//   -h / --help, -V / --version, combined short flags (-lwc, -lm, ...), `--`, `-` (stdin),
+//   multiple file operands + `total` row, lossless raw path bytes, and GNU column-width parity.
+
+extern "rt" {
+    fn wc_rt_reader_init(r: &Array<U64>, kind: U32, handle: U32, cap: U32) -> U32 = "ds_reader_init"
+    fn wc_rt_reader_fill_more(r: &Array<U64>) -> I32 = "ds_reader_fill_more"
+    fn wc_rt_reader_toss(r: &Array<U64>, count: U32) -> U32 = "ds_reader_toss"
+}
+
+local const READ_CAP: U32 = 131072u32
+local const HDR_BYTES: U32 = 48u32
+local const BUF_QWORDS: U32 = 16390u32
+local const BUF_BYTES: U32 = 131120u32
+
+// Mutable count state indices in Array<U64> (length 11):
+local const ST_LINES: U32 = 0u32
+local const ST_WORDS: U32 = 1u32
+local const ST_CHARS: U32 = 2u32
+local const ST_BYTES: U32 = 3u32
+local const ST_MAX_LINE: U32 = 4u32
+local const ST_LINEPOS: U32 = 5u32
+local const ST_IN_WORD: U32 = 6u32
+local const ST_NEED: U32 = 7u32
+local const ST_CP: U32 = 8u32
+local const ST_LO: U32 = 9u32
+local const ST_HI: U32 = 10u32
+
+// Option bitmask flags:
+local const OPT_LINES: U32 = 1u32
+local const OPT_WORDS: U32 = 2u32
+local const OPT_CHARS: U32 = 4u32
+local const OPT_BYTES: U32 = 8u32
+local const OPT_MAX_LINE: U32 = 16u32
+
+local const U64_MAX: U64 = 18446744073709551615u64
+
+local fn sat_add(a: U64, b: U64) -> U64 {
+    if U64_MAX - a < b { U64_MAX } else { a + b }
+}
+
+local fn state_reset(st: &Array<U64>) -> Unit {
+    st[ST_LINES] = 0u64;
+    st[ST_WORDS] = 0u64;
+    st[ST_CHARS] = 0u64;
+    st[ST_BYTES] = 0u64;
+    st[ST_MAX_LINE] = 0u64;
+    st[ST_LINEPOS] = 0u64;
+    st[ST_IN_WORD] = 0u64;
+    st[ST_NEED] = 0u64;
+    st[ST_CP] = 0u64;
+    st[ST_LO] = 128u64;
+    st[ST_HI] = 191u64;
+}
+
+local fn state_add_total(tot: &Array<U64>, cur: &Array<U64>) -> Unit {
+    tot[ST_LINES] = sat_add(tot[ST_LINES], cur[ST_LINES]);
+    tot[ST_WORDS] = sat_add(tot[ST_WORDS], cur[ST_WORDS]);
+    tot[ST_CHARS] = sat_add(tot[ST_CHARS], cur[ST_CHARS]);
+    tot[ST_BYTES] = sat_add(tot[ST_BYTES], cur[ST_BYTES]);
+    if cur[ST_MAX_LINE] > tot[ST_MAX_LINE] {
+        tot[ST_MAX_LINE] = cur[ST_MAX_LINE];
+    }
+}
+
+// ============================================================================
+// Locale detection (LC_ALL -> LC_CTYPE -> LANG)
+// ============================================================================
+
+local fn locale_buf_is_utf8(name: &Array<U8>) -> Bool {
+    let n = name.length;
+    if n == 0u32 { return false; }
+    var dot = n;
+    var modifier = n;
+    var i = 0u32;
+    while i < n {
+        let b = name[i];
+        if b == b'.' {
+            if dot == n { dot = i; }
+        } else if b == b'@' {
+            modifier = i;
+            break;
+        }
+        i = i + 1u32;
+    }
+    if dot >= modifier { return false; }
+    let start = dot + 1u32;
+    let clen = modifier - start;
+    if clen == 5u32 {
+        return bytes_slice_eq_str_ci(name, start, modifier, "UTF-8");
+    }
+    if clen == 4u32 {
+        return bytes_slice_eq_str_ci(name, start, modifier, "UTF8");
+    }
+    false
+}
+
+#feature(os == "windows")
+local fn default_empty_locale_utf8() -> Bool { true }
+
+#feature(os != "windows")
+local fn default_empty_locale_utf8() -> Bool { false }
+
+local fn detect_utf8_locale() -> Bool {
+    let val: Array<U8> = [];
+    if env_get("LC_ALL", &val) && val.length > 0u32 {
+        return locale_buf_is_utf8(&val);
+    }
+    bytes_buf_clear(&val);
+    if env_get("LC_CTYPE", &val) && val.length > 0u32 {
+        return locale_buf_is_utf8(&val);
+    }
+    bytes_buf_clear(&val);
+    if env_get("LANG", &val) && val.length > 0u32 {
+        return locale_buf_is_utf8(&val);
+    }
+    default_empty_locale_utf8()
+}
+
+// ============================================================================
+// Unicode whitespace & display width (for UTF-8 locale)
+// ============================================================================
+
+local fn is_word_space_cp(cp: U32) -> Bool {
+    if cp < 5760u32 {
+        return cp == 32u32 || (cp >= 9u32 && cp <= 13u32) || cp == 160u32;
+    }
+    if cp > 8288u32 { return cp == 12288u32; }
+    cp == 5760u32 || (cp >= 8192u32 && cp <= 8202u32) ||
+        cp == 8232u32 || cp == 8233u32 || cp == 8239u32 ||
+        cp == 8287u32 || cp == 8288u32
+}
+
+local fn utf8_char_width(cp: U32) -> U64 {
+    if cp < 127u32 {
+        return if cp >= 32u32 { 1u64 } else { 0u64 };
+    }
+    if cp < 160u32 { return 0u64; } // DEL + C1 controls
+    if cp >= 0x110000u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return 0u64; }
+    // Common zero-width combining / format ranges
+    if (cp >= 0x0300u32 && cp <= 0x036Fu32) ||
+       (cp >= 0x1AB0u32 && cp <= 0x1AFFu32) ||
+       (cp >= 0x1DC0u32 && cp <= 0x1DFFu32) ||
+       (cp >= 0x200Bu32 && cp <= 0x200Fu32) ||
+       (cp >= 0x202Au32 && cp <= 0x202Eu32) ||
+       (cp >= 0x2060u32 && cp <= 0x206Fu32) ||
+       (cp >= 0x20D0u32 && cp <= 0x20FFu32) ||
+       (cp >= 0xFE00u32 && cp <= 0xFE0Fu32) ||
+       (cp >= 0xFE20u32 && cp <= 0xFE2Fu32) ||
+       cp == 0x00ADu32 || cp == 0xFEFFu32 {
+        return 0u64;
+    }
+    // East Asian Wide & Fullwidth + emoji blocks
+    if (cp >= 0x1100u32 && cp <= 0x115Fu32) ||
+       cp == 0x2329u32 || cp == 0x232Au32 ||
+       (cp >= 0x2E80u32 && cp <= 0x303Eu32) ||
+       (cp >= 0x3040u32 && cp <= 0xA4CFu32) ||
+       (cp >= 0xAC00u32 && cp <= 0xD7A3u32) ||
+       (cp >= 0xF900u32 && cp <= 0xFAFFu32) ||
+       (cp >= 0xFE10u32 && cp <= 0xFE19u32) ||
+       (cp >= 0xFE30u32 && cp <= 0xFE6Fu32) ||
+       (cp >= 0xFF00u32 && cp <= 0xFF60u32) ||
+       (cp >= 0xFFE0u32 && cp <= 0xFFE6u32) ||
+       (cp >= 0x1F300u32 && cp <= 0x1F64Fu32) ||
+       (cp >= 0x1F680u32 && cp <= 0x1F6FFu32) ||
+       (cp >= 0x1F900u32 && cp <= 0x1F9FFu32) ||
+       (cp >= 0x20000u32 && cp <= 0x3FFFDu32) {
+        return 2u64;
+    }
+    1u64
+}
+
+#feature(os == "linux")
+local fn utf8_linux_extended() -> Bool { true }
+
+#feature(os != "linux")
+local fn utf8_linux_extended() -> Bool { false }
+
+// ============================================================================
+// Portable byte-level helpers for packed Array<U64> read buffer
+// ============================================================================
+
+local fn buf_byte(rbuf: &Array<U64>, byte_off: U32) -> U8 {
+    let w = rbuf[byte_off >> 3u32];
+    let shift = u64_from_u32((byte_off & 7u32) << 3u32);
+    u8_from_u32_trunc(u32_low((w >> shift) & 255u64))
+}
+
+local fn swar_popcnt64(word: U64) -> U64 {
+    let b = word - ((word >> 1u64) & 6148914691236517205u64);
+    let c = (b & 3689348814741910323u64) + ((b >> 2u64) & 3689348814741910323u64);
+    (((c + (c >> 4u64)) & 1085102592571150095u64) * 72340172838076673u64) >> 56u64
+}
+
+// ============================================================================
+// Fast Lines-Only Scanner (-l / -lc)
+// ============================================================================
+
+#feature((target == "x86_64" || target == "x86_64-fp16") && !no_simd && profile != "kernel")
+local fn sum_u8x32_bytes(v: U8x32) -> U64 {
+    let q = reinterpret::<U64x4>(v);
+    let m = 71777214294589695u64; // 0x00FF_00FF_00FF_00FF
+    let mul = 281479271743489u64; // 0x0001_0001_0001_0001
+    let w0 = simd_extract(q, 0);
+    let w1 = simd_extract(q, 1);
+    let w2 = simd_extract(q, 2);
+    let w3 = simd_extract(q, 3);
+    let s0 = (((w0 & m) * mul) >> 48u64) + ((((w0 >> 8u64) & m) * mul) >> 48u64);
+    let s1 = (((w1 & m) * mul) >> 48u64) + ((((w1 >> 8u64) & m) * mul) >> 48u64);
+    let s2 = (((w2 & m) * mul) >> 48u64) + ((((w2 >> 8u64) & m) * mul) >> 48u64);
+    let s3 = (((w3 & m) * mul) >> 48u64) + ((((w3 >> 8u64) & m) * mul) >> 48u64);
+    s0 + s1 + s2 + s3
+}
+
+#feature((target == "x86_64" || target == "x86_64-fp16") && !no_simd && profile != "kernel")
+local fn scan_lines_only(rbuf: &Array<U64>, n: U32, st: &Array<U64>) -> Unit {
+    if rbuf.length < BUF_QWORDS { return; }
+    let raw_end = HDR_BYTES + n;
+    let end = if raw_end <= BUF_BYTES { raw_end } else { BUF_BYTES };
+    let v_nl: U8x32 = simd_splat::<U8x32>(10u8);
+    let v_zero: U8x32 = simd_splat::<U8x32>(0u8);
+    var off = HDR_BYTES;
+    var lines = st[ST_LINES];
+    if end >= HDR_BYTES + 128u32 {
+        let lim128 = end - 128u32;
+        while off <= lim128 {
+            // Up to 255 iterations per flush (255 * 128 = 32,640 bytes) so U8 lanes never overflow.
+            let batch_end = if lim128 - off >= 32512u32 { off + 32512u32 } else { lim128 };
+            var acc0 = v_zero;
+            var acc1 = v_zero;
+            var acc2 = v_zero;
+            var acc3 = v_zero;
+            while off <= batch_end {
+                let d0 = simd_load_u8x32(rbuf, off);
+                let d3 = simd_load_u8x32(rbuf, off + 96u32);
+                let d1 = simd_load_u8x32(rbuf, off + 32u32);
+                let d2 = simd_load_u8x32(rbuf, off + 64u32);
+                acc0 = simd_sub(acc0, simd_cmpeq(d0, v_nl));
+                acc1 = simd_sub(acc1, simd_cmpeq(d1, v_nl));
+                acc2 = simd_sub(acc2, simd_cmpeq(d2, v_nl));
+                acc3 = simd_sub(acc3, simd_cmpeq(d3, v_nl));
+                off = off + 128u32;
+            }
+            lines = lines + sum_u8x32_bytes(acc0) + sum_u8x32_bytes(acc1) +
+                sum_u8x32_bytes(acc2) + sum_u8x32_bytes(acc3);
+        }
+    }
+    if end - off >= 32u32 {
+        let lim32 = end - 32u32;
+        while off <= lim32 {
+            let m = simd_movemask(simd_cmpeq(simd_load_u8x32(rbuf, off), v_nl));
+            lines = lines + swar_popcnt64(u64_from_u32(m));
+            off = off + 32u32;
+        }
+    }
+    while off < end {
+        if packed_get_u8(rbuf, off) == 10u8 {
+            lines = lines + 1u64;
+        }
+        off = off + 1u32;
+    }
+    st[ST_LINES] = lines;
+}
+
+#feature(!((target == "x86_64" || target == "x86_64-fp16") && !no_simd && profile != "kernel"))
+local fn scan_lines_only(rbuf: &Array<U64>, n: U32, st: &Array<U64>) -> Unit {
+    let ones = 72340172838076673u64;
+    let highs = 9259542123273814144u64;
+    let nl_pat = 723401728380766730u64; // 0x0A0A_0A0A_0A0A_0A0A
+    var widx = 6u32;
+    let full_words = n >> 3u32;
+    let stop_w = 6u32 + full_words;
+    var lines = st[ST_LINES];
+    while widx < stop_w {
+        let x = rbuf[widx] ^ nl_pat;
+        let m = (x - ones) & (x ^ U64_MAX) & highs;
+        if m != 0u64 {
+            lines = lines + swar_popcnt64(m);
+        }
+        widx = widx + 1u32;
+    }
+    var off = HDR_BYTES + (full_words << 3u32);
+    let end = HDR_BYTES + n;
+    while off < end {
+        if buf_byte(rbuf, off) == 10u8 {
+            lines = lines + 1u64;
+        }
+        off = off + 1u32;
+    }
+    st[ST_LINES] = lines;
+}
+
+// ============================================================================
+// Fast Single-Byte Words (+ Optional Lines) Scanner (LC_ALL=C)
+// ============================================================================
+
+#feature((target == "x86_64" || target == "x86_64-fp16") && !no_simd && profile != "kernel")
+local fn scan_words_single(rbuf: &Array<U64>, n: U32, want_lines: Bool, st: &Array<U64>) -> Unit {
+    if rbuf.length < BUF_QWORDS { return; }
+    let raw_end = HDR_BYTES + n;
+    let end = if raw_end <= BUF_BYTES { raw_end } else { BUF_BYTES };
+    var off = HDR_BYTES;
+    var words = st[ST_WORDS];
+    var lines = st[ST_LINES];
+    var prev_word = st[ST_IN_WORD];
+
+    let v_9: U8x32 = simd_splat::<U8x32>(9u8);
+    let v_4: U8x32 = simd_splat::<U8x32>(4u8);
+    let v_7f: U8x32 = simd_splat::<U8x32>(127u8);
+    let v_20: U8x32 = simd_splat::<U8x32>(32u8);
+
+    if n >= 64u32 {
+        let lim64 = end - 64u32;
+        if want_lines {
+            let v_nl: U8x32 = simd_splat::<U8x32>(10u8);
+            while off <= lim64 {
+                let d0 = simd_load_u8x32(rbuf, off);
+                let d1 = simd_load_u8x32(rbuf, off + 32u32);
+                let nl0 = simd_movemask(simd_cmpeq(d0, v_nl));
+                let nl1 = simd_movemask(simd_cmpeq(d1, v_nl));
+                let nlp = u32_pair(nl0, nl1);
+                let nb = nlp - ((nlp >> 1u64) & 6148914691236517205u64);
+                let nc = (nb & 3689348814741910323u64) + ((nb >> 2u64) & 3689348814741910323u64);
+                lines = lines + ((((nc + (nc >> 4u64)) & 1085102592571150095u64) * 72340172838076673u64) >> 56u64);
+
+                let ws0 = simd_movemask(simd_or(
+                    simd_le(simd_sub(d0, v_9), v_4),
+                    simd_cmpeq(simd_and(d0, v_7f), v_20)
+                ));
+                let ws1 = simd_movemask(simd_or(
+                    simd_le(simd_sub(d1, v_9), v_4),
+                    simd_cmpeq(simd_and(d1, v_7f), v_20)
+                ));
+                let wm = u32_pair(ws0, ws1) ^ U64_MAX;
+                let starts = wm & (((wm << 1u64) | prev_word) ^ U64_MAX);
+                let wb = starts - ((starts >> 1u64) & 6148914691236517205u64);
+                let wc = (wb & 3689348814741910323u64) + ((wb >> 2u64) & 3689348814741910323u64);
+                words = words + ((((wc + (wc >> 4u64)) & 1085102592571150095u64) * 72340172838076673u64) >> 56u64);
+                prev_word = wm >> 63u64;
+                off = off + 64u32;
+            }
+        } else {
+            while off <= lim64 {
+                let d0 = simd_load_u8x32(rbuf, off);
+                let d1 = simd_load_u8x32(rbuf, off + 32u32);
+                let ws0 = simd_movemask(simd_or(
+                    simd_le(simd_sub(d0, v_9), v_4),
+                    simd_cmpeq(simd_and(d0, v_7f), v_20)
+                ));
+                let ws1 = simd_movemask(simd_or(
+                    simd_le(simd_sub(d1, v_9), v_4),
+                    simd_cmpeq(simd_and(d1, v_7f), v_20)
+                ));
+                let wm = u32_pair(ws0, ws1) ^ U64_MAX;
+                let starts = wm & (((wm << 1u64) | prev_word) ^ U64_MAX);
+                let wb = starts - ((starts >> 1u64) & 6148914691236517205u64);
+                let wc = (wb & 3689348814741910323u64) + ((wb >> 2u64) & 3689348814741910323u64);
+                words = words + ((((wc + (wc >> 4u64)) & 1085102592571150095u64) * 72340172838076673u64) >> 56u64);
+                prev_word = wm >> 63u64;
+                off = off + 64u32;
+            }
+        }
+    }
+    while off < end {
+        let b = packed_get_u8(rbuf, off);
+        if want_lines && b == 10u8 {
+            lines = lines + 1u64;
+        }
+        let is_ws = b == 32u8 || (b >= 9u8 && b <= 13u8) || b == 160u8;
+        if is_ws {
+            prev_word = 0u64;
+        } else if prev_word == 0u64 {
+            words = words + 1u64;
+            prev_word = 1u64;
+        }
+        off = off + 1u32;
+    }
+    st[ST_WORDS] = words;
+    if want_lines { st[ST_LINES] = lines; }
+    st[ST_IN_WORD] = prev_word;
+}
+
+#feature(!((target == "x86_64" || target == "x86_64-fp16") && !no_simd && profile != "kernel"))
+local fn scan_words_single(rbuf: &Array<U64>, n: U32, want_lines: Bool, st: &Array<U64>) -> Unit {
+    let end = HDR_BYTES + n;
+    var off = HDR_BYTES;
+    var words = st[ST_WORDS];
+    var lines = st[ST_LINES];
+    var prev_word = st[ST_IN_WORD];
+    while off < end {
+        let b = buf_byte(rbuf, off);
+        if want_lines && b == 10u8 {
+            lines = lines + 1u64;
+        }
+        let is_ws = b == 32u8 || (b >= 9u8 && b <= 13u8) || b == 160u8;
+        if is_ws {
+            prev_word = 0u64;
+        } else if prev_word == 0u64 {
+            words = words + 1u64;
+            prev_word = 1u64;
+        }
+        off = off + 1u32;
+    }
+    st[ST_WORDS] = words;
+    if want_lines { st[ST_LINES] = lines; }
+    st[ST_IN_WORD] = prev_word;
+}
+
+// ============================================================================
+// Single-byte general scanner (when -L max-line-length is requested under C)
+// ============================================================================
+
+local fn scan_single_general(rbuf: &Array<U64>, n: U32, opts: U32, st: &Array<U64>) -> Unit {
+    let end = HDR_BYTES + n;
+    var off = HDR_BYTES;
+    let want_lines = (opts & OPT_LINES) != 0u32;
+    let want_words = (opts & OPT_WORDS) != 0u32;
+    var lines = st[ST_LINES];
+    var words = st[ST_WORDS];
+    var max_line = st[ST_MAX_LINE];
+    var linepos = st[ST_LINEPOS];
+    var in_word = st[ST_IN_WORD] != 0u64;
+
+    while off < end {
+        let b = buf_byte(rbuf, off);
+        if b == 10u8 || b == 13u8 || b == 12u8 {
+            if want_lines && b == 10u8 { lines = lines + 1u64; }
+            if linepos > max_line { max_line = linepos; }
+            linepos = 0u64;
+            in_word = false;
+        } else if b == 9u8 {
+            linepos = sat_add(linepos, 8u64 - (linepos & 7u64));
+            in_word = false;
+        } else if b == 32u8 {
+            linepos = sat_add(linepos, 1u64);
+            in_word = false;
+        } else if b == 11u8 || b == 160u8 {
+            in_word = false;
+        } else {
+            if b >= 33u8 && b < 127u8 {
+                linepos = sat_add(linepos, 1u64);
+            }
+            if want_words && !in_word {
+                words = words + 1u64;
+                in_word = true;
+            }
+        }
+        off = off + 1u32;
+    }
+    st[ST_LINES] = lines;
+    st[ST_WORDS] = words;
+    st[ST_MAX_LINE] = max_line;
+    st[ST_LINEPOS] = linepos;
+    st[ST_IN_WORD] = if in_word { 1u64 } else { 0u64 };
+}
+
+// ============================================================================
+// UTF-8 streaming state machine + AVX2 ASCII-block fast paths
+// ============================================================================
+
+local fn utf8_step_byte(b: U8, opts: U32, st: &Array<U64>) -> Unit {
+    let want_lines = (opts & OPT_LINES) != 0u32;
+    let want_words = (opts & OPT_WORDS) != 0u32;
+    let want_chars = (opts & OPT_CHARS) != 0u32;
+    let want_max = (opts & OPT_MAX_LINE) != 0u32;
+
+    if b == 10u8 || b == 12u8 || b == 13u8 {
+        if st[ST_NEED] > 0u64 {
+            st[ST_NEED] = 0u64;
+            st[ST_CP] = 0u64;
+            st[ST_LO] = 128u64;
+            st[ST_HI] = 191u64;
+            if want_words && st[ST_IN_WORD] == 0u64 {
+                st[ST_WORDS] = sat_add(st[ST_WORDS], 1u64);
+                st[ST_IN_WORD] = 1u64;
+            }
+        }
+        if want_lines && b == 10u8 { st[ST_LINES] = sat_add(st[ST_LINES], 1u64); }
+        if want_chars { st[ST_CHARS] = sat_add(st[ST_CHARS], 1u64); }
+        if want_max {
+            if st[ST_LINEPOS] > st[ST_MAX_LINE] { st[ST_MAX_LINE] = st[ST_LINEPOS]; }
+            st[ST_LINEPOS] = 0u64;
+        }
+        if want_words { st[ST_IN_WORD] = 0u64; }
+        return;
+    }
+    if b == 9u8 {
+        if st[ST_NEED] > 0u64 {
+            st[ST_NEED] = 0u64;
+            st[ST_CP] = 0u64;
+            st[ST_LO] = 128u64;
+            st[ST_HI] = 191u64;
+            if want_words && st[ST_IN_WORD] == 0u64 {
+                st[ST_WORDS] = sat_add(st[ST_WORDS], 1u64);
+                st[ST_IN_WORD] = 1u64;
+            }
+        }
+        if want_chars { st[ST_CHARS] = sat_add(st[ST_CHARS], 1u64); }
+        if want_max {
+            let lp = st[ST_LINEPOS];
+            st[ST_LINEPOS] = sat_add(lp, 8u64 - (lp & 7u64));
+        }
+        if want_words { st[ST_IN_WORD] = 0u64; }
+        return;
+    }
+
+    var retry = true;
+    while retry {
+        retry = false;
+        let need = st[ST_NEED];
+        if need > 0u64 {
+            let bu = u64_from_u32(u32_from_u8(b));
+            if (b & 192u8) == 128u8 && bu >= st[ST_LO] && bu <= st[ST_HI] {
+                let cp = (st[ST_CP] << 6u64) | u64_from_u32(u32_from_u8(b & 63u8));
+                let rem = need - 1u64;
+                st[ST_CP] = cp;
+                st[ST_NEED] = rem;
+                st[ST_LO] = 128u64;
+                st[ST_HI] = 191u64;
+                if rem == 0u64 {
+                    if want_chars { st[ST_CHARS] = sat_add(st[ST_CHARS], 1u64); }
+                    let cp32 = u32_low(cp);
+                    if want_max { st[ST_LINEPOS] = sat_add(st[ST_LINEPOS], utf8_char_width(cp32)); }
+                    if want_words {
+                        if is_word_space_cp(cp32) {
+                            st[ST_IN_WORD] = 0u64;
+                        } else if st[ST_IN_WORD] == 0u64 {
+                            st[ST_WORDS] = sat_add(st[ST_WORDS], 1u64);
+                            st[ST_IN_WORD] = 1u64;
+                        }
+                    }
+                }
+            } else {
+                // Invalid continuation: pending lead counts as a word error, reprocess `b`.
+                st[ST_NEED] = 0u64;
+                st[ST_CP] = 0u64;
+                st[ST_LO] = 128u64;
+                st[ST_HI] = 191u64;
+                if want_words && st[ST_IN_WORD] == 0u64 {
+                    st[ST_WORDS] = sat_add(st[ST_WORDS], 1u64);
+                    st[ST_IN_WORD] = 1u64;
+                }
+                retry = true;
+            }
+        } else if b < 128u8 {
+            if want_chars { st[ST_CHARS] = sat_add(st[ST_CHARS], 1u64); }
+            if want_max && b >= 32u8 && b < 127u8 {
+                st[ST_LINEPOS] = sat_add(st[ST_LINEPOS], 1u64);
+            }
+            if want_words {
+                if b == 32u8 || b == 11u8 {
+                    st[ST_IN_WORD] = 0u64;
+                } else if st[ST_IN_WORD] == 0u64 {
+                    st[ST_WORDS] = sat_add(st[ST_WORDS], 1u64);
+                    st[ST_IN_WORD] = 1u64;
+                }
+            }
+        } else {
+            let ext = utf8_linux_extended();
+            if b >= 194u8 && b <= 223u8 {
+                st[ST_NEED] = 1u64;
+                st[ST_LO] = 128u64;
+                st[ST_HI] = 191u64;
+                st[ST_CP] = u64_from_u32(u32_from_u8(b & 31u8));
+            } else if b >= 224u8 && b <= 239u8 {
+                st[ST_NEED] = 2u64;
+                st[ST_LO] = if b == 224u8 { 160u64 } else { 128u64 };
+                st[ST_HI] = if b == 237u8 { 159u64 } else { 191u64 };
+                st[ST_CP] = u64_from_u32(u32_from_u8(b & 15u8));
+            } else if b >= 240u8 && (b <= 244u8 || (ext && b <= 247u8)) {
+                st[ST_NEED] = 3u64;
+                st[ST_LO] = if b == 240u8 { 144u64 } else { 128u64 };
+                st[ST_HI] = if b == 244u8 && !ext { 143u64 } else { 191u64 };
+                st[ST_CP] = u64_from_u32(u32_from_u8(b & 7u8));
+            } else if ext && b >= 248u8 && b <= 253u8 {
+                st[ST_NEED] = if b < 252u8 { 4u64 } else { 5u64 };
+                st[ST_LO] = if b == 248u8 { 136u64 } else if b == 252u8 { 132u64 } else { 128u64 };
+                st[ST_HI] = 191u64;
+                st[ST_CP] = u64_from_u32(u32_from_u8(if b < 252u8 { b & 3u8 } else { b & 1u8 }));
+            } else {
+                // Stray continuation or impossible lead: encoding error -> word byte
+                if want_words && st[ST_IN_WORD] == 0u64 {
+                    st[ST_WORDS] = sat_add(st[ST_WORDS], 1u64);
+                    st[ST_IN_WORD] = 1u64;
+                }
+            }
+        }
+    }
+}
+
+#feature((target == "x86_64" || target == "x86_64-fp16") && !no_simd && profile != "kernel")
+local fn scan_utf8_chunk(rbuf: &Array<U64>, n: U32, opts: U32, st: &Array<U64>) -> Unit {
+    let end = HDR_BYTES + n;
+    var off = HDR_BYTES;
+    let want_lines = (opts & OPT_LINES) != 0u32;
+    let want_words = (opts & OPT_WORDS) != 0u32;
+    let want_chars = (opts & OPT_CHARS) != 0u32;
+    let want_max = (opts & OPT_MAX_LINE) != 0u32;
+
+    if !want_max && n >= 64u32 {
+        let lim64 = end - 64u32;
+        let v_nl: U8x32 = simd_splat::<U8x32>(10u8);
+        let v_9: U8x32 = simd_splat::<U8x32>(9u8);
+        let v_4: U8x32 = simd_splat::<U8x32>(4u8);
+        let v_20: U8x32 = simd_splat::<U8x32>(32u8);
+
+        while off <= lim64 {
+            if st[ST_NEED] == 0u64 {
+                let d0 = simd_load_u8x32(rbuf, off);
+                let d1 = simd_load_u8x32(rbuf, off + 32u32);
+                if simd_movemask(simd_or(d0, d1)) == 0u32 {
+                    // All 64 bytes are pure ASCII (< 128)!
+                    if want_chars {
+                        st[ST_CHARS] = sat_add(st[ST_CHARS], 64u64);
+                    }
+                    if want_lines {
+                        let nl0 = simd_movemask(simd_cmpeq(d0, v_nl));
+                        let nl1 = simd_movemask(simd_cmpeq(d1, v_nl));
+                        st[ST_LINES] = sat_add(st[ST_LINES], swar_popcnt64(u32_pair(nl0, nl1)));
+                    }
+                    if want_words {
+                        let ws0 = simd_movemask(simd_or(
+                            simd_le(simd_sub(d0, v_9), v_4),
+                            simd_cmpeq(d0, v_20)
+                        ));
+                        let ws1 = simd_movemask(simd_or(
+                            simd_le(simd_sub(d1, v_9), v_4),
+                            simd_cmpeq(d1, v_20)
+                        ));
+                        let wm = u32_pair(ws0, ws1) ^ U64_MAX;
+                        let prev = st[ST_IN_WORD];
+                        let starts = wm & (((wm << 1u64) | prev) ^ U64_MAX);
+                        st[ST_WORDS] = sat_add(st[ST_WORDS], swar_popcnt64(starts));
+                        st[ST_IN_WORD] = wm >> 63u64;
+                    }
+                    off = off + 64u32;
+                    continue;
+                }
+            }
+            let block_end = off + 64u32;
+            while off < block_end {
+                utf8_step_byte(packed_get_u8(rbuf, off), opts, st);
+                off = off + 1u32;
+            }
+        }
+    }
+    while off < end {
+        utf8_step_byte(buf_byte(rbuf, off), opts, st);
+        off = off + 1u32;
+    }
+}
+
+#feature(!((target == "x86_64" || target == "x86_64-fp16") && !no_simd && profile != "kernel"))
+local fn scan_utf8_chunk(rbuf: &Array<U64>, n: U32, opts: U32, st: &Array<U64>) -> Unit {
+    let end = HDR_BYTES + n;
+    var off = HDR_BYTES;
+    while off < end {
+        utf8_step_byte(buf_byte(rbuf, off), opts, st);
+        off = off + 1u32;
+    }
+}
+
+// ============================================================================
+// Unified chunk dispatcher & stream finish
+// ============================================================================
+
+local fn scan_chunk(rbuf: &Array<U64>, n: U32, opts: U32, is_utf8: Bool, st: &Array<U64>) -> Unit {
+    st[ST_BYTES] = sat_add(st[ST_BYTES], u64_from_u32(n));
+    if !is_utf8 {
+        if (opts & OPT_CHARS) != 0u32 {
+            st[ST_CHARS] = sat_add(st[ST_CHARS], u64_from_u32(n));
+        }
+        let want_lines = (opts & OPT_LINES) != 0u32;
+        let want_words = (opts & OPT_WORDS) != 0u32;
+        let want_max = (opts & OPT_MAX_LINE) != 0u32;
+        if !want_words && !want_max {
+            if want_lines {
+                scan_lines_only(rbuf, n, st);
+            }
+            return;
+        }
+        if !want_max {
+            scan_words_single(rbuf, n, want_lines, st);
+            return;
+        }
+        scan_single_general(rbuf, n, opts, st);
+        return;
+    }
+    // UTF-8 locale
+    let want_lines = (opts & OPT_LINES) != 0u32;
+    let want_words = (opts & OPT_WORDS) != 0u32;
+    let want_chars = (opts & OPT_CHARS) != 0u32;
+    let want_max = (opts & OPT_MAX_LINE) != 0u32;
+    if !want_words && !want_chars && !want_max {
+        if want_lines {
+            scan_lines_only(rbuf, n, st);
+        }
+        return;
+    }
+    scan_utf8_chunk(rbuf, n, opts, st);
+}
+
+local fn finish_counts(opts: U32, st: &Array<U64>) -> Unit {
+    if st[ST_LINEPOS] > st[ST_MAX_LINE] {
+        st[ST_MAX_LINE] = st[ST_LINEPOS];
+    }
+    if st[ST_NEED] > 0u64 {
+        if (opts & OPT_WORDS) != 0u32 && st[ST_IN_WORD] == 0u64 {
+            st[ST_WORDS] = sat_add(st[ST_WORDS], 1u64);
+            st[ST_IN_WORD] = 1u64;
+        }
+        st[ST_NEED] = 0u64;
+        st[ST_CP] = 0u64;
+        st[ST_LO] = 128u64;
+        st[ST_HI] = 191u64;
+    }
+}
+
+// ============================================================================
+// Stream & file counting (with O(1) stat fast path)
+// ============================================================================
+
+local fn can_stat_size(opts: U32, is_utf8: Bool) -> Bool {
+    if (opts & (OPT_LINES | OPT_WORDS | OPT_MAX_LINE)) != 0u32 { return false; }
+    if (opts & OPT_CHARS) != 0u32 && is_utf8 { return false; }
+    (opts & (OPT_BYTES | OPT_CHARS)) != 0u32
+}
+
+local fn is_pseudo_fs_path(path: &Array<U8>) -> Bool {
+    bytes_buf_starts_with_str(path, "/proc/") ||
+        bytes_buf_starts_with_str(path, "/sys/") ||
+        bytes_buf_starts_with_str(path, "/dev/")
+}
+
+// Returns 0 on success, or negative IoError code on failure.
+local fn count_reader_stream(
+    rbuf: &Array<U64>,
+    kind: U32,
+    handle: U32,
+    opts: U32,
+    is_utf8: Bool,
+    st: &Array<U64>
+) -> I32 {
+    let _ = wc_rt_reader_init(rbuf, kind, handle, READ_CAP);
+    while true {
+        let got = wc_rt_reader_fill_more(rbuf);
+        if got < 0 {
+            finish_counts(opts, st);
+            return got;
+        }
+        if got == 0 {
+            break;
+        }
+        let n = reinterpret::<U32>(got);
+        scan_chunk(rbuf, n, opts, is_utf8, st);
+        let _ = wc_rt_reader_toss(rbuf, n);
+    }
+    finish_counts(opts, st);
+    0
+}
+
+// Returns 0 on success, -14 on directory (emit zero row), or other negative code on open/read error.
+local fn count_file_path(
+    path: &Array<U8>,
+    opts: U32,
+    is_utf8: Bool,
+    rbuf: &Array<U64>,
+    st: &Array<U64>
+) -> I32 {
+    state_reset(st);
+    let file = match fs_open_read_bytes(path) {
+        Ok(f) => f
+        Err(e) => { return io_error_to_code(e); }
+    };
+    if can_stat_size(opts, is_utf8) && !is_pseudo_fs_path(path) {
+        match file_stat(file) {
+            Ok(fst) => {
+                match fst.kind {
+                    Directory => {
+                        let _ = file_close(file);
+                        return -14;
+                    }
+                    Regular => {
+                        if fst.size > 0u64 {
+                            let _ = file_close(file);
+                            st[ST_BYTES] = fst.size;
+                            if !is_utf8 { st[ST_CHARS] = fst.size; }
+                            return 0;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let rc = count_reader_stream(rbuf, 1u32, file.handle, opts, is_utf8, st);
+    let _ = file_close(file);
+    rc
+}
+
+local fn io_error_to_code(e: IoError) -> I32 {
+    match e {
+        IoNotFound => -1
+        PermissionDenied => -2
+        WouldBlock => -3
+        TimedOut => -4
+        UnexpectedEof => -5
+        InvalidData => -6
+        BrokenPipe => -7
+        LimitExceeded => -8
+        ConnectionRefused => -9
+        ConnectionReset => -10
+        AddrInUse => -11
+        NotConnected => -12
+        AlreadyExists => -13
+        IsDirectory => -14
+        NotDirectory => -15
+        DirectoryNotEmpty => -16
+        TlsError => -17
+        Unsupported => -18
+        EndOfStream => -19
+        IoOther(c) => c
+    }
+}
+
+local fn err_desc_from_code(code: I32) -> String {
+    match code {
+        -1 => "No such file or directory"
+        -2 => "Permission denied"
+        -6 => "Invalid argument"
+        -14 => "Is a directory"
+        -15 => "Not a directory"
+        _ => io_error_name(io_error_from_code(code))
+    }
+}
+
+// ============================================================================
+// Formatting & GNU column-width calculation
+// ============================================================================
+
+local fn decimal_len_u64(v: U64) -> U32 {
+    if v < 10u64 { return 1u32; }
+    var n = v;
+    var digits = 0u32;
+    while n > 0u64 {
+        digits = digits + 1u32;
+        n = n / 10u64;
+    }
+    digits
+}
+
+local fn column_count(opts: U32) -> U32 {
+    var c = 0u32;
+    if (opts & OPT_LINES) != 0u32 { c = c + 1u32; }
+    if (opts & OPT_WORDS) != 0u32 { c = c + 1u32; }
+    if (opts & OPT_CHARS) != 0u32 { c = c + 1u32; }
+    if (opts & OPT_BYTES) != 0u32 { c = c + 1u32; }
+    if (opts & OPT_MAX_LINE) != 0u32 { c = c + 1u32; }
+    c
+}
+
+local fn push_u64_dec(out: &Array<U8>, v: U64) -> Unit {
+    if v == 0u64 {
+        out.push(b'0');
+        return;
+    }
+    let rev: Array<U8> = [];
+    var n = v;
+    while n > 0u64 {
+        let d = u32_low(n % 10u64);
+        rev.push(u8_from_u32_trunc(48u32 + d));
+        n = n / 10u64;
+    }
+    var i = rev.length;
+    while i > 0u32 {
+        i = i - 1u32;
+        out.push(rev[i]);
+    }
+}
+
+local fn push_padded(out: &Array<U8>, v: U64, width: U32) -> Unit {
+    let d = decimal_len_u64(v);
+    if width > d {
+        var pad = width - d;
+        while pad > 0u32 {
+            out.push(b' ');
+            pad = pad - 1u32;
+        }
+    }
+    push_u64_dec(out, v);
+}
+
+local fn push_wc_name(out: &Array<U8>, name: &Array<U8>) -> Unit {
+    let nlen = name.length;
+    if bytes_buf_find_byte(name, b'\n') is None {
+        let _ = bytes_append_buf(out, name);
+        return;
+    }
+    out.push(b'\'');
+    var in_q = true;
+    var i = 0u32;
+    while i < nlen {
+        let b = name[i];
+        if b == b'\n' {
+            if in_q { out.push(b'\''); in_q = false; }
+            let _ = bytes_append_string(out, "$'");
+            while i < nlen && name[i] == b'\n' {
+                let _ = bytes_append_string(out, "\\n");
+                i = i + 1u32;
+            }
+            out.push(b'\'');
+        } else if b == b'\'' {
+            if in_q { out.push(b'\''); }
+            let _ = bytes_append_string(out, "\\''");
+            in_q = true;
+            i = i + 1u32;
+        } else {
+            if !in_q { out.push(b'\''); in_q = true; }
+            out.push(b);
+            i = i + 1u32;
+        }
+    }
+    if in_q { out.push(b'\''); }
+}
+
+local fn format_row(
+    out: &Array<U8>,
+    opts: U32,
+    st: &Array<U64>,
+    width: U32,
+    has_name: Bool,
+    name: &Array<U8>
+) -> Unit {
+    var first = true;
+    if (opts & OPT_LINES) != 0u32 {
+        push_padded(out, st[ST_LINES], width);
+        first = false;
+    }
+    if (opts & OPT_WORDS) != 0u32 {
+        if !first { out.push(b' '); }
+        push_padded(out, st[ST_WORDS], width);
+        first = false;
+    }
+    if (opts & OPT_CHARS) != 0u32 {
+        if !first { out.push(b' '); }
+        push_padded(out, st[ST_CHARS], width);
+        first = false;
+    }
+    if (opts & OPT_BYTES) != 0u32 {
+        if !first { out.push(b' '); }
+        push_padded(out, st[ST_BYTES], width);
+        first = false;
+    }
+    if (opts & OPT_MAX_LINE) != 0u32 {
+        if !first { out.push(b' '); }
+        push_padded(out, st[ST_MAX_LINE], width);
+        first = false;
+    }
+    if has_name {
+        if !first { out.push(b' '); }
+        push_wc_name(out, name);
+    }
+    out.push(b'\n');
+}
+
+#feature(os == "linux")
+local fn probe_stdin_width_stat(min_w: &Array<U32>, total_sz: &Array<U64>) -> Unit {
+    match fs_stat("/proc/self/fd/0") {
+        Ok(st) => {
+            if st.kind is FileKind::Regular {
+                total_sz[0u32] = sat_add(total_sz[0u32], st.size);
+            } else {
+                min_w[0u32] = 7u32;
+            }
+        }
+        Err(_) => {
+            min_w[0u32] = 7u32;
+        }
+    }
+}
+
+#feature(os != "linux")
+local fn probe_stdin_width_stat(min_w: &Array<U32>, total_sz: &Array<U64>) -> Unit {
+    let _ = total_sz;
+    min_w[0u32] = 7u32;
+}
+
+local fn compute_width(
+    opts: U32,
+    paths_buf: &Array<U8>,
+    path_starts: &Array<U32>,
+    path_lens: &Array<U32>,
+    path_is_stdin: &Array<U8>
+) -> U32 {
+    let n_inputs = path_lens.length;
+    let operands = if n_inputs == 0u32 { 1u32 } else { n_inputs };
+    if operands == 1u32 && column_count(opts) == 1u32 {
+        return 1u32;
+    }
+    let min_w: Array<U32> = [1u32];
+    let total_sz: Array<U64> = [0u64];
+    if n_inputs == 0u32 {
+        probe_stdin_width_stat(&min_w, &total_sz);
+    } else {
+        let cur: Array<U8> = [];
+        var i = 0u32;
+        while i < n_inputs {
+            if path_is_stdin[i] != 0u8 {
+                probe_stdin_width_stat(&min_w, &total_sz);
+            } else {
+                bytes_buf_clear(&cur);
+                let s = path_starts[i];
+                let _ = bytes_slice_append(&cur, paths_buf, s, s + path_lens[i]);
+                match fs_stat_bytes(&cur) {
+                    Ok(st) => {
+                        if st.kind is FileKind::Regular {
+                            total_sz[0u32] = sat_add(total_sz[0u32], st.size);
+                        } else {
+                            min_w[0u32] = 7u32;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            i = i + 1u32;
+        }
+    }
+    let d = decimal_len_u64(total_sz[0u32]);
+    if d < min_w[0u32] { min_w[0u32] } else { d }
+}
+
+local fn write_path_error(path: &Array<U8>, code: I32) -> Unit {
+    let msg: Array<U8> = [];
+    let _ = bytes_append_string(&msg, "dwwc: ");
+    let _ = bytes_append_buf(&msg, path);
+    let _ = bytes_append_string(&msg, ": ");
+    let _ = bytes_append_string(&msg, err_desc_from_code(code));
+    let _ = write_err_ln_bytes(&msg);
+}
+
+local fn print_help() -> Unit {
+    let _ = write(
+        "Usage: dwwc [OPTION]... [FILE]...\n"
+    );
+    let _ = write(
+        "Print newline, word, character, byte, and maximum line length counts.\n"
+    );
+    let _ = write(
+        "  -c, --bytes            print the byte counts\n"
+    );
+    let _ = write(
+        "  -m, --chars            print the character counts\n"
+    );
+    let _ = write(
+        "  -l, --lines            print the newline counts\n"
+    );
+    let _ = write(
+        "  -L, --max-line-length  print the maximum display width\n"
+    );
+    let _ = write(
+        "  -w, --words            print the word counts\n"
+    );
+    let _ = write(
+        "  -h, --help             display this help and exit\n"
+    );
+    let _ = write(
+        "  -V, --version          output version information and exit\n"
+    );
+}
+
+// ============================================================================
+// Main entry point
+// ============================================================================
+
+pub fn main() -> I32 {
+    let argc = args_count();
+    var opts = 0u32;
+    var after_dash = false;
+
+    let paths_buf: Array<U8> = [];
+    let path_starts: Array<U32> = [];
+    let path_lens: Array<U32> = [];
+    let path_is_stdin: Array<U8> = [];
+    let arg: Array<U8> = [];
+
+    var ai = 1u32;
+    while ai < argc {
+        bytes_buf_clear(&arg);
+        if !args_get(ai, &arg) { break; }
+        let alen = arg.length;
+        if after_dash {
+            path_starts.push(paths_buf.length);
+            let _ = bytes_append_buf(&paths_buf, &arg);
+            path_lens.push(alen);
+            path_is_stdin.push(0u8);
+        } else if alen == 2u32 && arg[0u32] == b'-' && arg[1u32] == b'-' {
+            after_dash = true;
+        } else if alen == 1u32 && arg[0u32] == b'-' {
+            path_starts.push(paths_buf.length);
+            paths_buf.push(b'-');
+            path_lens.push(1u32);
+            path_is_stdin.push(1u8);
+        } else if alen >= 2u32 && arg[0u32] == b'-' && arg[1u32] == b'-' {
+            if bytes_buf_eq_str(&arg, "--lines") {
+                opts = opts | OPT_LINES;
+            } else if bytes_buf_eq_str(&arg, "--words") {
+                opts = opts | OPT_WORDS;
+            } else if bytes_buf_eq_str(&arg, "--bytes") {
+                opts = opts | OPT_BYTES;
+            } else if bytes_buf_eq_str(&arg, "--chars") {
+                opts = opts | OPT_CHARS;
+            } else if bytes_buf_eq_str(&arg, "--max-line-length") {
+                opts = opts | OPT_MAX_LINE;
+            } else if bytes_buf_eq_str(&arg, "--help") {
+                print_help();
+                return 0;
+            } else if bytes_buf_eq_str(&arg, "--version") {
+                let _ = write_ln("dwwc 0.1.0");
+                return 0;
+            } else {
+                let err: Array<U8> = [];
+                let _ = bytes_append_string(&err, "dwwc: unrecognized option '");
+                let _ = bytes_append_buf(&err, &arg);
+                let _ = bytes_append_string(&err, "'");
+                let _ = write_err_ln_bytes(&err);
+                return 1;
+            }
+        } else if alen >= 2u32 && arg[0u32] == b'-' {
+            var j = 1u32;
+            while j < alen {
+                let ch = arg[j];
+                if ch == b'l' {
+                    opts = opts | OPT_LINES;
+                } else if ch == b'w' {
+                    opts = opts | OPT_WORDS;
+                } else if ch == b'c' {
+                    opts = opts | OPT_BYTES;
+                } else if ch == b'm' {
+                    opts = opts | OPT_CHARS;
+                } else if ch == b'L' {
+                    opts = opts | OPT_MAX_LINE;
+                } else if ch == b'h' {
+                    print_help();
+                    return 0;
+                } else if ch == b'V' {
+                    let _ = write_ln("dwwc 0.1.0");
+                    return 0;
+                } else {
+                    let err: Array<U8> = [];
+                    let _ = bytes_append_string(&err, "dwwc: invalid option -- '");
+                    err.push(ch);
+                    err.push(b'\'');
+                    let _ = write_err_ln_bytes(&err);
+                    return 1;
+                }
+                j = j + 1u32;
+            }
+        } else {
+            path_starts.push(paths_buf.length);
+            let _ = bytes_append_buf(&paths_buf, &arg);
+            path_lens.push(alen);
+            path_is_stdin.push(0u8);
+        }
+        ai = ai + 1u32;
+    }
+
+    if opts == 0u32 {
+        opts = OPT_LINES | OPT_WORDS | OPT_BYTES;
+    }
+
+    let is_utf8 = detect_utf8_locale();
+    let width = compute_width(opts, &paths_buf, &path_starts, &path_lens, &path_is_stdin);
+    let n_inputs = path_lens.length;
+
+    let st: Array<U64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 128u64, 191u64];
+    let tot: Array<U64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 128u64, 191u64];
+    let rbuf: Array<U64> = [];
+    let out: Array<U8> = [];
+    let empty_name: Array<U8> = [];
+
+    if n_inputs == 0u32 {
+        state_reset(&st);
+        let rc = count_reader_stream(&rbuf, 2u32, 0u32, opts, is_utf8, &st);
+        var exit_code = 0;
+        if rc < 0 {
+            let stdin_label: Array<U8> = [];
+            let _ = bytes_append_string(&stdin_label, "standard input");
+            write_path_error(&stdin_label, rc);
+            state_reset(&st);
+            exit_code = 1;
+        }
+        format_row(&out, opts, &st, width, false, &empty_name);
+        if write_bytes(&out) is Err(_) { return 1; }
+        return exit_code;
+    }
+
+    let cur_path: Array<U8> = [];
+    var exit_code = 0;
+    var i = 0u32;
+    while i < n_inputs {
+        bytes_buf_clear(&cur_path);
+        let s = path_starts[i];
+        let _ = bytes_slice_append(&cur_path, &paths_buf, s, s + path_lens[i]);
+        let is_stdin = path_is_stdin[i] != 0u8;
+
+        let rc = if is_stdin {
+            state_reset(&st);
+            count_reader_stream(&rbuf, 2u32, 0u32, opts, is_utf8, &st)
+        } else {
+            count_file_path(&cur_path, opts, is_utf8, &rbuf, &st)
+        };
+
+        if rc == 0 {
+            state_add_total(&tot, &st);
+            format_row(&out, opts, &st, width, true, &cur_path);
+        } else {
+            if out.length > 0u32 {
+                if write_bytes(&out) is Err(_) { return 1; }
+                bytes_buf_clear(&out);
+            }
+            write_path_error(&cur_path, rc);
+            exit_code = 1;
+            if is_stdin || rc == -14 {
+                state_reset(&st);
+                format_row(&out, opts, &st, width, true, &cur_path);
+            }
+        }
+        if out.length >= 65536u32 {
+            if write_bytes(&out) is Err(_) { return 1; }
+            bytes_buf_clear(&out);
+        }
+        i = i + 1u32;
+    }
+
+    if n_inputs > 1u32 {
+        let tot_name: Array<U8> = [];
+        let _ = bytes_append_string(&tot_name, "total");
+        format_row(&out, opts, &tot, width, true, &tot_name);
+    }
+
+    if out.length > 0u32 {
+        if write_bytes(&out) is Err(_) { return 1; }
+    }
+    exit_code
+}

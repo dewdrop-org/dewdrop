@@ -1,0 +1,1143 @@
+// Suite 03: Parsing, Codecs & Compression Benchmarks
+namespace bench
+
+// ============================================================================
+// 1. JSON Parsing (Idiomatic Scanner vs 32-byte SIMD Structural Indexer)
+// ============================================================================
+priv fn build_json_dataset() -> (Vec<u8>, u64) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200_000)
+    b.push_byte('[')
+    let i: u64 = 0
+    while i < 1000 {
+        if i > 0 {
+            b.push_byte(',')
+        }
+        b.push_str("{\"id\":")
+        b.push_u64(i * 17 + 3)
+        b.push_str(",\"name\":\"user_")
+        b.push_u64(i)
+        b.push_str("_\\\"ok\\\"\",\"active\":")
+        if (i & 1) == 0 {
+            b.push_str("true")
+        } else {
+            b.push_str("false")
+        }
+        b.push_str(",\"score\":")
+        b.push_u64(i % 100)
+        b.push_byte('.')
+        b.push_u64(i % 10)
+        b.push_str(",\"tags\":[")
+        b.push_u64(i)
+        b.push_byte(',')
+        b.push_u64(i + 1)
+        b.push_byte(',')
+        b.push_u64(i + 2)
+        b.push_str("],\"meta\":{\"k\":")
+        b.push_u64(i % 7)
+        b.push_str(",\"nil\":null}}")
+        i += 1
+    }
+    b.push_byte(']')
+    let real_len: u64 = b.len()
+    let p: u64 = 0
+    while p < 64 {
+        b.push_byte(0u8)
+        p += 1
+    }
+    (std.bytes.Bytes.into_vec(move b), real_len)
+}
+
+@inline
+@overflow(wrap)
+priv fn json_tok_hash(chk: u64, kind: u32, start: u32, end: u32) -> u64 {
+    chk * 1315423911 + kind.to_u64() * 1000003 + start.to_u64() * 31 + end.to_u64()
+}
+
+@overflow(wrap)
+priv fn bench_json_idiomatic(buf: [u8], real_len: u64, seed: u64) -> u64 {
+    let n: u64 = seed_u64(real_len, seed)
+    let chk: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = buf[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ':' || c == ',' {
+            i += 1
+            continue
+        }
+        let start: u32 = i.to_u32()
+        let kind: u32 = 0
+        if c == '{' {
+            kind = 1
+            i += 1
+        } else if c == '}' {
+            kind = 2
+            i += 1
+        } else if c == '[' {
+            kind = 3
+            i += 1
+        } else if c == ']' {
+            kind = 4
+            i += 1
+        } else if c == '"' {
+            kind = 5
+            i += 1
+            while i < n {
+                let sc: u8 = buf[i]
+                if sc == '\\' {
+                    i += 2
+                    continue
+                }
+                i += 1
+                if sc == '"' {
+                    break
+                }
+            }
+        } else if c == '-' || (c >= '0' && c <= '9') {
+            kind = 6
+            i += 1
+            while i < n {
+                let nc: u8 = buf[i]
+                if (nc >= '0' && nc <= '9') || nc == '.' || nc == 'e' || nc == 'E' || nc == '+' || nc == '-' {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+        } else if c == 't' {
+            kind = 7
+            i += 4
+        } else if c == 'f' {
+            kind = 8
+            i += 5
+        } else if c == 'n' {
+            kind = 9
+            i += 4
+        } else {
+            i += 1
+            continue
+        }
+        chk = json_tok_hash(chk, kind, start, i.to_u32())
+    }
+    chk
+}
+
+@overflow(wrap)
+priv fn bench_json_optimized(buf: [u8], real_len: u64, seed: u64) -> u64 {
+    let n: u64 = seed_u64(real_len, seed)
+    let chk: u64 = 0
+
+    let v_quote: simd<u8, 32> = std.simd.u8x32.splat('"')
+    let v_bs: simd<u8, 32> = std.simd.u8x32.splat('\\')
+    let v_lbr: simd<u8, 32> = std.simd.u8x32.splat('{')
+    let v_rbr: simd<u8, 32> = std.simd.u8x32.splat('}')
+    let v_lsq: simd<u8, 32> = std.simd.u8x32.splat('[')
+    let v_rsq: simd<u8, 32> = std.simd.u8x32.splat(']')
+    let v_col: simd<u8, 32> = std.simd.u8x32.splat(':')
+    let v_com: simd<u8, 32> = std.simd.u8x32.splat(',')
+    let v_sp: simd<u8, 32> = std.simd.u8x32.splat(' ')
+
+    let prev_escaped: u32 = 0
+    let prev_in_str: u32 = 0
+    let prev_scalar_bit: u32 = 0
+    let pending_str: u32 = 0
+    let pending_num: u32 = 0
+    let tok_start: u32 = 0
+
+    let base: u64 = 0
+    while base < n {
+        let chunk: simd<u8, 32> = std.simd.u8x32.load(buf, base)
+        let valid_mask: u32 = if base + 32 <= n {
+            0xFFFF_FFFFu32
+        } else {
+            (1u32 << (n - base).to_u32()) - 1u32
+        }
+
+        let quotes: u32 = (chunk == v_quote).bitmask() & valid_mask
+        let bs: u32 = (chunk == v_bs).bitmask() & valid_mask
+
+        let escaped: u32 = 0
+        if (bs | prev_escaped) != 0 {
+            let starts: u32 = bs & ~(bs << 1)
+            if prev_escaped != 0 {
+                starts &= ~1u32
+            }
+            let odd_mask: u32 = 0x5555_5555u32
+            let even_starts: u32 = starts & odd_mask
+            let odd_starts: u32 = starts & ~odd_mask
+            let even_end: u32 = (even_starts + bs) & ~bs
+            let odd_end: u32 = (odd_starts + bs) & ~bs
+            let odd_run_ends: u32 = (even_end & ~odd_mask) | (odd_end & odd_mask)
+            escaped = odd_run_ends | prev_escaped
+            prev_escaped = if (bs & 0x8000_0000u32) != 0 && (escaped & 0x8000_0000u32) == 0 { 1u32 } else { 0u32 }
+        }
+        let unescaped_quotes: u32 = quotes & ~escaped
+
+        let str_mask: u32 = unescaped_quotes
+        str_mask ^= str_mask << 1
+        str_mask ^= str_mask << 2
+        str_mask ^= str_mask << 4
+        str_mask ^= str_mask << 8
+        str_mask ^= str_mask << 16
+        str_mask ^= prev_in_str
+        prev_in_str = (str_mask.to_i32() >> 31).to_u32()
+
+        let outside: u32 = ~str_mask
+        let open_quotes: u32 = unescaped_quotes & str_mask
+        let close_quotes: u32 = unescaped_quotes & outside
+
+        let s_mask: simd<bool, 32> = (chunk == v_lbr) | (chunk == v_rbr) | (chunk == v_lsq) | (chunk == v_rsq)
+        let d_mask: simd<bool, 32> = (chunk == v_col) | (chunk == v_com) | (chunk <= v_sp)
+
+        let structs: u32 = s_mask.bitmask() & outside & valid_mask
+        let delims: u32 = d_mask.bitmask() & outside & valid_mask
+
+        let scalar_bytes: u32 = outside & ~(structs | delims | unescaped_quotes) & valid_mask
+        let non_scalar: u32 = ~scalar_bytes
+        let scalar_starts: u32 = scalar_bytes & ~((scalar_bytes << 1) | prev_scalar_bit)
+        prev_scalar_bit = (scalar_bytes >> 31) & 1u32
+
+        let base32: u32 = base.to_u32()
+        if pending_str != 0 {
+            if close_quotes != 0 {
+                chk = json_tok_hash(chk, 5u32, tok_start, base32 + close_quotes.trailing_zeros() + 1u32)
+                pending_str = 0
+            }
+        } else if pending_num != 0 {
+            if non_scalar != 0 {
+                chk = json_tok_hash(chk, 6u32, tok_start, base32 + non_scalar.trailing_zeros())
+                pending_num = 0
+            }
+        }
+
+        let tokens: u32 = (open_quotes | structs | scalar_starts) & valid_mask
+        while tokens != 0 {
+            let bit: u32 = tokens.trailing_zeros()
+            let bm: u32 = 1u32 << bit
+            tokens &= tokens - 1u32
+            let pos: u32 = base32 + bit
+            let ch: u8 = buf[pos.to_u64()]
+            if ch == '"' {
+                let cq: u32 = close_quotes & (0u32 - bm)
+                if cq != 0 {
+                    chk = json_tok_hash(chk, 5u32, pos, base32 + cq.trailing_zeros() + 1u32)
+                } else {
+                    tok_start = pos
+                    pending_str = 1
+                }
+            } else if (ch - '0') <= 9u8 || ch == '-' {
+                let ns: u32 = non_scalar & (0u32 - bm)
+                if ns != 0 {
+                    chk = json_tok_hash(chk, 6u32, pos, base32 + ns.trailing_zeros())
+                } else {
+                    tok_start = pos
+                    pending_num = 1
+                }
+            } else if ch == '{' {
+                chk = json_tok_hash(chk, 1u32, pos, pos + 1u32)
+            } else if ch == '}' {
+                chk = json_tok_hash(chk, 2u32, pos, pos + 1u32)
+            } else if ch == '[' {
+                chk = json_tok_hash(chk, 3u32, pos, pos + 1u32)
+            } else if ch == ']' {
+                chk = json_tok_hash(chk, 4u32, pos, pos + 1u32)
+            } else if ch == 't' {
+                chk = json_tok_hash(chk, 7u32, pos, pos + 4u32)
+            } else if ch == 'f' {
+                chk = json_tok_hash(chk, 8u32, pos, pos + 5u32)
+            } else if ch == 'n' {
+                chk = json_tok_hash(chk, 9u32, pos, pos + 4u32)
+            }
+        }
+        base += 32
+    }
+    if pending_num != 0 {
+        chk = json_tok_hash(chk, 6u32, tok_start, n.to_u32())
+    }
+    chk
+}
+
+// ============================================================================
+// 2. CSV Parsing & Aggregation (20,000 rows x 6 columns)
+// ============================================================================
+priv fn build_csv_dataset() -> (Vec<u8>, u64) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_200_000)
+    let i: u64 = 0
+    while i < 20_000 {
+        b.push_u64(i + 1)
+        b.push_byte(',')
+        b.push_u64(1000 + (i % 900))
+        b.push_str(",\"item_")
+        b.push_u64(i)
+        b.push_str(", tag_")
+        b.push_u64(i % 13)
+        b.push_str("\",")
+        b.push_u64(i * 7 + 1)
+        b.push_byte(',')
+        b.push_u64(i * 13 + 2)
+        b.push_byte(',')
+        b.push_u64(i * 29 + 3)
+        b.push_byte('\n')
+        i += 1
+    }
+    let real_len: u64 = b.len()
+    let p: u64 = 0
+    while p < 64 {
+        b.push_byte(0u8)
+        p += 1
+    }
+    (std.bytes.Bytes.into_vec(move b), real_len)
+}
+
+priv fn bench_csv_idiomatic(buf: [u8], real_len: u64, seed: u64) -> u64 {
+    let n: u64 = seed_u64(real_len, seed)
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if buf[i] == '"' {
+            i += 1
+            let start: u64 = i
+            while i < n && buf[i] != '"' {
+                i += 1
+            }
+            sum += i - start
+            if i < n {
+                i += 1
+            }
+            if i < n && (buf[i] == ',' || buf[i] == '\n') {
+                i += 1
+            }
+        } else {
+            let val: u64 = 0
+            while i < n && buf[i] != ',' && buf[i] != '\n' {
+                val = val * 10 + (buf[i] - '0').to_u64()
+                i += 1
+            }
+            sum += val
+            if i < n {
+                i += 1
+            }
+        }
+    }
+    sum
+}
+
+@inline
+@overflow(wrap)
+priv fn csv_eight_digits(word: u64) -> u64 {
+    let digits: u64 = word & 0x0f0f_0f0f_0f0f_0f0fu64
+    let pairs: u64 = ((digits * 2561u64) >> 8) & 0x00ff_00ff_00ff_00ffu64
+    let quads: u64 = ((pairs * 6553601u64) >> 16) & 0x0000_ffff_0000_ffffu64
+    (quads * 42949672960001u64) >> 32
+}
+
+@overflow(wrap)
+priv fn bench_csv_optimized(buf: [u8], real_len: u64, seed: u64) -> u64 {
+    let n: u64 = seed_u64(real_len, seed)
+    let sum: u64 = 0
+    let v_quote: simd<u8, 32> = std.simd.u8x32.splat('"')
+    let v_comma: simd<u8, 32> = std.simd.u8x32.splat(',')
+    let v_nl: simd<u8, 32> = std.simd.u8x32.splat('\n')
+
+    let i: u64 = 0
+    while i < n {
+        let c0: simd<u8, 32> = std.simd.u8x32.load(buf, i)
+        let qm0: u32 = (c0 == v_quote).bitmask()
+        let cm0: u32 = (c0 == v_comma).bitmask()
+        let nm0: u32 = (c0 == v_nl).bitmask()
+        if qm0 != 0 && cm0 != 0 {
+            let p0: u32 = cm0.trailing_zeros()
+            let cm1: u32 = cm0 & (cm0 - 1u32)
+            let q0: u32 = qm0.trailing_zeros()
+            let qm1: u32 = qm0 & (qm0 - 1u32)
+            if p0 > 0 && p0 <= 8 && cm1 != 0 && qm1 != 0 {
+                let p1: u32 = cm1.trailing_zeros()
+                if q0 == p1 + 1u32 && (nm0 == 0 || nm0.trailing_zeros() > q0) {
+                    let d1: u32 = p1 - p0 - 1u32
+                    let q1: u32 = qm1.trailing_zeros()
+                    if d1 > 0 && d1 <= 8 {
+                        let w0: u64 = std.bytes.load_u64_le(buf, i)
+                        let w1: u64 = std.bytes.load_u64_le(buf, i + p0.to_u64() + 1)
+                        let v0: u64 = csv_eight_digits(w0 << ((8u32 - p0) << 3))
+                        let v1: u64 = csv_eight_digits(w1 << ((8u32 - d1) << 3))
+                        let slen: u64 = (q1 - q0 - 1u32).to_u64()
+                        let rest: u64 = i + q1.to_u64() + 2
+                        let c1: simd<u8, 32> = std.simd.u8x32.load(buf, rest)
+                        let sep: u32 = ((c1 == v_comma) | (c1 == v_nl)).bitmask()
+                        let sep1: u32 = sep & (sep - 1u32)
+                        let sep2: u32 = sep1 & (sep1 - 1u32)
+                        if sep != 0 && sep1 != 0 && sep2 != 0 {
+                            let r0: u32 = sep.trailing_zeros()
+                            let r1: u32 = sep1.trailing_zeros()
+                            let r2: u32 = sep2.trailing_zeros()
+                            let d4: u32 = r1 - r0 - 1u32
+                            let d5: u32 = r2 - r1 - 1u32
+                            if r0 > 0 && r0 <= 8 && d4 > 0 && d4 <= 8 && d5 > 0 && d5 <= 8 {
+                                let w3: u64 = std.bytes.load_u64_le(buf, rest)
+                                let w4: u64 = std.bytes.load_u64_le(buf, rest + r0.to_u64() + 1)
+                                let w5: u64 = std.bytes.load_u64_le(buf, rest + r1.to_u64() + 1)
+                                let v3: u64 = csv_eight_digits(w3 << ((8u32 - r0) << 3))
+                                let v4: u64 = csv_eight_digits(w4 << ((8u32 - d4) << 3))
+                                let v5: u64 = csv_eight_digits(w5 << ((8u32 - d5) << 3))
+                                sum += v0 + v1 + slen + v3 + v4 + v5
+                                i = rest + r2.to_u64() + 1
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // General fallback
+        if buf[i] == '"' {
+            i += 1
+            let start: u64 = i
+            while i < n && buf[i] != '"' {
+                i += 1
+            }
+            sum += i - start
+            if i < n {
+                i += 1
+            }
+        } else {
+            let val: u64 = 0
+            while i < n {
+                let d: u8 = buf[i] - '0'
+                if d > 9u8 {
+                    break
+                }
+                val = val * 10 + d.to_u64()
+                i += 1
+            }
+            sum += val
+        }
+        if i < n {
+            i += 1
+        }
+    }
+    sum
+}
+
+// ============================================================================
+// 3. Base64 Encode + Decode Roundtrip (128 KiB)
+// ============================================================================
+priv const B64_LEN: u64 = 131_072
+priv const B64_ENC: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+@overflow(wrap)
+priv fn make_b64_src() -> Vec<u8> {
+    let v: Vec<u8> = std.Vec.zeroed_u8(B64_LEN + 32)
+    let i: u64 = 0
+    while i < B64_LEN {
+        v[i] = (((i * 131 + 17) ^ (i >> 4)) & 255).to_u8()
+        i += 1
+    }
+    v
+}
+
+priv fn make_b64_dec_table() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    let i: u64 = 0
+    while i < 64 {
+        t[B64_ENC[i].to_u64()] = i.to_u8()
+        i += 1
+    }
+    t
+}
+
+priv fn make_b64_enc12_table() -> Vec<u32> {
+    let t: Vec<u32> = std.Vec.filled(4096, 0u32)
+    let i: u64 = 0
+    while i < 4096 {
+        t[i] = B64_ENC[i >> 6].to_u32() | (B64_ENC[i & 63].to_u32() << 8)
+        i += 1
+    }
+    t
+}
+
+priv fn make_b64_dec4_table(dec_tbl: [u8; 256]) -> Vec<u32> {
+    let t: Vec<u32> = std.Vec.filled(1024, 0u32)
+    let i: u64 = 0
+    while i < 256 {
+        let v: u32 = dec_tbl[i].to_u32()
+        t[i] = v << 2
+        t[256 + i] = (v >> 4) | ((v & 15u32) << 12)
+        t[512 + i] = ((v >> 2) << 8) | ((v & 3u32) << 22)
+        t[768 + i] = v << 16
+        i += 1
+    }
+    t
+}
+
+@inline
+@overflow(wrap)
+priv fn fnv_bytes(b: [u8], n: u64) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0
+    while i < n {
+        h = (h ^ b[i].to_u64()) * 1099511628211u64
+        i += 1
+    }
+    h
+}
+
+priv fn bench_base64_idiomatic(
+    src: [u8],
+    mut enc: Vec<u8>,
+    mut dec: Vec<u8>,
+    dec_tbl: [u8; 256],
+    seed: u64,
+) -> u64 {
+    let n: u64 = seed_u64(B64_LEN, seed)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i + 3 <= n {
+        let v: u32 = (src[i].to_u32() << 16) | (src[i + 1].to_u32() << 8) | src[i + 2].to_u32()
+        enc[j] = B64_ENC[((v >> 18) & 63).to_u64()]
+        enc[j + 1] = B64_ENC[((v >> 12) & 63).to_u64()]
+        enc[j + 2] = B64_ENC[((v >> 6) & 63).to_u64()]
+        enc[j + 3] = B64_ENC[(v & 63).to_u64()]
+        i += 3
+        j += 4
+    }
+    if i < n {
+        let b0: u32 = src[i].to_u32()
+        let b1: u32 = if i + 1 < n { src[i + 1].to_u32() } else { 0u32 }
+        enc[j] = B64_ENC[(b0 >> 2).to_u64()]
+        enc[j + 1] = B64_ENC[(((b0 & 3) << 4) | (b1 >> 4)).to_u64()]
+        enc[j + 2] = if i + 1 < n { B64_ENC[((b1 & 15) << 2).to_u64()] } else { '=' }
+        enc[j + 3] = '='
+        j += 4
+    }
+    let enc_len: u64 = j
+    let d: u64 = 0
+    let k: u64 = 0
+    while k < enc_len {
+        let a: u32 = dec_tbl[enc[k].to_u64()].to_u32()
+        let b: u32 = dec_tbl[enc[k + 1].to_u64()].to_u32()
+        let c: u32 = if enc[k + 2] == '=' { 0u32 } else { dec_tbl[enc[k + 2].to_u64()].to_u32() }
+        let e: u32 = if enc[k + 3] == '=' { 0u32 } else { dec_tbl[enc[k + 3].to_u64()].to_u32() }
+        dec[d] = ((a << 2) | (b >> 4)).to_u8()
+        d += 1
+        if enc[k + 2] != '=' {
+            dec[d] = (((b & 15) << 4) | (c >> 2)).to_u8()
+            d += 1
+        }
+        if enc[k + 3] != '=' {
+            dec[d] = (((c & 3) << 6) | e).to_u8()
+            d += 1
+        }
+        k += 4
+    }
+    fnv_bytes(dec, d) ^ enc_len
+}
+
+@overflow(wrap)
+priv fn bench_base64_optimized(
+    src: [u8],
+    mut enc: Vec<u8>,
+    mut dec: Vec<u8>,
+    enc12: [u32],
+    dec4: [u32],
+    seed: u64,
+) -> u64 {
+    let n: u64 = seed_u64(B64_LEN, seed)
+    let full_blocks: u64 = n / 24
+    let i: u64 = 0
+    let j: u64 = 0
+    let blk: u64 = 0
+    while blk < full_blocks {
+        let w0: u64 = std.bytes.load_u64_le(src, i)
+        let w1: u64 = std.bytes.load_u64_le(src, i + 8)
+        let w2: u64 = std.bytes.load_u64_le(src, i + 16)
+
+        let a0: u32 = w0.to_u32()
+        let t0: u32 = ((a0 & 255u32) << 16) | (a0 & 65280u32) | ((a0 >> 16) & 255u32)
+        let e0: u32 = enc12[((t0 >> 12) & 4095u32).to_u64()] | (enc12[(t0 & 4095u32).to_u64()] << 16)
+        let a1: u32 = (w0 >> 24).to_u32()
+        let t1: u32 = ((a1 & 255u32) << 16) | (a1 & 65280u32) | ((a1 >> 16) & 255u32)
+        let e1: u32 = enc12[((t1 >> 12) & 4095u32).to_u64()] | (enc12[(t1 & 4095u32).to_u64()] << 16)
+        enc.put_u64_le(j, e0.to_u64() | (e1.to_u64() << 32))
+
+        let a2: u32 = ((w0 >> 48) | (w1 << 16)).to_u32()
+        let t2: u32 = ((a2 & 255u32) << 16) | (a2 & 65280u32) | ((a2 >> 16) & 255u32)
+        let e2: u32 = enc12[((t2 >> 12) & 4095u32).to_u64()] | (enc12[(t2 & 4095u32).to_u64()] << 16)
+        let a3: u32 = (w1 >> 8).to_u32()
+        let t3: u32 = ((a3 & 255u32) << 16) | (a3 & 65280u32) | ((a3 >> 16) & 255u32)
+        let e3: u32 = enc12[((t3 >> 12) & 4095u32).to_u64()] | (enc12[(t3 & 4095u32).to_u64()] << 16)
+        enc.put_u64_le(j + 8, e2.to_u64() | (e3.to_u64() << 32))
+
+        let a4: u32 = (w1 >> 32).to_u32()
+        let t4: u32 = ((a4 & 255u32) << 16) | (a4 & 65280u32) | ((a4 >> 16) & 255u32)
+        let e4: u32 = enc12[((t4 >> 12) & 4095u32).to_u64()] | (enc12[(t4 & 4095u32).to_u64()] << 16)
+        let a5: u32 = ((w1 >> 56) | (w2 << 8)).to_u32()
+        let t5: u32 = ((a5 & 255u32) << 16) | (a5 & 65280u32) | ((a5 >> 16) & 255u32)
+        let e5: u32 = enc12[((t5 >> 12) & 4095u32).to_u64()] | (enc12[(t5 & 4095u32).to_u64()] << 16)
+        enc.put_u64_le(j + 16, e4.to_u64() | (e5.to_u64() << 32))
+
+        let a6: u32 = (w2 >> 16).to_u32()
+        let t6: u32 = ((a6 & 255u32) << 16) | (a6 & 65280u32) | ((a6 >> 16) & 255u32)
+        let e6: u32 = enc12[((t6 >> 12) & 4095u32).to_u64()] | (enc12[(t6 & 4095u32).to_u64()] << 16)
+        let a7: u32 = (w2 >> 40).to_u32()
+        let t7: u32 = ((a7 & 255u32) << 16) | (a7 & 65280u32) | ((a7 >> 16) & 255u32)
+        let e7: u32 = enc12[((t7 >> 12) & 4095u32).to_u64()] | (enc12[(t7 & 4095u32).to_u64()] << 16)
+        enc.put_u64_le(j + 24, e6.to_u64() | (e7.to_u64() << 32))
+
+        i += 24
+        j += 32
+        blk += 1
+    }
+    while i + 3 <= n {
+        let r: u32 = std.bytes.load_u32_le(src, i)
+        let v: u32 = ((r & 255u32) << 16) | (r & 65280u32) | ((r >> 16) & 255u32)
+        let e: u32 = enc12[((v >> 12) & 4095u32).to_u64()] | (enc12[(v & 4095u32).to_u64()] << 16)
+        enc.put_u32_le(j, e)
+        i += 3
+        j += 4
+    }
+    if i < n {
+        let b0: u32 = src[i].to_u32()
+        let b1: u32 = if i + 1 < n { src[i + 1].to_u32() } else { 0u32 }
+        let lo0: u32 = enc12[(((b0 << 4) | (b1 >> 4)) & 4095u32).to_u64()]
+        let eq: u32 = '='
+        let c2: u32 = if i + 1 < n { enc12[((b1 & 15u32) << 2).to_u64()] >> 8 } else { eq }
+        enc.put_u32_le(j, lo0 | (c2 << 16) | (eq << 24))
+        j += 4
+    }
+
+    let enc_len: u64 = j
+    let body: u64 = if enc_len >= 4 { enc_len - 4 } else { 0 }
+    let dec_blocks: u64 = body >> 5
+    let d: u64 = 0
+    let k: u64 = 0
+    blk = 0
+    while blk < dec_blocks {
+        let ew0: u64 = std.bytes.load_u64_le(enc, k)
+        let ew1: u64 = std.bytes.load_u64_le(enc, k + 8)
+        let ew2: u64 = std.bytes.load_u64_le(enc, k + 16)
+        let ew3: u64 = std.bytes.load_u64_le(enc, k + 24)
+        let q0: u32 = ew0.to_u32()
+        let q1: u32 = (ew0 >> 32).to_u32()
+        let q2: u32 = ew1.to_u32()
+        let q3: u32 = (ew1 >> 32).to_u32()
+        let q4: u32 = ew2.to_u32()
+        let q5: u32 = (ew2 >> 32).to_u32()
+        let q6: u32 = ew3.to_u32()
+        let q7: u32 = (ew3 >> 32).to_u32()
+
+        let o0: u32 = dec4[(q0 & 255u32).to_u64()] | dec4[256 + ((q0 >> 8) & 255u32).to_u64()] | dec4[512 + ((q0 >> 16) & 255u32).to_u64()] | dec4[768 + (q0 >> 24).to_u64()]
+        let o1: u32 = dec4[(q1 & 255u32).to_u64()] | dec4[256 + ((q1 >> 8) & 255u32).to_u64()] | dec4[512 + ((q1 >> 16) & 255u32).to_u64()] | dec4[768 + (q1 >> 24).to_u64()]
+        let o2: u32 = dec4[(q2 & 255u32).to_u64()] | dec4[256 + ((q2 >> 8) & 255u32).to_u64()] | dec4[512 + ((q2 >> 16) & 255u32).to_u64()] | dec4[768 + (q2 >> 24).to_u64()]
+        dec.put_u64_le(d, (o0 | (o1 << 24)).to_u64() | (((o1 >> 8) | (o2 << 16)).to_u64() << 32))
+
+        let o3: u32 = dec4[(q3 & 255u32).to_u64()] | dec4[256 + ((q3 >> 8) & 255u32).to_u64()] | dec4[512 + ((q3 >> 16) & 255u32).to_u64()] | dec4[768 + (q3 >> 24).to_u64()]
+        let o4: u32 = dec4[(q4 & 255u32).to_u64()] | dec4[256 + ((q4 >> 8) & 255u32).to_u64()] | dec4[512 + ((q4 >> 16) & 255u32).to_u64()] | dec4[768 + (q4 >> 24).to_u64()]
+        let o5: u32 = dec4[(q5 & 255u32).to_u64()] | dec4[256 + ((q5 >> 8) & 255u32).to_u64()] | dec4[512 + ((q5 >> 16) & 255u32).to_u64()] | dec4[768 + (q5 >> 24).to_u64()]
+        dec.put_u64_le(d + 8, ((o2 >> 16) | (o3 << 8)).to_u64() | ((o4 | (o5 << 24)).to_u64() << 32))
+
+        let o6: u32 = dec4[(q6 & 255u32).to_u64()] | dec4[256 + ((q6 >> 8) & 255u32).to_u64()] | dec4[512 + ((q6 >> 16) & 255u32).to_u64()] | dec4[768 + (q6 >> 24).to_u64()]
+        let o7: u32 = dec4[(q7 & 255u32).to_u64()] | dec4[256 + ((q7 >> 8) & 255u32).to_u64()] | dec4[512 + ((q7 >> 16) & 255u32).to_u64()] | dec4[768 + (q7 >> 24).to_u64()]
+        dec.put_u64_le(d + 16, ((o5 >> 8) | (o6 << 16)).to_u64() | (((o6 >> 16) | (o7 << 8)).to_u64() << 32))
+
+        k += 32
+        d += 24
+        blk += 1
+    }
+    let eq32: u32 = '='
+    while k < enc_len {
+        let q: u32 = std.bytes.load_u32_le(enc, k)
+        let c2: u32 = (q >> 16) & 255u32
+        let c3: u32 = q >> 24
+        let out3: u32 = dec4[(q & 255u32).to_u64()] | dec4[256 + ((q >> 8) & 255u32).to_u64()] | dec4[512 + c2.to_u64()] | dec4[768 + c3.to_u64()]
+        dec.put_u32_le(d, out3)
+        d += 1
+        if c2 != eq32 {
+            d += 1
+        }
+        if c3 != eq32 {
+            d += 1
+        }
+        k += 4
+    }
+    fnv_bytes(dec, d) ^ enc_len
+}
+
+// ============================================================================
+// 4. LZ77-style Hash Compression + Decompression (128 KiB structured text)
+// ============================================================================
+priv const LZ_LEN: u64 = 131_072
+
+priv fn push_u64_padded(mut b: std.bytes.Bytes, v: u64, width: u64) {
+    let digits: [u8; 8] = [0u8; 8]
+    let x: u64 = v
+    let i: u64 = width
+    while i > 0 {
+        i -= 1
+        digits[i] = ('0' + (x % 10).to_u8())
+        x /= 10
+    }
+    let k: u64 = 0
+    while k < width {
+        b.push_byte(digits[k])
+        k += 1
+    }
+}
+
+priv fn build_lz_src() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(LZ_LEN + 128)
+    let id: u64 = 0
+    while b.len() < LZ_LEN {
+        b.push_str("2026-12-03 INFO worker=")
+        push_u64_padded(mut b, id % 16, 2)
+        b.push_str(" status=ok latency=")
+        push_u64_padded(mut b, (id * 37) % 250, 3)
+        b.push_str("ms req=")
+        push_u64_padded(mut b, id % 1000, 4)
+        b.push_byte('\n')
+        id += 1
+    }
+    let v: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    v.truncate(LZ_LEN)
+    let p: u64 = 0
+    while p < 32 {
+        v.push(0u8)
+        p += 1
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn bench_lz_idiomatic(src: [u8], mut cmp: Vec<u8>, mut dec: Vec<u8>, seed: u64) -> u64 {
+    let n: u64 = seed_u64(LZ_LEN, seed)
+    let htab: [i32; 4096] = [-1i32; 4096]
+    let out: u64 = 0
+    let i: u64 = 0
+    let lit_start: u64 = 0
+    while i + 4 <= n {
+        let v: u32 = src[i].to_u32()
+            | (src[i + 1].to_u32() << 8)
+            | (src[i + 2].to_u32() << 16)
+            | (src[i + 3].to_u32() << 24)
+        let h: u64 = ((v * 2654435761u32) >> 20).to_u64()
+        let prev: i32 = htab[h]
+        htab[h] = i.to_i32()
+        if prev >= 0 {
+            let p: u64 = prev.to_u64()
+            if (i - p) <= 65535
+                && src[p] == src[i]
+                && src[p + 1] == src[i + 1]
+                && src[p + 2] == src[i + 2]
+                && src[p + 3] == src[i + 3]
+            {
+                while lit_start < i {
+                    let rem: u64 = i - lit_start
+                    let run: u64 = if rem > 128 { 128 } else { rem }
+                    cmp[out] = (run - 1).to_u8()
+                    out += 1
+                    let k: u64 = 0
+                    while k < run {
+                        cmp[out] = src[lit_start + k]
+                        out += 1
+                        k += 1
+                    }
+                    lit_start += run
+                }
+                let mlen: u64 = 4
+                while mlen < 131 && i + mlen < n && src[p + mlen] == src[i + mlen] {
+                    mlen += 1
+                }
+                let dist: u64 = i - p
+                cmp[out] = (128 + (mlen - 4)).to_u8()
+                cmp[out + 1] = (dist & 255).to_u8()
+                cmp[out + 2] = ((dist >> 8) & 255).to_u8()
+                out += 3
+                i += mlen
+                lit_start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    while lit_start < n {
+        let rem: u64 = n - lit_start
+        let run: u64 = if rem > 128 { 128 } else { rem }
+        cmp[out] = (run - 1).to_u8()
+        out += 1
+        let k: u64 = 0
+        while k < run {
+            cmp[out] = src[lit_start + k]
+            out += 1
+            k += 1
+        }
+        lit_start += run
+    }
+
+    // Decompress
+    let d: u64 = 0
+    let p: u64 = 0
+    while p < out {
+        let tag: u8 = cmp[p]
+        p += 1
+        if tag < 128u8 {
+            let run: u64 = tag.to_u64() + 1
+            let k: u64 = 0
+            while k < run {
+                dec[d] = cmp[p]
+                d += 1
+                p += 1
+                k += 1
+            }
+        } else {
+            let mlen: u64 = (tag - 128u8).to_u64() + 4
+            let dist: u64 = cmp[p].to_u64() | (cmp[p + 1].to_u64() << 8)
+            p += 2
+            let s: u64 = d - dist
+            let k: u64 = 0
+            while k < mlen {
+                dec[d] = dec[s + k]
+                d += 1
+                k += 1
+            }
+        }
+    }
+    (out * 1000003u64) ^ fnv_bytes(dec, d)
+}
+
+@overflow(wrap)
+priv fn bench_lz_optimized(src: [u8], mut cmp: Vec<u8>, mut dec: Vec<u8>, seed: u64) -> u64 {
+    let n: u64 = seed_u64(LZ_LEN, seed)
+    let htab: [i32; 4096] = [-1i32; 4096]
+    let out: u64 = 0
+    let i: u64 = 0
+    let lit_start: u64 = 0
+    while i + 4 <= n {
+        let v: u32 = std.bytes.load_u32_le(src, i)
+        let h: u64 = ((v * 2654435761u32) >> 20).to_u64()
+        let prev: i32 = htab[h]
+        htab[h] = i.to_i32()
+        if prev >= 0 {
+            let p: u64 = prev.to_u64()
+            if (i - p) <= 65535 && std.bytes.load_u32_le(src, p) == v {
+                while lit_start < i {
+                    let rem: u64 = i - lit_start
+                    let run: u64 = if rem > 128 { 128 } else { rem }
+                    cmp[out] = (run - 1).to_u8()
+                    out += 1
+                    cmp.copy_from_slice(out, src, lit_start, run)
+                    out += run
+                    lit_start += run
+                }
+                let mlen: u64 = 4
+                let rem_n: u64 = n - i
+                let max_len: u64 = if rem_n > 131 { 131 } else { rem_n }
+                let done_early: bool = false
+                while mlen + 8 <= max_len {
+                    let a: u64 = std.bytes.load_u64_le(src, p + mlen)
+                    let b: u64 = std.bytes.load_u64_le(src, i + mlen)
+                    if a != b {
+                        mlen += (a ^ b).trailing_zeros() >> 3
+                        done_early = true
+                        break
+                    }
+                    mlen += 8
+                }
+                if !done_early {
+                    while mlen < max_len && src[p + mlen] == src[i + mlen] {
+                        mlen += 1
+                    }
+                }
+                let dist: u64 = i - p
+                cmp[out] = (128 + (mlen - 4)).to_u8()
+                cmp[out + 1] = (dist & 255).to_u8()
+                cmp[out + 2] = ((dist >> 8) & 255).to_u8()
+                out += 3
+                i += mlen
+                lit_start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    while lit_start < n {
+        let rem: u64 = n - lit_start
+        let run: u64 = if rem > 128 { 128 } else { rem }
+        cmp[out] = (run - 1).to_u8()
+        out += 1
+        cmp.copy_from_slice(out, src, lit_start, run)
+        out += run
+        lit_start += run
+    }
+
+    let d: u64 = 0
+    let p: u64 = 0
+    while p < out {
+        let tag: u8 = cmp[p]
+        p += 1
+        if tag < 128u8 {
+            let run: u64 = tag.to_u64() + 1
+            let k: u64 = 0
+            while k < run {
+                let w: u64 = std.bytes.load_u64_le(cmp, p + k)
+                dec.put_u64_le(d + k, w)
+                k += 8
+            }
+            d += run
+            p += run
+        } else {
+            let mlen: u64 = (tag - 128u8).to_u64() + 4
+            let dist: u64 = std.bytes.load_u16_le(cmp, p).to_u64()
+            p += 2
+            let s: u64 = d - dist
+            if dist >= 8 {
+                let k: u64 = 0
+                while k < mlen {
+                    let w: u64 = std.bytes.load_u64_le(dec, s + k)
+                    dec.put_u64_le(d + k, w)
+                    k += 8
+                }
+                d += mlen
+            } else {
+                let k: u64 = 0
+                while k < mlen {
+                    dec[d] = dec[s + k]
+                    d += 1
+                    k += 1
+                }
+            }
+        }
+    }
+    (out * 1000003u64) ^ fnv_bytes(dec, d)
+}
+
+// ============================================================================
+// 5. Arithmetic Expression Parser + Evaluator (5,000 expressions)
+// ============================================================================
+priv fn build_expr_dataset() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(250_000)
+    let i: u64 = 0
+    while i < 5000 {
+        let a: u64 = 10 + (i % 89)
+        let bv: u64 = 3 + (i % 19)
+        let c: u64 = 1 + (i % 47)
+        let d: u64 = 2 + (i % 7)
+        let e: u64 = 50 + (i % 50)
+        let f: u64 = 1 + (i % 29)
+        let g: u64 = 2 + (i % 13)
+        let h: u64 = 11 + (i % 37)
+        b.push_str("((")
+        b.push_u64(a)
+        b.push_byte('*')
+        b.push_u64(bv)
+        b.push_byte('-')
+        b.push_u64(c)
+        b.push_str(")/")
+        b.push_u64(d)
+        b.push_str("+(")
+        b.push_u64(e)
+        b.push_byte('-')
+        b.push_u64(f)
+        b.push_str(")*")
+        b.push_u64(g)
+        b.push_str(")-(")
+        b.push_u64(h)
+        b.push_byte('+')
+        b.push_u64(a)
+        b.push_str(")/(")
+        b.push_u64(d)
+        b.push_str("+1)\n")
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn parse_factor(s: [u8], len: u64, mut pos: u64) -> i64 {
+    if s[pos] == '(' {
+        pos += 1
+        let v: i64 = parse_expr(s, len, mut pos)
+        if pos < len && s[pos] == ')' {
+            pos += 1
+        }
+        return v
+    }
+    if s[pos] == '-' {
+        pos += 1
+        return -parse_factor(s, len, mut pos)
+    }
+    let v: i64 = 0
+    while pos < len && s[pos] >= '0' && s[pos] <= '9' {
+        v = v * 10 + (s[pos] - '0').to_i64()
+        pos += 1
+    }
+    v
+}
+
+priv fn parse_term(s: [u8], len: u64, mut pos: u64) -> i64 {
+    let v: i64 = parse_factor(s, len, mut pos)
+    while pos < len {
+        let op: u8 = s[pos]
+        if op == '*' {
+            pos += 1
+            v *= parse_factor(s, len, mut pos)
+        } else if op == '/' {
+            pos += 1
+            v /= parse_factor(s, len, mut pos)
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn parse_expr(s: [u8], len: u64, mut pos: u64) -> i64 {
+    let v: i64 = parse_term(s, len, mut pos)
+    while pos < len {
+        let op: u8 = s[pos]
+        if op == '+' {
+            pos += 1
+            v += parse_term(s, len, mut pos)
+        } else if op == '-' {
+            pos += 1
+            v -= parse_term(s, len, mut pos)
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn bench_expr_idiomatic(buf: [u8], seed: u64) -> u64 {
+    let len: u64 = seed_u64(buf.len(), seed)
+    let pos: u64 = 0
+    let sum: i64 = 0
+    while pos < len {
+        sum += parse_expr(buf, len, mut pos) + 100_000
+        if pos < len && buf[pos] == '\n' {
+            pos += 1
+        }
+    }
+    sum.to_u64()
+}
+
+@overflow(wrap)
+priv fn bench_expr_optimized(buf: [u8], seed: u64) -> u64 {
+    let n: u64 = seed_u64(buf.len(), seed)
+    let vals: [i64; 32] = [0i64; 32]
+    let ops: [u32; 32] = [0u32; 32]
+    let i: u64 = 0
+    let sum: i64 = 0
+    let value: i64 = 0
+    let depth: u32 = 0
+    let top: u32 = 0
+    let ch_zero: u32 = '0'
+    let ch_lparen: u32 = '('
+    let ch_rparen: u32 = ')'
+    let ch_mul: u32 = '*'
+    let ch_div: u32 = '/'
+    let ch_plus: u32 = '+'
+    let ch_minus: u32 = '-'
+    let ch_nl: u32 = '\n'
+
+    while i < n {
+        let c: u32 = buf[i].to_u32()
+        i += 1
+        let d0: u32 = c - ch_zero
+        if d0 <= 9u32 {
+            value = d0.to_i64()
+            while i < n {
+                c = buf[i].to_u32()
+                i += 1
+                let digit: u32 = c - ch_zero
+                if digit > 9u32 {
+                    break
+                }
+                value = value * 10 + digit.to_i64()
+            }
+            if (c - ch_zero) <= 9u32 {
+                c = ch_nl
+            }
+        }
+        if c == ch_lparen {
+            let slot: u64 = (depth & 31u32).to_u64()
+            vals[slot] = value
+            ops[slot] = top
+            depth += 1
+            top = ch_lparen
+            value = 0
+            continue
+        }
+        let high: bool = (c == ch_mul) || (c == ch_div)
+        while top != 0 && top != ch_lparen {
+            if high && top != ch_mul && top != ch_div {
+                break
+            }
+            depth -= 1
+            let slot: u64 = (depth & 31u32).to_u64()
+            let lhs: i64 = vals[slot]
+            value = if top == ch_plus {
+                lhs + value
+            } else if top == ch_minus {
+                lhs - value
+            } else if top == ch_mul {
+                lhs * value
+            } else {
+                lhs / value
+            }
+            top = ops[slot]
+        }
+        if c == ch_rparen {
+            depth -= 1
+            top = ops[(depth & 31u32).to_u64()]
+            continue
+        }
+        if c == ch_nl {
+            sum += value + 100_000
+            value = 0
+            depth = 0
+            top = 0
+            continue
+        }
+        let slot: u64 = (depth & 31u32).to_u64()
+        vals[slot] = value
+        ops[slot] = top
+        depth += 1
+        top = c
+        value = 0
+    }
+    sum.to_u64()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let json_data: (Vec<u8>, u64) = build_json_dataset()
+        let json_buf: Vec<u8> = json_data.0
+        let json_len: u64 = json_data.1
+
+        let csv_data: (Vec<u8>, u64) = build_csv_dataset()
+        let csv_buf: Vec<u8> = csv_data.0
+        let csv_len: u64 = csv_data.1
+
+        let b64_src: Vec<u8> = make_b64_src()
+        let b64_enc: Vec<u8> = std.Vec.zeroed_u8((B64_LEN / 3 + 2) * 4 + 32)
+        let b64_dec: Vec<u8> = std.Vec.zeroed_u8(B64_LEN + 32)
+        let b64_dec_tbl: [u8; 256] = make_b64_dec_table()
+        let b64_enc12: Vec<u32> = make_b64_enc12_table()
+        let b64_dec4: Vec<u32> = make_b64_dec4_table(b64_dec_tbl)
+
+        let lz_src: Vec<u8> = build_lz_src()
+        let lz_cmp: Vec<u8> = std.Vec.zeroed_u8(LZ_LEN * 2 + 32)
+        let lz_dec: Vec<u8> = std.Vec.zeroed_u8(LZ_LEN + 32)
+
+        let expr_buf: Vec<u8> = build_expr_dataset()
+
+        bench_run("json_parse", "idiomatic", { seed => bench_json_idiomatic(json_buf, json_len, seed) }, 15_000_000, 15)
+        bench_run("json_parse", "optimized", { seed => bench_json_optimized(json_buf, json_len, seed) }, 15_000_000, 15)
+        bench_run("csv_parse", "idiomatic", { seed => bench_csv_idiomatic(csv_buf, csv_len, seed) }, 15_000_000, 15)
+        bench_run("csv_parse", "optimized", { seed => bench_csv_optimized(csv_buf, csv_len, seed) }, 15_000_000, 15)
+        bench_run("base64", "idiomatic", { seed => bench_base64_idiomatic(b64_src, mut b64_enc, mut b64_dec, b64_dec_tbl, seed) }, 15_000_000, 15)
+        bench_run("base64", "optimized", { seed => bench_base64_optimized(b64_src, mut b64_enc, mut b64_dec, b64_enc12, b64_dec4, seed) }, 15_000_000, 15)
+        bench_run("lz_compress", "idiomatic", { seed => bench_lz_idiomatic(lz_src, mut lz_cmp, mut lz_dec, seed) }, 15_000_000, 15)
+        bench_run("lz_compress", "optimized", { seed => bench_lz_optimized(lz_src, mut lz_cmp, mut lz_dec, seed) }, 15_000_000, 15)
+        bench_run("expr_eval", "idiomatic", { seed => bench_expr_idiomatic(expr_buf, seed) }, 15_000_000, 15)
+        bench_run("expr_eval", "optimized", { seed => bench_expr_optimized(expr_buf, seed) }, 15_000_000, 15)
+        0
+    }
+}

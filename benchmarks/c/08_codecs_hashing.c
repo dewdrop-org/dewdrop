@@ -1,6 +1,8 @@
 #include "bench_common.h"
 #ifdef __x86_64__
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 // ============================================================================
@@ -501,6 +503,72 @@ static uint64_t bench_utf8_optimized(void) {
         uint32_t count = 32u - tail;
         codepoints += (uint64_t)(count - (uint32_t)__builtin_popcount(cont & used));
         multibyte += (uint64_t)__builtin_popcount(lead & used);
+        i += count;
+    }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    const uint8x16_t zero = vdupq_n_u8(0);
+    const int8x16_t v_neg64 = vdupq_n_s8(-64);
+    const uint8x16_t v_c0 = vdupq_n_u8(0xC0u);
+    const uint8x16_t v_e0 = vdupq_n_u8(0xE0u);
+    const uint8x16_t v_ed = vdupq_n_u8(0xEDu);
+    const uint8x16_t v_f0 = vdupq_n_u8(0xF0u);
+    const uint8x16_t v_f4 = vdupq_n_u8(0xF4u);
+    const uint8x16_t v_fe = vdupq_n_u8(0xFEu);
+    const uint8x16_t v_a0 = vdupq_n_u8(0xA0u);
+    const uint8x16_t v_90 = vdupq_n_u8(0x90u);
+
+    while (i + 16 <= n) {
+        uint8x16_t bytes = vld1q_u8(buf + i);
+        if (i + 32 <= n) {
+            uint8x16_t b1 = vld1q_u8(buf + i + 16);
+            if (vmaxvq_u8(vorrq_u8(bytes, b1)) < 0x80u) {
+                i += 32;
+                codepoints += 32;
+                continue;
+            }
+        }
+        if (vmaxvq_u8(bytes) < 0x80u) {
+            i += 16;
+            codepoints += 16;
+            continue;
+        }
+
+        uint8x16_t is_cont = vcltq_s8(vreinterpretq_s8_u8(bytes), v_neg64);
+        uint8x16_t is_lead = vcgeq_u8(bytes, v_c0);
+        uint8x16_t is_3plus = vcgeq_u8(bytes, v_e0);
+        uint8x16_t is_4 = vcgeq_u8(bytes, v_f0);
+
+        uint8x16_t exp1 = vextq_u8(zero, is_lead, 15);
+        uint8x16_t exp2 = vextq_u8(zero, is_3plus, 14);
+        uint8x16_t exp3 = vextq_u8(zero, is_4, 13);
+        uint8x16_t expected = vorrq_u8(vorrq_u8(exp1, exp2), exp3);
+
+        uint8x16_t bad_c0c1 = vceqq_u8(vandq_u8(bytes, v_fe), v_c0);
+        uint8x16_t bad_gt_f4 = vcgtq_u8(bytes, v_f4);
+
+        uint8x16_t prev = vextq_u8(zero, bytes, 15);
+        uint8x16_t bad_e0 = vandq_u8(vceqq_u8(prev, v_e0), vcltq_u8(bytes, v_a0));
+        uint8x16_t bad_ed = vandq_u8(vceqq_u8(prev, v_ed), vcgeq_u8(bytes, v_a0));
+        uint8x16_t bad_f0 = vandq_u8(vceqq_u8(prev, v_f0), vcltq_u8(bytes, v_90));
+        uint8x16_t bad_f4 = vandq_u8(vceqq_u8(prev, v_f4), vcgeq_u8(bytes, v_90));
+
+        uint8x16_t err = vorrq_u8(
+            vorrq_u8(veorq_u8(expected, is_cont), vorrq_u8(bad_c0c1, bad_gt_f4)),
+            vorrq_u8(vorrq_u8(bad_e0, bad_ed), vorrq_u8(bad_f0, bad_f4))
+        );
+        if (vmaxvq_u8(err) != 0u) break;
+
+        size_t tail = (buf[i + 15] >= 0xC0u) ? 1u
+                    : (buf[i + 14] >= 0xE0u) ? 2u
+                    : (buf[i + 13] >= 0xF0u) ? 3u : 0u;
+
+        uint64_t total_cont = (uint64_t)(uint8_t)(0u - (unsigned)vaddvq_u8(is_cont));
+        uint64_t total_lead = (uint64_t)(uint8_t)(0u - (unsigned)vaddvq_u8(is_lead));
+        size_t count = 16u - tail;
+        uint64_t used_cont = total_cont - (tail > 0u ? (uint64_t)(tail - 1u) : 0ULL);
+        uint64_t used_lead = total_lead - (tail > 0u ? 1ULL : 0ULL);
+        codepoints += (uint64_t)count - used_cont;
+        multibyte += used_lead;
         i += count;
     }
 #endif

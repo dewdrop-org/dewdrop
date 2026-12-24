@@ -1,6 +1,8 @@
 #include "bench_common.h"
 #ifdef __x86_64__
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 static inline uint64_t splitmix64_mix(uint64_t z) {
@@ -615,6 +617,9 @@ static uint64_t bench_triangle_raster_optimized(void) {
 #ifdef __x86_64__
     const __m256i v_lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
     const __m256i v_neg1 = _mm256_set1_epi32(-1);
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    static const int32_t lanes_arr[4] = {0, 1, 2, 3};
+    const int32x4_t v_lanes = vld1q_s32(lanes_arr);
 #endif
 
     for (int t = 0; t < TRI_N; t++) {
@@ -671,6 +676,70 @@ static uint64_t bench_triangle_raster_optimized(void) {
                 int32_t e0 = _mm256_cvtsi256_si32(ve0);
                 int32_t e1 = _mm256_cvtsi256_si32(ve1);
                 int32_t e2 = _mm256_cvtsi256_si32(ve2);
+                for (; px <= max_x; px++) {
+                    if ((e0 | e1 | e2) >= 0) {
+                        row_ptr[px] ^= col;
+                    }
+                    e0 += dx0;
+                    e1 += dx1;
+                    e2 += dx2;
+                }
+            }
+            row_e0 += dy0;
+            row_e1 += dy1;
+            row_e2 += dy2;
+        }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        int32x4_t v_init0 = vmulq_s32(vdupq_n_s32(dx0), v_lanes);
+        int32x4_t v_init1 = vmulq_s32(vdupq_n_s32(dx1), v_lanes);
+        int32x4_t v_init2 = vmulq_s32(vdupq_n_s32(dx2), v_lanes);
+        int32x4_t v_step0_4 = vdupq_n_s32(dx0 * 4);
+        int32x4_t v_step1_4 = vdupq_n_s32(dx1 * 4);
+        int32x4_t v_step2_4 = vdupq_n_s32(dx2 * 4);
+        int32x4_t v_step0_8 = vdupq_n_s32(dx0 * 8);
+        int32x4_t v_step1_8 = vdupq_n_s32(dx1 * 8);
+        int32x4_t v_step2_8 = vdupq_n_s32(dx2 * 8);
+        uint32x4_t v_col = vdupq_n_u32(col);
+
+        for (int32_t py = min_y; py <= max_y; py++) {
+            uint32_t *row_ptr = fb + (py << 8);
+            int32x4_t ve0a = vaddq_s32(vdupq_n_s32(row_e0), v_init0);
+            int32x4_t ve1a = vaddq_s32(vdupq_n_s32(row_e1), v_init1);
+            int32x4_t ve2a = vaddq_s32(vdupq_n_s32(row_e2), v_init2);
+            int32x4_t ve0b = vaddq_s32(ve0a, v_step0_4);
+            int32x4_t ve1b = vaddq_s32(ve1a, v_step1_4);
+            int32x4_t ve2b = vaddq_s32(ve2a, v_step2_4);
+            int32_t px = min_x;
+            for (; px + 7 <= max_x; px += 8) {
+                int32x4_t vora = vorrq_s32(vorrq_s32(ve0a, ve1a), ve2a);
+                int32x4_t vorb = vorrq_s32(vorrq_s32(ve0b, ve1b), ve2b);
+                uint32x4_t maska = vcgezq_s32(vora);
+                uint32x4_t maskb = vcgezq_s32(vorb);
+                uint32x4_t cura = vld1q_u32(row_ptr + px);
+                uint32x4_t curb = vld1q_u32(row_ptr + px + 4);
+                vst1q_u32(row_ptr + px, veorq_u32(cura, vandq_u32(maska, v_col)));
+                vst1q_u32(row_ptr + px + 4, veorq_u32(curb, vandq_u32(maskb, v_col)));
+                ve0a = vaddq_s32(ve0a, v_step0_8);
+                ve1a = vaddq_s32(ve1a, v_step1_8);
+                ve2a = vaddq_s32(ve2a, v_step2_8);
+                ve0b = vaddq_s32(ve0b, v_step0_8);
+                ve1b = vaddq_s32(ve1b, v_step1_8);
+                ve2b = vaddq_s32(ve2b, v_step2_8);
+            }
+            if (px + 3 <= max_x) {
+                int32x4_t vora = vorrq_s32(vorrq_s32(ve0a, ve1a), ve2a);
+                uint32x4_t maska = vcgezq_s32(vora);
+                uint32x4_t cura = vld1q_u32(row_ptr + px);
+                vst1q_u32(row_ptr + px, veorq_u32(cura, vandq_u32(maska, v_col)));
+                ve0a = ve0b;
+                ve1a = ve1b;
+                ve2a = ve2b;
+                px += 4;
+            }
+            if (px <= max_x) {
+                int32_t e0 = vgetq_lane_s32(ve0a, 0);
+                int32_t e1 = vgetq_lane_s32(ve1a, 0);
+                int32_t e2 = vgetq_lane_s32(ve2a, 0);
                 for (; px <= max_x; px++) {
                     if ((e0 | e1 | e2) >= 0) {
                         row_ptr[px] ^= col;

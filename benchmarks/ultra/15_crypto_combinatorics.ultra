@@ -1,0 +1,1320 @@
+# Suite 15: BLAKE3, Interval Trees, Gorilla Compression & Combinatorics
+# 1. blake3         (256 KiB = 256 chunks x 1024 B: scalar compress/round vs unrolled 7-round)
+# 2. bedcov         (32768 sorted intervals + 32768 queries: AoS cgranges + hits buffer vs SoA fused left-spine query)
+# 3. gorilla        (65536 (timestamp, f64) samples compress + decompress + verify: bit-by-bit vs 64-bit register buffer)
+# 4. fannkuch_redux (N = 8 -> 40320 permutations: clean stepper/flip vs fast-path swaps + unrolled rotations)
+
+use ./bench_common
+use std/float64
+
+const DEBRUIJN64 = [
+   0,  1, 48,  2, 57, 49, 28,  3,
+  61, 58, 50, 42, 38, 29, 17,  4,
+  62, 55, 59, 36, 53, 51, 43, 22,
+  45, 39, 33, 30, 24, 18, 12,  5,
+  63, 47, 56, 27, 60, 41, 37, 16,
+  54, 35, 52, 21, 44, 32, 23, 11,
+  46, 26, 40, 15, 34, 20, 31, 10,
+  25, 14, 19,  9, 13,  8,  7,  6
+]
+
+io ctz64 (x) -> i64
+  lsb = x & (0 - x)
+  idx = ((lsb * 0x03F79D71B4CB0A89) >> 58) & 63
+  const_get DEBRUIJN64 idx
+
+io clz64 (x) -> i64
+  n = 0
+  v = x
+  if (u64_shr v 32) == 0; n += 32; v = v << 32; end
+  if (u64_shr v 48) == 0; n += 16; v = v << 16; end
+  if (u64_shr v 56) == 0; n += 8; v = v << 8; end
+  if (u64_shr v 60) == 0; n += 4; v = v << 4; end
+  if (u64_shr v 62) == 0; n += 2; v = v << 2; end
+  if v >= 0; n += 1; end
+  n
+
+# ============================================================================
+# 1. BLAKE3 (256 KiB = 256 chunks x 1024 B)
+# ============================================================================
+
+const B3_IV = [
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+]
+
+const B3_PERM = [
+  2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8
+]
+
+const B3_SCHED = [
+   0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+   2,  6,  3, 10,  7,  0,  4, 13,  1, 11, 12,  5,  9, 14, 15,  8,
+   3,  4, 10, 12, 13,  2,  7, 14,  6,  5,  9,  0, 11, 15,  8,  1,
+  10,  7, 12,  9, 14,  3, 13, 15,  4,  0, 11,  2,  5,  8,  1,  6,
+  12, 13,  9, 11, 15, 10, 14,  8,  7,  2,  5,  3,  0,  1,  6,  4,
+   9, 14, 11,  5,  8, 12, 15,  1, 13,  3,  0, 10,  2,  6,  4,  7,
+  11, 15,  5,  0,  1,  9,  8,  6, 14, 10,  2, 12,  3,  4,  7, 13
+]
+
+io blake3_init (msg:u8[]) -> i64
+  seed = 0
+  i = 0
+  while i < 262144
+    seed = splitmix64_step seed
+    r = splitmix64_mix seed
+    msg[i] = r & 0xFF
+    msg[i + 1] = (r >> 8) & 0xFF
+    msg[i + 2] = (r >> 16) & 0xFF
+    msg[i + 3] = (r >> 24) & 0xFF
+    msg[i + 4] = (r >> 32) & 0xFF
+    msg[i + 5] = (r >> 40) & 0xFF
+    msg[i + 6] = (r >> 48) & 0xFF
+    msg[i + 7] = (r >> 56) & 0xFF
+    i += 8
+  end
+  0
+
+io b3_digest_checksum (cv:i64[]) -> i64
+  h0 = cv[0] | (cv[1] << 32)
+  h1 = cv[2] | (cv[3] << 32)
+  h2 = cv[4] | (cv[5] << 32)
+  h3 = cv[6] | (cv[7] << 32)
+  h0 ^ (h1 * 0x9e3779b97f4a7c15) ^ (h2 * 0xbf58476d1ce4e5b9) ^ (h3 * 0x94d049bb133111eb)
+
+io b3_g_idiom (v:i64[], a, b, c, d, mx, my) -> i64
+  va = (v[a] + v[b] + mx) & 0xFFFFFFFF
+  vd = v[d] ^ va
+  vd = ((vd >> 16) | (vd << 16)) & 0xFFFFFFFF
+  vc = (v[c] + vd) & 0xFFFFFFFF
+  vb = v[b] ^ vc
+  vb = ((vb >> 12) | (vb << 20)) & 0xFFFFFFFF
+  va = (va + vb + my) & 0xFFFFFFFF
+  vd = vd ^ va
+  vd = ((vd >> 8) | (vd << 24)) & 0xFFFFFFFF
+  vc = (vc + vd) & 0xFFFFFFFF
+  vb = vb ^ vc
+  vb = ((vb >> 7) | (vb << 25)) & 0xFFFFFFFF
+  v[a] = va
+  v[b] = vb
+  v[c] = vc
+  v[d] = vd
+  0
+
+io b3_compress_idiom (cv:i64[], block:i64[], counter, blen, flags, v:i64[], m:i64[], perm:i64[]) -> i64
+  for i 0 8
+    v[i] = cv[i]
+  end
+  v[8] = const_get B3_IV 0
+  v[9] = const_get B3_IV 1
+  v[10] = const_get B3_IV 2
+  v[11] = const_get B3_IV 3
+  v[12] = counter & 0xFFFFFFFF
+  v[13] = (u64_shr counter 32) & 0xFFFFFFFF
+  v[14] = blen
+  v[15] = flags
+
+  for i 0 16
+    m[i] = block[i]
+  end
+
+  for round 0 7
+    b3_g_idiom v 0 4 8 12 m[0] m[1]
+    b3_g_idiom v 1 5 9 13 m[2] m[3]
+    b3_g_idiom v 2 6 10 14 m[4] m[5]
+    b3_g_idiom v 3 7 11 15 m[6] m[7]
+    b3_g_idiom v 0 5 10 15 m[8] m[9]
+    b3_g_idiom v 1 6 11 12 m[10] m[11]
+    b3_g_idiom v 2 7 8 13 m[12] m[13]
+    b3_g_idiom v 3 4 9 14 m[14] m[15]
+    for i 0 16
+      perm[i] = m[const_get B3_PERM i]
+    end
+    for i 0 16
+      m[i] = perm[i]
+    end
+  end
+  for i 0 8
+    cv[i] = v[i] ^ v[i + 8]
+  end
+  0
+
+io bench_blake3_idiomatic (msg:u8[], n_chunks) -> i64
+  cvs = array i64 2048
+  cv = array i64 8
+  words = array i64 16
+  v = array i64 16
+  m = array i64 16
+  perm = array i64 16
+  children = array i64 16
+
+  for c 0 n_chunks
+    for i 0 8
+      cv[i] = const_get B3_IV i
+    end
+    cbase = c * 1024
+    for b 0 16
+      bbase = cbase + (b * 64)
+      for i 0 16
+        w = bbase + (i * 4)
+        words[i] = msg[w] | (msg[w + 1] << 8) | (msg[w + 2] << 16) | (msg[w + 3] << 24)
+      end
+      flags = (if b == 0 then 1 else 0 end) | (if b == 15 then 2 else 0 end)
+      b3_compress_idiom cv words c 64 flags v m perm
+    end
+    for i 0 8
+      cvs[(c * 8) + i] = cv[i]
+    end
+  end
+
+  count = n_chunks
+  while count > 1
+    half = count >> 1
+    flags = 4 | (if half == 1 then 8 else 0 end)
+    for i 0 half
+      lbase = (2 * i) * 8
+      rbase = ((2 * i) + 1) * 8
+      for k 0 8
+        children[k] = cvs[lbase + k]
+        children[8 + k] = cvs[rbase + k]
+        cv[k] = const_get B3_IV k
+      end
+      b3_compress_idiom cv children 0 64 flags v m perm
+      obase = i * 8
+      for k 0 8
+        cvs[obase + k] = cv[k]
+      end
+    end
+    count = half
+  end
+  b3_digest_checksum cvs
+
+io b3_compress_opt (cv:i64[], cv_off, m:i64[], m_off, counter_lo, flags, out_cv:i64[], out_off) -> i64
+  v0 = cv[cv_off]
+  v1 = cv[cv_off + 1]
+  v2 = cv[cv_off + 2]
+  v3 = cv[cv_off + 3]
+  v4 = cv[cv_off + 4]
+  v5 = cv[cv_off + 5]
+  v6 = cv[cv_off + 6]
+  v7 = cv[cv_off + 7]
+  v8 = 0x6a09e667
+  v9 = 0xbb67ae85
+  v10 = 0x3c6ef372
+  v11 = 0xa54ff53a
+  v12 = counter_lo
+  v13 = 0
+  v14 = 64
+  v15 = flags
+
+  for r 0 7
+    rb = r << 4
+    # G(0,4,8,12)
+    v0 = (v0 + v4 + m[m_off + (const_get B3_SCHED (rb + 0))]) & 0xFFFFFFFF
+    t = v12 ^ v0; v12 = ((t >> 16) | (t << 16)) & 0xFFFFFFFF
+    v8 = (v8 + v12) & 0xFFFFFFFF
+    t = v4 ^ v8; v4 = ((t >> 12) | (t << 20)) & 0xFFFFFFFF
+    v0 = (v0 + v4 + m[m_off + (const_get B3_SCHED (rb + 1))]) & 0xFFFFFFFF
+    t = v12 ^ v0; v12 = ((t >> 8) | (t << 24)) & 0xFFFFFFFF
+    v8 = (v8 + v12) & 0xFFFFFFFF
+    t = v4 ^ v8; v4 = ((t >> 7) | (t << 25)) & 0xFFFFFFFF
+
+    # G(1,5,9,13)
+    v1 = (v1 + v5 + m[m_off + (const_get B3_SCHED (rb + 2))]) & 0xFFFFFFFF
+    t = v13 ^ v1; v13 = ((t >> 16) | (t << 16)) & 0xFFFFFFFF
+    v9 = (v9 + v13) & 0xFFFFFFFF
+    t = v5 ^ v9; v5 = ((t >> 12) | (t << 20)) & 0xFFFFFFFF
+    v1 = (v1 + v5 + m[m_off + (const_get B3_SCHED (rb + 3))]) & 0xFFFFFFFF
+    t = v13 ^ v1; v13 = ((t >> 8) | (t << 24)) & 0xFFFFFFFF
+    v9 = (v9 + v13) & 0xFFFFFFFF
+    t = v5 ^ v9; v5 = ((t >> 7) | (t << 25)) & 0xFFFFFFFF
+
+    # G(2,6,10,14)
+    v2 = (v2 + v6 + m[m_off + (const_get B3_SCHED (rb + 4))]) & 0xFFFFFFFF
+    t = v14 ^ v2; v14 = ((t >> 16) | (t << 16)) & 0xFFFFFFFF
+    v10 = (v10 + v14) & 0xFFFFFFFF
+    t = v6 ^ v10; v6 = ((t >> 12) | (t << 20)) & 0xFFFFFFFF
+    v2 = (v2 + v6 + m[m_off + (const_get B3_SCHED (rb + 5))]) & 0xFFFFFFFF
+    t = v14 ^ v2; v14 = ((t >> 8) | (t << 24)) & 0xFFFFFFFF
+    v10 = (v10 + v14) & 0xFFFFFFFF
+    t = v6 ^ v10; v6 = ((t >> 7) | (t << 25)) & 0xFFFFFFFF
+
+    # G(3,7,11,15)
+    v3 = (v3 + v7 + m[m_off + (const_get B3_SCHED (rb + 6))]) & 0xFFFFFFFF
+    t = v15 ^ v3; v15 = ((t >> 16) | (t << 16)) & 0xFFFFFFFF
+    v11 = (v11 + v15) & 0xFFFFFFFF
+    t = v7 ^ v11; v7 = ((t >> 12) | (t << 20)) & 0xFFFFFFFF
+    v3 = (v3 + v7 + m[m_off + (const_get B3_SCHED (rb + 7))]) & 0xFFFFFFFF
+    t = v15 ^ v3; v15 = ((t >> 8) | (t << 24)) & 0xFFFFFFFF
+    v11 = (v11 + v15) & 0xFFFFFFFF
+    t = v7 ^ v11; v7 = ((t >> 7) | (t << 25)) & 0xFFFFFFFF
+
+    # G(0,5,10,15)
+    v0 = (v0 + v5 + m[m_off + (const_get B3_SCHED (rb + 8))]) & 0xFFFFFFFF
+    t = v15 ^ v0; v15 = ((t >> 16) | (t << 16)) & 0xFFFFFFFF
+    v10 = (v10 + v15) & 0xFFFFFFFF
+    t = v5 ^ v10; v5 = ((t >> 12) | (t << 20)) & 0xFFFFFFFF
+    v0 = (v0 + v5 + m[m_off + (const_get B3_SCHED (rb + 9))]) & 0xFFFFFFFF
+    t = v15 ^ v0; v15 = ((t >> 8) | (t << 24)) & 0xFFFFFFFF
+    v10 = (v10 + v15) & 0xFFFFFFFF
+    t = v5 ^ v10; v5 = ((t >> 7) | (t << 25)) & 0xFFFFFFFF
+
+    # G(1,6,11,12)
+    v1 = (v1 + v6 + m[m_off + (const_get B3_SCHED (rb + 10))]) & 0xFFFFFFFF
+    t = v12 ^ v1; v12 = ((t >> 16) | (t << 16)) & 0xFFFFFFFF
+    v11 = (v11 + v12) & 0xFFFFFFFF
+    t = v6 ^ v11; v6 = ((t >> 12) | (t << 20)) & 0xFFFFFFFF
+    v1 = (v1 + v6 + m[m_off + (const_get B3_SCHED (rb + 11))]) & 0xFFFFFFFF
+    t = v12 ^ v1; v12 = ((t >> 8) | (t << 24)) & 0xFFFFFFFF
+    v11 = (v11 + v12) & 0xFFFFFFFF
+    t = v6 ^ v11; v6 = ((t >> 7) | (t << 25)) & 0xFFFFFFFF
+
+    # G(2,7,8,13)
+    v2 = (v2 + v7 + m[m_off + (const_get B3_SCHED (rb + 12))]) & 0xFFFFFFFF
+    t = v13 ^ v2; v13 = ((t >> 16) | (t << 16)) & 0xFFFFFFFF
+    v8 = (v8 + v13) & 0xFFFFFFFF
+    t = v7 ^ v8; v7 = ((t >> 12) | (t << 20)) & 0xFFFFFFFF
+    v2 = (v2 + v7 + m[m_off + (const_get B3_SCHED (rb + 13))]) & 0xFFFFFFFF
+    t = v13 ^ v2; v13 = ((t >> 8) | (t << 24)) & 0xFFFFFFFF
+    v8 = (v8 + v13) & 0xFFFFFFFF
+    t = v7 ^ v8; v7 = ((t >> 7) | (t << 25)) & 0xFFFFFFFF
+
+    # G(3,4,9,14)
+    v3 = (v3 + v4 + m[m_off + (const_get B3_SCHED (rb + 14))]) & 0xFFFFFFFF
+    t = v14 ^ v3; v14 = ((t >> 16) | (t << 16)) & 0xFFFFFFFF
+    v9 = (v9 + v14) & 0xFFFFFFFF
+    t = v4 ^ v9; v4 = ((t >> 12) | (t << 20)) & 0xFFFFFFFF
+    v3 = (v3 + v4 + m[m_off + (const_get B3_SCHED (rb + 15))]) & 0xFFFFFFFF
+    t = v14 ^ v3; v14 = ((t >> 8) | (t << 24)) & 0xFFFFFFFF
+    v9 = (v9 + v14) & 0xFFFFFFFF
+    t = v4 ^ v9; v4 = ((t >> 7) | (t << 25)) & 0xFFFFFFFF
+  end
+
+  out_cv[out_off] = v0 ^ v8
+  out_cv[out_off + 1] = v1 ^ v9
+  out_cv[out_off + 2] = v2 ^ v10
+  out_cv[out_off + 3] = v3 ^ v11
+  out_cv[out_off + 4] = v4 ^ v12
+  out_cv[out_off + 5] = v5 ^ v13
+  out_cv[out_off + 6] = v6 ^ v14
+  out_cv[out_off + 7] = v7 ^ v15
+  0
+
+io bench_blake3_optimized (msg:u8[], n_chunks, cvs:i64[], words:i64[], iv_buf:i64[]) -> i64
+  for k 0 8
+    iv_buf[k] = const_get B3_IV k
+  end
+  for c 0 n_chunks
+    co = c * 8
+    for k 0 8
+      cvs[co + k] = iv_buf[k]
+    end
+    cbase = c * 1024
+    for b 0 16
+      bbase = cbase + (b * 64)
+      for i 0 16
+        words[i] = (ptr_read_i32 msg (bbase + (i * 4))) & 0xFFFFFFFF
+      end
+      flags = (if b == 0 then 1 else 0 end) | (if b == 15 then 2 else 0 end)
+      b3_compress_opt cvs co words 0 c flags cvs co
+    end
+  end
+
+  count = n_chunks
+  while count > 1
+    half = count >> 1
+    flags = 4 | (if half == 1 then 8 else 0 end)
+    for i 0 half
+      b3_compress_opt iv_buf 0 cvs (i * 16) 0 flags cvs (i * 8)
+    end
+    count = half
+  end
+  b3_digest_checksum cvs
+
+# ============================================================================
+# 2. Bedcov (cgranges augmented implicit interval tree, 32768 intervals + 32768 queries)
+# ============================================================================
+
+io bedcov_init (init_aos:i32[], starts:i32[], ends:i32[], qstart:i32[], qend:i32[]) -> i64
+  seed = 11
+  cur = 0
+  for i 0 32768
+    seed = splitmix64_step seed
+    r0 = splitmix64_mix seed
+    seed = splitmix64_step seed
+    r1 = splitmix64_mix seed
+    cur += u64_shr r0 52
+    ilen = (u64_shr r1 50) + 1
+    b = i * 3
+    init_aos[b] = cur
+    init_aos[b + 1] = cur + ilen
+    init_aos[b + 2] = 0
+    starts[i] = cur
+    ends[i] = cur + ilen
+  end
+  for j 0 32768
+    seed = splitmix64_step seed
+    r0 = splitmix64_mix seed
+    seed = splitmix64_step seed
+    r1 = splitmix64_mix seed
+    s = u64_shr r0 38
+    ilen = (u64_shr r1 50) + 1
+    qstart[j] = s
+    qend[j] = s + ilen
+  end
+  0
+
+io bed_max3 (a, b, c) -> i64
+  m = if a > b then a else b end
+  if m > c then m else c end
+
+io bench_bedcov_idiomatic (init_aos:i32[], qstart:i32[], qend:i32[], bed_n) -> i64
+  a = array i32 (bed_n * 3)
+  mem_copy a init_aos (bed_n * 12)
+
+  last_i = 0
+  last = 0
+  i = 0
+  while i < bed_n
+    last_i = i
+    last = a[(i * 3) + 1]
+    a[(i * 3) + 2] = last
+    i += 2
+  end
+  k = 1
+  while (1 << k) <= bed_n
+    half = 1 << (k - 1)
+    step = half << 2
+    i = (half << 1) - 1
+    while i < bed_n
+      right = if i + half < bed_n then a[((i + half) * 3) + 2] else last end
+      a[(i * 3) + 2] = bed_max3 a[(i * 3) + 1] a[((i - half) * 3) + 2] right
+      i += step
+    end
+    last_i = if ((last_i >> k) & 1) != 0 then last_i - half else last_i + half end
+    if last_i < bed_n && a[(last_i * 3) + 2] > last
+      last = a[(last_i * 3) + 2]
+    end
+    k += 1
+  end
+  root_k = k - 1
+  root_x = (1 << root_k) - 1
+
+  hit_cap = 256
+  hits_s = array i32 hit_cap
+  hits_e = array i32 hit_cap
+  st_x = array i32 64
+  st_k = array i32 64
+  st_w = array i32 64
+  overlaps = 0
+  covered = 0
+
+  for j 0 32768
+    qs = qstart[j]
+    qe = qend[j]
+    n_hits = 0
+    sp = 0
+    st_x[0] = root_x
+    st_k[0] = root_k
+    st_w[0] = 0
+    sp = 1
+
+    while sp > 0
+      sp -= 1
+      fx = st_x[sp]
+      fk = st_k[sp]
+      fw = st_w[sp]
+      if fk <= 3
+        first = (fx >> fk) << fk
+        past = first + (2 << fk) - 1
+        if past > bed_n; past = bed_n; end
+        for ii first past
+          si = a[ii * 3]
+          if si >= qe; break; end
+          ei = a[(ii * 3) + 1]
+          if qs < ei
+            if n_hits == hit_cap
+              nc = hit_cap << 1
+              ns = array i32 nc
+              ne = array i32 nc
+              mem_copy ns hits_s (hit_cap * 4)
+              mem_copy ne hits_e (hit_cap * 4)
+              hits_s = ns
+              hits_e = ne
+              hit_cap = nc
+            end
+            hits_s[n_hits] = si
+            hits_e[n_hits] = ei
+            n_hits += 1
+          end
+        end
+      elif fw == 0
+        half = 1 << (fk - 1)
+        st_x[sp] = fx
+        st_k[sp] = fk
+        st_w[sp] = 1
+        sp += 1
+        left = fx - half
+        if left >= bed_n || a[(left * 3) + 2] > qs
+          st_x[sp] = left
+          st_k[sp] = fk - 1
+          st_w[sp] = 0
+          sp += 1
+        end
+      elif fx < bed_n && a[fx * 3] < qe
+        si = a[fx * 3]
+        ei = a[(fx * 3) + 1]
+        if qs < ei
+          if n_hits == hit_cap
+            nc = hit_cap << 1
+            ns = array i32 nc
+            ne = array i32 nc
+            mem_copy ns hits_s (hit_cap * 4)
+            mem_copy ne hits_e (hit_cap * 4)
+            hits_s = ns
+            hits_e = ne
+            hit_cap = nc
+          end
+          hits_s[n_hits] = si
+          hits_e[n_hits] = ei
+          n_hits += 1
+        end
+        half = 1 << (fk - 1)
+        st_x[sp] = fx + half
+        st_k[sp] = fk - 1
+        st_w[sp] = 0
+        sp += 1
+      end
+    end
+
+    overlaps += n_hits
+    if n_hits > 0
+      from = if hits_s[0] > qs then hits_s[0] else qs end
+      to = if hits_e[0] < qe then hits_e[0] else qe end
+      for ii 1 n_hits
+        s = if hits_s[ii] > qs then hits_s[ii] else qs end
+        e = if hits_e[ii] < qe then hits_e[ii] else qe end
+        if s > to
+          covered += to - from
+          from = s
+          to = e
+        elif e > to
+          to = e
+        end
+      end
+      covered += to - from
+    end
+  end
+  (overlaps * 0x9e3779b97f4a7c15) ^ covered
+
+io bench_bedcov_optimized (starts:i32[], ends:i32[], maxes:i32[], qstart:i32[], qend:i32[], bed_n, st_x:i32[], st_k:i32[]) -> i64
+  last_i = 0
+  last = 0
+  i = 0
+  while i < bed_n
+    last_i = i
+    last = ends[i]
+    maxes[i] = last
+    i += 2
+  end
+  k = 1
+  while (1 << k) <= bed_n
+    half = 1 << (k - 1)
+    step = half << 2
+    i = (half << 1) - 1
+    while i < bed_n
+      right = if i + half < bed_n then maxes[i + half] else last end
+      m = ends[i]
+      lm = maxes[i - half]
+      if lm > m; m = lm; end
+      if right > m; m = right; end
+      maxes[i] = m
+      i += step
+    end
+    last_i = if ((last_i >> k) & 1) != 0 then last_i - half else last_i + half end
+    if last_i < bed_n && maxes[last_i] > last
+      last = maxes[last_i]
+    end
+    k += 1
+  end
+  root_k = k - 1
+  root_x = (1 << root_k) - 1
+
+  overlaps = 0
+  covered = 0
+
+  for j 0 32768
+    qs = qstart[j]
+    qe = qend[j]
+    has_run = 0
+    from = 0
+    to = 0
+    sp = 0
+
+    x = root_x
+    lk = root_k
+    while 1
+      while lk > 3
+        half = 1 << (lk - 1)
+        if x < bed_n && starts[x] < qe
+          st_x[sp] = x
+          st_k[sp] = lk
+          sp += 1
+        end
+        left = x - half
+        if left >= bed_n || maxes[left] > qs
+          x = left
+          lk -= 1
+        else
+          break
+        end
+      end
+      if lk <= 3
+        first = (x >> lk) << lk
+        past = first + (2 << lk) - 1
+        if past > bed_n; past = bed_n; end
+        for ii first past
+          si = starts[ii]
+          if si >= qe; break; end
+          ei = ends[ii]
+          if qs < ei
+            overlaps += 1
+            s = if si > qs then si else qs end
+            e = if ei < qe then ei else qe end
+            if has_run == 0
+              has_run = 1
+              from = s
+              to = e
+            elif s > to
+              covered += to - from
+              from = s
+              to = e
+            elif e > to
+              to = e
+            end
+          end
+        end
+      end
+
+      next_found = 0
+      while sp > 0
+        sp -= 1
+        px = st_x[sp]
+        pk = st_k[sp]
+        ei = ends[px]
+        if qs < ei
+          si = starts[px]
+          overlaps += 1
+          s = if si > qs then si else qs end
+          e = if ei < qe then ei else qe end
+          if has_run == 0
+            has_run = 1
+            from = s
+            to = e
+          elif s > to
+            covered += to - from
+            from = s
+            to = e
+          elif e > to
+            to = e
+          end
+        end
+        right = px + (1 << (pk - 1))
+        if right >= bed_n || maxes[right] > qs
+          x = right
+          lk = pk - 1
+          next_found = 1
+          break
+        end
+      end
+      if next_found == 0
+        break
+      end
+    end
+    if has_run != 0
+      covered += to - from
+    end
+  end
+  (overlaps * 0x9e3779b97f4a7c15) ^ covered
+
+# ============================================================================
+# 3. Gorilla Time-Series Compression (65536 (timestamp, f64) points)
+# ============================================================================
+
+io gorilla_init (times:i64[], vbits:i64[]) -> i64
+  seed = 0
+  t = 1700000000
+  eighths = 80000
+  for i 0 65536
+    seed = splitmix64_step seed
+    r = splitmix64_mix seed
+    rmod = r & 15
+    if rmod < 12
+      t += 60
+    elif rmod < 15
+      t += 40 + ((u64_shr r 4) % 41)
+    else
+      t += 60 + ((u64_shr r 4) % 4000)
+    end
+    seed = splitmix64_step seed
+    s = splitmix64_mix seed
+    if (s & 3) != 0
+      eighths += ((u64_shr s 2) % 33) - 16
+    end
+    times[i] = t
+    vbits[i] = f64_mul (f64_from_i64 eighths) 0x3FC0000000000000
+  end
+  0
+
+io gor_put (words:i64[], len_box:i64[], value, width) -> i64
+  blen = len_box[0]
+  offset = blen & 63
+  free_b = 64 - offset
+  wi = blen >> 6
+  if offset == 0
+    words[wi] = 0
+  end
+  if width <= free_b
+    words[wi] = words[wi] | (value << (free_b - width))
+  else
+    rest = width - free_b
+    words[wi] = words[wi] | (u64_shr value rest)
+    words[wi + 1] = value << (64 - rest)
+  end
+  len_box[0] = blen + width
+  0
+
+io gor_get (words:i64[], pos_box:i64[], width) -> i64
+  p = pos_box[0]
+  offset = p & 63
+  free_b = 64 - offset
+  wi = p >> 6
+  pos_box[0] = p + width
+  w0 = words[wi] << offset
+  if width <= free_b
+    return u64_shr w0 (64 - width)
+  end
+  rest = width - free_b
+  ((u64_shr w0 offset) << rest) | (u64_shr words[wi + 1] (64 - rest))
+
+io gor_put_delta (words:i64[], len_box:i64[], d) -> i64
+  if d == 0
+    gor_put words len_box 0 1
+  elif d >= -63 && d <= 64
+    gor_put words len_box 2 2
+    gor_put words len_box (d & 0x7f) 7
+  elif d >= -255 && d <= 256
+    gor_put words len_box 6 3
+    gor_put words len_box (d & 0x1ff) 9
+  elif d >= -2047 && d <= 2048
+    gor_put words len_box 14 4
+    gor_put words len_box (d & 0xfff) 12
+  else
+    gor_put words len_box 15 4
+    gor_put words len_box (d & 0xFFFFFFFF) 32
+  end
+  0
+
+io gor_get_signed (words:i64[], pos_box:i64[], width) -> i64
+  field = gor_get words pos_box width
+  half = 1 << (width - 1)
+  if field > half then field - (1 << width) else field end
+
+io gor_get_delta (words:i64[], pos_box:i64[]) -> i64
+  if (gor_get words pos_box 1) == 0; return 0; end
+  if (gor_get words pos_box 1) == 0; return gor_get_signed words pos_box 7; end
+  if (gor_get words pos_box 1) == 0; return gor_get_signed words pos_box 9; end
+  if (gor_get words pos_box 1) == 0; return gor_get_signed words pos_box 12; end
+  gor_get_signed words pos_box 32
+
+io bench_gorilla_idiomatic (times:i64[], vbits:i64[], gor_n) -> i64
+  words = array i64 131080
+  len_box = array i64 1
+  len_box[0] = 0
+
+  gor_put words len_box times[0] 64
+  gor_put words len_box vbits[0] 64
+  prev_delta = 0
+  win_lead = 64
+  win_trail = 64
+
+  for i 1 gor_n
+    next_delta = times[i] - times[i - 1]
+    gor_put_delta words len_box (next_delta - prev_delta)
+    prev_delta = next_delta
+
+    x = vbits[i] ^ vbits[i - 1]
+    if x == 0
+      gor_put words len_box 0 1
+    else
+      lead = clz64 x
+      trail = ctz64 x
+      if lead > 31; lead = 31; end
+      if lead >= win_lead && trail >= win_trail
+        gor_put words len_box 2 2
+      else
+        gor_put words len_box 3 2
+        gor_put words len_box lead 5
+        gor_put words len_box ((64 - lead - trail) & 63) 6
+        win_lead = lead
+        win_trail = trail
+      end
+      gor_put words len_box (u64_shr x win_trail) (64 - win_lead - win_trail)
+    end
+  end
+
+  rt = array i64 gor_n
+  rv = array i64 gor_n
+  pos_box = array i64 1
+  pos_box[0] = 0
+  rt[0] = gor_get words pos_box 64
+  val = gor_get words pos_box 64
+  rv[0] = val
+  delta = 0
+  win_lead = 0
+  win_trail = 0
+
+  for i 1 gor_n
+    delta += gor_get_delta words pos_box
+    rt[i] = rt[i - 1] + delta
+    if (gor_get words pos_box 1) != 0
+      if (gor_get words pos_box 1) != 0
+        win_lead = gor_get words pos_box 5
+        mlen = gor_get words pos_box 6
+        if mlen == 0; mlen = 64; end
+        win_trail = 64 - win_lead - mlen
+      end
+      val = val ^ ((gor_get words pos_box (64 - win_lead - win_trail)) << win_trail)
+    end
+    rv[i] = val
+  end
+
+  chk = 0
+  ok = 1
+  for i 0 gor_n
+    if rt[i] != times[i] || rv[i] != vbits[i]
+      ok = 0
+    end
+    chk += rt[i] ^ rv[i]
+  end
+  bit_len = len_box[0]
+  if ok != 0 then chk ^ (bit_len * 0x9e3779b97f4a7c15) else 0 end
+
+struct GorWriter (
+  wi,
+  buf,
+  free_b
+)
+
+io gor_w_put (words:i64[], w:GorWriter, v, width) -> i64
+  fb = w.free_b
+  if width < fb
+    fb -= width
+    w.buf = w.buf | (v << fb)
+    w.free_b = fb
+  elif width == fb
+    words[w.wi] = w.buf | v
+    w.wi = w.wi + 1
+    w.buf = 0
+    w.free_b = 64
+  else
+    rem = width - fb
+    words[w.wi] = w.buf | (u64_shr v rem)
+    w.wi = w.wi + 1
+    fb = 64 - rem
+    w.buf = v << fb
+    w.free_b = fb
+  end
+  0
+
+struct GorReader (
+  ri,
+  buf,
+  avail
+)
+
+io gor_r_get (words:i64[], r:GorReader, width) -> i64
+  av = r.avail
+  b = r.buf
+  if width < av
+    res = u64_shr b (64 - width)
+    r.buf = b << width
+    r.avail = av - width
+    return res
+  elif width == av
+    res = u64_shr b (64 - width)
+    r.buf = words[r.ri]
+    r.ri = r.ri + 1
+    r.avail = 64
+    return res
+  else
+    rem = width - av
+    hi = u64_shr b (64 - width)
+    nw = words[r.ri]
+    r.ri = r.ri + 1
+    r.buf = nw << rem
+    r.avail = 64 - rem
+    return hi | (u64_shr nw (64 - rem))
+  end
+
+io bench_gorilla_optimized (times:i64[], vbits:i64[], words:i64[], gor_n, gw:GorWriter, gr:GorReader) -> i64
+  words[0] = times[0]
+  words[1] = vbits[0]
+  gw.wi = 2
+  gw.buf = 0
+  gw.free_b = 64
+
+  prev_t = times[0]
+  prev_v = vbits[0]
+  prev_delta = 0
+  win_lead = 64
+  win_trail = 64
+
+  for i 1 gor_n
+    cur_t = times[i]
+    next_delta = cur_t - prev_t
+    d = next_delta - prev_delta
+    prev_t = cur_t
+    prev_delta = next_delta
+
+    if d == 0
+      if gw.free_b > 1
+        gw.free_b = gw.free_b - 1
+      else
+        words[gw.wi] = gw.buf
+        gw.wi = gw.wi + 1
+        gw.buf = 0
+        gw.free_b = 64
+      end
+    elif d >= -63 && d <= 64
+      gor_w_put words gw ((2 << 7) | (d & 0x7f)) 9
+    elif d >= -255 && d <= 256
+      gor_w_put words gw ((6 << 9) | (d & 0x1ff)) 12
+    elif d >= -2047 && d <= 2048
+      gor_w_put words gw ((14 << 12) | (d & 0xfff)) 16
+    else
+      gor_w_put words gw ((15 << 32) | (d & 0xFFFFFFFF)) 36
+    end
+
+    cur_v = vbits[i]
+    x = cur_v ^ prev_v
+    prev_v = cur_v
+    if x == 0
+      if gw.free_b > 1
+        gw.free_b = gw.free_b - 1
+      else
+        words[gw.wi] = gw.buf
+        gw.wi = gw.wi + 1
+        gw.buf = 0
+        gw.free_b = 64
+      end
+    else
+      lead = clz64 x
+      trail = ctz64 x
+      if lead > 31; lead = 31; end
+      if lead >= win_lead && trail >= win_trail
+        gor_w_put words gw 2 2
+      else
+        mlen = (64 - lead - trail) & 63
+        gor_w_put words gw ((3 << 11) | (lead << 6) | mlen) 13
+        win_lead = lead
+        win_trail = trail
+      end
+      gor_w_put words gw (u64_shr x win_trail) (64 - win_lead - win_trail)
+    end
+  end
+
+  bit_len = (gw.wi * 64) + (64 - gw.free_b)
+  if gw.free_b < 64
+    words[gw.wi] = gw.buf
+    gw.wi = gw.wi + 1
+  end
+  words[gw.wi] = 0
+  words[gw.wi + 1] = 0
+
+  rt = words[0]
+  rv = words[1]
+  ok = if rt == times[0] && rv == vbits[0] then 1 else 0 end
+  chk = rt ^ rv
+
+  gr.ri = 3
+  gr.buf = words[2]
+  gr.avail = 64
+  delta = 0
+  win_lead = 0
+  win_trail = 0
+
+  for i 1 gor_n
+    if (gor_r_get words gr 1) != 0
+      dod = 0
+      if (gor_r_get words gr 1) == 0
+        sf = gor_r_get words gr 7
+        dod = if sf > 64 then sf - 128 else sf end
+      elif (gor_r_get words gr 1) == 0
+        sf = gor_r_get words gr 9
+        dod = if sf > 256 then sf - 512 else sf end
+      elif (gor_r_get words gr 1) == 0
+        sf = gor_r_get words gr 12
+        dod = if sf > 2048 then sf - 4096 else sf end
+      else
+        sf = gor_r_get words gr 32
+        dod = if sf > 2147483648 then sf - 4294967296 else sf end
+      end
+      delta += dod
+    end
+    rt += delta
+
+    if (gor_r_get words gr 1) != 0
+      if (gor_r_get words gr 1) != 0
+        hdr = gor_r_get words gr 11
+        win_lead = hdr >> 6
+        mlen = hdr & 63
+        if mlen == 0; mlen = 64; end
+        win_trail = 64 - win_lead - mlen
+      end
+      rv = rv ^ ((gor_r_get words gr (64 - win_lead - win_trail)) << win_trail)
+    end
+
+    if rt != times[i] || rv != vbits[i]
+      ok = 0
+    end
+    chk += rt ^ rv
+  end
+
+  if ok != 0 then chk ^ (bit_len * 0x9e3779b97f4a7c15) else 0 end
+
+# ============================================================================
+# 4. Fannkuch-Redux (N = 8 -> 40,320 permutations)
+# ============================================================================
+
+io bench_fannkuch_idiomatic (n) -> i64
+  order = array i32 16
+  turns = array i32 16
+  perm = array i32 16
+  for i 0 n
+    order[i] = i
+    turns[i] = 0
+  end
+
+  checksum = 0
+  max_flips = 0
+  index = 0
+
+  while 1
+    for i 0 n
+      perm[i] = order[i]
+    end
+    flips = 0
+    while perm[0] != 0
+      lo = 0
+      hi = perm[0]
+      while lo < hi
+        t = perm[lo]
+        perm[lo] = perm[hi]
+        perm[hi] = t
+        lo += 1
+        hi -= 1
+      end
+      flips += 1
+    end
+    if (index & 1) == 0
+      checksum += flips
+    else
+      checksum -= flips
+    end
+    if flips > max_flips
+      max_flips = flips
+    end
+    index += 1
+
+    done = 1
+    for i 1 n
+      f = order[0]
+      for j 0 i
+        order[j] = order[j + 1]
+      end
+      order[i] = f
+      turns[i] += 1
+      if turns[i] <= i
+        done = 0
+        break
+      end
+      turns[i] = 0
+    end
+    if done != 0
+      break
+    end
+  end
+  (max_flips << 32) ^ (checksum & 0xFFFFFFFF)
+
+io bench_fannkuch_optimized (n, order:u8[], turns:u8[], p:u8[]) -> i64
+  for i 0 n
+    order[i] = i
+    turns[i] = 0
+  end
+
+  checksum = 0
+  max_flips = 0
+  sign = 0
+
+  while 1
+    f0 = order[0]
+    flips = 0
+    if f0 != 0
+      if order[f0] == 0
+        flips = 1
+      else
+        for i 0 n
+          p[i] = order[i]
+        end
+        k = f0
+        while 1
+          nxt = p[k]
+          p[k] = k
+          if k > 2
+            lo = 1
+            hi = k - 1
+            while lo < hi
+              t = p[lo]
+              p[lo] = p[hi]
+              p[hi] = t
+              lo += 1
+              hi -= 1
+            end
+          end
+          k = nxt
+          flips += 1
+          if p[k] == 0
+            break
+          end
+        end
+        flips += 1
+      end
+      if sign == 0
+        checksum += flips
+      else
+        checksum -= flips
+      end
+      if flips > max_flips
+        max_flips = flips
+      end
+    end
+    sign = sign ^ 1
+
+    if turns[1] == 0
+      t = order[0]
+      order[0] = order[1]
+      order[1] = t
+      turns[1] = 1
+      continue
+    end
+    t0 = order[0]
+    order[0] = order[1]
+    order[1] = t0
+    turns[1] = 0
+
+    a0 = order[0]
+    order[0] = order[1]
+    order[1] = order[2]
+    order[2] = a0
+    turns[2] = turns[2] + 1
+    if turns[2] <= 2
+      continue
+    end
+    turns[2] = 0
+
+    done = 1
+    for i 3 n
+      f = order[0]
+      for j 0 i
+        order[j] = order[j + 1]
+      end
+      order[i] = f
+      turns[i] = turns[i] + 1
+      if turns[i] <= i
+        done = 0
+        break
+      end
+      turns[i] = 0
+    end
+    if done != 0
+      break
+    end
+  end
+  (max_flips << 32) ^ (checksum & 0xFFFFFFFF)
+
+# ============================================================================
+# Main
+# ============================================================================
+
+io main ()
+  z0 = arg_count
+  b3_chunks = 256 + z0
+  bed_n = 32768 + z0
+  gor_n = 65536 + z0
+  fk_n = 8 + z0
+  min_sample_ns = 15000000
+  num_samples = 15
+
+  # Init BLAKE3
+  b3_msg = array u8 262144
+  b3_cvs = array i64 2048
+  b3_words = array i64 16
+  b3_iv_buf = array i64 8
+  blake3_init b3_msg
+
+  # Init Bedcov
+  bed_init_aos = array i32 98304
+  bed_starts = array i32 32768
+  bed_ends = array i32 32768
+  bed_maxes = array i32 32768
+  bed_qstart = array i32 32768
+  bed_qend = array i32 32768
+  bed_st_x = array i32 32
+  bed_st_k = array i32 32
+  bedcov_init bed_init_aos bed_starts bed_ends bed_qstart bed_qend
+
+  # Init Gorilla
+  gor_times = array i64 65536
+  gor_vbits = array i64 65536
+  gor_words = array i64 131080
+  gor_gw = alloc GorWriter
+  gor_gr = alloc GorReader
+  gorilla_init gor_times gor_vbits
+
+  # Init Fannkuch scratch
+  fk_order = array u8 16
+  fk_turns = array u8 16
+  fk_p = array u8 16
+
+  samples = vec_new 64
+
+  # 1. blake3 idiomatic
+  t0 = clock_ns
+  chk = bench_blake3_idiomatic b3_msg b3_chunks
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_blake3_idiomatic b3_msg b3_chunks; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_blake3_idiomatic b3_msg b3_chunks; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "blake3" "idiomatic" chk batch samples
+
+  # 2. blake3 optimized
+  t0 = clock_ns
+  chk = bench_blake3_optimized b3_msg b3_chunks b3_cvs b3_words b3_iv_buf
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_blake3_optimized b3_msg b3_chunks b3_cvs b3_words b3_iv_buf; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_blake3_optimized b3_msg b3_chunks b3_cvs b3_words b3_iv_buf; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "blake3" "optimized" chk batch samples
+
+  # 3. bedcov idiomatic
+  t0 = clock_ns
+  chk = bench_bedcov_idiomatic bed_init_aos bed_qstart bed_qend bed_n
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_bedcov_idiomatic bed_init_aos bed_qstart bed_qend bed_n; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_bedcov_idiomatic bed_init_aos bed_qstart bed_qend bed_n; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "bedcov" "idiomatic" chk batch samples
+
+  # 4. bedcov optimized
+  t0 = clock_ns
+  chk = bench_bedcov_optimized bed_starts bed_ends bed_maxes bed_qstart bed_qend bed_n bed_st_x bed_st_k
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_bedcov_optimized bed_starts bed_ends bed_maxes bed_qstart bed_qend bed_n bed_st_x bed_st_k; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_bedcov_optimized bed_starts bed_ends bed_maxes bed_qstart bed_qend bed_n bed_st_x bed_st_k; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "bedcov" "optimized" chk batch samples
+
+  # 5. gorilla idiomatic
+  t0 = clock_ns
+  chk = bench_gorilla_idiomatic gor_times gor_vbits gor_n
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_gorilla_idiomatic gor_times gor_vbits gor_n; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_gorilla_idiomatic gor_times gor_vbits gor_n; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "gorilla" "idiomatic" chk batch samples
+
+  # 6. gorilla optimized
+  t0 = clock_ns
+  chk = bench_gorilla_optimized gor_times gor_vbits gor_words gor_n gor_gw gor_gr
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_gorilla_optimized gor_times gor_vbits gor_words gor_n gor_gw gor_gr; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_gorilla_optimized gor_times gor_vbits gor_words gor_n gor_gw gor_gr; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "gorilla" "optimized" chk batch samples
+
+  # 7. fannkuch_redux idiomatic
+  t0 = clock_ns
+  chk = bench_fannkuch_idiomatic fk_n
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_fannkuch_idiomatic fk_n; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_fannkuch_idiomatic fk_n; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "fannkuch_redux" "idiomatic" chk batch samples
+
+  # 8. fannkuch_redux optimized
+  t0 = clock_ns
+  chk = bench_fannkuch_optimized fk_n fk_order fk_turns fk_p
+  batch = bench_calibrate (clock_ns - t0) min_sample_ns
+  for w 0 2; chk = bench_fannkuch_optimized fk_n fk_order fk_turns fk_p; end
+  vec_clear samples
+  for s 0 num_samples
+    st0 = clock_ns
+    acc = 0
+    for b 0 batch; acc = bench_fannkuch_optimized fk_n fk_order fk_turns fk_p; end
+    el = clock_ns - st0
+    chk = acc
+    vec_push samples (el / batch)
+  end
+  bench_print_result "fannkuch_redux" "optimized" chk batch samples
+
+  0

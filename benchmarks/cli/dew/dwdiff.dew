@@ -1,0 +1,1740 @@
+// dwdiff — fast, GNU-faithful unified diff CLI tool in pure Dew.
+//
+// Supports:
+//   -u, --unified[=N], -U N   Unified diff format (default 3 lines of context)
+//   -L LABEL, --label LABEL   Set old/new file header labels (repeatable, max 2)
+//   -q, --brief               Report only whether files differ
+//   -s, --report-identical-files  Report when two files are identical
+//   -h, --help, --version     Usage and version output
+//   --                        End of options
+//   FILE1 FILE2               Input file paths ('-' reads stdin)
+//
+// Exit codes: 0 = identical, 1 = differ, 2 = error.
+
+extern "rt" {
+    fn dw_rt_bytes_reserve(buf: &Array<U8>, capacity: U32) -> Bool = "ds_bytes_reserve"
+    fn dw_rt_bytes_equal(a: &Array<U8>, a_off: U32, b: &Array<U8>, b_off: U32, len: U32) -> Bool = "ds_bytes_equal"
+    fn dw_rt_bytes_find_byte(buf: &Array<U8>, start: U32, end: U32, needle: U32) -> U32 = "ds_bytes_find_byte"
+    fn dw_rt_bytes_rfind_byte(buf: &Array<U8>, end: U32, needle: U32) -> U32 = "ds_bytes_rfind_byte"
+    fn dw_rt_bytes_append_slice(dst: &Array<U8>, src: &Array<U8>, start: U32, end: U32) -> U32 = "ds_bytes_append_slice"
+    fn dw_rt_bytes_fill(dst: &Array<U8>, byte: U32, count: U32) -> U32 = "ds_bytes_fill"
+    fn dw_rt_bytes_truncate(buf: &Array<U8>, new_len: U32) -> U32 = "ds_bytes_truncate"
+    fn dw_rt_intern_init(interner: &Array<U64>, min_cap: U32, seed: U64) -> U32 = "ds_intern_init"
+    fn dw_rt_intern_bytes(interner: &Array<U64>, bytes: &Array<U8>, start: U32, len: U32) -> U32 = "ds_intern_bytes"
+    fn dw_rt_intern_lookup_bytes(interner: &Array<U64>, bytes: &Array<U8>, start: U32, len: U32) -> U32 = "ds_intern_lookup_bytes"
+    fn dw_rt_intern_len(interner: &Array<U64>) -> U32 = "ds_intern_len"
+}
+
+local const OP_EQ: U8 = 0u8
+local const OP_DEL: U8 = 1u8
+local const OP_INS: U8 = 2u8
+local const NIL32: U32 = 4294967295u32
+local const OUT_FLUSH_CAP: U32 = 65536u32
+local const MAX_FILE_BYTES: U32 = 2147483000u32
+
+local struct DiffOpts {
+    mut unified: Bool
+    mut context: U32
+    mut brief: Bool
+    mut report_identical: Bool
+    mut help: Bool
+    mut version: Bool
+    mut has_label_a: Bool
+    mut has_label_b: Bool
+}
+
+local struct Edits {
+    op: Array<U8>
+    a0: Array<U32>
+    al: Array<U32>
+    b0: Array<U32>
+    bl: Array<U32>
+    byte0: Array<U32>
+    byte1: Array<U32>
+}
+
+local struct InputBufs {
+    a: &Array<U8>
+    b: &Array<U8>
+    hdr_a: &Array<U8>
+    hdr_b: &Array<U8>
+}
+
+local struct WinView {
+    a: &Array<U8>
+    wa: &Array<U32>
+    b: &Array<U8>
+    wb: &Array<U32>
+}
+
+local fn dw_err_str(msg: String) -> Unit {
+    let _ = write_err_ln(msg);
+}
+
+local fn dw_err_with_arg(prefix: String, arg: &Array<U8>, suffix: String) -> Unit {
+    let buf: Array<U8> = [];
+    let _ = bytes_append_string(&buf, prefix);
+    let _ = dw_rt_bytes_append_slice(&buf, arg, 0u32, arg.length);
+    let _ = bytes_append_string(&buf, suffix);
+    buf.push(b'\n');
+    let _ = write_err_bytes(&buf);
+}
+
+local fn dw_push_u32_dec(out: &Array<U8>, val: U32) -> Unit {
+    if val == 0u32 {
+        out.push(b'0');
+        return;
+    }
+    var n = val;
+    var packed = 0u64;
+    var len = 0u32;
+    while n > 0u32 {
+        let q = n / 10u32;
+        let rem = n - q * 10u32;
+        packed = (packed << 4u64) | u64_from_u32(rem);
+        len = len + 1u32;
+        n = q;
+    }
+    while len > 0u32 {
+        let d = u32_low(packed & 15u64);
+        out.push(u8_from_u32_trunc(48u32 + d));
+        packed = packed >> 4u64;
+        len = len - 1u32;
+    }
+}
+
+local fn dw_parse_u32_slice(buf: &Array<U8>, start: U32, end: U32, out_val: &Array<U32>) -> Bool {
+    if start >= end { return false; }
+    var i = start;
+    var acc = 0u32;
+    while i < end {
+        let c = buf[i];
+        if c < b'0' || c > b'9' { return false; }
+        let d = u32_from_u8(c - b'0');
+        if acc > (4294967295u32 - d) / 10u32 {
+            acc = 4294967295u32;
+        } else {
+            acc = acc * 10u32 + d;
+        }
+        i = i + 1u32;
+    }
+    out_val[0u32] = acc;
+    true
+}
+
+local fn dw_usage() -> String {
+    "Usage: dwdiff [OPTION]... FILE1 FILE2\n\nOptions:\n  -u, -U NUM, --unified[=NUM]   output NUM (default 3) lines of unified context\n  -L LABEL, --label LABEL       use LABEL instead of file name (can be repeated)\n  -q, --brief                   report only when files differ\n  -s, --report-identical-files  report when two files are the same\n  -h, --help                    display this help and exit\n      --version                 output version information and exit\n"
+}
+
+local fn dw_set_label(
+    opts: &DiffOpts,
+    label_a: &Array<U8>,
+    label_b: &Array<U8>,
+    src: &Array<U8>,
+    start: U32,
+    end: U32
+) -> Bool {
+    if !opts.has_label_a {
+        let _ = dw_rt_bytes_truncate(label_a, 0u32);
+        let _ = dw_rt_bytes_append_slice(label_a, src, start, end);
+        opts.has_label_a = true;
+        return true;
+    }
+    if !opts.has_label_b {
+        let _ = dw_rt_bytes_truncate(label_b, 0u32);
+        let _ = dw_rt_bytes_append_slice(label_b, src, start, end);
+        opts.has_label_b = true;
+        return true;
+    }
+    dw_err_str("dwdiff: too many file label options");
+    false
+}
+
+local fn dw_parse_args(
+    opts: &DiffOpts,
+    label_a: &Array<U8>,
+    label_b: &Array<U8>,
+    path_a: &Array<U8>,
+    path_b: &Array<U8>
+) -> I32 {
+    let argc = args_count();
+    let arg: Array<U8> = [];
+    let next_arg: Array<U8> = [];
+    let num_box: Array<U32> = [0u32];
+    var literal = false;
+    var op_count = 0u32;
+    var i = 1u32;
+    while i < argc {
+        let _ = dw_rt_bytes_truncate(&arg, 0u32);
+        let _ = args_get(i, &arg);
+        let alen = arg.length;
+        if literal || alen < 2u32 || arg[0u32] != b'-' {
+            if op_count == 0u32 {
+                let _ = dw_rt_bytes_append_slice(path_a, &arg, 0u32, alen);
+            } else if op_count == 1u32 {
+                let _ = dw_rt_bytes_append_slice(path_b, &arg, 0u32, alen);
+            } else {
+                dw_err_with_arg("dwdiff: extra operand '", &arg, "'");
+                return -1;
+            }
+            op_count = op_count + 1u32;
+            i = i + 1u32;
+            continue;
+        }
+        if bytes_buf_eq_str(&arg, "--") {
+            literal = true;
+            i = i + 1u32;
+            continue;
+        }
+        if arg[1u32] == b'-' {
+            if bytes_buf_eq_str(&arg, "--unified") {
+                opts.unified = true;
+                opts.context = 3u32;
+            } else if bytes_buf_starts_with_str(&arg, "--unified=") {
+                if !dw_parse_u32_slice(&arg, 10u32, alen, &num_box) {
+                    dw_err_with_arg("dwdiff: invalid context length '", &arg, "'");
+                    return -1;
+                }
+                opts.unified = true;
+                opts.context = num_box[0u32];
+            } else if bytes_buf_eq_str(&arg, "--label") {
+                if i + 1u32 >= argc {
+                    dw_err_str("dwdiff: option '--label' requires an argument");
+                    return -1;
+                }
+                i = i + 1u32;
+                let _ = dw_rt_bytes_truncate(&next_arg, 0u32);
+                let _ = args_get(i, &next_arg);
+                if !dw_set_label(opts, label_a, label_b, &next_arg, 0u32, next_arg.length) {
+                    return -1;
+                }
+            } else if bytes_buf_starts_with_str(&arg, "--label=") {
+                if !dw_set_label(opts, label_a, label_b, &arg, 8u32, alen) {
+                    return -1;
+                }
+            } else if bytes_buf_eq_str(&arg, "--brief") {
+                opts.brief = true;
+            } else if bytes_buf_eq_str(&arg, "--report-identical-files") {
+                opts.report_identical = true;
+            } else if bytes_buf_eq_str(&arg, "--help") {
+                opts.help = true;
+                return 0;
+            } else if bytes_buf_eq_str(&arg, "--version") {
+                opts.version = true;
+                return 0;
+            } else {
+                dw_err_with_arg("dwdiff: unrecognized option '", &arg, "'");
+                return -1;
+            }
+            i = i + 1u32;
+            continue;
+        }
+        // Short option cluster
+        var j = 1u32;
+        while j < alen {
+            let ch = arg[j];
+            if ch == b'u' {
+                opts.unified = true;
+                opts.context = 3u32;
+                j = j + 1u32;
+            } else if ch == b'q' {
+                opts.brief = true;
+                j = j + 1u32;
+            } else if ch == b's' {
+                opts.report_identical = true;
+                j = j + 1u32;
+            } else if ch == b'h' {
+                opts.help = true;
+                return 0;
+            } else if ch == b'v' {
+                opts.version = true;
+                return 0;
+            } else if ch == b'U' {
+                if j + 1u32 < alen {
+                    if !dw_parse_u32_slice(&arg, j + 1u32, alen, &num_box) {
+                        dw_err_with_arg("dwdiff: invalid context length '", &arg, "'");
+                        return -1;
+                    }
+                    opts.unified = true;
+                    opts.context = num_box[0u32];
+                } else {
+                    if i + 1u32 >= argc {
+                        dw_err_str("dwdiff: option requires an argument -- 'U'");
+                        return -1;
+                    }
+                    i = i + 1u32;
+                    let _ = dw_rt_bytes_truncate(&next_arg, 0u32);
+                    let _ = args_get(i, &next_arg);
+                    if !dw_parse_u32_slice(&next_arg, 0u32, next_arg.length, &num_box) {
+                        dw_err_with_arg("dwdiff: invalid context length '", &next_arg, "'");
+                        return -1;
+                    }
+                    opts.unified = true;
+                    opts.context = num_box[0u32];
+                }
+                j = alen;
+            } else if ch == b'L' {
+                if j + 1u32 < alen {
+                    if !dw_set_label(opts, label_a, label_b, &arg, j + 1u32, alen) {
+                        return -1;
+                    }
+                } else {
+                    if i + 1u32 >= argc {
+                        dw_err_str("dwdiff: option requires an argument -- 'L'");
+                        return -1;
+                    }
+                    i = i + 1u32;
+                    let _ = dw_rt_bytes_truncate(&next_arg, 0u32);
+                    let _ = args_get(i, &next_arg);
+                    if !dw_set_label(opts, label_a, label_b, &next_arg, 0u32, next_arg.length) {
+                        return -1;
+                    }
+                }
+                j = alen;
+            } else {
+                dw_err_with_arg("dwdiff: invalid option '", &arg, "'");
+                return -1;
+            }
+        }
+        i = i + 1u32;
+    }
+    if op_count < 2u32 {
+        dw_err_str("dwdiff: missing operand");
+        return -1;
+    }
+    1
+}
+
+local fn dw_is_stdin_path(path: &Array<U8>) -> Bool {
+    path.length == 1u32 && path[0u32] == b'-'
+}
+
+// Fast file read using direct 64 KiB runtime scratch chunks + exact stat reserve.
+local fn dw_read_input(path: &Array<U8>, out: &Array<U8>) -> Bool {
+    if dw_is_stdin_path(path) {
+        return read_in_all(out, MAX_FILE_BYTES) is Result::Ok(_);
+    }
+    let file = match fs_open_read_bytes(path) {
+        Ok(f) => f
+        Err(_) => {
+            dw_err_with_arg("dwdiff: ", path, ": No such file or directory");
+            return false;
+        }
+    };
+    match file_stat(file) {
+        Ok(st) => {
+            if st.size > 0u64 && st.size < u64_from_u32(MAX_FILE_BYTES) {
+                let _ = dw_rt_bytes_reserve(out, u32_low(st.size) + 64u32);
+            }
+        }
+        Err(_) => {}
+    }
+    var ok = true;
+    while true {
+        match file_read(file, out, 65536u32) {
+            Ok(n) => {
+                if n == 0u32 { break; }
+            }
+            Err(_) => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    let _ = file_close(file);
+    if !ok {
+        dw_err_with_arg("dwdiff: ", path, ": Read error");
+    }
+    ok
+}
+
+local fn dw_count_lines_in_span(buf: &Array<U8>, start: U32, end: U32) -> U32 {
+    var cnt = 0u32;
+    var pos = start;
+    while pos < end {
+        let hit = dw_rt_bytes_find_byte(buf, pos, end, 10u32);
+        cnt = cnt + 1u32;
+        if hit == NIL32 { break; }
+        pos = hit + 1u32;
+    }
+    cnt
+}
+
+local struct TailSpec {
+    pa: U32
+    a_end: U32
+    pb: U32
+    b_end: U32
+    base_la: U32
+    base_lb: U32
+}
+
+// Fill `win` with up to `max_lines` line boundaries starting at `start` in `buf[..limit)`.
+// Returns the number of lines found (`win.length - 1`).
+local fn dw_fill_window(buf: &Array<U8>, start: U32, limit: U32, max_lines: U32, win: &Array<U32>) -> U32 {
+    let _ = win.truncate(0u32);
+    win.push(start);
+    var pos = start;
+    var cnt = 0u32;
+    while pos < limit && cnt < max_lines {
+        let hit = dw_rt_bytes_find_byte(buf, pos, limit, 10u32);
+        if hit == NIL32 {
+            win.push(limit);
+            cnt = cnt + 1u32;
+            break;
+        }
+        pos = hit + 1u32;
+        win.push(pos);
+        cnt = cnt + 1u32;
+    }
+    cnt
+}
+
+// Extend an already-populated `win` up to `max_lines` total lines.
+local fn dw_extend_window(buf: &Array<U8>, limit: U32, max_lines: U32, win: &Array<U32>) -> U32 {
+    var cnt = win.length - 1u32;
+    var pos = win[cnt];
+    while pos < limit && cnt < max_lines {
+        let hit = dw_rt_bytes_find_byte(buf, pos, limit, 10u32);
+        if hit == NIL32 {
+            win.push(limit);
+            cnt = cnt + 1u32;
+            break;
+        }
+        pos = hit + 1u32;
+        win.push(pos);
+        cnt = cnt + 1u32;
+    }
+    cnt
+}
+
+local fn dw_win_match_run(wv: &WinView, ai: U32, bi: U32, cnt: U32) -> Bool {
+    if cnt == 0u32 { return true; }
+    let as0 = wv.wa[ai];
+    let alen = wv.wa[ai + cnt] - as0;
+    let bs0 = wv.wb[bi];
+    let blen = wv.wb[bi + cnt] - bs0;
+    if alen != blen { return false; }
+    dw_rt_bytes_equal(wv.a, as0, wv.b, bs0, alen)
+}
+
+local fn dw_win_line_eq(wv: &WinView, ai: U32, bi: U32) -> Bool {
+    let as0 = wv.wa[ai];
+    let alen = wv.wa[ai + 1u32] - as0;
+    let bs0 = wv.wb[bi];
+    let blen = wv.wb[bi + 1u32] - bs0;
+    if alen != blen { return false; }
+    dw_rt_bytes_equal(wv.a, as0, wv.b, bs0, alen)
+}
+
+local fn dw_win_ranges_share(wv: &WinView, a0: U32, a1: U32, b0: U32, b1: U32) -> Bool {
+    var i = a0;
+    while i < a1 {
+        var j = b0;
+        while j < b1 {
+            if dw_win_line_eq(wv, i, j) { return true; }
+            j = j + 1u32;
+        }
+        i = i + 1u32;
+    }
+    false
+}
+
+local fn dw_emit_eq(ed: &Edits, a_line: U32, b_line: U32, cnt: U32, ab0: U32, ab1: U32) -> Unit {
+    if cnt == 0u32 { return; }
+    let n = ed.op.length;
+    if n > 0u32 && ed.op[n - 1u32] == OP_EQ {
+        ed.al[n - 1u32] = ed.al[n - 1u32] + cnt;
+        ed.bl[n - 1u32] = ed.bl[n - 1u32] + cnt;
+        ed.byte1[n - 1u32] = ab1;
+        return;
+    }
+    ed.op.push(OP_EQ);
+    ed.a0.push(a_line);
+    ed.al.push(cnt);
+    ed.b0.push(b_line);
+    ed.bl.push(cnt);
+    ed.byte0.push(ab0);
+    ed.byte1.push(ab1);
+}
+
+local fn dw_emit_del(ed: &Edits, a_line: U32, cnt: U32, b_line: U32, ab0: U32, ab1: U32) -> Unit {
+    if cnt == 0u32 { return; }
+    ed.op.push(OP_DEL);
+    ed.a0.push(a_line);
+    ed.al.push(cnt);
+    ed.b0.push(b_line);
+    ed.bl.push(0u32);
+    ed.byte0.push(ab0);
+    ed.byte1.push(ab1);
+}
+
+local fn dw_emit_ins(ed: &Edits, a_line: U32, b_line: U32, cnt: U32, bb0: U32, bb1: U32) -> Unit {
+    if cnt == 0u32 { return; }
+    ed.op.push(OP_INS);
+    ed.a0.push(a_line);
+    ed.al.push(0u32);
+    ed.b0.push(b_line);
+    ed.bl.push(cnt);
+    ed.byte0.push(bb0);
+    ed.byte1.push(bb1);
+}
+
+// Exact DP LCS on a tiny window [0..na) vs [0..nb) inside `wv` (na, nb <= 6).
+local fn dw_solve_tiny(wv: &WinView, ed: &Edits, la: U32, na: U32, lb: U32, nb: U32) -> Unit {
+    let cols = nb + 1u32;
+    let dp: Array<U32> = [];
+    let total = (na + 1u32) * cols;
+    var z = 0u32;
+    while z < total {
+        dp.push(0u32);
+        z = z + 1u32;
+    }
+    var i = na;
+    while i > 0u32 {
+        i = i - 1u32;
+        var j = nb;
+        while j > 0u32 {
+            j = j - 1u32;
+            let idx = i * cols + j;
+            if dw_win_line_eq(wv, i, j) {
+                dp[idx] = dp[(i + 1u32) * cols + (j + 1u32)] + 1u32;
+            } else {
+                let down = dp[(i + 1u32) * cols + j];
+                let right = dp[i * cols + (j + 1u32)];
+                dp[idx] = if down >= right { down } else { right };
+            }
+        }
+    }
+    var ia = 0u32;
+    var ib = 0u32;
+    while ia < na || ib < nb {
+        if ia < na && ib < nb && dw_win_line_eq(wv, ia, ib) &&
+            dp[ia * cols + ib] == dp[(ia + 1u32) * cols + (ib + 1u32)] + 1u32
+        {
+            let ea = ia;
+            let eb = ib;
+            while ia < na && ib < nb && dw_win_line_eq(wv, ia, ib) &&
+                dp[ia * cols + ib] == dp[(ia + 1u32) * cols + (ib + 1u32)] + 1u32
+            {
+                ia = ia + 1u32;
+                ib = ib + 1u32;
+            }
+            dw_emit_eq(ed, la + ea, lb + eb, ia - ea, wv.wa[ea], wv.wa[ia]);
+            continue;
+        }
+        let d0 = ia;
+        let n0 = ib;
+        while ia < na || ib < nb {
+            if ia < na && ib < nb && dw_win_line_eq(wv, ia, ib) &&
+                dp[ia * cols + ib] == dp[(ia + 1u32) * cols + (ib + 1u32)] + 1u32
+            {
+                break;
+            }
+            if ia < na && (ib == nb || dp[(ia + 1u32) * cols + ib] >= dp[ia * cols + (ib + 1u32)]) {
+                ia = ia + 1u32;
+            } else {
+                ib = ib + 1u32;
+            }
+        }
+        if ia > d0 {
+            dw_emit_del(ed, la + d0, ia - d0, lb + n0, wv.wa[d0], wv.wa[ia]);
+        }
+        if ib > n0 {
+            dw_emit_ins(ed, la + ia, lb + n0, ib - n0, wv.wb[n0], wv.wb[ib]);
+        }
+    }
+}
+
+// Split `buf[start..end)` into line start offsets for the exact Myers fallback.
+local fn dw_split_range(buf: &Array<U8>, start: U32, end: U32, starts: &Array<U32>) -> U32 {
+    let span = end - start;
+    let est = (span >> 4u32) + 16u32;
+    let _ = starts.reserve(est);
+    starts.push(start);
+    var pos = start;
+    while pos < end {
+        let hit = dw_rt_bytes_find_byte(buf, pos, end, 10u32);
+        if hit == NIL32 {
+            starts.push(end);
+            break;
+        }
+        pos = hit + 1u32;
+        starts.push(pos);
+    }
+    starts.length - 1u32
+}
+
+local fn dw_i32_from_u32(v: U32) -> I32 {
+    reinterpret::<I32>(v)
+}
+
+local fn dw_u32_from_nonneg_i32(v: I32) -> U32 {
+    reinterpret::<U32>(v)
+}
+
+// Iterative linear-space Myers O((N+M)D) divide-and-conquer on U32 class IDs.
+local fn dw_myers_solve(
+    fa: &Array<U32>,
+    fa_orig: &Array<U32>,
+    fb: &Array<U32>,
+    fb_orig: &Array<U32>,
+    a_keep: &Array<U8>,
+    b_keep: &Array<U8>
+) -> Unit {
+    let total_a = fa.length;
+    let total_b = fb.length;
+    if total_a == 0u32 || total_b == 0u32 { return; }
+
+    var p0 = 0u32;
+    while p0 < total_a && p0 < total_b && fa[p0] == fb[p0] {
+        a_keep[fa_orig[p0]] = 1u8;
+        b_keep[fb_orig[p0]] = 1u8;
+        p0 = p0 + 1u32;
+    }
+    var e0a = total_a;
+    var e0b = total_b;
+    while e0a > p0 && e0b > p0 && fa[e0a - 1u32] == fb[e0b - 1u32] {
+        e0a = e0a - 1u32;
+        e0b = e0b - 1u32;
+        a_keep[fa_orig[e0a]] = 1u8;
+        b_keep[fb_orig[e0b]] = 1u8;
+    }
+    if p0 >= e0a || p0 >= e0b { return; }
+
+    let rem_sum = (e0a - p0) + (e0b - p0);
+    let max_half = (rem_sum + 1u32) >> 1u32;
+    let v_len = (max_half << 1u32) + 6u32;
+    let vf: Array<I32> = [];
+    let vb: Array<I32> = [];
+    let _ = vf.reserve(v_len);
+    let _ = vb.reserve(v_len);
+    var zi = 0u32;
+    while zi < v_len {
+        vf.push(-1);
+        vb.push(0);
+        zi = zi + 1u32;
+    }
+
+    let stk: Array<U32> = [];
+    let _ = stk.reserve(256u32);
+    stk.push(p0);
+    stk.push(e0a);
+    stk.push(p0);
+    stk.push(e0b);
+
+    while stk.length >= 4u32 {
+        let base = stk.length - 4u32;
+        let a0 = stk[base];
+        let a1 = stk[base + 1u32];
+        let b0 = stk[base + 2u32];
+        let b1 = stk[base + 3u32];
+        let _ = stk.truncate(base);
+
+        var sa = a0;
+        var sb = b0;
+        while sa < a1 && sb < b1 && fa[sa] == fb[sb] {
+            a_keep[fa_orig[sa]] = 1u8;
+            b_keep[fb_orig[sb]] = 1u8;
+            sa = sa + 1u32;
+            sb = sb + 1u32;
+        }
+        var ea = a1;
+        var eb = b1;
+        while ea > sa && eb > sb && fa[ea - 1u32] == fb[eb - 1u32] {
+            ea = ea - 1u32;
+            eb = eb - 1u32;
+            a_keep[fa_orig[ea]] = 1u8;
+            b_keep[fb_orig[eb]] = 1u8;
+        }
+        if sa >= ea || sb >= eb { continue; }
+
+        let n_u = ea - sa;
+        let m_u = eb - sb;
+        let n = dw_i32_from_u32(n_u);
+        let m = dw_i32_from_u32(m_u);
+        let delta = n - m;
+        let odd = (delta & 1) != 0;
+        let max_d = dw_i32_from_u32((n_u + m_u + 1u32) >> 1u32);
+        let off = max_d + 2;
+
+        vf[dw_u32_from_nonneg_i32(off)] = 0;
+        vb[dw_u32_from_nonneg_i32(off)] = n;
+
+        var found = false;
+        var mid_x0 = 0;
+        var mid_y0 = 0;
+        var mid_x1 = 0;
+        var mid_y1 = 0;
+
+        var d = 1;
+        while d <= max_d && !found {
+            var k = d;
+            while k >= -d {
+                var have_r = false;
+                var xr = 0;
+                if k > -d {
+                    let prev_r = vf[dw_u32_from_nonneg_i32(off + k - 1)];
+                    if prev_r >= 0 && prev_r < n {
+                        let cand_x = prev_r + 1;
+                        let cand_y = cand_x - k;
+                        if cand_y >= 0 && cand_y <= m {
+                            have_r = true;
+                            xr = cand_x;
+                        }
+                    }
+                }
+                var have_d = false;
+                var xd = 0;
+                if k < d {
+                    let prev_d = vf[dw_u32_from_nonneg_i32(off + k + 1)];
+                    if prev_d >= 0 && prev_d <= n {
+                        let cand_y = prev_d - k;
+                        if cand_y >= 0 && cand_y <= m {
+                            have_d = true;
+                            xd = prev_d;
+                        }
+                    }
+                }
+                if !have_r && !have_d {
+                    vf[dw_u32_from_nonneg_i32(off + k)] = -1;
+                } else {
+                    let x_start = if have_r && have_d {
+                        if xr >= xd { xr } else { xd }
+                    } else if have_r {
+                        xr
+                    } else {
+                        xd
+                    };
+                    var x = x_start;
+                    var y = x - k;
+                    while x < n && y < m && fa[sa + dw_u32_from_nonneg_i32(x)] == fb[sb + dw_u32_from_nonneg_i32(y)] {
+                        x = x + 1;
+                        y = y + 1;
+                    }
+                    vf[dw_u32_from_nonneg_i32(off + k)] = x;
+                    if odd {
+                        let c = k - delta;
+                        if c >= -(d - 1) && c <= (d - 1) {
+                            let bx = vb[dw_u32_from_nonneg_i32(off + c)];
+                            if bx <= n && x >= bx {
+                                mid_x0 = x_start;
+                                mid_y0 = x_start - k;
+                                mid_x1 = x;
+                                mid_y1 = y;
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                k = k - 2;
+            }
+            if found { break; }
+
+            var c = -d;
+            while c <= d {
+                let fk = c + delta;
+                var have_u = false;
+                var xu = n + 1;
+                if c > -d {
+                    let prev_u = vb[dw_u32_from_nonneg_i32(off + c - 1)];
+                    if prev_u <= n && prev_u >= 0 {
+                        let cand_y = prev_u - fk;
+                        if cand_y >= 0 && cand_y <= m {
+                            have_u = true;
+                            xu = prev_u;
+                        }
+                    }
+                }
+                var have_l = false;
+                var xl = n + 1;
+                if c < d {
+                    let prev_l = vb[dw_u32_from_nonneg_i32(off + c + 1)];
+                    if prev_l <= n && prev_l > 0 {
+                        let cand_x = prev_l - 1;
+                        let cand_y = cand_x - fk;
+                        if cand_y >= 0 && cand_y <= m {
+                            have_l = true;
+                            xl = cand_x;
+                        }
+                    }
+                }
+                if !have_u && !have_l {
+                    vb[dw_u32_from_nonneg_i32(off + c)] = n + 1;
+                } else {
+                    let x_start = if have_u && have_l {
+                        if xu <= xl { xu } else { xl }
+                    } else if have_u {
+                        xu
+                    } else {
+                        xl
+                    };
+                    var x = x_start;
+                    var y = x - fk;
+                    while x > 0 && y > 0 && fa[sa + dw_u32_from_nonneg_i32(x - 1)] == fb[sb + dw_u32_from_nonneg_i32(y - 1)] {
+                        x = x - 1;
+                        y = y - 1;
+                    }
+                    vb[dw_u32_from_nonneg_i32(off + c)] = x;
+                    if !odd {
+                        if fk >= -d && fk <= d {
+                            let fx = vf[dw_u32_from_nonneg_i32(off + fk)];
+                            if fx >= 0 && fx >= x {
+                                mid_x0 = x;
+                                mid_y0 = y;
+                                mid_x1 = x_start;
+                                mid_y1 = x_start - fk;
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                c = c + 2;
+            }
+            d = d + 1;
+        }
+
+        if !found { continue; }
+
+        let u0 = sa + dw_u32_from_nonneg_i32(mid_x0);
+        let v0 = sb + dw_u32_from_nonneg_i32(mid_y0);
+        let u1 = sa + dw_u32_from_nonneg_i32(mid_x1);
+        let v1 = sb + dw_u32_from_nonneg_i32(mid_y1);
+
+        var t = 0u32;
+        let slen = u1 - u0;
+        while t < slen {
+            a_keep[fa_orig[u0 + t]] = 1u8;
+            b_keep[fb_orig[v0 + t]] = 1u8;
+            t = t + 1u32;
+        }
+
+        if u0 == sa && v0 == sb && u1 == ea && v1 == eb { continue; }
+
+        if u1 < ea && v1 < eb {
+            stk.push(u1);
+            stk.push(ea);
+            stk.push(v1);
+            stk.push(eb);
+        }
+        if sa < u0 && sb < v0 {
+            stk.push(sa);
+            stk.push(u0);
+            stk.push(sb);
+            stk.push(v0);
+        }
+    }
+}
+
+// GNU diff shift_boundaries: slide changed runs downward when the first line of a
+// change equals the unchanged line immediately after it.
+local fn dw_shift_boundaries(
+    ids: &Array<U32>,
+    keep: &Array<U8>,
+    other_keep: &Array<U8>
+) -> Unit {
+    let n = ids.length;
+    let m = other_keep.length;
+    var i = 0u32;
+    var j = 0u32;
+    while i < n {
+        if keep[i] != 0u8 {
+            i = i + 1u32;
+            while j < m && other_keep[j] == 0u8 { j = j + 1u32; }
+            if j < m { j = j + 1u32; }
+            continue;
+        }
+        var start = i;
+        var end = i;
+        while end < n && keep[end] == 0u8 { end = end + 1u32; }
+        while j < m && other_keep[j] == 0u8 { j = j + 1u32; }
+        var moved = true;
+        while moved {
+            moved = false;
+            while end < n && keep[end] != 0u8 && ids[start] == ids[end] {
+                keep[start] = 1u8;
+                keep[end] = 0u8;
+                start = start + 1u32;
+                end = end + 1u32;
+                if j < m { j = j + 1u32; }
+                var merged = false;
+                while end < n && keep[end] == 0u8 {
+                    end = end + 1u32;
+                    merged = true;
+                }
+                while j < m && other_keep[j] == 0u8 {
+                    j = j + 1u32;
+                    merged = true;
+                }
+                if merged { moved = true; }
+            }
+        }
+        i = end;
+    }
+}
+
+// Exact interner + linear-space Myers solver for complex remaining tails a[pa..a_end) vs b[pb..b_end).
+local fn dw_solve_myers_tail(ibufs: &InputBufs, ed: &Edits, ts: &TailSpec) -> Unit {
+    let pa = ts.pa;
+    let a_end = ts.a_end;
+    let pb = ts.pb;
+    let b_end = ts.b_end;
+    let base_la = ts.base_la;
+    let base_lb = ts.base_lb;
+    let a_starts: Array<U32> = [];
+    let b_starts: Array<U32> = [];
+    let mid_a = dw_split_range(ibufs.a, pa, a_end, &a_starts);
+    let mid_b = dw_split_range(ibufs.b, pb, b_end, &b_starts);
+    if mid_a == 0u32 {
+        if mid_b > 0u32 {
+            dw_emit_ins(ed, base_la, base_lb, mid_b, pb, b_end);
+        }
+        return;
+    }
+    if mid_b == 0u32 {
+        dw_emit_del(ed, base_la, mid_a, base_lb, pa, a_end);
+        return;
+    }
+
+    let intern: Array<U64> = [];
+    let _ = dw_rt_intern_init(&intern, (mid_a << 1u32) + 16u32, 11400714819323198485u64);
+
+    let a_ids: Array<U32> = [];
+    let _ = a_ids.reserve(mid_a);
+    var i = 0u32;
+    while i < mid_a {
+        let s = a_starts[i];
+        let e = a_starts[i + 1u32];
+        a_ids.push(dw_rt_intern_bytes(&intern, ibufs.a, s, e - s));
+        i = i + 1u32;
+    }
+
+    let num_classes = dw_rt_intern_len(&intern);
+    let in_b: Array<U8> = [];
+    let _ = dw_rt_bytes_fill(&in_b, 0u32, num_classes);
+
+    let b_ids: Array<U32> = [];
+    let _ = b_ids.reserve(mid_b);
+    let fb_ids: Array<U32> = [];
+    let fb_orig: Array<U32> = [];
+    let _ = fb_ids.reserve(mid_b);
+    let _ = fb_orig.reserve(mid_b);
+    var j = 0u32;
+    while j < mid_b {
+        let s = b_starts[j];
+        let e = b_starts[j + 1u32];
+        let id = dw_rt_intern_lookup_bytes(&intern, ibufs.b, s, e - s);
+        b_ids.push(id);
+        if id != NIL32 {
+            in_b[id] = 1u8;
+            fb_ids.push(id);
+            fb_orig.push(j);
+        }
+        j = j + 1u32;
+    }
+
+    let fa_ids: Array<U32> = [];
+    let fa_orig: Array<U32> = [];
+    let _ = fa_ids.reserve(mid_a);
+    let _ = fa_orig.reserve(mid_a);
+    i = 0u32;
+    while i < mid_a {
+        let id = a_ids[i];
+        if in_b[id] != 0u8 {
+            fa_ids.push(id);
+            fa_orig.push(i);
+        }
+        i = i + 1u32;
+    }
+
+    let a_keep: Array<U8> = [];
+    let b_keep: Array<U8> = [];
+    let _ = dw_rt_bytes_fill(&a_keep, 0u32, mid_a);
+    let _ = dw_rt_bytes_fill(&b_keep, 0u32, mid_b);
+
+    dw_myers_solve(&fa_ids, &fa_orig, &fb_ids, &fb_orig, &a_keep, &b_keep);
+    dw_shift_boundaries(&a_ids, &a_keep, &b_keep);
+    dw_shift_boundaries(&b_ids, &b_keep, &a_keep);
+
+    var ia = 0u32;
+    var ib = 0u32;
+    while ia < mid_a || ib < mid_b {
+        let d0 = ia;
+        while ia < mid_a && a_keep[ia] == 0u8 {
+            ia = ia + 1u32;
+        }
+        let n0 = ib;
+        while ib < mid_b && b_keep[ib] == 0u8 {
+            ib = ib + 1u32;
+        }
+        if ia > d0 {
+            dw_emit_del(ed, base_la + d0, ia - d0, base_lb + n0, a_starts[d0], a_starts[ia]);
+        }
+        if ib > n0 {
+            dw_emit_ins(ed, base_la + ia, base_lb + n0, ib - n0, b_starts[n0], b_starts[ib]);
+        }
+        let eq_a = ia;
+        let eq_b = ib;
+        while ia < mid_a && ib < mid_b && a_keep[ia] != 0u8 && b_keep[ib] != 0u8 {
+            ia = ia + 1u32;
+            ib = ib + 1u32;
+        }
+        if ia > eq_a {
+            dw_emit_eq(ed, base_la + eq_a, base_lb + eq_b, ia - eq_a, a_starts[eq_a], a_starts[ia]);
+        }
+    }
+}
+
+local fn dw_flush_out(w: &Writer, out: &Array<U8>) -> Bool {
+    if out.length == 0u32 { return true; }
+    let ok = w.write_all(out) is Result::Ok(_);
+    let _ = dw_rt_bytes_truncate(out, 0u32);
+    ok
+}
+
+// Rewind `count` lines backwards from `end_pos` within `buf[min_pos..end_pos)`.
+local fn dw_rewind_lines(buf: &Array<U8>, min_pos: U32, end_pos: U32, count: U32) -> U32 {
+    var pos = end_pos;
+    var rem = count;
+    if rem == 0u32 || pos <= min_pos { return pos; }
+    if buf[pos - 1u32] == b'\n' {
+        pos = pos - 1u32;
+    }
+    while rem > 0u32 && pos > min_pos {
+        let hit = dw_rt_bytes_rfind_byte(buf, pos, 10u32);
+        if hit == NIL32 || hit < min_pos {
+            return min_pos;
+        }
+        rem = rem - 1u32;
+        if rem == 0u32 {
+            return hit + 1u32;
+        }
+        pos = hit;
+    }
+    pos
+}
+
+// Advance `count` lines forward from `start_pos` within `buf[start_pos..max_pos)`.
+local fn dw_advance_lines(buf: &Array<U8>, start_pos: U32, max_pos: U32, count: U32) -> U32 {
+    var pos = start_pos;
+    var rem = count;
+    while rem > 0u32 && pos < max_pos {
+        let hit = dw_rt_bytes_find_byte(buf, pos, max_pos, 10u32);
+        if hit == NIL32 { return max_pos; }
+        pos = hit + 1u32;
+        rem = rem - 1u32;
+    }
+    pos
+}
+
+local fn dw_emit_single_line(
+    w: &Writer,
+    out: &Array<U8>,
+    prefix: U8,
+    buf: &Array<U8>,
+    start: U32,
+    end: U32
+) -> Bool {
+    if out.length >= OUT_FLUSH_CAP {
+        if !dw_flush_out(w, out) { return false; }
+    }
+    out.push(prefix);
+    let _ = dw_rt_bytes_append_slice(out, buf, start, end);
+    if end == start || buf[end - 1u32] != b'\n' {
+        let _ = bytes_append_string(out, "\n\\ No newline at end of file\n");
+    }
+    true
+}
+
+local fn dw_emit_span_lines(
+    w: &Writer,
+    out: &Array<U8>,
+    prefix: U8,
+    buf: &Array<U8>,
+    start: U32,
+    end: U32
+) -> Bool {
+    var pos = start;
+    while pos < end {
+        let nl = dw_rt_bytes_find_byte(buf, pos, end, 10u32);
+        let line_end = if nl == NIL32 { end } else { nl + 1u32 };
+        if out.length >= OUT_FLUSH_CAP {
+            if !dw_flush_out(w, out) { return false; }
+        }
+        out.push(prefix);
+        let _ = dw_rt_bytes_append_slice(out, buf, pos, line_end);
+        if line_end == pos || buf[line_end - 1u32] != b'\n' {
+            let _ = bytes_append_string(out, "\n\\ No newline at end of file\n");
+        }
+        pos = line_end;
+    }
+    true
+}
+
+local fn dw_emit_span_normal(
+    w: &Writer,
+    out: &Array<U8>,
+    prefix_ch: U8,
+    buf: &Array<U8>,
+    start: U32,
+    end: U32
+) -> Bool {
+    var pos = start;
+    while pos < end {
+        let nl = dw_rt_bytes_find_byte(buf, pos, end, 10u32);
+        let line_end = if nl == NIL32 { end } else { nl + 1u32 };
+        if out.length >= OUT_FLUSH_CAP {
+            if !dw_flush_out(w, out) { return false; }
+        }
+        out.push(prefix_ch);
+        out.push(b' ');
+        let _ = dw_rt_bytes_append_slice(out, buf, pos, line_end);
+        if line_end == pos || buf[line_end - 1u32] != b'\n' {
+            let _ = bytes_append_string(out, "\n\\ No newline at end of file\n");
+        }
+        pos = line_end;
+    }
+    true
+}
+
+local fn dw_push_hunk_coord(out: &Array<U8>, start0: U32, count: U32) -> Unit {
+    let hdr_start = if count == 0u32 { start0 } else { start0 + 1u32 };
+    dw_push_u32_dec(out, hdr_start);
+    if count != 1u32 {
+        out.push(b',');
+        dw_push_u32_dec(out, count);
+    }
+}
+
+local fn dw_push_normal_range(out: &Array<U8>, lo: U32, hi: U32) -> Unit {
+    let start = if lo == hi { lo } else { lo + 1u32 };
+    dw_push_u32_dec(out, start);
+    if hi > lo + 1u32 {
+        out.push(b',');
+        dw_push_u32_dec(out, hi);
+    }
+}
+
+local fn dw_render_unified(
+    w: &Writer,
+    out: &Array<U8>,
+    ibufs: &InputBufs,
+    ed: &Edits,
+    ctx: U32
+) -> Bool {
+    let _ = bytes_append_string(out, "--- ");
+    let _ = dw_rt_bytes_append_slice(out, ibufs.hdr_a, 0u32, ibufs.hdr_a.length);
+    out.push(b'\n');
+    let _ = bytes_append_string(out, "+++ ");
+    let _ = dw_rt_bytes_append_slice(out, ibufs.hdr_b, 0u32, ibufs.hdr_b.length);
+    out.push(b'\n');
+
+    let gap = if ctx > 2147483647u32 { 4294967295u32 } else { ctx << 1u32 };
+    let num_ed = ed.op.length;
+    var i = 0u32;
+    while i < num_ed {
+        if ed.op[i] == OP_EQ {
+            i = i + 1u32;
+            continue;
+        }
+        let first_chg = i;
+        var last_chg = i;
+        var scan = i + 1u32;
+        while scan < num_ed {
+            if ed.op[scan] != OP_EQ {
+                last_chg = scan;
+                scan = scan + 1u32;
+            } else if ed.al[scan] <= gap {
+                scan = scan + 1u32;
+            } else {
+                break;
+            }
+        }
+
+        let lead = if first_chg > 0u32 && ed.op[first_chg - 1u32] == OP_EQ {
+            let avail = ed.al[first_chg - 1u32];
+            if avail < ctx { avail } else { ctx }
+        } else {
+            0u32
+        };
+        let trail = if last_chg + 1u32 < num_ed && ed.op[last_chg + 1u32] == OP_EQ {
+            let avail = ed.al[last_chg + 1u32];
+            if avail < ctx { avail } else { ctx }
+        } else {
+            0u32
+        };
+
+        let a0 = ed.a0[first_chg] - lead;
+        let b0 = ed.b0[first_chg] - lead;
+        let a1 = ed.a0[last_chg] + ed.al[last_chg] + trail;
+        let b1 = ed.b0[last_chg] + ed.bl[last_chg] + trail;
+
+        if out.length >= OUT_FLUSH_CAP {
+            if !dw_flush_out(w, out) { return false; }
+        }
+        out.push(b'@');
+        out.push(b'@');
+        out.push(b' ');
+        out.push(b'-');
+        dw_push_hunk_coord(out, a0, a1 - a0);
+        out.push(b' ');
+        out.push(b'+');
+        dw_push_hunk_coord(out, b0, b1 - b0);
+        out.push(b' ');
+        out.push(b'@');
+        out.push(b'@');
+        out.push(b'\n');
+
+        // Leading context
+        if lead > 0u32 {
+            let pe = first_chg - 1u32;
+            let lead_end = ed.byte1[pe];
+            let lead_start = dw_rewind_lines(ibufs.a, ed.byte0[pe], lead_end, lead);
+            if !dw_emit_span_lines(w, out, b' ', ibufs.a, lead_start, lead_end) { return false; }
+        }
+
+        // Edits within hunk
+        var ei = first_chg;
+        while ei <= last_chg {
+            let op = ed.op[ei];
+            if op == OP_EQ {
+                if ed.al[ei] == 1u32 {
+                    if !dw_emit_single_line(w, out, b' ', ibufs.a, ed.byte0[ei], ed.byte1[ei]) { return false; }
+                } else {
+                    if !dw_emit_span_lines(w, out, b' ', ibufs.a, ed.byte0[ei], ed.byte1[ei]) { return false; }
+                }
+            } else if op == OP_DEL {
+                if ed.al[ei] == 1u32 {
+                    if !dw_emit_single_line(w, out, b'-', ibufs.a, ed.byte0[ei], ed.byte1[ei]) { return false; }
+                } else {
+                    if !dw_emit_span_lines(w, out, b'-', ibufs.a, ed.byte0[ei], ed.byte1[ei]) { return false; }
+                }
+            } else {
+                if ed.bl[ei] == 1u32 {
+                    if !dw_emit_single_line(w, out, b'+', ibufs.b, ed.byte0[ei], ed.byte1[ei]) { return false; }
+                } else {
+                    if !dw_emit_span_lines(w, out, b'+', ibufs.b, ed.byte0[ei], ed.byte1[ei]) { return false; }
+                }
+            }
+            ei = ei + 1u32;
+        }
+
+        // Trailing context
+        if trail > 0u32 {
+            let ne = last_chg + 1u32;
+            let tr_start = ed.byte0[ne];
+            let tr_end = dw_advance_lines(ibufs.a, tr_start, ed.byte1[ne], trail);
+            if !dw_emit_span_lines(w, out, b' ', ibufs.a, tr_start, tr_end) { return false; }
+        }
+
+        i = last_chg + 1u32;
+    }
+
+    if !dw_flush_out(w, out) { return false; }
+    w.flush() is Result::Ok(_)
+}
+
+local fn dw_render_normal(
+    w: &Writer,
+    out: &Array<U8>,
+    ibufs: &InputBufs,
+    ed: &Edits
+) -> Bool {
+    let num_ed = ed.op.length;
+    var i = 0u32;
+    while i < num_ed {
+        if ed.op[i] == OP_EQ {
+            i = i + 1u32;
+            continue;
+        }
+        let first_chg = i;
+        let a0 = ed.a0[i];
+        let b0 = ed.b0[i];
+        var a1 = a0;
+        var b1 = b0;
+        while i < num_ed && ed.op[i] != OP_EQ {
+            a1 = ed.a0[i] + ed.al[i];
+            b1 = ed.b0[i] + ed.bl[i];
+            i = i + 1u32;
+        }
+        let last_chg = i;
+        if out.length >= OUT_FLUSH_CAP {
+            if !dw_flush_out(w, out) { return false; }
+        }
+        let cmd = if a0 == a1 { b'a' } else if b0 == b1 { b'd' } else { b'c' };
+        dw_push_normal_range(out, a0, a1);
+        out.push(cmd);
+        dw_push_normal_range(out, b0, b1);
+        out.push(b'\n');
+
+        var ei = first_chg;
+        while ei < last_chg {
+            if ed.op[ei] == OP_DEL {
+                if !dw_emit_span_normal(w, out, b'<', ibufs.a, ed.byte0[ei], ed.byte1[ei]) { return false; }
+            }
+            ei = ei + 1u32;
+        }
+        if a0 < a1 && b0 < b1 {
+            let _ = bytes_append_string(out, "---\n");
+        }
+        ei = first_chg;
+        while ei < last_chg {
+            if ed.op[ei] == OP_INS {
+                if !dw_emit_span_normal(w, out, b'>', ibufs.b, ed.byte0[ei], ed.byte1[ei]) { return false; }
+            }
+            ei = ei + 1u32;
+        }
+    }
+    if !dw_flush_out(w, out) { return false; }
+    w.flush() is Result::Ok(_)
+}
+
+local fn dw_emit_status_msg(
+    prefix: String,
+    lbl_a: &Array<U8>,
+    mid: String,
+    lbl_b: &Array<U8>,
+    suffix: String
+) -> Bool {
+    let out: Array<U8> = [];
+    let _ = bytes_append_string(&out, prefix);
+    let _ = dw_rt_bytes_append_slice(&out, lbl_a, 0u32, lbl_a.length);
+    let _ = bytes_append_string(&out, mid);
+    let _ = dw_rt_bytes_append_slice(&out, lbl_b, 0u32, lbl_b.length);
+    let _ = bytes_append_string(&out, suffix);
+    write_bytes(&out) is Result::Ok(_)
+}
+
+pub fn main() -> U32 {
+    let opts = DiffOpts::{
+        unified: false
+        context: 3u32
+        brief: false
+        report_identical: false
+        help: false
+        version: false
+        has_label_a: false
+        has_label_b: false
+    };
+    let label_a: Array<U8> = [];
+    let label_b: Array<U8> = [];
+    let path_a: Array<U8> = [];
+    let path_b: Array<U8> = [];
+
+    let parsed = dw_parse_args(&opts, &label_a, &label_b, &path_a, &path_b);
+    if parsed < 0 { return 2u32; }
+    if opts.help {
+        let _ = write(dw_usage());
+        return 0u32;
+    }
+    if opts.version {
+        let _ = write("dwdiff 0.1.0\n");
+        return 0u32;
+    }
+
+    let hdr_a = if opts.has_label_a { &label_a } else { &path_a };
+    let hdr_b = if opts.has_label_b { &label_b } else { &path_b };
+
+    if dw_is_stdin_path(&path_a) && dw_is_stdin_path(&path_b) {
+        if opts.report_identical {
+            if !dw_emit_status_msg("Files ", hdr_a, " and ", hdr_b, " are identical\n") { return 2u32; }
+        }
+        return 0u32;
+    }
+
+    let a: Array<U8> = [];
+    let b: Array<U8> = [];
+    if !dw_read_input(&path_a, &a) { return 2u32; }
+    if !dw_read_input(&path_b, &b) { return 2u32; }
+
+    // Fast exact byte-equality check.
+    if a.length == b.length && dw_rt_bytes_equal(&a, 0u32, &b, 0u32, a.length) {
+        if opts.report_identical {
+            if !dw_emit_status_msg("Files ", hdr_a, " and ", hdr_b, " are identical\n") { return 2u32; }
+        }
+        return 0u32;
+    }
+
+    // Brief mode (-q): files differ.
+    if opts.brief {
+        if !dw_emit_status_msg("Files ", hdr_a, " and ", hdr_b, " differ\n") { return 2u32; }
+        return 1u32;
+    }
+
+    let ibufs = InputBufs::{
+        a: &a
+        b: &b
+        hdr_a: hdr_a
+        hdr_b: hdr_b
+    };
+
+    let ed = Edits::{
+        op: []
+        a0: []
+        al: []
+        b0: []
+        bl: []
+        byte0: []
+        byte1: []
+    };
+    let _ = dw_rt_bytes_reserve(&ed.op, 256u32);
+    let _ = ed.a0.reserve(256u32);
+    let _ = ed.al.reserve(256u32);
+    let _ = ed.b0.reserve(256u32);
+    let _ = ed.bl.reserve(256u32);
+    let _ = ed.byte0.reserve(256u32);
+    let _ = ed.byte1.reserve(256u32);
+
+    // Zero-split raw-byte local-sync fast path: skips matching byte runs with
+    // block comparison, counts newlines only on side A, and resolves
+    // provably-exact local edits without building line-start tables.
+    let wa: Array<U32> = [];
+    let wb: Array<U32> = [];
+    let _ = wa.reserve(16u32);
+    let _ = wb.reserve(16u32);
+    let wv = WinView::{ a: &a; wa: &wa; b: &b; wb: &wb };
+
+    var pa = 0u32;
+    var pb = 0u32;
+    var la = 0u32;
+    var lb = 0u32;
+    var a_end = a.length;
+    var b_end = b.length;
+
+    // Trim common prefix first so suffix trimming never steals lines from the prefix
+    // (matches GNU diff's downward shift preference on repeated lines/blank lines).
+    if pa < a_end && pb < b_end {
+        var blk = 512u32;
+        var hits = 0u32;
+        // For inputs under 64 KiB, always run the exact interner + linear-space Myers
+    // solver directly (guarantees exact global minimum edit distance on all small
+    // and duplicate-heavy inputs in sub-millisecond time).
+    let use_fast_sync = (a_end - pa) + (b_end - pb) >= 65536u32;
+
+    while use_fast_sync && pa < a_end && pb < b_end {
+            let rem_a = a_end - pa;
+            let rem_b = b_end - pb;
+            let rem = if rem_a < rem_b { rem_a } else { rem_b };
+            if blk > rem { blk = rem; }
+            if blk >= 8u32 && dw_rt_bytes_equal(&a, pa, &b, pb, blk) {
+                pa = pa + blk;
+                pb = pb + blk;
+                hits = hits + 1u32;
+                if hits >= 6u32 && blk < 16384u32 {
+                    blk = blk << 1u32;
+                    hits = 0u32;
+                }
+            } else {
+                break;
+            }
+        }
+        blk = blk >> 1u32;
+        while blk >= 8u32 && pa < a_end && pb < b_end {
+            let rem_a = a_end - pa;
+            let rem_b = b_end - pb;
+            let rem = if rem_a < rem_b { rem_a } else { rem_b };
+            if blk <= rem && dw_rt_bytes_equal(&a, pa, &b, pb, blk) {
+                pa = pa + blk;
+                pb = pb + blk;
+            }
+            blk = blk >> 1u32;
+        }
+        while pa < a_end && pb < b_end && a[pa] == b[pb] {
+            pa = pa + 1u32;
+            pb = pb + 1u32;
+        }
+        if pa > 0u32 && !(pa == a_end && pb == b_end) {
+            if a[pa - 1u32] != b'\n' {
+                let hit = dw_rt_bytes_rfind_byte(&a, pa, 10u32);
+                if hit == NIL32 {
+                    pa = 0u32;
+                    pb = 0u32;
+                } else {
+                    let new_pa = hit + 1u32;
+                    let back = pa - new_pa;
+                    pa = new_pa;
+                    pb = pb - back;
+                }
+            }
+        }
+        if pa > 0u32 {
+            let cnt = dw_count_lines_in_span(&a, 0u32, pa);
+            dw_emit_eq(&ed, 0u32, 0u32, cnt, 0u32, pa);
+            la = cnt;
+            lb = cnt;
+        }
+    }
+
+    // Trim common suffix bytes within [pa..a.length) and [pb..b.length) snapped to a whole-line boundary.
+    var sblk = 2048u32;
+    while a_end > pa && b_end > pb {
+        let lim_a = a_end - pa;
+        let lim_b = b_end - pb;
+        let lim = if lim_a < lim_b { lim_a } else { lim_b };
+        if sblk > lim { sblk = lim; }
+        if sblk >= 8u32 && dw_rt_bytes_equal(&a, a_end - sblk, &b, b_end - sblk, sblk) {
+            a_end = a_end - sblk;
+            b_end = b_end - sblk;
+            if sblk < 16384u32 { sblk = sblk << 1u32; }
+        } else if sblk > 1u32 {
+            sblk = sblk >> 2u32;
+            if sblk == 0u32 { sblk = 1u32; }
+        } else {
+            if a[a_end - 1u32] == b[b_end - 1u32] {
+                a_end = a_end - 1u32;
+                b_end = b_end - 1u32;
+            } else {
+                break;
+            }
+        }
+    }
+    if a_end < a.length {
+        let at_bol = (a_end == pa && b_end == pb) ||
+            (a_end > pa && b_end > pb && a[a_end - 1u32] == b'\n' && b[b_end - 1u32] == b'\n') ||
+            (a_end == pa && b_end > pb && b[b_end - 1u32] == b'\n') ||
+            (b_end == pb && a_end > pa && a[a_end - 1u32] == b'\n');
+        if !at_bol {
+            let nl = dw_rt_bytes_find_byte(&a, a_end, a.length, 10u32);
+            if nl == NIL32 {
+                a_end = a.length;
+                b_end = b.length;
+            } else {
+                let fwd = (nl + 1u32) - a_end;
+                a_end = a_end + fwd;
+                b_end = b_end + fwd;
+            }
+        }
+    }
+    let suf_ab0 = a_end;
+    let suf_ab1 = a.length;
+
+    // For inputs under 64 KiB, always run the exact interner + linear-space Myers
+    // solver directly (guarantees exact global minimum edit distance on all small
+    // and duplicate-heavy inputs in sub-millisecond time).
+    let use_fast_sync = (a_end - pa) + (b_end - pb) >= 65536u32;
+
+    while use_fast_sync && pa < a_end && pb < b_end {
+        let eq_pa0 = pa;
+        let eq_pb0 = pb;
+        // Phase 1: step by 512B blocks (doubling after 6 consecutive hits for large stretches).
+        var blk = 512u32;
+        var hits = 0u32;
+        // For inputs under 64 KiB, always run the exact interner + linear-space Myers
+    // solver directly (guarantees exact global minimum edit distance on all small
+    // and duplicate-heavy inputs in sub-millisecond time).
+    let use_fast_sync = (a_end - pa) + (b_end - pb) >= 65536u32;
+
+    while use_fast_sync && pa < a_end && pb < b_end {
+            let rem_a = a_end - pa;
+            let rem_b = b_end - pb;
+            let rem = if rem_a < rem_b { rem_a } else { rem_b };
+            if blk > rem { blk = rem; }
+            if blk >= 8u32 && dw_rt_bytes_equal(&a, pa, &b, pb, blk) {
+                pa = pa + blk;
+                pb = pb + blk;
+                hits = hits + 1u32;
+                if hits >= 6u32 && blk < 16384u32 {
+                    blk = blk << 1u32;
+                    hits = 0u32;
+                }
+            } else {
+                break;
+            }
+        }
+        // Phase 2: strictly halve block size down to 8 bytes (no re-grow oscillation).
+        blk = blk >> 1u32;
+        while blk >= 8u32 && pa < a_end && pb < b_end {
+            let rem_a = a_end - pa;
+            let rem_b = b_end - pb;
+            let rem = if rem_a < rem_b { rem_a } else { rem_b };
+            if blk <= rem && dw_rt_bytes_equal(&a, pa, &b, pb, blk) {
+                pa = pa + blk;
+                pb = pb + blk;
+            }
+            blk = blk >> 1u32;
+        }
+        while pa < a_end && pb < b_end && a[pa] == b[pb] {
+            pa = pa + 1u32;
+            pb = pb + 1u32;
+        }
+        // Snap matched span back to a complete line boundary.
+        if pa > eq_pa0 && !(pa == a_end && pb == b_end) {
+            if a[pa - 1u32] != b'\n' {
+                let hit = dw_rt_bytes_rfind_byte(&a, pa, 10u32);
+                if hit == NIL32 || hit < eq_pa0 {
+                    pa = eq_pa0;
+                    pb = eq_pb0;
+                } else {
+                    let new_pa = hit + 1u32;
+                    let back = pa - new_pa;
+                    pa = new_pa;
+                    pb = pb - back;
+                }
+            }
+        }
+        if pa > eq_pa0 {
+            let cnt = dw_count_lines_in_span(&a, eq_pa0, pa);
+            dw_emit_eq(&ed, la, lb, cnt, eq_pa0, pa);
+            la = la + cnt;
+            lb = lb + cnt;
+        }
+        if pa >= a_end || pb >= b_end { break; }
+
+        // Lazily scan only 4 lines first (sufficient for 1-delete / 1-insert / 1-replace).
+        var na = dw_fill_window(&a, pa, a_end, 4u32, &wa);
+        var nb = dw_fill_window(&b, pb, b_end, 4u32, &wb);
+        var a_eof = wa[na] == a_end;
+        var b_eof = wb[nb] == b_end;
+
+        // Provably-exact 1-replace with strong anchor (>= 3 matching lines, >= 32 bytes)
+        if na >= 4u32 && nb >= 4u32 &&
+            (wa[4u32] - wa[1u32]) >= 32u32 &&
+            dw_win_match_run(&wv, 1u32, 1u32, 3u32) &&
+            !dw_win_line_eq(&wv, 0u32, 1u32) &&
+            !dw_win_line_eq(&wv, 0u32, 2u32) &&
+            !dw_win_line_eq(&wv, 1u32, 0u32) &&
+            !dw_win_line_eq(&wv, 2u32, 0u32)
+        {
+            dw_emit_del(&ed, la, 1u32, lb, wa[0u32], wa[1u32]);
+            dw_emit_ins(&ed, la + 1u32, lb, 1u32, wb[0u32], wb[1u32]);
+            pa = wa[1u32];
+            pb = wb[1u32];
+            la = la + 1u32;
+            lb = lb + 1u32;
+            continue;
+        }
+
+        // 1-delete with strong anchor (>= 3 matching lines, >= 32 bytes)
+        if na >= 4u32 && nb >= 3u32 &&
+            (wa[4u32] - wa[1u32]) >= 32u32 &&
+            dw_win_match_run(&wv, 1u32, 0u32, 3u32) &&
+            !dw_win_line_eq(&wv, 0u32, 1u32) &&
+            !dw_win_line_eq(&wv, 0u32, 2u32)
+        {
+            dw_emit_del(&ed, la, 1u32, lb, wa[0u32], wa[1u32]);
+            pa = wa[1u32];
+            la = la + 1u32;
+            continue;
+        }
+        if na == 2u32 && nb == 1u32 && a_eof && b_eof && dw_win_line_eq(&wv, 1u32, 0u32) {
+            dw_emit_del(&ed, la, 1u32, lb, wa[0u32], wa[1u32]);
+            pa = wa[1u32];
+            la = la + 1u32;
+            continue;
+        }
+
+        // 1-insert with strong anchor (>= 3 matching lines, >= 32 bytes)
+        if na >= 3u32 && nb >= 4u32 &&
+            (wb[4u32] - wb[1u32]) >= 32u32 &&
+            dw_win_match_run(&wv, 0u32, 1u32, 3u32) &&
+            !dw_win_line_eq(&wv, 1u32, 0u32) &&
+            !dw_win_line_eq(&wv, 2u32, 0u32)
+        {
+            dw_emit_ins(&ed, la, lb, 1u32, wb[0u32], wb[1u32]);
+            pb = wb[1u32];
+            lb = lb + 1u32;
+            continue;
+        }
+        if na == 1u32 && nb == 2u32 && a_eof && b_eof && dw_win_line_eq(&wv, 0u32, 1u32) {
+            dw_emit_ins(&ed, la, lb, 1u32, wb[0u32], wb[1u32]);
+            pb = wb[1u32];
+            lb = lb + 1u32;
+            continue;
+        }
+
+        if na == 1u32 && nb == 1u32 && a_eof && b_eof {
+            dw_emit_del(&ed, la, 1u32, lb, wa[0u32], wa[1u32]);
+            dw_emit_ins(&ed, la + 1u32, lb, 1u32, wb[0u32], wb[1u32]);
+            pa = wa[1u32];
+            pb = wb[1u32];
+            la = la + 1u32;
+            lb = lb + 1u32;
+            break;
+        }
+
+        // Extend windows to 12 lines only for multi-line local clusters.
+        na = dw_extend_window(&a, a_end, 12u32, &wa);
+        nb = dw_extend_window(&b, b_end, 12u32, &wb);
+        let _ = a_eof;
+        let _ = b_eof;
+
+        // Small local edit cluster (da, db <= 4) followed by a strong disjoint
+        // matching anchor of length max(da, db) + 2 (>= 4 lines, >= 48 bytes).
+        var synced = false;
+        var win_sum = 2u32;
+        while win_sum <= 8u32 && !synced {
+            var da = 0u32;
+            while da <= 4u32 && da <= win_sum && !synced {
+                let db = win_sum - da;
+                if db <= 4u32 && da < na && db < nb {
+                    let m_ab = if da > db { da } else { db };
+                    let s_need = if m_ab + 2u32 < 4u32 { 4u32 } else { m_ab + 2u32 };
+                    if da + s_need <= na && db + s_need <= nb &&
+                        (wa[da + s_need] - wa[da]) >= 48u32 &&
+                        dw_win_match_run(&wv, da, db, s_need) &&
+                        !dw_win_ranges_share(&wv, 0u32, da, db, db + s_need) &&
+                        !dw_win_ranges_share(&wv, da, da + s_need, 0u32, db)
+                    {
+                        dw_solve_tiny(&wv, &ed, la, da, lb, db);
+                        pa = wa[da];
+                        pb = wb[db];
+                        la = la + da;
+                        lb = lb + db;
+                        synced = true;
+                    }
+                }
+                da = da + 1u32;
+            }
+            win_sum = win_sum + 1u32;
+        }
+        if synced { continue; }
+
+        // Ambiguous or large change: fall back to exact interner + linear-space Myers.
+        break;
+    }
+
+    if pa < a_end || pb < b_end {
+        if pa == a_end {
+            let cnt = dw_count_lines_in_span(&b, pb, b_end);
+            dw_emit_ins(&ed, la, lb, cnt, pb, b_end);
+            lb = lb + cnt;
+        } else if pb == b_end {
+            let cnt = dw_count_lines_in_span(&a, pa, a_end);
+            dw_emit_del(&ed, la, cnt, lb, pa, a_end);
+            la = la + cnt;
+        } else {
+            let ts = TailSpec::{
+                pa: pa
+                a_end: a_end
+                pb: pb
+                b_end: b_end
+                base_la: la
+                base_lb: lb
+            };
+            dw_solve_myers_tail(&ibufs, &ed, &ts);
+            let tail_a = dw_count_lines_in_span(&a, pa, a_end);
+            let tail_b = dw_count_lines_in_span(&b, pb, b_end);
+            la = la + tail_a;
+            lb = lb + tail_b;
+        }
+    }
+
+    if suf_ab0 < suf_ab1 {
+        let suf_cnt = dw_count_lines_in_span(&a, suf_ab0, suf_ab1);
+        dw_emit_eq(&ed, la, lb, suf_cnt, suf_ab0, suf_ab1);
+    }
+
+    // Emit diff output to stdout.
+    let w = Writer::stdout_with_cap(OUT_FLUSH_CAP);
+    let out: Array<U8> = [];
+    let _ = dw_rt_bytes_reserve(&out, OUT_FLUSH_CAP + 4096u32);
+    let write_ok = if opts.unified {
+        dw_render_unified(&w, &out, &ibufs, &ed, opts.context)
+    } else {
+        dw_render_normal(&w, &out, &ibufs, &ed)
+    };
+    if !write_ok { return 2u32; }
+    1u32
+}

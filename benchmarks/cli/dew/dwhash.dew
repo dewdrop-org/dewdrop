@@ -1,0 +1,2652 @@
+// dwhash — Fast streaming SHA-256 and BLAKE3 checksum CLI tool in pure Dew.
+// Output format matches GNU sha256sum / bhash: `<64 lowercase hex>  <path>\n`.
+// Uses direct Array<U64> reader buffers (zero byte-by-byte copies), 3-core
+// parallel AVX2 8-way SIMD BLAKE3, and 3-core parallel streaming SHA-256 batching.
+
+extern "rt" {
+    fn h_rt_reader_init(r: &Array<U64>, kind: U32, handle: U32, cap: U32) -> U32 = "ds_reader_init"
+    fn h_rt_reader_fill_more(r: &Array<U64>) -> I32 = "ds_reader_fill_more"
+    fn h_rt_reader_toss(r: &Array<U64>, count: U32) -> U32 = "ds_reader_toss"
+}
+
+local const ALG_SHA256: U32 = 0u32
+local const ALG_BLAKE3: U32 = 1u32
+local const HDR_BYTES: U32 = 48u32
+local const READ_BUF_CAP: U32 = 262144u32
+local const OUT_BUF_CAP: U32 = 65536u32
+
+local const B3_CHUNK_START: U32 = 1u32
+local const B3_CHUNK_END: U32 = 2u32
+local const B3_PARENT: U32 = 4u32
+local const B3_ROOT: U32 = 8u32
+local const B3_TILE_BYTES: U32 = 131072u32
+local const B3_WAVE_BYTES: U32 = 393216u32
+
+local const B3_IV0: U32 = 0x6a09e667u32
+local const B3_IV1: U32 = 0xbb67ae85u32
+local const B3_IV2: U32 = 0x3c6ef372u32
+local const B3_IV3: U32 = 0xa54ff53au32
+local const B3_IV4: U32 = 0x510e527fu32
+local const B3_IV5: U32 = 0x9b05688cu32
+local const B3_IV6: U32 = 0x1f83d9abu32
+local const B3_IV7: U32 = 0x5be0cd19u32
+
+// Shared raw memory for 3-core parallel BLAKE3 (3 tiles * 128 KiB = 384 KiB).
+local static mut PAR_B3_BUFS: [U8; 393216] = zeroed
+local static mut PAR_B3_CTR_LO: [U32; 3] = zeroed
+local static mut PAR_B3_CTR_HI: [U32; 3] = zeroed
+local static mut PAR_B3_CVS: [U32; 24] = zeroed // 3 tile slots * 8 U32s
+
+// Shared raw memory for 3-slot parallel SHA-256 batch (3 * 256 KiB = 768 KiB).
+local static mut PAR_S_BUFS: [U8; 786432] = zeroed
+local static mut PAR_S_LEN: [U32; 3] = zeroed
+local static mut PAR_S_H: [U32; 24] = zeroed      // 3 slots * 8 U32s
+local static mut PAR_S_TAIL: [U8; 192] = zeroed   // 3 slots * 64 B carry
+local static mut PAR_S_TLEN: [U32; 3] = zeroed    // 3 slots carry length (0..63)
+local static mut PAR_S_TOT_LO: [U32; 3] = zeroed
+local static mut PAR_S_TOT_HI: [U32; 3] = zeroed
+
+// ============================================================================
+// Low-level raw memory, SIMD copy, and hex helpers
+// ============================================================================
+
+local fn rbuf_get_byte(rbuf: &Array<U64>, byte_off: U32) -> U8 {
+    let w = rbuf[byte_off >> 3u32];
+    let shift = u64_from_u32((byte_off & 7u32) << 3u32);
+    u8_from_u32_trunc(u32_low((w >> shift) & 255u64))
+}
+
+#feature((target == "x86_64" || target == "x86_64-fp16") && !no_simd && profile != "kernel")
+local fn copy_rbuf_slice_to_raw(rbuf: &Array<U64>, src_byte_off: U32, dst: USize, n: U32) -> Unit {
+    let max_bytes = rbuf.length << 3u32;
+    if src_byte_off > max_bytes || n > max_bytes - src_byte_off { return; }
+    var i = 0u32;
+    let lim64 = n & 0xffffffc0u32;
+    while i < lim64 {
+        let off = src_byte_off + i;
+        let q0 = reinterpret::<U64x4>(simd_load_u8x32(rbuf, off));
+        let q1 = reinterpret::<U64x4>(simd_load_u8x32(rbuf, off + 32u32));
+        let p = dst + usize_from_u32(i);
+        unsafe {
+            raw_write::<U64>(p, simd_extract(q0, 0));
+            raw_write::<U64>(p + 8usize, simd_extract(q0, 1));
+            raw_write::<U64>(p + 16usize, simd_extract(q0, 2));
+            raw_write::<U64>(p + 24usize, simd_extract(q0, 3));
+            raw_write::<U64>(p + 32usize, simd_extract(q1, 0));
+            raw_write::<U64>(p + 40usize, simd_extract(q1, 1));
+            raw_write::<U64>(p + 48usize, simd_extract(q1, 2));
+            raw_write::<U64>(p + 56usize, simd_extract(q1, 3));
+        }
+        i = i + 64u32;
+    }
+    if n - i >= 32u32 {
+        let q0 = reinterpret::<U64x4>(simd_load_u8x32(rbuf, src_byte_off + i));
+        let p = dst + usize_from_u32(i);
+        unsafe {
+            raw_write::<U64>(p, simd_extract(q0, 0));
+            raw_write::<U64>(p + 8usize, simd_extract(q0, 1));
+            raw_write::<U64>(p + 16usize, simd_extract(q0, 2));
+            raw_write::<U64>(p + 24usize, simd_extract(q0, 3));
+        }
+        i = i + 32u32;
+    }
+    while i < n {
+        unsafe { raw_write::<U8>(dst + usize_from_u32(i), rbuf_get_byte(rbuf, src_byte_off + i)); }
+        i = i + 1u32;
+    }
+}
+
+#feature(!((target == "x86_64" || target == "x86_64-fp16") && !no_simd && profile != "kernel"))
+local fn copy_rbuf_slice_to_raw(rbuf: &Array<U64>, src_byte_off: U32, dst: USize, n: U32) -> Unit {
+    var i = 0u32;
+    if (src_byte_off & 7u32) == 0u32 {
+        let lim8 = n & 0xfffffff8u32;
+        var widx = src_byte_off >> 3u32;
+        while i < lim8 {
+            unsafe { raw_write::<U64>(dst + usize_from_u32(i), rbuf[widx]); }
+            widx = widx + 1u32;
+            i = i + 8u32;
+        }
+    }
+    while i < n {
+        unsafe { raw_write::<U8>(dst + usize_from_u32(i), rbuf_get_byte(rbuf, src_byte_off + i)); }
+        i = i + 1u32;
+    }
+}
+
+local fn write_u32_be_raw(p: USize, v: U32) -> Unit {
+    unsafe {
+        raw_write::<U8>(p, u8_from_u32_trunc(v >> 24u32));
+        raw_write::<U8>(p + 1usize, u8_from_u32_trunc(v >> 16u32));
+        raw_write::<U8>(p + 2usize, u8_from_u32_trunc(v >> 8u32));
+        raw_write::<U8>(p + 3usize, u8_from_u32_trunc(v));
+    }
+}
+
+local fn push_hex_u32_be(out: &Array<U8>, v: U32) -> Unit {
+    let hex = "0123456789abcdef";
+    out.push(hex[(v >> 28u32) & 15u32]);
+    out.push(hex[(v >> 24u32) & 15u32]);
+    out.push(hex[(v >> 20u32) & 15u32]);
+    out.push(hex[(v >> 16u32) & 15u32]);
+    out.push(hex[(v >> 12u32) & 15u32]);
+    out.push(hex[(v >> 8u32) & 15u32]);
+    out.push(hex[(v >> 4u32) & 15u32]);
+    out.push(hex[v & 15u32]);
+}
+
+local fn push_hex_u32_le(out: &Array<U8>, v: U32) -> Unit {
+    let hex = "0123456789abcdef";
+    out.push(hex[(v >> 4u32) & 15u32]);
+    out.push(hex[v & 15u32]);
+    out.push(hex[(v >> 12u32) & 15u32]);
+    out.push(hex[(v >> 8u32) & 15u32]);
+    out.push(hex[(v >> 20u32) & 15u32]);
+    out.push(hex[(v >> 16u32) & 15u32]);
+    out.push(hex[(v >> 28u32) & 15u32]);
+    out.push(hex[(v >> 24u32) & 15u32]);
+}
+
+local fn emit_cv_hex_le(cv_ptr: USize, out: &Array<U8>) -> Unit {
+    var i = 0u32;
+    while i < 8u32 {
+        let v = unsafe { raw_read::<U32>(cv_ptr + usize_from_u32(i << 2u32)) };
+        push_hex_u32_le(out, v);
+        i = i + 1u32;
+    }
+}
+
+local fn io_err_to_code(err: IoError) -> I32 {
+    match err {
+        IoNotFound => -1
+        PermissionDenied => -2
+        WouldBlock => -3
+        TimedOut => -4
+        UnexpectedEof => -5
+        InvalidData => -6
+        BrokenPipe => -7
+        LimitExceeded => -8
+        IsDirectory => -14
+        NotDirectory => -15
+        _ => -99
+    }
+}
+
+local fn file_close_ignore(f: File) -> Unit {
+    let _ = f.close();
+}
+
+local fn writer_write_ok(out: &Writer, buf: &Array<U8>) -> Bool {
+    out.write_all(buf) is Result::Ok(_)
+}
+
+local fn writer_flush_ok(out: &Writer) -> Bool {
+    out.flush() is Result::Ok(_)
+}
+
+local fn fill_raw_from_rbuf_code(
+    rbuf: &Array<U64>,
+    dst: USize,
+    want: U32,
+) -> I32 {
+    var got = 0u32;
+    while got < want {
+        let se = rbuf[2u32];
+        let seek = u32_low(se);
+        let end = u32_high(se);
+        if end > seek {
+            let avail = end - seek;
+            let rem = want - got;
+            let take = if avail < rem { avail } else { rem };
+            copy_rbuf_slice_to_raw(rbuf, HDR_BYTES + seek, dst + usize_from_u32(got), take);
+            let _ = h_rt_reader_toss(rbuf, take);
+            got = got + take;
+            continue;
+        }
+        let filled = h_rt_reader_fill_more(rbuf);
+        if filled < 0 { return filled; }
+        if filled == 0 { break; }
+    }
+    i32_from_u32_bits(got)
+}
+
+// ============================================================================
+// Pure-Dew Raw-Pointer Unrolled SHA-256 (for parallel 3-slot spawn workers)
+// ============================================================================
+
+local fn sha256_init_slot(slot: U32) -> Unit {
+    let hp = addr_of_mut(PAR_S_H) + usize_from_u32(slot << 5u32);
+    unsafe {
+        raw_write::<U32>(hp, 0x6a09e667u32);
+        raw_write::<U32>(hp + 4usize, 0xbb67ae85u32);
+        raw_write::<U32>(hp + 8usize, 0x3c6ef372u32);
+        raw_write::<U32>(hp + 12usize, 0xa54ff53au32);
+        raw_write::<U32>(hp + 16usize, 0x510e527fu32);
+        raw_write::<U32>(hp + 20usize, 0x9b05688cu32);
+        raw_write::<U32>(hp + 24usize, 0x1f83d9abu32);
+        raw_write::<U32>(hp + 28usize, 0x5be0cd19u32);
+        raw_write::<U32>(addr_of_mut(PAR_S_TLEN) + usize_from_u32(slot << 2u32), 0u32);
+        raw_write::<U32>(addr_of_mut(PAR_S_TOT_LO) + usize_from_u32(slot << 2u32), 0u32);
+        raw_write::<U32>(addr_of_mut(PAR_S_TOT_HI) + usize_from_u32(slot << 2u32), 0u32);
+        raw_write::<U32>(addr_of_mut(PAR_S_LEN) + usize_from_u32(slot << 2u32), 0u32);
+    }
+}
+
+local fn reader_read_line_code(r: &Reader, line: &Array<U8>, max_len: U32) -> I32 {
+    match r.read_line_trim_cr(line, max_len) {
+        Err(e) => io_err_to_code(e)
+        Ok(opt) => match opt {
+            None => 0
+            Some(_) => 1
+        }
+    }
+}
+
+local fn sha256_compress_raw(h_ptr: USize, src: USize, nbytes: U32) -> Unit {
+    var h0 = unsafe { raw_read::<U32>(h_ptr) };
+    var h1 = unsafe { raw_read::<U32>(h_ptr + 4usize) };
+    var h2 = unsafe { raw_read::<U32>(h_ptr + 8usize) };
+    var h3 = unsafe { raw_read::<U32>(h_ptr + 12usize) };
+    var h4 = unsafe { raw_read::<U32>(h_ptr + 16usize) };
+    var h5 = unsafe { raw_read::<U32>(h_ptr + 20usize) };
+    var h6 = unsafe { raw_read::<U32>(h_ptr + 24usize) };
+    var h7 = unsafe { raw_read::<U32>(h_ptr + 28usize) };
+
+    var off = 0u32;
+    while off < nbytes {
+        let p = src + usize_from_u32(off);
+        let r0 = unsafe { raw_read::<U32>(p) };
+        var w0 = ((r0 & 0x000000ffu32) << 24u32) | ((r0 & 0x0000ff00u32) << 8u32) | ((r0 >> 8u32) & 0x0000ff00u32) | (r0 >> 24u32);
+        let r1 = unsafe { raw_read::<U32>(p + 4usize) };
+        var w1 = ((r1 & 0x000000ffu32) << 24u32) | ((r1 & 0x0000ff00u32) << 8u32) | ((r1 >> 8u32) & 0x0000ff00u32) | (r1 >> 24u32);
+        let r2 = unsafe { raw_read::<U32>(p + 8usize) };
+        var w2 = ((r2 & 0x000000ffu32) << 24u32) | ((r2 & 0x0000ff00u32) << 8u32) | ((r2 >> 8u32) & 0x0000ff00u32) | (r2 >> 24u32);
+        let r3 = unsafe { raw_read::<U32>(p + 12usize) };
+        var w3 = ((r3 & 0x000000ffu32) << 24u32) | ((r3 & 0x0000ff00u32) << 8u32) | ((r3 >> 8u32) & 0x0000ff00u32) | (r3 >> 24u32);
+        let r4 = unsafe { raw_read::<U32>(p + 16usize) };
+        var w4 = ((r4 & 0x000000ffu32) << 24u32) | ((r4 & 0x0000ff00u32) << 8u32) | ((r4 >> 8u32) & 0x0000ff00u32) | (r4 >> 24u32);
+        let r5 = unsafe { raw_read::<U32>(p + 20usize) };
+        var w5 = ((r5 & 0x000000ffu32) << 24u32) | ((r5 & 0x0000ff00u32) << 8u32) | ((r5 >> 8u32) & 0x0000ff00u32) | (r5 >> 24u32);
+        let r6 = unsafe { raw_read::<U32>(p + 24usize) };
+        var w6 = ((r6 & 0x000000ffu32) << 24u32) | ((r6 & 0x0000ff00u32) << 8u32) | ((r6 >> 8u32) & 0x0000ff00u32) | (r6 >> 24u32);
+        let r7 = unsafe { raw_read::<U32>(p + 28usize) };
+        var w7 = ((r7 & 0x000000ffu32) << 24u32) | ((r7 & 0x0000ff00u32) << 8u32) | ((r7 >> 8u32) & 0x0000ff00u32) | (r7 >> 24u32);
+        let r8 = unsafe { raw_read::<U32>(p + 32usize) };
+        var w8 = ((r8 & 0x000000ffu32) << 24u32) | ((r8 & 0x0000ff00u32) << 8u32) | ((r8 >> 8u32) & 0x0000ff00u32) | (r8 >> 24u32);
+        let r9 = unsafe { raw_read::<U32>(p + 36usize) };
+        var w9 = ((r9 & 0x000000ffu32) << 24u32) | ((r9 & 0x0000ff00u32) << 8u32) | ((r9 >> 8u32) & 0x0000ff00u32) | (r9 >> 24u32);
+        let r10 = unsafe { raw_read::<U32>(p + 40usize) };
+        var w10 = ((r10 & 0x000000ffu32) << 24u32) | ((r10 & 0x0000ff00u32) << 8u32) | ((r10 >> 8u32) & 0x0000ff00u32) | (r10 >> 24u32);
+        let r11 = unsafe { raw_read::<U32>(p + 44usize) };
+        var w11 = ((r11 & 0x000000ffu32) << 24u32) | ((r11 & 0x0000ff00u32) << 8u32) | ((r11 >> 8u32) & 0x0000ff00u32) | (r11 >> 24u32);
+        let r12 = unsafe { raw_read::<U32>(p + 48usize) };
+        var w12 = ((r12 & 0x000000ffu32) << 24u32) | ((r12 & 0x0000ff00u32) << 8u32) | ((r12 >> 8u32) & 0x0000ff00u32) | (r12 >> 24u32);
+        let r13 = unsafe { raw_read::<U32>(p + 52usize) };
+        var w13 = ((r13 & 0x000000ffu32) << 24u32) | ((r13 & 0x0000ff00u32) << 8u32) | ((r13 >> 8u32) & 0x0000ff00u32) | (r13 >> 24u32);
+        let r14 = unsafe { raw_read::<U32>(p + 56usize) };
+        var w14 = ((r14 & 0x000000ffu32) << 24u32) | ((r14 & 0x0000ff00u32) << 8u32) | ((r14 >> 8u32) & 0x0000ff00u32) | (r14 >> 24u32);
+        let r15 = unsafe { raw_read::<U32>(p + 60usize) };
+        var w15 = ((r15 & 0x000000ffu32) << 24u32) | ((r15 & 0x0000ff00u32) << 8u32) | ((r15 >> 8u32) & 0x0000ff00u32) | (r15 >> 24u32);
+
+        var a = h0; var b = h1; var c = h2; var d = h3;
+        var e = h4; var f = h5; var g = h6; var hh = h7;
+        var t1 = 0u32;
+
+        t1 = hh + (((e >> 6u32) | (e << 26u32)) ^ ((e >> 11u32) | (e << 21u32)) ^ ((e >> 25u32) | (e << 7u32))) + (g ^ (e & (f ^ g))) + 0x428a2f98u32 + w0;
+        d = d + t1; hh = t1 + (((a >> 2u32) | (a << 30u32)) ^ ((a >> 13u32) | (a << 19u32)) ^ ((a >> 22u32) | (a << 10u32))) + ((a & b) | (c & (a | b)));
+        t1 = g + (((d >> 6u32) | (d << 26u32)) ^ ((d >> 11u32) | (d << 21u32)) ^ ((d >> 25u32) | (d << 7u32))) + (f ^ (d & (e ^ f))) + 0x71374491u32 + w1;
+        c = c + t1; g = t1 + (((hh >> 2u32) | (hh << 30u32)) ^ ((hh >> 13u32) | (hh << 19u32)) ^ ((hh >> 22u32) | (hh << 10u32))) + ((hh & a) | (b & (hh | a)));
+        t1 = f + (((c >> 6u32) | (c << 26u32)) ^ ((c >> 11u32) | (c << 21u32)) ^ ((c >> 25u32) | (c << 7u32))) + (e ^ (c & (d ^ e))) + 0xb5c0fbcfu32 + w2;
+        b = b + t1; f = t1 + (((g >> 2u32) | (g << 30u32)) ^ ((g >> 13u32) | (g << 19u32)) ^ ((g >> 22u32) | (g << 10u32))) + ((g & hh) | (a & (g | hh)));
+        t1 = e + (((b >> 6u32) | (b << 26u32)) ^ ((b >> 11u32) | (b << 21u32)) ^ ((b >> 25u32) | (b << 7u32))) + (d ^ (b & (c ^ d))) + 0xe9b5dba5u32 + w3;
+        a = a + t1; e = t1 + (((f >> 2u32) | (f << 30u32)) ^ ((f >> 13u32) | (f << 19u32)) ^ ((f >> 22u32) | (f << 10u32))) + ((f & g) | (hh & (f | g)));
+        t1 = d + (((a >> 6u32) | (a << 26u32)) ^ ((a >> 11u32) | (a << 21u32)) ^ ((a >> 25u32) | (a << 7u32))) + (c ^ (a & (b ^ c))) + 0x3956c25bu32 + w4;
+        hh = hh + t1; d = t1 + (((e >> 2u32) | (e << 30u32)) ^ ((e >> 13u32) | (e << 19u32)) ^ ((e >> 22u32) | (e << 10u32))) + ((e & f) | (g & (e | f)));
+        t1 = c + (((hh >> 6u32) | (hh << 26u32)) ^ ((hh >> 11u32) | (hh << 21u32)) ^ ((hh >> 25u32) | (hh << 7u32))) + (b ^ (hh & (a ^ b))) + 0x59f111f1u32 + w5;
+        g = g + t1; c = t1 + (((d >> 2u32) | (d << 30u32)) ^ ((d >> 13u32) | (d << 19u32)) ^ ((d >> 22u32) | (d << 10u32))) + ((d & e) | (f & (d | e)));
+        t1 = b + (((g >> 6u32) | (g << 26u32)) ^ ((g >> 11u32) | (g << 21u32)) ^ ((g >> 25u32) | (g << 7u32))) + (a ^ (g & (hh ^ a))) + 0x923f82a4u32 + w6;
+        f = f + t1; b = t1 + (((c >> 2u32) | (c << 30u32)) ^ ((c >> 13u32) | (c << 19u32)) ^ ((c >> 22u32) | (c << 10u32))) + ((c & d) | (e & (c | d)));
+        t1 = a + (((f >> 6u32) | (f << 26u32)) ^ ((f >> 11u32) | (f << 21u32)) ^ ((f >> 25u32) | (f << 7u32))) + (hh ^ (f & (g ^ hh))) + 0xab1c5ed5u32 + w7;
+        e = e + t1; a = t1 + (((b >> 2u32) | (b << 30u32)) ^ ((b >> 13u32) | (b << 19u32)) ^ ((b >> 22u32) | (b << 10u32))) + ((b & c) | (d & (b | c)));
+        t1 = hh + (((e >> 6u32) | (e << 26u32)) ^ ((e >> 11u32) | (e << 21u32)) ^ ((e >> 25u32) | (e << 7u32))) + (g ^ (e & (f ^ g))) + 0xd807aa98u32 + w8;
+        d = d + t1; hh = t1 + (((a >> 2u32) | (a << 30u32)) ^ ((a >> 13u32) | (a << 19u32)) ^ ((a >> 22u32) | (a << 10u32))) + ((a & b) | (c & (a | b)));
+        t1 = g + (((d >> 6u32) | (d << 26u32)) ^ ((d >> 11u32) | (d << 21u32)) ^ ((d >> 25u32) | (d << 7u32))) + (f ^ (d & (e ^ f))) + 0x12835b01u32 + w9;
+        c = c + t1; g = t1 + (((hh >> 2u32) | (hh << 30u32)) ^ ((hh >> 13u32) | (hh << 19u32)) ^ ((hh >> 22u32) | (hh << 10u32))) + ((hh & a) | (b & (hh | a)));
+        t1 = f + (((c >> 6u32) | (c << 26u32)) ^ ((c >> 11u32) | (c << 21u32)) ^ ((c >> 25u32) | (c << 7u32))) + (e ^ (c & (d ^ e))) + 0x243185beu32 + w10;
+        b = b + t1; f = t1 + (((g >> 2u32) | (g << 30u32)) ^ ((g >> 13u32) | (g << 19u32)) ^ ((g >> 22u32) | (g << 10u32))) + ((g & hh) | (a & (g | hh)));
+        t1 = e + (((b >> 6u32) | (b << 26u32)) ^ ((b >> 11u32) | (b << 21u32)) ^ ((b >> 25u32) | (b << 7u32))) + (d ^ (b & (c ^ d))) + 0x550c7dc3u32 + w11;
+        a = a + t1; e = t1 + (((f >> 2u32) | (f << 30u32)) ^ ((f >> 13u32) | (f << 19u32)) ^ ((f >> 22u32) | (f << 10u32))) + ((f & g) | (hh & (f | g)));
+        t1 = d + (((a >> 6u32) | (a << 26u32)) ^ ((a >> 11u32) | (a << 21u32)) ^ ((a >> 25u32) | (a << 7u32))) + (c ^ (a & (b ^ c))) + 0x72be5d74u32 + w12;
+        hh = hh + t1; d = t1 + (((e >> 2u32) | (e << 30u32)) ^ ((e >> 13u32) | (e << 19u32)) ^ ((e >> 22u32) | (e << 10u32))) + ((e & f) | (g & (e | f)));
+        t1 = c + (((hh >> 6u32) | (hh << 26u32)) ^ ((hh >> 11u32) | (hh << 21u32)) ^ ((hh >> 25u32) | (hh << 7u32))) + (b ^ (hh & (a ^ b))) + 0x80deb1feu32 + w13;
+        g = g + t1; c = t1 + (((d >> 2u32) | (d << 30u32)) ^ ((d >> 13u32) | (d << 19u32)) ^ ((d >> 22u32) | (d << 10u32))) + ((d & e) | (f & (d | e)));
+        t1 = b + (((g >> 6u32) | (g << 26u32)) ^ ((g >> 11u32) | (g << 21u32)) ^ ((g >> 25u32) | (g << 7u32))) + (a ^ (g & (hh ^ a))) + 0x9bdc06a7u32 + w14;
+        f = f + t1; b = t1 + (((c >> 2u32) | (c << 30u32)) ^ ((c >> 13u32) | (c << 19u32)) ^ ((c >> 22u32) | (c << 10u32))) + ((c & d) | (e & (c | d)));
+        t1 = a + (((f >> 6u32) | (f << 26u32)) ^ ((f >> 11u32) | (f << 21u32)) ^ ((f >> 25u32) | (f << 7u32))) + (hh ^ (f & (g ^ hh))) + 0xc19bf174u32 + w15;
+        e = e + t1; a = t1 + (((b >> 2u32) | (b << 30u32)) ^ ((b >> 13u32) | (b << 19u32)) ^ ((b >> 22u32) | (b << 10u32))) + ((b & c) | (d & (b | c)));
+        w0 = w0 + (((w1 >> 7u32) | (w1 << 25u32)) ^ ((w1 >> 18u32) | (w1 << 14u32)) ^ (w1 >> 3u32)) + w9 + (((w14 >> 17u32) | (w14 << 15u32)) ^ ((w14 >> 19u32) | (w14 << 13u32)) ^ (w14 >> 10u32));
+        t1 = hh + (((e >> 6u32) | (e << 26u32)) ^ ((e >> 11u32) | (e << 21u32)) ^ ((e >> 25u32) | (e << 7u32))) + (g ^ (e & (f ^ g))) + 0xe49b69c1u32 + w0;
+        d = d + t1; hh = t1 + (((a >> 2u32) | (a << 30u32)) ^ ((a >> 13u32) | (a << 19u32)) ^ ((a >> 22u32) | (a << 10u32))) + ((a & b) | (c & (a | b)));
+        w1 = w1 + (((w2 >> 7u32) | (w2 << 25u32)) ^ ((w2 >> 18u32) | (w2 << 14u32)) ^ (w2 >> 3u32)) + w10 + (((w15 >> 17u32) | (w15 << 15u32)) ^ ((w15 >> 19u32) | (w15 << 13u32)) ^ (w15 >> 10u32));
+        t1 = g + (((d >> 6u32) | (d << 26u32)) ^ ((d >> 11u32) | (d << 21u32)) ^ ((d >> 25u32) | (d << 7u32))) + (f ^ (d & (e ^ f))) + 0xefbe4786u32 + w1;
+        c = c + t1; g = t1 + (((hh >> 2u32) | (hh << 30u32)) ^ ((hh >> 13u32) | (hh << 19u32)) ^ ((hh >> 22u32) | (hh << 10u32))) + ((hh & a) | (b & (hh | a)));
+        w2 = w2 + (((w3 >> 7u32) | (w3 << 25u32)) ^ ((w3 >> 18u32) | (w3 << 14u32)) ^ (w3 >> 3u32)) + w11 + (((w0 >> 17u32) | (w0 << 15u32)) ^ ((w0 >> 19u32) | (w0 << 13u32)) ^ (w0 >> 10u32));
+        t1 = f + (((c >> 6u32) | (c << 26u32)) ^ ((c >> 11u32) | (c << 21u32)) ^ ((c >> 25u32) | (c << 7u32))) + (e ^ (c & (d ^ e))) + 0x0fc19dc6u32 + w2;
+        b = b + t1; f = t1 + (((g >> 2u32) | (g << 30u32)) ^ ((g >> 13u32) | (g << 19u32)) ^ ((g >> 22u32) | (g << 10u32))) + ((g & hh) | (a & (g | hh)));
+        w3 = w3 + (((w4 >> 7u32) | (w4 << 25u32)) ^ ((w4 >> 18u32) | (w4 << 14u32)) ^ (w4 >> 3u32)) + w12 + (((w1 >> 17u32) | (w1 << 15u32)) ^ ((w1 >> 19u32) | (w1 << 13u32)) ^ (w1 >> 10u32));
+        t1 = e + (((b >> 6u32) | (b << 26u32)) ^ ((b >> 11u32) | (b << 21u32)) ^ ((b >> 25u32) | (b << 7u32))) + (d ^ (b & (c ^ d))) + 0x240ca1ccu32 + w3;
+        a = a + t1; e = t1 + (((f >> 2u32) | (f << 30u32)) ^ ((f >> 13u32) | (f << 19u32)) ^ ((f >> 22u32) | (f << 10u32))) + ((f & g) | (hh & (f | g)));
+        w4 = w4 + (((w5 >> 7u32) | (w5 << 25u32)) ^ ((w5 >> 18u32) | (w5 << 14u32)) ^ (w5 >> 3u32)) + w13 + (((w2 >> 17u32) | (w2 << 15u32)) ^ ((w2 >> 19u32) | (w2 << 13u32)) ^ (w2 >> 10u32));
+        t1 = d + (((a >> 6u32) | (a << 26u32)) ^ ((a >> 11u32) | (a << 21u32)) ^ ((a >> 25u32) | (a << 7u32))) + (c ^ (a & (b ^ c))) + 0x2de92c6fu32 + w4;
+        hh = hh + t1; d = t1 + (((e >> 2u32) | (e << 30u32)) ^ ((e >> 13u32) | (e << 19u32)) ^ ((e >> 22u32) | (e << 10u32))) + ((e & f) | (g & (e | f)));
+        w5 = w5 + (((w6 >> 7u32) | (w6 << 25u32)) ^ ((w6 >> 18u32) | (w6 << 14u32)) ^ (w6 >> 3u32)) + w14 + (((w3 >> 17u32) | (w3 << 15u32)) ^ ((w3 >> 19u32) | (w3 << 13u32)) ^ (w3 >> 10u32));
+        t1 = c + (((hh >> 6u32) | (hh << 26u32)) ^ ((hh >> 11u32) | (hh << 21u32)) ^ ((hh >> 25u32) | (hh << 7u32))) + (b ^ (hh & (a ^ b))) + 0x4a7484aau32 + w5;
+        g = g + t1; c = t1 + (((d >> 2u32) | (d << 30u32)) ^ ((d >> 13u32) | (d << 19u32)) ^ ((d >> 22u32) | (d << 10u32))) + ((d & e) | (f & (d | e)));
+        w6 = w6 + (((w7 >> 7u32) | (w7 << 25u32)) ^ ((w7 >> 18u32) | (w7 << 14u32)) ^ (w7 >> 3u32)) + w15 + (((w4 >> 17u32) | (w4 << 15u32)) ^ ((w4 >> 19u32) | (w4 << 13u32)) ^ (w4 >> 10u32));
+        t1 = b + (((g >> 6u32) | (g << 26u32)) ^ ((g >> 11u32) | (g << 21u32)) ^ ((g >> 25u32) | (g << 7u32))) + (a ^ (g & (hh ^ a))) + 0x5cb0a9dcu32 + w6;
+        f = f + t1; b = t1 + (((c >> 2u32) | (c << 30u32)) ^ ((c >> 13u32) | (c << 19u32)) ^ ((c >> 22u32) | (c << 10u32))) + ((c & d) | (e & (c | d)));
+        w7 = w7 + (((w8 >> 7u32) | (w8 << 25u32)) ^ ((w8 >> 18u32) | (w8 << 14u32)) ^ (w8 >> 3u32)) + w0 + (((w5 >> 17u32) | (w5 << 15u32)) ^ ((w5 >> 19u32) | (w5 << 13u32)) ^ (w5 >> 10u32));
+        t1 = a + (((f >> 6u32) | (f << 26u32)) ^ ((f >> 11u32) | (f << 21u32)) ^ ((f >> 25u32) | (f << 7u32))) + (hh ^ (f & (g ^ hh))) + 0x76f988dau32 + w7;
+        e = e + t1; a = t1 + (((b >> 2u32) | (b << 30u32)) ^ ((b >> 13u32) | (b << 19u32)) ^ ((b >> 22u32) | (b << 10u32))) + ((b & c) | (d & (b | c)));
+        w8 = w8 + (((w9 >> 7u32) | (w9 << 25u32)) ^ ((w9 >> 18u32) | (w9 << 14u32)) ^ (w9 >> 3u32)) + w1 + (((w6 >> 17u32) | (w6 << 15u32)) ^ ((w6 >> 19u32) | (w6 << 13u32)) ^ (w6 >> 10u32));
+        t1 = hh + (((e >> 6u32) | (e << 26u32)) ^ ((e >> 11u32) | (e << 21u32)) ^ ((e >> 25u32) | (e << 7u32))) + (g ^ (e & (f ^ g))) + 0x983e5152u32 + w8;
+        d = d + t1; hh = t1 + (((a >> 2u32) | (a << 30u32)) ^ ((a >> 13u32) | (a << 19u32)) ^ ((a >> 22u32) | (a << 10u32))) + ((a & b) | (c & (a | b)));
+        w9 = w9 + (((w10 >> 7u32) | (w10 << 25u32)) ^ ((w10 >> 18u32) | (w10 << 14u32)) ^ (w10 >> 3u32)) + w2 + (((w7 >> 17u32) | (w7 << 15u32)) ^ ((w7 >> 19u32) | (w7 << 13u32)) ^ (w7 >> 10u32));
+        t1 = g + (((d >> 6u32) | (d << 26u32)) ^ ((d >> 11u32) | (d << 21u32)) ^ ((d >> 25u32) | (d << 7u32))) + (f ^ (d & (e ^ f))) + 0xa831c66du32 + w9;
+        c = c + t1; g = t1 + (((hh >> 2u32) | (hh << 30u32)) ^ ((hh >> 13u32) | (hh << 19u32)) ^ ((hh >> 22u32) | (hh << 10u32))) + ((hh & a) | (b & (hh | a)));
+        w10 = w10 + (((w11 >> 7u32) | (w11 << 25u32)) ^ ((w11 >> 18u32) | (w11 << 14u32)) ^ (w11 >> 3u32)) + w3 + (((w8 >> 17u32) | (w8 << 15u32)) ^ ((w8 >> 19u32) | (w8 << 13u32)) ^ (w8 >> 10u32));
+        t1 = f + (((c >> 6u32) | (c << 26u32)) ^ ((c >> 11u32) | (c << 21u32)) ^ ((c >> 25u32) | (c << 7u32))) + (e ^ (c & (d ^ e))) + 0xb00327c8u32 + w10;
+        b = b + t1; f = t1 + (((g >> 2u32) | (g << 30u32)) ^ ((g >> 13u32) | (g << 19u32)) ^ ((g >> 22u32) | (g << 10u32))) + ((g & hh) | (a & (g | hh)));
+        w11 = w11 + (((w12 >> 7u32) | (w12 << 25u32)) ^ ((w12 >> 18u32) | (w12 << 14u32)) ^ (w12 >> 3u32)) + w4 + (((w9 >> 17u32) | (w9 << 15u32)) ^ ((w9 >> 19u32) | (w9 << 13u32)) ^ (w9 >> 10u32));
+        t1 = e + (((b >> 6u32) | (b << 26u32)) ^ ((b >> 11u32) | (b << 21u32)) ^ ((b >> 25u32) | (b << 7u32))) + (d ^ (b & (c ^ d))) + 0xbf597fc7u32 + w11;
+        a = a + t1; e = t1 + (((f >> 2u32) | (f << 30u32)) ^ ((f >> 13u32) | (f << 19u32)) ^ ((f >> 22u32) | (f << 10u32))) + ((f & g) | (hh & (f | g)));
+        w12 = w12 + (((w13 >> 7u32) | (w13 << 25u32)) ^ ((w13 >> 18u32) | (w13 << 14u32)) ^ (w13 >> 3u32)) + w5 + (((w10 >> 17u32) | (w10 << 15u32)) ^ ((w10 >> 19u32) | (w10 << 13u32)) ^ (w10 >> 10u32));
+        t1 = d + (((a >> 6u32) | (a << 26u32)) ^ ((a >> 11u32) | (a << 21u32)) ^ ((a >> 25u32) | (a << 7u32))) + (c ^ (a & (b ^ c))) + 0xc6e00bf3u32 + w12;
+        hh = hh + t1; d = t1 + (((e >> 2u32) | (e << 30u32)) ^ ((e >> 13u32) | (e << 19u32)) ^ ((e >> 22u32) | (e << 10u32))) + ((e & f) | (g & (e | f)));
+        w13 = w13 + (((w14 >> 7u32) | (w14 << 25u32)) ^ ((w14 >> 18u32) | (w14 << 14u32)) ^ (w14 >> 3u32)) + w6 + (((w11 >> 17u32) | (w11 << 15u32)) ^ ((w11 >> 19u32) | (w11 << 13u32)) ^ (w11 >> 10u32));
+        t1 = c + (((hh >> 6u32) | (hh << 26u32)) ^ ((hh >> 11u32) | (hh << 21u32)) ^ ((hh >> 25u32) | (hh << 7u32))) + (b ^ (hh & (a ^ b))) + 0xd5a79147u32 + w13;
+        g = g + t1; c = t1 + (((d >> 2u32) | (d << 30u32)) ^ ((d >> 13u32) | (d << 19u32)) ^ ((d >> 22u32) | (d << 10u32))) + ((d & e) | (f & (d | e)));
+        w14 = w14 + (((w15 >> 7u32) | (w15 << 25u32)) ^ ((w15 >> 18u32) | (w15 << 14u32)) ^ (w15 >> 3u32)) + w7 + (((w12 >> 17u32) | (w12 << 15u32)) ^ ((w12 >> 19u32) | (w12 << 13u32)) ^ (w12 >> 10u32));
+        t1 = b + (((g >> 6u32) | (g << 26u32)) ^ ((g >> 11u32) | (g << 21u32)) ^ ((g >> 25u32) | (g << 7u32))) + (a ^ (g & (hh ^ a))) + 0x06ca6351u32 + w14;
+        f = f + t1; b = t1 + (((c >> 2u32) | (c << 30u32)) ^ ((c >> 13u32) | (c << 19u32)) ^ ((c >> 22u32) | (c << 10u32))) + ((c & d) | (e & (c | d)));
+        w15 = w15 + (((w0 >> 7u32) | (w0 << 25u32)) ^ ((w0 >> 18u32) | (w0 << 14u32)) ^ (w0 >> 3u32)) + w8 + (((w13 >> 17u32) | (w13 << 15u32)) ^ ((w13 >> 19u32) | (w13 << 13u32)) ^ (w13 >> 10u32));
+        t1 = a + (((f >> 6u32) | (f << 26u32)) ^ ((f >> 11u32) | (f << 21u32)) ^ ((f >> 25u32) | (f << 7u32))) + (hh ^ (f & (g ^ hh))) + 0x14292967u32 + w15;
+        e = e + t1; a = t1 + (((b >> 2u32) | (b << 30u32)) ^ ((b >> 13u32) | (b << 19u32)) ^ ((b >> 22u32) | (b << 10u32))) + ((b & c) | (d & (b | c)));
+        w0 = w0 + (((w1 >> 7u32) | (w1 << 25u32)) ^ ((w1 >> 18u32) | (w1 << 14u32)) ^ (w1 >> 3u32)) + w9 + (((w14 >> 17u32) | (w14 << 15u32)) ^ ((w14 >> 19u32) | (w14 << 13u32)) ^ (w14 >> 10u32));
+        t1 = hh + (((e >> 6u32) | (e << 26u32)) ^ ((e >> 11u32) | (e << 21u32)) ^ ((e >> 25u32) | (e << 7u32))) + (g ^ (e & (f ^ g))) + 0x27b70a85u32 + w0;
+        d = d + t1; hh = t1 + (((a >> 2u32) | (a << 30u32)) ^ ((a >> 13u32) | (a << 19u32)) ^ ((a >> 22u32) | (a << 10u32))) + ((a & b) | (c & (a | b)));
+        w1 = w1 + (((w2 >> 7u32) | (w2 << 25u32)) ^ ((w2 >> 18u32) | (w2 << 14u32)) ^ (w2 >> 3u32)) + w10 + (((w15 >> 17u32) | (w15 << 15u32)) ^ ((w15 >> 19u32) | (w15 << 13u32)) ^ (w15 >> 10u32));
+        t1 = g + (((d >> 6u32) | (d << 26u32)) ^ ((d >> 11u32) | (d << 21u32)) ^ ((d >> 25u32) | (d << 7u32))) + (f ^ (d & (e ^ f))) + 0x2e1b2138u32 + w1;
+        c = c + t1; g = t1 + (((hh >> 2u32) | (hh << 30u32)) ^ ((hh >> 13u32) | (hh << 19u32)) ^ ((hh >> 22u32) | (hh << 10u32))) + ((hh & a) | (b & (hh | a)));
+        w2 = w2 + (((w3 >> 7u32) | (w3 << 25u32)) ^ ((w3 >> 18u32) | (w3 << 14u32)) ^ (w3 >> 3u32)) + w11 + (((w0 >> 17u32) | (w0 << 15u32)) ^ ((w0 >> 19u32) | (w0 << 13u32)) ^ (w0 >> 10u32));
+        t1 = f + (((c >> 6u32) | (c << 26u32)) ^ ((c >> 11u32) | (c << 21u32)) ^ ((c >> 25u32) | (c << 7u32))) + (e ^ (c & (d ^ e))) + 0x4d2c6dfcu32 + w2;
+        b = b + t1; f = t1 + (((g >> 2u32) | (g << 30u32)) ^ ((g >> 13u32) | (g << 19u32)) ^ ((g >> 22u32) | (g << 10u32))) + ((g & hh) | (a & (g | hh)));
+        w3 = w3 + (((w4 >> 7u32) | (w4 << 25u32)) ^ ((w4 >> 18u32) | (w4 << 14u32)) ^ (w4 >> 3u32)) + w12 + (((w1 >> 17u32) | (w1 << 15u32)) ^ ((w1 >> 19u32) | (w1 << 13u32)) ^ (w1 >> 10u32));
+        t1 = e + (((b >> 6u32) | (b << 26u32)) ^ ((b >> 11u32) | (b << 21u32)) ^ ((b >> 25u32) | (b << 7u32))) + (d ^ (b & (c ^ d))) + 0x53380d13u32 + w3;
+        a = a + t1; e = t1 + (((f >> 2u32) | (f << 30u32)) ^ ((f >> 13u32) | (f << 19u32)) ^ ((f >> 22u32) | (f << 10u32))) + ((f & g) | (hh & (f | g)));
+        w4 = w4 + (((w5 >> 7u32) | (w5 << 25u32)) ^ ((w5 >> 18u32) | (w5 << 14u32)) ^ (w5 >> 3u32)) + w13 + (((w2 >> 17u32) | (w2 << 15u32)) ^ ((w2 >> 19u32) | (w2 << 13u32)) ^ (w2 >> 10u32));
+        t1 = d + (((a >> 6u32) | (a << 26u32)) ^ ((a >> 11u32) | (a << 21u32)) ^ ((a >> 25u32) | (a << 7u32))) + (c ^ (a & (b ^ c))) + 0x650a7354u32 + w4;
+        hh = hh + t1; d = t1 + (((e >> 2u32) | (e << 30u32)) ^ ((e >> 13u32) | (e << 19u32)) ^ ((e >> 22u32) | (e << 10u32))) + ((e & f) | (g & (e | f)));
+        w5 = w5 + (((w6 >> 7u32) | (w6 << 25u32)) ^ ((w6 >> 18u32) | (w6 << 14u32)) ^ (w6 >> 3u32)) + w14 + (((w3 >> 17u32) | (w3 << 15u32)) ^ ((w3 >> 19u32) | (w3 << 13u32)) ^ (w3 >> 10u32));
+        t1 = c + (((hh >> 6u32) | (hh << 26u32)) ^ ((hh >> 11u32) | (hh << 21u32)) ^ ((hh >> 25u32) | (hh << 7u32))) + (b ^ (hh & (a ^ b))) + 0x766a0abbu32 + w5;
+        g = g + t1; c = t1 + (((d >> 2u32) | (d << 30u32)) ^ ((d >> 13u32) | (d << 19u32)) ^ ((d >> 22u32) | (d << 10u32))) + ((d & e) | (f & (d | e)));
+        w6 = w6 + (((w7 >> 7u32) | (w7 << 25u32)) ^ ((w7 >> 18u32) | (w7 << 14u32)) ^ (w7 >> 3u32)) + w15 + (((w4 >> 17u32) | (w4 << 15u32)) ^ ((w4 >> 19u32) | (w4 << 13u32)) ^ (w4 >> 10u32));
+        t1 = b + (((g >> 6u32) | (g << 26u32)) ^ ((g >> 11u32) | (g << 21u32)) ^ ((g >> 25u32) | (g << 7u32))) + (a ^ (g & (hh ^ a))) + 0x81c2c92eu32 + w6;
+        f = f + t1; b = t1 + (((c >> 2u32) | (c << 30u32)) ^ ((c >> 13u32) | (c << 19u32)) ^ ((c >> 22u32) | (c << 10u32))) + ((c & d) | (e & (c | d)));
+        w7 = w7 + (((w8 >> 7u32) | (w8 << 25u32)) ^ ((w8 >> 18u32) | (w8 << 14u32)) ^ (w8 >> 3u32)) + w0 + (((w5 >> 17u32) | (w5 << 15u32)) ^ ((w5 >> 19u32) | (w5 << 13u32)) ^ (w5 >> 10u32));
+        t1 = a + (((f >> 6u32) | (f << 26u32)) ^ ((f >> 11u32) | (f << 21u32)) ^ ((f >> 25u32) | (f << 7u32))) + (hh ^ (f & (g ^ hh))) + 0x92722c85u32 + w7;
+        e = e + t1; a = t1 + (((b >> 2u32) | (b << 30u32)) ^ ((b >> 13u32) | (b << 19u32)) ^ ((b >> 22u32) | (b << 10u32))) + ((b & c) | (d & (b | c)));
+        w8 = w8 + (((w9 >> 7u32) | (w9 << 25u32)) ^ ((w9 >> 18u32) | (w9 << 14u32)) ^ (w9 >> 3u32)) + w1 + (((w6 >> 17u32) | (w6 << 15u32)) ^ ((w6 >> 19u32) | (w6 << 13u32)) ^ (w6 >> 10u32));
+        t1 = hh + (((e >> 6u32) | (e << 26u32)) ^ ((e >> 11u32) | (e << 21u32)) ^ ((e >> 25u32) | (e << 7u32))) + (g ^ (e & (f ^ g))) + 0xa2bfe8a1u32 + w8;
+        d = d + t1; hh = t1 + (((a >> 2u32) | (a << 30u32)) ^ ((a >> 13u32) | (a << 19u32)) ^ ((a >> 22u32) | (a << 10u32))) + ((a & b) | (c & (a | b)));
+        w9 = w9 + (((w10 >> 7u32) | (w10 << 25u32)) ^ ((w10 >> 18u32) | (w10 << 14u32)) ^ (w10 >> 3u32)) + w2 + (((w7 >> 17u32) | (w7 << 15u32)) ^ ((w7 >> 19u32) | (w7 << 13u32)) ^ (w7 >> 10u32));
+        t1 = g + (((d >> 6u32) | (d << 26u32)) ^ ((d >> 11u32) | (d << 21u32)) ^ ((d >> 25u32) | (d << 7u32))) + (f ^ (d & (e ^ f))) + 0xa81a664bu32 + w9;
+        c = c + t1; g = t1 + (((hh >> 2u32) | (hh << 30u32)) ^ ((hh >> 13u32) | (hh << 19u32)) ^ ((hh >> 22u32) | (hh << 10u32))) + ((hh & a) | (b & (hh | a)));
+        w10 = w10 + (((w11 >> 7u32) | (w11 << 25u32)) ^ ((w11 >> 18u32) | (w11 << 14u32)) ^ (w11 >> 3u32)) + w3 + (((w8 >> 17u32) | (w8 << 15u32)) ^ ((w8 >> 19u32) | (w8 << 13u32)) ^ (w8 >> 10u32));
+        t1 = f + (((c >> 6u32) | (c << 26u32)) ^ ((c >> 11u32) | (c << 21u32)) ^ ((c >> 25u32) | (c << 7u32))) + (e ^ (c & (d ^ e))) + 0xc24b8b70u32 + w10;
+        b = b + t1; f = t1 + (((g >> 2u32) | (g << 30u32)) ^ ((g >> 13u32) | (g << 19u32)) ^ ((g >> 22u32) | (g << 10u32))) + ((g & hh) | (a & (g | hh)));
+        w11 = w11 + (((w12 >> 7u32) | (w12 << 25u32)) ^ ((w12 >> 18u32) | (w12 << 14u32)) ^ (w12 >> 3u32)) + w4 + (((w9 >> 17u32) | (w9 << 15u32)) ^ ((w9 >> 19u32) | (w9 << 13u32)) ^ (w9 >> 10u32));
+        t1 = e + (((b >> 6u32) | (b << 26u32)) ^ ((b >> 11u32) | (b << 21u32)) ^ ((b >> 25u32) | (b << 7u32))) + (d ^ (b & (c ^ d))) + 0xc76c51a3u32 + w11;
+        a = a + t1; e = t1 + (((f >> 2u32) | (f << 30u32)) ^ ((f >> 13u32) | (f << 19u32)) ^ ((f >> 22u32) | (f << 10u32))) + ((f & g) | (hh & (f | g)));
+        w12 = w12 + (((w13 >> 7u32) | (w13 << 25u32)) ^ ((w13 >> 18u32) | (w13 << 14u32)) ^ (w13 >> 3u32)) + w5 + (((w10 >> 17u32) | (w10 << 15u32)) ^ ((w10 >> 19u32) | (w10 << 13u32)) ^ (w10 >> 10u32));
+        t1 = d + (((a >> 6u32) | (a << 26u32)) ^ ((a >> 11u32) | (a << 21u32)) ^ ((a >> 25u32) | (a << 7u32))) + (c ^ (a & (b ^ c))) + 0xd192e819u32 + w12;
+        hh = hh + t1; d = t1 + (((e >> 2u32) | (e << 30u32)) ^ ((e >> 13u32) | (e << 19u32)) ^ ((e >> 22u32) | (e << 10u32))) + ((e & f) | (g & (e | f)));
+        w13 = w13 + (((w14 >> 7u32) | (w14 << 25u32)) ^ ((w14 >> 18u32) | (w14 << 14u32)) ^ (w14 >> 3u32)) + w6 + (((w11 >> 17u32) | (w11 << 15u32)) ^ ((w11 >> 19u32) | (w11 << 13u32)) ^ (w11 >> 10u32));
+        t1 = c + (((hh >> 6u32) | (hh << 26u32)) ^ ((hh >> 11u32) | (hh << 21u32)) ^ ((hh >> 25u32) | (hh << 7u32))) + (b ^ (hh & (a ^ b))) + 0xd6990624u32 + w13;
+        g = g + t1; c = t1 + (((d >> 2u32) | (d << 30u32)) ^ ((d >> 13u32) | (d << 19u32)) ^ ((d >> 22u32) | (d << 10u32))) + ((d & e) | (f & (d | e)));
+        w14 = w14 + (((w15 >> 7u32) | (w15 << 25u32)) ^ ((w15 >> 18u32) | (w15 << 14u32)) ^ (w15 >> 3u32)) + w7 + (((w12 >> 17u32) | (w12 << 15u32)) ^ ((w12 >> 19u32) | (w12 << 13u32)) ^ (w12 >> 10u32));
+        t1 = b + (((g >> 6u32) | (g << 26u32)) ^ ((g >> 11u32) | (g << 21u32)) ^ ((g >> 25u32) | (g << 7u32))) + (a ^ (g & (hh ^ a))) + 0xf40e3585u32 + w14;
+        f = f + t1; b = t1 + (((c >> 2u32) | (c << 30u32)) ^ ((c >> 13u32) | (c << 19u32)) ^ ((c >> 22u32) | (c << 10u32))) + ((c & d) | (e & (c | d)));
+        w15 = w15 + (((w0 >> 7u32) | (w0 << 25u32)) ^ ((w0 >> 18u32) | (w0 << 14u32)) ^ (w0 >> 3u32)) + w8 + (((w13 >> 17u32) | (w13 << 15u32)) ^ ((w13 >> 19u32) | (w13 << 13u32)) ^ (w13 >> 10u32));
+        t1 = a + (((f >> 6u32) | (f << 26u32)) ^ ((f >> 11u32) | (f << 21u32)) ^ ((f >> 25u32) | (f << 7u32))) + (hh ^ (f & (g ^ hh))) + 0x106aa070u32 + w15;
+        e = e + t1; a = t1 + (((b >> 2u32) | (b << 30u32)) ^ ((b >> 13u32) | (b << 19u32)) ^ ((b >> 22u32) | (b << 10u32))) + ((b & c) | (d & (b | c)));
+        w0 = w0 + (((w1 >> 7u32) | (w1 << 25u32)) ^ ((w1 >> 18u32) | (w1 << 14u32)) ^ (w1 >> 3u32)) + w9 + (((w14 >> 17u32) | (w14 << 15u32)) ^ ((w14 >> 19u32) | (w14 << 13u32)) ^ (w14 >> 10u32));
+        t1 = hh + (((e >> 6u32) | (e << 26u32)) ^ ((e >> 11u32) | (e << 21u32)) ^ ((e >> 25u32) | (e << 7u32))) + (g ^ (e & (f ^ g))) + 0x19a4c116u32 + w0;
+        d = d + t1; hh = t1 + (((a >> 2u32) | (a << 30u32)) ^ ((a >> 13u32) | (a << 19u32)) ^ ((a >> 22u32) | (a << 10u32))) + ((a & b) | (c & (a | b)));
+        w1 = w1 + (((w2 >> 7u32) | (w2 << 25u32)) ^ ((w2 >> 18u32) | (w2 << 14u32)) ^ (w2 >> 3u32)) + w10 + (((w15 >> 17u32) | (w15 << 15u32)) ^ ((w15 >> 19u32) | (w15 << 13u32)) ^ (w15 >> 10u32));
+        t1 = g + (((d >> 6u32) | (d << 26u32)) ^ ((d >> 11u32) | (d << 21u32)) ^ ((d >> 25u32) | (d << 7u32))) + (f ^ (d & (e ^ f))) + 0x1e376c08u32 + w1;
+        c = c + t1; g = t1 + (((hh >> 2u32) | (hh << 30u32)) ^ ((hh >> 13u32) | (hh << 19u32)) ^ ((hh >> 22u32) | (hh << 10u32))) + ((hh & a) | (b & (hh | a)));
+        w2 = w2 + (((w3 >> 7u32) | (w3 << 25u32)) ^ ((w3 >> 18u32) | (w3 << 14u32)) ^ (w3 >> 3u32)) + w11 + (((w0 >> 17u32) | (w0 << 15u32)) ^ ((w0 >> 19u32) | (w0 << 13u32)) ^ (w0 >> 10u32));
+        t1 = f + (((c >> 6u32) | (c << 26u32)) ^ ((c >> 11u32) | (c << 21u32)) ^ ((c >> 25u32) | (c << 7u32))) + (e ^ (c & (d ^ e))) + 0x2748774cu32 + w2;
+        b = b + t1; f = t1 + (((g >> 2u32) | (g << 30u32)) ^ ((g >> 13u32) | (g << 19u32)) ^ ((g >> 22u32) | (g << 10u32))) + ((g & hh) | (a & (g | hh)));
+        w3 = w3 + (((w4 >> 7u32) | (w4 << 25u32)) ^ ((w4 >> 18u32) | (w4 << 14u32)) ^ (w4 >> 3u32)) + w12 + (((w1 >> 17u32) | (w1 << 15u32)) ^ ((w1 >> 19u32) | (w1 << 13u32)) ^ (w1 >> 10u32));
+        t1 = e + (((b >> 6u32) | (b << 26u32)) ^ ((b >> 11u32) | (b << 21u32)) ^ ((b >> 25u32) | (b << 7u32))) + (d ^ (b & (c ^ d))) + 0x34b0bcb5u32 + w3;
+        a = a + t1; e = t1 + (((f >> 2u32) | (f << 30u32)) ^ ((f >> 13u32) | (f << 19u32)) ^ ((f >> 22u32) | (f << 10u32))) + ((f & g) | (hh & (f | g)));
+        w4 = w4 + (((w5 >> 7u32) | (w5 << 25u32)) ^ ((w5 >> 18u32) | (w5 << 14u32)) ^ (w5 >> 3u32)) + w13 + (((w2 >> 17u32) | (w2 << 15u32)) ^ ((w2 >> 19u32) | (w2 << 13u32)) ^ (w2 >> 10u32));
+        t1 = d + (((a >> 6u32) | (a << 26u32)) ^ ((a >> 11u32) | (a << 21u32)) ^ ((a >> 25u32) | (a << 7u32))) + (c ^ (a & (b ^ c))) + 0x391c0cb3u32 + w4;
+        hh = hh + t1; d = t1 + (((e >> 2u32) | (e << 30u32)) ^ ((e >> 13u32) | (e << 19u32)) ^ ((e >> 22u32) | (e << 10u32))) + ((e & f) | (g & (e | f)));
+        w5 = w5 + (((w6 >> 7u32) | (w6 << 25u32)) ^ ((w6 >> 18u32) | (w6 << 14u32)) ^ (w6 >> 3u32)) + w14 + (((w3 >> 17u32) | (w3 << 15u32)) ^ ((w3 >> 19u32) | (w3 << 13u32)) ^ (w3 >> 10u32));
+        t1 = c + (((hh >> 6u32) | (hh << 26u32)) ^ ((hh >> 11u32) | (hh << 21u32)) ^ ((hh >> 25u32) | (hh << 7u32))) + (b ^ (hh & (a ^ b))) + 0x4ed8aa4au32 + w5;
+        g = g + t1; c = t1 + (((d >> 2u32) | (d << 30u32)) ^ ((d >> 13u32) | (d << 19u32)) ^ ((d >> 22u32) | (d << 10u32))) + ((d & e) | (f & (d | e)));
+        w6 = w6 + (((w7 >> 7u32) | (w7 << 25u32)) ^ ((w7 >> 18u32) | (w7 << 14u32)) ^ (w7 >> 3u32)) + w15 + (((w4 >> 17u32) | (w4 << 15u32)) ^ ((w4 >> 19u32) | (w4 << 13u32)) ^ (w4 >> 10u32));
+        t1 = b + (((g >> 6u32) | (g << 26u32)) ^ ((g >> 11u32) | (g << 21u32)) ^ ((g >> 25u32) | (g << 7u32))) + (a ^ (g & (hh ^ a))) + 0x5b9cca4fu32 + w6;
+        f = f + t1; b = t1 + (((c >> 2u32) | (c << 30u32)) ^ ((c >> 13u32) | (c << 19u32)) ^ ((c >> 22u32) | (c << 10u32))) + ((c & d) | (e & (c | d)));
+        w7 = w7 + (((w8 >> 7u32) | (w8 << 25u32)) ^ ((w8 >> 18u32) | (w8 << 14u32)) ^ (w8 >> 3u32)) + w0 + (((w5 >> 17u32) | (w5 << 15u32)) ^ ((w5 >> 19u32) | (w5 << 13u32)) ^ (w5 >> 10u32));
+        t1 = a + (((f >> 6u32) | (f << 26u32)) ^ ((f >> 11u32) | (f << 21u32)) ^ ((f >> 25u32) | (f << 7u32))) + (hh ^ (f & (g ^ hh))) + 0x682e6ff3u32 + w7;
+        e = e + t1; a = t1 + (((b >> 2u32) | (b << 30u32)) ^ ((b >> 13u32) | (b << 19u32)) ^ ((b >> 22u32) | (b << 10u32))) + ((b & c) | (d & (b | c)));
+        w8 = w8 + (((w9 >> 7u32) | (w9 << 25u32)) ^ ((w9 >> 18u32) | (w9 << 14u32)) ^ (w9 >> 3u32)) + w1 + (((w6 >> 17u32) | (w6 << 15u32)) ^ ((w6 >> 19u32) | (w6 << 13u32)) ^ (w6 >> 10u32));
+        t1 = hh + (((e >> 6u32) | (e << 26u32)) ^ ((e >> 11u32) | (e << 21u32)) ^ ((e >> 25u32) | (e << 7u32))) + (g ^ (e & (f ^ g))) + 0x748f82eeu32 + w8;
+        d = d + t1; hh = t1 + (((a >> 2u32) | (a << 30u32)) ^ ((a >> 13u32) | (a << 19u32)) ^ ((a >> 22u32) | (a << 10u32))) + ((a & b) | (c & (a | b)));
+        w9 = w9 + (((w10 >> 7u32) | (w10 << 25u32)) ^ ((w10 >> 18u32) | (w10 << 14u32)) ^ (w10 >> 3u32)) + w2 + (((w7 >> 17u32) | (w7 << 15u32)) ^ ((w7 >> 19u32) | (w7 << 13u32)) ^ (w7 >> 10u32));
+        t1 = g + (((d >> 6u32) | (d << 26u32)) ^ ((d >> 11u32) | (d << 21u32)) ^ ((d >> 25u32) | (d << 7u32))) + (f ^ (d & (e ^ f))) + 0x78a5636fu32 + w9;
+        c = c + t1; g = t1 + (((hh >> 2u32) | (hh << 30u32)) ^ ((hh >> 13u32) | (hh << 19u32)) ^ ((hh >> 22u32) | (hh << 10u32))) + ((hh & a) | (b & (hh | a)));
+        w10 = w10 + (((w11 >> 7u32) | (w11 << 25u32)) ^ ((w11 >> 18u32) | (w11 << 14u32)) ^ (w11 >> 3u32)) + w3 + (((w8 >> 17u32) | (w8 << 15u32)) ^ ((w8 >> 19u32) | (w8 << 13u32)) ^ (w8 >> 10u32));
+        t1 = f + (((c >> 6u32) | (c << 26u32)) ^ ((c >> 11u32) | (c << 21u32)) ^ ((c >> 25u32) | (c << 7u32))) + (e ^ (c & (d ^ e))) + 0x84c87814u32 + w10;
+        b = b + t1; f = t1 + (((g >> 2u32) | (g << 30u32)) ^ ((g >> 13u32) | (g << 19u32)) ^ ((g >> 22u32) | (g << 10u32))) + ((g & hh) | (a & (g | hh)));
+        w11 = w11 + (((w12 >> 7u32) | (w12 << 25u32)) ^ ((w12 >> 18u32) | (w12 << 14u32)) ^ (w12 >> 3u32)) + w4 + (((w9 >> 17u32) | (w9 << 15u32)) ^ ((w9 >> 19u32) | (w9 << 13u32)) ^ (w9 >> 10u32));
+        t1 = e + (((b >> 6u32) | (b << 26u32)) ^ ((b >> 11u32) | (b << 21u32)) ^ ((b >> 25u32) | (b << 7u32))) + (d ^ (b & (c ^ d))) + 0x8cc70208u32 + w11;
+        a = a + t1; e = t1 + (((f >> 2u32) | (f << 30u32)) ^ ((f >> 13u32) | (f << 19u32)) ^ ((f >> 22u32) | (f << 10u32))) + ((f & g) | (hh & (f | g)));
+        w12 = w12 + (((w13 >> 7u32) | (w13 << 25u32)) ^ ((w13 >> 18u32) | (w13 << 14u32)) ^ (w13 >> 3u32)) + w5 + (((w10 >> 17u32) | (w10 << 15u32)) ^ ((w10 >> 19u32) | (w10 << 13u32)) ^ (w10 >> 10u32));
+        t1 = d + (((a >> 6u32) | (a << 26u32)) ^ ((a >> 11u32) | (a << 21u32)) ^ ((a >> 25u32) | (a << 7u32))) + (c ^ (a & (b ^ c))) + 0x90befffau32 + w12;
+        hh = hh + t1; d = t1 + (((e >> 2u32) | (e << 30u32)) ^ ((e >> 13u32) | (e << 19u32)) ^ ((e >> 22u32) | (e << 10u32))) + ((e & f) | (g & (e | f)));
+        w13 = w13 + (((w14 >> 7u32) | (w14 << 25u32)) ^ ((w14 >> 18u32) | (w14 << 14u32)) ^ (w14 >> 3u32)) + w6 + (((w11 >> 17u32) | (w11 << 15u32)) ^ ((w11 >> 19u32) | (w11 << 13u32)) ^ (w11 >> 10u32));
+        t1 = c + (((hh >> 6u32) | (hh << 26u32)) ^ ((hh >> 11u32) | (hh << 21u32)) ^ ((hh >> 25u32) | (hh << 7u32))) + (b ^ (hh & (a ^ b))) + 0xa4506cebu32 + w13;
+        g = g + t1; c = t1 + (((d >> 2u32) | (d << 30u32)) ^ ((d >> 13u32) | (d << 19u32)) ^ ((d >> 22u32) | (d << 10u32))) + ((d & e) | (f & (d | e)));
+        w14 = w14 + (((w15 >> 7u32) | (w15 << 25u32)) ^ ((w15 >> 18u32) | (w15 << 14u32)) ^ (w15 >> 3u32)) + w7 + (((w12 >> 17u32) | (w12 << 15u32)) ^ ((w12 >> 19u32) | (w12 << 13u32)) ^ (w12 >> 10u32));
+        t1 = b + (((g >> 6u32) | (g << 26u32)) ^ ((g >> 11u32) | (g << 21u32)) ^ ((g >> 25u32) | (g << 7u32))) + (a ^ (g & (hh ^ a))) + 0xbef9a3f7u32 + w14;
+        f = f + t1; b = t1 + (((c >> 2u32) | (c << 30u32)) ^ ((c >> 13u32) | (c << 19u32)) ^ ((c >> 22u32) | (c << 10u32))) + ((c & d) | (e & (c | d)));
+        w15 = w15 + (((w0 >> 7u32) | (w0 << 25u32)) ^ ((w0 >> 18u32) | (w0 << 14u32)) ^ (w0 >> 3u32)) + w8 + (((w13 >> 17u32) | (w13 << 15u32)) ^ ((w13 >> 19u32) | (w13 << 13u32)) ^ (w13 >> 10u32));
+        t1 = a + (((f >> 6u32) | (f << 26u32)) ^ ((f >> 11u32) | (f << 21u32)) ^ ((f >> 25u32) | (f << 7u32))) + (hh ^ (f & (g ^ hh))) + 0xc67178f2u32 + w15;
+        e = e + t1; a = t1 + (((b >> 2u32) | (b << 30u32)) ^ ((b >> 13u32) | (b << 19u32)) ^ ((b >> 22u32) | (b << 10u32))) + ((b & c) | (d & (b | c)));
+
+        h0 = h0 + a; h1 = h1 + b; h2 = h2 + c; h3 = h3 + d;
+        h4 = h4 + e; h5 = h5 + f; h6 = h6 + g; h7 = h7 + hh;
+        off = off + 64u32;
+    }
+
+    unsafe {
+        raw_write::<U32>(h_ptr, h0);
+        raw_write::<U32>(h_ptr + 4usize, h1);
+        raw_write::<U32>(h_ptr + 8usize, h2);
+        raw_write::<U32>(h_ptr + 12usize, h3);
+        raw_write::<U32>(h_ptr + 16usize, h4);
+        raw_write::<U32>(h_ptr + 20usize, h5);
+        raw_write::<U32>(h_ptr + 24usize, h6);
+        raw_write::<U32>(h_ptr + 28usize, h7);
+    }
+}
+
+// Pure-Dew spawn worker: compresses PAR_S_BUFS[slot] into PAR_S_H[slot]. Zero extern calls.
+local fn sha256_slot_worker(slot: U32) -> U32 {
+    let n = unsafe { raw_read::<U32>(addr_of_mut(PAR_S_LEN) + usize_from_u32(slot << 2u32)) };
+    if n == 0u32 { return 0u32; }
+    let hp = addr_of_mut(PAR_S_H) + usize_from_u32(slot << 5u32);
+    let buf = addr_of_mut(PAR_S_BUFS) + usize_from_u32(slot * READ_BUF_CAP);
+    let tail = addr_of_mut(PAR_S_TAIL) + usize_from_u32(slot << 6u32);
+    var tlen = unsafe { raw_read::<U32>(addr_of_mut(PAR_S_TLEN) + usize_from_u32(slot << 2u32)) };
+    let prev_tot = u32_pair(
+        unsafe { raw_read::<U32>(addr_of_mut(PAR_S_TOT_LO) + usize_from_u32(slot << 2u32)) },
+        unsafe { raw_read::<U32>(addr_of_mut(PAR_S_TOT_HI) + usize_from_u32(slot << 2u32)) }
+    );
+    let next_tot = prev_tot + u64_from_u32(n);
+    unsafe {
+        raw_write::<U32>(addr_of_mut(PAR_S_TOT_LO) + usize_from_u32(slot << 2u32), u32_low(next_tot));
+        raw_write::<U32>(addr_of_mut(PAR_S_TOT_HI) + usize_from_u32(slot << 2u32), u32_high(next_tot));
+    }
+
+    var pos = 0u32;
+    if tlen > 0u32 {
+        while pos < n && tlen < 64u32 {
+            unsafe { raw_write::<U8>(tail + usize_from_u32(tlen), raw_read::<U8>(buf + usize_from_u32(pos))); }
+            tlen = tlen + 1u32;
+            pos = pos + 1u32;
+        }
+        if tlen == 64u32 {
+            sha256_compress_raw(hp, tail, 64u32);
+            tlen = 0u32;
+        }
+    }
+
+    let rem = n - pos;
+    let blk_bytes = rem & 0xffffffc0u32;
+    if blk_bytes > 0u32 {
+        sha256_compress_raw(hp, buf + usize_from_u32(pos), blk_bytes);
+        pos = pos + blk_bytes;
+    }
+
+    while pos < n {
+        unsafe { raw_write::<U8>(tail + usize_from_u32(tlen), raw_read::<U8>(buf + usize_from_u32(pos))); }
+        tlen = tlen + 1u32;
+        pos = pos + 1u32;
+    }
+    unsafe { raw_write::<U32>(addr_of_mut(PAR_S_TLEN) + usize_from_u32(slot << 2u32), tlen); }
+    0u32
+}
+
+local fn sha256_finalize_slot_hex(slot: U32, out_hex: &Array<U8>) -> Unit {
+    let hp = addr_of_mut(PAR_S_H) + usize_from_u32(slot << 5u32);
+    let tail = addr_of_mut(PAR_S_TAIL) + usize_from_u32(slot << 6u32);
+    let tlen = unsafe { raw_read::<U32>(addr_of_mut(PAR_S_TLEN) + usize_from_u32(slot << 2u32)) };
+    let tot = u32_pair(
+        unsafe { raw_read::<U32>(addr_of_mut(PAR_S_TOT_LO) + usize_from_u32(slot << 2u32)) },
+        unsafe { raw_read::<U32>(addr_of_mut(PAR_S_TOT_HI) + usize_from_u32(slot << 2u32)) }
+    );
+    var pad: [U8; 128] = zeroed;
+    let pp = addr_of_mut(pad);
+    var i = 0u32;
+    while i < tlen {
+        unsafe { raw_write::<U8>(pp + usize_from_u32(i), raw_read::<U8>(tail + usize_from_u32(i))); }
+        i = i + 1u32;
+    }
+    unsafe { raw_write::<U8>(pp + usize_from_u32(tlen), 128u8); }
+    let tblocks = if tlen < 56u32 { 64u32 } else { 128u32 };
+    let bits = tot * 8u64;
+    write_u32_be_raw(pp + usize_from_u32(tblocks - 8u32), u32_high(bits));
+    write_u32_be_raw(pp + usize_from_u32(tblocks - 4u32), u32_low(bits));
+    sha256_compress_raw(hp, pp, tblocks);
+    i = 0u32;
+    while i < 8u32 {
+        push_hex_u32_be(out_hex, unsafe { raw_read::<U32>(hp + usize_from_u32(i << 2u32)) });
+        i = i + 1u32;
+    }
+}
+
+// ============================================================================
+// Pure-Dew Raw-Pointer BLAKE3 (AVX2 8-way SIMD + double-buffered spawn/join)
+// ============================================================================
+
+local fn b3_write_iv(dst: USize) -> Unit {
+    unsafe {
+        raw_write::<U32>(dst, B3_IV0);
+        raw_write::<U32>(dst + 4usize, B3_IV1);
+        raw_write::<U32>(dst + 8usize, B3_IV2);
+        raw_write::<U32>(dst + 12usize, B3_IV3);
+        raw_write::<U32>(dst + 16usize, B3_IV4);
+        raw_write::<U32>(dst + 20usize, B3_IV5);
+        raw_write::<U32>(dst + 24usize, B3_IV6);
+        raw_write::<U32>(dst + 28usize, B3_IV7);
+    }
+}
+
+local fn b3_copy_cv(dst: USize, src: USize) -> Unit {
+    unsafe {
+        raw_write::<U32>(dst, raw_read::<U32>(src));
+        raw_write::<U32>(dst + 4usize, raw_read::<U32>(src + 4usize));
+        raw_write::<U32>(dst + 8usize, raw_read::<U32>(src + 8usize));
+        raw_write::<U32>(dst + 12usize, raw_read::<U32>(src + 12usize));
+        raw_write::<U32>(dst + 16usize, raw_read::<U32>(src + 16usize));
+        raw_write::<U32>(dst + 20usize, raw_read::<U32>(src + 20usize));
+        raw_write::<U32>(dst + 24usize, raw_read::<U32>(src + 24usize));
+        raw_write::<U32>(dst + 28usize, raw_read::<U32>(src + 28usize));
+    }
+}
+
+local fn b3_compress_cv(
+    cv_ptr: USize,
+    m_ptr: USize,
+    counter: U64,
+    block_len: U32,
+    flags: U32,
+    out_cv: USize,
+) -> Unit {
+    var v0 = unsafe { raw_read::<U32>(cv_ptr) };
+    var v1 = unsafe { raw_read::<U32>(cv_ptr + 4usize) };
+    var v2 = unsafe { raw_read::<U32>(cv_ptr + 8usize) };
+    var v3 = unsafe { raw_read::<U32>(cv_ptr + 12usize) };
+    var v4 = unsafe { raw_read::<U32>(cv_ptr + 16usize) };
+    var v5 = unsafe { raw_read::<U32>(cv_ptr + 20usize) };
+    var v6 = unsafe { raw_read::<U32>(cv_ptr + 24usize) };
+    var v7 = unsafe { raw_read::<U32>(cv_ptr + 28usize) };
+    var v8 = B3_IV0;
+    var v9 = B3_IV1;
+    var v10 = B3_IV2;
+    var v11 = B3_IV3;
+    var v12 = u32_low(counter);
+    var v13 = u32_high(counter);
+    var v14 = block_len;
+    var v15 = flags;
+
+    let m0 = unsafe { raw_read::<U32>(m_ptr) };
+    let m1 = unsafe { raw_read::<U32>(m_ptr + 4usize) };
+    let m2 = unsafe { raw_read::<U32>(m_ptr + 8usize) };
+    let m3 = unsafe { raw_read::<U32>(m_ptr + 12usize) };
+    let m4 = unsafe { raw_read::<U32>(m_ptr + 16usize) };
+    let m5 = unsafe { raw_read::<U32>(m_ptr + 20usize) };
+    let m6 = unsafe { raw_read::<U32>(m_ptr + 24usize) };
+    let m7 = unsafe { raw_read::<U32>(m_ptr + 28usize) };
+    let m8 = unsafe { raw_read::<U32>(m_ptr + 32usize) };
+    let m9 = unsafe { raw_read::<U32>(m_ptr + 36usize) };
+    let m10 = unsafe { raw_read::<U32>(m_ptr + 40usize) };
+    let m11 = unsafe { raw_read::<U32>(m_ptr + 44usize) };
+    let m12 = unsafe { raw_read::<U32>(m_ptr + 48usize) };
+    let m13 = unsafe { raw_read::<U32>(m_ptr + 52usize) };
+    let m14 = unsafe { raw_read::<U32>(m_ptr + 56usize) };
+    let m15 = unsafe { raw_read::<U32>(m_ptr + 60usize) };
+
+    // Round 0
+    v0 = v0 + v4 + m0; v12 = v12 ^ v0; v12 = (v12 >> 16u32) | (v12 << 16u32);
+    v8 = v8 + v12; v4 = v4 ^ v8; v4 = (v4 >> 12u32) | (v4 << 20u32);
+    v0 = v0 + v4 + m1; v12 = v12 ^ v0; v12 = (v12 >> 8u32) | (v12 << 24u32);
+    v8 = v8 + v12; v4 = v4 ^ v8; v4 = (v4 >> 7u32) | (v4 << 25u32);
+    v1 = v1 + v5 + m2; v13 = v13 ^ v1; v13 = (v13 >> 16u32) | (v13 << 16u32);
+    v9 = v9 + v13; v5 = v5 ^ v9; v5 = (v5 >> 12u32) | (v5 << 20u32);
+    v1 = v1 + v5 + m3; v13 = v13 ^ v1; v13 = (v13 >> 8u32) | (v13 << 24u32);
+    v9 = v9 + v13; v5 = v5 ^ v9; v5 = (v5 >> 7u32) | (v5 << 25u32);
+    v2 = v2 + v6 + m4; v14 = v14 ^ v2; v14 = (v14 >> 16u32) | (v14 << 16u32);
+    v10 = v10 + v14; v6 = v6 ^ v10; v6 = (v6 >> 12u32) | (v6 << 20u32);
+    v2 = v2 + v6 + m5; v14 = v14 ^ v2; v14 = (v14 >> 8u32) | (v14 << 24u32);
+    v10 = v10 + v14; v6 = v6 ^ v10; v6 = (v6 >> 7u32) | (v6 << 25u32);
+    v3 = v3 + v7 + m6; v15 = v15 ^ v3; v15 = (v15 >> 16u32) | (v15 << 16u32);
+    v11 = v11 + v15; v7 = v7 ^ v11; v7 = (v7 >> 12u32) | (v7 << 20u32);
+    v3 = v3 + v7 + m7; v15 = v15 ^ v3; v15 = (v15 >> 8u32) | (v15 << 24u32);
+    v11 = v11 + v15; v7 = v7 ^ v11; v7 = (v7 >> 7u32) | (v7 << 25u32);
+    v0 = v0 + v5 + m8; v15 = v15 ^ v0; v15 = (v15 >> 16u32) | (v15 << 16u32);
+    v10 = v10 + v15; v5 = v5 ^ v10; v5 = (v5 >> 12u32) | (v5 << 20u32);
+    v0 = v0 + v5 + m9; v15 = v15 ^ v0; v15 = (v15 >> 8u32) | (v15 << 24u32);
+    v10 = v10 + v15; v5 = v5 ^ v10; v5 = (v5 >> 7u32) | (v5 << 25u32);
+    v1 = v1 + v6 + m10; v12 = v12 ^ v1; v12 = (v12 >> 16u32) | (v12 << 16u32);
+    v11 = v11 + v12; v6 = v6 ^ v11; v6 = (v6 >> 12u32) | (v6 << 20u32);
+    v1 = v1 + v6 + m11; v12 = v12 ^ v1; v12 = (v12 >> 8u32) | (v12 << 24u32);
+    v11 = v11 + v12; v6 = v6 ^ v11; v6 = (v6 >> 7u32) | (v6 << 25u32);
+    v2 = v2 + v7 + m12; v13 = v13 ^ v2; v13 = (v13 >> 16u32) | (v13 << 16u32);
+    v8 = v8 + v13; v7 = v7 ^ v8; v7 = (v7 >> 12u32) | (v7 << 20u32);
+    v2 = v2 + v7 + m13; v13 = v13 ^ v2; v13 = (v13 >> 8u32) | (v13 << 24u32);
+    v8 = v8 + v13; v7 = v7 ^ v8; v7 = (v7 >> 7u32) | (v7 << 25u32);
+    v3 = v3 + v4 + m14; v14 = v14 ^ v3; v14 = (v14 >> 16u32) | (v14 << 16u32);
+    v9 = v9 + v14; v4 = v4 ^ v9; v4 = (v4 >> 12u32) | (v4 << 20u32);
+    v3 = v3 + v4 + m15; v14 = v14 ^ v3; v14 = (v14 >> 8u32) | (v14 << 24u32);
+    v9 = v9 + v14; v4 = v4 ^ v9; v4 = (v4 >> 7u32) | (v4 << 25u32);
+    // Round 1
+    v0 = v0 + v4 + m2; v12 = v12 ^ v0; v12 = (v12 >> 16u32) | (v12 << 16u32);
+    v8 = v8 + v12; v4 = v4 ^ v8; v4 = (v4 >> 12u32) | (v4 << 20u32);
+    v0 = v0 + v4 + m6; v12 = v12 ^ v0; v12 = (v12 >> 8u32) | (v12 << 24u32);
+    v8 = v8 + v12; v4 = v4 ^ v8; v4 = (v4 >> 7u32) | (v4 << 25u32);
+    v1 = v1 + v5 + m3; v13 = v13 ^ v1; v13 = (v13 >> 16u32) | (v13 << 16u32);
+    v9 = v9 + v13; v5 = v5 ^ v9; v5 = (v5 >> 12u32) | (v5 << 20u32);
+    v1 = v1 + v5 + m10; v13 = v13 ^ v1; v13 = (v13 >> 8u32) | (v13 << 24u32);
+    v9 = v9 + v13; v5 = v5 ^ v9; v5 = (v5 >> 7u32) | (v5 << 25u32);
+    v2 = v2 + v6 + m7; v14 = v14 ^ v2; v14 = (v14 >> 16u32) | (v14 << 16u32);
+    v10 = v10 + v14; v6 = v6 ^ v10; v6 = (v6 >> 12u32) | (v6 << 20u32);
+    v2 = v2 + v6 + m0; v14 = v14 ^ v2; v14 = (v14 >> 8u32) | (v14 << 24u32);
+    v10 = v10 + v14; v6 = v6 ^ v10; v6 = (v6 >> 7u32) | (v6 << 25u32);
+    v3 = v3 + v7 + m4; v15 = v15 ^ v3; v15 = (v15 >> 16u32) | (v15 << 16u32);
+    v11 = v11 + v15; v7 = v7 ^ v11; v7 = (v7 >> 12u32) | (v7 << 20u32);
+    v3 = v3 + v7 + m13; v15 = v15 ^ v3; v15 = (v15 >> 8u32) | (v15 << 24u32);
+    v11 = v11 + v15; v7 = v7 ^ v11; v7 = (v7 >> 7u32) | (v7 << 25u32);
+    v0 = v0 + v5 + m1; v15 = v15 ^ v0; v15 = (v15 >> 16u32) | (v15 << 16u32);
+    v10 = v10 + v15; v5 = v5 ^ v10; v5 = (v5 >> 12u32) | (v5 << 20u32);
+    v0 = v0 + v5 + m11; v15 = v15 ^ v0; v15 = (v15 >> 8u32) | (v15 << 24u32);
+    v10 = v10 + v15; v5 = v5 ^ v10; v5 = (v5 >> 7u32) | (v5 << 25u32);
+    v1 = v1 + v6 + m12; v12 = v12 ^ v1; v12 = (v12 >> 16u32) | (v12 << 16u32);
+    v11 = v11 + v12; v6 = v6 ^ v11; v6 = (v6 >> 12u32) | (v6 << 20u32);
+    v1 = v1 + v6 + m5; v12 = v12 ^ v1; v12 = (v12 >> 8u32) | (v12 << 24u32);
+    v11 = v11 + v12; v6 = v6 ^ v11; v6 = (v6 >> 7u32) | (v6 << 25u32);
+    v2 = v2 + v7 + m9; v13 = v13 ^ v2; v13 = (v13 >> 16u32) | (v13 << 16u32);
+    v8 = v8 + v13; v7 = v7 ^ v8; v7 = (v7 >> 12u32) | (v7 << 20u32);
+    v2 = v2 + v7 + m14; v13 = v13 ^ v2; v13 = (v13 >> 8u32) | (v13 << 24u32);
+    v8 = v8 + v13; v7 = v7 ^ v8; v7 = (v7 >> 7u32) | (v7 << 25u32);
+    v3 = v3 + v4 + m15; v14 = v14 ^ v3; v14 = (v14 >> 16u32) | (v14 << 16u32);
+    v9 = v9 + v14; v4 = v4 ^ v9; v4 = (v4 >> 12u32) | (v4 << 20u32);
+    v3 = v3 + v4 + m8; v14 = v14 ^ v3; v14 = (v14 >> 8u32) | (v14 << 24u32);
+    v9 = v9 + v14; v4 = v4 ^ v9; v4 = (v4 >> 7u32) | (v4 << 25u32);
+    // Round 2
+    v0 = v0 + v4 + m3; v12 = v12 ^ v0; v12 = (v12 >> 16u32) | (v12 << 16u32);
+    v8 = v8 + v12; v4 = v4 ^ v8; v4 = (v4 >> 12u32) | (v4 << 20u32);
+    v0 = v0 + v4 + m4; v12 = v12 ^ v0; v12 = (v12 >> 8u32) | (v12 << 24u32);
+    v8 = v8 + v12; v4 = v4 ^ v8; v4 = (v4 >> 7u32) | (v4 << 25u32);
+    v1 = v1 + v5 + m10; v13 = v13 ^ v1; v13 = (v13 >> 16u32) | (v13 << 16u32);
+    v9 = v9 + v13; v5 = v5 ^ v9; v5 = (v5 >> 12u32) | (v5 << 20u32);
+    v1 = v1 + v5 + m12; v13 = v13 ^ v1; v13 = (v13 >> 8u32) | (v13 << 24u32);
+    v9 = v9 + v13; v5 = v5 ^ v9; v5 = (v5 >> 7u32) | (v5 << 25u32);
+    v2 = v2 + v6 + m13; v14 = v14 ^ v2; v14 = (v14 >> 16u32) | (v14 << 16u32);
+    v10 = v10 + v14; v6 = v6 ^ v10; v6 = (v6 >> 12u32) | (v6 << 20u32);
+    v2 = v2 + v6 + m2; v14 = v14 ^ v2; v14 = (v14 >> 8u32) | (v14 << 24u32);
+    v10 = v10 + v14; v6 = v6 ^ v10; v6 = (v6 >> 7u32) | (v6 << 25u32);
+    v3 = v3 + v7 + m7; v15 = v15 ^ v3; v15 = (v15 >> 16u32) | (v15 << 16u32);
+    v11 = v11 + v15; v7 = v7 ^ v11; v7 = (v7 >> 12u32) | (v7 << 20u32);
+    v3 = v3 + v7 + m14; v15 = v15 ^ v3; v15 = (v15 >> 8u32) | (v15 << 24u32);
+    v11 = v11 + v15; v7 = v7 ^ v11; v7 = (v7 >> 7u32) | (v7 << 25u32);
+    v0 = v0 + v5 + m6; v15 = v15 ^ v0; v15 = (v15 >> 16u32) | (v15 << 16u32);
+    v10 = v10 + v15; v5 = v5 ^ v10; v5 = (v5 >> 12u32) | (v5 << 20u32);
+    v0 = v0 + v5 + m5; v15 = v15 ^ v0; v15 = (v15 >> 8u32) | (v15 << 24u32);
+    v10 = v10 + v15; v5 = v5 ^ v10; v5 = (v5 >> 7u32) | (v5 << 25u32);
+    v1 = v1 + v6 + m9; v12 = v12 ^ v1; v12 = (v12 >> 16u32) | (v12 << 16u32);
+    v11 = v11 + v12; v6 = v6 ^ v11; v6 = (v6 >> 12u32) | (v6 << 20u32);
+    v1 = v1 + v6 + m0; v12 = v12 ^ v1; v12 = (v12 >> 8u32) | (v12 << 24u32);
+    v11 = v11 + v12; v6 = v6 ^ v11; v6 = (v6 >> 7u32) | (v6 << 25u32);
+    v2 = v2 + v7 + m11; v13 = v13 ^ v2; v13 = (v13 >> 16u32) | (v13 << 16u32);
+    v8 = v8 + v13; v7 = v7 ^ v8; v7 = (v7 >> 12u32) | (v7 << 20u32);
+    v2 = v2 + v7 + m15; v13 = v13 ^ v2; v13 = (v13 >> 8u32) | (v13 << 24u32);
+    v8 = v8 + v13; v7 = v7 ^ v8; v7 = (v7 >> 7u32) | (v7 << 25u32);
+    v3 = v3 + v4 + m8; v14 = v14 ^ v3; v14 = (v14 >> 16u32) | (v14 << 16u32);
+    v9 = v9 + v14; v4 = v4 ^ v9; v4 = (v4 >> 12u32) | (v4 << 20u32);
+    v3 = v3 + v4 + m1; v14 = v14 ^ v3; v14 = (v14 >> 8u32) | (v14 << 24u32);
+    v9 = v9 + v14; v4 = v4 ^ v9; v4 = (v4 >> 7u32) | (v4 << 25u32);
+    // Round 3
+    v0 = v0 + v4 + m10; v12 = v12 ^ v0; v12 = (v12 >> 16u32) | (v12 << 16u32);
+    v8 = v8 + v12; v4 = v4 ^ v8; v4 = (v4 >> 12u32) | (v4 << 20u32);
+    v0 = v0 + v4 + m7; v12 = v12 ^ v0; v12 = (v12 >> 8u32) | (v12 << 24u32);
+    v8 = v8 + v12; v4 = v4 ^ v8; v4 = (v4 >> 7u32) | (v4 << 25u32);
+    v1 = v1 + v5 + m12; v13 = v13 ^ v1; v13 = (v13 >> 16u32) | (v13 << 16u32);
+    v9 = v9 + v13; v5 = v5 ^ v9; v5 = (v5 >> 12u32) | (v5 << 20u32);
+    v1 = v1 + v5 + m9; v13 = v13 ^ v1; v13 = (v13 >> 8u32) | (v13 << 24u32);
+    v9 = v9 + v13; v5 = v5 ^ v9; v5 = (v5 >> 7u32) | (v5 << 25u32);
+    v2 = v2 + v6 + m14; v14 = v14 ^ v2; v14 = (v14 >> 16u32) | (v14 << 16u32);
+    v10 = v10 + v14; v6 = v6 ^ v10; v6 = (v6 >> 12u32) | (v6 << 20u32);
+    v2 = v2 + v6 + m3; v14 = v14 ^ v2; v14 = (v14 >> 8u32) | (v14 << 24u32);
+    v10 = v10 + v14; v6 = v6 ^ v10; v6 = (v6 >> 7u32) | (v6 << 25u32);
+    v3 = v3 + v7 + m13; v15 = v15 ^ v3; v15 = (v15 >> 16u32) | (v15 << 16u32);
+    v11 = v11 + v15; v7 = v7 ^ v11; v7 = (v7 >> 12u32) | (v7 << 20u32);
+    v3 = v3 + v7 + m15; v15 = v15 ^ v3; v15 = (v15 >> 8u32) | (v15 << 24u32);
+    v11 = v11 + v15; v7 = v7 ^ v11; v7 = (v7 >> 7u32) | (v7 << 25u32);
+    v0 = v0 + v5 + m4; v15 = v15 ^ v0; v15 = (v15 >> 16u32) | (v15 << 16u32);
+    v10 = v10 + v15; v5 = v5 ^ v10; v5 = (v5 >> 12u32) | (v5 << 20u32);
+    v0 = v0 + v5 + m0; v15 = v15 ^ v0; v15 = (v15 >> 8u32) | (v15 << 24u32);
+    v10 = v10 + v15; v5 = v5 ^ v10; v5 = (v5 >> 7u32) | (v5 << 25u32);
+    v1 = v1 + v6 + m11; v12 = v12 ^ v1; v12 = (v12 >> 16u32) | (v12 << 16u32);
+    v11 = v11 + v12; v6 = v6 ^ v11; v6 = (v6 >> 12u32) | (v6 << 20u32);
+    v1 = v1 + v6 + m2; v12 = v12 ^ v1; v12 = (v12 >> 8u32) | (v12 << 24u32);
+    v11 = v11 + v12; v6 = v6 ^ v11; v6 = (v6 >> 7u32) | (v6 << 25u32);
+    v2 = v2 + v7 + m5; v13 = v13 ^ v2; v13 = (v13 >> 16u32) | (v13 << 16u32);
+    v8 = v8 + v13; v7 = v7 ^ v8; v7 = (v7 >> 12u32) | (v7 << 20u32);
+    v2 = v2 + v7 + m8; v13 = v13 ^ v2; v13 = (v13 >> 8u32) | (v13 << 24u32);
+    v8 = v8 + v13; v7 = v7 ^ v8; v7 = (v7 >> 7u32) | (v7 << 25u32);
+    v3 = v3 + v4 + m1; v14 = v14 ^ v3; v14 = (v14 >> 16u32) | (v14 << 16u32);
+    v9 = v9 + v14; v4 = v4 ^ v9; v4 = (v4 >> 12u32) | (v4 << 20u32);
+    v3 = v3 + v4 + m6; v14 = v14 ^ v3; v14 = (v14 >> 8u32) | (v14 << 24u32);
+    v9 = v9 + v14; v4 = v4 ^ v9; v4 = (v4 >> 7u32) | (v4 << 25u32);
+    // Round 4
+    v0 = v0 + v4 + m12; v12 = v12 ^ v0; v12 = (v12 >> 16u32) | (v12 << 16u32);
+    v8 = v8 + v12; v4 = v4 ^ v8; v4 = (v4 >> 12u32) | (v4 << 20u32);
+    v0 = v0 + v4 + m13; v12 = v12 ^ v0; v12 = (v12 >> 8u32) | (v12 << 24u32);
+    v8 = v8 + v12; v4 = v4 ^ v8; v4 = (v4 >> 7u32) | (v4 << 25u32);
+    v1 = v1 + v5 + m9; v13 = v13 ^ v1; v13 = (v13 >> 16u32) | (v13 << 16u32);
+    v9 = v9 + v13; v5 = v5 ^ v9; v5 = (v5 >> 12u32) | (v5 << 20u32);
+    v1 = v1 + v5 + m11; v13 = v13 ^ v1; v13 = (v13 >> 8u32) | (v13 << 24u32);
+    v9 = v9 + v13; v5 = v5 ^ v9; v5 = (v5 >> 7u32) | (v5 << 25u32);
+    v2 = v2 + v6 + m15; v14 = v14 ^ v2; v14 = (v14 >> 16u32) | (v14 << 16u32);
+    v10 = v10 + v14; v6 = v6 ^ v10; v6 = (v6 >> 12u32) | (v6 << 20u32);
+    v2 = v2 + v6 + m10; v14 = v14 ^ v2; v14 = (v14 >> 8u32) | (v14 << 24u32);
+    v10 = v10 + v14; v6 = v6 ^ v10; v6 = (v6 >> 7u32) | (v6 << 25u32);
+    v3 = v3 + v7 + m14; v15 = v15 ^ v3; v15 = (v15 >> 16u32) | (v15 << 16u32);
+    v11 = v11 + v15; v7 = v7 ^ v11; v7 = (v7 >> 12u32) | (v7 << 20u32);
+    v3 = v3 + v7 + m8; v15 = v15 ^ v3; v15 = (v15 >> 8u32) | (v15 << 24u32);
+    v11 = v11 + v15; v7 = v7 ^ v11; v7 = (v7 >> 7u32) | (v7 << 25u32);
+    v0 = v0 + v5 + m7; v15 = v15 ^ v0; v15 = (v15 >> 16u32) | (v15 << 16u32);
+    v10 = v10 + v15; v5 = v5 ^ v10; v5 = (v5 >> 12u32) | (v5 << 20u32);
+    v0 = v0 + v5 + m2; v15 = v15 ^ v0; v15 = (v15 >> 8u32) | (v15 << 24u32);
+    v10 = v10 + v15; v5 = v5 ^ v10; v5 = (v5 >> 7u32) | (v5 << 25u32);
+    v1 = v1 + v6 + m5; v12 = v12 ^ v1; v12 = (v12 >> 16u32) | (v12 << 16u32);
+    v11 = v11 + v12; v6 = v6 ^ v11; v6 = (v6 >> 12u32) | (v6 << 20u32);
+    v1 = v1 + v6 + m3; v12 = v12 ^ v1; v12 = (v12 >> 8u32) | (v12 << 24u32);
+    v11 = v11 + v12; v6 = v6 ^ v11; v6 = (v6 >> 7u32) | (v6 << 25u32);
+    v2 = v2 + v7 + m0; v13 = v13 ^ v2; v13 = (v13 >> 16u32) | (v13 << 16u32);
+    v8 = v8 + v13; v7 = v7 ^ v8; v7 = (v7 >> 12u32) | (v7 << 20u32);
+    v2 = v2 + v7 + m1; v13 = v13 ^ v2; v13 = (v13 >> 8u32) | (v13 << 24u32);
+    v8 = v8 + v13; v7 = v7 ^ v8; v7 = (v7 >> 7u32) | (v7 << 25u32);
+    v3 = v3 + v4 + m6; v14 = v14 ^ v3; v14 = (v14 >> 16u32) | (v14 << 16u32);
+    v9 = v9 + v14; v4 = v4 ^ v9; v4 = (v4 >> 12u32) | (v4 << 20u32);
+    v3 = v3 + v4 + m4; v14 = v14 ^ v3; v14 = (v14 >> 8u32) | (v14 << 24u32);
+    v9 = v9 + v14; v4 = v4 ^ v9; v4 = (v4 >> 7u32) | (v4 << 25u32);
+    // Round 5
+    v0 = v0 + v4 + m9; v12 = v12 ^ v0; v12 = (v12 >> 16u32) | (v12 << 16u32);
+    v8 = v8 + v12; v4 = v4 ^ v8; v4 = (v4 >> 12u32) | (v4 << 20u32);
+    v0 = v0 + v4 + m14; v12 = v12 ^ v0; v12 = (v12 >> 8u32) | (v12 << 24u32);
+    v8 = v8 + v12; v4 = v4 ^ v8; v4 = (v4 >> 7u32) | (v4 << 25u32);
+    v1 = v1 + v5 + m11; v13 = v13 ^ v1; v13 = (v13 >> 16u32) | (v13 << 16u32);
+    v9 = v9 + v13; v5 = v5 ^ v9; v5 = (v5 >> 12u32) | (v5 << 20u32);
+    v1 = v1 + v5 + m5; v13 = v13 ^ v1; v13 = (v13 >> 8u32) | (v13 << 24u32);
+    v9 = v9 + v13; v5 = v5 ^ v9; v5 = (v5 >> 7u32) | (v5 << 25u32);
+    v2 = v2 + v6 + m8; v14 = v14 ^ v2; v14 = (v14 >> 16u32) | (v14 << 16u32);
+    v10 = v10 + v14; v6 = v6 ^ v10; v6 = (v6 >> 12u32) | (v6 << 20u32);
+    v2 = v2 + v6 + m12; v14 = v14 ^ v2; v14 = (v14 >> 8u32) | (v14 << 24u32);
+    v10 = v10 + v14; v6 = v6 ^ v10; v6 = (v6 >> 7u32) | (v6 << 25u32);
+    v3 = v3 + v7 + m15; v15 = v15 ^ v3; v15 = (v15 >> 16u32) | (v15 << 16u32);
+    v11 = v11 + v15; v7 = v7 ^ v11; v7 = (v7 >> 12u32) | (v7 << 20u32);
+    v3 = v3 + v7 + m1; v15 = v15 ^ v3; v15 = (v15 >> 8u32) | (v15 << 24u32);
+    v11 = v11 + v15; v7 = v7 ^ v11; v7 = (v7 >> 7u32) | (v7 << 25u32);
+    v0 = v0 + v5 + m13; v15 = v15 ^ v0; v15 = (v15 >> 16u32) | (v15 << 16u32);
+    v10 = v10 + v15; v5 = v5 ^ v10; v5 = (v5 >> 12u32) | (v5 << 20u32);
+    v0 = v0 + v5 + m3; v15 = v15 ^ v0; v15 = (v15 >> 8u32) | (v15 << 24u32);
+    v10 = v10 + v15; v5 = v5 ^ v10; v5 = (v5 >> 7u32) | (v5 << 25u32);
+    v1 = v1 + v6 + m0; v12 = v12 ^ v1; v12 = (v12 >> 16u32) | (v12 << 16u32);
+    v11 = v11 + v12; v6 = v6 ^ v11; v6 = (v6 >> 12u32) | (v6 << 20u32);
+    v1 = v1 + v6 + m10; v12 = v12 ^ v1; v12 = (v12 >> 8u32) | (v12 << 24u32);
+    v11 = v11 + v12; v6 = v6 ^ v11; v6 = (v6 >> 7u32) | (v6 << 25u32);
+    v2 = v2 + v7 + m2; v13 = v13 ^ v2; v13 = (v13 >> 16u32) | (v13 << 16u32);
+    v8 = v8 + v13; v7 = v7 ^ v8; v7 = (v7 >> 12u32) | (v7 << 20u32);
+    v2 = v2 + v7 + m6; v13 = v13 ^ v2; v13 = (v13 >> 8u32) | (v13 << 24u32);
+    v8 = v8 + v13; v7 = v7 ^ v8; v7 = (v7 >> 7u32) | (v7 << 25u32);
+    v3 = v3 + v4 + m4; v14 = v14 ^ v3; v14 = (v14 >> 16u32) | (v14 << 16u32);
+    v9 = v9 + v14; v4 = v4 ^ v9; v4 = (v4 >> 12u32) | (v4 << 20u32);
+    v3 = v3 + v4 + m7; v14 = v14 ^ v3; v14 = (v14 >> 8u32) | (v14 << 24u32);
+    v9 = v9 + v14; v4 = v4 ^ v9; v4 = (v4 >> 7u32) | (v4 << 25u32);
+    // Round 6
+    v0 = v0 + v4 + m11; v12 = v12 ^ v0; v12 = (v12 >> 16u32) | (v12 << 16u32);
+    v8 = v8 + v12; v4 = v4 ^ v8; v4 = (v4 >> 12u32) | (v4 << 20u32);
+    v0 = v0 + v4 + m15; v12 = v12 ^ v0; v12 = (v12 >> 8u32) | (v12 << 24u32);
+    v8 = v8 + v12; v4 = v4 ^ v8; v4 = (v4 >> 7u32) | (v4 << 25u32);
+    v1 = v1 + v5 + m5; v13 = v13 ^ v1; v13 = (v13 >> 16u32) | (v13 << 16u32);
+    v9 = v9 + v13; v5 = v5 ^ v9; v5 = (v5 >> 12u32) | (v5 << 20u32);
+    v1 = v1 + v5 + m0; v13 = v13 ^ v1; v13 = (v13 >> 8u32) | (v13 << 24u32);
+    v9 = v9 + v13; v5 = v5 ^ v9; v5 = (v5 >> 7u32) | (v5 << 25u32);
+    v2 = v2 + v6 + m1; v14 = v14 ^ v2; v14 = (v14 >> 16u32) | (v14 << 16u32);
+    v10 = v10 + v14; v6 = v6 ^ v10; v6 = (v6 >> 12u32) | (v6 << 20u32);
+    v2 = v2 + v6 + m9; v14 = v14 ^ v2; v14 = (v14 >> 8u32) | (v14 << 24u32);
+    v10 = v10 + v14; v6 = v6 ^ v10; v6 = (v6 >> 7u32) | (v6 << 25u32);
+    v3 = v3 + v7 + m8; v15 = v15 ^ v3; v15 = (v15 >> 16u32) | (v15 << 16u32);
+    v11 = v11 + v15; v7 = v7 ^ v11; v7 = (v7 >> 12u32) | (v7 << 20u32);
+    v3 = v3 + v7 + m6; v15 = v15 ^ v3; v15 = (v15 >> 8u32) | (v15 << 24u32);
+    v11 = v11 + v15; v7 = v7 ^ v11; v7 = (v7 >> 7u32) | (v7 << 25u32);
+    v0 = v0 + v5 + m14; v15 = v15 ^ v0; v15 = (v15 >> 16u32) | (v15 << 16u32);
+    v10 = v10 + v15; v5 = v5 ^ v10; v5 = (v5 >> 12u32) | (v5 << 20u32);
+    v0 = v0 + v5 + m10; v15 = v15 ^ v0; v15 = (v15 >> 8u32) | (v15 << 24u32);
+    v10 = v10 + v15; v5 = v5 ^ v10; v5 = (v5 >> 7u32) | (v5 << 25u32);
+    v1 = v1 + v6 + m2; v12 = v12 ^ v1; v12 = (v12 >> 16u32) | (v12 << 16u32);
+    v11 = v11 + v12; v6 = v6 ^ v11; v6 = (v6 >> 12u32) | (v6 << 20u32);
+    v1 = v1 + v6 + m12; v12 = v12 ^ v1; v12 = (v12 >> 8u32) | (v12 << 24u32);
+    v11 = v11 + v12; v6 = v6 ^ v11; v6 = (v6 >> 7u32) | (v6 << 25u32);
+    v2 = v2 + v7 + m3; v13 = v13 ^ v2; v13 = (v13 >> 16u32) | (v13 << 16u32);
+    v8 = v8 + v13; v7 = v7 ^ v8; v7 = (v7 >> 12u32) | (v7 << 20u32);
+    v2 = v2 + v7 + m4; v13 = v13 ^ v2; v13 = (v13 >> 8u32) | (v13 << 24u32);
+    v8 = v8 + v13; v7 = v7 ^ v8; v7 = (v7 >> 7u32) | (v7 << 25u32);
+    v3 = v3 + v4 + m7; v14 = v14 ^ v3; v14 = (v14 >> 16u32) | (v14 << 16u32);
+    v9 = v9 + v14; v4 = v4 ^ v9; v4 = (v4 >> 12u32) | (v4 << 20u32);
+    v3 = v3 + v4 + m13; v14 = v14 ^ v3; v14 = (v14 >> 8u32) | (v14 << 24u32);
+    v9 = v9 + v14; v4 = v4 ^ v9; v4 = (v4 >> 7u32) | (v4 << 25u32);
+
+    unsafe {
+        raw_write::<U32>(out_cv, v0 ^ v8);
+        raw_write::<U32>(out_cv + 4usize, v1 ^ v9);
+        raw_write::<U32>(out_cv + 8usize, v2 ^ v10);
+        raw_write::<U32>(out_cv + 12usize, v3 ^ v11);
+        raw_write::<U32>(out_cv + 16usize, v4 ^ v12);
+        raw_write::<U32>(out_cv + 20usize, v5 ^ v13);
+        raw_write::<U32>(out_cv + 24usize, v6 ^ v14);
+        raw_write::<U32>(out_cv + 28usize, v7 ^ v15);
+    }
+}
+
+// Fast AVX2 8-way SIMD BLAKE3 chunk hasher reading directly from raw memory (1 mov per U32).
+#feature((target == "x86_64" || target == "x86_64-fp16") && !no_simd && profile != "kernel")
+local fn b3_hash8_raw(base_ptr: USize, counter: U64, out_cvs: USize) -> Unit {
+    var cv0: U32x8 = simd_splat::<U32x8>(B3_IV0);
+    var cv1: U32x8 = simd_splat::<U32x8>(B3_IV1);
+    var cv2: U32x8 = simd_splat::<U32x8>(B3_IV2);
+    var cv3: U32x8 = simd_splat::<U32x8>(B3_IV3);
+    var cv4: U32x8 = simd_splat::<U32x8>(B3_IV4);
+    var cv5: U32x8 = simd_splat::<U32x8>(B3_IV5);
+    var cv6: U32x8 = simd_splat::<U32x8>(B3_IV6);
+    var cv7: U32x8 = simd_splat::<U32x8>(B3_IV7);
+
+    let iv0: U32x8 = simd_splat::<U32x8>(B3_IV0);
+    let iv1: U32x8 = simd_splat::<U32x8>(B3_IV1);
+    let iv2: U32x8 = simd_splat::<U32x8>(B3_IV2);
+    let iv3: U32x8 = simd_splat::<U32x8>(B3_IV3);
+    let blen_v: U32x8 = simd_splat::<U32x8>(64u32);
+
+    var t_lo: U32x8 = simd_splat::<U32x8>(u32_low(counter));
+    t_lo = simd_replace(t_lo, 1, u32_low(counter + 1u64));
+    t_lo = simd_replace(t_lo, 2, u32_low(counter + 2u64));
+    t_lo = simd_replace(t_lo, 3, u32_low(counter + 3u64));
+    t_lo = simd_replace(t_lo, 4, u32_low(counter + 4u64));
+    t_lo = simd_replace(t_lo, 5, u32_low(counter + 5u64));
+    t_lo = simd_replace(t_lo, 6, u32_low(counter + 6u64));
+    t_lo = simd_replace(t_lo, 7, u32_low(counter + 7u64));
+
+    var t_hi: U32x8 = simd_splat::<U32x8>(u32_high(counter));
+    t_hi = simd_replace(t_hi, 1, u32_high(counter + 1u64));
+    t_hi = simd_replace(t_hi, 2, u32_high(counter + 2u64));
+    t_hi = simd_replace(t_hi, 3, u32_high(counter + 3u64));
+    t_hi = simd_replace(t_hi, 4, u32_high(counter + 4u64));
+    t_hi = simd_replace(t_hi, 5, u32_high(counter + 5u64));
+    t_hi = simd_replace(t_hi, 6, u32_high(counter + 6u64));
+    t_hi = simd_replace(t_hi, 7, u32_high(counter + 7u64));
+
+    var p0 = base_ptr;
+    var p1 = base_ptr + 1024usize;
+    var p2 = base_ptr + 2048usize;
+    var p3 = base_ptr + 3072usize;
+    var p4 = base_ptr + 4096usize;
+    var p5 = base_ptr + 5120usize;
+    var p6 = base_ptr + 6144usize;
+    var p7 = base_ptr + 7168usize;
+
+    var blk = 0u32;
+    while blk < 16u32 {
+        let m0: U32x8 = unsafe { simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_splat::<U32x8>(raw_read::<U32>(p0)), 1, raw_read::<U32>(p1)), 2, raw_read::<U32>(p2)), 3, raw_read::<U32>(p3)), 4, raw_read::<U32>(p4)), 5, raw_read::<U32>(p5)), 6, raw_read::<U32>(p6)), 7, raw_read::<U32>(p7)) };
+        let m1: U32x8 = unsafe { simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_splat::<U32x8>(raw_read::<U32>(p0 + 4usize)), 1, raw_read::<U32>(p1 + 4usize)), 2, raw_read::<U32>(p2 + 4usize)), 3, raw_read::<U32>(p3 + 4usize)), 4, raw_read::<U32>(p4 + 4usize)), 5, raw_read::<U32>(p5 + 4usize)), 6, raw_read::<U32>(p6 + 4usize)), 7, raw_read::<U32>(p7 + 4usize)) };
+        let m2: U32x8 = unsafe { simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_splat::<U32x8>(raw_read::<U32>(p0 + 8usize)), 1, raw_read::<U32>(p1 + 8usize)), 2, raw_read::<U32>(p2 + 8usize)), 3, raw_read::<U32>(p3 + 8usize)), 4, raw_read::<U32>(p4 + 8usize)), 5, raw_read::<U32>(p5 + 8usize)), 6, raw_read::<U32>(p6 + 8usize)), 7, raw_read::<U32>(p7 + 8usize)) };
+        let m3: U32x8 = unsafe { simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_splat::<U32x8>(raw_read::<U32>(p0 + 12usize)), 1, raw_read::<U32>(p1 + 12usize)), 2, raw_read::<U32>(p2 + 12usize)), 3, raw_read::<U32>(p3 + 12usize)), 4, raw_read::<U32>(p4 + 12usize)), 5, raw_read::<U32>(p5 + 12usize)), 6, raw_read::<U32>(p6 + 12usize)), 7, raw_read::<U32>(p7 + 12usize)) };
+        let m4: U32x8 = unsafe { simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_splat::<U32x8>(raw_read::<U32>(p0 + 16usize)), 1, raw_read::<U32>(p1 + 16usize)), 2, raw_read::<U32>(p2 + 16usize)), 3, raw_read::<U32>(p3 + 16usize)), 4, raw_read::<U32>(p4 + 16usize)), 5, raw_read::<U32>(p5 + 16usize)), 6, raw_read::<U32>(p6 + 16usize)), 7, raw_read::<U32>(p7 + 16usize)) };
+        let m5: U32x8 = unsafe { simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_splat::<U32x8>(raw_read::<U32>(p0 + 20usize)), 1, raw_read::<U32>(p1 + 20usize)), 2, raw_read::<U32>(p2 + 20usize)), 3, raw_read::<U32>(p3 + 20usize)), 4, raw_read::<U32>(p4 + 20usize)), 5, raw_read::<U32>(p5 + 20usize)), 6, raw_read::<U32>(p6 + 20usize)), 7, raw_read::<U32>(p7 + 20usize)) };
+        let m6: U32x8 = unsafe { simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_splat::<U32x8>(raw_read::<U32>(p0 + 24usize)), 1, raw_read::<U32>(p1 + 24usize)), 2, raw_read::<U32>(p2 + 24usize)), 3, raw_read::<U32>(p3 + 24usize)), 4, raw_read::<U32>(p4 + 24usize)), 5, raw_read::<U32>(p5 + 24usize)), 6, raw_read::<U32>(p6 + 24usize)), 7, raw_read::<U32>(p7 + 24usize)) };
+        let m7: U32x8 = unsafe { simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_splat::<U32x8>(raw_read::<U32>(p0 + 28usize)), 1, raw_read::<U32>(p1 + 28usize)), 2, raw_read::<U32>(p2 + 28usize)), 3, raw_read::<U32>(p3 + 28usize)), 4, raw_read::<U32>(p4 + 28usize)), 5, raw_read::<U32>(p5 + 28usize)), 6, raw_read::<U32>(p6 + 28usize)), 7, raw_read::<U32>(p7 + 28usize)) };
+        let m8: U32x8 = unsafe { simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_splat::<U32x8>(raw_read::<U32>(p0 + 32usize)), 1, raw_read::<U32>(p1 + 32usize)), 2, raw_read::<U32>(p2 + 32usize)), 3, raw_read::<U32>(p3 + 32usize)), 4, raw_read::<U32>(p4 + 32usize)), 5, raw_read::<U32>(p5 + 32usize)), 6, raw_read::<U32>(p6 + 32usize)), 7, raw_read::<U32>(p7 + 32usize)) };
+        let m9: U32x8 = unsafe { simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_splat::<U32x8>(raw_read::<U32>(p0 + 36usize)), 1, raw_read::<U32>(p1 + 36usize)), 2, raw_read::<U32>(p2 + 36usize)), 3, raw_read::<U32>(p3 + 36usize)), 4, raw_read::<U32>(p4 + 36usize)), 5, raw_read::<U32>(p5 + 36usize)), 6, raw_read::<U32>(p6 + 36usize)), 7, raw_read::<U32>(p7 + 36usize)) };
+        let m10: U32x8 = unsafe { simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_splat::<U32x8>(raw_read::<U32>(p0 + 40usize)), 1, raw_read::<U32>(p1 + 40usize)), 2, raw_read::<U32>(p2 + 40usize)), 3, raw_read::<U32>(p3 + 40usize)), 4, raw_read::<U32>(p4 + 40usize)), 5, raw_read::<U32>(p5 + 40usize)), 6, raw_read::<U32>(p6 + 40usize)), 7, raw_read::<U32>(p7 + 40usize)) };
+        let m11: U32x8 = unsafe { simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_splat::<U32x8>(raw_read::<U32>(p0 + 44usize)), 1, raw_read::<U32>(p1 + 44usize)), 2, raw_read::<U32>(p2 + 44usize)), 3, raw_read::<U32>(p3 + 44usize)), 4, raw_read::<U32>(p4 + 44usize)), 5, raw_read::<U32>(p5 + 44usize)), 6, raw_read::<U32>(p6 + 44usize)), 7, raw_read::<U32>(p7 + 44usize)) };
+        let m12: U32x8 = unsafe { simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_splat::<U32x8>(raw_read::<U32>(p0 + 48usize)), 1, raw_read::<U32>(p1 + 48usize)), 2, raw_read::<U32>(p2 + 48usize)), 3, raw_read::<U32>(p3 + 48usize)), 4, raw_read::<U32>(p4 + 48usize)), 5, raw_read::<U32>(p5 + 48usize)), 6, raw_read::<U32>(p6 + 48usize)), 7, raw_read::<U32>(p7 + 48usize)) };
+        let m13: U32x8 = unsafe { simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_splat::<U32x8>(raw_read::<U32>(p0 + 52usize)), 1, raw_read::<U32>(p1 + 52usize)), 2, raw_read::<U32>(p2 + 52usize)), 3, raw_read::<U32>(p3 + 52usize)), 4, raw_read::<U32>(p4 + 52usize)), 5, raw_read::<U32>(p5 + 52usize)), 6, raw_read::<U32>(p6 + 52usize)), 7, raw_read::<U32>(p7 + 52usize)) };
+        let m14: U32x8 = unsafe { simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_splat::<U32x8>(raw_read::<U32>(p0 + 56usize)), 1, raw_read::<U32>(p1 + 56usize)), 2, raw_read::<U32>(p2 + 56usize)), 3, raw_read::<U32>(p3 + 56usize)), 4, raw_read::<U32>(p4 + 56usize)), 5, raw_read::<U32>(p5 + 56usize)), 6, raw_read::<U32>(p6 + 56usize)), 7, raw_read::<U32>(p7 + 56usize)) };
+        let m15: U32x8 = unsafe { simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_replace(simd_splat::<U32x8>(raw_read::<U32>(p0 + 60usize)), 1, raw_read::<U32>(p1 + 60usize)), 2, raw_read::<U32>(p2 + 60usize)), 3, raw_read::<U32>(p3 + 60usize)), 4, raw_read::<U32>(p4 + 60usize)), 5, raw_read::<U32>(p5 + 60usize)), 6, raw_read::<U32>(p6 + 60usize)), 7, raw_read::<U32>(p7 + 60usize)) };
+
+        var fl = 0u32;
+        if blk == 0u32 { fl = B3_CHUNK_START; }
+        if blk == 15u32 { fl = B3_CHUNK_END; }
+
+        var v0 = cv0; var v1 = cv1; var v2 = cv2; var v3 = cv3;
+        var v4 = cv4; var v5 = cv5; var v6 = cv6; var v7 = cv7;
+        var v8 = iv0; var v9 = iv1; var v10 = iv2; var v11 = iv3;
+        var v12 = t_lo; var v13 = t_hi; var v14 = blen_v;
+        var v15: U32x8 = simd_splat::<U32x8>(fl);
+
+        // Round 0
+        v0 = simd_add(simd_add(v0, v4), m0); v12 = simd_rotl(simd_xor(v12, v0), 16);
+        v8 = simd_add(v8, v12); v4 = simd_xor(v4, v8); v4 = simd_or(simd_shr(v4, 12), simd_shl(v4, 20));
+        v0 = simd_add(simd_add(v0, v4), m1); v12 = simd_rotl(simd_xor(v12, v0), 24);
+        v8 = simd_add(v8, v12); v4 = simd_xor(v4, v8); v4 = simd_or(simd_shr(v4, 7), simd_shl(v4, 25));
+        v1 = simd_add(simd_add(v1, v5), m2); v13 = simd_rotl(simd_xor(v13, v1), 16);
+        v9 = simd_add(v9, v13); v5 = simd_xor(v5, v9); v5 = simd_or(simd_shr(v5, 12), simd_shl(v5, 20));
+        v1 = simd_add(simd_add(v1, v5), m3); v13 = simd_rotl(simd_xor(v13, v1), 24);
+        v9 = simd_add(v9, v13); v5 = simd_xor(v5, v9); v5 = simd_or(simd_shr(v5, 7), simd_shl(v5, 25));
+        v2 = simd_add(simd_add(v2, v6), m4); v14 = simd_rotl(simd_xor(v14, v2), 16);
+        v10 = simd_add(v10, v14); v6 = simd_xor(v6, v10); v6 = simd_or(simd_shr(v6, 12), simd_shl(v6, 20));
+        v2 = simd_add(simd_add(v2, v6), m5); v14 = simd_rotl(simd_xor(v14, v2), 24);
+        v10 = simd_add(v10, v14); v6 = simd_xor(v6, v10); v6 = simd_or(simd_shr(v6, 7), simd_shl(v6, 25));
+        v3 = simd_add(simd_add(v3, v7), m6); v15 = simd_rotl(simd_xor(v15, v3), 16);
+        v11 = simd_add(v11, v15); v7 = simd_xor(v7, v11); v7 = simd_or(simd_shr(v7, 12), simd_shl(v7, 20));
+        v3 = simd_add(simd_add(v3, v7), m7); v15 = simd_rotl(simd_xor(v15, v3), 24);
+        v11 = simd_add(v11, v15); v7 = simd_xor(v7, v11); v7 = simd_or(simd_shr(v7, 7), simd_shl(v7, 25));
+        v0 = simd_add(simd_add(v0, v5), m8); v15 = simd_rotl(simd_xor(v15, v0), 16);
+        v10 = simd_add(v10, v15); v5 = simd_xor(v5, v10); v5 = simd_or(simd_shr(v5, 12), simd_shl(v5, 20));
+        v0 = simd_add(simd_add(v0, v5), m9); v15 = simd_rotl(simd_xor(v15, v0), 24);
+        v10 = simd_add(v10, v15); v5 = simd_xor(v5, v10); v5 = simd_or(simd_shr(v5, 7), simd_shl(v5, 25));
+        v1 = simd_add(simd_add(v1, v6), m10); v12 = simd_rotl(simd_xor(v12, v1), 16);
+        v11 = simd_add(v11, v12); v6 = simd_xor(v6, v11); v6 = simd_or(simd_shr(v6, 12), simd_shl(v6, 20));
+        v1 = simd_add(simd_add(v1, v6), m11); v12 = simd_rotl(simd_xor(v12, v1), 24);
+        v11 = simd_add(v11, v12); v6 = simd_xor(v6, v11); v6 = simd_or(simd_shr(v6, 7), simd_shl(v6, 25));
+        v2 = simd_add(simd_add(v2, v7), m12); v13 = simd_rotl(simd_xor(v13, v2), 16);
+        v8 = simd_add(v8, v13); v7 = simd_xor(v7, v8); v7 = simd_or(simd_shr(v7, 12), simd_shl(v7, 20));
+        v2 = simd_add(simd_add(v2, v7), m13); v13 = simd_rotl(simd_xor(v13, v2), 24);
+        v8 = simd_add(v8, v13); v7 = simd_xor(v7, v8); v7 = simd_or(simd_shr(v7, 7), simd_shl(v7, 25));
+        v3 = simd_add(simd_add(v3, v4), m14); v14 = simd_rotl(simd_xor(v14, v3), 16);
+        v9 = simd_add(v9, v14); v4 = simd_xor(v4, v9); v4 = simd_or(simd_shr(v4, 12), simd_shl(v4, 20));
+        v3 = simd_add(simd_add(v3, v4), m15); v14 = simd_rotl(simd_xor(v14, v3), 24);
+        v9 = simd_add(v9, v14); v4 = simd_xor(v4, v9); v4 = simd_or(simd_shr(v4, 7), simd_shl(v4, 25));
+        // Round 1
+        v0 = simd_add(simd_add(v0, v4), m2); v12 = simd_rotl(simd_xor(v12, v0), 16);
+        v8 = simd_add(v8, v12); v4 = simd_xor(v4, v8); v4 = simd_or(simd_shr(v4, 12), simd_shl(v4, 20));
+        v0 = simd_add(simd_add(v0, v4), m6); v12 = simd_rotl(simd_xor(v12, v0), 24);
+        v8 = simd_add(v8, v12); v4 = simd_xor(v4, v8); v4 = simd_or(simd_shr(v4, 7), simd_shl(v4, 25));
+        v1 = simd_add(simd_add(v1, v5), m3); v13 = simd_rotl(simd_xor(v13, v1), 16);
+        v9 = simd_add(v9, v13); v5 = simd_xor(v5, v9); v5 = simd_or(simd_shr(v5, 12), simd_shl(v5, 20));
+        v1 = simd_add(simd_add(v1, v5), m10); v13 = simd_rotl(simd_xor(v13, v1), 24);
+        v9 = simd_add(v9, v13); v5 = simd_xor(v5, v9); v5 = simd_or(simd_shr(v5, 7), simd_shl(v5, 25));
+        v2 = simd_add(simd_add(v2, v6), m7); v14 = simd_rotl(simd_xor(v14, v2), 16);
+        v10 = simd_add(v10, v14); v6 = simd_xor(v6, v10); v6 = simd_or(simd_shr(v6, 12), simd_shl(v6, 20));
+        v2 = simd_add(simd_add(v2, v6), m0); v14 = simd_rotl(simd_xor(v14, v2), 24);
+        v10 = simd_add(v10, v14); v6 = simd_xor(v6, v10); v6 = simd_or(simd_shr(v6, 7), simd_shl(v6, 25));
+        v3 = simd_add(simd_add(v3, v7), m4); v15 = simd_rotl(simd_xor(v15, v3), 16);
+        v11 = simd_add(v11, v15); v7 = simd_xor(v7, v11); v7 = simd_or(simd_shr(v7, 12), simd_shl(v7, 20));
+        v3 = simd_add(simd_add(v3, v7), m13); v15 = simd_rotl(simd_xor(v15, v3), 24);
+        v11 = simd_add(v11, v15); v7 = simd_xor(v7, v11); v7 = simd_or(simd_shr(v7, 7), simd_shl(v7, 25));
+        v0 = simd_add(simd_add(v0, v5), m1); v15 = simd_rotl(simd_xor(v15, v0), 16);
+        v10 = simd_add(v10, v15); v5 = simd_xor(v5, v10); v5 = simd_or(simd_shr(v5, 12), simd_shl(v5, 20));
+        v0 = simd_add(simd_add(v0, v5), m11); v15 = simd_rotl(simd_xor(v15, v0), 24);
+        v10 = simd_add(v10, v15); v5 = simd_xor(v5, v10); v5 = simd_or(simd_shr(v5, 7), simd_shl(v5, 25));
+        v1 = simd_add(simd_add(v1, v6), m12); v12 = simd_rotl(simd_xor(v12, v1), 16);
+        v11 = simd_add(v11, v12); v6 = simd_xor(v6, v11); v6 = simd_or(simd_shr(v6, 12), simd_shl(v6, 20));
+        v1 = simd_add(simd_add(v1, v6), m5); v12 = simd_rotl(simd_xor(v12, v1), 24);
+        v11 = simd_add(v11, v12); v6 = simd_xor(v6, v11); v6 = simd_or(simd_shr(v6, 7), simd_shl(v6, 25));
+        v2 = simd_add(simd_add(v2, v7), m9); v13 = simd_rotl(simd_xor(v13, v2), 16);
+        v8 = simd_add(v8, v13); v7 = simd_xor(v7, v8); v7 = simd_or(simd_shr(v7, 12), simd_shl(v7, 20));
+        v2 = simd_add(simd_add(v2, v7), m14); v13 = simd_rotl(simd_xor(v13, v2), 24);
+        v8 = simd_add(v8, v13); v7 = simd_xor(v7, v8); v7 = simd_or(simd_shr(v7, 7), simd_shl(v7, 25));
+        v3 = simd_add(simd_add(v3, v4), m15); v14 = simd_rotl(simd_xor(v14, v3), 16);
+        v9 = simd_add(v9, v14); v4 = simd_xor(v4, v9); v4 = simd_or(simd_shr(v4, 12), simd_shl(v4, 20));
+        v3 = simd_add(simd_add(v3, v4), m8); v14 = simd_rotl(simd_xor(v14, v3), 24);
+        v9 = simd_add(v9, v14); v4 = simd_xor(v4, v9); v4 = simd_or(simd_shr(v4, 7), simd_shl(v4, 25));
+        // Round 2
+        v0 = simd_add(simd_add(v0, v4), m3); v12 = simd_rotl(simd_xor(v12, v0), 16);
+        v8 = simd_add(v8, v12); v4 = simd_xor(v4, v8); v4 = simd_or(simd_shr(v4, 12), simd_shl(v4, 20));
+        v0 = simd_add(simd_add(v0, v4), m4); v12 = simd_rotl(simd_xor(v12, v0), 24);
+        v8 = simd_add(v8, v12); v4 = simd_xor(v4, v8); v4 = simd_or(simd_shr(v4, 7), simd_shl(v4, 25));
+        v1 = simd_add(simd_add(v1, v5), m10); v13 = simd_rotl(simd_xor(v13, v1), 16);
+        v9 = simd_add(v9, v13); v5 = simd_xor(v5, v9); v5 = simd_or(simd_shr(v5, 12), simd_shl(v5, 20));
+        v1 = simd_add(simd_add(v1, v5), m12); v13 = simd_rotl(simd_xor(v13, v1), 24);
+        v9 = simd_add(v9, v13); v5 = simd_xor(v5, v9); v5 = simd_or(simd_shr(v5, 7), simd_shl(v5, 25));
+        v2 = simd_add(simd_add(v2, v6), m13); v14 = simd_rotl(simd_xor(v14, v2), 16);
+        v10 = simd_add(v10, v14); v6 = simd_xor(v6, v10); v6 = simd_or(simd_shr(v6, 12), simd_shl(v6, 20));
+        v2 = simd_add(simd_add(v2, v6), m2); v14 = simd_rotl(simd_xor(v14, v2), 24);
+        v10 = simd_add(v10, v14); v6 = simd_xor(v6, v10); v6 = simd_or(simd_shr(v6, 7), simd_shl(v6, 25));
+        v3 = simd_add(simd_add(v3, v7), m7); v15 = simd_rotl(simd_xor(v15, v3), 16);
+        v11 = simd_add(v11, v15); v7 = simd_xor(v7, v11); v7 = simd_or(simd_shr(v7, 12), simd_shl(v7, 20));
+        v3 = simd_add(simd_add(v3, v7), m14); v15 = simd_rotl(simd_xor(v15, v3), 24);
+        v11 = simd_add(v11, v15); v7 = simd_xor(v7, v11); v7 = simd_or(simd_shr(v7, 7), simd_shl(v7, 25));
+        v0 = simd_add(simd_add(v0, v5), m6); v15 = simd_rotl(simd_xor(v15, v0), 16);
+        v10 = simd_add(v10, v15); v5 = simd_xor(v5, v10); v5 = simd_or(simd_shr(v5, 12), simd_shl(v5, 20));
+        v0 = simd_add(simd_add(v0, v5), m5); v15 = simd_rotl(simd_xor(v15, v0), 24);
+        v10 = simd_add(v10, v15); v5 = simd_xor(v5, v10); v5 = simd_or(simd_shr(v5, 7), simd_shl(v5, 25));
+        v1 = simd_add(simd_add(v1, v6), m9); v12 = simd_rotl(simd_xor(v12, v1), 16);
+        v11 = simd_add(v11, v12); v6 = simd_xor(v6, v11); v6 = simd_or(simd_shr(v6, 12), simd_shl(v6, 20));
+        v1 = simd_add(simd_add(v1, v6), m0); v12 = simd_rotl(simd_xor(v12, v1), 24);
+        v11 = simd_add(v11, v12); v6 = simd_xor(v6, v11); v6 = simd_or(simd_shr(v6, 7), simd_shl(v6, 25));
+        v2 = simd_add(simd_add(v2, v7), m11); v13 = simd_rotl(simd_xor(v13, v2), 16);
+        v8 = simd_add(v8, v13); v7 = simd_xor(v7, v8); v7 = simd_or(simd_shr(v7, 12), simd_shl(v7, 20));
+        v2 = simd_add(simd_add(v2, v7), m15); v13 = simd_rotl(simd_xor(v13, v2), 24);
+        v8 = simd_add(v8, v13); v7 = simd_xor(v7, v8); v7 = simd_or(simd_shr(v7, 7), simd_shl(v7, 25));
+        v3 = simd_add(simd_add(v3, v4), m8); v14 = simd_rotl(simd_xor(v14, v3), 16);
+        v9 = simd_add(v9, v14); v4 = simd_xor(v4, v9); v4 = simd_or(simd_shr(v4, 12), simd_shl(v4, 20));
+        v3 = simd_add(simd_add(v3, v4), m1); v14 = simd_rotl(simd_xor(v14, v3), 24);
+        v9 = simd_add(v9, v14); v4 = simd_xor(v4, v9); v4 = simd_or(simd_shr(v4, 7), simd_shl(v4, 25));
+        // Round 3
+        v0 = simd_add(simd_add(v0, v4), m10); v12 = simd_rotl(simd_xor(v12, v0), 16);
+        v8 = simd_add(v8, v12); v4 = simd_xor(v4, v8); v4 = simd_or(simd_shr(v4, 12), simd_shl(v4, 20));
+        v0 = simd_add(simd_add(v0, v4), m7); v12 = simd_rotl(simd_xor(v12, v0), 24);
+        v8 = simd_add(v8, v12); v4 = simd_xor(v4, v8); v4 = simd_or(simd_shr(v4, 7), simd_shl(v4, 25));
+        v1 = simd_add(simd_add(v1, v5), m12); v13 = simd_rotl(simd_xor(v13, v1), 16);
+        v9 = simd_add(v9, v13); v5 = simd_xor(v5, v9); v5 = simd_or(simd_shr(v5, 12), simd_shl(v5, 20));
+        v1 = simd_add(simd_add(v1, v5), m9); v13 = simd_rotl(simd_xor(v13, v1), 24);
+        v9 = simd_add(v9, v13); v5 = simd_xor(v5, v9); v5 = simd_or(simd_shr(v5, 7), simd_shl(v5, 25));
+        v2 = simd_add(simd_add(v2, v6), m14); v14 = simd_rotl(simd_xor(v14, v2), 16);
+        v10 = simd_add(v10, v14); v6 = simd_xor(v6, v10); v6 = simd_or(simd_shr(v6, 12), simd_shl(v6, 20));
+        v2 = simd_add(simd_add(v2, v6), m3); v14 = simd_rotl(simd_xor(v14, v2), 24);
+        v10 = simd_add(v10, v14); v6 = simd_xor(v6, v10); v6 = simd_or(simd_shr(v6, 7), simd_shl(v6, 25));
+        v3 = simd_add(simd_add(v3, v7), m13); v15 = simd_rotl(simd_xor(v15, v3), 16);
+        v11 = simd_add(v11, v15); v7 = simd_xor(v7, v11); v7 = simd_or(simd_shr(v7, 12), simd_shl(v7, 20));
+        v3 = simd_add(simd_add(v3, v7), m15); v15 = simd_rotl(simd_xor(v15, v3), 24);
+        v11 = simd_add(v11, v15); v7 = simd_xor(v7, v11); v7 = simd_or(simd_shr(v7, 7), simd_shl(v7, 25));
+        v0 = simd_add(simd_add(v0, v5), m4); v15 = simd_rotl(simd_xor(v15, v0), 16);
+        v10 = simd_add(v10, v15); v5 = simd_xor(v5, v10); v5 = simd_or(simd_shr(v5, 12), simd_shl(v5, 20));
+        v0 = simd_add(simd_add(v0, v5), m0); v15 = simd_rotl(simd_xor(v15, v0), 24);
+        v10 = simd_add(v10, v15); v5 = simd_xor(v5, v10); v5 = simd_or(simd_shr(v5, 7), simd_shl(v5, 25));
+        v1 = simd_add(simd_add(v1, v6), m11); v12 = simd_rotl(simd_xor(v12, v1), 16);
+        v11 = simd_add(v11, v12); v6 = simd_xor(v6, v11); v6 = simd_or(simd_shr(v6, 12), simd_shl(v6, 20));
+        v1 = simd_add(simd_add(v1, v6), m2); v12 = simd_rotl(simd_xor(v12, v1), 24);
+        v11 = simd_add(v11, v12); v6 = simd_xor(v6, v11); v6 = simd_or(simd_shr(v6, 7), simd_shl(v6, 25));
+        v2 = simd_add(simd_add(v2, v7), m5); v13 = simd_rotl(simd_xor(v13, v2), 16);
+        v8 = simd_add(v8, v13); v7 = simd_xor(v7, v8); v7 = simd_or(simd_shr(v7, 12), simd_shl(v7, 20));
+        v2 = simd_add(simd_add(v2, v7), m8); v13 = simd_rotl(simd_xor(v13, v2), 24);
+        v8 = simd_add(v8, v13); v7 = simd_xor(v7, v8); v7 = simd_or(simd_shr(v7, 7), simd_shl(v7, 25));
+        v3 = simd_add(simd_add(v3, v4), m1); v14 = simd_rotl(simd_xor(v14, v3), 16);
+        v9 = simd_add(v9, v14); v4 = simd_xor(v4, v9); v4 = simd_or(simd_shr(v4, 12), simd_shl(v4, 20));
+        v3 = simd_add(simd_add(v3, v4), m6); v14 = simd_rotl(simd_xor(v14, v3), 24);
+        v9 = simd_add(v9, v14); v4 = simd_xor(v4, v9); v4 = simd_or(simd_shr(v4, 7), simd_shl(v4, 25));
+        // Round 4
+        v0 = simd_add(simd_add(v0, v4), m12); v12 = simd_rotl(simd_xor(v12, v0), 16);
+        v8 = simd_add(v8, v12); v4 = simd_xor(v4, v8); v4 = simd_or(simd_shr(v4, 12), simd_shl(v4, 20));
+        v0 = simd_add(simd_add(v0, v4), m13); v12 = simd_rotl(simd_xor(v12, v0), 24);
+        v8 = simd_add(v8, v12); v4 = simd_xor(v4, v8); v4 = simd_or(simd_shr(v4, 7), simd_shl(v4, 25));
+        v1 = simd_add(simd_add(v1, v5), m9); v13 = simd_rotl(simd_xor(v13, v1), 16);
+        v9 = simd_add(v9, v13); v5 = simd_xor(v5, v9); v5 = simd_or(simd_shr(v5, 12), simd_shl(v5, 20));
+        v1 = simd_add(simd_add(v1, v5), m11); v13 = simd_rotl(simd_xor(v13, v1), 24);
+        v9 = simd_add(v9, v13); v5 = simd_xor(v5, v9); v5 = simd_or(simd_shr(v5, 7), simd_shl(v5, 25));
+        v2 = simd_add(simd_add(v2, v6), m15); v14 = simd_rotl(simd_xor(v14, v2), 16);
+        v10 = simd_add(v10, v14); v6 = simd_xor(v6, v10); v6 = simd_or(simd_shr(v6, 12), simd_shl(v6, 20));
+        v2 = simd_add(simd_add(v2, v6), m10); v14 = simd_rotl(simd_xor(v14, v2), 24);
+        v10 = simd_add(v10, v14); v6 = simd_xor(v6, v10); v6 = simd_or(simd_shr(v6, 7), simd_shl(v6, 25));
+        v3 = simd_add(simd_add(v3, v7), m14); v15 = simd_rotl(simd_xor(v15, v3), 16);
+        v11 = simd_add(v11, v15); v7 = simd_xor(v7, v11); v7 = simd_or(simd_shr(v7, 12), simd_shl(v7, 20));
+        v3 = simd_add(simd_add(v3, v7), m8); v15 = simd_rotl(simd_xor(v15, v3), 24);
+        v11 = simd_add(v11, v15); v7 = simd_xor(v7, v11); v7 = simd_or(simd_shr(v7, 7), simd_shl(v7, 25));
+        v0 = simd_add(simd_add(v0, v5), m7); v15 = simd_rotl(simd_xor(v15, v0), 16);
+        v10 = simd_add(v10, v15); v5 = simd_xor(v5, v10); v5 = simd_or(simd_shr(v5, 12), simd_shl(v5, 20));
+        v0 = simd_add(simd_add(v0, v5), m2); v15 = simd_rotl(simd_xor(v15, v0), 24);
+        v10 = simd_add(v10, v15); v5 = simd_xor(v5, v10); v5 = simd_or(simd_shr(v5, 7), simd_shl(v5, 25));
+        v1 = simd_add(simd_add(v1, v6), m5); v12 = simd_rotl(simd_xor(v12, v1), 16);
+        v11 = simd_add(v11, v12); v6 = simd_xor(v6, v11); v6 = simd_or(simd_shr(v6, 12), simd_shl(v6, 20));
+        v1 = simd_add(simd_add(v1, v6), m3); v12 = simd_rotl(simd_xor(v12, v1), 24);
+        v11 = simd_add(v11, v12); v6 = simd_xor(v6, v11); v6 = simd_or(simd_shr(v6, 7), simd_shl(v6, 25));
+        v2 = simd_add(simd_add(v2, v7), m0); v13 = simd_rotl(simd_xor(v13, v2), 16);
+        v8 = simd_add(v8, v13); v7 = simd_xor(v7, v8); v7 = simd_or(simd_shr(v7, 12), simd_shl(v7, 20));
+        v2 = simd_add(simd_add(v2, v7), m1); v13 = simd_rotl(simd_xor(v13, v2), 24);
+        v8 = simd_add(v8, v13); v7 = simd_xor(v7, v8); v7 = simd_or(simd_shr(v7, 7), simd_shl(v7, 25));
+        v3 = simd_add(simd_add(v3, v4), m6); v14 = simd_rotl(simd_xor(v14, v3), 16);
+        v9 = simd_add(v9, v14); v4 = simd_xor(v4, v9); v4 = simd_or(simd_shr(v4, 12), simd_shl(v4, 20));
+        v3 = simd_add(simd_add(v3, v4), m4); v14 = simd_rotl(simd_xor(v14, v3), 24);
+        v9 = simd_add(v9, v14); v4 = simd_xor(v4, v9); v4 = simd_or(simd_shr(v4, 7), simd_shl(v4, 25));
+        // Round 5
+        v0 = simd_add(simd_add(v0, v4), m9); v12 = simd_rotl(simd_xor(v12, v0), 16);
+        v8 = simd_add(v8, v12); v4 = simd_xor(v4, v8); v4 = simd_or(simd_shr(v4, 12), simd_shl(v4, 20));
+        v0 = simd_add(simd_add(v0, v4), m14); v12 = simd_rotl(simd_xor(v12, v0), 24);
+        v8 = simd_add(v8, v12); v4 = simd_xor(v4, v8); v4 = simd_or(simd_shr(v4, 7), simd_shl(v4, 25));
+        v1 = simd_add(simd_add(v1, v5), m11); v13 = simd_rotl(simd_xor(v13, v1), 16);
+        v9 = simd_add(v9, v13); v5 = simd_xor(v5, v9); v5 = simd_or(simd_shr(v5, 12), simd_shl(v5, 20));
+        v1 = simd_add(simd_add(v1, v5), m5); v13 = simd_rotl(simd_xor(v13, v1), 24);
+        v9 = simd_add(v9, v13); v5 = simd_xor(v5, v9); v5 = simd_or(simd_shr(v5, 7), simd_shl(v5, 25));
+        v2 = simd_add(simd_add(v2, v6), m8); v14 = simd_rotl(simd_xor(v14, v2), 16);
+        v10 = simd_add(v10, v14); v6 = simd_xor(v6, v10); v6 = simd_or(simd_shr(v6, 12), simd_shl(v6, 20));
+        v2 = simd_add(simd_add(v2, v6), m12); v14 = simd_rotl(simd_xor(v14, v2), 24);
+        v10 = simd_add(v10, v14); v6 = simd_xor(v6, v10); v6 = simd_or(simd_shr(v6, 7), simd_shl(v6, 25));
+        v3 = simd_add(simd_add(v3, v7), m15); v15 = simd_rotl(simd_xor(v15, v3), 16);
+        v11 = simd_add(v11, v15); v7 = simd_xor(v7, v11); v7 = simd_or(simd_shr(v7, 12), simd_shl(v7, 20));
+        v3 = simd_add(simd_add(v3, v7), m1); v15 = simd_rotl(simd_xor(v15, v3), 24);
+        v11 = simd_add(v11, v15); v7 = simd_xor(v7, v11); v7 = simd_or(simd_shr(v7, 7), simd_shl(v7, 25));
+        v0 = simd_add(simd_add(v0, v5), m13); v15 = simd_rotl(simd_xor(v15, v0), 16);
+        v10 = simd_add(v10, v15); v5 = simd_xor(v5, v10); v5 = simd_or(simd_shr(v5, 12), simd_shl(v5, 20));
+        v0 = simd_add(simd_add(v0, v5), m3); v15 = simd_rotl(simd_xor(v15, v0), 24);
+        v10 = simd_add(v10, v15); v5 = simd_xor(v5, v10); v5 = simd_or(simd_shr(v5, 7), simd_shl(v5, 25));
+        v1 = simd_add(simd_add(v1, v6), m0); v12 = simd_rotl(simd_xor(v12, v1), 16);
+        v11 = simd_add(v11, v12); v6 = simd_xor(v6, v11); v6 = simd_or(simd_shr(v6, 12), simd_shl(v6, 20));
+        v1 = simd_add(simd_add(v1, v6), m10); v12 = simd_rotl(simd_xor(v12, v1), 24);
+        v11 = simd_add(v11, v12); v6 = simd_xor(v6, v11); v6 = simd_or(simd_shr(v6, 7), simd_shl(v6, 25));
+        v2 = simd_add(simd_add(v2, v7), m2); v13 = simd_rotl(simd_xor(v13, v2), 16);
+        v8 = simd_add(v8, v13); v7 = simd_xor(v7, v8); v7 = simd_or(simd_shr(v7, 12), simd_shl(v7, 20));
+        v2 = simd_add(simd_add(v2, v7), m6); v13 = simd_rotl(simd_xor(v13, v2), 24);
+        v8 = simd_add(v8, v13); v7 = simd_xor(v7, v8); v7 = simd_or(simd_shr(v7, 7), simd_shl(v7, 25));
+        v3 = simd_add(simd_add(v3, v4), m4); v14 = simd_rotl(simd_xor(v14, v3), 16);
+        v9 = simd_add(v9, v14); v4 = simd_xor(v4, v9); v4 = simd_or(simd_shr(v4, 12), simd_shl(v4, 20));
+        v3 = simd_add(simd_add(v3, v4), m7); v14 = simd_rotl(simd_xor(v14, v3), 24);
+        v9 = simd_add(v9, v14); v4 = simd_xor(v4, v9); v4 = simd_or(simd_shr(v4, 7), simd_shl(v4, 25));
+        // Round 6
+        v0 = simd_add(simd_add(v0, v4), m11); v12 = simd_rotl(simd_xor(v12, v0), 16);
+        v8 = simd_add(v8, v12); v4 = simd_xor(v4, v8); v4 = simd_or(simd_shr(v4, 12), simd_shl(v4, 20));
+        v0 = simd_add(simd_add(v0, v4), m15); v12 = simd_rotl(simd_xor(v12, v0), 24);
+        v8 = simd_add(v8, v12); v4 = simd_xor(v4, v8); v4 = simd_or(simd_shr(v4, 7), simd_shl(v4, 25));
+        v1 = simd_add(simd_add(v1, v5), m5); v13 = simd_rotl(simd_xor(v13, v1), 16);
+        v9 = simd_add(v9, v13); v5 = simd_xor(v5, v9); v5 = simd_or(simd_shr(v5, 12), simd_shl(v5, 20));
+        v1 = simd_add(simd_add(v1, v5), m0); v13 = simd_rotl(simd_xor(v13, v1), 24);
+        v9 = simd_add(v9, v13); v5 = simd_xor(v5, v9); v5 = simd_or(simd_shr(v5, 7), simd_shl(v5, 25));
+        v2 = simd_add(simd_add(v2, v6), m1); v14 = simd_rotl(simd_xor(v14, v2), 16);
+        v10 = simd_add(v10, v14); v6 = simd_xor(v6, v10); v6 = simd_or(simd_shr(v6, 12), simd_shl(v6, 20));
+        v2 = simd_add(simd_add(v2, v6), m9); v14 = simd_rotl(simd_xor(v14, v2), 24);
+        v10 = simd_add(v10, v14); v6 = simd_xor(v6, v10); v6 = simd_or(simd_shr(v6, 7), simd_shl(v6, 25));
+        v3 = simd_add(simd_add(v3, v7), m8); v15 = simd_rotl(simd_xor(v15, v3), 16);
+        v11 = simd_add(v11, v15); v7 = simd_xor(v7, v11); v7 = simd_or(simd_shr(v7, 12), simd_shl(v7, 20));
+        v3 = simd_add(simd_add(v3, v7), m6); v15 = simd_rotl(simd_xor(v15, v3), 24);
+        v11 = simd_add(v11, v15); v7 = simd_xor(v7, v11); v7 = simd_or(simd_shr(v7, 7), simd_shl(v7, 25));
+        v0 = simd_add(simd_add(v0, v5), m14); v15 = simd_rotl(simd_xor(v15, v0), 16);
+        v10 = simd_add(v10, v15); v5 = simd_xor(v5, v10); v5 = simd_or(simd_shr(v5, 12), simd_shl(v5, 20));
+        v0 = simd_add(simd_add(v0, v5), m10); v15 = simd_rotl(simd_xor(v15, v0), 24);
+        v10 = simd_add(v10, v15); v5 = simd_xor(v5, v10); v5 = simd_or(simd_shr(v5, 7), simd_shl(v5, 25));
+        v1 = simd_add(simd_add(v1, v6), m2); v12 = simd_rotl(simd_xor(v12, v1), 16);
+        v11 = simd_add(v11, v12); v6 = simd_xor(v6, v11); v6 = simd_or(simd_shr(v6, 12), simd_shl(v6, 20));
+        v1 = simd_add(simd_add(v1, v6), m12); v12 = simd_rotl(simd_xor(v12, v1), 24);
+        v11 = simd_add(v11, v12); v6 = simd_xor(v6, v11); v6 = simd_or(simd_shr(v6, 7), simd_shl(v6, 25));
+        v2 = simd_add(simd_add(v2, v7), m3); v13 = simd_rotl(simd_xor(v13, v2), 16);
+        v8 = simd_add(v8, v13); v7 = simd_xor(v7, v8); v7 = simd_or(simd_shr(v7, 12), simd_shl(v7, 20));
+        v2 = simd_add(simd_add(v2, v7), m4); v13 = simd_rotl(simd_xor(v13, v2), 24);
+        v8 = simd_add(v8, v13); v7 = simd_xor(v7, v8); v7 = simd_or(simd_shr(v7, 7), simd_shl(v7, 25));
+        v3 = simd_add(simd_add(v3, v4), m7); v14 = simd_rotl(simd_xor(v14, v3), 16);
+        v9 = simd_add(v9, v14); v4 = simd_xor(v4, v9); v4 = simd_or(simd_shr(v4, 12), simd_shl(v4, 20));
+        v3 = simd_add(simd_add(v3, v4), m13); v14 = simd_rotl(simd_xor(v14, v3), 24);
+        v9 = simd_add(v9, v14); v4 = simd_xor(v4, v9); v4 = simd_or(simd_shr(v4, 7), simd_shl(v4, 25));
+
+        cv0 = simd_xor(v0, v8); cv1 = simd_xor(v1, v9);
+        cv2 = simd_xor(v2, v10); cv3 = simd_xor(v3, v11);
+        cv4 = simd_xor(v4, v12); cv5 = simd_xor(v5, v13);
+        cv6 = simd_xor(v6, v14); cv7 = simd_xor(v7, v15);
+        p0 = p0 + 64usize; p1 = p1 + 64usize; p2 = p2 + 64usize; p3 = p3 + 64usize;
+        p4 = p4 + 64usize; p5 = p5 + 64usize; p6 = p6 + 64usize; p7 = p7 + 64usize;
+        blk = blk + 1u32;
+    }
+
+    unsafe {
+        raw_write::<U32>(out_cvs, simd_extract(cv0, 0));
+        raw_write::<U32>(out_cvs + 4usize, simd_extract(cv1, 0));
+        raw_write::<U32>(out_cvs + 8usize, simd_extract(cv2, 0));
+        raw_write::<U32>(out_cvs + 12usize, simd_extract(cv3, 0));
+        raw_write::<U32>(out_cvs + 16usize, simd_extract(cv4, 0));
+        raw_write::<U32>(out_cvs + 20usize, simd_extract(cv5, 0));
+        raw_write::<U32>(out_cvs + 24usize, simd_extract(cv6, 0));
+        raw_write::<U32>(out_cvs + 28usize, simd_extract(cv7, 0));
+
+        raw_write::<U32>(out_cvs + 32usize, simd_extract(cv0, 1));
+        raw_write::<U32>(out_cvs + 36usize, simd_extract(cv1, 1));
+        raw_write::<U32>(out_cvs + 40usize, simd_extract(cv2, 1));
+        raw_write::<U32>(out_cvs + 44usize, simd_extract(cv3, 1));
+        raw_write::<U32>(out_cvs + 48usize, simd_extract(cv4, 1));
+        raw_write::<U32>(out_cvs + 52usize, simd_extract(cv5, 1));
+        raw_write::<U32>(out_cvs + 56usize, simd_extract(cv6, 1));
+        raw_write::<U32>(out_cvs + 60usize, simd_extract(cv7, 1));
+
+        raw_write::<U32>(out_cvs + 64usize, simd_extract(cv0, 2));
+        raw_write::<U32>(out_cvs + 68usize, simd_extract(cv1, 2));
+        raw_write::<U32>(out_cvs + 72usize, simd_extract(cv2, 2));
+        raw_write::<U32>(out_cvs + 76usize, simd_extract(cv3, 2));
+        raw_write::<U32>(out_cvs + 80usize, simd_extract(cv4, 2));
+        raw_write::<U32>(out_cvs + 84usize, simd_extract(cv5, 2));
+        raw_write::<U32>(out_cvs + 88usize, simd_extract(cv6, 2));
+        raw_write::<U32>(out_cvs + 92usize, simd_extract(cv7, 2));
+
+        raw_write::<U32>(out_cvs + 96usize, simd_extract(cv0, 3));
+        raw_write::<U32>(out_cvs + 100usize, simd_extract(cv1, 3));
+        raw_write::<U32>(out_cvs + 104usize, simd_extract(cv2, 3));
+        raw_write::<U32>(out_cvs + 108usize, simd_extract(cv3, 3));
+        raw_write::<U32>(out_cvs + 112usize, simd_extract(cv4, 3));
+        raw_write::<U32>(out_cvs + 116usize, simd_extract(cv5, 3));
+        raw_write::<U32>(out_cvs + 120usize, simd_extract(cv6, 3));
+        raw_write::<U32>(out_cvs + 124usize, simd_extract(cv7, 3));
+
+        raw_write::<U32>(out_cvs + 128usize, simd_extract(cv0, 4));
+        raw_write::<U32>(out_cvs + 132usize, simd_extract(cv1, 4));
+        raw_write::<U32>(out_cvs + 136usize, simd_extract(cv2, 4));
+        raw_write::<U32>(out_cvs + 140usize, simd_extract(cv3, 4));
+        raw_write::<U32>(out_cvs + 144usize, simd_extract(cv4, 4));
+        raw_write::<U32>(out_cvs + 148usize, simd_extract(cv5, 4));
+        raw_write::<U32>(out_cvs + 152usize, simd_extract(cv6, 4));
+        raw_write::<U32>(out_cvs + 156usize, simd_extract(cv7, 4));
+
+        raw_write::<U32>(out_cvs + 160usize, simd_extract(cv0, 5));
+        raw_write::<U32>(out_cvs + 164usize, simd_extract(cv1, 5));
+        raw_write::<U32>(out_cvs + 168usize, simd_extract(cv2, 5));
+        raw_write::<U32>(out_cvs + 172usize, simd_extract(cv3, 5));
+        raw_write::<U32>(out_cvs + 176usize, simd_extract(cv4, 5));
+        raw_write::<U32>(out_cvs + 180usize, simd_extract(cv5, 5));
+        raw_write::<U32>(out_cvs + 184usize, simd_extract(cv6, 5));
+        raw_write::<U32>(out_cvs + 188usize, simd_extract(cv7, 5));
+
+        raw_write::<U32>(out_cvs + 192usize, simd_extract(cv0, 6));
+        raw_write::<U32>(out_cvs + 196usize, simd_extract(cv1, 6));
+        raw_write::<U32>(out_cvs + 200usize, simd_extract(cv2, 6));
+        raw_write::<U32>(out_cvs + 204usize, simd_extract(cv3, 6));
+        raw_write::<U32>(out_cvs + 208usize, simd_extract(cv4, 6));
+        raw_write::<U32>(out_cvs + 212usize, simd_extract(cv5, 6));
+        raw_write::<U32>(out_cvs + 216usize, simd_extract(cv6, 6));
+        raw_write::<U32>(out_cvs + 220usize, simd_extract(cv7, 6));
+
+        raw_write::<U32>(out_cvs + 224usize, simd_extract(cv0, 7));
+        raw_write::<U32>(out_cvs + 228usize, simd_extract(cv1, 7));
+        raw_write::<U32>(out_cvs + 232usize, simd_extract(cv2, 7));
+        raw_write::<U32>(out_cvs + 236usize, simd_extract(cv3, 7));
+        raw_write::<U32>(out_cvs + 240usize, simd_extract(cv4, 7));
+        raw_write::<U32>(out_cvs + 244usize, simd_extract(cv5, 7));
+        raw_write::<U32>(out_cvs + 248usize, simd_extract(cv6, 7));
+        raw_write::<U32>(out_cvs + 252usize, simd_extract(cv7, 7));
+    }
+}
+
+#feature((target == "x86_64" || target == "x86_64-fp16") && !no_simd && profile != "kernel")
+local fn b3_can_simd8() -> Bool { true }
+
+#feature((target != "x86_64" && target != "x86_64-fp16") || no_simd || profile == "kernel")
+local fn b3_hash8_raw(base_ptr: USize, counter: U64, out_cvs: USize) -> Unit {
+    let _ = base_ptr; let _ = counter; let _ = out_cvs;
+}
+
+#feature((target != "x86_64" && target != "x86_64-fp16") || no_simd || profile == "kernel")
+local fn b3_can_simd8() -> Bool { false }
+
+local fn b3_parent_merge(iv_ptr: USize, left_ptr: USize, right_ptr: USize, m_ptr: USize, flags: U32, out_cv: USize) -> Unit {
+    var i = 0u32;
+    while i < 8u32 {
+        unsafe {
+            raw_write::<U32>(m_ptr + usize_from_u32(i << 2u32), raw_read::<U32>(left_ptr + usize_from_u32(i << 2u32)));
+            raw_write::<U32>(m_ptr + usize_from_u32((8u32 + i) << 2u32), raw_read::<U32>(right_ptr + usize_from_u32(i << 2u32)));
+        }
+        i = i + 1u32;
+    }
+    b3_compress_cv(iv_ptr, m_ptr, 0u64, 64u32, flags, out_cv);
+}
+
+local fn b3_load_mem_block(src_bytes: USize, blen: U32, m_ptr: USize) -> Unit {
+    if blen == 64u32 {
+        var i = 0u32;
+        while i < 16u32 {
+            unsafe { raw_write::<U32>(m_ptr + usize_from_u32(i << 2u32), raw_read::<U32>(src_bytes + usize_from_u32(i << 2u32))); }
+            i = i + 1u32;
+        }
+        return;
+    }
+    var i = 0u32;
+    while i < 16u32 {
+        unsafe { raw_write::<U32>(m_ptr + usize_from_u32(i << 2u32), 0u32); }
+        i = i + 1u32;
+    }
+    i = 0u32;
+    while i < blen {
+        let b = unsafe { raw_read::<U8>(src_bytes + usize_from_u32(i)) };
+        let widx = i >> 2u32;
+        let shift = (i & 3u32) << 3u32;
+        let waddr = m_ptr + usize_from_u32(widx << 2u32);
+        unsafe { raw_write::<U32>(waddr, raw_read::<U32>(waddr) | (u32_from_u8(b) << shift)); }
+        i = i + 1u32;
+    }
+}
+
+// Compute the single depth-7 subtree CV for a full 128 KiB raw tile.
+local fn b3_hash_tile128_raw(tile_ptr: USize, first_chunk: U64, out_cv: USize) -> Unit {
+    var local_scratch: [U32; 168] = zeroed; // iv(8) + m(16) + batch(64) + stack(9*8=72) + tmp(8)
+    let base = addr_of_mut(local_scratch);
+    let iv_ptr = base;
+    let m_ptr = base + 32usize;
+    let batch_cvs = base + 96usize;
+    let stack_ptr = base + 352usize;
+    let tmp_cv = base + 640usize;
+    b3_write_iv(iv_ptr);
+
+    var slen = 0u32;
+    var done_chunks = 0u32;
+
+    if b3_can_simd8() {
+        var off = 0u32;
+        while off < B3_TILE_BYTES {
+            b3_hash8_raw(tile_ptr + usize_from_u32(off), first_chunk + u64_from_u32(done_chunks), batch_cvs);
+            b3_parent_merge(iv_ptr, batch_cvs, batch_cvs + 32usize, m_ptr, B3_PARENT, batch_cvs);
+            b3_parent_merge(iv_ptr, batch_cvs + 64usize, batch_cvs + 96usize, m_ptr, B3_PARENT, batch_cvs + 64usize);
+            b3_parent_merge(iv_ptr, batch_cvs + 128usize, batch_cvs + 160usize, m_ptr, B3_PARENT, batch_cvs + 128usize);
+            b3_parent_merge(iv_ptr, batch_cvs + 192usize, batch_cvs + 224usize, m_ptr, B3_PARENT, batch_cvs + 192usize);
+            b3_parent_merge(iv_ptr, batch_cvs, batch_cvs + 64usize, m_ptr, B3_PARENT, batch_cvs);
+            b3_parent_merge(iv_ptr, batch_cvs + 128usize, batch_cvs + 192usize, m_ptr, B3_PARENT, batch_cvs + 128usize);
+            b3_parent_merge(iv_ptr, batch_cvs, batch_cvs + 128usize, m_ptr, B3_PARENT, tmp_cv);
+
+            done_chunks = done_chunks + 8u32;
+            var tc = done_chunks >> 3u32;
+            while (tc & 1u32) == 0u32 {
+                slen = slen - 1u32;
+                let left_ptr = stack_ptr + usize_from_u32(slen << 5u32);
+                b3_parent_merge(iv_ptr, left_ptr, tmp_cv, m_ptr, B3_PARENT, tmp_cv);
+                tc = tc >> 1u32;
+            }
+            b3_copy_cv(stack_ptr + usize_from_u32(slen << 5u32), tmp_cv);
+            slen = slen + 1u32;
+            off = off + 8192u32;
+        }
+        b3_copy_cv(out_cv, stack_ptr);
+        return;
+    }
+
+    var off = 0u32;
+    while off < B3_TILE_BYTES {
+        b3_copy_cv(tmp_cv, iv_ptr);
+        var blk = 0u32;
+        while blk < 16u32 {
+            b3_load_mem_block(tile_ptr + usize_from_u32(off + (blk << 6u32)), 64u32, m_ptr);
+            var fl = 0u32;
+            if blk == 0u32 { fl = B3_CHUNK_START; }
+            if blk == 15u32 { fl = B3_CHUNK_END; }
+            b3_compress_cv(tmp_cv, m_ptr, first_chunk + u64_from_u32(done_chunks), 64u32, fl, tmp_cv);
+            blk = blk + 1u32;
+        }
+        done_chunks = done_chunks + 1u32;
+        var tc = done_chunks;
+        while (tc & 1u32) == 0u32 {
+            slen = slen - 1u32;
+            let left_ptr = stack_ptr + usize_from_u32(slen << 5u32);
+            b3_parent_merge(iv_ptr, left_ptr, tmp_cv, m_ptr, B3_PARENT, tmp_cv);
+            tc = tc >> 1u32;
+        }
+        b3_copy_cv(stack_ptr + usize_from_u32(slen << 5u32), tmp_cv);
+        slen = slen + 1u32;
+        off = off + 1024u32;
+    }
+    b3_copy_cv(out_cv, stack_ptr);
+}
+
+// Pure-Dew spawn worker for parallel BLAKE3 tile compression. Zero extern calls.
+local fn b3_raw_tile_worker(slot_tile_id: U32) -> U32 {
+    let tile_ptr = addr_of_mut(PAR_B3_BUFS) + usize_from_u32(slot_tile_id * B3_TILE_BYTES);
+    let ctr = u32_pair(
+        unsafe { raw_read::<U32>(addr_of_mut(PAR_B3_CTR_LO) + usize_from_u32(slot_tile_id << 2u32)) },
+        unsafe { raw_read::<U32>(addr_of_mut(PAR_B3_CTR_HI) + usize_from_u32(slot_tile_id << 2u32)) }
+    );
+    let out_cv = addr_of_mut(PAR_B3_CVS) + usize_from_u32(slot_tile_id << 5u32);
+    b3_hash_tile128_raw(tile_ptr, ctr, out_cv);
+    0u32
+}
+
+// Streaming BLAKE3 state layout (`[U32; 576]` = 2304 bytes).
+local fn b3_state_init(st: USize) -> Unit {
+    b3_write_iv(st);
+    b3_write_iv(st + 2208usize);
+    let meta = st + 2176usize;
+    var i = 0u32;
+    while i < 8u32 {
+        unsafe { raw_write::<U32>(meta + usize_from_u32(i << 2u32), 0u32); }
+        i = i + 1u32;
+    }
+}
+
+local fn b3_commit_cv(st: USize, cv_src: USize) -> Unit {
+    let m_ptr = st + 128usize;
+    let stack_ptr = st + 448usize;
+    let meta = st + 2176usize;
+    let iv_ptr = st + 2208usize;
+
+    let prev_chunks = u32_pair(
+        unsafe { raw_read::<U32>(meta) },
+        unsafe { raw_read::<U32>(meta + 4usize) }
+    );
+    let total_chunks = prev_chunks + 1u64;
+    unsafe {
+        raw_write::<U32>(meta, u32_low(total_chunks));
+        raw_write::<U32>(meta + 4usize, u32_high(total_chunks));
+    }
+    var slen = unsafe { raw_read::<U32>(meta + 8usize) };
+    let tmp_cv = st + 2240usize;
+    b3_copy_cv(tmp_cv, cv_src);
+
+    var tc = total_chunks;
+    while (tc & 1u64) == 0u64 {
+        slen = slen - 1u32;
+        let left_ptr = stack_ptr + usize_from_u32(slen << 5u32);
+        b3_parent_merge(iv_ptr, left_ptr, tmp_cv, m_ptr, B3_PARENT, tmp_cv);
+        tc = tc >> 1u64;
+    }
+    b3_copy_cv(stack_ptr + usize_from_u32(slen << 5u32), tmp_cv);
+    unsafe { raw_write::<U32>(meta + 8usize, slen + 1u32); }
+}
+
+local fn b3_commit_tile128(st: USize, tile_cv: USize, tile_idx_after: U64) -> Unit {
+    let m_ptr = st + 128usize;
+    let stack_ptr = st + 448usize;
+    let meta = st + 2176usize;
+    let iv_ptr = st + 2208usize;
+    let total_chunks = tile_idx_after << 7u64;
+    unsafe {
+        raw_write::<U32>(meta, u32_low(total_chunks));
+        raw_write::<U32>(meta + 4usize, u32_high(total_chunks));
+    }
+    var slen = unsafe { raw_read::<U32>(meta + 8usize) };
+    let tmp_cv = st + 2240usize;
+    b3_copy_cv(tmp_cv, tile_cv);
+
+    var tc = tile_idx_after;
+    while (tc & 1u64) == 0u64 {
+        slen = slen - 1u32;
+        let left_ptr = stack_ptr + usize_from_u32(slen << 5u32);
+        b3_parent_merge(iv_ptr, left_ptr, tmp_cv, m_ptr, B3_PARENT, tmp_cv);
+        tc = tc >> 1u64;
+    }
+    b3_copy_cv(stack_ptr + usize_from_u32(slen << 5u32), tmp_cv);
+    unsafe { raw_write::<U32>(meta + 8usize, slen + 1u32); }
+}
+
+local fn b3_flush_pending(st: USize) -> Unit {
+    let meta = st + 2176usize;
+    let has_pend = unsafe { raw_read::<U32>(meta + 20usize) };
+    if has_pend != 0u32 {
+        b3_commit_cv(st, st + 32usize);
+        unsafe { raw_write::<U32>(meta + 20usize, 0u32); }
+    }
+}
+
+local fn b3_state_update_raw(st: USize, src: USize, len: U32) -> Unit {
+    if len == 0u32 { return; }
+    let cur_cv = st;
+    let pend_cv = st + 32usize;
+    let bbuf = st + 64usize;
+    let m_ptr = st + 128usize;
+    let batch_cvs = st + 192usize;
+    let meta = st + 2176usize;
+
+    var pos = 0u32;
+    while pos < len {
+        b3_flush_pending(st);
+
+        var cur_blocks = unsafe { raw_read::<U32>(meta + 12usize) };
+        var blen = unsafe { raw_read::<U32>(meta + 16usize) };
+
+        // More bytes have arrived (`pos < len`), so any full 64-byte block in `bbuf` is NOT final.
+        if blen == 64u32 {
+            let chunk_ctr = u32_pair(
+                unsafe { raw_read::<U32>(meta) },
+                unsafe { raw_read::<U32>(meta + 4usize) }
+            );
+            b3_load_mem_block(bbuf, 64u32, m_ptr);
+            if cur_blocks == 15u32 {
+                b3_compress_cv(cur_cv, m_ptr, chunk_ctr, 64u32, B3_CHUNK_END, cur_cv);
+                b3_commit_cv(st, cur_cv);
+                b3_write_iv(cur_cv);
+                cur_blocks = 0u32;
+            } else {
+                let fl = if cur_blocks == 0u32 { B3_CHUNK_START } else { 0u32 };
+                b3_compress_cv(cur_cv, m_ptr, chunk_ctr, 64u32, fl, cur_cv);
+                cur_blocks = cur_blocks + 1u32;
+            }
+            blen = 0u32;
+            unsafe {
+                raw_write::<U32>(meta + 12usize, cur_blocks);
+                raw_write::<U32>(meta + 16usize, 0u32);
+            }
+        }
+
+        if cur_blocks == 0u32 && blen == 0u32 && b3_can_simd8() && len - pos >= 8192u32 {
+            let chunk_ctr = u32_pair(
+                unsafe { raw_read::<U32>(meta) },
+                unsafe { raw_read::<U32>(meta + 4usize) }
+            );
+            b3_hash8_raw(src + usize_from_u32(pos), chunk_ctr, batch_cvs);
+            var k = 0u32;
+            while k < 7u32 {
+                b3_commit_cv(st, batch_cvs + usize_from_u32(k << 5u32));
+                k = k + 1u32;
+            }
+            pos = pos + 8192u32;
+            if pos < len {
+                b3_commit_cv(st, batch_cvs + 224usize);
+            } else {
+                b3_copy_cv(pend_cv, batch_cvs + 224usize);
+                unsafe { raw_write::<U32>(meta + 20usize, 1u32); }
+            }
+            continue;
+        }
+
+        // Only compress full blocks directly when strictly more than 64 bytes remain,
+        // so the final block of a stream stays in `bbuf` for `B3_CHUNK_END`/`B3_ROOT`.
+        if blen == 0u32 && cur_blocks < 15u32 && len - pos > 64u32 {
+            let chunk_ctr = u32_pair(
+                unsafe { raw_read::<U32>(meta) },
+                unsafe { raw_read::<U32>(meta + 4usize) }
+            );
+            while cur_blocks < 15u32 && len - pos > 64u32 {
+                b3_load_mem_block(src + usize_from_u32(pos), 64u32, m_ptr);
+                let fl = if cur_blocks == 0u32 { B3_CHUNK_START } else { 0u32 };
+                b3_compress_cv(cur_cv, m_ptr, chunk_ctr, 64u32, fl, cur_cv);
+                cur_blocks = cur_blocks + 1u32;
+                pos = pos + 64u32;
+            }
+            unsafe { raw_write::<U32>(meta + 12usize, cur_blocks); }
+            continue;
+        }
+
+        let want = 64u32 - blen;
+        let rem = len - pos;
+        let take = if rem < want { rem } else { want };
+        var i = 0u32;
+        while i < take {
+            unsafe { raw_write::<U8>(bbuf + usize_from_u32(blen + i), raw_read::<U8>(src + usize_from_u32(pos + i))); }
+            i = i + 1u32;
+        }
+        blen = blen + take;
+        pos = pos + take;
+
+        unsafe {
+            raw_write::<U32>(meta + 12usize, cur_blocks);
+            raw_write::<U32>(meta + 16usize, blen);
+        }
+    }
+}
+
+local fn b3_state_finalize_hex(st: USize, out_hex: &Array<U8>) -> Unit {
+    let cur_cv = st;
+    let pend_cv = st + 32usize;
+    let bbuf = st + 64usize;
+    let m_ptr = st + 128usize;
+    let stack_ptr = st + 448usize;
+    let meta = st + 2176usize;
+    let iv_ptr = st + 2208usize;
+
+    var slen = unsafe { raw_read::<U32>(meta + 8usize) };
+    let has_pend = unsafe { raw_read::<U32>(meta + 20usize) };
+    let acc_cv = st + 2240usize;
+
+    if has_pend != 0u32 {
+        b3_copy_cv(acc_cv, pend_cv);
+    } else {
+        let chunk_ctr = u32_pair(
+            unsafe { raw_read::<U32>(meta) },
+            unsafe { raw_read::<U32>(meta + 4usize) }
+        );
+        let cur_blocks = unsafe { raw_read::<U32>(meta + 12usize) };
+        let blen = unsafe { raw_read::<U32>(meta + 16usize) };
+        b3_load_mem_block(bbuf, blen, m_ptr);
+        var fl = B3_CHUNK_END;
+        if cur_blocks == 0u32 { fl = fl | B3_CHUNK_START; }
+        if slen == 0u32 {
+            fl = fl | B3_ROOT;
+            b3_compress_cv(cur_cv, m_ptr, chunk_ctr, blen, fl, acc_cv);
+            emit_cv_hex_le(acc_cv, out_hex);
+            return;
+        }
+        b3_compress_cv(cur_cv, m_ptr, chunk_ctr, blen, fl, acc_cv);
+    }
+
+    while slen > 0u32 {
+        slen = slen - 1u32;
+        let left_ptr = stack_ptr + usize_from_u32(slen << 5u32);
+        var fl = B3_PARENT;
+        if slen == 0u32 { fl = fl | B3_ROOT; }
+        b3_parent_merge(iv_ptr, left_ptr, acc_cv, m_ptr, fl, acc_cv);
+    }
+    emit_cv_hex_le(acc_cv, out_hex);
+}
+
+// ============================================================================
+// Streaming single-stream SHA-256 and 3-core parallel BLAKE3 (direct Array<U64> reader)
+// ============================================================================
+
+local fn hash_rbuf_sha256_code(rbuf: &Array<U64>, kind: U32, handle: U32, hex_out: &Array<U8>) -> I32 {
+    let _ = h_rt_reader_init(rbuf, kind, handle, READ_BUF_CAP);
+    sha256_init_slot(0u32);
+    let dst = addr_of_mut(PAR_S_BUFS);
+    let lp = addr_of_mut(PAR_S_LEN);
+    while true {
+        let rc = fill_raw_from_rbuf_code(rbuf, dst, READ_BUF_CAP);
+        if rc < 0 { return rc; }
+        let n = u32_from_i32_bits(rc);
+        if n == 0u32 { break; }
+        unsafe { raw_write::<U32>(lp, n); }
+        let _ = sha256_slot_worker(0u32);
+    }
+    sha256_finalize_slot_hex(0u32, hex_out);
+    0
+}
+
+local fn hash_rbuf_blake3_par_code(rbuf: &Array<U64>, kind: U32, handle: U32, hex_out: &Array<U8>) -> I32 {
+    let _ = h_rt_reader_init(rbuf, kind, handle, B3_WAVE_BYTES);
+    var scratch: [U32; 576] = zeroed;
+    let st = addr_of_mut(scratch);
+    b3_state_init(st);
+
+    let bufs_base = addr_of_mut(PAR_B3_BUFS);
+    let cvs_base = addr_of_mut(PAR_B3_CVS);
+    let ctr_lo = addr_of_mut(PAR_B3_CTR_LO);
+    let ctr_hi = addr_of_mut(PAR_B3_CTR_HI);
+
+    var tiles_done = 0u64;
+    var has_pend_tile = false;
+
+    while true {
+        let rc = fill_raw_from_rbuf_code(rbuf, bufs_base, B3_WAVE_BYTES);
+        if rc < 0 { return rc; }
+        let got = u32_from_i32_bits(rc);
+        if got == 0u32 { break; }
+
+        if has_pend_tile {
+            tiles_done = tiles_done + 1u64;
+            b3_commit_tile128(st, st + 32usize, tiles_done);
+            unsafe { raw_write::<U32>(st + 2176usize + 20usize, 0u32); }
+            has_pend_tile = false;
+        }
+
+        if got == B3_WAVE_BYTES {
+            let c0 = tiles_done << 7u64;
+            let c1 = (tiles_done + 1u64) << 7u64;
+            let c2 = (tiles_done + 2u64) << 7u64;
+            unsafe {
+                raw_write::<U32>(ctr_lo, u32_low(c0));
+                raw_write::<U32>(ctr_hi, u32_high(c0));
+                raw_write::<U32>(ctr_lo + 4usize, u32_low(c1));
+                raw_write::<U32>(ctr_hi + 4usize, u32_high(c1));
+                raw_write::<U32>(ctr_lo + 8usize, u32_low(c2));
+                raw_write::<U32>(ctr_hi + 8usize, u32_high(c2));
+            }
+            // All 3 threads (2 spawn workers + main thread) compress 128 KiB tiles in parallel!
+            let w0 = spawn b3_raw_tile_worker(0u32);
+            let w1 = spawn b3_raw_tile_worker(1u32);
+            let _ = b3_raw_tile_worker(2u32);
+            let _ = join w0;
+            let _ = join w1;
+
+            tiles_done = tiles_done + 1u64;
+            b3_commit_tile128(st, cvs_base, tiles_done);
+            tiles_done = tiles_done + 1u64;
+            b3_commit_tile128(st, cvs_base + 32usize, tiles_done);
+            // Defer tile 2 as pending in case next read hits exact EOF.
+            b3_copy_cv(st + 32usize, cvs_base + 64usize);
+            unsafe { raw_write::<U32>(st + 2176usize + 20usize, 1u32); }
+            has_pend_tile = true;
+            continue;
+        }
+
+        // Partial tail (< 384 KiB).
+        if got >= B3_TILE_BYTES * 2u32 {
+            let c0 = tiles_done << 7u64;
+            let c1 = (tiles_done + 1u64) << 7u64;
+            unsafe {
+                raw_write::<U32>(ctr_lo, u32_low(c0));
+                raw_write::<U32>(ctr_hi, u32_high(c0));
+                raw_write::<U32>(ctr_lo + 4usize, u32_low(c1));
+                raw_write::<U32>(ctr_hi + 4usize, u32_high(c1));
+            }
+            let w0 = spawn b3_raw_tile_worker(0u32);
+            let _ = b3_raw_tile_worker(1u32);
+            let _ = join w0;
+
+            tiles_done = tiles_done + 1u64;
+            b3_commit_tile128(st, cvs_base, tiles_done);
+            if got == B3_TILE_BYTES * 2u32 {
+                b3_copy_cv(st + 32usize, cvs_base + 32usize);
+                unsafe { raw_write::<U32>(st + 2176usize + 20usize, 1u32); }
+                break;
+            }
+            tiles_done = tiles_done + 1u64;
+            b3_commit_tile128(st, cvs_base + 32usize, tiles_done);
+            b3_state_update_raw(st, bufs_base + usize_from_u32(B3_TILE_BYTES * 2u32), got - B3_TILE_BYTES * 2u32);
+        } else if got >= B3_TILE_BYTES && (tiles_done > 0u64 || got > B3_TILE_BYTES) {
+            b3_hash_tile128_raw(bufs_base, tiles_done << 7u64, cvs_base);
+            if got == B3_TILE_BYTES {
+                b3_copy_cv(st + 32usize, cvs_base);
+                unsafe { raw_write::<U32>(st + 2176usize + 20usize, 1u32); }
+                break;
+            }
+            tiles_done = tiles_done + 1u64;
+            b3_commit_tile128(st, cvs_base, tiles_done);
+            b3_state_update_raw(st, bufs_base + usize_from_u32(B3_TILE_BYTES), got - B3_TILE_BYTES);
+        } else {
+            b3_state_update_raw(st, bufs_base, got);
+        }
+        break;
+    }
+
+    b3_state_finalize_hex(st, hex_out);
+    0
+}
+
+local fn hash_stream_code(rbuf: &Array<U64>, kind: U32, handle: U32, alg: U32, hex_out: &Array<U8>) -> I32 {
+    if alg == ALG_BLAKE3 {
+        hash_rbuf_blake3_par_code(rbuf, kind, handle, hex_out)
+    } else {
+        hash_rbuf_sha256_code(rbuf, kind, handle, hex_out)
+    }
+}
+
+local fn hash_stdin_code(rbuf: &Array<U64>, alg: U32, hex_out: &Array<U8>) -> I32 {
+    hash_stream_code(rbuf, 2u32, 0u32, alg, hex_out)
+}
+
+local fn hash_file_path_code(path: &Array<U8>, alg: U32, rbuf: &Array<U64>, hex_out: &Array<U8>) -> I32 {
+    let file = match File::open_read_bytes(path) {
+        Ok(f) => f
+        Err(e) => { return io_err_to_code(e); }
+    };
+    match file.stat() {
+        Err(e) => {
+            file_close_ignore(file);
+            return io_err_to_code(e);
+        }
+        Ok(st) => {
+            if st.kind is FileKind::Directory {
+                file_close_ignore(file);
+                return -14;
+            }
+        }
+    }
+    let rc = hash_stream_code(rbuf, 1u32, file.handle, alg, hex_out);
+    file_close_ignore(file);
+    rc
+}
+
+// ============================================================================
+// 3-slot parallel streaming SHA-256 batch (main thread I/O + 2 spawn workers)
+// ============================================================================
+
+local fn stat_size_hint(path: &Array<U8>) -> U64 {
+    match fs_stat_bytes(path) {
+        Ok(st) => st.size
+        Err(_) => 0u64
+    }
+}
+
+local fn open_regular_for_batch(path: &Array<U8>) -> Result<File, IoError> {
+    let file = match File::open_read_bytes(path) {
+        Ok(f) => f
+        Err(e) => { return Result::Err(e); }
+    };
+    match file.stat() {
+        Err(e) => {
+            let _ = file.close();
+            Result::Err(e)
+        }
+        Ok(st) => {
+            if st.kind is FileKind::Directory {
+                let _ = file.close();
+                Result::Err(IoError::IsDirectory)
+            } else {
+                Result::Ok(file)
+            }
+        }
+    }
+}
+
+local fn record_batch_hex(
+    res_hex: &Array<U8>,
+    res_status: &Array<I32>,
+    local_idx: U32,
+    hex: &Array<U8>,
+) -> Unit {
+    let off = local_idx * 64u32;
+    var k = 0u32;
+    while k < 64u32 {
+        res_hex[off + k] = hex[k];
+        k = k + 1u32;
+    }
+    res_status[local_idx] = 0;
+}
+
+local struct BatchSlice {
+    files_buf: &Array<U8>
+    file_starts: &Array<U32>
+    file_ends: &Array<U32>
+    file_flags: &Array<U8>
+    rbuf0: &Array<U64>
+    rbuf1: &Array<U64>
+    rbuf2: &Array<U64>
+    base: U32
+    count: U32
+    tag_mode: Bool
+}
+
+// Hashes a slice of files [base .. base + count) (count <= 32) using 3 concurrent SHA-256 slots.
+local fn hash_sha256_batch_chunk(
+    bs: &BatchSlice,
+    out: &Writer,
+) -> Bool {
+    let files_buf = bs.files_buf;
+    let file_starts = bs.file_starts;
+    let file_ends = bs.file_ends;
+    let file_flags = bs.file_flags;
+    let rbuf0 = bs.rbuf0;
+    let rbuf1 = bs.rbuf1;
+    let rbuf2 = bs.rbuf2;
+    let base = bs.base;
+    let count = bs.count;
+    let tag_mode = bs.tag_mode;
+    let res_hex: Array<U8> = [];
+    let _ = bytes_buf_reserve(&res_hex, count * 64u32);
+    var zi = 0u32;
+    while zi < count * 64u32 {
+        res_hex.push(0u8);
+        zi = zi + 1u32;
+    }
+    let res_status: Array<I32> = [];
+    zi = 0u32;
+    while zi < count {
+        res_status.push(1); // 1 = pending/stdin
+        zi = zi + 1u32;
+    }
+
+    var active0 = false; var fidx0 = 0u32; var f0 = File::open_read("/dev/null");
+    var active1 = false; var fidx1 = 0u32; var f1 = File::open_read("/dev/null");
+    var active2 = false; var fidx2 = 0u32; var f2 = File::open_read("/dev/null");
+    match f0 { Ok(fh) => { file_close_ignore(fh); }; Err(_) => {} }
+    match f1 { Ok(fh) => { file_close_ignore(fh); }; Err(_) => {} }
+    match f2 { Ok(fh) => { file_close_ignore(fh); }; Err(_) => {} }
+
+    let path: Array<U8> = [];
+    let hex: Array<U8> = [];
+    let bufs_base = addr_of_mut(PAR_S_BUFS);
+    let lens_base = addr_of_mut(PAR_S_LEN);
+
+    // Longest-Processing-Time-first (LPT) schedule so the largest files start first
+    // across the 3 parallel slots while output is still emitted in exact argv order.
+    let order: Array<U32> = [];
+    let sizes: Array<U64> = [];
+    zi = 0u32;
+    while zi < count {
+        let g = base + zi;
+        order.push(zi);
+        if (file_flags[g] & 1u8) != 0u8 {
+            sizes.push(0u64);
+        } else {
+            bytes_buf_clear(&path);
+            let _ = bytes_slice_append(&path, files_buf, file_starts[g], file_ends[g]);
+            sizes.push(stat_size_hint(&path));
+        }
+        zi = zi + 1u32;
+    }
+    var si = 1u32;
+    while si < count {
+        let key_idx = order[si];
+        let key_sz = sizes[si];
+        var sj = si;
+        while sj > 0u32 && sizes[sj - 1u32] < key_sz {
+            order[sj] = order[sj - 1u32];
+            sizes[sj] = sizes[sj - 1u32];
+            sj = sj - 1u32;
+        }
+        order[sj] = key_idx;
+        sizes[sj] = key_sz;
+        si = si + 1u32;
+    }
+
+    var next_i = 0u32;
+    while true {
+        // Fill empty slots with pending regular files (largest first).
+        while !active0 && next_i < count {
+            let li = order[next_i];
+            let g = base + li;
+            next_i = next_i + 1u32;
+            if (file_flags[g] & 1u8) != 0u8 { res_status[li] = 1; continue; }
+            bytes_buf_clear(&path);
+            let _ = bytes_slice_append(&path, files_buf, file_starts[g], file_ends[g]);
+            match open_regular_for_batch(&path) {
+                Err(e) => { res_status[li] = io_err_to_code(e); }
+                Ok(fh) => {
+                    let _ = h_rt_reader_init(rbuf0, 1u32, fh.handle, READ_BUF_CAP);
+                    f0 = Result::Ok(fh);
+                    fidx0 = li;
+                    sha256_init_slot(0u32);
+                    active0 = true;
+                }
+            }
+        }
+        while !active1 && next_i < count {
+            let li = order[next_i];
+            let g = base + li;
+            next_i = next_i + 1u32;
+            if (file_flags[g] & 1u8) != 0u8 { res_status[li] = 1; continue; }
+            bytes_buf_clear(&path);
+            let _ = bytes_slice_append(&path, files_buf, file_starts[g], file_ends[g]);
+            match open_regular_for_batch(&path) {
+                Err(e) => { res_status[li] = io_err_to_code(e); }
+                Ok(fh) => {
+                    let _ = h_rt_reader_init(rbuf1, 1u32, fh.handle, READ_BUF_CAP);
+                    f1 = Result::Ok(fh);
+                    fidx1 = li;
+                    sha256_init_slot(1u32);
+                    active1 = true;
+                }
+            }
+        }
+        while !active2 && next_i < count {
+            let li = order[next_i];
+            let g = base + li;
+            next_i = next_i + 1u32;
+            if (file_flags[g] & 1u8) != 0u8 { res_status[li] = 1; continue; }
+            bytes_buf_clear(&path);
+            let _ = bytes_slice_append(&path, files_buf, file_starts[g], file_ends[g]);
+            match open_regular_for_batch(&path) {
+                Err(e) => { res_status[li] = io_err_to_code(e); }
+                Ok(fh) => {
+                    let _ = h_rt_reader_init(rbuf2, 1u32, fh.handle, READ_BUF_CAP);
+                    f2 = Result::Ok(fh);
+                    fidx2 = li;
+                    sha256_init_slot(2u32);
+                    active2 = true;
+                }
+            }
+        }
+
+        if !active0 && !active1 && !active2 { break; }
+
+        unsafe {
+            raw_write::<U32>(lens_base, 0u32);
+            raw_write::<U32>(lens_base + 4usize, 0u32);
+            raw_write::<U32>(lens_base + 8usize, 0u32);
+        }
+
+        if active0 {
+            match f0 {
+                Err(_) => { active0 = false; }
+                Ok(fh) => {
+                    let rc = fill_raw_from_rbuf_code(rbuf0, bufs_base, READ_BUF_CAP);
+                    if rc < 0 {
+                        res_status[fidx0] = rc;
+                        file_close_ignore(fh);
+                        active0 = false;
+                    } else if rc == 0 {
+                        bytes_buf_clear(&hex);
+                        sha256_finalize_slot_hex(0u32, &hex);
+                        record_batch_hex(&res_hex, &res_status, fidx0, &hex);
+                        file_close_ignore(fh);
+                        active0 = false;
+                    } else {
+                        unsafe { raw_write::<U32>(lens_base, u32_from_i32_bits(rc)); }
+                    }
+                }
+            }
+        }
+        if active1 {
+            match f1 {
+                Err(_) => { active1 = false; }
+                Ok(fh) => {
+                    let rc = fill_raw_from_rbuf_code(rbuf1, bufs_base + usize_from_u32(READ_BUF_CAP), READ_BUF_CAP);
+                    if rc < 0 {
+                        res_status[fidx1] = rc;
+                        file_close_ignore(fh);
+                        active1 = false;
+                    } else if rc == 0 {
+                        bytes_buf_clear(&hex);
+                        sha256_finalize_slot_hex(1u32, &hex);
+                        record_batch_hex(&res_hex, &res_status, fidx1, &hex);
+                        file_close_ignore(fh);
+                        active1 = false;
+                    } else {
+                        unsafe { raw_write::<U32>(lens_base + 4usize, u32_from_i32_bits(rc)); }
+                    }
+                }
+            }
+        }
+        if active2 {
+            match f2 {
+                Err(_) => { active2 = false; }
+                Ok(fh) => {
+                    let rc = fill_raw_from_rbuf_code(rbuf2, bufs_base + usize_from_u32(READ_BUF_CAP * 2u32), READ_BUF_CAP);
+                    if rc < 0 {
+                        res_status[fidx2] = rc;
+                        file_close_ignore(fh);
+                        active2 = false;
+                    } else if rc == 0 {
+                        bytes_buf_clear(&hex);
+                        sha256_finalize_slot_hex(2u32, &hex);
+                        record_batch_hex(&res_hex, &res_status, fidx2, &hex);
+                        file_close_ignore(fh);
+                        active2 = false;
+                    } else {
+                        unsafe { raw_write::<U32>(lens_base + 8usize, u32_from_i32_bits(rc)); }
+                    }
+                }
+            }
+        }
+
+        // Hash up to 3 active slots in parallel across 2 spawn workers + main thread!
+        let n0 = unsafe { raw_read::<U32>(lens_base) };
+        let n1 = unsafe { raw_read::<U32>(lens_base + 4usize) };
+        let n2 = unsafe { raw_read::<U32>(lens_base + 8usize) };
+        if n0 > 0u32 && n1 > 0u32 && n2 > 0u32 {
+            let w0 = spawn sha256_slot_worker(0u32);
+            let w1 = spawn sha256_slot_worker(1u32);
+            let _ = sha256_slot_worker(2u32);
+            let _ = join w0;
+            let _ = join w1;
+        } else if n0 > 0u32 && n1 > 0u32 {
+            let w0 = spawn sha256_slot_worker(0u32);
+            let _ = sha256_slot_worker(1u32);
+            let _ = join w0;
+        } else if n0 > 0u32 && n2 > 0u32 {
+            let w0 = spawn sha256_slot_worker(0u32);
+            let _ = sha256_slot_worker(2u32);
+            let _ = join w0;
+        } else if n1 > 0u32 && n2 > 0u32 {
+            let w1 = spawn sha256_slot_worker(1u32);
+            let _ = sha256_slot_worker(2u32);
+            let _ = join w1;
+        } else {
+            if n0 > 0u32 { let _ = sha256_slot_worker(0u32); }
+            if n1 > 0u32 { let _ = sha256_slot_worker(1u32); }
+            if n2 > 0u32 { let _ = sha256_slot_worker(2u32); }
+        }
+    }
+
+    // Emit results in exact command-line order.
+    let line_buf: Array<U8> = [];
+    let label: Array<U8> = [];
+    var any_err = false;
+    var li = 0u32;
+    while li < count {
+        let g = base + li;
+        let fl = file_flags[g];
+        let st = res_status[li];
+        bytes_buf_clear(&hex);
+        bytes_buf_clear(&label);
+        if st == 1 {
+            label.push(b'-');
+            let rc = hash_stdin_code(rbuf0, ALG_SHA256, &hex);
+            if rc < 0 {
+                let _ = writer_flush_ok(out);
+                report_io_err_code(&label, rc);
+                any_err = true;
+            } else {
+                if !emit_digest_line(out, &line_buf, ALG_SHA256, tag_mode, &hex, &label) {
+                    any_err = true;
+                }
+            }
+        } else {
+            if (fl & 2u8) != 0u8 {
+                let _ = bytes_append_string(&label, "./-");
+            } else {
+                let _ = bytes_slice_append(&label, files_buf, file_starts[g], file_ends[g]);
+            }
+            if st < 0 {
+                let _ = writer_flush_ok(out);
+                report_io_err_code(&label, st);
+                any_err = true;
+            } else {
+                let _ = bytes_slice_append(&hex, &res_hex, li * 64u32, (li + 1u32) * 64u32);
+                if !emit_digest_line(out, &line_buf, ALG_SHA256, tag_mode, &hex, &label) {
+                    any_err = true;
+                }
+            }
+        }
+        li = li + 1u32;
+    }
+    !any_err
+}
+
+// ============================================================================
+// GNU escaping & formatting
+// ============================================================================
+
+local fn needs_escape(path: &Array<U8>) -> Bool {
+    let n = path.length;
+    var i = 0u32;
+    while i < n {
+        let c = path[i];
+        if c == b'\\' || c == b'\n' || c == b'\r' { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+local fn push_escaped(out: &Array<U8>, path: &Array<U8>) -> Unit {
+    let n = path.length;
+    var i = 0u32;
+    while i < n {
+        let c = path[i];
+        if c == b'\\' {
+            out.push(b'\\');
+            out.push(b'\\');
+        } else if c == b'\n' {
+            out.push(b'\\');
+            out.push(b'n');
+        } else if c == b'\r' {
+            out.push(b'\\');
+            out.push(b'r');
+        } else {
+            out.push(c);
+        }
+        i = i + 1u32;
+    }
+}
+
+local fn unescape_path(src: &Array<U8>, start: U32, end: U32, out: &Array<U8>) -> Bool {
+    bytes_buf_clear(out);
+    var i = start;
+    while i < end {
+        let c = src[i];
+        if c == b'\\' {
+            if i + 1u32 >= end { return false; }
+            let d = src[i + 1u32];
+            if d == b'\\' { out.push(b'\\'); }
+            else if d == b'n' { out.push(b'\n'); }
+            else if d == b'r' { out.push(b'\r'); }
+            else { return false; }
+            i = i + 2u32;
+        } else {
+            out.push(c);
+            i = i + 1u32;
+        }
+    }
+    true
+}
+
+local fn emit_digest_line(
+    out: &Writer,
+    line_buf: &Array<U8>,
+    alg: U32,
+    tag_mode: Bool,
+    hex: &Array<U8>,
+    label: &Array<U8>,
+) -> Bool {
+    bytes_buf_clear(line_buf);
+    let esc = needs_escape(label);
+    if esc { line_buf.push(b'\\'); }
+    if tag_mode {
+        let _ = bytes_append_string(line_buf, if alg == ALG_BLAKE3 { "BLAKE3 (" } else { "SHA256 (" });
+        if esc { push_escaped(line_buf, label); } else { let _ = bytes_append_buf(line_buf, label); }
+        let _ = bytes_append_string(line_buf, ") = ");
+        let _ = bytes_append_buf(line_buf, hex);
+        line_buf.push(b'\n');
+    } else {
+        let _ = bytes_append_buf(line_buf, hex);
+        line_buf.push(b' ');
+        line_buf.push(b' ');
+        if esc { push_escaped(line_buf, label); } else { let _ = bytes_append_buf(line_buf, label); }
+        line_buf.push(b'\n');
+    }
+    out.write_all(line_buf) is Result::Ok(_)
+}
+
+local fn io_err_name(err: IoError) -> String {
+    match err {
+        IoNotFound => "No such file or directory"
+        PermissionDenied => "Permission denied"
+        IsDirectory => "Is a directory"
+        NotDirectory => "Not a directory"
+        InvalidData => "Invalid argument"
+        BrokenPipe => "Broken pipe"
+        UnexpectedEof => "Unexpected EOF"
+        _ => "I/O error"
+    }
+}
+
+local fn report_io_err(path: &Array<U8>, err: IoError) -> Unit {
+    let msg: Array<U8> = [];
+    let _ = bytes_append_string(&msg, "dwhash: ");
+    if needs_escape(path) {
+        msg.push(b'\\');
+        push_escaped(&msg, path);
+    } else {
+        let _ = bytes_append_buf(&msg, path);
+    }
+    let _ = bytes_append_string(&msg, ": ");
+    let _ = bytes_append_string(&msg, io_err_name(err));
+    let _ = write_err_ln_bytes(&msg);
+}
+
+local fn report_io_err_code(path: &Array<U8>, code: I32) -> Unit {
+    report_io_err(path, io_error_from_code(code));
+}
+
+// ============================================================================
+// Check mode (-c / --check)
+// ============================================================================
+
+local fn is_hex64(buf: &Array<U8>, start: U32) -> Bool {
+    if start + 64u32 > buf.length { return false; }
+    var i = 0u32;
+    while i < 64u32 {
+        if !ascii_is_hex_digit(buf[start + i]) { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn hex_eq_ci64(a: &Array<U8>, a_off: U32, b: &Array<U8>, b_off: U32) -> Bool {
+    var i = 0u32;
+    while i < 64u32 {
+        if ascii_lower(a[a_off + i]) != ascii_lower(b[b_off + i]) { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn check_reader(
+    r: &Reader,
+    default_alg: U32,
+    alg_explicit: Bool,
+    quiet: Bool,
+    rbuf: &Array<U64>,
+    out: &Writer,
+) -> Bool {
+    let line: Array<U8> = [];
+    let path: Array<U8> = [];
+    let actual_hex: Array<U8> = [];
+    let expected_hex: Array<U8> = [];
+    let out_line: Array<U8> = [];
+    var any_fail = false;
+    var valid_lines = 0u32;
+
+    while true {
+        bytes_buf_clear(&line);
+        let lrc = reader_read_line_code(r, &line, 65536u32);
+        if lrc < 0 { return false; }
+        if lrc == 0 { break; }
+        if line.length == 0u32 { continue; }
+        var pos = 0u32;
+        var escaped = false;
+        if line[0u32] == b'\\' {
+            escaped = true;
+            pos = 1u32;
+        }
+        var line_alg = default_alg;
+        var parsed = false;
+
+        if bytes_slice_eq_str(&line, pos, pos + 8u32, "SHA256 (") || bytes_slice_eq_str(&line, pos, pos + 8u32, "BLAKE3 (") {
+            let is_b3 = line[pos] == b'B';
+            if !alg_explicit || (is_b3 && default_alg == ALG_BLAKE3) || (!is_b3 && default_alg == ALG_SHA256) {
+                line_alg = if is_b3 { ALG_BLAKE3 } else { ALG_SHA256 };
+                let name_start = pos + 8u32;
+                if line.length >= name_start + 68u32 {
+                    let sep_pos = line.length - 68u32;
+                    if bytes_slice_eq_str(&line, sep_pos, sep_pos + 4u32, ") = ") && is_hex64(&line, sep_pos + 4u32) {
+                        bytes_buf_clear(&expected_hex);
+                        let _ = bytes_slice_append(&expected_hex, &line, sep_pos + 4u32, line.length);
+                        if escaped {
+                            parsed = unescape_path(&line, name_start, sep_pos, &path);
+                        } else {
+                            bytes_buf_clear(&path);
+                            let _ = bytes_slice_append(&path, &line, name_start, sep_pos);
+                            parsed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !parsed && is_hex64(&line, pos) && pos + 66u32 < line.length {
+            let c0 = line[pos + 64u32];
+            let c1 = line[pos + 65u32];
+            if c0 == b' ' && (c1 == b' ' || c1 == b'*') {
+                bytes_buf_clear(&expected_hex);
+                let _ = bytes_slice_append(&expected_hex, &line, pos, pos + 64u32);
+                if escaped {
+                    parsed = unescape_path(&line, pos + 66u32, line.length, &path);
+                } else {
+                    bytes_buf_clear(&path);
+                    let _ = bytes_slice_append(&path, &line, pos + 66u32, line.length);
+                    parsed = true;
+                }
+            }
+        }
+
+        if !parsed || path.length == 0u32 {
+            continue;
+        }
+        valid_lines = valid_lines + 1u32;
+        bytes_buf_clear(&actual_hex);
+        let hrc = if bytes_buf_eq_str(&path, "-") {
+            hash_stdin_code(rbuf, line_alg, &actual_hex)
+        } else {
+            hash_file_path_code(&path, line_alg, rbuf, &actual_hex)
+        };
+        bytes_buf_clear(&out_line);
+        if needs_escape(&path) {
+            out_line.push(b'\\');
+            push_escaped(&out_line, &path);
+        } else {
+            let _ = bytes_append_buf(&out_line, &path);
+        }
+        if hrc < 0 {
+            let _ = writer_flush_ok(out);
+            report_io_err_code(&path, hrc);
+            let _ = bytes_append_string(&out_line, ": FAILED open or read\n");
+            let _ = writer_write_ok(out, &out_line);
+            any_fail = true;
+        } else {
+            if hex_eq_ci64(&actual_hex, 0u32, &expected_hex, 0u32) {
+                if !quiet {
+                    let _ = bytes_append_string(&out_line, ": OK\n");
+                    let _ = writer_write_ok(out, &out_line);
+                }
+            } else {
+                let _ = bytes_append_string(&out_line, ": FAILED\n");
+                let _ = writer_write_ok(out, &out_line);
+                any_fail = true;
+            }
+        }
+    }
+    !any_fail && valid_lines > 0u32
+}
+
+local fn check_file_path_ok(
+    path: &Array<U8>,
+    alg: U32,
+    alg_explicit: Bool,
+    quiet: Bool,
+    rbuf: &Array<U64>,
+    out: &Writer,
+) -> Bool {
+    match File::open_read_bytes(path) {
+        Err(e) => {
+            let _ = writer_flush_ok(out);
+            report_io_err(path, e);
+            false
+        }
+        Ok(f) => {
+            let fr = f.reader_with_cap(65536u32);
+            let ok = check_reader(&fr, alg, alg_explicit, quiet, rbuf, out);
+            file_close_ignore(f);
+            ok
+        }
+    }
+}
+
+local fn check_stdin_ok(
+    alg: U32,
+    alg_explicit: Bool,
+    quiet: Bool,
+    rbuf: &Array<U64>,
+    out: &Writer,
+) -> Bool {
+    let sr = Reader::stdin_with_cap(65536u32);
+    check_reader(&sr, alg, alg_explicit, quiet, rbuf, out)
+}
+
+// ============================================================================
+// Usage & CLI parsing
+// ============================================================================
+
+local fn print_help() -> Unit {
+    let _ = write("usage: dwhash [OPTION]... [FILE]...\n");
+    let _ = write("Print or check SHA-256 (default) or BLAKE3 checksums.\n");
+    let _ = write("  -a, --algorithm NAME   sha256 (default) or blake3\n");
+    let _ = write("      --sha256           use SHA-256\n");
+    let _ = write("      --blake3           use BLAKE3\n");
+    let _ = write("  -c, --check            read checksums from FILEs and check them\n");
+    let _ = write("      --tag              create a BSD-style checksum\n");
+    let _ = write("  -q, --quiet            do not print OK for verified files in --check mode\n");
+    let _ = write("  -h, --help             show this help\n");
+    let _ = write("  -V, --version          show version\n");
+}
+
+local fn parse_alg_name(buf: &Array<U8>) -> I32 {
+    if bytes_buf_eq_str(buf, "sha256") || bytes_buf_eq_str(buf, "SHA256") || bytes_buf_eq_str(buf, "256") {
+        return 0;
+    }
+    if bytes_buf_eq_str(buf, "blake3") || bytes_buf_eq_str(buf, "BLAKE3") {
+        return 1;
+    }
+    -1
+}
+
+pub fn main() -> I32 {
+    let argc = args_count();
+    var alg = ALG_SHA256;
+    var alg_explicit = false;
+    var check_mode = false;
+    var tag_mode = false;
+    var quiet = false;
+    var literal = false;
+
+    let files_buf: Array<U8> = [];
+    let file_starts: Array<U32> = [];
+    let file_ends: Array<U32> = [];
+    let file_flags: Array<U8> = []; // bit 0 = is_stdin, bit 1 = literal_dash
+
+    let arg: Array<U8> = [];
+    let val: Array<U8> = [];
+    var idx = 1u32;
+    while idx < argc {
+        bytes_buf_clear(&arg);
+        let _ = args_get(idx, &arg);
+        if literal {
+            let st = files_buf.length;
+            let _ = bytes_append_buf(&files_buf, &arg);
+            file_starts.push(st);
+            file_ends.push(files_buf.length);
+            file_flags.push(if bytes_buf_eq_str(&arg, "-") { 2u8 } else { 0u8 });
+            idx = idx + 1u32;
+            continue;
+        }
+        if bytes_buf_eq_str(&arg, "--") {
+            literal = true;
+            idx = idx + 1u32;
+            continue;
+        }
+        if bytes_buf_eq_str(&arg, "-") {
+            file_starts.push(files_buf.length);
+            file_ends.push(files_buf.length);
+            file_flags.push(1u8);
+            idx = idx + 1u32;
+            continue;
+        }
+        if bytes_buf_eq_str(&arg, "-h") || bytes_buf_eq_str(&arg, "--help") {
+            print_help();
+            return 0;
+        }
+        if bytes_buf_eq_str(&arg, "-V") || bytes_buf_eq_str(&arg, "--version") {
+            let _ = write_ln("dwhash 0.1.0");
+            return 0;
+        }
+        if bytes_buf_eq_str(&arg, "--sha256") {
+            alg = ALG_SHA256;
+            alg_explicit = true;
+            idx = idx + 1u32;
+            continue;
+        }
+        if bytes_buf_eq_str(&arg, "--blake3") {
+            alg = ALG_BLAKE3;
+            alg_explicit = true;
+            idx = idx + 1u32;
+            continue;
+        }
+        if bytes_buf_eq_str(&arg, "-c") || bytes_buf_eq_str(&arg, "--check") {
+            check_mode = true;
+            idx = idx + 1u32;
+            continue;
+        }
+        if bytes_buf_eq_str(&arg, "--tag") {
+            tag_mode = true;
+            idx = idx + 1u32;
+            continue;
+        }
+        if bytes_buf_eq_str(&arg, "-q") || bytes_buf_eq_str(&arg, "--quiet") {
+            quiet = true;
+            idx = idx + 1u32;
+            continue;
+        }
+        if bytes_buf_eq_str(&arg, "-a") || bytes_buf_eq_str(&arg, "--algorithm") {
+            if idx + 1u32 >= argc {
+                let _ = write_err_ln("dwhash: option requires an argument -- algorithm");
+                return 2;
+            }
+            bytes_buf_clear(&val);
+            let _ = args_get(idx + 1u32, &val);
+            let parsed = parse_alg_name(&val);
+            if parsed < 0 {
+                let _ = write_err_ln("dwhash: unknown algorithm; expected sha256 or blake3");
+                return 2;
+            }
+            alg = if parsed == 1 { ALG_BLAKE3 } else { ALG_SHA256 };
+            alg_explicit = true;
+            idx = idx + 2u32;
+            continue;
+        }
+        if bytes_buf_starts_with_str(&arg, "--algorithm=") {
+            bytes_buf_clear(&val);
+            let _ = bytes_slice_append(&val, &arg, 12u32, arg.length);
+            let parsed = parse_alg_name(&val);
+            if parsed < 0 {
+                let _ = write_err_ln("dwhash: unknown algorithm; expected sha256 or blake3");
+                return 2;
+            }
+            alg = if parsed == 1 { ALG_BLAKE3 } else { ALG_SHA256 };
+            alg_explicit = true;
+            idx = idx + 1u32;
+            continue;
+        }
+        if arg.length > 1u32 && arg[0u32] == b'-' {
+            let _ = write_err_ln("dwhash: invalid option; try `dwhash --help`");
+            return 2;
+        }
+        let st = files_buf.length;
+        let _ = bytes_append_buf(&files_buf, &arg);
+        file_starts.push(st);
+        file_ends.push(files_buf.length);
+        file_flags.push(0u8);
+        idx = idx + 1u32;
+    }
+
+    let rbuf0: Array<U64> = [];
+    let rbuf1: Array<U64> = [];
+    let rbuf2: Array<U64> = [];
+    let out = Writer::stdout_with_cap(OUT_BUF_CAP);
+    let hex: Array<U8> = [];
+    let line_buf: Array<U8> = [];
+    let path: Array<U8> = [];
+    let label: Array<U8> = [];
+
+    let nfiles = file_flags.length;
+    var any_err = false;
+
+    if check_mode {
+        if nfiles == 0u32 {
+            if !check_stdin_ok(alg, alg_explicit, quiet, &rbuf0, &out) {
+                any_err = true;
+            }
+        } else {
+            var fi = 0u32;
+            while fi < nfiles {
+                if (file_flags[fi] & 1u8) != 0u8 {
+                    if !check_stdin_ok(alg, alg_explicit, quiet, &rbuf0, &out) {
+                        any_err = true;
+                    }
+                } else {
+                    bytes_buf_clear(&path);
+                    let _ = bytes_slice_append(&path, &files_buf, file_starts[fi], file_ends[fi]);
+                    if !check_file_path_ok(&path, alg, alg_explicit, quiet, &rbuf0, &out) {
+                        any_err = true;
+                    }
+                }
+                fi = fi + 1u32;
+            }
+        }
+        let _ = writer_flush_ok(&out);
+        return if any_err { 1 } else { 0 };
+    }
+
+    if nfiles == 0u32 {
+        bytes_buf_clear(&hex);
+        bytes_buf_clear(&label);
+        label.push(b'-');
+        let rc = hash_stdin_code(&rbuf0, alg, &hex);
+        if rc < 0 {
+            report_io_err_code(&label, rc);
+            any_err = true;
+        } else {
+            if !emit_digest_line(&out, &line_buf, alg, tag_mode, &hex, &label) {
+                any_err = true;
+            }
+        }
+    } else if alg == ALG_SHA256 && nfiles >= 2u32 {
+        var base = 0u32;
+        while base < nfiles {
+            let rem = nfiles - base;
+            let chunk = if rem > 32u32 { 32u32 } else { rem };
+            let bs = BatchSlice::{
+                files_buf: &files_buf
+                file_starts: &file_starts
+                file_ends: &file_ends
+                file_flags: &file_flags
+                rbuf0: &rbuf0
+                rbuf1: &rbuf1
+                rbuf2: &rbuf2
+                base: base
+                count: chunk
+                tag_mode: tag_mode
+            };
+            if !hash_sha256_batch_chunk(&bs, &out) {
+                any_err = true;
+            }
+            base = base + chunk;
+        }
+    } else {
+        var fi = 0u32;
+        while fi < nfiles {
+            bytes_buf_clear(&hex);
+            bytes_buf_clear(&path);
+            bytes_buf_clear(&label);
+            let fl = file_flags[fi];
+            if (fl & 1u8) != 0u8 {
+                label.push(b'-');
+                let rc = hash_stdin_code(&rbuf0, alg, &hex);
+                if rc < 0 {
+                    let _ = writer_flush_ok(&out);
+                    report_io_err_code(&label, rc);
+                    any_err = true;
+                } else {
+                    if !emit_digest_line(&out, &line_buf, alg, tag_mode, &hex, &label) {
+                        any_err = true;
+                    }
+                }
+            } else {
+                let _ = bytes_slice_append(&path, &files_buf, file_starts[fi], file_ends[fi]);
+                if (fl & 2u8) != 0u8 {
+                    let _ = bytes_append_string(&label, "./-");
+                } else {
+                    let _ = bytes_append_buf(&label, &path);
+                }
+                let rc = hash_file_path_code(&path, alg, &rbuf0, &hex);
+                if rc < 0 {
+                    let _ = writer_flush_ok(&out);
+                    report_io_err_code(&label, rc);
+                    any_err = true;
+                } else {
+                    if !emit_digest_line(&out, &line_buf, alg, tag_mode, &hex, &label) {
+                        any_err = true;
+                    }
+                }
+            }
+            fi = fi + 1u32;
+        }
+    }
+
+    if !writer_flush_ok(&out) {
+        any_err = true;
+    }
+    if any_err { 1 } else { 0 }
+}

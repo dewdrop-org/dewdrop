@@ -1,6 +1,8 @@
 #include "bench_common.h"
 #ifdef __x86_64__
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 // Suite 15: BLAKE3, Interval Trees, Gorilla Compression & Combinatorics
@@ -307,12 +309,157 @@ static void b3_hash_8chunks_avx2(const uint8_t *base, uint32_t c0, uint32_t *out
         }
     }
 }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+static inline uint32x4_t b3_rotr16_v4(uint32x4_t x) {
+    return vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(x)));
+}
+static inline uint32x4_t b3_rotr8_v4(uint32x4_t x, uint8x16_t tbl) {
+    return vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(x), tbl));
+}
+static inline uint32x4_t b3_rotr12_v4(uint32x4_t x) {
+    return vsriq_n_u32(vshlq_n_u32(x, 20), x, 12);
+}
+static inline uint32x4_t b3_rotr7_v4(uint32x4_t x) {
+    return vsriq_n_u32(vshlq_n_u32(x, 25), x, 7);
+}
+static inline void b3_transpose4x4_v4(
+    uint32x4_t r0, uint32x4_t r1, uint32x4_t r2, uint32x4_t r3,
+    uint32x4_t *o0, uint32x4_t *o1, uint32x4_t *o2, uint32x4_t *o3
+) {
+    uint32x4_t t0 = vtrn1q_u32(r0, r1);
+    uint32x4_t t1 = vtrn2q_u32(r0, r1);
+    uint32x4_t t2 = vtrn1q_u32(r2, r3);
+    uint32x4_t t3 = vtrn2q_u32(r2, r3);
+    *o0 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+    *o1 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+    *o2 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+    *o3 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+}
+static inline void b3_g_v4(
+    uint32x4_t *a, uint32x4_t *b, uint32x4_t *c, uint32x4_t *d,
+    uint32x4_t x, uint32x4_t y, uint8x16_t rot8_tbl
+) {
+    uint32x4_t va = *a, vb = *b, vc = *c, vd = *d;
+    va = vaddq_u32(vaddq_u32(va, vb), x);
+    vd = b3_rotr16_v4(veorq_u32(vd, va));
+    vc = vaddq_u32(vc, vd);
+    vb = b3_rotr12_v4(veorq_u32(vb, vc));
+    va = vaddq_u32(vaddq_u32(va, vb), y);
+    vd = b3_rotr8_v4(veorq_u32(vd, va), rot8_tbl);
+    vc = vaddq_u32(vc, vd);
+    vb = b3_rotr7_v4(veorq_u32(vb, vc));
+    *a = va; *b = vb; *c = vc; *d = vd;
+}
+static inline uint32x4_t b3_load_u32x4(const uint8_t *p) {
+    uint32_t w[4];
+    memcpy(w, p, 16);
+    return vld1q_u32(w);
+}
+
+static void b3_hash_4chunks_neon(const uint8_t *base, uint32_t c0, uint32_t *out_cvs) {
+    static const uint8_t rot8_arr[16] = {
+        1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12
+    };
+    const uint8x16_t rot8_tbl = vld1q_u8(rot8_arr);
+
+    uint32x4_t cv0 = vdupq_n_u32(B3_IV[0]);
+    uint32x4_t cv1 = vdupq_n_u32(B3_IV[1]);
+    uint32x4_t cv2 = vdupq_n_u32(B3_IV[2]);
+    uint32x4_t cv3 = vdupq_n_u32(B3_IV[3]);
+    uint32x4_t cv4 = vdupq_n_u32(B3_IV[4]);
+    uint32x4_t cv5 = vdupq_n_u32(B3_IV[5]);
+    uint32x4_t cv6 = vdupq_n_u32(B3_IV[6]);
+    uint32x4_t cv7 = vdupq_n_u32(B3_IV[7]);
+
+    uint32_t vc_arr[4] = {c0, c0 + 1u, c0 + 2u, c0 + 3u};
+    uint32x4_t vc = vld1q_u32(vc_arr);
+    uint32x4_t vzero = vdupq_n_u32(0u);
+    uint32x4_t v64 = vdupq_n_u32(64u);
+    uint32x4_t viv0 = vdupq_n_u32(B3_IV[0]);
+    uint32x4_t viv1 = vdupq_n_u32(B3_IV[1]);
+    uint32x4_t viv2 = vdupq_n_u32(B3_IV[2]);
+    uint32x4_t viv3 = vdupq_n_u32(B3_IV[3]);
+
+    const uint8_t *p0 = base;
+    const uint8_t *p1 = base + B3_CHUNK_BYTES;
+    const uint8_t *p2 = base + 2u * B3_CHUNK_BYTES;
+    const uint8_t *p3 = base + 3u * B3_CHUNK_BYTES;
+
+    for (uint32_t b = 0; b < 16u; b++) {
+        uint32_t off = b * 64u;
+        uint32x4_t mv[16];
+        b3_transpose4x4_v4(
+            b3_load_u32x4(p0 + off), b3_load_u32x4(p1 + off),
+            b3_load_u32x4(p2 + off), b3_load_u32x4(p3 + off),
+            &mv[0], &mv[1], &mv[2], &mv[3]
+        );
+        b3_transpose4x4_v4(
+            b3_load_u32x4(p0 + off + 16u), b3_load_u32x4(p1 + off + 16u),
+            b3_load_u32x4(p2 + off + 16u), b3_load_u32x4(p3 + off + 16u),
+            &mv[4], &mv[5], &mv[6], &mv[7]
+        );
+        b3_transpose4x4_v4(
+            b3_load_u32x4(p0 + off + 32u), b3_load_u32x4(p1 + off + 32u),
+            b3_load_u32x4(p2 + off + 32u), b3_load_u32x4(p3 + off + 32u),
+            &mv[8], &mv[9], &mv[10], &mv[11]
+        );
+        b3_transpose4x4_v4(
+            b3_load_u32x4(p0 + off + 48u), b3_load_u32x4(p1 + off + 48u),
+            b3_load_u32x4(p2 + off + 48u), b3_load_u32x4(p3 + off + 48u),
+            &mv[12], &mv[13], &mv[14], &mv[15]
+        );
+
+        uint32_t fl = (b == 0u ? B3_CHUNK_START : 0u) | (b == 15u ? B3_CHUNK_END : 0u);
+        uint32x4_t v0 = cv0, v1 = cv1, v2 = cv2, v3 = cv3;
+        uint32x4_t v4 = cv4, v5 = cv5, v6 = cv6, v7 = cv7;
+        uint32x4_t v8 = viv0, v9 = viv1, v10 = viv2, v11 = viv3;
+        uint32x4_t v12 = vc, v13 = vzero, v14 = v64, v15 = vdupq_n_u32(fl);
+
+        for (uint32_t r = 0; r < 7u; r++) {
+            const uint8_t *s = B3_MSG_SCHED[r];
+            b3_g_v4(&v0, &v4, &v8,  &v12, mv[s[0]],  mv[s[1]],  rot8_tbl);
+            b3_g_v4(&v1, &v5, &v9,  &v13, mv[s[2]],  mv[s[3]],  rot8_tbl);
+            b3_g_v4(&v2, &v6, &v10, &v14, mv[s[4]],  mv[s[5]],  rot8_tbl);
+            b3_g_v4(&v3, &v7, &v11, &v15, mv[s[6]],  mv[s[7]],  rot8_tbl);
+            b3_g_v4(&v0, &v5, &v10, &v15, mv[s[8]],  mv[s[9]],  rot8_tbl);
+            b3_g_v4(&v1, &v6, &v11, &v12, mv[s[10]], mv[s[11]], rot8_tbl);
+            b3_g_v4(&v2, &v7, &v8,  &v13, mv[s[12]], mv[s[13]], rot8_tbl);
+            b3_g_v4(&v3, &v4, &v9,  &v14, mv[s[14]], mv[s[15]], rot8_tbl);
+        }
+
+        cv0 = veorq_u32(v0, v8);
+        cv1 = veorq_u32(v1, v9);
+        cv2 = veorq_u32(v2, v10);
+        cv3 = veorq_u32(v3, v11);
+        cv4 = veorq_u32(v4, v12);
+        cv5 = veorq_u32(v5, v13);
+        cv6 = veorq_u32(v6, v14);
+        cv7 = veorq_u32(v7, v15);
+    }
+
+    uint32x4_t o0_lo, o1_lo, o2_lo, o3_lo;
+    uint32x4_t o0_hi, o1_hi, o2_hi, o3_hi;
+    b3_transpose4x4_v4(cv0, cv1, cv2, cv3, &o0_lo, &o1_lo, &o2_lo, &o3_lo);
+    b3_transpose4x4_v4(cv4, cv5, cv6, cv7, &o0_hi, &o1_hi, &o2_hi, &o3_hi);
+    vst1q_u32(out_cvs, o0_lo);
+    vst1q_u32(out_cvs + 4u, o0_hi);
+    vst1q_u32(out_cvs + 8u, o1_lo);
+    vst1q_u32(out_cvs + 12u, o1_hi);
+    vst1q_u32(out_cvs + 16u, o2_lo);
+    vst1q_u32(out_cvs + 20u, o2_hi);
+    vst1q_u32(out_cvs + 24u, o3_lo);
+    vst1q_u32(out_cvs + 28u, o3_hi);
+}
 #endif
 
 static uint64_t bench_blake3_optimized(void) {
 #ifdef __x86_64__
     for (uint32_t c = 0; c < B3_CHUNKS; c += 8u) {
         b3_hash_8chunks_avx2(g_b3_msg + c * B3_CHUNK_BYTES, c, g_b3_cvs + c * 8u);
+    }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    for (uint32_t c = 0; c < B3_CHUNKS; c += 4u) {
+        b3_hash_4chunks_neon(g_b3_msg + c * B3_CHUNK_BYTES, c, g_b3_cvs + c * 8u);
     }
 #else
     for (uint32_t c = 0; c < B3_CHUNKS; c++) {
