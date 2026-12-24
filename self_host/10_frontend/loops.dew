@@ -418,6 +418,182 @@ fn loop_can_reclaim_scratch(tape: Words, module: Words, context: U32, mark: U32,
     true
 }
 
+fn loop_has_unreclaimed_alloc(tape: Words, mark: U32, stop: U32) -> Bool {
+    if stop < TAPE_STRIDE { return false; }
+    if mark > stop - TAPE_STRIDE { return false; }
+    var row = mark + TAPE_STRIDE;
+    if row > stop { return false; }
+    var sdepth = 0u32;
+    while stop - row >= TAPE_STRIDE {
+        invariant row <= stop
+        decreases stop - row
+        let op = tape[row];
+        if op == OP_SCRATCH_MARK {
+            sdepth = sdepth + 1u32;
+        } else if op == OP_SCRATCH_RESTORE {
+            if sdepth > 0u32 { sdepth = sdepth - 1u32; }
+        } else if sdepth == 0u32 {
+            if op == OP_OBJECT_ALLOC && (tape[row + 1] & 512) == 0 {
+                return true;
+            }
+            if op == OP_OBJECT_COPY {
+                return true;
+            }
+            if op == OP_CALL && owned_array(tape[row + 6]) {
+                return true;
+            }
+            if op == OP_RUNTIME_CALL {
+                let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+                if svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8 {
+                    return true;
+                }
+            }
+        }
+        row = row + TAPE_STRIDE;
+    }
+    false
+}
+
+local fn maybe_warn_loop_alloc(tape: Words, module: Words, mark: U32, stop: U32, span: U64) -> Unit {
+    if !has_module_info(module) { return; }
+    let bit = module[module_info(module) + 43] & NATIVE_CHECK_WARN_LOOP_ALLOC;
+    if bit == 0u32 { return; }
+    prove bit != 0u32
+    if freestanding_module(module) { return; }
+    if loop_has_unreclaimed_alloc(tape, mark, stop) {
+        let _ = compile_warning(u32_low(span), u32_high(span), WARN_LOOP_ALLOC);
+    }
+}
+
+local fn scratch_type_escapes(module: Words, ty: U32) -> Bool {
+    returns(ok => !ok || ty != TY_U32)
+    if ty == TY_U32 { return false; }
+    is_aggregate_repr(module, ty) || owned_array(ty) || array_reference(ty) ||
+        repr_type(module, ty) == TY_STR_VIEW || type_can_contain_str_view(module, ty, 0)
+}
+
+fn scratch_block_escape_check(
+    tape: Words,
+    module: Words,
+    mark: U32,
+    start_len: U32,
+    end_len: U32,
+    val: U32
+) -> U32 {
+    returns(d => d == 0u32 || d == DIAG_SCRATCH_ESCAPE || d == DIAG_SCRATCH_CONTROL)
+    if val > 1u32 && val >= mark && val + TAPE_STRIDE <= tape.length {
+        if scratch_type_escapes(module, tape[val + 6]) {
+            return DIAG_SCRATCH_ESCAPE;
+        }
+    }
+    // Reject reassigning an outer aggregate/array/ref/StrView `var` to a scratch-allocated value.
+    var b = tape[1];
+    var bsteps = 0u32;
+    while bsteps < 4096u32 && b >= TAPE_FIRST_ROW && b + TAPE_STRIDE <= tape.length {
+        invariant bsteps <= 4096u32
+        decreases 4096u32 - bsteps
+        if b < mark && tape[b] == OP_BINDING {
+            let cur = unalias(tape, tape[b + 3]);
+            if cur >= mark && cur + TAPE_STRIDE <= tape.length &&
+                scratch_type_escapes(module, tape[cur + 6]) {
+                return DIAG_SCRATCH_ESCAPE;
+            }
+        }
+        let next_b = tape[b + 4];
+        if next_b >= b { break; }
+        b = next_b;
+        bsteps = bsteps + 1u32;
+    }
+    if start_len > end_len || end_len > tape.length { return 0u32; }
+    var has_local_span = false;
+    var has_outer_span_call = false;
+    var row = start_len;
+    while end_len - row >= TAPE_STRIDE {
+        invariant row <= end_len
+        decreases end_len - row
+        let op = tape[row];
+        if op == OP_EDGE {
+            let tgt = tape[row + 2];
+            if tgt == 0u32 || tgt < mark { return DIAG_SCRATCH_CONTROL; }
+        } else if op == OP_BRANCH {
+            let y = tape[row + 2];
+            let n = tape[row + 6];
+            if (y != 0u32 && y < mark) || (n != 0u32 && n < mark) {
+                return DIAG_SCRATCH_CONTROL;
+            }
+        } else if op == OP_RETURN {
+            let rv = tape[row + 1];
+            if rv > 1u32 && rv >= mark && rv + TAPE_STRIDE <= tape.length &&
+                scratch_type_escapes(module, tape[rv + 6]) {
+                return DIAG_SCRATCH_ESCAPE;
+            }
+        } else if op == OP_SPAN_MAKE && tape[row + 3] != 0u32 {
+            has_local_span = true;
+        } else if op == OP_OBJECT_STORE {
+            let dst = unalias(tape, tape[row + 1]);
+            if is_outer_of_mark(tape, dst, mark) {
+                let sv = tape[row + 2];
+                if sv > 1u32 && sv + TAPE_STRIDE <= tape.length &&
+                    scratch_type_escapes(module, tape[sv + 6]) {
+                    return DIAG_SCRATCH_ESCAPE;
+                }
+                if dst >= TAPE_FIRST_ROW && dst + TAPE_STRIDE <= tape.length &&
+                    type_can_contain_str_view(module, tape[dst + 6], 0) {
+                    has_outer_span_call = true;
+                }
+            }
+        } else if op == OP_OBJECT_REPLACE {
+            let rdst = unalias(tape, tape[row + 1]);
+            let rsrc = unalias(tape, tape[row + 2]);
+            if is_outer_of_mark(tape, rdst, mark) && rsrc >= mark &&
+                rsrc + TAPE_STRIDE <= tape.length && scratch_type_escapes(module, tape[rsrc + 6]) {
+                return DIAG_SCRATCH_ESCAPE;
+            }
+        } else if op == OP_OBJECT_REGION {
+            if is_outer_of_mark(tape, tape[row + 1], mark) { return DIAG_SCRATCH_ESCAPE; }
+        } else if op == OP_CALL {
+            var link = tape[row + 2];
+            var lsteps = 0u32;
+            while lsteps < 32u32 && link >= TAPE_FIRST_ROW && link + TAPE_STRIDE <= tape.length {
+                invariant lsteps <= 32u32
+                decreases 32u32 - lsteps
+                let av = unalias(tape, tape[link + 1]);
+                if av >= TAPE_FIRST_ROW && av + TAPE_STRIDE <= tape.length {
+                    let aty = tape[av + 6];
+                    if (array_view(aty) || nominal_ref(aty)) &&
+                        type_can_contain_str_view(module, aty, 0) &&
+                        is_outer_of_mark(tape, av, mark) {
+                        has_outer_span_call = true;
+                    }
+                }
+                link = tape[link + 2];
+                lsteps = lsteps + 1u32;
+            }
+        } else if op == OP_RUNTIME_CALL {
+            let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_SLOT || svc == SVC_VIEW_SLOT {
+                let args = tape[row + 2];
+                if args == 0u32 || !is_definitely_outer_of_mark(tape, tape[args + 1], mark) {
+                    has_local_span = true;
+                }
+            } else if svc == SVC_ARRAY_PUSH_WORDS || svc == SVC_ARRAY_SET_WORDS {
+                let args = tape[row + 2];
+                if args >= TAPE_FIRST_ROW && args + TAPE_STRIDE <= tape.length {
+                    let a0 = unalias(tape, tape[args + 1]);
+                    if a0 >= TAPE_FIRST_ROW && a0 + TAPE_STRIDE <= tape.length &&
+                        is_outer_of_mark(tape, a0, mark) &&
+                        type_can_contain_str_view(module, tape[a0 + 6], 0) {
+                        return DIAG_SCRATCH_ESCAPE;
+                    }
+                }
+            }
+        }
+        row = row + TAPE_STRIDE;
+    }
+    if has_local_span && has_outer_span_call { return DIAG_SCRATCH_ESCAPE; }
+    0u32
+}
+
 fn loop_has_continue(tape: Words, header: U32, loop_mark: U32, stop: U32) -> Bool {
     if stop < 7 { return false; }
     if loop_mark > stop - 7 { return false; }
@@ -667,7 +843,10 @@ recursive fn while_body(bounds: U64, nesting: U32, module: Words, caller: U32, t
             }
         }
         let reclaim = loop_can_reclaim_scratch(tape, module, context, loop_mark, tape.length);
-        if !reclaim { tape[loop_mark] = OP_TOMBSTONE; }
+        if !reclaim {
+            maybe_warn_loop_alloc(tape, module, loop_mark, tape.length, u32_pair(u32_low(bounds), u32_low(open)));
+            tape[loop_mark] = OP_TOMBSTONE;
+        }
         let no_simd_bit = if (module[module_info(module) + 63] & 4) != 0 { 256u32 } else { 0u32 };
         let rvv_bit = if no_simd_bit == 0 && (module[module_info(module) + 43] & NATIVE_CHECK_RVV) != 0 { 512u32 } else { 0u32 };
         let vec_target = module[module_info(module) + 7] | no_simd_bit | rvv_bit;
@@ -807,6 +986,7 @@ recursive fn for_body(bounds: U64, nesting: U32, module: Words, caller: U32, tap
             patch_loop_continue_restores(tape, header, loop_mark, tape.length);
             value_node(tape, OP_SCRATCH_RESTORE, loop_mark, 0, 0);
         } else {
+            maybe_warn_loop_alloc(tape, module, loop_mark, tape.length, u32_pair(start, u32_low(open)));
             tape[loop_mark] = OP_TOMBSTONE;
         }
         loop_edge(tape, context, true);

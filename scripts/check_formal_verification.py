@@ -3518,6 +3518,167 @@ fn run_case_forged_wf_ind_spoofed_phi(err: Words) -> U32 {
     0u32
 }
 
+// Wave 3 (Item 4): Mini-tape structural CFG/acyclicity/operand-bounds & forbidden-op validation in K_CORE.
+fn run_case_forged_mini_tape_validation(err: Words) -> U32 {
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 10u32, 10u32, 0u32];
+    let pt: Array<U32> = [
+        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    // (a) Forged forward/cyclic local operand reference (local 0 references local 7 before definition)
+    let ps_fwd: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG, 7u32, 14u32, 0u32,
+        OP_I32_LT_U, 7u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_CONST, 20u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &tape, &ps_fwd, err) || err[0] != PCHK_ERR_BAD_SHAPE { return 210u32; }
+    // (b) Forged out-of-bounds host row reference (row 777 > tape.length)
+    let ps_oob: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        OP_CONST, 20u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_LT_U, 777u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &tape, &ps_oob, err) || err[0] != PCHK_ERR_BAD_SHAPE { return 211u32; }
+    // (c) Forged backward OP_BRANCH in mini-tape (targets local 0 from local 14)
+    let ps_bbr: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 21u32, 0u32,
+        OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_BRANCH, PSIDE_LOCAL_TAG | 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG
+    ];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &tape, &ps_bbr, err) || err[0] != PCHK_ERR_BAD_SHAPE { return 212u32; }
+    // (d) Forged forbidden OP_CALL_INDIRECT inside mini-tape
+    let ps_ind: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG, 7u32, 7u32, 0u32,
+        OP_CALL_INDIRECT, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &tape, &ps_ind, err) || err[0] != PCHK_ERR_BAD_SHAPE { return 213u32; }
+    0u32
+}
+
+// Wave 3 (Item 4): K_CORE lemma-summary claim filter rejects inverted intervals, OOB param ordinals, and irreflexive `<`.
+fn run_case_forged_lemma_claim_filter(err: Words) -> U32 {
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32];
+    let pt: Array<U32> = [PF_CONST, 0u32, 7u32, U32_MAX];
+    // (a) Forged inverted UINTERVAL (lo=10 > hi=5) in PFACT_SCOPE_LEMMA contract
+    let ps_inv: Array<U32> = [
+        100u32, 0u32, 0u32, 4u32,
+        200u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 10u32, 5u32, PFACT_SCOPE_LEMMA
+    ];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &tape, &ps_inv, err) || err[0] != PCHK_ERR_BAD_SHAPE { return 214u32; }
+    // (b) Forged OOB param ordinal (tgt=2 >= arity=1)
+    let ps_oob: Array<U32> = [
+        100u32, 0u32, 0u32, 4u32,
+        200u32, 1u32, PFACT_UINTERVAL, 2u32, 0u32, 0u32, 5u32, PFACT_SCOPE_LEMMA
+    ];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &tape, &ps_oob, err) || err[0] != PCHK_ERR_BAD_SHAPE { return 215u32; }
+    // (c) Forged irreflexive PFACT_REL_LT(0, 0)
+    let ps_irr: Array<U32> = [
+        100u32, 0u32, 0u32, 4u32,
+        200u32, 2u32, PFACT_REL_LT, 0u32, 0u32, 0u32, 0u32, PFACT_SCOPE_LEMMA
+    ];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &tape, &ps_irr, err) || err[0] != PCHK_ERR_BAD_SHAPE { return 216u32; }
+    0u32
+}
+
+// Wave 3 (Item 4): K_CORE self-recursive PF_MEASURE_DEC accepts guarded `f(n - 1)` and rejects `f(n)` & unguarded `f(n - 1)`.
+fn run_case_valid_and_forged_kcore_recur_measure(err: Words) -> U32 {
+    // Valid recursive function (fn_row=100):
+    //   r7:  OP_PARAM 0 (n: U32)
+    //   r14: OP_CONST 0 (TY_U32)
+    //   r21: OP_CONST 1 (TY_U32)
+    //   r28: OP_I32_GT_U(7, 14) (n > 0)
+    //   r35: OP_BRANCH(28, yes=42, no=77)
+    //   r42: OP_BLOCK (yes: n >= 1)
+    //   r49: OP_I32_SUB(7, 21) (n - 1)
+    //   r56: OP_ARG_LINK(49, 0)
+    //   r63: OP_CALL(100, 56) -> TY_U32
+    //   r70: OP_RETURN(63)
+    //   r77: OP_BLOCK (no)
+    //   r84: OP_RETURN(14)
+    let t_ok: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_GT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_BRANCH, 28u32, 42u32, 0u32, 0u32, 0u32, 77u32,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
+        OP_I32_SUB, 7u32, 21u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_ARG_LINK, 49u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 100u32, 56u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_RETURN, 63u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
+        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let ps_ok: Array<U32> = [
+        100u32, 0u32, 1u32, 0u32,
+        0u32, POB_DECREASES, 0u32, 0u32, PSIDE_PARAM_TAG | 0u32, 7u32, 0u32, 0u32
+    ];
+    let ft_ok: Array<U32> = [
+        PFACT_REL_LE, 0u32, U32_SIGN_BIT | 0u32, 0u32, 0u32, 0u32,
+        PFACT_REL_LT, 0u32, U32_SIGN_BIT | 0u32, 1u32, 0u32, 0u32,
+        PFACT_REL_LT, 0u32, U32_SIGN_BIT | 0u32, 2u32, 1u32, 0u32
+    ];
+    let pt_ok: Array<U32> = [
+        PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX,
+        PF_ARITH_TRANSFER, 1u32, U32_MAX, U32_MAX,
+        PF_MEASURE_DEC, 2u32, 0u32, 1u32,
+        PF_DISCHARGE, 0u32, 2u32, U32_MAX
+    ];
+    let e_ok: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_bound(&pt_ok, &ft_ok, 1u32, &t_ok, &ps_ok, &e_ok) { return 217u32; }
+    if e_ok[2] != 1u32 || e_ok[4] != 1u32 { return 218u32; }
+
+    // Forged (a): self-recursive call passes `n` unchanged (`r7` instead of `r49`) -> PCHK_ERR_BAD_MEASURE!
+    let t_same: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_GT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_BRANCH, 28u32, 42u32, 0u32, 0u32, 0u32, 77u32,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
+        OP_I32_SUB, 7u32, 21u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 100u32, 56u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_RETURN, 63u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
+        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    if proof_check_tape_bound(&pt_ok, &ft_ok, 1u32, &t_same, &ps_ok, err) || err[0] != PCHK_ERR_BAD_MEASURE {
+        return 219u32;
+    }
+
+    // Forged (b): unguarded `f(n - 1)` (no `n > 0` branch; underflows on `n == 0`) -> PCHK_ERR_BAD_MEASURE!
+    let t_unguarded: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_I32_SUB, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_ARG_LINK, 21u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 100u32, 28u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_RETURN, 35u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    if proof_check_tape_bound(&pt_ok, &ft_ok, 1u32, &t_unguarded, &ps_ok, err) || err[0] != PCHK_ERR_BAD_MEASURE {
+        return 220u32;
+    }
+    0u32
+}
+
 export fn main() -> U32 {
     let tape: Array<U32> = [];
     let c42 = mk_const_tape(&tape, 42u32);
@@ -3677,6 +3838,9 @@ export fn main() -> U32 {
     r = run_case_forged_wf_ind_nominal_ref_param(&err); if r != 0 { return r; }
     r = run_case_forged_wf_ind_mutated_nominal(&err); if r != 0 { return r; }
     r = run_case_forged_wf_ind_spoofed_phi(&err); if r != 0 { return r; }
+    r = run_case_forged_mini_tape_validation(&err); if r != 0 { return r; }
+    r = run_case_forged_lemma_claim_filter(&err); if r != 0 { return r; }
+    r = run_case_valid_and_forged_kcore_recur_measure(&err); if r != 0 { return r; }
     0u32
 }
 """
@@ -9831,6 +9995,261 @@ export fn main() -> U32 { 0u32 }
     )
 
 
+def check_wave3_prover_ergonomics(compiler: Path, dew_cli: Path, tmp: Path) -> None:
+    # 1. Non-reentrant leaf `extern "rt"` intrinsics in recursive functions:
+    #    - Positive: recursive fn calling a non-reentrant `extern "rt"` leaf (`ds_compiler_reset_words`)
+    #      passes `--prove-only --prove-strict`.
+    #    - Negative: recursive fn calling an arbitrary `extern "C"` fn OR a parallel/callback `extern "rt"`
+    #      fn (`ds_compiler_par_run`) MUST fail closed (`[UNDECIDED]`, exit 4).
+    pos_rt = tmp / "wave3_recur_rt_leaf_pos.dew"
+    pos_rt.write_text(
+        """
+extern "rt" {
+    fn reset_words(words: &Array<U32>, count: U32) -> Unit = "ds_compiler_reset_words";
+}
+recursive fn clear_countdown(buf: &Array<U32>, n: U32) -> U32 {
+    decreases n
+    if n == 0u32 {
+        reset_words(buf, 0u32);
+        return 0u32;
+    }
+    reset_words(buf, 0u32);
+    clear_countdown(buf, n - 1u32)
+}
+"""
+    )
+    res_pos_rt = run([str(compiler), "--prove-only", "--prove-strict", str(pos_rt)], check=False)
+    if res_pos_rt.returncode != 0:
+        raise RuntimeError(
+            f"Wave 3 non-reentrant extern \"rt\" leaf positive test failed (rc={res_pos_rt.returncode}):\n{res_pos_rt.stderr}"
+        )
+
+    neg_rt_cases = [
+        (
+            "par_rt",
+            """
+extern "rt" {
+    fn par_run(nw: U32) -> U32 = "ds_compiler_par_run";
+}
+recursive fn bad_par(n: U32) -> U32 {
+    decreases n
+    if n == 0u32 { return 0u32; }
+    let _ = par_run(1u32);
+    bad_par(n - 1u32)
+}
+""",
+        ),
+        (
+            "foreign_c",
+            """
+extern "C" {
+    fn opaque_c(x: U32) -> U32 = "opaque_c";
+}
+recursive fn bad_c(n: U32) -> U32 {
+    decreases n
+    if n == 0u32 { return 0u32; }
+    let _ = opaque_c(n);
+    bad_c(n - 1u32)
+}
+""",
+        ),
+    ]
+    for name, src in neg_rt_cases:
+        p = tmp / f"wave3_recur_neg_{name}.dew"
+        p.write_text(src)
+        r = run([str(compiler), "--prove-only", "--prove-strict", str(p)], check=False)
+        if r.returncode != 4 or "[UNDECIDED]" not in r.stderr:
+            raise RuntimeError(
+                f"Wave 3 recursive negative `{name}` must fail closed with exit 4 / [UNDECIDED], got rc={r.returncode}:\n{r.stderr}"
+            )
+
+    # 2. Trivial `0..n` counted-loop auto-inference under `--prove-strict`:
+    #    - Positive: plain `var i = 0u32; while i < n { ... i = i + 1u32; }` and `while i < arr.length`
+    #      verify cleanly under `--prove-strict` without manual `invariant`/`decreases`.
+    #    - Negative: step-2 (`i = i + 2u32`), `<=` (`i <= n` wraps at U32_MAX), and array-mutating
+    #      (`arr.push(...)`) loops without annotations MUST fail closed!
+    pos_loop = tmp / "wave3_trivial_loop_pos.dew"
+    pos_loop.write_text(
+        """
+fn sum_u32_trivial(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        acc = acc + i;
+        i = i + 1u32;
+    }
+    acc
+}
+
+fn sum_arr_trivial(a: &Array<U32>) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < a.length {
+        acc = acc + a[i];
+        i = i + 1u32;
+    }
+    acc
+}
+"""
+    )
+    res_pos_loop = run([str(compiler), "--prove-only", "--prove-strict", str(pos_loop)], check=False)
+    if res_pos_loop.returncode != 0:
+        raise RuntimeError(
+            f"Wave 3 trivial 0..n loop positive test failed (rc={res_pos_loop.returncode}):\n{res_pos_loop.stderr}"
+        )
+
+    neg_loop_cases = [
+        (
+            "step2_wrap",
+            """
+fn bad_step2(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        acc = acc + i;
+        i = i + 2u32;
+    }
+    acc
+}
+""",
+        ),
+        (
+            "le_wrap",
+            """
+fn bad_le(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i <= n {
+        acc = acc + i;
+        i = i + 1u32;
+    }
+    acc
+}
+""",
+        ),
+        (
+            "mut_arr_len",
+            """
+fn bad_mut_arr(a: &Array<U32>) -> U32 {
+    var i = 0u32;
+    while i < a.length {
+        a.push(1u32);
+        i = i + 1u32;
+    }
+    i
+}
+""",
+        ),
+    ]
+    for name, src in neg_loop_cases:
+        p = tmp / f"wave3_loop_neg_{name}.dew"
+        p.write_text(src)
+        r = run([str(compiler), "--prove-only", "--prove-strict", str(p)], check=False)
+        if r.returncode != 4 or "[UNDECIDED]" not in r.stderr:
+            raise RuntimeError(
+                f"Wave 3 loop negative `{name}` must fail closed with exit 4 / [UNDECIDED], got rc={r.returncode}:\n{r.stderr}"
+            )
+    print(
+        f"  [ok] Wave 3 prover ergonomics passed (non-reentrant extern \"rt\" leaf + "
+        f"{len(neg_rt_cases)} fail-closed recur negatives + trivial 0..n counted-loop inference + "
+        f"{len(neg_loop_cases)} fail-closed loop negatives)"
+    )
+
+
+def check_wave4_scratch_and_checked_math(compiler: Path, dew_cli: Path, tmp: Path) -> None:
+    # Item 5: `scratch { ... }` >600-iteration LIFO reclaim (no trap-70, quiet under --warn-loop-alloc)
+    # + `--warn-loop-alloc` positive warning + 3 compile-time escape/control-flow negatives.
+    ok_src = tmp / "wave4_scratch_ok.dew"
+    ok_src.write_text(
+        """
+pub fn main() -> I32 {
+    var outer: Array<U32> = [0u32];
+    var i = 0u32;
+    while i < 600u32 {
+        let add = scratch {
+            let tmp: Array<U32> = [i, i + 1u32, 2u32];
+            tmp[0] + tmp[1] + tmp[2]
+        };
+        outer[0] = outer[0] + add;
+        i = i + 1u32;
+    }
+    assert(outer[0] == 361200u32);
+    0
+}
+"""
+    )
+    ok_bin = tmp / "wave4_scratch_ok"
+    res_ok = run([str(dew_cli), "build", "--no-auto-stdlib", "--warn-loop-alloc", "-o", str(ok_bin), str(ok_src)], check=False)
+    if res_ok.returncode != 0 or "loop allocates scratch slots" in res_ok.stderr:
+        raise RuntimeError(f"Wave 4 scratch_ok failed or warned unexpectedly (rc={res_ok.returncode}):\n{res_ok.stderr}")
+    ex_ok = run([str(ok_bin)], check=False)
+    if ex_ok.returncode != 0:
+        raise RuntimeError(f"Wave 4 scratch_ok runtime failed (rc={ex_ok.returncode}):\n{ex_ok.stderr}")
+
+    warn_src = tmp / "wave4_warn_loop_alloc.dew"
+    warn_src.write_text(
+        """
+pub fn main() -> I32 {
+    var holder: Array<U32> = [0u32];
+    var i = 0u32;
+    while i < 10u32 {
+        let tmp: Array<U32> = [i, i + 1u32];
+        holder = tmp;
+        i = i + 1u32;
+    }
+    if holder[0] == 9u32 { 0 } else { 1 }
+}
+"""
+    )
+    res_w = run([str(dew_cli), "build", "--no-auto-stdlib", "--warn-loop-alloc", "-o", str(tmp / "wave4_warn"), str(warn_src)], check=False)
+    if res_w.returncode != 0 or "loop allocates scratch slots" not in res_w.stderr:
+        raise RuntimeError(f"Wave 4 --warn-loop-alloc failed to warn (rc={res_w.returncode}):\n{res_w.stderr}")
+
+    scratch_negs = [
+        ("esc_ret", "pub fn main() -> I32 { let bad: Array<U32> = scratch { let a: Array<U32> = [1u32]; a }; if bad[0] == 1u32 { 0 } else { 1 } }"),
+        ("esc_var", "pub fn main() -> I32 { var outer: Array<U32> = [0u32]; scratch { outer = [1u32]; } if outer[0] == 1u32 { 0 } else { 1 } }"),
+        ("esc_brk", "pub fn main() -> I32 { var i = 0u32; while i < 5u32 { scratch { if i == 2u32 { break; } } i = i + 1u32; } 0 }"),
+    ]
+    for name, src in scratch_negs:
+        p = tmp / f"wave4_{name}.dew"
+        p.write_text(src)
+        r = run([str(compiler), str(p)], check=False)
+        if r.returncode != 1 or "scratch { ... }" not in r.stderr:
+            raise RuntimeError(f"Wave 4 negative `{name}` must fail with rc=1 and scratch diagnostic, got rc={r.returncode}:\n{r.stderr}")
+
+    # Item 9: prover-understood `window_in_bounds` / `add_no_overflow_u32` / `saturating_*`
+    # + fail-closed rejection of a spoofed `window_in_bounds` returning `true`.
+    for tgt_flags in ([], ["--target=x86_64"]):
+        r_cm = run(
+            [str(compiler)] + tgt_flags + [
+                "--prove-only",
+                str(ROOT / "stdlib/option.dew"),
+                str(ROOT / "stdlib/numbers.dew"),
+                str(ROOT / "stdlib/checked_math.dew"),
+                str(ROOT / "fixtures/stdlib/checked_math.dew"),
+            ],
+            check=False,
+        )
+        if r_cm.returncode != 0:
+            raise RuntimeError(f"Wave 4 checked_math prover check failed ({tgt_flags}):\n{r_cm.stderr}")
+
+    spoof = tmp / "wave4_spoof_win.dew"
+    spoof.write_text(
+        """
+fn window_in_bounds(off: U32, stride: U32, len: U32) -> Bool { true }
+fn bad(buf: &Array<U32>, off: U32, stride: U32) -> U32 {
+    if !window_in_bounds(off, stride, buf.length) { return 0u32; }
+    prove off + stride <= buf.length;
+    0u32
+}
+"""
+    )
+    r_sp = run([str(compiler), "--prove-only", str(spoof)], check=False)
+    if r_sp.returncode != 4 or "[UNDECIDED]" not in r_sp.stderr:
+        raise RuntimeError(f"Wave 4 spoofed window_in_bounds must fail closed (rc=4), got rc={r_sp.returncode}:\n{r_sp.stderr}")
+    print("  [ok] Wave 4 scratch { ... }, --warn-loop-alloc, and checked_math prover checks passed (600-iter reclaim + 3 escape rejects + checked_math wasm/x86_64 + spoof reject)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
@@ -9870,6 +10289,8 @@ def main() -> int:
             check_phase5_math_types_and_tactics(dew_cli, tmp)
             check_phase6_lean_parity(dew_cli, tmp)
             check_prover_regressions(compiler, dew_cli, tmp)
+            check_wave3_prover_ergonomics(compiler, dew_cli, tmp)
+            check_wave4_scratch_and_checked_math(compiler, dew_cli, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)
             check_runtime_prove(compiler, tmp)

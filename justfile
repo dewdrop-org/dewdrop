@@ -553,6 +553,9 @@ check-wasm-js: dew
 check-wide-params: dew language-service
     {{ quote(PYTHON) }} scripts/check_wide_params.py
 
+check-const-exprs: dew
+    {{ quote(PYTHON) }} scripts/check_const_exprs.py
+
 check-bench: dew language-service dewfmt dewbench
     {{ quote(PYTHON) }} scripts/check_bench.py
 
@@ -716,6 +719,14 @@ check-backend-isolation:
 # Verify IR schema single-source-of-truth and raw-numeric comparison ratchet in self_host/.
 check-ir-schema:
     {{ quote(PYTHON) }} scripts/check_ir_schema.py
+
+# Verify per-pass differential translation validation (`--validate-passes`) across 4 targets, C99 mem2reg, and fault-injection.
+check-pass-tv: dew
+    {{ quote(PYTHON) }} scripts/check_pass_tv.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew
+
+# Run a deterministic prover differential fuzz smoke (`dewfuzz --prove-mode` + `--inject-false`).
+check-prove-fuzz *args: dewfuzz
+    {{ quote(PYTHON) }} scripts/fuzz_prove.py --compiler {{ quote(SELF_HOST_EXE) }} --generator build/dewfuzz {{ args }}
 
 # Run a fast deterministic 15-seed differential fuzz smoke across x86_64, aarch64, riscv64, and wasm32-wasi.
 check-fuzz *args: dewfuzz
@@ -1055,8 +1066,11 @@ ci-nightly-matrix:
     {{ quote(just_executable()) }} check-wasm-js
     {{ quote(just_executable()) }} check-bench
     {{ quote(just_executable()) }} check-wide-params
+    {{ quote(just_executable()) }} check-const-exprs
     {{ quote(just_executable()) }} check-arm-saved-frame
     {{ quote(just_executable()) }} check-name-resolution
+    {{ quote(just_executable()) }} check-pass-tv
+    {{ quote(just_executable()) }} check-prove-fuzz --seeds 12 --false-seeds 6
     {{ quote(just_executable()) }} check-checked-runtime --require-emulators
 
 # CI Nightly / Release: Extended 4-target differential fuzz smoke (dewfuzz + dewtapefuzz).
@@ -1071,6 +1085,7 @@ ci-nightly-fuzz minutes="10": dewfuzz dewtapefuzz
     half=$(( (total + 1) / 2 ))
     {{ quote(just_executable()) }} check-fuzz --minutes "$half" --jobs 4 --require-all-targets
     {{ quote(just_executable()) }} check-tape-fuzz --minutes "$half" --jobs 4 --require-all-targets
+    {{ quote(just_executable()) }} check-prove-fuzz --seeds 60 --false-seeds 24 --jobs 4
 
 # CI Nightly / Release: Full benchmark suite + compile-time & peak RSS regression tracking.
 ci-nightly-benchmarks: self-host dewlink dewtest

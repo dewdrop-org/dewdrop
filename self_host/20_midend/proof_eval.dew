@@ -86,8 +86,9 @@ local fn peval_cache_load(module: Words, fn_row: U32, env: PevalEnv, out_info: W
             return true;
         }
         if k == 0u32 {
+            if (module[fn_row + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) == 0u32 { return false; }
             let packed = module[fn_row + MOD_FN_BODY_STORE];
-            if packed == 0u32 { return false; }
+            if packed == 0u32 || packed >= module.length || module.length - packed < 3u32 { return false; }
             reset_words(env.scratch_tape, 0);
             let ext = load_body_extent(module, packed, env.scratch_tape);
             let ret_r = u32_low(ext);
@@ -300,9 +301,42 @@ fn peval_run_fn_env(
     frame_meta.push(0);
     frame_meta.push(ret0);
 
-    var depth = 1u32;
-    var steps = 0u32;
     let fuel = if max_steps == 0 { PEVAL_DEFAULT_FUEL } else { max_steps };
+    prove fuel >= 1u32
+    let stk_empty: Array<U32> = [];
+    peval_exec_loop(module, env, &stk_empty, fuel, out_res);
+}
+
+// Core flat-frame SSA tape interpreter loop shared by `peval_run_fn_env` and
+// `--validate-passes` per-pass differential translation validation.
+local fn peval_exec_loop(
+    module: Words,
+    env: PevalEnv,
+    stk_mem: Words,
+    fuel_flags: U32,
+    out_res: Words
+) -> Unit {
+    let frame_meta = env.frame_meta;
+    let tape_pool = env.c_pool;
+    let val_pool = env.val_pool;
+    let arr_meta = env.arr_meta;
+    let arr_data = env.arr_data;
+    let obj_meta = env.obj_meta;
+    let obj_data = env.obj_data;
+    let scratch_args = env.scratch_args;
+    let exp_rows = env.exp_rows;
+    let staged_phis = env.staged_phis;
+    let staged_lo = env.staged_lo;
+    let staged_hi = env.staged_hi;
+    let cinfo: Array<U32> = [0, 0, 0];
+    let no_callee_load = (fuel_flags & U32_SIGN_BIT) != 0u32;
+    let fuel = fuel_flags & U32_LOW31_MASK;
+    var depth = frame_meta.length / 7u32;
+    var steps = 0u32;
+    if fuel == 0u32 {
+        out_res[0] = PEVAL_FUEL;
+        return;
+    }
     prove fuel >= 1u32
 
     while depth > 0 {
@@ -936,17 +970,138 @@ fn peval_run_fn_env(
                 arr_data[doff + 1] = if is_32_svc || is_u8_arr { 0u32 } else { val_pool[vi + 1] };
                 continue;
             }
+            if svc == SVC_ARRAY_TRUNCATE && scratch_args.length >= 2 {
+                let arr_r = scratch_args[0];
+                let nlen_r = scratch_args[1];
+                if arr_r < TAPE_FIRST_ROW || arr_r >= tlen || nlen_r < TAPE_FIRST_ROW || nlen_r >= tlen {
+                    out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return;
+                }
+                let ai = vbase + (pabs_row_idx(arr_r) << 1);
+                let ni = vbase + (pabs_row_idx(nlen_r) << 1);
+                let ah = val_pool[ai];
+                let nl = val_pool[ni];
+                if ah == 0 || ah > arr_meta.length / 3 || val_pool[ai + 1] != 0 || val_pool[ni + 1] != 0 {
+                    out_res[0] = PEVAL_TRAP; out_res[3] = steps; return;
+                }
+                let mb = (ah - 1) * 3;
+                if nl > arr_meta[mb + 1] {
+                    out_res[0] = PEVAL_TRAP; out_res[3] = steps; return;
+                }
+                arr_meta[mb + 1] = nl;
+                val_pool[cur_vi] = 0u32;
+                val_pool[cur_vi + 1] = 0u32;
+                continue;
+            }
             out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps;
             return;
         }
+        if op == OP_STACK_ALLOCA {
+            if a >= module.length || module.length - a <= MOD_ALLOCA_ZERO {
+                out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return;
+            }
+            let sz = module[a + MOD_ALLOCA_SIZE];
+            if sz == 0u32 || sz > 1024u32 || stk_mem.length + sz > 8192u32 {
+                out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return;
+            }
+            let base_off = stk_mem.length;
+            append_zero_words(stk_mem, sz);
+            val_pool[cur_vi] = 0x1000_0000u32 + base_off;
+            val_pool[cur_vi + 1] = 0u32;
+            continue;
+        }
+        if op == OP_MEM_LOAD {
+            if a < TAPE_FIRST_ROW || a >= tlen { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
+            let mf = b & 511u32;
+            let w = mf & 15u32;
+            if (mf & MEM_FLAG_VOLATILE) != 0u32 || (w != 1u32 && w != 2u32 && w != 4u32 && w != 8u32) {
+                out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return;
+            }
+            let ai = vbase + (pabs_row_idx(a) << 1);
+            let addr_lo = val_pool[ai];
+            let addr_hi = val_pool[ai + 1];
+            if addr_hi != 0u32 || addr_lo < 0x1000_0000u32 {
+                out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return;
+            }
+            let soff = addr_lo - 0x1000_0000u32;
+            if soff > stk_mem.length || stk_mem.length - soff < w {
+                out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return;
+            }
+            var bits = 0u64;
+            var bi_m = 0u32;
+            while bi_m < w {
+                invariant bi_m <= w
+                decreases w - bi_m
+                let byte_v = u32_pair(stk_mem[soff + bi_m] & 255u32, 0u32);
+                bits = bits | (byte_v << u32_pair(bi_m << 3u32, 0u32));
+                bi_m = bi_m + 1u32;
+            }
+            if (mf & MEM_FLAG_SIGNED) != 0u32 {
+                if w == 1u32 {
+                    bits = eval_sign_extend_64(13u32, bits);
+                } else if w == 2u32 {
+                    bits = eval_sign_extend_64(14u32, bits);
+                } else if w == 4u32 {
+                    bits = eval_sign_extend_64(3u32, bits);
+                }
+                if ty != TY_I64 && ty != TY_U64 && ty != TY_ISIZE64 && ty != TY_USIZE64 {
+                    bits = bits & U64_LOW32_MASK;
+                }
+            }
+            val_pool[cur_vi] = u32_low(bits);
+            val_pool[cur_vi + 1] = u32_high(bits);
+            continue;
+        }
+        if op == OP_MEM_STORE {
+            if a < TAPE_FIRST_ROW || a >= tlen || b < TAPE_FIRST_ROW || b >= tlen {
+                out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return;
+            }
+            let mf = tape_pool[tbase + pc + 4] & 511u32;
+            let w = mf & 15u32;
+            if (mf & MEM_FLAG_VOLATILE) != 0u32 || (w != 1u32 && w != 2u32 && w != 4u32 && w != 8u32) {
+                out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return;
+            }
+            let ai = vbase + (pabs_row_idx(a) << 1);
+            let bi = vbase + (pabs_row_idx(b) << 1);
+            let addr_lo = val_pool[ai];
+            let addr_hi = val_pool[ai + 1];
+            if addr_hi != 0u32 || addr_lo < 0x1000_0000u32 {
+                out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return;
+            }
+            let soff = addr_lo - 0x1000_0000u32;
+            if soff > stk_mem.length || stk_mem.length - soff < w {
+                out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return;
+            }
+            let vbits = u32_pair(val_pool[bi], val_pool[bi + 1]);
+            var bi_m = 0u32;
+            while bi_m < w {
+                invariant bi_m <= w
+                decreases w - bi_m
+                stk_mem[soff + bi_m] = u32_low((vbits >> u32_pair(bi_m << 3u32, 0u32)) & 255u64);
+                bi_m = bi_m + 1u32;
+            }
+            continue;
+        }
+        if scalar_bitcount_op(op) || scalar_ext_unary_op(op) {
+            if a < TAPE_FIRST_ROW || a >= tlen { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
+            let ai = vbase + (pabs_row_idx(a) << 1);
+            let ev_u = eval_apply_ssa_unary(op, u32_pair(val_pool[ai], val_pool[ai + 1]));
+            if ev_u.err != 0u32 { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
+            val_pool[cur_vi] = u32_low(ev_u.bits);
+            val_pool[cur_vi + 1] = u32_high(ev_u.bits);
+            continue;
+        }
         if op == OP_CALL {
             let callee = a;
+            if callee == 0u32 || callee > module.length || module.length - callee < MOD_FN_STRIDE {
+                out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return;
+            }
             if module[callee + MOD_FN_KIND] >= MOD_KIND_EXTERN { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
             if module[callee + MOD_FN_STATE] == MOD_FN_STATE_CONST && module[callee + MOD_FN_BODY_STORE] == 0 {
                 val_pool[cur_vi] = module[callee + MOD_FN_FOLD_LO];
                 val_pool[cur_vi + 1] = module[callee + MOD_FN_FOLD_HI];
                 continue;
             }
+            if no_callee_load { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
             if depth >= PEVAL_MAX_DEPTH { out_res[0] = PEVAL_FUEL; out_res[3] = steps; return; }
             let cpacked = module[callee + MOD_FN_BODY_STORE];
             if cpacked == 0 { out_res[0] = PEVAL_UNSUPPORTED; return; }
@@ -2110,4 +2265,535 @@ fn peval_mini_with_host_env(
     reset_words(env.obj_data, 0);
     let slice_info: Array<U32> = [mbase, mlen, cond, 0u32, fuel];
     peval_mini_slice_env(module, pside, &slice_info, param_vals, host_vals, env)
+}
+
+// ============================================================================
+// Per-Pass Differential Translation Validation (`--validate-passes`)
+//
+// Evaluates a function's SSA tape before and after mid-end passes (`mem2reg`,
+// `native_ssa_opt`, `vec_loop_plan`, `vec_idioms`) over boundary, trap,
+// aliasing-buffer, and deterministic randomized inputs via the shared
+// `eval_semantics.dew` / `peval_exec_loop` core, asserting identical
+// `(status, ret_lo, ret_hi, mem_hash)` and pinpointing any miscompile loudly.
+// ============================================================================
+
+const TV_MISMATCH_STATUS: U32 = 1
+const TV_MISMATCH_RET: U32 = 2
+const TV_MISMATCH_MEM: U32 = 3
+const TV_MISMATCH_VPLAN: U32 = 4
+
+local fn peval_tv_xorshift64(s: U64) -> U64 {
+    var x = if s == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { s };
+    prove x != 0u64
+    x = x ^ (x << 13u64);
+    x = x ^ (x >> 7u64);
+    x = x ^ (x << 17u64);
+    x
+}
+
+local fn peval_tv_fnv_word(h: U64, w: U32) -> U64 {
+    let w64 = u32_pair(w, 0u32);
+    prove u32_high(w64) == 0u32
+    let x = h ^ w64;
+    x * 0x0000_0100_0000_01B3u64
+}
+
+// Classify parameter type for TV seeding:
+//   0 = unsupported (skip function), 1 = scalar int/bool/float, 2 = word Array/View, 3 = byte Array/View
+local fn peval_tv_param_class(ty: U32) -> U32 {
+    returns(c => c <= 3u32)
+    if ty == TY_BOOL || ty == TY_U8 || ty == TY_I8 || ty == TY_U16 || ty == TY_I16 ||
+        ty == TY_U32 || ty == TY_I32 || ty == TY_U64 || ty == TY_I64 ||
+        ty == TY_USIZE32 || ty == TY_ISIZE32 || ty == TY_USIZE64 || ty == TY_ISIZE64 ||
+        ty == TY_F32 || ty == TY_F64 {
+        return 1u32;
+    }
+    let elem = if ty > TY_ARRAY_BASE && ty < TY_VIEW_BASE {
+        ty - TY_ARRAY_BASE
+    } else if ty > TY_VIEW_BASE && ty < TY_REF_BASE {
+        ty - TY_VIEW_BASE
+    } else {
+        0u32
+    };
+    if elem == TY_U8 || elem == TY_I8 { return 3u32; }
+    if elem == TY_U32 || elem == TY_I32 || elem == TY_U64 || elem == TY_I64 ||
+        elem == TY_BOOL || elem == TY_U16 || elem == TY_I16 ||
+        elem == TY_F32 || elem == TY_F64 ||
+        elem == TY_USIZE32 || elem == TY_ISIZE32 || elem == TY_USIZE64 || elem == TY_ISIZE64 {
+        return 2u32;
+    }
+    0u32
+}
+
+local fn peval_tv_scalar_sample(ty: U32, case_id: U32, ord: U32, rng: Words) -> U64 {
+    returns(v => ty != TY_BOOL || v <= 1u64)
+    let st = peval_tv_xorshift64(u32_pair(rng[0], rng[1]));
+    rng[0] = u32_low(st);
+    rng[1] = u32_high(st);
+    if ty == TY_BOOL {
+        if case_id == 0u32 { return 0u64; }
+        if case_id == 1u32 || case_id == 2u32 { return 1u64; }
+        return st & 1u64;
+    }
+    if ty == TY_F32 {
+        if case_id == 0u32 { return 0u64; }
+        if case_id == 1u32 { return 0x3F80_0000u64; } // 1.0f
+        if case_id == 2u32 { return 0x8000_0000u64; } // -0.0f
+        if case_id == 3u32 { return 0xBF80_0000u64; } // -1.0f
+        if case_id == 4u32 { return 0x40C0_0000u64; } // 6.0f
+        let n = u32_low(st) & 31u32;
+        return u32_pair(eval_f32_bits_from_f64(eval_f64_from_u32(n)), 0u32);
+    }
+    if ty == TY_F64 {
+        if case_id == 0u32 { return 0u64; }
+        if case_id == 1u32 { return 0x3FF0_0000_0000_0000u64; } // 1.0
+        if case_id == 2u32 { return 0x8000_0000_0000_0000u64; } // -0.0
+        if case_id == 3u32 { return 0xBFF0_0000_0000_0000u64; } // -1.0
+        if case_id == 4u32 { return 0x4018_0000_0000_0000u64; } // 6.0
+        let n = u32_low(st) & 31u32;
+        return reinterpret::<U64>(eval_f64_from_u32(n));
+    }
+    let is64 = ty == TY_U64 || ty == TY_I64 || ty == TY_USIZE64 || ty == TY_ISIZE64;
+    let is_signed = ty == TY_I8 || ty == TY_I16 || ty == TY_I32 || ty == TY_I64 || ty == TY_ISIZE32 || ty == TY_ISIZE64;
+    var raw = 0u64;
+    if case_id == 0u32 {
+        raw = 0u64;
+    } else if case_id == 1u32 {
+        raw = 1u64;
+    } else if case_id == 2u32 {
+        // Extreme boundary values: I32_MIN / I64_MIN / U32_MAX / U64_MAX
+        if is_signed {
+            raw = if is64 { 0x8000_0000_0000_0000u64 } else { 0x8000_0000u64 };
+        } else {
+            raw = if is64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 };
+        }
+    } else if case_id == 3u32 {
+        // Trap-inducing boundary pair: (MIN, -1, 0, ...)
+        if ord == 0u32 {
+            raw = if is64 { 0x8000_0000_0000_0000u64 } else { 0x8000_0000u64 };
+        } else if ord == 1u32 {
+            raw = 0xFFFF_FFFF_FFFF_FFFFu64;
+        } else {
+            raw = 0u64;
+        }
+    } else if case_id == 4u32 {
+        // Max positive signed / all-ones unsigned
+        if is_signed {
+            raw = if is64 { 0x7FFF_FFFF_FFFF_FFFFu64 } else { 0x7FFF_FFFFu64 };
+        } else {
+            raw = if is64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 };
+        }
+    } else if case_id == 5u32 {
+        // Small loop/array-friendly counts (4, 8, 2, ...)
+        raw = if (ord & 1u32) == 0u32 { 8u64 } else { 4u64 };
+    } else if case_id == 6u32 {
+        // Aliasing case: small non-zero indices/counts (0..7)
+        raw = u32_pair(ord & 7u32, 0u32) + 4u64;
+    } else if case_id < 10u32 {
+        // Small randomized values in 0..31 so loops & array bounds execute deeply
+        raw = st & 31u64;
+    } else {
+        // Full-width randomized values
+        raw = st;
+    }
+    peval_wrap_same_width(ty, raw)
+}
+
+local fn peval_tv_fill_arr(
+    env: PevalEnv,
+    doff: U32,
+    arr_len: U32,
+    is_u8: Bool,
+    rng: Words
+) -> Unit {
+    var ei = 0u32;
+    while ei < arr_len {
+        invariant ei <= arr_len
+        decreases arr_len - ei
+        let st = peval_tv_xorshift64(u32_pair(rng[0], rng[1]));
+        rng[0] = u32_low(st);
+        rng[1] = u32_high(st);
+        let eoff = doff + (ei << 1u32);
+        if is_u8 {
+            env.arr_data[eoff] = u32_low(st) & 255u32;
+            env.arr_data[eoff + 1u32] = 0u32;
+        } else {
+            env.arr_data[eoff] = u32_low(st);
+            env.arr_data[eoff + 1u32] = u32_high(st);
+        }
+        ei = ei + 1u32;
+    }
+}
+
+local fn peval_tv_seed_case(
+    ptys: Words,
+    case_id: U32,
+    rng: Words,
+    env: PevalEnv,
+    out_args: Words
+) -> U32 {
+    returns(n => n <= PEVAL_MAX_ARRAYS)
+    reset_words(out_args, 0u32);
+    reset_words(env.arr_meta, 0u32);
+    reset_words(env.arr_data, 0u32);
+    reset_words(env.obj_meta, 0u32);
+    reset_words(env.obj_data, 0u32);
+    var seeded_arrs = 0u32;
+    var first_word_arr = 0u32;
+    var first_u8_arr = 0u32;
+    let alias_mode = case_id == 6u32;
+    let n_ptys = ptys.length;
+    var ord = 0u32;
+    while ord < n_ptys && seeded_arrs < PEVAL_MAX_ARRAYS {
+        invariant ord <= n_ptys
+        invariant seeded_arrs <= PEVAL_MAX_ARRAYS
+        decreases n_ptys - ord
+        let ty = ptys[ord];
+        let cls = peval_tv_param_class(ty);
+        if cls == 2u32 || cls == 3u32 {
+            let is_u8 = cls == 3u32;
+            if alias_mode && ((is_u8 && first_u8_arr != 0u32) || (!is_u8 && first_word_arr != 0u32)) {
+                let ah = if is_u8 { first_u8_arr } else { first_word_arr };
+                out_args.push(ah);
+                out_args.push(0u32);
+            } else {
+                let ah = seeded_arrs + 1u32;
+                seeded_arrs = ah;
+                let doff = env.arr_data.length;
+                append_zero_words(env.arr_data, 256u32);
+                let arr_len = if case_id == 0u32 { 0u32 } else if case_id == 1u32 { 1u32 } else { 8u32 };
+                peval_tv_fill_arr(env, doff, arr_len, is_u8, rng);
+                env.arr_meta.push(doff);
+                env.arr_meta.push(arr_len);
+                env.arr_meta.push(128u32 | (if is_u8 { U32_SIGN_BIT } else { 0u32 }));
+                if is_u8 && first_u8_arr == 0u32 { first_u8_arr = ah; }
+                if !is_u8 && first_word_arr == 0u32 { first_word_arr = ah; }
+                out_args.push(ah);
+                out_args.push(0u32);
+            }
+        } else {
+            let v = peval_tv_scalar_sample(ty, case_id, ord, rng);
+            out_args.push(u32_low(v));
+            out_args.push(u32_high(v));
+        }
+        ord = ord + 1u32;
+    }
+    seeded_arrs
+}
+
+local fn peval_tv_hash_seeded_mem(env: PevalEnv, seeded_arrs: U32) -> U64 {
+    var h = 0xCBF2_9CE4_8422_2325u64;
+    let narrs = env.arr_meta.length / 3u32;
+    let lim = if seeded_arrs < narrs { seeded_arrs } else { narrs };
+    prove lim <= seeded_arrs && lim <= narrs
+    var ai = 0u32;
+    while ai < lim {
+        invariant ai <= lim
+        decreases lim - ai
+        let mb = ai * 3u32;
+        let doff = env.arr_meta[mb];
+        let alen = env.arr_meta[mb + 1u32];
+        h = peval_tv_fnv_word(h, alen);
+        var ei = 0u32;
+        while ei < alen {
+            invariant ei <= alen
+            decreases alen - ei
+            let eoff = doff + (ei << 1u32);
+            if eoff + 1u32 < env.arr_data.length {
+                h = peval_tv_fnv_word(h, env.arr_data[eoff]);
+                h = peval_tv_fnv_word(h, env.arr_data[eoff + 1u32]);
+            }
+            ei = ei + 1u32;
+        }
+        ai = ai + 1u32;
+    }
+    h
+}
+
+local fn peval_tv_run_slot(
+    module: Words,
+    env: PevalEnv,
+    slot_info: Words,
+    arg_vals: Words,
+    out_res: Words
+) -> U64 {
+    // slot_info: [fn_row, tbase, tlen, ret_row, seeded_arrs]
+    let fn_row = slot_info[0];
+    let tbase = slot_info[1];
+    let tlen = slot_info[2];
+    let ret_row = slot_info[3];
+    let seeded_arrs = slot_info[4];
+    out_res[0] = PEVAL_UNSUPPORTED;
+    out_res[1] = 0u32; out_res[2] = 0u32; out_res[3] = 0u32;
+    reset_words(env.frame_meta, 0u32);
+    reset_words(env.val_pool, 0u32);
+    let nvals = (pabs_row_idx(tlen) + 1u32) << 1u32;
+    prove nvals >= 2u32
+    append_zero_words(env.val_pool, nvals);
+    let tape_pool = env.c_pool;
+    var r0 = TAPE_FIRST_ROW;
+    var vi0 = 2u32;
+    while r0 < tlen {
+        let op0 = tape_pool[tbase + r0];
+        if op0 == OP_PARAM || op0 == OP_PARAM_U8 {
+            let ord = tape_pool[tbase + r0 + 1u32];
+            if (ord << 1u32) + 1u32 >= arg_vals.length {
+                out_res[0] = PEVAL_UNSUPPORTED;
+                return 0u64;
+            }
+            let raw_v = if op0 == OP_PARAM_U8 {
+                u32_pair(arg_vals[ord << 1u32] & 255u32, 0u32)
+            } else {
+                peval_wrap_same_width(tape_pool[tbase + r0 + 6u32], u32_pair(arg_vals[ord << 1u32], arg_vals[(ord << 1u32) + 1u32]))
+            };
+            env.val_pool[vi0] = u32_low(raw_v);
+            env.val_pool[vi0 + 1u32] = u32_high(raw_v);
+        } else if op0 == OP_CONST {
+            env.val_pool[vi0] = tape_pool[tbase + r0 + 1u32];
+            env.val_pool[vi0 + 1u32] = tape_pool[tbase + r0 + 2u32];
+        }
+        r0 = r0 + TAPE_STRIDE;
+        vi0 = vi0 + 2u32;
+    }
+    env.frame_meta.push(fn_row);
+    env.frame_meta.push(tbase);
+    env.frame_meta.push(tlen);
+    env.frame_meta.push(0u32);
+    env.frame_meta.push(TAPE_FIRST_ROW);
+    env.frame_meta.push(0u32);
+    env.frame_meta.push(ret_row);
+    let stk_buf: Array<U32> = [];
+    peval_exec_loop(module, env, &stk_buf, 4096u32 | U32_SIGN_BIT, out_res);
+    peval_tv_hash_seeded_mem(env, seeded_arrs)
+}
+
+fn peval_report_tv_fail(
+    module: Words,
+    fn_row: U32,
+    pass_id: U32,
+    mismatch_code: U32,
+    case_id: U32,
+    detail: U32
+) -> Bool {
+    returns(ok => !ok)
+    if module.length >= 2u32 && fn_row + 1u32 < module.length {
+        let first = module[fn_row];
+        let end = module[fn_row + 1u32];
+        let loads = (9u32 << 28u32) | ((pass_id & 15u32) << 24u32) |
+            ((mismatch_code & 255u32) << 16u32) | (case_id & 65535u32);
+        let _ = compile_spill_warning(first, end, loads, detail);
+    }
+    if has_module_info(module) {
+        let info = module_info(module);
+        module[info + MOD_INFO_NATIVE_DIAG] = VERIFY_IR_ERR_CODE;
+        module[info + MOD_INFO_DIAG_CODE] = VERIFY_IR_ERR_CODE;
+    }
+    false
+}
+
+// Core comparison returning 0 on equivalence or `((case_id << 8) | mismatch_code)` on divergence.
+// Pure & side-effect-free so both `--validate-passes` and formal self-test proofs call the exact same checker!
+fn peval_check_pass_equiv_raw(
+    module: Words,
+    fn_row: U32,
+    pre_tape: Words,
+    post_tape: Words,
+    res_pair: U64
+) -> U32 {
+    if pre_tape.length < TAPE_FIRST_ROW || post_tape.length < TAPE_FIRST_ROW { return 0u32; }
+    // Fast path: byte-identical tapes with identical return row cannot diverge.
+    let pre_ret = u32_low(res_pair);
+    let post_ret = u32_high(res_pair);
+    if pre_ret == post_ret && pre_tape.length == post_tape.length {
+        var same = true;
+        let pre_len = pre_tape.length;
+        var si = TAPE_FIRST_ROW;
+        while si < pre_len {
+            invariant si <= pre_len
+            decreases pre_len - si
+            if pre_tape[si] != post_tape[si] { same = false; break; }
+            si = si + 1u32;
+        }
+        if same { return 0u32; }
+    }
+    // Discover parameter ordinals & types from pre_tape.
+    var max_ord_plus = 0u32;
+    var r = TAPE_FIRST_ROW;
+    while r + TAPE_STRIDE <= pre_tape.length {
+        let op = pre_tape[r];
+        if op == OP_PARAM || op == OP_PARAM_U8 {
+            let ord = pre_tape[r + 1u32];
+            if ord >= 32u32 { return 0u32; }
+            if peval_tv_param_class(pre_tape[r + 6u32]) == 0u32 { return 0u32; }
+            if ord + 1u32 > max_ord_plus { max_ord_plus = ord + 1u32; }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    let ptys: Array<U32> = [];
+    append_zero_words(&ptys, max_ord_plus);
+    r = TAPE_FIRST_ROW;
+    while r + TAPE_STRIDE <= pre_tape.length {
+        let op = pre_tape[r];
+        if op == OP_PARAM || op == OP_PARAM_U8 {
+            let ord = pre_tape[r + 1u32];
+            if ord < ptys.length { ptys[ord] = pre_tape[r + 6u32]; }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    let n_ptys = ptys.length;
+    var pi = 0u32;
+    while pi < n_ptys {
+        invariant pi <= n_ptys
+        decreases n_ptys - pi
+        if ptys[pi] == 0u32 { ptys[pi] = TY_U32; }
+        pi = pi + 1u32;
+    }
+
+    let c_idx: Array<U32> = [];
+    let c_pool: Array<U32> = [];
+    let c_meta: Array<U32> = [];
+    let frame_meta: Array<U32> = [];
+    let val_pool: Array<U32> = [];
+    let arr_meta: Array<U32> = [];
+    let arr_data: Array<U32> = [];
+    let obj_meta: Array<U32> = [];
+    let obj_data: Array<U32> = [];
+    let scratch_tape: Array<U32> = [];
+    let scratch_args: Array<U32> = [];
+    let exp_rows: Array<U32> = [];
+    let staged_phis: Array<U32> = [];
+    let staged_lo: Array<U32> = [];
+    let staged_hi: Array<U32> = [];
+    let env = PevalEnv::{
+        c_idx: &c_idx; c_pool: &c_pool; c_meta: &c_meta; frame_meta: &frame_meta;
+        val_pool: &val_pool; arr_meta: &arr_meta; arr_data: &arr_data;
+        obj_meta: &obj_meta; obj_data: &obj_data; scratch_tape: &scratch_tape;
+        scratch_args: &scratch_args; exp_rows: &exp_rows;
+        staged_phis: &staged_phis; staged_lo: &staged_lo; staged_hi: &staged_hi;
+    };
+
+    let tbase_pre = 0u32;
+    let tlen_pre = pre_tape.length;
+    let _ = copy_code_words(env.c_pool, tbase_pre, pre_tape, 0u32, tlen_pre);
+    let tbase_post = env.c_pool.length;
+    let tlen_post = post_tape.length;
+    let _ = copy_code_words(env.c_pool, tbase_post, post_tape, 0u32, tlen_post);
+    let ret_pre_u = if pre_ret >= TAPE_FIRST_ROW && pre_ret < tlen_pre { unalias(pre_tape, pre_ret) } else { pre_ret };
+    let ret_post_u = if post_ret >= TAPE_FIRST_ROW && post_ret < tlen_post { unalias(post_tape, post_ret) } else { post_ret };
+
+    let arg_vals: Array<U32> = [];
+    let pre_out: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let post_out: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let rng_pre: Array<U32> = [0u32, 0u32];
+    let rng_post: Array<U32> = [0u32, 0u32];
+    let slot_info: Array<U32> = [fn_row, 0u32, 0u32, 0u32, 0u32];
+
+    let n_cases = if ptys.length == 0u32 { 1u32 } else { 12u32 };
+    prove n_cases >= 1u32 && n_cases <= 12u32
+    var case_id = 0u32;
+    while case_id < n_cases {
+        invariant case_id <= n_cases
+        decreases n_cases - case_id
+        let seed_lo = (fn_row * 2654435761u32) ^ (case_id * 2246822519u32) ^ 0xA5A5_5A5Au32;
+        let seed_hi = (tlen_pre * 3266489917u32) ^ (case_id * 668265263u32) ^ 0x1357_9BDFu32;
+        rng_pre[0] = seed_lo; rng_pre[1] = seed_hi;
+        let seeded_pre = peval_tv_seed_case(&ptys, case_id, &rng_pre, env, &arg_vals);
+        slot_info[1] = tbase_pre; slot_info[2] = tlen_pre; slot_info[3] = ret_pre_u; slot_info[4] = seeded_pre;
+        let pre_mem = peval_tv_run_slot(module, env, &slot_info, &arg_vals, &pre_out);
+        let st_pre = pre_out[0];
+        if st_pre == PEVAL_UNSUPPORTED || st_pre == PEVAL_FUEL {
+            case_id = case_id + 1u32;
+            continue;
+        }
+        rng_post[0] = seed_lo; rng_post[1] = seed_hi;
+        let seeded_post = peval_tv_seed_case(&ptys, case_id, &rng_post, env, &arg_vals);
+        slot_info[1] = tbase_post; slot_info[2] = tlen_post; slot_info[3] = ret_post_u; slot_info[4] = seeded_post;
+        let post_mem = peval_tv_run_slot(module, env, &slot_info, &arg_vals, &post_out);
+        let st_post = post_out[0];
+        if st_post == PEVAL_UNSUPPORTED || st_post == PEVAL_FUEL {
+            case_id = case_id + 1u32;
+            continue;
+        }
+        if st_pre != st_post {
+            return (case_id << 8u32) | TV_MISMATCH_STATUS;
+        }
+        if st_pre == PEVAL_OK {
+            if pre_out[1] != post_out[1] || pre_out[2] != post_out[2] {
+                return (case_id << 8u32) | TV_MISMATCH_RET;
+            }
+            if pre_mem != post_mem {
+                return (case_id << 8u32) | TV_MISMATCH_MEM;
+            }
+        }
+        case_id = case_id + 1u32;
+    }
+    0u32
+}
+
+// Public entry point called around mid-end passes when `--validate-passes` is active.
+fn peval_validate_pass_equiv(
+    module: Words,
+    fn_row: U32,
+    pass_id: U32,
+    pre_tape: Words,
+    post_tape: Words,
+    res_pair: U64
+) -> Bool {
+    let diff = peval_check_pass_equiv_raw(module, fn_row, pre_tape, post_tape, res_pair);
+    if diff != 0u32 {
+        prove diff >= 1u32
+        return peval_report_tv_fail(module, fn_row, pass_id, diff & 255u32, diff >> 8u32, 0u32);
+    }
+    true
+}
+
+// Verify whether `vplans` contains a `VPK_IDIOM` plan (to attribute validation failures to `vec_idioms` vs `vec_loop_plan`).
+fn peval_vplans_has_idiom(vplans: Words) -> Bool {
+    if vplans.length < VPLAN_TBL_HDR_WORDS || vplans[0] != VPLAN_MAGIC { return false; }
+    let cnt = vplans[1];
+    let idx_off = vplans[2];
+    if cnt == 0u32 || idx_off >= vplans.length { return false; }
+    var pi = 0u32;
+    while pi < cnt && idx_off + (pi << 1u32) + 1u32 < vplans.length {
+        invariant pi <= cnt
+        decreases cnt - pi
+        let pbase = vplans[idx_off + (pi << 1u32) + 1u32];
+        if pbase + VPLAN_F_FAMILY < vplans.length && vplans[pbase + VPLAN_F_FAMILY] == VPK_IDIOM {
+            return true;
+        }
+        pi = pi + 1u32;
+    }
+    false
+}
+
+spec fn peval_tv_helpers_ok() -> Bool {
+    if peval_tv_param_class(TY_U32) != 1u32 || peval_tv_param_class(TY_F64) != 1u32 { return false; }
+    if peval_tv_param_class(TY_ARRAY_BASE + TY_U32) != 2u32 || peval_tv_param_class(TY_VIEW_BASE + TY_U8) != 3u32 { return false; }
+    if peval_tv_param_class(TY_NOMINAL_BASE) != 0u32 { return false; }
+    if peval_tv_xorshift64(0u64) == 0u64 { return false; }
+    let r_abs = eval_apply_ssa_unary(OP_I32_ABS, 0xFFFF_FFFBu64);
+    let r_bswap = eval_apply_ssa_unary(OP_I32_BSWAP, 0x1234_5678u64);
+    let r_clz = eval_apply_ssa_unary(OP_I32_CLZ, 1u64);
+    let r_ctz = eval_apply_ssa_unary(OP_I32_CTZ, 8u64);
+    let r_pop = eval_apply_ssa_unary(OP_I32_POPCNT, 0xF0F0u64);
+    let r_rotl = eval_apply_ssa_binop(OP_I32_ROTL, 0x8000_0001u64, 1u64);
+    let r_rotr = eval_apply_ssa_binop(OP_I32_ROTR, 0x0000_0001u64, 1u64);
+    if r_abs.bits != 5u64 || r_bswap.bits != 0x7856_3412u64 { return false; }
+    if r_clz.bits != 31u64 || r_ctz.bits != 3u64 || r_pop.bits != 8u64 { return false; }
+    if r_rotl.bits != 3u64 || r_rotr.bits != 0x8000_0000u64 { return false; }
+    let vp_idiom: Array<U32> = [
+        VPLAN_MAGIC, 1u32, 10u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, VPK_IDIOM, 0u32,
+        7u32, 4u32
+    ];
+    let vp_map: Array<U32> = [
+        VPLAN_MAGIC, 1u32, 10u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, VPK_MAP_DAG, 0u32,
+        7u32, 4u32
+    ];
+    peval_vplans_has_idiom(&vp_idiom) && !peval_vplans_has_idiom(&vp_map)
+}
+
+proof "pass translation validation scalar unary/rotate and plan classification invariants" {
+    prove peval_tv_helpers_ok()
 }

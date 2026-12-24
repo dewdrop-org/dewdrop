@@ -291,6 +291,40 @@ remains callable inside the module but is not exported. `export fn` and
 `callback fn` require scalar ABI signatures. A `callback fn` returns `U32` and
 may only be entered by its host; Dew source cannot call it directly.
 
+### 2.0.1 Global `const` Declarations & Compile-Time Expressions
+
+Global `const` declarations evaluate at compile time and support scalar literals,
+byte/string/UTF-16LE/array literals, layout intrinsics (`sizeof::<T>()`,
+`alignof::<T>()`, `offsetof::<T>("field")`), and pure constant-folded integer
+expressions:
+
+```dew
+const FLAG_A: U32 = 1 << 4
+const FLAG_B: U32 = 1u32 << 2
+const MASK: U32 = (FLAG_A | FLAG_B) ^ (~0u32 & 0x0F)
+const LUT: [U32; 2] = [FLAG_A, FLAG_A + FLAG_B]
+```
+
+- **Supported operators:** binary `|`, `^`, `&`, `<<`, `>>`, `+`, `-`, `*`, `/`,
+  `%`, unary `-` (signed integers only) and `~`, parenthesized subexpressions,
+  and references to other scalar `const` declarations (including out-of-order
+  DAG dependencies within the same package or file for `local const`).
+- **Strict checking:** zero implicit casts (operands must match types exactly),
+  strict compile-time rejection of signed/unsigned overflow, division or
+  remainder by zero, `INT_MIN / -1`, shifts `< 0` or `>= bit_width`, and cyclic
+  `const` definitions.
+
+### 2.0.2 Register-Class Parameter Limits & Small-Struct Passing
+
+Native targets pass general-purpose (GP) and floating-point/SIMD (FP) parameters
+in separate register files (`x86_64`: 6 GP + 8 XMM; `aarch64`: 8 GP + 8 NEON/FP;
+`riscv64`: 8 GP + 8 FP + 16 RVV; `StrView` uses 2 GP registers and aggregate
+returns use 1 GP `sret` register). The compiler emits a spill warning only when
+a function exceeds a target register class, rather than summing GP and FP
+parameters together. When passing a small read-only struct by value alongside
+disjoint `&State` references, `MOD_EFFECT_RO_AGG` automatically elides defensive
+copies while preserving value-copy semantics whenever types may overlap.
+
 ### 2.0 File-private (`local`) declarations
 
 Prefix a top-level `fn` (including `recursive fn`, `unsafe fn`, generic `fn`,
@@ -431,7 +465,7 @@ ordinary function signatures.
 Dew separates compiler-behavior options (`--target`, `--os`, `--profile`,
 `--max-specializations`, `--max-scratch-slots`, `--max-recursion-depth`,
 `--per-hart`, `--no-simd`, `--rvv`, `--no-zba`, `--no-zbb`, `--verify-clobber`,
-`--warn-spills`, `--align-loops`, `--no-lifetime-window`) from `#feature(...)`
+`--warn-spills`, `--warn-loop-alloc`, `--align-loops`, `--no-lifetime-window`) from `#feature(...)`
 feature flags (`-F`) and developer-exposed compile-time constants (`-D`).
 
 #### Feature flags (`-F`)
@@ -1763,6 +1797,14 @@ during semantic analysis:
 `sizeof::<T>()`, `alignof::<T>()`, `strideof::<T>()`, `paddingof::<T>()`,
 `offsetof::<T>("field")`, `field_alignof::<T>("field")`,
 `target_pointer_width()`, and `target_is_little_endian()`.
+
+### 14.3 Lexical scratch reclamation (`scratch { ... }`) and `--warn-loop-alloc`
+
+Dew's checked memory model uses bounded, deterministic LIFO scratch slots (256 by default; profile-configurable via `--max-scratch-slots`) with zero GC and zero destructors. While the compiler automatically inserts per-iteration `OP_SCRATCH_MARK`/`OP_SCRATCH_RESTORE` brackets for loops whose scratch allocations provably do not escape, outer borrows or aggregate reassignments can inhibit whole-loop reclamation.
+
+- **`scratch { ... }` blocks:** Contextual block syntax (`scratch` followed immediately by `{`, so identifiers named `scratch` remain valid) opens a lexically scoped LIFO scratch region (`OP_SCRATCH_MARK`) on entry and reclaims all allocations made inside it (`OP_SCRATCH_RESTORE`) in `O(1)` on exit.
+  - **Compile-time non-escape enforcement:** The block's result (and any scalar `return` inside it) must not be a scratch-allocated aggregate, owned array, reference, or `StrView`; outer mutable aggregate/array/ref/`StrView` bindings and outer object fields cannot be assigned values allocated inside the block; and `break`/`continue` cannot jump out of a `scratch { ... }` block.
+- **`--warn-loop-alloc`:** Emits a compile-time warning whenever a `while` or `for` loop contains scratch allocations outside any balanced `scratch { ... }` block that cannot be automatically reclaimed per iteration, helping catch silent trap-70 scratch exhaustion statically.
 
 ### 14.2 Explicit `unsafe`, raw memory, stack storage, and function pointers
 
