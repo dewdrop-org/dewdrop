@@ -6696,7 +6696,7 @@ export fn main() -> U32 {
     # Wave E (#4/#8): `assume` MUST NOT drive Pass D guard elision (`guard.zero` must remain intact!).
     assume_passd = tmp / "wave_e_assume_no_elision.dew"
     assume_passd.write_text(
-        "fn div_assume(a: U32, b: U32) -> U32 {\n"
+        "export fn div_assume(a: U32, b: U32) -> U32 {\n"
         "    assume b > 0u32\n"
         "    a / b\n"
         "}\n"
@@ -10789,6 +10789,192 @@ pub fn ctz64_bad(x: U64) -> U64 {
     )
 
 
+def check_prove_inlining_and_codegen_parity(compiler: Path, tmp: Path) -> None:
+    """Verify `--prove` preserves inlining, constant folding, dead pub pruning, and debug-info parity without weakening soundness."""
+    def extract_text(obj: Path, out: Path) -> bytes:
+        run([_objcopy_bin(), "-O", "binary", "--only-section=.text", str(obj), str(out)])
+        return out.read_bytes()
+
+    # 1. Contract-annotated callee folds/inlines identically to non-`--prove`, while invalid call still fails closed.
+    div_pos = tmp / "prove_inl_div_pos.dew"
+    div_pos.write_text(
+        """
+fn safe_div(a: U32, b: U32) -> U32 {
+    requires b >= 1u32 && b <= 100u32
+    returns(r => r <= a)
+    a / b
+}
+
+export fn main() -> U32 {
+    safe_div(420u32, 10u32)
+}
+"""
+    )
+    o0 = tmp / "div0.o"
+    o1 = tmp / "div1.o"
+    od = tmp / "divd.o"
+    r0 = subprocess.run([str(compiler), "--target=x86_64", "--os=linux", str(div_pos)], stdout=o0.open("wb"), stderr=subprocess.PIPE, text=True)
+    r1 = subprocess.run([str(compiler), "--prove", "--verify-ir", "--target=x86_64", "--os=linux", str(div_pos)], stdout=o1.open("wb"), stderr=subprocess.PIPE, text=True)
+    rd = subprocess.run([str(compiler), "--prove", "--debug-info=full", "--target=x86_64", "--os=linux", str(div_pos)], stdout=od.open("wb"), stderr=subprocess.PIPE, text=True)
+    if r0.returncode != 0 or r1.returncode != 0 or rd.returncode != 0:
+        raise RuntimeError(f"prove_inl_div_pos failed: r0={r0.returncode} r1={r1.returncode} rd={rd.returncode}\n{r1.stderr}{rd.stderr}")
+    t0 = extract_text(o0, tmp / "div0.text")
+    t1 = extract_text(o1, tmp / "div1.text")
+    td = extract_text(od, tmp / "divd.text")
+    if len(t1) > len(t0):
+        raise RuntimeError(f"prove_inl_div_pos regressed .text size under --prove: {len(t0)}B -> {len(t1)}B")
+    if t1 != td:
+        raise RuntimeError("prove_inl_div_pos --prove --debug-info=full .text diverged from --prove release")
+    ir1 = run([str(compiler), "--prove", "--dump-ir", "--target=x86_64", "--os=linux", str(div_pos)]).stdout
+    if "call.direct" in ir1 or "func safe_div:" in ir1:
+        raise RuntimeError(f"safe_div was not inlined/pruned under --prove:\n{ir1}")
+
+    div_neg = tmp / "prove_inl_div_neg.dew"
+    div_neg.write_text(
+        """
+fn safe_div(a: U32, b: U32) -> U32 {
+    requires b >= 1u32 && b <= 100u32
+    returns(r => r <= a)
+    a / b
+}
+
+export fn main() -> U32 {
+    safe_div(420u32, 0u32)
+}
+"""
+    )
+    r_neg = run([str(compiler), "--prove", "--target=x86_64", "--os=linux", str(div_neg)], check=False)
+    if r_neg.returncode != 4:
+        raise RuntimeError(f"safe_div(420, 0) must still fail --prove with exit 4, got rc={r_neg.returncode}:\n{r_neg.stderr}")
+
+    # 2. 2-level multi-block inlining chain through a proof-annotated callee.
+    chain_src = tmp / "prove_inl_chain.dew"
+    chain_src.write_text(
+        """
+fn leaf(x: U32) -> U32 {
+    returns(r => r <= 100u32)
+    if x > 100u32 { return 100u32; }
+    x
+}
+
+fn mid(x: U32) -> U32 {
+    if x == 0u32 { return 1u32; }
+    leaf(x) + 1u32
+}
+
+export fn main() -> U32 {
+    mid(50u32)
+}
+"""
+    )
+    c0, c1, cd = tmp / "chain0.o", tmp / "chain1.o", tmp / "chaind.o"
+    rc0 = subprocess.run([str(compiler), "--target=x86_64", "--os=linux", str(chain_src)], stdout=c0.open("wb"), stderr=subprocess.PIPE, text=True)
+    rc1 = subprocess.run([str(compiler), "--prove", "--verify-ir", "--target=x86_64", "--os=linux", str(chain_src)], stdout=c1.open("wb"), stderr=subprocess.PIPE, text=True)
+    rcd = subprocess.run([str(compiler), "--prove", "--debug-info=full", "--target=x86_64", "--os=linux", str(chain_src)], stdout=cd.open("wb"), stderr=subprocess.PIPE, text=True)
+    if rc0.returncode != 0 or rc1.returncode != 0 or rcd.returncode != 0:
+        raise RuntimeError(f"prove_inl_chain failed: rc0={rc0.returncode} rc1={rc1.returncode} rcd={rcd.returncode}\n{rc1.stderr}")
+    ct0 = extract_text(c0, tmp / "chain0.text")
+    ct1 = extract_text(c1, tmp / "chain1.text")
+    ctd = extract_text(cd, tmp / "chaind.text")
+    if len(ct1) > len(ct0) or ct1 != ctd:
+        raise RuntimeError(f"prove_inl_chain parity failed: no-prove={len(ct0)}B, prove={len(ct1)}B, dbg_eq={ct1 == ctd}")
+    cir = run([str(compiler), "--prove", "--dump-ir", "--target=x86_64", "--os=linux", str(chain_src)]).stdout
+    if "call.direct" in cir or "func leaf:" in cir or "func mid:" in cir:
+        raise RuntimeError(f"2-level chain was not fully inlined/pruned under --prove:\n{cir}")
+
+    # 3. Unused `pub fn` is verified BEFORE pruning: valid unused pub is pruned; broken unused pub still fails with exit 4.
+    pub_ok = tmp / "prove_pub_ok.dew"
+    pub_ok.write_text(
+        """
+pub fn unused_proven(x: U32) -> U32 {
+    returns(r => r >= x)
+    if x < 100u32 { x + 1u32 } else { x }
+}
+
+export fn main() -> U32 {
+    7u32
+}
+"""
+    )
+    p0, p1 = tmp / "pub0.o", tmp / "pub1.o"
+    rp0 = subprocess.run([str(compiler), "--target=x86_64", "--os=linux", str(pub_ok)], stdout=p0.open("wb"), stderr=subprocess.PIPE, text=True)
+    rp1 = subprocess.run([str(compiler), "--prove", "--verify-ir", "--target=x86_64", "--os=linux", str(pub_ok)], stdout=p1.open("wb"), stderr=subprocess.PIPE, text=True)
+    if rp0.returncode != 0 or rp1.returncode != 0:
+        raise RuntimeError(f"prove_pub_ok failed: rp0={rp0.returncode} rp1={rp1.returncode}\n{rp1.stderr}")
+    pt0 = extract_text(p0, tmp / "pub0.text")
+    pt1 = extract_text(p1, tmp / "pub1.text")
+    if len(pt1) > len(pt0):
+        raise RuntimeError(f"unused pub fn was not pruned under --prove: {len(pt0)}B -> {len(pt1)}B")
+    dewdis = ROOT / "build/dewdis"
+    if dewdis.exists():
+        dis_p1 = run([str(dewdis), "--x86_64", str(p1)]).stdout
+        if "unused_proven" in dis_p1:
+            raise RuntimeError(f"unused_proven should be pruned from emitted object after verification:\n{dis_p1}")
+
+    pub_bad = tmp / "prove_pub_bad.dew"
+    pub_bad.write_text(
+        """
+pub fn unused_broken(x: U32) -> U32 {
+    returns(r => r > x)
+    if x < 100u32 { x + 1u32 } else { x }
+}
+
+export fn main() -> U32 {
+    7u32
+}
+"""
+    )
+    r_pbad = run([str(compiler), "--prove", "--target=x86_64", "--os=linux", str(pub_bad)], check=False)
+    if r_pbad.returncode != 4:
+        raise RuntimeError(f"broken unused pub fn must still fail --prove with exit 4, got rc={r_pbad.returncode}:\n{r_pbad.stderr}")
+
+    # 4. Multi-target --verify-after-each-pass regression for IPCP + const-branch folding with result OP_CONST in dead block.
+    fcb_src = tmp / "prove_fcb_const_result.dew"
+    fcb_src.write_text(
+        """
+fn classify(op: U32) -> Bool {
+    returns(r => (op < 65u32 || op >= 630u32 || r) && (!r || op < 630u32))
+    if op >= 630u32 { return false; }
+    if op >= 65u32 { return true; }
+    (op & 1u32) != 0u32
+}
+
+fn scan_ex(xs: &Array<U32>, n: U32, allow_multi: Bool) -> Bool {
+    if !allow_multi && n == 0u32 { return false; }
+    if allow_multi {
+        var i = 0u32;
+        while i < n && i < xs.length {
+            if classify(xs[i]) && xs[i] == 70u32 { return false; }
+            i = i + 1u32;
+        }
+    }
+    var j = 0u32;
+    while j < n && j < xs.length {
+        if xs[j] == 999u32 { return false; }
+        j = j + 1u32;
+    }
+    true
+}
+
+export fn main() -> U32 {
+    let a: Array<U32> = [1u32, 65u32, 70u32];
+    if scan_ex(&a, 3u32, false) { 1u32 } else { 0u32 }
+}
+"""
+    )
+    for tgt in ("x86_64", "aarch64", "riscv64"):
+        rf = subprocess.run(
+            [str(compiler), "--prove", "--verify-after-each-pass", f"--target={tgt}", "--os=linux", str(fcb_src)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if rf.returncode != 0:
+            raise RuntimeError(f"prove_fcb_const_result failed on {tgt} (rc={rf.returncode}):\n{rf.stderr}")
+
+    print("  [ok] --prove inlining, folding, unused pub pruning, debug-info parity & 3-target verify-ir regressions passed")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
@@ -10831,6 +11017,7 @@ def main() -> int:
             check_wave3_prover_ergonomics(compiler, dew_cli, tmp)
             check_wave4_scratch_and_checked_math(compiler, dew_cli, tmp)
             check_prove_length_and_bitcount_regressions(compiler, tmp)
+            check_prove_inlining_and_codegen_parity(compiler, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)
             check_runtime_prove(compiler, tmp)
