@@ -866,8 +866,8 @@ fn try_fold_temp_array_elem_ref(tape: Words, root_ref: U32, word_off: U32, width
     if (wraw & U32_SIGN_BIT) == 0u32 { return 0u64; }
     let words = wraw & U32_LOW31_MASK;
     let shift = ref_pow2_shift(words);
-    if shift == 0u32 || word_off + width_words > words { return 0u64; }
-    prove shift != 0u32
+    if shift == 0u32 || shift > 30u32 || word_off >= words || width_words > words - word_off { return 0u64; }
+    prove shift >= 1u32 && shift <= 30u32
     let handle = tape[a0 + 1];
     let pos = tape[a1 + 1];
     if tape[pos + 6] != TY_U32 { return 0u64; }
@@ -877,14 +877,18 @@ fn try_fold_temp_array_elem_ref(tape: Words, root_ref: U32, word_off: U32, width
     tape_tombstone_row(tape, a1);
     tape_tombstone_row(tape, a2);
     let shift_node = constant_node(tape, TY_U32, u32_pair(shift, 0u32));
+    let gflags = tape[6] | TAPE_FLAG_GUARD;
+    tape[6] = gflags;
+    prove tape[6] == gflags
     if is_write {
         let wlen = runtime_one(tape, SVC_ARRAY_LEN32, handle, TY_U32);
         let elen = lower_operation(tape, 62, wlen, shift_node);
         let _ = guard_node(tape, OP_GUARD_BOUNDS, pos, elen);
     } else {
-        // For reads, guarding `pos < (1 << (32 - shift))` prevents u32 wrap in `pos << shift`;
-        // `SVC_ARRAY_GET32` then enforces exact `< wlen` (which equals `elem_count << shift`).
-        let max_elems = constant_node(tape, TY_U32, u32_pair(1u32 << (32u32 - shift), 0u32));
+        // For reads, guarding `pos < (1 << (31 - shift))` prevents u32 wrap in `pos << shift`
+        // and matches `dd_array_ref`'s `off64 < 2^31` bound; `SVC_ARRAY_GET32` then enforces
+        // exact `< wlen` (which equals `elem_count << shift`).
+        let max_elems = constant_node(tape, TY_U32, u32_pair(1u32 << (31u32 - shift), 0u32));
         let _ = guard_node(tape, OP_GUARD_BOUNDS, pos, max_elems);
     }
     let base_w = lower_operation(tape, 60, pos, shift_node);
@@ -894,19 +898,6 @@ fn try_fold_temp_array_elem_ref(tape: Words, root_ref: U32, word_off: U32, width
 
 fn ref_load_inline_scalar(module: Words, tape: Words, root_ref: U32, word_off: U32, ty: U32) -> U32 {
     let wide = elem_is_wide(module, ty);
-    let folded = try_fold_temp_array_elem_ref(tape, root_ref, word_off, if wide { 2u32 } else { 1u32 }, false);
-    if folded != 0u64 {
-        let handle = u32_low(folded);
-        let widx = u32_high(folded);
-        if !wide {
-            let w = runtime_two(tape, SVC_ARRAY_GET32, handle, widx, float_storage(ty));
-            return reinterpret_float(tape, w, ty);
-        }
-        let low = runtime_two(tape, SVC_ARRAY_GET32, handle, widx, TY_U32);
-        let widx1 = lower_operation(tape, 43, widx, constant_node(tape, TY_U32, 1u64));
-        let high = runtime_two(tape, SVC_ARRAY_GET32, handle, widx1, TY_U32);
-        return pair_inline_field(tape, low, high, ty);
-    }
     if !wide {
         let w = runtime_one(tape, SVC_REF_GET32, ref_word_at(tape, root_ref, word_off), float_storage(ty));
         return reinterpret_float(tape, w, ty);
@@ -927,28 +918,33 @@ fn ref_load_inline_words(module: Words, tape: Words, root_ref: U32, word_off: U3
     ref_load_inline_scalar(module, tape, root_ref, word_off, ty)
 }
 
+fn ref_load_inline_words_fold(module: Words, tape: Words, caller: U32, root_ref: U32, word_off: U32, ty: U32) -> U32 {
+    if ty == TY_STR_VIEW {
+        return ref_load_inline_words(module, tape, root_ref, word_off, ty);
+    }
+    prove ty != TY_STR_VIEW
+    let wide = elem_is_wide(module, ty);
+    let folded = try_fold_temp_array_elem_ref(tape, root_ref, word_off, if wide { 2u32 } else { 1u32 }, false);
+    if folded != 0u64 {
+        use_runtime(module, caller, 1u32 << SVC_ARRAY_GET32);
+        let handle = u32_low(folded);
+        let widx = u32_high(folded);
+        if !wide {
+            let w = runtime_two(tape, SVC_ARRAY_GET32, handle, widx, float_storage(ty));
+            return reinterpret_float(tape, w, ty);
+        }
+        let low = runtime_two(tape, SVC_ARRAY_GET32, handle, widx, TY_U32);
+        let widx1 = lower_operation(tape, 43, widx, constant_node(tape, TY_U32, 1u64));
+        let high = runtime_two(tape, SVC_ARRAY_GET32, handle, widx1, TY_U32);
+        return pair_inline_field(tape, low, high, ty);
+    }
+    ref_load_inline_scalar(module, tape, root_ref, word_off, ty)
+}
+
 fn ref_store_inline_scalar(module: Words, tape: Words, root_ref: U32, value: U32, word_off: U32) -> Unit {
     let scalar = float_storage(tape[value + 6]);
     let bits = reinterpret_float(tape, value, scalar);
     let wide = elem_is_wide(module, scalar);
-    let folded = try_fold_temp_array_elem_ref(tape, root_ref, word_off, if wide { 2u32 } else { 1u32 }, true);
-    if folded != 0u64 {
-        let handle = u32_low(folded);
-        let widx = u32_high(folded);
-        if !wide {
-            let _ = runtime_three(tape, SVC_ARRAY_SET32, handle, widx, bits, 0);
-            return;
-        }
-        let constant = tape[bits] == OP_CONST;
-        let low = if constant { constant_node(tape, TY_U32, u32_pair(tape[bits + 1], 0)) }
-                  else { value_node(tape, OP_U32_LOW, bits, 0, TY_U32) };
-        let _ = runtime_three(tape, SVC_ARRAY_SET32, handle, widx, low, 0);
-        let high = if constant { constant_node(tape, TY_U32, u32_pair(tape[bits + 2], 0)) }
-                   else { value_node(tape, OP_U32_HIGH, bits, 0, TY_U32) };
-        let widx1 = lower_operation(tape, 43, widx, constant_node(tape, TY_U32, 1u64));
-        let _ = runtime_three(tape, SVC_ARRAY_SET32, handle, widx1, high, 0);
-        return;
-    }
     if !wide {
         let _ = runtime_two(tape, SVC_REF_SET32, ref_word_at(tape, root_ref, word_off), bits, 0);
         return;
@@ -971,6 +967,42 @@ fn ref_store_inline_field(module: Words, tape: Words, root_ref: U32, value: U32,
         return;
     }
     prove vty != TY_STR_VIEW
+    ref_store_inline_scalar(module, tape, root_ref, value, word_off);
+}
+
+fn ref_store_inline_field_fold(module: Words, tape: Words, caller: U32, root_ref: U32, value: U32, word_off: U32) -> Unit {
+    let vty = tape[value + 6];
+    if vty == TY_STR_VIEW {
+        ref_store_inline_field(module, tape, root_ref, value, word_off);
+        return;
+    }
+    prove vty != TY_STR_VIEW
+    let scalar = float_storage(vty);
+    let wide = elem_is_wide(module, scalar);
+    let folded = if unalias(tape, value) != unalias(tape, root_ref) {
+        try_fold_temp_array_elem_ref(tape, root_ref, word_off, if wide { 2u32 } else { 1u32 }, true)
+    } else {
+        0u64
+    };
+    if folded != 0u64 {
+        use_runtime(module, caller, (1u32 << SVC_ARRAY_LEN32) | (1u32 << SVC_ARRAY_SET32));
+        let bits = reinterpret_float(tape, value, scalar);
+        let handle = u32_low(folded);
+        let widx = u32_high(folded);
+        if !wide {
+            let _ = runtime_three(tape, SVC_ARRAY_SET32, handle, widx, bits, 0);
+            return;
+        }
+        let constant = tape[bits] == OP_CONST;
+        let low = if constant { constant_node(tape, TY_U32, u32_pair(tape[bits + 1], 0)) }
+                  else { value_node(tape, OP_U32_LOW, bits, 0, TY_U32) };
+        let _ = runtime_three(tape, SVC_ARRAY_SET32, handle, widx, low, 0);
+        let high = if constant { constant_node(tape, TY_U32, u32_pair(tape[bits + 2], 0)) }
+                   else { value_node(tape, OP_U32_HIGH, bits, 0, TY_U32) };
+        let widx1 = lower_operation(tape, 43, widx, constant_node(tape, TY_U32, 1u64));
+        let _ = runtime_three(tape, SVC_ARRAY_SET32, handle, widx1, high, 0);
+        return;
+    }
     ref_store_inline_scalar(module, tape, root_ref, value, word_off);
 }
 
@@ -2342,7 +2374,7 @@ fn write_record_field(module: Words, tape: Words, record_id: U32, field: U32, va
         if owner_is_ref { assert(materialize_local(tape, value, module, caller)); }
         append_region(tape, u32_pair(owner, slot_offset), aggregate_storage(tape, value), aggregate_words(module, eff));
     } else if owner_is_ref {
-        ref_store_inline_field(module, tape, owner, rebrand_value(tape, value, eff), slot_offset);
+        ref_store_inline_field_fold(module, tape, caller, owner, rebrand_value(tape, value, eff), slot_offset);
     } else { store_inline_field(module, tape, owner, rebrand_value(tape, value, eff), slot_offset); }
     0
 }
@@ -2377,7 +2409,7 @@ fn select_field(module: Words, tape: Words, record_id: U32, name: U64, caller: U
             return value_node(tape, 48, root_ref, base_off + slot, field_type);
         }
         if fixed_bytes(eff) || fixed_array(eff) || inline_array_type(eff) { return 0; }
-        let loaded_ref = rebrand_value(tape, ref_load_inline_words(module, tape, root_ref, base_off + slot, eff), field_type);
+        let loaded_ref = rebrand_value(tape, ref_load_inline_words_fold(module, tape, caller, root_ref, base_off + slot, eff), field_type);
         if shape_is_union(module, shape) && narrow_int_type(eff) {
             return normalize_union_narrow_read(tape, loaded_ref, eff, field_type);
         }

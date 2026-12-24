@@ -201,6 +201,7 @@ fn packed_mem_op(op: U32) -> Bool { op >= OP_PACKED_MEM_FIRST && op <= 594 }
 fn native_effect_op(op: U32) -> Bool { op >= 600 && op <= OP_NATIVE_EFFECT_LAST }
 fn debug_tape_enabled(tape: Words) -> Bool { (tape[6] & 1073741824u32) != 0 }
 fn debug_tape_error(tape: Words, module: Words) -> U32 { let _ = tape; let _ = module; 0 }
+fn debug_tape_error_row(tape: Words, module: Words) -> U32 { let _ = tape; let _ = module; 0 }
 fn compile_spill_warning(first: U32, end: U32, loads: U32, stores: U32) -> U32 {
     let _ = first; let _ = end; let _ = loads; let _ = stores; 0
 }
@@ -1216,6 +1217,48 @@ fn case_48() -> U32 {
     0
 }
 
+// 49. #P7: unit OP_EDGE_MOVE targeting non-TY_UNIT OP_PHI is rejected with VERIFY_ERR_BAD_EDGE_TYPE
+fn case_49() -> U32 {
+    let t1: Array<U32> = [];
+    new_tape(&t1);
+    let e1 = push_row(&t1, OP_EDGE, 0, 14, 0, 0);
+    let blk1 = push_row(&t1, OP_BLOCK, 0, 0, 0, 0);
+    let phi1 = push_row(&t1, OP_PHI, 0, blk1, 0, TY_U32);
+    let _mv1 = add_edge_move(&t1, e1, phi1, 1);
+    let rc1 = expect_fail(&t1, phi1, VERIFY_ERR_BAD_EDGE_TYPE, e1, 49);
+    if rc1 != 0 { return rc1; }
+
+    let t2: Array<U32> = [];
+    new_tape(&t2);
+    let e2 = push_row(&t2, OP_EDGE, 0, 14, 0, 0);
+    let blk2 = push_row(&t2, OP_BLOCK, 0, 0, 0, 0);
+    let phi2 = push_row(&t2, OP_PHI, 0, blk2, 0, TY_UNIT);
+    let _mv2 = add_edge_move(&t2, e2, phi2, 1);
+    expect_ok(&t2, phi2, 49)
+}
+
+// 50. #P8: OP_EDGE with U32_BIT30 probe flag validates masked move tail (accepts valid, rejects stale/corrupt)
+fn case_50() -> U32 {
+    let t1: Array<U32> = [];
+    new_tape(&t1);
+    let x = push_row(&t1, OP_PARAM, 0, 0, 0, TY_U32);
+    let e = push_row(&t1, OP_EDGE, 0, 21, 0, 0);
+    let bj = push_row(&t1, OP_BLOCK, 0, 0, 0, 0);
+    let phi = push_row(&t1, OP_PHI, 0, bj, 0, TY_U32);
+    let mv = add_edge_move(&t1, e, phi, x);
+    t1[e + 5] = mv | U32_BIT30;
+    let rc1 = expect_ok(&t1, phi, 50);
+    if rc1 != 0 { return rc1; }
+    t1[e + 5] = U32_BIT30;
+    let rc2 = expect_fail(&t1, phi, VERIFY_ERR_BAD_MOVE_LIST, e, 50);
+    if rc2 != 0 { return rc2; }
+    t1[e + 5] = (mv + 1) | U32_BIT30;
+    let rc3 = expect_fail(&t1, phi, VERIFY_ERR_BAD_MOVE_LIST, e, 50);
+    if rc3 != 0 { return rc3; }
+    t1[e + 5] = x | U32_BIT30;
+    expect_fail(&t1, phi, VERIFY_ERR_BAD_MOVE_LIST, e, 50)
+}
+
 pub fn main() -> U32 {
     var rc = case_1(); if rc != 0 { return rc; }
     rc = case_2(); if rc != 0 { return rc; }
@@ -1265,6 +1308,8 @@ pub fn main() -> U32 {
     rc = case_46(); if rc != 0 { return rc; }
     rc = case_47(); if rc != 0 { return rc; }
     rc = case_48(); if rc != 0 { return rc; }
+    rc = case_49(); if rc != 0 { return rc; }
+    rc = case_50(); if rc != 0 { return rc; }
     0
 }
 """
@@ -1308,7 +1353,7 @@ def check_synthetic_unit_tests(compiler: Path, work: Path):
             f"synthetic verify_ir unit test failed with exit code {run_res.returncode} "
             f"(1xx=unexpected fail, 2xx=unexpected pass, 3xx=wrong reason, 4xx=wrong row)"
         )
-    print("  [ok] 47/47 synthetic verify_ssa_tape & normalize_tape invariant unit tests passed", flush=True)
+    print("  [ok] 50/50 synthetic verify_ssa_tape & normalize_tape invariant unit tests passed", flush=True)
 
 
 def check_e2e_pr95_fault_injection(compiler: Path, work: Path):

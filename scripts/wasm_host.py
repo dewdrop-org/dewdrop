@@ -568,7 +568,10 @@ class Host:
         return start
 
     def rt_ds_compiler_append_tape_item(self, caller, reference, w0, w1, w2, w3):
-        words = self.slot(self.rt_open_array(caller, reference)).words
+        slot = self.slot(self.rt_open_array(caller, reference))
+        if slot.is_bytes:
+            trap("invalid array reference")
+        words = slot.words
         start = len(words)
         if (start & 7) != 0 or start > U32_MAX - 8:
             trap("invalid compiler word range")
@@ -581,7 +584,10 @@ class Host:
         return start >> 3
 
     def rt_ds_compiler_item_mask(self, caller, reference, first_id, low, high, above):
-        words = self.slot(self.rt_open_array(caller, reference)).words
+        slot = self.slot(self.rt_open_array(caller, reference))
+        if slot.is_bytes:
+            trap("invalid array reference")
+        words = slot.words
         if (len(words) & 7) != 0:
             trap("invalid compiler word range")
         first = (first_id & U32_MAX) << 3
@@ -594,7 +600,7 @@ class Host:
             elif op < 128:
                 selected = (high >> (op - 64)) & 1
             else:
-                selected = op >= above
+                selected = above != U32_MAX and op >= above
             if selected:
                 mask |= 1 << bit
         return mask
@@ -610,7 +616,7 @@ class Host:
             elif op < 128:
                 selected = (high >> (op - 64)) & 1
             else:
-                selected = op >= above
+                selected = above != U32_MAX and op >= above
             if selected:
                 mask |= 1 << bit
         return mask
