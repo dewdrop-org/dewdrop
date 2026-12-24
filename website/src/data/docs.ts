@@ -1242,7 +1242,7 @@ console.log(formatted.text);`,
         paragraphs: [
           'Every `.dew` file in Dewdrop—**368/368 files** across `self_host/` (100), `runtime/` (87), `stdlib/` (78), `tooling/` (74), `dewbug/` (16), and `scripts/dew/` (13)—passes `dew prove --prove-strict` with **0 `assume` statements** and **no external proof assistants**.',
           'All three overarching soundness theorems—**T1** (Core Language Type Soundness + M1–M8 operational memory-safety models), **T2** (`K_CORE` linear kernel soundness + 110/110 adversarial forged-tape rejections across all 17 `PCHK_ERR_*` codes), and **T3** (Source ↔ SSA Tape ↔ real `K_CORE`-bound Pass D & `VEC_PLAN` refinement)—are proven natively in Dew (**138 lemmas**: 73 universal symbolic + 65 BMC, 9 `proof` blocks) against the single shared semantics in `self_host/00_schema/eval_semantics.dew`.',
-          'On the 10-case formal verification benchmark suite (`benchmarks/formal/RESULTS.md`), Dewdrop (`--prove-only`) verifies contracts in **~1.2 ms / 2.5 MiB RSS** median (**25.8×** faster than CBMC, **108.0×** faster than Lean 4, **327.3×** faster than Verus, and **430.3×** faster than Dafny), and verifies the full 99-file `self_host/` compiler in **0.70 s / 18.5 MiB RSS**.',
+          'On the 10-case formal verification benchmark suite (`benchmarks/formal/RESULTS.md`), Dewdrop (`--prove-only`) verifies contracts in **~1.4 ms / 3.8 MiB RSS** median (**21.5×** faster than CBMC, **52.8×** faster than `bee-lean`, **95.7×** faster than Lean 4, **272.7×** faster than Verus, and **358.5×** faster than Dafny), and verifies the full 100-file `self_host/` compiler (`--prove-strict`) in **~2.7–3.0 s / 33–35 MiB RSS**.',
         ],
       },
       {

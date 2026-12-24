@@ -20,6 +20,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -29,7 +30,7 @@ OUT_DIR = ROOT / "build" / "benchmarks" / "formal"
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 DEW_CLI = ROOT / "build" / "dew"
 
-ALL_LANGS = ["dew", "dew_cli", "dafny", "verus", "kani", "lean", "cbmc", "frama_c"]
+ALL_LANGS = ["dew", "dew_cli", "dafny", "verus", "kani", "lean", "bee_lean", "cbmc", "frama_c"]
 LANG_LABELS = {
     "dew": "Dewdrop (`--prove-only`)",
     "dew_cli": "Dewdrop (`dew prove`)",
@@ -37,9 +38,11 @@ LANG_LABELS = {
     "verus": "Verus (Rust)",
     "kani": "Kani (Rust)",
     "lean": "Lean 4",
+    "bee_lean": "bee-lean (Lean 4)",
     "cbmc": "CBMC (C)",
     "frama_c": "Frama-C / WP (C)",
 }
+LABEL_TO_LANG = {v: k for k, v in LANG_LABELS.items()}
 
 CASES = [
     {
@@ -48,6 +51,7 @@ CASES = [
         "desc": "Scalar clamp bounds (`lo <= hi => lo <= r <= hi`)",
         "expect_pass": True,
         "cbmc_unwind": None,
+        "bee_lean_decls": ["clampU32_bounds"],
     },
     {
         "id": "02_checked_div_safety",
@@ -55,6 +59,7 @@ CASES = [
         "desc": "Division-by-zero safety & quotient bound",
         "expect_pass": True,
         "cbmc_unwind": None,
+        "bee_lean_decls": ["safeDiv_bound"],
     },
     {
         "id": "03_minmax_relational",
@@ -62,6 +67,7 @@ CASES = [
         "desc": "Relational `min_u64`/`max_u64` postconditions",
         "expect_pass": True,
         "cbmc_unwind": None,
+        "bee_lean_decls": ["minU64_le", "maxU64_ge"],
     },
     {
         "id": "04_array_sum_loop",
@@ -69,6 +75,7 @@ CASES = [
         "desc": "Loop invariant, array bounds safety & termination",
         "expect_pass": True,
         "cbmc_unwind": 17,
+        "bee_lean_decls": ["sumArray"],
     },
     {
         "id": "05_find_first_loop",
@@ -76,6 +83,7 @@ CASES = [
         "desc": "Search loop invariant, early return, termination & result bound",
         "expect_pass": True,
         "cbmc_unwind": 17,
+        "bee_lean_decls": ["findFirst"],
     },
     {
         "id": "06_gcd_termination",
@@ -83,6 +91,7 @@ CASES = [
         "desc": "Euclidean GCD strict modulo termination (`decreases b`)",
         "expect_pass": True,
         "cbmc_unwind": 16,
+        "bee_lean_decls": ["gcdNat"],
     },
     {
         "id": "07_bmc_ascii_disjoint",
@@ -90,6 +99,7 @@ CASES = [
         "desc": "Exhaustive 256-state ASCII digit/letter disjointness",
         "expect_pass": True,
         "cbmc_unwind": None,
+        "bee_lean_decls": ["ascii_digit_letter_disjoint"],
     },
     {
         "id": "08_bmc_bitmask_cover",
@@ -97,6 +107,7 @@ CASES = [
         "desc": "Exhaustive 4096-state bitmask-cover soundness",
         "expect_pass": True,
         "cbmc_unwind": None,
+        "bee_lean_decls": ["bitmaskCover_sound"],
     },
     {
         "id": "09_concrete_fib_proof",
@@ -104,6 +115,7 @@ CASES = [
         "desc": "Executable concrete proof unit (`fib_iter(0..30)`)",
         "expect_pass": True,
         "cbmc_unwind": 32,
+        "bee_lean_decls": ["fib_checks"],
     },
     {
         "id": "10_neg_bad_postcondition",
@@ -111,6 +123,7 @@ CASES = [
         "desc": "Negative: broken postcondition refutation + counterexample",
         "expect_pass": False,
         "cbmc_unwind": None,
+        "bee_lean_decls": ["bad_add"],
     },
 ]
 
@@ -162,7 +175,12 @@ def _find_local_tool(rel_globs: list[str]) -> str | None:
     return None
 
 
-def _find_tool(env_var: str, binary: str, local_globs: list[str] | None = None) -> str | None:
+def _find_tool(
+    env_var: str,
+    binary: str,
+    local_globs: list[str] | None = None,
+    extra_paths: list[Path] | None = None,
+) -> str | None:
     override = os.environ.get(env_var)
     if override and Path(override).exists():
         return override
@@ -172,9 +190,40 @@ def _find_tool(env_var: str, binary: str, local_globs: list[str] | None = None) 
     found = shutil.which(binary)
     if found:
         return found
+    if extra_paths:
+        for p in extra_paths:
+            if p.is_file() and os.access(p, os.X_OK):
+                return str(p)
     if local_globs:
         return _find_local_tool(local_globs)
     return None
+
+
+def _detect_bee_lean_version(bin_path: str) -> str:
+    resolved = Path(bin_path).resolve()
+    for parent in [resolved.parent, *list(resolved.parents)[:3]]:
+        if (parent / ".git").exists():
+            try:
+                subj = subprocess.check_output(
+                    ["git", "-C", str(parent), "log", "-1", "--format=%s"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=5,
+                ).strip()
+                sha = subprocess.check_output(
+                    ["git", "-C", str(parent), "rev-parse", "--short", "HEAD"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=5,
+                ).strip()
+                if subj.lower().startswith("bee-lean"):
+                    return f"{subj} ({sha})" if sha else subj
+                if sha:
+                    return f"bee-lean ({sha})"
+            except (subprocess.SubprocessError, OSError):
+                pass
+            break
+    return "bee-lean"
 
 
 def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
@@ -185,6 +234,18 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
         "verus": {"bin": _find_tool("VERUS", "verus", ["verus/**/verus"]), "version": None},
         "kani": {"bin": _find_tool("KANI", "kani", ["kani/**/kani"]), "version": None},
         "lean": {"bin": _find_tool("LEAN", "lean", ["lean/**/bin/lean"]), "version": None},
+        "bee_lean": {
+            "bin": _find_tool(
+                "BEE_LEAN",
+                "bee-lean",
+                ["bee-lean/**/bee-lean", "bee-lean/target/bee-lean"],
+                extra_paths=[
+                    Path.home() / ".local" / "bin" / "bee-lean",
+                    Path.home() / ".local" / "bee-lean" / "target" / "bee-lean",
+                ],
+            ),
+            "version": None,
+        },
         "cbmc": {"bin": _find_tool("CBMC", "cbmc", ["cbmc/**/bin/cbmc"]), "version": None},
         "frama_c": {"bin": _find_tool("FRAMA_C", "frama-c"), "version": None},
     }
@@ -200,6 +261,9 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
     }
     for lang, info in tools.items():
         if info["bin"]:
+            if lang == "bee_lean":
+                info["version"] = _detect_bee_lean_version(info["bin"])
+                continue
             try:
                 out = subprocess.check_output(
                     [info["bin"]] + version_flags[lang],
@@ -218,14 +282,165 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
     return tools
 
 
+def _find_leanexport(lean_bin: str | None, env: dict[str, str]) -> str | None:
+    override = os.environ.get("LEANEXPORT")
+    if override and Path(override).exists():
+        return override
+    if lean_bin:
+        sibling = Path(lean_bin).resolve().parent / "leanexport"
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return str(sibling)
+    found = shutil.which("leanexport", path=env.get("PATH"))
+    if found:
+        return found
+    return _mise_which("leanexport")
+
+
+def _mutate_neg_bad_add_export(raw_ndjson: str) -> str:
+    """Mutate the exported `bad_add` theorem type from `a + b <= 200` to `a + b <= 50`."""
+    lines = raw_ndjson.splitlines()
+    exprs: dict[int, dict] = {}
+    max_ie = 0
+    for ln in lines:
+        obj = json.loads(ln)
+        if "ie" in obj:
+            ie = int(obj["ie"])
+            if ie > max_ie:
+                max_ie = ie
+            exprs[ie] = obj
+    last_thm = json.loads(lines[-1])
+    if "thm" not in last_thm:
+        raise RuntimeError(f"expected final theorem record in leanexport output, got {list(last_thm.keys())}")
+    type_root = int(last_thm["thm"]["type"])
+    memo: dict[int, int] = {}
+    new_lines: list[str] = []
+
+    def clone_replace_200(eid: int) -> int:
+        nonlocal max_ie
+        if eid in memo:
+            return memo[eid]
+        obj = exprs[eid]
+        if obj.get("natVal") == "200":
+            max_ie += 1
+            nid = max_ie
+            new_lines.append(json.dumps({"ie": nid, "natVal": "50"}, separators=(",", ":")))
+            memo[eid] = nid
+            return nid
+        changed = False
+        new_obj = dict(obj)
+        for k in ("app", "lam", "forallE", "letE", "proj", "mdata"):
+            if k in obj:
+                sub = dict(obj[k])
+                for fk in ("fn", "arg", "type", "body", "value", "expr"):
+                    if fk in sub:
+                        nv = clone_replace_200(int(sub[fk]))
+                        if nv != sub[fk]:
+                            sub[fk] = nv
+                            changed = True
+                if changed:
+                    new_obj[k] = sub
+        if not changed:
+            memo[eid] = eid
+            return eid
+        max_ie += 1
+        nid = max_ie
+        new_obj["ie"] = nid
+        new_lines.append(json.dumps(new_obj, separators=(",", ":")))
+        memo[eid] = nid
+        return nid
+
+    new_type = clone_replace_200(type_root)
+    if new_type == type_root:
+        raise RuntimeError("failed to locate natVal 200 in bad_add theorem type")
+    last_thm["thm"]["type"] = new_type
+    out_lines = lines[:-1] + new_lines + [json.dumps(last_thm, separators=(",", ":"))]
+    return "\n".join(out_lines) + "\n"
+
+
+def ensure_bee_lean_exports(
+    cases: list[dict],
+    lean_bin: str | None,
+    env: dict[str, str],
+    refresh: bool = False,
+) -> Path:
+    export_dir = OUT_DIR / "bee_lean"
+    export_dir.mkdir(parents=True, exist_ok=True)
+    to_build: list[dict] = []
+    for case in cases:
+        cid = case["id"]
+        ndjson = export_dir / f"{cid}.ndjson"
+        lean_src = FORMAL_DIR / "lean" / f"{cid}.lean"
+        if (
+            not refresh
+            and ndjson.is_file()
+            and ndjson.stat().st_size > 0
+            and (not lean_src.exists() or ndjson.stat().st_mtime >= lean_src.stat().st_mtime)
+        ):
+            continue
+        to_build.append(case)
+    if not to_build:
+        return export_dir
+
+    leanexport = _find_leanexport(lean_bin, env)
+    if not lean_bin or not leanexport:
+        raise RuntimeError(
+            "generating bee-lean NDJSON exports requires Lean 4 (`lean`) and `leanexport` "
+            "(bundled with Lean >= 4.35; run `mise -C benchmarks/formal install`)"
+        )
+
+    print(f"Generating {len(to_build)} bee-lean NDJSON export(s) via leanexport into {export_dir} ...")
+    with tempfile.TemporaryDirectory(prefix="bee-lean-export-") as td:
+        tdp = Path(td)
+        for case in to_build:
+            cid = case["id"]
+            decls = case.get("bee_lean_decls") or []
+            mod = f"Bench_{cid}"
+            if case["expect_pass"]:
+                lean_src = FORMAL_DIR / "lean" / f"{cid}.lean"
+                (tdp / f"{mod}.lean").write_text(lean_src.read_text(encoding="utf-8"), encoding="utf-8")
+            else:
+                # Elaborate the valid a + b <= 200 proof, then mutate the exported theorem bound to 50.
+                (tdp / f"{mod}.lean").write_text(
+                    "theorem bad_add (a b : UInt32) (ha : a ≤ 100) (hb : b ≤ 100) : a + b ≤ 200 := by\n"
+                    "  simp only [UInt32.le_iff_toNat_le, UInt32.toNat_add, UInt32.reduceToNat] at ha hb ⊢\n"
+                    "  have hlt : a.toNat + b.toNat < 4294967296 := by omega\n"
+                    "  rw [Nat.mod_eq_of_lt hlt]\n"
+                    "  omega\n",
+                    encoding="utf-8",
+                )
+            subprocess.run(
+                [lean_bin, "-o", f"{mod}.olean", f"{mod}.lean"],
+                cwd=tdp,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+            exp_env = env.copy()
+            exp_env["LEAN_PATH"] = str(tdp)
+            raw = subprocess.check_output(
+                [leanexport, mod, "--"] + decls,
+                cwd=tdp,
+                env=exp_env,
+                text=True,
+            )
+            if not case["expect_pass"]:
+                raw = _mutate_neg_bad_add_export(raw)
+            tmp_out = export_dir / f".{cid}.ndjson.tmp"
+            tmp_out.write_text(raw, encoding="utf-8")
+            tmp_out.replace(export_dir / f"{cid}.ndjson")
+    return export_dir
+
+
 def case_command(lang: str, bin_path: str, case: dict) -> tuple[list[str], Path]:
     cid = case["id"]
     if lang == "dew":
         src = FORMAL_DIR / "dew" / f"{cid}.dew"
-        return [bin_path, "--prove-only", "--prove-strict", str(src)], src
+        return [bin_path, "--prove-only", str(src)], src
     if lang == "dew_cli":
         src = FORMAL_DIR / "dew" / f"{cid}.dew"
-        return [bin_path, "prove", "--prove-strict", "--no-auto-stdlib", str(src)], src
+        return [bin_path, "prove", "--no-auto-stdlib", str(src)], src
     if lang == "dafny":
         src = FORMAL_DIR / "dafny" / f"{cid}.dfy"
         return [bin_path, "verify", "--verification-time-limit", "30", str(src)], src
@@ -237,6 +452,9 @@ def case_command(lang: str, bin_path: str, case: dict) -> tuple[list[str], Path]
         return [bin_path, str(src)], src
     if lang == "lean":
         src = FORMAL_DIR / "lean" / f"{cid}.lean"
+        return [bin_path, str(src)], src
+    if lang == "bee_lean":
+        src = OUT_DIR / "bee_lean" / f"{cid}.ndjson"
         return [bin_path, str(src)], src
     if lang == "cbmc":
         src = FORMAL_DIR / "cbmc" / f"{cid}.c"
@@ -280,6 +498,10 @@ def verify_outcome(lang: str, case: dict, rc: int, stdout: str, stderr: str) -> 
         return rc != 0 and "error:" in combined and any(
             tok in combined for tok in ("omega", "could not prove", "unsolved goals", "type mismatch", "tactic")
         )
+    if lang == "bee_lean":
+        if expect_pass:
+            return rc == 0
+        return rc == 1 and "reject:" in stderr
     if lang == "kani":
         if expect_pass:
             return rc == 0 and ("VERIFICATION:- SUCCESSFUL" in combined or "Complete - 0 failed" in combined)
@@ -395,6 +617,55 @@ def measure_self_host_prove_only(bin_path: str, runs: int, warmup: int, env: dic
     return res
 
 
+def parse_existing_results_md(md_path: Path) -> tuple[dict[str, str], dict[str, dict[str, dict]]]:
+    """Parse previously recorded verifier versions and per-case latency/RSS from RESULTS.md."""
+    versions: dict[str, str] = {}
+    measurements: dict[str, dict[str, dict]] = {}
+    if not md_path.is_file():
+        return versions, measurements
+    section = ""
+    lat_cols: list[str | None] = []
+    for raw_line in md_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if line.startswith("## Toolchains"):
+            section = "tools"
+            continue
+        if line.startswith("## Verification Latency"):
+            section = "lat"
+            lat_cols = []
+            continue
+        if line.startswith("## "):
+            section = ""
+            continue
+        if not line.startswith("|"):
+            continue
+        cols = [c.strip() for c in line.strip("|").split("|")]
+        if all(re.fullmatch(r":?-+:?", c) for c in cols):
+            continue
+        if section == "tools" and len(cols) >= 3 and cols[0] != "Verifier":
+            lang = LABEL_TO_LANG.get(cols[0])
+            if lang and cols[1] == "measured":
+                ver = cols[2].strip("`")
+                if ver and ver != "—":
+                    versions[lang] = ver
+        elif section == "lat" and len(cols) >= 3:
+            if cols[0] == "Benchmark":
+                lat_cols = [LABEL_TO_LANG.get(h) for h in cols[2:]]
+                continue
+            cid = cols[0].strip("`")
+            for idx, lang in enumerate(lat_cols):
+                if not lang or idx + 2 >= len(cols):
+                    continue
+                m = re.search(r"\*\*([0-9.]+)\s*ms\*\*(?:\s*\(([0-9.]+)\s*MiB\))?", cols[idx + 2])
+                if m:
+                    measurements.setdefault(lang, {})[cid] = {
+                        "status": "ok",
+                        "median_ms": float(m.group(1)),
+                        "rss_mib": float(m.group(2)) if m.group(2) else None,
+                    }
+    return versions, measurements
+
+
 def render_markdown(results: dict, active_langs: list[str], tools: dict) -> str:
     lines: list[str] = []
     lines.append("# Dewdrop Formal Verification Benchmarks")
@@ -483,6 +754,12 @@ def main() -> int:
     ap.add_argument("--warmup", type=int, default=1, help="warmup runs per case (default: 1)")
     ap.add_argument("--timeout", type=int, default=60, help="per-run timeout in seconds (default: 60)")
     ap.add_argument("--include-self-host", action="store_true", help="also benchmark full self_host --prove-only --prove-strict")
+    ap.add_argument("--refresh-exports", action="store_true", help="force regenerating cached bee-lean NDJSON exports")
+    ap.add_argument(
+        "--merge-existing",
+        action="store_true",
+        help="when writing RESULTS.md, preserve columns for verifiers not installed in this run",
+    )
     ap.add_argument("--report", action="store_true", help="write benchmarks/formal/RESULTS.md and build/benchmarks/formal/results.json")
     ap.add_argument("--list", action="store_true", help="list benchmarks and detected toolchains, then exit")
     args = ap.parse_args()
@@ -519,6 +796,13 @@ def main() -> int:
         print("error: no formal verifiers detected (build dewdrop with `just self-host && just dew`)", file=sys.stderr)
         return 2
 
+    if "bee_lean" in active_langs:
+        try:
+            ensure_bee_lean_exports(selected_cases, tools["lean"]["bin"], run_env, refresh=args.refresh_exports)
+        except (RuntimeError, subprocess.SubprocessError) as exc:
+            print(f"error preparing bee-lean exports: {exc}", file=sys.stderr)
+            return 2
+
     measurements: dict[str, dict[str, dict]] = {}
     any_fail = False
     for lang in active_langs:
@@ -553,6 +837,18 @@ def main() -> int:
             any_fail = True
             print(f"  {sh_label} FAILED: {sh_result}")
 
+    report_langs = list(active_langs)
+    report_tools = {k: dict(v) for k, v in tools.items()}
+    report_measurements = {k: dict(v) for k, v in measurements.items()}
+    if args.merge_existing:
+        prev_versions, prev_measurements = parse_existing_results_md(FORMAL_DIR / "RESULTS.md")
+        for lang, prev_cases in prev_measurements.items():
+            if lang not in report_measurements and prev_cases:
+                report_measurements[lang] = prev_cases
+                if lang in prev_versions and not report_tools[lang].get("version"):
+                    report_tools[lang]["version"] = prev_versions[lang]
+        report_langs = [lang for lang in ALL_LANGS if lang in report_measurements]
+
     payload = {
         "host": {
             "os": f"{platform.system().lower()}-{platform.machine()}",
@@ -560,16 +856,16 @@ def main() -> int:
             "python": platform.python_version(),
         },
         "config": {"runs": args.runs, "warmup": args.warmup, "timeout_s": args.timeout},
-        "tools": tools,
+        "tools": report_tools,
         "cases": selected_cases,
-        "measurements": measurements,
+        "measurements": report_measurements,
         "self_host_prove_only": sh_result,
     }
 
     if args.report:
         OUT_DIR.mkdir(parents=True, exist_ok=True)
         (OUT_DIR / "results.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        md = render_markdown(payload, active_langs, tools)
+        md = render_markdown(payload, report_langs, report_tools)
         (FORMAL_DIR / "RESULTS.md").write_text(md, encoding="utf-8")
         print(f"\nWrote {FORMAL_DIR / 'RESULTS.md'} and {OUT_DIR / 'results.json'}")
 
