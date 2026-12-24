@@ -2,7 +2,8 @@ import std;
 import os;
 import bench_common;
 
-let SORT_N = 100000;
+let SORT_N = 1000000;
+let QUERY_N = 100000;
 let TEXT_LEN = 524288;
 
 fn hash_u64_arr(a: const u64[:]) -> u64 {
@@ -387,9 +388,9 @@ fn main() {
     for i in SORT_N { sorted64[i] = src64[i]; }
     sort(sorted64);
     var qst: u64 = 0xCAFEBABE12345678;
-    var queries64: u64[>..] = []; queries64.resize(SORT_N, 0);
-    let sort_n_u64: u64 = 100000;
-    for i in SORT_N {
+    var queries64: u64[>..] = []; queries64.resize(QUERY_N, 0);
+    let sort_n_u64: u64 = 1000000;
+    for i in QUERY_N {
         let r = splitmix64_next(qst);
         if (i & 1) == 0 { queries64[i] = sorted64[(r % sort_n_u64) as! i64]; }
         else { queries64[i] = r; }

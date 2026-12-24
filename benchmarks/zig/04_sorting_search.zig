@@ -2,7 +2,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const common = @import("bench_common.zig");
 
-const SORT_N: usize = 100_000;
+const SORT_N: usize = 1_000_000;
+const QUERY_N: usize = 100_000;
 const TEXT_LEN: usize = 524_288;
 
 var g_src_u64: [SORT_N]u64 = undefined;
@@ -14,7 +15,7 @@ var g_work_u32: [SORT_N]u32 = undefined;
 var g_tmp_u32: [SORT_N]u32 = undefined;
 
 var g_sorted_u64: [SORT_N]u64 = undefined;
-var g_queries_u64: [SORT_N]u64 = undefined;
+var g_queries_u64: [QUERY_N]u64 = undefined;
 var g_text: [TEXT_LEN + 128]u8 = undefined;
 
 const PATTERNS = [_][]const u8{
@@ -46,7 +47,7 @@ fn sortInit() void {
     @memcpy(&g_sorted_u64, &g_src_u64);
     std.sort.pdq(u64, &g_sorted_u64, {}, std.sort.asc(u64));
     var qst: u64 = 0xCAFEBABE12345678;
-    for (0..SORT_N) |i| {
+    for (0..QUERY_N) |i| {
         const r = common.splitmix64Next(&qst);
         if ((i & 1) == 0) {
             g_queries_u64[i] = g_sorted_u64[@intCast(r % SORT_N)];
@@ -212,8 +213,9 @@ fn benchSortU32Optimized() u64 {
 
 fn benchBsearchIdiomatic() u64 {
     const n = common.blackBoxUsize(SORT_N);
+    const qn = common.blackBoxUsize(QUERY_N);
     var acc: u64 = 0;
-    for (g_queries_u64[0..n]) |target| {
+    for (g_queries_u64[0..qn]) |target| {
         var lo: usize = 0;
         var hi: usize = n;
         var found: usize = std.math.maxInt(usize);
@@ -238,8 +240,9 @@ fn benchBsearchIdiomatic() u64 {
 
 fn benchBsearchOptimized() u64 {
     const n = common.blackBoxUsize(SORT_N);
+    const qn = common.blackBoxUsize(QUERY_N);
     var acc: u64 = 0;
-    for (g_queries_u64[0..n]) |target| {
+    for (g_queries_u64[0..qn]) |target| {
         var base: usize = 0;
         var len: usize = n;
         while (len > 1) {

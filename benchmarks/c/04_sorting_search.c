@@ -6,9 +6,10 @@
 #endif
 
 // ============================================================================
-// 1. Sort 100,000 U64 keys (idiomatic introsort vs 2-level L1-blocked 8-bit MSD radix sort)
+// 1. Sort 1,000,000 U64 keys (idiomatic introsort vs 2-level L1-blocked 8-bit MSD radix sort)
 // ============================================================================
-#define SORT_N 100000
+#define SORT_N 1000000
+#define QUERY_N 100000
 
 static uint64_t g_src_u64[SORT_N];
 static uint64_t g_work_u64[SORT_N];
@@ -19,7 +20,7 @@ static uint32_t g_work_u32[SORT_N];
 static uint32_t g_tmp_u32[SORT_N];
 
 static uint64_t g_sorted_u64[SORT_N];
-static uint64_t g_queries_u64[SORT_N];
+static uint64_t g_queries_u64[QUERY_N];
 
 static void sort_init(void) {
     uint64_t st = 0x123456789ABCDEF0ULL;
@@ -39,7 +40,7 @@ static void sort_init(void) {
         uint64_t *t = src; src = dst; dst = t;
     }
     uint64_t qst = 0xCAFEBABE12345678ULL;
-    for (int i = 0; i < SORT_N; i++) {
+    for (int i = 0; i < QUERY_N; i++) {
         uint64_t r = splitmix64_next(&qst);
         if ((i & 1) == 0) g_queries_u64[i] = g_sorted_u64[r % SORT_N];
         else g_queries_u64[i] = r;
@@ -310,8 +311,9 @@ static uint64_t bench_sort_u32_optimized(void) {
 // ============================================================================
 static uint64_t bench_bsearch_idiomatic(void) {
     int n = (int)bench_black_box_u64(SORT_N);
+    int qn = (int)bench_black_box_u64(QUERY_N);
     uint64_t acc = 0;
-    for (int q = 0; q < n; q++) {
+    for (int q = 0; q < qn; q++) {
         uint64_t target = g_queries_u64[q];
         int lo = 0, hi = n;
         int found = -1;
@@ -329,8 +331,9 @@ static uint64_t bench_bsearch_idiomatic(void) {
 
 static uint64_t bench_bsearch_optimized(void) {
     int n = (int)bench_black_box_u64(SORT_N);
+    int qn = (int)bench_black_box_u64(QUERY_N);
     uint64_t acc = 0;
-    for (int q = 0; q < n; q++) {
+    for (int q = 0; q < qn; q++) {
         uint64_t target = g_queries_u64[q];
         size_t base = 0;
         size_t len = (size_t)n;
