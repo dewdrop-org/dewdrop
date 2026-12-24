@@ -29,7 +29,7 @@ The installer detects your OS and CPU architecture (`linux-x86_64`, `linux-aarch
   ```
 - **Pin a version or custom directory (macOS / Linux):**
   ```sh
-  curl -fsSL https://dewdrop.sh/install.sh | sh -s -- --version v0.5.2 --dir "$HOME/.local/dewdrop"
+  curl -fsSL https://dewdrop.sh/install.sh | sh -s -- --version v0.6.0 --dir "$HOME/.local/dewdrop"
   ```
 - **Windows environment overrides:**
   ```powershell
