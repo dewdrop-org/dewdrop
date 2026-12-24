@@ -23,270 +23,270 @@ Ratios use per-call medians over cases where both languages produced matching ch
 
 | Competitor | Cases | Dew / competitor | Dew wins |
 | --- | ---: | ---: | ---: |
-| Clang C | 131 | 0.9421× | 49 |
-| Rust | 131 | 0.9077× | 55 |
-| Zig | 131 | 0.8619× | 58 |
-| Upstream Goose | 131 | 0.7814× | 80 |
-| Faun | 131 | 0.4207× | 125 |
-| Blood | 131 | 0.8764× | 70 |
-| UltraLang | 131 | 0.1616× | 129 |
-| Dewdrop C (`dew cc`) | 131 | 0.9042× | 85 |
+| Clang C | 131 | 0.9588× | 46 |
+| Rust | 131 | 0.9191× | 52 |
+| Zig | 131 | 0.8673× | 54 |
+| Upstream Goose | 131 | 0.7852× | 77 |
+| Faun | 131 | 0.4217× | 126 |
+| Blood | 131 | 0.8783× | 68 |
+| UltraLang | 131 | 0.1626× | 128 |
+| Dewdrop C (`dew cc`) | 131 | 0.8942× | 87 |
 
 ## Executive Summary (Geometric Mean Relative to C = 1.00x, lower is faster)
 
 | Scope | Cases | C | Rust | Zig | Goose | Faun | Blood | UltraLang | Dewdrop | Dewdrop C |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **All benchmarks** | 131 | 1.00x | 1.04x | 1.09x | 1.21x | 2.24x | 1.07x | 5.83x | 0.94x | 1.04x |
-| Idiomatic / Stdlib | 67 | 1.00x | 1.07x | 1.19x | 1.07x | 2.10x | 1.01x | 5.29x | 0.88x | 0.92x |
-| Best-Case Optimized | 64 | 1.00x | 1.01x | 1.00x | 1.37x | 2.40x | 1.15x | 6.45x | 1.01x | 1.18x |
-| Floating-Point & Scientific Computing | 10 | 1.00x | 1.08x | 1.04x | 1.33x | 1.63x | 1.14x | 240.55x | 0.70x | 0.76x |
-| Integer, Cryptography, Bitwise & DSP | 8 | 1.00x | 0.99x | 1.09x | 1.22x | 2.18x | 1.18x | 10.40x | 1.03x | 1.16x |
-| Parsing, SIMD JSON, Text & Codecs | 10 | 1.00x | 1.03x | 0.97x | 1.13x | 1.99x | 1.19x | 2.08x | 1.12x | 1.29x |
-| Sorting & Substring Search | 8 | 1.00x | 0.74x | 1.00x | 1.05x | 2.19x | 0.80x | 2.77x | 0.60x | 1.36x |
-| Graph Algorithms | 6 | 1.00x | 1.01x | 1.20x | 1.09x | 2.76x | 1.18x | 2.90x | 1.05x | 1.52x |
-| Standard Library & Data Structures | 9 | 1.00x | 1.06x | 1.34x | 1.16x | 2.20x | 0.96x | 1.84x | 0.96x | 1.06x |
-| Linear Algebra, Image Filtering & Numerical Simulation | 8 | 1.00x | 1.14x | 1.52x | 1.40x | 3.62x | 0.98x | 23.09x | 0.83x | 1.17x |
-| Checksums, Streaming Hashing, Varints & UTF-8 | 8 | 1.00x | 1.30x | 1.02x | 1.45x | 2.29x | 1.31x | 2.60x | 1.04x | 1.04x |
-| Dynamic Programming, Bit-Parallel Strings, Backtracking & Pathfinding | 8 | 1.00x | 0.96x | 1.02x | 1.04x | 1.88x | 1.10x | 2.45x | 0.81x | 0.84x |
-| Compression, Hex Codecs, Wildcards & IP Routing | 8 | 1.00x | 1.09x | 0.98x | 1.04x | 1.99x | 0.95x | 1.85x | 0.78x | 0.66x |
-| Computational Geometry, Spatial Indexing & Rasterization | 8 | 1.00x | 1.03x | 1.15x | 1.08x | 2.05x | 1.16x | 2.55x | 0.64x | 0.91x |
-| Multi-Precision Math, Cellular Automata, Sparse Linear Algebra & Bloom Filters | 8 | 1.00x | 1.16x | 1.05x | 1.57x | 2.56x | 1.29x | 9.98x | 0.93x | 0.65x |
-| Automata, Suffix Arrays, Regex NFA & 3-SAT | 8 | 1.00x | 1.02x | 1.00x | 1.01x | 1.83x | 1.00x | 1.84x | 1.24x | 1.16x |
-| Halide Image Pipelines & 2D Stencils | 8 | 1.00x | 0.95x | 1.26x | 1.67x | 3.30x | 1.01x | 45.37x | 1.17x | 1.23x |
-| BLAKE3, Interval Trees, Gorilla Compression & Combinatorics | 8 | 1.00x | 1.01x | 1.01x | 1.17x | 2.28x | 0.97x | 3.11x | 1.30x | 1.24x |
-| Schedulers, Loop Nesting, Conjugate Gradient & Factorization | 8 | 1.00x | 1.11x | 1.03x | 1.07x | 2.22x | 1.11x | 6.35x | 1.36x | 1.23x |
+| **All benchmarks** | 131 | 1.00x | 1.04x | 1.11x | 1.22x | 2.27x | 1.09x | 5.90x | 0.96x | 1.07x |
+| Idiomatic / Stdlib | 67 | 1.00x | 1.07x | 1.19x | 1.07x | 2.12x | 1.02x | 5.31x | 0.89x | 0.94x |
+| Best-Case Optimized | 64 | 1.00x | 1.01x | 1.02x | 1.40x | 2.45x | 1.17x | 6.58x | 1.03x | 1.24x |
+| Floating-Point & Scientific Computing | 10 | 1.00x | 1.06x | 1.03x | 1.40x | 1.77x | 1.10x | 261.72x | 0.76x | 0.82x |
+| Integer, Cryptography, Bitwise & DSP | 8 | 1.00x | 1.00x | 1.10x | 1.24x | 2.21x | 1.19x | 10.53x | 1.06x | 1.17x |
+| Parsing, SIMD JSON, Text & Codecs | 10 | 1.00x | 1.03x | 0.95x | 1.13x | 1.97x | 1.18x | 2.07x | 1.12x | 1.30x |
+| Sorting & Substring Search | 8 | 1.00x | 0.75x | 1.00x | 1.05x | 2.20x | 0.81x | 2.77x | 0.60x | 1.37x |
+| Graph Algorithms | 6 | 1.00x | 0.99x | 1.20x | 1.10x | 2.75x | 1.21x | 2.91x | 1.04x | 1.52x |
+| Standard Library & Data Structures | 9 | 1.00x | 1.06x | 1.35x | 1.15x | 2.19x | 0.95x | 1.81x | 0.96x | 1.05x |
+| Linear Algebra, Image Filtering & Numerical Simulation | 8 | 1.00x | 1.13x | 1.52x | 1.41x | 3.63x | 0.98x | 22.94x | 0.83x | 1.17x |
+| Checksums, Streaming Hashing, Varints & UTF-8 | 8 | 1.00x | 1.30x | 1.02x | 1.45x | 2.28x | 1.31x | 2.59x | 1.03x | 1.04x |
+| Dynamic Programming, Bit-Parallel Strings, Backtracking & Pathfinding | 8 | 1.00x | 0.96x | 1.02x | 1.05x | 1.89x | 1.10x | 2.44x | 0.82x | 0.83x |
+| Compression, Hex Codecs, Wildcards & IP Routing | 8 | 1.00x | 1.08x | 1.06x | 1.04x | 1.98x | 0.94x | 1.84x | 0.77x | 0.66x |
+| Computational Geometry, Spatial Indexing & Rasterization | 8 | 1.00x | 1.03x | 1.12x | 1.09x | 2.05x | 1.15x | 2.54x | 0.64x | 0.91x |
+| Multi-Precision Math, Cellular Automata, Sparse Linear Algebra & Bloom Filters | 8 | 1.00x | 1.16x | 1.06x | 1.56x | 2.56x | 1.29x | 9.97x | 0.93x | 0.65x |
+| Automata, Suffix Arrays, Regex NFA & 3-SAT | 8 | 1.00x | 1.01x | 1.00x | 0.99x | 1.83x | 1.13x | 1.83x | 1.24x | 1.16x |
+| Halide Image Pipelines & 2D Stencils | 8 | 1.00x | 1.12x | 1.48x | 1.96x | 3.86x | 1.20x | 53.20x | 1.40x | 1.46x |
+| BLAKE3, Interval Trees, Gorilla Compression & Combinatorics | 8 | 1.00x | 1.00x | 1.00x | 1.16x | 2.27x | 0.96x | 3.08x | 1.29x | 1.48x |
+| Schedulers, Loop Nesting, Conjugate Gradient & Factorization | 8 | 1.00x | 1.10x | 1.04x | 1.07x | 2.22x | 1.11x | 6.23x | 1.38x | 1.25x |
 
 ## Build Speed & Static Binary Size
 
 | Suite | C Build / Size | Rust Build / Size | Zig Build / Size | Goose Build / Size | Faun Build / Size | Blood Build / Size | UltraLang Build / Size | Dewdrop Build / Size | Dewdrop C Build / Size |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `01_float_sci` | 408 ms / 41.2 KiB | 2298 ms / 1998.7 KiB | 749 ms / 1219.2 KiB | 546 ms / 111.5 KiB | 273 ms / 65.0 KiB | 8 ms / 226.2 KiB | 15 ms / 112.1 KiB | 16 ms / 226.1 KiB | 32 ms / 143.4 KiB |
-| `02_int_crypto` | 453 ms / 33.3 KiB | 2086 ms / 1971.9 KiB | 703 ms / 1191.1 KiB | 510 ms / 99.2 KiB | 294 ms / 76.9 KiB | 8 ms / 222.2 KiB | 15 ms / 114.9 KiB | 20 ms / 206.1 KiB | 40 ms / 131.8 KiB |
-| `03_parsing_codecs` | 402 ms / 33.7 KiB | 2140 ms / 1990.6 KiB | 1479 ms / 1425.0 KiB | 637 ms / 99.5 KiB | 246 ms / 82.7 KiB | 8 ms / 246.2 KiB | 7 ms / 68.1 KiB | 26 ms / 226.1 KiB | 33 ms / 127.6 KiB |
-| `04_sorting_search` | 369 ms / 29.6 KiB | 2314 ms / 1983.4 KiB | 957 ms / 1215.1 KiB | 510 ms / 95.8 KiB | 153 ms / 64.3 KiB | 8 ms / 310.2 KiB | 6 ms / 51.2 KiB | 100 ms / 437.2 KiB | 27 ms / 115.6 KiB |
-| `05_graphs` | 201 ms / 33.3 KiB | 1998 ms / 1969.4 KiB | 786 ms / 1231.3 KiB | 612 ms / 95.0 KiB | 155 ms / 59.4 KiB | 9 ms / 242.2 KiB | 5 ms / 46.3 KiB | 30 ms / 270.1 KiB | 30 ms / 119.5 KiB |
-| `06_stdlib_collections` | 436 ms / 33.7 KiB | 2386 ms / 2002.2 KiB | 1112 ms / 1268.1 KiB | 716 ms / 99.5 KiB | 232 ms / 106.5 KiB | 12 ms / 226.2 KiB | 7 ms / 63.6 KiB | 24 ms / 234.1 KiB | 37 ms / 131.6 KiB |
-| `07_numerical_linalg` | 406 ms / 33.7 KiB | 2117 ms / 1977.2 KiB | 666 ms / 1168.8 KiB | 430 ms / 95.3 KiB | 197 ms / 49.9 KiB | 8 ms / 226.2 KiB | 11 ms / 83.4 KiB | 15 ms / 202.1 KiB | 33 ms / 123.5 KiB |
-| `08_codecs_hashing` | 340 ms / 25.2 KiB | 2129 ms / 1972.7 KiB | 572 ms / 1136.4 KiB | 403 ms / 87.1 KiB | 182 ms / 45.5 KiB | 7 ms / 214.2 KiB | 4 ms / 47.2 KiB | 13 ms / 186.1 KiB | 31 ms / 115.4 KiB |
-| `09_dp_search` | 368 ms / 33.6 KiB | 2089 ms / 1978.1 KiB | 731 ms / 1157.5 KiB | 495 ms / 91.2 KiB | 181 ms / 60.8 KiB | 7 ms / 214.2 KiB | 4 ms / 45.3 KiB | 14 ms / 190.1 KiB | 28 ms / 119.6 KiB |
-| `10_text_encoding` | 277 ms / 38.4 KiB | 2250 ms / 1984.0 KiB | 852 ms / 1194.4 KiB | 687 ms / 107.9 KiB | 234 ms / 74.4 KiB | 8 ms / 246.2 KiB | 8 ms / 66.0 KiB | 17 ms / 214.1 KiB | 30 ms / 124.0 KiB |
-| `11_geometry_spatial` | 419 ms / 38.2 KiB | 2188 ms / 1987.3 KiB | 10798 ms / 4138.6 KiB | 769 ms / 107.5 KiB | 190 ms / 66.4 KiB | 8 ms / 254.2 KiB | 6 ms / 61.2 KiB | 33 ms / 298.1 KiB | 29 ms / 119.4 KiB |
-| `12_math_sim` | 468 ms / 38.0 KiB | 2311 ms / 1980.7 KiB | 780 ms / 1187.3 KiB | 446 ms / 95.2 KiB | 194 ms / 65.6 KiB | 7 ms / 226.2 KiB | 14 ms / 95.2 KiB | 16 ms / 202.1 KiB | 31 ms / 123.5 KiB |
-| `13_automata_sat` | 303 ms / 38.2 KiB | 2149 ms / 1988.1 KiB | 644 ms / 1166.8 KiB | 824 ms / 103.2 KiB | 286 ms / 114.5 KiB | 8 ms / 238.2 KiB | 7 ms / 66.7 KiB | 19 ms / 222.1 KiB | 31 ms / 124.0 KiB |
-| `14_image_halide` | 832 ms / 102.1 KiB | 2451 ms / 2005.3 KiB | 768 ms / 1188.6 KiB | 865 ms / 111.8 KiB | 386 ms / 110.0 KiB | 10 ms / 274.2 KiB | 16 ms / 112.4 KiB | 26 ms / 238.1 KiB | 43 ms / 139.6 KiB |
-| `15_crypto_combinatorics` | 501 ms / 37.7 KiB | 2218 ms / 1982.5 KiB | 1046 ms / 1292.9 KiB | 1001 ms / 111.2 KiB | 377 ms / 105.4 KiB | 9 ms / 238.2 KiB | 16 ms / 115.3 KiB | 24 ms / 238.1 KiB | 39 ms / 139.8 KiB |
-| `16_runtime_dispatch` | 492 ms / 42.5 KiB | 2371 ms / 2002.8 KiB | 1049 ms / 1309.4 KiB | 1121 ms / 123.6 KiB | 309 ms / 110.0 KiB | 8 ms / 250.2 KiB | 16 ms / 129.3 KiB | 21 ms / 278.1 KiB | 38 ms / 140.1 KiB |
+| `01_float_sci` | 426 ms / 41.2 KiB | 2351 ms / 1998.7 KiB | 780 ms / 1219.2 KiB | 553 ms / 111.5 KiB | 290 ms / 65.0 KiB | 9 ms / 226.2 KiB | 14 ms / 112.1 KiB | 15 ms / 226.1 KiB | 33 ms / 143.4 KiB |
+| `02_int_crypto` | 469 ms / 33.3 KiB | 2172 ms / 1971.9 KiB | 737 ms / 1191.1 KiB | 522 ms / 99.2 KiB | 311 ms / 76.9 KiB | 7 ms / 222.2 KiB | 15 ms / 114.9 KiB | 19 ms / 206.1 KiB | 41 ms / 131.8 KiB |
+| `03_parsing_codecs` | 418 ms / 33.7 KiB | 2280 ms / 1990.6 KiB | 1437 ms / 1425.0 KiB | 657 ms / 99.5 KiB | 247 ms / 82.7 KiB | 8 ms / 246.2 KiB | 7 ms / 68.1 KiB | 24 ms / 226.1 KiB | 34 ms / 127.6 KiB |
+| `04_sorting_search` | 378 ms / 29.6 KiB | 2231 ms / 1983.4 KiB | 946 ms / 1215.1 KiB | 514 ms / 95.8 KiB | 155 ms / 64.3 KiB | 8 ms / 310.2 KiB | 5 ms / 51.2 KiB | 42 ms / 437.2 KiB | 28 ms / 115.6 KiB |
+| `05_graphs` | 208 ms / 33.3 KiB | 2033 ms / 1969.4 KiB | 784 ms / 1231.3 KiB | 630 ms / 95.0 KiB | 152 ms / 59.4 KiB | 7 ms / 242.2 KiB | 4 ms / 46.3 KiB | 29 ms / 270.1 KiB | 29 ms / 119.5 KiB |
+| `06_stdlib_collections` | 432 ms / 33.7 KiB | 2430 ms / 2002.2 KiB | 1043 ms / 1268.1 KiB | 686 ms / 99.5 KiB | 219 ms / 106.5 KiB | 8 ms / 226.2 KiB | 6 ms / 63.6 KiB | 21 ms / 234.1 KiB | 34 ms / 131.6 KiB |
+| `07_numerical_linalg` | 380 ms / 33.7 KiB | 2101 ms / 1977.2 KiB | 667 ms / 1168.8 KiB | 436 ms / 95.3 KiB | 184 ms / 49.9 KiB | 7 ms / 226.2 KiB | 11 ms / 83.4 KiB | 16 ms / 202.1 KiB | 29 ms / 123.5 KiB |
+| `08_codecs_hashing` | 329 ms / 25.2 KiB | 2115 ms / 1972.7 KiB | 592 ms / 1136.4 KiB | 395 ms / 87.1 KiB | 151 ms / 45.5 KiB | 7 ms / 214.2 KiB | 5 ms / 47.2 KiB | 14 ms / 186.1 KiB | 29 ms / 115.4 KiB |
+| `09_dp_search` | 369 ms / 33.6 KiB | 2116 ms / 1978.1 KiB | 667 ms / 1157.5 KiB | 448 ms / 91.2 KiB | 198 ms / 60.8 KiB | 8 ms / 214.2 KiB | 5 ms / 45.3 KiB | 19 ms / 190.1 KiB | 28 ms / 119.6 KiB |
+| `10_text_encoding` | 286 ms / 38.4 KiB | 2180 ms / 1984.0 KiB | 841 ms / 1194.4 KiB | 656 ms / 107.9 KiB | 207 ms / 74.4 KiB | 8 ms / 246.2 KiB | 8 ms / 66.0 KiB | 17 ms / 214.1 KiB | 31 ms / 124.0 KiB |
+| `11_geometry_spatial` | 403 ms / 38.2 KiB | 2173 ms / 1987.3 KiB | 10604 ms / 4138.6 KiB | 724 ms / 107.5 KiB | 192 ms / 66.4 KiB | 7 ms / 254.2 KiB | 6 ms / 61.2 KiB | 34 ms / 298.1 KiB | 31 ms / 119.4 KiB |
+| `12_math_sim` | 478 ms / 38.0 KiB | 2168 ms / 1980.7 KiB | 785 ms / 1187.3 KiB | 441 ms / 95.2 KiB | 201 ms / 65.6 KiB | 8 ms / 226.2 KiB | 14 ms / 95.2 KiB | 16 ms / 202.1 KiB | 33 ms / 123.5 KiB |
+| `13_automata_sat` | 307 ms / 38.2 KiB | 2195 ms / 1988.1 KiB | 669 ms / 1166.8 KiB | 819 ms / 103.2 KiB | 285 ms / 114.5 KiB | 8 ms / 238.2 KiB | 7 ms / 66.7 KiB | 18 ms / 222.1 KiB | 32 ms / 124.0 KiB |
+| `14_image_halide` | 853 ms / 102.1 KiB | 2354 ms / 2005.3 KiB | 729 ms / 1188.6 KiB | 842 ms / 111.8 KiB | 366 ms / 110.0 KiB | 8 ms / 274.2 KiB | 15 ms / 112.4 KiB | 24 ms / 238.1 KiB | 39 ms / 139.6 KiB |
+| `15_crypto_combinatorics` | 497 ms / 37.7 KiB | 2199 ms / 1982.5 KiB | 976 ms / 1292.9 KiB | 983 ms / 111.2 KiB | 351 ms / 105.4 KiB | 8 ms / 238.2 KiB | 16 ms / 115.3 KiB | 21 ms / 238.1 KiB | 38 ms / 139.8 KiB |
+| `16_runtime_dispatch` | 488 ms / 42.5 KiB | 2364 ms / 2002.8 KiB | 1003 ms / 1309.4 KiB | 1067 ms / 123.6 KiB | 313 ms / 110.0 KiB | 7 ms / 250.2 KiB | 17 ms / 129.3 KiB | 21 ms / 278.1 KiB | 40 ms / 140.1 KiB |
 
 ## Floating-Point & Scientific Computing (`01_float_sci`)
 
 | Benchmark | Variant | C | Rust | Zig | Goose | Faun | Blood | UltraLang | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Blood | Dew / UltraLang | Dew / Dewdrop C |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `nbody` | `idiomatic` | 1.602 ms | 2.036 ms | 1.614 ms | 2.428 ms | 2.607 ms | 1.515 ms | 772.977 ms | 2.578 ms | 2.415 ms | 1.61x | 1.27x | 1.60x | 1.06x | 0.99x | 1.70x | 0.00x | 1.07x |
-| `nbody` | `optimized` | 1.075 ms | 1.131 ms | 1.196 ms | 2.151 ms | 2.220 ms | 996.75 us | 746.828 ms | 1.092 ms | 1.231 ms | 1.02x | 0.97x | 0.91x | 0.51x | 0.49x | 1.10x | 0.00x | 0.89x |
-| `mandelbrot` | `idiomatic` | 8.245 ms | 10.184 ms | 9.737 ms | 9.211 ms | 8.780 ms | 9.940 ms | 519.410 ms | 2.284 ms | 2.274 ms | 0.28x | 0.22x | 0.23x | 0.25x | 0.26x | 0.23x | 0.00x | 1.00x |
-| `mandelbrot` | `optimized` | 329.75 us | 393.06 us | 365.03 us | 754.28 us | 559.52 us | 433.76 us | 53.382 ms | 316.15 us | 355.92 us | 0.96x | 0.80x | 0.87x | 0.42x | 0.57x | 0.73x | 0.01x | 0.89x |
-| `matmul` | `idiomatic` | 1.789 ms | 1.541 ms | 1.520 ms | 1.641 ms | 1.960 ms | 2.286 ms | 55.386 ms | 193.53 us | 192.59 us | 0.11x | 0.13x | 0.13x | 0.12x | 0.10x | 0.08x | 0.00x | 1.00x |
-| `matmul` | `optimized` | 92.04 us | 77.96 us | 68.73 us | 93.21 us | 357.43 us | 187.04 us | 52.117 ms | 67.79 us | 79.94 us | 0.74x | 0.87x | 0.99x | 0.73x | 0.19x | 0.36x | 0.00x | 0.85x |
-| `spectral_norm` | `idiomatic` | 6.352 ms | 6.585 ms | 6.660 ms | 7.504 ms | 6.583 ms | 6.457 ms | 1.103 s | 5.749 ms | 5.727 ms | 0.91x | 0.87x | 0.86x | 0.77x | 0.87x | 0.89x | 0.01x | 1.00x |
-| `spectral_norm` | `optimized` | 1.584 ms | 1.574 ms | 1.693 ms | 1.639 ms | 2.232 ms | 1.559 ms | 1.043 s | 1.554 ms | 1.543 ms | 0.98x | 0.99x | 0.92x | 0.95x | 0.70x | 1.00x | 0.00x | 1.01x |
-| `raytrace_spheres` | `idiomatic` | 495.89 us | 621.00 us | 644.01 us | 611.62 us | 723.04 us | 549.96 us | 109.022 ms | 525.15 us | 614.13 us | 1.06x | 0.85x | 0.82x | 0.86x | 0.73x | 0.95x | 0.00x | 0.86x |
-| `raytrace_spheres` | `optimized` | 144.87 us | 164.14 us | 162.26 us | 239.59 us | 355.12 us | 138.86 us | 62.425 ms | 126.16 us | 173.99 us | 0.87x | 0.77x | 0.78x | 0.53x | 0.36x | 0.91x | 0.00x | 0.73x |
+| `nbody` | `idiomatic` | 1.608 ms | 1.977 ms | 1.438 ms | 2.436 ms | 2.651 ms | 1.510 ms | 779.661 ms | 2.617 ms | 2.461 ms | 1.63x | 1.32x | 1.82x | 1.07x | 0.99x | 1.73x | 0.00x | 1.06x |
+| `nbody` | `optimized` | 1.050 ms | 1.061 ms | 1.088 ms | 2.167 ms | 2.251 ms | 990.94 us | 766.264 ms | 1.103 ms | 1.255 ms | 1.05x | 1.04x | 1.01x | 0.51x | 0.49x | 1.11x | 0.00x | 0.88x |
+| `mandelbrot` | `idiomatic` | 8.215 ms | 9.647 ms | 9.657 ms | 9.288 ms | 8.915 ms | 9.648 ms | 533.492 ms | 2.313 ms | 2.311 ms | 0.28x | 0.24x | 0.24x | 0.25x | 0.26x | 0.24x | 0.00x | 1.00x |
+| `mandelbrot` | `optimized` | 307.66 us | 334.33 us | 363.85 us | 749.15 us | 574.47 us | 373.62 us | 54.251 ms | 320.55 us | 365.40 us | 1.04x | 0.96x | 0.88x | 0.43x | 0.56x | 0.86x | 0.01x | 0.88x |
+| `matmul` | `idiomatic` | 1.526 ms | 1.508 ms | 1.526 ms | 1.742 ms | 2.041 ms | 1.865 ms | 56.550 ms | 198.67 us | 196.09 us | 0.13x | 0.13x | 0.13x | 0.11x | 0.10x | 0.11x | 0.00x | 1.01x |
+| `matmul` | `optimized` | 68.65 us | 75.13 us | 68.54 us | 86.25 us | 366.58 us | 102.65 us | 53.952 ms | 68.69 us | 81.35 us | 1.00x | 0.91x | 1.00x | 0.80x | 0.19x | 0.67x | 0.00x | 0.84x |
+| `spectral_norm` | `idiomatic` | 6.310 ms | 6.438 ms | 6.528 ms | 6.814 ms | 6.608 ms | 6.464 ms | 1.133 s | 5.818 ms | 5.820 ms | 0.92x | 0.90x | 0.89x | 0.85x | 0.88x | 0.90x | 0.01x | 1.00x |
+| `spectral_norm` | `optimized` | 1.545 ms | 1.557 ms | 1.552 ms | 1.561 ms | 2.268 ms | 1.552 ms | 1.069 s | 1.612 ms | 1.575 ms | 1.04x | 1.04x | 1.04x | 1.03x | 0.71x | 1.04x | 0.00x | 1.02x |
+| `raytrace_spheres` | `idiomatic` | 485.82 us | 531.82 us | 538.94 us | 608.57 us | 737.49 us | 550.78 us | 111.851 ms | 537.39 us | 625.63 us | 1.11x | 1.01x | 1.00x | 0.88x | 0.73x | 0.98x | 0.00x | 0.86x |
+| `raytrace_spheres` | `optimized` | 142.89 us | 131.07 us | 128.83 us | 240.90 us | 362.53 us | 140.87 us | 63.866 ms | 130.88 us | 179.56 us | 0.92x | 1.00x | 1.02x | 0.54x | 0.36x | 0.93x | 0.00x | 0.73x |
 
 ## Integer, Cryptography, Bitwise & DSP (`02_int_crypto`)
 
 | Benchmark | Variant | C | Rust | Zig | Goose | Faun | Blood | UltraLang | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Blood | Dew / UltraLang | Dew / Dewdrop C |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `sieve` | `idiomatic` | 692.87 us | 747.86 us | 1.580 ms | 1.050 ms | 1.941 ms | 1.357 ms | 2.203 ms | 583.10 us | 532.88 us | 0.84x | 0.78x | 0.37x | 0.56x | 0.30x | 0.43x | 0.26x | 1.09x |
-| `sieve` | `optimized` | 137.05 us | 134.05 us | 136.19 us | 260.70 us | 338.11 us | 205.39 us | 831.39 us | 149.31 us | 161.05 us | 1.09x | 1.11x | 1.10x | 0.57x | 0.44x | 0.73x | 0.18x | 0.93x |
-| `sha256` | `idiomatic` | 714.59 us | 714.98 us | 696.25 us | 632.26 us | 925.74 us | 753.49 us | 3.422 ms | 737.49 us | 866.07 us | 1.03x | 1.03x | 1.06x | 1.17x | 0.80x | 0.98x | 0.22x | 0.85x |
-| `sha256` | `optimized` | 624.11 us | 634.83 us | 589.92 us | 648.68 us | 813.95 us | 625.70 us | 1.950 ms | 627.99 us | 1.228 ms | 1.01x | 0.99x | 1.06x | 0.97x | 0.77x | 1.00x | 0.32x | 0.51x |
-| `chacha20` | `idiomatic` | 1.241 ms | 1.214 ms | 1.180 ms | 1.584 ms | 3.295 ms | 1.209 ms | 10.336 ms | 1.536 ms | 1.451 ms | 1.24x | 1.27x | 1.30x | 0.97x | 0.47x | 1.27x | 0.15x | 1.06x |
-| `chacha20` | `optimized` | 251.62 us | 250.57 us | 248.88 us | 274.42 us | 1.353 ms | 254.16 us | 3.650 ms | 267.26 us | 298.36 us | 1.06x | 1.07x | 1.07x | 0.97x | 0.20x | 1.05x | 0.07x | 0.90x |
-| `fft` | `idiomatic` | 131.51 us | 132.76 us | 133.26 us | 121.65 us | 208.41 us | 150.95 us | 7.986 ms | 130.29 us | 135.96 us | 0.99x | 0.98x | 0.98x | 1.07x | 0.63x | 0.86x | 0.02x | 0.96x |
-| `fft` | `optimized` | 58.28 us | 51.51 us | 57.75 us | 84.65 us | 114.18 us | 64.56 us | 3.772 ms | 58.32 us | 60.17 us | 1.00x | 1.13x | 1.01x | 0.69x | 0.51x | 0.90x | 0.02x | 0.97x |
+| `sieve` | `idiomatic` | 708.43 us | 764.50 us | 1.619 ms | 1.073 ms | 1.982 ms | 1.375 ms | 2.235 ms | 632.15 us | 586.29 us | 0.89x | 0.83x | 0.39x | 0.59x | 0.32x | 0.46x | 0.28x | 1.08x |
+| `sieve` | `optimized` | 140.23 us | 137.48 us | 139.07 us | 266.54 us | 345.99 us | 210.54 us | 849.53 us | 152.70 us | 164.34 us | 1.09x | 1.11x | 1.10x | 0.57x | 0.44x | 0.73x | 0.18x | 0.93x |
+| `sha256` | `idiomatic` | 729.83 us | 732.01 us | 711.44 us | 644.85 us | 946.33 us | 764.26 us | 3.500 ms | 756.35 us | 881.71 us | 1.04x | 1.03x | 1.06x | 1.17x | 0.80x | 0.99x | 0.22x | 0.86x |
+| `sha256` | `optimized` | 638.84 us | 651.32 us | 610.30 us | 663.06 us | 832.23 us | 643.44 us | 1.994 ms | 644.27 us | 1.251 ms | 1.01x | 0.99x | 1.06x | 0.97x | 0.77x | 1.00x | 0.32x | 0.51x |
+| `chacha20` | `idiomatic` | 1.268 ms | 1.248 ms | 1.212 ms | 1.612 ms | 3.360 ms | 1.238 ms | 10.549 ms | 1.560 ms | 1.481 ms | 1.23x | 1.25x | 1.29x | 0.97x | 0.46x | 1.26x | 0.15x | 1.05x |
+| `chacha20` | `optimized` | 257.63 us | 257.40 us | 254.29 us | 279.72 us | 1.383 ms | 259.07 us | 3.745 ms | 300.36 us | 304.61 us | 1.17x | 1.17x | 1.18x | 1.07x | 0.22x | 1.16x | 0.08x | 0.99x |
+| `fft` | `idiomatic` | 130.29 us | 133.45 us | 135.13 us | 124.36 us | 213.62 us | 150.45 us | 8.145 ms | 133.20 us | 134.84 us | 1.02x | 1.00x | 0.99x | 1.07x | 0.62x | 0.89x | 0.02x | 0.99x |
+| `fft` | `optimized` | 55.48 us | 50.66 us | 58.05 us | 87.61 us | 116.72 us | 64.03 us | 3.871 ms | 59.66 us | 59.78 us | 1.08x | 1.18x | 1.03x | 0.68x | 0.51x | 0.93x | 0.02x | 1.00x |
 
 ## Parsing, SIMD JSON, Text & Codecs (`03_parsing_codecs`)
 
 | Benchmark | Variant | C | Rust | Zig | Goose | Faun | Blood | UltraLang | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Blood | Dew / UltraLang | Dew / Dewdrop C |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `json_parse` | `idiomatic` | 117.11 us | 58.34 us | 67.37 us | 68.48 us | 147.10 us | 88.56 us | 191.10 us | 109.64 us | 108.83 us | 0.94x | 1.88x | 1.63x | 1.60x | 0.75x | 1.24x | 0.57x | 1.01x |
-| `json_parse` | `optimized` | 54.04 us | 52.36 us | 50.33 us | 60.95 us | 100.70 us | 56.87 us | 150.43 us | 78.15 us | 70.05 us | 1.45x | 1.49x | 1.55x | 1.28x | 0.78x | 1.37x | 0.52x | 1.12x |
-| `csv_parse` | `idiomatic` | 421.84 us | 597.18 us | 455.51 us | 393.29 us | 693.48 us | 611.08 us | 770.02 us | 368.23 us | 391.07 us | 0.87x | 0.62x | 0.81x | 0.94x | 0.53x | 0.60x | 0.48x | 0.94x |
-| `csv_parse` | `optimized` | 217.81 us | 212.34 us | 264.19 us | 376.31 us | 461.49 us | 255.50 us | 713.85 us | 248.91 us | 215.23 us | 1.14x | 1.17x | 0.94x | 0.66x | 0.54x | 0.97x | 0.35x | 1.16x |
-| `base64` | `idiomatic` | 219.61 us | 274.21 us | 214.04 us | 247.00 us | 453.12 us | 291.59 us | 463.56 us | 283.02 us | 207.41 us | 1.29x | 1.03x | 1.32x | 1.15x | 0.62x | 0.97x | 0.61x | 1.36x |
-| `base64` | `optimized` | 195.99 us | 196.85 us | 201.54 us | 182.80 us | 354.91 us | 213.14 us | 308.54 us | 131.68 us | 198.26 us | 0.67x | 0.67x | 0.65x | 0.72x | 0.37x | 0.62x | 0.43x | 0.66x |
-| `lz_compress` | `idiomatic` | 190.02 us | 253.50 us | 197.17 us | 265.29 us | 467.13 us | 279.39 us | 476.73 us | 259.66 us | 464.12 us | 1.37x | 1.02x | 1.32x | 0.98x | 0.56x | 0.93x | 0.54x | 0.56x |
-| `lz_compress` | `optimized` | 170.81 us | 167.65 us | 164.88 us | 214.02 us | 361.89 us | 179.19 us | 214.02 us | 188.21 us | 350.48 us | 1.10x | 1.12x | 1.14x | 0.88x | 0.52x | 1.05x | 0.88x | 0.54x |
-| `expr_eval` | `idiomatic` | 251.22 us | 255.95 us | 236.97 us | 329.66 us | 734.05 us | 343.72 us | 549.15 us | 354.14 us | 379.46 us | 1.41x | 1.38x | 1.49x | 1.07x | 0.48x | 1.03x | 0.64x | 0.93x |
-| `expr_eval` | `optimized` | 199.02 us | 244.24 us | 225.91 us | 269.93 us | 416.68 us | 276.89 us | 489.90 us | 243.74 us | 316.30 us | 1.22x | 1.00x | 1.08x | 0.90x | 0.58x | 0.88x | 0.50x | 0.77x |
+| `json_parse` | `idiomatic` | 119.59 us | 59.90 us | 69.05 us | 71.69 us | 150.65 us | 90.69 us | 193.99 us | 112.01 us | 111.03 us | 0.94x | 1.87x | 1.62x | 1.56x | 0.74x | 1.24x | 0.58x | 1.01x |
+| `json_parse` | `optimized` | 55.44 us | 53.55 us | 51.57 us | 62.22 us | 103.94 us | 57.87 us | 153.00 us | 79.90 us | 71.52 us | 1.44x | 1.49x | 1.55x | 1.28x | 0.77x | 1.38x | 0.52x | 1.12x |
+| `csv_parse` | `idiomatic` | 444.02 us | 612.51 us | 413.79 us | 402.90 us | 658.42 us | 625.72 us | 787.93 us | 377.48 us | 445.04 us | 0.85x | 0.62x | 0.91x | 0.94x | 0.57x | 0.60x | 0.48x | 0.85x |
+| `csv_parse` | `optimized` | 223.08 us | 217.31 us | 270.37 us | 384.44 us | 471.14 us | 262.04 us | 730.56 us | 254.44 us | 220.30 us | 1.14x | 1.17x | 0.94x | 0.66x | 0.54x | 0.97x | 0.35x | 1.15x |
+| `base64` | `idiomatic` | 224.26 us | 280.11 us | 219.08 us | 252.92 us | 463.90 us | 297.37 us | 472.75 us | 290.04 us | 211.94 us | 1.29x | 1.04x | 1.32x | 1.15x | 0.63x | 0.98x | 0.61x | 1.37x |
+| `base64` | `optimized` | 201.75 us | 201.42 us | 196.39 us | 186.57 us | 364.27 us | 218.14 us | 315.68 us | 135.08 us | 203.48 us | 0.67x | 0.67x | 0.69x | 0.72x | 0.37x | 0.62x | 0.43x | 0.66x |
+| `lz_compress` | `idiomatic` | 193.55 us | 259.44 us | 199.40 us | 271.77 us | 478.12 us | 283.78 us | 491.69 us | 267.97 us | 477.19 us | 1.38x | 1.03x | 1.34x | 0.99x | 0.56x | 0.94x | 0.55x | 0.56x |
+| `lz_compress` | `optimized` | 172.16 us | 169.41 us | 168.59 us | 219.65 us | 372.64 us | 182.67 us | 219.95 us | 191.95 us | 360.00 us | 1.11x | 1.13x | 1.14x | 0.87x | 0.52x | 1.05x | 0.87x | 0.53x |
+| `expr_eval` | `idiomatic` | 255.98 us | 261.31 us | 243.21 us | 341.65 us | 749.60 us | 351.68 us | 561.52 us | 361.03 us | 389.77 us | 1.41x | 1.38x | 1.48x | 1.06x | 0.48x | 1.03x | 0.64x | 0.93x |
+| `expr_eval` | `optimized` | 207.68 us | 252.99 us | 217.56 us | 278.42 us | 432.46 us | 280.87 us | 497.47 us | 252.32 us | 326.10 us | 1.21x | 1.00x | 1.16x | 0.91x | 0.58x | 0.90x | 0.51x | 0.77x |
 
 ## Sorting & Substring Search (`04_sorting_search`)
 
 | Benchmark | Variant | C | Rust | Zig | Goose | Faun | Blood | UltraLang | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Blood | Dew / UltraLang | Dew / Dewdrop C |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `sort_u64` | `idiomatic` | 3.823 ms | 938.46 us | 3.866 ms | 1.332 ms | 4.897 ms | 758.73 us | 5.160 ms | 997.04 us | 3.992 ms | 0.26x | 1.06x | 0.26x | 0.75x | 0.20x | 1.31x | 0.19x | 0.25x |
-| `sort_u64` | `optimized` | 474.15 us | 493.18 us | 479.04 us | 561.71 us | 1.243 ms | 575.88 us | 1.096 ms | 374.89 us | 614.20 us | 0.79x | 0.76x | 0.78x | 0.67x | 0.30x | 0.65x | 0.34x | 0.61x |
-| `sort_u32` | `idiomatic` | 3.763 ms | 932.11 us | 3.503 ms | 1.330 ms | 4.512 ms | 472.98 us | 5.385 ms | 912.57 us | 3.956 ms | 0.24x | 0.98x | 0.26x | 0.69x | 0.20x | 1.93x | 0.17x | 0.23x |
-| `sort_u32` | `optimized` | 309.85 us | 318.09 us | 315.21 us | 365.53 us | 809.29 us | 335.60 us | 939.51 us | 323.86 us | 476.08 us | 1.05x | 1.02x | 1.03x | 0.89x | 0.40x | 0.97x | 0.34x | 0.68x |
-| `binary_search` | `idiomatic` | 6.410 ms | 6.337 ms | 6.546 ms | 6.502 ms | 10.633 ms | 6.409 ms | 7.124 ms | 6.982 ms | 7.182 ms | 1.09x | 1.10x | 1.07x | 1.07x | 0.66x | 1.09x | 0.98x | 0.97x |
-| `binary_search` | `optimized` | 1.848 ms | 1.834 ms | 1.827 ms | 2.031 ms | 2.831 ms | 6.414 ms | 7.355 ms | 1.913 ms | 1.889 ms | 1.04x | 1.04x | 1.05x | 0.94x | 0.68x | 0.30x | 0.26x | 1.01x |
-| `string_search` | `idiomatic` | 2.714 ms | 3.916 ms | 2.636 ms | 2.411 ms | 5.266 ms | 3.061 ms | 6.475 ms | 1.367 ms | 7.756 ms | 0.50x | 0.35x | 0.52x | 0.57x | 0.26x | 0.45x | 0.21x | 0.18x |
-| `string_search` | `optimized` | 244.33 us | 247.17 us | 247.65 us | 2.055 ms | 2.478 ms | 331.48 us | 5.916 ms | 138.78 us | 410.82 us | 0.57x | 0.56x | 0.56x | 0.07x | 0.06x | 0.42x | 0.02x | 0.34x |
+| `sort_u64` | `idiomatic` | 3.906 ms | 965.44 us | 3.941 ms | 1.383 ms | 5.016 ms | 779.34 us | 5.295 ms | 1.030 ms | 4.061 ms | 0.26x | 1.07x | 0.26x | 0.75x | 0.21x | 1.32x | 0.19x | 0.25x |
+| `sort_u64` | `optimized` | 494.69 us | 506.44 us | 487.02 us | 578.61 us | 1.280 ms | 592.94 us | 1.117 ms | 392.60 us | 630.84 us | 0.79x | 0.78x | 0.81x | 0.68x | 0.31x | 0.66x | 0.35x | 0.62x |
+| `sort_u32` | `idiomatic` | 3.839 ms | 956.00 us | 3.595 ms | 1.364 ms | 4.606 ms | 488.62 us | 5.529 ms | 939.45 us | 4.051 ms | 0.24x | 0.98x | 0.26x | 0.69x | 0.20x | 1.92x | 0.17x | 0.23x |
+| `sort_u32` | `optimized` | 299.69 us | 313.14 us | 319.06 us | 378.47 us | 834.56 us | 351.04 us | 957.76 us | 333.34 us | 487.18 us | 1.11x | 1.06x | 1.04x | 0.88x | 0.40x | 0.95x | 0.35x | 0.68x |
+| `binary_search` | `idiomatic` | 6.545 ms | 6.607 ms | 6.692 ms | 6.609 ms | 10.931 ms | 6.522 ms | 7.252 ms | 6.740 ms | 7.342 ms | 1.03x | 1.02x | 1.01x | 1.02x | 0.62x | 1.03x | 0.93x | 0.92x |
+| `binary_search` | `optimized` | 1.909 ms | 1.954 ms | 1.895 ms | 2.092 ms | 2.896 ms | 6.577 ms | 7.547 ms | 1.940 ms | 1.964 ms | 1.02x | 0.99x | 1.02x | 0.93x | 0.67x | 0.29x | 0.26x | 0.99x |
+| `string_search` | `idiomatic` | 2.776 ms | 4.023 ms | 2.707 ms | 2.465 ms | 5.385 ms | 3.132 ms | 6.476 ms | 1.404 ms | 7.959 ms | 0.51x | 0.35x | 0.52x | 0.57x | 0.26x | 0.45x | 0.22x | 0.18x |
+| `string_search` | `optimized` | 255.33 us | 256.45 us | 257.40 us | 2.110 ms | 2.541 ms | 356.58 us | 6.065 ms | 144.02 us | 421.68 us | 0.56x | 0.56x | 0.56x | 0.07x | 0.06x | 0.40x | 0.02x | 0.34x |
 
 ## Graph Algorithms (`05_graphs`)
 
 | Benchmark | Variant | C | Rust | Zig | Goose | Faun | Blood | UltraLang | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Blood | Dew / UltraLang | Dew / Dewdrop C |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `dijkstra` | `idiomatic` | 486.81 us | 697.48 us | 846.95 us | 824.45 us | 1.110 ms | 521.61 us | 1.519 ms | 768.32 us | 895.52 us | 1.58x | 1.10x | 0.91x | 0.93x | 0.69x | 1.47x | 0.51x | 0.86x |
-| `dijkstra` | `optimized` | 362.10 us | 362.00 us | 360.77 us | 392.19 us | 925.51 us | 428.40 us | 1.033 ms | 365.97 us | 413.65 us | 1.01x | 1.01x | 1.01x | 0.93x | 0.40x | 0.85x | 0.35x | 0.88x |
-| `kruskal_mst` | `idiomatic` | 2.380 ms | 680.85 us | 2.403 ms | 934.67 us | 4.062 ms | 2.120 ms | 3.444 ms | 747.31 us | 2.487 ms | 0.31x | 1.10x | 0.31x | 0.80x | 0.18x | 0.35x | 0.22x | 0.30x |
-| `kruskal_mst` | `optimized` | 199.37 us | 199.03 us | 201.06 us | 214.49 us | 729.48 us | 252.88 us | 493.47 us | 218.53 us | 265.86 us | 1.10x | 1.10x | 1.09x | 1.02x | 0.30x | 0.86x | 0.44x | 0.82x |
-| `graph_scc_bfs` | `idiomatic` | 254.36 us | 354.52 us | 464.42 us | 399.40 us | 772.67 us | 364.73 us | 1.069 ms | 571.52 us | 481.35 us | 2.25x | 1.61x | 1.23x | 1.43x | 0.74x | 1.57x | 0.53x | 1.19x |
-| `graph_scc_bfs` | `optimized` | 107.03 us | 205.28 us | 98.17 us | 146.66 us | 425.59 us | 144.24 us | 475.87 us | 116.53 us | 242.44 us | 1.09x | 0.57x | 1.19x | 0.79x | 0.27x | 0.81x | 0.24x | 0.48x |
+| `dijkstra` | `idiomatic` | 499.92 us | 719.66 us | 867.36 us | 873.88 us | 1.133 ms | 539.14 us | 1.526 ms | 796.17 us | 922.67 us | 1.59x | 1.11x | 0.92x | 0.91x | 0.70x | 1.48x | 0.52x | 0.86x |
+| `dijkstra` | `optimized` | 371.50 us | 373.39 us | 370.38 us | 402.44 us | 947.67 us | 440.14 us | 1.068 ms | 377.94 us | 431.34 us | 1.02x | 1.01x | 1.02x | 0.94x | 0.40x | 0.86x | 0.35x | 0.88x |
+| `kruskal_mst` | `idiomatic` | 2.439 ms | 706.16 us | 2.475 ms | 962.72 us | 4.153 ms | 2.202 ms | 3.541 ms | 765.15 us | 2.527 ms | 0.31x | 1.08x | 0.31x | 0.79x | 0.18x | 0.35x | 0.22x | 0.30x |
+| `kruskal_mst` | `optimized` | 201.88 us | 200.82 us | 203.41 us | 229.94 us | 759.61 us | 258.58 us | 518.66 us | 224.47 us | 276.96 us | 1.11x | 1.12x | 1.10x | 0.98x | 0.30x | 0.87x | 0.43x | 0.81x |
+| `graph_scc_bfs` | `idiomatic` | 275.59 us | 374.15 us | 496.75 us | 413.62 us | 792.29 us | 383.46 us | 1.127 ms | 571.20 us | 489.90 us | 2.07x | 1.53x | 1.15x | 1.38x | 0.72x | 1.49x | 0.51x | 1.17x |
+| `graph_scc_bfs` | `optimized` | 109.80 us | 178.38 us | 100.94 us | 153.29 us | 441.54 us | 164.93 us | 494.96 us | 119.59 us | 247.70 us | 1.09x | 0.67x | 1.18x | 0.78x | 0.27x | 0.73x | 0.24x | 0.48x |
 
 ## Standard Library & Data Structures (`06_stdlib_collections`)
 
 | Benchmark | Variant | C | Rust | Zig | Goose | Faun | Blood | UltraLang | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Blood | Dew / UltraLang | Dew / Dewdrop C |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `hashmap_u64` | `idiomatic` | 3.232 ms | 1.825 ms | 4.464 ms | 2.279 ms | 5.527 ms | 1.364 ms | 4.115 ms | 2.556 ms | 3.174 ms | 0.79x | 1.40x | 0.57x | 1.12x | 0.46x | 1.87x | 0.62x | 0.81x |
-| `hashmap_u64` | `optimized` | 1.045 ms | 1.058 ms | 1.046 ms | 1.100 ms | 3.071 ms | 1.227 ms | 1.617 ms | 1.099 ms | 1.240 ms | 1.05x | 1.04x | 1.05x | 1.00x | 0.36x | 0.90x | 0.68x | 0.89x |
-| `hashmap_str` | `idiomatic` | 371.50 us | 1.673 ms | 324.10 us | 273.70 us | 2.057 ms | 453.71 us | 1.384 ms | 444.45 us | 617.01 us | 1.20x | 0.27x | 1.37x | 1.62x | 0.22x | 0.98x | 0.32x | 0.72x |
-| `hashmap_str` | `optimized` | 167.19 us | 155.68 us | 146.50 us | 242.29 us | 340.50 us | 162.98 us | 294.80 us | 153.09 us | 167.87 us | 0.92x | 0.98x | 1.04x | 0.63x | 0.45x | 0.94x | 0.52x | 0.91x |
-| `btree_ordered` | `stdlib` | 4.163 ms | 3.586 ms | 4.330 ms | 4.115 ms | 8.498 ms | 4.745 ms | 7.293 ms | 3.691 ms | 4.660 ms | 0.89x | 1.03x | 0.85x | 0.90x | 0.43x | 0.78x | 0.51x | 0.79x |
-| `bitset_ops` | `idiomatic` | 735.36 us | 742.41 us | 2.132 ms | 2.911 ms | 4.632 ms | 753.17 us | 4.092 ms | 543.15 us | 573.36 us | 0.74x | 0.73x | 0.25x | 0.19x | 0.12x | 0.72x | 0.13x | 0.95x |
-| `bitset_ops` | `optimized` | 564.97 us | 560.30 us | 564.91 us | 468.14 us | 601.74 us | 422.27 us | 683.63 us | 456.29 us | 567.71 us | 0.81x | 0.81x | 0.81x | 0.97x | 0.76x | 1.08x | 0.67x | 0.80x |
-| `lru_cache` | `stdlib` | 598.97 us | 670.05 us | 2.647 ms | 912.76 us | 1.172 ms | 1.062 ms | 1.212 ms | 1.209 ms | 841.18 us | 2.02x | 1.80x | 0.46x | 1.33x | 1.03x | 1.14x | 1.00x | 1.44x |
-| `fenwick_tree` | `stdlib` | 3.648 ms | 2.753 ms | 3.642 ms | 3.652 ms | 2.852 ms | 2.775 ms | 2.855 ms | 2.713 ms | 2.525 ms | 0.74x | 0.99x | 0.75x | 0.74x | 0.95x | 0.98x | 0.95x | 1.07x |
+| `hashmap_u64` | `idiomatic` | 3.513 ms | 1.893 ms | 4.613 ms | 2.316 ms | 5.770 ms | 1.451 ms | 4.127 ms | 2.613 ms | 3.288 ms | 0.74x | 1.38x | 0.57x | 1.13x | 0.45x | 1.80x | 0.63x | 0.79x |
+| `hashmap_u64` | `optimized` | 1.082 ms | 1.094 ms | 1.081 ms | 1.137 ms | 3.232 ms | 1.248 ms | 1.673 ms | 1.134 ms | 1.284 ms | 1.05x | 1.04x | 1.05x | 1.00x | 0.35x | 0.91x | 0.68x | 0.88x |
+| `hashmap_str` | `idiomatic` | 379.65 us | 1.713 ms | 333.10 us | 277.55 us | 2.096 ms | 464.34 us | 1.408 ms | 457.57 us | 635.51 us | 1.21x | 0.27x | 1.37x | 1.65x | 0.22x | 0.99x | 0.32x | 0.72x |
+| `hashmap_str` | `optimized` | 170.59 us | 159.67 us | 149.13 us | 248.62 us | 348.97 us | 167.80 us | 302.57 us | 157.55 us | 174.25 us | 0.92x | 0.99x | 1.06x | 0.63x | 0.45x | 0.94x | 0.52x | 0.90x |
+| `btree_ordered` | `stdlib` | 4.292 ms | 3.710 ms | 4.793 ms | 4.238 ms | 8.725 ms | 4.852 ms | 6.969 ms | 3.772 ms | 4.806 ms | 0.88x | 1.02x | 0.79x | 0.89x | 0.43x | 0.78x | 0.54x | 0.78x |
+| `bitset_ops` | `idiomatic` | 755.20 us | 766.67 us | 3.231 ms | 2.988 ms | 5.579 ms | 773.42 us | 4.195 ms | 554.24 us | 587.01 us | 0.73x | 0.72x | 0.17x | 0.19x | 0.10x | 0.72x | 0.13x | 0.94x |
+| `bitset_ops` | `optimized` | 578.71 us | 568.21 us | 568.89 us | 478.57 us | 614.96 us | 430.58 us | 696.74 us | 465.07 us | 580.08 us | 0.80x | 0.82x | 0.82x | 0.97x | 0.76x | 1.08x | 0.67x | 0.80x |
+| `lru_cache` | `stdlib` | 614.13 us | 722.89 us | 2.989 ms | 930.83 us | 1.029 ms | 890.73 us | 1.236 ms | 1.252 ms | 850.84 us | 2.04x | 1.73x | 0.42x | 1.35x | 1.22x | 1.41x | 1.01x | 1.47x |
+| `fenwick_tree` | `stdlib` | 3.715 ms | 2.751 ms | 2.367 ms | 3.667 ms | 2.935 ms | 3.139 ms | 2.904 ms | 2.845 ms | 2.615 ms | 0.77x | 1.03x | 1.20x | 0.78x | 0.97x | 0.91x | 0.98x | 1.09x |
 
 ## Linear Algebra, Image Filtering & Numerical Simulation (`07_numerical_linalg`)
 
 | Benchmark | Variant | C | Rust | Zig | Goose | Faun | Blood | UltraLang | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Blood | Dew / UltraLang | Dew / Dewdrop C |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `lu_solve` | `idiomatic` | 106.00 us | 353.55 us | 232.13 us | 184.86 us | 401.66 us | 105.30 us | 26.300 ms | 154.54 us | 165.45 us | 1.46x | 0.44x | 0.67x | 0.84x | 0.38x | 1.47x | 0.01x | 0.93x |
-| `lu_solve` | `optimized` | 86.08 us | 79.13 us | 68.94 us | 174.47 us | 295.34 us | 84.47 us | 24.015 ms | 94.04 us | 97.63 us | 1.09x | 1.19x | 1.36x | 0.54x | 0.32x | 1.11x | 0.00x | 0.96x |
-| `conv2d_blur` | `idiomatic` | 262.00 us | 262.24 us | 842.93 us | 556.19 us | 2.008 ms | 156.22 us | 2.918 ms | 172.65 us | 177.63 us | 0.66x | 0.66x | 0.20x | 0.31x | 0.09x | 1.11x | 0.06x | 0.97x |
-| `conv2d_blur` | `optimized` | 115.48 us | 117.57 us | 109.48 us | 122.48 us | 428.13 us | 146.54 us | 1.915 ms | 99.41 us | 132.33 us | 0.86x | 0.85x | 0.91x | 0.81x | 0.23x | 0.68x | 0.05x | 0.75x |
-| `prefix_hist` | `idiomatic` | 122.65 us | 136.58 us | 705.90 us | 137.48 us | 787.38 us | 136.35 us | 1.015 ms | 96.70 us | 177.02 us | 0.79x | 0.71x | 0.14x | 0.70x | 0.12x | 0.71x | 0.10x | 0.55x |
-| `prefix_hist` | `optimized` | 93.81 us | 95.63 us | 102.01 us | 89.05 us | 239.10 us | 128.31 us | 333.55 us | 119.85 us | 126.59 us | 1.28x | 1.25x | 1.17x | 1.35x | 0.50x | 0.93x | 0.36x | 0.95x |
-| `monte_carlo_pi` | `idiomatic` | 3.789 ms | 3.143 ms | 3.149 ms | 3.670 ms | 8.995 ms | 3.148 ms | 180.393 ms | 1.211 ms | 4.277 ms | 0.32x | 0.39x | 0.38x | 0.33x | 0.13x | 0.38x | 0.01x | 0.28x |
-| `monte_carlo_pi` | `optimized` | 1.333 ms | 1.337 ms | 1.332 ms | 2.422 ms | 2.744 ms | 1.202 ms | 6.008 ms | 1.047 ms | 1.562 ms | 0.79x | 0.78x | 0.79x | 0.43x | 0.38x | 0.87x | 0.17x | 0.67x |
+| `lu_solve` | `idiomatic` | 115.55 us | 369.07 us | 238.04 us | 190.67 us | 417.36 us | 106.29 us | 26.601 ms | 159.29 us | 170.78 us | 1.38x | 0.43x | 0.67x | 0.84x | 0.38x | 1.50x | 0.01x | 0.93x |
+| `lu_solve` | `optimized` | 88.34 us | 81.45 us | 71.93 us | 181.67 us | 306.99 us | 87.30 us | 24.366 ms | 96.60 us | 100.77 us | 1.09x | 1.19x | 1.34x | 0.53x | 0.31x | 1.11x | 0.00x | 0.96x |
+| `conv2d_blur` | `idiomatic` | 268.18 us | 269.78 us | 864.03 us | 566.97 us | 2.053 ms | 158.99 us | 2.991 ms | 176.87 us | 182.69 us | 0.66x | 0.66x | 0.20x | 0.31x | 0.09x | 1.11x | 0.06x | 0.97x |
+| `conv2d_blur` | `optimized` | 115.37 us | 108.92 us | 111.92 us | 131.25 us | 433.28 us | 155.71 us | 1.965 ms | 98.54 us | 135.53 us | 0.85x | 0.90x | 0.88x | 0.75x | 0.23x | 0.63x | 0.05x | 0.73x |
+| `prefix_hist` | `idiomatic` | 124.30 us | 139.70 us | 735.42 us | 140.83 us | 818.82 us | 140.30 us | 1.033 ms | 100.90 us | 181.28 us | 0.81x | 0.72x | 0.14x | 0.72x | 0.12x | 0.72x | 0.10x | 0.56x |
+| `prefix_hist` | `optimized` | 96.04 us | 97.60 us | 104.09 us | 92.79 us | 252.32 us | 136.72 us | 340.26 us | 121.38 us | 130.80 us | 1.26x | 1.24x | 1.17x | 1.31x | 0.48x | 0.89x | 0.36x | 0.93x |
+| `monte_carlo_pi` | `idiomatic` | 3.863 ms | 3.221 ms | 3.218 ms | 3.749 ms | 9.157 ms | 3.220 ms | 184.967 ms | 1.237 ms | 4.382 ms | 0.32x | 0.38x | 0.38x | 0.33x | 0.14x | 0.38x | 0.01x | 0.28x |
+| `monte_carlo_pi` | `optimized` | 1.367 ms | 1.366 ms | 1.365 ms | 2.487 ms | 2.800 ms | 1.229 ms | 6.160 ms | 1.069 ms | 1.605 ms | 0.78x | 0.78x | 0.78x | 0.43x | 0.38x | 0.87x | 0.17x | 0.67x |
 
 ## Checksums, Streaming Hashing, Varints & UTF-8 (`08_codecs_hashing`)
 
 | Benchmark | Variant | C | Rust | Zig | Goose | Faun | Blood | UltraLang | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Blood | Dew / UltraLang | Dew / Dewdrop C |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `crc32` | `idiomatic` | 1.757 ms | 1.758 ms | 1.759 ms | 1.760 ms | 1.991 ms | 1.771 ms | 2.012 ms | 1.769 ms | 1.776 ms | 1.01x | 1.01x | 1.01x | 1.01x | 0.89x | 1.00x | 0.88x | 1.00x |
-| `crc32` | `optimized` | 317.57 us | 491.96 us | 311.26 us | 289.87 us | 413.45 us | 328.33 us | 627.78 us | 323.70 us | 362.40 us | 1.02x | 0.66x | 1.04x | 1.12x | 0.78x | 0.99x | 0.52x | 0.89x |
-| `xxhash64` | `idiomatic` | 56.54 us | 229.78 us | 56.57 us | 196.87 us | 396.14 us | 236.04 us | 649.49 us | 56.48 us | 56.98 us | 1.00x | 0.25x | 1.00x | 0.29x | 0.14x | 0.24x | 0.09x | 0.99x |
-| `xxhash64` | `optimized` | 56.27 us | 56.62 us | 56.53 us | 185.63 us | 95.31 us | 72.47 us | 109.10 us | 56.67 us | 56.94 us | 1.01x | 1.00x | 1.00x | 0.31x | 0.59x | 0.78x | 0.52x | 1.00x |
-| `varint_codec` | `idiomatic` | 1.079 ms | 1.227 ms | 1.112 ms | 1.253 ms | 1.886 ms | 1.265 ms | 1.488 ms | 1.258 ms | 1.197 ms | 1.17x | 1.03x | 1.13x | 1.00x | 0.67x | 0.99x | 0.85x | 1.05x |
-| `varint_codec` | `optimized` | 843.12 us | 854.49 us | 857.29 us | 753.87 us | 1.497 ms | 870.07 us | 1.358 ms | 897.19 us | 818.05 us | 1.06x | 1.05x | 1.05x | 1.19x | 0.60x | 1.03x | 0.66x | 1.10x |
-| `utf8_count` | `idiomatic` | 158.43 us | 188.25 us | 179.13 us | 128.25 us | 453.94 us | 179.10 us | 335.30 us | 153.03 us | 147.99 us | 0.97x | 0.81x | 0.85x | 1.19x | 0.34x | 0.85x | 0.46x | 1.03x |
-| `utf8_count` | `optimized` | 23.18 us | 22.32 us | 22.88 us | 51.35 us | 110.73 us | 26.31 us | 204.58 us | 25.04 us | 27.00 us | 1.08x | 1.12x | 1.09x | 0.49x | 0.23x | 0.95x | 0.12x | 0.93x |
+| `crc32` | `idiomatic` | 1.792 ms | 1.792 ms | 1.806 ms | 1.796 ms | 2.025 ms | 1.802 ms | 2.047 ms | 1.805 ms | 1.810 ms | 1.01x | 1.01x | 1.00x | 1.00x | 0.89x | 1.00x | 0.88x | 1.00x |
+| `crc32` | `optimized` | 324.25 us | 498.62 us | 317.72 us | 296.76 us | 423.18 us | 335.21 us | 643.19 us | 332.24 us | 370.95 us | 1.02x | 0.67x | 1.05x | 1.12x | 0.79x | 0.99x | 0.52x | 0.90x |
+| `xxhash64` | `idiomatic` | 58.42 us | 237.58 us | 57.70 us | 201.57 us | 405.64 us | 242.44 us | 665.09 us | 57.69 us | 58.42 us | 0.99x | 0.24x | 1.00x | 0.29x | 0.14x | 0.24x | 0.09x | 0.99x |
+| `xxhash64` | `optimized` | 58.39 us | 58.02 us | 58.00 us | 190.67 us | 97.79 us | 73.77 us | 111.42 us | 58.06 us | 58.94 us | 0.99x | 1.00x | 1.00x | 0.30x | 0.59x | 0.79x | 0.52x | 0.99x |
+| `varint_codec` | `idiomatic` | 1.107 ms | 1.242 ms | 1.142 ms | 1.281 ms | 1.932 ms | 1.295 ms | 1.527 ms | 1.286 ms | 1.230 ms | 1.16x | 1.04x | 1.13x | 1.00x | 0.67x | 0.99x | 0.84x | 1.05x |
+| `varint_codec` | `optimized` | 865.74 us | 876.18 us | 877.88 us | 774.43 us | 1.534 ms | 886.30 us | 1.402 ms | 924.54 us | 838.51 us | 1.07x | 1.06x | 1.05x | 1.19x | 0.60x | 1.04x | 0.66x | 1.10x |
+| `utf8_count` | `idiomatic` | 163.70 us | 193.66 us | 183.68 us | 133.46 us | 465.68 us | 186.16 us | 343.55 us | 156.69 us | 151.34 us | 0.96x | 0.81x | 0.85x | 1.17x | 0.34x | 0.84x | 0.46x | 1.04x |
+| `utf8_count` | `optimized` | 23.73 us | 22.94 us | 23.56 us | 52.33 us | 113.03 us | 27.11 us | 209.62 us | 25.70 us | 27.73 us | 1.08x | 1.12x | 1.09x | 0.49x | 0.23x | 0.95x | 0.12x | 0.93x |
 
 ## Dynamic Programming, Bit-Parallel Strings, Backtracking & Pathfinding (`09_dp_search`)
 
 | Benchmark | Variant | C | Rust | Zig | Goose | Faun | Blood | UltraLang | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Blood | Dew / UltraLang | Dew / Dewdrop C |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `knapsack_dp` | `idiomatic` | 280.80 us | 294.25 us | 310.80 us | 229.75 us | 781.25 us | 354.11 us | 628.97 us | 51.70 us | 49.38 us | 0.18x | 0.18x | 0.17x | 0.23x | 0.07x | 0.15x | 0.08x | 1.05x |
-| `knapsack_dp` | `optimized` | 42.95 us | 42.44 us | 40.67 us | 150.34 us | 532.96 us | 53.33 us | 451.31 us | 44.42 us | 41.04 us | 1.03x | 1.05x | 1.09x | 0.30x | 0.08x | 0.83x | 0.10x | 1.08x |
-| `edit_distance` | `idiomatic` | 550.19 us | 535.43 us | 519.29 us | 262.23 us | 432.31 us | 586.89 us | 1.160 ms | 289.30 us | 286.38 us | 0.53x | 0.54x | 0.56x | 1.10x | 0.67x | 0.49x | 0.25x | 1.01x |
-| `edit_distance` | `optimized` | 12.10 us | 11.81 us | 12.30 us | 12.20 us | 15.50 us | 12.36 us | 18.12 us | 13.23 us | 13.26 us | 1.09x | 1.12x | 1.08x | 1.08x | 0.85x | 1.07x | 0.73x | 1.00x |
-| `nqueens_bt` | `idiomatic` | 26.678 ms | 28.785 ms | 27.738 ms | 27.957 ms | 41.493 ms | 27.619 ms | 40.505 ms | 35.063 ms | 36.290 ms | 1.31x | 1.22x | 1.26x | 1.25x | 0.85x | 1.27x | 0.87x | 0.97x |
-| `nqueens_bt` | `optimized` | 1.709 ms | 1.712 ms | 1.895 ms | 1.618 ms | 1.828 ms | 1.824 ms | 2.550 ms | 2.043 ms | 2.067 ms | 1.19x | 1.19x | 1.08x | 1.26x | 1.12x | 1.12x | 0.80x | 0.99x |
-| `astar_grid` | `idiomatic` | 1.480 ms | 1.051 ms | 1.644 ms | 1.362 ms | 1.849 ms | 1.504 ms | 4.977 ms | 1.448 ms | 2.026 ms | 0.98x | 1.38x | 0.88x | 1.06x | 0.78x | 0.96x | 0.29x | 0.71x |
-| `astar_grid` | `optimized` | 887.68 us | 846.62 us | 834.39 us | 953.31 us | 1.909 ms | 971.99 us | 2.033 ms | 1.021 ms | 974.93 us | 1.15x | 1.21x | 1.22x | 1.07x | 0.54x | 1.05x | 0.50x | 1.05x |
+| `knapsack_dp` | `idiomatic` | 287.18 us | 306.10 us | 317.62 us | 248.25 us | 802.25 us | 362.15 us | 644.34 us | 53.00 us | 50.54 us | 0.18x | 0.17x | 0.17x | 0.21x | 0.07x | 0.15x | 0.08x | 1.05x |
+| `knapsack_dp` | `optimized` | 43.52 us | 43.88 us | 41.62 us | 154.09 us | 548.25 us | 53.92 us | 463.78 us | 45.50 us | 42.08 us | 1.05x | 1.04x | 1.09x | 0.30x | 0.08x | 0.84x | 0.10x | 1.08x |
+| `edit_distance` | `idiomatic` | 567.65 us | 552.56 us | 530.04 us | 268.86 us | 471.10 us | 602.25 us | 1.184 ms | 296.09 us | 292.68 us | 0.52x | 0.54x | 0.56x | 1.10x | 0.63x | 0.49x | 0.25x | 1.01x |
+| `edit_distance` | `optimized` | 12.36 us | 12.07 us | 12.55 us | 12.44 us | 15.87 us | 12.93 us | 18.51 us | 13.54 us | 13.62 us | 1.10x | 1.12x | 1.08x | 1.09x | 0.85x | 1.05x | 0.73x | 0.99x |
+| `nqueens_bt` | `idiomatic` | 27.032 ms | 29.660 ms | 28.348 ms | 29.204 ms | 42.395 ms | 29.258 ms | 41.352 ms | 36.297 ms | 37.244 ms | 1.34x | 1.22x | 1.28x | 1.24x | 0.86x | 1.24x | 0.88x | 0.97x |
+| `nqueens_bt` | `optimized` | 1.746 ms | 1.753 ms | 1.941 ms | 1.663 ms | 1.878 ms | 1.870 ms | 2.602 ms | 2.102 ms | 2.119 ms | 1.20x | 1.20x | 1.08x | 1.26x | 1.12x | 1.12x | 0.81x | 0.99x |
+| `astar_grid` | `idiomatic` | 1.522 ms | 1.081 ms | 1.683 ms | 1.394 ms | 1.895 ms | 1.549 ms | 5.035 ms | 1.502 ms | 2.067 ms | 0.99x | 1.39x | 0.89x | 1.08x | 0.79x | 0.97x | 0.30x | 0.73x |
+| `astar_grid` | `optimized` | 930.73 us | 871.55 us | 855.57 us | 977.31 us | 1.964 ms | 1.003 ms | 2.081 ms | 1.051 ms | 995.72 us | 1.13x | 1.21x | 1.23x | 1.08x | 0.54x | 1.05x | 0.51x | 1.06x |
 
 ## Compression, Hex Codecs, Wildcards & IP Routing (`10_text_encoding`)
 
 | Benchmark | Variant | C | Rust | Zig | Goose | Faun | Blood | UltraLang | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Blood | Dew / UltraLang | Dew / Dewdrop C |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `huffman_codec` | `idiomatic` | 2.359 ms | 2.495 ms | 2.293 ms | 2.321 ms | 4.081 ms | 2.363 ms | 3.168 ms | 2.622 ms | 2.720 ms | 1.11x | 1.05x | 1.14x | 1.13x | 0.64x | 1.11x | 0.83x | 0.96x |
-| `huffman_codec` | `optimized` | 384.14 us | 432.44 us | 413.39 us | 450.72 us | 592.70 us | 454.98 us | 676.41 us | 384.89 us | 509.09 us | 1.00x | 0.89x | 0.93x | 0.85x | 0.65x | 0.85x | 0.57x | 0.76x |
-| `hex_codec` | `idiomatic` | 3.311 ms | 3.709 ms | 3.507 ms | 3.166 ms | 4.772 ms | 348.32 us | 4.734 ms | 1.763 ms | 216.59 us | 0.53x | 0.48x | 0.50x | 0.56x | 0.37x | 5.06x | 0.37x | 8.14x |
-| `hex_codec` | `optimized` | 391.42 us | 409.94 us | 454.85 us | 415.73 us | 1.258 ms | 400.55 us | 1.093 ms | 157.45 us | 234.87 us | 0.40x | 0.38x | 0.35x | 0.38x | 0.13x | 0.39x | 0.14x | 0.67x |
-| `glob_match` | `idiomatic` | 81.497 ms | 99.740 ms | 66.271 ms | 73.447 ms | 155.487 ms | 109.398 ms | 124.097 ms | 36.595 ms | 32.582 ms | 0.45x | 0.37x | 0.55x | 0.50x | 0.24x | 0.33x | 0.29x | 1.12x |
-| `glob_match` | `optimized` | 1.499 ms | 1.483 ms | 1.122 ms | 1.295 ms | 2.587 ms | 1.436 ms | 1.979 ms | 1.560 ms | 1.561 ms | 1.04x | 1.05x | 1.39x | 1.20x | 0.60x | 1.09x | 0.79x | 1.00x |
-| `ip_cidr_match` | `idiomatic` | 3.065 ms | 3.314 ms | 3.373 ms | 4.729 ms | 6.485 ms | 4.495 ms | 6.402 ms | 3.680 ms | 3.632 ms | 1.20x | 1.11x | 1.09x | 0.78x | 0.57x | 0.82x | 0.57x | 1.01x |
-| `ip_cidr_match` | `optimized` | 104.50 us | 111.96 us | 106.64 us | 101.52 us | 297.04 us | 276.36 us | 369.12 us | 107.77 us | 133.99 us | 1.03x | 0.96x | 1.01x | 1.06x | 0.36x | 0.39x | 0.29x | 0.80x |
+| `huffman_codec` | `idiomatic` | 2.412 ms | 2.537 ms | 2.342 ms | 2.395 ms | 4.170 ms | 2.438 ms | 3.238 ms | 2.680 ms | 2.773 ms | 1.11x | 1.06x | 1.14x | 1.12x | 0.64x | 1.10x | 0.83x | 0.97x |
+| `huffman_codec` | `optimized` | 405.93 us | 440.84 us | 421.78 us | 458.21 us | 606.83 us | 466.71 us | 693.26 us | 395.42 us | 521.10 us | 0.97x | 0.90x | 0.94x | 0.86x | 0.65x | 0.85x | 0.57x | 0.76x |
+| `hex_codec` | `idiomatic` | 3.391 ms | 3.887 ms | 3.584 ms | 3.226 ms | 4.889 ms | 355.82 us | 4.818 ms | 1.801 ms | 221.74 us | 0.53x | 0.46x | 0.50x | 0.56x | 0.37x | 5.06x | 0.37x | 8.12x |
+| `hex_codec` | `optimized` | 403.68 us | 418.59 us | 466.41 us | 425.38 us | 1.301 ms | 414.29 us | 1.116 ms | 160.60 us | 239.98 us | 0.40x | 0.38x | 0.34x | 0.38x | 0.12x | 0.39x | 0.14x | 0.67x |
+| `glob_match` | `idiomatic` | 84.225 ms | 102.925 ms | 68.470 ms | 74.971 ms | 161.224 ms | 113.730 ms | 127.288 ms | 37.743 ms | 33.432 ms | 0.45x | 0.37x | 0.55x | 0.50x | 0.23x | 0.33x | 0.30x | 1.13x |
+| `glob_match` | `optimized` | 1.547 ms | 1.521 ms | 1.401 ms | 1.323 ms | 2.651 ms | 1.477 ms | 2.028 ms | 1.593 ms | 1.602 ms | 1.03x | 1.05x | 1.14x | 1.20x | 0.60x | 1.08x | 0.79x | 0.99x |
+| `ip_cidr_match` | `idiomatic` | 3.131 ms | 3.383 ms | 3.462 ms | 5.038 ms | 6.639 ms | 4.704 ms | 6.547 ms | 3.742 ms | 3.715 ms | 1.19x | 1.11x | 1.08x | 0.74x | 0.56x | 0.80x | 0.57x | 1.01x |
+| `ip_cidr_match` | `optimized` | 108.13 us | 112.42 us | 172.81 us | 105.46 us | 303.30 us | 268.67 us | 380.00 us | 108.02 us | 137.53 us | 1.00x | 0.96x | 0.63x | 1.02x | 0.36x | 0.40x | 0.28x | 0.79x |
 
 ## Computational Geometry, Spatial Indexing & Rasterization (`11_geometry_spatial`)
 
 | Benchmark | Variant | C | Rust | Zig | Goose | Faun | Blood | UltraLang | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Blood | Dew / UltraLang | Dew / Dewdrop C |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `convex_hull` | `idiomatic` | 3.366 ms | 1.461 ms | 3.354 ms | 1.705 ms | 4.702 ms | 3.625 ms | 4.414 ms | 1.556 ms | 3.390 ms | 0.46x | 1.07x | 0.46x | 0.91x | 0.33x | 0.43x | 0.35x | 0.46x |
-| `convex_hull` | `optimized` | 211.73 us | 205.62 us | 239.72 us | 229.70 us | 299.94 us | 215.85 us | 276.36 us | 51.41 us | 264.56 us | 0.24x | 0.25x | 0.21x | 0.22x | 0.17x | 0.24x | 0.19x | 0.19x |
-| `aabb_broadphase` | `idiomatic` | 1.565 ms | 2.251 ms | 1.811 ms | 1.839 ms | 2.528 ms | 2.459 ms | 5.187 ms | 272.68 us | 323.03 us | 0.17x | 0.12x | 0.15x | 0.15x | 0.11x | 0.11x | 0.05x | 0.84x |
-| `aabb_broadphase` | `optimized` | 17.46 us | 19.96 us | 23.51 us | 20.13 us | 28.48 us | 17.99 us | 39.86 us | 19.25 us | 25.42 us | 1.10x | 0.96x | 0.82x | 0.96x | 0.68x | 1.07x | 0.48x | 0.76x |
-| `kdtree_nn` | `idiomatic` | 29.763 ms | 33.674 ms | 29.733 ms | 28.394 ms | 48.348 ms | 30.917 ms | 51.534 ms | 36.942 ms | 33.813 ms | 1.24x | 1.10x | 1.24x | 1.30x | 0.76x | 1.19x | 0.72x | 1.09x |
-| `kdtree_nn` | `optimized` | 1.524 ms | 1.413 ms | 1.551 ms | 1.475 ms | 2.580 ms | 1.366 ms | 2.558 ms | 1.459 ms | 1.507 ms | 0.96x | 1.03x | 0.94x | 0.99x | 0.57x | 1.07x | 0.57x | 0.97x |
-| `triangle_raster` | `idiomatic` | 1.001 ms | 1.651 ms | 1.717 ms | 1.074 ms | 5.458 ms | 1.767 ms | 6.187 ms | 1.032 ms | 1.005 ms | 1.03x | 0.63x | 0.60x | 0.96x | 0.19x | 0.58x | 0.17x | 1.03x |
-| `triangle_raster` | `optimized` | 315.72 us | 326.48 us | 305.19 us | 804.92 us | 1.284 ms | 344.65 us | 2.416 ms | 332.04 us | 361.80 us | 1.05x | 1.02x | 1.09x | 0.41x | 0.26x | 0.96x | 0.14x | 0.92x |
+| `convex_hull` | `idiomatic` | 3.456 ms | 1.499 ms | 3.409 ms | 1.757 ms | 4.858 ms | 3.726 ms | 4.540 ms | 1.601 ms | 3.499 ms | 0.46x | 1.07x | 0.47x | 0.91x | 0.33x | 0.43x | 0.35x | 0.46x |
+| `convex_hull` | `optimized` | 214.81 us | 214.82 us | 244.82 us | 234.98 us | 308.10 us | 220.49 us | 283.64 us | 53.69 us | 269.67 us | 0.25x | 0.25x | 0.22x | 0.23x | 0.17x | 0.24x | 0.19x | 0.20x |
+| `aabb_broadphase` | `idiomatic` | 1.623 ms | 2.304 ms | 1.876 ms | 1.899 ms | 2.585 ms | 2.511 ms | 5.247 ms | 279.55 us | 330.56 us | 0.17x | 0.12x | 0.15x | 0.15x | 0.11x | 0.11x | 0.05x | 0.85x |
+| `aabb_broadphase` | `optimized` | 17.58 us | 21.57 us | 20.40 us | 20.97 us | 28.43 us | 18.30 us | 41.03 us | 19.35 us | 25.69 us | 1.10x | 0.90x | 0.95x | 0.92x | 0.68x | 1.06x | 0.47x | 0.75x |
+| `kdtree_nn` | `idiomatic` | 30.622 ms | 34.320 ms | 30.074 ms | 29.044 ms | 49.473 ms | 31.541 ms | 52.214 ms | 37.611 ms | 34.546 ms | 1.23x | 1.10x | 1.25x | 1.29x | 0.76x | 1.19x | 0.72x | 1.09x |
+| `kdtree_nn` | `optimized` | 1.563 ms | 1.447 ms | 1.585 ms | 1.509 ms | 2.686 ms | 1.397 ms | 2.617 ms | 1.495 ms | 1.546 ms | 0.96x | 1.03x | 0.94x | 0.99x | 0.56x | 1.07x | 0.57x | 0.97x |
+| `triangle_raster` | `idiomatic` | 1.030 ms | 1.706 ms | 1.759 ms | 1.100 ms | 5.560 ms | 1.808 ms | 6.335 ms | 1.032 ms | 1.028 ms | 1.00x | 0.60x | 0.59x | 0.94x | 0.19x | 0.57x | 0.16x | 1.00x |
+| `triangle_raster` | `optimized` | 328.50 us | 328.00 us | 324.02 us | 836.33 us | 1.306 ms | 358.21 us | 2.494 ms | 351.36 us | 379.30 us | 1.07x | 1.07x | 1.08x | 0.42x | 0.27x | 0.98x | 0.14x | 0.93x |
 
 ## Multi-Precision Math, Cellular Automata, Sparse Linear Algebra & Bloom Filters (`12_math_sim`)
 
 | Benchmark | Variant | C | Rust | Zig | Goose | Faun | Blood | UltraLang | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Blood | Dew / UltraLang | Dew / Dewdrop C |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `bigint_mul` | `idiomatic` | 1.006 ms | 1.069 ms | 1.006 ms | 1.080 ms | 1.841 ms | 1.159 ms | 4.263 ms | 1.137 ms | 1.266 ms | 1.13x | 1.06x | 1.13x | 1.05x | 0.62x | 0.98x | 0.27x | 0.90x |
-| `bigint_mul` | `optimized` | 352.75 us | 350.19 us | 313.78 us | 519.30 us | 985.58 us | 768.72 us | 1.832 ms | 291.96 us | 291.73 us | 0.83x | 0.83x | 0.93x | 0.56x | 0.30x | 0.38x | 0.16x | 1.00x |
-| `game_of_life` | `idiomatic` | 13.366 ms | 25.745 ms | 17.674 ms | 13.234 ms | 24.179 ms | 13.845 ms | 42.648 ms | 14.596 ms | 581.58 us | 1.09x | 0.57x | 0.83x | 1.10x | 0.60x | 1.05x | 0.34x | 25.10x |
-| `game_of_life` | `optimized` | 99.45 us | 94.19 us | 95.49 us | 438.31 us | 356.02 us | 94.26 us | 828.58 us | 55.90 us | 56.06 us | 0.56x | 0.59x | 0.59x | 0.13x | 0.16x | 0.59x | 0.07x | 1.00x |
-| `sparse_spmv` | `idiomatic` | 1.694 ms | 2.771 ms | 1.887 ms | 3.699 ms | 6.268 ms | 2.434 ms | 192.552 ms | 2.560 ms | 2.142 ms | 1.51x | 0.92x | 1.36x | 0.69x | 0.41x | 1.05x | 0.01x | 1.19x |
-| `sparse_spmv` | `optimized` | 548.48 us | 552.51 us | 547.61 us | 989.64 us | 2.764 ms | 921.11 us | 173.675 ms | 570.02 us | 698.74 us | 1.04x | 1.03x | 1.04x | 0.58x | 0.21x | 0.62x | 0.00x | 0.82x |
-| `bloom_filter` | `idiomatic` | 1.251 ms | 1.285 ms | 1.210 ms | 1.317 ms | 2.377 ms | 1.383 ms | 2.259 ms | 645.56 us | 664.67 us | 0.52x | 0.50x | 0.53x | 0.49x | 0.27x | 0.47x | 0.29x | 0.97x |
-| `bloom_filter` | `optimized` | 560.90 us | 559.24 us | 677.22 us | 736.92 us | 889.70 us | 647.22 us | 1.454 ms | 646.17 us | 791.11 us | 1.15x | 1.16x | 0.95x | 0.88x | 0.73x | 1.00x | 0.44x | 0.82x |
+| `bigint_mul` | `idiomatic` | 1.026 ms | 1.089 ms | 1.026 ms | 1.106 ms | 1.899 ms | 1.184 ms | 4.357 ms | 1.159 ms | 1.288 ms | 1.13x | 1.06x | 1.13x | 1.05x | 0.61x | 0.98x | 0.27x | 0.90x |
+| `bigint_mul` | `optimized` | 360.10 us | 356.47 us | 320.62 us | 530.89 us | 1.009 ms | 787.50 us | 1.891 ms | 301.70 us | 301.10 us | 0.84x | 0.85x | 0.94x | 0.57x | 0.30x | 0.38x | 0.16x | 1.00x |
+| `game_of_life` | `idiomatic` | 13.641 ms | 26.416 ms | 18.520 ms | 13.527 ms | 24.781 ms | 14.155 ms | 43.687 ms | 14.892 ms | 593.68 us | 1.09x | 0.56x | 0.80x | 1.10x | 0.60x | 1.05x | 0.34x | 25.08x |
+| `game_of_life` | `optimized` | 101.55 us | 96.36 us | 97.71 us | 450.66 us | 366.90 us | 96.03 us | 846.73 us | 57.00 us | 57.33 us | 0.56x | 0.59x | 0.58x | 0.13x | 0.16x | 0.59x | 0.07x | 0.99x |
+| `sparse_spmv` | `idiomatic` | 1.787 ms | 2.865 ms | 1.979 ms | 3.600 ms | 6.427 ms | 2.548 ms | 198.245 ms | 2.663 ms | 2.283 ms | 1.49x | 0.93x | 1.35x | 0.74x | 0.41x | 1.05x | 0.01x | 1.17x |
+| `sparse_spmv` | `optimized` | 569.90 us | 573.90 us | 578.48 us | 1.014 ms | 2.826 ms | 947.81 us | 178.376 ms | 602.74 us | 727.57 us | 1.06x | 1.05x | 1.04x | 0.59x | 0.21x | 0.64x | 0.00x | 0.83x |
+| `bloom_filter` | `idiomatic` | 1.277 ms | 1.311 ms | 1.238 ms | 1.351 ms | 2.433 ms | 1.429 ms | 2.308 ms | 654.70 us | 680.14 us | 0.51x | 0.50x | 0.53x | 0.48x | 0.27x | 0.46x | 0.28x | 0.96x |
+| `bloom_filter` | `optimized` | 571.12 us | 572.40 us | 693.98 us | 754.95 us | 910.94 us | 667.13 us | 1.488 ms | 655.43 us | 811.00 us | 1.15x | 1.15x | 0.94x | 0.87x | 0.72x | 0.98x | 0.44x | 0.81x |
 
 ## Automata, Suffix Arrays, Regex NFA & 3-SAT (`13_automata_sat`)
 
 | Benchmark | Variant | C | Rust | Zig | Goose | Faun | Blood | UltraLang | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Blood | Dew / UltraLang | Dew / Dewdrop C |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `aho_corasick` | `idiomatic` | 828.22 us | 793.95 us | 993.95 us | 782.76 us | 1.657 ms | 801.55 us | 1.369 ms | 1.003 ms | 1.017 ms | 1.21x | 1.26x | 1.01x | 1.28x | 0.61x | 1.25x | 0.73x | 0.99x |
-| `aho_corasick` | `optimized` | 330.07 us | 331.87 us | 310.94 us | 320.68 us | 644.97 us | 317.29 us | 475.64 us | 355.25 us | 417.89 us | 1.08x | 1.07x | 1.14x | 1.11x | 0.55x | 1.12x | 0.75x | 0.85x |
-| `suffix_array` | `idiomatic` | 521.31 us | 636.40 us | 658.46 us | 597.01 us | 1.150 ms | 550.74 us | 1.918 ms | 819.32 us | 787.40 us | 1.57x | 1.29x | 1.24x | 1.37x | 0.71x | 1.49x | 0.43x | 1.04x |
-| `suffix_array` | `optimized` | 413.27 us | 414.00 us | 421.21 us | 431.65 us | 1.046 ms | 448.76 us | 1.141 ms | 518.78 us | 549.78 us | 1.26x | 1.25x | 1.23x | 1.20x | 0.50x | 1.16x | 0.45x | 0.94x |
-| `regex_nfa` | `idiomatic` | 3.297 ms | 3.559 ms | 2.442 ms | 3.042 ms | 6.809 ms | 2.528 ms | 5.335 ms | 5.735 ms | 3.184 ms | 1.74x | 1.61x | 2.35x | 1.88x | 0.84x | 2.27x | 1.07x | 1.80x |
-| `regex_nfa` | `optimized` | 518.84 us | 510.75 us | 487.43 us | 548.19 us | 597.93 us | 517.09 us | 643.75 us | 507.96 us | 488.82 us | 0.98x | 0.99x | 1.04x | 0.93x | 0.85x | 0.98x | 0.79x | 1.04x |
-| `sat_dpll` | `idiomatic` | 5.745 ms | 5.536 ms | 5.809 ms | 5.365 ms | 8.874 ms | 6.385 ms | 10.857 ms | 5.931 ms | 5.859 ms | 1.03x | 1.07x | 1.02x | 1.11x | 0.67x | 0.93x | 0.55x | 1.01x |
-| `sat_dpll` | `optimized` | 1.010 ms | 995.76 us | 948.34 us | 1.056 ms | 1.598 ms | 1.085 ms | 1.471 ms | 1.227 ms | 1.124 ms | 1.21x | 1.23x | 1.29x | 1.16x | 0.77x | 1.13x | 0.83x | 1.09x |
+| `aho_corasick` | `idiomatic` | 852.37 us | 812.64 us | 1.022 ms | 806.05 us | 1.702 ms | 873.10 us | 1.391 ms | 1.027 ms | 1.038 ms | 1.20x | 1.26x | 1.00x | 1.27x | 0.60x | 1.18x | 0.74x | 0.99x |
+| `aho_corasick` | `optimized` | 337.11 us | 345.10 us | 318.19 us | 332.44 us | 662.35 us | 345.08 us | 484.37 us | 363.81 us | 426.42 us | 1.08x | 1.05x | 1.14x | 1.09x | 0.55x | 1.05x | 0.75x | 0.85x |
+| `suffix_array` | `idiomatic` | 542.36 us | 655.17 us | 678.33 us | 608.98 us | 1.181 ms | 715.22 us | 1.969 ms | 849.34 us | 815.23 us | 1.57x | 1.30x | 1.25x | 1.39x | 0.72x | 1.19x | 0.43x | 1.04x |
+| `suffix_array` | `optimized` | 426.06 us | 425.64 us | 436.58 us | 450.89 us | 1.082 ms | 594.72 us | 1.146 ms | 534.78 us | 568.50 us | 1.26x | 1.26x | 1.22x | 1.19x | 0.49x | 0.90x | 0.47x | 0.94x |
+| `regex_nfa` | `idiomatic` | 3.379 ms | 3.379 ms | 2.465 ms | 3.100 ms | 6.956 ms | 3.845 ms | 5.464 ms | 5.922 ms | 3.281 ms | 1.75x | 1.75x | 2.40x | 1.91x | 0.85x | 1.54x | 1.08x | 1.80x |
+| `regex_nfa` | `optimized` | 522.76 us | 520.07 us | 506.63 us | 467.07 us | 609.03 us | 527.30 us | 655.03 us | 518.29 us | 499.17 us | 0.99x | 1.00x | 1.02x | 1.11x | 0.85x | 0.98x | 0.79x | 1.04x |
+| `sat_dpll` | `idiomatic` | 5.872 ms | 5.649 ms | 5.952 ms | 5.501 ms | 9.061 ms | 6.529 ms | 11.094 ms | 6.071 ms | 5.985 ms | 1.03x | 1.07x | 1.02x | 1.10x | 0.67x | 0.93x | 0.55x | 1.01x |
+| `sat_dpll` | `optimized` | 1.030 ms | 1.019 ms | 970.22 us | 1.082 ms | 1.635 ms | 1.110 ms | 1.496 ms | 1.244 ms | 1.148 ms | 1.21x | 1.22x | 1.28x | 1.15x | 0.76x | 1.12x | 0.83x | 1.08x |
 
 ## Halide Image Pipelines & 2D Stencils (`14_image_halide`)
 
 | Benchmark | Variant | C | Rust | Zig | Goose | Faun | Blood | UltraLang | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Blood | Dew / UltraLang | Dew / Dewdrop C |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `bilateral_grid` | `idiomatic` | 579.04 us | 655.05 us | 644.88 us | 995.32 us | 2.005 ms | 615.25 us | 72.258 ms | 758.78 us | 822.01 us | 1.31x | 1.16x | 1.18x | 0.76x | 0.38x | 1.23x | 0.01x | 0.92x |
-| `bilateral_grid` | `optimized` | 400.85 us | 420.09 us | 706.92 us | 744.30 us | 1.540 ms | 463.94 us | 1.426 ms | 743.13 us | 771.21 us | 1.85x | 1.77x | 1.05x | 1.00x | 0.48x | 1.60x | 0.52x | 0.96x |
-| `camera_pipe` | `idiomatic` | 2.178 ms | 1.501 ms | 1.985 ms | 1.984 ms | 5.743 ms | 1.421 ms | 7.645 ms | 2.470 ms | 3.019 ms | 1.13x | 1.65x | 1.24x | 1.25x | 0.43x | 1.74x | 0.32x | 0.82x |
-| `camera_pipe` | `optimized` | 1.432 ms | 867.40 us | 1.660 ms | 1.669 ms | 4.996 ms | 1.439 ms | 5.825 ms | 1.873 ms | 1.733 ms | 1.31x | 2.16x | 1.13x | 1.12x | 0.37x | 1.30x | 0.32x | 1.08x |
-| `nl_means` | `idiomatic` | 1.066 ms | 1.886 ms | 2.217 ms | 2.285 ms | 5.300 ms | 1.901 ms | 237.848 ms | 1.281 ms | 1.190 ms | 1.20x | 0.68x | 0.58x | 0.56x | 0.24x | 0.67x | 0.01x | 1.08x |
-| `nl_means` | `optimized` | 638.95 us | 558.77 us | 568.20 us | 1.401 ms | 1.504 ms | 712.56 us | 165.788 ms | 745.90 us | 703.64 us | 1.17x | 1.33x | 1.31x | 0.53x | 0.50x | 1.05x | 0.00x | 1.06x |
-| `jacobi_2d` | `idiomatic` | 1.329 ms | 1.263 ms | 2.539 ms | 2.308 ms | 4.185 ms | 996.10 us | 257.950 ms | 1.008 ms | 1.083 ms | 0.76x | 0.80x | 0.40x | 0.44x | 0.24x | 1.01x | 0.00x | 0.93x |
-| `jacobi_2d` | `optimized` | 1.023 ms | 957.40 us | 881.14 us | 2.275 ms | 3.220 ms | 951.49 us | 257.867 ms | 959.77 us | 1.194 ms | 0.94x | 1.00x | 1.09x | 0.42x | 0.30x | 1.01x | 0.00x | 0.80x |
+| `bilateral_grid` | `idiomatic` | 593.79 us | 672.30 us | 664.04 us | 1.024 ms | 2.049 ms | 641.36 us | 73.935 ms | 780.34 us | 844.34 us | 1.31x | 1.16x | 1.18x | 0.76x | 0.38x | 1.22x | 0.01x | 0.92x |
+| `bilateral_grid` | `optimized` | 409.22 us | 430.93 us | 725.20 us | 760.76 us | 1.574 ms | 481.48 us | 1.467 ms | 768.39 us | 789.71 us | 1.88x | 1.78x | 1.06x | 1.01x | 0.49x | 1.60x | 0.52x | 0.97x |
+| `camera_pipe` | `idiomatic` | 2.117 ms | 1.563 ms | 2.050 ms | 2.032 ms | 5.878 ms | 1.472 ms | 7.780 ms | 2.543 ms | 3.072 ms | 1.20x | 1.63x | 1.24x | 1.25x | 0.43x | 1.73x | 0.33x | 0.83x |
+| `camera_pipe` | `optimized` | 901.66 us | 894.14 us | 1.704 ms | 1.709 ms | 5.130 ms | 1.481 ms | 5.974 ms | 1.926 ms | 1.785 ms | 2.14x | 2.15x | 1.13x | 1.13x | 0.38x | 1.30x | 0.32x | 1.08x |
+| `nl_means` | `idiomatic` | 738.58 us | 1.931 ms | 2.272 ms | 2.345 ms | 5.334 ms | 1.950 ms | 244.729 ms | 1.321 ms | 1.246 ms | 1.79x | 0.68x | 0.58x | 0.56x | 0.25x | 0.68x | 0.01x | 1.06x |
+| `nl_means` | `optimized` | 579.11 us | 570.35 us | 585.10 us | 1.438 ms | 1.536 ms | 750.15 us | 170.744 ms | 808.62 us | 729.56 us | 1.40x | 1.42x | 1.38x | 0.56x | 0.53x | 1.08x | 0.00x | 1.11x |
+| `jacobi_2d` | `idiomatic` | 1.242 ms | 1.305 ms | 2.598 ms | 2.349 ms | 4.319 ms | 1.015 ms | 265.998 ms | 1.058 ms | 1.148 ms | 0.85x | 0.81x | 0.41x | 0.45x | 0.24x | 1.04x | 0.00x | 0.92x |
+| `jacobi_2d` | `optimized` | 939.59 us | 953.69 us | 909.59 us | 2.341 ms | 3.297 ms | 977.83 us | 265.198 ms | 1.035 ms | 1.235 ms | 1.10x | 1.09x | 1.14x | 0.44x | 0.31x | 1.06x | 0.00x | 0.84x |
 
 ## BLAKE3, Interval Trees, Gorilla Compression & Combinatorics (`15_crypto_combinatorics`)
 
 | Benchmark | Variant | C | Rust | Zig | Goose | Faun | Blood | UltraLang | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Blood | Dew / UltraLang | Dew / Dewdrop C |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `blake3` | `idiomatic` | 293.14 us | 323.04 us | 319.66 us | 496.93 us | 1.204 ms | 353.80 us | 2.412 ms | 638.91 us | 391.98 us | 2.18x | 1.98x | 2.00x | 1.29x | 0.53x | 1.81x | 0.26x | 1.63x |
-| `blake3` | `optimized` | 72.50 us | 73.70 us | 67.25 us | 289.60 us | 1.123 ms | 105.62 us | 1.286 ms | 105.95 us | 117.77 us | 1.46x | 1.44x | 1.58x | 0.37x | 0.09x | 1.00x | 0.08x | 0.90x |
-| `bedcov` | `idiomatic` | 4.113 ms | 4.296 ms | 4.253 ms | 3.855 ms | 5.583 ms | 4.597 ms | 9.046 ms | 7.287 ms | 5.945 ms | 1.77x | 1.70x | 1.71x | 1.89x | 1.31x | 1.58x | 0.81x | 1.23x |
-| `bedcov` | `optimized` | 3.494 ms | 3.459 ms | 3.440 ms | 3.155 ms | 5.367 ms | 3.358 ms | 6.102 ms | 4.079 ms | 4.607 ms | 1.17x | 1.18x | 1.19x | 1.29x | 0.76x | 1.21x | 0.67x | 0.89x |
-| `gorilla` | `idiomatic` | 1.260 ms | 1.325 ms | 1.491 ms | 1.007 ms | 2.565 ms | 1.039 ms | 4.207 ms | 1.346 ms | 1.482 ms | 1.07x | 1.02x | 0.90x | 1.34x | 0.52x | 1.30x | 0.32x | 0.91x |
-| `gorilla` | `optimized` | 831.62 us | 869.54 us | 785.67 us | 870.77 us | 1.932 ms | 876.10 us | 2.860 ms | 1.020 ms | 1.042 ms | 1.23x | 1.17x | 1.30x | 1.17x | 0.53x | 1.16x | 0.36x | 0.98x |
-| `fannkuch_redux` | `idiomatic` | 1.442 ms | 1.245 ms | 1.512 ms | 1.155 ms | 1.743 ms | 814.42 us | 1.673 ms | 1.332 ms | 1.374 ms | 0.92x | 1.07x | 0.88x | 1.15x | 0.76x | 1.64x | 0.80x | 0.97x |
-| `fannkuch_redux` | `optimized` | 880.89 us | 853.17 us | 792.12 us | 821.02 us | 854.76 us | 748.68 us | 1.036 ms | 887.91 us | 840.06 us | 1.01x | 1.04x | 1.12x | 1.08x | 1.04x | 1.19x | 0.86x | 1.06x |
+| `blake3` | `idiomatic` | 296.53 us | 332.61 us | 325.25 us | 506.79 us | 1.232 ms | 364.16 us | 2.464 ms | 655.31 us | 401.27 us | 2.21x | 1.97x | 2.01x | 1.29x | 0.53x | 1.80x | 0.27x | 1.63x |
+| `blake3` | `optimized` | 74.57 us | 75.32 us | 68.25 us | 297.95 us | 1.147 ms | 108.21 us | 1.312 ms | 108.50 us | 512.92 us | 1.46x | 1.44x | 1.59x | 0.36x | 0.09x | 1.00x | 0.08x | 0.21x |
+| `bedcov` | `idiomatic` | 4.252 ms | 4.511 ms | 4.364 ms | 3.969 ms | 5.786 ms | 4.715 ms | 9.251 ms | 7.414 ms | 6.074 ms | 1.74x | 1.64x | 1.70x | 1.87x | 1.28x | 1.57x | 0.80x | 1.22x |
+| `bedcov` | `optimized` | 3.750 ms | 3.551 ms | 3.533 ms | 3.234 ms | 5.581 ms | 3.471 ms | 6.252 ms | 4.226 ms | 4.727 ms | 1.13x | 1.19x | 1.20x | 1.31x | 0.76x | 1.22x | 0.68x | 0.89x |
+| `gorilla` | `idiomatic` | 1.304 ms | 1.362 ms | 1.564 ms | 1.031 ms | 2.642 ms | 1.067 ms | 4.302 ms | 1.395 ms | 1.534 ms | 1.07x | 1.02x | 0.89x | 1.35x | 0.53x | 1.31x | 0.32x | 0.91x |
+| `gorilla` | `optimized` | 847.76 us | 881.33 us | 805.55 us | 887.51 us | 1.983 ms | 888.32 us | 2.929 ms | 1.048 ms | 1.086 ms | 1.24x | 1.19x | 1.30x | 1.18x | 0.53x | 1.18x | 0.36x | 0.96x |
+| `fannkuch_redux` | `idiomatic` | 1.494 ms | 1.246 ms | 1.541 ms | 1.181 ms | 1.781 ms | 832.77 us | 1.709 ms | 1.352 ms | 1.409 ms | 0.90x | 1.08x | 0.88x | 1.14x | 0.76x | 1.62x | 0.79x | 0.96x |
+| `fannkuch_redux` | `optimized` | 899.86 us | 869.04 us | 810.76 us | 840.78 us | 872.15 us | 765.68 us | 1.053 ms | 906.34 us | 861.34 us | 1.01x | 1.04x | 1.12x | 1.08x | 1.04x | 1.18x | 0.86x | 1.05x |
 
 ## Schedulers, Loop Nesting, Conjugate Gradient & Factorization (`16_runtime_dispatch`)
 
 | Benchmark | Variant | C | Rust | Zig | Goose | Faun | Blood | UltraLang | Dewdrop | Dewdrop C | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose | Dew / Faun | Dew / Blood | Dew / UltraLang | Dew / Dewdrop C |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `richards` | `idiomatic` | 779.29 us | 1.247 ms | 802.70 us | 870.43 us | 4.154 ms | 925.27 us | 3.536 ms | 1.197 ms | 1.018 ms | 1.54x | 0.96x | 1.49x | 1.38x | 0.29x | 1.29x | 0.34x | 1.18x |
-| `richards` | `optimized` | 692.31 us | 629.33 us | 580.89 us | 707.00 us | 1.234 ms | 790.14 us | 1.452 ms | 1.242 ms | 936.83 us | 1.79x | 1.97x | 2.14x | 1.76x | 1.01x | 1.57x | 0.85x | 1.33x |
-| `havlak` | `idiomatic` | 789.49 us | 1.056 ms | 986.85 us | 362.06 us | 1.388 ms | 845.65 us | 3.528 ms | 1.207 ms | 909.58 us | 1.53x | 1.14x | 1.22x | 3.33x | 0.87x | 1.43x | 0.34x | 1.33x |
-| `havlak` | `optimized` | 369.18 us | 336.40 us | 397.26 us | 376.40 us | 1.188 ms | 414.63 us | 685.96 us | 605.68 us | 509.01 us | 1.64x | 1.80x | 1.52x | 1.61x | 0.51x | 1.46x | 0.88x | 1.19x |
-| `conjugate_gradient` | `idiomatic` | 1.336 ms | 1.730 ms | 1.522 ms | 2.085 ms | 3.336 ms | 1.629 ms | 140.270 ms | 1.731 ms | 1.813 ms | 1.29x | 1.00x | 1.14x | 0.83x | 0.52x | 1.06x | 0.01x | 0.95x |
-| `conjugate_gradient` | `optimized` | 960.56 us | 917.98 us | 935.98 us | 1.259 ms | 3.070 ms | 1.069 ms | 156.294 ms | 1.148 ms | 1.035 ms | 1.20x | 1.25x | 1.23x | 0.91x | 0.37x | 1.07x | 0.01x | 1.11x |
-| `factor_rho` | `idiomatic` | 2.948 ms | 2.987 ms | 2.973 ms | 3.322 ms | 3.081 ms | 2.966 ms | 3.120 ms | 3.303 ms | 3.335 ms | 1.12x | 1.11x | 1.11x | 0.99x | 1.07x | 1.11x | 1.06x | 0.99x |
-| `factor_rho` | `optimized` | 1.084 ms | 1.106 ms | 1.081 ms | 1.505 ms | 1.446 ms | 1.084 ms | 2.004 ms | 1.080 ms | 1.246 ms | 1.00x | 0.98x | 1.00x | 0.72x | 0.75x | 1.00x | 0.54x | 0.87x |
+| `richards` | `idiomatic` | 784.62 us | 1.267 ms | 821.84 us | 889.03 us | 4.206 ms | 964.48 us | 3.663 ms | 1.240 ms | 1.043 ms | 1.58x | 0.98x | 1.51x | 1.39x | 0.29x | 1.29x | 0.34x | 1.19x |
+| `richards` | `optimized` | 711.05 us | 647.38 us | 597.86 us | 718.23 us | 1.285 ms | 809.22 us | 1.481 ms | 1.248 ms | 958.85 us | 1.76x | 1.93x | 2.09x | 1.74x | 0.97x | 1.54x | 0.84x | 1.30x |
+| `havlak` | `idiomatic` | 811.87 us | 989.72 us | 1.035 ms | 365.40 us | 1.410 ms | 875.17 us | 3.056 ms | 1.285 ms | 941.26 us | 1.58x | 1.30x | 1.24x | 3.52x | 0.91x | 1.47x | 0.42x | 1.37x |
+| `havlak` | `optimized` | 380.08 us | 348.39 us | 393.23 us | 384.06 us | 1.211 ms | 426.46 us | 705.90 us | 626.62 us | 525.84 us | 1.65x | 1.80x | 1.59x | 1.63x | 0.52x | 1.47x | 0.89x | 1.19x |
+| `conjugate_gradient` | `idiomatic` | 1.381 ms | 1.759 ms | 1.569 ms | 2.137 ms | 3.419 ms | 1.674 ms | 144.763 ms | 1.830 ms | 1.877 ms | 1.33x | 1.04x | 1.17x | 0.86x | 0.54x | 1.09x | 0.01x | 0.97x |
+| `conjugate_gradient` | `optimized` | 996.69 us | 986.94 us | 999.27 us | 1.337 ms | 3.149 ms | 1.145 ms | 159.446 ms | 1.214 ms | 1.132 ms | 1.22x | 1.23x | 1.22x | 0.91x | 0.39x | 1.06x | 0.01x | 1.07x |
+| `factor_rho` | `idiomatic` | 3.001 ms | 3.037 ms | 3.030 ms | 3.395 ms | 3.133 ms | 3.031 ms | 3.207 ms | 3.364 ms | 3.398 ms | 1.12x | 1.11x | 1.11x | 0.99x | 1.07x | 1.11x | 1.05x | 0.99x |
+| `factor_rho` | `optimized` | 1.105 ms | 1.128 ms | 1.101 ms | 1.535 ms | 1.488 ms | 1.104 ms | 2.053 ms | 1.107 ms | 1.271 ms | 1.00x | 0.98x | 1.01x | 0.72x | 0.74x | 1.00x | 0.54x | 0.87x |
 
 ## Checksum Verification
 

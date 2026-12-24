@@ -1475,30 +1475,32 @@ def main():
     else:
         if args.cpu_label:
             results["meta"]["cpu"] = args.cpu_label
-        for index, suite in enumerate(selected_suites):
-            sid = suite["id"]
-            print(f"\n=== Running suite: {sid} ===", flush=True)
-            slow_set = {"faun", "ultra"}
-            aot_langs = [l for l in selected_langs if l not in slow_set]
-            slow_langs = [l for l in selected_langs if l in slow_set]
-            offset = index % len(aot_langs) if (args.cpu is not None and aot_langs) else 0
-            run_order = (aot_langs[offset:] + aot_langs[:offset]) + slow_langs
-            for lang in run_order:
-                exe = binaries[(lang, sid)]
-                rc, out, err, wall_ms = run_cmd([*run_prefix, str(exe)])
-                if rc != 0:
-                    print(f"  [RUN FAIL] {lang} {sid} (rc={rc}):\n{out}\n{err}", file=sys.stderr)
-                    if not args.allow_checksum_warnings:
-                        sys.exit(1)
-                rows = parse_results(out)
-                results["runs"][lang][sid] = rows
-                print(f"  {lang:6s} ({wall_ms/1000:.2f}s wall): {len(rows)} cases", flush=True)
-                for r in rows:
-                    print(
-                        f"    {r['name']:20s} [{r['variant']:9s}] chk={r['checksum']:<20d} "
-                        f"med={fmt_time(r['median_ns']):>10s} (min={fmt_time(r['min_ns']):>10s}, batch={r['batch']})",
-                        flush=True,
-                    )
+        slow_set = {"faun", "ultra"}
+        aot_langs = [l for l in selected_langs if l not in slow_set]
+        slow_langs = [l for l in selected_langs if l in slow_set]
+        for phase_langs in (aot_langs, slow_langs):
+            if not phase_langs:
+                continue
+            for index, suite in enumerate(selected_suites):
+                sid = suite["id"]
+                print(f"\n=== Running suite: {sid} ===", flush=True)
+                offset = index % len(phase_langs) if args.cpu is not None else 0
+                for lang in phase_langs[offset:] + phase_langs[:offset]:
+                    exe = binaries[(lang, sid)]
+                    rc, out, err, wall_ms = run_cmd([*run_prefix, str(exe)])
+                    if rc != 0:
+                        print(f"  [RUN FAIL] {lang} {sid} (rc={rc}):\n{out}\n{err}", file=sys.stderr)
+                        if not args.allow_checksum_warnings:
+                            sys.exit(1)
+                    rows = parse_results(out)
+                    results["runs"][lang][sid] = rows
+                    print(f"  {lang:6s} ({wall_ms/1000:.2f}s wall): {len(rows)} cases", flush=True)
+                    for r in rows:
+                        print(
+                            f"    {r['name']:20s} [{r['variant']:9s}] chk={r['checksum']:<20d} "
+                            f"med={fmt_time(r['median_ns']):>10s} (min={fmt_time(r['min_ns']):>10s}, batch={r['batch']})",
+                            flush=True,
+                        )
 
     warnings = verify_checksums(results)
     results["checksum_warnings"] = warnings
